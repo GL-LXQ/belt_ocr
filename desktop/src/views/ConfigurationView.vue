@@ -301,8 +301,6 @@ onActivated(() => {
   <div class="page-stack configuration-page">
     <div class="page-intro">
       <p class="page-description">统一管理现场采集参数。修改先保留为草稿，校验通过后再保存。</p>
-      <span v-if="dirty && initialized" class="badge pending">有未保存修改</span
-      ><span v-else-if="initialized" class="badge normal"><Check :size="13" />已与配置同步</span>
     </div>
     <div v-if="locked" class="notice warning">
       监测运行期间不能保存配置。请先停止监测，已有草稿会保留。
@@ -320,13 +318,13 @@ onActivated(() => {
           ></span
         >
       </div>
-      <form @submit.prevent="submit(true)">
+      <form class="panel configuration-panel" @submit.prevent="submit(true)">
         <fieldset :disabled="saving" class="form-fieldset">
           <div class="configuration-sections">
             <section
               v-for="group in groups"
               :key="group.name"
-              class="panel configuration-section"
+              class="configuration-section"
               :aria-label="group.name"
             >
               <div class="configuration-heading">
@@ -339,13 +337,14 @@ onActivated(() => {
                   :key="field.key"
                   class="field-label"
                   :for="field.key"
-                  >{{ field.label
-                  }}<span class="input-unit" :class="{ 'has-unit': field.unit }"
+                  ><span class="field-name">{{ field.label }}</span
+                  ><span class="input-unit" :class="{ 'has-unit': field.unit }"
                     ><select
                       v-if="field.type === 'select'"
                       :id="field.key"
                       :aria-describedby="`${field.key}-hint`"
                       :value="getFieldOption(field)"
+                      :title="draft[field.key] == null ? '沿用设备设置' : String(draft[field.key])"
                       :aria-invalid="fieldError === field.key"
                       @change="updateFieldOption(field, ($event.target as HTMLSelectElement).value)"
                     >
@@ -410,10 +409,7 @@ onActivated(() => {
                 >
               </div>
             </section>
-            <section
-              class="panel configuration-section"
-              aria-labelledby="configuration-channels-title"
-            >
+            <section class="configuration-section" aria-labelledby="configuration-channels-title">
               <div class="configuration-heading">
                 <h2 id="configuration-channels-title">机器与 DI 通道</h2>
                 <p>绑定实际机器编号与数字输入通道，由服务端检查冲突和缺失。</p>
@@ -421,11 +417,10 @@ onActivated(() => {
               <div v-if="!channelIds.length" class="muted">添加机器后，可在此配置 DI 通道。</div>
               <div v-else class="channel-list">
                 <label v-for="id in channelIds" :key="id" class="channel-row"
-                  ><span class="channel-identity"
-                    >{{
-                      machines.find((machine) => String(machine.id) === id)?.machine_name ||
-                      `保留绑定 · 机器 ${id}`
-                    }}<small>机器 {{ id }}</small></span
+                  ><span class="channel-identity" :title="`机器 ${id}`">{{
+                    machines.find((machine) => String(machine.id) === id)?.machine_name ||
+                    `保留绑定 · 机器 ${id}`
+                  }}</span
                   ><span class="input-unit has-unit"
                     ><input
                       :type="
@@ -444,7 +439,7 @@ onActivated(() => {
                 >
               </div>
             </section>
-            <details class="panel readonly-section">
+            <details class="readonly-section">
               <summary>
                 <span><LockKeyhole :size="17" />只读运行参数</span><ChevronDown :size="17" />
               </summary>
@@ -467,6 +462,8 @@ onActivated(() => {
           </div>
           <div class="configuration-footer">
             <div class="configuration-messages">
+              <span v-if="dirty" class="badge pending">有未保存修改</span
+              ><span v-else class="badge normal"><Check :size="13" />已与配置同步</span>
               <p v-if="error" class="inline-error" role="alert">{{ error }}</p>
               <p v-if="conflict" class="muted">
                 草稿仍保留。请重新读取最新配置，再检查并应用需要的修改。
@@ -474,9 +471,6 @@ onActivated(() => {
               <p v-if="message" class="save-message" role="status">
                 <Check :size="16" />{{ message }}
               </p>
-              <span v-if="!error && !message" class="muted">{{
-                dirty ? '修改尚未写入配置文件' : '配置为当前已保存版本'
-              }}</span>
             </div>
             <div class="inline-actions">
               <button class="button ghost" type="button" :disabled="saving" @click="requestReload">
@@ -524,25 +518,35 @@ onActivated(() => {
 
 <style scoped>
 .configuration-page {
+  width: 100%;
+  max-width: 1120px;
+  align-self: flex-start;
+  gap: 16px;
   container-type: inline-size;
+}
+.configuration-panel {
+  min-width: 0;
+  border-radius: 12px;
+  box-shadow: none;
 }
 .configuration-sections {
   grid-template-columns: minmax(0, 1fr);
-  gap: 16px;
+  gap: 0;
 }
 .configuration-section {
-  display: grid;
-  grid-template-columns: 190px minmax(0, 1fr);
-  align-items: start;
-  gap: 28px;
-  padding: 22px;
+  min-width: 0;
+  padding: 22px 24px;
+}
+.configuration-section + .configuration-section,
+.readonly-section {
+  border-top: 1px solid #edf0f4;
 }
 .configuration-heading {
   display: block;
-  margin: 0;
+  margin: 0 0 16px;
 }
 .configuration-heading h2 {
-  margin: 0 0 7px;
+  margin: 0 0 5px;
   color: #344151;
   font-size: 14px;
   line-height: 1.5;
@@ -551,22 +555,43 @@ onActivated(() => {
   font-size: 11px;
   line-height: 1.7;
 }
-.configuration-section .form-grid {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+.configuration-section .form-grid,
+.channel-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 372px));
   align-items: start;
-  gap: 18px 20px;
+  gap: 16px 32px;
 }
-.configuration-section .field-label {
+.configuration-section .field-label,
+.channel-row {
+  display: grid;
+  grid-template-columns: 136px minmax(0, 220px);
   min-width: 0;
-  grid-column: auto;
-  gap: 7px;
+  align-items: start;
+  column-gap: 16px;
   color: #4d5c6d;
   line-height: 1.5;
+}
+.configuration-section .field-label {
+  grid-column: auto;
+  row-gap: 7px;
+}
+.field-name,
+.channel-identity {
+  display: flex;
+  align-items: center;
+  min-height: 40px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .configuration-section input,
 .configuration-section select {
   min-width: 0;
+  height: 40px;
   min-height: 40px;
+}
+.configuration-section .input-unit {
+  min-width: 0;
 }
 .configuration-section .input-unit input {
   padding-right: 12px;
@@ -578,38 +603,23 @@ onActivated(() => {
 .configuration-section .input-unit > span {
   font-size: 11px;
 }
+.configuration-section .field-label > input,
+.configuration-section .field-label > small {
+  grid-column: 2;
+}
 .configuration-section .field-label small {
   font-size: 11px;
   line-height: 1.6;
 }
-.channel-list {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px 20px;
-}
 .channel-row {
-  min-width: 0;
-  gap: 12px;
-  padding: 0 0 12px;
-  border-bottom: 1px solid #edf0f4;
-  color: #4d5c6d;
-  line-height: 1.5;
-}
-.channel-identity {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.channel-row small {
-  margin-top: 4px;
-  font-size: 11px;
+  justify-content: start;
 }
 .channel-row .input-unit {
-  width: 104px;
-  flex: 0 0 104px;
+  width: 100%;
 }
 .readonly-section {
   min-width: 0;
-  padding: 18px 22px;
+  padding: 20px 24px;
 }
 .readonly-section summary {
   gap: 16px;
@@ -628,7 +638,7 @@ onActivated(() => {
 }
 .readonly-list {
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px 20px;
+  gap: 16px 32px;
   margin: 0;
   padding-top: 16px;
   border-top: 1px solid #edf0f4;
@@ -640,15 +650,22 @@ onActivated(() => {
 .configuration-footer {
   position: static;
   flex-wrap: wrap;
-  gap: 14px 20px;
-  margin-top: 16px;
-  padding: 16px 18px;
-  background: #fff;
+  gap: 16px 24px;
+  margin-top: 0;
+  padding: 18px 24px;
+  border: 0;
+  border-top: 1px solid #e7ebf0;
+  border-radius: 0 0 12px 12px;
+  background: #fafbfd;
   backdrop-filter: none;
   box-shadow: none;
 }
 .configuration-messages {
+  display: flex;
   flex: 1 1 240px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
   overflow-wrap: anywhere;
 }
 .configuration-messages .muted,
@@ -670,31 +687,49 @@ onActivated(() => {
 }
 .configuration-footer .button {
   flex: none;
+  min-height: 40px;
   padding: 9px 14px;
   font-size: 12px;
 }
-@container (max-width: 860px) {
-  .configuration-section {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 18px;
+@container (max-width: 820px) {
+  .configuration-section .form-grid,
+  .channel-list {
+    grid-template-columns: minmax(0, 372px);
   }
 }
-@container (max-width: 560px) {
-  .configuration-section {
-    padding: 18px;
+@container (max-width: 520px) {
+  .configuration-section,
+  .readonly-section {
+    padding: 20px;
   }
   .configuration-section .form-grid,
   .channel-list,
   .readonly-list {
     grid-template-columns: minmax(0, 1fr);
   }
-  .readonly-section {
-    padding: 18px;
+  .configuration-section .field-label,
+  .channel-row {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 7px;
+  }
+  .field-name,
+  .channel-identity {
+    min-height: 0;
+  }
+  .configuration-section .field-label > input,
+  .configuration-section .field-label > small {
+    grid-column: 1;
+  }
+  .configuration-footer {
+    padding: 18px 20px;
   }
   .configuration-footer .inline-actions {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     width: 100%;
+  }
+  .configuration-footer .button {
+    min-height: 44px;
   }
   .configuration-footer .button.primary {
     grid-column: 1 / -1;

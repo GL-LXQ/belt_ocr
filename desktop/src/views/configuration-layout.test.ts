@@ -83,8 +83,10 @@ describe('系统配置分区布局', () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
 
-    // 每个编辑分区保持独立，字段顺序与名称不变。
+    // 所有分区共用一个设置面板，标题在字段之前，字段顺序与名称不变。
     const sections = wrapper.findAll('section.configuration-section')
+    expect(wrapper.findAll('.panel')).toHaveLength(1)
+    expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(5)
     expect(sections.map((section) => section.get('h2').text())).toEqual([
       '相机采集',
       'IO 通信',
@@ -95,10 +97,24 @@ describe('系统配置分区布局', () => {
     expect(sections.slice(0, 4).map((section) => section.findAll('.field-label').length)).toEqual([
       6, 3, 2, 3,
     ])
+    for (const section of sections) {
+      expect(section.element.firstElementChild?.classList.contains('configuration-heading')).toBe(
+        true,
+      )
+    }
     for (const label of wrapper.findAll('.field-label')) {
       expect(label.attributes('for')).toBe(label.get('input, select').attributes('id'))
+      expect(label.get('.field-name').text()).not.toBe('')
+      expect(label.element.firstElementChild?.classList.contains('field-name')).toBe(true)
     }
     expect(wrapper.findAll('.config-icon')).toHaveLength(0)
+
+    // 频率上下限相邻且保留各自的输入标签，增益不添加未经确认的单位。
+    expect(sections[2]!.findAll('input').map((input) => input.attributes('id'))).toEqual([
+      'minimum_frequency_hz',
+      'maximum_frequency_hz',
+    ])
+    expect(wrapper.get('label[for="camera_gain"]').find('.has-unit').exists()).toBe(false)
 
     // 单位与设备说明留在对应输入旁，说明可由输入读取。
     expect(wrapper.get('label[for="camera_exposure_time_us"] .has-unit').text()).toBe('μs')
@@ -107,6 +123,7 @@ describe('系统配置分区布局', () => {
       'camera_line_selector-hint',
     )
     expect(wrapper.get('#camera_line_selector-hint').text()).toContain('以设备实际可用值为准')
+    expect(wrapper.get('#camera_line_selector').attributes('title')).toBe('沿用设备设置')
 
     // 部署参数始终保留为只读，主要编辑项不放入折叠区域。
     expect(wrapper.findAll('details')).toHaveLength(1)
@@ -114,6 +131,32 @@ describe('系统配置分区布局', () => {
     expect(wrapper.get('details').find('input, select').exists()).toBe(false)
     expect(wrapper.get('details').text()).toContain('/private/measurements.db')
     expect(wrapper.get('details').text()).toContain('deployment_option')
+    expect(wrapper.get('form.configuration-panel').find('.configuration-footer').exists()).toBe(
+      true,
+    )
+  })
+
+  it('同步、草稿和校验反馈只集中在底部操作区，原有按钮保持完整', async () => {
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+    const footer = wrapper.get('.configuration-footer')
+    expect(wrapper.get('.page-intro').find('.badge').exists()).toBe(false)
+    expect(wrapper.findAll('.badge')).toHaveLength(1)
+    expect(footer.get('.configuration-messages').text()).toBe('已与配置同步')
+    expect(footer.findAll('button').map((button) => button.text())).toEqual([
+      '重新读取',
+      '校验配置',
+      '保存配置',
+    ])
+
+    // 校验不会保存草稿，结果与未保存状态保留在同一个操作区。
+    await wrapper.get('#modbus_serial_port').setValue('COM8')
+    expect(footer.get('.configuration-messages').text()).toBe('有未保存修改')
+    await getButton('校验配置').trigger('click')
+    await flushPromises()
+    expect(footer.get('.badge').text()).toBe('有未保存修改')
+    expect(footer.get('[role="status"]').text()).toBe('配置校验通过，尚未写入文件。')
+    expect(getButton('保存配置').attributes('disabled')).toBeUndefined()
   })
 
   it('频闪保持三态，校验仍只提交原有可编辑字段', async () => {
@@ -152,6 +195,8 @@ describe('系统配置分区布局', () => {
     await flushPromises()
     expect(wrapper.findAll('.channel-row')).toHaveLength(3)
     expect(wrapper.get('.channel-identity').text()).toContain(machines[0]!.machine_name)
+    expect(wrapper.get('.channel-identity').attributes('title')).toBe('机器 1')
+    expect(wrapper.get('.channel-row').find('small').exists()).toBe(false)
     expect(wrapper.text()).toContain('保留绑定 · 机器 88')
     expect(wrapper.get<HTMLInputElement>('[aria-label="机器 1 DI 通道"]').element.value).toBe('0')
     expect(wrapper.get<HTMLInputElement>('[aria-label="机器 2 DI 通道"]').element.value).toBe('')
