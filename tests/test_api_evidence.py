@@ -2,6 +2,7 @@
 
 import hashlib
 from io import BytesIO
+import os
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -35,7 +36,8 @@ def evidence_fixture(tmp_path: Path):
         "record": {"evidence_directory": str(directory)} if session_id == "session-one" else None,
     }
     application = FastAPI()
-    application.include_router(create_evidence_router(service), prefix="/api/v1")
+    application.state.measurement_record_service = service
+    application.include_router(create_evidence_router(), prefix="/api/v1")
     with TestClient(application) as client:
         yield client, service, directory
 
@@ -86,7 +88,8 @@ def test_listing_does_not_decode_files_and_preserves_nonstandard_names(evidence_
         None  # 损坏文件保留身份，特殊字符只在可展示文件名中出现
     """
     client, _, directory = evidence_fixture
-    filename = "第 1 张 #问号?.JPEG"
+    # Windows 文件名使用转义问号，其他平台保留字面问号。
+    filename = "第 1 张 #问号%3F.JPEG" if os.name == "nt" else "第 1 张 #问号?.JPEG"
     (directory / filename).write_bytes(b"broken jpeg")
     payload = client.get("/api/v1/records/session-one/evidence").json()["data"]
     image = payload["images"][0]

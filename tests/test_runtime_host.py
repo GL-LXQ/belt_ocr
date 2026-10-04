@@ -12,7 +12,7 @@ import pytest
 from enums import ProgressStage, ProgressStatus, SessionState
 from runtime.hardware_lock import HardwareOwnershipError, HardwareOwnershipLock
 from runtime.runtime_host import RuntimeHost
-from src.controller.result import Result
+from src.result import Result
 from src.api.models import RuntimeSnapshot
 
 

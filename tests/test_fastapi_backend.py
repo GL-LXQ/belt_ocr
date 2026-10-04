@@ -275,7 +275,7 @@ def test_unexpected_error_keeps_trusted_origin_and_private_cache_headers(configu
     with TestClient(
         application, base_url="http://127.0.0.1", client=("127.0.0.1", 1000), raise_server_exceptions=False,
     ) as client:
-        application.state.controller.list_measurement_records = Mock(side_effect=RuntimeError("隔离未知故障"))
+        application.state.measurement_record_service.list_records = Mock(side_effect=RuntimeError("隔离未知故障"))
         response = client.get("/api/v1/records", headers=dict(AUTH, Origin="http://localhost:1420"))
     assert response.status_code == 500
     assert response.json()["success"] is False
@@ -316,3 +316,97 @@ def test_invalid_configuration_number_remains_visible_and_repairable(
         })
         assert saved.json()["success"]
         assert saved.json()["data"]["invalid_fields"] == []
+
+
+@pytest.mark.asyncio
+async def test_application_lifespan_shares_services_and_waits_for_shutdown(configuration_directory, monkeypatch):
+    """验证默认启动仅准备业务服务，退出等待宿主完成清理。
+
+    Args:
+        configuration_directory: 临时配置目录。
+        monkeypatch: pytest 替换工具。
+
+    Returns:
+        None  # 默认服务共享、监测未启动且退出等待已验证
+    """
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from src.service.abnormal_event_service import AbnormalEventService
+    from src.service.configuration_service import ConfigurationService
+    from src.service.machine_service import MachineService
+    from src.service.measurement_record_service import MeasurementRecordService
+
+    # 普通应用启动不得创建连接设备和初始化 OCR 的运行时。
+    initialize_runtime = Mock(side_effect=AssertionError("普通启动不应创建运行时"))
+    monkeypatch.setattr("runtime.system_runtime.SystemRuntime.__init__", initialize_runtime)
+
+    # 进入默认生命周期，核对共享服务和未启动状态。
+    application = create_app(configuration_directory, token=TOKEN)
+    lifecycle = application.router.lifespan_context(application)
+    await lifecycle.__aenter__()
+    host = application.state.runtime_host
+    assert isinstance(application.state.machine_service, MachineService)
+    assert isinstance(application.state.measurement_record_service, MeasurementRecordService)
+    assert isinstance(application.state.abnormal_event_service, AbnormalEventService)
+    assert isinstance(application.state.configuration_service, ConfigurationService)
+    assert host.machine_reader == application.state.machine_service.list_machines
+    assert host.runtime is None
+    assert host.task is None
+    assert host.status == "stopped"
+    initialize_runtime.assert_not_called()
+
+    # 暂停退出清理，确认生命周期等待 shutdown 返回。
+    shutdown_entered = asyncio.Event()
+    release_shutdown = asyncio.Event()
+    original_shutdown = host.shutdown
+
+    async def pause_shutdown():
+        """暂停宿主退出并继续原始清理。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 原始宿主清理已完成
+        """
+        shutdown_entered.set()
+        await release_shutdown.wait()
+        await original_shutdown()
+
+    shutdown = AsyncMock(side_effect=pause_shutdown)
+    monkeypatch.setattr(host, "shutdown", shutdown)
+    exit_task = asyncio.create_task(lifecycle.__aexit__(None, None, None))
+    try:
+        await asyncio.wait_for(shutdown_entered.wait(), timeout=5)
+        assert not exit_task.done()
+    finally:
+        release_shutdown.set()
+        await asyncio.wait_for(exit_task, timeout=5)
+    shutdown.assert_awaited_once()
+    assert host.closing
+
+
+def test_evidence_uses_shared_measurement_service_and_authentication(api_client, tmp_path):
+    """验证证据接口从应用状态取得测量服务并保留认证边界。
+
+    Args:
+        api_client: 回环 API 客户端。
+        tmp_path: pytest 临时目录。
+
+    Returns:
+        None  # 未认证不查记录，已认证访问共享服务的授权目录
+    """
+    service = api_client.app.state.measurement_record_service
+    service.get_record = Mock(return_value={"record": {"evidence_directory": str(tmp_path)}})
+    url = "/api/v1/records/session-one/evidence"
+    assert api_client.get(url).status_code == 401
+    service.get_record.assert_not_called()
+
+    # 只枚举文件身份，不读取或比较图片内容。
+    (tmp_path / "frame.jpg").write_bytes(b"evidence identity only")
+    response = api_client.get(url, headers=AUTH)
+    assert response.status_code == 200
+    assert response.json()["data"]["count"] == 1
+    service.get_record.assert_called_with("session-one")
+    assert all(request.args == ("session-one",) for request in service.get_record.call_args_list)

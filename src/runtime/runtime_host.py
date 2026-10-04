@@ -14,7 +14,7 @@ from config_util import load_config
 from ocr.process import OcrProcessError
 from runtime.hardware_lock import HardwareOwnershipError, HardwareOwnershipLock
 from runtime.system_runtime import SystemRuntime
-from src.controller.result import Result
+from src.result import Result
 
 
 logger = logging.getLogger(__name__)

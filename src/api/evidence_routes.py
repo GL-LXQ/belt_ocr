@@ -81,7 +81,7 @@ def create_evidence_router(service: MeasurementRecordService | None = None) -> A
         Returns:
             EvidenceService(...)  # 复用本次应用的测量服务
         """
-        records = service if service is not None else request.app.state.controller.measurement_record_service
+        records = service if service is not None else request.app.state.measurement_record_service
         return EvidenceService(records)
 
     @router.get("/records/{session_id}/evidence", response_model=EvidencePageResponse)

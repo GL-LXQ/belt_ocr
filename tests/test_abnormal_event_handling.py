@@ -2,7 +2,7 @@
 
 import sqlite3
 import time as system_time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from unittest.mock import Mock
@@ -12,13 +12,41 @@ from fastapi.testclient import TestClient
 
 from repo.abnormal_event_repo import AbnormalEventRepo
 from src.api.app import create_app
-from src.controller.controller import AppController
+from runtime.runtime_host import RuntimeHost
 from src.service.abnormal_event_service import AbnormalEventService, AbnormalEventServiceError
 
 
 TOKEN = "abnormal-handling-test-token-0000000000000000"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 RAW_PAYLOAD = '{\n  "message": "相机断开",\n  "unknown": [0, false, null]\n}'
+
+
+@contextmanager
+def open_service_client(service: AbnormalEventService):
+    """注入异常服务并提供带生命周期的回环客户端。
+
+    Args:
+        service: 当前测试使用的异常事件服务。
+
+    Returns:
+        TestClient(...)  # 已认证的临时 API 客户端
+    """
+    directory = Path("unused-test-config")
+    application = create_app(
+        directory,
+        token=TOKEN,
+        machine_service=Mock(),
+        measurement_record_service=Mock(),
+        abnormal_event_service=service,
+        runtime_host=RuntimeHost(directory, lambda: {"machines": []}),
+    )
+    with TestClient(
+        application,
+        base_url="http://127.0.0.1",
+        client=("127.0.0.1", 51003),
+        headers=AUTH,
+    ) as client:
+        yield client
 
 
 @pytest.fixture
@@ -292,19 +320,19 @@ def test_composed_filters_apply_before_pagination_in_every_layer(handling_repo: 
     assert [event["abnormal_event_id"] for event in handled] == expected_ids
     assert all(event["payload_summary"] == "相机断开" for event in handled)
 
-    # 控制器继续清理机器和周期空白，并传递状态及分页。
-    controller = AppController(Mock(), Mock(), service, Path("unused-test-config"))
-    result = controller.list_abnormal_events(
-        " 1 ",
-        " target-session ",
-        selected_date,
-        selected_date,
-        handling_status="handled",
-        page=3,
-        page_size=2,
-    )
-    assert result.success
-    assert result.data == {
+    # API 清理机器和周期空白，并传递状态及分页。
+    with open_service_client(service) as client:
+        response = client.get("/api/v1/abnormal-events", params={
+            "machine_id": " 1 ",
+            "session_id": " target-session ",
+            "start_date": selected_date.isoformat(),
+            "end_date": selected_date.isoformat(),
+            "handling_status": "handled",
+            "page": 3,
+            "page_size": 2,
+        })
+    assert response.status_code == 200
+    assert response.json()["data"] == {
         "events": [],
         "total": 3,
         "page": 3,
@@ -315,14 +343,14 @@ def test_composed_filters_apply_before_pagination_in_every_layer(handling_repo: 
 
 
 @pytest.mark.parametrize("error_type", [sqlite3.OperationalError, sqlite3.IntegrityError, sqlite3.DatabaseError])
-def test_write_errors_are_translated_by_service_and_controller(error_type: type[sqlite3.Error]) -> None:
+def test_write_errors_are_translated_by_service_and_api(error_type: type[sqlite3.Error]) -> None:
     """将 SQLite 写入错误转换为可展示的中文失败信息。
 
     Args:
         error_type: 仓储在写入时抛出的数据库异常类型。
 
     Returns:
-        None  # 服务保留异常链，控制器返回失败结果且不暴露底层数据库信息
+        None  # 服务保留异常链，API 返回失败结果且不暴露底层数据库信息
     """
     # 仓储写入失败时，服务使用固定业务提示并保留原始异常。
     repository = Mock(spec=AbnormalEventRepo)
@@ -333,17 +361,17 @@ def test_write_errors_are_translated_by_service_and_controller(error_type: type[
         service.set_handling_status(1, "handled")
     assert captured.value.__cause__ is original_error
 
-    # 控制器返回业务失败，调用方不需要处理 SQLite 异常。
-    controller = AppController(Mock(), Mock(), service, Path("unused-test-config"))
-    result = controller.set_abnormal_event_handling(1, "handled")
-    assert not result.success
-    assert result.message == "异常处理状态保存失败。"
-    assert "internal" not in result.message
+    # API 返回业务失败，不暴露 SQLite 异常内容。
+    with open_service_client(service) as client:
+        response = client.put("/api/v1/abnormal-events/1/handling", json={"handling_status": "handled"})
+    assert response.status_code == 400
+    assert response.json()["message"] == "异常处理状态保存失败。"
+    assert "internal" not in response.text
 
 
 @pytest.mark.parametrize("handling_status", ["", "all", "HANDLED", " handled ", "invalid", None, True, 1])
-def test_controller_rejects_invalid_write_status_without_calling_service(handling_status: object) -> None:
-    """控制器拒绝非法写入状态，不调用持久化服务。
+def test_api_rejects_invalid_write_status_without_calling_service(handling_status: object) -> None:
+    """API 拒绝非法写入状态，不调用持久化服务。
 
     Args:
         handling_status: 不属于待处理或已处理的状态值。
@@ -352,10 +380,11 @@ def test_controller_rejects_invalid_write_status_without_calling_service(handlin
         None  # 返回失败结果，异常事件服务未执行任何写入
     """
     service = Mock(spec=AbnormalEventService)
-    controller = AppController(Mock(), Mock(), service, Path("unused-test-config"))
-    result = controller.set_abnormal_event_handling(1, handling_status)
-    assert not result.success
-    assert result.message
+    with open_service_client(service) as client:
+        response = client.put("/api/v1/abnormal-events/1/handling", json={"handling_status": handling_status})
+    assert response.status_code == 422
+    assert response.json()["success"] is False
+    assert response.json()["message"]
     service.set_handling_status.assert_not_called()
 
 
@@ -369,7 +398,7 @@ def test_api_mark_undo_and_list_filters_return_persisted_rows(handling_client: T
         None  # 接口可重复标记和撤销，分页总数随状态变化且原始内容不变
     """
     # 写入两条原始事件，默认状态均为待处理。
-    repository = handling_client.app.state.controller.abnormal_event_service.abnormal_event_repo
+    repository = handling_client.app.state.abnormal_event_service.abnormal_event_repo
     event_id = repository.insert(123.0, "1", "target-session", "原始原因", RAW_PAYLOAD)
     neighbor_id = repository.insert(124.0, "1", "other-session", "其他原因", "{}")
     original = repository.get_event(event_id)
@@ -466,7 +495,7 @@ def test_api_rejects_invalid_body_without_mutation(handling_client: TestClient, 
     Returns:
         None  # 返回统一 422 响应，原始行及处理时间完全不变
     """
-    repository = handling_client.app.state.controller.abnormal_event_service.abnormal_event_repo
+    repository = handling_client.app.state.abnormal_event_service.abnormal_event_repo
     event_id = repository.insert(123.0, "1", "session", "原始原因", RAW_PAYLOAD)
     original = repository.get_event(event_id)
     response = handling_client.put(f"/api/v1/abnormal-events/{event_id}/handling", json=body, headers=AUTH)
@@ -535,7 +564,7 @@ def test_api_handling_requires_authentication_and_local_trusted_origin(
     Returns:
         None  # 请求在安全边界被拒绝，数据库记录保持不变
     """
-    repository = handling_client.app.state.controller.abnormal_event_service.abnormal_event_repo
+    repository = handling_client.app.state.abnormal_event_service.abnormal_event_repo
     event_id = repository.insert(123.0, "1", "session", "原始原因", RAW_PAYLOAD)
     original = repository.get_event(event_id)
     response = handling_client.put(
@@ -558,7 +587,7 @@ def test_api_handling_rejects_remote_peer(handling_configuration: Path) -> None:
     """
     application = create_app(handling_configuration, token=TOKEN)
     with TestClient(application, base_url="http://127.0.0.1", client=("192.0.2.4", 52000)) as client:
-        repository = client.app.state.controller.abnormal_event_service.abnormal_event_repo
+        repository = client.app.state.abnormal_event_service.abnormal_event_repo
         event_id = repository.insert(123.0, "1", "session", "原始原因", RAW_PAYLOAD)
         response = client.put(
             f"/api/v1/abnormal-events/{event_id}/handling", json={"handling_status": "handled"}, headers=AUTH,
@@ -581,7 +610,7 @@ def test_api_handling_write_error_does_not_claim_success(
     Returns:
         None  # 失败响应保留中文提示，原事件没有产生处理标记
     """
-    repository = handling_client.app.state.controller.abnormal_event_service.abnormal_event_repo
+    repository = handling_client.app.state.abnormal_event_service.abnormal_event_repo
     event_id = repository.insert(123.0, "1", "session", "原始原因", RAW_PAYLOAD)
     monkeypatch.setattr(repository, "set_handling_status", Mock(side_effect=sqlite3.OperationalError("disk failure")))
     response = handling_client.put(
@@ -595,20 +624,21 @@ def test_api_handling_write_error_does_not_claim_success(
 
 
 @pytest.mark.parametrize("handling_status", ["", "all", "HANDLED", " handled ", True, 1])
-def test_controller_rejects_invalid_list_status_without_querying(handling_status: object) -> None:
-    """控制器拒绝非法筛选状态，不调用查询服务。
+def test_api_rejects_invalid_list_status_without_querying(handling_status: object) -> None:
+    """API 拒绝非法筛选状态，不调用查询服务。
 
     Args:
         handling_status: 不属于有效筛选状态的外部值。
 
     Returns:
-        None  # 控制器返回失败且未查询数据库
+        None  # API 返回失败且未查询数据库
     """
     service = Mock(spec=AbnormalEventService)
-    controller = AppController(Mock(), Mock(), service, Path("unused-test-config"))
-    result = controller.list_abnormal_events(handling_status=handling_status)
-    assert not result.success
-    assert result.message
+    with open_service_client(service) as client:
+        response = client.get("/api/v1/abnormal-events", params={"handling_status": handling_status})
+    assert response.status_code == 422
+    assert response.json()["success"] is False
+    assert response.json()["message"]
     service.list_events.assert_not_called()
 
 
@@ -627,7 +657,7 @@ def test_api_composes_status_machine_session_and_date_filters(
         None  # 只返回同机器、同周期、指定日期和状态匹配的目标事件
     """
     # 保存目标记录，并加入日期端点、其他机器和其他周期。
-    repository = handling_client.app.state.controller.abnormal_event_service.abnormal_event_repo
+    repository = handling_client.app.state.abnormal_event_service.abnormal_event_repo
     selected_date = date(2026, 10, 1)
     start_timestamp = datetime.combine(selected_date, time.min).timestamp()
     end_timestamp = datetime.combine(selected_date + timedelta(days=1), time.min).timestamp()

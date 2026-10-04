@@ -1,12 +1,15 @@
-"""保留原控制器的纯业务回归，不加载归档界面或界面框架。"""
+"""通过真实 HTTP 入口验证输入整理、服务调用和业务响应。"""
 
 from datetime import date
-from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from fastapi.testclient import TestClient
 
-from src.controller.controller import AppController, Result
+from runtime.hardware_lock import HardwareOwnershipLock
+from runtime.runtime_host import RuntimeHost
+from src.api.app import create_app
+from src.result import Result
 from src.service.abnormal_event_service import AbnormalEventServiceError
 from src.service.machine_service import MachineDuplicateFieldError, MachineServiceError
 from src.service.measurement_record_service import (
@@ -16,391 +19,402 @@ from src.service.measurement_record_service import (
 
 
 @pytest.fixture
-def controller_services() -> tuple[AppController, Mock, Mock, Mock]:
-    """创建三个业务服务和统一控制器。
+def api_services(tmp_path):
+    """注入三个业务服务替身与真实运行宿主。
 
     Args:
-        无外部参数。
+        tmp_path: pytest 临时目录。
 
     Returns:
         (
-            AppController(...),  # 界面控制器
+            TestClient(...),  # 已认证的回环客户端
             Mock(),  # 机器服务
             Mock(),  # 历史服务
             Mock(),  # 异常事件服务
         )
     """
+    # 隔离宿主机器快照读取与接口服务调用。
     machine_service = Mock()
     measurement_record_service = Mock()
-    measurement_record_service.get_daily_summary.return_value = {
-        "recognition_count": 0,
-        "pending_review_count": 0,
-    }
     abnormal_event_service = Mock()
-    controller = AppController(
-        machine_service,
-        measurement_record_service,
-        abnormal_event_service,
-        Path("config"),
-    )
-    return (
-        controller,
-        machine_service,
-        measurement_record_service,
-        abnormal_event_service,
+    host = RuntimeHost(tmp_path, lambda: {"machines": []})
+    token = "api-service-regression-token-000000000000"
+    application = create_app(
+        tmp_path,
+        token=token,
+        machine_service=machine_service,
+        measurement_record_service=measurement_record_service,
+        abnormal_event_service=abnormal_event_service,
+        runtime_host=host,
     )
 
+    # 启动真实生命周期，并在退出时等待宿主清理。
+    with TestClient(
+        application,
+        base_url="http://127.0.0.1",
+        client=("127.0.0.1", 51000),
+        headers={"Authorization": f"Bearer {token}"},
+        raise_server_exceptions=False,
+    ) as client:
+        yield client, machine_service, measurement_record_service, abnormal_event_service
 
-def test_result_factories_preserve_public_fields() -> None:
-    """验证成功和失败结果保留页面使用的三个字段。
+
+def test_result_factories_preserve_public_fields():
+    """验证迁移后的结果类保持原字段。
 
     Args:
         无外部参数。
 
     Returns:
-        None  # 两种结果的成功标志、数据和提示已验证
+        None  # 成功与失败结果字段保持一致
     """
-    # 检查成功结果的三个字段。
-    success_result = Result.ok({"machines": []})
-    assert success_result.success is True
-    assert success_result.data == {"machines": []}
-    assert success_result.message == ""
-
-    # 检查失败结果的三个字段。
-    error_result = Result.error("失败", data=True)
-    assert error_result.success is False
-    assert error_result.data is True
-    assert error_result.message == "失败"
+    assert Result.ok({"machines": []}) == Result(True, {"machines": []}, "")
+    assert Result.error("失败", data=True) == Result(False, True, "失败")
 
 
-def test_machine_calls_return_controller_results(controller_services) -> None:
-    """验证机器请求转发及成功、重复和服务故障结果。
+def test_machine_calls_return_api_results(api_services):
+    """验证机器字段清理、增改查删及重复字段错误。
 
     Args:
-        controller_services: 控制器及三个业务服务。
+        api_services: 客户端和三个业务服务。
 
     Returns:
-        None  # 机器请求均返回统一结果
+        None  # 数据、错误字段和 HTTP 状态码符合原契约
     """
-    controller = controller_services[0]
-    machine_service = controller_services[1]
+    client, machine_service, _, _ = api_services
     machines = [{"id": 1, "machine_name": "皮带机"}]
     machine_service.list_machines.return_value = {"machines": machines}
-    machine_service.list_enabled_machines.return_value = {"machines": machines}
     machine_service.create_machine.return_value = {"machine_id": 1}
-    machine_service.update_machine.side_effect = MachineDuplicateFieldError(
-        "machine_name"
-    )
-
-    # 查询和新增请求返回界面使用的数据。
-    assert controller.list_machines() == Result.ok({"machines": machines})
-    assert controller.list_enabled_machines() == Result.ok({"machines": machines})
-    result = controller.create_machine(" 皮带机 ", " CAM001 ", " FREQ001 ")
-    assert result == Result.ok({"machine_id": 1})
-    machine_service.create_machine.assert_called_once_with(
-        "皮带机", "CAM001", "FREQ001", True, None
-    )
-
-    # 重复字段与预期服务异常转成失败结果。
-    result = controller.update_machine(1, "皮带机", "CAM002", "FREQ002")
-    assert result == Result.error("机器名称已存在，请修改。", data={"field": "machine_name"})
-
-    # 修改成功时返回原有的机器编号。
-    machine_service.update_machine.side_effect = None
     machine_service.update_machine.return_value = {"machine_id": 1}
-    assert controller.update_machine(1, "皮带机", "CAM002", "FREQ002") == Result.ok(
-        {"machine_id": 1}
-    )
+    body = {
+        "machine_name": " 皮带机 ",
+        "camera_serial": " CAM001 ",
+        "frequency_meter_serial": " FREQ001 ",
+    }
 
-    # 删除故障继续返回业务提示。
+    # 查询和新增保留服务数据，写入参数去除首尾空白。
+    assert client.get("/api/v1/machines").json()["data"] == {"machines": machines}
+    response = client.post("/api/v1/machines", json=body)
+    assert response.status_code == 200
+    assert response.json()["data"] == {"machine_id": 1}
+    machine_service.create_machine.assert_called_once_with("皮带机", "CAM001", "FREQ001", True, None)
+
+    # 修改成功保留编号及清理后的参数。
+    response = client.put("/api/v1/machines/1", json=body)
+    assert response.status_code == 200
+    assert response.json()["data"] == {"machine_id": 1}
+    machine_service.update_machine.assert_called_once_with(1, "皮带机", "CAM001", "FREQ001", True, None)
+
+    # 逐一保留新增和修改时的重复字段定位。
+    for field_name in ("machine_name", "camera_serial", "frequency_meter_serial"):
+        error = MachineDuplicateFieldError(field_name)
+        machine_service.create_machine.side_effect = error
+        machine_service.update_machine.side_effect = error
+        for method, url in (("POST", "/api/v1/machines"), ("PUT", "/api/v1/machines/1")):
+            response = client.request(method, url, json=body)
+            assert response.status_code == 409
+            assert response.json() == {
+                "success": False,
+                "data": {"field": field_name},
+                "message": str(error),
+            }
+
+    # 删除成功不附加数据，预期故障保留业务提示。
+    assert client.delete("/api/v1/machines/1").json() == {
+        "success": True,
+        "data": None,
+        "message": "",
+    }
+    machine_service.delete_machine.assert_called_once_with(1)
     machine_service.delete_machine.side_effect = MachineServiceError("机器删除失败")
-    assert controller.delete_machine(1) == Result.error("机器删除失败")
+    response = client.delete("/api/v1/machines/1")
+    assert response.status_code == 409
+    assert response.json()["message"] == "机器删除失败"
 
 
 @pytest.mark.parametrize(
-    ("machine_name", "camera_serial", "frequency_meter_serial", "field"),
+    ("machine_name", "camera_serial", "frequency_meter_serial", "field_name"),
     (
-        (" ", "CAM001", "FREQ001", "machine_name"),
-        ("皮带机", " ", "FREQ001", "camera_serial"),
+        (" ", " ", " ", "machine_name"),
+        ("皮带机", " ", " ", "camera_serial"),
         ("皮带机", "CAM001", " ", "frequency_meter_serial"),
     ),
 )
 def test_machine_required_fields_are_checked(
-    controller_services,
-    machine_name: str,
-    camera_serial: str,
-    frequency_meter_serial: str,
-    field: str,
-) -> None:
-    """验证新增和修改机器时拒绝三个必填字段的空白值。
+    api_services, machine_name, camera_serial, frequency_meter_serial, field_name
+):
+    """验证空白必填字段按固定顺序拒绝。
 
     Args:
-        controller_services: 控制器及三个业务服务。
-        machine_name: 待提交的机器名称。
-        camera_serial: 待提交的相机序列号。
-        frequency_meter_serial: 待提交的频率仪序列号。
-        field: 预期的空字段名。
+        api_services: 客户端和三个业务服务。
+        machine_name: 机器名称。
+        camera_serial: 相机编号。
+        frequency_meter_serial: 频率仪编号。
+        field_name: 第一个错误字段。
 
     Returns:
-        None  # 空白字段被拒绝且机器服务未调用
+        None  # 空白字段返回 409，服务没有写入
     """
-    controller = controller_services[0]
-    machine_service = controller_services[1]
-    result = controller.create_machine(
-        machine_name, camera_serial, frequency_meter_serial
-    )
-    assert not result.success
-    assert result.data == {"field": field}
+    client, machine_service, _, _ = api_services
+    body = {
+        "machine_name": machine_name,
+        "camera_serial": camera_serial,
+        "frequency_meter_serial": frequency_meter_serial,
+    }
+    for method, url in (("POST", "/api/v1/machines"), ("PUT", "/api/v1/machines/1")):
+        response = client.request(method, url, json=body)
+        assert response.status_code == 409
+        assert response.json()["data"] == {"field": field_name}
     machine_service.create_machine.assert_not_called()
-
-    # 修改机器也拒绝相同的空白字段。
-    result = controller.update_machine(
-        1, machine_name, camera_serial, frequency_meter_serial
-    )
-    assert not result.success
-    assert result.data == {"field": field}
     machine_service.update_machine.assert_not_called()
 
 
-def test_today_measurement_summary_uses_local_date(controller_services) -> None:
-    """确认今日统计入口使用本地日期并原样返回服务数据。
+@pytest.mark.parametrize("status", ["starting", "running", "stopping", "ownership"])
+def test_mutation_guard_precedes_blank_field_validation(api_services, status):
+    """验证运行状态和设备占用优先于机器字段校验。
 
     Args:
-        controller_services: 控制器及三个业务服务。
+        api_services: 客户端和三个业务服务。
+        status: 活动状态或设备锁占用。
 
     Returns:
-        返回示例：
-            None  # 当天日期已转发，服务统计已放入成功结果
+        None  # 拒绝响应没有字段错误，所有写入服务未调用
     """
-    # 准备今日识别和待复核统计。
-    controller = controller_services[0]
-    measurement_record_service = controller_services[2]
-    summary_data = {
-        "recognition_count": 128,
-        "pending_review_count": 6,
-    }
-    measurement_record_service.get_daily_summary.return_value = summary_data
+    client, machine_service, _, _ = api_services
+    host = client.app.state.runtime_host
+    ownership = HardwareOwnershipLock()
+    if status == "ownership":
+        ownership.acquire()
+    else:
+        host.status = status
 
-    # 请求今天的统计并核对日期与返回值。
+    # 在保护生效时提交空白字段及删除请求。
+    try:
+        body = {"machine_name": " ", "camera_serial": " ", "frequency_meter_serial": " "}
+        for method, url in (
+            ("POST", "/api/v1/machines"),
+            ("PUT", "/api/v1/machines/1"),
+            ("DELETE", "/api/v1/machines/1"),
+        ):
+            response = client.request(method, url, json=body if method != "DELETE" else None)
+            assert response.status_code == 409
+            assert response.json()["data"] is None
+            expected_message = "占用" if status == "ownership" else "监测"
+            assert expected_message in response.json()["message"]
+        machine_service.create_machine.assert_not_called()
+        machine_service.update_machine.assert_not_called()
+        machine_service.delete_machine.assert_not_called()
+
+        # 配置保存同样先拒绝占用，再处理非法草稿和不存在的版本文件。
+        response = client.put("/api/v1/configuration", json={
+            "settings": {"camera_gain": -1},
+            "revision": "0" * 64,
+        })
+        assert response.status_code == 409
+        assert response.json()["data"] is None
+    finally:
+        host.status = "stopped"
+        ownership.release()
+
+
+def test_today_measurement_summary_uses_local_date(api_services):
+    """验证今日统计使用本地日期并保留服务统计口径。
+
+    Args:
+        api_services: 客户端和三个业务服务。
+
+    Returns:
+        None  # 日期及两个计数字段原样返回
+    """
+    client, _, measurement_record_service, _ = api_services
+    summary = {"recognition_count": 128, "pending_review_count": 6}
+    measurement_record_service.get_daily_summary.return_value = summary
     target_date = date.today()
-    assert controller.get_today_measurement_summary() == Result.ok(summary_data)
+    assert client.get("/api/v1/records/summary").json()["data"] == summary
     measurement_record_service.get_daily_summary.assert_called_once_with(target_date)
 
 
-def test_today_summary_converts_service_failure(controller_services) -> None:
-    """确认今日统计服务故障转换为界面失败结果。
+def test_history_parameters_and_review_failure(api_services):
+    """验证历史参数边界、参数转发及重复复核标记。
 
     Args:
-        controller_services: 控制器及三个业务服务。
+        api_services: 客户端和三个业务服务。
 
     Returns:
-        返回示例：
-            None  # 服务异常已转换，Controller 未修改监测状态
+        None  # 请求校验、业务校验与复核错误保持各自状态码
     """
-    # 准备今日统计读取故障。
-    controller = controller_services[0]
-    measurement_record_service = controller_services[2]
-    measurement_record_service.get_daily_summary.side_effect = (
-        MeasurementRecordServiceError("今日检测统计读取失败。")
-    )
+    client, _, service, _ = api_services
 
-    # 核对失败提示和监测线程状态。
-    assert controller.get_today_measurement_summary() == Result.error(
-        "今日检测统计读取失败。"
-    )
-    assert not controller.is_monitoring_active()
+    # 原有请求模型参数继续返回 422。
+    for query in (
+        {"review_status": "invalid"}, {"page": 0}, {"page_size": 0},
+        {"text_match_mode": "like"}, {"text_match_mode": "EXACT"}, {"text_match_mode": ""},
+    ):
+        assert client.get("/api/v1/records", params=query).status_code == 422
 
+    # 日期顺序与文字位数保留普通业务失败。
+    response = client.get("/api/v1/records", params={"start_date": "2026-09-29", "end_date": "2026-09-28"})
+    assert response.status_code == 400
+    assert response.json()["message"] == "开始日期不能晚于结束日期。"
+    for text_length in (0, 4, 7):
+        response = client.get("/api/v1/records", params={"text_length": text_length})
+        assert response.status_code == 400
+        assert response.json()["message"] == "文字位数无效，请选择全部、20 位、8 位、3 位或 2 位。"
+    service.list_records.assert_not_called()
 
-def test_history_parameters_and_review_failure(controller_services) -> None:
-    """验证历史查询参数和重复复核错误转换。
+    # 空白周期编号不进入详情和复核服务。
+    for method, url, expected_status in (
+        ("GET", "/api/v1/records/%20%20", 400),
+        ("POST", "/api/v1/records/%20%20/review", 409),
+    ):
+        response = client.request(method, url, json={} if method == "POST" else None)
+        assert response.status_code == expected_status
+        assert response.json()["message"] == "Session ID 不能为空。"
+    service.get_record.assert_not_called()
+    service.complete_review.assert_not_called()
 
-    Args:
-        controller_services: 控制器及三个业务服务。
-
-    Returns:
-        None  # 非法参数和已复核记录均返回失败结果
-    """
-    controller = controller_services[0]
-    measurement_record_service = controller_services[2]
-    assert not controller.list_measurement_records("invalid").success
-    assert controller.list_measurement_records(page=0) == Result.error("分页参数无效。")
-    assert controller.list_measurement_records(page_size=0) == Result.error("分页参数无效。")
-    assert controller.list_measurement_records(
-        start_date=date(2026, 9, 29), end_date=date(2026, 9, 28)
-    ) == Result.error("开始日期不能晚于结束日期。")
-    assert not controller.get_measurement_record("  ").success
-    assert not controller.complete_measurement_review("  ").success
-    measurement_record_service.list_records.assert_not_called()
-    measurement_record_service.get_record.assert_not_called()
-    measurement_record_service.complete_review.assert_not_called()
-
-    # 拒绝非法文字选项，保持服务未调用。
-    for text_match_mode in ("like", "EXACT", ""):
-        result = controller.list_measurement_records(text_match_mode=text_match_mode)
-        assert result == Result.error("文字匹配方式无效，请选择包含或精确。")
-    for text_length in (0, 4, 7, "8"):
-        result = controller.list_measurement_records(text_length=text_length)
-        assert result == Result.error(
-            "文字位数无效，请选择全部、20 位、8 位、3 位或 2 位。"
-        )
-    measurement_record_service.list_records.assert_not_called()
-
-    # 合法查询原样转发筛选条件。
-    measurement_record_service.list_records.return_value = {
+    # 合法筛选保留日期对象和未标准化的查询文字。
+    service.list_records.return_value = {
         "records": [{"session_id": "session-1"}],
         "page": 2,
         "page_size": 20,
         "total": 21,
         "total_pages": 2,
     }
-    start_date = date(2026, 9, 27)
-    end_date = date(2026, 9, 28)
-    result = controller.list_measurement_records(
-        "pending",
-        "1",
-        2,
-        20,
-        start_date=start_date,
-        end_date=end_date,
-        text_query=" 2926\t215c ",
-        text_match_mode="exact",
-        text_length=8,
+    response = client.get("/api/v1/records", params={
+        "review_status": "pending",
+        "machine_id": "1",
+        "page": 2,
+        "start_date": "2026-09-27",
+        "end_date": "2026-09-28",
+        "text_query": " 2926\t215c ",
+        "text_match_mode": "exact",
+        "text_length": "8",
+    })
+    assert response.status_code == 200
+    assert response.json()["data"] == service.list_records.return_value
+    service.list_records.assert_called_once_with(
+        "pending", "1", 2, 20, date(2026, 9, 27), date(2026, 9, 28),
+        text_query=" 2926\t215c ", text_match_mode="exact", text_length=8,
     )
-    assert result.success
-    assert result.data == measurement_record_service.list_records.return_value
-    measurement_record_service.list_records.assert_called_once_with(
-        "pending",
-        "1",
-        2,
-        20,
-        start_date,
-        end_date,
-        text_query=" 2926\t215c ",
-        text_match_mode="exact",
-        text_length=8,
+    client.get("/api/v1/records")
+    service.list_records.assert_called_with(
+        None, None, 1, 20, None, None, text_query=None, text_match_mode="contains", text_length=None,
     )
 
-    # 未传文字参数的旧调用继续使用默认选项。
-    controller.list_measurement_records()
-    measurement_record_service.list_records.assert_called_with(
-        None,
-        None,
-        1,
-        20,
-        None,
-        None,
-        text_query=None,
-        text_match_mode="contains",
-        text_length=None,
-    )
-
-    # 重复复核转换为普通失败。
-    review_error = MeasurementReviewAlreadyCompletedError("该记录已完成复核。")
-    measurement_record_service.complete_review.side_effect = review_error
-    result = controller.complete_measurement_review(" session-1 ", None)
-    assert result == Result.error("该记录已完成复核。", data=True)
-    measurement_record_service.complete_review.assert_called_once_with(
-        "session-1", None
-    )
-
-    # 普通复核错误不要求界面刷新详情。
-    measurement_record_service.complete_review.side_effect = (
-        MeasurementRecordServiceError("人工复核保存失败")
-    )
-    result = controller.complete_measurement_review("session-1", None)
-    assert result == Result.error("人工复核保存失败")
+    # 重复复核保留 data=True，普通错误保持 data=None。
+    for error, expected_data in (
+        (MeasurementReviewAlreadyCompletedError("该记录已完成复核。"), True),
+        (MeasurementRecordServiceError("人工复核保存失败"), None),
+    ):
+        service.complete_review.side_effect = error
+        response = client.post("/api/v1/records/%20session-1%20/review", json={})
+        assert response.status_code == 409
+        assert response.json() == {"success": False, "data": expected_data, "message": str(error)}
+        service.complete_review.assert_called_with("session-1", None)
 
 
-def test_history_and_abnormal_service_errors_become_results(
-    controller_services,
-) -> None:
-    """验证历史及异常事件的预期故障返回失败结果。
+@pytest.mark.parametrize(
+    ("service_index", "method_name", "url", "error_type"),
+    (
+        (1, "list_machines", "/api/v1/machines", MachineServiceError),
+        (2, "get_daily_summary", "/api/v1/records/summary", MeasurementRecordServiceError),
+        (2, "list_record_machines", "/api/v1/records/machines", MeasurementRecordServiceError),
+        (2, "list_records", "/api/v1/records", MeasurementRecordServiceError),
+        (2, "get_record", "/api/v1/records/session-1", MeasurementRecordServiceError),
+        (3, "list_events", "/api/v1/abnormal-events", AbnormalEventServiceError),
+        (3, "list_machine_ids", "/api/v1/abnormal-events/machines", AbnormalEventServiceError),
+        (3, "get_event", "/api/v1/abnormal-events/3", AbnormalEventServiceError),
+    ),
+)
+def test_service_errors_become_business_responses(api_services, service_index, method_name, url, error_type):
+    """验证各查询入口仅转换对应预期业务错误。
 
     Args:
-        controller_services: 控制器及三个业务服务。
+        api_services: 客户端和三个业务服务。
+        service_index: 服务在夹具中的位置。
+        method_name: 抛出错误的方法。
+        url: 请求路径。
+        error_type: 预期业务异常类型。
 
     Returns:
-        None  # 业务异常没有传入界面
+        None  # HTTP 400 与原始业务提示保持一致
     """
-    controller = controller_services[0]
-    measurement_record_service = controller_services[2]
-    abnormal_event_service = controller_services[3]
-    measurement_record_service.get_record.side_effect = (
-        MeasurementRecordServiceError("历史详情读取失败")
-    )
-    abnormal_event_service.list_events.side_effect = AbnormalEventServiceError(
-        "异常事件读取失败"
-    )
-    assert controller.get_measurement_record("session-1") == Result.error("历史详情读取失败")
-    assert controller.list_abnormal_events(" 1 ", " session-1 ") == Result.error(
-        "异常事件读取失败",
-    )
-    abnormal_event_service.list_events.assert_called_once_with(
-        "1", "session-1", start_date=None, end_date=None, handling_status=None, page=None, page_size=20,
-    )
+    client = api_services[0]
+    getattr(api_services[service_index], method_name).side_effect = error_type("业务读取失败")
+    response = client.get(url)
+    assert response.status_code == 400
+    assert response.json() == {"success": False, "data": None, "message": "业务读取失败"}
+    assert not client.app.state.runtime_host.is_active
 
 
-def test_simple_requests_forward_service_data(controller_services) -> None:
-    """验证其余查询、复核及删除接口转发服务结果。
+def test_simple_requests_forward_service_data(api_services):
+    """验证历史、异常详情、空筛选和成功复核。
 
     Args:
-        controller_services: 控制器及三个业务服务。
+        api_services: 客户端和三个业务服务。
 
     Returns:
-        None  # 查询数据与写入结果返回给界面
+        None  # 原数据返回，周期清理和空筛选转换生效
     """
-    controller = controller_services[0]
-    machine_service = controller_services[1]
-    measurement_record_service = controller_services[2]
-    abnormal_event_service = controller_services[3]
-    measurement_record_service.list_record_machines.return_value = {
-        "machines": [{"machine_id": "1"}],
-    }
-    measurement_record_service.get_record.return_value = {
-        "record": {"session_id": "session-1"},
-    }
-    abnormal_event_service.list_machine_ids.return_value = {"machine_ids": ["1"]}
-    abnormal_event_service.list_events.return_value = {
-        "events": [{"abnormal_event_id": 3}],
-    }
-    abnormal_event_service.get_event.return_value = {
-        "event": {"abnormal_event_id": 3},
-    }
+    client, _, records, events = api_services
+    records.list_record_machines.return_value = {"machines": [{"machine_id": "1"}]}
+    records.get_record.return_value = {"record": {"session_id": "session-1"}}
+    events.list_machine_ids.return_value = {"machine_ids": ["1"]}
+    events.list_events.return_value = {"events": [{"abnormal_event_id": 3}]}
+    events.get_event.return_value = {"event": {"abnormal_event_id": 3}}
 
-    # 将服务查询数据统一放入成功结果。
-    assert controller.list_record_machines().data == {"machines": [{"machine_id": "1"}]}
-    assert controller.get_measurement_record(" session-1 ").data == {
-        "record": {
-            "session_id": "session-1",
-        },
-    }
-    assert controller.list_abnormal_event_machine_ids().data == {"machine_ids": ["1"]}
-    assert controller.list_abnormal_events().data == {
-        "events": [{"abnormal_event_id": 3}],
-    }
-    assert controller.get_abnormal_event(3).data == {"event": {"abnormal_event_id": 3}}
-    measurement_record_service.get_record.assert_called_once_with("session-1")
+    # 查询入口保持服务返回的数据结构。
+    for url, expected in (
+        ("/api/v1/records/machines", records.list_record_machines.return_value),
+        ("/api/v1/records/%20session-1%20", records.get_record.return_value),
+        ("/api/v1/abnormal-events/machines", events.list_machine_ids.return_value),
+        ("/api/v1/abnormal-events", events.list_events.return_value),
+        ("/api/v1/abnormal-events/3", events.get_event.return_value),
+    ):
+        response = client.get(url)
+        assert response.status_code == 200
+        assert response.json()["data"] == expected
+    records.get_record.assert_called_once_with("session-1")
 
-    # 将成功的复核和删除转换为统一结果。
-    assert controller.complete_measurement_review(" session-1 ").success
-    assert controller.delete_machine(1).success
-    measurement_record_service.complete_review.assert_called_once_with(
-        "session-1", None
-    )
-    machine_service.delete_machine.assert_called_once_with(1)
+    # 异常事件同时清理机器、周期筛选并把空白转换为 None。
+    for machine_id, session_id, expected_machine, expected_session in (
+        (" 1 ", " session-1 ", "1", "session-1"), (" ", " ", None, None),
+    ):
+        client.get("/api/v1/abnormal-events", params={"machine_id": machine_id, "session_id": session_id})
+        events.list_events.assert_called_with(
+            expected_machine, expected_session, start_date=None, end_date=None,
+            handling_status=None, page=1, page_size=20,
+        )
+
+    # 复核成功不附加数据，人工编辑文字原样传递。
+    response = client.post("/api/v1/records/%20session-1%20/review", json={"edited_text": " 人工文字 "})
+    assert response.status_code == 200
+    assert response.json()["data"] is None
+    records.complete_review.assert_called_once_with("session-1", " 人工文字 ")
+
+    # 缺失历史和异常记录继续返回 404。
+    records.get_record.return_value = {"record": None}
+    events.get_event.return_value = {"event": None}
+    assert client.get("/api/v1/records/missing").status_code == 404
+    assert client.get("/api/v1/abnormal-events/3").status_code == 404
 
 
-def test_unexpected_service_error_is_not_hidden(controller_services) -> None:
-    """验证未知服务错误继续暴露给调用者。
+def test_unexpected_service_error_is_not_hidden(api_services):
+    """验证未知异常进入系统错误处理并保留响应头。
 
     Args:
-        controller_services: 控制器及三个业务服务。
+        api_services: 客户端和三个业务服务。
 
     Returns:
-        None  # 未知程序错误没有被转换为业务失败结果
+        None  # HTTP 500 不包含底层异常且保留安全与来源头
     """
-    controller = controller_services[0]
-    machine_service = controller_services[1]
+    client, machine_service, _, _ = api_services
     machine_service.list_machines.side_effect = RuntimeError("程序错误")
-    with pytest.raises(RuntimeError, match="程序错误"):
-        controller.list_machines()
+    response = client.get("/api/v1/machines", headers={"Origin": "http://localhost:1420"})
+    assert response.status_code == 500
+    assert response.json()["message"] == "服务处理失败，请查看本机日志后重试。"
+    assert "程序错误" not in response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["access-control-allow-origin"] == "http://localhost:1420"

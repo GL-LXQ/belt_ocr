@@ -17,7 +17,9 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from src.controller.controller import AppController
+from fastapi.testclient import TestClient
+from runtime.runtime_host import RuntimeHost
+from src.api.app import create_app
 
 from repo.abnormal_event_repo import AbnormalEventRepo
 
@@ -136,7 +138,7 @@ def test_service_filters_events_and_preserves_reason(
 @pytest.mark.skipif(not hasattr(system_time, "tzset"), reason="当前系统不支持测试进程切换本地时区")
 def test_service_combines_local_record_dates_machine_and_session(
     abnormal_event_service: AbnormalEventService,
-    event_controller: AppController,
+    event_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     timezone_name: str,
     selected_date: date,
@@ -147,7 +149,7 @@ def test_service_combines_local_record_dates_machine_and_session(
 
     Args:
         abnormal_event_service: 使用临时数据库的异常事件服务。
-        event_controller: 使用该服务的真实控制器。
+        event_client: 使用该服务的真实 API 客户端。
         monkeypatch: pytest 提供的环境变量替换工具。
         timezone_name: 测试进程使用的本地时区。
         selected_date: 需要查询的本地自然日。
@@ -178,12 +180,15 @@ def test_service_combines_local_record_dates_machine_and_session(
             ):
                 repo.insert(timestamp, machine_id, session_id, "测量周期超时", "{}")
 
-            # 控制器保留原有空白清理，日期条件在数据库中与机器组合。
-            result = event_controller.list_abnormal_events(
-                " 1 ", " ", start_date=selected_date, end_date=selected_date
-            )
-            assert result.success
-            assert [event["session_id"] for event in result.data["events"]] == [
+            # API 清理空白筛选，日期条件在数据库中与机器组合。
+            response = event_client.get("/api/v1/abnormal-events", params={
+                "machine_id": " 1 ",
+                "session_id": " ",
+                "start_date": selected_date.isoformat(),
+                "end_date": selected_date.isoformat(),
+            })
+            assert response.status_code == 200
+            assert [event["session_id"] for event in response.json()["data"]["events"]] == [
                 "upper-inside", "tie", "middle", "lower"
             ]
             all_machines = abnormal_event_service.list_events(start_date=selected_date, end_date=selected_date)
@@ -317,26 +322,32 @@ def test_summary_limits_length_without_changing_saved_payload(abnormal_event_ser
 
 
 @pytest.fixture
-def event_controller(abnormal_event_service: AbnormalEventService) -> AppController:
-    """建立可以读取真实异常记录和机器名称的控制器。
+def event_client(abnormal_event_service: AbnormalEventService, tmp_path: Path):
+    """建立直接访问异常事件服务的回环客户端。
 
     Args:
-        abnormal_event_service: 已保存异常事件的服务。
+        abnormal_event_service: 临时数据库中的异常事件服务。
+        tmp_path: pytest 临时目录。
 
     Returns:
-        返回示例：
-            AppController(...)  # 提供机器 1 的名称，机器 2 使用编号回退
+        TestClient(...)  # 已认证且不启动设备的客户端
     """
-    machine_service = Mock()
-    machine_service.list_machines.return_value = {
-        "machines": [
-            {
-                "id": 1,  # 机器编号
-                "machine_name": "一号皮带机",  # 机器名称
-            },
-        ],
-    }
-    return AppController(machine_service, Mock(), abnormal_event_service, Path("config"))
+    token = "abnormal-service-test-token-00000000000000"
+    application = create_app(
+        tmp_path,
+        token=token,
+        machine_service=Mock(),
+        measurement_record_service=Mock(),
+        abnormal_event_service=abnormal_event_service,
+        runtime_host=RuntimeHost(tmp_path, lambda: {"machines": []}),
+    )
+    with TestClient(
+        application,
+        base_url="http://127.0.0.1",
+        client=("127.0.0.1", 51002),
+        headers={"Authorization": f"Bearer {token}"},
+    ) as client:
+        yield client
 
 
 
