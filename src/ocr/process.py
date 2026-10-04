@@ -1,5 +1,6 @@
 """管理独立 OCR 进程、整轮期限和 Windows 进程所有权。"""
 
+import asyncio
 import ctypes
 import logging
 import multiprocessing
@@ -7,6 +8,7 @@ import os
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .worker import run_ocr_worker
@@ -42,6 +44,43 @@ class OcrProcessError(RuntimeError):
 
 class OcrAbortedError(RuntimeError):
     """表示运行生命周期主动结束 OCR。"""
+
+
+@dataclass
+class OcrOperation:
+    """保存实际 OCR 调用及其载荷，不持有事件循环对象。"""
+
+    callback: object  # 本次实际调用
+    arguments: tuple  # 实际调用持有的载荷
+    machine_id: str | None  # 所属机器编号
+    session_id: str | None  # 所属周期编号
+    detached: threading.Event  # 全局清理失败后的业务脱离通知
+    finished: threading.Event = field(default_factory=threading.Event)  # 实际调用已结束
+    thread: threading.Thread | None = None  # OCR 专属执行线程
+    result: object = None  # 尚未交付的结果
+    error: BaseException | None = None  # 实际调用异常
+
+    def execute(self):
+        """执行一次 OCR 调用并保存真实完成状态。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 结果或异常已保存，载荷已释放
+        """
+        try:
+            self.result = self.callback(*self.arguments)
+        except BaseException as error:
+            self.error = error
+        finally:
+            # 真实调用结束后释放函数及输入载荷。
+            self.callback = None
+            self.arguments = ()
+            if self.detached.is_set():
+                self.result = None
+                self.error = None
+            self.finished.set()
 
 
 def create_windows_job(process_handle):
@@ -145,6 +184,91 @@ class OcrProcess:
         self._session_id = None
         self._request_active = False
 
+        # 保留实际调用和未关闭的进程所有权资源。
+        self.operation = None
+        self._process = None
+        self._job = None
+        self._detached = threading.Event()
+
+    async def run_operation(self, callback, *arguments):
+        """使用 OCR 专属线程执行调用，普通取消等待真实操作结束。
+
+        Args:
+            callback: OCR 初始化或整轮识别函数。
+            arguments: 传给 OCR 函数的参数。
+
+        Returns:
+            None  # 初始化调用完成
+            []  # 识别调用返回的结果示例
+        """
+        with self._lock:
+            self._raise_if_unavailable()
+            if self.operation is not None and not self.operation.finished.is_set():
+                raise RuntimeError("OCR 仍有实际调用未结束")
+            operation = OcrOperation(callback, arguments, self._machine_id, self._session_id, self._detached)
+            self.operation = operation
+            operation.thread = threading.Thread(target=operation.execute, name="ocr-operation", daemon=True)
+            operation.thread.start()
+
+        # 仅在所属事件循环中读取结果，通信线程不投递异步回调。
+        cancelled = False
+        while not operation.finished.is_set():
+            if self._detached.is_set() or self.cleanup_error is not None:
+                self._detached.set()
+                raise OcrAbortedError("OCR 回收失败，已结束业务等待")
+            try:
+                await asyncio.sleep(0.01)
+            except asyncio.CancelledError:
+                cancelled = True
+
+        # 已脱离业务的结果不再返回给周期处理流程。
+        if self._detached.is_set() or self.cleanup_error is not None:
+            operation.result = None
+            raise OcrAbortedError("OCR 回收失败，已丢弃迟到结果")
+        if operation.error is not None:
+            if cancelled:
+                asyncio.current_task().cancel()
+            raise operation.error
+        if cancelled:
+            operation.result = None
+            raise asyncio.CancelledError
+        result = operation.result
+        operation.result = None
+        return result
+
+    def detach_failed_operation(self, error):
+        """在全局 OCR 回收失败后解除业务等待并保留实际操作。
+
+        Args:
+            error: 已确认的 OCR 资源回收错误。
+
+        Returns:
+            None  # 禁止新请求，实际调用及资源仍由管理器持有
+        """
+        self.request_abort()
+        with self._lock:
+            if self.cleanup_error is None:
+                self.cleanup_error = error
+            self._detached.set()
+
+    def has_pending_operation(self, machine_id, session_id):
+        """查询所属周期是否仍有真实 OCR 调用占用载荷。
+
+        Args:
+            machine_id: 所属机器编号。
+            session_id: 所属周期编号。
+
+        Returns:
+            True  # 对应实际调用尚未结束
+        """
+        operation = self.operation
+        return (
+            operation is not None
+            and operation.machine_id == machine_id
+            and operation.session_id == session_id
+            and not operation.finished.is_set()
+        )
+
     def initialize(self):
         """启动进程并在有限期限内等待模型就绪。
 
@@ -221,11 +345,13 @@ class OcrProcess:
             yield
         finally:
             with self._lock:
-                self._request_active = False
-                self._deadline = None
-                self._phase = "idle"
-                self._machine_id = None
-                self._session_id = None
+                # 脱离业务后仍保留实际调用的请求身份。
+                if self.operation is None or self.operation.finished.is_set():
+                    self._request_active = False
+                    self._deadline = None
+                    self._phase = "idle"
+                    self._machine_id = None
+                    self._session_id = None
 
     def recognize_images(self, images):
         """逐帧发送纯图像数据并读取整轮有序结果。
@@ -300,15 +426,59 @@ class OcrProcess:
             None  # 子进程、通信和监督线程已结束，否则抛出清理错误
         """
         self.request_abort()
+        if self.cleanup_error is not None:
+            raise self.cleanup_error
+        cleanup_deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
         with self._lock:
             supervisor = self._supervisor
         if supervisor is None:
+            operation = self.operation
+            if operation is not None:
+                operation.thread.join(max(0, cleanup_deadline - time.monotonic()))
+                if operation.thread.is_alive():
+                    self.cleanup_error = RuntimeError("OCR 实际调用未在清理期限内结束")
+                    raise self.cleanup_error
             return
         supervisor.join(CLEANUP_TIMEOUT_SECONDS + 0.5)
-        if supervisor.is_alive():
-            raise RuntimeError("OCR 监督线程未在清理期限内退出")
         if self.cleanup_error is not None:
             raise self.cleanup_error
+        if supervisor.is_alive():
+            raise RuntimeError("OCR 监督线程未在清理期限内退出")
+
+    async def close_async(self):
+        """在回收预算内等待 OCR 自有线程，不占用默认执行器。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 已确认实际线程退出，否则报告清理失败
+        """
+        self.request_abort()
+        cleanup_deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS + 0.5
+        with self._lock:
+            thread = self._supervisor
+            if thread is None and self.operation is not None:
+                thread = self.operation.thread
+
+        # 监督线程执行资源回收，当前循环只等待其状态。
+        cancelled = False
+        while thread is not None and thread.is_alive():
+            if self.cleanup_error is not None:
+                raise self.cleanup_error
+            if time.monotonic() >= cleanup_deadline:
+                self.cleanup_error = RuntimeError("OCR 实际线程未在清理期限内退出")
+                raise self.cleanup_error
+            try:
+                await asyncio.sleep(0.01)
+            except asyncio.CancelledError:
+                cancelled = True
+
+        # 线程退出后读取同一次清理结果，再处理外部取消。
+        if self.cleanup_error is not None:
+            raise self.cleanup_error
+        if cancelled:
+            raise asyncio.CancelledError
 
     def _raise_if_unavailable(self):
         """优先抛出已经固定的故障，再检查主动中止。
@@ -391,6 +561,7 @@ class OcrProcess:
             context = multiprocessing.get_context("spawn")
             self._connection, child_connection = context.Pipe()
             process = context.Process(target=self.worker, args=(child_connection, self.config_path), name="belt-ocr")
+            self._process = process
             process.start()
             self.process_id = process.pid
             child_connection.close()
@@ -399,6 +570,7 @@ class OcrProcess:
             # 先建立 Windows 所有权，再允许 worker 加载模型。
             if os.name == "nt":
                 job = create_windows_job(process.sentinel)
+                self._job = job
             self._raise_if_unavailable()
             self._connection.send(("start",))
             self._transport_ready.set()
@@ -426,6 +598,8 @@ class OcrProcess:
                     if not kernel.CloseHandle(job):
                         self.cleanup_error = ctypes.WinError(ctypes.get_last_error())
                         logger.error("关闭 OCR Job 失败：%s", self.cleanup_error)
+                    else:
+                        self._job = None
                 if process is not None and process.pid is not None:
                     if process.is_alive():
                         process.terminate()
@@ -438,11 +612,24 @@ class OcrProcess:
 
                 # 通信调用结束后才关闭本端，避免重用仍在操作的句柄。
                 if not self._communication_finished.wait(max(0, cleanup_deadline - time.monotonic())):
-                    raise RuntimeError("OCR 通信线程未在清理期限内结束")
+                    self.cleanup_error = RuntimeError("OCR 通信线程未在清理期限内结束")
+                    logger.error("%s", self.cleanup_error)
+                    # 保留唯一收尾线程，在迟到通信结束后关闭端点。
+                    self._communication_finished.wait()
+                operation = self.operation
+                if operation is not None and not operation.finished.wait(max(0, cleanup_deadline - time.monotonic())):
+                    self.cleanup_error = self.cleanup_error or RuntimeError("OCR 实际调用未在清理期限内结束")
+                    operation.finished.wait()
+                if operation is not None:
+                    operation.thread.join(CLEANUP_TIMEOUT_SECONDS)
+                    if operation.thread.is_alive():
+                        raise RuntimeError("OCR 实际调用线程尚未退出")
+                    operation.result = None
                 if self._connection is not None:
                     self._connection.close()
                 if process is not None and process.pid is not None:
                     process.close()
+                    self._process = None
             except Exception as error:
                 self.cleanup_error = error
                 logger.exception("OCR 资源清理失败")

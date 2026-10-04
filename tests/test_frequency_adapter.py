@@ -207,7 +207,7 @@ async def test_machine_collects_three_readings_before_close(
         config=config,
         camera=SimpleNamespace(inform_capture_workflow_stop=stop_capture_workflow),
         frequency_adapter=adapter,
-        text_recognizer=SimpleNamespace(),
+        text_recognizer=SimpleNamespace(has_pending_operation=lambda *arguments: False),
         database=SimpleNamespace(),
         publish_event=publish_event,
         notify_measurement_progress=None,

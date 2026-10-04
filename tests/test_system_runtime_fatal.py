@@ -1,6 +1,8 @@
 """验证运行时故障登记和退出资源释放。"""
 
 import asyncio
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -176,7 +178,7 @@ async def test_ocr_root_survives_audit_and_cleanup_errors(tmp_path):
     runtime, machine, session = create_storage_runtime(tmp_path)
     root = OcrProcessError("整轮硬超时", phase="execution", machine_id="1", session_id=session.session_id, timed_out=True)
     runtime.database.save_abnormal_event = Mock(side_effect=OSError("审计写入失败"))
-    runtime.text_recognizer.close = Mock(side_effect=RuntimeError("子进程回收失败"))
+    runtime.text_recognizer.close_async = AsyncMock(side_effect=RuntimeError("子进程回收失败"))
     runtime.handle_system_failure(root)
     shutdown_task = runtime.shutdown_task
     runtime.handle_system_failure(root)
@@ -187,7 +189,7 @@ async def test_ocr_root_survives_audit_and_cleanup_errors(tmp_path):
     assert runtime.cleanup_failed
     assert any("子进程回收失败" in item for item in runtime.cleanup_diagnostics)
     runtime.database.save_abnormal_event.assert_called_once()
-    runtime.text_recognizer.close.assert_called_once()
+    runtime.text_recognizer.close_async.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -212,3 +214,72 @@ async def test_idle_ocr_failure_is_audited_without_source_cycle(tmp_path):
     assert len(events) == 1
     assert events[0][0:3] == ("", None, "空闲进程退出")
     assert not runtime.accepting_signals
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["initialization", "idle", "failed_cycle", "running_cycle"])
+async def test_blocked_ocr_audit_allows_device_stop_before_database_close(tmp_path, phase):
+    """系统审计阻塞时先停止独立设备，数据库等待审计完成。
+
+    Args:
+        tmp_path: 临时数据库目录。
+        phase: 无源周期、已失败周期或运行中周期。
+
+    Returns:
+        None  # 审计阻塞期间设备已停止，数据库仍可用
+    """
+    from test_machine_direct_storage import create_storage_runtime
+
+    # 审计占满默认执行器时，OCR 回收也不能在同一执行器排队。
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+    runtime, machine, session = create_storage_runtime(tmp_path)
+    if phase == "failed_cycle":
+        await machine.handle_session_failure(session, "此前周期失败")
+        await machine.cycles[session.session_id].failure_audit_task
+    elif phase in {"initialization", "idle"}:
+        machine.cycles.clear()
+        machine.active_session_id = None
+
+    # 暂停异常写入，保留真实数据库写入及关闭流程。
+    entered = threading.Event()
+    release = threading.Event()
+    original_save = runtime.database.save_abnormal_event
+
+    def save_after_release(*arguments, **keyword_arguments):
+        """在测试放行后执行真实异常写入。
+
+        Args:
+            arguments: 异常写入位置参数。
+            keyword_arguments: 周期身份及审计载荷。
+
+        Returns:
+            None  # 异常已保存
+        """
+        entered.set()
+        assert release.wait(5)
+        original_save(*arguments, **keyword_arguments)
+
+    runtime.database.save_abnormal_event = Mock(side_effect=save_after_release)
+    runtime.database.close = Mock(wraps=runtime.database.close)
+    runtime.modbus_client = SimpleNamespace(disconnect=AsyncMock())
+    source_id = session.session_id if phase.endswith("cycle") else None
+    failure = OcrProcessError("OCR 故障", phase=phase, machine_id="1" if source_id else None, session_id=source_id)
+    try:
+        runtime.handle_system_failure(failure)
+        async with asyncio.timeout(2):
+            while not entered.is_set() or not machine.camera.stop.called:
+                await asyncio.sleep(0.005)
+        runtime.modbus_client.disconnect.assert_awaited_once()
+        runtime.database.close.assert_not_called()
+        assert not runtime.shutdown_task.done()
+        assert runtime.failure is failure
+
+        # 放行审计后完成数据库关闭，重复故障不再写入。
+        runtime.handle_system_failure(failure)
+        release.set()
+        await asyncio.wait_for(runtime.stop(), 2)
+        runtime.database.save_abnormal_event.assert_called_once()
+        runtime.database.close.assert_called_once()
+    finally:
+        release.set()
+        await runtime.stop()

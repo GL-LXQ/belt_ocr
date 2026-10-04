@@ -18,6 +18,7 @@ from ocr import process as process_module
 from ocr.process import OcrAbortedError, OcrProcess, OcrProcessError
 from ocr_workers import fake_ocr_worker, run_owned_test_parent
 from text_recognizer import OCRResourceWaitTimeoutError, TextRecognizer
+from unittest.mock import Mock
 
 
 def create_manager(tmp_path, mode="echo", **options):
@@ -81,6 +82,86 @@ def assert_closed(manager):
     assert manager._closed.is_set()
     assert manager._communication_finished.is_set()
     assert not manager._supervisor.is_alive()
+
+
+def test_failed_cleanup_retains_real_communication_until_late_completion(tmp_path, monkeypatch):
+    """回收失败后退出 asyncio.run，迟到通信仍由原监督线程关闭。
+
+    Args:
+        tmp_path: 假 worker 的临时目录。
+        monkeypatch: 缩短测试内部清理等待。
+
+    Returns:
+        None  # 阻塞解除前业务循环已退出，解除后通信和线程全部回收
+    """
+    manager = create_manager(tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+    monkeypatch.setattr(process_module, "CLEANUP_TIMEOUT_SECONDS", 0.05)
+
+    async def run_blocked_round():
+        """初始化真实子进程，并阻塞父进程结果读取。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 已确认清理失败，业务等待结束
+        """
+        await manager.run_operation(manager.initialize)
+        connection = manager._connection
+
+        def receive_after_release():
+            """测试放行后才读取真实通信端点。
+
+            Args:
+                无外部参数。
+
+            Returns:
+                tuple()  # 真实消息或端点关闭异常
+            """
+            entered.set()
+            assert release.wait(5)
+            return connection.recv()
+
+        manager._connection = Mock(wraps=connection)
+        manager._connection.recv.side_effect = receive_after_release
+        with manager.request("1", "blocked-round", 0.1):
+            with pytest.raises(OcrAbortedError, match="回收失败"):
+                await manager.run_operation(manager.recognize_images, [("frame", 1, 1, b"a")])
+        assert entered.is_set()
+        assert manager.cleanup_error is not None
+        assert manager.has_pending_operation("1", "blocked-round")
+        manager._connection.close.assert_not_called()
+
+    try:
+        # asyncio.run 返回时真实通信仍被阻塞，没有默认执行器残留等待。
+        asyncio.run(run_blocked_round())
+        assert not release.is_set()
+        assert manager.operation.thread.daemon
+        assert manager.operation.thread.is_alive()
+        assert manager._supervisor.is_alive()
+        with pytest.raises(RuntimeError, match="通信线程"):
+            manager.close()
+
+        # 放行后由同一个监督线程关闭端点，不再投递业务结果。
+        release.set()
+        manager.operation.thread.join(2)
+        manager._supervisor.join(2)
+        assert not manager.operation.thread.is_alive()
+        assert not manager._supervisor.is_alive()
+        assert manager._closed.is_set()
+        assert manager.operation.arguments == ()
+        assert manager.operation.result is None
+        manager._connection.close.assert_called_once()
+        assert manager.cleanup_error is not None
+    finally:
+        release.set()
+        manager.request_abort()
+        if manager.operation is not None:
+            manager.operation.thread.join(2)
+        if manager._supervisor is not None:
+            manager._supervisor.join(2)
 
 
 def test_initialize_once_reuse_and_frame_order(tmp_path):

@@ -25,7 +25,7 @@ from enums import (
 from camera.hikrobot_sdk import CameraFrame, MvsError
 from models import MeasurementSession, MeasurementFrame, RuntimeEvent, PublishEvent
 from async_utils import run_blocking_operation
-from ocr.process import OcrAbortedError
+from ocr.process import OcrAbortedError, OcrProcessError
 from text_recognizer import (
     OCRProcessingError,
     OCRResourceWaitTimeoutError,
@@ -63,6 +63,7 @@ class CycleContext:
     deadline_tasks: dict[EventType, asyncio.Task] = field(default_factory=dict)  # 本轮超时
     capture_result_pending: bool = False  # 相机帧结果尚未消费或丢弃
     ocr_result_pending: bool = False  # 识别结果中的帧尚未消费或丢弃
+    ocr_failure: OcrProcessError | None = None  # 已接收的源周期 OCR 故障
 
 
 class MachineRuntime:
@@ -711,8 +712,8 @@ class MachineRuntime:
                 )
             return
 
-        # 当前测量已经结束时，忽略之后到达的结果。
-        if session.state != SessionState.RUNNING:
+        # 当前测量已经结束或绑定 OCR 故障时，忽略之后到达的结果。
+        if session.state != SessionState.RUNNING or self.cycles[session.session_id].ocr_failure is not None:
             logger.warning(
                 "%s 收到已经结束测量周期的迟到结果，已忽略 "
                 "machine_id=%s session_id=%s session_state=%s event_type=%s",
@@ -955,6 +956,8 @@ class MachineRuntime:
             return
 
         # 保存本轮失败原因。
+        if cycle.ocr_failure is not None:
+            failure_reason = str(cycle.ocr_failure)
         session.errors.append(failure_reason)
 
         # 将当前测量标记为失败，并记录结束时间。
@@ -1066,6 +1069,10 @@ class MachineRuntime:
         if cycle is None or self.active_session_id == session_id:
             return
         if cycle.session.state not in {SessionState.COMMITTED, SessionState.FAILED}:
+            return
+
+        # 业务等待结束后仍保留真实 OCR 调用占用的周期容量。
+        if self.text_recognizer.has_pending_operation(self.machine_config.machine_id, session_id):
             return
 
         # 线程、交付和待消费帧仍占用所属容量。
@@ -1374,8 +1381,7 @@ class MachineRuntime:
                                 session.session_id,
                                 self.config.ocr_result_timeout_ms / 1000,
                             ):
-                                result = await run_blocking_operation(
-                                    self.text_recognizer.recognize_qualified_frames,
+                                result = await self.text_recognizer.recognize_qualified_frames_async(
                                     session.session_id,
                                     measurement_frames,
                                     qualified_frames,

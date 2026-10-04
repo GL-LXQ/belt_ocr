@@ -5,7 +5,7 @@ from collections import OrderedDict
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -128,7 +128,7 @@ class InitializingOcrRuntime(FakeRuntime):
 
         self.start_entered.set()
         try:
-            await run_blocking_operation(self.manager.initialize)
+            await self.manager.run_operation(self.manager.initialize)
         except OcrAbortedError:
             pass
 
@@ -452,6 +452,131 @@ async def test_host_keeps_ocr_root_when_cleanup_fails(tmp_path, isolated_ownersh
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("initializing", [False, True])
+async def test_host_finishes_failed_cleanup_while_real_ocr_call_remains(tmp_path, isolated_ownership, initializing):
+    """真实宿主循环结束时保留未结束的 OCR 操作、周期及设备所有权。
+
+    Args:
+        tmp_path: 临时数据库目录。
+        isolated_ownership: 隔离硬件锁。
+        initializing: 是否在初始化阶段制造残留调用。
+
+    Returns:
+        None  # 不释放阻塞也能结束宿主运行任务，迟到调用不再交付业务
+    """
+    from ocr.process import OcrProcessError
+    from test_machine_direct_storage import create_background_runtime
+
+    entered = Event()
+    release = Event()
+    resources = {}
+
+    def block_operation(*arguments):
+        """持有实际 OCR 调用，直到测试明确放行。
+
+        Args:
+            arguments: 初始化或识别参数。
+
+        Returns:
+            None  # 测试放行后返回的迟到结果
+        """
+        entered.set()
+        assert release.wait(10)
+
+    def create_runtime(configuration, *, hardware_lock, ocr_config_path):
+        """在真实宿主线程内创建运行时及测试机器。
+
+        Args:
+            configuration: 宿主传来的配置替身。
+            hardware_lock: 宿主已经取得的设备锁。
+            ocr_config_path: 宿主传来的 OCR 路径。
+
+        Returns:
+            SystemRuntime(...)  # 保留真实故障、停止及存储流程
+        """
+        runtime, machine = create_background_runtime(tmp_path / "runtime")
+        runtime.hardware_lock = hardware_lock
+        runtime.runtime_loop = asyncio.get_running_loop()
+        runtime.text_recognizer = machine.text_recognizer
+        runtime.modbus_client = SimpleNamespace(disconnect=AsyncMock())
+        recognizer = runtime.text_recognizer
+        recognizer.initialize = block_operation
+        recognizer.recognize_qualified_frames = block_operation
+        recognizer.close_async = AsyncMock(side_effect=RuntimeError("测试 OCR 回收失败"))
+        resources.update(runtime=runtime, machine=machine, manager=recognizer.ocr_process)
+
+        async def start(*callbacks):
+            """进入真实 OCR 异步接口，跳过现场硬件初始化。
+
+            Args:
+                callbacks: 宿主状态回调。
+
+            Returns:
+                None  # 测试运行已开始或初始化已中止
+            """
+            if initializing:
+                await recognizer.initialize_async()
+            else:
+                runtime.has_started = True
+                await runtime.handle_start("1")
+
+        runtime.start = start
+        return runtime
+
+    host = RuntimeHost(
+        tmp_path,
+        lambda: {"machines": [MACHINE]},
+        runtime_factory=create_runtime,
+        configuration_loader=lambda directory: object(),
+    )
+    try:
+        await host.start()
+        await wait_until(entered.is_set)
+        runtime = resources["runtime"]
+        machine = resources["machine"]
+        manager = resources["manager"]
+        source_id = manager.operation.session_id
+        root = OcrProcessError("测试 OCR 原始故障", machine_id="1", session_id=source_id)
+        runtime.runtime_loop.call_soon_threadsafe(runtime.handle_system_failure, root)
+
+        # 阻塞保持不动，等待真实 asyncio.run 返回并关闭其事件循环。
+        await wait_until(lambda: host.task is None)
+        assert not release.is_set()
+        assert runtime.runtime_loop.is_closed()
+        assert manager.operation.thread.is_alive()
+        assert manager.operation.thread.daemon
+        assert host.runtime is runtime
+        assert host.cleanup_failed
+        assert host.failure == str(root)
+        assert not (await host.start()).success
+        runtime.modbus_client.disconnect.assert_awaited_once()
+        runtime.camera_sdk.close.assert_called_once()
+        assert runtime.database.anchor_connection is None
+        if not initializing:
+            assert source_id in machine.cycles
+            assert host.snapshot()["machines"][0]["inflight_count"] == 1
+            assert manager.has_pending_operation("1", source_id)
+        with pytest.raises(HardwareOwnershipError):
+            HardwareOwnershipLock().acquire()
+
+        # 迟到操作结束只更新线程状态，不访问已经关闭的循环或恢复监测。
+        release.set()
+        await asyncio.to_thread(manager.operation.thread.join, 2)
+        assert not manager.operation.thread.is_alive()
+        assert manager.operation.result is None
+        assert manager.operation.arguments == ()
+        assert host.cleanup_failed
+        await host.shutdown()
+    finally:
+        release.set()
+        if resources:
+            await asyncio.to_thread(resources["manager"].operation.thread.join, 2)
+        await host.shutdown()
+        if host.retained_lock is not None:
+            host.retained_lock.release()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("before_creation", [False, True])
 async def test_host_exit_interrupts_real_ocr_initialization(tmp_path, isolated_ownership, before_creation):
     """初始化中或 Runtime 尚未创建时退出都不会丢失中止意图。
@@ -644,7 +769,8 @@ async def test_reclaimed_failed_cycle_keeps_terminal_metadata(tmp_path):
         start_time="start", finish_time=None, errors=[], final_frequency=None, ocr_result=None,
     )
     machine = MachineRuntime.__new__(MachineRuntime)
-    machine.machine_config = SimpleNamespace(machine_name="一号机")
+    machine.machine_config = SimpleNamespace(machine_id="1", machine_name="一号机")
+    machine.text_recognizer = SimpleNamespace(has_pending_operation=lambda *arguments: False)
     machine.active_session_id = None
     machine.waiting_cycle_reset = False
     machine.cycles = {session.session_id: CycleContext(session)}

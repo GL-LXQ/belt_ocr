@@ -199,7 +199,7 @@ def create_machine(
         config=config,
         camera=camera,
         frequency_adapter=SimpleNamespace(active_session_id=None),
-        text_recognizer=SimpleNamespace(),
+        text_recognizer=SimpleNamespace(has_pending_operation=Mock(return_value=False)),
         database=database,
         publish_event=publish_event,
         notify_measurement_progress=record_progress,
@@ -4009,6 +4009,116 @@ async def test_cancelled_ocr_thread_keeps_capacity_until_actual_finish(tmp_path:
         thread_release.set()
         await machine.release_resources("测试结束")
         database.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_ocr_cleanup_preserves_encoding_and_independent_storage(tmp_path: Path):
+    """OCR 残留不阻挡已开始的保存，编码完成前保持 SDK 可用。
+
+    Args:
+        tmp_path: 临时数据库和图片目录。
+
+    Returns:
+        None  # 保存完成后关闭 SDK，残留 OCR 继续保留源周期容量
+    """
+    from ocr.process import OcrProcessError
+
+    runtime, machine, stored_session = create_storage_runtime(tmp_path)
+    encoding_started = threading.Event()
+    encoding_release = threading.Event()
+    recognition_started = threading.Event()
+    recognition_release = threading.Event()
+    original_encode = machine.camera.sdk_camera.encode_image
+
+    def encode_after_release(frame):
+        """在 SDK 保持打开时完成图片编码。
+
+        Args:
+            frame: 待保存的原始帧。
+
+        Returns:
+            b"image-one"  # 沿用测试相机生成的图片字节
+        """
+        encoding_started.set()
+        assert encoding_release.wait(5)
+        runtime.camera_sdk.close.assert_not_called()
+        return original_encode(frame)
+
+    def recognize_after_release(*arguments):
+        """保持另一轮 OCR 实际调用未结束。
+
+        Args:
+            arguments: 所属周期和图片参数。
+
+        Returns:
+            None  # 随全局故障丢弃的迟到结果
+        """
+        recognition_started.set()
+        assert recognition_release.wait(5)
+
+    # 先让第一轮正式保存停在编码中，再创建独立的 OCR 源周期。
+    machine.camera.sdk_camera.encode_image = encode_after_release
+    runtime.modbus_client = SimpleNamespace(disconnect=AsyncMock())
+    runtime.database.close = Mock(wraps=runtime.database.close)
+    recognizer = TextRecognizer()
+    machine.text_recognizer = recognizer
+    runtime.text_recognizer = recognizer
+    recognizer.close_async = AsyncMock(side_effect=RuntimeError("OCR 回收失败"))
+    recognizer.recognize_qualified_frames = recognize_after_release
+    frame = create_frame("ocr-source", "ocr-frame", b"source-image")
+    recognizer.prepare_frames_for_ocr = Mock(return_value=((frame,), (frame,)))
+    try:
+        await runtime.handle_close("1")
+        async with asyncio.timeout(2):
+            while not encoding_started.is_set():
+                await asyncio.sleep(0.005)
+        source = replace(
+            stored_session,
+            session_id="ocr-source",
+            state=SessionState.RUNNING,
+            ocr_state=OCRState.WAITING,
+            ocr_result=None,
+            errors=[],
+        )
+        cycle = CycleContext(source)
+        machine.cycles[source.session_id] = cycle
+        await machine.handle_event(RuntimeEvent(
+            EventType.CAPTURE_COMPLETED, "1", source.session_id,
+            CaptureResult((frame.camera_frame,), {}),
+        ))
+        async with asyncio.timeout(2):
+            while not recognition_started.is_set():
+                await asyncio.sleep(0.005)
+
+        # OCR 清理失败后，设备停止先执行，保存仍安全持有 SDK。
+        root = OcrProcessError("源周期 OCR 故障", machine_id="1", session_id=source.session_id)
+        runtime.handle_system_failure(root)
+        async with asyncio.timeout(2):
+            while not machine.camera.stop.called or cycle.recognition_task is not None:
+                await asyncio.sleep(0.005)
+        runtime.modbus_client.disconnect.assert_awaited_once()
+        runtime.camera_sdk.close.assert_not_called()
+        assert not runtime.shutdown_task.done()
+        runtime.database.close.assert_not_called()
+        assert source.session_id in machine.cycles
+
+        # 只放行编码，证明保存和数据库收尾不依赖残留 OCR 结束。
+        encoding_release.set()
+        await asyncio.wait_for(runtime.stop(), 2)
+        assert not recognition_release.is_set()
+        assert stored_session.state == SessionState.COMMITTED
+        assert recognizer.has_pending_operation("1", source.session_id)
+        assert source.session_id in machine.cycles
+        assert runtime.cleanup_failed
+        runtime.camera_sdk.close.assert_called_once()
+        runtime.database.close.assert_called_once()
+    finally:
+        encoding_release.set()
+        recognition_release.set()
+        await runtime.stop()
+        operation = recognizer.ocr_process.operation
+        if operation is not None:
+            await asyncio.to_thread(operation.thread.join, 2)
 
 
 @pytest.mark.asyncio

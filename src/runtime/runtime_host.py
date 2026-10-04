@@ -335,8 +335,9 @@ class RuntimeHost:
             self.failure = str(error)
         finally:
             self.status = "failed" if self.failure else "stopped"
-            for machine in self.machine_states:
-                machine.update(status="offline", active_session_id=None, inflight_count=0)
+            if not self.cleanup_failed:
+                for machine in self.machine_states:
+                    machine.update(status="offline", active_session_id=None, inflight_count=0)
             self.task = None
             self.publish_snapshot()
 
@@ -403,11 +404,12 @@ class RuntimeHost:
                         raise runtime.failure
                     raise
                 finally:
+                    # 在所属循环退出前保存真实容量和周期终态。
+                    self.collect_runtime_snapshot(runtime, machine_states, session_states)
                     with self.runtime_lock:
-                        self.runtime = None
+                        if not self.cleanup_failed:
+                            self.runtime = None
             ownership.release()
-        if runtime is not None:
-            self.collect_runtime_snapshot(runtime, machine_states, session_states)
         if runtime is not None and runtime.failure is not None:
             raise runtime.failure
 

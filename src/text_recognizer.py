@@ -100,6 +100,64 @@ class TextRecognizer:
         """
         self.ocr_process.initialize()
 
+    async def initialize_async(self) -> None:
+        """在 OCR 专属线程中初始化，并等待模型就绪。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 初始化完成或已报告中止
+        """
+        await self.ocr_process.run_operation(self.initialize)
+
+    async def recognize_qualified_frames_async(self, session_id, measurement_frames, qualified_frames):
+        """在 OCR 专属线程中识别并整理本轮文字和证据。
+
+        Args:
+            session_id: 所属周期编号。
+            measurement_frames: 本轮全部帧。
+            qualified_frames: 本轮合格帧。
+
+        Returns:
+            OCRResult(
+                recognized_lines=(),  # 本轮识别文字
+                selected_frames=(),  # 选中的证据帧
+                line_frame_ids=(),  # 文字对应帧编号
+                review_frames=(),  # 待复核原始帧
+                review_reason=None,  # 待复核原因
+            )
+        """
+        return await self.ocr_process.run_operation(
+            self.recognize_qualified_frames,
+            session_id,
+            measurement_frames,
+            qualified_frames,
+        )
+
+    def has_pending_operation(self, machine_id, session_id):
+        """查询所属周期是否仍有未结束的实际 OCR 调用。
+
+        Args:
+            machine_id: 所属机器编号。
+            session_id: 所属周期编号。
+
+        Returns:
+            True  # 本轮仍占用实际 OCR 调用和载荷
+        """
+        return self.ocr_process.has_pending_operation(machine_id, session_id)
+
+    def detach_failed_operation(self, error):
+        """在 OCR 回收失败后结束业务等待并保留实际资源。
+
+        Args:
+            error: OCR 清理错误。
+
+        Returns:
+            None  # 后续请求已禁用，残留资源继续由 OCR 模块持有
+        """
+        self.ocr_process.detach_failed_operation(error)
+
     def set_failure_handler(self, callback) -> None:
         """设置由进程管理器通知的线程安全故障入口。
 
@@ -145,6 +203,17 @@ class TextRecognizer:
             None  # 进程和相关等待已结束
         """
         self.ocr_process.close()
+
+    async def close_async(self) -> None:
+        """等待 OCR 自有资源回收，不占用保存和相机使用的执行器。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # OCR 已完成回收，否则报告清理失败
+        """
+        await self.ocr_process.close_async()
 
     def prepare_frames_for_ocr(
         self,

@@ -11,6 +11,7 @@ from enums import EventType, FrequencyState
 from models import FrequencyMeasurement, MeasurementSession, RuntimeEvent
 from runtime.machine_runtime import CycleContext
 from runtime.system_runtime import SystemRuntime
+from ocr.process import OcrProcessError
 
 
 @pytest.fixture
@@ -51,6 +52,59 @@ def event_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SystemRunt
     for machine in runtime.machines.values():
         machine.camera.inform_capture_workflow_stop = AsyncMock()
     return runtime
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier_failure", [False, True])
+async def test_ocr_failure_binding_precedes_queued_cycle_timeout(tmp_path, earlier_failure):
+    """真实队列中的周期超时不覆盖已绑定 OCR 故障，已有终态不改写。
+
+    Args:
+        tmp_path: 临时数据库目录。
+        earlier_failure: 是否先完成原有周期失败。
+
+    Returns:
+        None  # 首因和审计次数符合接收顺序
+    """
+    from enums import OCRState, SessionState
+    from test_machine_direct_storage import create_storage_runtime, read_abnormal_events
+
+    runtime, machine, session = create_storage_runtime(tmp_path)
+    cycle = machine.cycles[session.session_id]
+    original_shutdown = runtime._shutdown_system_and_release_resources
+    runtime._shutdown_system_and_release_resources = AsyncMock()
+    root = OcrProcessError("OCR 硬超时首因", machine_id="1", session_id=session.session_id, timed_out=True)
+    try:
+        if earlier_failure:
+            await machine.handle_session_failure(session, "此前已失败")
+            await cycle.failure_audit_task
+
+        # 先让超时真正入队，再同步接收 OCR 故障，随后交还循环消费。
+        machine.queue.put_nowait(RuntimeEvent(EventType.CYCLE_TIMEOUT, "1", session.session_id))
+        runtime.handle_system_failure(root)
+        if not earlier_failure:
+            assert cycle.ocr_failure is root
+            assert session.ocr_state == OCRState.TIMED_OUT
+        await asyncio.wait_for(machine.queue.join(), 2)
+        await runtime.ocr_failure_task
+        if cycle.failure_audit_task is not None:
+            await cycle.failure_audit_task
+
+        # 核对真实审计记录，不以故障回调次数替代结算验证。
+        reasons = [event[2] for event in read_abnormal_events(runtime.database)]
+        assert session.state == SessionState.FAILED
+        if earlier_failure:
+            assert session.errors == ["此前已失败"]
+            assert reasons == ["此前已失败", "OCR 硬超时首因"]
+        else:
+            assert session.errors == ["OCR 硬超时首因"]
+            assert reasons == ["OCR 硬超时首因"]
+        assert runtime.failure is root
+    finally:
+        await runtime.shutdown_task
+        runtime.shutdown_task = None
+        runtime._shutdown_system_and_release_resources = original_shutdown
+        await runtime.stop()
 
 
 @pytest.mark.asyncio
