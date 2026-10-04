@@ -6,6 +6,7 @@ import { formatDate } from '../lib/format'
 import type { AbnormalEvent } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import StatePanel from '../components/StatePanel.vue'
+import DateRangeFilter from '../components/DateRangeFilter.vue'
 import AppDialog from '../components/AppDialog.vue'
 import PaginationBar from '../components/PaginationBar.vue'
 const empty = () => ({ machine_id: '', session_id: '', start_date: '', end_date: '' })
@@ -124,13 +125,12 @@ onActivated(() => {
           <option v-for="machine in machines" :key="machine" :value="machine">
             机器 {{ machine }}
           </option></select
-        ><label class="inline-date">开始<input v-model="filters.start_date" type="date" /></label
-        ><label class="inline-date"
-          >结束<input
-            v-model="filters.end_date"
-            type="date"
-            :min="filters.start_date || undefined" /></label
-        ><button class="button ghost" type="button" @click="reset">
+        ><DateRangeFilter
+          :start-date="filters.start_date"
+          :end-date="filters.end_date"
+          @update:range="filters = { ...filters, ...$event }"
+        />
+        <button class="button ghost" type="button" @click="reset">
           <RotateCcw :size="15" />重置</button
         ><button class="button primary" type="submit" :disabled="loading">查询</button>
       </div>

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, nextTick, ref, type Component } from 'vue'
-import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { configureApi } from '../lib/api'
 import { formatDate } from '../lib/format'
 import { connection, runtime, runtimeAction, runtimeError } from '../composables/useRuntime'
@@ -225,8 +225,104 @@ beforeEach(() => {
 
 afterEach(() => {
   mountedPages.splice(0).forEach((wrapper) => wrapper.unmount())
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
+})
+
+describe('日期范围接入', () => {
+  it.each([
+    ['历史记录', HistoryView, '/api/v1/records', '20'],
+    ['图片管理', ImagesView, '/api/v1/records', '12'],
+    ['异常事件', AbnormalView, '/api/v1/abnormal-events', '20'],
+  ] as const)(
+    '%s 确定不查询，查询与翻页保留日期参数，重置清空日期',
+    async (_label, component, endpoint, pageSize) => {
+      // 固定本地日期，并保留真实日历与浮层组件。
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(new Date(2026, 9, 4, 0, 30))
+      vi.stubGlobal(
+        'ResizeObserver',
+        class {
+          observe() {}
+          unobserve() {}
+          disconnect() {}
+        },
+      )
+      respond = (url) => {
+        if (url.pathname.endsWith('/machines'))
+          return createResponse({ machines: [], machine_ids: [] })
+        return createResponse({
+          records: [],
+          events: [],
+          page: Number(url.searchParams.get('page')),
+          page_size: Number(pageSize),
+          total: 45,
+          total_pages: 3,
+        })
+      }
+      const wrapper = mountPage(component)
+      const body = new DOMWrapper(document.body)
+      await flushPromises()
+      const initialCount = requests.length
+
+      // 快捷选择与确定只更新页面条件，不读取服务器。
+      await wrapper.get('.date-range-trigger').trigger('click')
+      await flushPromises()
+      await body
+        .findAll('button')
+        .find((button) => button.text() === '近 7 天')!
+        .trigger('click')
+      expect(requests).toHaveLength(initialCount)
+      expect(body.find('.date-range-popover').exists()).toBe(true)
+      await body
+        .findAll('button')
+        .find((button) => button.text() === '确定')!
+        .trigger('click')
+      await flushPromises()
+      expect(requests).toHaveLength(initialCount)
+      expect(wrapper.get('.date-range-trigger').text()).toBe('2026.09.28 至 10.04')
+      await getButton(wrapper, '查询').trigger('click')
+      await flushPromises()
+      let latest = requests.filter((request) => request.url.pathname === endpoint).at(-1)!
+      expect(Object.fromEntries(latest.url.searchParams)).toMatchObject({
+        start_date: '2026-09-28',
+        end_date: '2026-10-04',
+        page: '1',
+        page_size: pageSize,
+      })
+
+      // 新草稿未查询时，翻页继续沿用已应用日期。
+      await wrapper.get('.date-range-trigger').trigger('click')
+      await flushPromises()
+      await body
+        .findAll('button')
+        .find((button) => button.text() === '今天')!
+        .trigger('click')
+      await body
+        .findAll('button')
+        .find((button) => button.text() === '确定')!
+        .trigger('click')
+      await wrapper.get('[aria-label="下一页"]').trigger('click')
+      await flushPromises()
+      latest = requests.filter((request) => request.url.pathname === endpoint).at(-1)!
+      expect(Object.fromEntries(latest.url.searchParams)).toMatchObject({
+        start_date: '2026-09-28',
+        end_date: '2026-10-04',
+        page: '2',
+      })
+
+      // 沿用页面重置入口，回到第一页并清除日期参数。
+      if (endpoint.endsWith('/records')) await getButton(wrapper, '更多筛选').trigger('click')
+      await getButton(wrapper, '重置').trigger('click')
+      await flushPromises()
+      latest = requests.filter((request) => request.url.pathname === endpoint).at(-1)!
+      expect(latest.url.searchParams.has('start_date')).toBe(false)
+      expect(latest.url.searchParams.has('end_date')).toBe(false)
+      expect(latest.url.searchParams.get('page')).toBe('1')
+      expect(wrapper.get('.date-range-trigger').text()).toBe('不限时间')
+    },
+  )
 })
 
 describe('历史页面工作流', () => {

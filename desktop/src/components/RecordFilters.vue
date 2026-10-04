@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { Search, RotateCcw, SlidersHorizontal } from 'lucide-vue-next'
 import { ref } from 'vue'
+import DateRangeFilter from './DateRangeFilter.vue'
 import type { RecordFilters, RecordMachine } from '../lib/types'
 defineProps<{ modelValue: RecordFilters; machines: RecordMachine[]; loading?: boolean }>()
 const emit = defineEmits<{ 'update:modelValue': [value: RecordFilters]; search: []; reset: [] }>()
@@ -53,6 +54,11 @@ const expanded = ref(false)
         <option value="pending">待复核</option>
         <option value="reviewed">已复核</option>
       </select>
+      <DateRangeFilter
+        :start-date="modelValue.start_date"
+        :end-date="modelValue.end_date"
+        @update:range="emit('update:modelValue', { ...modelValue, ...$event })"
+      />
       <button
         type="button"
         class="button ghost"
@@ -64,27 +70,6 @@ const expanded = ref(false)
     </div>
     <div v-if="expanded" class="filter-expanded">
       <label
-        >开始日期<input
-          type="date"
-          :value="modelValue.start_date"
-          @input="
-            emit('update:modelValue', {
-              ...modelValue,
-              start_date: ($event.target as HTMLInputElement).value,
-            })
-          " /></label
-      ><label
-        >结束日期<input
-          type="date"
-          :value="modelValue.end_date"
-          :min="modelValue.start_date || undefined"
-          @input="
-            emit('update:modelValue', {
-              ...modelValue,
-              end_date: ($event.target as HTMLInputElement).value,
-            })
-          " /></label
-      ><label
         >文字匹配<select
           :value="modelValue.text_match_mode"
           @change="

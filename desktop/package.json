@@ -15,6 +15,7 @@
     "tauri:bundle": "tauri build --config src-tauri/tauri.bundle.conf.json"
   },
   "dependencies": {
+    "@internationalized/date": "3.12.4",
     "@tauri-apps/api": "^2.8.0",
     "lucide-vue-next": "^0.468.0",
     "reka-ui": "^2.5.0",

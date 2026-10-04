@@ -1002,20 +1002,8 @@ code,
   flex: 1;
   min-width: 125px;
 }
-.filter-expanded input,
 .filter-expanded select {
   font-size: 11px;
-}
-.inline-date {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: #657284;
-  font-size: 10px;
-}
-.inline-date input {
-  font-size: 10px;
-  width: 140px;
 }
 .table-panel {
   overflow: hidden;
@@ -2122,13 +2110,6 @@ tbody tr:hover {
   }
   .filter-expanded label {
     min-width: 135px;
-  }
-  .inline-date {
-    flex: 1;
-    min-width: 145px;
-  }
-  .inline-date input {
-    width: 100%;
   }
   .table-heading {
     padding: 18px;
