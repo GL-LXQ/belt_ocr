@@ -11,13 +11,14 @@ interface ConfigField {
   label: string
   unit?: string
   nullable?: boolean
-  type: 'number' | 'text' | 'boolean'
+  type: 'number' | 'text' | 'boolean' | 'select'
+  options?: string[]
   hint?: string
 }
 const groups: { name: string; description: string; fields: ConfigField[] }[] = [
   {
     name: '相机采集',
-    description: '相机打开时写入的公共参数。留空的可选参数沿用设备设置。',
+    description: '相机打开时写入的公共参数。留空沿用设备设置，线路预设以现场 MVS 支持为准。',
     fields: [
       {
         key: 'camera_exposure_time_us',
@@ -31,11 +32,26 @@ const groups: { name: string; description: string; fields: ConfigField[] }[] = [
         key: 'camera_line_selector',
         label: '线路选择器',
         nullable: true,
-        type: 'text',
-        hint: '例如 Line2，以设备实际可用值为准',
+        type: 'select',
+        options: ['Line2'],
+        hint: '以设备实际可用值为准，其他线路请选择自定义。',
       },
-      { key: 'camera_line_mode', label: '线路模式', nullable: true, type: 'text' },
-      { key: 'camera_line_source', label: '线路信号源', nullable: true, type: 'text' },
+      {
+        key: 'camera_line_mode',
+        label: '线路模式',
+        nullable: true,
+        type: 'select',
+        options: ['Strobe'],
+        hint: '其他线路模式请选择自定义，并填写现场 MVS 中的值。',
+      },
+      {
+        key: 'camera_line_source',
+        label: '线路信号源',
+        nullable: true,
+        type: 'select',
+        options: ['ExposureStartActive'],
+        hint: '其他线路信号源请选择自定义，并填写现场 MVS 中的值。',
+      },
       { key: 'camera_strobe_enabled', label: '频闪输出', nullable: true, type: 'boolean' },
     ],
   },
@@ -72,6 +88,7 @@ const editable = new Set([
 ])
 const settings = ref<Configuration>({})
 const draft = ref<Configuration>({})
+const customFields = ref(new Set<string>())
 const revision = ref('')
 const baseline = ref('')
 const machines = ref<Machine[]>([])
@@ -130,6 +147,7 @@ async function load() {
       ),
     )
     baseline.value = JSON.stringify(draft.value)
+    customFields.value.clear()
     conflict.value = false
     initialized.value = true
   } catch (failure) {
@@ -159,6 +177,41 @@ function updateField(field: ConfigField, value: string) {
     (item) => item.field !== field.key || !Number.isFinite(numeric),
   )
   message.value = ''
+}
+/**
+ * 根据草稿值选择预设、沿用设备或自定义入口。
+ * Args:
+ *   field: 当前枚举字段及其项目预设。
+ * Returns:
+ *   'custom' // 自定义值或正在编辑自定义值
+ *   'Line2' // 草稿匹配的项目预设示例
+ *   '' // 沿用设备设置
+ */
+function getFieldOption(field: ConfigField) {
+  const value = draft.value[field.key]
+  if (
+    customFields.value.has(field.key) ||
+    (value != null && !field.options?.includes(String(value)))
+  ) {
+    return 'custom'
+  }
+  return value == null ? '' : String(value)
+}
+/**
+ * 切换枚举入口，并只把实际设备值写入草稿。
+ * Args:
+ *   field: 当前枚举字段。
+ *   option: 选中的项目预设、空值或自定义入口。
+ * Returns:
+ *   undefined // 自定义入口保留原值，其他选项更新对应草稿
+ */
+function updateFieldOption(field: ConfigField, option: string) {
+  if (option === 'custom') {
+    customFields.value.add(field.key)
+    return
+  }
+  customFields.value.delete(field.key)
+  updateField(field, option)
 }
 /**
  * 更新 DI 草稿并保留清空或异常输入给后端校验。
@@ -204,6 +257,7 @@ async function submit(save: boolean) {
         Object.fromEntries(Object.entries(result.settings).filter(([key]) => editable.has(key))),
       )
       baseline.value = JSON.stringify(draft.value)
+      customFields.value.clear()
       message.value = '配置已保存，下次启动监测时生效。'
     } else message.value = '配置校验通过，尚未写入文件。'
   } catch (failure) {
@@ -288,7 +342,20 @@ onActivated(() => {
                   >{{ field.label
                   }}<span class="input-unit" :class="{ 'has-unit': field.unit }"
                     ><select
-                      v-if="field.type === 'boolean'"
+                      v-if="field.type === 'select'"
+                      :id="field.key"
+                      :aria-describedby="`${field.key}-hint`"
+                      :value="getFieldOption(field)"
+                      :aria-invalid="fieldError === field.key"
+                      @change="updateFieldOption(field, ($event.target as HTMLSelectElement).value)"
+                    >
+                      <option value="">沿用设备设置</option>
+                      <option v-for="option in field.options" :key="option" :value="option">
+                        {{ option }}（项目预设）
+                      </option>
+                      <option value="custom">自定义（按设备填写）</option></select
+                    ><select
+                      v-else-if="field.type === 'boolean'"
                       :id="field.key"
                       :aria-describedby="field.hint ? `${field.key}-hint` : undefined"
                       :value="draft[field.key] === null ? '' : String(draft[field.key])"
@@ -322,7 +389,22 @@ onActivated(() => {
                       "
                       @input="updateField(field, ($event.target as HTMLInputElement).value)"
                     /><span v-if="field.unit">{{ field.unit }}</span></span
-                  ><small v-if="field.hint" :id="`${field.key}-hint`">{{
+                  ><input
+                    v-if="field.type === 'select' && getFieldOption(field) === 'custom'"
+                    :id="`${field.key}-custom`"
+                    type="text"
+                    :aria-label="`${field.label}自定义值`"
+                    :aria-describedby="`${field.key}-hint`"
+                    :aria-invalid="fieldError === field.key"
+                    :value="draft[field.key] ?? ''"
+                    placeholder="填写现场 MVS 中的值；留空沿用设备设置"
+                    @input="
+                      (event: Event) => {
+                        customFields.add(field.key)
+                        updateField(field, (event.target as HTMLInputElement).value)
+                      }
+                    "
+                  /><small v-if="field.hint" :id="`${field.key}-hint`">{{
                     field.hint
                   }}</small></label
                 >
