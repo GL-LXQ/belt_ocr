@@ -1,5 +1,10 @@
-use crate::backend::{resolve_development_python, Connection, LaunchConfig, Status, Supervisor};
+use crate::backend::{
+    resolve_development_python, Connection, LaunchConfig, Status, Supervisor,
+    DIAGNOSTIC_LOG_RELATIVE_PATH,
+};
 use serde::Deserialize;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +14,7 @@ use tauri::{Emitter, Manager, State};
 struct DesktopState {
     supervisor: Arc<Supervisor>,
     allow_exit: Arc<AtomicBool>,
+    diagnostic_log_path: Option<PathBuf>,
 }
 
 #[tauri::command]
@@ -29,6 +35,38 @@ fn retry_backend(state: State<'_, DesktopState>) -> Result<(), String> {
 #[tauri::command]
 fn request_shutdown(state: State<'_, DesktopState>) {
     state.supervisor.request_exit();
+}
+
+/// 将前端诊断日志追加到开发版固定日志文件。
+///
+/// Args:
+///     message: 前端生成的单行诊断日志，包含 UTC 时间和周期身份。
+///     state: 桌面状态，保存固定的开发版日志路径。
+///
+/// Returns:
+///     Ok(())  // 开发版日志已写入；发布版未启用文件日志
+///     Err("写入运行诊断日志失败：...")  // 日志目录或文件不可写
+#[tauri::command]
+fn log_runtime_diagnostic(message: String, state: State<'_, DesktopState>) -> Result<(), String> {
+    // 仅开发版将前端日志输出到终端和固定文件。
+    let Some(diagnostic_log_path) = &state.diagnostic_log_path else {
+        return Ok(());
+    };
+    eprintln!("{message}");
+
+    // 创建诊断日志目录并以追加方式打开文件。
+    std::fs::create_dir_all(diagnostic_log_path.parent().unwrap())
+        .map_err(|error| format!("写入运行诊断日志失败：{error}"))?;
+    let mut diagnostic_log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(diagnostic_log_path)
+        .map_err(|error| format!("写入运行诊断日志失败：{error}"))?;
+
+    // 写入本条日志及换行符。
+    diagnostic_log
+        .write_all(format!("{message}\n").as_bytes())
+        .map_err(|error| format!("写入运行诊断日志失败：{error}"))
 }
 
 #[derive(Deserialize)]
@@ -257,8 +295,22 @@ pub fn run() {
             let exit_handle = handle.clone();
             let allow_exit = Arc::new(AtomicBool::new(false));
             let exit_gate = allow_exit.clone();
+
+            // 解析启动配置并保存开发版诊断日志路径。
+            let launch = resolve_launch(&handle);
+            let diagnostic_log_path = if cfg!(debug_assertions) {
+                launch.as_ref().ok().map(|configuration| {
+                    configuration
+                        .working_directory
+                        .join(DIAGNOSTIC_LOG_RELATIVE_PATH)
+                })
+            } else {
+                None
+            };
+
+            // 创建后端进程管理器并接通状态和退出回调。
             let supervisor = Supervisor::create(
-                resolve_launch(&handle),
+                launch,
                 Arc::new(move |status| {
                     let _ = handle.emit("backend-status", status);
                 }),
@@ -272,6 +324,7 @@ pub fn run() {
             app.manage(DesktopState {
                 supervisor: supervisor.clone(),
                 allow_exit,
+                diagnostic_log_path,
             });
             let _ = supervisor.start();
             Ok(())
@@ -281,7 +334,8 @@ pub fn run() {
             get_backend_status,
             retry_backend,
             request_shutdown,
-            open_evidence_folder
+            open_evidence_folder,
+            log_runtime_diagnostic
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

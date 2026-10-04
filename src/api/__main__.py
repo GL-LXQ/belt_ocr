@@ -147,6 +147,33 @@ def main() -> int:
     sys.stdout = sys.stderr
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
+    # 将桌面指定的运行诊断日志追加到 UTF-8 文件。
+    diagnostic_log_path = os.environ.get("BELTVISION_DIAGNOSTIC_LOG")
+    if diagnostic_log_path:
+        diagnostic_log_file = Path(diagnostic_log_path)
+        try:
+            # 创建日志目录并打开 UTF-8 追加文件。
+            diagnostic_log_file.parent.mkdir(parents=True, exist_ok=True)
+            diagnostic_handler = logging.FileHandler(
+                diagnostic_log_file, encoding="utf-8"
+            )
+
+            # 为文件日志设置格式并接入根日志器。
+            diagnostic_handler.setFormatter(
+                logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+            )
+            logging.getLogger().addHandler(diagnostic_handler)
+        except OSError as error:
+            logging.getLogger(__name__).warning("运行诊断日志不可写：%s", error)
+        else:
+            # 记录本次后端开始写入诊断日志的时间和进程编号。
+            logging.getLogger(__name__).info(
+                "已启用运行诊断日志 trace=DIAGNOSTIC_LOG_READY "
+                "process_id=%s path=%s",
+                os.getpid(),
+                diagnostic_log_file,
+            )
+
     try:
         if arguments.desktop:
             line = sys.stdin.buffer.readline(65537)

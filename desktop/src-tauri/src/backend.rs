@@ -8,6 +8,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+// 保存开发版前后端共用的诊断日志相对路径。
+pub const DIAGNOSTIC_LOG_RELATIVE_PATH: &str = "runtime/measurement-timing.log";
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
@@ -250,6 +253,14 @@ impl Supervisor {
         command
             .env("PYTHONUNBUFFERED", "1")
             .env("PYTHONIOENCODING", "utf-8");
+
+        // 将开发版后端日志写入项目运行目录。
+        #[cfg(debug_assertions)]
+        command.env(
+            "BELTVISION_DIAGNOSTIC_LOG",
+            launch.working_directory.join(DIAGNOSTIC_LOG_RELATIVE_PATH),
+        );
+
         // 为实际解释器指定项目虚拟环境入口。
         if let Some(executable) = &launch.virtual_environment_executable {
             command.env("__PYVENV_LAUNCHER__", executable);

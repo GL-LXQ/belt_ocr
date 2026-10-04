@@ -21,7 +21,7 @@ async def test_desktop_handshake_sse_and_shutdown(tmp_path, shutdown_method):
         shutdown_method: 通过 HTTP、stdin EOF 或系统信号结束进程。
 
     Returns:
-        None  # 握手不包含令牌，后端清理后退出且不残留子进程
+        None  # 握手不包含令牌，后端按选定路径退出且不残留子进程
     """
     (tmp_path / "config.yaml").write_text(
         "application:\n  database_path: data.sqlite3\n  evidence_directory: evidence\n"
@@ -37,6 +37,11 @@ async def test_desktop_handshake_sse_and_shutdown(tmp_path, shutdown_method):
     if os.name == "nt":
         executable_path = sys._base_executable
         process_environment["__PYVENV_LAUNCHER__"] = sys.executable
+
+    # 将本次测试日志写入独立临时文件。
+    diagnostic_log_path = tmp_path / "logs" / "measurement-timing.log"
+    process_environment["BELTVISION_DIAGNOSTIC_LOG"] = str(diagnostic_log_path)
+    process_environment["PYTHONIOENCODING"] = "utf-8"
 
     # 使用管道启动后端并传入独立测试配置。
     process = await asyncio.create_subprocess_exec(
@@ -84,11 +89,20 @@ async def test_desktop_handshake_sse_and_shutdown(tmp_path, shutdown_method):
                 else:
                     process.send_signal(signal.SIGTERM)
                 await asyncio.wait_for(process.wait(), timeout=10)
-        expected_exit = -signal.SIGTERM if shutdown_method == "signal" and os.name != "nt" else 0
+        # 按平台核对系统终止或正常退出的返回码。
+        expected_exit = 0
+        if shutdown_method == "signal":
+            expected_exit = 1 if os.name == "nt" else -signal.SIGTERM
         assert process.returncode == expected_exit, (await process.stderr.read()).decode()
         output = await process.stdout.read()
         assert output == b""
         assert token.encode() not in await process.stderr.read()
+
+        # 核对 UTF-8 日志已经落盘，且不包含桌面连接令牌。
+        diagnostic_log_text = diagnostic_log_path.read_text(encoding="utf-8")
+        assert "已启用运行诊断日志 trace=DIAGNOSTIC_LOG_READY" in diagnostic_log_text
+        assert "Application startup complete." in diagnostic_log_text
+        assert token not in diagnostic_log_text
     finally:
         if process.returncode is None:
             process.stdin.close()

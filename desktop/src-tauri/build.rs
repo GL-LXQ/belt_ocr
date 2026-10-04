@@ -7,6 +7,7 @@ fn main() {
             "retry_backend",
             "request_shutdown",
             "open_evidence_folder",
+            "log_runtime_diagnostic",
         ]),
     ))
     .expect("Tauri build configuration failed");

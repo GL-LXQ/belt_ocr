@@ -19,6 +19,7 @@ import {
   RotateCw,
 } from 'lucide-vue-next'
 import { api, configureApi, errorText } from './lib/api'
+import { writeRuntimeDiagnostic } from './lib/runtimeDiagnostics'
 import {
   connectRuntime,
   disconnectRuntime,
@@ -72,6 +73,14 @@ async function initializeConnection() {
     } else configureApi(import.meta.env.VITE_API_BASE_URL || '', browserToken.value)
     const state = await api<Snapshot>('/state')
     applySnapshot(state, true)
+
+    // 记录前端已连接后端并收到初始运行状态。
+    writeRuntimeDiagnostic('FRONTEND_CONNECTED', {
+      sequence: state.sequence,
+      status: state.status,
+      machine_count: state.machines.length,
+    })
+
     ready.value = true
     browserToken.value = ''
     void connectRuntime()
