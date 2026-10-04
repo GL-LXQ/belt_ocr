@@ -36,18 +36,28 @@ const summaryRequest = useRequest<{ recognition_count: number; pending_review_co
 const summary = summaryRequest.data
 const snapshotRequest = useRequest<Snapshot>()
 const machines = computed(() => runtime.value?.machines ?? [])
-const selected = computed(
-  () => machines.value.find((machine) => machine.id === selectedId.value) ?? machines.value[0],
+const enabledMachines = computed(() => machines.value.filter((machine) => machine.enabled))
+
+// 将选择同步到仍可展示的机器，全部停用时清空选择。
+watch(
+  enabledMachines,
+  (availableMachines) => {
+    if (!availableMachines.some((machine) => machine.id === selectedId.value)) {
+      selectedId.value = availableMachines[0]?.id ?? ''
+    }
+  },
+  { immediate: true },
+)
+const selected = computed(() =>
+  enabledMachines.value.find((machine) => machine.id === selectedId.value),
 )
 const activeSession = computed(() => (selected.value ? sessionFor(selected.value) : undefined))
-const enabledCount = computed(() => machines.value.filter((machine) => machine.enabled).length)
+const enabledCount = computed(() => enabledMachines.value.length)
 const connectedCameraCount = computed(
-  () =>
-    machines.value.filter((machine) => machine.enabled && machine.camera_state === '相机已连接')
-      .length,
+  () => enabledMachines.value.filter((machine) => machine.camera_state === '相机已连接').length,
 )
 const faultCount = computed(
-  () => machines.value.filter((machine) => machine.enabled && machine.failure_reason).length,
+  () => enabledMachines.value.filter((machine) => machine.failure_reason).length,
 )
 const transition = computed(
   () =>
@@ -258,8 +268,12 @@ onMounted(refreshSummary)
           title="尚未配置机器"
           description="添加机器与设备序列号后，即可开始现场监测。"
         />
+        <div v-else-if="!enabledMachines.length">
+          <StatePanel empty title="暂无启用机器" description="请到机器管理启用需要监测的机器。" />
+          <RouterLink class="button secondary" to="/machines">前往机器管理</RouterLink>
+        </div>
         <div v-else class="machine-grid">
-          <div v-for="machine in machines" :key="machine.id" class="machine-card-container">
+          <div v-for="machine in enabledMachines" :key="machine.id" class="machine-card-container">
             <button
               type="button"
               class="machine-card"

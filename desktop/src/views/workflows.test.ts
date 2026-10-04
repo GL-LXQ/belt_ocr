@@ -1430,6 +1430,9 @@ describe('实时页面排版与刷新', () => {
     const wrapper = mountPage(RealtimeView)
     await flushPromises()
     const cards = wrapper.findAll('.machine-card-container')
+    expect(cards).toHaveLength(2)
+    expect(wrapper.get('.machine-scroll').text()).not.toContain('停用机器')
+    expect(runtime.value.machines).toHaveLength(3)
     expect(
       wrapper.findAll('.machine-card-heading .badge, .session-detail .section-heading .badge'),
     ).toHaveLength(0)
@@ -1539,7 +1542,7 @@ describe('实时页面排版与刷新', () => {
       true,
     )
     const cards = wrapper.findAll('.machine-card')
-    expect(cards).toHaveLength(3)
+    expect(cards).toHaveLength(2)
     expect(cards[0].get('.camera-status').text()).toBe('相机已连接')
     expect(cards[0].get('.machine-metrics').text()).toContain('52.5 Hz')
     expect(cards[0].get('.machine-ocr-summary code').text()).toBe('ABCDEFGHIJKLMNOPQRST')
@@ -1713,6 +1716,104 @@ describe('实时页面排版与刷新', () => {
     expect(getButton(wrapper, '刷新').attributes('disabled')).toBeDefined()
   })
 
+  it('首台停用时选择第一台启用机器，保留原始机器和周期数据', async () => {
+    const snapshot = createLayoutSnapshot()
+    snapshot.machines[0]!.enabled = false
+    runtime.value = snapshot
+    respond = () => createResponse({ recognition_count: 24, pending_review_count: 3 })
+    const wrapper = mountPage(RealtimeView)
+    await flushPromises()
+
+    // 首次选择跳过停用机器，只展示启用机器的周期结果。
+    expect(wrapper.findAll('.machine-card')).toHaveLength(1)
+    expect(wrapper.get('.machine-card').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('.session-detail h2').text()).toBe('二号机')
+    expect(wrapper.get('.ocr-result').text()).toBe('9876543B')
+    expect(runtime.value.machines).toHaveLength(3)
+    expect(runtime.value.sessions).toHaveLength(2)
+  })
+
+  it.each(['停用', '移除'])('选中机器%s后同步切换，恢复旧机器不会抢回选择', async (change) => {
+    const snapshot = createLayoutSnapshot()
+    runtime.value = snapshot
+    respond = () => createResponse({ recognition_count: 24, pending_review_count: 3 })
+    const wrapper = mountPage(RealtimeView)
+    await flushPromises()
+
+    // 普通快照更新保留用户选中的第二台机器。
+    await wrapper.findAll('.machine-card')[1]!.trigger('click')
+    runtime.value = { ...snapshot, sequence: 11 }
+    await nextTick()
+    expect(wrapper.get('.session-detail h2').text()).toBe('二号机')
+
+    // 选中机器退出展示范围后切到第一台，恢复后保持新选择。
+    runtime.value = {
+      ...snapshot,
+      machines:
+        change === '移除'
+          ? snapshot.machines.filter((machine) => machine.id !== '2')
+          : snapshot.machines.map((machine) =>
+              machine.id === '2' ? { ...machine, enabled: false } : machine,
+            ),
+    }
+    await nextTick()
+    expect(wrapper.get('.session-detail h2').text()).toBe('一号机')
+    expect(wrapper.get('.machine-card').attributes('aria-pressed')).toBe('true')
+    runtime.value = {
+      ...snapshot,
+      machines: [snapshot.machines[1]!, snapshot.machines[0]!, snapshot.machines[2]!],
+    }
+    await nextTick()
+    expect(wrapper.get('.session-detail h2').text()).toBe('一号机')
+    expect(wrapper.findAll('.machine-card')[1]!.attributes('aria-pressed')).toBe('true')
+
+    // 全部停用后清空详情，再次启用时按列表顺序重新选择。
+    await wrapper.findAll('.machine-card')[0]!.trigger('click')
+    runtime.value = {
+      ...snapshot,
+      machines: snapshot.machines.map((machine) => ({ ...machine, enabled: false })),
+    }
+    await nextTick()
+    expect(wrapper.find('.machine-card').exists()).toBe(false)
+    expect(wrapper.get('.session-detail h2').text()).toBe('未选择机器')
+    expect(wrapper.get('.ocr-result').text()).toBe('暂无识别结果')
+    expect(wrapper.find('.frequency-value').exists()).toBe(false)
+    runtime.value = { ...snapshot }
+    await nextTick()
+    expect(wrapper.get('.session-detail h2').text()).toBe('一号机')
+    expect(wrapper.findAll('.machine-card')[0]!.attributes('aria-pressed')).toBe('true')
+  })
+
+  it('全部停用时显示管理入口和零设备统计，今日统计仍使用接口原值', async () => {
+    const snapshot = createLayoutSnapshot()
+    runtime.value = {
+      ...snapshot,
+      machines: snapshot.machines.map((machine) => ({ ...machine, enabled: false })),
+    }
+    respond = () => createResponse({ recognition_count: 24, pending_review_count: 3 })
+    const wrapper = mountPage(RealtimeView)
+    await flushPromises()
+
+    // 全部停用的空态提供机器管理入口。
+    const machineList = wrapper.get('.machine-scroll')
+    expect(machineList.text()).toContain('暂无启用机器')
+    expect(machineList.text()).toContain('请到机器管理启用需要监测的机器。')
+    expect(machineList.text()).not.toContain('尚未配置机器')
+    expect(machineList.get('router-link-stub').attributes('to')).toBe('/machines')
+    expect(wrapper.find('.machine-card').exists()).toBe(false)
+    expect(wrapper.find('.machine-failure-overlay').exists()).toBe(false)
+
+    // 设备统计归零，历史统计和原有监测操作保持可用。
+    const summaries = wrapper.findAll('.summary-metrics')
+    expect(summaries[0]!.findAll('dd').map((value) => value.text())).toEqual(['0', '0', '0'])
+    expect(summaries[1]!.findAll('dd').map((value) => value.text())).toEqual(['24', '3'])
+    expect(wrapper.findAll('.machine-section-heading button')).toHaveLength(3)
+    expect(getButton(wrapper, '启动监测').attributes('disabled')).toBeUndefined()
+    expect(getButton(wrapper, '停止监测').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('.session-detail h2').text()).toBe('未选择机器')
+    expect(wrapper.get('.ocr-result').text()).toBe('暂无识别结果')
+  })
+
   it('无机器时保留总览、操作栏和详情占位', async () => {
     runtime.value = { ...createLayoutSnapshot(), machines: [], sessions: [] }
     respond = () => createResponse({ recognition_count: 0, pending_review_count: 0 })
@@ -1721,6 +1822,8 @@ describe('实时页面排版与刷新', () => {
     expect(wrapper.findAll('.metrics-grid > article')).toHaveLength(2)
     expect(wrapper.findAll('.machine-section-heading button')).toHaveLength(3)
     expect(wrapper.get('.machine-scroll').text()).toContain('尚未配置机器')
+    expect(wrapper.get('.machine-scroll').text()).not.toContain('暂无启用机器')
+    expect(wrapper.get('.machine-scroll').find('router-link-stub').exists()).toBe(false)
     expect(wrapper.get('.session-detail h2').text()).toBe('未选择机器')
     expect(wrapper.get('.ocr-result').text()).toBe('暂无识别结果')
     expect(wrapper.find('.session-id').exists()).toBe(false)
