@@ -14,7 +14,6 @@ import {
   Radio,
   LoaderCircle,
   Menu,
-  X,
   Link2,
   RotateCw,
 } from 'lucide-vue-next'
@@ -125,7 +124,7 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <div class="app-shell">
-    <aside class="sidebar" :class="{ 'mobile-open': mobileMenu }">
+    <aside id="sidebar-navigation" class="sidebar" :class="{ 'mobile-open': mobileMenu }">
       <a href="#/" class="brand" @click="mobileMenu = false"
         ><span class="brand-mark"><span></span><span></span></span
         ><span>Belt<span class="brand-light">Vision</span><small>皮带视觉检测系统</small></span></a
@@ -160,33 +159,30 @@ onBeforeUnmount(() => {
       @click="mobileMenu = false"
     ></button>
     <div class="workspace" :class="{ 'realtime-workspace': realtimeLayout }">
-      <header class="topbar">
-        <div class="breadcrumb">
-          <button
-            class="icon-button mobile-toggle"
-            aria-label="打开导航"
-            @click="mobileMenu = !mobileMenu"
-          >
-            <Menu :size="20" /></button
-          ><span>检测工作台</span><span class="breadcrumb-divider">/</span
-          ><strong>{{ route.meta.title }}</strong>
-        </div>
-        <div class="connection-pill" :class="{ disconnected: connection !== 'connected' }">
-          <Radio :size="14" /><span>{{ ready ? statusLabel : '等待本地服务' }}</span>
-        </div>
-      </header>
       <main id="main-content" class="main-content">
-        <div class="page-heading">
-          <div>
-            <p v-if="!realtimeLayout" class="eyebrow">{{ route.meta.eyebrow }}</p>
+        <header class="page-heading">
+          <div class="page-heading-title">
+            <button
+              class="icon-button mobile-toggle"
+              aria-label="打开导航"
+              aria-controls="sidebar-navigation"
+              :aria-expanded="mobileMenu"
+              @click="mobileMenu = !mobileMenu"
+            >
+              <Menu :size="20" />
+            </button>
             <h1>{{ route.meta.title }}</h1>
-            <p v-if="realtimeLayout" class="page-description">查看当前机器的检测状态</p>
           </div>
-          <span class="workspace-chip"
-            ><span class="status-dot" :class="{ online: runtime?.running }"></span
-            >{{ runtime?.running ? '监测已启动' : '监测未运行' }}</span
-          >
-        </div>
+          <div class="page-heading-status">
+            <span class="workspace-chip"
+              ><span class="status-dot" :class="{ online: runtime?.running }"></span
+              >{{ runtime?.running ? '监测已启动' : '监测未运行' }}</span
+            >
+            <div class="connection-pill" :class="{ disconnected: connection !== 'connected' }">
+              <Radio :size="14" /><span>{{ ready ? statusLabel : '等待本地服务' }}</span>
+            </div>
+          </div>
+        </header>
         <div v-if="!ready" class="startup-panel panel">
           <span class="startup-icon"
             ><LoaderCircle v-if="loading" class="spin" :size="30" /><Link2 v-else :size="30"
@@ -234,15 +230,26 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/* 将页面标题、移动导航和运行状态收在同一行。 */
+.page-heading {
+  flex-wrap: wrap;
+  margin-bottom: 20px;
+  gap: 12px 20px;
+}
+.page-heading-title,
+.page-heading-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.page-heading-status {
+  flex-wrap: wrap;
+}
+
 /* 仅压缩实时页的外层留白，其余页面继续使用原布局。 */
 .realtime-workspace {
   height: 100dvh;
   min-height: 0;
-}
-.realtime-workspace .topbar {
-  height: 48px;
-  flex: none;
-  padding: 0 24px;
 }
 .realtime-workspace .main-content {
   display: flex;
@@ -254,9 +261,6 @@ onBeforeUnmount(() => {
 .realtime-workspace .page-heading {
   flex: none;
   margin-bottom: 12px;
-}
-.realtime-workspace .page-description {
-  margin-top: 4px;
 }
 .realtime-workspace .workspace-footer {
   display: none;
@@ -270,9 +274,6 @@ onBeforeUnmount(() => {
 @media (max-width: 680px) {
   .realtime-workspace .main-content {
     padding: 16px;
-  }
-  .realtime-workspace .topbar {
-    padding: 0 16px;
   }
 }
 </style>

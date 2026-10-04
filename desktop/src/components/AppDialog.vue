@@ -9,7 +9,13 @@ import {
   DialogClose,
 } from 'reka-ui'
 import { X } from 'lucide-vue-next'
-defineProps<{ open: boolean; title: string; description?: string; wide?: boolean }>()
+defineProps<{
+  open: boolean
+  title: string
+  description?: string
+  wide?: boolean
+  contentClass?: string
+}>()
 defineEmits<{ 'update:open': [value: boolean] }>()
 </script>
 <template>
@@ -17,7 +23,7 @@ defineEmits<{ 'update:open': [value: boolean] }>()
     <DialogPortal
       ><DialogOverlay class="dialog-overlay" /><DialogContent
         class="dialog-panel"
-        :class="{ 'dialog-wide': wide }"
+        :class="[{ 'dialog-wide': wide }, contentClass]"
       >
         <div class="dialog-heading">
           <div>

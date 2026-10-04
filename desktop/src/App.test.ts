@@ -1,0 +1,353 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import App from './App.vue'
+import RealtimeView from './views/RealtimeView.vue'
+import HistoryView from './views/HistoryView.vue'
+import ImagesView from './views/ImagesView.vue'
+import AbnormalView from './views/AbnormalView.vue'
+import MachinesView from './views/MachinesView.vue'
+import ConfigurationView from './views/ConfigurationView.vue'
+import {
+  applySnapshot,
+  connectRuntime,
+  connection,
+  disconnectRuntime,
+  runtime,
+  runtimeAction,
+  runtimeError,
+} from './composables/useRuntime'
+import type { BackendStatus, Snapshot } from './lib/types'
+
+// 只替换原生进程和实时流边界，保留真实路由、页面和快照更新。
+const native = vi.hoisted(() => ({
+  isTauri: vi.fn(),
+  invoke: vi.fn(),
+  listen: vi.fn(),
+  unlisten: vi.fn(),
+}))
+vi.mock('@tauri-apps/api/core', () => ({ isTauri: native.isTauri, invoke: native.invoke }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: native.listen }))
+vi.mock('./lib/runtimeDiagnostics', () => ({ writeRuntimeDiagnostic: vi.fn() }))
+vi.mock('./composables/useRuntime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./composables/useRuntime')>()
+  return {
+    ...actual,
+    connectRuntime: vi.fn(async () => {
+      actual.connection.value = 'connected'
+    }),
+    disconnectRuntime: vi.fn(actual.disconnectRuntime),
+  }
+})
+
+const routes = [
+  { path: '/', component: RealtimeView, meta: { title: '实时监测', eyebrow: 'LIVE OPERATIONS' } },
+  {
+    path: '/history',
+    component: HistoryView,
+    meta: { title: '历史记录', eyebrow: 'MEASUREMENT ARCHIVE' },
+  },
+  {
+    path: '/images',
+    component: ImagesView,
+    meta: { title: '图片管理', eyebrow: 'VISUAL EVIDENCE' },
+  },
+  {
+    path: '/abnormal',
+    component: AbnormalView,
+    meta: { title: '异常事件', eyebrow: 'EVENT TRACEABILITY' },
+  },
+  {
+    path: '/machines',
+    component: MachinesView,
+    meta: { title: '机器管理', eyebrow: 'CONNECTED EQUIPMENT' },
+  },
+  {
+    path: '/configuration',
+    component: ConfigurationView,
+    meta: { title: '系统配置', eyebrow: 'SYSTEM PREFERENCES' },
+  },
+]
+const mountedApps: VueWrapper[] = []
+let backendStatus: BackendStatus
+let publishBackendStatus: (event: { payload: BackendStatus }) => void
+let snapshot: Snapshot
+let fetchMock: ReturnType<typeof vi.fn>
+
+/**
+ * 挂载共享外壳与当前路由的真实页面。
+ * Args:
+ *   path: 首次进入的页面路径。
+ * Returns:
+ *   {
+ *     wrapper: VueWrapper, // 可查询真实 DOM 的外壳
+ *     router: Router, // 可操作前进和返回的内存路由
+ *   }
+ */
+async function mountApp(path = '/') {
+  const router = createRouter({ history: createMemoryHistory(), routes })
+  await router.push(path)
+  await router.isReady()
+  const wrapper = mount(App, { attachTo: document.body, global: { plugins: [router] } })
+  mountedApps.push(wrapper)
+  await flushPromises()
+  return { wrapper, router }
+}
+
+beforeEach(() => {
+  // 重置每次挂载使用的原生服务状态和运行快照。
+  vi.clearAllMocks()
+  native.isTauri.mockReturnValue(true)
+  backendStatus = { phase: 'ready', message: '本地服务已就绪', retryAllowed: false }
+  snapshot = {
+    status: 'stopped',
+    running: false,
+    failure: '',
+    started_at: null,
+    sequence: 1,
+    machines: [],
+    sessions: [],
+  }
+  runtime.value = null
+  connection.value = 'closed'
+  runtimeAction.value = false
+  runtimeError.value = ''
+
+  // 记录原生状态订阅，并模拟已就绪服务的连接参数。
+  native.listen.mockImplementation(async (_event, callback) => {
+    publishBackendStatus = callback
+    return native.unlisten
+  })
+  native.invoke.mockImplementation(async (command: string) => {
+    if (command === 'get_backend_status') return backendStatus
+    if (command === 'get_backend_connection')
+      return { baseUrl: 'http://127.0.0.1:8765', token: 'shell-test-token' }
+    if (command === 'retry_backend') {
+      backendStatus = { phase: 'ready', message: '本地服务已就绪', retryAllowed: false }
+      return
+    }
+    throw new Error(`未配置原生命令：${command}`)
+  })
+
+  // 为六个真实页面提供空列表，不访问硬件或业务数据。
+  fetchMock = vi.fn(async (input: string) => {
+    const url = new URL(input, 'http://127.0.0.1:8765')
+    const responses: Record<string, unknown> = {
+      '/api/v1/state': snapshot,
+      '/api/v1/records/summary': { recognition_count: 0, pending_review_count: 0 },
+      '/api/v1/records/machines': { machines: [] },
+      '/api/v1/records': {
+        records: [],
+        page: 1,
+        page_size: Number(url.searchParams.get('page_size')),
+        total: 0,
+        total_pages: 1,
+      },
+      '/api/v1/machines': { machines: [] },
+      '/api/v1/abnormal-events/machines': { machine_ids: [] },
+      '/api/v1/abnormal-events': {
+        events: [],
+        page: 1,
+        page_size: 20,
+        total: 0,
+        total_pages: 1,
+      },
+      '/api/v1/configuration': { settings: {}, revision: 'shell-test' },
+    }
+    if (!(url.pathname in responses)) throw new Error(`未配置接口：${url.pathname}`)
+    return new Response(
+      JSON.stringify({ success: true, data: responses[url.pathname], message: '' }),
+    )
+  })
+  vi.stubGlobal('fetch', fetchMock)
+})
+
+afterEach(() => {
+  mountedApps.splice(0).forEach((wrapper) => wrapper.unmount())
+  vi.unstubAllGlobals()
+  document.body.innerHTML = ''
+})
+
+describe('共享页面标题和导航', () => {
+  it.each(routes)('$path 只显示一个页面主标题，不保留面包屑或空顶栏', async (route) => {
+    const { wrapper } = await mountApp(route.path)
+
+    // 验证真实页面已挂载，标题和必要状态集中在一个标题行。
+    expect(wrapper.findComponent(route.component).exists()).toBe(true)
+    expect(wrapper.findAll('h1')).toHaveLength(1)
+    expect(wrapper.get('main > header h1').text()).toBe(route.meta.title)
+    expect(wrapper.get('.page-heading .workspace-chip').text()).toBe('监测未运行')
+    expect(wrapper.get('.page-heading .connection-pill').text()).toBe('实时连接')
+
+    // 删除冗余文字的同时删除原顶栏节点，释放页面上方空间。
+    expect(wrapper.find('.topbar').exists()).toBe(false)
+    expect(wrapper.find('.breadcrumb').exists()).toBe(false)
+    expect(wrapper.find('.page-heading .eyebrow').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('检测工作台')
+    expect(wrapper.text()).not.toContain(route.meta.eyebrow)
+  })
+
+  it('通过侧栏切换所有页面，返回和前进同步主标题与选中项', async () => {
+    const { wrapper, router } = await mountApp()
+    expect(wrapper.get('nav[aria-label="主导航"]').findAll('a')).toHaveLength(6)
+
+    // 逐个点击真实导航链接，不直接修改路由状态。
+    for (const route of routes) {
+      await wrapper.get(`nav a[href="${route.path}"]`).trigger('click')
+      await flushPromises()
+      expect(router.currentRoute.value.path).toBe(route.path)
+      expect(wrapper.get('h1').text()).toBe(route.meta.title)
+      expect(wrapper.findAll('nav .active')).toHaveLength(1)
+      expect(wrapper.get('nav .active').text()).toBe(route.meta.title)
+    }
+
+    // 返回与前进不重复创建标题或重启实时连接。
+    router.back()
+    await flushPromises()
+    expect(wrapper.get('h1').text()).toBe('机器管理')
+    expect(wrapper.get('nav .active').text()).toBe('机器管理')
+    router.forward()
+    await flushPromises()
+    expect(wrapper.get('h1').text()).toBe('系统配置')
+    expect(wrapper.findAll('h1')).toHaveLength(1)
+    expect(connectRuntime).toHaveBeenCalledTimes(1)
+  })
+
+  it('移动导航可反复开关，并在遮罩、页面链接和品牌点击后收起', async () => {
+    const { wrapper, router } = await mountApp()
+    const toggle = wrapper.get('button[aria-label="打开导航"]')
+    const sidebar = wrapper.get('#sidebar-navigation')
+    expect(toggle.attributes('aria-controls')).toBe(sidebar.attributes('id'))
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+
+    // 同一按钮重复点击可以展开和收起菜单。
+    await toggle.trigger('click')
+    expect(sidebar.classes()).toContain('mobile-open')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    await toggle.trigger('click')
+    expect(sidebar.classes()).not.toContain('mobile-open')
+    expect(wrapper.find('.sidebar-scrim').exists()).toBe(false)
+
+    // 遮罩关闭后仍可重新打开并完成页面导航。
+    await toggle.trigger('click')
+    await wrapper.get('button[aria-label="关闭导航"]').trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    await toggle.trigger('click')
+    await wrapper.get('nav a[href="/machines"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/machines')
+    expect(sidebar.classes()).not.toContain('mobile-open')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+
+    // 品牌入口保留首页链接，并在点击时收起菜单。
+    await toggle.trigger('click')
+    const brand = wrapper.get('a.brand')
+    expect(brand.attributes('href')).toBe('#/')
+    await brand.trigger('click')
+    expect(sidebar.classes()).not.toContain('mobile-open')
+    expect(wrapper.find('.sidebar-scrim').exists()).toBe(false)
+  })
+
+  it('标题行保留监测启停与连接重连状态', async () => {
+    const { wrapper } = await mountApp('/machines')
+    const status = wrapper.get('.page-heading')
+    expect(status.get('.workspace-chip').text()).toBe('监测未运行')
+
+    // 运行快照更新后，监测状态与指示点同步变化。
+    applySnapshot({ ...snapshot, sequence: 2, running: true, status: 'running' })
+    await nextTick()
+    expect(status.get('.workspace-chip').text()).toBe('监测已启动')
+    expect(status.get('.workspace-chip .status-dot').classes()).toContain('online')
+
+    // 重连期间继续显示上次监测状态和当前连接状态。
+    connection.value = 'reconnecting'
+    await nextTick()
+    expect(status.get('.connection-pill').text()).toBe('正在重连')
+    expect(status.get('.connection-pill').classes()).toContain('disconnected')
+    expect(status.get('.workspace-chip').text()).toBe('监测已启动')
+
+    // 新快照和连接恢复后，不保留过期的状态文字。
+    applySnapshot({ ...snapshot, sequence: 3 })
+    connection.value = 'connected'
+    await nextTick()
+    expect(status.get('.workspace-chip').text()).toBe('监测未运行')
+    expect(status.get('.connection-pill').text()).toBe('实时连接')
+    expect(status.get('.connection-pill').classes()).not.toContain('disconnected')
+  })
+})
+
+describe('共享外壳连接生命周期', () => {
+  it('浏览器连接失败后保留令牌表单，重试成功进入当前页面', async () => {
+    native.isTauri.mockReturnValue(false)
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ success: false, message: '访问令牌无效', data: {} }), {
+        status: 401,
+      }),
+    )
+    const { wrapper } = await mountApp('/history')
+    expect(wrapper.get('h1').text()).toBe('历史记录')
+    expect(wrapper.get('.connection-pill').text()).toBe('等待本地服务')
+    expect(wrapper.get('.startup-panel').text()).toContain('访问令牌无效')
+    expect(wrapper.findComponent(HistoryView).exists()).toBe(false)
+
+    // 表单提交使用本次输入的测试令牌，成功后移除连接表单。
+    await wrapper.get('input[type="password"]').setValue('browser-shell-test-token')
+    await wrapper.get('.connection-form').trigger('submit')
+    await flushPromises()
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/state',
+      expect.objectContaining({ headers: { Authorization: 'Bearer browser-shell-test-token' } }),
+    )
+    expect(wrapper.find('.startup-panel').exists()).toBe(false)
+    expect(wrapper.findComponent(HistoryView).exists()).toBe(true)
+    expect(wrapper.get('.connection-pill').text()).toBe('实时连接')
+    expect(connectRuntime).toHaveBeenCalledTimes(1)
+  })
+
+  it('后端退出后可按允许状态重启，并重新初始化实时连接', async () => {
+    backendStatus = { phase: 'failed', message: '后端已退出', retryAllowed: true }
+    const { wrapper } = await mountApp('/machines')
+    expect(wrapper.get('.startup-panel').text()).toContain('后端已退出')
+    expect(wrapper.get('.startup-panel button').attributes('disabled')).toBeUndefined()
+    expect(connectRuntime).not.toHaveBeenCalled()
+
+    // 用户重试后重新获取服务参数，再挂载原页面。
+    await wrapper.get('.startup-panel button').trigger('click')
+    await flushPromises()
+    expect(native.invoke).toHaveBeenCalledWith('retry_backend')
+    expect(native.invoke).toHaveBeenCalledWith('get_backend_connection')
+    expect(wrapper.findComponent(MachinesView).exists()).toBe(true)
+    expect(connectRuntime).toHaveBeenCalledTimes(1)
+  })
+
+  it('失败事件断开实时流，后端仍存活时禁止重试', async () => {
+    const { wrapper } = await mountApp('/machines')
+
+    // 原生失败事件让页面回到连接面板，并保留当前主标题。
+    publishBackendStatus({
+      payload: { phase: 'failed', message: '正在等待旧进程退出', retryAllowed: false },
+    })
+    await flushPromises()
+    expect(disconnectRuntime).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('h1').text()).toBe('机器管理')
+    expect(wrapper.get('.connection-pill').text()).toBe('等待本地服务')
+    expect(wrapper.get('.startup-panel').text()).toContain('正在等待旧进程退出')
+    expect(wrapper.get('.startup-panel button').attributes('disabled')).toBeDefined()
+    expect(wrapper.findComponent(MachinesView).exists()).toBe(false)
+  })
+
+  it('显示后端清理提示，并在卸载时解除订阅和实时连接', async () => {
+    const { wrapper } = await mountApp('/machines')
+    publishBackendStatus({ payload: { phase: 'stopping', message: '正在保存测量结果' } })
+    await nextTick()
+    expect(wrapper.get('.shutdown-banner[role="status"]').text()).toContain('正在保存测量结果')
+    expect(wrapper.get('.shutdown-banner').text()).toContain('请保持窗口开启')
+
+    // 卸载页面时关闭本次订阅与实时读取。
+    wrapper.unmount()
+    mountedApps.splice(mountedApps.indexOf(wrapper), 1)
+    expect(native.unlisten).toHaveBeenCalledTimes(1)
+    expect(disconnectRuntime).toHaveBeenCalledTimes(1)
+  })
+})

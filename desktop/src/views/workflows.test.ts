@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, nextTick, ref, type Component } from 'vue'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { configureApi } from '../lib/api'
+import { formatDate } from '../lib/format'
 import { connection, runtime, runtimeAction, runtimeError } from '../composables/useRuntime'
 import type { AbnormalEvent, Configuration, Machine, Measurement, Snapshot } from '../lib/types'
 import HistoryView from './HistoryView.vue'
@@ -424,6 +425,110 @@ describe('历史页面延迟读取与缓存', () => {
 })
 
 describe('机器页面工作流', () => {
+  it('六台机器在同一表格按固定字段展示，长字段可查看完整内容', async () => {
+    const machines = Array.from({ length: 6 }, (_, index) => ({
+      ...machine,
+      id: index + 1,
+      machine_name: index === 0 ? '长机器名称'.repeat(12) : `${index + 1} 号机`,
+      camera_serial: `CAM-${index + 1}-${'A'.repeat(40)}`,
+      frequency_meter_serial: `FREQ-${index + 1}`,
+      enabled: index !== 5,
+      created_at: '2026-10-01 08:00:00',
+      updated_at: '2026-10-04 02:00:00',
+    }))
+    respond = () => createResponse({ machines })
+    const wrapper = mountPage(MachinesView)
+    await flushPromises()
+
+    // 列表按业务字段对齐，不展示卡片占位和虚构在线状态。
+    expect(wrapper.get('.machine-list-heading').text()).toContain('6 台机器')
+    expect(wrapper.findAll('th').map((column) => column.text())).toEqual([
+      'ID',
+      '机器名称',
+      '相机序列号',
+      '频率仪序列号',
+      '启用状态',
+      '更新时间',
+      '操作',
+    ])
+    const rows = wrapper.findAll('.machine-table tbody tr')
+    expect(rows).toHaveLength(6)
+    expect(rows[0].findAll('td')[1].get('[title]').attributes('title')).toBe(
+      machines[0].machine_name,
+    )
+    expect(rows[0].findAll('td')[2].get('[title]').attributes('title')).toBe(
+      machines[0].camera_serial,
+    )
+    expect(rows[0].get('.machine-updated').text()).toBe(formatDate('2026-10-04T02:00:00Z'))
+    expect(rows[5].get('.badge').text()).toBe('未启用')
+    expect(wrapper.find('.equipment-grid').exists()).toBe(false)
+    expect(wrapper.get('.table-scroll').attributes('tabindex')).toBe('0')
+
+    // 编辑窗口保留创建时间、备注和三个必填字段的输入边界。
+    await rows[0].get('button').trigger('click')
+    const dialog = wrapper.get('[role="dialog"]')
+    expect(dialog.get('.machine-metadata').text()).toContain(formatDate('2026-10-01T08:00:00Z'))
+    expect(
+      dialog
+        .findAll('input:not([type="checkbox"])')
+        .every(
+          (input) =>
+            input.attributes('maxlength') === '200' && input.attributes('required') !== undefined,
+        ),
+    ).toBe(true)
+    expect(dialog.get('textarea').attributes('maxlength')).toBe('2000')
+    expect((dialog.get('textarea').element as HTMLTextAreaElement).value).toBe('生产线 A')
+    expect(
+      dialog
+        .get('.machine-editor-actions')
+        .findAll('button')
+        .map((button) => button.text()),
+    ).toEqual(['稍后继续', '保存机器'])
+  })
+
+  it('缺失时间显示占位，监测占用时禁止新增、编辑和移除', async () => {
+    respond = () => createResponse({ machines: [machine] })
+    const wrapper = mountPage(MachinesView)
+    await flushPromises()
+    expect(wrapper.get('.machine-updated').text()).toBe('—')
+
+    // 已打开的草稿在监测状态改变后仍保留，但不允许保存。
+    await getButton(wrapper, '编辑').trigger('click')
+    await wrapper.get('input:not([type="checkbox"])').setValue('保留中的修改')
+    runtime.value = {
+      status: 'starting',
+      running: true,
+      failure: '',
+      started_at: null,
+      sequence: 1,
+      machines: [],
+      sessions: [],
+    }
+    await nextTick()
+    expect(getButton(wrapper, '保存机器').attributes('disabled')).toBeDefined()
+    await getButton(wrapper, '稍后继续').trigger('click')
+
+    // 启动、运行和停止清理阶段使用同一个真实占用标志。
+    for (const status of ['starting', 'running', 'stopping'] as const) {
+      runtime.value = { ...runtime.value!, status, running: true }
+      await nextTick()
+      expect(getButton(wrapper, '添加机器').attributes('disabled')).toBeDefined()
+      expect(getButton(wrapper, '编辑').attributes('disabled')).toBeDefined()
+      expect(wrapper.get('[aria-label="移除 一号机"]').attributes('disabled')).toBeDefined()
+      expect(wrapper.get('.notice.warning').text()).toContain('尚未完全停止')
+    }
+    expect(requests.every((request) => !request.options.method)).toBe(true)
+
+    // 完全停止后恢复操作并继续原草稿。
+    runtime.value = { ...runtime.value!, status: 'stopped', running: false }
+    await nextTick()
+    await getButton(wrapper, '编辑').trigger('click')
+    expect((wrapper.get('input:not([type="checkbox"])').element as HTMLInputElement).value).toBe(
+      '保留中的修改',
+    )
+    expect(getButton(wrapper, '保存机器').attributes('disabled')).toBeUndefined()
+  })
+
   it('新建草稿可关闭后继续，创建成功后清空新建表单', async () => {
     const machines = [machine]
     respond = (url, options) => {
@@ -457,7 +562,7 @@ describe('机器页面工作流', () => {
     })
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('机器已添加')
-    expect(wrapper.findAll('.equipment-card')).toHaveLength(2)
+    expect(wrapper.findAll('.machine-table tbody tr')).toHaveLength(2)
     await getButton(wrapper, '添加机器').trigger('click')
     expect((wrapper.get('[role="dialog"] input').element as HTMLInputElement).value).toBe('')
   })
@@ -484,7 +589,7 @@ describe('机器页面工作流', () => {
     await wrapper.get('[aria-label="移除 一号机"]').trigger('click')
     await getButton(wrapper, '确认移除').trigger('click')
     expect(getButton(wrapper, '添加机器').attributes('disabled')).toBeDefined()
-    expect(getButton(wrapper, '编辑机器').attributes('disabled')).toBeDefined()
+    expect(getButton(wrapper, '编辑').attributes('disabled')).toBeDefined()
     expect(wrapper.get('[aria-label="移除 一号机"]').attributes('disabled')).toBeDefined()
     await getButton(wrapper, '添加机器').trigger('click')
     expect(wrapper.findAll('[role="dialog"]')).toHaveLength(1)
@@ -508,7 +613,7 @@ describe('机器页面工作流', () => {
     )
     expect(requests.filter((request) => request.options.method === 'DELETE')).toHaveLength(1)
     expect(wrapper.text()).toContain('机器已移除，已保存的测量记录仍可查询。')
-    expect(wrapper.find('.equipment-card').exists()).toBe(false)
+    expect(wrapper.find('.machine-table tbody tr').exists()).toBe(false)
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
     expect(getButton(wrapper, '添加机器').attributes('disabled')).toBeUndefined()
     await getButton(wrapper, '添加机器').trigger('click')
@@ -531,7 +636,7 @@ describe('机器页面工作流', () => {
     }
     const wrapper = mountPage(MachinesView)
     await flushPromises()
-    await getButton(wrapper, '编辑机器').trigger('click')
+    await getButton(wrapper, '编辑').trigger('click')
     await wrapper.findAll('[role="dialog"] input')[1].setValue('DUPLICATE')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
@@ -540,7 +645,7 @@ describe('机器页面工作流', () => {
       'DUPLICATE',
     )
     await getButton(wrapper, '稍后继续').trigger('click')
-    await getButton(wrapper, '编辑机器').trigger('click')
+    await getButton(wrapper, '编辑').trigger('click')
     expect((wrapper.findAll('[role="dialog"] input')[1].element as HTMLInputElement).value).toBe(
       'DUPLICATE',
     )
@@ -559,7 +664,7 @@ describe('机器页面工作流', () => {
     await getButton(wrapper, '确认移除').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('已保存的测量记录仍可查询')
-    expect(wrapper.find('.equipment-card').exists()).toBe(false)
+    expect(wrapper.find('.machine-table tbody tr').exists()).toBe(false)
   })
 })
 

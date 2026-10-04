@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, onMounted, reactive, ref } from 'vue'
-import { Plus, Pencil, Trash2, Camera, Radio, Cpu, Check } from 'lucide-vue-next'
+import { Plus, Pencil, Trash2, Check } from 'lucide-vue-next'
 import { api, ApiError, errorText } from '../lib/api'
 import type { Machine } from '../lib/types'
+import { formatDate } from '../lib/format'
 import { useRequest } from '../composables/useRequest'
 import { runtime } from '../composables/useRuntime'
 import AppDialog from '../components/AppDialog.vue'
@@ -28,6 +29,17 @@ const drafts = reactive<Record<string, MachineDraft>>({
 })
 const draft = computed(() => drafts[String(editingId.value ?? 'new')])
 const locked = computed(() => Boolean(runtime.value?.running))
+const editingMachine = computed(() =>
+  data.value?.machines.find((machine) => machine.id === editingId.value),
+)
+/**
+ * 将机器记录的 UTC 时间转换为本地显示文字。
+ * Args: value: 后端 UTC 时间或空值。
+ * Returns: "2026/10/04 10:00:00"；空值返回 "—"。
+ */
+function formatMachineDate(value: string | undefined) {
+  return formatDate(value ? `${value.replace(' ', 'T')}Z` : undefined)
+}
 /**
  * 刷新机器列表并保留编辑草稿。
  * Args: 无。
@@ -128,14 +140,14 @@ onActivated(() => {
 <template>
   <div class="page-stack">
     <div class="page-intro">
-      <p class="page-description">
-        管理机器与相机、频率仪的对应关系。设备参数在下一次启动监测时生效。
-      </p>
+      <p class="page-description">管理机器名称、设备绑定与启用状态。</p>
       <button class="button primary" :disabled="locked || saving" @click="editMachine()">
         <Plus :size="17" />添加机器
       </button>
     </div>
-    <div v-if="locked" class="notice warning">监测正在运行。请先停止监测，再修改设备配置。</div>
+    <div v-if="locked" class="notice warning">
+      监测尚未完全停止。请先停止监测，并等待设备清理完成后再修改配置。
+    </div>
     <div v-if="notice" class="notice success" role="status"><Check :size="17" />{{ notice }}</div>
     <StatePanel
       :loading="loading"
@@ -145,95 +157,191 @@ onActivated(() => {
       description="添加机器名称、相机序列号与频率仪序列号。"
       @retry="load"
     />
-    <div v-if="data?.machines.length && !loading && !error" class="equipment-grid">
-      <article v-for="machine in data.machines" :key="machine.id" class="panel equipment-card">
-        <div class="equipment-top">
-          <span class="equipment-icon"><Cpu :size="24" /></span
-          ><span class="badge" :class="machine.enabled ? 'normal' : 'offline'">{{
-            machine.enabled ? '已启用' : '未启用'
-          }}</span>
-        </div>
-        <span class="overline">MACHINE {{ String(machine.id).padStart(2, '0') }}</span>
-        <h2>{{ machine.machine_name }}</h2>
-        <dl class="equipment-connections">
-          <div>
-            <dt><Camera :size="16" />相机</dt>
-            <dd class="mono">{{ machine.camera_serial }}</dd>
-          </div>
-          <div>
-            <dt><Radio :size="16" />频率仪</dt>
-            <dd class="mono">{{ machine.frequency_meter_serial }}</dd>
-          </div>
-        </dl>
-        <p class="equipment-remark">{{ machine.remark || '暂无备注' }}</p>
-        <div class="equipment-actions">
-          <button class="button ghost" :disabled="locked || saving" @click="editMachine(machine)">
-            <Pencil :size="15" />编辑机器</button
-          ><button
-            class="icon-button danger-text"
-            :disabled="locked || saving"
-            :aria-label="`移除 ${machine.machine_name}`"
-            @click="
-              ($event) => {
-                deleting = machine
-                formError = ''
-              }
-            "
-          >
-            <Trash2 :size="16" />
-          </button>
-        </div>
-      </article>
-    </div>
+    <section
+      v-if="data?.machines.length && !loading && !error"
+      class="panel machine-table-panel"
+      aria-label="机器列表"
+    >
+      <div class="machine-list-heading">
+        <span>{{ data.machines.length }} 台机器</span>
+        <span>设备配置在下次启动监测时生效</span>
+      </div>
+      <div class="table-scroll" tabindex="0" aria-label="机器配置表，可横向滚动">
+        <table class="machine-table">
+          <caption class="sr-only">
+            机器名称、设备绑定、启用状态与管理操作
+          </caption>
+          <colgroup>
+            <col class="machine-column-id" />
+            <col />
+            <col class="machine-column-serial" />
+            <col class="machine-column-serial" />
+            <col class="machine-column-status" />
+            <col class="machine-column-time" />
+            <col class="machine-column-actions" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th scope="col">ID</th>
+              <th scope="col">机器名称</th>
+              <th scope="col">相机序列号</th>
+              <th scope="col">频率仪序列号</th>
+              <th scope="col">启用状态</th>
+              <th scope="col">更新时间</th>
+              <th scope="col">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="machine in data.machines" :key="machine.id">
+              <td class="machine-id">{{ machine.id }}</td>
+              <td>
+                <strong class="machine-cell-text" :title="machine.machine_name">{{
+                  machine.machine_name
+                }}</strong>
+              </td>
+              <td>
+                <span class="mono machine-cell-text" :title="machine.camera_serial">{{
+                  machine.camera_serial
+                }}</span>
+              </td>
+              <td>
+                <span class="mono machine-cell-text" :title="machine.frequency_meter_serial">{{
+                  machine.frequency_meter_serial
+                }}</span>
+              </td>
+              <td>
+                <span class="badge" :class="machine.enabled ? 'normal' : 'offline'">{{
+                  machine.enabled ? '已启用' : '未启用'
+                }}</span>
+              </td>
+              <td class="machine-updated">{{ formatMachineDate(machine.updated_at) }}</td>
+              <td>
+                <div class="machine-row-actions">
+                  <button
+                    class="button ghost"
+                    :disabled="locked || saving"
+                    :aria-label="`编辑 ${machine.machine_name}`"
+                    @click="editMachine(machine)"
+                  >
+                    <Pencil :size="14" />编辑
+                  </button>
+                  <button
+                    class="button ghost danger-text"
+                    :disabled="locked || saving"
+                    :aria-label="`移除 ${machine.machine_name}`"
+                    @click="
+                      () => {
+                        deleting = machine
+                        formError = ''
+                      }
+                    "
+                  >
+                    <Trash2 :size="14" />移除
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
     <AppDialog
       :open="editor"
+      content-class="machine-editor-dialog"
       :title="editingId === null ? '添加机器' : '编辑机器'"
-      description="使用真实设备序列号，重复与有效性由后端统一校验。关闭窗口后，本次未保存草稿仍会保留。"
+      description="填写机器与设备的绑定信息。关闭后，未保存的草稿仍会保留。"
       @update:open="
         ($event) => {
           if (!saving) editor = $event
         }
       "
-      ><form v-if="draft" @submit.prevent="saveMachine">
-        <fieldset :disabled="saving" class="form-fieldset">
-          <div class="form-grid">
-            <label class="field-label span-two"
-              >机器名称<input
-                v-model="draft.machine_name"
-                required
-                maxlength="200"
-                :aria-invalid="errorField === 'machine_name'"
-                autocomplete="off" /></label
-            ><label class="field-label"
-              >相机序列号<input
-                v-model="draft.camera_serial"
-                required
-                :aria-invalid="errorField === 'camera_serial'"
-                autocomplete="off"
-                class="mono" /></label
-            ><label class="field-label"
-              >频率仪序列号<input
-                v-model="draft.frequency_meter_serial"
-                required
-                :aria-invalid="errorField === 'frequency_meter_serial'"
-                autocomplete="off"
-                class="mono" /></label
-            ><label class="field-label span-two"
-              >备注<textarea v-model="draft.remark" rows="3" /></label
-            ><label class="check-label span-two"
-              ><input v-model="draft.enabled" type="checkbox" />启用此机器</label
-            >
+      ><form v-if="draft" class="machine-editor-form" @submit.prevent="saveMachine">
+        <fieldset :disabled="saving" class="form-fieldset machine-editor-fields">
+          <div class="machine-editor-scroll">
+            <div class="machine-form-grid">
+              <label class="field-label"
+                >机器名称 <span class="machine-required">必填</span>
+                <input
+                  v-model="draft.machine_name"
+                  required
+                  maxlength="200"
+                  :aria-invalid="errorField === 'machine_name'"
+                  :aria-describedby="
+                    errorField === 'machine_name' ? 'machine-form-error' : undefined
+                  "
+                  autocomplete="off"
+                />
+              </label>
+              <label class="field-label"
+                >相机序列号 <span class="machine-required">必填</span>
+                <input
+                  v-model="draft.camera_serial"
+                  required
+                  maxlength="200"
+                  :aria-invalid="errorField === 'camera_serial'"
+                  :aria-describedby="
+                    errorField === 'camera_serial' ? 'machine-form-error' : undefined
+                  "
+                  autocomplete="off"
+                  class="mono"
+                />
+              </label>
+              <label class="field-label"
+                >频率仪序列号 <span class="machine-required">必填</span>
+                <input
+                  v-model="draft.frequency_meter_serial"
+                  required
+                  maxlength="200"
+                  :aria-invalid="errorField === 'frequency_meter_serial'"
+                  :aria-describedby="
+                    errorField === 'frequency_meter_serial' ? 'machine-form-error' : undefined
+                  "
+                  autocomplete="off"
+                  class="mono"
+                />
+              </label>
+              <label class="check-label machine-enabled"
+                ><input v-model="draft.enabled" type="checkbox" />启用此机器</label
+              >
+              <label class="field-label"
+                >备注 <span class="machine-required">选填</span
+                ><textarea
+                  v-model="draft.remark"
+                  rows="3"
+                  maxlength="2000"
+                  :aria-invalid="errorField === 'remark'"
+                  :aria-describedby="errorField === 'remark' ? 'machine-form-error' : undefined"
+                />
+              </label>
+            </div>
+            <dl v-if="editingMachine" class="machine-metadata">
+              <div>
+                <dt>机器 ID</dt>
+                <dd>{{ editingMachine.id }}</dd>
+              </div>
+              <div>
+                <dt>创建时间</dt>
+                <dd>{{ formatMachineDate(editingMachine.created_at) }}</dd>
+              </div>
+              <div>
+                <dt>更新时间</dt>
+                <dd>{{ formatMachineDate(editingMachine.updated_at) }}</dd>
+              </div>
+            </dl>
+            <p v-if="formError" id="machine-form-error" class="inline-error" role="alert">
+              {{ formError }}
+            </p>
           </div>
-          <p v-if="formError" class="inline-error" role="alert">{{ formError }}</p>
-          <div class="dialog-actions">
+          <div class="dialog-actions machine-editor-actions">
             <button
               class="button secondary"
               type="button"
               :disabled="saving"
               @click="editor = false"
             >
-              稍后继续</button
-            ><button class="button primary" type="submit" :disabled="saving || locked">
+              稍后继续
+            </button>
+            <button class="button primary" type="submit" :disabled="saving || locked">
               {{ saving ? '正在保存' : '保存机器' }}
             </button>
           </div>
@@ -260,3 +368,154 @@ onActivated(() => {
     >
   </div>
 </template>
+
+<style scoped>
+/* 机器列表按固定字段对齐，长名称和序列号保留完整提示。 */
+.machine-table-panel {
+  overflow: hidden;
+}
+.machine-list-heading {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 18px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.machine-table {
+  table-layout: fixed;
+  min-width: 940px;
+}
+.machine-column-id {
+  width: 52px;
+}
+.machine-column-serial {
+  width: 166px;
+}
+.machine-column-status {
+  width: 88px;
+}
+.machine-column-time {
+  width: 154px;
+}
+.machine-column-actions {
+  width: 140px;
+}
+.machine-table th {
+  padding: 13px 12px;
+  font-size: 12px;
+}
+.machine-table td {
+  height: 54px;
+  padding: 9px 12px;
+  font-size: 12px;
+}
+.machine-table th:first-child,
+.machine-id {
+  text-align: center;
+}
+.machine-table td > strong {
+  font-size: 13px;
+  color: #25313f;
+  font-weight: 550;
+}
+.machine-cell-text {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.machine-updated {
+  font-variant-numeric: tabular-nums;
+}
+.machine-row-actions {
+  display: flex;
+  gap: 4px;
+}
+.machine-row-actions .button {
+  padding: 7px 5px;
+  gap: 4px;
+  font-size: 12px;
+}
+.machine-table .badge {
+  font-size: 11px;
+  padding: 4px 7px;
+}
+/* 编辑正文独立滚动，保存和关闭入口固定在底部。 */
+:global(.dialog-panel.machine-editor-dialog) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+:global(.machine-editor-dialog .dialog-heading) {
+  flex: none;
+  margin-bottom: 20px;
+}
+.machine-editor-form,
+.machine-editor-fields {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.machine-editor-scroll {
+  overflow-y: auto;
+  padding: 0 4px 0 1px;
+}
+.machine-form-grid {
+  display: grid;
+  gap: 16px;
+}
+.machine-form-grid .field-label {
+  display: block;
+  font-size: 13px;
+}
+.machine-form-grid .field-label input,
+.machine-form-grid .field-label textarea {
+  margin-top: 8px;
+  font-size: 13px;
+}
+.machine-required {
+  color: var(--muted);
+  font-size: 11px;
+  margin-left: 5px;
+  font-weight: 400;
+}
+.machine-enabled {
+  margin: 1px 0;
+  font-size: 13px;
+}
+.machine-metadata {
+  display: grid;
+  gap: 8px;
+  padding-top: 18px;
+  margin: 18px 0 0;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+}
+.machine-metadata > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.machine-metadata dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+.machine-editor-actions {
+  flex: none;
+  margin-top: 18px;
+  padding-top: 18px;
+}
+@media (max-width: 680px) {
+  .machine-list-heading {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .machine-row-actions .button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+</style>
