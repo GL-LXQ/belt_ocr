@@ -14,6 +14,7 @@ const machine: RuntimeMachine = {
   enabled: true,
   camera_state: 'capturing',
   camera_error: '',
+  failure_reason: '',
   status: 'online',
   warning: '',
   active_session_id: 'new',

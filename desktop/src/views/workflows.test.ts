@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, nextTick, ref, type Component } from 'vue'
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import { configureApi } from '../lib/api'
 import { formatDate } from '../lib/format'
 import { connection, runtime, runtimeAction, runtimeError } from '../composables/useRuntime'
@@ -11,6 +12,7 @@ import ConfigurationView from './ConfigurationView.vue'
 import AbnormalView from './AbnormalView.vue'
 import ImagesView from './ImagesView.vue'
 import RealtimeView from './RealtimeView.vue'
+import DateRangeFilter from '../components/DateRangeFilter.vue'
 
 // 只替换浮层容器，保留页面表单和证据组件的真实逻辑。
 const DialogHarness = defineComponent({
@@ -31,13 +33,21 @@ const observeCallbacks: (() => void)[] = []
  * 挂载真实页面并记录清理对象。
  * Args:
  *   component: 要测试的页面组件。
+ *   router: 可选的测试路由。
  * Returns:
  *   VueWrapper // 可查询页面节点的测试包装器
  */
-function mountPage(component: Component) {
+function mountPage(component: Component, router?: Router) {
   const wrapper = mount(component, {
     attachTo: document.body,
     global: {
+      plugins: [
+        router ??
+          createRouter({
+            history: createMemoryHistory(),
+            routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }],
+          }),
+      ],
       stubs: { AppDialog: DialogHarness, RouterLink: true },
     },
   })
@@ -898,7 +908,184 @@ describe('配置页面工作流', () => {
   })
 })
 
+/**
+ * 创建保留实时页和异常页的真实路由测试宿主。
+ * Args:
+ *   location: 首次打开的地址。
+ * Returns:
+ *   object // 已完成首次加载的测试宿主
+ *     wrapper // 页面节点和交互入口
+ *     router // 导航及路由状态
+ */
+async function mountMonitoringRouter(location: string) {
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/', component: RealtimeView },
+      { path: '/abnormal', component: AbnormalView },
+    ],
+  })
+  await router.push(location)
+  await router.isReady()
+  const host = defineComponent({
+    template:
+      '<RouterView v-slot="{ Component }"><KeepAlive><component :is="Component" /></KeepAlive></RouterView>',
+  })
+  const wrapper = mountPage(host, router)
+  await flushPromises()
+  return { wrapper, router }
+}
+
 describe('异常页面工作流', () => {
+  beforeEach(() => {
+    respond = (url) => {
+      if (url.pathname === '/api/v1/machines')
+        return createResponse({
+          machines: [machine, { ...machine, id: 2, machine_name: '二号机' }],
+        })
+      if (url.pathname === '/api/v1/abnormal-events/machines')
+        return createResponse({ machine_ids: ['1'] })
+      if (url.pathname === '/api/v1/records/summary')
+        return createResponse({ recognition_count: 0, pending_review_count: 0 })
+      return createResponse({
+        events: [],
+        page: Number(url.searchParams.get('page')),
+        page_size: 20,
+        total: 45,
+        total_pages: 3,
+      })
+    }
+  })
+
+  it('缓存页每次从机器入口进入都重置旧日期和分页，并补齐未缓存机器选项', async () => {
+    runtime.value = createLayoutSnapshot()
+    const { wrapper, router } = await mountMonitoringRouter('/abnormal?machine_id=1')
+    const listRequests = () =>
+      requests.filter((request) => request.url.pathname === '/api/v1/abnormal-events')
+    expect(listRequests()).toHaveLength(1)
+
+    // 先保存旧机器日期和第三页，再离开缓存页面。
+    wrapper
+      .findComponent(DateRangeFilter)
+      .vm.$emit('update:range', { start_date: '2026-09-01', end_date: '2026-09-30' })
+    await nextTick()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('[aria-label="下一页"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[aria-label="下一页"]').trigger('click')
+    await flushPromises()
+    expect(listRequests().at(-1)!.url.searchParams.get('page')).toBe('3')
+    expect(listRequests().at(-1)!.url.searchParams.get('start_date')).toBeTruthy()
+    const beforeLeave = listRequests().length
+    await router.push('/')
+    await flushPromises()
+    expect(listRequests()).toHaveLength(beforeLeave)
+
+    // 从故障入口进入未缓存选项中的机器，只执行一次查询。
+    await wrapper.get('.machine-failure-overlay button').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query.machine_id).toBe('2')
+    expect(listRequests()).toHaveLength(beforeLeave + 1)
+    expect(Object.fromEntries(listRequests().at(-1)!.url.searchParams)).toEqual({
+      machine_id: '2',
+      page: '1',
+      page_size: '20',
+    })
+    expect(wrapper.get('option[value="2"]').text()).toBe('二号机')
+    expect((wrapper.get('[aria-label="异常机器"]').element as HTMLSelectElement).value).toBe('2')
+    expect(wrapper.findComponent(DateRangeFilter).props()).toMatchObject({
+      startDate: '',
+      endDate: '',
+    })
+
+    // 手动筛选不会被普通数据更新或无关路由字段覆盖。
+    await wrapper.get('[aria-label="异常机器"]').setValue('1')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    runtime.value = { ...runtime.value!, sequence: 99 }
+    await router.replace('/abnormal?machine_id=2&view=list')
+    await flushPromises()
+    expect(listRequests().at(-1)!.url.searchParams.get('machine_id')).toBe('1')
+    const beforeReturn = listRequests().length
+    await router.push('/')
+    await flushPromises()
+    await wrapper.get('.machine-failure-overlay button').trigger('click')
+    await flushPromises()
+    expect(listRequests()).toHaveLength(beforeReturn + 1)
+    expect(listRequests().at(-1)!.url.searchParams.get('machine_id')).toBe('2')
+    expect((wrapper.get('[aria-label="异常机器"]').element as HTMLSelectElement).value).toBe('2')
+  })
+
+  it('当前页切换机器取消旧读取，未知目标显示 ID，迟到响应不能覆盖新列表', async () => {
+    const oldResponse = createDeferredResponse()
+    const latestResponse = createDeferredResponse()
+    const defaultRespond = respond
+    respond = (url, options) => {
+      if (url.pathname === '/api/v1/abnormal-events')
+        return url.searchParams.get('machine_id') === '1'
+          ? oldResponse.promise
+          : latestResponse.promise
+      return defaultRespond(url, options)
+    }
+    const { wrapper, router } = await mountMonitoringRouter('/abnormal?machine_id=1')
+    const oldRequest = requests.find(
+      (request) => request.url.pathname === '/api/v1/abnormal-events',
+    )!
+    await router.push('/abnormal?machine_id=retired-7')
+    await flushPromises()
+    expect((oldRequest.options.signal as AbortSignal).aborted).toBe(true)
+    expect(wrapper.get('option[value="retired-7"]').text()).toBe('retired-7')
+    expect(
+      requests.filter((request) => request.url.pathname === '/api/v1/abnormal-events'),
+    ).toHaveLength(2)
+
+    // 新机器响应先完成，旧响应随后返回也不能改变页码和总数。
+    latestResponse.resolve(
+      createResponse({ events: [], page: 1, page_size: 20, total: 0, total_pages: 1 }),
+    )
+    await flushPromises()
+    oldResponse.resolve(
+      createResponse({ events: [], page: 1, page_size: 20, total: 999, total_pages: 50 }),
+    )
+    await flushPromises()
+    expect(wrapper.get('.pagination').text()).toContain('共 0 条')
+    expect(wrapper.text()).toContain('当前条件下没有异常事件')
+    expect((wrapper.get('[aria-label="异常机器"]').element as HTMLSelectElement).value).toBe(
+      'retired-7',
+    )
+  })
+
+  it('无 query 的首次进入和缓存返回保留手动筛选及页码，离页不重置日期', async () => {
+    const { wrapper, router } = await mountMonitoringRouter('/abnormal')
+    const listRequests = () =>
+      requests.filter((request) => request.url.pathname === '/api/v1/abnormal-events')
+    expect(listRequests()).toHaveLength(1)
+    expect(listRequests()[0]!.url.searchParams.has('machine_id')).toBe(false)
+    await wrapper.get('[aria-label="异常机器"]').setValue('1')
+    wrapper
+      .findComponent(DateRangeFilter)
+      .vm.$emit('update:range', { start_date: '2026-09-01', end_date: '2026-09-30' })
+    await nextTick()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('[aria-label="下一页"]').trigger('click')
+    await flushPromises()
+    const previousQuery = listRequests().at(-1)!.url.search
+    const previousCount = listRequests().length
+    await router.push('/')
+    await flushPromises()
+    expect(listRequests()).toHaveLength(previousCount)
+    await router.push('/abnormal')
+    await flushPromises()
+    expect(listRequests()).toHaveLength(previousCount + 1)
+    expect(listRequests().at(-1)!.url.search).toBe(previousQuery)
+    expect(wrapper.findComponent(DateRangeFilter).props()).toMatchObject({
+      startDate: '2026-09-01',
+      endDate: '2026-09-30',
+    })
+  })
+
   it('仅按机器筛选并分页，不发送 Session ID，详情仍可复制原始数据', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal('navigator', { clipboard: { writeText } })
@@ -1157,6 +1344,7 @@ function createLayoutSnapshot(): Snapshot {
         id: '1',
         camera_state: '相机已连接',
         camera_error: '',
+        failure_reason: '',
         status: 'online',
         warning: '',
         active_session_id: null,
@@ -1171,6 +1359,7 @@ function createLayoutSnapshot(): Snapshot {
         frequency_meter_serial: 'FREQ-2',
         camera_state: '连接失败',
         camera_error: '相机连接中断',
+        failure_reason: '相机设备故障',
         status: 'fault',
         warning: '',
         active_session_id: null,
@@ -1184,6 +1373,7 @@ function createLayoutSnapshot(): Snapshot {
         enabled: false,
         camera_state: '未连接',
         camera_error: '',
+        failure_reason: '',
         status: 'online',
         warning: '',
         active_session_id: null,
@@ -1227,6 +1417,98 @@ function createLayoutSnapshot(): Snapshot {
 }
 
 describe('实时页面排版与刷新', () => {
+  it('机器标题仅显示相机状态，故障遮罩只取机器原因，启用机器统计允许重叠', async () => {
+    const snapshot = createLayoutSnapshot()
+    snapshot.machines[0]!.status = 'offline'
+    snapshot.machines[0]!.failure_reason = '机器故障原始信息'
+    snapshot.machines[1]!.camera_state = '相机故障'
+    snapshot.machines[1]!.failure_reason = ''
+    snapshot.machines[2]!.camera_state = '相机已连接'
+    snapshot.machines[2]!.failure_reason = '停用机器故障'
+    runtime.value = snapshot
+    respond = () => createResponse({ recognition_count: 0, pending_review_count: 0 })
+    const wrapper = mountPage(RealtimeView)
+    await flushPromises()
+    const cards = wrapper.findAll('.machine-card-container')
+    expect(
+      wrapper.findAll('.machine-card-heading .badge, .session-detail .section-heading .badge'),
+    ).toHaveLength(0)
+    expect(cards[0]!.get('.machine-card-heading .camera-status').text()).toBe('相机已连接')
+    expect(cards[1]!.get('.machine-card-heading .camera-status').text()).toBe('相机故障')
+    expect(cards[0]!.findAll('.camera-status')).toHaveLength(1)
+    expect(cards[0]!.get('.machine-failure-overlay strong').text()).toBe('故障')
+    expect(cards[0]!.get('.machine-failure-overlay button').text()).toBe('查看异常记录')
+    expect(cards[0]!.get('.machine-failure-overlay').text()).not.toContain('机器故障原始信息')
+    expect(cards[1]!.find('.machine-failure-overlay').exists()).toBe(false)
+    expect(
+      wrapper
+        .findAll('.summary-metrics')[0]!
+        .findAll('dd')
+        .map((value) => value.text()),
+    ).toEqual(['2', '1', '1'])
+
+    // 清空机器故障后仍展示全局 OCR 故障和控制限制。
+    runtime.value = {
+      ...snapshot,
+      status: 'failed',
+      failure: 'OCR 整轮硬超时',
+      running: true,
+      machines: snapshot.machines.map((item) => ({ ...item, failure_reason: '' })),
+    }
+    await nextTick()
+    expect(wrapper.find('.machine-failure-overlay').exists()).toBe(false)
+    expect(wrapper.get('[role="alert"]').text()).toContain('OCR 整轮硬超时')
+    expect(getButton(wrapper, '启动监测').attributes('disabled')).toBeDefined()
+  })
+
+  it.each(['click', 'Enter', ' '])(
+    '保留原生按钮选择和焦点，%s 激活异常入口不改变选中机器',
+    async (activation) => {
+      runtime.value = createLayoutSnapshot()
+      const router = createRouter({
+        history: createMemoryHistory(),
+        routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }],
+      })
+      await router.push('/')
+      respond = () => createResponse({ recognition_count: 0, pending_review_count: 0 })
+      const wrapper = mountPage(RealtimeView, router)
+      await flushPromises()
+      const cards = wrapper.findAll<HTMLButtonElement>('.machine-card')
+      expect(cards[1]!.element.tagName).toBe('BUTTON')
+      cards[1]!.element.focus()
+      expect(document.activeElement).toBe(cards[1]!.element)
+      cards[1]!.element.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }))
+      await nextTick()
+      expect(cards[1]!.attributes('aria-pressed')).toBe('true')
+      await cards[0]!.trigger('click')
+
+      // 模拟原生按钮的键盘事件及 detail=0 激活点击。
+      const entry = wrapper.get<HTMLButtonElement>('.machine-failure-overlay button')
+      expect(entry.element.closest('.machine-card')).toBeNull()
+      expect(wrapper.find('button button, button a').exists()).toBe(false)
+      entry.element.focus()
+      expect(document.activeElement).toBe(entry.element)
+      if (activation !== 'click') {
+        await entry.trigger('keydown', { key: activation })
+        await entry.trigger('keyup', { key: activation })
+      }
+      entry.element.dispatchEvent(
+        new MouseEvent('click', {
+          bubbles: true,
+          detail: activation === 'click' ? 1 : 0,
+        }),
+      )
+      await flushPromises()
+      expect(router.currentRoute.value.path).toBe('/abnormal')
+      expect(router.currentRoute.value.query).toEqual({ machine_id: '2' })
+      expect(cards[0]!.attributes('aria-pressed')).toBe('true')
+      expect(wrapper.get('.session-detail h2').text()).toBe('一号机')
+      expect(
+        requests.some((request) => request.url.pathname.startsWith('/api/v1/abnormal-events')),
+      ).toBe(false)
+    },
+  )
+
   it('按原分组组织两张总览、机器卡片和右侧详情，选择时整组更新', async () => {
     runtime.value = createLayoutSnapshot()
     respond = () => createResponse({ recognition_count: 24, pending_review_count: 3 })
@@ -1462,6 +1744,7 @@ describe('实时页面工作流', () => {
           enabled: true,
           camera_state: 'capturing',
           camera_error: '',
+          failure_reason: '',
           status: 'online',
           warning: '',
           active_session_id: 'new-cycle',

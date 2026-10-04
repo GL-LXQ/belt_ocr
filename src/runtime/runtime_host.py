@@ -177,13 +177,33 @@ class RuntimeHost:
             rows: 业务服务读取的全部机器配置。
 
         Returns:
-            list[dict]  # 每台机器包含身份、连接、周期占用和提示字段
+            [  # 初始机器展示状态
+                {  # 单台机器
+                    "id": "1",  # 机器编号
+                    "machine_name": "一号机",  # 机器名称
+                    "camera_serial": "CAM1",  # 相机序列号
+                    "frequency_meter_serial": "FREQ1",  # 频率仪序列号
+                    "enabled": True,  # 是否启用
+                    "remark": "",  # 配置备注
+                    "created_at": None,  # 配置创建时间
+                    "updated_at": None,  # 配置更新时间
+                    "camera_state": "未检测",  # 相机连接状态
+                    "camera_error": "",  # 相机错误
+                    "failure_reason": "",  # 机器故障原因
+                    "status": "offline",  # 整体状态
+                    "warning": "",  # 运行警告
+                    "active_session_id": None,  # 现场活动周期
+                    "waiting_cycle_reset": False,  # 是否等待信号复位
+                    "inflight_count": 0,  # 未回收周期数
+                },
+            ]
         """
         return [dict(
             row,
             id=str(row["id"]),
-            camera_state="未连接",
+            camera_state="未检测",
             camera_error="",
+            failure_reason="",
             status="offline",
             warning="",
             active_session_id=None,
@@ -335,9 +355,15 @@ class RuntimeHost:
             self.failure = str(error)
         finally:
             self.status = "failed" if self.failure else "stopped"
-            if not self.cleanup_failed:
+            # 正常停止后重置机器连接和故障展示。
+            if self.status == "stopped" and not self.cleanup_failed:
                 for machine in self.machine_states:
-                    machine.update(status="offline", active_session_id=None, inflight_count=0)
+                    machine.update(
+                        status="offline",
+                        camera_state="未检测",
+                        camera_error="",
+                        failure_reason="",
+                    )
             self.task = None
             self.publish_snapshot()
 
@@ -606,6 +632,7 @@ class RuntimeHost:
         active_ids = set()
         for machine_id, machine in runtime.machines.items():
             machines[machine_id].update(
+                failure_reason=machine.machine_failure_reason or "",
                 active_session_id=machine.active_session_id,
                 waiting_cycle_reset=machine.waiting_cycle_reset,
                 inflight_count=len(machine.cycles),

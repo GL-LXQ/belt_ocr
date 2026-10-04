@@ -21,6 +21,7 @@ export interface RuntimeMachine {
   enabled: boolean
   camera_state: string
   camera_error: string
+  failure_reason: string
   status: 'online' | 'offline' | 'fault'
   warning: string
   active_session_id: string | null

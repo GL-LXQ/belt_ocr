@@ -60,6 +60,7 @@ class RuntimeMachine(BaseModel):
     updated_at: str | None = None
     camera_state: str
     camera_error: str
+    failure_reason: str = ""
     status: Literal["online", "offline", "fault"]
     warning: str
     active_session_id: str | None

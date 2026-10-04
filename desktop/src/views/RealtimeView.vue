@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onActivated, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import {
   Play,
   Pause,
@@ -29,6 +30,7 @@ import {
   applySnapshot,
 } from '../composables/useRuntime'
 const selectedId = ref('')
+const router = useRouter()
 const stopDialog = ref(false)
 const summaryRequest = useRequest<{ recognition_count: number; pending_review_count: number }>()
 const summary = summaryRequest.data
@@ -40,10 +42,12 @@ const selected = computed(
 const activeSession = computed(() => (selected.value ? sessionFor(selected.value) : undefined))
 const enabledCount = computed(() => machines.value.filter((machine) => machine.enabled).length)
 const onlineCount = computed(
-  () => machines.value.filter((machine) => machine.enabled && machine.status === 'online').length,
+  () =>
+    machines.value.filter((machine) => machine.enabled && machine.camera_state === '相机已连接')
+      .length,
 )
 const faultCount = computed(
-  () => machines.value.filter((machine) => machine.enabled && machine.status === 'fault').length,
+  () => machines.value.filter((machine) => machine.enabled && machine.failure_reason).length,
 )
 const transition = computed(
   () =>
@@ -56,7 +60,6 @@ const progressLabels: Record<string, string> = {
   success: '已完成',
   failed: '失败',
 }
-const statusLabels: Record<string, string> = { online: '在线', offline: '离线', fault: '故障' }
 /**
  * 查找机器当前或最近的测量结果。
  * Args: machine: 当前机器快照。
@@ -256,59 +259,69 @@ onMounted(refreshSummary)
           description="添加机器与设备序列号后，即可开始现场监测。"
         />
         <div v-else class="machine-grid">
-          <button
-            v-for="machine in machines"
-            :key="machine.id"
-            class="machine-card"
-            :class="{ selected: selected?.id === machine.id }"
-            @click="selectedId = machine.id"
-            :aria-pressed="selected?.id === machine.id"
-          >
-            <div class="machine-card-heading">
-              <h3>{{ machine.machine_name }}</h3>
-              <span class="badge" :class="machine.status"
-                ><span class="status-dot"></span>{{ statusLabels[machine.status] }}</span
-              >
-            </div>
-            <div class="camera-status">
-              <span
-                class="status-dot"
-                :class="{ online: machine.camera_state === '相机已连接' }"
-              ></span
-              ><span>{{ machine.camera_state }}</span>
-            </div>
-            <div class="belt-stage">
-              <BeltAnimation
-                :machine-id="machine.id"
-                :session-id="machine.active_session_id"
-                :snapshot-sequence="runtime?.sequence ?? 0"
-                :capturing="motionFor(machine).capturing"
-                :frequency-listening="motionFor(machine).frequencyListening"
-                :extended="motionFor(machine).extended"
-                :paused="connection !== 'connected'"
-              />
-            </div>
-            <div class="machine-metrics">
-              <div>
-                <span>本轮流程</span><strong>{{ machineStateLabel(machine) }}</strong>
-              </div>
-              <div>
-                <span>实时频率</span
-                ><strong
-                  >{{ formatFrequency(sessionFor(machine)?.final_frequency_hz)
-                  }}<small v-if="sessionFor(machine)?.final_frequency_hz != null">
-                    Hz</small
-                  ></strong
+          <div v-for="machine in machines" :key="machine.id" class="machine-card-container">
+            <button
+              type="button"
+              class="machine-card"
+              :class="{ selected: selected?.id === machine.id }"
+              @click="selectedId = machine.id"
+              :aria-pressed="selected?.id === machine.id"
+            >
+              <div class="machine-card-heading">
+                <h3>{{ machine.machine_name }}</h3>
+                <span class="camera-status">
+                  <span
+                    class="status-dot"
+                    :class="{ online: machine.camera_state === '相机已连接' }"
+                  ></span
+                  ><span>{{ machine.camera_state }}</span></span
                 >
               </div>
+              <div class="machine-card-content">
+                <div class="belt-stage">
+                  <BeltAnimation
+                    :machine-id="machine.id"
+                    :session-id="machine.active_session_id"
+                    :snapshot-sequence="runtime?.sequence ?? 0"
+                    :capturing="motionFor(machine).capturing"
+                    :frequency-listening="motionFor(machine).frequencyListening"
+                    :extended="motionFor(machine).extended"
+                    :paused="connection !== 'connected'"
+                  />
+                </div>
+                <div class="machine-metrics">
+                  <div>
+                    <span>本轮流程</span><strong>{{ machineStateLabel(machine) }}</strong>
+                  </div>
+                  <div>
+                    <span>实时频率</span
+                    ><strong
+                      >{{ formatFrequency(sessionFor(machine)?.final_frequency_hz)
+                      }}<small v-if="sessionFor(machine)?.final_frequency_hz != null">
+                        Hz</small
+                      ></strong
+                    >
+                  </div>
+                </div>
+                <div class="machine-ocr-summary">
+                  <span>本轮识别</span
+                  ><code :title="sessionFor(machine)?.recognized_lines[0]">{{
+                    sessionFor(machine)?.recognized_lines[0] || '—'
+                  }}</code>
+                </div>
+              </div>
+            </button>
+            <div v-if="machine.failure_reason" class="machine-failure-overlay">
+              <strong>故障</strong>
+              <button
+                type="button"
+                class="button secondary small"
+                @click="router.push({ path: '/abnormal', query: { machine_id: machine.id } })"
+              >
+                查看异常记录
+              </button>
             </div>
-            <div class="machine-ocr-summary">
-              <span>本轮识别</span
-              ><code :title="sessionFor(machine)?.recognized_lines[0]">{{
-                sessionFor(machine)?.recognized_lines[0] || '—'
-              }}</code>
-            </div>
-          </button>
+          </div>
         </div>
       </div>
       <div class="detail-scroll" role="region" aria-label="机器详情" tabindex="0">
@@ -318,9 +331,6 @@ onMounted(refreshSummary)
               <span class="detail-section-label">机器详情</span>
               <h2>{{ selected?.machine_name || '未选择机器' }}</h2>
             </div>
-            <span v-if="selected" class="badge" :class="selected.status">{{
-              statusLabels[selected.status]
-            }}</span>
           </div>
           <dl class="machine-attributes">
             <div>
@@ -551,12 +561,39 @@ onMounted(refreshSummary)
   align-items: start;
   padding: 2px;
 }
-/* 卡片按名称、相机、动画、流程频率和识别摘要排列。 */
+/* 标题与内容共用网格行，故障遮罩只覆盖内容行。 */
+.machine-card-container {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  min-width: 0;
+}
 .machine-card {
+  grid-area: 1 / 1 / 3 / 2;
+  width: 100%;
   padding: 12px 16px 14px;
+  display: grid;
+  grid-template-rows: subgrid;
+  gap: 9px;
+}
+.machine-card-content {
   display: flex;
   flex-direction: column;
   gap: 9px;
+}
+.machine-failure-overlay {
+  grid-area: 2 / 1;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin: 0 1px 1px;
+  border-radius: 0 0 12px 12px;
+  background: rgb(248 250 252 / 94%);
+}
+.machine-failure-overlay strong {
+  color: #b05653;
 }
 .machine-card-heading {
   padding: 0;
@@ -568,7 +605,7 @@ onMounted(refreshSummary)
   margin: 0;
   overflow-wrap: anywhere;
 }
-.machine-card-heading .badge {
+.machine-card-heading .camera-status {
   flex: none;
 }
 .camera-status {
@@ -789,7 +826,7 @@ onMounted(refreshSummary)
   .machine-card-heading h3 {
     font-size: 14px;
   }
-  .machine-card-heading .badge {
+  .machine-card-heading .camera-status {
     font-size: 10px;
   }
   .machine-section-heading .inline-actions {

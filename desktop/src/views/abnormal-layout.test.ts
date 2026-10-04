@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { configureApi } from '../lib/api'
 import { formatDate } from '../lib/format'
@@ -99,7 +100,15 @@ function deferredResponse() {
 function mountPage() {
   const wrapper = mount(AbnormalView, {
     attachTo: document.body,
-    global: { stubs: { AppDialog: DialogHarness } },
+    global: {
+      plugins: [
+        createRouter({
+          history: createMemoryHistory(),
+          routes: [{ path: '/', component: AbnormalView }],
+        }),
+      ],
+      stubs: { AppDialog: DialogHarness },
+    },
   })
   wrappers.push(wrapper)
   return wrapper

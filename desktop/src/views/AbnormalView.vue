@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onActivated, onDeactivated, onMounted, ref } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { ChevronRight, Copy, Check } from 'lucide-vue-next'
 import { api, query, errorText } from '../lib/api'
 import { formatDate } from '../lib/format'
@@ -10,6 +11,7 @@ import DateRangeFilter from '../components/DateRangeFilter.vue'
 import AppDialog from '../components/AppDialog.vue'
 import PaginationBar from '../components/PaginationBar.vue'
 const empty = () => ({ machine_id: '', start_date: '', end_date: '' })
+const route = useRoute()
 const filters = ref(empty())
 const applied = ref(empty())
 const machines = ref<string[]>([])
@@ -32,6 +34,17 @@ const machineNames = computed(() =>
     ]),
   ),
 )
+// 为路由目标和当前筛选补齐机器选项，保留接口原始列表。
+const machineOptions = computed(() => {
+  const targetMachine = route.query.machine_id
+  return [
+    ...new Set([
+      ...machines.value,
+      ...(typeof targetMachine === 'string' && targetMachine ? [targetMachine] : []),
+      ...(filters.value.machine_id ? [filters.value.machine_id] : []),
+    ]),
+  ]
+})
 const selected = ref<number | null>(null)
 const events = computed(() => data.value?.events ?? [])
 const payloadExpanded = ref(false)
@@ -122,10 +135,32 @@ async function copyValue(value: string, label: string) {
     if (currentCopy === copySequence) copyError.value = `无法复制：${errorText(failure)}`
   }
 }
-onDeactivated(closeDetail)
+/**
+ * 应用本次导航的机器筛选并读取列表。
+ * Args:
+ *   无外部参数。
+ * Returns:
+ *   undefined // 已发起当前条件的列表请求
+ */
+function loadRouteSelection() {
+  const targetMachine = route.query.machine_id
+  if (typeof targetMachine === 'string' && targetMachine) {
+    // 显式机器入口重置日期、已应用条件和页码。
+    filters.value = { ...empty(), machine_id: targetMachine }
+    search()
+  } else {
+    void load()
+  }
+}
+let active = false
 let activated = false
+onDeactivated(() => {
+  active = false
+  closeDetail()
+})
 onMounted(async () => {
-  void load()
+  active = true
+  loadRouteSelection()
   // 使用现有机器名称，读取失败时继续显示异常记录中的原始编号。
   void machineRequest.run((signal) => api('/machines', { signal }), true)
   try {
@@ -135,12 +170,20 @@ onMounted(async () => {
   }
 })
 onActivated(() => {
+  active = true
   if (activated) {
-    void load()
+    loadRouteSelection()
     void machineRequest.run((signal) => api('/machines', { signal }), true)
   }
   activated = true
 })
+// 仅在当前异常页响应机器切换，离页和普通数据更新保留用户筛选。
+watch(
+  () => route.query.machine_id,
+  () => {
+    if (active && route.path === '/abnormal') loadRouteSelection()
+  },
+)
 </script>
 <template>
   <div class="page-stack">
@@ -149,7 +192,7 @@ onActivated(() => {
         <div class="filter-conditions">
           <select v-model="filters.machine_id" aria-label="异常机器">
             <option value="">全部机器</option>
-            <option v-for="machine in machines" :key="machine" :value="machine">
+            <option v-for="machine in machineOptions" :key="machine" :value="machine">
               {{ machineNames[machine] || machine }}
             </option>
           </select>

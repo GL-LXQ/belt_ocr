@@ -13,6 +13,7 @@ from enums import ProgressStage, ProgressStatus, SessionState
 from runtime.hardware_lock import HardwareOwnershipError, HardwareOwnershipLock
 from runtime.runtime_host import RuntimeHost
 from src.controller.result import Result
+from src.api.models import RuntimeSnapshot
 
 
 MACHINE = {
@@ -62,12 +63,13 @@ class FakeRuntime:
         """登记启动并等待测试放行。
 
         Args:
-            callbacks: 真实宿主提供的六个状态通知回调。
+            callbacks: 真实宿主提供的七个状态通知回调。
 
         Returns:
             None  # 运行替身已经启动
         """
         self.start_count += 1
+        self.callbacks = callbacks
         self.start_entered.set()
         while self.start_gate is not None and not self.start_gate.is_set():
             await asyncio.sleep(0.005)
@@ -302,6 +304,148 @@ async def test_bounded_clients_receive_complete_latest_snapshot_after_gap(tmp_pa
     assert reconnected.get_nowait() is None
 
 
+def test_machine_initial_display_fields():
+    """初始快照保留整体状态并使用未检测的相机状态。
+
+    Args:
+        无外部参数。
+
+    Returns:
+        None  # 展示字段和原有容量字段符合初始约定
+    """
+    machine = RuntimeHost.prepare_machine_states([MACHINE])[0]
+    assert machine["camera_state"] == "未检测"
+    assert machine["camera_error"] == ""
+    assert machine["failure_reason"] == ""
+    assert machine["status"] == "offline"
+    assert machine["active_session_id"] is None
+    assert machine["inflight_count"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", [None, "", "相机设备故障"])
+async def test_machine_failure_snapshot_and_status_callback(tmp_path, reason):
+    """已有状态回调立即发布机器故障并保留正式序列化字段。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        reason: 运行时已有的机器故障原因。
+
+    Returns:
+        None  # 状态和周期错误不反推机器故障，模型保留发布值
+    """
+    host = create_host(tmp_path, FakeRuntime())
+    host.loop = asyncio.get_running_loop()
+    await host.refresh_machines()
+    machines = {"1": host.machine_states[0]}
+    machine = SimpleNamespace(
+        machine_failure_reason=reason,
+        active_session_id=None,
+        waiting_cycle_reset=False,
+        cycles={},
+    )
+    runtime = SimpleNamespace(machines={"1": machine})
+
+    # 添加相机错误和失败周期，独立验证机器故障来源。
+    sessions = OrderedDict()
+    session = host.ensure_session(sessions, "1", "failed-cycle")
+    session.update(state="FAILED", errors=["普通周期失败"])
+    machines["1"]["camera_error"] = "相机连接失败"
+    callbacks = host.create_callbacks(machines, sessions, runtime)
+    previous_sequence = host.sequence
+    callbacks[4]("1", "fault")
+    await asyncio.sleep(0)
+    assert host.sequence > previous_sequence
+    assert host.snapshot()["machines"][0]["failure_reason"] == (reason or "")
+
+    # 通过 HTTP 和 SSE 共用的正式模型进行 JSON 序列化。
+    snapshot = RuntimeSnapshot.model_validate(host.snapshot())
+    restored = RuntimeSnapshot.model_validate_json(snapshot.model_dump_json())
+    assert restored.machines[0].failure_reason == (reason or "")
+    assert restored.machines[0].status == "fault"
+    del host.machine_states[0]["failure_reason"]
+    assert RuntimeSnapshot.model_validate(host.snapshot()).machines[0].failure_reason == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["stopped", "failed", "cleanup_failed"])
+async def test_stop_clears_only_successful_display_fields(tmp_path, isolated_ownership, outcome):
+    """停止中和失败收尾保留展示字段，正常停止只清理展示字段。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        isolated_ownership: 使用临时锁路径的测试准备。
+        outcome: 本次停止的最终结果。
+
+    Returns:
+        None  # 故障、资源锁和真实周期占用按停止结果保留
+    """
+    stop_gate = Event()
+    runtime = FakeRuntime(stop_gate=stop_gate)
+    session = SimpleNamespace(
+        state=SessionState.FAILED,
+        start_time=None,
+        finish_time=None,
+        errors=["周期失败"],
+        final_frequency=None,
+    )
+    runtime.machines["1"] = SimpleNamespace(
+        machine_failure_reason="相机故障原因",
+        active_session_id="retained-cycle",
+        waiting_cycle_reset=True,
+        cycles={"retained-cycle": SimpleNamespace(session=session)},
+    )
+    host = create_host(tmp_path, runtime)
+    try:
+        # 启动并保存相机展示，等待清理门控进入停止中。
+        await host.start()
+        await wait_until(lambda: host.status == "running")
+        runtime.callbacks[0]("1", "相机故障", "相机错误")
+        runtime.callbacks[4]("1", "fault")
+        await asyncio.sleep(0)
+        await host.stop()
+        await wait_until(runtime.stop_entered.is_set)
+        assert host.status == "stopping"
+        assert host.machine_states[0]["failure_reason"] == "相机故障原因"
+        assert host.machine_states[0]["camera_state"] == "相机故障"
+        assert host.machine_states[0]["camera_error"] == "相机错误"
+        assert not (await host.start()).success
+        assert not (await host.run_mutation(lambda: Result.ok())).success
+
+        # 放行指定结果的清理，检查最终快照。
+        if outcome == "failed":
+            runtime.failure = RuntimeError("OCR 整轮硬超时")
+        runtime.cleanup_failed = outcome == "cleanup_failed"
+        stop_gate.set()
+        await wait_until(lambda: host.task is None)
+        machine = host.snapshot()["machines"][0]
+        assert machine["active_session_id"] == "retained-cycle"
+        assert machine["inflight_count"] == 1
+        assert machine["waiting_cycle_reset"] is True
+        if outcome == "stopped":
+            assert host.status == "stopped"
+            assert machine["camera_state"] == "未检测"
+            assert machine["camera_error"] == ""
+            assert machine["failure_reason"] == ""
+            assert machine["status"] == "offline"
+        else:
+            assert host.status == "failed"
+            assert machine["camera_state"] == "相机故障"
+            assert machine["camera_error"] == "相机错误"
+            assert machine["failure_reason"] == "相机故障原因"
+            assert machine["status"] == "fault"
+        if outcome == "cleanup_failed":
+            assert not (await host.start()).success
+            assert not (await host.run_mutation(lambda: Result.ok())).success
+            with pytest.raises(HardwareOwnershipError):
+                HardwareOwnershipLock().acquire()
+    finally:
+        stop_gate.set()
+        if host.retained_lock:
+            host.retained_lock.release()
+        await host.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_overlapping_cycles_keep_final_frequency_and_order(tmp_path):
     """旧周期晚到结果不会覆盖新现场周期，结束快照保留频率和识别文字。
@@ -326,6 +470,7 @@ async def test_overlapping_cycles_keep_final_frequency_and_order(tmp_path):
         errors=[], final_frequency=None,
     )
     machine = SimpleNamespace(
+        machine_failure_reason=None,
         active_session_id="old",
         waiting_cycle_reset=False,
         cycles={"old": SimpleNamespace(session=old)},
@@ -769,6 +914,7 @@ async def test_reclaimed_failed_cycle_keeps_terminal_metadata(tmp_path):
         start_time="start", finish_time=None, errors=[], final_frequency=None, ocr_result=None,
     )
     machine = MachineRuntime.__new__(MachineRuntime)
+    machine.machine_failure_reason = None
     machine.machine_config = SimpleNamespace(machine_id="1", machine_name="一号机")
     machine.text_recognizer = SimpleNamespace(has_pending_operation=lambda *arguments: False)
     machine.active_session_id = None
