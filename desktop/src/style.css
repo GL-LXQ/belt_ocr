@@ -459,18 +459,20 @@ code,
 .connection-pill.disconnected {
   color: #896c35;
 }
+/* 所有页面共用紧凑的标题起点和内容宽度。 */
 .main-content {
-  padding: 32px 38px 45px;
+  padding: 12px 24px 20px;
   width: 100%;
-  max-width: 1760px;
+  max-width: none;
   margin: 0 auto;
   flex: 1;
 }
 .page-heading {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 29px;
+  margin-bottom: 12px;
   gap: 20px;
 }
 .page-heading h1 {
@@ -1864,9 +1866,6 @@ tbody tr:hover {
   .topbar {
     padding: 0 25px;
   }
-  .main-content {
-    padding: 28px 25px 36px;
-  }
   .machine-workspace {
     grid-template-columns: minmax(0, 1fr) 285px;
     gap: 16px;
@@ -1912,9 +1911,6 @@ tbody tr:hover {
   }
   .brand-mark {
     transform: scale(0.9) rotate(-12deg);
-  }
-  .main-content {
-    padding: 25px 20px;
   }
   .topbar {
     padding: 0 20px;
@@ -2014,10 +2010,7 @@ tbody tr:hover {
     font-size: 9px;
   }
   .main-content {
-    padding: 24px 17px 34px;
-  }
-  .page-heading {
-    margin-bottom: 23px;
+    padding: 16px;
   }
   .page-heading h1 {
     font-size: 25px;

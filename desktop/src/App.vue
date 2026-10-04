@@ -233,7 +233,6 @@ onBeforeUnmount(() => {
 /* 将页面标题、移动导航和运行状态收在同一行。 */
 .page-heading {
   flex-wrap: wrap;
-  margin-bottom: 20px;
   gap: 12px 20px;
 }
 .page-heading-title,
@@ -246,7 +245,7 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 
-/* 仅压缩实时页的外层留白，其余页面继续使用原布局。 */
+/* 实时页将窗口剩余高度交给内部滚动区。 */
 .realtime-workspace {
   height: 100dvh;
   min-height: 0;
@@ -255,12 +254,6 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  max-width: none;
-  padding: 12px 24px 20px;
-}
-.realtime-workspace .page-heading {
-  flex: none;
-  margin-bottom: 12px;
 }
 .realtime-workspace .workspace-footer {
   display: none;
@@ -269,11 +262,6 @@ onBeforeUnmount(() => {
   .realtime-workspace {
     height: auto;
     min-height: 100dvh;
-  }
-}
-@media (max-width: 680px) {
-  .realtime-workspace .main-content {
-    padding: 16px;
   }
 }
 </style>

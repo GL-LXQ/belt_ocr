@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { nextTick } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
@@ -170,6 +172,33 @@ afterEach(() => {
 })
 
 describe('共享页面标题和导航', () => {
+  it('公共样式统一桌面和窄屏标题间距，实时页不再覆盖位置', () => {
+    const stylesheet = readFileSync(resolve(process.cwd(), 'src/style.css'), 'utf8')
+    const appSource = readFileSync(resolve(process.cwd(), 'src/App.vue'), 'utf8')
+    const scopedStyles = appSource.split('<style scoped>')[1].split('</style>')[0]
+
+    // 公共内容区只保留桌面与手机两套间距，所有页面共用完整宽度。
+    const contentRules = [...stylesheet.matchAll(/\.main-content\s*\{([^{}]*)\}/g)]
+    expect(contentRules).toHaveLength(2)
+    expect(contentRules[0][1]).toContain('padding: 12px 24px 20px;')
+    expect(contentRules[0][1]).toContain('max-width: none;')
+    expect(contentRules[1][1].trim()).toBe('padding: 16px;')
+    const precedingMediaRules = [
+      ...stylesheet.slice(0, contentRules[1].index).matchAll(/@media\s*\(([^)]+)\)/g),
+    ]
+    expect(precedingMediaRules.at(-1)?.[1]).toBe('max-width: 680px')
+
+    // 标题间距只有一处声明，实时布局不改变标题或内容区外边距。
+    const headingRules = [...stylesheet.matchAll(/\.page-heading\s*\{([^{}]*)\}/g)]
+    expect(headingRules).toHaveLength(1)
+    expect(headingRules[0][1]).toContain('margin-bottom: 12px;')
+    expect(headingRules[0][1]).toContain('flex: none;')
+    expect(scopedStyles).not.toMatch(
+      /(?:^|[;{])\s*(?:padding|margin|(?:max-|min-)?width)(?:-[\w-]+)?\s*:/m,
+    )
+    expect(scopedStyles).not.toContain('.realtime-workspace .page-heading')
+  })
+
   it.each(routes)('$path 只显示一个页面主标题，不保留面包屑或空顶栏', async (route) => {
     const { wrapper } = await mountApp(route.path)
 
@@ -278,6 +307,33 @@ describe('共享页面标题和导航', () => {
 })
 
 describe('共享外壳连接生命周期', () => {
+  it('实时页连接前后保留同一标题与公共内容容器', async () => {
+    backendStatus = { phase: 'failed', message: '本地服务尚未启动', retryAllowed: true }
+    const { wrapper } = await mountApp('/')
+    const heading = wrapper.get('.page-heading').element
+    const content = wrapper.get('main.main-content').element
+    expect(wrapper.get('h1').text()).toBe('实时监测')
+    expect(wrapper.find('.realtime-workspace').exists()).toBe(false)
+
+    // 连接成功只开启实时高度布局，保留标题节点和公共内容容器。
+    await wrapper.get('.startup-panel button').trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent(RealtimeView).exists()).toBe(true)
+    expect(wrapper.find('.realtime-workspace').exists()).toBe(true)
+    expect(wrapper.get('.page-heading').element).toBe(heading)
+    expect(wrapper.get('main.main-content').element).toBe(content)
+
+    // 后端退出时恢复连接面板，标题仍使用原有公共结构。
+    publishBackendStatus({
+      payload: { phase: 'failed', message: '后端已退出', retryAllowed: true },
+    })
+    await flushPromises()
+    expect(wrapper.find('.realtime-workspace').exists()).toBe(false)
+    expect(wrapper.get('.page-heading').element).toBe(heading)
+    expect(wrapper.get('main.main-content').element).toBe(content)
+    expect(wrapper.findAll('h1')).toHaveLength(1)
+  })
+
   it('浏览器连接失败后保留令牌表单，重试成功进入当前页面', async () => {
     native.isTauri.mockReturnValue(false)
     fetchMock.mockResolvedValueOnce(
