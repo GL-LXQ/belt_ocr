@@ -71,14 +71,22 @@ def build_backend() -> int:
     build_root = ROOT / "build" / "backend"
     build_root.mkdir(parents=True, exist_ok=True)
     entry = build_root / "entry.py"
-    entry.write_text("from src.api.__main__ import main\n\nif __name__ == '__main__':\n    raise SystemExit(main())\n", encoding="utf-8")
+    entry.write_text(
+        "import multiprocessing\n\n"
+        "if __name__ == '__main__':\n"
+        "    multiprocessing.freeze_support()\n"
+        "    from src.api.__main__ import main\n"
+        "    raise SystemExit(main())\n",
+        encoding="utf-8",
+    )
 
     # 单目录模式保留一个 Python 服务进程及其相邻依赖，避免单文件解包引导进程。
     command = [
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir",
         "--name", "beltvision-backend", "--distpath", str(build_root / "dist"),
         "--workpath", str(build_root / "work"), "--specpath", str(build_root),
-        "--paths", str(ROOT), "--collect-submodules", "src", "--collect-all", "uvicorn",
+        "--paths", str(ROOT), "--paths", str(ROOT / "src"), "--collect-submodules", "src",
+        "--hidden-import", "ocr.worker", "--hidden-import", "ocr.engine", "--collect-all", "uvicorn",
         "--collect-all", "cv2", "--collect-all", "numpy", "--collect-all", "pymodbus",
         "--collect-submodules", "serial", "--exclude-module", "PySide6", "--exclude-module", "PyQt5",
         "--exclude-module", "PyQt6", "--exclude-module", "qfluentwidgets", "--hidden-import", "ui.evidence_order",

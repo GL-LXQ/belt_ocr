@@ -1,0 +1,550 @@
+"""验证真实 spawn 隔离、硬期限、线程回收及 Windows 所有权。"""
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import signal
+import threading
+import time
+
+import pytest
+
+from async_utils import run_blocking_operation
+from ocr import process as process_module
+from ocr.process import OcrAbortedError, OcrProcess, OcrProcessError
+from ocr_workers import fake_ocr_worker, run_owned_test_parent
+from text_recognizer import OCRResourceWaitTimeoutError, TextRecognizer
+
+
+def create_manager(tmp_path, mode="echo", **options):
+    """创建只访问临时目录的真实进程管理器。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        mode: 假 worker 行为。
+        options: 假 worker 附加参数。
+
+    Returns:
+        OcrProcess(...)  # 尚未初始化的真实进程管理器
+    """
+    config_path = tmp_path / "worker.json"
+    config_path.write_text(json.dumps(dict(mode=mode, **options)), encoding="utf-8")
+    return OcrProcess(config_path, worker=fake_ocr_worker)
+
+
+def recognize(manager, timeout=2, size=4):
+    """执行带有整轮期限的同步测试请求。
+
+    Args:
+        manager: 已初始化的管理器。
+        timeout: 整轮期限秒数。
+        size: 原始图片字节数。
+
+    Returns:
+        [{"blocks": []}]  # 假 worker 返回的结果及测试元数据
+    """
+    with manager.request("machine-1", "session-1", timeout):
+        return manager.recognize_images([("frame-1", size, 1, b"a" * size)])
+
+
+def wait_for_file(path, timeout=5):
+    """在有限期限内等待子进程写入同步文件。
+
+    Args:
+        path: 同步文件路径。
+        timeout: 最长等待秒数。
+
+    Returns:
+        None  # 同步文件已生成
+    """
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        assert time.monotonic() < deadline, f"未收到子进程通知：{path}"
+        time.sleep(0.005)
+
+
+def assert_closed(manager):
+    """确认进程通信与监督线程已完整收敛。
+
+    Args:
+        manager: 已请求关闭的管理器。
+
+    Returns:
+        None  # 清理完成且没有等待线程残留
+    """
+    manager.close()
+    assert manager.cleanup_error is None
+    assert manager._closed.is_set()
+    assert manager._communication_finished.is_set()
+    assert not manager._supervisor.is_alive()
+
+
+def test_initialize_once_reuse_and_frame_order(tmp_path):
+    """重复初始化复用同一进程并保持帧顺序。
+
+    Args:
+        tmp_path: 临时目录。
+
+    Returns:
+        None  # 进程身份、结果顺序和完整字节数正确
+    """
+    manager = create_manager(tmp_path)
+    try:
+        manager.initialize()
+        original_pid = manager.process_id
+        manager.initialize()
+        with manager.request("1", "first", 3):
+            results = manager.recognize_images([("second", 2, 1, b"bc"), ("first", 1, 1, b"a")])
+        assert [result["frame_id"] for result in results] == ["second", "first"]
+        assert all(result["pid"] == original_pid for result in results)
+        assert recognize(manager)[0]["pid"] == original_pid
+        assert original_pid != os.getpid()
+    finally:
+        assert_closed(manager)
+
+
+@pytest.mark.parametrize("mode", ["crash", "disconnect", "engine_error", "wrong_request"])
+def test_process_fault_is_sticky_and_has_request_identity(tmp_path, mode):
+    """进程和通信异常只通知一次并固定请求身份。
+
+    Args:
+        tmp_path: 临时目录。
+        mode: 故障模式。
+
+    Returns:
+        None  # 首因保留且后续请求不能复用失效进程
+    """
+    manager = create_manager(tmp_path, mode)
+    failures = []
+    manager.on_failure = failures.append
+    try:
+        manager.initialize()
+        with pytest.raises(OcrProcessError) as caught:
+            recognize(manager)
+        assert caught.value.session_id == "session-1"
+        assert caught.value.machine_id == "machine-1"
+        assert caught.value.phase == "execution"
+        with pytest.raises(OcrProcessError) as repeated:
+            recognize(manager)
+        assert repeated.value is caught.value
+        assert failures == [caught.value]
+    finally:
+        assert_closed(manager)
+
+
+@pytest.mark.parametrize("mode", ["busy", "no_read", "incomplete"])
+def test_hard_deadline_covers_inference_and_blocked_large_send(tmp_path, mode):
+    """持续推理或大图发送阻塞都能在整轮期限后回收。
+
+    Args:
+        tmp_path: 临时目录。
+        mode: 推理阻塞或不读取图像。
+
+    Returns:
+        None  # 硬期限有效且真实通信线程已退出
+    """
+    manager = create_manager(tmp_path, mode)
+    try:
+        manager.initialize()
+        started = time.monotonic()
+        with pytest.raises(OcrProcessError) as caught:
+            recognize(manager, timeout=0.2, size=40 * 1024 * 1024 if mode == "no_read" else 4)
+        assert caught.value.timed_out
+        assert caught.value.session_id == "session-1"
+        assert time.monotonic() - started < 3
+    finally:
+        assert_closed(manager)
+
+
+def test_large_image_round_trip_is_complete(tmp_path):
+    """超过常见小消息尺寸的图像保持完整传输。
+
+    Args:
+        tmp_path: 临时目录。
+
+    Returns:
+        None  # 返回字节数与输入一致
+    """
+    manager = create_manager(tmp_path)
+    try:
+        manager.initialize()
+        assert recognize(manager, timeout=5, size=40 * 1024 * 1024)[0]["pixel_count"] == 40 * 1024 * 1024
+    finally:
+        assert_closed(manager)
+
+
+@pytest.mark.parametrize("mode", ["init_error", "init_hang"])
+def test_initialization_failure_has_finite_wait(tmp_path, monkeypatch, mode):
+    """初始化错误和阻塞都使用独立初始化期限。
+
+    Args:
+        tmp_path: 临时目录。
+        monkeypatch: 测试期限替换工具。
+        mode: 初始化故障模式。
+
+    Returns:
+        None  # 初始化结束后进程已回收
+    """
+    monkeypatch.setattr(process_module, "INITIALIZATION_TIMEOUT_SECONDS", 1)
+    manager = create_manager(tmp_path, mode)
+    try:
+        with pytest.raises(OcrProcessError) as caught:
+            manager.initialize()
+        assert caught.value.phase == "initialization"
+        assert caught.value.timed_out == (mode == "init_hang")
+    finally:
+        assert_closed(manager)
+
+
+@pytest.mark.parametrize("initializing", [True, False])
+def test_abort_reaps_initialization_and_inference(tmp_path, initializing):
+    """退出请求直接打断初始化或正在持有 GIL 的子进程。
+
+    Args:
+        tmp_path: 临时目录。
+        initializing: 是否在模型初始化期间退出。
+
+    Returns:
+        None  # 子进程与调用线程均已结束且不登记系统故障
+    """
+    manager = create_manager(tmp_path, "init_hang" if initializing else "busy")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        if not initializing:
+            manager.initialize()
+        operation = (
+            executor.submit(manager.initialize) if initializing
+            else executor.submit(recognize, manager)
+        )
+        try:
+            wait_for_file(tmp_path / ("initialized" if initializing else "entered"))
+            manager.request_abort()
+            with pytest.raises(OcrAbortedError):
+                operation.result(timeout=3)
+            assert manager.failure is None
+        finally:
+            assert_closed(manager)
+
+
+def test_abort_before_initialization_never_starts_child(tmp_path):
+    """提前到达的退出意图不会在随后初始化时丢失。
+
+    Args:
+        tmp_path: 临时目录。
+
+    Returns:
+        None  # 未创建子进程
+    """
+    manager = create_manager(tmp_path)
+    manager.request_abort()
+    with pytest.raises(OcrAbortedError):
+        manager.initialize()
+    manager.close()
+    assert manager.process_id is None
+
+
+def test_idle_crash_reports_without_next_request(tmp_path):
+    """空闲期崩溃不等待下一轮请求才通知故障。
+
+    Args:
+        tmp_path: 临时目录。
+
+    Returns:
+        None  # 空闲故障没有源周期并主动通知
+    """
+    manager = create_manager(tmp_path)
+    notified = threading.Event()
+    manager.on_failure = lambda error: notified.set()
+    try:
+        manager.initialize()
+        os.kill(manager.process_id, signal.SIGTERM)
+        assert notified.wait(3)
+        assert manager.failure.phase == "idle"
+        assert manager.failure.session_id is None
+    finally:
+        assert_closed(manager)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_waiter", [False, True])
+async def test_waiting_cycle_cannot_abort_real_owner(tmp_path, cancel_waiter):
+    """排队周期的超时或取消不能中止真实在途推理。
+
+    Args:
+        tmp_path: 临时目录。
+        cancel_waiter: 是否主动取消排队者。
+
+    Returns:
+        None  # A 保持在途并正常完成，B 未进入进程请求
+    """
+    recognizer = TextRecognizer()
+    manager = create_manager(tmp_path, "gate")
+    recognizer.ocr_process = manager
+    await run_blocking_operation(recognizer.initialize)
+
+    async def perform_cycle(session_id, wait_seconds):
+        """通过现有共享锁执行一次真实请求。
+
+        Args:
+            session_id: 本轮编号。
+            wait_seconds: 排队期限。
+
+        Returns:
+            list  # 本轮图像结果
+        """
+        async with recognizer.acquire_ocr_access(wait_seconds):
+            with recognizer.request_ocr("1", session_id, 3):
+                return await run_blocking_operation(manager.recognize_images, [("frame", 1, 1, b"a")])
+
+    owner = asyncio.create_task(perform_cycle("A", 1))
+    waiter = None
+    try:
+        await asyncio.to_thread(wait_for_file, tmp_path / "entered")
+        waiter = asyncio.create_task(perform_cycle("B", 0.05))
+        if cancel_waiter:
+            await asyncio.sleep(0)
+            waiter.cancel()
+        with pytest.raises(asyncio.CancelledError if cancel_waiter else OCRResourceWaitTimeoutError):
+            await waiter
+        assert not owner.done()
+        assert manager.failure is None
+        assert manager._session_id == "A"
+        (tmp_path / "release").touch()
+        assert (await owner)[0]["pid"] == manager.process_id
+    finally:
+        (tmp_path / "release").touch()
+        await asyncio.gather(owner, *([waiter] if waiter is not None else []), return_exceptions=True)
+        await asyncio.to_thread(assert_closed, manager)
+
+
+def test_deadline_registered_before_executor_submission(tmp_path):
+    """尚未开始图像发送也受已登记的整轮期限约束。
+
+    Args:
+        tmp_path: 临时目录。
+
+    Returns:
+        None  # 超时保留登记的周期身份
+    """
+    manager = create_manager(tmp_path)
+    notified = threading.Event()
+    manager.on_failure = lambda error: notified.set()
+    try:
+        manager.initialize()
+        with manager.request("1", "executor-wait", 0.05):
+            assert notified.wait(2)
+            with pytest.raises(OcrProcessError):
+                manager.recognize_images([("frame", 1, 1, b"a")])
+        assert manager.failure.session_id == "executor-wait"
+        assert manager.failure.timed_out
+    finally:
+        assert_closed(manager)
+
+
+def test_multiple_images_share_one_deadline(tmp_path):
+    """多张图片不能逐图重置整轮硬期限。
+
+    Args:
+        tmp_path: 临时目录。
+
+    Returns:
+        None  # 单图未超时但整轮累计超时
+    """
+    manager = create_manager(tmp_path, "busy", busy_seconds=0.15)
+    try:
+        manager.initialize()
+        with pytest.raises(OcrProcessError) as caught:
+            with manager.request("1", "whole-round", 0.25):
+                manager.recognize_images([("first", 1, 1, b"a"), ("second", 1, 1, b"b")])
+        assert caught.value.timed_out
+        assert caught.value.session_id == "whole-round"
+    finally:
+        assert_closed(manager)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job 所有权验收")
+def test_windows_ownership_failure_never_loads_model(tmp_path, monkeypatch):
+    """Job 归属失败必须终止启动，不能无保护加载模型。
+
+    Args:
+        tmp_path: 临时目录。
+        monkeypatch: Windows 所有权错误注入工具。
+
+    Returns:
+        None  # 子进程已回收且模型入口未放行
+    """
+    def fail_ownership(process_handle):
+        """模拟 Windows 拒绝建立进程所有权。
+
+        Args:
+            process_handle: 待保护的进程句柄。
+
+        Returns:
+            None  # 抛出操作系统错误
+        """
+        raise OSError("测试 Job 归属失败")
+
+    monkeypatch.setattr(process_module, "create_windows_job", fail_ownership)
+    manager = create_manager(tmp_path)
+    try:
+        with pytest.raises(OcrProcessError, match="Job 归属失败"):
+            manager.initialize()
+        assert not (tmp_path / "initialized").exists()
+    finally:
+        assert_closed(manager)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("application_exit", [False, True])
+async def test_monitor_stop_drains_real_ocr_and_app_exit_aborts(tmp_path, application_exit):
+    """正常停止允许已关闭周期提交，应用退出立即放弃未完成 OCR。
+
+    Args:
+        tmp_path: 临时数据库及假 worker 配置目录。
+        application_exit: 是否退出整个应用。
+
+    Returns:
+        None  # 两种停止均安全收尾且主动中止不误报模型故障
+    """
+    from dataclasses import replace
+    from enums import SessionState
+    from models import FrequencyMeasurement
+    from test_machine_direct_storage import create_background_runtime, read_abnormal_events
+
+    runtime, machine = create_background_runtime(tmp_path / "runtime")
+    manager = create_manager(tmp_path, "gate")
+    recognizer = machine.text_recognizer
+    recognizer.ocr_process = manager
+    runtime.text_recognizer = recognizer
+    runtime.runtime_loop = asyncio.get_running_loop()
+    runtime.has_started = True
+    runtime.config = replace(runtime.config, shutdown_timeout_ms=3000)
+    recognizer.set_failure_handler(runtime.post_ocr_failure)
+    await run_blocking_operation(recognizer.initialize)
+    original_recognize = recognizer.recognize_qualified_frames.side_effect
+
+    def recognize_before_business_result(session_id, measurement_frames, qualified_frames):
+        """先通过真实 IPC 完成推理，再使用既有测试业务结果。
+
+        Args:
+            session_id: 本轮编号。
+            measurement_frames: 本轮全部证据帧。
+            qualified_frames: 本轮合格帧。
+
+        Returns:
+            OCRResult(...)  # 继续经过真实保存流程的结果
+        """
+        manager.recognize_images([("frame", 1, 1, b"a")])
+        return original_recognize(session_id, measurement_frames, qualified_frames)
+
+    recognizer.recognize_qualified_frames.side_effect = recognize_before_business_result
+    try:
+        await runtime.handle_start("1")
+        session = machine.active_session
+        await asyncio.to_thread(wait_for_file, tmp_path / "entered")
+        session.measurement_frequencies = [FrequencyMeasurement(session.session_id, "meter-1", 50.0)]
+        await runtime.handle_close("1")
+        assert not manager._abort.is_set()
+
+        # 进入停止流程后检查是否仍允许 OCR 完成。
+        runtime.request_stop(application_exit)
+        stopping = asyncio.create_task(runtime.stop())
+        if not application_exit:
+            await asyncio.sleep(0.05)
+            assert not stopping.done()
+            assert not manager._abort.is_set()
+            (tmp_path / "release").touch()
+        await asyncio.wait_for(stopping, 5)
+        assert runtime.failure is None
+        assert not runtime.cleanup_failed
+        assert session.state == (SessionState.FAILED if application_exit else SessionState.COMMITTED)
+        events = read_abnormal_events(runtime.database)
+        assert len(events) == (1 if application_exit else 0)
+        if application_exit:
+            assert events[0][2] == "应用退出，OCR 已中止"
+        assert not machine.cycles
+        assert not manager._supervisor.is_alive()
+    finally:
+        (tmp_path / "release").touch()
+        runtime.request_stop(True)
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_real_spawn_keeps_parent_heartbeat_and_capture_schedule(tmp_path):
+    """真实子进程持续占用 GIL 时父进程仍可调度下一轮采集。
+
+    Args:
+        tmp_path: 临时目录。
+
+    Returns:
+        None  # 心跳、实际周期采集和停止清理均可推进
+    """
+    from test_machine_direct_storage import create_background_runtime
+
+    manager = create_manager(tmp_path, "busy")
+    await run_blocking_operation(manager.initialize)
+    runtime, machine = create_background_runtime(tmp_path / "runtime")
+    recognition = asyncio.create_task(run_blocking_operation(recognize, manager, 5))
+    try:
+        await asyncio.to_thread(wait_for_file, tmp_path / "entered")
+        await runtime.handle_start("1")
+        capture = machine.cycles[machine.active_session_id].capture_task
+        async with asyncio.timeout(2):
+            # 心跳持续推进后再核对采集，避免依赖采集完成的瞬间。
+            for heartbeat_index in range(10):
+                await asyncio.sleep(0.005)
+            await capture.capture_finished.wait()
+        assert not recognition.done()
+    finally:
+        manager.request_abort()
+        await asyncio.gather(recognition, return_exceptions=True)
+        await asyncio.to_thread(assert_closed, manager)
+        await runtime.stop()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job 所有权验收")
+@pytest.mark.parametrize("mode", ["before_job", "init_hang", "echo", "busy"])
+def test_parent_crash_leaves_no_windows_ocr_orphan(tmp_path, mode):
+    """强制结束测试父进程后 Windows 自动回收空闲或推理中的 OCR。
+
+    Args:
+        tmp_path: 临时目录。
+        mode: 空闲或持续推理模式。
+
+    Returns:
+        None  # 持有的真实 OCR 进程句柄已进入退出状态
+    """
+    manager = create_manager(tmp_path, mode)
+    ready_path = tmp_path / "parent-ready"
+    parent = multiprocessing.get_context("spawn").Process(
+        target=run_owned_test_parent, args=(manager.config_path, str(ready_path)),
+    )
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = None
+    parent.start()
+    try:
+        wait_for_file(ready_path)
+        child_pid = int(ready_path.read_text(encoding="utf-8"))
+        handle = kernel.OpenProcess(0x100000, False, child_pid)
+        assert handle
+        if mode == "busy":
+            wait_for_file(tmp_path / "entered")
+        parent.terminate()
+        parent.join(3)
+        assert not parent.is_alive()
+        assert kernel.WaitForSingleObject(handle, 3000) == 0
+    finally:
+        if parent.is_alive():
+            parent.kill()
+            parent.join(3)
+        parent.close()
+        if handle:
+            kernel.CloseHandle(handle)

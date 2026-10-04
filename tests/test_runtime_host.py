@@ -47,6 +47,17 @@ class FakeRuntime:
         self.start_count = 0
         self.stop_count = 0
 
+    def request_stop(self, application_exit=False):
+        """记录宿主传递的线程安全停止意图。
+
+        Args:
+            application_exit: 是否退出整个应用。
+
+        Returns:
+            None  # 测试仍通过门控控制实际清理
+        """
+        self.application_exit = application_exit
+
     async def start(self, *callbacks):
         """登记启动并等待测试放行。
 
@@ -74,6 +85,66 @@ class FakeRuntime:
         self.stop_entered.set()
         while self.stop_gate is not None and not self.stop_gate.is_set():
             await asyncio.sleep(0.005)
+
+
+class InitializingOcrRuntime(FakeRuntime):
+    """保留真实 OCR 初始化与回收，隔离现场硬件。"""
+
+    def __init__(self, manager):
+        """保存真实进程管理器。
+
+        Args:
+            manager: 只运行假 worker 的管理器。
+
+        Returns:
+            None  # 尚未初始化
+        """
+        super().__init__()
+        self.manager = manager
+
+    def request_stop(self, application_exit=False):
+        """在线程安全入口中止初始化。
+
+        Args:
+            application_exit: 宿主退出意图。
+
+        Returns:
+            None  # 已请求中止
+        """
+        super().request_stop(application_exit)
+        self.manager.request_abort()
+
+    async def start(self, *callbacks):
+        """运行会阻塞的真实子进程初始化。
+
+        Args:
+            callbacks: 宿主状态回调。
+
+        Returns:
+            None  # 初始化被主动中止
+        """
+        from async_utils import run_blocking_operation
+        from ocr.process import OcrAbortedError
+
+        self.start_entered.set()
+        try:
+            await run_blocking_operation(self.manager.initialize)
+        except OcrAbortedError:
+            pass
+
+    async def stop(self):
+        """等待真实进程和通信线程回收。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 清理完成
+        """
+        from async_utils import run_blocking_operation
+
+        await run_blocking_operation(self.manager.close)
+        self.stop_entered.set()
 
 
 @pytest.fixture
@@ -350,6 +421,91 @@ async def test_cleanup_failure_retains_owner_and_blocks_restart(tmp_path, isolat
     finally:
         if host.retained_lock:
             host.retained_lock.release()
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_host_keeps_ocr_root_when_cleanup_fails(tmp_path, isolated_ownership):
+    """宿主展示 OCR 首因并独立保留禁止重启状态。
+
+    Args:
+        tmp_path: 临时目录。
+        isolated_ownership: 隔离设备锁。
+
+    Returns:
+        None  # 清理失败未覆盖 OCR 原始故障
+    """
+    runtime = FakeRuntime()
+    runtime.failure = RuntimeError("OCR 整轮硬超时")
+    runtime.cleanup_failed = True
+    host = create_host(tmp_path, runtime)
+    try:
+        await host.start()
+        await wait_until(lambda: host.task is None)
+        assert host.failure == "OCR 整轮硬超时"
+        assert host.cleanup_failed
+        assert not (await host.start()).success
+    finally:
+        if host.retained_lock:
+            host.retained_lock.release()
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before_creation", [False, True])
+async def test_host_exit_interrupts_real_ocr_initialization(tmp_path, isolated_ownership, before_creation):
+    """初始化中或 Runtime 尚未创建时退出都不会丢失中止意图。
+
+    Args:
+        tmp_path: 临时目录。
+        isolated_ownership: 隔离设备锁。
+        before_creation: 是否在 Runtime 创建前退出。
+
+    Returns:
+        None  # 宿主与真实 OCR 子进程均正常收尾
+    """
+    from test_ocr_process import create_manager, wait_for_file
+
+    manager = create_manager(tmp_path, "init_hang")
+    runtime = InitializingOcrRuntime(manager)
+    host = create_host(tmp_path, runtime)
+    loader_entered, loader_release = Event(), Event()
+
+    def load_after_release(directory):
+        """阻塞配置准备以控制 Runtime 创建时刻。
+
+        Args:
+            directory: 配置目录。
+
+        Returns:
+            object()  # 测试配置占位
+        """
+        loader_entered.set()
+        assert loader_release.wait(3)
+        return object()
+
+    if before_creation:
+        host.configuration_loader = load_after_release
+    await host.start()
+    try:
+        if before_creation:
+            await wait_until(loader_entered.is_set)
+        else:
+            await asyncio.to_thread(wait_for_file, tmp_path / "initialized")
+        shutdown = asyncio.create_task(host.shutdown())
+        await asyncio.sleep(0)
+        loader_release.set()
+        await asyncio.wait_for(shutdown, 5)
+        assert runtime.application_exit
+        assert runtime.stop_entered.is_set()
+        assert not host.failure
+        assert not host.cleanup_failed
+        if before_creation:
+            assert manager.process_id is None
+        else:
+            assert not manager._supervisor.is_alive()
+    finally:
+        loader_release.set()
         await host.shutdown()
 
 

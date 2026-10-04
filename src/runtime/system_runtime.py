@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import time
+import threading
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -15,10 +16,11 @@ from config_util import AppConfig, MachineConfig, validate_io_configuration
 from repo.machine_repo import MachineRepo
 from frequency_adapter import FrequencyAdapter
 from runtime.machine_runtime import MachineRuntime
-from enums import EventType, ProgressStage, ProgressStatus
+from enums import EventType, ProgressStage, ProgressStatus, OCRState, SessionState
 from models import MeasurementSession, RuntimeEvent
 from async_utils import run_blocking_operation
 from text_recognizer import TextRecognizer
+from ocr.process import OcrAbortedError, OcrProcessError
 from database import Database
 from modbus_client import ModbusClient
 
@@ -77,11 +79,86 @@ class SystemRuntime:
         self.failure_event = asyncio.Event()
         self.shutdown_task: asyncio.Task[None] | None = None
 
+        # 保存跨线程停止意图和 OCR 首次故障身份。
+        self.stop_requested = threading.Event()
+        self.application_exit_requested = threading.Event()
+        self.runtime_loop = None
+        self.ocr_failure = None
+        self.ocr_failure_settled = False
+        self.cleanup_diagnostics: list[str] = []
+
         # 登记 Modbus 客户端空位，客户端在启动校验通过后创建。
         self.modbus_client: ModbusClient | None = None
 
         # 初始化 DI 上次状态空位。
         self.io_previous_states: dict[int, bool] = {}
+
+    def request_stop(self, application_exit: bool = False) -> None:
+        """跨线程登记停止意图，初始化或应用退出时立即中止 OCR。
+
+        Args:
+            application_exit: 是否退出整个应用并跳过 OCR 排空。
+
+        Returns:
+            None  # 意图已登记，不直接操作其他线程的 asyncio 对象
+        """
+        self.stop_requested.set()
+        if application_exit:
+            self.application_exit_requested.set()
+        if application_exit or not self.has_started:
+            self.text_recognizer.request_abort()
+
+        # 唤醒所属事件循环中的排空等待。
+        loop = self.runtime_loop
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(self.state_changed.set)
+
+    def post_ocr_failure(self, error: OcrProcessError) -> None:
+        """将进程监督故障投递到 Runtime 所属事件循环。
+
+        Args:
+            error: 包含源周期身份的进程故障。
+
+        Returns:
+            None  # 故障已排入所属事件循环
+        """
+        self.runtime_loop.call_soon_threadsafe(self.handle_system_failure, error)
+
+    async def settle_ocr_failure(self) -> None:
+        """使用原始 OCR 故障结算源周期或补记系统异常。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 源周期已结算或异常事件已保存
+        """
+        error = self.ocr_failure
+        if error is None or self.ocr_failure_settled:
+            return
+        self.ocr_failure_settled = True
+        machine = self.machines.get(error.machine_id)
+        cycle = machine.cycles.get(error.session_id) if machine is not None else None
+
+        # 尚未失败的源周期使用既有失败审计和容量回收流程。
+        if cycle is not None and cycle.session.state == SessionState.RUNNING:
+            cycle.session.ocr_state = OCRState.TIMED_OUT if error.timed_out else OCRState.FAILED
+            if machine.notify_measurement_progress is not None:
+                machine.notify_measurement_progress(
+                    error.machine_id, error.session_id,
+                    ProgressStage.CHARACTER_RECOGNITION, ProgressStatus.FAILED,
+                )
+            await machine.handle_session_failure(cycle.session, str(error))
+            return
+
+        # 已失效周期、初始化和空闲故障追加关联异常，不重开周期。
+        await run_blocking_operation(
+            self.database.save_abnormal_event,
+            str(error),
+            machine_id=error.machine_id or "",
+            session_id=error.session_id,
+            payload={"phase": error.phase},
+        )
 
     def initialize_machines(
         self,
@@ -198,6 +275,8 @@ class SystemRuntime:
         if self.has_started or self.start_requested or self.shutdown_task is not None:
             raise RuntimeError("请为新一次运行创建新的测量应用实例。")
         self.start_requested = True
+        self.runtime_loop = asyncio.get_running_loop()
+        self.text_recognizer.set_failure_handler(self.post_ocr_failure)
 
         # 在任何数据库或设备初始化前独占现场设备。
         self.hardware_lock.acquire()
@@ -326,12 +405,14 @@ class SystemRuntime:
             if all(machine.camera.sdk_camera is None for machine in self.machines.values()):
                 raise MvsError("所有启用机器的相机均连接失败")
 
-            # 记录共享 OCR Engine 初始化开始。
+            # 记录共享 OCR 子进程初始化开始。
             logger.info("开始加载共享OCR模型")
 
-            # 在线程中初始化共享 OCR Engine 并等待模型准备完成。
+            # 在线程中等待 OCR 子进程完成模型初始化。
             await run_blocking_operation(self.text_recognizer.initialize)
             logger.info("共享OCR模型已准备完成")
+            if self.stop_requested.is_set():
+                raise OcrAbortedError("监测启动已取消")
 
             # 首份有效 DI 到来前，将各机器设为等待现场复位。
             for machine in self.machines.values():
@@ -377,13 +458,16 @@ class SystemRuntime:
                 len(self.worker_tasks),
                 serial_port,
             )
+        except OcrAbortedError:
+            # 主动停止初始化不登记模型故障。
+            await self.stop()
         except BaseException as error:
             # 记录启动失败异常。
             logger.exception("测量系统初始化失败")
 
             # 保存启动故障，供主流程读取。
-            if isinstance(error, Exception) and self.failure is None:
-                self.failure = error
+            if isinstance(error, Exception):
+                self.handle_system_failure(error)
 
             # 等待资源清理完成，清理任务被取消时继续等待。
             while True:
@@ -669,9 +753,16 @@ class SystemRuntime:
             返回示例：
                 None  # 故障已记录，资源清理任务已安排
         """
-        # 资源释放期间发生故障时保留设备所有权。
+        # 重复上报同一个首因不误报清理失败。
+        if error is self.failure:
+            return
+        if isinstance(error, OcrProcessError) and self.ocr_failure is None:
+            self.ocr_failure = error
+
+        # 资源释放期间的新异常作为附加清理诊断。
         if self.releasing_resources:
             self.cleanup_failed = True
+            self.cleanup_diagnostics.append(str(error))
 
         # 只保存首次故障。
         if self.failure is None:
@@ -687,6 +778,7 @@ class SystemRuntime:
 
         # 关闭信号入口并通知故障与状态等待方。
         self.accepting_signals = False
+        self.text_recognizer.request_abort()
         self.failure_event.set()
         self.state_changed.set()
 
@@ -768,6 +860,10 @@ class SystemRuntime:
             ):
                 return
 
+            # 整个应用退出时结束正常 OCR 排空等待。
+            if self.application_exit_requested.is_set():
+                raise asyncio.TimeoutError("应用退出已中止 OCR 排空")
+
             # 剩余期限不足时按超时抛出。
             remaining_seconds = deadline - asyncio.get_running_loop().time()
             if remaining_seconds <= 0:
@@ -844,7 +940,7 @@ class SystemRuntime:
 
         # 无故障且已启动后台任务时，在退出期限内完成测量收尾。
         try:
-            if self.failure is None and self.worker_tasks:
+            if self.failure is None and self.worker_tasks and not self.application_exit_requested.is_set():
                 await asyncio.wait_for(self._drain_pending_work(), self.config.shutdown_timeout_ms / 1000)
         # 收尾超时只记录日志，继续释放资源。
         except asyncio.TimeoutError:
@@ -855,6 +951,24 @@ class SystemRuntime:
                 logger.exception("退出测量失败")
             self.handle_system_failure(error)
 
+        # 先终止 OCR 并解除通信等待，再等待机器级任务收尾。
+        try:
+            await run_blocking_operation(self.text_recognizer.close)
+        except Exception as error:
+            logger.exception("OCR 资源回收失败")
+            self.cleanup_failed = True
+            self.cleanup_diagnostics.append(str(error))
+            self.handle_system_failure(error)
+
+        # 先按真实 OCR 原因结算源周期，再进入通用清理。
+        try:
+            await self.settle_ocr_failure()
+        except Exception as error:
+            logger.exception("OCR 故障审计或源周期清理失败")
+            self.cleanup_failed = True
+            self.cleanup_diagnostics.append(str(error))
+            self.handle_system_failure(error)
+
         # 标记进入资源释放阶段，停止事件交付。
         self.releasing_resources = True
 
@@ -862,8 +976,13 @@ class SystemRuntime:
         for machine in self.machines.values():
             machine.discard_pending_events()
 
-        # 未完成周期按系统当前故障状态取退出原因描述。
-        shutdown_reason = "程序运行失败" if self.failure is not None else "程序退出超时"
+        # 未完成周期区分系统故障、主动应用退出和排空到期。
+        if self.failure is not None:
+            shutdown_reason = "程序运行失败"
+        elif self.application_exit_requested.is_set():
+            shutdown_reason = "应用退出，OCR 已中止"
+        else:
+            shutdown_reason = "程序退出超时"
 
         # 逐台机器并行停止采集、取消本机任务并结算未完成周期。
         release_results = await asyncio.gather(*(

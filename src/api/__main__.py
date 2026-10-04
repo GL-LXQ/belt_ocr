@@ -1,5 +1,11 @@
 """以单进程 Uvicorn 启动本机后端并完成桌面安全握手。"""
 
+import multiprocessing
+
+# 在解析桌面参数和导入 API 前分流冻结子进程。
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+
 import argparse
 import asyncio
 import json

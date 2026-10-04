@@ -1,0 +1,452 @@
+"""管理独立 OCR 进程、整轮期限和 Windows 进程所有权。"""
+
+import ctypes
+import logging
+import multiprocessing
+import os
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+from .worker import run_ocr_worker
+
+
+logger = logging.getLogger(__name__)
+INITIALIZATION_TIMEOUT_SECONDS = 180.0
+CLEANUP_TIMEOUT_SECONDS = 5.0
+
+
+class OcrProcessError(RuntimeError):
+    """携带共享 OCR 故障及所属请求。"""
+
+    def __init__(self, message, *, phase=None, machine_id=None, session_id=None, timed_out=False):
+        """保存故障身份。
+
+        Args:
+            message: 可读故障说明。
+            phase: 初始化、执行或空闲阶段。
+            machine_id: 源机器编号。
+            session_id: 源周期编号。
+            timed_out: 是否超过硬期限。
+
+        Returns:
+            None  # 故障信息已保存
+        """
+        super().__init__(message)
+        self.phase = phase
+        self.machine_id = machine_id
+        self.session_id = session_id
+        self.timed_out = timed_out
+
+
+class OcrAbortedError(RuntimeError):
+    """表示运行生命周期主动结束 OCR。"""
+
+
+def create_windows_job(process_handle):
+    """将 OCR 进程加入由父进程独占的 Windows Job。
+
+    Args:
+        process_handle: multiprocessing 创建的进程句柄。
+
+    Returns:
+        123  # 需要由父进程关闭的 Job 句柄
+    """
+    from ctypes import wintypes
+
+    # 定义 Windows Job 限制与资源计数结构。
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ("process_time", ctypes.c_longlong),
+            ("job_time", ctypes.c_longlong),
+            ("flags", wintypes.DWORD),
+            ("minimum_working_set", ctypes.c_size_t),
+            ("maximum_working_set", ctypes.c_size_t),
+            ("active_processes", wintypes.DWORD),
+            ("affinity", ctypes.c_size_t),
+            ("priority", wintypes.DWORD),
+            ("scheduling", wintypes.DWORD),
+        ]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [
+            ("basic", BasicLimits),
+            ("io_counters", ctypes.c_ulonglong * 6),
+            ("process_memory", ctypes.c_size_t),
+            ("job_memory", ctypes.c_size_t),
+            ("peak_process_memory", ctypes.c_size_t),
+            ("peak_job_memory", ctypes.c_size_t),
+        ]
+
+    # 配置句柄宽度和 Windows API 参数。
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    # 创建不继承的 Job，关闭最后一个句柄时终止所属进程。
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        limits = ExtendedLimits()
+        limits.basic.flags = 0x2000
+        if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not kernel.AssignProcessToJobObject(job, process_handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return job
+    except BaseException:
+        kernel.CloseHandle(job)
+        raise
+
+
+class OcrProcess:
+    """持有一个子进程和一个在途请求，不管理业务排队或审计。"""
+
+    def __init__(self, config_path: Path, *, worker=run_ocr_worker):
+        """建立尚未启动的进程管理器。
+
+        Args:
+            config_path: OCR 配置路径。
+            worker: 可 spawn 的入口，测试可注入假 worker。
+
+        Returns:
+            None  # 尚未创建进程和监督线程
+        """
+        self.config_path = str(config_path)
+        self.worker = worker
+        self.on_failure = None
+        self.failure = None
+        self.cleanup_error = None
+        self.process_id = None
+
+        # 保存生命周期通知与短暂状态锁。
+        self._lock = threading.RLock()
+        self._wake = threading.Event()
+        self._abort = threading.Event()
+        self._transport_ready = threading.Event()
+        self._initialized = threading.Event()
+        self._closed = threading.Event()
+        self._communication_finished = threading.Event()
+        self._communication_finished.set()
+
+        # 保存唯一通信端点、监督线程和当前请求。
+        self._connection = None
+        self._supervisor = None
+        self._ready = False
+        self._deadline = None
+        self._phase = "initialization"
+        self._request_id = 0
+        self._machine_id = None
+        self._session_id = None
+        self._request_active = False
+
+    def initialize(self):
+        """启动进程并在有限期限内等待模型就绪。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 模型已就绪，重复调用复用已有进程
+        """
+        with self._lock:
+            self._raise_if_unavailable()
+            if self._ready:
+                return
+            first_caller = self._supervisor is None
+            if first_caller:
+                self._deadline = time.monotonic() + INITIALIZATION_TIMEOUT_SECONDS
+                self._communication_finished.clear()
+                self._supervisor = threading.Thread(target=self._supervise, name="ocr-process-supervisor", daemon=True)
+                self._supervisor.start()
+
+        # 仅首次调用读取就绪消息，其他调用等待同一次初始化。
+        if not first_caller:
+            self._initialized.wait(INITIALIZATION_TIMEOUT_SECONDS + CLEANUP_TIMEOUT_SECONDS)
+            with self._lock:
+                self._raise_if_unavailable()
+                if not self._ready:
+                    raise OcrProcessError("OCR 初始化尚未完成", phase="initialization")
+            return
+        try:
+            self._transport_ready.wait(INITIALIZATION_TIMEOUT_SECONDS + CLEANUP_TIMEOUT_SECONDS)
+            with self._lock:
+                self._raise_if_unavailable()
+            message = self._connection.recv()
+            if message != ("ready",):
+                raise OcrProcessError(f"OCR 初始化失败：{message}", phase="initialization")
+            with self._lock:
+                self._check_deadline()
+                self._raise_if_unavailable()
+                self._ready = True
+                self._phase = "idle"
+                self._deadline = None
+        except OcrAbortedError:
+            raise
+        except Exception as error:
+            self._report_failure(error)
+            self._raise_if_unavailable()
+        finally:
+            self._communication_finished.set()
+            self._initialized.set()
+            self._wake.set()
+
+    @contextmanager
+    def request(self, machine_id, session_id, timeout_seconds):
+        """在提交工作线程前登记整轮硬期限，并保留当前请求身份。
+
+        Args:
+            machine_id: 源机器编号。
+            session_id: 源周期编号。
+            timeout_seconds: 整轮执行期限。
+
+        Returns:
+            None  # 上下文内仅允许提交当前周期的图片
+        """
+        with self._lock:
+            self._raise_if_unavailable()
+            self._request_id += 1
+            self._machine_id = machine_id
+            self._session_id = session_id
+            self._phase = "execution"
+            self._request_active = True
+            self._deadline = time.monotonic() + timeout_seconds
+            self._wake.set()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._request_active = False
+                self._deadline = None
+                self._phase = "idle"
+                self._machine_id = None
+                self._session_id = None
+
+    def recognize_images(self, images):
+        """逐帧发送纯图像数据并读取整轮有序结果。
+
+        Args:
+            images: 按顺序排列的 frame_id、宽、高和像素字节四元组。
+
+        Returns:
+            [{"blocks": []}]  # 每个输入帧对应一个 Engine 结果
+        """
+        with self._lock:
+            self._raise_if_unavailable()
+            if not self._ready or not self._request_active:
+                raise RuntimeError("OCR 必须先初始化并登记当前请求")
+            request_id = self._request_id
+            self._communication_finished.clear()
+        try:
+            # 顺序发送并接收单帧结果，不在两端堆积整轮图像副本。
+            results = []
+            self._connection.send(("recognize", request_id, self._session_id, len(images)))
+            for frame_id, width, height, pixels in images:
+                self._connection.send((frame_id, width, height))
+                self._connection.send_bytes(pixels)
+                message = self._connection.recv()
+                if not isinstance(message, tuple) or len(message) != 4:
+                    raise OcrProcessError(f"OCR 子进程返回失败：{message}")
+                kind, returned_id, returned_frame_id, result = message
+                if (kind, returned_id, returned_frame_id) != ("image", request_id, frame_id):
+                    raise OcrProcessError(f"OCR 返回请求或帧身份不匹配：{message}")
+                results.append(result)
+
+            # 整轮结束标记完整返回后检查同一个绝对期限。
+            message = self._connection.recv()
+            with self._lock:
+                self._check_deadline()
+                self._raise_if_unavailable()
+                if message != ("complete", request_id, len(images)):
+                    raise OcrProcessError(f"OCR 整轮结果不完整：{message}")
+                self._deadline = None
+                self._phase = "idle"
+                self._machine_id = None
+                self._session_id = None
+            return results
+        except OcrAbortedError:
+            raise
+        except Exception as error:
+            self._report_failure(error)
+            self._raise_if_unavailable()
+        finally:
+            self._communication_finished.set()
+            self._wake.set()
+
+    def request_abort(self):
+        """线程安全地登记主动中止，不等待识别或通信锁。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 中止意图持续有效
+        """
+        self._abort.set()
+        self._wake.set()
+
+    def close(self):
+        """请求回收并在内部预算内确认同一次清理完成。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 子进程、通信和监督线程已结束，否则抛出清理错误
+        """
+        self.request_abort()
+        with self._lock:
+            supervisor = self._supervisor
+        if supervisor is None:
+            return
+        supervisor.join(CLEANUP_TIMEOUT_SECONDS + 0.5)
+        if supervisor.is_alive():
+            raise RuntimeError("OCR 监督线程未在清理期限内退出")
+        if self.cleanup_error is not None:
+            raise self.cleanup_error
+
+    def _raise_if_unavailable(self):
+        """优先抛出已经固定的故障，再检查主动中止。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 当前仍可继续操作
+        """
+        if self.failure is not None:
+            raise self.failure
+        if self._abort.is_set():
+            raise OcrAbortedError("OCR 已按停止请求中止")
+
+    def _check_deadline(self):
+        """在完成边界检查同一个绝对截止时间。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 未超过期限
+        """
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            error = OcrProcessError(
+                "OCR 超过硬执行期限",
+                phase=self._phase,
+                machine_id=self._machine_id,
+                session_id=self._session_id,
+                timed_out=True,
+            )
+            self._report_failure(error)
+            raise self.failure or error
+
+    def _report_failure(self, error):
+        """固定首次故障并从监督线程安全通知所属 Runtime。
+
+        Args:
+            error: 原始进程或通信异常。
+
+        Returns:
+            None  # 首因已固定，重复故障不再通知
+        """
+        with self._lock:
+            if self.failure is not None or self._abort.is_set():
+                return
+            phase = error.phase if isinstance(error, OcrProcessError) and error.phase else self._phase
+            self.failure = OcrProcessError(
+                f"OCR {phase} 故障：{error}",
+                phase=phase,
+                machine_id=self._machine_id,
+                session_id=self._session_id,
+                timed_out=isinstance(error, OcrProcessError) and error.timed_out,
+            )
+            failure = self.failure
+            callback = self.on_failure
+        self._wake.set()
+        if callback is not None:
+            try:
+                callback(failure)
+            except Exception:
+                logger.exception("投递 OCR 系统故障失败")
+
+    def _supervise(self):
+        """完成进程启动、持续监督和唯一资源回收闭环。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 回收结果保存在 cleanup_error 中
+        """
+        process = None
+        child_connection = None
+        job = None
+        try:
+            # 使用私有 spawn 上下文创建子进程与通信端点。
+            self._raise_if_unavailable()
+            context = multiprocessing.get_context("spawn")
+            self._connection, child_connection = context.Pipe()
+            process = context.Process(target=self.worker, args=(child_connection, self.config_path), name="belt-ocr")
+            process.start()
+            self.process_id = process.pid
+            child_connection.close()
+            child_connection = None
+
+            # 先建立 Windows 所有权，再允许 worker 加载模型。
+            if os.name == "nt":
+                job = create_windows_job(process.sentinel)
+            self._raise_if_unavailable()
+            self._connection.send(("start",))
+            self._transport_ready.set()
+
+            # 持续监督硬期限与空闲期进程退出。
+            while not self._abort.is_set() and self.failure is None:
+                if not process.is_alive():
+                    raise OcrProcessError(f"OCR 子进程异常退出，exitcode={process.exitcode}")
+                with self._lock:
+                    self._check_deadline()
+                self._wake.wait(0.02)
+                self._wake.clear()
+        except OcrAbortedError:
+            pass
+        except Exception as error:
+            self._report_failure(error)
+        finally:
+            # 先终止子进程，使阻塞的发送和接收结束。
+            cleanup_deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
+            self._transport_ready.set()
+            try:
+                if job is not None:
+                    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+                    if not kernel.CloseHandle(job):
+                        self.cleanup_error = ctypes.WinError(ctypes.get_last_error())
+                        logger.error("关闭 OCR Job 失败：%s", self.cleanup_error)
+                if process is not None and process.pid is not None:
+                    if process.is_alive():
+                        process.terminate()
+                    process.join(max(0, min(2, cleanup_deadline - time.monotonic())))
+                    if process.is_alive():
+                        process.kill()
+                        process.join(max(0, cleanup_deadline - time.monotonic()))
+                    if process.is_alive():
+                        raise RuntimeError("无法确认 OCR 子进程已经退出")
+
+                # 通信调用结束后才关闭本端，避免重用仍在操作的句柄。
+                if not self._communication_finished.wait(max(0, cleanup_deadline - time.monotonic())):
+                    raise RuntimeError("OCR 通信线程未在清理期限内结束")
+                if self._connection is not None:
+                    self._connection.close()
+                if process is not None and process.pid is not None:
+                    process.close()
+            except Exception as error:
+                self.cleanup_error = error
+                logger.exception("OCR 资源清理失败")
+            finally:
+                if child_connection is not None:
+                    child_connection.close()
+                self._closed.set()

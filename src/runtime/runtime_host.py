@@ -53,6 +53,9 @@ class RuntimeHost:
         self.configuration_loader = configuration_loader
         self.command_lock = asyncio.Lock()
         self.stop_requested = threading.Event()
+        self.application_exit_requested = threading.Event()
+        self.runtime_lock = threading.Lock()
+        self.runtime = None
         self.task: asyncio.Task | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
 
@@ -252,6 +255,9 @@ class RuntimeHost:
         async with self.command_lock:
             if self.task is not None:
                 self.stop_requested.set()
+                with self.runtime_lock:
+                    if self.runtime is not None:
+                        self.runtime.request_stop(self.application_exit_requested.is_set())
                 self.status = "stopping"
                 self.publish_snapshot()
             return Result.ok(self.snapshot())
@@ -319,6 +325,9 @@ class RuntimeHost:
                     if worker.cancelled():
                         raise
                     self.stop_requested.set()
+                    with self.runtime_lock:
+                        if self.runtime is not None:
+                            self.runtime.request_stop(self.application_exit_requested.is_set())
                     self.status = "stopping"
                     self.publish_snapshot()
         except Exception as error:
@@ -365,6 +374,11 @@ class RuntimeHost:
                 hardware_lock=ownership,
                 ocr_config_path=self.ocr_config_path,
             )
+            # 发布运行对象时补交此前到达的停止请求。
+            with self.runtime_lock:
+                self.runtime = runtime
+                if self.stop_requested.is_set():
+                    runtime.request_stop(self.application_exit_requested.is_set())
             callbacks = self.create_callbacks(machine_states, session_states, runtime)
             await runtime.start(*callbacks)
             self.loop.call_soon_threadsafe(self.mark_running)
@@ -378,11 +392,19 @@ class RuntimeHost:
                 try:
                     await runtime.stop()
                     if runtime.cleanup_failed:
+                        if runtime.failure is not None:
+                            logger.error("保留运行首因；设备资源清理失败，禁止重新启动")
+                            raise runtime.failure
                         raise RuntimeError("设备资源清理失败，请退出后端进程后检查设备连接。")
                 except BaseException:
                     self.cleanup_failed = True
                     self.retained_lock = ownership
+                    if runtime.failure is not None:
+                        raise runtime.failure
                     raise
+                finally:
+                    with self.runtime_lock:
+                        self.runtime = None
             ownership.release()
         if runtime is not None:
             self.collect_runtime_snapshot(runtime, machine_states, session_states)
@@ -659,6 +681,7 @@ class RuntimeHost:
             None  # 正常清理完成后才允许服务进程退出
         """
         self.closing = True
+        self.application_exit_requested.set()
         await self.stop()
         task = self.task
         if task is not None:

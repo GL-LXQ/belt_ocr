@@ -9,6 +9,7 @@ import pytest
 
 from config_util import AppConfig
 from runtime.system_runtime import SystemRuntime
+from ocr.process import OcrProcessError
 
 
 @pytest.mark.asyncio
@@ -158,3 +159,56 @@ async def test_io_read_error_precedes_close_error(tmp_path: Path) -> None:
     assert runtime.database.anchor_connection is None
     assert runtime.database.lock_file is None
     assert runtime.database.lock_acquired is False
+
+
+@pytest.mark.asyncio
+async def test_ocr_root_survives_audit_and_cleanup_errors(tmp_path):
+    """OCR 首因不被失败审计或进程关闭错误替换。
+
+    Args:
+        tmp_path: 临时数据库目录。
+
+    Returns:
+        None  # 首因保留，清理诊断记录且重复通知不重复结算
+    """
+    from test_machine_direct_storage import create_storage_runtime
+
+    runtime, machine, session = create_storage_runtime(tmp_path)
+    root = OcrProcessError("整轮硬超时", phase="execution", machine_id="1", session_id=session.session_id, timed_out=True)
+    runtime.database.save_abnormal_event = Mock(side_effect=OSError("审计写入失败"))
+    runtime.text_recognizer.close = Mock(side_effect=RuntimeError("子进程回收失败"))
+    runtime.handle_system_failure(root)
+    shutdown_task = runtime.shutdown_task
+    runtime.handle_system_failure(root)
+    await runtime.stop()
+    assert runtime.failure is root
+    assert runtime.ocr_failure is root
+    assert runtime.shutdown_task is shutdown_task
+    assert runtime.cleanup_failed
+    assert any("子进程回收失败" in item for item in runtime.cleanup_diagnostics)
+    runtime.database.save_abnormal_event.assert_called_once()
+    runtime.text_recognizer.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_idle_ocr_failure_is_audited_without_source_cycle(tmp_path):
+    """空闲 OCR 故障保存一次无源周期的系统异常。
+
+    Args:
+        tmp_path: 临时数据库目录。
+
+    Returns:
+        None  # 空闲故障停止入口且复用既有异常表
+    """
+    from test_machine_direct_storage import create_storage_runtime, read_abnormal_events
+
+    runtime, machine, session = create_storage_runtime(tmp_path)
+    machine.cycles.clear()
+    machine.active_session_id = None
+    error = OcrProcessError("空闲进程退出", phase="idle")
+    runtime.handle_system_failure(error)
+    await runtime.stop()
+    events = read_abnormal_events(runtime.database)
+    assert len(events) == 1
+    assert events[0][0:3] == ("", None, "空闲进程退出")
+    assert not runtime.accepting_signals

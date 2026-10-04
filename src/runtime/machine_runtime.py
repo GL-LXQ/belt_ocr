@@ -25,6 +25,7 @@ from enums import (
 from camera.hikrobot_sdk import CameraFrame, MvsError
 from models import MeasurementSession, MeasurementFrame, RuntimeEvent, PublishEvent
 from async_utils import run_blocking_operation
+from ocr.process import OcrAbortedError
 from text_recognizer import (
     OCRProcessingError,
     OCRResourceWaitTimeoutError,
@@ -822,13 +823,6 @@ class MachineRuntime:
                         ProgressStatus.SUCCESS,
                     )
 
-                # 取出本轮 OCR 结果超时任务。
-                deadline = cycle.deadline_tasks.get(EventType.OCR_TIMEOUT)
-
-                # 如果超时任务还在，取消它。
-                if deadline is not None:
-                    deadline.cancel()
-
             # 处理 OCR 排队超时。
             case EventType.OCR_LOCK_WAIT_TIMEOUT:
                 # 只有 OCR 仍在处理中时才处理这次排队超时。
@@ -1363,13 +1357,6 @@ class MachineRuntime:
                             )
                             return
 
-                        # 取得 OCR 使用权后，才启动 OCR 结果等待超时。
-                        self.schedule_timeout(
-                            session,
-                            EventType.OCR_TIMEOUT,
-                            self.config.ocr_result_timeout_ms,
-                        )
-
                         # 记录 OCR 真正开始处理的时间，用于统计识别耗时。
                         processing_started = time.monotonic()
                         logger.info(
@@ -1382,12 +1369,17 @@ class MachineRuntime:
 
                         # 在线程中识别合格帧，并生成最终文字和证据图片。
                         try:
-                            result = await run_blocking_operation(
-                                self.text_recognizer.recognize_qualified_frames,
+                            with self.text_recognizer.request_ocr(
+                                session.machine_id,
                                 session.session_id,
-                                measurement_frames,
-                                qualified_frames,
-                            )
+                                self.config.ocr_result_timeout_ms / 1000,
+                            ):
+                                result = await run_blocking_operation(
+                                    self.text_recognizer.recognize_qualified_frames,
+                                    session.session_id,
+                                    measurement_frames,
+                                    qualified_frames,
+                                )
                         except OCRProcessingError:
                             # OCR 执行失败时记录已经处理的时间。
                             logger.info(
@@ -1427,6 +1419,9 @@ class MachineRuntime:
                         session.session_id,
                     ))
                     return
+        except OcrAbortedError:
+            # 主动停止由系统退出流程统一结算。
+            return
         except OCRProcessingError as error:
             # 图片准备或 OCR 出现已知错误时，发送 OCR 失败事件。
             logger.exception(

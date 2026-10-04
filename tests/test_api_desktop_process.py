@@ -2,13 +2,43 @@
 
 import asyncio
 import json
+import multiprocessing
 import os
 from pathlib import Path
+import runpy
 import signal
 import sys
 
 import httpx
 import pytest
+
+
+def test_source_entry_diverts_before_loading_api(monkeypatch):
+    """源码入口在桌面参数解析和 API 导入前分流子进程。
+
+    Args:
+        monkeypatch: 标准库入口替换工具。
+
+    Returns:
+        None  # 子进程路径未读取桌面输入或启动第二份 API
+    """
+    def divert_worker():
+        """以可断言的退出码模拟子进程分流。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 通过 SystemExit 结束入口
+        """
+        raise SystemExit(73)
+
+    monkeypatch.setattr(multiprocessing, "freeze_support", divert_worker)
+    monkeypatch.setitem(sys.modules, "uvicorn", None)
+    entry = Path(__file__).resolve().parents[1] / "src" / "api" / "__main__.py"
+    with pytest.raises(SystemExit) as stopped:
+        runpy.run_path(str(entry), run_name="__main__")
+    assert stopped.value.code == 73
 
 
 @pytest.mark.asyncio

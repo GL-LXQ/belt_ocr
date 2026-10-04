@@ -1,0 +1,143 @@
+"""提供可被真实 spawn 导入的无模型 OCR 测试入口。"""
+
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+
+from ocr.worker import wait_for_parent_release
+
+
+def fake_ocr_worker(connection, config_path):
+    """根据临时配置模拟初始化、推理和异常。
+
+    Args:
+        connection: 真实私有 Pipe 子端。
+        config_path: 包含测试模式及同步文件路径的 JSON 文件。
+
+    Returns:
+        None  # 由父进程回收，未加载模型或硬件
+    """
+    if not wait_for_parent_release(connection):
+        return
+    options = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    mode = options.get("mode", "echo")
+    directory = Path(config_path).parent
+    (directory / "initialized").write_text(str(os.getpid()), encoding="utf-8")
+
+    # 使用管道阻塞模拟无法完成的模型初始化。
+    if mode == "init_hang":
+        connection.recv()
+        return
+    if mode == "init_error":
+        connection.send(("error", None, "FakeModelError: 模型初始化失败"))
+        connection.recv()
+        return
+    connection.send(("ready",))
+
+    # 不读取图像，迫使大图发送进入操作系统等待。
+    if mode == "no_read":
+        while True:
+            time.sleep(1)
+    while True:
+        try:
+            kind, request_id, session_id, count = connection.recv()
+            for frame_index in range(count):
+                frame_id, width, height = connection.recv()
+                pixels = connection.recv_bytes()
+                result = {
+                    "blocks": [],
+                    "frame_id": frame_id,
+                    "width": width,
+                    "height": height,
+                    "pixel_count": len(pixels),
+                    "pid": os.getpid(),
+                }
+                (directory / "entered").touch()
+
+                # 模拟原生崩溃、通信中断和明确的模型异常。
+                if mode == "crash":
+                    os._exit(17)
+                if mode == "disconnect":
+                    connection.close()
+                    while True:
+                        time.sleep(1)
+                if mode == "engine_error":
+                    connection.send(("error", request_id, "UnknownEngineError: 推理失败"))
+                    connection.recv()
+                    return
+
+                # 延长线程切换间隔并持续运行，模拟持有 GIL 的推理。
+                if mode == "busy":
+                    sys.setswitchinterval(60)
+                    deadline = time.monotonic() + options.get("busy_seconds", 60)
+                    accumulator = 0
+                    while time.monotonic() < deadline:
+                        accumulator += 1
+                if mode == "gate":
+                    while not (directory / "release").exists():
+                        time.sleep(0.005)
+                if mode == "wrong_request":
+                    request_id += 1
+                connection.send(("image", request_id, frame_id, result))
+            if mode == "incomplete":
+                connection.recv()
+                return
+            connection.send(("complete", request_id, count))
+        except (EOFError, OSError):
+            return
+
+
+def run_owned_test_parent(config_path, ready_path):
+    """启动真实受保护 OCR 供外层测试强制结束父进程。
+
+    Args:
+        config_path: 假 worker 配置路径。
+        ready_path: 写入 OCR 子进程编号的同步路径。
+
+    Returns:
+        None  # 外层测试强制结束本进程
+    """
+    from ocr import process as process_module
+    from ocr.process import OcrProcess
+
+    manager = OcrProcess(Path(config_path), worker=fake_ocr_worker)
+    mode = json.loads(Path(config_path).read_text(encoding="utf-8")).get("mode")
+
+    # 在归属 Job 前暂停父进程，验证启动门控的父进程死亡路径。
+    if mode == "before_job":
+        def hold_before_job(process_handle):
+            """发布刚创建的子进程编号并等待外层测试终止父进程。
+
+            Args:
+                process_handle: 尚未纳入 Job 的进程句柄。
+
+            Returns:
+                None  # 本测试路径由外部终止
+            """
+            pending = Path(ready_path).with_suffix(".pending")
+            pending.write_text(str(manager.process_id), encoding="utf-8")
+            pending.replace(ready_path)
+            threading.Event().wait()
+
+        process_module.create_windows_job = hold_before_job
+        manager.initialize()
+        return
+
+    # 初始化阻塞时由独立调用线程保留真实管理器生命周期。
+    if mode == "init_hang":
+        threading.Thread(target=manager.initialize).start()
+        while not (Path(config_path).parent / "initialized").exists():
+            time.sleep(0.005)
+    else:
+        manager.initialize()
+    pending_path = Path(ready_path).with_suffix(".pending")
+    pending_path.write_text(str(manager.process_id), encoding="utf-8")
+    pending_path.replace(ready_path)
+    if mode == "busy":
+        with manager.request("1", "orphan-test", 120):
+            manager.recognize_images([("frame", 1, 1, b"a")])
+    while True:
+        time.sleep(1)

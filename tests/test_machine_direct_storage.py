@@ -1823,7 +1823,8 @@ async def test_ocr_timeout_starts_after_shared_resource_and_cancels_on_completio
         resource_release.set()
         await resource_holder_task
         assert await asyncio.to_thread(processing_started.wait, 5)
-        assert EventType.OCR_TIMEOUT in cycle.deadline_tasks
+        assert EventType.OCR_TIMEOUT not in cycle.deadline_tasks
+        assert recognizer.ocr_process._deadline is not None
         assert session.state == SessionState.RUNNING
 
         # OCR 在期限内完成后不再发布超时事件。
@@ -1846,117 +1847,72 @@ async def test_ocr_timeout_starts_after_shared_resource_and_cancels_on_completio
 
 
 @pytest.mark.asyncio
-async def test_ocr_processing_timeout_fails_current_session(tmp_path: Path) -> None:
-    """确认真正 OCR 执行超过期限后沿用失败清理。
+@pytest.mark.parametrize("cancel_source", [False, True])
+async def test_ocr_processing_timeout_stops_system_and_audits_source(tmp_path: Path, cancel_source: bool) -> None:
+    """整轮硬超时停止共享监测并保留源周期真实故障。
 
     Args:
-        tmp_path: pytest 提供的临时目录。
+        tmp_path: 临时数据库与假 worker 目录。
+        cancel_source: 是否在推理完成前取消源周期。
 
     Returns:
-        返回示例：
-            None  # OCR 已超时，当前周期已失败并等待 CLOSE
+        None  # 子进程回收且源周期只记录一次真实故障
     """
-    # 建立等待 OCR 的周期和阻塞的识别入口。
-    evidence_frame = create_frame("session-1", "frame-1", b"image-one")
-    machine, database, session, _, _ = create_machine(tmp_path, (evidence_frame,))
-    cycle = machine.cycles[session.session_id]
-    session.capture_stop_time = None
-    machine.active_session_id = session.session_id
+    from test_ocr_process import create_manager, wait_for_file
+    from ocr.process import OcrProcessError
+
+    runtime, machine, session = create_storage_runtime(tmp_path)
+    manager = create_manager(tmp_path, "busy")
+    recognizer = TextRecognizer()
+    recognizer.ocr_process = manager
+    runtime.text_recognizer = recognizer
+    machine.text_recognizer = recognizer
+    runtime.runtime_loop = asyncio.get_running_loop()
+    recognizer.set_failure_handler(runtime.post_ocr_failure)
+    await run_blocking_operation(recognizer.initialize)
+
+    # 保留真实请求和通信，省略本测试不涉及的帧格式准备。
+    frame = create_frame(session.session_id, "frame-1", b"abcd")
+    recognizer.prepare_frames_for_ocr = Mock(return_value=((frame,), (frame,)))
+    recognizer.recognize_qualified_frames = Mock(
+        side_effect=lambda *arguments: manager.recognize_images([("frame-1", 4, 1, b"abcd")]),
+    )
     session.ocr_state = OCRState.WAITING
     session.ocr_result = None
-    machine.config = replace(machine.config, ocr_result_timeout_ms=40)
-    machine.camera.stop = AsyncMock()
-
-    # 准备在线机器的整体状态通知。
-    machine.initialized = True
-    machine.camera.available = True
-    machine_status_notification = Mock()
-    machine.notify_machine_status = machine_status_notification
-
-    # 创建识别执行和超时处理的同步通知。
-    processing_started = threading.Event()
-    processing_release = threading.Event()
-    timeout_handled = asyncio.Event()
-
-    def process_frames(
-        session_id: str,
-        measurement_frames: tuple[object, ...],
-        qualified_frames: tuple[object, ...],
-    ) -> object:
-        """等待测试放行后结束 OCR 执行。
-
-        Args:
-            session_id: 本轮测量周期编号。
-            measurement_frames: 本轮全部原始帧。
-            qualified_frames: 本轮合格帧。
-
-        Returns:
-            返回示例：
-                object()  # 超时后应被丢弃的 OCR 结果
-        """
-        processing_started.set()
-        if not processing_release.wait(timeout=5):
-            raise TimeoutError("OCR 执行未被放行")
-        return object()
-
-    recognizer = TextRecognizer()
-    recognizer.prepare_frames_for_ocr = Mock(
-        return_value=((evidence_frame,), (evidence_frame,))
-    )
-    recognizer.recognize_qualified_frames = Mock(side_effect=process_frames)
-    machine.text_recognizer = recognizer
-    published_events: list[EventType] = []
-
-    async def deliver_event(event: RuntimeEvent) -> None:
-        """处理 OCR 事件并通知测试超时已结算。
-
-        Args:
-            event: OCR 任务或期限任务发布的事件。
-
-        Returns:
-            返回示例：
-                None  # 事件已处理，超时事件已通知测试
-        """
-        published_events.append(event.event_type)
-        await machine.handle_event(event)
-        if event.event_type == EventType.OCR_TIMEOUT:
-            timeout_handled.set()
-
-    machine.publish_event = deliver_event
+    machine.config = replace(machine.config, ocr_result_timeout_ms=400)
     try:
-        # 采集完成后启动 OCR 并等待实际执行开始。
-        capture_result = CaptureResult(
-            frames=(evidence_frame.camera_frame,), statistics={}
-        )
         await machine.handle_event(RuntimeEvent(
-            EventType.CAPTURE_COMPLETED, "1", session.session_id, capture_result
+            EventType.CAPTURE_COMPLETED, "1", session.session_id,
+            CaptureResult(frames=(frame.camera_frame,), statistics={}),
         ))
-        recognition_task = cycle.recognition_task
-        assert recognition_task is not None
-        assert await asyncio.to_thread(processing_started.wait, 5)
-        assert EventType.OCR_TIMEOUT in cycle.deadline_tasks
-
-        # 保持 OCR 阻塞直到处理期限到期。
-        await asyncio.wait_for(timeout_handled.wait(), timeout=5)
-        assert published_events == [EventType.OCR_TIMEOUT]
-        assert session.ocr_state == OCRState.TIMED_OUT
+        if cancel_source:
+            await asyncio.to_thread(wait_for_file, tmp_path / "entered")
+            await machine.handle_session_failure(session, "IO 通信中断")
+        else:
+            other_session = replace(session, session_id="other-cycle", errors=[])
+            machine.cycles[other_session.session_id] = CycleContext(other_session)
+        await asyncio.wait_for(runtime.failure_event.wait(), 3)
+        await asyncio.wait_for(runtime.stop(), 5)
+        assert isinstance(runtime.failure, OcrProcessError)
+        assert runtime.failure.timed_out
+        assert runtime.failure.session_id == session.session_id
         assert session.state == SessionState.FAILED
-        assert machine.machine_failure_reason is None
-        assert machine.overall_status == MachineOverallStatus.ONLINE
-        machine_status_notification.assert_not_called()
-        assert machine.active_session is session
-        assert cycle.recognition_task is recognition_task
-        assert not recognition_task.done()
-
-        # 旧识别完成后不发布迟到结果。
-        processing_release.set()
-        await asyncio.gather(recognition_task, return_exceptions=True)
-        assert published_events == [EventType.OCR_TIMEOUT]
+        if not cancel_source:
+            assert session.ocr_state == OCRState.TIMED_OUT
+        assert not runtime.accepting_signals
+        assert not runtime.cleanup_failed
+        assert not machine.cycles
+        assert not manager._supervisor.is_alive()
+        events = read_abnormal_events(runtime.database)
+        assert len(events) == 2
+        source_events = [event for event in events if event[1] == session.session_id]
+        assert sum(event[2] == str(runtime.failure) for event in source_events) == 1
+        assert "程序运行失败" not in session.errors
+        if not cancel_source:
+            assert other_session.state == SessionState.FAILED
+            assert "程序运行失败" in other_session.errors
     finally:
-        # 放行识别并清理当前周期和测试库。
-        processing_release.set()
-        await machine.release_resources("测试结束")
-        database.close()
+        await runtime.stop()
 
 
 @pytest.mark.asyncio

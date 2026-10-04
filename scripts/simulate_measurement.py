@@ -31,6 +31,7 @@ from repo.machine_repo import MachineRepo
 from repo.measurement_record_repo import MeasurementRecordRepo
 from service.measurement_record_service import MeasurementRecordService
 from text_recognizer import TextRecognizer
+from async_utils import run_blocking_operation
 
 
 def load_camera_frames(
@@ -317,6 +318,7 @@ async def run_measurement_simulation(scenario: str) -> dict:
             report_fatal_error,
             asyncio.Event(),
         )
+        await run_blocking_operation(machine.text_recognizer.initialize)
         machine.initialized = True
         worker_task = asyncio.create_task(machine.listen_events())
 
@@ -424,7 +426,10 @@ async def run_measurement_simulation(scenario: str) -> dict:
         try:
             # 停止本轮仍在运行的相机与识别任务。
             if machine is not None:
-                await machine.release_resources("PROGRAM_FAILED")
+                try:
+                    await run_blocking_operation(machine.text_recognizer.close)
+                finally:
+                    await machine.release_resources("PROGRAM_FAILED")
         finally:
             # 取消事件 worker 并释放数据库进程锁。
             if worker_task is not None:

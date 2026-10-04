@@ -13,8 +13,7 @@ from pathlib import Path
 
 from models import MeasurementFrame, OCRResult
 from camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
-from ocr.config import load_config as load_ocr_config
-from ocr.engine import BeltOCREngine
+from ocr.process import OcrProcess
 
 
 logger = logging.getLogger(__name__)
@@ -42,24 +41,24 @@ def _serial_number_of(candidate: dict) -> int:
 
 
 class TextRecognizer:
-    """管理共享 OCR Engine 的使用，并提供帧筛选、识别和结果整理流程。"""
+    """管理共享 OCR 子进程的使用，并提供帧筛选、识别和结果整理流程。"""
 
     def __init__(self, ocr_config_path: Path | None = None) -> None:
-        """初始化系统共享的 OCR 访问控制和 OCR Engine。
+        """初始化系统共享的 OCR 访问控制和 OCR 子进程。
 
         Args:
             ocr_config_path: 可选的独立 OCR 配置文件路径。
 
         Returns:
             返回示例：
-                None  # OCR 访问控制和 Engine 引用已初始化
+                None  # OCR 访问控制和进程引用已初始化
         """
         # 创建共享 OCR 访问锁。
         self._processing_lock = asyncio.Lock()
         self.ocr_config_path = ocr_config_path or Path(__file__).resolve().parent / "ocr" / "config.yaml"
 
-        # 初始化共享 OCR Engine，启动前暂时为空。
-        self.ocr_engine: BeltOCREngine | None = None
+        # 创建共享 OCR 管理器，暂不启动子进程。
+        self.ocr_process = OcrProcess(self.ocr_config_path)
 
     @asynccontextmanager
     async def acquire_ocr_access(
@@ -73,7 +72,7 @@ class TextRecognizer:
 
         Returns:
             返回示例：
-                None  # 进入上下文后独占 OCR Engine 的使用权
+                None  # 进入上下文后独占 OCR 子进程的使用权
         """
         # 在指定时间内等待 OCR 使用权。
         try:
@@ -91,21 +90,61 @@ class TextRecognizer:
             self._processing_lock.release()
 
     def initialize(self) -> None:
-        """加载 OCR 配置并初始化系统共享的 OCR Engine。
+        """初始化本次监测独占的 OCR 子进程。
 
         Args:
             无外部参数。
 
         Returns:
-            返回示例：
-                None  # OCR Engine 已初始化，已有实例时直接复用
+            None  # 子进程模型已就绪
         """
-        # OCR Engine 已初始化时直接复用现有实例。
-        if self.ocr_engine is not None:
-            return
+        self.ocr_process.initialize()
 
-        # 加载 OCR 配置并创建共享 OCR Engine。
-        self.ocr_engine = BeltOCREngine(load_ocr_config(self.ocr_config_path))
+    def set_failure_handler(self, callback) -> None:
+        """设置由进程管理器通知的线程安全故障入口。
+
+        Args:
+            callback: 负责向 Runtime 事件循环投递故障的函数。
+
+        Returns:
+            None  # 故障入口已设置
+        """
+        self.ocr_process.on_failure = callback
+
+    def request_ocr(self, machine_id, session_id, timeout_seconds):
+        """为已取得共享锁的周期登记整轮识别期限。
+
+        Args:
+            machine_id: 所属机器编号。
+            session_id: 所属周期编号。
+            timeout_seconds: 整轮硬执行期限。
+
+        Returns:
+            contextmanager  # 包围实际识别调用的请求上下文
+        """
+        return self.ocr_process.request(machine_id, session_id, timeout_seconds)
+
+    def request_abort(self) -> None:
+        """请求中止本次监测的 OCR 初始化或识别。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 不等待通信结束
+        """
+        self.ocr_process.request_abort()
+
+    def close(self) -> None:
+        """回收本次监测的 OCR 资源。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 进程和相关等待已结束
+        """
+        self.ocr_process.close()
 
     def prepare_frames_for_ocr(
         self,
@@ -268,9 +307,10 @@ class TextRecognizer:
                 )
         """
 
-        # 调用 OCR Engine 识别本轮全部合格帧。
+        # 调用 OCR 子进程 识别本轮全部合格帧。
         image_results = self.recognize_images(
-            [frame.camera_frame for frame in qualified_frames]
+            [frame.camera_frame for frame in qualified_frames],
+            frame_ids=[frame.frame_id for frame in qualified_frames],
         )
 
         # 检查 OCR 返回结果的类型和数量。
@@ -373,11 +413,12 @@ class TextRecognizer:
         # 当前未实现帧过滤，直接返回全部帧。
         return frames
 
-    def recognize_images(self, camera_frames: list[CameraFrame]) -> list[dict]:
-        """逐张将 CameraFrame 转为 NumPy 图像，并调用共享 OCR Engine 识别。
+    def recognize_images(self, camera_frames: list[CameraFrame], *, frame_ids=None) -> list[dict]:
+        """校验 CameraFrame 并向共享 OCR 子进程提交原始图像字节。
 
         Args:
             camera_frames: 按顺序排列、需要识别的 CameraFrame。
+            frame_ids: 所属周期的帧编号，直接调用时使用 SDK 帧编号。
 
         Returns:
             返回示例：
@@ -399,21 +440,18 @@ class TextRecognizer:
                     },
                 ]
         """
-        # 按输入顺序逐张转换并识别相机帧。
-        image_results = []
-        for camera_frame in camera_frames:
+        # 校验 Mono8 尺寸和像素格式，保留原始字节引用。
+        images = []
+        for frame_index, camera_frame in enumerate(camera_frames):
             try:
-                image_numpy = convert_mono8_frame_to_array(camera_frame)
+                convert_mono8_frame_to_array(camera_frame)
             except ValueError as error:
                 raise OCRProcessingError(str(error)) from error
+            frame_id = frame_ids[frame_index] if frame_ids is not None else str(camera_frame.frame_number)
+            images.append((frame_id, camera_frame.width, camera_frame.height, camera_frame.image_bytes))
 
-            # 确保直接调用 recognize_images() 时也复用同一个 OCR Engine。
-            self.initialize()
-
-            # 保存当前图片的 OCR 结果。
-            image_results.append(self.ocr_engine.process_image(image_numpy))
-
-        return image_results
+        # 子进程返回整轮原始结果，文字筛选仍由本进程完成。
+        return self.ocr_process.recognize_images(images)
 
     def _serial_number_of(candidate: dict) -> int:
         """返回 8 字符编号前 7 位数字对应的整数。

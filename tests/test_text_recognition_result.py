@@ -6,7 +6,6 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
-import numpy as np
 import pytest
 
 import text_recognizer
@@ -193,10 +192,10 @@ def test_prepare_frames_for_ocr_preserves_frame_identity_and_filter_order() -> N
     assert qualified_frames[0] is measurement_frames[2]
 
 
-def test_recognize_images_reuses_engine_and_preserves_order(
+def test_recognize_images_reuses_process_and_preserves_order(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """确认配置路径独立于工作目录且所有帧复用同一个 Engine。
+    """确认配置路径独立于工作目录且所有帧复用同一个进程管理器。
 
     Args:
         monkeypatch: pytest 提供的替换与工作目录工具。
@@ -206,18 +205,16 @@ def test_recognize_images_reuses_engine_and_preserves_order(
         返回示例：
             None  # 模型只创建一次且图片与结果顺序已核对
     """
-    # 准备三个独立结果和模拟 OCR Engine。
+    # 准备三个独立结果和模拟 OCR 进程管理器。
     expected_results = [
         {"image_path": None, "blocks": []},
         {"image_path": None, "blocks": []},
         {"image_path": None, "blocks": []},
     ]
-    engine = Mock()
-    engine.process_image.side_effect = expected_results
-    configuration_loader = Mock(wraps=text_recognizer.load_ocr_config)
-    engine_factory = Mock(return_value=engine)
-    monkeypatch.setattr(text_recognizer, "load_ocr_config", configuration_loader)
-    monkeypatch.setattr(text_recognizer, "BeltOCREngine", engine_factory)
+    process = Mock()
+    process.recognize_images.side_effect = [expected_results[:2], expected_results[2:]]
+    process_factory = Mock(return_value=process)
+    monkeypatch.setattr(text_recognizer, "OcrProcess", process_factory)
     monkeypatch.chdir(tmp_path)
 
     # 建立按像素值区分的三张 Mono8 原始帧。
@@ -246,50 +243,44 @@ def test_recognize_images_reuses_engine_and_preserves_order(
     assert first_results[1] is expected_results[1]
     assert later_results[0] is expected_results[2]
 
-    # 核对首次配置加载位置和 Engine 复用次数。
+    # 核对进程配置路径与帧字节顺序。
     module_directory = Path(text_recognizer.__file__).resolve().parent
     config_path = module_directory / "ocr" / "config.yaml"
-    configuration_loader.assert_called_once_with(config_path)
-    engine_factory.assert_called_once()
-    assert engine_factory.call_args.args[0].roi.enabled
-    assert recognizer.ocr_engine is engine
-
-    # 核对三帧交给 Engine 的二维像素顺序。
-    assert engine.process_image.call_count == 3
-    expected_pixels = (
-        [[1, 2], [3, 4]],
-        [[5, 6], [7, 8]],
-        [[9, 10], [11, 12]],
-    )
-    for call, pixels in zip(engine.process_image.call_args_list, expected_pixels):
-        np.testing.assert_array_equal(call.args[0], pixels)
-        assert call.args[0].dtype == np.uint8
+    process_factory.assert_called_once_with(config_path)
+    assert recognizer.ocr_process is process
+    sent_images = [image for call in process.recognize_images.call_args_list for image in call.args[0]]
+    assert [image[0] for image in sent_images] == ["1", "2", "3"]
+    for image, frame in zip(sent_images, (first_frame, second_frame, third_frame)):
+        assert image[1:3] == (2, 2)
+        assert image[3] is frame.image_bytes
+    recognizer.close()
+    process.close.assert_called_once_with()
 
 
-def test_initialize_reuses_shared_engine_without_inference(
+def test_initialize_delegates_to_shared_process_without_inference(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """确认重复初始化只创建一个共享 Engine 且不执行推理。
+    """确认重复初始化委托同一个进程管理器且不执行推理。
 
     Args:
         monkeypatch: pytest 提供的属性替换工具。
 
     Returns:
         返回示例：
-            None  # 两次初始化共用一个 Engine 且没有图片推理
+            None  # 两次初始化共用一个进程管理器 且没有图片推理
     """
-    # 用模拟 Engine 记录初始化与推理调用。
-    engine = Mock()
-    engine_factory = Mock(return_value=engine)
-    monkeypatch.setattr(text_recognizer, "BeltOCREngine", engine_factory)
-
-    # 重复初始化并核对共享实例。
+    # 初始化和关闭均委托同一个管理器，真实进程复用另用 spawn 测试。
+    process = Mock()
+    process_factory = Mock(return_value=process)
+    monkeypatch.setattr(text_recognizer, "OcrProcess", process_factory)
     recognizer = TextRecognizer()
     recognizer.initialize()
     recognizer.initialize()
-    engine_factory.assert_called_once()
-    assert recognizer.ocr_engine is engine
-    engine.process_image.assert_not_called()
+    process_factory.assert_called_once()
+    assert process.initialize.call_count == 2
+    process.recognize_images.assert_not_called()
+    recognizer.close()
+    process.close.assert_called_once()
 
 
 def test_recognize_qualified_frames_consumes_engine_result() -> None:
@@ -315,13 +306,13 @@ def test_recognize_qualified_frames_consumes_engine_result() -> None:
         lost_packet_count=0,
         image_bytes=b"\x01\x02",
     )
-    engine = Mock()
-    engine.process_image.return_value = {
+    process = Mock()
+    process.recognize_images.return_value = [{
         "image_path": None,
         "blocks": [{"bbox": [0, 0, 2, 1], "lines": list(RELIABLE_MODEL_LINES)}],
-    }
+    }]
     recognizer = TextRecognizer()
-    recognizer.ocr_engine = engine
+    recognizer.ocr_process = process
 
     # 整理原始帧后执行识别并核对原有终选结果。
     measurement_frames, qualified_frames = recognizer.prepare_frames_for_ocr(
@@ -336,7 +327,7 @@ def test_recognize_qualified_frames_consumes_engine_result() -> None:
     assert result.review_reason is None
     assert result.line_frame_ids == (("capture-1-1",),) * 4
     assert len(result.selected_frames) == 1
-    engine.process_image.assert_called_once()
+    process.recognize_images.assert_called_once()
 
 
 def test_recognize_images_keeps_known_and_unknown_error_boundaries() -> None:
@@ -349,7 +340,7 @@ def test_recognize_images_keeps_known_and_unknown_error_boundaries() -> None:
         返回示例：
             None  # 已知与未知异常的传播方式已核对
     """
-    # 准备一张有效帧和模拟 OCR Engine。
+    # 准备一张有效帧和模拟 OCR 进程管理器。
     frame = CameraFrame(
         camera_serial="camera-1",
         frame_number=1,
@@ -362,20 +353,20 @@ def test_recognize_images_keeps_known_and_unknown_error_boundaries() -> None:
         lost_packet_count=0,
         image_bytes=b"\x01\x02",
     )
-    engine = Mock()
+    process = Mock()
     recognizer = TextRecognizer()
-    recognizer.ocr_engine = engine
+    recognizer.ocr_process = process
 
     # 非 Mono8 和错误字节长度转为 OCRProcessingError。
     invalid_frames = (replace(frame, pixel_type=0), replace(frame, image_bytes=b"\x01"))
     for invalid_frame in invalid_frames:
         with pytest.raises(OCRProcessingError):
             recognizer.recognize_images([invalid_frame])
-    engine.process_image.assert_not_called()
+    process.recognize_images.assert_not_called()
 
     # 模型中的未知程序异常保持原始异常对象。
     error = RuntimeError("未知模型错误")
-    engine.process_image.side_effect = error
+    process.recognize_images.side_effect = error
     with pytest.raises(RuntimeError) as captured_error:
         recognizer.recognize_images([frame])
     assert captured_error.value is error

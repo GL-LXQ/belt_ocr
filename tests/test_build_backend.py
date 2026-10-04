@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import multiprocessing
 from pathlib import Path
+import runpy
+import sys
+
+import pytest
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "scripts" / "build_backend.py"
 SPEC = importlib.util.spec_from_file_location("build_backend", MODULE_PATH)
@@ -48,3 +53,59 @@ def test_build_preflight_ocr_is_required_unless_explicitly_development(monkeypat
     monkeypatch.setattr(build_backend.importlib.util, "find_spec", lambda name: None if name == "paddle" else object())
     assert build_backend.check_environment(require_ocr=False) == []
     assert build_backend.check_environment(require_ocr=True) == ["缺少 paddle；请先安装到当前解释器环境。"]
+
+
+def test_generated_entry_diverts_worker_before_backend_import(monkeypatch, tmp_path):
+    """真实生成入口先分流 spawn，且构建命令收集 OCR 模块。
+
+    Args:
+        monkeypatch: 构建依赖替换工具。
+        tmp_path: 所有构建输出使用的临时目录。
+
+    Returns:
+        None  # 未运行 PyInstaller，入口执行顺序和收集参数已核对
+    """
+    monkeypatch.setattr(build_backend, "ROOT", tmp_path)
+    monkeypatch.setattr(build_backend, "STAGING", tmp_path / "staging")
+    monkeypatch.setattr(build_backend, "check_environment", lambda **arguments: [])
+    monkeypatch.setattr(sys, "argv", ["build_backend.py"])
+    commands = []
+
+    def simulate_pyinstaller(command, **arguments):
+        """记录构建命令并生成临时可执行文件占位。
+
+        Args:
+            command: PyInstaller 参数。
+            arguments: 工作目录与返回码检查参数。
+
+        Returns:
+            None  # 构建脚本可以继续验证暂存步骤
+        """
+        commands.append(command)
+        output = tmp_path / "build" / "backend" / "dist" / "beltvision-backend"
+        output.mkdir(parents=True)
+        name = "beltvision-backend.exe" if sys.platform == "win32" else "beltvision-backend"
+        (output / name).touch()
+
+    def divert_worker():
+        """模拟冻结入口成功分流并立即离开主程序。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 通过特定异常阻止任何后续后端导入
+        """
+        raise RuntimeError("worker diverted")
+
+    monkeypatch.setattr(build_backend.subprocess, "run", simulate_pyinstaller)
+    assert build_backend.build_backend() == 0
+    assert "ocr.worker" in commands[0]
+    assert "ocr.engine" in commands[0]
+    assert str(tmp_path / "src") in commands[0]
+
+    # 生成入口必须在导入 API 前调用 freeze_support。
+    monkeypatch.setattr(multiprocessing, "freeze_support", divert_worker)
+    monkeypatch.setitem(sys.modules, "src.api.__main__", None)
+    with pytest.raises(RuntimeError, match="worker diverted"):
+        runpy.run_path(str(tmp_path / "build" / "backend" / "entry.py"), run_name="__main__")
