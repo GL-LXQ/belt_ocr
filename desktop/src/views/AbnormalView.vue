@@ -563,6 +563,9 @@ watch(
   padding-left: 12px;
   padding-right: 12px;
 }
+.abnormal-events-table th {
+  font-size: 12px;
+}
 .abnormal-events-table td {
   height: 58px;
   overflow: hidden;
