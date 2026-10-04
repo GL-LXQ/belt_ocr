@@ -41,7 +41,7 @@ const selected = computed(
 )
 const activeSession = computed(() => (selected.value ? sessionFor(selected.value) : undefined))
 const enabledCount = computed(() => machines.value.filter((machine) => machine.enabled).length)
-const onlineCount = computed(
+const connectedCameraCount = computed(
   () =>
     machines.value.filter((machine) => machine.enabled && machine.camera_state === '相机已连接')
       .length,
@@ -177,8 +177,8 @@ onMounted(refreshSummary)
             <dd class="metric-value">{{ enabledCount }}</dd>
           </div>
           <div>
-            <dt>在线机器</dt>
-            <dd class="metric-value">{{ onlineCount }}</dd>
+            <dt>相机已连接</dt>
+            <dd class="metric-value">{{ connectedCameraCount }}</dd>
           </div>
           <div>
             <dt>故障机器</dt>

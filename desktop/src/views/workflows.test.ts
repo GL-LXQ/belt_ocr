@@ -1521,7 +1521,7 @@ describe('实时页面排版与刷新', () => {
     expect(summaries.map((summary) => summary.get('h2').text())).toEqual(['设备总览', '今日检测'])
     expect(summaries[0].findAll('dt').map((item) => item.text())).toEqual([
       '总机器',
-      '在线机器',
+      '相机已连接',
       '故障机器',
     ])
     expect(summaries[0].findAll('dd').map((item) => item.text())).toEqual(['2', '1', '1'])
