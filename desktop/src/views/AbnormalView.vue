@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, onMounted, ref } from 'vue'
-import { Search, ArrowUpRight, TriangleAlert, Copy, Check } from 'lucide-vue-next'
+import { Search, ChevronRight, Copy, Check } from 'lucide-vue-next'
 import { api, query, errorText } from '../lib/api'
 import { formatDate } from '../lib/format'
-import type { AbnormalEvent } from '../lib/types'
+import type { AbnormalEvent, Machine } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import StatePanel from '../components/StatePanel.vue'
 import DateRangeFilter from '../components/DateRangeFilter.vue'
@@ -23,10 +23,21 @@ const request = useRequest<{
 }>()
 const { data, loading, error } = request
 const detail = useRequest<{ event: AbnormalEvent | null }>()
+const machineRequest = useRequest<{ machines: Machine[] }>()
+const machineNames = computed(() =>
+  Object.fromEntries(
+    (machineRequest.data.value?.machines ?? []).map((machine) => [
+      String(machine.id),
+      machine.machine_name,
+    ]),
+  ),
+)
 const selected = ref<number | null>(null)
 const events = computed(() => data.value?.events ?? [])
+const payloadExpanded = ref(false)
 const copyMessage = ref('')
 const copyError = ref('')
+let copySequence = 0
 const raw = computed(() => {
   const value = detail.data.value?.event?.payload_json || ''
   try {
@@ -42,8 +53,12 @@ const raw = computed(() => {
  */
 async function load(target = page.value) {
   page.value = target
-  const result = await request.run((signal) =>
-    api(`/abnormal-events${query({ ...applied.value, page: target, page_size: 20 })}`, { signal }),
+  const result = await request.run(
+    (signal) =>
+      api(`/abnormal-events${query({ ...applied.value, page: target, page_size: 20 })}`, {
+        signal,
+      }),
+    true,
   )
   if (result && target > result.total_pages) await load(result.total_pages)
 }
@@ -73,9 +88,22 @@ function reset() {
  */
 async function showEvent(id: number) {
   selected.value = id
+  payloadExpanded.value = false
+  copySequence += 1
   copyMessage.value = ''
   copyError.value = ''
   await detail.run((signal) => api(`/abnormal-events/${id}`, { signal }), true)
+}
+/**
+ * 关闭异常详情并取消未完成的读取。
+ * Args: 无。
+ * Returns:
+ *   undefined // 弹窗关闭，旧请求不能重新显示详情
+ */
+function closeDetail() {
+  selected.value = null
+  copySequence += 1
+  detail.cancel()
 }
 /**
  * 按用户点击复制原始字段并显示结果。
@@ -83,22 +111,23 @@ async function showEvent(id: number) {
  * Returns: Promise<void>；更新复制成功或失败提示。
  */
 async function copyValue(value: string, label: string) {
+  const currentCopy = ++copySequence
   copyMessage.value = ''
   copyError.value = ''
   try {
     await navigator.clipboard.writeText(value)
-    copyMessage.value = `${label}已复制。`
+    // 仅为当前详情中的最后一次复制显示反馈。
+    if (currentCopy === copySequence) copyMessage.value = `${label}已复制。`
   } catch (failure) {
-    copyError.value = `无法复制：${errorText(failure)}`
+    if (currentCopy === copySequence) copyError.value = `无法复制：${errorText(failure)}`
   }
 }
-onDeactivated(() => {
-  selected.value = null
-  detail.cancel()
-})
+onDeactivated(closeDetail)
 let activated = false
 onMounted(async () => {
   void load()
+  // 使用现有机器名称，读取失败时继续显示异常记录中的原始编号。
+  void machineRequest.run((signal) => api('/machines', { signal }), true)
   try {
     machines.value = (await api<{ machine_ids: string[] }>('/abnormal-events/machines')).machine_ids
   } catch {
@@ -106,13 +135,15 @@ onMounted(async () => {
   }
 })
 onActivated(() => {
-  if (activated) void load()
+  if (activated) {
+    void load()
+    void machineRequest.run((signal) => api('/machines', { signal }), true)
+  }
   activated = true
 })
 </script>
 <template>
   <div class="page-stack">
-    <p class="page-description">保留真实事件与原始内容，追溯采集、识别和通信过程中的异常。</p>
     <form class="filter-panel abnormal-filters" @submit.prevent="search">
       <div class="filter-primary">
         <label class="search-field"
@@ -125,126 +156,159 @@ onActivated(() => {
           <select v-model="filters.machine_id" aria-label="异常机器">
             <option value="">全部机器</option>
             <option v-for="machine in machines" :key="machine" :value="machine">
-              机器 {{ machine }}
-            </option></select
-          ><DateRangeFilter
+              {{ machineNames[machine] || machine }}
+            </option>
+          </select>
+          <DateRangeFilter
             :start-date="filters.start_date"
             :end-date="filters.end_date"
             @update:range="filters = { ...filters, ...$event }"
           />
         </div>
         <div class="filter-actions">
-          <button class="button ghost" type="button" @click="reset">重置</button
-          ><button class="button primary" type="submit" :disabled="loading">查询</button>
+          <button class="button ghost" type="button" @click="reset">重置</button>
+          <button class="button primary" type="submit" :disabled="loading">查询</button>
         </div>
       </div>
     </form>
-    <div class="panel table-panel">
-      <div class="table-heading">
-        <h2>异常事件</h2>
-        <span>{{ data?.total ?? '—' }} 条事件</span>
-      </div>
-      <StatePanel
-        :loading="loading"
-        :error="error"
-        :empty="Boolean(data && !data.events.length)"
-        title="当前条件下没有异常事件"
-        description="所有异常均按原始记录展示。"
-        @retry="load"
-      />
-      <div v-if="events.length && !loading && !error" class="table-scroll">
-        <table>
+    <div class="panel table-panel abnormal-events-panel">
+      <div class="table-scroll">
+        <table class="abnormal-events-table" aria-label="异常事件列表">
+          <colgroup>
+            <col class="abnormal-machine-column" />
+            <col class="abnormal-time-column" />
+            <col class="abnormal-reason-column" />
+            <col />
+            <col class="abnormal-detail-column" />
+          </colgroup>
           <thead>
             <tr>
-              <th>记录时间</th>
-              <th>机器 / 周期</th>
-              <th>异常原因</th>
-              <th>事件摘要</th>
-              <th><span class="sr-only">操作</span></th>
+              <th scope="col">机器</th>
+              <th scope="col">记录时间</th>
+              <th scope="col">异常原因</th>
+              <th scope="col">摘要</th>
+              <th scope="col">详情</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody v-if="events.length && !loading && !error">
             <tr v-for="event in events" :key="event.abnormal_event_id">
-              <td>
-                {{ formatDate(event.created_at)
-                }}<span class="table-subtitle mono">EVENT #{{ event.abnormal_event_id }}</span>
+              <td :title="machineNames[event.machine_id] || event.machine_id || '--'">
+                {{ machineNames[event.machine_id] || event.machine_id || '--' }}
               </td>
-              <td>
-                <strong>机器 {{ event.machine_id }}</strong
-                ><span class="table-subtitle mono">{{ event.session_id || '机器级事件' }}</span>
-              </td>
-              <td>
-                <span class="event-reason"><TriangleAlert :size="15" />{{ event.reason }}</span>
-              </td>
-              <td class="event-summary">{{ event.payload_summary }}</td>
+              <td :title="formatDate(event.created_at)">{{ formatDate(event.created_at) }}</td>
+              <td class="abnormal-reason-cell" :title="event.reason">{{ event.reason }}</td>
+              <td :title="event.payload_summary">{{ event.payload_summary }}</td>
               <td>
                 <button
-                  class="icon-button"
+                  class="button ghost small abnormal-view-button"
                   :aria-label="`查看异常事件 ${event.abnormal_event_id}`"
                   @click="showEvent(event.abnormal_event_id)"
                 >
-                  <ArrowUpRight :size="18" />
+                  查看
                 </button>
+              </td>
+            </tr>
+          </tbody>
+          <tbody v-else>
+            <tr>
+              <td colspan="5" class="abnormal-status-cell">
+                <StatePanel
+                  :loading="loading"
+                  :error="error"
+                  :empty="Boolean(data && !events.length)"
+                  title="当前条件下没有异常事件"
+                  description="所有异常均按原始记录展示。"
+                  @retry="load"
+                />
               </td>
             </tr>
           </tbody>
         </table>
       </div>
       <PaginationBar
-        v-if="data"
+        v-if="data && !loading && !error"
         :page="page"
         :pages="data.total_pages"
         :total="data.total"
         :loading="loading"
         @change="load"
       />
+      <div v-else class="pagination abnormal-event-count">— 条事件</div>
     </div>
     <AppDialog
       :open="selected !== null"
-      title="异常事件详情"
-      description="原始事件保留完整内容，不修改或推测缺失信息。"
-      wide
-      @update:open="
-        ($event) => {
-          if (!$event) {
-            selected = null
-            detail.cancel()
-          }
-        }
-      "
-      ><StatePanel
+      title="事件详情"
+      content-class="abnormal-event-dialog"
+      @update:open="!$event && closeDetail()"
+    >
+      <StatePanel
         :loading="detail.loading.value"
         :error="detail.error.value"
+        :empty="Boolean(detail.data.value && !detail.data.value.event)"
+        title="该异常事件已不存在"
+        description="关闭详情后重新查询异常列表。"
         @retry="selected !== null && showEvent(selected)"
-      /><template v-if="detail.data.value?.event"
-        ><dl class="metadata-list">
+      />
+      <template v-if="detail.data.value?.event">
+        <h3 class="abnormal-detail-reason">{{ detail.data.value.event.reason }}</h3>
+        <dl class="abnormal-detail-summary" aria-label="事件概况">
           <div>
-            <dt>异常原因</dt>
-            <dd>{{ detail.data.value.event.reason }}</dd>
+            <dt>机器</dt>
+            <dd>
+              {{
+                machineNames[detail.data.value.event.machine_id] ||
+                detail.data.value.event.machine_id ||
+                '--'
+              }}
+            </dd>
           </div>
           <div>
             <dt>记录时间</dt>
             <dd>{{ formatDate(detail.data.value.event.created_at) }}</dd>
           </div>
+        </dl>
+        <dl class="abnormal-detail-identifiers" aria-label="事件定位信息">
           <div>
-            <dt>机器</dt>
-            <dd>{{ detail.data.value.event.machine_id }}</dd>
+            <dt>事件 ID</dt>
+            <dd class="mono">{{ detail.data.value.event.abnormal_event_id }}</dd>
           </div>
           <div>
-            <dt>测量周期</dt>
-            <dd class="mono">{{ detail.data.value.event.session_id || '机器级事件' }}</dd>
+            <dt>机器 ID</dt>
+            <dd class="mono">{{ detail.data.value.event.machine_id || '--' }}</dd>
+          </div>
+          <div>
+            <dt>Session ID</dt>
+            <dd class="abnormal-session-value">
+              <span class="mono">{{ detail.data.value.event.session_id || '--' }}</span>
+              <button
+                v-if="detail.data.value.event.session_id"
+                class="button ghost small"
+                @click="copyValue(detail.data.value.event.session_id, 'Session ID')"
+              >
+                <Copy :size="14" />复制 Session ID
+              </button>
+            </dd>
           </div>
         </dl>
-        <div class="section-heading">
-          <h3 class="subheading">原始事件 JSON</h3>
-          <div class="inline-actions">
+        <p v-if="copyMessage" class="notice success" role="status">
+          <Check :size="15" />{{ copyMessage }}
+        </p>
+        <p v-if="copyError" class="inline-error" role="alert">{{ copyError }}</p>
+        <button
+          class="button ghost small abnormal-payload-toggle"
+          :aria-expanded="payloadExpanded"
+          aria-controls="abnormal-event-payload"
+          @click="payloadExpanded = !payloadExpanded"
+        >
+          <ChevronRight
+            :size="16"
+            :class="{ 'abnormal-payload-expanded': payloadExpanded }"
+          />原始数据 JSON
+        </button>
+        <div v-show="payloadExpanded" id="abnormal-event-payload" class="abnormal-payload-content">
+          <pre class="json-view" tabindex="0">{{ raw }}</pre>
+          <div class="abnormal-payload-actions">
             <button
-              v-if="detail.data.value.event.session_id"
-              class="button ghost small"
-              @click="copyValue(detail.data.value.event.session_id, 'Session ID')"
-            >
-              <Copy :size="14" />复制 Session ID</button
-            ><button
               class="button ghost small"
               @click="copyValue(detail.data.value.event.payload_json, '原始 JSON')"
             >
@@ -252,12 +316,141 @@ onActivated(() => {
             </button>
           </div>
         </div>
-        <p v-if="copyMessage" class="notice success" role="status">
-          <Check :size="15" />{{ copyMessage }}
-        </p>
-        <p v-if="copyError" class="inline-error" role="alert">{{ copyError }}</p>
-        <pre class="json-view" tabindex="0">{{ raw }}</pre>
-      </template></AppDialog
-    >
+      </template>
+      <div class="dialog-actions abnormal-detail-actions">
+        <button class="button secondary" @click="closeDetail">关闭</button>
+      </div>
+    </AppDialog>
   </div>
 </template>
+<style scoped>
+.abnormal-events-panel {
+  padding: 12px 16px 0;
+}
+.abnormal-events-table {
+  table-layout: fixed;
+  min-width: 900px;
+}
+.abnormal-machine-column {
+  width: 160px;
+}
+.abnormal-time-column {
+  width: 180px;
+}
+.abnormal-reason-column {
+  width: 240px;
+}
+.abnormal-detail-column {
+  width: 80px;
+}
+.abnormal-events-table th,
+.abnormal-events-table td {
+  padding-left: 12px;
+  padding-right: 12px;
+}
+.abnormal-events-table td {
+  height: 58px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.abnormal-reason-cell {
+  font-weight: 600;
+}
+.abnormal-view-button {
+  padding: 6px 8px;
+}
+.abnormal-events-table .abnormal-status-cell {
+  padding: 0;
+  white-space: normal;
+}
+.abnormal-event-count {
+  min-height: 60px;
+}
+/* 将弹窗宽度限定在异常详情，保留共用弹窗的外观。 */
+:global(.dialog-panel.abnormal-event-dialog) {
+  width: min(720px, calc(100vw - 40px));
+}
+.abnormal-detail-reason {
+  margin: 0 0 18px;
+  font-size: 19px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.abnormal-detail-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+  margin: 0 0 18px;
+  padding: 16px;
+  background: #f8fafc;
+  border-radius: 10px;
+}
+.abnormal-detail-summary dt,
+.abnormal-detail-identifiers dt {
+  color: #667285;
+  font-size: 12px;
+}
+.abnormal-detail-summary dd {
+  margin: 6px 0 0;
+  font-size: 14px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.abnormal-detail-identifiers {
+  display: grid;
+  gap: 12px;
+  margin: 0 0 18px;
+}
+.abnormal-detail-identifiers > div {
+  display: grid;
+  grid-template-columns: 90px minmax(0, 1fr);
+  align-items: center;
+  gap: 14px;
+}
+.abnormal-detail-identifiers dd {
+  margin: 0;
+  color: #5e738b;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.abnormal-session-value {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.abnormal-session-value > span {
+  min-width: 0;
+  flex: 1;
+}
+.abnormal-session-value > button {
+  flex: none;
+}
+.abnormal-payload-toggle {
+  margin-bottom: 8px;
+}
+.abnormal-payload-expanded {
+  transform: rotate(90deg);
+}
+.abnormal-payload-content .json-view {
+  max-height: 240px;
+  margin: 0;
+}
+.abnormal-payload-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+.abnormal-detail-actions {
+  margin-top: 20px;
+}
+@media (max-width: 480px) {
+  .abnormal-detail-summary {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+  .abnormal-session-value {
+    flex-wrap: wrap;
+  }
+}
+</style>

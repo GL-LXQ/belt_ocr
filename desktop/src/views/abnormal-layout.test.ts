@@ -1,0 +1,346 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { defineComponent } from 'vue'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { configureApi } from '../lib/api'
+import { formatDate } from '../lib/format'
+import type { AbnormalEvent, Machine } from '../lib/types'
+import AbnormalView from './AbnormalView.vue'
+
+// 保留详情内容和开关事件，仅替换浮层挂载容器。
+const DialogHarness = defineComponent({
+  props: ['open', 'title'],
+  emits: ['update:open'],
+  template: `<section v-if="open" role="dialog" :aria-label="title">
+    <h2>{{ title }}</h2>
+    <button aria-label="关闭对话框" @click="$emit('update:open', false)">×</button>
+    <slot />
+  </section>`,
+})
+const wrappers: VueWrapper[] = []
+const requests: URL[] = []
+const writeText = vi.fn()
+const machine: Machine = {
+  id: 1,
+  machine_name: '一号皮带机',
+  camera_serial: 'CAM-1',
+  frequency_meter_serial: 'FM-1',
+  enabled: true,
+  remark: '',
+}
+const event: AbnormalEvent = {
+  abnormal_event_id: 31,
+  created_at: 1791021600,
+  machine_id: '1',
+  session_id: 'session/with spaces',
+  reason: '<设备通信超时>',
+  payload_json: '{"raw":  [1,2], "preserve":"空格"}\n',
+  payload_summary: '串口超时',
+}
+let respond: (url: URL) => Response | Promise<Response>
+
+/**
+ * 创建成功响应并保留传入数据。
+ * Args:
+ *   data: 当前请求返回的业务数据。
+ * Returns:
+ *   Response // 内容为 success、data 和 message 的 JSON 响应
+ */
+function success(data: unknown) {
+  return new Response(JSON.stringify({ success: true, data, message: '' }))
+}
+
+/**
+ * 创建异常事件分页响应。
+ * Args:
+ *   events: 当前页异常记录。
+ *   total: 当前筛选的总记录数。
+ * Returns:
+ *   Response // 服务端分页结果
+ *     events // 当前页异常记录
+ *     page // 当前页为 1
+ *     page_size // 每页 20 条
+ *     total // 筛选结果总数
+ *     total_pages // 按每页 20 条计算的页数
+ */
+function eventPage(events: AbnormalEvent[], total = events.length) {
+  return success({
+    events,
+    page: 1,
+    page_size: 20,
+    total,
+    total_pages: Math.max(1, Math.ceil(total / 20)),
+  })
+}
+
+/**
+ * 创建由测试决定完成时机的请求。
+ * Args:
+ *   无外部参数。
+ * Returns:
+ *   object // 延迟响应
+ *     promise // 等待接口返回
+ *     resolve // 提交接口响应
+ */
+function deferredResponse() {
+  let resolve!: (response: Response) => void
+  const promise = new Promise<Response>((complete) => {
+    resolve = complete
+  })
+  return { promise, resolve }
+}
+
+/**
+ * 挂载异常事件页并记录清理对象。
+ * Args:
+ *   无外部参数。
+ * Returns:
+ *   VueWrapper // 可查询和操作页面内容的包装器
+ */
+function mountPage() {
+  const wrapper = mount(AbnormalView, {
+    attachTo: document.body,
+    global: { stubs: { AppDialog: DialogHarness } },
+  })
+  wrappers.push(wrapper)
+  return wrapper
+}
+
+beforeEach(() => {
+  configureApi('http://127.0.0.1:8765')
+  requests.length = 0
+  writeText.mockReset().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  respond = (url) => {
+    if (url.pathname === '/api/v1/machines') return success({ machines: [machine] })
+    if (url.pathname === '/api/v1/abnormal-events/machines')
+      return success({ machine_ids: ['1', 'retired-7'] })
+    if (url.pathname === '/api/v1/abnormal-events/31') return success({ event })
+    if (url.pathname === '/api/v1/abnormal-events') return eventPage([event])
+    throw new Error(`未配置接口：${url.pathname}`)
+  }
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((input: string) => {
+      const url = new URL(input)
+      requests.push(url)
+      return Promise.resolve(respond(url))
+    }),
+  )
+})
+
+afterEach(() => {
+  wrappers.splice(0).forEach((wrapper) => wrapper.unmount())
+  vi.unstubAllGlobals()
+  document.body.innerHTML = ''
+})
+
+describe('异常页布局还原', () => {
+  it('保留五列顺序、机器名称和单一底部计数，未知机器显示原始编号', async () => {
+    const defaultRespond = respond
+    respond = (url) =>
+      url.pathname === '/api/v1/abnormal-events'
+        ? eventPage([event, { ...event, abnormal_event_id: 32, machine_id: 'retired-7' }])
+        : defaultRespond(url)
+    const wrapper = mountPage()
+    await flushPromises()
+
+    expect(wrapper.findAll('th').map((cell) => cell.text())).toEqual([
+      '机器',
+      '记录时间',
+      '异常原因',
+      '摘要',
+      '详情',
+    ])
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows[0]!.findAll('td').map((cell) => cell.text())).toEqual([
+      '一号皮带机',
+      formatDate(event.created_at),
+      event.reason,
+      event.payload_summary,
+      '查看',
+    ])
+    expect(rows[1]!.find('td').text()).toBe('retired-7')
+    expect(wrapper.get('option[value="1"]').text()).toBe('一号皮带机')
+    expect(wrapper.get('option[value="retired-7"]').text()).toBe('retired-7')
+    expect(wrapper.find('.table-heading').exists()).toBe(false)
+    expect(wrapper.find('.page-description').exists()).toBe(false)
+    expect(wrapper.findAll('.pagination')).toHaveLength(1)
+    expect(wrapper.get('.pagination').text()).toContain('共 2 条')
+    expect(wrapper.get('table').text()).not.toContain(event.session_id)
+  })
+
+  it('机器名称接口失败时保留异常列表与原始机器编号', async () => {
+    const defaultRespond = respond
+    respond = (url) =>
+      url.pathname === '/api/v1/machines'
+        ? new Response(JSON.stringify({ success: false, message: '名称不可用' }), { status: 503 })
+        : defaultRespond(url)
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.get('tbody td').text()).toBe('1')
+    expect(wrapper.get('option[value="1"]').text()).toBe('1')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  })
+
+  it('加载、空结果和错误均保留表头，重新读取时移除旧记录和总数', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    const pending = deferredResponse()
+    const defaultRespond = respond
+    respond = (url) =>
+      url.pathname === '/api/v1/abnormal-events' ? pending.promise : defaultRespond(url)
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.findAll('th')).toHaveLength(5)
+    expect(wrapper.find('[aria-label="查看异常事件 31"]').exists()).toBe(false)
+    expect(wrapper.get('.pagination').text()).toBe('— 条事件')
+    expect(wrapper.get('[aria-busy="true"]').text()).toContain('正在读取')
+
+    pending.resolve(eventPage([]))
+    await flushPromises()
+    expect(wrapper.findAll('th')).toHaveLength(5)
+    expect(wrapper.get('[role="status"]').text()).toContain('当前条件下没有异常事件')
+    expect(wrapper.get('.pagination').text()).toContain('共 0 条')
+
+    respond = (url) =>
+      url.pathname === '/api/v1/abnormal-events'
+        ? new Response(JSON.stringify({ success: false, message: '查询失败' }), { status: 503 })
+        : defaultRespond(url)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.findAll('th')).toHaveLength(5)
+    expect(wrapper.get('[role="alert"]').text()).toContain('查询失败')
+    expect(wrapper.get('.pagination').text()).toBe('— 条事件')
+  })
+
+  it('详情按原因、机器时间卡片和编号分层，默认折叠并逐字复制原始 JSON', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.get('[role="dialog"]')
+    expect(dialog.get('.abnormal-detail-reason').text()).toBe(event.reason)
+    expect(dialog.findAll('.abnormal-detail-summary dt').map((label) => label.text())).toEqual([
+      '机器',
+      '记录时间',
+    ])
+    expect(dialog.findAll('.abnormal-detail-summary dd').map((value) => value.text())).toEqual([
+      '一号皮带机',
+      formatDate(event.created_at),
+    ])
+    expect(dialog.findAll('.abnormal-detail-identifiers dt').map((label) => label.text())).toEqual([
+      '事件 ID',
+      '机器 ID',
+      'Session ID',
+    ])
+    expect(
+      dialog
+        .findAll('.abnormal-detail-identifiers dd')
+        .slice(0, 2)
+        .map((value) => value.text()),
+    ).toEqual(['31', '1'])
+    expect(dialog.get('.abnormal-payload-toggle').attributes('aria-expanded')).toBe('false')
+    expect(dialog.get('#abnormal-event-payload').isVisible()).toBe(false)
+
+    await dialog.get('.abnormal-session-value button').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenLastCalledWith(event.session_id)
+    await dialog.get('.abnormal-payload-toggle').trigger('click')
+    expect(dialog.get('#abnormal-event-payload').isVisible()).toBe(true)
+    await dialog.get('.abnormal-payload-actions button').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenLastCalledWith(event.payload_json)
+
+    await dialog.get('.abnormal-detail-actions button').trigger('click')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('#abnormal-event-payload').isVisible()).toBe(false)
+    expect(wrapper.find('.notice.success').exists()).toBe(false)
+  })
+
+  it('机器级事件保留空 Session 提示，损坏 JSON 和复制失败仍可查看', async () => {
+    const defaultRespond = respond
+    const machineEvent = {
+      ...event,
+      machine_id: '',
+      session_id: null,
+      payload_json: '{broken payload',
+    }
+    respond = (url) =>
+      url.pathname === '/api/v1/abnormal-events/31'
+        ? success({ event: machineEvent })
+        : defaultRespond(url)
+    writeText.mockRejectedValue(new Error('剪贴板被拒绝'))
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.abnormal-session-value').text()).toBe('--')
+    expect(wrapper.find('.abnormal-session-value button').exists()).toBe(false)
+    expect(wrapper.findAll('.abnormal-detail-summary dd')[0]!.text()).toBe('--')
+    await wrapper.get('.abnormal-payload-toggle').trigger('click')
+    expect(wrapper.get('pre').text()).toBe(machineEvent.payload_json)
+    await wrapper.get('.abnormal-payload-actions button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('剪贴板被拒绝')
+  })
+
+  it('关闭加载中的详情后，迟到的响应不能覆盖再次打开的详情', async () => {
+    const first = deferredResponse()
+    const second = deferredResponse()
+    const defaultRespond = respond
+    let count = 0
+    respond = (url) =>
+      url.pathname === '/api/v1/abnormal-events/31'
+        ? ++count === 1
+          ? first.promise
+          : second.promise
+        : defaultRespond(url)
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+    await wrapper.get('.abnormal-detail-actions button').trigger('click')
+    await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+    second.resolve(success({ event: { ...event, reason: '新的详情' } }))
+    await flushPromises()
+    first.resolve(success({ event: { ...event, reason: '迟到的旧详情' } }))
+    await flushPromises()
+    expect(wrapper.get('.abnormal-detail-reason').text()).toBe('新的详情')
+    expect(wrapper.get('#abnormal-event-payload').isVisible()).toBe(false)
+  })
+
+  it.each(['成功', '失败'])('关闭并重新打开详情后忽略旧复制的%s反馈', async (outcome) => {
+    let complete!: () => void
+    const pending = new Promise<void>((resolve, reject) => {
+      complete = outcome === '成功' ? resolve : () => reject(new Error('旧复制失败'))
+    })
+    writeText.mockReturnValueOnce(pending)
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('.abnormal-session-value button').trigger('click')
+    await wrapper.get('.abnormal-detail-actions button').trigger('click')
+    await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+    await flushPromises()
+
+    complete()
+    await flushPromises()
+    expect(wrapper.find('.notice.success').exists()).toBe(false)
+    expect(wrapper.find('.inline-error').exists()).toBe(false)
+  })
+
+  it('已不存在的详情显示真实空态并保留关闭操作', async () => {
+    const defaultRespond = respond
+    respond = (url) =>
+      url.pathname === '/api/v1/abnormal-events/31' ? success({ event: null }) : defaultRespond(url)
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="dialog"]').text()).toContain('该异常事件已不存在')
+    expect(wrapper.find('.abnormal-detail-identifiers').exists()).toBe(false)
+    await wrapper.get('.abnormal-detail-actions button').trigger('click')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+  })
+})
