@@ -288,14 +288,13 @@ watch(
       <div class="table-scroll">
         <table class="abnormal-events-table" aria-label="异常事件列表">
           <colgroup>
-            <col span="6" />
+            <col span="5" />
           </colgroup>
           <thead>
             <tr>
               <th scope="col">机器</th>
               <th scope="col">记录时间</th>
               <th scope="col">异常原因</th>
-              <th scope="col">摘要</th>
               <th scope="col">处理状态</th>
               <th scope="col">操作</th>
             </tr>
@@ -307,7 +306,6 @@ watch(
               </td>
               <td :title="formatDate(event.created_at)">{{ formatDate(event.created_at) }}</td>
               <td class="abnormal-reason-cell" :title="event.reason">{{ event.reason }}</td>
-              <td :title="event.payload_summary">{{ event.payload_summary }}</td>
               <td>
                 <DropdownMenuRoot
                   :open="handlingMenuId === event.abnormal_event_id"
@@ -360,7 +358,7 @@ watch(
           </tbody>
           <tbody v-else>
             <tr>
-              <td colspan="6" class="abnormal-status-cell">
+              <td colspan="5" class="abnormal-status-cell">
                 <StatePanel
                   :loading="loading"
                   :error="error"
