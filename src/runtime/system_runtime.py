@@ -989,8 +989,6 @@ class SystemRuntime:
         # 取消事件、频率及 IO 监听，停止继续读取和交付设备事件。
         for task in self.worker_tasks:
             task.cancel()
-        await asyncio.gather(*self.worker_tasks, return_exceptions=True)
-        self.worker_tasks.clear()
 
         # 独立串口资源先断开，不等待周期保存或异常审计。
         if self.modbus_client is not None:
@@ -1018,6 +1016,10 @@ class SystemRuntime:
             if isinstance(result, Exception):
                 self.cleanup_failed = True
                 self.handle_system_failure(result)
+
+        # 独立设备停止后等待 worker 内已开始的审计完成。
+        await asyncio.gather(*self.worker_tasks, return_exceptions=True)
+        self.worker_tasks.clear()
 
         # 全部已开始的系统审计结束后才允许关闭数据库。
         if self.ocr_failure_task is not None:

@@ -283,3 +283,91 @@ async def test_blocked_ocr_audit_allows_device_stop_before_database_close(tmp_pa
     finally:
         release.set()
         await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_blocked_late_frequency_audit_does_not_delay_device_stop(tmp_path):
+    """事件 worker 审计阻塞时先停设备，审计完成后才关闭 SDK 和数据库。
+
+    Args:
+        tmp_path: 临时数据库和证据目录。
+
+    Returns:
+        None  # 设备停止不等待 worker 审计，资源关闭仍等待实际写入
+    """
+    from enums import EventType, OCRState
+    from models import FrequencyMeasurement, RuntimeEvent
+    from test_machine_direct_storage import create_storage_runtime, read_abnormal_events
+
+    # 保留 CLOSE 后尚未完成 OCR 的周期和真实事件 worker。
+    runtime, machine, session = create_storage_runtime(tmp_path)
+    session.ocr_state = OCRState.RUNNING
+    session.ocr_result = None
+    worker = runtime.worker_tasks[0]
+    runtime.modbus_client = SimpleNamespace(disconnect=AsyncMock())
+    runtime.database.close = Mock(wraps=runtime.database.close)
+
+    # 只阻塞迟到频率审计，其他故障审计仍走真实数据库写入。
+    audit_started = threading.Event()
+    audit_release = threading.Event()
+    original_save = runtime.database.save_abnormal_event
+
+    def save_after_release(reason, *arguments, **keyword_arguments):
+        """等待测试放行后保存事件 worker 的迟到频率审计。
+
+        Args:
+            reason: 异常原因。
+            arguments: 异常事件参数。
+            keyword_arguments: 周期身份及审计载荷。
+
+        Returns:
+            None  # 实际审计写入已完成
+        """
+        if reason == "迟到的频率读数":
+            audit_started.set()
+            assert audit_release.wait(5)
+        original_save(reason, *arguments, **keyword_arguments)
+
+    runtime.database.save_abnormal_event = Mock(side_effect=save_after_release)
+    root = OcrProcessError("OCR 硬超时", machine_id="1", session_id=session.session_id, timed_out=True)
+    try:
+        # 按真实队列顺序处理 CLOSE，再交付停止后的频率读数。
+        await runtime.handle_close("1")
+        await runtime.publish_event(RuntimeEvent(
+            EventType.FREQUENCY_MEASURED,
+            "1",
+            session.session_id,
+            FrequencyMeasurement(session.session_id, "meter-1", 99.0),
+        ))
+        async with asyncio.timeout(2):
+            while not audit_started.is_set():
+                await asyncio.sleep(0.005)
+
+        # 保持审计阻塞，核对取消 worker 后独立设备仍能停止。
+        runtime.handle_system_failure(root)
+        async with asyncio.timeout(1):
+            while not machine.camera.stop.await_count or not runtime.modbus_client.disconnect.await_count:
+                await asyncio.sleep(0.005)
+        assert worker.cancelling()
+        assert not worker.done()
+        assert not audit_release.is_set()
+        assert not runtime.shutdown_task.done()
+        machine.camera.stop.assert_awaited_once()
+        runtime.modbus_client.disconnect.assert_awaited_once()
+        runtime.camera_sdk.close.assert_not_called()
+        runtime.database.close.assert_not_called()
+
+        # 放行实际写入后，worker、SDK 和数据库依次完成收尾。
+        audit_release.set()
+        await asyncio.wait_for(runtime.stop(), 2)
+        assert worker.done()
+        assert not runtime.worker_tasks
+        assert runtime.failure is root
+        runtime.camera_sdk.close.assert_called_once()
+        runtime.database.close.assert_called_once()
+        reasons = [event[2] for event in read_abnormal_events(runtime.database)]
+        assert reasons.count("迟到的频率读数") == 1
+        assert reasons.count("OCR 硬超时") == 1
+    finally:
+        audit_release.set()
+        await runtime.stop()
