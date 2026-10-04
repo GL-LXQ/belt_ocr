@@ -18,13 +18,21 @@ export function useRecords(pageSize = 20) {
   const machines = ref<RecordMachine[]>([])
   const page = ref(1)
   const request = useRequest<RecordPage>()
+  let loadedQuery = ''
+  /**
+   * 读取目标页，仅在相同查询刷新时保留已确认结果。
+   * Args: target: 要读取的页码。
+   * Returns: Promise<void> // 更新当前查询结果，过期响应不能覆盖新查询
+   */
   async function load(target = page.value) {
+    const nextQuery = query({ ...applied.value, page: target, page_size: pageSize })
     page.value = target
-    const result = await request.run((signal) =>
-      api<RecordPage>(`/records${query({ ...applied.value, page: target, page_size: pageSize })}`, {
-        signal,
-      }),
+    // 筛选或页码变化时同步移除旧结果，避免旧内容配上新标签。
+    const result = await request.run(
+      (signal) => api<RecordPage>(`/records${nextQuery}`, { signal }),
+      nextQuery !== loadedQuery,
     )
+    if (result) loadedQuery = nextQuery
     if (result && target > result.total_pages) await load(result.total_pages)
   }
   async function search() {

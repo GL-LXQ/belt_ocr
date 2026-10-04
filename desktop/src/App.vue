@@ -39,6 +39,7 @@ const backendStatus = ref<BackendStatus>({ phase: 'starting', message: '正在�
 const native = isTauri()
 let unlisten: UnlistenFn | undefined
 let disposed = false
+let initializing = false
 const navigation = [
   { path: '/', label: '实时监测', icon: Activity },
   { path: '/history', label: '历史记录', icon: History },
@@ -63,6 +64,8 @@ const monitoringLabels = {
 }
 /** 初始化本地服务连接，令牌仅保存在内存。Args: 无。Returns: 无。 */
 async function initializeConnection() {
+  if (initializing || disposed) return
+  initializing = true
   loading.value = true
   startupError.value = ''
   try {
@@ -79,6 +82,7 @@ async function initializeConnection() {
       configureApi(settings.baseUrl, settings.token)
     } else configureApi(import.meta.env.VITE_API_BASE_URL || '', browserToken.value)
     const state = await api<Snapshot>('/state')
+    if (disposed) return
     applySnapshot(state, true)
 
     // 记录前端已连接后端并收到初始运行状态。
@@ -94,6 +98,7 @@ async function initializeConnection() {
   } catch (error) {
     startupError.value = errorText(error)
   } finally {
+    initializing = false
     loading.value = false
   }
 }
@@ -103,6 +108,7 @@ async function initializeConnection() {
  * Returns: Promise<void>；成功后启动实时状态读取。
  */
 async function retryBackend() {
+  if (loading.value) return
   loading.value = true
   try {
     await invoke('retry_backend')
@@ -160,12 +166,14 @@ onBeforeUnmount(() => {
         <div class="version-line"><span>BELT VISION</span><span>v0.2</span></div>
       </div>
     </aside>
-    <button
-      v-if="mobileMenu"
-      class="sidebar-scrim"
-      aria-label="关闭导航"
-      @click="mobileMenu = false"
-    ></button>
+    <Transition name="scrim">
+      <button
+        v-if="mobileMenu"
+        class="sidebar-scrim"
+        aria-label="关闭导航"
+        @click="mobileMenu = false"
+      ></button>
+    </Transition>
     <div class="workspace" :class="{ 'realtime-workspace': realtimeLayout }">
       <main id="main-content" class="main-content">
         <header class="page-heading">
@@ -192,12 +200,19 @@ onBeforeUnmount(() => {
           </div>
         </header>
         <RuntimeAlerts />
-        <div v-if="!ready" class="startup-panel panel">
+        <div
+          v-if="!ready"
+          class="startup-panel panel"
+          :class="{ 'startup-failed': startupError }"
+          :aria-busy="loading"
+        >
           <span class="startup-icon"
             ><LoaderCircle v-if="loading" class="spin" :size="30" /><Link2 v-else :size="30"
           /></span>
           <h2>{{ loading ? '连接检测工作站' : '本地服务尚未连接' }}</h2>
-          <p>{{ startupError || backendStatus.message }}</p>
+          <p :role="startupError ? 'alert' : 'status'">
+            {{ startupError || backendStatus.message }}
+          </p>
           <form
             v-if="!native && !loading"
             class="connection-form"
@@ -222,19 +237,23 @@ onBeforeUnmount(() => {
             <RotateCw :size="16" />重新启动服务
           </button>
         </div>
-        <RouterView v-else v-slot="{ Component }"
-          ><KeepAlive><component :is="Component" /></KeepAlive
-        ></RouterView>
+        <RouterView v-else v-slot="{ Component }">
+          <Transition name="page" :css="route.path !== '/'">
+            <KeepAlive><component :is="Component" /></KeepAlive>
+          </Transition>
+        </RouterView>
       </main>
       <footer class="workspace-footer">
         <span>每一轮测量，都有迹可循。</span><span>本地处理 · 实时同步</span>
       </footer>
     </div>
-    <div v-if="backendStatus.phase === 'stopping'" class="shutdown-banner" role="status">
-      <LoaderCircle class="spin" :size="18" />正在完成测量与设备清理，请保持窗口开启。{{
-        backendStatus.message
-      }}
-    </div>
+    <Transition name="notice">
+      <div v-if="backendStatus.phase === 'stopping'" class="shutdown-banner" role="status">
+        <LoaderCircle class="spin" :size="18" />正在完成测量与设备清理，请保持窗口开启。{{
+          backendStatus.message
+        }}
+      </div>
+    </Transition>
   </div>
 </template>
 
@@ -252,6 +271,46 @@ onBeforeUnmount(() => {
 }
 .page-heading-status {
   flex-wrap: wrap;
+}
+
+/* 页面立即挂载，只轻淡入新内容，不等待旧页面退场。 */
+.page-enter-active {
+  transition: opacity var(--motion-press) var(--motion-ease);
+}
+.page-enter-from {
+  opacity: 0.85;
+}
+.startup-panel:not(.startup-failed) {
+  animation: startup-in var(--motion-state) var(--motion-ease);
+}
+@keyframes startup-in {
+  from {
+    opacity: 0.85;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* 遮罩从当前位置反向过渡，关闭后立即让出点击。 */
+.scrim-enter-active,
+.scrim-leave-active,
+.notice-enter-active,
+.notice-leave-active {
+  transition: opacity var(--motion-state) var(--motion-ease);
+}
+.scrim-leave-active,
+.notice-leave-active {
+  transition-duration: var(--motion-exit);
+  pointer-events: none;
+}
+.scrim-enter-from,
+.scrim-leave-to {
+  opacity: 0;
+}
+.notice-enter-from,
+.notice-leave-to {
+  opacity: 0.85;
 }
 
 /* 实时页将窗口剩余高度交给内部滚动区。 */

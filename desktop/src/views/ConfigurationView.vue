@@ -14,6 +14,7 @@ import {
   Layers,
   Database,
   HardDriveDownload,
+  LoaderCircle,
   type LucideIcon,
 } from 'lucide-vue-next'
 import { api, ApiError, errorText } from '../lib/api'
@@ -115,7 +116,8 @@ const baseline = ref('')
 const machines = ref<Machine[]>([])
 const invalidFields = ref<{ field: string; raw_value: string; message: string }[]>([])
 const loading = ref(false)
-const saving = ref(false)
+const pendingOperation = ref<'save' | 'validate' | null>(null)
+const saving = computed(() => pendingOperation.value !== null)
 const error = ref('')
 const fieldError = ref('')
 const message = ref('')
@@ -220,7 +222,7 @@ function updateChannel(id: string, value: string) {
  */
 async function submit(save: boolean) {
   if (saving.value) return
-  saving.value = true
+  pendingOperation.value = save ? 'save' : 'validate'
   error.value = ''
   fieldError.value = ''
   message.value = ''
@@ -249,7 +251,7 @@ async function submit(save: boolean) {
     fieldError.value = failure instanceof ApiError ? failure.field || '' : ''
     conflict.value = failure instanceof ApiError && failure.status === 409
   } finally {
-    saving.value = false
+    pendingOperation.value = null
   }
 }
 /**
@@ -302,7 +304,7 @@ onActivated(() => {
           ></span
         >
       </div>
-      <form class="configuration-panel" @submit.prevent="submit(true)">
+      <form class="configuration-panel" :aria-busy="saving" @submit.prevent="submit(true)">
         <fieldset :disabled="saving" class="form-fieldset">
           <div class="configuration-sections">
             <section
@@ -445,17 +447,35 @@ onActivated(() => {
                 <RotateCcw :size="15" />重新读取</button
               ><button
                 class="button secondary"
+                :class="{ 'operation-pending': pendingOperation === 'validate' }"
+                :aria-busy="pendingOperation === 'validate'"
                 type="button"
                 :disabled="saving"
                 @click="submit(false)"
               >
-                <ShieldCheck :size="16" />校验配置</button
+                <LoaderCircle
+                  v-if="pendingOperation === 'validate'"
+                  class="operation-spinner"
+                  :size="16"
+                  aria-hidden="true"
+                /><ShieldCheck v-else :size="16" />{{
+                  pendingOperation === 'validate' ? '正在校验' : '校验配置'
+                }}</button
               ><button
                 class="button primary"
+                :class="{ 'operation-pending': pendingOperation === 'save' }"
+                :aria-busy="pendingOperation === 'save'"
                 type="submit"
                 :disabled="saving || locked || conflict || !dirty"
               >
-                <Save :size="16" />{{ saving ? '正在处理' : '保存配置' }}
+                <LoaderCircle
+                  v-if="pendingOperation === 'save'"
+                  class="operation-spinner"
+                  :size="16"
+                  aria-hidden="true"
+                /><Save v-else :size="16" />{{
+                  pendingOperation === 'save' ? '正在保存' : '保存配置'
+                }}
               </button>
             </div>
           </div>
@@ -617,17 +637,31 @@ onActivated(() => {
   border-radius: 11px;
   color: #4d5c6d;
   font-size: 12px;
-  transition: background-color 0.16s;
+  transition: background-color var(--motion-state) var(--motion-ease);
 }
 .readonly-section summary:hover {
   background: #f8fafc;
 }
 .readonly-section summary > svg {
   flex: none;
-  transition: transform 0.16s;
+  transition: transform var(--motion-state) var(--motion-ease);
 }
 .readonly-section[open] summary > svg {
   transform: rotate(180deg);
+}
+/* 支持原生折叠插值的浏览器平滑展开，其他浏览器保持原生即时开合。 */
+@supports (interpolate-size: allow-keywords) {
+  .readonly-section::details-content {
+    interpolate-size: allow-keywords;
+    block-size: 0;
+    overflow: clip;
+    transition:
+      block-size var(--motion-state) var(--motion-ease),
+      content-visibility var(--motion-state) allow-discrete;
+  }
+  .readonly-section[open]::details-content {
+    block-size: auto;
+  }
 }
 .readonly-list {
   grid-template-columns: minmax(0, 1fr);
@@ -727,7 +761,8 @@ onActivated(() => {
 }
 @media (prefers-reduced-motion: reduce) {
   .readonly-section summary,
-  .readonly-section summary > svg {
+  .readonly-section summary > svg,
+  .readonly-section::details-content {
     transition: none;
   }
 }

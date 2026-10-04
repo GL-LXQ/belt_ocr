@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
-import { Plus, Pencil, Trash2, Check, ChevronDown } from 'lucide-vue-next'
+import { Plus, Pencil, Trash2, Check, ChevronDown, LoaderCircle } from 'lucide-vue-next'
 import {
   DropdownMenuRoot,
   DropdownMenuTrigger,
@@ -11,6 +11,7 @@ import {
 import { api, ApiError, errorText } from '../lib/api'
 import type { Machine } from '../lib/types'
 import { formatDate } from '../lib/format'
+import { syncDropdownMotionFocus, finishDropdownMotionFocus } from '../lib/menuMotion'
 import { useRequest } from '../composables/useRequest'
 import { runtime } from '../composables/useRuntime'
 import AppDialog from '../components/AppDialog.vue'
@@ -24,6 +25,7 @@ const formError = ref('')
 const errorField = ref('')
 const notice = ref('')
 const enabledMenuId = ref<number | null>(null)
+const enabledSavingId = ref<number | null>(null)
 const enabledError = ref('')
 const deleting = ref<Machine | null>(null)
 type MachineDraft = Omit<Machine, 'id' | 'created_at' | 'updated_at'>
@@ -68,6 +70,7 @@ async function toggleMachineEnabled(machine: Machine) {
   // 关闭菜单并准备本次保存状态。
   enabledMenuId.value = null
   saving.value = true
+  enabledSavingId.value = machine.id
   enabledError.value = ''
   notice.value = ''
   const enabled = !machine.enabled
@@ -92,6 +95,7 @@ async function toggleMachineEnabled(machine: Machine) {
   } catch (failure) {
     enabledError.value = `${machine.machine_name}的启用状态未保存：${errorText(failure)}`
   } finally {
+    enabledSavingId.value = null
     saving.value = false
   }
 }
@@ -125,6 +129,7 @@ async function saveMachine() {
   if (saving.value) return
   const id = editingId.value
   saving.value = true
+  notice.value = ''
   formError.value = ''
   errorField.value = ''
   try {
@@ -160,6 +165,7 @@ async function deleteMachine() {
   if (!deleting.value || saving.value) return
   const deletedId = deleting.value.id
   saving.value = true
+  notice.value = ''
   formError.value = ''
   try {
     await api(`/machines/${deletedId}`, { method: 'DELETE' })
@@ -239,7 +245,11 @@ onActivated(() => {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="machine in data.machines" :key="machine.id">
+            <tr
+              v-for="machine in data.machines"
+              :key="machine.id"
+              :aria-busy="enabledSavingId === machine.id"
+            >
               <td class="machine-id">{{ machine.id }}</td>
               <td>
                 <strong class="machine-cell-text" :title="machine.machine_name">{{
@@ -264,16 +274,46 @@ onActivated(() => {
                 >
                   <DropdownMenuTrigger
                     class="badge machine-enabled-trigger"
-                    :class="machine.enabled ? 'normal' : 'offline'"
-                    :aria-label="`更改 ${machine.machine_name} 的启用状态`"
+                    @click="syncDropdownMotionFocus"
+                    @keydown="syncDropdownMotionFocus"
+                    :class="[
+                      machine.enabled ? 'normal' : 'offline',
+                      { 'operation-pending': enabledSavingId === machine.id },
+                    ]"
+                    :aria-busy="enabledSavingId === machine.id"
+                    :aria-label="
+                      enabledSavingId === machine.id
+                        ? `正在保存 ${machine.machine_name} 的启用状态`
+                        : `更改 ${machine.machine_name} 的启用状态`
+                    "
                     :disabled="locked || saving"
                   >
                     {{ machine.enabled ? '已启用' : '未启用' }}
-                    <ChevronDown :size="12" aria-hidden="true" />
+                    <LoaderCircle
+                      v-if="enabledSavingId === machine.id"
+                      class="operation-spinner"
+                      :size="12"
+                      aria-hidden="true"
+                    /><ChevronDown
+                      v-else
+                      class="machine-enabled-chevron"
+                      :size="12"
+                      aria-hidden="true"
+                    />
                   </DropdownMenuTrigger>
                   <DropdownMenuPortal>
-                    <DropdownMenuContent as-child align="start" :side-offset="4">
-                      <div class="machine-enabled-menu">
+                    <DropdownMenuContent
+                      as-child
+                      align="start"
+                      :side-offset="4"
+                      @escape-key-down="syncDropdownMotionFocus"
+                      @close-auto-focus="finishDropdownMotionFocus"
+                    >
+                      <div
+                        class="machine-enabled-menu"
+                        :inert="enabledMenuId === machine.id ? undefined : true"
+                        :aria-hidden="enabledMenuId !== machine.id"
+                      >
                         <DropdownMenuItem
                           class="machine-enabled-menu-item"
                           :disabled="locked || saving"
@@ -327,7 +367,12 @@ onActivated(() => {
           if (!saving) editor = $event
         }
       "
-      ><form v-if="draft" class="machine-editor-form" @submit.prevent="saveMachine">
+      ><form
+        v-if="draft"
+        class="machine-editor-form"
+        :aria-busy="saving"
+        @submit.prevent="saveMachine"
+      >
         <fieldset :disabled="saving" class="form-fieldset machine-editor-fields">
           <div class="machine-editor-scroll">
             <div class="machine-form-grid">
@@ -413,7 +458,14 @@ onActivated(() => {
             >
               稍后继续
             </button>
-            <button class="button primary" type="submit" :disabled="saving || locked">
+            <button
+              class="button primary"
+              :class="{ 'operation-pending': saving }"
+              :aria-busy="saving"
+              type="submit"
+              :disabled="saving || locked"
+            >
+              <LoaderCircle v-if="saving" class="operation-spinner" :size="16" aria-hidden="true" />
               {{ saving ? '正在保存' : '保存机器' }}
             </button>
           </div>
@@ -433,7 +485,14 @@ onActivated(() => {
       <div class="dialog-actions">
         <button class="button secondary" :disabled="saving" @click="deleting = null">
           保留机器</button
-        ><button class="button danger" :disabled="saving || locked" @click="deleteMachine">
+        ><button
+          class="button danger"
+          :class="{ 'operation-pending': saving }"
+          :aria-busy="saving"
+          :disabled="saving || locked"
+          @click="deleteMachine"
+        >
+          <LoaderCircle v-if="saving" class="operation-spinner" :size="16" aria-hidden="true" />
           {{ saving ? '正在移除' : '确认移除' }}
         </button>
       </div></AppDialog

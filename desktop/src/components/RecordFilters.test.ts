@@ -29,7 +29,9 @@ describe('记录筛选工具栏', () => {
         .map((button) => button.text()),
     ).toEqual(['更多筛选', '重置', '查询'])
     expect(wrapper.findAll('button[type="submit"]')).toHaveLength(1)
-    expect(wrapper.find('.filter-expanded').exists()).toBe(false)
+    expect(wrapper.get('.filter-disclosure').attributes('data-state')).toBe('closed')
+    expect(wrapper.get('.filter-disclosure').attributes('inert')).toBeDefined()
+    expect(wrapper.get('.filter-disclosure').attributes('aria-hidden')).toBe('true')
 
     // 重置只通知父页面，不重复触发查询事件。
     await wrapper.get('.filter-actions .button:not(.filter-more):not(.primary)').trigger('click')
@@ -47,14 +49,18 @@ describe('记录筛选工具栏', () => {
     await moreButton.trigger('click')
     expect(moreButton.attributes('aria-expanded')).toBe('true')
     expect(moreButton.attributes('aria-controls')).toBe(
-      wrapper.get('.filter-expanded').attributes('id'),
+      wrapper.get('.filter-disclosure').attributes('id'),
     )
     expect(wrapper.get('.filter-expanded').findAll('select')).toHaveLength(2)
+    expect(wrapper.get('.filter-disclosure').attributes('inert')).toBeUndefined()
+    expect(wrapper.get('.filter-disclosure').attributes('aria-hidden')).toBe('false')
     expect(wrapper.get('.filter-expanded').findAll('button')).toHaveLength(0)
 
     // 收起后仍保留同一组操作节点。
     await moreButton.trigger('click')
-    expect(wrapper.find('.filter-expanded').exists()).toBe(false)
+    expect(wrapper.get('.filter-disclosure').attributes('data-state')).toBe('closed')
+    expect(wrapper.get('.filter-disclosure').attributes('inert')).toBeDefined()
+    expect(wrapper.get('.filter-disclosure').attributes('aria-hidden')).toBe('true')
     expect(
       wrapper
         .get('.filter-actions')
@@ -81,11 +87,44 @@ describe('记录筛选工具栏', () => {
     expect(wrapper.emitted('search')).toBeUndefined()
   })
 
+  it('连续反向切换保留同一组条件节点和箭头，不等待动画完成', async () => {
+    const conditionElements = wrapper
+      .get('.filter-expanded')
+      .findAll('select')
+      .map((select) => select.element)
+    const moreButton = wrapper.get('.filter-more')
+    expect(moreButton.find('.disclosure-chevron').exists()).toBe(true)
+
+    // 每次点击都同步更新可访问状态，条件节点从不卸载。
+    for (const expanded of [true, false, true, false, true]) {
+      await moreButton.trigger('click')
+      expect(moreButton.attributes('aria-expanded')).toBe(String(expanded))
+      expect(wrapper.get('.filter-disclosure').attributes('data-state')).toBe(
+        expanded ? 'open' : 'closed',
+      )
+      expect(
+        wrapper
+          .get('.filter-expanded')
+          .findAll('select')
+          .map((select) => select.element),
+      ).toEqual(conditionElements)
+    }
+    expect(wrapper.emitted('search')).toBeUndefined()
+    expect(wrapper.emitted('reset')).toBeUndefined()
+  })
+
   it('表单提交只发起一次查询，读取期间查询按钮禁用', async () => {
     await wrapper.get('form').trigger('submit')
     expect(wrapper.emitted('search')).toEqual([[]])
     await wrapper.setProps({ loading: true })
     expect(wrapper.get('button[type="submit"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('button[type="submit"]').attributes('aria-busy')).toBe('true')
+    expect(wrapper.get('button[type="submit"]').attributes('aria-label')).toBe('正在查询')
+    expect(wrapper.find('button[type="submit"] .spin').exists()).toBe(true)
+    expect(wrapper.get('button[type="submit"]').text()).toBe('查询')
+    await wrapper.setProps({ loading: false })
+    expect(wrapper.get('button[type="submit"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('button[type="submit"] .spin').exists()).toBe(false)
     expect(wrapper.get('.filter-more').attributes('disabled')).toBeUndefined()
   })
 })

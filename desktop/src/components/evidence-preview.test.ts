@@ -258,6 +258,112 @@ describe('历史记录紧凑证据预览', () => {
     ).toEqual(['1', '2', '1', '2', '1'])
   })
 
+  it('跨页读取保留同一画布，快速关闭取消列表且不显示旧文件名', async () => {
+    respond = (url) =>
+      url.search
+        ? success(evidencePage(25, Number(url.searchParams.get('page'))))
+        : new Response(new Blob(['image']))
+    const wrapper = mountViewer({ compact: true })
+    await flushPromises()
+    await wrapper.get('.evidence-thumbnail').trigger('click')
+    await flushPromises()
+    await wrapper.findAll('.evidence-file')[23]!.trigger('click')
+    await flushPromises()
+    const canvas = wrapper.get('.evidence-canvas').element
+    const oldSource = wrapper.get('.evidence-canvas img').attributes('src')
+    const nextPage = deferredResponse()
+    respond = (url) =>
+      url.searchParams.get('page') === '2'
+        ? nextPage.promise
+        : url.search
+          ? success(evidencePage(25))
+          : new Response(new Blob(['image']))
+    await wrapper.get('[aria-label="下一张图片"]').trigger('click')
+    expect(wrapper.get('.evidence-canvas').element).toBe(canvas)
+    expect(wrapper.get('.evidence-canvas').attributes('aria-busy')).toBe('true')
+    expect(wrapper.find('.evidence-filename').exists()).toBe(false)
+    expect(wrapper.find('.evidence-canvas img').exists()).toBe(false)
+    expect(revokeObjectURL).toHaveBeenCalledWith(oldSource)
+    const pending = requests.find(({ url }) => url.searchParams.get('page') === '2')!
+
+    await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
+    expect(pending.options.signal?.aborted).toBe(true)
+    nextPage.resolve(success(evidencePage(25, 2)))
+    await flushPromises()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(
+      wrapper.findAll('.evidence-thumbnail img').map((image) => image.attributes('alt')),
+    ).toEqual(['frame-1.jpg', 'frame-2.jpg', 'frame-3.jpg', 'frame-4.jpg'])
+  })
+
+  it('图片切换不等待淡入完成，选中状态和文件名即时一致', async () => {
+    const wrapper = mountViewer()
+    await flushPromises()
+    const canvas = wrapper.get('.evidence-canvas').element
+    const firstSource = wrapper.get('img').attributes('src')
+    await wrapper.get('[aria-label="下一张图片"]').trigger('click')
+    await wrapper.get('[aria-label="下一张图片"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.evidence-canvas').element).toBe(canvas)
+    expect(wrapper.get('.evidence-filename').text()).toBe('frame-3.jpg')
+    expect(wrapper.get('.evidence-canvas img').attributes('alt')).toBe('frame-3.jpg')
+    expect(wrapper.get('.evidence-canvas img').classes()).not.toContain('is-ready')
+    expect(
+      wrapper.findAll('.evidence-file').map((button) => button.attributes('aria-pressed')),
+    ).toEqual(['false', 'false', 'true', 'false', 'false', 'false'])
+    expect(revokeObjectURL).toHaveBeenCalledWith(firstSource)
+    await wrapper.get('.evidence-canvas img').trigger('load')
+    expect(wrapper.get('.evidence-canvas img').classes()).toContain('is-ready')
+  })
+
+  it('弹窗退出内容仍在时立即释放原图，关闭期间不再读取或显示迟到解码', async () => {
+    const PresenceHarness = defineComponent({
+      props: ['open'],
+      emits: ['update:open'],
+      template: `<section class="dialog-presence" :data-open="open">
+        <button aria-label="关闭对话框" @click="$emit('update:open', false)">关闭</button>
+        <slot />
+      </section>`,
+    })
+    const wrapper = mount(EvidenceViewer, {
+      props: { sessionId: 'session-one', compact: true },
+      global: { stubs: { AppDialog: PresenceHarness } },
+    })
+    wrappers.push(wrapper)
+    await flushPromises()
+    expect(wrapper.find('.evidence-canvas img').exists()).toBe(false)
+    expect(
+      requests.filter(({ url }) => !url.search && !url.pathname.endsWith('/thumbnail')),
+    ).toHaveLength(0)
+    const presence = wrapper.get('.dialog-presence').element
+    await wrapper.get('.evidence-thumbnail').trigger('click')
+    await flushPromises()
+    const image = wrapper.get<HTMLImageElement>('.evidence-canvas img')
+    const source = image.attributes('src')
+    let finishDecode!: () => void
+    image.element.decode = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishDecode = resolve
+        }),
+    )
+    await image.trigger('load')
+    const requestCount = requests.length
+    await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
+    expect(wrapper.get('.dialog-presence').element).toBe(presence)
+    expect(wrapper.get('.dialog-presence').attributes('data-open')).toBe('false')
+    expect(wrapper.find('.evidence-canvas img').exists()).toBe(false)
+    expect(revokeObjectURL).toHaveBeenCalledWith(source)
+    finishDecode()
+    await flushPromises()
+    expect(wrapper.find('.evidence-canvas img').exists()).toBe(false)
+    expect(requests).toHaveLength(requestCount)
+    await wrapper.get('.evidence-thumbnail').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.evidence-canvas img').classes()).not.toContain('is-ready')
+    expect(wrapper.get('.evidence-filename').text()).toBe('frame-1.jpg')
+  })
+
   it('原生文件夹按钮仅按周期标识调用，并显示系统错误', async () => {
     desktop.native = true
     desktop.invoke.mockRejectedValueOnce(new Error('目录打开失败'))

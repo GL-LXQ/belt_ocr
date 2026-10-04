@@ -228,19 +228,20 @@ describe('异常页布局还原', () => {
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
 
-  it('加载、空结果和错误均保留表头，重新读取时移除旧记录和总数', async () => {
+  it('变更筛选、空结果和错误均保留表头，切换条件移除旧记录和总数', async () => {
     const wrapper = mountPage()
     await flushPromises()
     const pending = deferredResponse()
     const defaultRespond = respond
     respond = (url) =>
       url.pathname === '/api/v1/abnormal-events' ? pending.promise : defaultRespond(url)
+    await wrapper.get('select[aria-label="异常机器"]').setValue('1')
     await wrapper.get('form').trigger('submit')
     expect(wrapper.findAll('th')).toHaveLength(5)
     expect(wrapper.get('.abnormal-status-cell').attributes('colspan')).toBe('5')
     expect(wrapper.find('[aria-label="查看异常事件 31"]').exists()).toBe(false)
     expect(wrapper.get('.pagination').text()).toBe('— 条事件')
-    expect(wrapper.get('[aria-busy="true"]').text()).toContain('正在读取')
+    expect(wrapper.get('.state-panel[aria-busy="true"]').text()).toContain('正在读取')
 
     pending.resolve(eventPage([]))
     await flushPromises()
@@ -253,6 +254,7 @@ describe('异常页布局还原', () => {
       url.pathname === '/api/v1/abnormal-events'
         ? new Response(JSON.stringify({ success: false, message: '查询失败' }), { status: 503 })
         : defaultRespond(url)
+    await wrapper.get('select[aria-label="处理状态"]').setValue('pending')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(wrapper.findAll('th')).toHaveLength(5)
@@ -292,13 +294,13 @@ describe('异常页布局还原', () => {
         .map((value) => value.text()),
     ).toEqual(['31', '1'])
     expect(dialog.get('.abnormal-payload-toggle').attributes('aria-expanded')).toBe('false')
-    expect(dialog.get('#abnormal-event-payload').isVisible()).toBe(false)
+    expect(dialog.get('#abnormal-event-payload').attributes('aria-hidden')).toBe('true')
 
     await dialog.get('.abnormal-session-value button').trigger('click')
     await flushPromises()
     expect(writeText).toHaveBeenLastCalledWith(event.session_id)
     await dialog.get('.abnormal-payload-toggle').trigger('click')
-    expect(dialog.get('#abnormal-event-payload').isVisible()).toBe(true)
+    expect(dialog.get('#abnormal-event-payload').attributes('aria-hidden')).toBe('false')
     await dialog.get('.abnormal-payload-actions button').trigger('click')
     await flushPromises()
     expect(writeText).toHaveBeenLastCalledWith(event.payload_json)
@@ -307,7 +309,7 @@ describe('异常页布局还原', () => {
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
     await flushPromises()
-    expect(wrapper.get('#abnormal-event-payload').isVisible()).toBe(false)
+    expect(wrapper.get('#abnormal-event-payload').attributes('aria-hidden')).toBe('true')
     expect(wrapper.find('.notice.success').exists()).toBe(false)
   })
 
@@ -359,7 +361,7 @@ describe('异常页布局还原', () => {
     first.resolve(success({ event: { ...event, reason: '迟到的旧详情' } }))
     await flushPromises()
     expect(wrapper.get('.abnormal-detail-reason').text()).toBe('新的详情')
-    expect(wrapper.get('#abnormal-event-payload').isVisible()).toBe(false)
+    expect(wrapper.get('#abnormal-event-payload').attributes('aria-hidden')).toBe('true')
   })
 
   it.each(['成功', '失败'])('关闭并重新打开详情后忽略旧复制的%s反馈', async (outcome) => {

@@ -156,6 +156,7 @@ function viewAbnormalRecords() {
   </div>
   <AppDialog
     :open="dialogOpen"
+    :immediate="Boolean(systemFailure)"
     :title="systemFailure ? '监测故障' : '检测提醒'"
     :description="alertMessage"
     @update:open="!$event && acknowledgeAlerts()"
@@ -173,5 +174,8 @@ function viewAbnormalRecords() {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
+}
+.runtime-alert.warning {
+  animation: fade-in var(--motion-state) var(--motion-ease);
 }
 </style>

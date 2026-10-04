@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { ChevronDown, ChevronRight, Copy, Check } from 'lucide-vue-next'
+import { ChevronDown, ChevronRight, Copy, Check, LoaderCircle } from 'lucide-vue-next'
 import {
   DropdownMenuRoot,
   DropdownMenuTrigger,
@@ -11,6 +11,7 @@ import {
 } from 'reka-ui'
 import { api, query, errorText } from '../lib/api'
 import { formatDate } from '../lib/format'
+import { syncDropdownMotionFocus, finishDropdownMotionFocus } from '../lib/menuMotion'
 import type { AbnormalEvent, Machine } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import StatePanel from '../components/StatePanel.vue'
@@ -57,13 +58,18 @@ const events = computed(() => data.value?.events ?? [])
 const payloadExpanded = ref(false)
 const copyMessage = ref('')
 const copyError = ref('')
+const copyingLabel = ref('')
 const savingEventId = ref<number | null>(null)
+const refreshingHandling = ref(false)
 const handlingMenuId = ref<number | null>(null)
 const handlingError = ref('')
 const detailHandlingError = ref('')
+const handlingMessage = ref('')
+const detailHandlingMessage = ref('')
 let copySequence = 0
 let listSequence = 0
 let detailSequence = 0
+let loadedQuery = ''
 const raw = computed(() => {
   const value = detail.data.value?.event?.payload_json || ''
   try {
@@ -81,14 +87,15 @@ async function load(target = page.value) {
   listSequence += 1
   handlingMenuId.value = null
   handlingError.value = ''
+  handlingMessage.value = ''
+  const nextQuery = query({ ...applied.value, page: target, page_size: 20 })
   page.value = target
+  // 只为相同条件和页码保留结果，切换查询同步移除旧内容。
   const result = await request.run(
-    (signal) =>
-      api(`/abnormal-events${query({ ...applied.value, page: target, page_size: 20 })}`, {
-        signal,
-      }),
-    true,
+    (signal) => api(`/abnormal-events${nextQuery}`, { signal }),
+    nextQuery !== loadedQuery,
   )
+  if (result) loadedQuery = nextQuery
   if (result && target > result.total_pages) await load(result.total_pages)
 }
 /**
@@ -118,11 +125,13 @@ function reset() {
 async function showEvent(id: number) {
   detailSequence += 1
   detailHandlingError.value = ''
+  detailHandlingMessage.value = ''
   selected.value = id
   payloadExpanded.value = false
   copySequence += 1
   copyMessage.value = ''
   copyError.value = ''
+  copyingLabel.value = ''
   await detail.run((signal) => api(`/abnormal-events/${id}`, { signal }), true)
 }
 /**
@@ -134,8 +143,10 @@ async function showEvent(id: number) {
 function closeDetail() {
   detailSequence += 1
   detailHandlingError.value = ''
+  detailHandlingMessage.value = ''
   selected.value = null
   copySequence += 1
+  copyingLabel.value = ''
   detail.cancel()
 }
 /**
@@ -156,22 +167,30 @@ async function updateHandling(event: AbnormalEvent) {
   savingEventId.value = eventId
   handlingError.value = ''
   detailHandlingError.value = ''
+  handlingMessage.value = ''
+  detailHandlingMessage.value = ''
   try {
     const result = await api<{ event: AbnormalEvent }>(`/abnormal-events/${eventId}/handling`, {
       method: 'PUT',
       body: JSON.stringify({ handling_status: event.handled_at == null ? 'handled' : 'pending' }),
     })
     if (!active) return
+    refreshingHandling.value = true
 
     // 取消同一事件的旧详情读取，再展示服务端确认的事件。
     if (selected.value === eventId) {
       detail.cancel()
       detail.error.value = ''
       detail.data.value = result
+      if (currentDetail === detailSequence) detailHandlingMessage.value = '处理状态已保存。'
     }
 
     // 使用当前已应用条件和页码刷新，保留尚未提交的筛选草稿。
-    await load()
+    const sameList = currentList === listSequence
+    const refresh = load()
+    if (sameList)
+      handlingMessage.value = `异常事件 ${eventId} 已设为${result.event.handled_at == null ? '待处理' : '已处理'}。`
+    await refresh
   } catch (failure) {
     if (!active) return
     const message = `异常事件 ${eventId} 的处理状态未保存：${errorText(failure)}`
@@ -180,6 +199,7 @@ async function updateHandling(event: AbnormalEvent) {
       detailHandlingError.value = message
   } finally {
     savingEventId.value = null
+    refreshingHandling.value = false
   }
 }
 /**
@@ -188,7 +208,9 @@ async function updateHandling(event: AbnormalEvent) {
  * Returns: Promise<void>；更新复制成功或失败提示。
  */
 async function copyValue(value: string, label: string) {
+  if (copyingLabel.value) return
   const currentCopy = ++copySequence
+  copyingLabel.value = label
   copyMessage.value = ''
   copyError.value = ''
   try {
@@ -197,6 +219,8 @@ async function copyValue(value: string, label: string) {
     if (currentCopy === copySequence) copyMessage.value = `${label}已复制。`
   } catch (failure) {
     if (currentCopy === copySequence) copyError.value = `无法复制：${errorText(failure)}`
+  } finally {
+    if (currentCopy === copySequence) copyingLabel.value = ''
   }
 }
 /**
@@ -277,14 +301,36 @@ watch(
         </div>
         <div class="filter-actions">
           <button class="button ghost" type="button" @click="reset">重置</button>
-          <button class="button primary" type="submit" :disabled="loading">查询</button>
+          <button
+            class="button primary"
+            type="submit"
+            :disabled="loading"
+            :aria-busy="loading"
+            :aria-label="loading ? '正在查询' : '查询'"
+          >
+            <LoaderCircle v-if="loading" class="spin" :size="14" aria-hidden="true" />查询
+          </button>
         </div>
       </div>
     </form>
     <p v-if="handlingError" class="inline-error abnormal-handling-error" role="alert">
       {{ handlingError }}
     </p>
-    <div class="panel table-panel abnormal-events-panel">
+    <Transition name="record-feedback">
+      <p v-if="handlingMessage" class="notice success abnormal-handling-feedback" role="status">
+        <Check :size="15" aria-hidden="true" />{{ handlingMessage }}
+      </p>
+    </Transition>
+    <div class="panel table-panel abnormal-events-panel" :aria-busy="loading">
+      <Transition name="record-feedback">
+        <p v-if="events.length && loading" class="record-update-feedback" role="status">
+          <LoaderCircle class="spin" :size="14" aria-hidden="true" />正在更新，显示上次查询结果
+        </p>
+      </Transition>
+      <p v-if="events.length && error" class="inline-error record-update-error" role="alert">
+        更新失败，显示上次查询结果：{{ error }}
+        <button class="button ghost small" @click="load()">重新读取</button>
+      </p>
       <div class="table-scroll">
         <table class="abnormal-events-table" aria-label="异常事件列表">
           <colgroup>
@@ -299,7 +345,7 @@ watch(
               <th scope="col">操作</th>
             </tr>
           </thead>
-          <tbody v-if="events.length && !loading && !error">
+          <tbody v-if="events.length">
             <tr v-for="event in events" :key="event.abnormal_event_id">
               <td :title="machineNames[event.machine_id] || event.machine_id || '--'">
                 {{ machineNames[event.machine_id] || event.machine_id || '--' }}
@@ -314,16 +360,40 @@ watch(
                 >
                   <DropdownMenuTrigger
                     class="badge abnormal-handling-status abnormal-handling-trigger"
+                    @click="syncDropdownMotionFocus"
+                    @keydown="syncDropdownMotionFocus"
                     :class="event.handled_at == null ? 'pending' : 'reviewed'"
                     :aria-label="`更改异常事件 ${event.abnormal_event_id} 的处理状态`"
                     :disabled="savingEventId !== null"
+                    :aria-busy="savingEventId === event.abnormal_event_id"
                   >
                     {{ event.handled_at == null ? '待处理' : '已处理' }}
-                    <ChevronDown :size="12" aria-hidden="true" />
+                    <LoaderCircle
+                      v-if="savingEventId === event.abnormal_event_id"
+                      class="spin"
+                      :size="12"
+                      aria-hidden="true"
+                    />
+                    <ChevronDown
+                      v-else
+                      class="abnormal-handling-chevron"
+                      :size="12"
+                      aria-hidden="true"
+                    />
                   </DropdownMenuTrigger>
                   <DropdownMenuPortal>
-                    <DropdownMenuContent as-child align="start" :side-offset="4">
-                      <div class="abnormal-handling-menu">
+                    <DropdownMenuContent
+                      as-child
+                      align="start"
+                      :side-offset="4"
+                      @escape-key-down="syncDropdownMotionFocus"
+                      @close-auto-focus="finishDropdownMotionFocus"
+                    >
+                      <div
+                        class="abnormal-handling-menu"
+                        :inert="handlingMenuId === event.abnormal_event_id ? undefined : true"
+                        :aria-hidden="handlingMenuId !== event.abnormal_event_id"
+                      >
                         <DropdownMenuItem
                           as-child
                           :disabled="savingEventId !== null"
@@ -373,7 +443,7 @@ watch(
         </table>
       </div>
       <PaginationBar
-        v-if="data && !loading && !error"
+        v-if="data"
         :page="page"
         :pages="data.total_pages"
         :total="data.total"
@@ -447,16 +517,28 @@ watch(
               <button
                 v-if="detail.data.value.event.session_id"
                 class="button ghost small"
+                :disabled="Boolean(copyingLabel)"
+                :aria-busy="copyingLabel === 'Session ID'"
                 @click="copyValue(detail.data.value.event.session_id, 'Session ID')"
               >
-                <Copy :size="14" />复制 Session ID
+                <LoaderCircle
+                  v-if="copyingLabel === 'Session ID'"
+                  class="spin"
+                  :size="14"
+                  aria-hidden="true"
+                />
+                <Copy v-else :size="14" aria-hidden="true" />{{
+                  copyingLabel === 'Session ID' ? '正在复制' : '复制 Session ID'
+                }}
               </button>
             </dd>
           </div>
         </dl>
-        <p v-if="copyMessage" class="notice success" role="status">
-          <Check :size="15" />{{ copyMessage }}
-        </p>
+        <Transition name="record-feedback">
+          <p v-if="copyMessage" class="notice success" role="status">
+            <Check :size="15" />{{ copyMessage }}
+          </p>
+        </Transition>
         <p v-if="copyError" class="inline-error" role="alert">{{ copyError }}</p>
         <button
           class="button ghost small abnormal-payload-toggle"
@@ -466,24 +548,48 @@ watch(
         >
           <ChevronRight
             :size="16"
+            class="abnormal-payload-chevron"
             :class="{ 'abnormal-payload-expanded': payloadExpanded }"
           />原始数据 JSON
         </button>
-        <div v-show="payloadExpanded" id="abnormal-event-payload" class="abnormal-payload-content">
-          <pre class="json-view" tabindex="0">{{ raw }}</pre>
-          <div class="abnormal-payload-actions">
-            <button
-              class="button ghost small"
-              @click="copyValue(detail.data.value.event.payload_json, '原始 JSON')"
-            >
-              <Copy :size="14" />复制原始 JSON
-            </button>
+        <div
+          :data-state="payloadExpanded ? 'open' : 'closed'"
+          id="abnormal-event-payload"
+          class="abnormal-payload-content"
+          :inert="payloadExpanded ? undefined : true"
+          :aria-hidden="!payloadExpanded"
+        >
+          <div class="abnormal-payload-inner">
+            <pre class="json-view" tabindex="0">{{ raw }}</pre>
+            <div class="abnormal-payload-actions">
+              <button
+                class="button ghost small"
+                :disabled="Boolean(copyingLabel)"
+                :aria-busy="copyingLabel === '原始 JSON'"
+                @click="copyValue(detail.data.value.event.payload_json, '原始 JSON')"
+              >
+                <LoaderCircle
+                  v-if="copyingLabel === '原始 JSON'"
+                  class="spin"
+                  :size="14"
+                  aria-hidden="true"
+                />
+                <Copy v-else :size="14" aria-hidden="true" />{{
+                  copyingLabel === '原始 JSON' ? '正在复制' : '复制原始 JSON'
+                }}
+              </button>
+            </div>
           </div>
         </div>
       </template>
       <p v-if="detailHandlingError" class="inline-error abnormal-handling-error" role="alert">
         {{ detailHandlingError }}
       </p>
+      <Transition name="record-feedback">
+        <p v-if="detailHandlingMessage" class="notice success" role="status">
+          <Check :size="15" aria-hidden="true" />{{ detailHandlingMessage }}
+        </p>
+      </Transition>
       <div class="dialog-actions abnormal-detail-actions">
         <button class="button secondary" @click="closeDetail">关闭</button>
         <button
@@ -495,15 +601,63 @@ watch(
               : `将异常事件 ${detail.data.value.event.abnormal_event_id} 设为待处理`
           "
           :disabled="savingEventId !== null"
+          :aria-busy="savingEventId !== null && savingEventId === selected"
           @click="updateHandling(detail.data.value.event)"
         >
-          {{ detail.data.value.event.handled_at == null ? '标记已处理' : '设为待处理' }}
+          <LoaderCircle
+            v-if="savingEventId !== null && savingEventId === selected"
+            class="spin"
+            :size="15"
+            aria-hidden="true"
+          />
+          {{
+            savingEventId !== null && savingEventId === selected
+              ? refreshingHandling
+                ? '正在更新'
+                : '正在保存'
+              : detail.data.value.event.handled_at == null
+                ? '标记已处理'
+                : '设为待处理'
+          }}
         </button>
       </div>
     </AppDialog>
   </div>
 </template>
 <style scoped>
+/* 方向箭头随当前开合状态直接反转，不等待前一段动画。 */
+.abnormal-handling-chevron,
+.abnormal-payload-chevron {
+  transition: transform var(--motion-state) var(--motion-ease);
+}
+.abnormal-handling-trigger[data-state='open'] .abnormal-handling-chevron {
+  transform: rotate(180deg);
+}
+/* 同一节点从当前高度反向折叠，隐藏内容立即退出交互。 */
+.abnormal-payload-content {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--motion-exit) var(--motion-ease),
+    opacity var(--motion-exit) var(--motion-ease);
+}
+.abnormal-payload-content[data-state='open'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition-duration: var(--motion-state);
+}
+.abnormal-payload-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+@media (prefers-reduced-motion: reduce) {
+  .abnormal-handling-chevron,
+  .abnormal-payload-chevron,
+  .abnormal-payload-content {
+    transition: none;
+  }
+}
 .abnormal-events-panel {
   padding: 12px 16px 0;
 }

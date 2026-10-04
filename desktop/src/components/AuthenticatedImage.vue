@@ -9,8 +9,10 @@ const props = withDefaults(
 const source = ref('')
 const error = ref('')
 const loading = ref(false)
+const ready = ref(false)
 let controller: AbortController | null = null
 let generation = 0
+let viewActive = true
 /**
  * 释放当前图片的浏览器对象地址。
  * Args: 无。
@@ -19,6 +21,7 @@ let generation = 0
 function release() {
   if (source.value) URL.revokeObjectURL(source.value)
   source.value = ''
+  ready.value = false
 }
 /** 每次切图取消旧请求，释放上张原图。Args: 无。Returns: 无。 */
 async function loadImage() {
@@ -27,7 +30,7 @@ async function loadImage() {
   release()
   error.value = ''
   loading.value = false
-  if (!props.path || props.active === false) return
+  if (!props.path || props.active === false || !viewActive) return
   controller = new AbortController()
   loading.value = true
   try {
@@ -37,19 +40,53 @@ async function loadImage() {
     if (
       current === generation &&
       !(failure instanceof DOMException && failure.name === 'AbortError')
-    )
+    ) {
       error.value = errorText(failure)
+      loading.value = false
+    }
   } finally {
-    if (current === generation) loading.value = false
+    if (current === generation) controller = null
   }
+}
+/**
+ * 图片实际载入并解码后显示内容，忽略已切走图片的迟到结果。
+ * Args: event: 当前图片的加载事件。
+ * Returns: Promise<void>；成功后 ready 为 true，loading 为 false。
+ */
+async function finishImageLoad(event: Event) {
+  const image = event.target as HTMLImageElement
+  const current = generation
+  if (image.getAttribute('src') !== source.value) return
+  try {
+    if (image.decode) await image.decode()
+    if (current !== generation || image.getAttribute('src') !== source.value) return
+    ready.value = true
+    loading.value = false
+  } catch {
+    if (current === generation) failImageLoad(event)
+  }
+}
+/**
+ * 显示当前图片的解码错误并释放无法使用的对象地址。
+ * Args: event: 当前图片的加载或错误事件。
+ * Returns: 无；error 为错误提示，loading 为 false，source 清空。
+ */
+function failImageLoad(event: Event) {
+  const image = event.target as HTMLImageElement
+  if (image.getAttribute('src') !== source.value) return
+  release()
+  error.value = '图片无法解码，文件可能已损坏。'
+  loading.value = false
 }
 watch(() => [props.path, props.active], loadImage, { immediate: true })
 let activated = false
 onActivated(() => {
+  viewActive = true
   if (activated) void loadImage()
   activated = true
 })
 onDeactivated(() => {
+  viewActive = false
   generation++
   controller?.abort()
   release()
@@ -65,21 +102,58 @@ onBeforeUnmount(() => {
   <div class="authenticated-image" :aria-busy="loading">
     <img
       v-if="source && !error"
+      :key="source"
       :src="source"
       :alt="alt"
+      :class="{ 'is-ready': ready }"
+      :aria-hidden="!ready"
       decoding="async"
-      @error="error = '图片无法解码，文件可能已损坏。'"
+      @load="finishImageLoad"
+      @error="failImageLoad"
     />
-    <div v-else-if="error" class="image-placeholder" role="status">
+    <div v-if="error" class="image-placeholder" role="status">
       <ImageOff :size="25" /><span>{{ error }}</span
       ><button v-if="retryable !== false" class="text-button" @click.stop="loadImage">
         重新读取
       </button>
     </div>
-    <div v-else class="image-placeholder">
+    <div v-else-if="!ready" class="image-placeholder" role="status">
       <LoaderCircle v-if="loading" class="spin" :size="23" /><span>{{
         loading ? '正在读取图片' : '图片尚未加载'
       }}</span>
     </div>
   </div>
 </template>
+
+<style scoped>
+/* 图片占位保持原有尺寸，加载提示不参与内容的尺寸计算。 */
+.authenticated-image {
+  position: relative;
+}
+.authenticated-image > .image-placeholder {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+}
+.authenticated-image > img {
+  opacity: 0;
+}
+/* 仅在浏览器确认图片可显示后执行一次轻淡入。 */
+.authenticated-image > img.is-ready {
+  opacity: 1;
+  animation: image-reveal var(--motion-state, 160ms) var(--motion-ease, ease-out);
+}
+@keyframes image-reveal {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .authenticated-image > img.is-ready {
+    animation: none;
+  }
+}
+</style>

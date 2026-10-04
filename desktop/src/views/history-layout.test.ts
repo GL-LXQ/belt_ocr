@@ -185,7 +185,11 @@ describe('历史页布局还原', () => {
     expect(dialog.get('header').text()).toBe('记录详情待复核')
     expect(dialog.find('[role="tablist"]').exists()).toBe(false)
     const body = dialog.get('.history-detail-scroll')
-    expect(Array.from(body.element.children).map((element) => element.className)).toEqual([
+    expect(
+      Array.from(body.element.children)
+        .filter((element) => element.tagName !== 'TRANSITION-STUB')
+        .map((element) => element.className),
+    ).toEqual([
       'history-summary-card',
       'history-result-cards',
       'history-review-reason',
@@ -324,13 +328,49 @@ describe('历史页布局还原', () => {
     ).toBe(true)
   })
 
-  it('查询加载、空结果与失败均保留六列表头并移除旧总数', async () => {
+  it('复核保存成功而详情刷新失败时移除旧编辑入口，并保留成功事实和重试', async () => {
+    const defaultRespond = respond
+    let saved = false
+    respond = (url, options) => {
+      if (url.pathname.endsWith('/review')) {
+        saved = true
+        record = { ...record, reviewed_at: '2026-10-03T11:00:00Z', reviewed_lines: ['已保存文字'] }
+        return success(null)
+      }
+      if (url.pathname === recordPath && saved)
+        return new Response(JSON.stringify({ success: false, message: '详情同步失败' }), {
+          status: 503,
+        })
+      return defaultRespond(url, options)
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
+    await flushPromises()
+    const dialog = wrapper.get('[role="dialog"]')
+    expect(dialog.get('[role="alert"]').text()).toContain('详情同步失败')
+    expect(dialog.get('.notice.success').text()).toBe('复核结果已保存。')
+    expect(dialog.find('.history-review-editor').exists()).toBe(false)
+    expect(dialog.find('.history-detail-status').exists()).toBe(false)
+    expect(requests.filter((request) => request.url.pathname.endsWith('/review'))).toHaveLength(1)
+
+    respond = defaultRespond
+    await dialog.get('[role="alert"] button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.history-detail-status').text()).toBe('已复核')
+    expect(wrapper.get('.history-final-result').text()).toContain('已保存文字')
+    expect(wrapper.find('.history-review-editor').exists()).toBe(false)
+  })
+
+  it('变更查询、空结果与失败均保留六列表头并移除旧总数', async () => {
     const wrapper = mountPage()
     await flushPromises()
     const pending = deferredResponse()
     const defaultRespond = respond
     respond = (url, options) =>
       url.pathname === '/api/v1/records' ? pending.promise : defaultRespond(url, options)
+    await wrapper.get('input[aria-label="搜索识别文字"]').setValue('新的筛选')
     await wrapper.get('form').trigger('submit')
     expect(wrapper.findAll('th')).toHaveLength(6)
     expect(wrapper.find('.history-view-button').exists()).toBe(false)
@@ -343,6 +383,7 @@ describe('历史页布局还原', () => {
       url.pathname === '/api/v1/records'
         ? new Response(JSON.stringify({ success: false, message: '查询失败' }), { status: 503 })
         : defaultRespond(url, options)
+    await wrapper.get('input[aria-label="搜索识别文字"]').setValue('另一筛选')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(wrapper.findAll('th')).toHaveLength(6)

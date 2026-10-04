@@ -104,3 +104,24 @@ onBeforeUnmount(() => observer?.disconnect())
     </div>
   </button>
 </template>
+
+<style scoped>
+/* 卡片只过渡边框和底色，保持图片及文字位置稳定。 */
+.evidence-card {
+  transition:
+    border-color var(--motion-state, 160ms) var(--motion-ease, ease-out),
+    background-color var(--motion-state, 160ms) var(--motion-ease, ease-out),
+    box-shadow var(--motion-state, 160ms) var(--motion-ease, ease-out),
+    transform var(--motion-press, 100ms) var(--motion-ease, ease-out);
+}
+.evidence-card:active {
+  border-color: #91accf;
+  background-color: #f8fafd;
+  transition-duration: var(--motion-press, 100ms);
+}
+@media (prefers-reduced-motion: reduce) {
+  .evidence-card {
+    transition: none;
+  }
+}
+</style>

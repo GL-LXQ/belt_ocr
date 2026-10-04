@@ -291,7 +291,12 @@ describe('日期范围接入', () => {
           .slice(-2)
           .map((button) => button.text()),
       ).toEqual(['重置', '查询'])
-      expect(wrapper.find('.filter-expanded').exists()).toBe(false)
+      if (component === AbnormalView) expect(wrapper.find('.filter-expanded').exists()).toBe(false)
+      else {
+        expect(wrapper.get('.filter-disclosure').attributes('data-state')).toBe('closed')
+        expect(wrapper.get('.filter-disclosure').attributes('aria-hidden')).toBe('true')
+        expect(wrapper.get('.filter-disclosure').attributes('inert')).toBeDefined()
+      }
 
       // 快捷选择与确定只更新页面条件，不读取服务器。
       await wrapper.get('.date-range-trigger').trigger('click')
@@ -567,6 +572,8 @@ describe('机器页面工作流', () => {
       .get('[role="menuitem"]')
       .trigger('keydown', { key: 'Escape' })
     await flushPromises()
+    // 等待菜单组件当前轮次的焦点回调。
+    await new Promise((resolve) => setTimeout(resolve, 0))
     expect(document.activeElement).toBe(trigger.element)
     expect(requests.some((request) => request.options.method)).toBe(false)
 

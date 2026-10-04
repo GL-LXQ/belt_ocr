@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Search, SlidersHorizontal } from 'lucide-vue-next'
+import { Search, ChevronDown, LoaderCircle } from 'lucide-vue-next'
 import { ref, useId } from 'vue'
 import DateRangeFilter from './DateRangeFilter.vue'
 import type { RecordFilters, RecordMachine } from '../lib/types'
@@ -68,45 +68,63 @@ const expandedId = useId()
           type="button"
           class="button ghost filter-more"
           :aria-expanded="expanded"
-          :aria-controls="expanded ? expandedId : undefined"
+          :aria-controls="expandedId"
           @click="expanded = !expanded"
         >
-          <SlidersHorizontal :size="16" />更多筛选
+          <ChevronDown :size="16" class="disclosure-chevron" />更多筛选
         </button>
         <button type="button" class="button ghost" @click="emit('reset')">重置</button>
-        <button type="submit" class="button primary" :disabled="loading">查询</button>
+        <button
+          type="submit"
+          class="button primary"
+          :disabled="loading"
+          :aria-busy="Boolean(loading)"
+          :aria-label="loading ? '正在查询' : '查询'"
+        >
+          <LoaderCircle v-if="loading" class="spin" :size="14" aria-hidden="true" />查询
+        </button>
       </div>
     </div>
-    <div v-if="expanded" :id="expandedId" class="filter-expanded">
-      <label
-        >文字匹配<select
-          :value="modelValue.text_match_mode"
-          @change="
-            emit('update:modelValue', {
-              ...modelValue,
-              text_match_mode: ($event.target as HTMLSelectElement).value,
-            })
-          "
-        >
-          <option value="contains">包含文字</option>
-          <option value="exact">整行相等</option>
-        </select></label
-      ><label
-        >完整行长度<select
-          :value="modelValue.text_length"
-          @change="
-            emit('update:modelValue', {
-              ...modelValue,
-              text_length: ($event.target as HTMLSelectElement).value,
-            })
-          "
-        >
-          <option value="">不限长度</option>
-          <option v-for="length in [20, 8, 3, 2]" :key="length" :value="length">
-            {{ length }} 位
-          </option>
-        </select></label
-      >
+    <div
+      :id="expandedId"
+      class="filter-disclosure"
+      :data-state="expanded ? 'open' : 'closed'"
+      :aria-hidden="!expanded"
+      :inert="expanded ? undefined : true"
+    >
+      <div class="filter-disclosure-inner">
+        <div class="filter-expanded">
+          <label
+            >文字匹配<select
+              :value="modelValue.text_match_mode"
+              @change="
+                emit('update:modelValue', {
+                  ...modelValue,
+                  text_match_mode: ($event.target as HTMLSelectElement).value,
+                })
+              "
+            >
+              <option value="contains">包含文字</option>
+              <option value="exact">整行相等</option>
+            </select></label
+          ><label
+            >完整行长度<select
+              :value="modelValue.text_length"
+              @change="
+                emit('update:modelValue', {
+                  ...modelValue,
+                  text_length: ($event.target as HTMLSelectElement).value,
+                })
+              "
+            >
+              <option value="">不限长度</option>
+              <option v-for="length in [20, 8, 3, 2]" :key="length" :value="length">
+                {{ length }} 位
+              </option>
+            </select></label
+          >
+        </div>
+      </div>
     </div>
   </form>
 </template>

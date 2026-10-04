@@ -280,6 +280,30 @@ describe('共享页面标题和导航', () => {
     expect(wrapper.find('.sidebar-scrim').exists()).toBe(false)
   })
 
+  it('快速来回导航立即切换页面并保留筛选草稿，不等待退场', async () => {
+    const { wrapper, router } = await mountApp('/history')
+    const historyElement = wrapper.findComponent(HistoryView).element
+    await wrapper.get('input[aria-label="搜索识别文字"]').setValue('未提交的筛选')
+
+    // 连续切页仍使用缓存实例，页面和标题始终对应最后一次导航。
+    for (const path of ['/images', '/history', '/machines', '/history']) {
+      await router.push(path)
+      await flushPromises()
+      expect(wrapper.get('h1').text()).toBe(router.currentRoute.value.meta.title)
+    }
+    expect(wrapper.findComponent(HistoryView).element).toBe(historyElement)
+    expect(wrapper.get<HTMLInputElement>('input[aria-label="搜索识别文字"]').element.value).toBe(
+      '未提交的筛选',
+    )
+    expect(connectRuntime).toHaveBeenCalledTimes(1)
+
+    // 页面没有先退出再挂载的等待模式，也没有固定动画计时器。
+    const source = readFileSync(resolve(process.cwd(), 'src/App.vue'), 'utf8')
+    expect(source).toContain('<Transition name="page" :css="route.path !== \'/\'">')
+    expect(source).not.toContain('mode="out-in"')
+    expect(source).not.toContain('.page-leave-active')
+  })
+
   it('标题行保留监测启停与连接重连状态', async () => {
     const { wrapper } = await mountApp('/machines')
     const status = wrapper.get('.page-heading')
@@ -309,6 +333,53 @@ describe('共享页面标题和导航', () => {
 })
 
 describe('共享外壳连接生命周期', () => {
+  it('连接表单连续提交只发送一次请求，处理中状态不依赖动画', async () => {
+    native.isTauri.mockReturnValue(false)
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ success: false, message: '访问令牌无效', data: {} }), {
+        status: 401,
+      }),
+    )
+    const { wrapper } = await mountApp('/history')
+    let finishConnection!: (response: Response) => void
+    fetchMock.mockImplementationOnce(
+      () => new Promise<Response>((resolve) => (finishConnection = resolve)),
+    )
+    const form = wrapper.get('.connection-form').element
+
+    // 在下一次 DOM 更新前重复提交，仍然只有一个正在进行的连接。
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(wrapper.get('.startup-panel').attributes('aria-busy')).toBe('true')
+    expect(wrapper.find('.startup-panel [role="status"]').exists()).toBe(true)
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/state'))).toHaveLength(2)
+
+    // 实际请求完成后立即进入页面，没有最低等待时间。
+    finishConnection(new Response(JSON.stringify({ success: true, data: snapshot, message: '' })))
+    await flushPromises()
+    expect(wrapper.find('.startup-panel').exists()).toBe(false)
+    expect(wrapper.findComponent(HistoryView).exists()).toBe(true)
+    expect(connectRuntime).toHaveBeenCalledTimes(1)
+  })
+
+  it('卸载后到达的初始快照不会重新连接实时流', async () => {
+    let finishConnection!: (response: Response) => void
+    fetchMock.mockImplementationOnce(
+      () => new Promise<Response>((resolve) => (finishConnection = resolve)),
+    )
+    const { wrapper } = await mountApp('/machines')
+    expect(wrapper.get('.startup-panel').attributes('aria-busy')).toBe('true')
+    wrapper.unmount()
+    mountedApps.splice(mountedApps.indexOf(wrapper), 1)
+
+    // 连接面板关闭后，迟到结果不更新已经释放的运行状态。
+    finishConnection(new Response(JSON.stringify({ success: true, data: snapshot, message: '' })))
+    await flushPromises()
+    expect(runtime.value).toBeNull()
+    expect(connectRuntime).not.toHaveBeenCalled()
+  })
+
   it('实时页连接前后保留同一标题与公共内容容器', async () => {
     backendStatus = { phase: 'failed', message: '本地服务尚未启动', retryAllowed: true }
     const { wrapper } = await mountApp('/')

@@ -13,14 +13,16 @@ defineEmits<{ retry: [] }>()
   <div
     v-if="loading || error || empty"
     class="state-panel"
+    :data-state="error ? 'error' : loading ? 'loading' : 'empty'"
     :role="error ? 'alert' : 'status'"
-    :aria-busy="loading"
+    :aria-busy="Boolean(loading && !error)"
   >
-    <LoaderCircle v-if="loading" class="spin" :size="26" /><AlertCircle
-      v-else-if="error"
+    <AlertCircle v-if="error" :size="26" /><LoaderCircle
+      v-else-if="loading"
+      class="spin"
       :size="26"
     /><Inbox v-else :size="30" />
-    <strong>{{ loading ? '正在读取' : error ? '暂时无法读取' : title || '暂无记录' }}</strong>
+    <strong>{{ error ? '暂时无法读取' : loading ? '正在读取' : title || '暂无记录' }}</strong>
     <p>
       {{
         error ||

@@ -51,18 +51,21 @@ onDeactivated(closeRecord)
       @search="search"
       @reset="reset"
     />
-    <section class="evidence-results" aria-labelledby="evidence-results-title">
+    <section class="evidence-results" aria-labelledby="evidence-results-title" :aria-busy="loading">
       <div class="section-heading evidence-results-heading">
         <h2 id="evidence-results-title">测量证据</h2>
-        <span>{{ data?.total ?? '—' }} 组测量</span>
+        <span
+          ><span v-if="loading && data" class="evidence-refresh" role="status">正在更新</span
+          >{{ data?.total ?? '—' }} 组测量</span
+        >
       </div>
       <StatePanel
-        :loading="loading"
+        :loading="loading && !data"
         :error="error"
-        :empty="Boolean(data && !data.records.length)"
+        :empty="Boolean(data && !data.records.length && !loading)"
         @retry="load()"
       />
-      <div v-if="data?.records.length && !loading && !error" class="evidence-grid">
+      <div v-if="data?.records.length && !error" class="evidence-grid">
         <EvidenceCard
           v-for="record in data.records"
           :key="record.session_id"
@@ -117,6 +120,10 @@ onDeactivated(closeRecord)
 .evidence-results-heading > span {
   flex: none;
   font-size: 11px;
+}
+.evidence-refresh {
+  margin-right: 10px;
+  color: #60728a;
 }
 .evidence-grid {
   gap: 16px;

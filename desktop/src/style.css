@@ -16,6 +16,14 @@
   --muted: #626f7f;
   --line: #e7ebf0;
   --shadow: 0 3px 14px #24374705;
+  /* 统一界面反馈时长，机械传送动画保持独立。 */
+  --motion-press: 100ms;
+  --motion-state: 160ms;
+  --motion-popover: 180ms;
+  --motion-dialog: 200ms;
+  --motion-exit: 120ms;
+  --motion-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --motion-ease-out: cubic-bezier(0.4, 0, 1, 1);
 }
 * {
   box-sizing: border-box;
@@ -35,9 +43,37 @@ button {
   color: inherit;
   touch-action: manipulation;
 }
-button:disabled {
+/* 按压可随松手和取消立即反向，禁用反馈不等待动画。 */
+button:not(.sidebar-scrim),
+.nav-link,
+.calendar-day,
+.machine-enabled-menu-item,
+.abnormal-handling-menu-item {
+  transition:
+    background-color var(--motion-state) var(--motion-ease),
+    border-color var(--motion-state) var(--motion-ease),
+    color var(--motion-state) var(--motion-ease),
+    box-shadow var(--motion-state) var(--motion-ease),
+    opacity var(--motion-state) var(--motion-ease),
+    transform var(--motion-press) var(--motion-ease);
+}
+button:active:not(:disabled, [aria-disabled='true'], [data-disabled], .sidebar-scrim),
+.nav-link:active,
+.calendar-day:active:not([data-disabled], [aria-disabled='true']),
+.machine-enabled-menu-item:active:not([data-disabled]),
+.abnormal-handling-menu-item:active:not([data-disabled]) {
+  transform: scale(0.98);
+}
+button:disabled,
+button[aria-disabled='true'],
+.calendar-day[data-disabled],
+.calendar-day[aria-disabled='true'],
+.machine-enabled-menu-item[data-disabled],
+.abnormal-handling-menu-item[data-disabled] {
   cursor: not-allowed;
   opacity: 0.45;
+  transform: none;
+  transition: none;
 }
 a {
   color: inherit;
@@ -74,9 +110,11 @@ textarea:focus {
   box-shadow: 0 0 0 3px #376dca12;
 }
 input[aria-invalid='true'],
-select[aria-invalid='true'] {
+select[aria-invalid='true'],
+textarea[aria-invalid='true'] {
   border-color: #d66360;
   background: #fff6f5;
+  transition: none;
 }
 input,
 select,
@@ -88,8 +126,9 @@ textarea {
   padding: 9px 12px;
   color: #303d4d;
   transition:
-    border-color 0.16s,
-    box-shadow 0.16s;
+    border-color var(--motion-state) var(--motion-ease),
+    background-color var(--motion-state) var(--motion-ease),
+    box-shadow var(--motion-state) var(--motion-ease);
   max-width: 100%;
   width: 100%;
 }
@@ -104,12 +143,33 @@ input::placeholder,
 textarea::placeholder {
   color: #68727e;
 }
+input:hover:not(:focus, :disabled, [aria-invalid='true'], [type='checkbox']),
+select:hover:not(:focus, :disabled, [aria-invalid='true']),
+textarea:hover:not(:focus, :disabled, [aria-invalid='true']) {
+  border-color: #b9c9df;
+}
+input:disabled,
+select:disabled,
+textarea:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+  transition: none;
+}
 input[type='checkbox'] {
   accent-color: #376dca;
   min-height: 0;
   width: 16px;
   height: 16px;
   flex: none;
+  transition:
+    accent-color var(--motion-press) var(--motion-ease),
+    transform var(--motion-press) var(--motion-ease);
+}
+input[type='checkbox']:active:not(:disabled) {
+  transform: scale(0.98);
+}
+input[type='checkbox']:disabled {
+  transition: none;
 }
 input[type='date'] {
   min-width: 143px;
@@ -164,15 +224,8 @@ code,
   font-size: 12px;
   font-weight: 550;
   white-space: nowrap;
-  transition:
-    background 0.15s,
-    box-shadow 0.15s,
-    transform 0.15s;
   border: 1px solid transparent;
   flex-shrink: 0;
-}
-.button:active:not(:disabled) {
-  transform: translateY(1px);
 }
 .button.primary {
   color: white;
@@ -204,6 +257,13 @@ code,
   background: #ac4944;
   color: white;
 }
+.button.danger:hover:not(:disabled) {
+  background: #973d39;
+}
+.text-button:hover:not(:disabled) {
+  color: #2e60b7;
+  background: #edf2fa;
+}
 .button.small {
   padding: 5px 10px;
   min-height: 32px;
@@ -220,7 +280,6 @@ code,
   background: white;
   flex-shrink: 0;
   color: #647286;
-  transition: background 0.16s;
 }
 .danger-text {
   color: #b05653;
@@ -239,6 +298,24 @@ code,
   border-radius: 100%;
   background: #aab3bf;
   flex: none;
+}
+.status-dot,
+.badge,
+.connection-pill,
+.workspace-chip,
+.stage-list li,
+.stage-icon {
+  transition:
+    background-color var(--motion-state) var(--motion-ease),
+    border-color var(--motion-state) var(--motion-ease),
+    color var(--motion-state) var(--motion-ease),
+    box-shadow var(--motion-state) var(--motion-ease);
+}
+.badge.fault,
+.badge.fault .status-dot,
+.stage-list li.failed,
+.stage-list li.failed .stage-icon {
+  transition: none;
 }
 .status-dot.online {
   background: #44a484;
@@ -367,9 +444,6 @@ code,
   font-size: 12px;
   color: #667283;
   font-weight: 450;
-  transition:
-    background 0.17s,
-    color 0.17s;
 }
 .nav-link svg {
   stroke-width: 1.65;
@@ -566,6 +640,12 @@ code,
   flex: none;
   margin-top: 1px;
 }
+.notice.error,
+.inline-error,
+[role='alert'] {
+  animation: none;
+  transition: none;
+}
 .notice.error {
   background: #fcf0ef;
   color: #ac5854;
@@ -580,6 +660,32 @@ code,
   background: #edf7f2;
   color: #39775e;
   border: 1px solid #dceddf;
+}
+/* 列表更新状态不替换既有记录，错误和加载结束立即更新。 */
+.record-update-feedback,
+.inline-error.record-update-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 8px;
+  font-size: 12px;
+}
+.record-update-feedback {
+  color: var(--muted);
+}
+.record-feedback-enter-active {
+  transition: opacity var(--motion-state) var(--motion-ease);
+}
+.record-feedback-leave-active {
+  transition: opacity var(--motion-exit) var(--motion-ease);
+}
+.record-update-feedback.record-feedback-leave-active {
+  transition: none;
+}
+.record-feedback-enter-from,
+.record-feedback-leave-to {
+  opacity: 0;
 }
 .inline-error {
   color: #b2544f;
@@ -599,6 +705,10 @@ code,
   gap: 12px;
   color: #677281;
 }
+.state-panel[data-state='loading'],
+.state-panel[data-state='empty'] {
+  animation: fade-in var(--motion-state) var(--motion-ease);
+}
 .state-panel strong {
   font-size: 14px;
   font-weight: 550;
@@ -610,7 +720,8 @@ code,
   max-width: 540px;
   color: #677282;
 }
-.spin {
+.spin,
+.operation-spinner {
   animation: spin 1.2s linear infinite;
 }
 @keyframes spin {
@@ -715,9 +826,6 @@ code,
   overflow: hidden;
   box-shadow: var(--shadow);
   padding: 19px 0 0;
-  transition:
-    border-color 0.18s,
-    box-shadow 0.18s;
 }
 .machine-card:hover {
   border-color: #b9c9df;
@@ -958,6 +1066,11 @@ code,
   color: #657284;
   background: #fbfcfe;
 }
+.search-field {
+  transition:
+    border-color var(--motion-state) var(--motion-ease),
+    box-shadow var(--motion-state) var(--motion-ease);
+}
 .search-field input {
   min-width: 0;
   border: 0;
@@ -1002,8 +1115,39 @@ code,
   min-height: 40px;
   padding: 0 8px;
 }
+.filter-actions .button[aria-busy='true'] {
+  gap: 6px;
+}
+.filter-actions .button > svg {
+  flex-shrink: 0;
+}
 .filter-actions .filter-more {
   width: 96px;
+}
+/* 用同一组节点折叠筛选条件，快速切换从当前高度反向。 */
+.filter-disclosure {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--motion-exit) var(--motion-ease),
+    opacity var(--motion-exit) var(--motion-ease);
+}
+.filter-disclosure[data-state='open'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition-duration: var(--motion-state);
+}
+.filter-disclosure-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+.disclosure-chevron {
+  flex-shrink: 0;
+  transition: transform var(--motion-state) var(--motion-ease);
+}
+[aria-expanded='true'] > .disclosure-chevron {
+  transform: rotate(180deg);
 }
 .filter-expanded {
   border-top: 1px solid #edf1f5;
@@ -1111,7 +1255,7 @@ tr:last-child td {
   border-bottom: 0;
 }
 tbody tr {
-  transition: background 0.15s;
+  transition: background-color var(--motion-state) var(--motion-ease);
 }
 tbody tr:hover {
   background: #fbfcfe;
@@ -1207,7 +1351,6 @@ tbody tr:hover {
   z-index: 50;
   background: #1b2c4563;
   backdrop-filter: blur(4px);
-  animation: fade-in 0.15s;
 }
 .dialog-panel {
   position: fixed;
@@ -1223,7 +1366,50 @@ tbody tr:hover {
   box-shadow: 0 24px 90px #1b2c4533;
   padding: 27px;
   overflow: auto;
-  animation: dialog-in 0.2s;
+}
+/* 退出中的浮层只保留绘制，不接收新的交互。 */
+.dialog-panel[data-state='closed'],
+.dialog-overlay[data-state='closed'],
+.date-range-popover[data-state='closed'],
+.machine-enabled-menu[data-state='closed'],
+.abnormal-handling-menu[data-state='closed'] {
+  pointer-events: none !important;
+}
+/* 下拉菜单从触发位置进入，由 Reka 管理关闭后的卸载。 */
+.machine-enabled-menu,
+.abnormal-handling-menu {
+  transform-origin: var(--reka-dropdown-menu-content-transform-origin);
+}
+.machine-enabled-menu[data-state='open'],
+.abnormal-handling-menu[data-state='open'] {
+  animation: surface-in var(--motion-popover) var(--motion-ease);
+}
+.machine-enabled-menu[data-state='closed'],
+.abnormal-handling-menu[data-state='closed'] {
+  animation: surface-out var(--motion-exit) var(--motion-ease-out);
+}
+.machine-enabled-trigger > .machine-enabled-chevron {
+  transition: transform var(--motion-state) var(--motion-ease);
+}
+.machine-enabled-trigger[data-state='open'] > .machine-enabled-chevron {
+  transform: rotate(180deg);
+}
+/* Reka 按关闭动画保留节点，重新打开可取消退出。 */
+.dialog-overlay[data-state='open'] {
+  animation: fade-in var(--motion-dialog) var(--motion-ease);
+}
+.dialog-overlay[data-state='closed'] {
+  animation: fade-out var(--motion-exit) var(--motion-ease-out);
+}
+.dialog-panel[data-state='open'] {
+  animation: dialog-in var(--motion-dialog) var(--motion-ease);
+}
+.dialog-panel[data-state='closed'] {
+  animation: dialog-out var(--motion-exit) var(--motion-ease-out);
+}
+.dialog-overlay[data-motion='immediate'],
+.dialog-panel[data-motion='immediate'] {
+  animation: none;
 }
 .dialog-panel.dialog-wide {
   width: min(900px, calc(100vw - 40px));
@@ -1552,6 +1738,12 @@ tbody tr:hover {
   font-size: 12px;
   color: #617289;
 }
+.readonly-section summary {
+  transition: color var(--motion-state) var(--motion-ease);
+}
+.readonly-section summary:hover {
+  color: var(--accent);
+}
 .readonly-section summary > span {
   display: flex;
   align-items: center;
@@ -1609,6 +1801,7 @@ tbody tr:hover {
   font-size: 10px;
 }
 .save-message {
+  animation: fade-in var(--motion-state) var(--motion-ease);
   display: flex;
   align-items: center;
   gap: 7px;
@@ -1627,9 +1820,6 @@ tbody tr:hover {
   overflow: hidden;
   text-align: left;
   background: #fff;
-  transition:
-    border-color 0.18s,
-    box-shadow 0.18s;
   min-width: 0;
 }
 .evidence-card:hover {
@@ -1876,14 +2066,41 @@ tbody tr:hover {
     opacity: 1;
   }
 }
-@keyframes dialog-in {
+@keyframes fade-out {
+  to {
+    opacity: 0;
+  }
+}
+@keyframes surface-in {
   from {
     opacity: 0;
-    transform: translate(-50%, -48%);
+    transform: scale(0.985);
   }
   to {
     opacity: 1;
-    transform: translate(-50%, -50%);
+    transform: scale(1);
+  }
+}
+@keyframes surface-out {
+  to {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+}
+@keyframes dialog-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, calc(-50% + 6px)) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+@keyframes dialog-out {
+  to {
+    opacity: 0;
+    transform: translate(-50%, calc(-50% + 4px)) scale(0.99);
   }
 }
 @media (min-width: 1600px) {
@@ -2013,7 +2230,7 @@ tbody tr:hover {
 @media (max-width: 680px) {
   .sidebar {
     transform: translateX(-100%);
-    transition: transform 0.2s;
+    transition: transform var(--motion-dialog) var(--motion-ease);
     width: 220px;
     z-index: 40;
     padding: 28px 18px;
@@ -2279,8 +2496,18 @@ tbody tr:hover {
     transition: none !important;
     scroll-behavior: auto !important;
   }
-  .spin {
-    opacity: 0.6;
+  button:active:not(.sidebar-scrim),
+  .nav-link:active,
+  .calendar-day:active,
+  .machine-enabled-menu-item:active,
+  .abnormal-handling-menu-item:active,
+  input[type='checkbox']:active {
+    transform: none !important;
+  }
+  /* 保留静态加载图标和状态文字。 */
+  .spin,
+  .operation-spinner {
+    opacity: 1;
   }
 }
 

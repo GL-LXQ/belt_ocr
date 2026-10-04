@@ -201,7 +201,6 @@ onBeforeUnmount(() => {
   </section>
   <component
     :is="compact ? AppDialog : 'section'"
-    v-if="!compact || expanded"
     v-bind="
       compact
         ? { open: expanded, title: '证据图片', wide: true }
@@ -226,32 +225,36 @@ onBeforeUnmount(() => {
     <p v-if="!native" class="muted">在桌面应用中可直接打开本地证据目录。</p>
     <p v-if="folderError" class="inline-error" role="alert">{{ folderError }}</p>
     <StatePanel
-      :loading="loading"
+      v-if="!loading && !currentImage"
       :error="error"
       :empty="Boolean(data && !data.images.length)"
       :title="data ? stateMessages[data.state] || '当前没有证据图片' : ''"
       description="测量记录仍然保留，可刷新列表或检查证据目录。"
       @retry="load(1)"
     />
-    <template v-if="currentImage && !loading"
-      ><div
-        class="evidence-canvas"
-        tabindex="0"
-        aria-label="证据图片；使用左右方向键切换"
-        @keydown.left.prevent="move(-1)"
-        @keydown.right.prevent="move(1)"
+    <div
+      v-if="loading || currentImage"
+      class="evidence-canvas"
+      tabindex="0"
+      aria-label="证据图片；使用左右方向键切换"
+      :aria-busy="loading"
+      @keydown.left.prevent="move(-1)"
+      @keydown.right.prevent="move(1)"
+    >
+      <StatePanel :loading="loading" />
+      <div
+        v-if="currentImage && !loading && !error"
+        class="evidence-zoom"
+        :style="{ width: `${zoom * 100}%`, minHeight: `${zoom * 300}px` }"
       >
-        <div
-          class="evidence-zoom"
-          :style="{ width: `${zoom * 100}%`, minHeight: `${zoom * 300}px` }"
-        >
-          <AuthenticatedImage
-            :path="currentImage.url"
-            :alt="currentImage.filename"
-            :active="active && viewActive"
-          />
-        </div>
+        <AuthenticatedImage
+          :path="currentImage.url"
+          :alt="currentImage.filename"
+          :active="active && viewActive && (!compact || expanded)"
+        />
       </div>
+    </div>
+    <template v-if="currentImage && !loading && !error">
       <div class="evidence-controls">
         <div class="inline-actions">
           <button
@@ -297,6 +300,7 @@ onBeforeUnmount(() => {
           :key="image.image_id"
           class="evidence-file"
           :class="{ active: selected === index }"
+          :aria-pressed="selected === index"
           @click="
             ($event) => {
               selected = index
@@ -335,6 +339,10 @@ onBeforeUnmount(() => {
   border: 1px solid #e6ecf3;
   border-radius: 8px;
   background: #f8fafd;
+  transition:
+    border-color var(--motion-state, 160ms) var(--motion-ease, ease-out),
+    background-color var(--motion-state, 160ms) var(--motion-ease, ease-out),
+    transform var(--motion-press, 100ms) var(--motion-ease, ease-out);
 }
 .evidence-thumbnail:hover {
   border-color: #a8bfdc;
@@ -359,5 +367,33 @@ onBeforeUnmount(() => {
 }
 .evidence-preview-content > .text-button {
   margin-top: 8px;
+}
+/* 分页请求与图片切换共用固定画布，加载期间不改变画布高度。 */
+.evidence-canvas > :deep(.state-panel) {
+  min-height: 100%;
+  margin: 0;
+}
+.evidence-file {
+  transition:
+    border-color var(--motion-state, 160ms) var(--motion-ease, ease-out),
+    background-color var(--motion-state, 160ms) var(--motion-ease, ease-out),
+    color var(--motion-state, 160ms) var(--motion-ease, ease-out),
+    transform var(--motion-press, 100ms) var(--motion-ease, ease-out);
+}
+.evidence-file:hover {
+  border-color: #bbcbe0;
+  background-color: #f0f5fc;
+}
+.evidence-thumbnail:active,
+.evidence-file:active {
+  border-color: #91accf;
+  background-color: #eaf1fa;
+  transition-duration: var(--motion-press, 100ms);
+}
+@media (prefers-reduced-motion: reduce) {
+  .evidence-thumbnail,
+  .evidence-file {
+    transition: none;
+  }
 }
 </style>

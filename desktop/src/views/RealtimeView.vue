@@ -10,6 +10,7 @@ import {
   Circle,
   ScanText,
   AlertTriangle,
+  LoaderCircle,
   X,
 } from 'lucide-vue-next'
 import BeltAnimation from '../components/BeltAnimation.vue'
@@ -32,6 +33,7 @@ import {
 const selectedId = ref('')
 const router = useRouter()
 const stopDialog = ref(false)
+const monitoringAction = ref<'start' | 'stop' | null>(null)
 const summaryRequest = useRequest<{ recognition_count: number; pending_review_count: number }>()
 const summary = summaryRequest.data
 const snapshotRequest = useRequest<Snapshot>()
@@ -65,10 +67,32 @@ const transition = computed(
     runtime.value?.status === 'starting' ||
     runtime.value?.status === 'stopping',
 )
+const starting = computed(
+  () => monitoringAction.value === 'start' || runtime.value?.status === 'starting',
+)
+const stopping = computed(
+  () => monitoringAction.value === 'stop' || runtime.value?.status === 'stopping',
+)
 const progressLabels: Record<string, string> = {
   running: '进行中',
   success: '已完成',
   failed: '失败',
+}
+/**
+ * 立即发送监测指令，并在请求结束前保留对应的操作提示。
+ * Args:
+ *   action: start 启动监测，stop 停止监测。
+ * Returns:
+ *   Promise<void> // 请求已结束，实际监测状态仍由运行快照决定
+ */
+async function requestMonitoring(action: 'start' | 'stop') {
+  if (transition.value || connection.value !== 'connected') return
+  monitoringAction.value = action
+  try {
+    await controlMonitoring(action)
+  } finally {
+    monitoringAction.value = null
+  }
 }
 /**
  * 查找机器当前或最近的测量结果。
@@ -228,6 +252,10 @@ onMounted(refreshSummary)
         <div class="inline-actions">
           <button
             class="button secondary small"
+            :aria-busy="snapshotRequest.loading.value || summaryRequest.loading.value"
+            :class="{
+              'operation-pending': snapshotRequest.loading.value || summaryRequest.loading.value,
+            }"
             :disabled="
               snapshotRequest.loading.value ||
               summaryRequest.loading.value ||
@@ -235,21 +263,32 @@ onMounted(refreshSummary)
             "
             @click="refreshOverview"
           >
-            <RotateCw :size="15" />刷新
+            <LoaderCircle
+              v-if="snapshotRequest.loading.value || summaryRequest.loading.value"
+              class="operation-spinner"
+              :size="15"
+              aria-hidden="true"
+            /><RotateCw v-else :size="15" />刷新
           </button>
           <button
             class="button secondary small"
+            :class="{ 'operation-pending': stopping }"
+            :aria-busy="stopping"
             :disabled="!runtime?.running || transition || connection !== 'connected'"
             @click="stopDialog = true"
           >
-            <Pause :size="15" />{{ runtime?.running && transition ? '正在停止' : '停止监测' }}
+            <LoaderCircle v-if="stopping" class="operation-spinner" :size="15" aria-hidden="true" />
+            <Pause v-else :size="15" />{{ stopping ? '正在停止' : '停止监测' }}
           </button>
           <button
             class="button primary small"
+            :class="{ 'operation-pending': starting }"
+            :aria-busy="starting"
             :disabled="runtime?.running || transition || connection !== 'connected'"
-            @click="controlMonitoring('start')"
+            @click="requestMonitoring('start')"
           >
-            <Play :size="15" />{{ !runtime?.running && transition ? '正在启动' : '启动监测' }}
+            <LoaderCircle v-if="starting" class="operation-spinner" :size="15" aria-hidden="true" />
+            <Play v-else :size="15" />{{ starting ? '正在启动' : '启动监测' }}
           </button>
         </div>
       </div>
@@ -277,7 +316,10 @@ onMounted(refreshSummary)
             <button
               type="button"
               class="machine-card"
-              :class="{ selected: selected?.id === machine.id }"
+              :class="{
+                selected: selected?.id === machine.id,
+                'has-failure': Boolean(machine.failure_reason),
+              }"
               @click="selectedId = machine.id"
               :aria-pressed="selected?.id === machine.id"
             >
@@ -384,6 +426,7 @@ onMounted(refreshSummary)
                 v-for="(label, stage) in stageLabels"
                 :key="stage"
                 :class="activeSession?.stages[stage] || 'waiting'"
+                :aria-busy="activeSession?.stages[stage] === 'running'"
                 :aria-label="`${label}：${progressLabels[activeSession?.stages[stage] || ''] || '等待中'}`"
               >
                 <span class="stage-icon"
@@ -434,7 +477,7 @@ onMounted(refreshSummary)
           @click="
             () => {
               stopDialog = false
-              controlMonitoring('stop')
+              requestMonitoring('stop')
             }
           "
         >
@@ -588,6 +631,13 @@ onMounted(refreshSummary)
   display: grid;
   grid-template-rows: subgrid;
   gap: 9px;
+}
+.machine-card.has-failure {
+  border-color: #cb9692;
+  background-color: #fffafa;
+}
+.machine-card.has-failure.selected {
+  box-shadow: 0 0 0 2px #f1d9d570;
 }
 .machine-card-content {
   display: flex;
@@ -760,6 +810,7 @@ onMounted(refreshSummary)
   padding: 2px 0;
   text-align: center;
   font-size: 10px;
+  transition: color var(--motion-state) var(--motion-ease);
 }
 .stage-list li:not(:last-child)::after {
   display: block;
@@ -767,11 +818,29 @@ onMounted(refreshSummary)
   top: 12px;
   width: calc(100% - 26px);
   height: 1px;
+  transition: background-color var(--motion-state) var(--motion-ease);
+}
+.stage-list li.success::after {
+  background-color: #769acb;
+}
+.stage-list li.running::after {
+  background-color: #b9cee9;
+}
+.stage-list li.failed::after {
+  background-color: #c9817c;
 }
 .stage-icon {
   width: 22px;
   height: 22px;
   flex: none;
+  transition:
+    background-color var(--motion-state) var(--motion-ease),
+    border-color var(--motion-state) var(--motion-ease),
+    color var(--motion-state) var(--motion-ease),
+    box-shadow var(--motion-state) var(--motion-ease);
+}
+.stage-list li.running .stage-icon {
+  box-shadow: 0 0 0 3px #eff5fe;
 }
 .detail-stats {
   display: flex;
@@ -845,6 +914,13 @@ onMounted(refreshSummary)
   }
   .machine-section-heading .inline-actions {
     width: 100%;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .stage-list li,
+  .stage-list li::after,
+  .stage-icon {
+    transition: none;
   }
 }
 </style>

@@ -384,6 +384,40 @@ describe('异常事件人工处理', () => {
     expect(dialog.get('.abnormal-handling-note').text()).toContain('复核')
   })
 
+  it('写入确认后立即显示成功，列表刷新未完成时保持真实更新提示', async () => {
+    const { wrapper } = await mountPage()
+    await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+    await flushPromises()
+    const write = createDeferredResponse()
+    const refresh = createDeferredResponse()
+    const defaultRespond = respond
+    respond = (url, options) => {
+      if (options.method === 'PUT') return write.promise
+      if (url.pathname === '/api/v1/abnormal-events') return refresh.promise
+      return defaultRespond(url, options)
+    }
+    const action = wrapper.get('[role="dialog"] [aria-label="标记异常事件 31 为已处理"]')
+    await action.trigger('click')
+    expect(action.text()).toBe('正在保存')
+    expect(action.attributes('aria-busy')).toBe('true')
+    expect(wrapper.find('.abnormal-handling-feedback').exists()).toBe(false)
+    expect(wrapper.get('tbody .abnormal-handling-trigger').find('.spin').exists()).toBe(true)
+
+    write.resolve(createResponse({ event: handledEvent }))
+    await flushPromises()
+    expect(wrapper.get('.abnormal-handling-feedback').text()).toContain('已设为已处理')
+    expect(wrapper.get('[role="dialog"] .abnormal-handling-status').text()).toBe('已处理')
+    expect(wrapper.get('[role="dialog"] .button.primary').text()).toBe('正在更新')
+    expect(wrapper.get('.record-update-feedback').text()).toContain('显示上次查询结果')
+    expect(wrapper.get('tbody .abnormal-handling-status').text()).toBe('待处理')
+
+    refresh.resolve(createEventPage([handledEvent]))
+    await flushPromises()
+    expect(wrapper.get('tbody .abnormal-handling-status').text()).toBe('已处理')
+    expect(wrapper.get('[role="dialog"] .button.primary').attributes('aria-busy')).toBe('false')
+    expect(wrapper.find('.record-update-feedback').exists()).toBe(false)
+  })
+
   it('详情设为待处理后恢复待处理状态与空处理时间', async () => {
     serverEvents = [handledEvent]
     const { wrapper } = await mountPage()
@@ -477,7 +511,7 @@ describe('异常事件人工处理', () => {
     await selectHandling(wrapper)
     await flushPromises()
     expect(listRequests().at(-1)!.url.searchParams.get('handling_status')).toBe('handled')
-    expect(wrapper.get('[role="status"]').text()).toContain('当前条件下没有异常事件')
+    expect(wrapper.get('.state-panel[role="status"]').text()).toContain('当前条件下没有异常事件')
     expect(wrapper.get('.pagination').text()).toContain('共 0 条')
   })
 

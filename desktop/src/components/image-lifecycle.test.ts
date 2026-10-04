@@ -102,4 +102,163 @@ describe('鉴权图片生命周期', () => {
     expect(wrapper.text()).toContain('404')
     expect(wrapper.find('button').exists()).toBe(false)
   })
+
+  it('网络完成仍保持占位，实际加载和解码成功后才淡入', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(new Blob(['image']))))
+    const wrapper = mount(AuthenticatedImage, { props: { path: '/api/v1/image', alt: 'image' } })
+    wrappers.push(wrapper)
+    await flushPromises()
+    const image = wrapper.get('img')
+    expect(wrapper.attributes('aria-busy')).toBe('true')
+    expect(image.classes()).not.toContain('is-ready')
+    expect(image.attributes('aria-hidden')).toBe('true')
+    expect(wrapper.text()).toContain('正在读取图片')
+
+    let finishDecode!: () => void
+    image.element.decode = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishDecode = resolve
+        }),
+    )
+    await image.trigger('load')
+    expect(image.classes()).not.toContain('is-ready')
+    expect(wrapper.attributes('aria-busy')).toBe('true')
+    finishDecode()
+    await flushPromises()
+    expect(image.classes()).toContain('is-ready')
+    expect(image.attributes('aria-hidden')).toBe('false')
+    expect(wrapper.attributes('aria-busy')).toBe('false')
+    expect(wrapper.find('.image-placeholder').exists()).toBe(false)
+  })
+
+  it('没有 decode 接口时仍等待浏览器 load 事件', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(new Blob(['image']))))
+    const wrapper = mount(AuthenticatedImage, { props: { path: '/api/v1/image', alt: 'image' } })
+    wrappers.push(wrapper)
+    await flushPromises()
+    expect(wrapper.get('img').classes()).not.toContain('is-ready')
+    await wrapper.get('img').trigger('load')
+    expect(wrapper.get('img').classes()).toContain('is-ready')
+    expect(wrapper.attributes('aria-busy')).toBe('false')
+  })
+
+  it.each(['error', 'decode'])(
+    '真实 %s 失败立即结束加载并释放地址，原有重试可恢复',
+    async (failure) => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockImplementation(() => Promise.resolve(new Response(new Blob(['image'])))),
+      )
+      const wrapper = mount(AuthenticatedImage, { props: { path: '/api/v1/image', alt: 'image' } })
+      wrappers.push(wrapper)
+      await flushPromises()
+      const image = wrapper.get('img')
+      if (failure === 'decode')
+        image.element.decode = vi.fn().mockRejectedValue(new Error('broken'))
+      await image.trigger(failure === 'decode' ? 'load' : 'error')
+      await flushPromises()
+      expect(wrapper.attributes('aria-busy')).toBe('false')
+      expect(wrapper.find('img').exists()).toBe(false)
+      expect(wrapper.text()).toContain('图片无法解码')
+      expect(revokeObjectURL).toHaveBeenCalledWith('blob:current-image')
+
+      await wrapper.get('button').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('正在读取图片')
+      await wrapper.get('img').trigger('load')
+      expect(wrapper.get('img').classes()).toContain('is-ready')
+      expect(wrapper.text()).not.toContain('图片无法解码')
+    },
+  )
+
+  it.each(['resolve', 'reject'])(
+    '快速切图后旧解码 %s 和旧错误事件都不能影响新图',
+    async (outcome) => {
+      createObjectURL.mockReturnValueOnce('blob:old').mockReturnValueOnce('blob:new')
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockImplementation(() => Promise.resolve(new Response(new Blob(['image'])))),
+      )
+      const wrapper = mount(AuthenticatedImage, { props: { path: '/api/v1/old', alt: 'old' } })
+      wrappers.push(wrapper)
+      await flushPromises()
+      const previousImage = wrapper.get('img')
+      let resolveDecode!: () => void
+      let rejectDecode!: (error: Error) => void
+      previousImage.element.decode = vi.fn(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            resolveDecode = resolve
+            rejectDecode = reject
+          }),
+      )
+      await previousImage.trigger('load')
+      await wrapper.setProps({ path: '/api/v1/new', alt: 'new' })
+      await flushPromises()
+      if (outcome === 'resolve') resolveDecode()
+      else rejectDecode(new Error('old image failed'))
+      await previousImage.trigger('error')
+      await flushPromises()
+      expect(revokeObjectURL).toHaveBeenCalledWith('blob:old')
+      expect(wrapper.get('img').attributes('src')).toBe('blob:new')
+      expect(wrapper.get('img').attributes('alt')).toBe('new')
+      expect(wrapper.get('img').classes()).not.toContain('is-ready')
+      expect(wrapper.attributes('aria-busy')).toBe('true')
+      expect(wrapper.text()).not.toContain('图片无法解码')
+      await wrapper.get('img').trigger('load')
+      expect(wrapper.get('img').classes()).toContain('is-ready')
+    },
+  )
+
+  it('失活立即清除等待解码的图片，迟到解码不得再次显示', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(new Blob(['image']))))
+    const wrapper = mount(AuthenticatedImage, { props: { path: '/api/v1/image', alt: 'image' } })
+    wrappers.push(wrapper)
+    await flushPromises()
+    let finishDecode!: () => void
+    wrapper.get('img').element.decode = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishDecode = resolve
+        }),
+    )
+    await wrapper.get('img').trigger('load')
+    await wrapper.setProps({ active: false })
+    expect(wrapper.find('img').exists()).toBe(false)
+    expect(wrapper.attributes('aria-busy')).toBe('false')
+    expect(revokeObjectURL).toHaveBeenCalledTimes(1)
+    finishDecode()
+    await flushPromises()
+    expect(wrapper.find('img').exists()).toBe(false)
+    expect(wrapper.text()).toContain('图片尚未加载')
+  })
+
+  it('缓存页面隐藏期间的路径变化不启动读取，返回后只读取最新路径', async () => {
+    const fetch = vi
+      .fn()
+      .mockImplementation(() => Promise.resolve(new Response(new Blob(['image']))))
+    vi.stubGlobal('fetch', fetch)
+    const visible = ref(true)
+    const path = ref('/api/v1/first')
+    const imageView = defineComponent({
+      setup: () => () => h(AuthenticatedImage, { path: path.value, alt: 'image' }),
+    })
+    const parent = defineComponent({
+      setup: () => () => h(KeepAlive, {}, { default: () => (visible.value ? h(imageView) : null) }),
+    })
+    const wrapper = mount(parent)
+    wrappers.push(wrapper)
+    await flushPromises()
+    visible.value = false
+    await flushPromises()
+    path.value = '/api/v1/second'
+    await flushPromises()
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(revokeObjectURL).toHaveBeenCalledTimes(1)
+    visible.value = true
+    await flushPromises()
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch.mock.calls.at(-1)![0]).toContain('/api/v1/second')
+  })
 })

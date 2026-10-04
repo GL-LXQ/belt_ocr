@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onDeactivated, reactive, ref, watch } from 'vue'
-import { ChevronRight, Check, Copy } from 'lucide-vue-next'
+import { ChevronRight, Check, Copy, LoaderCircle } from 'lucide-vue-next'
 import { api, errorText } from '../lib/api'
 import {
   effectiveLines,
@@ -23,10 +23,12 @@ const detail = useRequest<{ record: Measurement | null }>()
 const record = computed(() => detail.data.value?.record)
 const drafts = reactive<Record<string, { text: string; initialized: boolean }>>({})
 const saving = ref(false)
+const refreshingReview = ref(false)
 const saveError = ref('')
 const saveMessage = ref('')
 const copyError = ref('')
 const copyMessage = ref('')
+const copying = ref(false)
 const draft = computed(() => drafts[selectedId.value])
 const pending = computed(() => record.value && reviewStatus(record.value) === 'pending')
 let detailSequence = 0
@@ -56,7 +58,7 @@ function summarizeRecord(value: Measurement) {
 async function readDetail() {
   const id = selectedId.value
   if (!id) return
-  await detail.run((signal) => api(`/records/${encodeURIComponent(id)}`, { signal }), true)
+  await detail.run((signal) => api(`/records/${encodeURIComponent(id)}`, { signal }))
 }
 watch(selectedId, (id) => {
   // 切换或关闭详情时清除反馈并取消旧读取。
@@ -66,6 +68,7 @@ watch(selectedId, (id) => {
   saveMessage.value = ''
   copyError.value = ''
   copyMessage.value = ''
+  copying.value = false
   detail.cancel()
   detail.data.value = null
   if (id) {
@@ -98,9 +101,12 @@ async function completeReview(useEditedText: boolean) {
       method: 'POST',
       body: JSON.stringify({ edited_text: editedText }),
     })
+    refreshingReview.value = true
     // 同一记录再次打开时同步已保存状态，只保留当前操作的反馈。
     if (selectedId.value === id) {
       if (currentDetail === detailSequence) saveMessage.value = '复核结果已保存。'
+      // 移除旧待复核详情，刷新失败时也不能重复提交。
+      detail.data.value = null
       await readDetail()
     }
     await load()
@@ -109,6 +115,7 @@ async function completeReview(useEditedText: boolean) {
       saveError.value = errorText(failure)
   } finally {
     saving.value = false
+    refreshingReview.value = false
   }
 }
 /**
@@ -117,8 +124,9 @@ async function completeReview(useEditedText: boolean) {
  * Returns: Promise<void>；在当前详情显示复制成功或错误提示。
  */
 async function copySessionId() {
-  if (!record.value) return
+  if (!record.value || copying.value) return
   const currentCopy = ++copySequence
+  copying.value = true
   copyMessage.value = ''
   copyError.value = ''
   try {
@@ -126,6 +134,8 @@ async function copySessionId() {
     if (currentCopy === copySequence) copyMessage.value = 'Session ID 已复制。'
   } catch (failure) {
     if (currentCopy === copySequence) copyError.value = `无法复制：${errorText(failure)}`
+  } finally {
+    if (currentCopy === copySequence) copying.value = false
   }
 }
 </script>
@@ -139,7 +149,16 @@ async function copySessionId() {
       @search="search"
       @reset="reset"
     />
-    <section class="panel table-panel history-results" aria-label="历史记录">
+    <section class="panel table-panel history-results" aria-label="历史记录" :aria-busy="loading">
+      <Transition name="record-feedback">
+        <p v-if="data?.records.length && loading" class="record-update-feedback" role="status">
+          <LoaderCircle class="spin" :size="14" aria-hidden="true" />正在更新，显示上次查询结果
+        </p>
+      </Transition>
+      <p v-if="data?.records.length && error" class="inline-error record-update-error" role="alert">
+        更新失败，显示上次查询结果：{{ error }}
+        <button class="button ghost small" @click="load()">重新读取</button>
+      </p>
       <div class="table-scroll" tabindex="0" aria-label="测量记录表，可横向滚动">
         <table class="history-table">
           <caption class="sr-only">
@@ -160,7 +179,7 @@ async function copySessionId() {
               <th scope="col">操作</th>
             </tr>
           </thead>
-          <tbody v-if="data?.records.length && !loading && !error">
+          <tbody v-if="data?.records.length">
             <tr v-for="item in data.records" :key="item.session_id">
               <td class="history-machine-name" :title="item.machine_name">
                 {{ item.machine_name }}
@@ -207,7 +226,7 @@ async function copySessionId() {
         </table>
       </div>
       <PaginationBar
-        v-if="data && !loading && !error"
+        v-if="data"
         :page="page"
         :pages="data.total_pages"
         :total="data.total"
@@ -227,14 +246,29 @@ async function copySessionId() {
           reviewLabels[reviewStatus(record)]
         }}</span>
       </template>
-      <div class="history-detail-scroll">
+      <div class="history-detail-scroll" :aria-busy="detail.loading.value">
         <StatePanel
+          v-if="!record"
           :loading="detail.loading.value"
           :error="detail.error.value"
           :empty="Boolean(detail.data.value && !record)"
           title="记录已不存在"
           @retry="readDetail"
         />
+        <Transition name="record-feedback">
+          <p v-if="record && detail.loading.value" class="record-update-feedback" role="status">
+            <LoaderCircle class="spin" :size="14" aria-hidden="true" />正在更新记录详情
+          </p>
+        </Transition>
+        <p v-if="record && detail.error.value" class="inline-error" role="alert">
+          详情更新失败，显示上次读取结果：{{ detail.error.value }}
+          <button class="button ghost small" @click="readDetail">重新读取</button>
+        </p>
+        <Transition name="record-feedback">
+          <p v-if="saveMessage" class="notice success" role="status">
+            <Check :size="16" />{{ saveMessage }}
+          </p>
+        </Transition>
         <template v-if="record">
           <section class="history-summary-card" aria-label="测量摘要">
             <div class="history-summary-machine">
@@ -270,6 +304,7 @@ async function copySessionId() {
             v-if="pending && draft"
             class="history-review-editor"
             aria-labelledby="history-review-title"
+            :aria-busy="saving"
           >
             <h3 id="history-review-title">人工复核</h3>
             <label for="history-review-text">可修正 OCR 结果，每行一条</label>
@@ -286,21 +321,27 @@ async function copySessionId() {
                 确认无误
               </button>
               <button class="button primary" :disabled="saving" @click="completeReview(true)">
-                {{ saving ? '正在保存' : '保存并完成复核' }}
+                <LoaderCircle v-if="saving" class="spin" :size="15" aria-hidden="true" />
+                {{ saving ? (refreshingReview ? '正在更新' : '正在保存') : '保存并完成复核' }}
               </button>
             </div>
           </section>
-          <p v-if="saveMessage" class="notice success" role="status">
-            <Check :size="16" />{{ saveMessage }}
-          </p>
           <EvidenceViewer :key="record.session_id" :session-id="record.session_id" compact />
           <dl class="history-record-meta" aria-label="记录信息">
             <div class="history-session-meta">
               <dt>Session ID</dt>
               <dd>
                 <span>{{ record.session_id }}</span
-                ><button class="icon-button" aria-label="复制 Session ID" @click="copySessionId">
-                  <Copy :size="14" />
+                ><button
+                  class="icon-button"
+                  aria-label="复制 Session ID"
+                  :disabled="copying"
+                  :aria-busy="copying"
+                  @click="copySessionId"
+                >
+                  <LoaderCircle v-if="copying" class="spin" :size="14" aria-hidden="true" />
+                  <Check v-else-if="copyMessage" :size="14" aria-hidden="true" />
+                  <Copy v-else :size="14" aria-hidden="true" />
                 </button>
               </dd>
             </div>
@@ -321,9 +362,11 @@ async function copySessionId() {
               <dd>{{ record.evidence_directory || '--' }}</dd>
             </div>
           </dl>
-          <p v-if="copyMessage" class="notice success" role="status">
-            <Check :size="15" />{{ copyMessage }}
-          </p>
+          <Transition name="record-feedback">
+            <p v-if="copyMessage" class="notice success" role="status">
+              <Check :size="15" />{{ copyMessage }}
+            </p>
+          </Transition>
           <p v-if="copyError" class="inline-error" role="alert">{{ copyError }}</p>
         </template>
       </div>

@@ -4,8 +4,8 @@ defineProps<{ page: number; pages: number; total: number; loading?: boolean }>()
 defineEmits<{ change: [page: number] }>()
 </script>
 <template>
-  <nav class="pagination" aria-label="分页">
-    <span
+  <nav class="pagination" aria-label="分页" :aria-busy="Boolean(loading)">
+    <span aria-live="polite" aria-atomic="true"
       >共 <strong>{{ total }}</strong> 条 · 第 {{ page }} / {{ Math.max(1, pages) }} 页</span
     >
     <div class="inline-actions">

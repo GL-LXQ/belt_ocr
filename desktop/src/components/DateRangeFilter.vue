@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { CalendarDate, parseDate, type DateValue } from '@internationalized/date'
 import { CalendarDays, ChevronDown, ChevronLeft, ChevronRight, X } from 'lucide-vue-next'
 import {
@@ -28,6 +28,9 @@ const emit = defineEmits<{
 
 // 保存浮层草稿和当前编辑端点。
 const open = ref(false)
+const triggerElement = ref<HTMLButtonElement>()
+const panelElement = ref<HTMLDivElement>()
+let restoreFocusOnClose = true
 const draftStart = ref('')
 const draftEnd = ref('')
 const activeEndpoint = ref<'start' | 'end'>('start')
@@ -52,18 +55,46 @@ const rangeLabel = computed(() => {
 })
 
 /**
- * 打开时从页面条件初始化草稿，关闭时清空草稿。
+ * 打开时从页面条件初始化草稿，关闭时保留退出中的内容。
  * Args: value: 浮层是否打开。
  * Returns: undefined // 更新浮层和草稿状态
  */
 function updateOpen(value: boolean) {
+  const retainedPanel = !open.value ? panelElement.value : undefined
   open.value = value
-  draftStart.value = value ? props.startDate : ''
-  draftEnd.value = value ? props.endDate : ''
-  if (!value) return
+  if (!value) {
+    if (restoreFocusOnClose) {
+      void nextTick(() => {
+        const anotherDialog = document.querySelector('.dialog-panel[data-state="open"]')
+        if (
+          !open.value &&
+          triggerElement.value?.isConnected &&
+          (!anotherDialog || triggerElement.value.closest('.dialog-panel[data-state="open"]'))
+        )
+          triggerElement.value.focus({ preventScroll: true })
+      })
+    }
+    return
+  }
+  restoreFocusOnClose = true
+  draftStart.value = props.startDate
+  draftEnd.value = props.endDate
 
   // 定位已有端点或本地当天所在月份。
   activeEndpoint.value = props.startDate && !props.endDate ? 'end' : 'start'
+  // 重开退出中的同一浮层时聚焦当前端点。
+  if (retainedPanel) {
+    void nextTick(() => {
+      if (
+        open.value &&
+        retainedPanel.isConnected &&
+        document.activeElement === triggerElement.value
+      )
+        retainedPanel
+          .querySelector<HTMLElement>('.endpoint-select[aria-pressed="true"]')
+          ?.focus({ preventScroll: true })
+    })
+  }
   const initialDate = props.startDate || props.endDate
   const currentDate = new Date()
   placeholder.value = initialDate
@@ -120,14 +151,17 @@ function applyRange() {
 
 <template>
   <PopoverRoot :open="open" @update:open="updateOpen">
-    <PopoverTrigger
-      class="date-range-trigger"
-      type="button"
-      :aria-label="`日期范围：${rangeLabel}`"
-      :title="rangeLabel"
-    >
-      <CalendarDays :size="16" /><span>{{ rangeLabel }}</span
-      ><ChevronDown :size="14" />
+    <PopoverTrigger as-child>
+      <button
+        ref="triggerElement"
+        class="date-range-trigger"
+        type="button"
+        :aria-label="`日期范围：${rangeLabel}`"
+        :title="rangeLabel"
+      >
+        <CalendarDays :size="16" /><span>{{ rangeLabel }}</span
+        ><ChevronDown :size="14" class="disclosure-chevron" />
+      </button>
     </PopoverTrigger>
     <PopoverPortal>
       <PopoverContent
@@ -136,9 +170,16 @@ function applyRange() {
         :side-offset="6"
         :collision-padding="12"
         aria-label="选择日期范围"
+        @interact-outside="restoreFocusOnClose = false"
+        @close-auto-focus="$event.preventDefault()"
       >
         <!-- 将浮层样式绑定到组件自身的面板元素。 -->
-        <div class="date-range-popover">
+        <div
+          ref="panelElement"
+          class="date-range-popover"
+          :inert="open ? undefined : true"
+          :aria-hidden="!open"
+        >
           <div class="date-endpoints">
             <div class="date-endpoint" :class="{ active: activeEndpoint === 'start' }">
               <button
@@ -292,6 +333,11 @@ function applyRange() {
   font-size: 12px;
   color: #627284;
 }
+.date-range-trigger:hover:not(:disabled),
+.date-range-trigger[data-state='open'] {
+  border-color: #a9bfdf;
+  background: #f8fafd;
+}
 .date-range-trigger span {
   flex: 1;
   min-width: 0;
@@ -315,6 +361,29 @@ function applyRange() {
   background: #fff;
   box-shadow: var(--shadow);
   font-size: 12px;
+  transform-origin: var(--reka-popover-content-transform-origin);
+}
+.date-range-popover[data-state='open'] {
+  animation: popover-in var(--motion-popover) var(--motion-ease);
+}
+.date-range-popover[data-state='closed'] {
+  animation: popover-out var(--motion-exit) var(--motion-ease-out);
+}
+@keyframes popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes popover-out {
+  to {
+    opacity: 0;
+    transform: scale(0.985);
+  }
 }
 .date-endpoints {
   display: flex;
@@ -326,6 +395,9 @@ function applyRange() {
   min-width: 0;
   border: 1px solid var(--line);
   border-radius: 8px;
+  transition:
+    border-color var(--motion-state) var(--motion-ease),
+    background-color var(--motion-state) var(--motion-ease);
 }
 .date-endpoint.active {
   border-color: var(--accent);
@@ -336,6 +408,9 @@ function applyRange() {
   min-width: 0;
   padding: 8px;
   text-align: left;
+}
+.endpoint-select:hover:not(:disabled) {
+  background: #376dca08;
 }
 .endpoint-select span {
   display: block;
@@ -403,11 +478,12 @@ function applyRange() {
   color: #fff;
   opacity: 1;
 }
-.calendar-navigation:hover,
-.date-shortcuts button:hover {
+.calendar-navigation:hover:not(:disabled, [data-disabled]),
+.endpoint-clear:hover:not(:disabled),
+.date-shortcuts button:hover:not(:disabled) {
   background: #376dca12;
 }
-.calendar-day:hover {
+.calendar-day:hover:not([data-disabled], [aria-disabled='true']) {
   box-shadow: inset 0 0 0 1px var(--accent);
 }
 .date-shortcuts {
