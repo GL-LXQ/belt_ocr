@@ -956,6 +956,10 @@ code,
   align-items: center;
   gap: 8px;
 }
+.abnormal-filters .filter-primary {
+  grid-template-columns: max-content max-content;
+  grid-template-areas: 'conditions actions';
+}
 .search-field {
   grid-area: search;
   display: flex;
@@ -1046,17 +1050,13 @@ code,
     gap: 12px 8px;
   }
 }
-@container (max-width: 911px) {
-  .abnormal-filters .filter-primary {
-    grid-template-columns: minmax(0, 480px) max-content;
-    grid-template-areas: 'search actions' 'conditions conditions';
-    gap: 12px 8px;
-  }
-}
 @container (max-width: 639px) {
   .filter-panel .filter-primary {
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas: 'search' 'conditions' 'actions';
+  }
+  .abnormal-filters .filter-primary {
+    grid-template-areas: 'conditions' 'actions';
   }
   .filter-conditions {
     display: grid;

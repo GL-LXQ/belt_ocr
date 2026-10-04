@@ -899,7 +899,7 @@ describe('配置页面工作流', () => {
 })
 
 describe('异常页面工作流', () => {
-  it('使用服务端分页和完整周期筛选，复制原始 JSON 而非格式化展示', async () => {
+  it('仅按机器筛选并分页，不发送 Session ID，详情仍可复制原始数据', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal('navigator', { clipboard: { writeText } })
     const event: AbnormalEvent = {
@@ -925,7 +925,7 @@ describe('异常页面工作流', () => {
     }
     const wrapper = mountPage(AbnormalView)
     await flushPromises()
-    await wrapper.get('[aria-label="完整 Session ID"]').setValue('session/with spaces')
+    expect(wrapper.find('[aria-label="完整 Session ID"]').exists()).toBe(false)
     await wrapper.get('[aria-label="异常机器"]').setValue('1')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
@@ -937,9 +937,13 @@ describe('异常页面工作流', () => {
     expect(Object.fromEntries(latest.url.searchParams)).toMatchObject({
       page: '2',
       page_size: '20',
-      session_id: 'session/with spaces',
       machine_id: '1',
     })
+    expect(
+      requests
+        .filter((request) => request.url.pathname === '/api/v1/abnormal-events')
+        .every((request) => !request.url.searchParams.has('session_id')),
+    ).toBe(true)
     expect(wrapper.text()).toContain('第 2 / 3 页')
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
     await flushPromises()

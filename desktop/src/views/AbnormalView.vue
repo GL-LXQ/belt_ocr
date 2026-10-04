@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, onMounted, ref } from 'vue'
-import { Search, ChevronRight, Copy, Check } from 'lucide-vue-next'
+import { ChevronRight, Copy, Check } from 'lucide-vue-next'
 import { api, query, errorText } from '../lib/api'
 import { formatDate } from '../lib/format'
 import type { AbnormalEvent, Machine } from '../lib/types'
@@ -9,7 +9,7 @@ import StatePanel from '../components/StatePanel.vue'
 import DateRangeFilter from '../components/DateRangeFilter.vue'
 import AppDialog from '../components/AppDialog.vue'
 import PaginationBar from '../components/PaginationBar.vue'
-const empty = () => ({ machine_id: '', session_id: '', start_date: '', end_date: '' })
+const empty = () => ({ machine_id: '', start_date: '', end_date: '' })
 const filters = ref(empty())
 const applied = ref(empty())
 const machines = ref<string[]>([])
@@ -146,12 +146,6 @@ onActivated(() => {
   <div class="page-stack">
     <form class="filter-panel abnormal-filters" @submit.prevent="search">
       <div class="filter-primary">
-        <label class="search-field"
-          ><Search :size="17" /><input
-            v-model="filters.session_id"
-            aria-label="完整 Session ID"
-            placeholder="按完整 Session ID 查询"
-        /></label>
         <div class="filter-conditions">
           <select v-model="filters.machine_id" aria-label="异常机器">
             <option value="">全部机器</option>
