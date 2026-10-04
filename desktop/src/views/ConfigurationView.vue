@@ -1,6 +1,19 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
-import { Save, Check, RotateCcw, ShieldCheck, LockKeyhole, ChevronDown } from 'lucide-vue-next'
+import {
+  Save,
+  Check,
+  RotateCcw,
+  ShieldCheck,
+  LockKeyhole,
+  ChevronDown,
+  Camera,
+  Cable,
+  Activity,
+  Clock3,
+  Layers,
+  type LucideIcon,
+} from 'lucide-vue-next'
 import { api, ApiError, errorText } from '../lib/api'
 import type { Configuration, Machine } from '../lib/types'
 import { runtime } from '../composables/useRuntime'
@@ -13,9 +26,11 @@ interface ConfigField {
   nullable?: boolean
   type: 'number' | 'text'
 }
-const groups: { name: string; fields: ConfigField[] }[] = [
+const groups: { name: string; icon: LucideIcon; tone: string; fields: ConfigField[] }[] = [
   {
     name: '相机采集',
+    icon: Camera,
+    tone: 'blue',
     fields: [
       {
         key: 'camera_exposure_time_us',
@@ -29,6 +44,8 @@ const groups: { name: string; fields: ConfigField[] }[] = [
   },
   {
     name: 'IO 通信',
+    icon: Cable,
+    tone: 'green',
     fields: [
       { key: 'modbus_serial_port', label: '串口', type: 'text' },
       { key: 'modbus_baudrate', label: '波特率', type: 'number', unit: 'bps' },
@@ -37,6 +54,8 @@ const groups: { name: string; fields: ConfigField[] }[] = [
   },
   {
     name: '频率采集',
+    icon: Activity,
+    tone: 'purple',
     fields: [
       { key: 'minimum_frequency_hz', label: '有效频率下限', type: 'number', unit: 'Hz' },
       { key: 'maximum_frequency_hz', label: '有效频率上限', type: 'number', unit: 'Hz' },
@@ -44,6 +63,8 @@ const groups: { name: string; fields: ConfigField[] }[] = [
   },
   {
     name: '识别与周期',
+    icon: Clock3,
+    tone: 'orange',
     fields: [
       { key: 'ocr_lock_wait_timeout_ms', label: 'OCR 锁等待期限', type: 'number', unit: 'ms' },
       { key: 'ocr_result_timeout_ms', label: 'OCR 处理期限', type: 'number', unit: 'ms' },
@@ -254,16 +275,19 @@ onActivated(() => {
           ></span
         >
       </div>
-      <form class="panel configuration-panel" @submit.prevent="submit(true)">
+      <form class="configuration-panel" @submit.prevent="submit(true)">
         <fieldset :disabled="saving" class="form-fieldset">
           <div class="configuration-sections">
             <section
               v-for="group in groups"
               :key="group.name"
-              class="configuration-section"
+              class="panel configuration-section parameter-card"
               :aria-label="group.name"
             >
               <div class="configuration-heading">
+                <span class="config-icon" :class="`config-icon-${group.tone}`" aria-hidden="true">
+                  <component :is="group.icon" :size="19" />
+                </span>
                 <h2>{{ group.name }}</h2>
               </div>
               <div class="form-grid">
@@ -292,8 +316,14 @@ onActivated(() => {
                 >
               </div>
             </section>
-            <section class="configuration-section" aria-labelledby="configuration-channels-title">
+            <section
+              class="panel configuration-section configuration-channels"
+              aria-labelledby="configuration-channels-title"
+            >
               <div class="configuration-heading">
+                <span class="config-icon config-icon-blue" aria-hidden="true">
+                  <Layers :size="19" />
+                </span>
                 <h2 id="configuration-channels-title">机器与 DI 通道</h2>
               </div>
               <div v-if="!channelIds.length" class="muted">添加机器后，可在此配置 DI 通道。</div>
@@ -313,7 +343,10 @@ onActivated(() => {
                       step="1"
                       :value="channels[id] ?? ''"
                       :aria-label="`机器 ${id} DI 通道`"
-                      :aria-invalid="fieldError === `io_machine_channels.${id}`"
+                      :aria-invalid="
+                        fieldError === `io_machine_channels.${id}` ||
+                        invalidFields.some((item) => item.field === `io_machine_channels.${id}`)
+                      "
                       placeholder="未绑定"
                       @input="updateChannel(id, ($event.target as HTMLInputElement).value)"
                     /><span>DI</span></span
@@ -321,7 +354,7 @@ onActivated(() => {
                 >
               </div>
             </section>
-            <details class="readonly-section">
+            <details class="panel readonly-section">
               <summary>
                 <span><LockKeyhole :size="17" />只读运行参数</span><ChevronDown :size="17" />
               </summary>
@@ -406,71 +439,108 @@ onActivated(() => {
 }
 .configuration-panel {
   min-width: 0;
-  border-radius: 12px;
-  box-shadow: none;
 }
 .configuration-sections {
+  display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 0;
+  align-items: stretch;
+  gap: 16px;
+}
+.configuration-section,
+.readonly-section {
+  min-width: 0;
+  border-color: #e2e8f0;
+  border-radius: 12px;
+  box-shadow: 0 2px 6px #20365103;
 }
 .configuration-section {
-  min-width: 0;
-  padding: 22px 24px;
+  padding: 18px;
 }
-.configuration-section + .configuration-section,
+.configuration-channels,
 .readonly-section {
-  border-top: 1px solid #edf0f4;
+  grid-column: 1 / -1;
 }
 .configuration-heading {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 10px;
   margin: 0 0 16px;
 }
 .configuration-heading h2 {
   margin: 0;
   color: #344151;
   font-size: 14px;
+  font-weight: 600;
   line-height: 1.5;
+}
+.config-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+}
+.config-icon-blue {
+  color: #376dca;
+  background: #edf3ff;
+}
+.config-icon-green {
+  color: #208266;
+  background: #eaf7f1;
+}
+.config-icon-purple {
+  color: #7854bb;
+  background: #f2edfc;
+}
+.config-icon-orange {
+  color: #b57132;
+  background: #fff3e8;
 }
 .configuration-section .form-grid,
 .channel-list {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   align-items: start;
-  gap: 16px 32px;
+  gap: 10px 16px;
 }
 .configuration-section .field-label,
 .channel-row {
   display: grid;
-  grid-template-columns: 136px minmax(0, 1fr);
+  grid-template-columns: 112px minmax(0, 200px);
   min-width: 0;
   align-items: start;
-  column-gap: 16px;
+  justify-content: start;
+  gap: 0 8px;
   color: #4d5c6d;
+  font-size: 12px;
   line-height: 1.5;
 }
 .configuration-section .field-label {
   grid-column: auto;
-  row-gap: 7px;
 }
 .field-name,
 .channel-identity {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   min-height: 40px;
   min-width: 0;
+  text-align: right;
   overflow-wrap: anywhere;
 }
-.configuration-section input,
-.configuration-section select {
+.configuration-section input {
   min-width: 0;
   height: 40px;
   min-height: 40px;
+  border-radius: 8px;
+}
+.configuration-section input:hover:not(:disabled):not(:focus):not([aria-invalid='true']) {
+  border-color: #b6c6dc;
 }
 .configuration-section .input-unit {
   min-width: 0;
+  width: 100%;
 }
 .configuration-section .input-unit input {
-  padding-right: 12px;
+  padding-right: 10px;
   font-variant-numeric: tabular-nums;
 }
 .configuration-section .has-unit input {
@@ -479,31 +549,31 @@ onActivated(() => {
 .configuration-section .input-unit > span {
   font-size: 11px;
 }
-.channel-row {
-  justify-content: start;
-}
-.channel-row .input-unit {
-  width: 100%;
-}
 .readonly-section {
-  min-width: 0;
-  padding: 20px 24px;
+  padding: 0;
 }
 .readonly-section summary {
   gap: 16px;
+  padding: 15px 18px;
+  border-radius: 11px;
   color: #4d5c6d;
   font-size: 12px;
+  transition: background-color 0.16s;
+}
+.readonly-section summary:hover {
+  background: #f8fafc;
 }
 .readonly-section summary > svg {
   flex: none;
+  transition: transform 0.16s;
 }
 .readonly-section[open] summary > svg {
   transform: rotate(180deg);
 }
 .readonly-list {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px 32px;
-  margin: 0;
+  margin: 0 18px 18px;
   padding-top: 16px;
   border-top: 1px solid #edf0f4;
 }
@@ -515,12 +585,11 @@ onActivated(() => {
   position: static;
   flex-wrap: wrap;
   gap: 16px 24px;
-  margin-top: 0;
-  padding: 18px 24px;
-  border: 0;
-  border-top: 1px solid #e7ebf0;
-  border-radius: 0 0 12px 12px;
-  background: #fafbfd;
+  margin-top: 16px;
+  padding: 16px 18px;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  background: #fff;
   backdrop-filter: none;
   box-shadow: none;
 }
@@ -530,6 +599,7 @@ onActivated(() => {
   flex-direction: column;
   align-items: flex-start;
   gap: 8px;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 .configuration-messages .muted,
@@ -555,34 +625,25 @@ onActivated(() => {
   padding: 9px 14px;
   font-size: 12px;
 }
-@container (max-width: 820px) {
-  .configuration-section .form-grid,
+@container (min-width: 736px) {
+  .configuration-sections,
+  .readonly-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
   .channel-list {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 54px;
+  }
+}
+@container (min-width: 1112px) {
+  .configuration-sections {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .channel-list {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 @container (max-width: 520px) {
-  .configuration-section,
-  .readonly-section {
-    padding: 20px;
-  }
-  .configuration-section .form-grid,
-  .channel-list,
-  .readonly-list {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .configuration-section .field-label,
-  .channel-row {
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: 7px;
-  }
-  .field-name,
-  .channel-identity {
-    min-height: 0;
-  }
-  .configuration-footer {
-    padding: 18px 20px;
-  }
   .configuration-footer .inline-actions {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -593,6 +654,21 @@ onActivated(() => {
   }
   .configuration-footer .button.primary {
     grid-column: 1 / -1;
+  }
+}
+@container (max-width: 360px) {
+  .configuration-section {
+    padding: 14px;
+  }
+  .configuration-section .field-label,
+  .channel-row {
+    grid-template-columns: 104px minmax(0, 200px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .readonly-section summary,
+  .readonly-section summary > svg {
+    transition: none;
   }
 }
 </style>

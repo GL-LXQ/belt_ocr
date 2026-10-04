@@ -5,6 +5,7 @@ import { api } from '../lib/api'
 import { runtime } from '../composables/useRuntime'
 import type { Configuration, Machine, Snapshot } from '../lib/types'
 import ConfigurationView from './ConfigurationView.vue'
+import configurationSource from './ConfigurationView.vue?raw'
 
 vi.mock('../lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../lib/api')>()),
@@ -83,9 +84,12 @@ describe('系统配置分区布局', () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
 
-    // 所有分区共用一个设置面板，标题在字段之前，字段顺序与名称不变。
+    // 参数按卡片分组，DI 通道独立通栏，所有卡片共用一个保存表单。
     const sections = wrapper.findAll('section.configuration-section')
-    expect(wrapper.findAll('.panel')).toHaveLength(1)
+    expect(wrapper.findAll('.panel')).toHaveLength(6)
+    expect(wrapper.findAll('form')).toHaveLength(1)
+    expect(wrapper.findAll('.parameter-card')).toHaveLength(4)
+    expect(wrapper.get('.configuration-channels h2').text()).toBe('机器与 DI 通道')
     expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(5)
     expect(sections.map((section) => section.get('h2').text())).toEqual([
       '相机采集',
@@ -107,7 +111,10 @@ describe('系统配置分区布局', () => {
       expect(label.get('.field-name').text()).not.toBe('')
       expect(label.element.firstElementChild?.classList.contains('field-name')).toBe(true)
     }
-    expect(wrapper.findAll('.config-icon')).toHaveLength(0)
+    expect(wrapper.findAll('.config-icon')).toHaveLength(5)
+    for (const icon of wrapper.findAll('.config-icon')) {
+      expect(icon.attributes('aria-hidden')).toBe('true')
+    }
 
     // 频率上下限相邻且保留各自的输入标签，增益不添加未经确认的单位。
     expect(sections[2]!.findAll('input').map((input) => input.attributes('id'))).toEqual([
@@ -132,6 +139,39 @@ describe('系统配置分区布局', () => {
     expect(wrapper.get('form.configuration-panel').find('.configuration-footer').exists()).toBe(
       true,
     )
+  })
+
+  it('按内容容器切换三、二、一列，短输入与左侧标签在窄屏仍保持横排', () => {
+    const styles = configurationSource.split('<style scoped>')[1]!
+
+    // 列数由内容区决定，页面不设最大宽度，卡片间留出固定间距。
+    expect(styles).toContain('container-type: inline-size')
+    expect(styles).not.toMatch(/max-width:\s*\d+px;/)
+    expect(styles).toMatch(
+      /\.configuration-sections\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)/,
+    )
+    expect(styles).toMatch(/@container \(min-width: 736px\)[\s\S]*?repeat\(2, minmax\(0, 1fr\)\)/)
+    expect(styles).toMatch(/@container \(min-width: 1112px\)[\s\S]*?repeat\(3, minmax\(0, 1fr\)\)/)
+    expect(styles).toContain('grid-template-columns: 112px minmax(0, 200px)')
+    expect(styles).toContain('gap: 0 8px')
+    expect(styles).toContain('text-align: right')
+
+    // 极窄容器仅压缩控件宽度，不把标签移到上方；折叠动效尊重减弱动态效果。
+    expect(styles).toContain('grid-template-columns: 104px minmax(0, 200px)')
+    expect(styles).not.toMatch(/\.channel-row\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)/)
+    expect(styles).toContain('@media (prefers-reduced-motion: reduce)')
+    expect(styles).toContain('transition: none')
+  })
+
+  it('保留键盘输入焦点与原生只读折叠入口，装饰图标不进入焦点顺序', async () => {
+    wrapper = mount(ConfigurationView, { attachTo: document.body })
+    await flushPromises()
+    const input = wrapper.get<HTMLInputElement>('#camera_exposure_time_us')
+    input.element.focus()
+    expect(document.activeElement).toBe(input.element)
+    expect(wrapper.get('details').element.firstElementChild?.tagName).toBe('SUMMARY')
+    expect(wrapper.get('summary').text()).toBe('只读运行参数')
+    expect(wrapper.find('.config-icon [tabindex], .config-icon button').exists()).toBe(false)
   })
 
   it('同步、草稿和校验反馈只集中在底部操作区，原有按钮保持完整', async () => {
@@ -195,6 +235,28 @@ describe('系统配置分区布局', () => {
       '88': 7,
     })
     expect(wrapper.text()).toContain('有未保存修改')
+  })
+
+  it('读取到异常 DI 数值时保留原文并标记控件，修正后移除错误标记', async () => {
+    vi.mocked(api).mockImplementation(async (path) => {
+      if (path === '/machines') return { machines }
+      return {
+        settings: { ...settings, io_machine_channels: { '1': 'NaN' } },
+        revision: 'revision-1',
+        invalid_fields: [
+          { field: 'io_machine_channels.1', raw_value: 'NaN', message: '必须为有限数值' },
+        ],
+      }
+    })
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+    const input = wrapper.get<HTMLInputElement>('[aria-label="机器 1 DI 通道"]')
+    expect(input.attributes('type')).toBe('text')
+    expect(input.attributes('aria-invalid')).toBe('true')
+    expect(input.element.value).toBe('NaN')
+    await input.setValue('0')
+    expect(input.attributes('type')).toBe('number')
+    expect(input.attributes('aria-invalid')).toBe('false')
   })
 
   it('运行时保留草稿和保存锁，保存期间禁用整个表单且阻止重复提交', async () => {
