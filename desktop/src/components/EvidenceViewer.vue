@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import {
   ChevronLeft,
@@ -15,13 +15,20 @@ import type { EvidencePage } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import AuthenticatedImage from './AuthenticatedImage.vue'
 import StatePanel from './StatePanel.vue'
-const props = withDefaults(defineProps<{ sessionId: string; active?: boolean }>(), { active: true })
+import AppDialog from './AppDialog.vue'
+const props = withDefaults(
+  defineProps<{ sessionId: string; active?: boolean; compact?: boolean }>(),
+  { active: true, compact: false },
+)
 const request = useRequest<EvidencePage>()
 const { data, loading, error } = request
 const page = ref(1)
 const selected = ref(0)
 const zoom = ref(1)
 const folderError = ref('')
+const expanded = ref(false)
+const viewActive = ref(true)
+let folderSequence = 0
 const currentImage = computed(() => data.value?.images[selected.value])
 const native = isTauri()
 const stateMessages: Record<string, string> = {
@@ -36,6 +43,7 @@ const stateMessages: Record<string, string> = {
  * Returns: Promise<void>；仅当前请求更新列表。
  */
 async function load(target = page.value, index = 0) {
+  if (!props.active || !viewActive.value || !props.sessionId) return
   page.value = target
   selected.value = index
   zoom.value = 1
@@ -55,7 +63,7 @@ async function load(target = page.value, index = 0) {
  * Returns: Promise<void>；更新页码或当前图片。
  */
 async function move(direction: number) {
-  if (!data.value || loading.value) return
+  if (!props.active || !viewActive.value || !data.value || loading.value) return
   const next = selected.value + direction
   if (next < 0 && page.value > 1) await load(page.value - 1, -1)
   else if (next >= data.value.images.length && page.value < data.value.total_pages)
@@ -71,17 +79,48 @@ async function move(direction: number) {
  * Returns: Promise<void>；失败时显示 folderError。
  */
 async function openFolder() {
+  if (!props.active || !viewActive.value || !props.sessionId) return
+  const current = ++folderSequence
   folderError.value = ''
   try {
     await invoke('open_evidence_folder', { sessionId: props.sessionId })
   } catch (failure) {
-    folderError.value = errorText(failure)
+    if (current === folderSequence) folderError.value = errorText(failure)
   }
 }
+/**
+ * 将点击的缩略图作为大图弹窗的当前图片。
+ * Args:
+ *   index: 当前页内的图片位置。
+ * Returns:
+ *   undefined // 弹窗显示所选图片，缩放恢复为 100%
+ */
+function expandImage(index: number) {
+  if (!props.active || !viewActive.value || loading.value) return
+  selected.value = index
+  zoom.value = 1
+  expanded.value = true
+}
+/**
+ * 关闭大图弹窗，并将预览恢复到第一页。
+ * Args:
+ *   open: 弹窗请求的新开关状态。
+ * Returns:
+ *   undefined // 弹窗关闭，分页读取已取消或恢复第一页
+ */
+function closeExpanded(open: boolean) {
+  if (open) return
+  expanded.value = false
+  request.cancel()
+  if (page.value !== 1 || !data.value) void load(1)
+}
+
 watch(
   () => [props.sessionId, props.active],
   () => {
     request.cancel()
+    folderSequence++
+    expanded.value = false
     data.value = null
     page.value = 1
     selected.value = 0
@@ -90,10 +129,86 @@ watch(
   },
   { immediate: true },
 )
-onBeforeUnmount(request.cancel)
+// 缓存页面离开时关闭浮层，并使未完成的目录操作失效。
+onDeactivated(() => {
+  viewActive.value = false
+  expanded.value = false
+  folderSequence++
+  folderError.value = ''
+  request.cancel()
+})
+// 返回缓存页面时重新读取第一页缩略图。
+onActivated(() => {
+  if (!viewActive.value) {
+    viewActive.value = true
+    void load(1)
+  }
+})
+onBeforeUnmount(() => {
+  folderSequence++
+  request.cancel()
+})
 </script>
 <template>
-  <section class="evidence-viewer" aria-label="证据图片">
+  <section v-if="compact" class="evidence-preview" aria-label="证据图片预览">
+    <div class="evidence-preview-row">
+      <div class="evidence-preview-content">
+        <StatePanel
+          :loading="loading"
+          :error="error"
+          :empty="Boolean(data && !data.images.length)"
+          :title="data ? stateMessages[data.state] || '当前没有证据图片' : ''"
+          description="测量记录仍然保留，可刷新列表或检查证据目录。"
+          @retry="load(1)"
+        />
+        <div v-if="data?.images.length && !loading && !error" class="evidence-preview-grid">
+          <button
+            v-for="(image, index) in data.images.slice(0, 4)"
+            :key="image.image_id"
+            class="evidence-thumbnail"
+            :aria-label="`查看证据图片 ${image.filename}`"
+            :title="image.filename"
+            @click="expandImage(index)"
+          >
+            <AuthenticatedImage
+              :path="image.thumbnail_url"
+              :alt="image.filename"
+              :active="active && viewActive"
+              :retryable="false"
+            />
+          </button>
+        </div>
+        <button
+          v-if="data && !data.images.length && !loading && !error"
+          class="text-button"
+          @click="load(1)"
+        >
+          刷新图片列表
+        </button>
+      </div>
+      <button
+        v-if="native && data && data.state !== 'missing_directory'"
+        class="icon-button evidence-folder-button"
+        aria-label="打开证据文件夹"
+        title="打开证据文件夹"
+        :disabled="!active || !viewActive"
+        @click="openFolder"
+      >
+        <FolderOpen :size="22" />
+      </button>
+    </div>
+    <p v-if="folderError" class="inline-error" role="alert">{{ folderError }}</p>
+  </section>
+  <component
+    :is="compact ? AppDialog : 'section'"
+    v-if="!compact || expanded"
+    v-bind="
+      compact
+        ? { open: expanded, title: '证据图片', wide: true }
+        : { class: 'evidence-viewer', 'aria-label': '证据图片' }
+    "
+    @update:open="closeExpanded"
+  >
     <div class="evidence-toolbar">
       <span
         ><Image :size="15" />{{
@@ -133,7 +248,7 @@ onBeforeUnmount(request.cancel)
           <AuthenticatedImage
             :path="currentImage.url"
             :alt="currentImage.filename"
-            :active="active"
+            :active="active && viewActive"
           />
         </div>
       </div>
@@ -193,5 +308,56 @@ onBeforeUnmount(request.cancel)
         </button>
       </div></template
     >
-  </section>
+  </component>
 </template>
+
+<style scoped>
+/* 证据缩略图保留四列，右侧文件夹按钮垂直居中。 */
+.evidence-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.evidence-preview-content {
+  flex: 1;
+  min-width: 0;
+}
+.evidence-preview-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.evidence-thumbnail {
+  min-width: 0;
+  height: 120px;
+  padding: 10px;
+  overflow: hidden;
+  border: 1px solid #e6ecf3;
+  border-radius: 8px;
+  background: #f8fafd;
+}
+.evidence-thumbnail:hover {
+  border-color: #a8bfdc;
+  background: #f0f5fc;
+}
+.evidence-thumbnail :deep(.authenticated-image) {
+  min-height: 0;
+  height: 100%;
+}
+.evidence-thumbnail :deep(.image-placeholder) {
+  min-width: 0;
+  min-height: 0;
+  padding: 4px;
+  overflow-wrap: anywhere;
+  font-size: 10px;
+}
+.evidence-folder-button {
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  align-self: center;
+}
+.evidence-preview-content > .text-button {
+  margin-top: 8px;
+}
+</style>

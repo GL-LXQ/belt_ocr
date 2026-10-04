@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onDeactivated, reactive, ref, watch } from 'vue'
-import { ArrowUpRight, Check, FileCheck, ScanText, Images, AlertTriangle } from 'lucide-vue-next'
-import { TabsRoot, TabsList, TabsTrigger, TabsContent } from 'reka-ui'
+import { ChevronRight, Check, Copy } from 'lucide-vue-next'
 import { api, errorText } from '../lib/api'
 import {
   effectiveLines,
@@ -22,16 +21,33 @@ const { filters, machines, page, data, loading, error, load, search, reset } = u
 const selectedId = ref('')
 const detail = useRequest<{ record: Measurement | null }>()
 const record = computed(() => detail.data.value?.record)
-const tab = ref('result')
-const drafts = reactive<Record<string, { edit: boolean; text: string; initialized: boolean }>>({})
+const drafts = reactive<Record<string, { text: string; initialized: boolean }>>({})
 const saving = ref(false)
 const saveError = ref('')
 const saveMessage = ref('')
+const copyError = ref('')
+const copyMessage = ref('')
 const draft = computed(() => drafts[selectedId.value])
+const pending = computed(() => record.value && reviewStatus(record.value) === 'pending')
+let detailSequence = 0
+let copySequence = 0
 onDeactivated(() => {
   selectedId.value = ''
 })
-const pending = computed(() => record.value && reviewStatus(record.value) === 'pending')
+/**
+ * 将前两行最终文字整理为单行列表摘要。
+ * Args: value: 当前测量记录。
+ * Returns: 'ABC；DEF…' // 超过两行或 60 字时显示省略号，无文字显示 '--'
+ */
+function summarizeRecord(value: Measurement) {
+  const lines = effectiveLines(value)
+  const summary =
+    lines
+      .slice(0, 2)
+      .map((line) => line.replace(/\n/g, ' '))
+      .join('；') || '--'
+  return lines.length > 2 || summary.length > 60 ? `${summary.slice(0, 59)}…` : summary
+}
 /**
  * 重新读取当前周期的完整测量记录。
  * Args: 无。
@@ -43,27 +59,37 @@ async function readDetail() {
   await detail.run((signal) => api(`/records/${encodeURIComponent(id)}`, { signal }), true)
 }
 watch(selectedId, (id) => {
+  // 切换或关闭详情时清除反馈并取消旧读取。
+  detailSequence += 1
+  copySequence += 1
   saveError.value = ''
   saveMessage.value = ''
-  tab.value = 'result'
+  copyError.value = ''
+  copyMessage.value = ''
   detail.cancel()
   detail.data.value = null
   if (id) {
-    drafts[id] ??= { edit: false, text: '', initialized: false }
+    drafts[id] ??= { text: '', initialized: false }
     void readDetail()
   }
 })
 watch(record, (value) => {
+  // 每条记录只初始化一次草稿，重新打开时保留用户编辑。
   if (value && drafts[value.session_id] && !drafts[value.session_id].initialized) {
     drafts[value.session_id].text = effectiveLines(value).join('\n')
     drafts[value.session_id].initialized = true
   }
 })
-/** 服务端执行文字规范化与一次性复核校验。Args: 无。Returns: 无。 */
-async function completeReview() {
-  if (!record.value || !draft.value || saving.value) return
+/**
+ * 保存修正文字或确认原始结果，由服务端完成一次性复核校验。
+ * Args: useEditedText: true 保存编辑文字，false 确认原始结果。
+ * Returns: Promise<void>；保存成功后刷新当前详情和历史列表，失败保留草稿。
+ */
+async function completeReview(useEditedText: boolean) {
+  if (!record.value || !draft.value || !pending.value || saving.value) return
   const id = record.value.session_id
-  const editedText = draft.value.edit ? draft.value.text : null
+  const currentDetail = detailSequence
+  const editedText = useEditedText ? draft.value.text : null
   saving.value = true
   saveError.value = ''
   saveMessage.value = ''
@@ -72,21 +98,40 @@ async function completeReview() {
       method: 'POST',
       body: JSON.stringify({ edited_text: editedText }),
     })
+    // 同一记录再次打开时同步已保存状态，只保留当前操作的反馈。
     if (selectedId.value === id) {
-      saveMessage.value = '复核结果已保存。'
+      if (currentDetail === detailSequence) saveMessage.value = '复核结果已保存。'
       await readDetail()
     }
     await load()
   } catch (failure) {
-    if (selectedId.value === id) saveError.value = errorText(failure)
+    if (selectedId.value === id && currentDetail === detailSequence)
+      saveError.value = errorText(failure)
   } finally {
     saving.value = false
+  }
+}
+/**
+ * 复制当前记录的完整周期编号。
+ * Args: 无。
+ * Returns: Promise<void>；在当前详情显示复制成功或错误提示。
+ */
+async function copySessionId() {
+  if (!record.value) return
+  const currentCopy = ++copySequence
+  copyMessage.value = ''
+  copyError.value = ''
+  try {
+    await navigator.clipboard.writeText(record.value.session_id)
+    if (currentCopy === copySequence) copyMessage.value = 'Session ID 已复制。'
+  } catch (failure) {
+    if (currentCopy === copySequence) copyError.value = `无法复制：${errorText(failure)}`
   }
 }
 </script>
 <template>
   <div class="page-stack">
-    <p class="page-description">查找每轮测量的正式结果、频率与证据，完成需要人工确认的记录。</p>
+    <p class="page-description">从皮带文字，找到每一次测量</p>
     <RecordFilters
       v-model="filters"
       :machines="machines"
@@ -94,30 +139,15 @@ async function completeReview() {
       @search="search"
       @reset="reset"
     />
-    <section class="panel table-panel history-results" aria-labelledby="history-results-title">
-      <div class="table-heading">
-        <h2 id="history-results-title">测量记录</h2>
-        <span>{{ data?.total ?? '—' }} 条记录</span>
-      </div>
-      <StatePanel
-        :loading="loading"
-        :error="error"
-        :empty="Boolean(data && !data.records.length)"
-        @retry="load()"
-      />
-      <div
-        v-if="data?.records.length && !loading && !error"
-        class="table-scroll"
-        tabindex="0"
-        aria-label="测量记录表，可横向滚动"
-      >
+    <section class="panel table-panel history-results" aria-label="历史记录">
+      <div class="table-scroll" tabindex="0" aria-label="测量记录表，可横向滚动">
         <table class="history-table">
           <caption class="sr-only">
-            完成时间、机器、识别文字、频率与复核状态
+            机器、时间、OCR 结果摘要、最终频率、状态与操作
           </caption>
           <colgroup>
-            <col class="history-column-time" />
             <col class="history-column-machine" />
+            <col class="history-column-time" />
             <col />
             <col class="history-column-frequency" />
             <col class="history-column-review" />
@@ -125,238 +155,494 @@ async function completeReview() {
           </colgroup>
           <thead>
             <tr>
-              <th scope="col">完成时间 / 周期</th>
               <th scope="col">机器</th>
-              <th scope="col">识别文字</th>
-              <th scope="col" class="numeric">频率 / Hz</th>
-              <th scope="col">复核状态</th>
-              <th scope="col"><span class="sr-only">操作</span></th>
+              <th scope="col">时间</th>
+              <th scope="col">OCR 结果摘要</th>
+              <th scope="col">最终频率</th>
+              <th scope="col">状态</th>
+              <th scope="col">操作</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody v-if="data?.records.length && !loading && !error">
             <tr v-for="item in data.records" :key="item.session_id">
-              <td>
-                <time>{{ formatDate(item.finish_time) }}</time
-                ><span class="table-subtitle mono" :title="item.session_id">{{
-                  item.session_id
-                }}</span>
+              <td class="history-machine-name" :title="item.machine_name">
+                {{ item.machine_name }}
               </td>
-              <td>
-                <strong class="history-machine-name" :title="item.machine_name">{{
-                  item.machine_name
-                }}</strong
-                ><span class="table-subtitle">机器 {{ item.machine_id }}</span>
+              <td :title="formatDate(item.finish_time)">
+                <time>{{ formatDate(item.finish_time) }}</time>
               </td>
-              <td class="record-lines">
-                <code
-                  v-for="(line, index) in effectiveLines(item).slice(0, 2)"
-                  :key="index"
-                  :title="line"
-                  >{{ line }}</code
-                ><span v-if="!effectiveLines(item).length" class="muted">暂无文字</span
-                ><small v-if="effectiveLines(item).length > 2"
-                  >另有 {{ effectiveLines(item).length - 2 }} 行</small
-                >
+              <td class="history-record-summary" :title="effectiveLines(item).join('\n')">
+                {{ summarizeRecord(item) }}
               </td>
-              <td class="numeric mono">{{ formatFrequency(item.final_frequency_hz) }}</td>
-              <td>
+              <td class="history-frequency">
+                {{ formatFrequency(item.final_frequency_hz)
+                }}<template v-if="item.final_frequency_hz != null"> Hz</template>
+              </td>
+              <td class="history-status">
                 <span class="badge" :class="reviewStatus(item)">{{
                   reviewLabels[reviewStatus(item)]
                 }}</span>
               </td>
               <td>
                 <button
-                  class="icon-button"
+                  class="button ghost small history-view-button"
                   :aria-label="`查看测量 ${item.session_id}`"
                   @click="selectedId = item.session_id"
                 >
-                  <ArrowUpRight :size="18" />
+                  查看 <ChevronRight :size="14" />
                 </button>
+              </td>
+            </tr>
+          </tbody>
+          <tbody v-else>
+            <tr>
+              <td colspan="6" class="history-status-cell">
+                <StatePanel
+                  :loading="loading"
+                  :error="error"
+                  :empty="Boolean(data && !data.records.length)"
+                  title="当前条件下没有历史记录"
+                  @retry="load()"
+                />
               </td>
             </tr>
           </tbody>
         </table>
       </div>
       <PaginationBar
-        v-if="data"
+        v-if="data && !loading && !error"
         :page="page"
         :pages="data.total_pages"
         :total="data.total"
         :loading="loading"
         @change="load"
       />
+      <div v-else class="pagination history-record-count">— 条记录</div>
     </section>
     <AppDialog
       :open="Boolean(selectedId)"
-      title="测量详情"
-      :description="
-        record
-          ? `${record.machine_name} · ${formatDate(record.finish_time)}`
-          : '读取完整测量信息与证据'
-      "
-      wide
-      @update:open="
-        ($event) => {
-          if (!$event) selectedId = ''
-        }
-      "
-      ><StatePanel
-        :loading="detail.loading.value"
-        :error="detail.error.value"
-        :empty="Boolean(detail.data.value && !record)"
-        title="记录已不存在"
-        @retry="readDetail" /><template v-if="record"
-        ><div class="detail-summary">
-          <span class="session-caption mono">{{ record.session_id }}</span
-          ><span class="badge" :class="reviewStatus(record)">{{
-            reviewLabels[reviewStatus(record)]
-          }}</span>
-        </div>
-        <TabsRoot v-model="tab"
-          ><TabsList class="tabs" aria-label="测量详情内容"
-            ><TabsTrigger value="result"><ScanText :size="16" />识别与复核</TabsTrigger
-            ><TabsTrigger value="evidence"><Images :size="16" />图片证据</TabsTrigger></TabsList
-          ><TabsContent value="result"
-            ><div class="detail-stat-grid">
-              <div>
-                <span>最终频率</span
-                ><strong>{{ formatFrequency(record.final_frequency_hz) }}<small> Hz</small></strong>
-              </div>
-              <div>
-                <span>开始时间</span>
-                <p>{{ formatDate(record.start_time) }}</p>
-              </div>
-              <div>
-                <span>完成时间</span>
-                <p>{{ formatDate(record.finish_time) }}</p>
-              </div>
+      title="记录详情"
+      content-class="history-record-dialog"
+      @update:open="!$event && (selectedId = '')"
+    >
+      <template #heading-actions>
+        <span v-if="record" class="badge history-detail-status" :class="reviewStatus(record)">{{
+          reviewLabels[reviewStatus(record)]
+        }}</span>
+      </template>
+      <div class="history-detail-scroll">
+        <StatePanel
+          :loading="detail.loading.value"
+          :error="detail.error.value"
+          :empty="Boolean(detail.data.value && !record)"
+          title="记录已不存在"
+          @retry="readDetail"
+        />
+        <template v-if="record">
+          <section class="history-summary-card" aria-label="测量摘要">
+            <div class="history-summary-machine">
+              <h3>{{ record.machine_name }}</h3>
+              <time>{{ formatDate(record.finish_time) }}</time>
             </div>
-            <section class="result-block">
-              <h3>正式 OCR 结果</h3>
-              <div class="ocr-lines">
-                <code v-for="(line, index) in record.recognized_lines" :key="index">{{
-                  line
-                }}</code>
-                <p v-if="!record.recognized_lines.length" class="muted">未保存正式识别文字</p>
-              </div>
-            </section>
-            <section v-if="record.reviewed_at" class="result-block">
-              <h3>人工复核结果</h3>
-              <div v-if="record.reviewed_lines !== null" class="ocr-lines">
-                <code v-for="(line, index) in record.reviewed_lines" :key="index">{{ line }}</code>
-              </div>
-              <p v-else>已确认原始 OCR 结果</p>
-              <p class="muted">复核时间 {{ formatDate(record.reviewed_at) }}</p>
-            </section>
-            <div v-if="pending && draft" class="review-panel">
-              <div class="notice warning">
-                <AlertTriangle :size="17" /><span>{{
-                  record.review_reason || '本轮结果需要人工确认。请结合证据图片检查。'
-                }}</span>
-              </div>
-              <label class="check-label"
-                ><input
-                  v-model="draft.edit"
-                  type="checkbox"
-                  :disabled="saving"
-                />手动修正识别文字</label
-              ><label v-if="draft.edit" class="field-label"
-                >复核文字（每行一条）<textarea
-                  v-model="draft.text"
-                  :disabled="saving"
-                  rows="5"
-                  spellcheck="false"
-                  class="mono"
-                  placeholder="输入已核实的文字"
-                /><small>保存时由后端去除空白并转为大写。</small></label
+            <div class="history-summary-frequency">
+              <span>最终频率</span>
+              <strong
+                >{{ formatFrequency(record.final_frequency_hz)
+                }}<small v-if="record.final_frequency_hz != null"> Hz</small></strong
               >
-              <p v-else class="muted">将确认当前正式 OCR 结果，保留原始文字。</p>
-              <p v-if="saveError" class="inline-error" role="alert">{{ saveError }}</p>
-              <button class="button primary" :disabled="saving" @click="completeReview">
-                <FileCheck :size="16" />{{
-                  saving ? '正在保存' : draft.edit ? '保存修正并完成复核' : '确认原结果并完成复核'
-                }}
+            </div>
+          </section>
+          <div class="history-result-cards">
+            <section class="history-result-card history-original-result">
+              <h3>OCR 识别结果</h3>
+              <p class="history-result-text">{{ record.recognized_lines.join('\n') || '--' }}</p>
+            </section>
+            <section v-if="record.reviewed_at" class="history-result-card history-final-result">
+              <div class="history-result-heading">
+                <h3>人工最终结果</h3>
+                <span><Check :size="14" />已确认</span>
+              </div>
+              <p class="history-result-text">{{ effectiveLines(record).join('\n') || '--' }}</p>
+            </section>
+          </div>
+          <section v-if="record.needs_review" class="history-review-reason">
+            <h3>复核原因</h3>
+            <p>{{ record.review_reason || '--' }}</p>
+          </section>
+          <section
+            v-if="pending && draft"
+            class="history-review-editor"
+            aria-labelledby="history-review-title"
+          >
+            <h3 id="history-review-title">人工复核</h3>
+            <label for="history-review-text">可修正 OCR 结果，每行一条</label>
+            <textarea
+              id="history-review-text"
+              v-model="draft.text"
+              :disabled="saving"
+              spellcheck="false"
+              placeholder="输入已核实的文字"
+            />
+            <p v-if="saveError" class="inline-error" role="alert">{{ saveError }}</p>
+            <div class="history-review-actions">
+              <button class="button secondary" :disabled="saving" @click="completeReview(false)">
+                确认无误
+              </button>
+              <button class="button primary" :disabled="saving" @click="completeReview(true)">
+                {{ saving ? '正在保存' : '保存并完成复核' }}
               </button>
             </div>
-            <p v-if="saveMessage" class="notice success" role="status">
-              <Check :size="16" />{{ saveMessage }}
-            </p></TabsContent
-          ><TabsContent value="evidence"
-            ><EvidenceViewer
-              :session-id="record.session_id"
-              :active="tab === 'evidence'" /></TabsContent></TabsRoot></template
-    ></AppDialog>
+          </section>
+          <p v-if="saveMessage" class="notice success" role="status">
+            <Check :size="16" />{{ saveMessage }}
+          </p>
+          <EvidenceViewer :key="record.session_id" :session-id="record.session_id" compact />
+          <dl class="history-record-meta" aria-label="记录信息">
+            <div class="history-session-meta">
+              <dt>Session ID</dt>
+              <dd>
+                <span>{{ record.session_id }}</span
+                ><button class="icon-button" aria-label="复制 Session ID" @click="copySessionId">
+                  <Copy :size="14" />
+                </button>
+              </dd>
+            </div>
+            <div v-if="record.reviewed_at" class="history-reviewed-meta">
+              <dt>复核时间</dt>
+              <dd>{{ formatDate(record.reviewed_at) }}</dd>
+            </div>
+            <div class="history-start-meta">
+              <dt>开始时间</dt>
+              <dd>{{ formatDate(record.start_time) }}</dd>
+            </div>
+            <div class="history-finish-meta">
+              <dt>结束时间</dt>
+              <dd>{{ formatDate(record.finish_time) }}</dd>
+            </div>
+            <div class="history-directory-meta">
+              <dt>证据目录</dt>
+              <dd>{{ record.evidence_directory || '--' }}</dd>
+            </div>
+          </dl>
+          <p v-if="copyMessage" class="notice success" role="status">
+            <Check :size="15" />{{ copyMessage }}
+          </p>
+          <p v-if="copyError" class="inline-error" role="alert">{{ copyError }}</p>
+        </template>
+      </div>
+      <div class="dialog-actions history-detail-actions">
+        <button class="button secondary" @click="selectedId = ''">关闭</button>
+      </div>
+    </AppDialog>
   </div>
 </template>
 
 <style scoped>
-/* 历史表格固定关键列宽，长字段在详情入口旁保留完整提示。 */
-.history-results .table-heading {
-  gap: 16px;
-  padding: 16px 18px;
-}
-.history-results .table-heading > span {
-  flex: none;
+/* 恢复机器在前的六列表格、单行摘要和紧凑行高。 */
+.history-results {
+  padding: 12px 16px 0;
 }
 .history-table {
   table-layout: fixed;
   min-width: 880px;
 }
-.history-column-time {
-  width: 188px;
-}
 .history-column-machine {
-  width: 144px;
+  width: 140px;
+}
+.history-column-time {
+  width: 170px;
 }
 .history-column-frequency {
-  width: 108px;
+  width: 110px;
 }
 .history-column-review {
-  width: 104px;
+  width: 100px;
 }
 .history-column-actions {
-  width: 68px;
+  width: 80px;
 }
 .history-table th {
-  padding: 12px 16px;
+  height: 44px;
+  padding: 10px 8px;
   font-size: 12px;
 }
 .history-table td {
-  padding: 12px 16px;
-  height: 72px;
-}
-.history-table td:last-child {
-  padding: 12px;
-  text-align: center;
-}
-.history-machine-name {
-  display: block;
+  height: 58px;
+  padding: 10px 8px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.history-table .table-subtitle,
-.history-table .record-lines code {
-  max-width: none;
+.history-machine-name,
+.history-record-summary {
+  font-weight: 500;
+  color: #25313f;
 }
+.history-frequency,
 .history-table time {
   font-variant-numeric: tabular-nums;
 }
+.history-table th:nth-last-child(-n + 2),
+.history-status,
+.history-table td:last-child {
+  text-align: center;
+}
+.history-view-button {
+  padding: 6px 8px;
+  gap: 2px;
+  color: #4f7fc8;
+}
+.history-table .history-status-cell {
+  padding: 0;
+  white-space: normal;
+}
 .history-results :deep(.pagination) {
-  padding: 12px 18px;
+  padding: 12px 8px;
 }
-/* 详情中的周期、状态和时间在窄窗口内保持独立可读。 */
-.detail-summary {
-  align-items: flex-start;
+.history-record-count {
+  min-height: 54px;
 }
-.detail-summary .session-caption,
-.detail-stat-grid > div {
-  min-width: 0;
+/* 详情标题和底部关闭固定，卡片正文在同一区域滚动。 */
+:global(.dialog-panel.history-record-dialog) {
+  width: min(800px, calc(100vw - 40px));
+  height: min(740px, calc(100dvh - 80px));
+  max-height: calc(100dvh - 40px);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 24px;
+  overflow: hidden;
 }
-.detail-summary .badge {
+:global(.history-record-dialog .dialog-heading) {
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 0;
   flex: none;
 }
-.detail-stat-grid p {
+:global(.history-record-dialog .dialog-heading > div:first-child) {
+  margin-right: auto;
+}
+.history-detail-status {
+  flex: none;
+}
+.history-detail-scroll {
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  overflow-y: auto;
+  padding-right: 8px;
+}
+.history-detail-scroll > * {
+  flex-shrink: 0;
+}
+.history-detail-actions {
+  flex: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+/* 摘要卡左侧显示机器和完成时间，右侧突出最终频率。 */
+.history-summary-card,
+.history-record-meta {
+  padding: 16px 18px;
+  border: 1px solid #eef1f5;
+  border-radius: 12px;
+  background: #f7f9fc;
+}
+.history-summary-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+}
+.history-summary-machine {
+  min-width: 0;
+}
+.history-summary-machine h3 {
+  margin: 0 0 4px;
+  font-size: 20px;
+  font-weight: 600;
   overflow-wrap: anywhere;
-  font-variant-numeric: tabular-nums;
+}
+.history-summary-machine time,
+.history-summary-frequency > span {
+  font-size: 12px;
+  color: var(--muted);
+}
+.history-summary-frequency {
+  flex: none;
+  text-align: right;
+}
+.history-summary-frequency strong {
+  display: block;
+  margin-top: 4px;
+  font-size: 28px;
+  font-weight: 600;
+}
+.history-summary-frequency small {
+  font-size: inherit;
+}
+/* 原始结果与已确认人工结果并排展示，长文本在卡片内换行。 */
+.history-result-cards {
+  display: flex;
+  gap: 12px;
+}
+.history-result-card {
+  flex: 1;
+  min-width: 0;
+  padding: 16px 18px;
+  border: 1px solid #eceef2;
+  border-radius: 12px;
+  background: #f7f8fa;
+}
+.history-final-result {
+  border-color: #dce8fa;
+  background: #f4f8ff;
+}
+.history-result-card h3,
+.history-review-reason h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+}
+.history-result-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.history-result-heading > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+  color: #2462a8;
+}
+.history-result-text {
+  margin: 12px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.history-review-reason {
+  padding: 16px 18px;
+  border: 1px solid #f3e4b8;
+  border-radius: 12px;
+  background: #fff9eb;
+}
+.history-review-reason h3 {
+  color: #a15c00;
+  font-weight: 600;
+}
+.history-review-reason p {
+  margin: 10px 0 0;
+  color: #6f5215;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* 待复核记录直接显示编辑框与两种独立提交操作。 */
+.history-review-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.history-review-editor h3 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+.history-review-editor label {
+  color: var(--muted);
+  font-size: 12px;
+}
+.history-review-editor textarea {
+  height: 125px;
+  min-height: 125px;
+  resize: vertical;
+}
+.history-review-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+/* 底部记录信息保持两列，证据目录占满一行。 */
+.history-record-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0;
+  font-size: 12px;
+}
+.history-record-meta > div {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+.history-record-meta dt {
+  color: var(--muted);
+}
+.history-record-meta dd {
+  margin: 0;
+  color: #344054;
+  overflow-wrap: anywhere;
+}
+.history-session-meta dd {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.history-session-meta dd > span {
+  min-width: 0;
+}
+.history-session-meta button {
+  flex: none;
+  width: 26px;
+  height: 26px;
+}
+.history-reviewed-meta {
+  grid-column: 2;
+  grid-row: 1;
+}
+.history-start-meta {
+  grid-column: 1;
+  grid-row: 2;
+}
+.history-finish-meta {
+  grid-column: 2;
+  grid-row: 2;
+}
+.history-record-meta .history-directory-meta {
+  grid-column: 1 / -1;
+}
+@media (max-width: 600px) {
+  :global(.dialog-panel.history-record-dialog) {
+    padding: 18px;
+    height: calc(100dvh - 40px);
+  }
+  .history-summary-card {
+    gap: 12px;
+  }
+  .history-summary-machine h3 {
+    font-size: 18px;
+  }
+  .history-summary-frequency strong {
+    font-size: 23px;
+  }
+  .history-result-cards {
+    flex-direction: column;
+  }
+  .history-record-meta {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .history-record-meta > div {
+    grid-column: 1;
+    grid-row: auto;
+  }
 }
 </style>

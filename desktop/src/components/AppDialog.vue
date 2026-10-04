@@ -33,6 +33,7 @@ defineEmits<{ 'update:open': [value: boolean] }>()
             }}</DialogDescription
             ><DialogDescription v-else class="sr-only">{{ title }}</DialogDescription>
           </div>
+          <slot name="heading-actions" />
           <DialogClose class="icon-button" aria-label="关闭对话框"><X :size="19" /></DialogClose>
         </div>
         <slot /> </DialogContent

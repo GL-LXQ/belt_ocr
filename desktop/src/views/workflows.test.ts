@@ -12,12 +12,12 @@ import AbnormalView from './AbnormalView.vue'
 import ImagesView from './ImagesView.vue'
 import RealtimeView from './RealtimeView.vue'
 
-// 只替换浮层容器，保留页面表单、标签页和证据组件的真实逻辑。
+// 只替换浮层容器，保留页面表单和证据组件的真实逻辑。
 const DialogHarness = defineComponent({
   props: ['open', 'title', 'description'],
   emits: ['update:open'],
   template: `<section v-if="open" role="dialog" :aria-label="title">
-    <h2>{{ title }}</h2><p>{{ description }}</p>
+    <h2>{{ title }}</h2><p>{{ description }}</p><slot name="heading-actions" />
     <button aria-label="关闭对话框" @click="$emit('update:open', false)">关闭</button>
     <slot />
   </section>`,
@@ -185,6 +185,15 @@ beforeEach(() => {
     if (url.pathname === '/api/v1/records/machines') {
       return createResponse({ machines: [{ machine_id: '1', machine_name: '一号机' }] })
     }
+    if (url.pathname.endsWith('/evidence'))
+      return createResponse({
+        images: [],
+        state: 'no_jpg',
+        count: 0,
+        page: 1,
+        page_size: 24,
+        total_pages: 1,
+      })
     throw new Error(`未配置接口：${url.pathname}${url.search}`)
   }
   vi.stubGlobal(
@@ -398,9 +407,8 @@ describe('历史页面工作流', () => {
     await flushPromises()
     await wrapper.get('[aria-label="查看测量 review-1"]').trigger('click')
     await flushPromises()
-    expect(requests.some((request) => request.url.pathname.endsWith('/evidence'))).toBe(false)
+    expect(requests.some((request) => request.url.pathname.endsWith('/evidence'))).toBe(true)
 
-    await wrapper.get('[role="dialog"] input[type="checkbox"]').setValue(true)
     await wrapper.get('textarea').setValue(' corrected \n second ')
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
     await wrapper.get('[aria-label="查看测量 review-1"]').trigger('click')
@@ -408,7 +416,7 @@ describe('历史页面工作流', () => {
     expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe(
       ' corrected \n second ',
     )
-    await getButton(wrapper, '保存修正并完成复核').trigger('click')
+    await getButton(wrapper, '保存并完成复核').trigger('click')
     await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('复核保存失败')
     expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe(
@@ -417,7 +425,7 @@ describe('历史页面工作流', () => {
 
     // 服务端接收原始草稿，前端不自行规范化复核结果。
     failSave = false
-    await getButton(wrapper, '保存修正并完成复核').trigger('click')
+    await getButton(wrapper, '保存并完成复核').trigger('click')
     await flushPromises()
     const reviewRequests = requests.filter((request) => request.url.pathname.endsWith('/review'))
     expect(reviewRequests).toHaveLength(2)
@@ -441,7 +449,6 @@ describe('历史页面工作流', () => {
     await flushPromises()
     await wrapper.get('[aria-label="查看测量 blank-draft"]').trigger('click')
     await flushPromises()
-    await wrapper.get('[role="dialog"] input[type="checkbox"]').setValue(true)
     await wrapper.get('textarea').setValue('')
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
     await wrapper.get('[aria-label="查看测量 blank-draft"]').trigger('click')
@@ -451,7 +458,7 @@ describe('历史页面工作流', () => {
 })
 
 describe('历史页面延迟读取与缓存', () => {
-  it('图片标签页首次激活才读取证据，返回识别页取消进行中的读取', async () => {
+  it('打开详情才读取内嵌证据，关闭详情取消进行中的读取', async () => {
     const record = createRecord('tab-evidence')
     const evidenceResponse = createDeferredResponse()
     const defaultRespond = respond
@@ -463,16 +470,14 @@ describe('历史页面延迟读取与缓存', () => {
     }
     const wrapper = mountPage(HistoryView)
     await flushPromises()
+    expect(requests.some((request) => request.url.pathname.endsWith('/evidence'))).toBe(false)
     await wrapper.get('[aria-label="查看测量 tab-evidence"]').trigger('click')
     await flushPromises()
-    expect(requests.some((request) => request.url.pathname.endsWith('/evidence'))).toBe(false)
+    expect(wrapper.text()).toContain('OCR 识别结果')
 
-    // 通过真实 Reka 标签页鼠标交互切换证据内容。
-    await getButton(wrapper, '图片证据').trigger('mousedown', { button: 0, ctrlKey: false })
-    await flushPromises()
     const evidenceRequest = requests.find((request) => request.url.pathname.endsWith('/evidence'))!
     expect(evidenceRequest.url.searchParams.get('page_size')).toBe('24')
-    await getButton(wrapper, '识别与复核').trigger('mousedown', { button: 0, ctrlKey: false })
+    await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
     await flushPromises()
     expect(evidenceRequest.options.signal?.aborted).toBe(true)
     evidenceResponse.resolve(
@@ -486,7 +491,7 @@ describe('历史页面延迟读取与缓存', () => {
       }),
     )
     await flushPromises()
-    expect(wrapper.text()).toContain('正式 OCR 结果')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
     expect(wrapper.find('[aria-label="证据图片"]').exists()).toBe(false)
   })
 
@@ -508,7 +513,6 @@ describe('历史页面延迟读取与缓存', () => {
     await flushPromises()
     await wrapper.get('[aria-label="查看测量 cached-review"]').trigger('click')
     await flushPromises()
-    await wrapper.get('[role="dialog"] input[type="checkbox"]').setValue(true)
     await wrapper.get('textarea').setValue('待核实的草稿')
     showHistory.value = false
     await flushPromises()

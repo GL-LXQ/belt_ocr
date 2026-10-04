@@ -1,0 +1,434 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { defineComponent, h, KeepAlive, ref } from 'vue'
+import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { configureApi } from '../lib/api'
+import type { EvidencePage } from '../lib/types'
+import EvidenceViewer from './EvidenceViewer.vue'
+import AppDialog from './AppDialog.vue'
+
+const desktop = vi.hoisted(() => ({ native: false, invoke: vi.fn() }))
+vi.mock('@tauri-apps/api/core', () => ({
+  isTauri: () => desktop.native,
+  invoke: desktop.invoke,
+}))
+
+// 保留大图弹窗的内容和关闭事件，替换浮层挂载容器。
+const DialogHarness = defineComponent({
+  props: ['open', 'title'],
+  emits: ['update:open'],
+  template: `<section v-if="open" role="dialog" :aria-label="title">
+    <button aria-label="关闭对话框" @click="$emit('update:open', false)">×</button>
+    <slot />
+  </section>`,
+})
+const wrappers: VueWrapper[] = []
+const requests: { url: URL; options: RequestInit }[] = []
+const createObjectURL = vi.fn()
+const revokeObjectURL = vi.fn()
+let respond: (url: URL) => Response | Promise<Response>
+
+/**
+ * 创建证据分页数据，图片名称和地址按位置递增。
+ * Args:
+ *   count: 证据图片总数。
+ *   page: 当前页码。
+ *   sessionId: 图片所属周期标识。
+ * Returns:
+ *   object // 证据分页数据
+ *     images // 当前页最多 24 张图片
+ *       image_id // 图片编号
+ *       filename // 原始文件名
+ *       url // 鉴权原图地址
+ *       thumbnail_url // 鉴权缩略图地址
+ *     state // available 或 no_jpg
+ *     count // 证据图片总数
+ *     page // 当前页码
+ *     page_size // 每页 24 张
+ *     total_pages // 总页数，至少一页
+ */
+function evidencePage(count = 6, page = 1, sessionId = 'session-one'): EvidencePage {
+  const start = (page - 1) * 24
+  return {
+    images: Array.from({ length: Math.min(24, Math.max(0, count - start)) }, (_, index) => {
+      const imageId = String(start + index + 1)
+      const path = `/api/v1/records/${encodeURIComponent(sessionId)}/evidence/${imageId}`
+      return {
+        image_id: imageId,
+        filename: `frame-${imageId}.jpg`,
+        url: path,
+        thumbnail_url: `${path}/thumbnail`,
+      }
+    }),
+    state: count ? 'available' : 'no_jpg',
+    count,
+    page,
+    page_size: 24,
+    total_pages: Math.max(1, Math.ceil(count / 24)),
+  }
+}
+
+/**
+ * 包装成功响应，沿用真实接口的响应结构。
+ * Args:
+ *   data: 本次请求返回的证据分页数据。
+ * Returns:
+ *   Response // JSON 成功响应
+ *     success // true
+ *     data // 传入的分页数据
+ *     message // 空字符串
+ */
+function success(data: EvidencePage) {
+  return new Response(JSON.stringify({ success: true, data, message: '' }))
+}
+
+/**
+ * 创建由测试控制完成时间的接口响应。
+ * Args:
+ *   无外部参数。
+ * Returns:
+ *   object // 延迟响应
+ *     promise // 等待接口完成
+ *     resolve // 返回给定响应
+ */
+function deferredResponse() {
+  let resolve!: (response: Response) => void
+  const promise = new Promise<Response>((complete) => {
+    resolve = complete
+  })
+  return { promise, resolve }
+}
+
+/**
+ * 挂载证据组件并登记卸载清理。
+ * Args:
+ *   props: 周期标识和可选的紧凑、激活状态。
+ * Returns:
+ *   VueWrapper // 可读取和操作组件 DOM 的包装器
+ */
+function mountViewer(props: { sessionId?: string; compact?: boolean; active?: boolean } = {}) {
+  const wrapper = mount(EvidenceViewer, {
+    props: { sessionId: 'session-one', ...props },
+    global: { stubs: { AppDialog: DialogHarness } },
+  })
+  wrappers.push(wrapper)
+  return wrapper
+}
+
+beforeEach(() => {
+  configureApi('http://127.0.0.1:8765', 'evidence-token')
+  requests.length = 0
+  desktop.native = false
+  desktop.invoke.mockReset().mockResolvedValue(undefined)
+  createObjectURL
+    .mockReset()
+    .mockImplementation(() => `blob:evidence-${createObjectURL.mock.calls.length}`)
+  revokeObjectURL.mockReset()
+  vi.stubGlobal(
+    'URL',
+    class extends URL {
+      static createObjectURL = createObjectURL
+      static revokeObjectURL = revokeObjectURL
+    },
+  )
+  respond = (url) =>
+    url.searchParams.has('page')
+      ? success(evidencePage())
+      : new Response(new Blob(['authenticated-image']))
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((input: string, options: RequestInit) => {
+      const url = new URL(input)
+      requests.push({ url, options })
+      return Promise.resolve(respond(url))
+    }),
+  )
+})
+
+afterEach(() => {
+  wrappers.splice(0).forEach((wrapper) => wrapper.unmount())
+  vi.unstubAllGlobals()
+})
+
+describe('历史记录紧凑证据预览', () => {
+  it('默认模式仍直接显示完整查看器并默认读取原图', async () => {
+    const wrapper = mountViewer()
+    await flushPromises()
+
+    expect(wrapper.get('.evidence-viewer').attributes('aria-label')).toBe('证据图片')
+    expect(wrapper.find('.evidence-preview').exists()).toBe(false)
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.find('.evidence-canvas').exists()).toBe(true)
+    expect(wrapper.get('.evidence-toolbar').text()).toContain('现存 6 张')
+    expect(wrapper.findAll('.evidence-file')).toHaveLength(6)
+    expect(wrapper.get('img').attributes('alt')).toBe('frame-1.jpg')
+    expect(requests.map(({ url }) => url.pathname)).toEqual([
+      '/api/v1/records/session-one/evidence',
+      '/api/v1/records/session-one/evidence/1',
+    ])
+    expect(wrapper.text()).toContain('在桌面应用中可直接打开本地证据目录。')
+  })
+
+  it('紧凑模式只加载最多四张鉴权缩略图，并隐藏完整查看器控件', async () => {
+    const wrapper = mountViewer({ compact: true })
+    await flushPromises()
+
+    expect(wrapper.findAll('.evidence-thumbnail')).toHaveLength(4)
+    expect(wrapper.findAll('img')).toHaveLength(4)
+    expect(wrapper.find('.evidence-toolbar').exists()).toBe(false)
+    expect(wrapper.find('.evidence-canvas').exists()).toBe(false)
+    expect(wrapper.find('.evidence-file-list').exists()).toBe(false)
+    expect(wrapper.find('.evidence-folder-button').exists()).toBe(false)
+    expect(requests.filter(({ url }) => !url.search).map(({ url }) => url.pathname)).toEqual([
+      '/api/v1/records/session-one/evidence/1/thumbnail',
+      '/api/v1/records/session-one/evidence/2/thumbnail',
+      '/api/v1/records/session-one/evidence/3/thumbnail',
+      '/api/v1/records/session-one/evidence/4/thumbnail',
+    ])
+    expect(
+      requests.every(
+        ({ options }) =>
+          (options.headers as Record<string, string>).Authorization === 'Bearer evidence-token',
+      ),
+    ).toBe(true)
+    expect(
+      wrapper.findAll('img').every((image) => image.attributes('src')?.startsWith('blob:')),
+    ).toBe(true)
+    expect(wrapper.find('.evidence-thumbnail button').exists()).toBe(false)
+  })
+
+  it('点击指定缩略图后保留文件名、键盘切图、缩放和文件列表，关闭时释放原图', async () => {
+    const wrapper = mountViewer({ compact: true })
+    await flushPromises()
+    await wrapper.findAll('.evidence-thumbnail')[2]!.trigger('click')
+    await flushPromises()
+    const dialog = wrapper.get('[role="dialog"]')
+
+    expect(dialog.get('.evidence-filename').text()).toBe('frame-3.jpg')
+    expect(dialog.get('.evidence-canvas img').attributes('alt')).toBe('frame-3.jpg')
+    expect(dialog.get('.evidence-controls').text()).toContain('3 / 6')
+    expect(dialog.findAll('.evidence-file')).toHaveLength(6)
+    await dialog.get('.evidence-canvas').trigger('keydown', { key: 'ArrowLeft' })
+    await flushPromises()
+    expect(dialog.get('.evidence-filename').text()).toBe('frame-2.jpg')
+    await dialog.get('.evidence-canvas').trigger('keydown', { key: 'ArrowRight' })
+    await dialog.get('[aria-label="放大图片"]').trigger('click')
+    await flushPromises()
+    expect(dialog.get('.evidence-controls').text()).toContain('125%')
+    expect(dialog.get('.evidence-zoom').attributes('style')).toContain('width: 125%')
+    const source = dialog.get('.evidence-canvas img').attributes('src')
+    await dialog.get('[aria-label="关闭对话框"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.findAll('.evidence-thumbnail')).toHaveLength(4)
+    expect(revokeObjectURL).toHaveBeenCalledWith(source)
+    expect(requests.filter(({ url }) => url.searchParams.has('page'))).toHaveLength(1)
+    await wrapper.findAll('.evidence-thumbnail')[0]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.evidence-controls').text()).toContain('100%')
+    expect(wrapper.get('.evidence-filename').text()).toBe('frame-1.jpg')
+  })
+
+  it('大图按 24 张跨页切换，关闭后恢复第一页的四张预览', async () => {
+    respond = (url) =>
+      url.searchParams.has('page')
+        ? success(evidencePage(25, Number(url.searchParams.get('page'))))
+        : new Response(new Blob(['image']))
+    const wrapper = mountViewer({ compact: true })
+    await flushPromises()
+    await wrapper.findAll('.evidence-thumbnail')[3]!.trigger('click')
+    await wrapper.findAll('.evidence-file')[23]!.trigger('click')
+    await wrapper.get('[aria-label="下一张图片"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.evidence-filename').text()).toBe('frame-25.jpg')
+    expect(wrapper.get('.evidence-controls').text()).toContain('25 / 25')
+    expect(wrapper.get('[aria-label="下一张图片"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('.evidence-canvas').trigger('keydown', { key: 'ArrowLeft' })
+    await flushPromises()
+    expect(wrapper.get('.evidence-filename').text()).toBe('frame-24.jpg')
+    await wrapper.get('[aria-label="下一张图片"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
+    await flushPromises()
+    expect(
+      wrapper.findAll('.evidence-thumbnail img').map((image) => image.attributes('alt')),
+    ).toEqual(['frame-1.jpg', 'frame-2.jpg', 'frame-3.jpg', 'frame-4.jpg'])
+    expect(
+      requests.filter(({ url }) => url.search).map(({ url }) => url.searchParams.get('page')),
+    ).toEqual(['1', '2', '1', '2', '1'])
+  })
+
+  it('原生文件夹按钮仅按周期标识调用，并显示系统错误', async () => {
+    desktop.native = true
+    desktop.invoke.mockRejectedValueOnce(new Error('目录打开失败'))
+    const sessionId = 'session/with spaces'
+    const wrapper = mountViewer({ sessionId, compact: true })
+    await flushPromises()
+    const button = wrapper.get('.evidence-folder-button')
+    expect(button.attributes('aria-label')).toBe('打开证据文件夹')
+    expect(button.text()).toBe('')
+    expect(requests[0]!.url.pathname).toContain('session%2Fwith%20spaces')
+    await button.trigger('click')
+    await flushPromises()
+    expect(desktop.invoke).toHaveBeenCalledWith('open_evidence_folder', { sessionId })
+    expect(wrapper.get('[role="alert"]').text()).toBe('目录打开失败')
+    await button.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  })
+
+  it.each([
+    ['no_jpg', '证据目录中没有 JPG / JPEG 图片', 0],
+    ['missing_directory', '证据目录不存在', null],
+    ['access_denied', '没有读取证据目录的权限', null],
+    ['read_error', '证据目录读取失败', null],
+  ])('保留 %s 的精确空状态，并允许重新读取', async (state, title, count) => {
+    desktop.native = true
+    respond = () => success({ ...evidencePage(0), state, count })
+    const wrapper = mountViewer({ compact: true })
+    await flushPromises()
+    expect(wrapper.get('[role="status"]').text()).toContain(title)
+    expect(wrapper.find('.evidence-folder-button').exists()).toBe(state !== 'missing_directory')
+    expect(wrapper.findAll('.evidence-thumbnail')).toHaveLength(0)
+    await wrapper.get('.text-button').trigger('click')
+    await flushPromises()
+    expect(requests).toHaveLength(2)
+  })
+
+  it('接口失败时显示错误并通过原有重试按钮恢复预览', async () => {
+    respond = () =>
+      new Response(JSON.stringify({ success: false, message: '证据服务不可用' }), { status: 503 })
+    const wrapper = mountViewer({ compact: true })
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('证据服务不可用')
+    respond = (url) => (url.search ? success(evidencePage(2)) : new Response(new Blob(['image'])))
+    await wrapper.get('[role="alert"] button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.findAll('.evidence-thumbnail')).toHaveLength(2)
+  })
+
+  it('缩略图错误不会嵌套重试按钮，大图仍提供鉴权重试', async () => {
+    respond = (url) => (url.search ? success(evidencePage(1)) : new Response('', { status: 404 }))
+    const wrapper = mountViewer({ compact: true })
+    await flushPromises()
+    expect(wrapper.get('.evidence-thumbnail').text()).toContain('404')
+    expect(wrapper.find('.evidence-thumbnail button').exists()).toBe(false)
+    await wrapper.get('.evidence-thumbnail').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.evidence-canvas .text-button').text()).toBe('重新读取')
+    respond = (url) =>
+      url.search ? success(evidencePage(1)) : new Response(new Blob(['recovered']))
+    await wrapper.get('.evidence-canvas .text-button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.evidence-canvas img').attributes('alt')).toBe('frame-1.jpg')
+  })
+
+  it('切换周期时关闭大图并忽略旧列表和旧目录操作的迟到结果', async () => {
+    desktop.native = true
+    const wrapper = mountViewer({ compact: true })
+    await flushPromises()
+    await wrapper.get('.evidence-thumbnail').trigger('click')
+    await flushPromises()
+    let rejectFolder!: (reason: Error) => void
+    desktop.invoke.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectFolder = reject
+        }),
+    )
+    await wrapper.get('.evidence-folder-button').trigger('click')
+    const pending = deferredResponse()
+    respond = (url) => (url.search ? pending.promise : new Response(new Blob(['image'])))
+    await wrapper.get('[aria-label="刷新图片列表"]').trigger('click')
+    const oldRequest = requests.filter(({ url }) => url.search).at(-1)!
+    respond = (url) =>
+      url.search
+        ? success(evidencePage(1, 1, 'session-two'))
+        : new Response(new Blob(['new-image']))
+    await wrapper.setProps({ sessionId: 'session-two' })
+    await flushPromises()
+    expect(oldRequest.options.signal?.aborted).toBe(true)
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    pending.resolve(success(evidencePage(6)))
+    rejectFolder(new Error('旧目录错误'))
+    await flushPromises()
+    expect(wrapper.findAll('.evidence-thumbnail')).toHaveLength(1)
+    expect(wrapper.text()).not.toContain('旧目录错误')
+    expect(requests.at(-1)!.url.pathname).toContain('session-two')
+  })
+
+  it('非激活状态不读取数据，失活时关闭弹窗并释放所有图片地址', async () => {
+    const wrapper = mountViewer({ compact: true, active: false })
+    await flushPromises()
+    expect(requests).toHaveLength(0)
+    await wrapper.setProps({ active: true })
+    await flushPromises()
+    await wrapper.get('.evidence-thumbnail').trigger('click')
+    await flushPromises()
+    const sources = wrapper.findAll('img').map((image) => image.attributes('src'))
+    const count = requests.length
+    await wrapper.setProps({ active: false })
+    await flushPromises()
+    expect(requests).toHaveLength(count)
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.find('img').exists()).toBe(false)
+    sources.forEach((source) => expect(revokeObjectURL).toHaveBeenCalledWith(source))
+  })
+
+  it('真实嵌套弹窗关闭大图时保留外层记录详情', async () => {
+    const parent = defineComponent({
+      components: { AppDialog, EvidenceViewer },
+      setup: () => ({ open: ref(true) }),
+      template: `<AppDialog v-model:open="open" title="记录详情">
+        <EvidenceViewer session-id="session-one" compact />
+      </AppDialog>`,
+    })
+    const wrapper = mount(parent, { attachTo: document.body })
+    wrappers.push(wrapper)
+    await flushPromises()
+    const body = new DOMWrapper(document.body)
+    await body.findAll('.evidence-thumbnail')[2]!.trigger('click')
+    await flushPromises()
+    expect(body.findAll('[role="dialog"]')).toHaveLength(2)
+    expect(body.get('.evidence-filename').text()).toBe('frame-3.jpg')
+    await body.findAll('[aria-label="关闭对话框"]')[1]!.trigger('click')
+    await flushPromises()
+    expect(body.findAll('[role="dialog"]')).toHaveLength(1)
+    expect(body.get('[role="dialog"]').text()).toContain('记录详情')
+    expect(body.find('.evidence-canvas').exists()).toBe(false)
+    await body.get('.evidence-thumbnail').trigger('click')
+    await flushPromises()
+    await body.get('.evidence-canvas').trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+    expect(body.findAll('[role="dialog"]')).toHaveLength(1)
+    expect(body.get('[role="dialog"]').text()).toContain('记录详情')
+  })
+
+  it('缓存页面失活时关闭弹窗，返回后恢复第一页预览', async () => {
+    const visible = ref(true)
+    const parent = defineComponent({
+      setup: () => () =>
+        h(
+          KeepAlive,
+          {},
+          {
+            default: () =>
+              visible.value ? h(EvidenceViewer, { sessionId: 'session-one', compact: true }) : null,
+          },
+        ),
+    })
+    const wrapper = mount(parent, { global: { stubs: { AppDialog: DialogHarness } } })
+    wrappers.push(wrapper)
+    await flushPromises()
+    await wrapper.get('.evidence-thumbnail').trigger('click')
+    await flushPromises()
+    visible.value = false
+    await flushPromises()
+    visible.value = true
+    await flushPromises()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.findAll('.evidence-thumbnail')).toHaveLength(4)
+    expect(requests.filter(({ url }) => url.search)).toHaveLength(2)
+  })
+})
