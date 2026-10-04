@@ -29,12 +29,12 @@ def summarize_failure(error: Exception) -> str:
     Returns:
         "OCR 识别超时"  # 提示使用的原因，完整首因另行保留
     """
-    if isinstance(error, OcrProcessError) and error.timed_out:
+    if isinstance(error, OcrProcessError):
         if error.phase == "initialization":
-            return "OCR 初始化超时"
+            return "OCR 初始化超时" if error.timed_out else "OCR 初始化失败"
         if error.phase == "idle":
-            return "OCR 进程响应超时"
-        return "OCR 识别超时"
+            return "OCR 进程响应超时" if error.timed_out else "OCR 进程异常"
+        return "OCR 识别超时" if error.timed_out else "OCR 识别执行失败"
     return str(error).strip() or type(error).__name__
 
 

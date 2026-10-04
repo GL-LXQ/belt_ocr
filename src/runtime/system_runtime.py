@@ -786,7 +786,10 @@ class SystemRuntime:
 
         # 在审计和资源释放前通知已有首因及清理状态。
         if self.notify_system_failure is not None:
-            self.notify_system_failure()
+            try:
+                self.notify_system_failure()
+            except Exception:
+                logger.exception("发布系统故障状态失败")
 
         if isinstance(error, OcrProcessError) and self.ocr_failure is None:
             self.ocr_failure = error

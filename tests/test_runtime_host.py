@@ -327,6 +327,52 @@ def test_machine_initial_display_fields():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("phase", "timed_out", "expected_summary"),
+    [
+        ("initialization", True, "OCR 初始化超时"),
+        ("execution", True, "OCR 识别超时"),
+        ("idle", True, "OCR 进程响应超时"),
+        ("initialization", False, "OCR 初始化失败"),
+        ("execution", False, "OCR 识别执行失败"),
+        ("idle", False, "OCR 进程异常"),
+        (None, False, "证据图片写入失败：磁盘空间不足"),
+    ],
+)
+async def test_failure_summary_preserves_complete_diagnostic(tmp_path, phase, timed_out, expected_summary):
+    """故障快照发布简短 OCR 原因并保留完整技术首因。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        phase: OCR 阶段，None 表示普通非 OCR 异常。
+        timed_out: 是否超过 OCR 硬期限。
+        expected_summary: 操作员应看到的简短原因。
+
+    Returns:
+        None  # 正式模型同时保留短原因和未经改写的技术诊断
+    """
+    from ocr.process import OcrProcessError
+
+    # 构造包含内部诊断的 OCR 异常或可读的非 OCR 异常。
+    runtime = FakeRuntime()
+    diagnostic = f"OCR {phase} 故障：OCR 返回请求或帧身份不匹配：request=7"
+    runtime.failure = OcrProcessError(diagnostic, phase=phase, timed_out=timed_out)
+    if phase is None:
+        diagnostic = "证据图片写入失败：磁盘空间不足"
+        runtime.failure = OSError(diagnostic)
+
+    # 经实际投递入口及正式模型验证对外故障字段。
+    host = create_host(tmp_path, runtime)
+    host.loop = asyncio.get_running_loop()
+    host.post_runtime_failure(runtime)
+    await asyncio.sleep(0)
+    model = RuntimeSnapshot.model_validate_json(RuntimeSnapshot.model_validate(host.snapshot()).model_dump_json())
+    assert model.failure_summary == expected_summary
+    assert model.failure == diagnostic
+    assert model.status == "stopping"
+
+
+@pytest.mark.asyncio
 async def test_warning_versions_count_notifications_and_reset_before_start(tmp_path, isolated_ownership):
     """同文案拒收递增版本，重复快照保留版本，新运行先清空旧事件。
 

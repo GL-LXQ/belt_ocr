@@ -64,6 +64,47 @@ async def test_system_failure_stops_signals_and_schedules_shutdown_once(
 
 
 @pytest.mark.asyncio
+async def test_failure_notification_error_does_not_interrupt_shutdown(tmp_path, caplog):
+    """故障通知抛异常后继续中止 OCR 并执行清理任务。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        caplog: pytest 日志捕获器。
+
+    Returns:
+        None  # 首因、入口关闭、事件通知及清理任务均不受通知异常影响
+    """
+    config = AppConfig(
+        database_path=tmp_path / "measurements.sqlite3",
+        evidence_directory=tmp_path / "evidence",
+        mvs_development_directory=tmp_path,
+    )
+    runtime = SystemRuntime(config)
+    runtime.accepting_signals = True
+
+    # 仅让状态通知抛错，记录中止和清理调用。
+    root = OSError("证据图片写入失败")
+    runtime.notify_system_failure = Mock(side_effect=RuntimeError("通知投递失败"))
+    runtime.text_recognizer.request_abort = Mock()
+    runtime._shutdown_system_and_release_resources = AsyncMock()
+    runtime.handle_system_failure(root)
+
+    # 通知失败不替换首因，不阻断停止流程。
+    assert runtime.failure is root
+    assert not runtime.accepting_signals
+    assert runtime.failure_event.is_set()
+    assert runtime.state_changed.is_set()
+    runtime.text_recognizer.request_abort.assert_called_once()
+    assert runtime.shutdown_task is not None
+    await runtime.shutdown_task
+    runtime._shutdown_system_and_release_resources.assert_awaited_once()
+    runtime.notify_system_failure.assert_called_once()
+    assert runtime.cleanup_diagnostics == []
+    assert "发布系统故障状态失败" in caplog.text
+    assert "通知投递失败" in caplog.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("disconnect_error", "previous_error"),
     [
