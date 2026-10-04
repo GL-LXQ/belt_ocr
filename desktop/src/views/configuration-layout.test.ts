@@ -79,7 +79,7 @@ afterEach(() => {
 })
 
 describe('系统配置分区布局', () => {
-  it('保留全部编辑项、原有分区与可访问标签，只折叠只读参数', async () => {
+  it('保留指定编辑项、原有分区与可访问标签，移除分区说明', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
 
@@ -95,7 +95,7 @@ describe('系统配置分区布局', () => {
       '机器与 DI 通道',
     ])
     expect(sections.slice(0, 4).map((section) => section.findAll('.field-label').length)).toEqual([
-      6, 3, 2, 3,
+      2, 3, 2, 3,
     ])
     for (const section of sections) {
       expect(section.element.firstElementChild?.classList.contains('configuration-heading')).toBe(
@@ -116,14 +116,12 @@ describe('系统配置分区布局', () => {
     ])
     expect(wrapper.get('label[for="camera_gain"]').find('.has-unit').exists()).toBe(false)
 
-    // 单位与设备说明留在对应输入旁，说明可由输入读取。
+    // 字段单位保留，分区和只读参数的小标题下不再显示说明。
     expect(wrapper.get('label[for="camera_exposure_time_us"] .has-unit').text()).toBe('μs')
     expect(wrapper.get('label[for="modbus_baudrate"] .has-unit').text()).toBe('bps')
-    expect(wrapper.get('#camera_line_selector').attributes('aria-describedby')).toBe(
-      'camera_line_selector-hint',
-    )
-    expect(wrapper.get('#camera_line_selector-hint').text()).toContain('以设备实际可用值为准')
-    expect(wrapper.get('#camera_line_selector').attributes('title')).toBe('沿用设备设置')
+    expect(wrapper.find('.configuration-heading p').exists()).toBe(false)
+    expect(wrapper.find('.readonly-section > p').exists()).toBe(false)
+    expect(wrapper.get('.page-intro .page-description').text()).toContain('统一管理现场采集参数')
 
     // 部署参数始终保留为只读，主要编辑项不放入折叠区域。
     expect(wrapper.findAll('details')).toHaveLength(1)
@@ -159,34 +157,18 @@ describe('系统配置分区布局', () => {
     expect(getButton('保存配置').attributes('disabled')).toBeUndefined()
   })
 
-  it('频闪保持三态，校验仍只提交原有可编辑字段', async () => {
+  it('校验只提交原有配置字段，不提交部署参数或版本号', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
-    const strobe = wrapper.get<HTMLSelectElement>('#camera_strobe_enabled')
-    expect(strobe.element.value).toBe('')
-    expect(strobe.findAll('option').map((option) => option.text())).toEqual([
-      '沿用设备设置',
-      '开启',
-      '关闭',
-    ])
-
-    // 三种选项分别保留布尔值和空值，不改变配置契约。
-    for (const [option, expected] of [
-      ['true', true],
-      ['false', false],
-      ['', null],
-    ] as const) {
-      await strobe.setValue(option)
-      await getButton('校验配置').trigger('click')
-      await flushPromises()
-      const validation = vi.mocked(api).mock.calls.at(-1)!
-      expect(validation[0]).toBe('/configuration/validate')
-      const body = JSON.parse(validation[1]!.body as string)
-      expect(body.settings.camera_strobe_enabled).toBe(expected)
-      expect(body.settings).not.toHaveProperty('database_path')
-      expect(body.settings).not.toHaveProperty('deployment_option')
-      expect(body).not.toHaveProperty('revision')
-    }
+    await getButton('校验配置').trigger('click')
+    await flushPromises()
+    const validation = vi.mocked(api).mock.calls.at(-1)!
+    expect(validation[0]).toBe('/configuration/validate')
+    const body = JSON.parse(validation[1]!.body as string)
+    expect(body.settings.camera_strobe_enabled).toBeNull()
+    expect(body.settings).not.toHaveProperty('database_path')
+    expect(body.settings).not.toHaveProperty('deployment_option')
+    expect(body).not.toHaveProperty('revision')
     expect(vi.mocked(api).mock.calls.some(([, options]) => options?.method === 'PUT')).toBe(false)
   })
 

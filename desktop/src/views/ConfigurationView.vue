@@ -11,14 +11,11 @@ interface ConfigField {
   label: string
   unit?: string
   nullable?: boolean
-  type: 'number' | 'text' | 'boolean' | 'select'
-  options?: string[]
-  hint?: string
+  type: 'number' | 'text'
 }
-const groups: { name: string; description: string; fields: ConfigField[] }[] = [
+const groups: { name: string; fields: ConfigField[] }[] = [
   {
     name: '相机采集',
-    description: '相机打开时写入的公共参数。留空沿用设备设置，线路预设以现场 MVS 支持为准。',
     fields: [
       {
         key: 'camera_exposure_time_us',
@@ -28,36 +25,10 @@ const groups: { name: string; description: string; fields: ConfigField[] }[] = [
         type: 'number',
       },
       { key: 'camera_gain', label: '增益', nullable: true, type: 'number' },
-      {
-        key: 'camera_line_selector',
-        label: '线路选择器',
-        nullable: true,
-        type: 'select',
-        options: ['Line2'],
-        hint: '以设备实际可用值为准，其他线路请选择自定义。',
-      },
-      {
-        key: 'camera_line_mode',
-        label: '线路模式',
-        nullable: true,
-        type: 'select',
-        options: ['Strobe'],
-        hint: '其他线路模式请选择自定义，并填写现场 MVS 中的值。',
-      },
-      {
-        key: 'camera_line_source',
-        label: '线路信号源',
-        nullable: true,
-        type: 'select',
-        options: ['ExposureStartActive'],
-        hint: '其他线路信号源请选择自定义，并填写现场 MVS 中的值。',
-      },
-      { key: 'camera_strobe_enabled', label: '频闪输出', nullable: true, type: 'boolean' },
     ],
   },
   {
     name: 'IO 通信',
-    description: 'Modbus RTU 串口连接与设备地址。',
     fields: [
       { key: 'modbus_serial_port', label: '串口', type: 'text' },
       { key: 'modbus_baudrate', label: '波特率', type: 'number', unit: 'bps' },
@@ -66,7 +37,6 @@ const groups: { name: string; description: string; fields: ConfigField[] }[] = [
   },
   {
     name: '频率采集',
-    description: '有效频率范围由后端校验和执行。',
     fields: [
       { key: 'minimum_frequency_hz', label: '有效频率下限', type: 'number', unit: 'Hz' },
       { key: 'maximum_frequency_hz', label: '有效频率上限', type: 'number', unit: 'Hz' },
@@ -74,7 +44,6 @@ const groups: { name: string; description: string; fields: ConfigField[] }[] = [
   },
   {
     name: '识别与周期',
-    description: '共享识别资源等待、处理和测量周期的时间限制。',
     fields: [
       { key: 'ocr_lock_wait_timeout_ms', label: 'OCR 锁等待期限', type: 'number', unit: 'ms' },
       { key: 'ocr_result_timeout_ms', label: 'OCR 处理期限', type: 'number', unit: 'ms' },
@@ -85,10 +54,14 @@ const groups: { name: string; description: string; fields: ConfigField[] }[] = [
 const editable = new Set([
   ...groups.flatMap((group) => group.fields.map((field) => field.key)),
   'io_machine_channels',
+  // 隐藏的相机字段继续随草稿原样保留。
+  'camera_line_selector',
+  'camera_line_mode',
+  'camera_line_source',
+  'camera_strobe_enabled',
 ])
 const settings = ref<Configuration>({})
 const draft = ref<Configuration>({})
-const customFields = ref(new Set<string>())
 const revision = ref('')
 const baseline = ref('')
 const machines = ref<Machine[]>([])
@@ -147,7 +120,6 @@ async function load() {
       ),
     )
     baseline.value = JSON.stringify(draft.value)
-    customFields.value.clear()
     conflict.value = false
     initialized.value = true
   } catch (failure) {
@@ -177,41 +149,6 @@ function updateField(field: ConfigField, value: string) {
     (item) => item.field !== field.key || !Number.isFinite(numeric),
   )
   message.value = ''
-}
-/**
- * 根据草稿值选择预设、沿用设备或自定义入口。
- * Args:
- *   field: 当前枚举字段及其项目预设。
- * Returns:
- *   'custom' // 自定义值或正在编辑自定义值
- *   'Line2' // 草稿匹配的项目预设示例
- *   '' // 沿用设备设置
- */
-function getFieldOption(field: ConfigField) {
-  const value = draft.value[field.key]
-  if (
-    customFields.value.has(field.key) ||
-    (value != null && !field.options?.includes(String(value)))
-  ) {
-    return 'custom'
-  }
-  return value == null ? '' : String(value)
-}
-/**
- * 切换枚举入口，并只把实际设备值写入草稿。
- * Args:
- *   field: 当前枚举字段。
- *   option: 选中的项目预设、空值或自定义入口。
- * Returns:
- *   undefined // 自定义入口保留原值，其他选项更新对应草稿
- */
-function updateFieldOption(field: ConfigField, option: string) {
-  if (option === 'custom') {
-    customFields.value.add(field.key)
-    return
-  }
-  customFields.value.delete(field.key)
-  updateField(field, option)
 }
 /**
  * 更新 DI 草稿并保留清空或异常输入给后端校验。
@@ -257,7 +194,6 @@ async function submit(save: boolean) {
         Object.fromEntries(Object.entries(result.settings).filter(([key]) => editable.has(key))),
       )
       baseline.value = JSON.stringify(draft.value)
-      customFields.value.clear()
       message.value = '配置已保存，下次启动监测时生效。'
     } else message.value = '配置校验通过，尚未写入文件。'
   } catch (failure) {
@@ -329,7 +265,6 @@ onActivated(() => {
             >
               <div class="configuration-heading">
                 <h2>{{ group.name }}</h2>
-                <p>{{ group.description }}</p>
               </div>
               <div class="form-grid">
                 <label
@@ -339,43 +274,8 @@ onActivated(() => {
                   :for="field.key"
                   ><span class="field-name">{{ field.label }}</span
                   ><span class="input-unit" :class="{ 'has-unit': field.unit }"
-                    ><select
-                      v-if="field.type === 'select'"
-                      :id="field.key"
-                      :aria-describedby="`${field.key}-hint`"
-                      :value="getFieldOption(field)"
-                      :title="draft[field.key] == null ? '沿用设备设置' : String(draft[field.key])"
-                      :aria-invalid="fieldError === field.key"
-                      @change="updateFieldOption(field, ($event.target as HTMLSelectElement).value)"
-                    >
-                      <option value="">沿用设备设置</option>
-                      <option v-for="option in field.options" :key="option" :value="option">
-                        {{ option }}（项目预设）
-                      </option>
-                      <option value="custom">自定义（按设备填写）</option></select
-                    ><select
-                      v-else-if="field.type === 'boolean'"
-                      :id="field.key"
-                      :aria-describedby="field.hint ? `${field.key}-hint` : undefined"
-                      :value="draft[field.key] === null ? '' : String(draft[field.key])"
-                      :aria-invalid="
-                        fieldError === field.key ||
-                        invalidFields.some((item) => item.field === field.key)
-                      "
-                      @change="
-                        draft[field.key] =
-                          ($event.target as HTMLSelectElement).value === ''
-                            ? null
-                            : ($event.target as HTMLSelectElement).value === 'true'
-                      "
-                    >
-                      <option value="">沿用设备设置</option>
-                      <option value="true">开启</option>
-                      <option value="false">关闭</option></select
                     ><input
-                      v-else
                       :id="field.key"
-                      :aria-describedby="field.hint ? `${field.key}-hint` : undefined"
                       :type="
                         invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
                       "
@@ -388,31 +288,13 @@ onActivated(() => {
                       "
                       @input="updateField(field, ($event.target as HTMLInputElement).value)"
                     /><span v-if="field.unit">{{ field.unit }}</span></span
-                  ><input
-                    v-if="field.type === 'select' && getFieldOption(field) === 'custom'"
-                    :id="`${field.key}-custom`"
-                    type="text"
-                    :aria-label="`${field.label}自定义值`"
-                    :aria-describedby="`${field.key}-hint`"
-                    :aria-invalid="fieldError === field.key"
-                    :value="draft[field.key] ?? ''"
-                    placeholder="填写现场 MVS 中的值；留空沿用设备设置"
-                    @input="
-                      (event: Event) => {
-                        customFields.add(field.key)
-                        updateField(field, (event.target as HTMLInputElement).value)
-                      }
-                    "
-                  /><small v-if="field.hint" :id="`${field.key}-hint`">{{
-                    field.hint
-                  }}</small></label
+                  ></label
                 >
               </div>
             </section>
             <section class="configuration-section" aria-labelledby="configuration-channels-title">
               <div class="configuration-heading">
                 <h2 id="configuration-channels-title">机器与 DI 通道</h2>
-                <p>绑定实际机器编号与数字输入通道，由服务端检查冲突和缺失。</p>
               </div>
               <div v-if="!channelIds.length" class="muted">添加机器后，可在此配置 DI 通道。</div>
               <div v-else class="channel-list">
@@ -443,7 +325,6 @@ onActivated(() => {
               <summary>
                 <span><LockKeyhole :size="17" />只读运行参数</span><ChevronDown :size="17" />
               </summary>
-              <p class="muted">以下配置由部署环境管理，本页不会写入这些字段。</p>
               <dl class="readonly-list">
                 <div v-for="[key, value] in readonlyFields" :key="key">
                   <dt class="mono">{{ key }}</dt>
@@ -519,7 +400,6 @@ onActivated(() => {
 <style scoped>
 .configuration-page {
   width: 100%;
-  max-width: 1120px;
   align-self: flex-start;
   gap: 16px;
   container-type: inline-size;
@@ -546,26 +426,22 @@ onActivated(() => {
   margin: 0 0 16px;
 }
 .configuration-heading h2 {
-  margin: 0 0 5px;
+  margin: 0;
   color: #344151;
   font-size: 14px;
   line-height: 1.5;
 }
-.configuration-heading p {
-  font-size: 11px;
-  line-height: 1.7;
-}
 .configuration-section .form-grid,
 .channel-list {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 372px));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: start;
   gap: 16px 32px;
 }
 .configuration-section .field-label,
 .channel-row {
   display: grid;
-  grid-template-columns: 136px minmax(0, 220px);
+  grid-template-columns: 136px minmax(0, 1fr);
   min-width: 0;
   align-items: start;
   column-gap: 16px;
@@ -603,14 +479,6 @@ onActivated(() => {
 .configuration-section .input-unit > span {
   font-size: 11px;
 }
-.configuration-section .field-label > input,
-.configuration-section .field-label > small {
-  grid-column: 2;
-}
-.configuration-section .field-label small {
-  font-size: 11px;
-  line-height: 1.6;
-}
 .channel-row {
   justify-content: start;
 }
@@ -631,10 +499,6 @@ onActivated(() => {
 }
 .readonly-section[open] summary > svg {
   transform: rotate(180deg);
-}
-.readonly-section > p {
-  margin: 18px 0 14px;
-  font-size: 11px;
 }
 .readonly-list {
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -694,7 +558,7 @@ onActivated(() => {
 @container (max-width: 820px) {
   .configuration-section .form-grid,
   .channel-list {
-    grid-template-columns: minmax(0, 372px);
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 @container (max-width: 520px) {
@@ -715,10 +579,6 @@ onActivated(() => {
   .field-name,
   .channel-identity {
     min-height: 0;
-  }
-  .configuration-section .field-label > input,
-  .configuration-section .field-label > small {
-    grid-column: 1;
   }
   .configuration-footer {
     padding: 18px 20px;
