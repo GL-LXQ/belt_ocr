@@ -794,22 +794,6 @@ code,
   position: sticky;
   top: 20px;
 }
-.session-id {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  background: #f7f9fc;
-  border-radius: 8px;
-  padding: 11px 12px;
-  font-size: 9px;
-  color: #667281;
-  margin-bottom: 23px;
-}
-.session-id .mono {
-  font-size: 10px;
-  color: #637286;
-  overflow-wrap: anywhere;
-}
 .stage-list {
   list-style: none;
   margin: 0;
@@ -2332,7 +2316,6 @@ tbody tr:hover {
 .field-label small,
 .overline,
 .eyebrow,
-.session-id,
 .detail-stat-grid > div > span {
   color: #637286;
 }
@@ -2364,7 +2347,6 @@ td,
 .table-subtitle,
 .record-lines small,
 .machine-card-footer,
-.session-id,
 .stage-list li small,
 .detail-bottom,
 .field-label small {

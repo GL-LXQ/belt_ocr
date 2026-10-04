@@ -1264,6 +1264,8 @@ describe('实时页面排版与刷新', () => {
 
     // 详情按元数据、频率、分类识别和五步进度排列。
     const detail = wrapper.get('.session-detail')
+    expect(detail.get('.detail-frequency h3').text()).toBe('实时频率')
+    expect(detail.get('.frequency-value').text()).toBe('52.5Hz')
     const sectionOrder = Array.from(detail.element.children).map((child) => child.className)
     expect(sectionOrder.slice(0, 6)).toEqual([
       'section-heading compact',
@@ -1280,7 +1282,7 @@ describe('实时页面排版与刷新', () => {
       '相机状态',
     ])
     expect(detail.get('.ocr-result').text()).toBe(
-      '20  ABCDEFGHIJKLMNOPQRST\n8  1234567A\n    1234568A\n3  123\n2  45',
+      'ABCDEFGHIJKLMNOPQRST\n1234567A\n1234568A\n123\n45',
     )
     expect(detail.findAll('.stage-list li')).toHaveLength(5)
     expect(detail.get('.stage-list li').attributes('aria-label')).toBe('本轮启动：已完成')
@@ -1292,8 +1294,7 @@ describe('实时页面排版与刷新', () => {
     expect(detail.get('h2').text()).toBe('二号机')
     expect(detail.text()).toContain('CAM-2')
     expect(detail.text()).toContain('FREQ-2')
-    expect(detail.text()).toContain('second-cycle')
-    expect(detail.get('.ocr-result').text()).toBe('20  --\n8  9876543B\n3  --\n2  --')
+    expect(detail.get('.ocr-result').text()).toBe('9876543B')
     expect(detail.text()).not.toContain('ABCDEFGHIJKLMNOPQRST')
     expect(detail.get('.notice').text()).toContain('相机连接中断')
     expect(detail.findAll('.stage-list li')[1].attributes('aria-label')).toBe('图像采集：失败')
@@ -1439,7 +1440,7 @@ describe('实时页面排版与刷新', () => {
     expect(wrapper.findAll('.machine-section-heading button')).toHaveLength(3)
     expect(wrapper.get('.machine-scroll').text()).toContain('尚未配置机器')
     expect(wrapper.get('.session-detail h2').text()).toBe('未选择机器')
-    expect(wrapper.get('.ocr-result').text()).toBe('20  --\n8  --\n3  --\n2  --')
+    expect(wrapper.get('.ocr-result').text()).toBe('暂无识别结果')
     expect(wrapper.find('.session-id').exists()).toBe(false)
   })
 })
@@ -1503,9 +1504,9 @@ describe('实时页面工作流', () => {
     }
     const wrapper = mountPage(RealtimeView)
     await flushPromises()
-    expect(wrapper.get('.session-detail').text()).toContain('new-cycle')
     expect(wrapper.get('.session-detail').text()).not.toContain('OLD-RESULT')
-    expect(wrapper.get('.frequency-value').text()).toBe('—Hz')
+    expect(wrapper.find('.frequency-value').exists()).toBe(false)
+    expect(wrapper.get('.frequency-empty').text()).toBe('暂无频率数据')
     expect(wrapper.get('.belt-animation').attributes('aria-label')).toContain('相机采集中')
     connection.value = 'reconnecting'
     await nextTick()

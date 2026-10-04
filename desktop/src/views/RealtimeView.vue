@@ -7,7 +7,6 @@ import {
   Cpu,
   Check,
   Circle,
-  Radio,
   ScanText,
   AlertTriangle,
   X,
@@ -341,12 +340,13 @@ onMounted(refreshSummary)
               <dd>{{ selected?.camera_state || '—' }}</dd>
             </div>
           </dl>
-          <div class="detail-frequency">
-            <span class="result-label"><Radio :size="15" />实时频率</span
-            ><strong class="frequency-value"
+          <section class="detail-frequency" aria-labelledby="frequency-result-title">
+            <h3 id="frequency-result-title" class="result-label">实时频率</h3>
+            <strong v-if="activeSession?.final_frequency_hz != null" class="frequency-value"
               >{{ formatFrequency(activeSession?.final_frequency_hz) }}<small>Hz</small></strong
             >
-          </div>
+            <p v-else class="frequency-empty">暂无频率数据</p>
+          </section>
           <section class="detail-ocr" aria-labelledby="ocr-result-title">
             <h3 id="ocr-result-title" class="result-label">OCR 识别结果</h3>
             <pre class="ocr-result" tabindex="0">{{
@@ -394,11 +394,6 @@ onMounted(refreshSummary)
             <AlertTriangle :size="16" /><span>{{
               selected.warning || selected.camera_error || activeSession?.errors.join('；')
             }}</span>
-          </div>
-          <div v-if="selected" class="session-id">
-            <span>本轮 Session</span
-            ><span class="mono">{{ activeSession?.session_id || '等待新一轮测量' }}</span
-            ><span>{{ selected.inflight_count }} 轮处理中</span>
           </div>
         </aside>
       </div>
@@ -662,16 +657,28 @@ onMounted(refreshSummary)
   overflow-wrap: anywhere;
   font-size: 12px;
 }
-.detail-frequency {
+.detail-frequency,
+.detail-ocr {
   margin-top: 18px;
   padding: 12px 16px;
   background: #f7f9fc;
   border-radius: 8px;
 }
 .frequency-value {
-  margin-top: 6px;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: 10px;
+  white-space: nowrap;
 }
-.detail-ocr,
+.frequency-value small {
+  margin-left: 0;
+}
+.frequency-empty {
+  margin-top: 10px;
+  font-size: 13px;
+  line-height: 22px;
+}
 .detail-progress {
   margin-top: 18px;
 }
@@ -679,12 +686,10 @@ onMounted(refreshSummary)
   font-weight: 500;
 }
 .ocr-result {
-  height: 130px;
-  margin: 8px 0 0;
-  padding: 10px 14px;
+  height: 110px;
+  margin: 10px 0 0;
+  padding: 0;
   overflow: auto;
-  background: #f7f9fc;
-  border-radius: 8px;
   font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
   font-size: 13px;
   line-height: 22px;
@@ -740,12 +745,6 @@ onMounted(refreshSummary)
 .detail-stats dd {
   margin: 5px 0 0;
   font-size: 13px;
-}
-.session-id {
-  margin: 14px 0 0;
-  padding: 0;
-  background: none;
-  gap: 4px;
 }
 /* 根据机器列自身的可用宽度选择列数。 */
 @container (min-width: 876px) {

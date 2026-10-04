@@ -59,17 +59,17 @@ export const stageLabels: Record<string, string> = {
 }
 
 /**
- * 按 20、8、3、2 位展示完整 OCR 分类文字。
+ * 按现有类别顺序逐行展示 OCR 文字，空结果显示提示。
  * Args:
  *   recognizedLines: 后端已规范化的正式识别文字。
  * Returns:
- *   '20  --\n8  --\n3  --\n2  --' // 每类首行带位数，同类后续结果缩进显示
+ *   'ABCDEFGHIJKLMNOPQRST\n1234567A\n123\n45' // 每行显示一条识别文字
+ *   '暂无识别结果' // 没有可展示的文字
  */
 export function formatOcrResultText(recognizedLines: string[]) {
-  return [20, 8, 3, 2]
-    .map((length) => {
-      const lines = recognizedLines.filter((line) => line.length === length)
-      return `${length}  ${lines.length ? lines.join('\n    ') : '--'}`
-    })
-    .join('\n')
+  return (
+    [20, 8, 3, 2]
+      .flatMap((length) => recognizedLines.filter((line) => line.length === length))
+      .join('\n') || '暂无识别结果'
+  )
 }
