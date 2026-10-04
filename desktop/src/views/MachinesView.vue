@@ -225,12 +225,7 @@ onActivated(() => {
           </caption>
           <colgroup>
             <col class="machine-column-id" />
-            <col />
-            <col class="machine-column-serial" />
-            <col class="machine-column-serial" />
-            <col class="machine-column-status" />
-            <col class="machine-column-time" />
-            <col class="machine-column-actions" />
+            <col span="6" />
           </colgroup>
           <thead>
             <tr>
@@ -466,18 +461,6 @@ onActivated(() => {
 .machine-column-id {
   width: 52px;
 }
-.machine-column-serial {
-  width: 166px;
-}
-.machine-column-status {
-  width: 110px;
-}
-.machine-column-time {
-  width: 154px;
-}
-.machine-column-actions {
-  width: 140px;
-}
 .machine-table th {
   padding: 13px 12px;
   font-size: 12px;
@@ -487,8 +470,8 @@ onActivated(() => {
   padding: 9px 12px;
   font-size: 12px;
 }
-.machine-table th:first-child,
-.machine-id {
+.machine-table th,
+.machine-table td {
   text-align: center;
 }
 .machine-table td > strong {
@@ -507,6 +490,7 @@ onActivated(() => {
 }
 .machine-row-actions {
   display: flex;
+  justify-content: center;
   gap: 4px;
 }
 .machine-row-actions .button {

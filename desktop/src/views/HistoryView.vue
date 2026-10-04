@@ -146,12 +146,9 @@ async function copySessionId() {
             机器、时间、OCR 结果摘要、最终频率、状态与操作
           </caption>
           <colgroup>
-            <col class="history-column-machine" />
-            <col class="history-column-time" />
-            <col />
-            <col class="history-column-frequency" />
-            <col class="history-column-review" />
-            <col class="history-column-actions" />
+            <col span="2" />
+            <col class="history-column-summary" />
+            <col span="3" />
           </colgroup>
           <thead>
             <tr>
@@ -346,20 +343,8 @@ async function copySessionId() {
   table-layout: fixed;
   min-width: 880px;
 }
-.history-column-machine {
-  width: 140px;
-}
-.history-column-time {
-  width: 170px;
-}
-.history-column-frequency {
-  width: 110px;
-}
-.history-column-review {
-  width: 100px;
-}
-.history-column-actions {
-  width: 80px;
+.history-column-summary {
+  width: 30%;
 }
 .history-table th {
   height: 44px;
@@ -381,9 +366,8 @@ async function copySessionId() {
 .history-table time {
   font-variant-numeric: tabular-nums;
 }
-.history-table th:nth-last-child(-n + 2),
-.history-status,
-.history-table td:last-child {
+.history-table th,
+.history-table td {
   text-align: center;
 }
 .history-view-button {

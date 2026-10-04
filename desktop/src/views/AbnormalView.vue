@@ -288,12 +288,7 @@ watch(
       <div class="table-scroll">
         <table class="abnormal-events-table" aria-label="异常事件列表">
           <colgroup>
-            <col class="abnormal-machine-column" />
-            <col class="abnormal-time-column" />
-            <col class="abnormal-reason-column" />
-            <col />
-            <col class="abnormal-handling-column" />
-            <col class="abnormal-detail-column" />
+            <col span="6" />
           </colgroup>
           <thead>
             <tr>
@@ -518,21 +513,6 @@ watch(
   table-layout: fixed;
   min-width: 1000px;
 }
-.abnormal-machine-column {
-  width: 160px;
-}
-.abnormal-time-column {
-  width: 180px;
-}
-.abnormal-reason-column {
-  width: 240px;
-}
-.abnormal-detail-column {
-  width: 80px;
-}
-.abnormal-handling-column {
-  width: 110px;
-}
 .abnormal-handling-trigger {
   border: 0;
 }
@@ -560,6 +540,7 @@ watch(
 }
 .abnormal-events-table th,
 .abnormal-events-table td {
+  text-align: center;
   padding-left: 12px;
   padding-right: 12px;
 }
