@@ -12,6 +12,8 @@ import {
   Activity,
   Clock3,
   Layers,
+  Database,
+  HardDriveDownload,
   type LucideIcon,
 } from 'lucide-vue-next'
 import { api, ApiError, errorText } from '../lib/api'
@@ -70,6 +72,31 @@ const groups: { name: string; icon: LucideIcon; tone: string; fields: ConfigFiel
       { key: 'ocr_result_timeout_ms', label: 'OCR 处理期限', type: 'number', unit: 'ms' },
       { key: 'max_cycle_open_ms', label: '测量周期期限', type: 'number', unit: 'ms' },
     ],
+  },
+]
+// 数据管理卡片只展示固定示例，不加入可编辑配置。
+const previewGroups = [
+  {
+    name: '数据分表',
+    icon: Database,
+    tone: 'purple',
+    fields: [
+      { id: 'preview-partition-period', label: '分表周期', value: '每 1 个月' },
+      { id: 'preview-partition-start', label: '生效日期', value: '2026-10-01' },
+      { id: 'preview-partition-next', label: '下次切换', value: '2026-11-01' },
+    ],
+  },
+  {
+    name: '数据备份',
+    icon: HardDriveDownload,
+    tone: 'green',
+    fields: [
+      { id: 'preview-backup-directory', label: '备份目录', value: 'D:\\BeltVision\\backups' },
+      { id: 'preview-backup-auto', label: '自动备份', value: '已开启' },
+      { id: 'preview-backup-time', label: '最近备份时间', value: '2026-10-01 00:05' },
+      { id: 'preview-backup-result', label: '最近备份结果', value: '成功' },
+    ],
+    action: '立即备份',
   },
 ]
 const editable = new Set([
@@ -317,6 +344,33 @@ onActivated(() => {
               </div>
             </section>
             <section
+              v-for="group in previewGroups"
+              :key="group.name"
+              class="panel configuration-section parameter-card configuration-preview"
+              :aria-label="group.name"
+            >
+              <div class="configuration-heading">
+                <span class="config-icon" :class="`config-icon-${group.tone}`" aria-hidden="true">
+                  <component :is="group.icon" :size="19" />
+                </span>
+                <h2>{{ group.name }}</h2>
+              </div>
+              <div class="form-grid">
+                <label
+                  v-for="field in group.fields"
+                  :key="field.id"
+                  class="field-label"
+                  :for="field.id"
+                  ><span class="field-name">{{ field.label }}</span
+                  ><span class="input-unit"
+                    ><input :id="field.id" type="text" :value="field.value" readonly /></span
+                ></label>
+                <div v-if="group.action" class="preview-actions">
+                  <button class="button secondary" type="button">{{ group.action }}</button>
+                </div>
+              </div>
+            </section>
+            <section
               class="panel configuration-section configuration-channels"
               aria-labelledby="configuration-channels-title"
             >
@@ -502,6 +556,7 @@ onActivated(() => {
   gap: 10px 16px;
 }
 .configuration-section .field-label,
+.preview-actions,
 .channel-row {
   display: grid;
   grid-template-columns: 112px minmax(0, 200px);
@@ -515,6 +570,10 @@ onActivated(() => {
 }
 .configuration-section .field-label {
   grid-column: auto;
+}
+.preview-actions .button {
+  grid-column: 2;
+  justify-self: start;
 }
 .field-name,
 .channel-identity {
@@ -661,6 +720,7 @@ onActivated(() => {
     padding: 14px;
   }
   .configuration-section .field-label,
+  .preview-actions,
   .channel-row {
     grid-template-columns: 104px minmax(0, 200px);
   }

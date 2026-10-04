@@ -86,16 +86,18 @@ describe('系统配置分区布局', () => {
 
     // 参数按卡片分组，DI 通道独立通栏，所有卡片共用一个保存表单。
     const sections = wrapper.findAll('section.configuration-section')
-    expect(wrapper.findAll('.panel')).toHaveLength(6)
+    expect(wrapper.findAll('.panel')).toHaveLength(8)
     expect(wrapper.findAll('form')).toHaveLength(1)
-    expect(wrapper.findAll('.parameter-card')).toHaveLength(4)
+    expect(wrapper.findAll('.parameter-card')).toHaveLength(6)
     expect(wrapper.get('.configuration-channels h2').text()).toBe('机器与 DI 通道')
-    expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(5)
+    expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(7)
     expect(sections.map((section) => section.get('h2').text())).toEqual([
       '相机采集',
       'IO 通信',
       '频率采集',
       '识别与周期',
+      '数据分表',
+      '数据备份',
       '机器与 DI 通道',
     ])
     expect(sections.slice(0, 4).map((section) => section.findAll('.field-label').length)).toEqual([
@@ -111,7 +113,7 @@ describe('系统配置分区布局', () => {
       expect(label.get('.field-name').text()).not.toBe('')
       expect(label.element.firstElementChild?.classList.contains('field-name')).toBe(true)
     }
-    expect(wrapper.findAll('.config-icon')).toHaveLength(5)
+    expect(wrapper.findAll('.config-icon')).toHaveLength(7)
     for (const icon of wrapper.findAll('.config-icon')) {
       expect(icon.attributes('aria-hidden')).toBe('true')
     }
@@ -139,6 +141,48 @@ describe('系统配置分区布局', () => {
     expect(wrapper.get('form.configuration-panel').find('.configuration-footer').exists()).toBe(
       true,
     )
+  })
+
+  it('数据管理卡片只显示固定值，点击不请求接口或改变草稿', async () => {
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+    const cards = wrapper.findAll('.configuration-preview')
+    expect(cards).toHaveLength(2)
+    expect(
+      cards[0]!.findAll<HTMLInputElement>('input').map((input) => input.element.value),
+    ).toEqual(['每 1 个月', '2026-10-01', '2026-11-01'])
+    expect(
+      cards[1]!.findAll<HTMLInputElement>('input').map((input) => input.element.value),
+    ).toEqual(['D:\\BeltVision\\backups', '已开启', '2026-10-01 00:05', '成功'])
+
+    // 示例控件不接受修改，操作按钮不触发表单提交或额外请求。
+    vi.mocked(api).mockClear()
+    for (const input of wrapper.findAll('.configuration-preview input')) {
+      expect(input.attributes('readonly')).toBeDefined()
+      await input.trigger('click')
+    }
+    expect(getButton('立即备份').attributes('type')).toBe('button')
+    await getButton('立即备份').trigger('click')
+    await getButton('立即备份').trigger('click')
+    await flushPromises()
+    expect(api).not.toHaveBeenCalled()
+    expect(wrapper.get('.configuration-messages').text()).toBe('已与配置同步')
+    expect(getButton('保存配置').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[role="status"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('待接入')
+
+    // 修改真实参数后，校验与保存仍只提交原有配置字段。
+    await wrapper.get('#modbus_serial_port').setValue('COM8')
+    const { database_path, deployment_option, ...editableSettings } = settings
+    for (const label of ['校验配置', '保存配置']) {
+      await getButton(label).trigger('click')
+      await flushPromises()
+      const request = vi.mocked(api).mock.calls.at(-1)!
+      expect(JSON.parse(request[1]!.body as string).settings).toEqual({
+        ...editableSettings,
+        modbus_serial_port: 'COM8',
+      })
+    }
   })
 
   it('按内容容器切换三、二、一列，短输入与左侧标签在窄屏仍保持横排', () => {
