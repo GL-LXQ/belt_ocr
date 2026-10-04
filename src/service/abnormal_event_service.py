@@ -3,7 +3,9 @@
 import json
 import logging
 import sqlite3
+import time as system_time
 from datetime import date, datetime, time, timedelta, timezone
+from typing import Literal
 
 from src.repo.abnormal_event_repo import AbnormalEventRepo
 
@@ -97,11 +99,11 @@ def format_event_summary(payload_json: str) -> str:
 
 
 class AbnormalEventServiceError(Exception):
-    """表示异常事件读取失败。"""
+    """表示异常事件查询或处理标记失败。"""
 
 
 class AbnormalEventService:
-    """向异常事件页面提供只读记录。"""
+    """向异常事件页面提供原始记录和人工处理标记。"""
 
     def __init__(self, abnormal_event_repo: AbnormalEventRepo) -> None:
         """保存异常事件表访问对象。
@@ -146,6 +148,7 @@ class AbnormalEventService:
         start_date: date | None = None,
         end_date: date | None = None,
         *,
+        handling_status: Literal["pending", "handled"] | None = None,
         page: int | None = None,
         page_size: int = 20,
     ) -> dict:
@@ -156,6 +159,7 @@ class AbnormalEventService:
             session_id: 完整 Session ID，None 表示全部周期。
             start_date: 可选的本地记录开始日期。
             end_date: 可选的本地记录结束日期，包含整天。
+            handling_status: pending 表示待处理，handled 表示已处理，None 表示全部。
             page: 可选的一起始页码，None 沿用原始完整查询。
             page_size: 每页条数。
 
@@ -170,6 +174,7 @@ class AbnormalEventService:
                         "reason": "OCR 识别超时",  # 异常原因描述
                         "payload_json": "{}",  # 完整原始内容
                         "payload_summary": "无附加信息",  # 可读列表摘要
+                        "handled_at": None,  # 人工处理时间，待处理时为空
                     }],
                 }
         """
@@ -193,6 +198,7 @@ class AbnormalEventService:
                     session_id,
                     start_created_at=start_created_at,
                     end_created_at=end_created_at,
+                    handling_status=handling_status,
                 )
                 result = {"events": events}
             else:
@@ -201,6 +207,7 @@ class AbnormalEventService:
                     session_id,
                     start_created_at=start_created_at,
                     end_created_at=end_created_at,
+                    handling_status=handling_status,
                     limit=page_size,
                     offset=(page - 1) * page_size,
                 )
@@ -238,6 +245,7 @@ class AbnormalEventService:
                         "session_id": "session-1",  # 周期编号
                         "reason": "OCR 识别超时",  # 异常原因描述
                         "payload_json": "{}",  # 完整原始内容
+                        "handled_at": None,  # 人工处理时间，待处理时为空
                     },
                 }
                 {
@@ -253,5 +261,40 @@ class AbnormalEventService:
 
             # 抛出可直接展示的业务提示。
             raise AbnormalEventServiceError("异常详情读取失败。") from error
+
+        return {"event": event}
+
+    def set_handling_status(
+        self,
+        abnormal_event_id: int,
+        handling_status: Literal["pending", "handled"],
+    ) -> dict[str, dict | None]:
+        """保存异常事件的人工处理标记并返回完整事件。
+
+        Args:
+            abnormal_event_id: 异常事件主键。
+            handling_status: pending 取消标记，handled 标记为已处理。
+
+        Returns:
+            {
+                "event": {  # 更新后的异常事件，不存在时为空
+                    "abnormal_event_id": 5,  # 异常事件主键
+                    "created_at": 1790496570.9,  # 原始记录时间
+                    "machine_id": "1",  # 机器编号
+                    "session_id": "session-1",  # 周期编号
+                    "reason": "OCR 识别超时",  # 原始异常原因
+                    "payload_json": "{}",  # 原始事件内容
+                    "handled_at": 1790496670.9,  # 处理时间，取消标记后为空
+                },
+            }
+        """
+        # 使用服务端时间保存标记，数据库故障转换为页面提示。
+        try:
+            event = self.abnormal_event_repo.set_handling_status(
+                abnormal_event_id, handling_status, system_time.time(),
+            )
+        except sqlite3.Error as error:
+            logger.exception("异常处理状态保存失败")
+            raise AbnormalEventServiceError("异常处理状态保存失败。") from error
 
         return {"event": event}

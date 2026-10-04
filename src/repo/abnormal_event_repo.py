@@ -3,6 +3,7 @@
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from typing import Literal
 
 
 class AbnormalEventRepo:
@@ -27,9 +28,16 @@ class AbnormalEventRepo:
                 machine_id TEXT,
                 session_id TEXT,
                 reason TEXT NOT NULL,
-                payload_json TEXT NOT NULL
+                payload_json TEXT NOT NULL,
+                handled_at REAL
             );
         """)
+
+        # 为已有运行库补齐处理时间，历史记录默认为待处理。
+        columns = connection.execute("PRAGMA table_info(abnormal_events)")
+        existing_columns = {column[1] for column in columns}
+        if "handled_at" not in existing_columns:
+            connection.execute("ALTER TABLE abnormal_events ADD COLUMN handled_at REAL")
 
     def __init__(self, database_path: Path):
         """保存运行数据库路径。
@@ -101,6 +109,8 @@ class AbnormalEventRepo:
         session_id: str | None = None,
         start_created_at: float | None = None,
         end_created_at: float | None = None,
+        *,
+        handling_status: Literal["pending", "handled"] | None = None,
     ) -> list[dict]:
         """按机器、完整 Session ID 和记录时间查询异常事件。
 
@@ -109,6 +119,7 @@ class AbnormalEventRepo:
             session_id: 完整 Session ID，None 表示全部周期。
             start_created_at: 记录时间的 Unix 时间戳下界，包含该时刻。
             end_created_at: 记录时间的 Unix 时间戳上界，不包含该时刻。
+            handling_status: pending 表示待处理，handled 表示已处理，None 表示全部。
 
         Returns:
             返回示例：
@@ -119,16 +130,17 @@ class AbnormalEventRepo:
                     "session_id": "session-1",  # 周期编号
                     "reason": "OCR 识别超时",  # 异常原因描述
                     "payload_json": "{}",  # 原始事件内容
+                    "handled_at": None,  # 人工处理时间，待处理时为空
                 }]
         """
         where_clause, parameters = build_event_filter(
-            machine_id, session_id, start_created_at, end_created_at,
+            machine_id, session_id, start_created_at, end_created_at, handling_status,
         )
 
         # 按记录写入时间和主键倒序读取匹配结果。
         query = (
             "SELECT abnormal_event_id, created_at, machine_id, session_id, "
-            "reason, payload_json FROM abnormal_events"
+            "reason, payload_json, handled_at FROM abnormal_events"
             + where_clause
             + " ORDER BY created_at DESC, abnormal_event_id DESC"
         )
@@ -146,6 +158,7 @@ class AbnormalEventRepo:
         start_created_at: float | None = None,
         end_created_at: float | None = None,
         *,
+        handling_status: Literal["pending", "handled"] | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> dict:
@@ -156,6 +169,7 @@ class AbnormalEventRepo:
             session_id: 可选完整周期编号。
             start_created_at: 包含的时间下界。
             end_created_at: 不包含的时间上界。
+            handling_status: pending 表示待处理，handled 表示已处理，None 表示全部。
             limit: 当前页最多读取条数。
             offset: 跳过的匹配条数。
 
@@ -166,10 +180,10 @@ class AbnormalEventRepo:
             }
         """
         where_clause, parameters = build_event_filter(
-            machine_id, session_id, start_created_at, end_created_at,
+            machine_id, session_id, start_created_at, end_created_at, handling_status,
         )
         query = (
-            "SELECT abnormal_event_id, created_at, machine_id, session_id, reason, payload_json "
+            "SELECT abnormal_event_id, created_at, machine_id, session_id, reason, payload_json, handled_at "
             "FROM abnormal_events" + where_clause
             + " ORDER BY created_at DESC, abnormal_event_id DESC LIMIT ? OFFSET ?"
         )
@@ -200,6 +214,7 @@ class AbnormalEventRepo:
                     "session_id": "session-1",  # 周期编号
                     "reason": "OCR 识别超时",  # 异常原因描述
                     "payload_json": "{}",  # 原始事件内容
+                    "handled_at": None,  # 人工处理时间，待处理时为空
                 }
                 None  # 记录不存在
         """
@@ -208,7 +223,50 @@ class AbnormalEventRepo:
             connection.row_factory = sqlite3.Row
             row = connection.execute(
                 "SELECT abnormal_event_id, created_at, machine_id, session_id, "
-                "reason, payload_json FROM abnormal_events WHERE abnormal_event_id = ?",
+                "reason, payload_json, handled_at FROM abnormal_events WHERE abnormal_event_id = ?",
+                (abnormal_event_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def set_handling_status(
+        self,
+        abnormal_event_id: int,
+        handling_status: Literal["pending", "handled"],
+        handled_at: float,
+    ) -> dict | None:
+        """设置人工处理状态并在同一事务中返回保存结果。
+
+        Args:
+            abnormal_event_id: 异常事件主键。
+            handling_status: pending 清除标记，handled 标记为已处理。
+            handled_at: 本次标记使用的 Unix 时间戳。
+
+        Returns:
+            {
+                "abnormal_event_id": 5,  # 异常事件主键
+                "created_at": 1790496570.9,  # 原始记录时间
+                "machine_id": "1",  # 机器编号
+                "session_id": "session-1",  # 周期编号
+                "reason": "OCR 识别超时",  # 原始异常原因
+                "payload_json": "{}",  # 原始事件内容
+                "handled_at": 1790496670.9,  # 首次处理时间，取消标记后为空
+            }
+            None  # 记录不存在
+        """
+        # 仅写入处理时间，重复标记保留首次时间。
+        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection, connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute(
+                "UPDATE abnormal_events SET handled_at = "
+                "CASE WHEN ? = 'handled' THEN COALESCE(handled_at, ?) ELSE NULL END "
+                "WHERE abnormal_event_id = ?",
+                (handling_status, handled_at, abnormal_event_id),
+            )
+
+            # 从本次写入事务中返回事件，未找到时不创建记录。
+            row = connection.execute(
+                "SELECT abnormal_event_id, created_at, machine_id, session_id, reason, payload_json, handled_at "
+                "FROM abnormal_events WHERE abnormal_event_id = ?",
                 (abnormal_event_id,),
             ).fetchone()
             return dict(row) if row is not None else None
@@ -219,6 +277,7 @@ def build_event_filter(
     session_id: str | None,
     start_created_at: float | None,
     end_created_at: float | None,
+    handling_status: Literal["pending", "handled"] | None = None,
 ) -> tuple[str, list]:
     """为旧版查询与分页查询建立同一套异常筛选条件。
 
@@ -227,6 +286,7 @@ def build_event_filter(
         session_id: 可选完整周期编号。
         start_created_at: 包含的时间下界。
         end_created_at: 不包含的时间上界。
+        handling_status: pending 表示待处理，handled 表示已处理，None 表示全部。
 
     Returns:
         (
@@ -251,6 +311,12 @@ def build_event_filter(
     if end_created_at is not None:
         conditions.append("created_at < ?")
         parameters.append(end_created_at)
+
+    # 按处理时间是否为空筛选人工处理状态。
+    if handling_status == "pending":
+        conditions.append("handled_at IS NULL")
+    elif handling_status == "handled":
+        conditions.append("handled_at IS NOT NULL")
 
     return (
         " WHERE " + " AND ".join(conditions) if conditions else "",  # 仅使用固定列名和占位符

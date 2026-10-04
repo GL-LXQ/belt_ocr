@@ -588,6 +588,7 @@ class AppController:
         start_date: date | None = None,
         end_date: date | None = None,
         *,
+        handling_status: str | None = None,
         page: int | None = None,
         page_size: int = 20,
     ) -> Result:
@@ -598,6 +599,7 @@ class AppController:
             session_id: 可选完整周期编号。
             start_date: 可选的本地记录开始日期。
             end_date: 可选的本地记录结束日期，包含整天。
+            handling_status: None 表示全部，pending 表示待处理，handled 表示已处理。
             page: 可选的分页页码，省略时兼容原有全部查询。
             page_size: 每页最多显示的事件数量。
 
@@ -616,6 +618,10 @@ class AppController:
         if session_id is not None:
             session_id = session_id.strip() or None
 
+        # 拒绝未定义的人工处理状态。
+        if handling_status not in (None, "pending", "handled"):
+            return Result.error("异常处理状态无效。")
+
         # 读取异常事件并转换预期服务故障。
         try:
             event_data = self.abnormal_event_service.list_events(
@@ -623,6 +629,7 @@ class AppController:
                 session_id,
                 start_date=start_date,
                 end_date=end_date,
+                handling_status=handling_status,
                 page=page,
                 page_size=page_size,
             )
@@ -648,6 +655,33 @@ class AppController:
         # 读取异常详情并转换预期服务故障。
         try:
             event_data = self.abnormal_event_service.get_event(abnormal_event_id)
+            return Result.ok(event_data)
+        except AbnormalEventServiceError as error:
+            return Result.error(str(error))
+
+    def set_abnormal_event_handling(self, abnormal_event_id: int, handling_status: str) -> Result:
+        """校验并保存异常事件的人工处理状态。
+
+        Args:
+            abnormal_event_id: 异常事件主键。
+            handling_status: pending 取消标记，handled 标记为已处理。
+
+        Returns:
+            Result(
+                success=True,  # 保存是否成功
+                data={  # 页面业务数据
+                    "event": None,  # 主键没有对应事件
+                },
+                message="",  # 失败提示
+            )
+        """
+        # 仅接受两个明确目标状态，不使用切换操作。
+        if handling_status not in ("pending", "handled"):
+            return Result.error("异常处理状态无效。")
+
+        # 保存人工标记并转换预期服务故障。
+        try:
+            event_data = self.abnormal_event_service.set_handling_status(abnormal_event_id, handling_status)
             return Result.ok(event_data)
         except AbnormalEventServiceError as error:
             return Result.error(str(error))

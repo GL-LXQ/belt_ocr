@@ -89,6 +89,7 @@ export interface RecordFilters {
 export interface AbnormalEvent {
   abnormal_event_id: number
   created_at: number
+  handled_at: number | null
   machine_id: string
   session_id: string | null
   reason: string

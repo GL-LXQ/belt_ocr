@@ -33,7 +33,8 @@ from src.service.machine_service import MachineService
 from src.service.measurement_record_service import MeasurementRecordService
 from src.api.evidence_routes import create_evidence_router
 from src.api.models import (
-    ApiResult, ConfigurationInput, ConfigurationSaveInput, MachineInput, ReviewInput, RuntimeSnapshot,
+    AbnormalHandlingInput, ApiResult, ConfigurationInput, ConfigurationSaveInput, MachineInput, ReviewInput,
+    RuntimeSnapshot,
 )
 from src.api.security import DEFAULT_ORIGINS, LocalSessionMiddleware
 
@@ -519,6 +520,7 @@ def create_app(
         session_id: str | None = None,
         start_date: date | None = None,
         end_date: date | None = None,
+        handling_status: Literal["pending", "handled"] | None = None,
         page: Annotated[int, Query(ge=1, le=1_000_000_000)] = 1,
         page_size: Annotated[int, Query(ge=1, le=200)] = 20,
     ):
@@ -530,6 +532,7 @@ def create_app(
             session_id: 可选完整周期编号。
             start_date: 本地开始日期。
             end_date: 本地结束日期。
+            handling_status: pending 表示待处理，handled 表示已处理，省略时查询全部。
             page: 当前页码。
             page_size: 每页条数，上限 200。
 
@@ -540,7 +543,7 @@ def create_app(
             return make_response(Result.error("结束日期不能晚于 9999-12-30。"), 422)
         result = await asyncio.to_thread(
             request.app.state.controller.list_abnormal_events, machine_id, session_id, start_date, end_date,
-            page=page, page_size=page_size,
+            handling_status=handling_status, page=page, page_size=page_size,
         )
         return make_response(result)
 
@@ -568,6 +571,30 @@ def create_app(
             ApiResult(...)  # data.event 为原始异常详情
         """
         result = await asyncio.to_thread(request.app.state.controller.get_abnormal_event, event_id)
+        if result.success and result.data["event"] is None:
+            return make_response(Result.error("未找到异常事件。"), 404)
+        return make_response(result)
+
+    @application.put("/api/v1/abnormal-events/{event_id}/handling", response_model=ApiResult[JsonValue])
+    async def set_abnormal_handling(
+        event_id: Annotated[int, ApiPath(ge=1, le=2**63 - 1)],
+        body: AbnormalHandlingInput,
+        request: Request,
+    ):
+        """保存人工处理标记，不改变监测运行状态。
+
+        Args:
+            event_id: 异常事件主键。
+            body: 待处理或已处理的明确目标状态。
+            request: 当前已认证请求。
+
+        Returns:
+            ApiResult(...)  # data.event 为保存后的异常事件，不存在时返回 HTTP 404
+        """
+        # 复用异常业务服务写入标记并处理不存在的记录。
+        result = await asyncio.to_thread(
+            request.app.state.controller.set_abnormal_event_handling, event_id, body.handling_status,
+        )
         if result.success and result.data["event"] is None:
             return make_response(Result.error("未找到异常事件。"), 404)
         return make_response(result)

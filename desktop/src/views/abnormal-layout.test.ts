@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { configureApi } from '../lib/api'
 import { formatDate } from '../lib/format'
 import type { AbnormalEvent, Machine } from '../lib/types'
@@ -31,6 +31,7 @@ const machine: Machine = {
 const event: AbnormalEvent = {
   abnormal_event_id: 31,
   created_at: 1791021600,
+  handled_at: null,
   machine_id: '1',
   session_id: 'session/with spaces',
   reason: '<设备通信超时>',
@@ -119,6 +120,14 @@ beforeEach(() => {
   requests.length = 0
   writeText.mockReset().mockResolvedValue(undefined)
   vi.stubGlobal('navigator', { clipboard: { writeText } })
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  )
   respond = (url) => {
     if (url.pathname === '/api/v1/machines') return success({ machines: [machine] })
     if (url.pathname === '/api/v1/abnormal-events/machines')
@@ -144,7 +153,31 @@ afterEach(() => {
 })
 
 describe('异常页布局还原', () => {
-  it('保留五列顺序、机器名称和单一底部计数，未知机器显示原始编号', async () => {
+  it('处理状态通过键盘打开菜单，关闭菜单不提交且浮层保留样式作用域', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    const trigger = wrapper.get('[aria-label="更改异常事件 31 的处理状态"]')
+    await trigger.trigger('keydown', { key: 'ArrowDown' })
+    await flushPromises()
+    const body = new DOMWrapper(document.body)
+    const menu = body.get('[role="menu"]')
+    expect(menu.get('[role="menuitem"]').text()).toBe('标记已处理')
+    expect(trigger.attributes('aria-expanded')).toBe('true')
+    expect(requests.some((url) => url.pathname.endsWith('/handling'))).toBe(false)
+
+    // 核对浮层样式的作用域标记，并用 Escape 关闭而不保存。
+    const scopeAttribute = Object.keys(trigger.attributes()).find((name) =>
+      name.startsWith('data-v-'),
+    )!
+    expect(menu.element.hasAttribute(scopeAttribute)).toBe(true)
+    await menu.trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+    expect(body.find('[role="menu"]').exists()).toBe(false)
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+    expect(requests.some((url) => url.pathname.endsWith('/handling'))).toBe(false)
+  })
+
+  it('保留列表顺序、处理操作和单一底部计数，未知机器显示原始编号', async () => {
     const defaultRespond = respond
     respond = (url) =>
       url.pathname === '/api/v1/abnormal-events'
@@ -158,7 +191,8 @@ describe('异常页布局还原', () => {
       '记录时间',
       '异常原因',
       '摘要',
-      '详情',
+      '处理状态',
+      '操作',
     ])
     const rows = wrapper.findAll('tbody tr')
     expect(rows[0]!.findAll('td').map((cell) => cell.text())).toEqual([
@@ -166,6 +200,7 @@ describe('异常页布局还原', () => {
       formatDate(event.created_at),
       event.reason,
       event.payload_summary,
+      '待处理',
       '查看',
     ])
     expect(rows[1]!.find('td').text()).toBe('retired-7')
@@ -199,14 +234,14 @@ describe('异常页布局还原', () => {
     respond = (url) =>
       url.pathname === '/api/v1/abnormal-events' ? pending.promise : defaultRespond(url)
     await wrapper.get('form').trigger('submit')
-    expect(wrapper.findAll('th')).toHaveLength(5)
+    expect(wrapper.findAll('th')).toHaveLength(6)
     expect(wrapper.find('[aria-label="查看异常事件 31"]').exists()).toBe(false)
     expect(wrapper.get('.pagination').text()).toBe('— 条事件')
     expect(wrapper.get('[aria-busy="true"]').text()).toContain('正在读取')
 
     pending.resolve(eventPage([]))
     await flushPromises()
-    expect(wrapper.findAll('th')).toHaveLength(5)
+    expect(wrapper.findAll('th')).toHaveLength(6)
     expect(wrapper.get('[role="status"]').text()).toContain('当前条件下没有异常事件')
     expect(wrapper.get('.pagination').text()).toContain('共 0 条')
 
@@ -216,7 +251,7 @@ describe('异常页布局还原', () => {
         : defaultRespond(url)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(wrapper.findAll('th')).toHaveLength(5)
+    expect(wrapper.findAll('th')).toHaveLength(6)
     expect(wrapper.get('[role="alert"]').text()).toContain('查询失败')
     expect(wrapper.get('.pagination').text()).toBe('— 条事件')
   })
@@ -231,10 +266,14 @@ describe('异常页布局还原', () => {
     expect(dialog.findAll('.abnormal-detail-summary dt').map((label) => label.text())).toEqual([
       '机器',
       '记录时间',
+      '处理状态',
+      '处理时间',
     ])
     expect(dialog.findAll('.abnormal-detail-summary dd').map((value) => value.text())).toEqual([
       '一号皮带机',
       formatDate(event.created_at),
+      '待处理',
+      '—',
     ])
     expect(dialog.findAll('.abnormal-detail-identifiers dt').map((label) => label.text())).toEqual([
       '事件 ID',

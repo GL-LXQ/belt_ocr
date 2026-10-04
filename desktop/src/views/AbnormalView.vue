@@ -1,7 +1,14 @@
 <script setup lang="ts">
-import { computed, onActivated, onDeactivated, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { ChevronRight, Copy, Check } from 'lucide-vue-next'
+import { ChevronDown, ChevronRight, Copy, Check } from 'lucide-vue-next'
+import {
+  DropdownMenuRoot,
+  DropdownMenuTrigger,
+  DropdownMenuPortal,
+  DropdownMenuContent,
+  DropdownMenuItem,
+} from 'reka-ui'
 import { api, query, errorText } from '../lib/api'
 import { formatDate } from '../lib/format'
 import type { AbnormalEvent, Machine } from '../lib/types'
@@ -10,7 +17,7 @@ import StatePanel from '../components/StatePanel.vue'
 import DateRangeFilter from '../components/DateRangeFilter.vue'
 import AppDialog from '../components/AppDialog.vue'
 import PaginationBar from '../components/PaginationBar.vue'
-const empty = () => ({ machine_id: '', start_date: '', end_date: '' })
+const empty = () => ({ machine_id: '', start_date: '', end_date: '', handling_status: '' })
 const route = useRoute()
 const filters = ref(empty())
 const applied = ref(empty())
@@ -50,7 +57,13 @@ const events = computed(() => data.value?.events ?? [])
 const payloadExpanded = ref(false)
 const copyMessage = ref('')
 const copyError = ref('')
+const savingEventId = ref<number | null>(null)
+const handlingMenuId = ref<number | null>(null)
+const handlingError = ref('')
+const detailHandlingError = ref('')
 let copySequence = 0
+let listSequence = 0
+let detailSequence = 0
 const raw = computed(() => {
   const value = detail.data.value?.event?.payload_json || ''
   try {
@@ -65,6 +78,9 @@ const raw = computed(() => {
  * Returns: Promise<void>；更新事件、总数和分页状态。
  */
 async function load(target = page.value) {
+  listSequence += 1
+  handlingMenuId.value = null
+  handlingError.value = ''
   page.value = target
   const result = await request.run(
     (signal) =>
@@ -100,6 +116,8 @@ function reset() {
  * Returns: Promise<void>；仅当前选择更新详情。
  */
 async function showEvent(id: number) {
+  detailSequence += 1
+  detailHandlingError.value = ''
   selected.value = id
   payloadExpanded.value = false
   copySequence += 1
@@ -114,9 +132,55 @@ async function showEvent(id: number) {
  *   undefined // 弹窗关闭，旧请求不能重新显示详情
  */
 function closeDetail() {
+  detailSequence += 1
+  detailHandlingError.value = ''
   selected.value = null
   copySequence += 1
   detail.cancel()
+}
+/**
+ * 保存人工处理标记并刷新当前列表和对应详情。
+ * Args:
+ *   event: 用户正在操作的异常事件。
+ * Returns:
+ *   Promise<void> // 成功后显示服务端状态，失败时保留原状态并提示错误
+ */
+async function updateHandling(event: AbnormalEvent) {
+  if (savingEventId.value !== null) return
+  handlingMenuId.value = null
+  const eventId = event.abnormal_event_id
+  const currentList = listSequence
+  const currentDetail = detailSequence
+
+  // 保存期间禁用重复操作，保留列表和详情中的已确认状态。
+  savingEventId.value = eventId
+  handlingError.value = ''
+  detailHandlingError.value = ''
+  try {
+    const result = await api<{ event: AbnormalEvent }>(`/abnormal-events/${eventId}/handling`, {
+      method: 'PUT',
+      body: JSON.stringify({ handling_status: event.handled_at == null ? 'handled' : 'pending' }),
+    })
+    if (!active) return
+
+    // 取消同一事件的旧详情读取，再展示服务端确认的事件。
+    if (selected.value === eventId) {
+      detail.cancel()
+      detail.error.value = ''
+      detail.data.value = result
+    }
+
+    // 使用当前已应用条件和页码刷新，保留尚未提交的筛选草稿。
+    await load()
+  } catch (failure) {
+    if (!active) return
+    const message = `异常事件 ${eventId} 的处理状态未保存：${errorText(failure)}`
+    if (currentList === listSequence) handlingError.value = message
+    if (selected.value === eventId && currentDetail === detailSequence)
+      detailHandlingError.value = message
+  } finally {
+    savingEventId.value = null
+  }
 }
 /**
  * 按用户点击复制原始字段并显示结果。
@@ -145,7 +209,7 @@ async function copyValue(value: string, label: string) {
 function loadRouteSelection() {
   const targetMachine = route.query.machine_id
   if (typeof targetMachine === 'string' && targetMachine) {
-    // 显式机器入口重置日期、已应用条件和页码。
+    // 显式机器入口重置日期、处理状态、已应用条件和页码。
     filters.value = { ...empty(), machine_id: targetMachine }
     search()
   } else {
@@ -154,8 +218,12 @@ function loadRouteSelection() {
 }
 let active = false
 let activated = false
+onScopeDispose(() => {
+  active = false
+})
 onDeactivated(() => {
   active = false
+  handlingMenuId.value = null
   closeDetail()
 })
 onMounted(async () => {
@@ -201,6 +269,11 @@ watch(
             :end-date="filters.end_date"
             @update:range="filters = { ...filters, ...$event }"
           />
+          <select v-model="filters.handling_status" aria-label="处理状态">
+            <option value="">全部</option>
+            <option value="pending">待处理</option>
+            <option value="handled">已处理</option>
+          </select>
         </div>
         <div class="filter-actions">
           <button class="button ghost" type="button" @click="reset">重置</button>
@@ -208,6 +281,9 @@ watch(
         </div>
       </div>
     </form>
+    <p v-if="handlingError" class="inline-error abnormal-handling-error" role="alert">
+      {{ handlingError }}
+    </p>
     <div class="panel table-panel abnormal-events-panel">
       <div class="table-scroll">
         <table class="abnormal-events-table" aria-label="异常事件列表">
@@ -216,6 +292,7 @@ watch(
             <col class="abnormal-time-column" />
             <col class="abnormal-reason-column" />
             <col />
+            <col class="abnormal-handling-column" />
             <col class="abnormal-detail-column" />
           </colgroup>
           <thead>
@@ -224,7 +301,8 @@ watch(
               <th scope="col">记录时间</th>
               <th scope="col">异常原因</th>
               <th scope="col">摘要</th>
-              <th scope="col">详情</th>
+              <th scope="col">处理状态</th>
+              <th scope="col">操作</th>
             </tr>
           </thead>
           <tbody v-if="events.length && !loading && !error">
@@ -235,6 +313,45 @@ watch(
               <td :title="formatDate(event.created_at)">{{ formatDate(event.created_at) }}</td>
               <td class="abnormal-reason-cell" :title="event.reason">{{ event.reason }}</td>
               <td :title="event.payload_summary">{{ event.payload_summary }}</td>
+              <td>
+                <DropdownMenuRoot
+                  :open="handlingMenuId === event.abnormal_event_id"
+                  :modal="false"
+                  @update:open="handlingMenuId = $event ? event.abnormal_event_id : null"
+                >
+                  <DropdownMenuTrigger
+                    class="badge abnormal-handling-status abnormal-handling-trigger"
+                    :class="event.handled_at == null ? 'pending' : 'reviewed'"
+                    :aria-label="`更改异常事件 ${event.abnormal_event_id} 的处理状态`"
+                    :disabled="savingEventId !== null"
+                  >
+                    {{ event.handled_at == null ? '待处理' : '已处理' }}
+                    <ChevronDown :size="12" aria-hidden="true" />
+                  </DropdownMenuTrigger>
+                  <DropdownMenuPortal>
+                    <DropdownMenuContent as-child align="start" :side-offset="4">
+                      <div class="abnormal-handling-menu">
+                        <DropdownMenuItem
+                          as-child
+                          :disabled="savingEventId !== null"
+                          @select="updateHandling(event)"
+                        >
+                          <div
+                            class="abnormal-handling-menu-item"
+                            :aria-label="
+                              event.handled_at == null
+                                ? `标记异常事件 ${event.abnormal_event_id} 为已处理`
+                                : `将异常事件 ${event.abnormal_event_id} 设为待处理`
+                            "
+                          >
+                            {{ event.handled_at == null ? '标记已处理' : '设为待处理' }}
+                          </div>
+                        </DropdownMenuItem>
+                      </div>
+                    </DropdownMenuContent>
+                  </DropdownMenuPortal>
+                </DropdownMenuRoot>
+              </td>
               <td>
                 <button
                   class="button ghost small abnormal-view-button"
@@ -248,7 +365,7 @@ watch(
           </tbody>
           <tbody v-else>
             <tr>
-              <td colspan="5" class="abnormal-status-cell">
+              <td colspan="6" class="abnormal-status-cell">
                 <StatePanel
                   :loading="loading"
                   :error="error"
@@ -303,7 +420,24 @@ watch(
             <dt>记录时间</dt>
             <dd>{{ formatDate(detail.data.value.event.created_at) }}</dd>
           </div>
+          <div>
+            <dt>处理状态</dt>
+            <dd>
+              <span
+                class="badge abnormal-handling-status"
+                :class="detail.data.value.event.handled_at == null ? 'pending' : 'reviewed'"
+                >{{ detail.data.value.event.handled_at == null ? '待处理' : '已处理' }}</span
+              >
+            </dd>
+          </div>
+          <div>
+            <dt>处理时间</dt>
+            <dd>{{ formatDate(detail.data.value.event.handled_at) }}</dd>
+          </div>
         </dl>
+        <p class="abnormal-handling-note">
+          处理标记仅记录人工跟进，不会清除实时故障或告警、恢复监测，也不替代测量结果复核。
+        </p>
         <dl class="abnormal-detail-identifiers" aria-label="事件定位信息">
           <div>
             <dt>事件 ID</dt>
@@ -354,8 +488,24 @@ watch(
           </div>
         </div>
       </template>
+      <p v-if="detailHandlingError" class="inline-error abnormal-handling-error" role="alert">
+        {{ detailHandlingError }}
+      </p>
       <div class="dialog-actions abnormal-detail-actions">
         <button class="button secondary" @click="closeDetail">关闭</button>
+        <button
+          v-if="detail.data.value?.event"
+          class="button primary"
+          :aria-label="
+            detail.data.value.event.handled_at == null
+              ? `标记异常事件 ${detail.data.value.event.abnormal_event_id} 为已处理`
+              : `将异常事件 ${detail.data.value.event.abnormal_event_id} 设为待处理`
+          "
+          :disabled="savingEventId !== null"
+          @click="updateHandling(detail.data.value.event)"
+        >
+          {{ detail.data.value.event.handled_at == null ? '标记已处理' : '设为待处理' }}
+        </button>
       </div>
     </AppDialog>
   </div>
@@ -366,7 +516,7 @@ watch(
 }
 .abnormal-events-table {
   table-layout: fixed;
-  min-width: 900px;
+  min-width: 1000px;
 }
 .abnormal-machine-column {
   width: 160px;
@@ -379,6 +529,34 @@ watch(
 }
 .abnormal-detail-column {
   width: 80px;
+}
+.abnormal-handling-column {
+  width: 110px;
+}
+.abnormal-handling-trigger {
+  border: 0;
+}
+.abnormal-handling-menu {
+  z-index: 60;
+  min-width: 130px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: var(--shadow);
+}
+.abnormal-handling-menu-item {
+  padding: 8px 10px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.abnormal-handling-menu-item[data-highlighted] {
+  background: #f1f5f9;
+}
+.abnormal-handling-menu-item[data-disabled] {
+  cursor: not-allowed;
+  opacity: 0.45;
 }
 .abnormal-events-table th,
 .abnormal-events-table td {
@@ -480,6 +658,12 @@ watch(
 }
 .abnormal-detail-actions {
   margin-top: 20px;
+}
+.abnormal-handling-note {
+  margin: 0 0 18px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
 }
 @media (max-width: 480px) {
   .abnormal-detail-summary {

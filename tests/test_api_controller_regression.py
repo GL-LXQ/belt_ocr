@@ -336,7 +336,7 @@ def test_history_and_abnormal_service_errors_become_results(
         "异常事件读取失败",
     )
     abnormal_event_service.list_events.assert_called_once_with(
-        "1", "session-1", start_date=None, end_date=None, page=None, page_size=20,
+        "1", "session-1", start_date=None, end_date=None, handling_status=None, page=None, page_size=20,
     )
 
 

@@ -34,6 +34,13 @@ class ReviewInput(BaseModel):
     edited_text: str | None = Field(default=None, max_length=20000)
 
 
+class AbnormalHandlingInput(BaseModel):
+    """指定异常事件的人工处理目标状态。"""
+
+    model_config = ConfigDict(extra="forbid")
+    handling_status: Literal["pending", "handled"]
+
+
 class ConfigurationInput(BaseModel):
     """传递业务服务允许修改的配置字段。"""
 

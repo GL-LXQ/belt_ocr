@@ -1094,6 +1094,7 @@ describe('异常页面工作流', () => {
     const event: AbnormalEvent = {
       abnormal_event_id: 31,
       created_at: 1791021600,
+      handled_at: null,
       machine_id: '1',
       session_id: 'session/with spaces',
       reason: '设备通信超时',
@@ -1153,6 +1154,7 @@ describe('异常页面工作流', () => {
     const event: AbnormalEvent = {
       abnormal_event_id: 8,
       created_at: 1791021600,
+      handled_at: null,
       machine_id: '1',
       session_id: null,
       reason: '无法解析',
