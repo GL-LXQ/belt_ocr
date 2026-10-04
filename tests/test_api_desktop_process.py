@@ -7,7 +7,9 @@ import os
 from pathlib import Path
 import runpy
 import signal
+import subprocess
 import sys
+import time
 
 import httpx
 import pytest
@@ -39,6 +41,133 @@ def test_source_entry_diverts_before_loading_api(monkeypatch):
     with pytest.raises(SystemExit) as stopped:
         runpy.run_path(str(entry), run_name="__main__")
     assert stopped.value.code == 73
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "nt", reason="验证 Windows 桌面 stdin 与 spawn 的并发")
+async def test_desktop_parent_watch_allows_ocr_spawn(tmp_path):
+    """桌面 stdin 保持打开时，真实入口的 OCR 子进程仍能启动并回收。
+
+    Args:
+        tmp_path: 后端配置、假 worker 和就绪文件的临时目录。
+
+    Returns:
+        None  # OCR 初始化及识别完成，stdin EOF 触发正常退出
+    """
+    (tmp_path / "config.yaml").write_text(
+        "application:\n  database_path: data.sqlite3\n  evidence_directory: evidence\n"
+        "camera:\n  mvs_development_directory: sdk\nocr: {}\nfrequency: {}\nmachine: {}\n"
+        "io:\n  modbus_serial_port: COM8\n  io_machine_channels: {}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "worker.json").write_text('{"mode": "echo"}', encoding="utf-8")
+    ready_path = tmp_path / "ocr-ready.json"
+
+    # 在真实桌面入口建立 stdin 监督后启动无模型 OCR。
+    entry_path = tmp_path / "desktop_ocr.py"
+    entry_path.write_text(
+        '''import asyncio
+import json
+from pathlib import Path
+import threading
+
+from src.api import __main__ as entry
+from ocr.process import OcrProcess
+from ocr_workers import fake_ocr_worker
+
+serve_backend = entry.serve_backend
+
+async def serve_with_ocr(options, desktop, output):
+    # 先启动真实 HTTP 服务和桌面 stdin 生命周期监督。
+    server_task = asyncio.create_task(serve_backend(options, desktop, output))
+    directory = Path(options["config_dir"])
+    manager = OcrProcess(directory / "worker.json", worker=fake_ocr_worker)
+    try:
+        while not any(
+            thread.name == "desktop-parent-watch" for thread in threading.enumerate()
+        ):
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)
+
+        # 使用真实 spawn 完成初始化、识别及 OCR 资源回收。
+        await manager.run_operation(manager.initialize)
+        with manager.request("machine-1", "session-1", 5):
+            results = await manager.run_operation(
+                manager.recognize_images, [("frame-1", 4, 1, b"abcd")]
+            )
+        await manager.close_async()
+        (directory / "ocr-ready.json").write_text(json.dumps({
+            "pixel_count": results[0]["pixel_count"],
+            "closed": manager._closed.is_set(),
+            "cleanup_error": str(manager.cleanup_error),
+        }), encoding="utf-8")
+        return await server_task
+    finally:
+        await manager.close_async()
+
+if __name__ == "__main__":
+    entry.serve_backend = serve_with_ocr
+    raise SystemExit(entry.main())
+''',
+        encoding="utf-8",
+    )
+
+    # 沿用桌面解释器与匿名 stdin 管道，不连接现场设备。
+    project_directory = Path(__file__).resolve().parents[1]
+    process_environment = os.environ.copy()
+    process_environment["__PYVENV_LAUNCHER__"] = sys.executable
+    process_environment["PYTHONPATH"] = os.pathsep.join([
+        str(project_directory),
+        str(project_directory / "src"),
+        str(project_directory / "tests"),
+    ])
+    process_environment["PYTHONIOENCODING"] = "utf-8"
+    process_environment.pop("BELTVISION_DIAGNOSTIC_LOG", None)
+    process = await asyncio.create_subprocess_exec(
+        sys._base_executable, str(entry_path), "--desktop",
+        cwd=project_directory,
+        env=process_environment,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    try:
+        process.stdin.write(json.dumps({
+            "token": "isolated-desktop-spawn-token-00000000000000",
+            "port": 0,
+            "config_dir": str(tmp_path),
+        }).encode() + b"\n")
+        await process.stdin.drain()
+        handshake = await asyncio.wait_for(process.stdout.readline(), timeout=10)
+        assert json.loads(handshake)["pid"] == process.pid
+
+        # 保持管道无新输入，验证子进程不会等待 stdin 解锁。
+        deadline = time.monotonic() + 8
+        while not ready_path.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert ready_path.exists(), "桌面 stdin 监督阻塞了 OCR spawn 初始化"
+        assert json.loads(ready_path.read_text(encoding="utf-8")) == {
+            "pixel_count": 4,
+            "closed": True,
+            "cleanup_error": "None",
+        }
+
+        # 有缓冲输入的 EOF 仍触发原有桌面退出流程。
+        process.stdin.write(b"parent-exit")
+        await process.stdin.drain()
+        process.stdin.close()
+        await asyncio.wait_for(process.wait(), timeout=10)
+        assert process.returncode == 0, (await process.stderr.read()).decode()
+        assert await process.stdout.read() == b""
+    finally:
+        if process.returncode is None:
+            process.stdin.close()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=10)
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.wait()
 
 
 @pytest.mark.asyncio

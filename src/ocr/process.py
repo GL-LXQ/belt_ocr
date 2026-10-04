@@ -299,9 +299,20 @@ class OcrProcess:
             return
         try:
             self._transport_ready.wait(INITIALIZATION_TIMEOUT_SECONDS + CLEANUP_TIMEOUT_SECONDS)
-            with self._lock:
-                self._raise_if_unavailable()
-            message = self._connection.recv()
+
+            # 等待消息期间检查停止和故障，不依赖对端关闭才能结束初始化。
+            while True:
+                with self._lock:
+                    self._raise_if_unavailable()
+                if not self._connection.poll(0.05):
+                    continue
+                message = self._connection.recv()
+                if isinstance(message, tuple) and len(message) == 2 and message[0] == "initializing":
+                    logger.info("OCR 子进程初始化阶段 process_id=%s stage=%s", self.process_id, message[1])
+                    continue
+                break
+
+            # 完整收到就绪消息后确认初始化仍在原期限内。
             if message != ("ready",):
                 raise OcrProcessError(f"OCR 初始化失败：{message}", phase="initialization")
             with self._lock:
@@ -562,10 +573,12 @@ class OcrProcess:
             self._connection, child_connection = context.Pipe()
             process = context.Process(target=self.worker, args=(child_connection, self.config_path), name="belt-ocr")
             self._process = process
+            logger.info("开始创建 OCR 子进程 config_path=%s", self.config_path)
             process.start()
             self.process_id = process.pid
             child_connection.close()
             child_connection = None
+            logger.info("OCR 子进程已启动 process_id=%s", self.process_id)
 
             # 先建立 Windows 所有权，再允许 worker 加载模型。
             if os.name == "nt":
@@ -574,6 +587,7 @@ class OcrProcess:
             self._raise_if_unavailable()
             self._connection.send(("start",))
             self._transport_ready.set()
+            logger.info("OCR 子进程已放行模型初始化 process_id=%s", self.process_id)
 
             # 持续监督硬期限与空闲期进程退出。
             while not self._abort.is_set() and self.failure is None:

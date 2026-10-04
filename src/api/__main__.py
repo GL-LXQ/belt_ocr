@@ -16,6 +16,7 @@ import secrets
 import socket
 import sys
 import threading
+import time
 
 # 同时兼容源码模块入口和桌面打包入口。
 SOURCE_DIRECTORY = Path(__file__).resolve().parents[1]
@@ -111,8 +112,50 @@ async def serve_backend(options: dict, desktop: bool, output) -> int:
                 Returns:
                     None  # stdin 关闭后已经向主事件循环提交退出通知
                 """
-                while os.read(sys.stdin.fileno(), 4096):
-                    pass
+                input_descriptor = sys.stdin.fileno()
+                if os.name == "nt":
+                    import ctypes
+                    from ctypes import wintypes
+                    import msvcrt
+
+                    # 配置桌面 stdin 管道的 Windows 查询接口。
+                    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                    kernel.PeekNamedPipe.argtypes = [
+                        wintypes.HANDLE,
+                        ctypes.c_void_p,
+                        wintypes.DWORD,
+                        ctypes.c_void_p,
+                        ctypes.POINTER(wintypes.DWORD),
+                        ctypes.c_void_p,
+                    ]
+                    kernel.PeekNamedPipe.restype = wintypes.BOOL
+                    input_handle = msvcrt.get_osfhandle(input_descriptor)
+                    available_bytes = wintypes.DWORD()
+
+                    # 查询管道数据与 EOF，空管道不发起阻塞读取。
+                    while True:
+                        if not kernel.PeekNamedPipe(
+                            input_handle, None, 0, None, ctypes.byref(available_bytes), None
+                        ):
+                            error_code = ctypes.get_last_error()
+                            if error_code != 109:
+                                logging.getLogger(__name__).warning(
+                                    "桌面 stdin 管道查询失败：%s", ctypes.WinError(error_code)
+                                )
+                            break
+
+                        # 仅消费已经到达的字节，继续检测桌面父进程退出。
+                        if available_bytes.value:
+                            if not os.read(input_descriptor, min(4096, available_bytes.value)):
+                                break
+                        else:
+                            time.sleep(0.05)
+                else:
+                    # 其他平台沿用 stdin EOF 监督。
+                    while os.read(input_descriptor, 4096):
+                        pass
+
+                # 将桌面退出通知投递到后端所属事件循环。
                 if not loop.is_closed():
                     loop.call_soon_threadsafe(shutdown_event.set)
             threading.Thread(target=watch_parent_input, name="desktop-parent-watch", daemon=True).start()

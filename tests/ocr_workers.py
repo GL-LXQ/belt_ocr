@@ -35,6 +35,11 @@ def fake_ocr_worker(connection, config_path):
         connection.send(("error", None, "FakeModelError: 模型初始化失败"))
         connection.recv()
         return
+
+    # 模拟真实 worker 的依赖导入和模型初始化进度。
+    if options.get("initialization_progress"):
+        connection.send(("initializing", "导入推理依赖"))
+        connection.send(("initializing", "初始化推理模型"))
     connection.send(("ready",))
 
     # 不读取图像，迫使大图发送进入操作系统等待。

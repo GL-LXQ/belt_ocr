@@ -43,11 +43,15 @@ def run_ocr_worker(connection, config_path):
             return
 
         # 仅在受保护的子进程中加载模型与重型依赖。
+        connection.send(("initializing", "导入推理依赖"))
         import numpy as np
         from .config import load_config
         from .engine import BeltOCREngine
 
-        engine = BeltOCREngine(load_config(config_path))
+        # 读取模型配置并报告实际模型初始化阶段。
+        configuration = load_config(config_path)
+        connection.send(("initializing", "初始化推理模型"))
+        engine = BeltOCREngine(configuration)
         connection.send(("ready",))
 
         # 每轮按原顺序读取、推理和整理全部图片。

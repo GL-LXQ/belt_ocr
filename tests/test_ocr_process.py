@@ -84,6 +84,91 @@ def assert_closed(manager):
     assert not manager._supervisor.is_alive()
 
 
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "nt", reason="验证 Windows Pipe 端点仍被持有的初始化等待")
+async def test_initialization_timeout_finishes_without_waiting_for_pipe_eof(tmp_path, monkeypatch):
+    """另一端句柄仍被持有时，初始化超时也能结束真实通信线程。
+
+    Args:
+        tmp_path: 假 worker 临时目录。
+        monkeypatch: 缩短测试期限并保留一个通信端点副本。
+
+    Returns:
+        None  # 原始超时保留，初始化线程及监督线程完整退出
+    """
+    from multiprocessing.reduction import duplicate
+
+    context = multiprocessing.get_context("spawn")
+    retained_connections = []
+
+    def create_pipe_with_retained_child():
+        """创建真实 Pipe，并在父进程保留子端副本。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            (
+                parent_connection,  # 父端通信连接
+                child_connection,  # 传给真实 spawn worker 的子端
+            )
+        """
+        parent_connection, child_connection = context.Pipe()
+        retained_connections.append(type(child_connection)(duplicate(child_connection.fileno())))
+        return parent_connection, child_connection
+
+    replacement_context = Mock(wraps=context)
+    replacement_context.Pipe.side_effect = create_pipe_with_retained_child
+    monkeypatch.setattr(process_module.multiprocessing, "get_context", lambda method: replacement_context)
+    monkeypatch.setattr(process_module, "INITIALIZATION_TIMEOUT_SECONDS", 1)
+    monkeypatch.setattr(process_module, "CLEANUP_TIMEOUT_SECONDS", 0.2)
+    manager = create_manager(tmp_path, "init_hang")
+    try:
+        with pytest.raises(OcrProcessError) as caught:
+            await manager.run_operation(manager.initialize)
+        assert caught.value.timed_out
+        assert caught.value.phase == "initialization"
+        assert retained_connections
+        await manager.close_async()
+        assert manager.cleanup_error is None
+        assert manager.operation.finished.is_set()
+        assert not manager.operation.thread.is_alive()
+        assert not manager._supervisor.is_alive()
+    finally:
+        # 即使回归失败也放开真实句柄，回收全部测试线程。
+        for connection in retained_connections:
+            connection.close()
+        manager.request_abort()
+        if manager.operation is not None:
+            manager.operation.thread.join(2)
+        if manager._supervisor is not None:
+            manager._supervisor.join(2)
+
+
+def test_initialization_progress_precedes_ready_and_preserves_reuse(tmp_path, caplog):
+    """初始化进度不当作就绪或识别结果，模型就绪后继续复用。
+
+    Args:
+        tmp_path: 假 worker 临时目录。
+        caplog: pytest 提供的日志捕获对象。
+
+    Returns:
+        None  # 初始化阶段按顺序记录，后续识别仍返回完整结果
+    """
+    caplog.set_level("INFO", logger="ocr.process")
+    manager = create_manager(tmp_path, initialization_progress=True)
+    try:
+        manager.initialize()
+        process_id = manager.process_id
+        manager.initialize()
+        assert recognize(manager)[0]["pid"] == process_id
+        assert caplog.text.index("导入推理依赖") < caplog.text.index("初始化推理模型")
+        assert f"process_id={process_id}" in caplog.text
+        assert manager.failure is None
+    finally:
+        assert_closed(manager)
+
+
 def test_failed_cleanup_retains_real_communication_until_late_completion(tmp_path, monkeypatch):
     """回收失败后退出 asyncio.run，迟到通信仍由原监督线程关闭。
 
