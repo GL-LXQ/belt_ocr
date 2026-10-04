@@ -24,6 +24,7 @@ export interface RuntimeMachine {
   failure_reason: string
   status: 'online' | 'offline' | 'fault'
   warning: string
+  warning_version: number
   active_session_id: string | null
   waiting_cycle_reset: boolean
   inflight_count: number
@@ -44,6 +45,8 @@ export interface Snapshot {
   status: 'stopped' | 'starting' | 'running' | 'stopping' | 'failed'
   running: boolean
   failure: string
+  failure_summary: string
+  cleanup_failed: boolean
   started_at: string | null
   sequence: number
   machines: RuntimeMachine[]

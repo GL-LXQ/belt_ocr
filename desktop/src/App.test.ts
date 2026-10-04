@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { nextTick } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import App from './App.vue'
 import RealtimeView from './views/RealtimeView.vue'
 import HistoryView from './views/HistoryView.vue'
@@ -20,7 +20,7 @@ import {
   runtimeAction,
   runtimeError,
 } from './composables/useRuntime'
-import type { BackendStatus, Snapshot } from './lib/types'
+import type { BackendStatus, RuntimeMachine, Snapshot } from './lib/types'
 
 // 只替换原生进程和实时流边界，保留真实路由、页面和快照更新。
 const native = vi.hoisted(() => ({
@@ -106,6 +106,8 @@ beforeEach(() => {
     status: 'stopped',
     running: false,
     failure: '',
+    failure_summary: '',
+    cleanup_failed: false,
     started_at: null,
     sequence: 1,
     machines: [],
@@ -405,5 +407,323 @@ describe('共享外壳连接生命周期', () => {
     mountedApps.splice(mountedApps.indexOf(wrapper), 1)
     expect(native.unlisten).toHaveBeenCalledTimes(1)
     expect(disconnectRuntime).toHaveBeenCalledTimes(1)
+  })
+})
+
+/**
+ * 创建带真实拒收版本的机器快照。
+ * Args:
+ *   machineId: 机器编号。
+ *   machineName: 实际配置名称。
+ *   version: 本次运行拒收版本。
+ * Returns:
+ *   RuntimeMachine // 包含身份、相机、拒收版本和周期占用的机器快照
+ */
+function createWarningMachine(
+  machineId: string,
+  machineName: string,
+  version: number,
+): RuntimeMachine {
+  return {
+    id: machineId,
+    machine_name: machineName,
+    camera_serial: 'CAM-1',
+    frequency_meter_serial: 'FREQ-1',
+    enabled: true,
+    camera_state: '相机已连接',
+    camera_error: '',
+    failure_reason: '',
+    status: 'online',
+    warning: '后台处理积压，本次启动未采集，请暂停换带',
+    warning_version: version,
+    active_session_id: null,
+    waiting_cycle_reset: true,
+    inflight_count: 2,
+  }
+}
+
+describe('跨页面运行告警', () => {
+  it('同一红色首因的短原因和清理诊断变化不生成新事件', async () => {
+    snapshot = {
+      ...snapshot,
+      started_at: 'run-1',
+      status: 'stopping',
+      failure: '原始诊断',
+      failure_summary: 'OCR 识别超时',
+    }
+    const { wrapper } = await mountApp('/machines')
+    const body = new DOMWrapper(document.body)
+    await body.get('.dialog-actions .primary').trigger('click')
+    await flushPromises()
+
+    // 短原因和清理状态更新不改变完整首因身份。
+    applySnapshot({
+      ...snapshot,
+      sequence: 2,
+      cleanup_failed: true,
+      failure_summary: 'OCR 初始化超时',
+    })
+    await flushPromises()
+    expect(body.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.get('.runtime-alert').text()).toContain('OCR 初始化超时且资源释放失败')
+  })
+
+  it('多机合并并跨页保留，同事件重复快照和重连不重弹，成功周期不清除漏采历史', async () => {
+    snapshot = {
+      ...snapshot,
+      started_at: 'run-1',
+      status: 'running',
+      running: true,
+      machines: [
+        createWarningMachine('1', '一号皮带机', 1),
+        createWarningMachine('2', '二号皮带机', 1),
+      ],
+    }
+    const { wrapper, router } = await mountApp('/machines')
+    const body = new DOMWrapper(document.body)
+    expect(body.findAll('[role="dialog"]')).toHaveLength(1)
+    expect(body.get('.dialog-title').text()).toBe('检测提醒')
+    expect(body.get('[role="dialog"]').text()).toContain('一号皮带机、二号皮带机后台处理未完成')
+    expect(body.get('[role="dialog"]').text()).not.toContain('OCR 忙')
+    await body.get('.dialog-actions .primary').trigger('click')
+    await flushPromises()
+
+    // 确认后切页及重连保留漏采历史，不重复弹窗。
+    await router.push('/history')
+    await flushPromises()
+    expect(wrapper.get('.runtime-alert').text()).toContain('本次监测有未采集记录')
+    connection.value = 'reconnecting'
+    applySnapshot({ ...snapshot, sequence: 20 })
+    await nextTick()
+    connection.value = 'connected'
+    applySnapshot({ ...snapshot, sequence: 1 }, true)
+    await flushPromises()
+    expect(body.find('[role="dialog"]').exists()).toBe(false)
+
+    // 容量释放和新周期成功均不表示原皮带已经补测。
+    applySnapshot({
+      ...snapshot,
+      sequence: 2,
+      machines: snapshot.machines.map((machine) => ({
+        ...machine,
+        warning: '',
+        inflight_count: 0,
+        waiting_cycle_reset: false,
+      })),
+      sessions: [
+        {
+          machine_id: '1',
+          session_id: 'later-success',
+          state: 'COMMITTED',
+          cycle_closed: true,
+          stages: {},
+          recognized_lines: [],
+          final_frequency_hz: 50,
+          start_time: null,
+          finish_time: null,
+          errors: [],
+        },
+      ],
+    })
+    await flushPromises()
+    expect(wrapper.get('.runtime-alert').text()).toContain('本次监测有未采集记录')
+    expect(body.find('[role="dialog"]').exists()).toBe(false)
+    applySnapshot({
+      ...snapshot,
+      sequence: 3,
+      status: 'starting',
+      started_at: 'run-2',
+      machines: [],
+    })
+    await flushPromises()
+    expect(wrapper.find('.runtime-alert').exists()).toBe(false)
+  })
+
+  it('弹窗打开时合并新事件，确认后同文案的新版本再次提醒', async () => {
+    snapshot = {
+      ...snapshot,
+      started_at: 'run-1',
+      machines: [createWarningMachine('1', '一号机', 1)],
+    }
+    const { wrapper } = await mountApp('/machines')
+    const body = new DOMWrapper(document.body)
+    applySnapshot({
+      ...snapshot,
+      sequence: 2,
+      machines: [createWarningMachine('1', '一号机', 2), createWarningMachine('2', '二号机', 1)],
+    })
+    await flushPromises()
+    expect(body.findAll('[role="dialog"]')).toHaveLength(1)
+    expect(body.get('[role="dialog"]').text()).toContain('一号机、二号机后台处理未完成')
+    await body.get('.dialog-actions .primary').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.runtime-alert').text()).toContain('本次监测有未采集记录')
+
+    // 新版本只重新提醒有新拒收的机器。
+    applySnapshot({
+      ...snapshot,
+      sequence: 3,
+      machines: [createWarningMachine('1', '一号机', 2), createWarningMachine('2', '二号机', 2)],
+    })
+    await flushPromises()
+    expect(body.findAll('[role="dialog"]')).toHaveLength(1)
+    expect(body.get('[role="dialog"]').text()).toContain('二号机后台处理未完成')
+    expect(body.get('[role="dialog"]').text()).not.toContain('一号机')
+  })
+
+  it('红色替换橙色，清理失败不重弹，starting 保留旧故障，新启动失败再次提醒', async () => {
+    snapshot = {
+      ...snapshot,
+      started_at: 'run-1',
+      machines: [createWarningMachine('1', '一号机', 1)],
+    }
+    const { wrapper, router } = await mountApp('/machines')
+    const body = new DOMWrapper(document.body)
+    const failure = {
+      ...snapshot,
+      status: 'stopping' as const,
+      running: true,
+      failure: 'OCR execution 原始诊断 machine=1',
+      failure_summary: 'OCR 识别超时',
+    }
+    applySnapshot({ ...failure, sequence: 2 })
+    await flushPromises()
+    expect(body.findAll('[role="dialog"]')).toHaveLength(1)
+    expect(body.get('.dialog-title').text()).toBe('监测故障')
+    expect(body.get('[role="dialog"]').text()).toContain(
+      'OCR 识别超时，请暂停换带，待资源释放完成后重新启动监测。',
+    )
+    expect(body.get('[role="dialog"]').text()).not.toContain('后台处理未完成')
+    expect(wrapper.get('.workspace-chip').text()).toBe('正在停止')
+    await body.get('.dialog-actions .primary').trigger('click')
+    await flushPromises()
+
+    // 相同首因的清理变化更新红条，不再弹出，也不补弹被覆盖的橙色。
+    applySnapshot({
+      ...failure,
+      sequence: 3,
+      status: 'failed',
+      cleanup_failed: true,
+      machines: [createWarningMachine('1', '一号机', 2)],
+    })
+    await flushPromises()
+    expect(body.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.get('.runtime-alert.error').text()).toContain(
+      'OCR 识别超时且资源释放失败，暂不可重启，请暂停换带并查看异常。',
+    )
+    await router.push('/abnormal')
+    await flushPromises()
+    expect(wrapper.find('.runtime-alert.error').exists()).toBe(true)
+
+    // 新启动仍保留旧红条，同一首因在新运行下重新提醒。
+    applySnapshot({
+      ...snapshot,
+      sequence: 4,
+      started_at: 'run-2',
+      status: 'starting',
+      machines: [],
+    })
+    await flushPromises()
+    expect(wrapper.find('.runtime-alert.error').exists()).toBe(true)
+    expect(body.find('[role="dialog"]').exists()).toBe(false)
+    applySnapshot({ ...failure, sequence: 5, started_at: 'run-2', status: 'failed', machines: [] })
+    await flushPromises()
+    expect(body.findAll('[role="dialog"]')).toHaveLength(1)
+    await body.get('.dialog-actions .primary').trigger('click')
+    await flushPromises()
+
+    // 只有后续运行真正 running 才移除旧红条。
+    applySnapshot({
+      ...snapshot,
+      sequence: 6,
+      started_at: 'run-3',
+      status: 'starting',
+      machines: [],
+    })
+    await flushPromises()
+    expect(wrapper.find('.runtime-alert.error').exists()).toBe(true)
+    applySnapshot({
+      ...snapshot,
+      sequence: 7,
+      started_at: 'run-3',
+      status: 'running',
+      running: true,
+      machines: [],
+    })
+    await flushPromises()
+    expect(wrapper.find('.runtime-alert').exists()).toBe(false)
+    expect(body.find('[role="dialog"]').exists()).toBe(false)
+  })
+
+  it.each(['知道了', '关闭', 'Escape'])(
+    '%s 只确认提示，保留键盘焦点恢复且不发送控制命令',
+    async (action) => {
+      const { wrapper } = await mountApp('/machines')
+      const body = new DOMWrapper(document.body)
+      const previousFocus = wrapper.get<HTMLAnchorElement>('.nav-link[href="/machines"]')
+      previousFocus.element.focus()
+      applySnapshot({
+        ...snapshot,
+        sequence: 2,
+        started_at: 'run-1',
+        machines: [createWarningMachine('1', '一号机', 1)],
+      })
+      await flushPromises()
+      const dialog = body.get('[role="dialog"]')
+      expect(dialog.element.contains(document.activeElement)).toBe(true)
+
+      // 原 AppDialog 保留 Tab 焦点限制及统一关闭入口。
+      const acknowledgeButton = dialog.get<HTMLButtonElement>('.dialog-actions .primary')
+      acknowledgeButton.element.focus()
+      await acknowledgeButton.trigger('keydown', { key: 'Tab' })
+      expect(dialog.element.contains(document.activeElement)).toBe(true)
+      if (action === 'Escape') await dialog.trigger('keydown', { key: 'Escape' })
+      else if (action === '关闭') await dialog.get('[aria-label="关闭对话框"]').trigger('click')
+      else await acknowledgeButton.trigger('click')
+      await flushPromises()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(body.find('[role="dialog"]').exists()).toBe(false)
+      expect(document.activeElement).toBe(previousFocus.element)
+      expect(wrapper.get('.runtime-alert').text()).toContain('本次监测有未采集记录')
+      expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/monitoring/'))).toBe(false)
+      expect(
+        native.invoke.mock.calls.every(([command]) =>
+          ['get_backend_status', 'get_backend_connection'].includes(command),
+        ),
+      ).toBe(true)
+    },
+  )
+
+  it('查看异常先关闭弹窗再导航，未知系统故障保留实际原因', async () => {
+    snapshot = {
+      ...snapshot,
+      started_at: 'run-1',
+      status: 'stopping',
+      running: true,
+      failure: '证据图片写入失败：磁盘空间不足',
+    }
+    const { wrapper, router } = await mountApp('/machines')
+    const body = new DOMWrapper(document.body)
+    expect(body.get('[role="dialog"]').text()).toContain('证据图片写入失败：磁盘空间不足')
+    await body.get('.dialog-actions .secondary').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/abnormal')
+    expect(body.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.find('.runtime-alert.error').exists()).toBe(true)
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/monitoring/'))).toBe(false)
+  })
+
+  it.each([
+    ['starting', '正在启动'],
+    ['running', '监测已启动'],
+    ['stopping', '正在停止'],
+    ['failed', '监测故障'],
+    ['stopped', '监测未运行'],
+  ] as const)('顶部 %s 按 status 显示，资源占用布尔值不产生红色事件', async (status, label) => {
+    snapshot = { ...snapshot, status, running: true, started_at: 'run-1' }
+    const { wrapper } = await mountApp('/machines')
+    expect(wrapper.get('.workspace-chip').text()).toBe(label)
+    expect(wrapper.find('.runtime-alert').exists()).toBe(false)
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
   })
 })

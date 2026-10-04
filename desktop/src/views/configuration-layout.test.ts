@@ -311,6 +311,8 @@ describe('系统配置分区布局', () => {
       status: 'running',
       running: true,
       failure: '',
+      failure_summary: '',
+      cleanup_failed: false,
       started_at: null,
       sequence: 1,
       machines: [],

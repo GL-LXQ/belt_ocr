@@ -59,17 +59,19 @@ class FakeRuntime:
         """
         self.application_exit = application_exit
 
-    async def start(self, *callbacks):
+    async def start(self, *callbacks, notify_system_failure=None):
         """登记启动并等待测试放行。
 
         Args:
             callbacks: 真实宿主提供的七个状态通知回调。
+            notify_system_failure: 可选系统故障通知。
 
         Returns:
             None  # 运行替身已经启动
         """
         self.start_count += 1
         self.callbacks = callbacks
+        self.notify_system_failure = notify_system_failure
         self.start_entered.set()
         while self.start_gate is not None and not self.start_gate.is_set():
             await asyncio.sleep(0.005)
@@ -116,11 +118,12 @@ class InitializingOcrRuntime(FakeRuntime):
         super().request_stop(application_exit)
         self.manager.request_abort()
 
-    async def start(self, *callbacks):
+    async def start(self, *callbacks, notify_system_failure=None):
         """运行会阻塞的真实子进程初始化。
 
         Args:
             callbacks: 宿主状态回调。
+            notify_system_failure: 可选系统故障通知。
 
         Returns:
             None  # 初始化被主动中止
@@ -317,9 +320,168 @@ def test_machine_initial_display_fields():
     assert machine["camera_state"] == "未检测"
     assert machine["camera_error"] == ""
     assert machine["failure_reason"] == ""
+    assert machine["warning_version"] == 0
     assert machine["status"] == "offline"
     assert machine["active_session_id"] is None
     assert machine["inflight_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_warning_versions_count_notifications_and_reset_before_start(tmp_path, isolated_ownership):
+    """同文案拒收递增版本，重复快照保留版本，新运行先清空旧事件。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        isolated_ownership: 隔离硬件锁。
+
+    Returns:
+        None  # 版本及正式序列化字段满足告警身份约定
+    """
+    start_gate = Event()
+    runtime = FakeRuntime(start_gate=start_gate)
+    host = create_host(tmp_path, runtime)
+    host.loop = asyncio.get_running_loop()
+    await host.refresh_machines()
+    machines = {"1": host.machine_states[0]}
+    sessions = OrderedDict()
+    callbacks = host.create_callbacks(machines, sessions, runtime)
+
+    # 两次真实通知使用相同文案但产生不同版本。
+    for version in (1, 2):
+        callbacks[5]("1", "后台处理积压，本次启动未采集，请暂停换带")
+        await asyncio.sleep(0)
+        assert host.snapshot()["machines"][0]["warning_version"] == version
+    host.collect_runtime_snapshot(runtime, machines, sessions)
+    await asyncio.sleep(0)
+    model = RuntimeSnapshot.model_validate_json(RuntimeSnapshot.model_validate(host.snapshot()).model_dump_json())
+    assert model.machines[0].warning_version == 2
+    assert model.failure_summary == ""
+    assert model.cleanup_failed is False
+
+    # 首个 starting 快照不能组合新运行身份与旧警告。
+    try:
+        result = await host.start()
+        assert result.data["status"] == "starting"
+        assert result.data["started_at"]
+        assert result.data["machines"][0]["warning"] == ""
+        assert result.data["machines"][0]["warning_version"] == 0
+    finally:
+        start_gate.set()
+        await host.shutdown()
+    assert host.failure == ""
+    assert host.failure_summary == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initializing", [False, True])
+@pytest.mark.parametrize("cleanup_failure", [False, True])
+async def test_system_failure_published_before_blocked_cleanup(
+    tmp_path,
+    isolated_ownership,
+    initializing,
+    cleanup_failure,
+):
+    """初始化和运行故障在资源释放阻塞期间已经发布首因。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        isolated_ownership: 隔离硬件锁。
+        initializing: 是否在真实 start 初始化阶段触发故障。
+        cleanup_failure: 是否在释放期间追加清理失败。
+
+    Returns:
+        None  # 提前发布 stopping、完整首因和短原因，清理失败禁止重启
+    """
+    from config_util import AppConfig
+    from ocr.process import OcrProcessError
+    from runtime.system_runtime import SystemRuntime
+
+    cleanup_entered = Event()
+    cleanup_release = Event()
+    runtime = SystemRuntime(
+        AppConfig(
+            database_path=tmp_path / "data.sqlite3",
+            evidence_directory=tmp_path / "evidence",
+            mvs_development_directory=tmp_path,
+        )
+    )
+    root = OcrProcessError(
+        "原始 OCR 故障诊断",
+        phase="initialization" if initializing else "execution",
+        timed_out=True,
+    )
+    runtime.settle_ocr_failure = AsyncMock()
+
+    async def release_resources():
+        """在门控放行后完成测试清理。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 资源释放已放行
+        """
+        cleanup_entered.set()
+        while not cleanup_release.is_set():
+            await asyncio.sleep(0.005)
+        if cleanup_failure:
+            runtime.releasing_resources = True
+            runtime.handle_system_failure(RuntimeError("后续资源释放失败"))
+
+    runtime._shutdown_system_and_release_resources = release_resources
+    if initializing:
+        runtime.database.initialize = Mock(side_effect=root)
+    else:
+        async def start_runtime(*callbacks, notify_system_failure=None):
+            """登记宿主回调并开放测试运行入口。
+
+            Args:
+                callbacks: 宿主机器状态回调。
+                notify_system_failure: 系统故障通知。
+
+            Returns:
+                None  # 运行时已就绪
+            """
+            runtime.runtime_loop = asyncio.get_running_loop()
+            runtime.notify_system_failure = notify_system_failure
+            runtime.accepting_signals = True
+        runtime.start = start_runtime
+
+    # 使用宿主持有的锁启动真实故障处理流程。
+    host = create_host(tmp_path, runtime)
+    runtime.hardware_lock = Mock()
+    try:
+        await host.start()
+        if not initializing:
+            await wait_until(lambda: host.status == "running")
+            runtime.runtime_loop.call_soon_threadsafe(runtime.handle_system_failure, root)
+        await wait_until(cleanup_entered.is_set)
+        await wait_until(lambda: host.failure == str(root))
+        assert host.status == "stopping"
+        assert host.snapshot()["running"] is True
+        assert host.task is not None
+        assert not (await host.run_mutation(lambda: Result.ok())).success
+        assert not (await host.start()).success
+
+        # 正式模型保留完整首因、短原因和最终清理状态。
+        expected_summary = "OCR 初始化超时" if initializing else "OCR 识别超时"
+        assert host.failure_summary == expected_summary
+        cleanup_release.set()
+        await wait_until(lambda: host.task is None)
+        model = RuntimeSnapshot.model_validate_json(RuntimeSnapshot.model_validate(host.snapshot()).model_dump_json())
+        assert model.status == "failed"
+        assert model.failure == str(root)
+        assert model.failure_summary == expected_summary
+        assert model.cleanup_failed is cleanup_failure
+        if cleanup_failure:
+            assert not (await host.start()).success
+            with pytest.raises(HardwareOwnershipError):
+                HardwareOwnershipLock().acquire()
+    finally:
+        cleanup_release.set()
+        await host.shutdown()
+        if host.retained_lock is not None:
+            host.retained_lock.release()
 
 
 @pytest.mark.asyncio
@@ -650,15 +812,17 @@ async def test_host_finishes_failed_cleanup_while_real_ocr_call_remains(tmp_path
         recognizer.close_async = AsyncMock(side_effect=RuntimeError("测试 OCR 回收失败"))
         resources.update(runtime=runtime, machine=machine, manager=recognizer.ocr_process)
 
-        async def start(*callbacks):
+        async def start(*callbacks, notify_system_failure=None):
             """进入真实 OCR 异步接口，跳过现场硬件初始化。
 
             Args:
                 callbacks: 宿主状态回调。
+                notify_system_failure: 可选系统故障通知。
 
             Returns:
                 None  # 测试运行已开始或初始化已中止
             """
+            runtime.notify_system_failure = notify_system_failure
             if initializing:
                 await recognizer.initialize_async()
             else:

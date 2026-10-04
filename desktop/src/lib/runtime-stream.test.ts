@@ -6,6 +6,8 @@ const makeSnapshot = (sequence: number): Snapshot => ({
   sequence,
   status: 'stopped',
   running: false,
+  failure_summary: '',
+  cleanup_failed: false,
   started_at: null,
   failure: '',
   machines: [],

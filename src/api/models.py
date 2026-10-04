@@ -63,6 +63,7 @@ class RuntimeMachine(BaseModel):
     failure_reason: str = ""
     status: Literal["online", "offline", "fault"]
     warning: str
+    warning_version: int = Field(default=0, ge=0)
     active_session_id: str | None
     waiting_cycle_reset: bool
     inflight_count: int = Field(ge=0)
@@ -92,6 +93,8 @@ class RuntimeSnapshot(BaseModel):
     status: Literal["stopped", "starting", "running", "stopping", "failed"]
     running: bool
     failure: str
+    failure_summary: str = ""
+    cleanup_failed: bool = False
     started_at: str | None
     sequence: int = Field(ge=0)
     machines: list[RuntimeMachine]

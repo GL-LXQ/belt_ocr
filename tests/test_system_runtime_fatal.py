@@ -37,11 +37,18 @@ async def test_system_failure_stops_signals_and_schedules_shutdown_once(
     runtime.accepting_signals = True
     runtime._shutdown_system_and_release_resources = AsyncMock()
     storage_error = OSError("证据图片写入失败")
+    notifications = []
+    runtime.notify_system_failure = lambda: notifications.append(
+        (runtime.failure, runtime.accepting_signals, runtime.shutdown_task)
+    )
 
     # 报告同一轮中的两次故障并等待既有退出任务。
     runtime.handle_system_failure(storage_error)
+    assert notifications == [(storage_error, False, None)]
     shutdown_task = runtime.shutdown_task
     runtime.handle_system_failure(RuntimeError("后续故障"))
+    assert notifications[-1][0] is storage_error
+    assert len(notifications) == 2
     await shutdown_task
 
     # 核对首次故障和信号入口状态。

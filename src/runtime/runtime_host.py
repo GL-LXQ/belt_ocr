@@ -11,12 +11,31 @@ import threading
 
 from async_utils import run_blocking_operation
 from config_util import load_config
+from ocr.process import OcrProcessError
 from runtime.hardware_lock import HardwareOwnershipError, HardwareOwnershipLock
 from runtime.system_runtime import SystemRuntime
 from src.controller.result import Result
 
 
 logger = logging.getLogger(__name__)
+
+
+def summarize_failure(error: Exception) -> str:
+    """将已有故障转换为操作员可读的原因。
+
+    Args:
+        error: 已登记的原始异常。
+
+    Returns:
+        "OCR 识别超时"  # 提示使用的原因，完整首因另行保留
+    """
+    if isinstance(error, OcrProcessError) and error.timed_out:
+        if error.phase == "initialization":
+            return "OCR 初始化超时"
+        if error.phase == "idle":
+            return "OCR 进程响应超时"
+        return "OCR 识别超时"
+    return str(error).strip() or type(error).__name__
 
 
 class RuntimeHost:
@@ -62,6 +81,7 @@ class RuntimeHost:
         # 状态和订阅队列只在 API 事件循环中修改。
         self.status = "stopped"
         self.failure = ""
+        self.failure_summary = ""
         self.started_at: str | None = None
         self.sequence = 0
         self.machine_states: list[dict] = []
@@ -96,6 +116,8 @@ class RuntimeHost:
                 "status": "stopped",  # 宿主生命周期
                 "running": False,  # 是否占用监测资源
                 "failure": "",  # 最近故障
+                "failure_summary": "",  # 操作员可读原因
+                "cleanup_failed": False,  # 资源清理是否失败
                 "started_at": None,  # 本次启动时间
                 "sequence": 0,  # 单调快照编号
                 "machines": [],  # 全部机器的运行状态
@@ -106,6 +128,8 @@ class RuntimeHost:
             "status": self.status,
             "running": self.is_active,
             "failure": self.failure,
+            "failure_summary": self.failure_summary,
+            "cleanup_failed": self.cleanup_failed,
             "started_at": self.started_at,
             "sequence": self.sequence,
             "machines": self.machine_states,
@@ -192,6 +216,7 @@ class RuntimeHost:
                     "failure_reason": "",  # 机器故障原因
                     "status": "offline",  # 整体状态
                     "warning": "",  # 运行警告
+                    "warning_version": 0,  # 本次运行拒收通知版本
                     "active_session_id": None,  # 现场活动周期
                     "waiting_cycle_reset": False,  # 是否等待信号复位
                     "inflight_count": 0,  # 未回收周期数
@@ -206,6 +231,7 @@ class RuntimeHost:
             failure_reason="",
             status="offline",
             warning="",
+            warning_version=0,
             active_session_id=None,
             waiting_cycle_reset=False,
             inflight_count=0,
@@ -236,8 +262,14 @@ class RuntimeHost:
             # 在任何异步准备前锁定机器和配置写入。
             self.status = "starting"
             self.failure = ""
+            self.failure_summary = ""
             self.started_at = datetime.now(timezone.utc).isoformat()
             self.sessions = []
+
+            # 新运行的首次快照清除旧拒收事件。
+            for machine in self.machine_states:
+                machine.update(warning="", warning_version=0)
+
             self.stop_requested.clear()
             self.loop = asyncio.get_running_loop()
             self.publish_snapshot()
@@ -352,7 +384,9 @@ class RuntimeHost:
                     self.publish_snapshot()
         except Exception as error:
             logger.exception("监测宿主运行失败")
-            self.failure = str(error)
+            if not self.failure:
+                self.failure = str(error)
+                self.failure_summary = summarize_failure(error)
         finally:
             self.status = "failed" if self.failure else "stopped"
             # 正常停止后重置机器连接和故障展示。
@@ -407,13 +441,22 @@ class RuntimeHost:
                 if self.stop_requested.is_set():
                     runtime.request_stop(self.application_exit_requested.is_set())
             callbacks = self.create_callbacks(machine_states, session_states, runtime)
-            await runtime.start(*callbacks)
+            await runtime.start(*callbacks, notify_system_failure=lambda: self.post_runtime_failure(runtime))
             self.loop.call_soon_threadsafe(self.mark_running)
 
             # 周期状态由运行线程读取，避免跨线程读取活动周期容器。
             while not self.stop_requested.is_set() and runtime.failure is None:
                 self.collect_runtime_snapshot(runtime, machine_states, session_states)
                 await asyncio.sleep(0.1)
+        except Exception as error:
+            # 启动外层故障同样先发布，再进入资源清理。
+            self.loop.call_soon_threadsafe(
+                self.receive_system_failure,
+                str(error),
+                summarize_failure(error),
+                False,
+            )
+            raise
         finally:
             if runtime is not None:
                 try:
@@ -438,6 +481,42 @@ class RuntimeHost:
             ownership.release()
         if runtime is not None and runtime.failure is not None:
             raise runtime.failure
+
+    def post_runtime_failure(self, runtime) -> None:
+        """在运行线程读取故障并投递给 API 循环。
+
+        Args:
+            runtime: 已固定首因的系统运行时。
+
+        Returns:
+            None  # API 循环已收到故障发布请求
+        """
+        self.loop.call_soon_threadsafe(
+            self.receive_system_failure,
+            str(runtime.failure),
+            summarize_failure(runtime.failure),
+            runtime.cleanup_failed,
+        )
+
+    def receive_system_failure(self, failure: str, summary: str, cleanup_failed: bool) -> None:
+        """在 API 循环发布故障清理状态并保留首因。
+
+        Args:
+            failure: 完整原始故障。
+            summary: 操作员可读原因。
+            cleanup_failed: 是否已有资源清理失败。
+
+        Returns:
+            None  # stopping 快照已发布，资源占用保持锁定
+        """
+        if not self.failure:
+            self.failure = failure
+            self.failure_summary = summary
+
+        # 清理失败只累积，首因不被后续诊断覆盖。
+        self.cleanup_failed = self.cleanup_failed or cleanup_failed
+        self.status = "stopping"
+        self.publish_snapshot()
 
     def mark_running(self) -> None:
         """启动完成后进入运行状态，保留已经提交的停止请求。
@@ -544,6 +623,7 @@ class RuntimeHost:
                 None  # 机器提示已更新
             """
             machines[machine_id]["warning"] = message
+            machines[machine_id]["warning_version"] += 1
             self.collect_runtime_snapshot(runtime, machines, sessions)
 
         def finished(session):

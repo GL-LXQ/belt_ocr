@@ -76,6 +76,7 @@ class SystemRuntime:
 
         # 登记故障记录、故障通知与退出任务引用。
         self.failure: Exception | None = None
+        self.notify_system_failure: Callable[[], None] | None = None
         self.failure_event = asyncio.Event()
         self.shutdown_task: asyncio.Task[None] | None = None
 
@@ -258,6 +259,7 @@ class SystemRuntime:
         notify_machine_status: Callable[[str, str], None] | None = None,
         notify_machine_warning: Callable[[str, str], None] | None = None,
         notify_session_finished: Callable[[MeasurementSession], None] | None = None,
+        notify_system_failure: Callable[[], None] | None = None,
     ) -> None:
         """初始化本次运行的机器状态和存储，启动监听与处理任务。
 
@@ -269,6 +271,7 @@ class SystemRuntime:
             notify_cycle_closed: 可选周期关闭通知函数，接收机器编号和周期编号。
             notify_machine_warning: 可选机器积压提示，接收机器编号和说明。
             notify_session_finished: 可选周期终态通知，接收已经完整回收的业务周期。
+            notify_system_failure: 可选系统故障通知，在首因或清理诊断更新后调用。
             notify_machine_status: 可选机器整体状态通知函数，接收机器编号和
                 online、offline 或 fault。
 
@@ -280,6 +283,7 @@ class SystemRuntime:
         # 拒绝重复启动同一个应用实例。
         if self.has_started or self.start_requested or self.shutdown_task is not None:
             raise RuntimeError("请为新一次运行创建新的测量应用实例。")
+        self.notify_system_failure = notify_system_failure
         self.start_requested = True
         self.runtime_loop = asyncio.get_running_loop()
         self.text_recognizer.set_failure_handler(self.post_ocr_failure)
@@ -779,6 +783,11 @@ class SystemRuntime:
         # 资源释放期间的新异常保留清理失败状态。
         if self.releasing_resources:
             self.cleanup_failed = True
+
+        # 在审计和资源释放前通知已有首因及清理状态。
+        if self.notify_system_failure is not None:
+            self.notify_system_failure()
+
         if isinstance(error, OcrProcessError) and self.ocr_failure is None:
             self.ocr_failure = error
             machine = self.machines.get(error.machine_id)

@@ -27,6 +27,7 @@ import {
   applySnapshot,
 } from './composables/useRuntime'
 import type { BackendStatus, Snapshot } from './lib/types'
+import RuntimeAlerts from './components/RuntimeAlerts.vue'
 const route = useRoute()
 const ready = ref(false)
 const realtimeLayout = computed(() => ready.value && route.path === '/')
@@ -53,6 +54,13 @@ const statusLabel = computed(() =>
       ? '正在重连'
       : '正在连接',
 )
+const monitoringLabels = {
+  stopped: '监测未运行',
+  starting: '正在启动',
+  running: '监测已启动',
+  stopping: '正在停止',
+  failed: '监测故障',
+}
 /** 初始化本地服务连接，令牌仅保存在内存。Args: 无。Returns: 无。 */
 async function initializeConnection() {
   loading.value = true
@@ -175,14 +183,15 @@ onBeforeUnmount(() => {
           </div>
           <div class="page-heading-status">
             <span class="workspace-chip"
-              ><span class="status-dot" :class="{ online: runtime?.running }"></span
-              >{{ runtime?.running ? '监测已启动' : '监测未运行' }}</span
+              ><span class="status-dot" :class="{ online: runtime?.status === 'running' }"></span
+              >{{ monitoringLabels[runtime?.status ?? 'stopped'] }}</span
             >
             <div class="connection-pill" :class="{ disconnected: connection !== 'connected' }">
               <Radio :size="14" /><span>{{ ready ? statusLabel : '等待本地服务' }}</span>
             </div>
           </div>
         </header>
+        <RuntimeAlerts />
         <div v-if="!ready" class="startup-panel panel">
           <span class="startup-icon"
             ><LoaderCircle v-if="loading" class="spin" :size="30" /><Link2 v-else :size="30"
