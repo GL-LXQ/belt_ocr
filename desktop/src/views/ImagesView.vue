@@ -51,32 +51,35 @@ onDeactivated(closeRecord)
       @search="search"
       @reset="reset"
     />
-    <div class="section-heading">
-      <h2>测量证据</h2>
-      <span>{{ data?.total ?? '—' }} 组测量</span>
-    </div>
-    <StatePanel
-      :loading="loading"
-      :error="error"
-      :empty="Boolean(data && !data.records.length)"
-      @retry="load()"
-    />
-    <div v-if="data?.records.length && !loading && !error" class="evidence-grid">
-      <EvidenceCard
-        v-for="record in data.records"
-        :key="record.session_id"
-        :record="record"
-        @open="openRecord(record)"
+    <section class="evidence-results" aria-labelledby="evidence-results-title">
+      <div class="section-heading evidence-results-heading">
+        <h2 id="evidence-results-title">测量证据</h2>
+        <span>{{ data?.total ?? '—' }} 组测量</span>
+      </div>
+      <StatePanel
+        :loading="loading"
+        :error="error"
+        :empty="Boolean(data && !data.records.length)"
+        @retry="load()"
       />
-    </div>
-    <PaginationBar
-      v-if="data"
-      :page="page"
-      :pages="data.total_pages"
-      :total="data.total"
-      :loading="loading"
-      @change="load"
-    /><AppDialog
+      <div v-if="data?.records.length && !loading && !error" class="evidence-grid">
+        <EvidenceCard
+          v-for="record in data.records"
+          :key="record.session_id"
+          :record="record"
+          @open="openRecord(record)"
+        />
+      </div>
+      <PaginationBar
+        v-if="data"
+        :page="page"
+        :pages="data.total_pages"
+        :total="data.total"
+        :loading="loading"
+        @change="load"
+      />
+    </section>
+    <AppDialog
       :open="Boolean(selectedId)"
       title="测量证据"
       :description="
@@ -99,3 +102,60 @@ onDeactivated(closeRecord)
     ></AppDialog>
   </div>
 </template>
+
+<style scoped>
+/* 图片结果以标题、卡片和分页组成同一组，统一内部间距。 */
+.evidence-results {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.evidence-results-heading {
+  margin: 0;
+}
+.evidence-results-heading > span {
+  flex: none;
+  font-size: 11px;
+}
+.evidence-grid {
+  gap: 16px;
+}
+.evidence-results :deep(.pagination) {
+  padding: 0;
+  border-top: 0;
+}
+/* 长机器名称独立换行，状态和卡片底部信息保持对齐。 */
+.evidence-grid :deep(.evidence-card) {
+  display: flex;
+  flex-direction: column;
+}
+.evidence-grid :deep(.evidence-card-preview) {
+  flex: none;
+}
+.evidence-grid :deep(.evidence-card-body) {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  padding: 16px;
+}
+.evidence-grid :deep(.evidence-card-title) {
+  align-items: flex-start;
+}
+.evidence-grid :deep(.evidence-card-title h3) {
+  min-width: 0;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.evidence-grid :deep(.evidence-card-title .badge) {
+  flex: none;
+}
+.evidence-grid :deep(.evidence-card-meta) {
+  margin-top: auto;
+}
+.evidence-grid :deep(.evidence-card-body > time) {
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+}
+</style>

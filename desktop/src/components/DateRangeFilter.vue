@@ -124,6 +124,7 @@ function applyRange() {
       class="date-range-trigger"
       type="button"
       :aria-label="`日期范围：${rangeLabel}`"
+      :title="rangeLabel"
     >
       <CalendarDays :size="16" /><span>{{ rangeLabel }}</span
       ><ChevronDown :size="14" />
@@ -280,6 +281,9 @@ function applyRange() {
   align-items: center;
   gap: 8px;
   height: 40px;
+  width: 224px;
+  min-width: 0;
+  flex: none;
   max-width: 100%;
   padding: 0 12px;
   border: 1px solid #dfe5ec;
@@ -287,6 +291,14 @@ function applyRange() {
   background: #fff;
   font-size: 12px;
   color: #627284;
+}
+.date-range-trigger span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
 }
 .date-range-trigger svg {
   flex-shrink: 0;
@@ -419,5 +431,10 @@ function applyRange() {
   margin-top: 12px;
   padding-top: 12px;
   border-top: 1px solid var(--line);
+}
+@media (max-width: 680px) {
+  .date-range-trigger {
+    height: 44px;
+  }
 }
 </style>

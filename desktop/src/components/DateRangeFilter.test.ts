@@ -121,6 +121,8 @@ describe('日期范围草稿', () => {
     ]) {
       await wrapper.setProps({ startDate, endDate })
       expect(wrapper.get('.date-range-trigger').text()).toBe(label)
+      expect(wrapper.get('.date-range-trigger').attributes('title')).toBe(label)
+      expect(wrapper.get('.date-range-trigger').attributes('aria-label')).toBe(`日期范围：${label}`)
     }
   })
 

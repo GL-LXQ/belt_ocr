@@ -941,31 +941,37 @@ code,
   margin-left: auto;
 }
 .filter-panel {
+  container-type: inline-size;
   background: white;
   border: 1px solid var(--line);
   border-radius: 12px;
-  padding: 15px 17px;
+  padding: 12px;
   box-shadow: var(--shadow);
 }
 .filter-primary {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(400px, 480px) max-content max-content;
+  grid-template-areas: 'search conditions actions';
+  justify-content: start;
   align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
+  gap: 8px;
 }
 .search-field {
+  grid-area: search;
   display: flex;
   align-items: center;
   gap: 9px;
   border: 1px solid #e3e8ee;
   border-radius: 8px;
   padding-left: 11px;
-  flex: 1;
-  min-width: 180px;
+  width: 100%;
+  max-width: 480px;
+  min-width: 0;
   color: #657284;
   background: #fbfcfe;
 }
 .search-field input {
+  min-width: 0;
   border: 0;
   background: transparent;
   box-shadow: none;
@@ -977,33 +983,98 @@ code,
   border-color: #7197d9;
   box-shadow: 0 0 0 3px #376dca12;
 }
-.filter-primary > select {
-  width: auto;
-  min-width: 110px;
+.filter-conditions {
+  grid-area: conditions;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.filter-conditions > select {
+  width: 128px;
+  min-width: 0;
+  flex: none;
   font-size: 11px;
   height: 40px;
   color: #627284;
 }
+.filter-conditions > .filter-review {
+  width: 112px;
+}
+.filter-actions {
+  grid-area: actions;
+  display: flex;
+  align-items: center;
+  justify-self: start;
+  gap: 8px;
+}
+.filter-actions .button {
+  width: 64px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0 8px;
+}
+.filter-actions .filter-more {
+  width: 96px;
+}
 .filter-expanded {
   border-top: 1px solid #edf1f5;
-  padding-top: 16px;
-  margin-top: 15px;
+  padding-top: 12px;
+  margin-top: 12px;
   display: flex;
-  gap: 15px;
+  gap: 12px;
   align-items: end;
   flex-wrap: wrap;
 }
 .filter-expanded label {
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  font-size: 10px;
+  gap: 6px;
+  font-size: 12px;
   color: #657283;
-  flex: 1;
-  min-width: 125px;
+  flex: 0 1 176px;
+  min-width: 0;
 }
 .filter-expanded select {
-  font-size: 11px;
+  font-size: 12px;
+}
+/* 根据筛选区宽度整组换行，查询和重置保持相邻。 */
+@container (max-width: 1135px) {
+  .record-filters .filter-primary {
+    grid-template-columns: minmax(0, 480px) max-content;
+    grid-template-areas: 'search actions' 'conditions conditions';
+    gap: 12px 8px;
+  }
+}
+@container (max-width: 911px) {
+  .abnormal-filters .filter-primary {
+    grid-template-columns: minmax(0, 480px) max-content;
+    grid-template-areas: 'search actions' 'conditions conditions';
+    gap: 12px 8px;
+  }
+}
+@container (max-width: 639px) {
+  .filter-panel .filter-primary {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: 'search' 'conditions' 'actions';
+  }
+  .filter-conditions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .filter-panel .filter-conditions > select {
+    width: 100%;
+  }
+  .filter-panel .filter-conditions > .date-range-trigger {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+  .abnormal-filters .filter-conditions {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.75fr);
+  }
+  .abnormal-filters .filter-conditions > .date-range-trigger {
+    grid-column: auto;
+  }
 }
 .table-panel {
   overflow: hidden;
@@ -1878,10 +1949,6 @@ tbody tr:hover {
   .configuration-footer {
     flex-wrap: wrap;
   }
-  .filter-primary .button {
-    padding-left: 11px;
-    padding-right: 11px;
-  }
 }
 @media (max-width: 900px) {
   .sidebar {
@@ -2089,27 +2156,14 @@ tbody tr:hover {
   .page-description {
     font-size: 11px;
   }
-  .filter-panel {
-    padding: 13px;
+  .filter-actions .button,
+  .filter-conditions > select,
+  .filter-expanded select {
+    height: 44px;
+    min-height: 44px;
   }
-  .filter-primary {
-    gap: 8px;
-  }
-  .search-field {
-    flex-basis: 100%;
-  }
-  .filter-primary > select {
-    flex: 1;
-    min-width: 90px;
-  }
-  .filter-primary > .button {
-    flex: 1;
-  }
-  .filter-expanded {
-    gap: 12px;
-  }
-  .filter-expanded label {
-    min-width: 135px;
+  .search-field input {
+    min-height: 42px;
   }
   .table-heading {
     padding: 18px;
@@ -2301,7 +2355,7 @@ td,
 .field-label,
 .equipment-connections dd,
 .record-lines code,
-.filter-primary > select,
+.filter-conditions > select,
 .search-field input {
   font-size: 12px;
 }

@@ -265,6 +265,14 @@ describe('日期范围接入', () => {
       const body = new DOMWrapper(document.body)
       await flushPromises()
       const initialCount = requests.length
+      expect(
+        wrapper
+          .get('.filter-actions')
+          .findAll('button')
+          .slice(-2)
+          .map((button) => button.text()),
+      ).toEqual(['重置', '查询'])
+      expect(wrapper.find('.filter-expanded').exists()).toBe(false)
 
       // 快捷选择与确定只更新页面条件，不读取服务器。
       await wrapper.get('.date-range-trigger').trigger('click')
@@ -312,8 +320,7 @@ describe('日期范围接入', () => {
         page: '2',
       })
 
-      // 沿用页面重置入口，回到第一页并清除日期参数。
-      if (endpoint.endsWith('/records')) await getButton(wrapper, '更多筛选').trigger('click')
+      // 不展开更多筛选即可重置，并回到第一页清除日期参数。
       await getButton(wrapper, '重置').trigger('click')
       await flushPromises()
       latest = requests.filter((request) => request.url.pathname === endpoint).at(-1)!
@@ -365,7 +372,6 @@ describe('历史页面工作流', () => {
     expect(latest.url.searchParams.get('page')).toBe('2')
     expect(wrapper.text()).toContain('第 2 / 3 页')
 
-    await getButton(wrapper, '更多筛选').trigger('click')
     await getButton(wrapper, '重置').trigger('click')
     await flushPromises()
     latest = requests.filter((request) => request.url.pathname === '/api/v1/records').at(-1)!

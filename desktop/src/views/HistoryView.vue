@@ -94,9 +94,9 @@ async function completeReview() {
       @search="search"
       @reset="reset"
     />
-    <div class="panel table-panel">
+    <section class="panel table-panel history-results" aria-labelledby="history-results-title">
       <div class="table-heading">
-        <h2>测量记录</h2>
+        <h2 id="history-results-title">测量记录</h2>
         <span>{{ data?.total ?? '—' }} 条记录</span>
       </div>
       <StatePanel
@@ -105,32 +105,54 @@ async function completeReview() {
         :empty="Boolean(data && !data.records.length)"
         @retry="load()"
       />
-      <div v-if="data?.records.length && !loading && !error" class="table-scroll">
-        <table>
+      <div
+        v-if="data?.records.length && !loading && !error"
+        class="table-scroll"
+        tabindex="0"
+        aria-label="测量记录表，可横向滚动"
+      >
+        <table class="history-table">
+          <caption class="sr-only">
+            完成时间、机器、识别文字、频率与复核状态
+          </caption>
+          <colgroup>
+            <col class="history-column-time" />
+            <col class="history-column-machine" />
+            <col />
+            <col class="history-column-frequency" />
+            <col class="history-column-review" />
+            <col class="history-column-actions" />
+          </colgroup>
           <thead>
             <tr>
-              <th>完成时间 / 周期</th>
-              <th>机器</th>
-              <th>识别文字</th>
-              <th class="numeric">频率 / Hz</th>
-              <th>复核状态</th>
-              <th><span class="sr-only">操作</span></th>
+              <th scope="col">完成时间 / 周期</th>
+              <th scope="col">机器</th>
+              <th scope="col">识别文字</th>
+              <th scope="col" class="numeric">频率 / Hz</th>
+              <th scope="col">复核状态</th>
+              <th scope="col"><span class="sr-only">操作</span></th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="item in data.records" :key="item.session_id">
               <td>
                 <time>{{ formatDate(item.finish_time) }}</time
-                ><span class="table-subtitle mono">{{ item.session_id }}</span>
+                ><span class="table-subtitle mono" :title="item.session_id">{{
+                  item.session_id
+                }}</span>
               </td>
               <td>
-                <strong>{{ item.machine_name }}</strong
+                <strong class="history-machine-name" :title="item.machine_name">{{
+                  item.machine_name
+                }}</strong
                 ><span class="table-subtitle">机器 {{ item.machine_id }}</span>
               </td>
               <td class="record-lines">
-                <code v-for="(line, index) in effectiveLines(item).slice(0, 2)" :key="index">{{
-                  line
-                }}</code
+                <code
+                  v-for="(line, index) in effectiveLines(item).slice(0, 2)"
+                  :key="index"
+                  :title="line"
+                  >{{ line }}</code
                 ><span v-if="!effectiveLines(item).length" class="muted">暂无文字</span
                 ><small v-if="effectiveLines(item).length > 2"
                   >另有 {{ effectiveLines(item).length - 2 }} 行</small
@@ -163,7 +185,7 @@ async function completeReview() {
         :loading="loading"
         @change="load"
       />
-    </div>
+    </section>
     <AppDialog
       :open="Boolean(selectedId)"
       title="测量详情"
@@ -266,3 +288,75 @@ async function completeReview() {
     ></AppDialog>
   </div>
 </template>
+
+<style scoped>
+/* 历史表格固定关键列宽，长字段在详情入口旁保留完整提示。 */
+.history-results .table-heading {
+  gap: 16px;
+  padding: 16px 18px;
+}
+.history-results .table-heading > span {
+  flex: none;
+}
+.history-table {
+  table-layout: fixed;
+  min-width: 880px;
+}
+.history-column-time {
+  width: 188px;
+}
+.history-column-machine {
+  width: 144px;
+}
+.history-column-frequency {
+  width: 108px;
+}
+.history-column-review {
+  width: 104px;
+}
+.history-column-actions {
+  width: 68px;
+}
+.history-table th {
+  padding: 12px 16px;
+  font-size: 12px;
+}
+.history-table td {
+  padding: 12px 16px;
+  height: 72px;
+}
+.history-table td:last-child {
+  padding: 12px;
+  text-align: center;
+}
+.history-machine-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.history-table .table-subtitle,
+.history-table .record-lines code {
+  max-width: none;
+}
+.history-table time {
+  font-variant-numeric: tabular-nums;
+}
+.history-results :deep(.pagination) {
+  padding: 12px 18px;
+}
+/* 详情中的周期、状态和时间在窄窗口内保持独立可读。 */
+.detail-summary {
+  align-items: flex-start;
+}
+.detail-summary .session-caption,
+.detail-stat-grid > div {
+  min-width: 0;
+}
+.detail-summary .badge {
+  flex: none;
+}
+.detail-stat-grid p {
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+</style>

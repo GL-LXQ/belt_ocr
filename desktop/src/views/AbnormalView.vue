@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, onMounted, ref } from 'vue'
-import { Search, RotateCcw, ArrowUpRight, TriangleAlert, Copy, Check } from 'lucide-vue-next'
+import { Search, ArrowUpRight, TriangleAlert, Copy, Check } from 'lucide-vue-next'
 import { api, query, errorText } from '../lib/api'
 import { formatDate } from '../lib/format'
 import type { AbnormalEvent } from '../lib/types'
@@ -113,26 +113,30 @@ onActivated(() => {
 <template>
   <div class="page-stack">
     <p class="page-description">保留真实事件与原始内容，追溯采集、识别和通信过程中的异常。</p>
-    <form class="filter-panel" @submit.prevent="search">
+    <form class="filter-panel abnormal-filters" @submit.prevent="search">
       <div class="filter-primary">
         <label class="search-field"
           ><Search :size="17" /><input
             v-model="filters.session_id"
             aria-label="完整 Session ID"
-            placeholder="按完整 Session ID 查询" /></label
-        ><select v-model="filters.machine_id" aria-label="异常机器">
-          <option value="">全部机器</option>
-          <option v-for="machine in machines" :key="machine" :value="machine">
-            机器 {{ machine }}
-          </option></select
-        ><DateRangeFilter
-          :start-date="filters.start_date"
-          :end-date="filters.end_date"
-          @update:range="filters = { ...filters, ...$event }"
-        />
-        <button class="button ghost" type="button" @click="reset">
-          <RotateCcw :size="15" />重置</button
-        ><button class="button primary" type="submit" :disabled="loading">查询</button>
+            placeholder="按完整 Session ID 查询"
+        /></label>
+        <div class="filter-conditions">
+          <select v-model="filters.machine_id" aria-label="异常机器">
+            <option value="">全部机器</option>
+            <option v-for="machine in machines" :key="machine" :value="machine">
+              机器 {{ machine }}
+            </option></select
+          ><DateRangeFilter
+            :start-date="filters.start_date"
+            :end-date="filters.end_date"
+            @update:range="filters = { ...filters, ...$event }"
+          />
+        </div>
+        <div class="filter-actions">
+          <button class="button ghost" type="button" @click="reset">重置</button
+          ><button class="button primary" type="submit" :disabled="loading">查询</button>
+        </div>
       </div>
     </form>
     <div class="panel table-panel">

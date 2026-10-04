@@ -1,18 +1,6 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
-import {
-  Camera,
-  Cable,
-  Radio,
-  ScanText,
-  Timer,
-  Save,
-  Check,
-  RotateCcw,
-  ShieldCheck,
-  LockKeyhole,
-  ChevronDown,
-} from 'lucide-vue-next'
+import { Save, Check, RotateCcw, ShieldCheck, LockKeyhole, ChevronDown } from 'lucide-vue-next'
 import { api, ApiError, errorText } from '../lib/api'
 import type { Configuration, Machine } from '../lib/types'
 import { runtime } from '../composables/useRuntime'
@@ -26,63 +14,58 @@ interface ConfigField {
   type: 'number' | 'text' | 'boolean'
   hint?: string
 }
-const groups: { name: string; icon: typeof Camera; description: string; fields: ConfigField[] }[] =
-  [
-    {
-      name: '相机采集',
-      icon: Camera,
-      description: '相机打开时写入的公共参数。留空的可选参数沿用设备设置。',
-      fields: [
-        {
-          key: 'camera_exposure_time_us',
-          label: '曝光时间',
-          unit: 'μs',
-          nullable: true,
-          type: 'number',
-        },
-        { key: 'camera_gain', label: '增益', nullable: true, type: 'number' },
-        {
-          key: 'camera_line_selector',
-          label: '线路选择器',
-          nullable: true,
-          type: 'text',
-          hint: '例如 Line2，以设备实际可用值为准',
-        },
-        { key: 'camera_line_mode', label: '线路模式', nullable: true, type: 'text' },
-        { key: 'camera_line_source', label: '线路信号源', nullable: true, type: 'text' },
-        { key: 'camera_strobe_enabled', label: '频闪输出', nullable: true, type: 'boolean' },
-      ],
-    },
-    {
-      name: 'IO 通信',
-      icon: Cable,
-      description: 'Modbus RTU 串口连接与设备地址。',
-      fields: [
-        { key: 'modbus_serial_port', label: '串口', type: 'text' },
-        { key: 'modbus_baudrate', label: '波特率', type: 'number', unit: 'bps' },
-        { key: 'modbus_unit_id', label: '设备地址', type: 'number' },
-      ],
-    },
-    {
-      name: '频率采集',
-      icon: Radio,
-      description: '有效频率范围由后端校验和执行。',
-      fields: [
-        { key: 'minimum_frequency_hz', label: '有效频率下限', type: 'number', unit: 'Hz' },
-        { key: 'maximum_frequency_hz', label: '有效频率上限', type: 'number', unit: 'Hz' },
-      ],
-    },
-    {
-      name: '识别与周期',
-      icon: ScanText,
-      description: '共享识别资源等待、处理和测量周期的时间限制。',
-      fields: [
-        { key: 'ocr_lock_wait_timeout_ms', label: 'OCR 锁等待期限', type: 'number', unit: 'ms' },
-        { key: 'ocr_result_timeout_ms', label: 'OCR 处理期限', type: 'number', unit: 'ms' },
-        { key: 'max_cycle_open_ms', label: '测量周期期限', type: 'number', unit: 'ms' },
-      ],
-    },
-  ]
+const groups: { name: string; description: string; fields: ConfigField[] }[] = [
+  {
+    name: '相机采集',
+    description: '相机打开时写入的公共参数。留空的可选参数沿用设备设置。',
+    fields: [
+      {
+        key: 'camera_exposure_time_us',
+        label: '曝光时间',
+        unit: 'μs',
+        nullable: true,
+        type: 'number',
+      },
+      { key: 'camera_gain', label: '增益', nullable: true, type: 'number' },
+      {
+        key: 'camera_line_selector',
+        label: '线路选择器',
+        nullable: true,
+        type: 'text',
+        hint: '例如 Line2，以设备实际可用值为准',
+      },
+      { key: 'camera_line_mode', label: '线路模式', nullable: true, type: 'text' },
+      { key: 'camera_line_source', label: '线路信号源', nullable: true, type: 'text' },
+      { key: 'camera_strobe_enabled', label: '频闪输出', nullable: true, type: 'boolean' },
+    ],
+  },
+  {
+    name: 'IO 通信',
+    description: 'Modbus RTU 串口连接与设备地址。',
+    fields: [
+      { key: 'modbus_serial_port', label: '串口', type: 'text' },
+      { key: 'modbus_baudrate', label: '波特率', type: 'number', unit: 'bps' },
+      { key: 'modbus_unit_id', label: '设备地址', type: 'number' },
+    ],
+  },
+  {
+    name: '频率采集',
+    description: '有效频率范围由后端校验和执行。',
+    fields: [
+      { key: 'minimum_frequency_hz', label: '有效频率下限', type: 'number', unit: 'Hz' },
+      { key: 'maximum_frequency_hz', label: '有效频率上限', type: 'number', unit: 'Hz' },
+    ],
+  },
+  {
+    name: '识别与周期',
+    description: '共享识别资源等待、处理和测量周期的时间限制。',
+    fields: [
+      { key: 'ocr_lock_wait_timeout_ms', label: 'OCR 锁等待期限', type: 'number', unit: 'ms' },
+      { key: 'ocr_result_timeout_ms', label: 'OCR 处理期限', type: 'number', unit: 'ms' },
+      { key: 'max_cycle_open_ms', label: '测量周期期限', type: 'number', unit: 'ms' },
+    ],
+  },
+]
 const editable = new Set([
   ...groups.flatMap((group) => group.fields.map((field) => field.key)),
   'io_machine_channels',
@@ -286,13 +269,15 @@ onActivated(() => {
       <form @submit.prevent="submit(true)">
         <fieldset :disabled="saving" class="form-fieldset">
           <div class="configuration-sections">
-            <section v-for="group in groups" :key="group.name" class="panel configuration-section">
+            <section
+              v-for="group in groups"
+              :key="group.name"
+              class="panel configuration-section"
+              :aria-label="group.name"
+            >
               <div class="configuration-heading">
-                <span class="config-icon"><component :is="group.icon" :size="20" /></span>
-                <div>
-                  <h2>{{ group.name }}</h2>
-                  <p>{{ group.description }}</p>
-                </div>
+                <h2>{{ group.name }}</h2>
+                <p>{{ group.description }}</p>
               </div>
               <div class="form-grid">
                 <label
@@ -301,10 +286,11 @@ onActivated(() => {
                   class="field-label"
                   :for="field.key"
                   >{{ field.label
-                  }}<span class="input-unit"
+                  }}<span class="input-unit" :class="{ 'has-unit': field.unit }"
                     ><select
                       v-if="field.type === 'boolean'"
                       :id="field.key"
+                      :aria-describedby="field.hint ? `${field.key}-hint` : undefined"
                       :value="draft[field.key] === null ? '' : String(draft[field.key])"
                       :aria-invalid="
                         fieldError === field.key ||
@@ -323,6 +309,7 @@ onActivated(() => {
                     ><input
                       v-else
                       :id="field.key"
+                      :aria-describedby="field.hint ? `${field.key}-hint` : undefined"
                       :type="
                         invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
                       "
@@ -335,27 +322,29 @@ onActivated(() => {
                       "
                       @input="updateField(field, ($event.target as HTMLInputElement).value)"
                     /><span v-if="field.unit">{{ field.unit }}</span></span
-                  ><small v-if="field.hint">{{ field.hint }}</small></label
+                  ><small v-if="field.hint" :id="`${field.key}-hint`">{{
+                    field.hint
+                  }}</small></label
                 >
               </div>
             </section>
-            <section class="panel configuration-section">
+            <section
+              class="panel configuration-section"
+              aria-labelledby="configuration-channels-title"
+            >
               <div class="configuration-heading">
-                <span class="config-icon"><Cable :size="20" /></span>
-                <div>
-                  <h2>机器与 DI 通道</h2>
-                  <p>绑定实际机器编号与数字输入通道，由服务端检查冲突和缺失。</p>
-                </div>
+                <h2 id="configuration-channels-title">机器与 DI 通道</h2>
+                <p>绑定实际机器编号与数字输入通道，由服务端检查冲突和缺失。</p>
               </div>
               <div v-if="!channelIds.length" class="muted">添加机器后，可在此配置 DI 通道。</div>
               <div v-else class="channel-list">
                 <label v-for="id in channelIds" :key="id" class="channel-row"
-                  ><span
+                  ><span class="channel-identity"
                     >{{
                       machines.find((machine) => String(machine.id) === id)?.machine_name ||
                       `保留绑定 · 机器 ${id}`
                     }}<small>机器 {{ id }}</small></span
-                  ><span class="input-unit"
+                  ><span class="input-unit has-unit"
                     ><input
                       :type="
                         invalidFields.some((item) => item.field === `io_machine_channels.${id}`)
@@ -450,3 +439,183 @@ onActivated(() => {
     >
   </div>
 </template>
+
+<style scoped>
+.configuration-page {
+  container-type: inline-size;
+}
+.configuration-sections {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+.configuration-section {
+  display: grid;
+  grid-template-columns: 190px minmax(0, 1fr);
+  align-items: start;
+  gap: 28px;
+  padding: 22px;
+}
+.configuration-heading {
+  display: block;
+  margin: 0;
+}
+.configuration-heading h2 {
+  margin: 0 0 7px;
+  color: #344151;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.configuration-heading p {
+  font-size: 11px;
+  line-height: 1.7;
+}
+.configuration-section .form-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 18px 20px;
+}
+.configuration-section .field-label {
+  min-width: 0;
+  grid-column: auto;
+  gap: 7px;
+  color: #4d5c6d;
+  line-height: 1.5;
+}
+.configuration-section input,
+.configuration-section select {
+  min-width: 0;
+  min-height: 40px;
+}
+.configuration-section .input-unit input {
+  padding-right: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.configuration-section .has-unit input {
+  padding-right: 44px;
+}
+.configuration-section .input-unit > span {
+  font-size: 11px;
+}
+.configuration-section .field-label small {
+  font-size: 11px;
+  line-height: 1.6;
+}
+.channel-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 20px;
+}
+.channel-row {
+  min-width: 0;
+  gap: 12px;
+  padding: 0 0 12px;
+  border-bottom: 1px solid #edf0f4;
+  color: #4d5c6d;
+  line-height: 1.5;
+}
+.channel-identity {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.channel-row small {
+  margin-top: 4px;
+  font-size: 11px;
+}
+.channel-row .input-unit {
+  width: 104px;
+  flex: 0 0 104px;
+}
+.readonly-section {
+  min-width: 0;
+  padding: 18px 22px;
+}
+.readonly-section summary {
+  gap: 16px;
+  color: #4d5c6d;
+  font-size: 12px;
+}
+.readonly-section summary > svg {
+  flex: none;
+}
+.readonly-section[open] summary > svg {
+  transform: rotate(180deg);
+}
+.readonly-section > p {
+  margin: 18px 0 14px;
+  font-size: 11px;
+}
+.readonly-list {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 20px;
+  margin: 0;
+  padding-top: 16px;
+  border-top: 1px solid #edf0f4;
+}
+.readonly-list dt,
+.readonly-list dd {
+  font-size: 11px;
+}
+.configuration-footer {
+  position: static;
+  flex-wrap: wrap;
+  gap: 14px 20px;
+  margin-top: 16px;
+  padding: 16px 18px;
+  background: #fff;
+  backdrop-filter: none;
+  box-shadow: none;
+}
+.configuration-messages {
+  flex: 1 1 240px;
+  overflow-wrap: anywhere;
+}
+.configuration-messages .muted,
+.save-message {
+  font-size: 12px;
+}
+.save-message {
+  align-items: flex-start;
+  line-height: 1.6;
+}
+.save-message svg {
+  flex: none;
+  margin-top: 2px;
+}
+.configuration-footer .inline-actions {
+  width: auto;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.configuration-footer .button {
+  flex: none;
+  padding: 9px 14px;
+  font-size: 12px;
+}
+@container (max-width: 860px) {
+  .configuration-section {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 18px;
+  }
+}
+@container (max-width: 560px) {
+  .configuration-section {
+    padding: 18px;
+  }
+  .configuration-section .form-grid,
+  .channel-list,
+  .readonly-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .readonly-section {
+    padding: 18px;
+  }
+  .configuration-footer .inline-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+  .configuration-footer .button.primary {
+    grid-column: 1 / -1;
+  }
+}
+</style>
