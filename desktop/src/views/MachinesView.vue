@@ -1,6 +1,13 @@
 <script setup lang="ts">
-import { computed, onActivated, onDeactivated, onMounted, reactive, ref } from 'vue'
-import { Plus, Pencil, Trash2, Check } from 'lucide-vue-next'
+import { computed, onActivated, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
+import { Plus, Pencil, Trash2, Check, ChevronDown } from 'lucide-vue-next'
+import {
+  DropdownMenuRoot,
+  DropdownMenuTrigger,
+  DropdownMenuPortal,
+  DropdownMenuContent,
+  DropdownMenuItem,
+} from 'reka-ui'
 import { api, ApiError, errorText } from '../lib/api'
 import type { Machine } from '../lib/types'
 import { formatDate } from '../lib/format'
@@ -16,6 +23,8 @@ const saving = ref(false)
 const formError = ref('')
 const errorField = ref('')
 const notice = ref('')
+const enabledMenuId = ref<number | null>(null)
+const enabledError = ref('')
 const deleting = ref<Machine | null>(null)
 type MachineDraft = Omit<Machine, 'id' | 'created_at' | 'updated_at'>
 const drafts = reactive<Record<string, MachineDraft>>({
@@ -46,7 +55,45 @@ function formatMachineDate(value: string | undefined) {
  * Returns: Promise<void>；列表或错误写入请求状态。
  */
 async function load() {
+  enabledMenuId.value = null
   await request.run((signal) => api('/machines', { signal }))
+}
+/**
+ * 切换已保存机器的启用状态并同步草稿和列表。
+ * Args: machine: 列表中的已保存机器配置。
+ * Returns: Promise<void>；成功刷新列表，失败保留原状态并显示错误。
+ */
+async function toggleMachineEnabled(machine: Machine) {
+  if (locked.value || saving.value) return
+  // 关闭菜单并准备本次保存状态。
+  enabledMenuId.value = null
+  saving.value = true
+  enabledError.value = ''
+  notice.value = ''
+  const enabled = !machine.enabled
+  try {
+    // 提交已保存的配置，只切换启用字段。
+    await api(`/machines/${machine.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        machine_name: machine.machine_name,
+        camera_serial: machine.camera_serial,
+        frequency_meter_serial: machine.frequency_meter_serial,
+        enabled,
+        remark: machine.remark,
+      }),
+    })
+
+    // 同步草稿中的启用字段并刷新列表。
+    const existingDraft = drafts[String(machine.id)]
+    if (existingDraft) existingDraft.enabled = enabled
+    notice.value = `${machine.machine_name}已${enabled ? '启用' : '停用'}，配置在下次启动监测时生效。`
+    await load()
+  } catch (failure) {
+    enabledError.value = `${machine.machine_name}的启用状态未保存：${errorText(failure)}`
+  } finally {
+    saving.value = false
+  }
 }
 /**
  * 打开所选机器的现有草稿或新建表单。
@@ -127,8 +174,12 @@ async function deleteMachine() {
   }
 }
 onDeactivated(() => {
+  enabledMenuId.value = null
   editor.value = false
   deleting.value = null
+})
+watch(locked, (isLocked) => {
+  if (isLocked) enabledMenuId.value = null
 })
 let activated = false
 onMounted(load)
@@ -149,6 +200,7 @@ onActivated(() => {
       监测尚未完全停止。请先停止监测，并等待设备清理完成后再修改配置。
     </div>
     <div v-if="notice" class="notice success" role="status"><Check :size="17" />{{ notice }}</div>
+    <p v-if="enabledError" class="inline-error" role="alert">{{ enabledError }}</p>
     <StatePanel
       :loading="loading"
       :error="error"
@@ -210,9 +262,34 @@ onActivated(() => {
                 }}</span>
               </td>
               <td>
-                <span class="badge" :class="machine.enabled ? 'normal' : 'offline'">{{
-                  machine.enabled ? '已启用' : '未启用'
-                }}</span>
+                <DropdownMenuRoot
+                  :open="enabledMenuId === machine.id"
+                  :modal="false"
+                  @update:open="enabledMenuId = $event ? machine.id : null"
+                >
+                  <DropdownMenuTrigger
+                    class="badge machine-enabled-trigger"
+                    :class="machine.enabled ? 'normal' : 'offline'"
+                    :aria-label="`更改 ${machine.machine_name} 的启用状态`"
+                    :disabled="locked || saving"
+                  >
+                    {{ machine.enabled ? '已启用' : '未启用' }}
+                    <ChevronDown :size="12" aria-hidden="true" />
+                  </DropdownMenuTrigger>
+                  <DropdownMenuPortal>
+                    <DropdownMenuContent as-child align="start" :side-offset="4">
+                      <div class="machine-enabled-menu">
+                        <DropdownMenuItem
+                          class="machine-enabled-menu-item"
+                          :disabled="locked || saving"
+                          @select="toggleMachineEnabled(machine)"
+                        >
+                          {{ machine.enabled ? '停用机器' : '启用机器' }}
+                        </DropdownMenuItem>
+                      </div>
+                    </DropdownMenuContent>
+                  </DropdownMenuPortal>
+                </DropdownMenuRoot>
               </td>
               <td class="machine-updated">{{ formatMachineDate(machine.updated_at) }}</td>
               <td>
@@ -393,7 +470,7 @@ onActivated(() => {
   width: 166px;
 }
 .machine-column-status {
-  width: 88px;
+  width: 110px;
 }
 .machine-column-time {
   width: 154px;
@@ -440,6 +517,32 @@ onActivated(() => {
 .machine-table .badge {
   font-size: 11px;
   padding: 4px 7px;
+}
+/* 启用状态菜单沿用状态标签与下拉操作的样式。 */
+.machine-enabled-trigger {
+  border: 0;
+}
+.machine-enabled-menu {
+  z-index: 60;
+  min-width: 130px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: var(--shadow);
+}
+.machine-enabled-menu-item {
+  padding: 8px 10px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.machine-enabled-menu-item[data-highlighted] {
+  background: #f1f5f9;
+}
+.machine-enabled-menu-item[data-disabled] {
+  cursor: not-allowed;
+  opacity: 0.45;
 }
 /* 编辑正文独立滚动，保存和关闭入口固定在底部。 */
 :global(.dialog-panel.machine-editor-dialog) {

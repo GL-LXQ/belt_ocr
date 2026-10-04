@@ -541,6 +541,106 @@ describe('历史页面延迟读取与缓存', () => {
 })
 
 describe('机器页面工作流', () => {
+  it('快捷切换启用状态仅提交已保存配置，并同步草稿中的启用字段', async () => {
+    let savedMachine = { ...machine }
+    respond = (url, options) => {
+      if (options.method === 'PUT') {
+        savedMachine = { ...savedMachine, ...JSON.parse(options.body as string) }
+        return createResponse({ machine_id: machine.id })
+      }
+      return createResponse({ machines: [savedMachine] })
+    }
+    const wrapper = mountPage(MachinesView)
+    await flushPromises()
+
+    // 保留尚未提交的机器名称草稿。
+    await getButton(wrapper, '编辑').trigger('click')
+    await wrapper.get('input:not([type="checkbox"])').setValue('尚未保存的名称')
+    await getButton(wrapper, '稍后继续').trigger('click')
+
+    // Esc 关闭菜单后恢复焦点，不发送保存请求。
+    const trigger = wrapper.get('.machine-enabled-trigger')
+    ;(trigger.element as HTMLButtonElement).focus()
+    await trigger.trigger('keydown', { key: 'ArrowDown' })
+    await flushPromises()
+    await new DOMWrapper(document.body)
+      .get('[role="menuitem"]')
+      .trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+    expect(document.activeElement).toBe(trigger.element)
+    expect(requests.some((request) => request.options.method)).toBe(false)
+
+    // 键盘打开菜单并停用机器，提交内容使用已保存的名称。
+    await wrapper.get('.machine-enabled-trigger').trigger('keydown', { key: 'ArrowDown' })
+    await flushPromises()
+    const menuItem = new DOMWrapper(document.body).get('[role="menuitem"]')
+    expect(menuItem.text()).toBe('停用机器')
+    await menuItem.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    const update = requests.find((request) => request.options.method === 'PUT')!
+    expect(JSON.parse(update.options.body as string)).toEqual({
+      machine_name: machine.machine_name,
+      camera_serial: machine.camera_serial,
+      frequency_meter_serial: machine.frequency_meter_serial,
+      enabled: false,
+      remark: machine.remark,
+    })
+    expect(wrapper.get('.machine-enabled-trigger').text()).toBe('未启用')
+
+    // 再次编辑保留其他草稿内容，启用字段跟随已保存状态。
+    await getButton(wrapper, '编辑').trigger('click')
+    expect((wrapper.get('input:not([type="checkbox"])').element as HTMLInputElement).value).toBe(
+      '尚未保存的名称',
+    )
+    expect((wrapper.get('input[type="checkbox"]').element as HTMLInputElement).checked).toBe(false)
+    await getButton(wrapper, '稍后继续').trigger('click')
+    await wrapper.get('.machine-enabled-trigger').trigger('keydown', { key: 'ArrowDown' })
+    await flushPromises()
+    await new DOMWrapper(document.body).get('[role="menuitem"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.machine-enabled-trigger').text()).toBe('已启用')
+    expect(requests.filter((request) => request.options.method === 'PUT')).toHaveLength(2)
+    expect(requests.every((request) => request.url.pathname.startsWith('/api/v1/machines'))).toBe(
+      true,
+    )
+  })
+
+  it('启用状态保存期间禁止重复操作，失败保留原状态并可重试', async () => {
+    const updateResponse = createDeferredResponse()
+    respond = (url, options) =>
+      options.method === 'PUT' ? updateResponse.promise : createResponse({ machines: [machine] })
+    const wrapper = mountPage(MachinesView)
+    await flushPromises()
+    await wrapper.get('.machine-enabled-trigger').trigger('keydown', { key: 'ArrowDown' })
+    await flushPromises()
+    await new DOMWrapper(document.body).get('[role="menuitem"]').trigger('click')
+    await flushPromises()
+
+    // 请求完成前保留原状态并锁定配置操作。
+    expect(wrapper.get('.machine-enabled-trigger').text()).toBe('已启用')
+    expect(wrapper.get('.machine-enabled-trigger').attributes('disabled')).toBeDefined()
+    expect(getButton(wrapper, '编辑').attributes('disabled')).toBeDefined()
+    expect(getButton(wrapper, '添加机器').attributes('disabled')).toBeDefined()
+    updateResponse.resolve(createFailure('机器正在使用', 409))
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('机器正在使用')
+    expect(wrapper.get('.machine-enabled-trigger').text()).toBe('已启用')
+    expect(wrapper.get('.machine-enabled-trigger').attributes('disabled')).toBeUndefined()
+    expect(requests.filter((request) => request.options.method === 'PUT')).toHaveLength(1)
+
+    // 重试成功后更新状态并清除错误。
+    respond = (url, options) =>
+      options.method === 'PUT'
+        ? createResponse({ machine_id: machine.id })
+        : createResponse({ machines: [{ ...machine, enabled: false }] })
+    await wrapper.get('.machine-enabled-trigger').trigger('keydown', { key: 'ArrowDown' })
+    await flushPromises()
+    await new DOMWrapper(document.body).get('[role="menuitem"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.machine-enabled-trigger').text()).toBe('未启用')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  })
+
   it('六台机器在同一表格按固定字段展示，长字段可查看完整内容', async () => {
     const machines = Array.from({ length: 6 }, (_, index) => ({
       ...machine,
@@ -581,7 +681,7 @@ describe('机器页面工作流', () => {
     expect(wrapper.get('.table-scroll').attributes('tabindex')).toBe('0')
 
     // 编辑窗口保留创建时间、备注和三个必填字段的输入边界。
-    await rows[0].get('button').trigger('click')
+    await rows[0].get('[aria-label^="编辑 "]').trigger('click')
     const dialog = wrapper.get('[role="dialog"]')
     expect(dialog.get('.machine-metadata').text()).toContain(formatDate('2026-10-01T08:00:00Z'))
     expect(
@@ -632,6 +732,7 @@ describe('机器页面工作流', () => {
       await nextTick()
       expect(getButton(wrapper, '添加机器').attributes('disabled')).toBeDefined()
       expect(getButton(wrapper, '编辑').attributes('disabled')).toBeDefined()
+      expect(wrapper.get('.machine-enabled-trigger').attributes('disabled')).toBeDefined()
       expect(wrapper.get('[aria-label="移除 一号机"]').attributes('disabled')).toBeDefined()
       expect(wrapper.get('.notice.warning').text()).toContain('尚未完全停止')
     }
