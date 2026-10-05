@@ -2,14 +2,10 @@
 
 import asyncio
 from contextlib import asynccontextmanager, closing
-from dataclasses import fields
 from datetime import date
 from functools import partial
-from hashlib import sha256
-from threading import RLock
 import json
 import logging
-import math
 from pathlib import Path
 import secrets
 import sqlite3
@@ -31,35 +27,23 @@ from runtime.runtime_host import RuntimeHost
 from src.result import Result
 from src.service.abnormal_event_service import AbnormalEventService, AbnormalEventServiceError
 from src.service.machine_service import MachineDuplicateFieldError, MachineService, MachineServiceError
-from src.service.configuration_service import ConfigurationService, ConfigurationServiceError
+from src.service.configuration_service import ConfigurationService
 from src.service.measurement_record_service import (
     MeasurementRecordService,
     MeasurementRecordServiceError,
     MeasurementReviewAlreadyCompletedError,
 )
+from src.api.configuration_routes import create_configuration_router
 from src.api.evidence_routes import create_evidence_router
+from src.api.responses import make_response
 from src.api.models import (
-    AbnormalHandlingInput, ApiResult, ConfigurationInput, ConfigurationSaveInput, MachineInput, ReviewInput,
+    AbnormalHandlingInput, ApiResult, MachineInput, ReviewInput,
     RuntimeSnapshot,
 )
 from src.api.security import DEFAULT_ORIGINS, LocalSessionMiddleware
 
 
 logger = logging.getLogger(__name__)
-
-
-def make_response(result: Result, failure_status: int = 400) -> JSONResponse:
-    """把业务结果严格转换为 JSON 响应。
-
-    Args:
-        result: 业务操作返回的纯数据结果。
-        failure_status: 业务失败时使用的 HTTP 状态码。
-
-    Returns:
-        JSONResponse(...)  # 包含 success、data 和 message 的统一响应
-    """
-    content = ApiResult[JsonValue].model_validate(jsonable_encoder(result)).model_dump(mode="json")
-    return JSONResponse(content, status_code=200 if result.success else failure_status)
 
 
 def make_runtime_response(result: Result, failure_status: int = 400) -> JSONResponse:
@@ -74,55 +58,6 @@ def make_runtime_response(result: Result, failure_status: int = 400) -> JSONResp
     """
     content = ApiResult[RuntimeSnapshot].model_validate(jsonable_encoder(result)).model_dump(mode="json")
     return JSONResponse(content, status_code=200 if result.success else failure_status)
-
-
-def make_configuration_response(result: Result, failure_status: int = 400) -> JSONResponse:
-    """将可修正的非法数值保留为可见文本，并过滤敏感配置字段。
-
-    Args:
-        result: 配置读取或保存结果。
-        failure_status: 业务拒绝时使用的 HTTP 状态码。
-
-    Returns:
-        JSONResponse(...)  # settings 保留可修正值，invalid_fields 列出原始错误字段
-    """
-    if not result.success:
-        return make_response(result, failure_status)
-    known_fields = {field.name for field in fields(AppConfig)}
-    invalid_fields = []
-
-    def preserve_invalid_number(value, path):
-        """递归转换 JSON 无法表达的非有限数值。
-
-        Args:
-            value: 配置字段或嵌套值。
-            path: 可定位的配置字段路径。
-
-        Returns:
-            object  # 正常值保持不变，非有限数值转换为可见原始文本
-        """
-        if isinstance(value, float) and not math.isfinite(value):
-            raw_value = "NaN" if math.isnan(value) else "Infinity" if value > 0 else "-Infinity"
-            invalid_fields.append({
-                "field": path,
-                "raw_value": raw_value,
-                "message": "配置包含非有限数值，请输入有效数字。",
-            })
-            return raw_value
-        if isinstance(value, dict):
-            return {key: preserve_invalid_number(item, f"{path}.{key}") for key, item in value.items()}
-        if isinstance(value, (list, tuple)):
-            return [preserve_invalid_number(item, f"{path}.{index}") for index, item in enumerate(value)]
-        return value
-
-    result.data["settings"] = {
-        key: preserve_invalid_number(value, key) for key, value in result.data["settings"].items()
-        if key in known_fields and not any(
-            secret in key.lower() for secret in ("password", "token", "secret", "credential", "api_key", "private_key")
-        )
-    }
-    result.data["invalid_fields"] = invalid_fields
-    return make_response(result, failure_status)
 
 
 def save_machine_configuration(
@@ -235,7 +170,7 @@ def create_app(
                 无外部参数，使用应用创建时注入的服务和配置目录。
 
             Returns:
-                None  # 服务与配置锁已保存到 app.state
+                None  # 共享服务已保存到 app.state
             """
             # 仅在缺少数据库服务时读取路径配置。
             if machine_service is None or measurement_record_service is None or abnormal_event_service is None:
@@ -266,11 +201,10 @@ def create_app(
                 AbnormalEventRepo(recovery_path)
             )
 
-            # 为配置基线和全部配置操作建立共享实例与锁。
+            # 为全部配置操作建立共享服务实例。
             application.state.configuration_service = configuration_service or ConfigurationService(
                 configuration_directory,
             )
-            application.state.configuration_lock = RLock()
 
         # 在线程中初始化文件、数据库及共享业务服务。
         await asyncio.to_thread(initialize_services)
@@ -815,149 +749,8 @@ def create_app(
             return make_response(Result.error("未找到异常事件。"), 404)
         return make_response(Result.ok(updated_event))
 
-    # 读取、校验和保存共享配置基线。
-    @application.get("/api/v1/configuration", response_model=ApiResult[JsonValue], name="configuration")
-    async def read_configuration(request: Request):
-        """读取允许展示的配置字段和内容版本。
-
-        Args:
-            request: 当前已认证请求。
-
-        Returns:
-            ApiResult(...)  # data 包含 settings 和 revision
-        """
-        def read_configuration_snapshot() -> Result:
-            """在配置锁内读取配置及对应版本。
-
-            Args:
-                无外部参数，使用应用共享的配置服务和锁。
-
-            Returns:
-                Result(
-                    success=True,  # 读取成功
-                    data={
-                        "settings": {},  # 配置字段
-                        "revision": "摘要",  # 本次读取的版本
-                    },
-                    message="",  # 操作提示
-                )
-            """
-            with request.app.state.configuration_lock:
-                configuration_service = request.app.state.configuration_service
-                try:
-                    configuration_settings = configuration_service.read_configuration()
-                    return Result.ok({
-                        "settings": configuration_settings,
-                        "revision": sha256(configuration_service.source_bytes).hexdigest(),
-                    })
-                except ConfigurationServiceError as error:
-                    return Result.error(str(error), data={"field": error.field})
-
-        # 在线程内完成读取与版本生成，再转换 HTTP 响应。
-        configuration_result = await asyncio.to_thread(read_configuration_snapshot)
-        return make_configuration_response(configuration_result)
-
-    @application.post("/api/v1/configuration/validate", response_model=ApiResult[JsonValue])
-    async def validate_configuration(configuration_input: ConfigurationInput, request: Request):
-        """复用现有配置校验，返回字段定位错误。
-
-        Args:
-            configuration_input: 待校验的可编辑配置字段。
-            request: 当前已认证请求。
-
-        Returns:
-            ApiResult(...)  # 失败时 data.field 指向待修正字段
-        """
-        def validate_configuration_draft() -> Result:
-            """在配置锁内读取机器并校验当前配置草稿。
-
-            Args:
-                无外部参数，使用请求草稿及共享服务和锁。
-
-            Returns:
-                Result(
-                    success=True,  # 校验通过
-                    data=None,  # 无附加数据
-                    message="",  # 操作提示
-                )
-            """
-            with request.app.state.configuration_lock:
-                configuration_service = request.app.state.configuration_service
-                try:
-                    # 读取当前机器记录。
-                    machine_records = request.app.state.machine_service.list_machines()["machines"]
-
-                    # 使用当前配置基线校验草稿。
-                    configuration_service.validate_configuration(configuration_input.settings, machine_records)
-                    return Result.ok()
-                except ConfigurationServiceError as error:
-                    return Result.error(str(error), data={"field": error.field})
-                except MachineServiceError as error:
-                    return Result.error(f"无法校验机器与 DI 绑定：{error}")
-
-        # 在线程内完成机器查询与配置校验。
-        validation_result = await asyncio.to_thread(validate_configuration_draft)
-        return make_response(validation_result)
-
-    @application.put("/api/v1/configuration", response_model=ApiResult[JsonValue])
-    async def save_configuration(configuration_input: ConfigurationSaveInput, request: Request):
-        """在监测完全停止且版本未变化时原子保存配置。
-
-        Args:
-            configuration_input: 配置草稿和读取时的版本摘要。
-            request: 当前已认证请求。
-
-        Returns:
-            ApiResult(...)  # data 包含保存后的 settings 和 revision
-        """
-        def save_configuration_draft() -> Result:
-            """在配置锁内检查机器及版本并原子保存配置。
-
-            Args:
-                无外部参数，使用请求草稿、版本及共享服务和锁。
-
-            Returns:
-                Result(
-                    success=True,  # 保存成功
-                    data={
-                        "settings": {},  # 已保存配置
-                        "revision": "摘要",  # 保存后的版本
-                    },
-                    message="配置已保存，下次开始监测时生效。",  # 生效提示
-                )
-            """
-            with request.app.state.configuration_lock:
-                configuration_service = request.app.state.configuration_service
-                try:
-                    # 读取当前机器记录。
-                    machine_records = request.app.state.machine_service.list_machines()["machines"]
-
-                    # 检查提交版本与当前文件是否一致。
-                    current_configuration_bytes = configuration_service.configuration_path.read_bytes()
-                    if sha256(current_configuration_bytes).hexdigest() != configuration_input.revision:
-                        return Result.error("配置已被其他窗口修改，请重新读取后再保存。", {"field": "revision"})
-
-                    # 校验草稿并原子保存配置。
-                    saved_settings = configuration_service.save_configuration(
-                        configuration_input.settings,
-                        machine_records,
-                    )
-
-                    # 返回已保存的配置与新基线版本。
-                    return Result.ok({
-                        "settings": saved_settings,
-                        "revision": sha256(configuration_service.source_bytes).hexdigest(),
-                    }, "配置已保存，下次开始监测时生效。")
-                except ConfigurationServiceError as error:
-                    return Result.error(str(error), data={"field": error.field})
-                except MachineServiceError as error:
-                    return Result.error(f"无法校验机器与 DI 绑定：{error}")
-                except OSError:
-                    return Result.error("无法读取配置版本，请重新读取配置。", {"field": "revision"})
-
-        # 先取得运行写入准入，再在线程内持有配置锁完成保存。
-        configuration_result = await request.app.state.runtime_host.run_mutation(save_configuration_draft)
-        return make_configuration_response(configuration_result, 409)
+    # 配置路由按请求取得共享服务，保存继续经过运行写入准入。
+    application.include_router(create_configuration_router(), prefix="/api/v1")
 
     # 证据路由按请求取得当前服务，复用统一认证与异常处理。
     application.include_router(create_evidence_router(), prefix="/api/v1")

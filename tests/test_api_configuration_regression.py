@@ -2,6 +2,8 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+import os
+from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
 
@@ -159,39 +161,39 @@ def test_api_read_failure_retains_service_error_fields(configuration_client):
     assert response.json() == {"success": False, "data": {"field": "camera"}, "message": "配置读取失败"}
 
 
-@pytest.mark.parametrize(("method", "url", "operation", "status"), [
-    ("POST", "/api/v1/configuration/validate", "validate_configuration", 400),
-    ("PUT", "/api/v1/configuration", "save_configuration", 409),
+@pytest.mark.parametrize(("method", "url", "status"), [
+    ("POST", "/api/v1/configuration/validate", 400),
+    ("PUT", "/api/v1/configuration", 409),
 ])
-def test_machine_lookup_failure_does_not_call_configuration_service(
+def test_machine_lookup_failure_precedes_revision_and_draft_checks(
     configuration_client,
     method,
     url,
-    operation,
     status,
 ):
-    """验证机器读取错误阻止后续配置操作。
+    """验证机器读取错误优先于版本冲突和草稿错误。
 
     Args:
         configuration_client: 临时配置 API 客户端。
         method: 请求方法。
         url: 操作路径。
-        operation: 配置服务操作。
         status: 预期 HTTP 状态。
 
     Returns:
-        None  # 机器错误保留原文，配置服务未调用
+        None  # 机器错误保留原文，草稿未进入校验
     """
     client = configuration_client
-    client.app.state.configuration_service = Mock()
+    service = client.app.state.configuration_service
+    client.get("/api/v1/configuration")
+    service.prepare_configuration = Mock(wraps=service.prepare_configuration)
     client.app.state.machine_service.list_machines.side_effect = MachineServiceError("测试数据库不可用")
-    body = {"settings": {"camera_gain": 2.0}}
+    body = {"settings": {"camera_gain": -1}}
     if method == "PUT":
         body["revision"] = "0" * 64
     response = client.request(method, url, json=body)
     assert response.status_code == status
     assert response.json()["message"] == "无法校验机器与 DI 绑定：测试数据库不可用"
-    getattr(client.app.state.configuration_service, operation).assert_not_called()
+    service.prepare_configuration.assert_not_called()
 
 
 def test_concurrent_saves_with_same_revision_do_not_overwrite(configuration_client):
@@ -233,8 +235,9 @@ def test_configuration_operations_share_lock_without_blocking_event_loop(configu
     """
     client = configuration_client
     baseline = client.get("/api/v1/configuration").json()["data"]
-    configuration_lock = client.app.state.configuration_lock
     service = client.app.state.configuration_service
+    configuration_lock = service._lock
+    requested = Event()
     entered = Event()
     operation_names = {
         "read": "read_configuration",
@@ -242,21 +245,58 @@ def test_configuration_operations_share_lock_without_blocking_event_loop(configu
         "save": "save_configuration",
     }
     original_operation = getattr(service, operation_names[operation])
-    method_name = original_operation.__name__
 
-    def observe_operation(*arguments):
-        """记录进入配置服务的时刻并继续真实操作。
+    def observe_operation(*arguments, **keyword_arguments):
+        """记录工作线程进入公共方法，再执行真实配置操作。
 
         Args:
-            arguments: 配置服务原参数。
+            arguments: 配置服务的位置参数。
+            keyword_arguments: 配置服务的关键字参数。
 
         Returns:
-            {}  # 原配置服务返回的数据，校验返回 None
+            None  # 校验成功，读取和保存返回原始配置快照
+        """
+        requested.set()
+        return original_operation(*arguments, **keyword_arguments)
+
+    # 在文件读取和机器查询处观察实际持锁操作。
+    original_read_bytes = Path.read_bytes
+
+    def read_configuration_bytes(configuration_path):
+        """记录配置文件读取，再返回原始文件字节。
+
+        Args:
+            configuration_path: 当前读取的文件路径。
+
+        Returns:
+            b"camera: {}"  # 配置文件原始字节
+        """
+        if configuration_path == service.configuration_path:
+            entered.set()
+        return original_read_bytes(configuration_path)
+
+    machine_records = client.app.state.machine_service.list_machines.return_value
+
+    def read_machine_records():
+        """记录机器查询并返回当前测试机器记录。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            {
+                "machines": [{  # 当前机器列表
+                    "id": 1,  # 机器编号
+                    "enabled": True,  # 启用状态
+                }],
+            }
         """
         entered.set()
-        return original_operation(*arguments)
+        return machine_records
 
-    monkeypatch.setattr(service, method_name, observe_operation)
+    monkeypatch.setattr(service, operation_names[operation], observe_operation)
+    monkeypatch.setattr(Path, "read_bytes", read_configuration_bytes)
+    client.app.state.machine_service.list_machines.side_effect = read_machine_records
     with ThreadPoolExecutor(max_workers=1) as executor:
         # 在另一线程持锁时发起配置请求。
         with configuration_lock:
@@ -274,6 +314,7 @@ def test_configuration_operations_share_lock_without_blocking_event_loop(configu
                     "/api/v1/configuration",
                     json={"settings": {"camera_gain": 2.0}, "revision": baseline["revision"]},
                 )
+            assert requested.wait(5)
             assert not entered.wait(0.1)
             assert client.get("/api/v1/health").status_code == 200
             assert not future.done()
@@ -298,36 +339,56 @@ def test_read_cannot_replace_baseline_during_save(configuration_client, monkeypa
     save_entered = Event()
     release_save = Event()
     read_entered = Event()
-    original_save = service.save_configuration
+    read_requested = Event()
+    original_replace = os.replace
+    original_read_bytes = Path.read_bytes
     original_read = service.read_configuration
 
-    def pause_save(*arguments):
-        """暂停真实保存以观察并发读取。
+    def pause_replace(source_path, destination_path):
+        """在配置锁内暂停原子替换，随后继续真实保存。
 
         Args:
-            arguments: 草稿和机器记录。
+            source_path: 已写完的临时文件路径。
+            destination_path: 待替换的配置文件路径。
 
         Returns:
-            {}  # 真实保存返回的配置字段
+            None  # 临时文件已替换配置文件
         """
         save_entered.set()
         assert release_save.wait(5)
-        return original_save(*arguments)
+        original_replace(source_path, destination_path)
 
-    def observe_read():
-        """记录真实读取进入时刻。
+    def request_read():
+        """记录并发读取请求进入服务，再等待配置锁。
 
         Args:
             无外部参数。
 
         Returns:
-            {}  # 真实读取返回的配置字段
+            {
+                "settings": {},  # 原始配置字段
+                "revision": "摘要",  # 配置文件版本
+            }
         """
-        read_entered.set()
+        read_requested.set()
         return original_read()
 
-    monkeypatch.setattr(service, "save_configuration", pause_save)
-    monkeypatch.setattr(service, "read_configuration", observe_read)
+    def observe_read_bytes(configuration_path):
+        """记录保存暂停后配置文件的实际读取。
+
+        Args:
+            configuration_path: 当前读取的文件路径。
+
+        Returns:
+            b"camera: {}"  # 配置文件原始字节
+        """
+        if configuration_path == service.configuration_path and save_entered.is_set():
+            read_entered.set()
+        return original_read_bytes(configuration_path)
+
+    monkeypatch.setattr("src.service.configuration_service.os.replace", pause_replace)
+    monkeypatch.setattr(service, "read_configuration", request_read)
+    monkeypatch.setattr(Path, "read_bytes", observe_read_bytes)
     with ThreadPoolExecutor(max_workers=2) as executor:
         save_future = executor.submit(client.put, "/api/v1/configuration", json={
             "settings": {"camera_gain": 4.0},
@@ -336,12 +397,14 @@ def test_read_cannot_replace_baseline_during_save(configuration_client, monkeypa
         try:
             assert save_entered.wait(5)
             read_future = executor.submit(client.get, "/api/v1/configuration")
+            assert read_requested.wait(5)
             assert not read_entered.wait(0.1)
             assert client.get("/api/v1/health").status_code == 200
         finally:
             release_save.set()
         saved = save_future.result(timeout=5)
         read = read_future.result(timeout=5)
+    assert read_entered.is_set()
     assert saved.status_code == read.status_code == 200
     assert read.json()["data"] == saved.json()["data"]
     assert read.json()["data"]["revision"] == sha256(service.configuration_path.read_bytes()).hexdigest()
@@ -362,15 +425,19 @@ def test_external_change_and_atomic_save_failure_preserve_file(configuration_cli
     baseline = client.get("/api/v1/configuration").json()["data"]
     original_bytes = service.source_bytes
 
-    # 外部修改后的旧版本请求被拒绝。
+    # 外部修改后的旧版本请求优先返回版本冲突，不检查无效草稿。
     external_bytes = original_bytes + b"\n# external modification\n"
     service.configuration_path.write_bytes(external_bytes)
     response = client.put(
         "/api/v1/configuration",
-        json={"settings": {"camera_gain": 2.0}, "revision": baseline["revision"]},
+        json={"settings": {"camera_gain": -1}, "revision": baseline["revision"]},
     )
     assert response.status_code == 409
-    assert response.json()["data"] == {"field": "revision"}
+    assert response.json() == {
+        "success": False,
+        "data": {"field": "revision"},
+        "message": "配置已被其他窗口修改，请重新读取后再保存。",
+    }
     assert service.configuration_path.read_bytes() == external_bytes
 
     # 即使提交当前文件摘要，未更新的 YAML 基线仍阻止覆盖。
@@ -394,3 +461,19 @@ def test_external_change_and_atomic_save_failure_preserve_file(configuration_cli
     assert service.configuration_path.read_bytes() == external_bytes
     assert service.source_bytes == external_bytes
     assert not list(service.configuration_directory.glob(".config-*.tmp"))
+
+    # 版本读取失败保留独立错误提示，不进入草稿校验或磁盘保存。
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_bytes", Mock(side_effect=OSError("模拟读取故障")))
+        response = client.put(
+            "/api/v1/configuration",
+            json={"settings": {"camera_gain": -1}, "revision": baseline["revision"]},
+        )
+    assert response.status_code == 409
+    assert response.json() == {
+        "success": False,
+        "data": {"field": "revision"},
+        "message": "无法读取配置版本，请重新读取配置。",
+    }
+    assert service.source_bytes == external_bytes
+    assert service.configuration_path.read_bytes() == external_bytes

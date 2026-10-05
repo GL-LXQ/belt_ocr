@@ -5,6 +5,8 @@ import sqlite3
 import tempfile
 from contextlib import closing
 from copy import deepcopy
+from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -137,7 +139,8 @@ def test_read_returns_resolved_paths_without_changing_document(configuration_pat
     """
     original_bytes = configuration_path.read_bytes()
     service = ConfigurationService(configuration_path.parent)
-    settings = service.read_configuration()
+    snapshot = service.read_configuration()
+    settings = snapshot["settings"]
 
     # 必填路径按配置目录解析，可选空路径继续保持空值。
     assert Path(settings["database_path"]) == configuration_path.parent / "measurements.sqlite3"
@@ -150,6 +153,11 @@ def test_read_returns_resolved_paths_without_changing_document(configuration_pat
     assert settings["io_machine_channels"] == {"1": 0, "99": 5}
     assert "site_extension" not in settings
     assert configuration_path.read_bytes() == original_bytes
+    assert snapshot["revision"] == sha256(original_bytes).hexdigest()
+
+    # 修改读取副本不会改变服务的嵌套配置基线。
+    settings["io_machine_channels"]["1"] = 8
+    assert service.settings["io_machine_channels"]["1"] == 0
 
 
 def test_save_preserves_paths_nulls_hidden_fields_and_extensions(
@@ -170,14 +178,19 @@ def test_save_preserves_paths_nulls_hidden_fields_and_extensions(
     """
     # 修改多个段落的公开字段，并绑定真实停用机器。
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
     draft["camera_exposure_time_us"] = 88.5
     draft["camera_gain"] = 0.0
     draft["minimum_frequency_hz"] = 0.2
     draft["ocr_result_timeout_ms"] = 21000
     draft["max_cycle_open_ms"] = 52000
     draft["io_machine_channels"]["2"] = 3
-    saved_settings = service.save_configuration(draft, machine_service.list_machines()["machines"])
+    saved_snapshot = service.save_configuration(
+        draft,
+        machine_service.list_machines,
+        expected_revision=snapshot["revision"],
+    )
 
     # 对完整文档比较，防止保存覆盖未公开的设置。
     expected_document = deepcopy(configuration_document)
@@ -195,11 +208,16 @@ def test_save_preserves_paths_nulls_hidden_fields_and_extensions(
     assert saved_document == expected_document
 
     # 保存后的返回值可重新加载，且不与提交草稿共享可变映射。
-    assert saved_settings["camera_gain"] == 0.0
-    assert saved_settings["io_machine_channels"] == {"1": 0, "2": 3, "99": 5}
+    assert saved_snapshot["settings"]["camera_gain"] == 0.0
+    assert saved_snapshot["settings"]["io_machine_channels"] == {"1": 0, "2": 3, "99": 5}
     draft["io_machine_channels"]["1"] = 8
-    assert saved_settings["io_machine_channels"]["1"] == 0
+    assert saved_snapshot["settings"]["io_machine_channels"]["1"] == 0
     assert load_config(configuration_path.parent).ocr_result_timeout_ms == 21000
+    assert saved_snapshot["revision"] == sha256(configuration_path.read_bytes()).hexdigest()
+
+    # 修改保存返回的映射不会污染服务的新基线。
+    saved_snapshot["settings"]["io_machine_channels"]["1"] = 9
+    assert service.settings["io_machine_channels"]["1"] == 0
 
 
 def test_partial_document_uses_runtime_defaults_without_writing_them(tmp_path: Path) -> None:
@@ -235,9 +253,10 @@ def test_partial_document_uses_runtime_defaults_without_writing_them(tmp_path: P
 
     # 编辑一项后，完整 YAML 只多出该项的变化。
     service = ConfigurationService(tmp_path)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
     draft["camera_gain"] = 2.5
-    service.save_configuration(draft, [])
+    service.save_configuration(draft, Mock(return_value={"machines": []}), expected_revision=snapshot["revision"])
     document["camera"]["camera_gain"] = 2.5
     assert yaml.safe_load(configuration_path.read_text(encoding="utf-8")) == document
     assert load_config(tmp_path).ocr_result_timeout_ms == 30000
@@ -288,14 +307,18 @@ def test_forged_readonly_and_unknown_fields_never_reach_disk(
     # 在正常读取结果上伪造一个非公开字段。
     original_bytes = configuration_path.read_bytes()
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
     draft[field] = value
 
     # 校验和保存两种入口都必须拒绝同一草稿。
-    machines = machine_service.list_machines()["machines"]
-    for operation in (service.validate_configuration, service.save_configuration):
+    machine_reader = machine_service.list_machines
+    for operation in (
+        service.validate_configuration,
+        partial(service.save_configuration, expected_revision=snapshot["revision"]),
+    ):
         with pytest.raises(ConfigurationServiceError) as captured_error:
-            operation(draft, machines)
+            operation(draft, machine_reader)
         assert captured_error.value.field == field
     assert configuration_path.read_bytes() == original_bytes
 
@@ -325,11 +348,12 @@ def test_editable_integer_fields_reject_strings_booleans_and_floats(
     """
     original_bytes = configuration_path.read_bytes()
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
     draft[field] = value
 
     with pytest.raises(ConfigurationServiceError) as captured_error:
-        service.save_configuration(draft, machine_service.list_machines()["machines"])
+        service.save_configuration(draft, machine_service.list_machines, expected_revision=snapshot["revision"])
     assert captured_error.value.field == field
     assert configuration_path.read_bytes() == original_bytes
 
@@ -369,11 +393,12 @@ def test_invalid_values_report_a_field_and_preserve_original_bytes(
     """
     original_bytes = configuration_path.read_bytes()
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
     draft[field] = value
 
     with pytest.raises(ConfigurationServiceError) as captured_error:
-        service.save_configuration(draft, machine_service.list_machines()["machines"])
+        service.save_configuration(draft, machine_service.list_machines, expected_revision=snapshot["revision"])
     assert captured_error.value.field in {field, "minimum_frequency_hz", "maximum_frequency_hz"}
     assert configuration_path.read_bytes() == original_bytes
 
@@ -397,7 +422,8 @@ def test_strobe_requires_each_output_line_field(
     """
     # 先准备完整频闪配置，再独立清空其中一项。
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
     draft.update({
         "camera_strobe_enabled": True,
         "camera_line_selector": "Line2",
@@ -407,7 +433,7 @@ def test_strobe_requires_each_output_line_field(
     draft[field] = " "
 
     with pytest.raises(ConfigurationServiceError) as captured_error:
-        service.validate_configuration(draft, machine_service.list_machines()["machines"])
+        service.validate_configuration(draft, machine_service.list_machines)
     assert captured_error.value.field == field
 
 
@@ -430,11 +456,12 @@ def test_channel_values_require_nonnegative_integers_for_disabled_rows_too(
     """
     original_bytes = configuration_path.read_bytes()
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
     draft["io_machine_channels"]["2"] = value
 
     with pytest.raises(ConfigurationServiceError) as captured_error:
-        service.save_configuration(draft, machine_service.list_machines()["machines"])
+        service.save_configuration(draft, machine_service.list_machines, expected_revision=snapshot["revision"])
     assert captured_error.value.field == "io_machine_channels.2"
     assert configuration_path.read_bytes() == original_bytes
 
@@ -455,15 +482,20 @@ def test_real_machine_rows_do_not_receive_guessed_channels(
     """
     # 首次保存保留已有孤立编号，不为停用机器推测通道。
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
-    saved = service.save_configuration(draft, machine_service.list_machines()["machines"])
-    assert saved["io_machine_channels"] == {"1": 0, "99": 5}
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
+    saved = service.save_configuration(draft, machine_service.list_machines, expected_revision=snapshot["revision"])
+    assert saved["settings"]["io_machine_channels"] == {"1": 0, "99": 5}
     saved_bytes = configuration_path.read_bytes()
 
     # 真实数据库启用该机器后，原草稿必须报告缺少绑定。
     machine_service.update_machine(2, "二号测试机", "CAM002", "METER002", enabled=True)
     with pytest.raises(ConfigurationServiceError) as captured_error:
-        service.save_configuration(saved, machine_service.list_machines()["machines"])
+        service.save_configuration(
+            saved["settings"],
+            machine_service.list_machines,
+            expected_revision=saved["revision"],
+        )
     assert captured_error.value.field == "io_machine_channels.2"
     assert configuration_path.read_bytes() == saved_bytes
 
@@ -484,16 +516,17 @@ def test_enabled_channel_uniqueness_matches_shared_runtime_validation(
     """
     # 停用机器复用通道不会阻止保存。
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
     draft["io_machine_channels"]["2"] = 0
-    service.save_configuration(draft, machine_service.list_machines()["machines"])
+    service.save_configuration(draft, machine_service.list_machines, expected_revision=snapshot["revision"])
     configuration = load_config(configuration_path.parent)
     validate_io_configuration(configuration, {"1"})
 
     # 启用第二台机器后，两个入口都定位到相同冲突行。
     machine_service.update_machine(2, "二号测试机", "CAM002", "METER002", enabled=True)
     with pytest.raises(ConfigurationServiceError) as service_error:
-        service.validate_configuration(draft, machine_service.list_machines()["machines"])
+        service.validate_configuration(draft, machine_service.list_machines)
     with pytest.raises(ValueError) as runtime_error:
         validate_io_configuration(configuration, {"1", "2"})
     assert service_error.value.field == "io_machine_channels.2"
@@ -516,14 +549,15 @@ def test_unknown_new_machine_id_is_rejected_but_existing_id_is_editable(
     """
     # 配置文件原本存在的编号即使不在机器表中，也允许保留和编辑。
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
     draft["io_machine_channels"]["99"] = 6
-    service.validate_configuration(draft, machine_service.list_machines()["machines"])
+    service.validate_configuration(draft, machine_service.list_machines)
 
     # 不在原配置及数据库中的编号不能通过手工草稿新增。
     draft["io_machine_channels"]["100"] = 7
     with pytest.raises(ConfigurationServiceError) as captured_error:
-        service.save_configuration(draft, machine_service.list_machines()["machines"])
+        service.save_configuration(draft, machine_service.list_machines, expected_revision=snapshot["revision"])
     assert captured_error.value.field == "io_machine_channels.100"
 
 
@@ -551,10 +585,11 @@ def test_readable_but_runtime_invalid_configuration_can_be_corrected(
 
     # 读取保留错误值供用户修正，关闭频闪后保存成功。
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
     assert draft["camera_strobe_enabled"] is True
     draft["camera_strobe_enabled"] = False
-    service.save_configuration(draft, machine_service.list_machines()["machines"])
+    service.save_configuration(draft, machine_service.list_machines, expected_revision=snapshot["revision"])
     assert load_config(configuration_path.parent).camera_strobe_enabled is False
 
 
@@ -602,10 +637,11 @@ def test_unknown_fields_inside_known_sections_are_not_silently_discarded(
 
     # 允许读取供诊断，但保存必须拒绝整份无效运行配置。
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
     draft["camera_gain"] = 1.0
     with pytest.raises(ConfigurationServiceError):
-        service.save_configuration(draft, machine_service.list_machines()["machines"])
+        service.save_configuration(draft, machine_service.list_machines, expected_revision=snapshot["revision"])
     assert configuration_path.read_bytes() == original_bytes
 
 
@@ -625,22 +661,28 @@ def test_external_edit_blocks_save_until_configuration_is_reloaded(
     """
     # 即使外部只增加注释，也必须按原始字节识别冲突。
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
     draft["camera_gain"] = 1.0
     external_bytes = configuration_path.read_bytes() + "\n# 外部更新\n".encode("utf-8")
     configuration_path.write_bytes(external_bytes)
 
     # 连续保存旧草稿不能自动覆盖外部内容或更新服务基线。
-    machines = machine_service.list_machines()["machines"]
+    machine_reader = machine_service.list_machines
     for attempt in range(2):
         with pytest.raises(ConfigurationServiceError):
-            service.save_configuration(draft, machines)
+            service.save_configuration(draft, machine_reader, expected_revision=snapshot["revision"])
         assert configuration_path.read_bytes() == external_bytes, attempt
 
     # 明确重新读取后，新的保存建立在最新文件内容上。
-    refreshed_draft = service.read_configuration()
+    refreshed_snapshot = service.read_configuration()
+    refreshed_draft = refreshed_snapshot["settings"]
     refreshed_draft["camera_gain"] = 1.0
-    assert service.save_configuration(refreshed_draft, machines)["camera_gain"] == 1.0
+    assert service.save_configuration(
+        refreshed_draft,
+        machine_reader,
+        expected_revision=refreshed_snapshot["revision"],
+    )["settings"]["camera_gain"] == 1.0
 
 
 def test_atomic_replace_uses_same_directory_and_success_updates_baseline(
@@ -701,15 +743,45 @@ def test_atomic_replace_uses_same_directory_and_success_updates_baseline(
     # 捕获原子替换，不改变真实临时文件保存流程。
     monkeypatch.setattr("src.service.configuration_service.tempfile.NamedTemporaryFile", create_tracked_temporary_file)
     monkeypatch.setattr("src.service.configuration_service.os.replace", replace_configuration)
+
+    # 在原始 YAML 中保留一条序列化时不会生成的注释。
+    original_bytes = configuration_path.read_bytes() + "\n# 保留原始配置注释\n".encode("utf-8")
+    configuration_path.write_bytes(original_bytes)
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
+
+    # 未修改草稿时保留原始文件字节及版本，不执行原子替换。
+    original_bytes = configuration_path.read_bytes()
+    unchanged_snapshot = service.save_configuration(
+        draft,
+        machine_service.list_machines,
+        expected_revision=snapshot["revision"],
+    )
+    assert unchanged_snapshot == snapshot
+    assert configuration_path.read_bytes() == original_bytes
+    assert not replace_calls
+
+    # 无修改保存返回的配置副本也与服务基线隔离。
+    unchanged_snapshot["settings"]["io_machine_channels"]["1"] = 8
+    assert service.settings["io_machine_channels"]["1"] == 0
+
+    # 修改配置后执行真实替换并返回新版本。
     draft["camera_gain"] = 1.0
-    first_saved = service.save_configuration(draft, machine_service.list_machines()["machines"])
+    first_saved = service.save_configuration(
+        draft,
+        machine_service.list_machines,
+        expected_revision=snapshot["revision"],
+    )
 
     # 不额外读取磁盘，直接使用成功返回的基线再次保存。
-    first_saved["camera_gain"] = 2.0
-    second_saved = service.save_configuration(first_saved, machine_service.list_machines()["machines"])
-    assert second_saved["camera_gain"] == 2.0
+    first_saved["settings"]["camera_gain"] = 2.0
+    second_saved = service.save_configuration(
+        first_saved["settings"],
+        machine_service.list_machines,
+        expected_revision=first_saved["revision"],
+    )
+    assert second_saved["settings"]["camera_gain"] == 2.0
     assert len(replace_calls) == 2
     assert all(not temporary_path.exists() for temporary_path in replace_calls)
 
@@ -736,21 +808,23 @@ def test_disk_failures_preserve_original_remove_temporary_file_and_allow_retry(
     original_bytes = configuration_path.read_bytes()
     original_paths = set(configuration_path.parent.iterdir())
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
     draft["camera_gain"] = 3.0
-    machines = machine_service.list_machines()["machines"]
+    machine_reader = machine_service.list_machines
 
     # 在实际保存阶段注入异常，并验证原文件及目录内容未改变。
     with monkeypatch.context() as patched:
         patched.setattr(f"src.service.configuration_service.{failure_target}", Mock(side_effect=OSError("磁盘故障")))
-        with pytest.raises(ConfigurationServiceError):
-            service.save_configuration(draft, machines)
+        with pytest.raises(ConfigurationServiceError, match="配置保存失败") as captured_error:
+            service.save_configuration(draft, machine_reader, expected_revision=snapshot["revision"])
+    assert captured_error.value.field is None
     assert configuration_path.read_bytes() == original_bytes
     assert set(configuration_path.parent.iterdir()) == original_paths
 
     # 失败后仍使用旧基线，重试不需要丢弃用户草稿。
-    saved_settings = service.save_configuration(draft, machines)
-    assert saved_settings["camera_gain"] == 3.0
+    saved_snapshot = service.save_configuration(draft, machine_reader, expected_revision=snapshot["revision"])
+    assert saved_snapshot["settings"]["camera_gain"] == 3.0
 
 
 def test_failed_temporary_write_closes_file_and_preserves_baseline(
@@ -795,10 +869,11 @@ def test_failed_temporary_write_closes_file_and_preserves_baseline(
         create_unwritable_temporary_file,
     )
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
     draft["camera_gain"] = 5.0
     with pytest.raises(ConfigurationServiceError, match="临时文件写入失败"):
-        service.save_configuration(draft, machine_service.list_machines()["machines"])
+        service.save_configuration(draft, machine_service.list_machines, expected_revision=snapshot["revision"])
 
     # 句柄已关闭，原文与基线均保持保存前的状态。
     assert temporary_files and all(temporary_file.closed for temporary_file in temporary_files)
@@ -827,7 +902,8 @@ def test_cleanup_failure_does_not_replace_the_original_save_error(
             None  # 替换错误继续展示，原文和基线未变，清理故障已记录
     """
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
     draft["camera_gain"] = 6.0
     original_bytes = configuration_path.read_bytes()
 
@@ -836,7 +912,7 @@ def test_cleanup_failure_does_not_replace_the_original_save_error(
         patched.setattr("src.service.configuration_service.os.replace", Mock(side_effect=OSError("主要替换错误")))
         patched.setattr(Path, "unlink", Mock(side_effect=OSError("次要清理错误")))
         with pytest.raises(ConfigurationServiceError, match="主要替换错误") as captured_error:
-            service.save_configuration(draft, machine_service.list_machines()["machines"])
+            service.save_configuration(draft, machine_service.list_machines, expected_revision=snapshot["revision"])
     assert "次要清理错误" not in str(captured_error.value)
     assert "临时配置文件清理失败" in caplog.text
     assert configuration_path.read_bytes() == original_bytes
@@ -871,10 +947,11 @@ def test_editing_aliased_sections_does_not_change_unknown_extension_values(
     configuration_document["vendor_channels_snapshot"] = configuration_document["io"]["io_machine_channels"]
     configuration_path.write_text(yaml.safe_dump(configuration_document), encoding="utf-8")
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
     draft["camera_gain"] = 7.0
     draft["io_machine_channels"]["1"] = 8
-    service.save_configuration(draft, machine_service.list_machines()["machines"])
+    service.save_configuration(draft, machine_service.list_machines, expected_revision=snapshot["revision"])
 
     # 保存后的扩展值与已修改的业务段落独立。
     saved_document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
@@ -906,15 +983,16 @@ def test_explicit_float_to_integer_corrections_are_written_despite_numeric_equal
     configuration_path.write_text(yaml.safe_dump(configuration_document), encoding="utf-8")
     original_bytes = configuration_path.read_bytes()
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
 
     # 明确修正整数类型，保持两个字段的数值不变。
     draft["ocr_result_timeout_ms"] = 1000
     draft["io_machine_channels"]["1"] = 0
-    saved = service.save_configuration(draft, machine_service.list_machines()["machines"])
+    saved = service.save_configuration(draft, machine_service.list_machines, expected_revision=snapshot["revision"])
     saved_document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
-    assert type(saved["ocr_result_timeout_ms"]) is int
-    assert type(saved["io_machine_channels"]["1"]) is int
+    assert type(saved["settings"]["ocr_result_timeout_ms"]) is int
+    assert type(saved["settings"]["io_machine_channels"]["1"]) is int
     assert type(saved_document["ocr"]["ocr_result_timeout_ms"]) is int
     assert type(saved_document["io"]["io_machine_channels"][1]) is int
     assert configuration_path.read_bytes() != original_bytes
@@ -937,7 +1015,8 @@ def test_external_change_during_staging_is_checked_before_replace(
             None  # 保存阶段的外部编辑被保留，临时文件已删除
     """
     service = ConfigurationService(configuration_path.parent)
-    draft = service.read_configuration()
+    snapshot = service.read_configuration()
+    draft = snapshot["settings"]
     draft["camera_gain"] = 4.0
     external_bytes = configuration_path.read_bytes() + "\n# 保存时发生的外部编辑\n".encode("utf-8")
     original_paths = set(configuration_path.parent.iterdir())
@@ -960,7 +1039,7 @@ def test_external_change_during_staging_is_checked_before_replace(
     replace_configuration = Mock()
     monkeypatch.setattr("src.service.configuration_service.os.replace", replace_configuration)
     with pytest.raises(ConfigurationServiceError):
-        service.save_configuration(draft, machine_service.list_machines()["machines"])
+        service.save_configuration(draft, machine_service.list_machines, expected_revision=snapshot["revision"])
     replace_configuration.assert_not_called()
     assert configuration_path.read_bytes() == external_bytes
     assert set(configuration_path.parent.iterdir()) == original_paths

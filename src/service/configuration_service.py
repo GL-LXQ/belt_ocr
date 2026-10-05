@@ -1,11 +1,14 @@
 """读取系统配置草稿，校验并原子保存允许编辑的字段。"""
 
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import fields
+from hashlib import sha256
 import logging
 import os
 from pathlib import Path
 import tempfile
+from threading import RLock
 
 import yaml
 
@@ -75,8 +78,12 @@ class ConfigurationService:
             返回示例：
                 None  # 尚未读取或修改配置文件
         """
+        # 建立实例锁并定位配置文件。
+        self._lock = RLock()
         self.configuration_directory = configuration_directory.resolve()
         self.configuration_path = self.configuration_directory / "config.yaml"
+
+        # 初始化最近一次成功读取或保存的配置基线。
         self.source_bytes: bytes | None = None
         self.document = {}
         self.settings = {}
@@ -90,27 +97,34 @@ class ConfigurationService:
         Returns:
             返回示例：
                 {
-                    "camera_gain": None,  # 原始相机增益
-                    "database_path": Path("/config/data.sqlite3"),  # 只读展示路径
+                    "settings": {  # 与基线隔离的配置副本
+                        "camera_gain": None,  # 原始相机增益
+                        "database_path": Path("/config/data.sqlite3"),  # 只读展示路径
+                    },
+                    "revision": "SHA-256 摘要",  # 原始文件字节的版本
                 }
         """
-        # 完整读取文件后解析，失败时不改变上次成功读取的基线。
-        try:
-            source_bytes = self.configuration_path.read_bytes()
-            document = yaml.safe_load(source_bytes.decode("utf-8"))
-            settings = prepare_configuration_settings(document, self.configuration_directory)
-        except FileNotFoundError as error:
-            raise ConfigurationServiceError("未找到配置文件，请检查配置目录后重新读取。") from error
-        except (OSError, UnicodeError) as error:
-            raise ConfigurationServiceError(f"无法读取配置文件，请检查文件和访问权限。\n{error}") from error
-        except (yaml.YAMLError, ValueError, TypeError, KeyError, AttributeError) as error:
-            raise ConfigurationServiceError(f"配置文件格式或字段结构异常，请检查后重新读取。\n{error}") from error
+        with self._lock:
+            # 完整读取文件后解析，失败时不改变上次成功读取的基线。
+            try:
+                source_bytes = self.configuration_path.read_bytes()
+                document = yaml.safe_load(source_bytes.decode("utf-8"))
+                settings = prepare_configuration_settings(document, self.configuration_directory)
+            except FileNotFoundError as error:
+                raise ConfigurationServiceError("未找到配置文件，请检查配置目录后重新读取。") from error
+            except (OSError, UnicodeError) as error:
+                raise ConfigurationServiceError(f"无法读取配置文件，请检查文件和访问权限。\n{error}") from error
+            except (yaml.YAMLError, ValueError, TypeError, KeyError, AttributeError) as error:
+                raise ConfigurationServiceError(f"配置文件格式或字段结构异常，请检查后重新读取。\n{error}") from error
 
-        # 分开保存嵌套原文与展示值，页面不能直接修改保存基线。
-        self.source_bytes = source_bytes
-        self.document = document
-        self.settings = settings
-        return deepcopy(settings)
+            # 分开保存嵌套原文与展示值，页面不能直接修改保存基线。
+            self.source_bytes = source_bytes
+            self.document = document
+            self.settings = settings
+            return {
+                "settings": deepcopy(settings),
+                "revision": sha256(source_bytes).hexdigest(),
+            }
 
     def prepare_configuration(self, draft: dict, machines: list[dict]) -> tuple[dict, dict]:
         """合并允许编辑的草稿，并复用运行配置和启用机器校验。
@@ -237,74 +251,100 @@ class ConfigurationService:
             document[section] = deepcopy(document.get(section) or {})
             document[section]["io_machine_channels"] = updated
 
-    def validate_configuration(self, draft: dict, machines: list[dict]) -> None:
+    def validate_configuration(self, draft: dict, machine_reader: Callable[[], dict]) -> None:
         """检查草稿是否可保存，不读取设备或写入文件。
 
         Args:
             draft: 当前页面草稿。
-            machines: 机器服务返回的有效机器记录。
+            machine_reader: 同步查询当前机器记录的函数。
 
         Returns:
             返回示例：
                 None  # 草稿通过运行配置与 DI 校验
         """
-        self.prepare_configuration(draft, machines)
+        # 在配置锁内查询当前机器并校验草稿。
+        with self._lock:
+            machines = machine_reader()["machines"]
+            self.prepare_configuration(draft, machines)
 
-    def save_configuration(self, draft: dict, machines: list[dict]) -> dict:
+    def save_configuration(self, draft: dict, machine_reader: Callable[[], dict], *, expected_revision: str) -> dict:
         """校验草稿并完成同目录原子替换，成功后才更新基线。
 
         Args:
             draft: 当前页面草稿。
-            machines: 保存时重新读取的有效机器记录。
+            machine_reader: 同步查询当前机器记录的函数。
+            expected_revision: 客户端读取或保存时取得的文件版本。
 
         Returns:
             返回示例：
                 {
-                    "camera_gain": 1.5,  # 已保存的新基线值
-                    "database_path": Path("/config/data.sqlite3"),  # 只读展示路径
+                    "settings": {  # 与基线隔离的配置副本
+                        "camera_gain": 1.5,  # 已保存的新基线值
+                        "database_path": Path("/config/data.sqlite3"),  # 只读展示路径
+                    },
+                    "revision": "SHA-256 摘要",  # 已保存文件字节的版本
                 }
         """
-        # 先完成校验，保留未知段落、未展示字段和原始相对路径。
-        document, settings = self.prepare_configuration(draft, machines)
-        temporary_path = None
-        try:
-            if self.configuration_path.read_bytes() != self.source_bytes:
-                raise ConfigurationServiceError("配置文件已被外部修改，草稿已保留；请重新读取并核对后再保存。")
-            # 序列化后比较类型，整数修正不能被数值相等吞掉。
-            content = yaml.safe_dump(document, allow_unicode=True, sort_keys=False).encode("utf-8")
-            baseline_content = yaml.safe_dump(self.document, allow_unicode=True, sort_keys=False).encode("utf-8")
-            if content == baseline_content:
-                return deepcopy(self.settings)
+        with self._lock:
+            # 查询当前机器，保留机器读取错误的优先级。
+            machines = machine_reader()["machines"]
 
-            # 在同目录写完临时文件并关闭句柄，兼容 Windows 替换。
-            with tempfile.NamedTemporaryFile(
-                dir=self.configuration_directory,
-                prefix=".config-",
-                suffix=".tmp",
-                mode="wb",
-                delete=False,
-            ) as temporary_file:
-                temporary_path = Path(temporary_file.name)
-                temporary_file.write(content)
-                temporary_file.flush()
-                os.fsync(temporary_file.fileno())
+            # 核对客户端版本与当前文件的原始字节摘要。
+            try:
+                current_bytes = self.configuration_path.read_bytes()
+            except OSError as error:
+                raise ConfigurationServiceError("无法读取配置版本，请重新读取配置。", "revision") from error
+            if sha256(current_bytes).hexdigest() != expected_revision:
+                raise ConfigurationServiceError("配置已被其他窗口修改，请重新读取后再保存。", "revision")
 
-            # 替换前再次检查外部修改，失败时原文件保持不变。
-            if self.configuration_path.read_bytes() != self.source_bytes:
-                raise ConfigurationServiceError("配置文件已被外部修改，草稿已保留；请重新读取并核对后再保存。")
-            os.replace(temporary_path, self.configuration_path)
+            # 先完成校验，保留未知段落、未展示字段和原始相对路径。
+            document, settings = self.prepare_configuration(draft, machines)
             temporary_path = None
-        except (OSError, UnicodeError, yaml.YAMLError) as error:
-            raise ConfigurationServiceError(f"配置保存失败，草稿已保留。请检查磁盘空间和文件权限。\n{error}") from error
-        finally:
-            if temporary_path is not None:
-                try:
-                    temporary_path.unlink(missing_ok=True)
-                except OSError:
-                    logger.warning("临时配置文件清理失败：%s", temporary_path, exc_info=True)
+            try:
+                if self.configuration_path.read_bytes() != self.source_bytes:
+                    raise ConfigurationServiceError("配置文件已被外部修改，草稿已保留；请重新读取并核对后再保存。")
 
-        # 原子替换成功后发布新基线，不重新读取或热更新 Runtime。
-        self.source_bytes = content
-        self.document = document
-        self.settings = settings
-        return deepcopy(settings)
+                # 序列化后比较类型，整数修正不能被数值相等吞掉。
+                content = yaml.safe_dump(document, allow_unicode=True, sort_keys=False).encode("utf-8")
+                baseline_content = yaml.safe_dump(self.document, allow_unicode=True, sort_keys=False).encode("utf-8")
+                if content == baseline_content:
+                    return {
+                        "settings": deepcopy(self.settings),
+                        "revision": sha256(self.source_bytes).hexdigest(),
+                    }
+
+                # 在同目录写完临时文件并关闭句柄，兼容 Windows 替换。
+                with tempfile.NamedTemporaryFile(
+                    dir=self.configuration_directory,
+                    prefix=".config-",
+                    suffix=".tmp",
+                    mode="wb",
+                    delete=False,
+                ) as temporary_file:
+                    temporary_path = Path(temporary_file.name)
+                    temporary_file.write(content)
+                    temporary_file.flush()
+                    os.fsync(temporary_file.fileno())
+
+                # 替换前再次检查外部修改，失败时原文件保持不变。
+                if self.configuration_path.read_bytes() != self.source_bytes:
+                    raise ConfigurationServiceError("配置文件已被外部修改，草稿已保留；请重新读取并核对后再保存。")
+                os.replace(temporary_path, self.configuration_path)
+                temporary_path = None
+            except (OSError, UnicodeError, yaml.YAMLError) as error:
+                raise ConfigurationServiceError(f"配置保存失败，草稿已保留。请检查磁盘空间和文件权限。\n{error}") from error
+            finally:
+                if temporary_path is not None:
+                    try:
+                        temporary_path.unlink(missing_ok=True)
+                    except OSError:
+                        logger.warning("临时配置文件清理失败：%s", temporary_path, exc_info=True)
+
+            # 原子替换成功后发布新基线，不重新读取或热更新 Runtime。
+            self.source_bytes = content
+            self.document = document
+            self.settings = settings
+            return {
+                "settings": deepcopy(settings),
+                "revision": sha256(content).hexdigest(),
+            }
