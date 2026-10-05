@@ -51,6 +51,7 @@ class CaptureTask:
         frames = []
         initial_frame_count = self.sdk_camera.received_frame_count
         deadline = self.capture_start_time + self.duration_seconds
+        capture_error = None
         try:
             # 未收到停止信号且窗口未到期时启动取流。
             if not self.stop_requested.is_set() and time.monotonic() < deadline:
@@ -65,7 +66,10 @@ class CaptureTask:
 
                 # 保存本次读取的帧，允许保留停止信号或窗口到期时的尾帧。
                 frames.append(frame)
-        except Exception:
+        except Exception as error:
+            # 保存采集首因。
+            capture_error = error
+
             # 标记相机故障，记录采集异常并继续抛出。
             self.sdk_camera.faulted = True
             logger.exception("相机取流失败，相机序列号：%s", self.sdk_camera.serial)
@@ -74,11 +78,14 @@ class CaptureTask:
             # 在同一线程停止取流。
             try:
                 self.sdk_camera.stop_grabbing()
-            except Exception:
-                # 停流失败时标记相机故障并抛出。
+            except Exception as cleanup_error:
+                # 停流失败时标记相机故障，并记录清理异常。
                 self.sdk_camera.faulted = True
                 logger.exception("相机停止取流失败，相机序列号：%s", self.sdk_camera.serial)
-                raise
+
+                # 已分类停流错误保留采集首因，未知清理错误仍交给系统处理。
+                if capture_error is None or not isinstance(cleanup_error, MvsError):
+                    raise
 
         # 停止采集后计算本轮耗时和保留图片的平均帧率。
         capture_duration_seconds = time.monotonic() - self.capture_start_time

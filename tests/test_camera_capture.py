@@ -263,6 +263,83 @@ async def test_unknown_capture_error_uses_system_failure_callback() -> None:
     assert isinstance(on_system_failure.call_args.args[0], RuntimeError)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capture_error_type", [MvsError, ValueError, None])
+@pytest.mark.parametrize("cleanup_error_type", [MvsError, ValueError])
+async def test_capture_cleanup_keeps_error_classification(capture_error_type, cleanup_error_type, caplog):
+    """采集和停流同时失败时保留首因，并保持未知异常的系统故障分类。
+
+    Args:
+        capture_error_type: 取帧异常类型，None 表示取帧正常结束。
+        cleanup_error_type: 后续停流异常类型。
+        caplog: pytest 日志捕获对象。
+
+    Returns:
+        None  # 已分类停流错误不覆盖采集首因，未知错误仍进入系统故障回调
+    """
+    # 为采集和停流准备独立的异常对象。
+    capture_error = capture_error_type("取帧首因") if capture_error_type is not None else None
+    cleanup_error = cleanup_error_type("停流错误")
+    publish_event = AsyncMock()
+    on_system_failure = Mock()
+    camera = Camera("1", "1号皮带机", 1000, 50, publish_event, on_system_failure)
+
+    def read_frame(stop_requested, timeout_ms):
+        """产生采集错误，或在没有错误时结束本轮读取。
+
+        Args:
+            stop_requested: 采集线程的停止标志。
+            timeout_ms: 当前取帧超时设置。
+
+        Returns:
+            None  # 本轮没有图像
+        """
+        if capture_error is not None:
+            raise capture_error
+        stop_requested.set()
+        return None
+
+    # 保留真实采集线程与锁，只替代 SDK 设备操作。
+    camera.sdk_camera = SimpleNamespace(
+        serial="camera-1",
+        closed=False,
+        faulted=False,
+        received_frame_count=0,
+        capture_lock=threading.Lock(),
+        start_grabbing=Mock(),
+        read_frame=read_frame,
+        stop_grabbing=Mock(side_effect=cleanup_error),
+    )
+    capture_task, delivery_task = camera.start_capture("cycle-1", time.monotonic())
+    await asyncio.gather(delivery_task, return_exceptions=True)
+    await asyncio.sleep(0)
+
+    # 已分类停流错误保留取帧首因，未知停流错误仍作为系统故障交付。
+    expected_error = capture_error if capture_error is not None and cleanup_error_type is MvsError else cleanup_error
+    if isinstance(expected_error, MvsError):
+        on_system_failure.assert_not_called()
+        publish_event.assert_awaited_once()
+        event = publish_event.await_args.args[0]
+        assert event.event_type == EventType.CAPTURE_FAILED
+        assert event.payload == str(expected_error)
+        assert f"MvsError: {expected_error}" in event.traceback_text
+    else:
+        publish_event.assert_not_awaited()
+        on_system_failure.assert_called_once_with(expected_error)
+        if expected_error is cleanup_error and capture_error is not None:
+            assert cleanup_error.__context__ is capture_error
+
+    # 两次故障均有诊断记录，采集锁已经释放且设备保持不可用。
+    assert "相机停止取流失败" in caplog.text
+    if capture_error is not None:
+        assert "相机取流失败" in caplog.text
+    camera.sdk_camera.stop_grabbing.assert_called_once_with()
+    assert capture_task.capture_finished.is_set()
+    assert capture_task.lock_released
+    assert not camera.is_capturing
+    assert not camera.available
+
+
 def create_test_delivery_camera(publish_event) -> Camera:
     """建立保留真实采集锁和任务回调的测试相机。
 
