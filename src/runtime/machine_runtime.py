@@ -520,7 +520,7 @@ class MachineRuntime:
             session.errors.append("FREQUENCY_NO_VALID_MEASUREMENT")
 
         # 记录本轮频率结果或缺失提示。
-        if session.frequency_state == FrequencyState.FAILED:
+        if not interrupted and session.frequency_state == FrequencyState.FAILED:
             logger.warning("当前测量缺少有效频率，需要复核 machine_id=%s session_id=%s", session.machine_id, session.session_id)
         else:
             logger.debug(

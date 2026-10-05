@@ -59,11 +59,12 @@ def create_camera_sdk() -> tuple[MvsSdk, Mock]:
     return sdk, handle
 
 
-def test_open_camera_writes_parameters_in_order() -> None:
+@pytest.mark.parametrize("frame_rate_enabled", [False, True])
+def test_open_camera_writes_parameters_in_order(frame_rate_enabled: bool) -> None:
     """确认相机在取流前依次写入公共图像和频闪参数。
 
     Args:
-        无外部参数。
+        frame_rate_enabled: 本次相机帧率控制开关。
 
     Returns:
         返回示例：
@@ -80,6 +81,7 @@ def test_open_camera_writes_parameters_in_order() -> None:
         line_mode="Strobe",
         line_source="ExposureStartActive",
         strobe_enabled=True,
+        frame_rate_enabled=frame_rate_enabled,
     )
 
     # 核对参数节点的写入内容与完整顺序。
@@ -95,6 +97,7 @@ def test_open_camera_writes_parameters_in_order() -> None:
         call.MV_CC_SetEnumValueByString("GainAuto", "Off"),
         call.MV_CC_SetFloatValue("ExposureTime", 80.0),
         call.MV_CC_SetFloatValue("Gain", 0.0),
+        call.MV_CC_SetBoolValue("AcquisitionFrameRateEnable", frame_rate_enabled),
         call.MV_CC_SetEnumValueByString("LineSelector", "Line2"),
         call.MV_CC_SetEnumValueByString("LineMode", "Strobe"),
         call.MV_CC_SetEnumValueByString("LineSource", "ExposureStartActive"),
@@ -195,6 +198,7 @@ def test_open_camera_preserves_sdk_error_after_cleanup_failure(
     [
         ("MV_CC_SetEnumValueByString", "LineSource"),
         ("MV_CC_SetFloatValue", "Gain"),
+        ("MV_CC_SetBoolValue", "AcquisitionFrameRateEnable"),
         ("MV_CC_SetBoolValue", "StrobeEnable"),
     ],
 )
@@ -231,7 +235,10 @@ def test_open_camera_cleans_handle_after_parameter_failure(
     getattr(handle, method_name).side_effect = fail_parameter
 
     # 打开相机并核对失败后的资源清理。
-    with pytest.raises(MvsError, match=f"设置相机参数 {parameter_name} 失败"):
+    with pytest.raises(
+        MvsError,
+        match=f"设置相机参数 {parameter_name} 失败，错误码：0x00000001",
+    ):
         sdk.open_camera(
             "camera-1",
             pixel_format="Mono8",

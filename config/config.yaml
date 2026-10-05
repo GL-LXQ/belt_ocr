@@ -21,6 +21,7 @@ camera:
   camera_pixel_format: Mono8
   camera_exposure_time_us: 80.0
   camera_gain: 0.0
+  camera_frame_rate_enabled: false  # 帧率控制开关，true 沿用设备已有帧率值，false 关闭限制
 
   # 按当前相机 MVS 中“线路选择器”的实际值填写，例如 Line2。
   camera_line_selector: Line2

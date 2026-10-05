@@ -84,6 +84,7 @@ async def test_camera_connection_failure_preserves_other_machine(
                 camera_line_mode="Strobe",
                 camera_line_source="ExposureStartActive",
                 camera_strobe_enabled=True,
+                camera_frame_rate_enabled=True,
             ),
             camera=SimpleNamespace(sdk_camera=None),
             frequency_adapter=SimpleNamespace(listen_measurements=wait_for_worker),
@@ -161,6 +162,7 @@ async def test_camera_connection_failure_preserves_other_machine(
             line_mode="Strobe",
             line_source="ExposureStartActive",
             strobe_enabled=True,
+            frame_rate_enabled=True,
         )
         camera_state_notification.assert_any_call("1", "连接失败", "相机未连接")
         runtime.initialize_machines.assert_called_once_with(
@@ -270,6 +272,7 @@ def test_initialize_machines_copies_common_camera_parameters(
         camera_line_mode="Strobe",
         camera_line_source="ExposureStartActive",
         camera_strobe_enabled=True,
+        camera_frame_rate_enabled=True,
     )
     runtime = SystemRuntime(config)
     machine_rows = [
@@ -303,6 +306,7 @@ def test_initialize_machines_copies_common_camera_parameters(
         assert machine_config.camera_line_mode == "Strobe"
         assert machine_config.camera_line_source == "ExposureStartActive"
         assert machine_config.camera_strobe_enabled is True
+        assert machine_config.camera_frame_rate_enabled is True
 
     # 确认两台机器复用 Runtime 持有的同一个 OCR 处理器。
     assert runtime.machines["1"].text_recognizer is runtime.text_recognizer

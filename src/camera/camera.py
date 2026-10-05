@@ -43,6 +43,7 @@ class CaptureTask:
                         "capture_duration_seconds": 1.0,  # 采集耗时秒数
                         "received_frame_count": 0,  # SDK 接收帧数
                         "retained_frame_count": 0,  # 保存帧数
+                        "actual_frame_rate_fps": 0.0,  # 本轮实际接收并保留的平均 FPS
                     },
                 )
         """
@@ -79,13 +80,20 @@ class CaptureTask:
                 logger.exception("相机停止取流失败，相机序列号：%s", self.sdk_camera.serial)
                 raise
 
-        # 成功停流后返回本轮全部帧和统计。
+        # 成功停流后计算本轮耗时和实际接收并保留的平均 FPS。
+        capture_duration_seconds = time.monotonic() - self.capture_start_time
+        actual_frame_rate_fps = 0.0
+        if capture_duration_seconds > 0:
+            actual_frame_rate_fps = len(frames) / capture_duration_seconds
+
+        # 返回本轮全部帧和统计。
         return CaptureResult(
             frames=tuple(frames),
             statistics={
-                "capture_duration_seconds": time.monotonic() - self.capture_start_time,
+                "capture_duration_seconds": capture_duration_seconds,
                 "received_frame_count": self.sdk_camera.received_frame_count - initial_frame_count,
                 "retained_frame_count": len(frames),
+                "actual_frame_rate_fps": actual_frame_rate_fps,
             },
         )
 
@@ -340,13 +348,14 @@ class Camera:
             ))
             return
 
-        # 记录本轮采集完成的帧数和耗时。
+        # 记录本轮采集完成的帧数、耗时和实际平均 FPS。
         logger.info(
-            "相机采集完成 machine_id=%s session_id=%s，采集 %s 张，耗时 %.0f ms",
+            "相机采集完成 machine_id=%s session_id=%s，采集 %s 张，耗时 %.0f ms，实际约 %.1f FPS",
             self.machine_id,
             session_id,
             len(result.frames),
             result.statistics["capture_duration_seconds"] * 1000,
+            result.statistics["actual_frame_rate_fps"],
         )
 
         try:

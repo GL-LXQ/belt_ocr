@@ -43,6 +43,7 @@ def configuration_document() -> dict:
             "camera_pixel_format": "Mono8",
             "camera_exposure_time_us": None,
             "camera_gain": None,
+            "camera_frame_rate_enabled": True,
             "camera_line_selector": None,
             "camera_line_mode": None,
             "camera_line_source": None,

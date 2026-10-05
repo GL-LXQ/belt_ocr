@@ -22,6 +22,7 @@ class MachineConfig:
     camera_line_mode: str | None = None  # 相机线路模式
     camera_line_source: str | None = None  # 相机线路信号源
     camera_strobe_enabled: bool | None = None  # 是否启用相机频闪输出
+    camera_frame_rate_enabled: bool = False  # 是否启用相机帧率控制
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,7 @@ class AppConfig:
     camera_line_mode: str | None = None  # 公共相机线路模式
     camera_line_source: str | None = None  # 公共相机线路信号源
     camera_strobe_enabled: bool | None = None  # 是否启用公共相机频闪输出
+    camera_frame_rate_enabled: bool = False  # 是否启用公共相机帧率控制
     frequency_interval_ms: int = 100  # 频率读取间隔配置
     minimum_frequency_hz: float = 0.01  # 有效频率下限
     maximum_frequency_hz: float = 10000.0  # 有效频率上限
@@ -145,6 +147,10 @@ class AppConfig:
         if self.camera_gain is not None and self.camera_gain < 0:
             raise ValueError("camera_gain 不能小于零。")
 
+        # 帧率控制开关只接受布尔值。
+        if type(self.camera_frame_rate_enabled) is not bool:
+            raise ValueError("camera_frame_rate_enabled 必须是布尔值。")
+
         # 启用频闪时检查线路选择、模式和信号源是否已填写。
         if self.camera_strobe_enabled is True:
             for parameter_name in (
@@ -190,6 +196,7 @@ def read_configuration_settings(configuration_directory: Path) -> dict:
                 "camera_pixel_format": "Mono8",  # 相机像素格式
                 "camera_exposure_time_us": 80.0,  # 相机曝光时间，微秒
                 "camera_gain": 0.0,  # 相机增益
+                "camera_frame_rate_enabled": False,  # 相机帧率控制开关
                 "camera_line_selector": None,  # 相机输出线路待现场填写
                 "camera_line_mode": "Strobe",  # 相机线路模式
                 "camera_line_source": None,  # 相机线路信号源待现场填写
@@ -283,6 +290,7 @@ def load_config(configuration_directory: Path) -> AppConfig:
                 camera_pixel_format="Mono8",  # 相机像素格式
                 camera_exposure_time_us=80.0,  # 相机曝光时间，微秒
                 camera_gain=0.0,  # 相机增益
+                camera_frame_rate_enabled=False,  # 相机帧率控制开关
                 camera_line_selector="现场线路值",  # 相机输出线路
                 camera_line_mode="Strobe",  # 相机线路模式
                 camera_line_source="现场信号源值",  # 相机线路信号源

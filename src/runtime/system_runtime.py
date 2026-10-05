@@ -217,6 +217,7 @@ class SystemRuntime:
                 camera_line_mode=self.config.camera_line_mode,
                 camera_line_source=self.config.camera_line_source,
                 camera_strobe_enabled=self.config.camera_strobe_enabled,
+                camera_frame_rate_enabled=self.config.camera_frame_rate_enabled,
             )
 
             # 建立本机采集器，接入事件入口与系统故障回调。
@@ -364,6 +365,7 @@ class SystemRuntime:
                         line_mode=machine_config.camera_line_mode,
                         line_source=machine_config.camera_line_source,
                         strobe_enabled=machine_config.camera_strobe_enabled,
+                        frame_rate_enabled=machine_config.camera_frame_rate_enabled,
                     )
                 # 记录单台相机设备连接失败。
                 except MvsError as error:

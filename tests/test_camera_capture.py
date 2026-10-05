@@ -1,6 +1,7 @@
 """验证单帧无数据和相机采集异常的交付边界。"""
 
 import asyncio
+import logging
 import threading
 import time
 from dataclasses import replace
@@ -106,6 +107,79 @@ def test_single_empty_frame_does_not_end_capture() -> None:
     assert result.statistics["received_frame_count"] == 1
     assert sdk_camera.read_frame.call_count == 2
     sdk_camera.stop_grabbing.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("retained_frame_count", "capture_duration_seconds", "expected_frame_rate_fps"),
+    [(60, 1.0, 60.0), (60, 2.0, 30.0), (0, 0.0, 0.0)],
+)
+def test_capture_statistics_use_retained_frames_and_actual_duration(
+    monkeypatch: pytest.MonkeyPatch,
+    retained_frame_count: int,
+    capture_duration_seconds: float,
+    expected_frame_rate_fps: float,
+) -> None:
+    """确认实际 FPS 使用保留帧数和实际耗时，零耗时不执行除法。
+
+    Args:
+        monkeypatch: pytest 提供的替换工具。
+        retained_frame_count: 本轮模拟保留的帧数。
+        capture_duration_seconds: 本轮模拟的实际耗时秒数。
+        expected_frame_rate_fps: 预期的实际平均 FPS。
+
+    Returns:
+        返回示例：
+            None  # 帧数、实际耗时和平均 FPS 已核对
+    """
+    # 准备与保留帧数不同的 SDK 接收计数。
+    sdk_camera = SimpleNamespace(
+        received_frame_count=100,
+        start_grabbing=Mock(),
+        stop_grabbing=Mock(),
+    )
+    frames = [object() for frame_number in range(retained_frame_count)]
+    remaining_frames = iter(frames)
+
+    def read_frame(stop_requested: threading.Event, timeout_ms: int) -> object:
+        """返回一帧并在最后一帧发出停止通知。
+
+        Args:
+            stop_requested: 本轮采集停止通知。
+            timeout_ms: 单次读取期限。
+
+        Returns:
+            返回示例：
+                object()  # 本次保留的原始帧
+        """
+        # 累加模拟接收计数，并在最后一帧停止采集。
+        sdk_camera.received_frame_count += 2
+        if sdk_camera.received_frame_count == 100 + retained_frame_count * 2:
+            stop_requested.set()
+        return next(remaining_frames)
+
+    # 固定采集窗口内的时间，并单独提供停流后的实际耗时。
+    sdk_camera.read_frame = Mock(side_effect=read_frame)
+    capture_task = CaptureTask(sdk_camera, 10.0, 1.0, 50)
+    capture_times = [10.0] * (retained_frame_count + 1)
+    if retained_frame_count == 0:
+        capture_task.stop_requested.set()
+        capture_times = []
+    capture_times.append(10.0 + capture_duration_seconds)
+    monkeypatch.setattr(
+        "camera.camera.time",
+        SimpleNamespace(monotonic=Mock(side_effect=capture_times)),
+    )
+
+    # 核对实际耗时与两种帧数统计，平均 FPS 只使用保留帧数。
+    result = capture_task.run_capture()
+    assert result.frames == tuple(frames)
+    assert result.statistics["received_frame_count"] == retained_frame_count * 2
+    assert result.statistics["retained_frame_count"] == retained_frame_count
+    assert result.statistics["capture_duration_seconds"] == capture_duration_seconds
+    assert result.statistics["actual_frame_rate_fps"] == pytest.approx(
+        expected_frame_rate_fps
+    )
+    sdk_camera.stop_grabbing.assert_called_once_with()
 
 
 @pytest.mark.asyncio
@@ -222,6 +296,53 @@ def create_test_delivery_camera(publish_event) -> Camera:
     camera = Camera("1", "1号皮带机", 1000, 50, publish_event, Mock())
     camera.sdk_camera = sdk_camera
     return camera
+
+
+@pytest.mark.asyncio
+async def test_capture_completion_logs_actual_frame_rate_once(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """确认成功采集只记录一条包含帧数和实际 FPS 的完成日志。
+
+    Args:
+        monkeypatch: pytest 提供的替换工具。
+        caplog: pytest 提供的日志收集工具。
+
+    Returns:
+        返回示例：
+            None  # 完成日志语义和结果统计已核对
+    """
+    # 模拟单帧采集耗时四分之一秒。
+    camera = create_test_delivery_camera(AsyncMock())
+    monkeypatch.setattr(
+        "camera.camera.time",
+        SimpleNamespace(monotonic=Mock(side_effect=[10.0, 10.0, 10.25])),
+    )
+    with caplog.at_level(logging.INFO, logger="camera.camera"):
+        capture_task, delivery_task = camera.start_capture("session-1", 10.0)
+        await delivery_task
+
+    # 核对完成日志只出现一次，并保留检索字段和简洁统计。
+    completion_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.INFO and "相机采集完成" in record.getMessage()
+    ]
+    assert len(completion_messages) == 1
+    completion_message = completion_messages[0]
+    for expected_text in (
+        "machine_id=1", "session_id=session-1", "采集 1 张", "耗时 250 ms", "实际约 4.0 FPS",
+    ):
+        assert expected_text in completion_message
+    assert "capture_summary" not in completion_message
+
+    # 核对日志统计随成功结果交付，采集资源已释放。
+    event = camera.publish_event.await_args.args[0]
+    assert event.event_type == EventType.CAPTURE_COMPLETED
+    assert event.payload.statistics["actual_frame_rate_fps"] == pytest.approx(4.0)
+    assert capture_task.capture_finished.is_set()
+    camera.on_system_failure.assert_not_called()
 
 
 @pytest.mark.asyncio

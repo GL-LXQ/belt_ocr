@@ -1215,6 +1215,55 @@ async def test_empty_capture_fails_and_waits_for_close(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("interrupted", (False, True))
+async def test_close_without_frequency_logs_review_only_when_not_interrupted(tmp_path, caplog, interrupted):
+    """验证无频率关闭时，正常测量提示复核，中断测量只记录失败。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        caplog: pytest 日志捕获工具。
+        interrupted: 是否以测量周期超时中断关闭。
+
+    Returns:
+        None  # 正常关闭有复核 WARNING，中断关闭无该 WARNING 且保留失败 ERROR
+    """
+    # 准备已完成 OCR、尚未关闭且没有频率读数的测量。
+    evidence_frame = create_frame("session-1", "frame-1", b"image-one")
+    machine, database, session, _, _ = create_machine(tmp_path, (evidence_frame,))
+    session.capture_stop_time = None
+    machine.active_session_id = session.session_id
+    cycle = machine.cycles[session.session_id]
+    caplog.set_level(logging.WARNING)
+
+    try:
+        # 执行真实关闭流程并等待本轮保存完成。
+        await machine.handle_machine_close(interrupted=interrupted, failure_reason="测量周期超时")
+        if interrupted:
+            await wait_for_failure_audit(machine)
+        else:
+            await cycle.result_storage_task
+
+        # 仅正常关闭输出缺少有效频率的复核告警。
+        review_logs = [
+            record for record in caplog.records
+            if "当前测量缺少有效频率，需要复核" in record.getMessage()
+        ]
+        if interrupted:
+            assert review_logs == []
+            assert any(
+                record.levelno == logging.ERROR
+                and record.getMessage() == "测量失败 machine_id=1 session_id=session-1，原因：测量周期超时"
+                for record in caplog.records
+            )
+        else:
+            assert len(review_logs) == 1
+            assert review_logs[0].levelno == logging.WARNING
+            assert review_logs[0].getMessage() == "当前测量缺少有效频率，需要复核 machine_id=1 session_id=session-1"
+    finally:
+        database.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", (False, True))
 async def test_cycle_close_notifies_once_for_current_session(
     tmp_path: Path, interrupted: bool
 ) -> None:
