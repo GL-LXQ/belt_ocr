@@ -3192,6 +3192,88 @@ def create_storage_runtime(temporary_directory: Path, shutdown_timeout_ms: int =
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pending_work", ["running_cycle", "failed_cycle", "committed_cycle", "audit", "delivery"])
+async def test_idle_wait_retains_background_work_until_reclaimed(tmp_path: Path, pending_work: str) -> None:
+    """验证后台周期及已完成但未清空的任务引用仍阻止空闲等待结束。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+        pending_work: 本机持有的后台周期、拒收审计或相机交付。
+
+    Returns:
+        返回示例：
+            None  # 工作引用未清空时持续等待，全部回收后结束
+    """
+    # 建立没有现场周期的机器，准备已经完成的后台任务。
+    runtime, machine, session = create_storage_runtime(tmp_path)
+    machine.active_session_id = None
+    delivery_finished = asyncio.Event()
+    delivery_finished.set()
+    completed_task = asyncio.create_task(delivery_finished.wait())
+    await completed_task
+
+    # 每次只保留一种后台工作，终态周期仍留在机器持有的集合中。
+    if pending_work == "failed_cycle":
+        session.state = SessionState.FAILED
+    elif pending_work == "committed_cycle":
+        session.state = SessionState.COMMITTED
+    elif pending_work in {"audit", "delivery"}:
+        machine.cycles.clear()
+        if pending_work == "audit":
+            machine.rejected_start_audit_task = completed_task
+        else:
+            machine.camera.unfinished_delivery_tasks.add(completed_task)
+
+    # 用事件确认系统已进入状态等待，保留真实的状态通知机制。
+    waiting_started = asyncio.Event()
+    original_wait = runtime.state_changed.wait
+
+    async def wait_for_state_change() -> bool:
+        """通知测试已进入等待，然后等待真实状态变化。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            返回示例：
+                True  # 状态变化事件已触发
+        """
+        waiting_started.set()
+        return await original_wait()
+
+    runtime.state_changed.wait = wait_for_state_change
+    waiting_task = asyncio.create_task(runtime.wait_until_idle(2))
+    try:
+        # 确认只读查询不会回收终态周期或已完成任务引用。
+        original_cycles = dict(machine.cycles)
+        await asyncio.wait_for(waiting_started.wait(), 1)
+        assert machine.active_session is None
+        assert machine.has_pending_work()
+        assert not waiting_task.done()
+        assert machine.cycles == original_cycles
+        if pending_work == "audit":
+            assert machine.rejected_start_audit_task is completed_task
+        elif pending_work == "delivery":
+            assert machine.camera.unfinished_delivery_tasks == {completed_task}
+
+        # 清空所有工作引用并通知系统重新判断空闲。
+        machine.cycles.clear()
+        machine.rejected_start_audit_task = None
+        machine.camera.unfinished_delivery_tasks.clear()
+        runtime.state_changed.set()
+        await asyncio.wait_for(waiting_task, 1)
+        assert not machine.has_pending_work()
+    finally:
+        # 结束测试等待并回收运行时资源。
+        waiting_task.cancel()
+        await asyncio.gather(waiting_task, return_exceptions=True)
+        machine.cycles.clear()
+        machine.rejected_start_audit_task = None
+        machine.camera.unfinished_delivery_tasks.clear()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_slow_storage_does_not_block_other_machine_io(tmp_path: Path) -> None:
     """确认一台机器保存变慢时仍读取并处理另一台机器的启停脉冲。
 

@@ -3,6 +3,7 @@
 import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -10,6 +11,8 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from config_util import AppConfig
+from enums import OCRState, ProgressStage, ProgressStatus, SessionState
+from runtime.machine_runtime import CycleContext
 from runtime.system_runtime import SystemRuntime
 from ocr.process import OcrProcessError
 
@@ -209,6 +212,157 @@ async def test_io_read_error_precedes_close_error(tmp_path: Path) -> None:
     assert runtime.database.anchor_connection is None
     assert runtime.database.lock_file is None
     assert runtime.database.lock_acquired is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timed_out", [False, True])
+@pytest.mark.parametrize("background_source", [False, True])
+async def test_ocr_failure_synchronously_binds_original_session(tmp_path, timed_out, background_source):
+    """验证系统同步绑定源周期后才进入原有异步结算。
+
+    Args:
+        tmp_path: pytest 提供的临时数据库目录。
+        timed_out: OCR 故障是否属于硬超时。
+        background_source: 源周期是否已经转入后台且系统已有其他首因。
+
+    Returns:
+        返回示例：
+            None  # 原异常和原周期同步绑定，审计沿原入口保存
+    """
+    from test_machine_direct_storage import create_storage_runtime
+
+    # 保留已完成 OCR 的源周期和原始结果，记录单机进度通知。
+    runtime, machine, session = create_storage_runtime(tmp_path)
+    cycle = machine.cycles[session.session_id]
+    original_result = session.ocr_result
+    machine.notify_measurement_progress = Mock()
+    original_system_error = RuntimeError("此前系统故障")
+    error = OcrProcessError(
+        "OCR 源周期故障",
+        machine_id="1",
+        session_id=session.session_id,
+        phase="idle" if background_source else "execution",
+        timed_out=timed_out,
+        traceback_text=None if timed_out else "Traceback: OCR 原始故障",
+    )
+    try:
+        # 后台源周期与新的现场周期并存，系统首因可以先于 OCR 首因。
+        if background_source:
+            session.capture_stop_time = 1.0
+            current_session = replace(session, session_id="current-session", capture_stop_time=None, errors=[])
+            machine.cycles[current_session.session_id] = CycleContext(current_session)
+            machine.active_session_id = current_session.session_id
+            runtime.handle_system_failure(original_system_error)
+
+        # 调用后立即检查绑定，在断言前不让出事件循环。
+        assert not machine.initialized
+        runtime.handle_system_failure(error)
+        assert runtime.ocr_failure_session is session
+        assert runtime.ocr_failure is error
+        assert cycle.ocr_failure is error
+        assert session.ocr_state == (OCRState.TIMED_OUT if timed_out else OCRState.FAILED)
+        assert runtime.failure is (original_system_error if background_source else error)
+
+        # 同步绑定不提前执行失败结算、结果清理或单机审计。
+        assert session.state == SessionState.RUNNING
+        assert session.errors == []
+        assert session.finish_time is None
+        assert session.ocr_result is original_result
+        assert cycle.failure_audit_task is None
+        assert not runtime.ocr_failure_settled
+        machine.notify_measurement_progress.assert_called_once_with(
+            "1",
+            session.session_id,
+            ProgressStage.CHARACTER_RECOGNITION,
+            ProgressStatus.FAILED,
+        )
+
+        # 旧后台故障只绑定所属周期，当前现场周期在同步阶段保持原状态。
+        if background_source:
+            assert machine.active_session is current_session
+            assert current_session.state == SessionState.RUNNING
+            assert current_session.ocr_state == OCRState.COMPLETED
+            assert machine.cycles[current_session.session_id].ocr_failure is None
+
+        # 原有异步结算保留源周期首因和真实堆栈。
+        await runtime.stop()
+        events = runtime.database.abnormal_event_repo.list_events()
+        source_events = [event for event in events if event["session_id"] == session.session_id]
+        assert len(source_events) == 1
+        event = runtime.database.abnormal_event_repo.get_event(source_events[0]["abnormal_event_id"])
+        assert event["reason"] == str(error)
+        assert event["traceback_text"] == error.traceback_text
+        assert session.state == SessionState.FAILED
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reclaimed", [False, True])
+async def test_bound_ocr_failure_keeps_session_entry_after_early_settlement(tmp_path, reclaimed):
+    """验证绑定后已失败或已回收的周期仍走原结算入口且不重复审计。
+
+    Args:
+        tmp_path: pytest 提供的临时数据库目录。
+        reclaimed: 系统结算前是否已回收源周期。
+
+    Returns:
+        返回示例：
+            None  # 系统使用原 Session，数据库仅有一条源周期异常
+    """
+    from test_machine_direct_storage import create_storage_runtime, read_abnormal_events, wait_for_failure_audit
+
+    # 暂缓系统退出和结算，保留真实单机失败处理及审计。
+    runtime, machine, session = create_storage_runtime(tmp_path)
+    original_shutdown = runtime._shutdown_system_and_release_resources
+    runtime._shutdown_system_and_release_resources = AsyncMock()
+    original_settle = runtime.settle_ocr_failure
+    settlement_allowed = asyncio.Event()
+    error = OcrProcessError("OCR 首因", machine_id="1", session_id=session.session_id)
+
+    async def settle_after_release() -> None:
+        """等待放行后调用真实系统结算。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            返回示例：
+                None  # 系统已完成原有一次性结算
+        """
+        await settlement_allowed.wait()
+        await original_settle()
+
+    runtime.settle_ocr_failure = settle_after_release
+    try:
+        # 同步绑定后，先由单机处理同一周期的失败。
+        runtime.handle_system_failure(error)
+        assert runtime.ocr_failure_session is session
+        if reclaimed:
+            machine.active_session_id = None
+            session.capture_stop_time = 1.0
+        await machine.handle_session_failure(session, "后续周期错误")
+        await wait_for_failure_audit(machine)
+        assert session.state == SessionState.FAILED
+        assert (session.session_id not in machine.cycles) is reclaimed
+
+        # 放行系统结算，核对传入的仍是绑定时的业务对象。
+        machine.handle_session_failure = AsyncMock(wraps=machine.handle_session_failure)
+        settlement_allowed.set()
+        await runtime.ocr_failure_task
+        machine.handle_session_failure.assert_awaited_once_with(session, str(error))
+        await runtime.settle_ocr_failure()
+        machine.handle_session_failure.assert_awaited_once()
+        assert runtime.ocr_failure_settled
+        assert [event[2] for event in read_abnormal_events(runtime.database)] == [str(error)]
+    finally:
+        # 放行结算并恢复真实退出流程，回收测试资源。
+        settlement_allowed.set()
+        await runtime.ocr_failure_task
+        await runtime.shutdown_task
+        runtime.shutdown_task = None
+        runtime._shutdown_system_and_release_resources = original_shutdown
+        await runtime.stop()
 
 
 @pytest.mark.asyncio

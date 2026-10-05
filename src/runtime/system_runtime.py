@@ -17,7 +17,7 @@ from config_util import AppConfig, MachineConfig, validate_io_configuration
 from repo.machine_repo import MachineRepo
 from frequency_adapter import FrequencyAdapter
 from runtime.machine_runtime import MachineRuntime
-from enums import EventType, ProgressStage, ProgressStatus, OCRState, SessionState
+from enums import EventType, ProgressStage, ProgressStatus
 from models import MeasurementSession, RuntimeEvent
 from async_utils import run_blocking_operation
 from text_recognizer import TextRecognizer
@@ -88,7 +88,7 @@ class SystemRuntime:
         self.runtime_loop = None
         self.ocr_failure = None
         self.ocr_failure_settled = False
-        self.ocr_failure_cycle = None
+        self.ocr_failure_session: MeasurementSession | None = None
         self.ocr_failure_task = None
         self.cleanup_diagnostics: list[str] = []
 
@@ -146,21 +146,22 @@ class SystemRuntime:
             无外部参数。
 
         Returns:
-            None  # 源周期已结算或异常事件已保存
+            返回示例：
+                None  # 源周期已结算或异常事件已保存
         """
         error = self.ocr_failure
         if error is None or self.ocr_failure_settled:
             return
         self.ocr_failure_settled = True
         machine = self.machines.get(error.machine_id)
-        cycle = self.ocr_failure_cycle
+        session = self.ocr_failure_session
 
-        # 已绑定源周期的故障只使用一次周期审计，包括已经结算的周期。
-        if cycle is not None:
-            await machine.handle_session_failure(cycle.session, str(error))
+        # 已绑定源周期时，沿原周期的失败入口结算。
+        if session is not None:
+            await machine.handle_session_failure(session, str(error))
             return
 
-        # 已失效周期、初始化和空闲故障追加关联异常，不重开周期。
+        # 未绑定源周期时，保存关联的系统异常。
         await run_blocking_operation(
             self.database.save_abnormal_event,
             str(error),
@@ -584,10 +585,7 @@ class SystemRuntime:
 
             # 首次有效状态只更新机器复位标志。
             if previous_state is None:
-                machine.waiting_cycle_reset = current_state
-                # OPEN 基线保留尚在停流的现场周期归属。
-                if not current_state or machine.active_session is None:
-                    machine.pending_reset_session_id = None
+                machine.apply_io_baseline(current_state)
 
                 # 记录本机 DI 初始状态。
                 logger.debug(
@@ -802,18 +800,9 @@ class SystemRuntime:
         if isinstance(error, OcrProcessError) and self.ocr_failure is None:
             self.ocr_failure = error
             machine = self.machines.get(error.machine_id)
-            cycle = machine.cycles.get(error.session_id) if machine is not None else None
 
-            # 在任何异步清理之前绑定源周期故障与 OCR 终态。
-            if cycle is not None and cycle.session.state == SessionState.RUNNING:
-                self.ocr_failure_cycle = cycle
-                cycle.ocr_failure = error
-                cycle.session.ocr_state = OCRState.TIMED_OUT if error.timed_out else OCRState.FAILED
-                if machine.notify_measurement_progress is not None:
-                    machine.notify_measurement_progress(
-                        error.machine_id, error.session_id,
-                        ProgressStage.CHARACTER_RECOGNITION, ProgressStatus.FAILED,
-                    )
+            # 同步绑定源周期，保留后续结算使用的原业务对象。
+            self.ocr_failure_session = machine.bind_ocr_failure(error) if machine is not None else None
 
             # 审计由运行时持有，设备停止不等待数据库写入。
             self.ocr_failure_task = asyncio.create_task(self.settle_ocr_failure())
@@ -894,11 +883,7 @@ class SystemRuntime:
                 raise self.failure
 
             # 全部周期、交付和拒收审计已回收时结束等待。
-            if not any(
-                machine.cycles or machine.rejected_start_audit_task is not None
-                or machine.camera.unfinished_delivery_tasks
-                for machine in self.machines.values()
-            ):
+            if not any(machine.has_pending_work() for machine in self.machines.values()):
                 return
 
             # 整个应用退出时结束正常 OCR 排空等待。

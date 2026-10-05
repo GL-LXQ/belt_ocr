@@ -279,6 +279,23 @@ class MachineRuntime:
             self.discard_event_payload(pending_event)
             pending_event = None
 
+    def apply_io_baseline(self, is_open: bool) -> None:
+        """根据首份有效 DI 状态更新本机复位标志。
+
+        Args:
+            is_open: True 表示 OPEN 电平，False 表示 CLOSED 电平。
+
+        Returns:
+            返回示例：
+                None  # 复位标志已更新，没有触发启动或关闭事件
+        """
+        # 按首份有效电平更新等待复位状态。
+        self.waiting_cycle_reset = is_open
+
+        # CLOSED 基线或没有活动周期时清除旧复位归属。
+        if not is_open or self.active_session is None:
+            self.pending_reset_session_id = None
+
     async def handle_machine_start(self) -> None:
         """检查接收条件，创建本轮测量档案并启动采集窗口和超时任务。
 
@@ -898,6 +915,37 @@ class MachineRuntime:
         # 当前测量仍在运行时，按测量失败流程清理。
         await self.handle_session_failure(session, failure_reason, traceback_text=traceback_text)
 
+    def bind_ocr_failure(self, error: OcrProcessError) -> MeasurementSession | None:
+        """将 OCR 进程故障绑定到本机仍在运行的源周期。
+
+        Args:
+            error: 已由系统按机器编号分发的 OCR 原始故障。
+
+        Returns:
+            返回示例：
+                session  # 已绑定故障的原测量周期，供系统沿现有入口结算
+                None  # 源周期不存在或不处于 RUNNING 状态
+        """
+        # 按故障携带的周期编号查找源周期。
+        cycle = self.cycles.get(error.session_id)
+        if cycle is None or cycle.session.state != SessionState.RUNNING:
+            return None
+
+        # 保存原始 OCR 故障并更新源周期的 OCR 状态。
+        cycle.ocr_failure = error
+        session = cycle.session
+        session.ocr_state = OCRState.TIMED_OUT if error.timed_out else OCRState.FAILED
+
+        # 发送源周期的 OCR 失败进度。
+        if self.notify_measurement_progress is not None:
+            self.notify_measurement_progress(
+                error.machine_id,
+                error.session_id,
+                ProgressStage.CHARACTER_RECOGNITION,
+                ProgressStatus.FAILED,
+            )
+        return session
+
     async def handle_session_failure(
         self,
         session: MeasurementSession,
@@ -1189,6 +1237,19 @@ class MachineRuntime:
         if error is not None:
             self.on_system_failure(error)
         self.state_changed.set()
+
+    def has_pending_work(self) -> bool:
+        """判断本机是否仍有周期、拒收审计或相机交付尚未回收。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            返回示例：
+                True  # 至少一项工作仍由本机持有
+                False  # 周期、拒收审计和相机交付均已回收
+        """
+        return bool(self.cycles or self.rejected_start_audit_task is not None or self.camera.unfinished_delivery_tasks)
 
     async def release_resources(self, shutdown_reason: str) -> None:
         """停流并等待全部周期的线程、保存、审计与交付收尾。

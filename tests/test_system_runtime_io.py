@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -11,6 +11,7 @@ import pytest
 from config_util import AppConfig
 from enums import EventType
 from models import RuntimeEvent
+from runtime.machine_runtime import MachineRuntime
 from runtime.system_runtime import SystemRuntime
 
 
@@ -143,6 +144,7 @@ async def test_io_recovery_only_uses_first_read_as_baseline(
         active_session=None,
     )
     runtime.machines = {"1": machine}
+    machine.apply_io_baseline = MethodType(MachineRuntime.apply_io_baseline, machine)
     runtime.accepting_signals = True
     readings = iter((False, True, None, None, recovered_state, *later_states))
     delivered_events = []
@@ -235,6 +237,55 @@ async def test_io_recovery_only_uses_first_read_as_baseline(
     # 一段连续失败只产生一次告警，恢复时只提示一次。
     assert caplog.text.count("IO通信中断，等待自动重连") == 1
     assert caplog.text.count("IO通信已恢复") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_state", [False, True])
+@pytest.mark.parametrize("active_cycle", [False, True])
+async def test_io_baseline_preserves_only_open_active_reset_owner(tmp_path, first_state, active_cycle):
+    """验证首次及恢复首读按现场周期保留或清除原复位归属。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+        first_state: 首份有效 DI 的电平。
+        active_cycle: 是否仍有活动周期。
+
+    Returns:
+        返回示例：
+            None  # 首读未启停周期，复位归属符合原条件
+    """
+    from test_machine_direct_storage import create_storage_runtime
+
+    # 使用真实机器处理基线，保留后台周期和独立的旧复位归属。
+    runtime, machine, session = create_storage_runtime(tmp_path)
+    if not active_cycle:
+        machine.active_session_id = None
+    original_cycles = dict(machine.cycles)
+    runtime.send_signal = AsyncMock()
+    try:
+        # 首读与恢复首读均从没有旧 DI 基线的状态进入。
+        for baseline_number in range(2):
+            runtime.io_previous_states.clear()
+            machine.waiting_cycle_reset = not first_state
+            machine.pending_reset_session_id = f"previous-session-{baseline_number}"
+            original_owner = machine.pending_reset_session_id
+
+            # 核对 OPEN 保留旧归属，CLOSED 或无现场周期清空归属。
+            await runtime.handle_io_states([first_state])
+            assert machine.waiting_cycle_reset is first_state
+            expected_owner = original_owner if first_state and active_cycle else None
+            assert machine.pending_reset_session_id == expected_owner
+            assert machine.active_session is (session if active_cycle else None)
+            assert machine.cycles == original_cycles
+
+            # 基线只更新复位状态，不交付启停信号或操作采集。
+            runtime.send_signal.assert_not_awaited()
+            machine.camera.start_capture.assert_not_called()
+            machine.camera.inform_capture_workflow_stop.assert_not_awaited()
+            assert session.capture_stop_time is None
+            assert runtime.io_previous_states == {0: first_state}
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio
