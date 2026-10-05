@@ -143,7 +143,6 @@ onBeforeUnmount(() => {
         ><span class="brand-mark"><span></span><span></span></span
         ><span>Belt<span class="brand-light">Vision</span><small>皮带视觉检测系统</small></span></a
       >
-      <div class="nav-section-label">工作空间</div>
       <nav aria-label="主导航">
         <RouterLink
           v-for="item in navigation"
@@ -157,12 +156,6 @@ onBeforeUnmount(() => {
         ></RouterLink>
       </nav>
       <div class="sidebar-bottom">
-        <div class="system-signature">
-          <span class="status-dot" :class="{ online: connection === 'connected' }"></span
-          ><span
-            >本地检测工作站<small>{{ native ? '桌面运行环境' : '浏览器调试环境' }}</small></span
-          >
-        </div>
         <div class="version-line"><span>BELT VISION</span><span>v0.2</span></div>
       </div>
     </aside>

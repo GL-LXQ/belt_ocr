@@ -427,12 +427,6 @@ code,
   left: 4px;
   border-color: #8da8ce;
 }
-.nav-section-label {
-  font-size: 10px;
-  color: #68727d;
-  letter-spacing: 0.08em;
-  padding: 0 15px 12px;
-}
 .nav-link {
   display: flex;
   align-items: center;
@@ -467,20 +461,6 @@ code,
 .sidebar-bottom {
   margin-top: auto;
   padding: 18px 10px 0;
-}
-.system-signature {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding-bottom: 24px;
-  font-size: 11px;
-  color: #627285;
-}
-.system-signature small {
-  display: block;
-  font-size: 9px;
-  color: #68727e;
-  margin-top: 5px;
 }
 .version-line {
   display: flex;
