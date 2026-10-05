@@ -8,7 +8,6 @@ fn main() {
             "request_shutdown",
             "open_evidence_folder",
             "open_abnormal_event_log",
-            "log_runtime_diagnostic",
         ]),
     ))
     .expect("Tauri build configuration failed");

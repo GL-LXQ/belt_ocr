@@ -30,7 +30,6 @@ const native = vi.hoisted(() => ({
 }))
 vi.mock('@tauri-apps/api/core', () => ({ isTauri: native.isTauri, invoke: native.invoke }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: native.listen }))
-vi.mock('./lib/runtimeDiagnostics', () => ({ writeRuntimeDiagnostic: vi.fn() }))
 vi.mock('./composables/useRuntime', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./composables/useRuntime')>()
   return {
