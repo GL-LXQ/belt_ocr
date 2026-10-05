@@ -35,7 +35,7 @@ BeltVision 是运行在工控机上的多皮带机视觉监测系统：识别皮
 
 ## 安装、配置与启动
 
-当前入口为 **Tauri 2 + Vue 3 / TypeScript 桌面**，本机单独运行 **Python 3.12 + FastAPI / Uvicorn** 后端，状态通过 SSE 更新。`src/api/app.py` 在应用生命周期中创建共享业务服务，接口直接调用 Service，数据库操作由 Repository 承担；RuntimeHost 负责监测生命周期和写入准入，配置读写使用共享配置服务与锁。根目录 `ui/` 和 `tests/legacy_ui/` 原样保留作旧界面档案；旧 Qt 入口已不受支持，不能再用 `python -m ui` 运行当前业务层。
+当前入口为 **Tauri 2 + Vue 3 / TypeScript 桌面**，本机单独运行 **Python 3.12 + FastAPI / Uvicorn** 后端，状态通过 SSE 更新。桌面界面位于 `desktop/`，后端位于 `src/`。`src/api/app.py` 在应用生命周期中创建共享业务服务，接口直接调用 Service，数据库操作由 Repository 承担；RuntimeHost 负责监测生命周期和写入准入，配置读写使用共享配置服务与锁。
 
 准备 [Python 3.12 与 uv](https://docs.astral.sh/uv/)、Node.js 22.12+（或受 Vite 支持的更新版本）、[Rust 与 Tauri 2 平台依赖](https://v2.tauri.app/start/prerequisites/)。Windows 构建需要 Visual Studio C++ Build Tools 和 WebView2；Linux 开发需要 GTK 3、WebKitGTK 4.1 等开发库。仓库根目录安装锁定 Python 依赖，再安装前端依赖：
 

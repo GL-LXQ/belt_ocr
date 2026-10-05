@@ -541,9 +541,6 @@ watch(
             <dd>{{ formatDate(detail.data.value.event.handled_at) }}</dd>
           </div>
         </dl>
-        <p class="abnormal-handling-note">
-          处理标记仅记录人工跟进，不会清除实时故障或告警、恢复监测，也不替代测量结果复核。
-        </p>
         <dl class="abnormal-detail-identifiers" aria-label="事件定位信息">
           <div>
             <dt>事件 ID</dt>
@@ -844,12 +841,6 @@ watch(
 }
 .abnormal-detail-actions {
   margin-top: 20px;
-}
-.abnormal-handling-note {
-  margin: 0 0 18px;
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.6;
 }
 @media (max-width: 480px) {
   .abnormal-detail-summary {

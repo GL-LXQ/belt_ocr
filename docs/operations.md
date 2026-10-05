@@ -137,7 +137,7 @@ cd ..
 git diff --check
 ```
 
-Rust `--no-default-features` 只验证不依赖 WebView 的进程监督逻辑；完整 `cargo check`/`cargo build` 仍需平台 GTK/WebKit 或 Windows C++ 工具。单元测试不等于界面像素验收，也不代替相机、Modbus DI、模型、GPU 与真实设备联调。旧 Qt 测试仅归档，不在当前默认 pytest 回归范围；需要使用无 Qt 的服务层与 API 测试验证保留的业务语义。项目不再依赖 PySide/PyQt 或 Fluent Widgets；PaddleX 官方要求的 OpenCV 发行包在部分平台可能携带原生 GUI 库，它不是旧 Python Qt 界面依赖。不要并装多个共享 `cv2` 命名空间的 OpenCV 发行包。
+Rust `--no-default-features` 只验证不依赖 WebView 的进程监督逻辑；完整 `cargo check`/`cargo build` 仍需平台 GTK/WebKit 或 Windows C++ 工具。单元测试不等于界面像素验收，也不代替相机、Modbus DI、模型、GPU 与真实设备联调。后端业务通过 `tests/` 中的服务层与 API 测试验证，桌面交互通过 `desktop/` 中的前端测试验证。项目不再依赖 PySide/PyQt 或 Fluent Widgets；PaddleX 官方要求的 OpenCV 发行包在部分平台可能携带原生 GUI 库，它不是旧 Python Qt 界面依赖。不要并装多个共享 `cv2` 命名空间的 OpenCV 发行包。
 
 ## 模拟一轮测量
 

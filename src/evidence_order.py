@@ -22,6 +22,7 @@ def build_evidence_image_sort_key(path: Path) -> tuple[str, int, str, str]:
                 "0123456789ab4def8123456789abcdef-2.jpg",  # 原始文件名，用于稳定处理同名键
             )
     """
+    # 提取文件名并匹配标准证据帧格式。
     filename = path.name
     folded_filename = filename.casefold()
     frame_match = EVIDENCE_FRAME_NAME.fullmatch(filename)

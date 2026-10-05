@@ -1,4 +1,4 @@
-// 原样保留 ui/belt_animation.py 的机械几何、材质和绘制顺序。
+// 绘制皮带机械几何和材质，并保持各部件的绘制顺序。
 export const SCENE_VIEW_X = 90
 export const SCENE_VIEW_Y = 46
 export const SCENE_VIEW_WIDTH = 844

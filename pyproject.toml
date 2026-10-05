@@ -33,4 +33,4 @@ explicit = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
-norecursedirs = ["legacy_ui", ".venv", "node_modules"]
+norecursedirs = [".venv", "node_modules"]

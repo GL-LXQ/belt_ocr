@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from ui.evidence_order import build_evidence_image_sort_key
+from src.evidence_order import build_evidence_image_sort_key
 
 
 FIRST_CAPTURE_ID = "11111111111141118111111111111111"

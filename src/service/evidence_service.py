@@ -7,8 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from src.evidence_order import build_evidence_image_sort_key
 from src.service.measurement_record_service import MeasurementRecordService
-from ui.evidence_order import build_evidence_image_sort_key
 
 
 @dataclass(frozen=True)

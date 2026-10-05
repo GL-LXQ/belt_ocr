@@ -89,7 +89,7 @@ def build_backend() -> int:
         "--hidden-import", "ocr.worker", "--hidden-import", "ocr.engine", "--collect-all", "uvicorn",
         "--collect-all", "cv2", "--collect-all", "numpy", "--collect-all", "pymodbus",
         "--collect-submodules", "serial", "--exclude-module", "PySide6", "--exclude-module", "PyQt5",
-        "--exclude-module", "PyQt6", "--exclude-module", "qfluentwidgets", "--hidden-import", "ui.evidence_order",
+        "--exclude-module", "PyQt6", "--exclude-module", "qfluentwidgets",
     ]
     if arguments.development_without_ocr:
         command.extend(["--exclude-module", "paddle", "--exclude-module", "paddleocr", "--exclude-module", "paddlex"])

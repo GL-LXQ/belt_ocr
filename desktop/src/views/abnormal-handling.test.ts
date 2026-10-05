@@ -380,8 +380,6 @@ describe('异常事件人工处理', () => {
         .filter(({ options }) => options.method && options.method !== 'GET')
         .map(({ url }) => url.pathname),
     ).toEqual(['/api/v1/abnormal-events/31/handling'])
-    expect(dialog.get('.abnormal-handling-note').text()).toContain('实时')
-    expect(dialog.get('.abnormal-handling-note').text()).toContain('复核')
   })
 
   it('写入确认后立即显示成功，列表刷新未完成时保持真实更新提示', async () => {
