@@ -18,7 +18,8 @@ from async_utils import run_blocking_operation
 from camera.camera import Camera, CaptureTask
 from config_util import AppConfig, MachineConfig, load_config
 from camera.hikrobot_sdk import MvsError
-from database import CommitIntegrityConflictError, Database, MeasurementRecord
+from database import Database
+from repo.measurement_record_repo import CommitIntegrityConflictError, MeasurementRecord
 from enums import (
     EventType,
     FrequencyState,

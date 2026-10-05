@@ -8,13 +8,12 @@ import sqlite3
 import threading
 import time
 from contextlib import closing
-from dataclasses import dataclass
 from pathlib import Path
 
 from logging_config import summarize_log_reason
 from config_util import AppConfig
 from repo.machine_repo import MachineRepo
-from repo.measurement_record_repo import MeasurementRecordRepo
+from repo.measurement_record_repo import MeasurementRecord, MeasurementRecordRepo
 from repo.abnormal_event_repo import AbnormalEventRepo
 
 
@@ -56,26 +55,6 @@ def serialize_value(value):
 
     # 其余标量原样返回。
     return value
-
-
-@dataclass(frozen=True)
-class MeasurementRecord:
-    """保存一轮测量需要写入数据库的业务字段。"""
-
-    machine_id: str  # 机器编号
-    session_id: str  # 测量周期编号
-    start_time: str  # 本轮开始时间
-    finish_time: str  # 本轮结算时间
-    recognized_lines: tuple[str, ...]  # 大写且去除所有空白的正式识别文字
-    final_frequency_hz: float | None  # 最终频率
-    measurement_frequencies: tuple[dict, ...]  # 频率明细
-    evidence_directory: Path  # 本轮证据图片目录
-    needs_review: bool  # 是否需要人工复核
-    review_reason: str | None  # 人工复核原因
-
-
-class CommitIntegrityConflictError(ValueError):
-    """标记同一 Session 已有记录与本次提交内容冲突。"""
 
 
 class Database:
@@ -208,60 +187,28 @@ class Database:
                 None  # 记录已写入或已存在相同内容，冲突时抛出异常
         """
         # 将业务字段整理为测量表对应的列值。
-        record_values = (
-            record.machine_id,
-            record.start_time,
-            record.finish_time,
-            json.dumps(record.recognized_lines, ensure_ascii=False),
-            record.final_frequency_hz,
-            str(record.evidence_directory),
-            json.dumps(record.measurement_frequencies, ensure_ascii=False, sort_keys=True),
-            int(record.needs_review),
-            record.review_reason,
-        )
+        record_values = MeasurementRecordRepo.serialize_record_values(record)
 
         # 串行执行测量记录的数据库事务。
         with self._measurement_write_lock:
             for attempt_number in range(2):
                 try:
                     # 每次尝试都重新连接并执行完整事务。
-                    with closing(
-                        sqlite3.connect(self.config.database_path, timeout=1)
-                    ) as connection:
+                    with closing(sqlite3.connect(self.config.database_path, timeout=1)) as connection:
                         with connection:
                             connection.execute("BEGIN IMMEDIATE")
 
-                            # 查询同一周期已保存的业务字段。
-                            existing_record = connection.execute(
-                                "SELECT machine_id, start_time, finish_time, "
-                                "recognized_lines, final_frequency_hz, "
-                                "evidence_directory, measurement_frequencies, "
-                                "needs_review, review_reason "
-                                "FROM measurement_records WHERE session_id = ?",
-                                (record.session_id,),
-                            ).fetchone()
+                            # 在当前事务中核对已有内容或插入记录。
+                            inserted = MeasurementRecordRepo.insert_or_verify_record(
+                                connection,
+                                record.session_id,
+                                record_values,
+                            )
 
-                            # 已有记录时核对内容，一致则结束写入。
-                            if existing_record is not None:
-                                if existing_record != record_values:
-                                    raise CommitIntegrityConflictError(
-                                        "同一 Session 的提交内容不一致。"
-                                    )
-
-                                # 记录本轮内容一致，跳过重复写入。
+                            # 记录本轮内容一致，跳过重复写入。
+                            if not inserted:
                                 logger.debug("测量记录已存在且内容一致，跳过重复写入 session_id=%s", record.session_id)
                                 return
-
-                            # 写入本轮测量记录。
-                            connection.execute(
-                                "INSERT INTO measurement_records (session_id, machine_id, "
-                                "start_time, finish_time, recognized_lines, "
-                                "final_frequency_hz, evidence_directory, "
-                                "measurement_frequencies, needs_review, "
-                                "review_reason) "
-                                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                                (record.session_id, *record_values),
-                            )
                     return
                 except sqlite3.OperationalError as error:
                     # 识别当前 Python 版本提供的 SQLite 写锁错误信息。

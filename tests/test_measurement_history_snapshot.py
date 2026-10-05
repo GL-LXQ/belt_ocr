@@ -12,8 +12,8 @@ from unittest.mock import Mock
 import pytest
 
 from config_util import AppConfig
-from database import Database, MeasurementRecord
-from repo.measurement_record_repo import MeasurementRecordRepo
+from database import Database
+from repo.measurement_record_repo import MeasurementRecord, MeasurementRecordRepo
 from src.service.measurement_record_service import (
     MeasurementRecordService,
     MeasurementRecordServiceError,

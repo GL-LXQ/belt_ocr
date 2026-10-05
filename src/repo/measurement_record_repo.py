@@ -1,12 +1,34 @@
-"""查询和复核测量历史，并创建测量结果表。"""
+"""管理测量结果表的字段转换、写入、历史查询和人工复核。"""
 
+import json
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 
 
+@dataclass(frozen=True)
+class MeasurementRecord:
+    """保存一轮测量需要写入数据库的业务字段。"""
+
+    machine_id: str  # 机器编号
+    session_id: str  # 测量周期编号
+    start_time: str  # 本轮开始时间
+    finish_time: str  # 本轮结算时间
+    recognized_lines: tuple[str, ...]  # 大写且去除所有空白的正式识别文字
+    final_frequency_hz: float | None  # 最终频率
+    measurement_frequencies: tuple[dict, ...]  # 频率明细
+    evidence_directory: Path  # 本轮证据图片目录
+    needs_review: bool  # 是否需要人工复核
+    review_reason: str | None  # 人工复核原因
+
+
+class CommitIntegrityConflictError(ValueError):
+    """标记同一 Session 已有记录与本次提交内容冲突。"""
+
+
 class MeasurementRecordRepo:
-    """管理测量结果表结构、历史记录读取和人工复核写入。"""
+    """管理测量结果表结构、正式记录写入、历史读取和人工复核。"""
 
     def __init__(self, database_path: Path) -> None:
         """保存测量结果所在的业务数据库路径。
@@ -60,6 +82,86 @@ class MeasurementRecordRepo:
             connection.execute(
                 "ALTER TABLE measurement_records ADD COLUMN reviewed_lines TEXT"
             )
+
+    @staticmethod
+    def serialize_record_values(record: MeasurementRecord) -> tuple[str | int | float | None, ...]:
+        """将测量记录转换为原始测量字段对应的数据库列值。
+
+        Args:
+            record: 本轮测量的业务字段和证据图片目录。
+
+        Returns:
+            返回示例：
+                (
+                    "1",  # 机器编号
+                    "2026-10-05T00:00:00+00:00",  # 开始时间
+                    "2026-10-05T00:00:01+00:00",  # 结束时间
+                    '["2926215C", "003"]',  # 正式识别文字 JSON
+                    50.0,  # 最终频率，没有时为 None
+                    "evidence/session-1",  # 证据图片目录字符串
+                    "[]",  # 频率明细 JSON
+                    0,  # 是否需要人工复核
+                    None,  # 人工复核原因
+                )
+        """
+        # 按测量表的原始字段顺序转换列值。
+        return (
+            record.machine_id,
+            record.start_time,
+            record.finish_time,
+            json.dumps(record.recognized_lines, ensure_ascii=False),
+            record.final_frequency_hz,
+            str(record.evidence_directory),
+            json.dumps(record.measurement_frequencies, ensure_ascii=False, sort_keys=True),
+            int(record.needs_review),
+            record.review_reason,
+        )
+
+    @staticmethod
+    def insert_or_verify_record(
+        connection: sqlite3.Connection,
+        session_id: str,
+        record_values: tuple[str | int | float | None, ...],
+    ) -> bool:
+        """在调用方事务中核对已有测量内容或插入新记录。
+
+        Args:
+            connection: 调用方已经开启事务的数据库连接。
+            session_id: 本次提交的测量周期编号。
+            record_values: 按原始测量字段顺序转换的九项数据库列值。
+
+        Returns:
+            返回示例：
+                True  # 本次已执行 INSERT，事务仍由调用方管理
+                False  # 已存在内容相同的记录，本次没有新增
+        """
+        # 查询同一周期已保存的业务字段。
+        existing_record = connection.execute(
+            "SELECT machine_id, start_time, finish_time, "
+            "recognized_lines, final_frequency_hz, "
+            "evidence_directory, measurement_frequencies, "
+            "needs_review, review_reason "
+            "FROM measurement_records WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+
+        # 已有记录时核对内容，一致则结束写入。
+        if existing_record is not None:
+            if existing_record != record_values:
+                raise CommitIntegrityConflictError("同一 Session 的提交内容不一致。")
+            return False
+
+        # 写入本轮测量记录。
+        connection.execute(
+            "INSERT INTO measurement_records (session_id, machine_id, "
+            "start_time, finish_time, recognized_lines, "
+            "final_frequency_hz, evidence_directory, "
+            "measurement_frequencies, needs_review, "
+            "review_reason) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (session_id, *record_values),
+        )
+        return True
 
     def list_records(
         self,

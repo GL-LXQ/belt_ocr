@@ -16,13 +16,13 @@ import pytest
 
 from config_util import AppConfig
 
-from database import Database, MeasurementRecord
+from database import Database
 
 from repo.machine_repo import MachineRepo
 
 from repo.abnormal_event_repo import AbnormalEventRepo
 
-from repo.measurement_record_repo import MeasurementRecordRepo
+from repo.measurement_record_repo import MeasurementRecord, MeasurementRecordRepo
 
 from src.service.abnormal_event_service import AbnormalEventService
 

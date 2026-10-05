@@ -32,11 +32,8 @@ from text_recognizer import (
     OCRResourceWaitTimeoutError,
     TextRecognizer,
 )
-from database import (
-    CommitIntegrityConflictError,
-    Database,
-    MeasurementRecord,
-)
+from database import Database
+from repo.measurement_record_repo import CommitIntegrityConflictError, MeasurementRecord
 
 
 logger = logging.getLogger(__name__)
