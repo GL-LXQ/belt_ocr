@@ -14,6 +14,23 @@ class MachineServiceError(Exception):
     """表示机器业务操作失败。"""
 
 
+class MachineRequiredFieldError(MachineServiceError):
+    """表示机器必填字段为空。"""
+
+    def __init__(self, field: str, message: str) -> None:
+        """保存缺失字段和对应提示。
+
+        Args:
+            field: 缺失的机器字段名。
+            message: 对应字段的必填提示。
+
+        Returns:
+            None  # 缺失字段和提示已保存
+        """
+        self.field = field
+        super().__init__(message)
+
+
 # 机器字段重复时返回给界面的提示文案。
 DUPLICATE_FIELD_MESSAGES = {
     "machine_name": "机器名称已存在，请修改。",
@@ -54,6 +71,46 @@ class MachineService:
         # 保存机器表访问对象。
         self.machine_repo = machine_repo
 
+    @staticmethod
+    def prepare_machine_fields(
+        machine_name: str,
+        camera_serial: str,
+        frequency_meter_serial: str,
+    ) -> tuple[str, str, str]:
+        """清理机器必填字段并按固定顺序检查空值。
+
+        Args:
+            machine_name: 提交的机器名称。
+            camera_serial: 提交的相机序列号。
+            frequency_meter_serial: 提交的频率仪序列号。
+
+        Returns:
+            (
+                "皮带机",  # 清理后的机器名称
+                "CAM001",  # 清理后的相机序列号
+                "FREQ001",  # 清理后的频率仪序列号
+            )
+        """
+        # 清理三个必填字段的首尾空白。
+        machine_name = machine_name.strip()
+        camera_serial = camera_serial.strip()
+        frequency_meter_serial = frequency_meter_serial.strip()
+
+        # 按名称、相机、频率仪顺序定位第一个空字段。
+        for field_name, field_value, field_title in (
+            ("machine_name", machine_name, "机器名称"),
+            ("camera_serial", camera_serial, "相机序列号"),
+            ("frequency_meter_serial", frequency_meter_serial, "频率仪序列号"),
+        ):
+            if not field_value:
+                raise MachineRequiredFieldError(field_name, f"请填写{field_title}。")
+
+        return (
+            machine_name,
+            camera_serial,
+            frequency_meter_serial,
+        )
+
     def create_machine(
         self,
         machine_name: str,
@@ -65,9 +122,9 @@ class MachineService:
         """新增机器并返回业务数据，重复字段或数据库故障抛出异常。
 
         Args:
-            machine_name: 已去除首尾空白的必填机器名称。
-            camera_serial: 已去除首尾空白的必填相机序列号。
-            frequency_meter_serial: 已去除首尾空白的必填频率仪序列号。
+            machine_name: 提交的必填机器名称。
+            camera_serial: 提交的必填相机序列号。
+            frequency_meter_serial: 提交的必填频率仪序列号。
             enabled: 是否启用，默认启用。
             remark: 机器备注，无备注时为 None。
 
@@ -77,6 +134,13 @@ class MachineService:
                     "machine_id": 1,  # 已创建的机器编号
                 }
         """
+        # 整理并检查新增机器的必填字段。
+        machine_name, camera_serial, frequency_meter_serial = self.prepare_machine_fields(
+            machine_name,
+            camera_serial,
+            frequency_meter_serial,
+        )
+
         try:
             # 查询表单中的重复字段，新增时不需要排除任何记录。
             duplicate_field = self.machine_repo.find_duplicate_field(
@@ -116,9 +180,9 @@ class MachineService:
 
         Args:
             machine_id: 要修改的机器编号。
-            machine_name: 已去除首尾空白的必填机器名称。
-            camera_serial: 已去除首尾空白的必填相机序列号。
-            frequency_meter_serial: 已去除首尾空白的必填频率仪序列号。
+            machine_name: 提交的必填机器名称。
+            camera_serial: 提交的必填相机序列号。
+            frequency_meter_serial: 提交的必填频率仪序列号。
             enabled: 是否启用。
             remark: 机器备注，无备注时为 None。
 
@@ -128,6 +192,13 @@ class MachineService:
                     "machine_id": 1,  # 已更新的机器编号
                 }
         """
+        # 整理并检查修改机器的必填字段。
+        machine_name, camera_serial, frequency_meter_serial = self.prepare_machine_fields(
+            machine_name,
+            camera_serial,
+            frequency_meter_serial,
+        )
+
         try:
             # 查重时排除正在编辑的机器，原样保留自身字段不算重复。
             duplicate_field = self.machine_repo.find_duplicate_field(

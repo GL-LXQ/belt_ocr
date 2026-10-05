@@ -2,18 +2,15 @@
 
 import asyncio
 from contextlib import asynccontextmanager, closing
-from datetime import date
-from functools import partial
 import json
 import logging
 from pathlib import Path
 import secrets
 import sqlite3
-from typing import Annotated, Literal
 
 from pydantic import JsonValue
 
-from fastapi import FastAPI, Path as ApiPath, Query, Request
+from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
@@ -25,21 +22,17 @@ from src.repo.machine_repo import MachineRepo
 from src.repo.measurement_record_repo import MeasurementRecordRepo
 from src.runtime.runtime_host import RuntimeHost
 from src.result import Result
-from src.service.abnormal_event_service import AbnormalEventService, AbnormalEventServiceError
-from src.service.machine_service import MachineDuplicateFieldError, MachineService, MachineServiceError
+from src.service.abnormal_event_service import AbnormalEventService
+from src.service.machine_service import MachineService
 from src.service.configuration_service import ConfigurationService
-from src.service.measurement_record_service import (
-    MeasurementRecordService,
-    MeasurementRecordServiceError,
-    MeasurementReviewAlreadyCompletedError,
-)
+from src.service.measurement_record_service import MeasurementRecordService
+from src.api.abnormal_event_routes import create_abnormal_event_router
+from src.api.machine_routes import create_machine_router
+from src.api.measurement_record_routes import create_measurement_record_router
 from src.api.configuration_routes import create_configuration_router
 from src.api.evidence_routes import create_evidence_router
 from src.api.responses import make_response
-from src.api.models import (
-    AbnormalHandlingInput, ApiResult, MachineInput, ReviewInput,
-    RuntimeSnapshot,
-)
+from src.api.models import ApiResult, RuntimeSnapshot
 from src.api.security import DEFAULT_ORIGINS, LocalSessionMiddleware
 
 
@@ -58,67 +51,6 @@ def make_runtime_response(result: Result, failure_status: int = 400) -> JSONResp
     """
     content = ApiResult[RuntimeSnapshot].model_validate(jsonable_encoder(result)).model_dump(mode="json")
     return JSONResponse(content, status_code=200 if result.success else failure_status)
-
-
-def save_machine_configuration(
-    machine_service: MachineService,
-    machine_input: MachineInput,
-    machine_id: int | None = None,
-) -> Result:
-    """在受保护的同步操作中清理、检查并写入机器字段。
-
-    Args:
-        machine_service: 应用共享的机器服务。
-        machine_input: 本次提交的完整机器字段。
-        machine_id: 修改时的机器编号，新增时为 None。
-
-    Returns:
-        Result(
-            success=True,  # 机器已保存
-            data={
-                "machine_id": 1,  # 保存的机器编号
-            },
-            message="",  # 操作提示
-        )
-    """
-    # 清理三个必填字段的首尾空白。
-    machine_name = machine_input.machine_name.strip()
-    camera_serial = machine_input.camera_serial.strip()
-    frequency_meter_serial = machine_input.frequency_meter_serial.strip()
-
-    # 按名称、相机、频率仪顺序定位第一个空字段。
-    for field_name, field_value, field_title in (
-        ("machine_name", machine_name, "机器名称"),
-        ("camera_serial", camera_serial, "相机序列号"),
-        ("frequency_meter_serial", frequency_meter_serial, "频率仪序列号"),
-    ):
-        if not field_value:
-            return Result.error(f"请填写{field_title}。", data={"field": field_name})
-
-    # 新增或修改完整机器记录，并保留重复字段定位。
-    try:
-        if machine_id is None:
-            machine_data = machine_service.create_machine(
-                machine_name,
-                camera_serial,
-                frequency_meter_serial,
-                machine_input.enabled,
-                machine_input.remark,
-            )
-        else:
-            machine_data = machine_service.update_machine(
-                machine_id,
-                machine_name,
-                camera_serial,
-                frequency_meter_serial,
-                machine_input.enabled,
-                machine_input.remark,
-            )
-        return Result.ok(machine_data)
-    except MachineDuplicateFieldError as error:
-        return Result.error(str(error), data={"field": error.field})
-    except MachineServiceError as error:
-        return Result.error(str(error))
 
 
 def create_app(
@@ -382,372 +314,10 @@ def create_app(
         request.app.state.shutdown_requested.set()
         return make_response(Result.ok({"accepted": True}))
 
-    # 管理机器配置，写入统一交给运行宿主保护。
-    @application.get("/api/v1/machines", response_model=ApiResult[JsonValue])
-    async def list_machines(request: Request):
-        """列出所有未删除的机器配置。
-
-        Args:
-            request: 当前已认证请求。
-
-        Returns:
-            ApiResult(...)  # data.machines 为机器配置列表
-        """
-        # 在线程中查询业务数据，并转换预期服务错误。
-        try:
-            machine_data = await asyncio.to_thread(request.app.state.machine_service.list_machines)
-            return make_response(Result.ok(machine_data))
-        except MachineServiceError as error:
-            return make_response(Result.error(str(error)))
-
-    @application.post("/api/v1/machines", response_model=ApiResult[JsonValue])
-    async def create_machine(machine_input: MachineInput, request: Request):
-        """在监测完全停止时新增机器。
-
-        Args:
-            machine_input: 机器配置字段。
-            request: 当前已认证请求。
-
-        Returns:
-            ApiResult(...)  # data.machine_id 为新机器编号
-        """
-        # 将字段清理、校验和写入一并交给宿主保护。
-        machine_write = partial(save_machine_configuration, request.app.state.machine_service, machine_input)
-        return make_response(await request.app.state.runtime_host.run_mutation(machine_write), 409)
-
-    @application.put("/api/v1/machines/{machine_id}", response_model=ApiResult[JsonValue])
-    async def update_machine(
-        machine_id: Annotated[int, ApiPath(ge=1, le=2**63 - 1)],
-        machine_input: MachineInput,
-        request: Request,
-    ):
-        """在监测完全停止时修改机器。
-
-        Args:
-            machine_id: 待修改机器主键。
-            machine_input: 完整机器配置字段。
-            request: 当前已认证请求。
-
-        Returns:
-            ApiResult(...)  # data.machine_id 为已修改机器编号
-        """
-        # 将字段清理、校验和写入一并交给宿主保护。
-        machine_write = partial(
-            save_machine_configuration,
-            request.app.state.machine_service,
-            machine_input,
-            machine_id,
-        )
-        return make_response(await request.app.state.runtime_host.run_mutation(machine_write), 409)
-
-    @application.delete("/api/v1/machines/{machine_id}", response_model=ApiResult[JsonValue])
-    async def delete_machine(machine_id: Annotated[int, ApiPath(ge=1, le=2**63 - 1)], request: Request):
-        """在监测完全停止时软删除机器。
-
-        Args:
-            machine_id: 待删除机器主键。
-            request: 当前已认证请求。
-
-        Returns:
-            ApiResult(...)  # 成功时 data=None
-        """
-        def delete_machine_record() -> Result:
-            """在宿主保护内删除机器并转换业务错误。
-
-            Args:
-                无外部参数，使用请求中的机器编号和共享服务。
-
-            Returns:
-                Result(
-                    success=True,  # 删除成功
-                    data=None,  # 无附加数据
-                    message="",  # 操作提示
-                )
-            """
-            try:
-                request.app.state.machine_service.delete_machine(machine_id)
-                return Result.ok()
-            except MachineServiceError as error:
-                return Result.error(str(error))
-
-        return make_response(await request.app.state.runtime_host.run_mutation(delete_machine_record), 409)
-
-    # 查询测量记录并处理人工复核。
-    @application.get("/api/v1/records", response_model=ApiResult[JsonValue], name="list_records")
-    async def list_measurement_records(
-        request: Request,
-        review_status: Literal["normal", "pending", "reviewed"] | None = None,
-        machine_id: str | None = None,
-        page: Annotated[int, Query(ge=1, le=1_000_000_000)] = 1,
-        page_size: Annotated[int, Query(ge=1, le=200)] = 20,
-        start_date: date | None = None,
-        end_date: date | None = None,
-        text_query: Annotated[str | None, Query(max_length=500)] = None,
-        text_match_mode: Literal["contains", "exact"] = "contains",
-        text_length: int | None = None,
-    ):
-        """按原有业务规则分页筛选历史和图片管理记录。
-
-        Args:
-            request: 当前已认证请求。
-            review_status: 复核状态。
-            machine_id: 机器编号。
-            page: 页码。
-            page_size: 每页条数，上限 200。
-            start_date: 本地开始日期。
-            end_date: 本地结束日期。
-            text_query: 文字查询内容。
-            text_match_mode: 包含或精确匹配。
-            text_length: 完整行的位数限制。
-
-        Returns:
-            ApiResult(...)  # data 包含 records、page、page_size、total 和 total_pages
-        """
-        # 保留日期边界及日期顺序的原有错误响应。
-        if end_date == date.max:
-            return make_response(Result.error("结束日期不能晚于 9999-12-30。"), 422)
-        if start_date is not None and end_date is not None and start_date > end_date:
-            return make_response(Result.error("开始日期不能晚于结束日期。"))
-
-        # 检查完整行的文字位数选项。
-        if text_length not in (None, 20, 8, 3, 2):
-            return make_response(Result.error("文字位数无效，请选择全部、20 位、8 位、3 位或 2 位。"))
-
-        # 在线程中查询记录，文字标准化继续由服务完成。
-        try:
-            record_page = await asyncio.to_thread(
-                request.app.state.measurement_record_service.list_records,
-                review_status,
-                machine_id,
-                page,
-                page_size,
-                start_date,
-                end_date,
-                text_query=text_query,
-                text_match_mode=text_match_mode,
-                text_length=text_length,
-            )
-            return make_response(Result.ok(record_page))
-        except MeasurementRecordServiceError as error:
-            return make_response(Result.error(str(error)))
-
-    @application.get("/api/v1/records/machines", response_model=ApiResult[JsonValue], name="record_machines")
-    async def list_record_machines(request: Request):
-        """读取历史记录中的机器选项。
-
-        Args:
-            request: 当前已认证请求。
-
-        Returns:
-            ApiResult(...)  # data.machines 为历史机器列表
-        """
-        # 在线程中查询业务数据，并转换预期服务错误。
-        try:
-            machine_options = await asyncio.to_thread(request.app.state.measurement_record_service.list_record_machines)
-            return make_response(Result.ok(machine_options))
-        except MeasurementRecordServiceError as error:
-            return make_response(Result.error(str(error)))
-
-    @application.get("/api/v1/records/summary", response_model=ApiResult[JsonValue], name="record_summary")
-    async def get_today_measurement_summary(request: Request):
-        """读取今天已入库记录和待复核数量。
-
-        Args:
-            request: 当前已认证请求。
-
-        Returns:
-            ApiResult(...)  # data 包含 recognition_count 和 pending_review_count
-        """
-        # 在线程中查询业务数据，并转换预期服务错误。
-        try:
-            daily_summary = await asyncio.to_thread(
-                request.app.state.measurement_record_service.get_daily_summary,
-                date.today(),
-            )
-            return make_response(Result.ok(daily_summary))
-        except MeasurementRecordServiceError as error:
-            return make_response(Result.error(str(error)))
-
-    @application.get("/api/v1/records/{session_id}", response_model=ApiResult[JsonValue], name="record_detail")
-    async def get_measurement_record(session_id: str, request: Request):
-        """读取指定测量周期的详情。
-
-        Args:
-            session_id: 测量周期编号。
-            request: 当前已认证请求。
-
-        Returns:
-            ApiResult(...)  # data.record 为业务记录详情
-        """
-        # 清理并检查周期编号。
-        session_id = session_id.strip()
-        if not session_id:
-            return make_response(Result.error("Session ID 不能为空。"))
-
-        # 在线程中读取详情，并保留缺失记录的 HTTP 404。
-        try:
-            record_details = await asyncio.to_thread(
-                request.app.state.measurement_record_service.get_record,
-                session_id,
-            )
-        except MeasurementRecordServiceError as error:
-            return make_response(Result.error(str(error)))
-        if record_details["record"] is None:
-            return make_response(Result.error("未找到测量记录。"), 404)
-        return make_response(Result.ok(record_details))
-
-    @application.post("/api/v1/records/{session_id}/review", response_model=ApiResult[JsonValue], name="review_record")
-    async def complete_measurement_review(session_id: str, review_input: ReviewInput, request: Request):
-        """使用原有审计和幂等规则完成人工复核。
-
-        Args:
-            session_id: 待复核周期编号。
-            review_input: 可选人工修改文字。
-            request: 当前已认证请求。
-
-        Returns:
-            ApiResult(...)  # 重复复核返回 HTTP 409 并保留原业务提示
-        """
-        # 清理并检查周期编号。
-        session_id = session_id.strip()
-        if not session_id:
-            return make_response(Result.error("Session ID 不能为空。"), 409)
-
-        # 在线程中保存复核，并保留重复复核的刷新标记。
-        try:
-            await asyncio.to_thread(
-                request.app.state.measurement_record_service.complete_review,
-                session_id,
-                review_input.edited_text,
-            )
-            return make_response(Result.ok())
-        except MeasurementReviewAlreadyCompletedError as error:
-            return make_response(Result.error(str(error), data=True), 409)
-        except MeasurementRecordServiceError as error:
-            return make_response(Result.error(str(error)), 409)
-
-    # 查询异常事件并保存人工处理标记。
-    @application.get("/api/v1/abnormal-events", response_model=ApiResult[JsonValue], name="abnormal_events")
-    async def list_abnormal_events(
-        request: Request,
-        machine_id: str | None = None,
-        session_id: str | None = None,
-        start_date: date | None = None,
-        end_date: date | None = None,
-        handling_status: Literal["pending", "handled"] | None = None,
-        page: Annotated[int, Query(ge=1, le=1_000_000_000)] = 1,
-        page_size: Annotated[int, Query(ge=1, le=200)] = 20,
-    ):
-        """按机器、周期和日期筛选异常事件。
-
-        Args:
-            request: 当前已认证请求。
-            machine_id: 可选机器编号。
-            session_id: 可选完整周期编号。
-            start_date: 本地开始日期。
-            end_date: 本地结束日期。
-            handling_status: pending 表示待处理，handled 表示已处理，省略时查询全部。
-            page: 当前页码。
-            page_size: 每页条数，上限 200。
-
-        Returns:
-            ApiResult(...)  # data.events 为异常事件列表
-        """
-        # 保留结束日期边界检查。
-        if end_date == date.max:
-            return make_response(Result.error("结束日期不能晚于 9999-12-30。"), 422)
-
-        # 清理可选筛选字段，将空白筛选转换为未指定。
-        if machine_id is not None:
-            machine_id = machine_id.strip() or None
-        if session_id is not None:
-            session_id = session_id.strip() or None
-
-        # 在线程中查询异常事件并转换业务错误。
-        try:
-            event_page = await asyncio.to_thread(
-                request.app.state.abnormal_event_service.list_events,
-                machine_id,
-                session_id,
-                start_date=start_date,
-                end_date=end_date,
-                handling_status=handling_status,
-                page=page,
-                page_size=page_size,
-            )
-            return make_response(Result.ok(event_page))
-        except AbnormalEventServiceError as error:
-            return make_response(Result.error(str(error)))
-
-    @application.get("/api/v1/abnormal-events/machines", response_model=ApiResult[JsonValue], name="abnormal_machines")
-    async def list_abnormal_event_machine_ids(request: Request):
-        """读取异常事件关联的机器编号。
-
-        Args:
-            request: 当前已认证请求。
-
-        Returns:
-            ApiResult(...)  # data.machine_ids 为机器编号列表
-        """
-        # 在线程中查询业务数据，并转换预期服务错误。
-        try:
-            machine_options = await asyncio.to_thread(request.app.state.abnormal_event_service.list_machine_ids)
-            return make_response(Result.ok(machine_options))
-        except AbnormalEventServiceError as error:
-            return make_response(Result.error(str(error)))
-
-    @application.get("/api/v1/abnormal-events/{event_id}", response_model=ApiResult[JsonValue], name="abnormal_detail")
-    async def get_abnormal_event(event_id: Annotated[int, ApiPath(ge=1, le=2**63 - 1)], request: Request):
-        """读取异常事件详情。
-
-        Args:
-            event_id: 异常事件主键。
-            request: 当前已认证请求。
-
-        Returns:
-            ApiResult(...)  # data.event 为原始异常详情
-        """
-        # 在线程中执行异常事件操作，并保留缺失记录的 HTTP 404。
-        try:
-            event_details = await asyncio.to_thread(request.app.state.abnormal_event_service.get_event, event_id)
-        except AbnormalEventServiceError as error:
-            return make_response(Result.error(str(error)))
-        if event_details["event"] is None:
-            return make_response(Result.error("未找到异常事件。"), 404)
-        return make_response(Result.ok(event_details))
-
-    @application.put(
-        "/api/v1/abnormal-events/{event_id}/handling",
-        response_model=ApiResult[JsonValue],
-        name="set_abnormal_handling",
-    )
-    async def set_abnormal_event_handling(
-        event_id: Annotated[int, ApiPath(ge=1, le=2**63 - 1)],
-        handling_input: AbnormalHandlingInput,
-        request: Request,
-    ):
-        """保存人工处理标记，不改变监测运行状态。
-
-        Args:
-            event_id: 异常事件主键。
-            handling_input: 待处理或已处理的明确目标状态。
-            request: 当前已认证请求。
-
-        Returns:
-            ApiResult(...)  # data.event 为保存后的异常事件，不存在时返回 HTTP 404
-        """
-        # 在线程中执行异常事件操作，并保留缺失记录的 HTTP 404。
-        try:
-            updated_event = await asyncio.to_thread(
-                request.app.state.abnormal_event_service.set_handling_status,
-                event_id,
-                handling_input.handling_status,
-            )
-        except AbnormalEventServiceError as error:
-            return make_response(Result.error(str(error)))
-        if updated_event["event"] is None:
-            return make_response(Result.error("未找到异常事件。"), 404)
-        return make_response(Result.ok(updated_event))
+    # 按业务领域登记普通 HTTP 接口。
+    application.include_router(create_machine_router(), prefix="/api/v1")
+    application.include_router(create_measurement_record_router(), prefix="/api/v1")
+    application.include_router(create_abnormal_event_router(), prefix="/api/v1")
 
     # 配置路由按请求取得共享服务，保存继续经过运行写入准入。
     application.include_router(create_configuration_router(), prefix="/api/v1")

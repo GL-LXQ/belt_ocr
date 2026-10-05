@@ -1,10 +1,13 @@
 """验证证据授权、分页、延迟读取及安全文件边界。"""
 
 import hashlib
+from contextlib import closing
 from io import BytesIO
 import os
+import sqlite3
 from pathlib import Path
 from unittest.mock import Mock
+from urllib.parse import quote
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -13,6 +16,9 @@ import pytest
 
 from src.api.evidence_routes import create_evidence_router
 from src.service.evidence_service import EvidenceAccessError, EvidenceService
+from src.repo.machine_repo import MachineRepo
+from src.repo.measurement_record_repo import MeasurementRecordRepo
+from src.service.measurement_record_service import MeasurementRecordService
 
 
 @pytest.fixture
@@ -286,3 +292,51 @@ def test_evidence_pagination_validates_external_boundaries(evidence_fixture, que
     """
     client, _, _ = evidence_fixture
     assert client.get(f"/api/v1/records/session-one/evidence?{query}").status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("session_id", "expected_status"),
+    (("session-one", 200), (" session-one ", 404), (" stored ", 200), (" ", 404), ("missing", 404)),
+)
+def test_evidence_directory_preserves_exact_record_identity(tmp_path, session_id, expected_status):
+    """验证证据目录接口按原始周期编号授权且保留缺失提示。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        session_id: 原始周期编号。
+        expected_status: 预期 HTTP 状态码。
+
+    Returns:
+        None  # 精确匹配时返回目录，缺失身份返回原有 404 响应
+    """
+    # 创建只含空目录引用的真实测量记录。
+    database_path = tmp_path / "identity.sqlite3"
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        MachineRepo.create_table(connection)
+        MeasurementRecordRepo.create_table(connection)
+        for stored_session_id in ("session-one", " stored "):
+            connection.execute(
+                "INSERT INTO measurement_records "
+                "(session_id, machine_id, start_time, finish_time, recognized_lines, evidence_directory) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (stored_session_id, "1", "2026-10-01", "2026-10-01", "[]", str(tmp_path)),
+            )
+
+    # 使用真实测量服务注册现有证据路由。
+    service = MeasurementRecordService(MeasurementRecordRepo(database_path))
+    application = FastAPI()
+    application.state.measurement_record_service = service
+    application.include_router(create_evidence_router(), prefix="/api/v1")
+
+    # 只读取目录身份并检查响应，不创建或读取图片。
+    with TestClient(application) as client:
+        response = client.get(f"/api/v1/records/{quote(session_id, safe='')}/evidence-directory")
+    assert response.status_code == expected_status
+    if expected_status == 200:
+        assert response.json()["data"]["directory"] == str(tmp_path.resolve())
+    else:
+        assert response.json() == {
+            "success": False,
+            "data": None,
+            "message": "测量记录不存在。",
+        }

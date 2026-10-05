@@ -179,6 +179,14 @@ class AbnormalEventService:
                     }],
                 }
         """
+        # 清理可选机器筛选，将空白转换为未指定。
+        if machine_id is not None:
+            machine_id = machine_id.strip() or None
+
+        # 清理可选周期筛选，将空白转换为未指定。
+        if session_id is not None:
+            session_id = session_id.strip() or None
+
         # 将本地开始日零点转换为 UTC 时间戳下界。
         start_created_at = None
         if start_date is not None:

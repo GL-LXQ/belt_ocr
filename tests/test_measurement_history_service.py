@@ -874,7 +874,7 @@ def test_confirm_original_ocr_preserves_original_record_and_prevents_repeat(
         返回示例：
             None  # 原文字和复核原因保留，重复复核已拒绝
     """
-    measurement_record_service.complete_review("review-session")
+    measurement_record_service.complete_review(" review-session ")
     record = measurement_record_service.get_record("review-session")["record"]
     reviewed_time = datetime.fromisoformat(record["reviewed_at"])
     assert reviewed_time.tzinfo == timezone.utc
@@ -902,8 +902,75 @@ def test_confirm_original_ocr_preserves_original_record_and_prevents_repeat(
         measurement_record_service.complete_review("review-session", "再次修改")
     with pytest.raises(MeasurementReviewAlreadyCompletedError):
         measurement_record_service.complete_review("normal-session")
+    with pytest.raises(MeasurementReviewAlreadyCompletedError, match="该记录已完成复核。"):
+        measurement_record_service.complete_review("missing-session")
     normal_record = measurement_record_service.get_record("normal-session")["record"]
     assert normal_record["reviewed_at"] is None
+
+
+@pytest.mark.parametrize(
+    ("start_date", "end_date", "text_length", "message"),
+    (
+        (date(2026, 9, 29), date(2026, 9, 28), 7, "开始日期不能晚于结束日期。"),
+        (None, None, 7, "文字位数无效，请选择全部、20 位、8 位、3 位或 2 位。"),
+    ),
+)
+def test_record_query_rules_precede_repository(start_date, end_date, text_length, message):
+    """验证历史查询按日期、位数顺序拒绝非法条件。
+
+    Args:
+        start_date: 开始日期。
+        end_date: 结束日期。
+        text_length: 文字位数。
+        message: 优先返回的错误提示。
+
+    Returns:
+        None  # 返回原业务错误且没有访问仓储
+    """
+    repository = Mock()
+    service = MeasurementRecordService(repository)
+    with pytest.raises(MeasurementRecordServiceError) as captured_error:
+        service.list_records(start_date=start_date, end_date=end_date, text_length=text_length)
+    assert str(captured_error.value) == message
+    assert repository.mock_calls == []
+
+
+def test_record_details_normalize_identity_without_changing_exact_reads(measurement_record_service):
+    """验证详情查询整理编号，精确读取仍保留原始身份。
+
+    Args:
+        measurement_record_service: 含真实记录的临时服务。
+
+    Returns:
+        None  # 详情匹配规范编号，精确读取不清理空白且缺失返回空记录
+    """
+    # 详情入口整理编号后读取原记录。
+    expected = measurement_record_service.get_record("normal-session")
+    assert expected["record"] is not None
+    assert measurement_record_service.get_record_details(" normal-session ") == expected
+    assert measurement_record_service.get_record_details(" missing ") == {"record": None}
+
+    # 精确入口继续区分带空白、空编号及不存在的编号。
+    for session_id in (" normal-session ", " ", "", "missing"):
+        assert measurement_record_service.get_record(session_id) == {"record": None}
+
+
+def test_blank_record_identity_precedes_review_text_validation():
+    """验证详情和复核先拒绝空编号，不读取或修改记录。
+
+    Args:
+        无外部参数。
+
+    Returns:
+        None  # 周期编号错误优先于空人工文字，仓储未调用
+    """
+    repository = Mock()
+    service = MeasurementRecordService(repository)
+    with pytest.raises(MeasurementRecordServiceError, match="Session ID 不能为空。"):
+        service.get_record_details(" \t ")
+    with pytest.raises(MeasurementRecordServiceError, match="Session ID 不能为空。"):
+        service.complete_review(" \t ", " ")
+    assert repository.mock_calls == []
 
 
 def test_edited_review_saves_lines_and_rejects_empty_input(

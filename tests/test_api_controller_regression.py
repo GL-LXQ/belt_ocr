@@ -11,8 +11,9 @@ from src.runtime.runtime_host import RuntimeHost
 from src.api.app import create_app
 from src.result import Result
 from src.service.abnormal_event_service import AbnormalEventServiceError
-from src.service.machine_service import MachineDuplicateFieldError, MachineServiceError
+from src.service.machine_service import MachineDuplicateFieldError, MachineService, MachineServiceError
 from src.service.measurement_record_service import (
+    MeasurementRecordService,
     MeasurementRecordServiceError,
     MeasurementReviewAlreadyCompletedError,
 )
@@ -73,7 +74,7 @@ def test_result_factories_preserve_public_fields():
 
 
 def test_machine_calls_return_api_results(api_services):
-    """验证机器字段清理、增改查删及重复字段错误。
+    """验证机器原始字段转交、增改查删及重复字段错误。
 
     Args:
         api_services: 客户端和三个业务服务。
@@ -92,18 +93,18 @@ def test_machine_calls_return_api_results(api_services):
         "frequency_meter_serial": " FREQ001 ",
     }
 
-    # 查询和新增保留服务数据，写入参数去除首尾空白。
+    # 查询和新增保留服务数据，写入参数原样交给服务。
     assert client.get("/api/v1/machines").json()["data"] == {"machines": machines}
     response = client.post("/api/v1/machines", json=body)
     assert response.status_code == 200
     assert response.json()["data"] == {"machine_id": 1}
-    machine_service.create_machine.assert_called_once_with("皮带机", "CAM001", "FREQ001", True, None)
+    machine_service.create_machine.assert_called_once_with(" 皮带机 ", " CAM001 ", " FREQ001 ", True, None)
 
-    # 修改成功保留编号及清理后的参数。
+    # 修改成功保留编号及原始参数。
     response = client.put("/api/v1/machines/1", json=body)
     assert response.status_code == 200
     assert response.json()["data"] == {"machine_id": 1}
-    machine_service.update_machine.assert_called_once_with(1, "皮带机", "CAM001", "FREQ001", True, None)
+    machine_service.update_machine.assert_called_once_with(1, " 皮带机 ", " CAM001 ", " FREQ001 ", True, None)
 
     # 逐一保留新增和修改时的重复字段定位。
     for field_name in ("machine_name", "camera_serial", "frequency_meter_serial"):
@@ -153,20 +154,29 @@ def test_machine_required_fields_are_checked(
         field_name: 第一个错误字段。
 
     Returns:
-        None  # 空白字段返回 409，服务没有写入
+        None  # 空白字段返回 409，仓储没有查询或写入
     """
-    client, machine_service, _, _ = api_services
+    client, _, _, _ = api_services
+    machine_repo = Mock()
+    client.app.state.machine_service = MachineService(machine_repo)
     body = {
         "machine_name": machine_name,
         "camera_serial": camera_serial,
         "frequency_meter_serial": frequency_meter_serial,
     }
+    field_titles = {
+        "machine_name": "机器名称",
+        "camera_serial": "相机序列号",
+        "frequency_meter_serial": "频率仪序列号",
+    }
+
+    # 两个保存接口保持相同的必填错误响应。
     for method, url in (("POST", "/api/v1/machines"), ("PUT", "/api/v1/machines/1")):
         response = client.request(method, url, json=body)
         assert response.status_code == 409
         assert response.json()["data"] == {"field": field_name}
-    machine_service.create_machine.assert_not_called()
-    machine_service.update_machine.assert_not_called()
+        assert response.json()["message"] == f"请填写{field_titles[field_name]}。"
+    assert machine_repo.mock_calls == []
 
 
 @pytest.mark.parametrize("status", ["starting", "running", "stopping", "ownership"])
@@ -245,6 +255,10 @@ def test_history_parameters_and_review_failure(api_services):
     """
     client, _, service, _ = api_services
 
+    # 使用真实服务验证业务错误没有进入仓储。
+    record_repo = Mock()
+    client.app.state.measurement_record_service = MeasurementRecordService(record_repo)
+
     # 原有请求模型参数继续返回 422。
     for query in (
         {"review_status": "invalid"}, {"page": 0}, {"page_size": 0},
@@ -260,9 +274,9 @@ def test_history_parameters_and_review_failure(api_services):
         response = client.get("/api/v1/records", params={"text_length": text_length})
         assert response.status_code == 400
         assert response.json()["message"] == "文字位数无效，请选择全部、20 位、8 位、3 位或 2 位。"
-    service.list_records.assert_not_called()
+    assert record_repo.mock_calls == []
 
-    # 空白周期编号不进入详情和复核服务。
+    # 空白周期编号不进入详情查询和复核写入。
     for method, url, expected_status in (
         ("GET", "/api/v1/records/%20%20", 400),
         ("POST", "/api/v1/records/%20%20/review", 409),
@@ -270,10 +284,20 @@ def test_history_parameters_and_review_failure(api_services):
         response = client.request(method, url, json={} if method == "POST" else None)
         assert response.status_code == expected_status
         assert response.json()["message"] == "Session ID 不能为空。"
-    service.get_record.assert_not_called()
-    service.complete_review.assert_not_called()
+    assert record_repo.mock_calls == []
+
+    # 详情和复核均通过真实服务清理编号。
+    record_repo.get_record.return_value = None
+    response = client.get("/api/v1/records/%20session-1%20")
+    assert response.status_code == 404
+    record_repo.get_record.assert_called_once_with("session-1")
+    record_repo.complete_review.return_value = True
+    response = client.post("/api/v1/records/%20session-1%20/review", json={})
+    assert response.status_code == 200
+    assert record_repo.complete_review.call_args.args[0] == "session-1"
 
     # 合法筛选保留日期对象和未标准化的查询文字。
+    client.app.state.measurement_record_service = service
     service.list_records.return_value = {
         "records": [{"session_id": "session-1"}],
         "page": 2,
@@ -311,7 +335,7 @@ def test_history_parameters_and_review_failure(api_services):
         response = client.post("/api/v1/records/%20session-1%20/review", json={})
         assert response.status_code == 409
         assert response.json() == {"success": False, "data": expected_data, "message": str(error)}
-        service.complete_review.assert_called_with("session-1", None)
+        service.complete_review.assert_called_with(" session-1 ", None)
 
 
 @pytest.mark.parametrize(
@@ -321,7 +345,7 @@ def test_history_parameters_and_review_failure(api_services):
         (2, "get_daily_summary", "/api/v1/records/summary", MeasurementRecordServiceError),
         (2, "list_record_machines", "/api/v1/records/machines", MeasurementRecordServiceError),
         (2, "list_records", "/api/v1/records", MeasurementRecordServiceError),
-        (2, "get_record", "/api/v1/records/session-1", MeasurementRecordServiceError),
+        (2, "get_record_details", "/api/v1/records/session-1", MeasurementRecordServiceError),
         (3, "list_events", "/api/v1/abnormal-events", AbnormalEventServiceError),
         (3, "list_machine_ids", "/api/v1/abnormal-events/machines", AbnormalEventServiceError),
         (3, "get_event", "/api/v1/abnormal-events/3", AbnormalEventServiceError),
@@ -355,11 +379,11 @@ def test_simple_requests_forward_service_data(api_services):
         api_services: 客户端和三个业务服务。
 
     Returns:
-        None  # 原数据返回，周期清理和空筛选转换生效
+        None  # 原始参数转交给服务，数据与错误响应保持原样
     """
     client, _, records, events = api_services
     records.list_record_machines.return_value = {"machines": [{"machine_id": "1"}]}
-    records.get_record.return_value = {"record": {"session_id": "session-1"}}
+    records.get_record_details.return_value = {"record": {"session_id": "session-1"}}
     events.list_machine_ids.return_value = {"machine_ids": ["1"]}
     events.list_events.return_value = {"events": [{"abnormal_event_id": 3}]}
     events.get_event.return_value = {"event": {"abnormal_event_id": 3}}
@@ -367,7 +391,7 @@ def test_simple_requests_forward_service_data(api_services):
     # 查询入口保持服务返回的数据结构。
     for url, expected in (
         ("/api/v1/records/machines", records.list_record_machines.return_value),
-        ("/api/v1/records/%20session-1%20", records.get_record.return_value),
+        ("/api/v1/records/%20session-1%20", records.get_record_details.return_value),
         ("/api/v1/abnormal-events/machines", events.list_machine_ids.return_value),
         ("/api/v1/abnormal-events", events.list_events.return_value),
         ("/api/v1/abnormal-events/3", events.get_event.return_value),
@@ -375,15 +399,15 @@ def test_simple_requests_forward_service_data(api_services):
         response = client.get(url)
         assert response.status_code == 200
         assert response.json()["data"] == expected
-    records.get_record.assert_called_once_with("session-1")
+    records.get_record_details.assert_called_once_with(" session-1 ")
 
-    # 异常事件同时清理机器、周期筛选并把空白转换为 None。
-    for machine_id, session_id, expected_machine, expected_session in (
-        (" 1 ", " session-1 ", "1", "session-1"), (" ", " ", None, None),
+    # 异常筛选字段原样交给服务整理。
+    for machine_id, session_id in (
+        (" 1 ", " session-1 "), (" ", " "),
     ):
         client.get("/api/v1/abnormal-events", params={"machine_id": machine_id, "session_id": session_id})
         events.list_events.assert_called_with(
-            expected_machine, expected_session, start_date=None, end_date=None,
+            machine_id, session_id, start_date=None, end_date=None,
             handling_status=None, page=1, page_size=20,
         )
 
@@ -391,10 +415,10 @@ def test_simple_requests_forward_service_data(api_services):
     response = client.post("/api/v1/records/%20session-1%20/review", json={"edited_text": " 人工文字 "})
     assert response.status_code == 200
     assert response.json()["data"] is None
-    records.complete_review.assert_called_once_with("session-1", " 人工文字 ")
+    records.complete_review.assert_called_once_with(" session-1 ", " 人工文字 ")
 
     # 缺失历史和异常记录继续返回 404。
-    records.get_record.return_value = {"record": None}
+    records.get_record_details.return_value = {"record": None}
     events.get_event.return_value = {"event": None}
     assert client.get("/api/v1/records/missing").status_code == 404
     assert client.get("/api/v1/abnormal-events/3").status_code == 404

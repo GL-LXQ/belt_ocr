@@ -113,6 +113,14 @@ class MeasurementRecordService:
                     "total_pages": 1,  # 筛选后的总页数
                 }
         """
+        # 检查查询日期的先后顺序。
+        if start_date is not None and end_date is not None and start_date > end_date:
+            raise MeasurementRecordServiceError("开始日期不能晚于结束日期。")
+
+        # 检查完整行的文字位数选项。
+        if text_length not in (None, 20, 8, 3, 2):
+            raise MeasurementRecordServiceError("文字位数无效，请选择全部、20 位、8 位、3 位或 2 位。")
+
         # 将查询词统一为大写且无空白的文字。
         text_query = "".join((text_query or "").split()).upper() or None
 
@@ -205,11 +213,56 @@ class MeasurementRecordService:
             # 转换为现有测量记录服务错误。
             raise MeasurementRecordServiceError("今日检测统计读取失败。") from error
 
-    def get_record(self, session_id: str) -> dict[str, dict | None]:
-        """读取一条测量记录并转换详情字段。
+    @staticmethod
+    def normalize_session_id(session_id: str) -> str:
+        """清理详情查询或人工复核的周期编号并检查空值。
 
         Args:
-            session_id: 待查看的测量周期编号。
+            session_id: 提交的测量周期编号。
+
+        Returns:
+            "session-1"  # 已去除首尾空白的非空周期编号
+        """
+        session_id = session_id.strip()
+        if not session_id:
+            raise MeasurementRecordServiceError("Session ID 不能为空。")
+        return session_id
+
+    def get_record_details(self, session_id: str) -> dict[str, dict | None]:
+        """整理周期编号并读取测量记录详情。
+
+        Args:
+            session_id: 提交的测量周期编号。
+
+        Returns:
+            {
+                "record": {  # 测量记录详情
+                    "session_id": "session-1",  # 测量周期编号
+                    "machine_id": "1",  # 机器编号
+                    "machine_name": "皮带机 1",  # 机器名称或编号
+                    "start_time": "2026-09-27T07:59:00+00:00",  # 开始时间
+                    "finish_time": "2026-09-27T08:00:00+00:00",  # 结束时间
+                    "recognized_lines": ("ABC",),  # 正式识别文字
+                    "final_frequency_hz": 50.0,  # 最终频率
+                    "evidence_directory": "runtime/evidence/1",  # 证据目录
+                    "needs_review": False,  # 是否待复核
+                    "review_reason": None,  # 复核原因
+                    "reviewed_at": None,  # 人工复核时间
+                    "reviewed_lines": None,  # 人工修改后的文字
+                },
+            }
+            {
+                "record": None,  # 周期编号没有对应记录
+            }
+        """
+        session_id = self.normalize_session_id(session_id)
+        return self.get_record(session_id)
+
+    def get_record(self, session_id: str) -> dict[str, dict | None]:
+        """按原始周期编号精确读取测量记录并转换详情字段。
+
+        Args:
+            session_id: 原样匹配的测量周期编号，不清理首尾空白。
 
         Returns:
             返回示例：
@@ -259,6 +312,9 @@ class MeasurementRecordService:
             返回示例：
                 None  # 已写入复核时间和可选人工结果
         """
+        # 整理并检查待复核的周期编号。
+        session_id = self.normalize_session_id(session_id)
+
         # 确认原结果时保持人工文字为空。
         reviewed_lines = None
         if edited_text is not None:

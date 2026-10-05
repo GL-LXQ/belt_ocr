@@ -388,6 +388,52 @@ def test_event_page_filters_before_offset_and_preserves_literal_session(abnormal
     assert empty == {"events": [], "total": 0, "page": 1, "page_size": 1, "total_pages": 1}
 
 
+@pytest.mark.parametrize("page", [None, 1])
+def test_event_filters_normalize_optional_identities(abnormal_event_service, page):
+    """验证完整查询与分页查询都整理机器和周期筛选。
+
+    Args:
+        abnormal_event_service: 含真实异常记录的临时服务。
+        page: 完整查询或第一页。
+
+    Returns:
+        None  # 带空白筛选命中原记录，全空白筛选等同于未指定
+    """
+    # 带首尾空白的编号查询与规范编号结果相同。
+    expected = abnormal_event_service.list_events("1", SESSION_ID, page=page)
+    assert len(expected["events"]) == 1
+    assert abnormal_event_service.list_events(" 1 ", f" {SESSION_ID} ", page=page) == expected
+
+    # 空白筛选分别与未指定的机器或周期条件等价。
+    assert abnormal_event_service.list_events(" ", SESSION_ID, page=page) == (
+        abnormal_event_service.list_events(None, SESSION_ID, page=page)
+    )
+    assert abnormal_event_service.list_events("1", " ", page=page) == (
+        abnormal_event_service.list_events("1", None, page=page)
+    )
+    assert abnormal_event_service.list_events(" \t ", " ", page=page) == (
+        abnormal_event_service.list_events(page=page)
+    )
+
+
+@pytest.mark.parametrize("page", [None, 1])
+def test_reversed_event_dates_keep_empty_query_result(abnormal_event_service, page):
+    """验证异常查询保留反向日期范围的空结果。
+
+    Args:
+        abnormal_event_service: 含真实异常记录的临时服务。
+        page: 完整查询或第一页。
+
+    Returns:
+        None  # 反向范围执行原有查询且不新增业务错误
+    """
+    result = abnormal_event_service.list_events(start_date=date(2026, 9, 29), end_date=date(2026, 9, 27), page=page)
+    assert result["events"] == []
+    if page is not None:
+        assert result["total"] == 0
+        assert result["total_pages"] == 1
+
+
 def test_event_page_honors_zero_and_exclusive_end(abnormal_event_service: AbnormalEventService) -> None:
     """验证分页沿用零时间边界及排他上界。
 

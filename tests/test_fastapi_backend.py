@@ -1,9 +1,12 @@
 """验证本机 API 的认证、配置写保护和业务结果，不连接真实设备。"""
 
 from pathlib import Path
+from contextlib import closing
+import sqlite3
 from unittest.mock import Mock
 
 from fastapi.testclient import TestClient
+from fastapi.routing import iter_route_contexts
 import pytest
 
 from src.api.app import create_app
@@ -66,6 +69,92 @@ def test_health_requires_token_and_trusted_origin(api_client):
     blocked = api_client.get("/api/v1/health", headers=dict(AUTH, Origin="https://attacker.example"))
     assert blocked.status_code == 403
     assert "access-control-allow-origin" not in blocked.headers
+
+
+def test_business_routes_preserve_methods_paths_and_names(configuration_directory):
+    """验证十三个普通业务接口完整注册且保留方法、路径和名称。
+
+    Args:
+        configuration_directory: 临时配置目录。
+
+    Returns:
+        None  # 接口没有遗漏或重复，静态路径排在详情路径之前
+    """
+    # 按原有顺序列出普通业务接口。
+    expected_routes = [
+        ("GET", "/api/v1/machines", "list_machines"),
+        ("POST", "/api/v1/machines", "create_machine"),
+        ("PUT", "/api/v1/machines/{machine_id}", "update_machine"),
+        ("DELETE", "/api/v1/machines/{machine_id}", "delete_machine"),
+        ("GET", "/api/v1/records", "list_records"),
+        ("GET", "/api/v1/records/machines", "record_machines"),
+        ("GET", "/api/v1/records/summary", "record_summary"),
+        ("GET", "/api/v1/records/{session_id}", "record_detail"),
+        ("POST", "/api/v1/records/{session_id}/review", "review_record"),
+        ("GET", "/api/v1/abnormal-events", "abnormal_events"),
+        ("GET", "/api/v1/abnormal-events/machines", "abnormal_machines"),
+        ("GET", "/api/v1/abnormal-events/{event_id}", "abnormal_detail"),
+        ("PUT", "/api/v1/abnormal-events/{event_id}/handling", "set_abnormal_handling"),
+    ]
+
+    # 从完整应用读取真实注册顺序。
+    application = create_app(configuration_directory, token=TOKEN)
+    expected_paths = {path for method, path, name in expected_routes}
+    actual_routes = [
+        (method, route.path, route.name)
+        for route in iter_route_contexts(application.routes)
+        if route.path in expected_paths
+        for method in sorted(route.methods)
+    ]
+    assert actual_routes == expected_routes
+
+
+def test_business_queries_use_shared_services_and_match_static_paths(api_client, monkeypatch):
+    """验证各领域查询复用共享服务，静态接口不进入详情入口。
+
+    Args:
+        api_client: 使用真实服务及临时数据库的回环客户端。
+        monkeypatch: pytest 提供的属性替换工具。
+
+    Returns:
+        None  # 查询保持认证要求，重复请求复用服务且命中正确入口
+    """
+    # 记录两个详情入口的调用。
+    record_service = api_client.app.state.measurement_record_service
+    event_service = api_client.app.state.abnormal_event_service
+    record_details = Mock(wraps=record_service.get_record_details)
+    event_details = Mock(wraps=event_service.get_event)
+    monkeypatch.setattr(record_service, "get_record_details", record_details)
+    monkeypatch.setattr(event_service, "get_event", event_details)
+
+    # 逐个核对列表、机器选项和统计请求使用的共享服务。
+    for service_name, method_name, path, result_field in (
+        ("machine_service", "list_machines", "/api/v1/machines", "machines"),
+        ("measurement_record_service", "list_records", "/api/v1/records", "records"),
+        ("measurement_record_service", "list_record_machines", "/api/v1/records/machines", "machines"),
+        ("measurement_record_service", "get_daily_summary", "/api/v1/records/summary", "recognition_count"),
+        ("abnormal_event_service", "list_events", "/api/v1/abnormal-events", "events"),
+        ("abnormal_event_service", "list_machine_ids", "/api/v1/abnormal-events/machines", "machine_ids"),
+    ):
+        shared_service = getattr(api_client.app.state, service_name)
+        query = Mock(wraps=getattr(shared_service, method_name))
+        monkeypatch.setattr(shared_service, method_name, query)
+
+        # 未认证请求不能进入查询服务。
+        assert api_client.get(path).status_code == 401
+        query.assert_not_called()
+
+        # 重复请求继续使用同一服务实例。
+        for _ in range(2):
+            response = api_client.get(path, headers=AUTH)
+            assert response.status_code == 200
+            assert result_field in response.json()["data"]
+        assert query.call_count == 2
+        assert getattr(api_client.app.state, service_name) is shared_service
+
+    # 静态接口没有被动态详情接口截获。
+    record_details.assert_not_called()
+    event_details.assert_not_called()
 
 
 @pytest.mark.parametrize("host", ["attacker.example", "127.0.0.1.attacker.example", "[invalid"])
@@ -245,6 +334,8 @@ def test_authenticated_shutdown_is_explicit(api_client):
 @pytest.mark.parametrize("suffix", [
     "records?page=1000000000000000000000000",
     "records?end_date=9999-12-31",
+    "records?end_date=9999-12-31&text_length=7",
+    "abnormal-events?end_date=9999-12-31",
     "abnormal-events/999999999999999999999",
 ])
 def test_extreme_query_inputs_fail_validation_without_database_overflow(api_client, suffix):
@@ -410,3 +501,57 @@ def test_evidence_uses_shared_measurement_service_and_authentication(api_client,
     assert response.json()["data"]["count"] == 1
     service.get_record.assert_called_with("session-one")
     assert all(request.args == ("session-one",) for request in service.get_record.call_args_list)
+
+
+def test_review_and_abnormal_handling_remain_available_during_monitoring(api_client):
+    """验证运行与设备占用期间仍允许人工复核和异常处理。
+
+    Args:
+        api_client: 使用真实服务和临时数据库的回环客户端。
+
+    Returns:
+        None  # 两种人工操作真实落库，复核重复和缺失目标保留刷新标记
+    """
+    # 写入待复核的测量记录。
+    record_service = api_client.app.state.measurement_record_service
+    database_path = record_service.measurement_record_repo.database_path
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO measurement_records "
+            "(session_id, machine_id, start_time, finish_time, recognized_lines, evidence_directory, needs_review) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("review-session", "1", "2026-10-01T00:00:00+00:00", "2026-10-01T00:01:00+00:00", '["ABC"]', "", 1),
+        )
+
+    # 写入待人工处理的异常事件。
+    event_service = api_client.app.state.abnormal_event_service
+    event_id = event_service.abnormal_event_repo.insert(100.0, "1", "review-session", "测试异常", "{}")
+    host = api_client.app.state.runtime_host
+    host.status = "running"
+
+    # 持有设备锁时继续执行人工操作。
+    try:
+        with HardwareOwnershipLock():
+            reviewed = api_client.post("/api/v1/records/%20review-session%20/review", json={}, headers=AUTH)
+            handled = api_client.put(
+                f"/api/v1/abnormal-events/{event_id}/handling",
+                json={"handling_status": "handled"},
+                headers=AUTH,
+            )
+        assert reviewed.status_code == 200
+        assert reviewed.json() == {"success": True, "data": None, "message": ""}
+        assert handled.status_code == 200
+        assert record_service.get_record("review-session")["record"]["reviewed_at"] is not None
+        assert event_service.get_event(event_id)["event"]["handled_at"] is not None
+
+        # 重复复核和缺失记录继续返回原有刷新标记。
+        for session_id in ("review-session", "missing-session"):
+            response = api_client.post(f"/api/v1/records/{session_id}/review", json={}, headers=AUTH)
+            assert response.status_code == 409
+            assert response.json() == {
+                "success": False,
+                "data": True,
+                "message": "该记录已完成复核。",
+            }
+    finally:
+        host.status = "stopped"

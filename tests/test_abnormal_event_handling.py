@@ -711,8 +711,8 @@ def test_api_composes_status_machine_session_and_date_filters(
 
     # 通过实际请求验证所有过滤参数及筛选后的分页数量。
     response = handling_client.get("/api/v1/abnormal-events", headers=AUTH, params={
-        "machine_id": "1",
-        "session_id": "target-session",
+        "machine_id": " 1 ",
+        "session_id": " target-session ",
         "start_date": selected_date.isoformat(),
         "end_date": selected_date.isoformat(),
         "handling_status": handling_status,
