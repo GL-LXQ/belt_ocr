@@ -4,7 +4,6 @@ import App from './App.vue'
 import RealtimeView from './views/RealtimeView.vue'
 import HistoryView from './views/HistoryView.vue'
 import AbnormalView from './views/AbnormalView.vue'
-import ImagesView from './views/ImagesView.vue'
 import MachinesView from './views/MachinesView.vue'
 import ConfigurationView from './views/ConfigurationView.vue'
 import './style.css'
@@ -16,11 +15,6 @@ const router = createRouter({
       path: '/history',
       component: HistoryView,
       meta: { title: '历史记录', eyebrow: 'MEASUREMENT ARCHIVE' },
-    },
-    {
-      path: '/images',
-      component: ImagesView,
-      meta: { title: '图片管理', eyebrow: 'VISUAL EVIDENCE' },
     },
     {
       path: '/abnormal',

@@ -7,7 +7,6 @@ import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-uti
 import App from './App.vue'
 import RealtimeView from './views/RealtimeView.vue'
 import HistoryView from './views/HistoryView.vue'
-import ImagesView from './views/ImagesView.vue'
 import AbnormalView from './views/AbnormalView.vue'
 import MachinesView from './views/MachinesView.vue'
 import ConfigurationView from './views/ConfigurationView.vue'
@@ -49,11 +48,6 @@ const routes = [
     path: '/history',
     component: HistoryView,
     meta: { title: '历史记录', eyebrow: 'MEASUREMENT ARCHIVE' },
-  },
-  {
-    path: '/images',
-    component: ImagesView,
-    meta: { title: '图片管理', eyebrow: 'VISUAL EVIDENCE' },
   },
   {
     path: '/abnormal',
@@ -221,7 +215,8 @@ describe('共享页面标题和导航', () => {
 
   it('通过侧栏切换所有页面，返回和前进同步主标题与选中项', async () => {
     const { wrapper, router } = await mountApp()
-    expect(wrapper.get('nav[aria-label="主导航"]').findAll('a')).toHaveLength(6)
+    expect(wrapper.get('nav[aria-label="主导航"]').findAll('a')).toHaveLength(5)
+    expect(wrapper.find('nav a[href="/images"]').exists()).toBe(false)
     const selection = wrapper.get('.nav-selection').element
 
     // 逐个点击真实导航链接，不直接修改路由状态。
@@ -291,7 +286,7 @@ describe('共享页面标题和导航', () => {
     await wrapper.get('input[aria-label="搜索识别文字"]').setValue('未提交的筛选')
 
     // 连续切页仍使用缓存实例，页面和标题始终对应最后一次导航。
-    for (const path of ['/images', '/history', '/machines', '/history']) {
+    for (const path of ['/abnormal', '/history', '/machines', '/history']) {
       await router.push(path)
       await flushPromises()
       expect(wrapper.get('h1').text()).toBe(router.currentRoute.value.meta.title)
@@ -304,7 +299,7 @@ describe('共享页面标题和导航', () => {
 
     // 新页面立即替换旧页面，缓存页不保留在可点击的外壳内。
     expect(wrapper.get('.route-viewport').element.children).toHaveLength(1)
-    expect(wrapper.findComponent(ImagesView).exists()).toBe(false)
+    expect(wrapper.findComponent(AbnormalView).exists()).toBe(false)
     expect(wrapper.findComponent(MachinesView).exists()).toBe(false)
     const source = readFileSync(resolve(process.cwd(), 'src/App.vue'), 'utf8')
     expect(source).toContain('<RouteViewport :route-key="route.path" :live="route.path === \'/\'">')

@@ -366,10 +366,12 @@ watch(
         <div class="table-scroll">
           <table class="abnormal-events-table" aria-label="异常事件列表">
             <colgroup>
+              <col class="abnormal-column-number" />
               <col span="5" />
             </colgroup>
             <thead>
               <tr>
+                <th scope="col">序号</th>
                 <th scope="col">机器</th>
                 <th scope="col">记录时间</th>
                 <th scope="col">异常原因</th>
@@ -377,8 +379,12 @@ watch(
                 <th scope="col">操作</th>
               </tr>
             </thead>
-            <tbody v-if="events.length">
-              <tr v-for="event in events" :key="event.abnormal_event_id">
+            <tbody v-if="data && events.length">
+              <tr v-for="(event, eventIndex) in events" :key="event.abnormal_event_id">
+                <!-- 按当前显示结果的分页信息计算连续序号。 -->
+                <td class="abnormal-row-number">
+                  {{ (data.page - 1) * data.page_size + eventIndex + 1 }}
+                </td>
                 <td :title="machineNames[event.machine_id] || event.machine_id || '--'">
                   {{ machineNames[event.machine_id] || event.machine_id || '--' }}
                 </td>
@@ -461,7 +467,7 @@ watch(
             </tbody>
             <tbody v-else>
               <tr>
-                <td colspan="5" class="abnormal-status-cell">
+                <td colspan="6" class="abnormal-status-cell">
                   <StatePanel
                     :loading="loading && !data"
                     :error="data ? '' : error"
@@ -701,6 +707,13 @@ watch(
 .abnormal-events-table {
   table-layout: fixed;
   min-width: 1000px;
+}
+/* 序号列固定窄宽度，并使用等宽数字。 */
+.abnormal-column-number {
+  width: 56px;
+}
+.abnormal-row-number {
+  font-variant-numeric: tabular-nums;
 }
 .abnormal-handling-trigger {
   border: 0;

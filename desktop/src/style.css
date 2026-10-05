@@ -1813,30 +1813,6 @@ tbody tr:hover {
   color: #4d7a62;
   font-size: 11px;
 }
-.evidence-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 22px;
-}
-.evidence-card {
-  padding: 0;
-  border: 1px solid #e5ebf2;
-  border-radius: 13px;
-  overflow: hidden;
-  text-align: left;
-  background: #fff;
-  min-width: 0;
-}
-.evidence-card:hover {
-  border-color: #aac0df;
-  box-shadow: 0 7px 22px #607c9d0a;
-}
-.evidence-card-preview {
-  height: 178px;
-  background: #f3f5f8;
-  position: relative;
-  padding: 10px;
-}
 .authenticated-image {
   width: 100%;
   height: 100%;
@@ -1864,57 +1840,6 @@ tbody tr:hover {
   text-align: center;
   font-size: 10px;
   line-height: 1.6;
-}
-.image-count {
-  position: absolute;
-  bottom: 12px;
-  right: 12px;
-  background: #ffffffec;
-  border: 1px solid #e7edf4;
-  color: #637287;
-  border-radius: 5px;
-  padding: 4px 7px;
-  font-size: 9px;
-}
-.evidence-card-body {
-  padding: 18px 19px;
-}
-.evidence-card-title {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-.evidence-card-title h3 {
-  font-size: 13px;
-  font-weight: 550;
-}
-.evidence-text {
-  font-size: 11px;
-  color: #5b7390;
-  line-height: 1.75;
-  min-height: 39px;
-  margin: 13px 0;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  overflow-wrap: anywhere;
-}
-.evidence-card-meta {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 10px;
-  color: #5f728b;
-  margin-bottom: 11px;
-}
-.evidence-card-body > time {
-  display: block;
-  border-top: 1px solid #edf1f6;
-  padding-top: 12px;
-  font-size: 9px;
-  color: #657284;
 }
 .evidence-toolbar {
   display: flex;
@@ -2115,9 +2040,6 @@ tbody tr:hover {
   .machine-workspace {
     grid-template-columns: minmax(0, 1fr) 330px;
   }
-  .evidence-grid {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
 }
 @media (max-width: 1250px) {
   .sidebar {
@@ -2145,8 +2067,7 @@ tbody tr:hover {
   .metric-card {
     padding: 17px;
   }
-  .equipment-grid,
-  .evidence-grid {
+  .equipment-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .configuration-sections {
@@ -2224,9 +2145,6 @@ tbody tr:hover {
   }
   .configuration-footer .inline-actions {
     flex-wrap: wrap;
-  }
-  .evidence-card-preview {
-    height: 150px;
   }
   .workspace-footer {
     padding: 0 20px 18px;
@@ -2408,41 +2326,6 @@ tbody tr:hover {
   .readonly-section {
     padding: 20px;
   }
-  .evidence-grid {
-    gap: 13px;
-  }
-  .evidence-card-preview {
-    height: 125px;
-    padding: 5px;
-  }
-  .evidence-card-body {
-    padding: 13px;
-  }
-  .evidence-card-title {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: 7px;
-  }
-  .evidence-card-title h3 {
-    font-size: 12px;
-  }
-  .evidence-text {
-    font-size: 10px;
-    margin: 10px 0;
-  }
-  .evidence-card-meta {
-    font-size: 9px;
-  }
-  .evidence-card-body > time {
-    font-size: 8px;
-    line-height: 1.7;
-  }
-  .image-count {
-    font-size: 8px;
-    padding: 3px 5px;
-    right: 7px;
-    bottom: 7px;
-  }
   .dialog-panel,
   .dialog-panel.dialog-wide {
     width: calc(100vw - 24px);
@@ -2541,10 +2424,8 @@ tbody tr:hover {
 .session-caption,
 .evidence-filename,
 .pagination,
-.image-count,
 .detail-bottom,
 .machine-card-footer,
-.evidence-card-body > time,
 .field-label small,
 .overline,
 .eyebrow,
@@ -2586,7 +2467,6 @@ td,
 }
 .table-heading > span,
 .pagination,
-.evidence-card-body > time,
 .evidence-filename,
 .session-caption {
   font-size: 11px;
@@ -2611,8 +2491,7 @@ td,
   }
 }
 @media (max-width: 480px) {
-  .machine-grid,
-  .evidence-grid {
+  .machine-grid {
     grid-template-columns: 1fr;
   }
   .belt-stage {
@@ -2627,11 +2506,5 @@ td,
   }
   .machine-card-status {
     font-size: 11px;
-  }
-  .evidence-card-preview {
-    height: 180px;
-  }
-  .evidence-card-title {
-    flex-direction: row;
   }
 }

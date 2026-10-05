@@ -151,6 +151,28 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <section v-if="compact" class="evidence-preview" aria-label="证据图片预览">
+    <div class="evidence-preview-heading">
+      <h3>
+        证据图片<span v-if="data?.count != null">（{{ data.count }} 张）</span>
+      </h3>
+      <div v-if="data?.images.length" class="inline-actions">
+        <button
+          class="icon-button"
+          aria-label="刷新证据图片预览"
+          :disabled="loading || !active || !viewActive"
+          @click="load(1)"
+        >
+          <RotateCw :size="15" />
+        </button>
+        <button
+          class="text-button evidence-view-all"
+          :disabled="loading || !active || !viewActive"
+          @click="expandImage(0)"
+        >
+          查看全部
+        </button>
+      </div>
+    </div>
     <div class="evidence-preview-row">
       <div class="evidence-preview-content">
         <StatePanel
@@ -316,6 +338,23 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/* 证据标题显示总数，右侧提供刷新和全部图片入口。 */
+.evidence-preview-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.evidence-preview-heading h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+}
+.evidence-preview-heading h3 span {
+  color: var(--muted);
+  font-size: 12px;
+}
 /* 证据缩略图保留四列，右侧文件夹按钮垂直居中。 */
 .evidence-preview-row {
   display: flex;

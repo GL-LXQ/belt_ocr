@@ -169,15 +169,17 @@ async function copySessionId() {
         <div class="table-scroll" tabindex="0" aria-label="测量记录表，可横向滚动">
           <table class="history-table">
             <caption class="sr-only">
-              机器、时间、OCR 结果摘要、最终频率、状态与操作
+              序号、机器、时间、OCR 结果摘要、最终频率、状态与操作
             </caption>
             <colgroup>
+              <col class="history-column-number" />
               <col span="2" />
               <col class="history-column-summary" />
               <col span="3" />
             </colgroup>
             <thead>
               <tr>
+                <th scope="col">序号</th>
                 <th scope="col">机器</th>
                 <th scope="col">时间</th>
                 <th scope="col">OCR 结果摘要</th>
@@ -187,7 +189,11 @@ async function copySessionId() {
               </tr>
             </thead>
             <tbody v-if="data?.records.length">
-              <tr v-for="item in data.records" :key="item.session_id">
+              <tr v-for="(item, recordIndex) in data.records" :key="item.session_id">
+                <!-- 按当前显示结果的分页信息计算连续序号。 -->
+                <td class="history-row-number">
+                  {{ (data.page - 1) * data.page_size + recordIndex + 1 }}
+                </td>
                 <td class="history-machine-name" :title="item.machine_name">
                   {{ item.machine_name }}
                 </td>
@@ -220,7 +226,7 @@ async function copySessionId() {
             </tbody>
             <tbody v-else>
               <tr>
-                <td colspan="6" class="history-status-cell">
+                <td colspan="7" class="history-status-cell">
                   <StatePanel
                     :loading="loading && !data"
                     :error="data ? '' : error"
@@ -390,7 +396,7 @@ async function copySessionId() {
 </template>
 
 <style scoped>
-/* 恢复机器在前的六列表格、单行摘要和紧凑行高。 */
+/* 列表使用单行摘要和紧凑行高。 */
 .history-results {
   padding: 12px 16px 0;
 }
@@ -400,6 +406,13 @@ async function copySessionId() {
 }
 .history-column-summary {
   width: 30%;
+}
+/* 序号列固定窄宽度，并使用等宽数字。 */
+.history-column-number {
+  width: 56px;
+}
+.history-row-number {
+  font-variant-numeric: tabular-nums;
 }
 .history-table th {
   height: 44px;

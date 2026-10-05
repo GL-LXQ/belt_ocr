@@ -10,7 +10,6 @@ import HistoryView from './HistoryView.vue'
 import MachinesView from './MachinesView.vue'
 import ConfigurationView from './ConfigurationView.vue'
 import AbnormalView from './AbnormalView.vue'
-import ImagesView from './ImagesView.vue'
 import RealtimeView from './RealtimeView.vue'
 import DateRangeFilter from '../components/DateRangeFilter.vue'
 
@@ -252,7 +251,6 @@ afterEach(() => {
 describe('日期范围接入', () => {
   it.each([
     ['历史记录', HistoryView, '/api/v1/records', '20'],
-    ['图片管理', ImagesView, '/api/v1/records', '12'],
     ['异常事件', AbnormalView, '/api/v1/abnormal-events', '20'],
   ] as const)(
     '%s 确定不查询，查询与翻页保留日期参数，重置清空日期',
@@ -1285,8 +1283,8 @@ describe('异常页面工作流', () => {
   })
 })
 
-describe('图片页面工作流', () => {
-  it('卡片进入视野才读取预览目录，进入详情才读取完整证据列表', async () => {
+describe('历史记录证据图片工作流', () => {
+  it('历史列表不读取图片，打开详情后读取证据并展示目录空态', async () => {
     const record = createRecord('lazy-record')
     const defaultRespond = respond
     respond = (url, options) => {
@@ -1298,40 +1296,29 @@ describe('图片页面工作流', () => {
           state: 'missing_directory',
           count: null,
           page: 1,
-          page_size: Number(url.searchParams.get('page_size')),
+          page_size: 24,
           total_pages: 1,
         })
       return defaultRespond(url, options)
     }
-    const wrapper = mountPage(ImagesView)
+    const wrapper = mountPage(HistoryView)
     await flushPromises()
-    expect(
-      requests
-        .find((request) => request.url.pathname === '/api/v1/records')
-        ?.url.searchParams.get('page_size'),
-    ).toBe('12')
     expect(requests.some((request) => request.url.pathname.endsWith('/evidence'))).toBe(false)
-    expect(wrapper.text()).toContain('进入视野后读取')
-    observeCallbacks[0]()
-    await flushPromises()
-    let evidenceRequests = requests.filter((request) => request.url.pathname.endsWith('/evidence'))
-    expect(evidenceRequests).toHaveLength(1)
-    expect(evidenceRequests[0].url.searchParams.get('page_size')).toBe('1')
-    expect(wrapper.text()).toContain('证据目录不存在')
 
-    await wrapper.get('.evidence-card').trigger('click')
+    // 打开历史记录详情后读取完整证据列表。
+    await wrapper.get('.history-view-button').trigger('click')
     await flushPromises()
-    evidenceRequests = requests.filter((request) => request.url.pathname.endsWith('/evidence'))
-    expect(evidenceRequests).toHaveLength(2)
-    expect(evidenceRequests[1].url.searchParams.get('page_size')).toBe('24')
+    const evidenceRequests = requests.filter((request) =>
+      request.url.pathname.endsWith('/evidence'),
+    )
+    expect(evidenceRequests).toHaveLength(1)
+    expect(evidenceRequests[0].url.searchParams.get('page_size')).toBe('24')
     expect(wrapper.get('[role="dialog"]').text()).toContain('证据目录不存在')
+    expect(wrapper.find('.evidence-view-all').exists()).toBe(false)
   })
 
   it('完整图片按选择鉴权读取，切图和关闭详情释放对象地址', async () => {
-    const createObjectURL = vi
-      .fn()
-      .mockReturnValueOnce('blob:first-image')
-      .mockReturnValueOnce('blob:second-image')
+    const createObjectURL = vi.fn(() => `blob:image-${createObjectURL.mock.calls.length}`)
     const revokeObjectURL = vi.fn()
     const NativeURL = URL
     vi.stubGlobal(
@@ -1373,12 +1360,15 @@ describe('图片页面工作流', () => {
         return new Response(new Blob(['image bytes'], { type: 'image/jpeg' }))
       return defaultRespond(url, options)
     }
-    const wrapper = mountPage(ImagesView)
+    const wrapper = mountPage(HistoryView)
     await flushPromises()
-    await wrapper.get('.evidence-card').trigger('click')
+    await wrapper.get('.history-view-button').trigger('click')
     await flushPromises()
-    expect(wrapper.get('[role="dialog"] img').attributes('src')).toBe('blob:first-image')
-    expect(wrapper.get('[role="dialog"] img').attributes('alt')).toBe('first.jpg')
+    expect(requests.some((request) => request.url.pathname.endsWith('/images/first'))).toBe(false)
+    await wrapper.get('.evidence-view-all').trigger('click')
+    await flushPromises()
+    const firstSource = wrapper.get('.evidence-canvas img').attributes('src')
+    expect(wrapper.get('.evidence-canvas img').attributes('alt')).toBe('first.jpg')
     const firstRead = requests.find((request) => request.url.pathname.endsWith('/images/first'))!
     expect(firstRead.options.headers).toMatchObject({ Authorization: 'Bearer workflow-token' })
     expect(firstRead.url.search).toBe('')
@@ -1387,13 +1377,14 @@ describe('图片页面工作流', () => {
     // 切换原图后释放旧地址，关闭详情后释放最后一张原图。
     await wrapper.get('[aria-label="下一张图片"]').trigger('click')
     await flushPromises()
-    expect(revokeObjectURL).toHaveBeenCalledWith('blob:first-image')
-    expect(wrapper.get('[role="dialog"] img').attributes('alt')).toBe('second.jpg')
+    expect(revokeObjectURL).toHaveBeenCalledWith(firstSource)
+    expect(wrapper.get('.evidence-canvas img').attributes('alt')).toBe('second.jpg')
     expect(wrapper.get('[aria-label="下一张图片"]').attributes('disabled')).toBeDefined()
+    const secondSource = wrapper.get('.evidence-canvas img').attributes('src')
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
     await flushPromises()
-    expect(revokeObjectURL).toHaveBeenCalledWith('blob:second-image')
-    expect(createObjectURL).toHaveBeenCalledTimes(2)
+    expect(revokeObjectURL).toHaveBeenCalledWith(secondSource)
+    expect(createObjectURL).toHaveBeenCalledTimes(4)
   })
 
   it('关闭详情取消请求，迟到旧记录不能覆盖新选中的周期', async () => {
@@ -1416,17 +1407,17 @@ describe('图片页面工作流', () => {
         })
       return defaultRespond(url, options)
     }
-    const wrapper = mountPage(ImagesView)
+    const wrapper = mountPage(HistoryView)
     await flushPromises()
-    await wrapper.findAll('.evidence-card')[0].trigger('click')
+    await wrapper.findAll('.history-view-button')[0].trigger('click')
     const pendingRequest = requests.find((request) => request.url.pathname.endsWith('/old-record'))!
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
     expect(pendingRequest.options.signal?.aborted).toBe(true)
-    await wrapper.findAll('.evidence-card')[1].trigger('click')
+    await wrapper.findAll('.history-view-button')[1].trigger('click')
     await flushPromises()
     oldResponse.resolve(createResponse({ record: records[0] }))
     await flushPromises()
-    expect(wrapper.get('[role="dialog"] .session-caption').text()).toBe('new-record')
+    expect(wrapper.get('[role="dialog"] .history-session-meta dd').text()).toBe('new-record')
     expect(
       requests.some((request) => request.url.pathname === '/api/v1/records/old-record/evidence'),
     ).toBe(false)

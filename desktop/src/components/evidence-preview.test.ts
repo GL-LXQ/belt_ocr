@@ -173,6 +173,8 @@ describe('历史记录紧凑证据预览', () => {
     await flushPromises()
 
     expect(wrapper.findAll('.evidence-thumbnail')).toHaveLength(4)
+    expect(wrapper.get('.evidence-preview-heading h3').text()).toBe('证据图片（6 张）')
+    expect(wrapper.get('.evidence-view-all').text()).toBe('查看全部')
     expect(wrapper.findAll('img')).toHaveLength(4)
     expect(wrapper.find('.evidence-toolbar').exists()).toBe(false)
     expect(wrapper.find('.evidence-canvas').exists()).toBe(false)
@@ -229,7 +231,7 @@ describe('历史记录紧凑证据预览', () => {
     expect(wrapper.get('.evidence-filename').text()).toBe('frame-1.jpg')
   })
 
-  it('大图按 24 张跨页切换，关闭后恢复第一页的四张预览', async () => {
+  it('查看全部按 24 张跨页切换，关闭后恢复第一页的四张预览', async () => {
     respond = (url) =>
       url.searchParams.has('page')
         ? success(evidencePage(25, Number(url.searchParams.get('page'))))
@@ -265,7 +267,8 @@ describe('历史记录紧凑证据预览', () => {
         : new Response(new Blob(['image']))
     const wrapper = mountViewer({ compact: true })
     await flushPromises()
-    await wrapper.get('.evidence-thumbnail').trigger('click')
+    expect(wrapper.get('.evidence-preview-heading h3').text()).toBe('证据图片（25 张）')
+    await wrapper.get('.evidence-view-all').trigger('click')
     await flushPromises()
     await wrapper.findAll('.evidence-file')[23]!.trigger('click')
     await flushPromises()
@@ -386,14 +389,16 @@ describe('历史记录紧凑证据预览', () => {
     },
   )
 
-  it('测量证据弹窗保留桌面命令的字符串错误', async () => {
+  it('历史详情的大图弹窗保留桌面命令的字符串错误', async () => {
     // 模拟桌面命令返回目录打开失败。
     desktop.native = true
     desktop.invoke.mockRejectedValueOnce('无法打开系统文件管理器：拒绝访问。')
-    const wrapper = mountViewer()
+    const wrapper = mountViewer({ compact: true })
+    await flushPromises()
+    await wrapper.get('.evidence-view-all').trigger('click')
     await flushPromises()
 
-    // 点击图片管理弹窗的目录按钮并核对错误原文。
+    // 点击大图弹窗的目录按钮并核对错误原文。
     await wrapper.get('.evidence-toolbar .button').trigger('click')
     await flushPromises()
     expect(desktop.invoke).toHaveBeenCalledWith('open_evidence_folder', {

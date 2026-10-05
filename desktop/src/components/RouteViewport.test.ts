@@ -80,11 +80,11 @@ describe('路由位移接续', () => {
   it('请求和内容先切换，快速导航取消旧动画并接续当前位移', async () => {
     const { wrapper, navigate, pageMounted } = mountViewport()
     expect(animate).not.toHaveBeenCalled()
-    navigate('/images')
+    navigate('/abnormal')
     await nextTick()
-    expect(pageMounted).toHaveBeenLastCalledWith('/images')
+    expect(pageMounted).toHaveBeenLastCalledWith('/abnormal')
     expect(wrapper.find('[data-page="/history"]').exists()).toBe(false)
-    expect(wrapper.get('button').text()).toBe('/images')
+    expect(wrapper.get('button').text()).toBe('/abnormal')
     await nextTick()
     expect(animate).toHaveBeenCalledTimes(1)
     expect(animate.mock.calls[0][0][0]).toEqual({ transform: 'translateY(6px)', minHeight: '0px' })
@@ -115,7 +115,7 @@ describe('路由位移接续', () => {
 
   it('实时页立即取消普通页面动效，实时更新不触发容器动画', async () => {
     const { wrapper, navigate } = mountViewport()
-    navigate('/images')
+    navigate('/abnormal')
     await nextTick()
     await nextTick()
     navigate('/')
@@ -131,7 +131,7 @@ describe('路由位移接续', () => {
 
   it('减少运动立即释放动画，后续导航保持即时并在卸载时移除监听', async () => {
     const { wrapper, navigate } = mountViewport()
-    navigate('/images')
+    navigate('/abnormal')
     await nextTick()
     await nextTick()
     Object.defineProperty(reducedMotion, 'matches', { value: true })
@@ -149,7 +149,7 @@ describe('路由位移接续', () => {
 
   it('卸载取消当前动画，已排队的 DOM 更新不会再创建动画', async () => {
     const { wrapper, navigate } = mountViewport()
-    navigate('/images')
+    navigate('/abnormal')
     await nextTick()
     await nextTick()
     navigate('/configuration')

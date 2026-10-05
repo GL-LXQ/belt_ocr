@@ -131,10 +131,48 @@ afterEach(() => {
 })
 
 describe('历史页布局还原', () => {
-  it('按原版顺序展示六列与单行摘要，仅在底部显示总数', async () => {
+  it('翻页后序号连续，加载期间保留当前记录的序号', async () => {
+    // 为两页记录提供分页响应，并延迟第二页返回。
+    const secondPage = deferredResponse()
+    const defaultRespond = respond
+    respond = (url, options) => {
+      if (url.pathname !== '/api/v1/records') return defaultRespond(url, options)
+      if (url.searchParams.get('page') === '2') return secondPage.promise
+      return success({
+        records: [record],
+        page: 1,
+        page_size: 20,
+        total: 22,
+        total_pages: 2,
+      })
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+
+    // 翻页请求未完成时，旧记录仍显示第一页的序号。
+    expect(wrapper.get('.history-row-number').text()).toBe('1')
+    await wrapper.get('[aria-label="下一页"]').trigger('click')
+    expect(wrapper.get('.history-row-number').text()).toBe('1')
+
+    // 第二页响应返回后，序号从 21 继续递增。
+    secondPage.resolve(
+      success({
+        records: [record, { ...record, session_id: 'second-record' }],
+        page: 2,
+        page_size: 20,
+        total: 22,
+        total_pages: 2,
+      }),
+    )
+    await flushPromises()
+    expect(wrapper.findAll('.history-row-number').map((cell) => cell.text())).toEqual(['21', '22'])
+  })
+
+  it('展示序号及原有六列与单行摘要，仅在底部显示总数', async () => {
     const wrapper = mountPage()
     await flushPromises()
     expect(wrapper.findAll('th').map((cell) => cell.text())).toEqual([
+      '序号',
       '机器',
       '时间',
       'OCR 结果摘要',
@@ -143,6 +181,7 @@ describe('历史页布局还原', () => {
       '操作',
     ])
     expect(wrapper.findAll('tbody td').map((cell) => cell.text())).toEqual([
+      '1',
       record.machine_name,
       formatDate(record.finish_time),
       'ORIGINAL-1；ORIGINAL-2…',
@@ -363,7 +402,7 @@ describe('历史页布局还原', () => {
     expect(wrapper.find('.history-review-editor').exists()).toBe(false)
   })
 
-  it('变更查询保留只读旧行和总数，空结果与失败均保留六列表头', async () => {
+  it('变更查询保留只读旧行和总数，空结果与失败均保留七列表头', async () => {
     const wrapper = mountPage()
     await flushPromises()
     const pending = deferredResponse()
@@ -372,7 +411,7 @@ describe('历史页布局还原', () => {
       url.pathname === '/api/v1/records' ? pending.promise : defaultRespond(url, options)
     await wrapper.get('input[aria-label="搜索识别文字"]').setValue('新的筛选')
     await wrapper.get('form').trigger('submit')
-    expect(wrapper.findAll('th')).toHaveLength(6)
+    expect(wrapper.findAll('th')).toHaveLength(7)
     expect(wrapper.get('.history-view-button').attributes('disabled')).toBeDefined()
     expect(wrapper.get('.results-content').attributes('inert')).toBeDefined()
     expect(wrapper.get('.pagination').text()).toContain('共 1 条')
@@ -387,7 +426,7 @@ describe('历史页布局还原', () => {
     await wrapper.get('input[aria-label="搜索识别文字"]').setValue('另一筛选')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(wrapper.findAll('th')).toHaveLength(6)
+    expect(wrapper.findAll('th')).toHaveLength(7)
     expect(wrapper.get('[role="alert"]').text()).toContain('查询失败')
     expect(wrapper.get('.pagination').text()).toContain('共 0 条')
     expect(wrapper.get('.record-update-error').text()).toContain('显示上次查询结果')

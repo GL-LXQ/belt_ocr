@@ -153,6 +153,37 @@ afterEach(() => {
 })
 
 describe('异常页布局还原', () => {
+  it('翻页后序号连续，加载期间保留当前事件的序号', async () => {
+    // 为两页事件提供分页响应，并延迟第二页返回。
+    const secondPage = deferredResponse()
+    const defaultRespond = respond
+    respond = (url) => {
+      if (url.pathname !== '/api/v1/abnormal-events') return defaultRespond(url)
+      if (url.searchParams.get('page') === '2') return secondPage.promise
+      return eventPage([event], 22)
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+
+    // 翻页请求未完成时，旧事件仍显示第一页的序号。
+    expect(wrapper.get('.abnormal-row-number').text()).toBe('1')
+    await wrapper.get('[aria-label="下一页"]').trigger('click')
+    expect(wrapper.get('.abnormal-row-number').text()).toBe('1')
+
+    // 第二页响应返回后，序号从 21 继续递增。
+    secondPage.resolve(
+      success({
+        events: [event, { ...event, abnormal_event_id: 32 }],
+        page: 2,
+        page_size: 20,
+        total: 22,
+        total_pages: 2,
+      }),
+    )
+    await flushPromises()
+    expect(wrapper.findAll('.abnormal-row-number').map((cell) => cell.text())).toEqual(['21', '22'])
+  })
+
   it('处理状态通过键盘打开菜单，关闭菜单不提交且浮层保留样式作用域', async () => {
     const wrapper = mountPage()
     await flushPromises()
@@ -187,24 +218,26 @@ describe('异常页布局还原', () => {
     await flushPromises()
 
     expect(wrapper.findAll('th').map((cell) => cell.text())).toEqual([
+      '序号',
       '机器',
       '记录时间',
       '异常原因',
       '处理状态',
       '操作',
     ])
-    expect(wrapper.findAll('colgroup col')).toHaveLength(1)
-    expect(wrapper.get('colgroup col').attributes('span')).toBe('5')
+    expect(wrapper.findAll('colgroup col')).toHaveLength(2)
+    expect(wrapper.get('colgroup col[span]').attributes('span')).toBe('5')
     const rows = wrapper.findAll('tbody tr')
-    expect(rows.map((row) => row.findAll('td').length)).toEqual([5, 5])
+    expect(rows.map((row) => row.findAll('td').length)).toEqual([6, 6])
     expect(rows[0]!.findAll('td').map((cell) => cell.text())).toEqual([
+      '1',
       '一号皮带机',
       formatDate(event.created_at),
       event.reason,
       '待处理',
       '查看',
     ])
-    expect(rows[1]!.find('td').text()).toBe('retired-7')
+    expect(rows[1]!.findAll('td')[1]!.text()).toBe('retired-7')
     expect(wrapper.get('option[value="1"]').text()).toBe('一号皮带机')
     expect(wrapper.get('option[value="retired-7"]').text()).toBe('retired-7')
     expect(wrapper.find('.table-heading').exists()).toBe(false)
@@ -223,7 +256,7 @@ describe('异常页布局还原', () => {
         : defaultRespond(url)
     const wrapper = mountPage()
     await flushPromises()
-    expect(wrapper.get('tbody td').text()).toBe('1')
+    expect(wrapper.get('tbody td:nth-child(2)').text()).toBe('1')
     expect(wrapper.get('option[value="1"]').text()).toBe('1')
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
@@ -237,7 +270,7 @@ describe('异常页布局还原', () => {
       url.pathname === '/api/v1/abnormal-events' ? pending.promise : defaultRespond(url)
     await wrapper.get('select[aria-label="异常机器"]').setValue('1')
     await wrapper.get('form').trigger('submit')
-    expect(wrapper.findAll('th')).toHaveLength(5)
+    expect(wrapper.findAll('th')).toHaveLength(6)
     expect(wrapper.get('[aria-label="查看异常事件 31"]').attributes('disabled')).toBeDefined()
     expect(wrapper.get('.results-content').attributes('inert')).toBeDefined()
     expect(wrapper.get('.pagination').text()).toContain('共 1 条')
@@ -245,8 +278,8 @@ describe('异常页布局还原', () => {
 
     pending.resolve(eventPage([]))
     await flushPromises()
-    expect(wrapper.findAll('th')).toHaveLength(5)
-    expect(wrapper.get('.abnormal-status-cell').attributes('colspan')).toBe('5')
+    expect(wrapper.findAll('th')).toHaveLength(6)
+    expect(wrapper.get('.abnormal-status-cell').attributes('colspan')).toBe('6')
     expect(wrapper.get('[role="status"]').text()).toContain('当前条件下没有异常事件')
     expect(wrapper.get('.pagination').text()).toContain('共 0 条')
 
@@ -257,8 +290,8 @@ describe('异常页布局还原', () => {
     await wrapper.get('select[aria-label="处理状态"]').setValue('pending')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(wrapper.findAll('th')).toHaveLength(5)
-    expect(wrapper.get('.abnormal-status-cell').attributes('colspan')).toBe('5')
+    expect(wrapper.findAll('th')).toHaveLength(6)
+    expect(wrapper.get('.abnormal-status-cell').attributes('colspan')).toBe('6')
     expect(wrapper.get('[role="alert"]').text()).toContain('查询失败')
     expect(wrapper.get('.pagination').text()).toContain('共 0 条')
     expect(wrapper.get('.record-update-error').text()).toContain('显示上次查询结果')

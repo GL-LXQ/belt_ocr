@@ -6,7 +6,6 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
   Activity,
   History,
-  Images,
   TriangleAlert,
   Cpu,
   SlidersHorizontal,
@@ -44,7 +43,6 @@ let initializing = false
 const navigation = [
   { path: '/', label: '实时监测', icon: Activity },
   { path: '/history', label: '历史记录', icon: History },
-  { path: '/images', label: '图片管理', icon: Images },
   { path: '/abnormal', label: '异常事件', icon: TriangleAlert },
   { path: '/machines', label: '机器管理', icon: Cpu },
   { path: '/configuration', label: '系统配置', icon: SlidersHorizontal },
