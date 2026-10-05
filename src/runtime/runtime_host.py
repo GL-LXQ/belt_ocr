@@ -9,6 +9,7 @@ import logging
 from pathlib import Path
 import threading
 
+from logging_config import summarize_log_reason
 from async_utils import run_blocking_operation
 from config_util import load_config
 from ocr.process import OcrProcessError
@@ -18,6 +19,7 @@ from src.result import Result
 
 
 logger = logging.getLogger(__name__)
+timing_logger = logging.getLogger("measurement.timing")
 
 
 def summarize_failure(error: Exception) -> str:
@@ -383,7 +385,7 @@ class RuntimeHost:
                     self.status = "stopping"
                     self.publish_snapshot()
         except Exception as error:
-            logger.exception("监测宿主运行失败")
+            logger.exception("监测运行失败，原因：%s", summarize_log_reason(error))
             if not self.failure:
                 self.failure = str(error)
                 self.failure_summary = summarize_failure(error)
@@ -768,12 +770,11 @@ class RuntimeHost:
         for machine in machines:
             session_id = machine["active_session_id"]
             if session_id and previous_session_ids.get(machine["id"]) != session_id:
-                logger.info(
-                    "%s 已发布测量启动状态 trace=MEASUREMENT_STATE_PUBLISHED "
-                    "machine_id=%s session_id=%s sequence=%s client_count=%s "
-                    "published_at=%s",
-                    machine["machine_name"],
-                    machine["id"],
+                timing_logger.debug(
+                    "%s 已发布测量启动状态 trace=MEASUREMENT_STATE_PUBLISHED machine_id=%s session_id=%s sequence=%s "
+                    "client_count=%s published_at=%s",
+                    machine['machine_name'],
+                    machine['id'],
                     session_id,
                     self.sequence,
                     len(self.clients),

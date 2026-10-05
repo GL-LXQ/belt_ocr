@@ -11,6 +11,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
+from logging_config import summarize_log_reason
 from config_util import AppConfig
 from repo.machine_repo import MachineRepo
 from repo.measurement_record_repo import MeasurementRecordRepo
@@ -150,11 +151,7 @@ class Database:
         self.initialize_result_database()
 
         # 记录双库初始化完成及所在路径。
-        logger.info(
-            "数据库初始化完成 database_path=%s recovery_path=%s",
-            self.config.database_path,
-            self.config.recovery_path,
-        )
+        logger.info("数据库初始化完成，业务库：%s，运行库：%s", self.config.database_path, self.config.recovery_path)
 
     def initialize_runtime_database(self) -> None:
         """锁定本地实例并创建本地运行表。
@@ -281,10 +278,7 @@ class Database:
                                     )
 
                                 # 记录本轮内容一致，跳过重复写入。
-                                logger.warning(
-                                    "测量记录已存在且内容一致，跳过重复写入 session_id=%s",
-                                    record.session_id,
-                                )
+                                logger.debug("测量记录已存在且内容一致，跳过重复写入 session_id=%s", record.session_id)
                                 return
 
                             # 写入本轮测量记录。
@@ -310,10 +304,7 @@ class Database:
                         raise
 
                     # 关闭本次连接后等待下一次写入尝试。
-                    logger.warning(
-                        "测量记录写锁竞争，准备重试 session_id=%s",
-                        record.session_id,
-                    )
+                    logger.debug("测量记录写锁竞争，准备重试 session_id=%s", record.session_id)
                     time.sleep(0.1)
 
     def close(self) -> None:
@@ -410,8 +401,8 @@ class Database:
                 logging.INFO,
                 __file__,
                 0,
-                "异常事件已记录 abnormal_event_id=%s machine_id=%s session_id=%s reason=%s",
-                (abnormal_event_id, event_machine_id, event_session_id, reason),
+                "异常事件已记录 abnormal_event_id=%s machine_id=%s session_id=%s，原因：%s",
+                (abnormal_event_id, event_machine_id, event_session_id, summarize_log_reason(reason)),
                 None,
                 func="save_abnormal_event",
             )

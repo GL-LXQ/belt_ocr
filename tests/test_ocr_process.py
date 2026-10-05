@@ -155,7 +155,7 @@ def test_initialization_progress_precedes_ready_and_preserves_reuse(tmp_path, ca
     Returns:
         None  # 初始化阶段按顺序记录，后续识别仍返回完整结果
     """
-    caplog.set_level("INFO", logger="ocr.process")
+    caplog.set_level("DEBUG", logger="ocr.process")
     manager = create_manager(tmp_path, initialization_progress=True)
     try:
         manager.initialize()

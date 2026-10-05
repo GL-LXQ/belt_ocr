@@ -1013,6 +1013,76 @@ async def test_start_failure_releases_owner_without_starting_devices(tmp_path, i
     await host.shutdown()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_stage", ["initialization", "worker"])
+async def test_runtime_failure_chain_keeps_traceback_at_host(tmp_path, monkeypatch, caplog, failure_stage):
+    """验证初始化和后台任务故障传至宿主后各保留一份原始堆栈。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        monkeypatch: pytest 依赖替换工具。
+        caplog: pytest 日志捕获工具。
+        failure_stage: 模拟初始化或后台任务失败。
+
+    Returns:
+        None  # 简短错误保留原因，宿主记录唯一完整 traceback
+    """
+    from config_util import AppConfig
+    from runtime.system_runtime import SystemRuntime
+
+    async def fail_operation():
+        """在后台任务边界抛出可定位异常。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 本测试直接抛出异常
+        """
+        raise RuntimeError("测试后台任务故障")
+
+    async def run_failure_chain():
+        """运行真实异常传播边界，替换硬件和资源清理。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 原始故障继续传给宿主
+        """
+        # 创建独立运行时，不初始化数据库或设备。
+        config = AppConfig(
+            database_path=tmp_path / "records.sqlite3",
+            evidence_directory=tmp_path / "evidence",
+            mvs_development_directory=tmp_path,
+        )
+        runtime = SystemRuntime(config, hardware_lock=Mock())
+        runtime._shutdown_system_and_release_resources = AsyncMock()
+        runtime.stop = AsyncMock()
+        try:
+            if failure_stage == "initialization":
+                runtime.database.initialize = Mock(side_effect=RuntimeError("测试初始化故障"))
+                await runtime.start()
+            else:
+                await runtime.run_worker("测试任务", fail_operation)
+                await runtime.wait_for_failure()
+        finally:
+            if runtime.shutdown_task is not None:
+                await runtime.shutdown_task
+
+    # 使用真实宿主异常边界收集运行线程传播的故障。
+    host = create_host(tmp_path, FakeRuntime())
+    monkeypatch.setattr(host, "run_runtime_thread", lambda: asyncio.run(run_failure_chain()))
+    await host.run_monitoring()
+    traceback_records = [record for record in caplog.records if record.exc_info]
+    assert host.status == "failed"
+    assert len(traceback_records) == 1
+    assert traceback_records[0].name == "runtime.runtime_host"
+    expected_reason = "测试初始化故障" if failure_stage == "initialization" else "测试后台任务故障"
+    assert expected_reason in host.failure
+    assert caplog.text.count("Traceback (most recent call last)") == 1
+
+
 def test_snapshot_schema_rejects_missing_session_identity():
     """显式快照模型拒绝不能按周期恢复的事件数据。
 

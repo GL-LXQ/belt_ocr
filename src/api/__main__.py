@@ -220,6 +220,10 @@ def main() -> int:
     runtime_handler = configure_runtime_logging(log_directory)
 
     # 将桌面指定的运行诊断日志追加到 UTF-8 文件。
+    diagnostic_handler = None
+    timing_logger = logging.getLogger("measurement.timing")
+    previous_timing_level = timing_logger.level
+    previous_timing_propagation = timing_logger.propagate
     diagnostic_log_path = os.environ.get("BELTVISION_DIAGNOSTIC_LOG")
     if diagnostic_log_path:
         diagnostic_log_file = Path(diagnostic_log_path)
@@ -234,12 +238,21 @@ def main() -> int:
             diagnostic_handler.setFormatter(
                 logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
             )
+            # 专项文件保留普通日志和专用时序 DEBUG。
+            diagnostic_handler.addFilter(
+                lambda record: record.levelno >= logging.INFO or record.name == "measurement.timing"
+            )
             logging.getLogger().addHandler(diagnostic_handler)
+
+            # 时序日志直接进入专项文件，不传播到控制台和正式文件。
+            timing_logger.setLevel(logging.DEBUG)
+            timing_logger.propagate = False
+            timing_logger.addHandler(diagnostic_handler)
         except OSError as error:
             logging.getLogger(__name__).warning("运行诊断日志不可写：%s", error)
         else:
             # 记录本次后端开始写入诊断日志的时间和进程编号。
-            logging.getLogger(__name__).info(
+            timing_logger.debug(
                 "已启用运行诊断日志 trace=DIAGNOSTIC_LOG_READY "
                 "process_id=%s path=%s",
                 os.getpid(),
@@ -270,6 +283,17 @@ def main() -> int:
         logging.getLogger(__name__).exception("后端运行发生未预期异常")
         return 2
     finally:
+        # 关闭专项文件并恢复专用时序 logger。
+        if diagnostic_handler is not None:
+            logging.getLogger().removeHandler(diagnostic_handler)
+            timing_logger.removeHandler(diagnostic_handler)
+            try:
+                diagnostic_handler.close()
+            except OSError as error:
+                print(f"运行诊断日志关闭失败，原因：{error}", file=sys.stderr)
+        timing_logger.setLevel(previous_timing_level)
+        timing_logger.propagate = previous_timing_propagation
+
         # 移除正式日志处理器并关闭文件。
         logging.getLogger().removeHandler(runtime_handler)
         runtime_handler.close()

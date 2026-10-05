@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from logging_config import summarize_log_reason
 from async_utils import run_blocking_operation
 from enums import EventType
 from models import CaptureResult, RuntimeEvent, PublishEvent
@@ -66,9 +67,7 @@ class CaptureTask:
         except Exception:
             # 标记相机故障，记录采集异常并继续抛出。
             self.sdk_camera.faulted = True
-            logger.exception(
-                "相机取流过程中发生异常 camera_serial=%s", self.sdk_camera.serial
-            )
+            logger.exception("相机取流失败，相机序列号：%s", self.sdk_camera.serial)
             raise
         finally:
             # 在同一线程停止取流。
@@ -77,9 +76,7 @@ class CaptureTask:
             except Exception:
                 # 停流失败时标记相机故障并抛出。
                 self.sdk_camera.faulted = True
-                logger.exception(
-                    "相机停止取流失败 camera_serial=%s", self.sdk_camera.serial
-                )
+                logger.exception("相机停止取流失败，相机序列号：%s", self.sdk_camera.serial)
                 raise
 
         # 成功停流后返回本轮全部帧和统计。
@@ -227,15 +224,7 @@ class Camera:
         )
 
         # 记录本轮采集启动参数。
-        logger.info(
-            "%s 相机采集开始 machine_id=%s session_id=%s "
-            "camera_serial=%s capture_window_ms=%s",
-            self.machine_name,
-            self.machine_id,
-            session_id,
-            sdk_camera.serial,
-            self.capture_window_ms,
-        )
+        logger.info("相机开始采集 machine_id=%s session_id=%s，相机序列号：%s", self.machine_id, session_id, self.sdk_camera.serial)
 
         return capture_task, delivery_task
 
@@ -327,11 +316,7 @@ class Camera:
         except Exception:
             # 采集线程未记录过的调度异常在此记录。
             if not capture_task.sdk_camera.faulted:
-                logger.exception(
-                    "%s 相机采集任务发生未分类异常 machine_id=%s",
-                    self.machine_name,
-                    self.machine_id,
-                )
+                logger.exception("相机采集任务发生未分类异常 machine_id=%s", self.machine_id)
             raise
         finally:
             # 归还本轮锁并通知现场停流完成。
@@ -341,13 +326,11 @@ class Camera:
         if capture_error is not None:
             # 记录本轮采集故障身份，底层异常已有记录。
             logger.error(
-                "%s 本轮相机采集失败 machine_id=%s session_id=%s "
-                "camera_serial=%s error=%s",
-                self.machine_name,
+                "相机采集失败 machine_id=%s session_id=%s，相机序列号：%s，原因：%s",
                 self.machine_id,
                 session_id,
                 capture_task.sdk_camera.serial,
-                capture_error,
+                summarize_log_reason(capture_error),
             )
             await self.publish_event(RuntimeEvent(
                 EventType.CAPTURE_FAILED,
@@ -359,14 +342,11 @@ class Camera:
 
         # 记录本轮采集完成的帧数和耗时。
         logger.info(
-            "%s 相机采集完成 machine_id=%s session_id=%s frame_count=%s "
-            "capture_duration_seconds=%.3f received_frame_count=%s",
-            self.machine_name,
+            "相机采集完成 machine_id=%s session_id=%s，采集 %s 张，耗时 %.0f ms",
             self.machine_id,
             session_id,
             len(result.frames),
-            result.statistics["capture_duration_seconds"],
-            result.statistics["received_frame_count"],
+            result.statistics["capture_duration_seconds"] * 1000,
         )
 
         try:
@@ -374,12 +354,7 @@ class Camera:
             await self.publish_event(RuntimeEvent(EventType.CAPTURE_COMPLETED, self.machine_id, session_id, result))
         except Exception:
             # 记录结果交付异常并结束后台任务。
-            logger.exception(
-                "%s 相机采集结果交付到测量流程失败 machine_id=%s session_id=%s",
-                self.machine_name,
-                self.machine_id,
-                session_id,
-            )
+            logger.exception("相机采集结果交付到测量流程失败 machine_id=%s session_id=%s", self.machine_id, session_id)
             raise
 
     async def stop(self) -> None:

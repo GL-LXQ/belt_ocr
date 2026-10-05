@@ -10,6 +10,7 @@ from pathlib import Path
 from runtime.hardware_lock import HardwareOwnershipLock
 from datetime import datetime, timezone
 
+from logging_config import summarize_log_reason
 from camera.camera import Camera
 from camera.hikrobot_sdk import MvsError, load_mvs_sdk
 from config_util import AppConfig, MachineConfig, validate_io_configuration
@@ -26,6 +27,7 @@ from modbus_client import ModbusClient
 
 
 logger = logging.getLogger(__name__)
+timing_logger = logging.getLogger("measurement.timing")
 
 
 class SystemRuntime:
@@ -135,7 +137,7 @@ class SystemRuntime:
                 loop.call_soon_threadsafe(self.handle_system_failure, error)
             except RuntimeError:
                 # 运行循环已结束时不再交付迟到故障。
-                logger.error("运行循环已结束，OCR 迟到故障：%s", error)
+                logger.error("运行循环已结束，收到OCR故障，原因：%s", summarize_log_reason(error))
 
     async def settle_ocr_failure(self) -> None:
         """使用原始 OCR 故障结算源周期或补记系统异常。
@@ -291,13 +293,8 @@ class SystemRuntime:
         # 在任何数据库或设备初始化前独占现场设备。
         self.hardware_lock.acquire()
 
-        # 记录本次启动使用的存储路径。
-        logger.info(
-            "监测系统开始启动 database_path=%s recovery_path=%s evidence_directory=%s",
-            self.config.database_path,
-            self.config.recovery_path,
-            self.config.evidence_directory,
-        )
+        # 记录监测系统开始启动。
+        logger.info("监测系统开始启动")
         try:
             # 创建证据图片目录，此处按同步方式执行。
             self.config.evidence_directory.mkdir(parents=True, exist_ok=True)
@@ -317,12 +314,11 @@ class SystemRuntime:
             )
 
             # 记录本次运行加载的启用机器。
-            logger.info(
-                "监测系统已加载启用机器 machine_count=%s machines=%s",
+            logger.debug(
+                "已加载启用机器，共 %s 台：%s",
                 len(self.machines),
                 ",".join(
-                    f"{machine.machine_config.machine_name}"
-                    f"(id={machine.machine_config.machine_id})"
+                    f"{machine.machine_config.machine_name}(machine_id={machine.machine_config.machine_id})"
                     for machine in self.machines.values()
                 ),
             )
@@ -372,11 +368,10 @@ class SystemRuntime:
                 # 记录单台相机设备连接失败。
                 except MvsError as error:
                     logger.error(
-                        "%s 相机连接失败 machine_id=%s camera_serial=%s error=%s",
-                        machine_config.machine_name,
+                        "相机连接失败 machine_id=%s，相机序列号：%s，原因：%s",
                         machine_config.machine_id,
                         machine_config.camera_serial,
-                        error,
+                        summarize_log_reason(error),
                     )
                     if notify_camera_state is not None:
                         notify_camera_state(machine_config.machine_id, "连接失败", str(error))
@@ -392,10 +387,14 @@ class SystemRuntime:
 
                 # 记录本机相机连接成功。
                 logger.info(
-                    "%s 相机连接成功 machine_id=%s camera_serial=%s "
-                    "pixel_format=%s exposure_time_us=%s gain=%s "
-                    "line_selector=%s line_mode=%s line_source=%s strobe_enabled=%s",
-                    machine_config.machine_name,
+                    "相机连接成功 machine_id=%s，相机序列号：%s",
+                    machine_config.machine_id,
+                    machine_config.camera_serial,
+                )
+
+                # 记录相机的采集参数。
+                logger.debug(
+                    "相机参数 machine_id=%s，相机序列号：%s，像素格式：%s，曝光 %s μs，增益 %s，输出线：%s，模式：%s，信号源：%s，闪光灯启用：%s",
                     machine_config.machine_id,
                     machine_config.camera_serial,
                     machine_config.camera_pixel_format,
@@ -461,19 +460,13 @@ class SystemRuntime:
                 machine.notify_overall_status()
 
             # 记录 Runtime 已正式启动并开放现场信号入口。
-            logger.info(
-                "监测系统启动完成 machine_count=%s worker_count=%s "
-                "modbus_serial_port=%s",
-                len(self.machines),
-                len(self.worker_tasks),
-                serial_port,
-            )
+            logger.info("监测系统启动完成，启用 %s 台机器，IO端口：%s", len(self.machines), serial_port)
         except OcrAbortedError:
             # 主动停止初始化不登记模型故障。
             await self.stop()
         except BaseException as error:
             # 记录启动失败异常。
-            logger.exception("测量系统初始化失败")
+            logger.error("监测系统初始化失败，原因：%s", summarize_log_reason(error))
 
             # 保存启动故障，供主流程读取。
             if isinstance(error, Exception):
@@ -519,6 +512,7 @@ class SystemRuntime:
         input_count = max(
             self.config.io_machine_channels[machine_id] for machine_id in self.machines
         ) + 1
+        io_failure_reported = False
         while not self.stopping:
             # 读取全部启用机器覆盖范围内的 DI 状态。
             states = await self.modbus_client.read_discrete_inputs(
@@ -530,14 +524,14 @@ class SystemRuntime:
             if self.stopping or not self.accepting_signals:
                 break
 
-            # 通信失败时记录日志。
+            # 每次通信中断只提示一次。
             if states is None:
-                logger.warning(
-                    "Modbus DI读取失败，已清空旧状态；未关闭的测量将按IO中断处理，"
-                    "并等待自动重连 serial_port=%s reconnect_interval_ms=%s",
-                    self.config.modbus_serial_port,
-                    self.config.modbus_reconnect_interval_ms,
-                )
+                if not io_failure_reported:
+                    logger.warning(
+                        "IO通信中断，等待自动重连，未结束测量将中断，端口：%s",
+                        self.config.modbus_serial_port,
+                    )
+                    io_failure_reported = True
 
                 # 清空旧 DI 状态。
                 self.io_previous_states.clear()
@@ -552,6 +546,11 @@ class SystemRuntime:
                 # 按重连间隔等待下一轮读取。
                 await asyncio.sleep(self.config.modbus_reconnect_interval_ms / 1000)
                 continue
+
+            # 收到完整 DI 数据时提示通信恢复。
+            if io_failure_reported and len(states) >= input_count:
+                logger.info("IO通信已恢复，端口：%s", self.config.modbus_serial_port)
+                io_failure_reported = False
 
             # 处理有效状态后按正常轮询间隔等待。
             await self.handle_io_states(states)
@@ -571,12 +570,7 @@ class SystemRuntime:
 
         # 状态数量不足时放弃整次读取结果。
         if len(states) < input_count:
-            logger.warning(
-                "Modbus DI响应数量不足，本次读取已忽略 "
-                "expected_count=%s actual_count=%s",
-                input_count,
-                len(states),
-            )
+            logger.debug("IO响应数量不足，已忽略本次读取，需要 %s 个，实际 %s 个", input_count, len(states))
             return
 
         # 按机器绑定通道逐一处理初始状态或状态变化。
@@ -593,10 +587,8 @@ class SystemRuntime:
                     machine.pending_reset_session_id = None
 
                 # 记录本机 DI 初始状态。
-                logger.info(
-                    "%s 已建立DI初始状态，本次不触发启动或关闭 "
-                    "machine_id=%s channel=%s state=%s",
-                    machine.machine_config.machine_name,
+                logger.debug(
+                    "已建立DI初始状态，本次不触发启动或关闭 machine_id=%s channel=%s state=%s",
                     machine_id,
                     channel,
                     current_state,
@@ -609,10 +601,8 @@ class SystemRuntime:
                 signal_log_step = (
                     "IO_START_RECEIVED" if current_state else "IO_CLOSE_RECEIVED"
                 )
-                logger.info(
-                    "%s DI状态变化，将发送%s machine_id=%s channel=%s "
-                    "previous=%s current=%s trace=%s observed_at=%s",
-                    machine.machine_config.machine_name,
+                timing_logger.debug(
+                    "DI状态变化，将发送%s machine_id=%s channel=%s previous=%s current=%s trace=%s observed_at=%s",
                     signal_name,
                     machine_id,
                     channel,
@@ -771,12 +761,24 @@ class SystemRuntime:
         self.accepting_signals = False
         if self.failure is None:
             self.failure = error
-            logger.error(
-                "检测到系统级故障，停止接收新信号并开始退出 "
-                "error_type=%s error=%s",
-                type(error).__name__,
-                error,
-            )
+            # OCR 故障保留执行阶段和源测量身份。
+            if isinstance(error, OcrProcessError):
+                operation_name = "OCR识别"
+                if error.phase == "initialization":
+                    operation_name = "OCR初始化"
+                elif error.phase == "idle":
+                    operation_name = "OCR进程"
+                logger.error(
+                    "%s%s machine_id=%s session_id=%s error_type=%s，原因：%s",
+                    operation_name,
+                    "超时" if error.timed_out else "失败",
+                    error.machine_id,
+                    error.session_id,
+                    type(error).__name__,
+                    summarize_log_reason(error),
+                )
+            else:
+                logger.error("系统发生故障，开始停止 error_type=%s，原因：%s", type(error).__name__, summarize_log_reason(error))
         else:
             self.cleanup_diagnostics.append(str(error))
 
@@ -840,12 +842,12 @@ class SystemRuntime:
         except asyncio.CancelledError:
             # 非停止流程中的取消按故障登记。
             if not self.stopping:
-                logger.exception("后台任务意外取消 component=%s", component)
+                logger.exception("后台任务意外取消，任务：%s", component)
                 self.handle_system_failure(RuntimeError(f"后台任务意外取消：{component}"))
             raise
         except Exception as error:
             # 记录后台运行异常并交给系统故障入口。
-            logger.exception("后台任务失败 component=%s", component)
+            logger.error("后台任务失败，任务：%s，原因：%s", component, summarize_log_reason(error))
             self.handle_system_failure(error)
 
     async def wait_for_failure(self) -> None:
@@ -959,13 +961,8 @@ class SystemRuntime:
             返回示例：
                 None  # 测量、任务和相机资源已清理，清理故障保存在 failure 中
         """
-        # 记录本次停止开始时的故障、机器和后台任务数量。
-        logger.info(
-            "监测系统开始停止 failure=%s machine_count=%s worker_count=%s",
-            self.failure,
-            len(self.machines),
-            len(self.worker_tasks),
-        )
+        # 记录监测系统开始停止。
+        logger.info("监测系统开始停止")
 
         # 关闭信号入口并标记进入停止流程。
         self.accepting_signals = False
@@ -1070,5 +1067,8 @@ class SystemRuntime:
             # 通知全部状态等待方本次退出已结束。
             self.state_changed.set()
 
-            # 记录全部资源释放完成时的最终故障状态。
-            logger.info("监测系统资源释放完成 failure=%s", self.failure)
+            # 记录资源释放后的停止结果。
+            if self.cleanup_failed:
+                logger.error("监测系统停止未完成，资源清理失败")
+            else:
+                logger.info("监测系统已停止")

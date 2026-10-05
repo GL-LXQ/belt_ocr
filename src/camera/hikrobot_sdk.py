@@ -517,7 +517,7 @@ class MvsSdk:
             try:
                 camera.close()
             except Exception:
-                logger.exception("相机打开失败后的资源清理失败 camera_serial=%s", serial)
+                logger.exception("相机打开失败后的资源清理失败，相机序列号：%s", serial)
 
             # 保留最先发生的异常及其故障分类。
             raise

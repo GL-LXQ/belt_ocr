@@ -125,7 +125,7 @@ async def test_io_recovery_only_uses_first_read_as_baseline(
             None  # 断线仅通知一次且恢复首读未触发机器事件
     """
     # 记录 DI 初始状态和电平变化日志。
-    caplog.set_level(logging.INFO)
+    caplog.set_level(logging.DEBUG)
 
     # 建立单机运行对象和轮询读数序列。
     config = AppConfig(
@@ -208,11 +208,11 @@ async def test_io_recovery_only_uses_first_read_as_baseline(
 
     # 核对首读只记录初始状态，首个边沿同时记录电平变化。
     assert (
-        "1号皮带机 已建立DI初始状态，本次不触发启动或关闭 "
+        "已建立DI初始状态，本次不触发启动或关闭 "
         "machine_id=1 channel=0 state=False"
     ) in caplog.text
     assert (
-        "1号皮带机 DI状态变化，将发送机器启动信号 "
+        "DI状态变化，将发送机器启动信号 "
         "machine_id=1 channel=0 previous=False current=True"
     ) in caplog.text
 
@@ -231,3 +231,60 @@ async def test_io_recovery_only_uses_first_read_as_baseline(
         if "已建立DI初始状态" in record.getMessage()
     ]
     assert len(baseline_logs) == 2
+
+    # 一段连续失败只产生一次告警，恢复时只提示一次。
+    assert caplog.text.count("IO通信中断，等待自动重连") == 1
+    assert caplog.text.count("IO通信已恢复") == 1
+
+
+@pytest.mark.asyncio
+async def test_initial_io_failure_logs_once_until_valid_recovery(tmp_path, caplog):
+    """验证首次连接持续失败可见，短响应不会误报恢复。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        caplog: pytest 日志捕获工具。
+
+    Returns:
+        None  # 两段中断各告警一次，仅完整 DI 数据产生恢复提示
+    """
+    # 使用无设备运行时和固定 DI 序列模拟两次中断。
+    config = AppConfig(
+        database_path=tmp_path / "records.sqlite3",
+        evidence_directory=tmp_path / "evidence",
+        mvs_development_directory=tmp_path,
+        io_machine_channels={"1": 0},
+        modbus_reconnect_interval_ms=1,
+        modbus_poll_interval_ms=1,
+    )
+    runtime = SystemRuntime(config)
+    runtime.machines = {"1": SimpleNamespace(active_session=None)}
+    runtime.accepting_signals = True
+    runtime.handle_io_states = AsyncMock()
+    readings = iter([None, None, [], None, [False], None, None, [True]])
+    caplog.set_level(logging.INFO)
+
+    async def read_states(**arguments):
+        """依次返回通信结果，耗尽后停止监听。
+
+        Args:
+            arguments: 当前读取请求的地址和数量。
+
+        Returns:
+            [False]  # 完整 DI 数据；空列表为短响应，None 为通信失败
+        """
+        try:
+            return next(readings)
+        except StopIteration:
+            runtime.stopping = True
+            return None
+
+    # 运行真实监听循环，业务状态处理使用测试替身。
+    runtime.modbus_client = SimpleNamespace(read_discrete_inputs=read_states)
+    await runtime.listen_io()
+    messages = [record.getMessage() for record in caplog.records]
+    assert [record.levelname for record in caplog.records] == ["WARNING", "INFO", "WARNING", "INFO"]
+    assert messages[0].startswith("IO通信中断")
+    assert messages[1].startswith("IO通信已恢复")
+    assert messages[2:] == messages[:2]
+    assert runtime.handle_io_states.await_count == 3

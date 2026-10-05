@@ -77,6 +77,7 @@ def test_busy_write_succeeds_on_second_attempt(
         返回示例：
             None  # 第二次写入成功且只保存一条记录
     """
+    caplog.set_level("DEBUG", logger="database")
     database, record = create_database_and_record(tmp_path)
     successful_connection = sqlite3.connect(database.config.database_path)
     busy_error = sqlite3.OperationalError("database is locked")
@@ -100,15 +101,15 @@ def test_busy_write_succeeds_on_second_attempt(
     assert connect_mock.call_count == 2
     sleep_mock.assert_called_once_with(0.1)
 
-    # 核对重试前只记录一条写锁竞争告警。
-    retry_warnings = [
+    # 核对重试前只记录一条写锁竞争调试日志。
+    retry_logs = [
         log_record
         for log_record in caplog.records
         if "测量记录写锁竞争" in log_record.getMessage()
     ]
-    assert len(retry_warnings) == 1
-    assert retry_warnings[0].levelname == "WARNING"
-    assert retry_warnings[0].getMessage() == "测量记录写锁竞争，准备重试 session_id=session-1"
+    assert len(retry_logs) == 1
+    assert retry_logs[0].levelname == "DEBUG"
+    assert retry_logs[0].getMessage() == "测量记录写锁竞争，准备重试 session_id=session-1"
 
     # 核对最终写入内容。
     with sqlite3.connect(database.config.database_path) as connection:

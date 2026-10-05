@@ -5,6 +5,7 @@ import logging
 import sqlite3
 from datetime import date, datetime, time, timedelta, timezone
 
+from logging_config import summarize_log_reason
 from src.repo.measurement_record_repo import MeasurementRecordRepo
 
 
@@ -58,7 +59,7 @@ class MeasurementRecordService:
             }
         except sqlite3.Error as error:
             # 记录数据库读取故障。
-            logger.exception("历史机器读取失败")
+            logger.exception("历史机器读取失败，原因：%s", summarize_log_reason(error))
 
             # 抛出可直接展示的业务提示。
             raise MeasurementRecordServiceError("历史机器读取失败。") from error
@@ -161,7 +162,7 @@ class MeasurementRecordService:
             }
         except (sqlite3.Error, json.JSONDecodeError) as error:
             # 记录数据库或 JSON 读取故障。
-            logger.exception("历史记录读取失败")
+            logger.exception("历史记录读取失败 machine_id=%s，原因：%s", machine_id, summarize_log_reason(error))
 
             # 抛出可直接展示的业务提示。
             raise MeasurementRecordServiceError("历史记录读取失败。") from error
@@ -199,7 +200,7 @@ class MeasurementRecordService:
             )
         except sqlite3.Error as error:
             # 记录数据库统计读取故障。
-            logger.exception("今日检测统计读取失败")
+            logger.exception("今日检测统计读取失败，原因：%s", summarize_log_reason(error))
 
             # 转换为现有测量记录服务错误。
             raise MeasurementRecordServiceError("今日检测统计读取失败。") from error
@@ -242,7 +243,7 @@ class MeasurementRecordService:
             }
         except (sqlite3.Error, json.JSONDecodeError) as error:
             # 记录数据库或 JSON 读取故障。
-            logger.exception("历史详情读取失败")
+            logger.exception("历史详情读取失败 session_id=%s，原因：%s", session_id, summarize_log_reason(error))
 
             # 抛出可直接展示的业务提示。
             raise MeasurementRecordServiceError("历史详情读取失败。") from error
@@ -283,7 +284,7 @@ class MeasurementRecordService:
             )
         except sqlite3.Error as error:
             # 记录复核写入的数据库故障。
-            logger.exception("人工复核保存失败")
+            logger.exception("人工复核保存失败 session_id=%s，原因：%s", session_id, summarize_log_reason(error))
 
             # 抛出可直接展示的业务提示。
             raise MeasurementRecordServiceError("人工复核保存失败。") from error

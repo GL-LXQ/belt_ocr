@@ -50,7 +50,7 @@ class DailyLogHandler(logging.Handler):
             self.stream.write(self.format(record) + "\n")
             self.stream.flush()
         except OSError as error:
-            print(f"正式运行日志写入失败 path={log_path}：{error}", file=sys.stderr)
+            print(f"正式运行日志写入失败，文件：{log_path}，原因：{error}", file=sys.stderr)
 
     def close(self) -> None:
         """关闭正式日志文件并释放处理器资源。
@@ -69,7 +69,7 @@ class DailyLogHandler(logging.Handler):
                 try:
                     previous_stream.close()
                 except OSError as error:
-                    print(f"正式运行日志关闭失败 path={self.log_path}：{error}", file=sys.stderr)
+                    print(f"正式运行日志关闭失败，文件：{self.log_path}，原因：{error}", file=sys.stderr)
         finally:
             self.release()
             super().close()
@@ -94,5 +94,25 @@ def configure_runtime_logging(log_directory: Path) -> DailyLogHandler:
     # 添加正式文件处理器，并写入本次启动记录。
     handler = DailyLogHandler(log_directory)
     root_logger.addHandler(handler)
-    logging.getLogger(__name__).info("已启用正式运行日志 path=%s", log_directory)
+    logging.getLogger(__name__).info("已启用正式运行日志，目录：%s", log_directory)
     return handler
+
+
+def summarize_log_reason(reason: object) -> str:
+    """将原因整理为单行日志摘要，不修改原始原因。
+
+    Args:
+        reason: 已有的异常对象或原因文字。
+
+    Returns:
+        "RuntimeError: OCR进程异常退出"  # 日志显示的原因摘要
+    """
+    # 提取嵌入堆栈最后的异常说明。
+    message = str(reason)
+    if "Traceback (most recent call last)" in message:
+        lines = message.replace("\\n", "\n").splitlines()
+        message = next(line.strip(" '\"(),") for line in reversed(lines) if line.strip(" '\"(),"))
+
+    # 合并普通多行原因，并限制单条摘要长度。
+    message = "；".join(line.strip() for line in message.splitlines() if line.strip())
+    return message if len(message) <= 300 else message[:300] + "…"

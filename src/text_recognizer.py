@@ -424,7 +424,7 @@ class TextRecognizer:
 
         # 没有选出最终文字时，将本轮全部测量帧留给人工复核。
         if not recognized_lines:
-            logger.warning("本轮没有最终文字，人工复核 session_id=%s", session_id)
+            logger.debug("本轮没有最终文字，人工复核 session_id=%s", session_id)
             review_reason = (
                 f"{review_reason}；没有最终文字"
                 if review_reason else "没有最终文字"
@@ -626,7 +626,7 @@ class TextRecognizer:
 
             # 当前类别没有任何候选。
             if not candidates:
-                logger.warning("%s字符文字没有候选，人工复核", character_length)
+                logger.debug("%s字符文字没有候选，人工复核", character_length)
                 review_reasons.append(f"没有可靠的 {character_length} 位文字")
                 continue
 
@@ -641,7 +641,7 @@ class TextRecognizer:
 
                 # 当前类别有候选，但没有一个符合格式要求。
                 if not candidates:
-                    logger.warning("%s字符文字没有格式正确的候选，人工复核", character_length)
+                    logger.debug("%s字符文字没有格式正确的候选，人工复核", character_length)
                     review_reasons.append(f"没有格式正确的 {character_length} 位文字")
                     continue
 
@@ -664,7 +664,7 @@ class TextRecognizer:
 
             # 最高置信度仍低于最低要求。
             if best_candidate["confidence"] < minimum_confidence:
-                logger.warning("%s字符文字没有可靠候选，人工复核", character_length)
+                logger.debug("%s字符文字没有可靠候选，人工复核", character_length)
                 review_reasons.append(f"{character_length} 位文字最高置信度不足")
                 continue
 
@@ -697,7 +697,7 @@ class TextRecognizer:
 
         # 没有可靠的 8 字符候选时，记录人工复核原因。
         if not reliable_eight_candidates:
-            logger.warning("8字符文字没有可靠候选，人工复核")
+            logger.debug("8字符文字没有可靠候选，人工复核")
             review_reasons.append("没有可靠的 8 位文字")
         else:
             # 有可靠候选时，按连续编号规则选出最终 8 字符文字。

@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from logging_config import summarize_log_reason
 from camera.camera import Camera, CaptureTask
 from config_util import MachineConfig, AppConfig
 from frequency_adapter import FrequencyAdapter
@@ -40,6 +41,7 @@ from database import (
 
 
 logger = logging.getLogger(__name__)
+timing_logger = logging.getLogger("measurement.timing")
 
 
 class ImageEncodingError(RuntimeError):
@@ -298,9 +300,7 @@ class MachineRuntime:
         # 现场仍被当前周期占用时，忽略重复启动信号。
         if self.active_session is not None:
             logger.warning(
-                "%s 收到启动信号，但当前测量尚未结束，已忽略本次启动 "
-                "machine_id=%s active_session_id=%s",
-                self.machine_config.machine_name,
+                "当前测量尚未结束，已忽略启动 machine_id=%s session_id=%s",
                 self.machine_config.machine_id,
                 self.active_session.session_id,
             )
@@ -309,22 +309,15 @@ class MachineRuntime:
         # 机器已经发生故障时，忽略新的启动信号。
         if self.machine_failure_reason is not None:
             logger.warning(
-                "%s 收到启动信号，但机器处于故障状态，已忽略本次启动 "
-                "machine_id=%s reason=%s",
-                self.machine_config.machine_name,
+                "机器处于故障状态，已忽略启动 machine_id=%s，原因：%s",
                 self.machine_config.machine_id,
-                self.machine_failure_reason,
+                summarize_log_reason(self.machine_failure_reason),
             )
             return
 
         # 还在等待现场复位时，忽略新的启动信号。
         if self.waiting_cycle_reset:
-            logger.warning(
-                "%s 收到启动信号，但仍在等待现场关闭复位，暂不启动新测量 "
-                "machine_id=%s",
-                self.machine_config.machine_name,
-                self.machine_config.machine_id,
-            )
+            logger.warning("等待现场关闭复位，已忽略启动 machine_id=%s", self.machine_config.machine_id)
             return
 
         # 新现场启动或拒收不再接受旧轮的复位 CLOSE。
@@ -341,12 +334,9 @@ class MachineRuntime:
 
             # 记录本次启动失败时的相机状态。
             logger.error(
-                "%s 收到启动信号，但相机当前不可用于新测量，本轮未启动 "
-                "machine_id=%s camera_available=%s camera_capturing=%s",
-                self.machine_config.machine_name,
+                "测量启动失败 machine_id=%s，原因：%s",
                 self.machine_config.machine_id,
-                self.camera.available,
-                self.camera.is_capturing,
+                "相机不可用" if not self.camera.available else "相机仍在采集",
             )
             return
 
@@ -355,11 +345,10 @@ class MachineRuntime:
             self.waiting_cycle_reset = True
             message = "后台处理积压，本次启动未采集，请暂停换带"
             logger.warning(
-                "%s %s machine_id=%s capacity=%s occupied=%s",
-                self.machine_config.machine_name,
-                message,
+                "后台处理积压，本次启动未采集 machine_id=%s，当前占用 %s/%s，请暂停换带",
                 self.machine_config.machine_id,
-                self.config.max_inflight_cycles, len(self.cycles),
+                len(self.cycles),
+                self.config.max_inflight_cycles,
             )
             if self.notify_machine_warning is not None:
                 self.notify_machine_warning(self.machine_config.machine_id, message)
@@ -398,10 +387,11 @@ class MachineRuntime:
         self.active_session_id = session.session_id
 
         # 记录测量开始。
-        logger.info(
-            "%s 开始新的测量 machine_id=%s session_id=%s "
-            "unfinished_ocr_tasks=%s trace=MEASUREMENT_STARTED started_at=%s",
-            self.machine_config.machine_name,
+        logger.info("开始测量 machine_id=%s session_id=%s", session.machine_id, session.session_id)
+
+        # 记录启动时序和后台任务数量。
+        timing_logger.debug(
+            "开始新的测量 machine_id=%s session_id=%s unfinished_ocr_tasks=%s trace=MEASUREMENT_STARTED started_at=%s",
             session.machine_id,
             session.session_id,
             sum(cycle.recognition_task is not None for cycle in self.cycles.values()),
@@ -490,10 +480,8 @@ class MachineRuntime:
             return
 
         # 记录本轮开始关闭；正常关闭不带失败原因。
-        logger.info(
-            "%s 开始结束当前测量 machine_id=%s session_id=%s "
-            "interrupted=%s reason=%s",
-            self.machine_config.machine_name,
+        logger.debug(
+            "开始结束当前测量 machine_id=%s session_id=%s，中断：%s，原因：%s",
             session.machine_id,
             session.session_id,
             interrupted,
@@ -531,17 +519,18 @@ class MachineRuntime:
             session.frequency_state = FrequencyState.FAILED
             session.errors.append("FREQUENCY_NO_VALID_MEASUREMENT")
 
-        # 记录本轮最终频率。
-        logger.info(
-            "%s 频率采集已结束，确定本轮最终频率 machine_id=%s session_id=%s "
-            "reading_count=%s result=%s final_frequency_hz=%s",
-            self.machine_config.machine_name,
-            session.machine_id,
-            session.session_id,
-            len(session.measurement_frequencies),
-            session.frequency_state.value,
-            session.final_frequency.value_hz if session.final_frequency is not None else None,
-        )
+        # 记录本轮频率结果或缺失提示。
+        if session.frequency_state == FrequencyState.FAILED:
+            logger.warning("当前测量缺少有效频率，需要复核 machine_id=%s session_id=%s", session.machine_id, session.session_id)
+        else:
+            logger.debug(
+                "频率采集结束 machine_id=%s session_id=%s，读数 %s 条，状态：%s，最终频率 %s Hz",
+                session.machine_id,
+                session.session_id,
+                len(session.measurement_frequencies),
+                session.frequency_state.value,
+                session.final_frequency.value_hz if session.final_frequency is not None else None,
+            )
 
         # 通知界面频率采集的最终状态。
         if self.notify_measurement_progress is not None:
@@ -607,10 +596,9 @@ class MachineRuntime:
             # 处理启动信号。
             case EventType.MACHINE_STARTED:
                 # 记录启动信号进入机器处理流程的时间和排队耗时。
-                logger.info(
-                    "%s 开始处理启动信号 trace=START_SIGNAL_PROCESSING "
-                    "machine_id=%s event_id=%s received_at=%s queue_wait_ms=%.1f",
-                    self.machine_config.machine_name,
+                timing_logger.debug(
+                    "开始处理启动信号 trace=START_SIGNAL_PROCESSING machine_id=%s event_id=%s received_at=%s "
+                    "queue_wait_ms=%.1f",
                     event.machine_id,
                     event.event_id,
                     event.received_at,
@@ -664,10 +652,8 @@ class MachineRuntime:
 
         # 未知周期事件直接忽略，避免旧事件影响当前测量。
         if session is None:
-            logger.warning(
-                "%s 收到不属于当前测量周期的事件，已忽略 machine_id=%s "
-                "event_session_id=%s active_session_id=%s event_type=%s",
-                self.machine_config.machine_name,
+            logger.debug(
+                "已忽略未知周期事件 machine_id=%s session_id=%s，当前周期：%s，事件类型：%s",
                 event.machine_id,
                 event.session_id,
                 self.active_session_id,
@@ -714,10 +700,8 @@ class MachineRuntime:
 
         # 当前测量已经结束或绑定 OCR 故障时，忽略之后到达的结果。
         if session.state != SessionState.RUNNING or self.cycles[session.session_id].ocr_failure is not None:
-            logger.warning(
-                "%s 收到已经结束测量周期的迟到结果，已忽略 "
-                "machine_id=%s session_id=%s session_state=%s event_type=%s",
-                self.machine_config.machine_name,
+            logger.debug(
+                "已忽略结束周期的迟到结果 machine_id=%s session_id=%s，周期状态：%s，事件类型：%s",
                 session.machine_id,
                 session.session_id,
                 session.state.value,
@@ -738,14 +722,11 @@ class MachineRuntime:
                 session.capture_summary = capture_result.statistics
 
                 # 记录本轮采集帧数和统计信息。
-                logger.info(
-                    "%s 相机采集结果已进入测量流程 machine_id=%s session_id=%s "
-                    "frame_count=%s capture_summary=%s",
-                    self.machine_config.machine_name,
+                logger.debug(
+                    "相机采集结果已进入测量流程 machine_id=%s session_id=%s，采集 %s 张",
                     session.machine_id,
                     session.session_id,
                     len(capture_result.frames),
-                    capture_result.statistics,
                 )
 
                 # 本轮没有采到图片时，通知界面采集失败。
@@ -789,12 +770,7 @@ class MachineRuntime:
                         session.session_id,
                     )
                 )
-                logger.info(
-                    "%s 本轮OCR流程已启动 machine_id=%s session_id=%s",
-                    self.machine_config.machine_name,
-                    session.machine_id,
-                    session.session_id,
-                )
+                logger.debug("本轮OCR流程已启动 machine_id=%s session_id=%s", session.machine_id, session.session_id)
                 return
 
             # 处理 OCR 完成事件。
@@ -848,21 +824,13 @@ class MachineRuntime:
                 if session.ocr_state not in {OCRState.WAITING, OCRState.RUNNING}:
                     return
 
-                # OCR 超时时记录当前后台任务情况。
+                # 记录 OCR 执行超时及期限。
                 if event.event_type == EventType.OCR_TIMEOUT:
-                    logger.info(
-                        "%s OCR处理超过结果等待期限，当前测量将按超时处理 "
-                        "machine_id=%s session_id=%s timeout_ms=%s "
-                        "current_task_exists=%s unfinished_ocr_tasks=%s",
-                        self.machine_config.machine_name,
+                    logger.error(
+                        "OCR识别超时 machine_id=%s session_id=%s，超过 %g 秒执行期限",
                         session.machine_id,
                         session.session_id,
-                        self.config.ocr_result_timeout_ms,
-                        cycle.recognition_task is not None,
-                        sum(
-                            cycle.recognition_task is not None
-                            for cycle in self.cycles.values()
-                        ),
+                        self.config.ocr_result_timeout_ms / 1000,
                     )
 
                 # 更新 OCR 状态；执行失败时同时保存错误信息。
@@ -915,11 +883,10 @@ class MachineRuntime:
 
         # 记录机器故障日志。
         logger.error(
-            "%s 发生机器故障 machine_id=%s session_id=%s reason=%s",
-            self.machine_config.machine_name,
+            "机器故障 machine_id=%s session_id=%s，原因：%s",
             session.machine_id,
             session.session_id,
-            failure_reason,
+            summarize_log_reason(failure_reason),
         )
 
         # 当前测量已经结束时，不再重复处理失败。
@@ -966,11 +933,10 @@ class MachineRuntime:
 
         # 记录当前测量的失败信息。
         logger.error(
-            "%s 当前测量失败 machine_id=%s session_id=%s errors=%s",
-            self.machine_config.machine_name,
+            "测量失败 machine_id=%s session_id=%s，原因：%s",
             session.machine_id,
             session.session_id,
-            session.errors,
+            summarize_log_reason(failure_reason),
         )
 
         # 仅取消所属 OCR，实际任务结束前仍占用本轮容量。
@@ -1039,10 +1005,10 @@ class MachineRuntime:
         audit_error = RuntimeError("测量失败记录保存任务意外取消") if task.cancelled() else task.exception()
         if audit_error is not None:
             logger.error(
-                "%s 保存测量失败记录时发生异常 machine_id=%s session_id=%s",
-                self.machine_config.machine_name,
+                "测量失败记录保存失败 machine_id=%s session_id=%s，原因：%s",
                 session.machine_id,
                 session.session_id,
+                summarize_log_reason(audit_error),
                 exc_info=(type(audit_error), audit_error, audit_error.__traceback__),
             )
 
@@ -1099,9 +1065,8 @@ class MachineRuntime:
             self.notify_session_finished(cycle.session)
 
         # 记录所属周期完整回收并通知状态等待方。
-        logger.info(
-            "%s 当前测量周期已结束，运行时状态已释放 machine_id=%s session_id=%s final_state=%s",
-            self.machine_config.machine_name,
+        logger.debug(
+            "当前测量周期已结束，运行时状态已释放 machine_id=%s session_id=%s，最终状态：%s",
             cycle.session.machine_id,
             session_id,
             cycle.session.state.value,
@@ -1193,9 +1158,8 @@ class MachineRuntime:
             cycle.recognition_task = None
         if not task.cancelled() and task.exception() is not None:
             self.on_system_failure(task.exception())
-        logger.info(
-            "%s OCR后台任务已结束并回收 machine_id=%s session_id=%s cancelled=%s",
-            self.machine_config.machine_name,
+        logger.debug(
+            "OCR后台任务已结束并回收 machine_id=%s session_id=%s，已取消：%s",
             self.machine_config.machine_id,
             session_id,
             task.cancelled(),
@@ -1329,13 +1293,7 @@ class MachineRuntime:
             else:
                 # 记录开始 OCR 排队的时间，用于统计实际等待时长。
                 wait_started = time.monotonic()
-                logger.info(
-                    "%s OCR识别正在排队，等待前一任务完成 "
-                    "machine_id=%s session_id=%s",
-                    self.machine_config.machine_name,
-                    session.machine_id,
-                    session.session_id,
-                )
+                logger.debug("OCR识别正在排队，等待前一任务完成 machine_id=%s session_id=%s", session.machine_id, session.session_id)
 
                 try:
                     # 在配置的等待时间内申请 OCR 使用权。
@@ -1343,10 +1301,8 @@ class MachineRuntime:
                         self.config.ocr_lock_wait_timeout_ms / 1000
                     ):
                         # 取得 OCR 使用权后记录实际排队时长。
-                        logger.info(
-                            "%s OCR排队结束 machine_id=%s session_id=%s "
-                            "wait_seconds=%.3f",
-                            self.machine_config.machine_name,
+                        logger.debug(
+                            "OCR排队结束 machine_id=%s session_id=%s，等待 %.3f 秒",
                             session.machine_id,
                             session.session_id,
                             time.monotonic() - wait_started,
@@ -1354,10 +1310,8 @@ class MachineRuntime:
 
                         # 排队期间当前测量可能已经结束，取得 OCR 使用权后再次确认状态。
                         if session.state != SessionState.RUNNING:
-                            logger.info(
-                                "%s OCR排队结束时本轮测量已失效，已取消识别 "
-                                "machine_id=%s session_id=%s session_state=%s",
-                                self.machine_config.machine_name,
+                            logger.debug(
+                                "OCR排队结束时本轮测量已失效，已取消识别 machine_id=%s session_id=%s，周期状态：%s",
                                 session.machine_id,
                                 session.session_id,
                                 session.state.value,
@@ -1366,13 +1320,7 @@ class MachineRuntime:
 
                         # 记录 OCR 真正开始处理的时间，用于统计识别耗时。
                         processing_started = time.monotonic()
-                        logger.info(
-                            "%s OCR开始识别 machine_id=%s session_id=%s timeout_ms=%s",
-                            self.machine_config.machine_name,
-                            session.machine_id,
-                            session.session_id,
-                            self.config.ocr_result_timeout_ms,
-                        )
+                        logger.info("OCR开始识别 machine_id=%s session_id=%s", session.machine_id, session.session_id)
 
                         # 在线程中识别合格帧，并生成最终文字和证据图片。
                         try:
@@ -1388,10 +1336,8 @@ class MachineRuntime:
                                 )
                         except OCRProcessingError:
                             # OCR 执行失败时记录已经处理的时间。
-                            logger.info(
-                                "%s OCR识别执行失败 machine_id=%s session_id=%s "
-                                "elapsed_seconds=%.3f",
-                                self.machine_config.machine_name,
+                            logger.debug(
+                                "OCR执行返回失败 machine_id=%s session_id=%s，耗时 %.3f 秒",
                                 session.machine_id,
                                 session.session_id,
                                 time.monotonic() - processing_started,
@@ -1400,24 +1346,20 @@ class MachineRuntime:
 
                         # OCR 完成后记录本次识别耗时。
                         logger.info(
-                            "%s OCR识别完成 machine_id=%s session_id=%s "
-                            "elapsed_seconds=%.3f",
-                            self.machine_config.machine_name,
+                            "OCR识别完成 machine_id=%s session_id=%s，识别 %s 条，耗时 %.0f ms",
                             session.machine_id,
                             session.session_id,
-                            time.monotonic() - processing_started,
+                            len(result.recognized_lines),
+                            (time.monotonic() - processing_started) * 1000,
                         )
                         event_type, payload = EventType.OCR_COMPLETED, result
                 except OCRResourceWaitTimeoutError:
                     # OCR 排队超时后，发送排队超时事件给当前测量。
-                    logger.warning(
-                        "%s OCR排队等待超时，本轮识别失败 "
-                        "machine_id=%s session_id=%s "
-                        "wait_timeout_ms=%s",
-                        self.machine_config.machine_name,
+                    logger.error(
+                        "OCR排队等待超时 machine_id=%s session_id=%s，超过 %g 秒等待期限",
                         session.machine_id,
                         session.session_id,
-                        self.config.ocr_lock_wait_timeout_ms,
+                        self.config.ocr_lock_wait_timeout_ms / 1000,
                     )
                     await self.publish_event(RuntimeEvent(
                         EventType.OCR_LOCK_WAIT_TIMEOUT,
@@ -1431,10 +1373,10 @@ class MachineRuntime:
         except OCRProcessingError as error:
             # 图片准备或 OCR 出现已知错误时，发送 OCR 失败事件。
             logger.exception(
-                "%s OCR流程处理失败 machine_id=%s session_id=%s",
-                self.machine_config.machine_name,
+                "OCR识别失败 machine_id=%s session_id=%s，原因：%s",
                 session.machine_id,
                 session.session_id,
+                summarize_log_reason(error),
             )
             await asyncio.sleep(0)
             event_type, payload = EventType.OCR_FAILED, str(error)
@@ -1455,12 +1397,7 @@ class MachineRuntime:
                 raise
             except Exception:
                 # OCR 结果发送失败时记录异常，并结束当前后台任务。
-                logger.exception(
-                    "%s OCR结果交付到测量流程失败 machine_id=%s session_id=%s",
-                    self.machine_config.machine_name,
-                    session.machine_id,
-                    session.session_id,
-                )
+                logger.exception("OCR结果交付到测量流程失败 machine_id=%s session_id=%s", session.machine_id, session.session_id)
                 raise
 
     async def handle_frequency_measured(
@@ -1581,10 +1518,8 @@ class MachineRuntime:
         session.ocr_result = None
 
         # 记录即将保存的证据图片数量和测量结果。
-        logger.info(
-            "%s 开始保存本轮测量结果 machine_id=%s session_id=%s "
-            "evidence_frame_count=%s needs_review=%s final_frequency_hz=%s",
-            self.machine_config.machine_name,
+        logger.debug(
+            "开始保存本轮测量结果 machine_id=%s session_id=%s，证据 %s 张，需要复核：%s，最终频率 %s Hz",
             session.machine_id,
             session.session_id,
             len(evidence_frames),
@@ -1674,11 +1609,11 @@ class MachineRuntime:
             return
         except EvidenceWriteError as error:
             # 记录证据图片保存失败。
-            logger.exception(
-                "%s 保存证据图片失败 machine_id=%s session_id=%s",
-                self.machine_config.machine_name,
+            logger.error(
+                "证据图片保存失败 machine_id=%s session_id=%s，原因：%s",
                 session.machine_id,
                 session.session_id,
+                summarize_log_reason(error),
             )
 
             # 通知界面测量结果保存失败。
@@ -1700,11 +1635,11 @@ class MachineRuntime:
                 if isinstance(error, CommitIntegrityConflictError)
                 else "测量结果入库失败"
             )
-            logger.exception(
-                "%s 保存测量记录到数据库失败 machine_id=%s session_id=%s",
-                self.machine_config.machine_name,
+            logger.error(
+                "测量结果保存失败 machine_id=%s session_id=%s，原因：%s",
                 session.machine_id,
                 session.session_id,
+                summarize_log_reason(error),
             )
 
             # 通知界面测量结果保存失败。
@@ -1732,13 +1667,13 @@ class MachineRuntime:
                 ProgressStatus.SUCCESS,
             )
 
+        # 整理本轮结果的复核提示。
+        review_message = "无需复核"
+        if record.needs_review:
+            review_message = "需要复核，原因：" + summarize_log_reason(record.review_reason)
+
         # 记录本轮测量结果保存完成。
-        logger.info(
-            "%s 本轮测量结果保存完成 machine_id=%s session_id=%s",
-            self.machine_config.machine_name,
-            session.machine_id,
-            session.session_id,
-        )
+        logger.info("测量结果已保存 machine_id=%s session_id=%s，%s", session.machine_id, session.session_id, review_message)
 
     def save_evidence_images_and_measurement_record(
         self,
@@ -1767,7 +1702,7 @@ class MachineRuntime:
                 try:
                     image_path.unlink(missing_ok=True)
                 except OSError:
-                    logger.exception("清理证据图片失败 path=%s", image_path)
+                    logger.exception("证据图片清理失败，文件：%s", image_path)
 
             # 文件写入失败时，转换为统一的证据图片写入异常。
             if isinstance(error, OSError):

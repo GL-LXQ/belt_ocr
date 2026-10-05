@@ -2,6 +2,7 @@
 
 from datetime import datetime
 import io
+import json
 import logging
 import sqlite3
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ import pytest
 
 from database import Database
 from repo.abnormal_event_repo import AbnormalEventRepo
-from src.logging_config import DailyLogHandler, configure_runtime_logging
+from src.logging_config import DailyLogHandler, configure_runtime_logging, summarize_log_reason
 
 
 @pytest.fixture
@@ -216,7 +217,7 @@ def test_abnormal_event_log_uses_insert_time_across_midnight(runtime_handler, tm
 
     # 定位信息落在记录日期，完整 payload 只保存在数据库。
     log_text = (tmp_path / "2026-10-05.log").read_text(encoding="utf-8")
-    for field in ["abnormal_event_id=1", "machine_id=1", "session_id=session-test", "reason=OCR 识别超时"]:
+    for field in ["abnormal_event_id=1", "machine_id=1", "session_id=session-test", "原因：OCR 识别超时"]:
         assert field in log_text
     assert "secret_payload" not in log_text
     assert "abnormal_event_id" not in (tmp_path / "2026-10-06.log").read_text(encoding="utf-8")
@@ -240,6 +241,98 @@ def test_failed_insert_has_no_success_log(tmp_path, caplog):
     with pytest.raises(sqlite3.OperationalError):
         database.save_abnormal_event("插入失败")
     assert "异常事件已记录" not in caplog.text
+
+
+def test_event_reason_summary_preserves_database_content(tmp_path, caplog):
+    """验证嵌入堆栈仅在日志中缩短，数据库保留原始原因和载荷。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        caplog: pytest 日志捕获工具。
+
+    Returns:
+        None  # 定位日志为单行摘要，原始原因与载荷未改变
+    """
+    # 创建独立异常表和包含远端堆栈的原始原因。
+    database_path = tmp_path / "events.sqlite3"
+    with sqlite3.connect(database_path) as connection:
+        AbnormalEventRepo.create_table(connection)
+    database = Database(SimpleNamespace(database_path=database_path, recovery_path=database_path))
+    remote_traceback = 'Traceback (most recent call last):\n  File "worker.py", line 10\nRuntimeError: 模型执行失败\n'
+    reason = f"OCR recognition 故障：{('error', remote_traceback)}"
+    payload = {"original_error": reason}
+
+    # 保存真实记录并核对日志摘要。
+    caplog.set_level(logging.INFO)
+    event_id = database.save_abnormal_event(reason, machine_id="1", session_id="test-cycle", payload=payload)
+    message = caplog.records[-1].getMessage()
+    assert message.endswith("原因：RuntimeError: 模型执行失败")
+    assert "Traceback" not in message and "worker.py" not in message
+    assert "original_error" not in message
+
+    # 直接读取数据库，确认日志整理没有改写数据。
+    with sqlite3.connect(database_path) as connection:
+        saved_reason, saved_payload = connection.execute(
+            "SELECT reason, payload_json FROM abnormal_events WHERE abnormal_event_id = ?", (event_id,)
+        ).fetchone()
+    assert saved_reason == reason
+    assert json.loads(saved_payload) == payload
+    assert summarize_log_reason("第一行\n第二行") == "第一行；第二行"
+    assert summarize_log_reason("长" * 301) == "长" * 300 + "…"
+
+
+def test_diagnostic_file_keeps_timing_debug_without_collecting_all_debug(tmp_path, monkeypatch, caplog):
+    """验证专项时序 DEBUG 与正式 INFO 日志各自写入并释放文件。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        monkeypatch: pytest 入口和环境变量替换工具。
+        caplog: pytest 日志捕获工具。
+
+    Returns:
+        None  # 专项文件保留时序，普通 DEBUG 不落文件，stdout 未被污染
+    """
+    from src.api import __main__ as entry
+
+    async def log_backend(options, desktop, output):
+        """输出业务、普通调试和时序记录。
+
+        Args:
+            options: 入口解析后的配置。
+            desktop: 桌面启动标记。
+            output: 握手消息使用的原始 stdout。
+
+        Returns:
+            0  # 模拟后端正常退出
+        """
+        logging.getLogger("runtime.machine_runtime").info("业务节点测试")
+        logging.getLogger("runtime.machine_runtime").debug("普通内部状态测试")
+        logging.getLogger("measurement.timing").debug("时序测试 trace=MEASUREMENT_STARTED")
+        return 0
+
+    # 开启 DEBUG 捕获和专项文件，不启动设备或 HTTP。
+    caplog.set_level(logging.DEBUG)
+    diagnostic_path = tmp_path / "measurement-timing.log"
+    timing_logger = logging.getLogger("measurement.timing")
+    previous_state = (timing_logger.level, timing_logger.propagate, list(timing_logger.handlers))
+    output = io.StringIO()
+    monkeypatch.setattr(entry.sys, "stdout", output)
+    monkeypatch.setattr(entry.sys, "argv", ["backend"])
+    monkeypatch.setattr(entry, "serve_backend", log_backend)
+    monkeypatch.setenv("BELTVISION_LOG_DIRECTORY", str(tmp_path / "log"))
+    monkeypatch.setenv("BELTVISION_DIAGNOSTIC_LOG", str(diagnostic_path))
+    assert entry.main() == 0
+
+    # 检查两个文件的内容范围和退出后的日志状态。
+    diagnostic_text = diagnostic_path.read_text(encoding="utf-8")
+    formal_text = next((tmp_path / "log").glob("*.log")).read_text(encoding="utf-8")
+    assert "业务节点测试" in diagnostic_text and "业务节点测试" in formal_text
+    assert "时序测试" in diagnostic_text and "时序测试" not in formal_text
+    assert "普通内部状态测试" not in diagnostic_text + formal_text
+    assert "时序测试" not in caplog.text
+    assert output.getvalue() == ""
+    assert (timing_logger.level, timing_logger.propagate, timing_logger.handlers) == previous_state
+    diagnostic_path.rename(diagnostic_path.with_suffix(".closed"))
 
 
 @pytest.mark.parametrize("exception_type", [RuntimeError, TypeError, ValueError, OSError])

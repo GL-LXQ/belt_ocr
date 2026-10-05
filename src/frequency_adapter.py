@@ -108,8 +108,8 @@ class FrequencyAdapter:
             readings_sent += 1
 
             # 记录本轮已交付的频率读数。
-            logger.info(
-                "频率读数 machine_id=%s session_id=%s reading=%s value_hz=%s",
+            logger.debug(
+                "频率读数 machine_id=%s session_id=%s，第 %s 条，频率 %s Hz",
                 self.machine.machine_id,
                 session_id,
                 readings_sent,

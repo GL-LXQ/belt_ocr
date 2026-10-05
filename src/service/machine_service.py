@@ -3,6 +3,7 @@
 import logging
 import sqlite3
 
+from logging_config import summarize_log_reason
 from src.repo.machine_repo import MachineRepo
 
 
@@ -92,7 +93,7 @@ class MachineService:
             machine_id = self.machine_repo.insert(machine_name, camera_serial, frequency_meter_serial, enabled, remark)
         except sqlite3.Error as error:
             # 记录数据库故障详情。
-            logger.exception("机器保存失败")
+            logger.exception("机器保存失败，原因：%s", summarize_log_reason(error))
 
             # 抛出可直接展示的业务提示。
             raise MachineServiceError("机器保存失败。") from error
@@ -144,7 +145,7 @@ class MachineService:
             self.machine_repo.update(machine_id, machine_name, camera_serial, frequency_meter_serial, enabled, remark)
         except sqlite3.Error as error:
             # 记录数据库故障详情。
-            logger.exception("机器保存失败")
+            logger.exception("机器保存失败 machine_id=%s，原因：%s", machine_id, summarize_log_reason(error))
 
             # 抛出可直接展示的业务提示。
             raise MachineServiceError("机器保存失败。") from error
@@ -169,7 +170,7 @@ class MachineService:
             self.machine_repo.soft_delete(machine_id)
         except sqlite3.Error as error:
             # 记录数据库故障详情。
-            logger.exception("机器删除失败")
+            logger.exception("机器删除失败 machine_id=%s，原因：%s", machine_id, summarize_log_reason(error))
 
             # 抛出可直接展示的业务提示。
             raise MachineServiceError("机器删除失败。") from error
@@ -204,7 +205,7 @@ class MachineService:
             }
         except sqlite3.Error as error:
             # 记录数据库故障详情。
-            logger.exception("机器列表读取失败")
+            logger.exception("机器列表读取失败，原因：%s", summarize_log_reason(error))
 
             # 抛出可直接展示的业务提示。
             raise MachineServiceError("机器列表读取失败。") from error
@@ -239,7 +240,7 @@ class MachineService:
             }
         except sqlite3.Error as error:
             # 记录数据库故障详情。
-            logger.exception("机器列表读取失败")
+            logger.exception("机器列表读取失败，原因：%s", summarize_log_reason(error))
 
             # 抛出可直接展示的业务提示。
             raise MachineServiceError("机器列表读取失败。") from error

@@ -141,7 +141,7 @@ def test_open_camera_preserves_unknown_error_after_cleanup_failure(
         sdk.open_camera("camera-1")
     assert raised.value is opening_error
     assert "相机打开失败后的资源清理失败" in caplog.text
-    assert "camera_serial=camera-1" in caplog.text
+    assert "相机序列号：camera-1" in caplog.text
 
     # 打开失败时仍依次尝试关闭设备和销毁句柄。
     handle.MV_CC_CloseDevice.assert_called_once_with()

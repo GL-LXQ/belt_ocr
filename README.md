@@ -69,9 +69,9 @@ cd desktop
 npm run tauri:dev
 ```
 
-Windows 开发版将 WebView2 的窗口缓存保存到项目 `runtime/desktop-webview2/`，启动时自动创建目录；发布版仍使用系统应用数据目录。项目运行目录需要可写。Windows 后端直接启动 `.venv/pyvenv.cfg` 中指定的实际 Python 解释器，并加载项目虚拟环境的依赖。桌面启动后端时固定使用 `PYTHONIOENCODING=utf-8`，保持终端中文日志和换行完整。开发版将前后端运行诊断日志共同追加到 `runtime/measurement-timing.log`，可直接读取并对照测量和动画时序。
+Windows 开发版将 WebView2 的窗口缓存保存到项目 `runtime/desktop-webview2/`，启动时自动创建目录；发布版仍使用系统应用数据目录。项目运行目录需要可写。Windows 后端直接启动 `.venv/pyvenv.cfg` 中指定的实际 Python 解释器，并加载项目虚拟环境的依赖。桌面启动后端时固定使用 `PYTHONIOENCODING=utf-8`，保持终端中文日志和换行完整。开发版将前后端运行诊断日志共同追加到 `runtime/measurement-timing.log`，可直接读取并对照测量和动画时序。该专项文件保留后端 INFO 及以上日志，以及 `measurement.timing` 的时序 DEBUG，不收集全项目 DEBUG。
 
-正式后端运行日志使用 UTF-8 按本地日期追加保存，开发版位置为 `log/YYYY-MM-DD.log`，发布版为 Tauri 可写应用日志目录下的 `YYYY-MM-DD.log`，每天直接保存一个文件。直接启动后端时可用 `BELTVISION_LOG_DIRECTORY` 指定根目录，未设置则使用源码项目根目录的 `log`。程序跨午夜自动切换文件，日志写入失败仅向 stderr 报错并继续运行；本功能不收集所有子进程输出，暂不自动清理日志。异常详情按记录时间定位日志，使用期间应保持现场电脑时区一致。
+正式后端运行日志使用 UTF-8 按本地日期追加保存，开发版位置为 `log/YYYY-MM-DD.log`，发布版为 Tauri 可写应用日志目录下的 `YYYY-MM-DD.log`，每天直接保存一个文件。直接启动后端时可用 `BELTVISION_LOG_DIRECTORY` 指定根目录，未设置则使用源码项目根目录的 `log`。程序跨午夜自动切换文件，日志写入失败仅向 stderr 报错并继续运行；正式文件仅保存 INFO 及以上日志：关键业务节点使用 INFO，可继续运行的异常使用 WARNING，当前操作或测量失败使用 ERROR；队列、候选和内部状态使用 DEBUG。正文以简洁中文说明结果与原因，保留 `machine_id`、`session_id`、`abnormal_event_id` 等检索字段，不输出完整对象或 payload。本功能不收集所有子进程输出，暂不自动清理日志。异常详情按记录时间定位日志，使用期间应保持现场电脑时区一致。
 
 桌面会创建一个后端进程，绑定 `127.0.0.1` 随机端口；临时令牌通过进程管道交给后端，再通过受限 Tauri IPC 交给页面，只保存在内存中。通过握手和鉴权健康检查后才启用业务界面；重复打开应用只聚焦现有窗口。设备锁独立于配置目录，但只约束使用本版本锁机制且共享同一用户临时目录的进程。升级前必须完全退出旧版客户端；未更新的旧程序和其他系统用户会话不受该锁保护，不得同时操作同一现场设备。
 

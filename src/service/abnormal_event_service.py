@@ -7,6 +7,7 @@ import time as system_time
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Literal
 
+from logging_config import summarize_log_reason
 from src.repo.abnormal_event_repo import AbnormalEventRepo
 
 
@@ -136,7 +137,7 @@ class AbnormalEventService:
             }
         except sqlite3.Error as error:
             # 记录数据库读取故障。
-            logger.exception("异常机器读取失败")
+            logger.exception("异常机器读取失败，原因：%s", summarize_log_reason(error))
 
             # 抛出可直接展示的业务提示。
             raise AbnormalEventServiceError("异常机器读取失败。") from error
@@ -219,7 +220,12 @@ class AbnormalEventService:
                 )
         except sqlite3.Error as error:
             # 记录数据库读取故障。
-            logger.exception("异常事件读取失败")
+            logger.exception(
+                "异常事件读取失败 machine_id=%s session_id=%s，原因：%s",
+                machine_id,
+                session_id,
+                summarize_log_reason(error),
+            )
 
             # 抛出可直接展示的业务提示。
             raise AbnormalEventServiceError("异常事件读取失败。") from error
@@ -257,7 +263,7 @@ class AbnormalEventService:
             event = self.abnormal_event_repo.get_event(abnormal_event_id)
         except sqlite3.Error as error:
             # 记录数据库读取故障。
-            logger.exception("异常详情读取失败")
+            logger.exception("异常详情读取失败 abnormal_event_id=%s，原因：%s", abnormal_event_id, summarize_log_reason(error))
 
             # 抛出可直接展示的业务提示。
             raise AbnormalEventServiceError("异常详情读取失败。") from error
@@ -294,7 +300,7 @@ class AbnormalEventService:
                 abnormal_event_id, handling_status, system_time.time(),
             )
         except sqlite3.Error as error:
-            logger.exception("异常处理状态保存失败")
+            logger.exception("异常处理状态保存失败 abnormal_event_id=%s，原因：%s", abnormal_event_id, summarize_log_reason(error))
             raise AbnormalEventServiceError("异常处理状态保存失败。") from error
 
         return {"event": event}

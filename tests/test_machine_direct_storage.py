@@ -528,7 +528,7 @@ async def test_finalize_saves_images_before_record(
             None  # 图片和数据库记录均已核对
     """
     # 记录保存与释放阶段的关键节点日志。
-    caplog.set_level(logging.INFO)
+    caplog.set_level(logging.DEBUG)
 
     frame = create_frame("session-1", "frame-1", b"image-one")
     machine, database, session, progress_updates, encoding_threads = create_machine(
@@ -592,16 +592,22 @@ async def test_finalize_saves_images_before_record(
     # 核对保存开始与测量周期结束日志及先后顺序。
     log_messages = [log_record.getMessage() for log_record in caplog.records]
     save_message = (
-        "1号皮带机 开始保存本轮测量结果 machine_id=1 session_id=session-1 "
-        "evidence_frame_count=1 needs_review=False final_frequency_hz=50.0"
+        "开始保存本轮测量结果 machine_id=1 session_id=session-1，"
+        "证据 1 张，需要复核：False，最终频率 50.0 Hz"
     )
     release_message = (
-        "1号皮带机 当前测量周期已结束，运行时状态已释放 "
-        "machine_id=1 session_id=session-1 final_state=COMMITTED"
+        "当前测量周期已结束，运行时状态已释放 "
+        "machine_id=1 session_id=session-1，最终状态：COMMITTED"
     )
     assert save_message in log_messages
     assert release_message in log_messages
     assert log_messages.index(save_message) < log_messages.index(release_message)
+
+    # 正式日志只保留保存结果，内部保存准备和回收信息均为 DEBUG。
+    formal_messages = [record.getMessage() for record in caplog.records if record.levelno >= logging.INFO]
+    assert "测量结果已保存 machine_id=1 session_id=session-1，无需复核" in formal_messages
+    assert save_message not in formal_messages and release_message not in formal_messages
+
 
 
 @pytest.mark.asyncio
@@ -1106,18 +1112,20 @@ def test_database_compares_evidence_directory(
         review_reason=None,
     )
 
+    caplog.set_level(logging.DEBUG, logger="database")
+
     # 重复保存相同记录。
     database.write_measurement_record(record)
     database.write_measurement_record(record)
 
-    # 核对重复写入只记录一条跳过告警。
-    skip_warnings = [
+    # 核对重复写入只记录一条跳过日志。
+    skip_logs = [
         log_record
         for log_record in caplog.records
         if "跳过重复写入" in log_record.getMessage()
     ]
-    assert len(skip_warnings) == 1
-    assert skip_warnings[0].levelname == "WARNING"
+    assert len(skip_logs) == 1
+    assert skip_logs[0].levelname == "DEBUG"
 
     # 拒绝同一周期使用不同证据目录。
     with pytest.raises(CommitIntegrityConflictError):
@@ -1503,11 +1511,12 @@ async def test_capture_failure_after_close_releases_session(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-async def test_ocr_execution_error_fails_and_is_audited(tmp_path: Path) -> None:
+async def test_ocr_execution_error_fails_and_is_audited(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     """确认 OCR 执行异常进入失败收尾并写入异常事件。
 
     Args:
         tmp_path: pytest 提供的临时目录。
+        caplog: pytest 日志捕获工具。
 
     Returns:
         返回示例：
@@ -1542,6 +1551,14 @@ async def test_ocr_execution_error_fails_and_is_audited(tmp_path: Path) -> None:
     assert len(events) == 1
     assert events[0][2] == "OCR 识别执行失败"
     assert json.loads(events[0][3])["session_errors"] == session.errors
+
+
+    # OCR 失败只在识别边界记录一次堆栈，并保留可检索身份。
+    failure_logs = [record for record in caplog.records if record.getMessage().startswith("OCR识别失败")]
+    assert len(failure_logs) == 1
+    assert failure_logs[0].levelname == "ERROR"
+    assert "machine_id=1 session_id=session-1，原因：模型执行失败" in failure_logs[0].getMessage()
+    assert sum(record.exc_info is not None for record in caplog.records) == 1
 
 
 @pytest.mark.asyncio
@@ -1848,12 +1865,17 @@ async def test_ocr_timeout_starts_after_shared_resource_and_cancels_on_completio
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_source", [False, True])
-async def test_ocr_processing_timeout_stops_system_and_audits_source(tmp_path: Path, cancel_source: bool) -> None:
+async def test_ocr_processing_timeout_stops_system_and_audits_source(
+    tmp_path: Path,
+    cancel_source: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """整轮硬超时停止共享监测并保留源周期真实故障。
 
     Args:
         tmp_path: 临时数据库与假 worker 目录。
         cancel_source: 是否在推理完成前取消源周期。
+        caplog: pytest 日志捕获工具。
 
     Returns:
         None  # 子进程回收且源周期只记录一次真实故障
@@ -1913,6 +1935,13 @@ async def test_ocr_processing_timeout_stops_system_and_audits_source(tmp_path: P
             assert "程序运行失败" in other_session.errors
     finally:
         await runtime.stop()
+
+
+    # 真实进程期限故障在系统边界保留源周期身份。
+    timeout_logs = [record for record in caplog.records if record.getMessage().startswith("OCR识别超时")]
+    assert len(timeout_logs) == 1
+    assert timeout_logs[0].levelname == "ERROR"
+    assert f"machine_id=1 session_id={session.session_id}" in timeout_logs[0].getMessage()
 
 
 @pytest.mark.asyncio
@@ -1976,11 +2005,13 @@ async def test_invalid_session_waiting_for_ocr_resource_skips_timeout_and_infere
 @pytest.mark.asyncio
 async def test_consecutive_ocr_lock_wait_timeouts_are_recorded_per_session(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """确认连续等待资源超时分别入库且关闭后仍可启动下一轮。
 
     Args:
         tmp_path: pytest 提供的临时目录。
+        caplog: pytest 日志捕获工具。
 
     Returns:
         返回示例：
@@ -2108,6 +2139,13 @@ async def test_consecutive_ocr_lock_wait_timeouts_are_recorded_per_session(
         machine.camera.delivery_task = None
         await machine.release_resources("测试结束")
         database.close()
+
+
+    # 连续两轮排队失败都使用 ERROR，保留各自的测量编号。
+    timeout_logs = [record for record in caplog.records if "OCR排队等待超时" in record.getMessage()]
+    assert len(timeout_logs) == 2
+    assert all(record.levelname == "ERROR" for record in timeout_logs)
+    assert all("超过 0.05 秒等待期限" in record.getMessage() for record in timeout_logs)
 
 
 @pytest.mark.asyncio
@@ -2605,7 +2643,7 @@ async def test_audit_failure_does_not_block_session_cleanup(
 
     # 核对审计写入只尝试一次且周期已释放。
     database.save_abnormal_event.assert_called_once()
-    assert "1号皮带机 保存测量失败记录时发生异常" in caplog.text
+    assert "测量失败记录保存失败" in caplog.text
     assert machine.active_session is None
 
     # 核对系统故障在收尾完成后收到审计异常。
@@ -2660,7 +2698,7 @@ async def test_storage_failure_keeps_root_cause_when_audit_also_fails(
     # 核对审计写入只尝试一次且失败已记录日志。
     database.save_abnormal_event.assert_called_once()
     assert read_abnormal_events(database) == []
-    assert "1号皮带机 保存测量失败记录时发生异常" in caplog.text
+    assert "测量失败记录保存失败" in caplog.text
 
     # 核对系统故障只上报一次，且仍是原始证据写入根因。
     machine.on_system_failure.assert_called_once()
