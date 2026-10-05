@@ -106,8 +106,17 @@ async def test_camera_connection_failure_preserves_other_machine(
     )
     monkeypatch.setattr("src.runtime.system_runtime.load_mvs_sdk", Mock(return_value=camera_sdk))
     monkeypatch.setattr("src.runtime.system_runtime.ModbusClient", Mock(return_value=modbus_client))
+
+    # 为七个状态通知分别创建回调。
     camera_state_notification = Mock()
+    measurement_progress_notification = Mock()
+    ocr_notification = Mock()
+    cycle_closed_notification = Mock()
     machine_status_notification = Mock()
+    machine_warning_notification = Mock()
+    session_finished_notification = Mock()
+
+    # 准备 OCR 初始化同步状态。
     initialization_started = threading.Event()
     initialization_finished = threading.Event()
     initialization_thread_ids: list[int] = []
@@ -137,8 +146,13 @@ async def test_camera_connection_failure_preserves_other_machine(
 
     # 启动运行时并核对故障机器与正常机器的连接状态。
     startup_task = asyncio.create_task(runtime.start(
-        camera_state_notification,
+        notify_camera_state=camera_state_notification,
+        notify_measurement_progress=measurement_progress_notification,
+        notify_ocr_result=ocr_notification,
+        notify_cycle_closed=cycle_closed_notification,
         notify_machine_status=machine_status_notification,
+        notify_machine_warning=machine_warning_notification,
+        notify_session_finished=session_finished_notification,
     ))
     try:
         # OCR 初始化未完成时，信号入口和机器任务保持关闭。
@@ -165,15 +179,19 @@ async def test_camera_connection_failure_preserves_other_machine(
             frame_rate_enabled=True,
         )
         camera_state_notification.assert_any_call("1", "连接失败", "相机未连接")
+
+        # 核对七个通知按名称传给机器初始化入口。
         runtime.initialize_machines.assert_called_once_with(
-            None,
-            camera_state_notification,
-            None,
-            None,
-            machine_status_notification,
-            None,
-            None,
+            notify_measurement_progress=measurement_progress_notification,
+            notify_camera_state=camera_state_notification,
+            notify_ocr_result=ocr_notification,
+            notify_cycle_closed=cycle_closed_notification,
+            notify_machine_status=machine_status_notification,
+            notify_machine_warning=machine_warning_notification,
+            notify_session_finished=session_finished_notification,
         )
+
+        # 核对初始化后的信号入口与机器状态。
         assert runtime.accepting_signals
         for machine in runtime.machines.values():
             assert machine.initialized
@@ -197,11 +215,11 @@ async def test_camera_connection_failure_preserves_other_machine(
         runtime.hardware_lock.release()
 
 
-def test_initialize_machines_passes_camera_state_notification(
+def test_initialize_machines_passes_runtime_notifications(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """确认运行时把现有相机状态回调保存到每台机器。
+    """确认运行时把七个状态通知回调分别保存到机器对应属性。
 
     Args:
         tmp_path: pytest 提供的临时目录。
@@ -224,25 +242,39 @@ def test_initialize_machines_passes_camera_state_notification(
         "frequency_meter_serial": "meter-1",
     }
     monkeypatch.setattr("src.runtime.system_runtime.MachineRepo.list_enabled", Mock(return_value=[enabled_machine]))
-    camera_state_notification = Mock()
 
-    # 建立机器并核对状态通知回调。
+    # 为七个状态通知分别创建回调。
+    camera_state_notification = Mock()
+    measurement_progress_notification = Mock()
     ocr_notification = Mock()
     cycle_closed_notification = Mock()
     machine_status_notification = Mock()
     machine_warning_notification = Mock()
+    session_finished_notification = Mock()
+
+    # 使用全部状态通知建立机器。
     runtime.initialize_machines(
         notify_camera_state=camera_state_notification,
+        notify_measurement_progress=measurement_progress_notification,
         notify_ocr_result=ocr_notification,
         notify_cycle_closed=cycle_closed_notification,
         notify_machine_status=machine_status_notification,
         notify_machine_warning=machine_warning_notification,
+        notify_session_finished=session_finished_notification,
     )
+
+    # 逐项核对机器保存的回调对象。
+    assert runtime.machines["1"].notify_measurement_progress is measurement_progress_notification
     assert runtime.machines["1"].notify_ocr_result is ocr_notification
     assert runtime.machines["1"].notify_camera_state is camera_state_notification
     assert runtime.machines["1"].notify_cycle_closed is cycle_closed_notification
     assert runtime.machines["1"].notify_machine_status is machine_status_notification
     assert runtime.machines["1"].notify_machine_warning is machine_warning_notification
+    assert runtime.machines["1"].notify_session_finished is session_finished_notification
+
+    # 核对系统故障入口与状态事件仍由运行时提供。
+    assert runtime.machines["1"].on_system_failure == runtime.handle_system_failure
+    assert runtime.machines["1"].state_changed is runtime.state_changed
     assert runtime.machines["1"].config.max_inflight_cycles == 2
 
 
@@ -307,6 +339,15 @@ def test_initialize_machines_copies_common_camera_parameters(
         assert machine_config.camera_line_source == "ExposureStartActive"
         assert machine_config.camera_strobe_enabled is True
         assert machine_config.camera_frame_rate_enabled is True
+
+        # 未提供的可选通知保持为空。
+        assert machine.notify_measurement_progress is None
+        assert machine.notify_camera_state is None
+        assert machine.notify_ocr_result is None
+        assert machine.notify_cycle_closed is None
+        assert machine.notify_machine_status is None
+        assert machine.notify_machine_warning is None
+        assert machine.notify_session_finished is None
 
     # 确认两台机器复用 Runtime 持有的同一个 OCR 处理器。
     assert runtime.machines["1"].text_recognizer is runtime.text_recognizer

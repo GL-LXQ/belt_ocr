@@ -442,8 +442,13 @@ class RuntimeHost:
                 self.runtime = runtime
                 if self.stop_requested.is_set():
                     runtime.request_stop(self.application_exit_requested.is_set())
-            callbacks = self.create_callbacks(machine_states, session_states, runtime)
-            await runtime.start(*callbacks, notify_system_failure=lambda: self.post_runtime_failure(runtime))
+
+            # 按启动参数名传入机器与周期回调。
+            runtime_callbacks = self.create_runtime_callbacks(machine_states, session_states, runtime)
+            await runtime.start(
+                **runtime_callbacks,
+                notify_system_failure=lambda: self.post_runtime_failure(runtime),
+            )
             self.loop.call_soon_threadsafe(self.mark_running)
 
             # 周期状态由运行线程读取，避免跨线程读取活动周期容器。
@@ -533,8 +538,13 @@ class RuntimeHost:
             self.status = "running"
             self.publish_snapshot()
 
-    def create_callbacks(self, machines: dict, sessions: OrderedDict, runtime) -> tuple:
-        """创建纯 Python 运行回调，周期通知始终按 Session ID 归档。
+    def create_runtime_callbacks(
+        self,
+        machines: dict,
+        sessions: OrderedDict,
+        runtime,
+    ) -> dict[str, Callable[..., None]]:
+        """创建按启动参数名组织的回调字典，周期通知按 Session ID 归档。
 
         Args:
             machines: 运行线程拥有的机器状态字典。
@@ -542,9 +552,17 @@ class RuntimeHost:
             runtime: 当前系统运行时。
 
         Returns:
-            tuple()  # 按 SystemRuntime.start 参数顺序排列的七个回调
+            {  # 按 SystemRuntime.start 启动参数名组织的回调字典
+                "notify_camera_state": update_camera_state,  # 更新相机状态
+                "notify_measurement_progress": update_measurement_progress,  # 更新周期进度
+                "notify_ocr_result": update_ocr_result,  # 更新识别文字
+                "notify_cycle_closed": mark_cycle_closed,  # 标记周期关闭
+                "notify_machine_status": update_machine_status,  # 更新机器状态
+                "notify_machine_warning": update_machine_warning,  # 更新机器告警
+                "notify_session_finished": update_finished_session,  # 保存周期终态
+            }
         """
-        def camera(machine_id, state, reason):
+        def update_camera_state(machine_id, state, reason):
             """保存相机连接状态。
 
             Args:
@@ -558,7 +576,7 @@ class RuntimeHost:
             machines[machine_id].update(camera_state=state, camera_error=reason)
             self.collect_runtime_snapshot(runtime, machines, sessions)
 
-        def progress(machine_id, session_id, stage, status):
+        def update_measurement_progress(machine_id, session_id, stage, status):
             """按周期保存阶段变化。
 
             Args:
@@ -574,7 +592,7 @@ class RuntimeHost:
             session["stages"][getattr(stage, "value", stage)] = getattr(status, "value", status)
             self.collect_runtime_snapshot(runtime, machines, sessions)
 
-        def ocr(machine_id, session_id, lines):
+        def update_ocr_result(machine_id, session_id, lines):
             """按周期保存识别文字。
 
             Args:
@@ -588,7 +606,7 @@ class RuntimeHost:
             self.ensure_session(sessions, machine_id, session_id)["recognized_lines"] = list(lines)
             self.collect_runtime_snapshot(runtime, machines, sessions)
 
-        def closed(machine_id, session_id):
+        def mark_cycle_closed(machine_id, session_id):
             """仅关闭对应现场周期，不清除其他周期状态。
 
             Args:
@@ -601,7 +619,7 @@ class RuntimeHost:
             self.ensure_session(sessions, machine_id, session_id)["cycle_closed"] = True
             self.collect_runtime_snapshot(runtime, machines, sessions)
 
-        def status(machine_id, state):
+        def update_machine_status(machine_id, state):
             """保存机器整体状态。
 
             Args:
@@ -614,7 +632,7 @@ class RuntimeHost:
             machines[machine_id]["status"] = state
             self.collect_runtime_snapshot(runtime, machines, sessions)
 
-        def warning(machine_id, message):
+        def update_machine_warning(machine_id, message):
             """保存机器积压提示。
 
             Args:
@@ -628,7 +646,7 @@ class RuntimeHost:
             machines[machine_id]["warning_version"] += 1
             self.collect_runtime_snapshot(runtime, machines, sessions)
 
-        def finished(session):
+        def update_finished_session(session):
             """在周期回收时保存完整终态并立即发布。
 
             Args:
@@ -641,7 +659,15 @@ class RuntimeHost:
             self.update_session_state(display, session)
             self.collect_runtime_snapshot(runtime, machines, sessions)
 
-        return (camera, progress, ocr, closed, status, warning, finished)
+        return {
+            "notify_camera_state": update_camera_state,
+            "notify_measurement_progress": update_measurement_progress,
+            "notify_ocr_result": update_ocr_result,
+            "notify_cycle_closed": mark_cycle_closed,
+            "notify_machine_status": update_machine_status,
+            "notify_machine_warning": update_machine_warning,
+            "notify_session_finished": update_finished_session,
+        }
 
     @staticmethod
     def ensure_session(sessions: OrderedDict, machine_id: str, session_id: str) -> dict:

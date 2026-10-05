@@ -237,22 +237,22 @@ class SystemRuntime:
 
             # 建立本机运行对象并按机器编号登记。
             self.machines[machine_config.machine_id] = MachineRuntime(
-                machine_config,
-                self.config,
-                camera,
-                frequency_adapter,
-                self.text_recognizer,
-                self.database,
-                self.publish_event,
-                notify_measurement_progress,
-                self.handle_system_failure,
-                self.state_changed,
-                notify_camera_state,
-                notify_ocr_result,
-                notify_cycle_closed,
-                notify_machine_status,
-                notify_machine_warning,
-                notify_session_finished,
+                machine_config=machine_config,
+                config=self.config,
+                camera=camera,
+                frequency_adapter=frequency_adapter,
+                text_recognizer=self.text_recognizer,
+                database=self.database,
+                publish_event=self.publish_event,
+                notify_measurement_progress=notify_measurement_progress,
+                on_system_failure=self.handle_system_failure,
+                state_changed=self.state_changed,
+                notify_camera_state=notify_camera_state,
+                notify_ocr_result=notify_ocr_result,
+                notify_cycle_closed=notify_cycle_closed,
+                notify_machine_status=notify_machine_status,
+                notify_machine_warning=notify_machine_warning,
+                notify_session_finished=notify_session_finished,
             )
 
     async def start(
@@ -307,13 +307,13 @@ class SystemRuntime:
 
             # 读取启用机器并逐台建立机器运行对象。
             self.initialize_machines(
-                notify_measurement_progress,
-                notify_camera_state,
-                notify_ocr_result,
-                notify_cycle_closed,
-                notify_machine_status,
-                notify_machine_warning,
-                notify_session_finished,
+                notify_measurement_progress=notify_measurement_progress,
+                notify_camera_state=notify_camera_state,
+                notify_ocr_result=notify_ocr_result,
+                notify_cycle_closed=notify_cycle_closed,
+                notify_machine_status=notify_machine_status,
+                notify_machine_warning=notify_machine_warning,
+                notify_session_finished=notify_session_finished,
             )
 
             # 记录本次运行加载的启用机器。

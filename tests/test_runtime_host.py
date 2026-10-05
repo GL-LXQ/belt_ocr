@@ -59,18 +59,18 @@ class FakeRuntime:
         """
         self.application_exit = application_exit
 
-    async def start(self, *callbacks, notify_system_failure=None):
+    async def start(self, notify_system_failure=None, **runtime_callbacks):
         """登记启动并等待测试放行。
 
         Args:
-            callbacks: 真实宿主提供的七个状态通知回调。
             notify_system_failure: 可选系统故障通知。
+            runtime_callbacks: 按启动参数名组织的七个状态通知回调。
 
         Returns:
             None  # 运行替身已经启动
         """
         self.start_count += 1
-        self.callbacks = callbacks
+        self.runtime_callbacks = runtime_callbacks
         self.notify_system_failure = notify_system_failure
         self.start_entered.set()
         while self.start_gate is not None and not self.start_gate.is_set():
@@ -118,12 +118,12 @@ class InitializingOcrRuntime(FakeRuntime):
         super().request_stop(application_exit)
         self.manager.request_abort()
 
-    async def start(self, *callbacks, notify_system_failure=None):
+    async def start(self, notify_system_failure=None, **runtime_callbacks):
         """运行会阻塞的真实子进程初始化。
 
         Args:
-            callbacks: 宿主状态回调。
             notify_system_failure: 可选系统故障通知。
+            runtime_callbacks: 按启动参数名组织的宿主状态回调。
 
         Returns:
             None  # 初始化被主动中止
@@ -233,6 +233,18 @@ async def test_concurrent_start_stop_is_idempotent_and_holds_mutation_guard(tmp_
         assert host.status == "starting"
         assert runtime.start_count == 1
         assert not (await host.run_mutation(lambda: Result.ok())).success
+
+        # 核对宿主启动时的回调参数。
+        assert set(runtime.runtime_callbacks) == {
+            "notify_camera_state",
+            "notify_measurement_progress",
+            "notify_ocr_result",
+            "notify_cycle_closed",
+            "notify_machine_status",
+            "notify_machine_warning",
+            "notify_session_finished",
+        }
+        assert callable(runtime.notify_system_failure)
 
         # 启动未完成时的停止请求不会被随后启动成功覆盖。
         await asyncio.gather(*(host.stop() for _ in range(8)))
@@ -390,11 +402,11 @@ async def test_warning_versions_count_notifications_and_reset_before_start(tmp_p
     await host.refresh_machines()
     machines = {"1": host.machine_states[0]}
     sessions = OrderedDict()
-    callbacks = host.create_callbacks(machines, sessions, runtime)
+    runtime_callbacks = host.create_runtime_callbacks(machines, sessions, runtime)
 
     # 两次真实通知使用相同文案但产生不同版本。
     for version in (1, 2):
-        callbacks[5]("1", "后台处理积压，本次启动未采集，请暂停换带")
+        runtime_callbacks["notify_machine_warning"]("1", "后台处理积压，本次启动未采集，请暂停换带")
         await asyncio.sleep(0)
         assert host.snapshot()["machines"][0]["warning_version"] == version
     host.collect_runtime_snapshot(runtime, machines, sessions)
@@ -478,12 +490,12 @@ async def test_system_failure_published_before_blocked_cleanup(
     if initializing:
         runtime.database.initialize = Mock(side_effect=root)
     else:
-        async def start_runtime(*callbacks, notify_system_failure=None):
+        async def start_runtime(notify_system_failure=None, **runtime_callbacks):
             """登记宿主回调并开放测试运行入口。
 
             Args:
-                callbacks: 宿主机器状态回调。
                 notify_system_failure: 系统故障通知。
+                runtime_callbacks: 按启动参数名组织的宿主机器状态回调。
 
             Returns:
                 None  # 运行时已就绪
@@ -559,9 +571,9 @@ async def test_machine_failure_snapshot_and_status_callback(tmp_path, reason):
     session = host.ensure_session(sessions, "1", "failed-cycle")
     session.update(state="FAILED", errors=["普通周期失败"])
     machines["1"]["camera_error"] = "相机连接失败"
-    callbacks = host.create_callbacks(machines, sessions, runtime)
+    runtime_callbacks = host.create_runtime_callbacks(machines, sessions, runtime)
     previous_sequence = host.sequence
-    callbacks[4]("1", "fault")
+    runtime_callbacks["notify_machine_status"]("1", "fault")
     await asyncio.sleep(0)
     assert host.sequence > previous_sequence
     assert host.snapshot()["machines"][0]["failure_reason"] == (reason or "")
@@ -608,8 +620,8 @@ async def test_stop_clears_only_successful_display_fields(tmp_path, isolated_own
         # 启动并保存相机展示，等待清理门控进入停止中。
         await host.start()
         await wait_until(lambda: host.status == "running")
-        runtime.callbacks[0]("1", "相机故障", "相机错误")
-        runtime.callbacks[4]("1", "fault")
+        runtime.runtime_callbacks["notify_camera_state"]("1", "相机故障", "相机错误")
+        runtime.runtime_callbacks["notify_machine_status"]("1", "fault")
         await asyncio.sleep(0)
         await host.stop()
         await wait_until(runtime.stop_entered.is_set)
@@ -684,15 +696,23 @@ async def test_overlapping_cycles_keep_final_frequency_and_order(tmp_path):
         cycles={"old": SimpleNamespace(session=old)},
     )
     runtime = SimpleNamespace(machines={"1": machine})
-    _, progress, ocr, closed, _, _, _ = host.create_callbacks(machines, sessions, runtime)
-    progress("1", "old", ProgressStage.SESSION_START, ProgressStatus.SUCCESS)
-    closed("1", "old")
+
+    # 保存旧周期的启动进度和关闭状态。
+    runtime_callbacks = host.create_runtime_callbacks(machines, sessions, runtime)
+    runtime_callbacks["notify_measurement_progress"]("1", "old", ProgressStage.SESSION_START, ProgressStatus.SUCCESS)
+    runtime_callbacks["notify_cycle_closed"]("1", "old")
+
+    # 切换现场周期并保存新周期进度。
     machine.active_session_id = "new"
     machine.cycles["new"] = SimpleNamespace(session=new)
-    progress("1", "new", ProgressStage.SESSION_START, ProgressStatus.SUCCESS)
+    runtime_callbacks["notify_measurement_progress"]("1", "new", ProgressStage.SESSION_START, ProgressStatus.SUCCESS)
+
+    # 保存晚到的旧周期文字和存储结果。
     old.state = SessionState.COMMITTED
-    ocr("1", "old", ("ABC",))
-    progress("1", "old", ProgressStage.EVIDENCE_STORAGE, ProgressStatus.SUCCESS)
+    runtime_callbacks["notify_ocr_result"]("1", "old", ("ABC",))
+    runtime_callbacks["notify_measurement_progress"]("1", "old", ProgressStage.EVIDENCE_STORAGE, ProgressStatus.SUCCESS)
+
+    # 回收旧周期并获取完整快照。
     del machine.cycles["old"]
     host.collect_runtime_snapshot(runtime, machines, sessions)
     await asyncio.sleep(0)
@@ -858,12 +878,12 @@ async def test_host_finishes_failed_cleanup_while_real_ocr_call_remains(tmp_path
         recognizer.close_async = AsyncMock(side_effect=RuntimeError("测试 OCR 回收失败"))
         resources.update(runtime=runtime, machine=machine, manager=recognizer.ocr_process)
 
-        async def start(*callbacks, notify_system_failure=None):
+        async def start(notify_system_failure=None, **runtime_callbacks):
             """进入真实 OCR 异步接口，跳过现场硬件初始化。
 
             Args:
-                callbacks: 宿主状态回调。
                 notify_system_failure: 可选系统故障通知。
+                runtime_callbacks: 按启动参数名组织的宿主状态回调。
 
             Returns:
                 None  # 测试运行已开始或初始化已中止
@@ -1202,9 +1222,14 @@ async def test_reclaimed_failed_cycle_keeps_terminal_metadata(tmp_path):
     machine.cycles = {session.session_id: CycleContext(session)}
     machine.state_changed = asyncio.Event()
     runtime = SimpleNamespace(machines={"1": machine})
-    callbacks = host.create_callbacks(machines, sessions, runtime)
-    machine.notify_session_finished = callbacks[6]
-    callbacks[1]("1", session.session_id, ProgressStage.IMAGE_CAPTURE, ProgressStatus.FAILED)
+    runtime_callbacks = host.create_runtime_callbacks(machines, sessions, runtime)
+    machine.notify_session_finished = runtime_callbacks["notify_session_finished"]
+    runtime_callbacks["notify_measurement_progress"](
+        "1",
+        session.session_id,
+        ProgressStage.IMAGE_CAPTURE,
+        ProgressStatus.FAILED,
+    )
     session.state = SessionState.FAILED
     session.errors = ["本轮未采集到图像"]
     session.finish_time = "finish"
