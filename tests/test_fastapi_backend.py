@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from src.api.app import create_app
-from runtime.hardware_lock import HardwareOwnershipLock
+from src.runtime.hardware_lock import HardwareOwnershipLock
 
 
 TOKEN = "test-only-ephemeral-token-0000000000000000"
@@ -339,7 +339,7 @@ async def test_application_lifespan_shares_services_and_waits_for_shutdown(confi
 
     # 普通应用启动不得创建连接设备和初始化 OCR 的运行时。
     initialize_runtime = Mock(side_effect=AssertionError("普通启动不应创建运行时"))
-    monkeypatch.setattr("runtime.system_runtime.SystemRuntime.__init__", initialize_runtime)
+    monkeypatch.setattr("src.runtime.system_runtime.SystemRuntime.__init__", initialize_runtime)
 
     # 进入默认生命周期，核对共享服务和未启动状态。
     application = create_app(configuration_directory, token=TOKEN)

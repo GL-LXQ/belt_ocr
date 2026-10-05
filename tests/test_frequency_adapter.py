@@ -7,12 +7,12 @@ from types import SimpleNamespace
 
 import pytest
 
-import frequency_adapter as frequency_adapter_module
-from config_util import AppConfig, MachineConfig
-from enums import EventType, FrequencyState
-from frequency_adapter import FrequencyAdapter
-from runtime.machine_runtime import CycleContext, MachineRuntime
-from models import MeasurementSession, RuntimeEvent
+import src.frequency_adapter as frequency_adapter_module
+from src.config_util import AppConfig, MachineConfig
+from src.enums import EventType, FrequencyState
+from src.frequency_adapter import FrequencyAdapter
+from src.runtime.machine_runtime import CycleContext, MachineRuntime
+from src.models import MeasurementSession, RuntimeEvent
 
 
 @pytest.mark.asyncio

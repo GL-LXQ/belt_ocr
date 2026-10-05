@@ -8,10 +8,10 @@ from unittest.mock import Mock
 
 import pytest
 
-import database as database_module
-from config_util import AppConfig
-from database import Database
-from repo.measurement_record_repo import CommitIntegrityConflictError, MeasurementRecord, MeasurementRecordRepo
+import src.database as database_module
+from src.config_util import AppConfig
+from src.database import Database
+from src.repo.measurement_record_repo import CommitIntegrityConflictError, MeasurementRecord, MeasurementRecordRepo
 from src.service.measurement_record_service import MeasurementRecordService
 
 
@@ -80,7 +80,7 @@ def test_busy_write_succeeds_on_second_attempt(
         返回示例：
             None  # 第二次写入成功且只保存一条记录
     """
-    caplog.set_level("DEBUG", logger="database")
+    caplog.set_level("DEBUG", logger="src.database")
     database, record = create_database_and_record(tmp_path)
     successful_connection = sqlite3.connect(database.config.database_path)
     busy_error = sqlite3.OperationalError("database is locked")

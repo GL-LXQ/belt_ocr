@@ -9,9 +9,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from config_util import AppConfig
-from runtime.hardware_lock import HardwareOwnershipError, HardwareOwnershipLock
-from runtime.system_runtime import SystemRuntime
+from src.config_util import AppConfig
+from src.runtime.hardware_lock import HardwareOwnershipError, HardwareOwnershipLock
+from src.runtime.system_runtime import SystemRuntime
 
 
 @pytest.fixture
@@ -105,12 +105,12 @@ def test_operating_system_lock_excludes_a_separate_process(ownership_path):
     """
     source = (
         "from pathlib import Path; "
-        "from runtime.hardware_lock import HardwareOwnershipLock; "
+        "from src.runtime.hardware_lock import HardwareOwnershipLock; "
         "lock = HardwareOwnershipLock(); "
         f"lock.path = Path({str(ownership_path)!r}); "
         "lock.acquire(); lock.release()"
     )
-    environment = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    environment = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
     with HardwareOwnershipLock():
         denied = subprocess.run([sys.executable, "-c", source], capture_output=True, env=environment, timeout=5)
     assert denied.returncode != 0

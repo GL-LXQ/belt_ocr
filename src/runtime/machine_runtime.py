@@ -9,12 +9,12 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from logging_config import format_exception_traceback, summarize_log_reason
-from camera.camera import Camera, CaptureTask
-from config_util import MachineConfig, AppConfig
-from frequency_adapter import FrequencyAdapter
-from evidence_storage import EvidenceWriteError, save_evidence_images
-from enums import (
+from src.logging_config import format_exception_traceback, summarize_log_reason
+from src.camera.camera import Camera, CaptureTask
+from src.config_util import MachineConfig, AppConfig
+from src.frequency_adapter import FrequencyAdapter
+from src.evidence_storage import EvidenceWriteError, save_evidence_images
+from src.enums import (
     EventType,
     FrequencyState,
     MachineOverallStatus,
@@ -23,17 +23,17 @@ from enums import (
     ProgressStatus,
     SessionState,
 )
-from camera.hikrobot_sdk import CameraFrame, MvsError
-from models import MeasurementSession, MeasurementFrame, RuntimeEvent, PublishEvent
-from async_utils import run_blocking_operation
-from ocr.process import OcrAbortedError, OcrProcessError
-from text_recognizer import (
+from src.camera.hikrobot_sdk import CameraFrame, MvsError
+from src.models import MeasurementSession, MeasurementFrame, RuntimeEvent, PublishEvent
+from src.async_utils import run_blocking_operation
+from src.ocr.process import OcrAbortedError, OcrProcessError
+from src.text_recognizer import (
     OCRProcessingError,
     OCRResourceWaitTimeoutError,
     TextRecognizer,
 )
-from database import Database
-from repo.measurement_record_repo import CommitIntegrityConflictError, MeasurementRecord
+from src.database import Database
+from src.repo.measurement_record_repo import CommitIntegrityConflictError, MeasurementRecord
 
 
 logger = logging.getLogger(__name__)

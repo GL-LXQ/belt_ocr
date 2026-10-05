@@ -6,12 +6,12 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from config_util import AppConfig
-from enums import EventType, FrequencyState
-from models import FrequencyMeasurement, MeasurementSession, RuntimeEvent
-from runtime.machine_runtime import CycleContext
-from runtime.system_runtime import SystemRuntime
-from ocr.process import OcrProcessError
+from src.config_util import AppConfig
+from src.enums import EventType, FrequencyState
+from src.models import FrequencyMeasurement, MeasurementSession, RuntimeEvent
+from src.runtime.machine_runtime import CycleContext
+from src.runtime.system_runtime import SystemRuntime
+from src.ocr.process import OcrProcessError
 
 
 @pytest.fixture
@@ -44,7 +44,7 @@ def event_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SystemRunt
         }
         for machine_id in (1, 2)
     ]
-    monkeypatch.setattr("runtime.system_runtime.MachineRepo.list_enabled", Mock(return_value=machine_rows))
+    monkeypatch.setattr("src.runtime.system_runtime.MachineRepo.list_enabled", Mock(return_value=machine_rows))
     runtime.initialize_machines()
 
     # 替代外部存储和相机停止操作，保留真实事件处理。
@@ -66,7 +66,7 @@ async def test_ocr_failure_binding_precedes_queued_cycle_timeout(tmp_path, earli
     Returns:
         None  # 首因和审计次数符合接收顺序
     """
-    from enums import OCRState, SessionState
+    from src.enums import OCRState, SessionState
     from test_machine_direct_storage import create_storage_runtime, read_abnormal_events
 
     runtime, machine, session = create_storage_runtime(tmp_path)
@@ -357,7 +357,7 @@ async def test_idle_waits_for_background_work_without_active_cycle(
             None  # 后台资源收尾后才报告 idle
     """
     # 注册一个由事件控制结束的后台任务。
-    from enums import SessionState
+    from src.enums import SessionState
 
     machine = event_runtime.machines["1"]
     release = asyncio.Event()
@@ -419,7 +419,7 @@ async def test_frequency_keeps_generated_session_across_close_and_next_start(
             None  # 旧读数未改变关闭后频率，新读数只进入新 Session
     """
     from dataclasses import replace
-    from frequency_adapter import FrequencyAdapter
+    from src.frequency_adapter import FrequencyAdapter
 
     # 建立已关闭的旧轮和活动的新轮。
     machine = event_runtime.machines["1"]
@@ -499,7 +499,7 @@ async def test_io_interruption_targets_only_active_cycle(event_runtime: SystemRu
             None  # 现场轮失败收尾，已 CLOSE 的后台轮继续等待识别
     """
     from dataclasses import replace
-    from enums import SessionState
+    from src.enums import SessionState
 
     # 同时保留一个正常 CLOSE 后台周期和一个现场活动周期。
     machine = event_runtime.machines["1"]
@@ -570,7 +570,7 @@ def reset_runtime(event_runtime: SystemRuntime) -> SystemRuntime:
     """
     from dataclasses import replace
     from types import SimpleNamespace
-    from camera.camera import CaptureTask
+    from src.camera.camera import CaptureTask
 
     # 固定单机 DI 基线，并允许超时和 CLOSE 同时等待消费。
     machine = event_runtime.machines["1"]

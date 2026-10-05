@@ -8,9 +8,9 @@ import cv2
 import numpy as np
 import pytest
 
-from ocr.config import AppConfig, DebugConfig, OutputConfig, PreprocessConfig
-from ocr.engine import BeltOCREngine
-from ocr.types import OCRLine
+from src.ocr.config import AppConfig, DebugConfig, OutputConfig, PreprocessConfig
+from src.ocr.engine import BeltOCREngine
+from src.ocr.types import OCRLine
 
 
 @pytest.mark.parametrize("image_shape", [(30, 50), (30, 50, 3), (30, 50, 4)])

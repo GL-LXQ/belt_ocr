@@ -14,15 +14,15 @@ from unittest.mock import Mock
 
 import pytest
 
-from config_util import AppConfig
+from src.config_util import AppConfig
 
-from database import Database
+from src.database import Database
 
-from repo.machine_repo import MachineRepo
+from src.repo.machine_repo import MachineRepo
 
-from repo.abnormal_event_repo import AbnormalEventRepo
+from src.repo.abnormal_event_repo import AbnormalEventRepo
 
-from repo.measurement_record_repo import MeasurementRecord, MeasurementRecordRepo
+from src.repo.measurement_record_repo import MeasurementRecord, MeasurementRecordRepo
 
 from src.service.abnormal_event_service import AbnormalEventService
 

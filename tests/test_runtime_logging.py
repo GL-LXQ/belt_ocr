@@ -10,8 +10,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from database import Database
-from repo.abnormal_event_repo import AbnormalEventRepo
+from src.database import Database
+from src.repo.abnormal_event_repo import AbnormalEventRepo
 from src.logging_config import DailyLogHandler, configure_runtime_logging, summarize_log_reason
 
 
@@ -190,7 +190,7 @@ def test_abnormal_event_log_uses_insert_time_across_midnight(runtime_handler, tm
     original_insert = database.abnormal_event_repo.insert
     created_at = datetime(2026, 10, 5, 23, 59, 59, 999000).timestamp()
     following_time = datetime(2026, 10, 6, 0, 0, 0, 2000).timestamp()
-    monkeypatch.setattr("database.time.time", lambda: created_at)
+    monkeypatch.setattr("src.database.time.time", lambda: created_at)
 
     def insert_after_midnight(*arguments, **options):
         """完成插入后将测试时钟推进到第二天。
@@ -203,7 +203,7 @@ def test_abnormal_event_log_uses_insert_time_across_midnight(runtime_handler, tm
             1  # 实际数据库返回的事件主键
         """
         abnormal_event_id = original_insert(*arguments, **options)
-        monkeypatch.setattr("database.time.time", lambda: following_time)
+        monkeypatch.setattr("src.database.time.time", lambda: following_time)
         logging.getLogger("test.daily").info("第二天普通日志")
         return abnormal_event_id
 
@@ -312,8 +312,8 @@ def test_diagnostic_file_keeps_timing_debug_without_collecting_all_debug(tmp_pat
         Returns:
             0  # 模拟后端正常退出
         """
-        logging.getLogger("runtime.machine_runtime").info("业务节点测试")
-        logging.getLogger("runtime.machine_runtime").debug("普通内部状态测试")
+        logging.getLogger("src.runtime.machine_runtime").info("业务节点测试")
+        logging.getLogger("src.runtime.machine_runtime").debug("普通内部状态测试")
         logging.getLogger("measurement.timing").debug("时序测试 trace=MEASUREMENT_STARTED")
         return 0
 
@@ -522,7 +522,7 @@ def test_format_exception_traceback_preserves_real_chain_only():
     Returns:
         None  # 未抛出的异常为空，真实异常包含现场和首因
     """
-    from logging_config import format_exception_traceback
+    from src.logging_config import format_exception_traceback
 
     assert format_exception_traceback(ValueError("尚未抛出")) is None
 

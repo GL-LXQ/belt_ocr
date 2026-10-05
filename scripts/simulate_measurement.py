@@ -10,28 +10,27 @@ from pathlib import Path
 
 import cv2
 
-# 将项目后端目录加入脚本的模块搜索路径。
+# 将项目根目录加入脚本的模块搜索路径。
 PROJECT_DIRECTORY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIRECTORY))
-sys.path.insert(0, str(PROJECT_DIRECTORY / "src"))
 
-from camera.camera import Camera
-from camera.hikrobot_sdk import (
+from src.camera.camera import Camera
+from src.camera.hikrobot_sdk import (
     PIXEL_TYPE_MONO8,
     CameraFrame,
     convert_mono8_frame_to_array,
 )
-from config_util import MachineConfig, load_config
-from database import Database
-from enums import EventType, ProgressStage, ProgressStatus
-from frequency_adapter import FrequencyAdapter
-from runtime.machine_runtime import MachineRuntime
-from models import FrequencyMeasurement, RuntimeEvent
-from repo.machine_repo import MachineRepo
-from repo.measurement_record_repo import MeasurementRecordRepo
-from service.measurement_record_service import MeasurementRecordService
-from text_recognizer import TextRecognizer
-from async_utils import run_blocking_operation
+from src.config_util import MachineConfig, load_config
+from src.database import Database
+from src.enums import EventType, ProgressStage, ProgressStatus
+from src.frequency_adapter import FrequencyAdapter
+from src.runtime.machine_runtime import MachineRuntime
+from src.models import FrequencyMeasurement, RuntimeEvent
+from src.repo.machine_repo import MachineRepo
+from src.repo.measurement_record_repo import MeasurementRecordRepo
+from src.service.measurement_record_service import MeasurementRecordService
+from src.text_recognizer import TextRecognizer
+from src.async_utils import run_blocking_operation
 
 
 def load_camera_frames(

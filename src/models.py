@@ -7,9 +7,9 @@ from typing import Any, Awaitable, Callable
 from uuid import uuid4
 from datetime import datetime, timezone
 
-from camera.hikrobot_sdk import CameraFrame
+from src.camera.hikrobot_sdk import CameraFrame
 
-from enums import OCRState, FrequencyState, SessionState, EventType
+from src.enums import OCRState, FrequencyState, SessionState, EventType
 
 
 @dataclass(frozen=True)

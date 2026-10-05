@@ -9,12 +9,12 @@ import logging
 from pathlib import Path
 import threading
 
-from logging_config import summarize_log_reason
-from async_utils import run_blocking_operation
-from config_util import load_config
-from ocr.process import OcrProcessError
-from runtime.hardware_lock import HardwareOwnershipError, HardwareOwnershipLock
-from runtime.system_runtime import SystemRuntime
+from src.logging_config import summarize_log_reason
+from src.async_utils import run_blocking_operation
+from src.config_util import load_config
+from src.ocr.process import OcrProcessError
+from src.runtime.hardware_lock import HardwareOwnershipError, HardwareOwnershipLock
+from src.runtime.system_runtime import SystemRuntime
 from src.result import Result
 
 

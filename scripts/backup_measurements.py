@@ -471,8 +471,8 @@ def main(arguments: list[str] | None = None) -> int:
             return 0
         settings = {}
         if options.database is None or options.evidence_root is None:
-            sys.path.insert(0, str(PROJECT_DIRECTORY / "src"))
-            from config_util import read_configuration_settings
+            sys.path.insert(0, str(PROJECT_DIRECTORY))
+            from src.config_util import read_configuration_settings
             settings = read_configuration_settings(options.config_dir)
         destination = create_backup(
             options.database or settings["database_path"],

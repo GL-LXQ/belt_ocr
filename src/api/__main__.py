@@ -18,10 +18,11 @@ import sys
 import threading
 import time
 
-# 同时兼容源码模块入口和桌面打包入口。
+# 将项目根目录加入模块搜索路径。
 SOURCE_DIRECTORY = Path(__file__).resolve().parents[1]
-if str(SOURCE_DIRECTORY) not in sys.path:
-    sys.path.insert(0, str(SOURCE_DIRECTORY))
+PROJECT_DIRECTORY = SOURCE_DIRECTORY.parent
+if str(PROJECT_DIRECTORY) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIRECTORY))
 
 import uvicorn
 

@@ -6,7 +6,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from camera.hikrobot_sdk import MvsError, MvsSdk
+from src.camera.hikrobot_sdk import MvsError, MvsSdk
 
 
 class DeviceInformation(ctypes.Structure):

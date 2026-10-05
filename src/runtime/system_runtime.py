@@ -7,23 +7,23 @@ import threading
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from runtime.hardware_lock import HardwareOwnershipLock
+from src.runtime.hardware_lock import HardwareOwnershipLock
 from datetime import datetime, timezone
 
-from logging_config import summarize_log_reason
-from camera.camera import Camera
-from camera.hikrobot_sdk import MvsError, load_mvs_sdk
-from config_util import AppConfig, MachineConfig, validate_io_configuration
-from repo.machine_repo import MachineRepo
-from frequency_adapter import FrequencyAdapter
-from runtime.machine_runtime import MachineRuntime
-from enums import EventType, ProgressStage, ProgressStatus
-from models import MeasurementSession, RuntimeEvent
-from async_utils import run_blocking_operation
-from text_recognizer import TextRecognizer
-from ocr.process import OcrAbortedError, OcrProcessError
-from database import Database
-from modbus_client import ModbusClient
+from src.logging_config import summarize_log_reason
+from src.camera.camera import Camera
+from src.camera.hikrobot_sdk import MvsError, load_mvs_sdk
+from src.config_util import AppConfig, MachineConfig, validate_io_configuration
+from src.repo.machine_repo import MachineRepo
+from src.frequency_adapter import FrequencyAdapter
+from src.runtime.machine_runtime import MachineRuntime
+from src.enums import EventType, ProgressStage, ProgressStatus
+from src.models import MeasurementSession, RuntimeEvent
+from src.async_utils import run_blocking_operation
+from src.text_recognizer import TextRecognizer
+from src.ocr.process import OcrAbortedError, OcrProcessError
+from src.database import Database
+from src.modbus_client import ModbusClient
 
 
 logger = logging.getLogger(__name__)

@@ -11,9 +11,9 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from models import MeasurementFrame, OCRResult
-from camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
-from ocr.process import OcrProcess
+from src.models import MeasurementFrame, OCRResult
+from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
+from src.ocr.process import OcrProcess
 
 
 logger = logging.getLogger(__name__)

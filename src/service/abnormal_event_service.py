@@ -7,7 +7,7 @@ import time as system_time
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Literal
 
-from logging_config import summarize_log_reason
+from src.logging_config import summarize_log_reason
 from src.repo.abnormal_event_repo import AbnormalEventRepo
 
 

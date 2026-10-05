@@ -10,11 +10,11 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from config_util import AppConfig
-from enums import OCRState, ProgressStage, ProgressStatus, SessionState
-from runtime.machine_runtime import CycleContext
-from runtime.system_runtime import SystemRuntime
-from ocr.process import OcrProcessError
+from src.config_util import AppConfig
+from src.enums import OCRState, ProgressStage, ProgressStatus, SessionState
+from src.runtime.machine_runtime import CycleContext
+from src.runtime.system_runtime import SystemRuntime
+from src.ocr.process import OcrProcessError
 
 
 @pytest.mark.asyncio
@@ -507,8 +507,8 @@ async def test_blocked_late_frequency_audit_does_not_delay_device_stop(tmp_path)
     Returns:
         None  # 设备停止不等待 worker 审计，资源关闭仍等待实际写入
     """
-    from enums import EventType, OCRState
-    from models import FrequencyMeasurement, RuntimeEvent
+    from src.enums import EventType, OCRState
+    from src.models import FrequencyMeasurement, RuntimeEvent
     from test_machine_direct_storage import create_storage_runtime, read_abnormal_events
 
     # 保留 CLOSE 后尚未完成 OCR 的周期和真实事件 worker。
@@ -597,7 +597,7 @@ async def test_worker_traceback_reaches_original_abnormal_event(tmp_path, phase)
     Returns:
         None  # 数据库保留 worker 首因，列表不返回堆栈
     """
-    from async_utils import run_blocking_operation
+    from src.async_utils import run_blocking_operation
     from test_machine_direct_storage import create_storage_runtime
     from test_ocr_process import create_manager
 

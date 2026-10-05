@@ -6,7 +6,7 @@ from threading import Event
 
 import pytest
 
-from async_utils import run_blocking_operation
+from src.async_utils import run_blocking_operation
 
 
 @pytest.mark.asyncio

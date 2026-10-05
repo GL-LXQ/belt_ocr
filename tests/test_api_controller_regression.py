@@ -6,8 +6,8 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
-from runtime.hardware_lock import HardwareOwnershipLock
-from runtime.runtime_host import RuntimeHost
+from src.runtime.hardware_lock import HardwareOwnershipLock
+from src.runtime.runtime_host import RuntimeHost
 from src.api.app import create_app
 from src.result import Result
 from src.service.abnormal_event_service import AbnormalEventServiceError

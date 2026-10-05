@@ -18,10 +18,10 @@ from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
-from runtime.runtime_host import RuntimeHost
+from src.runtime.runtime_host import RuntimeHost
 from src.api.app import create_app
 
-from repo.abnormal_event_repo import AbnormalEventRepo
+from src.repo.abnormal_event_repo import AbnormalEventRepo
 
 from src.service.abnormal_event_service import AbnormalEventService, format_event_summary
 
@@ -279,9 +279,9 @@ def test_summary_supports_real_frequency_payload_and_preserves_raw_detail(
         返回示例：
             None  # 摘要显示已保存的频率和序列号，原因和原始 JSON 完整保留
     """
-    from database import serialize_value
-    from enums import EventType
-    from models import FrequencyMeasurement, RuntimeEvent
+    from src.database import serialize_value
+    from src.enums import EventType
+    from src.models import FrequencyMeasurement, RuntimeEvent
 
     # 使用运行时实际数据结构生成保存的事件 JSON。
     event = RuntimeEvent(

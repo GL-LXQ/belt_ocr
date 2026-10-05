@@ -14,13 +14,13 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from async_utils import run_blocking_operation
-from camera.camera import Camera, CaptureTask
-from config_util import AppConfig, MachineConfig, load_config
-from camera.hikrobot_sdk import MvsError
-from database import Database
-from repo.measurement_record_repo import CommitIntegrityConflictError, MeasurementRecord
-from enums import (
+from src.async_utils import run_blocking_operation
+from src.camera.camera import Camera, CaptureTask
+from src.config_util import AppConfig, MachineConfig, load_config
+from src.camera.hikrobot_sdk import MvsError
+from src.database import Database
+from src.repo.measurement_record_repo import CommitIntegrityConflictError, MeasurementRecord
+from src.enums import (
     EventType,
     FrequencyState,
     MachineOverallStatus,
@@ -29,10 +29,10 @@ from enums import (
     ProgressStatus,
     SessionState,
 )
-from evidence_storage import EvidenceWriteError, ImageEncodingError
-from runtime.machine_runtime import CycleContext, MachineRuntime
-from runtime.system_runtime import SystemRuntime
-from models import (
+from src.evidence_storage import EvidenceWriteError, ImageEncodingError
+from src.runtime.machine_runtime import CycleContext, MachineRuntime
+from src.runtime.system_runtime import SystemRuntime
+from src.models import (
     MeasurementSession,
     CaptureResult,
     MeasurementFrame,
@@ -40,7 +40,7 @@ from models import (
     OCRResult,
     RuntimeEvent,
 )
-from text_recognizer import (
+from src.text_recognizer import (
     OCRProcessingError,
     OCRResourceWaitTimeoutError,
     TextRecognizer,
@@ -932,7 +932,7 @@ async def test_image_write_failure_skips_database(
     cycle = machine.cycles[session.session_id]
     write_error = OSError("图片写入失败")
     monkeypatch.setattr(
-        "evidence_storage.save_evidence_image",
+        "src.evidence_storage.save_evidence_image",
         Mock(side_effect=write_error),
     )
     await machine.try_finalize(session)
@@ -984,7 +984,7 @@ async def test_unknown_image_write_error_is_not_database_failure(
     cycle = machine.cycles[session.session_id]
     unknown_error = error_type("未知图片保存错误")
     monkeypatch.setattr(
-        "evidence_storage.save_evidence_image",
+        "src.evidence_storage.save_evidence_image",
         Mock(side_effect=unknown_error),
     )
 
@@ -1161,7 +1161,7 @@ def test_database_compares_evidence_directory(
         review_reason=None,
     )
 
-    caplog.set_level(logging.DEBUG, logger="database")
+    caplog.set_level(logging.DEBUG, logger="src.database")
 
     # 重复保存相同记录。
     database.write_measurement_record(record)
@@ -1247,8 +1247,8 @@ async def test_direct_event_audit_separates_traceback(
     Returns:
         None  # 详情及处理响应保留堆栈，列表和业务上下文不携带堆栈
     """
-    from logging_config import format_exception_traceback
-    from service.abnormal_event_service import AbnormalEventService
+    from src.logging_config import format_exception_traceback
+    from src.service.abnormal_event_service import AbnormalEventService
 
     # 为审计事件准备真实异常堆栈或空值。
     traceback_text = None
@@ -2082,7 +2082,7 @@ async def test_ocr_processing_timeout_stops_system_and_audits_source(
         None  # 子进程回收且源周期只记录一次真实故障
     """
     from test_ocr_process import create_manager, wait_for_file
-    from ocr.process import OcrProcessError
+    from src.ocr.process import OcrProcessError
 
     runtime, machine, session = create_storage_runtime(tmp_path)
     manager = create_manager(tmp_path, "busy")
@@ -2888,7 +2888,7 @@ async def test_storage_failure_keeps_root_cause_when_audit_also_fails(
     cycle = machine.cycles[session.session_id]
     write_error = OSError("图片写入失败")
     monkeypatch.setattr(
-        "evidence_storage.save_evidence_image",
+        "src.evidence_storage.save_evidence_image",
         Mock(side_effect=write_error),
     )
     database.save_abnormal_event = Mock(
@@ -4352,7 +4352,7 @@ async def test_failed_ocr_cleanup_preserves_encoding_and_independent_storage(tmp
     Returns:
         None  # 保存完成后关闭 SDK，残留 OCR 继续保留源周期容量
     """
-    from ocr.process import OcrProcessError
+    from src.ocr.process import OcrProcessError
 
     runtime, machine, stored_session = create_storage_runtime(tmp_path)
     encoding_started = threading.Event()

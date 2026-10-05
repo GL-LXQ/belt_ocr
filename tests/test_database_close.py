@@ -8,8 +8,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from config_util import AppConfig
-from database import Database
+from src.config_util import AppConfig
+from src.database import Database
 
 
 def create_initialized_database(temporary_directory: Path) -> Database:

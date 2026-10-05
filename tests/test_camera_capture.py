@@ -11,14 +11,14 @@ from unittest.mock import AsyncMock, Mock
 import numpy as np
 import pytest
 
-from camera.camera import Camera, CaptureTask
-from camera.hikrobot_sdk import (
+from src.camera.camera import Camera, CaptureTask
+from src.camera.hikrobot_sdk import (
     PIXEL_TYPE_MONO8,
     CameraFrame,
     MvsError,
     convert_mono8_frame_to_array,
 )
-from enums import EventType
+from src.enums import EventType
 
 
 def test_mono8_frame_conversion_checks_pixels_and_size() -> None:
@@ -166,7 +166,7 @@ def test_capture_statistics_use_retained_frames_and_actual_duration(
         capture_times = []
     capture_times.append(10.0 + capture_duration_seconds)
     monkeypatch.setattr(
-        "camera.camera.time",
+        "src.camera.camera.time",
         SimpleNamespace(monotonic=Mock(side_effect=capture_times)),
     )
 
@@ -319,10 +319,10 @@ async def test_capture_completion_logs_actual_frame_rate_once(
     # 模拟单帧采集耗时四分之一秒。
     camera = create_test_delivery_camera(AsyncMock())
     monkeypatch.setattr(
-        "camera.camera.time",
+        "src.camera.camera.time",
         SimpleNamespace(monotonic=Mock(side_effect=[10.0, 10.0, 10.25])),
     )
-    with caplog.at_level(logging.INFO, logger="camera.camera"):
+    with caplog.at_level(logging.INFO, logger="src.camera.camera"):
         capture_task, delivery_task = camera.start_capture("session-1", 10.0)
         await delivery_task
 

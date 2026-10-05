@@ -8,10 +8,10 @@ from unittest.mock import Mock
 
 import pytest
 
-import text_recognizer
-from camera.hikrobot_sdk import PIXEL_TYPE_MONO8, CameraFrame
-from models import OCRResult
-from text_recognizer import (
+import src.text_recognizer as text_recognizer
+from src.camera.hikrobot_sdk import PIXEL_TYPE_MONO8, CameraFrame
+from src.models import OCRResult
+from src.text_recognizer import (
     OCRProcessingError,
     OCRResourceWaitTimeoutError,
     TextRecognizer,

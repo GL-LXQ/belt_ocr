@@ -8,7 +8,7 @@ import threading
 import time
 import traceback
 
-from ocr.worker import wait_for_parent_release
+from src.ocr.worker import wait_for_parent_release
 
 
 def fake_ocr_worker(connection, config_path):
@@ -122,8 +122,8 @@ def run_owned_test_parent(config_path, ready_path):
     Returns:
         None  # 外层测试强制结束本进程
     """
-    from ocr import process as process_module
-    from ocr.process import OcrProcess
+    from src.ocr import process as process_module
+    from src.ocr.process import OcrProcess
 
     manager = OcrProcess(Path(config_path), worker=fake_ocr_worker)
     mode = json.loads(Path(config_path).read_text(encoding="utf-8")).get("mode")

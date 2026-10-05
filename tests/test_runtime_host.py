@@ -9,9 +9,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from enums import ProgressStage, ProgressStatus, SessionState
-from runtime.hardware_lock import HardwareOwnershipError, HardwareOwnershipLock
-from runtime.runtime_host import RuntimeHost
+from src.enums import ProgressStage, ProgressStatus, SessionState
+from src.runtime.hardware_lock import HardwareOwnershipError, HardwareOwnershipLock
+from src.runtime.runtime_host import RuntimeHost
 from src.result import Result
 from src.api.models import RuntimeSnapshot
 
@@ -128,8 +128,8 @@ class InitializingOcrRuntime(FakeRuntime):
         Returns:
             None  # 初始化被主动中止
         """
-        from async_utils import run_blocking_operation
-        from ocr.process import OcrAbortedError
+        from src.async_utils import run_blocking_operation
+        from src.ocr.process import OcrAbortedError
 
         self.start_entered.set()
         try:
@@ -146,7 +146,7 @@ class InitializingOcrRuntime(FakeRuntime):
         Returns:
             None  # 清理完成
         """
-        from async_utils import run_blocking_operation
+        from src.async_utils import run_blocking_operation
 
         await run_blocking_operation(self.manager.close)
         self.stop_entered.set()
@@ -351,7 +351,7 @@ async def test_failure_summary_preserves_complete_diagnostic(tmp_path, phase, ti
     Returns:
         None  # 正式模型同时保留短原因和未经改写的技术诊断
     """
-    from ocr.process import OcrProcessError
+    from src.ocr.process import OcrProcessError
 
     # 构造包含内部诊断的 OCR 异常或可读的非 OCR 异常。
     runtime = FakeRuntime()
@@ -438,9 +438,9 @@ async def test_system_failure_published_before_blocked_cleanup(
     Returns:
         None  # 提前发布 stopping、完整首因和短原因，清理失败禁止重启
     """
-    from config_util import AppConfig
-    from ocr.process import OcrProcessError
-    from runtime.system_runtime import SystemRuntime
+    from src.config_util import AppConfig
+    from src.ocr.process import OcrProcessError
+    from src.runtime.system_runtime import SystemRuntime
 
     cleanup_entered = Event()
     cleanup_release = Event()
@@ -817,7 +817,7 @@ async def test_host_finishes_failed_cleanup_while_real_ocr_call_remains(tmp_path
     Returns:
         None  # 不释放阻塞也能结束宿主运行任务，迟到调用不再交付业务
     """
-    from ocr.process import OcrProcessError
+    from src.ocr.process import OcrProcessError
     from test_machine_direct_storage import create_background_runtime
 
     entered = Event()
@@ -1027,8 +1027,8 @@ async def test_runtime_failure_chain_keeps_traceback_at_host(tmp_path, monkeypat
     Returns:
         None  # 简短错误保留原因，宿主记录唯一完整 traceback
     """
-    from config_util import AppConfig
-    from runtime.system_runtime import SystemRuntime
+    from src.config_util import AppConfig
+    from src.runtime.system_runtime import SystemRuntime
 
     async def fail_operation():
         """在后台任务边界抛出可定位异常。
@@ -1077,7 +1077,7 @@ async def test_runtime_failure_chain_keeps_traceback_at_host(tmp_path, monkeypat
     traceback_records = [record for record in caplog.records if record.exc_info]
     assert host.status == "failed"
     assert len(traceback_records) == 1
-    assert traceback_records[0].name == "runtime.runtime_host"
+    assert traceback_records[0].name == "src.runtime.runtime_host"
     expected_reason = "测试初始化故障" if failure_stage == "initialization" else "测试后台任务故障"
     assert expected_reason in host.failure
     assert caplog.text.count("Traceback (most recent call last)") == 1
@@ -1183,7 +1183,7 @@ async def test_reclaimed_failed_cycle_keeps_terminal_metadata(tmp_path):
     Returns:
         None  # 最后错误、结束时间和频率不会被快速回收丢失
     """
-    from runtime.machine_runtime import CycleContext, MachineRuntime
+    from src.runtime.machine_runtime import CycleContext, MachineRuntime
     host = create_host(tmp_path, FakeRuntime())
     host.loop = asyncio.get_running_loop()
     await host.refresh_machines()

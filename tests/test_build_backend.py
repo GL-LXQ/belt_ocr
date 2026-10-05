@@ -100,9 +100,14 @@ def test_generated_entry_diverts_worker_before_backend_import(monkeypatch, tmp_p
 
     monkeypatch.setattr(build_backend.subprocess, "run", simulate_pyinstaller)
     assert build_backend.build_backend() == 0
-    assert "ocr.worker" in commands[0]
-    assert "ocr.engine" in commands[0]
-    assert str(tmp_path / "src") in commands[0]
+    assert "src.ocr.worker" in commands[0]
+    assert "src.ocr.engine" in commands[0]
+    assert "ocr.worker" not in commands[0]
+    assert "ocr.engine" not in commands[0]
+    assert str(tmp_path / "src") not in commands[0]
+    assert commands[0].count("--paths") == 1
+    assert commands[0][commands[0].index("--paths") + 1] == str(tmp_path)
+    assert commands[0][commands[0].index("--collect-submodules") + 1] == "src"
 
     # 生成入口必须在导入 API 前调用 freeze_support。
     monkeypatch.setattr(multiprocessing, "freeze_support", divert_worker)

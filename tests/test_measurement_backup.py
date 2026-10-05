@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from repo.machine_repo import MachineRepo
-from repo.measurement_record_repo import MeasurementRecordRepo
+from src.repo.machine_repo import MachineRepo
+from src.repo.measurement_record_repo import MeasurementRecordRepo
 from scripts import backup_measurements
 from scripts.backup_measurements import create_backup, describe_file, main, restore_backup, verify_backup
 

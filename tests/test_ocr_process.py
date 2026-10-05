@@ -13,11 +13,11 @@ import time
 
 import pytest
 
-from async_utils import run_blocking_operation
-from ocr import process as process_module
-from ocr.process import OcrAbortedError, OcrProcess, OcrProcessError
+from src.async_utils import run_blocking_operation
+from src.ocr import process as process_module
+from src.ocr.process import OcrAbortedError, OcrProcess, OcrProcessError
 from ocr_workers import fake_ocr_worker, run_owned_test_parent
-from text_recognizer import OCRResourceWaitTimeoutError, TextRecognizer
+from src.text_recognizer import OCRResourceWaitTimeoutError, TextRecognizer
 from unittest.mock import Mock
 
 
@@ -156,7 +156,7 @@ def test_initialization_progress_precedes_ready_and_preserves_reuse(tmp_path, ca
     Returns:
         None  # 初始化阶段按顺序记录，后续识别仍返回完整结果
     """
-    caplog.set_level("DEBUG", logger="ocr.process")
+    caplog.set_level("DEBUG", logger="src.ocr.process")
     manager = create_manager(tmp_path, initialization_progress=True)
     try:
         manager.initialize()
@@ -595,8 +595,8 @@ async def test_monitor_stop_drains_real_ocr_and_app_exit_aborts(tmp_path, applic
         None  # 两种停止均安全收尾且主动中止不误报模型故障
     """
     from dataclasses import replace
-    from enums import SessionState
-    from models import FrequencyMeasurement
+    from src.enums import SessionState
+    from src.models import FrequencyMeasurement
     from test_machine_direct_storage import create_background_runtime, read_abnormal_events
 
     runtime, machine = create_background_runtime(tmp_path / "runtime")
@@ -745,7 +745,7 @@ def test_production_worker_initialization_reports_real_traceback(tmp_path, monke
     Returns:
         None  # 初始化错误保留原始现场，通信端点已关闭
     """
-    from ocr import worker
+    from src.ocr import worker
 
     # 放行真实初始化流程并使用不存在的配置触发读取异常。
     connection = Mock()

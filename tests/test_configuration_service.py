@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
-from config_util import load_config, validate_io_configuration
+from src.config_util import load_config, validate_io_configuration
 from src.repo.machine_repo import MachineRepo
 from src.service.configuration_service import ConfigurationService, ConfigurationServiceError
 from src.service.machine_service import MachineService

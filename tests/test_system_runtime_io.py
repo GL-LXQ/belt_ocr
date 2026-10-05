@@ -8,11 +8,11 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from config_util import AppConfig
-from enums import EventType
-from models import RuntimeEvent
-from runtime.machine_runtime import MachineRuntime
-from runtime.system_runtime import SystemRuntime
+from src.config_util import AppConfig
+from src.enums import EventType
+from src.models import RuntimeEvent
+from src.runtime.machine_runtime import MachineRuntime
+from src.runtime.system_runtime import SystemRuntime
 
 
 @pytest.mark.asyncio
@@ -50,7 +50,7 @@ async def test_first_io_read_only_establishes_baseline(
         "frequency_meter_serial": "meter-1",
     }
     monkeypatch.setattr(
-        "runtime.system_runtime.MachineRepo.list_enabled",
+        "src.runtime.system_runtime.MachineRepo.list_enabled",
         Mock(return_value=[machine_record]),
     )
 

@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
-from runtime.runtime_host import RuntimeHost
+from src.runtime.runtime_host import RuntimeHost
 from src.api.app import create_app
 from src.service.configuration_service import ConfigurationService, ConfigurationServiceError
 from src.service.machine_service import MachineServiceError

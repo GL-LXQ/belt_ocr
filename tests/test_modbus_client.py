@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from pymodbus.exceptions import ModbusException
 
-from modbus_client import ModbusClient
+from src.modbus_client import ModbusClient
 
 
 @pytest.mark.asyncio

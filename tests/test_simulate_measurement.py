@@ -6,7 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from camera.hikrobot_sdk import PIXEL_TYPE_MONO8, convert_mono8_frame_to_array
+from src.camera.hikrobot_sdk import PIXEL_TYPE_MONO8, convert_mono8_frame_to_array
 from scripts.simulate_measurement import SimulatedCameraSdk, load_camera_frames
 
 

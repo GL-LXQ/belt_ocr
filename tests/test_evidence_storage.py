@@ -6,9 +6,9 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from camera.hikrobot_sdk import CameraFrame
-from evidence_storage import EvidenceWriteError, save_evidence_image, save_evidence_images
-from models import MeasurementFrame
+from src.camera.hikrobot_sdk import CameraFrame
+from src.evidence_storage import EvidenceWriteError, save_evidence_image, save_evidence_images
+from src.models import MeasurementFrame
 
 
 @pytest.mark.parametrize("cleanup_failure", [False, True])
@@ -82,7 +82,7 @@ def test_image_failure_cleans_only_new_paths(tmp_path, monkeypatch, caplog, clea
             raise OSError("测试图片清理权限不足")
         original_unlink(image_path, missing_ok=missing_ok)
 
-    monkeypatch.setattr("evidence_storage.save_evidence_image", write_image_then_fail)
+    monkeypatch.setattr("src.evidence_storage.save_evidence_image", write_image_then_fail)
     monkeypatch.setattr(Path, "unlink", unlink_image)
     with pytest.raises(EvidenceWriteError, match="证据图片写入失败") as captured_error:
         save_evidence_images(evidence_directory, evidence_frames, encode_image)
@@ -128,8 +128,8 @@ def test_atomic_image_write_publishes_or_cleans_partial(tmp_path, monkeypatch, f
         synchronize_file.side_effect = write_error
     elif failure_target == "replace":
         replace_file.side_effect = write_error
-    monkeypatch.setattr("evidence_storage.os.fsync", synchronize_file)
-    monkeypatch.setattr("evidence_storage.os.replace", replace_file)
+    monkeypatch.setattr("src.evidence_storage.os.fsync", synchronize_file)
+    monkeypatch.setattr("src.evidence_storage.os.replace", replace_file)
 
     # 执行单张图片写入，保留原文件操作异常。
     if failure_target is None:

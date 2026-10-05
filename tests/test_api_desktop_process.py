@@ -72,7 +72,7 @@ from pathlib import Path
 import threading
 
 from src.api import __main__ as entry
-from ocr.process import OcrProcess
+from src.ocr.process import OcrProcess
 from ocr_workers import fake_ocr_worker
 
 serve_backend = entry.serve_backend
@@ -118,7 +118,6 @@ if __name__ == "__main__":
     process_environment["__PYVENV_LAUNCHER__"] = sys.executable
     process_environment["PYTHONPATH"] = os.pathsep.join([
         str(project_directory),
-        str(project_directory / "src"),
         str(project_directory / "tests"),
     ])
     process_environment["PYTHONIOENCODING"] = "utf-8"

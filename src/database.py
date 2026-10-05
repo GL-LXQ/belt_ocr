@@ -10,11 +10,11 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from logging_config import summarize_log_reason
-from config_util import AppConfig
-from repo.machine_repo import MachineRepo
-from repo.measurement_record_repo import MeasurementRecord, MeasurementRecordRepo
-from repo.abnormal_event_repo import AbnormalEventRepo
+from src.logging_config import summarize_log_reason
+from src.config_util import AppConfig
+from src.repo.machine_repo import MachineRepo
+from src.repo.measurement_record_repo import MeasurementRecord, MeasurementRecordRepo
+from src.repo.abnormal_event_repo import AbnormalEventRepo
 
 
 logger = logging.getLogger(__name__)

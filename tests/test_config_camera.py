@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from config_util import AppConfig, load_config
+from src.config_util import AppConfig, load_config
 
 
 @pytest.mark.parametrize(

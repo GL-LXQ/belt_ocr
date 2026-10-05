@@ -10,9 +10,9 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
-from repo.abnormal_event_repo import AbnormalEventRepo
+from src.repo.abnormal_event_repo import AbnormalEventRepo
 from src.api.app import create_app
-from runtime.runtime_host import RuntimeHost
+from src.runtime.runtime_host import RuntimeHost
 from src.service.abnormal_event_service import AbnormalEventService, AbnormalEventServiceError
 
 

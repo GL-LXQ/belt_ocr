@@ -3,7 +3,7 @@
 import logging
 import sqlite3
 
-from logging_config import summarize_log_reason
+from src.logging_config import summarize_log_reason
 from src.repo.machine_repo import MachineRepo
 
 

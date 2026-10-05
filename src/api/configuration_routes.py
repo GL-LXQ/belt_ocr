@@ -8,7 +8,7 @@ from fastapi import APIRouter, Request
 from pydantic import JsonValue
 from starlette.responses import JSONResponse
 
-from config_util import AppConfig
+from src.config_util import AppConfig
 from src.api.models import ApiResult, ConfigurationInput, ConfigurationSaveInput
 from src.api.responses import make_response
 from src.result import Result

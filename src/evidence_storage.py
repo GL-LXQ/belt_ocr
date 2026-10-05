@@ -5,8 +5,8 @@ import logging
 import os
 from pathlib import Path
 
-from camera.hikrobot_sdk import CameraFrame, MvsError
-from models import MeasurementFrame
+from src.camera.hikrobot_sdk import CameraFrame, MvsError
+from src.models import MeasurementFrame
 
 
 logger = logging.getLogger(__name__)
