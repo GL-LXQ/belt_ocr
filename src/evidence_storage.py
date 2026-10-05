@@ -1,0 +1,99 @@
+"""逐帧编码并保存证据图片，清理图片阶段失败时本次新建的文件。"""
+
+from collections.abc import Callable
+import logging
+import os
+from pathlib import Path
+
+from camera.hikrobot_sdk import CameraFrame, MvsError
+from models import MeasurementFrame
+
+
+logger = logging.getLogger(__name__)
+
+
+class ImageEncodingError(RuntimeError):
+    """证据图片编码过程中发生的未知异常。"""
+
+
+class EvidenceWriteError(RuntimeError):
+    """证据图片写入失败。"""
+
+
+def save_evidence_images(
+    evidence_directory: Path,
+    evidence_frames: tuple[MeasurementFrame, ...],
+    encode_image: Callable[[CameraFrame], bytes],
+) -> None:
+    """逐帧编码并保存证据图片，失败时清理本次新建的图片。
+
+    Args:
+        evidence_directory: 本轮证据图片的保存目录。
+        evidence_frames: 按保存顺序排列的本轮证据帧。
+        encode_image: 将原始相机帧编码为 JPG 字节的同步函数。
+
+    Returns:
+        返回示例：
+            None  # 本轮证据图片已保存，已有文件保持不变
+    """
+    # 记录本次实际新建的证据图片路径。
+    created_image_paths: list[Path] = []
+    try:
+        # 按传入顺序处理证据帧，跳过已有图片。
+        for frame in evidence_frames:
+            image_path = evidence_directory / f"{frame.frame_id}.jpg"
+            if image_path.exists():
+                continue
+
+            # 编码当前相机帧，保留 SDK 错误并包装其他编码异常。
+            try:
+                image_data = encode_image(frame.camera_frame)
+            except MvsError:
+                raise
+            except Exception as error:
+                raise ImageEncodingError("相机图片编码失败") from error
+
+            # 在写入前登记本次新路径，再原子保存图片。
+            created_image_paths.append(image_path)
+            save_evidence_image(image_data, image_path)
+    except Exception as error:
+        # 图片阶段失败时逐张清理本次登记的文件。
+        for image_path in created_image_paths:
+            try:
+                image_path.unlink(missing_ok=True)
+            except OSError:
+                logger.exception("证据图片清理失败，文件：%s", image_path)
+
+        # 将文件操作错误转换为证据图片写入异常。
+        if isinstance(error, OSError):
+            raise EvidenceWriteError("证据图片写入失败") from error
+        raise
+
+
+def save_evidence_image(image_data: bytes, image_path: Path) -> None:
+    """将编码后的图片同步写盘并原子发布。
+
+    Args:
+        image_data: 完整图片文件字节。
+        image_path: 本轮证据文件路径。
+
+    Returns:
+        返回示例：
+            None  # 图片已保存，失败时抛出文件操作异常
+    """
+    # 为本帧生成临时文件路径。
+    temporary_path = image_path.with_suffix(image_path.suffix + ".partial")
+    try:
+        # 创建图片目录，将本帧内容写入临时文件并同步到磁盘。
+        image_path.parent.mkdir(parents=True, exist_ok=True)
+        with temporary_path.open("wb") as evidence_file:
+            evidence_file.write(image_data)
+            evidence_file.flush()
+            os.fsync(evidence_file.fileno())
+
+        # 将写入完成的临时文件发布为正式证据文件。
+        os.replace(temporary_path, image_path)
+    finally:
+        # 删除写入失败后可能留下的临时文件。
+        if temporary_path.exists():
+            temporary_path.unlink()

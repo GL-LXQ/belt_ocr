@@ -21,35 +21,6 @@ from repo.abnormal_event_repo import AbnormalEventRepo
 logger = logging.getLogger(__name__)
 
 
-def save_evidence_image(image_data: bytes, image_path: Path) -> None:
-    """将编码后的图片同步写盘并原子发布。
-
-    Args:
-        image_data: 完整图片文件字节。
-        image_path: 本轮证据文件路径。
-
-    Returns:
-        返回示例：
-            None  # 图片已保存，失败时抛出文件操作异常
-    """
-    # 为本帧生成临时文件路径。
-    temporary_path = image_path.with_suffix(image_path.suffix + ".partial")
-    try:
-        # 创建图片目录，将本帧内容写入临时文件并同步到磁盘。
-        image_path.parent.mkdir(parents=True, exist_ok=True)
-        with temporary_path.open("wb") as evidence_file:
-            evidence_file.write(image_data)
-            evidence_file.flush()
-            os.fsync(evidence_file.fileno())
-
-        # 将写入完成的临时文件发布为正式证据文件。
-        os.replace(temporary_path, image_path)
-    finally:
-        # 删除写入失败后可能留下的临时文件。
-        if temporary_path.exists():
-            temporary_path.unlink()
-
-
 def serialize_value(value):
     """把事件和运行状态转换为可持久化的结构。
 

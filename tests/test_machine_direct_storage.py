@@ -28,9 +28,8 @@ from enums import (
     ProgressStatus,
     SessionState,
 )
-from runtime.machine_runtime import (
-    CycleContext, EvidenceWriteError, ImageEncodingError, MachineRuntime,
-)
+from evidence_storage import EvidenceWriteError, ImageEncodingError
+from runtime.machine_runtime import CycleContext, MachineRuntime
 from runtime.system_runtime import SystemRuntime
 from models import (
     MeasurementSession,
@@ -164,7 +163,7 @@ def create_machine(
 
     # 组装机器依赖并记录进度通知。
     camera = SimpleNamespace(
-        sdk_camera=SimpleNamespace(encode_image=encode_image),
+        encode_image=encode_image,
         available=True,
         is_capturing=False,
         delivery_task=None,
@@ -514,14 +513,18 @@ async def test_late_frequency_after_close_is_audited(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("final_frequency_hz", [50.0, None])
 async def test_finalize_saves_images_before_record(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    final_frequency_hz: float | None,
 ) -> None:
     """确认正常证据先落盘，随后直接写入测量记录。
 
     Args:
         tmp_path: pytest 提供的临时目录。
         caplog: pytest 捕获的日志。
+        final_frequency_hz: 最终频率，None 表示仅因缺少频率而待复核。
 
     Returns:
         返回示例：
@@ -531,18 +534,30 @@ async def test_finalize_saves_images_before_record(
     caplog.set_level(logging.DEBUG)
 
     frame = create_frame("session-1", "frame-1", b"image-one")
+    review_frame = create_frame("session-1", "review-frame", b"review-image")
     machine, database, session, progress_updates, encoding_threads = create_machine(
-        tmp_path, (frame,)
+        tmp_path, (frame,), (review_frame,)
     )
+
+    # 通过真实 Camera 的公开编码接口调用假 SDK。
+    sdk_camera = SimpleNamespace(
+        encode_image=machine.camera.encode_image,
+        closed=False,
+        faulted=False,
+        capture_lock=threading.Lock(),
+    )
+    machine.camera = Camera("1", "1号皮带机", 1000, 50, publish_event, machine.on_system_failure)
+    machine.camera.sdk_camera = sdk_camera
     cycle = machine.cycles[session.session_id]
 
     # 使用早于结算日的本地开始时间检查日期目录。
     session.start_time = datetime(2024, 9, 22, 12).astimezone().isoformat()
 
-    # 保存本轮有效频率。
-    frequency = FrequencyMeasurement("session-1", "meter-1", 50.0)
-    session.final_frequency = frequency
-    session.measurement_frequencies.append(frequency)
+    # 有最终频率时登记读数，缺失时保留空值。
+    if final_frequency_hz is not None:
+        frequency = FrequencyMeasurement("session-1", "meter-1", final_frequency_hz)
+        session.final_frequency = frequency
+        session.measurement_frequencies.append(frequency)
     event_loop_thread = threading.get_ident()
 
     # 写入时确认图片已经存在。
@@ -559,6 +574,10 @@ async def test_finalize_saves_images_before_record(
                 None  # 测量记录已写入
         """
         assert (record.evidence_directory / "frame-1.jpg").read_bytes() == b"image-one"
+        assert not (record.evidence_directory / "review-frame.jpg").exists()
+        assert record.needs_review is (final_frequency_hz is None)
+        expected_reason = "没有找到最终频率，请人工复核。" if final_frequency_hz is None else None
+        assert record.review_reason == expected_reason
         original_write_record(record)
 
     database.write_measurement_record = write_record_after_image
@@ -584,16 +603,16 @@ async def test_finalize_saves_images_before_record(
             (session.session_id,),
         ).fetchone()
     assert json.loads(record[0]) == ["AB123456"]
-    assert record[1] == 50.0
+    assert record[1] == final_frequency_hz
     expected_directory = tmp_path / "evidence/20240922/1/session-1"
     assert record[2] == str(expected_directory)
-    assert record[3] == 0
+    assert record[3] == int(final_frequency_hz is None)
 
     # 核对保存开始与测量周期结束日志及先后顺序。
     log_messages = [log_record.getMessage() for log_record in caplog.records]
     save_message = (
         "开始保存本轮测量结果 machine_id=1 session_id=session-1，"
-        "证据 1 张，需要复核：False，最终频率 50.0 Hz"
+        f"证据 1 张，需要复核：{final_frequency_hz is None}，最终频率 {final_frequency_hz} Hz"
     )
     release_message = (
         "当前测量周期已结束，运行时状态已释放 "
@@ -605,7 +624,8 @@ async def test_finalize_saves_images_before_record(
 
     # 正式日志只保留保存结果，内部保存准备和回收信息均为 DEBUG。
     formal_messages = [record.getMessage() for record in caplog.records if record.levelno >= logging.INFO]
-    assert "测量结果已保存 machine_id=1 session_id=session-1，无需复核" in formal_messages
+    review_message = "需要复核，原因：没有找到最终频率，请人工复核。" if final_frequency_hz is None else "无需复核"
+    assert f"测量结果已保存 machine_id=1 session_id=session-1，{review_message}" in formal_messages
     assert save_message not in formal_messages and release_message not in formal_messages
 
 
@@ -834,11 +854,13 @@ async def test_mvs_encoding_failure_only_fails_current_session(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_unknown_encoding_failure_removes_new_images(tmp_path: Path) -> None:
+@pytest.mark.parametrize("error_type", [RuntimeError, OSError])
+async def test_unknown_encoding_failure_removes_new_images(tmp_path: Path, error_type: type[Exception]) -> None:
     """确认未知编码异常继续抛出，并清理本轮已保存的图片。
 
     Args:
         tmp_path: pytest 提供的临时目录。
+        error_type: 编码阶段抛出的未知异常类型。
 
     Returns:
         返回示例：
@@ -850,6 +872,7 @@ async def test_unknown_encoding_failure_removes_new_images(tmp_path: Path) -> No
         tmp_path, (first_frame, second_frame)
     )
     cycle = machine.cycles[session.session_id]
+    encoding_error = error_type("编码失败")
 
     def encode_first_image(camera_frame: object) -> bytes:
         """编码首帧并让第二帧失败。
@@ -862,13 +885,18 @@ async def test_unknown_encoding_failure_removes_new_images(tmp_path: Path) -> No
                 b"image-one"  # 首帧的图片字节
         """
         if camera_frame.image_bytes == b"image-two":
-            raise RuntimeError("编码失败")
+            raise encoding_error
         return camera_frame.image_bytes
 
-    machine.camera.sdk_camera.encode_image = encode_first_image
-    with pytest.raises(ImageEncodingError):
+    machine.camera.encode_image = encode_first_image
+    with pytest.raises(ImageEncodingError, match="相机图片编码失败") as captured_error:
         await machine.try_finalize(session)
         await cycle.result_storage_task
+
+    # 保留编码异常链，并沿现有任务回调上报故障。
+    assert captured_error.value.__cause__ is encoding_error
+    assert not isinstance(captured_error.value, EvidenceWriteError)
+    machine.on_system_failure.assert_called_once_with(captured_error.value)
 
     # 核对新图片与数据库均未留下结果。
     expected_directory = tmp_path / f"evidence/{TEST_LOCAL_START_DATE}/1/session-1"
@@ -903,7 +931,7 @@ async def test_image_write_failure_skips_database(
     cycle = machine.cycles[session.session_id]
     write_error = OSError("图片写入失败")
     monkeypatch.setattr(
-        "runtime.machine_runtime.save_evidence_image",
+        "evidence_storage.save_evidence_image",
         Mock(side_effect=write_error),
     )
     await machine.try_finalize(session)
@@ -955,7 +983,7 @@ async def test_unknown_image_write_error_is_not_database_failure(
     cycle = machine.cycles[session.session_id]
     unknown_error = error_type("未知图片保存错误")
     monkeypatch.setattr(
-        "runtime.machine_runtime.save_evidence_image",
+        "evidence_storage.save_evidence_image",
         Mock(side_effect=unknown_error),
     )
 
@@ -2859,7 +2887,7 @@ async def test_storage_failure_keeps_root_cause_when_audit_also_fails(
     cycle = machine.cycles[session.session_id]
     write_error = OSError("图片写入失败")
     monkeypatch.setattr(
-        "runtime.machine_runtime.save_evidence_image",
+        "evidence_storage.save_evidence_image",
         Mock(side_effect=write_error),
     )
     database.save_abnormal_event = Mock(
@@ -4248,7 +4276,7 @@ async def test_failed_ocr_cleanup_preserves_encoding_and_independent_storage(tmp
     encoding_release = threading.Event()
     recognition_started = threading.Event()
     recognition_release = threading.Event()
-    original_encode = machine.camera.sdk_camera.encode_image
+    original_encode = machine.camera.encode_image
 
     def encode_after_release(frame):
         """在 SDK 保持打开时完成图片编码。
@@ -4277,7 +4305,7 @@ async def test_failed_ocr_cleanup_preserves_encoding_and_independent_storage(tmp
         assert recognition_release.wait(5)
 
     # 先让第一轮正式保存停在编码中，再创建独立的 OCR 源周期。
-    machine.camera.sdk_camera.encode_image = encode_after_release
+    machine.camera.encode_image = encode_after_release
     runtime.modbus_client = SimpleNamespace(disconnect=AsyncMock())
     runtime.database.close = Mock(wraps=runtime.database.close)
     recognizer = TextRecognizer()

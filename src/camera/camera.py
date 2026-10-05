@@ -11,7 +11,7 @@ from logging_config import format_exception_traceback, summarize_log_reason
 from async_utils import run_blocking_operation
 from enums import EventType
 from models import CaptureResult, RuntimeEvent, PublishEvent
-from camera.hikrobot_sdk import MvsCamera, MvsError
+from camera.hikrobot_sdk import CameraFrame, MvsCamera, MvsError
 
 
 logger = logging.getLogger(__name__)
@@ -169,6 +169,18 @@ class Camera:
                 False  # 相机未打开或采集锁空闲
         """
         return self.sdk_camera is not None and self.sdk_camera.capture_lock.locked()
+
+    def encode_image(self, camera_frame: CameraFrame) -> bytes:
+        """将独立相机帧编码为 JPG 文件字节。
+
+        Args:
+            camera_frame: 已复制到程序内存的原始相机帧。
+
+        Returns:
+            返回示例：
+                b"\xff\xd8...\xff\xd9"  # 完整 JPG 文件字节，示例省略图片内容
+        """
+        return self.sdk_camera.encode_image(camera_frame)
 
     def start_capture(
         self,

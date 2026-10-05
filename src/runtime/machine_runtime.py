@@ -7,13 +7,13 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
 from uuid import uuid4
 
 from logging_config import format_exception_traceback, summarize_log_reason
 from camera.camera import Camera, CaptureTask
 from config_util import MachineConfig, AppConfig
 from frequency_adapter import FrequencyAdapter
+from evidence_storage import EvidenceWriteError, save_evidence_images
 from enums import (
     EventType,
     FrequencyState,
@@ -36,20 +36,11 @@ from database import (
     CommitIntegrityConflictError,
     Database,
     MeasurementRecord,
-    save_evidence_image,
 )
 
 
 logger = logging.getLogger(__name__)
 timing_logger = logging.getLogger("measurement.timing")
-
-
-class ImageEncodingError(RuntimeError):
-    """证据图片编码过程中发生的未知异常。"""
-
-
-class EvidenceWriteError(RuntimeError):
-    """证据图片写入失败。"""
 
 
 @dataclass
@@ -1726,64 +1717,15 @@ class MachineRuntime:
             返回示例：
                 None  # 证据图片和测量记录均已保存
         """
-        # 记录本次实际新建的证据图片路径。
-        created_image_paths = []
-
-        try:
-            # 依次编码并保存本轮证据图片。
-            self.encode_and_save_evidence_images(record, evidence_frames, created_image_paths)
-        except Exception as error:
-            # 保存失败时，删除本次已经新建的证据图片。
-            for image_path in created_image_paths:
-                try:
-                    image_path.unlink(missing_ok=True)
-                except OSError:
-                    logger.exception("证据图片清理失败，文件：%s", image_path)
-
-            # 文件写入失败时，转换为统一的证据图片写入异常。
-            if isinstance(error, OSError):
-                raise EvidenceWriteError("证据图片写入失败") from error
-            raise
+        # 保存本轮证据图片，失败时由图片存储模块清理本次新建文件。
+        save_evidence_images(
+            evidence_directory=record.evidence_directory,
+            evidence_frames=evidence_frames,
+            encode_image=self.camera.encode_image,
+        )
 
         # 所有证据图片保存成功后，再写入测量记录。
         self.database.write_measurement_record(record)
-
-    def encode_and_save_evidence_images(
-        self,
-        record: MeasurementRecord,
-        evidence_frames: tuple[MeasurementFrame, ...],
-        created_image_paths: list[Path],
-    ) -> None:
-        """逐张编码并保存本轮尚不存在的证据图片。
-
-        Args:
-            record: 本轮测量的业务字段和证据图片目录。
-            evidence_frames: 本轮需要保存的原始帧。
-            created_image_paths: 记录本次新建的图片路径，供失败时清理。
-
-        Returns:
-            返回示例：
-                None  # 本轮证据图片已保存，新建路径已记录
-        """
-        # 逐张处理证据图片，已经存在的文件直接跳过。
-        for frame in evidence_frames:
-            image_path = record.evidence_directory / f"{frame.frame_id}.jpg"
-            if image_path.exists():
-                continue
-
-            # 将相机帧编码为 JPG 图片。
-            try:
-                image_data = self.camera.sdk_camera.encode_image(frame.camera_frame)
-            except MvsError:
-                raise
-            except Exception as error:
-                raise ImageEncodingError("相机图片编码失败") from error
-
-            # 记录本次新建的图片路径，保存失败时用于清理。
-            created_image_paths.append(image_path)
-
-            # 原子写入当前证据图片。
-            save_evidence_image(image_data, image_path)
 
     def schedule_timeout(
         self, session: MeasurementSession, event_type: EventType, timeout_ms: int
