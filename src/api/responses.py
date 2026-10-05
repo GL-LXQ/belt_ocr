@@ -1,8 +1,11 @@
 """将业务结果转换为统一 HTTP 响应。"""
 
+from collections.abc import Callable, Mapping
+
 from fastapi.encoders import jsonable_encoder
 from pydantic import JsonValue
-from starlette.responses import JSONResponse
+from starlette.responses import ContentStream, JSONResponse, StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from src.api.models import ApiResult
 from src.result import Result
@@ -20,3 +23,44 @@ def make_response(result: Result, failure_status: int = 400) -> JSONResponse:
     """
     content = ApiResult[JsonValue].model_validate(jsonable_encoder(result)).model_dump(mode="json")
     return JSONResponse(content, status_code=200 if result.success else failure_status)
+
+
+class ResourceStreamingResponse(StreamingResponse):
+    """在响应退出时释放预先取得的文件或订阅资源。"""
+
+    def __init__(
+        self,
+        content: ContentStream,
+        release: Callable[[], None],
+        media_type: str,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        """保存流式响应及同步资源释放入口。
+
+        Args:
+            content: 按块提供的响应内容。
+            release: 可重复调用的同步资源释放函数。
+            media_type: 响应媒体类型。
+            headers: 响应附加头字段。
+
+        Returns:
+            None  # 响应已建立，尚未开始发送
+        """
+        super().__init__(content, media_type=media_type, headers=headers)
+        self.release = release
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """发送响应，并在完成、断连或取消后立即释放资源。
+
+        Args:
+            scope: 当前 ASGI 连接信息。
+            receive: 当前连接的消息接收函数。
+            send: 当前连接的消息发送函数。
+
+        Returns:
+            None  # 响应退出时资源已释放
+        """
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.release()

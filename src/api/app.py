@@ -14,7 +14,7 @@ from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
-from starlette.responses import JSONResponse, StreamingResponse
+from starlette.responses import JSONResponse
 
 from src.config_util import AppConfig, read_configuration_settings
 from src.repo.abnormal_event_repo import AbnormalEventRepo
@@ -31,7 +31,7 @@ from src.api.machine_routes import create_machine_router
 from src.api.cycle_record_routes import create_cycle_record_router
 from src.api.configuration_routes import create_configuration_router
 from src.api.evidence_routes import create_evidence_router
-from src.api.responses import make_response
+from src.api.responses import ResourceStreamingResponse, make_response
 from src.api.models import ApiResult, RuntimeSnapshot
 from src.api.security import DEFAULT_ORIGINS, LocalSessionMiddleware
 
@@ -279,8 +279,9 @@ def create_app(
             finally:
                 # 连接结束后移除本次订阅。
                 host.unsubscribe(queue)
-        return StreamingResponse(
+        return ResourceStreamingResponse(
             stream_snapshots(),
+            release=lambda: host.unsubscribe(queue),
             media_type="text/event-stream",
             headers={"X-Accel-Buffering": "no"},
         )

@@ -7,11 +7,11 @@ from urllib.parse import quote
 import warnings
 
 from fastapi import APIRouter, Query, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
-from starlette.background import BackgroundTask
 
+from src.api.responses import ResourceStreamingResponse
 from src.service.evidence_service import EvidenceAccessError, EvidenceService
 from src.service.cycle_record_service import CycleRecordService, CycleRecordServiceError
 
@@ -201,11 +201,11 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
 
         headers["Content-Length"] = str(size)
         headers["Content-Disposition"] = f"inline; filename*=UTF-8''{quote(filename, safe='')}"
-        return StreamingResponse(
+        return ResourceStreamingResponse(
             iterate_image(),
             media_type="image/jpeg",
             headers=headers,
-            background=BackgroundTask(image_file.close),
+            release=image_file.close,
         )
 
     return router
