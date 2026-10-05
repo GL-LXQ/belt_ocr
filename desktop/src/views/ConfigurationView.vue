@@ -71,7 +71,7 @@ const groups: { name: string; icon: LucideIcon; tone: string; fields: ConfigFiel
     fields: [
       { key: 'ocr_lock_wait_timeout_ms', label: 'OCR 锁等待期限', type: 'number', unit: 'ms' },
       { key: 'ocr_result_timeout_ms', label: 'OCR 处理期限', type: 'number', unit: 'ms' },
-      { key: 'max_cycle_open_ms', label: '测量周期期限', type: 'number', unit: 'ms' },
+      { key: 'max_cycle_open_ms', label: '周期期限', type: 'number', unit: 'ms' },
     ],
   },
 ]

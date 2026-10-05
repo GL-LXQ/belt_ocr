@@ -8,7 +8,7 @@ import pytest
 
 from src.config_util import AppConfig
 from src.enums import EventType, FrequencyState
-from src.models import FrequencyMeasurement, MeasurementSession, RuntimeEvent
+from src.models import FrequencyMeasurement, Cycle, RuntimeEvent
 from src.runtime.machine_runtime import CycleContext
 from src.runtime.system_runtime import SystemRuntime
 from src.ocr.process import OcrProcessError
@@ -66,38 +66,38 @@ async def test_ocr_failure_binding_precedes_queued_cycle_timeout(tmp_path, earli
     Returns:
         None  # 首因和审计次数符合接收顺序
     """
-    from src.enums import OCRState, SessionState
+    from src.enums import OCRState, CycleState
     from test_machine_direct_storage import create_storage_runtime, read_abnormal_events
 
-    runtime, machine, session = create_storage_runtime(tmp_path)
-    cycle = machine.cycles[session.session_id]
+    runtime, machine, cycle = create_storage_runtime(tmp_path)
+    cycle_context = machine.cycle_contexts[cycle.cycle_id]
     original_shutdown = runtime._shutdown_system_and_release_resources
     runtime._shutdown_system_and_release_resources = AsyncMock()
-    root = OcrProcessError("OCR 硬超时首因", machine_id="1", session_id=session.session_id, timed_out=True)
+    root = OcrProcessError("OCR 硬超时首因", machine_id="1", cycle_id=cycle.cycle_id, timed_out=True)
     try:
         if earlier_failure:
-            await machine.handle_session_failure(session, "此前已失败")
-            await cycle.failure_audit_task
+            await machine.handle_cycle_failure(cycle, "此前已失败")
+            await cycle_context.failure_audit_task
 
         # 先让超时真正入队，再同步接收 OCR 故障，随后交还循环消费。
-        machine.queue.put_nowait(RuntimeEvent(EventType.CYCLE_TIMEOUT, "1", session.session_id))
+        machine.queue.put_nowait(RuntimeEvent(EventType.CYCLE_TIMEOUT, "1", cycle.cycle_id))
         runtime.handle_system_failure(root)
         if not earlier_failure:
-            assert cycle.ocr_failure is root
-            assert session.ocr_state == OCRState.TIMED_OUT
+            assert cycle_context.ocr_failure is root
+            assert cycle.ocr_state == OCRState.TIMED_OUT
         await asyncio.wait_for(machine.queue.join(), 2)
         await runtime.ocr_failure_task
-        if cycle.failure_audit_task is not None:
-            await cycle.failure_audit_task
+        if cycle_context.failure_audit_task is not None:
+            await cycle_context.failure_audit_task
 
         # 核对周期失败原因及数据库中的异常记录。
         reasons = [event[2] for event in read_abnormal_events(runtime.database)]
-        assert session.state == SessionState.FAILED
+        assert cycle.state == CycleState.FAILED
         if earlier_failure:
-            assert session.errors == ["此前已失败"]
+            assert cycle.errors == ["此前已失败"]
             assert reasons == ["此前已失败", "OCR 硬超时首因"]
         else:
-            assert session.errors == ["OCR 硬超时首因"]
+            assert cycle.errors == ["OCR 硬超时首因"]
             assert reasons == ["OCR 硬超时首因"]
         assert runtime.failure is root
     finally:
@@ -118,10 +118,10 @@ async def test_frequency_cannot_overtake_waiting_close(event_runtime: SystemRunt
         返回示例：
             None  # 最终频率仍为关闭前的 10 Hz，关闭后的 99 Hz 已隔离
     """
-    # 建立正在等待 OCR 的活动测量。
+    # 建立正在等待 OCR 的活动周期。
     machine = event_runtime.machines["1"]
-    session = MeasurementSession(
-        session_id="session-1",
+    cycle = Cycle(
+        cycle_id="session-1",
         machine_id="1",
         camera_serial="camera-1",
         frequency_meter_serial="meter-1",
@@ -129,8 +129,8 @@ async def test_frequency_cannot_overtake_waiting_close(event_runtime: SystemRunt
         start_time="2026-10-02T00:00:00+00:00",
         capture_start_time=0.0,
     )
-    machine.cycles[session.session_id] = CycleContext(session)
-    machine.active_session_id = session.session_id
+    machine.cycle_contexts[cycle.cycle_id] = CycleContext(cycle)
+    machine.active_cycle_id = cycle.cycle_id
     delivered_events = []
 
     async def consume_remaining_events() -> None:
@@ -165,11 +165,11 @@ async def test_frequency_cannot_overtake_waiting_close(event_runtime: SystemRunt
         await event_runtime.publish_event(RuntimeEvent(
             EventType.FREQUENCY_MEASURED,
             "1",
-            session.session_id,
-            FrequencyMeasurement(session.session_id, "meter-1", 10.0),
+            cycle.cycle_id,
+            FrequencyMeasurement(cycle.cycle_id, "meter-1", 10.0),
         ))
         close_task = asyncio.create_task(event_runtime.publish_event(RuntimeEvent(
-            EventType.MACHINE_CLOSED, "1", session.session_id,
+            EventType.MACHINE_CLOSED, "1", cycle.cycle_id,
         )))
         consumer_task = None
         try:
@@ -184,8 +184,8 @@ async def test_frequency_cannot_overtake_waiting_close(event_runtime: SystemRunt
             await event_runtime.publish_event(RuntimeEvent(
                 EventType.FREQUENCY_MEASURED,
                 "1",
-                session.session_id,
-                FrequencyMeasurement(session.session_id, "meter-1", 99.0),
+                cycle.cycle_id,
+                FrequencyMeasurement(cycle.cycle_id, "meter-1", 99.0),
             ))
             await close_task
             await consumer_task
@@ -198,16 +198,16 @@ async def test_frequency_cannot_overtake_waiting_close(event_runtime: SystemRunt
 
     # 检查最终频率与关闭截止时间，没有向数据库写入正式记录。
     await asyncio.wait_for(deliver_saturated_events(), timeout=1)
-    assert session.final_frequency is not None
-    assert session.final_frequency.value_hz == 10.0
-    assert session.frequency_state == FrequencyState.SUCCESS
+    assert cycle.final_frequency is not None
+    assert cycle.final_frequency.value_hz == 10.0
+    assert cycle.frequency_state == FrequencyState.SUCCESS
     assert [event.event_type for event in delivered_events] == [
         EventType.MACHINE_CLOSED,
         EventType.FREQUENCY_MEASURED,
     ]
     assert delivered_events[0].received_monotonic <= delivered_events[1].received_monotonic
-    assert session.capture_stop_time == delivered_events[0].received_monotonic
-    assert [reading.value_hz for reading in session.measurement_frequencies] == [10.0]
+    assert cycle.capture_stop_time == delivered_events[0].received_monotonic
+    assert [reading.value_hz for reading in cycle.measurement_frequencies] == [10.0]
     event_runtime.database.save_abnormal_event.assert_called_once()
     await asyncio.wait_for(machine.queue.join(), timeout=1)
 
@@ -356,27 +356,27 @@ async def test_idle_waits_for_background_work_without_active_cycle(
         返回示例：
             None  # 后台资源收尾后才报告 idle
     """
-    from src.enums import SessionState
+    from src.enums import CycleState
 
     # 创建一个等待测试放行的后台任务。
     machine = event_runtime.machines["1"]
     release = asyncio.Event()
     background_task = asyncio.create_task(release.wait())
-    session = MeasurementSession(
-        session_id="background", machine_id="1", camera_serial="camera-1",
+    cycle = Cycle(
+        cycle_id="background", machine_id="1", camera_serial="camera-1",
         frequency_meter_serial="meter-1", capture_id="capture-1",
         start_time="2026-10-03T00:00:00+00:00", capture_start_time=0.0,
-        capture_stop_time=1.0, state=SessionState.FAILED,
+        capture_stop_time=1.0, state=CycleState.FAILED,
     )
 
     # 分别模拟尚未完成的识别、采集结果发送和启动拒绝记录写入。
     if background_kind == "cycle":
-        machine.cycles[session.session_id] = CycleContext(
-            session, recognition_task=background_task,
+        machine.cycle_contexts[cycle.cycle_id] = CycleContext(
+            cycle, recognition_task=background_task,
         )
         background_task.add_done_callback(
             lambda task: machine.handle_recognition_task_finished(
-                task, session.session_id
+                task, cycle.cycle_id
             )
         )
     elif background_kind == "delivery":
@@ -385,7 +385,7 @@ async def test_idle_waits_for_background_work_without_active_cycle(
             lambda task: machine.camera.unfinished_delivery_tasks.discard(task)
         )
         background_task.add_done_callback(
-            lambda task: machine.handle_delivery_finished(task, session.session_id)
+            lambda task: machine.handle_delivery_finished(task, cycle.cycle_id)
         )
     else:
         machine.rejected_start_audit_task = background_task
@@ -395,14 +395,14 @@ async def test_idle_waits_for_background_work_without_active_cycle(
     waiting = asyncio.create_task(event_runtime.wait_until_idle(1))
     try:
         await asyncio.sleep(0)
-        assert machine.active_session_id is None
+        assert machine.active_cycle_id is None
         assert not waiting.done()
 
         # 放行后台任务后，运行时才可报告空闲。
         release.set()
         await background_task
         await asyncio.wait_for(waiting, 1)
-        assert not machine.cycles
+        assert not machine.cycle_contexts
         assert event_runtime.failure is None
     finally:
         release.set()
@@ -410,7 +410,7 @@ async def test_idle_waits_for_background_work_without_active_cycle(
 
 
 @pytest.mark.asyncio
-async def test_frequency_keeps_generated_session_across_close_and_next_start(
+async def test_frequency_keeps_generated_cycle_across_close_and_next_start(
     event_runtime: SystemRuntime,
 ) -> None:
     """确认常驻频率监听的旧读数保留生成时归属且不会写入新轮。
@@ -427,21 +427,21 @@ async def test_frequency_keeps_generated_session_across_close_and_next_start(
 
     # 建立已关闭的旧轮和活动的新轮。
     machine = event_runtime.machines["1"]
-    first = MeasurementSession(
-        session_id="first", machine_id="1", camera_serial="camera-1",
+    first = Cycle(
+        cycle_id="first", machine_id="1", camera_serial="camera-1",
         frequency_meter_serial="meter-1", capture_id="capture-1",
         start_time="2026-10-03T00:00:00+00:00", capture_start_time=0.0,
         capture_stop_time=1.0, frequency_state=FrequencyState.SUCCESS,
         final_frequency=FrequencyMeasurement("first", "meter-1", 10.0),
     )
-    second = replace(first, session_id="second", capture_stop_time=None,
+    second = replace(first, cycle_id="second", capture_stop_time=None,
                      frequency_state=FrequencyState.RUNNING, final_frequency=None,
                      measurement_frequencies=[])
-    machine.cycles = {
-        first.session_id: CycleContext(first),
-        second.session_id: CycleContext(second),
+    machine.cycle_contexts = {
+        first.cycle_id: CycleContext(first),
+        second.cycle_id: CycleContext(second),
     }
-    machine.active_session_id = second.session_id
+    machine.active_cycle_id = second.cycle_id
     reading_generated = asyncio.Event()
     deliver_reading = asyncio.Event()
     delivered = asyncio.Queue()
@@ -450,13 +450,13 @@ async def test_frequency_keeps_generated_session_across_close_and_next_start(
         """阻塞已生成的旧读数并交给所属周期。
 
         Args:
-            event: 生成时已经携带 Session ID 的频率事件。
+            event: 生成时已经携带 周期编号 的频率事件。
 
         Returns:
             返回示例：
                 None  # 读数按原身份交付且测试已获通知
         """
-        if event.session_id == first.session_id:
+        if event.cycle_id == first.cycle_id:
             reading_generated.set()
             await deliver_reading.wait()
         await machine.handle_event(event)
@@ -466,25 +466,25 @@ async def test_frequency_keeps_generated_session_across_close_and_next_start(
     adapter = FrequencyAdapter(machine.machine_config,
                                replace(event_runtime.config, frequency_interval_ms=1),
                                deliver_after_release)
-    adapter.active_session_id = first.session_id
+    adapter.active_cycle_id = first.cycle_id
     listener = asyncio.create_task(adapter.listen_measurements())
     try:
         # 切换到新轮后放行旧读数，核对它仍属于旧轮。
         await asyncio.wait_for(reading_generated.wait(), 1)
-        adapter.active_session_id = second.session_id
+        adapter.active_cycle_id = second.cycle_id
         machine.frequency_adapter = adapter
         deliver_reading.set()
         old_event = await asyncio.wait_for(delivered.get(), 1)
-        assert old_event.session_id == first.session_id
-        assert old_event.payload.session_id == first.session_id
+        assert old_event.cycle_id == first.cycle_id
+        assert old_event.payload.cycle_id == first.cycle_id
         assert first.final_frequency.value_hz == 10.0
         assert first.measurement_frequencies == []
 
         # 后续新读数仅写入新轮，旧读数单独记录为异常。
         new_event = await asyncio.wait_for(delivered.get(), 1)
-        assert new_event.session_id == second.session_id
+        assert new_event.cycle_id == second.cycle_id
         assert all(
-            reading.session_id == second.session_id
+            reading.cycle_id == second.cycle_id
             for reading in second.measurement_frequencies
         )
         event_runtime.database.save_abnormal_event.assert_called_once()
@@ -506,27 +506,27 @@ async def test_io_interruption_targets_only_active_cycle(event_runtime: SystemRu
             None  # 现场轮失败收尾，已 CLOSE 的后台轮继续等待识别
     """
     from dataclasses import replace
-    from src.enums import SessionState
+    from src.enums import CycleState
 
     # 同时保留一个正常 CLOSE 后台周期和一个现场活动周期。
     machine = event_runtime.machines["1"]
-    old = MeasurementSession(
-        session_id="old", machine_id="1", camera_serial="camera-1",
+    old = Cycle(
+        cycle_id="old", machine_id="1", camera_serial="camera-1",
         frequency_meter_serial="meter-1", capture_id="capture-1",
         start_time="2026-10-03T00:00:00+00:00", capture_start_time=0.0,
         capture_stop_time=1.0,
     )
-    current = replace(old, session_id="current", capture_stop_time=None, errors=[])
-    machine.cycles = {
-        old.session_id: CycleContext(old),
-        current.session_id: CycleContext(current),
+    current = replace(old, cycle_id="current", capture_stop_time=None, errors=[])
+    machine.cycle_contexts = {
+        old.cycle_id: CycleContext(old),
+        current.cycle_id: CycleContext(current),
     }
-    machine.active_session_id = current.session_id
-    machine.frequency_adapter.active_session_id = current.session_id
+    machine.active_cycle_id = current.cycle_id
+    machine.frequency_adapter.active_cycle_id = current.cycle_id
     await machine.handle_event(RuntimeEvent(
-        EventType.IO_INTERRUPTED, "1", old.session_id,
+        EventType.IO_INTERRUPTED, "1", old.cycle_id,
     ))
-    assert machine.active_session is current
+    assert machine.active_cycle is current
     assert not machine.waiting_cycle_reset
     machine.camera.inform_capture_workflow_stop.assert_not_awaited()
 
@@ -540,27 +540,27 @@ async def test_io_interruption_targets_only_active_cycle(event_runtime: SystemRu
             返回示例：
                 None  # 所属现场周期已中断，回执已完成
         """
-        assert event.session_id == current.session_id
+        assert event.cycle_id == current.cycle_id
         await machine.handle_event(event)
         event.acknowledgement.set_result(None)
 
-    # 真实 send_signal 使用 active_session_id，后台旧轮不参与中断。
+    # 真实 send_signal 使用 active_cycle_id，后台旧轮不参与中断。
     event_runtime.accepting_signals = True
     event_runtime.publish_event = handle_and_acknowledge
     await event_runtime.send_signal(EventType.IO_INTERRUPTED, "1")
     audits = [
-        cycle.failure_audit_task for cycle in machine.cycles.values()
-        if cycle.failure_audit_task is not None
+        cycle_context.failure_audit_task for cycle_context in machine.cycle_contexts.values()
+        if cycle_context.failure_audit_task is not None
     ]
     await asyncio.gather(*audits)
-    assert current.state == SessionState.FAILED
+    assert current.state == CycleState.FAILED
     assert current.errors == ["IO 通信中断"]
-    assert machine.active_session_id is None
-    assert machine.frequency_adapter.active_session_id is None
+    assert machine.active_cycle_id is None
+    assert machine.frequency_adapter.active_cycle_id is None
     assert machine.waiting_cycle_reset
-    assert old.state == SessionState.RUNNING
+    assert old.state == CycleState.RUNNING
     assert old.errors == []
-    assert machine.cycles[old.session_id].session is old
+    assert machine.cycle_contexts[old.cycle_id].cycle is old
     machine.camera.inform_capture_workflow_stop.assert_awaited_once_with(None)
 
 
@@ -588,20 +588,20 @@ def reset_runtime(event_runtime: SystemRuntime) -> SystemRuntime:
     machine.queue = asyncio.Queue(128)
 
     # 登记现场旧轮，保留真实失败审计与上下文回收流程。
-    session = MeasurementSession(
-        session_id="old", machine_id="1", camera_serial="camera-1",
+    cycle = Cycle(
+        cycle_id="old", machine_id="1", camera_serial="camera-1",
         frequency_meter_serial="meter-1", capture_id="capture-1",
         start_time="2026-10-03T00:00:00+00:00", capture_start_time=0.0,
     )
-    machine.cycles[session.session_id] = CycleContext(session)
-    machine.active_session_id = session.session_id
-    machine.frequency_adapter.active_session_id = session.session_id
+    machine.cycle_contexts[cycle.cycle_id] = CycleContext(cycle)
+    machine.active_cycle_id = cycle.cycle_id
+    machine.frequency_adapter.active_cycle_id = cycle.cycle_id
 
-    def start_capture(session_id: str, capture_start_time: float):
+    def start_capture(cycle_id: str, capture_start_time: float):
         """接收新轮采集并返回已停流的测试任务。
 
         Args:
-            session_id: 新轮周期编号。
+            cycle_id: 新轮周期编号。
             capture_start_time: 新轮采集开始时间。
 
         Returns:
@@ -646,7 +646,7 @@ async def test_queued_physical_close_resets_interrupted_cycle(
     # 用明确的入队和停流通知控制两种事件交错。
     runtime = reset_runtime
     machine = runtime.machines["1"]
-    old = machine.active_session
+    old = machine.active_cycle
     stop_entered = asyncio.Event()
     release_stop = asyncio.Event()
     close_queued = asyncio.Event()
@@ -680,7 +680,7 @@ async def test_queued_physical_close_resets_interrupted_cycle(
         """
         await original_publish(event)
         if event.event_type == EventType.MACHINE_CLOSED:
-            assert event.session_id == old.session_id
+            assert event.cycle_id == old.cycle_id
             close_queued.set()
 
     runtime.publish_event = publish_and_notify
@@ -688,7 +688,7 @@ async def test_queued_physical_close_resets_interrupted_cycle(
         machine.camera.inform_capture_workflow_stop.side_effect = stop_after_release
     try:
         # 即时停流时先排入两事件；延迟停流时在中断处理期间排入 CLOSE。
-        await runtime.publish_event(RuntimeEvent(interruption, "1", old.session_id))
+        await runtime.publish_event(RuntimeEvent(interruption, "1", old.cycle_id))
         if delayed_stop:
             listener = asyncio.create_task(machine.listen_events())
             await asyncio.wait_for(stop_entered.wait(), 1)
@@ -705,17 +705,17 @@ async def test_queued_physical_close_resets_interrupted_cycle(
         await asyncio.wait_for(closing, 1)
 
         # 真实下降沿完成复位，旧轮审计及回收不会改变复位结果。
-        assert machine.active_session_id is None
+        assert machine.active_cycle_id is None
         assert not machine.waiting_cycle_reset
         await runtime.wait_until_idle(1)
-        assert not machine.cycles
+        assert not machine.cycle_contexts
         assert len(old.errors) == 1
         runtime.database.save_abnormal_event.assert_called_once()
 
         # 下一个真实上升沿立即创建新轮，不需要额外 CLOSE。
         await runtime.handle_io_states([True])
-        assert machine.active_session_id != old.session_id
-        assert machine.active_session_id is not None
+        assert machine.active_cycle_id != old.cycle_id
+        assert machine.active_cycle_id is not None
         machine.camera.start_capture.assert_called_once()
         assert runtime.io_previous_states == {0: True}
         assert runtime.failure is None
@@ -749,12 +749,12 @@ async def test_old_close_does_not_reset_new_physical_cycle(
     # 中断旧轮并等待其上下文回收，复位归属仍须保留。
     runtime = reset_runtime
     machine = runtime.machines["1"]
-    old = machine.active_session
-    old_close = RuntimeEvent(EventType.MACHINE_CLOSED, "1", old.session_id)
+    old = machine.active_cycle
+    old_close = RuntimeEvent(EventType.MACHINE_CLOSED, "1", old.cycle_id)
     try:
-        await machine.handle_event(RuntimeEvent(EventType.CYCLE_TIMEOUT, "1", old.session_id))
+        await machine.handle_event(RuntimeEvent(EventType.CYCLE_TIMEOUT, "1", old.cycle_id))
         await runtime.wait_until_idle(1)
-        assert not machine.cycles
+        assert not machine.cycle_contexts
         assert machine.waiting_cycle_reset
         if new_state not in {"io_baseline", "io_interruption"}:
             await machine.handle_event(old_close)
@@ -763,7 +763,7 @@ async def test_old_close_does_not_reset_new_physical_cycle(
         # 分别建立新轮现场占用、容量拒收、相机拒收和重连初始 OPEN。
         if new_state == "capacity":
             machine.config = replace(machine.config, max_inflight_cycles=1)
-            machine.cycles["background"] = CycleContext(replace(old, session_id="background"))
+            machine.cycle_contexts["background"] = CycleContext(replace(old, cycle_id="background"))
         elif new_state == "camera":
             machine.camera.available = False
         elif new_state == "io_baseline":
@@ -773,18 +773,18 @@ async def test_old_close_does_not_reset_new_physical_cycle(
             await machine.handle_event(RuntimeEvent(EventType.IO_INTERRUPTED, "1"))
         if new_state not in {"io_baseline", "io_interruption"}:
             await machine.handle_machine_start()
-        current = machine.active_session
+        current = machine.active_cycle
         assert machine.waiting_cycle_reset is (new_state != "active")
         stop_count = machine.camera.inform_capture_workflow_stop.await_count
 
         # 重复旧 CLOSE 保留新现场状态，不触发新轮停流。
         await machine.handle_event(old_close)
-        assert machine.active_session is current
+        assert machine.active_cycle is current
         assert machine.waiting_cycle_reset is (new_state != "active")
         assert machine.camera.inform_capture_workflow_stop.await_count == stop_count
         if new_state == "active":
             assert current.capture_stop_time is None
-            assert machine.frequency_adapter.active_session_id == current.session_id
+            assert machine.frequency_adapter.active_cycle_id == current.cycle_id
         else:
             await machine.handle_machine_start()
             machine.camera.start_capture.assert_not_called()

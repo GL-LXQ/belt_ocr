@@ -59,9 +59,9 @@ async def test_first_io_read_only_establishes_baseline(
     machine = runtime.machines["1"]
     machine.waiting_cycle_reset = True
 
-    # 首份 DI 到来前，等待复位状态阻止创建新的测量周期。
+    # 首份 DI 到来前，等待复位状态阻止创建新的周期。
     await machine.handle_machine_start()
-    assert machine.active_session is None
+    assert machine.active_cycle is None
     assert machine.waiting_cycle_reset
 
     async def deliver_signal(event_type: EventType, machine_id: str) -> None:
@@ -77,11 +77,11 @@ async def test_first_io_read_only_establishes_baseline(
         """
         await machine.handle_event(RuntimeEvent(event_type, machine_id))
 
-    # 首读更新复位状态，不发送 START 或 CLOSE，也不创建测量周期。
+    # 首读更新复位状态，不发送 START 或 CLOSE，也不创建周期。
     runtime.send_signal = AsyncMock(side_effect=deliver_signal)
     await runtime.handle_io_states([first_state])
     assert machine.waiting_cycle_reset is first_state
-    assert machine.active_session is None
+    assert machine.active_cycle is None
     assert runtime.io_previous_states == {0: first_state}
     runtime.send_signal.assert_not_awaited()
 
@@ -94,7 +94,7 @@ async def test_first_io_read_only_establishes_baseline(
         await runtime.handle_io_states([False])
         runtime.send_signal.assert_awaited_once_with(EventType.MACHINE_CLOSED, "1")
         assert not machine.waiting_cycle_reset
-        assert machine.active_session is None
+        assert machine.active_cycle is None
 
 
 @pytest.mark.asyncio
@@ -141,7 +141,7 @@ async def test_io_recovery_only_uses_first_read_as_baseline(
     machine = SimpleNamespace(
         machine_config=SimpleNamespace(machine_name="1号皮带机"),
         waiting_cycle_reset=False,
-        active_session=None,
+        active_cycle=None,
     )
     runtime.machines = {"1": machine}
     machine.apply_io_baseline = MethodType(MachineRuntime.apply_io_baseline, machine)
@@ -186,9 +186,9 @@ async def test_io_recovery_only_uses_first_read_as_baseline(
         """
         delivered_events.append(event_type)
         if event_type == EventType.MACHINE_STARTED:
-            machine.active_session = SimpleNamespace(capture_stop_time=None)
+            machine.active_cycle = SimpleNamespace(capture_stop_time=None)
         elif event_type == EventType.IO_INTERRUPTED:
-            machine.active_session = None
+            machine.active_cycle = None
             machine.waiting_cycle_reset = True
         elif event_type == EventType.MACHINE_CLOSED:
             machine.waiting_cycle_reset = False
@@ -257,32 +257,32 @@ async def test_io_baseline_preserves_only_open_active_reset_owner(tmp_path, firs
     from test_machine_direct_storage import create_storage_runtime
 
     # 使用真实机器处理基线，保留后台周期和独立的旧复位归属。
-    runtime, machine, session = create_storage_runtime(tmp_path)
+    runtime, machine, cycle = create_storage_runtime(tmp_path)
     if not active_cycle:
-        machine.active_session_id = None
-    original_cycles = dict(machine.cycles)
+        machine.active_cycle_id = None
+    original_cycles = dict(machine.cycle_contexts)
     runtime.send_signal = AsyncMock()
     try:
         # 首读与恢复首读均从没有旧 DI 基线的状态进入。
         for baseline_number in range(2):
             runtime.io_previous_states.clear()
             machine.waiting_cycle_reset = not first_state
-            machine.pending_reset_session_id = f"previous-session-{baseline_number}"
-            original_owner = machine.pending_reset_session_id
+            machine.pending_reset_cycle_id = f"previous-session-{baseline_number}"
+            original_owner = machine.pending_reset_cycle_id
 
             # 核对 OPEN 保留旧归属，CLOSED 或无现场周期清空归属。
             await runtime.handle_io_states([first_state])
             assert machine.waiting_cycle_reset is first_state
             expected_owner = original_owner if first_state and active_cycle else None
-            assert machine.pending_reset_session_id == expected_owner
-            assert machine.active_session is (session if active_cycle else None)
-            assert machine.cycles == original_cycles
+            assert machine.pending_reset_cycle_id == expected_owner
+            assert machine.active_cycle is (cycle if active_cycle else None)
+            assert machine.cycle_contexts == original_cycles
 
             # 基线只更新复位状态，不交付启停信号或操作采集。
             runtime.send_signal.assert_not_awaited()
             machine.camera.start_capture.assert_not_called()
             machine.camera.inform_capture_workflow_stop.assert_not_awaited()
-            assert session.capture_stop_time is None
+            assert cycle.capture_stop_time is None
             assert runtime.io_previous_states == {0: first_state}
     finally:
         await runtime.stop()
@@ -309,7 +309,7 @@ async def test_initial_io_failure_logs_once_until_valid_recovery(tmp_path, caplo
         modbus_poll_interval_ms=1,
     )
     runtime = SystemRuntime(config)
-    runtime.machines = {"1": SimpleNamespace(active_session=None)}
+    runtime.machines = {"1": SimpleNamespace(active_cycle=None)}
     runtime.accepting_signals = True
     runtime.handle_io_states = AsyncMock()
     readings = iter([None, None, [], None, [False], None, None, [True]])

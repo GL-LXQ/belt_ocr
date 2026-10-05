@@ -180,7 +180,7 @@ async function deleteMachine() {
     delete drafts[String(deletedId)]
     if (deleting.value?.id === deletedId) deleting.value = null
     // 显示删除结果并重新读取机器列表。
-    notice.value = '机器已移除，已保存的测量记录仍可查询。'
+    notice.value = '机器已移除，已保存的周期记录仍可查询。'
     await load()
   } catch (failure) {
     formError.value = errorText(failure)
@@ -484,7 +484,7 @@ onActivated(() => {
     <AppDialog
       :open="Boolean(deleting)"
       title="移除机器？"
-      :description="`将从设备列表移除 ${deleting?.machine_name || ''}。历史测量和审计记录仍会保留。`"
+      :description="`将从设备列表移除 ${deleting?.machine_name || ''}。历史周期和审计记录仍会保留。`"
       @update:open="
         ($event) => {
           if (!$event && !saving) deleting = null

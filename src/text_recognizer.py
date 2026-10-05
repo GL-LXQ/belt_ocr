@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from src.models import MeasurementFrame, OCRResult
+from src.models import CycleFrame, OCRResult
 from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
 from src.ocr.process import OcrProcess
 
@@ -111,12 +111,12 @@ class TextRecognizer:
         """
         await self.ocr_process.run_operation(self.initialize)
 
-    async def recognize_qualified_frames_async(self, session_id, measurement_frames, qualified_frames):
+    async def recognize_qualified_frames_async(self, cycle_id, cycle_frames, qualified_frames):
         """在 OCR 专属线程中识别并整理本轮文字和证据。
 
         Args:
-            session_id: 所属周期编号。
-            measurement_frames: 本轮全部帧。
+            cycle_id: 所属周期编号。
+            cycle_frames: 本轮全部帧。
             qualified_frames: 本轮合格帧。
 
         Returns:
@@ -130,22 +130,22 @@ class TextRecognizer:
         """
         return await self.ocr_process.run_operation(
             self.recognize_qualified_frames,
-            session_id,
-            measurement_frames,
+            cycle_id,
+            cycle_frames,
             qualified_frames,
         )
 
-    def has_pending_operation(self, machine_id, session_id):
+    def has_pending_operation(self, machine_id, cycle_id):
         """查询所属周期是否仍有未结束的实际 OCR 调用。
 
         Args:
             machine_id: 所属机器编号。
-            session_id: 所属周期编号。
+            cycle_id: 所属周期编号。
 
         Returns:
             True  # 本轮仍占用实际 OCR 调用和载荷
         """
-        return self.ocr_process.has_pending_operation(machine_id, session_id)
+        return self.ocr_process.has_pending_operation(machine_id, cycle_id)
 
     def detach_failed_operation(self, error):
         """在 OCR 清理失败后停止业务等待，实际线程继续保留到执行结束。
@@ -169,18 +169,18 @@ class TextRecognizer:
         """
         self.ocr_process.on_failure = callback
 
-    def request_ocr(self, machine_id, session_id, timeout_seconds):
+    def request_ocr(self, machine_id, cycle_id, timeout_seconds):
         """为已取得共享锁的周期登记整轮识别期限。
 
         Args:
             machine_id: 所属机器编号。
-            session_id: 所属周期编号。
+            cycle_id: 所属周期编号。
             timeout_seconds: 整轮硬执行期限。
 
         Returns:
             contextmanager  # 包围实际识别调用的请求上下文
         """
-        return self.ocr_process.request(machine_id, session_id, timeout_seconds)
+        return self.ocr_process.request(machine_id, cycle_id, timeout_seconds)
 
     def request_abort(self) -> None:
         """请求中止本次监测的 OCR 初始化或识别。
@@ -217,23 +217,23 @@ class TextRecognizer:
 
     def prepare_frames_for_ocr(
         self,
-        session_id: str,
+        cycle_id: str,
         capture_id: str,
         camera_serial: str,
         frames: tuple[CameraFrame, ...],
-    ) -> tuple[tuple[MeasurementFrame, ...], tuple[MeasurementFrame, ...]]:
-        """为本轮相机帧补充测量信息，并筛选需要进入 OCR 的帧。
+    ) -> tuple[tuple[CycleFrame, ...], tuple[CycleFrame, ...]]:
+        """为本轮相机帧补充周期信息，并筛选需要进入 OCR 的帧。
 
         Args:
-            session_id: 当前测量的 Session ID。
+            cycle_id: 当前周期的周期编号。
             capture_id: 本轮采集 ID。
             camera_serial: 相机序列号。
             frames: 本轮相机原始帧，按接收顺序排列。
 
         Returns:
             返回示例：
-                measurement_frame = MeasurementFrame(
-                    session_id="session",  # Session ID
+                cycle_frame = CycleFrame(
+                    cycle_id="session",  # 周期编号
                     capture_id="capture",  # 采集编号
                     camera_serial="CAM01",  # 相机序列号
                     frame_id="capture-1",  # 帧 ID
@@ -253,25 +253,25 @@ class TextRecognizer:
                     ),
                 )
                 (
-                    (measurement_frame,),  # 本轮整理后的全部测量帧
-                    (measurement_frame,),  # 按原顺序筛选出的 OCR 帧
+                    (cycle_frame,),  # 本轮整理后的全部周期帧
+                    (cycle_frame,),  # 按原顺序筛选出的 OCR 帧
                 )
         """
         # 本轮没有采集到图片时直接报错。
         if not frames:
-            raise ValueError(f"session_id={session_id} 本轮没有采集到任何帧。")
+            raise ValueError(f"cycle_id={cycle_id} 本轮没有采集到任何帧。")
 
-        # 逐帧补充 Session、采集 ID 和时间信息。
-        measurement_frames = []
+        # 逐帧补充周期、采集 ID 和时间信息。
+        cycle_frames = []
         for frame in frames:
             # 根据单调接收时间换算这一帧的 UTC 接收时间。
             captured_at = datetime.now(timezone.utc) - timedelta(
                 seconds=time.monotonic() - frame.received_monotonic
             )
 
-            # 生成带有 Session 和采集信息的 MeasurementFrame。
-            measurement_frames.append(MeasurementFrame(
-                session_id=session_id,
+            # 生成带有周期和采集信息的 CycleFrame。
+            cycle_frames.append(CycleFrame(
+                cycle_id=cycle_id,
                 capture_id=capture_id,
                 camera_serial=camera_serial,
                 frame_id=f"{capture_id}-{frame.frame_number}",
@@ -280,23 +280,23 @@ class TextRecognizer:
                 camera_frame=frame,
             ))
 
-        # 筛选需要进入 OCR 的测量帧。
-        measurement_frames = tuple(measurement_frames)
-        qualified_frames = self.select_qualified_frames(measurement_frames)
-        return measurement_frames, qualified_frames
+        # 筛选需要进入 OCR 的周期帧。
+        cycle_frames = tuple(cycle_frames)
+        qualified_frames = self.select_qualified_frames(cycle_frames)
+        return cycle_frames, qualified_frames
 
     def create_no_qualified_frames_result(
-        self, measurement_frames: tuple[MeasurementFrame, ...]
+        self, cycle_frames: tuple[CycleFrame, ...]
     ) -> OCRResult:
         """没有合格帧时，生成需要人工复核的 OCR 结果。
 
         Args:
-            measurement_frames: 本轮整理后的全部测量帧。
+            cycle_frames: 本轮整理后的全部周期帧。
 
         Returns:
             返回示例：
-                measurement_frame = MeasurementFrame(
-                    session_id="session",  # Session ID
+                cycle_frame = CycleFrame(
+                    cycle_id="session",  # 周期编号
                     capture_id="capture",  # 采集编号
                     camera_serial="CAM01",  # 相机序列号
                     frame_id="capture-1",  # 帧 ID
@@ -319,36 +319,36 @@ class TextRecognizer:
                     recognized_lines=(),  # 正式识别文字
                     selected_frames=(),  # 选中的证据帧
                     line_frame_ids=(),  # 文字对应的证据帧 ID
-                    review_frames=(measurement_frame,),  # 待人工复核的测量帧
+                    review_frames=(cycle_frame,),  # 待人工复核的周期帧
                     review_reason="初筛后没有合格图片",  # 复核原因
                 )
         """
-        # 将本轮全部测量帧留给人工复核。
+        # 将本轮全部周期帧留给人工复核。
         return OCRResult(
             recognized_lines=(),
             selected_frames=(),
             line_frame_ids=(),
-            review_frames=measurement_frames,
+            review_frames=cycle_frames,
             review_reason="初筛后没有合格图片",
         )
 
     def recognize_qualified_frames(
         self,
-        session_id: str,
-        measurement_frames: tuple[MeasurementFrame, ...],
-        qualified_frames: tuple[MeasurementFrame, ...],
+        cycle_id: str,
+        cycle_frames: tuple[CycleFrame, ...],
+        qualified_frames: tuple[CycleFrame, ...],
     ) -> OCRResult:
         """识别合格帧，并生成最终文字和证据图片。
 
         Args:
-            session_id: 当前测量的 Session ID。
-            measurement_frames: 本轮整理后的全部测量帧。
+            cycle_id: 当前周期的周期编号。
+            cycle_frames: 本轮整理后的全部周期帧。
             qualified_frames: 本轮筛选后需要进入 OCR 的帧。
 
         Returns:
             返回示例：
-                selected_frame = MeasurementFrame(
-                    session_id="session",  # Session ID
+                selected_frame = CycleFrame(
+                    cycle_id="session",  # 周期编号
                     capture_id="capture",  # 采集编号
                     camera_serial="CAM01",  # 相机序列号
                     frame_id="capture-1",  # 帧 ID
@@ -422,9 +422,9 @@ class TextRecognizer:
             review_reason,
         ) = self.generate_final_text_and_images(frame_results, qualified_frames)
 
-        # 没有选出最终文字时，将本轮全部测量帧留给人工复核。
+        # 没有选出最终文字时，将本轮全部周期帧留给人工复核。
         if not recognized_lines:
-            logger.debug("本轮没有最终文字，人工复核 session_id=%s", session_id)
+            logger.debug("本轮没有最终文字，人工复核 cycle_id=%s", cycle_id)
             review_reason = (
                 f"{review_reason}；没有最终文字"
                 if review_reason else "没有最终文字"
@@ -433,7 +433,7 @@ class TextRecognizer:
                 recognized_lines=(),
                 selected_frames=(),
                 line_frame_ids=(),
-                review_frames=measurement_frames,
+                review_frames=cycle_frames,
                 review_reason=review_reason,
             )
 
@@ -442,23 +442,23 @@ class TextRecognizer:
             recognized_lines=recognized_lines,
             selected_frames=selected_frames,
             line_frame_ids=line_frame_ids,
-            review_frames=measurement_frames if review_reason else (),
+            review_frames=cycle_frames if review_reason else (),
             review_reason=review_reason,
         )
 
     def select_qualified_frames(
-        self, frames: tuple[MeasurementFrame, ...]
-    ) -> tuple[MeasurementFrame, ...]:
-        """筛选需要进入 OCR 的测量帧；当前还未实现过滤，暂时返回全部帧。
+        self, frames: tuple[CycleFrame, ...]
+    ) -> tuple[CycleFrame, ...]:
+        """筛选需要进入 OCR 的周期帧；当前还未实现过滤，暂时返回全部帧。
 
         Args:
-            frames: 按采集顺序排列的 MeasurementFrame。
+            frames: 按采集顺序排列的 CycleFrame。
 
         Returns:
             返回示例：
                 (
-                    MeasurementFrame(
-                        session_id="session",  # Session ID
+                    CycleFrame(
+                        cycle_id="session",  # 周期编号
                         capture_id="capture",  # 采集编号
                         camera_serial="CAM01",  # 相机序列号
                         frame_id="capture-1",  # 帧 ID
@@ -536,10 +536,10 @@ class TextRecognizer:
     def generate_final_text_and_images(
         self,
         frame_results: list[dict],
-        frames: tuple[MeasurementFrame, ...],
+        frames: tuple[CycleFrame, ...],
     ) -> tuple[
         tuple[str, ...],
-        tuple[MeasurementFrame, ...],
+        tuple[CycleFrame, ...],
         tuple[tuple[str, ...], ...],
         str | None,
     ]:
@@ -554,15 +554,15 @@ class TextRecognizer:
 
         Args:
             frame_results: 每张图片的 frame_id 和 OCR blocks。
-            frames: 本轮经过筛选的 MeasurementFrame，保持原有采集顺序。
+            frames: 本轮经过筛选的 CycleFrame，保持原有采集顺序。
 
         Returns:
             返回示例：
                 (
                     ("003",),  # 正式识别文字，按 20、8、3、2 类别排列
                     (  # 最终证据帧，同一帧只保留一次
-                        MeasurementFrame(
-                            session_id="session",  # Session ID
+                        CycleFrame(
+                            cycle_id="session",  # 周期编号
                             capture_id="capture",  # 采集编号
                             camera_serial="CAM01",  # 相机序列号
                             frame_id="capture-1",  # 帧 ID
@@ -589,7 +589,7 @@ class TextRecognizer:
         # 低于该置信度的文字不进入最终结果。
         minimum_confidence = 0.8
 
-        # 按 frame_id 建立 MeasurementFrame 索引。
+        # 按 frame_id 建立 CycleFrame 索引。
         frames_by_id = {frame.frame_id: frame for frame in frames}
 
         # 收集 OCR 文字，并按去空白后的字符数分为 20、8、3、2 四类。

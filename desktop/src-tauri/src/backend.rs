@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 // 保存开发版前后端共用的诊断日志相对路径。
-pub const DIAGNOSTIC_LOG_RELATIVE_PATH: &str = "runtime/measurement-timing.log";
+pub const DIAGNOSTIC_LOG_RELATIVE_PATH: &str = "runtime/cycle-timing.log";
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -469,7 +469,7 @@ impl Supervisor {
 }
 
 fn validate_handshake(handshake: &Handshake, child_pid: u32) -> Result<String, String> {
-    if handshake.protocol != 1
+    if handshake.protocol != 2
         || handshake.host != "127.0.0.1"
         || handshake.port == 0
         || handshake.pid != child_pid
@@ -486,7 +486,7 @@ mod tests {
     #[test]
     fn accepts_only_bound_loopback_child() {
         let handshake = Handshake {
-            protocol: 1,
+            protocol: 2,
             host: "127.0.0.1".into(),
             port: 43123,
             pid: 42,
@@ -501,9 +501,9 @@ mod tests {
     #[test]
     fn rejects_external_host_and_unbound_port() {
         for (host, port, protocol) in [
-            ("0.0.0.0", 43123, 1),
-            ("127.0.0.1", 0, 1),
-            ("127.0.0.1", 43123, 2),
+            ("0.0.0.0", 43123, 2),
+            ("127.0.0.1", 0, 2),
+            ("127.0.0.1", 43123, 1),
         ] {
             assert!(validate_handshake(
                 &Handshake {
@@ -642,7 +642,7 @@ class Handler(BaseHTTPRequestHandler):
         stop.set()
 server = HTTPServer(('127.0.0.1', 0), Handler)
 threading.Thread(target=server.serve_forever, daemon=True).start()
-print(json.dumps(dict(protocol=1, host='127.0.0.1', port=server.server_port, pid=os.getpid())), flush=True)
+print(json.dumps(dict(protocol=2, host='127.0.0.1', port=server.server_port, pid=os.getpid())), flush=True)
 stop.wait()
 time.sleep(0.8)
 Path('cleanup-completed').write_text('saved and audited')

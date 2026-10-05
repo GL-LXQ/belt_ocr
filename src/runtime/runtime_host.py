@@ -19,7 +19,7 @@ from src.result import Result
 
 
 logger = logging.getLogger(__name__)
-timing_logger = logging.getLogger("measurement.timing")
+timing_logger = logging.getLogger("cycle.timing")
 
 
 def summarize_failure(error: Exception) -> str:
@@ -92,7 +92,7 @@ class RuntimeHost:
         self.started_at: str | None = None
         self.sequence = 0
         self.machine_states: list[dict] = []
-        self.sessions: list[dict] = []
+        self.cycles: list[dict] = []
 
         # 保存状态订阅队列和客户端数量限制。
         self.clients: set[asyncio.Queue] = set()
@@ -132,7 +132,7 @@ class RuntimeHost:
                 "started_at": None,  # 本次启动时间
                 "sequence": 0,  # 单调快照编号
                 "machines": [],  # 全部机器的运行状态
-                "sessions": [],  # 全部活动周期和有界最近周期
+                "cycles": [],  # 全部活动周期和有界最近周期
             }
         """
         return deepcopy({
@@ -144,7 +144,7 @@ class RuntimeHost:
             "started_at": self.started_at,
             "sequence": self.sequence,
             "machines": self.machine_states,
-            "sessions": self.sessions,
+            "cycles": self.cycles,
         })
 
     def publish_snapshot(self) -> None:
@@ -231,7 +231,7 @@ class RuntimeHost:
                     "status": "offline",  # 整体状态
                     "warning": "",  # 运行警告
                     "warning_version": 0,  # 本次运行拒收通知版本
-                    "active_session_id": None,  # 现场活动周期
+                    "active_cycle_id": None,  # 现场活动周期
                     "waiting_cycle_reset": False,  # 是否等待信号复位
                     "inflight_count": 0,  # 未回收周期数
                 },
@@ -246,7 +246,7 @@ class RuntimeHost:
             status="offline",
             warning="",
             warning_version=0,
-            active_session_id=None,
+            active_cycle_id=None,
             waiting_cycle_reset=False,
             inflight_count=0,
         ) for row in rows]
@@ -279,7 +279,7 @@ class RuntimeHost:
             self.failure = ""
             self.failure_summary = ""
             self.started_at = datetime.now(timezone.utc).isoformat()
-            self.sessions = []
+            self.cycles = []
 
             # 清除上次运行的启动拒绝提示。
             for machine in self.machine_states:
@@ -454,7 +454,7 @@ class RuntimeHost:
         ownership = HardwareOwnershipLock()
         ownership.acquire()
         runtime = None
-        session_states: OrderedDict[str, dict] = OrderedDict()
+        runtime_cycles: OrderedDict[str, dict] = OrderedDict()
         try:
             # 读取机器配置并发布初始展示状态。
             rows = self.machine_reader()["machines"]
@@ -475,8 +475,8 @@ class RuntimeHost:
                 if self.stop_requested.is_set():
                     runtime.request_stop(self.application_exit_requested.is_set())
 
-            # 启动监测并接入机器、测量和故障通知。
-            runtime_callbacks = self.create_runtime_callbacks(machine_states, session_states, runtime)
+            # 启动监测并接入机器、周期和故障通知。
+            runtime_callbacks = self.create_runtime_callbacks(machine_states, runtime_cycles, runtime)
             await runtime.start(
                 **runtime_callbacks,
                 notify_system_failure=lambda: self.post_runtime_failure(runtime),
@@ -485,7 +485,7 @@ class RuntimeHost:
 
             # 周期状态由运行线程读取，避免跨线程读取活动周期容器。
             while not self.stop_requested.is_set() and runtime.failure is None:
-                self.collect_runtime_snapshot(runtime, machine_states, session_states)
+                self.collect_runtime_snapshot(runtime, machine_states, runtime_cycles)
                 await asyncio.sleep(0.1)
         except Exception as error:
             # 向 API 线程报告启动或运行异常。
@@ -514,8 +514,8 @@ class RuntimeHost:
                         raise runtime.failure
                     raise
                 finally:
-                    # 退出运行线程前保存实际占用数量和测量最终状态。
-                    self.collect_runtime_snapshot(runtime, machine_states, session_states)
+                    # 退出运行线程前保存实际占用数量和周期最终状态。
+                    self.collect_runtime_snapshot(runtime, machine_states, runtime_cycles)
                     with self.runtime_lock:
                         if not self.cleanup_failed:
                             self.runtime = None
@@ -578,25 +578,25 @@ class RuntimeHost:
     def create_runtime_callbacks(
         self,
         machines: dict,
-        sessions: OrderedDict,
+        cycles: OrderedDict,
         runtime,
     ) -> dict[str, Callable[..., None]]:
-        """创建机器和测量状态的更新回调。
+        """创建机器和周期状态的更新回调。
 
         Args:
             machines: 运行线程拥有的机器状态字典。
-            sessions: 运行线程拥有的周期状态字典。
+            cycles: 运行线程拥有的周期状态字典。
             runtime: 当前系统运行时。
 
         Returns:
             {  # 按 SystemRuntime.start 启动参数名组织的回调字典
                 "notify_camera_state": update_camera_state,  # 更新相机状态
-                "notify_measurement_progress": update_measurement_progress,  # 更新周期进度
+                "notify_cycle_progress": update_cycle_progress,  # 更新周期进度
                 "notify_ocr_result": update_ocr_result,  # 更新识别文字
-                "notify_cycle_closed": mark_cycle_closed,  # 标记周期关闭
+                "notify_onsite_phase_closed": mark_onsite_phase_closed,  # 标记进入现场关闭处理
                 "notify_machine_status": update_machine_status,  # 更新机器状态
                 "notify_machine_warning": update_machine_warning,  # 更新机器告警
-                "notify_session_finished": update_finished_session,  # 保存测量最终状态
+                "notify_cycle_finished": update_finished_cycle,  # 保存周期最终状态
             }
         """
         def update_camera_state(machine_id, state, reason):
@@ -611,50 +611,50 @@ class RuntimeHost:
                 None  # 机器连接状态已更新
             """
             machines[machine_id].update(camera_state=state, camera_error=reason)
-            self.collect_runtime_snapshot(runtime, machines, sessions)
+            self.collect_runtime_snapshot(runtime, machines, cycles)
 
-        def update_measurement_progress(machine_id, session_id, stage, status):
+        def update_cycle_progress(machine_id, cycle_id, stage, status):
             """按周期保存阶段变化。
 
             Args:
                 machine_id: 机器编号。
-                session_id: 周期编号。
+                cycle_id: 周期编号。
                 stage: 阶段枚举。
                 status: 阶段状态枚举。
 
             Returns:
                 None  # 指定周期的阶段已更新
             """
-            session = self.ensure_session(sessions, machine_id, session_id)
-            session["stages"][getattr(stage, "value", stage)] = getattr(status, "value", status)
-            self.collect_runtime_snapshot(runtime, machines, sessions)
+            runtime_cycle = self.ensure_runtime_cycle(cycles, machine_id, cycle_id)
+            runtime_cycle["stages"][getattr(stage, "value", stage)] = getattr(status, "value", status)
+            self.collect_runtime_snapshot(runtime, machines, cycles)
 
-        def update_ocr_result(machine_id, session_id, lines):
+        def update_ocr_result(machine_id, cycle_id, lines):
             """按周期保存识别文字。
 
             Args:
                 machine_id: 机器编号。
-                session_id: 周期编号。
+                cycle_id: 周期编号。
                 lines: 正式识别文字。
 
             Returns:
                 None  # 指定周期文字已更新
             """
-            self.ensure_session(sessions, machine_id, session_id)["recognized_lines"] = list(lines)
-            self.collect_runtime_snapshot(runtime, machines, sessions)
+            self.ensure_runtime_cycle(cycles, machine_id, cycle_id)["recognized_lines"] = list(lines)
+            self.collect_runtime_snapshot(runtime, machines, cycles)
 
-        def mark_cycle_closed(machine_id, session_id):
-            """仅关闭对应现场周期，不清除其他周期状态。
+        def mark_onsite_phase_closed(machine_id, cycle_id):
+            """标记对应周期已进入现场关闭处理。
 
             Args:
                 machine_id: 机器编号。
-                session_id: 已关闭周期编号。
+                cycle_id: 进入现场关闭处理的周期编号。
 
             Returns:
-                None  # 指定周期已标记关闭
+                None  # 指定周期已标记进入现场关闭处理
             """
-            self.ensure_session(sessions, machine_id, session_id)["cycle_closed"] = True
-            self.collect_runtime_snapshot(runtime, machines, sessions)
+            self.ensure_runtime_cycle(cycles, machine_id, cycle_id)["onsite_phase_closed"] = True
+            self.collect_runtime_snapshot(runtime, machines, cycles)
 
         def update_machine_status(machine_id, state):
             """保存机器整体状态。
@@ -667,7 +667,7 @@ class RuntimeHost:
                 None  # 机器整体状态已更新
             """
             machines[machine_id]["status"] = state
-            self.collect_runtime_snapshot(runtime, machines, sessions)
+            self.collect_runtime_snapshot(runtime, machines, cycles)
 
         def update_machine_warning(machine_id, message):
             """保存机器积压提示。
@@ -681,46 +681,46 @@ class RuntimeHost:
             """
             machines[machine_id]["warning"] = message
             machines[machine_id]["warning_version"] += 1
-            self.collect_runtime_snapshot(runtime, machines, sessions)
+            self.collect_runtime_snapshot(runtime, machines, cycles)
 
-        def update_finished_session(session):
-            """在测量资源释放后保存并发布最终状态。
+        def update_finished_cycle(cycle):
+            """在周期资源释放后保存并发布最终状态。
 
             Args:
-                session: 已结束且已经释放上下文的业务周期。
+                cycle: 已结束且已经释放上下文的业务周期。
 
             Returns:
                 None  # 最终错误、结束时间和频率已完整保留
             """
-            display = self.ensure_session(sessions, session.machine_id, session.session_id)
-            self.update_session_state(display, session)
-            self.collect_runtime_snapshot(runtime, machines, sessions)
+            display = self.ensure_runtime_cycle(cycles, cycle.machine_id, cycle.cycle_id)
+            self.update_runtime_cycle(display, cycle)
+            self.collect_runtime_snapshot(runtime, machines, cycles)
 
         return {
             "notify_camera_state": update_camera_state,
-            "notify_measurement_progress": update_measurement_progress,
+            "notify_cycle_progress": update_cycle_progress,
             "notify_ocr_result": update_ocr_result,
-            "notify_cycle_closed": mark_cycle_closed,
+            "notify_onsite_phase_closed": mark_onsite_phase_closed,
             "notify_machine_status": update_machine_status,
             "notify_machine_warning": update_machine_warning,
-            "notify_session_finished": update_finished_session,
+            "notify_cycle_finished": update_finished_cycle,
         }
 
     @staticmethod
-    def ensure_session(sessions: OrderedDict, machine_id: str, session_id: str) -> dict:
+    def ensure_runtime_cycle(cycles: OrderedDict, machine_id: str, cycle_id: str) -> dict:
         """为首次出现的周期建立完整展示字段。
 
         Args:
-            sessions: 当前运行的周期字典。
+            cycles: 当前运行的周期字典。
             machine_id: 周期所属机器编号。
-            session_id: 周期编号。
+            cycle_id: 周期编号。
 
         Returns:
             {
                 "machine_id": "1",  # 所属机器
-                "session_id": "cycle-1",  # 周期编号
+                "cycle_id": "cycle-1",  # 周期编号
                 "state": "RUNNING",  # 周期状态
-                "cycle_closed": False,  # 现场周期是否关闭
+                "onsite_phase_closed": False,  # 是否已进入现场关闭处理
                 "stages": {},  # 各阶段状态
                 "recognized_lines": [],  # 识别文字
                 "final_frequency_hz": None,  # 最终频率
@@ -729,12 +729,12 @@ class RuntimeHost:
                 "errors": [],  # 周期错误
             }
         """
-        if session_id not in sessions:
-            sessions[session_id] = {
+        if cycle_id not in cycles:
+            cycles[cycle_id] = {
                 "machine_id": machine_id,
-                "session_id": session_id,
+                "cycle_id": cycle_id,
                 "state": "RUNNING",
-                "cycle_closed": False,
+                "onsite_phase_closed": False,
                 "stages": {},
                 "recognized_lines": [],
                 "final_frequency_hz": None,
@@ -742,107 +742,107 @@ class RuntimeHost:
                 "finish_time": None,
                 "errors": [],
             }
-        return sessions[session_id]
+        return cycles[cycle_id]
 
     @staticmethod
-    def update_session_state(display: dict, session) -> None:
-        """将测量状态、时间、错误和最终频率复制到展示数据。
+    def update_runtime_cycle(display: dict, cycle) -> None:
+        """将周期状态、时间、错误和最终频率复制到展示数据。
 
         Args:
             display: 按周期编号维护的展示状态。
-            session: 运行时业务周期对象。
+            cycle: 运行时业务周期对象。
 
         Returns:
             None  # 状态、起止时间、错误和频率已更新
         """
         display.update(
-            state=session.state.value,
-            start_time=session.start_time,
-            finish_time=session.finish_time,
-            errors=list(session.errors),
-            final_frequency_hz=(session.final_frequency.value_hz if session.final_frequency else None),
+            state=cycle.state.value,
+            start_time=cycle.start_time,
+            finish_time=cycle.finish_time,
+            errors=list(cycle.errors),
+            final_frequency_hz=(cycle.final_frequency.value_hz if cycle.final_frequency else None),
         )
 
-    def collect_runtime_snapshot(self, runtime, machines: dict, sessions: OrderedDict) -> None:
-        """收集全部活动测量和最近一百条已结束测量的状态。
+    def collect_runtime_snapshot(self, runtime, machines: dict, cycles: OrderedDict) -> None:
+        """收集全部活动周期和最近一百条已结束周期的状态。
 
         Args:
             runtime: 当前 SystemRuntime。
             machines: 运行线程的机器展示状态。
-            sessions: 运行线程的周期展示状态。
+            cycles: 运行线程的周期展示状态。
 
         Returns:
             None  # 完整状态已投递给 API 事件循环
         """
-        # 读取各机器现场状态和仍在处理的测量。
+        # 读取各机器现场状态和仍在处理的周期。
         active_ids = set()
         for machine_id, machine in runtime.machines.items():
             machines[machine_id].update(
                 failure_reason=machine.machine_failure_reason or "",
-                active_session_id=machine.active_session_id,
+                active_cycle_id=machine.active_cycle_id,
                 waiting_cycle_reset=machine.waiting_cycle_reset,
-                inflight_count=len(machine.cycles),
+                inflight_count=len(machine.cycle_contexts),
             )
-            for session_id, cycle in machine.cycles.items():
-                active_ids.add(session_id)
-                session = cycle.session
-                display = self.ensure_session(sessions, machine_id, session_id)
-                self.update_session_state(display, session)
+            for cycle_id, cycle_context in machine.cycle_contexts.items():
+                active_ids.add(cycle_id)
+                cycle = cycle_context.cycle
+                display = self.ensure_runtime_cycle(cycles, machine_id, cycle_id)
+                self.update_runtime_cycle(display, cycle)
 
-        # 根据保存结果补齐已释放测量的最终状态。
-        for session_id, session in sessions.items():
-            if session_id not in active_ids:
-                storage = session["stages"].get("evidence_storage")
+        # 根据保存结果补齐已释放周期的最终状态。
+        for cycle_id, runtime_cycle in cycles.items():
+            if cycle_id not in active_ids:
+                storage = runtime_cycle["stages"].get("evidence_storage")
                 if storage == "success":
-                    session["state"] = "COMMITTED"
-                elif session["state"] in {"RUNNING", "SAVING_RESULT"}:
-                    session["state"] = "FAILED"
-        # 已结束的测量只保留最近一百条。
-        retired = [session_id for session_id in sessions if session_id not in active_ids]
-        for session_id in retired[:-100]:
-            del sessions[session_id]
+                    runtime_cycle["state"] = "COMMITTED"
+                elif runtime_cycle["state"] in {"RUNNING", "SAVING_RESULT"}:
+                    runtime_cycle["state"] = "FAILED"
+        # 已结束的周期只保留最近一百条。
+        retired = [cycle_id for cycle_id in cycles if cycle_id not in active_ids]
+        for cycle_id in retired[:-100]:
+            del cycles[cycle_id]
 
         # 复制状态后发送到 API 线程，避免两条线程共用可变数据。
         self.loop.call_soon_threadsafe(
             self.receive_runtime_snapshot,
             deepcopy(list(machines.values())),
-            deepcopy(list(sessions.values())),
+            deepcopy(list(cycles.values())),
         )
 
-    def receive_runtime_snapshot(self, machines: list[dict], sessions: list[dict]) -> None:
+    def receive_runtime_snapshot(self, machines: list[dict], cycles: list[dict]) -> None:
         """在 API 事件循环中发布变化后的完整机器与周期快照。
 
         Args:
             machines: 所有机器的展示状态。
-            sessions: 当前完整周期展示状态。
+            cycles: 当前完整周期展示状态。
 
         Returns:
             None  # 未变化时不增加消息数量
         """
-        if self.machine_states == machines and self.sessions == sessions:
+        if self.machine_states == machines and self.cycles == cycles:
             return
 
         # 保存更新前每台机器的活动周期编号。
-        previous_session_ids = {
-            machine["id"]: machine["active_session_id"]
+        previous_cycle_ids = {
+            machine["id"]: machine["active_cycle_id"]
             for machine in self.machine_states
         }
 
         # 更新机器与周期状态并发布完整快照。
         self.machine_states = machines
-        self.sessions = sessions
+        self.cycles = cycles
         self.publish_snapshot()
 
         # 只在新周期首次进入快照时记录发布位置。
         for machine in machines:
-            session_id = machine["active_session_id"]
-            if session_id and previous_session_ids.get(machine["id"]) != session_id:
+            cycle_id = machine["active_cycle_id"]
+            if cycle_id and previous_cycle_ids.get(machine["id"]) != cycle_id:
                 timing_logger.debug(
-                    "%s 已发布测量启动状态 trace=MEASUREMENT_STATE_PUBLISHED machine_id=%s session_id=%s sequence=%s "
+                    "%s 已发布周期启动状态 trace=CYCLE_STATE_PUBLISHED machine_id=%s cycle_id=%s sequence=%s "
                     "client_count=%s published_at=%s",
                     machine['machine_name'],
                     machine['id'],
-                    session_id,
+                    cycle_id,
                     self.sequence,
                     len(self.clients),
                     datetime.now(timezone.utc).isoformat(),

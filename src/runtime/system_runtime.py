@@ -1,4 +1,4 @@
-"""组织多机测量的初始化、信号入口、结果等待和资源释放。"""
+"""组织多机周期的初始化、信号入口、结果等待和资源释放。"""
 
 import asyncio
 import logging
@@ -18,7 +18,7 @@ from src.repo.machine_repo import MachineRepo
 from src.frequency_adapter import FrequencyAdapter
 from src.runtime.machine_runtime import MachineRuntime
 from src.enums import EventType, ProgressStage, ProgressStatus
-from src.models import MeasurementSession, RuntimeEvent
+from src.models import Cycle, RuntimeEvent
 from src.async_utils import run_blocking_operation
 from src.text_recognizer import TextRecognizer
 from src.ocr.process import OcrAbortedError, OcrProcessError
@@ -27,7 +27,7 @@ from src.modbus_client import ModbusClient
 
 
 logger = logging.getLogger(__name__)
-timing_logger = logging.getLogger("measurement.timing")
+timing_logger = logging.getLogger("cycle.timing")
 
 
 class SystemRuntime:
@@ -90,7 +90,7 @@ class SystemRuntime:
         # 保存首次 OCR 故障及其处理任务。
         self.ocr_failure = None
         self.ocr_failure_settled = False
-        self.ocr_failure_session: MeasurementSession | None = None
+        self.ocr_failure_cycle: Cycle | None = None
         self.ocr_failure_task = None
         self.cleanup_diagnostics: list[str] = []
 
@@ -115,7 +115,7 @@ class SystemRuntime:
         if application_exit or not self.has_started:
             self.text_recognizer.request_abort()
 
-        # 唤醒运行线程中等待测量结束的任务。
+        # 唤醒运行线程中等待周期结束的任务。
         loop = self.runtime_loop
         if loop is not None and not loop.is_closed():
             try:
@@ -142,14 +142,14 @@ class SystemRuntime:
                 logger.error("运行循环已结束，收到OCR故障，原因：%s", summarize_log_reason(error))
 
     async def settle_ocr_failure(self) -> None:
-        """为发生 OCR 故障的测量保存失败记录，没有对应测量时单独保存异常。
+        """为发生 OCR 故障的周期保存失败记录，没有对应周期时单独保存异常。
 
         Args:
             无外部参数。
 
         Returns:
             返回示例：
-                None  # 对应测量已按失败处理，或已单独保存异常事件
+                None  # 对应周期已按失败处理，或已单独保存异常事件
         """
         # 只处理尚未保存的 OCR 故障。
         error = self.ocr_failure
@@ -157,44 +157,44 @@ class SystemRuntime:
             return
         self.ocr_failure_settled = True
 
-        # 读取发生故障的机器和原测量周期。
+        # 读取发生故障的机器和原周期。
         machine = self.machines.get(error.machine_id)
-        session = self.ocr_failure_session
+        cycle = self.ocr_failure_cycle
 
-        # 使用原测量周期保存 OCR 异常。
-        if session is not None:
-            await machine.handle_session_failure(session, str(error))
+        # 使用原周期保存 OCR 异常。
+        if cycle is not None:
+            await machine.handle_cycle_failure(cycle, str(error))
             return
 
-        # 没有原测量周期时单独保存异常事件。
+        # 没有原周期时单独保存异常事件。
         await run_blocking_operation(
             self.database.save_abnormal_event,
             str(error),
             machine_id=error.machine_id or "",
-            session_id=error.session_id,
+            cycle_id=error.cycle_id,
             payload={"phase": error.phase},
             traceback_text=error.traceback_text,
         )
 
     def initialize_machines(
         self,
-        notify_measurement_progress: Callable[[str, str, ProgressStage, ProgressStatus], None] | None = None,
+        notify_cycle_progress: Callable[[str, str, ProgressStage, ProgressStatus], None] | None = None,
         notify_camera_state: Callable[[str, str, str], None] | None = None,
         notify_ocr_result: Callable[[str, str, tuple[str, ...]], None] | None = None,
-        notify_cycle_closed: Callable[[str, str], None] | None = None,
+        notify_onsite_phase_closed: Callable[[str, str], None] | None = None,
         notify_machine_status: Callable[[str, str], None] | None = None,
         notify_machine_warning: Callable[[str, str], None] | None = None,
-        notify_session_finished: Callable[[MeasurementSession], None] | None = None,
+        notify_cycle_finished: Callable[[Cycle], None] | None = None,
     ) -> None:
-        """为启用的机器创建测量运行对象。
+        """为启用的机器创建周期运行对象。
 
         Args:
-            notify_measurement_progress: 可选进度通知函数，接收机器编号、周期编号、处理阶段和阶段状态。
+            notify_cycle_progress: 可选进度通知函数，接收机器编号、周期编号、处理阶段和阶段状态。
             notify_ocr_result: 可选文字通知函数，接收机器编号、周期编号、正式识别文字。
             notify_camera_state: 可选相机状态通知函数，接收机器编号、状态和原因。
-            notify_cycle_closed: 可选周期关闭通知函数，接收机器编号和周期编号。
+            notify_onsite_phase_closed: 可选进入现场关闭处理的通知函数，接收机器编号和周期编号。
             notify_machine_warning: 可选机器积压提示，接收机器编号和说明。
-            notify_session_finished: 可选测量结束通知，接收资源已释放的完整测量记录。
+            notify_cycle_finished: 可选周期结束通知，接收资源已释放的 Cycle 业务对象。
             notify_machine_status: 可选机器整体状态通知函数，接收机器编号和
                 online、offline 或 fault。
 
@@ -209,7 +209,7 @@ class SystemRuntime:
         if not enabled_machines:
             raise ValueError("没有启用的机器，请先在机器管理页添加并启用机器。")
 
-        # 为每台启用机器创建测量所需的对象。
+        # 为每台启用机器创建周期所需的对象。
         for machine_row in enabled_machines:
             # 组装机器身份与公共相机运行参数。
             machine_config = MachineConfig(
@@ -249,26 +249,26 @@ class SystemRuntime:
                 text_recognizer=self.text_recognizer,
                 database=self.database,
                 publish_event=self.publish_event,
-                notify_measurement_progress=notify_measurement_progress,
+                notify_cycle_progress=notify_cycle_progress,
                 on_system_failure=self.handle_system_failure,
                 state_changed=self.state_changed,
                 notify_camera_state=notify_camera_state,
                 notify_ocr_result=notify_ocr_result,
-                notify_cycle_closed=notify_cycle_closed,
+                notify_onsite_phase_closed=notify_onsite_phase_closed,
                 notify_machine_status=notify_machine_status,
                 notify_machine_warning=notify_machine_warning,
-                notify_session_finished=notify_session_finished,
+                notify_cycle_finished=notify_cycle_finished,
             )
 
     async def start(
         self,
         notify_camera_state: Callable[[str, str, str], None] | None = None,
-        notify_measurement_progress: Callable[[str, str, ProgressStage, ProgressStatus], None] | None = None,
+        notify_cycle_progress: Callable[[str, str, ProgressStage, ProgressStatus], None] | None = None,
         notify_ocr_result: Callable[[str, str, tuple[str, ...]], None] | None = None,
-        notify_cycle_closed: Callable[[str, str], None] | None = None,
+        notify_onsite_phase_closed: Callable[[str, str], None] | None = None,
         notify_machine_status: Callable[[str, str], None] | None = None,
         notify_machine_warning: Callable[[str, str], None] | None = None,
-        notify_session_finished: Callable[[MeasurementSession], None] | None = None,
+        notify_cycle_finished: Callable[[Cycle], None] | None = None,
         notify_system_failure: Callable[[], None] | None = None,
     ) -> None:
         """初始化本次运行的机器状态和存储，启动监听与处理任务。
@@ -276,11 +276,11 @@ class SystemRuntime:
         Args:
             notify_camera_state: 可选连接通知函数，接收机器编号、连接状态和失败原因；
                 API 宿主将通知转换为状态快照，无界面时传 None。
-            notify_measurement_progress: 可选进度通知函数，接收机器编号、周期编号、处理阶段和阶段状态。
+            notify_cycle_progress: 可选进度通知函数，接收机器编号、周期编号、处理阶段和阶段状态。
             notify_ocr_result: 可选文字通知函数，接收机器编号、周期编号、正式识别文字。
-            notify_cycle_closed: 可选周期关闭通知函数，接收机器编号和周期编号。
+            notify_onsite_phase_closed: 可选进入现场关闭处理的通知函数，接收机器编号和周期编号。
             notify_machine_warning: 可选机器积压提示，接收机器编号和说明。
-            notify_session_finished: 可选测量结束通知，接收资源已释放的完整测量记录。
+            notify_cycle_finished: 可选周期结束通知，接收资源已释放的 Cycle 业务对象。
             notify_system_failure: 可选系统故障通知，在首次故障或资源清理错误更新后调用。
             notify_machine_status: 可选机器整体状态通知函数，接收机器编号和
                 online、offline 或 fault。
@@ -292,7 +292,7 @@ class SystemRuntime:
         """
         # 拒绝重复启动同一个应用实例。
         if self.has_started or self.start_requested or self.shutdown_task is not None:
-            raise RuntimeError("请为新一次运行创建新的测量应用实例。")
+            raise RuntimeError("请为新一次运行创建新的周期应用实例。")
 
         # 保存本次运行的事件循环和故障回调。
         self.notify_system_failure = notify_system_failure
@@ -309,18 +309,18 @@ class SystemRuntime:
             # 创建证据图片目录。
             self.config.evidence_directory.mkdir(parents=True, exist_ok=True)
 
-            # 初始化运行数据库和测量结果数据库。
+            # 初始化运行数据库和周期结果数据库。
             self.database.initialize()
 
             # 读取启用机器并逐台建立机器运行对象。
             self.initialize_machines(
-                notify_measurement_progress=notify_measurement_progress,
+                notify_cycle_progress=notify_cycle_progress,
                 notify_camera_state=notify_camera_state,
                 notify_ocr_result=notify_ocr_result,
-                notify_cycle_closed=notify_cycle_closed,
+                notify_onsite_phase_closed=notify_onsite_phase_closed,
                 notify_machine_status=notify_machine_status,
                 notify_machine_warning=notify_machine_warning,
-                notify_session_finished=notify_session_finished,
+                notify_cycle_finished=notify_cycle_finished,
             )
 
             # 记录本次运行加载的启用机器。
@@ -533,7 +533,7 @@ class SystemRuntime:
             if states is None:
                 if not io_failure_reported:
                     logger.warning(
-                        "IO通信中断，等待自动重连，未结束测量将中断，端口：%s",
+                        "IO通信中断，等待自动重连，未结束周期将中断，端口：%s",
                         self.config.modbus_serial_port,
                     )
                     io_failure_reported = True
@@ -543,9 +543,9 @@ class SystemRuntime:
 
                 # 中断仍未收到 CLOSE 的机器周期。
                 for machine_id, machine in self.machines.items():
-                    session = machine.active_session
+                    cycle = machine.active_cycle
                     # 中断会写入关闭时间，此判断同时保证一次断线只通知一次。
-                    if session is not None and session.capture_stop_time is None:
+                    if cycle is not None and cycle.capture_stop_time is None:
                         await self.send_signal(EventType.IO_INTERRUPTED, machine_id)
 
                 # 按重连间隔等待下一轮读取。
@@ -661,7 +661,7 @@ class SystemRuntime:
         """
         # 信号入口未开放时拒绝本次信号。
         if not self.accepting_signals:
-            raise RuntimeError("测量系统当前未接收信号。")
+            raise RuntimeError("监测系统当前未接收信号。")
 
         # 机器未登记时拒绝本次信号。
         if machine_id not in self.machines:
@@ -670,13 +670,13 @@ class SystemRuntime:
         # 创建本次事件的处理回执。
         acknowledgement = asyncio.get_running_loop().create_future()
 
-        # 将信号和回执送入机器队列，关闭事件携带当前活动 Session 编号。
+        # 将信号和回执送入机器队列，关闭事件携带当前活动周期编号。
         await self.publish_event(
             RuntimeEvent(
                 event_type,
                 machine_id,
-                session_id=(
-                    self.machines[machine_id].active_session_id
+                cycle_id=(
+                    self.machines[machine_id].active_cycle_id
                     if event_type in {
                         EventType.MACHINE_CLOSED,
                         EventType.IO_INTERRUPTED,
@@ -694,7 +694,7 @@ class SystemRuntime:
         """记录事件接收时间，并按接收顺序送入对应机器的有界队列。
 
         Args:
-            event: 待分发的测量事件，包含事件类型、机器编号及相关业务数据。
+            event: 待分发的周期事件，包含事件类型、机器编号及相关业务数据。
 
         Returns:
             None: 事件入队或提前结束分发，无返回数据，不等待对应机器处理。
@@ -768,7 +768,7 @@ class SystemRuntime:
         # 保存首次故障，后续错误追加到资源清理记录。
         if self.failure is None:
             self.failure = error
-            # 在 OCR 故障日志中记录执行阶段和对应测量。
+            # 在 OCR 故障日志中记录执行阶段和对应周期。
             if isinstance(error, OcrProcessError):
                 operation_name = "OCR识别"
                 if error.phase == "initialization":
@@ -776,11 +776,11 @@ class SystemRuntime:
                 elif error.phase == "idle":
                     operation_name = "OCR进程"
                 logger.error(
-                    "%s%s machine_id=%s session_id=%s error_type=%s，原因：%s",
+                    "%s%s machine_id=%s cycle_id=%s error_type=%s，原因：%s",
                     operation_name,
                     "超时" if error.timed_out else "失败",
                     error.machine_id,
-                    error.session_id,
+                    error.cycle_id,
                     type(error).__name__,
                     summarize_log_reason(error),
                 )
@@ -805,8 +805,8 @@ class SystemRuntime:
             self.ocr_failure = error
             machine = self.machines.get(error.machine_id)
 
-            # 保存发生故障的原测量周期，后续仍使用该周期记录异常。
-            self.ocr_failure_session = machine.bind_ocr_failure(error) if machine is not None else None
+            # 保存发生故障的原周期，后续仍使用该周期记录异常。
+            self.ocr_failure_cycle = machine.bind_ocr_failure(error) if machine is not None else None
 
             # 后台保存 OCR 异常，让设备停止流程继续执行。
             self.ocr_failure_task = asyncio.create_task(self.settle_ocr_failure())
@@ -869,14 +869,14 @@ class SystemRuntime:
         raise self.failure
 
     async def wait_until_idle(self, timeout_seconds: float = 30) -> None:
-        """等待全部测量处理结束，收到程序故障时立即抛出异常。
+        """等待全部周期处理结束，收到程序故障时立即抛出异常。
 
         Args:
-            timeout_seconds: 等待测量完成的最长秒数。
+            timeout_seconds: 等待周期完成的最长秒数。
 
         Returns:
             返回示例：
-                None  # 全部测量已处理结束；超时或程序故障时抛出异常
+                None  # 全部周期已处理结束；超时或程序故障时抛出异常
         """
         # 记录本次等待的到期时间。
         deadline = asyncio.get_running_loop().time() + timeout_seconds
@@ -888,7 +888,7 @@ class SystemRuntime:
             if self.failure is not None:
                 raise self.failure
 
-            # 全部测量和后台记录任务结束后停止等待。
+            # 全部周期和后台记录任务结束后停止等待。
             if not any(machine.has_pending_work() for machine in self.machines.values()):
                 return
 
@@ -899,7 +899,7 @@ class SystemRuntime:
             # 剩余期限不足时按超时抛出。
             remaining_seconds = deadline - asyncio.get_running_loop().time()
             if remaining_seconds <= 0:
-                raise asyncio.TimeoutError("测量任务或现场周期尚未全部结束。")
+                raise asyncio.TimeoutError("周期任务或现场周期尚未全部结束。")
 
             # 等待下一次状态变化通知。
             await asyncio.wait_for(self.state_changed.wait(), remaining_seconds)
@@ -929,7 +929,7 @@ class SystemRuntime:
 
         Returns:
             返回示例：
-                None  # 现有测量处理结束，事件队列已清空
+                None  # 现有周期处理结束，事件队列已清空
         """
         # 向每台机器发送中断事件并等待处理回执。
         for machine in self.machines.values():
@@ -941,7 +941,7 @@ class SystemRuntime:
             ))
             await acknowledgement
 
-        # 等待各机器完成剩余测量。
+        # 等待各机器完成剩余周期。
         await self.wait_until_idle(self.config.shutdown_timeout_ms / 1000)
 
         # 等待各机器事件队列排空。
@@ -949,14 +949,14 @@ class SystemRuntime:
             await machine.wait_until_event_queue_drained()
 
     async def _shutdown_system_and_release_resources(self) -> None:
-        """停止全部测量，释放后台任务、相机和数据库资源。
+        """停止全部周期，释放后台任务、相机和数据库资源。
 
         Args:
             无外部参数。
 
         Returns:
             返回示例：
-                None  # 测量、任务和相机资源已清理，清理故障保存在 failure 中
+                None  # 周期、任务和相机资源已清理，清理故障保存在 failure 中
         """
         # 记录监测系统开始停止。
         logger.info("监测系统开始停止")
@@ -965,17 +965,17 @@ class SystemRuntime:
         self.accepting_signals = False
         self.stopping = True
 
-        # 无故障且已启动后台任务时，在退出期限内完成测量收尾。
+        # 无故障且已启动后台任务时，在退出期限内完成周期收尾。
         try:
             if self.failure is None and self.worker_tasks and not self.application_exit_requested.is_set():
                 await asyncio.wait_for(self._drain_pending_work(), self.config.shutdown_timeout_ms / 1000)
         # 收尾超时只记录日志，继续释放资源。
         except asyncio.TimeoutError:
-            logger.warning("退出等待到期，未完成测量将标记失败并释放资源。")
+            logger.warning("退出等待到期，未完成周期将标记失败并释放资源。")
         # 收尾失败时记录异常并登记故障。
         except Exception as error:
             if error is not self.failure:
-                logger.exception("退出测量失败")
+                logger.exception("退出周期失败")
             self.handle_system_failure(error)
 
         # 停止接收事件并清除队列中的图片引用。
@@ -996,7 +996,7 @@ class SystemRuntime:
         for task in self.worker_tasks:
             task.cancel()
 
-        # 断开 Modbus 串口，不等待测量和异常记录写入。
+        # 断开 Modbus 串口，不等待周期和异常记录写入。
         if self.modbus_client is not None:
             try:
                 await self.modbus_client.disconnect()
@@ -1004,7 +1004,7 @@ class SystemRuntime:
                 logger.exception("关闭 Modbus 客户端失败")
                 self.handle_system_failure(error)
 
-        # 根据停止原因设置未完成测量的失败提示。
+        # 根据停止原因设置未完成周期的失败提示。
         if self.failure is not None:
             shutdown_reason = "程序运行失败"
         elif self.application_exit_requested.is_set():

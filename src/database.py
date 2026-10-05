@@ -1,4 +1,4 @@
-"""管理本地数据库、机器表、实例锁、异常事件和测量结果写入。"""
+"""管理本地数据库、机器表、实例锁、异常事件和周期结果写入。"""
 
 import dataclasses
 import json
@@ -13,7 +13,7 @@ from pathlib import Path
 from src.logging_config import summarize_log_reason
 from src.config_util import AppConfig
 from src.repo.machine_repo import MachineRepo
-from src.repo.measurement_record_repo import MeasurementRecord, MeasurementRecordRepo
+from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo
 from src.repo.abnormal_event_repo import AbnormalEventRepo
 
 
@@ -30,7 +30,7 @@ def serialize_value(value):
         返回示例：
             {
                 "machine_id": "M01",  # 机器编号
-                "session_id": "session-1",  # 测量周期编号
+                "cycle_id": "session-1",  # 周期编号
             }
     """
     # 数据类逐字段转换，跳过处理回执和独立保存的技术堆栈。
@@ -75,8 +75,8 @@ class Database:
         self.machine_repo = MachineRepo(config.database_path)
         self.abnormal_event_repo = AbnormalEventRepo(config.recovery_path)
 
-        # 创建测量记录写入锁。
-        self._measurement_write_lock = threading.Lock()
+        # 创建周期记录写入锁。
+        self._cycle_record_write_lock = threading.Lock()
 
         # 初始化实例锁文件与运行库连接状态。
         self.lock_file = None
@@ -93,12 +93,17 @@ class Database:
             返回示例：
                 None  # 本次运行需要的数据库和实例锁已就绪
         """
-        # 首次初始化时创建运行库并抢占实例锁。
-        if not self.lock_acquired:
-            self.initialize_runtime_database()
+        try:
+            # 首次初始化时创建运行库并抢占实例锁。
+            if not self.lock_acquired:
+                self.initialize_runtime_database()
 
-        # 每次调用都检查最终结果库结构。
-        self.initialize_result_database()
+            # 每次调用都检查最终结果库结构。
+            self.initialize_result_database()
+        except Exception:
+            # 初始化失败时释放连接和锁，下次调用重新检查双库。
+            self.close()
+            raise
 
         # 记录双库初始化完成及所在路径。
         logger.info("数据库初始化完成，业务库：%s，运行库：%s", self.config.database_path, self.config.recovery_path)
@@ -144,7 +149,7 @@ class Database:
             # 加锁失败时关闭锁文件并按已有实例退出。
             self.lock_file.close()
             self.lock_file = None
-            raise RuntimeError("该测量系统已经在运行。") from None
+            raise RuntimeError("该监测系统已经在运行。") from None
 
         # 创建异常事件表。
         with closing(sqlite3.connect(runtime_database_path, timeout=1)) as connection:
@@ -158,39 +163,42 @@ class Database:
         self.anchor_connection = sqlite3.connect(runtime_database_path, check_same_thread=False)
 
     def initialize_result_database(self) -> None:
-        """创建业务数据库中的机器表和测量结果表。
+        """创建业务数据库中的机器表和周期结果表。
 
         Args:
             无外部参数。
 
         Returns:
             返回示例：
-                None  # 机器表和测量结果表已就绪
+                None  # 机器表和周期结果表已就绪
         """
         # 创建业务数据库目录并打开连接。
         self.config.database_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.config.database_path)) as connection, connection:
+            # 将建表和历史数据迁移放入同一事务。
+            connection.execute("BEGIN IMMEDIATE")
+
             # 创建机器身份、绑定和维护信息表。
             self.machine_repo.create_table(connection)
 
-            # 创建测量结果表并补齐复核字段和查询索引。
-            MeasurementRecordRepo.create_table(connection)
+            # 创建周期结果表并补齐复核字段和查询索引。
+            CycleRecordRepo.create_table(connection)
 
-    def write_measurement_record(self, record: MeasurementRecord) -> None:
-        """在事务中幂等写入本轮测量记录，并重试一次写锁竞争。
+    def write_cycle_record(self, record: CycleRecord) -> None:
+        """在事务中幂等写入本轮周期记录，并重试一次写锁竞争。
 
         Args:
-            record: 本轮测量的业务字段和证据图片目录。
+            record: 本轮周期的业务字段和证据图片目录。
 
         Returns:
             返回示例：
                 None  # 记录已写入或已存在相同内容，冲突时抛出异常
         """
-        # 将业务字段整理为测量表对应的列值。
-        record_values = MeasurementRecordRepo.serialize_record_values(record)
+        # 将业务字段整理为周期表对应的列值。
+        record_values = CycleRecordRepo.serialize_record_values(record)
 
-        # 串行执行测量记录的数据库事务。
-        with self._measurement_write_lock:
+        # 串行执行周期记录的数据库事务。
+        with self._cycle_record_write_lock:
             for attempt_number in range(2):
                 try:
                     # 每次尝试都重新连接并执行完整事务。
@@ -199,15 +207,15 @@ class Database:
                             connection.execute("BEGIN IMMEDIATE")
 
                             # 在当前事务中核对已有内容或插入记录。
-                            inserted = MeasurementRecordRepo.insert_or_verify_record(
+                            inserted = CycleRecordRepo.insert_or_verify_record(
                                 connection,
-                                record.session_id,
+                                record.cycle_id,
                                 record_values,
                             )
 
                             # 记录本轮内容一致，跳过重复写入。
                             if not inserted:
-                                logger.debug("测量记录已存在且内容一致，跳过重复写入 session_id=%s", record.session_id)
+                                logger.debug("周期记录已存在且内容一致，跳过重复写入 cycle_id=%s", record.cycle_id)
                                 return
                     return
                 except sqlite3.OperationalError as error:
@@ -222,7 +230,7 @@ class Database:
                         raise
 
                     # 关闭本次连接后等待下一次写入尝试。
-                    logger.debug("测量记录写锁竞争，准备重试 session_id=%s", record.session_id)
+                    logger.debug("周期记录写锁竞争，准备重试 cycle_id=%s", record.cycle_id)
                     time.sleep(0.1)
 
     def close(self) -> None:
@@ -281,17 +289,17 @@ class Database:
         reason: str,
         event=None,
         machine_id: str = "",
-        session_id: str | None = None,
+        cycle_id: str | None = None,
         payload: dict | None = None,
         traceback_text: str | None = None,
     ) -> int:
-        """保存业务事件或 Session 失败的异常记录。
+        """保存业务事件或周期失败的异常记录。
 
         Args:
             reason: 异常原因描述。
             event: 对应的业务事件，未提供时使用独立字段。
             machine_id: 未提供业务事件时使用的机器编号。
-            session_id: 未提供业务事件时使用的周期编号。
+            cycle_id: 未提供业务事件时使用的周期编号。
             payload: 未提供业务事件时保存的附加内容。
             traceback_text: 调用方提供的真实异常堆栈，没有时为空。
 
@@ -299,17 +307,17 @@ class Database:
             返回示例：
                 123  # 已写入本地运行库的异常事件主键
         """
-        # 从事件或传入字段提取异常内容和测量编号。
+        # 从事件或传入字段提取异常内容和周期编号。
         event_payload = serialize_value(event) if event is not None else payload or {}
         event_machine_id = event.machine_id if event is not None else machine_id
-        event_session_id = event.session_id if event is not None else session_id
+        event_cycle_id = event.cycle_id if event is not None else cycle_id
 
         # 写入异常事件记录。
         created_at = time.time()
         abnormal_event_id = self.abnormal_event_repo.insert(
             created_at,
             event_machine_id,
-            event_session_id,
+            event_cycle_id,
             reason,
             json.dumps(event_payload, ensure_ascii=False),
             traceback_text=traceback_text,
@@ -322,8 +330,8 @@ class Database:
                 logging.INFO,
                 __file__,
                 0,
-                "异常事件已记录 abnormal_event_id=%s machine_id=%s session_id=%s，原因：%s",
-                (abnormal_event_id, event_machine_id, event_session_id, summarize_log_reason(reason)),
+                "异常事件已记录 abnormal_event_id=%s machine_id=%s cycle_id=%s，原因：%s",
+                (abnormal_event_id, event_machine_id, event_cycle_id, summarize_log_reason(reason)),
                 None,
                 func="save_abnormal_event",
             )

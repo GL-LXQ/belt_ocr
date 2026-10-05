@@ -212,7 +212,7 @@ def test_abnormal_event_log_uses_insert_time_across_midnight(runtime_handler, tm
     abnormal_event_id = database.save_abnormal_event(
         "OCR 识别超时",
         machine_id="1",
-        session_id="session-test",
+        cycle_id="session-test",
         payload={"secret_payload": "大段数据"},
         traceback_text="Traceback: 仅保存在详情中的技术内容",
     )
@@ -223,7 +223,7 @@ def test_abnormal_event_log_uses_insert_time_across_midnight(runtime_handler, tm
 
     # 定位信息落在记录日期，完整 payload 只保存在数据库。
     log_text = (tmp_path / "2026-10-05.log").read_text(encoding="utf-8")
-    for field in ["abnormal_event_id=1", "machine_id=1", "session_id=session-test", "原因：OCR 识别超时"]:
+    for field in ["abnormal_event_id=1", "machine_id=1", "cycle_id=session-test", "原因：OCR 识别超时"]:
         assert field in log_text
     assert "secret_payload" not in log_text
     assert "仅保存在详情中的技术内容" not in log_text
@@ -271,7 +271,7 @@ def test_event_reason_summary_preserves_database_content(tmp_path, caplog):
 
     # 保存真实记录并核对日志摘要。
     caplog.set_level(logging.INFO)
-    event_id = database.save_abnormal_event(reason, machine_id="1", session_id="test-cycle", payload=payload)
+    event_id = database.save_abnormal_event(reason, machine_id="1", cycle_id="test-cycle", payload=payload)
     message = caplog.records[-1].getMessage()
     assert message.endswith("原因：RuntimeError: 模型执行失败")
     assert "Traceback" not in message and "worker.py" not in message
@@ -314,13 +314,13 @@ def test_diagnostic_file_keeps_timing_debug_without_collecting_all_debug(tmp_pat
         """
         logging.getLogger("src.runtime.machine_runtime").info("业务节点测试")
         logging.getLogger("src.runtime.machine_runtime").debug("普通内部状态测试")
-        logging.getLogger("measurement.timing").debug("时序测试 trace=MEASUREMENT_STARTED")
+        logging.getLogger("cycle.timing").debug("时序测试 trace=CYCLE_STARTED")
         return 0
 
     # 开启 DEBUG 捕获和专项文件，不启动设备或 HTTP。
     caplog.set_level(logging.DEBUG)
-    diagnostic_path = tmp_path / "measurement-timing.log"
-    timing_logger = logging.getLogger("measurement.timing")
+    diagnostic_path = tmp_path / "cycle-timing.log"
+    timing_logger = logging.getLogger("cycle.timing")
     previous_state = (timing_logger.level, timing_logger.propagate, list(timing_logger.handlers))
     output = io.StringIO()
     monkeypatch.setattr(entry.sys, "stdout", output)

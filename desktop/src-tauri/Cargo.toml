@@ -14,6 +14,11 @@ name = "beltvision-desktop"
 path = "src/main.rs"
 required-features = ["desktop"]
 
+[[test]]
+name = "cycle_command"
+path = "tests/cycle_command.rs"
+required-features = ["desktop"]
+
 [features]
 default = ["desktop"]
 desktop = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-single-instance"]
@@ -32,3 +37,6 @@ tauri-plugin-single-instance = { version = "2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+tauri = { version = "2", default-features = false, features = ["test"] }

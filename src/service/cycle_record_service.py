@@ -1,4 +1,4 @@
-"""读取测量记录并处理人工复核。"""
+"""读取周期记录并处理人工复核。"""
 
 import json
 import logging
@@ -6,34 +6,34 @@ import sqlite3
 from datetime import date, datetime, time, timedelta, timezone
 
 from src.logging_config import summarize_log_reason
-from src.repo.measurement_record_repo import MeasurementRecordRepo
+from src.repo.cycle_record_repo import CycleRecordRepo
 
 
 logger = logging.getLogger(__name__)
 
 
-class MeasurementRecordServiceError(Exception):
-    """表示测量记录读取、复核写入或文字解析失败。"""
+class CycleRecordServiceError(Exception):
+    """表示周期记录读取、复核写入或文字解析失败。"""
 
 
-class MeasurementReviewAlreadyCompletedError(MeasurementRecordServiceError):
+class CycleReviewAlreadyCompletedError(CycleRecordServiceError):
     """表示这条记录已经完成复核或不属于待复核记录。"""
 
 
-class MeasurementRecordService:
-    """提供测量记录查询、统计和人工复核操作。"""
+class CycleRecordService:
+    """提供周期记录查询、统计和人工复核操作。"""
 
-    def __init__(self, measurement_record_repo: MeasurementRecordRepo) -> None:
-        """保存测量结果表访问对象。
+    def __init__(self, cycle_record_repo: CycleRecordRepo) -> None:
+        """保存周期结果表访问对象。
 
         Args:
-            measurement_record_repo: 负责测量结果表结构和读取的 Repo。
+            cycle_record_repo: 负责周期结果表结构和读取的 Repo。
 
         Returns:
             返回示例：
-                None  # 测量记录服务已初始化
+                None  # 周期记录服务已初始化
         """
-        self.measurement_record_repo = measurement_record_repo
+        self.cycle_record_repo = cycle_record_repo
 
     def list_record_machines(self) -> dict[str, list[dict]]:
         """读取历史记录中出现过的机器。
@@ -55,14 +55,14 @@ class MeasurementRecordService:
         # 读取机器选项并将数据库错误转换为页面错误。
         try:
             return {
-                "machines": self.measurement_record_repo.list_record_machines(),
+                "machines": self.cycle_record_repo.list_record_machines(),
             }
         except sqlite3.Error as error:
             # 记录数据库读取故障。
             logger.exception("历史机器读取失败，原因：%s", summarize_log_reason(error))
 
             # 抛出可直接展示的业务提示。
-            raise MeasurementRecordServiceError("历史机器读取失败。") from error
+            raise CycleRecordServiceError("历史机器读取失败。") from error
 
     def list_records(
         self,
@@ -93,9 +93,9 @@ class MeasurementRecordService:
         Returns:
             返回示例：
                 {
-                    "records": [  # 测量记录列表
+                    "records": [  # 周期记录列表
                         {
-                            "session_id": "session-1",  # 测量周期编号
+                            "cycle_id": "session-1",  # 周期编号
                             "machine_id": "1",  # 机器编号
                             "machine_name": "皮带机 1",  # 机器名称或编号
                             "finish_time": "2026-09-27T08:00:00+00:00",  # 结束时间
@@ -115,11 +115,11 @@ class MeasurementRecordService:
         """
         # 检查查询日期的先后顺序。
         if start_date is not None and end_date is not None and start_date > end_date:
-            raise MeasurementRecordServiceError("开始日期不能晚于结束日期。")
+            raise CycleRecordServiceError("开始日期不能晚于结束日期。")
 
         # 检查完整行的文字位数选项。
         if text_length not in (None, 20, 8, 3, 2):
-            raise MeasurementRecordServiceError("文字位数无效，请选择全部、20 位、8 位、3 位或 2 位。")
+            raise CycleRecordServiceError("文字位数无效，请选择全部、20 位、8 位、3 位或 2 位。")
 
         # 将查询词统一为大写且无空白的文字。
         text_query = "".join((text_query or "").split()).upper() or None
@@ -141,7 +141,7 @@ class MeasurementRecordService:
 
             # 计算当前位置并从同一快照读取当前页和总数。
             offset = (page - 1) * page_size
-            record_page = self.measurement_record_repo.get_record_page(
+            record_page = self.cycle_record_repo.get_record_page(
                 review_status,
                 machine_id,
                 limit=page_size,
@@ -173,7 +173,7 @@ class MeasurementRecordService:
             logger.exception("历史记录读取失败 machine_id=%s，原因：%s", machine_id, summarize_log_reason(error))
 
             # 抛出可直接展示的业务提示。
-            raise MeasurementRecordServiceError("历史记录读取失败。") from error
+            raise CycleRecordServiceError("历史记录读取失败。") from error
 
     def get_daily_summary(self, target_date: date) -> dict[str, int]:
         """统计指定本地日期内已入库的识别记录和待复核记录。
@@ -202,7 +202,7 @@ class MeasurementRecordService:
             ).astimezone(timezone.utc).isoformat()
 
             # 一次读取并返回当天全部已入库记录数和待复核记录数。
-            return self.measurement_record_repo.count_daily_summary(
+            return self.cycle_record_repo.count_daily_summary(
                 start_finish_time,
                 end_finish_time,
             )
@@ -210,34 +210,34 @@ class MeasurementRecordService:
             # 记录数据库统计读取故障。
             logger.exception("今日检测统计读取失败，原因：%s", summarize_log_reason(error))
 
-            # 转换为现有测量记录服务错误。
-            raise MeasurementRecordServiceError("今日检测统计读取失败。") from error
+            # 转换为现有周期记录服务错误。
+            raise CycleRecordServiceError("今日检测统计读取失败。") from error
 
     @staticmethod
-    def normalize_session_id(session_id: str) -> str:
+    def normalize_cycle_id(cycle_id: str) -> str:
         """清理详情查询或人工复核的周期编号并检查空值。
 
         Args:
-            session_id: 提交的测量周期编号。
+            cycle_id: 提交的周期编号。
 
         Returns:
             "session-1"  # 已去除首尾空白的非空周期编号
         """
-        session_id = session_id.strip()
-        if not session_id:
-            raise MeasurementRecordServiceError("Session ID 不能为空。")
-        return session_id
+        cycle_id = cycle_id.strip()
+        if not cycle_id:
+            raise CycleRecordServiceError("周期编号 不能为空。")
+        return cycle_id
 
-    def get_record_details(self, session_id: str) -> dict[str, dict | None]:
-        """整理周期编号并读取测量记录详情。
+    def get_record_details(self, cycle_id: str) -> dict[str, dict | None]:
+        """整理周期编号并读取周期记录详情。
 
         Args:
-            session_id: 提交的测量周期编号。
+            cycle_id: 提交的周期编号。
 
         Returns:
             {
-                "record": {  # 测量记录详情
-                    "session_id": "session-1",  # 测量周期编号
+                "record": {  # 周期记录详情
+                    "cycle_id": "session-1",  # 周期编号
                     "machine_id": "1",  # 机器编号
                     "machine_name": "皮带机 1",  # 机器名称或编号
                     "start_time": "2026-09-27T07:59:00+00:00",  # 开始时间
@@ -255,20 +255,20 @@ class MeasurementRecordService:
                 "record": None,  # 周期编号没有对应记录
             }
         """
-        session_id = self.normalize_session_id(session_id)
-        return self.get_record(session_id)
+        cycle_id = self.normalize_cycle_id(cycle_id)
+        return self.get_record(cycle_id)
 
-    def get_record(self, session_id: str) -> dict[str, dict | None]:
-        """按原始周期编号精确读取测量记录并转换详情字段。
+    def get_record(self, cycle_id: str) -> dict[str, dict | None]:
+        """按原始周期编号精确读取周期记录并转换详情字段。
 
         Args:
-            session_id: 原样匹配的测量周期编号，不清理首尾空白。
+            cycle_id: 原样匹配的周期编号，不清理首尾空白。
 
         Returns:
             返回示例：
                 {
-                    "record": {  # 测量记录详情
-                        "session_id": "session-1",  # 测量周期编号
+                    "record": {  # 周期记录详情
+                        "cycle_id": "session-1",  # 周期编号
                         "machine_id": "1",  # 机器编号
                         "machine_name": "皮带机 1",  # 机器名称或编号
                         "start_time": "2026-09-27T07:59:00+00:00",  # 开始时间
@@ -288,7 +288,7 @@ class MeasurementRecordService:
         """
         # 查询详情并转换存储格式。
         try:
-            record = self.measurement_record_repo.get_record(session_id)
+            record = self.cycle_record_repo.get_record(cycle_id)
             if record is not None:
                 self.decode_record_fields(record)
             return {
@@ -296,16 +296,16 @@ class MeasurementRecordService:
             }
         except (sqlite3.Error, json.JSONDecodeError) as error:
             # 记录数据库或 JSON 读取故障。
-            logger.exception("历史详情读取失败 session_id=%s，原因：%s", session_id, summarize_log_reason(error))
+            logger.exception("历史详情读取失败 cycle_id=%s，原因：%s", cycle_id, summarize_log_reason(error))
 
             # 抛出可直接展示的业务提示。
-            raise MeasurementRecordServiceError("历史详情读取失败。") from error
+            raise CycleRecordServiceError("历史详情读取失败。") from error
 
-    def complete_review(self, session_id: str, edited_text: str | None = None) -> None:
+    def complete_review(self, cycle_id: str, edited_text: str | None = None) -> None:
         """确认正式识别文字或保存人工文字并完成一条记录的复核。
 
         Args:
-            session_id: 待复核的测量周期编号。
+            cycle_id: 待复核的周期编号。
             edited_text: 人工编辑的多行文字；None 表示确认正式识别文字。
 
         Returns:
@@ -313,7 +313,7 @@ class MeasurementRecordService:
                 None  # 已写入复核时间和可选人工结果
         """
         # 整理并检查待复核的周期编号。
-        session_id = self.normalize_session_id(session_id)
+        cycle_id = self.normalize_cycle_id(cycle_id)
 
         # 确认原结果时保持人工文字为空。
         reviewed_lines = None
@@ -327,7 +327,7 @@ class MeasurementRecordService:
 
             # 拒绝没有有效文字的人工结果。
             if not recognized_lines:
-                raise MeasurementRecordServiceError("人工复核结果至少需要一条有效文字。")
+                raise CycleRecordServiceError("人工复核结果至少需要一条有效文字。")
 
             # 将人工文字整理为 JSON。
             reviewed_lines = json.dumps(tuple(recognized_lines), ensure_ascii=False)
@@ -335,25 +335,25 @@ class MeasurementRecordService:
         # 使用当前 UTC 时间保存人工复核结果。
         reviewed_at = datetime.now(timezone.utc).isoformat()
         try:
-            updated = self.measurement_record_repo.complete_review(
-                session_id, reviewed_at, reviewed_lines
+            updated = self.cycle_record_repo.complete_review(
+                cycle_id, reviewed_at, reviewed_lines
             )
         except sqlite3.Error as error:
             # 记录复核写入的数据库故障。
-            logger.exception("人工复核保存失败 session_id=%s，原因：%s", session_id, summarize_log_reason(error))
+            logger.exception("人工复核保存失败 cycle_id=%s，原因：%s", cycle_id, summarize_log_reason(error))
 
             # 抛出可直接展示的业务提示。
-            raise MeasurementRecordServiceError("人工复核保存失败。") from error
+            raise CycleRecordServiceError("人工复核保存失败。") from error
 
         # 未更新记录时提示复核已完成。
         if not updated:
-            raise MeasurementReviewAlreadyCompletedError("该记录已完成复核。")
+            raise CycleReviewAlreadyCompletedError("该记录已完成复核。")
 
     def decode_record_fields(self, record: dict) -> None:
         """将一条记录中的 JSON 文字和复核标志转成页面字段。
 
         Args:
-            record: Repo 读取的测量记录字典。
+            record: Repo 读取的周期记录字典。
 
         Returns:
             返回示例：

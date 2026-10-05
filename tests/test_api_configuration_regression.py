@@ -42,7 +42,7 @@ def configuration_client(tmp_path):
         tmp_path,
         token=token,
         machine_service=machine_service,
-        measurement_record_service=Mock(),
+        cycle_record_service=Mock(),
         abnormal_event_service=Mock(),
         runtime_host=host,
     )

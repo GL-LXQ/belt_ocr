@@ -902,7 +902,7 @@ code,
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.session-detail {
+.cycle-detail {
   padding: 22px;
   position: sticky;
   top: 20px;
@@ -1018,7 +1018,7 @@ code,
   font-size: 10px;
   margin-top: 12px;
 }
-.session-detail .notice {
+.cycle-detail .notice {
   font-size: 10px;
   padding: 9px;
   margin-top: 18px;
@@ -1441,7 +1441,7 @@ tbody tr:hover {
   gap: 15px;
   margin-bottom: 21px;
 }
-.session-caption {
+.cycle-caption {
   font-size: 10px;
   color: #667282;
   overflow-wrap: anywhere;
@@ -2107,10 +2107,10 @@ tbody tr:hover {
   .machine-card-heading .badge {
     font-size: 8px;
   }
-  .session-detail {
+  .cycle-detail {
     position: static;
   }
-  .session-detail .stage-list {
+  .cycle-detail .stage-list {
     display: grid;
     grid-template-columns: repeat(5, 1fr);
     gap: 9px;
@@ -2408,7 +2408,7 @@ tbody tr:hover {
 .record-lines small,
 .metric-card small,
 .equipment-remark,
-.session-caption,
+.cycle-caption,
 .evidence-filename,
 .pagination,
 .detail-bottom,
@@ -2455,7 +2455,7 @@ td,
 .table-heading > span,
 .pagination,
 .evidence-filename,
-.session-caption {
+.cycle-caption {
   font-size: 11px;
 }
 @media (max-width: 680px) {

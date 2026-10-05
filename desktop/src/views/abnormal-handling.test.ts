@@ -40,7 +40,7 @@ const pendingEvent: AbnormalEvent = {
   abnormal_event_id: 31,
   created_at: 1791021600,
   machine_id: '1',
-  session_id: 'session-31',
+  cycle_id: 'session-31',
   reason: '设备通信超时',
   payload_json: '{"timeout":true}',
   payload_summary: '串口超时',
@@ -51,7 +51,7 @@ const handledEvent: AbnormalEvent = { ...pendingEvent, handled_at: 1791021900 }
 const otherEvent: AbnormalEvent = {
   ...pendingEvent,
   abnormal_event_id: 32,
-  session_id: 'session-32',
+  cycle_id: 'session-32',
   reason: '另一台设备断开',
   machine_id: '2',
 }

@@ -243,12 +243,12 @@ onBeforeUnmount(() => {
         </RouterView>
       </main>
       <footer class="workspace-footer">
-        <span>每一轮测量，都有迹可循。</span><span>本地处理 · 实时同步</span>
+        <span>每一轮周期，都有迹可循。</span><span>本地处理 · 实时同步</span>
       </footer>
     </div>
     <Transition name="notice">
       <div v-if="backendStatus.phase === 'stopping'" class="shutdown-banner" role="status">
-        <LoaderCircle class="spin" :size="18" />正在完成测量与设备清理，请保持窗口开启。{{
+        <LoaderCircle class="spin" :size="18" />正在完成周期处理与设备清理，请保持窗口开启。{{
           backendStatus.message
         }}
       </div>

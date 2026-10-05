@@ -44,7 +44,7 @@ def abnormal_event_service(tmp_path: Path) -> AbnormalEventService:
         AbnormalEventRepo.create_table(connection)
     abnormal_event_repo = AbnormalEventRepo(database_path)
     abnormal_event_repo.insert(
-        100.0, "1", SESSION_ID, "OCR_TIMEOUT", '{"session_errors": ["OCR_TIMEOUT"]}'
+        100.0, "1", SESSION_ID, "OCR_TIMEOUT", '{"cycle_errors": ["OCR_TIMEOUT"]}'
     )
     abnormal_event_repo.insert(
         150.0, "1", "session-other", "CAPTURE_FAILED", '{"message": "相机异常"}'
@@ -57,7 +57,7 @@ def abnormal_event_service(tmp_path: Path) -> AbnormalEventService:
 
 @pytest.mark.parametrize(
     "reason",
-    ("测量周期超时", "OCR 识别执行失败"),
+    ("周期超时", "OCR 识别执行失败"),
 )
 def test_chinese_reason_passes_through_service(
     abnormal_event_service: AbnormalEventService,
@@ -74,11 +74,11 @@ def test_chinese_reason_passes_through_service(
             None  # 查询结果直接返回已写入的中文原因
     """
     # 写入中文原因并通过正式查询服务读取。
-    session_id = f"session-{reason}"
+    cycle_id = f"session-{reason}"
     abnormal_event_service.abnormal_event_repo.insert(
-        300.0, "1", session_id, reason, "{}"
+        300.0, "1", cycle_id, reason, "{}"
     )
-    events = abnormal_event_service.list_events(session_id=session_id)["events"]
+    events = abnormal_event_service.list_events(cycle_id=cycle_id)["events"]
 
     # 核对列表和详情均保留原始中文原因。
     assert len(events) == 1
@@ -106,24 +106,24 @@ def test_service_filters_events_and_preserves_reason(
     assert events[0]["reason"] == "CUSTOM_REASON"
     assert events[1]["reason"] == "CAPTURE_FAILED"
 
-    # 核对机器过滤与完整 Session ID 精确匹配。
+    # 核对机器过滤与完整 周期编号 精确匹配。
     machine_events = abnormal_event_service.list_events(machine_id="1")["events"]
-    assert [event["session_id"] for event in machine_events] == [
+    assert [event["cycle_id"] for event in machine_events] == [
         "session-other", SESSION_ID
     ]
     target_events = abnormal_event_service.list_events(
-        machine_id="1", session_id=SESSION_ID
+        machine_id="1", cycle_id=SESSION_ID
     )["events"]
     assert len(target_events) == 1
     assert target_events[0]["reason"] == "OCR_TIMEOUT"
-    assert abnormal_event_service.list_events(session_id=SESSION_ID[:8])["events"] == []
+    assert abnormal_event_service.list_events(cycle_id=SESSION_ID[:8])["events"] == []
 
     # 按主键读取详情，确认历史英文原因和 payload 原样保留。
     target_event = abnormal_event_service.get_event(
         target_events[0]["abnormal_event_id"]
     )["event"]
     assert target_event["reason"] == "OCR_TIMEOUT"
-    assert target_event["payload_json"] == '{"session_errors": ["OCR_TIMEOUT"]}'
+    assert target_event["payload_json"] == '{"cycle_errors": ["OCR_TIMEOUT"]}'
 
 
 @pytest.mark.parametrize(
@@ -136,7 +136,7 @@ def test_service_filters_events_and_preserves_reason(
     ),
 )
 @pytest.mark.skipif(not hasattr(system_time, "tzset"), reason="当前系统不支持测试进程切换本地时区")
-def test_service_combines_local_record_dates_machine_and_session(
+def test_service_combines_local_record_dates_machine_and_cycle(
     abnormal_event_service: AbnormalEventService,
     event_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -169,7 +169,7 @@ def test_service_combines_local_record_dates_machine_and_session(
             end_timestamp = datetime.fromisoformat(utc_end).timestamp()
             middle_timestamp = (start_timestamp + end_timestamp) / 2
             repo = abnormal_event_service.abnormal_event_repo
-            for timestamp, machine_id, session_id in (
+            for timestamp, machine_id, cycle_id in (
                 (start_timestamp - 0.001, "1", "before"),
                 (start_timestamp, "1", "lower"),
                 (middle_timestamp, "1", "middle"),
@@ -178,17 +178,17 @@ def test_service_combines_local_record_dates_machine_and_session(
                 (middle_timestamp, "2", "other-machine"),
                 (middle_timestamp, "1", "tie"),
             ):
-                repo.insert(timestamp, machine_id, session_id, "测量周期超时", "{}")
+                repo.insert(timestamp, machine_id, cycle_id, "周期超时", "{}")
 
             # API 清理空白筛选，日期条件在数据库中与机器组合。
             response = event_client.get("/api/v1/abnormal-events", params={
                 "machine_id": " 1 ",
-                "session_id": " ",
+                "cycle_id": " ",
                 "start_date": selected_date.isoformat(),
                 "end_date": selected_date.isoformat(),
             })
             assert response.status_code == 200
-            assert [event["session_id"] for event in response.json()["data"]["events"]] == [
+            assert [event["cycle_id"] for event in response.json()["data"]["events"]] == [
                 "upper-inside", "tie", "middle", "lower"
             ]
             all_machines = abnormal_event_service.list_events(start_date=selected_date, end_date=selected_date)
@@ -196,7 +196,7 @@ def test_service_combines_local_record_dates_machine_and_session(
 
             # 完整周期编号继续精确匹配，SQL 参数不会被当作语句。
             matched = abnormal_event_service.list_events("1", "middle", selected_date, selected_date)
-            assert [event["session_id"] for event in matched["events"]] == ["middle"]
+            assert [event["cycle_id"] for event in matched["events"]] == ["middle"]
             assert abnormal_event_service.list_events("1", "midd", selected_date, selected_date)["events"] == []
             injected_query = abnormal_event_service.list_events("1' OR 1=1 --", None, selected_date, selected_date)
             assert injected_query["events"] == []
@@ -204,7 +204,7 @@ def test_service_combines_local_record_dates_machine_and_session(
             # 后端允许只设一侧边界，不传日期时仍返回原有全部记录。
             lower_only = abnormal_event_service.list_events("1", start_date=selected_date)["events"]
             assert all(event["created_at"] >= start_timestamp for event in lower_only)
-            assert lower_only[0]["session_id"] == "after"
+            assert lower_only[0]["cycle_id"] == "after"
             upper_only = abnormal_event_service.list_events("1", end_date=selected_date)["events"]
             assert all(event["created_at"] < end_timestamp for event in upper_only)
             assert len(abnormal_event_service.list_events()["events"]) == 10
@@ -227,20 +227,20 @@ def test_repo_applies_zero_timestamp_boundary(abnormal_event_service: AbnormalEv
     repo.insert(-1.0, "1", "before-epoch", "历史记录", "{}")
     repo.insert(0.0, "1", "at-epoch", "历史记录", "{}")
     events = repo.list_events("1", start_created_at=0.0, end_created_at=100.0)
-    assert [event["session_id"] for event in events] == ["at-epoch"]
+    assert [event["cycle_id"] for event in events] == ["at-epoch"]
 
 
 @pytest.mark.parametrize(
     ("payload_json", "expected_summary"),
     (
-        ('{"session_errors": ["OCR_TIMEOUT", "FREQUENCY_NO_VALID_MEASUREMENT"]}', "OCR 识别超时；没有有效频率读数"),
-        ('{"session_errors": ["StopGrabbing 失败", "相机采集失败"]}', "StopGrabbing 失败；相机采集失败"),
-        ('{"session_errors": ["FUTURE_ERROR", null, 3, {}]}', "FUTURE_ERROR"),
+        ('{"cycle_errors": ["OCR_TIMEOUT", "FREQUENCY_NO_VALID_MEASUREMENT"]}', "OCR 识别超时；没有有效频率读数"),
+        ('{"cycle_errors": ["StopGrabbing 失败", "相机采集失败"]}', "StopGrabbing 失败；相机采集失败"),
+        ('{"cycle_errors": ["FUTURE_ERROR", null, 3, {}]}', "FUTURE_ERROR"),
         ('{"message": "相机\\n断开"}', "相机 断开"),
         ('{"event_type": "MachineClosed", "payload": null}', "事件：机器关闭"),
         ('{"event_type": "OCRFailed", "payload": "模型执行失败"}', "事件：OCR 识别执行失败；模型执行失败"),
         ('{"event_type": "FutureEvent", "payload": {"message": "已保存的消息"}}', "事件：FutureEvent；已保存的消息"),
-        ('{"event_type": [], "session_errors": "错误字段格式", "message": {}}', "其他事件内容"),
+        ('{"event_type": [], "cycle_errors": "错误字段格式", "message": {}}', "其他事件内容"),
         ('{"other": [1, 2, 3]}', "其他事件内容"),
         ('["unknown", "structure"]', "其他事件内容"),
         ("null", "其他事件内容"),
@@ -294,7 +294,7 @@ def test_summary_supports_real_frequency_payload_and_preserves_raw_detail(
     event_id = abnormal_event_service.abnormal_event_repo.insert(300.0, "1", SESSION_ID, "迟到的频率读数", raw_json)
 
     # 列表使用真实读数，不把零值当成缺失，也不改写原因和内容。
-    events = abnormal_event_service.list_events(session_id=SESSION_ID)["events"]
+    events = abnormal_event_service.list_events(cycle_id=SESSION_ID)["events"]
     assert events[0]["payload_summary"] == "事件：收到频率读数；频率：0.0 Hz；频率仪：FM01"
     assert events[0]["reason"] == "迟到的频率读数"
     assert events[0]["payload_json"] == raw_json
@@ -337,7 +337,7 @@ def event_client(abnormal_event_service: AbnormalEventService, tmp_path: Path):
         tmp_path,
         token=token,
         machine_service=Mock(),
-        measurement_record_service=Mock(),
+        cycle_record_service=Mock(),
         abnormal_event_service=abnormal_event_service,
         runtime_host=RuntimeHost(tmp_path, lambda: {"machines": []}),
     )
@@ -365,13 +365,13 @@ def test_event_pages_share_filters_count_and_stable_order(abnormal_event_service
     first_page = abnormal_event_service.list_events("1", page=1, page_size=2)
     second_page = abnormal_event_service.list_events("1", page=2, page_size=2)
     assert (first_page["total"], first_page["total_pages"], first_page["page_size"]) == (3, 2, 2)
-    assert [event["session_id"] for event in first_page["events"]] == ["tie-new", "session-other"]
-    assert [event["session_id"] for event in second_page["events"]] == [SESSION_ID]
+    assert [event["cycle_id"] for event in first_page["events"]] == ["tie-new", "session-other"]
+    assert [event["cycle_id"] for event in second_page["events"]] == [SESSION_ID]
     assert first_page["events"][0]["payload_summary"] == "保留原始内容"
     assert first_page["events"][0]["payload_json"] == '{"message":"保留原始内容"}'
 
 
-def test_event_page_filters_before_offset_and_preserves_literal_session(abnormal_event_service: AbnormalEventService):
+def test_event_page_filters_before_offset_and_preserves_literal_cycle(abnormal_event_service: AbnormalEventService):
     """验证完整周期筛选先于分页偏移且参数不被解释成 SQL。
 
     Args:
@@ -382,7 +382,7 @@ def test_event_page_filters_before_offset_and_preserves_literal_session(abnormal
     """
     page = abnormal_event_service.list_events("1", SESSION_ID, page=1, page_size=1)
     assert page["total"] == 1
-    assert page["events"][0]["session_id"] == SESSION_ID
+    assert page["events"][0]["cycle_id"] == SESSION_ID
     assert abnormal_event_service.list_events("1", SESSION_ID, page=2, page_size=1)["events"] == []
     empty = abnormal_event_service.list_events("1' OR 1=1 --", page=1, page_size=1)
     assert empty == {"events": [], "total": 0, "page": 1, "page_size": 1, "total_pages": 1}
@@ -448,4 +448,4 @@ def test_event_page_honors_zero_and_exclusive_end(abnormal_event_service: Abnorm
     repository.insert(-1.0, "1", "before", "测试异常", "{}")
     page = repository.get_event_page("1", start_created_at=0.0, end_created_at=100.0, limit=1)
     assert page["total"] == 1
-    assert [event["session_id"] for event in page["events"]] == ["epoch"]
+    assert [event["cycle_id"] for event in page["events"]] == ["epoch"]

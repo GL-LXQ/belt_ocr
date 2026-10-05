@@ -11,7 +11,7 @@ const makeSnapshot = (sequence: number): Snapshot => ({
   started_at: null,
   failure: '',
   machines: [],
-  sessions: [],
+  cycles: [],
 })
 const envelope = (sequence: number) => ({
   success: true,

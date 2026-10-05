@@ -56,7 +56,7 @@ def run_ocr_worker(connection, config_path):
 
         # 持续接收整轮识别请求。
         while True:
-            kind, request_id, session_id, image_count = connection.recv()
+            kind, request_id, cycle_id, image_count = connection.recv()
             if kind != "recognize":
                 raise ValueError("未知 OCR 请求")
 

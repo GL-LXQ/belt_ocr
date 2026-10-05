@@ -1,4 +1,4 @@
-"""为当前测量周期生成模拟频率读数并发送事件。"""
+"""为当前周期生成模拟频率读数并发送事件。"""
 
 import asyncio
 import logging
@@ -39,7 +39,7 @@ class FrequencyAdapter:
         self.publish_event = publish_event
 
         # 初始化当前周期编号空位，由机器业务处理器在 START/CLOSE 时设置或清空。
-        self.active_session_id: str | None = None
+        self.active_cycle_id: str | None = None
 
     async def listen_measurements(self) -> None:
         """按配置间隔为当前周期生成并发送有效模拟频率。
@@ -52,7 +52,7 @@ class FrequencyAdapter:
                 None  # 持续发送 FrequencyMeasured 事件，直到任务取消
         """
         # 保存当前读取周期和已发送的读数数量。
-        reading_session_id: str | None = None
+        reading_cycle_id: str | None = None
         readings_sent = 0
 
         while True:
@@ -60,15 +60,15 @@ class FrequencyAdapter:
             await asyncio.sleep(self.config.frequency_interval_ms / 1000)
 
             # 空闲时清除上一个周期的读取进度。
-            session_id = self.active_session_id
-            if session_id is None:
-                reading_session_id = None
+            cycle_id = self.active_cycle_id
+            if cycle_id is None:
+                reading_cycle_id = None
                 readings_sent = 0
                 continue
 
             # 新周期从第一条频率重新读取。
-            if session_id != reading_session_id:
-                reading_session_id = session_id
+            if cycle_id != reading_cycle_id:
+                reading_cycle_id = cycle_id
                 readings_sent = 0
 
             # 每个周期发送三条频率后等待下一周期。
@@ -92,7 +92,7 @@ class FrequencyAdapter:
 
             # 组装带周期身份的频率读数。
             measurement = FrequencyMeasurement(
-                session_id=session_id,
+                cycle_id=cycle_id,
                 frequency_meter_serial=self.machine.frequency_meter_serial,
                 value_hz=value_hz,
             )
@@ -101,7 +101,7 @@ class FrequencyAdapter:
             event = RuntimeEvent(
                 EventType.FREQUENCY_MEASURED,
                 self.machine.machine_id,
-                session_id,
+                cycle_id,
                 measurement,
             )
             await self.publish_event(event)
@@ -109,9 +109,9 @@ class FrequencyAdapter:
 
             # 记录本轮已发送的频率读数。
             logger.debug(
-                "频率读数 machine_id=%s session_id=%s，第 %s 条，频率 %s Hz",
+                "频率读数 machine_id=%s cycle_id=%s，第 %s 条，频率 %s Hz",
                 self.machine.machine_id,
-                session_id,
+                cycle_id,
                 readings_sent,
                 value_hz,
             )

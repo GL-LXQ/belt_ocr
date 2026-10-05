@@ -198,7 +198,7 @@ async def test_desktop_handshake_sse_and_shutdown(tmp_path, shutdown_method):
         process_environment["__PYVENV_LAUNCHER__"] = sys.executable
 
     # 将本次测试日志写入独立临时文件。
-    diagnostic_log_path = tmp_path / "logs" / "measurement-timing.log"
+    diagnostic_log_path = tmp_path / "logs" / "cycle-timing.log"
     process_environment["BELTVISION_DIAGNOSTIC_LOG"] = str(diagnostic_log_path)
     process_environment["BELTVISION_LOG_DIRECTORY"] = str(tmp_path / "log")
     process_environment["PYTHONIOENCODING"] = "utf-8"
@@ -221,6 +221,7 @@ async def test_desktop_handshake_sse_and_shutdown(tmp_path, shutdown_method):
         assert line, (await process.stderr.read()).decode()
         handshake = json.loads(line)
         assert set(handshake) == {"protocol", "host", "port", "pid"}
+        assert handshake["protocol"] == 2
         assert handshake["pid"] == process.pid
         base_url = f"http://127.0.0.1:{handshake['port']}"
 
@@ -229,6 +230,7 @@ async def test_desktop_handshake_sse_and_shutdown(tmp_path, shutdown_method):
             assert (await client.get("/api/v1/health")).status_code == 401
             client.headers["Authorization"] = "Bearer " + token
             assert (await client.get("/api/v1/health")).json()["data"]["ready"]
+            assert (await client.get("/api/v1/health")).json()["data"]["protocol"] == 2
             async with client.stream("GET", "/api/v1/events", headers={"Last-Event-ID": "999999"}) as response:
                 assert response.status_code == 200
                 assert response.headers["content-type"].startswith("text/event-stream")
@@ -238,7 +240,7 @@ async def test_desktop_handshake_sse_and_shutdown(tmp_path, shutdown_method):
                 payload = json.loads((await anext(lines)).removeprefix("data: "))
                 assert payload["data"]["status"] == "stopped"
                 assert payload["data"]["machines"] == []
-                assert payload["data"]["sessions"] == []
+                assert payload["data"]["cycles"] == []
 
                 # 保持 SSE 连接打开，退出命令仍能主动结束长连接。
                 if shutdown_method == "command":

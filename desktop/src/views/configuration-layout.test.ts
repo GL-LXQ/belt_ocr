@@ -316,7 +316,7 @@ describe('系统配置分区布局', () => {
       started_at: null,
       sequence: 1,
       machines: [],
-      sessions: [],
+      cycles: [],
     } satisfies Snapshot
     await nextTick()
     expect(wrapper.text()).toContain('监测运行期间不能保存配置')

@@ -1,4 +1,4 @@
-"""提供共享测量记录服务的查询、统计和人工复核接口。"""
+"""提供共享周期记录服务的查询、统计和人工复核接口。"""
 
 import asyncio
 from datetime import date
@@ -10,25 +10,25 @@ from pydantic import JsonValue
 from src.api.models import ApiResult, ReviewInput
 from src.api.responses import make_response
 from src.result import Result
-from src.service.measurement_record_service import (
-    MeasurementRecordServiceError,
-    MeasurementReviewAlreadyCompletedError,
+from src.service.cycle_record_service import (
+    CycleRecordServiceError,
+    CycleReviewAlreadyCompletedError,
 )
 
 
-def create_measurement_record_router() -> APIRouter:
-    """创建复用应用共享服务的测量记录查询、统计和人工复核接口。
+def create_cycle_record_router() -> APIRouter:
+    """创建复用应用共享服务的周期记录查询、统计和人工复核接口。
 
     Args:
         无外部参数。
 
     Returns:
-        APIRouter()  # 已登记测量记录查询、统计和人工复核接口
+        APIRouter()  # 已登记周期记录查询、统计和人工复核接口
     """
     router = APIRouter()
 
     @router.get("/records", response_model=ApiResult[JsonValue], name="list_records")
-    async def list_measurement_records(
+    async def list_cycle_records(
         request: Request,
         review_status: Literal["normal", "pending", "reviewed"] | None = None,
         machine_id: str | None = None,
@@ -64,7 +64,7 @@ def create_measurement_record_router() -> APIRouter:
         # 在线程中查询记录，文字标准化继续由服务完成。
         try:
             record_page = await asyncio.to_thread(
-                request.app.state.measurement_record_service.list_records,
+                request.app.state.cycle_record_service.list_records,
                 review_status,
                 machine_id,
                 page,
@@ -76,7 +76,7 @@ def create_measurement_record_router() -> APIRouter:
                 text_length=text_length,
             )
             return make_response(Result.ok(record_page))
-        except MeasurementRecordServiceError as error:
+        except CycleRecordServiceError as error:
             return make_response(Result.error(str(error)))
 
     @router.get("/records/machines", response_model=ApiResult[JsonValue], name="record_machines")
@@ -91,13 +91,13 @@ def create_measurement_record_router() -> APIRouter:
         """
         # 在线程中查询业务数据，并转换预期服务错误。
         try:
-            machine_options = await asyncio.to_thread(request.app.state.measurement_record_service.list_record_machines)
+            machine_options = await asyncio.to_thread(request.app.state.cycle_record_service.list_record_machines)
             return make_response(Result.ok(machine_options))
-        except MeasurementRecordServiceError as error:
+        except CycleRecordServiceError as error:
             return make_response(Result.error(str(error)))
 
     @router.get("/records/summary", response_model=ApiResult[JsonValue], name="record_summary")
-    async def get_today_measurement_summary(request: Request):
+    async def get_today_cycle_summary(request: Request):
         """读取今天已入库记录和待复核数量。
 
         Args:
@@ -109,43 +109,43 @@ def create_measurement_record_router() -> APIRouter:
         # 在线程中查询业务数据，并转换预期服务错误。
         try:
             daily_summary = await asyncio.to_thread(
-                request.app.state.measurement_record_service.get_daily_summary,
+                request.app.state.cycle_record_service.get_daily_summary,
                 date.today(),
             )
             return make_response(Result.ok(daily_summary))
-        except MeasurementRecordServiceError as error:
+        except CycleRecordServiceError as error:
             return make_response(Result.error(str(error)))
 
-    @router.get("/records/{session_id}", response_model=ApiResult[JsonValue], name="record_detail")
-    async def get_measurement_record(session_id: str, request: Request):
-        """读取指定测量周期的详情。
+    @router.get("/records/{cycle_id}", response_model=ApiResult[JsonValue], name="record_detail")
+    async def get_cycle_record(cycle_id: str, request: Request):
+        """读取指定周期的详情。
 
         Args:
-            session_id: 测量周期编号。
+            cycle_id: 周期编号。
             request: 当前已认证请求。
 
         Returns:
             ApiResult(...)  # data.record 为业务记录详情
         """
-        # 在线程中读取测量详情。
+        # 在线程中读取周期详情。
         try:
             record_details = await asyncio.to_thread(
-                request.app.state.measurement_record_service.get_record_details,
-                session_id,
+                request.app.state.cycle_record_service.get_record_details,
+                cycle_id,
             )
-        except MeasurementRecordServiceError as error:
+        except CycleRecordServiceError as error:
             return make_response(Result.error(str(error)))
         # 查询不到记录时返回 HTTP 404。
         if record_details["record"] is None:
-            return make_response(Result.error("未找到测量记录。"), 404)
+            return make_response(Result.error("未找到周期记录。"), 404)
         return make_response(Result.ok(record_details))
 
-    @router.post("/records/{session_id}/review", response_model=ApiResult[JsonValue], name="review_record")
-    async def complete_measurement_review(session_id: str, review_input: ReviewInput, request: Request):
+    @router.post("/records/{cycle_id}/review", response_model=ApiResult[JsonValue], name="review_record")
+    async def complete_cycle_review(cycle_id: str, review_input: ReviewInput, request: Request):
         """保存人工复核结果，拒绝重复复核。
 
         Args:
-            session_id: 待复核周期编号。
+            cycle_id: 待复核周期编号。
             review_input: 可选人工修改文字。
             request: 当前已认证请求。
 
@@ -155,14 +155,14 @@ def create_measurement_record_router() -> APIRouter:
         # 在线程中保存复核，并保留重复复核的刷新标记。
         try:
             await asyncio.to_thread(
-                request.app.state.measurement_record_service.complete_review,
-                session_id,
+                request.app.state.cycle_record_service.complete_review,
+                cycle_id,
                 review_input.edited_text,
             )
             return make_response(Result.ok())
-        except MeasurementReviewAlreadyCompletedError as error:
+        except CycleReviewAlreadyCompletedError as error:
             return make_response(Result.error(str(error), data=True), 409)
-        except MeasurementRecordServiceError as error:
+        except CycleRecordServiceError as error:
             return make_response(Result.error(str(error)), 409)
 
     return router

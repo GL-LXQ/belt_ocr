@@ -66,6 +66,7 @@ def test_health_requires_token_and_trusted_origin(api_client):
     assert expired.headers["access-control-allow-origin"] == "http://localhost:1420"
     assert expired.json()["success"] is False
     assert api_client.get("/api/v1/health", headers=AUTH).json()["data"]["ready"] is True
+    assert api_client.get("/api/v1/health", headers=AUTH).json()["data"]["protocol"] == 2
     blocked = api_client.get("/api/v1/health", headers=dict(AUTH, Origin="https://attacker.example"))
     assert blocked.status_code == 403
     assert "access-control-allow-origin" not in blocked.headers
@@ -89,8 +90,8 @@ def test_business_routes_preserve_methods_paths_and_names(configuration_director
         ("GET", "/api/v1/records", "list_records"),
         ("GET", "/api/v1/records/machines", "record_machines"),
         ("GET", "/api/v1/records/summary", "record_summary"),
-        ("GET", "/api/v1/records/{session_id}", "record_detail"),
-        ("POST", "/api/v1/records/{session_id}/review", "review_record"),
+        ("GET", "/api/v1/records/{cycle_id}", "record_detail"),
+        ("POST", "/api/v1/records/{cycle_id}/review", "review_record"),
         ("GET", "/api/v1/abnormal-events", "abnormal_events"),
         ("GET", "/api/v1/abnormal-events/machines", "abnormal_machines"),
         ("GET", "/api/v1/abnormal-events/{event_id}", "abnormal_detail"),
@@ -120,7 +121,7 @@ def test_business_queries_use_shared_services_and_match_static_paths(api_client,
         None  # 查询保持认证要求，重复请求复用服务且命中正确入口
     """
     # 记录两个详情入口的调用。
-    record_service = api_client.app.state.measurement_record_service
+    record_service = api_client.app.state.cycle_record_service
     event_service = api_client.app.state.abnormal_event_service
     record_details = Mock(wraps=record_service.get_record_details)
     event_details = Mock(wraps=event_service.get_event)
@@ -130,9 +131,9 @@ def test_business_queries_use_shared_services_and_match_static_paths(api_client,
     # 逐个核对列表、机器选项和统计请求使用的共享服务。
     for service_name, method_name, path, result_field in (
         ("machine_service", "list_machines", "/api/v1/machines", "machines"),
-        ("measurement_record_service", "list_records", "/api/v1/records", "records"),
-        ("measurement_record_service", "list_record_machines", "/api/v1/records/machines", "machines"),
-        ("measurement_record_service", "get_daily_summary", "/api/v1/records/summary", "recognition_count"),
+        ("cycle_record_service", "list_records", "/api/v1/records", "records"),
+        ("cycle_record_service", "list_record_machines", "/api/v1/records/machines", "machines"),
+        ("cycle_record_service", "get_daily_summary", "/api/v1/records/summary", "recognition_count"),
         ("abnormal_event_service", "list_events", "/api/v1/abnormal-events", "events"),
         ("abnormal_event_service", "list_machine_ids", "/api/v1/abnormal-events/machines", "machine_ids"),
     ):
@@ -366,7 +367,7 @@ def test_unexpected_error_keeps_trusted_origin_and_private_cache_headers(configu
     with TestClient(
         application, base_url="http://127.0.0.1", client=("127.0.0.1", 1000), raise_server_exceptions=False,
     ) as client:
-        application.state.measurement_record_service.list_records = Mock(side_effect=RuntimeError("隔离未知故障"))
+        application.state.cycle_record_service.list_records = Mock(side_effect=RuntimeError("隔离未知故障"))
         response = client.get("/api/v1/records", headers=dict(AUTH, Origin="http://localhost:1420"))
     assert response.status_code == 500
     assert response.json()["success"] is False
@@ -426,7 +427,7 @@ async def test_application_lifespan_shares_services_and_waits_for_shutdown(confi
     from src.service.abnormal_event_service import AbnormalEventService
     from src.service.configuration_service import ConfigurationService
     from src.service.machine_service import MachineService
-    from src.service.measurement_record_service import MeasurementRecordService
+    from src.service.cycle_record_service import CycleRecordService
 
     # 普通应用启动不得创建连接设备和初始化 OCR 的运行时。
     initialize_runtime = Mock(side_effect=AssertionError("普通启动不应创建运行时"))
@@ -438,7 +439,7 @@ async def test_application_lifespan_shares_services_and_waits_for_shutdown(confi
     await lifecycle.__aenter__()
     host = application.state.runtime_host
     assert isinstance(application.state.machine_service, MachineService)
-    assert isinstance(application.state.measurement_record_service, MeasurementRecordService)
+    assert isinstance(application.state.cycle_record_service, CycleRecordService)
     assert isinstance(application.state.abnormal_event_service, AbnormalEventService)
     assert isinstance(application.state.configuration_service, ConfigurationService)
     assert host.machine_reader == application.state.machine_service.list_machines
@@ -488,7 +489,7 @@ def test_evidence_uses_shared_measurement_service_and_authentication(api_client,
     Returns:
         None  # 未认证不查记录，已认证访问共享服务的授权目录
     """
-    service = api_client.app.state.measurement_record_service
+    service = api_client.app.state.cycle_record_service
     service.get_record = Mock(return_value={"record": {"evidence_directory": str(tmp_path)}})
     url = "/api/v1/records/session-one/evidence"
     assert api_client.get(url).status_code == 401
@@ -512,13 +513,13 @@ def test_review_and_abnormal_handling_remain_available_during_monitoring(api_cli
     Returns:
         None  # 两种人工操作真实落库，复核重复和缺失目标保留刷新标记
     """
-    # 写入待复核的测量记录。
-    record_service = api_client.app.state.measurement_record_service
-    database_path = record_service.measurement_record_repo.database_path
+    # 写入待复核的周期记录。
+    record_service = api_client.app.state.cycle_record_service
+    database_path = record_service.cycle_record_repo.database_path
     with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute(
-            "INSERT INTO measurement_records "
-            "(session_id, machine_id, start_time, finish_time, recognized_lines, evidence_directory, needs_review) "
+            "INSERT INTO cycle_records "
+            "(cycle_id, machine_id, start_time, finish_time, recognized_lines, evidence_directory, needs_review) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
             ("review-session", "1", "2026-10-01T00:00:00+00:00", "2026-10-01T00:01:00+00:00", '["ABC"]', "", 1),
         )
@@ -545,8 +546,8 @@ def test_review_and_abnormal_handling_remain_available_during_monitoring(api_cli
         assert event_service.get_event(event_id)["event"]["handled_at"] is not None
 
         # 重复复核和缺失记录继续返回原有刷新标记。
-        for session_id in ("review-session", "missing-session"):
-            response = api_client.post(f"/api/v1/records/{session_id}/review", json={}, headers=AUTH)
+        for cycle_id in ("review-session", "missing-session"):
+            response = api_client.post(f"/api/v1/records/{cycle_id}/review", json={}, headers=AUTH)
             assert response.status_code == 409
             assert response.json() == {
                 "success": False,

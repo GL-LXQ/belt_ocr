@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from src.camera.hikrobot_sdk import CameraFrame, MvsError
-from src.models import MeasurementFrame
+from src.models import CycleFrame
 
 
 logger = logging.getLogger(__name__)
@@ -22,7 +22,7 @@ class EvidenceWriteError(RuntimeError):
 
 def save_evidence_images(
     evidence_directory: Path,
-    evidence_frames: tuple[MeasurementFrame, ...],
+    evidence_frames: tuple[CycleFrame, ...],
     encode_image: Callable[[CameraFrame], bytes],
 ) -> None:
     """逐帧编码并保存证据图片，失败时清理本次新建的图片。

@@ -8,7 +8,7 @@ import pytest
 
 from src.camera.hikrobot_sdk import CameraFrame
 from src.evidence_storage import EvidenceWriteError, save_evidence_image, save_evidence_images
-from src.models import MeasurementFrame
+from src.models import CycleFrame
 
 
 @pytest.mark.parametrize("cleanup_failure", [False, True])
@@ -31,8 +31,8 @@ def test_image_failure_cleans_only_new_paths(tmp_path, monkeypatch, caplog, clea
     existing_path = evidence_directory / "frame-5.jpg"
     existing_path.write_bytes(b"existing-image")
     evidence_frames = tuple(
-        MeasurementFrame(
-            session_id="session-1",
+        CycleFrame(
+            cycle_id="session-1",
             capture_id="capture-1",
             camera_serial="camera-1",
             frame_id=frame_id,

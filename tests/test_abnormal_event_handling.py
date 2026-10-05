@@ -36,7 +36,7 @@ def open_service_client(service: AbnormalEventService):
         directory,
         token=TOKEN,
         machine_service=Mock(),
-        measurement_record_service=Mock(),
+        cycle_record_service=Mock(),
         abnormal_event_service=service,
         runtime_host=RuntimeHost(directory, lambda: {"machines": []}),
     )
@@ -116,7 +116,7 @@ def test_old_schema_migration_preserves_rows_and_can_repeat(tmp_path: Path, has_
     with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute(
             "CREATE TABLE abnormal_events (abnormal_event_id INTEGER PRIMARY KEY AUTOINCREMENT, "
-            "created_at REAL NOT NULL, machine_id TEXT, session_id TEXT, "
+            "created_at REAL NOT NULL, machine_id TEXT, cycle_id TEXT, "
             "reason TEXT NOT NULL, payload_json TEXT NOT NULL)"
         )
         connection.execute("CREATE INDEX old_event_machine_index ON abnormal_events(machine_id)")
@@ -151,7 +151,7 @@ def test_old_schema_migration_preserves_rows_and_can_repeat(tmp_path: Path, has_
         "abnormal_event_id": 41,
         "created_at": 123.25,
         "machine_id": None,
-        "session_id": None,
+        "cycle_id": None,
         "reason": "历史原始原因",
         "payload_json": RAW_PAYLOAD,
         "handled_at": None,
@@ -216,7 +216,7 @@ def test_repo_mark_undo_and_remark_preserve_original_event(handling_repo: Abnorm
     assert reopened.get_event(neighbor_id) == neighbor
     with closing(sqlite3.connect(handling_repo.database_path)) as connection:
         row = connection.execute(
-            "SELECT created_at, machine_id, session_id, reason, payload_json, handled_at "
+            "SELECT created_at, machine_id, cycle_id, reason, payload_json, handled_at "
             "FROM abnormal_events WHERE abnormal_event_id = ?",
             (event_id,),
         ).fetchone()
@@ -291,13 +291,13 @@ def test_composed_filters_apply_before_pagination_in_every_layer(handling_repo: 
     target_ids = []
     for timestamp in (start_timestamp, start_timestamp + 3600, start_timestamp + 3600, end_timestamp - 0.001):
         target_ids.append(handling_repo.insert(timestamp, "1", "target-session", "目标事件", RAW_PAYLOAD))
-    for timestamp, machine_id, session_id in (
+    for timestamp, machine_id, cycle_id in (
         (start_timestamp - 0.001, "1", "target-session"),
         (end_timestamp, "1", "target-session"),
         (start_timestamp + 3600, "2", "target-session"),
         (start_timestamp + 3600, "1", "other-session"),
     ):
-        event_id = handling_repo.insert(timestamp, machine_id, session_id, "排除事件", "{}")
+        event_id = handling_repo.insert(timestamp, machine_id, cycle_id, "排除事件", "{}")
         handling_repo.set_handling_status(event_id, "handled", 50.0)
 
     # 保留一条待处理记录，其余目标记录设置为已处理。
@@ -306,7 +306,7 @@ def test_composed_filters_apply_before_pagination_in_every_layer(handling_repo: 
     expected_ids = list(reversed(target_ids[:3]))
     repo_filters = {
         "machine_id": "1",
-        "session_id": "target-session",
+        "cycle_id": "target-session",
         "start_created_at": start_timestamp,
         "end_created_at": end_timestamp,
         "handling_status": "handled",
@@ -328,7 +328,7 @@ def test_composed_filters_apply_before_pagination_in_every_layer(handling_repo: 
     service = AbnormalEventService(handling_repo)
     service_filters = {
         "machine_id": "1",
-        "session_id": "target-session",
+        "cycle_id": "target-session",
         "start_date": selected_date,
         "end_date": selected_date,
     }
@@ -344,7 +344,7 @@ def test_composed_filters_apply_before_pagination_in_every_layer(handling_repo: 
     with open_service_client(service) as client:
         response = client.get("/api/v1/abnormal-events", params={
             "machine_id": " 1 ",
-            "session_id": " target-session ",
+            "cycle_id": " target-session ",
             "start_date": selected_date.isoformat(),
             "end_date": selected_date.isoformat(),
             "handling_status": "handled",
@@ -673,7 +673,7 @@ def test_api_rejects_invalid_list_status_without_querying(handling_status: objec
 
 
 @pytest.mark.parametrize("handling_status", ["pending", "handled"])
-def test_api_composes_status_machine_session_and_date_filters(
+def test_api_composes_status_machine_cycle_and_date_filters(
     handling_client: TestClient,
     handling_status: str,
 ) -> None:
@@ -693,13 +693,13 @@ def test_api_composes_status_machine_session_and_date_filters(
     end_timestamp = datetime.combine(selected_date + timedelta(days=1), time.min).timestamp()
     target_id = repository.insert(start_timestamp, "1", "target-session", "目标原因", RAW_PAYLOAD)
     all_ids = [target_id]
-    for timestamp, machine_id, session_id in (
+    for timestamp, machine_id, cycle_id in (
         (start_timestamp - 0.001, "1", "target-session"),
         (end_timestamp, "1", "target-session"),
         (start_timestamp, "2", "target-session"),
         (start_timestamp, "1", "other-session"),
     ):
-        all_ids.append(repository.insert(timestamp, machine_id, session_id, "排除事件", "{}"))
+        all_ids.append(repository.insert(timestamp, machine_id, cycle_id, "排除事件", "{}"))
 
     # 设置目标状态，并加入只在状态上不同的记录。
     if handling_status == "handled":
@@ -712,7 +712,7 @@ def test_api_composes_status_machine_session_and_date_filters(
     # 通过实际请求验证所有过滤参数及筛选后的分页数量。
     response = handling_client.get("/api/v1/abnormal-events", headers=AUTH, params={
         "machine_id": " 1 ",
-        "session_id": " target-session ",
+        "cycle_id": " target-session ",
         "start_date": selected_date.isoformat(),
         "end_date": selected_date.isoformat(),
         "handling_status": handling_status,

@@ -10,9 +10,9 @@ from src.service.abnormal_event_service import (
     AbnormalEventServiceError,
 )
 from src.service.machine_service import MachineService, MachineServiceError
-from src.service.measurement_record_service import (
-    MeasurementRecordService,
-    MeasurementRecordServiceError,
+from src.service.cycle_record_service import (
+    CycleRecordService,
+    CycleRecordServiceError,
 )
 
 
@@ -36,8 +36,8 @@ def test_machine_list_hides_database_message() -> None:
     assert str(captured_error.value) == "机器列表读取失败。"
 
 
-def test_measurement_record_list_hides_database_message() -> None:
-    """验证测量记录数据库故障只返回业务提示。
+def test_cycle_record_list_hides_database_message() -> None:
+    """验证周期记录数据库故障只返回业务提示。
 
     Args:
         无外部参数。
@@ -45,16 +45,16 @@ def test_measurement_record_list_hides_database_message() -> None:
     Returns:
         None  # 历史记录错误不包含数据库原文
     """
-    # 设置测量记录 Repo 的数据库故障。
-    measurement_record_repo = Mock()
-    measurement_record_repo.get_record_page.side_effect = sqlite3.OperationalError(
+    # 设置周期记录 Repo 的数据库故障。
+    cycle_record_repo = Mock()
+    cycle_record_repo.get_record_page.side_effect = sqlite3.OperationalError(
         "database is locked"
     )
-    measurement_record_service = MeasurementRecordService(measurement_record_repo)
+    cycle_record_service = CycleRecordService(cycle_record_repo)
 
-    # 核对测量记录服务的对外提示。
-    with pytest.raises(MeasurementRecordServiceError) as captured_error:
-        measurement_record_service.list_records()
+    # 核对周期记录服务的对外提示。
+    with pytest.raises(CycleRecordServiceError) as captured_error:
+        cycle_record_service.list_records()
     assert str(captured_error.value) == "历史记录读取失败。"
 
 

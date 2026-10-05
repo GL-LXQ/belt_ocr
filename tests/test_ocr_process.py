@@ -299,7 +299,7 @@ def test_process_fault_is_sticky_and_has_request_identity(tmp_path, mode):
         manager.initialize()
         with pytest.raises(OcrProcessError) as caught:
             recognize(manager)
-        assert caught.value.session_id == "session-1"
+        assert caught.value.cycle_id == "session-1"
         assert caught.value.machine_id == "machine-1"
         assert caught.value.phase == "execution"
         assert "Traceback" not in str(caught.value)
@@ -336,7 +336,7 @@ def test_hard_deadline_covers_inference_and_blocked_large_send(tmp_path, mode):
             recognize(manager, timeout=0.2, size=40 * 1024 * 1024 if mode == "no_read" else 4)
         assert caught.value.timed_out
         assert caught.value.traceback_text is None
-        assert caught.value.session_id == "session-1"
+        assert caught.value.cycle_id == "session-1"
         assert time.monotonic() - started < 3
     finally:
         assert_closed(manager)
@@ -451,7 +451,7 @@ def test_idle_crash_reports_without_next_request(tmp_path):
         os.kill(manager.process_id, signal.SIGTERM)
         assert notified.wait(3)
         assert manager.failure.phase == "idle"
-        assert manager.failure.session_id is None
+        assert manager.failure.cycle_id is None
     finally:
         assert_closed(manager)
 
@@ -473,18 +473,18 @@ async def test_waiting_cycle_cannot_abort_real_owner(tmp_path, cancel_waiter):
     recognizer.ocr_process = manager
     await run_blocking_operation(recognizer.initialize)
 
-    async def perform_cycle(session_id, wait_seconds):
+    async def perform_cycle(cycle_id, wait_seconds):
         """通过现有共享锁执行一次真实请求。
 
         Args:
-            session_id: 本轮编号。
+            cycle_id: 本轮编号。
             wait_seconds: 排队期限。
 
         Returns:
             list  # 本轮图像结果
         """
         async with recognizer.acquire_ocr_access(wait_seconds):
-            with recognizer.request_ocr("1", session_id, 3):
+            with recognizer.request_ocr("1", cycle_id, 3):
                 return await run_blocking_operation(manager.recognize_images, [("frame", 1, 1, b"a")])
 
     owner = asyncio.create_task(perform_cycle("A", 1))
@@ -499,7 +499,7 @@ async def test_waiting_cycle_cannot_abort_real_owner(tmp_path, cancel_waiter):
             await waiter
         assert not owner.done()
         assert manager.failure is None
-        assert manager._session_id == "A"
+        assert manager._cycle_id == "A"
         (tmp_path / "release").touch()
         assert (await owner)[0]["pid"] == manager.process_id
     finally:
@@ -526,7 +526,7 @@ def test_deadline_registered_before_executor_submission(tmp_path):
             assert notified.wait(2)
             with pytest.raises(OcrProcessError):
                 manager.recognize_images([("frame", 1, 1, b"a")])
-        assert manager.failure.session_id == "executor-wait"
+        assert manager.failure.cycle_id == "executor-wait"
         assert manager.failure.timed_out
     finally:
         assert_closed(manager)
@@ -549,7 +549,7 @@ def test_multiple_images_share_one_deadline(tmp_path):
                 manager.recognize_images([("first", 1, 1, b"a"), ("second", 1, 1, b"b")])
         assert caught.value.timed_out
         assert caught.value.traceback_text is None
-        assert caught.value.session_id == "whole-round"
+        assert caught.value.cycle_id == "whole-round"
     finally:
         assert_closed(manager)
 
@@ -599,7 +599,7 @@ async def test_monitor_stop_drains_real_ocr_and_app_exit_aborts(tmp_path, applic
         None  # 两种停止均安全收尾且主动中止不误报模型故障
     """
     from dataclasses import replace
-    from src.enums import SessionState
+    from src.enums import CycleState
     from src.models import FrequencyMeasurement
     from test_machine_direct_storage import create_background_runtime, read_abnormal_events
 
@@ -616,27 +616,27 @@ async def test_monitor_stop_drains_real_ocr_and_app_exit_aborts(tmp_path, applic
     await run_blocking_operation(recognizer.initialize)
     original_recognize = recognizer.recognize_qualified_frames.side_effect
 
-    def recognize_before_business_result(session_id, measurement_frames, qualified_frames):
+    def recognize_before_business_result(cycle_id, cycle_frames, qualified_frames):
         """先通过真实 IPC 完成推理，再使用既有测试业务结果。
 
         Args:
-            session_id: 本轮编号。
-            measurement_frames: 本轮全部证据帧。
+            cycle_id: 本轮编号。
+            cycle_frames: 本轮全部证据帧。
             qualified_frames: 本轮合格帧。
 
         Returns:
             OCRResult(...)  # 继续经过真实保存流程的结果
         """
         manager.recognize_images([("frame", 1, 1, b"a")])
-        return original_recognize(session_id, measurement_frames, qualified_frames)
+        return original_recognize(cycle_id, cycle_frames, qualified_frames)
 
     recognizer.recognize_qualified_frames.side_effect = recognize_before_business_result
     try:
-        # 启动一轮测量，等待实际推理开始后正常关闭周期。
+        # 启动一轮周期，等待实际推理开始后正常关闭周期。
         await runtime.handle_start("1")
-        session = machine.active_session
+        cycle = machine.active_cycle
         await asyncio.to_thread(wait_for_file, tmp_path / "entered")
-        session.measurement_frequencies = [FrequencyMeasurement(session.session_id, "meter-1", 50.0)]
+        cycle.measurement_frequencies = [FrequencyMeasurement(cycle.cycle_id, "meter-1", 50.0)]
         await runtime.handle_close("1")
         assert not manager._abort.is_set()
 
@@ -653,12 +653,12 @@ async def test_monitor_stop_drains_real_ocr_and_app_exit_aborts(tmp_path, applic
         # 核对停止监测可保存结果，退出应用则中止 OCR，且均完成资源清理。
         assert runtime.failure is None
         assert not runtime.cleanup_failed
-        assert session.state == (SessionState.FAILED if application_exit else SessionState.COMMITTED)
+        assert cycle.state == (CycleState.FAILED if application_exit else CycleState.COMMITTED)
         events = read_abnormal_events(runtime.database)
         assert len(events) == (1 if application_exit else 0)
         if application_exit:
             assert events[0][2] == "应用退出，OCR 已中止"
-        assert not machine.cycles
+        assert not machine.cycle_contexts
         assert not manager._supervisor.is_alive()
     finally:
         (tmp_path / "release").touch()
@@ -685,7 +685,7 @@ async def test_real_spawn_keeps_parent_heartbeat_and_capture_schedule(tmp_path):
     try:
         await asyncio.to_thread(wait_for_file, tmp_path / "entered")
         await runtime.handle_start("1")
-        capture = machine.cycles[machine.active_session_id].capture_task
+        capture = machine.cycle_contexts[machine.active_cycle_id].capture_task
         async with asyncio.timeout(2):
             # 心跳持续推进后再核对采集，避免依赖采集完成的瞬间。
             for heartbeat_index in range(10):

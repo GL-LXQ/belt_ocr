@@ -27,7 +27,7 @@ defineEmits<{ retry: [] }>()
       {{
         error ||
         description ||
-        (loading ? '正在从本地服务同步数据…' : '尝试调整筛选条件，或等待新的测量完成。')
+        (loading ? '正在从本地服务同步数据…' : '尝试调整筛选条件，或等待新的周期完成。')
       }}
     </p>
     <button v-if="error" class="button secondary" @click="$emit('retry')">

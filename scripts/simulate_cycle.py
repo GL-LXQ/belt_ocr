@@ -1,4 +1,4 @@
-"""使用本地测试图片运行一轮开发用测量。"""
+"""使用本地测试图片运行一轮开发用周期。"""
 
 import argparse
 import asyncio
@@ -27,8 +27,8 @@ from src.frequency_adapter import FrequencyAdapter
 from src.runtime.machine_runtime import MachineRuntime
 from src.models import FrequencyMeasurement, RuntimeEvent
 from src.repo.machine_repo import MachineRepo
-from src.repo.measurement_record_repo import MeasurementRecordRepo
-from src.service.measurement_record_service import MeasurementRecordService
+from src.repo.cycle_record_repo import CycleRecordRepo
+from src.service.cycle_record_service import CycleRecordService
 from src.text_recognizer import TextRecognizer
 from src.async_utils import run_blocking_operation
 
@@ -168,8 +168,8 @@ class SimulatedCameraSdk:
         return image_data.tobytes()
 
 
-async def run_measurement_simulation(scenario: str) -> dict:
-    """按正式事件顺序识别测试图片并保存一轮测量结果。
+async def run_cycle_simulation(scenario: str) -> dict:
+    """按正式事件顺序识别测试图片并保存一轮周期结果。
 
     Args:
         scenario: normal 或 review 测试场景。
@@ -177,7 +177,7 @@ async def run_measurement_simulation(scenario: str) -> dict:
     Returns:
         返回示例：
             {
-                "session_id": "abc123",  # 本轮唯一周期编号
+                "cycle_id": "abc123",  # 本轮唯一周期编号
                 "machine_id": "1",  # 所选机器编号
                 "recognized_lines": ("ABC",),  # 标准化后的正式识别文字
                 "needs_review": False,  # 历史记录复核状态
@@ -254,7 +254,7 @@ async def run_measurement_simulation(scenario: str) -> dict:
 
         def notify_progress(
             machine_id: str,
-            session_id: str,
+            cycle_id: str,
             stage: ProgressStage,
             status: ProgressStatus,
         ) -> None:
@@ -262,8 +262,8 @@ async def run_measurement_simulation(scenario: str) -> dict:
 
             Args:
                 machine_id: 进度所属机器编号。
-                session_id: 进度所属周期编号。
-                stage: 当前测量阶段。
+                cycle_id: 进度所属周期编号。
+                stage: 当前周期阶段。
                 status: 当前阶段状态。
 
             Returns:
@@ -294,7 +294,7 @@ async def run_measurement_simulation(scenario: str) -> dict:
             fatal_errors.append(error)
             ocr_failed.set()
 
-        # 创建模拟相机、频率适配器和共用同一事件队列的测量处理器。
+        # 创建模拟相机、频率适配器和共用同一事件队列的周期处理器。
         camera = Camera(
             machine_config.machine_id,
             machine_config.machine_name,
@@ -322,14 +322,14 @@ async def run_measurement_simulation(scenario: str) -> dict:
         machine.initialized = True
         worker_task = asyncio.create_task(machine.listen_events())
 
-        # 发送 START 事件并取得新建的测量周期。
+        # 发送 START 事件并取得新建的周期。
         await publish_and_wait(RuntimeEvent(
             EventType.MACHINE_STARTED, machine_config.machine_id
         ))
-        session = machine.active_session
-        if session is None:
-            raise RuntimeError("模拟 START 未创建测量周期")
-        session_id = session.session_id
+        cycle = machine.active_cycle
+        if cycle is None:
+            raise RuntimeError("模拟 START 未创建周期")
+        cycle_id = cycle.cycle_id
         # 等待 OCR 完成或失败，同时检查机器事件任务是否提前退出。
         ocr_ready_task = asyncio.create_task(ocr_completed.wait())
         ocr_failed_task = asyncio.create_task(ocr_failed.wait())
@@ -356,7 +356,7 @@ async def run_measurement_simulation(scenario: str) -> dict:
             )
 
         # 核对本轮真实 OCR 终选结果与目标场景一致。
-        ocr_result = session.ocr_result
+        ocr_result = cycle.ocr_result
         if ocr_result is None:
             raise RuntimeError("真实 OCR 未产生本轮结果")
         if scenario == "normal" and ocr_result.review_reason is not None:
@@ -365,37 +365,37 @@ async def run_measurement_simulation(scenario: str) -> dict:
             raise RuntimeError("待复核场景实际没有产生 OCR 复核原因")
         ocr_review_reason = ocr_result.review_reason
 
-        # 发送有效频率，并确认它已进入当前测量。
+        # 发送有效频率，并确认它已进入当前周期。
         measurement = FrequencyMeasurement(
-            session_id, machine_config.frequency_meter_serial, 50.0
+            cycle_id, machine_config.frequency_meter_serial, 50.0
         )
         await publish_and_wait(RuntimeEvent(
             EventType.FREQUENCY_MEASURED,
             machine_config.machine_id,
-            session_id,
+            cycle_id,
             measurement,
         ))
-        if session.measurement_frequencies[-1] != measurement:
-            raise RuntimeError("模拟频率未进入本轮测量")
-        # 发送 CLOSE 事件，正常结束本轮测量。
+        if cycle.measurement_frequencies[-1] != measurement:
+            raise RuntimeError("模拟频率未进入本轮周期")
+        # 发送 CLOSE 事件，正常结束本轮周期。
         await publish_and_wait(RuntimeEvent(
-            EventType.MACHINE_CLOSED, machine_config.machine_id, session_id
+            EventType.MACHINE_CLOSED, machine_config.machine_id, cycle_id
         ))
 
         # 等待本轮后台保存完成后再读取正式记录。
-        cycle = machine.cycles.get(session_id)
-        if cycle is not None and cycle.result_storage_task is not None:
-            await cycle.result_storage_task
+        cycle_context = machine.cycle_contexts.get(cycle_id)
+        if cycle_context is not None and cycle_context.result_storage_task is not None:
+            await cycle_context.result_storage_task
         if fatal_errors:
             raise fatal_errors[0]
 
-        # 读取刚保存的测量记录。
-        measurement_record_service = MeasurementRecordService(
-            MeasurementRecordRepo(config.database_path)
+        # 读取刚保存的周期记录。
+        cycle_record_service = CycleRecordService(
+            CycleRecordRepo(config.database_path)
         )
-        record = measurement_record_service.get_record(session_id)["record"]
+        record = cycle_record_service.get_record(cycle_id)["record"]
         if record is None:
-            raise RuntimeError("测量记录没有写入业务库")
+            raise RuntimeError("周期记录没有写入业务库")
         # 核对复核状态、最终频率和 JPG 证据是否与场景一致。
         evidence_directory = Path(record["evidence_directory"])
         evidence_paths = sorted(evidence_directory.glob("*.jpg"))
@@ -416,7 +416,7 @@ async def run_measurement_simulation(scenario: str) -> dict:
 
         # 输出刚完成的周期结果供历史页面核对。
         return {
-            "session_id": session_id,
+            "cycle_id": cycle_id,
             "machine_id": record["machine_id"],
             "recognized_lines": record["recognized_lines"],
             "needs_review": record["needs_review"],
@@ -453,11 +453,11 @@ def run_simulation_cli() -> None:
         返回示例：
             None  # 本轮结果已打印，失败时抛出异常
     """
-    argument_parser = argparse.ArgumentParser(description="使用真实 OCR 模拟一轮测量")
+    argument_parser = argparse.ArgumentParser(description="使用真实 OCR 模拟一轮周期")
     argument_parser.add_argument("scenario", choices=("normal", "review"))
     arguments = argument_parser.parse_args()
-    result = asyncio.run(run_measurement_simulation(arguments.scenario))
-    print(f"Session ID：{result['session_id']}")
+    result = asyncio.run(run_cycle_simulation(arguments.scenario))
+    print(f"周期编号：{result['cycle_id']}")
     print(f"机器编号：{result['machine_id']}")
     print(f"OCR 结果：{result['recognized_lines']}")
     print(f"状态：{'待复核' if result['needs_review'] else '正常'}")

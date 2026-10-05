@@ -6,23 +6,23 @@ from pathlib import Path
 
 import pytest
 
-from src.repo.measurement_record_repo import MeasurementRecordRepo
+from src.repo.cycle_record_repo import CycleRecordRepo
 
 
 EXPECTED_INDEX_COLUMNS = {
-    "idx_measurement_records_finish_session": [
+    "idx_cycle_records_finish_cycle": [
         ("finish_time", 1),
-        ("session_id", 1),
+        ("cycle_id", 1),
     ],
-    "idx_measurement_records_machine_finish_session": [
+    "idx_cycle_records_machine_finish_cycle": [
         ("machine_id", 0),
         ("finish_time", 1),
-        ("session_id", 1),
+        ("cycle_id", 1),
     ],
 }
 
 
-def assert_measurement_indexes(connection: sqlite3.Connection) -> None:
+def assert_cycle_indexes(connection: sqlite3.Connection) -> None:
     """核对两个查询索引的键列、排序方向和非唯一属性。
 
     Args:
@@ -33,7 +33,7 @@ def assert_measurement_indexes(connection: sqlite3.Connection) -> None:
             None  # 两个查询索引的完整定义已核对
     """
     # 核对查询索引数量、非唯一属性和完整索引属性。
-    indexes = connection.execute("PRAGMA index_list(measurement_records)").fetchall()
+    indexes = connection.execute("PRAGMA index_list(cycle_records)").fetchall()
     query_indexes = {index[1]: index for index in indexes if index[3] == "c"}
     assert set(query_indexes) == set(EXPECTED_INDEX_COLUMNS)
     for index_name, expected_columns in EXPECTED_INDEX_COLUMNS.items():
@@ -54,13 +54,13 @@ def assert_measurement_indexes(connection: sqlite3.Connection) -> None:
         ("new", None),
         ("complete", None),
         ("without_review_columns", None),
-        ("complete", "idx_measurement_records_finish_session"),
-        ("complete", "idx_measurement_records_machine_finish_session"),
-        ("without_review_columns", "idx_measurement_records_finish_session"),
-        ("without_review_columns", "idx_measurement_records_machine_finish_session"),
+        ("complete", "idx_cycle_records_finish_cycle"),
+        ("complete", "idx_cycle_records_machine_finish_cycle"),
+        ("without_review_columns", "idx_cycle_records_finish_cycle"),
+        ("without_review_columns", "idx_cycle_records_machine_finish_cycle"),
     ],
 )
-def test_initialize_measurement_indexes(
+def test_initialize_cycle_indexes(
     tmp_path: Path,
     table_state: str,
     existing_index: str | None,
@@ -84,8 +84,8 @@ def test_initialize_measurement_indexes(
         if table_state != "new":
             # 按原始生产表结构创建尚未添加查询索引的旧表。
             connection.execute("""
-                CREATE TABLE measurement_records (
-                    session_id TEXT PRIMARY KEY,
+                CREATE TABLE cycle_records (
+                    cycle_id TEXT PRIMARY KEY,
                     machine_id TEXT NOT NULL,
                     start_time TEXT NOT NULL,
                     finish_time TEXT NOT NULL,
@@ -101,16 +101,16 @@ def test_initialize_measurement_indexes(
             # 完整旧表包含两个人工复核字段。
             if table_state == "complete":
                 connection.execute(
-                    "ALTER TABLE measurement_records ADD COLUMN reviewed_at TEXT"
+                    "ALTER TABLE cycle_records ADD COLUMN reviewed_at TEXT"
                 )
                 connection.execute(
-                    "ALTER TABLE measurement_records ADD COLUMN reviewed_lines TEXT"
+                    "ALTER TABLE cycle_records ADD COLUMN reviewed_lines TEXT"
                 )
 
             # 写入正常、待复核和可保存人工结论的旧记录。
             connection.executemany(
-                "INSERT INTO measurement_records "
-                "(session_id, machine_id, start_time, finish_time, recognized_lines, "
+                "INSERT INTO cycle_records "
+                "(cycle_id, machine_id, start_time, finish_time, recognized_lines, "
                 "final_frequency_hz, evidence_directory, needs_review, review_reason) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
@@ -132,16 +132,16 @@ def test_initialize_measurement_indexes(
             # 为完整旧表保存一条已复核记录。
             if table_state == "complete":
                 connection.execute(
-                    "UPDATE measurement_records SET reviewed_at = ?, "
-                    "reviewed_lines = ? WHERE session_id = ?",
+                    "UPDATE cycle_records SET reviewed_at = ?, "
+                    "reviewed_lines = ? WHERE cycle_id = ?",
                     ("2026-09-27T09:00:00+00:00", '["人工文字"]', "session-2"),
                 )
 
             # 保存全部原字段和原记录供初始化后逐项核对。
-            columns = connection.execute("PRAGMA table_info(measurement_records)")
+            columns = connection.execute("PRAGMA table_info(cycle_records)")
             original_columns = [column[1] for column in columns]
             original_records = connection.execute(
-                "SELECT * FROM measurement_records ORDER BY session_id"
+                "SELECT * FROM cycle_records ORDER BY cycle_id"
             ).fetchall()
 
         # 模拟只完成一个索引的旧库。
@@ -152,23 +152,23 @@ def test_initialize_measurement_indexes(
             )
             connection.execute(
                 f"CREATE INDEX {existing_index} "
-                f"ON measurement_records ({index_columns})"
+                f"ON cycle_records ({index_columns})"
             )
 
     # 关闭旧库连接后初始化，再验证当前连接内的重复初始化。
     with closing(sqlite3.connect(database_path)) as connection, connection:
-        MeasurementRecordRepo.create_table(connection)
-        assert_measurement_indexes(connection)
-        MeasurementRecordRepo.create_table(connection)
-        assert_measurement_indexes(connection)
+        CycleRecordRepo.create_table(connection)
+        assert_cycle_indexes(connection)
+        CycleRecordRepo.create_table(connection)
+        assert_cycle_indexes(connection)
 
     # 重开连接后再次初始化并核对持久化字段和索引。
     with closing(sqlite3.connect(database_path)) as connection, connection:
-        MeasurementRecordRepo.create_table(connection)
-        assert_measurement_indexes(connection)
+        CycleRecordRepo.create_table(connection)
+        assert_cycle_indexes(connection)
         columns = {
             column[1]
-            for column in connection.execute("PRAGMA table_info(measurement_records)")
+            for column in connection.execute("PRAGMA table_info(cycle_records)")
         }
         assert {"reviewed_at", "reviewed_lines"} <= columns
 
@@ -176,17 +176,17 @@ def test_initialize_measurement_indexes(
         if original_columns:
             saved_records = connection.execute(
                 f"SELECT {', '.join(original_columns)} "
-                "FROM measurement_records ORDER BY session_id"
+                "FROM cycle_records ORDER BY cycle_id"
             ).fetchall()
             assert saved_records == original_records
         else:
             assert connection.execute(
-                "SELECT COUNT(*) FROM measurement_records"
+                "SELECT COUNT(*) FROM cycle_records"
             ).fetchone()[0] == 0
 
         # 缺少人工复核列的旧记录补列后保持未填写状态。
         if table_state == "without_review_columns":
             review_values = connection.execute(
-                "SELECT reviewed_at, reviewed_lines FROM measurement_records"
+                "SELECT reviewed_at, reviewed_lines FROM cycle_records"
             ).fetchall()
             assert review_values == [(None, None)] * 3

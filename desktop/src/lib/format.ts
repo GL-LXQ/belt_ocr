@@ -1,4 +1,4 @@
-import type { Measurement } from './types'
+import type { CycleRecord } from './types'
 /**
  * 将服务器时间转换为本地显示文字。
  * Args: value: ISO 时间、秒时间戳或空值。
@@ -31,18 +31,18 @@ export function formatFrequency(value: number | null | undefined) {
 }
 /**
  * 将已保存的复核字段映射为界面状态。
- * Args: record: 服务器测量记录。
+ * Args: record: 服务器周期记录。
  * Returns: "normal"、"pending" 或 "reviewed"。
  */
-export function reviewStatus(record: Measurement) {
+export function reviewStatus(record: CycleRecord) {
   return record.reviewed_at ? 'reviewed' : record.needs_review ? 'pending' : 'normal'
 }
 /**
  * 展示已保存的人工文字或正式 OCR 文字。
- * Args: record: 服务器测量记录。
+ * Args: record: 服务器周期记录。
  * Returns: ["ABC"]，按服务器原顺序显示。
  */
-export function effectiveLines(record: Measurement) {
+export function effectiveLines(record: CycleRecord) {
   return record.reviewed_lines ?? record.recognized_lines
 }
 export const reviewLabels: Record<string, string> = {
@@ -51,7 +51,7 @@ export const reviewLabels: Record<string, string> = {
   reviewed: '已复核',
 }
 export const stageLabels: Record<string, string> = {
-  session_start: '本轮启动',
+  cycle_start: '本轮启动',
   image_capture: '图像采集',
   frequency_collection: '频率采集',
   character_recognition: '字符识别',

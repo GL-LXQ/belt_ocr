@@ -110,7 +110,7 @@ async def serve_backend(options: dict, desktop: bool, output) -> int:
             await server_task
             return 2
         handshake = {
-            "protocol": 1,
+            "protocol": 2,
             "host": "127.0.0.1",
             "port": listener.getsockname()[1],
             "pid": os.getpid(),
@@ -225,7 +225,7 @@ def main() -> int:
 
     # 将桌面指定的运行诊断日志追加到 UTF-8 文件。
     diagnostic_handler = None
-    timing_logger = logging.getLogger("measurement.timing")
+    timing_logger = logging.getLogger("cycle.timing")
     previous_timing_level = timing_logger.level
     previous_timing_propagation = timing_logger.propagate
     diagnostic_log_path = os.environ.get("BELTVISION_DIAGNOSTIC_LOG")
@@ -242,9 +242,9 @@ def main() -> int:
             diagnostic_handler.setFormatter(
                 logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
             )
-            # 将普通日志和测量时序 DEBUG 写入诊断文件。
+            # 将普通日志和周期时序 DEBUG 写入诊断文件。
             diagnostic_handler.addFilter(
-                lambda record: record.levelno >= logging.INFO or record.name == "measurement.timing"
+                lambda record: record.levelno >= logging.INFO or record.name == "cycle.timing"
             )
             logging.getLogger().addHandler(diagnostic_handler)
 
@@ -297,7 +297,7 @@ def main() -> int:
                 diagnostic_handler.close()
             except OSError as error:
                 print(f"运行诊断日志关闭失败，原因：{error}", file=sys.stderr)
-        # 恢复测量时序日志器的原有设置。
+        # 恢复周期时序日志器的原有设置。
         timing_logger.setLevel(previous_timing_level)
         timing_logger.propagate = previous_timing_propagation
 

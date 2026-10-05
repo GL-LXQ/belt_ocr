@@ -9,7 +9,7 @@ import {
   reviewLabels,
   reviewStatus,
 } from '../lib/format'
-import type { Measurement } from '../lib/types'
+import type { CycleRecord } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import { useRecords } from '../composables/useRecords'
 import RecordFilters from '../components/RecordFilters.vue'
@@ -21,7 +21,7 @@ import EvidenceViewer from '../components/EvidenceViewer.vue'
 const { filters, machines, data, loading, error, stale, revision, load, search, reset } =
   useRecords()
 const selectedId = ref('')
-const detail = useRequest<{ record: Measurement | null }>()
+const detail = useRequest<{ record: CycleRecord | null }>()
 const record = computed(() => detail.data.value?.record)
 const drafts = reactive<Record<string, { text: string; initialized: boolean }>>({})
 const saving = ref(false)
@@ -40,10 +40,10 @@ onDeactivated(() => {
 })
 /**
  * 将前两行最终文字整理为单行列表摘要。
- * Args: value: 当前测量记录。
+ * Args: value: 当前周期记录。
  * Returns: 'ABC；DEF…' // 超过两行或 60 字时显示省略号，无文字显示 '--'
  */
-function summarizeRecord(value: Measurement) {
+function summarizeRecord(value: CycleRecord) {
   const lines = effectiveLines(value)
   const summary =
     lines
@@ -53,7 +53,7 @@ function summarizeRecord(value: Measurement) {
   return lines.length > 2 || summary.length > 60 ? `${summary.slice(0, 59)}…` : summary
 }
 /**
- * 重新读取当前周期的完整测量记录。
+ * 重新读取当前周期的完整周期记录。
  * Args: 无。
  * Returns: Promise<void>；仅当前周期的详情可更新。
  */
@@ -80,9 +80,9 @@ watch(selectedId, (id) => {
 })
 watch(record, (value) => {
   // 每条记录只初始化一次草稿，重新打开时保留用户编辑。
-  if (value && drafts[value.session_id] && !drafts[value.session_id].initialized) {
-    drafts[value.session_id].text = effectiveLines(value).join('\n')
-    drafts[value.session_id].initialized = true
+  if (value && drafts[value.cycle_id] && !drafts[value.cycle_id].initialized) {
+    drafts[value.cycle_id].text = effectiveLines(value).join('\n')
+    drafts[value.cycle_id].initialized = true
   }
 })
 /**
@@ -93,7 +93,7 @@ watch(record, (value) => {
 async function completeReview(useEditedText: boolean) {
   // 检查记录是否可复核，并保存本次详情编号和提交文字。
   if (!record.value || !draft.value || !pending.value || saving.value) return
-  const id = record.value.session_id
+  const id = record.value.cycle_id
   const currentDetail = detailSequence
   const editedText = useEditedText ? draft.value.text : null
   // 禁用重复提交并清除上次保存提示。
@@ -129,15 +129,15 @@ async function completeReview(useEditedText: boolean) {
  * Args: 无。
  * Returns: Promise<void>；在当前详情显示复制成功或错误提示。
  */
-async function copySessionId() {
+async function copyCycleId() {
   if (!record.value || copying.value) return
   const currentCopy = ++copySequence
   copying.value = true
   copyMessage.value = ''
   copyError.value = ''
   try {
-    await navigator.clipboard.writeText(record.value.session_id)
-    if (currentCopy === copySequence) copyMessage.value = 'Session ID 已复制。'
+    await navigator.clipboard.writeText(record.value.cycle_id)
+    if (currentCopy === copySequence) copyMessage.value = '周期编号已复制。'
   } catch (failure) {
     if (currentCopy === copySequence) copyError.value = `无法复制：${errorText(failure)}`
   } finally {
@@ -147,7 +147,7 @@ async function copySessionId() {
 </script>
 <template>
   <div class="page-stack">
-    <p class="page-description">从皮带文字，找到每一次测量</p>
+    <p class="page-description">从皮带文字，找到每一次周期</p>
     <RecordFilters
       v-model="filters"
       :machines="machines"
@@ -170,7 +170,7 @@ async function copySessionId() {
             <button class="button ghost small" @click="load()">重新读取</button>
           </p>
         </template>
-        <div class="table-scroll" tabindex="0" aria-label="测量记录表，可横向滚动">
+        <div class="table-scroll" tabindex="0" aria-label="周期记录表，可横向滚动">
           <table class="history-table">
             <caption class="sr-only">
               序号、机器、时间、OCR 结果摘要、最终频率、状态与操作
@@ -193,7 +193,7 @@ async function copySessionId() {
               </tr>
             </thead>
             <tbody v-if="data?.records.length">
-              <tr v-for="(item, recordIndex) in data.records" :key="item.session_id">
+              <tr v-for="(item, recordIndex) in data.records" :key="item.cycle_id">
                 <!-- 按当前显示结果的分页信息计算连续序号。 -->
                 <td class="history-row-number">
                   {{ (data.page - 1) * data.page_size + recordIndex + 1 }}
@@ -219,9 +219,9 @@ async function copySessionId() {
                 <td>
                   <button
                     class="button ghost small history-view-button"
-                    :aria-label="`查看测量 ${item.session_id}`"
+                    :aria-label="`查看周期 ${item.cycle_id}`"
                     :disabled="loading || stale"
-                    @click="selectedId = item.session_id"
+                    @click="selectedId = item.cycle_id"
                   >
                     查看 <ChevronRight :size="14" />
                   </button>
@@ -259,7 +259,7 @@ async function copySessionId() {
     </section>
     <AppDialog
       :open="Boolean(selectedId)"
-      title="记录详情"
+      title="周期详情"
       content-class="history-record-dialog"
       @update:open="!$event && (selectedId = '')"
     >
@@ -292,7 +292,7 @@ async function copySessionId() {
           </p>
         </Transition>
         <template v-if="record">
-          <section class="history-summary-card" aria-label="测量摘要">
+          <section class="history-summary-card" aria-label="周期摘要">
             <div class="history-summary-machine">
               <h3>{{ record.machine_name }}</h3>
               <time>{{ formatDate(record.finish_time) }}</time>
@@ -348,18 +348,18 @@ async function copySessionId() {
               </button>
             </div>
           </section>
-          <EvidenceViewer :key="record.session_id" :session-id="record.session_id" compact />
+          <EvidenceViewer :key="record.cycle_id" :cycle-id="record.cycle_id" compact />
           <dl class="history-record-meta" aria-label="记录信息">
-            <div class="history-session-meta">
-              <dt>Session ID</dt>
+            <div class="history-cycle-meta">
+              <dt>周期编号</dt>
               <dd>
-                <span>{{ record.session_id }}</span
+                <span>{{ record.cycle_id }}</span
                 ><button
                   class="icon-button"
-                  aria-label="复制 Session ID"
+                  aria-label="复制周期编号"
                   :disabled="copying"
                   :aria-busy="copying"
-                  @click="copySessionId"
+                  @click="copyCycleId"
                 >
                   <LoaderCircle v-if="copying" class="spin" :size="14" aria-hidden="true" />
                   <Check v-else-if="copyMessage" :size="14" aria-hidden="true" />
@@ -648,15 +648,15 @@ async function copySessionId() {
   color: #344054;
   overflow-wrap: anywhere;
 }
-.history-session-meta dd {
+.history-cycle-meta dd {
   display: flex;
   align-items: center;
   gap: 4px;
 }
-.history-session-meta dd > span {
+.history-cycle-meta dd > span {
   min-width: 0;
 }
-.history-session-meta button {
+.history-cycle-meta button {
   flex: none;
   width: 26px;
   height: 26px;

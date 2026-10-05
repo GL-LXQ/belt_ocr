@@ -1,4 +1,4 @@
-"""定义事件、采集结果和测量状态。"""
+"""定义事件、采集结果和周期状态。"""
 
 import asyncio
 import time
@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 from src.camera.hikrobot_sdk import CameraFrame
 
-from src.enums import OCRState, FrequencyState, SessionState, EventType
+from src.enums import OCRState, FrequencyState, CycleState, EventType
 
 
 @dataclass(frozen=True)
@@ -18,7 +18,7 @@ class RuntimeEvent:
 
     event_type: EventType  # 事件类型
     machine_id: str  # 事件归属的机器编号
-    session_id: str | None = None  # 事件所属的测量周期编号，机器级事件为空
+    cycle_id: str | None = None  # 事件所属的周期编号，机器级事件为空
     payload: Any = None  # 事件携带的业务数据
     event_id: str = field(default_factory=lambda: uuid4().hex)  # 本次事件的唯一编号
     acknowledgement: asyncio.Future[None] | None = None  # 本次事件的处理回执
@@ -37,10 +37,10 @@ PublishEvent = Callable[[RuntimeEvent], Awaitable[None]]
 
 
 @dataclass(frozen=True)
-class MeasurementFrame:
-    """保存原始相机帧及其测量周期、采集编号和接收时间。"""
+class CycleFrame:
+    """保存原始相机帧及其周期、采集编号和接收时间。"""
 
-    session_id: str  # 本帧所属的测量周期编号
+    cycle_id: str  # 本帧所属的周期编号
     capture_id: str  # 本轮采集编号，用于生成图片编号
     camera_serial: str  # 拍到本帧的相机序列号
     frame_id: str  # 本帧在本轮内的唯一图片编号
@@ -51,9 +51,9 @@ class MeasurementFrame:
 
 @dataclass(frozen=True)
 class FrequencyMeasurement:
-    """保存当前测量周期收到的一条有效频率读数。"""
+    """保存当前周期收到的一条有效频率读数。"""
 
-    session_id: str  # 读数所属的测量周期编号
+    cycle_id: str  # 读数所属的周期编号
     frequency_meter_serial: str  # 产生本读数的频率仪序列号
     value_hz: float  # 读数频率，单位赫兹
 
@@ -63,9 +63,9 @@ class OCRResult:
     """保存本轮最终文字、证据图片或待复核原始帧。"""
 
     recognized_lines: tuple[str, ...]  # 按终选顺序排列的大写、无空白正式识别文字
-    selected_frames: tuple[MeasurementFrame, ...]  # 最终选中的内存图片
+    selected_frames: tuple[CycleFrame, ...]  # 最终选中的内存图片
     line_frame_ids: tuple[tuple[str, ...], ...]  # 每条文字对应的证据图片编号
-    review_frames: tuple[MeasurementFrame, ...] = ()  # 待复核时保留的全部原始帧
+    review_frames: tuple[CycleFrame, ...] = ()  # 待复核时保留的全部原始帧
     review_reason: str | None = None  # 待复核原因
 
 
@@ -78,10 +78,10 @@ class CaptureResult:
 
 
 @dataclass
-class MeasurementSession:
-    """一台机器一轮测量的全部现场数据。"""
+class Cycle:
+    """保存一次受理 START 后的周期身份、状态和业务数据。"""
 
-    session_id: str  # 本轮测量周期编号
+    cycle_id: str  # 本轮周期编号
     machine_id: str  # 本轮归属的机器编号
     camera_serial: str  # 本轮使用的相机序列号
     frequency_meter_serial: str  # 本轮使用的频率仪序列号
@@ -89,8 +89,8 @@ class MeasurementSession:
     start_time: str  # 本轮创建时的 UTC 时间
     capture_start_time: float  # 本轮相机采集图片的起始时间，受理 START 时记录，单调时钟秒数
     capture_stop_time: float | None = None  # 本轮相机采集图片的停止截止时间，关闭或中断时记录，单调时钟秒数
-    finish_time: str | None = None  # 本轮处理结束时的 UTC 时间
-    state: SessionState = SessionState.RUNNING  # 本轮任务的整体处理状态
+    finish_time: str | None = None  # 本轮准备保存结果或处理失败时的 UTC 时间
+    state: CycleState = CycleState.RUNNING  # 本轮任务的整体处理状态
     capture_summary: dict = field(default_factory=dict)  # 本轮相机采集汇总，包含帧数、耗时和错误信息
     ocr_state: OCRState = OCRState.WAITING  # 本轮文字识别状态
     ocr_result: OCRResult | None = None  # 本轮终选后的文字与图片

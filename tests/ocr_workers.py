@@ -52,7 +52,7 @@ def fake_ocr_worker(connection, config_path):
             time.sleep(1)
     while True:
         try:
-            kind, request_id, session_id, count = connection.recv()
+            kind, request_id, cycle_id, count = connection.recv()
             for frame_index in range(count):
                 frame_id, width, height = connection.recv()
                 pixels = connection.recv_bytes()

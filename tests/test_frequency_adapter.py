@@ -12,11 +12,11 @@ from src.config_util import AppConfig, MachineConfig
 from src.enums import EventType, FrequencyState
 from src.frequency_adapter import FrequencyAdapter
 from src.runtime.machine_runtime import CycleContext, MachineRuntime
-from src.models import MeasurementSession, RuntimeEvent
+from src.models import Cycle, RuntimeEvent
 
 
 @pytest.mark.asyncio
-async def test_frequency_readings_follow_each_session(
+async def test_frequency_readings_follow_each_cycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """确认每轮交付三条有效频率并在新周期重新读取。
@@ -54,7 +54,7 @@ async def test_frequency_readings_follow_each_session(
         delivered_events.append(event)
 
     adapter = FrequencyAdapter(machine_config, config, publish_event)
-    adapter.active_session_id = "first-session"
+    adapter.active_cycle_id = "first-session"
 
     # 按轮询次数切换周期并记录各阶段的事件数量。
     polling_intervals: list[float] = []
@@ -75,13 +75,13 @@ async def test_frequency_readings_follow_each_session(
         poll_number = len(polling_intervals)
         if poll_number == 5:
             event_counts["after_first_extra_poll"] = len(delivered_events)
-            adapter.active_session_id = None
+            adapter.active_cycle_id = None
         elif poll_number == 7:
             event_counts["after_first_close"] = len(delivered_events)
-            adapter.active_session_id = "next-session"
+            adapter.active_cycle_id = "next-session"
         elif poll_number == 11:
             event_counts["after_next_extra_poll"] = len(delivered_events)
-            adapter.active_session_id = None
+            adapter.active_cycle_id = None
         elif poll_number == 13:
             event_counts["after_next_close"] = len(delivered_events)
             raise RuntimeError("轮询结束")
@@ -115,12 +115,12 @@ async def test_frequency_readings_follow_each_session(
     with pytest.raises(RuntimeError, match="轮询结束"):
         await adapter.listen_measurements()
 
-    expected_session_ids = ["first-session"] * 3 + ["next-session"] * 3
+    expected_cycle_ids = ["first-session"] * 3 + ["next-session"] * 3
     assert len(delivered_events) == 6
-    assert [event.session_id for event in delivered_events] == expected_session_ids
+    assert [event.cycle_id for event in delivered_events] == expected_cycle_ids
     assert [
-        event.payload.session_id for event in delivered_events
-    ] == expected_session_ids
+        event.payload.cycle_id for event in delivered_events
+    ] == expected_cycle_ids
     assert all(
         event.event_type == EventType.FREQUENCY_MEASURED
         for event in delivered_events
@@ -162,8 +162,8 @@ async def test_machine_collects_three_readings_before_close(
         mvs_development_directory=tmp_path,
     )
     machine_config = MachineConfig("1", "1号皮带机", "camera-1", "meter-1")
-    session = MeasurementSession(
-        session_id="current-session",
+    cycle = Cycle(
+        cycle_id="current-session",
         machine_id="1",
         camera_serial="camera-1",
         frequency_meter_serial="meter-1",
@@ -210,13 +210,13 @@ async def test_machine_collects_three_readings_before_close(
         text_recognizer=SimpleNamespace(has_pending_operation=lambda *arguments: False),
         database=SimpleNamespace(),
         publish_event=publish_event,
-        notify_measurement_progress=None,
+        notify_cycle_progress=None,
         on_system_failure=system_errors.append,
         state_changed=asyncio.Event(),
     )
-    machine.cycles[session.session_id] = CycleContext(session)
-    machine.active_session_id = session.session_id
-    adapter.active_session_id = session.session_id
+    machine.cycle_contexts[cycle.cycle_id] = CycleContext(cycle)
+    machine.active_cycle_id = cycle.cycle_id
+    adapter.active_cycle_id = cycle.cycle_id
 
     # 第四次轮询结束后关闭周期，再继续轮询并检查旧周期事件数量。
     polling_count = 0
@@ -251,9 +251,9 @@ async def test_machine_collects_three_readings_before_close(
 
     assert event_count_at_close == 3
     assert len(delivered_events) == 3
-    assert len(session.measurement_frequencies) == 3
-    assert session.final_frequency is session.measurement_frequencies[-1]
-    assert session.frequency_state == FrequencyState.SUCCESS
-    assert session.capture_stop_time is not None
-    assert adapter.active_session_id is None
+    assert len(cycle.measurement_frequencies) == 3
+    assert cycle.final_frequency is cycle.measurement_frequencies[-1]
+    assert cycle.frequency_state == FrequencyState.SUCCESS
+    assert cycle.capture_stop_time is not None
+    assert adapter.active_cycle_id is None
     assert system_errors == []

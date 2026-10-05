@@ -1,5 +1,6 @@
 """封装 abnormal_events 表的读写操作。"""
 
+import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -20,13 +21,53 @@ class AbnormalEventRepo:
             返回示例：
                 None  # 异常事件表已就绪
         """
+        # 在调用方事务中迁移周期关联和已知事件内容。
+        if not connection.in_transaction:
+            connection.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(abnormal_events)")}
+        if columns and (("session_id" in columns) == ("cycle_id" in columns)):
+            raise ValueError("异常事件周期身份列冲突，停止初始化。")
+        if "session_id" in columns:
+            connection.execute("ALTER TABLE abnormal_events RENAME COLUMN session_id TO cycle_id")
+            events = connection.execute("SELECT abnormal_event_id, payload_json FROM abnormal_events").fetchall()
+
+            # 保留非 JSON 和未知结构，只迁移本项目定义的字段。
+            for abnormal_event_id, payload_json in events:
+                try:
+                    payload = json.loads(payload_json)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                changes = []
+                if isinstance(payload.get("session_errors"), list):
+                    changes.append((payload, "session_errors", "cycle_errors"))
+                if {"event_type", "machine_id", "event_id", "payload"} <= payload.keys():
+                    if "session_id" in payload:
+                        changes.append((payload, "session_id", "cycle_id"))
+                    frequency = payload["payload"]
+                    if payload["event_type"] == "FrequencyMeasured" and isinstance(frequency, dict):
+                        if {"session_id", "frequency_meter_serial", "value_hz"} <= frequency.keys():
+                            changes.append((frequency, "session_id", "cycle_id"))
+
+                # 拒绝新旧字段冲突，并保存已迁移的事件内容。
+                for target, old_key, new_key in changes:
+                    if new_key in target:
+                        raise ValueError(f"异常事件 {abnormal_event_id} 的周期字段冲突。")
+                    target[new_key] = target.pop(old_key)
+                if changes:
+                    connection.execute(
+                        "UPDATE abnormal_events SET payload_json=? WHERE abnormal_event_id=?",
+                        (json.dumps(payload, ensure_ascii=False), abnormal_event_id),
+                    )
+
         # 在初始化连接中创建异常事件表。
         connection.execute("""
             CREATE TABLE IF NOT EXISTS abnormal_events (
                 abnormal_event_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 created_at REAL NOT NULL,
                 machine_id TEXT,
-                session_id TEXT,
+                cycle_id TEXT,
                 reason TEXT NOT NULL,
                 payload_json TEXT NOT NULL,
                 handled_at REAL,
@@ -60,7 +101,7 @@ class AbnormalEventRepo:
         self,
         created_at: float,
         machine_id: str,
-        session_id: str | None,
+        cycle_id: str | None,
         reason: str,
         payload_json: str,
         traceback_text: str | None = None,
@@ -70,7 +111,7 @@ class AbnormalEventRepo:
         Args:
             created_at: 事件创建时间，Unix 时间戳。
             machine_id: 所属机器编号。
-            session_id: 所属周期编号，无周期时为空。
+            cycle_id: 所属周期编号，无周期时为空。
             reason: 异常原因描述。
             payload_json: 已序列化的事件内容。
             traceback_text: 调用方提供的真实异常堆栈，没有时为空。
@@ -84,9 +125,9 @@ class AbnormalEventRepo:
             with connection:
                 cursor = connection.execute(
                     "INSERT INTO abnormal_events "
-                    "(created_at, machine_id, session_id, reason, payload_json, traceback_text) "
+                    "(created_at, machine_id, cycle_id, reason, payload_json, traceback_text) "
                     "VALUES (?, ?, ?, ?, ?, ?)",
-                    (created_at, machine_id, session_id, reason, payload_json, traceback_text),
+                    (created_at, machine_id, cycle_id, reason, payload_json, traceback_text),
                 )
                 return cursor.lastrowid
 
@@ -112,17 +153,17 @@ class AbnormalEventRepo:
     def list_events(
         self,
         machine_id: str | None = None,
-        session_id: str | None = None,
+        cycle_id: str | None = None,
         start_created_at: float | None = None,
         end_created_at: float | None = None,
         *,
         handling_status: Literal["pending", "handled"] | None = None,
     ) -> list[dict]:
-        """按机器、完整 Session ID 和记录时间查询异常事件。
+        """按机器、完整周期编号和记录时间查询异常事件。
 
         Args:
             machine_id: 指定机器编号，None 表示全部机器。
-            session_id: 完整 Session ID，None 表示全部周期。
+            cycle_id: 完整周期编号，None 表示全部周期。
             start_created_at: 记录时间的 Unix 时间戳下界，包含该时刻。
             end_created_at: 记录时间的 Unix 时间戳上界，不包含该时刻。
             handling_status: pending 表示待处理，handled 表示已处理，None 表示全部。
@@ -133,7 +174,7 @@ class AbnormalEventRepo:
                     "abnormal_event_id": 5,  # 异常事件主键
                     "created_at": 1790496570.9,  # 记录写入时间戳
                     "machine_id": "1",  # 机器编号
-                    "session_id": "session-1",  # 周期编号
+                    "cycle_id": "session-1",  # 周期编号
                     "reason": "OCR 识别超时",  # 异常原因描述
                     "payload_json": "{}",  # 原始事件内容
                     "handled_at": None,  # 人工处理时间，待处理时为空
@@ -141,12 +182,12 @@ class AbnormalEventRepo:
         """
         # 生成异常事件的筛选条件和查询参数。
         where_clause, parameters = build_event_filter(
-            machine_id, session_id, start_created_at, end_created_at, handling_status,
+            machine_id, cycle_id, start_created_at, end_created_at, handling_status,
         )
 
         # 生成按记录时间和主键倒序排列的查询。
         query = (
-            "SELECT abnormal_event_id, created_at, machine_id, session_id, "
+            "SELECT abnormal_event_id, created_at, machine_id, cycle_id, "
             "reason, payload_json, handled_at FROM abnormal_events"
             + where_clause
             + " ORDER BY created_at DESC, abnormal_event_id DESC"
@@ -161,7 +202,7 @@ class AbnormalEventRepo:
     def get_event_page(
         self,
         machine_id: str | None = None,
-        session_id: str | None = None,
+        cycle_id: str | None = None,
         start_created_at: float | None = None,
         end_created_at: float | None = None,
         *,
@@ -173,7 +214,7 @@ class AbnormalEventRepo:
 
         Args:
             machine_id: 可选机器编号。
-            session_id: 可选完整周期编号。
+            cycle_id: 可选完整周期编号。
             start_created_at: 包含的时间下界。
             end_created_at: 不包含的时间上界。
             handling_status: pending 表示待处理，handled 表示已处理，None 表示全部。
@@ -188,11 +229,11 @@ class AbnormalEventRepo:
         """
         # 生成总数统计和当前页共用的筛选条件。
         where_clause, parameters = build_event_filter(
-            machine_id, session_id, start_created_at, end_created_at, handling_status,
+            machine_id, cycle_id, start_created_at, end_created_at, handling_status,
         )
         # 生成按时间和主键倒序的分页查询。
         query = (
-            "SELECT abnormal_event_id, created_at, machine_id, session_id, reason, payload_json, handled_at "
+            "SELECT abnormal_event_id, created_at, machine_id, cycle_id, reason, payload_json, handled_at "
             "FROM abnormal_events" + where_clause
             + " ORDER BY created_at DESC, abnormal_event_id DESC LIMIT ? OFFSET ?"
         )
@@ -222,7 +263,7 @@ class AbnormalEventRepo:
                     "abnormal_event_id": 5,  # 异常事件主键
                     "created_at": 1790496570.9,  # 记录写入时间戳
                     "machine_id": "1",  # 机器编号
-                    "session_id": "session-1",  # 周期编号
+                    "cycle_id": "session-1",  # 周期编号
                     "reason": "OCR 识别超时",  # 异常原因描述
                     "payload_json": "{}",  # 原始事件内容
                     "traceback_text": None,  # 真实异常堆栈，没有时为空
@@ -234,7 +275,7 @@ class AbnormalEventRepo:
         with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
             connection.row_factory = sqlite3.Row
             row = connection.execute(
-                "SELECT abnormal_event_id, created_at, machine_id, session_id, "
+                "SELECT abnormal_event_id, created_at, machine_id, cycle_id, "
                 "reason, payload_json, handled_at, traceback_text "
                 "FROM abnormal_events WHERE abnormal_event_id = ?",
                 (abnormal_event_id,),
@@ -259,7 +300,7 @@ class AbnormalEventRepo:
                 "abnormal_event_id": 5,  # 异常事件主键
                 "created_at": 1790496570.9,  # 原始记录时间
                 "machine_id": "1",  # 机器编号
-                "session_id": "session-1",  # 周期编号
+                "cycle_id": "session-1",  # 周期编号
                 "reason": "OCR 识别超时",  # 原始异常原因
                 "payload_json": "{}",  # 原始事件内容
                 "traceback_text": None,  # 真实异常堆栈，没有时为空
@@ -279,7 +320,7 @@ class AbnormalEventRepo:
 
             # 从本次写入事务中返回事件，未找到时不创建记录。
             row = connection.execute(
-                "SELECT abnormal_event_id, created_at, machine_id, session_id, "
+                "SELECT abnormal_event_id, created_at, machine_id, cycle_id, "
                 "reason, payload_json, handled_at, traceback_text "
                 "FROM abnormal_events WHERE abnormal_event_id = ?",
                 (abnormal_event_id,),
@@ -289,7 +330,7 @@ class AbnormalEventRepo:
 
 def build_event_filter(
     machine_id: str | None,
-    session_id: str | None,
+    cycle_id: str | None,
     start_created_at: float | None,
     end_created_at: float | None,
     handling_status: Literal["pending", "handled"] | None = None,
@@ -298,7 +339,7 @@ def build_event_filter(
 
     Args:
         machine_id: 可选机器编号。
-        session_id: 可选完整周期编号。
+        cycle_id: 可选完整周期编号。
         start_created_at: 包含的时间下界。
         end_created_at: 不包含的时间上界。
         handling_status: pending 表示待处理，handled 表示已处理，None 表示全部。
@@ -315,9 +356,9 @@ def build_event_filter(
     if machine_id is not None:
         conditions.append("machine_id = ?")
         parameters.append(machine_id)
-    if session_id is not None:
-        conditions.append("session_id = ?")
-        parameters.append(session_id)
+    if cycle_id is not None:
+        conditions.append("cycle_id = ?")
+        parameters.append(cycle_id)
 
     # 在排序前筛选包含下界、不包含上界的记录时间范围。
     if start_created_at is not None:

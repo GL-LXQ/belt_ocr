@@ -25,15 +25,15 @@ export interface RuntimeMachine {
   status: 'online' | 'offline' | 'fault'
   warning: string
   warning_version: number
-  active_session_id: string | null
+  active_cycle_id: string | null
   waiting_cycle_reset: boolean
   inflight_count: number
 }
-export interface Session {
+export interface RuntimeCycle {
   machine_id: string
-  session_id: string
+  cycle_id: string
   state: string
-  cycle_closed: boolean
+  onsite_phase_closed: boolean
   stages: Record<string, string>
   recognized_lines: string[]
   final_frequency_hz: number | null
@@ -50,10 +50,10 @@ export interface Snapshot {
   started_at: string | null
   sequence: number
   machines: RuntimeMachine[]
-  sessions: Session[]
+  cycles: RuntimeCycle[]
 }
-export interface Measurement {
-  session_id: string
+export interface CycleRecord {
+  cycle_id: string
   machine_id: string
   machine_name: string
   start_time?: string
@@ -67,7 +67,7 @@ export interface Measurement {
   reviewed_lines: string[] | null
 }
 export interface RecordPage {
-  records: Measurement[]
+  records: CycleRecord[]
   page: number
   page_size: number
   total: number
@@ -91,7 +91,7 @@ export interface AbnormalEvent {
   created_at: number
   handled_at: number | null
   machine_id: string
-  session_id: string | null
+  cycle_id: string | null
   reason: string
   traceback_text?: string | null
   payload_json: string

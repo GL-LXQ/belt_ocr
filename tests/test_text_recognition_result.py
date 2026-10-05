@@ -129,11 +129,11 @@ def recognize_model_results(model_results: object) -> OCRResult:
     # 先整理原始帧，再用指定模型结果运行 OCR。
     recognizer = TextRecognizer()
     recognizer.recognize_images = Mock(return_value=model_results)
-    measurement_frames, qualified_frames = recognizer.prepare_frames_for_ocr(
+    cycle_frames, qualified_frames = recognizer.prepare_frames_for_ocr(
         "session-1", "capture-1", "camera-1", (camera_frame,)
     )
     return recognizer.recognize_qualified_frames(
-        "session-1", measurement_frames, qualified_frames
+        "session-1", cycle_frames, qualified_frames
     )
 
 
@@ -166,30 +166,30 @@ def test_prepare_frames_for_ocr_preserves_frame_identity_and_filter_order() -> N
     # 调用初筛并保留其返回顺序。
     recognizer = TextRecognizer()
     recognizer.select_qualified_frames = Mock(
-        side_effect=lambda measurement_frames: (
-            measurement_frames[2], measurement_frames[0]
+        side_effect=lambda cycle_frames: (
+            cycle_frames[2], cycle_frames[0]
         )
     )
-    measurement_frames, qualified_frames = recognizer.prepare_frames_for_ocr(
+    cycle_frames, qualified_frames = recognizer.prepare_frames_for_ocr(
         "session-1", "capture-1", "camera-1",
         (first_frame, second_frame, third_frame),
     )
 
     # 核对每张原始帧的身份与完整顺序。
-    assert [frame.camera_frame for frame in measurement_frames] == [
+    assert [frame.camera_frame for frame in cycle_frames] == [
         first_frame, second_frame, third_frame
     ]
-    assert [frame.frame_id for frame in measurement_frames] == [
+    assert [frame.frame_id for frame in cycle_frames] == [
         "capture-1-1", "capture-1-2", "capture-1-3"
     ]
-    assert all(frame.session_id == "session-1" for frame in measurement_frames)
-    assert all(frame.capture_id == "capture-1" for frame in measurement_frames)
-    assert all(frame.camera_serial == "camera-1" for frame in measurement_frames)
+    assert all(frame.cycle_id == "session-1" for frame in cycle_frames)
+    assert all(frame.capture_id == "capture-1" for frame in cycle_frames)
+    assert all(frame.camera_serial == "camera-1" for frame in cycle_frames)
 
     # 核对合格帧与原始帧共用对象并保留初筛顺序。
-    recognizer.select_qualified_frames.assert_called_once_with(measurement_frames)
-    assert qualified_frames == (measurement_frames[2], measurement_frames[0])
-    assert qualified_frames[0] is measurement_frames[2]
+    recognizer.select_qualified_frames.assert_called_once_with(cycle_frames)
+    assert qualified_frames == (cycle_frames[2], cycle_frames[0])
+    assert qualified_frames[0] is cycle_frames[2]
 
 
 def test_recognize_images_reuses_process_and_preserves_order(
@@ -315,11 +315,11 @@ def test_recognize_qualified_frames_consumes_engine_result() -> None:
     recognizer.ocr_process = process
 
     # 整理原始帧后执行识别并核对原有终选结果。
-    measurement_frames, qualified_frames = recognizer.prepare_frames_for_ocr(
+    cycle_frames, qualified_frames = recognizer.prepare_frames_for_ocr(
         "session-1", "capture-1", "camera-1", (frame,)
     )
     result = recognizer.recognize_qualified_frames(
-        "session-1", measurement_frames, qualified_frames
+        "session-1", cycle_frames, qualified_frames
     )
     assert result.recognized_lines == tuple(
         line["text"] for line in RELIABLE_MODEL_LINES
@@ -538,11 +538,11 @@ def test_consecutive_candidates_keep_text_evidence_and_review_order(
     recognizer.recognize_images = Mock(return_value=model_results)
 
     # 将三帧送入完整识别流程。
-    measurement_frames, qualified_frames = recognizer.prepare_frames_for_ocr(
+    cycle_frames, qualified_frames = recognizer.prepare_frames_for_ocr(
         "session-1", "capture-1", "camera-1", camera_frames
     )
     result = recognizer.recognize_qualified_frames(
-        "session-1", measurement_frames, qualified_frames
+        "session-1", cycle_frames, qualified_frames
     )
 
     # 核对引擎原始文字保留大小写和空白。
@@ -579,8 +579,8 @@ def test_consecutive_candidates_keep_text_evidence_and_review_order(
     if include_two_character_text:
         expected_frame_ids += (("capture-1-3",),)
     assert result.line_frame_ids == expected_frame_ids
-    expected_frames = measurement_frames if include_two_character_text else (
-        measurement_frames[:2]
+    expected_frames = cycle_frames if include_two_character_text else (
+        cycle_frames[:2]
     )
     assert result.selected_frames == expected_frames
 
@@ -590,7 +590,7 @@ def test_consecutive_candidates_keep_text_evidence_and_review_order(
         assert result.review_frames == ()
     else:
         assert result.review_reason == "没有可靠的 2 位文字"
-        assert result.review_frames == measurement_frames
+        assert result.review_frames == cycle_frames
 
 
 @pytest.mark.parametrize("missing_text,character_length", [

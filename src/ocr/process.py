@@ -28,17 +28,17 @@ class OcrProcessError(RuntimeError):
         *,
         phase=None,
         machine_id=None,
-        session_id=None,
+        cycle_id=None,
         timed_out=False,
         traceback_text: str | None = None,
     ):
-        """保存 OCR 故障的执行阶段、测量编号和异常堆栈。
+        """保存 OCR 故障的执行阶段、周期编号和异常堆栈。
 
         Args:
             message: 可读故障说明。
             phase: 初始化、执行或空闲阶段。
             machine_id: 源机器编号。
-            session_id: 源周期编号。
+            cycle_id: 源周期编号。
             timed_out: 是否超过硬期限。
             traceback_text: worker 返回的真实 Python 堆栈，没有时为空。
 
@@ -48,7 +48,7 @@ class OcrProcessError(RuntimeError):
         super().__init__(message)
         self.phase = phase
         self.machine_id = machine_id
-        self.session_id = session_id
+        self.cycle_id = cycle_id
         self.timed_out = timed_out
         self.traceback_text = traceback_text
 
@@ -64,8 +64,8 @@ class OcrOperation:
     callback: object  # 本次实际调用
     arguments: tuple  # OCR 调用参数
     machine_id: str | None  # 所属机器编号
-    session_id: str | None  # 所属周期编号
-    detached: threading.Event  # 清理失败后停止向测量流程返回结果的标志
+    cycle_id: str | None  # 所属周期编号
+    detached: threading.Event  # 清理失败后停止向周期流程返回结果的标志
     finished: threading.Event = field(default_factory=threading.Event)  # 实际调用已结束
     thread: threading.Thread | None = None  # OCR 专属执行线程
     result: object = None  # 尚未返回的结果
@@ -89,7 +89,7 @@ class OcrOperation:
             self.callback = None
             self.arguments = ()
 
-            # 测量流程已停止等待时丢弃迟到结果。
+            # 周期流程已停止等待时丢弃迟到结果。
             if self.detached.is_set():
                 self.result = None
                 self.error = None
@@ -202,7 +202,7 @@ class OcrProcess:
         self._phase = "initialization"
         self._request_id = 0
         self._machine_id = None
-        self._session_id = None
+        self._cycle_id = None
         self._request_active = False
 
         # 保存 OCR 调用、子进程和 Windows Job 的资源引用。
@@ -227,7 +227,7 @@ class OcrProcess:
             self._raise_if_unavailable()
             if self.operation is not None and not self.operation.finished.is_set():
                 raise RuntimeError("OCR 仍有实际调用未结束")
-            operation = OcrOperation(callback, arguments, self._machine_id, self._session_id, self._detached)
+            operation = OcrOperation(callback, arguments, self._machine_id, self._cycle_id, self._detached)
             self.operation = operation
             operation.thread = threading.Thread(target=operation.execute, name="ocr-operation", daemon=True)
             operation.thread.start()
@@ -279,12 +279,12 @@ class OcrProcess:
                 self.cleanup_error = error
             self._detached.set()
 
-    def has_pending_operation(self, machine_id, session_id):
-        """检查指定测量的 OCR 实际调用是否尚未结束。
+    def has_pending_operation(self, machine_id, cycle_id):
+        """检查指定周期的 OCR 实际调用是否尚未结束。
 
         Args:
             machine_id: 所属机器编号。
-            session_id: 所属周期编号。
+            cycle_id: 所属周期编号。
 
         Returns:
             True  # 对应实际调用尚未结束
@@ -293,7 +293,7 @@ class OcrProcess:
         return (
             operation is not None
             and operation.machine_id == machine_id
-            and operation.session_id == session_id
+            and operation.cycle_id == cycle_id
             and not operation.finished.is_set()
         )
 
@@ -366,12 +366,12 @@ class OcrProcess:
             self._wake.set()
 
     @contextmanager
-    def request(self, machine_id, session_id, timeout_seconds):
-        """在执行 OCR 前保存本轮测量编号和整轮执行截止时间。
+    def request(self, machine_id, cycle_id, timeout_seconds):
+        """在执行 OCR 前保存本轮周期编号和整轮执行截止时间。
 
         Args:
             machine_id: 源机器编号。
-            session_id: 源周期编号。
+            cycle_id: 源周期编号。
             timeout_seconds: 整轮执行期限。
 
         Returns:
@@ -381,7 +381,7 @@ class OcrProcess:
             self._raise_if_unavailable()
             self._request_id += 1
             self._machine_id = machine_id
-            self._session_id = session_id
+            self._cycle_id = cycle_id
             self._phase = "execution"
             self._request_active = True
             self._deadline = time.monotonic() + timeout_seconds
@@ -390,13 +390,13 @@ class OcrProcess:
             yield
         finally:
             with self._lock:
-                # 实际调用结束后才清除请求信息，便于迟到故障对应到原测量。
+                # 实际调用结束后才清除请求信息，便于迟到故障对应到原周期。
                 if self.operation is None or self.operation.finished.is_set():
                     self._request_active = False
                     self._deadline = None
                     self._phase = "idle"
                     self._machine_id = None
-                    self._session_id = None
+                    self._cycle_id = None
 
     def recognize_images(self, images):
         """逐帧发送纯图像数据并读取整轮有序结果。
@@ -416,7 +416,7 @@ class OcrProcess:
         try:
             # 通知子进程本轮请求编号和图片数量。
             results = []
-            self._connection.send(("recognize", request_id, self._session_id, len(images)))
+            self._connection.send(("recognize", request_id, self._cycle_id, len(images)))
 
             # 逐帧发送图片并等待结果，避免两端同时积压整轮图片副本。
             for frame_id, width, height, pixels in images:
@@ -446,7 +446,7 @@ class OcrProcess:
                 self._deadline = None
                 self._phase = "idle"
                 self._machine_id = None
-                self._session_id = None
+                self._cycle_id = None
             return results
         except OcrAbortedError:
             raise
@@ -482,7 +482,7 @@ class OcrProcess:
             exception_message,
             phase=phase,
             machine_id=self._machine_id,
-            session_id=self._session_id,
+            cycle_id=self._cycle_id,
             traceback_text=traceback_text,
         )
 
@@ -593,7 +593,7 @@ class OcrProcess:
                 "OCR 超过硬执行期限",
                 phase=self._phase,
                 machine_id=self._machine_id,
-                session_id=self._session_id,
+                cycle_id=self._cycle_id,
                 timed_out=True,
             )
             self._report_failure(error)
@@ -608,7 +608,7 @@ class OcrProcess:
         Returns:
             None  # 首次故障已保存，重复故障不再通知
         """
-        # 保存首次故障的测量编号、阶段和原始堆栈。
+        # 保存首次故障的周期编号、阶段和原始堆栈。
         with self._lock:
             if self.failure is not None or self._abort.is_set():
                 return
@@ -617,7 +617,7 @@ class OcrProcess:
                 f"OCR {phase} 故障：{error}",
                 phase=phase,
                 machine_id=self._machine_id,
-                session_id=self._session_id,
+                cycle_id=self._cycle_id,
                 timed_out=isinstance(error, OcrProcessError) and error.timed_out,
                 traceback_text=error.traceback_text if isinstance(error, OcrProcessError) else None,
             )

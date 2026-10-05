@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
 from src.service.evidence_service import EvidenceAccessError, EvidenceService
-from src.service.measurement_record_service import MeasurementRecordService, MeasurementRecordServiceError
+from src.service.cycle_record_service import CycleRecordService, CycleRecordServiceError
 
 
 THUMBNAIL_SLOTS = BoundedSemaphore(2)
@@ -61,11 +61,11 @@ class EvidenceDirectoryResponse(BaseModel):
     message: str = ""
 
 
-def create_evidence_router(service: MeasurementRecordService | None = None) -> APIRouter:
-    """为既有测量服务创建证据路由，认证由主路由统一执行。
+def create_evidence_router(service: CycleRecordService | None = None) -> APIRouter:
+    """为既有周期服务创建证据路由，认证由主路由统一执行。
 
     Args:
-        service: 测试使用的测量服务，生产请求从应用生命周期取得。
+        service: 测试使用的周期服务，生产请求从应用生命周期取得。
 
     Returns:
         APIRouter()  # 包含三个证据端点的路由
@@ -79,14 +79,14 @@ def create_evidence_router(service: MeasurementRecordService | None = None) -> A
             request: 当前 HTTP 请求。
 
         Returns:
-            EvidenceService(...)  # 复用本次应用的测量服务
+            EvidenceService(...)  # 复用本次应用的周期服务
         """
-        records = service if service is not None else request.app.state.measurement_record_service
+        records = service if service is not None else request.app.state.cycle_record_service
         return EvidenceService(records)
 
-    @router.get("/records/{session_id}/evidence", response_model=EvidencePageResponse)
+    @router.get("/records/{cycle_id}/evidence", response_model=EvidencePageResponse)
     def read_evidence_page(
-        session_id: str,
+        cycle_id: str,
         request: Request,
         page: int = Query(1, ge=1),
         page_size: int = Query(24, ge=1, le=100),
@@ -94,7 +94,7 @@ def create_evidence_router(service: MeasurementRecordService | None = None) -> A
         """读取证据目录，并返回当前页的图片编号、文件名和访问地址。
 
         Args:
-            session_id: 测量周期编号。
+            cycle_id: 周期编号。
             request: 当前 HTTP 请求。
             page: 从一开始的页码。
             page_size: 当前页最大图片数。
@@ -103,8 +103,8 @@ def create_evidence_router(service: MeasurementRecordService | None = None) -> A
             EvidencePageResponse(...)  # 图片身份、状态、数量与分页字段
         """
         try:
-            files, state = resolve_service(request).list_files(session_id)
-        except (EvidenceAccessError, MeasurementRecordServiceError) as error:
+            files, state = resolve_service(request).list_files(cycle_id)
+        except (EvidenceAccessError, CycleRecordServiceError) as error:
             return evidence_error_response(error)
 
         # 目录异常时不伪造图片数量，成功枚举后才显示现存数量。
@@ -114,7 +114,7 @@ def create_evidence_router(service: MeasurementRecordService | None = None) -> A
         # 生成当前页的原图和缩略图访问地址。
         images = []
         for image in files[(page - 1) * page_size:page * page_size]:
-            url = f"/api/v1/records/{quote(session_id, safe='')}/images/{image.image_id}"
+            url = f"/api/v1/records/{quote(cycle_id, safe='')}/images/{image.image_id}"
             images.append(EvidenceImageData(
                 image_id=image.image_id,
                 filename=image.path.name,
@@ -130,29 +130,29 @@ def create_evidence_router(service: MeasurementRecordService | None = None) -> A
             total_pages=total_pages,
         ))
 
-    @router.get("/records/{session_id}/evidence-directory", response_model=EvidenceDirectoryResponse)
-    def read_evidence_directory(session_id: str, request: Request):
+    @router.get("/records/{cycle_id}/evidence-directory", response_model=EvidenceDirectoryResponse)
+    def read_evidence_directory(cycle_id: str, request: Request):
         """为桌面壳解析真实记录的证据文件夹。
 
         Args:
-            session_id: 测量周期编号。
+            cycle_id: 周期编号。
             request: 当前 HTTP 请求。
 
         Returns:
             EvidenceDirectoryResponse(data=EvidenceDirectoryData(directory="D:/evidence"))  # 已授权目录
         """
         try:
-            directory = resolve_service(request).resolve_directory(session_id)
+            directory = resolve_service(request).resolve_directory(cycle_id)
             return EvidenceDirectoryResponse(data=EvidenceDirectoryData(directory=str(directory)))
-        except (EvidenceAccessError, MeasurementRecordServiceError) as error:
+        except (EvidenceAccessError, CycleRecordServiceError) as error:
             return evidence_error_response(error)
 
-    @router.get("/records/{session_id}/images/{image_id}")
-    def read_evidence_image(session_id: str, image_id: str, request: Request, thumbnail: bool = False):
+    @router.get("/records/{cycle_id}/images/{image_id}")
+    def read_evidence_image(cycle_id: str, image_id: str, request: Request, thumbnail: bool = False):
         """按服务生成的图片编号返回缩略图或分块读取的原图。
 
         Args:
-            session_id: 测量周期编号。
+            cycle_id: 周期编号。
             image_id: 列表接口提供的图片编号。
             request: 当前 HTTP 请求。
             thumbnail: 是否生成有限尺寸的缩略图。
@@ -161,8 +161,8 @@ def create_evidence_router(service: MeasurementRecordService | None = None) -> A
             Response(...)  # JPEG 字节或统一中文错误响应
         """
         try:
-            image_file, filename, size = resolve_service(request).open_image(session_id, image_id)
-        except (EvidenceAccessError, MeasurementRecordServiceError) as error:
+            image_file, filename, size = resolve_service(request).open_image(cycle_id, image_id)
+        except (EvidenceAccessError, CycleRecordServiceError) as error:
             return evidence_error_response(error)
 
         headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
@@ -215,7 +215,7 @@ def evidence_error_response(error: Exception) -> JSONResponse:
     """按现有接口语义封装证据故障。
 
     Args:
-        error: 文件访问或测量服务故障。
+        error: 文件访问或周期服务故障。
 
     Returns:
         JSONResponse(...)  # success=False、data=None、message=中文提示

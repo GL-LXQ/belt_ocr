@@ -5,7 +5,7 @@ import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import { configureApi } from '../lib/api'
 import { formatDate } from '../lib/format'
 import { connection, runtime, runtimeAction, runtimeError } from '../composables/useRuntime'
-import type { AbnormalEvent, Configuration, Machine, Measurement, Snapshot } from '../lib/types'
+import type { AbnormalEvent, Configuration, Machine, CycleRecord, Snapshot } from '../lib/types'
 import HistoryView from './HistoryView.vue'
 import MachinesView from './MachinesView.vue'
 import ConfigurationView from './ConfigurationView.vue'
@@ -79,21 +79,21 @@ function createFailure(message: string, status: number, field?: string) {
 }
 
 /**
- * 生成包含正式文字和复核状态的测量记录。
+ * 生成包含正式文字和复核状态的周期记录。
  * Args:
- *   sessionId: 测量周期编号。
+ *   cycleId: 周期编号。
  *   overrides: 覆盖默认记录的字段。
  * Returns:
- *   Measurement // 含周期、机器、文字、频率和复核字段的完整记录
+ *   CycleRecord // 含周期、机器、文字、频率和复核字段的完整记录
  */
-function createRecord(sessionId: string, overrides: Partial<Measurement> = {}): Measurement {
+function createRecord(cycleId: string, overrides: Partial<CycleRecord> = {}): CycleRecord {
   return {
-    session_id: sessionId,
+    cycle_id: cycleId,
     machine_id: '1',
     machine_name: '一号机',
     start_time: '2026-10-03T10:00:00Z',
     finish_time: '2026-10-03T10:00:05Z',
-    recognized_lines: [`ORIGINAL-${sessionId}`],
+    recognized_lines: [`ORIGINAL-${cycleId}`],
     final_frequency_hz: 52.5,
     evidence_directory: '/evidence',
     needs_review: true,
@@ -113,7 +113,7 @@ function createRecord(sessionId: string, overrides: Partial<Measurement> = {}): 
  * Returns:
  *   Response // 含 records、page、page_size、total 和 total_pages 的响应
  */
-function createRecordPage(records: Measurement[], page = 1, totalPages = 1) {
+function createRecordPage(records: CycleRecord[], page = 1, totalPages = 1) {
   return createResponse({
     records,
     page,
@@ -420,13 +420,13 @@ describe('历史页面工作流', () => {
     }
     const wrapper = mountPage(HistoryView)
     await flushPromises()
-    await wrapper.get('[aria-label="查看测量 review-1"]').trigger('click')
+    await wrapper.get('[aria-label="查看周期 review-1"]').trigger('click')
     await flushPromises()
     expect(requests.some((request) => request.url.pathname.endsWith('/evidence'))).toBe(true)
 
     await wrapper.get('textarea').setValue(' corrected \n second ')
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
-    await wrapper.get('[aria-label="查看测量 review-1"]').trigger('click')
+    await wrapper.get('[aria-label="查看周期 review-1"]').trigger('click')
     await flushPromises()
     expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe(
       ' corrected \n second ',
@@ -462,11 +462,11 @@ describe('历史页面工作流', () => {
     }
     const wrapper = mountPage(HistoryView)
     await flushPromises()
-    await wrapper.get('[aria-label="查看测量 blank-draft"]').trigger('click')
+    await wrapper.get('[aria-label="查看周期 blank-draft"]').trigger('click')
     await flushPromises()
     await wrapper.get('textarea').setValue('')
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
-    await wrapper.get('[aria-label="查看测量 blank-draft"]').trigger('click')
+    await wrapper.get('[aria-label="查看周期 blank-draft"]').trigger('click')
     await flushPromises()
     expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('')
   })
@@ -486,7 +486,7 @@ describe('历史页面延迟读取与缓存', () => {
     const wrapper = mountPage(HistoryView)
     await flushPromises()
     expect(requests.some((request) => request.url.pathname.endsWith('/evidence'))).toBe(false)
-    await wrapper.get('[aria-label="查看测量 tab-evidence"]').trigger('click')
+    await wrapper.get('[aria-label="查看周期 tab-evidence"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('OCR 识别结果')
 
@@ -526,7 +526,7 @@ describe('历史页面延迟读取与缓存', () => {
     })
     const wrapper = mountPage(navigation)
     await flushPromises()
-    await wrapper.get('[aria-label="查看测量 cached-review"]').trigger('click')
+    await wrapper.get('[aria-label="查看周期 cached-review"]').trigger('click')
     await flushPromises()
     await wrapper.get('textarea').setValue('待核实的草稿')
     showHistory.value = false
@@ -536,7 +536,7 @@ describe('历史页面延迟读取与缓存', () => {
     await flushPromises()
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
     expect(requests.filter((request) => request.url.pathname === '/api/v1/records')).toHaveLength(2)
-    await wrapper.get('[aria-label="查看测量 cached-review"]').trigger('click')
+    await wrapper.get('[aria-label="查看周期 cached-review"]').trigger('click')
     await flushPromises()
     expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('待核实的草稿')
     expect(
@@ -727,7 +727,7 @@ describe('机器页面工作流', () => {
       started_at: null,
       sequence: 1,
       machines: [],
-      sessions: [],
+      cycles: [],
     }
     await nextTick()
     expect(getButton(wrapper, '保存机器').attributes('disabled')).toBeDefined()
@@ -838,7 +838,7 @@ describe('机器页面工作流', () => {
       readsBeforeReturn + 1,
     )
     expect(requests.filter((request) => request.options.method === 'DELETE')).toHaveLength(1)
-    expect(wrapper.text()).toContain('机器已移除，已保存的测量记录仍可查询。')
+    expect(wrapper.text()).toContain('机器已移除，已保存的周期记录仍可查询。')
     expect(wrapper.find('.machine-table tbody tr').exists()).toBe(false)
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
     expect(getButton(wrapper, '添加机器').attributes('disabled')).toBeUndefined()
@@ -889,7 +889,7 @@ describe('机器页面工作流', () => {
     rejectDelete = false
     await getButton(wrapper, '确认移除').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('已保存的测量记录仍可查询')
+    expect(wrapper.text()).toContain('已保存的周期记录仍可查询')
     expect(wrapper.find('.machine-table tbody tr').exists()).toBe(false)
   })
 })
@@ -1196,7 +1196,7 @@ describe('异常页面工作流', () => {
     })
   })
 
-  it('仅按机器筛选并分页，不发送 Session ID，详情仍可复制技术堆栈', async () => {
+  it('仅按机器筛选并分页，不发送 周期编号，详情仍可复制技术堆栈', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal('navigator', { clipboard: { writeText } })
     const event: AbnormalEvent = {
@@ -1205,7 +1205,7 @@ describe('异常页面工作流', () => {
       handled_at: null,
       traceback_text: 'Traceback: 完整现场\nValueError: 失败\n',
       machine_id: '1',
-      session_id: 'session/with spaces',
+      cycle_id: 'session/with spaces',
       reason: '设备通信超时',
       payload_json: '{"raw":  [1,2], "preserve":"空格"}',
       payload_summary: '串口超时',
@@ -1224,7 +1224,7 @@ describe('异常页面工作流', () => {
     }
     const wrapper = mountPage(AbnormalView)
     await flushPromises()
-    expect(wrapper.find('[aria-label="完整 Session ID"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="完整 周期编号"]').exists()).toBe(false)
     await wrapper.get('[aria-label="异常机器"]').setValue('1')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
@@ -1241,7 +1241,7 @@ describe('异常页面工作流', () => {
     expect(
       requests
         .filter((request) => request.url.pathname === '/api/v1/abnormal-events')
-        .every((request) => !request.url.searchParams.has('session_id')),
+        .every((request) => !request.url.searchParams.has('cycle_id')),
     ).toBe(true)
     expect(wrapper.text()).toContain('第 2 / 3 页')
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
@@ -1252,9 +1252,9 @@ describe('异常页面工作流', () => {
     await flushPromises()
     expect(writeText).toHaveBeenLastCalledWith(event.traceback_text)
     expect(wrapper.text()).toContain('技术详情已复制')
-    await getButton(wrapper, '复制 Session ID').trigger('click')
+    await getButton(wrapper, '复制周期编号').trigger('click')
     await flushPromises()
-    expect(writeText).toHaveBeenLastCalledWith(event.session_id)
+    expect(writeText).toHaveBeenLastCalledWith(event.cycle_id)
   })
 
   it('复制失败显示错误，技术堆栈原样展示', async () => {
@@ -1267,7 +1267,7 @@ describe('异常页面工作流', () => {
       handled_at: null,
       traceback_text: 'Traceback: 完整现场\nValueError: 失败\n',
       machine_id: '1',
-      session_id: null,
+      cycle_id: null,
       reason: '无法解析',
       payload_json: '{broken payload',
     }
@@ -1281,7 +1281,7 @@ describe('异常页面工作流', () => {
     await wrapper.get('[aria-label="查看异常事件 8"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('pre').element.textContent).toBe(event.traceback_text)
-    expect(wrapper.text()).not.toContain('复制 Session ID')
+    expect(wrapper.text()).not.toContain('复制周期编号')
     await wrapper.get('.abnormal-traceback-toggle').trigger('click')
     await getButton(wrapper, '复制技术详情').trigger('click')
     await flushPromises()
@@ -1423,7 +1423,7 @@ describe('历史记录证据图片工作流', () => {
     await flushPromises()
     oldResponse.resolve(createResponse({ record: records[0] }))
     await flushPromises()
-    expect(wrapper.get('[role="dialog"] .history-session-meta dd').text()).toBe('new-record')
+    expect(wrapper.get('[role="dialog"] .history-cycle-meta dd').text()).toBe('new-record')
     expect(
       requests.some((request) => request.url.pathname === '/api/v1/records/old-record/evidence'),
     ).toBe(false)
@@ -1459,7 +1459,7 @@ function createLayoutSnapshot(): Snapshot {
         status: 'online',
         warning: '',
         warning_version: 0,
-        active_session_id: null,
+        active_cycle_id: null,
         waiting_cycle_reset: false,
         inflight_count: 0,
       },
@@ -1475,7 +1475,7 @@ function createLayoutSnapshot(): Snapshot {
         status: 'fault',
         warning: '',
         warning_version: 0,
-        active_session_id: null,
+        active_cycle_id: null,
         waiting_cycle_reset: false,
         inflight_count: 0,
       },
@@ -1490,19 +1490,19 @@ function createLayoutSnapshot(): Snapshot {
         status: 'online',
         warning: '',
         warning_version: 0,
-        active_session_id: null,
+        active_cycle_id: null,
         waiting_cycle_reset: false,
         inflight_count: 0,
       },
     ],
-    sessions: [
+    cycles: [
       {
         machine_id: '1',
-        session_id: 'first-cycle',
+        cycle_id: 'first-cycle',
         state: 'COMMITTED',
-        cycle_closed: true,
+        onsite_phase_closed: true,
         stages: {
-          session_start: 'success',
+          cycle_start: 'success',
           image_capture: 'success',
           frequency_collection: 'success',
           character_recognition: 'success',
@@ -1516,10 +1516,10 @@ function createLayoutSnapshot(): Snapshot {
       },
       {
         machine_id: '2',
-        session_id: 'second-cycle',
+        cycle_id: 'second-cycle',
         state: 'FAILED',
-        cycle_closed: true,
-        stages: { session_start: 'success', image_capture: 'failed' },
+        onsite_phase_closed: true,
+        stages: { cycle_start: 'success', image_capture: 'failed' },
         recognized_lines: ['9876543B'],
         final_frequency_hz: null,
         start_time: null,
@@ -1548,7 +1548,7 @@ describe('实时页面排版与刷新', () => {
     expect(wrapper.get('.machine-scroll').text()).not.toContain('停用机器')
     expect(runtime.value.machines).toHaveLength(3)
     expect(
-      wrapper.findAll('.machine-card-heading .badge, .session-detail .section-heading .badge'),
+      wrapper.findAll('.machine-card-heading .badge, .cycle-detail .section-heading .badge'),
     ).toHaveLength(0)
     expect(cards[0]!.get('.machine-card-heading .camera-status').text()).toBe('相机已连接')
     expect(cards[1]!.get('.machine-card-heading .camera-status').text()).toBe('相机故障')
@@ -1619,7 +1619,7 @@ describe('实时页面排版与刷新', () => {
       expect(router.currentRoute.value.path).toBe('/abnormal')
       expect(router.currentRoute.value.query).toEqual({ machine_id: '2' })
       expect(cards[0]!.attributes('aria-pressed')).toBe('true')
-      expect(wrapper.get('.session-detail h2').text()).toBe('一号机')
+      expect(wrapper.get('.cycle-detail h2').text()).toBe('一号机')
       expect(
         requests.some((request) => request.url.pathname.startsWith('/api/v1/abnormal-events')),
       ).toBe(false)
@@ -1652,7 +1652,7 @@ describe('实时页面排版与刷新', () => {
       '启动监测',
     ])
     expect(wrapper.find('.machine-workspace > .machine-scroll > .machine-grid').exists()).toBe(true)
-    expect(wrapper.find('.machine-workspace > .detail-scroll > .session-detail').exists()).toBe(
+    expect(wrapper.find('.machine-workspace > .detail-scroll > .cycle-detail').exists()).toBe(
       true,
     )
     const cards = wrapper.findAll('.machine-card')
@@ -1662,7 +1662,7 @@ describe('实时页面排版与刷新', () => {
     expect(cards[0].get('.machine-ocr-summary code').text()).toBe('ABCDEFGHIJKLMNOPQRST')
 
     // 详情按元数据、频率、分类识别和五步进度排列。
-    const detail = wrapper.get('.session-detail')
+    const detail = wrapper.get('.cycle-detail')
     expect(detail.get('.detail-frequency h3').text()).toBe('实时频率')
     expect(detail.get('.frequency-value').text()).toBe('52.5Hz')
     const sectionOrder = Array.from(detail.element.children).map((child) => child.className)
@@ -1723,7 +1723,7 @@ describe('实时页面排版与刷新', () => {
     delayedState.resolve(createResponse({ ...createLayoutSnapshot(), sequence: 11 }))
     await flushPromises()
     expect(runtime.value.sequence).toBe(12)
-    expect(wrapper.get('.session-detail h2').text()).toBe('实时新名称')
+    expect(wrapper.get('.cycle-detail h2').text()).toBe('实时新名称')
     expect(getButton(wrapper, '刷新').attributes('disabled')).toBeUndefined()
   })
 
@@ -1824,7 +1824,7 @@ describe('实时页面排版与刷新', () => {
     await getButton(wrapper, '刷新').trigger('click')
     await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('快照读取失败')
-    expect(wrapper.get('.session-detail h2').text()).toBe('一号机')
+    expect(wrapper.get('.cycle-detail h2').text()).toBe('一号机')
     connection.value = 'reconnecting'
     await nextTick()
     expect(getButton(wrapper, '刷新').attributes('disabled')).toBeDefined()
@@ -1841,10 +1841,10 @@ describe('实时页面排版与刷新', () => {
     // 首次选择跳过停用机器，只展示启用机器的周期结果。
     expect(wrapper.findAll('.machine-card')).toHaveLength(1)
     expect(wrapper.get('.machine-card').attributes('aria-pressed')).toBe('true')
-    expect(wrapper.get('.session-detail h2').text()).toBe('二号机')
+    expect(wrapper.get('.cycle-detail h2').text()).toBe('二号机')
     expect(wrapper.get('.ocr-result').text()).toBe('9876543B')
     expect(runtime.value.machines).toHaveLength(3)
-    expect(runtime.value.sessions).toHaveLength(2)
+    expect(runtime.value.cycles).toHaveLength(2)
   })
 
   it.each(['停用', '移除'])('选中机器%s后同步切换，恢复旧机器不会抢回选择', async (change) => {
@@ -1858,7 +1858,7 @@ describe('实时页面排版与刷新', () => {
     await wrapper.findAll('.machine-card')[1]!.trigger('click')
     runtime.value = { ...snapshot, sequence: 11 }
     await nextTick()
-    expect(wrapper.get('.session-detail h2').text()).toBe('二号机')
+    expect(wrapper.get('.cycle-detail h2').text()).toBe('二号机')
 
     // 选中机器退出展示范围后切到第一台，恢复后保持新选择。
     runtime.value = {
@@ -1871,14 +1871,14 @@ describe('实时页面排版与刷新', () => {
             ),
     }
     await nextTick()
-    expect(wrapper.get('.session-detail h2').text()).toBe('一号机')
+    expect(wrapper.get('.cycle-detail h2').text()).toBe('一号机')
     expect(wrapper.get('.machine-card').attributes('aria-pressed')).toBe('true')
     runtime.value = {
       ...snapshot,
       machines: [snapshot.machines[1]!, snapshot.machines[0]!, snapshot.machines[2]!],
     }
     await nextTick()
-    expect(wrapper.get('.session-detail h2').text()).toBe('一号机')
+    expect(wrapper.get('.cycle-detail h2').text()).toBe('一号机')
     expect(wrapper.findAll('.machine-card')[1]!.attributes('aria-pressed')).toBe('true')
 
     // 全部停用后清空详情，再次启用时按列表顺序重新选择。
@@ -1889,12 +1889,12 @@ describe('实时页面排版与刷新', () => {
     }
     await nextTick()
     expect(wrapper.find('.machine-card').exists()).toBe(false)
-    expect(wrapper.get('.session-detail h2').text()).toBe('未选择机器')
+    expect(wrapper.get('.cycle-detail h2').text()).toBe('未选择机器')
     expect(wrapper.get('.ocr-result').text()).toBe('暂无识别结果')
     expect(wrapper.find('.frequency-value').exists()).toBe(false)
     runtime.value = { ...snapshot }
     await nextTick()
-    expect(wrapper.get('.session-detail h2').text()).toBe('一号机')
+    expect(wrapper.get('.cycle-detail h2').text()).toBe('一号机')
     expect(wrapper.findAll('.machine-card')[0]!.attributes('aria-pressed')).toBe('true')
   })
 
@@ -1924,12 +1924,12 @@ describe('实时页面排版与刷新', () => {
     expect(wrapper.findAll('.machine-section-heading button')).toHaveLength(3)
     expect(getButton(wrapper, '启动监测').attributes('disabled')).toBeUndefined()
     expect(getButton(wrapper, '停止监测').attributes('disabled')).toBeDefined()
-    expect(wrapper.get('.session-detail h2').text()).toBe('未选择机器')
+    expect(wrapper.get('.cycle-detail h2').text()).toBe('未选择机器')
     expect(wrapper.get('.ocr-result').text()).toBe('暂无识别结果')
   })
 
   it('无机器时保留总览、操作栏和详情占位', async () => {
-    runtime.value = { ...createLayoutSnapshot(), machines: [], sessions: [] }
+    runtime.value = { ...createLayoutSnapshot(), machines: [], cycles: [] }
     respond = () => createResponse({ recognition_count: 0, pending_review_count: 0 })
     const wrapper = mountPage(RealtimeView)
     await flushPromises()
@@ -1938,9 +1938,9 @@ describe('实时页面排版与刷新', () => {
     expect(wrapper.get('.machine-scroll').text()).toContain('尚未配置机器')
     expect(wrapper.get('.machine-scroll').text()).not.toContain('暂无启用机器')
     expect(wrapper.get('.machine-scroll').find('router-link-stub').exists()).toBe(false)
-    expect(wrapper.get('.session-detail h2').text()).toBe('未选择机器')
+    expect(wrapper.get('.cycle-detail h2').text()).toBe('未选择机器')
     expect(wrapper.get('.ocr-result').text()).toBe('暂无识别结果')
-    expect(wrapper.find('.session-id').exists()).toBe(false)
+    expect(wrapper.find('.cycle-id').exists()).toBe(false)
   })
 })
 
@@ -1967,17 +1967,17 @@ describe('实时页面工作流', () => {
           status: 'online',
           warning: '',
           warning_version: 0,
-          active_session_id: 'new-cycle',
+          active_cycle_id: 'new-cycle',
           waiting_cycle_reset: false,
           inflight_count: 1,
         },
       ],
-      sessions: [
+      cycles: [
         {
           machine_id: '1',
-          session_id: 'old-cycle',
+          cycle_id: 'old-cycle',
           state: 'COMMITTED',
-          cycle_closed: true,
+          onsite_phase_closed: true,
           stages: { image_capture: 'success' },
           recognized_lines: ['OLD-RESULT'],
           final_frequency_hz: 99,
@@ -1987,9 +1987,9 @@ describe('实时页面工作流', () => {
         },
         {
           machine_id: '1',
-          session_id: 'new-cycle',
+          cycle_id: 'new-cycle',
           state: 'RUNNING',
-          cycle_closed: false,
+          onsite_phase_closed: false,
           stages: { image_capture: 'running', frequency_collection: 'running' },
           recognized_lines: [],
           final_frequency_hz: null,
@@ -2007,7 +2007,7 @@ describe('实时页面工作流', () => {
     }
     const wrapper = mountPage(RealtimeView)
     await flushPromises()
-    expect(wrapper.get('.session-detail').text()).not.toContain('OLD-RESULT')
+    expect(wrapper.get('.cycle-detail').text()).not.toContain('OLD-RESULT')
     expect(wrapper.find('.frequency-value').exists()).toBe(false)
     expect(wrapper.get('.frequency-empty').text()).toBe('暂无频率数据')
     expect(wrapper.get('.belt-animation').attributes('aria-label')).toContain('相机采集中')
@@ -2028,7 +2028,7 @@ describe('实时页面工作流', () => {
       started_at: null,
       sequence: 5,
       machines: [],
-      sessions: [],
+      cycles: [],
     }
     const stopResponse = createDeferredResponse()
     respond = (url) => {

@@ -11,37 +11,37 @@ class MachineOverallStatus(str, Enum):
     FAULT = "fault"
 
 
-class SessionState(str, Enum):
-    """定义本次测量任务的处理状态，与机器启停状态分开。"""
+class CycleState(str, Enum):
+    """定义本次周期任务的处理状态，与机器启停状态分开。"""
 
     RUNNING = "RUNNING"  # 正在采集或等待 OCR 和频率处理完成
-    SAVING_RESULT = "SAVING_RESULT"  # 正在保存证据图片和测量记录
+    SAVING_RESULT = "SAVING_RESULT"  # 正在保存证据图片和周期记录
     COMMITTED = "COMMITTED"  # 本轮结果已确认提交数据库
     FAILED = "FAILED"  # 本轮处理、中断或数据库提交失败
 
 
 class OCRState(str, Enum):
-    """定义整个 Session 的 OCR 处理状态，不表示单张图片的识别结果。"""
+    """定义整个周期的 OCR 处理状态，不表示单张图片的识别结果。"""
 
-    WAITING = "WAITING"  # 本 Session 等待最终 OCR 结果
-    RUNNING = "RUNNING"  # 本 Session 正在处理 OCR，尚未确定最终结果
-    COMPLETED = "COMPLETED"  # 本 Session 的 OCR 处理已返回正常或待复核结果
-    FAILED = "FAILED"  # 本 Session 的 OCR 已确定失败
-    TIMED_OUT = "TIMED_OUT"  # 本 Session 未在规定时间内完成 OCR
+    WAITING = "WAITING"  # 本周期等待最终 OCR 结果
+    RUNNING = "RUNNING"  # 本周期正在处理 OCR，尚未确定最终结果
+    COMPLETED = "COMPLETED"  # 本周期的 OCR 处理已返回正常或待复核结果
+    FAILED = "FAILED"  # 本周期的 OCR 已确定失败
+    TIMED_OUT = "TIMED_OUT"  # 本周期未在规定时间内完成 OCR
 
 
 class FrequencyState(str, Enum):
-    """定义整个 Session 的频率采集状态，不表示单次频率测量的结果。"""
+    """定义整个周期的频率采集状态，不表示单次频率测量的结果。"""
 
-    RUNNING = "RUNNING"  # 本 Session 正在采集频率，尚未确定最终结果
-    SUCCESS = "SUCCESS"  # 本 Session 已封闭频率列表并确定有效的最终频率
-    FAILED = "FAILED"  # 本 Session 缺少有效频率、频率采集故障或周期中断
+    RUNNING = "RUNNING"  # 本周期正在采集频率，尚未确定最终结果
+    SUCCESS = "SUCCESS"  # 本周期已封闭频率列表并确定有效的最终频率
+    FAILED = "FAILED"  # 本周期缺少有效频率、频率采集故障或周期中断
 
 
 class ProgressStage(str, Enum):
     """定义实时监测页面展示的本轮处理阶段。"""
 
-    SESSION_START = "session_start"  # 本轮启动
+    CYCLE_START = "cycle_start"  # 本轮启动
     IMAGE_CAPTURE = "image_capture"  # 图像采集
     FREQUENCY_COLLECTION = "frequency_collection"  # 频率采集
     CHARACTER_RECOGNITION = "character_recognition"  # 字符识别
@@ -57,7 +57,7 @@ class ProgressStatus(str, Enum):
 
 
 class EventType(str, Enum):
-    """定义机器与测量周期的业务事件类型。"""
+    """定义机器与周期的业务事件类型。"""
 
     MACHINE_STARTED = "MachineStarted"  # 机器启动
     MACHINE_CLOSED = "MachineClosed"  # 机器正常关闭
@@ -70,4 +70,4 @@ class EventType(str, Enum):
     OCR_LOCK_WAIT_TIMEOUT = "OCRLockWaitTimeout"  # 等待共享 OCR 锁超时
     OCR_TIMEOUT = "OCRTimeout"  # 文字识别超时
     FREQUENCY_MEASURED = "FrequencyMeasured"  # 收到有效频率测量
-    CYCLE_TIMEOUT = "CycleTimeout"  # 测量周期超时
+    CYCLE_TIMEOUT = "CycleTimeout"  # 周期超时

@@ -17,7 +17,7 @@ import AuthenticatedImage from './AuthenticatedImage.vue'
 import StatePanel from './StatePanel.vue'
 import AppDialog from './AppDialog.vue'
 const props = withDefaults(
-  defineProps<{ sessionId: string; active?: boolean; compact?: boolean }>(),
+  defineProps<{ cycleId: string; active?: boolean; compact?: boolean }>(),
   { active: true, compact: false },
 )
 const request = useRequest<EvidencePage>()
@@ -44,7 +44,7 @@ const stateMessages: Record<string, string> = {
  */
 async function load(target = page.value, index = 0) {
   // 检查当前预览是否可用，并设置目标页和图片位置。
-  if (!props.active || !viewActive.value || !props.sessionId) return
+  if (!props.active || !viewActive.value || !props.cycleId) return
   page.value = target
   selected.value = index
   zoom.value = 1
@@ -52,7 +52,7 @@ async function load(target = page.value, index = 0) {
   const result = await request.run(
     (signal) =>
       api<EvidencePage>(
-        `/records/${encodeURIComponent(props.sessionId)}/evidence?page=${target}&page_size=24`,
+        `/records/${encodeURIComponent(props.cycleId)}/evidence?page=${target}&page_size=24`,
         { signal },
       ),
     true,
@@ -82,11 +82,11 @@ async function move(direction: number) {
  * Returns: Promise<void>；失败时显示 folderError。
  */
 async function openFolder() {
-  if (!props.active || !viewActive.value || !props.sessionId) return
+  if (!props.active || !viewActive.value || !props.cycleId) return
   const current = ++folderSequence
   folderError.value = ''
   try {
-    await invoke('open_evidence_folder', { sessionId: props.sessionId })
+    await invoke('open_evidence_folder', { cycleId: props.cycleId })
   } catch (failure) {
     if (current === folderSequence) folderError.value = errorText(failure)
   }
@@ -118,9 +118,9 @@ function closeExpanded(open: boolean) {
   if (page.value !== 1 || !data.value) void load(1)
 }
 
-// 切换测量周期或显示状态时取消旧请求，重新准备第一页预览。
+// 切换周期或显示状态时取消旧请求，重新准备第一页预览。
 watch(
-  () => [props.sessionId, props.active],
+  () => [props.cycleId, props.active],
   () => {
     request.cancel()
     folderSequence++
@@ -129,7 +129,7 @@ watch(
     page.value = 1
     selected.value = 0
     folderError.value = ''
-    if (props.active !== false && props.sessionId) void load(1)
+    if (props.active !== false && props.cycleId) void load(1)
   },
   { immediate: true },
 )
@@ -184,7 +184,7 @@ onBeforeUnmount(() => {
           :error="error"
           :empty="Boolean(data && !data.images.length)"
           :title="data ? stateMessages[data.state] || '当前没有证据图片' : ''"
-          description="测量记录仍然保留，可刷新列表或检查证据目录。"
+          description="周期记录仍然保留，可刷新列表或检查证据目录。"
           @retry="load(1)"
         />
         <div v-if="data?.images.length && !loading && !error" class="evidence-preview-grid">
@@ -255,7 +255,7 @@ onBeforeUnmount(() => {
       :error="error"
       :empty="Boolean(data && !data.images.length)"
       :title="data ? stateMessages[data.state] || '当前没有证据图片' : ''"
-      description="测量记录仍然保留，可刷新列表或检查证据目录。"
+      description="周期记录仍然保留，可刷新列表或检查证据目录。"
       @retry="load(1)"
     />
     <div

@@ -14,7 +14,7 @@ const router = createRouter({
     {
       path: '/history',
       component: HistoryView,
-      meta: { title: '历史记录', eyebrow: 'MEASUREMENT ARCHIVE' },
+      meta: { title: '历史记录', eyebrow: 'CYCLE ARCHIVE' },
     },
     {
       path: '/abnormal',

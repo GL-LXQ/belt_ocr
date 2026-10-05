@@ -13,16 +13,16 @@ import pytest
 
 from src.config_util import AppConfig
 from src.database import Database
-from src.repo.measurement_record_repo import MeasurementRecord, MeasurementRecordRepo
-from src.service.measurement_record_service import (
-    MeasurementRecordService,
-    MeasurementRecordServiceError,
-    MeasurementReviewAlreadyCompletedError,
+from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo
+from src.service.cycle_record_service import (
+    CycleRecordService,
+    CycleRecordServiceError,
+    CycleReviewAlreadyCompletedError,
 )
 
 
 @pytest.fixture
-def history_database(tmp_path: Path) -> tuple[Database, MeasurementRecord]:
+def history_database(tmp_path: Path) -> tuple[Database, CycleRecord]:
     """通过正式写入入口建立含二十一条待复核记录的临时 WAL 业务库。
 
     Args:
@@ -31,8 +31,8 @@ def history_database(tmp_path: Path) -> tuple[Database, MeasurementRecord]:
     Returns:
         返回示例：
             (
-                Database(...),  # 已写入二十一条测量记录的临时数据库
-                MeasurementRecord(...),  # 保留原始文字和证据目录的首条记录
+                Database(...),  # 已写入二十一条周期记录的临时数据库
+                CycleRecord(...),  # 保留原始文字和证据目录的首条记录
             )
     """
     # 初始化临时业务表并开启并发读写。
@@ -46,10 +46,10 @@ def history_database(tmp_path: Path) -> tuple[Database, MeasurementRecord]:
     with closing(sqlite3.connect(config.database_path)) as connection:
         connection.execute("PRAGMA journal_mode=WAL")
 
-    # 为每条测量记录保留相同识别文字和独立周期编号。
-    sample_record = MeasurementRecord(
+    # 为每条周期记录保留相同识别文字和独立周期编号。
+    sample_record = CycleRecord(
         machine_id="1",
-        session_id="session-00",
+        cycle_id="session-00",
         start_time="2026-10-02T08:00:00+00:00",
         finish_time="2026-10-02T08:01:00+00:00",
         recognized_lines=("ABCD1234567890123456", "2926215C", "003", "12"),
@@ -60,11 +60,11 @@ def history_database(tmp_path: Path) -> tuple[Database, MeasurementRecord]:
         review_reason="需要人工复核",
     )
     for record_number in range(21):
-        session_id = f"session-{record_number:02}"
-        database.write_measurement_record(replace(
+        cycle_id = f"session-{record_number:02}"
+        database.write_cycle_record(replace(
             sample_record,
-            session_id=session_id,
-            evidence_directory=config.evidence_directory / session_id,
+            cycle_id=cycle_id,
+            evidence_directory=config.evidence_directory / cycle_id,
         ))
     return (
         database,
@@ -81,7 +81,7 @@ def history_database(tmp_path: Path) -> tuple[Database, MeasurementRecord]:
     ],
 )
 def test_record_lists_preserve_stored_evidence_directory(
-    history_database: tuple[Database, MeasurementRecord],
+    history_database: tuple[Database, CycleRecord],
     evidence_directory: str,
 ) -> None:
     """验证列表和分页原样返回数据库中的证据目录。
@@ -98,13 +98,13 @@ def test_record_lists_preserve_stored_evidence_directory(
     database, _ = history_database
     with closing(sqlite3.connect(database.config.database_path)) as connection, connection:
         connection.execute(
-            "UPDATE measurement_records SET evidence_directory = ? WHERE session_id = ?",
+            "UPDATE cycle_records SET evidence_directory = ? WHERE cycle_id = ?",
             (evidence_directory, "session-20"),
         )
 
     # 通过两个 Repo 入口和 Service 分别读取同一条记录。
-    repo = MeasurementRecordRepo(database.config.database_path)
-    service = MeasurementRecordService(repo)
+    repo = CycleRecordRepo(database.config.database_path)
+    service = CycleRecordService(repo)
     record_lists = (
         repo.list_records(limit=1),
         repo.get_record_page(limit=1)["records"],
@@ -114,13 +114,13 @@ def test_record_lists_preserve_stored_evidence_directory(
     # 不规范化路径，也不使用当前配置重新拼接目录。
     for records in record_lists:
         assert len(records) == 1
-        assert records[0]["session_id"] == "session-20"
+        assert records[0]["cycle_id"] == "session-20"
         assert records[0]["evidence_directory"] == evidence_directory
 
 
 @pytest.mark.parametrize("text_match_mode", ["contains", "exact"])
 def test_evidence_page_keeps_twelve_record_limit_and_combined_filters(
-    history_database: tuple[Database, MeasurementRecord],
+    history_database: tuple[Database, CycleRecord],
     text_match_mode: str,
 ) -> None:
     """验证证据列表沿用全部 AND 筛选、十二条分页和一致的记录总数。
@@ -135,27 +135,27 @@ def test_evidence_page_keeps_twelve_record_limit_and_combined_filters(
     """
     # 按 Service 的本地日期规则准备查询上下界。
     database, sample_record = history_database
-    service = MeasurementRecordService(MeasurementRecordRepo(database.config.database_path))
+    service = CycleRecordService(CycleRecordRepo(database.config.database_path))
     selected_date = datetime.fromisoformat(sample_record.finish_time).astimezone().date()
     start_time = datetime.combine(selected_date, time.min).astimezone(timezone.utc)
     end_time = datetime.combine(selected_date + timedelta(days=1), time.min).astimezone(timezone.utc)
 
     # 为每个筛选条件加入只违反该条件的独立记录。
     excluded_records = (
-        replace(sample_record, session_id="excluded-normal", needs_review=False),
-        replace(sample_record, session_id="excluded-reviewed"),
-        replace(sample_record, session_id="excluded-machine", machine_id="2"),
+        replace(sample_record, cycle_id="excluded-normal", needs_review=False),
+        replace(sample_record, cycle_id="excluded-reviewed"),
+        replace(sample_record, cycle_id="excluded-machine", machine_id="2"),
         replace(
             sample_record,
-            session_id="excluded-before-start",
+            cycle_id="excluded-before-start",
             finish_time=(start_time - timedelta(microseconds=1)).isoformat(),
         ),
-        replace(sample_record, session_id="excluded-at-end", finish_time=end_time.isoformat()),
-        replace(sample_record, session_id="excluded-text", recognized_lines=("NO_MATCH",)),
-        replace(sample_record, session_id="excluded-length", recognized_lines=("X2926215C", "87654321")),
+        replace(sample_record, cycle_id="excluded-at-end", finish_time=end_time.isoformat()),
+        replace(sample_record, cycle_id="excluded-text", recognized_lines=("NO_MATCH",)),
+        replace(sample_record, cycle_id="excluded-length", recognized_lines=("X2926215C", "87654321")),
     )
     for record in excluded_records:
-        database.write_measurement_record(record)
+        database.write_cycle_record(record)
     service.complete_review("excluded-reviewed")
 
     # 查询两页，并在所有条件同时生效后应用十二条分页。
@@ -180,16 +180,16 @@ def test_evidence_page_keeps_twelve_record_limit_and_combined_filters(
         records.extend(result["records"])
 
     # 核对跨页稳定排序与每条记录自己的证据目录。
-    expected_sessions = [f"session-{record_number:02}" for record_number in reversed(range(21))]
-    assert [record["session_id"] for record in records] == expected_sessions
+    expected_cycles = [f"session-{record_number:02}" for record_number in reversed(range(21))]
+    assert [record["cycle_id"] for record in records] == expected_cycles
     assert [record["evidence_directory"] for record in records] == [
-        str(database.config.evidence_directory / session_id) for session_id in expected_sessions
+        str(database.config.evidence_directory / cycle_id) for cycle_id in expected_cycles
     ]
 
 
 @pytest.mark.parametrize("write_action", ["insert", "review", "review_into_empty_result"])
 def test_history_page_keeps_count_and_rows_in_one_snapshot(
-    history_database: tuple[Database, MeasurementRecord],
+    history_database: tuple[Database, CycleRecord],
     monkeypatch: pytest.MonkeyPatch,
     write_action: str,
 ) -> None:
@@ -206,7 +206,7 @@ def test_history_page_keeps_count_and_rows_in_one_snapshot(
     """
     # 读取并发写入前的完整分页结果。
     database, sample_record = history_database
-    service = MeasurementRecordService(MeasurementRecordRepo(database.config.database_path))
+    service = CycleRecordService(CycleRecordRepo(database.config.database_path))
     empty_result = write_action == "review_into_empty_result"
     query = {
         "review_status": "reviewed" if empty_result else "pending",
@@ -238,12 +238,12 @@ def test_history_page_keeps_count_and_rows_in_one_snapshot(
             nonlocal write_completed
 
             # 在统计结束后、读取本页记录前触发一次正式写入。
-            if sql.startswith("SELECT record.session_id") and not write_completed:
+            if sql.startswith("SELECT record.cycle_id") and not write_completed:
                 write_completed = True
                 if write_action == "insert":
-                    database.write_measurement_record(replace(
+                    database.write_cycle_record(replace(
                         sample_record,
-                        session_id="session-new",
+                        cycle_id="session-new",
                         finish_time="2026-10-02T08:02:00+00:00",
                         evidence_directory=database.config.evidence_directory / "session-new",
                     ))
@@ -268,11 +268,11 @@ def test_history_page_keeps_count_and_rows_in_one_snapshot(
     if write_action == "insert":
         assert latest_page["total"] == 22
         assert latest_page["total_pages"] == 2
-        assert [record["session_id"] for record in latest_page["records"]] == ["session-01", "session-00"]
+        assert [record["cycle_id"] for record in latest_page["records"]] == ["session-01", "session-00"]
     elif empty_result:
         assert latest_page["total"] == 1
         assert latest_page["total_pages"] == 1
-        assert latest_page["records"][0]["session_id"] == "session-00"
+        assert latest_page["records"][0]["cycle_id"] == "session-00"
         assert latest_page["records"][0]["reviewed_lines"] == ("2926217C",)
     else:
         assert latest_page["total"] == 20
@@ -289,7 +289,7 @@ def test_history_page_keeps_count_and_rows_in_one_snapshot(
 
 
 def test_history_empty_and_out_of_range_pages_preserve_pagination(
-    history_database: tuple[Database, MeasurementRecord],
+    history_database: tuple[Database, CycleRecord],
 ) -> None:
     """验证无记录和超过末页的请求保留现有分页返回约定。
 
@@ -302,7 +302,7 @@ def test_history_empty_and_out_of_range_pages_preserve_pagination(
     """
     # 无匹配文字时返回空列表和一页。
     database, _ = history_database
-    service = MeasurementRecordService(MeasurementRecordRepo(database.config.database_path))
+    service = CycleRecordService(CycleRecordRepo(database.config.database_path))
     empty_page = service.list_records(text_query="2926216C", text_match_mode="exact", text_length=8)
     assert empty_page["records"] == []
     assert empty_page["total"] == 0
@@ -319,7 +319,7 @@ def test_history_empty_and_out_of_range_pages_preserve_pagination(
 
 @pytest.mark.parametrize("read_failure", [False, True])
 def test_history_page_releases_its_only_connection(
-    history_database: tuple[Database, MeasurementRecord],
+    history_database: tuple[Database, CycleRecord],
     monkeypatch: pytest.MonkeyPatch,
     read_failure: bool,
 ) -> None:
@@ -336,8 +336,8 @@ def test_history_page_releases_its_only_connection(
     """
     # 保存本次分页创建的真实连接。
     database, _ = history_database
-    repo = MeasurementRecordRepo(database.config.database_path)
-    service = MeasurementRecordService(repo)
+    repo = CycleRecordRepo(database.config.database_path)
+    service = CycleRecordService(repo)
     original_connect = sqlite3.connect
     opened_connections = []
 
@@ -360,7 +360,7 @@ def test_history_page_releases_its_only_connection(
     monkeypatch.setattr(sqlite3, "connect", open_connection)
     if read_failure:
         monkeypatch.setattr(repo, "_read_record_rows", Mock(side_effect=sqlite3.OperationalError("read failed")))
-        with pytest.raises(MeasurementRecordServiceError, match="历史记录读取失败。"):
+        with pytest.raises(CycleRecordServiceError, match="历史记录读取失败。"):
             service.list_records()
     else:
         assert service.list_records()["total"] == 21
@@ -372,7 +372,7 @@ def test_history_page_releases_its_only_connection(
 
 
 def test_simultaneous_reviews_preserve_first_committed_result(
-    history_database: tuple[Database, MeasurementRecord],
+    history_database: tuple[Database, CycleRecord],
 ) -> None:
     """验证两个连接同时复核时只有一个结果能成功保存。
 
@@ -398,14 +398,14 @@ def test_simultaneous_reviews_preserve_first_committed_result(
                 None  # 其他连接已先完成复核
         """
         # 为本次复核建立独立服务并等待另一提交者。
-        service = MeasurementRecordService(MeasurementRecordRepo(database.config.database_path))
+        service = CycleRecordService(CycleRecordRepo(database.config.database_path))
         start_review.wait(timeout=5)
 
         # 使用正式条件更新提交结果并识别重复复核。
         try:
             service.complete_review("session-00", edited_text)
             return edited_text
-        except MeasurementReviewAlreadyCompletedError:
+        except CycleReviewAlreadyCompletedError:
             return None
 
     # 两个线程通过不同连接同时提交复核。
@@ -415,7 +415,7 @@ def test_simultaneous_reviews_preserve_first_committed_result(
     assert len(saved_results) == 1
 
     # 核对最终文字和原始测量内容。
-    service = MeasurementRecordService(MeasurementRecordRepo(database.config.database_path))
+    service = CycleRecordService(CycleRecordRepo(database.config.database_path))
     detail = service.get_record("session-00")["record"]
     assert detail["reviewed_lines"] == tuple(saved_results)
     assert detail["recognized_lines"] == sample_record.recognized_lines

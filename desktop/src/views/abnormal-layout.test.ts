@@ -33,7 +33,7 @@ const event: AbnormalEvent = {
   created_at: 1791021600,
   handled_at: null,
   machine_id: '1',
-  session_id: 'session/with spaces',
+  cycle_id: 'session/with spaces',
   reason: '<设备通信超时>',
   payload_json: '{"raw":  [1,2], "preserve":"空格"}\n',
   payload_summary: '串口超时',
@@ -245,7 +245,7 @@ describe('异常页布局还原', () => {
     expect(wrapper.find('.page-description').exists()).toBe(false)
     expect(wrapper.findAll('.pagination')).toHaveLength(1)
     expect(wrapper.get('.pagination').text()).toContain('共 2 条')
-    expect(wrapper.get('table').text()).not.toContain(event.session_id)
+    expect(wrapper.get('table').text()).not.toContain(event.cycle_id)
     expect(wrapper.get('table').html()).not.toContain(event.payload_summary)
   })
 
@@ -320,7 +320,7 @@ describe('异常页布局还原', () => {
     expect(dialog.findAll('.abnormal-detail-identifiers dt').map((label) => label.text())).toEqual([
       '事件 ID',
       '机器 ID',
-      'Session ID',
+      '周期编号',
     ])
     expect(
       dialog
@@ -331,9 +331,9 @@ describe('异常页布局还原', () => {
     expect(dialog.get('.abnormal-traceback-toggle').attributes('aria-expanded')).toBe('false')
     expect(dialog.get('#abnormal-event-traceback').attributes('aria-hidden')).toBe('true')
 
-    await dialog.get('.abnormal-session-value button').trigger('click')
+    await dialog.get('.abnormal-cycle-value button').trigger('click')
     await flushPromises()
-    expect(writeText).toHaveBeenLastCalledWith(event.session_id)
+    expect(writeText).toHaveBeenLastCalledWith(event.cycle_id)
     await dialog.get('.abnormal-traceback-toggle').trigger('click')
     expect(dialog.get('#abnormal-event-traceback').attributes('aria-hidden')).toBe('false')
     expect(dialog.get('pre').element.textContent).toBe(event.traceback_text)
@@ -350,12 +350,12 @@ describe('异常页布局还原', () => {
     expect(wrapper.find('.notice.success').exists()).toBe(false)
   })
 
-  it('机器级事件保留空 Session 提示，复制失败仍可查看技术详情', async () => {
+  it('机器级事件保留空 RuntimeCycle 提示，复制失败仍可查看技术详情', async () => {
     const defaultRespond = respond
     const machineEvent = {
       ...event,
       machine_id: '',
-      session_id: null,
+      cycle_id: null,
       payload_json: '{broken payload',
     }
     respond = (url) =>
@@ -367,8 +367,8 @@ describe('异常页布局还原', () => {
     await flushPromises()
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
     await flushPromises()
-    expect(wrapper.get('.abnormal-session-value').text()).toBe('--')
-    expect(wrapper.find('.abnormal-session-value button').exists()).toBe(false)
+    expect(wrapper.get('.abnormal-cycle-value').text()).toBe('--')
+    expect(wrapper.find('.abnormal-cycle-value button').exists()).toBe(false)
     expect(wrapper.findAll('.abnormal-detail-summary dd')[0]!.text()).toBe('--')
     await wrapper.get('.abnormal-traceback-toggle').trigger('click')
     expect(wrapper.get('pre').element.textContent).toBe(machineEvent.traceback_text)
@@ -411,7 +411,7 @@ describe('异常页布局还原', () => {
     await flushPromises()
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
     await flushPromises()
-    await wrapper.get('.abnormal-session-value button').trigger('click')
+    await wrapper.get('.abnormal-cycle-value button').trigger('click')
     await wrapper.get('.abnormal-detail-actions button').trigger('click')
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
     await flushPromises()

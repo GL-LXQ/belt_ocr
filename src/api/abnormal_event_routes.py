@@ -28,7 +28,7 @@ def create_abnormal_event_router() -> APIRouter:
     async def list_abnormal_events(
         request: Request,
         machine_id: str | None = None,
-        session_id: str | None = None,
+        cycle_id: str | None = None,
         start_date: date | None = None,
         end_date: date | None = None,
         handling_status: Literal["pending", "handled"] | None = None,
@@ -40,7 +40,7 @@ def create_abnormal_event_router() -> APIRouter:
         Args:
             request: 当前已认证请求。
             machine_id: 可选机器编号。
-            session_id: 可选完整周期编号。
+            cycle_id: 可选完整周期编号。
             start_date: 本地开始日期。
             end_date: 本地结束日期。
             handling_status: pending 表示待处理，handled 表示已处理，省略时查询全部。
@@ -59,7 +59,7 @@ def create_abnormal_event_router() -> APIRouter:
             event_page = await asyncio.to_thread(
                 request.app.state.abnormal_event_service.list_events,
                 machine_id,
-                session_id,
+                cycle_id,
                 start_date=start_date,
                 end_date=end_date,
                 handling_status=handling_status,

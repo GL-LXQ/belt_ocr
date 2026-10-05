@@ -1,4 +1,4 @@
-"""读取 MVS 相机和测量业务配置。"""
+"""读取 MVS 相机和周期业务配置。"""
 
 from dataclasses import dataclass, field
 import math

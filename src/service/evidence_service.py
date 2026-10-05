@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from src.evidence_order import build_evidence_image_sort_key
-from src.service.measurement_record_service import MeasurementRecordService
+from src.service.cycle_record_service import CycleRecordService
 
 
 @dataclass(frozen=True)
@@ -37,31 +37,31 @@ class EvidenceAccessError(Exception):
 
 
 class EvidenceService:
-    """列出并打开测量记录对应目录中的证据图片。"""
+    """列出并打开周期记录对应目录中的证据图片。"""
 
-    def __init__(self, records: MeasurementRecordService) -> None:
-        """保存测量记录查询服务。
+    def __init__(self, records: CycleRecordService) -> None:
+        """保存周期记录查询服务。
 
         Args:
-            records: 现有测量记录服务。
+            records: 现有周期记录服务。
 
         Returns:
             None  # 服务已初始化
         """
         self.records = records
 
-    def read_saved_directory(self, session_id: str) -> Path:
+    def read_saved_directory(self, cycle_id: str) -> Path:
         """读取数据库中保存的证据目录，不接受请求指定的文件路径。
 
         Args:
-            session_id: 请求查看的测量周期编号。
+            cycle_id: 请求查看的周期编号。
 
         Returns:
             Path("D:/evidence/session")  # 记录保存的绝对路径
         """
-        record = self.records.get_record(session_id)["record"]
+        record = self.records.get_record(cycle_id)["record"]
         if record is None:
-            raise EvidenceAccessError("测量记录不存在。")
+            raise EvidenceAccessError("周期记录不存在。")
 
         # 只使用记录保存的路径，配置迁移后仍可查看旧证据。
         saved_directory = record["evidence_directory"]
@@ -72,16 +72,16 @@ class EvidenceService:
             raise EvidenceAccessError("证据目录不是绝对路径，请核对原始记录。", 409)
         return directory
 
-    def resolve_directory(self, session_id: str) -> Path:
+    def resolve_directory(self, cycle_id: str) -> Path:
         """核对数据库目录存在且不经符号链接跳转。
 
         Args:
-            session_id: 请求查看的测量周期编号。
+            cycle_id: 请求查看的周期编号。
 
         Returns:
             Path("D:/evidence/session")  # 已验证的实际证据目录
         """
-        directory = self.read_saved_directory(session_id)
+        directory = self.read_saved_directory(cycle_id)
         try:
             # 拒绝目录本身及父目录中的链接或 Windows 目录联接。
             for ancestor in (directory, *directory.parents):
@@ -98,11 +98,11 @@ class EvidenceService:
         except OSError as error:
             raise EvidenceAccessError("证据目录读取失败。", 409) from error
 
-    def list_files(self, session_id: str) -> tuple[list[EvidenceFile], str]:
+    def list_files(self, cycle_id: str) -> tuple[list[EvidenceFile], str]:
         """仅枚举一条记录目录当前层的 JPG 和 JPEG 文件。
 
         Args:
-            session_id: 请求查看的测量周期编号。
+            cycle_id: 请求查看的周期编号。
 
         Returns:
             (
@@ -110,10 +110,10 @@ class EvidenceService:
                 "available",  # 目录读取状态
             )
         """
-        # 先确认测量记录和证据目录字段存在。
-        self.read_saved_directory(session_id)
+        # 先确认周期记录和证据目录字段存在。
+        self.read_saved_directory(cycle_id)
         try:
-            directory = self.resolve_directory(session_id)
+            directory = self.resolve_directory(cycle_id)
 
             # 只列出当前目录中的普通 JPG 文件，为每张图片生成编号。
             files = []
@@ -137,11 +137,11 @@ class EvidenceService:
         files.sort(key=lambda image: build_evidence_image_sort_key(image.path))
         return files, "available" if files else "no_jpg"
 
-    def open_image(self, session_id: str, image_id: str) -> tuple[BinaryIO, str, int]:
+    def open_image(self, cycle_id: str, image_id: str) -> tuple[BinaryIO, str, int]:
         """按图片列表中的编号打开对应证据文件。
 
         Args:
-            session_id: 请求查看的测量周期编号。
+            cycle_id: 请求查看的周期编号。
             image_id: 列表接口返回的不透明图片编号。
 
         Returns:
@@ -152,7 +152,7 @@ class EvidenceService:
             )
         """
         # 从当前目录的图片列表中查找请求编号。
-        files, state = self.list_files(session_id)
+        files, state = self.list_files(cycle_id)
         if state not in ("available", "no_jpg"):
             raise EvidenceAccessError("证据目录不可读取，请刷新后重试。")
         image = next((image for image in files if image.image_id == image_id), None)
@@ -168,7 +168,7 @@ class EvidenceService:
 
             # 核对打开的文件仍对应原目录和图片，拒绝读取期间被替换的路径。
             opened = os.fstat(image_file.fileno())
-            directory = self.resolve_directory(session_id)
+            directory = self.resolve_directory(cycle_id)
             current = image.path.lstat()
             if image.path.resolve(strict=True).parent != directory or image.path.is_symlink():
                 raise EvidenceAccessError("图片路径已改变，请刷新后重试。", 409)

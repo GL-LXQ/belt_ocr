@@ -71,20 +71,20 @@ class RuntimeMachine(BaseModel):
     status: Literal["online", "offline", "fault"]
     warning: str
     warning_version: int = Field(default=0, ge=0)
-    active_session_id: str | None
+    active_cycle_id: str | None
     waiting_cycle_reset: bool
     inflight_count: int = Field(ge=0)
 
 
-class RuntimeSession(BaseModel):
-    """定义按 Session ID 隔离的周期阶段、结果和频率。"""
+class RuntimeCycle(BaseModel):
+    """定义按周期编号隔离的周期阶段、结果和频率。"""
 
     machine_id: str
-    session_id: str
+    cycle_id: str
     state: Literal["RUNNING", "SAVING_RESULT", "COMMITTED", "FAILED"]
-    cycle_closed: bool
+    onsite_phase_closed: bool
     stages: dict[
-        Literal["session_start", "image_capture", "frequency_collection", "character_recognition", "evidence_storage"],
+        Literal["cycle_start", "image_capture", "frequency_collection", "character_recognition", "evidence_storage"],
         Literal["running", "success", "failed"],
     ]
     recognized_lines: list[str]
@@ -105,4 +105,4 @@ class RuntimeSnapshot(BaseModel):
     started_at: str | None
     sequence: int = Field(ge=0)
     machines: list[RuntimeMachine]
-    sessions: list[RuntimeSession]
+    cycles: list[RuntimeCycle]

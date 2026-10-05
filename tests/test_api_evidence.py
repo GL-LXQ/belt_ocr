@@ -17,8 +17,8 @@ import pytest
 from src.api.evidence_routes import create_evidence_router
 from src.service.evidence_service import EvidenceAccessError, EvidenceService
 from src.repo.machine_repo import MachineRepo
-from src.repo.measurement_record_repo import MeasurementRecordRepo
-from src.service.measurement_record_service import MeasurementRecordService
+from src.repo.cycle_record_repo import CycleRecordRepo
+from src.service.cycle_record_service import CycleRecordService
 
 
 @pytest.fixture
@@ -38,11 +38,11 @@ def evidence_fixture(tmp_path: Path):
     directory = tmp_path / "evidence"
     directory.mkdir()
     service = Mock()
-    service.get_record.side_effect = lambda session_id: {
-        "record": {"evidence_directory": str(directory)} if session_id == "session-one" else None,
+    service.get_record.side_effect = lambda cycle_id: {
+        "record": {"evidence_directory": str(directory)} if cycle_id == "session-one" else None,
     }
     application = FastAPI()
-    application.state.measurement_record_service = service
+    application.state.cycle_record_service = service
     application.include_router(create_evidence_router(), prefix="/api/v1")
     with TestClient(application) as client:
         yield client, service, directory
@@ -108,7 +108,7 @@ def test_listing_does_not_decode_files_and_preserves_nonstandard_names(evidence_
 
 
 def test_images_are_scoped_to_real_records_and_never_accept_filenames(evidence_fixture) -> None:
-    """验证任意图片路径和不存在的测量编号不能读取文件。
+    """验证任意图片路径和不存在的周期编号不能读取文件。
 
     Args:
         evidence_fixture: 隔离接口和目录。
@@ -295,42 +295,42 @@ def test_evidence_pagination_validates_external_boundaries(evidence_fixture, que
 
 
 @pytest.mark.parametrize(
-    ("session_id", "expected_status"),
+    ("cycle_id", "expected_status"),
     (("session-one", 200), (" session-one ", 404), (" stored ", 200), (" ", 404), ("missing", 404)),
 )
-def test_evidence_directory_preserves_exact_record_identity(tmp_path, session_id, expected_status):
+def test_evidence_directory_preserves_exact_record_identity(tmp_path, cycle_id, expected_status):
     """验证证据目录接口按原始周期编号授权且保留缺失提示。
 
     Args:
         tmp_path: pytest 临时目录。
-        session_id: 原始周期编号。
+        cycle_id: 原始周期编号。
         expected_status: 预期 HTTP 状态码。
 
     Returns:
         None  # 精确匹配时返回目录，缺失身份返回原有 404 响应
     """
-    # 创建只含空目录引用的真实测量记录。
+    # 创建只含空目录引用的真实周期记录。
     database_path = tmp_path / "identity.sqlite3"
     with closing(sqlite3.connect(database_path)) as connection, connection:
         MachineRepo.create_table(connection)
-        MeasurementRecordRepo.create_table(connection)
-        for stored_session_id in ("session-one", " stored "):
+        CycleRecordRepo.create_table(connection)
+        for stored_cycle_id in ("session-one", " stored "):
             connection.execute(
-                "INSERT INTO measurement_records "
-                "(session_id, machine_id, start_time, finish_time, recognized_lines, evidence_directory) "
+                "INSERT INTO cycle_records "
+                "(cycle_id, machine_id, start_time, finish_time, recognized_lines, evidence_directory) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
-                (stored_session_id, "1", "2026-10-01", "2026-10-01", "[]", str(tmp_path)),
+                (stored_cycle_id, "1", "2026-10-01", "2026-10-01", "[]", str(tmp_path)),
             )
 
     # 使用真实测量服务注册现有证据路由。
-    service = MeasurementRecordService(MeasurementRecordRepo(database_path))
+    service = CycleRecordService(CycleRecordRepo(database_path))
     application = FastAPI()
-    application.state.measurement_record_service = service
+    application.state.cycle_record_service = service
     application.include_router(create_evidence_router(), prefix="/api/v1")
 
     # 只读取目录身份并检查响应，不创建或读取图片。
     with TestClient(application) as client:
-        response = client.get(f"/api/v1/records/{quote(session_id, safe='')}/evidence-directory")
+        response = client.get(f"/api/v1/records/{quote(cycle_id, safe='')}/evidence-directory")
     assert response.status_code == expected_status
     if expected_status == 200:
         assert response.json()["data"]["directory"] == str(tmp_path.resolve())
@@ -338,5 +338,5 @@ def test_evidence_directory_preserves_exact_record_identity(tmp_path, session_id
         assert response.json() == {
             "success": False,
             "data": None,
-            "message": "测量记录不存在。",
+            "message": "周期记录不存在。",
         }

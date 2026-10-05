@@ -2,10 +2,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { effectScope } from 'vue'
 import { configureApi, requestOptions, api, ApiError, query, imageBlob } from './api'
 import { createSseParser } from './sse'
-import { currentSession, animationState } from './runtimeView'
+import { getCurrentOrLatestCycle, animationState } from './runtimeView'
 import { applySnapshot, runtime, disconnectRuntime } from '../composables/useRuntime'
 import { useRequest } from '../composables/useRequest'
-import type { RuntimeMachine, Session, Snapshot } from './types'
+import type { RuntimeMachine, RuntimeCycle, Snapshot } from './types'
 const machine: RuntimeMachine = {
   id: '1',
   machine_name: '测试机',
@@ -18,15 +18,15 @@ const machine: RuntimeMachine = {
   status: 'online',
   warning: '',
   warning_version: 0,
-  active_session_id: 'new',
+  active_cycle_id: 'new',
   waiting_cycle_reset: false,
   inflight_count: 2,
 }
-const session = (id: string): Session => ({
+const runtimeCycle = (id: string): RuntimeCycle => ({
   machine_id: '1',
-  session_id: id,
+  cycle_id: id,
   state: 'RUNNING',
-  cycle_closed: false,
+  onsite_phase_closed: false,
   stages: { image_capture: 'running', frequency_collection: 'running' },
   recognized_lines: [],
   final_frequency_hz: null,
@@ -43,7 +43,7 @@ const snapshot = (sequence = 1): Snapshot => ({
   started_at: null,
   sequence,
   machines: [machine],
-  sessions: [session('old'), session('new')],
+  cycles: [runtimeCycle('old'), runtimeCycle('new')],
 })
 beforeEach(() => {
   configureApi('http://127.0.0.1:1234/api/v1', 'private-token')
@@ -121,15 +121,15 @@ describe('SSE 分片与快照', () => {
 describe('周期展示隔离', () => {
   it('新周期开始后不使用旧周期的文字或频率', () => {
     const value = snapshot()
-    value.sessions[0].recognized_lines = ['OLD']
-    value.sessions[0].final_frequency_hz = 50
-    expect(currentSession(value, machine)?.recognized_lines).toEqual([])
-    expect(currentSession(value, machine)?.final_frequency_hz).toBeNull()
+    value.cycles[0].recognized_lines = ['OLD']
+    value.cycles[0].final_frequency_hz = 50
+    expect(getCurrentOrLatestCycle(value, machine)?.recognized_lines).toEqual([])
+    expect(getCurrentOrLatestCycle(value, machine)?.final_frequency_hz).toBeNull()
   })
   it('关闭后的最新结果可见，但不驱动现场动画', () => {
     const value = snapshot()
-    const inactive = { ...machine, active_session_id: null }
-    expect(currentSession(value, inactive)?.session_id).toBe('new')
+    const inactive = { ...machine, active_cycle_id: null }
+    expect(getCurrentOrLatestCycle(value, inactive)?.cycle_id).toBe('new')
     expect(animationState(value, inactive)).toEqual({
       extended: false,
       capturing: false,
@@ -149,7 +149,7 @@ describe('周期展示隔离', () => {
     },
   )
   it('找不到新周期时不退回旧结果', () => {
-    expect(currentSession(snapshot(), { ...machine, active_session_id: 'missing' })).toBeUndefined()
+    expect(getCurrentOrLatestCycle(snapshot(), { ...machine, active_cycle_id: 'missing' })).toBeUndefined()
   })
 })
 describe('请求竞态', () => {

@@ -1,4 +1,4 @@
-"""管理测量结果表的字段转换、写入、历史查询和人工复核。"""
+"""管理周期结果表的字段转换、写入、历史查询和人工复核。"""
 
 import json
 import sqlite3
@@ -8,13 +8,13 @@ from pathlib import Path
 
 
 @dataclass(frozen=True)
-class MeasurementRecord:
-    """保存一轮测量需要写入数据库的业务字段。"""
+class CycleRecord:
+    """保存一轮周期需要写入数据库的业务字段。"""
 
     machine_id: str  # 机器编号
-    session_id: str  # 测量周期编号
+    cycle_id: str  # 周期编号
     start_time: str  # 本轮开始时间
-    finish_time: str  # 本轮测量结束时间
+    finish_time: str  # 本轮周期结束时间
     recognized_lines: tuple[str, ...]  # 大写且去除所有空白的正式识别文字
     final_frequency_hz: float | None  # 最终频率
     measurement_frequencies: tuple[dict, ...]  # 频率明细
@@ -24,39 +24,89 @@ class MeasurementRecord:
 
 
 class CommitIntegrityConflictError(ValueError):
-    """标记同一 Session 已有记录与本次提交内容冲突。"""
+    """标记同一周期已有记录与本次提交内容冲突。"""
 
 
-class MeasurementRecordRepo:
-    """管理测量结果表结构、正式记录写入、历史读取和人工复核。"""
+class CycleRecordRepo:
+    """管理周期结果表结构、正式记录写入、历史读取和人工复核。"""
 
     def __init__(self, database_path: Path) -> None:
-        """保存测量结果所在的业务数据库路径。
+        """保存周期结果所在的业务数据库路径。
 
         Args:
             database_path: 业务数据库文件路径。
 
         Returns:
             返回示例：
-                None  # 测量结果表访问对象已初始化
+                None  # 周期结果表访问对象已初始化
         """
         self.database_path = database_path
 
     @staticmethod
     def create_table(connection: sqlite3.Connection) -> None:
-        """在现有连接中创建测量结果表并补齐复核字段和查询索引。
+        """在现有连接中创建周期结果表并补齐复核字段和查询索引。
 
         Args:
             connection: 业务数据库初始化连接。
 
         Returns:
             返回示例：
-                None  # 测量结果表、人工复核字段和查询索引已就绪
+                None  # 周期结果表、人工复核字段和查询索引已就绪
         """
-        # 创建测量结果表。
+        # 在调用方提交前保留全部结构和数据修改。
+        if not connection.in_transaction:
+            connection.execute("BEGIN IMMEDIATE")
+
+        # 识别旧表并拒绝同时存在的两套业务结构。
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        migrating = "measurement_records" in tables
+        if migrating and "cycle_records" in tables:
+            raise ValueError("周期记录新旧表同时存在，停止初始化。")
+        table_name = "measurement_records" if migrating else "cycle_records"
+        if table_name in tables:
+            columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table_name})")}
+            expected_identity = "session_id" if migrating else "cycle_id"
+            conflicting_identity = "cycle_id" if migrating else "session_id"
+            if expected_identity not in columns or conflicting_identity in columns:
+                raise ValueError("周期记录身份列冲突，停止初始化。")
+
+        # 将历史表和周期身份列改为最终名称。
+        if migrating:
+            connection.execute("ALTER TABLE measurement_records RENAME TO cycle_records")
+            connection.execute("ALTER TABLE cycle_records RENAME COLUMN session_id TO cycle_id")
+
+            # 只修改频率明细对象的周期归属字段。
+            records = connection.execute("SELECT cycle_id, measurement_frequencies FROM cycle_records").fetchall()
+            for cycle_id, frequency_json in records:
+                try:
+                    measurements = json.loads(frequency_json)
+                    if not isinstance(measurements, list) or any(not isinstance(item, dict) for item in measurements):
+                        raise ValueError("频率明细必须是对象列表")
+                    changed = False
+                    for measurement in measurements:
+                        if "session_id" in measurement:
+                            if "cycle_id" in measurement:
+                                raise ValueError("频率明细身份字段冲突")
+                            measurement["cycle_id"] = measurement.pop("session_id")
+                            changed = True
+                except (ValueError, TypeError) as error:
+                    raise ValueError(f"周期 {cycle_id} 的频率明细迁移失败：{error}") from error
+
+                # 使用正式写入的序列化格式保存已修改明细。
+                if changed:
+                    connection.execute(
+                        "UPDATE cycle_records SET measurement_frequencies=? WHERE cycle_id=?",
+                        (json.dumps(measurements, ensure_ascii=False, sort_keys=True), cycle_id),
+                    )
+
+            # 移除旧名称索引，后续按原列顺序建立新索引。
+            connection.execute("DROP INDEX IF EXISTS idx_measurement_records_finish_session")
+            connection.execute("DROP INDEX IF EXISTS idx_measurement_records_machine_finish_session")
+
+        # 创建周期记录表。
         connection.execute("""
-            CREATE TABLE IF NOT EXISTS measurement_records (
-                session_id TEXT PRIMARY KEY,
+            CREATE TABLE IF NOT EXISTS cycle_records (
+                cycle_id TEXT PRIMARY KEY,
                 machine_id TEXT NOT NULL,
                 start_time TEXT NOT NULL,
                 finish_time TEXT NOT NULL,
@@ -72,35 +122,35 @@ class MeasurementRecordRepo:
         """)
 
         # 为已有开发库补齐人工复核字段。
-        columns = connection.execute("PRAGMA table_info(measurement_records)")
+        columns = connection.execute("PRAGMA table_info(cycle_records)")
         existing_columns = {column[1] for column in columns}
         if "reviewed_at" not in existing_columns:
             connection.execute(
-                "ALTER TABLE measurement_records ADD COLUMN reviewed_at TEXT"
+                "ALTER TABLE cycle_records ADD COLUMN reviewed_at TEXT"
             )
         if "reviewed_lines" not in existing_columns:
             connection.execute(
-                "ALTER TABLE measurement_records ADD COLUMN reviewed_lines TEXT"
+                "ALTER TABLE cycle_records ADD COLUMN reviewed_lines TEXT"
             )
 
         # 创建按结束时间和周期编号倒序查询的索引。
         connection.execute("""
-            CREATE INDEX IF NOT EXISTS idx_measurement_records_finish_session
-            ON measurement_records (finish_time DESC, session_id DESC)
+            CREATE INDEX IF NOT EXISTS idx_cycle_records_finish_cycle
+            ON cycle_records (finish_time DESC, cycle_id DESC)
         """)
 
         # 创建按机器筛选并按结束时间和周期编号倒序查询的索引。
         connection.execute("""
-            CREATE INDEX IF NOT EXISTS idx_measurement_records_machine_finish_session
-            ON measurement_records (machine_id, finish_time DESC, session_id DESC)
+            CREATE INDEX IF NOT EXISTS idx_cycle_records_machine_finish_cycle
+            ON cycle_records (machine_id, finish_time DESC, cycle_id DESC)
         """)
 
     @staticmethod
-    def serialize_record_values(record: MeasurementRecord) -> tuple[str | int | float | None, ...]:
-        """将测量记录转换为原始测量字段对应的数据库列值。
+    def serialize_record_values(record: CycleRecord) -> tuple[str | int | float | None, ...]:
+        """将周期记录转换为原始周期字段对应的数据库列值。
 
         Args:
-            record: 本轮测量的业务字段和证据图片目录。
+            record: 本轮周期的业务字段和证据图片目录。
 
         Returns:
             返回示例：
@@ -116,7 +166,7 @@ class MeasurementRecordRepo:
                     None,  # 人工复核原因
                 )
         """
-        # 按测量表的原始字段顺序转换列值。
+        # 按周期表的原始字段顺序转换列值。
         return (
             record.machine_id,
             record.start_time,
@@ -132,15 +182,15 @@ class MeasurementRecordRepo:
     @staticmethod
     def insert_or_verify_record(
         connection: sqlite3.Connection,
-        session_id: str,
+        cycle_id: str,
         record_values: tuple[str | int | float | None, ...],
     ) -> bool:
-        """在调用方事务中核对已有测量内容或插入新记录。
+        """在调用方事务中核对已有周期内容或插入新记录。
 
         Args:
             connection: 调用方已经开启事务的数据库连接。
-            session_id: 本次提交的测量周期编号。
-            record_values: 按原始测量字段顺序转换的九项数据库列值。
+            cycle_id: 本次提交的周期编号。
+            record_values: 按原始周期字段顺序转换的九项数据库列值。
 
         Returns:
             返回示例：
@@ -153,25 +203,25 @@ class MeasurementRecordRepo:
             "recognized_lines, final_frequency_hz, "
             "evidence_directory, measurement_frequencies, "
             "needs_review, review_reason "
-            "FROM measurement_records WHERE session_id = ?",
-            (session_id,),
+            "FROM cycle_records WHERE cycle_id = ?",
+            (cycle_id,),
         ).fetchone()
 
         # 已有记录时核对内容，一致则结束写入。
         if existing_record is not None:
             if existing_record != record_values:
-                raise CommitIntegrityConflictError("同一 Session 的提交内容不一致。")
+                raise CommitIntegrityConflictError("同一周期的提交内容不一致。")
             return False
 
-        # 写入本轮测量记录。
+        # 写入本轮周期记录。
         connection.execute(
-            "INSERT INTO measurement_records (session_id, machine_id, "
+            "INSERT INTO cycle_records (cycle_id, machine_id, "
             "start_time, finish_time, recognized_lines, "
             "final_frequency_hz, evidence_directory, "
             "measurement_frequencies, needs_review, "
             "review_reason) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (session_id, *record_values),
+            (cycle_id, *record_values),
         )
         return True
 
@@ -188,7 +238,7 @@ class MeasurementRecordRepo:
         text_match_mode: str = "contains",
         text_length: int | None = None,
     ) -> list[dict]:
-        """按复核状态、机器、结束时间和有效文字分页读取测量历史。
+        """按复核状态、机器、结束时间和有效文字分页读取周期历史。
 
         Args:
             review_status: None 表示全部，normal、pending、reviewed 表示查询状态。
@@ -204,7 +254,7 @@ class MeasurementRecordRepo:
         Returns:
             返回示例：
                 [{
-                    "session_id": "session-1",  # 测量周期编号
+                    "cycle_id": "session-1",  # 周期编号
                     "machine_id": "1",  # 机器编号
                     "machine_name": "皮带机 1",  # 机器名称或编号
                     "finish_time": "2026-09-27T08:00:00+00:00",  # 结束时间
@@ -227,7 +277,7 @@ class MeasurementRecordRepo:
             text_length,
         )
 
-        # 读取测量结果和对应机器名称。
+        # 读取周期结果和对应机器名称。
         with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
             connection.row_factory = sqlite3.Row
             return self._read_record_rows(connection, where_clause, parameters, limit, offset)
@@ -245,7 +295,7 @@ class MeasurementRecordRepo:
         text_match_mode: str = "contains",
         text_length: int | None = None,
     ) -> dict:
-        """在同一只读快照中统计并读取当前页测量记录。
+        """在同一只读快照中统计并读取当前页周期记录。
 
         Args:
             review_status: None 表示全部，normal、pending、reviewed 表示查询状态。
@@ -261,9 +311,9 @@ class MeasurementRecordRepo:
         Returns:
             返回示例：
                 {
-                    "records": [  # 当前页测量记录
+                    "records": [  # 当前页周期记录
                         {
-                            "session_id": "session-1",  # 测量周期编号
+                            "cycle_id": "session-1",  # 周期编号
                             "machine_id": "1",  # 机器编号
                             "machine_name": "皮带机 1",  # 机器名称或编号
                             "finish_time": "2026-09-27T08:00:00+00:00",  # 结束时间
@@ -296,7 +346,7 @@ class MeasurementRecordRepo:
 
             # 统计符合当前筛选条件的记录总数。
             total = connection.execute(
-                "SELECT COUNT(*) FROM measurement_records AS record" + where_clause,
+                "SELECT COUNT(*) FROM cycle_records AS record" + where_clause,
                 parameters,
             ).fetchone()[0]
 
@@ -315,7 +365,7 @@ class MeasurementRecordRepo:
         limit: int,
         offset: int,
     ) -> list[dict]:
-        """使用现有行字典连接读取测量记录及机器名称。
+        """使用现有行字典连接读取周期记录及机器名称。
 
         Args:
             connection: 已设置 sqlite3.Row 的数据库连接。
@@ -327,7 +377,7 @@ class MeasurementRecordRepo:
         Returns:
             返回示例：
                 [{
-                    "session_id": "session-1",  # 测量周期编号
+                    "cycle_id": "session-1",  # 周期编号
                     "machine_id": "1",  # 机器编号
                     "machine_name": "皮带机 1",  # 机器名称或编号
                     "finish_time": "2026-09-27T08:00:00+00:00",  # 结束时间
@@ -341,15 +391,15 @@ class MeasurementRecordRepo:
         """
         # 读取当前筛选条件下按时间与周期编号倒序排列的记录。
         rows = connection.execute(
-            "SELECT record.session_id, record.machine_id, "
+            "SELECT record.cycle_id, record.machine_id, "
             "COALESCE(machine.machine_name, record.machine_id) AS machine_name, "
             "record.finish_time, record.recognized_lines, "
             "record.final_frequency_hz, record.evidence_directory, record.needs_review, "
             "record.reviewed_at, record.reviewed_lines "
-            "FROM measurement_records AS record "
+            "FROM cycle_records AS record "
             "LEFT JOIN machine ON CAST(machine.id AS TEXT) = record.machine_id"
             + where_clause
-            + " ORDER BY record.finish_time DESC, record.session_id DESC"
+            + " ORDER BY record.finish_time DESC, record.cycle_id DESC"
             + " LIMIT ? OFFSET ?",
             (*parameters, limit, offset),
         ).fetchall()
@@ -381,7 +431,7 @@ class MeasurementRecordRepo:
 
         Returns:
             返回示例：
-                25  # 当前筛选条件下的测量记录数
+                25  # 当前筛选条件下的周期记录数
         """
         # 生成列表与总数共用的筛选条件。
         where_clause, parameters = self._build_record_filters(
@@ -397,7 +447,7 @@ class MeasurementRecordRepo:
         # 查询符合筛选条件的记录总数。
         with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
             row = connection.execute(
-                "SELECT COUNT(*) FROM measurement_records AS record" + where_clause,
+                "SELECT COUNT(*) FROM cycle_records AS record" + where_clause,
                 parameters,
             ).fetchone()
         return row[0]
@@ -412,7 +462,7 @@ class MeasurementRecordRepo:
         text_match_mode: str,
         text_length: int | None,
     ) -> tuple[str, list[str | int]]:
-        """整理测量记录列表和总数共用的 SQL 条件与绑定参数。
+        """整理周期记录列表和总数共用的 SQL 条件与绑定参数。
 
         Args:
             review_status: None 或 normal、pending、reviewed。
@@ -516,7 +566,7 @@ class MeasurementRecordRepo:
                         ),
                         0
                     ) AS pending_review_count
-                FROM measurement_records
+                FROM cycle_records
                 WHERE finish_time >= ? AND finish_time < ?
                 """,
                 (start_finish_time, end_finish_time),
@@ -529,7 +579,7 @@ class MeasurementRecordRepo:
         }
 
     def list_record_machines(self) -> list[dict]:
-        """读取所有出现过测量记录的机器。
+        """读取所有出现过周期记录的机器。
 
         Args:
             无外部参数。
@@ -547,22 +597,22 @@ class MeasurementRecordRepo:
             rows = connection.execute(
                 "SELECT DISTINCT record.machine_id, "
                 "COALESCE(machine.machine_name, record.machine_id) AS machine_name "
-                "FROM measurement_records AS record "
+                "FROM cycle_records AS record "
                 "LEFT JOIN machine ON CAST(machine.id AS TEXT) = record.machine_id "
                 "ORDER BY machine_name, record.machine_id"
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def get_record(self, session_id: str) -> dict | None:
-        """按周期编号读取一条测量记录的完整查看字段。
+    def get_record(self, cycle_id: str) -> dict | None:
+        """按周期编号读取一条周期记录的完整查看字段。
 
         Args:
-            session_id: 待查看的测量周期编号。
+            cycle_id: 待查看的周期编号。
 
         Returns:
             返回示例：
                 {
-                    "session_id": "session-1",  # 测量周期编号
+                    "cycle_id": "session-1",  # 周期编号
                     "machine_id": "1",  # 机器编号
                     "machine_name": "皮带机 1",  # 机器名称或编号
                     "start_time": "2026-09-27T07:59:00+00:00",  # 开始时间
@@ -577,30 +627,30 @@ class MeasurementRecordRepo:
                 }
                 None  # 周期编号没有对应记录
         """
-        # 按周期编号读取测量详情及对应机器名称。
+        # 按周期编号读取周期详情及对应机器名称。
         with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
             connection.row_factory = sqlite3.Row
             row = connection.execute(
-                "SELECT record.session_id, record.machine_id, "
+                "SELECT record.cycle_id, record.machine_id, "
                 "COALESCE(machine.machine_name, record.machine_id) AS machine_name, "
                 "record.start_time, record.finish_time, record.recognized_lines, "
                 "record.final_frequency_hz, record.evidence_directory, "
                 "record.needs_review, record.review_reason, "
                 "record.reviewed_at, record.reviewed_lines "
-                "FROM measurement_records AS record "
+                "FROM cycle_records AS record "
                 "LEFT JOIN machine ON CAST(machine.id AS TEXT) = record.machine_id "
-                "WHERE record.session_id = ?",
-                (session_id,),
+                "WHERE record.cycle_id = ?",
+                (cycle_id,),
             ).fetchone()
         return dict(row) if row is not None else None
 
     def complete_review(
-        self, session_id: str, reviewed_at: str, reviewed_lines: str | None
+        self, cycle_id: str, reviewed_at: str, reviewed_lines: str | None
     ) -> bool:
-        """只对尚未复核的测量记录写入人工结论。
+        """只对尚未复核的周期记录写入人工结论。
 
         Args:
-            session_id: 待复核的测量周期编号。
+            cycle_id: 待复核的周期编号。
             reviewed_at: UTC ISO 格式的复核时间。
             reviewed_lines: 人工文字 JSON；确认原结果时为 None。
 
@@ -613,10 +663,10 @@ class MeasurementRecordRepo:
         with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
             with connection:
                 cursor = connection.execute(
-                    "UPDATE measurement_records "
+                    "UPDATE cycle_records "
                     "SET reviewed_at = ?, reviewed_lines = ? "
-                    "WHERE session_id = ? AND needs_review = 1 "
+                    "WHERE cycle_id = ? AND needs_review = 1 "
                     "AND reviewed_at IS NULL",
-                    (reviewed_at, reviewed_lines, session_id),
+                    (reviewed_at, reviewed_lines, cycle_id),
                 )
                 return cursor.rowcount == 1

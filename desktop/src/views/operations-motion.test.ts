@@ -103,7 +103,7 @@ function createDeferred<T>() {
 }
 
 /**
- * 创建含活动测量周期的运行快照。
+ * 创建含活动周期的运行快照。
  * Args:
  *   overrides: 本次覆盖的运行字段。
  * Returns:
@@ -128,18 +128,18 @@ function createSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
         status: 'online',
         warning: '',
         warning_version: 0,
-        active_session_id: 'cycle-1',
+        active_cycle_id: 'cycle-1',
         waiting_cycle_reset: false,
         inflight_count: 1,
       },
     ],
-    sessions: [
+    cycles: [
       {
         machine_id: '1',
-        session_id: 'cycle-1',
+        cycle_id: 'cycle-1',
         state: 'RUNNING',
-        cycle_closed: false,
-        stages: { session_start: 'success', image_capture: 'running' },
+        onsite_phase_closed: false,
+        stages: { cycle_start: 'success', image_capture: 'running' },
         recognized_lines: ['FIRST'],
         final_frequency_hz: 52.5,
         start_time: null,
@@ -231,7 +231,7 @@ describe('真实操作状态与轻量动效', () => {
     // 运行字段和告警直接跟随本次快照，视觉过渡不延后故障遮罩。
     const failed = createSnapshot({ sequence: 2 })
     failed.machines[0]!.failure_reason = '采集失败'
-    failed.sessions[0]!.stages = { session_start: 'success', image_capture: 'failed' }
+    failed.cycles[0]!.stages = { cycle_start: 'success', image_capture: 'failed' }
     runtime.value = failed
     await nextTick()
     expect(wrapper.get('.machine-card').classes()).toContain('has-failure')
@@ -241,13 +241,13 @@ describe('真实操作状态与轻量动效', () => {
 
     // 恢复后不残留故障遮罩，频率数值与当前步骤没有滚动或延迟。
     const recovered = createSnapshot({ sequence: 3 })
-    recovered.sessions[0]!.stages = {
-      session_start: 'success',
+    recovered.cycles[0]!.stages = {
+      cycle_start: 'success',
       image_capture: 'success',
       frequency_collection: 'running',
       character_recognition: 'running',
     }
-    recovered.sessions[0]!.final_frequency_hz = 61.25
+    recovered.cycles[0]!.final_frequency_hz = 61.25
     runtime.value = recovered
     await nextTick()
     expect(wrapper.get('.machine-card').classes()).not.toContain('has-failure')

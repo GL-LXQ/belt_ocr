@@ -29,23 +29,23 @@ def test_backend_module_identity_in_fresh_process(tmp_path: Path) -> None:
         from src.api import app
         from src import database, enums, models
         from src.ocr import process
-        from src.repo import measurement_record_repo
+        from src.repo import cycle_record_repo
         from src.runtime import machine_runtime, runtime_host, system_runtime
-        from src.service import measurement_record_service
+        from src.service import cycle_record_service
 
         # API、Service 和写入链引用同一份 Repo 及业务输入类型。
-        assert app.MeasurementRecordRepo is measurement_record_service.MeasurementRecordRepo
-        assert app.MeasurementRecordRepo is measurement_record_repo.MeasurementRecordRepo
-        assert database.MeasurementRecord is machine_runtime.MeasurementRecord
-        assert database.MeasurementRecord is measurement_record_repo.MeasurementRecord
-        assert machine_runtime.CommitIntegrityConflictError is measurement_record_repo.CommitIntegrityConflictError
+        assert app.CycleRecordRepo is cycle_record_service.CycleRecordRepo
+        assert app.CycleRecordRepo is cycle_record_repo.CycleRecordRepo
+        assert database.CycleRecord is machine_runtime.CycleRecord
+        assert database.CycleRecord is cycle_record_repo.CycleRecord
+        assert machine_runtime.CommitIntegrityConflictError is cycle_record_repo.CommitIntegrityConflictError
 
         # 各层使用同一份 OCR 故障类型及运行时枚举。
         assert runtime_host.OcrProcessError is system_runtime.OcrProcessError
         assert system_runtime.OcrProcessError is machine_runtime.OcrProcessError
         assert machine_runtime.OcrProcessError is process.OcrProcessError
         assert system_runtime.EventType is machine_runtime.EventType is enums.EventType
-        assert machine_runtime.SessionState is models.SessionState is enums.SessionState
+        assert machine_runtime.CycleState is models.CycleState is enums.CycleState
         assert machine_runtime.OCRState is models.OCRState is enums.OCRState
 
         # 默认 worker 保持轻量导入，不加载推理引擎或模型依赖。
@@ -55,7 +55,7 @@ def test_backend_module_identity_in_fresh_process(tmp_path: Path) -> None:
         assert "paddle" not in sys.modules
 
         # 由真实 Repo 抛出冲突，并用机器运行时引用的异常类型捕获。
-        repository = measurement_record_repo.MeasurementRecordRepo
+        repository = cycle_record_repo.CycleRecordRepo
         record_values = ("1", "start", "finish", "[]", None, "evidence", "[]", 0, None)
         with closing(sqlite3.connect(":memory:")) as connection, connection:
             repository.create_table(connection)
@@ -63,7 +63,7 @@ def test_backend_module_identity_in_fresh_process(tmp_path: Path) -> None:
             try:
                 repository.insert_or_verify_record(connection, "session-1", ("2", *record_values[1:]))
             except machine_runtime.CommitIntegrityConflictError as error:
-                assert type(error) is measurement_record_repo.CommitIntegrityConflictError
+                assert type(error) is cycle_record_repo.CommitIntegrityConflictError
             else:
                 raise AssertionError("提交冲突未被拒绝")
 

@@ -216,7 +216,7 @@ async def test_mvs_capture_error_publishes_machine_failure() -> None:
     await camera.capture_and_deliver_result("session-1", capture_task)
     event = publish_event.await_args.args[0]
     assert event.event_type == EventType.CAPTURE_FAILED
-    assert event.session_id == "session-1"
+    assert event.cycle_id == "session-1"
     assert event.payload == "GetImageBuffer 失败"
     assert "Traceback (most recent call last):" in event.traceback_text
     assert "run_capture" in event.traceback_text
@@ -335,7 +335,7 @@ async def test_capture_completion_logs_actual_frame_rate_once(
     assert len(completion_messages) == 1
     completion_message = completion_messages[0]
     for expected_text in (
-        "machine_id=1", "session_id=session-1", "采集 1 张", "耗时 250 ms", "实际约 4.0 FPS",
+        "machine_id=1", "cycle_id=session-1", "采集 1 张", "耗时 250 ms", "实际约 4.0 FPS",
     ):
         assert expected_text in completion_message
     assert "capture_summary" not in completion_message
@@ -378,7 +378,7 @@ async def test_early_close_waits_for_stream_stop_not_delivery_or_old_callback() 
             返回示例：
                 None  # 所属结果已交付
         """
-        if event.session_id == "first":
+        if event.cycle_id == "first":
             delivery_entered.set()
             await delivery_release.wait()
 
@@ -505,10 +505,10 @@ async def test_camera_stop_waits_for_all_cycle_deliveries() -> None:
             None  # 两轮交付全部完成后 stop 才返回
     """
     delivery_entered = {
-        session_id: asyncio.Event() for session_id in ("first", "second")
+        cycle_id: asyncio.Event() for cycle_id in ("first", "second")
     }
     delivery_release = {
-        session_id: asyncio.Event() for session_id in ("first", "second")
+        cycle_id: asyncio.Event() for cycle_id in ("first", "second")
     }
 
     async def deliver_after_release(event):
@@ -521,8 +521,8 @@ async def test_camera_stop_waits_for_all_cycle_deliveries() -> None:
             返回示例：
                 None  # 所属结果交付结束
         """
-        delivery_entered[event.session_id].set()
-        await delivery_release[event.session_id].wait()
+        delivery_entered[event.cycle_id].set()
+        await delivery_release[event.cycle_id].wait()
 
     camera = create_test_delivery_camera(deliver_after_release)
     shutdown_task = None

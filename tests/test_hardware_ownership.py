@@ -90,7 +90,7 @@ async def test_start_failure_releases_global_owner_and_prevents_same_instance_re
         await runtime.start()
     with HardwareOwnershipLock():
         assert not runtime.cleanup_failed
-    with pytest.raises(RuntimeError, match="新的测量应用实例"):
+    with pytest.raises(RuntimeError, match="新的周期应用实例"):
         await runtime.start()
 
 

@@ -12,10 +12,10 @@ from src.api.app import create_app
 from src.result import Result
 from src.service.abnormal_event_service import AbnormalEventServiceError
 from src.service.machine_service import MachineDuplicateFieldError, MachineService, MachineServiceError
-from src.service.measurement_record_service import (
-    MeasurementRecordService,
-    MeasurementRecordServiceError,
-    MeasurementReviewAlreadyCompletedError,
+from src.service.cycle_record_service import (
+    CycleRecordService,
+    CycleRecordServiceError,
+    CycleReviewAlreadyCompletedError,
 )
 
 
@@ -36,7 +36,7 @@ def api_services(tmp_path):
     """
     # 隔离宿主机器快照读取与接口服务调用。
     machine_service = Mock()
-    measurement_record_service = Mock()
+    cycle_record_service = Mock()
     abnormal_event_service = Mock()
     host = RuntimeHost(tmp_path, lambda: {"machines": []})
     token = "api-service-regression-token-000000000000"
@@ -44,7 +44,7 @@ def api_services(tmp_path):
         tmp_path,
         token=token,
         machine_service=machine_service,
-        measurement_record_service=measurement_record_service,
+        cycle_record_service=cycle_record_service,
         abnormal_event_service=abnormal_event_service,
         runtime_host=host,
     )
@@ -57,7 +57,7 @@ def api_services(tmp_path):
         headers={"Authorization": f"Bearer {token}"},
         raise_server_exceptions=False,
     ) as client:
-        yield client, machine_service, measurement_record_service, abnormal_event_service
+        yield client, machine_service, cycle_record_service, abnormal_event_service
 
 
 def test_result_factories_preserve_public_fields():
@@ -236,12 +236,12 @@ def test_today_measurement_summary_uses_local_date(api_services):
     Returns:
         None  # 日期及两个计数字段原样返回
     """
-    client, _, measurement_record_service, _ = api_services
+    client, _, cycle_record_service, _ = api_services
     summary = {"recognition_count": 128, "pending_review_count": 6}
-    measurement_record_service.get_daily_summary.return_value = summary
+    cycle_record_service.get_daily_summary.return_value = summary
     target_date = date.today()
     assert client.get("/api/v1/records/summary").json()["data"] == summary
-    measurement_record_service.get_daily_summary.assert_called_once_with(target_date)
+    cycle_record_service.get_daily_summary.assert_called_once_with(target_date)
 
 
 def test_history_parameters_and_review_failure(api_services):
@@ -257,7 +257,7 @@ def test_history_parameters_and_review_failure(api_services):
 
     # 使用真实服务验证业务错误没有进入仓储。
     record_repo = Mock()
-    client.app.state.measurement_record_service = MeasurementRecordService(record_repo)
+    client.app.state.cycle_record_service = CycleRecordService(record_repo)
 
     # 原有请求模型参数继续返回 422。
     for query in (
@@ -283,7 +283,7 @@ def test_history_parameters_and_review_failure(api_services):
     ):
         response = client.request(method, url, json={} if method == "POST" else None)
         assert response.status_code == expected_status
-        assert response.json()["message"] == "Session ID 不能为空。"
+        assert response.json()["message"] == "周期编号 不能为空。"
     assert record_repo.mock_calls == []
 
     # 详情和复核均通过真实服务清理编号。
@@ -297,9 +297,9 @@ def test_history_parameters_and_review_failure(api_services):
     assert record_repo.complete_review.call_args.args[0] == "session-1"
 
     # 合法筛选保留日期对象和未标准化的查询文字。
-    client.app.state.measurement_record_service = service
+    client.app.state.cycle_record_service = service
     service.list_records.return_value = {
-        "records": [{"session_id": "session-1"}],
+        "records": [{"cycle_id": "session-1"}],
         "page": 2,
         "page_size": 20,
         "total": 21,
@@ -328,8 +328,8 @@ def test_history_parameters_and_review_failure(api_services):
 
     # 重复复核保留 data=True，普通错误保持 data=None。
     for error, expected_data in (
-        (MeasurementReviewAlreadyCompletedError("该记录已完成复核。"), True),
-        (MeasurementRecordServiceError("人工复核保存失败"), None),
+        (CycleReviewAlreadyCompletedError("该记录已完成复核。"), True),
+        (CycleRecordServiceError("人工复核保存失败"), None),
     ):
         service.complete_review.side_effect = error
         response = client.post("/api/v1/records/%20session-1%20/review", json={})
@@ -342,10 +342,10 @@ def test_history_parameters_and_review_failure(api_services):
     ("service_index", "method_name", "url", "error_type"),
     (
         (1, "list_machines", "/api/v1/machines", MachineServiceError),
-        (2, "get_daily_summary", "/api/v1/records/summary", MeasurementRecordServiceError),
-        (2, "list_record_machines", "/api/v1/records/machines", MeasurementRecordServiceError),
-        (2, "list_records", "/api/v1/records", MeasurementRecordServiceError),
-        (2, "get_record_details", "/api/v1/records/session-1", MeasurementRecordServiceError),
+        (2, "get_daily_summary", "/api/v1/records/summary", CycleRecordServiceError),
+        (2, "list_record_machines", "/api/v1/records/machines", CycleRecordServiceError),
+        (2, "list_records", "/api/v1/records", CycleRecordServiceError),
+        (2, "get_record_details", "/api/v1/records/session-1", CycleRecordServiceError),
         (3, "list_events", "/api/v1/abnormal-events", AbnormalEventServiceError),
         (3, "list_machine_ids", "/api/v1/abnormal-events/machines", AbnormalEventServiceError),
         (3, "get_event", "/api/v1/abnormal-events/3", AbnormalEventServiceError),
@@ -383,7 +383,7 @@ def test_simple_requests_forward_service_data(api_services):
     """
     client, _, records, events = api_services
     records.list_record_machines.return_value = {"machines": [{"machine_id": "1"}]}
-    records.get_record_details.return_value = {"record": {"session_id": "session-1"}}
+    records.get_record_details.return_value = {"record": {"cycle_id": "session-1"}}
     events.list_machine_ids.return_value = {"machine_ids": ["1"]}
     events.list_events.return_value = {"events": [{"abnormal_event_id": 3}]}
     events.get_event.return_value = {"event": {"abnormal_event_id": 3}}
@@ -402,12 +402,12 @@ def test_simple_requests_forward_service_data(api_services):
     records.get_record_details.assert_called_once_with(" session-1 ")
 
     # 异常筛选字段原样交给服务整理。
-    for machine_id, session_id in (
+    for machine_id, cycle_id in (
         (" 1 ", " session-1 "), (" ", " "),
     ):
-        client.get("/api/v1/abnormal-events", params={"machine_id": machine_id, "session_id": session_id})
+        client.get("/api/v1/abnormal-events", params={"machine_id": machine_id, "cycle_id": cycle_id})
         events.list_events.assert_called_with(
-            machine_id, session_id, start_date=None, end_date=None,
+            machine_id, cycle_id, start_date=None, end_date=None,
             handling_status=None, page=1, page_size=20,
         )
 

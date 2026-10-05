@@ -20,7 +20,7 @@ ERROR_DESCRIPTIONS = {
     "OCR_FAILED": "OCR 识别执行失败",
     "OCR_LOCK_WAIT_TIMEOUT": "OCR 识别资源等待超时",
     "OCR_TIMEOUT": "OCR 识别超时",
-    "CYCLE_TIMEOUT": "测量周期超时",
+    "CYCLE_TIMEOUT": "周期超时",
     "FREQUENCY_NO_VALID_MEASUREMENT": "没有有效频率读数",
     "EVIDENCE_ENCODING_FAILED": "证据图片编码失败",
 }
@@ -37,7 +37,7 @@ EVENT_DESCRIPTIONS = {
     "OCRLockWaitTimeout": "OCR 识别资源等待超时",
     "OCRTimeout": "OCR 识别超时",
     "FrequencyMeasured": "收到频率读数",
-    "CycleTimeout": "测量周期超时",
+    "CycleTimeout": "周期超时",
 }
 
 
@@ -62,7 +62,7 @@ def format_event_summary(payload_json: str) -> str:
     # 读取周期错误和独立消息，只使用已保存的文字。
     parts = []
     if isinstance(payload, dict):
-        errors = payload.get("session_errors")
+        errors = payload.get("cycle_errors")
         if isinstance(errors, list):
             parts.extend(ERROR_DESCRIPTIONS.get(error, error) for error in errors if isinstance(error, str) and error)
         message = payload.get("message")
@@ -145,7 +145,7 @@ class AbnormalEventService:
     def list_events(
         self,
         machine_id: str | None = None,
-        session_id: str | None = None,
+        cycle_id: str | None = None,
         start_date: date | None = None,
         end_date: date | None = None,
         *,
@@ -157,7 +157,7 @@ class AbnormalEventService:
 
         Args:
             machine_id: 指定机器编号，None 表示全部机器。
-            session_id: 完整 Session ID，None 表示全部周期。
+            cycle_id: 完整周期编号，None 表示全部周期。
             start_date: 可选的本地记录开始日期。
             end_date: 可选的本地记录结束日期，包含整天。
             handling_status: pending 表示待处理，handled 表示已处理，None 表示全部。
@@ -171,7 +171,7 @@ class AbnormalEventService:
                         "abnormal_event_id": 5,  # 异常事件主键
                         "created_at": 1790496570.9,  # 记录写入时间戳
                         "machine_id": "1",  # 机器编号
-                        "session_id": "session-1",  # 周期编号
+                        "cycle_id": "session-1",  # 周期编号
                         "reason": "OCR 识别超时",  # 异常原因描述
                         "payload_json": "{}",  # 完整原始内容
                         "payload_summary": "无附加信息",  # 可读列表摘要
@@ -184,8 +184,8 @@ class AbnormalEventService:
             machine_id = machine_id.strip() or None
 
         # 清理可选周期筛选，将空白转换为未指定。
-        if session_id is not None:
-            session_id = session_id.strip() or None
+        if cycle_id is not None:
+            cycle_id = cycle_id.strip() or None
 
         # 将本地开始日零点转换为 UTC 时间戳下界。
         start_created_at = None
@@ -204,7 +204,7 @@ class AbnormalEventService:
             if page is None:
                 events = self.abnormal_event_repo.list_events(
                     machine_id,
-                    session_id,
+                    cycle_id,
                     start_created_at=start_created_at,
                     end_created_at=end_created_at,
                     handling_status=handling_status,
@@ -213,7 +213,7 @@ class AbnormalEventService:
             else:
                 result = self.abnormal_event_repo.get_event_page(
                     machine_id,
-                    session_id,
+                    cycle_id,
                     start_created_at=start_created_at,
                     end_created_at=end_created_at,
                     handling_status=handling_status,
@@ -231,9 +231,9 @@ class AbnormalEventService:
         except sqlite3.Error as error:
             # 记录数据库读取故障。
             logger.exception(
-                "异常事件读取失败 machine_id=%s session_id=%s，原因：%s",
+                "异常事件读取失败 machine_id=%s cycle_id=%s，原因：%s",
                 machine_id,
-                session_id,
+                cycle_id,
                 summarize_log_reason(error),
             )
 
@@ -258,7 +258,7 @@ class AbnormalEventService:
                         "abnormal_event_id": 5,  # 异常事件主键
                         "created_at": 1790496570.9,  # 记录写入时间戳
                         "machine_id": "1",  # 机器编号
-                        "session_id": "session-1",  # 周期编号
+                        "cycle_id": "session-1",  # 周期编号
                         "reason": "OCR 识别超时",  # 异常原因描述
                         "payload_json": "{}",  # 完整原始内容
                         "traceback_text": None,  # 真实异常堆栈，没有时为空
@@ -298,7 +298,7 @@ class AbnormalEventService:
                     "abnormal_event_id": 5,  # 异常事件主键
                     "created_at": 1790496570.9,  # 原始记录时间
                     "machine_id": "1",  # 机器编号
-                    "session_id": "session-1",  # 周期编号
+                    "cycle_id": "session-1",  # 周期编号
                     "reason": "OCR 识别超时",  # 原始异常原因
                     "payload_json": "{}",  # 原始事件内容
                     "traceback_text": None,  # 真实异常堆栈，没有时为空

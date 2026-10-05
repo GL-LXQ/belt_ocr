@@ -10,13 +10,13 @@ from pathlib import Path
 import pytest
 
 from src.repo.machine_repo import MachineRepo
-from src.repo.measurement_record_repo import MeasurementRecordRepo
-from scripts import backup_measurements
-from scripts.backup_measurements import create_backup, describe_file, main, restore_backup, verify_backup
+from src.repo.cycle_record_repo import CycleRecordRepo
+from scripts import backup_cycles
+from scripts.backup_cycles import create_backup, describe_file, main, restore_backup, verify_backup
 
 
 @pytest.fixture
-def measurement_source(tmp_path: Path) -> tuple[Path, Path]:
+def cycle_source(tmp_path: Path) -> tuple[Path, Path]:
     """准备含机器、人工复核、跨月时间和六张证据的临时库。
 
     Args:
@@ -34,50 +34,50 @@ def measurement_source(tmp_path: Path) -> tuple[Path, Path]:
     source_root.mkdir()
     database_path = source_root / "measurements.sqlite3"
     evidence_root = source_root / "evidence"
-    session_directory = evidence_root / "20260930" / "1" / "session-1"
-    session_directory.mkdir(parents=True)
+    cycle_directory = evidence_root / "20260930" / "1" / "session-1"
+    cycle_directory.mkdir(parents=True)
     with closing(sqlite3.connect(database_path)) as connection, connection:
         MachineRepo.create_table(connection)
-        MeasurementRecordRepo.create_table(connection)
+        CycleRecordRepo.create_table(connection)
         connection.execute(
             "INSERT INTO machine (id, machine_name, camera_serial, frequency_meter_serial) "
             "VALUES (1, '皮带机一', 'camera-1', 'frequency-1')"
         )
         connection.execute(
-            "INSERT INTO measurement_records "
-            "(session_id, machine_id, start_time, finish_time, recognized_lines, final_frequency_hz, "
+            "INSERT INTO cycle_records "
+            "(cycle_id, machine_id, start_time, finish_time, recognized_lines, final_frequency_hz, "
             "evidence_directory, reviewed_at, reviewed_lines) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 "session-1", "1", "2026-09-30T23:59:59+00:00", "2026-10-01T00:00:02+00:00",
-                '["2926215C", "003"]', 50.0, str(session_directory),
+                '["2926215C", "003"]', 50.0, str(cycle_directory),
                 "2026-10-01T00:05:02+00:00", '["2926216C", "003"]',
             ),
         )
 
     # 使用小型二进制内容检查字节复制，不进行图片或视觉测试。
     for image_number in range(6):
-        (session_directory / f"{image_number}.jpg").write_bytes(b"\xff\xd8" + bytes([image_number]) + b"\xff\xd9")
-    (session_directory / "ignored.txt").write_text("不会备份任意附带文件", encoding="utf-8")
+        (cycle_directory / f"{image_number}.jpg").write_bytes(b"\xff\xd8" + bytes([image_number]) + b"\xff\xd9")
+    (cycle_directory / "ignored.txt").write_text("不会备份任意附带文件", encoding="utf-8")
     return database_path, evidence_root
 
 
-def test_backup_preserves_source_and_restores_search_elsewhere(measurement_source, tmp_path: Path) -> None:
+def test_backup_preserves_source_and_restores_search_elsewhere(cycle_source, tmp_path: Path) -> None:
     """验证完整快照、全部图片及在新位置恢复后的文字查询。
 
     Args:
-        measurement_source: 临时业务库和证据根目录。
+        cycle_source: 临时业务库和证据根目录。
         tmp_path: pytest 创建的临时目录。
 
     Returns:
         返回示例：
             None  # 原数据未变，更换位置后仍能查询并找到六张证据
     """
-    database_path, evidence_root = measurement_source
+    database_path, evidence_root = cycle_source
     source_bytes = {path: path.read_bytes() for path in database_path.parent.rglob("*") if path.is_file()}
     destination = tmp_path / "backup"
     assert create_backup(database_path, evidence_root, destination) == destination
     assert verify_backup(destination) == {
-        "measurement_count": 1,
+        "cycle_count": 1,
         "machine_count": 1,
         "image_count": 6,
     }
@@ -92,14 +92,14 @@ def test_backup_preserves_source_and_restores_search_elsewhere(measurement_sourc
     assert verify_backup(restored)["image_count"] == 6
     manifest = json.loads((restored / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["created_at_utc"].endswith("+00:00")
-    assert manifest["records"][0]["source_directory"].endswith("20260930/1/session-1")
+    assert Path(manifest["records"][0]["source_directory"]).parts[-3:] == ("20260930", "1", "session-1")
     restored_database = restored / "measurements.sqlite3"
     with closing(sqlite3.connect(restored_database)) as connection:
-        reviewed_lines = connection.execute("SELECT reviewed_lines FROM measurement_records").fetchone()[0]
+        reviewed_lines = connection.execute("SELECT reviewed_lines FROM cycle_records").fetchone()[0]
         assert reviewed_lines == '["2926216C", "003"]'
 
     # 沿现有 Repo 查询人工有效文字，并从详情找到恢复后的全部图片。
-    repo = MeasurementRecordRepo(restored_database)
+    repo = CycleRecordRepo(restored_database)
     records = repo.list_records(text_query="2926216C", text_match_mode="exact", text_length=8)
     assert len(records) == 1
     assert records[0]["machine_name"] == "皮带机一"
@@ -113,42 +113,42 @@ def test_backup_preserves_source_and_restores_search_elsewhere(measurement_sourc
     assert {path: path.read_bytes() for path in source_bytes} == source_bytes
 
 
-def test_backup_snapshot_excludes_uncommitted_transaction(measurement_source, tmp_path: Path) -> None:
+def test_backup_snapshot_excludes_uncommitted_transaction(cycle_source, tmp_path: Path) -> None:
     """验证 WAL 中未提交的复核修改不会进入快照。
 
     Args:
-        measurement_source: 临时业务库和证据根目录。
+        cycle_source: 临时业务库和证据根目录。
         tmp_path: pytest 创建的临时目录。
 
     Returns:
         返回示例：
             None  # 快照保存已提交版本，源事务仍可自行回滚
     """
-    database_path, evidence_root = measurement_source
+    database_path, evidence_root = cycle_source
     with closing(sqlite3.connect(database_path)) as writer:
         writer.execute("PRAGMA journal_mode=WAL")
         writer.execute("BEGIN IMMEDIATE")
-        writer.execute("UPDATE measurement_records SET reviewed_lines='[\"UNCOMMITTED\"]'")
+        writer.execute("UPDATE cycle_records SET reviewed_lines='[\"UNCOMMITTED\"]'")
         destination = create_backup(database_path, evidence_root, tmp_path / "concurrent")
         with closing(sqlite3.connect(destination / "measurements.sqlite3")) as snapshot:
             assert snapshot.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-            reviewed_lines = snapshot.execute("SELECT reviewed_lines FROM measurement_records").fetchone()[0]
+            reviewed_lines = snapshot.execute("SELECT reviewed_lines FROM cycle_records").fetchone()[0]
             assert reviewed_lines == '["2926216C", "003"]'
         writer.rollback()
 
 
-def test_backup_lock_timeout_leaves_only_partial(measurement_source, tmp_path: Path) -> None:
+def test_backup_lock_timeout_leaves_only_partial(cycle_source, tmp_path: Path) -> None:
     """验证源库独占锁不会让备份无限等待或发布不完整结果。
 
     Args:
-        measurement_source: 临时业务库和证据根目录。
+        cycle_source: 临时业务库和证据根目录。
         tmp_path: pytest 创建的临时目录。
 
     Returns:
         返回示例：
             None  # 在等待上限附近失败，仅保留暂存目录
     """
-    database_path, evidence_root = measurement_source
+    database_path, evidence_root = cycle_source
     destination = tmp_path / "locked"
     with closing(sqlite3.connect(database_path)) as writer:
         writer.execute("BEGIN EXCLUSIVE")
@@ -159,17 +159,17 @@ def test_backup_lock_timeout_leaves_only_partial(measurement_source, tmp_path: P
         writer.rollback()
     assert not destination.exists()
     assert destination.with_name("locked.partial").exists()
-    assert verify_backup(create_backup(database_path, evidence_root, tmp_path / "retry"))["measurement_count"] == 1
+    assert verify_backup(create_backup(database_path, evidence_root, tmp_path / "retry"))["cycle_count"] == 1
 
 
 @pytest.mark.parametrize(
     "malformation", ["missing_directory", "empty_directory", "relative", "outside", "root", "link"]
 )
-def test_backup_refuses_missing_or_unsafe_evidence(measurement_source, tmp_path: Path, malformation: str) -> None:
+def test_backup_refuses_missing_or_unsafe_evidence(cycle_source, tmp_path: Path, malformation: str) -> None:
     """验证缺失和越界证据不会被标记为成功备份。
 
     Args:
-        measurement_source: 临时业务库和证据根目录。
+        cycle_source: 临时业务库和证据根目录。
         tmp_path: pytest 创建的临时目录。
         malformation: 要模拟的证据路径异常。
 
@@ -177,9 +177,9 @@ def test_backup_refuses_missing_or_unsafe_evidence(measurement_source, tmp_path:
         返回示例：
             None  # 备份失败，源库保留，正式目标不存在
     """
-    database_path, evidence_root = measurement_source
-    session_directory = evidence_root / "20260930" / "1" / "session-1"
-    invalid_path = session_directory
+    database_path, evidence_root = cycle_source
+    cycle_directory = evidence_root / "20260930" / "1" / "session-1"
+    invalid_path = cycle_directory
     if malformation == "missing_directory":
         invalid_path = evidence_root / "missing"
     elif malformation == "empty_directory":
@@ -197,11 +197,11 @@ def test_backup_refuses_missing_or_unsafe_evidence(measurement_source, tmp_path:
         secret = tmp_path / "private.jpg"
         secret.write_bytes(b"outside")
         try:
-            (session_directory / "link.jpg").symlink_to(secret)
+            (cycle_directory / "link.jpg").symlink_to(secret)
         except OSError:
             pytest.skip("当前平台不允许创建符号链接")
     with closing(sqlite3.connect(database_path)) as connection, connection:
-        connection.execute("UPDATE measurement_records SET evidence_directory=?", (str(invalid_path),))
+        connection.execute("UPDATE cycle_records SET evidence_directory=?", (str(invalid_path),))
     source_bytes = database_path.read_bytes()
     destination = tmp_path / "invalid"
     with pytest.raises((ValueError, OSError)):
@@ -212,11 +212,11 @@ def test_backup_refuses_missing_or_unsafe_evidence(measurement_source, tmp_path:
 
 
 @pytest.mark.parametrize("existing", ["destination", "partial"])
-def test_backup_never_overwrites_existing_target(measurement_source, tmp_path: Path, existing: str) -> None:
+def test_backup_never_overwrites_existing_target(cycle_source, tmp_path: Path, existing: str) -> None:
     """验证现有目标和失败暂存内容都不会被覆盖。
 
     Args:
-        measurement_source: 临时业务库和证据根目录。
+        cycle_source: 临时业务库和证据根目录。
         tmp_path: pytest 创建的临时目录。
         existing: 模拟正式备份或暂存目录已存在。
 
@@ -224,7 +224,7 @@ def test_backup_never_overwrites_existing_target(measurement_source, tmp_path: P
         返回示例：
             None  # 已有内容原样保留
     """
-    database_path, evidence_root = measurement_source
+    database_path, evidence_root = cycle_source
     destination = tmp_path / "existing"
     preserved = destination if existing == "destination" else destination.with_name("existing.partial")
     preserved.mkdir()
@@ -237,11 +237,11 @@ def test_backup_never_overwrites_existing_target(measurement_source, tmp_path: P
 
 
 @pytest.mark.parametrize("damage", ["changed", "missing", "outside_manifest"])
-def test_verify_detects_damage(measurement_source, tmp_path: Path, damage: str) -> None:
+def test_verify_detects_damage(cycle_source, tmp_path: Path, damage: str) -> None:
     """验证文件损坏、缺失和清单越界路径都会使校验失败。
 
     Args:
-        measurement_source: 临时业务库和证据根目录。
+        cycle_source: 临时业务库和证据根目录。
         tmp_path: pytest 创建的临时目录。
         damage: 对备份副本施加的损坏类型。
 
@@ -249,7 +249,7 @@ def test_verify_detects_damage(measurement_source, tmp_path: Path, damage: str) 
         返回示例：
             None  # 错误备份未通过校验
     """
-    database_path, evidence_root = measurement_source
+    database_path, evidence_root = cycle_source
     destination = create_backup(database_path, evidence_root, tmp_path / "damaged")
     image_path = next(destination.rglob("*.jpg"))
     if damage == "changed":
@@ -265,11 +265,11 @@ def test_verify_detects_damage(measurement_source, tmp_path: Path, damage: str) 
         verify_backup(destination)
 
 
-def test_cli_uses_existing_config_path_rules_without_hardware(measurement_source, tmp_path: Path, capsys) -> None:
+def test_cli_uses_existing_config_path_rules_without_hardware(cycle_source, tmp_path: Path, capsys) -> None:
     """验证命令行按配置目录解析路径且无需有效相机配置。
 
     Args:
-        measurement_source: 临时业务库和证据根目录。
+        cycle_source: 临时业务库和证据根目录。
         tmp_path: pytest 创建的临时目录。
         capsys: pytest 标准输出捕获器。
 
@@ -292,41 +292,41 @@ def test_cli_uses_existing_config_path_rules_without_hardware(measurement_source
     assert "备份目标已存在" in capsys.readouterr().err
 
 
-def test_empty_measurement_table_still_preserves_machine(measurement_source, tmp_path: Path) -> None:
-    """验证尚无测量记录时仍能备份机器配置。
+def test_empty_cycle_table_still_preserves_machine(cycle_source, tmp_path: Path) -> None:
+    """验证尚无周期记录时仍能备份机器配置。
 
     Args:
-        measurement_source: 临时业务库和证据根目录。
+        cycle_source: 临时业务库和证据根目录。
         tmp_path: pytest 创建的临时目录。
 
     Returns:
         返回示例：
             None  # 空测量库校验成功且保留机器表
     """
-    database_path, evidence_root = measurement_source
+    database_path, evidence_root = cycle_source
     with closing(sqlite3.connect(database_path)) as connection, connection:
-        connection.execute("DELETE FROM measurement_records")
+        connection.execute("DELETE FROM cycle_records")
     destination = create_backup(database_path, evidence_root, tmp_path / "empty")
     assert verify_backup(destination) == {
-        "measurement_count": 0,
+        "cycle_count": 0,
         "machine_count": 1,
         "image_count": 0,
     }
     assert verify_backup(restore_backup(destination, tmp_path / "restored-empty")) == verify_backup(destination)
 
 
-def test_invalid_database_is_not_published(measurement_source, tmp_path: Path) -> None:
+def test_invalid_database_is_not_published(cycle_source, tmp_path: Path) -> None:
     """验证损坏的源库不会产生成功备份。
 
     Args:
-        measurement_source: 临时业务库和证据根目录。
+        cycle_source: 临时业务库和证据根目录。
         tmp_path: pytest 创建的临时目录。
 
     Returns:
         返回示例：
             None  # 无效文件保持原样且目标未发布
     """
-    database_path, evidence_root = measurement_source
+    database_path, evidence_root = cycle_source
     database_path.write_bytes(b"not a sqlite database")
     with pytest.raises(sqlite3.DatabaseError):
         create_backup(database_path, evidence_root, tmp_path / "corrupt")
@@ -334,18 +334,18 @@ def test_invalid_database_is_not_published(measurement_source, tmp_path: Path) -
     assert not (tmp_path / "corrupt").exists()
 
 
-def test_cli_explicit_paths_need_no_configuration(measurement_source, tmp_path: Path) -> None:
+def test_cli_explicit_paths_need_no_configuration(cycle_source, tmp_path: Path) -> None:
     """验证显式源路径不会要求配置文件或硬件依赖。
 
     Args:
-        measurement_source: 临时业务库和证据根目录。
+        cycle_source: 临时业务库和证据根目录。
         tmp_path: pytest 创建的临时目录。
 
     Returns:
         返回示例：
             None  # 显式源路径完成备份，源库不存在时不创建空库
     """
-    database_path, evidence_root = measurement_source
+    database_path, evidence_root = cycle_source
     assert main([
         "--database", str(database_path), "--evidence-root", str(evidence_root),
         "--config-dir", str(tmp_path / "absent-config"), "--destination", str(tmp_path / "explicit"),
@@ -358,11 +358,11 @@ def test_cli_explicit_paths_need_no_configuration(measurement_source, tmp_path: 
     assert not absent_database.exists()
 
 
-def test_restore_preserves_metadata_after_original_paths_disappear(measurement_source, tmp_path: Path) -> None:
+def test_restore_preserves_metadata_after_original_paths_disappear(cycle_source, tmp_path: Path) -> None:
     """验证原位置不可用时恢复全部字段，仅改写证据路径。
 
     Args:
-        measurement_source: 临时业务库和证据根目录。
+        cycle_source: 临时业务库和证据根目录。
         tmp_path: pytest 创建的临时目录。
 
     Returns:
@@ -370,19 +370,19 @@ def test_restore_preserves_metadata_after_original_paths_disappear(measurement_s
             None  # 机器、复核、频率明细、额外表和全部图片完整保留
     """
     # 增加停用机器、待复核记录、频率明细与额外业务元数据。
-    database_path, evidence_root = measurement_source
+    database_path, evidence_root = cycle_source
     with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute("UPDATE machine SET enabled=0, is_deleted=1, remark='原始机器备注'")
         connection.execute(
-            "UPDATE measurement_records SET needs_review=1, review_reason='跨月人工复核', "
+            "UPDATE cycle_records SET needs_review=1, review_reason='跨月人工复核', "
             "measurement_frequencies='[{\"frequency_hz\":49.8,\"source\":\"meter-1\"}]'"
         )
         connection.execute(
-            "INSERT INTO measurement_records "
-            "(session_id, machine_id, start_time, finish_time, recognized_lines, final_frequency_hz, "
+            "INSERT INTO cycle_records "
+            "(cycle_id, machine_id, start_time, finish_time, recognized_lines, final_frequency_hz, "
             "evidence_directory, needs_review, review_reason) "
             "SELECT 'session-2', machine_id, start_time, finish_time, '[]', NULL, evidence_directory, 1, '待确认' "
-            "FROM measurement_records WHERE session_id='session-1'"
+            "FROM cycle_records WHERE cycle_id='session-1'"
         )
         connection.execute("CREATE TABLE custom_metadata (name TEXT, value TEXT)")
         connection.execute("INSERT INTO custom_metadata VALUES ('operator', '操作员甲')")
@@ -391,7 +391,7 @@ def test_restore_preserves_metadata_after_original_paths_disappear(measurement_s
         schema = connection.execute("SELECT type, name, sql FROM sqlite_master ORDER BY name").fetchall()
         tables = connection.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()
         original_rows = {name: connection.execute(f'SELECT * FROM "{name}"').fetchall() for name, in tables}
-        columns = connection.execute("PRAGMA table_info(measurement_records)").fetchall()
+        columns = connection.execute("PRAGMA table_info(cycle_records)").fetchall()
         evidence_column = next(index for index, column in enumerate(columns) if column[1] == "evidence_directory")
 
     # 移走原数据和备份，恢复不依赖它们曾经所在的位置或生产配置。
@@ -410,21 +410,21 @@ def test_restore_preserves_metadata_after_original_paths_disappear(measurement_s
         assert connection.execute("PRAGMA journal_mode").fetchone() == ("delete",)
         for name, rows in original_rows.items():
             restored_rows = connection.execute(f'SELECT * FROM "{name}"').fetchall()
-            if name == "measurement_records":
+            if name == "cycle_records":
                 expected_directory = str(restored / "evidence" / "20260930" / "1" / "session-1")
                 rows = [tuple(expected_directory if index == evidence_column else value
                               for index, value in enumerate(row)) for row in rows]
             assert restored_rows == rows
     assert verify_backup(restored) == {
-        "measurement_count": 2,
+        "cycle_count": 2,
         "machine_count": 1,
         "image_count": 6,
     }
 
     # 沿现有查询入口查找人工结果，并确认离线原件的字节未变。
-    page = MeasurementRecordRepo(restored / "measurements.sqlite3").get_record_page(text_query="2926216C")
+    page = CycleRecordRepo(restored / "measurements.sqlite3").get_record_page(text_query="2926216C")
     assert len(page["records"]) == 1
-    assert page["records"][0]["session_id"] == "session-1"
+    assert page["records"][0]["cycle_id"] == "session-1"
     assert {path.relative_to(offline_source): path.read_bytes()
             for path in offline_source.rglob("*") if path.is_file()} == source_bytes
     assert {path.relative_to(relocated_backup): path.read_bytes()
@@ -432,11 +432,11 @@ def test_restore_preserves_metadata_after_original_paths_disappear(measurement_s
 
 
 @pytest.mark.parametrize("existing", ["empty", "populated", "file", "dangling_link"])
-def test_restore_never_overwrites_existing_target(measurement_source, tmp_path: Path, existing: str) -> None:
+def test_restore_never_overwrites_existing_target(cycle_source, tmp_path: Path, existing: str) -> None:
     """验证已有目录、文件和悬空链接不会被恢复覆盖。
 
     Args:
-        measurement_source: 临时业务库和证据根目录。
+        cycle_source: 临时业务库和证据根目录。
         tmp_path: pytest 创建的临时目录。
         existing: 恢复目标已存在的形式。
 
@@ -444,7 +444,7 @@ def test_restore_never_overwrites_existing_target(measurement_source, tmp_path: 
         返回示例：
             None  # 目标原样保留，恢复拒绝执行
     """
-    database_path, evidence_root = measurement_source
+    database_path, evidence_root = cycle_source
     backup = create_backup(database_path, evidence_root, tmp_path / "backup")
     destination = tmp_path / "existing"
     if existing == "file":
@@ -466,11 +466,11 @@ def test_restore_never_overwrites_existing_target(measurement_source, tmp_path: 
 
 
 @pytest.mark.parametrize("target_tree", ["backup", "evidence", "backup_alias", "evidence_alias"])
-def test_restore_rejects_writes_inside_source_trees(measurement_source, tmp_path: Path, target_tree: str) -> None:
+def test_restore_rejects_writes_inside_source_trees(cycle_source, tmp_path: Path, target_tree: str) -> None:
     """验证直接路径和目录链接都不能把恢复内容写入来源目录树。
 
     Args:
-        measurement_source: 临时业务库和证据根目录。
+        cycle_source: 临时业务库和证据根目录。
         tmp_path: pytest 创建的临时目录。
         target_tree: 目标所在的原数据目录或其别名。
 
@@ -478,7 +478,7 @@ def test_restore_rejects_writes_inside_source_trees(measurement_source, tmp_path
         返回示例：
             None  # 来源目录不新增恢复内容
     """
-    database_path, evidence_root = measurement_source
+    database_path, evidence_root = cycle_source
     backup = create_backup(database_path, evidence_root, tmp_path / "backup")
     root = backup if target_tree.startswith("backup") else evidence_root
     if target_tree.endswith("alias"):
@@ -502,18 +502,18 @@ def test_restore_rejects_writes_inside_source_trees(measurement_source, tmp_path
     ("size", True),
     ("sha256", "invalid"),
     ("records", None),
-    ("session_id", "wrong-session"),
+    ("cycle_id", "wrong-session"),
     ("source_directory", []),
     ("source_directory", "/wrong/directory"),
     ("backup_directory", "measurements.sqlite3"),
     ("backup_directory", "../source/evidence"),
     ("duplicate_record", True),
 ])
-def test_restore_rejects_malformed_manifest(measurement_source, tmp_path: Path, field: str, value) -> None:
+def test_restore_rejects_malformed_manifest(cycle_source, tmp_path: Path, field: str, value) -> None:
     """验证清单类型、路径和记录映射错误在创建恢复目标前被拒绝。
 
     Args:
-        measurement_source: 临时业务库和证据根目录。
+        cycle_source: 临时业务库和证据根目录。
         tmp_path: pytest 创建的临时目录。
         field: 要破坏的清单字段。
         value: 写入该字段的错误内容。
@@ -522,7 +522,7 @@ def test_restore_rejects_malformed_manifest(measurement_source, tmp_path: Path, 
         返回示例：
             None  # 错误备份未产生恢复目录且命令正常返回失败
     """
-    database_path, evidence_root = measurement_source
+    database_path, evidence_root = cycle_source
     backup = create_backup(database_path, evidence_root, tmp_path / "backup")
     manifest_path = backup / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -532,7 +532,7 @@ def test_restore_rejects_malformed_manifest(measurement_source, tmp_path: Path, 
         manifest["files"][0] = value
     elif field in {"path", "size", "sha256"}:
         manifest["files"][0][field] = value
-    elif field in {"session_id", "source_directory", "backup_directory"}:
+    elif field in {"cycle_id", "source_directory", "backup_directory"}:
         manifest["records"][0][field] = value
     elif field == "duplicate_record":
         manifest["records"].append(manifest["records"][0].copy())
@@ -545,11 +545,11 @@ def test_restore_rejects_malformed_manifest(measurement_source, tmp_path: Path, 
 
 
 @pytest.mark.parametrize("special", ["manifest_fifo", "image_fifo", "image_link", "directory_link"])
-def test_verify_rejects_special_files_without_reading_them(measurement_source, tmp_path: Path, special: str) -> None:
+def test_verify_rejects_special_files_without_reading_them(cycle_source, tmp_path: Path, special: str) -> None:
     """验证特殊文件和目录链接会直接失败，不阻塞或读取链接目标。
 
     Args:
-        measurement_source: 临时业务库和证据根目录。
+        cycle_source: 临时业务库和证据根目录。
         tmp_path: pytest 创建的临时目录。
         special: 要模拟的特殊文件类型。
 
@@ -557,7 +557,7 @@ def test_verify_rejects_special_files_without_reading_them(measurement_source, t
         返回示例：
             None  # 特殊文件不通过校验，恢复目标不存在
     """
-    database_path, evidence_root = measurement_source
+    database_path, evidence_root = cycle_source
     backup = create_backup(database_path, evidence_root, tmp_path / "backup")
     image_path = next(backup.rglob("*.jpg"))
     original = backup / "manifest.json" if special == "manifest_fifo" else image_path
@@ -577,7 +577,7 @@ def test_verify_rejects_special_files_without_reading_them(measurement_source, t
 
 @pytest.mark.parametrize("copy_failure", ["interrupted", "corrupted"])
 def test_restore_keeps_failed_copy_without_completion_manifest(
-    measurement_source,
+    cycle_source,
     tmp_path: Path,
     monkeypatch,
     capsys,
@@ -586,7 +586,7 @@ def test_restore_keeps_failed_copy_without_completion_manifest(
     """验证复制失败或损坏时保留现场且没有正式完成清单。
 
     Args:
-        measurement_source: 临时业务库和证据根目录。
+        cycle_source: 临时业务库和证据根目录。
         tmp_path: pytest 创建的临时目录。
         monkeypatch: pytest 属性替换器。
         capsys: pytest 标准输出捕获器。
@@ -596,11 +596,11 @@ def test_restore_keeps_failed_copy_without_completion_manifest(
         返回示例：
             None  # 命令报告目标路径，原数据不变且未完成目录不能复用
     """
-    database_path, evidence_root = measurement_source
+    database_path, evidence_root = cycle_source
     backup = create_backup(database_path, evidence_root, tmp_path / "backup")
     unchanged = {path: path.read_bytes() for root in (database_path.parent, backup)
                  for path in root.rglob("*") if path.is_file()}
-    copy_file = backup_measurements.shutil.copyfileobj
+    copy_file = backup_cycles.shutil.copyfileobj
 
     # 在临时证据的复制位置模拟明确的写入异常。
     def fail_image_copy(source_file, target_file) -> None:
@@ -620,7 +620,7 @@ def test_restore_keeps_failed_copy_without_completion_manifest(
                 raise OSError("模拟磁盘写入失败")
             target_file.write(b"damaged")
 
-    monkeypatch.setattr(backup_measurements.shutil, "copyfileobj", fail_image_copy)
+    monkeypatch.setattr(backup_cycles.shutil, "copyfileobj", fail_image_copy)
     destination = tmp_path / "restored"
     assert main(["--restore", str(backup), str(destination)]) == 1
     assert str(destination) in capsys.readouterr().err
@@ -632,7 +632,7 @@ def test_restore_keeps_failed_copy_without_completion_manifest(
 
 @pytest.mark.parametrize("conflict", ["directory", "database", "manifest"])
 def test_restore_exclusive_creation_handles_late_conflicts(
-    measurement_source,
+    cycle_source,
     tmp_path: Path,
     monkeypatch,
     conflict: str,
@@ -640,7 +640,7 @@ def test_restore_exclusive_creation_handles_late_conflicts(
     """验证排他创建不会覆盖检查后才出现的目标内容。
 
     Args:
-        measurement_source: 临时业务库和证据根目录。
+        cycle_source: 临时业务库和证据根目录。
         tmp_path: pytest 创建的临时目录。
         monkeypatch: pytest 属性替换器。
         conflict: 模拟刚出现的目录、数据库或完成清单。
@@ -649,7 +649,7 @@ def test_restore_exclusive_creation_handles_late_conflicts(
         返回示例：
             None  # 并发出现的内容保留，恢复返回冲突错误
     """
-    database_path, evidence_root = measurement_source
+    database_path, evidence_root = cycle_source
     backup = create_backup(database_path, evidence_root, tmp_path / "backup")
     destination = tmp_path / "restored"
     create_directory = Path.mkdir
@@ -703,24 +703,24 @@ def test_restore_exclusive_creation_handles_late_conflicts(
         assert target.read_bytes() == b"keep"
 
 
-def test_restore_accepts_foreign_platform_source_paths(measurement_source, tmp_path: Path) -> None:
+def test_restore_accepts_foreign_platform_source_paths(cycle_source, tmp_path: Path) -> None:
     """验证恢复仅使用清单中的相对映射，不依赖原 Windows 路径。
 
     Args:
-        measurement_source: 临时业务库和证据根目录。
+        cycle_source: 临时业务库和证据根目录。
         tmp_path: pytest 创建的临时目录。
 
     Returns:
         返回示例：
             None  # Windows 来源路径替换为当前目标的绝对路径，恢复校验通过
     """
-    database_path, evidence_root = measurement_source
+    database_path, evidence_root = cycle_source
     backup = create_backup(database_path, evidence_root, tmp_path / "backup")
     manifest_path = backup / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     foreign_path = r"C:\Factory\evidence\20260930\1\session-1"
     with closing(sqlite3.connect(backup / "measurements.sqlite3")) as connection, connection:
-        connection.execute("UPDATE measurement_records SET evidence_directory=?", (foreign_path,))
+        connection.execute("UPDATE cycle_records SET evidence_directory=?", (foreign_path,))
     manifest["source_database"] = r"C:\Factory\measurements.sqlite3"
     manifest["source_evidence_root"] = r"C:\Factory\evidence"
     manifest["records"][0]["source_directory"] = foreign_path
@@ -728,6 +728,6 @@ def test_restore_accepts_foreign_platform_source_paths(measurement_source, tmp_p
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     restored = restore_backup(backup, tmp_path / "restored")
-    record = MeasurementRecordRepo(restored / "measurements.sqlite3").get_record("session-1")
+    record = CycleRecordRepo(restored / "measurements.sqlite3").get_record("session-1")
     assert Path(record["evidence_directory"]).is_relative_to(restored)
     assert verify_backup(restored)["image_count"] == 6

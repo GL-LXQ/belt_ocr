@@ -1,4 +1,4 @@
-"""在线程中采集一轮图片，并一次性发送给对应测量周期。"""
+"""在线程中采集一轮图片，并一次性发送给对应周期。"""
 
 import asyncio
 import logging
@@ -99,7 +99,7 @@ class CaptureTask:
 
 
 class Camera:
-    """管理相机采集任务，并按测量周期发送结果。"""
+    """管理相机采集任务，并按周期发送结果。"""
 
     def __init__(
         self,
@@ -184,13 +184,13 @@ class Camera:
 
     def start_capture(
         self,
-        session_id: str,
+        cycle_id: str,
         capture_start_time: float,
     ) -> tuple[CaptureTask, asyncio.Task]:
         """启动本轮采集任务，采集结束后一次性发送结果。
 
         Args:
-            session_id: 测量周期编号。
+            cycle_id: 周期编号。
             capture_start_time: START 受理时的单调时间。
 
         Returns:
@@ -225,7 +225,7 @@ class Camera:
             raise
 
         # 创建采集和结果发送的异步流程。
-        capture_workflow = self.capture_and_deliver_result(session_id, capture_task)
+        capture_workflow = self.capture_and_deliver_result(cycle_id, capture_task)
         try:
             # 将本轮采集流程作为后台任务运行。
             self.delivery_task = asyncio.create_task(capture_workflow)
@@ -244,7 +244,7 @@ class Camera:
         )
 
         # 记录本轮采集启动参数。
-        logger.info("相机开始采集 machine_id=%s session_id=%s，相机序列号：%s", self.machine_id, session_id, self.sdk_camera.serial)
+        logger.info("相机开始采集 machine_id=%s cycle_id=%s，相机序列号：%s", self.machine_id, cycle_id, self.sdk_camera.serial)
 
         return capture_task, delivery_task
 
@@ -317,11 +317,11 @@ class Camera:
             capture_task.stop_requested.set()
             await capture_task.capture_finished.wait()
 
-    async def capture_and_deliver_result(self, session_id: str, capture_task: CaptureTask) -> None:
+    async def capture_and_deliver_result(self, cycle_id: str, capture_task: CaptureTask) -> None:
         """在线程中完成采集，再发布本轮采集结果。
 
         Args:
-            session_id: 帧集合所属周期。
+            cycle_id: 帧集合所属周期。
             capture_task: 本轮底层采集任务。
 
         Returns:
@@ -346,11 +346,11 @@ class Camera:
 
         # 相机采集故障交给所属机器处理。
         if capture_error is not None:
-            # 记录发生采集故障的机器和测量编号。
+            # 记录发生采集故障的机器和周期编号。
             logger.error(
-                "相机采集失败 machine_id=%s session_id=%s，相机序列号：%s，原因：%s",
+                "相机采集失败 machine_id=%s cycle_id=%s，相机序列号：%s，原因：%s",
                 self.machine_id,
-                session_id,
+                cycle_id,
                 capture_task.sdk_camera.serial,
                 summarize_log_reason(capture_error),
             )
@@ -359,7 +359,7 @@ class Camera:
             await self.publish_event(RuntimeEvent(
                 EventType.CAPTURE_FAILED,
                 self.machine_id,
-                session_id,
+                cycle_id,
                 str(capture_error),
                 traceback_text=format_exception_traceback(capture_error),
             ))
@@ -367,9 +367,9 @@ class Camera:
 
         # 记录本轮采集完成的帧数、耗时和实际平均 FPS。
         logger.info(
-            "相机采集完成 machine_id=%s session_id=%s，采集 %s 张，耗时 %.0f ms，实际约 %.1f FPS",
+            "相机采集完成 machine_id=%s cycle_id=%s，采集 %s 张，耗时 %.0f ms，实际约 %.1f FPS",
             self.machine_id,
-            session_id,
+            cycle_id,
             len(result.frames),
             result.statistics["capture_duration_seconds"] * 1000,
             result.statistics["actual_frame_rate_fps"],
@@ -377,10 +377,10 @@ class Camera:
 
         try:
             # 向机器流程发送整轮采集结果。
-            await self.publish_event(RuntimeEvent(EventType.CAPTURE_COMPLETED, self.machine_id, session_id, result))
+            await self.publish_event(RuntimeEvent(EventType.CAPTURE_COMPLETED, self.machine_id, cycle_id, result))
         except Exception:
             # 记录结果发送错误并继续抛出。
-            logger.exception("相机采集结果交付到测量流程失败 machine_id=%s session_id=%s", self.machine_id, session_id)
+            logger.exception("相机采集结果交付到周期流程失败 machine_id=%s cycle_id=%s", self.machine_id, cycle_id)
             raise
 
     async def stop(self) -> None:

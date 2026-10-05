@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { configureApi } from '../lib/api'
 import { formatDate } from '../lib/format'
-import type { Measurement } from '../lib/types'
+import type { CycleRecord } from '../lib/types'
 import HistoryView from './HistoryView.vue'
 
 // 仅替换浮层挂载位置，保留标题槽、真实表单和证据组件。
@@ -21,8 +21,8 @@ const DialogHarness = defineComponent({
 const wrappers: VueWrapper[] = []
 const requests: { url: URL; options: RequestInit }[] = []
 const writeText = vi.fn()
-const initialRecord: Measurement = {
-  session_id: 'session/with spaces',
+const initialRecord: CycleRecord = {
+  cycle_id: 'session/with spaces',
   machine_id: '1',
   machine_name: '一号皮带机',
   start_time: '2026-10-03T10:00:00Z',
@@ -35,9 +35,9 @@ const initialRecord: Measurement = {
   reviewed_at: null,
   reviewed_lines: null,
 }
-let record: Measurement
+let record: CycleRecord
 let respond: (url: URL, options: RequestInit) => Response | Promise<Response>
-const recordPath = `/api/v1/records/${encodeURIComponent(initialRecord.session_id)}`
+const recordPath = `/api/v1/records/${encodeURIComponent(initialRecord.cycle_id)}`
 
 /**
  * 创建统一成功响应。
@@ -49,10 +49,10 @@ function success(data: unknown) {
 }
 /**
  * 创建历史分页响应。
- * Args: records: 当前页的测量记录。
+ * Args: records: 当前页的周期记录。
  * Returns: Response // 每页 20 条的单页响应，total 为传入记录数量
  */
-function recordPage(records: Measurement[]) {
+function recordPage(records: CycleRecord[]) {
   return success({ records, page: 1, page_size: 20, total: records.length, total_pages: 1 })
 }
 /**
@@ -89,7 +89,7 @@ function mountPage() {
  * Returns: Promise<void> // 等待当前详情和证据读取完成
  */
 async function openRecord(wrapper: VueWrapper) {
-  await wrapper.get(`[aria-label="查看测量 ${initialRecord.session_id}"]`).trigger('click')
+  await wrapper.get(`[aria-label="查看周期 ${initialRecord.cycle_id}"]`).trigger('click')
   await flushPromises()
 }
 
@@ -157,7 +157,7 @@ describe('历史页布局还原', () => {
     // 第二页响应返回后，序号从 21 继续递增。
     secondPage.resolve(
       success({
-        records: [record, { ...record, session_id: 'second-record' }],
+        records: [record, { ...record, cycle_id: 'second-record' }],
         page: 2,
         page_size: 20,
         total: 22,
@@ -195,7 +195,7 @@ describe('历史页布局还原', () => {
     expect(wrapper.find('.table-heading').exists()).toBe(false)
     expect(wrapper.findAll('.pagination')).toHaveLength(1)
     expect(wrapper.get('.pagination').text()).toContain('共 1 条')
-    expect(wrapper.get('table').text()).not.toContain(record.session_id)
+    expect(wrapper.get('table').text()).not.toContain(record.cycle_id)
     expect(wrapper.get('table').text()).not.toContain('机器 1')
   })
 
@@ -221,7 +221,7 @@ describe('历史页布局还原', () => {
     await flushPromises()
     await openRecord(wrapper)
     const dialog = wrapper.get('[role="dialog"]')
-    expect(dialog.get('header').text()).toBe('记录详情待复核')
+    expect(dialog.get('header').text()).toBe('周期详情待复核')
     expect(dialog.find('[role="tablist"]').exists()).toBe(false)
     const body = dialog.get('.history-detail-scroll')
     expect(
@@ -252,7 +252,7 @@ describe('历史页布局还原', () => {
       '保存并完成复核',
     ])
     expect(body.get('.history-directory-meta dd').text()).toBe(record.evidence_directory)
-    expect(body.get('.history-session-meta dd').text()).toBe(record.session_id)
+    expect(body.get('.history-cycle-meta dd').text()).toBe(record.cycle_id)
     expect(body.find('.history-reviewed-meta').exists()).toBe(false)
     expect(dialog.get('.history-detail-actions').element.parentElement).toBe(dialog.element)
     expect(requests.some((request) => request.url.pathname === `${recordPath}/evidence`)).toBe(true)
@@ -482,19 +482,19 @@ describe('历史页布局还原', () => {
     } else expect(wrapper.find('textarea').exists()).toBe(true)
   })
 
-  it('复制完整 Session ID 并保留可恢复的复制错误', async () => {
+  it('复制完整周期编号并保留可恢复的复制错误', async () => {
     const wrapper = mountPage()
     await flushPromises()
     await openRecord(wrapper)
-    await wrapper.get('[aria-label="复制 Session ID"]').trigger('click')
+    await wrapper.get('[aria-label="复制周期编号"]').trigger('click')
     await flushPromises()
-    expect(writeText).toHaveBeenLastCalledWith(record.session_id)
-    expect(wrapper.text()).toContain('Session ID 已复制。')
+    expect(writeText).toHaveBeenLastCalledWith(record.cycle_id)
+    expect(wrapper.text()).toContain('周期编号已复制。')
     writeText.mockRejectedValueOnce(new Error('剪贴板拒绝'))
-    await wrapper.get('[aria-label="复制 Session ID"]').trigger('click')
+    await wrapper.get('[aria-label="复制周期编号"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('.inline-error').text()).toContain('剪贴板拒绝')
-    expect(wrapper.get('.history-session-meta dd').text()).toBe(record.session_id)
+    expect(wrapper.get('.history-cycle-meta dd').text()).toBe(record.cycle_id)
   })
 
   it('不存在或读取失败的详情保留关闭和重试入口', async () => {
@@ -516,7 +516,7 @@ describe('历史页布局还原', () => {
     respond = defaultRespond
     await wrapper.get('[role="alert"] button').trigger('click')
     await flushPromises()
-    expect(wrapper.get('.history-record-meta').text()).toContain(record.session_id)
+    expect(wrapper.get('.history-record-meta').text()).toContain(record.cycle_id)
   })
 
   it('源码锁定原版表格尺寸与统一滚动结构，不改共享标题或筛选组件', () => {

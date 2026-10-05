@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from src.enums import ProgressStage, ProgressStatus, SessionState
+from src.enums import ProgressStage, ProgressStatus, CycleState
 from src.runtime.hardware_lock import HardwareOwnershipError, HardwareOwnershipLock
 from src.runtime.runtime_host import RuntimeHost
 from src.result import Result
@@ -237,12 +237,12 @@ async def test_concurrent_start_stop_is_idempotent_and_holds_mutation_guard(tmp_
         # 核对宿主启动时的回调参数。
         assert set(runtime.runtime_callbacks) == {
             "notify_camera_state",
-            "notify_measurement_progress",
+            "notify_cycle_progress",
             "notify_ocr_result",
-            "notify_cycle_closed",
+            "notify_onsite_phase_closed",
             "notify_machine_status",
             "notify_machine_warning",
-            "notify_session_finished",
+            "notify_cycle_finished",
         }
         assert callable(runtime.notify_system_failure)
 
@@ -304,13 +304,13 @@ async def test_bounded_clients_receive_complete_latest_snapshot_after_gap(tmp_pa
     with pytest.raises(RuntimeError):
         host.subscribe()
     for index in range(7):
-        host.sessions = [{"machine_id": "1", "session_id": f"cycle-{index}"}]
+        host.cycles = [{"machine_id": "1", "cycle_id": f"cycle-{index}"}]
         host.publish_snapshot()
     assert queue.qsize() <= 2
     snapshots = []
     while not queue.empty():
         snapshots.append(queue.get_nowait())
-    assert snapshots[-1]["sessions"][0]["session_id"] == "cycle-6"
+    assert snapshots[-1]["cycles"][0]["cycle_id"] == "cycle-6"
     assert snapshots[-1]["machines"][0]["id"] == "1"
     host.unsubscribe(queue)
     reconnected = host.subscribe()
@@ -334,7 +334,7 @@ def test_machine_initial_display_fields():
     assert machine["failure_reason"] == ""
     assert machine["warning_version"] == 0
     assert machine["status"] == "offline"
-    assert machine["active_session_id"] is None
+    assert machine["active_cycle_id"] is None
     assert machine["inflight_count"] == 0
 
 
@@ -401,15 +401,15 @@ async def test_warning_versions_count_notifications_and_reset_before_start(tmp_p
     host.loop = asyncio.get_running_loop()
     await host.refresh_machines()
     machines = {"1": host.machine_states[0]}
-    sessions = OrderedDict()
-    runtime_callbacks = host.create_runtime_callbacks(machines, sessions, runtime)
+    cycles = OrderedDict()
+    runtime_callbacks = host.create_runtime_callbacks(machines, cycles, runtime)
 
     # 两次真实通知使用相同文案但产生不同版本。
     for version in (1, 2):
         runtime_callbacks["notify_machine_warning"]("1", "后台处理积压，本次启动未采集，请暂停换带")
         await asyncio.sleep(0)
         assert host.snapshot()["machines"][0]["warning_version"] == version
-    host.collect_runtime_snapshot(runtime, machines, sessions)
+    host.collect_runtime_snapshot(runtime, machines, cycles)
     await asyncio.sleep(0)
     model = RuntimeSnapshot.model_validate_json(RuntimeSnapshot.model_validate(host.snapshot()).model_dump_json())
     assert model.machines[0].warning_version == 2
@@ -560,18 +560,18 @@ async def test_machine_failure_snapshot_and_status_callback(tmp_path, reason):
     machines = {"1": host.machine_states[0]}
     machine = SimpleNamespace(
         machine_failure_reason=reason,
-        active_session_id=None,
+        active_cycle_id=None,
         waiting_cycle_reset=False,
-        cycles={},
+        cycle_contexts={},
     )
     runtime = SimpleNamespace(machines={"1": machine})
 
     # 添加相机错误和失败周期，独立验证机器故障来源。
-    sessions = OrderedDict()
-    session = host.ensure_session(sessions, "1", "failed-cycle")
-    session.update(state="FAILED", errors=["普通周期失败"])
+    cycles = OrderedDict()
+    cycle = host.ensure_runtime_cycle(cycles, "1", "failed-cycle")
+    cycle.update(state="FAILED", errors=["普通周期失败"])
     machines["1"]["camera_error"] = "相机连接失败"
-    runtime_callbacks = host.create_runtime_callbacks(machines, sessions, runtime)
+    runtime_callbacks = host.create_runtime_callbacks(machines, cycles, runtime)
     previous_sequence = host.sequence
     runtime_callbacks["notify_machine_status"]("1", "fault")
     await asyncio.sleep(0)
@@ -602,8 +602,8 @@ async def test_stop_clears_only_successful_display_fields(tmp_path, isolated_own
     """
     stop_gate = Event()
     runtime = FakeRuntime(stop_gate=stop_gate)
-    session = SimpleNamespace(
-        state=SessionState.FAILED,
+    cycle = SimpleNamespace(
+        state=CycleState.FAILED,
         start_time=None,
         finish_time=None,
         errors=["周期失败"],
@@ -611,9 +611,9 @@ async def test_stop_clears_only_successful_display_fields(tmp_path, isolated_own
     )
     runtime.machines["1"] = SimpleNamespace(
         machine_failure_reason="相机故障原因",
-        active_session_id="retained-cycle",
+        active_cycle_id="retained-cycle",
         waiting_cycle_reset=True,
-        cycles={"retained-cycle": SimpleNamespace(session=session)},
+        cycle_contexts={"retained-cycle": SimpleNamespace(cycle=cycle)},
     )
     host = create_host(tmp_path, runtime)
     try:
@@ -639,7 +639,7 @@ async def test_stop_clears_only_successful_display_fields(tmp_path, isolated_own
         stop_gate.set()
         await wait_until(lambda: host.task is None)
         machine = host.snapshot()["machines"][0]
-        assert machine["active_session_id"] == "retained-cycle"
+        assert machine["active_cycle_id"] == "retained-cycle"
         assert machine["inflight_count"] == 1
         assert machine["waiting_cycle_reset"] is True
         if outcome == "stopped":
@@ -680,49 +680,49 @@ async def test_overlapping_cycles_keep_final_frequency_and_order(tmp_path):
     host.loop = asyncio.get_running_loop()
     await host.refresh_machines()
     machines = {"1": host.machine_states[0]}
-    sessions = OrderedDict()
+    cycles = OrderedDict()
     old = SimpleNamespace(
-        state=SessionState.RUNNING, start_time="2026-10-03T10:00:00Z", finish_time=None,
+        state=CycleState.RUNNING, start_time="2026-10-03T10:00:00Z", finish_time=None,
         errors=[], final_frequency=SimpleNamespace(value_hz=50.25),
     )
     new = SimpleNamespace(
-        state=SessionState.RUNNING, start_time="2026-10-03T10:00:01Z", finish_time=None,
+        state=CycleState.RUNNING, start_time="2026-10-03T10:00:01Z", finish_time=None,
         errors=[], final_frequency=None,
     )
     machine = SimpleNamespace(
         machine_failure_reason=None,
-        active_session_id="old",
+        active_cycle_id="old",
         waiting_cycle_reset=False,
-        cycles={"old": SimpleNamespace(session=old)},
+        cycle_contexts={"old": SimpleNamespace(cycle=old)},
     )
     runtime = SimpleNamespace(machines={"1": machine})
 
     # 保存旧周期的启动进度和关闭状态。
-    runtime_callbacks = host.create_runtime_callbacks(machines, sessions, runtime)
-    runtime_callbacks["notify_measurement_progress"]("1", "old", ProgressStage.SESSION_START, ProgressStatus.SUCCESS)
-    runtime_callbacks["notify_cycle_closed"]("1", "old")
+    runtime_callbacks = host.create_runtime_callbacks(machines, cycles, runtime)
+    runtime_callbacks["notify_cycle_progress"]("1", "old", ProgressStage.CYCLE_START, ProgressStatus.SUCCESS)
+    runtime_callbacks["notify_onsite_phase_closed"]("1", "old")
 
     # 切换现场周期并保存新周期进度。
-    machine.active_session_id = "new"
-    machine.cycles["new"] = SimpleNamespace(session=new)
-    runtime_callbacks["notify_measurement_progress"]("1", "new", ProgressStage.SESSION_START, ProgressStatus.SUCCESS)
+    machine.active_cycle_id = "new"
+    machine.cycle_contexts["new"] = SimpleNamespace(cycle=new)
+    runtime_callbacks["notify_cycle_progress"]("1", "new", ProgressStage.CYCLE_START, ProgressStatus.SUCCESS)
 
     # 保存晚到的旧周期文字和存储结果。
-    old.state = SessionState.COMMITTED
+    old.state = CycleState.COMMITTED
     runtime_callbacks["notify_ocr_result"]("1", "old", ("ABC",))
-    runtime_callbacks["notify_measurement_progress"]("1", "old", ProgressStage.EVIDENCE_STORAGE, ProgressStatus.SUCCESS)
+    runtime_callbacks["notify_cycle_progress"]("1", "old", ProgressStage.EVIDENCE_STORAGE, ProgressStatus.SUCCESS)
 
     # 回收旧周期并获取完整快照。
-    del machine.cycles["old"]
-    host.collect_runtime_snapshot(runtime, machines, sessions)
+    del machine.cycle_contexts["old"]
+    host.collect_runtime_snapshot(runtime, machines, cycles)
     await asyncio.sleep(0)
     snapshot = host.snapshot()
-    assert snapshot["machines"][0]["active_session_id"] == "new"
-    assert [session["session_id"] for session in snapshot["sessions"]] == ["old", "new"]
-    assert snapshot["sessions"][0]["final_frequency_hz"] == 50.25
-    assert snapshot["sessions"][0]["recognized_lines"] == ["ABC"]
-    assert snapshot["sessions"][0]["state"] == "COMMITTED"
-    assert snapshot["sessions"][1]["recognized_lines"] == []
+    assert snapshot["machines"][0]["active_cycle_id"] == "new"
+    assert [cycle["cycle_id"] for cycle in snapshot["cycles"]] == ["old", "new"]
+    assert snapshot["cycles"][0]["final_frequency_hz"] == 50.25
+    assert snapshot["cycles"][0]["recognized_lines"] == ["ABC"]
+    assert snapshot["cycles"][0]["state"] == "COMMITTED"
+    assert snapshot["cycles"][1]["recognized_lines"] == []
 
 
 @pytest.mark.asyncio
@@ -910,8 +910,8 @@ async def test_host_finishes_failed_cleanup_while_real_ocr_call_remains(tmp_path
         runtime = resources["runtime"]
         machine = resources["machine"]
         manager = resources["manager"]
-        source_id = manager.operation.session_id
-        root = OcrProcessError("测试 OCR 原始故障", machine_id="1", session_id=source_id)
+        source_id = manager.operation.cycle_id
+        root = OcrProcessError("测试 OCR 原始故障", machine_id="1", cycle_id=source_id)
         runtime.runtime_loop.call_soon_threadsafe(runtime.handle_system_failure, root)
 
         # 阻塞保持不动，等待真实 asyncio.run 返回并关闭其事件循环。
@@ -928,7 +928,7 @@ async def test_host_finishes_failed_cleanup_while_real_ocr_call_remains(tmp_path
         runtime.camera_sdk.close.assert_called_once()
         assert runtime.database.anchor_connection is None
         if not initializing:
-            assert source_id in machine.cycles
+            assert source_id in machine.cycle_contexts
             assert host.snapshot()["machines"][0]["inflight_count"] == 1
             assert manager.has_pending_operation("1", source_id)
         with pytest.raises(HardwareOwnershipError):
@@ -1107,19 +1107,19 @@ async def test_runtime_failure_chain_keeps_traceback_at_host(tmp_path, monkeypat
     assert caplog.text.count("Traceback (most recent call last)") == 1
 
 
-def test_snapshot_schema_rejects_missing_session_identity():
+def test_snapshot_schema_rejects_missing_cycle_identity():
     """显式快照模型拒绝不能按周期恢复的事件数据。
 
     Args:
         无外部参数。
 
     Returns:
-        None  # 缺失 Session ID 的周期不会被当作有效 SSE 数据
+        None  # 缺失 周期编号 的周期不会被当作有效 SSE 数据
     """
     from pydantic import ValidationError
-    from src.api.models import RuntimeSession
+    from src.api.models import RuntimeCycle
     with pytest.raises(ValidationError):
-        RuntimeSession.model_validate({"machine_id": "1", "state": "RUNNING"})
+        RuntimeCycle.model_validate({"machine_id": "1", "state": "RUNNING"})
 
 
 @pytest.mark.asyncio
@@ -1214,39 +1214,39 @@ async def test_reclaimed_failed_cycle_keeps_terminal_metadata(tmp_path):
     host.loop = asyncio.get_running_loop()
     await host.refresh_machines()
     machines = {"1": host.machine_states[0]}
-    sessions = OrderedDict()
-    session = SimpleNamespace(
-        session_id="fast-failed", machine_id="1", state=SessionState.RUNNING,
+    cycles = OrderedDict()
+    cycle = SimpleNamespace(
+        cycle_id="fast-failed", machine_id="1", state=CycleState.RUNNING,
         start_time="start", finish_time=None, errors=[], final_frequency=None, ocr_result=None,
     )
     machine = MachineRuntime.__new__(MachineRuntime)
     machine.machine_failure_reason = None
     machine.machine_config = SimpleNamespace(machine_id="1", machine_name="一号机")
     machine.text_recognizer = SimpleNamespace(has_pending_operation=lambda *arguments: False)
-    machine.active_session_id = None
+    machine.active_cycle_id = None
     machine.waiting_cycle_reset = False
-    machine.cycles = {session.session_id: CycleContext(session)}
+    machine.cycle_contexts = {cycle.cycle_id: CycleContext(cycle)}
     machine.state_changed = asyncio.Event()
     runtime = SimpleNamespace(machines={"1": machine})
-    runtime_callbacks = host.create_runtime_callbacks(machines, sessions, runtime)
-    machine.notify_session_finished = runtime_callbacks["notify_session_finished"]
-    runtime_callbacks["notify_measurement_progress"](
+    runtime_callbacks = host.create_runtime_callbacks(machines, cycles, runtime)
+    machine.notify_cycle_finished = runtime_callbacks["notify_cycle_finished"]
+    runtime_callbacks["notify_cycle_progress"](
         "1",
-        session.session_id,
+        cycle.cycle_id,
         ProgressStage.IMAGE_CAPTURE,
         ProgressStatus.FAILED,
     )
 
     # 设置周期最终结果，并在宿主下次轮询前释放周期。
-    session.state = SessionState.FAILED
-    session.errors = ["本轮未采集到图像"]
-    session.finish_time = "finish"
-    session.final_frequency = SimpleNamespace(value_hz=42.5)
-    machine.release_finished_session(session.session_id)
+    cycle.state = CycleState.FAILED
+    cycle.errors = ["本轮未采集到图像"]
+    cycle.finish_time = "finish"
+    cycle.final_frequency = SimpleNamespace(value_hz=42.5)
+    machine.release_finished_cycle(cycle.cycle_id)
     await asyncio.sleep(0)
 
     # 核对回调已保存最终字段，且机器容量已释放。
-    result = host.snapshot()["sessions"][0]
+    result = host.snapshot()["cycles"][0]
     assert result["state"] == "FAILED"
     assert result["errors"] == ["本轮未采集到图像"]
     assert result["finish_time"] == "finish"

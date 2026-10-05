@@ -32,7 +32,7 @@ let respond: (url: URL) => Response | Promise<Response>
  * Args:
  *   count: 证据图片总数。
  *   page: 当前页码。
- *   sessionId: 图片所属周期标识。
+ *   cycleId: 图片所属周期标识。
  * Returns:
  *   object // 证据分页数据
  *     images // 当前页最多 24 张图片
@@ -46,12 +46,12 @@ let respond: (url: URL) => Response | Promise<Response>
  *     page_size // 每页 24 张
  *     total_pages // 总页数，至少一页
  */
-function evidencePage(count = 6, page = 1, sessionId = 'session-one'): EvidencePage {
+function evidencePage(count = 6, page = 1, cycleId = 'session-one'): EvidencePage {
   const start = (page - 1) * 24
   return {
     images: Array.from({ length: Math.min(24, Math.max(0, count - start)) }, (_, index) => {
       const imageId = String(start + index + 1)
-      const path = `/api/v1/records/${encodeURIComponent(sessionId)}/evidence/${imageId}`
+      const path = `/api/v1/records/${encodeURIComponent(cycleId)}/evidence/${imageId}`
       return {
         image_id: imageId,
         filename: `frame-${imageId}.jpg`,
@@ -105,9 +105,9 @@ function deferredResponse() {
  * Returns:
  *   VueWrapper // 可读取和操作组件 DOM 的包装器
  */
-function mountViewer(props: { sessionId?: string; compact?: boolean; active?: boolean } = {}) {
+function mountViewer(props: { cycleId?: string; compact?: boolean; active?: boolean } = {}) {
   const wrapper = mount(EvidenceViewer, {
-    props: { sessionId: 'session-one', ...props },
+    props: { cycleId: 'session-one', ...props },
     global: { stubs: { AppDialog: DialogHarness } },
   })
   wrappers.push(wrapper)
@@ -329,7 +329,7 @@ describe('历史记录紧凑证据预览', () => {
       </section>`,
     })
     const wrapper = mount(EvidenceViewer, {
-      props: { sessionId: 'session-one', compact: true },
+      props: { cycleId: 'session-one', compact: true },
       global: { stubs: { AppDialog: PresenceHarness } },
     })
     wrappers.push(wrapper)
@@ -372,8 +372,8 @@ describe('历史记录紧凑证据预览', () => {
     async (failure) => {
       desktop.native = true
       desktop.invoke.mockRejectedValueOnce(failure)
-      const sessionId = 'session/with spaces'
-      const wrapper = mountViewer({ sessionId, compact: true })
+      const cycleId = 'session/with spaces'
+      const wrapper = mountViewer({ cycleId, compact: true })
       await flushPromises()
       const button = wrapper.get('.evidence-folder-button')
       expect(button.attributes('aria-label')).toBe('打开证据文件夹')
@@ -381,7 +381,7 @@ describe('历史记录紧凑证据预览', () => {
       expect(requests[0]!.url.pathname).toContain('session%2Fwith%20spaces')
       await button.trigger('click')
       await flushPromises()
-      expect(desktop.invoke).toHaveBeenCalledWith('open_evidence_folder', { sessionId })
+      expect(desktop.invoke).toHaveBeenCalledWith('open_evidence_folder', { cycleId })
       expect(wrapper.get('[role="alert"]').text()).toBe('目录打开失败')
       await button.trigger('click')
       await flushPromises()
@@ -402,7 +402,7 @@ describe('历史记录紧凑证据预览', () => {
     await wrapper.get('.evidence-toolbar .button').trigger('click')
     await flushPromises()
     expect(desktop.invoke).toHaveBeenCalledWith('open_evidence_folder', {
-      sessionId: 'session-one',
+      cycleId: 'session-one',
     })
     expect(wrapper.get('[role="alert"]').text()).toBe('无法打开系统文件管理器：拒绝访问。')
   })
@@ -476,7 +476,7 @@ describe('历史记录紧凑证据预览', () => {
       url.search
         ? success(evidencePage(1, 1, 'session-two'))
         : new Response(new Blob(['new-image']))
-    await wrapper.setProps({ sessionId: 'session-two' })
+    await wrapper.setProps({ cycleId: 'session-two' })
     await flushPromises()
     expect(oldRequest.options.signal?.aborted).toBe(true)
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
@@ -511,7 +511,7 @@ describe('历史记录紧凑证据预览', () => {
       components: { AppDialog, EvidenceViewer },
       setup: () => ({ open: ref(true) }),
       template: `<AppDialog v-model:open="open" title="记录详情">
-        <EvidenceViewer session-id="session-one" compact />
+        <EvidenceViewer cycle-id="session-one" compact />
       </AppDialog>`,
     })
     const wrapper = mount(parent, { attachTo: document.body })
@@ -544,7 +544,7 @@ describe('历史记录紧凑证据预览', () => {
           {},
           {
             default: () =>
-              visible.value ? h(EvidenceViewer, { sessionId: 'session-one', compact: true }) : null,
+              visible.value ? h(EvidenceViewer, { cycleId: 'session-one', compact: true }) : null,
           },
         ),
     })

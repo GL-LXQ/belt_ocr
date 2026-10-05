@@ -127,10 +127,10 @@ mod evidence_directory_tests {
     }
 }
 
-/// 查询当前测量的证据目录并交给系统文件管理器打开。
+/// 查询当前周期的证据目录并交给系统文件管理器打开。
 ///
 /// Args:
-///     session_id: 请求查看的测量周期编号。
+///     cycle_id: 请求查看的周期编号。
 ///     state: 保存鉴权后端连接的桌面状态。
 ///
 /// Returns:
@@ -138,12 +138,12 @@ mod evidence_directory_tests {
 ///     Err("证据目录不可用。")  // 目录查询或系统打开失败的具体提示
 #[tauri::command]
 async fn open_evidence_folder(
-    session_id: String,
+    cycle_id: String,
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
     // 读取当前后端连接并检查周期编号。
     let connection = state.supervisor.connection()?;
-    if session_id.is_empty() || session_id.len() > 200 || session_id.contains(['/', '\\', '\0']) {
+    if cycle_id.is_empty() || cycle_id.len() > 200 || cycle_id.contains(['/', '\\', '\0']) {
         return Err("周期编号无效。".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
@@ -154,7 +154,7 @@ async fn open_evidence_folder(
             .path_segments_mut()
             .map_err(|_| "本机接口地址无效。")?
             .pop_if_empty()
-            .push(&session_id)
+            .push(&cycle_id)
             .push("evidence-directory");
         // 通过无代理的鉴权请求读取证据目录。
         let client = reqwest::blocking::Client::builder()

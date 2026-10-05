@@ -111,10 +111,10 @@ async def test_camera_connection_failure_preserves_other_machine(
     camera_state_notification = Mock()
     measurement_progress_notification = Mock()
     ocr_notification = Mock()
-    cycle_closed_notification = Mock()
+    onsite_phase_closed_notification = Mock()
     machine_status_notification = Mock()
     machine_warning_notification = Mock()
-    session_finished_notification = Mock()
+    cycle_finished_notification = Mock()
 
     # 准备 OCR 初始化同步状态。
     initialization_started = threading.Event()
@@ -147,12 +147,12 @@ async def test_camera_connection_failure_preserves_other_machine(
     # 启动运行时并核对故障机器与正常机器的连接状态。
     startup_task = asyncio.create_task(runtime.start(
         notify_camera_state=camera_state_notification,
-        notify_measurement_progress=measurement_progress_notification,
+        notify_cycle_progress=measurement_progress_notification,
         notify_ocr_result=ocr_notification,
-        notify_cycle_closed=cycle_closed_notification,
+        notify_onsite_phase_closed=onsite_phase_closed_notification,
         notify_machine_status=machine_status_notification,
         notify_machine_warning=machine_warning_notification,
-        notify_session_finished=session_finished_notification,
+        notify_cycle_finished=cycle_finished_notification,
     ))
     try:
         # OCR 初始化未完成时，信号入口和机器任务保持关闭。
@@ -182,13 +182,13 @@ async def test_camera_connection_failure_preserves_other_machine(
 
         # 核对七个通知按名称传给机器初始化入口。
         runtime.initialize_machines.assert_called_once_with(
-            notify_measurement_progress=measurement_progress_notification,
+            notify_cycle_progress=measurement_progress_notification,
             notify_camera_state=camera_state_notification,
             notify_ocr_result=ocr_notification,
-            notify_cycle_closed=cycle_closed_notification,
+            notify_onsite_phase_closed=onsite_phase_closed_notification,
             notify_machine_status=machine_status_notification,
             notify_machine_warning=machine_warning_notification,
-            notify_session_finished=session_finished_notification,
+            notify_cycle_finished=cycle_finished_notification,
         )
 
         # 核对初始化后的信号入口与机器状态。
@@ -247,30 +247,30 @@ def test_initialize_machines_passes_runtime_notifications(
     camera_state_notification = Mock()
     measurement_progress_notification = Mock()
     ocr_notification = Mock()
-    cycle_closed_notification = Mock()
+    onsite_phase_closed_notification = Mock()
     machine_status_notification = Mock()
     machine_warning_notification = Mock()
-    session_finished_notification = Mock()
+    cycle_finished_notification = Mock()
 
     # 使用全部状态通知建立机器。
     runtime.initialize_machines(
         notify_camera_state=camera_state_notification,
-        notify_measurement_progress=measurement_progress_notification,
+        notify_cycle_progress=measurement_progress_notification,
         notify_ocr_result=ocr_notification,
-        notify_cycle_closed=cycle_closed_notification,
+        notify_onsite_phase_closed=onsite_phase_closed_notification,
         notify_machine_status=machine_status_notification,
         notify_machine_warning=machine_warning_notification,
-        notify_session_finished=session_finished_notification,
+        notify_cycle_finished=cycle_finished_notification,
     )
 
     # 逐项核对机器保存的回调对象。
-    assert runtime.machines["1"].notify_measurement_progress is measurement_progress_notification
+    assert runtime.machines["1"].notify_cycle_progress is measurement_progress_notification
     assert runtime.machines["1"].notify_ocr_result is ocr_notification
     assert runtime.machines["1"].notify_camera_state is camera_state_notification
-    assert runtime.machines["1"].notify_cycle_closed is cycle_closed_notification
+    assert runtime.machines["1"].notify_onsite_phase_closed is onsite_phase_closed_notification
     assert runtime.machines["1"].notify_machine_status is machine_status_notification
     assert runtime.machines["1"].notify_machine_warning is machine_warning_notification
-    assert runtime.machines["1"].notify_session_finished is session_finished_notification
+    assert runtime.machines["1"].notify_cycle_finished is cycle_finished_notification
 
     # 核对系统故障入口与状态事件仍由运行时提供。
     assert runtime.machines["1"].on_system_failure == runtime.handle_system_failure
@@ -341,13 +341,13 @@ def test_initialize_machines_copies_common_camera_parameters(
         assert machine_config.camera_frame_rate_enabled is True
 
         # 未提供的可选通知保持为空。
-        assert machine.notify_measurement_progress is None
+        assert machine.notify_cycle_progress is None
         assert machine.notify_camera_state is None
         assert machine.notify_ocr_result is None
-        assert machine.notify_cycle_closed is None
+        assert machine.notify_onsite_phase_closed is None
         assert machine.notify_machine_status is None
         assert machine.notify_machine_warning is None
-        assert machine.notify_session_finished is None
+        assert machine.notify_cycle_finished is None
 
     # 确认两台机器复用 Runtime 持有的同一个 OCR 处理器。
     assert runtime.machines["1"].text_recognizer is runtime.text_recognizer

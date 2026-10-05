@@ -20,7 +20,7 @@ import { api } from '../lib/api'
 import { formatFrequency, formatOcrResultText, stageLabels } from '../lib/format'
 import type { RuntimeMachine, Snapshot } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
-import { currentSession, animationState } from '../lib/runtimeView'
+import { getCurrentOrLatestCycle, animationState } from '../lib/runtimeView'
 import {
   runtime,
   connection,
@@ -53,7 +53,7 @@ watch(
 const selected = computed(() =>
   enabledMachines.value.find((machine) => machine.id === selectedId.value),
 )
-const activeSession = computed(() => (selected.value ? sessionFor(selected.value) : undefined))
+const displayedCycle = computed(() => (selected.value ? getDisplayedCycle(selected.value) : undefined))
 const enabledCount = computed(() => enabledMachines.value.length)
 const connectedCameraCount = computed(
   () => enabledMachines.value.filter((machine) => machine.camera_state === '相机已连接').length,
@@ -95,12 +95,12 @@ async function requestMonitoring(action: 'start' | 'stop') {
   }
 }
 /**
- * 查找机器当前或最近的测量结果。
+ * 查找机器当前或最近的周期结果。
  * Args: machine: 当前机器快照。
- * Returns: Session 或 undefined，不合并其他周期字段。
+ * Returns: RuntimeCycle 或 undefined，不合并其他周期字段。
  */
-function sessionFor(machine: RuntimeMachine) {
-  return currentSession(runtime.value, machine)
+function getDisplayedCycle(machine: RuntimeMachine) {
+  return getCurrentOrLatestCycle(runtime.value, machine)
 }
 /**
  * 读取当前活动周期对应的本地动画开关。
@@ -123,13 +123,13 @@ async function refreshSummary() {
  * Args:
  *   machine: 当前机器快照。
  * Returns:
- *   '本轮测量进行中' // 当前周期的显示文字
+ *   '本轮处理进行中' // 当前周期的显示文字
  */
 function machineStateLabel(machine: RuntimeMachine) {
-  const session = sessionFor(machine)
-  return session?.state === 'RUNNING'
-    ? '本轮测量进行中'
-    : session?.state === 'SAVING_RESULT'
+  const runtimeCycle = getDisplayedCycle(machine)
+  return runtimeCycle?.state === 'RUNNING'
+    ? '本轮处理进行中'
+    : runtimeCycle?.state === 'SAVING_RESULT'
       ? '正在保存本轮结果'
       : machine.waiting_cycle_reset
         ? '等待下一轮信号'
@@ -156,12 +156,12 @@ watch(
   },
   { flush: 'sync' },
 )
-// 已提交的测量周期列表变化时刷新今日统计。
+// 已提交的周期列表变化时刷新今日统计。
 watch(
   () =>
-    runtime.value?.sessions
-      .filter((session) => session.state === 'COMMITTED')
-      .map((session) => session.session_id)
+    runtime.value?.cycles
+      .filter((runtimeCycle) => runtimeCycle.state === 'COMMITTED')
+      .map((runtimeCycle) => runtimeCycle.cycle_id)
       .join(','),
   () => {
     void refreshSummary()
@@ -248,7 +248,7 @@ onMounted(refreshSummary)
       <div class="section-heading machine-section-heading">
         <div>
           <h2 id="machine-list-title">我的机器</h2>
-          <span>实时查看各检测机器的连接、测量、频率与识别状态</span>
+          <span>实时查看各检测机器的连接、周期、频率与识别状态</span>
         </div>
         <div class="inline-actions">
           <button
@@ -350,8 +350,8 @@ onMounted(refreshSummary)
                   <div>
                     <span>实时频率</span
                     ><strong
-                      >{{ formatFrequency(sessionFor(machine)?.final_frequency_hz)
-                      }}<small v-if="sessionFor(machine)?.final_frequency_hz != null">
+                      >{{ formatFrequency(getDisplayedCycle(machine)?.final_frequency_hz)
+                      }}<small v-if="getDisplayedCycle(machine)?.final_frequency_hz != null">
                         Hz</small
                       ></strong
                     >
@@ -359,8 +359,8 @@ onMounted(refreshSummary)
                 </div>
                 <div class="machine-ocr-summary">
                   <span>本轮识别</span
-                  ><code :title="sessionFor(machine)?.recognized_lines[0]">{{
-                    sessionFor(machine)?.recognized_lines[0] || '—'
+                  ><code :title="getDisplayedCycle(machine)?.recognized_lines[0]">{{
+                    getDisplayedCycle(machine)?.recognized_lines[0] || '—'
                   }}</code>
                 </div>
               </div>
@@ -379,7 +379,7 @@ onMounted(refreshSummary)
         </div>
       </div>
       <div class="detail-scroll" role="region" aria-label="机器详情" tabindex="0">
-        <aside class="panel session-detail">
+        <aside class="panel cycle-detail">
           <div class="section-heading compact">
             <div>
               <span class="detail-section-label">机器详情</span>
@@ -406,15 +406,15 @@ onMounted(refreshSummary)
           </dl>
           <section class="detail-frequency" aria-labelledby="frequency-result-title">
             <h3 id="frequency-result-title" class="result-label">实时频率</h3>
-            <strong v-if="activeSession?.final_frequency_hz != null" class="frequency-value"
-              >{{ formatFrequency(activeSession?.final_frequency_hz) }}<small>Hz</small></strong
+            <strong v-if="displayedCycle?.final_frequency_hz != null" class="frequency-value"
+              >{{ formatFrequency(displayedCycle?.final_frequency_hz) }}<small>Hz</small></strong
             >
             <p v-else class="frequency-empty">暂无频率数据</p>
           </section>
           <section class="detail-ocr" aria-labelledby="ocr-result-title">
             <h3 id="ocr-result-title" class="result-label">OCR 识别结果</h3>
             <pre class="ocr-result" tabindex="0">{{
-              formatOcrResultText(activeSession?.recognized_lines ?? [])
+              formatOcrResultText(displayedCycle?.recognized_lines ?? [])
             }}</pre>
           </section>
           <section class="detail-progress" aria-labelledby="progress-title">
@@ -423,13 +423,13 @@ onMounted(refreshSummary)
               <li
                 v-for="(label, stage) in stageLabels"
                 :key="stage"
-                :class="activeSession?.stages[stage] || 'waiting'"
-                :aria-busy="activeSession?.stages[stage] === 'running'"
-                :aria-label="`${label}：${progressLabels[activeSession?.stages[stage] || ''] || '等待中'}`"
+                :class="displayedCycle?.stages[stage] || 'waiting'"
+                :aria-busy="displayedCycle?.stages[stage] === 'running'"
+                :aria-label="`${label}：${progressLabels[displayedCycle?.stages[stage] || ''] || '等待中'}`"
               >
                 <span class="stage-icon"
-                  ><Check v-if="activeSession?.stages[stage] === 'success'" :size="13" /><X
-                    v-else-if="activeSession?.stages[stage] === 'failed'"
+                  ><Check v-if="displayedCycle?.stages[stage] === 'success'" :size="13" /><X
+                    v-else-if="displayedCycle?.stages[stage] === 'failed'"
                     :size="13" /><Circle v-else :size="9" /></span
                 ><span>{{ label }}</span>
               </li>
@@ -452,12 +452,12 @@ onMounted(refreshSummary)
           <div
             v-if="
               selected &&
-              (selected.warning || selected.camera_error || activeSession?.errors.length)
+              (selected.warning || selected.camera_error || displayedCycle?.errors.length)
             "
             class="notice warning"
           >
             <AlertTriangle :size="16" /><span>{{
-              selected.warning || selected.camera_error || activeSession?.errors.join('；')
+              selected.warning || selected.camera_error || displayedCycle?.errors.join('；')
             }}</span>
           </div>
         </aside>
@@ -724,16 +724,16 @@ onMounted(refreshSummary)
   line-height: 20px;
 }
 /* 详情按设备信息、频率、OCR 和横向五步进度排列。 */
-.session-detail {
+.cycle-detail {
   position: static;
   padding: 18px 20px;
   min-height: 600px;
 }
-.session-detail .section-heading {
+.cycle-detail .section-heading {
   align-items: center;
   margin: 0 0 18px;
 }
-.session-detail .section-heading h2 {
+.cycle-detail .section-heading h2 {
   margin-top: 5px;
 }
 .detail-section-label {
@@ -796,7 +796,7 @@ onMounted(refreshSummary)
   overflow-wrap: anywhere;
   user-select: text;
 }
-.session-detail .stage-list {
+.cycle-detail .stage-list {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 0;
@@ -895,7 +895,7 @@ onMounted(refreshSummary)
   .live-caption {
     display: none;
   }
-  .session-detail {
+  .cycle-detail {
     min-height: 0;
   }
 }

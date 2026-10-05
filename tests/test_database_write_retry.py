@@ -1,4 +1,4 @@
-"""验证测量记录写入时的 SQLite 写锁重试边界。"""
+"""验证周期记录写入时的 SQLite 写锁重试边界。"""
 
 import sqlite3
 from contextlib import closing
@@ -11,14 +11,14 @@ import pytest
 import src.database as database_module
 from src.config_util import AppConfig
 from src.database import Database
-from src.repo.measurement_record_repo import CommitIntegrityConflictError, MeasurementRecord, MeasurementRecordRepo
-from src.service.measurement_record_service import MeasurementRecordService
+from src.repo.cycle_record_repo import CommitIntegrityConflictError, CycleRecord, CycleRecordRepo
+from src.service.cycle_record_service import CycleRecordService
 
 
 def create_database_and_record(
     temporary_directory: Path,
-) -> tuple[Database, MeasurementRecord]:
-    """创建已初始化的结果库和一条测量记录。
+) -> tuple[Database, CycleRecord]:
+    """创建已初始化的结果库和一条周期记录。
 
     Args:
         temporary_directory: 测试数据库所在目录。
@@ -27,9 +27,9 @@ def create_database_and_record(
         返回示例：
             (
                 Database(...),  # 已初始化的结果库
-                MeasurementRecord(
+                CycleRecord(
                     machine_id="1",  # 机器编号
-                    session_id="session-1",  # 周期编号
+                    cycle_id="session-1",  # 周期编号
                     start_time="2026-09-24T00:00:00+00:00",  # 开始时间
                     finish_time="2026-09-24T00:00:01+00:00",  # 结束时间
                     recognized_lines=("2926215C", "003"),  # 正式识别文字
@@ -50,10 +50,10 @@ def create_database_and_record(
     database = Database(config)
     database.initialize_result_database()
 
-    # 建立用于测试写入的测量记录。
-    record = MeasurementRecord(
+    # 建立用于测试写入的周期记录。
+    record = CycleRecord(
         machine_id="1",
-        session_id="session-1",
+        cycle_id="session-1",
         start_time="2026-09-24T00:00:00+00:00",
         finish_time="2026-09-24T00:00:01+00:00",
         recognized_lines=("2926215C", "003"),
@@ -96,7 +96,7 @@ def test_busy_write_succeeds_on_second_attempt(
         with monkeypatch.context() as patch:
             patch.setattr(database_module.sqlite3, "connect", connect_mock)
             patch.setattr(database_module.time, "sleep", sleep_mock)
-            database.write_measurement_record(record)
+            database.write_cycle_record(record)
     finally:
         successful_connection.close()
 
@@ -108,21 +108,21 @@ def test_busy_write_succeeds_on_second_attempt(
     retry_logs = [
         log_record
         for log_record in caplog.records
-        if "测量记录写锁竞争" in log_record.getMessage()
+        if "周期记录写锁竞争" in log_record.getMessage()
     ]
     assert len(retry_logs) == 1
     assert retry_logs[0].levelname == "DEBUG"
-    assert retry_logs[0].getMessage() == "测量记录写锁竞争，准备重试 session_id=session-1"
+    assert retry_logs[0].getMessage() == "周期记录写锁竞争，准备重试 cycle_id=session-1"
 
     # 核对最终写入内容。
     with sqlite3.connect(database.config.database_path) as connection:
         record_count = connection.execute(
-            "SELECT COUNT(*) FROM measurement_records WHERE session_id = ?",
-            (record.session_id,),
+            "SELECT COUNT(*) FROM cycle_records WHERE cycle_id = ?",
+            (record.cycle_id,),
         ).fetchone()[0]
         recognized_lines = connection.execute(
-            "SELECT recognized_lines FROM measurement_records WHERE session_id = ?",
-            (record.session_id,),
+            "SELECT recognized_lines FROM cycle_records WHERE cycle_id = ?",
+            (record.cycle_id,),
         ).fetchone()[0]
     assert record_count == 1
     assert recognized_lines == '["2926215C", "003"]'
@@ -140,23 +140,23 @@ def test_recognized_lines_participate_in_idempotent_write(tmp_path: Path) -> Non
     """
     # 重复写入同一周期的相同正式文字。
     database, record = create_database_and_record(tmp_path)
-    database.write_measurement_record(record)
-    database.write_measurement_record(record)
+    database.write_cycle_record(record)
+    database.write_cycle_record(record)
 
     # 读取新库的字段。
     with sqlite3.connect(database.config.database_path) as connection:
         columns = {
             column[1]
-            for column in connection.execute("PRAGMA table_info(measurement_records)")
+            for column in connection.execute("PRAGMA table_info(cycle_records)")
         }
 
         # 读取已保存的正式文字 JSON。
         saved_records = connection.execute(
-            "SELECT recognized_lines FROM measurement_records"
+            "SELECT recognized_lines FROM cycle_records"
         ).fetchall()
     # 核对新库的完整字段。
     assert columns == {
-        "session_id",
+        "cycle_id",
         "machine_id",
         "start_time",
         "finish_time",
@@ -175,7 +175,7 @@ def test_recognized_lines_participate_in_idempotent_write(tmp_path: Path) -> Non
     # 同一周期改用不同正式文字时报告提交冲突。
     conflicting_record = replace(record, recognized_lines=("2926215D", "003"))
     with pytest.raises(CommitIntegrityConflictError, match="提交内容不一致"):
-        database.write_measurement_record(conflicting_record)
+        database.write_cycle_record(conflicting_record)
 
 
 def test_persistent_busy_stops_after_second_attempt(
@@ -200,7 +200,7 @@ def test_persistent_busy_stops_after_second_attempt(
         patch.setattr(database_module.sqlite3, "connect", connect_mock)
         patch.setattr(database_module.time, "sleep", sleep_mock)
         with pytest.raises(sqlite3.OperationalError, match="database is locked"):
-            database.write_measurement_record(record)
+            database.write_cycle_record(record)
 
     # 核对达到上限后没有继续等待或写入。
     assert connect_mock.call_count == 2
@@ -233,14 +233,14 @@ def test_other_operational_error_is_not_retried(
         with pytest.raises(
             sqlite3.OperationalError, match="unable to open database file"
         ):
-            database.write_measurement_record(record)
+            database.write_cycle_record(record)
 
     # 核对没有进行第二次尝试。
     assert connect_mock.call_count == 1
     sleep_mock.assert_not_called()
 
     # 核对非写锁错误没有记录重试告警。
-    assert "测量记录写锁竞争" not in caplog.text
+    assert "周期记录写锁竞争" not in caplog.text
 
 
 @pytest.mark.parametrize("retry_busy", [True, False])
@@ -259,7 +259,7 @@ def test_error_after_insert_rolls_back_and_closes_before_retry(tmp_path, monkeyp
     # 保留真实连接与 Repo 写入方法，准备第一次 INSERT 后的异常。
     database, record = create_database_and_record(tmp_path)
     original_connect = sqlite3.connect
-    original_insert = MeasurementRecordRepo.insert_or_verify_record
+    original_insert = CycleRecordRepo.insert_or_verify_record
     opened_connections = []
     attempted_values = []
     injected_error = sqlite3.OperationalError("database is locked") if retry_busy else RuntimeError("写入后未知异常")
@@ -267,7 +267,7 @@ def test_error_after_insert_rolls_back_and_closes_before_retry(tmp_path, monkeyp
         injected_error.sqlite_errorname = "SQLITE_BUSY"
 
     # 记录字段转换次数，所有尝试共用同一份列值。
-    serialize_mock = Mock(wraps=MeasurementRecordRepo.serialize_record_values)
+    serialize_mock = Mock(wraps=CycleRecordRepo.serialize_record_values)
 
     def open_write_connection(database_path, timeout):
         """在共享锁持有期间打开并记录真实写入连接。
@@ -280,18 +280,18 @@ def test_error_after_insert_rolls_back_and_closes_before_retry(tmp_path, monkeyp
             返回示例：
                 connection  # 已记录的真实 SQLite 连接
         """
-        assert database._measurement_write_lock.locked()
+        assert database._cycle_record_write_lock.locked()
         serialize_mock.assert_called_once_with(record)
         connection = original_connect(database_path, timeout=timeout)
         opened_connections.append(connection)
         return connection
 
-    def insert_then_fail(connection, session_id, record_values):
+    def insert_then_fail(connection, cycle_id, record_values):
         """执行真实 INSERT 后在首次尝试抛出指定异常。
 
         Args:
             connection: Database 当前事务的真实连接。
-            session_id: 本次写入的周期编号。
+            cycle_id: 本次写入的周期编号。
             record_values: 已转换的九项原始测量列值。
 
         Returns:
@@ -301,7 +301,7 @@ def test_error_after_insert_rolls_back_and_closes_before_retry(tmp_path, monkeyp
         # 核对 Repo 在原事务中执行 SQL 且未更改查询行类型。
         assert connection.in_transaction
         assert connection.row_factory is None
-        inserted = original_insert(connection, session_id, record_values)
+        inserted = original_insert(connection, cycle_id, record_values)
         assert inserted
         assert connection.in_transaction
 
@@ -324,13 +324,13 @@ def test_error_after_insert_rolls_back_and_closes_before_retry(tmp_path, monkeyp
         """
         # 核对等待时仍持有写锁，首次连接已关闭。
         assert delay == 0.1
-        assert database._measurement_write_lock.locked()
+        assert database._cycle_record_write_lock.locked()
         with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
             opened_connections[0].execute("SELECT 1")
 
         # 通过独立连接确认首次 INSERT 已回滚。
         with closing(original_connect(database.config.database_path)) as connection:
-            assert connection.execute("SELECT COUNT(*) FROM measurement_records").fetchone()[0] == 0
+            assert connection.execute("SELECT COUNT(*) FROM cycle_records").fetchone()[0] == 0
 
     # 通过正式 Database 入口执行事务，注入 SQL 后异常和重试等待检查。
     connect_mock = Mock(side_effect=open_write_connection)
@@ -338,13 +338,13 @@ def test_error_after_insert_rolls_back_and_closes_before_retry(tmp_path, monkeyp
     with monkeypatch.context() as patch:
         patch.setattr(database_module.sqlite3, "connect", connect_mock)
         patch.setattr(database_module.time, "sleep", sleep_mock)
-        patch.setattr(MeasurementRecordRepo, "serialize_record_values", serialize_mock)
-        patch.setattr(MeasurementRecordRepo, "insert_or_verify_record", insert_then_fail)
+        patch.setattr(CycleRecordRepo, "serialize_record_values", serialize_mock)
+        patch.setattr(CycleRecordRepo, "insert_or_verify_record", insert_then_fail)
         if retry_busy:
-            database.write_measurement_record(record)
+            database.write_cycle_record(record)
         else:
             with pytest.raises(RuntimeError) as captured_error:
-                database.write_measurement_record(record)
+                database.write_cycle_record(record)
             assert captured_error.value is injected_error
 
     # 核对转换只执行一次、尝试次数和原连接参数。
@@ -358,14 +358,14 @@ def test_error_after_insert_rolls_back_and_closes_before_retry(tmp_path, monkeyp
     assert sleep_mock.call_count == int(retry_busy)
 
     # 核对最终退出已释放共享锁并关闭全部写入连接。
-    assert not database._measurement_write_lock.locked()
+    assert not database._cycle_record_write_lock.locked()
     for connection in opened_connections:
         with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
             connection.execute("SELECT 1")
 
     # BUSY 完整重试后仅保存一条记录，未知异常不保存记录。
     with closing(original_connect(database.config.database_path)) as connection:
-        assert connection.execute("SELECT COUNT(*) FROM measurement_records").fetchone()[0] == int(retry_busy)
+        assert connection.execute("SELECT COUNT(*) FROM cycle_records").fetchone()[0] == int(retry_busy)
 
 
 def test_original_record_resubmission_preserves_manual_review(tmp_path: Path) -> None:
@@ -376,34 +376,34 @@ def test_original_record_resubmission_preserves_manual_review(tmp_path: Path) ->
 
     Returns:
         返回示例：
-            None  # 原始测量和人工复核分别保留，同一周期仅有一条记录
+            None  # 原始周期和人工复核分别保留，同一周期仅有一条记录
     """
     # 正式写入待复核结果，并从原有查询入口读取。
     database, record = create_database_and_record(tmp_path)
     record = replace(record, needs_review=True, review_reason="需要人工复核")
-    database.write_measurement_record(record)
-    repository = MeasurementRecordRepo(database.config.database_path)
-    original_record = repository.get_record(record.session_id)
+    database.write_cycle_record(record)
+    repository = CycleRecordRepo(database.config.database_path)
+    original_record = repository.get_record(record.cycle_id)
     assert original_record["reviewed_at"] is None
     assert original_record["reviewed_lines"] is None
 
     # 通过现有业务入口提交人工文字。
-    service = MeasurementRecordService(repository)
-    service.complete_review(record.session_id, "2926217c\n004")
-    reviewed_record = repository.get_record(record.session_id)
+    service = CycleRecordService(repository)
+    service.complete_review(record.cycle_id, "2926217c\n004")
+    reviewed_record = repository.get_record(record.cycle_id)
     assert reviewed_record["reviewed_at"] is not None
     assert reviewed_record["reviewed_lines"] == '["2926217C", "004"]'
 
     # 再次提交同一份原始记录，人工复核与原始测量均保持不变。
-    database.write_measurement_record(record)
+    database.write_cycle_record(record)
     assert repository.count_records() == 1
-    assert repository.get_record(record.session_id) == reviewed_record
+    assert repository.get_record(record.cycle_id) == reviewed_record
     assert reviewed_record["recognized_lines"] == original_record["recognized_lines"]
     assert reviewed_record["evidence_directory"] == original_record["evidence_directory"]
 
     # 不同的原始内容仍触发原冲突异常，已存结果不被覆盖。
     conflicting_record = replace(record, recognized_lines=("2926215D", "003"))
-    with pytest.raises(CommitIntegrityConflictError, match="同一 Session 的提交内容不一致。"):
-        database.write_measurement_record(conflicting_record)
+    with pytest.raises(CommitIntegrityConflictError, match="同一周期的提交内容不一致。"):
+        database.write_cycle_record(conflicting_record)
     assert repository.count_records() == 1
-    assert repository.get_record(record.session_id) == reviewed_record
+    assert repository.get_record(record.cycle_id) == reviewed_record

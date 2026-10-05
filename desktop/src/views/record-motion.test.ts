@@ -14,7 +14,7 @@ const DialogHarness = defineComponent({
   template: '<section v-if="open" role="dialog"><slot /></section>',
 })
 const record = {
-  session_id: 'session-31',
+  cycle_id: 'session-31',
   machine_id: '1',
   machine_name: '一号机器',
   start_time: '2026-10-03T10:00:00Z',
@@ -30,7 +30,7 @@ const record = {
 const event = {
   abnormal_event_id: 31,
   machine_id: '1',
-  session_id: 'session-31',
+  cycle_id: 'session-31',
   created_at: 1791021600,
   handled_at: null,
   traceback_text: 'Traceback: 现场堆栈',
@@ -49,8 +49,8 @@ const cases = [
     value: '新的查询',
     panel: '.history-results',
     row: '.history-record-summary',
-    open: '[aria-label="查看测量 session-31"]',
-    copy: '[aria-label="复制 Session ID"]',
+    open: '[aria-label="查看周期 session-31"]',
+    copy: '[aria-label="复制周期编号"]',
   },
   {
     name: '异常',
@@ -63,7 +63,7 @@ const cases = [
     panel: '.abnormal-events-panel',
     row: '.abnormal-reason-cell',
     open: '[aria-label="查看异常事件 31"]',
-    copy: '.abnormal-session-value button',
+    copy: '.abnormal-cycle-value button',
   },
 ] as const
 const wrappers: VueWrapper[] = []

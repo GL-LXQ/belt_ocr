@@ -7,12 +7,12 @@
 ## 备份业务记录和证据
 
 ```powershell
-uv run --no-sync python scripts/backup_measurements.py --destination "D:\BeltBackups\snapshot-01"
+uv run --no-sync python scripts/backup_cycles.py --destination "D:\BeltBackups\snapshot-01"
 ```
 
-默认读取 `config/config.yaml`，以只读连接生成业务库一致快照，包含机器、测量和人工复核信息，再复制快照引用目录中的全部 JPG/JPEG，而非界面预览的前四张。不会启动监测，也不依赖相机连接。
+默认读取 `config/config.yaml`，以只读连接生成业务库一致快照，包含机器、周期和人工复核信息，再复制快照引用目录中的全部 JPG/JPEG，而非界面预览的前四张。不会启动监测，也不依赖相机连接。
 
-快照通过 SQLite `integrity_check` 后，文件大小、SHA-256、记录数量和图片映射写入 `manifest.json`。全部校验成功才将 `.partial` 暂存目录发布为正式备份；源库和源图片不修改、不清空，已有目标不覆盖。失败时保留暂存目录供检查，请换新目标重试。
+快照通过 SQLite `integrity_check` 后，文件大小、SHA-256、记录数量和图片映射写入 `manifest.json`。新备份使用 `format_version=2`、`cycle_count` 和 `records[*].cycle_id`，库内使用 `cycle_records/cycle_id`；固定文件名 `measurements.sqlite3` 保留。旧业务库只在快照副本内迁移。全部校验成功才将 `.partial` 暂存目录发布为正式备份；源库和源图片不修改、不清空，已有目标不覆盖。失败时保留暂存目录供检查，请换新目标重试。
 
 可选来源和期限：
 
@@ -25,21 +25,21 @@ uv run --no-sync python scripts/backup_measurements.py --destination "D:\BeltBac
 ## 独立校验
 
 ```powershell
-uv run --no-sync python scripts/backup_measurements.py --verify "D:\BeltBackups\snapshot-01"
+uv run --no-sync python scripts/backup_cycles.py --verify "D:\BeltBackups\snapshot-01"
 ```
 
-校验不读取生产配置。应在备份完成、传输到其他介质后，以及恢复前检查；失败的备份不得用于正式恢复。校验覆盖清单结构、数据库完整性、记录数量、文件哈希和证据映射。
+校验不读取生产配置，也不修改备份。支持现有 v1（`measurement_count`、`records[*].session_id`、`measurement_records`）和新 v2 格式，校验输出统一使用 `cycle_count`。应在备份完成、传输到其他介质后，以及恢复前检查；失败的备份不得用于正式恢复。校验覆盖清单结构、数据库完整性、记录数量、文件哈希和证据映射。
 
 ## 恢复到新目录
 
 ```powershell
-uv run --no-sync python scripts/backup_measurements.py --restore "D:\BeltBackups\snapshot-01" "D:\BeltRestore\snapshot-01"
-uv run --no-sync python scripts/backup_measurements.py --verify "D:\BeltRestore\snapshot-01"
+uv run --no-sync python scripts/backup_cycles.py --restore "D:\BeltBackups\snapshot-01" "D:\BeltRestore\snapshot-01"
+uv run --no-sync python scripts/backup_cycles.py --verify "D:\BeltRestore\snapshot-01"
 ```
 
 目标必须尚不存在，不能位于备份或原证据目录内部；已有目录（即使为空）、文件和链接均不覆盖。恢复不需要原数据库、原图片路径或生产配置，也不启动监测。
 
-恢复先完整校验备份，再复制业务库和全部清单图片。仅将副本中每轮记录的 `evidence_directory` 改为新目标中的绝对路径，机器配置、文字、频率明细、时间和复核字段保持原值；重新校验后生成新清单。原库、原备份和生产配置均不自动切换。
+恢复先完整校验备份，再复制业务库和全部清单图片。v1 恢复副本先完成周期表、身份列和频率归属键迁移，再将每轮记录的 `evidence_directory` 改为新目标中的绝对路径。编号值、机器配置、文字、频率值、时间和复核信息保持原值；更新副本摘要并重新校验后生成 v2 清单。原库、原备份和生产配置均不自动切换。
 
 恢复成功后，由操作者让独立测试配置指向新目录中的 `measurements.sqlite3`，核对查询和证据，再决定是否切换生产配置。失败时会保留不完整目标并报告路径，不能把失败目录用于查询；检查后换新目录重试。再次迁移时重新恢复到另一个新目录，不直接移动已恢复目录。
 
@@ -52,6 +52,14 @@ uv run --no-sync python scripts/backup_measurements.py --verify "D:\BeltRestore\
 
 ## 桌面与浏览器开发
 
+桌面启动握手和健康接口的 `protocol` 均为 **2**，Tauri 只接受 protocol 2。HTTP/SSE 使用 `cycle_id`、`cycles`、`active_cycle_id`、`onsite_phase_closed` 和 `cycle_start`，证据 IPC 参数为 `cycleId`。URL 仍为 `/api/v1/...`；前端、后端和 Tauri 必须整体配套，不支持旧字段混用或兼容转换。
+
+升级前先停止监测并等待完整资源清理，再退出全部旧桌面、API、OCR 进程及写入脚本，停用旧启动入口。保存配套业务库和异常库副本；上述备份命令不包含异常库，异常库必须单独用 SQLite 一致快照保存，不能遗漏 WAL 中已提交的数据。随后整体部署配套程序，再启动新版本。
+
+API 启动和监测数据库初始化都会先识别旧结构再迁移；每个库的表、身份列、已知 JSON 字段和索引在同一事务中更新。新旧业务表或身份列冲突时停止初始化，不删库、不合并。单库失败回滚本库；一个库成功而另一个失败时，程序不进入正常业务，下次启动保留已完成库并重试未完成库。两个库不是一个跨库事务。原库迁移不改数据库路径、不移动证据，不重写原始文字、原因或 traceback。
+
+protocol 检查不能阻止所有旧程序直接访问迁移后的库。迁移后禁止重启旧版本；回退须先退出新进程，再恢复配套的双库副本和旧程序，不能只回退可执行文件。历史日志保留原样，不改名、不回写。
+
 Tauri 开发版只调用仓库 `.venv` 的 Python 3.12，源码入口是 `python -m src.api --desktop`，不是系统 `python`。启动前可设置以下绝对路径，分别覆盖业务配置目录和 OCR 配置文件；配置目录内必须已有 `config.yaml`：
 
 ```powershell
@@ -63,9 +71,9 @@ npm run tauri:dev
 
 请使用独立开发配置，所有数据库、运行库、证据与模型路径都由操作者明确核对。软件会初始化配置指定的表，不会自动复制仓库生产数据或启动监测。
 
-Tauri 开发版将后端诊断日志追加到项目 `runtime/measurement-timing.log`，保留业务控制台输出；后端时序 trace 使用 `measurement.timing` 的 DEBUG，仅写入专项文件，不进入正式日志或控制台。该文件继续收集 INFO 及以上日志，不收集普通模块的 DEBUG；发布版默认不启用这个文件。浏览器联调时，后端可通过绝对路径环境变量 `BELTVISION_DIAGNOSTIC_LOG` 指定日志文件。
+Tauri 开发版将后端诊断日志追加到项目 `runtime/cycle-timing.log`，保留业务控制台输出；后端时序 trace 使用 `cycle.timing` 的 DEBUG，仅写入专项文件，不进入正式日志或控制台。该文件继续收集 INFO 及以上日志，不收集普通模块的 DEBUG；发布版默认不启用这个文件。浏览器联调时，后端可通过绝对路径环境变量 `BELTVISION_DIAGNOSTIC_LOG` 指定日志文件。
 
-排查后端 IO 与测量启动时序时，按 `trace=` 搜索关键日志：`IO_START_RECEIVED`、`START_SIGNAL_PROCESSING`、`MEASUREMENT_STARTED`、`MEASUREMENT_STATE_PUBLISHED`。按 `machine_id`、`session_id` 和 `sequence` 对照同轮状态；IO 接收时尚未生成 `session_id`，按机器编号和时间对应。后端 `observed_at`、`started_at`、`published_at` 使用 UTC。
+排查后端 IO 与周期启动时序时，按 `trace=` 搜索关键日志：`IO_START_RECEIVED`、`START_SIGNAL_PROCESSING`、`CYCLE_STARTED`、`CYCLE_STATE_PUBLISHED`。按 `machine_id`、`cycle_id` 和 `sequence` 对照同轮状态；IO 接收时尚未生成 `cycle_id`，按机器编号和时间对应。后端 `observed_at`、`started_at`、`published_at` 使用 UTC。
 
 仅需浏览器联调时，在仓库根目录开两个终端：
 
@@ -93,7 +101,7 @@ npm run dev
 - Windows 后端独占 OCR Job 句柄，保护建立后才放行模型初始化；后端被异常终止时由系统回收 OCR。内部终止、退出确认及通信收敛共用 5 秒预算，失败后禁止重启。OCR 初始化与识别由专属 daemon 线程执行；确认回收失败后结束业务侧等待，实际操作、载荷及未关闭资源仍由 OCR 管理器持有，迟到通信由原监督线程继续收尾。宿主保留运行对象、设备锁和真实残留周期快照，不把未完成数量归零，也不因迟到完成自动恢复。daemon 不代表清理成功，也不保证整个后端限时退出；Linux 仅保留通用单元测试。
 - 异常审计在后台启动，不阻挡独立设备停止。最终清理先停止事件交付、回收 OCR，再停止设备监听、断开 Modbus 和停止相机采集；即使 OCR 回收失败，也继续执行这些独立清理。已经开始的正式保存和审计仍安全等待，图片编码结束前保持 SDK 可用，全部保存和审计结束后才关闭数据库。审计和清理错误作为附加诊断，不替换原始故障。
 - 后端仍存活时禁用重试，不自动创建第二个实例。后端握手超时会请求清理但不会定时强杀整个后端。清理完成并确认旧 PID 已退出后才能重试；缺失的配置可修复后重试，修改环境路径须重启应用。
-- “打开证据目录”只传 `session_id` 给 Rust。后端从该记录已保存路径解析并验证目录，Rust 再检查本机目录后调用固定文件管理器；不向页面开放任意路径、Shell 或文件系统权限。
+- “打开证据目录”只传 `cycle_id` 给 Rust。后端从该记录已保存路径解析并验证目录，Rust 再检查本机目录后调用固定文件管理器；不向页面开放任意路径、Shell 或文件系统权限。
 - 不要通过 Uvicorn `--reload`、多个 workers 或多份进程包装器启动现场后端；开发热更新只用于 Vue 页面。设备占用锁覆盖本版本、同一用户临时目录下的多个配置和入口；无法约束尚未更新的旧客户端或其他系统用户会话。升级前完全退出旧程序，不得跨用户并行操作同一硬件。桌面单实例机制不能代替操作者核对资源。
 
 ## 打包与部署
@@ -139,15 +147,15 @@ git diff --check
 
 Rust `--no-default-features` 只验证不依赖 WebView 的进程监督逻辑；完整 `cargo check`/`cargo build` 仍需平台 GTK/WebKit 或 Windows C++ 工具。单元测试不等于界面像素验收，也不代替相机、Modbus DI、模型、GPU 与真实设备联调。后端业务通过 `tests/` 中的服务层与 API 测试验证，桌面交互通过 `desktop/` 中的前端测试验证。项目不再依赖 PySide/PyQt 或 Fluent Widgets；PaddleX 官方要求的 OpenCV 发行包在部分平台可能携带原生 GUI 库，它不是旧 Python Qt 界面依赖。不要并装多个共享 `cv2` 命名空间的 OpenCV 发行包。
 
-## 模拟一轮测量
+## 模拟一轮周期
 
-**这不是只读演示：脚本调用真实 OCR，并将测量记录和 JPG 证据写入 `config/config.yaml` 指向的业务库、证据目录，同时使用配置中的运行库。运行前停止监测、备份数据，并确认目标；若需隔离，请在独立项目副本配置独立的数据库和证据路径。脚本没有切换配置目录的命令行参数。**
+**这不是只读演示：脚本调用真实 OCR，并将周期记录和 JPG 证据写入 `config/config.yaml` 指向的业务库、证据目录，同时使用配置中的运行库。运行前停止监测、备份数据，并确认目标；若需隔离，请在独立项目副本配置独立的数据库和证据路径。脚本没有切换配置目录的命令行参数。**
 
 确保目标业务库至少有一台已启用机器，且项目环境中的 PaddlePaddle、模型与 `src/ocr/config.yaml` 可用后，按需要选择一个场景：
 
 ```powershell
-uv run --no-sync python scripts/simulate_measurement.py normal
-uv run --no-sync python scripts/simulate_measurement.py review
+uv run --no-sync python scripts/simulate_cycle.py normal
+uv run --no-sync python scripts/simulate_cycle.py review
 ```
 
 - `normal`：读取 `statistics/imgs` 中的 JPG。

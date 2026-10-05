@@ -19,16 +19,16 @@ from starlette.responses import JSONResponse, StreamingResponse
 from src.config_util import AppConfig, read_configuration_settings
 from src.repo.abnormal_event_repo import AbnormalEventRepo
 from src.repo.machine_repo import MachineRepo
-from src.repo.measurement_record_repo import MeasurementRecordRepo
+from src.repo.cycle_record_repo import CycleRecordRepo
 from src.runtime.runtime_host import RuntimeHost
 from src.result import Result
 from src.service.abnormal_event_service import AbnormalEventService
 from src.service.machine_service import MachineService
 from src.service.configuration_service import ConfigurationService
-from src.service.measurement_record_service import MeasurementRecordService
+from src.service.cycle_record_service import CycleRecordService
 from src.api.abnormal_event_routes import create_abnormal_event_router
 from src.api.machine_routes import create_machine_router
-from src.api.measurement_record_routes import create_measurement_record_router
+from src.api.cycle_record_routes import create_cycle_record_router
 from src.api.configuration_routes import create_configuration_router
 from src.api.evidence_routes import create_evidence_router
 from src.api.responses import make_response
@@ -61,7 +61,7 @@ def create_app(
     allowed_origins: frozenset[str] = DEFAULT_ORIGINS,
     *,
     machine_service: MachineService | None = None,
-    measurement_record_service: MeasurementRecordService | None = None,
+    cycle_record_service: CycleRecordService | None = None,
     abnormal_event_service: AbnormalEventService | None = None,
     configuration_service: ConfigurationService | None = None,
 ) -> FastAPI:
@@ -74,7 +74,7 @@ def create_app(
         runtime_host: 可选的运行宿主，供隔离测试注入。
         allowed_origins: 允许访问的准确浏览器来源。
         machine_service: 可选的机器服务，供隔离测试注入。
-        measurement_record_service: 可选的测量记录服务，供隔离测试注入。
+        cycle_record_service: 可选的周期记录服务，供隔离测试注入。
         abnormal_event_service: 可选的异常事件服务，供隔离测试注入。
         configuration_service: 可选的配置服务，供隔离测试注入。
 
@@ -105,18 +105,19 @@ def create_app(
                 None  # 共享服务已保存到 app.state
             """
             # 仅在缺少数据库服务时读取路径配置。
-            if machine_service is None or measurement_record_service is None or abnormal_event_service is None:
+            if machine_service is None or cycle_record_service is None or abnormal_event_service is None:
                 settings = read_configuration_settings(configuration_directory)
                 configuration = AppConfig(**settings)
                 database_path = configuration.database_path
                 recovery_path = configuration.recovery_path
 
-                # 初始化缺省机器和测量记录服务使用的业务表。
-                if machine_service is None or measurement_record_service is None:
+                # 初始化缺省机器和周期记录服务使用的业务表。
+                if machine_service is None or cycle_record_service is None:
                     database_path.parent.mkdir(parents=True, exist_ok=True)
                     with closing(sqlite3.connect(database_path)) as connection, connection:
+                        connection.execute("BEGIN IMMEDIATE")
                         MachineRepo.create_table(connection)
-                        MeasurementRecordRepo.create_table(connection)
+                        CycleRecordRepo.create_table(connection)
 
                 # 初始化异常事件服务使用的运行数据库表。
                 if abnormal_event_service is None:
@@ -126,8 +127,8 @@ def create_app(
 
             # 发布数据库服务，注入的服务保持原实例。
             application.state.machine_service = machine_service or MachineService(MachineRepo(database_path))
-            application.state.measurement_record_service = measurement_record_service or MeasurementRecordService(
-                MeasurementRecordRepo(database_path)
+            application.state.cycle_record_service = cycle_record_service or CycleRecordService(
+                CycleRecordRepo(database_path)
             )
             application.state.abnormal_event_service = abnormal_event_service or AbnormalEventService(
                 AbnormalEventRepo(recovery_path)
@@ -219,9 +220,9 @@ def create_app(
             request: 当前已认证请求。
 
         Returns:
-            ApiResult(...)  # data 包含 ready=True 和 protocol=1
+            ApiResult(...)  # data 包含 ready=True 和 protocol=2
         """
-        return make_response(Result.ok({"ready": True, "protocol": 1}))
+        return make_response(Result.ok({"ready": True, "protocol": 2}))
 
     @application.get("/api/v1/state", response_model=ApiResult[RuntimeSnapshot])
     async def state(request: Request):
@@ -323,7 +324,7 @@ def create_app(
 
     # 按业务领域登记普通 HTTP 接口。
     application.include_router(create_machine_router(), prefix="/api/v1")
-    application.include_router(create_measurement_record_router(), prefix="/api/v1")
+    application.include_router(create_cycle_record_router(), prefix="/api/v1")
     application.include_router(create_abnormal_event_router(), prefix="/api/v1")
 
     # 登记配置接口，保存请求仍需检查监测是否已停止。

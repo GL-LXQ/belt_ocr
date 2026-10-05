@@ -16,6 +16,10 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 PROJECT_DIRECTORY = Path(__file__).resolve().parents[1]
 
+# 为所有命令分支加载同一份 src 模块。
+sys.path.insert(0, str(PROJECT_DIRECTORY))
+from src.repo.cycle_record_repo import CycleRecordRepo
+
 
 def describe_file(file_path: Path, backup_directory: Path) -> dict:
     """计算单个备份文件的相对路径、大小和摘要。
@@ -44,11 +48,12 @@ def describe_file(file_path: Path, backup_directory: Path) -> dict:
     }
 
 
-def read_snapshot_records(database_path: Path) -> tuple[list[tuple[str, str]], int]:
-    """检查快照完整性并读取测量记录的图片目录与机器数量。
+def read_snapshot_records(database_path: Path, format_version: int = 2) -> tuple[list[tuple[str, str]], int]:
+    """检查快照完整性并读取周期记录的图片目录与机器数量。
 
     Args:
         database_path: 要以只读方式检查的数据库快照。
+        format_version: 清单格式版本，1 读取历史表，2 读取周期表。
 
     Returns:
         返回示例：
@@ -61,10 +66,13 @@ def read_snapshot_records(database_path: Path) -> tuple[list[tuple[str, str]], i
     with closing(sqlite3.connect(database_path.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
         if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("业务库完整性检查失败。")
-        # 读取测量记录的证据目录和机器总数。
-        records = connection.execute(
+        # 读取周期记录的证据目录和机器总数。
+        record_query = (
             "SELECT session_id, evidence_directory FROM measurement_records ORDER BY session_id"
-        ).fetchall()
+            if format_version == 1 else
+            "SELECT cycle_id, evidence_directory FROM cycle_records ORDER BY cycle_id"
+        )
+        records = connection.execute(record_query).fetchall()
         machine_count = connection.execute("SELECT COUNT(*) FROM machine").fetchone()[0]
     return records, machine_count
 
@@ -116,7 +124,7 @@ def validate_backup_manifest(manifest: dict) -> None:
     # 检查版本、来源和汇总字段。
     if not isinstance(manifest, dict) or type(manifest.get("format_version")) is not int:
         raise ValueError("备份清单格式不合法。")
-    if manifest["format_version"] != 1:
+    if manifest["format_version"] not in {1, 2}:
         raise ValueError("不支持的备份清单版本。")
     for name in ("created_at_utc", "source_database", "source_evidence_root"):
         if not isinstance(manifest.get(name), str) or not manifest[name]:
@@ -124,7 +132,8 @@ def validate_backup_manifest(manifest: dict) -> None:
     for name in ("source_database", "source_evidence_root"):
         if not Path(manifest[name]).is_absolute() and not PureWindowsPath(manifest[name]).is_absolute():
             raise ValueError(f"备份清单来源必须是绝对路径：{name}")
-    for name in ("measurement_count", "machine_count", "image_count"):
+    count_key = "measurement_count" if manifest["format_version"] == 1 else "cycle_count"
+    for name in (count_key, "machine_count", "image_count"):
         if type(manifest.get(name)) is not int or manifest[name] < 0:
             raise ValueError(f"备份清单数量不合法：{name}")
 
@@ -141,8 +150,9 @@ def validate_backup_manifest(manifest: dict) -> None:
             raise ValueError("备份文件 SHA-256 不合法。")
 
     # 检查每条记录的标识和跨平台原路径。
+    identity_key = "session_id" if manifest["format_version"] == 1 else "cycle_id"
     for item in manifest["records"]:
-        if not isinstance(item, dict) or set(item) != {"session_id", "source_directory", "backup_directory"}:
+        if not isinstance(item, dict) or set(item) != {identity_key, "source_directory", "backup_directory"}:
             raise ValueError("备份记录字段不合法。")
         if any(not isinstance(value, str) or not value for value in item.values()):
             raise ValueError("备份记录字段必须是非空字符串。")
@@ -161,7 +171,7 @@ def verify_backup(backup_directory: Path, *, manifest: dict | None = None) -> di
     Returns:
         返回示例：
             {
-                "measurement_count": 2,  # 测量记录数
+                "cycle_count": 2,  # 周期记录数
                 "machine_count": 1,  # 机器记录数
                 "image_count": 8,  # JPG 证据文件数
             }
@@ -201,9 +211,13 @@ def verify_backup(backup_directory: Path, *, manifest: dict | None = None) -> di
         raise ValueError("备份文件数量与清单不一致。")
 
     # 核对清单中的周期编号及原目录是否与数据库记录一致。
-    records, machine_count = read_snapshot_records(backup_directory / "measurements.sqlite3")
+    records, machine_count = read_snapshot_records(
+        backup_directory / "measurements.sqlite3",
+        manifest["format_version"],
+    )
+    identity_key = "session_id" if manifest["format_version"] == 1 else "cycle_id"
     mappings = manifest["records"]
-    if records != [(item["session_id"], item["source_directory"]) for item in mappings]:
+    if records != [(item[identity_key], item["source_directory"]) for item in mappings]:
         raise ValueError("备份路径映射与数据库记录不一致。")
     # 检查每条记录的备份证据目录，并收集实际 JPG 文件。
     image_paths = set()
@@ -214,24 +228,29 @@ def verify_backup(backup_directory: Path, *, manifest: dict | None = None) -> di
             len(relative_directory.parts) < 2 or relative_directory.parts[0] != "evidence"
             or not evidence_directory.is_dir()
         ):
-            raise ValueError(f"备份证据目录不合法：{item['session_id']}")
+            raise ValueError(f"备份证据目录不合法：{item[identity_key]}")
         images = [
             path for path in evidence_directory.iterdir()
             if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg"}
         ]
         if not images:
-            raise ValueError(f"记录缺少 JPG 证据：{item['session_id']}")
+            raise ValueError(f"记录缺少 JPG 证据：{item[identity_key]}")
         image_paths.update(path.relative_to(backup_directory).as_posix() for path in images)
     if expected_paths != image_paths | {"measurements.sqlite3"}:
         raise ValueError("备份图片与记录目录不一致。")
 
     # 核对清单中的总数并返回检查结果。
     counts = {
-        "measurement_count": len(records),
+        "cycle_count": len(records),
         "machine_count": machine_count,
         "image_count": len(image_paths),
     }
-    if any(manifest[name] != value for name, value in counts.items()):
+    count_key = "measurement_count" if manifest["format_version"] == 1 else "cycle_count"
+    if (
+        manifest[count_key] != counts["cycle_count"]
+        or manifest["machine_count"] != machine_count
+        or manifest["image_count"] != len(image_paths)
+    ):
         raise ValueError("备份数量与清单不一致。")
     return counts
 
@@ -281,16 +300,25 @@ def restore_backup(backup_directory: Path, destination: Path) -> Path:
     # 在修改证据路径前核对复制内容。
     verify_backup(destination, manifest=manifest)
 
-    # 仅在复制库内按 Session 重映射路径，其他业务字段保持原值。
+    # 仅在复制库内按周期重映射路径，其他业务字段保持原值。
     database_path = destination / "measurements.sqlite3"
     with closing(sqlite3.connect(database_path.as_uri() + "?mode=rw", uri=True)) as connection:
         connection.execute("PRAGMA journal_mode=DELETE")
         with connection:
+            # 只迁移已校验的恢复副本，并转换其清单身份字段。
+            CycleRecordRepo.create_table(connection)
+            if manifest["format_version"] == 1:
+                for item in manifest["records"]:
+                    item["cycle_id"] = item.pop("session_id")
+                manifest["cycle_count"] = manifest.pop("measurement_count")
+                manifest["format_version"] = 2
+
+            # 按周期编号重映射恢复副本的证据目录。
             for item in manifest["records"]:
                 evidence_directory = str(destination / item["backup_directory"])
                 connection.execute(
-                    "UPDATE measurement_records SET evidence_directory=? WHERE session_id=?",
-                    (evidence_directory, item["session_id"]),
+                    "UPDATE cycle_records SET evidence_directory=? WHERE cycle_id=?",
+                    (evidence_directory, item["cycle_id"]),
                 )
                 item["source_directory"] = evidence_directory
 
@@ -371,21 +399,24 @@ def create_backup(
 
             # 仅将备份副本转换为独立文件，避免携带 WAL 旁文件。
             snapshot.execute("PRAGMA journal_mode=DELETE")
+            # 将旧库快照迁移为新格式，不修改源业务库。
+            with snapshot:
+                CycleRecordRepo.create_table(snapshot)
     records, machine_count = read_snapshot_records(snapshot_path.resolve())
 
     # 为快照引用的每个证据目录记录备份路径，同一目录只复制一次。
     files = [describe_file(snapshot_path, staging_directory)]
     mappings = []
     copied_directories = set()
-    for session_id, source_directory in records:
+    for cycle_id, source_directory in records:
         if not isinstance(source_directory, str) or not Path(source_directory).is_absolute():
-            raise ValueError(f"证据目录不是有效绝对路径：{session_id}")
+            raise ValueError(f"证据目录不是有效绝对路径：{cycle_id}")
         evidence_directory = Path(source_directory).resolve(strict=True)
         if evidence_directory == evidence_root or not evidence_directory.is_relative_to(evidence_root):
-            raise ValueError(f"证据目录超出配置根目录：{session_id}")
+            raise ValueError(f"证据目录超出配置根目录：{cycle_id}")
         relative_directory = Path("evidence") / evidence_directory.relative_to(evidence_root)
         mappings.append({
-            "session_id": session_id,
+            "cycle_id": cycle_id,
             "source_directory": source_directory,
             "backup_directory": relative_directory.as_posix(),
         })
@@ -402,7 +433,7 @@ def create_backup(
                     raise ValueError(f"证据不是普通图片文件：{image_path}")
                 image_paths.append(image_path)
         if not image_paths:
-            raise ValueError(f"记录缺少 JPG 证据：{session_id}")
+            raise ValueError(f"记录缺少 JPG 证据：{cycle_id}")
         # 复制图片并同步写盘，再核对复制前后的摘要。
         target_directory = staging_directory / relative_directory
         target_directory.mkdir(parents=True)
@@ -420,11 +451,11 @@ def create_backup(
 
     # 保存快照来源、文件清单和恢复时需要的每条记录路径映射。
     manifest = {
-        "format_version": 1,
+        "format_version": 2,
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "source_database": str(database_path),
         "source_evidence_root": str(evidence_root),
-        "measurement_count": len(records),
+        "cycle_count": len(records),
         "machine_count": machine_count,
         "image_count": len(files) - 1,
         "records": mappings,
@@ -479,7 +510,6 @@ def main(arguments: list[str] | None = None) -> int:
         # 创建备份时，从配置中补齐未显式指定的源路径。
         settings = {}
         if options.database is None or options.evidence_root is None:
-            sys.path.insert(0, str(PROJECT_DIRECTORY))
             from src.config_util import read_configuration_settings
             settings = read_configuration_settings(options.config_dir)
         # 创建备份并打印最终目录。

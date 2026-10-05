@@ -604,24 +604,24 @@ watch(
             <dd class="mono">{{ detail.data.value.event.machine_id || '--' }}</dd>
           </div>
           <div>
-            <dt>Session ID</dt>
-            <dd class="abnormal-session-value">
-              <span class="mono">{{ detail.data.value.event.session_id || '--' }}</span>
+            <dt>周期编号</dt>
+            <dd class="abnormal-cycle-value">
+              <span class="mono">{{ detail.data.value.event.cycle_id || '--' }}</span>
               <button
-                v-if="detail.data.value.event.session_id"
+                v-if="detail.data.value.event.cycle_id"
                 class="button ghost small"
                 :disabled="Boolean(copyingLabel)"
-                :aria-busy="copyingLabel === 'Session ID'"
-                @click="copyValue(detail.data.value.event.session_id, 'Session ID')"
+                :aria-busy="copyingLabel === '周期编号'"
+                @click="copyValue(detail.data.value.event.cycle_id, '周期编号')"
               >
                 <LoaderCircle
-                  v-if="copyingLabel === 'Session ID'"
+                  v-if="copyingLabel === '周期编号'"
                   class="spin"
                   :size="14"
                   aria-hidden="true"
                 />
                 <Copy v-else :size="14" aria-hidden="true" />{{
-                  copyingLabel === 'Session ID' ? '正在复制' : '复制 Session ID'
+                  copyingLabel === '周期编号' ? '正在复制' : '复制周期编号'
                 }}
               </button>
             </dd>
@@ -872,18 +872,18 @@ watch(
   overflow-wrap: anywhere;
 }
 .abnormal-event-value,
-.abnormal-session-value {
+.abnormal-cycle-value {
   display: flex;
   align-items: center;
   gap: 12px;
 }
 .abnormal-event-value > span,
-.abnormal-session-value > span {
+.abnormal-cycle-value > span {
   min-width: 0;
   flex: 1;
 }
 .abnormal-event-value > button,
-.abnormal-session-value > button {
+.abnormal-cycle-value > button {
   flex: none;
 }
 .abnormal-traceback-toggle {
@@ -917,7 +917,7 @@ watch(
     gap: 14px;
   }
   .abnormal-event-value,
-  .abnormal-session-value {
+  .abnormal-cycle-value {
     flex-wrap: wrap;
   }
 }

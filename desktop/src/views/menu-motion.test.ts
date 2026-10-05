@@ -100,7 +100,7 @@ beforeEach(() => {
             {
               abnormal_event_id: 31,
               machine_id: '1',
-              session_id: null,
+              cycle_id: null,
               created_at: 1791021600,
               handled_at: null,
               reason: '请检查',

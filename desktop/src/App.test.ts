@@ -46,7 +46,7 @@ const routes = [
   {
     path: '/history',
     component: HistoryView,
-    meta: { title: '历史记录', eyebrow: 'MEASUREMENT ARCHIVE' },
+    meta: { title: '历史记录', eyebrow: 'CYCLE ARCHIVE' },
   },
   {
     path: '/abnormal',
@@ -104,7 +104,7 @@ beforeEach(() => {
     started_at: null,
     sequence: 1,
     machines: [],
-    sessions: [],
+    cycles: [],
   }
   runtime.value = null
   connection.value = 'closed'
@@ -508,9 +508,9 @@ describe('共享外壳连接生命周期', () => {
 
   it('显示后端清理提示，并在卸载时解除订阅和实时连接', async () => {
     const { wrapper } = await mountApp('/machines')
-    publishBackendStatus({ payload: { phase: 'stopping', message: '正在保存测量结果' } })
+    publishBackendStatus({ payload: { phase: 'stopping', message: '正在保存周期结果' } })
     await nextTick()
-    expect(wrapper.get('.shutdown-banner[role="status"]').text()).toContain('正在保存测量结果')
+    expect(wrapper.get('.shutdown-banner[role="status"]').text()).toContain('正在保存周期结果')
     expect(wrapper.get('.shutdown-banner').text()).toContain('请保持窗口开启')
 
     // 卸载页面时关闭本次订阅与实时读取。
@@ -547,7 +547,7 @@ function createWarningMachine(
     status: 'online',
     warning: '后台处理积压，本次启动未采集，请暂停换带',
     warning_version: version,
-    active_session_id: null,
+    active_cycle_id: null,
     waiting_cycle_reset: true,
     inflight_count: 2,
   }
@@ -621,12 +621,12 @@ describe('跨页面运行告警', () => {
         inflight_count: 0,
         waiting_cycle_reset: false,
       })),
-      sessions: [
+      cycles: [
         {
           machine_id: '1',
-          session_id: 'later-success',
+          cycle_id: 'later-success',
           state: 'COMMITTED',
-          cycle_closed: true,
+          onsite_phase_closed: true,
           stages: {},
           recognized_lines: [],
           final_frequency_hz: 50,
