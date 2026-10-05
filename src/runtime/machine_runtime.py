@@ -227,6 +227,11 @@ class MachineRuntime:
                 if event.acknowledgement is not None:
                     if not event.acknowledgement.done():
                         event.acknowledgement.set_result(None)
+            except asyncio.CancelledError:
+                # 取消正在处理的事件回执。
+                if event.acknowledgement is not None and not event.acknowledgement.done():
+                    event.acknowledgement.cancel()
+                raise
             except Exception as error:
                 # 将处理异常返回给等待方并继续抛出。
                 if event.acknowledgement is not None and not event.acknowledgement.done():
@@ -480,86 +485,85 @@ class MachineRuntime:
                 self.pending_reset_cycle_id = None
             return
 
-        # 当前周期已经处理过关闭信号时，不再重复结束频率采集。
+        # 取得本轮上下文，重复关闭继续等待所属相机停流。
+        cycle_context = self.cycle_contexts[cycle.cycle_id]
         if cycle.capture_stop_time is not None:
             if not interrupted:
                 self.waiting_cycle_reset = False
                 self.pending_reset_cycle_id = None
-            return
-
-        # 记录本轮开始关闭；正常关闭不带失败原因。
-        logger.debug(
-            "开始结束当前周期 machine_id=%s cycle_id=%s，中断：%s，原因：%s",
-            cycle.machine_id,
-            cycle.cycle_id,
-            interrupted,
-            failure_reason if interrupted else None,
-        )
-
-        # 保存本轮采集停止时间。
-        cycle.capture_stop_time = (
-            capture_stop_time if capture_stop_time is not None else asyncio.get_running_loop().time()
-        )
-
-        # 通知界面当前周期已经收到关闭信号。
-        if self.notify_onsite_phase_closed is not None:
-            self.notify_onsite_phase_closed(cycle.machine_id, cycle.cycle_id)
-
-        # 异常中断后，等待现场真正关闭后再允许开始下一轮周期。
-        self.waiting_cycle_reset = interrupted
-        self.pending_reset_cycle_id = cycle.cycle_id if interrupted else None
-
-        # 停止把后续频率读数归到本轮周期。
-        if self.frequency_adapter.active_cycle_id == cycle.cycle_id:
-            self.frequency_adapter.active_cycle_id = None
-
-        # 根据中断状态、频率状态和已有读数确定最终频率。
-        if interrupted or cycle.frequency_state == FrequencyState.FAILED:
-            # 中断或频率采集失败时不生成最终频率，已经收到的读数仍然保留。
-            cycle.final_frequency = None
-            cycle.frequency_state = FrequencyState.FAILED
-        elif cycle.measurement_frequencies:
-            # 正常结束且已有有效读数时，最后一条读数作为最终频率。
-            cycle.final_frequency = cycle.measurement_frequencies[-1]
-            cycle.frequency_state = FrequencyState.SUCCESS
         else:
-            # 正常结束但没有有效读数时，频率采集按失败处理。
-            cycle.frequency_state = FrequencyState.FAILED
-            cycle.errors.append("FREQUENCY_NO_VALID_MEASUREMENT")
-
-        # 记录本轮频率结果或缺失提示。
-        if not interrupted and cycle.frequency_state == FrequencyState.FAILED:
-            logger.warning("当前周期缺少有效频率，需要复核 machine_id=%s cycle_id=%s", cycle.machine_id, cycle.cycle_id)
-        else:
+            # 记录本轮开始关闭；正常关闭不带失败原因。
             logger.debug(
-                "频率采集结束 machine_id=%s cycle_id=%s，读数 %s 条，状态：%s，最终频率 %s Hz",
+                "开始结束当前周期 machine_id=%s cycle_id=%s，中断：%s，原因：%s",
                 cycle.machine_id,
                 cycle.cycle_id,
-                len(cycle.measurement_frequencies),
-                cycle.frequency_state.value,
-                cycle.final_frequency.value_hz if cycle.final_frequency is not None else None,
+                interrupted,
+                failure_reason if interrupted else None,
             )
 
-        # 通知界面频率采集的最终状态。
-        if self.notify_cycle_progress is not None:
-            frequency_progress_status = (
-                ProgressStatus.SUCCESS
-                if cycle.frequency_state == FrequencyState.SUCCESS
-                else ProgressStatus.FAILED
+            # 保存本轮采集停止时间。
+            cycle.capture_stop_time = (
+                capture_stop_time if capture_stop_time is not None else asyncio.get_running_loop().time()
             )
 
-            self.notify_cycle_progress(
-                cycle.machine_id,
-                cycle.cycle_id,
-                ProgressStage.FREQUENCY_COLLECTION,
-                frequency_progress_status,
-            )
+            # 通知界面当前周期已经收到关闭信号。
+            if self.notify_onsite_phase_closed is not None:
+                self.notify_onsite_phase_closed(cycle.machine_id, cycle.cycle_id)
 
-        # 取消本轮等待现场关闭的超时任务。
-        cycle_context = self.cycle_contexts[cycle.cycle_id]
-        deadline = cycle_context.deadline_tasks.get(EventType.CYCLE_TIMEOUT)
-        if deadline is not None:
-            deadline.cancel()
+            # 异常中断后，等待现场真正关闭后再允许开始下一轮周期。
+            self.waiting_cycle_reset = interrupted
+            self.pending_reset_cycle_id = cycle.cycle_id if interrupted else None
+
+            # 停止把后续频率读数归到本轮周期。
+            if self.frequency_adapter.active_cycle_id == cycle.cycle_id:
+                self.frequency_adapter.active_cycle_id = None
+
+            # 根据中断状态、频率状态和已有读数确定最终频率。
+            if interrupted or cycle.frequency_state == FrequencyState.FAILED:
+                # 中断或频率采集失败时不生成最终频率，已经收到的读数仍然保留。
+                cycle.final_frequency = None
+                cycle.frequency_state = FrequencyState.FAILED
+            elif cycle.measurement_frequencies:
+                # 正常结束且已有有效读数时，最后一条读数作为最终频率。
+                cycle.final_frequency = cycle.measurement_frequencies[-1]
+                cycle.frequency_state = FrequencyState.SUCCESS
+            else:
+                # 正常结束但没有有效读数时，频率采集按失败处理。
+                cycle.frequency_state = FrequencyState.FAILED
+                cycle.errors.append("FREQUENCY_NO_VALID_MEASUREMENT")
+
+            # 记录本轮频率结果或缺失提示。
+            if not interrupted and cycle.frequency_state == FrequencyState.FAILED:
+                logger.warning("当前周期缺少有效频率，需要复核 machine_id=%s cycle_id=%s", cycle.machine_id, cycle.cycle_id)
+            else:
+                logger.debug(
+                    "频率采集结束 machine_id=%s cycle_id=%s，读数 %s 条，状态：%s，最终频率 %s Hz",
+                    cycle.machine_id,
+                    cycle.cycle_id,
+                    len(cycle.measurement_frequencies),
+                    cycle.frequency_state.value,
+                    cycle.final_frequency.value_hz if cycle.final_frequency is not None else None,
+                )
+
+            # 通知界面频率采集的最终状态。
+            if self.notify_cycle_progress is not None:
+                frequency_progress_status = (
+                    ProgressStatus.SUCCESS
+                    if cycle.frequency_state == FrequencyState.SUCCESS
+                    else ProgressStatus.FAILED
+                )
+
+                self.notify_cycle_progress(
+                    cycle.machine_id,
+                    cycle.cycle_id,
+                    ProgressStage.FREQUENCY_COLLECTION,
+                    frequency_progress_status,
+                )
+
+            # 取消本轮等待现场关闭的超时任务。
+            deadline = cycle_context.deadline_tasks.get(EventType.CYCLE_TIMEOUT)
+            if deadline is not None:
+                deadline.cancel()
 
         # 等待本轮相机停止采集。
         await self.camera.inform_capture_workflow_stop(cycle_context.capture_task)
