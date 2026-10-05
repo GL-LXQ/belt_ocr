@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tracemalloc
 
 from fastapi.testclient import TestClient
 import pytest
@@ -19,6 +20,62 @@ from src.database import Database
 from src.repo.abnormal_event_repo import AbnormalEventRepo
 from src.repo.cycle_record_repo import CycleRecordRepo
 from src.repo.machine_repo import MachineRepo
+
+
+@pytest.mark.parametrize("database_kind", ["cycles", "events"])
+def test_migration_keeps_history_payload_memory_bounded(legacy_databases, database_kind):
+    """逐条迁移历史 JSON，不同时保留全部历史载荷。
+
+    Args:
+        legacy_databases: 含旧表的隔离双库。
+        database_kind: 本次检查业务周期库或异常事件库。
+
+    Returns:
+        None  # 全部载荷完成迁移，Python 峰值内存不随历史总大小增长
+    """
+    # 为旧表补充超过内存断言上限的大批历史载荷。
+    row_count = 400
+    padding = "x" * 32768
+    if database_kind == "cycles":
+        database_path = legacy_databases.database_path
+        payload = json.dumps([{"session_id": "memory", "diagnostic": padding}])
+        insert_sql = (
+            "INSERT INTO measurement_records "
+            "(session_id, machine_id, start_time, finish_time, recognized_lines, "
+            "measurement_frequencies, evidence_directory) VALUES (?, '1', 'start', 'finish', '[]', ?, 'evidence')"
+        )
+        migrate = CycleRecordRepo.create_table
+        query_sql = "SELECT measurement_frequencies FROM cycle_records WHERE cycle_id LIKE 'memory-%'"
+        expected_payload = [{"cycle_id": "memory", "diagnostic": padding}]
+    else:
+        database_path = legacy_databases.recovery_path
+        payload = json.dumps({"session_errors": [padding]})
+        insert_sql = (
+            "INSERT INTO abnormal_events (session_id, created_at, machine_id, reason, payload_json) "
+            "VALUES (?, 0, '1', 'memory', ?)"
+        )
+        migrate = AbnormalEventRepo.create_table
+        query_sql = "SELECT payload_json FROM abnormal_events WHERE cycle_id LIKE 'memory-%'"
+        expected_payload = {"cycle_errors": [padding]}
+
+    # 单独提交样例数据，只统计正式迁移阶段的 Python 内存。
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.executemany(insert_sql, ((f"memory-{number}", payload) for number in range(row_count)))
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        tracemalloc.start()
+        try:
+            migrate(connection)
+            peak_memory = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+        # 逐条核对迁移结果和原始附加字段，避免漏改后面的历史记录。
+        migrated_count = 0
+        for row in connection.execute(query_sql):
+            assert json.loads(row[0]) == expected_payload
+            migrated_count += 1
+        assert migrated_count == row_count
+        assert peak_memory < 2 * 1024 * 1024
 
 
 @pytest.fixture

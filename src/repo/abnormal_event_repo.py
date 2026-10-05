@@ -29,37 +29,37 @@ class AbnormalEventRepo:
             raise ValueError("异常事件周期身份列冲突，停止初始化。")
         if "session_id" in columns:
             connection.execute("ALTER TABLE abnormal_events RENAME COLUMN session_id TO cycle_id")
-            events = connection.execute("SELECT abnormal_event_id, payload_json FROM abnormal_events").fetchall()
 
-            # 保留非 JSON 和未知结构，只迁移本项目定义的字段。
-            for abnormal_event_id, payload_json in events:
-                try:
-                    payload = json.loads(payload_json)
-                except (ValueError, TypeError):
-                    continue
-                if not isinstance(payload, dict):
-                    continue
-                changes = []
-                if isinstance(payload.get("session_errors"), list):
-                    changes.append((payload, "session_errors", "cycle_errors"))
-                if {"event_type", "machine_id", "event_id", "payload"} <= payload.keys():
-                    if "session_id" in payload:
-                        changes.append((payload, "session_id", "cycle_id"))
-                    frequency = payload["payload"]
-                    if payload["event_type"] == "FrequencyMeasured" and isinstance(frequency, dict):
-                        if {"session_id", "frequency_meter_serial", "value_hz"} <= frequency.keys():
-                            changes.append((frequency, "session_id", "cycle_id"))
+            # 逐条读取历史事件，保留非 JSON 和未知结构，只迁移本项目定义的字段。
+            with closing(connection.execute("SELECT abnormal_event_id, payload_json FROM abnormal_events")) as events:
+                for abnormal_event_id, payload_json in events:
+                    try:
+                        payload = json.loads(payload_json)
+                    except (ValueError, TypeError):
+                        continue
+                    if not isinstance(payload, dict):
+                        continue
+                    changes = []
+                    if isinstance(payload.get("session_errors"), list):
+                        changes.append((payload, "session_errors", "cycle_errors"))
+                    if {"event_type", "machine_id", "event_id", "payload"} <= payload.keys():
+                        if "session_id" in payload:
+                            changes.append((payload, "session_id", "cycle_id"))
+                        frequency = payload["payload"]
+                        if payload["event_type"] == "FrequencyMeasured" and isinstance(frequency, dict):
+                            if {"session_id", "frequency_meter_serial", "value_hz"} <= frequency.keys():
+                                changes.append((frequency, "session_id", "cycle_id"))
 
-                # 拒绝新旧字段冲突，并保存已迁移的事件内容。
-                for target, old_key, new_key in changes:
-                    if new_key in target:
-                        raise ValueError(f"异常事件 {abnormal_event_id} 的周期字段冲突。")
-                    target[new_key] = target.pop(old_key)
-                if changes:
-                    connection.execute(
-                        "UPDATE abnormal_events SET payload_json=? WHERE abnormal_event_id=?",
-                        (json.dumps(payload, ensure_ascii=False), abnormal_event_id),
-                    )
+                    # 拒绝新旧字段冲突，并保存已迁移的事件内容。
+                    for target, old_key, new_key in changes:
+                        if new_key in target:
+                            raise ValueError(f"异常事件 {abnormal_event_id} 的周期字段冲突。")
+                        target[new_key] = target.pop(old_key)
+                    if changes:
+                        connection.execute(
+                            "UPDATE abnormal_events SET payload_json=? WHERE abnormal_event_id=?",
+                            (json.dumps(payload, ensure_ascii=False), abnormal_event_id),
+                        )
 
         # 在初始化连接中创建异常事件表。
         connection.execute("""

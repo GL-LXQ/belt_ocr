@@ -75,29 +75,31 @@ class CycleRecordRepo:
             connection.execute("ALTER TABLE measurement_records RENAME TO cycle_records")
             connection.execute("ALTER TABLE cycle_records RENAME COLUMN session_id TO cycle_id")
 
-            # 只修改频率明细对象的周期归属字段。
-            records = connection.execute("SELECT cycle_id, measurement_frequencies FROM cycle_records").fetchall()
-            for cycle_id, frequency_json in records:
-                try:
-                    measurements = json.loads(frequency_json)
-                    if not isinstance(measurements, list) or any(not isinstance(item, dict) for item in measurements):
-                        raise ValueError("频率明细必须是对象列表")
-                    changed = False
-                    for measurement in measurements:
-                        if "session_id" in measurement:
-                            if "cycle_id" in measurement:
-                                raise ValueError("频率明细身份字段冲突")
-                            measurement["cycle_id"] = measurement.pop("session_id")
-                            changed = True
-                except (ValueError, TypeError) as error:
-                    raise ValueError(f"周期 {cycle_id} 的频率明细迁移失败：{error}") from error
+            # 逐条读取历史记录，只修改频率明细对象的周期归属字段。
+            with closing(connection.execute("SELECT cycle_id, measurement_frequencies FROM cycle_records")) as records:
+                for cycle_id, frequency_json in records:
+                    try:
+                        measurements = json.loads(frequency_json)
+                        if not isinstance(measurements, list) or any(
+                            not isinstance(item, dict) for item in measurements
+                        ):
+                            raise ValueError("频率明细必须是对象列表")
+                        changed = False
+                        for measurement in measurements:
+                            if "session_id" in measurement:
+                                if "cycle_id" in measurement:
+                                    raise ValueError("频率明细身份字段冲突")
+                                measurement["cycle_id"] = measurement.pop("session_id")
+                                changed = True
+                    except (ValueError, TypeError) as error:
+                        raise ValueError(f"周期 {cycle_id} 的频率明细迁移失败：{error}") from error
 
-                # 使用正式写入的序列化格式保存已修改明细。
-                if changed:
-                    connection.execute(
-                        "UPDATE cycle_records SET measurement_frequencies=? WHERE cycle_id=?",
-                        (json.dumps(measurements, ensure_ascii=False, sort_keys=True), cycle_id),
-                    )
+                    # 使用正式写入的序列化格式保存已修改明细。
+                    if changed:
+                        connection.execute(
+                            "UPDATE cycle_records SET measurement_frequencies=? WHERE cycle_id=?",
+                            (json.dumps(measurements, ensure_ascii=False, sort_keys=True), cycle_id),
+                        )
 
             # 移除旧名称索引，后续按原列顺序建立新索引。
             connection.execute("DROP INDEX IF EXISTS idx_measurement_records_finish_session")
