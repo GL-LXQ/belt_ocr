@@ -1,6 +1,7 @@
 """验证正式日志跨日写入、异常定位和文件故障处理。"""
 
 from datetime import datetime
+import io
 import logging
 import sqlite3
 from types import SimpleNamespace
@@ -241,13 +242,15 @@ def test_failed_insert_has_no_success_log(tmp_path, caplog):
     assert "异常事件已记录" not in caplog.text
 
 
-def test_entry_logs_unexpected_exception_and_releases_file(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize("exception_type", [RuntimeError, TypeError, ValueError, OSError])
+def test_entry_logs_unexpected_exception_and_releases_file(tmp_path, monkeypatch, caplog, exception_type):
     """验证主流程异常记录完整堆栈并释放正式日志文件。
 
     Args:
         tmp_path: pytest 临时目录。
         monkeypatch: pytest 入口参数和运行函数替换工具。
         caplog: pytest 日志捕获工具。
+        exception_type: 从后端运行流程传播出的异常类型。
 
     Returns:
         None  # 退出码为 2，文件包含堆栈且可以重命名
@@ -263,9 +266,9 @@ def test_entry_logs_unexpected_exception_and_releases_file(tmp_path, monkeypatch
             output: 原始 stdout。
 
         Returns:
-            None  # 本测试直接抛出 RuntimeError
+            None  # 本测试直接抛出指定的异常类型
         """
-        raise RuntimeError("主流程测试故障")
+        raise exception_type("主流程测试故障")
 
     # 使用独立日志目录运行入口，不启动 HTTP 或现场监测。
     caplog.set_level(logging.INFO)
@@ -273,15 +276,138 @@ def test_entry_logs_unexpected_exception_and_releases_file(tmp_path, monkeypatch
     monkeypatch.setenv("BELTVISION_LOG_DIRECTORY", str(tmp_path))
     monkeypatch.delenv("BELTVISION_DIAGNOSTIC_LOG", raising=False)
     monkeypatch.setattr(entry, "serve_backend", fail_backend)
+    original_output = entry.sys.stdout
     assert entry.main() == 2
+    assert entry.sys.stdout is original_output
 
     # 检查完整异常堆栈及处理器资源释放。
     log_path = next(tmp_path.glob("????-??-??.log"))
     log_text = log_path.read_text(encoding="utf-8")
-    assert "Traceback (most recent call last)" in log_text
-    assert "RuntimeError: 主流程测试故障" in log_text
+    assert log_text.count("Traceback (most recent call last)") == 1
+    assert f"{exception_type.__name__}: 主流程测试故障" in log_text
+    assert "后端启动失败" not in log_text
     assert not any(
         isinstance(handler, DailyLogHandler) and handler.log_directory == tmp_path.resolve()
         for handler in logging.getLogger().handlers
     )
     log_path.rename(log_path.with_suffix(".closed"))
+
+
+@pytest.mark.parametrize(
+    ("failure_case", "expected_reason"),
+    [
+        ("invalid_json", "Expecting value"),
+        ("missing_configuration", "配置目录必须包含 config.yaml。"),
+        ("invalid_port", "端口必须是 0 到 65535 的整数。"),
+        ("socket_creation", "测试监听故障"),
+        ("socket_bind", "测试监听故障"),
+        ("socket_listen", "测试监听故障"),
+    ],
+)
+def test_entry_reports_expected_startup_errors(tmp_path, monkeypatch, caplog, failure_case, expected_reason):
+    """验证明确的启动错误使用简短日志并关闭已创建的监听套接字。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        monkeypatch: pytest 启动参数和套接字替换工具。
+        caplog: pytest 日志捕获工具。
+        failure_case: 启动消息、配置或监听失败场景。
+        expected_reason: 日志中应保留的具体错误原因。
+
+    Returns:
+        None  # 返回 2，日志没有 traceback，应用未创建
+    """
+    from src.api import __main__ as entry
+
+    # 准备独立配置路径和启动参数。
+    if failure_case != "missing_configuration":
+        (tmp_path / "config.yaml").write_text("{}", encoding="utf-8")
+    arguments = ["backend", "--config-dir", str(tmp_path)]
+    if failure_case == "invalid_port":
+        arguments.extend(["--port", "65536"])
+    if failure_case == "invalid_json":
+        arguments = ["backend", "--desktop"]
+        monkeypatch.setattr(entry.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"not-json\n")))
+    monkeypatch.setattr(entry.sys, "argv", arguments)
+
+    # 替换入口模块的套接字接口，模拟监听操作失败。
+    listener = Mock()
+    create_socket = Mock(return_value=listener)
+    if failure_case == "socket_creation":
+        create_socket.side_effect = OSError("测试监听故障")
+    elif failure_case == "socket_bind":
+        listener.bind.side_effect = OSError("测试监听故障")
+    elif failure_case == "socket_listen":
+        listener.listen.side_effect = OSError("测试监听故障")
+    monkeypatch.setattr(
+        entry,
+        "socket",
+        SimpleNamespace(
+            AF_INET=entry.socket.AF_INET,
+            SOCK_STREAM=entry.socket.SOCK_STREAM,
+            socket=create_socket,
+        ),
+    )
+
+    # 在创建应用前执行启动错误分支。
+    create_application = Mock(side_effect=AssertionError("不应创建应用"))
+    monkeypatch.setattr(entry, "create_app", create_application)
+    monkeypatch.setenv("BELTVISION_LOG_DIRECTORY", str(tmp_path / "log"))
+    monkeypatch.delenv("BELTVISION_DIAGNOSTIC_LOG", raising=False)
+    caplog.set_level(logging.INFO)
+    assert entry.main() == 2
+    create_application.assert_not_called()
+
+    # 核对简短错误和监听套接字释放结果。
+    log_path = next((tmp_path / "log").glob("????-??-??.log"))
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "后端启动失败" in log_text
+    assert expected_reason in log_text
+    assert "Traceback" not in log_text
+    if failure_case in {"socket_bind", "socket_listen"}:
+        listener.close.assert_called_once_with()
+    else:
+        listener.close.assert_not_called()
+
+
+def test_application_creation_error_keeps_traceback_and_closes_listener(tmp_path, monkeypatch, caplog):
+    """验证应用创建错误不被启动校验捕获，并释放监听套接字。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        monkeypatch: pytest 应用创建和套接字替换工具。
+        caplog: pytest 日志捕获工具。
+
+    Returns:
+        None  # 返回 2，保留 TypeError 堆栈且监听套接字已关闭
+    """
+    from src.api import __main__ as entry
+
+    # 准备可以通过启动校验的配置和监听套接字。
+    (tmp_path / "config.yaml").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(entry.sys, "argv", ["backend", "--config-dir", str(tmp_path)])
+    listener = Mock()
+    monkeypatch.setattr(
+        entry,
+        "socket",
+        SimpleNamespace(
+            AF_INET=entry.socket.AF_INET,
+            SOCK_STREAM=entry.socket.SOCK_STREAM,
+            socket=Mock(return_value=listener),
+        ),
+    )
+
+    # 在应用创建阶段注入未预期异常。
+    monkeypatch.setattr(entry, "create_app", Mock(side_effect=TypeError("应用创建故障")))
+    monkeypatch.setenv("BELTVISION_LOG_DIRECTORY", str(tmp_path / "log"))
+    monkeypatch.delenv("BELTVISION_DIAGNOSTIC_LOG", raising=False)
+    caplog.set_level(logging.INFO)
+    assert entry.main() == 2
+
+    # 核对异常堆栈没有丢失或重复，监听套接字已关闭。
+    log_path = next((tmp_path / "log").glob("????-??-??.log"))
+    log_text = log_path.read_text(encoding="utf-8")
+    assert log_text.count("Traceback (most recent call last)") == 1
+    assert "TypeError: 应用创建故障" in log_text
+    assert "后端启动失败" not in log_text
+    listener.close.assert_called_once_with()
