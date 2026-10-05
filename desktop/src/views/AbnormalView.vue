@@ -57,7 +57,7 @@ const machineOptions = computed(() => {
 })
 const selected = ref<number | null>(null)
 const events = computed(() => data.value?.events ?? [])
-const payloadExpanded = ref(false)
+const tracebackExpanded = ref(false)
 const copyMessage = ref('')
 const copyError = ref('')
 const openingLog = ref(false)
@@ -77,14 +77,6 @@ const loadedQuery = ref('')
 const requestedQuery = ref('')
 const revision = ref(0)
 const stale = computed(() => Boolean(data.value && loadedQuery.value !== requestedQuery.value))
-const raw = computed(() => {
-  const value = detail.data.value?.event?.payload_json || ''
-  try {
-    return JSON.stringify(JSON.parse(value), null, 2)
-  } catch {
-    return value
-  }
-})
 /**
  * 读取异常事件的服务端分页。
  * Args: target: 要读取的页码。
@@ -159,7 +151,9 @@ async function showEvent(id: number) {
   detailHandlingError.value = ''
   detailHandlingMessage.value = ''
   selected.value = id
-  payloadExpanded.value = false
+
+  // 重新折叠技术详情并清除上一条事件的复制状态。
+  tracebackExpanded.value = false
   copySequence += 1
   copyMessage.value = ''
   copyError.value = ''
@@ -179,6 +173,11 @@ function closeDetail() {
   detailHandlingError.value = ''
   detailHandlingMessage.value = ''
   selected.value = null
+
+  // 清除技术详情展开状态和未完成的复制反馈。
+  tracebackExpanded.value = false
+  copyMessage.value = ''
+  copyError.value = ''
   copySequence += 1
   copyingLabel.value = ''
   detail.cancel()
@@ -631,47 +630,52 @@ watch(
           </p>
         </Transition>
         <p v-if="copyError" class="inline-error" role="alert">{{ copyError }}</p>
-        <button
-          class="button ghost small abnormal-payload-toggle"
-          :aria-expanded="payloadExpanded"
-          aria-controls="abnormal-event-payload"
-          @click="payloadExpanded = !payloadExpanded"
-        >
-          <ChevronRight
-            :size="16"
-            class="abnormal-payload-chevron"
-            :class="{ 'abnormal-payload-expanded': payloadExpanded }"
-          />原始数据 JSON
-        </button>
-        <div
-          :data-state="payloadExpanded ? 'open' : 'closed'"
-          id="abnormal-event-payload"
-          class="abnormal-payload-content"
-          :inert="payloadExpanded ? undefined : true"
-          :aria-hidden="!payloadExpanded"
-        >
-          <div class="abnormal-payload-inner">
-            <pre class="json-view" tabindex="0">{{ raw }}</pre>
-            <div class="abnormal-payload-actions">
-              <button
-                class="button ghost small"
-                :disabled="Boolean(copyingLabel)"
-                :aria-busy="copyingLabel === '原始 JSON'"
-                @click="copyValue(detail.data.value.event.payload_json, '原始 JSON')"
-              >
-                <LoaderCircle
-                  v-if="copyingLabel === '原始 JSON'"
-                  class="spin"
-                  :size="14"
-                  aria-hidden="true"
-                />
-                <Copy v-else :size="14" aria-hidden="true" />{{
-                  copyingLabel === '原始 JSON' ? '正在复制' : '复制原始 JSON'
-                }}
-              </button>
+        <!-- 仅有真实堆栈时显示技术详情入口。 -->
+        <template v-if="detail.data.value.event.traceback_text">
+          <button
+            class="button ghost small abnormal-traceback-toggle"
+            :aria-expanded="tracebackExpanded"
+            aria-controls="abnormal-event-traceback"
+            @click="tracebackExpanded = !tracebackExpanded"
+          >
+            <ChevronRight
+              :size="16"
+              class="abnormal-traceback-chevron"
+              :class="{ 'abnormal-traceback-expanded': tracebackExpanded }"
+            />技术详情
+          </button>
+          <div
+            :data-state="tracebackExpanded ? 'open' : 'closed'"
+            id="abnormal-event-traceback"
+            class="abnormal-traceback-content"
+            :inert="tracebackExpanded ? undefined : true"
+            :aria-hidden="!tracebackExpanded"
+          >
+            <div class="abnormal-traceback-inner">
+              <pre class="abnormal-traceback-text" tabindex="0">{{
+                detail.data.value.event.traceback_text
+              }}</pre>
+              <div class="abnormal-traceback-actions">
+                <button
+                  class="button ghost small"
+                  :disabled="Boolean(copyingLabel)"
+                  :aria-busy="copyingLabel === '技术详情'"
+                  @click="copyValue(detail.data.value.event.traceback_text, '技术详情')"
+                >
+                  <LoaderCircle
+                    v-if="copyingLabel === '技术详情'"
+                    class="spin"
+                    :size="14"
+                    aria-hidden="true"
+                  />
+                  <Copy v-else :size="14" aria-hidden="true" />{{
+                    copyingLabel === '技术详情' ? '正在复制' : '复制技术详情'
+                  }}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
+        </template>
       </template>
       <p v-if="detailHandlingError" class="inline-error abnormal-handling-error" role="alert">
         {{ detailHandlingError }}
@@ -718,14 +722,14 @@ watch(
 <style scoped>
 /* 方向箭头随当前开合状态直接反转，不等待前一段动画。 */
 .abnormal-handling-chevron,
-.abnormal-payload-chevron {
+.abnormal-traceback-chevron {
   transition: transform var(--motion-state) var(--motion-ease);
 }
 .abnormal-handling-trigger[data-state='open'] .abnormal-handling-chevron {
   transform: rotate(180deg);
 }
 /* 同一节点从当前高度反向折叠，隐藏内容立即退出交互。 */
-.abnormal-payload-content {
+.abnormal-traceback-content {
   display: grid;
   grid-template-rows: 0fr;
   opacity: 0;
@@ -733,19 +737,19 @@ watch(
     grid-template-rows var(--motion-exit) var(--motion-ease),
     opacity var(--motion-exit) var(--motion-ease);
 }
-.abnormal-payload-content[data-state='open'] {
+.abnormal-traceback-content[data-state='open'] {
   grid-template-rows: 1fr;
   opacity: 1;
   transition-duration: var(--motion-state);
 }
-.abnormal-payload-inner {
+.abnormal-traceback-inner {
   min-height: 0;
   overflow: hidden;
 }
 @media (prefers-reduced-motion: reduce) {
   .abnormal-handling-chevron,
-  .abnormal-payload-chevron,
-  .abnormal-payload-content {
+  .abnormal-traceback-chevron,
+  .abnormal-traceback-content {
     transition: none;
   }
 }
@@ -878,17 +882,24 @@ watch(
 .abnormal-session-value > button {
   flex: none;
 }
-.abnormal-payload-toggle {
+.abnormal-traceback-toggle {
   margin-bottom: 8px;
 }
-.abnormal-payload-expanded {
+.abnormal-traceback-expanded {
   transform: rotate(90deg);
 }
-.abnormal-payload-content .json-view {
+.abnormal-traceback-text {
   max-height: 240px;
   margin: 0;
+  padding: 12px;
+  overflow: auto;
+  white-space: pre;
+  font-family: monospace;
+  font-size: 12px;
+  background: #f8fafc;
+  border-radius: 8px;
 }
-.abnormal-payload-actions {
+.abnormal-traceback-actions {
   display: flex;
   justify-content: flex-end;
   margin-top: 8px;

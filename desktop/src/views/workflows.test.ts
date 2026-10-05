@@ -1194,13 +1194,14 @@ describe('异常页面工作流', () => {
     })
   })
 
-  it('仅按机器筛选并分页，不发送 Session ID，详情仍可复制原始数据', async () => {
+  it('仅按机器筛选并分页，不发送 Session ID，详情仍可复制技术堆栈', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal('navigator', { clipboard: { writeText } })
     const event: AbnormalEvent = {
       abnormal_event_id: 31,
       created_at: 1791021600,
       handled_at: null,
+      traceback_text: 'Traceback: 完整现场\nValueError: 失败\n',
       machine_id: '1',
       session_id: 'session/with spaces',
       reason: '设备通信超时',
@@ -1243,17 +1244,18 @@ describe('异常页面工作流', () => {
     expect(wrapper.text()).toContain('第 2 / 3 页')
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
     await flushPromises()
-    expect(wrapper.get('pre').text()).toBe(JSON.stringify(JSON.parse(event.payload_json), null, 2))
-    await getButton(wrapper, '复制原始 JSON').trigger('click')
+    expect(wrapper.get('pre').element.textContent).toBe(event.traceback_text)
+    await wrapper.get('.abnormal-traceback-toggle').trigger('click')
+    await getButton(wrapper, '复制技术详情').trigger('click')
     await flushPromises()
-    expect(writeText).toHaveBeenLastCalledWith(event.payload_json)
-    expect(wrapper.text()).toContain('原始 JSON已复制')
+    expect(writeText).toHaveBeenLastCalledWith(event.traceback_text)
+    expect(wrapper.text()).toContain('技术详情已复制')
     await getButton(wrapper, '复制 Session ID').trigger('click')
     await flushPromises()
     expect(writeText).toHaveBeenLastCalledWith(event.session_id)
   })
 
-  it('复制失败显示错误，损坏 JSON 原样展示', async () => {
+  it('复制失败显示错误，技术堆栈原样展示', async () => {
     vi.stubGlobal('navigator', {
       clipboard: { writeText: vi.fn().mockRejectedValue(new Error('剪贴板被拒绝')) },
     })
@@ -1261,6 +1263,7 @@ describe('异常页面工作流', () => {
       abnormal_event_id: 8,
       created_at: 1791021600,
       handled_at: null,
+      traceback_text: 'Traceback: 完整现场\nValueError: 失败\n',
       machine_id: '1',
       session_id: null,
       reason: '无法解析',
@@ -1275,9 +1278,10 @@ describe('异常页面工作流', () => {
     await flushPromises()
     await wrapper.get('[aria-label="查看异常事件 8"]').trigger('click')
     await flushPromises()
-    expect(wrapper.get('pre').text()).toBe(event.payload_json)
+    expect(wrapper.get('pre').element.textContent).toBe(event.traceback_text)
     expect(wrapper.text()).not.toContain('复制 Session ID')
-    await getButton(wrapper, '复制原始 JSON').trigger('click')
+    await wrapper.get('.abnormal-traceback-toggle').trigger('click')
+    await getButton(wrapper, '复制技术详情').trigger('click')
     await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('剪贴板被拒绝')
   })

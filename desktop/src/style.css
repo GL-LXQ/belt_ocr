@@ -1332,19 +1332,6 @@ tbody tr:hover {
   line-height: 1.8;
   color: #657284;
 }
-.json-view {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  max-height: 420px;
-  overflow: auto;
-  padding: 18px;
-  background: #f5f7fa;
-  border: 1px solid #e7ecf2;
-  border-radius: 9px;
-  font-size: 11px;
-  color: #627289;
-  line-height: 1.9;
-}
 .subheading {
   font-size: 12px;
   font-weight: 550;

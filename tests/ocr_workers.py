@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+import traceback
 
 from ocr.worker import wait_for_parent_release
 
@@ -32,7 +33,10 @@ def fake_ocr_worker(connection, config_path):
         connection.recv()
         return
     if mode == "init_error":
-        connection.send(("error", None, "FakeModelError: 模型初始化失败"))
+        try:
+            raise RuntimeError("模型初始化失败")
+        except RuntimeError:
+            connection.send(("error", None, traceback.format_exc()))
         connection.recv()
         return
 
@@ -69,8 +73,12 @@ def fake_ocr_worker(connection, config_path):
                     connection.close()
                     while True:
                         time.sleep(1)
-                if mode == "engine_error":
-                    connection.send(("error", request_id, "UnknownEngineError: 推理失败"))
+                if mode in {"engine_error", "wrong_error_request"}:
+                    returned_request_id = request_id + 1 if mode == "wrong_error_request" else request_id
+                    try:
+                        raise RuntimeError("推理失败")
+                    except RuntimeError:
+                        connection.send(("error", returned_request_id, traceback.format_exc()))
                     connection.recv()
                     return
 
@@ -87,6 +95,15 @@ def fake_ocr_worker(connection, config_path):
                 if mode == "wrong_request":
                     request_id += 1
                 connection.send(("image", request_id, frame_id, result))
+
+            # 在整轮完成响应处返回真实异常堆栈。
+            if mode == "complete_error":
+                try:
+                    raise RuntimeError("推理失败")
+                except RuntimeError:
+                    connection.send(("error", request_id, traceback.format_exc()))
+                connection.recv()
+                return
             if mode == "incomplete":
                 connection.recv()
                 return

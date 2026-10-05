@@ -192,16 +192,17 @@ def test_abnormal_event_log_uses_insert_time_across_midnight(runtime_handler, tm
     following_time = datetime(2026, 10, 6, 0, 0, 0, 2000).timestamp()
     monkeypatch.setattr("database.time.time", lambda: created_at)
 
-    def insert_after_midnight(*arguments):
+    def insert_after_midnight(*arguments, **options):
         """完成插入后将测试时钟推进到第二天。
 
         Args:
             arguments: 原始异常事件插入参数。
+            options: 技术堆栈等关键字参数。
 
         Returns:
             1  # 实际数据库返回的事件主键
         """
-        abnormal_event_id = original_insert(*arguments)
+        abnormal_event_id = original_insert(*arguments, **options)
         monkeypatch.setattr("database.time.time", lambda: following_time)
         logging.getLogger("test.daily").info("第二天普通日志")
         return abnormal_event_id
@@ -209,10 +210,15 @@ def test_abnormal_event_log_uses_insert_time_across_midnight(runtime_handler, tm
     # 在数据库写入完成后跨日输出事件定位日志。
     monkeypatch.setattr(database.abnormal_event_repo, "insert", insert_after_midnight)
     abnormal_event_id = database.save_abnormal_event(
-        "OCR 识别超时", machine_id="1", session_id="session-test", payload={"secret_payload": "大段数据"}
+        "OCR 识别超时",
+        machine_id="1",
+        session_id="session-test",
+        payload={"secret_payload": "大段数据"},
+        traceback_text="Traceback: 仅保存在详情中的技术内容",
     )
     saved_event = database.abnormal_event_repo.get_event(abnormal_event_id)
     assert saved_event["created_at"] == created_at
+    assert saved_event["traceback_text"] == "Traceback: 仅保存在详情中的技术内容"
     assert abnormal_event_id == 1
 
     # 定位信息落在记录日期，完整 payload 只保存在数据库。
@@ -220,6 +226,7 @@ def test_abnormal_event_log_uses_insert_time_across_midnight(runtime_handler, tm
     for field in ["abnormal_event_id=1", "machine_id=1", "session_id=session-test", "原因：OCR 识别超时"]:
         assert field in log_text
     assert "secret_payload" not in log_text
+    assert "仅保存在详情中的技术内容" not in log_text
     assert "abnormal_event_id" not in (tmp_path / "2026-10-06.log").read_text(encoding="utf-8")
     event_record = next(record for record in caplog.records if "abnormal_event_id=" in record.msg)
     assert event_record.created == created_at
@@ -504,3 +511,32 @@ def test_application_creation_error_keeps_traceback_and_closes_listener(tmp_path
     assert "TypeError: 应用创建故障" in log_text
     assert "后端启动失败" not in log_text
     listener.close.assert_called_once_with()
+
+
+def test_format_exception_traceback_preserves_real_chain_only():
+    """仅格式化真实异常堆栈，并保留原始异常链。
+
+    Args:
+        无外部参数。
+
+    Returns:
+        None  # 未抛出的异常为空，真实异常包含现场和首因
+    """
+    from logging_config import format_exception_traceback
+
+    assert format_exception_traceback(ValueError("尚未抛出")) is None
+
+    # 在同一现场创建带首因的真实异常。
+    try:
+        try:
+            raise ValueError("原始故障")
+        except ValueError as error:
+            raise RuntimeError("业务包装") from error
+    except RuntimeError as error:
+        traceback_text = format_exception_traceback(error)
+        assert str(error) == "业务包装"
+
+    # 核对堆栈完整保留两层异常及发生位置。
+    assert "test_format_exception_traceback_preserves_real_chain_only" in traceback_text
+    assert "ValueError: 原始故障" in traceback_text
+    assert "RuntimeError: 业务包装" in traceback_text

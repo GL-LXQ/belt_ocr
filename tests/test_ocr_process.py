@@ -127,6 +127,7 @@ async def test_initialization_timeout_finishes_without_waiting_for_pipe_eof(tmp_
         with pytest.raises(OcrProcessError) as caught:
             await manager.run_operation(manager.initialize)
         assert caught.value.timed_out
+        assert caught.value.traceback_text is None
         assert caught.value.phase == "initialization"
         assert retained_connections
         await manager.close_async()
@@ -273,7 +274,10 @@ def test_initialize_once_reuse_and_frame_order(tmp_path):
         assert_closed(manager)
 
 
-@pytest.mark.parametrize("mode", ["crash", "disconnect", "engine_error", "wrong_request"])
+@pytest.mark.parametrize(
+    "mode",
+    ["crash", "disconnect", "engine_error", "wrong_request", "wrong_error_request", "complete_error"],
+)
 def test_process_fault_is_sticky_and_has_request_identity(tmp_path, mode):
     """进程和通信异常只通知一次并固定请求身份。
 
@@ -294,6 +298,13 @@ def test_process_fault_is_sticky_and_has_request_identity(tmp_path, mode):
         assert caught.value.session_id == "session-1"
         assert caught.value.machine_id == "machine-1"
         assert caught.value.phase == "execution"
+        assert "Traceback" not in str(caught.value)
+        if mode in {"engine_error", "complete_error"}:
+            assert str(caught.value) == "OCR execution 故障：RuntimeError: 推理失败"
+            assert "fake_ocr_worker" in caught.value.traceback_text
+            assert "RuntimeError: 推理失败" in caught.value.traceback_text
+        else:
+            assert caught.value.traceback_text is None
         with pytest.raises(OcrProcessError) as repeated:
             recognize(manager)
         assert repeated.value is caught.value
@@ -320,6 +331,7 @@ def test_hard_deadline_covers_inference_and_blocked_large_send(tmp_path, mode):
         with pytest.raises(OcrProcessError) as caught:
             recognize(manager, timeout=0.2, size=40 * 1024 * 1024 if mode == "no_read" else 4)
         assert caught.value.timed_out
+        assert caught.value.traceback_text is None
         assert caught.value.session_id == "session-1"
         assert time.monotonic() - started < 3
     finally:
@@ -362,6 +374,12 @@ def test_initialization_failure_has_finite_wait(tmp_path, monkeypatch, mode):
             manager.initialize()
         assert caught.value.phase == "initialization"
         assert caught.value.timed_out == (mode == "init_hang")
+        assert "Traceback" not in str(caught.value)
+        if mode == "init_error":
+            assert str(caught.value) == "OCR initialization 故障：RuntimeError: 模型初始化失败"
+            assert "fake_ocr_worker" in caught.value.traceback_text
+        else:
+            assert caught.value.traceback_text is None
     finally:
         assert_closed(manager)
 
@@ -526,6 +544,7 @@ def test_multiple_images_share_one_deadline(tmp_path):
             with manager.request("1", "whole-round", 0.25):
                 manager.recognize_images([("first", 1, 1, b"a"), ("second", 1, 1, b"b")])
         assert caught.value.timed_out
+        assert caught.value.traceback_text is None
         assert caught.value.session_id == "whole-round"
     finally:
         assert_closed(manager)
@@ -714,3 +733,32 @@ def test_parent_crash_leaves_no_windows_ocr_orphan(tmp_path, mode):
         parent.close()
         if handle:
             kernel.CloseHandle(handle)
+
+
+def test_production_worker_initialization_reports_real_traceback(tmp_path, monkeypatch):
+    """生产 worker 初始化失败时返回空请求编号和真实异常堆栈。
+
+    Args:
+        tmp_path: 不存在配置文件所在的临时目录。
+        monkeypatch: 放行 worker 并恢复其标准输出设置。
+
+    Returns:
+        None  # 初始化错误保留原始现场，通信端点已关闭
+    """
+    from ocr import worker
+
+    # 放行真实初始化流程并使用不存在的配置触发读取异常。
+    connection = Mock()
+    with monkeypatch.context() as context:
+        context.setattr(worker, "wait_for_parent_release", lambda connection: True)
+        context.setattr(worker.sys, "stdout", worker.sys.stdout)
+        worker.run_ocr_worker(connection, tmp_path / "missing-config.yaml")
+
+    # 初始化错误使用空请求编号，堆栈包含原始文件读取异常。
+    message = connection.send.call_args.args[0]
+    assert message[:2] == ("error", None)
+    assert "Traceback (most recent call last):" in message[2]
+    assert "FileNotFoundError" in message[2]
+    assert "run_ocr_worker" in message[2]
+    assert "UnboundLocalError" not in message[2]
+    connection.close.assert_called_once()

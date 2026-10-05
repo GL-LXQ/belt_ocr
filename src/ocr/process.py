@@ -22,7 +22,16 @@ CLEANUP_TIMEOUT_SECONDS = 5.0
 class OcrProcessError(RuntimeError):
     """携带共享 OCR 故障及所属请求。"""
 
-    def __init__(self, message, *, phase=None, machine_id=None, session_id=None, timed_out=False):
+    def __init__(
+        self,
+        message,
+        *,
+        phase=None,
+        machine_id=None,
+        session_id=None,
+        timed_out=False,
+        traceback_text: str | None = None,
+    ):
         """保存故障身份。
 
         Args:
@@ -31,6 +40,7 @@ class OcrProcessError(RuntimeError):
             machine_id: 源机器编号。
             session_id: 源周期编号。
             timed_out: 是否超过硬期限。
+            traceback_text: worker 返回的真实 Python 堆栈，没有时为空。
 
         Returns:
             None  # 故障信息已保存
@@ -40,6 +50,7 @@ class OcrProcessError(RuntimeError):
         self.machine_id = machine_id
         self.session_id = session_id
         self.timed_out = timed_out
+        self.traceback_text = traceback_text
 
 
 class OcrAbortedError(RuntimeError):
@@ -313,6 +324,7 @@ class OcrProcess:
                 break
 
             # 完整收到就绪消息后确认初始化仍在原期限内。
+            self._raise_worker_failure(message, request_id=None, phase="initialization")
             if message != ("ready",):
                 raise OcrProcessError(f"OCR 初始化失败：{message}", phase="initialization")
             with self._lock:
@@ -387,6 +399,7 @@ class OcrProcess:
                 self._connection.send((frame_id, width, height))
                 self._connection.send_bytes(pixels)
                 message = self._connection.recv()
+                self._raise_worker_failure(message, request_id=request_id, phase="execution")
                 if not isinstance(message, tuple) or len(message) != 4:
                     raise OcrProcessError(f"OCR 子进程返回失败：{message}")
                 kind, returned_id, returned_frame_id, result = message
@@ -396,6 +409,7 @@ class OcrProcess:
 
             # 整轮结束标记完整返回后检查同一个绝对期限。
             message = self._connection.recv()
+            self._raise_worker_failure(message, request_id=request_id, phase="execution")
             with self._lock:
                 self._check_deadline()
                 self._raise_if_unavailable()
@@ -414,6 +428,35 @@ class OcrProcess:
         finally:
             self._communication_finished.set()
             self._wake.set()
+
+    def _raise_worker_failure(self, message, *, request_id, phase):
+        """校验 worker 错误响应并分离简短异常说明和完整堆栈。
+
+        Args:
+            message: worker 返回的协议消息。
+            request_id: 当前等待的请求编号，初始化时为空。
+            phase: 当前接收消息的初始化或执行阶段。
+
+        Returns:
+            None  # 不是错误响应；错误响应会抛出 OcrProcessError
+        """
+        if not isinstance(message, tuple) or len(message) != 3 or message[0] != "error":
+            return
+
+        # 拒绝不属于当前请求的错误响应。
+        if message[1] != request_id:
+            raise OcrProcessError("OCR 返回请求身份不匹配", phase=phase)
+
+        # 将远端堆栈与最后一条异常说明分别保存。
+        traceback_text = message[2]
+        exception_message = traceback_text.rstrip().splitlines()[-1].strip()
+        raise OcrProcessError(
+            exception_message,
+            phase=phase,
+            machine_id=self._machine_id,
+            session_id=self._session_id,
+            traceback_text=traceback_text,
+        )
 
     def request_abort(self):
         """线程安全地登记主动中止，不等待识别或通信锁。
@@ -544,6 +587,7 @@ class OcrProcess:
                 machine_id=self._machine_id,
                 session_id=self._session_id,
                 timed_out=isinstance(error, OcrProcessError) and error.timed_out,
+                traceback_text=error.traceback_text if isinstance(error, OcrProcessError) else None,
             )
             failure = self.failure
             callback = self.on_failure

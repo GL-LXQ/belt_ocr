@@ -167,6 +167,7 @@ class SystemRuntime:
             machine_id=error.machine_id or "",
             session_id=error.session_id,
             payload={"phase": error.phase},
+            traceback_text=error.traceback_text,
         )
 
     def initialize_machines(

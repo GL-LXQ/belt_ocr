@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from logging_config import summarize_log_reason
+from logging_config import format_exception_traceback, summarize_log_reason
 from camera.camera import Camera, CaptureTask
 from config_util import MachineConfig, AppConfig
 from frequency_adapter import FrequencyAdapter
@@ -66,6 +66,7 @@ class CycleContext:
     capture_result_pending: bool = False  # 相机帧结果尚未消费或丢弃
     ocr_result_pending: bool = False  # 识别结果中的帧尚未消费或丢弃
     ocr_failure: OcrProcessError | None = None  # 已接收的源周期 OCR 故障
+    failure_traceback_text: str | None = None  # 本轮尚未结算的真实异常堆栈
 
 
 class MachineRuntime:
@@ -683,7 +684,7 @@ class MachineRuntime:
                 session.errors.append(event.payload)
 
             # 标记机器故障，并结束仍在运行的当前测量。
-            await self.handle_machine_failure(session, "相机采集失败")
+            await self.handle_machine_failure(session, "相机采集失败", traceback_text=event.traceback_text)
             return
 
         # 收到测量超时时，只处理尚未关闭的当前测量。
@@ -837,6 +838,7 @@ class MachineRuntime:
                 session.ocr_state = OCRState.TIMED_OUT if event.event_type == EventType.OCR_TIMEOUT else OCRState.FAILED
                 if event.event_type == EventType.OCR_FAILED:
                     session.errors.append(event.payload)
+                    cycle.failure_traceback_text = event.traceback_text
 
                 # 通知界面 OCR 失败。
                 if self.notify_measurement_progress is not None:
@@ -863,13 +865,18 @@ class MachineRuntime:
         await self.try_finalize(session)
 
     async def handle_machine_failure(
-        self, session: MeasurementSession, failure_reason: str
+        self,
+        session: MeasurementSession,
+        failure_reason: str,
+        *,
+        traceback_text: str | None = None,
     ) -> None:
         """记录机器故障，并结束仍在运行的当前测量。
 
         Args:
             session: 发生设备故障的当前测量。
             failure_reason: 本机设备故障原因。
+            traceback_text: 本机故障现场的真实异常堆栈。
 
         Returns:
             返回示例：
@@ -894,7 +901,7 @@ class MachineRuntime:
             return
 
         # 当前测量仍在运行时，按测量失败流程清理。
-        await self.handle_session_failure(session, failure_reason)
+        await self.handle_session_failure(session, failure_reason, traceback_text=traceback_text)
 
     async def handle_session_failure(
         self,
@@ -902,6 +909,7 @@ class MachineRuntime:
         failure_reason: str,
         *,
         system_error: Exception | None = None,
+        traceback_text: str | None = None,
     ) -> None:
         """清理失败测量并启动失败记录保存，现场关闭且保存结束后释放当前 Session。
 
@@ -909,6 +917,7 @@ class MachineRuntime:
             session: 处理失败、中断或保存失败的当前测量。
             failure_reason: 本轮失败的原因描述。
             system_error: 已发生的系统级异常，失败记录保存结束后优先上报。
+            traceback_text: 本轮失败现场的真实异常堆栈，不参与故障升级。
 
         Returns:
             返回示例：
@@ -922,9 +931,10 @@ class MachineRuntime:
                 self.on_system_failure(system_error)
             return
 
-        # 保存本轮失败原因。
+        # 从 OCR 首因读取失败原因和技术堆栈。
         if cycle.ocr_failure is not None:
             failure_reason = str(cycle.ocr_failure)
+            traceback_text = cycle.ocr_failure.traceback_text
         session.errors.append(failure_reason)
 
         # 将当前测量标记为失败，并记录结束时间。
@@ -967,6 +977,7 @@ class MachineRuntime:
             machine_id=session.machine_id,
             session_id=session.session_id,
             payload={"session_errors": list(session.errors)},
+            traceback_text=traceback_text,
         ))
 
         # 停止本轮相机采集；停止异常或取消时仍回收失败记录任务。
@@ -1267,6 +1278,7 @@ class MachineRuntime:
             返回示例：
                 None  # 最终结果或失败原因通过事件发送
         """
+        traceback_text = None
         try:
             # 在线程中准备本轮图片，并筛选需要进入 OCR 的帧。
             measurement_frames, qualified_frames = await run_blocking_operation(
@@ -1380,6 +1392,7 @@ class MachineRuntime:
             )
             await asyncio.sleep(0)
             event_type, payload = EventType.OCR_FAILED, str(error)
+            traceback_text = format_exception_traceback(error)
 
         # 清空原始 frames 引用。
         frames = ()
@@ -1390,7 +1403,13 @@ class MachineRuntime:
             cycle = self.cycles[session.session_id]
             cycle.ocr_result_pending = event_type == EventType.OCR_COMPLETED
             try:
-                await self.publish_event(RuntimeEvent(event_type, session.machine_id, session.session_id, payload))
+                await self.publish_event(RuntimeEvent(
+                    event_type,
+                    session.machine_id,
+                    session.session_id,
+                    payload,
+                    traceback_text=traceback_text,
+                ))
             except asyncio.CancelledError:
                 # 入队等待取消时丢弃本轮未交付的识别帧。
                 cycle.ocr_result_pending = False
@@ -1447,7 +1466,7 @@ class MachineRuntime:
                 "OCR 识别超时" if session.ocr_state == OCRState.TIMED_OUT
                 else "OCR 识别执行失败"
             )
-            await self.handle_session_failure(session, failure_reason)
+            await self.handle_session_failure(session, failure_reason, traceback_text=cycle.failure_traceback_text)
             return
 
         # 关闭信号和 OCR 结果没有同时到齐时，继续等待。
@@ -1605,7 +1624,7 @@ class MachineRuntime:
                 )
 
             # 证据图片编码失败时，本轮测量按失败处理。
-            await self.handle_session_failure(session, "证据图片编码失败")
+            await self.handle_session_failure(session, "证据图片编码失败", traceback_text=format_exception_traceback(error))
             return
         except EvidenceWriteError as error:
             # 记录证据图片保存失败。
@@ -1626,7 +1645,12 @@ class MachineRuntime:
                 )
 
             # 证据图片写入失败时，先结束本轮测量，再按系统故障处理。
-            await self.handle_session_failure(session, "证据图片保存失败", system_error=error)
+            await self.handle_session_failure(
+                session,
+                "证据图片保存失败",
+                system_error=error,
+                traceback_text=format_exception_traceback(error),
+            )
             return
         except (CommitIntegrityConflictError, sqlite3.Error) as error:
             # 确定数据库保存失败的具体原因。
@@ -1652,7 +1676,12 @@ class MachineRuntime:
                 )
 
             # 数据库保存失败时，先结束本轮测量，再按系统故障处理。
-            await self.handle_session_failure(session, failure_reason, system_error=error)
+            await self.handle_session_failure(
+                session,
+                failure_reason,
+                system_error=error,
+                traceback_text=format_exception_traceback(error),
+            )
             return
 
         # 将当前测量状态改为已保存。

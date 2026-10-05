@@ -365,6 +365,7 @@ class Database:
         machine_id: str = "",
         session_id: str | None = None,
         payload: dict | None = None,
+        traceback_text: str | None = None,
     ) -> int:
         """保存业务事件或 Session 失败的异常记录。
 
@@ -374,6 +375,7 @@ class Database:
             machine_id: 未提供业务事件时使用的机器编号。
             session_id: 未提供业务事件时使用的周期编号。
             payload: 未提供业务事件时保存的附加内容。
+            traceback_text: 调用方提供的真实异常堆栈，没有时为空。
 
         Returns:
             返回示例：
@@ -392,6 +394,7 @@ class Database:
             event_session_id,
             reason,
             json.dumps(event_payload, ensure_ascii=False),
+            traceback_text=traceback_text,
         )
 
         # 使用入库时间生成可搜索的异常定位日志。

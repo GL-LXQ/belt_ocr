@@ -51,13 +51,13 @@ def format_event_summary(payload_json: str) -> str:
         返回示例：
             "OCR 识别超时"  # 已知历史错误码转换为中文
             "事件：收到频率读数；频率：50.0 Hz；频率仪：FM01"  # 已保存的事件和读数
-            "其他事件内容，请查看原始数据"  # 未识别的内容保留在详情中
+            "其他事件内容"  # 未识别的附加内容
     """
-    # 解析已保存的 JSON，格式异常时保留原始内容供详情查看。
+    # 解析已保存的 JSON，格式异常时返回简短提示。
     try:
         payload = json.loads(payload_json)
     except json.JSONDecodeError:
-        return "原始内容格式异常，请查看原始数据"
+        return "附加信息格式异常"
 
     # 读取周期错误和独立消息，只使用已保存的文字。
     parts = []
@@ -95,7 +95,7 @@ def format_event_summary(payload_json: str) -> str:
     # 将摘要压缩为单行，空内容和未知结构使用可读提示。
     summary = " ".join("；".join(parts).split())
     if not summary:
-        summary = "无附加信息" if payload == {} else "其他事件内容，请查看原始数据"
+        summary = "无附加信息" if payload == {} else "其他事件内容"
     return summary[:79] + "…" if len(summary) > 80 else summary
 
 
@@ -251,6 +251,7 @@ class AbnormalEventService:
                         "session_id": "session-1",  # 周期编号
                         "reason": "OCR 识别超时",  # 异常原因描述
                         "payload_json": "{}",  # 完整原始内容
+                        "traceback_text": None,  # 真实异常堆栈，没有时为空
                         "handled_at": None,  # 人工处理时间，待处理时为空
                     },
                 }
@@ -290,6 +291,7 @@ class AbnormalEventService:
                     "session_id": "session-1",  # 周期编号
                     "reason": "OCR 识别超时",  # 原始异常原因
                     "payload_json": "{}",  # 原始事件内容
+                    "traceback_text": None,  # 真实异常堆栈，没有时为空
                     "handled_at": 1790496670.9,  # 处理时间，取消标记后为空
                 },
             }

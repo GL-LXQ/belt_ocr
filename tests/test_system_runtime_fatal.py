@@ -224,7 +224,13 @@ async def test_ocr_root_survives_audit_and_cleanup_errors(tmp_path):
     from test_machine_direct_storage import create_storage_runtime
 
     runtime, machine, session = create_storage_runtime(tmp_path)
-    root = OcrProcessError("整轮硬超时", phase="execution", machine_id="1", session_id=session.session_id, timed_out=True)
+    root = OcrProcessError(
+        "模型执行失败",
+        phase="execution",
+        machine_id="1",
+        session_id=session.session_id,
+        traceback_text="Traceback: OCR 原始故障\nRuntimeError: 模型执行失败\n",
+    )
     runtime.database.save_abnormal_event = Mock(side_effect=OSError("审计写入失败"))
     runtime.text_recognizer.close_async = AsyncMock(side_effect=RuntimeError("子进程回收失败"))
     runtime.handle_system_failure(root)
@@ -237,6 +243,10 @@ async def test_ocr_root_survives_audit_and_cleanup_errors(tmp_path):
     assert runtime.cleanup_failed
     assert any("子进程回收失败" in item for item in runtime.cleanup_diagnostics)
     runtime.database.save_abnormal_event.assert_called_once()
+    audit_call = runtime.database.save_abnormal_event.call_args
+    assert audit_call.args[0] == str(root)
+    assert audit_call.kwargs["traceback_text"] == root.traceback_text
+    assert runtime.ocr_failure.traceback_text == root.traceback_text
     runtime.text_recognizer.close_async.assert_awaited_once()
 
 
@@ -418,4 +428,88 @@ async def test_blocked_late_frequency_audit_does_not_delay_device_stop(tmp_path)
         assert reasons.count("OCR 硬超时") == 1
     finally:
         audit_release.set()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["initialization", "execution", "detached"])
+async def test_worker_traceback_reaches_original_abnormal_event(tmp_path, phase):
+    """将真实子进程异常的简短原因和完整堆栈保存到异常详情。
+
+    Args:
+        tmp_path: 临时运行库和 worker 配置目录。
+        phase: 初始化、有源周期执行或源周期已失效的故障路径。
+
+    Returns:
+        None  # 数据库保留 worker 首因，列表不返回堆栈
+    """
+    from async_utils import run_blocking_operation
+    from test_machine_direct_storage import create_storage_runtime
+    from test_ocr_process import create_manager
+
+    # 使用真实 spawn worker 产生初始化或推理异常。
+    runtime, machine, session = create_storage_runtime(tmp_path)
+    manager = create_manager(tmp_path, "init_error" if phase == "initialization" else "engine_error")
+    try:
+        with pytest.raises(OcrProcessError) as caught:
+            await run_blocking_operation(manager.initialize)
+            with manager.request("1", session.session_id, 2):
+                await run_blocking_operation(manager.recognize_images, [("frame", 1, 1, b"a")])
+        original_error = caught.value
+        assert "Traceback (most recent call last):" in original_error.traceback_text
+        assert "fake_ocr_worker" in original_error.traceback_text
+        assert "Traceback" not in str(original_error)
+
+        # 将同一首因交给系统现有结算流程。
+        if phase != "execution":
+            machine.cycles.clear()
+            machine.active_session_id = None
+        runtime.handle_system_failure(original_error)
+        await runtime.stop()
+
+        # 从详情读取原始堆栈并核对列表接口的字段边界。
+        events = runtime.database.abnormal_event_repo.list_events()
+        assert len(events) == 1
+        assert "traceback_text" not in events[0]
+        event = runtime.database.abnormal_event_repo.get_event(events[0]["abnormal_event_id"])
+        assert event["reason"] == str(original_error)
+        assert event["traceback_text"] == original_error.traceback_text
+        assert "Traceback" not in event["reason"]
+        assert runtime.ocr_failure is original_error
+    finally:
+        manager.close()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("traceback_text", [None, "Traceback: OCR 原始堆栈"])
+async def test_ocr_root_reason_and_traceback_override_later_failure(tmp_path, traceback_text):
+    """结算时始终从同一个 OCR 首因读取原因和堆栈。
+
+    Args:
+        tmp_path: 临时数据库目录。
+        traceback_text: 首因提供的堆栈，硬超时等主动故障为空。
+
+    Returns:
+        None  # 后续错误的原因和堆栈都没有写入首因事件
+    """
+    from test_machine_direct_storage import create_storage_runtime, wait_for_failure_audit
+
+    # 为当前周期绑定原始 OCR 故障。
+    runtime, machine, session = create_storage_runtime(tmp_path)
+    original_error = OcrProcessError("OCR 首因", traceback_text=traceback_text)
+    machine.cycles[session.session_id].ocr_failure = original_error
+    try:
+        await machine.handle_session_failure(
+            session,
+            "后续清理失败",
+            traceback_text="Traceback: 后续清理堆栈",
+        )
+        await wait_for_failure_audit(machine)
+
+        # 后续失败传入的堆栈不能替换首因的堆栈或空值。
+        event = runtime.database.abnormal_event_repo.get_event(1)
+        assert event["reason"] == str(original_error)
+        assert event["traceback_text"] == traceback_text
+    finally:
         await runtime.stop()

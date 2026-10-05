@@ -7,7 +7,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from logging_config import summarize_log_reason
+from logging_config import format_exception_traceback, summarize_log_reason
 from async_utils import run_blocking_operation
 from enums import EventType
 from models import CaptureResult, RuntimeEvent, PublishEvent
@@ -345,6 +345,7 @@ class Camera:
                 self.machine_id,
                 session_id,
                 str(capture_error),
+                traceback_text=format_exception_traceback(capture_error),
             ))
             return
 

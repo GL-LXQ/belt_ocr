@@ -805,6 +805,11 @@ async def test_mvs_encoding_failure_only_fails_current_session(tmp_path: Path) -
     await machine.try_finalize(session)
     await cycle.result_storage_task
     await wait_for_failure_audit(machine)
+
+    # 核对异常详情保存的现场堆栈。
+    saved_event = database.abnormal_event_repo.get_event(1)
+    assert "MvsError" in saved_event["traceback_text"]
+    assert "save_evidence_images_and_measurement_record" in saved_event["traceback_text"]
     assert session.state == SessionState.FAILED
     assert session.errors == ["SaveImageEx3 编码失败", "证据图片编码失败"]
     assert machine.active_session is None
@@ -905,6 +910,11 @@ async def test_image_write_failure_skips_database(
     await cycle.result_storage_task
     await wait_for_failure_audit(machine)
 
+    # 核对异常详情保存的现场堆栈。
+    saved_event = database.abnormal_event_repo.get_event(1)
+    assert "EvidenceWriteError" in saved_event["traceback_text"]
+    assert "save_evidence_images_and_measurement_record" in saved_event["traceback_text"]
+
     # 核对失败状态和数据库内容。
     assert session.state == SessionState.FAILED
     assert "证据图片保存失败" in session.errors
@@ -981,6 +991,11 @@ async def test_database_failure_keeps_saved_images(tmp_path: Path) -> None:
     await cycle.result_storage_task
     await wait_for_failure_audit(machine)
 
+    # 核对异常详情保存的现场堆栈。
+    saved_event = database.abnormal_event_repo.get_event(1)
+    assert "OperationalError" in saved_event["traceback_text"]
+    assert "save_evidence_images_and_measurement_record" in saved_event["traceback_text"]
+
     # 核对本轮失败状态与已保存的图片。
     assert session.state == SessionState.FAILED
     assert "测量结果入库失败" in session.errors
@@ -1028,6 +1043,11 @@ async def test_database_conflict_keeps_conflict_reason(tmp_path: Path) -> None:
     await machine.try_finalize(session)
     await cycle.result_storage_task
     await wait_for_failure_audit(machine)
+
+    # 核对异常详情保存的现场堆栈。
+    saved_event = database.abnormal_event_repo.get_event(1)
+    assert "CommitIntegrityConflictError" in saved_event["traceback_text"]
+    assert "save_evidence_images_and_measurement_record" in saved_event["traceback_text"]
     assert session.state == SessionState.FAILED
     assert "测量记录提交冲突" in session.errors
     assert "测量结果入库失败" not in session.errors
@@ -1194,6 +1214,10 @@ async def test_empty_capture_fails_and_waits_for_close(tmp_path: Path) -> None:
         EventType.CAPTURE_COMPLETED, "1", session.session_id, capture_result
     ))
     await wait_for_failure_audit(machine)
+
+    # 核对异常详情保存的现场堆栈。
+    saved_event = database.abnormal_event_repo.get_event(1)
+    assert saved_event["traceback_text"] is None
     await machine.handle_machine_start()
 
     # 核对失败状态、异常记录和当前周期身份。
@@ -1366,6 +1390,11 @@ async def test_capture_failure_is_audited_and_blocks_new_session(tmp_path: Path)
     capture_event = await machine.queue.get()
     await machine.handle_event(capture_event)
     await wait_for_failure_audit(machine)
+
+    # 核对异常详情保存的现场堆栈。
+    saved_event = database.abnormal_event_repo.get_event(1)
+    assert "GetImageBuffer 失败" in saved_event["traceback_text"]
+    assert "run_capture" in saved_event["traceback_text"]
     machine.queue.task_done()
 
     # 核对本轮失败记录及相机可用状态。
@@ -1591,6 +1620,11 @@ async def test_ocr_execution_error_fails_and_is_audited(tmp_path: Path, caplog: 
     await machine.run_ocr_pipeline(session, (evidence_frame.camera_frame,))
     await wait_for_failure_audit(machine)
 
+    # 核对异常详情保存的现场堆栈。
+    saved_event = database.abnormal_event_repo.get_event(1)
+    assert "模型执行失败" in saved_event["traceback_text"]
+    assert "run_ocr_pipeline" in saved_event["traceback_text"]
+
     # 核对执行异常、失败状态和异常事件。
     assert session.state == SessionState.FAILED
     assert machine.active_session is session
@@ -1638,6 +1672,11 @@ async def test_preparation_error_fails_only_current_session(tmp_path: Path) -> N
     # 执行预处理并核对失败事件和共享资源调用。
     await machine.run_ocr_pipeline(session, (evidence_frame.camera_frame,))
     await wait_for_failure_audit(machine)
+
+    # 核对异常详情保存的现场堆栈。
+    saved_event = database.abnormal_event_repo.get_event(1)
+    assert "图片初筛失败" in saved_event["traceback_text"]
+    assert "run_ocr_pipeline" in saved_event["traceback_text"]
     published_event = machine.publish_event.await_args.args[0]
     assert published_event.event_type == EventType.OCR_FAILED
     assert published_event.payload == "图片初筛失败"
@@ -1966,6 +2005,7 @@ async def test_ocr_processing_timeout_stops_system_and_audits_source(
         await asyncio.wait_for(runtime.stop(), 5)
         assert isinstance(runtime.failure, OcrProcessError)
         assert runtime.failure.timed_out
+        assert runtime.failure.traceback_text is None
         assert runtime.failure.session_id == session.session_id
         assert session.state == SessionState.FAILED
         if not cancel_source:
@@ -1976,6 +2016,10 @@ async def test_ocr_processing_timeout_stops_system_and_audits_source(
         assert not manager._supervisor.is_alive()
         events = read_abnormal_events(runtime.database)
         assert len(events) == 2
+        assert all(
+            runtime.database.abnormal_event_repo.get_event(event["abnormal_event_id"])["traceback_text"] is None
+            for event in runtime.database.abnormal_event_repo.list_events()
+        )
         source_events = [event for event in events if event[1] == session.session_id]
         assert sum(event[2] == str(runtime.failure) for event in source_events) == 1
         assert "程序运行失败" not in session.errors
@@ -2140,6 +2184,7 @@ async def test_consecutive_ocr_lock_wait_timeouts_are_recorded_per_session(
             assert session.ocr_state == OCRState.FAILED
             assert session.state == SessionState.FAILED
             assert session.errors == ["OCR 识别资源等待超时"]
+            assert database.abnormal_event_repo.get_event(cycle_number)["traceback_text"] is None
             assert machine.active_session is session
             assert machine.machine_failure_reason is None
             assert (
@@ -2631,6 +2676,10 @@ async def test_cycle_timeout_fails_and_is_audited(tmp_path: Path) -> None:
         EventType.CYCLE_TIMEOUT, "1", session.session_id
     ))
     await wait_for_failure_audit(machine)
+
+    # 核对异常详情保存的现场堆栈。
+    saved_event = database.abnormal_event_repo.get_event(1)
+    assert saved_event["traceback_text"] is None
 
     # 核对周期失败、等待现场复位和超时审计。
     assert session.state == SessionState.FAILED

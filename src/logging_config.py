@@ -4,6 +4,22 @@ from datetime import datetime
 import logging
 from pathlib import Path
 import sys
+import traceback
+
+
+def format_exception_traceback(error: Exception) -> str | None:
+    """格式化异常现场已有的完整 Python 堆栈。
+
+    Args:
+        error: 原始异常对象。
+
+    Returns:
+        "Traceback (most recent call last):\n...\nValueError: 失败\n"  # 完整堆栈
+        None  # 异常没有现场堆栈
+    """
+    if error.__traceback__ is None:
+        return None
+    return "".join(traceback.format_exception(error))
 
 
 class DailyLogHandler(logging.Handler):

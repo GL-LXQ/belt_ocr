@@ -44,6 +44,7 @@ const pendingEvent: AbnormalEvent = {
   reason: '设备通信超时',
   payload_json: '{"timeout":true}',
   payload_summary: '串口超时',
+  traceback_text: 'Traceback: 技术详情\nRuntimeError: 设备通信超时\n',
   handled_at: null,
 }
 const handledEvent: AbnormalEvent = { ...pendingEvent, handled_at: 1791021900 }
@@ -458,6 +459,9 @@ describe('异常事件人工处理', () => {
     await flushPromises()
     expect(wrapper.get('tbody .abnormal-handling-status').text()).toBe('已处理')
     const dialog = wrapper.get('[role="dialog"]')
+    expect(dialog.get('.abnormal-traceback-toggle').text()).toBe('技术详情')
+    await dialog.get('.abnormal-traceback-toggle').trigger('click')
+    expect(dialog.get('pre').element.textContent).toBe(pendingEvent.traceback_text)
     expect(
       dialog.get('[aria-label="将异常事件 31 设为待处理"]').attributes('disabled'),
     ).toBeUndefined()
@@ -518,6 +522,9 @@ describe('异常事件人工处理', () => {
     })
     expect(wrapper.get('tbody .abnormal-handling-status').text()).toBe('待处理')
     const dialog = wrapper.get('[role="dialog"]')
+    expect(dialog.get('.abnormal-traceback-toggle').text()).toBe('技术详情')
+    await dialog.get('.abnormal-traceback-toggle').trigger('click')
+    expect(dialog.get('pre').element.textContent).toBe(pendingEvent.traceback_text)
     expect(dialog.find('[aria-label="标记异常事件 31 为已处理"]').exists()).toBe(true)
     const timeLabel = dialog.findAll('dt').find((label) => label.text() === '处理时间')!
     expect(timeLabel.element.nextElementSibling?.textContent?.trim()).toBe('—')

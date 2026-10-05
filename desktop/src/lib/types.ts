@@ -93,6 +93,7 @@ export interface AbnormalEvent {
   machine_id: string
   session_id: string | null
   reason: string
+  traceback_text?: string | null
   payload_json: string
   payload_summary?: string
 }

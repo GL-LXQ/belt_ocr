@@ -29,7 +29,8 @@ class AbnormalEventRepo:
                 session_id TEXT,
                 reason TEXT NOT NULL,
                 payload_json TEXT NOT NULL,
-                handled_at REAL
+                handled_at REAL,
+                traceback_text TEXT
             );
         """)
 
@@ -38,6 +39,10 @@ class AbnormalEventRepo:
         existing_columns = {column[1] for column in columns}
         if "handled_at" not in existing_columns:
             connection.execute("ALTER TABLE abnormal_events ADD COLUMN handled_at REAL")
+
+        # 为已有运行库补齐技术堆栈，历史记录保持为空。
+        if "traceback_text" not in existing_columns:
+            connection.execute("ALTER TABLE abnormal_events ADD COLUMN traceback_text TEXT")
 
     def __init__(self, database_path: Path):
         """保存运行数据库路径。
@@ -59,6 +64,7 @@ class AbnormalEventRepo:
         session_id: str | None,
         reason: str,
         payload_json: str,
+        traceback_text: str | None = None,
     ) -> int:
         """插入一条异常事件记录。
 
@@ -68,6 +74,7 @@ class AbnormalEventRepo:
             session_id: 所属周期编号，无周期时为空。
             reason: 异常原因描述。
             payload_json: 已序列化的事件内容。
+            traceback_text: 调用方提供的真实异常堆栈，没有时为空。
 
         Returns:
             返回示例：
@@ -78,9 +85,9 @@ class AbnormalEventRepo:
             with connection:
                 cursor = connection.execute(
                     "INSERT INTO abnormal_events "
-                    "(created_at, machine_id, session_id, reason, payload_json) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (created_at, machine_id, session_id, reason, payload_json),
+                    "(created_at, machine_id, session_id, reason, payload_json, traceback_text) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (created_at, machine_id, session_id, reason, payload_json, traceback_text),
                 )
                 return cursor.lastrowid
 
@@ -214,6 +221,7 @@ class AbnormalEventRepo:
                     "session_id": "session-1",  # 周期编号
                     "reason": "OCR 识别超时",  # 异常原因描述
                     "payload_json": "{}",  # 原始事件内容
+                    "traceback_text": None,  # 真实异常堆栈，没有时为空
                     "handled_at": None,  # 人工处理时间，待处理时为空
                 }
                 None  # 记录不存在
@@ -223,7 +231,8 @@ class AbnormalEventRepo:
             connection.row_factory = sqlite3.Row
             row = connection.execute(
                 "SELECT abnormal_event_id, created_at, machine_id, session_id, "
-                "reason, payload_json, handled_at FROM abnormal_events WHERE abnormal_event_id = ?",
+                "reason, payload_json, handled_at, traceback_text "
+                "FROM abnormal_events WHERE abnormal_event_id = ?",
                 (abnormal_event_id,),
             ).fetchone()
             return dict(row) if row is not None else None
@@ -249,6 +258,7 @@ class AbnormalEventRepo:
                 "session_id": "session-1",  # 周期编号
                 "reason": "OCR 识别超时",  # 原始异常原因
                 "payload_json": "{}",  # 原始事件内容
+                "traceback_text": None,  # 真实异常堆栈，没有时为空
                 "handled_at": 1790496670.9,  # 首次处理时间，取消标记后为空
             }
             None  # 记录不存在
@@ -265,7 +275,8 @@ class AbnormalEventRepo:
 
             # 从本次写入事务中返回事件，未找到时不创建记录。
             row = connection.execute(
-                "SELECT abnormal_event_id, created_at, machine_id, session_id, reason, payload_json, handled_at "
+                "SELECT abnormal_event_id, created_at, machine_id, session_id, "
+                "reason, payload_json, handled_at, traceback_text "
                 "FROM abnormal_events WHERE abnormal_event_id = ?",
                 (abnormal_event_id,),
             ).fetchone()

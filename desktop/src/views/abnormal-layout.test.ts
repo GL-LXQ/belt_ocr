@@ -37,6 +37,7 @@ const event: AbnormalEvent = {
   reason: '<设备通信超时>',
   payload_json: '{"raw":  [1,2], "preserve":"空格"}\n',
   payload_summary: '串口超时',
+  traceback_text: 'Traceback (most recent call last):\n  worker.py:12\nValueError: <真实错误>\n',
 }
 let respond: (url: URL) => Response | Promise<Response>
 
@@ -297,7 +298,7 @@ describe('异常页布局还原', () => {
     expect(wrapper.get('.record-update-error').text()).toContain('显示上次查询结果')
   })
 
-  it('详情按原因、机器时间卡片和编号分层，默认折叠并逐字复制原始 JSON', async () => {
+  it('详情按原因、机器时间卡片和编号分层，默认折叠并逐字复制技术详情', async () => {
     const wrapper = mountPage()
     await flushPromises()
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
@@ -327,27 +328,29 @@ describe('异常页布局还原', () => {
         .slice(0, 2)
         .map((value) => value.text()),
     ).toEqual(['31', '1'])
-    expect(dialog.get('.abnormal-payload-toggle').attributes('aria-expanded')).toBe('false')
-    expect(dialog.get('#abnormal-event-payload').attributes('aria-hidden')).toBe('true')
+    expect(dialog.get('.abnormal-traceback-toggle').attributes('aria-expanded')).toBe('false')
+    expect(dialog.get('#abnormal-event-traceback').attributes('aria-hidden')).toBe('true')
 
     await dialog.get('.abnormal-session-value button').trigger('click')
     await flushPromises()
     expect(writeText).toHaveBeenLastCalledWith(event.session_id)
-    await dialog.get('.abnormal-payload-toggle').trigger('click')
-    expect(dialog.get('#abnormal-event-payload').attributes('aria-hidden')).toBe('false')
-    await dialog.get('.abnormal-payload-actions button').trigger('click')
+    await dialog.get('.abnormal-traceback-toggle').trigger('click')
+    expect(dialog.get('#abnormal-event-traceback').attributes('aria-hidden')).toBe('false')
+    expect(dialog.get('pre').element.textContent).toBe(event.traceback_text)
+    expect(dialog.text()).not.toContain('原始数据 JSON')
+    await dialog.get('.abnormal-traceback-actions button').trigger('click')
     await flushPromises()
-    expect(writeText).toHaveBeenLastCalledWith(event.payload_json)
+    expect(writeText).toHaveBeenLastCalledWith(event.traceback_text)
 
     await dialog.get('.abnormal-detail-actions button').trigger('click')
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
     await flushPromises()
-    expect(wrapper.get('#abnormal-event-payload').attributes('aria-hidden')).toBe('true')
+    expect(wrapper.get('#abnormal-event-traceback').attributes('aria-hidden')).toBe('true')
     expect(wrapper.find('.notice.success').exists()).toBe(false)
   })
 
-  it('机器级事件保留空 Session 提示，损坏 JSON 和复制失败仍可查看', async () => {
+  it('机器级事件保留空 Session 提示，复制失败仍可查看技术详情', async () => {
     const defaultRespond = respond
     const machineEvent = {
       ...event,
@@ -367,9 +370,9 @@ describe('异常页布局还原', () => {
     expect(wrapper.get('.abnormal-session-value').text()).toBe('--')
     expect(wrapper.find('.abnormal-session-value button').exists()).toBe(false)
     expect(wrapper.findAll('.abnormal-detail-summary dd')[0]!.text()).toBe('--')
-    await wrapper.get('.abnormal-payload-toggle').trigger('click')
-    expect(wrapper.get('pre').text()).toBe(machineEvent.payload_json)
-    await wrapper.get('.abnormal-payload-actions button').trigger('click')
+    await wrapper.get('.abnormal-traceback-toggle').trigger('click')
+    expect(wrapper.get('pre').element.textContent).toBe(machineEvent.traceback_text)
+    await wrapper.get('.abnormal-traceback-actions button').trigger('click')
     await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('剪贴板被拒绝')
   })
@@ -395,7 +398,7 @@ describe('异常页布局还原', () => {
     first.resolve(success({ event: { ...event, reason: '迟到的旧详情' } }))
     await flushPromises()
     expect(wrapper.get('.abnormal-detail-reason').text()).toBe('新的详情')
-    expect(wrapper.get('#abnormal-event-payload').attributes('aria-hidden')).toBe('true')
+    expect(wrapper.get('#abnormal-event-traceback').attributes('aria-hidden')).toBe('true')
   })
 
   it.each(['成功', '失败'])('关闭并重新打开详情后忽略旧复制的%s反馈', async (outcome) => {
@@ -417,6 +420,48 @@ describe('异常页布局还原', () => {
     await flushPromises()
     expect(wrapper.find('.notice.success').exists()).toBe(false)
     expect(wrapper.find('.inline-error').exists()).toBe(false)
+  })
+
+  it.each([null, undefined, ''])(
+    '没有真实堆栈时整个技术详情区域不存在：%s',
+    async (tracebackText) => {
+      const defaultRespond = respond
+      respond = (url) =>
+        url.pathname === '/api/v1/abnormal-events/31'
+          ? success({ event: { ...event, traceback_text: tracebackText } })
+          : defaultRespond(url)
+      const wrapper = mountPage()
+      await flushPromises()
+      await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('.abnormal-traceback-toggle').exists()).toBe(false)
+      expect(wrapper.find('pre').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('技术详情')
+      expect(wrapper.text()).not.toContain('原始数据 JSON')
+    },
+  )
+
+  it('切换到另一异常后重新折叠技术详情并清理复制状态', async () => {
+    const defaultRespond = respond
+    respond = (url) => {
+      if (url.pathname === '/api/v1/abnormal-events')
+        return eventPage([event, { ...event, abnormal_event_id: 32 }])
+      if (url.pathname === '/api/v1/abnormal-events/32')
+        return success({ event: { ...event, abnormal_event_id: 32, traceback_text: '第二条堆栈' } })
+      return defaultRespond(url)
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('.abnormal-traceback-toggle').trigger('click')
+    await wrapper.get('.abnormal-traceback-actions button').trigger('click')
+    await flushPromises()
+    await wrapper.get('[aria-label="查看异常事件 32"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.abnormal-traceback-toggle').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.get('pre').text()).toBe('第二条堆栈')
+    expect(wrapper.find('.notice.success').exists()).toBe(false)
   })
 
   it('已不存在的详情显示真实空态并保留关闭操作', async () => {

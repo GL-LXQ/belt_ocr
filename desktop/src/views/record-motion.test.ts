@@ -33,6 +33,7 @@ const event = {
   session_id: 'session-31',
   created_at: 1791021600,
   handled_at: null,
+  traceback_text: 'Traceback: 现场堆栈',
   reason: '原始记录',
   payload_json: '{"raw":true}',
   payload_summary: '',
@@ -389,20 +390,20 @@ describe.each(cases)('$name列表反馈', (entry) => {
 })
 
 describe('详情开合与减弱动态效果', () => {
-  it('原始 JSON 连续开关即时反映目标状态，关闭时禁用隐藏控件', async () => {
+  it('技术详情连续开关即时反映目标状态，关闭时禁用隐藏控件', async () => {
     const wrapper = mountPage(cases[1])
     await flushPromises()
     await wrapper.get(cases[1].open).trigger('click')
     await flushPromises()
-    const toggle = wrapper.get('.abnormal-payload-toggle')
-    const payload = wrapper.get('#abnormal-event-payload')
+    const toggle = wrapper.get('.abnormal-traceback-toggle')
+    const tracebackContent = wrapper.get('#abnormal-event-traceback')
     for (const expanded of [true, false, true, false]) {
       await toggle.trigger('click')
       expect(toggle.attributes('aria-expanded')).toBe(String(expanded))
-      expect(payload.attributes('aria-hidden')).toBe(String(!expanded))
-      expect(payload.attributes('data-state')).toBe(expanded ? 'open' : 'closed')
-      expect(payload.attributes('inert') !== undefined).toBe(!expanded)
-      expect(toggle.find('.abnormal-payload-expanded').exists()).toBe(expanded)
+      expect(tracebackContent.attributes('aria-hidden')).toBe(String(!expanded))
+      expect(tracebackContent.attributes('data-state')).toBe(expanded ? 'open' : 'closed')
+      expect(tracebackContent.attributes('inert') !== undefined).toBe(!expanded)
+      expect(toggle.find('.abnormal-traceback-expanded').exists()).toBe(expanded)
     }
   })
 
@@ -419,12 +420,12 @@ describe('详情开合与减弱动态效果', () => {
     )
     expect(styles).toContain('@media (prefers-reduced-motion: reduce)')
     const abnormal = readFileSync(resolve(process.cwd(), 'src/views/AbnormalView.vue'), 'utf8')
-    expect(abnormal).toMatch(/\.abnormal-payload-content\s*\{[^}]*grid-template-rows: 0fr;/)
+    expect(abnormal).toMatch(/\.abnormal-traceback-content\s*\{[^}]*grid-template-rows: 0fr;/)
     expect(abnormal).toMatch(
-      /\.abnormal-payload-content\[data-state='open'\]\s*\{[^}]*grid-template-rows: 1fr;/,
+      /\.abnormal-traceback-content\[data-state='open'\]\s*\{[^}]*grid-template-rows: 1fr;/,
     )
     expect(abnormal).toMatch(
-      /\.abnormal-handling-chevron,\s*\.abnormal-payload-chevron\s*\{\s*transition: transform var\(--motion-state\)/,
+      /\.abnormal-handling-chevron,\s*\.abnormal-traceback-chevron\s*\{\s*transition: transform var\(--motion-state\)/,
     )
   })
 })

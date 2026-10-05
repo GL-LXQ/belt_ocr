@@ -100,11 +100,13 @@ def handling_client(handling_configuration: Path):
         yield client
 
 
-def test_old_schema_migration_preserves_rows_and_can_repeat(tmp_path: Path) -> None:
+@pytest.mark.parametrize("has_handled_column", [False, True])
+def test_old_schema_migration_preserves_rows_and_can_repeat(tmp_path: Path, has_handled_column: bool) -> None:
     """迁移旧表时保留历史数据，并允许重复初始化。
 
     Args:
         tmp_path: pytest 提供的临时目录。
+        has_handled_column: 旧数据库是否已经具备处理时间字段。
 
     Returns:
         None  # 历史记录、已有索引和自增编号保留，新增字段可为空
@@ -122,6 +124,8 @@ def test_old_schema_migration_preserves_rows_and_can_repeat(tmp_path: Path) -> N
             "INSERT INTO abnormal_events VALUES (?, ?, ?, ?, ?, ?)",
             (41, 123.25, None, None, "历史原始原因", RAW_PAYLOAD),
         )
+        if has_handled_column:
+            connection.execute("ALTER TABLE abnormal_events ADD COLUMN handled_at REAL")
         AbnormalEventRepo.create_table(connection)
         AbnormalEventRepo.create_table(connection)
 
@@ -132,6 +136,11 @@ def test_old_schema_migration_preserves_rows_and_can_repeat(tmp_path: Path) -> N
         assert handled_columns[0][2].upper() == "REAL"
         assert handled_columns[0][3] == 0
         assert handled_columns[0][4] is None
+        traceback_columns = [column for column in columns if column[1] == "traceback_text"]
+        assert len(traceback_columns) == 1
+        assert traceback_columns[0][2].upper() == "TEXT"
+        assert traceback_columns[0][3] == 0
+        assert traceback_columns[0][4] is None
         assert "old_event_machine_index" in {
             index[1] for index in connection.execute("PRAGMA index_list(abnormal_events)").fetchall()
         }
@@ -146,6 +155,7 @@ def test_old_schema_migration_preserves_rows_and_can_repeat(tmp_path: Path) -> N
         "reason": "历史原始原因",
         "payload_json": RAW_PAYLOAD,
         "handled_at": None,
+        "traceback_text": None,
     }
     new_id = repository.insert(150.0, "1", "new-session", "新事件", "{}")
     assert new_id == 42
@@ -169,11 +179,21 @@ def test_repo_mark_undo_and_remark_preserve_original_event(handling_repo: Abnorm
         None  # 重复标记幂等，撤销后重新标记使用新时间，原始字段保持不变
     """
     # 保存目标事件及相邻事件，以核对更新范围。
-    event_id = handling_repo.insert(123.5, "1", "target-session", "原始异常原因", RAW_PAYLOAD)
+    event_id = handling_repo.insert(
+        123.5,
+        "1",
+        "target-session",
+        "原始异常原因",
+        RAW_PAYLOAD,
+        traceback_text="Traceback: 保留技术内容\nValueError: 失败\n",
+    )
     neighbor_id = handling_repo.insert(124.5, "2", "neighbor-session", "其他事件", "{}")
     original = handling_repo.get_event(event_id)
     neighbor = handling_repo.get_event(neighbor_id)
     assert original["handled_at"] is None
+    assert original["traceback_text"] == "Traceback: 保留技术内容\nValueError: 失败\n"
+    assert "traceback_text" not in handling_repo.list_events()[0]
+    assert "traceback_text" not in handling_repo.get_event_page()["events"][0]
 
     # 首次标记和重复标记始终返回原始事件加首次处理时间。
     first = handling_repo.set_handling_status(event_id, "handled", 400.25)
@@ -399,7 +419,14 @@ def test_api_mark_undo_and_list_filters_return_persisted_rows(handling_client: T
     """
     # 写入两条原始事件，默认状态均为待处理。
     repository = handling_client.app.state.abnormal_event_service.abnormal_event_repo
-    event_id = repository.insert(123.0, "1", "target-session", "原始原因", RAW_PAYLOAD)
+    event_id = repository.insert(
+        123.0,
+        "1",
+        "target-session",
+        "原始原因",
+        RAW_PAYLOAD,
+        traceback_text="Traceback: 完整技术详情\nValueError: 失败\n",
+    )
     neighbor_id = repository.insert(124.0, "1", "other-session", "其他原因", "{}")
     original = repository.get_event(event_id)
     endpoint = f"/api/v1/abnormal-events/{event_id}/handling"
@@ -415,6 +442,7 @@ def test_api_mark_undo_and_list_filters_return_persisted_rows(handling_client: T
     handled_event = first.json()["data"]["event"]
     assert isinstance(handled_event["handled_at"], float)
     assert handled_event["handled_at"] > 0
+    assert handled_event["traceback_text"] == "Traceback: 完整技术详情\nValueError: 失败\n"
     assert handled_event == dict(original, handled_at=handled_event["handled_at"])
     repeated = handling_client.put(endpoint, json={"handling_status": "handled"}, headers=AUTH)
     assert repeated.json()["data"]["event"] == handled_event
@@ -426,7 +454,9 @@ def test_api_mark_undo_and_list_filters_return_persisted_rows(handling_client: T
     assert reopened.get_event(event_id)["event"] == handled_event
     handled = handling_client.get("/api/v1/abnormal-events?handling_status=handled", headers=AUTH).json()["data"]
     assert handled["total"] == 1
-    assert handled["events"] == [dict(handled_event, payload_summary="相机断开")]
+    listed_event = dict(handled_event, payload_summary="相机断开")
+    listed_event.pop("traceback_text")
+    assert handled["events"] == [listed_event]
     assert handling_client.get("/api/v1/abnormal-events", headers=AUTH).json()["data"]["total"] == 2
 
     # 相同查询的空页面保留筛选后数量。

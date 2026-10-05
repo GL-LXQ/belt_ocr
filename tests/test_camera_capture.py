@@ -218,6 +218,9 @@ async def test_mvs_capture_error_publishes_machine_failure() -> None:
     assert event.event_type == EventType.CAPTURE_FAILED
     assert event.session_id == "session-1"
     assert event.payload == "GetImageBuffer 失败"
+    assert "Traceback (most recent call last):" in event.traceback_text
+    assert "run_capture" in event.traceback_text
+    assert "MvsError: GetImageBuffer 失败" in event.traceback_text
     assert capture_task.capture_finished.is_set()
     assert camera.current_capture is None
     assert not capture_lock.locked()

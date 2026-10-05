@@ -29,6 +29,7 @@ class RuntimeEvent:
     # 事件路由入队时的 UTC 时间。
     received_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     received_monotonic: float = field(default_factory=time.monotonic)  # 事件路由入队时的单调时间
+    traceback_text: str | None = None  # 失败现场的真实 Python 堆栈
 
 
 # 事件路由入口的函数类型，接收事件并异步返回。
