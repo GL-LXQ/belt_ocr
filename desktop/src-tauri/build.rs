@@ -7,6 +7,7 @@ fn main() {
             "retry_backend",
             "request_shutdown",
             "open_evidence_folder",
+            "open_abnormal_event_log",
             "log_runtime_diagnostic",
         ]),
     ))

@@ -46,6 +46,7 @@ pub struct LaunchConfig {
     pub working_directory: PathBuf,
     pub config_directory: PathBuf,
     pub ocr_config_path: PathBuf,
+    pub log_directory: PathBuf,
 }
 
 /// 解析项目虚拟环境使用的解释器及其启动路径。
@@ -252,7 +253,8 @@ impl Supervisor {
         // 立即输出 Python 日志，并统一使用 UTF-8 编码。
         command
             .env("PYTHONUNBUFFERED", "1")
-            .env("PYTHONIOENCODING", "utf-8");
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("BELTVISION_LOG_DIRECTORY", &launch.log_directory);
 
         // 将开发版后端日志写入项目运行目录。
         #[cfg(debug_assertions)]
@@ -558,6 +560,7 @@ mod tests {
                 working_directory: project_directory,
                 config_directory: directory.clone(),
                 ocr_config_path: directory.join("ocr.yaml"),
+                log_directory: directory.join("log"),
             }),
             Arc::new(|_| {}),
             Arc::new(move || {
@@ -582,6 +585,19 @@ mod tests {
         assert_eq!(supervisor.status().phase, "stopped");
         assert!(!supervisor.status().process_running);
         assert!(supervisor.connection().is_err());
+
+        // 核对桌面传递的日志目录已产生正式启动日志。
+        let log_path = std::fs::read_dir(directory.join("log"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(log_path.is_file());
+        assert_eq!(log_path.extension().unwrap(), "log");
+        let log_text = std::fs::read_to_string(log_path).unwrap();
+        assert!(log_text.contains("已启用正式运行日志"));
+        assert!(log_text.contains("Application startup complete."));
 
         // 清理独立测试目录。
         std::fs::remove_dir_all(directory).unwrap();
@@ -632,6 +648,7 @@ server.shutdown()
                 working_directory: directory.clone(),
                 config_directory: directory.clone(),
                 ocr_config_path: directory.join("ocr.yaml"),
+                log_directory: directory.join("log"),
             }),
             Arc::new(|_| {}),
             Arc::new(move || {
@@ -681,6 +698,7 @@ server.shutdown()
                 working_directory: directory.clone(),
                 config_directory: directory.clone(),
                 ocr_config_path: directory.join("ocr.yaml"),
+                log_directory: directory.join("log"),
             }),
             Arc::new(|_| {}),
             Arc::new(move || {

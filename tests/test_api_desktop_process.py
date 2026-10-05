@@ -123,6 +123,7 @@ if __name__ == "__main__":
     ])
     process_environment["PYTHONIOENCODING"] = "utf-8"
     process_environment.pop("BELTVISION_DIAGNOSTIC_LOG", None)
+    process_environment["BELTVISION_LOG_DIRECTORY"] = str(tmp_path / "log")
     process = await asyncio.create_subprocess_exec(
         sys._base_executable, str(entry_path), "--desktop",
         cwd=project_directory,
@@ -200,6 +201,7 @@ async def test_desktop_handshake_sse_and_shutdown(tmp_path, shutdown_method):
     # 将本次测试日志写入独立临时文件。
     diagnostic_log_path = tmp_path / "logs" / "measurement-timing.log"
     process_environment["BELTVISION_DIAGNOSTIC_LOG"] = str(diagnostic_log_path)
+    process_environment["BELTVISION_LOG_DIRECTORY"] = str(tmp_path / "log")
     process_environment["PYTHONIOENCODING"] = "utf-8"
 
     # 使用管道启动后端并传入独立测试配置。
@@ -261,6 +263,14 @@ async def test_desktop_handshake_sse_and_shutdown(tmp_path, shutdown_method):
         diagnostic_log_text = diagnostic_log_path.read_text(encoding="utf-8")
         assert "已启用运行诊断日志 trace=DIAGNOSTIC_LOG_READY" in diagnostic_log_text
         assert "Application startup complete." in diagnostic_log_text
+
+        # 核对正式日志自动生成，且保留服务启动记录。
+        runtime_log_paths = list((tmp_path / "log").glob("????-??-??.log"))
+        assert runtime_log_paths
+        runtime_log_text = "\n".join(path.read_text(encoding="utf-8") for path in runtime_log_paths)
+        assert "已启用正式运行日志" in runtime_log_text
+        assert "Application startup complete." in runtime_log_text
+        assert token not in runtime_log_text
         assert token not in diagnostic_log_text
     finally:
         if process.returncode is None:

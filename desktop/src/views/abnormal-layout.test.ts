@@ -323,7 +323,7 @@ describe('异常页布局还原', () => {
     ])
     expect(
       dialog
-        .findAll('.abnormal-detail-identifiers dd')
+        .findAll('.abnormal-detail-identifiers .mono')
         .slice(0, 2)
         .map((value) => value.text()),
     ).toEqual(['31', '1'])

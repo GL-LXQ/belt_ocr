@@ -1,0 +1,98 @@
+"""配置按本地日期保存的正式后端日志。"""
+
+from datetime import datetime
+import logging
+from pathlib import Path
+import sys
+
+
+class DailyLogHandler(logging.Handler):
+    """按记录日期切换 UTF-8 日志文件。"""
+
+    def __init__(self, log_directory: Path):
+        """保存日志目录并初始化文件状态。
+
+        Args:
+            log_directory: 正式日志的根目录。
+
+        Returns:
+            None  # 日志处理器已初始化，尚未打开文件
+        """
+        super().__init__(logging.INFO)
+        self.log_directory = log_directory.resolve()
+        self.log_path = None
+        self.stream = None
+        self.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """切换到记录日期对应的文件并写入日志。
+
+        Args:
+            record: logger 分发的日志记录。
+
+        Returns:
+            None  # 日志已刷新到文件，文件故障仅输出到 stderr
+        """
+        # 根据日志记录的本地日期确定文件路径。
+        log_date = datetime.fromtimestamp(record.created).strftime("%Y-%m-%d")
+        log_path = self.log_directory / f"{log_date}.log"
+        try:
+            # 日期切换时释放原文件，并打开目标日期文件。
+            if self.log_path != log_path or self.stream is None:
+                previous_stream, self.stream = self.stream, None
+                if previous_stream is not None:
+                    previous_stream.close()
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                self.stream = log_path.open("a", encoding="utf-8")
+                self.log_path = log_path
+
+            # 写入完整消息和异常堆栈，并立即刷新。
+            self.stream.write(self.format(record) + "\n")
+            self.stream.flush()
+        except OSError as error:
+            print(f"正式运行日志写入失败 path={log_path}：{error}", file=sys.stderr)
+
+    def close(self) -> None:
+        """关闭正式日志文件并释放处理器资源。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 文件关闭已尝试，关闭故障仅输出到 stderr
+        """
+        # 在处理器锁内取出并关闭当前文件。
+        self.acquire()
+        try:
+            previous_stream, self.stream = self.stream, None
+            if previous_stream is not None:
+                try:
+                    previous_stream.close()
+                except OSError as error:
+                    print(f"正式运行日志关闭失败 path={self.log_path}：{error}", file=sys.stderr)
+        finally:
+            self.release()
+            super().close()
+
+
+def configure_runtime_logging(log_directory: Path) -> DailyLogHandler:
+    """将正式文件日志接入根 logger，同一目录只添加一次。
+
+    Args:
+        log_directory: 正式日志的根目录。
+
+    Returns:
+        DailyLogHandler(...)  # 已接入根 logger 的正式文件处理器
+    """
+    # 复用同一目录的已有正式文件处理器。
+    log_directory = log_directory.resolve()
+    root_logger = logging.getLogger()
+    for handler in root_logger.handlers:
+        if isinstance(handler, DailyLogHandler) and handler.log_directory == log_directory:
+            return handler
+
+    # 添加正式文件处理器，并写入本次启动记录。
+    handler = DailyLogHandler(log_directory)
+    root_logger.addHandler(handler)
+    logging.getLogger(__name__).info("已启用正式运行日志 path=%s", log_directory)
+    return handler

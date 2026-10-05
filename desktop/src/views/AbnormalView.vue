@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { ChevronDown, ChevronRight, Copy, Check, LoaderCircle } from 'lucide-vue-next'
+import { ChevronDown, ChevronRight, Copy, Check, FileText, LoaderCircle } from 'lucide-vue-next'
+import { invoke } from '@tauri-apps/api/core'
 import {
   DropdownMenuRoot,
   DropdownMenuTrigger,
@@ -59,6 +60,8 @@ const events = computed(() => data.value?.events ?? [])
 const payloadExpanded = ref(false)
 const copyMessage = ref('')
 const copyError = ref('')
+const openingLog = ref(false)
+const logError = ref('')
 const copyingLabel = ref('')
 const savingEventId = ref<number | null>(null)
 const refreshingHandling = ref(false)
@@ -151,6 +154,8 @@ function reset() {
 async function showEvent(id: number) {
   if (loading.value || stale.value) return
   detailSequence += 1
+  openingLog.value = false
+  logError.value = ''
   detailHandlingError.value = ''
   detailHandlingMessage.value = ''
   selected.value = id
@@ -169,12 +174,45 @@ async function showEvent(id: number) {
  */
 function closeDetail() {
   detailSequence += 1
+  openingLog.value = false
+  logError.value = ''
   detailHandlingError.value = ''
   detailHandlingMessage.value = ''
   selected.value = null
   copySequence += 1
   copyingLabel.value = ''
   detail.cancel()
+}
+
+/**
+ * 按当前异常记录的本地日期打开正式日志。
+ * Args:
+ *   无外部参数，使用当前异常详情。
+ * Returns:
+ *   Promise<void> // 打开日志，或在当前详情显示错误
+ */
+async function openAbnormalEventLog() {
+  const event = detail.data.value?.event
+  if (!event || openingLog.value) return
+  const currentDetail = detailSequence
+  openingLog.value = true
+  logError.value = ''
+
+  // 将秒时间戳转换为本地年月日。
+  const recordedDate = new Date(event.created_at * 1000)
+  const year = String(recordedDate.getFullYear()).padStart(4, '0')
+  const month = String(recordedDate.getMonth() + 1).padStart(2, '0')
+  const day = String(recordedDate.getDate()).padStart(2, '0')
+  const logDate = `${year}-${month}-${day}`
+
+  // 请求桌面打开日志，仅更新本次详情的状态。
+  try {
+    await invoke('open_abnormal_event_log', { logDate })
+  } catch (error) {
+    if (currentDetail === detailSequence) logError.value = errorText(error)
+  } finally {
+    if (currentDetail === detailSequence) openingLog.value = false
+  }
 }
 /**
  * 保存人工处理标记并刷新当前列表和对应详情。
@@ -544,7 +582,19 @@ watch(
         <dl class="abnormal-detail-identifiers" aria-label="事件定位信息">
           <div>
             <dt>事件 ID</dt>
-            <dd class="mono">{{ detail.data.value.event.abnormal_event_id }}</dd>
+            <dd class="abnormal-event-value">
+              <span class="mono">{{ detail.data.value.event.abnormal_event_id }}</span>
+              <button
+                class="button ghost small"
+                :disabled="openingLog"
+                :aria-busy="openingLog"
+                @click="openAbnormalEventLog"
+              >
+                <LoaderCircle v-if="openingLog" class="spin" :size="14" aria-hidden="true" />
+                <FileText v-else :size="14" aria-hidden="true" />
+                {{ openingLog ? '正在打开' : '打开相关日志' }}
+              </button>
+            </dd>
           </div>
           <div>
             <dt>机器 ID</dt>
@@ -574,6 +624,7 @@ watch(
             </dd>
           </div>
         </dl>
+        <p v-if="logError" class="inline-error" role="alert">{{ logError }}</p>
         <Transition name="record-feedback">
           <p v-if="copyMessage" class="notice success" role="status">
             <Check :size="15" />{{ copyMessage }}
@@ -812,15 +863,18 @@ watch(
   font-size: 12px;
   overflow-wrap: anywhere;
 }
+.abnormal-event-value,
 .abnormal-session-value {
   display: flex;
   align-items: center;
   gap: 12px;
 }
+.abnormal-event-value > span,
 .abnormal-session-value > span {
   min-width: 0;
   flex: 1;
 }
+.abnormal-event-value > button,
 .abnormal-session-value > button {
   flex: none;
 }
@@ -847,6 +901,7 @@ watch(
     grid-template-columns: minmax(0, 1fr);
     gap: 14px;
   }
+  .abnormal-event-value,
   .abnormal-session-value {
     flex-wrap: wrap;
   }

@@ -1,0 +1,287 @@
+"""验证正式日志跨日写入、异常定位和文件故障处理。"""
+
+from datetime import datetime
+import logging
+import sqlite3
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from database import Database
+from repo.abnormal_event_repo import AbnormalEventRepo
+from src.logging_config import DailyLogHandler, configure_runtime_logging
+
+
+@pytest.fixture
+def runtime_handler(tmp_path, caplog):
+    """将本次测试的正式日志接入临时目录。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        caplog: pytest 日志捕获工具。
+
+    Returns:
+        DailyLogHandler(...)  # 测试结束后移除并关闭的文件处理器
+    """
+    caplog.set_level(logging.INFO)
+    handler = configure_runtime_logging(tmp_path)
+    try:
+        yield handler
+    finally:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+
+
+def test_daily_logs_append_unicode_levels_and_traceback(runtime_handler, tmp_path):
+    """验证正式日志即时写入、中文、级别、堆栈及追加模式。
+
+    Args:
+        runtime_handler: 当前临时目录的正式文件处理器。
+        tmp_path: pytest 临时目录。
+
+    Returns:
+        None  # 当天日志完整保留已有内容和新消息
+    """
+    # 检查初始化即生成当天日志。
+    log_path = tmp_path / datetime.now().strftime("%Y-%m-%d.log")
+    assert "已启用正式运行日志" in log_path.read_text(encoding="utf-8")
+    logger = logging.getLogger("test.daily")
+    logger.info("普通中文消息")
+    logger.warning("告警中文消息")
+    logger.error("错误中文消息")
+    logger.debug("不应保存的调试消息")
+
+    # 输出异常堆栈，并在关闭文件后继续追加。
+    try:
+        raise RuntimeError("用于验证的异常")
+    except RuntimeError:
+        logger.exception("异常中文消息")
+    runtime_handler.close()
+    logger.info("重新打开后追加")
+    log_text = log_path.read_text(encoding="utf-8")
+    for expected in [
+        "INFO test.daily 普通中文消息",
+        "WARNING test.daily 告警中文消息",
+        "ERROR test.daily 错误中文消息",
+        "Traceback (most recent call last)",
+        "RuntimeError: 用于验证的异常",
+        "重新打开后追加",
+    ]:
+        assert expected in log_text
+    assert "不应保存的调试消息" not in log_text
+
+
+def test_daily_logs_switch_both_directions(runtime_handler, tmp_path):
+    """验证日期前进和回退均写入对应本地日期文件。
+
+    Args:
+        runtime_handler: 当前临时目录的正式文件处理器。
+        tmp_path: pytest 临时目录。
+
+    Returns:
+        None  # 两天的日志各自保存，回退记录追加到原文件
+    """
+    for local_time, message in [
+        (datetime(2026, 10, 5, 23, 59, 59), "午夜之前"),
+        (datetime(2026, 10, 6, 0, 0, 1), "午夜之后"),
+        (datetime(2026, 10, 5, 23, 59, 59), "延迟定位记录"),
+    ]:
+        record = logging.LogRecord("test.daily", logging.INFO, __file__, 0, message, (), None)
+        record.created = local_time.timestamp()
+        runtime_handler.handle(record)
+
+    # 核对日期文件名与日志内容一致。
+    previous_text = (tmp_path / "2026-10-05.log").read_text(encoding="utf-8")
+    following_text = (tmp_path / "2026-10-06.log").read_text(encoding="utf-8")
+    assert "午夜之前" in previous_text and "延迟定位记录" in previous_text
+    assert "午夜之后" not in previous_text
+    assert "午夜之后" in following_text and "延迟定位记录" not in following_text
+
+
+def test_logging_initialization_reuses_handler(runtime_handler, tmp_path):
+    """验证同目录重复初始化不重复写入日志。
+
+    Args:
+        runtime_handler: 当前临时目录的正式文件处理器。
+        tmp_path: pytest 临时目录。
+
+    Returns:
+        None  # 处理器被复用且定位消息只出现一次
+    """
+    assert configure_runtime_logging(tmp_path) is runtime_handler
+    logging.getLogger("test.daily").info("只能出现一次")
+    assert runtime_handler.log_path.read_text(encoding="utf-8").count("只能出现一次") == 1
+
+
+def test_unwritable_directory_recovers_on_next_record(tmp_path, capsys):
+    """验证目录不可写时输出错误，并在恢复后继续写入。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        capsys: pytest 标准流捕获工具。
+
+    Returns:
+        None  # 首条失败未抛出异常，恢复后的消息写入成功
+    """
+    # 使用同名普通文件阻止日志目录创建。
+    log_directory = tmp_path / "blocked"
+    log_directory.write_text("占用目录名", encoding="utf-8")
+    handler = DailyLogHandler(log_directory)
+    record = logging.LogRecord("test.daily", logging.INFO, __file__, 0, "恢复消息", (), None)
+    try:
+        handler.handle(record)
+        assert "正式运行日志写入失败" in capsys.readouterr().err
+
+        # 移除占位文件后，由下一条日志重新创建目录。
+        log_directory.unlink()
+        handler.handle(record)
+        assert "恢复消息" in handler.log_path.read_text(encoding="utf-8")
+    finally:
+        handler.close()
+
+
+def test_write_and_close_failures_do_not_escape(runtime_handler, monkeypatch, capsys):
+    """验证磁盘写入和关闭故障只输出到 stderr。
+
+    Args:
+        runtime_handler: 当前临时目录的正式文件处理器。
+        monkeypatch: pytest 属性替换工具。
+        capsys: pytest 标准流捕获工具。
+
+    Returns:
+        None  # 文件错误未传播到业务调用方
+    """
+    # 替换已经打开的文件，模拟磁盘写入和关闭失败。
+    runtime_handler.close()
+    failing_stream = Mock()
+    failing_stream.write.side_effect = OSError("磁盘已满")
+    failing_stream.close.side_effect = OSError("关闭失败")
+    monkeypatch.setattr(runtime_handler, "stream", failing_stream)
+    logging.getLogger("test.daily").error("业务继续执行")
+    runtime_handler.close()
+
+    # 核对故障提示保留路径，关闭后释放文件引用。
+    errors = capsys.readouterr().err
+    assert "磁盘已满" in errors and "关闭失败" in errors
+    assert str(runtime_handler.log_path) in errors
+    assert runtime_handler.stream is None
+
+
+def test_abnormal_event_log_uses_insert_time_across_midnight(runtime_handler, tmp_path, monkeypatch, caplog):
+    """验证异常入库跨午夜后仍按记录时间写入定位日志。
+
+    Args:
+        runtime_handler: 当前临时目录的正式文件处理器。
+        tmp_path: pytest 临时目录。
+        monkeypatch: pytest 时间及仓储替换工具。
+        caplog: pytest 日志捕获工具。
+
+    Returns:
+        None  # 返回实际主键且前一天日志包含唯一定位记录
+    """
+    # 创建独立异常表及数据库对象。
+    database_path = tmp_path / "events.sqlite3"
+    with sqlite3.connect(database_path) as connection:
+        AbnormalEventRepo.create_table(connection)
+    database = Database(SimpleNamespace(database_path=database_path, recovery_path=database_path))
+    original_insert = database.abnormal_event_repo.insert
+    created_at = datetime(2026, 10, 5, 23, 59, 59, 999000).timestamp()
+    following_time = datetime(2026, 10, 6, 0, 0, 0, 2000).timestamp()
+    monkeypatch.setattr("database.time.time", lambda: created_at)
+
+    def insert_after_midnight(*arguments):
+        """完成插入后将测试时钟推进到第二天。
+
+        Args:
+            arguments: 原始异常事件插入参数。
+
+        Returns:
+            1  # 实际数据库返回的事件主键
+        """
+        abnormal_event_id = original_insert(*arguments)
+        monkeypatch.setattr("database.time.time", lambda: following_time)
+        logging.getLogger("test.daily").info("第二天普通日志")
+        return abnormal_event_id
+
+    # 在数据库写入完成后跨日输出事件定位日志。
+    monkeypatch.setattr(database.abnormal_event_repo, "insert", insert_after_midnight)
+    abnormal_event_id = database.save_abnormal_event(
+        "OCR 识别超时", machine_id="1", session_id="session-test", payload={"secret_payload": "大段数据"}
+    )
+    saved_event = database.abnormal_event_repo.get_event(abnormal_event_id)
+    assert saved_event["created_at"] == created_at
+    assert abnormal_event_id == 1
+
+    # 定位信息落在记录日期，完整 payload 只保存在数据库。
+    log_text = (tmp_path / "2026-10-05.log").read_text(encoding="utf-8")
+    for field in ["abnormal_event_id=1", "machine_id=1", "session_id=session-test", "reason=OCR 识别超时"]:
+        assert field in log_text
+    assert "secret_payload" not in log_text
+    assert "abnormal_event_id" not in (tmp_path / "2026-10-06.log").read_text(encoding="utf-8")
+    event_record = next(record for record in caplog.records if "abnormal_event_id=" in record.msg)
+    assert event_record.created == created_at
+    assert event_record.msecs == pytest.approx((created_at - int(created_at)) * 1000)
+
+
+def test_failed_insert_has_no_success_log(tmp_path, caplog):
+    """验证异常插入失败时不输出成功定位信息。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        caplog: pytest 日志捕获工具。
+
+    Returns:
+        None  # 数据库错误保留，日志没有虚假成功记录
+    """
+    database = Database(SimpleNamespace(database_path=tmp_path / "data", recovery_path=tmp_path / "missing"))
+    caplog.set_level(logging.INFO)
+    with pytest.raises(sqlite3.OperationalError):
+        database.save_abnormal_event("插入失败")
+    assert "异常事件已记录" not in caplog.text
+
+
+def test_entry_logs_unexpected_exception_and_releases_file(tmp_path, monkeypatch, caplog):
+    """验证主流程异常记录完整堆栈并释放正式日志文件。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        monkeypatch: pytest 入口参数和运行函数替换工具。
+        caplog: pytest 日志捕获工具。
+
+    Returns:
+        None  # 退出码为 2，文件包含堆栈且可以重命名
+    """
+    from src.api import __main__ as entry
+
+    async def fail_backend(options, desktop, output):
+        """模拟传播到主流程的未预期异常。
+
+        Args:
+            options: 入口解析后的配置。
+            desktop: 桌面启动标记。
+            output: 原始 stdout。
+
+        Returns:
+            None  # 本测试直接抛出 RuntimeError
+        """
+        raise RuntimeError("主流程测试故障")
+
+    # 使用独立日志目录运行入口，不启动 HTTP 或现场监测。
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(entry.sys, "argv", ["backend"])
+    monkeypatch.setenv("BELTVISION_LOG_DIRECTORY", str(tmp_path))
+    monkeypatch.delenv("BELTVISION_DIAGNOSTIC_LOG", raising=False)
+    monkeypatch.setattr(entry, "serve_backend", fail_backend)
+    assert entry.main() == 2
+
+    # 检查完整异常堆栈及处理器资源释放。
+    log_path = next(tmp_path.glob("????-??-??.log"))
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "Traceback (most recent call last)" in log_text
+    assert "RuntimeError: 主流程测试故障" in log_text
+    assert not any(
+        isinstance(handler, DailyLogHandler) and handler.log_directory == tmp_path.resolve()
+        for handler in logging.getLogger().handlers
+    )
+    log_path.rename(log_path.with_suffix(".closed"))

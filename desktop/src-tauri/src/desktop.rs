@@ -16,6 +16,7 @@ struct DesktopState {
     supervisor: Arc<Supervisor>,
     allow_exit: Arc<AtomicBool>,
     diagnostic_log_path: Option<PathBuf>,
+    log_directory: Result<PathBuf, String>,
 }
 
 #[tauri::command]
@@ -81,16 +82,16 @@ struct EvidenceResponse {
     data: Option<EvidenceDirectory>,
 }
 
-/// 通过 Windows Shell 打开已由后端核验的证据目录。
+/// 通过 Windows Shell 打开已核验的文件或目录。
 ///
 /// Args:
-///     directory: 后端核验且已规范化的绝对目录路径。
+///     path: 已核验且已规范化的绝对文件或目录路径。
 ///
 /// Returns:
-///     Ok(())  // Windows Shell 已完成目录打开请求
-///     Err("无法打开证据目录：...")  // Windows 返回的具体失败信息
+///     Ok(())  // Windows Shell 已接收打开请求
+///     Err("无法打开文件或目录：...")  // Windows 返回的具体失败信息
 #[cfg(target_os = "windows")]
-fn open_windows_evidence_directory(directory: &std::path::Path) -> Result<(), String> {
+fn open_windows_path(path: &std::path::Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
@@ -100,13 +101,13 @@ fn open_windows_evidence_directory(directory: &std::path::Path) -> Result<(), St
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    // 将目录路径转换为 Windows 使用的宽字符串。
-    let directory_path: Vec<u16> = directory.as_os_str().encode_wide().chain(Some(0)).collect();
+    // 将目标路径转换为 Windows 使用的宽字符串。
+    let target_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut request = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
         lpVerb: windows_sys::core::w!("open"),
-        lpFile: directory_path.as_ptr(),
+        lpFile: target_path.as_ptr(),
         nShow: SW_SHOWNORMAL,
         ..Default::default()
     };
@@ -120,15 +121,15 @@ fn open_windows_evidence_directory(directory: &std::path::Path) -> Result<(), St
     };
     if initialization < 0 {
         return Err(format!(
-            "无法初始化文件夹打开服务（HRESULT 0x{initialization:08X}）。"
+            "无法初始化文件打开服务（HRESULT 0x{initialization:08X}）。"
         ));
     }
 
-    // 等待 Shell 接收目录打开请求，并保存系统错误。
+    // 等待 Shell 接收打开请求，并保存系统错误。
     let opened = unsafe { ShellExecuteExW(&mut request) };
     let result = if opened == 0 {
         Err(format!(
-            "无法打开证据目录：{}",
+            "无法打开文件或目录：{}",
             std::io::Error::last_os_error()
         ))
     } else {
@@ -158,9 +159,9 @@ mod evidence_directory_tests {
         ));
 
         // 调用系统接口并核对错误信息。
-        let result = super::open_windows_evidence_directory(&directory);
+        let result = super::open_windows_path(&directory);
         let message = result.expect_err("不存在的证据目录不能报告打开成功");
-        assert!(message.starts_with("无法打开证据目录："), "{message}");
+        assert!(message.starts_with("无法打开文件或目录："), "{message}");
     }
 }
 
@@ -221,7 +222,7 @@ async fn open_evidence_folder(
 
         // 通过 Windows Shell 打开核验后的目录。
         #[cfg(target_os = "windows")]
-        return open_windows_evidence_directory(&directory);
+        return open_windows_path(&directory);
 
         // 其他平台使用固定系统文件管理器。
         #[cfg(not(target_os = "windows"))]
@@ -244,6 +245,184 @@ async fn open_evidence_folder(
     .map_err(|error| error.to_string())?
 }
 
+/// 校验日期并定位已存在的当天正式日志。
+///
+/// Args:
+///     log_directory: 桌面与后端共用的日志根目录。
+///     log_date: 前端提交的本地日期，格式为 YYYY-MM-DD。
+///
+/// Returns:
+///     Ok(PathBuf::from("D:/project/log/2026-10-05.log"))  // 已存在的日志文件
+///     Err("日志日期无效。")  // 日期格式或年月日无效
+///     Err("该异常事件对应的日志文件不存在。")  // 对应文件不存在
+fn resolve_abnormal_event_log(
+    log_directory: &std::path::Path,
+    log_date: &str,
+) -> Result<PathBuf, String> {
+    // 只接收固定长度的 ASCII 日期。
+    let date_bytes = log_date.as_bytes();
+    if date_bytes.len() != 10
+        || date_bytes[4] != b'-'
+        || date_bytes[7] != b'-'
+        || !date_bytes.iter().enumerate().all(|(position, character)| {
+            position == 4 || position == 7 || character.is_ascii_digit()
+        })
+    {
+        return Err("日志日期无效。".into());
+    }
+
+    // 校验年份、月份及对应月份的有效天数。
+    let year: u32 = log_date[0..4].parse().unwrap();
+    let month: u32 = log_date[5..7].parse().unwrap();
+    let day: u32 = log_date[8..10].parse().unwrap();
+    let maximum_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) => 29,
+        2 => 28,
+        _ => 0,
+    };
+    if year == 0 || day == 0 || day > maximum_day {
+        return Err("日志日期无效。".into());
+    }
+
+    // 按日期生成文件名并确认日志已存在。
+    let log_path = log_directory.join(format!("{log_date}.log"));
+    if !log_path.is_file() {
+        return Err("该异常事件对应的日志文件不存在。".into());
+    }
+    Ok(log_path)
+}
+
+/// 根据异常记录日期打开正式日志文件。
+///
+/// Args:
+///     log_date: 异常记录时间对应的本地日期。
+///     state: 保存正式日志根目录的桌面状态。
+///
+/// Returns:
+///     Ok(())  // 系统已接收日志打开请求
+///     Err("无法打开日志：...")  // 文件不可用或系统打开失败
+#[tauri::command]
+async fn open_abnormal_event_log(
+    log_date: String,
+    state: State<'_, DesktopState>,
+) -> Result<(), String> {
+    // 从桌面状态读取与后端一致的日志目录。
+    let log_directory = state.log_directory.clone()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let log_path = resolve_abnormal_event_log(&log_directory, &log_date)?;
+        let log_path =
+            dunce::canonicalize(log_path).map_err(|error| format!("无法访问日志：{error}"))?;
+
+        // 将日志文件交给 Windows 默认程序。
+        #[cfg(target_os = "windows")]
+        return open_windows_path(&log_path);
+
+        // 其他平台等待系统打开命令返回结果。
+        #[cfg(not(target_os = "windows"))]
+        {
+            #[cfg(target_os = "macos")]
+            let mut opener = Command::new("/usr/bin/open");
+            #[cfg(target_os = "linux")]
+            let mut opener = Command::new("xdg-open");
+            let status = opener
+                .arg(log_path)
+                .status()
+                .map_err(|error| format!("无法打开日志：{error}"))?;
+            if !status.success() {
+                return Err("无法打开日志，请检查系统默认打开程序。".into());
+            }
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[cfg(test)]
+mod abnormal_event_log_tests {
+    use super::resolve_abnormal_event_log;
+
+    /// 验证合法日期、历史文件和闰日的固定路径。
+    ///
+    /// Args:
+    ///     无外部参数。
+    ///
+    /// Returns:
+    ///     ()  // 日期均定位到根目录下的当天文件
+    #[test]
+    fn resolves_existing_daily_logs() {
+        // 为普通日期和闰日创建独立测试日志。
+        let directory =
+            std::env::temp_dir().join(format!("belt-daily-log-{}", rand::random::<u64>()));
+        for date in ["2026-10-05", "2024-02-29", "2000-02-29"] {
+            let expected_path = directory.join(format!("{date}.log"));
+            std::fs::create_dir_all(expected_path.parent().unwrap()).unwrap();
+            std::fs::write(&expected_path, "测试日志").unwrap();
+            assert_eq!(
+                resolve_abnormal_event_log(&directory, date).unwrap(),
+                expected_path
+            );
+        }
+
+        // 仅删除本次测试创建的临时目录。
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// 验证不合法的日期不能进入文件路径解析。
+    ///
+    /// Args:
+    ///     无外部参数。
+    ///
+    /// Returns:
+    ///     ()  // 路径注入和无效日期均被拒绝
+    #[test]
+    fn rejects_invalid_log_dates() {
+        let directory = std::env::temp_dir();
+        for date in [
+            "../2026-10-05",
+            "2026/10/05",
+            "2026\\10\\05",
+            "2026-10-05/..",
+            "2026-1-05",
+            "2026-10-05 ",
+            "2026-02-29",
+            "1900-02-29",
+            "2026-04-31",
+            "2026-00-01",
+            "2026-13-01",
+            "2026-01-00",
+            "0000-01-01",
+            "２０２６-10-05",
+            "",
+            "2026-10-..",
+        ] {
+            assert_eq!(
+                resolve_abnormal_event_log(&directory, date).unwrap_err(),
+                "日志日期无效。"
+            );
+        }
+    }
+
+    /// 验证不存在的历史日志返回明确错误。
+    ///
+    /// Args:
+    ///     无外部参数。
+    ///
+    /// Returns:
+    ///     ()  // 文件缺失不会报告打开成功
+    #[test]
+    fn reports_missing_log_file() {
+        let directory =
+            std::env::temp_dir().join(format!("belt-missing-log-{}", rand::random::<u64>()));
+        assert_eq!(
+            resolve_abnormal_event_log(&directory, "2026-10-05").unwrap_err(),
+            "该异常事件对应的日志文件不存在。"
+        );
+    }
+}
+
 /// 解析当前运行模式下的后端程序和配置路径。
 ///
 /// Args:
@@ -257,6 +436,7 @@ async fn open_evidence_folder(
 ///         working_directory: PathBuf::from("D:/project"),  // 后端工作目录
 ///         config_directory: PathBuf::from("D:/project/config"),  // 业务配置目录
 ///         ocr_config_path: PathBuf::from("D:/project/src/ocr/config.yaml"),  // OCR 配置路径
+///         log_directory: PathBuf::from("D:/project/log"),  // 正式日志根目录
 ///     })
 ///     Err("...")  // 后端路径或配置解析失败
 fn resolve_launch(app: &tauri::AppHandle) -> Result<LaunchConfig, String> {
@@ -321,6 +501,15 @@ fn resolve_launch(app: &tauri::AppHandle) -> Result<LaunchConfig, String> {
     if !config_directory.is_absolute() || !ocr_config_path.is_absolute() {
         return Err("BELTVISION_CONFIG_DIR 和 BELTVISION_OCR_CONFIG 必须使用绝对路径。".into());
     }
+
+    // 按运行模式确定正式日志根目录。
+    let log_directory = if cfg!(debug_assertions) {
+        working_directory.join("log")
+    } else {
+        app.path()
+            .app_log_dir()
+            .map_err(|error| error.to_string())?
+    };
     Ok(LaunchConfig {
         executable,
         virtual_environment_executable,
@@ -328,6 +517,7 @@ fn resolve_launch(app: &tauri::AppHandle) -> Result<LaunchConfig, String> {
         working_directory,
         config_directory,
         ocr_config_path,
+        log_directory,
     })
 }
 
@@ -391,8 +581,14 @@ pub fn run() {
             let allow_exit = Arc::new(AtomicBool::new(false));
             let exit_gate = allow_exit.clone();
 
-            // 解析启动配置并保存开发版诊断日志路径。
+            // 解析启动配置并保存正式日志根目录。
             let launch = resolve_launch(&handle);
+            let log_directory = launch
+                .as_ref()
+                .map(|configuration| configuration.log_directory.clone())
+                .map_err(|error| error.clone());
+
+            // 保存开发版专项诊断日志路径。
             let diagnostic_log_path = if cfg!(debug_assertions) {
                 launch.as_ref().ok().map(|configuration| {
                     configuration
@@ -420,6 +616,7 @@ pub fn run() {
                 supervisor: supervisor.clone(),
                 allow_exit,
                 diagnostic_log_path,
+                log_directory,
             });
             let _ = supervisor.start();
             Ok(())
@@ -430,6 +627,7 @@ pub fn run() {
             retry_backend,
             request_shutdown,
             open_evidence_folder,
+            open_abnormal_event_log,
             log_runtime_diagnostic
         ])
         .on_window_event(|window, event| {

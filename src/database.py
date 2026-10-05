@@ -374,7 +374,7 @@ class Database:
         machine_id: str = "",
         session_id: str | None = None,
         payload: dict | None = None,
-    ) -> None:
+    ) -> int:
         """保存业务事件或 Session 失败的异常记录。
 
         Args:
@@ -386,7 +386,7 @@ class Database:
 
         Returns:
             返回示例：
-                None  # 异常事件已经写入本地运行库
+                123  # 已写入本地运行库的异常事件主键
         """
         # 按事件或独立字段整理审计内容。
         event_payload = serialize_value(event) if event is not None else payload or {}
@@ -394,10 +394,28 @@ class Database:
         event_session_id = event.session_id if event is not None else session_id
 
         # 写入异常事件记录。
-        self.abnormal_event_repo.insert(
-            time.time(),
+        created_at = time.time()
+        abnormal_event_id = self.abnormal_event_repo.insert(
+            created_at,
             event_machine_id,
             event_session_id,
             reason,
             json.dumps(event_payload, ensure_ascii=False),
         )
+
+        # 使用入库时间生成可搜索的异常定位日志。
+        if logger.isEnabledFor(logging.INFO):
+            record = logger.makeRecord(
+                logger.name,
+                logging.INFO,
+                __file__,
+                0,
+                "异常事件已记录 abnormal_event_id=%s machine_id=%s session_id=%s reason=%s",
+                (abnormal_event_id, event_machine_id, event_session_id, reason),
+                None,
+                func="save_abnormal_event",
+            )
+            record.created = created_at
+            record.msecs = (created_at - int(created_at)) * 1000
+            logger.handle(record)
+        return abnormal_event_id

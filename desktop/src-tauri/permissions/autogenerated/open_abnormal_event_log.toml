@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-abnormal-event-log"
+description = "Enables the open_abnormal_event_log command without any pre-configured scope."
+commands.allow = ["open_abnormal_event_log"]
+
+[[permission]]
+identifier = "deny-open-abnormal-event-log"
+description = "Denies the open_abnormal_event_log command without any pre-configured scope."
+commands.deny = ["open_abnormal_event_log"]

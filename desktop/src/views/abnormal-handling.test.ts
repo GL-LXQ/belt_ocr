@@ -7,6 +7,10 @@ import { formatDate } from '../lib/format'
 import type { AbnormalEvent, Machine } from '../lib/types'
 import AbnormalView from './AbnormalView.vue'
 
+// 使用可控制完成时机的桌面命令替身。
+const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }))
+vi.mock('@tauri-apps/api/core', () => ({ invoke }))
+
 // 保留详情内容与关闭事件，替换浮层挂载容器。
 const DialogHarness = defineComponent({
   props: ['open', 'title'],
@@ -181,6 +185,7 @@ async function selectHandling(wrapper: VueWrapper, eventId = 31) {
 }
 
 beforeEach(() => {
+  invoke.mockReset().mockResolvedValue(undefined)
   configureApi('http://127.0.0.1:8765')
   vi.stubGlobal(
     'ResizeObserver',
@@ -251,6 +256,91 @@ afterEach(() => {
 })
 
 describe('异常事件人工处理', () => {
+  it('按历史记录的本地日期打开日志，并阻止重复点击', async () => {
+    // 使用本地午夜后的历史时间，确认没有按 UTC 或今天定位。
+    const recordedDate = new Date(2020, 0, 2, 0, 30)
+    serverEvents = [{ ...pendingEvent, created_at: recordedDate.getTime() / 1000 }]
+    let complete!: () => void
+    invoke.mockReturnValue(
+      new Promise<void>((resolve) => {
+        complete = resolve
+      }),
+    )
+    const { wrapper } = await mountPage()
+    await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+    await flushPromises()
+
+    // 在请求完成前连续点击，桌面命令只收到一次调用。
+    const button = wrapper
+      .get('[role="dialog"]')
+      .findAll('button')
+      .find((candidate) => candidate.text() === '打开相关日志')!
+    await button.trigger('click')
+    await button.trigger('click')
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('open_abnormal_event_log', {
+      logDate: '2020-01-02',
+    })
+    expect(button.attributes('disabled')).toBeDefined()
+    complete()
+    await flushPromises()
+    expect(button.attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
+  })
+
+  it('日志打开失败在详情内提示，下一次打开会清除错误', async () => {
+    invoke.mockRejectedValueOnce('该异常事件对应的日志文件不存在。')
+    const { wrapper } = await mountPage()
+    await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+    await flushPromises()
+    const button = wrapper
+      .get('[role="dialog"]')
+      .findAll('button')
+      .find((candidate) => candidate.text() === '打开相关日志')!
+    await button.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="dialog"]').text()).toContain('该异常事件对应的日志文件不存在。')
+    expect(button.attributes('disabled')).toBeUndefined()
+
+    // 第二次成功后保留详情并移除原错误。
+    await button.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="dialog"]').text()).not.toContain('该异常事件对应的日志文件不存在。')
+  })
+
+  it('切换详情后旧日志请求失败不会污染新事件', async () => {
+    serverEvents = [pendingEvent, otherEvent]
+    let rejectOpening!: (error: string) => void
+    invoke.mockReturnValueOnce(
+      new Promise<void>((_resolve, reject) => {
+        rejectOpening = reject
+      }),
+    )
+    const { wrapper } = await mountPage()
+    await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+    await flushPromises()
+    await wrapper
+      .get('[role="dialog"]')
+      .findAll('button')
+      .find((candidate) => candidate.text() === '打开相关日志')!
+      .trigger('click')
+
+    // 关闭旧详情并打开另一事件后再提交旧请求错误。
+    await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
+    await wrapper.get('[aria-label="查看异常事件 32"]').trigger('click')
+    await flushPromises()
+    rejectOpening('旧事件日志打开失败')
+    await flushPromises()
+    expect(wrapper.get('[role="dialog"]').text()).toContain(otherEvent.reason)
+    expect(wrapper.get('[role="dialog"]').text()).not.toContain('旧事件日志打开失败')
+    expect(
+      wrapper
+        .get('[role="dialog"]')
+        .findAll('button')
+        .find((candidate) => candidate.text() === '打开相关日志')!
+        .attributes('disabled'),
+    ).toBeUndefined()
+  })
+
   it('默认查询全部状态并展示待处理、已处理与详情处理时间', async () => {
     serverEvents = [pendingEvent, { ...otherEvent, handled_at: handledEvent.handled_at }]
     const { wrapper } = await mountPage()

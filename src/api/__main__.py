@@ -26,6 +26,7 @@ if str(SOURCE_DIRECTORY) not in sys.path:
 import uvicorn
 
 from src.api.app import create_app
+from src.logging_config import configure_runtime_logging
 
 
 class DesktopServer(uvicorn.Server):
@@ -196,6 +197,10 @@ def main() -> int:
     sys.stdout = sys.stderr
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
+    # 接入桌面指定目录或源码项目默认目录的正式运行日志。
+    log_directory = Path(os.environ.get("BELTVISION_LOG_DIRECTORY") or SOURCE_DIRECTORY.parent / "log")
+    runtime_handler = configure_runtime_logging(log_directory)
+
     # 将桌面指定的运行诊断日志追加到 UTF-8 文件。
     diagnostic_log_path = os.environ.get("BELTVISION_DIAGNOSTIC_LOG")
     if diagnostic_log_path:
@@ -241,7 +246,13 @@ def main() -> int:
     except (OSError, ValueError, TypeError) as error:
         logging.getLogger(__name__).error("后端启动失败：%s", error)
         return 2
+    except Exception:
+        logging.getLogger(__name__).exception("后端运行发生未预期异常")
+        return 2
     finally:
+        # 移除正式日志处理器并关闭文件。
+        logging.getLogger().removeHandler(runtime_handler)
+        runtime_handler.close()
         sys.stdout = output
 
 
