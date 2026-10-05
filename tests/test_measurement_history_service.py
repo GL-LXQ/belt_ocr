@@ -840,18 +840,39 @@ def test_existing_measurement_table_adds_review_columns_without_losing_records(
     with sqlite3.connect(database_path) as connection:
         connection.execute(
             "CREATE TABLE measurement_records (session_id TEXT PRIMARY KEY, "
-            "recognized_lines TEXT NOT NULL, needs_review INTEGER NOT NULL)"
-        )
-        connection.execute(
-            "INSERT INTO measurement_records VALUES (?, ?, ?)",
-            ("existing-session", '["原始文字"]', 1),
+            "machine_id TEXT NOT NULL, start_time TEXT NOT NULL, "
+            "finish_time TEXT NOT NULL, recognized_lines TEXT NOT NULL, "
+            "final_frequency_hz REAL, "
+            "measurement_frequencies TEXT NOT NULL DEFAULT '[]', "
+            "evidence_directory TEXT NOT NULL, "
+            "needs_review INTEGER NOT NULL DEFAULT 0, review_reason TEXT)"
         )
 
-        # 重复初始化时仅补齐缺失字段。
+        # 写入包含原始测量字段的旧记录。
+        connection.execute(
+            "INSERT INTO measurement_records "
+            "(session_id, machine_id, start_time, finish_time, recognized_lines, "
+            "evidence_directory, needs_review) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "existing-session",
+                "1",
+                "2026-09-27T08:00:00+00:00",
+                "2026-09-27T08:01:00+00:00",
+                '["原始文字"]',
+                "evidence/existing-session",
+                1,
+            ),
+        )
+
+        # 重复初始化已有测量表。
         MeasurementRecordRepo.create_table(connection)
         MeasurementRecordRepo.create_table(connection)
+
+        # 读取初始化后的表字段。
         table_columns = connection.execute("PRAGMA table_info(measurement_records)")
         columns = {column[1] for column in table_columns}
+
+        # 读取原始记录及补齐的复核字段。
         saved_record = connection.execute(
             "SELECT session_id, recognized_lines, needs_review, "
             "reviewed_at, reviewed_lines "

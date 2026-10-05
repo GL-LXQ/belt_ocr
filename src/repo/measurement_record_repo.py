@@ -44,14 +44,14 @@ class MeasurementRecordRepo:
 
     @staticmethod
     def create_table(connection: sqlite3.Connection) -> None:
-        """在现有连接中创建测量结果表并补齐复核字段。
+        """在现有连接中创建测量结果表并补齐复核字段和查询索引。
 
         Args:
             connection: 业务数据库初始化连接。
 
         Returns:
             返回示例：
-                None  # 测量结果表及人工复核字段已就绪
+                None  # 测量结果表、人工复核字段和查询索引已就绪
         """
         # 创建测量结果表。
         connection.execute("""
@@ -82,6 +82,18 @@ class MeasurementRecordRepo:
             connection.execute(
                 "ALTER TABLE measurement_records ADD COLUMN reviewed_lines TEXT"
             )
+
+        # 创建按结束时间和周期编号倒序查询的索引。
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_measurement_records_finish_session
+            ON measurement_records (finish_time DESC, session_id DESC)
+        """)
+
+        # 创建按机器筛选并按结束时间和周期编号倒序查询的索引。
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_measurement_records_machine_finish_session
+            ON measurement_records (machine_id, finish_time DESC, session_id DESC)
+        """)
 
     @staticmethod
     def serialize_record_values(record: MeasurementRecord) -> tuple[str | int | float | None, ...]:
