@@ -644,6 +644,7 @@ class MachineRuntime:
                 self.database.save_abnormal_event,
                 "频率读数缺少 Session ID",
                 event,
+                traceback_text=event.traceback_text,
             )
             return
 
@@ -857,7 +858,10 @@ class MachineRuntime:
             # 未识别的事件只记录异常，不参与当前测量。
             case _:
                 await run_blocking_operation(
-                    self.database.save_abnormal_event, "未知事件类型", event
+                    self.database.save_abnormal_event,
+                    "未知事件类型",
+                    event,
+                    traceback_text=event.traceback_text,
                 )
                 return
 
@@ -1435,7 +1439,10 @@ class MachineRuntime:
         # 本轮频率采集已经结束时，后续读数只记录为迟到数据。
         if session.frequency_state != FrequencyState.RUNNING:
             await run_blocking_operation(
-                self.database.save_abnormal_event, "迟到的频率读数", event
+                self.database.save_abnormal_event,
+                "迟到的频率读数",
+                event,
+                traceback_text=event.traceback_text,
             )
             return
 

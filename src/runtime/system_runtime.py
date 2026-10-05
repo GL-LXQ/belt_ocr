@@ -717,7 +717,10 @@ class SystemRuntime:
         # 未知机器的事件写入审计并记录日志后结束分发。
         if machine is None:
             await run_blocking_operation(
-                self.database.save_abnormal_event, "未知机器", event
+                self.database.save_abnormal_event,
+                "未知机器",
+                event,
+                traceback_text=event.traceback_text,
             )
             logger.warning("隔离未知机器事件 machine_id=%s", event.machine_id)
             return

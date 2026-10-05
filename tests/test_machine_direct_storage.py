@@ -1187,6 +1187,90 @@ def test_abnormal_event_accepts_event_and_session_fields(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_traceback", [False, True])
+@pytest.mark.parametrize(
+    ("event_type", "machine_id", "event_session_id", "expected_reason"),
+    [
+        (EventType.CAPTURE_FAILED, "unknown-machine", "session-1", "未知机器"),
+        (EventType.FREQUENCY_MEASURED, "1", None, "频率读数缺少 Session ID"),
+        ("FutureEvent", "1", "session-1", "未知事件类型"),
+        (EventType.FREQUENCY_MEASURED, "1", "session-1", "迟到的频率读数"),
+    ],
+)
+async def test_direct_event_audit_separates_traceback(
+    tmp_path: Path,
+    has_traceback: bool,
+    event_type: EventType | str,
+    machine_id: str,
+    event_session_id: str | None,
+    expected_reason: str,
+) -> None:
+    """验证整事件审计将技术堆栈单独保存并从列表业务上下文中排除。
+
+    Args:
+        tmp_path: 测试数据库目录。
+        has_traceback: 是否携带真实异常堆栈。
+        event_type: 触发直接审计的事件类型。
+        machine_id: 事件所属机器编号。
+        event_session_id: 事件所属周期编号。
+        expected_reason: 对应审计路径的异常原因。
+
+    Returns:
+        None  # 详情及处理响应保留堆栈，列表和业务上下文不携带堆栈
+    """
+    from logging_config import format_exception_traceback
+    from service.abnormal_event_service import AbnormalEventService
+
+    # 为审计事件准备真实异常堆栈或空值。
+    traceback_text = None
+    if has_traceback:
+        try:
+            raise RuntimeError("直接审计的真实故障")
+        except RuntimeError as error:
+            traceback_text = format_exception_traceback(error)
+
+    # 建立已结束频率采集但仍在运行的测试周期。
+    evidence_frame = create_frame("session-1", "frame-1", b"image-one")
+    machine, database, session, _, _ = create_machine(tmp_path, (evidence_frame,))
+    session.frequency_state = FrequencyState.SUCCESS
+    payload = FrequencyMeasurement("session-1", "meter-1", 60.0)
+    event = RuntimeEvent(event_type, machine_id, event_session_id, payload, traceback_text=traceback_text)
+    service = AbnormalEventService(database.abnormal_event_repo)
+    try:
+        # 从系统或机器的真实事件入口触发对应审计路径。
+        if machine_id == "unknown-machine":
+            runtime = SystemRuntime(machine.config)
+            runtime.database = database
+            await runtime.publish_event(event)
+            assert runtime.failure is None
+        else:
+            await machine.handle_event(event)
+        machine.on_system_failure.assert_not_called()
+        assert session.state == SessionState.RUNNING
+
+        # 详情和处理状态响应保留专用堆栈字段。
+        detail = service.get_event(1)["event"]
+        assert detail["reason"] == expected_reason
+        assert detail["traceback_text"] == traceback_text
+        handled_event = service.set_handling_status(1, "handled")["event"]
+        assert handled_event["traceback_text"] == traceback_text
+
+        # 分页列表仅返回原有业务上下文，保留事件身份及频率字段。
+        listed_event = service.list_events(page=1)["events"][0]
+        assert "traceback_text" not in listed_event
+        assert listed_event["payload_json"] == detail["payload_json"]
+        event_payload = json.loads(listed_event["payload_json"])
+        assert "traceback_text" not in event_payload
+        assert "acknowledgement" not in event_payload
+        assert event_payload["event_id"] == event.event_id
+        assert event_payload["machine_id"] == machine_id
+        assert event_payload["session_id"] == event_session_id
+        assert event_payload["payload"]["value_hz"] == 60.0
+    finally:
+        database.close()
+
+
+@pytest.mark.asyncio
 async def test_empty_capture_fails_and_waits_for_close(tmp_path: Path) -> None:
     """确认无采集帧时审计失败并保留尚未关闭的周期。
 

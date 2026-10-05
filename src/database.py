@@ -63,12 +63,12 @@ def serialize_value(value):
                 "session_id": "session-1",  # 测量周期编号
             }
     """
-    # 数据类逐字段转换，跳过不入库的处理回执字段。
+    # 数据类逐字段转换，跳过处理回执和独立保存的技术堆栈。
     if dataclasses.is_dataclass(value):
         return {
             attribute.name: serialize_value(getattr(value, attribute.name))
             for attribute in dataclasses.fields(value)
-            if attribute.name != "acknowledgement"
+            if attribute.name not in {"acknowledgement", "traceback_text"}
         }
 
     # 字典按键转字符串后逐项转换。
