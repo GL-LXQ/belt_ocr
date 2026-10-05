@@ -364,23 +364,42 @@ describe('历史记录紧凑证据预览', () => {
     expect(wrapper.get('.evidence-filename').text()).toBe('frame-1.jpg')
   })
 
-  it('原生文件夹按钮仅按周期标识调用，并显示系统错误', async () => {
+  it.each([new Error('目录打开失败'), '目录打开失败'])(
+    '原生文件夹按钮仅按周期标识调用，并显示系统错误：%s',
+    async (failure) => {
+      desktop.native = true
+      desktop.invoke.mockRejectedValueOnce(failure)
+      const sessionId = 'session/with spaces'
+      const wrapper = mountViewer({ sessionId, compact: true })
+      await flushPromises()
+      const button = wrapper.get('.evidence-folder-button')
+      expect(button.attributes('aria-label')).toBe('打开证据文件夹')
+      expect(button.text()).toBe('')
+      expect(requests[0]!.url.pathname).toContain('session%2Fwith%20spaces')
+      await button.trigger('click')
+      await flushPromises()
+      expect(desktop.invoke).toHaveBeenCalledWith('open_evidence_folder', { sessionId })
+      expect(wrapper.get('[role="alert"]').text()).toBe('目录打开失败')
+      await button.trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    },
+  )
+
+  it('测量证据弹窗保留桌面命令的字符串错误', async () => {
+    // 模拟桌面命令返回目录打开失败。
     desktop.native = true
-    desktop.invoke.mockRejectedValueOnce(new Error('目录打开失败'))
-    const sessionId = 'session/with spaces'
-    const wrapper = mountViewer({ sessionId, compact: true })
+    desktop.invoke.mockRejectedValueOnce('无法打开系统文件管理器：拒绝访问。')
+    const wrapper = mountViewer()
     await flushPromises()
-    const button = wrapper.get('.evidence-folder-button')
-    expect(button.attributes('aria-label')).toBe('打开证据文件夹')
-    expect(button.text()).toBe('')
-    expect(requests[0]!.url.pathname).toContain('session%2Fwith%20spaces')
-    await button.trigger('click')
+
+    // 点击图片管理弹窗的目录按钮并核对错误原文。
+    await wrapper.get('.evidence-toolbar .button').trigger('click')
     await flushPromises()
-    expect(desktop.invoke).toHaveBeenCalledWith('open_evidence_folder', { sessionId })
-    expect(wrapper.get('[role="alert"]').text()).toBe('目录打开失败')
-    await button.trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(desktop.invoke).toHaveBeenCalledWith('open_evidence_folder', {
+      sessionId: 'session-one',
+    })
+    expect(wrapper.get('[role="alert"]').text()).toBe('无法打开系统文件管理器：拒绝访问。')
   })
 
   it.each([

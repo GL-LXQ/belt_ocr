@@ -67,7 +67,15 @@ export function query(values: Record<string, string | number | undefined>) {
   })
   return `?${parameters.toString()}`
 }
-/** 整理界面可显示的错误。Args: 错误对象。Returns: 中文错误文字。 */
+/**
+ * 整理接口和桌面命令返回的错误文字。
+ * Args:
+ *   error: Error 对象、桌面命令返回的字符串或未知错误。
+ * Returns:
+ *   '证据目录不可用。' // 原始错误信息；未知错误显示默认提示
+ */
 export function errorText(error: unknown) {
-  return error instanceof Error ? error.message : '操作失败，请重试。'
+  if (error instanceof Error) return error.message
+  if (typeof error === 'string' && error.trim()) return error
+  return '操作失败，请重试。'
 }

@@ -6,6 +6,7 @@ use serde::Deserialize;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
+#[cfg(not(target_os = "windows"))]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -80,6 +81,98 @@ struct EvidenceResponse {
     data: Option<EvidenceDirectory>,
 }
 
+/// 通过 Windows Shell 打开已由后端核验的证据目录。
+///
+/// Args:
+///     directory: 后端核验且已规范化的绝对目录路径。
+///
+/// Returns:
+///     Ok(())  // Windows Shell 已完成目录打开请求
+///     Err("无法打开证据目录：...")  // Windows 返回的具体失败信息
+#[cfg(target_os = "windows")]
+fn open_windows_evidence_directory(directory: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    // 将目录路径转换为 Windows 使用的宽字符串。
+    let directory_path: Vec<u16> = directory.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut request = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: windows_sys::core::w!("open"),
+        lpFile: directory_path.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+
+    // 初始化当前工作线程的 COM 环境。
+    let initialization = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    if initialization < 0 {
+        return Err(format!(
+            "无法初始化文件夹打开服务（HRESULT 0x{initialization:08X}）。"
+        ));
+    }
+
+    // 等待 Shell 接收目录打开请求，并保存系统错误。
+    let opened = unsafe { ShellExecuteExW(&mut request) };
+    let result = if opened == 0 {
+        Err(format!(
+            "无法打开证据目录：{}",
+            std::io::Error::last_os_error()
+        ))
+    } else {
+        Ok(())
+    };
+
+    // 释放当前工作线程的 COM 环境。
+    unsafe { CoUninitialize() };
+    result
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod evidence_directory_tests {
+    /// 验证系统无法打开目录时保留明确的失败结果。
+    ///
+    /// Args:
+    ///     无外部参数。
+    ///
+    /// Returns:
+    ///     ()  // 不存在的中文目录返回系统错误
+    #[test]
+    fn reports_shell_failure_for_missing_directory() {
+        // 创建尚不存在的中文目录路径。
+        let directory = std::env::temp_dir().join(format!(
+            "belt-evidence-不存在的目录-{}",
+            rand::random::<u64>()
+        ));
+
+        // 调用系统接口并核对错误信息。
+        let result = super::open_windows_evidence_directory(&directory);
+        let message = result.expect_err("不存在的证据目录不能报告打开成功");
+        assert!(message.starts_with("无法打开证据目录："), "{message}");
+    }
+}
+
+/// 查询当前测量的证据目录并交给系统文件管理器打开。
+///
+/// Args:
+///     session_id: 请求查看的测量周期编号。
+///     state: 保存鉴权后端连接的桌面状态。
+///
+/// Returns:
+///     Ok(())  // 目录打开请求已提交
+///     Err("证据目录不可用。")  // 目录查询或系统打开失败的具体提示
 #[tauri::command]
 async fn open_evidence_folder(
     session_id: String,
@@ -126,24 +219,26 @@ async fn open_evidence_folder(
         }
         let directory = dunce::canonicalize(directory).map_err(|_| "无法访问证据目录。")?;
 
-        // 使用固定系统文件管理器，不接收命令、参数或任意用户路径。
+        // 通过 Windows Shell 打开核验后的目录。
         #[cfg(target_os = "windows")]
-        let mut opener = {
-            let windows = std::env::var_os("SystemRoot").ok_or("找不到 Windows 系统目录。")?;
-            Command::new(PathBuf::from(windows).join("explorer.exe"))
-        };
-        #[cfg(target_os = "macos")]
-        let mut opener = Command::new("/usr/bin/open");
-        #[cfg(target_os = "linux")]
-        let mut opener = Command::new("xdg-open");
-        let mut child = opener
-            .arg(directory)
-            .spawn()
-            .map_err(|error| format!("无法打开系统文件管理器：{error}"))?;
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(())
+        return open_windows_evidence_directory(&directory);
+
+        // 其他平台使用固定系统文件管理器。
+        #[cfg(not(target_os = "windows"))]
+        {
+            #[cfg(target_os = "macos")]
+            let mut opener = Command::new("/usr/bin/open");
+            #[cfg(target_os = "linux")]
+            let mut opener = Command::new("xdg-open");
+            let mut child = opener
+                .arg(directory)
+                .spawn()
+                .map_err(|error| format!("无法打开系统文件管理器：{error}"))?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
     })
     .await
     .map_err(|error| error.to_string())?

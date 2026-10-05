@@ -54,7 +54,15 @@ cd ..
 - 相机曝光、增益和频闪线路／信号源；串口、Modbus 参数和机器到 DI 的映射。仓库值不是现场通用值，启用机器须绑定互不重复的非负整数通道。
 - 开发验证使用独立配置与临时数据库，不对现场配置或数据库运行测试。可在启动前用绝对路径环境变量 `BELTVISION_CONFIG_DIR`、`BELTVISION_OCR_CONFIG` 指向操作者选择的独立配置。
 
-从桌面目录启动开发版，Rust 会使用仓库 `.venv` 中的 Python：
+Windows 开发版可双击仓库根目录的 `start-desktop.cmd` 启动，或在仓库根目录执行：
+
+```powershell
+.\start-desktop.cmd
+```
+
+脚本会将 Rust 编译产物固定保存到 `%LOCALAPPDATA%\BeltVision\cargo-target`，后续启动复用编译缓存。启动后保持终端窗口打开；退出时先关闭应用，等待后端清理完成。脚本运行失败会保留错误信息。该构建目录应位于普通完整性级别的本地目录；带有低完整性标签的 EXE 会被 Windows 降权运行，可能导致“打开目录”被拒绝。
+
+其他平台从桌面目录启动开发版。Rust 会使用仓库 `.venv` 中的 Python：
 
 ```powershell
 cd desktop
