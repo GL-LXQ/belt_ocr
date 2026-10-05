@@ -541,12 +541,13 @@ class SystemRuntime:
                 # 清空旧 DI 状态。
                 self.io_previous_states.clear()
 
-                # 中断仍未收到 CLOSE 的机器周期。
-                for machine_id, machine in self.machines.items():
-                    cycle = machine.active_cycle
-                    # 中断会写入关闭时间，此判断同时保证一次断线只通知一次。
-                    if cycle is not None and cycle.capture_stop_time is None:
-                        await self.send_signal(EventType.IO_INTERRUPTED, machine_id)
+                # 同时向所有未关闭的机器周期发送中断信号。
+                async with asyncio.TaskGroup() as signal_tasks:
+                    for machine_id, machine in self.machines.items():
+                        cycle = machine.active_cycle
+                        # 中断会写入关闭时间，此判断同时保证一次断线只通知一次。
+                        if cycle is not None and cycle.capture_stop_time is None:
+                            signal_tasks.create_task(self.send_signal(EventType.IO_INTERRUPTED, machine_id))
 
                 # 按重连间隔等待下一轮读取。
                 await asyncio.sleep(self.config.modbus_reconnect_interval_ms / 1000)
@@ -578,7 +579,8 @@ class SystemRuntime:
             logger.debug("IO响应数量不足，已忽略本次读取，需要 %s 个，实际 %s 个", input_count, len(states))
             return
 
-        # 按机器绑定通道逐一处理初始状态或状态变化。
+        # 收集同一份 DI 状态中发生变化的机器信号。
+        changed_signals = []
         for machine_id, machine in self.machines.items():
             channel = self.config.io_machine_channels[machine_id]
             current_state = bool(states[channel])
@@ -614,12 +616,20 @@ class SystemRuntime:
                     datetime.now(timezone.utc).isoformat(),
                 )
 
-                if current_state:
-                    await self.handle_start(machine_id)
-                else:
-                    await self.handle_close(machine_id)
+                changed_signals.append((machine_id, channel, current_state))
+                continue
 
-            # 登记本次有效状态。
+            # 登记未触发机器信号的有效状态。
+            self.io_previous_states[channel] = current_state
+
+        # 同时发送各机器的变化信号，并等待本批回执全部结束。
+        async with asyncio.TaskGroup() as signal_tasks:
+            for machine_id, channel, current_state in changed_signals:
+                signal_handler = self.handle_start if current_state else self.handle_close
+                signal_tasks.create_task(signal_handler(machine_id))
+
+        # 本批信号全部成功后登记对应通道的新状态。
+        for machine_id, channel, current_state in changed_signals:
             self.io_previous_states[channel] = current_state
 
     async def handle_start(self, machine_id: str) -> None:
