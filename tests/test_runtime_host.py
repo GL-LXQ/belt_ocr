@@ -966,6 +966,7 @@ async def test_host_exit_interrupts_real_ocr_initialization(tmp_path, isolated_o
     """
     from test_ocr_process import create_manager, wait_for_file
 
+    # 创建会停在初始化阶段的真实 OCR 进程及宿主。
     manager = create_manager(tmp_path, "init_hang")
     runtime = InitializingOcrRuntime(manager)
     host = create_host(tmp_path, runtime)
@@ -984,6 +985,7 @@ async def test_host_exit_interrupts_real_ocr_initialization(tmp_path, isolated_o
         assert loader_release.wait(3)
         return object()
 
+    # 按场景暂停配置加载，或直接进入 OCR 初始化。
     if before_creation:
         host.configuration_loader = load_after_release
     await host.start()
@@ -992,6 +994,8 @@ async def test_host_exit_interrupts_real_ocr_initialization(tmp_path, isolated_o
             await wait_until(loader_entered.is_set)
         else:
             await asyncio.to_thread(wait_for_file, tmp_path / "initialized")
+
+        # 请求退出，再放行配置加载，核对退出请求没有丢失。
         shutdown = asyncio.create_task(host.shutdown())
         await asyncio.sleep(0)
         loader_release.set()
@@ -1195,7 +1199,7 @@ async def test_machine_baseline_is_read_under_hardware_ownership(tmp_path, isola
 
 @pytest.mark.asyncio
 async def test_reclaimed_failed_cycle_keeps_terminal_metadata(tmp_path):
-    """真实周期回收入口在轮询前结束时仍交付全部终态字段。
+    """确认周期在下次轮询前回收时，快照仍保留其最终状态字段。
 
     Args:
         tmp_path: pytest 临时目录。
@@ -1204,6 +1208,8 @@ async def test_reclaimed_failed_cycle_keeps_terminal_metadata(tmp_path):
         None  # 最后错误、结束时间和频率不会被快速回收丢失
     """
     from src.runtime.machine_runtime import CycleContext, MachineRuntime
+
+    # 创建一个可以立即回收的失败周期和真实宿主回调。
     host = create_host(tmp_path, FakeRuntime())
     host.loop = asyncio.get_running_loop()
     await host.refresh_machines()
@@ -1230,12 +1236,16 @@ async def test_reclaimed_failed_cycle_keeps_terminal_metadata(tmp_path):
         ProgressStage.IMAGE_CAPTURE,
         ProgressStatus.FAILED,
     )
+
+    # 设置周期最终结果，并在宿主下次轮询前释放周期。
     session.state = SessionState.FAILED
     session.errors = ["本轮未采集到图像"]
     session.finish_time = "finish"
     session.final_frequency = SimpleNamespace(value_hz=42.5)
     machine.release_finished_session(session.session_id)
     await asyncio.sleep(0)
+
+    # 核对回调已保存最终字段，且机器容量已释放。
     result = host.snapshot()["sessions"][0]
     assert result["state"] == "FAILED"
     assert result["errors"] == ["本轮未采集到图像"]

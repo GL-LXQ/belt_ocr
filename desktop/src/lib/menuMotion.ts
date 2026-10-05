@@ -6,6 +6,7 @@ import { nextTick } from 'vue'
  * Returns: undefined // 下一次 DOM 更新后聚焦对应入口或已重开的菜单
  */
 export function syncDropdownMotionFocus(event: KeyboardEvent | MouseEvent) {
+  // 区分 Escape 关闭与点击、方向键打开，找到对应菜单和入口。
   const keyboard = event instanceof KeyboardEvent
   const closing = keyboard && event.key === 'Escape'
   if (keyboard && !closing && !['Enter', ' ', 'ArrowDown'].includes(event.key)) return
@@ -30,6 +31,7 @@ export function syncDropdownMotionFocus(event: KeyboardEvent | MouseEvent) {
       document.querySelector('.dialog-panel[data-state="open"]')
     )
       return
+    // 关闭时将焦点还给入口，重新打开时将焦点放回菜单。
     if (closing) {
       if (
         menu.dataset.state === 'closed' &&

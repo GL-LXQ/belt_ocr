@@ -91,14 +91,17 @@ watch(record, (value) => {
  * Returns: Promise<void>；保存成功后刷新当前详情和历史列表，失败保留草稿。
  */
 async function completeReview(useEditedText: boolean) {
+  // 检查记录是否可复核，并保存本次详情编号和提交文字。
   if (!record.value || !draft.value || !pending.value || saving.value) return
   const id = record.value.session_id
   const currentDetail = detailSequence
   const editedText = useEditedText ? draft.value.text : null
+  // 禁用重复提交并清除上次保存提示。
   saving.value = true
   saveError.value = ''
   saveMessage.value = ''
   try {
+    // 提交人工文字；文字为 null 时确认原识别结果。
     await api(`/records/${encodeURIComponent(id)}/review`, {
       method: 'POST',
       body: JSON.stringify({ edited_text: editedText }),
@@ -111,6 +114,7 @@ async function completeReview(useEditedText: boolean) {
       detail.data.value = null
       await readDetail()
     }
+    // 按当前筛选刷新历史列表。
     await load()
   } catch (failure) {
     if (selectedId.value === id && currentDetail === detailSequence)

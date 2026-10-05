@@ -43,10 +43,12 @@ const stateMessages: Record<string, string> = {
  * Returns: Promise<void>；仅当前请求更新列表。
  */
 async function load(target = page.value, index = 0) {
+  // 检查当前预览是否可用，并设置目标页和图片位置。
   if (!props.active || !viewActive.value || !props.sessionId) return
   page.value = target
   selected.value = index
   zoom.value = 1
+  // 清空旧列表后读取新页，过期请求不会更新当前预览。
   const result = await request.run(
     (signal) =>
       api<EvidencePage>(
@@ -55,6 +57,7 @@ async function load(target = page.value, index = 0) {
       ),
     true,
   )
+  // 向前跨页时选中上一页最后一张图片。
   if (result && index < 0) selected.value = Math.max(0, result.images.length - 1)
 }
 /**
@@ -115,6 +118,7 @@ function closeExpanded(open: boolean) {
   if (page.value !== 1 || !data.value) void load(1)
 }
 
+// 切换测量周期或显示状态时取消旧请求，重新准备第一页预览。
 watch(
   () => [props.sessionId, props.active],
   () => {

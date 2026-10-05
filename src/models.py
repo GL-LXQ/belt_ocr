@@ -38,7 +38,7 @@ PublishEvent = Callable[[RuntimeEvent], Awaitable[None]]
 
 @dataclass(frozen=True)
 class MeasurementFrame:
-    """为相机原始帧登记本轮 MeasurementSession 和采集身份。"""
+    """保存原始相机帧及其测量周期、采集编号和接收时间。"""
 
     session_id: str  # 本帧所属的测量周期编号
     capture_id: str  # 本轮采集编号，用于生成图片编号
@@ -51,10 +51,10 @@ class MeasurementFrame:
 
 @dataclass(frozen=True)
 class FrequencyMeasurement:
-    """频率仪交付的一条有效频率读数。"""
+    """保存当前测量周期收到的一条有效频率读数。"""
 
     session_id: str  # 读数所属的测量周期编号
-    frequency_meter_serial: str  # 交付本读数的频率仪序列号
+    frequency_meter_serial: str  # 产生本读数的频率仪序列号
     value_hz: float  # 读数频率，单位赫兹
 
 
@@ -89,12 +89,12 @@ class MeasurementSession:
     start_time: str  # 本轮创建时的 UTC 时间
     capture_start_time: float  # 本轮相机采集图片的起始时间，受理 START 时记录，单调时钟秒数
     capture_stop_time: float | None = None  # 本轮相机采集图片的停止截止时间，关闭或中断时记录，单调时钟秒数
-    finish_time: str | None = None  # 本轮结算时的 UTC 时间
+    finish_time: str | None = None  # 本轮处理结束时的 UTC 时间
     state: SessionState = SessionState.RUNNING  # 本轮任务的整体处理状态
     capture_summary: dict = field(default_factory=dict)  # 本轮相机采集汇总，包含帧数、耗时和错误信息
     ocr_state: OCRState = OCRState.WAITING  # 本轮文字识别状态
     ocr_result: OCRResult | None = None  # 本轮终选后的文字与图片
     measurement_frequencies: list[FrequencyMeasurement] = field(default_factory=list)  # 本轮收到的频率明细
     frequency_state: FrequencyState = FrequencyState.RUNNING  # 频率采集生命周期，仅 RUNNING 接收读数
-    final_frequency: FrequencyMeasurement | None = None  # 本轮结算选定的最终频率
+    final_frequency: FrequencyMeasurement | None = None  # 本轮频率采集结束时选定的最终频率
     errors: list[str] = field(default_factory=list)  # 本轮累计的错误原因

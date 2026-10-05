@@ -148,7 +148,7 @@ class TextRecognizer:
         return self.ocr_process.has_pending_operation(machine_id, session_id)
 
     def detach_failed_operation(self, error):
-        """在 OCR 回收失败后结束业务等待并保留实际资源。
+        """在 OCR 清理失败后停止业务等待，实际线程继续保留到执行结束。
 
         Args:
             error: OCR 清理错误。
@@ -280,7 +280,7 @@ class TextRecognizer:
                 camera_frame=frame,
             ))
 
-        # 将整理后的帧转为元组，并筛选需要进入 OCR 的帧。
+        # 筛选需要进入 OCR 的测量帧。
         measurement_frames = tuple(measurement_frames)
         qualified_frames = self.select_qualified_frames(measurement_frames)
         return measurement_frames, qualified_frames
@@ -376,7 +376,7 @@ class TextRecognizer:
                 )
         """
 
-        # 调用 OCR 子进程 识别本轮全部合格帧。
+        # 调用 OCR 子进程识别本轮全部合格帧。
         image_results = self.recognize_images(
             [frame.camera_frame for frame in qualified_frames],
             frame_ids=[frame.frame_id for frame in qualified_frames],
@@ -437,7 +437,7 @@ class TextRecognizer:
                 review_reason=review_reason,
             )
 
-        # 生成并返回本轮 OCRResult。
+        # 返回最终文字及其证据，需要复核时保留全部原图。
         return OCRResult(
             recognized_lines=recognized_lines,
             selected_frames=selected_frames,
@@ -479,7 +479,6 @@ class TextRecognizer:
                     ),
                 )
         """
-        # 当前未实现帧过滤，直接返回全部帧。
         return frames
 
     def recognize_images(self, camera_frames: list[CameraFrame], *, frame_ids=None) -> list[dict]:
@@ -624,7 +623,7 @@ class TextRecognizer:
         for character_length in (20, 3, 2):
             candidates = candidates_by_length.get(character_length, [])
 
-            # 当前类别没有任何候选。
+            # 当前类别没有候选时记录复核原因。
             if not candidates:
                 logger.debug("%s字符文字没有候选，人工复核", character_length)
                 review_reasons.append(f"没有可靠的 {character_length} 位文字")
@@ -639,7 +638,7 @@ class TextRecognizer:
                     if re.fullmatch(pattern, candidate["recognized_text"])
                 ]
 
-                # 当前类别有候选，但没有一个符合格式要求。
+                # 候选均不符合格式时记录复核原因。
                 if not candidates:
                     logger.debug("%s字符文字没有格式正确的候选，人工复核", character_length)
                     review_reasons.append(f"没有格式正确的 {character_length} 位文字")
@@ -662,7 +661,7 @@ class TextRecognizer:
                 key=lambda candidate: candidate["confidence"],
             )
 
-            # 最高置信度仍低于最低要求。
+            # 最高置信度仍不足时记录复核原因。
             if best_candidate["confidence"] < minimum_confidence:
                 logger.debug("%s字符文字没有可靠候选，人工复核", character_length)
                 review_reasons.append(f"{character_length} 位文字最高置信度不足")
@@ -705,7 +704,7 @@ class TextRecognizer:
                 reliable_eight_candidates
             )
 
-            # 从最终 8 字符文字中选出置信度最高的一条，并将它的来源图片作为这一类别的共同证据。
+            # 选择最高置信度的 8 字符结果图片作为本类别的共同证据。
             best_eight_candidate = max(
                 eight_winners, key=lambda candidate: candidate["confidence"]
             )

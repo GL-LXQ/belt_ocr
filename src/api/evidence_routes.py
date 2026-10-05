@@ -91,7 +91,7 @@ def create_evidence_router(service: MeasurementRecordService | None = None) -> A
         page: int = Query(1, ge=1),
         page_size: int = Query(24, ge=1, le=100),
     ):
-        """枚举当前目录并只返回当前页文件身份。
+        """读取证据目录，并返回当前页的图片编号、文件名和访问地址。
 
         Args:
             session_id: 测量周期编号。
@@ -110,6 +110,8 @@ def create_evidence_router(service: MeasurementRecordService | None = None) -> A
         # 目录异常时不伪造图片数量，成功枚举后才显示现存数量。
         count = len(files) if state in ("available", "no_jpg") else None
         total_pages = max(1, (len(files) + page_size - 1) // page_size)
+
+        # 生成当前页的原图和缩略图访问地址。
         images = []
         for image in files[(page - 1) * page_size:page * page_size]:
             url = f"/api/v1/records/{quote(session_id, safe='')}/images/{image.image_id}"
@@ -147,7 +149,7 @@ def create_evidence_router(service: MeasurementRecordService | None = None) -> A
 
     @router.get("/records/{session_id}/images/{image_id}")
     def read_evidence_image(session_id: str, image_id: str, request: Request, thumbnail: bool = False):
-        """按不透明图片身份读取缩略图或流式原图。
+        """按服务生成的图片编号返回缩略图或分块读取的原图。
 
         Args:
             session_id: 测量周期编号。
@@ -166,12 +168,14 @@ def create_evidence_router(service: MeasurementRecordService | None = None) -> A
         headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
         if thumbnail:
             try:
-                # 保持 Pillow 解压上限，缩略图最大边长为 640 像素。
+                # 限制同时解码的图片数量，并保留 Pillow 解压大小检查。
                 with image_file, THUMBNAIL_SLOTS, warnings.catch_warnings():
                     warnings.simplefilter("error", Image.DecompressionBombWarning)
                     with Image.open(image_file) as source:
                         if source.format != "JPEG":
                             raise UnidentifiedImageError("证据不是 JPEG 图片。")
+
+                        # 生成最大边长为 640 像素的 JPEG 缩略图。
                         source.thumbnail((640, 640))
                         buffer = BytesIO()
                         source.convert("RGB").save(buffer, format="JPEG", quality=82)
@@ -181,7 +185,7 @@ def create_evidence_router(service: MeasurementRecordService | None = None) -> A
 
         # 原图分块读取，不在服务端缓存完整图片。
         def iterate_image():
-            """逐块交付已固定句柄的图片并释放文件。
+            """从已打开的文件逐块读取图片，结束后关闭文件。
 
             Args:
                 无。

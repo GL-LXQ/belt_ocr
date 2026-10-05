@@ -1,4 +1,4 @@
-"""通过 FastAPI 复用现有业务服务并托管独立监测生命周期。"""
+"""创建 FastAPI 接口，并管理共享业务服务和后台监测。"""
 
 import asyncio
 from contextlib import asynccontextmanager, closing
@@ -87,7 +87,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
-        """建立服务依赖，并在 API 生命周期结束前等待现场清理。
+        """初始化共享服务，并在 API 退出前等待设备资源释放。
 
         Args:
             application: 当前 FastAPI 应用。
@@ -118,7 +118,7 @@ def create_app(
                         MachineRepo.create_table(connection)
                         MeasurementRecordRepo.create_table(connection)
 
-                # 初始化缺省异常事件服务使用的恢复表。
+                # 初始化异常事件服务使用的运行数据库表。
                 if abnormal_event_service is None:
                     recovery_path.parent.mkdir(parents=True, exist_ok=True)
                     with closing(sqlite3.connect(recovery_path)) as connection, connection:
@@ -158,6 +158,7 @@ def create_app(
             # 在应用退出时等待运行资源释放。
             await shared_runtime_host.shutdown()
 
+    # 创建 API 应用并接入本机会话认证。
     application = FastAPI(title="BeltVision 本机接口", version="1.0.0", lifespan=lifespan)
     application.state.session_token = session_token
     application.add_middleware(LocalSessionMiddleware, token=session_token, allowed_origins=allowed_origins)
@@ -203,6 +204,8 @@ def create_app(
         logger.error("API 请求处理失败", exc_info=(type(error), error, error.__traceback__))
         response = make_response(Result.error("服务处理失败，请查看本机日志后重试。"), 500)
         response.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+        # 为可信来源保留跨域响应头，使页面可以读取错误提示。
         origin = request.headers.get("origin")
         if origin in allowed_origins:
             response.headers.update({"Access-Control-Allow-Origin": origin, "Vary": "Origin"})
@@ -234,7 +237,7 @@ def create_app(
 
     @application.get("/api/v1/events")
     async def events(request: Request):
-        """建立有界 SSE 订阅，连接和重连均从完整快照开始。
+        """订阅实时状态，连接和重连时先发送完整快照。
 
         Args:
             request: 当前已认证请求，Last-Event-ID 可由客户端发送。
@@ -259,6 +262,7 @@ def create_app(
             """
             try:
                 while not await request.is_disconnected():
+                    # 等待状态变化，长时间无变化时发送保活消息。
                     try:
                         snapshot = await asyncio.wait_for(queue.get(), timeout=15)
                     except asyncio.TimeoutError:
@@ -266,10 +270,13 @@ def create_app(
                         continue
                     if snapshot is None:
                         break
+
+                    # 将完整快照编码为 SSE 事件。
                     content = ApiResult[RuntimeSnapshot](success=True, data=snapshot).model_dump(mode="json")
                     payload = json.dumps(content, ensure_ascii=False, separators=(",", ":"))
                     yield f"id: {snapshot['sequence']}\nevent: snapshot\ndata: {payload}\n\n".encode()
             finally:
+                # 连接结束后移除本次订阅。
                 host.unsubscribe(queue)
         return StreamingResponse(
             stream_snapshots(),
@@ -319,7 +326,7 @@ def create_app(
     application.include_router(create_measurement_record_router(), prefix="/api/v1")
     application.include_router(create_abnormal_event_router(), prefix="/api/v1")
 
-    # 配置路由按请求取得共享服务，保存继续经过运行写入准入。
+    # 登记配置接口，保存请求仍需检查监测是否已停止。
     application.include_router(create_configuration_router(), prefix="/api/v1")
 
     # 证据路由按请求取得当前服务，复用统一认证与异常处理。

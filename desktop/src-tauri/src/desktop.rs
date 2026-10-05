@@ -141,6 +141,7 @@ async fn open_evidence_folder(
     session_id: String,
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
+    // 读取当前后端连接并检查周期编号。
     let connection = state.supervisor.connection()?;
     if session_id.is_empty() || session_id.len() > 200 || session_id.contains(['/', '\\', '\0']) {
         return Err("周期编号无效。".into());
@@ -155,6 +156,7 @@ async fn open_evidence_folder(
             .pop_if_empty()
             .push(&session_id)
             .push("evidence-directory");
+        // 通过无代理的鉴权请求读取证据目录。
         let client = reqwest::blocking::Client::builder()
             .no_proxy()
             .timeout(std::time::Duration::from_secs(10))
@@ -171,6 +173,7 @@ async fn open_evidence_folder(
                 response.status()
             ));
         }
+        // 检查返回的绝对目录存在，并解析为系统路径。
         let response: EvidenceResponse = response.json().map_err(|_| "证据目录响应无效。")?;
         let directory = response
             .data
@@ -580,6 +583,7 @@ pub fn run() {
             open_abnormal_event_log
         ])
         .on_window_event(|window, event| {
+            // 用户关闭窗口时先请求后端清理，清理结束前保留窗口。
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<DesktopState>();
                 if !state.allow_exit.load(Ordering::SeqCst) {
@@ -591,6 +595,7 @@ pub fn run() {
         .build(context)
         .expect("BeltVision desktop initialization failed")
         .run(|app, event| {
+            // 应用退出同样等待后端进程管理器确认可以退出。
             if let tauri::RunEvent::ExitRequested { api, .. } = event {
                 let state = app.state::<DesktopState>();
                 if !state.allow_exit.load(Ordering::SeqCst) {

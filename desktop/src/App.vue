@@ -65,12 +65,14 @@ const monitoringLabels = {
 }
 /** 初始化本地服务连接，令牌仅保存在内存。Args: 无。Returns: 无。 */
 async function initializeConnection() {
+  // 避免重复初始化，并清除上次连接错误。
   if (initializing || disposed) return
   initializing = true
   loading.value = true
   startupError.value = ''
   try {
     if (native) {
+      // 等待桌面后端完成启动，失败时显示后端提示。
       backendStatus.value = await invoke<BackendStatus>('get_backend_status')
       while (backendStatus.value.phase === 'starting' && !disposed) {
         await new Promise((resolve) => setTimeout(resolve, 500))
@@ -79,13 +81,16 @@ async function initializeConnection() {
       if (disposed) return
       if (backendStatus.value.phase !== 'ready')
         throw new Error(backendStatus.value.message || '本地服务尚未就绪。')
+      // 读取本次后端地址和临时令牌。
       const settings = await invoke<{ baseUrl: string; token: string }>('get_backend_connection')
       configureApi(settings.baseUrl, settings.token)
     } else configureApi(import.meta.env.VITE_API_BASE_URL || '', browserToken.value)
+    // 读取完整状态，页面销毁后不再应用返回结果。
     const state = await api<Snapshot>('/state')
     if (disposed) return
     applySnapshot(state, true)
 
+    // 显示主页面并启动实时状态订阅。
     ready.value = true
     browserToken.value = ''
     void connectRuntime()
@@ -113,6 +118,7 @@ async function retryBackend() {
   }
 }
 onMounted(async () => {
+  // 监听桌面后端退出，及时断开实时连接并显示启动页。
   if (native)
     unlisten = await listen<BackendStatus>('backend-status', (event) => {
       backendStatus.value = event.payload

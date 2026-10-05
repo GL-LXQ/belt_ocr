@@ -4750,20 +4750,27 @@ async def test_old_storage_failure_stops_new_cycle_and_preserves_root_cause(
 
     machine.save_evidence_images_and_measurement_record = fail_after_release
     try:
+        # 结束旧轮并将保存任务停在写入前。
         await runtime.handle_start("1")
         old = machine.active_session
         await asyncio.wait_for(recognized.get(), 1)
         await runtime.handle_close("1")
         await asyncio.wait_for(storage_started.wait(), 1)
+
+        # 启动新轮，等待采集和识别结果。
         await runtime.handle_start("1")
         new = machine.active_session
         assert (await asyncio.wait_for(recognized.get(), 1))[1] == new.session_id
         assert new.capture_summary["retained_frame_count"] == 1
+
+        # 放行旧轮保存故障，同时模拟后续异常记录写入失败。
         runtime.database.save_abnormal_event = Mock(side_effect=RuntimeError("随后审计故障"))
         storage_release.set()
         with pytest.raises(error_type) as captured:
             await asyncio.wait_for(runtime.wait_for_failure(), 1)
         await runtime.stop()
+
+        # 核对原始故障未被覆盖，两轮均已失败且资源已回收。
         assert captured.value is root_error
         assert runtime.failure is root_error
         assert old.state == SessionState.FAILED
@@ -4845,7 +4852,7 @@ async def test_old_ordinary_failure_and_duplicate_events_leave_new_cycle_untouch
 
 @pytest.mark.asyncio
 async def test_cancelled_ocr_enqueue_discards_undelivered_frame_payload(tmp_path: Path):
-    """确认识别帧尚未入队时取消交付，实际任务结束后可回收容量。
+    """确认 OCR 结果入队等待被取消后，任务退出会释放帧引用和周期容量。
 
     Args:
         tmp_path: 临时数据库和证据目录。
@@ -4868,7 +4875,7 @@ async def test_cancelled_ocr_enqueue_discards_undelivered_frame_payload(tmp_path
     machine.text_recognizer = recognizer
 
     async def publish_result(event):
-        """通知识别结果已开始排队并沿真实入口交付。
+        """通知测试结果已开始排队，再调用真实的事件发送入口。
 
         Args:
             event: 含本轮证据帧的 OCR 结果事件。
@@ -4880,6 +4887,7 @@ async def test_cancelled_ocr_enqueue_discards_undelivered_frame_payload(tmp_path
         enqueue_started.set()
         await runtime.publish_event(event)
 
+    # 启动真实识别流程，并注册任务结束后的周期清理回调。
     machine.publish_event = publish_result
     cycle.recognition_task = asyncio.create_task(
         machine.run_ocr_pipeline(session, (frame,))
@@ -4889,12 +4897,15 @@ async def test_cancelled_ocr_enqueue_discards_undelivered_frame_payload(tmp_path
     )
     recognition_task = cycle.recognition_task
     try:
+        # 等待结果阻塞在入队处，再将周期标记为失败。
         await asyncio.wait_for(enqueue_started.wait(), 1)
         assert cycle.ocr_result_pending
         assert not recognition_task.done()
         await machine.handle_session_failure(session, "排队期间周期失败")
         await asyncio.gather(recognition_task, return_exceptions=True)
         await wait_for_failure_audit(machine)
+
+        # 核对任务取消后已清除待消费结果，周期容量不再占用。
         assert recognition_task.cancelled()
         assert not cycle.ocr_result_pending
         assert session.session_id not in machine.cycles

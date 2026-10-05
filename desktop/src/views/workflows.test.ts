@@ -182,7 +182,7 @@ const settings: Configuration = {
 }
 
 beforeEach(() => {
-  // 每个测试使用独立的连接状态和可审计请求列表。
+  // 重置每个测试的连接状态和请求记录。
   configureApi('http://127.0.0.1:8765', 'workflow-token')
   runtime.value = null
   runtimeAction.value = false
@@ -190,6 +190,8 @@ beforeEach(() => {
   connection.value = 'connected'
   requests.length = 0
   observeCallbacks.length = 0
+
+  // 为机器列表和证据查询提供默认响应，并记录实际请求。
   respond = (url) => {
     if (url.pathname === '/api/v1/records/machines') {
       return createResponse({ machines: [{ machine_id: '1', machine_name: '一号机' }] })

@@ -46,15 +46,15 @@ class CycleContext:
 
     session: MeasurementSession  # 本轮业务状态
     capture_task: CaptureTask | None = None  # 本轮现场采集
-    delivery_task: asyncio.Task | None = None  # 本轮相机结果交付
+    delivery_task: asyncio.Task | None = None  # 本轮相机结果发送任务
     recognition_task: asyncio.Task | None = None  # 本轮 OCR 任务
     result_storage_task: asyncio.Task | None = None  # 本轮正式结果保存
-    failure_audit_task: asyncio.Task | None = None  # 本轮失败审计
+    failure_audit_task: asyncio.Task | None = None  # 本轮失败记录保存任务
     deadline_tasks: dict[EventType, asyncio.Task] = field(default_factory=dict)  # 本轮超时
     capture_result_pending: bool = False  # 相机帧结果尚未消费或丢弃
     ocr_result_pending: bool = False  # 识别结果中的帧尚未消费或丢弃
     ocr_failure: OcrProcessError | None = None  # 已接收的源周期 OCR 故障
-    failure_traceback_text: str | None = None  # 本轮尚未结算的真实异常堆栈
+    failure_traceback_text: str | None = None  # 本轮尚未保存的异常堆栈
 
 
 class MachineRuntime:
@@ -94,7 +94,7 @@ class MachineRuntime:
             notify_ocr_result: 可选文字通知函数，接收机器编号、周期编号、正式识别文字。
             notify_cycle_closed: 可选测量关闭通知函数，接收机器编号和 Session ID。
             notify_machine_warning: 可选机器积压提示，接收机器编号和说明。
-            notify_session_finished: 可选周期终态通知，在上下文回收时交付完整业务状态。
+            notify_session_finished: 可选测量结束通知，在资源释放后发送完整测量记录。
             notify_machine_status: 可选机器整体状态通知函数，接收机器编号和
                 online、offline 或 fault。
 
@@ -137,9 +137,11 @@ class MachineRuntime:
         self.waiting_cycle_reset = False
         self.pending_reset_session_id: str | None = None  # 等待真实 CLOSE 复位的中断周期
 
-        # 登记机器故障、启动状态和有界拒收审计任务。
+        # 保存机器故障和初始化状态。
         self.machine_failure_reason: str | None = None
         self.initialized = False
+
+        # 保存唯一的启动拒绝记录任务。
         self.rejected_start_audit_task: asyncio.Task | None = None
 
     @property
@@ -221,12 +223,12 @@ class MachineRuntime:
                 # 处理当前事件。
                 await self.handle_event(event)
 
-                # 如果有人在等待处理结果，通知本次事件已经处理完成。
+                # 通知等待方本次事件已处理完成。
                 if event.acknowledgement is not None:
                     if not event.acknowledgement.done():
                         event.acknowledgement.set_result(None)
             except Exception as error:
-                # 处理失败时，把异常返回给等待方，然后继续抛出。
+                # 将处理异常返回给等待方并继续抛出。
                 if event.acknowledgement is not None and not event.acknowledgement.done():
                     event.acknowledgement.set_exception(error)
                 raise
@@ -248,7 +250,6 @@ class MachineRuntime:
             返回示例：
                 None  # 队列中不再有等待处理和正在处理的事件
         """
-        # 等待队列中所有已提交的事件处理完成。
         await self.queue.join()
 
     def discard_pending_events(self) -> None:
@@ -265,14 +266,14 @@ class MachineRuntime:
         while not self.queue.empty():
             pending_event = self.queue.get_nowait()
 
-            # 如果有人在等待处理结果，同时取消这次等待。
+            # 取消等待本次事件处理结果的任务。
             if pending_event.acknowledgement is not None and not pending_event.acknowledgement.done():
                 pending_event.acknowledgement.cancel()
 
             # 更新队列的未完成任务计数。
             self.queue.task_done()
 
-            # 丢弃所属帧载荷并检查容量回收。
+            # 清除本次事件的图片占用标志并检查测量释放条件。
             self.discard_event_payload(pending_event)
             pending_event = None
 
@@ -289,7 +290,7 @@ class MachineRuntime:
         # 按首份有效电平更新等待复位状态。
         self.waiting_cycle_reset = is_open
 
-        # CLOSED 基线或没有活动周期时清除旧复位归属。
+        # 现场已关闭或没有活动测量时，清除等待复位的旧周期编号。
         if not is_open or self.active_session is None:
             self.pending_reset_session_id = None
 
@@ -326,7 +327,7 @@ class MachineRuntime:
             logger.warning("等待现场关闭复位，已忽略启动 machine_id=%s", self.machine_config.machine_id)
             return
 
-        # 新现场启动或拒收不再接受旧轮的复位 CLOSE。
+        # 清除旧周期的复位编号，后续 CLOSE 按本轮状态处理。
         self.pending_reset_session_id = None
 
         # 相机不可用或仍在采集时，不能开始新的测量。
@@ -358,8 +359,9 @@ class MachineRuntime:
             )
             if self.notify_machine_warning is not None:
                 self.notify_machine_warning(self.machine_config.machine_id, message)
+
+            # 后台保存本次启动被拒绝的异常，同类任务最多保留一个。
             if self.rejected_start_audit_task is None:
-                # 只保留一个拒收审计任务。
                 self.rejected_start_audit_task = asyncio.create_task(
                     run_blocking_operation(
                         self.database.save_abnormal_event,
@@ -540,14 +542,12 @@ class MachineRuntime:
 
         # 通知界面频率采集的最终状态。
         if self.notify_measurement_progress is not None:
-            # 根据频率结果确定界面状态。
             frequency_progress_status = (
                 ProgressStatus.SUCCESS
                 if session.frequency_state == FrequencyState.SUCCESS
                 else ProgressStatus.FAILED
             )
 
-            # 更新界面的频率采集状态。
             self.notify_measurement_progress(
                 session.machine_id,
                 session.session_id,
@@ -555,32 +555,38 @@ class MachineRuntime:
                 frequency_progress_status,
             )
 
-        # 取消所属周期的现场关闭超时，定向等待本轮停流。
+        # 取消本轮等待现场关闭的超时任务。
         cycle = self.cycles[session.session_id]
         deadline = cycle.deadline_tasks.get(EventType.CYCLE_TIMEOUT)
         if deadline is not None:
             deadline.cancel()
+
+        # 等待本轮相机停止采集。
         await self.camera.inform_capture_workflow_stop(cycle.capture_task)
 
-        # 停流后解除现场占用，后台资源继续由本轮上下文持有。
+        # 停止采集后允许现场开始下一轮测量。
         if self.active_session_id == session.session_id:
             self.active_session_id = None
+
+        # 按关闭原因处理本轮失败或检查结果是否可以保存。
         if interrupted:
             await self.handle_session_failure(session, failure_reason)
         else:
             await self.try_finalize(session)
+
+        # 检查本轮释放条件并通知状态等待方。
         self.release_finished_session(session.session_id)
         self.state_changed.set()
 
     async def handle_event(self, event: RuntimeEvent) -> None:
-        """处理所属周期事件并回收已消费的相机载荷。
+        """处理测量事件，并清除该事件的图片占用标志。
 
         Args:
             event: 带有机器与周期编号的业务事件。
 
         Returns:
             返回示例：
-                None  # 事件已处理，所属载荷消费状态已更新
+                None  # 事件已处理，不再等待读取其中的图片
         """
         try:
             await self.process_event(event)
@@ -597,9 +603,8 @@ class MachineRuntime:
             返回示例：
                 None  # 完成业务处理，或忽略不属于当前测量的事件
         """
-        # 先处理不依赖当前 Session 的机器级事件。
+        # 处理启动、关闭与中断信号。
         match event.event_type:
-            # 处理启动信号。
             case EventType.MACHINE_STARTED:
                 # 记录启动信号进入机器处理流程的时间和排队耗时。
                 timing_logger.debug(
@@ -613,7 +618,6 @@ class MachineRuntime:
                 await self.handle_machine_start()
                 return
 
-            # 处理正常关闭信号。
             case EventType.MACHINE_CLOSED:
                 await self.handle_machine_close(capture_stop_time=event.received_monotonic, close_event=event)
                 return
@@ -631,7 +635,8 @@ class MachineRuntime:
                 ):
                     return
                 session = self.active_session
-                # IO 轮询虽然已经判断过一次，这里仍再次确认当前测量尚未关闭。
+
+                # 只中断尚未收到关闭信号的测量。
                 if session is not None and session.capture_stop_time is None:
                     await self.handle_machine_close(
                         interrupted=True, failure_reason="IO 通信中断"
@@ -668,9 +673,8 @@ class MachineRuntime:
             )
             return
 
-        # 当前测量发生相机故障时，按机器故障处理。
         if event.event_type == EventType.CAPTURE_FAILED:
-            # 所属周期仍保留时通知本机相机故障。
+            # 通知界面当前机器的相机故障。
             if self.notify_camera_state is not None:
                 self.notify_camera_state(
                     self.machine_config.machine_id, "相机故障", event.payload
@@ -705,7 +709,7 @@ class MachineRuntime:
                 )
             return
 
-        # 当前测量已经结束或绑定 OCR 故障时，忽略之后到达的结果。
+        # 当前测量已结束或已发生 OCR 进程故障时，忽略迟到结果。
         if session.state != SessionState.RUNNING or self.cycles[session.session_id].ocr_failure is not None:
             logger.debug(
                 "已忽略结束周期的迟到结果 machine_id=%s session_id=%s，周期状态：%s，事件类型：%s",
@@ -718,7 +722,6 @@ class MachineRuntime:
 
         # 处理当前 Session 的采集、OCR 和频率事件。
         match event.event_type:
-            # 处理相机采集完成事件。
             case EventType.CAPTURE_COMPLETED:
                 # 只有尚未开始 OCR 时才接收这次采集结果。
                 if session.ocr_state != OCRState.WAITING:
@@ -765,10 +768,9 @@ class MachineRuntime:
                         ProgressStatus.RUNNING,
                     )
 
-                # 将 OCR 状态改为识别中。
+                # 将本轮标记为识别中，并启动 OCR 任务。
                 session.ocr_state = OCRState.RUNNING
 
-                # 登记本轮 OCR 任务和所属周期的完成回调。
                 task = asyncio.create_task(self.run_ocr_pipeline(session, capture_result.frames))
                 cycle.recognition_task = task
                 task.add_done_callback(
@@ -780,7 +782,6 @@ class MachineRuntime:
                 logger.debug("本轮OCR流程已启动 machine_id=%s session_id=%s", session.machine_id, session.session_id)
                 return
 
-            # 处理 OCR 完成事件。
             case EventType.OCR_COMPLETED:
                 # 只有 OCR 仍在处理中时才接收结果。
                 if session.ocr_state != OCRState.RUNNING:
@@ -807,13 +808,12 @@ class MachineRuntime:
                         ProgressStatus.SUCCESS,
                     )
 
-            # 处理 OCR 排队超时。
             case EventType.OCR_LOCK_WAIT_TIMEOUT:
                 # 只有 OCR 仍在处理中时才处理这次排队超时。
                 if session.ocr_state != OCRState.RUNNING:
                     return
 
-                # 通知界面 OCR 失败，并按测量失败处理当前周期。
+                # 将本轮 OCR 标记为失败并通知界面。
                 session.ocr_state = OCRState.FAILED
                 if self.notify_measurement_progress is not None:
                     self.notify_measurement_progress(
@@ -822,10 +822,11 @@ class MachineRuntime:
                         ProgressStage.CHARACTER_RECOGNITION,
                         ProgressStatus.FAILED,
                     )
+
+                # 保存 OCR 排队超时的测量失败记录。
                 await self.handle_session_failure(session, "OCR 识别资源等待超时")
                 return
 
-            # 处理 OCR 执行失败或结果等待超时。
             case EventType.OCR_FAILED | EventType.OCR_TIMEOUT:
                 # OCR 已经结束时，忽略重复到达的失败或超时事件。
                 if session.ocr_state not in {OCRState.WAITING, OCRState.RUNNING}:
@@ -913,14 +914,14 @@ class MachineRuntime:
         await self.handle_session_failure(session, failure_reason, traceback_text=traceback_text)
 
     def bind_ocr_failure(self, error: OcrProcessError) -> MeasurementSession | None:
-        """将 OCR 进程故障绑定到本机仍在运行的源周期。
+        """为仍在运行的原测量周期保存 OCR 进程故障。
 
         Args:
             error: 已由系统按机器编号分发的 OCR 原始故障。
 
         Returns:
             返回示例：
-                session  # 已绑定故障的原测量周期，供系统沿现有入口结算
+                session  # 已保存故障的原测量周期，供系统继续处理失败
                 None  # 源周期不存在或不处于 RUNNING 状态
         """
         # 按故障携带的周期编号查找源周期。
@@ -928,12 +929,12 @@ class MachineRuntime:
         if cycle is None or cycle.session.state != SessionState.RUNNING:
             return None
 
-        # 保存原始 OCR 故障并更新源周期的 OCR 状态。
+        # 保存本轮 OCR 故障及失败状态。
         cycle.ocr_failure = error
         session = cycle.session
         session.ocr_state = OCRState.TIMED_OUT if error.timed_out else OCRState.FAILED
 
-        # 发送源周期的 OCR 失败进度。
+        # 通知界面本轮 OCR 失败。
         if self.notify_measurement_progress is not None:
             self.notify_measurement_progress(
                 error.machine_id,
@@ -951,7 +952,7 @@ class MachineRuntime:
         system_error: Exception | None = None,
         traceback_text: str | None = None,
     ) -> None:
-        """清理失败测量并启动失败记录保存，现场关闭且保存结束后释放当前 Session。
+        """停止失败测量的后台处理并安排保存异常记录。
 
         Args:
             session: 处理失败、中断或保存失败的当前测量。
@@ -963,6 +964,7 @@ class MachineRuntime:
             返回示例：
                 None  # 当前测量已清理，失败记录由本机后台任务继续保存
         """
+        # 已结束的测量不重复处理失败，系统级异常仍向上报告。
         cycle = self.cycles.get(session.session_id)
         if cycle is None or session.state in {
             SessionState.FAILED, SessionState.COMMITTED,
@@ -971,7 +973,7 @@ class MachineRuntime:
                 self.on_system_failure(system_error)
             return
 
-        # 从 OCR 首因读取失败原因和技术堆栈。
+        # 优先使用本轮原始 OCR 故障的原因和堆栈。
         if cycle.ocr_failure is not None:
             failure_reason = str(cycle.ocr_failure)
             traceback_text = cycle.ocr_failure.traceback_text
@@ -989,7 +991,7 @@ class MachineRuntime:
             summarize_log_reason(failure_reason),
         )
 
-        # 仅取消所属 OCR，实际任务结束前仍占用本轮容量。
+        # 取消本轮 OCR，实际任务结束前继续保留测量资源。
         if cycle.recognition_task is not None:
             cycle.recognition_task.cancel()
 
@@ -1002,7 +1004,7 @@ class MachineRuntime:
                 continue
             cycle.deadline_tasks[event_type].cancel()
 
-        # 仅清除仍属于本轮的现场频率归属。
+        # 停止将后续频率读数记入本轮测量。
         if self.frequency_adapter.active_session_id == session.session_id:
             self.frequency_adapter.active_session_id = None
 
@@ -1063,7 +1065,7 @@ class MachineRuntime:
                 exc_info=(type(audit_error), audit_error, audit_error.__traceback__),
             )
 
-        # 保留调用方的原始系统级故障，审计异常不覆盖它。
+        # 优先上报原始系统故障，避免被异常记录的保存错误覆盖。
         escalated_error = system_error if system_error is not None else audit_error
         if escalated_error is not None:
             self.on_system_failure(escalated_error)
@@ -1073,26 +1075,27 @@ class MachineRuntime:
         self.state_changed.set()
 
     def release_finished_session(self, session_id: str) -> None:
-        """回收离开现场且业务、线程与帧交付全部结束的所属周期。
+        """释放已停止采集且全部后台处理已结束的测量资源。
 
         Args:
             session_id: 待检查的周期编号。
 
         Returns:
             返回示例：
-                None  # 条件满足时移除所属上下文并归还容量
+                None  # 满足条件时移除测量上下文，腾出一个周期位置
         """
+        # 只释放已离开现场且成功或失败处理已完成的测量。
         cycle = self.cycles.get(session_id)
         if cycle is None or self.active_session_id == session_id:
             return
         if cycle.session.state not in {SessionState.COMMITTED, SessionState.FAILED}:
             return
 
-        # 业务等待结束后仍保留真实 OCR 调用占用的周期容量。
+        # OCR 实际调用尚未结束时保留资源，避免提前释放图片。
         if self.text_recognizer.has_pending_operation(self.machine_config.machine_id, session_id):
             return
 
-        # 线程、交付和待消费帧仍占用所属容量。
+        # 检查结果发送、识别和保存任务是否全部完成。
         tasks = (
             cycle.delivery_task,
             cycle.recognition_task,
@@ -1101,38 +1104,40 @@ class MachineRuntime:
         )
         if cycle.capture_result_pending or cycle.ocr_result_pending:
             return
-        # 各任务的完成回调清空所属引用后才回收上下文。
+        # 等待完成回调清除任务引用后再释放测量资源。
         if any(task is not None for task in tasks):
             return
         if cycle.deadline_tasks:
             return
 
-        # 清除所属图片引用和运行上下文。
+        # 释放本轮图片引用和测量上下文。
         cycle.session.ocr_result = None
         del self.cycles[session_id]
 
-        # 在上下文回收后交付完整终态，保留错误、结束时间和频率。
+        # 发送测量结束通知，包含最终错误、结束时间和频率。
         if self.notify_session_finished is not None:
             self.notify_session_finished(cycle.session)
 
-        # 记录所属周期完整回收并通知状态等待方。
+        # 记录本轮资源释放完成。
         logger.debug(
             "当前测量周期已结束，运行时状态已释放 machine_id=%s session_id=%s，最终状态：%s",
             cycle.session.machine_id,
             session_id,
             cycle.session.state.value,
         )
+
+        # 唤醒等待测量状态变化的任务。
         self.state_changed.set()
 
     def discard_event_payload(self, event: RuntimeEvent) -> None:
-        """登记相机事件已消费或丢弃并检查所属周期回收。
+        """清除事件中的图片占用标志，并检查对应测量是否可以释放。
 
         Args:
             event: 已处理或退出时丢弃的业务事件。
 
         Returns:
             返回示例：
-                None  # 所属帧载荷不再等待事件消费
+                None  # 不再等待处理该事件中的图片
         """
         cycle = self.cycles.get(event.session_id)
         if cycle is None:
@@ -1143,24 +1148,29 @@ class MachineRuntime:
             cycle.capture_result_pending = False
         if event.event_type == EventType.OCR_COMPLETED:
             cycle.ocr_result_pending = False
+
+        # 检查图片处理结束后的测量释放条件。
         self.release_finished_session(cycle.session.session_id)
 
     def handle_delivery_finished(self, task: asyncio.Task, session_id: str) -> None:
-        """回收所属交付任务，保留仍在队列里的帧载荷占用。
+        """清除相机结果发送任务，队列中的图片继续保留到事件处理结束。
 
         Args:
-            task: 已结束的相机交付任务。
+            task: 已结束的相机结果发送任务。
             session_id: 所属周期编号。
 
         Returns:
             返回示例：
-                None  # 所属交付已回收，新轮采集引用保持不变
+                None  # 本轮结果发送任务已清除，新轮采集不受影响
         """
+        # 清除本轮已结束的发送任务及发送失败时的图片占用标志。
         cycle = self.cycles.get(session_id)
         if cycle is not None and cycle.delivery_task is task:
             cycle.delivery_task = None
             if task.cancelled() or task.exception() is not None:
                 cycle.capture_result_pending = False
+
+        # 检查测量释放条件并通知状态等待方。
         self.release_finished_session(session_id)
         self.state_changed.set()
 
@@ -1181,11 +1191,16 @@ class MachineRuntime:
             返回示例：
                 None  # 仅移除仍对应该任务的超时引用
         """
+        # 清除本轮已结束的超时任务。
         cycle = self.cycles.get(session_id)
         if cycle is not None and cycle.deadline_tasks.get(event_type) is task:
             cycle.deadline_tasks.pop(event_type)
+
+        # 将超时事件发送失败上报为系统故障。
         if not task.cancelled() and task.exception() is not None:
             self.on_system_failure(task.exception())
+
+        # 检查测量释放条件并通知状态等待方。
         self.release_finished_session(session_id)
         self.state_changed.set()
 
@@ -1204,9 +1219,12 @@ class MachineRuntime:
             返回示例：
                 None  # 所属 OCR 已回收，不修改其他周期
         """
+        # 清除本轮已结束的 OCR 任务。
         cycle = self.cycles.get(session_id)
         if cycle is not None and cycle.recognition_task is task:
             cycle.recognition_task = None
+
+        # 上报 OCR 后台任务未处理的异常。
         if not task.cancelled() and task.exception() is not None:
             self.on_system_failure(task.exception())
         logger.debug(
@@ -1215,18 +1233,20 @@ class MachineRuntime:
             session_id,
             task.cancelled(),
         )
+
+        # 检查测量释放条件并通知状态等待方。
         self.release_finished_session(session_id)
         self.state_changed.set()
 
     def handle_rejected_start_audit_finished(self, task: asyncio.Task) -> None:
-        """回收单个拒收审计任务并上报审计故障。
+        """清除启动拒绝记录的保存任务并上报保存错误。
 
         Args:
-            task: 已结束的拒收审计任务。
+            task: 已结束的启动拒绝记录保存任务。
 
         Returns:
             返回示例：
-                None  # 拒收审计槽已清空，异常交给系统故障入口
+                None  # 保存任务已清除，保存错误已上报为系统故障
         """
         if self.rejected_start_audit_task is task:
             self.rejected_start_audit_task = None
@@ -1236,20 +1256,20 @@ class MachineRuntime:
         self.state_changed.set()
 
     def has_pending_work(self) -> bool:
-        """判断本机是否仍有周期、拒收审计或相机交付尚未回收。
+        """判断本机是否仍有测量、启动拒绝记录或相机结果尚未处理结束。
 
         Args:
             无外部参数。
 
         Returns:
             返回示例：
-                True  # 至少一项工作仍由本机持有
-                False  # 周期、拒收审计和相机交付均已回收
+                True  # 本机仍有未完成的工作
+                False  # 本机测量和后台记录任务均已结束
         """
         return bool(self.cycles or self.rejected_start_audit_task is not None or self.camera.unfinished_delivery_tasks)
 
     async def release_resources(self, shutdown_reason: str) -> None:
-        """停流并等待全部周期的线程、保存、审计与交付收尾。
+        """停止本机采集并等待测量、结果发送和记录保存任务结束。
 
         Args:
             shutdown_reason: 退出时未完成业务周期的失败原因。
@@ -1258,7 +1278,7 @@ class MachineRuntime:
             返回示例：
                 None  # 所有周期资源已回收，机器已通知离线
         """
-        # 定向关闭仍占用现场的周期。
+        # 中断仍在现场采集的测量。
         if self.active_session_id is not None:
             try:
                 await self.handle_machine_close(
@@ -1268,14 +1288,14 @@ class MachineRuntime:
             except Exception as error:
                 self.on_system_failure(error)
 
-        # 等待所有相机交付，退出分发会丢弃对应帧载荷。
+        # 停止相机并等待剩余采集结果发送完毕。
         try:
             await self.camera.stop()
         except Exception as error:
             self.on_system_failure(error)
         contexts = tuple(self.cycles.values())
 
-        # 取消识别及超时，实际工作线程结束前继续持有上下文。
+        # 取消识别和超时任务，实际线程结束前继续保留测量资源。
         tasks = []
         for cycle in contexts:
             tasks.extend(cycle.deadline_tasks.values())
@@ -1292,12 +1312,14 @@ class MachineRuntime:
         ]
         await asyncio.gather(*storage_tasks, return_exceptions=True)
 
-        # 未结算轮分别判失败，已提交轮不重复审计。
+        # 将尚未完成的测量标记为失败，已保存的测量不重复处理。
         for cycle in contexts:
             if cycle.session.state in {
                 SessionState.RUNNING, SessionState.SAVING_RESULT,
             }:
                 await self.handle_session_failure(cycle.session, shutdown_reason)
+
+        # 等待测量失败和启动拒绝的异常记录全部保存完毕。
         audit_tasks = [
             cycle.failure_audit_task for cycle in contexts
             if cycle.failure_audit_task is not None
@@ -1309,11 +1331,12 @@ class MachineRuntime:
         # 丢弃退出后的剩余事件。
         self.discard_pending_events()
 
-        # 所有实际任务结束后回收所属上下文及载荷。
+        # 释放全部任务已结束的测量资源。
         for cycle in contexts:
             cycle.capture_result_pending = False
             cycle.ocr_result_pending = False
             self.release_finished_session(cycle.session.session_id)
+
         # 结束机器初始化状态并通知离线。
         self.initialized = False
         self.notify_overall_status()
@@ -1321,7 +1344,7 @@ class MachineRuntime:
     async def run_ocr_pipeline(
         self, session: MeasurementSession, frames: tuple[CameraFrame, ...]
     ) -> None:
-        """执行本轮 OCR 流程，包括图片准备、帧筛选、OCR 排队、识别和结果发送。
+        """识别本轮采集图片，并发送识别结果或失败事件。
 
         Args:
             session: 当前测量，处理前检查其状态。
@@ -1433,7 +1456,7 @@ class MachineRuntime:
                     ))
                     return
         except OcrAbortedError:
-            # 主动停止由系统退出流程统一结算。
+            # 主动停止后由系统退出流程处理本轮测量。
             return
         except OCRProcessingError as error:
             # 图片准备或 OCR 出现已知错误时，发送 OCR 失败事件。
@@ -1452,7 +1475,7 @@ class MachineRuntime:
 
         # 只有当前测量仍在运行时才发送 OCR 结果。
         if session.state == SessionState.RUNNING:
-            # 登记识别结果中的帧载荷，消费或丢弃前继续占用容量。
+            # 标记结果中的图片尚待处理，事件处理前不释放本轮资源。
             cycle = self.cycles[session.session_id]
             cycle.ocr_result_pending = event_type == EventType.OCR_COMPLETED
             try:
@@ -1464,7 +1487,7 @@ class MachineRuntime:
                     traceback_text=traceback_text,
                 ))
             except asyncio.CancelledError:
-                # 入队等待取消时丢弃本轮未交付的识别帧。
+                # 入队等待被取消时清除未发送图片的占用标志。
                 cycle.ocr_result_pending = False
                 raise
             except Exception:

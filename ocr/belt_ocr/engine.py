@@ -14,19 +14,23 @@ from .types import OCRLine
 
 class BeltOCREngine:
     def __init__(self, config: AppConfig, backend=None):
+        # 使用传入的识别后端，未提供时加载 PaddleOCR。
         self.config = config
         if backend is None:
             from .backends import PaddleOCRBackend
             backend = PaddleOCRBackend(config.ocr)
         self.backend = backend
+        # 创建预处理器和共用模型的推理锁。
         self.preprocessor = ImagePreprocessor(config.preprocess)
         self._lock = threading.Lock()
 
     def _validate_input_path(self, image_path: str) -> Path:
+        # 解析图片绝对路径，检查文件是否存在。
         path = Path(image_path).expanduser().resolve()
         if not path.is_file():
             raise FileNotFoundError(f"图片不存在: {path}")
 
+        # 已配置允许目录时，只接受这些目录中的图片。
         roots = self.config.security.allowed_roots
         if roots:
             resolved_roots = [Path(r).expanduser().resolve() for r in roots]
@@ -35,11 +39,13 @@ class BeltOCREngine:
         return path
 
     def _resolve_roi(self, image: np.ndarray) -> tuple[np.ndarray, int, int]:
+        # 未启用 ROI 时使用整张图片。
         roi = self.config.roi
         h_img, w_img = image.shape[:2]
         if not roi.enabled:
             return image, 0, 0
 
+        # 图片尺寸变化时，按配置缩放 ROI 坐标或报告不匹配。
         x, y, w, h = roi.x, roi.y, roi.w, roi.h
         if roi.reference_width and roi.reference_height:
             if (w_img, h_img) != (roi.reference_width, roi.reference_height):
@@ -53,6 +59,7 @@ class BeltOCREngine:
                 x, y = round(x * sx), round(y * sy)
                 w, h = round(w * sx), round(h * sy)
 
+        # 将 ROI 限制在图像范围内，拒绝空区域。
         x = max(0, x)
         y = max(0, y)
         x2 = min(w_img, x + w)
@@ -64,6 +71,7 @@ class BeltOCREngine:
     def _resize_to_reference(
         self, image: np.ndarray
     ) -> tuple[np.ndarray, float, float]:
+        # 检查是否需要将整张图片缩放到 ROI 参考尺寸。
         roi = self.config.roi
         if not roi.enabled or not roi.resize_to_reference:
             return image, 1.0, 1.0
@@ -77,6 +85,7 @@ class BeltOCREngine:
         if (image_width, image_height) == (reference_width, reference_height):
             return image, 1.0, 1.0
 
+        # 缩放图像，并返回识别框还原到原图所需的宽高比例。
         resized = cv2.resize(
             image,
             (reference_width, reference_height),
@@ -108,6 +117,7 @@ class BeltOCREngine:
         roi_width: int,
         roi_height: int,
     ) -> list[int]:
+        # 按预处理比例还原矩形框坐标。
         if scale_x <= 0 or scale_y <= 0:
             raise ValueError("预处理缩放比例必须大于 0")
         x1, y1, x2, y2 = bbox
@@ -117,6 +127,7 @@ class BeltOCREngine:
             round(x2 / scale_x),
             round(y2 / scale_y),
         ]
+        # 将还原后的坐标限制在 ROI 范围内。
         restored[0] = min(max(restored[0], 0), roi_width)
         restored[1] = min(max(restored[1], 0), roi_height)
         restored[2] = min(max(restored[2], 0), roi_width)
@@ -138,12 +149,14 @@ class BeltOCREngine:
         f = self.config.filters
         out: list[OCRLine] = []
         for line in raw:
+            # 按配置去除首尾空白，过滤空文字和低置信度结果。
             text = line.text.strip() if f.strip_text else line.text
             if not text:
                 continue
             if line.confidence < f.min_confidence:
                 continue
 
+            # 还原到 ROI 坐标，并按配置过滤贴边文字。
             bbox = self._restore_bbox_scale(
                 line.bbox,
                 scale_x=scale_x,
@@ -154,6 +167,7 @@ class BeltOCREngine:
             if f.discard_edge_lines and self._touches_edge(bbox, roi_width, roi_height):
                 continue
 
+            # 加上 ROI 偏移，再换算为原图坐标。
             x1, y1, x2, y2 = bbox
             out.append(
                 OCRLine(
@@ -178,27 +192,56 @@ class BeltOCREngine:
             cv2.imwrite(str(debug_dir / f"{path.stem}_{index:02d}_{name}.png"), stage_image)
 
     def process(self, image_path: str) -> dict:
+        """识别图片中的文字块，并按配置保存调试图片和 JSON 结果。
+
+        Args:
+            image_path: 待识别图片的本地路径。
+
+        Returns:
+            返回示例：
+                {
+                    "image_path": "/images/belt.jpg",  # 图片绝对路径
+                    "blocks": [  # 按位置排序的文字块
+                        {
+                            "bbox": [10, 20, 100, 40],  # 文字块矩形框
+                            "lines": [  # 块内文字行
+                                {
+                                    "text": "ABC",  # 识别文字
+                                    "bbox": [10, 20, 100, 40],  # 原图中的文字框
+                                    "confidence": 0.98,  # 识别置信度
+                                },
+                            ],
+                        },
+                    ],
+                }
+        """
+        # 校验图片路径并解码图像。
         path = self._validate_input_path(image_path)
         image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
         if image is None:
             raise ValueError(f"OpenCV 无法读取图片: {path}")
+        # 将灰度图或带透明通道的图片转换为 BGR。
         if image.ndim == 2:
             image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
         elif image.ndim == 3 and image.shape[2] == 4:
             image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
 
+        # 按参考尺寸缩放整图，再裁出识别区域。
         roi_source, output_scale_x, output_scale_y = self._resize_to_reference(image)
         roi_img, off_x, off_y = self._resolve_roi(roi_source)
+        # 对识别区域执行配置的预处理步骤。
         processed = self.preprocessor.process(roi_img)
         ocr_img = processed.image
 
+        # 按调试配置保存 ROI 和各预处理阶段图像。
         if self.config.preprocess.debug.save_images:
             self._save_debug_images(path, roi_img, processed.stages)
 
-        # 大家共用同一个 GPU 模型，排队执行能避免同时抢显存。
+        # 串行使用同一个模型，避免并发推理争用显存。
         with self._lock:
             raw_lines = self.backend.predict(ocr_img)
 
+        # 筛选文字行，并将检测框还原到原图坐标。
         h, w = roi_img.shape[:2]
         lines = self._postprocess_lines(
             raw_lines,
@@ -211,6 +254,7 @@ class BeltOCREngine:
             output_scale_x=output_scale_x,
             output_scale_y=output_scale_y,
         )
+        # 根据文字行的空间关系合并文字块。
         g = self.config.grouping
         blocks = group_lines_into_blocks(
             lines,
@@ -220,6 +264,7 @@ class BeltOCREngine:
             min_lines_per_block=g.min_lines_per_block,
         )
 
+        # 将文字块转换为接口和文件共用的结果字典。
         result = {
             "image_path": str(path),
             "blocks": [
@@ -238,6 +283,7 @@ class BeltOCREngine:
             ],
         }
 
+        # 按输出配置将结果写入同名 JSON 文件。
         if self.config.output.save_json:
             out_dir = Path(self.config.output.output_dir).expanduser()
             out_dir.mkdir(parents=True, exist_ok=True)

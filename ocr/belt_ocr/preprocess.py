@@ -82,8 +82,21 @@ class ImagePreprocessor:
         raise ValueError(f"不支持的图像形状: {image.shape}")
 
     def _apply_luminance(self, image: np.ndarray, func) -> np.ndarray:
+        """对灰度图或彩色图的亮度通道执行指定处理。
+
+        Args:
+            image: 待处理的灰度或彩色图像。
+            func: 接收并返回单通道图像的处理函数。
+
+        Returns:
+            返回示例：
+                np.zeros((100, 200, 3), dtype=np.uint8)  # 处理后的 BGR 图像
+                np.zeros((100, 200), dtype=np.uint8)  # 处理后的灰度图像
+        """
         if image.ndim == 2:
             return func(image)
+
+        # 分离彩色图的亮度通道，处理后与原色彩通道合并。
         bgr = self._as_bgr(image)
         lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
         l_channel, a_channel, b_channel = cv2.split(lab)
@@ -99,6 +112,16 @@ class ImagePreprocessor:
         return np.clip(scaled, 0, 255).astype(np.uint8)
 
     def _apply_step(self, work: np.ndarray, step) -> np.ndarray:
+        """按步骤类型执行一次图像预处理。
+
+        Args:
+            work: 上一步生成的图像。
+            step: 本次预处理的类型和参数。
+
+        Returns:
+            返回示例：
+                np.zeros((100, 200), dtype=np.uint8)  # 当前步骤处理后的图像
+        """
         if isinstance(step, GrayscaleStep):
             return self._as_gray(work)
 
@@ -112,6 +135,7 @@ class ImagePreprocessor:
             )
 
         if isinstance(step, GammaStep):
+            # 将 Gamma 曲线转换为查找表，再替换各像素亮度。
             table = np.clip(
                 np.power(np.arange(256, dtype=np.float32) / 255.0, step.gamma) * 255.0,
                 0,
@@ -150,6 +174,7 @@ class ImagePreprocessor:
             return cv2.addWeighted(work, 1.0 + step.strength, blur, -step.strength, 0)
 
         if isinstance(step, ThresholdStep):
+            # 转为灰度图，并按配置选择固定、Otsu 或自适应阈值。
             gray = self._as_gray(work)
             threshold_type = cv2.THRESH_BINARY_INV if step.invert else cv2.THRESH_BINARY
             if step.method == "fixed":
@@ -168,6 +193,7 @@ class ImagePreprocessor:
             )
 
         if isinstance(step, TophatStep):
+            # 使用指定形状的核提取灰度图中的局部亮区域。
             gray = self._as_gray(work)
 
             shapes = {
@@ -187,6 +213,7 @@ class ImagePreprocessor:
                 kernel,
             )
         if isinstance(step, RemoveHorizontalLinesStep):
+            # 用水平长条核提取图像中的横线。
             gray = self._as_gray(work)
             line_kernel = cv2.getStructuringElement(
                 cv2.MORPH_RECT,
@@ -199,6 +226,7 @@ class ImagePreprocessor:
             )
 
             if step.vertical_dilate > 1:
+                # 向上下扩展横线区域。
                 dilate_kernel = cv2.getStructuringElement(
                     cv2.MORPH_RECT,
                     (1, step.vertical_dilate),
@@ -206,12 +234,14 @@ class ImagePreprocessor:
                 horizontal = cv2.dilate(horizontal, dilate_kernel, iterations=1)
 
             if step.strength != 1.0:
+                # 调整横线图的亮度，控制后续减除幅度。
                 horizontal = np.clip(
                     horizontal.astype(np.float32) * step.strength,
                     0,
                     255,
                 ).astype(np.uint8)
 
+            # 从原灰度图中减去提取的横线。
             return cv2.subtract(gray, horizontal)
         if isinstance(step, MorphologyStep):
             kernel = cv2.getStructuringElement(
@@ -226,12 +256,30 @@ class ImagePreprocessor:
         raise TypeError(f"不支持的预处理步骤: {type(step).__name__}")
 
     def process(self, image: np.ndarray) -> PreprocessResult:
+        """按配置执行预处理并返回各阶段图像和最终缩放比例。
+
+        Args:
+            image: 待处理的非空图像。
+
+        Returns:
+            返回示例：
+                PreprocessResult(
+                    image=np.zeros((100, 200, 3), dtype=np.uint8),  # 最终 BGR 图像
+                    stages=[  # 已执行步骤及其图像副本
+                        ("grayscale", np.zeros((100, 200), dtype=np.uint8)),  # 灰度结果
+                    ],
+                    scale_x=1.0,  # 相对输入宽度的缩放比例
+                    scale_y=1.0,  # 相对输入高度的缩放比例
+                )
+        """
+        # 检查输入图像并统一到 8 位像素格式。
         if image is None or image.size == 0:
             raise ValueError("预处理收到空图像")
 
         original_h, original_w = image.shape[:2]
         work = self._to_uint8(image)
 
+        # 未启用预处理时只转换为 BGR 格式。
         if not self.config.enabled:
             return PreprocessResult(
                 image=self._as_bgr(work),
@@ -240,6 +288,7 @@ class ImagePreprocessor:
                 scale_y=1.0,
             )
 
+        # 依次执行启用的步骤，并保存各步图像副本。
         stages: list[tuple[str, np.ndarray]] = []
         for step in self.config.steps:
             if not step.enabled:
@@ -247,6 +296,7 @@ class ImagePreprocessor:
             work = self._apply_step(work, step)
             stages.append((step.type, work.copy()))
 
+        # 根据最终尺寸计算缩放比例，供识别框坐标还原使用。
         final_h, final_w = work.shape[:2]
         return PreprocessResult(
             image=self._as_bgr(work),

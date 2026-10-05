@@ -27,7 +27,6 @@ def create_measurement_record_router() -> APIRouter:
     """
     router = APIRouter()
 
-    # 查询测量记录并处理人工复核。
     @router.get("/records", response_model=ApiResult[JsonValue], name="list_records")
     async def list_measurement_records(
         request: Request,
@@ -58,7 +57,7 @@ def create_measurement_record_router() -> APIRouter:
         Returns:
             ApiResult(...)  # data 包含 records、page、page_size、total 和 total_pages
         """
-        # 保留结束日期边界的原有错误响应。
+        # 拒绝无法再增加一天作为查询上界的结束日期。
         if end_date == date.max:
             return make_response(Result.error("结束日期不能晚于 9999-12-30。"), 422)
 
@@ -128,7 +127,7 @@ def create_measurement_record_router() -> APIRouter:
         Returns:
             ApiResult(...)  # data.record 为业务记录详情
         """
-        # 在线程中读取详情，并保留缺失记录的 HTTP 404。
+        # 在线程中读取测量详情。
         try:
             record_details = await asyncio.to_thread(
                 request.app.state.measurement_record_service.get_record_details,
@@ -136,13 +135,14 @@ def create_measurement_record_router() -> APIRouter:
             )
         except MeasurementRecordServiceError as error:
             return make_response(Result.error(str(error)))
+        # 查询不到记录时返回 HTTP 404。
         if record_details["record"] is None:
             return make_response(Result.error("未找到测量记录。"), 404)
         return make_response(Result.ok(record_details))
 
     @router.post("/records/{session_id}/review", response_model=ApiResult[JsonValue], name="review_record")
     async def complete_measurement_review(session_id: str, review_input: ReviewInput, request: Request):
-        """使用原有审计和幂等规则完成人工复核。
+        """保存人工复核结果，拒绝重复复核。
 
         Args:
             session_id: 待复核周期编号。

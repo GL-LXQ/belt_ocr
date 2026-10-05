@@ -14,19 +14,42 @@ from .types import OCRLine
 
 class BeltOCREngine:
     def __init__(self, config: AppConfig, backend=None):
+        """创建识别后端、图片预处理器和推理锁。
+
+        Args:
+            config: OCR 处理配置。
+            backend: 可选识别后端，未指定时创建 PaddleOCR 后端。
+
+        Returns:
+            返回示例：
+                None  # 识别引擎已初始化
+        """
+        # 使用传入的后端或创建默认 PaddleOCR 后端。
         self.config = config
         if backend is None:
             from .backends import PaddleOCRBackend
             backend = PaddleOCRBackend(config.ocr)
         self.backend = backend
+
+        # 创建预处理器和串行推理锁。
         self.preprocessor = ImagePreprocessor(config.preprocess)
         self._lock = threading.Lock()
 
     def _validate_input_path(self, image_path: str) -> Path:
+        """检查输入图片存在且位于允许访问的目录中。
+
+        Args:
+            image_path: 输入图片路径。
+
+        Returns:
+            返回示例：
+                Path("/images/sample.png")  # 检查通过的绝对路径
+        """
         path = Path(image_path).expanduser().resolve()
         if not path.is_file():
             raise FileNotFoundError(f"图片不存在: {path}")
 
+        # 配置了允许目录时，检查图片是否位于其中。
         roots = self.config.security.allowed_roots
         if roots:
             resolved_roots = [Path(r).expanduser().resolve() for r in roots]
@@ -35,11 +58,26 @@ class BeltOCREngine:
         return path
 
     def _resolve_roi(self, image: np.ndarray) -> tuple[np.ndarray, int, int]:
+        """按配置裁剪识别区域并返回其在输入图片中的偏移。
+
+        Args:
+            image: 待裁剪的图片数组。
+
+        Returns:
+            返回示例：
+                (
+                    image,  # 裁剪后的图片数组
+                    10,  # 区域左上角的横坐标
+                    20,  # 区域左上角的纵坐标
+                )
+        """
+        # 未启用 ROI 时使用整张图片。
         roi = self.config.roi
         h_img, w_img = image.shape[:2]
         if not roi.enabled:
             return image, 0, 0
 
+        # 图片尺寸变化时按参考尺寸缩放 ROI，未允许缩放则报错。
         x, y, w, h = roi.x, roi.y, roi.w, roi.h
         if roi.reference_width and roi.reference_height:
             if (w_img, h_img) != (roi.reference_width, roi.reference_height):
@@ -53,6 +91,7 @@ class BeltOCREngine:
                 x, y = round(x * sx), round(y * sy)
                 w, h = round(w * sx), round(h * sy)
 
+        # 将 ROI 限制在图片内，并拒绝空区域。
         x = max(0, x)
         y = max(0, y)
         x2 = min(w_img, x + w)
@@ -64,10 +103,25 @@ class BeltOCREngine:
     def _resize_to_reference(
         self, image: np.ndarray
     ) -> tuple[np.ndarray, float, float]:
+        """按配置缩放到参考尺寸，并返回还原原图坐标的比例。
+
+        Args:
+            image: 输入图片数组。
+
+        Returns:
+            返回示例：
+                (
+                    image,  # 调整尺寸后的图片
+                    1.0,  # 横坐标还原到原图的比例
+                    1.0,  # 纵坐标还原到原图的比例
+                )
+        """
+        # 未启用参考尺寸缩放时保留原图。
         roi = self.config.roi
         if not roi.enabled or not roi.resize_to_reference:
             return image, 1.0, 1.0
 
+        # 检查参考尺寸，并跳过尺寸相同的图片。
         reference_width = roi.reference_width
         reference_height = roi.reference_height
         if reference_width is None or reference_height is None:
@@ -77,6 +131,7 @@ class BeltOCREngine:
         if (image_width, image_height) == (reference_width, reference_height):
             return image, 1.0, 1.0
 
+        # 缩放图片并计算坐标还原比例。
         resized = cv2.resize(
             image,
             (reference_width, reference_height),
@@ -108,6 +163,20 @@ class BeltOCREngine:
         roi_width: int,
         roi_height: int,
     ) -> list[int]:
+        """撤销预处理缩放，并将文字框限制在 ROI 范围内。
+
+        Args:
+            bbox: 预处理图片中的文字框坐标。
+            scale_x: 预处理横向缩放比例。
+            scale_y: 预处理纵向缩放比例。
+            roi_width: ROI 宽度。
+            roi_height: ROI 高度。
+
+        Returns:
+            返回示例：
+                [10, 20, 30, 40]  # 还原后的左、上、右、下坐标
+        """
+        # 按预处理比例还原文字框坐标。
         if scale_x <= 0 or scale_y <= 0:
             raise ValueError("预处理缩放比例必须大于 0")
         x1, y1, x2, y2 = bbox
@@ -117,6 +186,7 @@ class BeltOCREngine:
             round(x2 / scale_x),
             round(y2 / scale_y),
         ]
+        # 将文字框四条边限制在 ROI 内。
         restored[0] = min(max(restored[0], 0), roi_width)
         restored[1] = min(max(restored[1], 0), roi_height)
         restored[2] = min(max(restored[2], 0), roi_width)
@@ -135,6 +205,31 @@ class BeltOCREngine:
         output_scale_x: float = 1.0,
         output_scale_y: float = 1.0,
     ) -> list[OCRLine]:
+        """过滤无效文字行，并将保留行的坐标还原到原图。
+
+        Args:
+            raw: 后端返回的文字行。
+            roi_width: ROI 宽度。
+            roi_height: ROI 高度。
+            off_x: ROI 在参考图片中的横向偏移。
+            off_y: ROI 在参考图片中的纵向偏移。
+            scale_x: 预处理横向缩放比例。
+            scale_y: 预处理纵向缩放比例。
+            output_scale_x: 参考图片横坐标还原到原图的比例。
+            output_scale_y: 参考图片纵坐标还原到原图的比例。
+
+        Returns:
+            返回示例：
+                [
+                    OCRLine(
+                        text="ABC",  # 识别文字
+                        bbox=[10, 20, 30, 40],  # 原图中的文字框
+                        confidence=0.9,  # 识别置信度
+                        detection_confidence=None,  # 可选文字检测置信度
+                    ),
+                ]
+        """
+        # 过滤空文字和低置信度结果。
         f = self.config.filters
         out: list[OCRLine] = []
         for line in raw:
@@ -144,6 +239,7 @@ class BeltOCREngine:
             if line.confidence < f.min_confidence:
                 continue
 
+            # 还原 ROI 内的文字框，并按配置过滤贴边文字。
             bbox = self._restore_bbox_scale(
                 line.bbox,
                 scale_x=scale_x,
@@ -154,6 +250,7 @@ class BeltOCREngine:
             if f.discard_edge_lines and self._touches_edge(bbox, roi_width, roi_height):
                 continue
 
+            # 将 ROI 坐标转换为原图坐标。
             x1, y1, x2, y2 = bbox
             out.append(
                 OCRLine(
@@ -173,9 +270,23 @@ class BeltOCREngine:
     def _save_debug_images(
         self, path: Path, roi_img: np.ndarray, stages: list[tuple[str, np.ndarray]]
     ) -> None:
+        """保存原始 ROI 和各预处理阶段的调试图片。
+
+        Args:
+            path: 用于生成调试文件名前缀的图片路径。
+            roi_img: 未预处理的 ROI 图片。
+            stages: 各预处理阶段的名称和图片数组。
+
+        Returns:
+            返回示例：
+                None  # 调试图片已写入配置目录
+        """
+        # 创建调试目录并保存原始 ROI。
         debug_dir = Path(self.config.preprocess.debug.output_dir).expanduser()
         debug_dir.mkdir(parents=True, exist_ok=True)
         cv2.imwrite(str(debug_dir / f"{path.stem}_00_roi_original.png"), roi_img)
+
+        # 按处理顺序保存各阶段图片。
         for index, (name, stage_image) in enumerate(stages, start=1):
             image_path = debug_dir / f"{path.stem}_{index:02d}_{name}.png"
             cv2.imwrite(str(image_path), stage_image)
@@ -271,9 +382,11 @@ class BeltOCREngine:
         elif image.ndim == 3 and image.shape[2] == 4:
             image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
 
-        # 按配置调整尺寸、截取 ROI 并预处理。
+        # 按参考尺寸准备并裁剪 ROI。
         roi_source, output_scale_x, output_scale_y = self._resize_to_reference(image)
         roi_img, off_x, off_y = self._resolve_roi(roi_source)
+
+        # 预处理裁剪后的图片。
         processed = self.preprocessor.process(roi_img)
         ocr_img = processed.image
 

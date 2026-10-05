@@ -45,14 +45,14 @@ def test_bmp_and_jpg_are_loaded_as_mono8_frames(tmp_path: Path) -> None:
 
 
 def test_simulated_camera_delivers_frames_and_encodes_jpg(tmp_path: Path) -> None:
-    """验证假 SDK 按顺序交付 Mono8 帧并编码有效 JPG。
+    """验证模拟 SDK 按顺序返回 Mono8 帧并编码有效 JPG。
 
     Args:
         tmp_path: pytest 提供的图片目录。
 
     Returns:
         返回示例：
-            None  # 交付计数、结束状态和证据 JPG 已核对
+            None  # 取帧计数、结束状态和证据 JPG 已核对
     """
     # 准备两张编号不同的 BMP 输入帧。
     image_numpy = np.arange(80, dtype=np.uint8).reshape(8, 10)
@@ -72,7 +72,7 @@ def test_simulated_camera_delivers_frames_and_encodes_jpg(tmp_path: Path) -> Non
     assert camera_sdk.received_frame_count == 2
     camera_sdk.stop_grabbing()
 
-    # 将已交付原始帧编码成可读取的 JPG 文件内容。
+    # 将已读取的原始帧编码成可读取的 JPG 文件内容。
     jpg_data = camera_sdk.encode_image(first_frame)
     encoded_image = np.frombuffer(jpg_data, dtype=np.uint8)
     decoded_image = cv2.imdecode(encoded_image, cv2.IMREAD_GRAYSCALE)

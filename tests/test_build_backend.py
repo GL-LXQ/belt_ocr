@@ -65,6 +65,7 @@ def test_generated_entry_diverts_worker_before_backend_import(monkeypatch, tmp_p
     Returns:
         None  # 未运行 PyInstaller，入口执行顺序和收集参数已核对
     """
+    # 将构建路径和依赖检查替换为隔离的测试环境。
     monkeypatch.setattr(build_backend, "ROOT", tmp_path)
     monkeypatch.setattr(build_backend, "STAGING", tmp_path / "staging")
     monkeypatch.setattr(build_backend, "check_environment", lambda **arguments: [])
@@ -98,6 +99,7 @@ def test_generated_entry_diverts_worker_before_backend_import(monkeypatch, tmp_p
         """
         raise RuntimeError("worker diverted")
 
+    # 用打包替身生成入口，并核对收集模块和搜索路径。
     monkeypatch.setattr(build_backend.subprocess, "run", simulate_pyinstaller)
     assert build_backend.build_backend() == 0
     assert "src.ocr.worker" in commands[0]

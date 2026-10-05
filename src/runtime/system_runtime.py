@@ -82,10 +82,12 @@ class SystemRuntime:
         self.failure_event = asyncio.Event()
         self.shutdown_task: asyncio.Task[None] | None = None
 
-        # 保存跨线程停止意图和 OCR 首次故障身份。
+        # 保存跨线程停止标志。
         self.stop_requested = threading.Event()
         self.application_exit_requested = threading.Event()
         self.runtime_loop = None
+
+        # 保存首次 OCR 故障及其处理任务。
         self.ocr_failure = None
         self.ocr_failure_settled = False
         self.ocr_failure_session: MeasurementSession | None = None
@@ -99,13 +101,13 @@ class SystemRuntime:
         self.io_previous_states: dict[int, bool] = {}
 
     def request_stop(self, application_exit: bool = False) -> None:
-        """跨线程登记停止意图，初始化或应用退出时立即中止 OCR。
+        """跨线程请求停止监测，初始化或应用退出时立即中止 OCR。
 
         Args:
             application_exit: 是否退出整个应用并跳过 OCR 排空。
 
         Returns:
-            None  # 意图已登记，不直接操作其他线程的 asyncio 对象
+            None  # 已设置停止标志，异步通知由运行线程处理
         """
         self.stop_requested.set()
         if application_exit:
@@ -113,17 +115,17 @@ class SystemRuntime:
         if application_exit or not self.has_started:
             self.text_recognizer.request_abort()
 
-        # 唤醒所属事件循环中的排空等待。
+        # 唤醒运行线程中等待测量结束的任务。
         loop = self.runtime_loop
         if loop is not None and not loop.is_closed():
             try:
                 loop.call_soon_threadsafe(self.state_changed.set)
             except RuntimeError:
-                # 已结束的运行循环只保留线程安全停止意图。
+                # 运行线程已退出时保留停止标志。
                 pass
 
     def post_ocr_failure(self, error: OcrProcessError) -> None:
-        """将进程监督故障投递到 Runtime 所属事件循环。
+        """将 OCR 子进程故障发送到运行线程处理。
 
         Args:
             error: 包含源周期身份的进程故障。
@@ -136,32 +138,35 @@ class SystemRuntime:
             try:
                 loop.call_soon_threadsafe(self.handle_system_failure, error)
             except RuntimeError:
-                # 运行循环已结束时不再交付迟到故障。
+                # 运行线程已退出时记录迟到的 OCR 故障。
                 logger.error("运行循环已结束，收到OCR故障，原因：%s", summarize_log_reason(error))
 
     async def settle_ocr_failure(self) -> None:
-        """使用原始 OCR 故障结算源周期或补记系统异常。
+        """为发生 OCR 故障的测量保存失败记录，没有对应测量时单独保存异常。
 
         Args:
             无外部参数。
 
         Returns:
             返回示例：
-                None  # 源周期已结算或异常事件已保存
+                None  # 对应测量已按失败处理，或已单独保存异常事件
         """
+        # 只处理尚未保存的 OCR 故障。
         error = self.ocr_failure
         if error is None or self.ocr_failure_settled:
             return
         self.ocr_failure_settled = True
+
+        # 读取发生故障的机器和原测量周期。
         machine = self.machines.get(error.machine_id)
         session = self.ocr_failure_session
 
-        # 已绑定源周期时，沿原周期的失败入口结算。
+        # 使用原测量周期保存 OCR 异常。
         if session is not None:
             await machine.handle_session_failure(session, str(error))
             return
 
-        # 未绑定源周期时，保存关联的系统异常。
+        # 没有原测量周期时单独保存异常事件。
         await run_blocking_operation(
             self.database.save_abnormal_event,
             str(error),
@@ -181,7 +186,7 @@ class SystemRuntime:
         notify_machine_warning: Callable[[str, str], None] | None = None,
         notify_session_finished: Callable[[MeasurementSession], None] | None = None,
     ) -> None:
-        """在双库初始化之后读取启用机器，并逐台建立相机、频率适配器和机器运行对象。
+        """为启用的机器创建测量运行对象。
 
         Args:
             notify_measurement_progress: 可选进度通知函数，接收机器编号、周期编号、处理阶段和阶段状态。
@@ -189,7 +194,7 @@ class SystemRuntime:
             notify_camera_state: 可选相机状态通知函数，接收机器编号、状态和原因。
             notify_cycle_closed: 可选周期关闭通知函数，接收机器编号和周期编号。
             notify_machine_warning: 可选机器积压提示，接收机器编号和说明。
-            notify_session_finished: 可选周期终态通知，接收已经完整回收的业务周期。
+            notify_session_finished: 可选测量结束通知，接收资源已释放的完整测量记录。
             notify_machine_status: 可选机器整体状态通知函数，接收机器编号和
                 online、offline 或 fault。
 
@@ -204,7 +209,7 @@ class SystemRuntime:
         if not enabled_machines:
             raise ValueError("没有启用的机器，请先在机器管理页添加并启用机器。")
 
-        # 遍历启用机器，逐台建立运行对象并登记。
+        # 为每台启用机器创建测量所需的对象。
         for machine_row in enabled_machines:
             # 组装机器身份与公共相机运行参数。
             machine_config = MachineConfig(
@@ -275,8 +280,8 @@ class SystemRuntime:
             notify_ocr_result: 可选文字通知函数，接收机器编号、周期编号、正式识别文字。
             notify_cycle_closed: 可选周期关闭通知函数，接收机器编号和周期编号。
             notify_machine_warning: 可选机器积压提示，接收机器编号和说明。
-            notify_session_finished: 可选周期终态通知，接收已经完整回收的业务周期。
-            notify_system_failure: 可选系统故障通知，在首因或清理诊断更新后调用。
+            notify_session_finished: 可选测量结束通知，接收资源已释放的完整测量记录。
+            notify_system_failure: 可选系统故障通知，在首次故障或资源清理错误更新后调用。
             notify_machine_status: 可选机器整体状态通知函数，接收机器编号和
                 online、offline 或 fault。
 
@@ -288,21 +293,23 @@ class SystemRuntime:
         # 拒绝重复启动同一个应用实例。
         if self.has_started or self.start_requested or self.shutdown_task is not None:
             raise RuntimeError("请为新一次运行创建新的测量应用实例。")
+
+        # 保存本次运行的事件循环和故障回调。
         self.notify_system_failure = notify_system_failure
         self.start_requested = True
         self.runtime_loop = asyncio.get_running_loop()
         self.text_recognizer.set_failure_handler(self.post_ocr_failure)
 
-        # 在任何数据库或设备初始化前独占现场设备。
+        # 获取设备锁，禁止其他进程同时连接现场设备。
         self.hardware_lock.acquire()
 
         # 记录监测系统开始启动。
         logger.info("监测系统开始启动")
         try:
-            # 创建证据图片目录，此处按同步方式执行。
+            # 创建证据图片目录。
             self.config.evidence_directory.mkdir(parents=True, exist_ok=True)
 
-            # 初始化本地运行库与最终结果库，此处按同步方式执行。
+            # 初始化运行数据库和测量结果数据库。
             self.database.initialize()
 
             # 读取启用机器并逐台建立机器运行对象。
@@ -345,7 +352,7 @@ class SystemRuntime:
                 timeout=self.config.modbus_timeout_seconds,
             )
 
-            # 加载相机驱动，此处按同步方式执行。
+            # 加载相机驱动。
             self.camera_sdk = load_mvs_sdk(self.config.mvs_development_directory, self.config.mvs_dll_directory)
 
             # 逐台机器打开相机并绑定到本机采集器。
@@ -418,23 +425,20 @@ class SystemRuntime:
             if all(machine.camera.sdk_camera is None for machine in self.machines.values()):
                 raise MvsError("所有启用机器的相机均连接失败")
 
-            # 记录共享 OCR 子进程初始化开始。
+            # 等待共享 OCR 子进程完成模型初始化。
             logger.info("开始加载共享OCR模型")
-
-            # 在线程中等待 OCR 子进程完成模型初始化。
             await self.text_recognizer.initialize_async()
             logger.info("共享OCR模型已准备完成")
+
+            # 初始化期间收到停止请求时结束启动。
             if self.stop_requested.is_set():
                 raise OcrAbortedError("监测启动已取消")
 
-            # 首份有效 DI 到来前，将各机器设为等待现场复位。
+            # 将已初始化的机器设为等待现场复位。
             for machine in self.machines.values():
                 machine.waiting_cycle_reset = True
-
-                # 标记本机启动准备完成。
                 machine.initialized = True
 
-            # 逐台机器启动事件处理与频率监听后台任务。
             for machine in self.machines.values():
                 machine_config = machine.machine_config
 
@@ -450,10 +454,8 @@ class SystemRuntime:
                     machine.frequency_adapter.listen_measurements,
                 )))
 
-            # 标记启动完成。
+            # 完成启动并开始接收机器信号。
             self.has_started = True
-
-            # 开放机器信号入口。
             self.accepting_signals = True
 
             # 启动 Modbus DI 监听任务。
@@ -496,7 +498,6 @@ class SystemRuntime:
             返回示例：
                 None  # 当前启用机器均已配置唯一的非负 DI 通道
         """
-        # 保存与启动使用同一组串口和启用机器绑定校验。
         validate_io_configuration(self.config, set(self.machines))
 
     async def listen_io(self) -> None:
@@ -712,7 +713,7 @@ class SystemRuntime:
         # 按事件里的机器编号查找对应机器。
         machine = self.machines.get(event.machine_id)
 
-        # 未知机器的事件写入审计并记录日志后结束分发。
+        # 将未知机器的事件保存为异常记录。
         if machine is None:
             await run_blocking_operation(
                 self.database.save_abnormal_event,
@@ -757,15 +758,17 @@ class SystemRuntime:
             返回示例：
                 None  # 故障已记录，资源清理任务已安排
         """
-        # 重复上报同一个首因不误报清理失败。
+        # 忽略重复上报的原始故障，避免将其记为资源清理失败。
         if error is self.failure:
             return
 
-        # 同步固定全局首因并关闭新任务入口。
+        # 停止接收新的机器信号。
         self.accepting_signals = False
+
+        # 保存首次故障，后续错误追加到资源清理记录。
         if self.failure is None:
             self.failure = error
-            # OCR 故障保留执行阶段和源测量身份。
+            # 在 OCR 故障日志中记录执行阶段和对应测量。
             if isinstance(error, OcrProcessError):
                 operation_name = "OCR识别"
                 if error.phase == "initialization":
@@ -790,25 +793,28 @@ class SystemRuntime:
         if self.releasing_resources:
             self.cleanup_failed = True
 
-        # 在审计和资源释放前通知已有首因及清理状态。
+        # 通知界面当前系统故障。
         if self.notify_system_failure is not None:
             try:
                 self.notify_system_failure()
             except Exception:
                 logger.exception("发布系统故障状态失败")
 
+        # 记录首次 OCR 故障及其对应机器。
         if isinstance(error, OcrProcessError) and self.ocr_failure is None:
             self.ocr_failure = error
             machine = self.machines.get(error.machine_id)
 
-            # 同步绑定源周期，保留后续结算使用的原业务对象。
+            # 保存发生故障的原测量周期，后续仍使用该周期记录异常。
             self.ocr_failure_session = machine.bind_ocr_failure(error) if machine is not None else None
 
-            # 审计由运行时持有，设备停止不等待数据库写入。
+            # 后台保存 OCR 异常，让设备停止流程继续执行。
             self.ocr_failure_task = asyncio.create_task(self.settle_ocr_failure())
 
-        # 关闭信号入口并通知故障与状态等待方。
+        # 请求停止 OCR。
         self.text_recognizer.request_abort()
+
+        # 唤醒等待故障和状态变化的任务。
         self.failure_event.set()
         self.state_changed.set()
 
@@ -863,30 +869,30 @@ class SystemRuntime:
         raise self.failure
 
     async def wait_until_idle(self, timeout_seconds: float = 30) -> None:
-        """等待测量结算，收到程序故障时立即抛出异常。
+        """等待全部测量处理结束，收到程序故障时立即抛出异常。
 
         Args:
             timeout_seconds: 等待测量完成的最长秒数。
 
         Returns:
             返回示例：
-                None  # 全部测量已结算；超时或程序故障时抛出异常
+                None  # 全部测量已处理结束；超时或程序故障时抛出异常
         """
         # 记录本次等待的到期时间。
         deadline = asyncio.get_running_loop().time() + timeout_seconds
         while True:
-            # 取出本轮开始前的状态通知。
+            # 清除上一次状态变化通知。
             self.state_changed.clear()
 
             # 出现程序故障时立即抛出。
             if self.failure is not None:
                 raise self.failure
 
-            # 全部周期、交付和拒收审计已回收时结束等待。
+            # 全部测量和后台记录任务结束后停止等待。
             if not any(machine.has_pending_work() for machine in self.machines.values()):
                 return
 
-            # 整个应用退出时结束正常 OCR 排空等待。
+            # 应用退出时停止等待剩余 OCR 任务。
             if self.application_exit_requested.is_set():
                 raise asyncio.TimeoutError("应用退出已中止 OCR 排空")
 
@@ -923,7 +929,7 @@ class SystemRuntime:
 
         Returns:
             返回示例：
-                None  # 现有测量和队列已结算
+                None  # 现有测量处理结束，事件队列已清空
         """
         # 向每台机器发送中断事件并等待处理回执。
         for machine in self.machines.values():
@@ -935,7 +941,7 @@ class SystemRuntime:
             ))
             await acknowledgement
 
-        # 等待各机器周期结算完成。
+        # 等待各机器完成剩余测量。
         await self.wait_until_idle(self.config.shutdown_timeout_ms / 1000)
 
         # 等待各机器事件队列排空。
@@ -972,7 +978,7 @@ class SystemRuntime:
                 logger.exception("退出测量失败")
             self.handle_system_failure(error)
 
-        # 停止事件交付并释放排队的帧载荷。
+        # 停止接收事件并清除队列中的图片引用。
         self.releasing_resources = True
         for machine in self.machines.values():
             machine.discard_pending_events()
@@ -986,11 +992,11 @@ class SystemRuntime:
             self.text_recognizer.detach_failed_operation(error)
             self.handle_system_failure(error)
 
-        # 取消事件、频率及 IO 监听，停止继续读取和交付设备事件。
+        # 取消事件处理、频率读取和 IO 监听任务。
         for task in self.worker_tasks:
             task.cancel()
 
-        # 独立串口资源先断开，不等待周期保存或异常审计。
+        # 断开 Modbus 串口，不等待测量和异常记录写入。
         if self.modbus_client is not None:
             try:
                 await self.modbus_client.disconnect()
@@ -998,7 +1004,7 @@ class SystemRuntime:
                 logger.exception("关闭 Modbus 客户端失败")
                 self.handle_system_failure(error)
 
-        # 未完成周期区分系统故障、主动应用退出和排空到期。
+        # 根据停止原因设置未完成测量的失败提示。
         if self.failure is not None:
             shutdown_reason = "程序运行失败"
         elif self.application_exit_requested.is_set():
@@ -1006,7 +1012,7 @@ class SystemRuntime:
         else:
             shutdown_reason = "程序退出超时"
 
-        # 逐台机器并行停止采集、取消本机任务并结算未完成周期。
+        # 并行执行各机器的资源清理流程。
         release_results = await asyncio.gather(*(
             machine.release_resources(shutdown_reason) for machine in self.machines.values()
         ), return_exceptions=True)
@@ -1017,11 +1023,11 @@ class SystemRuntime:
                 self.cleanup_failed = True
                 self.handle_system_failure(result)
 
-        # 独立设备停止后等待 worker 内已开始的审计完成。
+        # 等待监听任务退出，包括其中尚未完成的异常记录写入。
         await asyncio.gather(*self.worker_tasks, return_exceptions=True)
         self.worker_tasks.clear()
 
-        # 全部已开始的系统审计结束后才允许关闭数据库。
+        # 等待 OCR 异常保存完成，避免提前关闭数据库。
         if self.ocr_failure_task is not None:
             try:
                 await self.ocr_failure_task
@@ -1043,7 +1049,7 @@ class SystemRuntime:
             self.cleanup_failed = True
             self.handle_system_failure(error)
         finally:
-            # 关闭本地记录库并释放实例锁。
+            # 关闭本地记录库。
             try:
                 self.database.close()
             except Exception as error:

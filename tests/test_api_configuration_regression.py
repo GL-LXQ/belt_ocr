@@ -324,7 +324,7 @@ def test_configuration_operations_share_lock_without_blocking_event_loop(configu
 
 
 def test_read_cannot_replace_baseline_during_save(configuration_client, monkeypatch):
-    """验证保存过程中并发读取不会混入另一份基线。
+    """验证保存过程中并发读取会等待保存完成，再返回新配置。
 
     Args:
         configuration_client: 临时配置 API 客户端。
@@ -333,6 +333,7 @@ def test_read_cannot_replace_baseline_during_save(configuration_client, monkeypa
     Returns:
         None  # 保存完成后读取才执行，新版本与文件一致
     """
+    # 读取初始配置，并准备控制保存和读取先后顺序的事件。
     client = configuration_client
     service = client.app.state.configuration_service
     baseline = client.get("/api/v1/configuration").json()["data"]
@@ -386,9 +387,12 @@ def test_read_cannot_replace_baseline_during_save(configuration_client, monkeypa
             read_entered.set()
         return original_read_bytes(configuration_path)
 
+    # 暂停文件替换，并记录并发请求实际读取文件的时刻。
     monkeypatch.setattr("src.service.configuration_service.os.replace", pause_replace)
     monkeypatch.setattr(service, "read_configuration", request_read)
     monkeypatch.setattr(Path, "read_bytes", observe_read_bytes)
+
+    # 先启动保存，再核对读取请求仍在等待配置锁。
     with ThreadPoolExecutor(max_workers=2) as executor:
         save_future = executor.submit(client.put, "/api/v1/configuration", json={
             "settings": {"camera_gain": 4.0},
@@ -404,6 +408,8 @@ def test_read_cannot_replace_baseline_during_save(configuration_client, monkeypa
             release_save.set()
         saved = save_future.result(timeout=5)
         read = read_future.result(timeout=5)
+
+    # 保存放行后核对两次响应都对应磁盘上的新配置。
     assert read_entered.is_set()
     assert saved.status_code == read.status_code == 200
     assert read.json()["data"] == saved.json()["data"]

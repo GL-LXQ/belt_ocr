@@ -54,7 +54,7 @@ def load_camera_frames(
     if not image_paths:
         raise ValueError(f"没有可用测试图片：{image_directory}")
 
-    # 将每张图片转换成相机交付的灰度像素字节。
+    # 将每张图片转换成模拟相机帧的灰度像素字节。
     frames = []
     for frame_number, image_path in enumerate(image_paths, start=1):
         image_numpy = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
@@ -80,7 +80,7 @@ class SimulatedCameraSdk:
     """只提供现有 Camera 所需的测试帧和 JPG 编码接口。"""
 
     def __init__(self, camera_serial: str, frames: tuple[CameraFrame, ...]) -> None:
-        """登记待交付的原始帧和相机占用锁。
+        """保存待读取的原始帧并创建相机占用锁。
 
         Args:
             camera_serial: 本轮模拟相机的序列号。
@@ -113,7 +113,7 @@ class SimulatedCameraSdk:
     def read_frame(
         self, stop_requested: threading.Event, timeout_ms: int
     ) -> CameraFrame | None:
-        """按顺序交付一张测试帧，交付完毕后等待采集窗口结束。
+        """按顺序返回测试帧，全部读完后等待下一次采集检查。
 
         Args:
             stop_requested: 当前采集任务的停止通知。
@@ -121,10 +121,10 @@ class SimulatedCameraSdk:
 
         Returns:
             返回示例：
-                CameraFrame(...)  # 当前交付的 Mono8 帧
+                CameraFrame(...)  # 本次返回的 Mono8 帧
                 None  # 当前没有更多测试帧
         """
-        # 交付下一张图片并记录实际接收时间。
+        # 返回下一张图片，并填入本次读取的时间。
         if self.next_frame_index < len(self.frames):
             frame = replace(
                 self.frames[self.next_frame_index],
@@ -135,7 +135,7 @@ class SimulatedCameraSdk:
             self.received_frame_count += 1
             return frame
 
-        # 图片交付完毕后等待下一次采集检查。
+        # 图片已全部读完，等待停止通知或本次取帧超时。
         stop_requested.wait(timeout_ms / 1000)
         return None
 
@@ -218,11 +218,10 @@ async def run_measurement_simulation(scenario: str) -> dict:
         )
         frames = load_camera_frames(image_directory, machine_config.camera_serial)
 
-        # 待复核场景只交付首张已验证会产生 OCR 复核原因的 BMP。
+        # 待复核场景只使用首张会产生复核原因的测试图。
         if scenario == "review":
             frames = frames[:1]
 
-        # 建立共用队列的相机、频率适配器和真实测量处理器。
         async def publish_event(event: RuntimeEvent) -> None:
             """将模拟输入和后台结果送入同一个机器队列。
 
@@ -239,7 +238,7 @@ async def run_measurement_simulation(scenario: str) -> dict:
             """送入一个模拟业务事件并等待机器确认处理完成。
 
             Args:
-                event: 要交付的启动、频率或关闭事件。
+                event: 要发送的启动、频率或关闭事件。
 
             Returns:
                 返回示例：
@@ -295,6 +294,7 @@ async def run_measurement_simulation(scenario: str) -> dict:
             fatal_errors.append(error)
             ocr_failed.set()
 
+        # 创建模拟相机、频率适配器和共用同一事件队列的测量处理器。
         camera = Camera(
             machine_config.machine_id,
             machine_config.machine_name,
@@ -317,11 +317,12 @@ async def run_measurement_simulation(scenario: str) -> dict:
             report_fatal_error,
             asyncio.Event(),
         )
+        # 初始化真实 OCR，并启动机器事件处理任务。
         await run_blocking_operation(machine.text_recognizer.initialize)
         machine.initialized = True
         worker_task = asyncio.create_task(machine.listen_events())
 
-        # 正式受理 START，并等待相机交付和真实 OCR 完成。
+        # 发送 START 事件并取得新建的测量周期。
         await publish_and_wait(RuntimeEvent(
             EventType.MACHINE_STARTED, machine_config.machine_id
         ))
@@ -329,6 +330,7 @@ async def run_measurement_simulation(scenario: str) -> dict:
         if session is None:
             raise RuntimeError("模拟 START 未创建测量周期")
         session_id = session.session_id
+        # 等待 OCR 完成或失败，同时检查机器事件任务是否提前退出。
         ocr_ready_task = asyncio.create_task(ocr_completed.wait())
         ocr_failed_task = asyncio.create_task(ocr_failed.wait())
         try:
@@ -363,7 +365,7 @@ async def run_measurement_simulation(scenario: str) -> dict:
             raise RuntimeError("待复核场景实际没有产生 OCR 复核原因")
         ocr_review_reason = ocr_result.review_reason
 
-        # 先交付并确认有效频率，再发送本轮正常 CLOSE。
+        # 发送有效频率，并确认它已进入当前测量。
         measurement = FrequencyMeasurement(
             session_id, machine_config.frequency_meter_serial, 50.0
         )
@@ -375,6 +377,7 @@ async def run_measurement_simulation(scenario: str) -> dict:
         ))
         if session.measurement_frequencies[-1] != measurement:
             raise RuntimeError("模拟频率未进入本轮测量")
+        # 发送 CLOSE 事件，正常结束本轮测量。
         await publish_and_wait(RuntimeEvent(
             EventType.MACHINE_CLOSED, machine_config.machine_id, session_id
         ))
@@ -386,13 +389,14 @@ async def run_measurement_simulation(scenario: str) -> dict:
         if fatal_errors:
             raise fatal_errors[0]
 
-        # 用现有测量记录服务核对正式记录和本轮 JPG 证据。
+        # 读取刚保存的测量记录。
         measurement_record_service = MeasurementRecordService(
             MeasurementRecordRepo(config.database_path)
         )
         record = measurement_record_service.get_record(session_id)["record"]
         if record is None:
             raise RuntimeError("测量记录没有写入业务库")
+        # 核对复核状态、最终频率和 JPG 证据是否与场景一致。
         evidence_directory = Path(record["evidence_directory"])
         evidence_paths = sorted(evidence_directory.glob("*.jpg"))
         expected_review = scenario == "review"
@@ -430,11 +434,12 @@ async def run_measurement_simulation(scenario: str) -> dict:
                 finally:
                     await machine.release_resources("PROGRAM_FAILED")
         finally:
-            # 取消事件 worker 并释放数据库进程锁。
+            # 取消机器事件任务，并清空尚未处理的事件。
             if worker_task is not None:
                 worker_task.cancel()
                 await asyncio.gather(worker_task, return_exceptions=True)
                 machine.discard_pending_events()
+            # 关闭数据库并释放进程锁。
             database.close()
 
 

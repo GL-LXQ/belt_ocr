@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 
 def serialize_value(value):
-    """把事件和运行状态转换为可持久化的结构。
+    """将事件和运行状态转换为可写入 JSON 的数据。
 
     Args:
         value: 待转换的数据，支持数据类、集合、字典和路径。
@@ -146,7 +146,7 @@ class Database:
             self.lock_file = None
             raise RuntimeError("该测量系统已经在运行。") from None
 
-        # 创建异常事件审计表。
+        # 创建异常事件表。
         with closing(sqlite3.connect(runtime_database_path, timeout=1)) as connection:
             # 开启 WAL 日志与同步写入。
             connection.execute("PRAGMA journal_mode=WAL")
@@ -173,7 +173,7 @@ class Database:
             # 创建机器身份、绑定和维护信息表。
             self.machine_repo.create_table(connection)
 
-            # 创建测量结果表。
+            # 创建测量结果表并补齐复核字段和查询索引。
             MeasurementRecordRepo.create_table(connection)
 
     def write_measurement_record(self, record: MeasurementRecord) -> None:
@@ -299,7 +299,7 @@ class Database:
             返回示例：
                 123  # 已写入本地运行库的异常事件主键
         """
-        # 按事件或独立字段整理审计内容。
+        # 从事件或传入字段提取异常内容和测量编号。
         event_payload = serialize_value(event) if event is not None else payload or {}
         event_machine_id = event.machine_id if event is not None else machine_id
         event_session_id = event.session_id if event is not None else session_id

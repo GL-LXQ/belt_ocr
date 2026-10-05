@@ -497,7 +497,7 @@ function drawFrame(drawing: SvgDrawing, geometry: BeltGeometry): void {
   // 绘制底座下的柔和阴影。
   drawing.drawEllipse(512, 409, 419, 35, 'url(#shadow)')
 
-  // 绘制支撑脚和底座。
+  // 绘制四个支撑脚。
   for (const [horizontalPosition, verticalPosition] of [
     [210, 362],
     [825, 362],
@@ -539,7 +539,7 @@ function drawFrame(drawing: SvgDrawing, geometry: BeltGeometry): void {
     drawBolt(drawing, horizontalPosition, 355, 2.4)
   }
 
-  // 绘制导轨和随左滚筒移动的张紧滑台。
+  // 绘制底座导轨和张紧丝杆。
   drawBox(drawing, 161, 338, 646, 8, 27, -19, 'url(#post)')
   drawing.drawLine(164, 340, 806, 340, '#f7f9fa', 1.4)
   drawing.drawLine(165, 345, 805, 345, '#627585', 1)
@@ -574,7 +574,7 @@ function drawFrame(drawing: SvgDrawing, geometry: BeltGeometry): void {
   }
   drawing.drawRectangle(geometry.right + 54, 280, 28, 7, '#cad6df', 1)
 
-  // 绘制相机立柱、横臂和线缆。
+  // 绘制相机立柱及其底座。
   drawBox(drawing, 571, 320, 57, 14, 23, -16, 'url(#dark)')
   drawBox(drawing, 584, 69, 23, 252, 13, -9, 'url(#post)')
   drawing.drawRectangle(593, 75, 5, 235, '#8494a1', 2)
@@ -641,6 +641,7 @@ function drawBeltShell(
   state: BeltVisualState,
   detailed: boolean,
 ): void {
+  // 绘制皮带背面轮廓和下表面。
   const [topLeft, topRight, bottomRight, bottomLeft] = geometry.getTangents()
   drawing.appendMarkup(`<g transform="translate(${geometry.depthX},${geometry.depthY})">`)
   drawing.drawPath(buildBeltOutline(geometry), 'none', '#343e47', 7)
@@ -682,7 +683,7 @@ function drawBeltShell(
     if (detailed) {
       const phase = state.travel / radius
 
-      // 按滚筒半径计算曲面纹理相位。
+      // 根据滚筒尺寸绘制随皮带移动的曲面纹理。
       const count = radius > 40 ? 34 : 19
       for (let index = 0; index < count; index += 1) {
         const angle = wrapPhase((index * TAU) / count + phase - start, TAU) + start
@@ -705,6 +706,7 @@ function drawBeltShell(
       }
     }
   }
+  // 绘制皮带上表面及其后侧边线。
   drawing.drawPolygon(
     [topLeft, topRight, geometry.projectBackPoint(topRight), geometry.projectBackPoint(topLeft)],
     'url(#beltTop)',
@@ -732,6 +734,7 @@ function drawBeltShell(
     `<g transform="matrix(${surfaceDirectionX.toFixed(6)},${surfaceDirectionY.toFixed(6)},` +
       `${depthDirectionX.toFixed(6)},${depthDirectionY.toFixed(6)},${originX.toFixed(3)},${originY.toFixed(3)})">`,
   )
+  // 绘制上表面的纵向纹理和随皮带移动的横向细纹。
   for (const texturePosition of [6, 13, depth - 13, depth - 6] as const) {
     drawing.drawLine(3, texturePosition, length - 3, texturePosition, '#a7afb3', 0.7, 0.2)
   }

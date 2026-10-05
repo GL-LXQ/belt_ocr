@@ -221,6 +221,8 @@ class AbnormalEventService:
                     offset=(page - 1) * page_size,
                 )
                 events = result["events"]
+
+                # 补齐分页信息。
                 result.update(
                     page=page,
                     page_size=page_size,
@@ -304,7 +306,7 @@ class AbnormalEventService:
                 },
             }
         """
-        # 使用服务端时间保存标记，数据库故障转换为页面提示。
+        # 使用服务端时间保存人工处理标记。
         try:
             event = self.abnormal_event_repo.set_handling_status(
                 abnormal_event_id, handling_status, system_time.time(),

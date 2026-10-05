@@ -8,17 +8,21 @@ export function useRequest<T>() {
   let sequence = 0
   let controller: AbortController | null = null
   async function run(read: (signal: AbortSignal) => Promise<T>, clear = false) {
+    // 中止上次读取，并用新编号区分后续返回的结果。
     controller?.abort()
     controller = new AbortController()
     const current = ++sequence
+    // 显示本次加载状态，按需清空旧内容。
     loading.value = true
     error.value = ''
     if (clear) data.value = null
     try {
+      // 只将最新请求的结果写入页面。
       const result = await read(controller.signal)
       if (current === sequence) data.value = result
       return current === sequence ? result : undefined
     } catch (failure) {
+      // 只显示当前请求的实际错误，取消请求不提示失败。
       if (
         current === sequence &&
         !(failure instanceof DOMException && failure.name === 'AbortError')
@@ -28,6 +32,7 @@ export function useRequest<T>() {
       if (current === sequence) loading.value = false
     }
   }
+  // 离开页面时取消读取，并使尚未返回的结果失效。
   function cancel() {
     sequence++
     controller?.abort()

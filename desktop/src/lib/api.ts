@@ -26,6 +26,7 @@ export function requestOptions(path: string) {
 }
 /** 读取统一响应并保留服务端字段错误。Args: 路径与请求参数。Returns: 服务端 data 数据。 */
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
+  // 合并会话鉴权头和调用方参数，发送请求。
   const connection = requestOptions(path)
   const response = await fetch(connection.url, {
     ...options,
@@ -35,6 +36,7 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
       ...options.headers,
     },
   })
+  // 解析统一 JSON 响应，格式错误时提示后端异常。
   let result: Envelope<T> & { data: T & { field?: string } }
   try {
     result = await response.json()
@@ -44,6 +46,7 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
       response.status,
     )
   }
+  // 将 HTTP 或业务失败转换为保留字段位置的接口错误。
   if (!response.ok || !result.success)
     throw new ApiError(
       result.message || `请求失败（${response.status}）`,

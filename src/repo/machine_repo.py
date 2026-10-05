@@ -18,7 +18,6 @@ class MachineRepo:
             返回示例：
                 None  # 初始化机器表访问对象
         """
-        # 保存机器信息所在的业务数据库路径。
         self.database_path = database_path
 
     def insert(

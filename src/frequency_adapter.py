@@ -1,4 +1,4 @@
-"""按当前周期读取频率并交付测量事件。"""
+"""为当前测量周期生成模拟频率读数并发送事件。"""
 
 import asyncio
 import logging
@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 
 class FrequencyAdapter:
-    """持续接收新有效测量，按当前 Session 交付频率事件。"""
+    """按读取间隔生成模拟读数，并发送当前周期的有效频率事件。"""
 
     def __init__(
         self,
@@ -42,7 +42,7 @@ class FrequencyAdapter:
         self.active_session_id: str | None = None
 
     async def listen_measurements(self) -> None:
-        """按配置间隔读取当前周期的频率并交付有效测量。
+        """按配置间隔为当前周期生成并发送有效模拟频率。
 
         Args:
             无外部参数；使用当前活动周期和频率读取间隔。
@@ -51,7 +51,7 @@ class FrequencyAdapter:
             返回示例：
                 None  # 持续发送 FrequencyMeasured 事件，直到任务取消
         """
-        # 登记当前读取周期和已交付的读数数量。
+        # 保存当前读取周期和已发送的读数数量。
         reading_session_id: str | None = None
         readings_sent = 0
 
@@ -71,11 +71,11 @@ class FrequencyAdapter:
                 reading_session_id = session_id
                 readings_sent = 0
 
-            # 每个周期交付三条频率后等待下一周期。
+            # 每个周期发送三条频率后等待下一周期。
             if readings_sent >= 3:
                 continue
 
-            # 读取本次频率值。
+            # 生成本次模拟频率值。
             value_hz = random.uniform(0.01, 100.0)
 
             # 过滤无读数和非有限值。
@@ -107,7 +107,7 @@ class FrequencyAdapter:
             await self.publish_event(event)
             readings_sent += 1
 
-            # 记录本轮已交付的频率读数。
+            # 记录本轮已发送的频率读数。
             logger.debug(
                 "频率读数 machine_id=%s session_id=%s，第 %s 条，频率 %s Hz",
                 self.machine.machine_id,

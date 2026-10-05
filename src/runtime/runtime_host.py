@@ -1,4 +1,4 @@
-"""独立于 HTTP 连接管理监测线程、生命周期和有界状态快照。"""
+"""管理后台监测线程，并向客户端发送最新运行状态。"""
 
 import asyncio
 from collections import OrderedDict
@@ -29,7 +29,7 @@ def summarize_failure(error: Exception) -> str:
         error: 已登记的原始异常。
 
     Returns:
-        "OCR 识别超时"  # 提示使用的原因，完整首因另行保留
+        "OCR 识别超时"  # 界面提示，完整原始故障另行保留
     """
     if isinstance(error, OcrProcessError):
         if error.phase == "initialization":
@@ -67,20 +67,25 @@ class RuntimeHost:
         Returns:
             None  # 监测尚未启动，未连接现场硬件
         """
+        # 保存配置读取和运行对象创建入口。
         self.configuration_directory = configuration_directory
         self.machine_reader = machine_reader
         self.ocr_config_path = ocr_config_path
         self.runtime_factory = runtime_factory
         self.configuration_loader = configuration_loader
+
+        # 创建启停命令锁和跨线程停止标志。
         self.command_lock = asyncio.Lock()
         self.stop_requested = threading.Event()
         self.application_exit_requested = threading.Event()
         self.runtime_lock = threading.Lock()
+
+        # 保存监测对象、后台任务和 API 事件循环。
         self.runtime = None
         self.task: asyncio.Task | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
 
-        # 状态和订阅队列只在 API 事件循环中修改。
+        # 初始化展示状态，这些字段只在 API 事件循环中修改。
         self.status = "stopped"
         self.failure = ""
         self.failure_summary = ""
@@ -88,9 +93,13 @@ class RuntimeHost:
         self.sequence = 0
         self.machine_states: list[dict] = []
         self.sessions: list[dict] = []
+
+        # 保存状态订阅队列和客户端数量限制。
         self.clients: set[asyncio.Queue] = set()
         self.max_clients = max_clients
         self.queue_capacity = queue_capacity
+
+        # 保存退出状态和清理失败时保留的设备锁。
         self.closing = False
         self.cleanup_failed = False
         self.retained_lock: HardwareOwnershipLock | None = None
@@ -147,8 +156,11 @@ class RuntimeHost:
         Returns:
             None  # 客户端收到的每一条都是完整可恢复状态
         """
+        # 生成本次发布的完整状态快照。
         self.sequence += 1
         snapshot = self.snapshot()
+
+        # 向所有客户端发送最新状态，队列满时丢弃积压快照。
         for queue in self.clients:
             if queue.full():
                 while not queue.empty():
@@ -156,7 +168,7 @@ class RuntimeHost:
             queue.put_nowait(snapshot)
 
     def subscribe(self) -> asyncio.Queue:
-        """登记一个有界客户端，并立即放入当前完整快照。
+        """为客户端创建有容量限制的队列，并发送当前完整状态。
 
         Args:
             无外部参数。
@@ -183,7 +195,7 @@ class RuntimeHost:
         self.clients.discard(queue)
 
     async def refresh_machines(self) -> None:
-        """在未运行时刷新机器基线，保留一致的展示字段。
+        """在未运行时根据机器配置刷新初始展示状态。
 
         Args:
             无外部参数。
@@ -240,7 +252,7 @@ class RuntimeHost:
         ) for row in rows]
 
     async def start(self) -> Result:
-        """原子登记一次启动请求，重复请求复用已有监测。
+        """在命令锁内启动监测，重复请求返回已有监测状态。
 
         Args:
             无外部参数。
@@ -252,6 +264,7 @@ class RuntimeHost:
                 message="",  # 说明
             )
         """
+        # 在命令锁内检查是否允许启动。
         async with self.command_lock:
             if self.closing or self.status == "stopping" or self.cleanup_failed:
                 return Result.error(
@@ -261,20 +274,23 @@ class RuntimeHost:
             if self.status in {"starting", "running"}:
                 return Result.ok(self.snapshot())
 
-            # 在任何异步准备前锁定机器和配置写入。
+            # 设置启动状态，准备期间禁止修改机器和配置。
             self.status = "starting"
             self.failure = ""
             self.failure_summary = ""
             self.started_at = datetime.now(timezone.utc).isoformat()
             self.sessions = []
 
-            # 新运行的首次快照清除旧拒收事件。
+            # 清除上次运行的启动拒绝提示。
             for machine in self.machine_states:
                 machine.update(warning="", warning_version=0)
 
+            # 发布本次启动的初始状态。
             self.stop_requested.clear()
             self.loop = asyncio.get_running_loop()
             self.publish_snapshot()
+
+            # 启动后台监测任务并登记取消后的恢复回调。
             self.task = asyncio.create_task(self.run_monitoring(), name="beltvision-monitoring")
             self.task.add_done_callback(self.recover_cancelled_start)
             return Result.ok(self.snapshot())
@@ -294,7 +310,7 @@ class RuntimeHost:
             self.publish_snapshot()
 
     async def stop(self) -> Result:
-        """原子提交停止请求，在资源真正释放前继续禁止配置写入。
+        """在命令锁内请求停止监测，资源释放前继续禁止配置写入。
 
         Args:
             无外部参数。
@@ -312,6 +328,8 @@ class RuntimeHost:
                 with self.runtime_lock:
                     if self.runtime is not None:
                         self.runtime.request_stop(self.application_exit_requested.is_set())
+
+                # 发布正在停止的状态，后台任务继续清理资源。
                 self.status = "stopping"
                 self.publish_snapshot()
             return Result.ok(self.snapshot())
@@ -337,6 +355,8 @@ class RuntimeHost:
 
             # 请求断开也要等写入结束后才释放命令锁。
             result = await run_blocking_operation(self.perform_locked_mutation, operation)
+
+            # 写入成功后刷新机器列表。
             if result.success:
                 await self.refresh_machines()
             return result
@@ -369,13 +389,16 @@ class RuntimeHost:
         Returns:
             None  # 监测已终止，结果写入最终快照
         """
+        # 在独立线程运行监测主流程。
         worker = asyncio.get_running_loop().run_in_executor(None, self.run_runtime_thread)
         try:
             while True:
                 try:
+                    # 等待监测线程结束，取消外层任务不会中断线程。
                     await asyncio.shield(worker)
                     break
                 except asyncio.CancelledError:
+                    # 请求停止实际运行线程，并继续等待其释放资源。
                     if worker.cancelled():
                         raise
                     self.stop_requested.set()
@@ -385,12 +408,15 @@ class RuntimeHost:
                     self.status = "stopping"
                     self.publish_snapshot()
         except Exception as error:
+            # 保存监测任务的首次故障。
             logger.exception("监测运行失败，原因：%s", summarize_log_reason(error))
             if not self.failure:
                 self.failure = str(error)
                 self.failure_summary = summarize_failure(error)
         finally:
+            # 根据最终故障状态标记监测已停止或失败。
             self.status = "failed" if self.failure else "stopped"
+
             # 正常停止后重置机器连接和故障展示。
             if self.status == "stopped" and not self.cleanup_failed:
                 for machine in self.machine_states:
@@ -400,6 +426,7 @@ class RuntimeHost:
                         camera_error="",
                         failure_reason="",
                     )
+            # 清除后台任务引用并发布最终状态。
             self.task = None
             self.publish_snapshot()
 
@@ -415,7 +442,7 @@ class RuntimeHost:
         asyncio.run(self.run_runtime())
 
     async def run_runtime(self) -> None:
-        """独占设备后读取配置，复用 SystemRuntime 主流程并持续收集状态。
+        """运行设备监测主流程，并将运行状态发送到 API 线程。
 
         Args:
             无外部参数。
@@ -423,27 +450,32 @@ class RuntimeHost:
         Returns:
             None  # 正常停止；启动或运行故障继续传给宿主
         """
+        # 获取跨进程设备锁。
         ownership = HardwareOwnershipLock()
         ownership.acquire()
         runtime = None
         session_states: OrderedDict[str, dict] = OrderedDict()
         try:
+            # 读取机器配置并发布初始展示状态。
             rows = self.machine_reader()["machines"]
             machine_states = {machine["id"]: machine for machine in self.prepare_machine_states(rows)}
             self.loop.call_soon_threadsafe(self.receive_runtime_snapshot, deepcopy(list(machine_states.values())), [])
+
+            # 读取运行配置并创建监测对象。
             configuration = self.configuration_loader(self.configuration_directory)
             runtime = self.runtime_factory(
                 configuration,
                 hardware_lock=ownership,
                 ocr_config_path=self.ocr_config_path,
             )
+
             # 发布运行对象时补交此前到达的停止请求。
             with self.runtime_lock:
                 self.runtime = runtime
                 if self.stop_requested.is_set():
                     runtime.request_stop(self.application_exit_requested.is_set())
 
-            # 按启动参数名传入机器与周期回调。
+            # 启动监测并接入机器、测量和故障通知。
             runtime_callbacks = self.create_runtime_callbacks(machine_states, session_states, runtime)
             await runtime.start(
                 **runtime_callbacks,
@@ -456,7 +488,7 @@ class RuntimeHost:
                 self.collect_runtime_snapshot(runtime, machine_states, session_states)
                 await asyncio.sleep(0.1)
         except Exception as error:
-            # 启动外层故障同样先发布，再进入资源清理。
+            # 向 API 线程报告启动或运行异常。
             self.loop.call_soon_threadsafe(
                 self.receive_system_failure,
                 str(error),
@@ -465,6 +497,7 @@ class RuntimeHost:
             )
             raise
         finally:
+            # 停止监测并等待设备资源释放。
             if runtime is not None:
                 try:
                     await runtime.stop()
@@ -474,18 +507,22 @@ class RuntimeHost:
                             raise runtime.failure
                         raise RuntimeError("设备资源清理失败，请退出后端进程后检查设备连接。")
                 except BaseException:
+                    # 清理失败时保留设备锁，禁止新运行使用未释放的设备。
                     self.cleanup_failed = True
                     self.retained_lock = ownership
                     if runtime.failure is not None:
                         raise runtime.failure
                     raise
                 finally:
-                    # 在所属循环退出前保存真实容量和周期终态。
+                    # 退出运行线程前保存实际占用数量和测量最终状态。
                     self.collect_runtime_snapshot(runtime, machine_states, session_states)
                     with self.runtime_lock:
                         if not self.cleanup_failed:
                             self.runtime = None
+            # 资源清理成功后释放设备锁。
             ownership.release()
+
+        # 将监测期间的原始故障交给调用方。
         if runtime is not None and runtime.failure is not None:
             raise runtime.failure
 
@@ -493,7 +530,7 @@ class RuntimeHost:
         """在运行线程读取故障并投递给 API 循环。
 
         Args:
-            runtime: 已固定首因的系统运行时。
+            runtime: 已保存首次故障的系统运行时。
 
         Returns:
             None  # API 循环已收到故障发布请求
@@ -506,7 +543,7 @@ class RuntimeHost:
         )
 
     def receive_system_failure(self, failure: str, summary: str, cleanup_failed: bool) -> None:
-        """在 API 循环发布故障清理状态并保留首因。
+        """在 API 线程发布停止状态，保留首次故障和资源清理错误。
 
         Args:
             failure: 完整原始故障。
@@ -520,7 +557,7 @@ class RuntimeHost:
             self.failure = failure
             self.failure_summary = summary
 
-        # 清理失败只累积，首因不被后续诊断覆盖。
+        # 保留已发生的清理失败状态，不被后续通知清除。
         self.cleanup_failed = self.cleanup_failed or cleanup_failed
         self.status = "stopping"
         self.publish_snapshot()
@@ -544,7 +581,7 @@ class RuntimeHost:
         sessions: OrderedDict,
         runtime,
     ) -> dict[str, Callable[..., None]]:
-        """创建按启动参数名组织的回调字典，周期通知按 Session ID 归档。
+        """创建机器和测量状态的更新回调。
 
         Args:
             machines: 运行线程拥有的机器状态字典。
@@ -559,7 +596,7 @@ class RuntimeHost:
                 "notify_cycle_closed": mark_cycle_closed,  # 标记周期关闭
                 "notify_machine_status": update_machine_status,  # 更新机器状态
                 "notify_machine_warning": update_machine_warning,  # 更新机器告警
-                "notify_session_finished": update_finished_session,  # 保存周期终态
+                "notify_session_finished": update_finished_session,  # 保存测量最终状态
             }
         """
         def update_camera_state(machine_id, state, reason):
@@ -647,13 +684,13 @@ class RuntimeHost:
             self.collect_runtime_snapshot(runtime, machines, sessions)
 
         def update_finished_session(session):
-            """在周期回收时保存完整终态并立即发布。
+            """在测量资源释放后保存并发布最终状态。
 
             Args:
                 session: 已结束且已经释放上下文的业务周期。
 
             Returns:
-                None  # 终态错误、结束时间和频率已完整保留
+                None  # 最终错误、结束时间和频率已完整保留
             """
             display = self.ensure_session(sessions, session.machine_id, session.session_id)
             self.update_session_state(display, session)
@@ -709,7 +746,7 @@ class RuntimeHost:
 
     @staticmethod
     def update_session_state(display: dict, session) -> None:
-        """复制活动周期或终态周期的纯业务字段。
+        """将测量状态、时间、错误和最终频率复制到展示数据。
 
         Args:
             display: 按周期编号维护的展示状态。
@@ -727,7 +764,7 @@ class RuntimeHost:
         )
 
     def collect_runtime_snapshot(self, runtime, machines: dict, sessions: OrderedDict) -> None:
-        """读取全部活动周期，并仅保留有界的最近结束周期。
+        """收集全部活动测量和最近一百条已结束测量的状态。
 
         Args:
             runtime: 当前 SystemRuntime。
@@ -737,6 +774,7 @@ class RuntimeHost:
         Returns:
             None  # 完整状态已投递给 API 事件循环
         """
+        # 读取各机器现场状态和仍在处理的测量。
         active_ids = set()
         for machine_id, machine in runtime.machines.items():
             machines[machine_id].update(
@@ -751,7 +789,7 @@ class RuntimeHost:
                 display = self.ensure_session(sessions, machine_id, session_id)
                 self.update_session_state(display, session)
 
-        # 已回收周期保留阶段终态，防止晚到的旧周期覆盖新周期。
+        # 根据保存结果补齐已释放测量的最终状态。
         for session_id, session in sessions.items():
             if session_id not in active_ids:
                 storage = session["stages"].get("evidence_storage")
@@ -759,9 +797,12 @@ class RuntimeHost:
                     session["state"] = "COMMITTED"
                 elif session["state"] in {"RUNNING", "SAVING_RESULT"}:
                     session["state"] = "FAILED"
+        # 已结束的测量只保留最近一百条。
         retired = [session_id for session_id in sessions if session_id not in active_ids]
         for session_id in retired[:-100]:
             del sessions[session_id]
+
+        # 复制状态后发送到 API 线程，避免两条线程共用可变数据。
         self.loop.call_soon_threadsafe(
             self.receive_runtime_snapshot,
             deepcopy(list(machines.values())),
@@ -816,9 +857,12 @@ class RuntimeHost:
         Returns:
             None  # 正常清理完成后才允许服务进程退出
         """
+        # 禁止新请求并停止监测。
         self.closing = True
         self.application_exit_requested.set()
         await self.stop()
+
+        # 等待后台清理完成，取消请求不提前结束等待。
         task = self.task
         if task is not None:
             while not task.done():
@@ -827,6 +871,8 @@ class RuntimeHost:
                 except asyncio.CancelledError:
                     continue
             self.recover_cancelled_start(task)
+
+        # 向全部订阅客户端发送连接结束标记。
         for queue in self.clients:
             while not queue.empty():
                 queue.get_nowait()

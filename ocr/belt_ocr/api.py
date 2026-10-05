@@ -22,13 +22,16 @@ def create_app(
     config_path: Optional[str] = None,
     backend_factory: Optional[Callable] = None,
 ) -> FastAPI:
+    # 使用传入配置，未提供时读取配置文件。
     cfg = config or load_config(config_path or "config.yaml")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        # 应用启动时创建识别引擎，供全部请求复用。
         backend = backend_factory(cfg.ocr) if backend_factory else None
         app.state.engine = BeltOCREngine(cfg, backend=backend)
         yield
+        # 应用退出时释放对识别引擎的引用。
         app.state.engine = None
 
     app = FastAPI(title="Belt OCR Service", version="0.3.0", lifespan=lifespan)
@@ -44,6 +47,7 @@ def create_app(
 
     @app.post("/ocr")
     async def ocr(req: OCRRequest):
+        # 在线程池中执行识别，并将路径或识别错误转换为 HTTP 响应。
         try:
             return await run_in_threadpool(app.state.engine.process, req.image_path)
         except FileNotFoundError as exc:

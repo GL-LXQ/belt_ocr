@@ -27,11 +27,12 @@ const systemFailure = ref<{
 } | null>(null)
 const dialogOpen = ref(false)
 
-// 按运行身份和拒收版本保存每台机器的最新事件。
+// 根据运行快照更新系统故障和机器未采集提醒。
 watch(
   runtime,
   (snapshot) => {
     if (!snapshot) return
+    // 开始新一轮监测时清除上轮机器提醒。
     if (snapshot.started_at !== warningRun.value) {
       warningRun.value = snapshot.started_at
       machineWarnings.value = {}
@@ -68,7 +69,7 @@ watch(
       for (const warning of Object.values(machineWarnings.value)) warning.suppressed = true
     }
 
-    // 红色提示期间收到的积压记录保留历史，不再补弹。
+    // 按版本保存新的机器提醒；系统故障期间不再弹出机器提醒。
     for (const machine of snapshot.machines) {
       if (!machine.warning || machine.warning_version <= 0) continue
       const previousWarning = machineWarnings.value[machine.id]

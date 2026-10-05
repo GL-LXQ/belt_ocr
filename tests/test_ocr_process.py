@@ -69,7 +69,7 @@ def wait_for_file(path, timeout=5):
 
 
 def assert_closed(manager):
-    """确认进程通信与监督线程已完整收敛。
+    """确认进程通信和监督线程均已结束。
 
     Args:
         manager: 已请求关闭的管理器。
@@ -117,6 +117,7 @@ async def test_initialization_timeout_finishes_without_waiting_for_pipe_eof(tmp_
         retained_connections.append(type(child_connection)(duplicate(child_connection.fileno())))
         return parent_connection, child_connection
 
+    # 保留子端句柄副本，并缩短初始化和清理期限。
     replacement_context = Mock(wraps=context)
     replacement_context.Pipe.side_effect = create_pipe_with_retained_child
     monkeypatch.setattr(process_module.multiprocessing, "get_context", lambda method: replacement_context)
@@ -124,12 +125,15 @@ async def test_initialization_timeout_finishes_without_waiting_for_pipe_eof(tmp_
     monkeypatch.setattr(process_module, "CLEANUP_TIMEOUT_SECONDS", 0.2)
     manager = create_manager(tmp_path, "init_hang")
     try:
+        # 等待初始化超时，核对原始错误分类和堆栈。
         with pytest.raises(OcrProcessError) as caught:
             await manager.run_operation(manager.initialize)
         assert caught.value.timed_out
         assert caught.value.traceback_text is None
         assert caught.value.phase == "initialization"
         assert retained_connections
+
+        # 子端句柄尚未关闭时，通信线程和监督线程也应正常退出。
         await manager.close_async()
         assert manager.cleanup_error is None
         assert manager.operation.finished.is_set()
@@ -599,6 +603,7 @@ async def test_monitor_stop_drains_real_ocr_and_app_exit_aborts(tmp_path, applic
     from src.models import FrequencyMeasurement
     from test_machine_direct_storage import create_background_runtime, read_abnormal_events
 
+    # 将真实 OCR 子进程接入测试运行时，并初始化识别器。
     runtime, machine = create_background_runtime(tmp_path / "runtime")
     manager = create_manager(tmp_path, "gate")
     recognizer = machine.text_recognizer
@@ -627,6 +632,7 @@ async def test_monitor_stop_drains_real_ocr_and_app_exit_aborts(tmp_path, applic
 
     recognizer.recognize_qualified_frames.side_effect = recognize_before_business_result
     try:
+        # 启动一轮测量，等待实际推理开始后正常关闭周期。
         await runtime.handle_start("1")
         session = machine.active_session
         await asyncio.to_thread(wait_for_file, tmp_path / "entered")
@@ -643,6 +649,8 @@ async def test_monitor_stop_drains_real_ocr_and_app_exit_aborts(tmp_path, applic
             assert not manager._abort.is_set()
             (tmp_path / "release").touch()
         await asyncio.wait_for(stopping, 5)
+
+        # 核对停止监测可保存结果，退出应用则中止 OCR，且均完成资源清理。
         assert runtime.failure is None
         assert not runtime.cleanup_failed
         assert session.state == (SessionState.FAILED if application_exit else SessionState.COMMITTED)

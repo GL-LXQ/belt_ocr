@@ -55,12 +55,14 @@ def make_configuration_response(result: Result, failure_status: int = 400) -> JS
             return [preserve_invalid_number(item, f"{path}.{index}") for index, item in enumerate(value)]
         return value
 
+    # 只返回已知的非敏感字段，并将非法数值转换为可修改的文本。
     result.data["settings"] = {
         key: preserve_invalid_number(value, key) for key, value in result.data["settings"].items()
         if key in known_fields and not any(
             secret in key.lower() for secret in ("password", "token", "secret", "credential", "api_key", "private_key")
         )
     }
+    # 随配置返回需要修正的字段列表。
     result.data["invalid_fields"] = invalid_fields
     return make_response(result, failure_status)
 
@@ -179,7 +181,7 @@ def create_configuration_router() -> APIRouter:
             except MachineServiceError as error:
                 return Result.error(f"无法校验机器与 DI 绑定：{error}")
 
-        # 取得运行写入准入，并等待宿主完成保存及机器快照刷新。
+        # 由宿主检查监测是否已停止，再执行配置保存和机器快照刷新。
         configuration_result = await request.app.state.runtime_host.run_mutation(save_configuration_draft)
         return make_configuration_response(configuration_result, 409)
 

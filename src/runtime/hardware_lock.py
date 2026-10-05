@@ -1,4 +1,4 @@
-"""用配置目录无关的进程锁保护现场设备所有权。"""
+"""使用共用文件锁，禁止多个监测进程同时连接现场设备。"""
 
 import os
 from pathlib import Path
@@ -26,7 +26,7 @@ class HardwareOwnershipLock:
         self.file: BinaryIO | None = None
 
     def acquire(self) -> None:
-        """非阻塞取得设备所有权，重复获取同一实例时保持原锁。
+        """尝试取得设备锁，锁已被其他进程占用时立即报错。
 
         Args:
             无外部参数。
@@ -36,6 +36,8 @@ class HardwareOwnershipLock:
         """
         if self.file is not None:
             return
+
+        # 打开共用锁文件，空文件补一个供 Windows 加锁的字节。
         lock_file = self.path.open("a+b")
         if self.path.stat().st_size == 0:
             lock_file.write(b"0")

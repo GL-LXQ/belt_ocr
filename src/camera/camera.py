@@ -1,4 +1,4 @@
-"""启动单线程整轮采集，并将内存帧一次性交付给所属测量周期。"""
+"""在线程中采集一轮图片，并一次性发送给对应测量周期。"""
 
 import asyncio
 import logging
@@ -30,7 +30,7 @@ class CaptureTask:
     lock_released: bool = False  # 所属采集锁是否已归还
 
     def run_capture(self) -> CaptureResult:
-        """循环收集全部帧，停止相机后交付整轮结果。
+        """循环采集图片，停止相机后返回整轮图片和统计。
 
         Args:
             无外部参数。
@@ -47,10 +47,10 @@ class CaptureTask:
                     },
                 )
         """
-        # 准备本轮帧集合、起始帧计数和截止时间。
-        frames = []  # 本轮采集到的原始帧
-        initial_frame_count = self.sdk_camera.received_frame_count  # 采集开始前的累计帧计数
-        deadline = self.capture_start_time + self.duration_seconds  # 本轮采集的截止时间
+        # 准备本轮图片列表和采集统计的起点。
+        frames = []
+        initial_frame_count = self.sdk_camera.received_frame_count
+        deadline = self.capture_start_time + self.duration_seconds
         try:
             # 未收到停止信号且窗口未到期时启动取流。
             if not self.stop_requested.is_set() and time.monotonic() < deadline:
@@ -80,7 +80,7 @@ class CaptureTask:
                 logger.exception("相机停止取流失败，相机序列号：%s", self.sdk_camera.serial)
                 raise
 
-        # 成功停流后计算本轮耗时和实际接收并保留的平均 FPS。
+        # 停止采集后计算本轮耗时和保留图片的平均帧率。
         capture_duration_seconds = time.monotonic() - self.capture_start_time
         actual_frame_rate_fps = 0.0
         if capture_duration_seconds > 0:
@@ -99,7 +99,7 @@ class CaptureTask:
 
 
 class Camera:
-    """管理相机采集生命周期和周期身份。"""
+    """管理相机采集任务，并按测量周期发送结果。"""
 
     def __init__(
         self,
@@ -113,11 +113,11 @@ class Camera:
         """登记机器身份、采集任务与业务事件入口。
 
         Args:
-            machine_id: 采集结果归属的机器编号。
-            machine_name: 采集结果归属的机器名称。
+            machine_id: 本机编号。
+            machine_name: 本机名称。
             capture_window_ms: 单轮采集窗口毫秒数。
             camera_timeout_ms: 单帧读取超时毫秒数。
-            publish_event: 整轮结果交付入口。
+            publish_event: 整轮采集结果的事件发送入口。
             on_system_failure: 系统故障回调，把采集异常交给运行时处理。
 
         Returns:
@@ -137,7 +137,7 @@ class Camera:
         # 初始化 SDK 相机对象空位。
         self.sdk_camera: MvsCamera | None = None
 
-        # 分别登记现场采集与结果交付任务。
+        # 保存现场采集和结果发送任务。
         self.current_capture: CaptureTask | None = None
         self.delivery_task: asyncio.Task | None = None
         self.unfinished_delivery_tasks: set[asyncio.Task] = set()
@@ -187,7 +187,7 @@ class Camera:
         session_id: str,
         capture_start_time: float,
     ) -> tuple[CaptureTask, asyncio.Task]:
-        """启动整轮采集并安排一次性结果交付。
+        """启动本轮采集任务，采集结束后一次性发送结果。
 
         Args:
             session_id: 测量周期编号。
@@ -197,7 +197,7 @@ class Camera:
             返回示例：
                 (
                     capture_task,  # 所属现场采集任务
-                    delivery_task,  # 所属结果交付任务
+                    delivery_task,  # 本轮采集结果发送任务
                 )
         """
         # 取出本机 SDK 相机对象。
@@ -224,10 +224,10 @@ class Camera:
             sdk_camera.capture_lock.release()
             raise
 
-        # 创建采集与交付的异步主流程。
+        # 创建采集和结果发送的异步流程。
         capture_workflow = self.capture_and_deliver_result(session_id, capture_task)
         try:
-            # 把异步主流程登记为交付任务。
+            # 将本轮采集流程作为后台任务运行。
             self.delivery_task = asyncio.create_task(capture_workflow)
         except Exception:
             # 创建失败时关闭尚未启动的协程并归还相机占用。
@@ -253,18 +253,20 @@ class Camera:
         task: asyncio.Task,
         capture_task: CaptureTask,
     ) -> None:
-        """移除交付任务并报告未处理异常。
+        """清除本轮采集和结果发送任务，并报告未处理异常。
 
         Args:
-            task: 已结束的采集交付任务。
-            capture_task: 该交付任务所属的现场采集。
+            task: 已结束的采集结果发送任务。
+            capture_task: 该发送任务对应的现场采集任务。
 
         Returns:
             返回示例：
                 None  # 任务引用已移除，异常已报告
         """
-        # 回收所属采集资源，覆盖任务尚未运行即取消的情况。
+        # 释放本轮采集锁，包括后台任务尚未运行就被取消的情况。
         self.finish_capture(capture_task)
+
+        # 清除已结束的结果发送任务。
         self.unfinished_delivery_tasks.discard(task)
         if self.delivery_task is task:
             self.delivery_task = None
@@ -273,7 +275,7 @@ class Camera:
         if task.cancelled():
             return
 
-        # 将采集或结果交付异常交给系统故障入口。
+        # 将采集或结果发送错误上报为系统故障。
         error = task.exception()
         if error is not None:
             self.on_system_failure(error)
@@ -302,14 +304,14 @@ class Camera:
         self,
         capture_task: CaptureTask | None,
     ) -> None:
-        """定向停止所属采集，只等待读帧和停流完成。
+        """停止指定采集任务，只等待读帧和停止取流完成。
 
         Args:
             capture_task: 需要停止的本轮采集，None 表示没有采集任务。
 
         Returns:
             返回示例：
-                None  # 所属采集已停流，结果交付可以继续排队
+                None  # 指定采集已停止，结果发送仍可继续排队
         """
         if capture_task is not None:
             capture_task.stop_requested.set()
@@ -324,7 +326,7 @@ class Camera:
 
         Returns:
             返回示例：
-                None  # 整轮结果已交付，采集引用已移除
+                None  # 整轮结果已发送，采集引用已移除
         """
         capture_error: MvsError | None = None
         try:
@@ -344,7 +346,7 @@ class Camera:
 
         # 相机采集故障交给所属机器处理。
         if capture_error is not None:
-            # 记录本轮采集故障身份，底层异常已有记录。
+            # 记录发生采集故障的机器和测量编号。
             logger.error(
                 "相机采集失败 machine_id=%s session_id=%s，相机序列号：%s，原因：%s",
                 self.machine_id,
@@ -352,6 +354,8 @@ class Camera:
                 capture_task.sdk_camera.serial,
                 summarize_log_reason(capture_error),
             )
+
+            # 向机器流程发送采集失败事件。
             await self.publish_event(RuntimeEvent(
                 EventType.CAPTURE_FAILED,
                 self.machine_id,
@@ -372,30 +376,32 @@ class Camera:
         )
 
         try:
-            # 将成功采集的整轮结果交回所属机器。
+            # 向机器流程发送整轮采集结果。
             await self.publish_event(RuntimeEvent(EventType.CAPTURE_COMPLETED, self.machine_id, session_id, result))
         except Exception:
-            # 记录结果交付异常并结束后台任务。
+            # 记录结果发送错误并继续抛出。
             logger.exception("相机采集结果交付到测量流程失败 machine_id=%s session_id=%s", self.machine_id, session_id)
             raise
 
     async def stop(self) -> None:
-        """停止当前采集并等待结果交付结束。
+        """停止当前采集并等待全部结果发送任务结束。
 
         Args:
             无外部参数。
 
         Returns:
             返回示例：
-                None  # 本机采集和交付全部结束
+                None  # 本机采集和结果发送全部结束
         """
         # 有采集任务时发出停止通知。
         if self.current_capture is not None:
             self.current_capture.stop_requested.set()
 
-        # 等待所有已开始的结果交付，包括旧轮仍在排队的任务。
+        # 等待全部结果发送任务，包括上一轮仍在排队的任务。
         tasks = tuple(self.unfinished_delivery_tasks)
         results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        # 将结果发送任务的失败返回给停止流程。
         for result in results:
             if isinstance(result, Exception):
                 raise result

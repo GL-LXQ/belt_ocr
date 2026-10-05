@@ -54,7 +54,6 @@ class AbnormalEventRepo:
             返回示例：
                 None  # 初始化异常事件表访问对象
         """
-        # 保存运行数据库路径。
         self.database_path = database_path
 
     def insert(
@@ -140,11 +139,12 @@ class AbnormalEventRepo:
                     "handled_at": None,  # 人工处理时间，待处理时为空
                 }]
         """
+        # 生成异常事件的筛选条件和查询参数。
         where_clause, parameters = build_event_filter(
             machine_id, session_id, start_created_at, end_created_at, handling_status,
         )
 
-        # 按记录写入时间和主键倒序读取匹配结果。
+        # 生成按记录时间和主键倒序排列的查询。
         query = (
             "SELECT abnormal_event_id, created_at, machine_id, session_id, "
             "reason, payload_json, handled_at FROM abnormal_events"
@@ -152,7 +152,7 @@ class AbnormalEventRepo:
             + " ORDER BY created_at DESC, abnormal_event_id DESC"
         )
 
-        # 将查询行转换为页面可用的字段字典。
+        # 执行查询并将结果转换为字段字典。
         with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(query, parameters).fetchall()
@@ -186,19 +186,23 @@ class AbnormalEventRepo:
                 "total": 0,  # 所有匹配事件的数量
             }
         """
+        # 生成总数统计和当前页共用的筛选条件。
         where_clause, parameters = build_event_filter(
             machine_id, session_id, start_created_at, end_created_at, handling_status,
         )
+        # 生成按时间和主键倒序的分页查询。
         query = (
             "SELECT abnormal_event_id, created_at, machine_id, session_id, reason, payload_json, handled_at "
             "FROM abnormal_events" + where_clause
             + " ORDER BY created_at DESC, abnormal_event_id DESC LIMIT ? OFFSET ?"
         )
 
-        # 固定一次查询的数据库视图，避免新异常导致数量与页面不一致。
+        # 开启读事务，避免并发写入导致总数与当前页不一致。
         with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
             connection.row_factory = sqlite3.Row
             connection.execute("BEGIN")
+
+            # 在同一快照中读取记录总数和当前页。
             total = connection.execute("SELECT COUNT(*) FROM abnormal_events" + where_clause, parameters).fetchone()[0]
             events = connection.execute(query, [*parameters, limit, offset]).fetchall()
             return {

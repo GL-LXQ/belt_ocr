@@ -23,11 +23,10 @@ async def run_blocking_operation(operation, *arguments, **keyword_arguments):
     callback = partial(context.run, operation, *arguments, **keyword_arguments)
     task = asyncio.get_running_loop().run_in_executor(None, callback)
 
-    # 登记是否收到过取消请求。
+    # 取消不能中断实际线程；等待线程退出，避免调用方提前释放文件和事务。
     cancelled = False
     while True:
         try:
-            # 等待线程结果，取消不会中断线程执行。
             result = await asyncio.shield(task)
             break
         except asyncio.CancelledError:
@@ -47,5 +46,4 @@ async def run_blocking_operation(operation, *arguments, **keyword_arguments):
     if cancelled:
         raise asyncio.CancelledError
 
-    # 透传同步函数的结果。
     return result

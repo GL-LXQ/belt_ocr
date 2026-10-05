@@ -13,7 +13,7 @@ from src.service.measurement_record_service import MeasurementRecordService
 
 @dataclass(frozen=True)
 class EvidenceFile:
-    """保存当前目录枚举得到的文件身份。"""
+    """保存证据图片编号及其文件路径。"""
 
     image_id: str
     path: Path
@@ -37,7 +37,7 @@ class EvidenceAccessError(Exception):
 
 
 class EvidenceService:
-    """复用测量服务与共享排序规则，提供有限文件访问。"""
+    """列出并打开测量记录对应目录中的证据图片。"""
 
     def __init__(self, records: MeasurementRecordService) -> None:
         """保存测量记录查询服务。
@@ -51,7 +51,7 @@ class EvidenceService:
         self.records = records
 
     def read_saved_directory(self, session_id: str) -> Path:
-        """从真实测量记录取得未经外部请求改写的目录。
+        """读取数据库中保存的证据目录，不接受请求指定的文件路径。
 
         Args:
             session_id: 请求查看的测量周期编号。
@@ -110,10 +110,12 @@ class EvidenceService:
                 "available",  # 目录读取状态
             )
         """
-        # 未知周期保持错误，不把无权访问伪装为空目录。
+        # 先确认测量记录和证据目录字段存在。
         self.read_saved_directory(session_id)
         try:
             directory = self.resolve_directory(session_id)
+
+            # 只列出当前目录中的普通 JPG 文件，为每张图片生成编号。
             files = []
             with os.scandir(directory) as entries:
                 for entry in entries:
@@ -131,12 +133,12 @@ class EvidenceService:
         except OSError:
             return [], "read_error"
 
-        # 与保留的历史界面共用数值帧号排序，不复制排序规则。
+        # 按图片中的数值帧号排序。
         files.sort(key=lambda image: build_evidence_image_sort_key(image.path))
         return files, "available" if files else "no_jpg"
 
     def open_image(self, session_id: str, image_id: str) -> tuple[BinaryIO, str, int]:
-        """用枚举得到的图片身份打开当前目录内的常规文件。
+        """按图片列表中的编号打开对应证据文件。
 
         Args:
             session_id: 请求查看的测量周期编号。
@@ -149,6 +151,7 @@ class EvidenceService:
                 1024,  # 文件字节数
             )
         """
+        # 从当前目录的图片列表中查找请求编号。
         files, state = self.list_files(session_id)
         if state not in ("available", "no_jpg"):
             raise EvidenceAccessError("证据目录不可读取，请刷新后重试。")
@@ -162,6 +165,8 @@ class EvidenceService:
             flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
             descriptor = os.open(image.path, flags)
             image_file = os.fdopen(descriptor, "rb")
+
+            # 核对打开的文件仍对应原目录和图片，拒绝读取期间被替换的路径。
             opened = os.fstat(image_file.fileno())
             directory = self.resolve_directory(session_id)
             current = image.path.lstat()
@@ -171,8 +176,11 @@ class EvidenceService:
                 raise EvidenceAccessError("图片已改变，请刷新后重试。", 409)
             return image_file, image.path.name, opened.st_size
         except (OSError, EvidenceAccessError) as error:
+            # 读取失败时关闭已打开的文件。
             if image_file is not None:
                 image_file.close()
+
+            # 将文件错误转换为页面可展示的访问提示。
             if isinstance(error, EvidenceAccessError):
                 raise
             status_code = 403 if isinstance(error, PermissionError) else 404

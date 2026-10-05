@@ -63,6 +63,7 @@ function updateOpen(value: boolean) {
   const retainedPanel = !open.value ? panelElement.value : undefined
   open.value = value
   if (!value) {
+    // 关闭后恢复触发按钮焦点；其他弹窗已打开时不抢走焦点。
     if (restoreFocusOnClose) {
       void nextTick(() => {
         const anotherDialog = document.querySelector('.dialog-panel[data-state="open"]')
@@ -76,11 +77,12 @@ function updateOpen(value: boolean) {
     }
     return
   }
+  // 打开时复制页面日期作为本次草稿。
   restoreFocusOnClose = true
   draftStart.value = props.startDate
   draftEnd.value = props.endDate
 
-  // 定位已有端点或本地当天所在月份。
+  // 已有开始日期时继续选择结束日期，否则从开始日期选起。
   activeEndpoint.value = props.startDate && !props.endDate ? 'end' : 'start'
   // 重开退出中的同一浮层时聚焦当前端点。
   if (retainedPanel) {
@@ -95,6 +97,7 @@ function updateOpen(value: boolean) {
           ?.focus({ preventScroll: true })
     })
   }
+  // 将日历定位到已有日期或本地当天所在月份。
   const initialDate = props.startDate || props.endDate
   const currentDate = new Date()
   placeholder.value = initialDate

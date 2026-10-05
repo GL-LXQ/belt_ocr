@@ -105,6 +105,7 @@ async function toggleMachineEnabled(machine: Machine) {
  * Returns: 无；editor 打开并保留该机器的草稿。
  */
 function editMachine(machine?: Machine) {
+  // 选择已有草稿，首次编辑时从已保存记录复制。
   if (saving.value) return
   editingId.value = machine?.id ?? null
   const key = String(editingId.value ?? 'new')
@@ -116,6 +117,7 @@ function editMachine(machine?: Machine) {
       enabled: machine.enabled,
       remark: machine.remark,
     }
+  // 清除上次错误并打开编辑表单。
   formError.value = ''
   errorField.value = ''
   editor.value = true
@@ -126,6 +128,7 @@ function editMachine(machine?: Machine) {
  * Returns: Promise<void>；成功关闭表单，失败保留草稿。
  */
 async function saveMachine() {
+  // 记录本次编辑对象并禁用重复提交。
   if (saving.value) return
   const id = editingId.value
   saving.value = true
@@ -133,10 +136,12 @@ async function saveMachine() {
   formError.value = ''
   errorField.value = ''
   try {
+    // 根据是否已有机器编号，提交新增或修改请求。
     await api(id === null ? '/machines' : `/machines/${id}`, {
       method: id === null ? 'POST' : 'PUT',
       body: JSON.stringify(draft.value),
     })
+    // 保存成功后删除旧草稿，新增表单恢复为空白。
     delete drafts[String(id ?? 'new')]
     if (id === null)
       drafts.new = {
@@ -146,10 +151,12 @@ async function saveMachine() {
         enabled: true,
         remark: '',
       }
+    // 关闭编辑器，显示保存结果并刷新列表。
     editor.value = false
     notice.value = id === null ? '机器已添加，请在系统配置中检查 DI 通道绑定。' : '机器配置已保存。'
     await load()
   } catch (failure) {
+    // 保留未保存的草稿，并定位服务端返回的错误字段。
     formError.value = errorText(failure)
     errorField.value = failure instanceof ApiError ? failure.field || '' : ''
   } finally {
@@ -168,9 +175,11 @@ async function deleteMachine() {
   notice.value = ''
   formError.value = ''
   try {
+    // 请求删除机器，成功后移除对应草稿和确认框。
     await api(`/machines/${deletedId}`, { method: 'DELETE' })
     delete drafts[String(deletedId)]
     if (deleting.value?.id === deletedId) deleting.value = null
+    // 显示删除结果并重新读取机器列表。
     notice.value = '机器已移除，已保存的测量记录仍可查询。'
     await load()
   } catch (failure) {

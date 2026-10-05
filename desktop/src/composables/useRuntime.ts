@@ -27,8 +27,9 @@ export function applySnapshot(snapshot: Snapshot, reset = false) {
 
   return true
 }
-/** 重连时重新读取快照，再消费仅包含业务状态的 SSE。Args: 无。Returns: 循环退出时完成。 */
+/** 读取运行快照并持续接收 SSE 更新，断线后自动重连。Args: 无。Returns: 循环退出时完成。 */
 export async function connectRuntime() {
+  // 取消旧连接，并为本次连接创建独立编号和取消信号。
   disconnectRuntime()
   const current = ++generation
   streamController = new AbortController()
@@ -37,9 +38,12 @@ export async function connectRuntime() {
   while (!signal.aborted && current === generation) {
     connection.value = retry ? 'reconnecting' : 'connecting'
     try {
+      // 重连后先读取完整状态，允许新后端从头编号。
       const snapshot = await api<Snapshot>('/state', { signal })
       if (signal.aborted || current !== generation) return
       applySnapshot(snapshot, true)
+
+      // 使用当前会话令牌订阅运行事件。
       const endpoint = requestOptions('/events')
       const response = await fetch(endpoint.url, {
         headers: { ...endpoint.headers, Accept: 'text/event-stream' },
@@ -49,11 +53,13 @@ export async function connectRuntime() {
       connection.value = 'connected'
       runtimeError.value = ''
       retry = 0
+      // 只接受当前连接收到的成功快照事件。
       const parser = createSseParser((event) => {
         if (event.event !== 'snapshot' || signal.aborted || current !== generation) return
         const envelope = JSON.parse(event.data) as Envelope<Snapshot>
         if (envelope.success) applySnapshot(envelope.data)
       })
+      // 连续解码网络分片，保留分片之间未完成的字符和事件。
       const reader = response.body.getReader()
       const decoder = new TextDecoder()
       try {
@@ -63,6 +69,7 @@ export async function connectRuntime() {
           parser.push(decoder.decode(next.value, { stream: true }))
         }
       } finally {
+        // 结束读取并释放流锁。
         await reader.cancel().catch(() => {})
         reader.releaseLock()
       }
@@ -72,6 +79,7 @@ export async function connectRuntime() {
       runtimeError.value = errorText(error)
       connection.value = 'reconnecting'
       retry++
+      // 逐步延长重连间隔，收到取消信号时立即结束等待。
       await new Promise<void>((resolve) => {
         const finish = () => {
           clearTimeout(timer)

@@ -14,7 +14,7 @@ class MeasurementRecord:
     machine_id: str  # 机器编号
     session_id: str  # 测量周期编号
     start_time: str  # 本轮开始时间
-    finish_time: str  # 本轮结算时间
+    finish_time: str  # 本轮测量结束时间
     recognized_lines: tuple[str, ...]  # 大写且去除所有空白的正式识别文字
     final_frequency_hz: float | None  # 最终频率
     measurement_frequencies: tuple[dict, ...]  # 频率明细
@@ -293,12 +293,14 @@ class MeasurementRecordRepo:
         with closing(sqlite3.connect(self.database_path, timeout=1)) as connection, connection:
             connection.row_factory = sqlite3.Row
             connection.execute("BEGIN")
+
+            # 统计符合当前筛选条件的记录总数。
             total = connection.execute(
                 "SELECT COUNT(*) FROM measurement_records AS record" + where_clause,
                 parameters,
             ).fetchone()[0]
 
-            # 读取同一快照下的本页记录后释放事务和连接。
+            # 在同一快照中读取当前页，退出上下文后释放事务和连接。
             records = self._read_record_rows(connection, where_clause, parameters, limit, offset)
         return {
             "records": records,
@@ -440,12 +442,12 @@ class MeasurementRecordRepo:
                 "record.needs_review = 1 AND record.reviewed_at IS NOT NULL"
             )
 
-        # 绑定机器条件。
+        # 添加指定机器的筛选条件。
         if machine_id is not None:
             conditions.append("record.machine_id = ?")
             parameters.append(machine_id)
 
-        # 绑定结束时间范围。
+        # 添加包含起点、不包含终点的结束时间范围。
         if start_finish_time is not None:
             conditions.append("record.finish_time >= ?")
             parameters.append(start_finish_time)

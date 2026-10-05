@@ -156,6 +156,7 @@ watch(
   },
   { flush: 'sync' },
 )
+// 已提交的测量周期列表变化时刷新今日统计。
 watch(
   () =>
     runtime.value?.sessions

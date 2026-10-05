@@ -193,6 +193,7 @@ async def serve_backend(options: dict, desktop: bool, output) -> int:
             await asyncio.gather(shutdown_waiter, return_exceptions=True)
         return 2 if application.state.runtime_host.cleanup_failed else 0
     finally:
+        # 关闭本次启动时创建的监听套接字。
         listener.close()
 
 
@@ -206,12 +207,14 @@ def main() -> int:
         0  # 后端正常退出
         2  # 启动参数或资源释放失败
     """
+    # 读取桌面模式、配置路径和开发监听端口。
     parser = argparse.ArgumentParser(description="BeltVision 本机 FastAPI 后端")
     parser.add_argument("--desktop", action="store_true", help="从 stdin 读取桌面临时启动参数")
     parser.add_argument("--config-dir", type=Path, default=SOURCE_DIRECTORY.parent / "config")
     parser.add_argument("--ocr-config", type=Path)
     parser.add_argument("--port", type=int, default=8765)
     arguments = parser.parse_args()
+    # 将 stdout 留给握手消息，普通输出和日志转到 stderr。
     output = sys.stdout
     sys.stdout = sys.stderr
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -235,11 +238,11 @@ def main() -> int:
                 diagnostic_log_file, encoding="utf-8"
             )
 
-            # 为文件日志设置格式并接入根日志器。
+            # 设置诊断文件的日志格式。
             diagnostic_handler.setFormatter(
                 logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
             )
-            # 专项文件保留普通日志和专用时序 DEBUG。
+            # 将普通日志和测量时序 DEBUG 写入诊断文件。
             diagnostic_handler.addFilter(
                 lambda record: record.levelno >= logging.INFO or record.name == "measurement.timing"
             )
@@ -274,17 +277,19 @@ def main() -> int:
                 logging.getLogger(__name__).error("后端启动失败：%s", error)
                 return 2
         else:
+            # 将开发启动参数转换为后端选项。
             options = {
                 "config_dir": str(arguments.config_dir),
                 "ocr_config_path": str(arguments.ocr_config) if arguments.ocr_config else None,
                 "port": arguments.port,
             }
+        # 运行后端并等待正常关闭或启动失败。
         return asyncio.run(serve_backend(options, arguments.desktop, output))
     except Exception:
         logging.getLogger(__name__).exception("后端运行发生未预期异常")
         return 2
     finally:
-        # 关闭专项文件并恢复专用时序 logger。
+        # 移除诊断日志处理器并关闭文件。
         if diagnostic_handler is not None:
             logging.getLogger().removeHandler(diagnostic_handler)
             timing_logger.removeHandler(diagnostic_handler)
@@ -292,6 +297,7 @@ def main() -> int:
                 diagnostic_handler.close()
             except OSError as error:
                 print(f"运行诊断日志关闭失败，原因：{error}", file=sys.stderr)
+        # 恢复测量时序日志器的原有设置。
         timing_logger.setLevel(previous_timing_level)
         timing_logger.propagate = previous_timing_propagation
 

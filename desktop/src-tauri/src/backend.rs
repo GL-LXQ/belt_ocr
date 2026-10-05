@@ -159,7 +159,7 @@ impl Supervisor {
     }
 
     pub fn start(self: &Arc<Self>) -> Result<(), String> {
-        // 锁内登记所有权，防止重复点击同时启动两个后端。
+        // 在锁内登记停止通道，防止重复点击同时启动两个后端。
         let (sender, receiver) = mpsc::channel();
         {
             let mut inner = self.inner.lock().unwrap();
@@ -170,6 +170,7 @@ impl Supervisor {
             inner.connection = None;
             inner.status = Status::create("starting", "正在启动本机后端…", true);
         }
+        // 通知界面启动状态，再在线程中启动和监控后端。
         (self.on_status)(self.status());
         let supervisor = self.clone();
         thread::spawn(move || supervisor.run_backend(receiver));
@@ -194,7 +195,7 @@ impl Supervisor {
     }
 
     fn finish(&self, expected: bool, detail: String) {
-        // 清除令牌和进程所有权后才允许重试或退出桌面。
+        // 清除连接令牌和停止通道，并记录进程退出结果。
         let (status, should_exit) = {
             let mut inner = self.inner.lock().unwrap();
             inner.connection = None;
@@ -209,6 +210,7 @@ impl Supervisor {
             };
             (inner.status.clone(), inner.exit_after_stop && expected)
         };
+        // 通知界面；用户请求退出且后端正常结束时才关闭桌面。
         (self.on_status)(status);
         if should_exit {
             (self.on_exit)();
@@ -216,7 +218,7 @@ impl Supervisor {
     }
 
     fn run_backend(&self, stop_receiver: mpsc::Receiver<()>) {
-        // 启动配置来自固定程序路径和操作者环境，不接受网页指定路径。
+        // 读取桌面确定的启动配置，检查程序和配置文件是否存在。
         let launch = match self.launch.clone() {
             Ok(value) => value,
             Err(message) => {
@@ -235,13 +237,14 @@ impl Supervisor {
             return;
         }
 
-        // 每次启动生成新令牌，仅通过子进程标准输入传递。
+        // 为本次启动生成新的随机会话令牌。
         let mut secret = [0_u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut secret);
         let token = secret
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
+        // 设置后端启动参数、工作目录和标准输入输出管道。
         let mut command = Command::new(&launch.executable);
         command
             .args(&launch.arguments)
@@ -274,6 +277,7 @@ impl Supervisor {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
         }
+        // 启动子进程，失败时恢复可重试状态。
         let mut child = match command.spawn() {
             Ok(value) => value,
             Err(error) => {
@@ -285,7 +289,7 @@ impl Supervisor {
             }
         };
 
-        // 保持 stdin 存活；桌面异常退出时 EOF 会触发后端的同一清理流程。
+        // 通过 stdin 发送配置和令牌，并保持管道打开；桌面退出后的 EOF 会触发后端清理。
         let mut input = child.stdin.take();
         let bootstrap = Bootstrap {
             token: &token,
@@ -319,6 +323,7 @@ impl Supervisor {
                 }
             }
         });
+        // 持续检查握手、退出请求和子进程状态。
         self.monitor_child(
             &mut child,
             &mut input,
@@ -344,12 +349,14 @@ impl Supervisor {
             .timeout(Duration::from_secs(3))
             .build()
             .unwrap();
+        // 记录启动时间和关闭进度。
         let started = Instant::now();
         let mut connection: Option<Connection> = None;
         let mut stopping = !wrote_bootstrap;
         let mut shutdown_sent = false;
         let mut startup_failed = !wrote_bootstrap;
         loop {
+            // 确认子进程实际退出后才清除连接并允许重试。
             match child.try_wait() {
                 Ok(Some(status)) => {
                     let detail = if startup_failed {
@@ -374,6 +381,7 @@ impl Supervisor {
                 }
                 Ok(None) => {}
             }
+            // 接到桌面退出请求时切换为正在停止。
             if stop_receiver.try_recv().is_ok() && !stopping {
                 stopping = true;
                 self.publish(Status::create(
@@ -383,7 +391,7 @@ impl Supervisor {
                 ));
             }
 
-            // 握手 PID 必须是本窗口直接启动的进程。
+            // 检查握手地址和 PID，再调用鉴权健康接口确认服务就绪。
             if connection.is_none() && !startup_failed {
                 if let Ok(handshake) = handshake_receiver.try_recv() {
                     match validate_handshake(&handshake, child.id()) {
@@ -422,6 +430,7 @@ impl Supervisor {
                         }
                     }
                 } else if started.elapsed() > Duration::from_secs(90) {
+                    // 握手超时后关闭输入管道，请求清理并继续等待进程退出。
                     startup_failed = true;
                     stopping = true;
                     input.take();
@@ -433,7 +442,7 @@ impl Supervisor {
                 }
             }
 
-            // 关闭请求先走鉴权接口；通信失败时通过 EOF 请求相同清理，绝不按固定期限强杀。
+            // 已连接时先调用关闭接口，再关闭 stdin；EOF 同样触发清理，始终等待实际退出。
             if stopping && !shutdown_sent {
                 if let Some(connection) = &connection {
                     let response = client

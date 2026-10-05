@@ -23,14 +23,16 @@ function release() {
   source.value = ''
   ready.value = false
 }
-/** 每次切图取消旧请求，释放上张原图。Args: 无。Returns: 无。 */
+/** 读取当前图片，取消旧请求并释放旧图片地址。Args: 无。Returns: 无。 */
 async function loadImage() {
+  // 使旧请求失效，并清空上张图片和错误提示。
   const current = ++generation
   controller?.abort()
   release()
   error.value = ''
   loading.value = false
   if (!props.path || props.active === false || !viewActive) return
+  // 读取当前图片，只为仍在显示的请求创建对象地址。
   controller = new AbortController()
   loading.value = true
   try {
@@ -54,10 +56,12 @@ async function loadImage() {
  * Returns: Promise<void>；成功后 ready 为 true，loading 为 false。
  */
 async function finishImageLoad(event: Event) {
+  // 忽略已经切走的图片发出的加载事件。
   const image = event.target as HTMLImageElement
   const current = generation
   if (image.getAttribute('src') !== source.value) return
   try {
+    // 等待解码完成，且图片仍是当前图片时才显示。
     if (image.decode) await image.decode()
     if (current !== generation || image.getAttribute('src') !== source.value) return
     ready.value = true
@@ -80,11 +84,13 @@ function failImageLoad(event: Event) {
 }
 watch(() => [props.path, props.active], loadImage, { immediate: true })
 let activated = false
+// 返回缓存页面时重新读取图片。
 onActivated(() => {
   viewActive = true
   if (activated) void loadImage()
   activated = true
 })
+// 离开缓存页面时中止请求并释放图片。
 onDeactivated(() => {
   viewActive = false
   generation++
@@ -92,6 +98,7 @@ onDeactivated(() => {
   release()
   loading.value = false
 })
+// 组件销毁时清理尚未完成的请求和图片地址。
 onBeforeUnmount(() => {
   generation++
   controller?.abort()

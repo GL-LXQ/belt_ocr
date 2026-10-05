@@ -66,10 +66,10 @@ class ConfigurationServiceError(Exception):
 
 
 class ConfigurationService:
-    """持有原始 YAML 基线，只把有效的可编辑草稿写回配置。"""
+    """保存最近读取的 YAML 内容，并校验和写入页面允许修改的配置。"""
 
     def __init__(self, configuration_directory: Path) -> None:
-        """保存配置路径，等首次读取后建立基线。
+        """保存配置路径，准备记录最近一次读取的内容。
 
         Args:
             configuration_directory: 包含 config.yaml 的配置目录。
@@ -83,13 +83,13 @@ class ConfigurationService:
         self.configuration_directory = configuration_directory.resolve()
         self.configuration_path = self.configuration_directory / "config.yaml"
 
-        # 初始化最近一次成功读取或保存的配置基线。
+        # 保存最近一次成功读取或写入的配置内容。
         self.source_bytes: bytes | None = None
         self.document = {}
         self.settings = {}
 
     def read_configuration(self) -> dict:
-        """读取原始配置，不用运行校验阻挡尚待修正的字段。
+        """读取原始配置供页面修改，暂不执行启动前的配置校验。
 
         Args:
             无外部参数。
@@ -105,7 +105,7 @@ class ConfigurationService:
                 }
         """
         with self._lock:
-            # 完整读取文件后解析，失败时不改变上次成功读取的基线。
+            # 读取并解析配置文件，失败时保留上次成功读取的内容。
             try:
                 source_bytes = self.configuration_path.read_bytes()
                 document = yaml.safe_load(source_bytes.decode("utf-8"))
@@ -117,7 +117,7 @@ class ConfigurationService:
             except (yaml.YAMLError, ValueError, TypeError, KeyError, AttributeError) as error:
                 raise ConfigurationServiceError(f"配置文件格式或字段结构异常，请检查后重新读取。\n{error}") from error
 
-            # 分开保存嵌套原文与展示值，页面不能直接修改保存基线。
+            # 保存原始配置，并返回独立的页面数据副本。
             self.source_bytes = source_bytes
             self.document = document
             self.settings = settings
@@ -188,6 +188,8 @@ class ConfigurationService:
         # 只允许调整已有绑定或为实际机器补绑，不接受虚构机器编号。
         if "io_machine_channels" in draft:
             self.merge_channel_mapping(document, draft["io_machine_channels"], machines)
+
+        # 校验合并后的完整运行配置。
         try:
             settings = prepare_configuration_settings(document, self.configuration_directory)
             known_fields = {field.name for field in fields(AppConfig)}
@@ -197,6 +199,8 @@ class ConfigurationService:
                 raise ConfigurationServiceError(f"配置文件包含未识别字段：{names}。请检查配置文件。", str(unknown_fields[0]))
             configuration = AppConfig(**settings)
             configuration.validate()
+
+            # 校验启用机器的 DI 通道配置。
             enabled_ids = {str(machine["id"]) for machine in machines if machine["enabled"]}
             validate_io_configuration(configuration, enabled_ids)
         except ConfigurationValidationError as error:
@@ -224,9 +228,11 @@ class ConfigurationService:
             返回示例：
                 None  # 有效通道写入副本，未修改配置文件
         """
-        # 只接受映射结构，并为已有 YAML 数字键保留原类型。
+        # 检查 DI 通道输入是否为映射。
         if not isinstance(mapping, dict):
             raise ConfigurationServiceError("机器与 DI 绑定必须是映射。", "io_machine_channels")
+
+        # 读取原通道配置，保留 YAML 中机器编号的数字或字符串类型。
         section = next(
             (name for name in ("application", "camera", "ocr", "frequency", "machine", "io")
              if "io_machine_channels" in (document.get(name) or {})),
@@ -268,7 +274,7 @@ class ConfigurationService:
             self.prepare_configuration(draft, machines)
 
     def save_configuration(self, draft: dict, machine_reader: Callable[[], dict], *, expected_revision: str) -> dict:
-        """校验草稿并完成同目录原子替换，成功后才更新基线。
+        """校验草稿并原子替换配置文件，成功后更新最近保存的内容。
 
         Args:
             draft: 当前页面草稿。
@@ -286,7 +292,7 @@ class ConfigurationService:
                 }
         """
         with self._lock:
-            # 查询当前机器，保留机器读取错误的优先级。
+            # 读取当前机器列表。
             machines = machine_reader()["machines"]
 
             # 核对客户端版本与当前文件的原始字节摘要。
@@ -304,7 +310,7 @@ class ConfigurationService:
                 if self.configuration_path.read_bytes() != self.source_bytes:
                     raise ConfigurationServiceError("配置文件已被外部修改，草稿已保留；请重新读取并核对后再保存。")
 
-                # 序列化后比较类型，整数修正不能被数值相等吞掉。
+                # 比较序列化内容，保留整数与小数类型变化；内容相同则跳过写入。
                 content = yaml.safe_dump(document, allow_unicode=True, sort_keys=False).encode("utf-8")
                 baseline_content = yaml.safe_dump(self.document, allow_unicode=True, sort_keys=False).encode("utf-8")
                 if content == baseline_content:
@@ -334,13 +340,14 @@ class ConfigurationService:
             except (OSError, UnicodeError, yaml.YAMLError) as error:
                 raise ConfigurationServiceError(f"配置保存失败，草稿已保留。请检查磁盘空间和文件权限。\n{error}") from error
             finally:
+                # 清理保存失败后留下的临时文件。
                 if temporary_path is not None:
                     try:
                         temporary_path.unlink(missing_ok=True)
                     except OSError:
                         logger.warning("临时配置文件清理失败：%s", temporary_path, exc_info=True)
 
-            # 原子替换成功后发布新基线，不重新读取或热更新 Runtime。
+            # 文件替换成功后更新最近保存的配置内容。
             self.source_bytes = content
             self.document = document
             self.settings = settings

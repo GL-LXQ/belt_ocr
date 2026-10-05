@@ -50,12 +50,16 @@ class LocalSessionMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+
+        # 读取请求来源和主机名。
         headers = {key.decode("latin-1").lower(): value.decode("latin-1") for key, value in scope["headers"]}
         origin = headers.get("origin")
         try:
             host = urlsplit("//" + headers.get("host", "")).hostname
         except ValueError:
             host = None
+
+        # 检查连接地址是否为本机回环地址。
         client = scope.get("client")
         try:
             local_client = client is not None and ipaddress.ip_address(client[0]).is_loopback
@@ -69,9 +73,12 @@ class LocalSessionMiddleware:
         elif origin is not None and origin not in self.allowed_origins:
             error = (403, "请求来源不受信任。")
         elif scope["method"] != "OPTIONS":
+            # 普通请求必须携带本次启动的访问令牌。
             supplied = headers.get("authorization", "")
             if not secrets.compare_digest(supplied.encode("latin-1"), ("Bearer " + self.token).encode("utf-8")):
                 error = (401, "会话已失效，请重新连接桌面后端。")
+
+        # 返回来源或认证错误，并禁止缓存错误响应。
         if error is not None:
             error_headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
             if origin in self.allowed_origins:

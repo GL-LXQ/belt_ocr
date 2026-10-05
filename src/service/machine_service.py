@@ -68,7 +68,6 @@ class MachineService:
             返回示例：
                 None  # 完成机器业务服务初始化
         """
-        # 保存机器表访问对象。
         self.machine_repo = machine_repo
 
     @staticmethod

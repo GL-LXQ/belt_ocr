@@ -24,7 +24,6 @@ def create_abnormal_event_router() -> APIRouter:
     """
     router = APIRouter()
 
-    # 查询异常事件并保存人工处理标记。
     @router.get("/abnormal-events", response_model=ApiResult[JsonValue], name="abnormal_events")
     async def list_abnormal_events(
         request: Request,
@@ -51,7 +50,7 @@ def create_abnormal_event_router() -> APIRouter:
         Returns:
             ApiResult(...)  # data.events 为异常事件列表
         """
-        # 保留结束日期边界检查。
+        # 拒绝无法再增加一天作为查询上界的结束日期。
         if end_date == date.max:
             return make_response(Result.error("结束日期不能晚于 9999-12-30。"), 422)
 
@@ -99,11 +98,12 @@ def create_abnormal_event_router() -> APIRouter:
         Returns:
             ApiResult(...)  # data.event 为原始异常详情
         """
-        # 在线程中执行异常事件操作，并保留缺失记录的 HTTP 404。
+        # 在线程中读取异常详情。
         try:
             event_details = await asyncio.to_thread(request.app.state.abnormal_event_service.get_event, event_id)
         except AbnormalEventServiceError as error:
             return make_response(Result.error(str(error)))
+        # 查询不到记录时返回 HTTP 404。
         if event_details["event"] is None:
             return make_response(Result.error("未找到异常事件。"), 404)
         return make_response(Result.ok(event_details))
@@ -128,7 +128,7 @@ def create_abnormal_event_router() -> APIRouter:
         Returns:
             ApiResult(...)  # data.event 为保存后的异常事件，不存在时返回 HTTP 404
         """
-        # 在线程中执行异常事件操作，并保留缺失记录的 HTTP 404。
+        # 在线程中保存异常的人工处理标记。
         try:
             updated_event = await asyncio.to_thread(
                 request.app.state.abnormal_event_service.set_handling_status,
@@ -137,6 +137,7 @@ def create_abnormal_event_router() -> APIRouter:
             )
         except AbnormalEventServiceError as error:
             return make_response(Result.error(str(error)))
+        # 保存时记录已不存在则返回 HTTP 404。
         if updated_event["event"] is None:
             return make_response(Result.error("未找到异常事件。"), 404)
         return make_response(Result.ok(updated_event))

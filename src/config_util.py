@@ -76,11 +76,9 @@ class AppConfig:
             返回示例：
                 Path("runtime/measurements.recovery.sqlite3")  # 运行库路径
         """
-        # 有显式配置时直接使用配置路径。
         if self.recovery_database_path is not None:
             return self.recovery_database_path
 
-        # 未配置时按业务库文件名追加 recovery 后缀。
         return self.database_path.with_suffix(".recovery.sqlite3")
 
     def validate(self) -> None:
@@ -164,6 +162,7 @@ class AppConfig:
         if self.recovery_path.resolve() == self.database_path.resolve():
             raise ValueError("恢复库与最终结果库必须使用不同文件。")
 
+        # 检查 Modbus 通信间隔、波特率和起始地址的范围。
         if self.modbus_poll_interval_ms <= 0:
             raise ValueError("modbus_poll_interval_ms 必须大于零。")
         if self.modbus_reconnect_interval_ms <= 0:
@@ -269,7 +268,6 @@ def prepare_configuration_settings(section_settings: dict, configuration_directo
     channel_items = (settings.get("io_machine_channels") or {}).items()
     settings["io_machine_channels"] = {str(machine_id): channel for machine_id, channel in channel_items}
 
-    # 返回合并后的扁平参数字典。
     return settings
 
 

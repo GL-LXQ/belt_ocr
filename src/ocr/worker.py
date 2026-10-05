@@ -7,7 +7,7 @@ import traceback
 
 
 def wait_for_parent_release(connection):
-    """在父进程建立所有权保护前等待放行或父进程退出。
+    """等待父进程允许加载模型，父进程退出时结束等待。
 
     Args:
         connection: 私有子端通信连接。
@@ -42,41 +42,50 @@ def run_ocr_worker(connection, config_path):
         if not wait_for_parent_release(connection):
             return
 
-        # 仅在受保护的子进程中加载模型与重型依赖。
+        # 收到父进程启动通知后导入推理依赖。
         connection.send(("initializing", "导入推理依赖"))
         import numpy as np
         from .config import load_config
         from .engine import BeltOCREngine
 
-        # 读取模型配置并报告实际模型初始化阶段。
+        # 读取配置并初始化 OCR 模型。
         configuration = load_config(config_path)
         connection.send(("initializing", "初始化推理模型"))
         engine = BeltOCREngine(configuration)
         connection.send(("ready",))
 
-        # 每轮按原顺序读取、推理和整理全部图片。
+        # 持续接收整轮识别请求。
         while True:
             kind, request_id, session_id, image_count = connection.recv()
             if kind != "recognize":
                 raise ValueError("未知 OCR 请求")
+
+            # 按原顺序读取每张图片并执行识别。
             for image_index in range(image_count):
                 frame_id, width, height = connection.recv()
                 pixels = connection.recv_bytes()
                 image = np.frombuffer(pixels, dtype=np.uint8).reshape(height, width)
                 result = engine.process_image(image)
+
+                # 向父进程返回单张图片的识别结果。
                 connection.send(("image", request_id, frame_id, result))
 
                 # 释放已经完成推理的原始图像引用。
                 del image, pixels, result
+
+            # 通知父进程本轮全部图片已识别完成。
             connection.send(("complete", request_id, image_count))
     except (EOFError, BrokenPipeError):
         pass
     except Exception:
-        # 保留原始异常类型和堆栈，不转为普通业务失败。
+        # 向父进程发送原始异常堆栈。
         try:
             connection.send(("error", request_id, traceback.format_exc()))
+
+            # 等待父进程结束通信。
             connection.recv()
         except (OSError, EOFError):
             pass
     finally:
+        # 关闭子进程的通信连接。
         connection.close()

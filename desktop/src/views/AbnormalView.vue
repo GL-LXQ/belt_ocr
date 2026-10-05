@@ -83,16 +83,18 @@ const stale = computed(() => Boolean(data.value && loadedQuery.value !== request
  * Returns: Promise<void>；更新事件、总数和分页状态。
  */
 async function load(target = page.value) {
+  // 关闭处理菜单并清除上次列表操作的反馈。
   listSequence += 1
   handlingMenuId.value = null
   handlingError.value = ''
   handlingMessage.value = ''
+  // 固定本次筛选条件，记录请求的页码和查询标识。
   const currentFilters = { ...applied.value }
   const nextQuery = query({ ...currentFilters, page: target, page_size: 20 })
   page.value = target
   requestedQuery.value = nextQuery
 
-  // 保留只读旧结果，失效末页的校正读取不展示中间空页。
+  // 保留旧结果等待新页；目标页超过末页时继续读取新的末页。
   await request.run(async (signal) => {
     let currentPage = target
     while (true) {
@@ -158,6 +160,7 @@ async function showEvent(id: number) {
   copyMessage.value = ''
   copyError.value = ''
   copyingLabel.value = ''
+  // 清空旧详情后读取当前选择的异常。
   await detail.run((signal) => api(`/abnormal-events/${id}`, { signal }), true)
 }
 /**
@@ -234,6 +237,7 @@ async function updateHandling(event: AbnormalEvent) {
   handlingMessage.value = ''
   detailHandlingMessage.value = ''
   try {
+    // 切换当前异常的人工处理标记。
     const result = await api<{ event: AbnormalEvent }>(`/abnormal-events/${eventId}/handling`, {
       method: 'PUT',
       body: JSON.stringify({ handling_status: event.handled_at == null ? 'handled' : 'pending' }),

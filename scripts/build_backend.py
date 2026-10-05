@@ -51,10 +51,12 @@ def build_backend() -> int:
         完整返回示例：
         0  # 静态检查或构建成功；失败返回非零值
     """
+    # 读取依赖检查和无 OCR 开发构建选项。
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="只检查构建依赖，不打包或读取现场数据")
     parser.add_argument("--development-without-ocr", action="store_true", help="仅供 API 构建验证，产物不能启动现场监测")
     arguments = parser.parse_args()
+    # 检查当前解释器和本次构建所需依赖。
     errors = check_environment(require_ocr=not arguments.development_without_ocr)
     if errors:
         for error in errors:
@@ -68,6 +70,7 @@ def build_backend() -> int:
     if STAGING.exists():
         print(f"目标已存在：{STAGING}；请先将旧构建移到其他位置。", file=sys.stderr)
         return 1
+    # 创建构建目录，并生成可区分后端主进程与冻结子进程的入口。
     build_root = ROOT / "build" / "backend"
     build_root.mkdir(parents=True, exist_ok=True)
     entry = build_root / "entry.py"
@@ -96,15 +99,17 @@ def build_backend() -> int:
     else:
         for package in ("paddle", "paddleocr", "paddlex"):
             command.extend(["--collect-all", package])
+    # 加入生成的入口并执行打包。
     command.append(str(entry))
     subprocess.run(command, cwd=ROOT, check=True)
 
-    # Tauri 按固定资源路径打包整个目录，源码配置、数据库和证据均不随包复制。
+    # 检查生成的程序，并将构建产物复制到 Tauri 资源目录。
     built = build_root / "dist" / "beltvision-backend"
     binary_name = "beltvision-backend.exe" if sys.platform == "win32" else "beltvision-backend"
     if not (built / binary_name).is_file():
         raise RuntimeError("PyInstaller 未生成预期的 sidecar 可执行文件。")
     shutil.copytree(built, STAGING)
+    # 保存构建平台、Python 版本和 OCR 打包情况。
     manifest = {
         "python": platform.python_version(),
         "system": platform.system(),

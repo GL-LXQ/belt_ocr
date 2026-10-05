@@ -332,7 +332,7 @@ class MeasurementRecordService:
             # 将人工文字整理为 JSON。
             reviewed_lines = json.dumps(tuple(recognized_lines), ensure_ascii=False)
 
-        # 使用统一 UTC 时间提交复核并报告重复操作。
+        # 使用当前 UTC 时间保存人工复核结果。
         reviewed_at = datetime.now(timezone.utc).isoformat()
         try:
             updated = self.measurement_record_repo.complete_review(
@@ -344,6 +344,8 @@ class MeasurementRecordService:
 
             # 抛出可直接展示的业务提示。
             raise MeasurementRecordServiceError("人工复核保存失败。") from error
+
+        # 未更新记录时提示复核已完成。
         if not updated:
             raise MeasurementReviewAlreadyCompletedError("该记录已完成复核。")
 

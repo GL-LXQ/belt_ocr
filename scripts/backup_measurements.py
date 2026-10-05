@@ -57,10 +57,11 @@ def read_snapshot_records(database_path: Path) -> tuple[list[tuple[str, str]], i
                 1,  # 机器记录总数，含已停用或软删除机器
             )
     """
-    # 校验整个 SQLite 文件，再读取备份需要的关联信息。
+    # 以只读方式检查 SQLite 文件完整性。
     with closing(sqlite3.connect(database_path.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
         if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("业务库完整性检查失败。")
+        # 读取测量记录的证据目录和机器总数。
         records = connection.execute(
             "SELECT session_id, evidence_directory FROM measurement_records ORDER BY session_id"
         ).fetchall()
@@ -89,12 +90,13 @@ def resolve_backup_path(backup_directory: Path, relative_path: str) -> Path:
     ):
         raise ValueError(f"备份清单路径不合法：{relative_path}")
 
-    # 逐级拒绝符号链接，再检查实际路径归属。
+    # 拒绝路径中任意一级使用符号链接。
     candidate = backup_directory
     for component in portable_path.parts:
         candidate = candidate / component
         if candidate.is_symlink():
             raise ValueError(f"备份清单路径使用符号链接：{relative_path}")
+    # 确认解析后的路径仍位于备份目录内。
     resolved = candidate.resolve(strict=True)
     if resolved == backup_directory or not resolved.is_relative_to(backup_directory):
         raise ValueError(f"备份清单路径超出目录或使用符号链接：{relative_path}")
@@ -179,13 +181,14 @@ def verify_backup(backup_directory: Path, *, manifest: dict | None = None) -> di
     if len(expected_paths) != len(files) or "measurements.sqlite3" not in expected_paths:
         raise ValueError("备份清单包含重复文件或缺少业务库。")
 
-    # 逐文件核对大小与摘要，并拒绝未登记的文件或符号链接。
+    # 逐文件核对清单记录的大小和摘要。
     for item in files:
         file_path = resolve_backup_path(backup_directory, item["path"])
         if not file_path.is_file():
             raise ValueError(f"备份内容不是普通文件：{item['path']}")
         if describe_file(file_path, backup_directory) != item:
             raise ValueError(f"备份文件校验失败：{item['path']}")
+    # 检查实际目录中的额外文件、符号链接和特殊文件。
     actual_paths = set()
     for file_path in backup_directory.rglob("*"):
         if file_path.is_symlink():
@@ -197,11 +200,12 @@ def verify_backup(backup_directory: Path, *, manifest: dict | None = None) -> di
     if actual_paths != expected_paths | manifest_files:
         raise ValueError("备份文件数量与清单不一致。")
 
-    # 核对数据库记录和路径映射，确保每条记录都有完整证据目录。
+    # 核对清单中的周期编号及原目录是否与数据库记录一致。
     records, machine_count = read_snapshot_records(backup_directory / "measurements.sqlite3")
     mappings = manifest["records"]
     if records != [(item["session_id"], item["source_directory"]) for item in mappings]:
         raise ValueError("备份路径映射与数据库记录不一致。")
+    # 检查每条记录的备份证据目录，并收集实际 JPG 文件。
     image_paths = set()
     for item in mappings:
         evidence_directory = resolve_backup_path(backup_directory, item["backup_directory"])
@@ -274,6 +278,7 @@ def restore_backup(backup_directory: Path, destination: Path) -> Path:
             shutil.copyfileobj(source_file, target_file)
             target_file.flush()
             os.fsync(target_file.fileno())
+    # 在修改证据路径前核对复制内容。
     verify_backup(destination, manifest=manifest)
 
     # 仅在复制库内按 Session 重映射路径，其他业务字段保持原值。
@@ -368,7 +373,7 @@ def create_backup(
             snapshot.execute("PRAGMA journal_mode=DELETE")
     records, machine_count = read_snapshot_records(snapshot_path.resolve())
 
-    # 仅复制快照引用的目录内全部 JPG，不使用界面预览的图片数量限制。
+    # 为快照引用的每个证据目录记录备份路径，同一目录只复制一次。
     files = [describe_file(snapshot_path, staging_directory)]
     mappings = []
     copied_directories = set()
@@ -387,7 +392,7 @@ def create_backup(
         if evidence_directory in copied_directories:
             continue
 
-        # 拒绝嵌套目录和符号链接，按现有每轮平铺 JPG 的目录结构复制。
+        # 检查证据目录中的文件，收集全部 JPG，拒绝嵌套目录和符号链接。
         image_paths = []
         for image_path in evidence_directory.iterdir():
             if image_path.is_symlink() or image_path.is_dir():
@@ -398,6 +403,7 @@ def create_backup(
                 image_paths.append(image_path)
         if not image_paths:
             raise ValueError(f"记录缺少 JPG 证据：{session_id}")
+        # 复制图片并同步写盘，再核对复制前后的摘要。
         target_directory = staging_directory / relative_directory
         target_directory.mkdir(parents=True)
         for image_path in sorted(image_paths):
@@ -429,7 +435,7 @@ def create_backup(
         manifest_file.flush()
         os.fsync(manifest_file.fileno())
 
-    # 全部验证通过后才发布正式备份，不覆盖已经出现的目标目录。
+    # 验证通过后将暂存目录改为正式备份名，不覆盖已有目标。
     verify_backup(staging_directory)
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"备份目标已存在：{destination}")
@@ -448,6 +454,7 @@ def main(arguments: list[str] | None = None) -> int:
             0  # 备份、校验或恢复成功
             1  # 操作失败，未修改源数据
     """
+    # 读取操作类型、源路径和目标路径。
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_mutually_exclusive_group(required=True)
     actions.add_argument("--destination", type=Path, help="新备份目录，不允许覆盖")
@@ -459,8 +466,8 @@ def main(arguments: list[str] | None = None) -> int:
     parser.add_argument("--timeout-seconds", type=float, default=10.0, help="SQLite 快照最大等待秒数")
     options = parser.parse_args(arguments)
 
-    # 校验和恢复不读取生产配置；创建备份沿用现有配置路径规则。
     try:
+        # 校验或恢复时直接使用指定的备份目录。
         if options.verify:
             counts = verify_backup(options.verify)
             print(f"备份校验通过：{counts}")
@@ -469,11 +476,13 @@ def main(arguments: list[str] | None = None) -> int:
             destination = restore_backup(*options.restore)
             print(f"恢复完成：{destination}；生产配置未切换。")
             return 0
+        # 创建备份时，从配置中补齐未显式指定的源路径。
         settings = {}
         if options.database is None or options.evidence_root is None:
             sys.path.insert(0, str(PROJECT_DIRECTORY))
             from src.config_util import read_configuration_settings
             settings = read_configuration_settings(options.config_dir)
+        # 创建备份并打印最终目录。
         destination = create_backup(
             options.database or settings["database_path"],
             options.evidence_root or settings["evidence_directory"],

@@ -5,8 +5,10 @@ import requests
 from pathlib import Path
 
 
+# 将命令行图片路径转换为绝对路径。
 image_path = Path(sys.argv[1]).expanduser().resolve()
 
+# 调用本机 OCR 服务并记录请求耗时。
 start = time.perf_counter()
 
 response = requests.post(
@@ -19,6 +21,7 @@ response = requests.post(
 
 elapsed = time.perf_counter() - start
 
+# 输出识别结果和请求耗时。
 result = response.json()
 
 print(

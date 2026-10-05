@@ -33,6 +33,7 @@ let motionPreference: MediaQueryList | null = null
  * Returns: undefined // 高度、帧回调和清理计时器均已释放
  */
 function releaseMotion() {
+  // 取消帧回调和计时器，并使迟到回调失效。
   motionGeneration += 1
   if (frame !== null) cancelAnimationFrame(frame)
   if (releaseTimer !== null) clearTimeout(releaseTimer)
@@ -54,6 +55,7 @@ function releaseMotion() {
  * Returns: undefined // 当前高度保留到本次 DOM 更新之后
  */
 function prepareCommit() {
+  // 新结果即将替换内容时，记录当前高度并结束旧动效。
   if (props.revision === renderedRevision) return
   renderedRevision = props.revision
   const previousHeight = body.value?.getBoundingClientRect().height ?? 0
@@ -77,6 +79,7 @@ function prepareCommit() {
  * Returns: undefined // 新结果立即存在于 DOM，外层高度开始过渡
  */
 function finishCommit() {
+  // 测量更新后的内容高度，内容不可见时结束动效。
   if (pendingHeight === null || !body.value || !content.value) return
   const previousHeight = pendingHeight
   const bounds = content.value.getBoundingClientRect()
@@ -107,7 +110,7 @@ function finishCommit() {
     body.value.style.transition = `height ${heightDuration}ms var(--motion-ease, ease-out)`
     body.value.style.height = `${targetHeight}px`
 
-    // 浏览器未发出结束事件时，仅用有界计时器释放高度。
+    // 浏览器未发出结束事件时，由计时器恢复自然高度。
     releaseTimer = setTimeout(releaseMotion, heightDuration + 80)
   })
 }

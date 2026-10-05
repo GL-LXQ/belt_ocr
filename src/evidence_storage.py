@@ -71,7 +71,7 @@ def save_evidence_images(
 
 
 def save_evidence_image(image_data: bytes, image_path: Path) -> None:
-    """将编码后的图片同步写盘并原子发布。
+    """将图片写入临时文件并同步到磁盘，再替换正式图片。
 
     Args:
         image_data: 完整图片文件字节。
@@ -84,14 +84,16 @@ def save_evidence_image(image_data: bytes, image_path: Path) -> None:
     # 为本帧生成临时文件路径。
     temporary_path = image_path.with_suffix(image_path.suffix + ".partial")
     try:
-        # 创建图片目录，将本帧内容写入临时文件并同步到磁盘。
+        # 创建证据图片目录。
         image_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # 将图片写入临时文件并同步到磁盘。
         with temporary_path.open("wb") as evidence_file:
             evidence_file.write(image_data)
             evidence_file.flush()
             os.fsync(evidence_file.fileno())
 
-        # 将写入完成的临时文件发布为正式证据文件。
+        # 将完整写入的临时文件替换为正式证据图片。
         os.replace(temporary_path, image_path)
     finally:
         # 删除写入失败后可能留下的临时文件。

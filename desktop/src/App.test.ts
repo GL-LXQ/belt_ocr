@@ -567,7 +567,7 @@ describe('跨页面运行告警', () => {
     await body.get('.dialog-actions .primary').trigger('click')
     await flushPromises()
 
-    // 短原因和清理状态更新不改变完整首因身份。
+    // 只更新简短原因和清理状态，核对同一故障不会再次弹窗。
     applySnapshot({
       ...snapshot,
       sequence: 2,
@@ -709,7 +709,7 @@ describe('跨页面运行告警', () => {
     await body.get('.dialog-actions .primary').trigger('click')
     await flushPromises()
 
-    // 相同首因的清理变化更新红条，不再弹出，也不补弹被覆盖的橙色。
+    // 同一故障只更新红色提示，不再弹窗，也不补弹期间收到的机器提醒。
     applySnapshot({
       ...failure,
       sequence: 3,
@@ -726,7 +726,7 @@ describe('跨页面运行告警', () => {
     await flushPromises()
     expect(wrapper.find('.runtime-alert.error').exists()).toBe(true)
 
-    // 新启动仍保留旧红条，同一首因在新运行下重新提醒。
+    // 启动时保留旧故障提示，新一轮发生相同故障时仍需再次提醒。
     applySnapshot({
       ...snapshot,
       sequence: 4,

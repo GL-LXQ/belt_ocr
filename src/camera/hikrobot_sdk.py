@@ -1,4 +1,4 @@
-"""复用 mvs_tennis 的官方绑定加载、设备生命周期和 Buffer 复制方式。"""
+"""加载 MVS 官方绑定，管理相机取流、图像复制和设备关闭。"""
 
 import ctypes
 import importlib
@@ -82,7 +82,7 @@ class MvsCamera:
     closed: bool = False  # 设备是否已关闭
     faulted: bool = False  # 设备是否已出现故障
     grabbing: bool = False  # 设备是否处于取流状态
-    received_frame_count: int = 0  # SDK 已交付帧数
+    received_frame_count: int = 0  # 已从 SDK 取得的帧数
     capture_lock: object = field(default_factory=threading.Lock)  # 采集与关闭的独占锁
     encoding_lock: object = field(default_factory=threading.Lock)  # 同一设备编码的串行锁
 
@@ -106,7 +106,6 @@ class MvsCamera:
             self.faulted = True
             raise MvsError(f"启动相机采集失败（StartGrabbing），错误码：0x{return_code:08X}")
 
-        # 登记设备已进入取流状态。
         self.grabbing = True
 
         # 清空取流缓存，后续读取本轮新收到的图像。
@@ -154,10 +153,9 @@ class MvsCamera:
             self.faulted = True
             raise MvsError(f"读取相机图像失败（GetImageBuffer），错误码：0x{return_code:08X}")
 
-        # 累计 SDK 已成功交付的帧数。
+        # 累计从 SDK 成功取得的帧数。
         self.received_frame_count += 1
 
-        # 复制图像与数值字段，再归还 SDK Buffer。
         try:
             # 取出帧信息并计算本帧字节数。
             information = frame_buffer.stFrameInfo
@@ -187,7 +185,6 @@ class MvsCamera:
                 self.faulted = True
                 raise MvsError(f"释放相机图像缓存失败（FreeImageBuffer），错误码：0x{return_code:08X}")
 
-        # 交付程序独立持有的图像。
         return frame
 
     def encode_image(self, frame: CameraFrame) -> bytes:
@@ -257,7 +254,6 @@ class MvsCamera:
             self.faulted = True
             raise MvsError(f"停止相机采集失败（StopGrabbing），错误码：0x{return_code:08X}")
 
-        # 登记设备已退出取流状态。
         self.grabbing = False
 
     def close(self) -> None:
@@ -276,7 +272,6 @@ class MvsCamera:
             if self.closed:
                 return
 
-            # 收集清理过程中的错误。
             errors = []
 
             # 仍在取流时先停止取流。
@@ -295,7 +290,6 @@ class MvsCamera:
                 except Exception as error:
                     errors.append(str(error))
 
-            # 登记设备已关闭。
             self.closed = True
 
             # 存在清理错误时汇总抛出。
@@ -383,7 +377,6 @@ class MvsSdk:
                 "transport_type": int(information.nTLayerType),
             })
 
-        # 返回 SDK 设备列表与可读身份。
         return (
             device_list,
             devices,
@@ -444,7 +437,7 @@ class MvsSdk:
             if return_code != self.binding.errors.MV_OK:
                 raise MvsError(f"打开相机 {serial} 失败（OpenDevice({serial})），错误码：0x{return_code:08X}")
 
-            # 汇总连续采集模式与关闭触发模式。
+            # 准备连续采集和关闭触发的参数。
             enum_parameters = [
                 ("AcquisitionMode", "Continuous"),
                 ("TriggerMode", "Off"),
@@ -469,10 +462,9 @@ class MvsSdk:
                         f"错误码：0x{return_code:08X}"
                     )
 
-            # 汇总需要写入的浮点参数。
+            # 写入已提供的手动曝光时间和增益。
             float_parameters = [("ExposureTime", exposure_time_us), ("Gain", gain)]
 
-            # 逐项写入已提供的手动曝光和增益。
             for parameter_name, parameter_value in float_parameters:
                 if parameter_value is not None:
                     return_code = handle.MV_CC_SetFloatValue(
@@ -553,7 +545,6 @@ class MvsSdk:
         if self.closed:
             return
 
-        # 收集关闭过程中的错误。
         errors = []
 
         # 逐台关闭相机。

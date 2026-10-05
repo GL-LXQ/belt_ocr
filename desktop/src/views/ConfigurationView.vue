@@ -140,8 +140,9 @@ const channelIds = computed(() => [
     ...machines.value.map((machine) => String(machine.id)),
   ]),
 ])
-/** 只将允许编辑的字段保存在草稿中。Args: 无。Returns: 无。 */
+/** 读取配置及机器列表，初始化可编辑草稿。Args: 无。Returns: 无。 */
 async function load() {
+  // 取消旧读取，并准备本次加载状态。
   loadController?.abort()
   loadController = new AbortController()
   const current = ++loadGeneration
@@ -151,6 +152,7 @@ async function load() {
   fieldError.value = ''
   message.value = ''
   try {
+    // 同时读取配置和机器列表，过期请求不更新页面。
     const [configuration, list] = await Promise.all([
       api<{
         settings: Configuration
@@ -160,10 +162,13 @@ async function load() {
       api<{ machines: Machine[] }>('/machines', { signal }),
     ])
     if (current !== loadGeneration) return
+
+    // 保存服务端配置、版本以及待修正字段。
     invalidFields.value = configuration.invalid_fields || []
     settings.value = configuration.settings
     revision.value = configuration.revision
     machines.value = list.machines
+    // 复制可编辑字段作为草稿，并记录初始内容供修改检测使用。
     draft.value = structuredClone(
       Object.fromEntries(
         Object.entries(configuration.settings).filter(([key]) => editable.has(key)),
@@ -221,12 +226,14 @@ function updateChannel(id: string, value: string) {
  * Returns: Promise<void>；显示成功、字段错误或版本冲突。
  */
 async function submit(save: boolean) {
+  // 禁止重复操作，并清除上次字段错误和提示。
   if (saving.value) return
   pendingOperation.value = save ? 'save' : 'validate'
   error.value = ''
   fieldError.value = ''
   message.value = ''
   try {
+    // 校验时只发送草稿，保存时同时发送读取到的版本。
     const result = await api<{ settings: Configuration; revision?: string }>(
       save ? '/configuration' : '/configuration/validate',
       {
@@ -238,6 +245,7 @@ async function submit(save: boolean) {
       },
     )
     if (save) {
+      // 用已保存配置重新建立草稿和修改比较内容。
       settings.value = result.settings
       revision.value = result.revision || revision.value
       draft.value = structuredClone(
@@ -247,6 +255,7 @@ async function submit(save: boolean) {
       message.value = '配置已保存，下次启动监测时生效。'
     } else message.value = '配置校验通过，尚未写入文件。'
   } catch (failure) {
+    // 显示字段错误或版本冲突，保留当前草稿。
     error.value = errorText(failure)
     fieldError.value = failure instanceof ApiError ? failure.field || '' : ''
     conflict.value = failure instanceof ApiError && failure.status === 409

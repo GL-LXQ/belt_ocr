@@ -57,7 +57,7 @@ def event_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SystemRunt
 @pytest.mark.asyncio
 @pytest.mark.parametrize("earlier_failure", [False, True])
 async def test_ocr_failure_binding_precedes_queued_cycle_timeout(tmp_path, earlier_failure):
-    """真实队列中的周期超时不覆盖已绑定 OCR 故障，已有终态不改写。
+    """确认排队中的周期超时不会覆盖已保存的 OCR 故障或此前的失败结果。
 
     Args:
         tmp_path: 临时数据库目录。
@@ -90,7 +90,7 @@ async def test_ocr_failure_binding_precedes_queued_cycle_timeout(tmp_path, earli
         if cycle.failure_audit_task is not None:
             await cycle.failure_audit_task
 
-        # 核对真实审计记录，不以故障回调次数替代结算验证。
+        # 核对周期失败原因及数据库中的异常记录。
         reasons = [event[2] for event in read_abnormal_events(runtime.database)]
         assert session.state == SessionState.FAILED
         if earlier_failure:
@@ -176,7 +176,7 @@ async def test_frequency_cannot_overtake_waiting_close(event_runtime: SystemRunt
             await asyncio.sleep(0)
             assert not close_task.done()
 
-            # 取走已有读数，在关闭发送任务恢复前交付一条新频率。
+            # 取走已有读数，在关闭发送任务恢复前发送一条新频率。
             first_event = machine.queue.get_nowait()
             await machine.handle_event(first_event)
             machine.queue.task_done()
@@ -356,9 +356,9 @@ async def test_idle_waits_for_background_work_without_active_cycle(
         返回示例：
             None  # 后台资源收尾后才报告 idle
     """
-    # 注册一个由事件控制结束的后台任务。
     from src.enums import SessionState
 
+    # 创建一个等待测试放行的后台任务。
     machine = event_runtime.machines["1"]
     release = asyncio.Event()
     background_task = asyncio.create_task(release.wait())
@@ -368,6 +368,8 @@ async def test_idle_waits_for_background_work_without_active_cycle(
         start_time="2026-10-03T00:00:00+00:00", capture_start_time=0.0,
         capture_stop_time=1.0, state=SessionState.FAILED,
     )
+
+    # 分别模拟尚未完成的识别、采集结果发送和启动拒绝记录写入。
     if background_kind == "cycle":
         machine.cycles[session.session_id] = CycleContext(
             session, recognition_task=background_task,
@@ -395,6 +397,8 @@ async def test_idle_waits_for_background_work_without_active_cycle(
         await asyncio.sleep(0)
         assert machine.active_session_id is None
         assert not waiting.done()
+
+        # 放行后台任务后，运行时才可报告空闲。
         release.set()
         await background_task
         await asyncio.wait_for(waiting, 1)
@@ -458,13 +462,14 @@ async def test_frequency_keeps_generated_session_across_close_and_next_start(
         await machine.handle_event(event)
         delivered.put_nowait(event)
 
-    # 旧读数生成后才切换绑定，交付期间不重新归类。
+    # 启动旧轮频率监听，并暂停已生成读数的发送。
     adapter = FrequencyAdapter(machine.machine_config,
                                replace(event_runtime.config, frequency_interval_ms=1),
                                deliver_after_release)
     adapter.active_session_id = first.session_id
     listener = asyncio.create_task(adapter.listen_measurements())
     try:
+        # 切换到新轮后放行旧读数，核对它仍属于旧轮。
         await asyncio.wait_for(reading_generated.wait(), 1)
         adapter.active_session_id = second.session_id
         machine.frequency_adapter = adapter
@@ -474,6 +479,8 @@ async def test_frequency_keeps_generated_session_across_close_and_next_start(
         assert old_event.payload.session_id == first.session_id
         assert first.final_frequency.value_hz == 10.0
         assert first.measurement_frequencies == []
+
+        # 后续新读数仅写入新轮，旧读数单独记录为异常。
         new_event = await asyncio.wait_for(delivered.get(), 1)
         assert new_event.session_id == second.session_id
         assert all(

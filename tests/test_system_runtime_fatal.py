@@ -92,7 +92,7 @@ async def test_failure_notification_error_does_not_interrupt_shutdown(tmp_path, 
     runtime._shutdown_system_and_release_resources = AsyncMock()
     runtime.handle_system_failure(root)
 
-    # 通知失败不替换首因，不阻断停止流程。
+    # 核对通知异常没有覆盖首次故障，停止流程仍正常执行。
     assert runtime.failure is root
     assert not runtime.accepting_signals
     assert runtime.failure_event.is_set()
@@ -218,7 +218,7 @@ async def test_io_read_error_precedes_close_error(tmp_path: Path) -> None:
 @pytest.mark.parametrize("timed_out", [False, True])
 @pytest.mark.parametrize("background_source", [False, True])
 async def test_ocr_failure_synchronously_binds_original_session(tmp_path, timed_out, background_source):
-    """验证系统同步绑定源周期后才进入原有异步结算。
+    """验证系统先保存故障及其原测量周期，再异步处理周期失败。
 
     Args:
         tmp_path: pytest 提供的临时数据库目录。
@@ -246,7 +246,7 @@ async def test_ocr_failure_synchronously_binds_original_session(tmp_path, timed_
         traceback_text=None if timed_out else "Traceback: OCR 原始故障",
     )
     try:
-        # 后台源周期与新的现场周期并存，系统首因可以先于 OCR 首因。
+        # 模拟旧周期仍在后台处理、新周期已启动，且系统先发生其他故障。
         if background_source:
             session.capture_stop_time = 1.0
             current_session = replace(session, session_id="current-session", capture_stop_time=None, errors=[])
@@ -263,7 +263,7 @@ async def test_ocr_failure_synchronously_binds_original_session(tmp_path, timed_
         assert session.ocr_state == (OCRState.TIMED_OUT if timed_out else OCRState.FAILED)
         assert runtime.failure is (original_system_error if background_source else error)
 
-        # 同步绑定不提前执行失败结算、结果清理或单机审计。
+        # 核对同步调用尚未结束周期、清理结果或保存异常记录。
         assert session.state == SessionState.RUNNING
         assert session.errors == []
         assert session.finish_time is None
@@ -284,7 +284,7 @@ async def test_ocr_failure_synchronously_binds_original_session(tmp_path, timed_
             assert current_session.ocr_state == OCRState.COMPLETED
             assert machine.cycles[current_session.session_id].ocr_failure is None
 
-        # 原有异步结算保留源周期首因和真实堆栈。
+        # 等待失败处理完成，核对原周期的故障原因和堆栈。
         await runtime.stop()
         events = runtime.database.abnormal_event_repo.list_events()
         source_events = [event for event in events if event["session_id"] == session.session_id]
@@ -300,7 +300,7 @@ async def test_ocr_failure_synchronously_binds_original_session(tmp_path, timed_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reclaimed", [False, True])
 async def test_bound_ocr_failure_keeps_session_entry_after_early_settlement(tmp_path, reclaimed):
-    """验证绑定后已失败或已回收的周期仍走原结算入口且不重复审计。
+    """验证已失败或已回收的原周期仍能处理 OCR 故障且不重复保存异常。
 
     Args:
         tmp_path: pytest 提供的临时数据库目录。
@@ -312,7 +312,7 @@ async def test_bound_ocr_failure_keeps_session_entry_after_early_settlement(tmp_
     """
     from test_machine_direct_storage import create_storage_runtime, read_abnormal_events, wait_for_failure_audit
 
-    # 暂缓系统退出和结算，保留真实单机失败处理及审计。
+    # 暂缓系统退出和 OCR 故障处理，保留真实的单机失败处理及异常写入。
     runtime, machine, session = create_storage_runtime(tmp_path)
     original_shutdown = runtime._shutdown_system_and_release_resources
     runtime._shutdown_system_and_release_resources = AsyncMock()
@@ -321,7 +321,7 @@ async def test_bound_ocr_failure_keeps_session_entry_after_early_settlement(tmp_
     error = OcrProcessError("OCR 首因", machine_id="1", session_id=session.session_id)
 
     async def settle_after_release() -> None:
-        """等待放行后调用真实系统结算。
+        """等待测试放行后执行系统的 OCR 故障处理。
 
         Args:
             无外部参数。
@@ -346,7 +346,7 @@ async def test_bound_ocr_failure_keeps_session_entry_after_early_settlement(tmp_
         assert session.state == SessionState.FAILED
         assert (session.session_id not in machine.cycles) is reclaimed
 
-        # 放行系统结算，核对传入的仍是绑定时的业务对象。
+        # 恢复系统故障处理，核对使用的仍是最初保存的测量周期。
         machine.handle_session_failure = AsyncMock(wraps=machine.handle_session_failure)
         settlement_allowed.set()
         await runtime.ocr_failure_task
@@ -356,7 +356,7 @@ async def test_bound_ocr_failure_keeps_session_entry_after_early_settlement(tmp_
         assert runtime.ocr_failure_settled
         assert [event[2] for event in read_abnormal_events(runtime.database)] == [str(error)]
     finally:
-        # 放行结算并恢复真实退出流程，回收测试资源。
+        # 结束暂停的故障处理任务，再恢复退出流程以释放测试资源。
         settlement_allowed.set()
         await runtime.ocr_failure_task
         await runtime.shutdown_task
@@ -367,7 +367,7 @@ async def test_bound_ocr_failure_keeps_session_entry_after_early_settlement(tmp_
 
 @pytest.mark.asyncio
 async def test_ocr_root_survives_audit_and_cleanup_errors(tmp_path):
-    """OCR 首因不被失败审计或进程关闭错误替换。
+    """确认异常写入或进程关闭失败不会覆盖最初的 OCR 故障。
 
     Args:
         tmp_path: 临时数据库目录。
@@ -385,12 +385,15 @@ async def test_ocr_root_survives_audit_and_cleanup_errors(tmp_path):
         session_id=session.session_id,
         traceback_text="Traceback: OCR 原始故障\nRuntimeError: 模型执行失败\n",
     )
+    # 模拟异常记录写入失败和识别进程关闭失败。
     runtime.database.save_abnormal_event = Mock(side_effect=OSError("审计写入失败"))
     runtime.text_recognizer.close_async = AsyncMock(side_effect=RuntimeError("子进程回收失败"))
+    # 重复上报同一故障，等待系统退出。
     runtime.handle_system_failure(root)
     shutdown_task = runtime.shutdown_task
     runtime.handle_system_failure(root)
     await runtime.stop()
+    # 核对首次 OCR 故障和堆栈未变，清理错误单独保存。
     assert runtime.failure is root
     assert runtime.ocr_failure is root
     assert runtime.shutdown_task is shutdown_task
@@ -431,7 +434,7 @@ async def test_idle_ocr_failure_is_audited_without_source_cycle(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["initialization", "idle", "failed_cycle", "running_cycle"])
 async def test_blocked_ocr_audit_allows_device_stop_before_database_close(tmp_path, phase):
-    """系统审计阻塞时先停止独立设备，数据库等待审计完成。
+    """确认异常写入阻塞时仍先停止设备，写入完成后才关闭数据库。
 
     Args:
         tmp_path: 临时数据库目录。
@@ -442,7 +445,7 @@ async def test_blocked_ocr_audit_allows_device_stop_before_database_close(tmp_pa
     """
     from test_machine_direct_storage import create_storage_runtime
 
-    # 审计占满默认执行器时，OCR 回收也不能在同一执行器排队。
+    # 将线程池限制为一个线程，验证异常写入占用它时仍能关闭 OCR。
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
     runtime, machine, session = create_storage_runtime(tmp_path)
     if phase == "failed_cycle":
@@ -486,7 +489,7 @@ async def test_blocked_ocr_audit_allows_device_stop_before_database_close(tmp_pa
         assert not runtime.shutdown_task.done()
         assert runtime.failure is failure
 
-        # 放行审计后完成数据库关闭，重复故障不再写入。
+        # 放行异常写入，核对数据库已关闭且同一故障只保存一次。
         runtime.handle_system_failure(failure)
         release.set()
         await asyncio.wait_for(runtime.stop(), 2)
@@ -499,7 +502,7 @@ async def test_blocked_ocr_audit_allows_device_stop_before_database_close(tmp_pa
 
 @pytest.mark.asyncio
 async def test_blocked_late_frequency_audit_does_not_delay_device_stop(tmp_path):
-    """事件 worker 审计阻塞时先停设备，审计完成后才关闭 SDK 和数据库。
+    """确认事件任务等待异常写入时仍先停设备，写完后才关闭 SDK 和数据库。
 
     Args:
         tmp_path: 临时数据库和证据目录。
@@ -519,13 +522,13 @@ async def test_blocked_late_frequency_audit_does_not_delay_device_stop(tmp_path)
     runtime.modbus_client = SimpleNamespace(disconnect=AsyncMock())
     runtime.database.close = Mock(wraps=runtime.database.close)
 
-    # 只阻塞迟到频率审计，其他故障审计仍走真实数据库写入。
+    # 只暂停迟到频率的异常写入，其他故障正常保存到数据库。
     audit_started = threading.Event()
     audit_release = threading.Event()
     original_save = runtime.database.save_abnormal_event
 
     def save_after_release(reason, *arguments, **keyword_arguments):
-        """等待测试放行后保存事件 worker 的迟到频率审计。
+        """等待测试放行后保存迟到频率的异常记录。
 
         Args:
             reason: 异常原因。
@@ -543,7 +546,7 @@ async def test_blocked_late_frequency_audit_does_not_delay_device_stop(tmp_path)
     runtime.database.save_abnormal_event = Mock(side_effect=save_after_release)
     root = OcrProcessError("OCR 硬超时", machine_id="1", session_id=session.session_id, timed_out=True)
     try:
-        # 按真实队列顺序处理 CLOSE，再交付停止后的频率读数。
+        # 按真实队列顺序处理 CLOSE，再发送停止后收到的频率读数。
         await runtime.handle_close("1")
         await runtime.publish_event(RuntimeEvent(
             EventType.FREQUENCY_MEASURED,
@@ -555,7 +558,7 @@ async def test_blocked_late_frequency_audit_does_not_delay_device_stop(tmp_path)
             while not audit_started.is_set():
                 await asyncio.sleep(0.005)
 
-        # 保持审计阻塞，核对取消 worker 后独立设备仍能停止。
+        # 保持异常写入阻塞，核对取消事件任务后相机和 Modbus 仍能停止。
         runtime.handle_system_failure(root)
         async with asyncio.timeout(1):
             while not machine.camera.stop.await_count or not runtime.modbus_client.disconnect.await_count:
@@ -614,7 +617,7 @@ async def test_worker_traceback_reaches_original_abnormal_event(tmp_path, phase)
         assert "fake_ocr_worker" in original_error.traceback_text
         assert "Traceback" not in str(original_error)
 
-        # 将同一首因交给系统现有结算流程。
+        # 将原始异常交给系统故障处理流程。
         if phase != "execution":
             machine.cycles.clear()
             machine.active_session_id = None
@@ -638,7 +641,7 @@ async def test_worker_traceback_reaches_original_abnormal_event(tmp_path, phase)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("traceback_text", [None, "Traceback: OCR 原始堆栈"])
 async def test_ocr_root_reason_and_traceback_override_later_failure(tmp_path, traceback_text):
-    """结算时始终从同一个 OCR 首因读取原因和堆栈。
+    """确认周期失败处理始终使用最初 OCR 故障的原因和堆栈。
 
     Args:
         tmp_path: 临时数据库目录。
@@ -661,7 +664,7 @@ async def test_ocr_root_reason_and_traceback_override_later_failure(tmp_path, tr
         )
         await wait_for_failure_audit(machine)
 
-        # 后续失败传入的堆栈不能替换首因的堆栈或空值。
+        # 核对后续错误没有覆盖原始堆栈，包括原始堆栈为空的情况。
         event = runtime.database.abnormal_event_repo.get_event(1)
         assert event["reason"] == str(original_error)
         assert event["traceback_text"] == traceback_text

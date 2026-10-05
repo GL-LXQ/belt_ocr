@@ -11,7 +11,7 @@ export const emptyFilters = (): RecordFilters => ({
   text_match_mode: 'contains',
   text_length: '',
 })
-/** 保留筛选草稿，仅在查询或翻页时读取服务器。Args: 每页数量。Returns: 筛选、分页、读取状态。 */
+/** 管理筛选草稿、分页及页面激活时的刷新。Args: 每页数量。Returns: 筛选、分页、读取状态。 */
 export function useRecords(pageSize = 20) {
   const filters = ref(emptyFilters())
   const applied = ref(emptyFilters())
@@ -30,11 +30,12 @@ export function useRecords(pageSize = 20) {
    * Returns: Promise<void> // 更新当前查询结果，过期响应不能覆盖新查询
    */
   async function load(target = page.value) {
+    // 保存本次查询使用的筛选条件和目标页码。
     const currentFilters = { ...applied.value }
     const nextQuery = query({ ...currentFilters, page: target, page_size: pageSize })
     page.value = target
     requestedQuery.value = nextQuery
-    // 保留上次结果；最后一页被移除时直接读取新的末页。
+    // 读取目标页；记录减少导致越过末页时，改读新的末页。
     await request.run(async (signal) => {
       let currentPage = target
       while (true) {
@@ -67,11 +68,13 @@ export function useRecords(pageSize = 20) {
     void search()
   }
   let activated = false
+  // 返回已打开过的页面时刷新当前页。
   onActivated(() => {
     if (activated) void load()
     activated = true
   })
   onMounted(async () => {
+    // 首次打开时读取记录，并加载机器筛选选项。
     void load()
     try {
       machines.value = (await api<{ machines: RecordMachine[] }>('/records/machines')).machines
