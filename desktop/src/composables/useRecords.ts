@@ -1,4 +1,4 @@
-import { onActivated, onMounted, ref } from 'vue'
+import { computed, onActivated, onMounted, ref, watch } from 'vue'
 import { api, query } from '../lib/api'
 import { useRequest } from './useRequest'
 import type { RecordFilters, RecordMachine, RecordPage } from '../lib/types'
@@ -18,23 +18,46 @@ export function useRecords(pageSize = 20) {
   const machines = ref<RecordMachine[]>([])
   const page = ref(1)
   const request = useRequest<RecordPage>()
-  let loadedQuery = ''
+  const loadedQuery = ref('')
+  const requestedQuery = ref('')
+  const revision = ref(0)
+  const stale = computed(() =>
+    Boolean(request.data.value && loadedQuery.value !== requestedQuery.value),
+  )
   /**
-   * 读取目标页，仅在相同查询刷新时保留已确认结果。
+   * 读取目标页，保留只读的已确认结果直到新查询完成。
    * Args: target: 要读取的页码。
    * Returns: Promise<void> // 更新当前查询结果，过期响应不能覆盖新查询
    */
   async function load(target = page.value) {
-    const nextQuery = query({ ...applied.value, page: target, page_size: pageSize })
+    const currentFilters = { ...applied.value }
+    const nextQuery = query({ ...currentFilters, page: target, page_size: pageSize })
     page.value = target
-    // 筛选或页码变化时同步移除旧结果，避免旧内容配上新标签。
-    const result = await request.run(
-      (signal) => api<RecordPage>(`/records${nextQuery}`, { signal }),
-      nextQuery !== loadedQuery,
-    )
-    if (result) loadedQuery = nextQuery
-    if (result && target > result.total_pages) await load(result.total_pages)
+    requestedQuery.value = nextQuery
+    // 保留上次结果；最后一页被移除时直接读取新的末页。
+    await request.run(async (signal) => {
+      let currentPage = target
+      while (true) {
+        const currentQuery = query({ ...currentFilters, page: currentPage, page_size: pageSize })
+        const result = await api<RecordPage>(`/records${currentQuery}`, { signal })
+        const lastPage = Math.max(1, result.total_pages)
+        if (currentPage <= lastPage) return result
+        currentPage = lastPage
+      }
+    })
   }
+  // 同步提交显示页码、查询标识和过渡版本，避免先渲染新行再测量旧高度。
+  watch(
+    request.data,
+    (result) => {
+      if (!result) return
+      page.value = result.page
+      loadedQuery.value = query({ ...applied.value, page: result.page, page_size: pageSize })
+      requestedQuery.value = loadedQuery.value
+      revision.value += 1
+    },
+    { flush: 'sync' },
+  )
   async function search() {
     applied.value = { ...filters.value }
     await load(1)
@@ -56,5 +79,5 @@ export function useRecords(pageSize = 20) {
       /* 保留列表读取错误作为主要提示。 */
     }
   })
-  return { ...request, filters, applied, machines, page, load, search, reset }
+  return { ...request, filters, applied, machines, page, stale, revision, load, search, reset }
 }

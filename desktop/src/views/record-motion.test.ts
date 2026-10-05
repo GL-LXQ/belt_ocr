@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
+import PaginationBar from '../components/PaginationBar.vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { readFileSync } from 'node:fs'
@@ -224,7 +225,7 @@ describe.each(cases)('$name列表反馈', (entry) => {
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
 
-  it('切换查询立即清除旧行，重置打断请求后丢弃迟到结果', async () => {
+  it('切换查询保留标注为只读的旧行，重置打断请求后丢弃迟到结果', async () => {
     const wrapper = mountPage(entry)
     await flushPromises()
     const oldQuery = deferred()
@@ -239,8 +240,11 @@ describe.each(cases)('$name列表反馈', (entry) => {
         : original(url, options)
     await wrapper.get(entry.filter).setValue(entry.value)
     await wrapper.get('form').trigger('submit')
-    expect(wrapper.find(entry.row).exists()).toBe(false)
-    expect(wrapper.get('.pagination').text()).not.toContain('第 1 / 3 页')
+    expect(wrapper.get(entry.row).text()).toBe('原始记录')
+    expect(wrapper.get('.results-content').attributes('inert')).toBeDefined()
+    expect(wrapper.get('.record-update-feedback').text()).toContain('显示上次查询结果')
+    expect(wrapper.get(entry.open).attributes('disabled')).toBeDefined()
+    expect(wrapper.get('.pagination').text()).toContain('第 1 / 3 页')
     await wrapper
       .findAll('button')
       .find((button) => button.text() === '重置')!
@@ -263,13 +267,101 @@ describe.each(cases)('$name列表反馈', (entry) => {
     respond = (url, options) =>
       url.pathname === `/api/v1${entry.path}` ? pending.promise : original(url, options)
     await wrapper.get('[aria-label="下一页"]').trigger('click')
-    expect(wrapper.find(entry.row).exists()).toBe(false)
-    expect(wrapper.get('.state-panel').text()).toContain('正在读取')
+    expect(wrapper.get(entry.row).text()).toBe('原始记录')
+    expect(wrapper.get('.results-content').attributes('inert')).toBeDefined()
+    expect(wrapper.find('.state-panel').exists()).toBe(false)
+    expect(wrapper.get('.pagination').text()).toContain('第 1 / 3 页')
     expect(wrapper.get('.pagination').text()).not.toContain('第 2 / 3 页')
     pending.resolve(pageResponse(entry, '第二页记录', 2))
     await flushPromises()
     expect(wrapper.get(entry.row).text()).toBe('第二页记录')
     expect(wrapper.get('.pagination').text()).toContain('第 2 / 3 页')
+  })
+
+  it('翻页失败保留旧页码并锁住过期操作，重试后恢复', async () => {
+    const wrapper = mountPage(entry)
+    await flushPromises()
+    const original = respond
+    respond = (url, options) =>
+      url.pathname === `/api/v1${entry.path}`
+        ? new Response(JSON.stringify({ success: false, message: '网络断开' }), { status: 503 })
+        : original(url, options)
+    await wrapper.get('[aria-label="下一页"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get(entry.row).text()).toBe('原始记录')
+    expect(wrapper.get('.pagination').text()).toContain('第 1 / 3 页')
+    expect(wrapper.get('.pagination').attributes('aria-busy')).toBe('false')
+    expect(wrapper.get(entry.open).attributes('disabled')).toBeDefined()
+    expect(wrapper.get('.results-content').attributes('inert')).toBeDefined()
+    expect(wrapper.get('.record-update-error').text()).toContain('网络断开')
+    await wrapper.get(entry.open).trigger('click')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    respond = (url, options) =>
+      url.pathname === `/api/v1${entry.path}`
+        ? pageResponse(entry, '第二页记录', 2)
+        : original(url, options)
+    await wrapper.get('.record-update-error button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.pagination').text()).toContain('第 2 / 3 页')
+    expect(wrapper.get(entry.open).attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('.results-content').attributes('inert')).toBeUndefined()
+  })
+
+  it('快速翻页后返回只接收最新目标，不让迟到页覆盖当前内容', async () => {
+    const wrapper = mountPage(entry)
+    await flushPromises()
+    const next = deferred()
+    const back = deferred()
+    const original = respond
+    respond = (url, options) => {
+      if (url.pathname !== `/api/v1${entry.path}`) return original(url, options)
+      return url.searchParams.get('page') === '2' ? next.promise : back.promise
+    }
+    wrapper.findComponent(PaginationBar).vm.$emit('change', 2)
+    await flushPromises()
+    const nextRequest = requests.at(-1)!
+    wrapper.findComponent(PaginationBar).vm.$emit('change', 1)
+    await flushPromises()
+    expect(nextRequest.options.signal?.aborted).toBe(true)
+    back.resolve(pageResponse(entry, '最新第一页'))
+    await flushPromises()
+    next.resolve(pageResponse(entry, '迟到第二页', 2))
+    await flushPromises()
+    expect(wrapper.get(entry.row).text()).toBe('最新第一页')
+    expect(wrapper.get('.pagination').text()).toContain('第 1 / 3 页')
+  })
+
+  it('末页连续删除时保持旧结果，直到校正到仍有效的末页', async () => {
+    const wrapper = mountPage(entry)
+    await flushPromises()
+    const corrected = deferred()
+    const original = respond
+    respond = (url, options) => {
+      if (url.pathname !== `/api/v1${entry.path}`) return original(url, options)
+      if (url.searchParams.get('page') === '3')
+        return success({ [entry.field]: [], page: 3, page_size: 20, total: 21, total_pages: 2 })
+      if (url.searchParams.get('page') === '2')
+        return success({ [entry.field]: [], page: 2, page_size: 20, total: 1, total_pages: 1 })
+      return corrected.promise
+    }
+    wrapper.findComponent(PaginationBar).vm.$emit('change', 3)
+    await flushPromises()
+    expect(requests.at(-1)!.url.searchParams.get('page')).toBe('1')
+    expect(wrapper.get(entry.row).text()).toBe('原始记录')
+    expect(wrapper.get('.pagination').text()).toContain('第 1 / 3 页')
+    expect(wrapper.get(entry.panel).attributes('aria-busy')).toBe('true')
+    corrected.resolve(
+      success({
+        [entry.field]: [{ ...entry.item, reason: '校正后末页', recognized_lines: ['校正后末页'] }],
+        page: 1,
+        page_size: 20,
+        total: 1,
+        total_pages: 1,
+      }),
+    )
+    await flushPromises()
+    expect(wrapper.get(entry.row).text()).toBe('校正后末页')
+    expect(wrapper.get('.pagination').text()).toContain('第 1 / 1 页')
   })
 
   it('复制操作只在剪贴板完成后显示成功，等待中阻止重复提交', async () => {

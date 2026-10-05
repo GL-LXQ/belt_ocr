@@ -228,7 +228,7 @@ describe('异常页布局还原', () => {
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
 
-  it('变更筛选、空结果和错误均保留表头，切换条件移除旧记录和总数', async () => {
+  it('变更筛选保留只读旧记录和总数，空结果与错误均保留表头', async () => {
     const wrapper = mountPage()
     await flushPromises()
     const pending = deferredResponse()
@@ -238,10 +238,10 @@ describe('异常页布局还原', () => {
     await wrapper.get('select[aria-label="异常机器"]').setValue('1')
     await wrapper.get('form').trigger('submit')
     expect(wrapper.findAll('th')).toHaveLength(5)
-    expect(wrapper.get('.abnormal-status-cell').attributes('colspan')).toBe('5')
-    expect(wrapper.find('[aria-label="查看异常事件 31"]').exists()).toBe(false)
-    expect(wrapper.get('.pagination').text()).toBe('— 条事件')
-    expect(wrapper.get('.state-panel[aria-busy="true"]').text()).toContain('正在读取')
+    expect(wrapper.get('[aria-label="查看异常事件 31"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('.results-content').attributes('inert')).toBeDefined()
+    expect(wrapper.get('.pagination').text()).toContain('共 1 条')
+    expect(wrapper.get('.record-update-feedback').text()).toContain('显示上次查询结果')
 
     pending.resolve(eventPage([]))
     await flushPromises()
@@ -260,7 +260,8 @@ describe('异常页布局还原', () => {
     expect(wrapper.findAll('th')).toHaveLength(5)
     expect(wrapper.get('.abnormal-status-cell').attributes('colspan')).toBe('5')
     expect(wrapper.get('[role="alert"]').text()).toContain('查询失败')
-    expect(wrapper.get('.pagination').text()).toBe('— 条事件')
+    expect(wrapper.get('.pagination').text()).toContain('共 0 条')
+    expect(wrapper.get('.record-update-error').text()).toContain('显示上次查询结果')
   })
 
   it('详情按原因、机器时间卡片和编号分层，默认折叠并逐字复制原始 JSON', async () => {

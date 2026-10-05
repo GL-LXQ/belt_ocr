@@ -222,6 +222,7 @@ describe('共享页面标题和导航', () => {
   it('通过侧栏切换所有页面，返回和前进同步主标题与选中项', async () => {
     const { wrapper, router } = await mountApp()
     expect(wrapper.get('nav[aria-label="主导航"]').findAll('a')).toHaveLength(6)
+    const selection = wrapper.get('.nav-selection').element
 
     // 逐个点击真实导航链接，不直接修改路由状态。
     for (const route of routes) {
@@ -231,6 +232,10 @@ describe('共享页面标题和导航', () => {
       expect(wrapper.get('h1').text()).toBe(route.meta.title)
       expect(wrapper.findAll('nav .active')).toHaveLength(1)
       expect(wrapper.get('nav .active').text()).toBe(route.meta.title)
+      expect(wrapper.get('.nav-selection').element).toBe(selection)
+      expect(wrapper.get('.app-navigation').attributes('style')).toContain(
+        `--active-navigation-index: ${routes.indexOf(route)}`,
+      )
     }
 
     // 返回与前进不重复创建标题或重启实时连接。
@@ -297,11 +302,52 @@ describe('共享页面标题和导航', () => {
     )
     expect(connectRuntime).toHaveBeenCalledTimes(1)
 
-    // 页面没有先退出再挂载的等待模式，也没有固定动画计时器。
+    // 新页面立即替换旧页面，缓存页不保留在可点击的外壳内。
+    expect(wrapper.get('.route-viewport').element.children).toHaveLength(1)
+    expect(wrapper.findComponent(ImagesView).exists()).toBe(false)
+    expect(wrapper.findComponent(MachinesView).exists()).toBe(false)
     const source = readFileSync(resolve(process.cwd(), 'src/App.vue'), 'utf8')
-    expect(source).toContain('<Transition name="page" :css="route.path !== \'/\'">')
+    expect(source).toContain('<RouteViewport :route-key="route.path" :live="route.path === \'/\'">')
     expect(source).not.toContain('mode="out-in"')
     expect(source).not.toContain('.page-leave-active')
+  })
+
+  it('切页分别保存文档与缓存页内部滚动，返回时不覆盖筛选草稿', async () => {
+    vi.stubGlobal('scrollY', 0)
+    vi.stubGlobal('scrollX', 0)
+    const scrollTo = vi.fn((position: ScrollToOptions) => {
+      vi.stubGlobal('scrollY', position.top ?? 0)
+      vi.stubGlobal('scrollX', position.left ?? 0)
+    })
+    vi.stubGlobal('scrollTo', scrollTo)
+    const { wrapper, router } = await mountApp('/history')
+    const history = wrapper.findComponent(HistoryView).element as HTMLElement
+    await wrapper.get('input[aria-label="搜索识别文字"]').setValue('保持这个草稿')
+    history.scrollTop = 72
+    history.scrollLeft = 18
+    vi.stubGlobal('scrollY', 340)
+
+    // 首次进入其他页面显示起点，旧页面仍保存自身滚动位置。
+    await router.push('/configuration')
+    await flushPromises()
+    expect(scrollTo).toHaveBeenLastCalledWith({ left: 0, top: 0, behavior: 'instant' })
+    history.scrollTop = 0
+    history.scrollLeft = 0
+    vi.stubGlobal('scrollY', 120)
+
+    // 浏览器返回复用原实例，并恢复不同页面各自的滚动位置。
+    router.back()
+    await flushPromises()
+    expect(wrapper.findComponent(HistoryView).element).toBe(history)
+    expect(history.scrollTop).toBe(72)
+    expect(history.scrollLeft).toBe(18)
+    expect(scrollTo).toHaveBeenLastCalledWith({ left: 0, top: 340, behavior: 'instant' })
+    expect(wrapper.get<HTMLInputElement>('input[aria-label="搜索识别文字"]').element.value).toBe(
+      '保持这个草稿',
+    )
+    router.forward()
+    await flushPromises()
+    expect(scrollTo).toHaveBeenLastCalledWith({ left: 0, top: 120, behavior: 'instant' })
   })
 
   it('标题行保留监测启停与连接重连状态', async () => {

@@ -15,9 +15,11 @@ import { useRecords } from '../composables/useRecords'
 import RecordFilters from '../components/RecordFilters.vue'
 import StatePanel from '../components/StatePanel.vue'
 import PaginationBar from '../components/PaginationBar.vue'
+import ResultsRegion from '../components/ResultsRegion.vue'
 import AppDialog from '../components/AppDialog.vue'
 import EvidenceViewer from '../components/EvidenceViewer.vue'
-const { filters, machines, page, data, loading, error, load, search, reset } = useRecords()
+const { filters, machines, data, loading, error, stale, revision, load, search, reset } =
+  useRecords()
 const selectedId = ref('')
 const detail = useRequest<{ record: Measurement | null }>()
 const record = computed(() => detail.data.value?.record)
@@ -150,90 +152,100 @@ async function copySessionId() {
       @reset="reset"
     />
     <section class="panel table-panel history-results" aria-label="历史记录" :aria-busy="loading">
-      <Transition name="record-feedback">
-        <p v-if="data?.records.length && loading" class="record-update-feedback" role="status">
-          <LoaderCircle class="spin" :size="14" aria-hidden="true" />正在更新，显示上次查询结果
-        </p>
-      </Transition>
-      <p v-if="data?.records.length && error" class="inline-error record-update-error" role="alert">
-        更新失败，显示上次查询结果：{{ error }}
-        <button class="button ghost small" @click="load()">重新读取</button>
-      </p>
-      <div class="table-scroll" tabindex="0" aria-label="测量记录表，可横向滚动">
-        <table class="history-table">
-          <caption class="sr-only">
-            机器、时间、OCR 结果摘要、最终频率、状态与操作
-          </caption>
-          <colgroup>
-            <col span="2" />
-            <col class="history-column-summary" />
-            <col span="3" />
-          </colgroup>
-          <thead>
-            <tr>
-              <th scope="col">机器</th>
-              <th scope="col">时间</th>
-              <th scope="col">OCR 结果摘要</th>
-              <th scope="col">最终频率</th>
-              <th scope="col">状态</th>
-              <th scope="col">操作</th>
-            </tr>
-          </thead>
-          <tbody v-if="data?.records.length">
-            <tr v-for="item in data.records" :key="item.session_id">
-              <td class="history-machine-name" :title="item.machine_name">
-                {{ item.machine_name }}
-              </td>
-              <td :title="formatDate(item.finish_time)">
-                <time>{{ formatDate(item.finish_time) }}</time>
-              </td>
-              <td class="history-record-summary" :title="effectiveLines(item).join('\n')">
-                {{ summarizeRecord(item) }}
-              </td>
-              <td class="history-frequency">
-                {{ formatFrequency(item.final_frequency_hz)
-                }}<template v-if="item.final_frequency_hz != null"> Hz</template>
-              </td>
-              <td class="history-status">
-                <span class="badge" :class="reviewStatus(item)">{{
-                  reviewLabels[reviewStatus(item)]
-                }}</span>
-              </td>
-              <td>
-                <button
-                  class="button ghost small history-view-button"
-                  :aria-label="`查看测量 ${item.session_id}`"
-                  @click="selectedId = item.session_id"
-                >
-                  查看 <ChevronRight :size="14" />
-                </button>
-              </td>
-            </tr>
-          </tbody>
-          <tbody v-else>
-            <tr>
-              <td colspan="6" class="history-status-cell">
-                <StatePanel
-                  :loading="loading"
-                  :error="error"
-                  :empty="Boolean(data && !data.records.length)"
-                  title="当前条件下没有历史记录"
-                  @retry="load()"
-                />
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <PaginationBar
-        v-if="data"
-        :page="page"
-        :pages="data.total_pages"
-        :total="data.total"
-        :loading="loading"
-        @change="load"
-      />
-      <div v-else class="pagination history-record-count">— 条记录</div>
+      <ResultsRegion
+        :busy="loading && Boolean(data)"
+        :blocked="Boolean(data) && (loading || stale)"
+        :revision="revision"
+      >
+        <template #feedback>
+          <p v-if="data && loading" class="record-update-feedback" role="status">
+            <LoaderCircle class="spin" :size="14" aria-hidden="true" />正在更新，显示上次查询结果
+          </p>
+          <p v-else-if="data && error" class="inline-error record-update-error" role="alert">
+            更新失败，显示上次查询结果：{{ error }}
+            <button class="button ghost small" @click="load()">重新读取</button>
+          </p>
+        </template>
+        <div class="table-scroll" tabindex="0" aria-label="测量记录表，可横向滚动">
+          <table class="history-table">
+            <caption class="sr-only">
+              机器、时间、OCR 结果摘要、最终频率、状态与操作
+            </caption>
+            <colgroup>
+              <col span="2" />
+              <col class="history-column-summary" />
+              <col span="3" />
+            </colgroup>
+            <thead>
+              <tr>
+                <th scope="col">机器</th>
+                <th scope="col">时间</th>
+                <th scope="col">OCR 结果摘要</th>
+                <th scope="col">最终频率</th>
+                <th scope="col">状态</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody v-if="data?.records.length">
+              <tr v-for="item in data.records" :key="item.session_id">
+                <td class="history-machine-name" :title="item.machine_name">
+                  {{ item.machine_name }}
+                </td>
+                <td :title="formatDate(item.finish_time)">
+                  <time>{{ formatDate(item.finish_time) }}</time>
+                </td>
+                <td class="history-record-summary" :title="effectiveLines(item).join('\n')">
+                  {{ summarizeRecord(item) }}
+                </td>
+                <td class="history-frequency">
+                  {{ formatFrequency(item.final_frequency_hz)
+                  }}<template v-if="item.final_frequency_hz != null"> Hz</template>
+                </td>
+                <td class="history-status">
+                  <span class="badge" :class="reviewStatus(item)">{{
+                    reviewLabels[reviewStatus(item)]
+                  }}</span>
+                </td>
+                <td>
+                  <button
+                    class="button ghost small history-view-button"
+                    :aria-label="`查看测量 ${item.session_id}`"
+                    :disabled="loading || stale"
+                    @click="selectedId = item.session_id"
+                  >
+                    查看 <ChevronRight :size="14" />
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+            <tbody v-else>
+              <tr>
+                <td colspan="6" class="history-status-cell">
+                  <StatePanel
+                    :loading="loading && !data"
+                    :error="data ? '' : error"
+                    :empty="Boolean(data && !data.records.length)"
+                    :title="stale ? '上次查询没有历史记录' : '当前条件下没有历史记录'"
+                    @retry="load()"
+                  />
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <template #footer>
+          <PaginationBar
+            v-if="data"
+            :page="data.page"
+            :disabled="stale"
+            :pages="data.total_pages"
+            :total="data.total"
+            :loading="loading"
+            @change="load"
+          />
+          <div v-else class="pagination history-record-count">— 条记录</div>
+        </template>
+      </ResultsRegion>
     </section>
     <AppDialog
       :open="Boolean(selectedId)"

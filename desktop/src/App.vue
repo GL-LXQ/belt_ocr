@@ -28,6 +28,7 @@ import {
 } from './composables/useRuntime'
 import type { BackendStatus, Snapshot } from './lib/types'
 import RuntimeAlerts from './components/RuntimeAlerts.vue'
+import RouteViewport from './components/RouteViewport.vue'
 const route = useRoute()
 const ready = ref(false)
 const realtimeLayout = computed(() => ready.value && route.path === '/')
@@ -48,6 +49,9 @@ const navigation = [
   { path: '/machines', label: '机器管理', icon: Cpu },
   { path: '/configuration', label: '系统配置', icon: SlidersHorizontal },
 ]
+const activeNavigationIndex = computed(() =>
+  navigation.findIndex((item) => item.path === route.path),
+)
 const statusLabel = computed(() =>
   connection.value === 'connected'
     ? '实时连接'
@@ -143,7 +147,14 @@ onBeforeUnmount(() => {
         ><span class="brand-mark"><span></span><span></span></span
         ><span>Belt<span class="brand-light">Vision</span><small>皮带视觉检测系统</small></span></a
       >
-      <nav aria-label="主导航">
+      <nav
+        class="app-navigation"
+        aria-label="主导航"
+        :style="{ '--active-navigation-index': activeNavigationIndex }"
+      >
+        <span v-if="activeNavigationIndex >= 0" class="nav-selection" aria-hidden="true">
+          <span class="nav-active-dot"></span>
+        </span>
         <RouterLink
           v-for="item in navigation"
           :key="item.path"
@@ -151,9 +162,8 @@ onBeforeUnmount(() => {
           class="nav-link"
           :class="{ active: route.path === item.path }"
           @click="mobileMenu = false"
-          ><component :is="item.icon" :size="19" /><span>{{ item.label }}</span
-          ><span v-if="route.path === item.path" class="nav-active-dot"></span
-        ></RouterLink>
+          ><component :is="item.icon" :size="19" /><span>{{ item.label }}</span></RouterLink
+        >
       </nav>
       <div class="sidebar-bottom">
         <div class="version-line"><span>BELT VISION</span><span>v0.2</span></div>
@@ -231,9 +241,9 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <RouterView v-else v-slot="{ Component }">
-          <Transition name="page" :css="route.path !== '/'">
+          <RouteViewport :route-key="route.path" :live="route.path === '/'">
             <KeepAlive><component :is="Component" /></KeepAlive>
-          </Transition>
+          </RouteViewport>
         </RouterView>
       </main>
       <footer class="workspace-footer">
@@ -266,13 +276,6 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 
-/* 页面立即挂载，只轻淡入新内容，不等待旧页面退场。 */
-.page-enter-active {
-  transition: opacity var(--motion-press) var(--motion-ease);
-}
-.page-enter-from {
-  opacity: 0.85;
-}
 .startup-panel:not(.startup-failed) {
   animation: startup-in var(--motion-state) var(--motion-ease);
 }

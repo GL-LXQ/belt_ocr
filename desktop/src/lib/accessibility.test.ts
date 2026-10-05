@@ -53,8 +53,10 @@ describe('源码无障碍检查', () => {
     '.button.danger',
     '.nav-link.active',
   ])('%s 文本对比度至少 4.5:1', (selector) => {
+    // 导航文字与共用选中底板分别读取前景和背景。
+    const background = selector === '.nav-link.active' ? '.nav-selection' : selector
     expect(
-      contrast(readColor(selector, 'color'), readColor(selector, 'background')),
+      contrast(readColor(selector, 'color'), readColor(background, 'background')),
     ).toBeGreaterThanOrEqual(4.5)
   })
   it('辅助文字在工作区背景上保持足够对比度', () => {

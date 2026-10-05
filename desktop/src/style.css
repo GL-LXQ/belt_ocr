@@ -427,13 +427,36 @@ code,
   left: 4px;
   border-color: #8da8ce;
 }
+/* 共用选中底板接续位置，连续切页时从当前帧转向新入口。 */
+.app-navigation {
+  --navigation-row-height: 45px;
+  --navigation-row-gap: 5px;
+  position: relative;
+  display: grid;
+  gap: var(--navigation-row-gap);
+  isolation: isolate;
+}
+.nav-selection {
+  position: absolute;
+  inset: 0 0 auto;
+  height: var(--navigation-row-height);
+  border-radius: 10px;
+  background: #ecf2fc;
+  transform: translateY(
+    calc(
+      var(--active-navigation-index) * (var(--navigation-row-height) + var(--navigation-row-gap))
+    )
+  );
+  transition: transform 280ms var(--motion-ease);
+  pointer-events: none;
+  z-index: -1;
+}
 .nav-link {
   display: flex;
   align-items: center;
   gap: 12px;
-  min-height: 45px;
+  min-height: var(--navigation-row-height);
   padding: 0 14px;
-  margin-bottom: 5px;
   border-radius: 10px;
   font-size: 12px;
   color: #667283;
@@ -447,12 +470,14 @@ code,
   color: #3c577b;
 }
 .nav-link.active {
-  background: #ecf2fc;
+  background: transparent;
   color: #3b6db7;
   font-weight: 550;
 }
 .nav-active-dot {
-  margin-left: auto;
+  position: absolute;
+  right: 14px;
+  top: calc(50% - 2.5px);
   background: #5581c4;
   width: 5px;
   height: 5px;

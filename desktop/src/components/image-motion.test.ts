@@ -103,7 +103,7 @@ describe('图片结果的稳定刷新与动效契约', () => {
     await nextTick()
     expect(wrapper.get('.evidence-card').element).toBe(card)
     expect(wrapper.get('.evidence-results').attributes('aria-busy')).toBe('true')
-    expect(wrapper.get('.evidence-refresh').text()).toBe('正在更新')
+    expect(wrapper.get('.evidence-refresh').text()).toContain('正在更新')
     expect(wrapper.find('.state-panel').exists()).toBe(false)
     finish(recordsResponse('current-record'))
     await flushPromises()
@@ -112,7 +112,7 @@ describe('图片结果的稳定刷新与动效契约', () => {
     expect(wrapper.find('.evidence-refresh').exists()).toBe(false)
   })
 
-  it('新筛选立即移除旧证据，新查询完成后才显示对应卡片', async () => {
+  it('新筛选保留只读旧证据，新查询完成后才更新卡片与计数', async () => {
     const wrapper = mountImages()
     await flushPromises()
     let finish!: (response: Response) => void
@@ -128,10 +128,12 @@ describe('图片结果的稳定刷新与动效契约', () => {
     await nextTick()
     filters.vm.$emit('search')
     await nextTick()
-    expect(wrapper.find('.evidence-card').exists()).toBe(false)
-    expect(wrapper.find('.evidence-refresh').exists()).toBe(false)
-    expect(wrapper.get('.state-panel').attributes('aria-busy')).toBe('true')
-    expect(wrapper.get('.evidence-results-heading').text()).toContain('— 组测量')
+    expect(wrapper.get('.evidence-card').text()).toBe('current-record')
+    expect(wrapper.get('.evidence-card').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('.results-content').attributes('inert')).toBeDefined()
+    expect(wrapper.get('.evidence-refresh').text()).toContain('显示上次查询结果')
+    expect(wrapper.find('.state-panel').exists()).toBe(false)
+    expect(wrapper.get('.evidence-results-heading').text()).toContain('24 组测量')
     expect(requests.at(-1)!.url.searchParams.get('text_query')).toBe('new query')
     finish(recordsResponse('new-record'))
     await flushPromises()
@@ -139,7 +141,7 @@ describe('图片结果的稳定刷新与动效契约', () => {
     expect(wrapper.text()).not.toContain('current-record')
   })
 
-  it('翻页取消旧刷新并清空旧卡片，迟到响应不能重新配上新页码', async () => {
+  it('翻页取消旧刷新并保留只读旧页，迟到响应不能重新配上新页码', async () => {
     const wrapper = mountImages()
     await flushPromises()
     let finishOld!: (response: Response) => void
@@ -155,7 +157,9 @@ describe('图片结果的稳定刷新与动效契约', () => {
     wrapper.findComponent(PaginationBar).vm.$emit('change', 2)
     await nextTick()
     expect(oldRequest.options.signal?.aborted).toBe(true)
-    expect(wrapper.find('.evidence-card').exists()).toBe(false)
+    expect(wrapper.get('.evidence-card').text()).toBe('current-record')
+    expect(wrapper.get('.results-content').attributes('inert')).toBeDefined()
+    expect(wrapper.get('.pagination').text()).toContain('第 1 / 2 页')
     finishNext(recordsResponse('second-page', 2))
     finishOld(recordsResponse('stale-first-page'))
     await flushPromises()

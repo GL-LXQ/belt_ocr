@@ -363,7 +363,7 @@ describe('历史页布局还原', () => {
     expect(wrapper.find('.history-review-editor').exists()).toBe(false)
   })
 
-  it('变更查询、空结果与失败均保留六列表头并移除旧总数', async () => {
+  it('变更查询保留只读旧行和总数，空结果与失败均保留六列表头', async () => {
     const wrapper = mountPage()
     await flushPromises()
     const pending = deferredResponse()
@@ -373,8 +373,9 @@ describe('历史页布局还原', () => {
     await wrapper.get('input[aria-label="搜索识别文字"]').setValue('新的筛选')
     await wrapper.get('form').trigger('submit')
     expect(wrapper.findAll('th')).toHaveLength(6)
-    expect(wrapper.find('.history-view-button').exists()).toBe(false)
-    expect(wrapper.get('.pagination').text()).toBe('— 条记录')
+    expect(wrapper.get('.history-view-button').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('.results-content').attributes('inert')).toBeDefined()
+    expect(wrapper.get('.pagination').text()).toContain('共 1 条')
     pending.resolve(recordPage([]))
     await flushPromises()
     expect(wrapper.get('[role="status"]').text()).toContain('当前条件下没有历史记录')
@@ -388,7 +389,8 @@ describe('历史页布局还原', () => {
     await flushPromises()
     expect(wrapper.findAll('th')).toHaveLength(6)
     expect(wrapper.get('[role="alert"]').text()).toContain('查询失败')
-    expect(wrapper.get('.pagination').text()).toBe('— 条记录')
+    expect(wrapper.get('.pagination').text()).toContain('共 0 条')
+    expect(wrapper.get('.record-update-error').text()).toContain('显示上次查询结果')
   })
 
   it('关闭再打开时丢弃迟到的详情读取', async () => {

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onDeactivated, ref } from 'vue'
+import { LoaderCircle } from 'lucide-vue-next'
 import { api } from '../lib/api'
 import { useRequest } from '../composables/useRequest'
 import type { Measurement } from '../lib/types'
@@ -8,10 +9,12 @@ import { useRecords } from '../composables/useRecords'
 import RecordFilters from '../components/RecordFilters.vue'
 import StatePanel from '../components/StatePanel.vue'
 import PaginationBar from '../components/PaginationBar.vue'
+import ResultsRegion from '../components/ResultsRegion.vue'
 import EvidenceCard from '../components/EvidenceCard.vue'
 import EvidenceViewer from '../components/EvidenceViewer.vue'
 import AppDialog from '../components/AppDialog.vue'
-const { filters, machines, page, data, loading, error, load, search, reset } = useRecords(12)
+const { filters, machines, data, loading, error, stale, revision, load, search, reset } =
+  useRecords(12)
 const selectedId = ref('')
 const detail = useRequest<{ record: Measurement | null }>()
 const selected = computed(() => detail.data.value?.record)
@@ -21,6 +24,7 @@ const selected = computed(() => detail.data.value?.record)
  * Returns: Promise<void>；仅当前选择更新详情。
  */
 async function openRecord(record: Measurement) {
+  if (loading.value || stale.value) return
   selectedId.value = record.session_id
   await detail.run(
     (signal) => api(`/records/${encodeURIComponent(record.session_id)}`, { signal }),
@@ -54,33 +58,50 @@ onDeactivated(closeRecord)
     <section class="evidence-results" aria-labelledby="evidence-results-title" :aria-busy="loading">
       <div class="section-heading evidence-results-heading">
         <h2 id="evidence-results-title">测量证据</h2>
-        <span
-          ><span v-if="loading && data" class="evidence-refresh" role="status">正在更新</span
-          >{{ data?.total ?? '—' }} 组测量</span
-        >
+        <span>{{ data?.total ?? '—' }} 组测量</span>
       </div>
-      <StatePanel
-        :loading="loading && !data"
-        :error="error"
-        :empty="Boolean(data && !data.records.length && !loading)"
-        @retry="load()"
-      />
-      <div v-if="data?.records.length && !error" class="evidence-grid">
-        <EvidenceCard
-          v-for="record in data.records"
-          :key="record.session_id"
-          :record="record"
-          @open="openRecord(record)"
+      <ResultsRegion
+        :busy="loading && Boolean(data)"
+        :blocked="Boolean(data) && (loading || stale)"
+        :revision="revision"
+      >
+        <template #feedback>
+          <p v-if="data && loading" class="record-update-feedback evidence-refresh" role="status">
+            <LoaderCircle class="spin" :size="14" aria-hidden="true" />正在更新，显示上次查询结果
+          </p>
+          <p v-else-if="data && error" class="inline-error record-update-error" role="alert">
+            更新失败，显示上次查询结果：{{ error }}
+            <button class="button ghost small" @click="load()">重新读取</button>
+          </p>
+        </template>
+        <StatePanel
+          :loading="loading && !data"
+          :error="data ? '' : error"
+          :empty="Boolean(data && !data.records.length)"
+          :title="stale ? '上次查询没有测量证据' : '暂无测量证据'"
+          @retry="load()"
         />
-      </div>
-      <PaginationBar
-        v-if="data"
-        :page="page"
-        :pages="data.total_pages"
-        :total="data.total"
-        :loading="loading"
-        @change="load"
-      />
+        <div v-if="data?.records.length" class="evidence-grid">
+          <EvidenceCard
+            v-for="record in data.records"
+            :key="record.session_id"
+            :record="record"
+            :disabled="loading || stale"
+            @open="openRecord(record)"
+          />
+        </div>
+        <template #footer>
+          <PaginationBar
+            v-if="data"
+            :page="data.page"
+            :disabled="stale"
+            :pages="data.total_pages"
+            :total="data.total"
+            :loading="loading"
+            @change="load"
+          />
+        </template>
+      </ResultsRegion>
     </section>
     <AppDialog
       :open="Boolean(selectedId)"
@@ -129,6 +150,7 @@ onDeactivated(closeRecord)
   gap: 16px;
 }
 .evidence-results :deep(.pagination) {
+  margin-top: 16px;
   padding: 0;
   border-top: 0;
 }

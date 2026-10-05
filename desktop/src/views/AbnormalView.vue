@@ -18,6 +18,7 @@ import StatePanel from '../components/StatePanel.vue'
 import DateRangeFilter from '../components/DateRangeFilter.vue'
 import AppDialog from '../components/AppDialog.vue'
 import PaginationBar from '../components/PaginationBar.vue'
+import ResultsRegion from '../components/ResultsRegion.vue'
 const empty = () => ({ machine_id: '', start_date: '', end_date: '', handling_status: '' })
 const route = useRoute()
 const filters = ref(empty())
@@ -69,7 +70,10 @@ const detailHandlingMessage = ref('')
 let copySequence = 0
 let listSequence = 0
 let detailSequence = 0
-let loadedQuery = ''
+const loadedQuery = ref('')
+const requestedQuery = ref('')
+const revision = ref(0)
+const stale = computed(() => Boolean(data.value && loadedQuery.value !== requestedQuery.value))
 const raw = computed(() => {
   const value = detail.data.value?.event?.payload_json || ''
   try {
@@ -88,16 +92,38 @@ async function load(target = page.value) {
   handlingMenuId.value = null
   handlingError.value = ''
   handlingMessage.value = ''
-  const nextQuery = query({ ...applied.value, page: target, page_size: 20 })
+  const currentFilters = { ...applied.value }
+  const nextQuery = query({ ...currentFilters, page: target, page_size: 20 })
   page.value = target
-  // 只为相同条件和页码保留结果，切换查询同步移除旧内容。
-  const result = await request.run(
-    (signal) => api(`/abnormal-events${nextQuery}`, { signal }),
-    nextQuery !== loadedQuery,
-  )
-  if (result) loadedQuery = nextQuery
-  if (result && target > result.total_pages) await load(result.total_pages)
+  requestedQuery.value = nextQuery
+
+  // 保留只读旧结果，失效末页的校正读取不展示中间空页。
+  await request.run(async (signal) => {
+    let currentPage = target
+    while (true) {
+      const currentQuery = query({ ...currentFilters, page: currentPage, page_size: 20 })
+      const result = await api<NonNullable<typeof data.value>>(`/abnormal-events${currentQuery}`, {
+        signal,
+      })
+      const lastPage = Math.max(1, result.total_pages)
+      if (currentPage <= lastPage) return result
+      currentPage = lastPage
+    }
+  })
 }
+// 同步更新结果对应的页码和过渡版本，保留提交前的可测量高度。
+watch(
+  data,
+  (result) => {
+    if (!result) return
+    page.value = result.page
+    loadedQuery.value = query({ ...applied.value, page: result.page, page_size: 20 })
+    requestedQuery.value = loadedQuery.value
+    revision.value += 1
+  },
+  { flush: 'sync' },
+)
+
 /**
  * 将筛选草稿应用到异常事件第一页。
  * Args: 无。
@@ -123,6 +149,7 @@ function reset() {
  * Returns: Promise<void>；仅当前选择更新详情。
  */
 async function showEvent(id: number) {
+  if (loading.value || stale.value) return
   detailSequence += 1
   detailHandlingError.value = ''
   detailHandlingMessage.value = ''
@@ -157,7 +184,7 @@ function closeDetail() {
  *   Promise<void> // 成功后显示服务端状态，失败时保留原状态并提示错误
  */
 async function updateHandling(event: AbnormalEvent) {
-  if (savingEventId.value !== null) return
+  if (savingEventId.value !== null || loading.value || stale.value) return
   handlingMenuId.value = null
   const eventId = event.abnormal_event_id
   const currentList = listSequence
@@ -322,135 +349,145 @@ watch(
       </p>
     </Transition>
     <div class="panel table-panel abnormal-events-panel" :aria-busy="loading">
-      <Transition name="record-feedback">
-        <p v-if="events.length && loading" class="record-update-feedback" role="status">
-          <LoaderCircle class="spin" :size="14" aria-hidden="true" />正在更新，显示上次查询结果
-        </p>
-      </Transition>
-      <p v-if="events.length && error" class="inline-error record-update-error" role="alert">
-        更新失败，显示上次查询结果：{{ error }}
-        <button class="button ghost small" @click="load()">重新读取</button>
-      </p>
-      <div class="table-scroll">
-        <table class="abnormal-events-table" aria-label="异常事件列表">
-          <colgroup>
-            <col span="5" />
-          </colgroup>
-          <thead>
-            <tr>
-              <th scope="col">机器</th>
-              <th scope="col">记录时间</th>
-              <th scope="col">异常原因</th>
-              <th scope="col">处理状态</th>
-              <th scope="col">操作</th>
-            </tr>
-          </thead>
-          <tbody v-if="events.length">
-            <tr v-for="event in events" :key="event.abnormal_event_id">
-              <td :title="machineNames[event.machine_id] || event.machine_id || '--'">
-                {{ machineNames[event.machine_id] || event.machine_id || '--' }}
-              </td>
-              <td :title="formatDate(event.created_at)">{{ formatDate(event.created_at) }}</td>
-              <td class="abnormal-reason-cell" :title="event.reason">{{ event.reason }}</td>
-              <td>
-                <DropdownMenuRoot
-                  :open="handlingMenuId === event.abnormal_event_id"
-                  :modal="false"
-                  @update:open="handlingMenuId = $event ? event.abnormal_event_id : null"
-                >
-                  <DropdownMenuTrigger
-                    class="badge abnormal-handling-status abnormal-handling-trigger"
-                    @click="syncDropdownMotionFocus"
-                    @keydown="syncDropdownMotionFocus"
-                    :class="event.handled_at == null ? 'pending' : 'reviewed'"
-                    :aria-label="`更改异常事件 ${event.abnormal_event_id} 的处理状态`"
-                    :disabled="savingEventId !== null"
-                    :aria-busy="savingEventId === event.abnormal_event_id"
+      <ResultsRegion
+        :busy="loading && Boolean(data)"
+        :blocked="Boolean(data) && (loading || stale)"
+        :revision="revision"
+      >
+        <template #feedback>
+          <p v-if="data && loading" class="record-update-feedback" role="status">
+            <LoaderCircle class="spin" :size="14" aria-hidden="true" />正在更新，显示上次查询结果
+          </p>
+          <p v-else-if="data && error" class="inline-error record-update-error" role="alert">
+            更新失败，显示上次查询结果：{{ error }}
+            <button class="button ghost small" @click="load()">重新读取</button>
+          </p>
+        </template>
+        <div class="table-scroll">
+          <table class="abnormal-events-table" aria-label="异常事件列表">
+            <colgroup>
+              <col span="5" />
+            </colgroup>
+            <thead>
+              <tr>
+                <th scope="col">机器</th>
+                <th scope="col">记录时间</th>
+                <th scope="col">异常原因</th>
+                <th scope="col">处理状态</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody v-if="events.length">
+              <tr v-for="event in events" :key="event.abnormal_event_id">
+                <td :title="machineNames[event.machine_id] || event.machine_id || '--'">
+                  {{ machineNames[event.machine_id] || event.machine_id || '--' }}
+                </td>
+                <td :title="formatDate(event.created_at)">{{ formatDate(event.created_at) }}</td>
+                <td class="abnormal-reason-cell" :title="event.reason">{{ event.reason }}</td>
+                <td>
+                  <DropdownMenuRoot
+                    :open="handlingMenuId === event.abnormal_event_id"
+                    :modal="false"
+                    @update:open="handlingMenuId = $event ? event.abnormal_event_id : null"
                   >
-                    {{ event.handled_at == null ? '待处理' : '已处理' }}
-                    <LoaderCircle
-                      v-if="savingEventId === event.abnormal_event_id"
-                      class="spin"
-                      :size="12"
-                      aria-hidden="true"
-                    />
-                    <ChevronDown
-                      v-else
-                      class="abnormal-handling-chevron"
-                      :size="12"
-                      aria-hidden="true"
-                    />
-                  </DropdownMenuTrigger>
-                  <DropdownMenuPortal>
-                    <DropdownMenuContent
-                      as-child
-                      align="start"
-                      :side-offset="4"
-                      @escape-key-down="syncDropdownMotionFocus"
-                      @close-auto-focus="finishDropdownMotionFocus"
+                    <DropdownMenuTrigger
+                      class="badge abnormal-handling-status abnormal-handling-trigger"
+                      @click="syncDropdownMotionFocus"
+                      @keydown="syncDropdownMotionFocus"
+                      :class="event.handled_at == null ? 'pending' : 'reviewed'"
+                      :aria-label="`更改异常事件 ${event.abnormal_event_id} 的处理状态`"
+                      :disabled="savingEventId !== null || loading || stale"
+                      :aria-busy="savingEventId === event.abnormal_event_id"
                     >
-                      <div
-                        class="abnormal-handling-menu"
-                        :inert="handlingMenuId === event.abnormal_event_id ? undefined : true"
-                        :aria-hidden="handlingMenuId !== event.abnormal_event_id"
+                      {{ event.handled_at == null ? '待处理' : '已处理' }}
+                      <LoaderCircle
+                        v-if="savingEventId === event.abnormal_event_id"
+                        class="spin"
+                        :size="12"
+                        aria-hidden="true"
+                      />
+                      <ChevronDown
+                        v-else
+                        class="abnormal-handling-chevron"
+                        :size="12"
+                        aria-hidden="true"
+                      />
+                    </DropdownMenuTrigger>
+                    <DropdownMenuPortal>
+                      <DropdownMenuContent
+                        as-child
+                        align="start"
+                        :side-offset="4"
+                        @escape-key-down="syncDropdownMotionFocus"
+                        @close-auto-focus="finishDropdownMotionFocus"
                       >
-                        <DropdownMenuItem
-                          as-child
-                          :disabled="savingEventId !== null"
-                          @select="updateHandling(event)"
+                        <div
+                          class="abnormal-handling-menu"
+                          :inert="handlingMenuId === event.abnormal_event_id ? undefined : true"
+                          :aria-hidden="handlingMenuId !== event.abnormal_event_id"
                         >
-                          <div
-                            class="abnormal-handling-menu-item"
-                            :aria-label="
-                              event.handled_at == null
-                                ? `标记异常事件 ${event.abnormal_event_id} 为已处理`
-                                : `将异常事件 ${event.abnormal_event_id} 设为待处理`
-                            "
+                          <DropdownMenuItem
+                            as-child
+                            :disabled="savingEventId !== null || loading || stale"
+                            @select="updateHandling(event)"
                           >
-                            {{ event.handled_at == null ? '标记已处理' : '设为待处理' }}
-                          </div>
-                        </DropdownMenuItem>
-                      </div>
-                    </DropdownMenuContent>
-                  </DropdownMenuPortal>
-                </DropdownMenuRoot>
-              </td>
-              <td>
-                <button
-                  class="button ghost small abnormal-view-button"
-                  :aria-label="`查看异常事件 ${event.abnormal_event_id}`"
-                  @click="showEvent(event.abnormal_event_id)"
-                >
-                  查看
-                </button>
-              </td>
-            </tr>
-          </tbody>
-          <tbody v-else>
-            <tr>
-              <td colspan="5" class="abnormal-status-cell">
-                <StatePanel
-                  :loading="loading"
-                  :error="error"
-                  :empty="Boolean(data && !events.length)"
-                  title="当前条件下没有异常事件"
-                  description="所有异常均按原始记录展示。"
-                  @retry="load"
-                />
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <PaginationBar
-        v-if="data"
-        :page="page"
-        :pages="data.total_pages"
-        :total="data.total"
-        :loading="loading"
-        @change="load"
-      />
-      <div v-else class="pagination abnormal-event-count">— 条事件</div>
+                            <div
+                              class="abnormal-handling-menu-item"
+                              :aria-label="
+                                event.handled_at == null
+                                  ? `标记异常事件 ${event.abnormal_event_id} 为已处理`
+                                  : `将异常事件 ${event.abnormal_event_id} 设为待处理`
+                              "
+                            >
+                              {{ event.handled_at == null ? '标记已处理' : '设为待处理' }}
+                            </div>
+                          </DropdownMenuItem>
+                        </div>
+                      </DropdownMenuContent>
+                    </DropdownMenuPortal>
+                  </DropdownMenuRoot>
+                </td>
+                <td>
+                  <button
+                    class="button ghost small abnormal-view-button"
+                    :aria-label="`查看异常事件 ${event.abnormal_event_id}`"
+                    :disabled="loading || stale"
+                    @click="showEvent(event.abnormal_event_id)"
+                  >
+                    查看
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+            <tbody v-else>
+              <tr>
+                <td colspan="5" class="abnormal-status-cell">
+                  <StatePanel
+                    :loading="loading && !data"
+                    :error="data ? '' : error"
+                    :empty="Boolean(data && !events.length)"
+                    :title="stale ? '上次查询没有异常事件' : '当前条件下没有异常事件'"
+                    description="所有异常均按原始记录展示。"
+                    @retry="load"
+                  />
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <template #footer>
+          <PaginationBar
+            v-if="data"
+            :page="data.page"
+            :disabled="stale"
+            :pages="data.total_pages"
+            :total="data.total"
+            :loading="loading"
+            @change="load"
+          />
+          <div v-else class="pagination abnormal-event-count">— 条事件</div>
+        </template>
+      </ResultsRegion>
     </div>
     <AppDialog
       :open="selected !== null"
@@ -600,7 +637,7 @@ watch(
               ? `标记异常事件 ${detail.data.value.event.abnormal_event_id} 为已处理`
               : `将异常事件 ${detail.data.value.event.abnormal_event_id} 设为待处理`
           "
-          :disabled="savingEventId !== null"
+          :disabled="savingEventId !== null || loading || stale"
           :aria-busy="savingEventId !== null && savingEventId === selected"
           @click="updateHandling(detail.data.value.event)"
         >
