@@ -181,8 +181,11 @@ async def test_frequency_cannot_overtake_queued_close(event_runtime):
     "event_type",
     [EventType.MACHINE_STARTED, EventType.MACHINE_CLOSED, EventType.CAPTURE_COMPLETED],
 )
-async def test_full_queue_stops_and_reclaims_events(event_runtime, event_type):
-    """验证满队列立即报错并沿现有停机流程回收已入队和未入队事件。
+async def test_full_queue_isolates_machine_and_reclaims_events(
+    event_runtime,
+    event_type,
+):
+    """验证队列满只隔离所属机器，原 worker 丢弃积压并失败收尾。
 
     Args:
         event_runtime: 事件队列容量为一的运行时。
@@ -190,46 +193,198 @@ async def test_full_queue_stops_and_reclaims_events(event_runtime, event_type):
 
     Returns:
         返回示例：
-            None  # 原始队列满故障已登记，所有回执已取消，队列已清空
+            None  # 故障机持续 fault，其他机器运行，周期和回执正常回收
     """
-    # 填满队列并保留已入队事件的处理回执。
+    from src.enums import CycleState, MachineOverallStatus
+
+    # 建立活动周期并填满本机队列。
     runtime = event_runtime
     runtime.accepting_signals = True
     machine = runtime.machines["1"]
+    machine.initialized = True
+    machine.notify_machine_status = Mock()
+    machine.handle_event = AsyncMock(wraps=machine.handle_event)
+    cycle = Cycle(
+        cycle_id="overflow", machine_id="1", camera_serial="camera-1",
+        frequency_meter_serial="meter-1", capture_id="capture-1",
+        start_time="2026-10-06T00:00:00+00:00", capture_start_time=0.0,
+    )
+    context = CycleContext(cycle, capture_result_pending=True)
+    machine.cycle_contexts[cycle.cycle_id] = context
+    machine.active_cycle_id = cycle.cycle_id
     queued_receipt = asyncio.get_running_loop().create_future()
     rejected_receipt = asyncio.get_running_loop().create_future()
-    queued_event = RuntimeEvent(
-        EventType.MACHINE_STARTED, "1", acknowledgement=queued_receipt
+    await runtime.publish_event(RuntimeEvent(
+        EventType.CAPTURE_COMPLETED, "1", cycle.cycle_id,
+        acknowledgement=queued_receipt,
+    ))
+    rejected_event = RuntimeEvent(
+        event_type, "1", cycle.cycle_id, acknowledgement=rejected_receipt,
     )
-    await runtime.publish_event(queued_event)
-    rejected_event = RuntimeEvent(event_type, "1", acknowledgement=rejected_receipt)
     machine.discard_event_payload = Mock(wraps=machine.discard_event_payload)
-    original_tasks = asyncio.all_tasks()
+    runtime.text_recognizer.request_abort = Mock()
     try:
-        # 消费者未运行时，溢出投递立即抛出故障，不等待队列空位。
-        with pytest.raises(RuntimeError, match="机器事件队列已满 machine_id=1") as caught:
-            await runtime.publish_event(rejected_event)
-        assert runtime.failure is caught.value
-        assert isinstance(caught.value.__cause__, asyncio.QueueFull)
-        assert not runtime.accepting_signals
-        assert runtime.shutdown_task is not None
+        # 消费者未运行时立即返回，仅登记本机故障并结束未入队回执。
+        await runtime.publish_event(rejected_event)
+        reason = "机器事件队列已满 machine_id=1"
+        assert machine.machine_failure_reason == reason
+        assert machine.overall_status == MachineOverallStatus.FAULT
+        machine.notify_machine_status.assert_called_once_with("1", "fault")
+        assert runtime.failure is None
+        assert runtime.accepting_signals
+        assert runtime.shutdown_task is None
+        runtime.text_recognizer.request_abort.assert_not_called()
         assert machine.queue.qsize() == 1
         assert not queued_receipt.done()
         assert rejected_receipt.cancelled()
-        discarded_event = machine.discard_event_payload.call_args.args[0]
-        assert discarded_event.event_id == rejected_event.event_id
+        assert machine.discard_event_payload.call_args.args[0].event_id == (
+            rejected_event.event_id
+        )
 
-        # 故障入口关闭后不能继续接收现场信号。
-        with pytest.raises(RuntimeError, match="监测系统当前未接收信号"):
-            await runtime.enqueue_machine_signal(EventType.MACHINE_STARTED, "2")
-        await asyncio.wait_for(runtime.stop(), 1)
+        # 故障机后续信号和迟到结果全部隔离，其他机器仍正常入队。
+        for late_type in (
+            EventType.MACHINE_STARTED, EventType.MACHINE_CLOSED,
+            EventType.CAPTURE_COMPLETED, EventType.OCR_COMPLETED,
+            EventType.FREQUENCY_MEASURED,
+        ):
+            context.ocr_result_pending = late_type == EventType.OCR_COMPLETED
+            receipt = asyncio.get_running_loop().create_future()
+            await runtime.publish_event(RuntimeEvent(
+                late_type, "1", cycle.cycle_id, acknowledgement=receipt,
+            ))
+            assert receipt.cancelled()
+            assert not context.ocr_result_pending
+            assert machine.queue.qsize() == 1
+        await runtime.enqueue_machine_signal(EventType.MACHINE_STARTED, "2")
+        other_machine = runtime.machines["2"]
+        assert other_machine.queue.get_nowait().event_type == EventType.MACHINE_STARTED
+        other_machine.queue.task_done()
+
+        # 原 worker 只释放积压事件，再按现有周期失败流程收尾。
+        runtime.worker_tasks = [
+            asyncio.create_task(runtime.run_worker(machine_id, current.listen_events))
+            for machine_id, current in runtime.machines.items()
+        ]
         await asyncio.wait_for(machine.queue.join(), 1)
+        await runtime.wait_until_idle(1)
         assert queued_receipt.cancelled()
-        assert machine.queue.empty()
-        assert runtime.failure is caught.value
+        assert not context.capture_result_pending
+        machine.handle_event.assert_not_awaited()
+        assert cycle.state == CycleState.FAILED
+        assert cycle.errors == [reason]
+        assert machine.active_cycle_id is None
+        assert not machine.cycle_contexts
+        assert machine.overall_status == MachineOverallStatus.FAULT
+        assert not runtime.worker_tasks[0].done()
+        runtime.database.save_abnormal_event.assert_called_once()
+
+        # 操作员正常停止时，故障机取消的停止回执不影响资源释放。
+        await asyncio.wait_for(runtime.stop(), 1)
+        assert runtime.failure is None
+        assert not runtime.cleanup_failed
+        assert runtime.cleanup_diagnostics == []
         assert not runtime.worker_tasks
-        assert asyncio.all_tasks() == original_tasks
     finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_overflow_worker_discards_fifo_before_slow_failure_cleanup(event_runtime):
+    """验证积压按 FIFO 释放，慢故障收尾不保留积压载荷。
+
+    Args:
+        event_runtime: 使用真实队列和周期失败流程的运行时。
+
+    Returns:
+        返回示例：
+            None  # 运行中周期各失败一次，已开始的正式保存不被改为失败
+    """
+    from src.enums import CycleState
+
+    # 建立现场周期、后台周期和已进入正式保存的周期。
+    runtime = event_runtime
+    machine = runtime.machines["1"]
+    machine.queue = asyncio.Queue(3)
+    cycles = []
+    for cycle_id in ("onsite", "background", "saving"):
+        cycle = Cycle(
+            cycle_id=cycle_id, machine_id="1", camera_serial="camera-1",
+            frequency_meter_serial="meter-1", capture_id=cycle_id,
+            start_time="2026-10-06T00:00:00+00:00", capture_start_time=0.0,
+            capture_stop_time=None if cycle_id == "onsite" else 1.0,
+        )
+        machine.cycle_contexts[cycle_id] = CycleContext(cycle)
+        cycles.append(cycle)
+    machine.active_cycle_id = "onsite"
+    cycles[2].state = CycleState.SAVING_RESULT
+    machine.cycle_contexts["background"].ocr_result_pending = True
+
+    # 按 FIFO 填入三种事件，再用第四条事件触发本机故障。
+    queued_events = [
+        RuntimeEvent(EventType.MACHINE_STARTED, "1"),
+        RuntimeEvent(EventType.OCR_COMPLETED, "1", "background"),
+        RuntimeEvent(EventType.MACHINE_CLOSED, "1"),
+    ]
+    for event in queued_events:
+        await runtime.publish_event(event)
+    await runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, "1"))
+    machine.discard_event_payload = Mock(wraps=machine.discard_event_payload)
+    machine.handle_event = AsyncMock(wraps=machine.handle_event)
+    stop_entered = asyncio.Event()
+    stop_release = asyncio.Event()
+
+    async def stop_after_release(capture_task):
+        """将故障周期的相机停止暂停到测试放行。
+
+        Args:
+            capture_task: 所属现场周期的采集任务。
+
+        Returns:
+            返回示例：
+                None  # 停流已放行
+        """
+        stop_entered.set()
+        await stop_release.wait()
+
+    machine.camera.inform_capture_workflow_stop.side_effect = stop_after_release
+    listener = asyncio.create_task(
+        runtime.run_worker("machine-1", machine.listen_events)
+    )
+    try:
+        # 相机故障收尾仍阻塞时，全部积压已按 FIFO 释放并完成 task_done。
+        await asyncio.wait_for(stop_entered.wait(), 1)
+        await asyncio.wait_for(machine.queue.join(), 1)
+        assert [
+            call.args[0].event_id
+            for call in machine.discard_event_payload.call_args_list
+        ] == [event.event_id for event in queued_events]
+        machine.handle_event.assert_not_awaited()
+        assert not machine.cycle_contexts["background"].ocr_result_pending
+        assert runtime.failure is None
+
+        # 现场停流结束后，后台运行周期也失败，正式保存中的周期保留原状态。
+        stop_release.set()
+        async with asyncio.timeout(1):
+            while (
+                "onsite" in machine.cycle_contexts
+                or "background" in machine.cycle_contexts
+            ):
+                await asyncio.sleep(0)
+        for cycle in cycles[:2]:
+            assert cycle.state == CycleState.FAILED
+            assert cycle.errors == ["机器事件队列已满 machine_id=1"]
+        assert cycles[2].state == CycleState.SAVING_RESULT
+        assert cycles[2].errors == []
+        assert runtime.database.save_abnormal_event.call_count == 2
+        assert not listener.done()
+        assert runtime.failure is None
+    finally:
+        # 模拟正式保存完成，并回收测试 worker 与周期。
+        stop_release.set()
+        cycles[2].state = CycleState.COMMITTED
+        runtime.stopping = True
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
         await runtime.stop()
 
 

@@ -156,70 +156,78 @@ async def test_slow_first_capture_stop_does_not_delay_other_machine(batch_runtim
 
 
 @pytest.mark.asyncio
-async def test_di_queue_overflow_stops_without_waiting_for_slow_machine(batch_runtime):
-    """验证慢机器队列积满时，DI 立即上报故障并正常回收全部 worker。
+async def test_di_queue_overflow_isolates_without_waiting_for_slow_machine(
+    batch_runtime,
+):
+    """验证首机关闭阻塞且队列溢出后，后续 DI 仍能启动另一台机器。
 
     Args:
         batch_runtime: 每机队列容量为一的真实运行时。
 
     Returns:
         返回示例：
-            None  # 未放行业务阻塞即完成故障停机，无悬空监听任务
+            None  # 首机失败收尾，另一台继续运行，正常停止释放设备锁
     """
-    # 清除预置周期，仅暂停首机事件业务，保留真实 FIFO 与停机流程。
+    from src.enums import CycleState
+
+    # 保留首机真实关闭流程，第二台等待后续 DI 启动。
     runtime = batch_runtime
+    first_machine = runtime.machines["1"]
+    cycle = first_machine.active_cycle
+    second_machine = runtime.machines["2"]
+    second_machine.cycle_contexts.clear()
+    second_machine.active_cycle_id = None
+    runtime.io_previous_states[1] = False
     for machine in runtime.machines.values():
-        machine.cycle_contexts.clear()
-        machine.active_cycle_id = None
         machine.camera.stop = AsyncMock()
     runtime.text_recognizer.close_async = AsyncMock()
+    runtime.text_recognizer.request_abort = Mock()
     runtime.database.close = Mock()
-    first_entered = asyncio.Event()
-    first_release = asyncio.Event()
+    close_entered = asyncio.Event()
+    close_release = asyncio.Event()
+    second_started = asyncio.Event()
+    second_machine.handle_machine_start = AsyncMock(side_effect=second_started.set)
 
-    async def process_after_release(event):
-        """暂停首个事件的业务处理，等待停机取消。
+    async def stop_after_release(capture_task):
+        """暂停首机的实际停流等待。
 
         Args:
-            event: 首机已从 FIFO 取出的事件。
+            capture_task: 当前周期的相机采集任务。
 
         Returns:
             返回示例：
-                None  # 测试放行时结束处理
+                None  # 测试放行后完成停流
         """
-        first_entered.set()
-        await first_release.wait()
+        close_entered.set()
+        await close_release.wait()
 
-    runtime.machines["1"].handle_event = AsyncMock(side_effect=process_after_release)
+    first_machine.camera.inform_capture_workflow_stop.side_effect = stop_after_release
     read_count = 0
 
     async def read_states(**arguments):
-        """让首机连续产生 CLOSE、START、CLOSE 以填满并溢出队列。
+        """先让首机溢出，再在下一轮读取第二台的 START。
 
         Args:
             arguments: DI 读取地址和通道数量。
 
         Returns:
             返回示例：
-                [False, True]  # 首机关闭，第二台电平不变
+                [False, True]  # 首机保持关闭，第二台启动
         """
         nonlocal read_count
         read_count += 1
         if read_count == 1:
-            return [False, True]
-        await first_entered.wait()
-        return [read_count == 2, True]
+            return [False, False]
+        await close_entered.wait()
+        return [read_count == 2, read_count >= 4]
 
-    # 启动既有机器 worker 和真实 DI 轮询。
+    # 启动真实 DI 和机器 worker，并持有测试设备锁。
     runtime.modbus_client = Mock(
         read_discrete_inputs=AsyncMock(side_effect=read_states),
         disconnect=AsyncMock(),
     )
-
-    # 持有隔离的真实设备锁，并记录系统故障通知。
     runtime.hardware_lock.path = runtime.config.database_path.parent / "test-owner.lock"
     runtime.hardware_lock.acquire()
-    runtime.notify_system_failure = Mock()
     runtime.handle_system_failure = Mock(wraps=runtime.handle_system_failure)
     original_tasks = asyncio.all_tasks()
     runtime.worker_tasks = [
@@ -231,91 +239,98 @@ async def test_di_queue_overflow_stops_without_waiting_for_slow_machine(batch_ru
     )
     worker_tasks = list(runtime.worker_tasks)
     try:
-        # 首机仍阻塞时，第三次读取触发满队列故障并自动安排停机。
-        await asyncio.wait_for(runtime.failure_event.wait(), 1)
-        assert str(runtime.failure) == "机器事件队列已满 machine_id=1"
-        assert not first_release.is_set()
-        assert not runtime.accepting_signals
-        assert read_count == 3
-        assert runtime.io_previous_states[0] is True
+        # 首机相机仍阻塞时，第四轮 DI 已被读取且第二台启动已执行。
+        await asyncio.wait_for(second_started.wait(), 1)
+        reason = "机器事件队列已满 machine_id=1"
+        assert first_machine.machine_failure_reason == reason
+        assert not close_release.is_set()
+        assert read_count >= 4
+        assert runtime.failure is None
+        assert runtime.shutdown_task is None
+        assert runtime.accepting_signals
+        assert runtime.io_previous_states == {0: False, 1: True}
+        runtime.text_recognizer.request_abort.assert_not_called()
+        runtime.handle_system_failure.assert_not_called()
+        second_machine.handle_machine_start.assert_awaited_once()
 
-        # 不放行首机业务，直接等待现有停止流程取消全部 worker。
+        # 停流结束后首机只做失败收尾，积压 START 不会再启动周期。
+        close_release.set()
+        await asyncio.wait_for(first_machine.queue.join(), 1)
+        await runtime.wait_until_idle(1)
+        assert cycle.state == CycleState.FAILED
+        assert cycle.errors == [reason]
+        assert first_machine.active_cycle_id is None
+        assert not first_machine.cycle_contexts
+        assert not runtime.worker_tasks[0].done()
+
+        # 正常停止仍回收全部 worker 和硬件锁，不追加系统故障。
         await asyncio.wait_for(runtime.stop(), 1)
         assert all(task.done() for task in worker_tasks)
         assert not runtime.worker_tasks
         assert asyncio.all_tasks() == original_tasks
-        runtime.modbus_client.disconnect.assert_awaited_once()
-        runtime.database.close.assert_called_once()
-
-        # 同一首因不追加清理诊断，正常收尾后释放真实设备锁。
+        assert runtime.failure is None
         assert runtime.cleanup_diagnostics == []
         assert not runtime.cleanup_failed
-        runtime.notify_system_failure.assert_called_once()
-        assert all(
-            call.args[0] is runtime.failure
-            for call in runtime.handle_system_failure.call_args_list
-        )
+        runtime.handle_system_failure.assert_not_called()
+        runtime.modbus_client.disconnect.assert_awaited_once()
+        runtime.database.close.assert_called_once()
         assert runtime.hardware_lock.file is None
         runtime.hardware_lock.acquire()
         runtime.hardware_lock.release()
-        for machine in runtime.machines.values():
-            assert machine.queue.empty()
-            await asyncio.wait_for(machine.queue.join(), 1)
     finally:
-        first_release.set()
+        close_release.set()
         await runtime.stop()
         runtime.hardware_lock.release()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("batch_runtime", [(1, 2, 3)], indirect=True)
-async def test_di_batch_overflow_preserves_original_failure_and_baseline(batch_runtime):
-    """验证中途入队失败直接抛出原始故障，并保留整批变化前的基线。
+@pytest.mark.parametrize("overflow_machine_id", ["1", "2"])
+async def test_di_batch_overflow_continues_other_machines_and_updates_baseline(
+    batch_runtime, overflow_machine_id,
+):
+    """验证首台或中间机器队列满不打断批次，已观察到的基线正常推进。
 
     Args:
         batch_runtime: 每机队列容量为一的三机运行时。
+        overflow_machine_id: 预先填满队列的机器编号。
 
     Returns:
         返回示例：
-            None  # 第二台报错，第一台事件保留，第三台未投递，基线未推进
+            None  # 故障机已隔离，其他机器成功入队，同一电平不重复投递
     """
-    # 填满第二台队列，准备同批 CLOSE、START、CLOSE。
+    # 填满指定机器队列，准备同批 START、START、CLOSE。
     runtime = batch_runtime
-    runtime.io_previous_states = {
-        0: True,
-        1: False,
-        2: True,
-    }
-    previous_states = dict(runtime.io_previous_states)
-    existing_event = RuntimeEvent(EventType.MACHINE_STARTED, "2")
+    runtime.io_previous_states = {0: False, 1: False, 2: True}
+    existing_event = RuntimeEvent(EventType.MACHINE_STARTED, overflow_machine_id)
     await runtime.publish_event(existing_event)
     runtime.notify_system_failure = Mock()
     try:
-        # 不启动消费者，直接核对抛出的异常身份和类型。
-        with pytest.raises(RuntimeError, match="机器事件队列已满 machine_id=2") as caught:
-            await runtime.handle_io_states([False, True, False])
-        assert type(caught.value) is RuntimeError
-        assert caught.value is runtime.failure
-        assert isinstance(caught.value.__cause__, asyncio.QueueFull)
-        assert not runtime.accepting_signals
-        runtime.notify_system_failure.assert_called_once()
-        assert runtime.io_previous_states == previous_states
+        # 投递不中断，故障机和正常机器的已观察状态均更新。
+        await runtime.handle_io_states([True, True, False])
+        failed_machine = runtime.machines[overflow_machine_id]
+        assert failed_machine.event_queue_failed
+        assert runtime.failure is None
+        assert runtime.shutdown_task is None
+        assert runtime.accepting_signals
+        assert runtime.io_previous_states == {0: True, 1: True, 2: False}
+        runtime.notify_system_failure.assert_not_called()
 
-        # 首台已投递的 CLOSE 不回滚，第三台不再接收本批事件。
-        first_machine = runtime.machines["1"]
-        first_event = first_machine.queue.get_nowait()
-        assert first_event.event_type == EventType.MACHINE_CLOSED
-        first_machine.queue.task_done()
-        second_machine = runtime.machines["2"]
-        assert second_machine.queue.get_nowait().event_id == existing_event.event_id
-        second_machine.queue.task_done()
-        assert runtime.machines["3"].queue.empty()
-
-        # 现有停止流程完成后不产生包装异常或清理失败。
-        await asyncio.wait_for(runtime.stop(), 1)
-        assert runtime.cleanup_diagnostics == []
-        assert not runtime.cleanup_failed
-        runtime.notify_system_failure.assert_called_once()
+        # 再次读取同样电平不会重复投递或使正常机器溢出。
+        await runtime.handle_io_states([True, True, False])
+        for machine_id, machine in runtime.machines.items():
+            event = machine.queue.get_nowait()
+            machine.queue.task_done()
+            assert machine.queue.empty()
+            if machine_id == overflow_machine_id:
+                assert event.event_id == existing_event.event_id
+            else:
+                expected_type = (
+                    EventType.MACHINE_CLOSED if machine_id == "3"
+                    else EventType.MACHINE_STARTED
+                )
+                assert event.event_type == expected_type
+                assert machine.machine_failure_reason is None
     finally:
         await runtime.stop()
 

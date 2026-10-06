@@ -182,6 +182,22 @@ class MachineRuntime:
 
         return MachineOverallStatus.ONLINE
 
+    @property
+    def event_queue_failed(self) -> bool:
+        """从现有机器故障原因判断事件队列是否已失效。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            返回示例：
+                True  # 本轮运行已发生本机队列溢出
+                False  # 没有队列故障，其他设备故障沿原流程处理
+        """
+        return self.machine_failure_reason == (
+            f"机器事件队列已满 machine_id={self.machine_config.machine_id}"
+        )
+
     def notify_overall_status(self) -> None:
         """把当前机器整体状态发送给界面。
 
@@ -216,13 +232,19 @@ class MachineRuntime:
             # 等待本机的下一个事件。
             event = await self.queue.get()
             try:
-                # 处理当前事件。
-                await self.handle_event(event)
+                # 队列故障后逐条释放积压事件，取消对应回执。
+                if self.event_queue_failed:
+                    self.discard_event_payload(event)
+                    if event.acknowledgement is not None:
+                        event.acknowledgement.cancel()
+                else:
+                    # 处理当前事件。
+                    await self.handle_event(event)
 
-                # 通知等待方本次事件已处理完成。
-                if event.acknowledgement is not None:
-                    if not event.acknowledgement.done():
-                        event.acknowledgement.set_result(None)
+                    # 通知等待方本次事件已处理完成。
+                    if event.acknowledgement is not None:
+                        if not event.acknowledgement.done():
+                            event.acknowledgement.set_result(None)
             except asyncio.CancelledError:
                 # 取消正在处理的事件回执。
                 if event.acknowledgement is not None and not event.acknowledgement.done():
@@ -240,6 +262,43 @@ class MachineRuntime:
 
                 # 清空当前事件引用。
                 event = None
+
+            # 积压载荷释放后，由本机 worker 完成故障周期收尾。
+            if self.event_queue_failed and self.queue.empty():
+                await self.finish_event_queue_failure()
+
+    async def finish_event_queue_failure(self) -> None:
+        """将队列故障机器的运行中周期结算为失败并关闭现场。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            返回示例：
+                None  # 现场已关闭，失败审计和已开始的正式保存继续收尾
+        """
+        # 固定本次需要收尾的周期集合。
+        contexts = tuple(self.cycle_contexts.values())
+        failure_reason = self.machine_failure_reason
+
+        # 关闭现场计时和频率归属。
+        if self.active_cycle_id is not None:
+            active_context = self.cycle_contexts[self.active_cycle_id]
+            if active_context.cycle.capture_stop_time is None:
+                self.begin_onsite_close(active_context, True, None, failure_reason)
+
+        # 只结算仍在运行的周期，已开始的正式保存保持原流程。
+        for cycle_context in contexts:
+            if cycle_context.cycle.state == CycleState.RUNNING:
+                await self.handle_cycle_failure(cycle_context.cycle, failure_reason)
+
+        # 安全停流后解除现场占用，重复失败由现有流程忽略。
+        if self.active_cycle_id is not None:
+            await self.end_onsite_phase(interrupted=True, failure_reason=failure_reason)
+
+        # 检查已经完成后台收尾的周期是否可以释放。
+        for cycle_context in contexts:
+            self.release_finished_cycle(cycle_context.cycle.cycle_id)
 
     async def wait_until_event_queue_drained(self) -> None:
         """等待本机事件队列中已提交的事件全部处理结束。
@@ -1591,6 +1650,11 @@ class MachineRuntime:
 
         # 当前周期已经不在运行时，不再继续保存结果。
         if cycle.state != CycleState.RUNNING:
+            return
+
+        # 队列故障期间恢复执行的当前事件不再生成正式结果。
+        if self.event_queue_failed:
+            await self.handle_cycle_failure(cycle, self.machine_failure_reason)
             return
 
         # OCR 已失败或超时时，按周期失败流程处理。

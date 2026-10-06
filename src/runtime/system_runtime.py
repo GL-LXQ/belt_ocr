@@ -630,7 +630,7 @@ class SystemRuntime:
                 event_type = EventType.MACHINE_CLOSED
             await self.enqueue_machine_signal(event_type, machine_id)
 
-        # 本批信号全部入队后登记对应通道的新状态。
+        # 本批信号已入队或已按单机故障隔离，登记观察到的新状态。
         for machine_id, channel, current_state in changed_signals:
             self.io_previous_states[channel] = current_state
 
@@ -647,7 +647,7 @@ class SystemRuntime:
 
         Returns:
             返回示例：
-                None  # 信号已入队，业务由本机 worker 按 FIFO 执行
+                None  # 信号已入队或已隔离，业务由本机 worker 按 FIFO 执行
         """
         # 信号入口关闭时拒绝新的现场信号。
         if not self.accepting_signals:
@@ -762,6 +762,13 @@ class SystemRuntime:
             logger.warning("隔离未知机器事件 machine_id=%s", event.machine_id)
             return
 
+        # 队列故障后的事件不再入队，释放载荷并取消处理回执。
+        if machine.event_queue_failed:
+            machine.discard_event_payload(event)
+            if event.acknowledgement is not None:
+                event.acknowledgement.cancel()
+            return
+
         # 更新本次路由接收时间。
         event = replace(
             event,
@@ -772,18 +779,19 @@ class SystemRuntime:
         # 立即追加到本机 FIFO 队列，不等待空位或业务执行。
         try:
             machine.queue.put_nowait(event)
-        except asyncio.QueueFull as error:
-            # 登记队列满故障并启动现有停止流程。
-            failure = RuntimeError(f"机器事件队列已满 machine_id={event.machine_id}")
-            self.handle_system_failure(failure)
-
+        except asyncio.QueueFull:
             # 取消未入队事件的处理回执。
             if event.acknowledgement is not None:
                 event.acknowledgement.cancel()
 
-            # 释放未入队事件的载荷并向投递方抛出故障。
+            # 释放未入队事件的载荷。
             machine.discard_event_payload(event)
-            raise failure from error
+
+            # 立即标记本机队列故障，周期和积压事件由原 worker 收尾。
+            machine.machine_failure_reason = f"机器事件队列已满 machine_id={event.machine_id}"
+            machine.notify_overall_status()
+            logger.error(machine.machine_failure_reason)
+            self.state_changed.set()
 
     def handle_system_failure(self, error: Exception) -> None:
         """保存故障、关闭信号入口并安排整个应用退出。
@@ -976,7 +984,15 @@ class SystemRuntime:
                 machine.machine_config.machine_id,
                 acknowledgement=acknowledgement,
             ))
-            await acknowledgement
+
+            # 队列故障取消本机回执时继续收尾，停止任务自身的取消仍向上传递。
+            try:
+                await acknowledgement
+            except asyncio.CancelledError:
+                if (
+                    asyncio.current_task().cancelling() or not machine.event_queue_failed
+                ):
+                    raise
 
         # 等待各机器完成剩余周期。
         await self.wait_until_idle(self.config.shutdown_timeout_ms / 1000)
