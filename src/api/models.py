@@ -5,6 +5,9 @@ from typing import Generic, Literal, TypeVar
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool
 
 
+from src.enums import AbnormalHandlingStatus
+
+
 ResponseData = TypeVar("ResponseData")
 
 
@@ -38,7 +41,7 @@ class AbnormalHandlingInput(BaseModel):
     """指定异常事件的人工处理目标状态。"""
 
     model_config = ConfigDict(extra="forbid")
-    handling_status: Literal["pending", "handled"]
+    handling_status: AbnormalHandlingStatus
 
 
 class ConfigurationInput(BaseModel):

@@ -56,7 +56,9 @@ class MigrationReadConnection(sqlite3.Connection):
 
 
 @pytest.mark.parametrize("database_kind", ["cycles", "events"])
-def test_migration_keeps_history_payload_memory_bounded(legacy_databases, database_kind):
+def test_migration_keeps_history_payload_memory_bounded(
+    legacy_databases, database_kind
+):
     """分批迁移历史 JSON，覆盖非正数编号与分页间隙并限制内存。
 
     Args:
@@ -92,8 +94,8 @@ def test_migration_keeps_history_payload_memory_bounded(legacy_databases, databa
             "VALUES (?, ?, 0, '1', 'memory', ?)"
         )
         migrate = AbnormalEventRepo.initialize_schema
-        query_sql = "SELECT payload_json FROM abnormal_events WHERE cycle_id LIKE 'memory-%'"
-        expected_payload = {"cycle_errors": [padding]}
+        query_sql = "SELECT detail FROM abnormal_events WHERE cycle_id LIKE 'memory-%'"
+        expected_payload = padding
 
     # 单独提交样例数据，只统计正式迁移阶段的 Python 内存。
     with closing(sqlite3.connect(database_path)) as connection, connection:
@@ -104,9 +106,12 @@ def test_migration_keeps_history_payload_memory_bounded(legacy_databases, databa
                 for record_number in range(row_count)
             ),
         )
-    with closing(
-        sqlite3.connect(database_path, factory=MigrationReadConnection)
-    ) as connection, connection:
+    with (
+        closing(
+            sqlite3.connect(database_path, factory=MigrationReadConnection)
+        ) as connection,
+        connection,
+    ):
         tracemalloc.start()
         try:
             migrate(connection)
@@ -117,7 +122,8 @@ def test_migration_keeps_history_payload_memory_bounded(legacy_databases, databa
         # 逐条核对迁移结果和原始附加字段，避免漏改后面的历史记录。
         migrated_count = 0
         for row in connection.execute(query_sql):
-            assert json.loads(row[0]) == expected_payload
+            saved_content = json.loads(row[0]) if database_kind == "cycles" else row[0]
+            assert saved_content == expected_payload
             migrated_count += 1
         assert migrated_count == row_count
         assert peak_memory < 2 * 1024 * 1024
@@ -275,10 +281,15 @@ def test_nonempty_dual_database_migration_and_restart(legacy_databases, entry):
     """
     configuration = legacy_databases
     with closing(sqlite3.connect(configuration.database_path)) as connection:
-        original = connection.execute("SELECT * FROM measurement_records ORDER BY session_id").fetchall()
+        original = connection.execute(
+            "SELECT * FROM measurement_records ORDER BY session_id"
+        ).fetchall()
     with closing(sqlite3.connect(configuration.recovery_path)) as connection:
         original_events = connection.execute("SELECT * FROM abnormal_events").fetchall()
-    evidence_bytes = {path: path.read_bytes() for path in configuration.evidence_directory.rglob("*.jpg")}
+    evidence_bytes = {
+        path: path.read_bytes()
+        for path in configuration.evidence_directory.rglob("*.jpg")
+    }
 
     # 两次启动都完成双库初始化，不启动监测。
     for attempt in range(2):
@@ -290,11 +301,15 @@ def test_nonempty_dual_database_migration_and_restart(legacy_databases, entry):
                 database.close()
         else:
             with TestClient(create_app(configuration.database_path.parent)) as client:
-                assert client.app.state.cycle_record_service.get_record("session-1")["record"]
+                assert client.app.state.cycle_record_service.get_record("session-1")[
+                    "record"
+                ]
 
     # 只允许频率对象的归属键发生变化。
     with closing(sqlite3.connect(configuration.database_path)) as connection:
-        records = connection.execute("SELECT * FROM cycle_records ORDER BY cycle_id").fetchall()
+        records = connection.execute(
+            "SELECT * FROM cycle_records ORDER BY cycle_id"
+        ).fetchall()
         assert len(records) == len(original) == 3
         for before, after in zip(original, records):
             assert before[:6] == after[:6]
@@ -302,29 +317,59 @@ def test_nonempty_dual_database_migration_and_restart(legacy_databases, entry):
             frequencies = json.loads(before[6])
             for measurement in frequencies:
                 measurement["cycle_id"] = measurement.pop("session_id")
-            assert after[6] == json.dumps(frequencies, ensure_ascii=False, sort_keys=True)
-        indexes = {row[1] for row in connection.execute("PRAGMA index_list(cycle_records)")}
+            assert after[6] == json.dumps(
+                frequencies, ensure_ascii=False, sort_keys=True
+            )
+        indexes = {
+            row[1] for row in connection.execute("PRAGMA index_list(cycle_records)")
+        }
         assert "idx_cycle_records_finish_cycle" in indexes
         assert "idx_cycle_records_machine_finish_cycle" in indexes
         assert not any("measurement" in name for name in indexes)
-        assert not connection.execute("SELECT name FROM sqlite_master WHERE name='measurement_records'").fetchall()
+        assert not connection.execute(
+            "SELECT name FROM sqlite_master WHERE name='measurement_records'"
+        ).fetchall()
         for index_name, expected_columns in {
             "idx_cycle_records_finish_cycle": [("finish_time", 1), ("cycle_id", 1)],
-            "idx_cycle_records_machine_finish_cycle": [("machine_id", 0), ("finish_time", 1), ("cycle_id", 1)],
+            "idx_cycle_records_machine_finish_cycle": [
+                ("machine_id", 0),
+                ("finish_time", 1),
+                ("cycle_id", 1),
+            ],
         }.items():
             columns = connection.execute(f"PRAGMA index_xinfo({index_name})")
             assert [(row[2], row[3]) for row in columns if row[5]] == expected_columns
 
-    # 异常身份、处理信息和原始文本保持不变。
+    # 异常的原始身份、时间、处理状态、原因和技术堆栈保持不变。
     with closing(sqlite3.connect(configuration.recovery_path)) as connection:
-        events = connection.execute("SELECT * FROM abnormal_events").fetchall()
+        connection.row_factory = sqlite3.Row
+        events = [
+            dict(row) for row in connection.execute("SELECT * FROM abnormal_events")
+        ]
+        columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(abnormal_events)")
+        }
+        assert not {"created_at", "handled_at", "payload_json"} & columns
+    assert len(events) == len(original_events)
     for before, after in zip(original_events, events):
-        assert before[:5] == after[:5]
-        assert before[6:] == after[6:]
-    assert json.loads(events[0][5]) == {"cycle_errors": ["session_id 原始错误"]}
-    event = json.loads(events[1][5])
-    assert event["cycle_id"] == event["payload"]["cycle_id"] == "session-1"
-    assert [row[5] for row in events[2:]] == [row[5] for row in original_events[2:]]
+        assert before[0] == after["abnormal_event_id"]
+        assert before[1] == after["create_time"]
+        assert before[2] == after["machine_id"]
+        assert before[3] == after["cycle_id"]
+        assert before[4] == after["reason"]
+        assert before[6] == after["update_time"]
+        assert before[7] == after["traceback_text"]
+        assert after["handling_status"] == "handled"
+
+    # 已知载荷转换为明确字段，未知结构不保留 JSON。
+    assert events[0]["detail"] == "session_id 原始错误"
+    assert events[1]["event_type"] == "FrequencyMeasured"
+    assert events[1]["event_id"] == "event-1"
+    assert events[1]["frequency_meter_serial"] == "F"
+    assert events[1]["frequency_value_hz"] == 50.0
+    assert events[2]["detail"] is None
+    assert events[3]["detail"] == "session_id 原始字符串"
+    assert events[4]["detail"] is None
     assert {path: path.read_bytes() for path in evidence_bytes} == evidence_bytes
 
 

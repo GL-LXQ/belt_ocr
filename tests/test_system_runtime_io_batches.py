@@ -156,6 +156,116 @@ async def test_slow_first_capture_stop_does_not_delay_other_machine(batch_runtim
 
 
 @pytest.mark.asyncio
+async def test_io_recovery_baseline_follows_interruption_without_waiting_for_stop(
+    batch_runtime,
+):
+    """验证慢停流期间继续读取 DI，恢复基线按 FIFO 排在中断之后。
+
+    Args:
+        batch_runtime: 带两台活动机器和真实 FIFO 的运行时。
+
+    Returns:
+        返回示例：
+            None  # 恢复后的 CLOSED 最终解除等待复位，未触发系统故障
+    """
+    # 暂停第一台机器的中断停流，保留真实事件处理流程。
+    runtime = batch_runtime
+    first_machine = runtime.machines["1"]
+    second_machine = runtime.machines["2"]
+    stop_entered = asyncio.Event()
+    stop_release = asyncio.Event()
+    recovery_dispatched = asyncio.Event()
+    polling_release = asyncio.Event()
+    first_machine.handle_event = AsyncMock(wraps=first_machine.handle_event)
+
+    async def stop_after_release(capture_task):
+        """等待测试放行第一台机器停流。
+
+        Args:
+            capture_task: 本轮相机采集任务。
+
+        Returns:
+            返回示例：
+                None  # 本轮停流结束
+        """
+        stop_entered.set()
+        await stop_release.wait()
+
+    first_machine.camera.inform_capture_workflow_stop.side_effect = stop_after_release
+    read_count = 0
+
+    async def read_states(**arguments):
+        """首次报告中断，第二次在停流期间返回 CLOSED。
+
+        Args:
+            arguments: DI 读取地址与数量。
+
+        Returns:
+            返回示例：
+                None  # 首次通信中断
+                [False, False]  # 两台机器恢复后的 CLOSED 基线
+        """
+        nonlocal read_count
+        read_count += 1
+        if read_count == 1:
+            return None
+        if read_count == 2:
+            await stop_entered.wait()
+            return [False, False]
+        recovery_dispatched.set()
+        await polling_release.wait()
+        return [False, False]
+
+    # 启动现有机器 worker 和真实 DI 监听。
+    runtime.modbus_client = Mock(
+        read_discrete_inputs=AsyncMock(side_effect=read_states),
+        disconnect=AsyncMock(),
+    )
+    runtime.worker_tasks = [
+        asyncio.create_task(runtime.run_worker(machine_id, machine.listen_events))
+        for machine_id, machine in runtime.machines.items()
+    ]
+    runtime.worker_tasks.append(
+        asyncio.create_task(runtime.run_worker("DI", runtime.listen_io))
+    )
+    try:
+        # 第一台仍在停流时，第二次读取和恢复基线投递已经完成。
+        await asyncio.wait_for(recovery_dispatched.wait(), 1)
+        assert read_count >= 2
+        assert not stop_release.is_set()
+        assert first_machine.queue.qsize() == 1
+        assert first_machine.waiting_cycle_reset
+        assert runtime.io_previous_states == {0: False, 1: False}
+
+        # 第二台先完成中断和恢复，不等待第一台停流。
+        await asyncio.wait_for(second_machine.queue.join(), 1)
+        assert second_machine.active_cycle_id is None
+        assert not second_machine.waiting_cycle_reset
+        assert runtime.failure is None
+        assert runtime.accepting_signals
+        assert runtime.shutdown_task is None
+
+        # 放行停流后，第一台按观察顺序应用中断与恢复基线。
+        stop_release.set()
+        await asyncio.wait_for(first_machine.queue.join(), 1)
+        await runtime.wait_until_idle(1)
+        assert [
+            call.args[0].event_type
+            for call in first_machine.handle_event.await_args_list
+        ] == [EventType.IO_INTERRUPTED, EventType.IO_BASELINE_RECEIVED]
+        assert first_machine.active_cycle_id is None
+        assert not first_machine.waiting_cycle_reset
+        assert first_machine.pending_reset_cycle_id is None
+        assert runtime.failure is None
+    finally:
+        # 放行测试等待并沿原停止流程回收全部资源。
+        runtime.stopping = True
+        stop_release.set()
+        polling_release.set()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_di_queue_overflow_isolates_without_waiting_for_slow_machine(
     batch_runtime,
 ):
@@ -186,7 +296,9 @@ async def test_di_queue_overflow_isolates_without_waiting_for_slow_machine(
     close_entered = asyncio.Event()
     close_release = asyncio.Event()
     second_started = asyncio.Event()
-    second_machine.handle_machine_start = AsyncMock(side_effect=second_started.set)
+    second_machine.handle_machine_start = AsyncMock(
+        side_effect=lambda event: second_started.set()
+    )
 
     async def stop_after_release(capture_task):
         """暂停首机的实际停流等待。
@@ -463,7 +575,9 @@ async def test_next_di_read_continues_during_machine_signal(batch_runtime, slow_
         first_machine.handle_machine_start = AsyncMock(side_effect=wait_for_release)
     else:
         first_machine.camera.inform_capture_workflow_stop.side_effect = wait_for_release
-    second_machine.handle_machine_start = AsyncMock(side_effect=second_started.set)
+    second_machine.handle_machine_start = AsyncMock(
+        side_effect=lambda event: second_started.set()
+    )
     read_count = 0
 
     async def read_states(**arguments):

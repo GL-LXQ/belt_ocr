@@ -1,3 +1,4 @@
+import { AbnormalHandlingStatus } from '../lib/types'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
@@ -101,11 +102,17 @@ beforeEach(() => {
               abnormal_event_id: 31,
               machine_id: '1',
               cycle_id: null,
-              created_at: 1791021600,
-              handled_at: null,
+              create_time: 1791021600,
+              update_time: 1791021600,
+              handling_status: AbnormalHandlingStatus.PENDING,
               reason: '请检查',
-              payload_json: '{}',
-              payload_summary: '',
+              event_type: null,
+              event_id: null,
+              detail: '串口超时',
+              frequency_meter_serial: null,
+              frequency_value_hz: null,
+              capacity: null,
+              occupied: null,
             },
           ],
           page: 1,

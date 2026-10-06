@@ -21,6 +21,7 @@ from src.camera.hikrobot_sdk import MvsError
 from src.database import Database
 from src.repo.cycle_record_repo import CommitIntegrityConflictError, CycleRecord
 from src.enums import (
+    AbnormalHandlingStatus,
     EventType,
     FrequencyState,
     MachineOverallStatus,
@@ -287,14 +288,14 @@ def read_abnormal_events(database: Database) -> list[tuple]:
                     "1",  # 机器编号
                     "session-1",  # 周期编号
                     "此次相机没有采集到任何帧",  # 异常原因
-                    '{"cycle_errors": ["此次相机没有采集到任何帧"]}',  # 事件内容
+                    None,  # 没有与主要原因不同的补充信息
                 ),
             ]
     """
     # 按写入顺序读取异常事件身份、原因和内容。
     with sqlite3.connect(database.config.recovery_path) as connection:
         return connection.execute(
-            "SELECT machine_id, cycle_id, reason, payload_json "
+            "SELECT machine_id, cycle_id, reason, detail "
             "FROM abnormal_events ORDER BY abnormal_event_id"
         ).fetchall()
 
@@ -792,7 +793,9 @@ async def test_mvs_encoding_failure_only_fails_current_cycle(tmp_path: Path) -> 
     """
     first_frame = create_frame("session-1", "frame-1", b"image-one")
     second_frame = create_frame("session-1", "frame-2", b"image-two")
-    machine, database, cycle, progress_updates, _ = create_machine(tmp_path, (first_frame, second_frame))
+    machine, database, cycle, progress_updates, _ = create_machine(
+        tmp_path, (first_frame, second_frame)
+    )
     cycle_context = machine.cycle_contexts[cycle.cycle_id]
 
     def encode_image(camera_frame: object) -> bytes:
@@ -838,11 +841,13 @@ async def test_mvs_encoding_failure_only_fails_current_cycle(tmp_path: Path) -> 
     abnormal_events = read_abnormal_events(database)
     assert len(abnormal_events) == 1
     assert abnormal_events[0][2] == "证据图片编码失败"
-    assert json.loads(abnormal_events[0][3])["cycle_errors"] == cycle.errors
+    assert abnormal_events[0][3] == "SaveImageEx3 编码失败"
     expected_directory = tmp_path / f"evidence/{TEST_LOCAL_START_DATE}/1/session-1"
     assert not (expected_directory / "frame-1.jpg").exists()
     with sqlite3.connect(database.config.database_path) as connection:
-        record_count = connection.execute("SELECT COUNT(*) FROM cycle_records").fetchone()[0]
+        record_count = connection.execute(
+            "SELECT COUNT(*) FROM cycle_records"
+        ).fetchone()[0]
     assert record_count == 0
 
     # 核对相机和机器仍可接收下一轮。
@@ -852,7 +857,10 @@ async def test_mvs_encoding_failure_only_fails_current_cycle(tmp_path: Path) -> 
     assert not machine.waiting_cycle_reset
     assert machine.active_cycle is None
     machine.on_system_failure.assert_not_called()
-    assert progress_updates[-1][2:] == (ProgressStage.EVIDENCE_STORAGE, ProgressStatus.FAILED)
+    assert progress_updates[-1][2:] == (
+        ProgressStage.EVIDENCE_STORAGE,
+        ProgressStatus.FAILED,
+    )
 
 
 @pytest.mark.asyncio
@@ -1199,12 +1207,18 @@ def test_abnormal_event_accepts_event_and_cycle_fields(tmp_path: Path) -> None:
     event = RuntimeEvent(EventType.OCR_FAILED, "1", "session-1", "模型失败")
 
     # 保存原有事件格式和 周期失败格式。
-    database.save_abnormal_event("EVENT_ERROR", event)
+    database.save_abnormal_event(
+        "EVENT_ERROR",
+        machine_id=event.machine_id,
+        cycle_id=event.cycle_id,
+        event_type=event.event_type,
+        event_id=event.event_id,
+        detail="模型失败",
+    )
     database.save_abnormal_event(
         "此次相机没有采集到任何帧",
         machine_id="1",
         cycle_id="session-1",
-        payload={"cycle_errors": ["此次相机没有采集到任何帧"]},
     )
 
     # 核对事件身份、原因和失败明细。
@@ -1213,7 +1227,7 @@ def test_abnormal_event_accepts_event_and_cycle_fields(tmp_path: Path) -> None:
         ("1", "session-1", "EVENT_ERROR"),
         ("1", "session-1", "此次相机没有采集到任何帧"),
     ]
-    assert json.loads(events[1][3])["cycle_errors"] == ["此次相机没有采集到任何帧"]
+    assert events[1][3] is None
 
 
 @pytest.mark.asyncio
@@ -1222,6 +1236,7 @@ def test_abnormal_event_accepts_event_and_cycle_fields(tmp_path: Path) -> None:
     ("event_type", "machine_id", "event_cycle_id", "expected_reason"),
     [
         (EventType.CAPTURE_FAILED, "unknown-machine", "session-1", "未知机器"),
+        ("FutureEvent", "unknown-machine", "session-1", "未知机器"),
         (EventType.FREQUENCY_MEASURED, "1", None, "频率读数缺少周期编号"),
         ("FutureEvent", "1", "session-1", "未知事件类型"),
         (EventType.FREQUENCY_MEASURED, "1", "session-1", "迟到的频率读数"),
@@ -1264,7 +1279,9 @@ async def test_direct_event_audit_separates_traceback(
     machine, database, cycle, _, _ = create_machine(tmp_path, (evidence_frame,))
     cycle.frequency_state = FrequencyState.SUCCESS
     payload = FrequencyMeasurement("session-1", "meter-1", 60.0)
-    event = RuntimeEvent(event_type, machine_id, event_cycle_id, payload, traceback_text=traceback_text)
+    event = RuntimeEvent(
+        event_type, machine_id, event_cycle_id, payload, traceback_text=traceback_text
+    )
     service = AbnormalEventService(database.abnormal_event_repo)
     try:
         # 从系统或机器的真实事件入口触发对应审计路径。
@@ -1282,20 +1299,24 @@ async def test_direct_event_audit_separates_traceback(
         detail = service.get_event(1)["event"]
         assert detail["reason"] == expected_reason
         assert detail["traceback_text"] == traceback_text
-        handled_event = service.set_handling_status(1, "handled")["event"]
+        handled_event = service.set_handling_status(1, AbnormalHandlingStatus.HANDLED)[
+            "event"
+        ]
         assert handled_event["traceback_text"] == traceback_text
 
         # 分页列表仅返回原有业务上下文，保留事件身份及频率字段。
         listed_event = service.list_events(page=1)["events"][0]
         assert "traceback_text" not in listed_event
-        assert listed_event["payload_json"] == detail["payload_json"]
-        event_payload = json.loads(listed_event["payload_json"])
-        assert "traceback_text" not in event_payload
-        assert "acknowledgement" not in event_payload
-        assert event_payload["event_id"] == event.event_id
-        assert event_payload["machine_id"] == machine_id
-        assert event_payload["cycle_id"] == event_cycle_id
-        assert event_payload["payload"]["value_hz"] == 60.0
+        assert listed_event["event_id"] == event.event_id
+        assert listed_event["machine_id"] == machine_id
+        assert listed_event["cycle_id"] == event_cycle_id
+        assert listed_event["event_type"] == (
+            event_type.value if isinstance(event_type, EventType) else None
+        )
+        if event_type == EventType.FREQUENCY_MEASURED:
+            assert listed_event["frequency_meter_serial"] == "meter-1"
+            assert listed_event["frequency_value_hz"] == 60.0
+        assert "payload_json" not in listed_event
     finally:
         database.close()
 
@@ -1324,9 +1345,9 @@ async def test_empty_capture_fails_and_waits_for_close(tmp_path: Path) -> None:
 
     # 交付空采集结果并尝试启动下一轮。
     capture_result = CaptureResult(frames=(), statistics={"received_frame_count": 0})
-    await machine.handle_event(RuntimeEvent(
-        EventType.CAPTURE_COMPLETED, "1", cycle.cycle_id, capture_result
-    ))
+    await machine.handle_event(
+        RuntimeEvent(EventType.CAPTURE_COMPLETED, "1", cycle.cycle_id, capture_result)
+    )
     await wait_for_failure_audit(machine)
 
     # 核对异常详情保存的现场堆栈。
@@ -1343,7 +1364,7 @@ async def test_empty_capture_fails_and_waits_for_close(tmp_path: Path) -> None:
     events = read_abnormal_events(database)
     assert len(events) == 1
     assert events[0][2] == "本轮未采集到图像"
-    assert json.loads(events[0][3])["cycle_errors"] == cycle.errors
+    assert events[0][3] is None
     camera_state_notification.assert_not_called()
 
     # 收到真实关闭后释放失败周期。
@@ -1455,7 +1476,9 @@ async def test_capture_failure_is_audited_and_blocks_new_cycle(tmp_path: Path) -
             None  # 故障周期已审计，本机没有建立新周期
     """
     evidence_frame = create_frame("session-1", "frame-1", b"image-one")
-    machine, database, _, progress_updates, _ = create_machine(tmp_path, (evidence_frame,))
+    machine, database, _, progress_updates, _ = create_machine(
+        tmp_path, (evidence_frame,)
+    )
     camera_state_notification = Mock()
     machine.notify_camera_state = camera_state_notification
     machine.cycle_contexts.clear()
@@ -1487,7 +1510,11 @@ async def test_capture_failure_is_audited_and_blocks_new_cycle(tmp_path: Path) -
 
     # 将真实相机适配器和测试设备接入机器。
     camera = Camera(
-        "1", "1号皮带机", 1000, 50, deliver_capture_event,
+        "1",
+        "1号皮带机",
+        1000,
+        50,
+        deliver_capture_event,
         machine.on_system_failure,
     )
     camera.sdk_camera = sdk_camera
@@ -1520,14 +1547,16 @@ async def test_capture_failure_is_audited_and_blocks_new_cycle(tmp_path: Path) -
     assert machine.machine_failure_reason == "相机采集失败"
     machine.on_system_failure.assert_not_called()
     machine_status_notification.assert_called_once_with("1", "fault")
-    camera_state_notification.assert_called_once_with("1", "相机故障", "GetImageBuffer 失败")
+    camera_state_notification.assert_called_once_with(
+        "1", "相机故障", "GetImageBuffer 失败"
+    )
     assert progress_updates[-1][2:] == (
         ProgressStage.IMAGE_CAPTURE,
         ProgressStatus.FAILED,
     )
     events = read_abnormal_events(database)
     assert events[0][2] == "相机采集失败"
-    assert json.loads(events[0][3])["cycle_errors"] == cycle.errors
+    assert events[0][3] == "GetImageBuffer 失败"
 
     # 现场关闭后即使相机恢复可用，本机仍不再受理 START。
     await machine.end_onsite_phase()
@@ -1703,7 +1732,9 @@ async def test_capture_failure_after_close_releases_cycle(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_ocr_execution_error_fails_and_is_audited(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+async def test_ocr_execution_error_fails_and_is_audited(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """确认 OCR 执行异常进入失败收尾并写入异常事件。
 
     Args:
@@ -1747,14 +1778,20 @@ async def test_ocr_execution_error_fails_and_is_audited(tmp_path: Path, caplog: 
     events = read_abnormal_events(database)
     assert len(events) == 1
     assert events[0][2] == "OCR 识别执行失败"
-    assert json.loads(events[0][3])["cycle_errors"] == cycle.errors
-
+    assert events[0][3] == "模型执行失败"
 
     # OCR 失败只在识别边界记录一次堆栈，并保留可检索身份。
-    failure_logs = [record for record in caplog.records if record.getMessage().startswith("OCR识别失败")]
+    failure_logs = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("OCR识别失败")
+    ]
     assert len(failure_logs) == 1
     assert failure_logs[0].levelname == "ERROR"
-    assert "machine_id=1 cycle_id=session-1，原因：模型执行失败" in failure_logs[0].getMessage()
+    assert (
+        "machine_id=1 cycle_id=session-1，原因：模型执行失败"
+        in failure_logs[0].getMessage()
+    )
     assert sum(record.exc_info is not None for record in caplog.records) == 1
 
 
@@ -2670,9 +2707,9 @@ async def test_cycle_timeout_fails_and_is_audited(tmp_path: Path) -> None:
     cycle.ocr_result = None
 
     # 交付周期超时事件。
-    await machine.handle_event(RuntimeEvent(
-        EventType.CYCLE_TIMEOUT, "1", cycle.cycle_id
-    ))
+    await machine.handle_event(
+        RuntimeEvent(EventType.CYCLE_TIMEOUT, "1", cycle.cycle_id)
+    )
     await wait_for_failure_audit(machine)
 
     # 核对异常详情保存的现场堆栈。
@@ -2685,7 +2722,7 @@ async def test_cycle_timeout_fails_and_is_audited(tmp_path: Path) -> None:
     events = read_abnormal_events(database)
     assert len(events) == 1
     assert events[0][2] == "周期超时"
-    assert json.loads(events[0][3])["cycle_errors"] == cycle.errors
+    assert events[0][3] is None
 
     # 核对审计写入成功时不会升级为系统故障。
     machine.on_system_failure.assert_not_called()
@@ -3079,7 +3116,9 @@ def create_storage_runtime(temporary_directory: Path, shutdown_timeout_ms: int =
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pending_work", ["running_cycle", "failed_cycle", "committed_cycle", "audit", "delivery"])
-async def test_idle_wait_retains_background_work_until_reclaimed(tmp_path: Path, pending_work: str) -> None:
+async def test_idle_wait_retains_background_work_until_reclaimed(
+    tmp_path: Path, pending_work: str
+) -> None:
     """验证后台周期及已完成但未清空的任务引用仍阻止空闲等待结束。
 
     Args:
@@ -3106,7 +3145,7 @@ async def test_idle_wait_retains_background_work_until_reclaimed(tmp_path: Path,
     elif pending_work in {"audit", "delivery"}:
         machine.cycle_contexts.clear()
         if pending_work == "audit":
-            machine.rejected_start_audit_task = completed_task
+            machine.rejected_start_audit_tasks.add(completed_task)
         else:
             machine.camera.unfinished_delivery_tasks.add(completed_task)
 
@@ -3138,13 +3177,13 @@ async def test_idle_wait_retains_background_work_until_reclaimed(tmp_path: Path,
         assert not waiting_task.done()
         assert machine.cycle_contexts == original_cycles
         if pending_work == "audit":
-            assert machine.rejected_start_audit_task is completed_task
+            assert machine.rejected_start_audit_tasks == {completed_task}
         elif pending_work == "delivery":
             assert machine.camera.unfinished_delivery_tasks == {completed_task}
 
         # 清空所有工作引用并通知系统重新判断空闲。
         machine.cycle_contexts.clear()
-        machine.rejected_start_audit_task = None
+        machine.rejected_start_audit_tasks.clear()
         machine.camera.unfinished_delivery_tasks.clear()
         runtime.state_changed.set()
         await asyncio.wait_for(waiting_task, 1)
@@ -3154,7 +3193,7 @@ async def test_idle_wait_retains_background_work_until_reclaimed(tmp_path: Path,
         waiting_task.cancel()
         await asyncio.gather(waiting_task, return_exceptions=True)
         machine.cycle_contexts.clear()
-        machine.rejected_start_audit_task = None
+        machine.rejected_start_audit_tasks.clear()
         machine.camera.unfinished_delivery_tasks.clear()
         await runtime.stop()
 
@@ -4042,14 +4081,212 @@ async def test_interleaved_cycles_save_distinct_results_once(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+async def test_accepted_start_creates_cycle_without_missed_capture_audit(
+    tmp_path: Path,
+) -> None:
+    """验证正常 START 创建新周期且不生成漏采审计。
+
+    Args:
+        tmp_path: 临时数据库和证据目录。
+
+    Returns:
+        返回示例：
+            None  # 新周期已经启动，异常表和拒收任务集合均为空
+    """
+    # 准备相机可用且没有旧周期占用容量的机器。
+    frame = create_frame("session-1", "frame-1", b"old-frame")
+    machine, database, _, _, _ = create_machine(tmp_path, (frame,))
+    machine.cycle_contexts.clear()
+    start_event = RuntimeEvent(
+        EventType.MACHINE_STARTED, "1", event_id="accepted-start"
+    )
+    try:
+        # 正常 START 经真实机器事件入口创建周期并启动采集。
+        await machine.handle_event(start_event)
+        assert machine.active_cycle is not None
+        machine.camera.start_capture.assert_called_once()
+
+        # 已接收的启动不登记漏采审计，也不写入异常表。
+        assert not machine.rejected_start_audit_tasks
+        assert database.abnormal_event_repo.list_events() == []
+    finally:
+        await machine.release_resources("测试结束")
+        database.close()
+
+
+@pytest.mark.asyncio
+async def test_rejected_start_audit_failure_reports_system_error(
+    tmp_path: Path,
+) -> None:
+    """验证漏采异常写入失败被观察并继续上报系统故障。
+
+    Args:
+        tmp_path: 临时数据库和证据目录。
+
+    Returns:
+        返回示例：
+            None  # 原始保存异常已上报，失败任务已移除
+    """
+    # 准备相机不可用的机器和异常写入故障。
+    frame = create_frame("session-1", "frame-1", b"old-frame")
+    machine, database, _, _, _ = create_machine(tmp_path, (frame,))
+    machine.cycle_contexts.clear()
+    machine.camera.available = False
+    write_error = sqlite3.OperationalError("异常数据库写入失败")
+    database.abnormal_event_repo.insert = Mock(side_effect=write_error)
+    try:
+        # 创建独立拒收任务，并等待任务将保存故障交给完成回调。
+        await machine.handle_event(RuntimeEvent(EventType.MACHINE_STARTED, "1"))
+        results = await asyncio.gather(
+            *tuple(machine.rejected_start_audit_tasks),
+            return_exceptions=True,
+        )
+        assert results == [write_error]
+
+        # 保存故障沿用系统故障上报，后台任务引用已回收。
+        machine.on_system_failure.assert_called_once_with(write_error)
+        assert not machine.rejected_start_audit_tasks
+        assert not machine.has_pending_work()
+    finally:
+        await machine.release_resources("测试结束")
+        database.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rejection", "expected_reason"),
+    [
+        ("unavailable", "相机不可用，本次启动未采集"),
+        ("capturing", "相机仍在采集，本次启动未采集"),
+        ("capacity", "后台处理积压，本次启动未采集，请暂停换带"),
+    ],
+)
+async def test_each_rejected_start_is_saved_without_blocking_and_drained_on_stop(
+    tmp_path: Path,
+    rejection: str,
+    expected_reason: str,
+) -> None:
+    """验证每次真实拒收独立记录，慢写入不阻塞 START，停止等待全部审计。
+
+    Args:
+        tmp_path: 临时数据库和证据目录。
+        rejection: 相机不可用、仍在采集或后台容量已满。
+        expected_reason: 本场景应保存的明确漏采原因。
+
+    Returns:
+        返回示例：
+            None  # 三次 START 均独立入库，后台任务在资源释放前完成
+    """
+    # 准备没有现场周期的机器，并设置本次拒收条件。
+    frame = create_frame("session-1", "frame-1", b"old-frame")
+    machine, database, cycle, _, _ = create_machine(tmp_path, (frame,))
+    if rejection == "capacity":
+        cycle.state = CycleState.COMMITTED
+        second_cycle = replace(cycle, cycle_id="session-2")
+        machine.cycle_contexts[second_cycle.cycle_id] = CycleContext(second_cycle)
+    else:
+        machine.cycle_contexts.clear()
+        machine.camera.available = rejection != "unavailable"
+        machine.camera.is_capturing = rejection == "capturing"
+
+    # 在真实异常写锁内阻塞第一条 INSERT。
+    insert_started = asyncio.Event()
+    insert_release = threading.Event()
+    original_insert = database.abnormal_event_repo.insert
+    event_loop = asyncio.get_running_loop()
+    insert_count = 0
+
+    def insert_after_release(*arguments, **keyword_arguments) -> int:
+        """阻塞首次异常写入，并在写锁内执行真实 SQLite 插入。
+
+        Args:
+            arguments: 创建时间、机器、周期和原因。
+            keyword_arguments: 本次异常的明确数据字段。
+
+        Returns:
+            返回示例：
+                1  # 真实异常表返回的新增编号
+        """
+        nonlocal insert_count
+        assert database._abnormal_event_write_lock.locked()
+        insert_count += 1
+        if insert_count == 1:
+            event_loop.call_soon_threadsafe(insert_started.set)
+            assert insert_release.wait(5)
+        return original_insert(*arguments, **keyword_arguments)
+
+    database.abnormal_event_repo.insert = Mock(side_effect=insert_after_release)
+    shutdown_task = None
+    start_events = [
+        RuntimeEvent(EventType.MACHINE_STARTED, "1", event_id=f"start-{number}")
+        for number in range(3)
+    ]
+    try:
+        # 首次拒收返回后，确认第一条异常写入仍被阻塞。
+        await asyncio.wait_for(machine.handle_event(start_events[0]), 1)
+        await asyncio.wait_for(insert_started.wait(), 1)
+        assert len(machine.rejected_start_audit_tasks) == 1
+
+        # 用真实 CLOSE 复位后再次启动，每次拒收立即登记新任务。
+        for start_event in start_events[1:]:
+            await machine.handle_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
+            await asyncio.wait_for(machine.handle_event(start_event), 1)
+        assert len(machine.rejected_start_audit_tasks) == 3
+        assert machine.has_pending_work()
+        machine.camera.start_capture.assert_not_called()
+
+        # 停止资源释放流程等待全部审计，第一条写入尚未完成。
+        camera_stopped = asyncio.Event()
+        machine.camera.stop = AsyncMock(side_effect=camera_stopped.set)
+        shutdown_task = asyncio.create_task(machine.release_resources("测试停止"))
+        await asyncio.wait_for(camera_stopped.wait(), 1)
+        assert not shutdown_task.done()
+        assert len(machine.rejected_start_audit_tasks) == 3
+
+        # 放行首条写入，等待所有独立记录提交并清除任务引用。
+        insert_release.set()
+        await asyncio.wait_for(shutdown_task, 3)
+        records = database.abnormal_event_repo.list_events()
+        assert len(records) == 3
+        assert {record["event_id"] for record in records} == {
+            event.event_id for event in start_events
+        }
+        assert len({record["abnormal_event_id"] for record in records}) == 3
+
+        # 逐条核对漏采归属、明确原因和容量字段。
+        for record in records:
+            assert record["machine_id"] == "1"
+            assert record["cycle_id"] is None
+            assert record["event_type"] == EventType.MACHINE_STARTED.value
+            assert record["reason"] == expected_reason
+            assert record["detail"] is None
+            assert record["handling_status"] == AbnormalHandlingStatus.PENDING
+            assert record["create_time"] == record["update_time"]
+            assert record["capacity"] == (2 if rejection == "capacity" else None)
+            assert record["occupied"] == (2 if rejection == "capacity" else None)
+
+        # 所有后台审计完成后，机器才报告没有待处理工作。
+        assert not machine.rejected_start_audit_tasks
+        assert not machine.has_pending_work()
+        machine.on_system_failure.assert_not_called()
+    finally:
+        insert_release.set()
+        if shutdown_task is not None:
+            await asyncio.gather(shutdown_task, return_exceptions=True)
+        await machine.release_resources("测试结束")
+        database.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "frame_event_type",
     [EventType.CAPTURE_COMPLETED, EventType.OCR_COMPLETED],
 )
-async def test_capacity_waits_for_queued_frames_and_bounds_refusal_audit(
-    tmp_path: Path, frame_event_type: EventType,
+async def test_capacity_waits_for_queued_frames_and_records_each_refusal(
+    tmp_path: Path,
+    frame_event_type: EventType,
 ) -> None:
-    """确认失败轮的排队帧占用容量，拒收不补拍且审计任务有界。
+    """确认失败轮的排队帧占用容量，拒收不补拍且逐次留下审计。
 
     Args:
         tmp_path: 临时数据库和证据目录。
@@ -4064,7 +4301,9 @@ async def test_capacity_waits_for_queued_frames_and_bounds_refusal_audit(
     machine, database, first, _, _ = create_machine(tmp_path, (frame,))
     first.state = CycleState.FAILED
     first_cycle_context = machine.cycle_contexts[first.cycle_id]
-    first_cycle_context.capture_result_pending = frame_event_type == EventType.CAPTURE_COMPLETED
+    first_cycle_context.capture_result_pending = (
+        frame_event_type == EventType.CAPTURE_COMPLETED
+    )
     first_cycle_context.ocr_result_pending = frame_event_type == EventType.OCR_COMPLETED
     delivery_task = asyncio.get_running_loop().create_future()
     delivery_task.set_result(None)
@@ -4073,11 +4312,17 @@ async def test_capacity_waits_for_queued_frames_and_bounds_refusal_audit(
     machine.cycle_contexts[second.cycle_id] = CycleContext(second)
     payload = (
         CaptureResult((frame,), {})
-        if frame_event_type == EventType.CAPTURE_COMPLETED else first.ocr_result
+        if frame_event_type == EventType.CAPTURE_COMPLETED
+        else first.ocr_result
     )
-    machine.queue.put_nowait(RuntimeEvent(
-        frame_event_type, "1", first.cycle_id, payload,
-    ))
+    machine.queue.put_nowait(
+        RuntimeEvent(
+            frame_event_type,
+            "1",
+            first.cycle_id,
+            payload,
+        )
+    )
     machine.notify_machine_warning = Mock()
     audit_started = asyncio.Event()
     audit_release = threading.Event()
@@ -4103,19 +4348,20 @@ async def test_capacity_waits_for_queued_frames_and_bounds_refusal_audit(
 
     database.save_abnormal_event = Mock(side_effect=save_refusal_after_release)
     try:
-        # 两次物理启动都拒收，慢审计期间只有一个拒收任务。
+        # 两次物理启动都拒收，慢审计期间分别登记独立任务。
         await machine.handle_machine_start()
         await asyncio.wait_for(audit_started.wait(), 1)
-        refusal_task = machine.rejected_start_audit_task
+        first_refusal_tasks = set(machine.rejected_start_audit_tasks)
         await machine.end_onsite_phase()
         await machine.handle_machine_start()
-        assert machine.rejected_start_audit_task is refusal_task
-        database.save_abnormal_event.assert_called_once()
+        assert len(machine.rejected_start_audit_tasks) == 2
+        assert first_refusal_tasks < machine.rejected_start_audit_tasks
         machine.camera.start_capture.assert_not_called()
         assert len(machine.cycle_contexts) == 2
         assert machine.machine_failure_reason is None
         assert machine.notify_machine_warning.call_args.args == (
-            "1", "后台处理积压，本次启动未采集，请暂停换带",
+            "1",
+            "后台处理积压，本次启动未采集，请暂停换带",
         )
 
         # 交付任务即使已结束，尚未消费的帧仍阻止容量回收。
@@ -4134,14 +4380,17 @@ async def test_capacity_waits_for_queued_frames_and_bounds_refusal_audit(
         await machine.handle_machine_start()
         assert machine.active_cycle is not None
         assert machine.active_cycle.cycle_id not in {
-            first.cycle_id, second.cycle_id,
+            first.cycle_id,
+            second.cycle_id,
         }
         machine.camera.start_capture.assert_called_once()
         audit_release.set()
-        await refusal_task
+        await asyncio.gather(*tuple(machine.rejected_start_audit_tasks))
         rows = read_abnormal_events(database)
         assert rows[0][0] == "1"
-        assert json.loads(rows[0][3]) == {"capacity": 2, "occupied": 2}
+        refusals = database.abnormal_event_repo.list_events()
+        assert len(refusals) == 2
+        assert all(record["capacity"] == record["occupied"] == 2 for record in refusals)
         machine.on_system_failure.assert_not_called()
     finally:
         audit_release.set()

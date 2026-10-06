@@ -13,14 +13,19 @@ import {
 import { api, query, errorText } from '../lib/api'
 import { formatDate } from '../lib/format'
 import { syncDropdownMotionFocus, finishDropdownMotionFocus } from '../lib/menuMotion'
-import type { AbnormalEvent, Machine } from '../lib/types'
+import { AbnormalHandlingStatus, type AbnormalEvent, type Machine } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import StatePanel from '../components/StatePanel.vue'
 import DateRangeFilter from '../components/DateRangeFilter.vue'
 import AppDialog from '../components/AppDialog.vue'
 import PaginationBar from '../components/PaginationBar.vue'
 import ResultsRegion from '../components/ResultsRegion.vue'
-const empty = () => ({ machine_id: '', start_date: '', end_date: '', handling_status: '' })
+const empty = () => ({
+  machine_id: '',
+  start_date: '',
+  end_date: '',
+  handling_status: '' as AbnormalHandlingStatus | '',
+})
 const route = useRoute()
 const filters = ref(empty())
 const applied = ref(empty())
@@ -201,7 +206,7 @@ async function openAbnormalEventLog() {
   logError.value = ''
 
   // 将秒时间戳转换为本地年月日。
-  const recordedDate = new Date(event.created_at * 1000)
+  const recordedDate = new Date(event.create_time * 1000)
   const year = String(recordedDate.getFullYear()).padStart(4, '0')
   const month = String(recordedDate.getMonth() + 1).padStart(2, '0')
   const day = String(recordedDate.getDate()).padStart(2, '0')
@@ -240,7 +245,12 @@ async function updateHandling(event: AbnormalEvent) {
     // 切换当前异常的人工处理标记。
     const result = await api<{ event: AbnormalEvent }>(`/abnormal-events/${eventId}/handling`, {
       method: 'PUT',
-      body: JSON.stringify({ handling_status: event.handled_at == null ? 'handled' : 'pending' }),
+      body: JSON.stringify({
+        handling_status:
+          event.handling_status === AbnormalHandlingStatus.PENDING
+            ? AbnormalHandlingStatus.HANDLED
+            : AbnormalHandlingStatus.PENDING,
+      }),
     })
     if (!active) return
     refreshingHandling.value = true
@@ -257,7 +267,7 @@ async function updateHandling(event: AbnormalEvent) {
     const sameList = currentList === listSequence
     const refresh = load()
     if (sameList)
-      handlingMessage.value = `异常事件 ${eventId} 已设为${result.event.handled_at == null ? '待处理' : '已处理'}。`
+      handlingMessage.value = `异常事件 ${eventId} 已设为${result.event.handling_status === AbnormalHandlingStatus.PENDING ? '待处理' : '已处理'}。`
     await refresh
   } catch (failure) {
     if (!active) return
@@ -363,8 +373,8 @@ watch(
           />
           <select v-model="filters.handling_status" aria-label="处理状态">
             <option value="">全部</option>
-            <option value="pending">待处理</option>
-            <option value="handled">已处理</option>
+            <option :value="AbnormalHandlingStatus.PENDING">待处理</option>
+            <option :value="AbnormalHandlingStatus.HANDLED">已处理</option>
           </select>
         </div>
         <div class="filter-actions">
@@ -429,7 +439,7 @@ watch(
                 <td :title="machineNames[event.machine_id] || event.machine_id || '--'">
                   {{ machineNames[event.machine_id] || event.machine_id || '--' }}
                 </td>
-                <td :title="formatDate(event.created_at)">{{ formatDate(event.created_at) }}</td>
+                <td :title="formatDate(event.create_time)">{{ formatDate(event.create_time) }}</td>
                 <td class="abnormal-reason-cell" :title="event.reason">{{ event.reason }}</td>
                 <td>
                   <DropdownMenuRoot
@@ -441,12 +451,20 @@ watch(
                       class="badge abnormal-handling-status abnormal-handling-trigger"
                       @click="syncDropdownMotionFocus"
                       @keydown="syncDropdownMotionFocus"
-                      :class="event.handled_at == null ? 'pending' : 'reviewed'"
+                      :class="
+                        event.handling_status === AbnormalHandlingStatus.PENDING
+                          ? 'pending'
+                          : 'reviewed'
+                      "
                       :aria-label="`更改异常事件 ${event.abnormal_event_id} 的处理状态`"
                       :disabled="savingEventId !== null || loading || stale"
                       :aria-busy="savingEventId === event.abnormal_event_id"
                     >
-                      {{ event.handled_at == null ? '待处理' : '已处理' }}
+                      {{
+                        event.handling_status === AbnormalHandlingStatus.PENDING
+                          ? '待处理'
+                          : '已处理'
+                      }}
                       <LoaderCircle
                         v-if="savingEventId === event.abnormal_event_id"
                         class="spin"
@@ -481,12 +499,16 @@ watch(
                             <div
                               class="abnormal-handling-menu-item"
                               :aria-label="
-                                event.handled_at == null
+                                event.handling_status === AbnormalHandlingStatus.PENDING
                                   ? `标记异常事件 ${event.abnormal_event_id} 为已处理`
                                   : `将异常事件 ${event.abnormal_event_id} 设为待处理`
                               "
                             >
-                              {{ event.handled_at == null ? '标记已处理' : '设为待处理' }}
+                              {{
+                                event.handling_status === AbnormalHandlingStatus.PENDING
+                                  ? '标记已处理'
+                                  : '设为待处理'
+                              }}
                             </div>
                           </DropdownMenuItem>
                         </div>
@@ -565,26 +587,34 @@ watch(
           </div>
           <div>
             <dt>记录时间</dt>
-            <dd>{{ formatDate(detail.data.value.event.created_at) }}</dd>
+            <dd>{{ formatDate(detail.data.value.event.create_time) }}</dd>
           </div>
           <div>
             <dt>处理状态</dt>
             <dd>
               <span
                 class="badge abnormal-handling-status"
-                :class="detail.data.value.event.handled_at == null ? 'pending' : 'reviewed'"
-                >{{ detail.data.value.event.handled_at == null ? '待处理' : '已处理' }}</span
+                :class="
+                  detail.data.value.event.handling_status === AbnormalHandlingStatus.PENDING
+                    ? 'pending'
+                    : 'reviewed'
+                "
+                >{{
+                  detail.data.value.event.handling_status === AbnormalHandlingStatus.PENDING
+                    ? '待处理'
+                    : '已处理'
+                }}</span
               >
             </dd>
           </div>
           <div>
-            <dt>处理时间</dt>
-            <dd>{{ formatDate(detail.data.value.event.handled_at) }}</dd>
+            <dt>更新时间</dt>
+            <dd>{{ formatDate(detail.data.value.event.update_time) }}</dd>
           </div>
         </dl>
         <dl class="abnormal-detail-identifiers" aria-label="事件定位信息">
           <div>
-            <dt>事件 ID</dt>
+            <dt>异常编号</dt>
             <dd class="abnormal-event-value">
               <span class="mono">{{ detail.data.value.event.abnormal_event_id }}</span>
               <button
@@ -598,6 +628,10 @@ watch(
                 {{ openingLog ? '正在打开' : '打开相关日志' }}
               </button>
             </dd>
+          </div>
+          <div v-if="detail.data.value.event.event_id">
+            <dt>来源事件 ID</dt>
+            <dd class="mono">{{ detail.data.value.event.event_id }}</dd>
           </div>
           <div>
             <dt>机器 ID</dt>
@@ -625,6 +659,12 @@ watch(
                 }}
               </button>
             </dd>
+          </div>
+        </dl>
+        <dl v-if="detail.data.value.event.detail" class="abnormal-detail-identifiers">
+          <div>
+            <dt>补充信息</dt>
+            <dd>{{ detail.data.value.event.detail }}</dd>
           </div>
         </dl>
         <p v-if="logError" class="inline-error" role="alert">{{ logError }}</p>
@@ -695,7 +735,7 @@ watch(
           v-if="detail.data.value?.event"
           class="button primary"
           :aria-label="
-            detail.data.value.event.handled_at == null
+            detail.data.value.event.handling_status === AbnormalHandlingStatus.PENDING
               ? `标记异常事件 ${detail.data.value.event.abnormal_event_id} 为已处理`
               : `将异常事件 ${detail.data.value.event.abnormal_event_id} 设为待处理`
           "
@@ -714,7 +754,7 @@ watch(
               ? refreshingHandling
                 ? '正在更新'
                 : '正在保存'
-              : detail.data.value.event.handled_at == null
+              : detail.data.value.event.handling_status === AbnormalHandlingStatus.PENDING
                 ? '标记已处理'
                 : '设为待处理'
           }}

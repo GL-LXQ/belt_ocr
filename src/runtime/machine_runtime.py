@@ -63,7 +63,8 @@ class MachineRuntime:
         text_recognizer: TextRecognizer,
         database: Database,
         publish_event: PublishEvent,
-        notify_cycle_progress: Callable[[str, str, ProgressStage, ProgressStatus], None] | None,
+        notify_cycle_progress: Callable[[str, str, ProgressStage, ProgressStatus], None]
+        | None,
         on_system_failure: Callable[[Exception], None],
         state_changed: asyncio.Event,
         notify_camera_state: Callable[[str, str, str], None] | None = None,
@@ -125,7 +126,9 @@ class MachineRuntime:
         self.state_changed = state_changed
 
         # 创建本机事件队列，事件按进入顺序处理。
-        self.queue: asyncio.Queue[RuntimeEvent] = asyncio.Queue(config.event_queue_capacity)
+        self.queue: asyncio.Queue[RuntimeEvent] = asyncio.Queue(
+            config.event_queue_capacity
+        )
 
         # 登记唯一现场周期和所有未完整回收的后台周期。
         self.active_cycle_id: str | None = None
@@ -137,8 +140,8 @@ class MachineRuntime:
         self.machine_failure_reason: str | None = None
         self.initialized = False
 
-        # 保存唯一的启动拒绝记录任务。
-        self.rejected_start_audit_task: asyncio.Task | None = None
+        # 保存每一次启动拒收的独立审计任务。
+        self.rejected_start_audit_tasks: set[asyncio.Task] = set()
 
     @property
     def active_cycle(self) -> Cycle | None:
@@ -354,11 +357,11 @@ class MachineRuntime:
         if not is_open or self.active_cycle is None:
             self.pending_reset_cycle_id = None
 
-    async def handle_machine_start(self) -> None:
+    async def handle_machine_start(self, event: RuntimeEvent | None = None) -> None:
         """检查接收条件，创建本轮周期档案并启动采集窗口和超时任务。
 
         Args:
-            无外部参数。
+            event: 当前真实 START 事件，直接调用时可省略。
 
         Returns:
             返回示例：
@@ -384,7 +387,10 @@ class MachineRuntime:
 
         # 还在等待现场复位时，忽略新的启动信号。
         if self.waiting_cycle_reset:
-            logger.warning("等待现场关闭复位，已忽略启动 machine_id=%s", self.machine_config.machine_id)
+            logger.warning(
+                "等待现场关闭复位，已忽略启动 machine_id=%s",
+                self.machine_config.machine_id,
+            )
             return
 
         # 清除旧周期的复位编号，后续 CLOSE 按本轮状态处理。
@@ -405,6 +411,14 @@ class MachineRuntime:
                 self.machine_config.machine_id,
                 "相机不可用" if not self.camera.available else "相机仍在采集",
             )
+
+            # 为本次相机拒收单独保存漏采记录。
+            reason = (
+                "相机不可用，本次启动未采集"
+                if not self.camera.available
+                else "相机仍在采集，本次启动未采集"
+            )
+            self.record_rejected_start(reason, event)
             return
 
         # 达到周期容量时拒收本次启动并等待现场关闭复位。
@@ -420,22 +434,13 @@ class MachineRuntime:
             if self.notify_machine_warning is not None:
                 self.notify_machine_warning(self.machine_config.machine_id, message)
 
-            # 后台保存本次启动被拒绝的异常，同类任务最多保留一个。
-            if self.rejected_start_audit_task is None:
-                self.rejected_start_audit_task = asyncio.create_task(
-                    run_blocking_operation(
-                        self.database.save_abnormal_event,
-                        message,
-                        machine_id=self.machine_config.machine_id,
-                        payload={
-                            "capacity": self.config.max_inflight_cycles,
-                            "occupied": len(self.cycle_contexts),
-                        },
-                    )
-                )
-                self.rejected_start_audit_task.add_done_callback(
-                    self.handle_rejected_start_audit_finished
-                )
+            # 为本次容量拒收单独保存事件身份和容量信息。
+            self.record_rejected_start(
+                message,
+                event,
+                capacity=self.config.max_inflight_cycles,
+                occupied=len(self.cycle_contexts),
+            )
             return
 
         # 创建新的周期，并生成周期编号、采集 ID 和开始时间。
@@ -455,22 +460,29 @@ class MachineRuntime:
         self.active_cycle_id = cycle.cycle_id
 
         # 记录周期开始。
-        logger.info("开始周期 machine_id=%s cycle_id=%s", cycle.machine_id, cycle.cycle_id)
+        logger.info(
+            "开始周期 machine_id=%s cycle_id=%s", cycle.machine_id, cycle.cycle_id
+        )
 
         # 记录启动时序和后台任务数量。
         timing_logger.debug(
             "开始新的周期 machine_id=%s cycle_id=%s unfinished_ocr_tasks=%s trace=CYCLE_STARTED started_at=%s",
             cycle.machine_id,
             cycle.cycle_id,
-            sum(cycle_context.recognition_task is not None for cycle_context in self.cycle_contexts.values()),
+            sum(
+                cycle_context.recognition_task is not None
+                for cycle_context in self.cycle_contexts.values()
+            ),
             cycle.start_time,
         )
 
         # 启动相机采集。
         cycle_context.capture_result_pending = True
-        cycle_context.capture_task, cycle_context.delivery_task = self.camera.start_capture(
-            cycle.cycle_id,
-            cycle.capture_start_time,
+        cycle_context.capture_task, cycle_context.delivery_task = (
+            self.camera.start_capture(
+                cycle.cycle_id,
+                cycle.capture_start_time,
+            )
         )
         cycle_context.delivery_task.add_done_callback(
             lambda task: self.handle_delivery_finished(task, cycle.cycle_id)
@@ -501,7 +513,9 @@ class MachineRuntime:
             )
 
         # 启动本轮周期超时任务。
-        self.schedule_timeout(cycle, EventType.CYCLE_TIMEOUT, self.config.max_cycle_open_ms)
+        self.schedule_timeout(
+            cycle, EventType.CYCLE_TIMEOUT, self.config.max_cycle_open_ms
+        )
 
     async def end_onsite_phase(
         self,
@@ -723,6 +737,11 @@ class MachineRuntime:
         """
         # 处理启动、关闭与中断信号。
         match event.event_type:
+            case EventType.IO_BASELINE_RECEIVED:
+                # 按 FIFO 应用恢复电平，不触发 START 或 CLOSE 业务。
+                self.apply_io_baseline(event.payload)
+                return
+
             case EventType.MACHINE_STARTED:
                 # 记录启动信号进入机器处理流程的时间和排队耗时。
                 timing_logger.debug(
@@ -733,7 +752,7 @@ class MachineRuntime:
                     event.received_at,
                     (time.monotonic() - event.received_monotonic) * 1000,
                 )
-                await self.handle_machine_start()
+                await self.handle_machine_start(event)
                 return
 
             case EventType.MACHINE_CLOSED:
@@ -774,7 +793,12 @@ class MachineRuntime:
             await run_blocking_operation(
                 self.database.save_abnormal_event,
                 "频率读数缺少周期编号",
-                event,
+                machine_id=event.machine_id,
+                cycle_id=event.cycle_id,
+                event_type=event.event_type,
+                event_id=event.event_id,
+                frequency_meter_serial=event.payload.frequency_meter_serial,
+                frequency_value_hz=event.payload.value_hz,
                 traceback_text=event.traceback_text,
             )
             return
@@ -815,7 +839,9 @@ class MachineRuntime:
                 cycle.errors.append(event.payload)
 
             # 标记机器故障，并结束仍在运行的当前周期。
-            await self.handle_machine_failure(cycle, "相机采集失败", traceback_text=event.traceback_text)
+            await self.handle_machine_failure(
+                cycle, "相机采集失败", traceback_text=event.traceback_text
+            )
             return
 
         # 收到周期超时时，只处理尚未关闭的当前周期。
@@ -831,7 +857,10 @@ class MachineRuntime:
             return
 
         # 当前周期已结束或已发生 OCR 进程故障时，忽略迟到结果。
-        if cycle.state != CycleState.RUNNING or self.cycle_contexts[cycle.cycle_id].ocr_failure is not None:
+        if (
+            cycle.state != CycleState.RUNNING
+            or self.cycle_contexts[cycle.cycle_id].ocr_failure is not None
+        ):
             logger.debug(
                 "已忽略结束周期的迟到结果 machine_id=%s cycle_id=%s，周期状态：%s，事件类型：%s",
                 cycle.machine_id,
@@ -892,7 +921,9 @@ class MachineRuntime:
                 # 将本轮标记为识别中，并启动 OCR 任务。
                 cycle.ocr_state = OCRState.RUNNING
 
-                task = asyncio.create_task(self.run_ocr_pipeline(cycle, capture_result.frames))
+                task = asyncio.create_task(
+                    self.run_ocr_pipeline(cycle, capture_result.frames)
+                )
                 cycle_context.recognition_task = task
                 task.add_done_callback(
                     lambda task: self.handle_recognition_task_finished(
@@ -900,7 +931,11 @@ class MachineRuntime:
                         cycle.cycle_id,
                     )
                 )
-                logger.debug("本轮OCR流程已启动 machine_id=%s cycle_id=%s", cycle.machine_id, cycle.cycle_id)
+                logger.debug(
+                    "本轮OCR流程已启动 machine_id=%s cycle_id=%s",
+                    cycle.machine_id,
+                    cycle.cycle_id,
+                )
                 return
 
             case EventType.OCR_COMPLETED:
@@ -944,7 +979,11 @@ class MachineRuntime:
                     )
 
                 # 更新 OCR 状态；执行失败时同时保存错误信息。
-                cycle.ocr_state = OCRState.TIMED_OUT if event.event_type == EventType.OCR_TIMEOUT else OCRState.FAILED
+                cycle.ocr_state = (
+                    OCRState.TIMED_OUT
+                    if event.event_type == EventType.OCR_TIMEOUT
+                    else OCRState.FAILED
+                )
                 if event.event_type == EventType.OCR_FAILED:
                     cycle.errors.append(event.payload)
                     cycle_context.failure_traceback_text = event.traceback_text
@@ -968,7 +1007,10 @@ class MachineRuntime:
                 await run_blocking_operation(
                     self.database.save_abnormal_event,
                     "未知事件类型",
-                    event,
+                    machine_id=event.machine_id,
+                    cycle_id=event.cycle_id,
+                    event_id=event.event_id,
+                    detail=f"未知事件类型：{event.event_type}",
                     traceback_text=event.traceback_text,
                 )
                 return
@@ -1069,7 +1111,8 @@ class MachineRuntime:
         # 已结束的周期不重复处理失败，系统级异常仍向上报告。
         cycle_context = self.cycle_contexts.get(cycle.cycle_id)
         if cycle_context is None or cycle.state in {
-            CycleState.FAILED, CycleState.COMMITTED,
+            CycleState.FAILED,
+            CycleState.COMMITTED,
         }:
             if system_error is not None:
                 self.on_system_failure(system_error)
@@ -1102,7 +1145,10 @@ class MachineRuntime:
 
         # 取消本轮超时任务；如果现场还没有关闭，继续保留周期超时任务。
         for event_type in tuple(cycle_context.deadline_tasks):
-            if cycle.capture_stop_time is None and event_type == EventType.CYCLE_TIMEOUT:
+            if (
+                cycle.capture_stop_time is None
+                and event_type == EventType.CYCLE_TIMEOUT
+            ):
                 continue
             cycle_context.deadline_tasks[event_type].cancel()
 
@@ -1114,24 +1160,36 @@ class MachineRuntime:
         if cycle.frequency_state == FrequencyState.RUNNING:
             cycle.frequency_state = FrequencyState.FAILED
 
+        # 将与主要失败原因不同的周期错误整理为补充文本。
+        additional_errors = [
+            error for error in dict.fromkeys(cycle.errors) if error != failure_reason
+        ]
+        detail = "；".join(additional_errors) or None
+
         # 在后台保存失败记录，保存结束前保留当前周期。
-        cycle_context.failure_audit_task = asyncio.create_task(run_blocking_operation(
-            self.database.save_abnormal_event,
-            failure_reason,
-            machine_id=cycle.machine_id,
-            cycle_id=cycle.cycle_id,
-            payload={"cycle_errors": list(cycle.errors)},
-            traceback_text=traceback_text,
-        ))
+        cycle_context.failure_audit_task = asyncio.create_task(
+            run_blocking_operation(
+                self.database.save_abnormal_event,
+                failure_reason,
+                machine_id=cycle.machine_id,
+                cycle_id=cycle.cycle_id,
+                detail=detail,
+                traceback_text=traceback_text,
+            )
+        )
 
         # 停止本轮相机采集；停止异常或取消时仍回收失败记录任务。
         try:
             if self.active_cycle_id == cycle.cycle_id:
-                await self.camera.inform_capture_workflow_stop(cycle_context.capture_task)
+                await self.camera.inform_capture_workflow_stop(
+                    cycle_context.capture_task
+                )
         finally:
             # 相机停止流程返回后，再允许保存回调释放当前周期或上报故障。
             cycle_context.failure_audit_task.add_done_callback(
-                lambda task: self.handle_failure_audit_finished(task, cycle, system_error)
+                lambda task: self.handle_failure_audit_finished(
+                    task, cycle, system_error
+                )
             )
 
     def handle_failure_audit_finished(
@@ -1342,6 +1400,43 @@ class MachineRuntime:
         self.release_finished_cycle(cycle_id)
         self.state_changed.set()
 
+    def record_rejected_start(
+        self,
+        reason: str,
+        event: RuntimeEvent | None,
+        *,
+        capacity: int | None = None,
+        occupied: int | None = None,
+    ) -> None:
+        """为一次未创建周期的 START 登记独立后台异常保存任务。
+
+        Args:
+            reason: 本次启动未采集的明确原因。
+            event: 原始 START 事件，直接调用启动方法时可为空。
+            capacity: 容量拒收时的最大后台周期数量。
+            occupied: 容量拒收时已占用的后台周期数量。
+
+        Returns:
+            返回示例：
+                None  # 本次审计已登记，不等待数据库写入
+        """
+        # 后台保存本次拒收的原因、事件身份和容量字段。
+        audit_task = asyncio.create_task(
+            run_blocking_operation(
+                self.database.save_abnormal_event,
+                reason,
+                machine_id=self.machine_config.machine_id,
+                event_type=EventType.MACHINE_STARTED,
+                event_id=event.event_id if event is not None else None,
+                capacity=capacity,
+                occupied=occupied,
+            )
+        )
+
+        # 登记独立任务并在完成时观察结果、移除引用。
+        self.rejected_start_audit_tasks.add(audit_task)
+        audit_task.add_done_callback(self.handle_rejected_start_audit_finished)
+
     def handle_rejected_start_audit_finished(self, task: asyncio.Task) -> None:
         """清除启动拒绝记录的保存任务并上报保存错误。
 
@@ -1352,11 +1447,19 @@ class MachineRuntime:
             返回示例：
                 None  # 保存任务已清除，保存错误已上报为系统故障
         """
-        if self.rejected_start_audit_task is task:
-            self.rejected_start_audit_task = None
-        error = RuntimeError("启动拒收审计任务意外取消") if task.cancelled() else task.exception()
+        # 移除本次已结束的任务，保留其他未完成审计。
+        self.rejected_start_audit_tasks.discard(task)
+
+        # 观察保存异常并上报系统故障。
+        error = (
+            RuntimeError("启动拒收审计任务意外取消")
+            if task.cancelled()
+            else task.exception()
+        )
         if error is not None:
             self.on_system_failure(error)
+
+        # 通知状态等待方重新检查剩余任务。
         self.state_changed.set()
 
     def has_pending_work(self) -> bool:
@@ -1371,7 +1474,9 @@ class MachineRuntime:
                 False  # 本机周期和后台记录任务均已结束
         """
         return bool(
-            self.cycle_contexts or self.rejected_start_audit_task is not None or self.camera.unfinished_delivery_tasks
+            self.cycle_contexts
+            or self.rejected_start_audit_tasks
+            or self.camera.unfinished_delivery_tasks
         )
 
     async def release_resources(self, shutdown_reason: str) -> None:
@@ -1413,7 +1518,8 @@ class MachineRuntime:
 
         # 已经开始的正式保存继续执行，不取消文件或事务。
         storage_tasks = [
-            cycle_context.result_storage_task for cycle_context in contexts
+            cycle_context.result_storage_task
+            for cycle_context in contexts
             if cycle_context.result_storage_task is not None
         ]
         await asyncio.gather(*storage_tasks, return_exceptions=True)
@@ -1421,17 +1527,18 @@ class MachineRuntime:
         # 将尚未完成的周期标记为失败，已保存的周期不重复处理。
         for cycle_context in contexts:
             if cycle_context.cycle.state in {
-                CycleState.RUNNING, CycleState.SAVING_RESULT,
+                CycleState.RUNNING,
+                CycleState.SAVING_RESULT,
             }:
                 await self.handle_cycle_failure(cycle_context.cycle, shutdown_reason)
 
         # 等待周期失败和启动拒绝的异常记录全部保存完毕。
         audit_tasks = [
-            cycle_context.failure_audit_task for cycle_context in contexts
+            cycle_context.failure_audit_task
+            for cycle_context in contexts
             if cycle_context.failure_audit_task is not None
         ]
-        if self.rejected_start_audit_task is not None:
-            audit_tasks.append(self.rejected_start_audit_task)
+        audit_tasks.extend(tuple(self.rejected_start_audit_tasks))
         await asyncio.gather(*audit_tasks, return_exceptions=True)
 
         # 丢弃退出后的剩余事件。
@@ -1626,7 +1733,12 @@ class MachineRuntime:
             await run_blocking_operation(
                 self.database.save_abnormal_event,
                 "迟到的频率读数",
-                event,
+                machine_id=event.machine_id,
+                cycle_id=event.cycle_id,
+                event_type=event.event_type,
+                event_id=event.event_id,
+                frequency_meter_serial=event.payload.frequency_meter_serial,
+                frequency_value_hz=event.payload.value_hz,
                 traceback_text=event.traceback_text,
             )
             return

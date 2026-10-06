@@ -10,6 +10,7 @@ from fastapi.routing import iter_route_contexts
 import pytest
 
 from src.api.app import create_app
+from src.enums import AbnormalHandlingStatus
 from src.runtime.hardware_lock import HardwareOwnershipLock
 
 
@@ -526,7 +527,12 @@ def test_review_and_abnormal_handling_remain_available_during_monitoring(api_cli
 
     # 写入待人工处理的异常事件。
     event_service = api_client.app.state.abnormal_event_service
-    event_id = event_service.abnormal_event_repo.insert(100.0, "1", "review-session", "测试异常", "{}")
+    event_id = event_service.abnormal_event_repo.insert(
+        100.0,
+        "1",
+        "review-session",
+        "测试异常",
+    )
     host = api_client.app.state.runtime_host
     host.status = "running"
 
@@ -543,7 +549,9 @@ def test_review_and_abnormal_handling_remain_available_during_monitoring(api_cli
         assert reviewed.json() == {"success": True, "data": None, "message": ""}
         assert handled.status_code == 200
         assert record_service.get_record("review-session")["record"]["reviewed_at"] is not None
-        assert event_service.get_event(event_id)["event"]["handled_at"] is not None
+        handled_event = event_service.get_event(event_id)["event"]
+        assert handled_event["handling_status"] == AbnormalHandlingStatus.HANDLED
+        assert handled_event["update_time"] > handled_event["create_time"]
 
         # 重复复核和缺失记录继续返回原有刷新标记。
         for cycle_id in ("review-session", "missing-session"):

@@ -2,11 +2,12 @@
 
 import asyncio
 from datetime import date
-from typing import Annotated, Literal
+from typing import Annotated
 
 from fastapi import APIRouter, Path as ApiPath, Query, Request
 from pydantic import JsonValue
 
+from src.enums import AbnormalHandlingStatus
 from src.api.models import AbnormalHandlingInput, ApiResult
 from src.api.responses import make_response
 from src.result import Result
@@ -24,14 +25,16 @@ def create_abnormal_event_router() -> APIRouter:
     """
     router = APIRouter()
 
-    @router.get("/abnormal-events", response_model=ApiResult[JsonValue], name="abnormal_events")
+    @router.get(
+        "/abnormal-events", response_model=ApiResult[JsonValue], name="abnormal_events"
+    )
     async def list_abnormal_events(
         request: Request,
         machine_id: str | None = None,
         cycle_id: str | None = None,
         start_date: date | None = None,
         end_date: date | None = None,
-        handling_status: Literal["pending", "handled"] | None = None,
+        handling_status: AbnormalHandlingStatus | None = None,
         page: Annotated[int, Query(ge=1, le=1_000_000_000)] = 1,
         page_size: Annotated[int, Query(ge=1, le=200)] = 20,
     ):
@@ -70,7 +73,11 @@ def create_abnormal_event_router() -> APIRouter:
         except AbnormalEventServiceError as error:
             return make_response(Result.error(str(error)))
 
-    @router.get("/abnormal-events/machines", response_model=ApiResult[JsonValue], name="abnormal_machines")
+    @router.get(
+        "/abnormal-events/machines",
+        response_model=ApiResult[JsonValue],
+        name="abnormal_machines",
+    )
     async def list_abnormal_event_machine_ids(request: Request):
         """读取异常事件关联的机器编号。
 
@@ -82,13 +89,21 @@ def create_abnormal_event_router() -> APIRouter:
         """
         # 在线程中查询业务数据，并转换预期服务错误。
         try:
-            machine_options = await asyncio.to_thread(request.app.state.abnormal_event_service.list_machine_ids)
+            machine_options = await asyncio.to_thread(
+                request.app.state.abnormal_event_service.list_machine_ids
+            )
             return make_response(Result.ok(machine_options))
         except AbnormalEventServiceError as error:
             return make_response(Result.error(str(error)))
 
-    @router.get("/abnormal-events/{event_id}", response_model=ApiResult[JsonValue], name="abnormal_detail")
-    async def get_abnormal_event(event_id: Annotated[int, ApiPath(ge=1, le=2**63 - 1)], request: Request):
+    @router.get(
+        "/abnormal-events/{event_id}",
+        response_model=ApiResult[JsonValue],
+        name="abnormal_detail",
+    )
+    async def get_abnormal_event(
+        event_id: Annotated[int, ApiPath(ge=1, le=2**63 - 1)], request: Request
+    ):
         """读取异常事件详情。
 
         Args:
@@ -100,7 +115,9 @@ def create_abnormal_event_router() -> APIRouter:
         """
         # 在线程中读取异常详情。
         try:
-            event_details = await asyncio.to_thread(request.app.state.abnormal_event_service.get_event, event_id)
+            event_details = await asyncio.to_thread(
+                request.app.state.abnormal_event_service.get_event, event_id
+            )
         except AbnormalEventServiceError as error:
             return make_response(Result.error(str(error)))
         # 查询不到记录时返回 HTTP 404。

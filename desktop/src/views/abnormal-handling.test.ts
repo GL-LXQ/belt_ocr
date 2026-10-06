@@ -4,7 +4,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { configureApi } from '../lib/api'
 import { formatDate } from '../lib/format'
-import type { AbnormalEvent, Machine } from '../lib/types'
+import { AbnormalHandlingStatus, type AbnormalEvent, type Machine } from '../lib/types'
 import AbnormalView from './AbnormalView.vue'
 
 // 使用可控制完成时机的桌面命令替身。
@@ -38,16 +38,26 @@ const machine: Machine = {
 }
 const pendingEvent: AbnormalEvent = {
   abnormal_event_id: 31,
-  created_at: 1791021600,
+  create_time: 1791021600,
+  update_time: 1791021600,
   machine_id: '1',
   cycle_id: 'session-31',
   reason: '设备通信超时',
-  payload_json: '{"timeout":true}',
-  payload_summary: '串口超时',
+  event_type: null,
+  event_id: null,
+  detail: '串口超时',
+  frequency_meter_serial: null,
+  frequency_value_hz: null,
+  capacity: null,
+  occupied: null,
   traceback_text: 'Traceback: 技术详情\nRuntimeError: 设备通信超时\n',
-  handled_at: null,
+  handling_status: AbnormalHandlingStatus.PENDING,
 }
-const handledEvent: AbnormalEvent = { ...pendingEvent, handled_at: 1791021900 }
+const handledEvent: AbnormalEvent = {
+  ...pendingEvent,
+  handling_status: AbnormalHandlingStatus.HANDLED,
+  update_time: 1791021900,
+}
 const otherEvent: AbnormalEvent = {
   ...pendingEvent,
   abnormal_event_id: 32,
@@ -212,7 +222,8 @@ beforeEach(() => {
       const event = serverEvents.find((candidate) => candidate.abnormal_event_id === eventId)!
       const updated = {
         ...event,
-        handled_at: body.handling_status === 'handled' ? handledEvent.handled_at : null,
+        handling_status: body.handling_status as AbnormalHandlingStatus,
+        update_time: event.update_time + 300,
       }
       serverEvents = serverEvents.map((candidate) =>
         candidate.abnormal_event_id === eventId ? updated : candidate,
@@ -228,7 +239,7 @@ beforeEach(() => {
       const matching = serverEvents.filter(
         (event) =>
           (!machineId || event.machine_id === machineId) &&
-          (!status || (status === 'handled' ? event.handled_at != null : event.handled_at == null)),
+          (!status || event.handling_status === status),
       )
       return createEventPage(matching.slice((page - 1) * 20, page * 20), page, matching.length)
     }
@@ -260,7 +271,7 @@ describe('异常事件人工处理', () => {
   it('按历史记录的本地日期打开日志，并阻止重复点击', async () => {
     // 使用本地午夜后的历史时间，确认没有按 UTC 或今天定位。
     const recordedDate = new Date(2020, 0, 2, 0, 30)
-    serverEvents = [{ ...pendingEvent, created_at: recordedDate.getTime() / 1000 }]
+    serverEvents = [{ ...pendingEvent, create_time: recordedDate.getTime() / 1000 }]
     let complete!: () => void
     invoke.mockReturnValue(
       new Promise<void>((resolve) => {
@@ -342,8 +353,15 @@ describe('异常事件人工处理', () => {
     ).toBeUndefined()
   })
 
-  it('默认查询全部状态并展示待处理、已处理与详情处理时间', async () => {
-    serverEvents = [pendingEvent, { ...otherEvent, handled_at: handledEvent.handled_at }]
+  it('默认查询全部状态并展示待处理、已处理与详情更新时间', async () => {
+    serverEvents = [
+      pendingEvent,
+      {
+        ...otherEvent,
+        handling_status: AbnormalHandlingStatus.HANDLED,
+        update_time: handledEvent.update_time,
+      },
+    ]
     const { wrapper } = await mountPage()
     const status = wrapper.get('select[aria-label="处理状态"]')
     expect(
@@ -365,24 +383,27 @@ describe('异常事件人工处理', () => {
     let timeLabel = wrapper
       .get('[role="dialog"]')
       .findAll('dt')
-      .find((label) => label.text() === '处理时间')!
-    expect(timeLabel.element.nextElementSibling?.textContent?.trim()).toBe('—')
+      .find((label) => label.text() === '更新时间')!
+    expect(timeLabel.element.nextElementSibling?.textContent?.trim()).toBe(
+      formatDate(pendingEvent.update_time),
+    )
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
     await wrapper.get('[aria-label="查看异常事件 32"]').trigger('click')
     await flushPromises()
     timeLabel = wrapper
       .get('[role="dialog"]')
       .findAll('dt')
-      .find((label) => label.text() === '处理时间')!
+      .find((label) => label.text() === '更新时间')!
     expect(timeLabel.element.nextElementSibling?.textContent?.trim()).toBe(
-      formatDate(handledEvent.handled_at!),
+      formatDate(handledEvent.update_time),
     )
   })
 
-  it('零时间戳属于已处理，旧响应缺少处理字段时仍显示待处理', async () => {
-    const legacyEvent = { ...otherEvent } as Partial<AbnormalEvent>
-    delete legacyEvent.handled_at
-    serverEvents = [{ ...pendingEvent, handled_at: 0 }, legacyEvent as AbnormalEvent]
+  it('处理状态只读取明确状态，不通过更新时间推断', async () => {
+    serverEvents = [
+      { ...handledEvent, update_time: 0 },
+      { ...otherEvent, update_time: handledEvent.update_time },
+    ]
     const { wrapper } = await mountPage()
     expect(wrapper.findAll('tbody .abnormal-handling-status').map((badge) => badge.text())).toEqual(
       ['已处理', '待处理'],
@@ -399,7 +420,14 @@ describe('异常事件人工处理', () => {
   })
 
   it('仅提交时应用处理筛选，重置后省略 handling_status 参数', async () => {
-    serverEvents = [pendingEvent, { ...otherEvent, handled_at: handledEvent.handled_at }]
+    serverEvents = [
+      pendingEvent,
+      {
+        ...otherEvent,
+        handling_status: AbnormalHandlingStatus.HANDLED,
+        update_time: handledEvent.update_time,
+      },
+    ]
     const { wrapper } = await mountPage()
     const initialReads = listRequests().length
     await wrapper.get('select[aria-label="处理状态"]').setValue('pending')
@@ -465,9 +493,9 @@ describe('异常事件人工处理', () => {
     expect(
       dialog.get('[aria-label="将异常事件 31 设为待处理"]').attributes('disabled'),
     ).toBeUndefined()
-    const timeLabel = dialog.findAll('dt').find((label) => label.text() === '处理时间')!
+    const timeLabel = dialog.findAll('dt').find((label) => label.text() === '更新时间')!
     expect(timeLabel.element.nextElementSibling?.textContent?.trim()).toBe(
-      formatDate(handledEvent.handled_at!),
+      formatDate(handledEvent.update_time),
     )
     expect(
       requests
@@ -510,7 +538,7 @@ describe('异常事件人工处理', () => {
     expect(wrapper.find('.record-update-feedback').exists()).toBe(false)
   })
 
-  it('详情设为待处理后恢复待处理状态与空处理时间', async () => {
+  it('详情设为待处理后恢复待处理状态并显示新更新时间', async () => {
     serverEvents = [handledEvent]
     const { wrapper } = await mountPage()
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
@@ -526,8 +554,10 @@ describe('异常事件人工处理', () => {
     await dialog.get('.abnormal-traceback-toggle').trigger('click')
     expect(dialog.get('pre').element.textContent).toBe(pendingEvent.traceback_text)
     expect(dialog.find('[aria-label="标记异常事件 31 为已处理"]').exists()).toBe(true)
-    const timeLabel = dialog.findAll('dt').find((label) => label.text() === '处理时间')!
-    expect(timeLabel.element.nextElementSibling?.textContent?.trim()).toBe('—')
+    const timeLabel = dialog.findAll('dt').find((label) => label.text() === '更新时间')!
+    expect(timeLabel.element.nextElementSibling?.textContent?.trim()).toBe(
+      formatDate(handledEvent.update_time + 300),
+    )
   })
 
   it('写入失败保留列表和详情状态并允许重试', async () => {
@@ -551,8 +581,10 @@ describe('异常事件人工处理', () => {
     const timeLabel = wrapper
       .get('[role="dialog"]')
       .findAll('dt')
-      .find((label) => label.text() === '处理时间')!
-    expect(timeLabel.element.nextElementSibling?.textContent?.trim()).toBe('—')
+      .find((label) => label.text() === '更新时间')!
+    expect(timeLabel.element.nextElementSibling?.textContent?.trim()).toBe(
+      formatDate(pendingEvent.update_time),
+    )
     respond = defaultRespond
     await wrapper.get('[role="dialog"] [aria-label="标记异常事件 31 为已处理"]').trigger('click')
     await flushPromises()
@@ -662,7 +694,7 @@ describe('异常事件人工处理', () => {
     expect(wrapper.find('[role="dialog"] [aria-label="将异常事件 31 设为待处理"]').exists()).toBe(
       true,
     )
-    expect(wrapper.get('[role="dialog"]').text()).toContain(formatDate(handledEvent.handled_at!))
+    expect(wrapper.get('[role="dialog"]').text()).toContain(formatDate(handledEvent.update_time))
   })
 
   it('关闭详情后写入完成不会重新打开弹窗', async () => {

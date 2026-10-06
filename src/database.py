@@ -1,15 +1,13 @@
 """管理本地数据库、机器表、实例锁、异常事件和周期结果写入。"""
 
-import dataclasses
-import json
 import logging
 import os
 import sqlite3
 import threading
 import time
 from contextlib import closing
-from pathlib import Path
 
+from src.enums import EventType
 from src.logging_config import summarize_log_reason
 from src.config_util import AppConfig
 from src.repo.machine_repo import MachineRepo
@@ -18,43 +16,6 @@ from src.repo.abnormal_event_repo import AbnormalEventRepo
 
 
 logger = logging.getLogger(__name__)
-
-
-def serialize_value(value):
-    """将事件和运行状态转换为可写入 JSON 的数据。
-
-    Args:
-        value: 待转换的数据，支持数据类、集合、字典和路径。
-
-    Returns:
-        返回示例：
-            {
-                "machine_id": "M01",  # 机器编号
-                "cycle_id": "session-1",  # 周期编号
-            }
-    """
-    # 数据类逐字段转换，跳过处理回执和独立保存的技术堆栈。
-    if dataclasses.is_dataclass(value):
-        return {
-            attribute.name: serialize_value(getattr(value, attribute.name))
-            for attribute in dataclasses.fields(value)
-            if attribute.name not in {"acknowledgement", "traceback_text"}
-        }
-
-    # 字典按键转字符串后逐项转换。
-    if isinstance(value, dict):
-        return {str(key): serialize_value(item) for key, item in value.items()}
-
-    # 集合逐项转换为列表。
-    if isinstance(value, (tuple, list, set)):
-        return [serialize_value(item) for item in value]
-
-    # 路径转换为字符串。
-    if isinstance(value, Path):
-        return str(value)
-
-    # 其余标量原样返回。
-    return value
 
 
 class Database:
@@ -77,6 +38,9 @@ class Database:
 
         # 创建周期记录写入锁。
         self._cycle_record_write_lock = threading.Lock()
+
+        # 串行保存后台异常事件。
+        self._abnormal_event_write_lock = threading.Lock()
 
         # 初始化实例锁文件与运行库连接状态。
         self.lock_file = None
@@ -292,41 +256,54 @@ class Database:
     def save_abnormal_event(
         self,
         reason: str,
-        event=None,
+        *,
         machine_id: str = "",
         cycle_id: str | None = None,
-        payload: dict | None = None,
+        event_type: EventType | None = None,
+        event_id: str | None = None,
+        detail: str | None = None,
+        frequency_meter_serial: str | None = None,
+        frequency_value_hz: float | None = None,
+        capacity: int | None = None,
+        occupied: int | None = None,
         traceback_text: str | None = None,
     ) -> int:
-        """保存业务事件或周期失败的异常记录。
+        """串行保存结构化异常记录并输出异常定位日志。
 
         Args:
-            reason: 异常原因描述。
-            event: 对应的业务事件，未提供时使用独立字段。
-            machine_id: 未提供业务事件时使用的机器编号。
-            cycle_id: 未提供业务事件时使用的周期编号。
-            payload: 未提供业务事件时保存的附加内容。
-            traceback_text: 调用方提供的真实异常堆栈，没有时为空。
+            reason: 主要异常原因。
+            machine_id: 所属机器编号，没有机器时使用空字符串。
+            cycle_id: 所属周期编号，没有周期时为空。
+            event_type: 原始运行事件类型，没有对应事件时为空。
+            event_id: 原始运行事件编号。
+            detail: 与主要原因不重复的补充信息。
+            frequency_meter_serial: 异常频率读数的频率仪序列号。
+            frequency_value_hz: 异常频率读数。
+            capacity: 拒收时的最大后台周期容量。
+            occupied: 拒收时已经占用的后台周期数量。
+            traceback_text: 真实异常堆栈，没有时为空。
 
         Returns:
             返回示例：
-                123  # 已写入本地运行库的异常事件主键
+                123  # 已写入本地运行库的异常记录主键
         """
-        # 从事件或传入字段提取异常内容和周期编号。
-        event_payload = serialize_value(event) if event is not None else payload or {}
-        event_machine_id = event.machine_id if event is not None else machine_id
-        event_cycle_id = event.cycle_id if event is not None else cycle_id
-
-        # 写入异常事件记录。
-        created_at = time.time()
-        abnormal_event_id = self.abnormal_event_repo.insert(
-            created_at,
-            event_machine_id,
-            event_cycle_id,
-            reason,
-            json.dumps(event_payload, ensure_ascii=False),
-            traceback_text=traceback_text,
-        )
+        # 在异常写锁内记录时间并完成一次数据库写入。
+        with self._abnormal_event_write_lock:
+            create_time = time.time()
+            abnormal_event_id = self.abnormal_event_repo.insert(
+                create_time,
+                machine_id,
+                cycle_id,
+                reason,
+                event_type=event_type,
+                event_id=event_id,
+                detail=detail,
+                frequency_meter_serial=frequency_meter_serial,
+                frequency_value_hz=frequency_value_hz,
+                capacity=capacity,
+                occupied=occupied,
+                traceback_text=traceback_text,
+            )
 
         # 使用入库时间生成可搜索的异常定位日志。
         if logger.isEnabledFor(logging.INFO):
@@ -336,11 +313,11 @@ class Database:
                 __file__,
                 0,
                 "异常事件已记录 abnormal_event_id=%s machine_id=%s cycle_id=%s，原因：%s",
-                (abnormal_event_id, event_machine_id, event_cycle_id, summarize_log_reason(reason)),
+                (abnormal_event_id, machine_id, cycle_id, summarize_log_reason(reason)),
                 None,
                 func="save_abnormal_event",
             )
-            record.created = created_at
-            record.msecs = (created_at - int(created_at)) * 1000
+            record.created = create_time
+            record.msecs = (create_time - int(create_time)) * 1000
             logger.handle(record)
         return abnormal_event_id

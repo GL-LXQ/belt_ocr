@@ -4,7 +4,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { configureApi } from '../lib/api'
 import { formatDate } from '../lib/format'
-import type { AbnormalEvent, Machine } from '../lib/types'
+import { AbnormalHandlingStatus, type AbnormalEvent, type Machine } from '../lib/types'
 import AbnormalView from './AbnormalView.vue'
 
 // 保留详情内容和开关事件，仅替换浮层挂载容器。
@@ -30,13 +30,19 @@ const machine: Machine = {
 }
 const event: AbnormalEvent = {
   abnormal_event_id: 31,
-  created_at: 1791021600,
-  handled_at: null,
+  create_time: 1791021600,
+  update_time: 1791021600,
+  handling_status: AbnormalHandlingStatus.PENDING,
   machine_id: '1',
   cycle_id: 'session/with spaces',
   reason: '<设备通信超时>',
-  payload_json: '{"raw":  [1,2], "preserve":"空格"}\n',
-  payload_summary: '串口超时',
+  event_type: null,
+  event_id: null,
+  detail: '串口超时',
+  frequency_meter_serial: null,
+  frequency_value_hz: null,
+  capacity: null,
+  occupied: null,
   traceback_text: 'Traceback (most recent call last):\n  worker.py:12\nValueError: <真实错误>\n',
 }
 let respond: (url: URL) => Response | Promise<Response>
@@ -233,7 +239,7 @@ describe('异常页布局还原', () => {
     expect(rows[0]!.findAll('td').map((cell) => cell.text())).toEqual([
       '1',
       '一号皮带机',
-      formatDate(event.created_at),
+      formatDate(event.create_time),
       event.reason,
       '待处理',
       '查看',
@@ -246,7 +252,7 @@ describe('异常页布局还原', () => {
     expect(wrapper.findAll('.pagination')).toHaveLength(1)
     expect(wrapper.get('.pagination').text()).toContain('共 2 条')
     expect(wrapper.get('table').text()).not.toContain(event.cycle_id)
-    expect(wrapper.get('table').html()).not.toContain(event.payload_summary)
+    expect(wrapper.get('table').html()).not.toContain(event.detail)
   })
 
   it('机器名称接口失败时保留异常列表与原始机器编号', async () => {
@@ -309,18 +315,19 @@ describe('异常页布局还原', () => {
       '机器',
       '记录时间',
       '处理状态',
-      '处理时间',
+      '更新时间',
     ])
     expect(dialog.findAll('.abnormal-detail-summary dd').map((value) => value.text())).toEqual([
       '一号皮带机',
-      formatDate(event.created_at),
+      formatDate(event.create_time),
       '待处理',
-      '—',
+      formatDate(event.update_time),
     ])
     expect(dialog.findAll('.abnormal-detail-identifiers dt').map((label) => label.text())).toEqual([
-      '事件 ID',
+      '异常编号',
       '机器 ID',
       '周期编号',
+      '补充信息',
     ])
     expect(
       dialog
@@ -350,13 +357,55 @@ describe('异常页布局还原', () => {
     expect(wrapper.find('.notice.success').exists()).toBe(false)
   })
 
+  it.each([
+    ['source-start-31', 'OCR 阶段：execution'],
+    [null, null],
+  ])('详情按已有字段显示来源事件和补充信息：%s', async (sourceEventId, additionalDetail) => {
+    // 为当前详情提供明确的来源事件和补充文本。
+    const defaultRespond = respond
+    const structuredEvent = {
+      ...event,
+      event_id: sourceEventId,
+      detail: additionalDetail,
+    }
+    respond = (url) =>
+      url.pathname === '/api/v1/abnormal-events/31'
+        ? success({ event: structuredEvent })
+        : defaultRespond(url)
+
+    // 打开详情并核对可选信息只在字段有值时显示。
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.get('[role="dialog"]')
+    const labels = dialog.findAll('dt').map((label) => label.text())
+    if (sourceEventId) {
+      expect(labels).toContain('来源事件 ID')
+      expect(dialog.text()).toContain(sourceEventId)
+      expect(labels).toContain('补充信息')
+      expect(dialog.text()).toContain(additionalDetail)
+    } else {
+      expect(labels).not.toContain('来源事件 ID')
+      expect(labels).not.toContain('补充信息')
+    }
+    expect(labels).toContain('异常编号')
+    expect(labels).toContain('更新时间')
+  })
+
   it('机器级事件保留空 RuntimeCycle 提示，复制失败仍可查看技术详情', async () => {
     const defaultRespond = respond
     const machineEvent = {
       ...event,
       machine_id: '',
       cycle_id: null,
-      payload_json: '{broken payload',
+      event_type: null,
+      event_id: null,
+      detail: '串口超时',
+      frequency_meter_serial: null,
+      frequency_value_hz: null,
+      capacity: null,
+      occupied: null,
     }
     respond = (url) =>
       url.pathname === '/api/v1/abnormal-events/31'

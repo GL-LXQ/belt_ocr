@@ -1,3 +1,4 @@
+import { AbnormalHandlingStatus } from '../lib/types'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
 import PaginationBar from '../components/PaginationBar.vue'
@@ -31,12 +32,18 @@ const event = {
   abnormal_event_id: 31,
   machine_id: '1',
   cycle_id: 'session-31',
-  created_at: 1791021600,
-  handled_at: null,
+  create_time: 1791021600,
+  update_time: 1791021600,
+  handling_status: AbnormalHandlingStatus.PENDING,
   traceback_text: 'Traceback: 现场堆栈',
   reason: '原始记录',
-  payload_json: '{"raw":true}',
-  payload_summary: '',
+  event_type: null,
+  event_id: null,
+  detail: '串口超时',
+  frequency_meter_serial: null,
+  frequency_value_hz: null,
+  capacity: null,
+  occupied: null,
 }
 const cases = [
   {

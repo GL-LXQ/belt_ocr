@@ -1,10 +1,16 @@
+import { AbnormalHandlingStatus } from '../lib/types'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, nextTick, ref, type Component } from 'vue'
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import { configureApi } from '../lib/api'
 import { formatDate } from '../lib/format'
-import { connection, runtime, monitoringRequestPending, runtimeError } from '../composables/useRuntime'
+import {
+  connection,
+  runtime,
+  monitoringRequestPending,
+  runtimeError,
+} from '../composables/useRuntime'
 import type { AbnormalEvent, Configuration, Machine, CycleRecord, Snapshot } from '../lib/types'
 import HistoryView from './HistoryView.vue'
 import MachinesView from './MachinesView.vue'
@@ -1200,14 +1206,20 @@ describe('异常页面工作流', () => {
     vi.stubGlobal('navigator', { clipboard: { writeText } })
     const event: AbnormalEvent = {
       abnormal_event_id: 31,
-      created_at: 1791021600,
-      handled_at: null,
+      create_time: 1791021600,
+      update_time: 1791021600,
+      handling_status: AbnormalHandlingStatus.PENDING,
       traceback_text: 'Traceback: 完整现场\nValueError: 失败\n',
       machine_id: '1',
       cycle_id: 'session/with spaces',
       reason: '设备通信超时',
-      payload_json: '{"raw":  [1,2], "preserve":"空格"}',
-      payload_summary: '串口超时',
+      event_type: null,
+      event_id: null,
+      detail: '串口超时',
+      frequency_meter_serial: null,
+      frequency_value_hz: null,
+      capacity: null,
+      occupied: null,
     }
     respond = (url) => {
       if (url.pathname === '/api/v1/abnormal-events/machines')
@@ -1262,13 +1274,20 @@ describe('异常页面工作流', () => {
     })
     const event: AbnormalEvent = {
       abnormal_event_id: 8,
-      created_at: 1791021600,
-      handled_at: null,
+      create_time: 1791021600,
+      update_time: 1791021600,
+      handling_status: AbnormalHandlingStatus.PENDING,
       traceback_text: 'Traceback: 完整现场\nValueError: 失败\n',
       machine_id: '1',
       cycle_id: null,
       reason: '无法解析',
-      payload_json: '{broken payload',
+      event_type: null,
+      event_id: null,
+      detail: '串口超时',
+      frequency_meter_serial: null,
+      frequency_value_hz: null,
+      capacity: null,
+      occupied: null,
     }
     respond = (url) => {
       if (url.pathname.endsWith('/machines')) return createResponse({ machine_ids: ['1'] })
@@ -1651,9 +1670,7 @@ describe('实时页面排版与刷新', () => {
       '启动监测',
     ])
     expect(wrapper.find('.machine-workspace > .machine-scroll > .machine-grid').exists()).toBe(true)
-    expect(wrapper.find('.machine-workspace > .detail-scroll > .cycle-detail').exists()).toBe(
-      true,
-    )
+    expect(wrapper.find('.machine-workspace > .detail-scroll > .cycle-detail').exists()).toBe(true)
     const cards = wrapper.findAll('.machine-card')
     expect(cards).toHaveLength(2)
     expect(cards[0].get('.camera-status').text()).toBe('相机已连接')

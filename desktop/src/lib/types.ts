@@ -86,16 +86,26 @@ export interface RecordFilters {
   text_match_mode: string
   text_length: string
 }
+export enum AbnormalHandlingStatus {
+  PENDING = 'pending',
+  HANDLED = 'handled',
+}
 export interface AbnormalEvent {
   abnormal_event_id: number
-  created_at: number
-  handled_at: number | null
+  create_time: number
+  update_time: number
   machine_id: string
   cycle_id: string | null
+  event_type: string | null
+  event_id: string | null
   reason: string
+  detail: string | null
+  frequency_meter_serial: string | null
+  frequency_value_hz: number | null
+  capacity: number | null
+  occupied: number | null
+  handling_status: AbnormalHandlingStatus
   traceback_text?: string | null
-  payload_json: string
-  payload_summary?: string
 }
 export interface EvidenceImage {
   image_id: string

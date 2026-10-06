@@ -2,7 +2,6 @@
 
 from datetime import datetime
 import io
-import json
 import logging
 import sqlite3
 from types import SimpleNamespace
@@ -170,7 +169,9 @@ def test_write_and_close_failures_do_not_escape(runtime_handler, monkeypatch, ca
     assert runtime_handler.stream is None
 
 
-def test_abnormal_event_log_uses_insert_time_across_midnight(runtime_handler, tmp_path, monkeypatch, caplog):
+def test_abnormal_event_log_uses_insert_time_across_midnight(
+    runtime_handler, tmp_path, monkeypatch, caplog
+):
     """验证异常入库跨午夜后仍按记录时间写入定位日志。
 
     Args:
@@ -186,7 +187,9 @@ def test_abnormal_event_log_uses_insert_time_across_midnight(runtime_handler, tm
     database_path = tmp_path / "events.sqlite3"
     with sqlite3.connect(database_path) as connection:
         AbnormalEventRepo.initialize_schema(connection)
-    database = Database(SimpleNamespace(database_path=database_path, recovery_path=database_path))
+    database = Database(
+        SimpleNamespace(database_path=database_path, recovery_path=database_path)
+    )
     original_insert = database.abnormal_event_repo.insert
     created_at = datetime(2026, 10, 5, 23, 59, 59, 999000).timestamp()
     following_time = datetime(2026, 10, 6, 0, 0, 0, 2000).timestamp()
@@ -213,22 +216,31 @@ def test_abnormal_event_log_uses_insert_time_across_midnight(runtime_handler, tm
         "OCR 识别超时",
         machine_id="1",
         cycle_id="session-test",
-        payload={"secret_payload": "大段数据"},
+        detail="大段补充信息",
         traceback_text="Traceback: 仅保存在详情中的技术内容",
     )
     saved_event = database.abnormal_event_repo.get_event(abnormal_event_id)
-    assert saved_event["created_at"] == created_at
+    assert saved_event["create_time"] == created_at
     assert saved_event["traceback_text"] == "Traceback: 仅保存在详情中的技术内容"
     assert abnormal_event_id == 1
 
     # 定位信息落在记录日期，完整 payload 只保存在数据库。
     log_text = (tmp_path / "2026-10-05.log").read_text(encoding="utf-8")
-    for field in ["abnormal_event_id=1", "machine_id=1", "cycle_id=session-test", "原因：OCR 识别超时"]:
+    for field in [
+        "abnormal_event_id=1",
+        "machine_id=1",
+        "cycle_id=session-test",
+        "原因：OCR 识别超时",
+    ]:
         assert field in log_text
     assert "secret_payload" not in log_text
     assert "仅保存在详情中的技术内容" not in log_text
-    assert "abnormal_event_id" not in (tmp_path / "2026-10-06.log").read_text(encoding="utf-8")
-    event_record = next(record for record in caplog.records if "abnormal_event_id=" in record.msg)
+    assert "abnormal_event_id" not in (tmp_path / "2026-10-06.log").read_text(
+        encoding="utf-8"
+    )
+    event_record = next(
+        record for record in caplog.records if "abnormal_event_id=" in record.msg
+    )
     assert event_record.created == created_at
     assert event_record.msecs == pytest.approx((created_at - int(created_at)) * 1000)
 
@@ -264,14 +276,18 @@ def test_event_reason_summary_preserves_database_content(tmp_path, caplog):
     database_path = tmp_path / "events.sqlite3"
     with sqlite3.connect(database_path) as connection:
         AbnormalEventRepo.initialize_schema(connection)
-    database = Database(SimpleNamespace(database_path=database_path, recovery_path=database_path))
+    database = Database(
+        SimpleNamespace(database_path=database_path, recovery_path=database_path)
+    )
     remote_traceback = 'Traceback (most recent call last):\n  File "worker.py", line 10\nRuntimeError: 模型执行失败\n'
     reason = f"OCR recognition 故障：{('error', remote_traceback)}"
-    payload = {"original_error": reason}
+    detail = "额外的故障排查信息"
 
     # 保存真实记录并核对日志摘要。
     caplog.set_level(logging.INFO)
-    event_id = database.save_abnormal_event(reason, machine_id="1", cycle_id="test-cycle", payload=payload)
+    event_id = database.save_abnormal_event(
+        reason, machine_id="1", cycle_id="test-cycle", detail=detail
+    )
     message = caplog.records[-1].getMessage()
     assert message.endswith("原因：RuntimeError: 模型执行失败")
     assert "Traceback" not in message and "worker.py" not in message
@@ -279,11 +295,12 @@ def test_event_reason_summary_preserves_database_content(tmp_path, caplog):
 
     # 直接读取数据库，确认日志整理没有改写数据。
     with sqlite3.connect(database_path) as connection:
-        saved_reason, saved_payload = connection.execute(
-            "SELECT reason, payload_json FROM abnormal_events WHERE abnormal_event_id = ?", (event_id,)
+        saved_reason, saved_detail = connection.execute(
+            "SELECT reason, detail FROM abnormal_events WHERE abnormal_event_id = ?",
+            (event_id,),
         ).fetchone()
     assert saved_reason == reason
-    assert json.loads(saved_payload) == payload
+    assert saved_detail == detail
     assert summarize_log_reason("第一行\n第二行") == "第一行；第二行"
     assert summarize_log_reason("长" * 301) == "长" * 300 + "…"
 

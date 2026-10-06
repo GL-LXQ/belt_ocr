@@ -391,7 +391,8 @@ async def test_overflow_worker_discards_fifo_before_slow_failure_cleanup(event_r
 @pytest.mark.asyncio
 @pytest.mark.parametrize("background_kind", ["cycle", "delivery", "refusal_audit"])
 async def test_idle_waits_for_background_work_without_active_cycle(
-    event_runtime: SystemRuntime, background_kind: str,
+    event_runtime: SystemRuntime,
+    background_kind: str,
 ) -> None:
     """确认现场空闲时仍等待所有后台周期和实际任务。
 
@@ -410,21 +411,25 @@ async def test_idle_waits_for_background_work_without_active_cycle(
     release = asyncio.Event()
     background_task = asyncio.create_task(release.wait())
     cycle = Cycle(
-        cycle_id="background", machine_id="1", camera_serial="camera-1",
-        frequency_meter_serial="meter-1", capture_id="capture-1",
-        start_time="2026-10-03T00:00:00+00:00", capture_start_time=0.0,
-        capture_stop_time=1.0, state=CycleState.FAILED,
+        cycle_id="background",
+        machine_id="1",
+        camera_serial="camera-1",
+        frequency_meter_serial="meter-1",
+        capture_id="capture-1",
+        start_time="2026-10-03T00:00:00+00:00",
+        capture_start_time=0.0,
+        capture_stop_time=1.0,
+        state=CycleState.FAILED,
     )
 
     # 分别模拟尚未完成的识别、采集结果发送和启动拒绝记录写入。
     if background_kind == "cycle":
         machine.cycle_contexts[cycle.cycle_id] = CycleContext(
-            cycle, recognition_task=background_task,
+            cycle,
+            recognition_task=background_task,
         )
         background_task.add_done_callback(
-            lambda task: machine.handle_recognition_task_finished(
-                task, cycle.cycle_id
-            )
+            lambda task: machine.handle_recognition_task_finished(task, cycle.cycle_id)
         )
     elif background_kind == "delivery":
         machine.camera.unfinished_delivery_tasks.add(background_task)
@@ -435,7 +440,7 @@ async def test_idle_waits_for_background_work_without_active_cycle(
             lambda task: machine.handle_delivery_finished(task, cycle.cycle_id)
         )
     else:
-        machine.rejected_start_audit_task = background_task
+        machine.rejected_start_audit_tasks.add(background_task)
         background_task.add_done_callback(machine.handle_rejected_start_audit_finished)
 
     # 没有现场活动周期时，等待也不能提前完成。

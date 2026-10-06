@@ -202,9 +202,17 @@ async def test_io_recovery_only_uses_first_read_as_baseline(
             返回示例：
                 None  # 事件已登记且机器复位标志已更新
         """
+        # 恢复基线只同步复位状态，不计作启动或关闭业务事件。
+        if event_type == EventType.IO_BASELINE_RECEIVED:
+            machine.apply_io_baseline(payload)
+            return
+
+        # 模拟机器 worker 按顺序处理业务事件。
         delivered_events.append(event_type)
         if event_type == EventType.MACHINE_STARTED:
-            machine.active_cycle = SimpleNamespace(capture_stop_time=None)
+            machine.active_cycle = SimpleNamespace(
+                cycle_id="test-cycle", capture_stop_time=None,
+            )
         elif event_type == EventType.IO_INTERRUPTED:
             machine.active_cycle = None
             machine.waiting_cycle_reset = True
@@ -216,7 +224,9 @@ async def test_io_recovery_only_uses_first_read_as_baseline(
         read_discrete_inputs=read_discrete_inputs,
         disconnect=AsyncMock(),
     )
-    runtime.send_signal = record_signal
+    runtime.publish_event = lambda event: record_signal(
+        event.event_type, event.machine_id, event.payload,
+    )
     runtime.enqueue_machine_signal = record_signal
     await asyncio.wait_for(runtime.listen_io(), timeout=1)
     assert delivered_events == [

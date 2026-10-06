@@ -169,7 +169,7 @@ class SystemRuntime:
             str(error),
             machine_id=error.machine_id or "",
             cycle_id=error.cycle_id,
-            payload={"phase": error.phase},
+            detail=f"OCR 阶段：{error.phase}",
             traceback_text=error.traceback_text,
         )
 
@@ -538,35 +538,44 @@ class SystemRuntime:
                     )
                     io_failure_reported = True
 
-                # 清空旧 DI 状态。
-                self.io_previous_states.clear()
+                    # 清空旧 DI 状态，恢复后的首份有效数据重新建立基线。
+                    self.io_previous_states.clear()
 
-                # 同时向所有未关闭的机器周期发送中断信号。
-                async with asyncio.TaskGroup() as signal_tasks:
+                    # 每次中断仅投递一次，保留原周期身份且不等待业务回执。
                     for machine_id, machine in self.machines.items():
                         cycle = machine.active_cycle
-                        # 中断会写入关闭时间，此判断同时保证一次断线只通知一次。
                         if cycle is not None and cycle.capture_stop_time is None:
-                            signal_tasks.create_task(self.send_signal(EventType.IO_INTERRUPTED, machine_id))
+                            await self.publish_event(RuntimeEvent(
+                                EventType.IO_INTERRUPTED,
+                                machine_id,
+                                cycle_id=cycle.cycle_id,
+                            ))
 
                 # 按重连间隔等待下一轮读取。
                 await asyncio.sleep(self.config.modbus_reconnect_interval_ms / 1000)
                 continue
 
             # 收到完整 DI 数据时提示通信恢复。
-            if io_failure_reported and len(states) >= input_count:
+            recovery_baseline = io_failure_reported and len(states) >= input_count
+            if recovery_baseline:
                 logger.info("IO通信已恢复，端口：%s", self.config.modbus_serial_port)
                 io_failure_reported = False
 
             # 处理有效状态后按正常轮询间隔等待。
-            await self.handle_io_states(states)
+            await self.handle_io_states(states, recovery_baseline=recovery_baseline)
             await asyncio.sleep(self.config.modbus_poll_interval_ms / 1000)
 
-    async def handle_io_states(self, states: list[bool]) -> None:
+    async def handle_io_states(
+        self,
+        states: list[bool],
+        *,
+        recovery_baseline: bool = False,
+    ) -> None:
         """把当前 DI 状态保存为基线或转换为启动和关闭信号。
 
         Args:
             states: 从 Modbus 起始地址返回的零基 DI 状态列表。
+            recovery_baseline: 是否将通信恢复后的首份状态按机器 FIFO 投递。
 
         Returns:
             返回示例：
@@ -586,9 +595,16 @@ class SystemRuntime:
             current_state = bool(states[channel])
             previous_state = self.io_previous_states.get(channel)
 
-            # 首次有效状态只更新机器复位标志。
+            # 恢复基线进入 FIFO；启动后的首次基线直接初始化复位标志。
             if previous_state is None:
-                machine.apply_io_baseline(current_state)
+                if recovery_baseline:
+                    await self.publish_event(RuntimeEvent(
+                        EventType.IO_BASELINE_RECEIVED,
+                        machine_id,
+                        payload=current_state,
+                    ))
+                else:
+                    machine.apply_io_baseline(current_state)
 
                 # 记录本机 DI 初始状态。
                 logger.info(
@@ -596,7 +612,7 @@ class SystemRuntime:
                     machine_id,
                     channel,
                     "OPEN" if current_state else "CLOSED",
-                    "等待现场关闭复位" if machine.waiting_cycle_reset else "无需等待现场关闭复位",
+                    "等待现场关闭复位" if current_state else "无需等待现场关闭复位",
                 )
 
             # 后续状态变化进入现有启动或关闭入口。
@@ -756,7 +772,19 @@ class SystemRuntime:
             await run_blocking_operation(
                 self.database.save_abnormal_event,
                 "未知机器",
-                event,
+                machine_id=event.machine_id,
+                cycle_id=event.cycle_id,
+                event_type=(
+                    event.event_type
+                    if isinstance(event.event_type, EventType)
+                    else None
+                ),
+                event_id=event.event_id,
+                detail=(
+                    f"未知事件类型：{event.event_type}"
+                    if not isinstance(event.event_type, EventType)
+                    else None
+                ),
                 traceback_text=event.traceback_text,
             )
             logger.warning("隔离未知机器事件 machine_id=%s", event.machine_id)
