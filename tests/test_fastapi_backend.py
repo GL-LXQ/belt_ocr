@@ -10,6 +10,8 @@ from fastapi.routing import iter_route_contexts
 import pytest
 
 from src.api.app import create_app
+from src.config_util import AppConfig, read_configuration_settings
+from src.database import Database
 from src.enums import AbnormalHandlingStatus
 from src.runtime.hardware_lock import HardwareOwnershipLock
 
@@ -51,6 +53,137 @@ def api_client(configuration_directory: Path):
     application = create_app(configuration_directory, token=TOKEN)
     with TestClient(application, base_url="http://127.0.0.1", client=("127.0.0.1", 51000)) as client:
         yield client
+
+
+def test_api_initialization_enables_wal(api_client):
+    """验证 API 首次创建业务数据库后已持久启用 WAL。
+
+    Args:
+        api_client: 首次启动且使用临时数据库的回环客户端。
+
+    Returns:
+        返回示例：
+            None  # 未启动监测时，独立连接已读取到 WAL 日志模式
+    """
+    # 确认 API 初始化后尚未创建监测运行时。
+    assert api_client.app.state.runtime_host.runtime is None
+
+    # 通过独立连接读取首次初始化后的持久日志模式。
+    record_service = api_client.app.state.cycle_record_service
+    database_path = record_service.cycle_record_repo.database_path
+    with closing(sqlite3.connect(database_path)) as connection:
+        assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+
+def test_api_review_succeeds_during_history_read_transaction(api_client):
+    """验证 API 首次初始化后，历史读事务不阻塞真实人工复核。
+
+    Args:
+        api_client: 首次启动且使用真实业务服务的回环客户端。
+
+    Returns:
+        返回示例：
+            None  # 复核已提交，未结束的历史读事务仍保留原始快照
+    """
+    # 在 API 创建的业务库中准备待复核记录。
+    record_service = api_client.app.state.cycle_record_service
+    database_path = record_service.cycle_record_repo.database_path
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO cycle_records "
+            "(cycle_id, machine_id, start_time, finish_time, recognized_lines, "
+            "evidence_directory, needs_review) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "wal-review",
+                "1",
+                "2026-10-01T00:00:00+00:00",
+                "2026-10-01T00:01:00+00:00",
+                '["ABC"]',
+                "",
+                1,
+            ),
+        )
+
+    # 执行历史查询并保持真实读事务打开。
+    history_query = "SELECT reviewed_at FROM cycle_records WHERE cycle_id = ?"
+    with closing(sqlite3.connect(database_path)) as history_connection:
+        history_connection.execute("BEGIN")
+        original_review = history_connection.execute(history_query, ("wal-review",))
+        assert original_review.fetchone() == (None,)
+
+        # 通过 HTTP 入口在独立连接中提交真实复核写入。
+        response = api_client.post(
+            "/api/v1/records/wal-review/review",
+            json={},
+            headers=AUTH,
+        )
+        assert response.status_code == 200
+        assert response.json()["success"] is True
+        assert record_service.get_record("wal-review")["record"]["reviewed_at"]
+
+        # 核对原读事务仍打开，历史快照未混入已提交的复核结果。
+        assert history_connection.in_transaction
+        snapshot_review = history_connection.execute(history_query, ("wal-review",))
+        assert snapshot_review.fetchone() == (None,)
+
+        # 结束旧读事务后读取已提交的复核时间。
+        history_connection.rollback()
+        latest_review = history_connection.execute(history_query, ("wal-review",))
+        assert latest_review.fetchone()[0] is not None
+
+
+@pytest.mark.parametrize("initialization_entry", ["api", "runtime"])
+def test_business_database_reinitialization_preserves_wal(
+    api_client,
+    configuration_directory,
+    initialization_entry,
+):
+    """验证已有 WAL 业务库在历史读事务期间可由 API 或 Runtime 再次初始化。
+
+    Args:
+        api_client: 已完成首次初始化的回环客户端。
+        configuration_directory: 临时配置目录。
+        initialization_entry: 再次初始化业务数据库的入口。
+
+    Returns:
+        返回示例：
+            None  # 再次初始化正常完成，日志模式、业务数据和表结构保持不变
+    """
+    # 在已有业务库中写入机器记录。
+    machine_repository = api_client.app.state.machine_service.machine_repo
+    machine_repository.insert("WAL 机器", "camera-wal", "frequency-wal", enabled=False)
+    database_path = machine_repository.database_path
+
+    # 保存 WAL 业务库的完整结构和数据。
+    with closing(sqlite3.connect(database_path)) as history_connection:
+        assert history_connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        original_database = list(history_connection.iterdump())
+
+        # 查询业务数据并在再次初始化期间保持读事务。
+        history_connection.execute("BEGIN")
+        assert history_connection.execute("SELECT * FROM machine").fetchall()
+
+        # 通过正式 API 生命周期或 Runtime 数据库入口再次初始化。
+        if initialization_entry == "api":
+            application = create_app(configuration_directory, token=TOKEN)
+            with TestClient(
+                application,
+                base_url="http://127.0.0.1",
+                client=("127.0.0.1", 51001),
+            ) as repeated_client:
+                response = repeated_client.get("/api/v1/machines", headers=AUTH)
+                assert response.status_code == 200
+        else:
+            settings = read_configuration_settings(configuration_directory)
+            configuration = AppConfig(**settings)
+            with closing(Database(configuration)) as database:
+                database.initialize()
+        assert history_connection.in_transaction
+
+        # 从独立连接核对再次初始化后的日志模式、结构和业务数据。
+        with closing(sqlite3.connect(database_path)) as connection:
+            assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+            assert list(connection.iterdump()) == original_database
 
 
 def test_health_requires_token_and_trusted_origin(api_client):

@@ -115,8 +115,16 @@ def create_app(
                 if machine_service is None or cycle_record_service is None:
                     database_path.parent.mkdir(parents=True, exist_ok=True)
                     with closing(sqlite3.connect(database_path)) as connection, connection:
+                        # 在业务库初始化时开启 WAL 日志模式。
+                        connection.execute("PRAGMA journal_mode=WAL")
+
+                        # 将建表和历史数据迁移放入同一事务。
                         connection.execute("BEGIN IMMEDIATE")
+
+                        # 创建机器信息表。
                         MachineRepo.create_table(connection)
+
+                        # 创建周期记录表并执行结构迁移。
                         CycleRecordRepo.initialize_schema(connection)
 
                 # 初始化异常事件服务使用的运行数据库表。
