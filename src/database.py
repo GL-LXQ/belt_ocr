@@ -157,7 +157,7 @@ class Database:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA synchronous=FULL")
             with connection:
-                self.abnormal_event_repo.create_table(connection)
+                self.abnormal_event_repo.initialize_schema(connection)
 
         # 保持本次运行的运行库连接。
         self.anchor_connection = sqlite3.connect(runtime_database_path, check_same_thread=False)
@@ -182,7 +182,7 @@ class Database:
             self.machine_repo.create_table(connection)
 
             # 创建周期结果表并补齐复核字段和查询索引。
-            CycleRecordRepo.create_table(connection)
+            CycleRecordRepo.initialize_schema(connection)
 
     def write_cycle_record(self, record: CycleRecord) -> None:
         """在事务中幂等写入本轮周期记录，并重试一次写锁竞争。

@@ -61,7 +61,7 @@ def handling_repo(tmp_path: Path) -> AbnormalEventRepo:
     """
     database_path = tmp_path / "handling.sqlite3"
     with closing(sqlite3.connect(database_path)) as connection, connection:
-        AbnormalEventRepo.create_table(connection)
+        AbnormalEventRepo.initialize_schema(connection)
     return AbnormalEventRepo(database_path)
 
 
@@ -126,8 +126,8 @@ def test_old_schema_migration_preserves_rows_and_can_repeat(tmp_path: Path, has_
         )
         if has_handled_column:
             connection.execute("ALTER TABLE abnormal_events ADD COLUMN handled_at REAL")
-        AbnormalEventRepo.create_table(connection)
-        AbnormalEventRepo.create_table(connection)
+        AbnormalEventRepo.initialize_schema(connection)
+        AbnormalEventRepo.initialize_schema(connection)
 
         # 核对新增字段的类型、空值约束以及原有索引。
         columns = connection.execute("PRAGMA table_info(abnormal_events)").fetchall()
@@ -164,7 +164,7 @@ def test_old_schema_migration_preserves_rows_and_can_repeat(tmp_path: Path, has_
     # 再次初始化不能清除已完成的人工处理标记。
     repository.set_handling_status(41, "handled", 200.0)
     with closing(sqlite3.connect(database_path)) as connection, connection:
-        AbnormalEventRepo.create_table(connection)
+        AbnormalEventRepo.initialize_schema(connection)
     assert repository.get_event(41)["handled_at"] == 200.0
     assert len(repository.list_events()) == 2
 

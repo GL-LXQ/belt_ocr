@@ -38,7 +38,7 @@ def cycle_source(tmp_path: Path) -> tuple[Path, Path]:
     cycle_directory.mkdir(parents=True)
     with closing(sqlite3.connect(database_path)) as connection, connection:
         MachineRepo.create_table(connection)
-        CycleRecordRepo.create_table(connection)
+        CycleRecordRepo.initialize_schema(connection)
         connection.execute(
             "INSERT INTO machine (id, machine_name, camera_serial, frequency_meter_serial) "
             "VALUES (1, '皮带机一', 'camera-1', 'frequency-1')"

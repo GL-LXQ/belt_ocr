@@ -145,7 +145,7 @@ def create_machine(
 
     # 创建异常事件测试表。
     with sqlite3.connect(config.recovery_path) as connection:
-        database.abnormal_event_repo.create_table(connection)
+        database.abnormal_event_repo.initialize_schema(connection)
 
     encoding_threads = []
 

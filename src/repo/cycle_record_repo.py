@@ -43,8 +43,8 @@ class CycleRecordRepo:
         self.database_path = database_path
 
     @staticmethod
-    def create_table(connection: sqlite3.Connection) -> None:
-        """在现有连接中创建周期结果表并补齐复核字段和查询索引。
+    def initialize_schema(connection: sqlite3.Connection) -> None:
+        """初始化周期结果表，迁移旧结构和载荷并补齐字段与索引。
 
         Args:
             connection: 业务数据库初始化连接。
@@ -75,31 +75,8 @@ class CycleRecordRepo:
             connection.execute("ALTER TABLE measurement_records RENAME TO cycle_records")
             connection.execute("ALTER TABLE cycle_records RENAME COLUMN session_id TO cycle_id")
 
-            # 逐条读取历史记录，只修改频率明细对象的周期归属字段。
-            with closing(connection.execute("SELECT cycle_id, measurement_frequencies FROM cycle_records")) as records:
-                for cycle_id, frequency_json in records:
-                    try:
-                        measurements = json.loads(frequency_json)
-                        if not isinstance(measurements, list) or any(
-                            not isinstance(item, dict) for item in measurements
-                        ):
-                            raise ValueError("频率明细必须是对象列表")
-                        changed = False
-                        for measurement in measurements:
-                            if "session_id" in measurement:
-                                if "cycle_id" in measurement:
-                                    raise ValueError("频率明细身份字段冲突")
-                                measurement["cycle_id"] = measurement.pop("session_id")
-                                changed = True
-                    except (ValueError, TypeError) as error:
-                        raise ValueError(f"周期 {cycle_id} 的频率明细迁移失败：{error}") from error
-
-                    # 使用正式写入的序列化格式保存已修改明细。
-                    if changed:
-                        connection.execute(
-                            "UPDATE cycle_records SET measurement_frequencies=? WHERE cycle_id=?",
-                            (json.dumps(measurements, ensure_ascii=False, sort_keys=True), cycle_id),
-                        )
+            # 迁移历史载荷。
+            CycleRecordRepo.migrate_frequency_payloads(connection)
 
             # 移除旧名称索引，后续按原列顺序建立新索引。
             connection.execute("DROP INDEX IF EXISTS idx_measurement_records_finish_session")
@@ -146,6 +123,70 @@ class CycleRecordRepo:
             CREATE INDEX IF NOT EXISTS idx_cycle_records_machine_finish_cycle
             ON cycle_records (machine_id, finish_time DESC, cycle_id DESC)
         """)
+
+    @staticmethod
+    def migrate_frequency_payloads(connection: sqlite3.Connection) -> None:
+        """分批迁移历史频率明细中的周期归属字段。
+
+        Args:
+            connection: 已开启迁移事务的数据库连接。
+
+        Returns:
+            返回示例：
+                None  # 历史载荷已迁移，事务仍由调用方提交或回滚
+        """
+        # 从首条历史记录开始分页。
+        last_record_rowid = None
+        while True:
+            # 按稳定行号读取下一批完整载荷。
+            query = "SELECT rowid, cycle_id, measurement_frequencies FROM cycle_records"
+            parameters = ()
+            if last_record_rowid is not None:
+                query += " WHERE rowid > ?"
+                parameters = (last_record_rowid,)
+            query += " ORDER BY rowid LIMIT 16"
+
+            # 读完本批并关闭查询游标。
+            with closing(connection.execute(query, parameters)) as records:
+                record_batch = records.fetchall()
+            if not record_batch:
+                break
+
+            # 只修改频率明细对象的周期归属字段。
+            for record_rowid, cycle_id, frequency_json in record_batch:
+                try:
+                    measurements = json.loads(frequency_json)
+                    if not isinstance(measurements, list) or any(
+                        not isinstance(item, dict) for item in measurements
+                    ):
+                        raise ValueError("频率明细必须是对象列表")
+
+                    # 将旧周期字段替换为正式字段。
+                    changed = False
+                    for measurement in measurements:
+                        if "session_id" in measurement:
+                            if "cycle_id" in measurement:
+                                raise ValueError("频率明细身份字段冲突")
+                            measurement["cycle_id"] = measurement.pop("session_id")
+                            changed = True
+                except (ValueError, TypeError) as error:
+                    raise ValueError(f"周期 {cycle_id} 的频率明细迁移失败：{error}") from error
+
+                # 使用正式写入的序列化格式保存已修改明细。
+                if changed:
+                    serialized_measurements = json.dumps(
+                        measurements,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    )
+                    connection.execute(
+                        "UPDATE cycle_records SET measurement_frequencies=? "
+                        "WHERE cycle_id=?",
+                        (serialized_measurements, cycle_id),
+                    )
+
+            # 从本批最后一条记录之后继续读取。
+            last_record_rowid = record_batch[-1][0]
 
     @staticmethod
     def serialize_record_values(record: CycleRecord) -> tuple[str | int | float | None, ...]:

@@ -185,7 +185,7 @@ def test_abnormal_event_log_uses_insert_time_across_midnight(runtime_handler, tm
     # 创建独立异常表及数据库对象。
     database_path = tmp_path / "events.sqlite3"
     with sqlite3.connect(database_path) as connection:
-        AbnormalEventRepo.create_table(connection)
+        AbnormalEventRepo.initialize_schema(connection)
     database = Database(SimpleNamespace(database_path=database_path, recovery_path=database_path))
     original_insert = database.abnormal_event_repo.insert
     created_at = datetime(2026, 10, 5, 23, 59, 59, 999000).timestamp()
@@ -263,7 +263,7 @@ def test_event_reason_summary_preserves_database_content(tmp_path, caplog):
     # 创建独立异常表和包含远端堆栈的原始原因。
     database_path = tmp_path / "events.sqlite3"
     with sqlite3.connect(database_path) as connection:
-        AbnormalEventRepo.create_table(connection)
+        AbnormalEventRepo.initialize_schema(connection)
     database = Database(SimpleNamespace(database_path=database_path, recovery_path=database_path))
     remote_traceback = 'Traceback (most recent call last):\n  File "worker.py", line 10\nRuntimeError: 模型执行失败\n'
     reason = f"OCR recognition 故障：{('error', remote_traceback)}"

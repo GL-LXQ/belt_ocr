@@ -313,7 +313,7 @@ def test_evidence_directory_preserves_exact_record_identity(tmp_path, cycle_id, 
     database_path = tmp_path / "identity.sqlite3"
     with closing(sqlite3.connect(database_path)) as connection, connection:
         MachineRepo.create_table(connection)
-        CycleRecordRepo.create_table(connection)
+        CycleRecordRepo.initialize_schema(connection)
         for stored_cycle_id in ("session-one", " stored "):
             connection.execute(
                 "INSERT INTO cycle_records "

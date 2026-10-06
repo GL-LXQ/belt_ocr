@@ -117,13 +117,13 @@ def create_app(
                     with closing(sqlite3.connect(database_path)) as connection, connection:
                         connection.execute("BEGIN IMMEDIATE")
                         MachineRepo.create_table(connection)
-                        CycleRecordRepo.create_table(connection)
+                        CycleRecordRepo.initialize_schema(connection)
 
                 # 初始化异常事件服务使用的运行数据库表。
                 if abnormal_event_service is None:
                     recovery_path.parent.mkdir(parents=True, exist_ok=True)
                     with closing(sqlite3.connect(recovery_path)) as connection, connection:
-                        AbnormalEventRepo.create_table(connection)
+                        AbnormalEventRepo.initialize_schema(connection)
 
             # 发布数据库服务，注入的服务保持原实例。
             application.state.machine_service = machine_service or MachineService(MachineRepo(database_path))

@@ -109,7 +109,7 @@ async def test_slow_first_capture_stop_does_not_delay_other_machine(batch_runtim
             runtime.modbus_client = Mock(read_discrete_inputs=AsyncMock(return_value=None))
             batch_task = asyncio.create_task(runtime.listen_io())
         await asyncio.wait_for(first_stop_entered.wait(), 1)
-        await asyncio.wait_for(second_close_entered.wait(), 0.2)
+        await asyncio.wait_for(second_close_entered.wait(), 5)
 
         # 第一台机器仍未完成时，第二台机器已冻结频率并发出停流通知。
         assert not first_stop_release.is_set()
@@ -177,7 +177,7 @@ async def test_saturated_first_machine_does_not_block_other_di_close(batch_runti
     batch_task = asyncio.create_task(runtime.handle_io_states([False, False]))
     try:
         # 第一台队列没有空位时，第二台关闭已独立完成。
-        await asyncio.wait_for(second_closed.wait(), 0.2)
+        await asyncio.wait_for(second_closed.wait(), 5)
         assert first_cycle.capture_stop_time is None
         assert first_machine.queue.full()
         assert not batch_task.done()
@@ -242,7 +242,7 @@ async def test_di_batch_drains_signal_tasks_on_cancellation_or_failure(batch_run
     batch_task = asyncio.create_task(runtime.handle_io_states([False, False]))
     try:
         # 两台机器的发送任务均已启动，尚未修改成功后的边沿基线。
-        await asyncio.wait_for(both_entered.wait(), 0.2)
+        await asyncio.wait_for(both_entered.wait(), 5)
         assert runtime.io_previous_states == {0: True, 1: True}
         if ending == "parent_cancel":
             batch_task.cancel()

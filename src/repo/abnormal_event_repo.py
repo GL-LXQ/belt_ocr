@@ -11,8 +11,8 @@ class AbnormalEventRepo:
     """管理运行库中的异常事件记录。"""
 
     @staticmethod
-    def create_table(connection: sqlite3.Connection) -> None:
-        """创建异常事件表并保留已有数据。
+    def initialize_schema(connection: sqlite3.Connection) -> None:
+        """初始化异常事件表，迁移旧结构和载荷并补齐字段。
 
         Args:
             connection: 初始化流程提供的数据库连接。
@@ -30,36 +30,8 @@ class AbnormalEventRepo:
         if "session_id" in columns:
             connection.execute("ALTER TABLE abnormal_events RENAME COLUMN session_id TO cycle_id")
 
-            # 逐条读取历史事件，保留非 JSON 和未知结构，只迁移本项目定义的字段。
-            with closing(connection.execute("SELECT abnormal_event_id, payload_json FROM abnormal_events")) as events:
-                for abnormal_event_id, payload_json in events:
-                    try:
-                        payload = json.loads(payload_json)
-                    except (ValueError, TypeError):
-                        continue
-                    if not isinstance(payload, dict):
-                        continue
-                    changes = []
-                    if isinstance(payload.get("session_errors"), list):
-                        changes.append((payload, "session_errors", "cycle_errors"))
-                    if {"event_type", "machine_id", "event_id", "payload"} <= payload.keys():
-                        if "session_id" in payload:
-                            changes.append((payload, "session_id", "cycle_id"))
-                        frequency = payload["payload"]
-                        if payload["event_type"] == "FrequencyMeasured" and isinstance(frequency, dict):
-                            if {"session_id", "frequency_meter_serial", "value_hz"} <= frequency.keys():
-                                changes.append((frequency, "session_id", "cycle_id"))
-
-                    # 拒绝新旧字段冲突，并保存已迁移的事件内容。
-                    for target, old_key, new_key in changes:
-                        if new_key in target:
-                            raise ValueError(f"异常事件 {abnormal_event_id} 的周期字段冲突。")
-                        target[new_key] = target.pop(old_key)
-                    if changes:
-                        connection.execute(
-                            "UPDATE abnormal_events SET payload_json=? WHERE abnormal_event_id=?",
-                            (json.dumps(payload, ensure_ascii=False), abnormal_event_id),
-                        )
+            # 迁移历史载荷。
+            AbnormalEventRepo.migrate_event_payloads(connection)
 
         # 在初始化连接中创建异常事件表。
         connection.execute("""
@@ -84,6 +56,79 @@ class AbnormalEventRepo:
         # 为已有运行库补齐技术堆栈，历史记录保持为空。
         if "traceback_text" not in existing_columns:
             connection.execute("ALTER TABLE abnormal_events ADD COLUMN traceback_text TEXT")
+
+    @staticmethod
+    def migrate_event_payloads(connection: sqlite3.Connection) -> None:
+        """分批迁移历史异常事件中的周期字段。
+
+        Args:
+            connection: 已开启迁移事务的数据库连接。
+
+        Returns:
+            返回示例：
+                None  # 历史载荷已迁移，事务仍由调用方提交或回滚
+        """
+        # 从首条历史事件开始分页。
+        last_event_id = None
+        while True:
+            # 按稳定事件编号读取下一批完整载荷。
+            query = "SELECT abnormal_event_id, payload_json FROM abnormal_events"
+            parameters = ()
+            if last_event_id is not None:
+                query += " WHERE abnormal_event_id > ?"
+                parameters = (last_event_id,)
+            query += " ORDER BY abnormal_event_id LIMIT 16"
+
+            # 读完本批并关闭查询游标。
+            with closing(connection.execute(query, parameters)) as events:
+                event_batch = events.fetchall()
+            if not event_batch:
+                break
+
+            # 保留非 JSON 和未知结构，只迁移本项目定义的字段。
+            for abnormal_event_id, payload_json in event_batch:
+                try:
+                    payload = json.loads(payload_json)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+
+                # 收集本项目定义的周期字段变更。
+                changes = []
+                if isinstance(payload.get("session_errors"), list):
+                    changes.append((payload, "session_errors", "cycle_errors"))
+                event_fields = {"event_type", "machine_id", "event_id", "payload"}
+                if event_fields <= payload.keys():
+                    if "session_id" in payload:
+                        changes.append((payload, "session_id", "cycle_id"))
+                    frequency = payload["payload"]
+                    if (
+                        payload["event_type"] == "FrequencyMeasured"
+                        and isinstance(frequency, dict)
+                    ):
+                        frequency_fields = {
+                            "session_id",
+                            "frequency_meter_serial",
+                            "value_hz",
+                        }
+                        if frequency_fields <= frequency.keys():
+                            changes.append((frequency, "session_id", "cycle_id"))
+
+                # 拒绝新旧字段冲突，并保存已迁移的事件内容。
+                for target, old_key, new_key in changes:
+                    if new_key in target:
+                        raise ValueError(f"异常事件 {abnormal_event_id} 的周期字段冲突。")
+                    target[new_key] = target.pop(old_key)
+                if changes:
+                    connection.execute(
+                        "UPDATE abnormal_events SET payload_json=? "
+                        "WHERE abnormal_event_id=?",
+                        (json.dumps(payload, ensure_ascii=False), abnormal_event_id),
+                    )
+
+            # 从本批最后一条事件之后继续读取。
+            last_event_id = event_batch[-1][0]
 
     def __init__(self, database_path: Path):
         """保存运行数据库路径。

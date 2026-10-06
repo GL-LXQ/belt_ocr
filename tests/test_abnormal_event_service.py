@@ -41,7 +41,7 @@ def abnormal_event_service(tmp_path: Path) -> AbnormalEventService:
     # 创建现有表结构并写入目标记录与其他筛选记录。
     database_path = tmp_path / "measurements.recovery.sqlite3"
     with closing(sqlite3.connect(database_path)) as connection, connection:
-        AbnormalEventRepo.create_table(connection)
+        AbnormalEventRepo.initialize_schema(connection)
     abnormal_event_repo = AbnormalEventRepo(database_path)
     abnormal_event_repo.insert(
         100.0, "1", SESSION_ID, "OCR_TIMEOUT", '{"cycle_errors": ["OCR_TIMEOUT"]}'

@@ -22,9 +22,42 @@ from src.repo.cycle_record_repo import CycleRecordRepo
 from src.repo.machine_repo import MachineRepo
 
 
+class MigrationReadConnection(sqlite3.Connection):
+    """检查历史载荷更新前，上一条查询已读完或关闭。"""
+
+    history_cursor = None
+
+    def execute(self, statement, parameters=()):
+        """执行迁移 SQL，并检查读写语句的执行边界。
+
+        Args:
+            statement: 当前 SQL 语句。
+            parameters: 当前语句的绑定参数。
+
+        Returns:
+            返回示例：
+                sqlite3.Cursor(...)  # 当前语句的查询或更新结果
+        """
+        # 更新历史载荷前确认上一条查询没有剩余结果。
+        if statement.startswith("UPDATE") and self.history_cursor is not None:
+            try:
+                remaining_record = self.history_cursor.fetchone()
+            except sqlite3.ProgrammingError:
+                remaining_record = None
+            assert remaining_record is None, "历史载荷查询尚未读完就开始更新"
+
+        # 保存历史载荷查询的游标，其他语句正常执行。
+        cursor = super().execute(statement, parameters)
+        if statement.startswith("SELECT") and (
+            "measurement_frequencies" in statement or "payload_json" in statement
+        ):
+            self.history_cursor = cursor
+        return cursor
+
+
 @pytest.mark.parametrize("database_kind", ["cycles", "events"])
 def test_migration_keeps_history_payload_memory_bounded(legacy_databases, database_kind):
-    """逐条迁移历史 JSON，不同时保留全部历史载荷。
+    """分批迁移历史 JSON，覆盖非正数编号与分页间隙并限制内存。
 
     Args:
         legacy_databases: 含旧表的隔离双库。
@@ -41,27 +74,39 @@ def test_migration_keeps_history_payload_memory_bounded(legacy_databases, databa
         payload = json.dumps([{"session_id": "memory", "diagnostic": padding}])
         insert_sql = (
             "INSERT INTO measurement_records "
-            "(session_id, machine_id, start_time, finish_time, recognized_lines, "
-            "measurement_frequencies, evidence_directory) VALUES (?, '1', 'start', 'finish', '[]', ?, 'evidence')"
+            "(rowid, session_id, machine_id, start_time, finish_time, "
+            "recognized_lines, "
+            "measurement_frequencies, evidence_directory) "
+            "VALUES (?, ?, '1', 'start', 'finish', '[]', ?, 'evidence')"
         )
-        migrate = CycleRecordRepo.create_table
+        migrate = CycleRecordRepo.initialize_schema
         query_sql = "SELECT measurement_frequencies FROM cycle_records WHERE cycle_id LIKE 'memory-%'"
         expected_payload = [{"cycle_id": "memory", "diagnostic": padding}]
     else:
         database_path = legacy_databases.recovery_path
         payload = json.dumps({"session_errors": [padding]})
         insert_sql = (
-            "INSERT INTO abnormal_events (session_id, created_at, machine_id, reason, payload_json) "
-            "VALUES (?, 0, '1', 'memory', ?)"
+            "INSERT INTO abnormal_events "
+            "(abnormal_event_id, session_id, created_at, machine_id, "
+            "reason, payload_json) "
+            "VALUES (?, ?, 0, '1', 'memory', ?)"
         )
-        migrate = AbnormalEventRepo.create_table
+        migrate = AbnormalEventRepo.initialize_schema
         query_sql = "SELECT payload_json FROM abnormal_events WHERE cycle_id LIKE 'memory-%'"
         expected_payload = {"cycle_errors": [padding]}
 
     # 单独提交样例数据，只统计正式迁移阶段的 Python 内存。
     with closing(sqlite3.connect(database_path)) as connection, connection:
-        connection.executemany(insert_sql, ((f"memory-{number}", payload) for number in range(row_count)))
-    with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.executemany(
+            insert_sql,
+            (
+                (record_number * 10 - 2000, f"memory-{record_number}", payload)
+                for record_number in range(row_count)
+            ),
+        )
+    with closing(
+        sqlite3.connect(database_path, factory=MigrationReadConnection)
+    ) as connection, connection:
         tracemalloc.start()
         try:
             migrate(connection)
@@ -76,6 +121,60 @@ def test_migration_keeps_history_payload_memory_bounded(legacy_databases, databa
             migrated_count += 1
         assert migrated_count == row_count
         assert peak_memory < 2 * 1024 * 1024
+
+
+@pytest.mark.parametrize("database_kind", ["cycles", "events"])
+def test_later_payload_conflict_rolls_back_all_batches(legacy_databases, database_kind):
+    """后续批次出现字段冲突时回滚先前批次和结构迁移。
+
+    Args:
+        legacy_databases: 含旧表的隔离双库。
+        database_kind: 本次检查业务周期库或异常事件库。
+
+    Returns:
+        返回示例：
+            None  # 数据及表结构均恢复为迁移前状态
+    """
+    # 为两种旧表准备多批有效记录和末尾冲突记录。
+    if database_kind == "cycles":
+        database_path = legacy_databases.database_path
+        insert_sql = (
+            "INSERT INTO measurement_records "
+            "(session_id, machine_id, start_time, finish_time, recognized_lines, "
+            "measurement_frequencies, evidence_directory) "
+            "VALUES (?, '1', 'start', 'finish', '[]', ?, 'evidence')"
+        )
+        valid_payload = '[{"session_id": "history"}]'
+        conflict_payload = '[{"session_id": "history", "cycle_id": "conflict"}]'
+        initialize_schema = CycleRecordRepo.initialize_schema
+    else:
+        database_path = legacy_databases.recovery_path
+        insert_sql = (
+            "INSERT INTO abnormal_events "
+            "(session_id, created_at, machine_id, reason, payload_json) "
+            "VALUES (?, 0, '1', 'history', ?)"
+        )
+        valid_payload = '{"session_errors": ["history"]}'
+        conflict_payload = '{"session_errors": [], "cycle_errors": []}'
+        initialize_schema = AbnormalEventRepo.initialize_schema
+
+    # 提交测试数据并保存迁移前的完整 SQL 快照。
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.executemany(
+            insert_sql,
+            (
+                (f"history-{record_number}", valid_payload)
+                for record_number in range(48)
+            ),
+        )
+        connection.execute(insert_sql, ("conflict", conflict_payload))
+    with closing(sqlite3.connect(database_path)) as connection:
+        original_database = list(connection.iterdump())
+
+        # 整个迁移事务失败后，核对先前批次没有被单独提交。
+        with pytest.raises(ValueError, match="冲突"), connection:
+            initialize_schema(connection)
+        assert list(connection.iterdump()) == original_database
 
 
 @pytest.fixture
@@ -262,11 +361,11 @@ def test_business_migration_rolls_back_each_stage(legacy_databases, failure_poin
 
     with pytest.raises(sqlite3.OperationalError):
         with closing(sqlite3.connect(database_path, factory=FailingConnection)) as connection, connection:
-            CycleRecordRepo.create_table(connection)
+            CycleRecordRepo.initialize_schema(connection)
     with closing(sqlite3.connect(database_path)) as connection, connection:
         assert connection.execute("SELECT * FROM measurement_records").fetchall() == original
         assert not connection.execute("SELECT name FROM sqlite_master WHERE name='cycle_records'").fetchall()
-        CycleRecordRepo.create_table(connection)
+        CycleRecordRepo.initialize_schema(connection)
 
 
 @pytest.mark.parametrize("entry", ["database", "api"])
@@ -367,7 +466,7 @@ def test_conflicting_structures_are_not_merged(legacy_databases, conflict):
         original = list(connection.iterdump())
         with pytest.raises(ValueError, match="同时存在|身份列冲突"), connection:
             repository = AbnormalEventRepo if abnormal else CycleRecordRepo
-            repository.create_table(connection)
+            repository.initialize_schema(connection)
         assert list(connection.iterdump()) == original
 
 

@@ -58,7 +58,7 @@ def test_backend_module_identity_in_fresh_process(tmp_path: Path) -> None:
         repository = cycle_record_repo.CycleRecordRepo
         record_values = ("1", "start", "finish", "[]", None, "evidence", "[]", 0, None)
         with closing(sqlite3.connect(":memory:")) as connection, connection:
-            repository.create_table(connection)
+            repository.initialize_schema(connection)
             assert repository.insert_or_verify_record(connection, "session-1", record_values)
             try:
                 repository.insert_or_verify_record(connection, "session-1", ("2", *record_values[1:]))

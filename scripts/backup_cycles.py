@@ -306,7 +306,7 @@ def restore_backup(backup_directory: Path, destination: Path) -> Path:
         connection.execute("PRAGMA journal_mode=DELETE")
         with connection:
             # 只迁移已校验的恢复副本，并转换其清单身份字段。
-            CycleRecordRepo.create_table(connection)
+            CycleRecordRepo.initialize_schema(connection)
             if manifest["format_version"] == 1:
                 for item in manifest["records"]:
                     item["cycle_id"] = item.pop("session_id")
@@ -401,7 +401,7 @@ def create_backup(
             snapshot.execute("PRAGMA journal_mode=DELETE")
             # 将旧库快照迁移为新格式，不修改源业务库。
             with snapshot:
-                CycleRecordRepo.create_table(snapshot)
+                CycleRecordRepo.initialize_schema(snapshot)
     records, machine_count = read_snapshot_records(snapshot_path.resolve())
 
     # 为快照引用的每个证据目录记录备份路径，同一目录只复制一次。

@@ -157,14 +157,14 @@ def test_initialize_cycle_indexes(
 
     # 关闭旧库连接后初始化，再验证当前连接内的重复初始化。
     with closing(sqlite3.connect(database_path)) as connection, connection:
-        CycleRecordRepo.create_table(connection)
+        CycleRecordRepo.initialize_schema(connection)
         assert_cycle_indexes(connection)
-        CycleRecordRepo.create_table(connection)
+        CycleRecordRepo.initialize_schema(connection)
         assert_cycle_indexes(connection)
 
     # 重开连接后再次初始化并核对持久化字段和索引。
     with closing(sqlite3.connect(database_path)) as connection, connection:
-        CycleRecordRepo.create_table(connection)
+        CycleRecordRepo.initialize_schema(connection)
         assert_cycle_indexes(connection)
         columns = {
             column[1]

@@ -865,8 +865,8 @@ def test_existing_cycle_table_adds_review_columns_without_losing_records(
         )
 
         # 重复初始化已有测量表。
-        CycleRecordRepo.create_table(connection)
-        CycleRecordRepo.create_table(connection)
+        CycleRecordRepo.initialize_schema(connection)
+        CycleRecordRepo.initialize_schema(connection)
 
         # 读取初始化后的表字段。
         table_columns = connection.execute("PRAGMA table_info(cycle_records)")
