@@ -623,7 +623,7 @@ class SystemRuntime:
             # 登记未触发机器信号的有效状态。
             self.io_previous_states[channel] = current_state
 
-        # 逐个投递机器信号，入队失败时直接抛出原始故障。
+        # 逐个投递机器信号，单机队列满时隔离该机器并继续处理本批其它机器。
         for machine_id, channel, current_state in changed_signals:
             event_type = EventType.MACHINE_STARTED
             if not current_state:

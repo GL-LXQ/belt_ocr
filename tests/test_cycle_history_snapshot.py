@@ -185,6 +185,80 @@ def test_evidence_page_keeps_twelve_record_limit_and_combined_filters(
     ]
 
 
+def test_history_read_transaction_does_not_block_cycle_record_write(
+    history_database: tuple[Database, CycleRecord],
+) -> None:
+    """验证历史读事务保持打开时，另一线程的正式周期入库成功提交。
+
+    Args:
+        history_database: 含二十一条待复核记录的临时 WAL 数据库及首条记录。
+
+    Returns:
+        返回示例：
+            None  # 写入在读事务关闭前完成，旧快照不变，新查询可见新周期
+    """
+    # 读取已初始化的临时数据库配置。
+    database, sample_record = history_database
+    database_path = database.config.database_path
+
+    # 准备新的实时周期结果。
+    new_record = replace(
+        sample_record,
+        cycle_id="session-new",
+        finish_time="2026-10-02T08:02:00+00:00",
+        evidence_directory=database.config.evidence_directory / "session-new",
+    )
+
+    # 建立通过独立连接读取历史记录的服务。
+    service = CycleRecordService(CycleRecordRepo(database_path))
+
+    # 准备按历史分页顺序读取周期编号的真实查询。
+    history_query = (
+        "SELECT cycle_id FROM cycle_records "
+        "ORDER BY finish_time DESC, cycle_id DESC"
+    )
+
+    # 准备已有历史周期的预期顺序。
+    original_cycles = [
+        (f"session-{record_number:02}",) for record_number in reversed(range(21))
+    ]
+
+    # 为并发写入建立独立线程。
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        # 在写线程退出前释放历史读连接。
+        with closing(sqlite3.connect(database_path)) as history_connection:
+            # 用普通读事务和真实 SELECT 建立历史快照。
+            history_connection.execute("BEGIN")
+            original_rows = history_connection.execute(history_query).fetchall()
+            assert original_rows == original_cycles
+            assert history_connection.in_transaction
+
+            # 保持读连接打开，等待另一线程通过正式入口完成写入。
+            write_future = executor.submit(database.write_cycle_record, new_record)
+            assert write_future.result(timeout=2) is None
+            assert history_connection.in_transaction
+
+            # 正式写入返回后，原读事务仍读取最初的历史快照。
+            snapshot_rows = history_connection.execute(history_query).fetchall()
+            assert snapshot_rows == original_rows
+            assert (new_record.cycle_id,) not in snapshot_rows
+
+            # 在原读事务关闭前，通过独立查询核对新周期已实际提交。
+            saved_record = service.get_record(new_record.cycle_id)["record"]
+            assert saved_record["recognized_lines"] == new_record.recognized_lines
+            assert saved_record["finish_time"] == new_record.finish_time
+            assert saved_record["evidence_directory"] == str(
+                new_record.evidence_directory
+            )
+            assert history_connection.in_transaction
+
+    # 关闭旧读事务后，新的历史分页能够读取全部记录和新增周期。
+    latest_page = service.list_records(page_size=30)
+    latest_cycles = [(record["cycle_id"],) for record in latest_page["records"]]
+    assert latest_page["total"] == 22
+    assert latest_cycles == [(new_record.cycle_id,), *original_rows]
+
+
 @pytest.mark.parametrize("write_action", ["insert", "review", "review_into_empty_result"])
 def test_history_page_keeps_count_and_rows_in_one_snapshot(
     history_database: tuple[Database, CycleRecord],
