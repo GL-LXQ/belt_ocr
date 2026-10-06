@@ -7,6 +7,22 @@ import sys
 import traceback
 
 
+def report_log_io_error(message: str) -> None:
+    """向标准错误流报告日志故障，并忽略输出流自身的 I/O 故障。
+
+    Args:
+        message: 包含日志路径和故障原因的提示文字。
+
+    Returns:
+        None  # 提示已尝试输出，不可写或已关闭的标准错误流不会中断业务
+    """
+    # 输出故障提示，忽略标准错误流不可写或已关闭的异常。
+    try:
+        print(message, file=sys.stderr)
+    except (OSError, ValueError):
+        pass
+
+
 def format_exception_traceback(error: Exception) -> str | None:
     """格式化异常现场已有的完整 Python 堆栈。
 
@@ -66,7 +82,7 @@ class DailyLogHandler(logging.Handler):
             self.stream.write(self.format(record) + "\n")
             self.stream.flush()
         except OSError as error:
-            print(f"正式运行日志写入失败，文件：{log_path}，原因：{error}", file=sys.stderr)
+            report_log_io_error(f"正式运行日志写入失败，文件：{log_path}，原因：{error}")
 
     def close(self) -> None:
         """关闭正式日志文件并释放处理器资源。
@@ -85,7 +101,7 @@ class DailyLogHandler(logging.Handler):
                 try:
                     previous_stream.close()
                 except OSError as error:
-                    print(f"正式运行日志关闭失败，文件：{self.log_path}，原因：{error}", file=sys.stderr)
+                    report_log_io_error(f"正式运行日志关闭失败，文件：{self.log_path}，原因：{error}")
         finally:
             self.release()
             super().close()

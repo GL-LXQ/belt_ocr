@@ -27,7 +27,7 @@ if str(PROJECT_DIRECTORY) not in sys.path:
 import uvicorn
 
 from src.api.app import create_app
-from src.logging_config import configure_runtime_logging
+from src.logging_config import configure_runtime_logging, report_log_io_error
 
 
 class DesktopServer(uvicorn.Server):
@@ -319,7 +319,7 @@ def main() -> int:
             try:
                 diagnostic_handler.close()
             except OSError as error:
-                print(f"运行诊断日志关闭失败，原因：{error}", file=sys.stderr)
+                report_log_io_error(f"运行诊断日志关闭失败，原因：{error}")
         # 恢复周期时序日志器的原有设置。
         timing_logger.setLevel(previous_timing_level)
         timing_logger.propagate = previous_timing_propagation
