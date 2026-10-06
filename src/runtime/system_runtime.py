@@ -541,15 +541,12 @@ class SystemRuntime:
                     # 清空旧 DI 状态，恢复后的首份有效数据重新建立基线。
                     self.io_previous_states.clear()
 
-                    # 每次中断仅投递一次，保留原周期身份且不等待业务回执。
-                    for machine_id, machine in self.machines.items():
-                        cycle = machine.active_cycle
-                        if cycle is not None and cycle.capture_stop_time is None:
-                            await self.publish_event(RuntimeEvent(
-                                EventType.IO_INTERRUPTED,
-                                machine_id,
-                                cycle_id=cycle.cycle_id,
-                            ))
+                    # 每次断线向各机投递一次中断，由 worker 按 FIFO 确定当前周期。
+                    for machine_id in self.machines:
+                        await self.publish_event(RuntimeEvent(
+                            EventType.IO_INTERRUPTED,
+                            machine_id,
+                        ))
 
                 # 按重连间隔等待下一轮读取。
                 await asyncio.sleep(self.config.modbus_reconnect_interval_ms / 1000)

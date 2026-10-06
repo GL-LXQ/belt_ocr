@@ -679,6 +679,109 @@ def reset_runtime(event_runtime: SystemRuntime) -> SystemRuntime:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("previous_cycle_pending_close", [False, True])
+async def test_io_interruption_targets_cycle_created_by_queued_start(
+    reset_runtime: SystemRuntime,
+    previous_cycle_pending_close: bool,
+) -> None:
+    """验证尚未消费的 START 不会漏掉其后观察到的 IO 中断。
+
+    Args:
+        reset_runtime: 使用真实 DI、机器 FIFO 和周期处理的测试运行时。
+        previous_cycle_pending_close: 是否先排入旧周期 CLOSE 再排入新 START。
+
+    Returns:
+        返回示例：
+            None  # 新周期被中断一次，恢复 CLOSED 按 FIFO 解除复位等待
+    """
+    from dataclasses import replace
+    from src.enums import CycleState
+
+    # 暂不启动 worker，按现场顺序排入 CLOSE 和 START。
+    runtime = reset_runtime
+    machine = runtime.machines["1"]
+    previous_cycle = machine.active_cycle
+    runtime.config = replace(
+        runtime.config, modbus_poll_interval_ms=1, modbus_reconnect_interval_ms=1,
+    )
+    if previous_cycle_pending_close:
+        await runtime.handle_io_states([False])
+    else:
+        machine.cycle_contexts.clear()
+        machine.active_cycle_id = None
+        machine.frequency_adapter.active_cycle_id = None
+        runtime.io_previous_states = {0: False}
+    await runtime.handle_io_states([True])
+
+    # 连续断线两次后恢复 CLOSED，整个读取过程不启动机器 worker。
+    readings = iter((None, None, [False]))
+
+    async def read_states(**arguments):
+        """返回断线与恢复读数，并在读完后结束本次轮询。
+
+        Args:
+            arguments: Modbus 读取地址和数量。
+
+        Returns:
+            返回示例：
+                None  # 通信中断或测试读取结束
+                [False]  # 通信恢复时机器为 CLOSED
+        """
+        try:
+            return next(readings)
+        except StopIteration:
+            runtime.stopping = True
+            return None
+
+    runtime.modbus_client = Mock(read_discrete_inputs=AsyncMock(side_effect=read_states))
+    await asyncio.wait_for(runtime.listen_io(), 1)
+    assert machine.active_cycle is (previous_cycle if previous_cycle_pending_close else None)
+    runtime.stopping = False
+
+    # 使用真实 worker 消费已观察到的完整事件序列。
+    machine.handle_event = AsyncMock(wraps=machine.handle_event)
+    listener = asyncio.create_task(runtime.run_worker("machine-1", machine.listen_events))
+    try:
+        await asyncio.wait_for(machine.queue.join(), 1)
+        new_cycle_id = machine.camera.start_capture.call_args.args[0]
+        new_context = machine.cycle_contexts[new_cycle_id]
+        assert new_context.cycle.state == CycleState.FAILED
+        assert new_context.cycle.errors == ["IO 通信中断"]
+        assert machine.active_cycle_id is None
+        assert not machine.waiting_cycle_reset
+        assert machine.pending_reset_cycle_id is None
+
+        # 中断只出现一次，不携带入队时尚未可靠确定的周期编号。
+        handled_events = [call.args[0] for call in machine.handle_event.await_args_list]
+        expected_types = [EventType.MACHINE_CLOSED] if previous_cycle_pending_close else []
+        expected_types.extend([
+            EventType.MACHINE_STARTED,
+            EventType.IO_INTERRUPTED,
+            EventType.IO_BASELINE_RECEIVED,
+        ])
+        assert [event.event_type for event in handled_events] == expected_types
+        assert handled_events[-2].cycle_id is None
+        assert runtime.io_previous_states == {0: False}
+
+        # 已正常 CLOSE 的旧周期仍保留原来的后台处理状态。
+        if previous_cycle_pending_close:
+            assert previous_cycle.state == CycleState.RUNNING
+            assert "IO 通信中断" not in previous_cycle.errors
+        if new_context.failure_audit_task is not None:
+            await new_context.failure_audit_task
+        runtime.database.save_abnormal_event.assert_called_once()
+        assert runtime.failure is None
+        assert runtime.shutdown_task is None
+        assert runtime.accepting_signals
+    finally:
+        # 回收测试 worker 和相机替身保留的周期资源。
+        runtime.stopping = True
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+        await machine.release_resources("测试结束")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stop_mode", ["immediate", "delayed", "reconnected"])
 @pytest.mark.parametrize("interruption", [EventType.CYCLE_TIMEOUT, EventType.IO_INTERRUPTED])
 async def test_queued_physical_close_resets_interrupted_cycle(

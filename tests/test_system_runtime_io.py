@@ -341,6 +341,7 @@ async def test_initial_io_failure_logs_once_until_valid_recovery(tmp_path, caplo
     runtime.machines = {"1": SimpleNamespace(active_cycle=None)}
     runtime.accepting_signals = True
     runtime.handle_io_states = AsyncMock()
+    runtime.publish_event = AsyncMock()
     readings = iter([None, None, [], None, [False], None, None, [True]])
     caplog.set_level(logging.INFO)
 
@@ -368,3 +369,10 @@ async def test_initial_io_failure_logs_once_until_valid_recovery(tmp_path, caplo
     assert messages[1].startswith("IO通信已恢复")
     assert messages[2:] == messages[:2]
     assert runtime.handle_io_states.await_count == 3
+
+    # 空闲机器也按每段中断接收一次不绑定周期的事件。
+    assert runtime.publish_event.await_count == 2
+    for call in runtime.publish_event.await_args_list:
+        event = call.args[0]
+        assert event.event_type == EventType.IO_INTERRUPTED
+        assert event.cycle_id is None
