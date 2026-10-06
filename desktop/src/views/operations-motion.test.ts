@@ -385,3 +385,28 @@ describe('真实操作状态与轻量动效', () => {
     )
   })
 })
+
+describe('保存后的读取生命周期', () => {
+  it('卸载后保存请求才成功时不再启动机器列表读取', async () => {
+    const save = createDeferred<unknown>()
+    vi.mocked(api).mockImplementation(async (path, options) => {
+      if (options?.method === 'POST') return save.promise
+      if (path === '/machines') return { machines: [{ ...machine }] }
+      return { settings: structuredClone(settings), revision: 'revision-1' }
+    })
+    const wrapper = mountPage(MachinesView)
+    await flushPromises()
+    await getButton(wrapper, '添加机器').trigger('click')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(vi.mocked(api).mock.calls.some(([, options]) => options?.method === 'POST')).toBe(true)
+    wrapper.unmount()
+    mountedPages.splice(mountedPages.indexOf(wrapper), 1)
+    const requestsAtUnmount = vi.mocked(api).mock.calls.length
+
+    // 写操作已提交，完成后不能再为销毁的页面创建请求。
+    save.resolve({})
+    await flushPromises()
+    expect(vi.mocked(api).mock.calls).toHaveLength(requestsAtUnmount)
+  })
+})

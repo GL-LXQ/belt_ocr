@@ -6,8 +6,11 @@ export function useRequest<T>() {
   const loading = ref(false)
   const error = ref('')
   let sequence = 0
+  let disposed = false
   let controller: AbortController | null = null
   async function run(read: (signal: AbortSignal) => Promise<T>, clear = false) {
+    // 已销毁的请求作用域不再启动后续读取。
+    if (disposed) return
     // 中止上次读取，并用新编号区分后续返回的结果。
     controller?.abort()
     controller = new AbortController()
@@ -38,7 +41,10 @@ export function useRequest<T>() {
     controller?.abort()
     loading.value = false
   }
-  onScopeDispose(cancel)
+  onScopeDispose(() => {
+    disposed = true
+    cancel()
+  })
   if (getCurrentInstance()) onDeactivated(cancel)
   return { data, loading, error, run, cancel }
 }
