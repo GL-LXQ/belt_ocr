@@ -12,6 +12,7 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
 
 from src.api.responses import ResourceStreamingResponse
+from src.async_utils import run_blocking_operation
 from src.service.evidence_service import EvidenceAccessError, EvidenceService
 from src.service.cycle_record_service import CycleRecordService, CycleRecordServiceError
 
@@ -205,7 +206,7 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
             iterate_image(),
             media_type="image/jpeg",
             headers=headers,
-            release=image_file.close,
+            release=lambda: run_blocking_operation(image_file.close),
         )
 
     return router
