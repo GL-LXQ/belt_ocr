@@ -219,14 +219,14 @@ class MvsCamera:
 
         # 填入原始图像地址、字节数、像素格式和尺寸。
         parameters = self.binding.parameters.MV_SAVE_IMAGE_PARAM_EX3()
-        parameters.pData = ctypes.cast(source_buffer, ctypes.POINTER(ctypes.c_ubyte))
+        parameters.pData = ctypes.cast(ctypes.byref(source_buffer), ctypes.POINTER(ctypes.c_ubyte))
         parameters.nDataLen = len(frame.image_bytes)
         parameters.enPixelType = frame.pixel_type
         parameters.nWidth = frame.width
         parameters.nHeight = frame.height
 
         # 设置 JPG 文件输出、压缩质量和 Bayer 插值参数。
-        parameters.pImageBuffer = ctypes.cast(output_buffer, ctypes.POINTER(ctypes.c_ubyte))
+        parameters.pImageBuffer = ctypes.cast(ctypes.byref(output_buffer), ctypes.POINTER(ctypes.c_ubyte))
         parameters.nBufferSize = output_capacity
         parameters.enImageType = self.binding.parameters.MV_Image_Jpeg
         parameters.nJpgQuality = 85
