@@ -623,15 +623,12 @@ class SystemRuntime:
             # 登记未触发机器信号的有效状态。
             self.io_previous_states[channel] = current_state
 
-        # 同时投递各机器的变化信号，只等待本批事件入队。
-        async with asyncio.TaskGroup() as signal_tasks:
-            for machine_id, channel, current_state in changed_signals:
-                event_type = EventType.MACHINE_STARTED
-                if not current_state:
-                    event_type = EventType.MACHINE_CLOSED
-                signal_tasks.create_task(
-                    self.enqueue_machine_signal(event_type, machine_id)
-                )
+        # 逐个投递机器信号，入队失败时直接抛出原始故障。
+        for machine_id, channel, current_state in changed_signals:
+            event_type = EventType.MACHINE_STARTED
+            if not current_state:
+                event_type = EventType.MACHINE_CLOSED
+            await self.enqueue_machine_signal(event_type, machine_id)
 
         # 本批信号全部入队后登记对应通道的新状态。
         for machine_id, channel, current_state in changed_signals:

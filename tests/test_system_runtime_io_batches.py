@@ -215,6 +215,12 @@ async def test_di_queue_overflow_stops_without_waiting_for_slow_machine(batch_ru
         read_discrete_inputs=AsyncMock(side_effect=read_states),
         disconnect=AsyncMock(),
     )
+
+    # 持有隔离的真实设备锁，并记录系统故障通知。
+    runtime.hardware_lock.path = runtime.config.database_path.parent / "test-owner.lock"
+    runtime.hardware_lock.acquire()
+    runtime.notify_system_failure = Mock()
+    runtime.handle_system_failure = Mock(wraps=runtime.handle_system_failure)
     original_tasks = asyncio.all_tasks()
     runtime.worker_tasks = [
         asyncio.create_task(runtime.run_worker(machine_id, machine.listen_events))
@@ -240,82 +246,78 @@ async def test_di_queue_overflow_stops_without_waiting_for_slow_machine(batch_ru
         assert asyncio.all_tasks() == original_tasks
         runtime.modbus_client.disconnect.assert_awaited_once()
         runtime.database.close.assert_called_once()
+
+        # 同一首因不追加清理诊断，正常收尾后释放真实设备锁。
+        assert runtime.cleanup_diagnostics == []
+        assert not runtime.cleanup_failed
+        runtime.notify_system_failure.assert_called_once()
+        assert all(
+            call.args[0] is runtime.failure
+            for call in runtime.handle_system_failure.call_args_list
+        )
+        assert runtime.hardware_lock.file is None
+        runtime.hardware_lock.acquire()
+        runtime.hardware_lock.release()
         for machine in runtime.machines.values():
             assert machine.queue.empty()
             await asyncio.wait_for(machine.queue.join(), 1)
     finally:
         first_release.set()
         await runtime.stop()
+        runtime.hardware_lock.release()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ending", ["parent_cancel", "signal_error"])
-async def test_di_batch_drains_signal_tasks_on_cancellation_or_failure(batch_runtime, ending):
-    """确认父任务取消或单个信号失败时，同批发送任务全部结束。
+@pytest.mark.parametrize("batch_runtime", [(1, 2, 3)], indirect=True)
+async def test_di_batch_overflow_preserves_original_failure_and_baseline(batch_runtime):
+    """验证中途入队失败直接抛出原始故障，并保留整批变化前的基线。
 
     Args:
-        batch_runtime: 两机 DI 运行时。
-        ending: 取消整个批次或让一个信号处理失败。
+        batch_runtime: 每机队列容量为一的三机运行时。
 
     Returns:
-        None  # 没有遗留发送任务，失败不登记新的边沿基线
+        返回示例：
+            None  # 第二台报错，第一台事件保留，第三台未投递，基线未推进
     """
-    # 将两个信号处理暂停在相同批次内，并保留原始故障对象。
+    # 填满第二台队列，准备同批 CLOSE、START、CLOSE。
     runtime = batch_runtime
-    both_entered = asyncio.Event()
-    raise_error = asyncio.Event()
-    entered_tasks = []
-    finished_machines = []
-    original_error = RuntimeError("原始机器处理失败")
-
-    async def deliver_signal(event_type, machine_id):
-        """登记当前发送任务，等候取消或首个信号故障。
-
-        Args:
-            event_type: 本次待投递的现场事件类型。
-            machine_id: 当前信号所属机器。
-
-        Returns:
-            None  # 当前任务以取消或异常结束
-        """
-        entered_tasks.append(asyncio.current_task())
-        if len(entered_tasks) == 2:
-            both_entered.set()
-        try:
-            await raise_error.wait()
-            if machine_id == "1":
-                raise original_error
-            await asyncio.Event().wait()
-        finally:
-            finished_machines.append(machine_id)
-
-    runtime.enqueue_machine_signal = deliver_signal
-    batch_task = asyncio.create_task(runtime.handle_io_states([False, False]))
+    runtime.io_previous_states = {
+        0: True,
+        1: False,
+        2: True,
+    }
+    previous_states = dict(runtime.io_previous_states)
+    existing_event = RuntimeEvent(EventType.MACHINE_STARTED, "2")
+    await runtime.publish_event(existing_event)
+    runtime.notify_system_failure = Mock()
     try:
-        # 两台机器的发送任务均已启动，尚未修改成功后的边沿基线。
-        await asyncio.wait_for(both_entered.wait(), 5)
-        assert runtime.io_previous_states == {0: True, 1: True}
-        if ending == "parent_cancel":
-            batch_task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await batch_task
-        else:
-            raise_error.set()
-            with pytest.raises(ExceptionGroup) as caught:
-                await batch_task
-            assert caught.value.exceptions == (original_error,)
+        # 不启动消费者，直接核对抛出的异常身份和类型。
+        with pytest.raises(RuntimeError, match="机器事件队列已满 machine_id=2") as caught:
+            await runtime.handle_io_states([False, True, False])
+        assert type(caught.value) is RuntimeError
+        assert caught.value is runtime.failure
+        assert isinstance(caught.value.__cause__, asyncio.QueueFull)
+        assert not runtime.accepting_signals
+        runtime.notify_system_failure.assert_called_once()
+        assert runtime.io_previous_states == previous_states
 
-        # 批次结束前已等待所有子任务收尾。
-        assert sorted(finished_machines) == ["1", "2"]
-        assert all(task.done() for task in entered_tasks)
-        assert runtime.io_previous_states == {0: True, 1: True}
+        # 首台已投递的 CLOSE 不回滚，第三台不再接收本批事件。
+        first_machine = runtime.machines["1"]
+        first_event = first_machine.queue.get_nowait()
+        assert first_event.event_type == EventType.MACHINE_CLOSED
+        first_machine.queue.task_done()
+        second_machine = runtime.machines["2"]
+        assert second_machine.queue.get_nowait().event_id == existing_event.event_id
+        second_machine.queue.task_done()
+        assert runtime.machines["3"].queue.empty()
+
+        # 现有停止流程完成后不产生包装异常或清理失败。
+        await asyncio.wait_for(runtime.stop(), 1)
+        assert runtime.cleanup_diagnostics == []
+        assert not runtime.cleanup_failed
+        runtime.notify_system_failure.assert_called_once()
     finally:
-        # 取消失败断言可能留下的批次，并回收人工准备的周期。
-        if not batch_task.done():
-            batch_task.cancel()
-        await asyncio.gather(batch_task, return_exceptions=True)
-        for machine in runtime.machines.values():
-            await machine.release_resources("测试退出")
+        await runtime.stop()
 
 
 @pytest.mark.asyncio
