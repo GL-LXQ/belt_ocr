@@ -257,6 +257,7 @@ class Database:
         self,
         reason: str,
         *,
+        create_time: float | None = None,
         machine_id: str = "",
         cycle_id: str | None = None,
         event_type: EventType | None = None,
@@ -272,6 +273,7 @@ class Database:
 
         Args:
             reason: 主要异常原因。
+            create_time: 业务确认异常的 Unix 时间戳，省略时在等待写锁前取当前时间。
             machine_id: 所属机器编号，没有机器时使用空字符串。
             cycle_id: 所属周期编号，没有周期时为空。
             event_type: 原始运行事件类型，没有对应事件时为空。
@@ -287,9 +289,12 @@ class Database:
             返回示例：
                 123  # 已写入本地运行库的异常记录主键
         """
-        # 在异常写锁内记录时间并完成一次数据库写入。
-        with self._abnormal_event_write_lock:
+        # 未提供业务时间时，在等待写锁前固定当前时间。
+        if create_time is None:
             create_time = time.time()
+
+        # 在异常写锁内完成一次数据库写入。
+        with self._abnormal_event_write_lock:
             abnormal_event_id = self.abnormal_event_repo.insert(
                 create_time,
                 machine_id,
@@ -305,7 +310,7 @@ class Database:
                 traceback_text=traceback_text,
             )
 
-        # 使用入库时间生成可搜索的异常定位日志。
+        # 使用业务确认异常的时间生成可搜索的定位日志。
         if logger.isEnabledFor(logging.INFO):
             record = logger.makeRecord(
                 logger.name,

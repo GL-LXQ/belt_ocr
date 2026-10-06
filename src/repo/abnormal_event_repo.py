@@ -217,7 +217,7 @@ class AbnormalEventRepo:
         """将明确的异常字段作为待处理记录写入运行库。
 
         Args:
-            create_time: 异常记录时间，Unix 时间戳。
+            create_time: 业务确认异常的时间，Unix 时间戳。
             machine_id: 所属机器编号。
             cycle_id: 所属周期编号，没有周期时为空。
             reason: 主要异常原因。
@@ -304,7 +304,7 @@ class AbnormalEventRepo:
             返回示例：
                 [{
                     "abnormal_event_id": 5,  # 异常事件主键
-                    "create_time": 1790496570.9,  # 异常记录时间
+                    "create_time": 1790496570.9,  # 业务确认异常的时间
                     "update_time": 1790496670.9,  # 最后修改时间
                     "machine_id": "1",  # 机器编号
                     "cycle_id": "session-1",  # 周期编号
@@ -413,7 +413,7 @@ class AbnormalEventRepo:
             返回示例：
                 {
                     "abnormal_event_id": 5,  # 异常事件主键
-                    "create_time": 1790496570.9,  # 异常记录时间
+                    "create_time": 1790496570.9,  # 业务确认异常的时间
                     "update_time": 1790496670.9,  # 最后修改时间
                     "machine_id": "1",  # 机器编号
                     "cycle_id": "session-1",  # 周期编号
@@ -455,7 +455,7 @@ class AbnormalEventRepo:
         Returns:
             {
                 "abnormal_event_id": 5,  # 异常事件主键
-                "create_time": 1790496570.9,  # 异常记录时间
+                "create_time": 1790496570.9,  # 业务确认异常的时间
                 "update_time": 1790496670.9,  # 最后修改时间
                 "machine_id": "1",  # 机器编号
                 "cycle_id": "session-1",  # 周期编号

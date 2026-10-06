@@ -790,9 +790,11 @@ class MachineRuntime:
 
         # 没有周期编号的频率读数无法确定属于哪次周期，只记录异常。
         if event.event_type == EventType.FREQUENCY_MEASURED and not event.cycle_id:
+            create_time = time.time()
             await run_blocking_operation(
                 self.database.save_abnormal_event,
                 "频率读数缺少周期编号",
+                create_time=create_time,
                 machine_id=event.machine_id,
                 cycle_id=event.cycle_id,
                 event_type=event.event_type,
@@ -1004,9 +1006,11 @@ class MachineRuntime:
 
             # 未识别的事件只记录异常，不参与当前周期。
             case _:
+                create_time = time.time()
                 await run_blocking_operation(
                     self.database.save_abnormal_event,
                     "未知事件类型",
+                    create_time=create_time,
                     machine_id=event.machine_id,
                     cycle_id=event.cycle_id,
                     event_id=event.event_id,
@@ -1118,6 +1122,9 @@ class MachineRuntime:
                 self.on_system_failure(system_error)
             return
 
+        # 确认本轮需要记录失败后，固定异常时间。
+        create_time = time.time()
+
         # 优先使用本轮原始 OCR 故障的原因和堆栈。
         if cycle_context.ocr_failure is not None:
             failure_reason = str(cycle_context.ocr_failure)
@@ -1171,6 +1178,7 @@ class MachineRuntime:
             run_blocking_operation(
                 self.database.save_abnormal_event,
                 failure_reason,
+                create_time=create_time,
                 machine_id=cycle.machine_id,
                 cycle_id=cycle.cycle_id,
                 detail=detail,
@@ -1420,11 +1428,15 @@ class MachineRuntime:
             返回示例：
                 None  # 本次审计已登记，不等待数据库写入
         """
+        # 提交后台任务前固定本次拒收时间。
+        create_time = time.time()
+
         # 后台保存本次拒收的原因、事件身份和容量字段。
         audit_task = asyncio.create_task(
             run_blocking_operation(
                 self.database.save_abnormal_event,
                 reason,
+                create_time=create_time,
                 machine_id=self.machine_config.machine_id,
                 event_type=EventType.MACHINE_STARTED,
                 event_id=event.event_id if event is not None else None,
@@ -1730,9 +1742,11 @@ class MachineRuntime:
         """
         # 本轮频率采集已经结束时，后续读数只记录为迟到数据。
         if cycle.frequency_state != FrequencyState.RUNNING:
+            create_time = time.time()
             await run_blocking_operation(
                 self.database.save_abnormal_event,
                 "迟到的频率读数",
+                create_time=create_time,
                 machine_id=event.machine_id,
                 cycle_id=event.cycle_id,
                 event_type=event.event_type,

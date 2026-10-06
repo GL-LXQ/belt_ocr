@@ -1,9 +1,12 @@
 """验证正式日志跨日写入、异常定位和文件故障处理。"""
 
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 import io
 import logging
 import sqlite3
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -169,63 +172,92 @@ def test_write_and_close_failures_do_not_escape(runtime_handler, monkeypatch, ca
     assert runtime_handler.stream is None
 
 
-def test_abnormal_event_log_uses_insert_time_across_midnight(
-    runtime_handler, tmp_path, monkeypatch, caplog
+@pytest.mark.parametrize(
+    "provided_time",
+    [None, 0.0, datetime(2026, 10, 5, 23, 59, 58).timestamp()],
+)
+def test_abnormal_event_time_survives_write_lock_wait_across_midnight(
+    runtime_handler,
+    tmp_path,
+    monkeypatch,
+    caplog,
+    provided_time,
 ):
-    """验证异常入库跨午夜后仍按记录时间写入定位日志。
+    """验证默认时间和显式时间在跨日等待写锁后仍用于入库和定位日志。
 
     Args:
         runtime_handler: 当前临时目录的正式文件处理器。
         tmp_path: pytest 临时目录。
         monkeypatch: pytest 时间及仓储替换工具。
         caplog: pytest 日志捕获工具。
+        provided_time: 显式业务时间；None 表示省略时间参数。
 
     Returns:
-        None  # 返回实际主键且前一天日志包含唯一定位记录
+        None  # 数据库和定位日志保留等待写锁前的时间，零时间未被替换
     """
     # 创建独立异常表及数据库对象。
     database_path = tmp_path / "events.sqlite3"
-    with sqlite3.connect(database_path) as connection:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
         AbnormalEventRepo.initialize_schema(connection)
     database = Database(
         SimpleNamespace(database_path=database_path, recovery_path=database_path)
     )
-    original_insert = database.abnormal_event_repo.insert
-    created_at = datetime(2026, 10, 5, 23, 59, 59, 999000).timestamp()
-    following_time = datetime(2026, 10, 6, 0, 0, 0, 2000).timestamp()
-    monkeypatch.setattr("src.database.time.time", lambda: created_at)
+    decision_time = datetime(2026, 10, 5, 23, 59, 59, 999000).timestamp()
+    current_time = [decision_time]
+    monkeypatch.setattr("src.database.time.time", lambda: current_time[0])
+    expected_time = decision_time if provided_time is None else provided_time
 
-    def insert_after_midnight(*arguments, **options):
-        """完成插入后将测试时钟推进到第二天。
+    # 在真实线程锁之前观察保存调用已进入等待。
+    original_lock = database._abnormal_event_write_lock
+    lock_waiting = threading.Event()
+
+    @contextmanager
+    def observe_write_lock():
+        """通知测试保存调用已抵达写锁，并等待真实写锁放行。
 
         Args:
-            arguments: 原始异常事件插入参数。
-            options: 技术堆栈等关键字参数。
+            无外部参数。
 
         Returns:
-            1  # 实际数据库返回的事件主键
+            None  # 上下文期间持有原始异常写锁
         """
-        abnormal_event_id = original_insert(*arguments, **options)
-        monkeypatch.setattr("src.database.time.time", lambda: following_time)
-        logging.getLogger("test.daily").info("第二天普通日志")
-        return abnormal_event_id
+        lock_waiting.set()
+        with original_lock:
+            yield
 
-    # 在数据库写入完成后跨日输出事件定位日志。
-    monkeypatch.setattr(database.abnormal_event_repo, "insert", insert_after_midnight)
-    abnormal_event_id = database.save_abnormal_event(
-        "OCR 识别超时",
-        machine_id="1",
-        cycle_id="session-test",
-        detail="大段补充信息",
-        traceback_text="Traceback: 仅保存在详情中的技术内容",
-    )
+    monkeypatch.setattr(database, "_abnormal_event_write_lock", observe_write_lock())
+    time_arguments = {} if provided_time is None else {"create_time": provided_time}
+
+    # 占用写锁并等待同步保存调用阻塞，跨午夜后才放行 INSERT。
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        original_lock.acquire()
+        try:
+            saved_event_future = executor.submit(
+                database.save_abnormal_event,
+                "OCR 识别超时",
+                machine_id="1",
+                cycle_id="session-test",
+                detail="大段补充信息",
+                traceback_text="Traceback: 仅保存在详情中的技术内容",
+                **time_arguments,
+            )
+            assert lock_waiting.wait(2)
+            assert not saved_event_future.done()
+            current_time[0] = datetime(2026, 10, 6, 0, 0, 2).timestamp()
+            logging.getLogger("test.daily").info("第二天普通日志")
+        finally:
+            original_lock.release()
+        abnormal_event_id = saved_event_future.result(timeout=2)
+
+    # 查询真实入库记录，核对初始时间和业务字段。
     saved_event = database.abnormal_event_repo.get_event(abnormal_event_id)
-    assert saved_event["create_time"] == created_at
+    assert saved_event["create_time"] == saved_event["update_time"] == expected_time
     assert saved_event["traceback_text"] == "Traceback: 仅保存在详情中的技术内容"
     assert abnormal_event_id == 1
 
-    # 定位信息落在记录日期，完整 payload 只保存在数据库。
-    log_text = (tmp_path / "2026-10-05.log").read_text(encoding="utf-8")
+    # 定位日志使用业务日期，补充信息和堆栈保留在数据库。
+    log_name = datetime.fromtimestamp(expected_time).strftime("%Y-%m-%d.log")
+    log_text = (tmp_path / log_name).read_text(encoding="utf-8")
     for field in [
         "abnormal_event_id=1",
         "machine_id=1",
@@ -241,8 +273,10 @@ def test_abnormal_event_log_uses_insert_time_across_midnight(
     event_record = next(
         record for record in caplog.records if "abnormal_event_id=" in record.msg
     )
-    assert event_record.created == created_at
-    assert event_record.msecs == pytest.approx((created_at - int(created_at)) * 1000)
+    assert event_record.created == expected_time
+    assert event_record.msecs == pytest.approx(
+        (expected_time - int(expected_time)) * 1000
+    )
 
 
 def test_failed_insert_has_no_success_log(tmp_path, caplog):

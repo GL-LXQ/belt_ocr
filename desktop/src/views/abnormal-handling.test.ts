@@ -4,7 +4,12 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { configureApi } from '../lib/api'
 import { formatDate } from '../lib/format'
-import { AbnormalHandlingStatus, type AbnormalEvent, type Machine } from '../lib/types'
+import {
+  AbnormalHandlingStatus,
+  RuntimeEventType,
+  type AbnormalEvent,
+  type Machine,
+} from '../lib/types'
 import AbnormalView from './AbnormalView.vue'
 
 // 使用可控制完成时机的桌面命令替身。
@@ -43,7 +48,7 @@ const pendingEvent: AbnormalEvent = {
   machine_id: '1',
   cycle_id: 'session-31',
   reason: '设备通信超时',
-  event_type: null,
+  event_type: RuntimeEventType.IO_INTERRUPTED,
   event_id: null,
   detail: '串口超时',
   frequency_meter_serial: null,

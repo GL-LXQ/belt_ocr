@@ -90,13 +90,27 @@ export enum AbnormalHandlingStatus {
   PENDING = 'pending',
   HANDLED = 'handled',
 }
+export enum RuntimeEventType {
+  MACHINE_STARTED = 'MachineStarted',
+  MACHINE_CLOSED = 'MachineClosed',
+  SHUTDOWN = 'Shutdown',
+  IO_INTERRUPTED = 'IOInterrupted',
+  IO_BASELINE_RECEIVED = 'IOBaselineReceived',
+  CAPTURE_COMPLETED = 'CaptureCompleted',
+  CAPTURE_FAILED = 'CaptureFailed',
+  OCR_COMPLETED = 'OCRCompleted',
+  OCR_FAILED = 'OCRFailed',
+  OCR_TIMEOUT = 'OCRTimeout',
+  FREQUENCY_MEASURED = 'FrequencyMeasured',
+  CYCLE_TIMEOUT = 'CycleTimeout',
+}
 export interface AbnormalEvent {
   abnormal_event_id: number
   create_time: number
   update_time: number
   machine_id: string
   cycle_id: string | null
-  event_type: string | null
+  event_type: RuntimeEventType | null
   event_id: string | null
   reason: string
   detail: string | null

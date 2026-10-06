@@ -83,7 +83,7 @@ class AbnormalEventService:
                 {
                     "events": [{  # 异常事件列表
                         "abnormal_event_id": 5,  # 异常事件主键
-                        "create_time": 1790496570.9,  # 异常记录时间
+                        "create_time": 1790496570.9,  # 业务确认异常的时间
                         "update_time": 1790496670.9,  # 最后修改时间
                         "machine_id": "1",  # 机器编号
                         "cycle_id": "session-1",  # 周期编号
@@ -180,7 +180,7 @@ class AbnormalEventService:
                 {
                     "event": {  # 异常事件详情；不存在时为 None
                         "abnormal_event_id": 5,  # 异常事件主键
-                        "create_time": 1790496570.9,  # 异常记录时间
+                        "create_time": 1790496570.9,  # 业务确认异常的时间
                         "update_time": 1790496670.9,  # 最后修改时间
                         "machine_id": "1",  # 机器编号
                         "cycle_id": "session-1",  # 周期编号
@@ -233,7 +233,7 @@ class AbnormalEventService:
             {
                 "event": {  # 更新后的异常事件，不存在时为空
                     "abnormal_event_id": 5,  # 异常事件主键
-                    "create_time": 1790496570.9,  # 异常记录时间
+                    "create_time": 1790496570.9,  # 业务确认异常的时间
                     "update_time": 1790496670.9,  # 最后修改时间
                     "machine_id": "1",  # 机器编号
                     "cycle_id": "session-1",  # 周期编号

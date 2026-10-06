@@ -482,11 +482,12 @@ async def test_ocr_root_survives_audit_and_cleanup_errors(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_idle_ocr_failure_is_audited_without_source_cycle(tmp_path):
+async def test_idle_ocr_failure_is_audited_without_source_cycle(tmp_path, monkeypatch):
     """空闲 OCR 故障保存一次无源周期的系统异常。
 
     Args:
         tmp_path: 临时数据库目录。
+        monkeypatch: 替换业务时钟和后台保存入口。
 
     Returns:
         None  # 空闲故障停止入口且复用既有异常表
@@ -496,12 +497,37 @@ async def test_idle_ocr_failure_is_audited_without_source_cycle(tmp_path):
     runtime, machine, cycle = create_storage_runtime(tmp_path)
     machine.cycle_contexts.clear()
     machine.active_cycle_id = None
+
+    # 在业务判定后、实际后台保存前推进时钟。
+    decision_time = 123.25
+    current_time = [decision_time]
+    monkeypatch.setattr("src.database.time.time", lambda: current_time[0])
+    original_save = runtime.database.save_abnormal_event
+
+    def save_after_queue_delay(*arguments, **keyword_arguments) -> int:
+        """在后台开始保存时推进时钟，并透传已固定的业务时间。
+
+        Args:
+            arguments: 原始异常原因等位置参数。
+            keyword_arguments: 业务入口传入的异常字段。
+
+        Returns:
+            1  # 实际异常表返回的新增编号
+        """
+        current_time[0] = 456.75
+        return original_save(*arguments, **keyword_arguments)
+
+    monkeypatch.setattr(runtime.database, "save_abnormal_event", save_after_queue_delay)
+
+    # 经系统故障入口完成无源周期审计和停止收尾。
     error = OcrProcessError("空闲进程退出", phase="idle")
     runtime.handle_system_failure(error)
     await runtime.stop()
     events = read_abnormal_events(runtime.database)
     assert len(events) == 1
     assert events[0][0:3] == ("", None, "空闲进程退出")
+    saved_event = runtime.database.abnormal_event_repo.get_event(1)
+    assert saved_event["create_time"] == saved_event["update_time"] == decision_time
     assert not runtime.accepting_signals
 
 

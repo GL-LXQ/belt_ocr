@@ -164,9 +164,11 @@ class SystemRuntime:
             return
 
         # 没有原周期时单独保存异常事件。
+        create_time = time.time()
         await run_blocking_operation(
             self.database.save_abnormal_event,
             str(error),
+            create_time=create_time,
             machine_id=error.machine_id or "",
             cycle_id=error.cycle_id,
             detail=f"OCR 阶段：{error.phase}",
@@ -766,9 +768,11 @@ class SystemRuntime:
 
         # 将未知机器的事件保存为异常记录。
         if machine is None:
+            create_time = time.time()
             await run_blocking_operation(
                 self.database.save_abnormal_event,
                 "未知机器",
+                create_time=create_time,
                 machine_id=event.machine_id,
                 cycle_id=event.cycle_id,
                 event_type=(

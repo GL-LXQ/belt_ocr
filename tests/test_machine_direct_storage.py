@@ -5,6 +5,7 @@ import json
 import logging
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
@@ -1244,6 +1245,7 @@ def test_abnormal_event_accepts_event_and_cycle_fields(tmp_path: Path) -> None:
 )
 async def test_direct_event_audit_separates_traceback(
     tmp_path: Path,
+    monkeypatch,
     has_traceback: bool,
     event_type: EventType | str,
     machine_id: str,
@@ -1254,6 +1256,7 @@ async def test_direct_event_audit_separates_traceback(
 
     Args:
         tmp_path: 测试数据库目录。
+        monkeypatch: 替换时钟和后台保存入口。
         has_traceback: 是否携带真实异常堆栈。
         event_type: 触发直接审计的事件类型。
         machine_id: 事件所属机器编号。
@@ -1283,6 +1286,27 @@ async def test_direct_event_audit_separates_traceback(
         event_type, machine_id, event_cycle_id, payload, traceback_text=traceback_text
     )
     service = AbnormalEventService(database.abnormal_event_repo)
+
+    # 固定业务判定时间，在后台进入保存函数时推进时钟。
+    decision_time = datetime(2026, 10, 5, 23, 59, 59).timestamp()
+    current_time = [decision_time]
+    monkeypatch.setattr("src.database.time.time", lambda: current_time[0])
+    original_save = database.save_abnormal_event
+
+    def save_after_queue_delay(*arguments, **keyword_arguments) -> int:
+        """模拟进入后台保存前经过排队，并执行真实写入。
+
+        Args:
+            arguments: 原始异常原因等位置参数。
+            keyword_arguments: 业务入口传入的异常字段。
+
+        Returns:
+            1  # 实际异常表返回的新增编号
+        """
+        current_time[0] = decision_time + 3
+        return original_save(*arguments, **keyword_arguments)
+
+    monkeypatch.setattr(database, "save_abnormal_event", save_after_queue_delay)
     try:
         # 从系统或机器的真实事件入口触发对应审计路径。
         if machine_id == "unknown-machine":
@@ -1297,6 +1321,7 @@ async def test_direct_event_audit_separates_traceback(
 
         # 详情和处理状态响应保留专用堆栈字段。
         detail = service.get_event(1)["event"]
+        assert detail["create_time"] == detail["update_time"] == decision_time
         assert detail["reason"] == expected_reason
         assert detail["traceback_text"] == traceback_text
         handled_event = service.set_handling_status(1, AbnormalHandlingStatus.HANDLED)[
@@ -4115,6 +4140,119 @@ async def test_accepted_start_creates_cycle_without_missed_capture_audit(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("audit_source", ["rejected_start", "cycle_failure"])
+@pytest.mark.parametrize("waiting_stage", ["task", "executor"])
+async def test_background_audit_keeps_decision_time_before_execution(
+    tmp_path: Path,
+    monkeypatch,
+    audit_source: str,
+    waiting_stage: str,
+) -> None:
+    """验证启动拒收和周期失败在任务或线程池延迟后保留业务判定时间。
+
+    Args:
+        tmp_path: 临时数据库和证据目录。
+        monkeypatch: 时钟及线程池提交入口替换工具。
+        audit_source: 启动拒收或周期失败入口。
+        waiting_stage: 后台任务未开始，或实际线程池工作线程被占用。
+
+    Returns:
+        None  # 延迟前后时间不同，真实入库仍使用最初的业务时间
+    """
+    # 准备真实数据库和可控制的业务时钟。
+    frame = create_frame("session-1", "frame-1", b"old-frame")
+    machine, database, cycle, _, _ = create_machine(tmp_path, (frame,))
+    decision_time = datetime(2026, 10, 5, 23, 59, 59).timestamp()
+    current_time = [decision_time]
+    monkeypatch.setattr("src.database.time.time", lambda: current_time[0])
+
+    # 为本次审计提供只有一个工作线程的真实线程池。
+    event_loop = asyncio.get_running_loop()
+    original_submit = event_loop.run_in_executor
+    audit_submitted = asyncio.Event()
+    worker_occupied = asyncio.Event()
+    worker_release = threading.Event()
+    executor = ThreadPoolExecutor(max_workers=1)
+
+    def occupy_worker() -> None:
+        """占住唯一工作线程，直到测试放行。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 工作线程已释放
+        """
+        event_loop.call_soon_threadsafe(worker_occupied.set)
+        assert worker_release.wait(5)
+
+    def submit_audit(requested_executor, operation, *arguments):
+        """将默认线程池提交交给测试线程池，并通知任务已提交。
+
+        Args:
+            requested_executor: 调用方指定的线程池，默认值为 None。
+            operation: 实际阻塞操作。
+            arguments: 阻塞操作的位置参数。
+
+        Returns:
+            asyncio.Future()  # 真实线程池提交返回的异步结果
+        """
+        future = original_submit(
+            executor if requested_executor is None else requested_executor,
+            operation,
+            *arguments,
+        )
+        audit_submitted.set()
+        return future
+
+    monkeypatch.setattr(event_loop, "run_in_executor", submit_audit)
+    blocking_future = None
+    audit_tasks = ()
+    try:
+        # 线程池场景先占住工作线程，任务场景保持事件循环尚未调度审计。
+        if waiting_stage == "executor":
+            blocking_future = original_submit(executor, occupy_worker)
+            await asyncio.wait_for(worker_occupied.wait(), 1)
+
+        # 经真实业务入口登记审计，并保留已创建的任务引用。
+        if audit_source == "rejected_start":
+            machine.cycle_contexts.clear()
+            machine.camera.available = False
+            await machine.handle_event(RuntimeEvent(EventType.MACHINE_STARTED, "1"))
+            audit_tasks = tuple(machine.rejected_start_audit_tasks)
+        else:
+            await machine.handle_cycle_failure(cycle, "测试周期失败")
+            audit_tasks = (machine.cycle_contexts[cycle.cycle_id].failure_audit_task,)
+
+        # 确认尚未执行数据库保存，再将业务时钟推进到次日。
+        if waiting_stage == "executor":
+            await asyncio.wait_for(audit_submitted.wait(), 1)
+        else:
+            assert not audit_submitted.is_set()
+        assert database.abnormal_event_repo.list_events() == []
+        assert all(not task.done() for task in audit_tasks)
+        current_time[0] = datetime(2026, 10, 6, 0, 0, 2).timestamp()
+
+        # 放行执行后，核对真实记录仍使用任务创建前的时间。
+        worker_release.set()
+        await asyncio.wait_for(asyncio.gather(*audit_tasks), 2)
+        records = database.abnormal_event_repo.list_events()
+        assert len(records) == 1
+        assert records[0]["create_time"] == decision_time
+        assert records[0]["update_time"] == decision_time
+        machine.on_system_failure.assert_not_called()
+    finally:
+        # 放行并回收本次审计、占位线程和机器资源。
+        worker_release.set()
+        if blocking_future is not None:
+            await blocking_future
+        await asyncio.gather(*audit_tasks, return_exceptions=True)
+        await machine.release_resources("测试结束")
+        executor.shutdown(wait=True)
+        database.close()
+
+
+@pytest.mark.asyncio
 async def test_rejected_start_audit_failure_reports_system_error(
     tmp_path: Path,
 ) -> None:
@@ -4163,6 +4301,7 @@ async def test_rejected_start_audit_failure_reports_system_error(
 )
 async def test_each_rejected_start_is_saved_without_blocking_and_drained_on_stop(
     tmp_path: Path,
+    monkeypatch,
     rejection: str,
     expected_reason: str,
 ) -> None:
@@ -4170,6 +4309,7 @@ async def test_each_rejected_start_is_saved_without_blocking_and_drained_on_stop
 
     Args:
         tmp_path: 临时数据库和证据目录。
+        monkeypatch: 替换业务时钟以区分每次拒收的时间。
         rejection: 相机不可用、仍在采集或后台容量已满。
         expected_reason: 本场景应保存的明确漏采原因。
 
@@ -4188,6 +4328,14 @@ async def test_each_rejected_start_is_saved_without_blocking_and_drained_on_stop
         machine.cycle_contexts.clear()
         machine.camera.available = rejection != "unavailable"
         machine.camera.is_capturing = rejection == "capturing"
+
+    # 为连续拒收准备可分别推进的业务时间。
+    first_decision_time = datetime(2026, 10, 5, 23, 59, 57).timestamp()
+    current_time = [first_decision_time]
+    monkeypatch.setattr("src.database.time.time", lambda: current_time[0])
+    expected_times = {
+        f"start-{number}": first_decision_time + number for number in range(3)
+    }
 
     # 在真实异常写锁内阻塞第一条 INSERT。
     insert_started = asyncio.Event()
@@ -4230,6 +4378,7 @@ async def test_each_rejected_start_is_saved_without_blocking_and_drained_on_stop
         # 用真实 CLOSE 复位后再次启动，每次拒收立即登记新任务。
         for start_event in start_events[1:]:
             await machine.handle_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
+            current_time[0] = expected_times[start_event.event_id]
             await asyncio.wait_for(machine.handle_event(start_event), 1)
         assert len(machine.rejected_start_audit_tasks) == 3
         assert machine.has_pending_work()
@@ -4244,6 +4393,7 @@ async def test_each_rejected_start_is_saved_without_blocking_and_drained_on_stop
         assert len(machine.rejected_start_audit_tasks) == 3
 
         # 放行首条写入，等待所有独立记录提交并清除任务引用。
+        current_time[0] = datetime(2026, 10, 6, 0, 0, 2).timestamp()
         insert_release.set()
         await asyncio.wait_for(shutdown_task, 3)
         records = database.abnormal_event_repo.list_events()
@@ -4262,6 +4412,7 @@ async def test_each_rejected_start_is_saved_without_blocking_and_drained_on_stop
             assert record["detail"] is None
             assert record["handling_status"] == AbnormalHandlingStatus.PENDING
             assert record["create_time"] == record["update_time"]
+            assert record["create_time"] == expected_times[record["event_id"]]
             assert record["capacity"] == (2 if rejection == "capacity" else None)
             assert record["occupied"] == (2 if rejection == "capacity" else None)
 
