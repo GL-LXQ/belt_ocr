@@ -112,12 +112,17 @@ export function disconnectRuntime() {
 export async function controlMonitoring(action: 'start' | 'stop') {
   if (runtimeAction.value) return
   runtimeAction.value = true
+  const current = generation
   try {
-    applySnapshot(await api<Snapshot>(`/monitoring/${action}`, { method: 'POST' }))
+    const snapshot = await api<Snapshot>(`/monitoring/${action}`, { method: 'POST' })
+    // 只将操作结果写入发起请求时的连接。
+    if (current !== generation) return
+    applySnapshot(snapshot)
     runtimeError.value = ''
   } catch (error) {
-    runtimeError.value = errorText(error)
+    if (current === generation) runtimeError.value = errorText(error)
   } finally {
+    // 已提交的操作结束后释放操作锁。
     runtimeAction.value = false
   }
 }
