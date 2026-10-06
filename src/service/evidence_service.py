@@ -82,6 +82,18 @@ class EvidenceService:
             Path("D:/evidence/session")  # 已验证的实际证据目录
         """
         directory = self.read_saved_directory(cycle_id)
+        return self.validate_directory(directory)
+
+    @staticmethod
+    def validate_directory(directory: Path) -> Path:
+        """核对已授权的目录存在且不经符号链接跳转。
+
+        Args:
+            directory: 从周期记录读取的绝对路径。
+
+        Returns:
+            Path("D:/evidence/session")  # 已验证的实际证据目录
+        """
         try:
             # 拒绝目录本身及父目录中的链接或 Windows 目录联接。
             for ancestor in (directory, *directory.parents):
@@ -151,30 +163,45 @@ class EvidenceService:
                 1024,  # 文件字节数
             )
         """
-        # 从当前目录的图片列表中查找请求编号。
-        files, state = self.list_files(cycle_id)
-        if state not in ("available", "no_jpg"):
-            raise EvidenceAccessError("证据目录不可读取，请刷新后重试。")
-        image = next((image for image in files if image.image_id == image_id), None)
-        if image is None:
+        # 先按原记录核对目录授权，再直接查找请求编号。
+        saved_directory = self.read_saved_directory(cycle_id)
+        image_path = None
+        try:
+            directory = self.validate_directory(saved_directory)
+
+            # 逐项匹配图片编号，不保存其他文件条目。
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if Path(entry.name).suffix.lower() not in (".jpg", ".jpeg"):
+                        continue
+                    if hashlib.sha256(entry.name.encode("utf-8")).hexdigest() != image_id:
+                        continue
+
+                    # 命中编号后只接受普通图片文件。
+                    if not entry.is_symlink() and entry.is_file(follow_symlinks=False):
+                        image_path = Path(entry.path)
+                    break
+        except (EvidenceAccessError, OSError) as error:
+            raise EvidenceAccessError("证据目录不可读取，请刷新后重试。") from error
+        if image_path is None:
             raise EvidenceAccessError("图片已不存在，请刷新图片列表。")
 
         # 打开时再次拒绝链接，文件句柄固定本次响应读取的对象。
         image_file = None
         try:
             flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-            descriptor = os.open(image.path, flags)
+            descriptor = os.open(image_path, flags)
             image_file = os.fdopen(descriptor, "rb")
 
             # 核对打开的文件仍对应原目录和图片，拒绝读取期间被替换的路径。
             opened = os.fstat(image_file.fileno())
             directory = self.resolve_directory(cycle_id)
-            current = image.path.lstat()
-            if image.path.resolve(strict=True).parent != directory or image.path.is_symlink():
+            current = image_path.lstat()
+            if image_path.resolve(strict=True).parent != directory or image_path.is_symlink():
                 raise EvidenceAccessError("图片路径已改变，请刷新后重试。", 409)
             if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
                 raise EvidenceAccessError("图片已改变，请刷新后重试。", 409)
-            return image_file, image.path.name, opened.st_size
+            return image_file, image_path.name, opened.st_size
         except (OSError, EvidenceAccessError) as error:
             # 读取失败时关闭已打开的文件。
             if image_file is not None:
