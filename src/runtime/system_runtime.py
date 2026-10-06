@@ -566,6 +566,9 @@ class SystemRuntime:
         failure_confirm_seconds = self.config.io_failure_confirm_ms / 1000
         io_failure_reported = False
         while not self.stopping:
+            # 记录本轮 DI 读取的开始时间。
+            read_started_monotonic = time.monotonic()
+
             # 读取全部启用机器覆盖范围内的 DI 状态。
             states = await self.modbus_client.read_discrete_inputs(
                 address=self.config.modbus_input_address,
@@ -581,7 +584,7 @@ class SystemRuntime:
                 if not io_failure_reported:
                     current_monotonic = time.monotonic()
                     if failure_started_monotonic is None:
-                        failure_started_monotonic = current_monotonic
+                        failure_started_monotonic = read_started_monotonic
                         logger.debug("IO读取暂时失败，等待下一次有效状态")
 
                     # 未达到中断确认期限时继续按正常轮询间隔读取。

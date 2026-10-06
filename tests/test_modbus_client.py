@@ -9,6 +9,29 @@ from pymodbus.exceptions import ModbusException
 from src.modbus_client import ModbusClient
 
 
+def test_client_creation_disables_request_retries(monkeypatch):
+    """验证串口客户端明确关闭请求重试，并使用配置的单次超时。
+
+    Args:
+        monkeypatch: pytest 属性替换工具。
+
+    Returns:
+        返回示例：
+            None  # 创建参数包含 retries=0 和 timeout=0.5
+    """
+    # 记录传给 Pymodbus 串口客户端的真实构造参数。
+    client_factory = Mock()
+    monkeypatch.setattr("src.modbus_client.AsyncModbusSerialClient", client_factory)
+    modbus_client = ModbusClient("COM1", timeout=0.5)
+
+    # 通过现有创建入口核对重试和超时参数。
+    serial_client = modbus_client._create_client()
+    client_factory.assert_called_once()
+    assert serial_client is client_factory.return_value
+    assert client_factory.call_args.kwargs["retries"] == 0
+    assert client_factory.call_args.kwargs["timeout"] == 0.5
+
+
 @pytest.mark.asyncio
 async def test_connect_returns_false_when_client_is_disconnected() -> None:
     """确认客户端未连接时返回失败。

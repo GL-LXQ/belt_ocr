@@ -13,7 +13,7 @@ BeltVision 是运行在工控机上的多皮带机视觉监测系统：识别皮
 
 `Cycle` 保存业务数据，`CycleContext.cycle` 持有该对象并管理运行资源；`CycleRecord` 表示正式结果，失败周期可以只有异常审计。`FrequencyMeasurement` 仍表示一条频率测量。`finish_time` 保持在正常结果准备保存或失败处理时赋值，查询和今日统计沿用此含义；人工复核不占用已回收周期的容量。
 
-运行期间，短暂 Modbus 读取失败保留上一份有效 DI 状态，按正常轮询间隔继续尝试；恢复后沿用旧状态判断真实 START/CLOSE。`io.io_failure_confirm_ms` 默认 1000，只有从首次失败开始连续达到该期限仍未读到完整有效 DI，才确认通信中断；持续时间使用单调时钟计算，每次读取成功后清零。请求超时 `io.modbus_timeout_seconds` 默认 0.5 秒，轮询间隔 `io.modbus_poll_interval_ms` 保持 50ms，确认中断后使用 `io.modbus_reconnect_interval_ms` 等待重连。
+运行期间，短暂 Modbus 读取失败保留上一份有效 DI 状态，按正常轮询间隔继续尝试；恢复后沿用旧状态判断真实 START/CLOSE。`io.io_failure_confirm_ms` 默认 1000，从第一轮失败读取开始计时，包含该次请求的等待时间；连续达到该期限仍未读到完整有效 DI 时，才确认通信中断。持续时间使用单调时钟计算，每次读取成功后清零。单次请求超时 `io.modbus_timeout_seconds` 默认 0.5 秒，Pymodbus 请求重试固定为 `retries=0`；轮询间隔 `io.modbus_poll_interval_ms` 保持 50ms，确认中断后使用 `io.modbus_reconnect_interval_ms` 等待重连。
 
 启动和正式确认 IO 中断后恢复的首份 DI 只建立基线，不补发启停事件；若现场仍开启，先等待真实关闭。每次确认 IO 中断向各机快速投递一次不绑定周期的中断事件，由 worker 按 FIFO 中断当时尚未关闭的周期；DI 入口不等待相机停流或周期收尾，随后继续重连读取，持续失败不重复投递。恢复后的基线通过同机 FIFO 排在中断事件之后应用。已关闭且正在识别或保存的周期继续处理。
 

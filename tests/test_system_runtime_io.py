@@ -16,6 +16,136 @@ from src.runtime.system_runtime import SystemRuntime
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recover_before_deadline", [False, True])
+async def test_io_confirmation_includes_first_read_wait(
+    tmp_path,
+    monkeypatch,
+    io_clock,
+    recover_before_deadline,
+):
+    """验证首次请求等待计入失败期限，及时恢复或正式中断均保持原行为。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        monkeypatch: pytest 属性替换工具。
+        io_clock: 可控制的 IO 单调时钟。
+        recover_before_deadline: 是否在零点七秒时恢复完整有效 DI。
+
+    Returns:
+        返回示例：
+            None  # 一点零五秒时中断一次，或零点七秒恢复后继续正常边沿判断
+    """
+    # 使用正式通信配置建立带 OPEN 基线的监听流程。
+    runtime = SystemRuntime(AppConfig(
+        database_path=tmp_path / "records.sqlite3",
+        evidence_directory=tmp_path / "evidence",
+        mvs_development_directory=tmp_path,
+        io_machine_channels={"1": 0},
+        modbus_timeout_seconds=0.5,
+        modbus_poll_interval_ms=50,
+        modbus_reconnect_interval_ms=1000,
+        io_failure_confirm_ms=1000,
+    ))
+    runtime.machines = {"1": SimpleNamespace()}
+    runtime.accepting_signals = True
+    runtime.io_previous_states = {0: True}
+    runtime.publish_event = AsyncMock()
+    runtime.enqueue_machine_signal = AsyncMock()
+
+    # 按请求开始、响应返回和有效状态安排真实耗时场景。
+    if recover_before_deadline:
+        readings = iter([
+            (0.0, 0.5, None),
+            (0.55, 0.7, [False]),
+            (0.75, 0.8, [True]),
+        ])
+    else:
+        readings = iter([
+            (0.0, 0.5, None),
+            (0.55, 1.05, None),
+            (2.05, 2.55, None),
+            (3.55, 3.6, [False]),
+            (3.65, 3.7, [True]),
+        ])
+    observed_baselines = []
+    observed_event_counts = []
+
+    async def read_states(**arguments):
+        """模拟请求等待，并记录上一轮监听处理的基线和事件数量。
+
+        Args:
+            arguments: DI 读取地址和通道数量。
+
+        Returns:
+            返回示例：
+                None  # 请求超时或测试轮询结束
+                [False]  # 请求完成后得到的有效 DI 状态
+        """
+        # 读取脚本耗尽后结束真实监听循环。
+        try:
+            started_time, finished_time, states = next(readings)
+        except StopIteration:
+            runtime.stopping = True
+            return None
+
+        # 核对当前请求开始时间。
+        assert io_clock.monotonic.return_value == pytest.approx(started_time)
+
+        # 保存上一轮已完成的基线和事件投递结果。
+        observed_baselines.append(dict(runtime.io_previous_states))
+        observed_event_counts.append(runtime.publish_event.await_count)
+
+        # 将单调时钟推进到当前请求返回的时刻。
+        io_clock.monotonic.return_value = finished_time
+        return states
+
+    async def wait_for_next_read(delay):
+        """将单调时钟推进本轮轮询或重连等待时间。
+
+        Args:
+            delay: 监听流程请求等待的秒数。
+
+        Returns:
+            返回示例：
+                None  # 已推进单调时间，不执行真实等待
+        """
+        io_clock.monotonic.return_value += delay
+
+    # 仅替换监听流程的等待，保留 pytest 事件循环的真实时间。
+    monkeypatch.setattr(
+        "src.runtime.system_runtime.asyncio",
+        SimpleNamespace(sleep=wait_for_next_read),
+    )
+    runtime.modbus_client = Mock(
+        read_discrete_inputs=AsyncMock(side_effect=read_states),
+    )
+    await runtime.listen_io()
+
+    # 及时恢复时保留旧基线，两个真实边沿继续正常交付。
+    if recover_before_deadline:
+        assert observed_baselines == [{0: True}, {0: True}, {0: False}]
+        assert observed_event_counts == [0, 0, 0]
+        runtime.publish_event.assert_not_awaited()
+        assert [
+            call.args[0]
+            for call in runtime.enqueue_machine_signal.await_args_list
+        ] == [EventType.MACHINE_CLOSED, EventType.MACHINE_STARTED]
+    else:
+        # 第二次失败返回后已中断，后续失败不重复发送，恢复首读只建基线。
+        assert observed_baselines == [{0: True}, {0: True}, {}, {}, {0: False}]
+        assert observed_event_counts == [0, 0, 1, 1, 2]
+        assert [
+            call.args[0].event_type
+            for call in runtime.publish_event.await_args_list
+        ] == [EventType.IO_INTERRUPTED, EventType.IO_BASELINE_RECEIVED]
+        runtime.enqueue_machine_signal.assert_awaited_once_with(
+            EventType.MACHINE_STARTED,
+            "1",
+        )
+    assert runtime.io_previous_states == {0: True}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure_times", [(0.0,), (0.0, 0.4, 0.79)])
 @pytest.mark.parametrize(
     ("previous_state", "recovered_state", "expected_event"),
@@ -69,9 +199,9 @@ async def test_transient_io_failure_preserves_state_comparison(
     readings = iter([
         *((reading_time, None) for reading_time in failure_times),
         (0.8, [recovered_state]),
-        (1.5, None),
-        (2.2, None),
-        (2.3, [recovered_state]),
+        (1.3, None),
+        (1.6, None),
+        (1.65, [recovered_state]),
     ])
 
     async def read_states(**arguments):

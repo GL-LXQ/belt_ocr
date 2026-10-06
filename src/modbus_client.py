@@ -65,6 +65,7 @@ class ModbusClient:
             返回示例：
                 AsyncModbusSerialClient  # 使用当前串口配置创建、尚未连接的客户端
         """
+        # 创建关闭请求重试的 Modbus 串口客户端。
         return AsyncModbusSerialClient(
             port=self.serial_port,
             baudrate=self.baudrate,
@@ -72,6 +73,7 @@ class ModbusClient:
             stopbits=self.stopbits,
             bytesize=self.bytesize,
             timeout=self.timeout,
+            retries=0,
         )
 
     async def connect(self) -> bool:
