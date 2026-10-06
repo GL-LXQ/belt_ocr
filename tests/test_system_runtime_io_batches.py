@@ -282,7 +282,7 @@ async def test_machine_worker_failure_remains_first_cause_of_di_batch(batch_runt
     first_machine = runtime.machines["1"]
     second_machine = runtime.machines["2"]
     original_error = RuntimeError("原始机器处理失败")
-    first_machine.handle_machine_close = AsyncMock(side_effect=original_error)
+    first_machine.end_onsite_phase = AsyncMock(side_effect=original_error)
     runtime._shutdown_system_and_release_resources = AsyncMock()
     second_stop_release = asyncio.Event()
     second_stop_entered = asyncio.Event()
@@ -327,6 +327,6 @@ async def test_machine_worker_failure_remains_first_cause_of_di_batch(batch_runt
             if not task.done():
                 task.cancel()
         await asyncio.gather(*listeners, batch_worker, return_exceptions=True)
-        first_machine.handle_machine_close = AsyncMock()
+        first_machine.end_onsite_phase = AsyncMock()
         for machine in runtime.machines.values():
             await machine.release_resources("测试退出")

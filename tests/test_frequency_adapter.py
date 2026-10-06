@@ -237,7 +237,7 @@ async def test_machine_collects_three_readings_before_close(
         polling_count += 1
         if polling_count == 5:
             event_count_at_close = len(delivered_events)
-            await machine.handle_machine_close()
+            await machine.end_onsite_phase()
         elif polling_count == 8:
             raise RuntimeError("轮询结束")
 

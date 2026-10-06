@@ -6,9 +6,9 @@ export const runtime = shallowRef<Snapshot | null>(null)
 export const connection = ref<'connecting' | 'connected' | 'reconnecting' | 'closed'>('closed')
 export const runtimeError = ref('')
 export const lastUpdate = ref<Date | null>(null)
-export const runtimeAction = ref(false)
+export const monitoringRequestPending = ref(false)
 let streamController: AbortController | null = null
-let generation = 0
+let connectionGeneration = 0
 /**
  * 更新完整运行快照和接收时间。
  * Args:
@@ -31,16 +31,16 @@ export function applySnapshot(snapshot: Snapshot, reset = false) {
 export async function connectRuntime() {
   // 取消旧连接，并为本次连接创建独立编号和取消信号。
   disconnectRuntime()
-  const current = ++generation
+  const connectionGenerationAtStart = ++connectionGeneration
   streamController = new AbortController()
   const signal = streamController.signal
   let retry = 0
-  while (!signal.aborted && current === generation) {
+  while (!signal.aborted && connectionGenerationAtStart === connectionGeneration) {
     connection.value = retry ? 'reconnecting' : 'connecting'
     try {
       // 重连后先读取完整状态，允许新后端从头编号。
       const snapshot = await api<Snapshot>('/state', { signal })
-      if (signal.aborted || current !== generation) return
+      if (signal.aborted || connectionGenerationAtStart !== connectionGeneration) return
       applySnapshot(snapshot, true)
 
       // 使用当前会话令牌订阅运行事件。
@@ -50,7 +50,7 @@ export async function connectRuntime() {
         signal,
       })
       // 释放取消后才返回的响应，不再更新连接状态。
-      if (signal.aborted || current !== generation) {
+      if (signal.aborted || connectionGenerationAtStart !== connectionGeneration) {
         await response.body?.cancel().catch(() => {})
         return
       }
@@ -60,7 +60,11 @@ export async function connectRuntime() {
       retry = 0
       // 只接受当前连接收到的成功快照事件。
       const parser = createSseParser((event) => {
-        if (event.event !== 'snapshot' || signal.aborted || current !== generation) return
+        if (
+          event.event !== 'snapshot' ||
+          signal.aborted ||
+          connectionGenerationAtStart !== connectionGeneration
+        ) return
         const envelope = JSON.parse(event.data) as Envelope<Snapshot>
         if (envelope.success) applySnapshot(envelope.data)
       })
@@ -80,7 +84,7 @@ export async function connectRuntime() {
       }
       if (!signal.aborted) throw new Error('实时连接已断开，正在重新同步。')
     } catch (error) {
-      if (signal.aborted || current !== generation) return
+      if (signal.aborted || connectionGenerationAtStart !== connectionGeneration) return
       runtimeError.value = errorText(error)
       connection.value = 'reconnecting'
       retry++
@@ -103,26 +107,26 @@ export async function connectRuntime() {
  * Returns: 无；connection 更新为 closed。
  */
 export function disconnectRuntime() {
-  generation++
+  connectionGeneration++
   streamController?.abort()
   streamController = null
   connection.value = 'closed'
 }
 /** 只发送监测启停请求，实际状态以快照为准。Args: start 或 stop。Returns: 无。 */
 export async function controlMonitoring(action: 'start' | 'stop') {
-  if (runtimeAction.value) return
-  runtimeAction.value = true
-  const current = generation
+  if (monitoringRequestPending.value) return
+  monitoringRequestPending.value = true
+  const connectionGenerationAtStart = connectionGeneration
   try {
     const snapshot = await api<Snapshot>(`/monitoring/${action}`, { method: 'POST' })
     // 只将操作结果写入发起请求时的连接。
-    if (current !== generation) return
+    if (connectionGenerationAtStart !== connectionGeneration) return
     applySnapshot(snapshot)
     runtimeError.value = ''
   } catch (error) {
-    if (current === generation) runtimeError.value = errorText(error)
+    if (connectionGenerationAtStart === connectionGeneration) runtimeError.value = errorText(error)
   } finally {
     // 已提交的操作结束后释放操作锁。
-    runtimeAction.value = false
+    monitoringRequestPending.value = false
   }
 }

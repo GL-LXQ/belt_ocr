@@ -253,7 +253,7 @@ def create_app(
             return make_response(Result.error(str(error)), 503)
 
         async def stream_snapshots():
-            """发送完整状态和保活注释，结束时释放当前订阅。
+            """发送完整状态和保活注释。
 
             Args:
                 无外部参数。
@@ -261,24 +261,27 @@ def create_app(
             Returns:
                 bytes  # 包含 id、event 和 data 的 SSE 帧或保活注释
             """
-            try:
-                while not await request.is_disconnected():
-                    # 等待状态变化，长时间无变化时发送保活消息。
-                    try:
-                        snapshot = await asyncio.wait_for(queue.get(), timeout=15)
-                    except asyncio.TimeoutError:
-                        yield b": keepalive\n\n"
-                        continue
-                    if snapshot is None:
-                        break
+            while not await request.is_disconnected():
+                # 等待状态变化，长时间无变化时发送保活消息。
+                try:
+                    snapshot = await asyncio.wait_for(queue.get(), timeout=15)
+                except asyncio.TimeoutError:
+                    yield b": keepalive\n\n"
+                    continue
+                if snapshot is None:
+                    break
 
-                    # 将完整快照编码为 SSE 事件。
-                    content = ApiResult[RuntimeSnapshot](success=True, data=snapshot).model_dump(mode="json")
-                    payload = json.dumps(content, ensure_ascii=False, separators=(",", ":"))
-                    yield f"id: {snapshot['sequence']}\nevent: snapshot\ndata: {payload}\n\n".encode()
-            finally:
-                # 连接结束后移除本次订阅。
-                host.unsubscribe(queue)
+                # 将完整快照编码为 SSE 事件。
+                content = ApiResult[RuntimeSnapshot](
+                    success=True,
+                    data=snapshot,
+                ).model_dump(mode="json")
+                payload = json.dumps(content, ensure_ascii=False, separators=(",", ":"))
+                yield (
+                    f"id: {snapshot['sequence']}\nevent: snapshot\ndata: {payload}\n\n"
+                ).encode()
+
+        # 由响应结束流程释放当前订阅。
         return ResourceStreamingResponse(
             stream_snapshots(),
             release=lambda: host.unsubscribe(queue),

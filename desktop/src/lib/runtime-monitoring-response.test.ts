@@ -9,7 +9,7 @@ import {
   disconnectRuntime,
   lastUpdate,
   runtime,
-  runtimeAction,
+  monitoringRequestPending,
   runtimeError,
 } from '../composables/useRuntime'
 import type { Snapshot } from './types'
@@ -144,7 +144,7 @@ beforeEach(() => {
   disconnectRuntime()
   runtime.value = null
   runtimeError.value = ''
-  runtimeAction.value = false
+  monitoringRequestPending.value = false
   lastUpdate.value = null
 })
 
@@ -169,7 +169,7 @@ describe('监测响应连接归属', () => {
     const mutation = controlMonitoring(action)
     mutations.push(mutation)
     await flushPromises()
-    expect(runtimeAction.value).toBe(true)
+    expect(monitoringRequestPending.value).toBe(true)
 
     // 旧操作已经提交，后端退出后启动新的低序号连接。
     disconnectRuntime()
@@ -189,7 +189,7 @@ describe('监测响应连接归属', () => {
     expect.soft(runtime.value).toBe(currentSnapshot)
     expect.soft(lastUpdate.value).toBe(currentUpdate)
     expect.soft(runtimeError.value).toBe('')
-    expect.soft(runtimeAction.value).toBe(false)
+    expect.soft(monitoringRequestPending.value).toBe(false)
     transport.publish(2)
     await flushPromises()
     expect(runtime.value?.sequence).toBe(2)
@@ -206,7 +206,7 @@ describe('监测响应连接归属', () => {
     await mutation
     expect(runtimeError.value).toBe('')
     expect(runtime.value?.sequence).toBe(1)
-    expect(runtimeAction.value).toBe(false)
+    expect(monitoringRequestPending.value).toBe(false)
   })
 
   it('新后端连接后忽略旧请求的迟到网络失败', async () => {
@@ -274,20 +274,20 @@ describe('监测响应连接归属', () => {
     )
     disconnectRuntime()
     await connectBackend('new.test')
-    expect(runtimeAction.value).toBe(true)
+    expect(monitoringRequestPending.value).toBe(true)
     await controlMonitoring('stop')
     expect(transport.fetch.mock.calls.filter(([url]) => url.includes('/monitoring/'))).toHaveLength(
       1,
     )
     transport.settle(makeSnapshot(91))
     await mutation
-    expect(runtimeAction.value).toBe(false)
+    expect(monitoringRequestPending.value).toBe(false)
     await controlMonitoring('stop')
     expect(transport.fetch.mock.calls.filter(([url]) => url.includes('/monitoring/'))).toHaveLength(
       2,
     )
     expect(transport.fetch.mock.calls.at(-1)?.[0]).toBe('http://new.test/api/v1/monitoring/stop')
-    expect(runtimeAction.value).toBe(false)
+    expect(monitoringRequestPending.value).toBe(false)
   })
 
   it('同一连接的成功结果仍更新快照并清除错误', async () => {
@@ -301,7 +301,7 @@ describe('监测响应连接归属', () => {
     expect(runtime.value?.sequence).toBe(91)
     expect(runtime.value?.running).toBe(true)
     expect(runtimeError.value).toBe('')
-    expect(runtimeAction.value).toBe(false)
+    expect(monitoringRequestPending.value).toBe(false)
   })
 
   it('同一连接的失败结果仍显示错误并保留快照', async () => {
@@ -314,7 +314,7 @@ describe('监测响应连接归属', () => {
     await mutation
     expect(runtime.value).toBe(currentSnapshot)
     expect(runtimeError.value).toBe('当前后端停止失败')
-    expect(runtimeAction.value).toBe(false)
+    expect(monitoringRequestPending.value).toBe(false)
   })
 
   it('同一连接的较旧成功快照仍服从现有序号规则', async () => {
@@ -329,6 +329,6 @@ describe('监测响应连接归属', () => {
     await mutation
     expect(runtime.value).toBe(currentSnapshot)
     expect(lastUpdate.value).toBe(currentUpdate)
-    expect(runtimeAction.value).toBe(false)
+    expect(monitoringRequestPending.value).toBe(false)
   })
 })

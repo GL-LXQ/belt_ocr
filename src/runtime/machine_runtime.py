@@ -448,7 +448,7 @@ class MachineRuntime:
         # 启动本轮周期超时任务。
         self.schedule_timeout(cycle, EventType.CYCLE_TIMEOUT, self.config.max_cycle_open_ms)
 
-    async def handle_machine_close(
+    async def end_onsite_phase(
         self,
         interrupted: bool = False,
         capture_stop_time: float | None = None,
@@ -492,78 +492,12 @@ class MachineRuntime:
                 self.waiting_cycle_reset = False
                 self.pending_reset_cycle_id = None
         else:
-            # 记录本轮开始关闭；正常关闭不带失败原因。
-            logger.debug(
-                "开始结束当前周期 machine_id=%s cycle_id=%s，中断：%s，原因：%s",
-                cycle.machine_id,
-                cycle.cycle_id,
+            self.begin_onsite_close(
+                cycle_context,
                 interrupted,
-                failure_reason if interrupted else None,
+                capture_stop_time,
+                failure_reason,
             )
-
-            # 保存本轮采集停止时间。
-            cycle.capture_stop_time = (
-                capture_stop_time if capture_stop_time is not None else asyncio.get_running_loop().time()
-            )
-
-            # 通知界面当前周期已经收到关闭信号。
-            if self.notify_onsite_phase_closed is not None:
-                self.notify_onsite_phase_closed(cycle.machine_id, cycle.cycle_id)
-
-            # 异常中断后，等待现场真正关闭后再允许开始下一轮周期。
-            self.waiting_cycle_reset = interrupted
-            self.pending_reset_cycle_id = cycle.cycle_id if interrupted else None
-
-            # 停止把后续频率读数归到本轮周期。
-            if self.frequency_adapter.active_cycle_id == cycle.cycle_id:
-                self.frequency_adapter.active_cycle_id = None
-
-            # 根据中断状态、频率状态和已有读数确定最终频率。
-            if interrupted or cycle.frequency_state == FrequencyState.FAILED:
-                # 中断或频率采集失败时不生成最终频率，已经收到的读数仍然保留。
-                cycle.final_frequency = None
-                cycle.frequency_state = FrequencyState.FAILED
-            elif cycle.measurement_frequencies:
-                # 正常结束且已有有效读数时，最后一条读数作为最终频率。
-                cycle.final_frequency = cycle.measurement_frequencies[-1]
-                cycle.frequency_state = FrequencyState.SUCCESS
-            else:
-                # 正常结束但没有有效读数时，频率采集按失败处理。
-                cycle.frequency_state = FrequencyState.FAILED
-                cycle.errors.append("FREQUENCY_NO_VALID_MEASUREMENT")
-
-            # 记录本轮频率结果或缺失提示。
-            if not interrupted and cycle.frequency_state == FrequencyState.FAILED:
-                logger.warning("当前周期缺少有效频率，需要复核 machine_id=%s cycle_id=%s", cycle.machine_id, cycle.cycle_id)
-            else:
-                logger.debug(
-                    "频率采集结束 machine_id=%s cycle_id=%s，读数 %s 条，状态：%s，最终频率 %s Hz",
-                    cycle.machine_id,
-                    cycle.cycle_id,
-                    len(cycle.measurement_frequencies),
-                    cycle.frequency_state.value,
-                    cycle.final_frequency.value_hz if cycle.final_frequency is not None else None,
-                )
-
-            # 通知界面频率采集的最终状态。
-            if self.notify_cycle_progress is not None:
-                frequency_progress_status = (
-                    ProgressStatus.SUCCESS
-                    if cycle.frequency_state == FrequencyState.SUCCESS
-                    else ProgressStatus.FAILED
-                )
-
-                self.notify_cycle_progress(
-                    cycle.machine_id,
-                    cycle.cycle_id,
-                    ProgressStage.FREQUENCY_COLLECTION,
-                    frequency_progress_status,
-                )
-
-            # 取消本轮等待现场关闭的超时任务。
-            deadline = cycle_context.deadline_tasks.get(EventType.CYCLE_TIMEOUT)
-            if deadline is not None:
-                deadline.cancel()
 
         # 等待本轮相机停止采集。
         await self.camera.inform_capture_workflow_stop(cycle_context.capture_task)
@@ -581,6 +515,107 @@ class MachineRuntime:
         # 检查本轮释放条件并通知状态等待方。
         self.release_finished_cycle(cycle.cycle_id)
         self.state_changed.set()
+
+    def begin_onsite_close(
+        self,
+        cycle_context: CycleContext,
+        interrupted: bool,
+        capture_stop_time: float | None,
+        failure_reason: str,
+    ) -> None:
+        """登记首次现场关闭，冻结频率结果并取消现场超时任务。
+
+        Args:
+            cycle_context: 正在结束现场阶段的周期上下文。
+            interrupted: 是否由故障、超时或退出触发关闭。
+            capture_stop_time: 采集截止时间，省略时使用当前单调时间。
+            failure_reason: 中断时记录的失败原因。
+
+        Returns:
+            返回示例：
+                None  # 关闭状态和频率结果已登记，相机停流仍由主流程等待
+        """
+        cycle = cycle_context.cycle
+
+        # 记录本轮开始关闭；正常关闭不带失败原因。
+        logger.debug(
+            "开始结束当前周期 machine_id=%s cycle_id=%s，中断：%s，原因：%s",
+            cycle.machine_id,
+            cycle.cycle_id,
+            interrupted,
+            failure_reason if interrupted else None,
+        )
+
+        # 保存本轮采集停止时间。
+        cycle.capture_stop_time = (
+            capture_stop_time
+            if capture_stop_time is not None
+            else asyncio.get_running_loop().time()
+        )
+
+        # 通知界面当前周期已进入现场关闭处理。
+        if self.notify_onsite_phase_closed is not None:
+            self.notify_onsite_phase_closed(cycle.machine_id, cycle.cycle_id)
+
+        # 异常中断后，等待现场真正关闭后再允许开始下一轮周期。
+        self.waiting_cycle_reset = interrupted
+        self.pending_reset_cycle_id = cycle.cycle_id if interrupted else None
+
+        # 停止把后续频率读数归到本轮周期。
+        if self.frequency_adapter.active_cycle_id == cycle.cycle_id:
+            self.frequency_adapter.active_cycle_id = None
+
+        # 根据中断状态、频率状态和已有读数确定最终频率。
+        if interrupted or cycle.frequency_state == FrequencyState.FAILED:
+            # 中断或频率采集失败时不生成最终频率，已经收到的读数仍然保留。
+            cycle.final_frequency = None
+            cycle.frequency_state = FrequencyState.FAILED
+        elif cycle.measurement_frequencies:
+            # 正常结束且已有有效读数时，最后一条读数作为最终频率。
+            cycle.final_frequency = cycle.measurement_frequencies[-1]
+            cycle.frequency_state = FrequencyState.SUCCESS
+        else:
+            # 正常结束但没有有效读数时，频率采集按失败处理。
+            cycle.frequency_state = FrequencyState.FAILED
+            cycle.errors.append("FREQUENCY_NO_VALID_MEASUREMENT")
+
+        # 记录本轮频率结果或缺失提示。
+        if not interrupted and cycle.frequency_state == FrequencyState.FAILED:
+            logger.warning(
+                "当前周期缺少有效频率，需要复核 machine_id=%s cycle_id=%s",
+                cycle.machine_id,
+                cycle.cycle_id,
+            )
+        else:
+            logger.debug(
+                "频率采集结束 machine_id=%s cycle_id=%s，读数 %s 条，状态：%s，最终频率 %s Hz",
+                cycle.machine_id,
+                cycle.cycle_id,
+                len(cycle.measurement_frequencies),
+                cycle.frequency_state.value,
+                cycle.final_frequency.value_hz
+                if cycle.final_frequency is not None else None,
+            )
+
+        # 通知界面频率采集的最终状态。
+        if self.notify_cycle_progress is not None:
+            frequency_progress_status = (
+                ProgressStatus.SUCCESS
+                if cycle.frequency_state == FrequencyState.SUCCESS
+                else ProgressStatus.FAILED
+            )
+
+            self.notify_cycle_progress(
+                cycle.machine_id,
+                cycle.cycle_id,
+                ProgressStage.FREQUENCY_COLLECTION,
+                frequency_progress_status,
+            )
+
+        # 取消本轮等待现场关闭的超时任务。
+        timeout_task = cycle_context.deadline_tasks.get(EventType.CYCLE_TIMEOUT)
+        if timeout_task is not None:
+            timeout_task.cancel()
 
     async def handle_event(self, event: RuntimeEvent) -> None:
         """处理周期事件，并清除该事件的图片占用标志。
@@ -623,12 +658,15 @@ class MachineRuntime:
                 return
 
             case EventType.MACHINE_CLOSED:
-                await self.handle_machine_close(capture_stop_time=event.received_monotonic, close_event=event)
+                await self.end_onsite_phase(
+                    capture_stop_time=event.received_monotonic,
+                    close_event=event,
+                )
                 return
 
             # 系统退出时中断当前周期。
             case EventType.SHUTDOWN:
-                await self.handle_machine_close(interrupted=True)
+                await self.end_onsite_phase(interrupted=True)
                 return
 
             # IO 通信中断时，结束仍在采集的当前周期。
@@ -642,7 +680,7 @@ class MachineRuntime:
 
                 # 只中断尚未收到关闭信号的周期。
                 if cycle is not None and cycle.capture_stop_time is None:
-                    await self.handle_machine_close(
+                    await self.end_onsite_phase(
                         interrupted=True, failure_reason="IO 通信中断"
                     )
 
@@ -707,7 +745,7 @@ class MachineRuntime:
                 self.active_cycle_id == cycle.cycle_id
                 and cycle.capture_stop_time is None
             ):
-                await self.handle_machine_close(
+                await self.end_onsite_phase(
                     interrupted=True,
                     failure_reason="周期超时",
                 )
@@ -1287,7 +1325,7 @@ class MachineRuntime:
         # 中断仍在现场采集的周期。
         if self.active_cycle_id is not None:
             try:
-                await self.handle_machine_close(
+                await self.end_onsite_phase(
                     interrupted=True,
                     failure_reason=shutdown_reason,
                 )

@@ -7,7 +7,7 @@ import {
   applySnapshot,
   connection,
   runtime,
-  runtimeAction,
+  monitoringRequestPending,
   runtimeError,
 } from '../composables/useRuntime'
 import type { Configuration, Machine, Snapshot } from '../lib/types'
@@ -153,7 +153,7 @@ function createSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
 
 beforeEach(() => {
   runtime.value = null
-  runtimeAction.value = false
+  monitoringRequestPending.value = false
   runtimeError.value = ''
   connection.value = 'connected'
   vi.mocked(api).mockReset()
@@ -167,7 +167,7 @@ beforeEach(() => {
 afterEach(() => {
   mountedPages.splice(0).forEach((wrapper) => wrapper.unmount())
   runtime.value = null
-  runtimeAction.value = false
+  monitoringRequestPending.value = false
   runtimeError.value = ''
   connection.value = 'closed'
 })

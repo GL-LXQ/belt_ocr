@@ -4,7 +4,7 @@ import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-uti
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import { configureApi } from '../lib/api'
 import { formatDate } from '../lib/format'
-import { connection, runtime, runtimeAction, runtimeError } from '../composables/useRuntime'
+import { connection, runtime, monitoringRequestPending, runtimeError } from '../composables/useRuntime'
 import type { AbnormalEvent, Configuration, Machine, CycleRecord, Snapshot } from '../lib/types'
 import HistoryView from './HistoryView.vue'
 import MachinesView from './MachinesView.vue'
@@ -185,7 +185,7 @@ beforeEach(() => {
   // 重置每个测试的连接状态和请求记录。
   configureApi('http://127.0.0.1:8765', 'workflow-token')
   runtime.value = null
-  runtimeAction.value = false
+  monitoringRequestPending.value = false
   runtimeError.value = ''
   connection.value = 'connected'
   requests.length = 0

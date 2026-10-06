@@ -162,7 +162,7 @@ async def fail_and_settle_machine_cycle(recognizer, tmp_path):
     # 使用生产 OCR 校验、失败审计和现场关闭路径回收本轮上下文。
     await machine.run_ocr_pipeline(cycle, (frame,))
     await wait_for_failure_audit(machine)
-    await machine.handle_machine_close()
+    await machine.end_onsite_phase()
     assert cycle.state == CycleState.FAILED
     assert not machine.cycle_contexts
     assert machine.active_cycle is None

@@ -82,8 +82,10 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
         Returns:
             EvidenceService(...)  # 复用本次应用的周期服务
         """
-        records = service if service is not None else request.app.state.cycle_record_service
-        return EvidenceService(records)
+        cycle_record_service = (
+            service if service is not None else request.app.state.cycle_record_service
+        )
+        return EvidenceService(cycle_record_service)
 
     @router.get("/records/{cycle_id}/evidence", response_model=EvidencePageResponse)
     def read_evidence_page(
@@ -186,7 +188,7 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
 
         # 原图分块读取，不在服务端缓存完整图片。
         def iterate_image():
-            """从已打开的文件逐块读取图片，结束后关闭文件。
+            """从已打开的文件逐块读取图片。
 
             Args:
                 无。
@@ -194,11 +196,8 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
             Returns:
                 bytes  # 每块最多 65536 字节的 JPEG 内容
             """
-            try:
-                while chunk := image_file.read(65536):
-                    yield chunk
-            finally:
-                image_file.close()
+            while image_chunk := image_file.read(65536):
+                yield image_chunk
 
         headers["Content-Length"] = str(size)
         headers["Content-Disposition"] = f"inline; filename*=UTF-8''{quote(filename, safe='')}"

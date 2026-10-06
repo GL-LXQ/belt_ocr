@@ -1,6 +1,5 @@
 """验证 MVS 加载器在监测重启和初始化失败后复用搜索目录。"""
 
-import copy
 import ctypes
 import importlib
 from pathlib import Path
@@ -78,14 +77,10 @@ def create_loader_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Simp
                 import_module=Mock(),  # 绑定导入入口
             )
     """
-    # 确认直接使用被测模块，保留原实现的容器类型以支持缺陷对照。
-    assert sys.modules["src.camera.hikrobot_sdk"] is hikrobot_sdk
-    assert hikrobot_sdk.load_mvs_sdk.__module__ == "src.camera.hikrobot_sdk"
-    handles = copy.copy(hikrobot_sdk._dll_directory_handles)
-    handles.clear()
-    monkeypatch.setattr(hikrobot_sdk, "_dll_directory_handles", handles)
-    if hasattr(hikrobot_sdk, "_dll_path_directories"):
-        monkeypatch.setattr(hikrobot_sdk, "_dll_path_directories", set())
+    # 隔离每个用例的绑定目录和搜索目录登记。
+    monkeypatch.setattr(hikrobot_sdk, "_binding_directories", None)
+    monkeypatch.setattr(hikrobot_sdk, "_dll_directory_handles", {})
+    monkeypatch.setattr(hikrobot_sdk, "_dll_path_directories", set())
 
     # 临时文件只满足路径检查，厂商绑定由测试缓存提供。
     development_directory = tmp_path / "Development"
@@ -336,6 +331,77 @@ def test_loader_reuses_equal_path_values(loader_state: SimpleNamespace) -> None:
     assert loader_state.camera_class.MV_CC_Initialize.call_count == 2
     assert loader_state.camera_class.MV_CC_Finalize.call_count == 2
     loader_state.cookie.close.assert_not_called()
+
+
+@pytest.mark.parametrize("changed_path", ["development", "dll"])
+@pytest.mark.parametrize(
+    "stage",
+    ["loaded", "first_import", "partial_import", "initialize"],
+)
+def test_loader_rejects_changed_paths_after_import(loader_state, changed_path, stage):
+    """拒绝切换已开始导入的 SDK 目录，原目录仍可重新加载。
+
+    Args:
+        loader_state: 已隔离的加载器依赖。
+        changed_path: 本次修改开发目录或动态库目录。
+        stage: 首次加载正常完成或在指定阶段失败。
+
+    Returns:
+        返回示例：
+            None  # 新目录被拒绝且搜索状态未改变，原目录重试成功
+    """
+    # 覆盖完整加载、绑定导入失败和 SDK 初始化失败。
+    development_directory = loader_state.development_directory
+    dll_directory = loader_state.dll_directory
+    if stage in ("first_import", "partial_import"):
+        import_error = ImportError("测试绑定导入失败")
+        loader_state.import_module.side_effect = (
+            [import_error] if stage == "first_import"
+            else [loader_state.modules[BINDING_NAMES[0]], import_error]
+        )
+        with pytest.raises(ImportError):
+            hikrobot_sdk.load_mvs_sdk(development_directory, dll_directory)
+    elif stage == "initialize":
+        loader_state.camera_class.MV_CC_Initialize.side_effect = [7, 0]
+        with pytest.raises(hikrobot_sdk.MvsError, match="Initialize"):
+            hikrobot_sdk.load_mvs_sdk(development_directory, dll_directory)
+    else:
+        sdk = hikrobot_sdk.load_mvs_sdk(development_directory, dll_directory)
+        sdk.close()
+
+    # 保存拒绝启动前的搜索环境和导入次数。
+    original_search_path = list(hikrobot_sdk.sys.path)
+    original_environment = dict(loader_state.environment)
+    original_import_count = loader_state.import_module.call_count
+    initialization_count = loader_state.camera_class.MV_CC_Initialize.call_count
+
+    # 准备另一套合法路径，确保拒绝来自目录切换检查。
+    if changed_path == "development":
+        development_directory = development_directory.parent / "OtherDevelopment"
+        import_directory = development_directory / "Samples" / "Python" / "MvImport"
+        import_directory.mkdir(parents=True)
+        (import_directory / "MvCameraControl_class.py").write_text(
+            "# 测试另一套绑定。\n", encoding="utf-8"
+        )
+    else:
+        dll_directory = dll_directory.parent / "OtherRuntime"
+
+    # 新路径不得触发导入、初始化或搜索目录变更。
+    with pytest.raises(hikrobot_sdk.MvsError, match="SDK 路径修改后请重启应用"):
+        hikrobot_sdk.load_mvs_sdk(development_directory, dll_directory)
+    assert hikrobot_sdk.sys.path == original_search_path
+    assert dict(loader_state.environment) == original_environment
+    assert loader_state.import_module.call_count == original_import_count
+    assert loader_state.camera_class.MV_CC_Initialize.call_count == initialization_count
+    loader_state.add_directory.assert_called_once_with(str(loader_state.dll_directory))
+
+    # 保留原目录的重试能力。
+    loader_state.import_module.side_effect = None
+    sdk = hikrobot_sdk.load_mvs_sdk(
+        loader_state.development_directory,
+        loader_state.dll_directory,
+    )
+    sdk.close()
 
 
 @pytest.mark.parametrize("pointer_size, architecture", [(8, "Win64_x64"), (4, "Win32_i86")])

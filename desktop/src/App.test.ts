@@ -16,7 +16,7 @@ import {
   connection,
   disconnectRuntime,
   runtime,
-  runtimeAction,
+  monitoringRequestPending,
   runtimeError,
 } from './composables/useRuntime'
 import type { BackendStatus, RuntimeMachine, Snapshot } from './lib/types'
@@ -108,7 +108,7 @@ beforeEach(() => {
   }
   runtime.value = null
   connection.value = 'closed'
-  runtimeAction.value = false
+  monitoringRequestPending.value = false
   runtimeError.value = ''
 
   // 记录原生状态订阅，并模拟已就绪服务的连接参数。

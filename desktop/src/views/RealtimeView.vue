@@ -25,7 +25,7 @@ import {
   runtime,
   connection,
   runtimeError,
-  runtimeAction,
+  monitoringRequestPending,
   controlMonitoring,
   lastUpdate,
   applySnapshot,
@@ -63,7 +63,7 @@ const faultCount = computed(
 )
 const transition = computed(
   () =>
-    runtimeAction.value ||
+    monitoringRequestPending.value ||
     runtime.value?.status === 'starting' ||
     runtime.value?.status === 'stopping',
 )

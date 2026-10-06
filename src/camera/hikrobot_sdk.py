@@ -584,6 +584,9 @@ _dll_directory_handles: dict[Path, object] = {}
 # 记录已经补充 PATH 的 DLL 目录。
 _dll_path_directories: set[Path] = set()
 
+# 保存本进程首次导入绑定时使用的开发目录和动态库目录。
+_binding_directories: tuple[Path, Path] | None = None
+
 
 def load_mvs_sdk(development_directory: Path, dll_directory: Path | None = None) -> MvsSdk:
     """从本机 MVS 安装目录加载官方 Python 绑定并初始化 SDK。
@@ -596,18 +599,33 @@ def load_mvs_sdk(development_directory: Path, dll_directory: Path | None = None)
         返回示例：
             sdk  # 已初始化的 MvsSdk 资源对象，使用结束后调用 close()
     """
+    global _binding_directories
+
+    # 未指定时按位数定位 Windows 公共 MVS Runtime 目录。
+    if dll_directory is None:
+        architecture = (
+            "Win64_x64" if ctypes.sizeof(ctypes.c_void_p) == 8 else "Win32_i86"
+        )
+        common_directory = Path(os.environ.get(
+            "CommonProgramFiles(x86)",
+            r"C:\Program Files (x86)\Common Files",
+        ))
+        dll_directory = common_directory / "MVS" / "Runtime" / architecture
+
+    # 拒绝在同一进程中切换已开始导入的 SDK 目录。
+    requested_directories = (development_directory, dll_directory)
+    if (
+        _binding_directories is not None
+        and requested_directories != _binding_directories
+    ):
+        raise MvsError("SDK 路径修改后请重启应用。")
+
     # 将官方 Python 绑定目录加入模块搜索路径。
     import_directory = development_directory / "Samples" / "Python" / "MvImport"
     if not (import_directory / "MvCameraControl_class.py").is_file():
         raise MvsError(f"未找到官方 Python 绑定：{import_directory}")
     if str(import_directory) not in sys.path:
         sys.path.insert(0, str(import_directory))
-
-    # 未指定时按位数定位 Windows 公共 MVS Runtime 目录。
-    if dll_directory is None:
-        architecture = "Win64_x64" if ctypes.sizeof(ctypes.c_void_p) == 8 else "Win32_i86"
-        common_directory = Path(os.environ.get("CommonProgramFiles(x86)", r"C:\Program Files (x86)\Common Files"))
-        dll_directory = common_directory / "MVS" / "Runtime" / architecture
 
     # 为尚未登记的目录保留 DLL 搜索句柄。
     if dll_directory not in _dll_directory_handles:
@@ -619,6 +637,7 @@ def load_mvs_sdk(development_directory: Path, dll_directory: Path | None = None)
         _dll_path_directories.add(dll_directory)
 
     # 延迟导入官方绑定并统一交给 SDK 封装。
+    _binding_directories = requested_directories
     camera_module = importlib.import_module("MvCameraControl_class")
     binding = SimpleNamespace(
         camera_class=camera_module.MvCamera,

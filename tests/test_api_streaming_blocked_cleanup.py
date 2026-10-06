@@ -224,11 +224,9 @@ def test_image_cancel_during_pipe_read_keeps_loop_alive(monkeypatch, fail_close,
 
         response = endpoint("cycle", "image", Request(scope, receive))
         task = asyncio.create_task(response(scope, receive, send))
-        retained_iterator = None
         try:
             # readinto 的入口位于 BufferedReader 原生锁保护内。
             await wait_thread_event(state.read_entered)
-            retained_iterator = response.body_iterator.ag_frame.f_locals["as_iterator"]
             assert state.read_active
             assert state.read_thread != get_ident()
             task.cancel("first cancellation")
@@ -263,8 +261,6 @@ def test_image_cancel_during_pipe_read_keeps_loop_alive(monkeypatch, fail_close,
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-            if retained_iterator is not None:
-                retained_iterator.close()
             await response.body_iterator.aclose()
 
     try:

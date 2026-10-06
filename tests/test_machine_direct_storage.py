@@ -482,7 +482,7 @@ async def test_late_frequency_after_close_is_audited(
             ))
 
         # 真实 CLOSE 结束频率采集并保留仍在等待 OCR 的周期。
-        await machine.handle_machine_close()
+        await machine.end_onsite_phase()
         assert cycle.frequency_state == frequency_state
         assert machine.frequency_adapter.active_cycle_id is None
         assert cycle.cycle_id in machine.cycle_contexts
@@ -1346,7 +1346,7 @@ async def test_empty_capture_fails_and_waits_for_close(tmp_path: Path) -> None:
     camera_state_notification.assert_not_called()
 
     # 收到真实关闭后释放失败周期。
-    await machine.handle_machine_close()
+    await machine.end_onsite_phase()
     assert machine.active_cycle is None
 
 
@@ -1373,7 +1373,7 @@ async def test_close_without_frequency_logs_review_only_when_not_interrupted(tmp
 
     try:
         # 执行真实关闭流程并等待本轮保存完成。
-        await machine.handle_machine_close(interrupted=interrupted, failure_reason="周期超时")
+        await machine.end_onsite_phase(interrupted=interrupted, failure_reason="周期超时")
         if interrupted:
             await wait_for_failure_audit(machine)
         else:
@@ -1424,21 +1424,21 @@ async def test_cycle_close_notifies_once_for_current_cycle(
     machine.notify_onsite_phase_closed = notification
 
     # 旧周期关闭不改变当前周期。
-    await machine.handle_machine_close(close_event=RuntimeEvent(
+    await machine.end_onsite_phase(close_event=RuntimeEvent(
         EventType.MACHINE_CLOSED, "1", "old-session"
     ))
     notification.assert_not_called()
     assert cycle.capture_stop_time is None
 
     # 首次关闭当前周期时发送一次通知。
-    await machine.handle_machine_close(interrupted=interrupted)
+    await machine.end_onsite_phase(interrupted=interrupted)
     notification.assert_called_once_with("1", "session-1")
 
     # 重复关闭和空闲关闭不再发送通知。
-    await machine.handle_machine_close(interrupted=interrupted)
+    await machine.end_onsite_phase(interrupted=interrupted)
     machine.cycle_contexts.clear()
     machine.active_cycle_id = None
-    await machine.handle_machine_close()
+    await machine.end_onsite_phase()
     notification.assert_called_once_with("1", "session-1")
 
 
@@ -1529,7 +1529,7 @@ async def test_capture_failure_is_audited_and_blocks_new_cycle(tmp_path: Path) -
     assert json.loads(events[0][3])["cycle_errors"] == cycle.errors
 
     # 现场关闭后即使相机恢复可用，本机仍不再受理 START。
-    await machine.handle_machine_close()
+    await machine.end_onsite_phase()
     assert machine.active_cycle is None
     sdk_camera.faulted = False
     await machine.handle_machine_start()
@@ -1626,7 +1626,7 @@ async def test_late_capture_failure_notifies_without_repeating_cycle_failure(
     assert progress_updates == progress_before_capture_failure
 
     # 真实 CLOSE 释放周期，本机故障继续阻止下一次 START。
-    await machine.handle_machine_close()
+    await machine.end_onsite_phase()
     assert machine.active_cycle is None
     await machine.handle_machine_start()
     assert machine.active_cycle is None
@@ -2323,7 +2323,7 @@ async def test_consecutive_ocr_lock_wait_timeouts_are_recorded_per_cycle(
             assert EventType.OCR_TIMEOUT not in cycle_context.deadline_tasks
 
             # 真实 CLOSE 释放本轮，再创建下一轮周期。
-            await machine.handle_machine_close()
+            await machine.end_onsite_phase()
             assert machine.active_cycle is None
             machine.camera.delivery_task = asyncio.get_running_loop().create_future()
             machine.camera.delivery_task.set_result(None)
@@ -2512,7 +2512,7 @@ async def test_ocr_failure_close_releases_cycle_while_old_task_finishes(
         assert not old_task.done()
 
         # 真实 CLOSE 解除现场占用，旧线程收尾期间建立新周期。
-        await machine.handle_machine_close()
+        await machine.end_onsite_phase()
         assert machine.active_cycle is None
         machine.camera.delivery_task = asyncio.get_running_loop().create_future()
         await machine.handle_machine_start()
@@ -2850,7 +2850,7 @@ async def test_audit_failure_does_not_block_cycle_cleanup(
     await machine.handle_cycle_failure(cycle, "此次相机没有采集到任何帧")
     await wait_for_failure_audit(machine)
     assert machine.active_cycle is cycle
-    await machine.handle_machine_close()
+    await machine.end_onsite_phase()
 
     # 核对审计写入只尝试一次且周期已释放。
     database.save_abnormal_event.assert_called_once()
@@ -3136,7 +3136,7 @@ async def test_ocr_notification_precedes_close_and_survives_release(tmp_path: Pa
 
     # 重复结果被忽略，CLOSE 后正常提交并释放周期。
     await machine.handle_event(RuntimeEvent(EventType.OCR_COMPLETED, "1", cycle.cycle_id, result))
-    await machine.handle_machine_close()
+    await machine.end_onsite_phase()
     await cycle_context.result_storage_task
     assert cycle.state == CycleState.COMMITTED
     assert cycle.ocr_result is None
@@ -4222,7 +4222,7 @@ async def test_capacity_waits_for_queued_frames_and_bounds_refusal_audit(
         await machine.handle_machine_start()
         await asyncio.wait_for(audit_started.wait(), 1)
         refusal_task = machine.rejected_start_audit_task
-        await machine.handle_machine_close()
+        await machine.end_onsite_phase()
         await machine.handle_machine_start()
         assert machine.rejected_start_audit_task is refusal_task
         database.save_abnormal_event.assert_called_once()
@@ -4245,7 +4245,7 @@ async def test_capacity_waits_for_queued_frames_and_bounds_refusal_audit(
         machine.camera.start_capture.assert_not_called()
 
         # 真实 CLOSE 复位后只采集新的 START，不补拍被拒收皮带。
-        await machine.handle_machine_close()
+        await machine.end_onsite_phase()
         await machine.handle_machine_start()
         assert machine.active_cycle is not None
         assert machine.active_cycle.cycle_id not in {
@@ -4332,7 +4332,7 @@ async def test_cancelled_ocr_thread_keeps_capacity_until_actual_finish(tmp_path:
         thread_release.set()
         await asyncio.gather(old_task, return_exceptions=True)
         assert first.cycle_id not in machine.cycle_contexts
-        await machine.handle_machine_close()
+        await machine.end_onsite_phase()
         await machine.handle_machine_start()
         machine.camera.start_capture.assert_called_once()
         assert machine.active_cycle.cycle_id != second.cycle_id

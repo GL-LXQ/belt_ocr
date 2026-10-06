@@ -39,16 +39,16 @@ class EvidenceAccessError(Exception):
 class EvidenceService:
     """列出并打开周期记录对应目录中的证据图片。"""
 
-    def __init__(self, records: CycleRecordService) -> None:
+    def __init__(self, cycle_record_service: CycleRecordService) -> None:
         """保存周期记录查询服务。
 
         Args:
-            records: 现有周期记录服务。
+            cycle_record_service: 现有周期记录服务。
 
         Returns:
             None  # 服务已初始化
         """
-        self.records = records
+        self.cycle_record_service = cycle_record_service
 
     def read_saved_directory(self, cycle_id: str) -> Path:
         """读取数据库中保存的证据目录，不接受请求指定的文件路径。
@@ -59,7 +59,7 @@ class EvidenceService:
         Returns:
             Path("D:/evidence/session")  # 记录保存的绝对路径
         """
-        record = self.records.get_record(cycle_id)["record"]
+        record = self.cycle_record_service.get_record(cycle_id)["record"]
         if record is None:
             raise EvidenceAccessError("周期记录不存在。")
 

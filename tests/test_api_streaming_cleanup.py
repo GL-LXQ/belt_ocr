@@ -13,14 +13,14 @@ from src.runtime.runtime_host import RuntimeHost
 from src.service.evidence_service import EvidenceService
 
 
-@pytest.mark.parametrize("failure_at", [0, 1, 2])
+@pytest.mark.parametrize("failure_at", [None, 0, 1, 2])
 @pytest.mark.parametrize("failure_type", [OSError, asyncio.CancelledError])
-def test_image_file_closes_on_send_failure(monkeypatch, failure_at, failure_type):
-    """验证响应头及前两块正文发送失败时立即关闭原图。
+def test_image_file_closes_once_on_response_exit(monkeypatch, failure_at, failure_type):
+    """验证响应正常结束或发送失败时只关闭一次原图。
 
     Args:
         monkeypatch: pytest 提供的属性替换工具。
-        failure_at: 失败发送序号，零为响应头，一和二为前两块正文。
+        failure_at: None 表示正常结束，零为响应头，一和二为前两块正文。
         failure_type: 本次发送抛出的异常类型。
 
     Returns:
@@ -28,6 +28,8 @@ def test_image_file_closes_on_send_failure(monkeypatch, failure_at, failure_type
     """
     # 使用超过两个分块的内存图片替换实际文件读取。
     image_file = BytesIO(b"image" * 30000)
+    close_image = Mock(wraps=image_file.close)
+    monkeypatch.setattr(image_file, "close", close_image)
     monkeypatch.setattr(EvidenceService, "open_image", Mock(return_value=(image_file, "image.jpg", 150000)))
     router = create_evidence_router(Mock())
     endpoint = next(route.endpoint for route in router.routes if route.name == "read_evidence_image")
@@ -87,27 +89,35 @@ def test_image_file_closes_on_send_failure(monkeypatch, failure_at, failure_type
         response = endpoint("cycle", "image", Request(scope, receive))
         retained["response"] = response
         expected = ClientDisconnect if failure_type is OSError else asyncio.CancelledError
-        with pytest.raises(expected):
+        if failure_at is None:
             await response(scope, receive, send)
+        else:
+            with pytest.raises(expected):
+                await response(scope, receive, send)
 
         # 在响应仍被引用且事件循环仍运行时检查关闭结果。
         assert image_file.closed, "原图文件必须在响应失败返回前关闭，不能等待垃圾回收"
 
     try:
         asyncio.run(run())
+        close_image.assert_called_once_with()
     finally:
         # 断言失败时也释放测试自身持有的文件。
         image_file.close()
 
 
-@pytest.mark.parametrize("failure_at", [0, 1, 2])
+@pytest.mark.parametrize("failure_at", [None, 0, 1, 2])
 @pytest.mark.parametrize("failure_type", [OSError, asyncio.CancelledError])
-def test_sse_subscription_released_on_send_failure(tmp_path, failure_at, failure_type):
-    """验证响应头及前两帧发送失败时立即释放 SSE 名额。
+def test_sse_subscription_released_once_on_response_exit(
+    tmp_path,
+    failure_at,
+    failure_type,
+):
+    """验证响应正常结束或发送失败时只释放一次 SSE 名额。
 
     Args:
         tmp_path: pytest 临时目录。
-        failure_at: 失败发送序号，零为响应头，一和二为前两块正文。
+        failure_at: None 表示正常结束，零为响应头，一和二为前两块正文。
         failure_type: 本次发送抛出的异常类型。
 
     Returns:
@@ -117,6 +127,7 @@ def test_sse_subscription_released_on_send_failure(tmp_path, failure_at, failure
     host = RuntimeHost(tmp_path, lambda: {
         "machines": [],
     })
+    host.unsubscribe = Mock(wraps=host.unsubscribe)
     application = create_app(tmp_path, runtime_host=host)
     application.state.runtime_host = host
     endpoint = next(route.endpoint for route in application.routes if getattr(route, "name", None) == "events")
@@ -178,14 +189,21 @@ def test_sse_subscription_released_on_send_failure(tmp_path, failure_at, failure
         retained["response"] = response
         assert len(host.clients) == 1
         host.publish_snapshot()
+        if failure_at is None:
+            for subscriber_queue in host.clients:
+                subscriber_queue.put_nowait(None)
 
         # 触发发送故障，并在事件循环退出前检查订阅名额。
         expected = ClientDisconnect if failure_type is OSError else asyncio.CancelledError
-        with pytest.raises(expected):
+        if failure_at is None:
             await response(scope, receive, send)
+        else:
+            with pytest.raises(expected):
+                await response(scope, receive, send)
         assert not host.clients, "SSE 名额必须在响应失败返回前释放，不能等待垃圾回收"
 
     asyncio.run(run())
+    host.unsubscribe.assert_called_once()
 
 
 def test_failed_sse_requests_do_not_exhaust_client_limit(tmp_path):
