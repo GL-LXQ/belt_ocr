@@ -1,6 +1,8 @@
 """验证有界事件队列中的接收顺序、取消和退出行为。"""
 
 import asyncio
+import sqlite3
+import threading
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -178,6 +180,7 @@ async def test_frequency_cannot_overtake_queued_close(event_runtime):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("earlier_failure", [None, "相机采集失败"])
 @pytest.mark.parametrize(
     "event_type",
     [EventType.MACHINE_STARTED, EventType.MACHINE_CLOSED, EventType.CAPTURE_COMPLETED],
@@ -185,12 +188,14 @@ async def test_frequency_cannot_overtake_queued_close(event_runtime):
 async def test_full_queue_isolates_machine_and_reclaims_events(
     event_runtime,
     event_type,
+    earlier_failure,
 ):
     """验证队列满只隔离所属机器，原 worker 丢弃积压并失败收尾。
 
     Args:
         event_runtime: 事件队列容量为一的运行时。
         event_type: 无法进入满队列的事件类型。
+        earlier_failure: QueueFull 之前的机器故障原因。
 
     Returns:
         返回示例：
@@ -203,6 +208,7 @@ async def test_full_queue_isolates_machine_and_reclaims_events(
     runtime.accepting_signals = True
     machine = runtime.machines["1"]
     machine.initialized = True
+    machine.machine_failure_reason = earlier_failure
     machine.notify_machine_status = Mock()
     machine.handle_event = AsyncMock(wraps=machine.handle_event)
     cycle = Cycle(
@@ -228,7 +234,8 @@ async def test_full_queue_isolates_machine_and_reclaims_events(
         # 消费者未运行时立即返回，仅登记本机故障并结束未入队回执。
         await runtime.publish_event(rejected_event)
         reason = "机器事件队列已满 machine_id=1"
-        assert machine.machine_failure_reason == reason
+        assert machine.machine_failure_reason == (earlier_failure or reason)
+        assert machine.event_queue_failed
         assert machine.overall_status == MachineOverallStatus.FAULT
         machine.notify_machine_status.assert_called_once_with("1", "fault")
         assert runtime.failure is None
@@ -277,7 +284,17 @@ async def test_full_queue_isolates_machine_and_reclaims_events(
         assert not machine.cycle_contexts
         assert machine.overall_status == MachineOverallStatus.FAULT
         assert not runtime.worker_tasks[0].done()
-        runtime.database.save_abnormal_event.assert_called_once()
+        saved_reasons = [
+            call.args[0] for call in runtime.database.save_abnormal_event.call_args_list
+        ]
+        assert saved_reasons.count("机器事件队列已满") == 1
+        assert saved_reasons.count(reason) == 1
+        assert len(saved_reasons) == 2
+
+        # 后来的机器故障也不覆盖既有首因。
+        await machine.handle_machine_failure(cycle, "后来的相机故障")
+        assert machine.machine_failure_reason == (earlier_failure or reason)
+        assert cycle.errors == [reason]
 
         # 操作员正常停止时，故障机取消的停止回执不影响资源释放。
         await asyncio.wait_for(runtime.stop(), 1)
@@ -285,6 +302,193 @@ async def test_full_queue_isolates_machine_and_reclaims_events(
         assert not runtime.cleanup_failed
         assert runtime.cleanup_diagnostics == []
         assert not runtime.worker_tasks
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_full_queue_without_cycle_persists_independent_audit(
+    event_runtime,
+    monkeypatch,
+):
+    """没有活动周期时仍保存一次独立 QueueFull 异常及触发事件身份。
+
+    Args:
+        event_runtime: 每机队列容量为一的双机运行时。
+        monkeypatch: pytest 提供的属性替换工具。
+
+    Returns:
+        返回示例：
+            None  # 真实异常库保存队列故障，后续事件不重复登记
+    """
+    from src.enums import MachineOverallStatus
+
+    # 启用真实异常数据库，保持机器没有活动周期和后台周期。
+    runtime = event_runtime
+    monkeypatch.delattr(runtime.database, "save_abnormal_event")
+    runtime.database.initialize()
+    machine = runtime.machines["1"]
+    machine.initialized = True
+    assert machine.active_cycle_id is None
+    assert not machine.cycle_contexts
+    assert not machine.event_queue_failed
+
+    # 填满本机队列，再提交带回执的事件触发 QueueFull。
+    await runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, "1"))
+    receipt = asyncio.get_running_loop().create_future()
+    rejected_event = RuntimeEvent(
+        EventType.MACHINE_CLOSED,
+        "1",
+        acknowledgement=receipt,
+    )
+    try:
+        await runtime.publish_event(rejected_event)
+        assert receipt.cancelled()
+        assert machine.event_queue_failed
+        assert machine.overall_status == MachineOverallStatus.FAULT
+        assert runtime.failure is None
+        assert runtime.shutdown_task is None
+
+        # 队列故障后的新事件直接隔离，不重复创建审计。
+        await runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, "1"))
+        assert len(machine.background_audit_tasks) == 1
+        await asyncio.gather(*tuple(machine.background_audit_tasks))
+        records = runtime.database.abnormal_event_repo.list_events()
+        assert len(records) == 1
+        record = records[0]
+        assert record["reason"] == "机器事件队列已满"
+        assert record["machine_id"] == "1"
+        assert record["cycle_id"] is None
+        assert record["event_type"] == EventType.MACHINE_CLOSED.value
+        assert record["event_id"] == rejected_event.event_id
+        assert record["detail"] == "事件队列容量：1"
+        assert not machine.background_audit_tasks
+        assert runtime.failure is None
+    finally:
+        # 等待后台审计并关闭运行时及测试数据库。
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_slow_queue_full_audit_allows_ingress_and_waits_on_stop(event_runtime):
+    """队列故障审计阻塞时入口已返回，其它机器可入队，停止等待审计完成。
+
+    Args:
+        event_runtime: 每机队列容量为一的双机运行时。
+
+    Returns:
+        返回示例：
+            None  # 入口没有等待写库，后台审计结束后停止流程才返回
+    """
+    from src.enums import MachineOverallStatus
+
+    # 保持异常保存在线程中等待测试放行。
+    runtime = event_runtime
+    machine = runtime.machines["1"]
+    machine.initialized = True
+    event_loop = asyncio.get_running_loop()
+    audit_started = asyncio.Event()
+    audit_release = threading.Event()
+
+    def save_after_release(*arguments, **keyword_arguments):
+        """通知审计开始并等待测试放行。
+
+        Args:
+            arguments: 异常原因等位置参数。
+            keyword_arguments: 触发事件身份及队列容量字段。
+
+        Returns:
+            返回示例：
+                None  # 模拟异常记录已保存
+        """
+        event_loop.call_soon_threadsafe(audit_started.set)
+        assert audit_release.wait(5)
+
+    runtime.database.save_abnormal_event.side_effect = save_after_release
+    stop_started = asyncio.Event()
+    machine.camera.stop = AsyncMock(side_effect=stop_started.set)
+    shutdown_task = None
+    try:
+        # QueueFull 入口必须在实际审计写入未完成时返回。
+        await runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, "1"))
+        rejected_event = RuntimeEvent(EventType.MACHINE_CLOSED, "1", "old-cycle")
+        await asyncio.wait_for(runtime.publish_event(rejected_event), 1)
+        await asyncio.wait_for(audit_started.wait(), 1)
+        assert machine.overall_status == MachineOverallStatus.FAULT
+        assert machine.has_pending_work()
+        assert not audit_release.is_set()
+        audit_tasks = tuple(machine.background_audit_tasks)
+        assert len(audit_tasks) == 1
+        assert not audit_tasks[0].done()
+
+        # 故障机后续事件被隔离，其它机器仍可正常接收事件。
+        await runtime.publish_event(RuntimeEvent(EventType.OCR_COMPLETED, "1"))
+        other_event = RuntimeEvent(EventType.MACHINE_STARTED, "2")
+        await asyncio.wait_for(runtime.publish_event(other_event), 1)
+        other_machine = runtime.machines["2"]
+        assert other_machine.queue.get_nowait().event_id == other_event.event_id
+        other_machine.queue.task_done()
+        assert not other_machine.event_queue_failed
+        assert other_machine.machine_failure_reason is None
+        assert runtime.failure is None
+        runtime.database.save_abnormal_event.assert_called_once()
+
+        # 正常停止已开始清理设备，但后台审计未完成时不能结束。
+        shutdown_task = asyncio.create_task(runtime.stop())
+        await asyncio.wait_for(stop_started.wait(), 1)
+        assert not shutdown_task.done()
+        assert not audit_tasks[0].done()
+        audit_release.set()
+        await asyncio.wait_for(shutdown_task, 1)
+        assert not machine.background_audit_tasks
+        assert not machine.has_pending_work()
+        assert runtime.failure is None
+    finally:
+        # 放行保存线程并回收本次监测资源。
+        audit_release.set()
+        await runtime.stop()
+        if shutdown_task is not None:
+            await asyncio.gather(shutdown_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [sqlite3.OperationalError, RuntimeError])
+async def test_queue_full_audit_failure_reaches_system_failure(
+    event_runtime,
+    error_type,
+):
+    """QueueFull 后台审计失败时向现有系统故障入口上报原始异常。
+
+    Args:
+        event_runtime: 每机队列容量为一的双机运行时。
+        error_type: 异常数据库保存抛出的错误类型。
+
+    Returns:
+        返回示例：
+            None  # 保存异常已上报，系统停止并回收审计任务
+    """
+    # 将 QueueFull 独立审计的写入替换为真实异常对象。
+    runtime = event_runtime
+    machine = runtime.machines["1"]
+    write_error = error_type("队列故障审计写入失败")
+    runtime.database.save_abnormal_event.side_effect = write_error
+    machine.on_system_failure = Mock(wraps=runtime.handle_system_failure)
+    try:
+        # 实时入口返回后，由后台审计完成回调上报写入故障。
+        await runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, "1"))
+        await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
+        results = await asyncio.gather(
+            *tuple(machine.background_audit_tasks), return_exceptions=True
+        )
+        assert results == [write_error]
+        machine.on_system_failure.assert_called_once_with(write_error)
+        assert runtime.failure is write_error
+
+        # 系统故障收尾结束后，独立审计任务引用已清除。
+        await runtime.stop()
+        assert not machine.background_audit_tasks
+        assert not machine.has_pending_work()
+        assert runtime.failure is write_error
     finally:
         await runtime.stop()
 
@@ -376,7 +580,7 @@ async def test_overflow_worker_discards_fifo_before_slow_failure_cleanup(event_r
             assert cycle.errors == ["机器事件队列已满 machine_id=1"]
         assert cycles[2].state == CycleState.SAVING_RESULT
         assert cycles[2].errors == []
-        assert runtime.database.save_abnormal_event.call_count == 2
+        assert runtime.database.save_abnormal_event.call_count == 3
         assert not listener.done()
         assert runtime.failure is None
     finally:

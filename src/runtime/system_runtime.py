@@ -828,10 +828,45 @@ class SystemRuntime:
             machine.discard_event_payload(event)
 
             # 立即标记本机队列故障，周期和积压事件由原 worker 收尾。
-            machine.machine_failure_reason = f"机器事件队列已满 machine_id={event.machine_id}"
+            machine.event_queue_failed = True
+            queue_failure_reason = f"机器事件队列已满 machine_id={event.machine_id}"
+            if machine.machine_failure_reason is None:
+                machine.machine_failure_reason = queue_failure_reason
+
+            # 通知本机故障状态。
             machine.notify_overall_status()
-            logger.error(machine.machine_failure_reason)
+
+            # 记录本次队列故障日志。
+            logger.error(queue_failure_reason)
+
+            # 通知状态等待方重新检查机器状态。
             self.state_changed.set()
+
+            # 固定本次队列故障的审计时间。
+            create_time = time.time()
+
+            # 后台保存本次 QueueFull 及触发事件身份。
+            audit_task = asyncio.create_task(
+                run_blocking_operation(
+                    self.database.save_abnormal_event,
+                    "机器事件队列已满",
+                    create_time=create_time,
+                    machine_id=event.machine_id,
+                    cycle_id=event.cycle_id,
+                    event_type=(
+                        event.event_type
+                        if isinstance(event.event_type, EventType)
+                        else None
+                    ),
+                    event_id=event.event_id,
+                    detail=f"事件队列容量：{machine.queue.maxsize}",
+                    traceback_text=event.traceback_text,
+                )
+            )
+
+            # 登记后台审计，保存结果由机器现有完成回调处理。
+            machine.background_audit_tasks.add(audit_task)
+            audit_task.add_done_callback(machine.handle_background_audit_finished)
 
     def handle_system_failure(self, error: Exception) -> None:
         """保存故障、关闭信号入口并安排整个应用退出。

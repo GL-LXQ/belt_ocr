@@ -140,7 +140,10 @@ class MachineRuntime:
         self.machine_failure_reason: str | None = None
         self.initialized = False
 
-        # 保存启动拒收和迟到频率的独立后台审计任务。
+        # 保存本轮监测的事件队列故障状态。
+        self.event_queue_failed = False
+
+        # 保存独立后台异常审计任务。
         self.background_audit_tasks: set[asyncio.Task] = set()
 
     @property
@@ -184,22 +187,6 @@ class MachineRuntime:
             return MachineOverallStatus.OFFLINE
 
         return MachineOverallStatus.ONLINE
-
-    @property
-    def event_queue_failed(self) -> bool:
-        """从现有机器故障原因判断事件队列是否已失效。
-
-        Args:
-            无外部参数。
-
-        Returns:
-            返回示例：
-                True  # 本轮运行已发生本机队列溢出
-                False  # 没有队列故障，其他设备故障沿原流程处理
-        """
-        return self.machine_failure_reason == (
-            f"机器事件队列已满 machine_id={self.machine_config.machine_id}"
-        )
 
     def notify_overall_status(self) -> None:
         """把当前机器整体状态发送给界面。
@@ -282,7 +269,7 @@ class MachineRuntime:
         """
         # 固定本次需要收尾的周期集合。
         contexts = tuple(self.cycle_contexts.values())
-        failure_reason = self.machine_failure_reason
+        failure_reason = f"机器事件队列已满 machine_id={self.machine_config.machine_id}"
 
         # 关闭现场计时和频率归属。
         if self.active_cycle_id is not None:
@@ -1040,8 +1027,9 @@ class MachineRuntime:
             返回示例：
                 None  # 机器故障已记录，运行中的周期已按失败处理
         """
-        # 保存机器故障原因。
-        self.machine_failure_reason = failure_reason
+        # 只在首次机器故障时保存主故障原因。
+        if self.machine_failure_reason is None:
+            self.machine_failure_reason = failure_reason
 
         # 发布登记故障后的机器整体状态。
         self.notify_overall_status()
@@ -1788,7 +1776,8 @@ class MachineRuntime:
 
         # 队列故障期间恢复执行的当前事件不再生成正式结果。
         if self.event_queue_failed:
-            await self.handle_cycle_failure(cycle, self.machine_failure_reason)
+            failure_reason = f"机器事件队列已满 machine_id={self.machine_config.machine_id}"
+            await self.handle_cycle_failure(cycle, failure_reason)
             return
 
         # OCR 已失败或超时时，按周期失败流程处理。
