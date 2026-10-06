@@ -117,8 +117,31 @@ async def serve_backend(options: dict, desktop: bool, output) -> int:
         }
         if not desktop:
             handshake["token"] = token
-        output.write(json.dumps(handshake) + "\n")
-        output.flush()
+        try:
+            output.write(json.dumps(handshake) + "\n")
+            output.flush()
+        except (OSError, ValueError):
+            # 握手输出失败时请求 HTTP 服务退出。
+            server.should_exit = True
+            cleanup_wait_cancelled = False
+            while not server_task.done():
+                try:
+                    await asyncio.shield(server_task)
+                except asyncio.CancelledError:
+                    cleanup_wait_cancelled = True
+                except Exception:
+                    break
+
+            # 保留输出首因，并记录退出等待和清理的附加故障。
+            if cleanup_wait_cancelled:
+                logging.getLogger(__name__).warning("握手失败后的退出等待收到取消，已等待 HTTP 服务结束")
+            try:
+                server_task.result()
+            except asyncio.CancelledError:
+                logging.getLogger(__name__).error("握手输出失败后的 HTTP 服务任务被取消")
+            except Exception:
+                logging.getLogger(__name__).exception("握手输出失败后的 HTTP 服务清理异常")
+            raise
         shutdown_event = application.state.shutdown_requested
         loop = asyncio.get_running_loop()
 
