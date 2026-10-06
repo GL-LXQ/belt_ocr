@@ -119,8 +119,9 @@ async function retryBackend() {
 }
 onMounted(async () => {
   // 监听桌面后端退出，及时断开实时连接并显示启动页。
-  if (native)
-    unlisten = await listen<BackendStatus>('backend-status', (event) => {
+  if (native) {
+    const stopListening = await listen<BackendStatus>('backend-status', (event) => {
+      if (disposed) return
       backendStatus.value = event.payload
       if (event.payload.phase === 'failed' || event.payload.phase === 'stopped') {
         disconnectRuntime()
@@ -128,6 +129,13 @@ onMounted(async () => {
         startupError.value = event.payload.message
       }
     })
+    // 释放在页面销毁后才完成注册的监听。
+    if (disposed) {
+      stopListening()
+      return
+    }
+    unlisten = stopListening
+  }
   await initializeConnection()
 })
 onBeforeUnmount(() => {

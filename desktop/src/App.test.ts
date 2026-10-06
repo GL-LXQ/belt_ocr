@@ -838,3 +838,26 @@ describe('跨页面运行告警', () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull()
   })
 })
+
+describe('原生监听注册生命周期', () => {
+  it('卸载后才完成注册的监听立即释放，且不再初始化连接', async () => {
+    let finishListening!: (cleanup: () => void) => void
+    native.listen.mockImplementationOnce(
+      () =>
+        new Promise<() => void>((resolve) => {
+          finishListening = resolve
+        }),
+    )
+    const { wrapper } = await mountApp('/machines')
+    wrapper.unmount()
+    mountedApps.splice(mountedApps.indexOf(wrapper), 1)
+
+    // 监听注册迟到后立即释放，不留下原生命令或第二份订阅。
+    finishListening(native.unlisten)
+    await flushPromises()
+    expect(native.unlisten).toHaveBeenCalledTimes(1)
+    expect(native.listen).toHaveBeenCalledTimes(1)
+    expect(native.invoke).not.toHaveBeenCalled()
+    expect(connectRuntime).not.toHaveBeenCalled()
+  })
+})
