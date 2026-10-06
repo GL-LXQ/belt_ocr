@@ -155,6 +155,7 @@ class MvsCamera:
 
         # 累计从 SDK 成功取得的帧数。
         self.received_frame_count += 1
+        frame_error = None
 
         try:
             # 取出帧信息并计算本帧字节数。
@@ -178,12 +179,24 @@ class MvsCamera:
                 lost_packet_count=int(information.nLostPacket),
                 image_bytes=ctypes.string_at(frame_buffer.pBufAddr, frame_length),
             )
+        except Exception as error:
+            # 保存读取首因并继续抛出。
+            frame_error = error
+            raise
         finally:
             # 无论复制成功或失败，都归还本次取得的 SDK Buffer。
-            return_code = self.handle.MV_CC_FreeImageBuffer(frame_buffer)
-            if return_code != self.binding.errors.MV_OK:
+            try:
+                return_code = self.handle.MV_CC_FreeImageBuffer(frame_buffer)
+                if return_code != self.binding.errors.MV_OK:
+                    raise MvsError(f"释放相机图像缓存失败（FreeImageBuffer），错误码：0x{return_code:08X}")
+            except Exception as cleanup_error:
+                # 归还失败时标记相机故障并记录清理异常。
                 self.faulted = True
-                raise MvsError(f"释放相机图像缓存失败（FreeImageBuffer），错误码：0x{return_code:08X}")
+                logger.exception("相机图像缓存释放失败，相机序列号：%s", self.serial)
+
+                # 已分类清理错误保留读取首因，未知清理错误仍交给系统处理。
+                if frame_error is None or not isinstance(cleanup_error, MvsError):
+                    raise
 
         return frame
 
