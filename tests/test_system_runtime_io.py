@@ -82,16 +82,16 @@ async def test_first_io_read_only_establishes_baseline(
         await machine.handle_event(RuntimeEvent(event_type, machine_id))
 
     # 首读更新复位状态，不发送 START 或 CLOSE，也不创建周期。
-    runtime.send_signal = AsyncMock(side_effect=deliver_signal)
+    runtime.enqueue_machine_signal = AsyncMock(side_effect=deliver_signal)
     await runtime.handle_io_states([first_state])
     assert machine.waiting_cycle_reset is first_state
     assert machine.active_cycle is None
     assert runtime.io_previous_states == {0: first_state}
-    runtime.send_signal.assert_not_awaited()
+    runtime.enqueue_machine_signal.assert_not_awaited()
 
     # 相同电平继续保持基线，不产生重复事件。
     await runtime.handle_io_states([first_state])
-    runtime.send_signal.assert_not_awaited()
+    runtime.enqueue_machine_signal.assert_not_awaited()
 
     # 初始状态只记录一次，并明确是否需要复位。
     assert caplog.text.count("DI初始状态已确认") == 1
@@ -104,7 +104,9 @@ async def test_first_io_read_only_establishes_baseline(
     # 初始 OPEN 后的真实下降沿发送 CLOSE 并解除等待复位。
     if first_state:
         await runtime.handle_io_states([False])
-        runtime.send_signal.assert_awaited_once_with(EventType.MACHINE_CLOSED, "1")
+        runtime.enqueue_machine_signal.assert_awaited_once_with(
+            EventType.MACHINE_CLOSED, "1"
+        )
         assert not machine.waiting_cycle_reset
         assert machine.active_cycle is None
 
@@ -215,6 +217,7 @@ async def test_io_recovery_only_uses_first_read_as_baseline(
         disconnect=AsyncMock(),
     )
     runtime.send_signal = record_signal
+    runtime.enqueue_machine_signal = record_signal
     await asyncio.wait_for(runtime.listen_io(), timeout=1)
     assert delivered_events == [
         EventType.MACHINE_STARTED,
@@ -277,7 +280,7 @@ async def test_io_baseline_preserves_only_open_active_reset_owner(tmp_path, firs
     if not active_cycle:
         machine.active_cycle_id = None
     original_cycles = dict(machine.cycle_contexts)
-    runtime.send_signal = AsyncMock()
+    runtime.enqueue_machine_signal = AsyncMock()
     try:
         # 首读与恢复首读均从没有旧 DI 基线的状态进入。
         for baseline_number in range(2):
@@ -295,7 +298,7 @@ async def test_io_baseline_preserves_only_open_active_reset_owner(tmp_path, firs
             assert machine.cycle_contexts == original_cycles
 
             # 基线只更新复位状态，不交付启停信号或操作采集。
-            runtime.send_signal.assert_not_awaited()
+            runtime.enqueue_machine_signal.assert_not_awaited()
             machine.camera.start_capture.assert_not_called()
             machine.camera.inform_capture_workflow_stop.assert_not_awaited()
             assert cycle.capture_stop_time is None

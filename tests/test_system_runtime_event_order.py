@@ -108,18 +108,19 @@ async def test_ocr_failure_binding_precedes_queued_cycle_timeout(tmp_path, earli
 
 
 @pytest.mark.asyncio
-async def test_frequency_cannot_overtake_waiting_close(event_runtime: SystemRuntime) -> None:
-    """确认队列满时，晚到频率不会越过已经等待入队的关闭事件。
+async def test_frequency_cannot_overtake_queued_close(event_runtime):
+    """确认先入队的关闭事件先于迟到频率执行。
 
     Args:
-        event_runtime: 带单格事件队列的测试运行时。
+        event_runtime: 使用真实机器事件处理的运行时。
 
     Returns:
         返回示例：
-            None  # 最终频率仍为关闭前的 10 Hz，关闭后的 99 Hz 已隔离
+            None  # 最终频率为关闭前的 10 Hz，迟到的 99 Hz 已隔离
     """
-    # 建立正在等待 OCR 的活动周期。
+    # 准备可以容纳三条事件的队列和正在等待 OCR 的周期。
     machine = event_runtime.machines["1"]
+    machine.queue = asyncio.Queue(3)
     cycle = Cycle(
         cycle_id="session-1",
         machine_id="1",
@@ -131,214 +132,105 @@ async def test_frequency_cannot_overtake_waiting_close(event_runtime: SystemRunt
     )
     machine.cycle_contexts[cycle.cycle_id] = CycleContext(cycle)
     machine.active_cycle_id = cycle.cycle_id
-    delivered_events = []
 
-    async def consume_remaining_events() -> None:
-        """按实际队列顺序处理关闭和晚到频率。
-
-        Args:
-            无外部参数。
-
-        Returns:
-            返回示例：
-                None  # 两个事件已处理，并登记了实际接收顺序
-        """
-        for _ in range(2):
-            event = await machine.queue.get()
-            delivered_events.append(event)
-            try:
-                await machine.handle_event(event)
-            finally:
-                machine.queue.task_done()
-
-    async def deliver_saturated_events() -> None:
-        """填满队列并交错发送关闭与频率事件。
-
-        Args:
-            无外部参数。
-
-        Returns:
-            返回示例：
-                None  # 两个并发发送任务和事件处理均已结束
-        """
-        # 先放入有效频率，让关闭事件等待队列空位。
-        await event_runtime.publish_event(RuntimeEvent(
+    # 消费前依次投递有效频率、关闭事件和迟到频率。
+    events = [
+        RuntimeEvent(
             EventType.FREQUENCY_MEASURED,
             "1",
             cycle.cycle_id,
             FrequencyMeasurement(cycle.cycle_id, "meter-1", 10.0),
-        ))
-        close_task = asyncio.create_task(event_runtime.publish_event(RuntimeEvent(
-            EventType.MACHINE_CLOSED, "1", cycle.cycle_id,
-        )))
-        consumer_task = None
-        try:
-            await asyncio.sleep(0)
-            assert not close_task.done()
-
-            # 取走已有读数，在关闭发送任务恢复前发送一条新频率。
-            first_event = machine.queue.get_nowait()
-            await machine.handle_event(first_event)
-            machine.queue.task_done()
-            consumer_task = asyncio.create_task(consume_remaining_events())
-            await event_runtime.publish_event(RuntimeEvent(
-                EventType.FREQUENCY_MEASURED,
-                "1",
-                cycle.cycle_id,
-                FrequencyMeasurement(cycle.cycle_id, "meter-1", 99.0),
-            ))
-            await close_task
-            await consumer_task
-        finally:
-            # 清理失败断言或超时留下的测试任务。
-            tasks = [task for task in (close_task, consumer_task) if task is not None]
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-    # 检查最终频率与关闭截止时间，没有向数据库写入正式记录。
-    await asyncio.wait_for(deliver_saturated_events(), timeout=1)
-    assert cycle.final_frequency is not None
-    assert cycle.final_frequency.value_hz == 10.0
-    assert cycle.frequency_state == FrequencyState.SUCCESS
-    assert [event.event_type for event in delivered_events] == [
-        EventType.MACHINE_CLOSED,
-        EventType.FREQUENCY_MEASURED,
+        ),
+        RuntimeEvent(EventType.MACHINE_CLOSED, "1", cycle.cycle_id),
+        RuntimeEvent(
+            EventType.FREQUENCY_MEASURED,
+            "1",
+            cycle.cycle_id,
+            FrequencyMeasurement(cycle.cycle_id, "meter-1", 99.0),
+        ),
     ]
-    assert delivered_events[0].received_monotonic <= delivered_events[1].received_monotonic
-    assert cycle.capture_stop_time == delivered_events[0].received_monotonic
-    assert [reading.value_hz for reading in cycle.measurement_frequencies] == [10.0]
-    event_runtime.database.save_abnormal_event.assert_called_once()
-    await asyncio.wait_for(machine.queue.join(), timeout=1)
+    for event in events:
+        await event_runtime.publish_event(event)
+    assert machine.queue.full()
 
-
-@pytest.mark.asyncio
-async def test_full_machine_queue_does_not_block_other_machine(event_runtime: SystemRuntime) -> None:
-    """确认一台机器等待队列空位时，其他机器仍能接收事件。
-
-    Args:
-        event_runtime: 带单格事件队列的测试运行时。
-
-    Returns:
-        返回示例：
-            None  # 机器 1 仍在等待时，机器 2 已收到启动事件
-    """
-    # 填满机器 1 的队列并安排等待入队的关闭事件。
-    first_machine = event_runtime.machines["1"]
-    await event_runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, "1"))
-    close_task = asyncio.create_task(event_runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1")))
+    # 使用真实 worker 排空队列，核对最终频率与关闭截止时间。
+    machine.handle_event = AsyncMock(wraps=machine.handle_event)
+    listener = asyncio.create_task(machine.listen_events())
     try:
-        await asyncio.sleep(0)
-        assert not close_task.done()
-
-        # 机器 2 的事件无需等待机器 1 释放空位。
-        await asyncio.wait_for(
-            event_runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, "2")),
-            timeout=1,
-        )
-        second_machine = event_runtime.machines["2"]
-        assert second_machine.queue.get_nowait().event_type == EventType.MACHINE_STARTED
-        second_machine.queue.task_done()
-        assert not close_task.done()
+        await asyncio.wait_for(machine.queue.join(), 1)
+        delivered_events = [
+            call.args[0] for call in machine.handle_event.await_args_list
+        ]
+        assert [event.event_id for event in delivered_events] == [
+            event.event_id for event in events
+        ]
+        assert cycle.final_frequency.value_hz == 10.0
+        assert cycle.frequency_state == FrequencyState.SUCCESS
+        assert cycle.capture_stop_time == delivered_events[1].received_monotonic
+        assert [reading.value_hz for reading in cycle.measurement_frequencies] == [10.0]
+        event_runtime.database.save_abnormal_event.assert_called_once()
     finally:
-        # 取消等待任务并清空测试队列。
-        close_task.cancel()
-        await asyncio.gather(close_task, return_exceptions=True)
-        first_machine.discard_pending_events()
+        # 取消消费者并回收测试周期。
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+        await machine.release_resources("测试退出")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cancel_first", [True, False])
-async def test_cancelled_publisher_does_not_block_next_event(
-    event_runtime: SystemRuntime,
-    cancel_first: bool,
-) -> None:
-    """确认等待队列或入队锁的任务取消后，剩余事件仍能正常入队。
+@pytest.mark.parametrize(
+    "event_type",
+    [EventType.MACHINE_STARTED, EventType.MACHINE_CLOSED, EventType.CAPTURE_COMPLETED],
+)
+async def test_full_queue_stops_and_reclaims_events(event_runtime, event_type):
+    """验证满队列立即报错并沿现有停机流程回收已入队和未入队事件。
 
     Args:
-        event_runtime: 带单格事件队列的测试运行时。
-        cancel_first: 是否取消第一个正在等待队列空位的发送任务。
+        event_runtime: 事件队列容量为一的运行时。
+        event_type: 无法进入满队列的事件类型。
 
     Returns:
         返回示例：
-            None  # 取消任务已结束，未取消事件进入队列且队列计数正常
+            None  # 原始队列满故障已登记，所有回执已取消，队列已清空
     """
-    # 填满队列，再依次安排两个发送任务。
-    machine = event_runtime.machines["1"]
-    await event_runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, "1"))
-    first_task = asyncio.create_task(event_runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1")))
-    await asyncio.sleep(0)
-    second_task = asyncio.create_task(event_runtime.publish_event(RuntimeEvent(EventType.FREQUENCY_MEASURED, "1")))
+    # 填满队列并保留已入队事件的处理回执。
+    runtime = event_runtime
+    runtime.accepting_signals = True
+    machine = runtime.machines["1"]
+    queued_receipt = asyncio.get_running_loop().create_future()
+    rejected_receipt = asyncio.get_running_loop().create_future()
+    queued_event = RuntimeEvent(
+        EventType.MACHINE_STARTED, "1", acknowledgement=queued_receipt
+    )
+    await runtime.publish_event(queued_event)
+    rejected_event = RuntimeEvent(event_type, "1", acknowledgement=rejected_receipt)
+    machine.discard_event_payload = Mock(wraps=machine.discard_event_payload)
+    original_tasks = asyncio.all_tasks()
     try:
-        await asyncio.sleep(0)
-        assert not first_task.done()
-        assert not second_task.done()
+        # 消费者未运行时，溢出投递立即抛出故障，不等待队列空位。
+        with pytest.raises(RuntimeError, match="机器事件队列已满 machine_id=1") as caught:
+            await runtime.publish_event(rejected_event)
+        assert runtime.failure is caught.value
+        assert isinstance(caught.value.__cause__, asyncio.QueueFull)
+        assert not runtime.accepting_signals
+        assert runtime.shutdown_task is not None
+        assert machine.queue.qsize() == 1
+        assert not queued_receipt.done()
+        assert rejected_receipt.cancelled()
+        discarded_event = machine.discard_event_payload.call_args.args[0]
+        assert discarded_event.event_id == rejected_event.event_id
 
-        # 分别覆盖锁持有者和锁等待者的取消。
-        cancelled_task = first_task if cancel_first else second_task
-        remaining_task = second_task if cancel_first else first_task
-        cancelled_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await cancelled_task
-
-        # 释放队列后，只接收未取消的事件。
-        machine.queue.get_nowait()
-        machine.queue.task_done()
-        await asyncio.wait_for(remaining_task, timeout=1)
-        expected_type = EventType.FREQUENCY_MEASURED if cancel_first else EventType.MACHINE_CLOSED
-        assert machine.queue.get_nowait().event_type == expected_type
-        machine.queue.task_done()
-        await asyncio.wait_for(machine.queue.join(), timeout=1)
-    finally:
-        # 清理失败断言留下的发送任务。
-        first_task.cancel()
-        second_task.cancel()
-        await asyncio.gather(first_task, second_task, return_exceptions=True)
-        machine.discard_pending_events()
-
-
-@pytest.mark.asyncio
-async def test_shutdown_releases_queue_and_lock_waiters(event_runtime: SystemRuntime) -> None:
-    """确认退出释放队列空位和入队锁等待者，并取消未处理事件的回执。
-
-    Args:
-        event_runtime: 带单格事件队列的测试运行时。
-
-    Returns:
-        返回示例：
-            None  # 退出和发送任务均已结束，队列清空，所有回执已取消
-    """
-    # 分别建立已入队、等待队列和等待入队锁的三个事件。
-    machine = event_runtime.machines["1"]
-    acknowledgements = [asyncio.get_running_loop().create_future() for _ in range(3)]
-    await event_runtime.publish_event(RuntimeEvent(
-        EventType.MACHINE_STARTED, "1", acknowledgement=acknowledgements[0],
-    ))
-    first_task = asyncio.create_task(event_runtime.publish_event(RuntimeEvent(
-        EventType.MACHINE_CLOSED, "1", acknowledgement=acknowledgements[1],
-    )))
-    await asyncio.sleep(0)
-    second_task = asyncio.create_task(event_runtime.publish_event(RuntimeEvent(
-        EventType.FREQUENCY_MEASURED, "1", acknowledgement=acknowledgements[2],
-    )))
-    try:
-        await asyncio.sleep(0)
-        assert not first_task.done()
-        assert not second_task.done()
-
-        # 沿真实退出流程释放所有等待，未启动任何现场设备。
-        await asyncio.wait_for(event_runtime.stop(), timeout=1)
-        await asyncio.wait_for(asyncio.gather(first_task, second_task), timeout=1)
-        await asyncio.wait_for(machine.queue.join(), timeout=1)
+        # 故障入口关闭后不能继续接收现场信号。
+        with pytest.raises(RuntimeError, match="监测系统当前未接收信号"):
+            await runtime.enqueue_machine_signal(EventType.MACHINE_STARTED, "2")
+        await asyncio.wait_for(runtime.stop(), 1)
+        await asyncio.wait_for(machine.queue.join(), 1)
+        assert queued_receipt.cancelled()
         assert machine.queue.empty()
-        assert all(acknowledgement.cancelled() for acknowledgement in acknowledgements)
-        assert event_runtime.failure is None
+        assert runtime.failure is caught.value
+        assert not runtime.worker_tasks
+        assert asyncio.all_tasks() == original_tasks
     finally:
-        # 清理失败断言留下的发送任务。
-        first_task.cancel()
-        second_task.cancel()
-        await asyncio.gather(first_task, second_task, return_exceptions=True)
-        machine.discard_pending_events()
+        await runtime.stop()
 
 
 @pytest.mark.asyncio
@@ -676,11 +568,11 @@ async def test_queued_physical_close_resets_interrupted_cycle(
 
         Returns:
             返回示例：
-                None  # 事件已入队，CLOSE 仍携带入队时的旧轮编号
+                None  # 机器级 CLOSE 已入队，由 worker 按 FIFO 处理
         """
         await original_publish(event)
         if event.event_type == EventType.MACHINE_CLOSED:
-            assert event.cycle_id == old.cycle_id
+            assert event.cycle_id is None
             close_queued.set()
 
     runtime.publish_event = publish_and_notify
@@ -703,6 +595,7 @@ async def test_queued_physical_close_resets_interrupted_cycle(
             listener = asyncio.create_task(machine.listen_events())
         release_stop.set()
         await asyncio.wait_for(closing, 1)
+        await asyncio.wait_for(machine.queue.join(), 1)
 
         # 真实下降沿完成复位，旧轮审计及回收不会改变复位结果。
         assert machine.active_cycle_id is None
@@ -714,6 +607,7 @@ async def test_queued_physical_close_resets_interrupted_cycle(
 
         # 下一个真实上升沿立即创建新轮，不需要额外 CLOSE。
         await runtime.handle_io_states([True])
+        await asyncio.wait_for(machine.queue.join(), 1)
         assert machine.active_cycle_id != old.cycle_id
         assert machine.active_cycle_id is not None
         machine.camera.start_capture.assert_called_once()
@@ -794,3 +688,74 @@ async def test_old_close_does_not_reset_new_physical_cycle(
             assert not machine.waiting_cycle_reset
     finally:
         await machine.release_resources("测试结束")
+
+
+@pytest.mark.asyncio
+async def test_queued_di_cycles_keep_fifo_and_close_the_correct_cycle(reset_runtime):
+    """验证连续启停按 FIFO 执行，排队中的 CLOSE 关闭对应的新周期。
+
+    Args:
+        reset_runtime: 使用真实机器业务和测试相机的运行时。
+
+    Returns:
+        返回示例：
+            None  # 两轮依次启动和关闭，旧 CLOSE 完成前新 START 未执行
+    """
+    # 清除预置旧轮，从空闲现场开始接收真实 DI 边沿。
+    runtime = reset_runtime
+    machine = runtime.machines["1"]
+    machine.cycle_contexts.clear()
+    machine.active_cycle_id = None
+    runtime.io_previous_states = {0: False}
+    first_close_entered = asyncio.Event()
+    first_close_release = asyncio.Event()
+
+    async def stop_after_release(capture_task):
+        """暂停首轮停流，后续停流直接通过。
+
+        Args:
+            capture_task: 当前周期的相机采集任务。
+
+        Returns:
+            返回示例：
+                None  # 首轮已放行，当前相机停流完成
+        """
+        first_close_entered.set()
+        await first_close_release.wait()
+
+    # 保留真实事件处理，记录串行调用顺序。
+    machine.camera.inform_capture_workflow_stop.side_effect = stop_after_release
+    machine.handle_event = AsyncMock(wraps=machine.handle_event)
+    listener = asyncio.create_task(machine.listen_events())
+    try:
+        # 首轮关闭阻塞时继续投递下一轮 START 和 CLOSE。
+        await runtime.handle_io_states([True])
+        await runtime.handle_io_states([False])
+        await asyncio.wait_for(first_close_entered.wait(), 1)
+        first_cycle = machine.active_cycle
+        await asyncio.wait_for(runtime.handle_io_states([True]), 1)
+        await asyncio.wait_for(runtime.handle_io_states([False]), 1)
+        assert machine.queue.qsize() == 2
+        assert machine.active_cycle is first_cycle
+        machine.camera.start_capture.assert_called_once()
+
+        # 放行后按顺序完成两轮启停，第二轮 CLOSE 未绑定旧轮编号。
+        first_close_release.set()
+        await asyncio.wait_for(machine.queue.join(), 1)
+        assert machine.camera.start_capture.call_count == 2
+        assert machine.camera.inform_capture_workflow_stop.await_count == 2
+        assert machine.active_cycle is None
+        assert [
+            call.args[0].event_type for call in machine.handle_event.await_args_list
+        ] == [
+            EventType.MACHINE_STARTED,
+            EventType.MACHINE_CLOSED,
+            EventType.MACHINE_STARTED,
+            EventType.MACHINE_CLOSED,
+        ]
+    finally:
+        # 取消消费者并回收两轮任务。
+        first_close_release.set()
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+        await machine.release_resources("测试退出")

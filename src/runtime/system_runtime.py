@@ -64,9 +64,6 @@ class SystemRuntime:
         self.machines: dict[str, MachineRuntime] = {}
         self.worker_tasks: list[asyncio.Task[None]] = []
 
-        # 按机器保存事件入队锁。
-        self.event_enqueue_locks: dict[str, asyncio.Lock] = {}
-
         # 登记启动、停止与资源释放标志。
         self.accepting_signals = False
         self.has_started = False
@@ -626,15 +623,45 @@ class SystemRuntime:
             # 登记未触发机器信号的有效状态。
             self.io_previous_states[channel] = current_state
 
-        # 同时发送各机器的变化信号，并等待本批回执全部结束。
+        # 同时投递各机器的变化信号，只等待本批事件入队。
         async with asyncio.TaskGroup() as signal_tasks:
             for machine_id, channel, current_state in changed_signals:
-                signal_handler = self.handle_start if current_state else self.handle_close
-                signal_tasks.create_task(signal_handler(machine_id))
+                event_type = EventType.MACHINE_STARTED
+                if not current_state:
+                    event_type = EventType.MACHINE_CLOSED
+                signal_tasks.create_task(
+                    self.enqueue_machine_signal(event_type, machine_id)
+                )
 
-        # 本批信号全部成功后登记对应通道的新状态。
+        # 本批信号全部入队后登记对应通道的新状态。
         for machine_id, channel, current_state in changed_signals:
             self.io_previous_states[channel] = current_state
+
+    async def enqueue_machine_signal(
+        self,
+        event_type: EventType,
+        machine_id: str,
+    ) -> None:
+        """将现场启停信号送入机器队列，入队后立即返回。
+
+        Args:
+            event_type: 现场 START 或 CLOSE 对应的事件类型。
+            machine_id: 接收信号的机器编号。
+
+        Returns:
+            返回示例：
+                None  # 信号已入队，业务由本机 worker 按 FIFO 执行
+        """
+        # 信号入口关闭时拒绝新的现场信号。
+        if not self.accepting_signals:
+            raise RuntimeError("监测系统当前未接收信号。")
+
+        # 机器未登记时拒绝本次信号。
+        if machine_id not in self.machines:
+            raise ValueError(f"未配置机器：{machine_id}")
+
+        # 投递无回执的机器级信号，由 worker 按队列顺序处理当前周期。
+        await self.publish_event(RuntimeEvent(event_type, machine_id))
 
     async def handle_start(self, machine_id: str) -> None:
         """处理某台皮带机启动，不依赖信号来源。
@@ -705,7 +732,7 @@ class SystemRuntime:
         await acknowledgement
 
     async def publish_event(self, event: RuntimeEvent) -> None:
-        """记录事件接收时间，并按接收顺序送入对应机器的有界队列。
+        """记录事件接收时间，并立即送入对应机器的 FIFO 队列。
 
         Args:
             event: 待分发的周期事件，包含事件类型、机器编号及相关业务数据。
@@ -745,22 +772,21 @@ class SystemRuntime:
             received_monotonic=time.monotonic(),
         )
 
-        # 同一机器按接收顺序入队，不同机器独立等待。
-        enqueue_lock = self.event_enqueue_locks.setdefault(event.machine_id, asyncio.Lock())
-        async with enqueue_lock:
-            # 等待入队锁期间已开始释放资源时，取消回执并结束分发。
-            if self.releasing_resources:
-                machine.discard_event_payload(event)
-                if event.acknowledgement is not None:
-                    event.acknowledgement.cancel()
-                return
+        # 立即追加到本机 FIFO 队列，不等待空位或业务执行。
+        try:
+            machine.queue.put_nowait(event)
+        except asyncio.QueueFull as error:
+            # 登记队列满故障并启动现有停止流程。
+            failure = RuntimeError(f"机器事件队列已满 machine_id={event.machine_id}")
+            self.handle_system_failure(failure)
 
-            # 将事件放入对应机器队列，队列满时等待空位。
-            await machine.queue.put(event)
+            # 取消未入队事件的处理回执。
+            if event.acknowledgement is not None:
+                event.acknowledgement.cancel()
 
-            # 退出期间释放此前阻塞入队的事件和回执。
-            if self.releasing_resources:
-                machine.discard_pending_events()
+            # 释放未入队事件的载荷并向投递方抛出故障。
+            machine.discard_event_payload(event)
+            raise failure from error
 
     def handle_system_failure(self, error: Exception) -> None:
         """保存故障、关闭信号入口并安排整个应用退出。
