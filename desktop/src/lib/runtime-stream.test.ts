@@ -1,3 +1,4 @@
+import { flushPromises } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { configureApi } from './api'
 import { connectRuntime, connection, disconnectRuntime, runtime } from '../composables/useRuntime'
@@ -77,5 +78,75 @@ describe('实时断线恢复', () => {
     disconnectRuntime()
     await running
     expect(connection.value).toBe('closed')
+  })
+})
+
+describe('实时连接资源回收', () => {
+  it.each([false, true])('迟到响应取消失败为 %s 时仍保持关闭并释放响应流', async (cancelFails) => {
+    configureApi('', 'secret')
+    runtime.value = null
+    let finishEvents!: (response: Response) => void
+    const cancel = vi.fn(() => (cancelFails ? Promise.reject(new Error('取消失败')) : undefined))
+    const body = new ReadableStream<Uint8Array>({ cancel })
+    const getReader = vi.spyOn(body, 'getReader')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        if (url.endsWith('/state'))
+          return Promise.resolve(new Response(JSON.stringify(envelope(1))))
+        return new Promise<Response>((resolve) => {
+          finishEvents = resolve
+        })
+      }),
+    )
+    const running = connectRuntime()
+    await flushPromises()
+
+    // 响应已经完成，但等待中的调用尚未恢复时关闭连接。
+    finishEvents(new Response(body))
+    disconnectRuntime()
+    await running
+    expect(connection.value).toBe('closed')
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(getReader).not.toHaveBeenCalled()
+    expect(body.locked).toBe(false)
+  })
+
+  it('正在读取的连接关闭时取消读取并释放流锁，不再重连', async () => {
+    configureApi('', 'secret')
+    let stream!: ReadableStream<Uint8Array>
+    const fetch = vi.fn(async (url: string, options: RequestInit) => {
+      if (url.endsWith('/state')) return new Response(JSON.stringify(envelope(1)))
+      stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          options.signal?.addEventListener(
+            'abort',
+            () => {
+              controller.error(new DOMException('Aborted', 'AbortError'))
+            },
+            { once: true },
+          )
+        },
+      })
+      vi.spyOn(stream, 'getReader')
+      return new Response(stream)
+    })
+    vi.stubGlobal('fetch', fetch)
+    const running = connectRuntime()
+    await flushPromises()
+    expect(connection.value).toBe('connected')
+    const reader = vi.mocked(stream.getReader).mock.results[0]!
+      .value as ReadableStreamDefaultReader<Uint8Array>
+    const cancel = vi.spyOn(reader, 'cancel')
+    const release = vi.spyOn(reader, 'releaseLock')
+
+    // 已持有读取器时走取消和释放流锁的完整路径。
+    disconnectRuntime()
+    await running
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(release).toHaveBeenCalledTimes(1)
+    expect(stream.locked).toBe(false)
+    expect(connection.value).toBe('closed')
+    expect(fetch).toHaveBeenCalledTimes(2)
   })
 })

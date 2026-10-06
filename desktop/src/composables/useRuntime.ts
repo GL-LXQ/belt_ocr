@@ -49,6 +49,11 @@ export async function connectRuntime() {
         headers: { ...endpoint.headers, Accept: 'text/event-stream' },
         signal,
       })
+      // 释放取消后才返回的响应，不再更新连接状态。
+      if (signal.aborted || current !== generation) {
+        await response.body?.cancel().catch(() => {})
+        return
+      }
       if (!response.ok || !response.body) throw new Error(`实时连接失败（${response.status}）`)
       connection.value = 'connected'
       runtimeError.value = ''
