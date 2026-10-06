@@ -861,3 +861,112 @@ describe('原生监听注册生命周期', () => {
     expect(connectRuntime).not.toHaveBeenCalled()
   })
 })
+
+describe('初始化请求生命周期', () => {
+  it.each(['success', 'failure'])('后端退出后忽略迟到的 %s 初始快照', async (result) => {
+    let finishState!: (response: Response) => void
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          finishState = resolve
+        }),
+    )
+    const { wrapper } = await mountApp('/machines')
+    const options = fetchMock.mock.calls[0]![1] as RequestInit
+    publishBackendStatus({
+      payload: { phase: 'failed', message: '后端已退出', retryAllowed: true },
+    })
+    await flushPromises()
+    expect(options.signal?.aborted).toBe(true)
+    expect(wrapper.get('.startup-panel').attributes('aria-busy')).toBe('false')
+
+    // 迟到的成功或错误不能隐藏退出提示或恢复实时连接。
+    finishState(
+      result === 'success'
+        ? new Response(JSON.stringify({ success: true, data: snapshot, message: '' }))
+        : new Response('旧请求失败', { status: 503 }),
+    )
+    await flushPromises()
+    expect(wrapper.find('.startup-panel').exists()).toBe(true)
+    expect(wrapper.get('.startup-panel').text()).toContain('后端已退出')
+    expect(connectRuntime).not.toHaveBeenCalled()
+    expect(runtime.value).toBeNull()
+
+    // 原请求结束后仍可通过现有入口重启服务。
+    await wrapper.get('.startup-panel button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.startup-panel').exists()).toBe(false)
+    expect(connectRuntime).toHaveBeenCalledTimes(1)
+  })
+
+  it('后端退出后忽略迟到的原生就绪结果', async () => {
+    let finishStatus!: (status: BackendStatus) => void
+    native.invoke.mockImplementationOnce(
+      () =>
+        new Promise<BackendStatus>((resolve) => {
+          finishStatus = resolve
+        }),
+    )
+    const { wrapper } = await mountApp('/machines')
+    publishBackendStatus({
+      payload: { phase: 'failed', message: '后端已退出', retryAllowed: true },
+    })
+
+    // 旧状态返回就绪，也不能覆盖退出事件或开始读取连接参数。
+    finishStatus({ phase: 'ready', message: '旧后端已就绪', retryAllowed: false })
+    await flushPromises()
+    expect(wrapper.get('.startup-panel').text()).toContain('后端已退出')
+    expect(native.invoke).not.toHaveBeenCalledWith('get_backend_connection')
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(connectRuntime).not.toHaveBeenCalled()
+  })
+
+  it('卸载时取消仍在读取的初始快照', async () => {
+    let finishState!: (response: Response) => void
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          finishState = resolve
+        }),
+    )
+    const { wrapper } = await mountApp('/machines')
+    const options = fetchMock.mock.calls[0]![1] as RequestInit
+    wrapper.unmount()
+    mountedApps.splice(mountedApps.indexOf(wrapper), 1)
+    expect(options.signal?.aborted).toBe(true)
+
+    // 模拟请求在取消后仍返回，不能重新应用旧快照。
+    finishState(new Response(JSON.stringify({ success: true, data: snapshot, message: '' })))
+    await flushPromises()
+    expect(runtime.value).toBeNull()
+    expect(connectRuntime).not.toHaveBeenCalled()
+  })
+})
+
+it('旧初始化尚未结束时允许重试，新连接不被旧错误覆盖', async () => {
+  let finishState!: (response: Response) => void
+  fetchMock.mockImplementationOnce(
+    () =>
+      new Promise<Response>((resolve) => {
+        finishState = resolve
+      }),
+  )
+  const { wrapper } = await mountApp('/machines')
+  publishBackendStatus({
+    payload: { phase: 'failed', message: '后端已退出', retryAllowed: true },
+  })
+  await flushPromises()
+
+  // 旧读取尚未完成时使用已有重试入口恢复连接。
+  await wrapper.get('.startup-panel button').trigger('click')
+  await flushPromises()
+  expect(wrapper.find('.startup-panel').exists()).toBe(false)
+  expect(connectRuntime).toHaveBeenCalledTimes(1)
+
+  // 旧读取随后报错也不能覆盖新连接的页面或加载状态。
+  finishState(new Response('旧请求失败', { status: 503 }))
+  await flushPromises()
+  expect(wrapper.find('.startup-panel').exists()).toBe(false)
+  expect(wrapper.findComponent(MachinesView).exists()).toBe(true)
+  expect(connectRuntime).toHaveBeenCalledTimes(1)
+})

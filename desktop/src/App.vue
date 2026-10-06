@@ -39,6 +39,8 @@ const native = isTauri()
 let unlisten: UnlistenFn | undefined
 let disposed = false
 let initializing = false
+let connectionGeneration = 0
+let initializationController: AbortController | null = null
 const navigation = [
   { path: '/', label: '实时监测', icon: Activity },
   { path: '/history', label: '历史记录', icon: History },
@@ -67,27 +69,35 @@ const monitoringLabels = {
 async function initializeConnection() {
   // 避免重复初始化，并清除上次连接错误。
   if (initializing || disposed) return
+  const current = ++connectionGeneration
+  const controller = new AbortController()
+  initializationController = controller
   initializing = true
   loading.value = true
   startupError.value = ''
   try {
     if (native) {
       // 等待桌面后端完成启动，失败时显示后端提示。
-      backendStatus.value = await invoke<BackendStatus>('get_backend_status')
-      while (backendStatus.value.phase === 'starting' && !disposed) {
+      let status = await invoke<BackendStatus>('get_backend_status')
+      if (disposed || current !== connectionGeneration) return
+      backendStatus.value = status
+      while (status.phase === 'starting') {
         await new Promise((resolve) => setTimeout(resolve, 500))
-        backendStatus.value = await invoke<BackendStatus>('get_backend_status')
+        if (disposed || current !== connectionGeneration) return
+        status = await invoke<BackendStatus>('get_backend_status')
+        if (disposed || current !== connectionGeneration) return
+        backendStatus.value = status
       }
-      if (disposed) return
       if (backendStatus.value.phase !== 'ready')
         throw new Error(backendStatus.value.message || '本地服务尚未就绪。')
       // 读取本次后端地址和临时令牌。
       const settings = await invoke<{ baseUrl: string; token: string }>('get_backend_connection')
+      if (disposed || current !== connectionGeneration) return
       configureApi(settings.baseUrl, settings.token)
     } else configureApi(import.meta.env.VITE_API_BASE_URL || '', browserToken.value)
     // 读取完整状态，页面销毁后不再应用返回结果。
-    const state = await api<Snapshot>('/state')
-    if (disposed) return
+    const state = await api<Snapshot>('/state', { signal: controller.signal })
+    if (disposed || current !== connectionGeneration) return
     applySnapshot(state, true)
 
     // 显示主页面并启动实时状态订阅。
@@ -95,10 +105,14 @@ async function initializeConnection() {
     browserToken.value = ''
     void connectRuntime()
   } catch (error) {
-    startupError.value = errorText(error)
+    if (current === connectionGeneration) startupError.value = errorText(error)
   } finally {
-    initializing = false
-    loading.value = false
+    // 只结束当前初始化，保留后续重试的状态。
+    if (current === connectionGeneration) {
+      initializationController = null
+      initializing = false
+      loading.value = false
+    }
   }
 }
 /**
@@ -124,6 +138,12 @@ onMounted(async () => {
       if (disposed) return
       backendStatus.value = event.payload
       if (event.payload.phase === 'failed' || event.payload.phase === 'stopped') {
+        // 使退出前的初始化失效，并取消尚未完成的状态读取。
+        connectionGeneration++
+        initializationController?.abort()
+        initializationController = null
+        initializing = false
+        loading.value = false
         disconnectRuntime()
         ready.value = false
         startupError.value = event.payload.message
@@ -140,6 +160,9 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   disposed = true
+  connectionGeneration++
+  initializationController?.abort()
+  initializationController = null
   unlisten?.()
   disconnectRuntime()
 })
