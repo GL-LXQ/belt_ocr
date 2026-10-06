@@ -888,12 +888,14 @@ def reset_runtime(event_runtime: SystemRuntime) -> SystemRuntime:
 async def test_io_interruption_targets_cycle_created_by_queued_start(
     reset_runtime: SystemRuntime,
     previous_cycle_pending_close: bool,
+    io_clock,
 ) -> None:
     """验证尚未消费的 START 不会漏掉其后观察到的 IO 中断。
 
     Args:
         reset_runtime: 使用真实 DI、机器 FIFO 和周期处理的测试运行时。
         previous_cycle_pending_close: 是否先排入旧周期 CLOSE 再排入新 START。
+        io_clock: 可控制的 IO 单调时钟。
 
     Returns:
         返回示例：
@@ -933,10 +935,14 @@ async def test_io_interruption_targets_cycle_created_by_queued_start(
                 [False]  # 通信恢复时机器为 CLOSED
         """
         try:
-            return next(readings)
+            reading = next(readings)
         except StopIteration:
             runtime.stopping = True
             return None
+
+        # 相邻失败读取推进一秒，确认真实中断后再返回恢复基线。
+        io_clock.monotonic.return_value += 1.0
+        return reading
 
     runtime.modbus_client = Mock(read_discrete_inputs=AsyncMock(side_effect=read_states))
     await asyncio.wait_for(runtime.listen_io(), 1)

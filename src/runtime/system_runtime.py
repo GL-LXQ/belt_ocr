@@ -544,7 +544,7 @@ class SystemRuntime:
         validate_io_configuration(self.config, set(self.machines))
 
     async def listen_io(self) -> None:
-        """持续读取 DI 状态并交给机器状态处理流程。
+        """持续读取 DI 状态，连续失败达到确认期限后发送通信中断。
 
         Args:
             无外部参数。
@@ -560,6 +560,10 @@ class SystemRuntime:
         input_count = max(
             self.config.io_machine_channels[machine_id] for machine_id in self.machines
         ) + 1
+
+        # 保存连续读取失败的起始时间和中断通知状态。
+        failure_started_monotonic = None
+        failure_confirm_seconds = self.config.io_failure_confirm_ms / 1000
         io_failure_reported = False
         while not self.stopping:
             # 读取全部启用机器覆盖范围内的 DI 状态。
@@ -572,9 +576,23 @@ class SystemRuntime:
             if self.stopping or not self.accepting_signals:
                 break
 
-            # 每次通信中断只提示一次。
-            if states is None:
+            # 未读到完整 DI 时开始或继续通信失败计时。
+            if states is None or len(states) < input_count:
                 if not io_failure_reported:
+                    current_monotonic = time.monotonic()
+                    if failure_started_monotonic is None:
+                        failure_started_monotonic = current_monotonic
+                        logger.debug("IO读取暂时失败，等待下一次有效状态")
+
+                    # 未达到中断确认期限时继续按正常轮询间隔读取。
+                    failure_elapsed_seconds = (
+                        current_monotonic - failure_started_monotonic
+                    )
+                    if failure_elapsed_seconds < failure_confirm_seconds:
+                        await asyncio.sleep(self.config.modbus_poll_interval_ms / 1000)
+                        continue
+
+                    # 连续失败达到确认期限时只报告一次通信中断。
                     logger.warning(
                         "IO通信中断，等待自动重连，未结束周期将中断，端口：%s",
                         self.config.modbus_serial_port,
@@ -591,15 +609,16 @@ class SystemRuntime:
                             machine_id,
                         ))
 
-                # 按重连间隔等待下一轮读取。
+                # 确认中断后按重连间隔等待下一轮读取。
                 await asyncio.sleep(self.config.modbus_reconnect_interval_ms / 1000)
                 continue
 
-            # 收到完整 DI 数据时提示通信恢复。
-            recovery_baseline = io_failure_reported and len(states) >= input_count
-            if recovery_baseline:
+            # 收到完整 DI 数据后清除连续失败计时。
+            recovery_baseline = io_failure_reported
+            if failure_started_monotonic is not None:
                 logger.info("IO通信已恢复，端口：%s", self.config.modbus_serial_port)
-                io_failure_reported = False
+            failure_started_monotonic = None
+            io_failure_reported = False
 
             # 处理有效状态后按正常轮询间隔等待。
             await self.handle_io_states(states, recovery_baseline=recovery_baseline)

@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from src.config_util import AppConfig
-from src.enums import EventType
+from src.enums import CycleState, EventType
 from src.models import Cycle, FrequencyMeasurement, RuntimeEvent
 from src.runtime.machine_runtime import CycleContext
 from src.runtime.system_runtime import SystemRuntime
@@ -67,13 +67,106 @@ def batch_runtime(tmp_path, monkeypatch, request):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure_times", [(0.0,), (0.0, 0.4, 0.79)])
+async def test_transient_io_failure_keeps_all_active_cycles_running(
+    batch_runtime,
+    io_clock,
+    failure_times,
+):
+    """验证短暂通信失败不会中断真实 FIFO 中正在运行的机器周期。
+
+    Args:
+        batch_runtime: 带两台活动机器和真实 FIFO 的运行时。
+        io_clock: 可控制的 IO 单调时钟。
+        failure_times: 连续短暂失败的读取时刻。
+
+    Returns:
+        返回示例：
+            None  # 两台机器的周期和频率接收仍正常，未发出相机停流
+    """
+    # 保存两台机器的原活动周期。
+    runtime = batch_runtime
+    active_cycles = {
+        machine_id: machine.active_cycle
+        for machine_id, machine in runtime.machines.items()
+    }
+
+    # 记录真实事件投递。
+    runtime.publish_event = AsyncMock(wraps=runtime.publish_event)
+
+    # 安排短暂读取失败和恢复的 DI 序列。
+    readings = iter([
+        *((reading_time, None) for reading_time in failure_times),
+        (0.8, [True, True]),
+    ])
+
+    async def read_states(**arguments):
+        """返回短暂失败读数，并在八百毫秒时恢复原 OPEN 状态。
+
+        Args:
+            arguments: DI 读取地址和通道数量。
+
+        Returns:
+            返回示例：
+                None  # 读取失败或测试轮询结束
+                [True, True]  # 两台机器保持原来的 OPEN 状态
+        """
+        # 读取脚本耗尽后结束真实监听循环。
+        try:
+            reading_time, states = next(readings)
+        except StopIteration:
+            runtime.stopping = True
+            return None
+
+        # 将本轮读取时间交给通信失败检测。
+        io_clock.monotonic.return_value = reading_time
+        return states
+
+    # 启动真实机器 worker，并执行通信失败和恢复读取。
+    input_reader = AsyncMock(side_effect=read_states)
+    runtime.modbus_client = Mock(read_discrete_inputs=input_reader)
+    listeners = [
+        asyncio.create_task(machine.listen_events())
+        for machine in runtime.machines.values()
+    ]
+    try:
+        await runtime.listen_io()
+        runtime.publish_event.assert_not_awaited()
+        assert runtime.io_previous_states == {0: True, 1: True}
+
+        # 确认全部周期仍运行，频率接收和相机采集未被中断。
+        for machine_id, machine in runtime.machines.items():
+            await asyncio.wait_for(machine.queue.join(), 1)
+            cycle = active_cycles[machine_id]
+            assert machine.active_cycle is cycle
+            assert cycle.state == CycleState.RUNNING
+            assert cycle.errors == []
+            assert cycle.capture_stop_time is None
+            assert machine.frequency_adapter.active_cycle_id == cycle.cycle_id
+            machine.camera.inform_capture_workflow_stop.assert_not_awaited()
+        assert runtime.failure is None
+    finally:
+        # 回收测试 worker 和活动周期资源。
+        for listener in listeners:
+            listener.cancel()
+        await asyncio.gather(*listeners, return_exceptions=True)
+        for machine in runtime.machines.values():
+            await machine.release_resources("测试退出")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("signal_source", ["physical_close", "io_interruption"])
-async def test_slow_first_capture_stop_does_not_delay_other_machine(batch_runtime, signal_source):
+async def test_slow_first_capture_stop_does_not_delay_other_machine(
+    batch_runtime,
+    signal_source,
+    io_clock,
+):
     """确认同批 CLOSE 或断线中断不会被第一台机器的停流等待阻塞。
 
     Args:
         batch_runtime: 带两个活动周期的运行时。
         signal_source: 正常 DI 下降沿或 IO 断线。
+        io_clock: 可控制的 IO 单调时钟。
 
     Returns:
         None  # 第二台机器及时停止归集频率，关闭后的读数没有进入最终结果
@@ -103,12 +196,28 @@ async def test_slow_first_capture_stop_does_not_delay_other_machine(batch_runtim
     second_machine.notify_onsite_phase_closed = lambda *arguments: second_close_entered.set()
     listeners = [asyncio.create_task(machine.listen_events()) for machine in runtime.machines.values()]
     batch_task = None
+
+    async def read_failed_states(**arguments):
+        """推进失败持续时间并返回本次读取失败。
+
+        Args:
+            arguments: DI 读取地址和通道数量。
+
+        Returns:
+            返回示例：
+                None  # 本次没有有效 DI 状态
+        """
+        io_clock.monotonic.return_value += 1.0
+        return None
+
     try:
         # 从真实 DI 批次入口或 IO 断线入口产生两个关闭信号。
         if signal_source == "physical_close":
             batch_task = asyncio.create_task(runtime.handle_io_states([False, False]))
         else:
-            runtime.modbus_client = Mock(read_discrete_inputs=AsyncMock(return_value=None))
+            runtime.modbus_client = Mock(
+                read_discrete_inputs=AsyncMock(side_effect=read_failed_states),
+            )
             batch_task = asyncio.create_task(runtime.listen_io())
         await asyncio.wait_for(first_stop_entered.wait(), 1)
         await asyncio.wait_for(second_close_entered.wait(), 5)
@@ -158,11 +267,13 @@ async def test_slow_first_capture_stop_does_not_delay_other_machine(batch_runtim
 @pytest.mark.asyncio
 async def test_io_recovery_baseline_follows_interruption_without_waiting_for_stop(
     batch_runtime,
+    io_clock,
 ):
     """验证慢停流期间继续读取 DI，恢复基线按 FIFO 排在中断之后。
 
     Args:
         batch_runtime: 带两台活动机器和真实 FIFO 的运行时。
+        io_clock: 可控制的 IO 单调时钟。
 
     Returns:
         返回示例：
@@ -195,21 +306,22 @@ async def test_io_recovery_baseline_follows_interruption_without_waiting_for_sto
     read_count = 0
 
     async def read_states(**arguments):
-        """首次报告中断，第二次在停流期间返回 CLOSED。
+        """连续失败达到确认期限后，在停流期间返回 CLOSED。
 
         Args:
             arguments: DI 读取地址与数量。
 
         Returns:
             返回示例：
-                None  # 首次通信中断
+                None  # 连续读取失败
                 [False, False]  # 两台机器恢复后的 CLOSED 基线
         """
         nonlocal read_count
         read_count += 1
-        if read_count == 1:
+        io_clock.monotonic.return_value += 1.0
+        if read_count <= 2:
             return None
-        if read_count == 2:
+        if read_count == 3:
             await stop_entered.wait()
             return [False, False]
         recovery_dispatched.set()
@@ -229,9 +341,9 @@ async def test_io_recovery_baseline_follows_interruption_without_waiting_for_sto
         asyncio.create_task(runtime.run_worker("DI", runtime.listen_io))
     )
     try:
-        # 第一台仍在停流时，第二次读取和恢复基线投递已经完成。
+        # 第一台仍在停流时，恢复读取和基线投递已经完成。
         await asyncio.wait_for(recovery_dispatched.wait(), 1)
-        assert read_count >= 2
+        assert read_count >= 3
         assert not stop_release.is_set()
         assert first_machine.queue.qsize() == 1
         assert first_machine.waiting_cycle_reset

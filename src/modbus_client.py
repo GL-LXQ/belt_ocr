@@ -23,7 +23,7 @@ class ModbusClient:
         stopbits: int = 1,
         bytesize: int = 8,
         unit_id: int = 1,
-        timeout: float = 3.0,
+        timeout: float = 0.5,
     ) -> None:
         """初始化 Modbus RTU 客户端。
 

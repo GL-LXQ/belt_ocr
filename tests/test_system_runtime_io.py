@@ -16,6 +16,213 @@ from src.runtime.system_runtime import SystemRuntime
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure_times", [(0.0,), (0.0, 0.4, 0.79)])
+@pytest.mark.parametrize(
+    ("previous_state", "recovered_state", "expected_event"),
+    [
+        (True, True, None),
+        (False, False, None),
+        (True, False, EventType.MACHINE_CLOSED),
+        (False, True, EventType.MACHINE_STARTED),
+    ],
+)
+async def test_transient_io_failure_preserves_state_comparison(
+    tmp_path,
+    io_clock,
+    caplog,
+    failure_times,
+    previous_state,
+    recovered_state,
+    expected_event,
+):
+    """验证短暂读取失败保留旧 DI 状态，恢复后正常判断真实边沿。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        io_clock: 可控制的 IO 单调时钟。
+        caplog: pytest 日志捕获工具。
+        failure_times: 一段短暂异常内各次读取失败的时刻。
+        previous_state: 失败前保存的有效 DI 状态。
+        recovered_state: 八百毫秒时恢复的有效 DI 状态。
+        expected_event: 恢复时应产生的 START、CLOSE 或无事件。
+
+    Returns:
+        返回示例：
+            None  # 未发送中断，旧基线保留，恢复后的真实边沿正常交付
+    """
+    # 建立带有效 DI 基线的单机轮询流程。
+    runtime = SystemRuntime(AppConfig(
+        database_path=tmp_path / "records.sqlite3",
+        evidence_directory=tmp_path / "evidence",
+        mvs_development_directory=tmp_path,
+        io_machine_channels={"1": 0},
+        modbus_poll_interval_ms=1,
+    ))
+    runtime.machines = {"1": SimpleNamespace()}
+    runtime.accepting_signals = True
+    runtime.io_previous_states = {0: previous_state}
+    runtime.publish_event = AsyncMock()
+    runtime.enqueue_machine_signal = AsyncMock()
+    caplog.set_level(logging.DEBUG, logger="src.runtime.system_runtime")
+
+    # 安排两段短暂失败，每段均在确认期限内恢复有效状态。
+    readings = iter([
+        *((reading_time, None) for reading_time in failure_times),
+        (0.8, [recovered_state]),
+        (1.5, None),
+        (2.2, None),
+        (2.3, [recovered_state]),
+    ])
+
+    async def read_states(**arguments):
+        """返回指定时刻的 DI 结果，并核对失败期间的旧基线。
+
+        Args:
+            arguments: DI 读取地址和通道数量。
+
+        Returns:
+            返回示例：
+                None  # 本次读取失败或轮询结束
+                [True]  # 本次完整有效的 DI 状态
+        """
+        # 读取脚本耗尽后结束真实监听循环。
+        try:
+            reading_time, states = next(readings)
+        except StopIteration:
+            runtime.stopping = True
+            return None
+
+        # 每段失败都保留之前的有效基线，不提前发送通信中断。
+        expected_state = previous_state if reading_time <= 0.8 else recovered_state
+        assert runtime.io_previous_states == {0: expected_state}
+        runtime.publish_event.assert_not_awaited()
+        if reading_time <= 0.8:
+            runtime.enqueue_machine_signal.assert_not_awaited()
+
+        # 返回指定单调时刻的 DI 状态。
+        io_clock.monotonic.return_value = reading_time
+        return states
+
+    # 运行现有监听和状态比较流程，核对恢复后的边沿。
+    input_reader = AsyncMock(side_effect=read_states)
+    runtime.modbus_client = Mock(read_discrete_inputs=input_reader)
+    await runtime.listen_io()
+    runtime.publish_event.assert_not_awaited()
+    assert runtime.io_previous_states == {0: recovered_state}
+    if expected_event is None:
+        runtime.enqueue_machine_signal.assert_not_awaited()
+    else:
+        runtime.enqueue_machine_signal.assert_awaited_once_with(expected_event, "1")
+
+    # 每段短暂异常只记录一次调试日志和一次恢复提示。
+    assert caplog.text.count("IO读取暂时失败") == 2
+    assert "IO通信中断" not in caplog.text
+    assert caplog.text.count("IO通信已恢复") == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirm_ms", [1000, 2000])
+async def test_io_failure_confirms_once_at_configured_deadline(
+    tmp_path,
+    io_clock,
+    caplog,
+    confirm_ms,
+):
+    """验证连续无有效 DI 达到配置期限时只中断一次，恢复后重建基线。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        io_clock: 可控制的 IO 单调时钟。
+        caplog: pytest 日志捕获工具。
+        confirm_ms: IO 通信中断确认期限，毫秒。
+
+    Returns:
+        返回示例：
+            None  # 达到期限才清空基线并中断一次，恢复首读不产生启停事件
+    """
+    # 建立使用指定确认期限和旧 OPEN 基线的轮询流程。
+    runtime = SystemRuntime(AppConfig(
+        database_path=tmp_path / "records.sqlite3",
+        evidence_directory=tmp_path / "evidence",
+        mvs_development_directory=tmp_path,
+        io_machine_channels={"1": 0},
+        modbus_poll_interval_ms=1,
+        modbus_reconnect_interval_ms=1,
+        io_failure_confirm_ms=confirm_ms,
+    ))
+    runtime.machines = {"1": SimpleNamespace()}
+    runtime.accepting_signals = True
+    runtime.io_previous_states = {0: True}
+    runtime.publish_event = AsyncMock()
+    runtime.enqueue_machine_signal = AsyncMock()
+    caplog.set_level(logging.DEBUG, logger="src.runtime.system_runtime")
+
+    # 在确认边界前后返回失败和短响应，再恢复 CLOSED 并产生真实 START。
+    confirm_seconds = confirm_ms / 1000
+    readings = iter([
+        (0.0, None),
+        (confirm_seconds - 0.001, None),
+        (confirm_seconds, []),
+        (confirm_seconds + 0.2, None),
+        (confirm_seconds + 0.3, [False]),
+        (confirm_seconds + 0.4, [True]),
+    ])
+    observed_baselines = []
+    observed_event_counts = []
+
+    async def read_states(**arguments):
+        """记录上一轮处理结果，并返回指定时刻的通信响应。
+
+        Args:
+            arguments: DI 读取地址和通道数量。
+
+        Returns:
+            返回示例：
+                None  # 通信失败或轮询结束
+                []  # 不足以作为有效 DI 的短响应
+                [False]  # 完整有效的恢复基线
+        """
+        # 读取脚本耗尽后结束真实监听循环。
+        try:
+            reading_time, states = next(readings)
+        except StopIteration:
+            runtime.stopping = True
+            return None
+
+        # 保存进入本轮读取时的旧基线和已投递事件数量。
+        observed_baselines.append(dict(runtime.io_previous_states))
+        observed_event_counts.append(runtime.publish_event.await_count)
+        io_clock.monotonic.return_value = reading_time
+        return states
+
+    # 运行监听并核对确认边界前后的状态和事件数量。
+    input_reader = AsyncMock(side_effect=read_states)
+    runtime.modbus_client = Mock(read_discrete_inputs=input_reader)
+    await runtime.listen_io()
+    assert observed_baselines == [{0: True}, {0: True}, {0: True}, {}, {}, {0: False}]
+    assert observed_event_counts == [0, 0, 0, 1, 1, 2]
+
+    # 持续失败只产生一次中断，恢复首读只投递基线事件。
+    events = [call.args[0] for call in runtime.publish_event.await_args_list]
+    assert [event.event_type for event in events] == [
+        EventType.IO_INTERRUPTED,
+        EventType.IO_BASELINE_RECEIVED,
+    ]
+    assert events[0].cycle_id is None
+    assert events[1].payload is False
+    runtime.enqueue_machine_signal.assert_awaited_once_with(
+        EventType.MACHINE_STARTED,
+        "1",
+    )
+    assert runtime.io_previous_states == {0: True}
+
+    # 同一段持续中断只提示一次异常开始、正式中断和恢复。
+    assert caplog.text.count("IO读取暂时失败") == 1
+    assert caplog.text.count("IO通信中断，等待自动重连") == 1
+    assert caplog.text.count("IO通信已恢复") == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("first_state", [False, True])
 async def test_first_io_read_only_establishes_baseline(
     tmp_path: Path,
@@ -129,6 +336,7 @@ async def test_io_recovery_only_uses_first_read_as_baseline(
     later_states: tuple[bool, ...],
     expected_events: tuple[EventType, ...],
     caplog: pytest.LogCaptureFixture,
+    io_clock,
 ) -> None:
     """确认断线后首读只同步状态，后续边沿正常交付。
 
@@ -138,6 +346,7 @@ async def test_io_recovery_only_uses_first_read_as_baseline(
         later_states: 恢复后继续读取的 DI 状态。
         expected_events: 恢复后应交付的边沿事件。
         caplog: pytest 捕获的日志。
+        io_clock: 可控制的 IO 单调时钟。
 
     Returns:
         返回示例：
@@ -184,6 +393,9 @@ async def test_io_recovery_only_uses_first_read_as_baseline(
         except StopIteration:
             runtime.stopping = True
             return None
+
+        # 将相邻读取推进一秒，使连续失败达到中断确认期限。
+        io_clock.monotonic.return_value += 1.0
         return None if reading is None else [reading]
 
     async def record_signal(
@@ -318,12 +530,17 @@ async def test_io_baseline_preserves_only_open_active_reset_owner(tmp_path, firs
 
 
 @pytest.mark.asyncio
-async def test_initial_io_failure_logs_once_until_valid_recovery(tmp_path, caplog):
+async def test_initial_io_failure_logs_once_until_valid_recovery(
+    tmp_path,
+    caplog,
+    io_clock,
+):
     """验证首次连接持续失败可见，短响应不会误报恢复。
 
     Args:
         tmp_path: pytest 临时目录。
         caplog: pytest 日志捕获工具。
+        io_clock: 可控制的 IO 单调时钟。
 
     Returns:
         None  # 两段中断各告警一次，仅完整 DI 数据产生恢复提示
@@ -355,10 +572,14 @@ async def test_initial_io_failure_logs_once_until_valid_recovery(tmp_path, caplo
             [False]  # 完整 DI 数据；空列表为短响应，None 为通信失败
         """
         try:
-            return next(readings)
+            reading = next(readings)
         except StopIteration:
             runtime.stopping = True
             return None
+
+        # 每次读取推进一秒，分别确认两段持续通信中断。
+        io_clock.monotonic.return_value += 1.0
+        return reading
 
     # 运行真实监听循环，业务状态处理使用测试替身。
     runtime.modbus_client = SimpleNamespace(read_discrete_inputs=read_states)
@@ -368,7 +589,7 @@ async def test_initial_io_failure_logs_once_until_valid_recovery(tmp_path, caplo
     assert messages[0].startswith("IO通信中断")
     assert messages[1].startswith("IO通信已恢复")
     assert messages[2:] == messages[:2]
-    assert runtime.handle_io_states.await_count == 3
+    assert runtime.handle_io_states.await_count == 2
 
     # 空闲机器也按每段中断接收一次不绑定周期的事件。
     assert runtime.publish_event.await_count == 2
