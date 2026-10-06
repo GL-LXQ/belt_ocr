@@ -35,7 +35,7 @@ def history_database(tmp_path: Path) -> tuple[Database, CycleRecord]:
                 CycleRecord(...),  # 保留原始文字和证据目录的首条记录
             )
     """
-    # 初始化临时业务表并开启并发读写。
+    # 通过正式初始化入口创建临时 WAL 业务库。
     config = AppConfig(
         database_path=tmp_path / "history.sqlite3",
         evidence_directory=tmp_path / "evidence",
@@ -43,8 +43,6 @@ def history_database(tmp_path: Path) -> tuple[Database, CycleRecord]:
     )
     database = Database(config)
     database.initialize_result_database()
-    with closing(sqlite3.connect(config.database_path)) as connection:
-        connection.execute("PRAGMA journal_mode=WAL")
 
     # 为每条周期记录保留相同识别文字和独立周期编号。
     sample_record = CycleRecord(

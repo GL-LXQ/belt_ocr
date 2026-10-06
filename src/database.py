@@ -175,6 +175,9 @@ class Database:
         # 创建业务数据库目录并打开连接。
         self.config.database_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.config.database_path)) as connection, connection:
+            # 在业务库初始化时开启 WAL 日志模式。
+            connection.execute("PRAGMA journal_mode=WAL")
+
             # 将建表和历史数据迁移放入同一事务。
             connection.execute("BEGIN IMMEDIATE")
 
@@ -202,7 +205,9 @@ class Database:
             for attempt_number in range(2):
                 try:
                     # 每次尝试都重新连接并执行完整事务。
-                    with closing(sqlite3.connect(self.config.database_path, timeout=1)) as connection:
+                    with closing(
+                        sqlite3.connect(self.config.database_path, timeout=3)
+                    ) as connection:
                         with connection:
                             connection.execute("BEGIN IMMEDIATE")
 

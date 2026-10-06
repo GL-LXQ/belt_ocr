@@ -66,8 +66,42 @@ def create_database_and_record(
     return database, record
 
 
+@pytest.mark.parametrize("existing_database", [False, True])
+def test_result_database_initialization_enables_wal(tmp_path, existing_database):
+    """验证新业务库和已有 DELETE 模式业务库在初始化后启用 WAL。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+        existing_database: 是否先创建使用 DELETE 日志模式的数据库。
+
+    Returns:
+        返回示例：
+            None  # 初始化连接关闭后，新连接读取到 WAL 日志模式
+    """
+    # 按场景准备已有的 DELETE 模式数据库。
+    database_path = tmp_path / "measurements.sqlite3"
+    if existing_database:
+        with closing(sqlite3.connect(database_path)) as connection:
+            journal_mode = connection.execute("PRAGMA journal_mode=DELETE").fetchone()
+            assert journal_mode == ("delete",)
+
+    # 通过正式初始化入口设置业务库日志模式。
+    database, record = create_database_and_record(tmp_path)
+    with closing(sqlite3.connect(database.config.database_path)) as connection:
+        assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+    # 正常写入仍通过周期记录入口完成。
+    database.write_cycle_record(record)
+    repository = CycleRecordRepo(database.config.database_path)
+    assert repository.get_record(record.cycle_id)["final_frequency_hz"] == 50.0
+
+
+@pytest.mark.parametrize("error_name", [None, "SQLITE_BUSY", "SQLITE_BUSY_SNAPSHOT"])
 def test_busy_write_succeeds_on_second_attempt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    error_name: str | None,
 ) -> None:
     """确认首次写锁竞争后重新连接并成功写入一次。
 
@@ -75,6 +109,7 @@ def test_busy_write_succeeds_on_second_attempt(
         tmp_path: pytest 提供的临时目录。
         monkeypatch: pytest 提供的属性替换工具。
         caplog: pytest 捕获的日志。
+        error_name: SQLite 错误名，None 表示使用错误文本识别锁竞争。
 
     Returns:
         返回示例：
@@ -84,7 +119,8 @@ def test_busy_write_succeeds_on_second_attempt(
     database, record = create_database_and_record(tmp_path)
     successful_connection = sqlite3.connect(database.config.database_path)
     busy_error = sqlite3.OperationalError("database is locked")
-    busy_error.sqlite_errorname = "SQLITE_BUSY"
+    if error_name is not None:
+        busy_error.sqlite_errorname = error_name
     connect_mock = Mock(side_effect=[
         busy_error,
         successful_connection,
@@ -178,37 +214,65 @@ def test_recognized_lines_participate_in_idempotent_write(tmp_path: Path) -> Non
         database.write_cycle_record(conflicting_record)
 
 
+@pytest.mark.parametrize("error_name", [None, "SQLITE_BUSY"])
 def test_persistent_busy_stops_after_second_attempt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_name: str | None,
 ) -> None:
     """确认持续写锁竞争达到重试上限后原样抛出。
 
     Args:
         tmp_path: pytest 提供的临时目录。
         monkeypatch: pytest 提供的属性替换工具。
+        error_name: SQLite 错误名，None 表示使用错误文本识别锁竞争。
 
     Returns:
         返回示例：
             None  # 两次写入尝试和最终异常已核对
     """
     database, record = create_database_and_record(tmp_path)
-    connect_mock = Mock(side_effect=sqlite3.OperationalError("database is locked"))
+    busy_error = sqlite3.OperationalError("database is locked")
+    if error_name is not None:
+        busy_error.sqlite_errorname = error_name
+    connect_mock = Mock(side_effect=busy_error)
     sleep_mock = Mock()
 
     # 连续两次报告写锁竞争。
     with monkeypatch.context() as patch:
         patch.setattr(database_module.sqlite3, "connect", connect_mock)
         patch.setattr(database_module.time, "sleep", sleep_mock)
-        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        with pytest.raises(sqlite3.OperationalError) as captured_error:
             database.write_cycle_record(record)
+        assert captured_error.value is busy_error
 
     # 核对达到上限后没有继续等待或写入。
     assert connect_mock.call_count == 2
     sleep_mock.assert_called_once_with(0.1)
 
 
-def test_other_operational_error_is_not_retried(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    ("error_type", "error_name", "error_message"),
+    [
+        (sqlite3.OperationalError, None, "unable to open database file"),
+        (sqlite3.OperationalError, "SQLITE_FULL", "database or disk is full"),
+        (
+            sqlite3.OperationalError,
+            "SQLITE_READONLY",
+            "attempt to write a readonly database",
+        ),
+        (sqlite3.DatabaseError, "SQLITE_CORRUPT", "database disk image is malformed"),
+        (sqlite3.OperationalError, "SQLITE_ERROR", "no such table: cycle_records"),
+        (sqlite3.OperationalError, "SQLITE_LOCKED", "database table is locked"),
+    ],
+)
+def test_other_database_error_is_not_retried(
+    tmp_path,
+    monkeypatch,
+    caplog,
+    error_type,
+    error_name,
+    error_message,
 ) -> None:
     """确认非写锁错误不进入重试。
 
@@ -216,24 +280,28 @@ def test_other_operational_error_is_not_retried(
         tmp_path: pytest 提供的临时目录。
         monkeypatch: pytest 提供的属性替换工具。
         caplog: pytest 捕获的日志。
+        error_type: 本次注入的 SQLite 异常类型。
+        error_name: SQLite 错误名，None 表示仅提供错误文本。
+        error_message: 本次数据库错误信息。
 
     Returns:
         返回示例：
             None  # 非写锁错误立即上抛
     """
     database, record = create_database_and_record(tmp_path)
-    operational_error = sqlite3.OperationalError("unable to open database file")
-    connect_mock = Mock(side_effect=operational_error)
+    database_error = error_type(error_message)
+    if error_name is not None:
+        database_error.sqlite_errorname = error_name
+    connect_mock = Mock(side_effect=database_error)
     sleep_mock = Mock()
 
     # 抛出与写锁竞争无关的 SQLite 操作错误。
     with monkeypatch.context() as patch:
         patch.setattr(database_module.sqlite3, "connect", connect_mock)
         patch.setattr(database_module.time, "sleep", sleep_mock)
-        with pytest.raises(
-            sqlite3.OperationalError, match="unable to open database file"
-        ):
+        with pytest.raises(error_type) as captured_error:
             database.write_cycle_record(record)
+        assert captured_error.value is database_error
 
     # 核对没有进行第二次尝试。
     assert connect_mock.call_count == 1
@@ -283,6 +351,7 @@ def test_error_after_insert_rolls_back_and_closes_before_retry(tmp_path, monkeyp
         assert database._cycle_record_write_lock.locked()
         serialize_mock.assert_called_once_with(record)
         connection = original_connect(database_path, timeout=timeout)
+        assert connection.execute("PRAGMA busy_timeout").fetchone() == (3000,)
         opened_connections.append(connection)
         return connection
 
@@ -354,7 +423,7 @@ def test_error_after_insert_rolls_back_and_closes_before_retry(tmp_path, monkeyp
     assert len(attempted_values) == expected_attempts
     for connection_call in connect_mock.call_args_list:
         assert connection_call.args == (database.config.database_path,)
-        assert connection_call.kwargs == {"timeout": 1}
+        assert connection_call.kwargs == {"timeout": 3}
     assert sleep_mock.call_count == int(retry_busy)
 
     # 核对最终退出已释放共享锁并关闭全部写入连接。
