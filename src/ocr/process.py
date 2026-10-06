@@ -250,9 +250,11 @@ class OcrProcess:
 
         # 实际调用失败时返回原始异常，并保留此前的取消请求。
         if operation.error is not None:
+            error = operation.error
+            operation.error = None
             if cancelled:
                 asyncio.current_task().cancel()
-            raise operation.error
+            raise error
 
         # 实际调用结束后补抛此前收到的取消。
         if cancelled:
