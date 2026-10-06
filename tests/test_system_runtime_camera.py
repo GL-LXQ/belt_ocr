@@ -56,7 +56,7 @@ async def test_camera_connection_failure_preserves_other_machine(
         await asyncio.Event().wait()
 
     async def wait_for_input(address: int, count: int) -> list[bool]:
-        """让测试 IO 读取保持等待直至取消。
+        """返回首份 DI 基线，后续读取保持等待直至取消。
 
         Args:
             address: DI 起始地址。
@@ -64,15 +64,23 @@ async def test_camera_connection_failure_preserves_other_machine(
 
         Returns:
             返回示例：
-                [False, False]  # 测试任务被取消前不会返回
+                [True, True]  # 首份 DI 基线，后续读取等待测试取消
         """
-        # 首次读取 DI 前，各机器已完成初始化并等待现场状态。
+        # 首次读取 DI 时，信号入口和机器初始化状态仍未开放。
+        if not runtime.io_previous_states:
+            assert not runtime.has_started
+            assert not runtime.accepting_signals
+            for machine in runtime.machines.values():
+                assert not machine.initialized
+            return [True, True]
+
+        # 后续轮询时，各机器已完成初始化并等待现场复位。
         assert runtime.accepting_signals
         for machine in runtime.machines.values():
             assert machine.initialized
             assert machine.waiting_cycle_reset
 
-        # 保持首份 DI 未返回，直到测试取消任务。
+        # 保持后续 DI 读取未返回，直到测试取消任务。
         await asyncio.Event().wait()
 
     # 建立两台机器和相机连接结果。
@@ -97,6 +105,7 @@ async def test_camera_connection_failure_preserves_other_machine(
             listen_events=wait_for_worker,
             waiting_cycle_reset=False,
             initialized=False,
+            apply_io_baseline=Mock(),
             notify_overall_status=Mock(),
         )
         for machine_id in ("1", "2")
@@ -420,7 +429,8 @@ async def test_all_camera_connections_failed_stops_startup(
     assert machine.camera.sdk_camera is None
     runtime.text_recognizer.initialize.assert_not_called()
     camera_sdk.close.assert_called_once()
-    modbus_client.disconnect.assert_awaited_once()
+    assert runtime.modbus_client is None
+    modbus_client.disconnect.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -475,7 +485,8 @@ async def test_ocr_initialization_failure_stops_startup(
     assert runtime.failure is initialization_error
     machine.release_resources.assert_awaited_once()
     camera_sdk.close.assert_called_once()
-    modbus_client.disconnect.assert_awaited_once()
+    assert runtime.modbus_client is None
+    modbus_client.disconnect.assert_not_awaited()
     assert runtime.database.anchor_connection is None
 
 
@@ -492,7 +503,7 @@ async def test_cancelled_startup_waits_for_ocr_before_releasing_resources(
 
     Returns:
         返回示例：
-            None  # 启动已取消，现场入口未开放，相机、串口和数据库已关闭
+            None  # 启动已取消，现场入口未开放，相机和数据库已关闭
     """
     # 建立已连接相机但尚未完成 OCR 初始化的运行时。
     config = AppConfig(
@@ -563,7 +574,8 @@ async def test_cancelled_startup_waits_for_ocr_before_releasing_resources(
         # 后续停止调用复用已经完成的清理，不重复关闭设备。
         await runtime.stop()
         camera_sdk.close.assert_called_once_with()
-        modbus_client.disconnect.assert_awaited_once_with()
+        assert runtime.modbus_client is None
+        modbus_client.disconnect.assert_not_awaited()
     finally:
         initialization_finished.set()
         await asyncio.gather(startup_task, return_exceptions=True)

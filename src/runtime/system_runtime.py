@@ -351,17 +351,6 @@ class SystemRuntime:
             if serial_port is None:
                 raise ValueError("未配置 Modbus RTU 串口。")
 
-            # 创建 Modbus 客户端，连接由 IO 监听轮询时建立。
-            self.modbus_client = ModbusClient(
-                serial_port=serial_port,
-                baudrate=self.config.modbus_baudrate,
-                parity=self.config.modbus_parity,
-                stopbits=self.config.modbus_stopbits,
-                bytesize=self.config.modbus_bytesize,
-                unit_id=self.config.modbus_unit_id,
-                timeout=self.config.modbus_timeout_seconds,
-            )
-
             # 加载相机驱动。
             self.camera_sdk = load_mvs_sdk(self.config.mvs_development_directory, self.config.mvs_dll_directory)
 
@@ -447,10 +436,54 @@ class SystemRuntime:
             if self.stop_requested.is_set():
                 raise OcrAbortedError("监测启动已取消")
 
+            # 创建本次监测使用的 Modbus 客户端。
+            self.modbus_client = ModbusClient(
+                serial_port=serial_port,
+                baudrate=self.config.modbus_baudrate,
+                parity=self.config.modbus_parity,
+                stopbits=self.config.modbus_stopbits,
+                bytesize=self.config.modbus_bytesize,
+                unit_id=self.config.modbus_unit_id,
+                timeout=self.config.modbus_timeout_seconds,
+            )
+
+            # 读取覆盖全部启用机器通道的首份 DI 状态。
+            input_count = max(
+                self.config.io_machine_channels[machine_id]
+                for machine_id in self.machines
+            ) + 1
+            try:
+                initial_states = await self.modbus_client.read_discrete_inputs(
+                    address=self.config.modbus_input_address,
+                    count=input_count,
+                )
+            except Exception as error:
+                # 记录底层读取异常。
+                logger.exception("启动时读取 IO/DI 状态失败")
+
+                # 向上层返回明确的启动失败原因。
+                raise RuntimeError("监测启动失败：无法读取 IO/DI 状态，请检查 Modbus 连接。") from error
+
+            # 未读到完整 DI 状态时拒绝本次启动。
+            if initial_states is None or len(initial_states) < input_count:
+                raise RuntimeError("监测启动失败：无法读取完整 IO/DI 状态，请检查 Modbus 连接。")
+
+            # 首次读取期间收到停止请求时结束启动。
+            if self.stop_requested.is_set():
+                raise OcrAbortedError("监测启动已取消")
+
             # 将已初始化的机器设为等待现场复位。
             for machine in self.machines.values():
                 machine.waiting_cycle_reset = True
                 machine.initialized = True
+
+            # 将首份 DI 保存为基线，不发送 START 或 CLOSE。
+            await self.handle_io_states(initial_states)
+
+            # 启动 Modbus DI 监听任务。
+            self.worker_tasks.append(asyncio.create_task(
+                self.run_worker("Modbus IO监听", self.listen_io)
+            ))
 
             for machine in self.machines.values():
                 machine_config = machine.machine_config
@@ -470,9 +503,6 @@ class SystemRuntime:
             # 完成启动并开始接收机器信号。
             self.has_started = True
             self.accepting_signals = True
-
-            # 启动 Modbus DI 监听任务。
-            self.worker_tasks.append(asyncio.create_task(self.run_worker("Modbus IO监听", self.listen_io)))
 
             # 完成启动后逐台发布机器整体状态。
             for machine in self.machines.values():
