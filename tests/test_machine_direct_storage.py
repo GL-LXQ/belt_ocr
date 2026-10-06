@@ -612,22 +612,27 @@ async def test_finalize_saves_images_before_record(
     # 核对保存开始与周期结束日志及先后顺序。
     log_messages = [log_record.getMessage() for log_record in caplog.records]
     save_message = (
-        "开始保存本轮周期结果 machine_id=1 cycle_id=session-1，"
+        "准备保存本轮周期结果 machine_id=1 cycle_id=session-1，"
         f"证据 1 张，需要复核：{final_frequency_hz is None}，最终频率 {final_frequency_hz} Hz"
     )
     release_message = (
-        "当前周期已结束，运行时状态已释放 "
-        "machine_id=1 cycle_id=session-1，最终状态：COMMITTED"
+        "周期处理结束，资源已释放 "
+        "machine_id=1 cycle_id=session-1，最终状态：COMMITTED，"
+        f"剩余占用 0/{machine.config.max_inflight_cycles}"
     )
     assert save_message in log_messages
     assert release_message in log_messages
     assert log_messages.index(save_message) < log_messages.index(release_message)
 
-    # 正式日志只保留保存结果，内部保存准备和回收信息均为 DEBUG。
+    # 正式日志串联保存准备、保存成功和资源释放。
     formal_messages = [record.getMessage() for record in caplog.records if record.levelno >= logging.INFO]
     review_message = "需要复核，原因：没有找到最终频率，请人工复核。" if final_frequency_hz is None else "无需复核"
     assert f"周期结果已保存 machine_id=1 cycle_id=session-1，{review_message}" in formal_messages
-    assert save_message not in formal_messages and release_message not in formal_messages
+    assert save_message in formal_messages and release_message in formal_messages
+
+    # 重复检查已经释放的周期不再输出结束日志。
+    machine.release_finished_cycle(cycle.cycle_id)
+    assert caplog.text.count(release_message) == 1
 
 
 
@@ -1802,16 +1807,19 @@ async def test_preparation_error_fails_only_current_cycle(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_no_qualified_frames_complete_without_ocr_lock(tmp_path: Path) -> None:
+async def test_no_qualified_frames_complete_without_ocr_lock(tmp_path, caplog) -> None:
     """确认初筛为空时直接交付复核结果且不等待共享资源。
 
     Args:
         tmp_path: pytest 提供的临时目录。
+        caplog: pytest 日志捕获工具。
 
     Returns:
         返回示例：
             None  # 复核结果已交付，原资源占用者仍持有共享锁
     """
+    caplog.set_level(logging.INFO)
+
     # 建立运行中的周期并让其他任务占用共享资源。
     evidence_frame = create_frame("session-1", "frame-1", b"image-one")
     machine, database, cycle, _, _ = create_machine(tmp_path, (evidence_frame,))
@@ -1845,6 +1853,15 @@ async def test_no_qualified_frames_complete_without_ocr_lock(tmp_path: Path) -> 
         assert cycle.ocr_state == OCRState.COMPLETED
         assert cycle.ocr_result.review_reason == "初筛后没有合格图片"
         assert cycle.ocr_result.review_frames == (evidence_frame,)
+
+        # 正式日志明确转人工复核，不声称已执行识别。
+        assert (
+            "没有合格图片，本轮跳过OCR，转人工复核 "
+            "machine_id=1 cycle_id=session-1，采集 1 张"
+        ) in caplog.text
+        assert "OCR开始识别" not in caplog.text
+        assert "OCR识别完成" not in caplog.text
+        assert "等待OCR处理" not in caplog.text
 
         # 核对本轮没有占用共享资源、启动超时或调用 OCR Engine。
         recognizer.acquire_ocr_access.assert_not_called()
@@ -1920,16 +1937,20 @@ async def test_invalid_cycle_after_preparation_skips_ocr(tmp_path: Path) -> None
 @pytest.mark.asyncio
 async def test_ocr_timeout_starts_after_shared_resource_and_cancels_on_completion(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """确认排队不计入 OCR 期限且正常完成后取消期限。
 
     Args:
         tmp_path: pytest 提供的临时目录。
+        caplog: pytest 日志捕获工具。
 
     Returns:
         返回示例：
             None  # 等资源时无 OCR 期限，完成后没有迟到超时事件
     """
+    caplog.set_level(logging.INFO)
+
     # 建立可启动周期的机器和阻塞的 OCR 执行入口。
     evidence_frame = create_frame("session-1", "frame-1", b"image-one")
     machine, database, _, _, _ = create_machine(tmp_path, (evidence_frame,))
@@ -2037,6 +2058,14 @@ async def test_ocr_timeout_starts_after_shared_resource_and_cancels_on_completio
         )
         machine.text_recognizer.recognize_qualified_frames.assert_not_called()
 
+        # 共享资源释放前只记录等待入口。
+        waiting_message = (
+            f"图片准备完成，等待OCR处理 machine_id=1 cycle_id={cycle.cycle_id}，"
+            "采集 1 张，合格 1 张"
+        )
+        assert caplog.text.count(waiting_message) == 1
+        assert "OCR开始识别" not in caplog.text
+
         # 释放占用者后，实际 OCR 开始时才登记处理期限。
         resource_release.set()
         await resource_holder_task
@@ -2044,6 +2073,14 @@ async def test_ocr_timeout_starts_after_shared_resource_and_cancels_on_completio
         assert EventType.OCR_TIMEOUT not in cycle_context.deadline_tasks
         assert recognizer.ocr_process._deadline is not None
         assert cycle.state == CycleState.RUNNING
+
+        # 识别开始记录实际等待耗时和处理张数。
+        start_record = next(
+            record for record in caplog.records if "OCR开始识别" in record.getMessage()
+        )
+        assert start_record.levelno == logging.INFO
+        assert start_record.args[2] >= 250
+        assert start_record.getMessage().endswith("处理 1 张")
 
         # OCR 在期限内完成后不再发布超时事件。
         processing_release.set()
@@ -4265,16 +4302,22 @@ async def test_capacity_waits_for_queued_frames_and_bounds_refusal_audit(
 
 
 @pytest.mark.asyncio
-async def test_cancelled_ocr_thread_keeps_capacity_until_actual_finish(tmp_path: Path):
+async def test_cancelled_ocr_thread_keeps_capacity_until_actual_finish(
+    tmp_path,
+    caplog,
+):
     """确认失败 OCR 的底层线程仍占用名额，线程真正结束后才恢复启动。
 
     Args:
         tmp_path: 临时数据库和证据目录。
+        caplog: pytest 日志捕获工具。
 
     Returns:
         返回示例：
             None  # cancel 不提前释放线程、共享锁或周期容量
     """
+    caplog.set_level(logging.INFO)
+
     # 启动已 CLOSE 旧轮的阻塞识别线程。
     frame = create_frame("session-1", "frame-1", b"image-one")
     machine, database, first, _, _ = create_machine(tmp_path, (frame,))
@@ -4315,6 +4358,9 @@ async def test_cancelled_ocr_thread_keeps_capacity_until_actual_finish(tmp_path:
         assert not old_task.done()
         assert first.cycle_id in machine.cycle_contexts
 
+        # 底层识别尚未返回时，正式日志不能宣告容量已释放。
+        assert "周期处理结束，资源已释放" not in caplog.text
+
         # 第二轮后台尚未结算，第三轮必须明确拒收。
         second = replace(first, cycle_id="second", state=CycleState.RUNNING,
                          ocr_state=OCRState.WAITING, errors=[])
@@ -4332,6 +4378,13 @@ async def test_cancelled_ocr_thread_keeps_capacity_until_actual_finish(tmp_path:
         thread_release.set()
         await asyncio.gather(old_task, return_exceptions=True)
         assert first.cycle_id not in machine.cycle_contexts
+
+        # 旧轮真正回收后记录仍由第二轮占用的容量。
+        assert (
+            "周期处理结束，资源已释放 machine_id=1 cycle_id=session-1，"
+            "最终状态：FAILED，剩余占用 1/2"
+        ) in caplog.text
+
         await machine.end_onsite_phase()
         await machine.handle_machine_start()
         machine.camera.start_capture.assert_called_once()

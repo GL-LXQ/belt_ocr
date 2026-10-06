@@ -475,14 +475,22 @@ class MachineRuntime:
             if close_event.cycle_id != expected_cycle_id:
                 return
 
-        # 获取当前周期。
+        # 获取当前周期和关闭前的复位等待状态。
         cycle = self.active_cycle
+        reset_was_pending = self.waiting_cycle_reset
 
         # 当前没有周期时，正常关闭信号只用于解除等待复位状态。
         if cycle is None:
             if not interrupted:
                 self.waiting_cycle_reset = False
                 self.pending_reset_cycle_id = None
+
+                # 只记录从等待复位变为复位完成的状态变化。
+                if reset_was_pending:
+                    logger.info(
+                        "现场关闭复位完成 machine_id=%s",
+                        self.machine_config.machine_id,
+                    )
             return
 
         # 取得本轮上下文，重复关闭继续等待所属相机停流。
@@ -499,12 +507,29 @@ class MachineRuntime:
                 failure_reason,
             )
 
+        # 记录本次关闭解除的现场复位等待。
+        if reset_was_pending and not self.waiting_cycle_reset:
+            logger.info("现场关闭复位完成 machine_id=%s", cycle.machine_id)
+
         # 等待本轮相机停止采集。
         await self.camera.inform_capture_workflow_stop(cycle_context.capture_task)
 
         # 停止采集后允许现场开始下一轮周期。
         if self.active_cycle_id == cycle.cycle_id:
             self.active_cycle_id = None
+
+            # 记录实际停流后的现场阶段摘要。
+            logger.info(
+                "现场采集已结束 machine_id=%s cycle_id=%s，关闭方式：%s，"
+                "频率读数 %s 条，频率状态：%s，最终频率 %s Hz",
+                cycle.machine_id,
+                cycle.cycle_id,
+                "中断关闭" if interrupted else "正常关闭",
+                len(cycle.measurement_frequencies),
+                cycle.frequency_state.value,
+                cycle.final_frequency.value_hz
+                if cycle.final_frequency is not None else None,
+            )
 
         # 按关闭原因处理本轮失败或检查结果是否可以保存。
         if interrupted:
@@ -537,13 +562,12 @@ class MachineRuntime:
         """
         cycle = cycle_context.cycle
 
-        # 记录本轮开始关闭；正常关闭不带失败原因。
-        logger.debug(
-            "开始结束当前周期 machine_id=%s cycle_id=%s，中断：%s，原因：%s",
+        # 记录本轮首次受理的现场关闭。
+        logger.info(
+            "现场关闭已受理 machine_id=%s cycle_id=%s，关闭方式：%s",
             cycle.machine_id,
             cycle.cycle_id,
-            interrupted,
-            failure_reason if interrupted else None,
+            "中断关闭" if interrupted else "正常关闭",
         )
 
         # 保存本轮采集停止时间。
@@ -1161,11 +1185,13 @@ class MachineRuntime:
             self.notify_cycle_finished(cycle_context.cycle)
 
         # 记录本轮资源释放完成。
-        logger.debug(
-            "当前周期已结束，运行时状态已释放 machine_id=%s cycle_id=%s，最终状态：%s",
+        logger.info(
+            "周期处理结束，资源已释放 machine_id=%s cycle_id=%s，最终状态：%s，剩余占用 %s/%s",
             cycle_context.cycle.machine_id,
             cycle_id,
             cycle_context.cycle.state.value,
+            len(self.cycle_contexts),
+            self.config.max_inflight_cycles,
         )
 
         # 唤醒等待周期状态变化的任务。
@@ -1416,8 +1442,16 @@ class MachineRuntime:
             if cycle.state != CycleState.RUNNING:
                 return
 
-            # 没有合格帧时，直接生成需要人工复核的 OCR 结果。
+            # 没有合格帧时，记录跳过识别和转人工复核。
             if not qualified_frames:
+                logger.info(
+                    "没有合格图片，本轮跳过OCR，转人工复核 machine_id=%s cycle_id=%s，采集 %s 张",
+                    cycle.machine_id,
+                    cycle.cycle_id,
+                    len(cycle_frames),
+                )
+
+                # 生成没有合格图片的待复核结果。
                 result = self.text_recognizer.create_no_qualified_frames_result(
                     cycle_frames
                 )
@@ -1425,7 +1459,15 @@ class MachineRuntime:
             else:
                 # 记录开始 OCR 排队的时间，用于统计实际等待时长。
                 wait_started = time.monotonic()
-                logger.debug("OCR识别正在排队，等待前一任务完成 machine_id=%s cycle_id=%s", cycle.machine_id, cycle.cycle_id)
+
+                # 记录准备完成的图片数量和等待 OCR 的处理去向。
+                logger.info(
+                    "图片准备完成，等待OCR处理 machine_id=%s cycle_id=%s，采集 %s 张，合格 %s 张",
+                    cycle.machine_id,
+                    cycle.cycle_id,
+                    len(cycle_frames),
+                    len(qualified_frames),
+                )
 
                 try:
                     # 在配置的等待时间内申请 OCR 使用权。
@@ -1452,7 +1494,13 @@ class MachineRuntime:
 
                         # 记录 OCR 真正开始处理的时间，用于统计识别耗时。
                         processing_started = time.monotonic()
-                        logger.info("OCR开始识别 machine_id=%s cycle_id=%s", cycle.machine_id, cycle.cycle_id)
+                        logger.info(
+                            "OCR开始识别 machine_id=%s cycle_id=%s，等待 %.0f ms，处理 %s 张",
+                            cycle.machine_id,
+                            cycle.cycle_id,
+                            (processing_started - wait_started) * 1000,
+                            len(qualified_frames),
+                        )
 
                         # 在线程中识别合格帧，并生成最终文字和证据图片。
                         try:
@@ -1660,8 +1708,8 @@ class MachineRuntime:
         cycle.ocr_result = None
 
         # 记录即将保存的证据图片数量和周期结果。
-        logger.debug(
-            "开始保存本轮周期结果 machine_id=%s cycle_id=%s，证据 %s 张，需要复核：%s，最终频率 %s Hz",
+        logger.info(
+            "准备保存本轮周期结果 machine_id=%s cycle_id=%s，证据 %s 张，需要复核：%s，最终频率 %s Hz",
             cycle.machine_id,
             cycle.cycle_id,
             len(evidence_frames),

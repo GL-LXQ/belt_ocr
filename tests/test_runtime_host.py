@@ -1220,6 +1220,7 @@ async def test_reclaimed_failed_cycle_keeps_terminal_metadata(tmp_path):
         start_time="start", finish_time=None, errors=[], final_frequency=None, ocr_result=None,
     )
     machine = MachineRuntime.__new__(MachineRuntime)
+    machine.config = SimpleNamespace(max_inflight_cycles=2)
     machine.machine_failure_reason = None
     machine.machine_config = SimpleNamespace(machine_id="1", machine_name="一号机")
     machine.text_recognizer = SimpleNamespace(has_pending_operation=lambda *arguments: False)

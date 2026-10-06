@@ -403,9 +403,10 @@ class SystemRuntime:
                     machine_config.camera_serial,
                 )
 
-                # 记录相机的采集参数。
-                logger.debug(
-                    "相机参数 machine_id=%s，相机序列号：%s，像素格式：%s，曝光 %s μs，增益 %s，输出线：%s，模式：%s，信号源：%s，闪光灯启用：%s",
+                # 记录本次监测使用的相机配置值。
+                logger.info(
+                    "相机配置值 machine_id=%s，相机序列号：%s，像素格式：%s，曝光 %s μs，增益 %s，"
+                    "输出线：%s，模式：%s，信号源：%s，闪光灯启用：%s，帧率控制启用：%s，采集窗口 %s ms",
                     machine_config.machine_id,
                     machine_config.camera_serial,
                     machine_config.camera_pixel_format,
@@ -415,6 +416,8 @@ class SystemRuntime:
                     machine_config.camera_line_mode,
                     machine_config.camera_line_source,
                     machine_config.camera_strobe_enabled,
+                    machine_config.camera_frame_rate_enabled,
+                    self.config.capture_window_ms,
                 )
 
                 # 打开成功时通知界面相机已连接。
@@ -591,11 +594,12 @@ class SystemRuntime:
                 machine.apply_io_baseline(current_state)
 
                 # 记录本机 DI 初始状态。
-                logger.debug(
-                    "已建立DI初始状态，本次不触发启动或关闭 machine_id=%s channel=%s state=%s",
+                logger.info(
+                    "DI初始状态已确认，本次不触发启动或关闭 machine_id=%s channel=%s state=%s，%s",
                     machine_id,
                     channel,
-                    current_state,
+                    "OPEN" if current_state else "CLOSED",
+                    "等待现场关闭复位" if machine.waiting_cycle_reset else "无需等待现场关闭复位",
                 )
 
             # 后续状态变化进入现有启动或关闭入口。
@@ -968,8 +972,30 @@ class SystemRuntime:
             返回示例：
                 None  # 周期、任务和相机资源已清理，清理故障保存在 failure 中
         """
-        # 记录监测系统开始停止。
-        logger.info("监测系统开始停止")
+        # 确定本次停止原因。
+        if self.failure is not None:
+            stop_reason = "系统故障"
+        elif self.application_exit_requested.is_set():
+            stop_reason = "应用退出"
+        else:
+            stop_reason = "正常停止"
+
+        # 汇总尚未释放的周期数量。
+        remaining_cycles = sum(
+            len(machine.cycle_contexts) for machine in self.machines.values()
+        )
+
+        # 记录停止时是否等待后台周期处理完成。
+        wait_for_pending_work = (
+            self.failure is None and bool(self.worker_tasks)
+            and not self.application_exit_requested.is_set()
+        )
+        logger.info(
+            "监测系统开始停止，停止原因：%s，剩余周期 %s 个，等待后台周期完成：%s",
+            stop_reason,
+            remaining_cycles,
+            wait_for_pending_work,
+        )
 
         # 关闭信号入口并标记进入停止流程。
         self.accepting_signals = False

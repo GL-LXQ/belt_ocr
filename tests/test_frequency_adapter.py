@@ -1,6 +1,7 @@
 """验证频率读取次数、周期归属和关闭后的停止行为。"""
 
 import asyncio
+import logging
 import random
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,19 +18,24 @@ from src.models import Cycle, RuntimeEvent
 
 @pytest.mark.asyncio
 async def test_frequency_readings_follow_each_cycle(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """确认每轮交付三条有效频率并在新周期重新读取。
 
     Args:
         tmp_path: pytest 提供的临时目录。
         monkeypatch: pytest 提供的临时替换工具。
+        caplog: pytest 日志捕获工具。
 
     Returns:
         返回示例：
             None  # 两个周期各收到三条频率，关闭后没有旧周期读数
 
     """
+    caplog.set_level(logging.INFO)
+
     # 创建机器配置和频率事件接收器。
     config = AppConfig(
         database_path=tmp_path / "measurements.sqlite3",
@@ -139,22 +145,32 @@ async def test_frequency_readings_follow_each_cycle(
     assert random_read_count == 6
     assert all(interval_seconds == 0.125 for interval_seconds in polling_intervals)
 
+    # 多轮读数只输出一次模拟来源，逐条读数不进入正式日志。
+    assert caplog.text.count("频率数据来源：模拟读数，尚未接入真实频率仪") == 1
+    assert "machine_id=1，频率仪序列号：meter-1" in caplog.text
+    assert "频率读数 machine_id=" not in caplog.text
+
 
 @pytest.mark.asyncio
 async def test_machine_collects_three_readings_before_close(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """确认频率事件进入机器并在关闭时选定最后一条读数。
 
     Args:
         tmp_path: pytest 提供的临时目录。
         monkeypatch: pytest 提供的临时替换工具。
+        caplog: pytest 日志捕获工具。
 
     Returns:
         返回示例：
             None  # 机器收集三条读数，关闭后保留最后一条为最终频率
 
     """
+    caplog.set_level(logging.INFO)
+
     # 建立活动周期和机器的频率事件入口。
     config = AppConfig(
         database_path=tmp_path / "measurements.sqlite3",
@@ -257,3 +273,10 @@ async def test_machine_collects_three_readings_before_close(
     assert cycle.capture_stop_time is not None
     assert adapter.active_cycle_id is None
     assert system_errors == []
+
+    # 正式日志保留正常关闭后的最终频率摘要。
+    assert (
+        "现场采集已结束 machine_id=1 cycle_id=current-session，关闭方式：正常关闭，"
+        f"频率读数 3 条，频率状态：SUCCESS，最终频率 {cycle.final_frequency.value_hz} Hz"
+    ) in caplog.text
+    assert caplog.text.count("现场关闭已受理") == 1

@@ -1,6 +1,7 @@
 """验证运行时故障登记和退出资源释放。"""
 
 import asyncio
+import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -15,6 +16,78 @@ from src.enums import OCRState, ProgressStage, ProgressStatus, CycleState
 from src.runtime.machine_runtime import CycleContext
 from src.runtime.system_runtime import SystemRuntime
 from src.ocr.process import OcrProcessError
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stop_mode", "expected_reason", "expected_wait"),
+    [
+        ("normal", "正常停止", True),
+        ("exit", "应用退出", False),
+        ("failure", "系统故障", False),
+        ("startup", "正常停止", False),
+    ],
+)
+async def test_shutdown_log_describes_pending_cycles(
+    tmp_path,
+    caplog,
+    stop_mode,
+    expected_reason,
+    expected_wait,
+):
+    """验证停止日志说明停止原因、剩余周期和实际等待策略。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        caplog: pytest 日志捕获工具。
+        stop_mode: 正常停止、应用退出、系统故障或启动未完成。
+        expected_reason: 预期中文停止原因。
+        expected_wait: 是否应等待后台周期完成。
+
+    Returns:
+        返回示例：
+            None  # 停止摘要与实际收尾调用一致，重复停止不重复记录
+    """
+    # 建立有两个待释放周期的运行时和资源边界替身。
+    runtime = SystemRuntime(AppConfig(
+        database_path=tmp_path / "measurements.sqlite3",
+        evidence_directory=tmp_path / "evidence",
+        mvs_development_directory=tmp_path,
+    ))
+    runtime.machines = {"1": SimpleNamespace(
+        cycle_contexts={"first": object(), "second": object()},
+        discard_pending_events=Mock(),
+        release_resources=AsyncMock(),
+    )}
+    runtime.text_recognizer.close_async = AsyncMock()
+    runtime.database.close = Mock()
+    runtime._drain_pending_work = AsyncMock()
+
+    # 设置停止入口已有的工作任务和退出状态。
+    if stop_mode != "startup":
+        runtime.worker_tasks.append(asyncio.create_task(asyncio.Event().wait()))
+    if stop_mode == "exit":
+        runtime.application_exit_requested.set()
+    elif stop_mode == "failure":
+        runtime.failure = RuntimeError("测试故障")
+        runtime.application_exit_requested.set()
+
+    # 执行两次停止并核对只输出一份停止上下文。
+    caplog.set_level(logging.INFO)
+    await runtime.stop()
+    await runtime.stop()
+    stop_records = [
+        record for record in caplog.records if "监测系统开始停止" in record.getMessage()
+    ]
+    assert len(stop_records) == 1
+    assert stop_records[0].getMessage() == (
+        f"监测系统开始停止，停止原因：{expected_reason}，"
+        f"剩余周期 2 个，等待后台周期完成：{expected_wait}"
+    )
+
+    # 核对日志中的等待策略与实际调用一致。
+    assert runtime._drain_pending_work.await_count == int(expected_wait)
+    runtime.machines["1"].release_resources.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -185,6 +258,7 @@ async def test_io_read_error_precedes_close_error(tmp_path: Path) -> None:
     runtime = SystemRuntime(config)
     runtime.database.initialize()
     machine = SimpleNamespace(
+        cycle_contexts={},
         discard_pending_events=Mock(),
         release_resources=AsyncMock(),
     )

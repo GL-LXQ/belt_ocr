@@ -1,6 +1,7 @@
 """验证单台相机连接失败时其他机器继续初始化。"""
 
 import asyncio
+import logging
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,17 +18,22 @@ from src.runtime.system_runtime import SystemRuntime
 async def test_camera_connection_failure_preserves_other_machine(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """确认一台相机连接失败后另一台相机仍可完成启动。
 
     Args:
         tmp_path: pytest 提供的临时目录。
         monkeypatch: pytest 提供的属性替换工具。
+        caplog: pytest 日志捕获工具。
 
     Returns:
         返回示例：
             None  # 故障机器不可用，正常机器已连接且运行时继续接收信号
     """
+    caplog.set_level(logging.INFO)
+
+    # 建立本次启动使用的相机和 IO 配置。
     config = AppConfig(
         database_path=tmp_path / "measurements.sqlite3",
         evidence_directory=tmp_path / "evidence",
@@ -179,6 +185,13 @@ async def test_camera_connection_failure_preserves_other_machine(
             frame_rate_enabled=True,
         )
         camera_state_notification.assert_any_call("1", "连接失败", "相机未连接")
+
+        # 已连接相机的正式日志包含本次关键配置值。
+        assert caplog.text.count("相机配置值 machine_id=2") == 1
+        assert "曝光 80.0 μs，增益 0.0" in caplog.text
+        assert "输出线：Line2，模式：Strobe，信号源：ExposureStartActive" in caplog.text
+        assert "闪光灯启用：True，帧率控制启用：True" in caplog.text
+        assert f"采集窗口 {config.capture_window_ms} ms" in caplog.text
 
         # 核对七个通知按名称传给机器初始化入口。
         runtime.initialize_machines.assert_called_once_with(
@@ -384,6 +397,7 @@ async def test_all_camera_connections_failed_stops_startup(
     machine = SimpleNamespace(
         machine_config=MachineConfig("1", "1号皮带机", "camera-1", "meter-1"),
         camera=SimpleNamespace(sdk_camera=None),
+        cycle_contexts={},
         discard_pending_events=Mock(),
         release_resources=AsyncMock(),
     )
@@ -436,6 +450,7 @@ async def test_ocr_initialization_failure_stops_startup(
     machine = SimpleNamespace(
         machine_config=MachineConfig("1", "1号皮带机", "camera-1", "meter-1"),
         camera=SimpleNamespace(sdk_camera=None),
+        cycle_contexts={},
         discard_pending_events=Mock(),
         release_resources=AsyncMock(),
     )
@@ -491,6 +506,7 @@ async def test_cancelled_startup_waits_for_ocr_before_releasing_resources(
     machine = SimpleNamespace(
         machine_config=MachineConfig("1", "1号皮带机", "camera-1", "meter-1"),
         camera=SimpleNamespace(sdk_camera=None),
+        cycle_contexts={},
         discard_pending_events=Mock(),
         release_resources=AsyncMock(),
     )

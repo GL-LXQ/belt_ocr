@@ -1,6 +1,7 @@
 """验证现场关闭取消时的采集占用、回执和周期回收。"""
 
 import asyncio
+import logging
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -15,16 +16,23 @@ from src.runtime.system_runtime import SystemRuntime
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("close_type", [EventType.MACHINE_CLOSED, EventType.CYCLE_TIMEOUT])
-async def test_cancelled_close_retains_capture_until_actual_stop_then_reclaims(tmp_path, close_type):
+async def test_cancelled_close_retains_capture_until_actual_stop_then_reclaims(
+    tmp_path,
+    close_type,
+    caplog,
+):
     """确认关闭任务取消后仍等待真正停流，并恰好回收一次周期。
 
     Args:
         tmp_path: 隔离测试目录。
         close_type: 正常关闭或周期超时事件。
+        caplog: pytest 日志捕获工具。
 
     Returns:
         None  # 真实采集停止前保留占用，停止后周期完整回收
     """
+    caplog.set_level(logging.INFO)
+
     # 建立隔离配置，并使用固定机器资料替代数据库读取。
     runtime = SystemRuntime(AppConfig(
         database_path=tmp_path / "test.sqlite",
@@ -122,6 +130,11 @@ async def test_cancelled_close_retains_capture_until_actual_stop_then_reclaims(t
         assert machine.camera.is_capturing
         assert machine.active_cycle_id == cycle.cycle_id
 
+        # 停流阻塞期间只记录关闭受理，不宣告现场或资源已结束。
+        assert caplog.text.count("现场关闭已受理") == 1
+        assert "现场采集已结束" not in caplog.text
+        assert "周期处理结束，资源已释放" not in caplog.text
+
         # 取消正在处理关闭的事件任务，并进入实际资源释放流程。
         listener.cancel()
         await asyncio.gather(listener, return_exceptions=True)
@@ -143,6 +156,13 @@ async def test_cancelled_close_retains_capture_until_actual_stop_then_reclaims(t
         assert not machine.camera.is_capturing
         assert machine.active_cycle_id is None
         assert not machine.cycle_contexts
+
+        # 实际停流后仅记录一次现场结束和周期释放。
+        assert caplog.text.count("现场关闭已受理") == 1
+        assert caplog.text.count("现场采集已结束") == 1
+        assert caplog.text.count("周期处理结束，资源已释放") == 1
+        assert f"剩余占用 0/{machine.config.max_inflight_cycles}" in caplog.text
+        assert caplog.text.index("现场采集已结束") < caplog.text.index("资源已释放")
 
         # 重入关闭不会覆盖停止时间或已经冻结的频率。
         assert cycle.capture_stop_time == original_stop_time

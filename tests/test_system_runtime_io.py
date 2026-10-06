@@ -21,6 +21,7 @@ async def test_first_io_read_only_establishes_baseline(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     first_state: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """确认首份 DI 只建立基线，初始 OPEN 等待真实 CLOSE 完成复位。
 
@@ -28,11 +29,14 @@ async def test_first_io_read_only_establishes_baseline(
         tmp_path: pytest 提供的临时目录。
         monkeypatch: pytest 提供的属性替换工具。
         first_state: 首份有效 DI 的 CLOSED 或 OPEN 电平。
+        caplog: pytest 日志捕获工具。
 
     Returns:
         返回示例：
             None  # 首读未发送启停事件，OPEN 后的真实 CLOSE 已解除等待复位
     """
+    caplog.set_level(logging.INFO)
+
     # 建立绑定单个 DI 通道的运行对象。
     config = AppConfig(
         database_path=tmp_path / "measurements.sqlite3",
@@ -89,12 +93,24 @@ async def test_first_io_read_only_establishes_baseline(
     await runtime.handle_io_states([first_state])
     runtime.send_signal.assert_not_awaited()
 
+    # 初始状态只记录一次，并明确是否需要复位。
+    assert caplog.text.count("DI初始状态已确认") == 1
+    baseline_message = caplog.records[-1].getMessage()
+    assert "machine_id=1 channel=0" in baseline_message
+    assert f"state={'OPEN' if first_state else 'CLOSED'}" in baseline_message
+    assert baseline_message.endswith("等待现场关闭复位" if first_state else "无需等待现场关闭复位")
+    assert "现场关闭复位完成" not in caplog.text
+
     # 初始 OPEN 后的真实下降沿发送 CLOSE 并解除等待复位。
     if first_state:
         await runtime.handle_io_states([False])
         runtime.send_signal.assert_awaited_once_with(EventType.MACHINE_CLOSED, "1")
         assert not machine.waiting_cycle_reset
         assert machine.active_cycle is None
+
+        # 重复 CLOSE 不重复记录已解除的复位等待。
+        await machine.end_onsite_phase()
+        assert caplog.text.count("现场关闭复位完成 machine_id=1") == 1
 
 
 @pytest.mark.asyncio
@@ -210,8 +226,8 @@ async def test_io_recovery_only_uses_first_read_as_baseline(
 
     # 核对首读只记录初始状态，首个边沿同时记录电平变化。
     assert (
-        "已建立DI初始状态，本次不触发启动或关闭 "
-        "machine_id=1 channel=0 state=False"
+        "DI初始状态已确认，本次不触发启动或关闭 "
+        "machine_id=1 channel=0 state=CLOSED"
     ) in caplog.text
     assert (
         "DI状态变化，将发送机器启动信号 "
@@ -230,7 +246,7 @@ async def test_io_recovery_only_uses_first_read_as_baseline(
     # 核对断线前后的两份首读各记录一条初始状态日志。
     baseline_logs = [
         record for record in caplog.records
-        if "已建立DI初始状态" in record.getMessage()
+        if "DI初始状态已确认" in record.getMessage()
     ]
     assert len(baseline_logs) == 2
 
