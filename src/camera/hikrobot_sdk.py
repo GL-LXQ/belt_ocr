@@ -578,8 +578,11 @@ class MvsSdk:
             raise MvsError("; ".join(errors))
 
 
-# 保留 DLL 搜索目录句柄。
-_dll_directory_handles = []
+# 按目录保留 DLL 搜索句柄。
+_dll_directory_handles: dict[Path, object] = {}
+
+# 记录已经补充 PATH 的 DLL 目录。
+_dll_path_directories: set[Path] = set()
 
 
 def load_mvs_sdk(development_directory: Path, dll_directory: Path | None = None) -> MvsSdk:
@@ -606,9 +609,14 @@ def load_mvs_sdk(development_directory: Path, dll_directory: Path | None = None)
         common_directory = Path(os.environ.get("CommonProgramFiles(x86)", r"C:\Program Files (x86)\Common Files"))
         dll_directory = common_directory / "MVS" / "Runtime" / architecture
 
-    # 登记 DLL 搜索目录并补充 PATH。
-    _dll_directory_handles.append(os.add_dll_directory(str(dll_directory)))
-    os.environ["PATH"] = str(dll_directory) + os.pathsep + os.environ.get("PATH", "")
+    # 为尚未登记的目录保留 DLL 搜索句柄。
+    if dll_directory not in _dll_directory_handles:
+        _dll_directory_handles[dll_directory] = os.add_dll_directory(str(dll_directory))
+
+    # 仅补充尚未成功写入 PATH 的目录。
+    if dll_directory not in _dll_path_directories:
+        os.environ["PATH"] = str(dll_directory) + os.pathsep + os.environ.get("PATH", "")
+        _dll_path_directories.add(dll_directory)
 
     # 延迟导入官方绑定并统一交给 SDK 封装。
     camera_module = importlib.import_module("MvCameraControl_class")
