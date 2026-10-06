@@ -39,25 +39,32 @@ class HardwareOwnershipLock:
 
         # 打开共用锁文件，空文件补一个供 Windows 加锁的字节。
         lock_file = self.path.open("a+b")
-        if self.path.stat().st_size == 0:
-            lock_file.write(b"0")
-            lock_file.flush()
-        lock_file.seek(0)
-
-        # 对所有配置目录使用同一个排他锁。
         try:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as error:
-            lock_file.close()
-            raise HardwareOwnershipError(
-                "其他监测实例正在占用设备，请完全停止后再操作。",
-            ) from error
-        self.file = lock_file
+            if self.path.stat().st_size == 0:
+                lock_file.write(b"0")
+                lock_file.flush()
+            lock_file.seek(0)
+
+            # 对所有配置目录使用同一个排他锁。
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                raise HardwareOwnershipError(
+                    "其他监测实例正在占用设备，请完全停止后再操作。",
+                ) from error
+            self.file = lock_file
+        except BaseException:
+            # 申请失败时关闭文件，关闭错误不覆盖最初的异常。
+            try:
+                lock_file.close()
+            except OSError:
+                pass
+            raise
 
     def release(self) -> None:
         """关闭锁文件并释放设备所有权，允许重复调用。
