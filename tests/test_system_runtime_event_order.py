@@ -168,6 +168,7 @@ async def test_frequency_cannot_overtake_queued_close(event_runtime):
         assert cycle.frequency_state == FrequencyState.SUCCESS
         assert cycle.capture_stop_time == delivered_events[1].received_monotonic
         assert [reading.value_hz for reading in cycle.measurement_frequencies] == [10.0]
+        await asyncio.gather(*tuple(machine.background_audit_tasks))
         event_runtime.database.save_abnormal_event.assert_called_once()
     finally:
         # 取消消费者并回收测试周期。
@@ -440,8 +441,8 @@ async def test_idle_waits_for_background_work_without_active_cycle(
             lambda task: machine.handle_delivery_finished(task, cycle.cycle_id)
         )
     else:
-        machine.rejected_start_audit_tasks.add(background_task)
-        background_task.add_done_callback(machine.handle_rejected_start_audit_finished)
+        machine.background_audit_tasks.add(background_task)
+        background_task.add_done_callback(machine.handle_background_audit_finished)
 
     # 没有现场活动周期时，等待也不能提前完成。
     waiting = asyncio.create_task(event_runtime.wait_until_idle(1))

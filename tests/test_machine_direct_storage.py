@@ -502,12 +502,205 @@ async def test_late_frequency_after_close_is_audited(
         assert cycle.frequency_state == frequency_state
 
         # 核对迟到读数记录到当前机器和周期的异常事件中。
+        await asyncio.gather(*tuple(machine.background_audit_tasks))
         abnormal_events = read_abnormal_events(database)
         assert len(abnormal_events) == 1
         assert abnormal_events[0][:3] == ("1", cycle.cycle_id, "迟到的频率读数")
         machine.on_system_failure.assert_not_called()
     finally:
-        # 关闭测试数据库。
+        # 等待独立审计结束后关闭测试数据库。
+        await asyncio.gather(*tuple(machine.background_audit_tasks))
+        database.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_type",
+    [None, sqlite3.OperationalError, RuntimeError, ValueError],
+)
+async def test_late_frequency_audit_allows_next_start_and_reports_failure(
+    tmp_path: Path,
+    error_type,
+) -> None:
+    """迟到频率审计阻塞时继续处理 START，并上报后台写入失败。
+
+    Args:
+        tmp_path: 测试数据库和证据目录。
+        error_type: 后台保存抛出的异常类型，None 表示写入成功。
+
+    Returns:
+        返回示例：
+            None  # 新周期已启动，迟到频率仅写审计或上报原始写入异常
+    """
+    # 建立真实 FIFO worker，并保留 CLOSE 后仍在等待 OCR 的旧周期。
+    runtime, machine, cycle = create_storage_runtime(tmp_path)
+    cycle.ocr_state = OCRState.WAITING
+    cycle.ocr_result = None
+    machine.on_system_failure = Mock(wraps=runtime.handle_system_failure)
+
+    # 只阻塞迟到频率的实际数据库保存。
+    event_loop = asyncio.get_running_loop()
+    audit_started = asyncio.Event()
+    audit_release = threading.Event()
+    original_save = runtime.database.save_abnormal_event
+    write_error = error_type("迟到频率异常写入失败") if error_type is not None else None
+
+    def save_after_release(reason, **keyword_arguments):
+        """等待放行后执行真实审计写入或抛出指定异常。
+
+        Args:
+            reason: 异常记录原因。
+            keyword_arguments: 本次异常的身份和频率字段。
+
+        Returns:
+            返回示例：
+                1  # 实际写入的异常记录编号
+        """
+        if reason == "迟到的频率读数":
+            event_loop.call_soon_threadsafe(audit_started.set)
+            assert audit_release.wait(5)
+            if write_error is not None:
+                raise write_error
+        return original_save(reason, **keyword_arguments)
+
+    runtime.database.save_abnormal_event = Mock(side_effect=save_after_release)
+    try:
+        # 通过 FIFO 关闭旧周期，再提交带处理回执的迟到频率事件。
+        await runtime.handle_close("1")
+        final_frequency = cycle.final_frequency
+        accepted_frequencies = list(cycle.measurement_frequencies)
+        acknowledgement = event_loop.create_future()
+        late_event = RuntimeEvent(
+            EventType.FREQUENCY_MEASURED,
+            "1",
+            cycle.cycle_id,
+            FrequencyMeasurement(cycle.cycle_id, "meter-1", 99.0),
+            acknowledgement=acknowledgement,
+        )
+        await runtime.publish_event(late_event)
+        await asyncio.wait_for(audit_started.wait(), 1)
+        await asyncio.wait_for(acknowledgement, 1)
+
+        # 数据库仍阻塞时，同一 worker 必须完成下一条 START。
+        audit_tasks = tuple(machine.background_audit_tasks)
+        assert len(audit_tasks) == 1
+        await asyncio.wait_for(runtime.handle_start("1"), 1)
+        assert machine.active_cycle.cycle_id != cycle.cycle_id
+        machine.camera.start_capture.assert_called_once()
+        assert not audit_release.is_set()
+        assert not audit_tasks[0].done()
+        machine.on_system_failure.assert_not_called()
+
+        # 迟到频率不改变旧周期的明细、最终频率或采集状态。
+        assert cycle.measurement_frequencies == accepted_frequencies
+        assert cycle.final_frequency is final_frequency
+        assert cycle.frequency_state == FrequencyState.SUCCESS
+
+        # 放行审计，成功时保留事件字段，失败时上报同一个异常对象。
+        audit_release.set()
+        results = await asyncio.gather(*audit_tasks, return_exceptions=True)
+        assert not machine.background_audit_tasks
+        if write_error is None:
+            records = runtime.database.abnormal_event_repo.list_events()
+            assert len(records) == 1
+            record = records[0]
+            assert record["reason"] == "迟到的频率读数"
+            assert record["machine_id"] == "1"
+            assert record["cycle_id"] == cycle.cycle_id
+            assert record["event_id"] == late_event.event_id
+            assert record["frequency_meter_serial"] == "meter-1"
+            assert record["frequency_value_hz"] == 99.0
+            machine.on_system_failure.assert_not_called()
+        else:
+            assert results == [write_error]
+            machine.on_system_failure.assert_called_once_with(write_error)
+            assert runtime.failure is write_error
+    finally:
+        # 放行审计并等待运行时清理全部后台任务。
+        audit_release.set()
+        runtime.request_stop(application_exit=True)
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_release_resources_waits_for_late_frequency_audit(tmp_path: Path) -> None:
+    """周期回收后仍等待迟到频率审计，写入结束后再完成机器资源释放。
+
+    Args:
+        tmp_path: 测试数据库和证据目录。
+
+    Returns:
+        返回示例：
+            None  # 迟到审计已写入，后台任务已移除，机器不再持有待处理工作
+    """
+    # 准备频率阶段已结束的周期和真实异常数据库。
+    frame = create_frame("session-1", "frame-1", b"frame")
+    machine, database, cycle, _, _ = create_machine(tmp_path, (frame,))
+    cycle.frequency_state = FrequencyState.SUCCESS
+    machine.initialized = True
+
+    # 用同步信号保持迟到频率审计尚未完成。
+    event_loop = asyncio.get_running_loop()
+    audit_started = asyncio.Event()
+    audit_release = threading.Event()
+    original_save = database.save_abnormal_event
+
+    def save_after_release(*arguments, **keyword_arguments):
+        """通知保存已开始，等待放行后写入真实异常表。
+
+        Args:
+            arguments: 异常原因等位置参数。
+            keyword_arguments: 异常事件身份和频率字段。
+
+        Returns:
+            返回示例：
+                1  # 实际写入的异常记录编号
+        """
+        event_loop.call_soon_threadsafe(audit_started.set)
+        assert audit_release.wait(5)
+        return original_save(*arguments, **keyword_arguments)
+
+    database.save_abnormal_event = Mock(side_effect=save_after_release)
+    release_started = asyncio.Event()
+    machine.camera.stop = AsyncMock(side_effect=release_started.set)
+    release_task = None
+    try:
+        # 登记迟到频率审计后，回收已完成的周期。
+        await machine.handle_event(RuntimeEvent(
+            EventType.FREQUENCY_MEASURED,
+            "1",
+            cycle.cycle_id,
+            FrequencyMeasurement(cycle.cycle_id, "meter-1", 99.0),
+        ))
+        await asyncio.wait_for(audit_started.wait(), 1)
+        cycle.state = CycleState.COMMITTED
+        machine.release_finished_cycle(cycle.cycle_id)
+        assert not machine.cycle_contexts
+        assert machine.has_pending_work()
+
+        # 资源释放已开始，但独立审计未完成时不能返回。
+        release_task = asyncio.create_task(machine.release_resources("测试停止"))
+        await asyncio.wait_for(release_started.wait(), 1)
+        assert not release_task.done()
+        assert machine.initialized
+        assert len(machine.background_audit_tasks) == 1
+
+        # 放行后确认写入成功，任务集合及待处理状态全部清空。
+        audit_release.set()
+        await asyncio.wait_for(release_task, 1)
+        records = read_abnormal_events(database)
+        assert len(records) == 1
+        assert records[0][:3] == ("1", cycle.cycle_id, "迟到的频率读数")
+        assert not machine.background_audit_tasks
+        assert not machine.has_pending_work()
+        assert not machine.initialized
+        machine.on_system_failure.assert_not_called()
+    finally:
+        # 放行线程并等待清理结束后关闭数据库。
+        audit_release.set()
+        if release_task is not None:
+            await release_task
+        await machine.release_resources("测试结束")
         database.close()
 
 
@@ -1336,6 +1529,7 @@ async def test_direct_event_audit_separates_traceback(
             assert runtime.failure is None
         else:
             await machine.handle_event(event)
+        await asyncio.gather(*tuple(machine.background_audit_tasks))
         machine.on_system_failure.assert_not_called()
         assert cycle.state == CycleState.RUNNING
 
@@ -3207,7 +3401,7 @@ async def test_idle_wait_retains_background_work_until_reclaimed(
     elif pending_work in {"audit", "delivery"}:
         machine.cycle_contexts.clear()
         if pending_work == "audit":
-            machine.rejected_start_audit_tasks.add(completed_task)
+            machine.background_audit_tasks.add(completed_task)
         else:
             machine.camera.unfinished_delivery_tasks.add(completed_task)
 
@@ -3239,13 +3433,13 @@ async def test_idle_wait_retains_background_work_until_reclaimed(
         assert not waiting_task.done()
         assert machine.cycle_contexts == original_cycles
         if pending_work == "audit":
-            assert machine.rejected_start_audit_tasks == {completed_task}
+            assert machine.background_audit_tasks == {completed_task}
         elif pending_work == "delivery":
             assert machine.camera.unfinished_delivery_tasks == {completed_task}
 
         # 清空所有工作引用并通知系统重新判断空闲。
         machine.cycle_contexts.clear()
-        machine.rejected_start_audit_tasks.clear()
+        machine.background_audit_tasks.clear()
         machine.camera.unfinished_delivery_tasks.clear()
         runtime.state_changed.set()
         await asyncio.wait_for(waiting_task, 1)
@@ -3255,7 +3449,7 @@ async def test_idle_wait_retains_background_work_until_reclaimed(
         waiting_task.cancel()
         await asyncio.gather(waiting_task, return_exceptions=True)
         machine.cycle_contexts.clear()
-        machine.rejected_start_audit_tasks.clear()
+        machine.background_audit_tasks.clear()
         machine.camera.unfinished_delivery_tasks.clear()
         await runtime.stop()
 
@@ -4190,7 +4384,7 @@ async def test_accepted_start_creates_cycle_without_missed_capture_audit(
         machine.camera.start_capture.assert_called_once()
 
         # 已接收的启动不登记漏采审计，也不写入异常表。
-        assert not machine.rejected_start_audit_tasks
+        assert not machine.background_audit_tasks
         assert database.abnormal_event_repo.list_events() == []
     finally:
         await machine.release_resources("测试结束")
@@ -4277,7 +4471,7 @@ async def test_background_audit_keeps_decision_time_before_execution(
             machine.cycle_contexts.clear()
             machine.camera.available = False
             await machine.handle_event(RuntimeEvent(EventType.MACHINE_STARTED, "1"))
-            audit_tasks = tuple(machine.rejected_start_audit_tasks)
+            audit_tasks = tuple(machine.background_audit_tasks)
         else:
             await machine.handle_cycle_failure(cycle, "测试周期失败")
             audit_tasks = (machine.cycle_contexts[cycle.cycle_id].failure_audit_task,)
@@ -4334,14 +4528,14 @@ async def test_rejected_start_audit_failure_reports_system_error(
         # 创建独立拒收任务，并等待任务将保存故障交给完成回调。
         await machine.handle_event(RuntimeEvent(EventType.MACHINE_STARTED, "1"))
         results = await asyncio.gather(
-            *tuple(machine.rejected_start_audit_tasks),
+            *tuple(machine.background_audit_tasks),
             return_exceptions=True,
         )
         assert results == [write_error]
 
         # 保存故障沿用系统故障上报，后台任务引用已回收。
         machine.on_system_failure.assert_called_once_with(write_error)
-        assert not machine.rejected_start_audit_tasks
+        assert not machine.background_audit_tasks
         assert not machine.has_pending_work()
     finally:
         await machine.release_resources("测试结束")
@@ -4431,14 +4625,14 @@ async def test_each_rejected_start_is_saved_without_blocking_and_drained_on_stop
         # 首次拒收返回后，确认第一条异常写入仍被阻塞。
         await asyncio.wait_for(machine.handle_event(start_events[0]), 1)
         await asyncio.wait_for(insert_started.wait(), 1)
-        assert len(machine.rejected_start_audit_tasks) == 1
+        assert len(machine.background_audit_tasks) == 1
 
         # 用真实 CLOSE 复位后再次启动，每次拒收立即登记新任务。
         for start_event in start_events[1:]:
             await machine.handle_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
             current_time[0] = expected_times[start_event.event_id]
             await asyncio.wait_for(machine.handle_event(start_event), 1)
-        assert len(machine.rejected_start_audit_tasks) == 3
+        assert len(machine.background_audit_tasks) == 3
         assert machine.has_pending_work()
         machine.camera.start_capture.assert_not_called()
 
@@ -4448,7 +4642,7 @@ async def test_each_rejected_start_is_saved_without_blocking_and_drained_on_stop
         shutdown_task = asyncio.create_task(machine.release_resources("测试停止"))
         await asyncio.wait_for(camera_stopped.wait(), 1)
         assert not shutdown_task.done()
-        assert len(machine.rejected_start_audit_tasks) == 3
+        assert len(machine.background_audit_tasks) == 3
 
         # 放行首条写入，等待所有独立记录提交并清除任务引用。
         current_time[0] = datetime(2026, 10, 6, 0, 0, 2).timestamp()
@@ -4475,7 +4669,7 @@ async def test_each_rejected_start_is_saved_without_blocking_and_drained_on_stop
             assert record["occupied"] == (2 if rejection == "capacity" else None)
 
         # 所有后台审计完成后，机器才报告没有待处理工作。
-        assert not machine.rejected_start_audit_tasks
+        assert not machine.background_audit_tasks
         assert not machine.has_pending_work()
         machine.on_system_failure.assert_not_called()
     finally:
@@ -4560,11 +4754,11 @@ async def test_capacity_waits_for_queued_frames_and_records_each_refusal(
         # 两次物理启动都拒收，慢审计期间分别登记独立任务。
         await machine.handle_machine_start()
         await asyncio.wait_for(audit_started.wait(), 1)
-        first_refusal_tasks = set(machine.rejected_start_audit_tasks)
+        first_refusal_tasks = set(machine.background_audit_tasks)
         await machine.end_onsite_phase()
         await machine.handle_machine_start()
-        assert len(machine.rejected_start_audit_tasks) == 2
-        assert first_refusal_tasks < machine.rejected_start_audit_tasks
+        assert len(machine.background_audit_tasks) == 2
+        assert first_refusal_tasks < machine.background_audit_tasks
         machine.camera.start_capture.assert_not_called()
         assert len(machine.cycle_contexts) == 2
         assert machine.machine_failure_reason is None
@@ -4594,7 +4788,7 @@ async def test_capacity_waits_for_queued_frames_and_records_each_refusal(
         }
         machine.camera.start_capture.assert_called_once()
         audit_release.set()
-        await asyncio.gather(*tuple(machine.rejected_start_audit_tasks))
+        await asyncio.gather(*tuple(machine.background_audit_tasks))
         rows = read_abnormal_events(database)
         assert rows[0][0] == "1"
         refusals = database.abnormal_event_repo.list_events()

@@ -140,8 +140,8 @@ class MachineRuntime:
         self.machine_failure_reason: str | None = None
         self.initialized = False
 
-        # 保存每一次启动拒收的独立审计任务。
-        self.rejected_start_audit_tasks: set[asyncio.Task] = set()
+        # 保存启动拒收和迟到频率的独立后台审计任务。
+        self.background_audit_tasks: set[asyncio.Task] = set()
 
     @property
     def active_cycle(self) -> Cycle | None:
@@ -1446,25 +1446,25 @@ class MachineRuntime:
         )
 
         # 登记独立任务并在完成时观察结果、移除引用。
-        self.rejected_start_audit_tasks.add(audit_task)
-        audit_task.add_done_callback(self.handle_rejected_start_audit_finished)
+        self.background_audit_tasks.add(audit_task)
+        audit_task.add_done_callback(self.handle_background_audit_finished)
 
-    def handle_rejected_start_audit_finished(self, task: asyncio.Task) -> None:
-        """清除启动拒绝记录的保存任务并上报保存错误。
+    def handle_background_audit_finished(self, task: asyncio.Task) -> None:
+        """清除独立后台审计任务并上报保存错误。
 
         Args:
-            task: 已结束的启动拒绝记录保存任务。
+            task: 已结束的独立异常记录保存任务。
 
         Returns:
             返回示例：
                 None  # 保存任务已清除，保存错误已上报为系统故障
         """
         # 移除本次已结束的任务，保留其他未完成审计。
-        self.rejected_start_audit_tasks.discard(task)
+        self.background_audit_tasks.discard(task)
 
         # 观察保存异常并上报系统故障。
         error = (
-            RuntimeError("启动拒收审计任务意外取消")
+            RuntimeError("后台异常审计任务意外取消")
             if task.cancelled()
             else task.exception()
         )
@@ -1475,7 +1475,7 @@ class MachineRuntime:
         self.state_changed.set()
 
     def has_pending_work(self) -> bool:
-        """判断本机是否仍有周期、启动拒绝记录或相机结果尚未处理结束。
+        """判断本机是否仍有周期、后台审计或相机结果尚未处理结束。
 
         Args:
             无外部参数。
@@ -1487,7 +1487,7 @@ class MachineRuntime:
         """
         return bool(
             self.cycle_contexts
-            or self.rejected_start_audit_tasks
+            or self.background_audit_tasks
             or self.camera.unfinished_delivery_tasks
         )
 
@@ -1544,13 +1544,13 @@ class MachineRuntime:
             }:
                 await self.handle_cycle_failure(cycle_context.cycle, shutdown_reason)
 
-        # 等待周期失败和启动拒绝的异常记录全部保存完毕。
+        # 等待周期失败和独立后台审计全部保存完毕。
         audit_tasks = [
             cycle_context.failure_audit_task
             for cycle_context in contexts
             if cycle_context.failure_audit_task is not None
         ]
-        audit_tasks.extend(tuple(self.rejected_start_audit_tasks))
+        audit_tasks.extend(tuple(self.background_audit_tasks))
         await asyncio.gather(*audit_tasks, return_exceptions=True)
 
         # 丢弃退出后的剩余事件。
@@ -1738,23 +1738,31 @@ class MachineRuntime:
 
         Returns:
             返回示例：
-                None  # 已保存有效频率，或记录迟到读数后忽略事件
+                None  # 已保存有效频率，或已登记迟到读数的后台审计
         """
         # 本轮频率采集已经结束时，后续读数只记录为迟到数据。
         if cycle.frequency_state != FrequencyState.RUNNING:
             create_time = time.time()
-            await run_blocking_operation(
-                self.database.save_abnormal_event,
-                "迟到的频率读数",
-                create_time=create_time,
-                machine_id=event.machine_id,
-                cycle_id=event.cycle_id,
-                event_type=event.event_type,
-                event_id=event.event_id,
-                frequency_meter_serial=event.payload.frequency_meter_serial,
-                frequency_value_hz=event.payload.value_hz,
-                traceback_text=event.traceback_text,
+
+            # 固定事件字段并提交后台异常保存任务。
+            audit_task = asyncio.create_task(
+                run_blocking_operation(
+                    self.database.save_abnormal_event,
+                    "迟到的频率读数",
+                    create_time=create_time,
+                    machine_id=event.machine_id,
+                    cycle_id=event.cycle_id,
+                    event_type=event.event_type,
+                    event_id=event.event_id,
+                    frequency_meter_serial=event.payload.frequency_meter_serial,
+                    frequency_value_hz=event.payload.value_hz,
+                    traceback_text=event.traceback_text,
+                )
             )
+
+            # 登记独立审计及完成回调，结束本次事件处理。
+            self.background_audit_tasks.add(audit_task)
+            audit_task.add_done_callback(self.handle_background_audit_finished)
             return
 
         # 按收到的顺序保存本轮频率读数。

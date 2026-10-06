@@ -602,13 +602,13 @@ async def test_blocked_ocr_audit_allows_device_stop_before_database_close(tmp_pa
 
 @pytest.mark.asyncio
 async def test_blocked_late_frequency_audit_does_not_delay_device_stop(tmp_path):
-    """确认事件任务等待异常写入时仍先停设备，写完后才关闭 SDK 和数据库。
+    """确认迟到频率后台审计未结束时先停设备，写完后才关闭 SDK 和数据库。
 
     Args:
         tmp_path: 临时数据库和证据目录。
 
     Returns:
-        None  # 设备停止不等待 worker 审计，资源关闭仍等待实际写入
+        None  # worker 已退出，资源关闭仍等待后台审计实际写入
     """
     from src.enums import EventType, OCRState
     from src.models import FrequencyMeasurement, RuntimeEvent
@@ -620,10 +620,13 @@ async def test_blocked_late_frequency_audit_does_not_delay_device_stop(tmp_path)
     cycle.ocr_result = None
     worker = runtime.worker_tasks[0]
     runtime.modbus_client = SimpleNamespace(disconnect=AsyncMock())
+    device_stopped = asyncio.Event()
+    machine.camera.stop = AsyncMock(side_effect=device_stopped.set)
     runtime.database.close = Mock(wraps=runtime.database.close)
 
     # 只暂停迟到频率的异常写入，其他故障正常保存到数据库。
-    audit_started = threading.Event()
+    event_loop = asyncio.get_running_loop()
+    audit_started = asyncio.Event()
     audit_release = threading.Event()
     original_save = runtime.database.save_abnormal_event
 
@@ -639,7 +642,7 @@ async def test_blocked_late_frequency_audit_does_not_delay_device_stop(tmp_path)
             None  # 实际审计写入已完成
         """
         if reason == "迟到的频率读数":
-            audit_started.set()
+            event_loop.call_soon_threadsafe(audit_started.set)
             assert audit_release.wait(5)
         original_save(reason, *arguments, **keyword_arguments)
 
@@ -654,17 +657,17 @@ async def test_blocked_late_frequency_audit_does_not_delay_device_stop(tmp_path)
             cycle.cycle_id,
             FrequencyMeasurement(cycle.cycle_id, "meter-1", 99.0),
         ))
-        async with asyncio.timeout(2):
-            while not audit_started.is_set():
-                await asyncio.sleep(0.005)
+        await asyncio.wait_for(audit_started.wait(), 2)
+        audit_tasks = tuple(machine.background_audit_tasks)
+        assert len(audit_tasks) == 1
 
         # 保持异常写入阻塞，核对取消事件任务后相机和 Modbus 仍能停止。
         runtime.handle_system_failure(root)
-        async with asyncio.timeout(1):
-            while not machine.camera.stop.await_count or not runtime.modbus_client.disconnect.await_count:
-                await asyncio.sleep(0.005)
-        assert worker.cancelling()
-        assert not worker.done()
+        await asyncio.wait_for(device_stopped.wait(), 1)
+        await asyncio.wait_for(asyncio.gather(worker, return_exceptions=True), 1)
+        assert worker.cancelled()
+        assert not audit_tasks[0].done()
+        assert machine.has_pending_work()
         assert not audit_release.is_set()
         assert not runtime.shutdown_task.done()
         machine.camera.stop.assert_awaited_once()
@@ -672,11 +675,13 @@ async def test_blocked_late_frequency_audit_does_not_delay_device_stop(tmp_path)
         runtime.camera_sdk.close.assert_not_called()
         runtime.database.close.assert_not_called()
 
-        # 放行实际写入后，worker、SDK 和数据库依次完成收尾。
+        # 放行实际写入后，审计任务、SDK 和数据库依次完成收尾。
         audit_release.set()
         await asyncio.wait_for(runtime.stop(), 2)
         assert worker.done()
         assert not runtime.worker_tasks
+        assert not machine.background_audit_tasks
+        assert not machine.has_pending_work()
         assert runtime.failure is root
         runtime.camera_sdk.close.assert_called_once()
         runtime.database.close.assert_called_once()
