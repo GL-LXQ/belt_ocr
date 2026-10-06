@@ -5,10 +5,11 @@ import logging
 import time
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from src.logging_config import format_exception_traceback, summarize_log_reason
-from src.async_utils import run_blocking_operation
+from src.async_utils import run_operation_in_executor
 from src.enums import EventType
 from src.models import CaptureResult, RuntimeEvent, PublishEvent
 from src.camera.hikrobot_sdk import CameraFrame, MvsCamera, MvsError
@@ -116,6 +117,7 @@ class Camera:
         camera_timeout_ms: int,
         publish_event: PublishEvent,
         on_system_failure: Callable[[Exception], None],
+        capture_executor: ThreadPoolExecutor,
     ) -> None:
         """登记机器身份、采集任务与业务事件入口。
 
@@ -126,6 +128,7 @@ class Camera:
             camera_timeout_ms: 单帧读取超时毫秒数。
             publish_event: 整轮采集结果的事件发送入口。
             on_system_failure: 系统故障回调，把采集异常交给运行时处理。
+            capture_executor: 本次监测共用的采集专用线程池。
 
         Returns:
             返回示例：
@@ -140,6 +143,9 @@ class Camera:
         # 登记事件入口与系统故障回调。
         self.publish_event = publish_event
         self.on_system_failure = on_system_failure
+
+        # 保存本次监测共用的采集线程池。
+        self.capture_executor = capture_executor
 
         # 初始化 SDK 相机对象空位。
         self.sdk_camera: MvsCamera | None = None
@@ -337,8 +343,11 @@ class Camera:
         """
         capture_error: MvsError | None = None
         try:
-            # 在线程中执行采集，取消时等待实际采集结束。
-            result = await run_blocking_operation(capture_task.run_capture)
+            # 在专用线程池执行采集，取消时等待实际采集结束。
+            result = await run_operation_in_executor(
+                self.capture_executor,
+                capture_task.run_capture,
+            )
         except MvsError as error:
             # 登记本轮明确的相机采集故障。
             capture_error = error

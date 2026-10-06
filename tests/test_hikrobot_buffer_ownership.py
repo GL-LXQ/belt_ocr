@@ -207,10 +207,14 @@ def test_stop_requested_never_acquires_buffer():
 
 
 @pytest.mark.asyncio
-async def test_lower_buffer_failure_reaches_system_callback(monkeypatch):
+async def test_lower_buffer_failure_reaches_system_callback(
+    monkeypatch,
+    capture_executor,
+):
     """真实交付流程不能把内存不足转换为单机采集失败事件。
 
     Args:
+        capture_executor: 测试共用的采集专用线程池。
         monkeypatch: pytest 临时替换工具。
 
     Returns:
@@ -232,7 +236,15 @@ async def test_lower_buffer_failure_reaches_system_callback(monkeypatch):
     # 使用真实采集线程、交付任务和故障回调。
     publish_event = AsyncMock()
     system_failure = Mock()
-    camera = camera_module.Camera("1", "测试皮带机", 1000, 10, publish_event, system_failure)
+    camera = camera_module.Camera(
+        "1",
+        "测试皮带机",
+        1000,
+        10,
+        publish_event,
+        system_failure,
+        capture_executor=capture_executor,
+    )
     camera.sdk_camera = sdk_camera
     capture_task, delivery_task = camera.start_capture("audit-cycle", time.monotonic())
     await asyncio.gather(delivery_task, return_exceptions=True)

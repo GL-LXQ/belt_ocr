@@ -183,11 +183,11 @@ def test_capture_statistics_use_retained_frames_and_actual_duration(
 
 
 @pytest.mark.asyncio
-async def test_mvs_capture_error_publishes_machine_failure() -> None:
+async def test_mvs_capture_error_publishes_machine_failure(capture_executor) -> None:
     """确认 SDK 设备故障在采集资源释放后交付本机。
 
     Args:
-        无外部参数。
+        capture_executor: 测试共用的采集专用线程池。
 
     Returns:
         返回示例：
@@ -207,7 +207,15 @@ async def test_mvs_capture_error_publishes_machine_failure() -> None:
     )
     publish_event = AsyncMock()
     on_system_failure = Mock()
-    camera = Camera("1", "1号皮带机", 1000, 50, publish_event, on_system_failure)
+    camera = Camera(
+        "1",
+        "1号皮带机",
+        1000,
+        50,
+        publish_event,
+        on_system_failure,
+        capture_executor=capture_executor,
+    )
     camera.sdk_camera = sdk_camera
     capture_task = CaptureTask(sdk_camera, time.monotonic(), 1.0, 50)
     camera.current_capture = capture_task
@@ -229,11 +237,13 @@ async def test_mvs_capture_error_publishes_machine_failure() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unknown_capture_error_uses_system_failure_callback() -> None:
+async def test_unknown_capture_error_uses_system_failure_callback(
+    capture_executor,
+) -> None:
     """确认未知采集异常继续进入原有全局故障回调。
 
     Args:
-        无外部参数。
+        capture_executor: 测试共用的采集专用线程池。
 
     Returns:
         返回示例：
@@ -251,7 +261,15 @@ async def test_unknown_capture_error_uses_system_failure_callback() -> None:
     )
     publish_event = AsyncMock()
     on_system_failure = Mock()
-    camera = Camera("1", "1号皮带机", 1000, 50, publish_event, on_system_failure)
+    camera = Camera(
+        "1",
+        "1号皮带机",
+        1000,
+        50,
+        publish_event,
+        on_system_failure,
+        capture_executor=capture_executor,
+    )
     camera.sdk_camera = sdk_camera
 
     # 启动采集并等待任务完成回调处理原始异常。
@@ -266,10 +284,16 @@ async def test_unknown_capture_error_uses_system_failure_callback() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("capture_error_type", [MvsError, ValueError, None])
 @pytest.mark.parametrize("cleanup_error_type", [MvsError, ValueError])
-async def test_capture_cleanup_keeps_error_classification(capture_error_type, cleanup_error_type, caplog):
+async def test_capture_cleanup_keeps_error_classification(
+    capture_error_type,
+    cleanup_error_type,
+    caplog,
+    capture_executor,
+):
     """采集和停流同时失败时保留首因，并保持未知异常的系统故障分类。
 
     Args:
+        capture_executor: 测试共用的采集专用线程池。
         capture_error_type: 取帧异常类型，None 表示取帧正常结束。
         cleanup_error_type: 后续停流异常类型。
         caplog: pytest 日志捕获对象。
@@ -282,7 +306,15 @@ async def test_capture_cleanup_keeps_error_classification(capture_error_type, cl
     cleanup_error = cleanup_error_type("停流错误")
     publish_event = AsyncMock()
     on_system_failure = Mock()
-    camera = Camera("1", "1号皮带机", 1000, 50, publish_event, on_system_failure)
+    camera = Camera(
+        "1",
+        "1号皮带机",
+        1000,
+        50,
+        publish_event,
+        on_system_failure,
+        capture_executor=capture_executor,
+    )
 
     def read_frame(stop_requested, timeout_ms):
         """产生采集错误，或在没有错误时结束本轮读取。
@@ -340,10 +372,11 @@ async def test_capture_cleanup_keeps_error_classification(capture_error_type, cl
     assert not camera.available
 
 
-def create_test_delivery_camera(publish_event) -> Camera:
+def create_test_delivery_camera(publish_event, capture_executor) -> Camera:
     """建立保留真实采集锁和任务回调的测试相机。
 
     Args:
+        capture_executor: 测试共用的采集专用线程池。
         publish_event: 控制交付顺序的异步事件入口。
 
     Returns:
@@ -373,7 +406,15 @@ def create_test_delivery_camera(publish_event) -> Camera:
         return object()
 
     sdk_camera.read_frame = Mock(side_effect=read_frame)
-    camera = Camera("1", "1号皮带机", 1000, 50, publish_event, Mock())
+    camera = Camera(
+        "1",
+        "1号皮带机",
+        1000,
+        50,
+        publish_event,
+        Mock(),
+        capture_executor=capture_executor,
+    )
     camera.sdk_camera = sdk_camera
     return camera
 
@@ -382,10 +423,12 @@ def create_test_delivery_camera(publish_event) -> Camera:
 async def test_capture_completion_logs_actual_frame_rate_once(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    capture_executor,
 ) -> None:
     """确认成功采集只记录一条包含帧数和实际 FPS 的完成日志。
 
     Args:
+        capture_executor: 测试共用的采集专用线程池。
         monkeypatch: pytest 提供的替换工具。
         caplog: pytest 提供的日志收集工具。
 
@@ -394,7 +437,7 @@ async def test_capture_completion_logs_actual_frame_rate_once(
             None  # 完成日志语义和结果统计已核对
     """
     # 模拟单帧采集耗时四分之一秒。
-    camera = create_test_delivery_camera(AsyncMock())
+    camera = create_test_delivery_camera(AsyncMock(), capture_executor=capture_executor)
     monkeypatch.setattr(
         "src.camera.camera.time",
         SimpleNamespace(monotonic=Mock(side_effect=[10.0, 10.0, 10.25])),
@@ -426,11 +469,13 @@ async def test_capture_completion_logs_actual_frame_rate_once(
 
 
 @pytest.mark.asyncio
-async def test_early_close_waits_for_stream_stop_not_delivery_or_old_callback() -> None:
+async def test_early_close_waits_for_stream_stop_not_delivery_or_old_callback(
+    capture_executor,
+) -> None:
     """确认早 CLOSE 只等待停流，旧轮交付回调不清除新采集或释放新锁。
 
     Args:
-        无外部参数。
+        capture_executor: 测试共用的采集专用线程池。
 
     Returns:
         返回示例：
@@ -459,7 +504,10 @@ async def test_early_close_waits_for_stream_stop_not_delivery_or_old_callback() 
             delivery_entered.set()
             await delivery_release.wait()
 
-    camera = create_test_delivery_camera(deliver_after_release)
+    camera = create_test_delivery_camera(
+        deliver_after_release,
+        capture_executor=capture_executor,
+    )
     read_number = 0
 
     def wait_for_stop(stop_requested, timeout_ms):
@@ -539,17 +587,19 @@ async def test_early_close_waits_for_stream_stop_not_delivery_or_old_callback() 
 
 
 @pytest.mark.asyncio
-async def test_capture_cancelled_before_start_releases_its_lock_once() -> None:
+async def test_capture_cancelled_before_start_releases_its_lock_once(
+    capture_executor,
+) -> None:
     """确认交付任务尚未运行即取消时仍归还本轮锁且不影响下次采集。
 
     Args:
-        无外部参数。
+        capture_executor: 测试共用的采集专用线程池。
 
     Returns:
         返回示例：
             None  # 未执行 SDK 取流，本轮锁与引用已回收，下轮正常完成
     """
-    camera = create_test_delivery_camera(AsyncMock())
+    camera = create_test_delivery_camera(AsyncMock(), capture_executor=capture_executor)
     first_capture, first_delivery = camera.start_capture("first", time.monotonic())
     first_delivery.cancel()
     await asyncio.gather(first_delivery, return_exceptions=True)
@@ -571,11 +621,11 @@ async def test_capture_cancelled_before_start_releases_its_lock_once() -> None:
 
 
 @pytest.mark.asyncio
-async def test_camera_stop_waits_for_all_cycle_deliveries() -> None:
+async def test_camera_stop_waits_for_all_cycle_deliveries(capture_executor) -> None:
     """确认退出等待全部交付任务，后轮先交付也不会遗漏旧轮。
 
     Args:
-        无外部参数。
+        capture_executor: 测试共用的采集专用线程池。
 
     Returns:
         返回示例：
@@ -601,7 +651,10 @@ async def test_camera_stop_waits_for_all_cycle_deliveries() -> None:
         delivery_entered[event.cycle_id].set()
         await delivery_release[event.cycle_id].wait()
 
-    camera = create_test_delivery_camera(deliver_after_release)
+    camera = create_test_delivery_camera(
+        deliver_after_release,
+        capture_executor=capture_executor,
+    )
     shutdown_task = None
     try:
         # 两轮先完成停流，再各自等待交付。

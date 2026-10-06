@@ -517,10 +517,12 @@ async def test_finalize_saves_images_before_record(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     final_frequency_hz: float | None,
+    capture_executor,
 ) -> None:
     """确认正常证据先落盘，随后直接写入周期记录。
 
     Args:
+        capture_executor: 测试共用的采集专用线程池。
         tmp_path: pytest 提供的临时目录。
         caplog: pytest 捕获的日志。
         final_frequency_hz: 最终频率，None 表示仅因缺少频率而待复核。
@@ -545,7 +547,15 @@ async def test_finalize_saves_images_before_record(
         faulted=False,
         capture_lock=threading.Lock(),
     )
-    machine.camera = Camera("1", "1号皮带机", 1000, 50, publish_event, machine.on_system_failure)
+    machine.camera = Camera(
+        "1",
+        "1号皮带机",
+        1000,
+        50,
+        publish_event,
+        machine.on_system_failure,
+        capture_executor=capture_executor,
+    )
     machine.camera.sdk_camera = sdk_camera
     cycle_context = machine.cycle_contexts[cycle.cycle_id]
 
@@ -782,10 +792,14 @@ async def test_shutdown_fails_unfinished_cycle(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_mvs_encoding_failure_only_fails_current_cycle(tmp_path: Path) -> None:
+async def test_mvs_encoding_failure_only_fails_current_cycle(
+    tmp_path: Path,
+    capture_executor,
+) -> None:
     """确认 MVS 证据图片编码失败只结束本轮并保留相机可用状态。
 
     Args:
+        capture_executor: 测试共用的采集专用线程池。
         tmp_path: pytest 提供的临时目录。
 
     Returns:
@@ -821,7 +835,13 @@ async def test_mvs_encoding_failure_only_fails_current_cycle(tmp_path: Path) -> 
         capture_lock=threading.Lock(),
     )
     camera = Camera(
-        "1", "1号皮带机", 1000, 50, publish_event, machine.on_system_failure
+        "1",
+        "1号皮带机",
+        1000,
+        50,
+        publish_event,
+        machine.on_system_failure,
+        capture_executor=capture_executor,
     )
     camera.sdk_camera = sdk_camera
     machine.camera = camera
@@ -1490,10 +1510,14 @@ async def test_cycle_close_notifies_once_for_current_cycle(
 
 
 @pytest.mark.asyncio
-async def test_capture_failure_is_audited_and_blocks_new_cycle(tmp_path: Path) -> None:
+async def test_capture_failure_is_audited_and_blocks_new_cycle(
+    tmp_path: Path,
+    capture_executor,
+) -> None:
     """确认相机设备故障只使当前周期失败并阻止本机再启动。
 
     Args:
+        capture_executor: 测试共用的采集专用线程池。
         tmp_path: pytest 提供的临时目录。
 
     Returns:
@@ -1541,6 +1565,7 @@ async def test_capture_failure_is_audited_and_blocks_new_cycle(tmp_path: Path) -
         50,
         deliver_capture_event,
         machine.on_system_failure,
+        capture_executor=capture_executor,
     )
     camera.sdk_camera = sdk_camera
     machine.camera = camera
@@ -1688,10 +1713,14 @@ async def test_late_capture_failure_notifies_without_repeating_cycle_failure(
 
 
 @pytest.mark.asyncio
-async def test_busy_camera_does_not_mark_device_faulted(tmp_path: Path) -> None:
+async def test_busy_camera_does_not_mark_device_faulted(
+    tmp_path: Path,
+    capture_executor,
+) -> None:
     """确认采集锁占用只拒绝新周期，不标记相机故障。
 
     Args:
+        capture_executor: 测试共用的采集专用线程池。
         tmp_path: pytest 提供的临时目录。
 
     Returns:
@@ -1705,7 +1734,15 @@ async def test_busy_camera_does_not_mark_device_faulted(tmp_path: Path) -> None:
     capture_lock = threading.Lock()
     capture_lock.acquire()
     sdk_camera = SimpleNamespace(closed=False, faulted=False, capture_lock=capture_lock)
-    camera = Camera("1", "1号皮带机", 1000, 50, AsyncMock(), Mock())
+    camera = Camera(
+        "1",
+        "1号皮带机",
+        1000,
+        50,
+        AsyncMock(),
+        Mock(),
+        capture_executor=capture_executor,
+    )
     camera.sdk_camera = sdk_camera
     machine.camera = camera
 
@@ -3708,10 +3745,11 @@ async def test_cancelled_failure_audit_drains_write_and_preserves_root_error(
         await runtime.stop()
 
 
-def create_background_runtime(temporary_directory: Path):
+def create_background_runtime(temporary_directory: Path, capture_executor):
     """建立使用真实周期主流程和可立即停流相机的测试系统。
 
     Args:
+        capture_executor: 测试共用的采集专用线程池。
         temporary_directory: 临时数据库和证据根目录。
 
     Returns:
@@ -3754,8 +3792,15 @@ def create_background_runtime(temporary_directory: Path):
         )
 
     sdk_camera.read_frame = Mock(side_effect=read_frame)
-    machine.camera = Camera("1", "1号皮带机", 1000, 50,
-                            runtime.publish_event, runtime.handle_system_failure)
+    machine.camera = Camera(
+        "1",
+        "1号皮带机",
+        1000,
+        50,
+        runtime.publish_event,
+        runtime.handle_system_failure,
+        capture_executor=capture_executor,
+    )
     machine.camera.sdk_camera = sdk_camera
 
     # 根据所属 周期 封装证据，使用真实 OCR 共享锁。
@@ -3814,11 +3859,14 @@ def create_background_runtime(temporary_directory: Path):
     ["resource", "recognition", "storage", "audit"],
 )
 async def test_close_accepts_next_capture_during_background_stage(
-    tmp_path: Path, background_stage: str,
+    tmp_path: Path,
+    background_stage: str,
+    capture_executor,
 ) -> None:
     """确认旧轮处于各后台阶段时，CLOSE 后下一轮当场完成采集。
 
     Args:
+        capture_executor: 测试共用的采集专用线程池。
         tmp_path: 临时数据库和证据目录。
         background_stage: 受控阻塞的后台阶段。
 
@@ -3827,7 +3875,10 @@ async def test_close_accepts_next_capture_during_background_stage(
             None  # 旧轮保留后台任务，第二轮完成取流且归属正确
     """
     # 用事件控制旧轮资源等待、识别、保存或失败审计。
-    runtime, machine = create_background_runtime(tmp_path)
+    runtime, machine = create_background_runtime(
+        tmp_path,
+        capture_executor=capture_executor,
+    )
     loop = asyncio.get_running_loop()
     background_entered = asyncio.Event()
     release_thread = threading.Event()
@@ -3981,10 +4032,14 @@ async def test_close_accepts_next_capture_during_background_stage(
 
 
 @pytest.mark.asyncio
-async def test_interleaved_cycles_save_distinct_results_once(tmp_path: Path) -> None:
+async def test_interleaved_cycles_save_distinct_results_once(
+    tmp_path: Path,
+    capture_executor,
+) -> None:
     """确认后轮先入库时，两轮文字、频率、证据仍各自保存一次。
 
     Args:
+        capture_executor: 测试共用的采集专用线程池。
         tmp_path: 临时数据库和证据目录。
 
     Returns:
@@ -3992,7 +4047,10 @@ async def test_interleaved_cycles_save_distinct_results_once(tmp_path: Path) -> 
             None  # 两条记录及证据分别归属各自 Session，没有重复提交
     """
     # 阻塞第一轮保存，允许第二轮先完成。
-    runtime, machine = create_background_runtime(tmp_path)
+    runtime, machine = create_background_runtime(
+        tmp_path,
+        capture_executor=capture_executor,
+    )
     loop = asyncio.get_running_loop()
     first_storage_started = asyncio.Event()
     first_storage_release = threading.Event()
@@ -4754,10 +4812,14 @@ async def test_failed_ocr_cleanup_preserves_encoding_and_independent_storage(tmp
 
 
 @pytest.mark.asyncio
-async def test_shutdown_completes_queued_ocr_during_grace_period(tmp_path: Path) -> None:
+async def test_shutdown_completes_queued_ocr_during_grace_period(
+    tmp_path: Path,
+    capture_executor,
+) -> None:
     """确认已 CLOSE 的周期在退出等待期间仍可完成识别和正式保存。
 
     Args:
+        capture_executor: 测试共用的采集专用线程池。
         tmp_path: 临时数据库和证据目录。
 
     Returns:
@@ -4765,7 +4827,10 @@ async def test_shutdown_completes_queued_ocr_during_grace_period(tmp_path: Path)
             None  # 退出等待期间完成的识别正常提交，不生成失败审计
     """
     # 占用识别资源，保留尚未完成 OCR 的已关闭周期。
-    runtime, machine = create_background_runtime(tmp_path)
+    runtime, machine = create_background_runtime(
+        tmp_path,
+        capture_executor=capture_executor,
+    )
     runtime.config = replace(runtime.config, shutdown_timeout_ms=5000)
     resource_acquired = asyncio.Event()
     resource_release = asyncio.Event()
@@ -4835,10 +4900,12 @@ async def test_shutdown_completes_queued_ocr_during_grace_period(tmp_path: Path)
 @pytest.mark.asyncio
 async def test_shutdown_drains_multiple_background_storage_recognition_and_audit(
     tmp_path: Path,
+    capture_executor,
 ):
     """确认停止监测等待多轮保存、识别线程和审计全部结束才关闭资源。
 
     Args:
+        capture_executor: 测试共用的采集专用线程池。
         tmp_path: 临时数据库和证据目录。
 
     Returns:
@@ -4846,7 +4913,10 @@ async def test_shutdown_drains_multiple_background_storage_recognition_and_audit
             None  # 正式结果完整保存，各失败轮只审计一次，驱动最后关闭
     """
     # 准备三轮可分别放行的后台任务。
-    runtime, machine = create_background_runtime(tmp_path)
+    runtime, machine = create_background_runtime(
+        tmp_path,
+        capture_executor=capture_executor,
+    )
     machine.config = replace(machine.config, max_inflight_cycles=3)
     loop = asyncio.get_running_loop()
     storage_started = asyncio.Event()
@@ -5013,11 +5083,14 @@ async def test_shutdown_drains_multiple_background_storage_recognition_and_audit
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error_type", [sqlite3.OperationalError, ValueError])
 async def test_old_storage_failure_stops_new_cycle_and_preserves_root_cause(
-    tmp_path: Path, error_type: type[Exception],
+    tmp_path: Path,
+    error_type: type[Exception],
+    capture_executor,
 ):
     """确认旧轮系统级保存故障仍停止新轮且保留原始根因。
 
     Args:
+        capture_executor: 测试共用的采集专用线程池。
         tmp_path: 临时数据库和证据目录。
         error_type: 数据库或未分类保存异常类型。
 
@@ -5026,7 +5099,10 @@ async def test_old_storage_failure_stops_new_cycle_and_preserves_root_cause(
             None  # 新轮已停止，所有任务已回收，后续清理故障不覆盖根因
     """
     # 阻塞旧轮保存到新轮完成采集之后再抛出根因。
-    runtime, machine = create_background_runtime(tmp_path)
+    runtime, machine = create_background_runtime(
+        tmp_path,
+        capture_executor=capture_executor,
+    )
     loop = asyncio.get_running_loop()
     storage_started = asyncio.Event()
     storage_release = threading.Event()

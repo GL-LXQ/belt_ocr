@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import sys
 import threading
 import time
@@ -204,6 +205,7 @@ async def run_cycle_simulation(scenario: str) -> dict:
     database = Database(config)
     machine = None
     worker_task = None
+    capture_executor = None
     try:
         database.initialize()
         machine_rows = MachineRepo(config.database_path).list_enabled()
@@ -294,6 +296,9 @@ async def run_cycle_simulation(scenario: str) -> dict:
             fatal_errors.append(error)
             ocr_failed.set()
 
+        # 为本次单机模拟创建采集专用线程池。
+        capture_executor = ThreadPoolExecutor(max_workers=1)
+
         # 创建模拟相机、频率适配器和共用同一事件队列的周期处理器。
         camera = Camera(
             machine_config.machine_id,
@@ -302,6 +307,7 @@ async def run_cycle_simulation(scenario: str) -> dict:
             config.camera_timeout_ms,
             publish_event,
             report_fatal_error,
+            capture_executor,
         )
         camera.sdk_camera = SimulatedCameraSdk(machine_config.camera_serial, frames)
         frequency_adapter = FrequencyAdapter(machine_config, config, publish_event)
@@ -439,6 +445,11 @@ async def run_cycle_simulation(scenario: str) -> dict:
                 worker_task.cancel()
                 await asyncio.gather(worker_task, return_exceptions=True)
                 machine.discard_pending_events()
+
+            # 等待模拟采集线程退出并关闭线程池。
+            if capture_executor is not None:
+                await run_blocking_operation(capture_executor.shutdown, wait=True)
+
             # 关闭数据库并释放进程锁。
             database.close()
 

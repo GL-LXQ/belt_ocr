@@ -5,6 +5,7 @@ import logging
 import time
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from src.runtime.hardware_lock import HardwareOwnershipLock
@@ -63,6 +64,9 @@ class SystemRuntime:
         # 登记机器运行对象与后台任务列表。
         self.machines: dict[str, MachineRuntime] = {}
         self.worker_tasks: list[asyncio.Task[None]] = []
+
+        # 登记本次监测共用的采集线程池空位。
+        self.capture_executor: ThreadPoolExecutor | None = None
 
         # 登记启动、停止与资源释放标志。
         self.accepting_signals = False
@@ -208,6 +212,12 @@ class SystemRuntime:
         if not enabled_machines:
             raise ValueError("没有启用的机器，请先在机器管理页添加并启用机器。")
 
+        # 按启用机器数量创建本次监测共用的采集线程池。
+        self.capture_executor = ThreadPoolExecutor(
+            max_workers=len(enabled_machines),
+            thread_name_prefix="camera-capture",
+        )
+
         # 为每台启用机器创建周期所需的对象。
         for machine_row in enabled_machines:
             # 组装机器身份与公共相机运行参数。
@@ -234,6 +244,7 @@ class SystemRuntime:
                 self.config.camera_timeout_ms,
                 self.publish_event,
                 self.handle_system_failure,
+                self.capture_executor,
             )
 
             # 建立本机频率接收适配器。
@@ -1126,6 +1137,11 @@ class SystemRuntime:
             if isinstance(result, Exception):
                 self.cleanup_failed = True
                 self.handle_system_failure(result)
+
+        # 等待采集线程全部退出并关闭专用线程池。
+        if self.capture_executor is not None:
+            await run_blocking_operation(self.capture_executor.shutdown, wait=True)
+            self.capture_executor = None
 
         # 等待监听任务退出，包括其中尚未完成的异常记录写入。
         await asyncio.gather(*self.worker_tasks, return_exceptions=True)
