@@ -40,11 +40,7 @@ from src.models import (
     OCRResult,
     RuntimeEvent,
 )
-from src.text_recognizer import (
-    OCRProcessingError,
-    OCRResourceWaitTimeoutError,
-    TextRecognizer,
-)
+from src.text_recognizer import OCRProcessingError, TextRecognizer
 
 
 TEST_CYCLE_START_TIME = datetime(2026, 9, 23, 12).astimezone().isoformat()
@@ -80,7 +76,7 @@ async def hold_ocr_processing_resource(
             None  # 已释放共享 OCR 处理资源
     """
     # 取得资源并等待测试放行。
-    async with recognizer.acquire_ocr_access(1):
+    async with recognizer.acquire_ocr_access():
         acquired.set()
         await release.wait()
 
@@ -409,8 +405,8 @@ async def test_unavailable_camera_start_notifies_offline(tmp_path: Path) -> None
         database.close()
 
 
-def test_ocr_lock_wait_timeout_configuration(tmp_path: Path) -> None:
-    """确认共享 OCR 处理资源等待期限从配置读取并要求正数。
+def test_ocr_execution_timeout_configuration(tmp_path: Path) -> None:
+    """确认OCR 执行期限从配置读取并要求正数。
 
     Args:
         tmp_path: pytest 提供的临时目录。
@@ -434,13 +430,13 @@ def test_ocr_lock_wait_timeout_configuration(tmp_path: Path) -> None:
         configuration_text, encoding="utf-8"
     )
 
-    # 读取测试配置并核对共享锁等待期限。
+    # 读取测试配置并核对OCR 执行期限。
     configuration = load_config(configuration_directory)
-    assert configuration.ocr_lock_wait_timeout_ms == 10000
+    assert configuration.ocr_result_timeout_ms == 10000
 
-    # 核对共享锁等待期限必须为正数。
-    with pytest.raises(ValueError, match="ocr_lock_wait_timeout_ms"):
-        replace(configuration, ocr_lock_wait_timeout_ms=0).validate()
+    # 核对OCR 执行期限必须为正数。
+    with pytest.raises(ValueError, match="ocr_result_timeout_ms"):
+        replace(configuration, ocr_result_timeout_ms=0).validate()
 
 
 @pytest.mark.asyncio
@@ -1958,7 +1954,6 @@ async def test_ocr_timeout_starts_after_shared_resource_and_cancels_on_completio
     machine.active_cycle_id = None
     machine.config = replace(
         machine.config,
-        ocr_lock_wait_timeout_ms=1000,
         ocr_result_timeout_ms=250,
     )
     machine.camera.available = True
@@ -2246,153 +2241,6 @@ async def test_invalid_cycle_waiting_for_ocr_resource_skips_timeout_and_inferenc
 
 
 @pytest.mark.asyncio
-async def test_consecutive_ocr_lock_wait_timeouts_are_recorded_per_cycle(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """确认连续等待资源超时分别入库且关闭后仍可启动下一轮。
-
-    Args:
-        tmp_path: pytest 提供的临时目录。
-        caplog: pytest 日志捕获工具。
-
-    Returns:
-        返回示例：
-            None  # 两轮失败分别入库，第三轮仍可创建
-    """
-    # 建立持续占用的共享资源和待处理的首轮周期。
-    evidence_frame = create_frame("session-1", "frame-1", b"image-one")
-    machine, database, first_cycle_context, progress_updates, _ = create_machine(
-        tmp_path, (evidence_frame,)
-    )
-    cycle_context = machine.cycle_contexts[first_cycle_context.cycle_id]
-    first_cycle_context.capture_stop_time = None
-    machine.active_cycle_id = first_cycle_context.cycle_id
-    first_cycle_context.ocr_state = OCRState.WAITING
-    first_cycle_context.ocr_result = None
-    machine.config = replace(machine.config, ocr_lock_wait_timeout_ms=50)
-    recognizer = TextRecognizer()
-    recognizer.prepare_frames_for_ocr = Mock(
-        return_value=((evidence_frame,), (evidence_frame,))
-    )
-    recognizer.recognize_qualified_frames = Mock()
-    machine.text_recognizer = recognizer
-    resource_acquired = asyncio.Event()
-    resource_release = asyncio.Event()
-    resource_holder_task = asyncio.create_task(hold_ocr_processing_resource(
-        recognizer, resource_acquired, resource_release
-    ))
-    await resource_acquired.wait()
-    machine.camera.available = True
-    machine.camera.is_capturing = False
-    machine.camera.start_capture = Mock(
-        side_effect=lambda cycle_id, started: start_test_capture(
-            machine.camera, started
-        )
-    )
-    machine.camera.stop = AsyncMock()
-    pending_events: asyncio.Queue[RuntimeEvent] = asyncio.Queue()
-
-    async def queue_event(event: RuntimeEvent) -> None:
-        """收集识别任务发布的事件供机器主流程处理。
-
-        Args:
-            event: 识别任务发布的事件。
-
-        Returns:
-            返回示例：
-                None  # 事件已加入测试队列
-        """
-        await pending_events.put(event)
-
-    machine.publish_event = queue_event
-    capture_result = CaptureResult(
-        frames=(evidence_frame.camera_frame,), statistics={}
-    )
-    try:
-        for cycle_number in (1, 2):
-            # 采集完成后等待共享资源超时。
-            cycle = machine.active_cycle
-            assert cycle is not None
-            cycle_context = machine.cycle_contexts[cycle.cycle_id]
-            await machine.handle_event(RuntimeEvent(
-                EventType.CAPTURE_COMPLETED,
-                cycle.machine_id,
-                cycle.cycle_id,
-                capture_result,
-            ))
-            recognition_task = cycle_context.recognition_task
-            assert recognition_task is not None
-            timeout_event = await asyncio.wait_for(pending_events.get(), timeout=5)
-            assert timeout_event.event_type == EventType.OCR_LOCK_WAIT_TIMEOUT
-            assert timeout_event.cycle_id == cycle.cycle_id
-            await recognition_task
-            await machine.handle_event(timeout_event)
-            await wait_for_failure_audit(machine)
-
-            # 核对本轮失败进度和独立异常记录。
-            assert cycle.ocr_state == OCRState.FAILED
-            assert cycle.state == CycleState.FAILED
-            assert cycle.errors == ["OCR 识别资源等待超时"]
-            assert database.abnormal_event_repo.get_event(cycle_number)["traceback_text"] is None
-            assert machine.active_cycle is cycle
-            assert machine.machine_failure_reason is None
-            assert (
-                cycle.machine_id,
-                cycle.cycle_id,
-                ProgressStage.CHARACTER_RECOGNITION,
-                ProgressStatus.FAILED,
-            ) in progress_updates
-            abnormal_events = read_abnormal_events(database)
-            assert len(abnormal_events) == cycle_number
-            assert abnormal_events[-1][:3] == (
-                cycle.machine_id,
-                cycle.cycle_id,
-                "OCR 识别资源等待超时",
-            )
-            with sqlite3.connect(database.config.database_path) as connection:
-                cycle_count = connection.execute(
-                    "SELECT COUNT(*) FROM cycle_records"
-                ).fetchone()[0]
-            assert cycle_count == 0
-            assert not resource_holder_task.done()
-            machine.text_recognizer.recognize_qualified_frames.assert_not_called()
-            assert EventType.OCR_TIMEOUT not in cycle_context.deadline_tasks
-
-            # 真实 CLOSE 释放本轮，再创建下一轮周期。
-            await machine.end_onsite_phase()
-            assert machine.active_cycle is None
-            machine.camera.delivery_task = asyncio.get_running_loop().create_future()
-            machine.camera.delivery_task.set_result(None)
-            await machine.handle_machine_start()
-            assert machine.active_cycle is not None
-            assert machine.active_cycle.cycle_id != cycle.cycle_id
-            machine.camera.delivery_task = None
-
-        # 核对两条异常分别属于前两轮，第三轮已正常受理。
-        abnormal_events = read_abnormal_events(database)
-        assert [event[1] for event in abnormal_events] == [
-            first_cycle_context.cycle_id,
-            cycle.cycle_id,
-        ]
-        assert machine.active_cycle is not None
-    finally:
-        # 放行资源拥有者并清理机器资源。
-        resource_release.set()
-        await resource_holder_task
-        machine.camera.delivery_task = None
-        await machine.release_resources("测试结束")
-        database.close()
-
-
-    # 连续两轮排队失败都使用 ERROR，保留各自的周期编号。
-    timeout_logs = [record for record in caplog.records if "OCR排队等待超时" in record.getMessage()]
-    assert len(timeout_logs) == 2
-    assert all(record.levelname == "ERROR" for record in timeout_logs)
-    assert all("超过 0.05 秒等待期限" in record.getMessage() for record in timeout_logs)
-
-
-@pytest.mark.asyncio
 async def test_cancelled_ocr_resource_wait_does_not_release_current_owner(
     tmp_path: Path,
 ) -> None:
@@ -2439,8 +2287,8 @@ async def test_cancelled_ocr_resource_wait_does_not_release_current_owner(
 
         # 核对取消没有释放资源或执行识别。
         assert not resource_holder_task.done()
-        with pytest.raises(OCRResourceWaitTimeoutError):
-            async with recognizer.acquire_ocr_access(0.01):
+        with pytest.raises(asyncio.TimeoutError):
+            async with asyncio.timeout(0.01), recognizer.acquire_ocr_access():
                 pytest.fail("原任务仍占用资源时不应进入")
         assert EventType.OCR_TIMEOUT not in cycle_context.deadline_tasks
         machine.text_recognizer.recognize_qualified_frames.assert_not_called()
@@ -2709,7 +2557,7 @@ async def test_shutdown_waits_for_detached_ocr_task(tmp_path: Path) -> None:
                 None  # 旧识别结束且共享资源已释放
         """
         # 在共享资源上下文内等待阻塞识别结束。
-        async with recognizer.acquire_ocr_access(1):
+        async with recognizer.acquire_ocr_access():
             await run_blocking_operation(finish_old_ocr)
 
     # 启动已解绑的旧任务并发起退出。
@@ -2742,7 +2590,7 @@ async def test_shutdown_waits_for_detached_ocr_task(tmp_path: Path) -> None:
         await asyncio.sleep(0)
         assert old_task.done()
         assert not machine.cycle_contexts
-        async with recognizer.acquire_ocr_access(0.1):
+        async with recognizer.acquire_ocr_access():
             pass
     finally:
         # 放行可能尚未结束的线程并关闭测试库。
@@ -2797,7 +2645,7 @@ async def test_unknown_ocr_error_reaches_system_failure_callback(
     machine.on_system_failure.assert_called_once_with(error)
     machine.publish_event.assert_not_awaited()
     assert cycle_context.recognition_task is None
-    async with recognizer.acquire_ocr_access(0.1):
+    async with recognizer.acquire_ocr_access():
         pass
     assert cycle.ocr_state == OCRState.RUNNING
     assert read_abnormal_events(database) == []
@@ -3986,18 +3834,18 @@ async def test_close_accepts_next_capture_during_background_stage(
     original_acquire = machine.text_recognizer.acquire_ocr_access
 
     @asynccontextmanager
-    async def acquire_and_notify(timeout_seconds):
+    async def acquire_and_notify():
         """记录本轮实际申请共享识别资源的时刻。
 
         Args:
-            timeout_seconds: 共享锁等待期限。
+            无外部参数。
 
         Returns:
             返回示例：
                 yield None  # 已取得共享 OCR 资源
         """
         waiter_entered.set()
-        async with original_acquire(timeout_seconds):
+        async with original_acquire():
             yield
 
     machine.text_recognizer.acquire_ocr_access = acquire_and_notify
@@ -4372,8 +4220,8 @@ async def test_cancelled_ocr_thread_keeps_capacity_until_actual_finish(
         machine.notify_machine_warning.assert_called_once()
 
         # 底层线程完成之前不能进入共享引擎，完成之后才归还容量。
-        with pytest.raises(OCRResourceWaitTimeoutError):
-            async with recognizer.acquire_ocr_access(0.01):
+        with pytest.raises(asyncio.TimeoutError):
+            async with asyncio.timeout(0.01), recognizer.acquire_ocr_access():
                 pytest.fail("旧线程仍在识别")
         thread_release.set()
         await asyncio.gather(old_task, return_exceptions=True)
@@ -4840,7 +4688,7 @@ async def test_old_storage_failure_stops_new_cycle_and_preserves_root_cause(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure_event_type",
-    [EventType.OCR_LOCK_WAIT_TIMEOUT, EventType.OCR_TIMEOUT, EventType.OCR_FAILED],
+    [EventType.OCR_TIMEOUT, EventType.OCR_FAILED],
 )
 async def test_old_ordinary_failure_and_duplicate_events_leave_new_cycle_untouched(
     tmp_path: Path,
@@ -4875,7 +4723,7 @@ async def test_old_ordinary_failure_and_duplicate_events_leave_new_cycle_untouch
 
         # 重复超时、旧 CLOSE 和旧 IO 中断均不触碰新轮。
         for event_type in (
-            EventType.OCR_LOCK_WAIT_TIMEOUT, EventType.OCR_FAILED,
+            EventType.OCR_FAILED,
             EventType.OCR_TIMEOUT, EventType.CYCLE_TIMEOUT,
             EventType.MACHINE_CLOSED, EventType.IO_INTERRUPTED,
             EventType.CAPTURE_FAILED,
@@ -4967,3 +4815,141 @@ async def test_cancelled_ocr_enqueue_discards_undelivered_frame_payload(tmp_path
     finally:
         await machine.release_resources("测试结束")
         database.close()
+
+
+@pytest.mark.asyncio
+async def test_three_machines_finish_ocr_after_waiting_over_ten_seconds(tmp_path):
+    """验证超过原十秒排队期限后，三台机器仍串行识别并保存结果。
+
+    Args:
+        tmp_path: 三台测试机器的独立数据库目录。
+
+    Returns:
+        返回示例：
+            None  # 三轮按入队顺序识别并提交，没有排队失败记录
+    """
+    # 创建共享识别器和三台已关闭、尚未识别的机器。
+    recognizer = TextRecognizer()
+    machines = []
+    cycles = []
+    databases = []
+    frames_by_cycle = {}
+    results_by_cycle = {}
+    for machine_number in range(1, 4):
+        cycle_id = f"session-{machine_number}"
+        frame = create_frame(cycle_id, f"frame-{machine_number}", b"image")
+        machine, database, cycle, _, _ = create_machine(
+            tmp_path / str(machine_number), (frame,)
+        )
+        # 为各机周期设置独立身份并重新登记上下文。
+        cycle_context = machine.cycle_contexts.pop(cycle.cycle_id)
+        cycle.cycle_id = cycle_id
+        cycle.machine_id = str(machine_number)
+        machine.machine_config = replace(
+            machine.machine_config, machine_id=cycle.machine_id
+        )
+        machine.cycle_contexts[cycle_id] = cycle_context
+
+        # 保留预期结果，并将周期设为等待识别。
+        results_by_cycle[cycle_id] = cycle.ocr_result
+        cycle.ocr_result = None
+        cycle.ocr_state = OCRState.RUNNING
+
+        # 准备已经结束的频率采集结果。
+        cycle.frequency_state = FrequencyState.SUCCESS
+        cycle.final_frequency = FrequencyMeasurement(cycle_id, "meter-1", 50.0)
+
+        # 接入同一识别器和真实周期事件处理。
+        machine.text_recognizer = recognizer
+        machine.publish_event = AsyncMock(side_effect=machine.handle_event)
+
+        # 保存后续断言和清理使用的对象。
+        machines.append(machine)
+        cycles.append(cycle)
+        databases.append(database)
+        frames_by_cycle[cycle_id] = frame
+
+    # 记录真正执行识别的顺序与并发数量。
+    execution_order = []
+    executing_count = 0
+
+    async def recognize_frames(cycle_id, cycle_frames, qualified_frames):
+        """记录独占执行并返回对应周期的识别结果。
+
+        Args:
+            cycle_id: 当前执行的周期编号。
+            cycle_frames: 当前周期的全部帧。
+            qualified_frames: 当前周期的合格帧。
+
+        Returns:
+            返回示例：
+                OCRResult(
+                    recognized_lines=("AB123456",),  # 正式文字
+                    selected_frames=(CycleFrame(...),),  # 选中证据
+                    line_frame_ids=(("frame-1",),),  # 文字对应的图片编号
+                    review_frames=(),  # 无待复核图片
+                    review_reason=None,  # 无待复核原因
+                )
+        """
+        nonlocal executing_count
+        executing_count += 1
+        try:
+            assert executing_count == 1
+            execution_order.append(cycle_id)
+            await asyncio.sleep(0.01)
+            return results_by_cycle[cycle_id]
+        finally:
+            executing_count -= 1
+
+    recognizer.prepare_frames_for_ocr = Mock(
+        side_effect=lambda cycle_id, *arguments: (
+            (frames_by_cycle[cycle_id],),
+            (frames_by_cycle[cycle_id],),
+        )
+    )
+    recognizer.recognize_qualified_frames_async = AsyncMock(
+        side_effect=recognize_frames
+    )
+    recognition_tasks = []
+    try:
+        # 占用共享锁，依次让三台机器进入真实 OCR 排队流程。
+        async with recognizer.acquire_ocr_access():
+            recognizer.acquire_ocr_access = Mock(wraps=recognizer.acquire_ocr_access)
+            for machine, cycle in zip(machines, cycles):
+                recognition_tasks.append(asyncio.create_task(machine.run_ocr_pipeline(
+                    cycle, (frames_by_cycle[cycle.cycle_id].camera_frame,)
+                )))
+                expected_waiters = len(recognition_tasks)
+                async with asyncio.timeout(2):
+                    while recognizer.acquire_ocr_access.call_count < expected_waiters:
+                        await asyncio.sleep(0.001)
+
+            # 等待超过旧配置的十秒上限，所有周期仍有效且没有执行期限。
+            await asyncio.sleep(10.05)
+            assert all(not task.done() for task in recognition_tasks)
+            assert all(cycle.state == CycleState.RUNNING for cycle in cycles)
+            assert recognizer.ocr_process._deadline is None
+            assert execution_order == []
+            for machine in machines:
+                machine.publish_event.assert_not_awaited()
+
+        # 归还共享锁后，三轮按原排队顺序识别并完成真实结果保存。
+        await asyncio.wait_for(asyncio.gather(*recognition_tasks), 3)
+        async with asyncio.timeout(3):
+            while any(cycle.state != CycleState.COMMITTED for cycle in cycles):
+                await asyncio.sleep(0.001)
+        assert execution_order == [cycle.cycle_id for cycle in cycles]
+        assert all(cycle.errors == [] for cycle in cycles)
+        for machine, database, cycle in zip(machines, databases, cycles):
+            published_event = machine.publish_event.await_args.args[0]
+            assert published_event.event_type == EventType.OCR_COMPLETED
+            assert read_abnormal_events(database) == []
+            machine.on_system_failure.assert_not_called()
+    finally:
+        # 回收识别任务、机器资源和临时数据库。
+        for task in recognition_tasks:
+            task.cancel()
+        await asyncio.gather(*recognition_tasks, return_exceptions=True)
+        for machine, database in zip(machines, databases):
+            await machine.release_resources("测试退出")
+            database.close()

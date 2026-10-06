@@ -27,11 +27,7 @@ from src.camera.hikrobot_sdk import CameraFrame, MvsError
 from src.models import Cycle, CycleFrame, RuntimeEvent, PublishEvent
 from src.async_utils import run_blocking_operation
 from src.ocr.process import OcrAbortedError, OcrProcessError
-from src.text_recognizer import (
-    OCRProcessingError,
-    OCRResourceWaitTimeoutError,
-    TextRecognizer,
-)
+from src.text_recognizer import OCRProcessingError, TextRecognizer
 from src.database import Database
 from src.repo.cycle_record_repo import CommitIntegrityConflictError, CycleRecord
 
@@ -874,25 +870,6 @@ class MachineRuntime:
                         ProgressStatus.SUCCESS,
                     )
 
-            case EventType.OCR_LOCK_WAIT_TIMEOUT:
-                # 只有 OCR 仍在处理中时才处理这次排队超时。
-                if cycle.ocr_state != OCRState.RUNNING:
-                    return
-
-                # 将本轮 OCR 标记为失败并通知界面。
-                cycle.ocr_state = OCRState.FAILED
-                if self.notify_cycle_progress is not None:
-                    self.notify_cycle_progress(
-                        cycle.machine_id,
-                        cycle.cycle_id,
-                        ProgressStage.CHARACTER_RECOGNITION,
-                        ProgressStatus.FAILED,
-                    )
-
-                # 保存 OCR 排队超时的周期失败记录。
-                await self.handle_cycle_failure(cycle, "OCR 识别资源等待超时")
-                return
-
             case EventType.OCR_FAILED | EventType.OCR_TIMEOUT:
                 # OCR 已经结束时，忽略重复到达的失败或超时事件。
                 if cycle.ocr_state not in {OCRState.WAITING, OCRState.RUNNING}:
@@ -1469,84 +1446,69 @@ class MachineRuntime:
                     len(qualified_frames),
                 )
 
-                try:
-                    # 在配置的等待时间内申请 OCR 使用权。
-                    async with self.text_recognizer.acquire_ocr_access(
-                        self.config.ocr_lock_wait_timeout_ms / 1000
-                    ):
-                        # 取得 OCR 使用权后记录实际排队时长。
+                # 等待共享 OCR 使用权。
+                async with self.text_recognizer.acquire_ocr_access():
+                    # 取得 OCR 使用权后记录实际排队时长。
+                    logger.debug(
+                        "OCR排队结束 machine_id=%s cycle_id=%s，等待 %.3f 秒",
+                        cycle.machine_id,
+                        cycle.cycle_id,
+                        time.monotonic() - wait_started,
+                    )
+
+                    # 排队期间当前周期可能已经结束，取得 OCR 使用权后再次确认状态。
+                    if cycle.state != CycleState.RUNNING:
                         logger.debug(
-                            "OCR排队结束 machine_id=%s cycle_id=%s，等待 %.3f 秒",
+                            "OCR排队结束时本轮周期已失效，已取消识别 machine_id=%s cycle_id=%s，周期状态：%s",
                             cycle.machine_id,
                             cycle.cycle_id,
-                            time.monotonic() - wait_started,
+                            cycle.state.value,
                         )
+                        return
 
-                        # 排队期间当前周期可能已经结束，取得 OCR 使用权后再次确认状态。
-                        if cycle.state != CycleState.RUNNING:
-                            logger.debug(
-                                "OCR排队结束时本轮周期已失效，已取消识别 machine_id=%s cycle_id=%s，周期状态：%s",
-                                cycle.machine_id,
-                                cycle.cycle_id,
-                                cycle.state.value,
-                            )
-                            return
+                    # 记录 OCR 真正开始处理的时间，用于统计识别耗时。
+                    processing_started = time.monotonic()
+                    logger.info(
+                        "OCR开始识别 machine_id=%s cycle_id=%s，等待 %.0f ms，处理 %s 张",
+                        cycle.machine_id,
+                        cycle.cycle_id,
+                        (processing_started - wait_started) * 1000,
+                        len(qualified_frames),
+                    )
 
-                        # 记录 OCR 真正开始处理的时间，用于统计识别耗时。
-                        processing_started = time.monotonic()
-                        logger.info(
-                            "OCR开始识别 machine_id=%s cycle_id=%s，等待 %.0f ms，处理 %s 张",
+                    # 在线程中识别合格帧，并生成最终文字和证据图片。
+                    try:
+                        with self.text_recognizer.request_ocr(
                             cycle.machine_id,
                             cycle.cycle_id,
-                            (processing_started - wait_started) * 1000,
-                            len(qualified_frames),
-                        )
-
-                        # 在线程中识别合格帧，并生成最终文字和证据图片。
-                        try:
-                            with self.text_recognizer.request_ocr(
-                                cycle.machine_id,
-                                cycle.cycle_id,
-                                self.config.ocr_result_timeout_ms / 1000,
-                            ):
-                                result = await self.text_recognizer.recognize_qualified_frames_async(
+                            self.config.ocr_result_timeout_ms / 1000,
+                        ):
+                            result = await (
+                                self.text_recognizer.recognize_qualified_frames_async(
                                     cycle.cycle_id,
                                     cycle_frames,
                                     qualified_frames,
                                 )
-                        except OCRProcessingError:
-                            # OCR 执行失败时记录已经处理的时间。
-                            logger.debug(
-                                "OCR执行返回失败 machine_id=%s cycle_id=%s，耗时 %.3f 秒",
-                                cycle.machine_id,
-                                cycle.cycle_id,
-                                time.monotonic() - processing_started,
                             )
-                            raise
-
-                        # OCR 完成后记录本次识别耗时。
-                        logger.info(
-                            "OCR识别完成 machine_id=%s cycle_id=%s，识别 %s 条，耗时 %.0f ms",
+                    except OCRProcessingError:
+                        # OCR 执行失败时记录已经处理的时间。
+                        logger.debug(
+                            "OCR执行返回失败 machine_id=%s cycle_id=%s，耗时 %.3f 秒",
                             cycle.machine_id,
                             cycle.cycle_id,
-                            len(result.recognized_lines),
-                            (time.monotonic() - processing_started) * 1000,
+                            time.monotonic() - processing_started,
                         )
-                        event_type, payload = EventType.OCR_COMPLETED, result
-                except OCRResourceWaitTimeoutError:
-                    # OCR 排队超时后，发送排队超时事件给当前周期。
-                    logger.error(
-                        "OCR排队等待超时 machine_id=%s cycle_id=%s，超过 %g 秒等待期限",
+                        raise
+
+                    # OCR 完成后记录本次识别耗时。
+                    logger.info(
+                        "OCR识别完成 machine_id=%s cycle_id=%s，识别 %s 条，耗时 %.0f ms",
                         cycle.machine_id,
                         cycle.cycle_id,
-                        self.config.ocr_lock_wait_timeout_ms / 1000,
+                        len(result.recognized_lines),
+                        (time.monotonic() - processing_started) * 1000,
                     )
-                    await self.publish_event(RuntimeEvent(
-                        EventType.OCR_LOCK_WAIT_TIMEOUT,
-                        cycle.machine_id,
-                        cycle.cycle_id,
-                    ))
-                    return
+                    event_type, payload = EventType.OCR_COMPLETED, result
         except OcrAbortedError:
             # 主动停止后由系统退出流程处理本轮周期。
             return

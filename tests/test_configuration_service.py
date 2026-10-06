@@ -52,7 +52,6 @@ def configuration_document() -> dict:
             "camera_strobe_enabled": False,
         },
         "ocr": {
-            "ocr_lock_wait_timeout_ms": 9000,
             "ocr_result_timeout_ms": 25000,
         },
         "frequency": {
@@ -325,7 +324,7 @@ def test_forged_readonly_and_unknown_fields_never_reach_disk(
 
 @pytest.mark.parametrize(
     "field",
-    ["modbus_baudrate", "modbus_unit_id", "ocr_lock_wait_timeout_ms", "ocr_result_timeout_ms", "max_cycle_open_ms"],
+    ["modbus_baudrate", "modbus_unit_id", "ocr_result_timeout_ms", "max_cycle_open_ms"],
 )
 @pytest.mark.parametrize("value", ["100", True, 100.0, 1.5])
 def test_editable_integer_fields_reject_strings_booleans_and_floats(

@@ -24,7 +24,6 @@ const settings: Configuration = {
   modbus_unit_id: 1,
   minimum_frequency_hz: 10,
   maximum_frequency_hz: 100,
-  ocr_lock_wait_timeout_ms: 1000,
   ocr_result_timeout_ms: 5000,
   max_cycle_open_ms: 15000,
   io_machine_channels: { '1': 0, '88': 7 },
@@ -101,7 +100,7 @@ describe('系统配置分区布局', () => {
       '机器与 DI 通道',
     ])
     expect(sections.slice(0, 4).map((section) => section.findAll('.field-label').length)).toEqual([
-      2, 3, 2, 3,
+      2, 3, 2, 2,
     ])
     for (const section of sections) {
       expect(section.element.firstElementChild?.classList.contains('configuration-heading')).toBe(

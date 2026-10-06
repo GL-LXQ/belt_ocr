@@ -11,11 +11,7 @@ import pytest
 import src.text_recognizer as text_recognizer
 from src.camera.hikrobot_sdk import PIXEL_TYPE_MONO8, CameraFrame
 from src.models import OCRResult
-from src.text_recognizer import (
-    OCRProcessingError,
-    OCRResourceWaitTimeoutError,
-    TextRecognizer,
-)
+from src.text_recognizer import OCRProcessingError, TextRecognizer
 
 
 RELIABLE_MODEL_LINES = (
@@ -27,8 +23,8 @@ RELIABLE_MODEL_LINES = (
 
 
 @pytest.mark.asyncio
-async def test_processing_resource_timeout_preserves_current_owner() -> None:
-    """确认资源等待超时不会放行当前占用者之外的请求。
+async def test_cancelled_resource_wait_preserves_current_owner() -> None:
+    """确认外部取消等待后，共享资源仍由当前占用者持有。
 
     Args:
         无外部参数。
@@ -52,17 +48,17 @@ async def test_processing_resource_timeout_preserves_current_owner() -> None:
             返回示例：
                 None  # 已退出共享资源上下文
         """
-        async with recognizer.acquire_ocr_access(1):
+        async with recognizer.acquire_ocr_access():
             owner_acquired.set()
             await owner_release.wait()
 
     owner_task = asyncio.create_task(hold_resource())
     await owner_acquired.wait()
     try:
-        # 连续两个等待者均不能提前进入共享资源。
+        # 用测试期限取消两个等待者，核对原占用者仍持有资源。
         for wait_attempt in range(2):
-            with pytest.raises(OCRResourceWaitTimeoutError):
-                async with recognizer.acquire_ocr_access(0.01):
+            with pytest.raises(asyncio.TimeoutError):
+                async with asyncio.timeout(0.01), recognizer.acquire_ocr_access():
                     pytest.fail("资源仍被占用时不应进入")
             assert not owner_task.done()
     finally:
@@ -71,7 +67,7 @@ async def test_processing_resource_timeout_preserves_current_owner() -> None:
         await owner_task
 
     # 原占用者退出后下一请求可以进入。
-    async with recognizer.acquire_ocr_access(0.1):
+    async with recognizer.acquire_ocr_access():
         pass
 
 

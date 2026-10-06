@@ -36,13 +36,12 @@ EDITABLE_SECTIONS = {
     "modbus_unit_id": "io",
     "minimum_frequency_hz": "frequency",
     "maximum_frequency_hz": "frequency",
-    "ocr_lock_wait_timeout_ms": "ocr",
     "ocr_result_timeout_ms": "ocr",
     "max_cycle_open_ms": "machine",
     "io_machine_channels": "io",
 }
 INTEGER_FIELDS = {
-    "modbus_baudrate", "modbus_unit_id", "ocr_lock_wait_timeout_ms", "ocr_result_timeout_ms", "max_cycle_open_ms",
+    "modbus_baudrate", "modbus_unit_id", "ocr_result_timeout_ms", "max_cycle_open_ms",
 }
 TEXT_FIELDS = {"camera_line_selector", "camera_line_mode", "camera_line_source", "modbus_serial_port"}
 

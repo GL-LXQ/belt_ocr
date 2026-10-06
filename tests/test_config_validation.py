@@ -14,7 +14,6 @@ from src.config_util import AppConfig, load_config
         ("camera", "capture_window_ms", ".nan"),
         ("camera", "camera_timeout_ms", ".inf"),
         ("frequency", "frequency_interval_ms", ".nan"),
-        ("ocr", "ocr_lock_wait_timeout_ms", ".inf"),
         ("ocr", "ocr_result_timeout_ms", ".nan"),
         ("machine", "max_cycle_open_ms", ".inf"),
         ("machine", "event_queue_capacity", ".nan"),

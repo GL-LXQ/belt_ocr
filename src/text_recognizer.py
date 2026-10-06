@@ -23,10 +23,6 @@ class OCRProcessingError(Exception):
     """表示本轮 OCR 处理过程中发生了可识别的处理错误。"""
 
 
-class OCRResourceWaitTimeoutError(TimeoutError):
-    """表示等待 OCR 使用权超时。"""
-
-
 def _serial_number_of(candidate: dict) -> int:
     """返回 8 字符候选前 7 位数字对应的整数。
 
@@ -61,33 +57,19 @@ class TextRecognizer:
         self.ocr_process = OcrProcess(self.ocr_config_path)
 
     @asynccontextmanager
-    async def acquire_ocr_access(
-        self,
-        wait_timeout_seconds: float,
-    ) -> AsyncIterator[None]:
-        """在指定时间内等待 OCR 使用权，并在退出上下文时自动释放。
+    async def acquire_ocr_access(self) -> AsyncIterator[None]:
+        """等待共享 OCR 使用权，并在退出上下文时自动释放。
 
         Args:
-            wait_timeout_seconds: 等待 OCR 使用权的最长时间，单位秒。
+            无外部参数。
 
         Returns:
             返回示例：
                 None  # 进入上下文后独占 OCR 子进程的使用权
         """
-        # 在指定时间内等待 OCR 使用权。
-        try:
-            await asyncio.wait_for(
-                self._processing_lock.acquire(),
-                timeout=wait_timeout_seconds,
-            )
-        except asyncio.TimeoutError as error:
-            raise OCRResourceWaitTimeoutError("等待共享 OCR 处理资源超时") from error
-
-        # 退出上下文时自动释放 OCR 使用权。
-        try:
+        # 按锁的等待顺序取得使用权，退出上下文时释放。
+        async with self._processing_lock:
             yield
-        finally:
-            self._processing_lock.release()
 
     def initialize(self) -> None:
         """初始化本次监测独占的 OCR 子进程。

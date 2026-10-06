@@ -17,7 +17,7 @@ from src.async_utils import run_blocking_operation
 from src.ocr import process as process_module
 from src.ocr.process import OcrAbortedError, OcrProcess, OcrProcessError
 from ocr_workers import fake_ocr_worker, run_owned_test_parent
-from src.text_recognizer import OCRResourceWaitTimeoutError, TextRecognizer
+from src.text_recognizer import TextRecognizer
 from unittest.mock import Mock
 
 
@@ -457,13 +457,11 @@ def test_idle_crash_reports_without_next_request(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cancel_waiter", [False, True])
-async def test_waiting_cycle_cannot_abort_real_owner(tmp_path, cancel_waiter):
-    """排队周期的超时或取消不能中止真实在途推理。
+async def test_waiting_cycle_cannot_abort_real_owner(tmp_path):
+    """排队周期的取消不能中止真实在途推理。
 
     Args:
         tmp_path: 临时目录。
-        cancel_waiter: 是否主动取消排队者。
 
     Returns:
         None  # A 保持在途并正常完成，B 未进入进程请求
@@ -473,29 +471,27 @@ async def test_waiting_cycle_cannot_abort_real_owner(tmp_path, cancel_waiter):
     recognizer.ocr_process = manager
     await run_blocking_operation(recognizer.initialize)
 
-    async def perform_cycle(cycle_id, wait_seconds):
+    async def perform_cycle(cycle_id):
         """通过现有共享锁执行一次真实请求。
 
         Args:
             cycle_id: 本轮编号。
-            wait_seconds: 排队期限。
 
         Returns:
             list  # 本轮图像结果
         """
-        async with recognizer.acquire_ocr_access(wait_seconds):
+        async with recognizer.acquire_ocr_access():
             with recognizer.request_ocr("1", cycle_id, 3):
                 return await run_blocking_operation(manager.recognize_images, [("frame", 1, 1, b"a")])
 
-    owner = asyncio.create_task(perform_cycle("A", 1))
+    owner = asyncio.create_task(perform_cycle("A"))
     waiter = None
     try:
         await asyncio.to_thread(wait_for_file, tmp_path / "entered")
-        waiter = asyncio.create_task(perform_cycle("B", 0.05))
-        if cancel_waiter:
-            await asyncio.sleep(0)
-            waiter.cancel()
-        with pytest.raises(asyncio.CancelledError if cancel_waiter else OCRResourceWaitTimeoutError):
+        waiter = asyncio.create_task(perform_cycle("B"))
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
             await waiter
         assert not owner.done()
         assert manager.failure is None
@@ -770,3 +766,109 @@ def test_production_worker_initialization_reports_real_traceback(tmp_path, monke
     assert "run_ocr_worker" in message[2]
     assert "UnboundLocalError" not in message[2]
     connection.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ending", ["normal_stop", "application_exit", "process_failure"]
+)
+async def test_system_stop_reclaims_cycles_waiting_for_shared_ocr(tmp_path, ending):
+    """验证执行中止或进程故障时，共享 OCR 排队任务随系统退出。
+
+    Args:
+        tmp_path: 假 OCR 子进程配置和测试数据库目录。
+        ending: 正常停止到期、应用退出或真实子进程崩溃。
+
+    Returns:
+        返回示例：
+            None  # 排队周期与执行周期均已结束，没有残留识别任务
+    """
+    from src.enums import CycleState
+    from src.models import FrequencyMeasurement
+    from test_machine_direct_storage import create_background_runtime
+
+    # 接入真实受控 OCR 子进程，保留机器主流程和系统停止流程。
+    runtime, machine = create_background_runtime(tmp_path / "runtime")
+    recognizer = machine.text_recognizer
+    manager = create_manager(tmp_path, "gate")
+    recognizer.ocr_process = manager
+    runtime.text_recognizer = recognizer
+    runtime.runtime_loop = asyncio.get_running_loop()
+    runtime.has_started = True
+    recognizer.set_failure_handler(runtime.post_ocr_failure)
+    await recognizer.initialize_async()
+    original_recognize = recognizer.recognize_qualified_frames.side_effect
+    recognizer.acquire_ocr_access = Mock(wraps=recognizer.acquire_ocr_access)
+
+    def recognize_after_worker(cycle_id, cycle_frames, qualified_frames):
+        """等待实际子进程返回后生成测试周期结果。
+
+        Args:
+            cycle_id: 本轮周期编号。
+            cycle_frames: 本轮全部帧。
+            qualified_frames: 本轮合格帧。
+
+        Returns:
+            返回示例：
+                OCRResult(
+                    recognized_lines=("2926211C",),  # 本轮正式文字
+                    selected_frames=(CycleFrame(...),),  # 本轮证据
+                    line_frame_ids=(("frame-1",),),  # 文字对应的图片编号
+                    review_frames=(),  # 无待复核图片
+                    review_reason=None,  # 无待复核原因
+                )
+        """
+        manager.recognize_images([("frame", 1, 1, b"a")])
+        return original_recognize(cycle_id, cycle_frames, qualified_frames)
+
+    recognizer.recognize_qualified_frames.side_effect = recognize_after_worker
+    recognition_tasks = []
+    cycles = []
+    try:
+        # 首轮真实推理被阻塞，第二轮完成采集后排队等待同一实例。
+        for cycle_number in range(2):
+            await runtime.handle_start("1")
+            cycle = machine.active_cycle
+            cycles.append(cycle)
+            cycle_context = machine.cycle_contexts[cycle.cycle_id]
+            await asyncio.wait_for(
+                cycle_context.capture_task.capture_finished.wait(), 1
+            )
+            if cycle_number == 0:
+                await asyncio.to_thread(wait_for_file, tmp_path / "entered")
+            async with asyncio.timeout(2):
+                while recognizer.acquire_ocr_access.call_count <= cycle_number:
+                    await asyncio.sleep(0.001)
+            recognition_tasks.append(cycle_context.recognition_task)
+            cycle.measurement_frequencies = [
+                FrequencyMeasurement(cycle.cycle_id, "meter-1", 50.0)
+            ]
+            await runtime.handle_close("1")
+        assert all(not task.done() for task in recognition_tasks)
+        assert manager._cycle_id == cycles[0].cycle_id
+
+        # 让停止或实际进程故障结束执行与排队，不放行测试识别。
+        if ending == "process_failure":
+            os.kill(manager.process_id, signal.SIGTERM)
+            await asyncio.wait_for(runtime.failure_event.wait(), 3)
+        else:
+            runtime.request_stop(ending == "application_exit")
+        await asyncio.wait_for(runtime.stop(), 5)
+
+        # 核对排队任务、周期、共享锁与 OCR 子进程都已释放。
+        assert all(task.done() for task in recognition_tasks)
+        assert all(cycle.state == CycleState.FAILED for cycle in cycles)
+        assert not machine.cycle_contexts
+        assert not runtime.worker_tasks
+        assert not runtime.cleanup_failed
+        assert not recognizer._processing_lock.locked()
+        assert not manager._supervisor.is_alive()
+        if ending == "process_failure":
+            assert isinstance(runtime.failure, OcrProcessError)
+            assert runtime.failure.cycle_id == cycles[0].cycle_id
+        else:
+            assert runtime.failure is None
+    finally:
+        # 失败断言也沿原有应用退出流程回收资源。
+        runtime.request_stop(True)
+        await runtime.stop()
