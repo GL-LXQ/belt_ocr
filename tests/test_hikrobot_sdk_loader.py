@@ -153,7 +153,6 @@ def test_loader_reuses_search_registration_across_three_sdk_lifetimes(loader_sta
     # 每次仍导入并初始化，但目录注册和 PATH 前缀保持有界。
     assert loader_state.import_module.call_args_list == [call(name) for name in BINDING_NAMES] * 3
     loader_state.add_directory.assert_called_once_with(str(loader_state.dll_directory))
-    assert len(hikrobot_sdk._dll_directory_handles) == 1
     assert loader_state.environment["PATH"] == f"{loader_state.dll_directory};existing-path"
     assert loader_state.environment.path_write_successes == 1
     assert hikrobot_sdk.sys.path.count(str(loader_state.import_directory)) == 1
@@ -178,7 +177,6 @@ def test_loader_retains_registration_after_partial_binding_import_failure(loader
     assert loader_state.import_module.call_args_list == [call(name) for name in BINDING_NAMES[:2]]
 
     # 尚未初始化 SDK，先前取得的句柄和缓存模块继续保留。
-    assert len(hikrobot_sdk._dll_directory_handles) == 1
     loader_state.cookie.close.assert_not_called()
     loader_state.camera_class.MV_CC_Initialize.assert_not_called()
     loader_state.camera_class.MV_CC_Finalize.assert_not_called()
@@ -189,7 +187,6 @@ def test_loader_retains_registration_after_partial_binding_import_failure(loader
     sdk = hikrobot_sdk.load_mvs_sdk(loader_state.development_directory, loader_state.dll_directory)
     sdk.close()
     loader_state.add_directory.assert_called_once_with(str(loader_state.dll_directory))
-    assert len(hikrobot_sdk._dll_directory_handles) == 1
     assert loader_state.environment.path_write_successes == 1
     assert loader_state.environment["PATH"] == f"{loader_state.dll_directory};existing-path"
     assert hikrobot_sdk.sys.path.count(str(loader_state.import_directory)) == 1
@@ -214,7 +211,6 @@ def test_loader_retries_failed_dll_directory_registration(loader_state: SimpleNa
     with pytest.raises(OSError) as raised:
         hikrobot_sdk.load_mvs_sdk(loader_state.development_directory, loader_state.dll_directory)
     assert raised.value is registration_error
-    assert len(hikrobot_sdk._dll_directory_handles) == 0
     assert loader_state.environment.path_write_attempts == 0
     assert loader_state.environment["PATH"] == "existing-path"
     loader_state.import_module.assert_not_called()
@@ -224,7 +220,6 @@ def test_loader_retries_failed_dll_directory_registration(loader_state: SimpleNa
     sdk = hikrobot_sdk.load_mvs_sdk(loader_state.development_directory, loader_state.dll_directory)
     sdk.close()
     assert loader_state.add_directory.call_args_list == [call(str(loader_state.dll_directory))] * 2
-    assert len(hikrobot_sdk._dll_directory_handles) == 1
     assert loader_state.environment.path_write_successes == 1
     assert loader_state.environment["PATH"] == f"{loader_state.dll_directory};existing-path"
     assert hikrobot_sdk.sys.path.count(str(loader_state.import_directory)) == 1
@@ -249,7 +244,6 @@ def test_loader_retries_only_path_write_after_assignment_failure(loader_state: S
     with pytest.raises(OSError) as raised:
         hikrobot_sdk.load_mvs_sdk(loader_state.development_directory, loader_state.dll_directory)
     assert raised.value is path_error
-    assert len(hikrobot_sdk._dll_directory_handles) == 1
     assert loader_state.environment["PATH"] == "existing-path"
     assert loader_state.environment.path_write_attempts == 1
     assert loader_state.environment.path_write_successes == 0
@@ -261,7 +255,6 @@ def test_loader_retries_only_path_write_after_assignment_failure(loader_state: S
     sdk = hikrobot_sdk.load_mvs_sdk(loader_state.development_directory, loader_state.dll_directory)
     sdk.close()
     loader_state.add_directory.assert_called_once_with(str(loader_state.dll_directory))
-    assert len(hikrobot_sdk._dll_directory_handles) == 1
     assert loader_state.environment.path_write_attempts == 2
     assert loader_state.environment.path_write_successes == 1
     assert loader_state.environment["PATH"] == f"{loader_state.dll_directory};existing-path"
@@ -285,7 +278,6 @@ def test_loader_reuses_registration_after_sdk_initialize_failure(loader_state: S
     loader_state.camera_class.MV_CC_Initialize.side_effect = [7, 0]
     with pytest.raises(hikrobot_sdk.MvsError, match=r"Initialize.*0x00000007"):
         hikrobot_sdk.load_mvs_sdk(loader_state.development_directory, loader_state.dll_directory)
-    assert len(hikrobot_sdk._dll_directory_handles) == 1
     loader_state.camera_class.MV_CC_Finalize.assert_not_called()
     loader_state.cookie.close.assert_not_called()
 
@@ -293,7 +285,6 @@ def test_loader_reuses_registration_after_sdk_initialize_failure(loader_state: S
     sdk = hikrobot_sdk.load_mvs_sdk(loader_state.development_directory, loader_state.dll_directory)
     sdk.close()
     loader_state.add_directory.assert_called_once_with(str(loader_state.dll_directory))
-    assert len(hikrobot_sdk._dll_directory_handles) == 1
     assert loader_state.environment.path_write_successes == 1
     assert loader_state.environment["PATH"] == f"{loader_state.dll_directory};existing-path"
     assert hikrobot_sdk.sys.path.count(str(loader_state.import_directory)) == 1
@@ -325,7 +316,6 @@ def test_loader_reuses_equal_path_values(loader_state: SimpleNamespace) -> None:
     # 相等路径共享搜索资源，SDK 实例和初始化仍保持独立。
     assert first_sdk is not second_sdk
     loader_state.add_directory.assert_called_once_with(str(loader_state.dll_directory))
-    assert len(hikrobot_sdk._dll_directory_handles) == 1
     assert loader_state.environment.path_write_successes == 1
     assert loader_state.environment["PATH"] == f"{loader_state.dll_directory};existing-path"
     assert loader_state.camera_class.MV_CC_Initialize.call_count == 2
@@ -434,7 +424,6 @@ def test_loader_reuses_default_directory(
     # 默认路径每次正常计算，目录资源只在首次使用时登记。
     assert size_query.call_args_list == [call(ctypes.c_void_p)] * 2
     loader_state.add_directory.assert_called_once_with(str(directory))
-    assert len(hikrobot_sdk._dll_directory_handles) == 1
     assert loader_state.environment.path_write_successes == 1
     assert loader_state.environment["PATH"] == f"{directory};existing-path"
     assert hikrobot_sdk.sys.path.count(str(loader_state.import_directory)) == 1

@@ -32,6 +32,7 @@ async def isolated_server(tmp_path, monkeypatch):
         cleanup_error=None,
         server=None,
         task=None,
+        lifespan_task=None,
         listener=None,
         outer_task=None,
     )
@@ -68,6 +69,10 @@ async def isolated_server(tmp_path, monkeypatch):
         Returns:
             None  # 应用状态已设置，退出清理已尝试
         """
+        # 记录本次应用生命周期所在的任务。
+        state.lifespan_task = asyncio.current_task()
+
+        # 设置隔离宿主与退出通知。
         application.state.runtime_host = SimpleNamespace(shutdown=shutdown, cleanup_failed=False)
         application.state.shutdown_requested = asyncio.Event()
         try:
@@ -106,9 +111,10 @@ async def isolated_server(tmp_path, monkeypatch):
             if task is not None:
                 await asyncio.gather(task, return_exceptions=True)
 
-        # 原始实现可能已提前关闭套接字，单独结束剩余 lifespan。
-        if state.server is not None and not state.server.lifespan.shutdown_event.is_set():
-            await state.server.lifespan.shutdown()
+        # 断言失败后也结束测试记录的生命周期任务。
+        if state.lifespan_task is not None and not state.lifespan_task.done():
+            state.lifespan_task.cancel()
+            await asyncio.gather(state.lifespan_task, return_exceptions=True)
 
 
 def create_failed_output(failure_stage):

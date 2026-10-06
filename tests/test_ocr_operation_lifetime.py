@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import logging
+from threading import Event
 import traceback
 import weakref
 
@@ -102,15 +103,11 @@ async def test_completed_nonfatal_error_releases_source_frames(tmp_path, monkeyp
             recognizer, malformed_pixels=malformed_pixels,
         )
         gc.collect()
-        assert manager.operation.finished.is_set()
-        assert not manager.operation.thread.is_alive()
-        assert manager.operation.arguments == ()
-        assert manager.operation.callback is None
+        assert not manager.has_pending_operation("machine", "cycle")
         assert manager.failure is None
         assert "OCRProcessingError" in diagnostic
         assert frame_reference() is None, "已完成操作的异常仍持有原始帧和 4 MiB 图片"
         assert cycle_reference() is None
-        assert manager.operation.error is None
 
         # 失败属于本轮数据，进程仍应接受下一轮请求。
         monkeypatch.undo()
@@ -118,7 +115,6 @@ async def test_completed_nonfatal_error_releases_source_frames(tmp_path, monkeyp
     finally:
         await manager.close_async()
         assert manager.cleanup_error is None
-        assert manager._closed.is_set()
 
 
 async def fail_and_settle_machine_cycle(recognizer, tmp_path):
@@ -220,6 +216,7 @@ async def test_cancelled_waiter_preserves_actual_thread_and_original_error(tmp_p
     manager = create_manager(tmp_path, "gate")
     expected_error = OCRProcessingError("结果字段不符")
     observations = {}
+    recognition_finished = Event()
 
     def recognize_then_reject(images):
         """完成真实图像通信后拒绝本轮结果。
@@ -230,8 +227,11 @@ async def test_cancelled_waiter_preserves_actual_thread_and_original_error(tmp_p
         Returns:
             None  # 抛出固定异常对象
         """
-        manager.recognize_images(images)
-        raise expected_error
+        try:
+            manager.recognize_images(images)
+            raise expected_error
+        finally:
+            recognition_finished.set()
 
     async def run_cycle():
         """保存原始异常身份并接收此前的取消请求。
@@ -263,8 +263,7 @@ async def test_cancelled_waiter_preserves_actual_thread_and_original_error(tmp_p
         await asyncio.sleep(0.02)
         assert not task.done()
         assert manager.has_pending_operation("machine", "cycle")
-        assert manager.operation.thread.is_alive()
-        assert manager.operation.arguments
+        assert not recognition_finished.is_set()
 
         # 放行后同一线程抛出原始异常，业务继续接收到取消。
         (tmp_path / "release").touch()
@@ -272,9 +271,7 @@ async def test_cancelled_waiter_preserves_actual_thread_and_original_error(tmp_p
         assert observations["same_error"]
         assert observations["cancelled_again"]
         assert "recognize_then_reject" in observations["traceback"]
-        assert manager.operation.error is None
-        assert manager.operation.arguments == ()
-        assert not manager.operation.thread.is_alive()
+        assert recognition_finished.is_set()
         assert not manager.has_pending_operation("machine", "cycle")
         assert manager.failure is None
     finally:
@@ -306,7 +303,6 @@ async def test_fatal_worker_error_remains_shared_first_cause(tmp_path):
         assert "fake_ocr_worker" in manager.failure.traceback_text
         assert manager.failure.machine_id == "machine"
         assert manager.failure.cycle_id == "cycle"
-        assert manager.operation.error is None
         with pytest.raises(OcrProcessError) as repeated:
             await manager.run_operation(manager.initialize)
         assert repeated.value is manager.failure

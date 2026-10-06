@@ -15,6 +15,33 @@ from scripts import backup_cycles
 from scripts.backup_cycles import create_backup, describe_file, main, restore_backup, verify_backup
 
 
+def create_test_symbolic_link(
+    link_path: Path,
+    target_path: Path,
+    target_is_directory: bool = False,
+) -> None:
+    """创建测试符号链接，仅在平台不支持或缺少 Windows 权限时跳过。
+
+    Args:
+        link_path: 测试符号链接的位置。
+        target_path: 链接指向的测试路径，可为不存在的路径。
+        target_is_directory: 是否将链接标记为目录链接。
+
+    Returns:
+        返回示例：
+            None  # 链接已创建，或当前用例已被明确跳过
+    """
+    # 尝试创建实际链接，保留权限限制之外的错误。
+    try:
+        link_path.symlink_to(target_path, target_is_directory=target_is_directory)
+    except NotImplementedError:
+        pytest.skip("当前平台不支持符号链接")
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("当前 Windows 账户没有创建符号链接的权限（WinError 1314）")
+        raise
+
+
 @pytest.fixture
 def cycle_source(tmp_path: Path) -> tuple[Path, Path]:
     """准备含机器、人工复核、跨月时间和六张证据的临时库。
@@ -196,10 +223,7 @@ def test_backup_refuses_missing_or_unsafe_evidence(cycle_source, tmp_path: Path,
     else:
         secret = tmp_path / "private.jpg"
         secret.write_bytes(b"outside")
-        try:
-            (cycle_directory / "link.jpg").symlink_to(secret)
-        except OSError:
-            pytest.skip("当前平台不允许创建符号链接")
+        create_test_symbolic_link(cycle_directory / "link.jpg", secret)
     with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute("UPDATE cycle_records SET evidence_directory=?", (str(invalid_path),))
     source_bytes = database_path.read_bytes()
@@ -450,7 +474,7 @@ def test_restore_never_overwrites_existing_target(cycle_source, tmp_path: Path, 
     if existing == "file":
         destination.write_bytes(b"keep")
     elif existing == "dangling_link":
-        destination.symlink_to(tmp_path / "absent", target_is_directory=True)
+        create_test_symbolic_link(destination, tmp_path / "absent", True)
     else:
         destination.mkdir()
         if existing == "populated":
@@ -483,7 +507,7 @@ def test_restore_rejects_writes_inside_source_trees(cycle_source, tmp_path: Path
     root = backup if target_tree.startswith("backup") else evidence_root
     if target_tree.endswith("alias"):
         alias = tmp_path / "alias"
-        alias.symlink_to(root, target_is_directory=True)
+        create_test_symbolic_link(alias, root, True)
         root = alias
     destination = root / "restored"
     with pytest.raises(ValueError, match="目录内部"):
@@ -569,7 +593,7 @@ def test_verify_rejects_special_files_without_reading_them(cycle_source, tmp_pat
             pytest.skip("当前平台不支持 FIFO")
         os.mkfifo(original)
     else:
-        original.symlink_to(moved, target_is_directory=moved.is_dir())
+        create_test_symbolic_link(original, moved, moved.is_dir())
     with pytest.raises(ValueError):
         restore_backup(backup, tmp_path / "restored")
     assert not (tmp_path / "restored").exists()
