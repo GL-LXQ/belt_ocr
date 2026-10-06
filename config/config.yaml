@@ -24,7 +24,7 @@ camera:
   camera_frame_rate_enabled: false  # 帧率控制开关，true 沿用设备已有帧率值，false 关闭限制
 
   # 按当前相机 MVS 中“线路选择器”的实际值填写，例如 Line2。
-  camera_line_selector: Line2
+  camera_line_selector: Line1
   camera_line_mode: Strobe
 
   # 按当前 MVS 中用于频闪的 Line Source 实际值填写。
