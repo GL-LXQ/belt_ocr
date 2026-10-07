@@ -106,6 +106,7 @@ class RuntimeSnapshot(BaseModel):
     failure_summary: str = ""
     cleanup_failed: bool = False
     started_at: str | None
+    io_status: Literal["connected", "disconnected"] | None = None
     sequence: int = Field(ge=0)
     machines: list[RuntimeMachine]
     cycles: list[RuntimeCycle]

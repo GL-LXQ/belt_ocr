@@ -46,7 +46,10 @@ async def test_io_confirmation_includes_first_read_wait(
         modbus_reconnect_interval_ms=1000,
         io_failure_confirm_ms=1000,
     ))
-    runtime.machines = {"1": SimpleNamespace()}
+    runtime.database.initialize()
+    runtime.machines = {"1": SimpleNamespace(active_cycle=None)}
+    runtime.io_status = "connected"
+    runtime.notify_io_status = Mock()
     runtime.accepting_signals = True
     runtime.io_previous_states = {0: True}
     runtime.publish_event = AsyncMock()
@@ -69,6 +72,7 @@ async def test_io_confirmation_includes_first_read_wait(
         ])
     observed_baselines = []
     observed_event_counts = []
+    observed_io_statuses = []
 
     async def read_states(**arguments):
         """模拟请求等待，并记录上一轮监听处理的基线和事件数量。
@@ -94,9 +98,11 @@ async def test_io_confirmation_includes_first_read_wait(
         # 保存上一轮已完成的基线和事件投递结果。
         observed_baselines.append(dict(runtime.io_previous_states))
         observed_event_counts.append(runtime.publish_event.await_count)
+        observed_io_statuses.append(runtime.io_status)
 
         # 将单调时钟推进到当前请求返回的时刻。
         io_clock.monotonic.return_value = finished_time
+        io_clock.time.return_value = 1000.0 + finished_time
         return states
 
     async def wait_for_next_read(delay):
@@ -114,17 +120,33 @@ async def test_io_confirmation_includes_first_read_wait(
     # 仅替换监听流程的等待，保留 pytest 事件循环的真实时间。
     monkeypatch.setattr(
         "src.runtime.system_runtime.asyncio",
-        SimpleNamespace(sleep=wait_for_next_read),
+        SimpleNamespace(sleep=wait_for_next_read, create_task=asyncio.create_task),
     )
     runtime.modbus_client = Mock(
         read_discrete_inputs=AsyncMock(side_effect=read_states),
     )
     await runtime.listen_io()
 
+    # 等待独立异常落库，确认恢复后历史记录仍保留。
+    await asyncio.gather(*runtime.io_interruption_tasks)
+    abnormal_events = runtime.database.abnormal_event_repo.list_events()
+    runtime.database.close()
+    if recover_before_deadline:
+        assert abnormal_events == []
+    else:
+        assert len(abnormal_events) == 1
+        assert abnormal_events[0]["reason"] == "IO 通信中断"
+        assert abnormal_events[0]["event_type"] == EventType.IO_INTERRUPTED
+        assert abnormal_events[0]["machine_id"] == ""
+        assert abnormal_events[0]["cycle_id"] is None
+        assert abnormal_events[0]["create_time"] == 1001.05
+
     # 及时恢复时保留旧基线，两个真实边沿继续正常交付。
     if recover_before_deadline:
         assert observed_baselines == [{0: True}, {0: True}, {0: False}]
         assert observed_event_counts == [0, 0, 0]
+        assert observed_io_statuses == ["connected"] * 3
+        runtime.notify_io_status.assert_not_called()
         runtime.publish_event.assert_not_awaited()
         assert [
             call.args[0]
@@ -134,6 +156,16 @@ async def test_io_confirmation_includes_first_read_wait(
         # 第二次失败返回后已中断，后续失败不重复发送，恢复首读只建基线。
         assert observed_baselines == [{0: True}, {0: True}, {}, {}, {0: False}]
         assert observed_event_counts == [0, 0, 1, 1, 2]
+        assert observed_io_statuses == [
+            "connected",
+            "connected",
+            "disconnected",
+            "disconnected",
+            "connected",
+        ]
+        assert [
+            call.args[0] for call in runtime.notify_io_status.call_args_list
+        ] == ["disconnected", "connected"]
         assert [
             call.args[0].event_type
             for call in runtime.publish_event.await_args_list
@@ -143,6 +175,7 @@ async def test_io_confirmation_includes_first_read_wait(
             "1",
         )
     assert runtime.io_previous_states == {0: True}
+    assert runtime.io_status == "connected"
 
 
 @pytest.mark.asyncio
@@ -195,6 +228,9 @@ async def test_transient_io_failure_preserves_state_comparison(
     runtime.enqueue_machine_signal = AsyncMock()
     caplog.set_level(logging.DEBUG, logger="src.runtime.system_runtime")
 
+    # 观察短暂失败期间是否触发独立异常保存。
+    runtime.database.save_abnormal_event = Mock()
+
     # 安排两段短暂失败，每段均在确认期限内恢复有效状态。
     readings = iter([
         *((reading_time, None) for reading_time in failure_times),
@@ -238,6 +274,7 @@ async def test_transient_io_failure_preserves_state_comparison(
     runtime.modbus_client = Mock(read_discrete_inputs=input_reader)
     await runtime.listen_io()
     runtime.publish_event.assert_not_awaited()
+    runtime.database.save_abnormal_event.assert_not_called()
     assert runtime.io_previous_states == {0: recovered_state}
     if expected_event is None:
         runtime.enqueue_machine_signal.assert_not_awaited()
@@ -285,6 +322,7 @@ async def test_io_failure_confirms_once_at_configured_deadline(
     runtime.io_previous_states = {0: True}
     runtime.publish_event = AsyncMock()
     runtime.enqueue_machine_signal = AsyncMock()
+    runtime.database.save_abnormal_event = Mock()
     caplog.set_level(logging.DEBUG, logger="src.runtime.system_runtime")
 
     # 在确认边界前后返回失败和短响应，再恢复 CLOSED 并产生真实 START。
@@ -331,6 +369,10 @@ async def test_io_failure_confirms_once_at_configured_deadline(
     await runtime.listen_io()
     assert observed_baselines == [{0: True}, {0: True}, {0: True}, {}, {}, {0: False}]
     assert observed_event_counts == [0, 0, 0, 1, 1, 2]
+
+    # 持续断线只保存一次系统级异常。
+    await asyncio.gather(*runtime.io_interruption_tasks)
+    runtime.database.save_abnormal_event.assert_called_once()
 
     # 持续失败只产生一次中断，恢复首读只投递基线事件。
     events = [call.args[0] for call in runtime.publish_event.await_args_list]
@@ -502,6 +544,7 @@ async def test_io_recovery_only_uses_first_read_as_baseline(
     )
     runtime.machines = {"1": machine}
     machine.apply_io_baseline = MethodType(MachineRuntime.apply_io_baseline, machine)
+    runtime.database.save_abnormal_event = Mock()
     runtime.accepting_signals = True
     readings = iter((False, True, None, None, recovered_state, *later_states))
     delivered_events = []
@@ -689,6 +732,7 @@ async def test_initial_io_failure_logs_once_until_valid_recovery(
     runtime.accepting_signals = True
     runtime.handle_io_states = AsyncMock()
     runtime.publish_event = AsyncMock()
+    runtime.database.save_abnormal_event = Mock()
     readings = iter([None, None, [], None, [False], None, None, [True]])
     caplog.set_level(logging.INFO)
 
@@ -720,6 +764,10 @@ async def test_initial_io_failure_logs_once_until_valid_recovery(
     assert messages[1].startswith("IO通信已恢复")
     assert messages[2:] == messages[:2]
     assert runtime.handle_io_states.await_count == 2
+
+    # 恢复后再次断线分别保存一条独立异常。
+    await asyncio.gather(*runtime.io_interruption_tasks)
+    assert runtime.database.save_abnormal_event.call_count == 2
 
     # 空闲机器也按每段中断接收一次不绑定周期的事件。
     assert runtime.publish_event.await_count == 2

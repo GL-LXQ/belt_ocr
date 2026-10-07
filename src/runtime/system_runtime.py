@@ -101,6 +101,13 @@ class SystemRuntime:
         # 初始化 DI 上次状态空位。
         self.io_previous_states: dict[int, bool] = {}
 
+        # 保存当前 IO 状态及其通知入口。
+        self.io_status: str | None = None
+        self.notify_io_status: Callable[[str], None] | None = None
+
+        # 登记系统级 IO 中断异常的后台保存任务。
+        self.io_interruption_tasks: set[asyncio.Task[None]] = set()
+
     def request_stop(self, application_exit: bool = False) -> None:
         """跨线程请求停止监测，初始化或应用退出时立即中止 OCR。
 
@@ -280,6 +287,7 @@ class SystemRuntime:
         notify_machine_warning: Callable[[str, str], None] | None = None,
         notify_cycle_finished: Callable[[Cycle], None] | None = None,
         notify_system_failure: Callable[[], None] | None = None,
+        notify_io_status: Callable[[str], None] | None = None,
     ) -> None:
         """初始化本次运行的机器状态和存储，启动监听与处理任务。
 
@@ -292,6 +300,7 @@ class SystemRuntime:
             notify_machine_warning: 可选机器积压提示，接收机器编号和说明。
             notify_cycle_finished: 可选周期结束通知，接收资源已释放的 Cycle 业务对象。
             notify_system_failure: 可选系统故障通知，在首次故障或资源清理错误更新后调用。
+            notify_io_status: 可选 IO 通信状态通知，接收 connected 或 disconnected。
             notify_machine_status: 可选机器整体状态通知函数，接收机器编号和
                 online、offline 或 fault。
 
@@ -306,6 +315,7 @@ class SystemRuntime:
 
         # 保存本次运行的事件循环和故障回调。
         self.notify_system_failure = notify_system_failure
+        self.notify_io_status = notify_io_status
         self.start_requested = True
         self.runtime_loop = asyncio.get_running_loop()
         self.text_recognizer.set_failure_handler(self.post_ocr_failure)
@@ -480,6 +490,11 @@ class SystemRuntime:
             # 将首份 DI 保存为基线，不发送 START 或 CLOSE。
             await self.handle_io_states(initial_states)
 
+            # 完整启动基线建立后通知 IO 已连接。
+            self.io_status = "connected"
+            if self.notify_io_status is not None:
+                self.notify_io_status(self.io_status)
+
             # 启动 Modbus DI 监听任务。
             self.worker_tasks.append(asyncio.create_task(
                 self.run_worker("Modbus IO监听", self.listen_io)
@@ -602,6 +617,25 @@ class SystemRuntime:
                     )
                     io_failure_reported = True
 
+                    # 固定本次中断的确认时间。
+                    create_time = time.time()
+
+                    # 确认中断后通知当前 IO 正在重连。
+                    self.io_status = "disconnected"
+                    if self.notify_io_status is not None:
+                        self.notify_io_status(self.io_status)
+
+                    # 按确认时间保存一次独立的 IO 中断异常。
+                    interruption_task = asyncio.create_task(
+                        self.save_io_interruption(create_time)
+                    )
+
+                    # 登记后台保存任务，完成后移除引用。
+                    self.io_interruption_tasks.add(interruption_task)
+                    interruption_task.add_done_callback(
+                        self.io_interruption_tasks.discard
+                    )
+
                     # 清空旧 DI 状态，恢复后的首份有效数据重新建立基线。
                     self.io_previous_states.clear()
 
@@ -625,7 +659,38 @@ class SystemRuntime:
 
             # 处理有效状态后按正常轮询间隔等待。
             await self.handle_io_states(states, recovery_baseline=recovery_baseline)
+
+            # 恢复基线建立后通知 IO 已恢复连接。
+            if recovery_baseline:
+                self.io_status = "connected"
+                if self.notify_io_status is not None:
+                    self.notify_io_status(self.io_status)
+
             await asyncio.sleep(self.config.modbus_poll_interval_ms / 1000)
+
+    async def save_io_interruption(self, create_time: float) -> None:
+        """后台保存不关联机器或周期的 IO 通信中断异常。
+
+        Args:
+            create_time: 本次通信中断的确认时间，Unix 秒数。
+
+        Returns:
+            返回示例：
+                None  # 独立异常已保存，保存失败已交给系统故障入口
+        """
+        # 将独立 IO 中断写入现有异常事件表。
+        try:
+            await run_blocking_operation(
+                self.database.save_abnormal_event,
+                "IO 通信中断",
+                create_time=create_time,
+                event_type=EventType.IO_INTERRUPTED,
+                detail=f"Modbus 串口：{self.config.modbus_serial_port}，正在重连",
+            )
+        except Exception as error:
+            # 将异常记录保存失败交给现有系统故障入口。
+            logger.exception("保存 IO 中断异常失败")
+            self.handle_system_failure(error)
 
     async def handle_io_states(
         self,
@@ -1233,6 +1298,9 @@ class SystemRuntime:
         # 等待监听任务退出，包括其中尚未完成的异常记录写入。
         await asyncio.gather(*self.worker_tasks, return_exceptions=True)
         self.worker_tasks.clear()
+
+        # 等待独立 IO 中断异常保存完成后再关闭数据库。
+        await asyncio.gather(*self.io_interruption_tasks)
 
         # 等待 OCR 异常保存完成，避免提前关闭数据库。
         if self.ocr_failure_task is not None:

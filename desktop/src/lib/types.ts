@@ -42,6 +42,7 @@ export interface RuntimeCycle {
   errors: string[]
 }
 export interface Snapshot {
+  io_status?: 'connected' | 'disconnected' | null
   status: 'stopped' | 'starting' | 'running' | 'stopping' | 'failed'
   running: boolean
   failure: string

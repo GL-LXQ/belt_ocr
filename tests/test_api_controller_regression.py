@@ -73,6 +73,28 @@ def test_result_factories_preserve_public_fields():
     assert Result.error("失败", data=True) == Result(False, True, "失败")
 
 
+def test_state_response_preserves_io_connection_status(api_services):
+    """验证 HTTP 状态接口保留 IO 的断线、恢复和未运行状态。
+
+    Args:
+        api_services: 已认证客户端和业务服务替身。
+
+    Returns:
+        返回示例：
+            None  # HTTP 响应包含 disconnected、connected 或 null
+    """
+    client, _, _, _ = api_services
+    host = client.app.state.runtime_host
+    assert client.get("/api/v1/state").json()["data"]["io_status"] is None
+
+    # 在 API 事件循环中发布断线与恢复，检查真实 HTTP 响应。
+    for io_status in ("disconnected", "connected"):
+        client.portal.call(host.receive_io_status, io_status)
+        response = client.get("/api/v1/state")
+        assert response.status_code == 200
+        assert response.json()["data"]["io_status"] == io_status
+
+
 def test_machine_calls_return_api_results(api_services):
     """验证机器原始字段转交、增改查删及重复字段错误。
 

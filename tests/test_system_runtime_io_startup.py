@@ -206,6 +206,7 @@ async def test_first_di_read_establishes_baseline_before_running(
 
         # 首读尚未完成时，保持启动状态和关闭的信号入口。
         assert environment.host.status == "starting"
+        assert environment.host.snapshot()["io_status"] is None
         assert not runtime.has_started
         assert not runtime.accepting_signals
         assert not runtime.worker_tasks
@@ -213,6 +214,7 @@ async def test_first_di_read_establishes_baseline_before_running(
         # 放行首读并等待宿主进入运行状态。
         read_release.set()
         await wait_until(lambda: environment.host.status == "running")
+        assert environment.host.snapshot()["io_status"] == "connected"
         assert runtime.has_started
         assert runtime.accepting_signals
 

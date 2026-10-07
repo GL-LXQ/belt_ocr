@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from src.config_util import AppConfig
+from src.database import Database
 from src.enums import CycleState, EventType
 from src.models import Cycle, FrequencyMeasurement, RuntimeEvent
 from src.runtime.machine_runtime import CycleContext
@@ -279,8 +280,14 @@ async def test_io_recovery_baseline_follows_interruption_without_waiting_for_sto
         返回示例：
             None  # 恢复后的 CLOSED 最终解除等待复位，未触发系统故障
     """
-    # 暂停第一台机器的中断停流，保留真实事件处理流程。
+    # 使用真实临时数据库保存周期失败和独立 IO 中断异常。
     runtime = batch_runtime
+    runtime.database.initialize()
+    runtime.database.save_abnormal_event = Mock(
+        wraps=Database.save_abnormal_event.__get__(runtime.database),
+    )
+
+    # 暂停第一台机器的中断停流，保留真实事件处理流程。
     first_machine = runtime.machines["1"]
     second_machine = runtime.machines["2"]
     stop_entered = asyncio.Event()
@@ -354,6 +361,18 @@ async def test_io_recovery_baseline_follows_interruption_without_waiting_for_sto
         assert second_machine.active_cycle_id is None
         assert not second_machine.waiting_cycle_reset
         assert runtime.failure is None
+
+        # 活动周期中断的同时保留一条不关联周期的 IO 异常。
+        await asyncio.gather(*runtime.io_interruption_tasks)
+        abnormal_events = runtime.database.abnormal_event_repo.list_events()
+        io_interruptions = [
+            event for event in abnormal_events
+            if event["event_type"] == EventType.IO_INTERRUPTED
+            and event["cycle_id"] is None
+        ]
+        assert len(io_interruptions) == 1
+        assert io_interruptions[0]["reason"] == "IO 通信中断"
+        assert io_interruptions[0]["machine_id"] == ""
         assert runtime.accepting_signals
         assert runtime.shutdown_task is None
 
@@ -369,6 +388,15 @@ async def test_io_recovery_baseline_follows_interruption_without_waiting_for_sto
         assert not first_machine.waiting_cycle_reset
         assert first_machine.pending_reset_cycle_id is None
         assert runtime.failure is None
+
+        # 周期失败记录与系统级中断记录同时保留。
+        abnormal_events = runtime.database.abnormal_event_repo.list_events()
+        failed_cycle_ids = {
+            event["cycle_id"] for event in abnormal_events
+            if event["reason"] == "IO 通信中断"
+            and event["cycle_id"] is not None
+        }
+        assert failed_cycle_ids == {"cycle-1", "cycle-2"}
     finally:
         # 放行测试等待并沿原停止流程回收全部资源。
         runtime.stopping = True

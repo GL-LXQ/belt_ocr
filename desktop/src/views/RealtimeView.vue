@@ -196,6 +196,11 @@ onMounted(refreshSummary)
     <div v-if="connection !== 'connected'" class="notice warning" role="status">
       实时连接中断，当前为最后一次同步状态。重新连接后将自动读取完整快照。
     </div>
+    <!-- 持续显示已确认的 IO 断线提示。 -->
+    <div v-if="runtime?.io_status === 'disconnected'" class="notice error" role="alert">
+      <AlertTriangle :size="18" /><span>IO 通信中断，正在重连</span>
+    </div>
+
     <!-- 按原有的两张卡片分组展示设备和今日统计。 -->
     <div class="metrics-grid" aria-label="监测总览">
       <article class="metric-card" aria-labelledby="device-summary-title">
@@ -203,7 +208,10 @@ onMounted(refreshSummary)
           <Cpu :size="22" />
           <div>
             <h2 id="device-summary-title">设备总览</h2>
-            <small>当前启用设备的运行状态</small>
+            <small>
+              当前启用设备的运行状态
+              <span v-if="runtime?.io_status === 'connected'"> · IO 正常</span>
+            </small>
           </div>
         </div>
         <dl class="summary-metrics">

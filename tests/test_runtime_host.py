@@ -236,6 +236,7 @@ async def test_concurrent_start_stop_is_idempotent_and_holds_mutation_guard(tmp_
 
         # 核对宿主启动时的回调参数。
         assert set(runtime.runtime_callbacks) == {
+            "notify_io_status",
             "notify_camera_state",
             "notify_cycle_progress",
             "notify_ocr_result",
@@ -286,6 +287,46 @@ async def test_disconnected_sse_client_does_not_stop_monitoring(tmp_path, isolat
     assert runtime.stop_count == 0
     await host.shutdown()
     assert runtime.stop_count == 1
+
+
+@pytest.mark.asyncio
+async def test_io_status_callback_publishes_complete_snapshots(tmp_path):
+    """验证无活动周期时 IO 状态通知仍发布完整快照，重复断线通知不重复发布。
+
+    Args:
+        tmp_path: pytest 临时目录。
+
+    Returns:
+        返回示例：
+            None  # 已发布断线与恢复状态，机器与周期保持为空
+    """
+    # 建立没有机器或活动周期的监测状态订阅。
+    host = create_host(tmp_path, FakeRuntime())
+    host.loop = asyncio.get_running_loop()
+    host.status = "running"
+    callbacks = host.create_runtime_callbacks({}, OrderedDict(), FakeRuntime())
+    queue = host.subscribe()
+    assert (await queue.get())["io_status"] is None
+
+    # 从运行回调发布已确认断线的完整 API/SSE 快照。
+    callbacks["notify_io_status"]("disconnected")
+    snapshot = RuntimeSnapshot.model_validate(await queue.get())
+    assert snapshot.status == "running"
+    assert snapshot.io_status == "disconnected"
+    assert snapshot.machines == []
+    assert snapshot.cycles == []
+
+    # 同一断线状态不重复发布，恢复后发布连接状态。
+    callbacks["notify_io_status"]("disconnected")
+    await asyncio.sleep(0)
+    assert queue.empty()
+    callbacks["notify_io_status"]("connected")
+    restored = RuntimeSnapshot.model_validate_json(
+        RuntimeSnapshot.model_validate(await queue.get()).model_dump_json()
+    )
+    assert restored.io_status == "connected"
+    assert restored.sequence == snapshot.sequence + 1
+    host.unsubscribe(queue)
 
 
 @pytest.mark.asyncio

@@ -90,6 +90,7 @@ class RuntimeHost:
         self.failure = ""
         self.failure_summary = ""
         self.started_at: str | None = None
+        self.io_status: str | None = None
         self.sequence = 0
         self.machine_states: list[dict] = []
         self.cycles: list[dict] = []
@@ -130,6 +131,7 @@ class RuntimeHost:
                 "failure_summary": "",  # 操作员可读原因
                 "cleanup_failed": False,  # 资源清理是否失败
                 "started_at": None,  # 本次启动时间
+                "io_status": None,  # 当前 IO 通信状态，未监测时为空
                 "sequence": 0,  # 单调快照编号
                 "machines": [],  # 全部机器的运行状态
                 "cycles": [],  # 全部活动周期和有界最近周期
@@ -142,6 +144,7 @@ class RuntimeHost:
             "failure_summary": self.failure_summary,
             "cleanup_failed": self.cleanup_failed,
             "started_at": self.started_at,
+            "io_status": self.io_status,
             "sequence": self.sequence,
             "machines": self.machine_states,
             "cycles": self.cycles,
@@ -276,6 +279,7 @@ class RuntimeHost:
 
             # 设置启动状态，准备期间禁止修改机器和配置。
             self.status = "starting"
+            self.io_status = None
             self.failure = ""
             self.failure_summary = ""
             self.started_at = datetime.now(timezone.utc).isoformat()
@@ -416,6 +420,7 @@ class RuntimeHost:
         finally:
             # 根据最终故障状态标记监测已停止或失败。
             self.status = "failed" if self.failure else "stopped"
+            self.io_status = None
 
             # 正常停止后重置机器连接和故障展示。
             if self.status == "stopped" and not self.cleanup_failed:
@@ -597,6 +602,7 @@ class RuntimeHost:
                 "notify_machine_status": update_machine_status,  # 更新机器状态
                 "notify_machine_warning": update_machine_warning,  # 更新机器告警
                 "notify_cycle_finished": update_finished_cycle,  # 保存周期最终状态
+                "notify_io_status": ...,  # 向 API 线程投递 IO 通信状态
             }
         """
         def update_camera_state(machine_id, state, reason):
@@ -697,6 +703,9 @@ class RuntimeHost:
             self.collect_runtime_snapshot(runtime, machines, cycles)
 
         return {
+            "notify_io_status": lambda io_status: self.loop.call_soon_threadsafe(
+                self.receive_io_status, io_status
+            ),
             "notify_camera_state": update_camera_state,
             "notify_cycle_progress": update_cycle_progress,
             "notify_ocr_result": update_ocr_result,
@@ -808,6 +817,23 @@ class RuntimeHost:
             deepcopy(list(machines.values())),
             deepcopy(list(cycles.values())),
         )
+
+    def receive_io_status(self, io_status: str) -> None:
+        """在 API 事件循环中发布变化后的 IO 通信状态。
+
+        Args:
+            io_status: connected 表示正常，disconnected 表示正在重连。
+
+        Returns:
+            返回示例：
+                None  # 状态变化已发布，重复通知未增加快照
+        """
+        if self.io_status == io_status:
+            return
+
+        # 更新 IO 状态并发布完整 HTTP/SSE 共用快照。
+        self.io_status = io_status
+        self.publish_snapshot()
 
     def receive_runtime_snapshot(self, machines: list[dict], cycles: list[dict]) -> None:
         """在 API 事件循环中发布变化后的完整机器与周期快照。

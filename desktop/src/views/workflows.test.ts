@@ -1961,6 +1961,40 @@ describe('实时页面排版与刷新', () => {
 })
 
 describe('实时页面工作流', () => {
+  it('IO 确认断线时持续显示告警，恢复后显示正常状态', async () => {
+    // 使用没有活动周期的完整运行快照挂载监测页面。
+    runtime.value = {
+      status: 'running',
+      running: true,
+      io_status: 'connected',
+      failure: '',
+      failure_summary: '',
+      cleanup_failed: false,
+      started_at: null,
+      sequence: 1,
+      machines: [],
+      cycles: [],
+    }
+    respond = () => createResponse({ today_total: 0, pending_review: 0 })
+    const wrapper = mountPage(RealtimeView)
+    await flushPromises()
+    expect(wrapper.text()).toContain('IO 正常')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+
+    // 实时连接正常时，确认的 IO 断线仍显示独立提示。
+    runtime.value = { ...runtime.value, sequence: 2, io_status: 'disconnected' }
+    await nextTick()
+    expect(connection.value).toBe('connected')
+    expect(wrapper.get('[role="alert"]').text()).toContain('IO 通信中断，正在重连')
+    expect(wrapper.text()).not.toContain('IO 正常')
+
+    // 完整恢复快照清除当前告警并显示 IO 正常。
+    runtime.value = { ...runtime.value, sequence: 3, io_status: 'connected' }
+    await nextTick()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('IO 正常')
+  })
+
   it('新周期不泄露旧结果，断线阻止控制并暂停本地动画', async () => {
     const snapshot: Snapshot = {
       status: 'running',
