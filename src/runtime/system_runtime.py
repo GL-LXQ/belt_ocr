@@ -98,8 +98,10 @@ class SystemRuntime:
         # 登记 Modbus 客户端空位，客户端在启动校验通过后创建。
         self.modbus_client: ModbusClient | None = None
 
-        # 初始化 DI 上次状态空位。
+        # 初始化各 DI 通道的已确认状态和候选计时。
         self.io_previous_states: dict[int, bool] = {}
+        self.io_candidate_states: dict[int, bool] = {}
+        self.io_candidate_since: dict[int, float] = {}
 
         # 保存当前 IO 状态及其通知入口。
         self.io_status: str | None = None
@@ -698,7 +700,7 @@ class SystemRuntime:
         *,
         recovery_baseline: bool = False,
     ) -> None:
-        """把当前 DI 状态保存为基线或转换为启动和关闭信号。
+        """建立 DI 基线，并将稳定达到去抖期限的变化转为启停信号。
 
         Args:
             states: 从 Modbus 起始地址返回的零基 DI 状态列表。
@@ -706,24 +708,45 @@ class SystemRuntime:
 
         Returns:
             返回示例：
-                None  # 当前状态已保存或状态变化已交给机器入口
+                None  # 基线或候选已更新，确认后的变化已交给机器入口
         """
-        input_count = max(self.config.io_machine_channels[machine_id] for machine_id in self.machines) + 1
+        # 获取本次读取所需的 DI 通道数量。
+        input_count = max(
+            self.config.io_machine_channels[machine_id] for machine_id in self.machines
+        ) + 1
 
         # 状态数量不足时放弃整次读取结果。
         if len(states) < input_count:
-            logger.debug("IO响应数量不足，已忽略本次读取，需要 %s 个，实际 %s 个", input_count, len(states))
+            logger.debug(
+                "IO响应数量不足，已忽略本次读取，需要 %s 个，实际 %s 个",
+                input_count,
+                len(states),
+            )
             return
 
-        # 收集同一份 DI 状态中发生变化的机器信号。
+        # 恢复首读清除所有候选状态和计时。
+        if recovery_baseline:
+            self.io_candidate_states.clear()
+            self.io_candidate_since.clear()
+
+        # 固定本份有效 DI 的观察时间和去抖期限。
+        current_monotonic = time.monotonic()
+        debounce_seconds = self.config.di_debounce_ms / 1000
+
+        # 收集同一份 DI 中已稳定确认变化的机器信号。
         changed_signals = []
         for machine_id, machine in self.machines.items():
             channel = self.config.io_machine_channels[machine_id]
             current_state = bool(states[channel])
-            previous_state = self.io_previous_states.get(channel)
+            confirmed_state = self.io_previous_states.get(channel)
 
-            # 恢复基线进入 FIFO；启动后的首次基线直接初始化复位标志。
-            if previous_state is None:
+            # 首次或恢复首读直接重建该通道的基线。
+            if confirmed_state is None or recovery_baseline:
+                self.io_previous_states[channel] = current_state
+                self.io_candidate_states.pop(channel, None)
+                self.io_candidate_since.pop(channel, None)
+
+                # 恢复基线通过原机器 FIFO 投递。
                 if recovery_baseline:
                     await self.publish_event(RuntimeEvent(
                         EventType.IO_BASELINE_RECEIVED,
@@ -731,6 +754,7 @@ class SystemRuntime:
                         payload=current_state,
                     ))
                 else:
+                    # 启动首读直接初始化机器复位标志。
                     machine.apply_io_baseline(current_state)
 
                 # 记录本机 DI 初始状态。
@@ -741,30 +765,47 @@ class SystemRuntime:
                     "OPEN" if current_state else "CLOSED",
                     "等待现场关闭复位" if current_state else "无需等待现场关闭复位",
                 )
-
-            # 后续状态变化进入现有启动或关闭入口。
-            elif previous_state != current_state:
-                # 记录本次 DI 电平变化及即将发送的机器信号。
-                signal_name = "机器启动信号" if current_state else "机器关闭信号"
-                signal_log_step = (
-                    "IO_START_RECEIVED" if current_state else "IO_CLOSE_RECEIVED"
-                )
-                timing_logger.debug(
-                    "DI状态变化，将发送%s machine_id=%s channel=%s previous=%s current=%s trace=%s observed_at=%s",
-                    signal_name,
-                    machine_id,
-                    channel,
-                    previous_state,
-                    current_state,
-                    signal_log_step,
-                    datetime.now(timezone.utc).isoformat(),
-                )
-
-                changed_signals.append((machine_id, channel, current_state))
                 continue
 
-            # 登记未触发机器信号的有效状态。
+            # 电平回到已确认状态时取消该通道的候选变化。
+            if current_state == confirmed_state:
+                self.io_candidate_states.pop(channel, None)
+                self.io_candidate_since.pop(channel, None)
+                continue
+
+            # 首次发现新电平时建立候选并开始计时。
+            if self.io_candidate_states.get(channel) != current_state:
+                self.io_candidate_states[channel] = current_state
+                self.io_candidate_since[channel] = current_monotonic
+                continue
+
+            # 候选电平未达到稳定期限时继续等待有效读取。
+            candidate_since = self.io_candidate_since[channel]
+            if current_monotonic - candidate_since < debounce_seconds:
+                continue
+
+            # 确认稳定变化并清除该通道的候选计时。
             self.io_previous_states[channel] = current_state
+            self.io_candidate_states.pop(channel, None)
+            self.io_candidate_since.pop(channel, None)
+
+            # 记录确认后的 DI 变化及待投递信号。
+            signal_name = "机器启动信号" if current_state else "机器关闭信号"
+            signal_log_step = (
+                "IO_START_RECEIVED" if current_state else "IO_CLOSE_RECEIVED"
+            )
+            timing_logger.debug(
+                "DI状态变化，将发送%s machine_id=%s channel=%s "
+                "previous=%s current=%s trace=%s observed_at=%s",
+                signal_name,
+                machine_id,
+                channel,
+                confirmed_state,
+                current_state,
+                signal_log_step,
+                datetime.now(timezone.utc).isoformat(),
+            )
+            changed_signals.append((machine_id, channel, current_state))
 
         # 逐个投递机器信号，单机队列满时隔离该机器并继续处理本批其它机器。
         for machine_id, channel, current_state in changed_signals:
@@ -772,10 +813,6 @@ class SystemRuntime:
             if not current_state:
                 event_type = EventType.MACHINE_CLOSED
             await self.enqueue_machine_signal(event_type, machine_id)
-
-        # 本批信号已入队或已按单机故障隔离，登记观察到的新状态。
-        for machine_id, channel, current_state in changed_signals:
-            self.io_previous_states[channel] = current_state
 
     async def enqueue_machine_signal(
         self,

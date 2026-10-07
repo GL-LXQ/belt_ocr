@@ -61,6 +61,7 @@ class AppConfig:
     modbus_timeout_seconds: float = 0.5  # Modbus 请求超时时间
     modbus_input_address: int = 0  # DI 起始地址
     modbus_poll_interval_ms: int = 50  # DI 轮询间隔
+    di_debounce_ms: int = 150  # DI 新状态的稳定确认时间，毫秒
     modbus_reconnect_interval_ms: int = 1000  # 确认 IO 中断后的重连等待间隔
     io_failure_confirm_ms: int = 1000  # 连续未读到有效 DI 的中断确认期限
     io_machine_channels: dict[str, int] = field(default_factory=dict)  # 机器编号到 DI 索引的映射
@@ -103,6 +104,7 @@ class AppConfig:
             "max_cycle_open_ms", "event_queue_capacity",
             "shutdown_timeout_ms",
             "io_failure_confirm_ms",
+            "di_debounce_ms",
         )
 
         # 数值配置只接受整数或有限小数，可选相机参数允许留空。
@@ -216,6 +218,7 @@ def read_configuration_settings(configuration_directory: Path) -> dict:
                 "modbus_timeout_seconds": 0.5,  # Modbus 请求超时时间
                 "modbus_input_address": 0,  # DI 起始地址
                 "modbus_poll_interval_ms": 50,  # DI 轮询间隔
+                "di_debounce_ms": 150,  # DI 新状态的稳定确认时间
                 "modbus_reconnect_interval_ms": 1000,  # DI 重连等待间隔
                 "io_failure_confirm_ms": 1000,  # IO 中断确认期限，毫秒
                 "io_machine_channels": {},  # 机器编号到 DI 索引的映射
@@ -312,6 +315,7 @@ def load_config(configuration_directory: Path) -> AppConfig:
                 modbus_timeout_seconds=0.5,  # Modbus 请求超时时间
                 modbus_input_address=0,  # DI 起始地址
                 modbus_poll_interval_ms=50,  # DI 轮询间隔
+                di_debounce_ms=150,  # DI 新状态的稳定确认时间
                 modbus_reconnect_interval_ms=1000,  # DI 重连等待间隔
                 io_failure_confirm_ms=1000,  # IO 中断确认期限，毫秒
                 io_machine_channels={},  # 机器编号到 DI 索引的映射

@@ -60,7 +60,9 @@ async def test_io_confirmation_includes_first_read_wait(
         readings = iter([
             (0.0, 0.5, None),
             (0.55, 0.7, [False]),
-            (0.75, 0.8, [True]),
+            (0.75, 0.9, [False]),
+            (0.95, 1.0, [True]),
+            (1.05, 1.2, [True]),
         ])
     else:
         readings = iter([
@@ -69,6 +71,7 @@ async def test_io_confirmation_includes_first_read_wait(
             (2.05, 2.55, None),
             (3.55, 3.6, [False]),
             (3.65, 3.7, [True]),
+            (3.75, 3.9, [True]),
         ])
     observed_baselines = []
     observed_event_counts = []
@@ -143,9 +146,11 @@ async def test_io_confirmation_includes_first_read_wait(
 
     # 及时恢复时保留旧基线，两个真实边沿继续正常交付。
     if recover_before_deadline:
-        assert observed_baselines == [{0: True}, {0: True}, {0: False}]
-        assert observed_event_counts == [0, 0, 0]
-        assert observed_io_statuses == ["connected"] * 3
+        assert observed_baselines == [
+            {0: True}, {0: True}, {0: True}, {0: False}, {0: False},
+        ]
+        assert observed_event_counts == [0] * 5
+        assert observed_io_statuses == ["connected"] * 5
         runtime.notify_io_status.assert_not_called()
         runtime.publish_event.assert_not_awaited()
         assert [
@@ -154,13 +159,16 @@ async def test_io_confirmation_includes_first_read_wait(
         ] == [EventType.MACHINE_CLOSED, EventType.MACHINE_STARTED]
     else:
         # 第二次失败返回后已中断，后续失败不重复发送，恢复首读只建基线。
-        assert observed_baselines == [{0: True}, {0: True}, {}, {}, {0: False}]
-        assert observed_event_counts == [0, 0, 1, 1, 2]
+        assert observed_baselines == [
+            {0: True}, {0: True}, {}, {}, {0: False}, {0: False},
+        ]
+        assert observed_event_counts == [0, 0, 1, 1, 2, 2]
         assert observed_io_statuses == [
             "connected",
             "connected",
             "disconnected",
             "disconnected",
+            "connected",
             "connected",
         ]
         assert [
@@ -235,6 +243,7 @@ async def test_transient_io_failure_preserves_state_comparison(
     readings = iter([
         *((reading_time, None) for reading_time in failure_times),
         (0.8, [recovered_state]),
+        (0.951, [recovered_state]),
         (1.3, None),
         (1.6, None),
         (1.65, [recovered_state]),
@@ -259,10 +268,10 @@ async def test_transient_io_failure_preserves_state_comparison(
             return None
 
         # 每段失败都保留之前的有效基线，不提前发送通信中断。
-        expected_state = previous_state if reading_time <= 0.8 else recovered_state
+        expected_state = previous_state if reading_time <= 0.951 else recovered_state
         assert runtime.io_previous_states == {0: expected_state}
         runtime.publish_event.assert_not_awaited()
-        if reading_time <= 0.8:
+        if reading_time <= 0.951:
             runtime.enqueue_machine_signal.assert_not_awaited()
 
         # 返回指定单调时刻的 DI 状态。
@@ -334,6 +343,7 @@ async def test_io_failure_confirms_once_at_configured_deadline(
         (confirm_seconds + 0.2, None),
         (confirm_seconds + 0.3, [False]),
         (confirm_seconds + 0.4, [True]),
+        (confirm_seconds + 0.6, [True]),
     ])
     observed_baselines = []
     observed_event_counts = []
@@ -367,8 +377,10 @@ async def test_io_failure_confirms_once_at_configured_deadline(
     input_reader = AsyncMock(side_effect=read_states)
     runtime.modbus_client = Mock(read_discrete_inputs=input_reader)
     await runtime.listen_io()
-    assert observed_baselines == [{0: True}, {0: True}, {0: True}, {}, {}, {0: False}]
-    assert observed_event_counts == [0, 0, 0, 1, 1, 2]
+    assert observed_baselines == [
+        {0: True}, {0: True}, {0: True}, {}, {}, {0: False}, {0: False},
+    ]
+    assert observed_event_counts == [0, 0, 0, 1, 1, 2, 2]
 
     # 持续断线只保存一次系统级异常。
     await asyncio.gather(*runtime.io_interruption_tasks)
@@ -401,6 +413,7 @@ async def test_first_io_read_only_establishes_baseline(
     monkeypatch: pytest.MonkeyPatch,
     first_state: bool,
     caplog: pytest.LogCaptureFixture,
+    confirm_io_states,
 ) -> None:
     """确认首份 DI 只建立基线，初始 OPEN 等待真实 CLOSE 完成复位。
 
@@ -409,6 +422,7 @@ async def test_first_io_read_only_establishes_baseline(
         monkeypatch: pytest 提供的属性替换工具。
         first_state: 首份有效 DI 的 CLOSED 或 OPEN 电平。
         caplog: pytest 日志捕获工具。
+        confirm_io_states: 回放稳定 DI 变化的测试工具。
 
     Returns:
         返回示例：
@@ -462,14 +476,14 @@ async def test_first_io_read_only_establishes_baseline(
 
     # 首读更新复位状态，不发送 START 或 CLOSE，也不创建周期。
     runtime.enqueue_machine_signal = AsyncMock(side_effect=deliver_signal)
-    await runtime.handle_io_states([first_state])
+    await confirm_io_states(runtime, [first_state])
     assert machine.waiting_cycle_reset is first_state
     assert machine.active_cycle is None
     assert runtime.io_previous_states == {0: first_state}
     runtime.enqueue_machine_signal.assert_not_awaited()
 
     # 相同电平继续保持基线，不产生重复事件。
-    await runtime.handle_io_states([first_state])
+    await confirm_io_states(runtime, [first_state])
     runtime.enqueue_machine_signal.assert_not_awaited()
 
     # 初始状态只记录一次，并明确是否需要复位。
@@ -482,7 +496,7 @@ async def test_first_io_read_only_establishes_baseline(
 
     # 初始 OPEN 后的真实下降沿发送 CLOSE 并解除等待复位。
     if first_state:
-        await runtime.handle_io_states([False])
+        await confirm_io_states(runtime, [False])
         runtime.enqueue_machine_signal.assert_awaited_once_with(
             EventType.MACHINE_CLOSED, "1"
         )
@@ -546,7 +560,13 @@ async def test_io_recovery_only_uses_first_read_as_baseline(
     machine.apply_io_baseline = MethodType(MachineRuntime.apply_io_baseline, machine)
     runtime.database.save_abnormal_event = Mock()
     runtime.accepting_signals = True
-    readings = iter((False, True, None, None, recovered_state, *later_states))
+    # 每个真实变化回放两次同电平读数，稳定后再进入后续状态。
+    stable_later_states = [
+        state for state in later_states for reading_number in range(2)
+    ]
+    readings = iter((
+        False, True, True, None, None, recovered_state, *stable_later_states,
+    ))
     delivered_events = []
 
     async def read_discrete_inputs(address: int, count: int) -> list[bool] | None:

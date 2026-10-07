@@ -889,6 +889,7 @@ async def test_io_interruption_targets_cycle_created_by_queued_start(
     reset_runtime: SystemRuntime,
     previous_cycle_pending_close: bool,
     io_clock,
+    confirm_io_states,
 ) -> None:
     """验证尚未消费的 START 不会漏掉其后观察到的 IO 中断。
 
@@ -896,6 +897,7 @@ async def test_io_interruption_targets_cycle_created_by_queued_start(
         reset_runtime: 使用真实 DI、机器 FIFO 和周期处理的测试运行时。
         previous_cycle_pending_close: 是否先排入旧周期 CLOSE 再排入新 START。
         io_clock: 可控制的 IO 单调时钟。
+        confirm_io_states: 回放稳定 DI 变化的测试工具。
 
     Returns:
         返回示例：
@@ -912,13 +914,13 @@ async def test_io_interruption_targets_cycle_created_by_queued_start(
         runtime.config, modbus_poll_interval_ms=1, modbus_reconnect_interval_ms=1,
     )
     if previous_cycle_pending_close:
-        await runtime.handle_io_states([False])
+        await confirm_io_states(runtime, [False])
     else:
         machine.cycle_contexts.clear()
         machine.active_cycle_id = None
         machine.frequency_adapter.active_cycle_id = None
         runtime.io_previous_states = {0: False}
-    await runtime.handle_io_states([True])
+    await confirm_io_states(runtime, [True])
 
     # 连续断线两次后恢复 CLOSED，整个读取过程不启动机器 worker。
     readings = iter((None, None, [False]))
@@ -980,7 +982,14 @@ async def test_io_interruption_targets_cycle_created_by_queued_start(
             assert "IO 通信中断" not in previous_cycle.errors
         if new_context.failure_audit_task is not None:
             await new_context.failure_audit_task
-        runtime.database.save_abnormal_event.assert_called_once()
+
+        # 核对系统中断和新周期中断各保存一条异常。
+        await asyncio.gather(*runtime.io_interruption_tasks)
+        audit_calls = runtime.database.save_abnormal_event.call_args_list
+        assert len(audit_calls) == 2
+        assert [
+            audit_call.kwargs.get("cycle_id") for audit_call in audit_calls
+        ] == [None, new_cycle_id]
         assert runtime.failure is None
         assert runtime.shutdown_task is None
         assert runtime.accepting_signals
@@ -997,6 +1006,7 @@ async def test_io_interruption_targets_cycle_created_by_queued_start(
 @pytest.mark.parametrize("interruption", [EventType.CYCLE_TIMEOUT, EventType.IO_INTERRUPTED])
 async def test_queued_physical_close_resets_interrupted_cycle(
     reset_runtime: SystemRuntime, stop_mode: str, interruption: EventType,
+    confirm_io_states,
 ) -> None:
     """确认中断后的同轮真实 CLOSE 解除复位等待并受理下一次 DI 启动。
 
@@ -1004,6 +1014,7 @@ async def test_queued_physical_close_resets_interrupted_cycle(
         reset_runtime: 使用真实 DI 入口及 FIFO 的单机运行时。
         stop_mode: 立即停流、延迟停流或停流期间重新建立 IO 基线。
         interruption: 先于真实 CLOSE 排队的周期中断事件。
+        confirm_io_states: 回放稳定 DI 变化的测试工具。
 
     Returns:
         返回示例：
@@ -1061,8 +1072,8 @@ async def test_queued_physical_close_resets_interrupted_cycle(
         if stop_mode == "reconnected":
             # 停流期间重新读到 OPEN，下一次下降沿仍属于尚未释放的现场轮。
             runtime.io_previous_states.clear()
-            await runtime.handle_io_states([True])
-        closing = asyncio.create_task(runtime.handle_io_states([False]))
+            await confirm_io_states(runtime, [True])
+        closing = asyncio.create_task(confirm_io_states(runtime, [False]))
         await asyncio.wait_for(close_queued.wait(), 1)
         assert machine.queue.qsize() == (1 if delayed_stop else 2)
         if listener is None:
@@ -1080,7 +1091,7 @@ async def test_queued_physical_close_resets_interrupted_cycle(
         runtime.database.save_abnormal_event.assert_called_once()
 
         # 下一个真实上升沿立即创建新轮，不需要额外 CLOSE。
-        await runtime.handle_io_states([True])
+        await confirm_io_states(runtime, [True])
         await asyncio.wait_for(machine.queue.join(), 1)
         assert machine.active_cycle_id != old.cycle_id
         assert machine.active_cycle_id is not None
@@ -1165,11 +1176,15 @@ async def test_old_close_does_not_reset_new_physical_cycle(
 
 
 @pytest.mark.asyncio
-async def test_queued_di_cycles_keep_fifo_and_close_the_correct_cycle(reset_runtime):
+async def test_queued_di_cycles_keep_fifo_and_close_the_correct_cycle(
+    reset_runtime,
+    confirm_io_states,
+):
     """验证连续启停按 FIFO 执行，排队中的 CLOSE 关闭对应的新周期。
 
     Args:
         reset_runtime: 使用真实机器业务和测试相机的运行时。
+        confirm_io_states: 回放稳定 DI 变化的测试工具。
 
     Returns:
         返回示例：
@@ -1203,12 +1218,12 @@ async def test_queued_di_cycles_keep_fifo_and_close_the_correct_cycle(reset_runt
     listener = asyncio.create_task(machine.listen_events())
     try:
         # 首轮关闭阻塞时继续投递下一轮 START 和 CLOSE。
-        await runtime.handle_io_states([True])
-        await runtime.handle_io_states([False])
+        await confirm_io_states(runtime, [True])
+        await confirm_io_states(runtime, [False])
         await asyncio.wait_for(first_close_entered.wait(), 1)
         first_cycle = machine.active_cycle
-        await asyncio.wait_for(runtime.handle_io_states([True]), 1)
-        await asyncio.wait_for(runtime.handle_io_states([False]), 1)
+        await asyncio.wait_for(confirm_io_states(runtime, [True]), 1)
+        await asyncio.wait_for(confirm_io_states(runtime, [False]), 1)
         assert machine.queue.qsize() == 2
         assert machine.active_cycle is first_cycle
         machine.camera.start_capture.assert_called_once()

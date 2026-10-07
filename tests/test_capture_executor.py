@@ -80,7 +80,10 @@ def capture_runtime(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         "src.runtime.system_runtime.ModbusClient",
-        Mock(return_value=Mock(disconnect=AsyncMock())),
+        Mock(return_value=Mock(
+            read_discrete_inputs=AsyncMock(return_value=[False, False]),
+            disconnect=AsyncMock(),
+        )),
     )
 
     # 暂停自动 DI 读取，由测试提交现场状态。
@@ -92,12 +95,14 @@ def capture_runtime(tmp_path, monkeypatch):
 async def test_busy_default_executor_does_not_delay_parallel_capture(
     capture_runtime,
     monkeypatch,
+    confirm_io_states,
 ):
     """默认池被保存占满时并行开始双机采集，并等待停流后释放采集线程。
 
     Args:
         capture_runtime: 使用模拟硬件的双机运行时。
         monkeypatch: pytest 提供的替换工具。
+        confirm_io_states: 回放稳定 DI 变化的测试工具。
 
     Returns:
         返回示例：
@@ -197,8 +202,8 @@ async def test_busy_default_executor_does_not_delay_parallel_capture(
             machine.camera.sdk_camera.stop_grabbing.side_effect = stop_stream
 
         # 先建立关闭基线，再让两个 DI 同时 START。
-        await runtime.handle_io_states([False, False])
-        await runtime.handle_io_states([True, True])
+        await confirm_io_states(runtime, [False, False])
+        await confirm_io_states(runtime, [True, True])
         await asyncio.wait_for(
             asyncio.gather(*(entered.wait() for entered in capture_entered.values())), 2
         )

@@ -9,12 +9,14 @@ from src.config_util import AppConfig, load_config
 
 
 @pytest.mark.parametrize("confirmation_ms", [None, 250])
-def test_io_failure_defaults_and_yaml_loading(tmp_path, confirmation_ms):
-    """验证 IO 确认期限可从 YAML 设置，旧配置使用新的默认参数。
+@pytest.mark.parametrize("parameter", ["io_failure_confirm_ms", "di_debounce_ms"])
+def test_io_timing_defaults_and_yaml_loading(tmp_path, confirmation_ms, parameter):
+    """验证 IO 确认与去抖期限可从 YAML 设置，旧配置使用默认参数。
 
     Args:
         tmp_path: pytest 临时目录。
         confirmation_ms: YAML 中的确认期限，None 表示未提供该字段。
+        parameter: IO 中断确认或 DI 去抖配置字段。
 
     Returns:
         返回示例：
@@ -26,24 +28,29 @@ def test_io_failure_defaults_and_yaml_loading(tmp_path, confirmation_ms):
         "camera:\n  mvs_development_directory: sdk\n"
     )
     if confirmation_ms is not None:
-        configuration_text += f"io:\n  io_failure_confirm_ms: {confirmation_ms}\n"
+        configuration_text += f"io:\n  {parameter}: {confirmation_ms}\n"
     (tmp_path / "config.yaml").write_text(configuration_text, encoding="utf-8")
 
     # 从正式配置入口核对自定义期限和缺省通信参数。
     configuration = load_config(tmp_path)
-    expected_confirmation_ms = 1000 if confirmation_ms is None else confirmation_ms
-    assert configuration.io_failure_confirm_ms == expected_confirmation_ms
+    default_ms = 150 if parameter == "di_debounce_ms" else 1000
+    expected_confirmation_ms = (
+        default_ms if confirmation_ms is None else confirmation_ms
+    )
+    assert getattr(configuration, parameter) == expected_confirmation_ms
     assert configuration.modbus_timeout_seconds == 0.5
     assert configuration.modbus_poll_interval_ms == 50
 
 
 @pytest.mark.parametrize("confirmation_ms", [0, -1, True, "1000"])
-def test_io_failure_confirmation_rejects_invalid_values(tmp_path, confirmation_ms):
-    """验证 IO 中断确认期限拒绝非正数和无效数值类型。
+@pytest.mark.parametrize("parameter", ["io_failure_confirm_ms", "di_debounce_ms"])
+def test_io_timing_rejects_invalid_values(tmp_path, confirmation_ms, parameter):
+    """验证 IO 确认与去抖期限拒绝非正数和无效数值类型。
 
     Args:
         tmp_path: pytest 临时目录。
-        confirmation_ms: 无效的 IO 中断确认期限。
+        confirmation_ms: 无效的 IO 确认或 DI 去抖期限。
+        parameter: IO 中断确认或 DI 去抖配置字段。
 
     Returns:
         返回示例：
@@ -54,11 +61,11 @@ def test_io_failure_confirmation_rejects_invalid_values(tmp_path, confirmation_m
         database_path=tmp_path / "data.sqlite3",
         evidence_directory=tmp_path / "evidence",
         mvs_development_directory=tmp_path,
-        io_failure_confirm_ms=confirmation_ms,
+        **{parameter: confirmation_ms},
     )
 
     # 复用正式配置校验流程检查数值类型和范围。
-    with pytest.raises(ValueError, match="io_failure_confirm_ms"):
+    with pytest.raises(ValueError, match=parameter):
         configuration.validate()
 
 
@@ -81,6 +88,8 @@ def test_io_failure_confirmation_rejects_invalid_values(tmp_path, confirmation_m
         ("io", "modbus_reconnect_interval_ms", ".inf"),
         ("io", "io_failure_confirm_ms", ".nan"),
         ("io", "io_failure_confirm_ms", ".inf"),
+        ("io", "di_debounce_ms", ".nan"),
+        ("io", "di_debounce_ms", ".inf"),
         ("io", "modbus_timeout_seconds", ".nan"),
         ("io", "modbus_timeout_seconds", ".inf"),
         ("io", "modbus_timeout_seconds", "-.inf"),

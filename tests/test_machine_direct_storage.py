@@ -3728,11 +3728,15 @@ def record_audit_started(database: Database) -> asyncio.Event:
 
 
 @pytest.mark.asyncio
-async def test_locked_failure_audit_does_not_block_other_machine_io(tmp_path: Path) -> None:
+async def test_locked_failure_audit_does_not_block_other_machine_io(
+    tmp_path: Path,
+    confirm_io_states,
+) -> None:
     """确认失败审计等待真实 SQLite 写锁时，另一台机器仍能收到完整启停信号。
 
     Args:
         tmp_path: pytest 提供的临时目录。
+        confirm_io_states: 回放稳定 DI 变化的测试工具。
 
     Returns:
         返回示例：
@@ -3791,8 +3795,11 @@ async def test_locked_failure_audit_does_not_block_other_machine_io(tmp_path: Pa
         assert read_abnormal_events(runtime.database) == []
 
         # 同份 DI 先关闭首台机器再启动第二台，随后关闭第二台。
-        await asyncio.wait_for(runtime.handle_io_states([False, True]), timeout=0.25)
-        await asyncio.wait_for(runtime.handle_io_states([False, False]), timeout=0.25)
+        await asyncio.wait_for(confirm_io_states(runtime, [False, True]), timeout=0.25)
+        await asyncio.wait_for(confirm_io_states(runtime, [False, False]), timeout=0.25)
+
+        # 等待第二台机器消费已入队的启停信号。
+        await asyncio.wait_for(other_machine.queue.join(), timeout=0.25)
         other_camera.start_capture.assert_called_once()
         other_closed.assert_called_once()
         assert other_machine.active_cycle is None

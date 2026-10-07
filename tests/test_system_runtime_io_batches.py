@@ -161,6 +161,7 @@ async def test_slow_first_capture_stop_does_not_delay_other_machine(
     batch_runtime,
     signal_source,
     io_clock,
+    confirm_io_states,
 ):
     """确认同批 CLOSE 或断线中断不会被第一台机器的停流等待阻塞。
 
@@ -168,6 +169,7 @@ async def test_slow_first_capture_stop_does_not_delay_other_machine(
         batch_runtime: 带两个活动周期的运行时。
         signal_source: 正常 DI 下降沿或 IO 断线。
         io_clock: 可控制的 IO 单调时钟。
+        confirm_io_states: 回放稳定 DI 变化的测试工具。
 
     Returns:
         None  # 第二台机器及时停止归集频率，关闭后的读数没有进入最终结果
@@ -214,7 +216,7 @@ async def test_slow_first_capture_stop_does_not_delay_other_machine(
     try:
         # 从真实 DI 批次入口或 IO 断线入口产生两个关闭信号。
         if signal_source == "physical_close":
-            batch_task = asyncio.create_task(runtime.handle_io_states([False, False]))
+            batch_task = asyncio.create_task(confirm_io_states(runtime, [False, False]))
         else:
             runtime.modbus_client = Mock(
                 read_discrete_inputs=AsyncMock(side_effect=read_failed_states),
@@ -408,11 +410,13 @@ async def test_io_recovery_baseline_follows_interruption_without_waiting_for_sto
 @pytest.mark.asyncio
 async def test_di_queue_overflow_isolates_without_waiting_for_slow_machine(
     batch_runtime,
+    io_clock,
 ):
     """验证首机关闭阻塞且队列溢出后，后续 DI 仍能启动另一台机器。
 
     Args:
         batch_runtime: 每机队列容量为一的真实运行时。
+        io_clock: 可控制的 IO 单调时钟。
 
     Returns:
         返回示例：
@@ -468,10 +472,11 @@ async def test_di_queue_overflow_isolates_without_waiting_for_slow_machine(
         """
         nonlocal read_count
         read_count += 1
-        if read_count == 1:
+        io_clock.monotonic.return_value += 0.2
+        if read_count <= 2:
             return [False, False]
         await close_entered.wait()
-        return [read_count == 2, read_count >= 4]
+        return [read_count <= 4, read_count >= 6]
 
     # 启动真实 DI 和机器 worker，并持有测试设备锁。
     runtime.modbus_client = Mock(
@@ -491,12 +496,12 @@ async def test_di_queue_overflow_isolates_without_waiting_for_slow_machine(
     )
     worker_tasks = list(runtime.worker_tasks)
     try:
-        # 首机相机仍阻塞时，第四轮 DI 已被读取且第二台启动已执行。
+        # 首机相机仍阻塞时，第二台的稳定 START 已执行。
         await asyncio.wait_for(second_started.wait(), 1)
         reason = "机器事件队列已满 machine_id=1"
         assert first_machine.machine_failure_reason == reason
         assert not close_release.is_set()
-        assert read_count >= 4
+        assert read_count >= 7
         assert runtime.failure is None
         assert runtime.shutdown_task is None
         assert runtime.accepting_signals
@@ -540,12 +545,14 @@ async def test_di_queue_overflow_isolates_without_waiting_for_slow_machine(
 @pytest.mark.parametrize("overflow_machine_id", ["1", "2"])
 async def test_di_batch_overflow_continues_other_machines_and_updates_baseline(
     batch_runtime, overflow_machine_id,
+    confirm_io_states,
 ):
     """验证首台或中间机器队列满不打断批次，已观察到的基线正常推进。
 
     Args:
         batch_runtime: 每机队列容量为一的三机运行时。
         overflow_machine_id: 预先填满队列的机器编号。
+        confirm_io_states: 回放稳定 DI 变化的测试工具。
 
     Returns:
         返回示例：
@@ -559,7 +566,7 @@ async def test_di_batch_overflow_continues_other_machines_and_updates_baseline(
     runtime.notify_system_failure = Mock()
     try:
         # 投递不中断，故障机和正常机器的已观察状态均更新。
-        await runtime.handle_io_states([True, True, False])
+        await confirm_io_states(runtime, [True, True, False])
         failed_machine = runtime.machines[overflow_machine_id]
         assert failed_machine.event_queue_failed
         assert runtime.failure is None
@@ -569,7 +576,7 @@ async def test_di_batch_overflow_continues_other_machines_and_updates_baseline(
         runtime.notify_system_failure.assert_not_called()
 
         # 再次读取同样电平不会重复投递或使正常机器溢出。
-        await runtime.handle_io_states([True, True, False])
+        await confirm_io_states(runtime, [True, True, False])
         for machine_id, machine in runtime.machines.items():
             event = machine.queue.get_nowait()
             machine.queue.task_done()
@@ -588,11 +595,15 @@ async def test_di_batch_overflow_continues_other_machines_and_updates_baseline(
 
 
 @pytest.mark.asyncio
-async def test_worker_failure_after_enqueue_reaches_system_failure(batch_runtime):
+async def test_worker_failure_after_enqueue_reaches_system_failure(
+    batch_runtime,
+    confirm_io_states,
+):
     """确认 DI 投递结束后的机器异常仍进入系统故障流程。
 
     Args:
         batch_runtime: 两机 DI 运行时。
+        confirm_io_states: 回放稳定 DI 变化的测试工具。
 
     Returns:
         None  # 原始错误保留在系统故障中，批次发送任务已经全部结束
@@ -640,7 +651,7 @@ async def test_worker_failure_after_enqueue_reaches_system_failure(batch_runtime
         asyncio.create_task(runtime.run_worker(f"machine-{machine_id}", machine.listen_events))
         for machine_id, machine in runtime.machines.items()
     ]
-    batch_worker = asyncio.create_task(runtime.handle_io_states([False, False]))
+    batch_worker = asyncio.create_task(confirm_io_states(runtime, [False, False]))
     try:
         # 两台机器仍在处理时，DI 已完成投递并更新边沿基线。
         await asyncio.wait_for(batch_worker, 1)
@@ -676,12 +687,17 @@ async def test_worker_failure_after_enqueue_reaches_system_failure(batch_runtime
 @pytest.mark.parametrize(
     "slow_signal", [EventType.MACHINE_STARTED, EventType.MACHINE_CLOSED]
 )
-async def test_next_di_read_continues_during_machine_signal(batch_runtime, slow_signal):
+async def test_next_di_read_continues_during_machine_signal(
+    batch_runtime,
+    slow_signal,
+    io_clock,
+):
     """验证首机启停阻塞期间，下一轮 DI 仍能发现并投递另一台的启动。
 
     Args:
         batch_runtime: 两台使用真实 FIFO 的机器运行时。
         slow_signal: 首机需要暂停的 START 或 CLOSE。
+        io_clock: 可控制的 IO 单调时钟。
 
     Returns:
         返回示例：
@@ -732,7 +748,8 @@ async def test_next_di_read_continues_during_machine_signal(batch_runtime, slow_
         """
         nonlocal read_count
         read_count += 1
-        if read_count == 1:
+        io_clock.monotonic.return_value += 0.2
+        if read_count <= 2:
             return [first_state, False]
         await first_entered.wait()
         return [first_state, True]
@@ -764,11 +781,15 @@ async def test_next_di_read_continues_during_machine_signal(batch_runtime, slow_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("batch_runtime", [(1, 2, 3)], indirect=True)
-async def test_mixed_di_batch_returns_after_all_events_are_queued(batch_runtime):
+async def test_mixed_di_batch_returns_after_all_events_are_queued(
+    batch_runtime,
+    confirm_io_states,
+):
     """验证三台机器的混合启停信号入队后立即返回。
 
     Args:
         batch_runtime: 三台尚未启动 worker 的机器运行时。
+        confirm_io_states: 回放稳定 DI 变化的测试工具。
 
     Returns:
         返回示例：
@@ -778,7 +799,7 @@ async def test_mixed_di_batch_returns_after_all_events_are_queued(batch_runtime)
     runtime = batch_runtime
     runtime.io_previous_states = {0: True, 1: False, 2: True}
     original_tasks = asyncio.all_tasks()
-    await asyncio.wait_for(runtime.handle_io_states([False, True, False]), 1)
+    await asyncio.wait_for(confirm_io_states(runtime, [False, True, False]), 1)
 
     # 核对各机独立收到无回执的现场信号。
     expected_types = [
@@ -802,12 +823,17 @@ async def test_mixed_di_batch_returns_after_all_events_are_queued(batch_runtime)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("application_exit", [False, True])
-async def test_stop_reclaims_di_and_machine_workers(batch_runtime, application_exit):
+async def test_stop_reclaims_di_and_machine_workers(
+    batch_runtime,
+    application_exit,
+    io_clock,
+):
     """验证启停投递解耦后，系统停止仍回收 DI 和各机 worker。
 
     Args:
         batch_runtime: 使用真实监听任务和停止流程的运行时。
         application_exit: 是否通过应用退出跳过正常周期排空等待。
+        io_clock: 可控制的 IO 单调时钟。
 
     Returns:
         返回示例：
@@ -853,7 +879,8 @@ async def test_stop_reclaims_di_and_machine_workers(batch_runtime, application_e
         """
         nonlocal read_count
         read_count += 1
-        if read_count == 1:
+        io_clock.monotonic.return_value += 0.2
+        if read_count <= 2:
             return [False, False]
         next_read_entered.set()
         await asyncio.Event().wait()
