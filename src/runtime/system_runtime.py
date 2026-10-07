@@ -11,7 +11,7 @@ from pathlib import Path
 from src.runtime.hardware_lock import HardwareOwnershipLock
 from datetime import datetime, timezone
 
-from src.logging_config import summarize_log_reason
+from src.logging_config import format_exception_traceback, summarize_log_reason
 from src.camera.camera import Camera
 from src.camera.hikrobot_sdk import MvsError, load_mvs_sdk
 from src.config_util import AppConfig, MachineConfig, validate_io_configuration
@@ -82,6 +82,9 @@ class SystemRuntime:
         self.notify_system_failure: Callable[[], None] | None = None
         self.failure_event = asyncio.Event()
         self.shutdown_task: asyncio.Task[None] | None = None
+
+        # 登记普通系统首因的后台异常保存任务。
+        self.system_failure_audit_task: asyncio.Task[None] | None = None
 
         # 保存跨线程停止标志。
         self.stop_requested = threading.Event()
@@ -1022,15 +1025,42 @@ class SystemRuntime:
             machine.background_audit_tasks.add(audit_task)
             audit_task.add_done_callback(machine.handle_background_audit_finished)
 
+    async def save_system_failure(self, error: Exception, create_time: float) -> None:
+        """后台保存普通系统首因，保存失败时保留原始系统故障。
+
+        Args:
+            error: 首次导致监测失败或停止的普通系统异常。
+            create_time: 系统确认首次故障时固定的 Unix 时间戳。
+
+        Returns:
+            返回示例：
+                None  # 首因已保存，或保存错误已登记为附加诊断
+        """
+        # 将系统首因写入现有异常事件表。
+        try:
+            await run_blocking_operation(
+                self.database.save_abnormal_event,
+                str(error),
+                create_time=create_time,
+                machine_id="",
+                cycle_id=None,
+                detail=f"系统故障；error_type={type(error).__name__}",
+                traceback_text=format_exception_traceback(error),
+            )
+        except Exception as audit_error:
+            # 将保存失败登记为后续错误。
+            logger.exception("系统故障异常记录保存失败")
+            self.handle_system_failure(audit_error)
+
     def handle_system_failure(self, error: Exception) -> None:
-        """保存故障、关闭信号入口并安排整个应用退出。
+        """登记系统首因和缺失的异常记录，关闭信号入口并安排资源释放。
 
         Args:
             error: 相机或后台任务抛出的异常。
 
         Returns:
             返回示例：
-                None  # 故障已记录，资源清理任务已安排
+                None  # 首因和审计任务已登记，资源清理任务已安排
         """
         # 忽略重复上报的原始故障，避免将其记为资源清理失败。
         if error is self.failure:
@@ -1042,6 +1072,22 @@ class SystemRuntime:
         # 保存首次故障，后续错误追加到资源清理记录。
         if self.failure is None:
             self.failure = error
+
+            # 固定首次系统故障的确认时间。
+            create_time = time.time()
+
+            # 检查当前故障是否已由机器周期保存。
+            cycle_failure_audited = any(
+                machine.audited_system_error is error
+                for machine in self.machines.values()
+            )
+
+            # 普通系统首因在后台保存，OCR 沿用专门审计。
+            if not isinstance(error, OcrProcessError) and not cycle_failure_audited:
+                self.system_failure_audit_task = asyncio.create_task(
+                    self.save_system_failure(error, create_time)
+                )
+
             # 在 OCR 故障日志中记录执行阶段和对应周期。
             if isinstance(error, OcrProcessError):
                 operation_name = "OCR识别"
@@ -1351,6 +1397,10 @@ class SystemRuntime:
         for machine in self.machines.values():
             machine.discard_pending_events()
 
+        # 等待普通系统首因保存完成后再关闭共享 SDK。
+        if self.system_failure_audit_task is not None:
+            await self.system_failure_audit_task
+
         # 关闭相机驱动与共享 SDK。
         try:
             if self.camera_sdk is not None:
@@ -1361,6 +1411,10 @@ class SystemRuntime:
             self.cleanup_failed = True
             self.handle_system_failure(error)
         finally:
+            # 等待 SDK 关闭阶段的首次故障完成审计。
+            if self.system_failure_audit_task is not None:
+                await self.system_failure_audit_task
+
             # 关闭本地记录库。
             try:
                 self.database.close()
@@ -1368,6 +1422,10 @@ class SystemRuntime:
                 # 记录关闭记录库失败并登记故障。
                 logger.exception("关闭本地记录库失败")
                 self.handle_system_failure(error)
+
+                # 等待数据库关闭时首次出现的系统故障完成审计。
+                if self.system_failure_audit_task is not None:
+                    await self.system_failure_audit_task
 
             # 全部硬件与存储清理完成后释放跨进程设备锁。
             if not self.cleanup_failed:

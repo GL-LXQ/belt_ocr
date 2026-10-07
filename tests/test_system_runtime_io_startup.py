@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from src.camera.hikrobot_sdk import MvsError
 from src.config_util import AppConfig
 from src.runtime.hardware_lock import HardwareOwnershipLock
 from src.runtime.runtime_host import RuntimeHost
@@ -279,6 +280,14 @@ async def test_di_startup_failure_cleans_resources_and_allows_retry(
         assert "Modbus" in environment.host.failure_summary
         environment.host.mark_running.assert_not_called()
 
+        # 系统启动首因已保存为没有机器和周期归属的独立异常。
+        events = failed_runtime.database.abnormal_event_repo.list_events()
+        assert len(events) == 1
+        assert events[0]["reason"] == str(failed_runtime.failure)
+        assert events[0]["machine_id"] == ""
+        assert events[0]["cycle_id"] is None
+        assert events[0]["detail"] == "系统故障；error_type=RuntimeError"
+
         # 失败时不开放信号入口，也不保存 DI 基线。
         assert not failed_runtime.has_started
         assert not failed_runtime.accepting_signals
@@ -324,5 +333,38 @@ async def test_di_startup_failure_cleans_resources_and_allows_retry(
         }
         assert environment.host.failure == ""
         restarted_runtime.enqueue_machine_signal.assert_not_awaited()
+    finally:
+        await environment.host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_all_camera_startup_failures_save_system_audit(io_startup_environment):
+    """验证所有相机连接失败时，界面系统故障对应一条系统首因异常。
+
+    Args:
+        io_startup_environment: 隔离外部设备的真实监测启动环境。
+
+    Returns:
+        返回示例：
+            None  # 启动停止完成，系统异常未虚构机器或周期归属
+    """
+    # 让本次启动的所有相机打开操作返回设备错误。
+    environment = io_startup_environment
+    environment.camera_drivers[0].open_camera.side_effect = MvsError("相机连接失败")
+    try:
+        # 等待宿主显示系统故障并完成停止。
+        assert (await environment.host.start()).success
+        await wait_until(lambda: environment.host.task is None)
+        runtime = environment.runtimes[0]
+        assert environment.host.status == "failed"
+        assert str(runtime.failure) == "所有启用机器的相机均连接失败"
+
+        # 只记录整个系统启动失败的首因。
+        events = runtime.database.abnormal_event_repo.list_events()
+        assert len(events) == 1
+        assert events[0]["reason"] == str(runtime.failure)
+        assert events[0]["machine_id"] == ""
+        assert events[0]["cycle_id"] is None
+        assert events[0]["detail"] == "系统故障；error_type=MvsError"
     finally:
         await environment.host.shutdown()
