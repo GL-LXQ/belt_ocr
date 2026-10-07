@@ -25,7 +25,7 @@ camera:
 
   # 按当前相机 MVS 中“线路选择器”的实际值填写，例如 Line2。
   camera_line_selector: Line1
-  camera_line_mode: Strobe
+  camera_line_mode: null  # 线路模式可选；MVS 中 LineMode 不可修改时保持 null。 Strobe
 
   # 按当前 MVS 中用于频闪的 Line Source 实际值填写。
   camera_line_source: ExposureStartActive

@@ -55,7 +55,7 @@ cd ..
 启动前核对 `config/config.yaml`：
 
 - 业务库、运行库、证据目录与 MVS SDK 路径；文件内相对路径以 `config/` 为基准。后端进程开始导入 MVS 绑定后，修改 Development 或 DLL 目录须重启应用，仅停止再启动监测不会切换 SDK；原目录仍可重试加载。
-- 相机曝光、增益和频闪线路／信号源；串口、Modbus 参数和机器到 DI 的映射。仓库值不是现场通用值，启用机器须绑定互不重复的非负整数通道。
+- 相机曝光、增益和频闪线路／信号源；启用频闪须填写 `camera_line_selector` 和 `camera_line_source`。`camera_line_mode` 可选：当前 `Line1` 在 MVS 中模式不可修改，设为 `null` 后跳过 `LineMode` 写入；需要设置模式的线路填写非空字符串，写入失败仍报错。串口、Modbus 参数和机器到 DI 的映射。仓库值不是现场通用值，启用机器须绑定互不重复的非负整数通道。
 - 开发验证使用独立配置与临时数据库，不对现场配置或数据库运行测试。可在启动前用绝对路径环境变量 `BELTVISION_CONFIG_DIR`、`BELTVISION_OCR_CONFIG` 指向操作者选择的独立配置。
 
 Windows 开发版可双击仓库根目录的 `start-desktop.cmd` 启动，或在仓库根目录执行：

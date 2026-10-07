@@ -152,11 +152,15 @@ class AppConfig:
         if type(self.camera_frame_rate_enabled) is not bool:
             raise ValueError("camera_frame_rate_enabled 必须是布尔值。")
 
-        # 启用频闪时检查线路选择、模式和信号源是否已填写。
+        # 已配置的线路模式必须是非空字符串。
+        line_mode = self.camera_line_mode
+        if line_mode is not None:
+            if not isinstance(line_mode, str) or not line_mode.strip():
+                raise ValueError("camera_line_mode 必须是非空字符串或 None。")
+
+        # 启用频闪时检查线路选择和信号源是否已填写。
         if self.camera_strobe_enabled is True:
-            for parameter_name in (
-                "camera_line_selector", "camera_line_mode", "camera_line_source"
-            ):
+            for parameter_name in ("camera_line_selector", "camera_line_source"):
                 parameter_value = getattr(self, parameter_name)
                 if not isinstance(parameter_value, str) or not parameter_value.strip():
                     raise ValueError(f"启用相机频闪时必须配置 {parameter_name}。")

@@ -21,6 +21,9 @@ from src.config_util import AppConfig, load_config
         ("camera_line_selector", None, "camera_line_selector"),
         ("camera_line_source", "  ", "camera_line_source"),
         ("camera_line_mode", "", "camera_line_mode"),
+        ("camera_line_mode", "  ", "camera_line_mode"),
+        ("camera_line_mode", 1, "camera_line_mode"),
+        ("camera_line_mode", True, "camera_line_mode"),
     ],
 )
 def test_camera_configuration_rejects_invalid_values(
@@ -61,25 +64,32 @@ def test_camera_configuration_rejects_invalid_values(
 
 
 @pytest.mark.parametrize("frame_rate_enabled", [False, True, None])
+@pytest.mark.parametrize("line_mode", [None, "Strobe"])
 def test_camera_configuration_loads_public_parameters(
     tmp_path: Path,
     frame_rate_enabled: bool | None,
+    line_mode: str | None,
 ) -> None:
     """确认现场配置填写线路值后生成完整公共相机参数。
 
     Args:
         tmp_path: pytest 提供的临时目录。
         frame_rate_enabled: 帧率控制开关，None 表示省略配置项。
+        line_mode: 可选线路模式，None 表示保留相机的固定模式。
 
     Returns:
         返回示例：
             None  # YAML 中的公共相机参数已进入 AppConfig
     """
-    # 读取仓库配置并填入测试用线路枚举值。
+    # 读取仓库的公共相机配置。
     source_path = Path(__file__).resolve().parents[1] / "config" / "config.yaml"
     configuration_document = yaml.safe_load(source_path.read_text(encoding="utf-8"))
     camera_settings = configuration_document["camera"]
-    camera_settings["camera_line_selector"] = "Line2"
+
+    # 分别配置固定模式的 Line1 和需要写入模式的 Line2。
+    line_selector = "Line1" if line_mode is None else "Line2"
+    camera_settings["camera_line_selector"] = line_selector
+    camera_settings["camera_line_mode"] = line_mode
     camera_settings["camera_line_source"] = "ExposureStartActive"
 
     # 分别写入帧率开关或省略配置项以验证默认关闭。
@@ -96,8 +106,8 @@ def test_camera_configuration_loads_public_parameters(
     assert configuration.camera_exposure_time_us == 80.0
     assert configuration.camera_gain == 0.0
     assert configuration.camera_frame_rate_enabled is (frame_rate_enabled is True)
-    assert configuration.camera_line_selector == "Line2"
-    assert configuration.camera_line_mode == "Strobe"
+    assert configuration.camera_line_selector == line_selector
+    assert configuration.camera_line_mode == line_mode
     assert configuration.camera_line_source == "ExposureStartActive"
     assert configuration.camera_strobe_enabled is True
 

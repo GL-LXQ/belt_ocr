@@ -60,11 +60,16 @@ def create_camera_sdk() -> tuple[MvsSdk, Mock]:
 
 
 @pytest.mark.parametrize("frame_rate_enabled", [False, True])
-def test_open_camera_writes_parameters_in_order(frame_rate_enabled: bool) -> None:
+@pytest.mark.parametrize("line_mode", [None, "Strobe"])
+def test_open_camera_writes_parameters_in_order(
+    frame_rate_enabled: bool,
+    line_mode: str | None,
+) -> None:
     """确认相机在取流前依次写入公共图像和频闪参数。
 
     Args:
         frame_rate_enabled: 本次相机帧率控制开关。
+        line_mode: 可选线路模式，None 时不写入 LineMode。
 
     Returns:
         返回示例：
@@ -72,23 +77,31 @@ def test_open_camera_writes_parameters_in_order(frame_rate_enabled: bool) -> Non
     """
     # 打开测试相机并应用完整运行参数。
     sdk, handle = create_camera_sdk()
+    line_selector = "Line1" if line_mode is None else "Line2"
     camera = sdk.open_camera(
         "camera-1",
         pixel_format="Mono8",
         exposure_time_us=80.0,
         gain=0.0,
-        line_selector="Line2",
-        line_mode="Strobe",
+        line_selector=line_selector,
+        line_mode=line_mode,
         line_source="ExposureStartActive",
         strobe_enabled=True,
         frame_rate_enabled=frame_rate_enabled,
     )
 
-    # 核对参数节点的写入内容与完整顺序。
+    # 收集本次参数节点写入记录。
     parameter_calls = [
         handle_call for handle_call in handle.mock_calls
         if handle_call[0].startswith("MV_CC_Set")
     ]
+
+    # 生成可选线路模式的预期调用。
+    line_mode_calls = []
+    if line_mode is not None:
+        line_mode_calls.append(call.MV_CC_SetEnumValueByString("LineMode", line_mode))
+
+    # 核对全部参数的写入内容和顺序。
     assert parameter_calls == [
         call.MV_CC_SetEnumValueByString("AcquisitionMode", "Continuous"),
         call.MV_CC_SetEnumValueByString("TriggerMode", "Off"),
@@ -98,8 +111,8 @@ def test_open_camera_writes_parameters_in_order(frame_rate_enabled: bool) -> Non
         call.MV_CC_SetFloatValue("ExposureTime", 80.0),
         call.MV_CC_SetFloatValue("Gain", 0.0),
         call.MV_CC_SetBoolValue("AcquisitionFrameRateEnable", frame_rate_enabled),
-        call.MV_CC_SetEnumValueByString("LineSelector", "Line2"),
-        call.MV_CC_SetEnumValueByString("LineMode", "Strobe"),
+        call.MV_CC_SetEnumValueByString("LineSelector", line_selector),
+        *line_mode_calls,
         call.MV_CC_SetEnumValueByString("LineSource", "ExposureStartActive"),
         call.MV_CC_SetBoolValue("StrobeEnable", True),
         call.MV_CC_SetIntValue("GevSCPSPacketSize", 1500),
@@ -196,6 +209,7 @@ def test_open_camera_preserves_sdk_error_after_cleanup_failure(
 @pytest.mark.parametrize(
     ("method_name", "parameter_name"),
     [
+        ("MV_CC_SetEnumValueByString", "LineMode"),
         ("MV_CC_SetEnumValueByString", "LineSource"),
         ("MV_CC_SetFloatValue", "Gain"),
         ("MV_CC_SetBoolValue", "AcquisitionFrameRateEnable"),
@@ -228,16 +242,16 @@ def test_open_camera_cleans_handle_after_parameter_failure(
 
         Returns:
             返回示例：
-                1  # 指定参数写入失败
+                0x80000106  # 指定参数写入失败
         """
-        return 1 if current_name == parameter_name else 0
+        return 0x80000106 if current_name == parameter_name else 0
 
     getattr(handle, method_name).side_effect = fail_parameter
 
     # 打开相机并核对失败后的资源清理。
     with pytest.raises(
         MvsError,
-        match=f"设置相机参数 {parameter_name} 失败，错误码：0x00000001",
+        match=f"设置相机参数 {parameter_name} 失败，错误码：0x80000106",
     ):
         sdk.open_camera(
             "camera-1",
