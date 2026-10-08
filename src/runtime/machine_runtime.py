@@ -125,6 +125,9 @@ class MachineRuntime:
         self.on_system_failure = on_system_failure
         self.state_changed = state_changed
 
+        # 保存已经成功写入周期异常记录的系统错误。
+        self.audited_system_error: Exception | None = None
+
         # 创建本机事件队列，事件按进入顺序处理。
         self.queue: asyncio.Queue[RuntimeEvent] = asyncio.Queue(
             config.event_queue_capacity
@@ -1221,7 +1224,11 @@ class MachineRuntime:
                 exc_info=(type(audit_error), audit_error, audit_error.__traceback__),
             )
 
-        # 优先上报原始系统故障，避免被异常记录的保存错误覆盖。
+        # 标记已经成功保存的周期系统错误。
+        if system_error is not None and audit_error is None:
+            self.audited_system_error = system_error
+
+        # 优先将原始系统故障交给现有故障入口。
         escalated_error = system_error if system_error is not None else audit_error
         if escalated_error is not None:
             self.on_system_failure(escalated_error)

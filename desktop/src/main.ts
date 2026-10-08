@@ -1,5 +1,8 @@
 import { createApp } from 'vue'
 import { createRouter, createWebHashHistory } from 'vue-router'
+import ElementPlus from 'element-plus'
+import chineseLocale from 'element-plus/es/locale/lang/zh-cn'
+import 'element-plus/dist/index.css'
 import App from './App.vue'
 import RealtimeView from './views/RealtimeView.vue'
 import HistoryView from './views/HistoryView.vue'
@@ -10,7 +13,17 @@ import './style.css'
 const router = createRouter({
   history: createWebHashHistory(),
   routes: [
-    { path: '/', component: RealtimeView, meta: { title: '实时监测', eyebrow: 'LIVE OPERATIONS' } },
+    { path: '/', redirect: '/overview' },
+    {
+      path: '/overview',
+      component: () => import('./views/OverviewView.vue'),
+      meta: { title: '数据总览', eyebrow: 'DETECTION OVERVIEW' },
+    },
+    {
+      path: '/realtime',
+      component: RealtimeView,
+      meta: { title: '实时监测', eyebrow: 'LIVE OPERATIONS' },
+    },
     {
       path: '/history',
       component: HistoryView,
@@ -33,4 +46,5 @@ const router = createRouter({
     },
   ],
 })
-createApp(App).use(router).mount('#app')
+// 注册统一的中文控件并挂载业务路由。
+createApp(App).use(ElementPlus, { locale: chineseLocale }).use(router).mount('#app')

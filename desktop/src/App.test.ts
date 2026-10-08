@@ -10,6 +10,7 @@ import HistoryView from './views/HistoryView.vue'
 import AbnormalView from './views/AbnormalView.vue'
 import MachinesView from './views/MachinesView.vue'
 import ConfigurationView from './views/ConfigurationView.vue'
+import OverviewView from './views/OverviewView.vue'
 import {
   applySnapshot,
   connectRuntime,
@@ -42,7 +43,16 @@ vi.mock('./composables/useRuntime', async (importOriginal) => {
 })
 
 const routes = [
-  { path: '/', component: RealtimeView, meta: { title: '实时监测', eyebrow: 'LIVE OPERATIONS' } },
+  {
+    path: '/overview',
+    component: OverviewView,
+    meta: { title: '数据总览', eyebrow: 'DETECTION OVERVIEW' },
+  },
+  {
+    path: '/realtime',
+    component: RealtimeView,
+    meta: { title: '实时监测', eyebrow: 'LIVE OPERATIONS' },
+  },
   {
     path: '/history',
     component: HistoryView,
@@ -81,7 +91,10 @@ let fetchMock: ReturnType<typeof vi.fn>
  *   }
  */
 async function mountApp(path = '/') {
-  const router = createRouter({ history: createMemoryHistory(), routes })
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/', redirect: '/overview' }, ...routes],
+  })
   await router.push(path)
   await router.isReady()
   const wrapper = mount(App, { attachTo: document.body, global: { plugins: [router] } })
@@ -167,31 +180,14 @@ afterEach(() => {
 })
 
 describe('共享页面标题和导航', () => {
-  it('公共样式统一桌面和窄屏标题间距，实时页不再覆盖位置', () => {
+  it('公共内容区保留统一间距，实时页将剩余高度交给内部滚动', () => {
     const stylesheet = readFileSync(resolve(process.cwd(), 'src/style.css'), 'utf8')
     const appSource = readFileSync(resolve(process.cwd(), 'src/App.vue'), 'utf8')
-    const scopedStyles = appSource.split('<style scoped>')[1].split('</style>')[0]
-
-    // 公共内容区只保留桌面与手机两套间距，所有页面共用完整宽度。
-    const contentRules = [...stylesheet.matchAll(/\.main-content\s*\{([^{}]*)\}/g)]
-    expect(contentRules).toHaveLength(2)
-    expect(contentRules[0][1]).toContain('padding: 12px 24px 20px;')
-    expect(contentRules[0][1]).toContain('max-width: none;')
-    expect(contentRules[1][1].trim()).toBe('padding: 16px;')
-    const precedingMediaRules = [
-      ...stylesheet.slice(0, contentRules[1].index).matchAll(/@media\s*\(([^)]+)\)/g),
-    ]
-    expect(precedingMediaRules.at(-1)?.[1]).toBe('max-width: 680px')
-
-    // 标题间距只有一处声明，实时布局不改变标题或内容区外边距。
-    const headingRules = [...stylesheet.matchAll(/\.page-heading\s*\{([^{}]*)\}/g)]
-    expect(headingRules).toHaveLength(1)
-    expect(headingRules[0][1]).toContain('margin-bottom: 12px;')
-    expect(headingRules[0][1]).toContain('flex: none;')
-    expect(scopedStyles).not.toMatch(
-      /(?:^|[;{])\s*(?:padding|margin|(?:max-|min-)?width)(?:-[\w-]+)?\s*:/m,
-    )
-    expect(scopedStyles).not.toContain('.realtime-workspace .page-heading')
+    expect(stylesheet).toContain('padding: 18px 24px 24px')
+    expect(stylesheet).toContain('@media (max-width: 680px)')
+    expect(stylesheet).toContain('.page-heading')
+    expect(appSource).toContain('<ElMain id="main-content"')
+    expect(appSource).toContain('.realtime-workspace .main-content')
   })
 
   it.each(routes)('$path 只显示一个页面主标题，不保留面包屑或空顶栏', async (route) => {
@@ -214,29 +210,27 @@ describe('共享页面标题和导航', () => {
 
   it('通过侧栏切换所有页面，返回和前进同步主标题与选中项', async () => {
     const { wrapper, router } = await mountApp()
-    expect(wrapper.get('nav[aria-label="主导航"]').findAll('a')).toHaveLength(5)
-    expect(wrapper.find('nav a[href="/images"]').exists()).toBe(false)
-    const selection = wrapper.get('.nav-selection').element
+    expect(router.currentRoute.value.path).toBe('/overview')
+    expect(wrapper.findComponent(OverviewView).exists()).toBe(true)
+    expect(wrapper.get('.el-menu-item.is-active').text()).toBe('数据总览')
+    expect(wrapper.get('.el-menu').findAll('.el-menu-item')).toHaveLength(routes.length)
+    expect(wrapper.find('.el-menu-item[data-navigation-path="/images"]').exists()).toBe(false)
 
     // 逐个点击真实导航链接，不直接修改路由状态。
     for (const route of routes) {
-      await wrapper.get(`nav a[href="${route.path}"]`).trigger('click')
+      await wrapper.get(`.el-menu-item[data-navigation-path="${route.path}"]`).trigger('click')
       await flushPromises()
       expect(router.currentRoute.value.path).toBe(route.path)
       expect(wrapper.get('h1').text()).toBe(route.meta.title)
-      expect(wrapper.findAll('nav .active')).toHaveLength(1)
-      expect(wrapper.get('nav .active').text()).toBe(route.meta.title)
-      expect(wrapper.get('.nav-selection').element).toBe(selection)
-      expect(wrapper.get('.app-navigation').attributes('style')).toContain(
-        `--active-navigation-index: ${routes.indexOf(route)}`,
-      )
+      expect(wrapper.findAll('.el-menu-item.is-active')).toHaveLength(1)
+      expect(wrapper.get('.el-menu-item.is-active').text()).toBe(route.meta.title)
     }
 
     // 返回与前进不重复创建标题或重启实时连接。
     router.back()
     await flushPromises()
     expect(wrapper.get('h1').text()).toBe('机器管理')
-    expect(wrapper.get('nav .active').text()).toBe('机器管理')
+    expect(wrapper.get('.el-menu-item.is-active').text()).toBe('机器管理')
     router.forward()
     await flushPromises()
     expect(wrapper.get('h1').text()).toBe('系统配置')
@@ -261,10 +255,13 @@ describe('共享页面标题和导航', () => {
 
     // 遮罩关闭后仍可重新打开并完成页面导航。
     await toggle.trigger('click')
-    await wrapper.get('button[aria-label="关闭导航"]').trigger('click')
+    const overlay = wrapper.get('[aria-label="关闭导航"]')
+    await overlay.trigger('mousedown')
+    await overlay.trigger('mouseup')
+    await overlay.trigger('click')
     expect(toggle.attributes('aria-expanded')).toBe('false')
     await toggle.trigger('click')
-    await wrapper.get('nav a[href="/machines"]').trigger('click')
+    await wrapper.get('.el-menu-item[data-navigation-path="/machines"]').trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/machines')
     expect(sidebar.classes()).not.toContain('mobile-open')
@@ -273,8 +270,10 @@ describe('共享页面标题和导航', () => {
     // 品牌入口保留首页链接，并在点击时收起菜单。
     await toggle.trigger('click')
     const brand = wrapper.get('a.brand')
-    expect(brand.attributes('href')).toBe('#/')
+    expect(brand.attributes('href')).toBe('/')
     await brand.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/overview')
     expect(sidebar.classes()).not.toContain('mobile-open')
     expect(wrapper.find('.sidebar-scrim').exists()).toBe(false)
   })
@@ -301,7 +300,9 @@ describe('共享页面标题和导航', () => {
     expect(wrapper.findComponent(AbnormalView).exists()).toBe(false)
     expect(wrapper.findComponent(MachinesView).exists()).toBe(false)
     const source = readFileSync(resolve(process.cwd(), 'src/App.vue'), 'utf8')
-    expect(source).toContain('<RouteViewport :route-key="route.path" :live="route.path === \'/\'">')
+    expect(source).toContain(
+      '<RouteViewport :route-key="route.path" :live="route.path === \'/realtime\'">',
+    )
     expect(source).not.toContain('mode="out-in"')
     expect(source).not.toContain('.page-leave-active')
   })
@@ -353,13 +354,13 @@ describe('共享页面标题和导航', () => {
     applySnapshot({ ...snapshot, sequence: 2, running: true, status: 'running' })
     await nextTick()
     expect(status.get('.workspace-chip').text()).toBe('监测已启动')
-    expect(status.get('.workspace-chip .status-dot').classes()).toContain('online')
+    expect(status.get('.workspace-chip').classes()).toContain('el-tag--success')
 
     // 重连期间继续显示上次监测状态和当前连接状态。
     connection.value = 'reconnecting'
     await nextTick()
     expect(status.get('.connection-pill').text()).toBe('正在重连')
-    expect(status.get('.connection-pill').classes()).toContain('disconnected')
+    expect(status.get('.connection-pill').classes()).toContain('el-tag--warning')
     expect(status.get('.workspace-chip').text()).toBe('监测已启动')
 
     // 新快照和连接恢复后，不保留过期的状态文字。
@@ -368,7 +369,7 @@ describe('共享页面标题和导航', () => {
     await nextTick()
     expect(status.get('.workspace-chip').text()).toBe('监测未运行')
     expect(status.get('.connection-pill').text()).toBe('实时连接')
-    expect(status.get('.connection-pill').classes()).not.toContain('disconnected')
+    expect(status.get('.connection-pill').classes()).not.toContain('el-tag--warning')
   })
 })
 
@@ -422,7 +423,7 @@ describe('共享外壳连接生命周期', () => {
 
   it('实时页连接前后保留同一标题与公共内容容器', async () => {
     backendStatus = { phase: 'failed', message: '本地服务尚未启动', retryAllowed: true }
-    const { wrapper } = await mountApp('/')
+    const { wrapper } = await mountApp('/realtime')
     const heading = wrapper.get('.page-heading').element
     const content = wrapper.get('main.main-content').element
     expect(wrapper.get('h1').text()).toBe('实时监测')
@@ -510,7 +511,7 @@ describe('共享外壳连接生命周期', () => {
     const { wrapper } = await mountApp('/machines')
     publishBackendStatus({ payload: { phase: 'stopping', message: '正在保存周期结果' } })
     await nextTick()
-    expect(wrapper.get('.shutdown-banner[role="status"]').text()).toContain('正在保存周期结果')
+    expect(wrapper.get('.shutdown-banner[role="alert"]').text()).toContain('正在保存周期结果')
     expect(wrapper.get('.shutdown-banner').text()).toContain('请保持窗口开启')
 
     // 卸载页面时关闭本次订阅与实时读取。
@@ -564,7 +565,7 @@ describe('跨页面运行告警', () => {
     }
     const { wrapper } = await mountApp('/machines')
     const body = new DOMWrapper(document.body)
-    await body.get('.dialog-actions .primary').trigger('click')
+    await body.get('.dialog-actions .el-button--primary').trigger('click')
     await flushPromises()
 
     // 只更新简短原因和清理状态，核对同一故障不会再次弹窗。
@@ -575,7 +576,7 @@ describe('跨页面运行告警', () => {
       failure_summary: 'OCR 初始化超时',
     })
     await flushPromises()
-    expect(body.find('[role="dialog"]').exists()).toBe(false)
+    expect(body.find('.el-dialog').exists()).toBe(false)
     expect(wrapper.get('.runtime-alert').text()).toContain('OCR 初始化超时且资源释放失败')
   })
 
@@ -592,11 +593,11 @@ describe('跨页面运行告警', () => {
     }
     const { wrapper, router } = await mountApp('/machines')
     const body = new DOMWrapper(document.body)
-    expect(body.findAll('[role="dialog"]')).toHaveLength(1)
-    expect(body.get('.dialog-title').text()).toBe('检测提醒')
-    expect(body.get('[role="dialog"]').text()).toContain('一号皮带机、二号皮带机后台处理未完成')
-    expect(body.get('[role="dialog"]').text()).not.toContain('OCR 忙')
-    await body.get('.dialog-actions .primary').trigger('click')
+    expect(body.findAll('.el-dialog')).toHaveLength(1)
+    expect(body.get('.el-dialog__title').text()).toBe('检测提醒')
+    expect(body.get('.el-dialog').text()).toContain('一号皮带机、二号皮带机后台处理未完成')
+    expect(body.get('.el-dialog').text()).not.toContain('OCR 忙')
+    await body.get('.dialog-actions .el-button--primary').trigger('click')
     await flushPromises()
 
     // 确认后切页及重连保留漏采历史，不重复弹窗。
@@ -609,7 +610,7 @@ describe('跨页面运行告警', () => {
     connection.value = 'connected'
     applySnapshot({ ...snapshot, sequence: 1 }, true)
     await flushPromises()
-    expect(body.find('[role="dialog"]').exists()).toBe(false)
+    expect(body.find('.el-dialog').exists()).toBe(false)
 
     // 容量释放和新周期成功均不表示原皮带已经补测。
     applySnapshot({
@@ -638,7 +639,7 @@ describe('跨页面运行告警', () => {
     })
     await flushPromises()
     expect(wrapper.get('.runtime-alert').text()).toContain('本次监测有未采集记录')
-    expect(body.find('[role="dialog"]').exists()).toBe(false)
+    expect(body.find('.el-dialog').exists()).toBe(false)
     applySnapshot({
       ...snapshot,
       sequence: 3,
@@ -664,9 +665,9 @@ describe('跨页面运行告警', () => {
       machines: [createWarningMachine('1', '一号机', 2), createWarningMachine('2', '二号机', 1)],
     })
     await flushPromises()
-    expect(body.findAll('[role="dialog"]')).toHaveLength(1)
-    expect(body.get('[role="dialog"]').text()).toContain('一号机、二号机后台处理未完成')
-    await body.get('.dialog-actions .primary').trigger('click')
+    expect(body.findAll('.el-dialog')).toHaveLength(1)
+    expect(body.get('.el-dialog').text()).toContain('一号机、二号机后台处理未完成')
+    await body.get('.dialog-actions .el-button--primary').trigger('click')
     await flushPromises()
     expect(wrapper.get('.runtime-alert').text()).toContain('本次监测有未采集记录')
 
@@ -677,9 +678,9 @@ describe('跨页面运行告警', () => {
       machines: [createWarningMachine('1', '一号机', 2), createWarningMachine('2', '二号机', 2)],
     })
     await flushPromises()
-    expect(body.findAll('[role="dialog"]')).toHaveLength(1)
-    expect(body.get('[role="dialog"]').text()).toContain('二号机后台处理未完成')
-    expect(body.get('[role="dialog"]').text()).not.toContain('一号机')
+    expect(body.findAll('.el-dialog')).toHaveLength(1)
+    expect(body.get('.el-dialog').text()).toContain('二号机后台处理未完成')
+    expect(body.get('.el-dialog').text()).not.toContain('一号机')
   })
 
   it('红色替换橙色，清理失败不重弹，starting 保留旧故障，新启动失败再次提醒', async () => {
@@ -699,14 +700,14 @@ describe('跨页面运行告警', () => {
     }
     applySnapshot({ ...failure, sequence: 2 })
     await flushPromises()
-    expect(body.findAll('[role="dialog"]')).toHaveLength(1)
-    expect(body.get('.dialog-title').text()).toBe('监测故障')
-    expect(body.get('[role="dialog"]').text()).toContain(
+    expect(body.findAll('.el-dialog')).toHaveLength(1)
+    expect(body.get('.el-dialog__title').text()).toBe('监测故障')
+    expect(body.get('.el-dialog').text()).toContain(
       'OCR 识别超时，请暂停换带，待资源释放完成后重新启动监测。',
     )
-    expect(body.get('[role="dialog"]').text()).not.toContain('后台处理未完成')
+    expect(body.get('.el-dialog').text()).not.toContain('后台处理未完成')
     expect(wrapper.get('.workspace-chip').text()).toBe('正在停止')
-    await body.get('.dialog-actions .primary').trigger('click')
+    await body.get('.dialog-actions .el-button--primary').trigger('click')
     await flushPromises()
 
     // 同一故障只更新红色提示，不再弹窗，也不补弹期间收到的机器提醒。
@@ -718,7 +719,7 @@ describe('跨页面运行告警', () => {
       machines: [createWarningMachine('1', '一号机', 2)],
     })
     await flushPromises()
-    expect(body.find('[role="dialog"]').exists()).toBe(false)
+    expect(body.find('.el-dialog').exists()).toBe(false)
     expect(wrapper.get('.runtime-alert.error').text()).toContain(
       'OCR 识别超时且资源释放失败，暂不可重启，请暂停换带并查看异常。',
     )
@@ -736,11 +737,11 @@ describe('跨页面运行告警', () => {
     })
     await flushPromises()
     expect(wrapper.find('.runtime-alert.error').exists()).toBe(true)
-    expect(body.find('[role="dialog"]').exists()).toBe(false)
+    expect(body.find('.el-dialog').exists()).toBe(false)
     applySnapshot({ ...failure, sequence: 5, started_at: 'run-2', status: 'failed', machines: [] })
     await flushPromises()
-    expect(body.findAll('[role="dialog"]')).toHaveLength(1)
-    await body.get('.dialog-actions .primary').trigger('click')
+    expect(body.findAll('.el-dialog')).toHaveLength(1)
+    await body.get('.dialog-actions .el-button--primary').trigger('click')
     await flushPromises()
 
     // 只有后续运行真正 running 才移除旧红条。
@@ -763,7 +764,7 @@ describe('跨页面运行告警', () => {
     })
     await flushPromises()
     expect(wrapper.find('.runtime-alert').exists()).toBe(false)
-    expect(body.find('[role="dialog"]').exists()).toBe(false)
+    expect(body.find('.el-dialog').exists()).toBe(false)
   })
 
   it.each(['知道了', '关闭', 'Escape'])(
@@ -771,7 +772,9 @@ describe('跨页面运行告警', () => {
     async (action) => {
       const { wrapper } = await mountApp('/machines')
       const body = new DOMWrapper(document.body)
-      const previousFocus = wrapper.get<HTMLAnchorElement>('.nav-link[href="/machines"]')
+      const previousFocus = wrapper.get<HTMLAnchorElement>(
+        '.el-menu-item[data-navigation-path="/machines"]',
+      )
       previousFocus.element.focus()
       applySnapshot({
         ...snapshot,
@@ -780,20 +783,20 @@ describe('跨页面运行告警', () => {
         machines: [createWarningMachine('1', '一号机', 1)],
       })
       await flushPromises()
-      const dialog = body.get('[role="dialog"]')
+      const dialog = body.get('.el-dialog')
       expect(dialog.element.contains(document.activeElement)).toBe(true)
 
-      // 原 AppDialog 保留 Tab 焦点限制及统一关闭入口。
-      const acknowledgeButton = dialog.get<HTMLButtonElement>('.dialog-actions .primary')
+      // 原 ElDialog 保留 Tab 焦点限制及统一关闭入口。
+      const acknowledgeButton = dialog.get<HTMLButtonElement>('.dialog-actions .el-button--primary')
       acknowledgeButton.element.focus()
       await acknowledgeButton.trigger('keydown', { key: 'Tab' })
       expect(dialog.element.contains(document.activeElement)).toBe(true)
       if (action === 'Escape') await dialog.trigger('keydown', { key: 'Escape' })
-      else if (action === '关闭') await dialog.get('[aria-label="关闭对话框"]').trigger('click')
+      else if (action === '关闭') await dialog.get('.el-dialog__headerbtn').trigger('click')
       else await acknowledgeButton.trigger('click')
       await flushPromises()
       await new Promise((resolve) => setTimeout(resolve, 0))
-      expect(body.find('[role="dialog"]').exists()).toBe(false)
+      expect(body.find('.el-dialog').exists()).toBe(false)
       expect(document.activeElement).toBe(previousFocus.element)
       expect(wrapper.get('.runtime-alert').text()).toContain('本次监测有未采集记录')
       expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/monitoring/'))).toBe(false)
@@ -815,11 +818,11 @@ describe('跨页面运行告警', () => {
     }
     const { wrapper, router } = await mountApp('/machines')
     const body = new DOMWrapper(document.body)
-    expect(body.get('[role="dialog"]').text()).toContain('证据图片写入失败：磁盘空间不足')
-    await body.get('.dialog-actions .secondary').trigger('click')
+    expect(body.get('.el-dialog').text()).toContain('证据图片写入失败：磁盘空间不足')
+    await body.get('.dialog-actions .el-button:not(.el-button--primary)').trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/abnormal')
-    expect(body.find('[role="dialog"]').exists()).toBe(false)
+    expect(body.find('.el-dialog').exists()).toBe(false)
     expect(wrapper.find('.runtime-alert.error').exists()).toBe(true)
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/monitoring/'))).toBe(false)
   })
@@ -835,7 +838,7 @@ describe('跨页面运行告警', () => {
     const { wrapper } = await mountApp('/machines')
     expect(wrapper.get('.workspace-chip').text()).toBe(label)
     expect(wrapper.find('.runtime-alert').exists()).toBe(false)
-    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    expect(document.querySelector('.el-dialog')).toBeNull()
   })
 })
 

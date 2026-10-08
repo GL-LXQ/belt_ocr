@@ -49,7 +49,7 @@ class AppConfig:
     max_cycle_open_ms: int = 60000  # 周期关闭期限，毫秒
     max_inflight_cycles: int = 2  # 单机未完整回收周期容量
     event_queue_capacity: int = 128  # 单机事件队列容量
-    shutdown_timeout_ms: int = 10000  # 退出收尾期限，毫秒
+    shutdown_timeout_ms: int = 30000  # 正常停止等待后台周期的总期限，毫秒
     recovery_database_path: Path | None = None  # 运行库路径覆盖值
     mvs_dll_directory: Path | None = None  # SDK 动态库搜索目录
     modbus_serial_port: str | None = None  # Modbus RTU 串口名称
@@ -194,7 +194,7 @@ def read_configuration_settings(configuration_directory: Path) -> dict:
                 "database_path": Path("D:/belt_ocr/runtime/measurements.sqlite3"),  # 业务库绝对路径
                 "recovery_database_path": Path("D:/belt_ocr/runtime/measurements.recovery.sqlite3"),  # 运行库绝对路径
                 "evidence_directory": Path("D:/belt_ocr/runtime/evidence"),  # 图片绝对目录
-                "shutdown_timeout_ms": 10000,  # 退出期限，毫秒
+                "shutdown_timeout_ms": 30000,  # 正常停止等待期限，毫秒
                 "mvs_development_directory": Path("D:/app/HIK/MVS/Development"),  # SDK 目录
                 "mvs_dll_directory": None,  # 使用默认动态库目录
                 "capture_window_ms": 1000,  # 采集窗口，毫秒
@@ -307,7 +307,7 @@ def load_config(configuration_directory: Path) -> AppConfig:
                 ocr_result_timeout_ms=30000,  # OCR 处理期限
                 max_cycle_open_ms=60000,  # 周期关闭期限
                 event_queue_capacity=128,  # 单机事件队列容量
-                shutdown_timeout_ms=10000,  # 退出收尾期限
+                shutdown_timeout_ms=30000,  # 正常停止等待期限，毫秒
                 recovery_database_path=None,  # 运行库路径覆盖值
                 mvs_dll_directory=None,  # SDK 动态库搜索目录
                 modbus_serial_port=None,  # Modbus RTU 串口名称

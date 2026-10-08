@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onDeactivated, reactive, ref, watch } from 'vue'
-import { ChevronRight, Check, Copy, LoaderCircle } from 'lucide-vue-next'
+import { ArrowRight, Check, CopyDocument, Loading } from '@element-plus/icons-vue'
 import { api, errorText } from '../lib/api'
 import {
   effectiveLines,
@@ -14,9 +14,7 @@ import { useRequest } from '../composables/useRequest'
 import { useRecords } from '../composables/useRecords'
 import RecordFilters from '../components/RecordFilters.vue'
 import StatePanel from '../components/StatePanel.vue'
-import PaginationBar from '../components/PaginationBar.vue'
 import ResultsRegion from '../components/ResultsRegion.vue'
-import AppDialog from '../components/AppDialog.vue'
 import EvidenceViewer from '../components/EvidenceViewer.vue'
 const { filters, machines, data, loading, error, stale, revision, load, search, reset } =
   useRecords()
@@ -163,110 +161,147 @@ async function copyCycleId() {
       >
         <template #feedback>
           <p v-if="data && loading" class="record-update-feedback" role="status">
-            <LoaderCircle class="spin" :size="14" aria-hidden="true" />正在更新，显示上次查询结果
+            <ElIcon class="is-loading" :size="14" aria-hidden="true"><Loading /></ElIcon
+            >正在更新，显示上次查询结果
           </p>
-          <p v-else-if="data && error" class="inline-error record-update-error" role="alert">
+          <ElAlert
+            type="error"
+            :closable="false"
+            v-else-if="data && error"
+            class="record-update-error"
+            role="alert"
+          >
             更新失败，显示上次查询结果：{{ error }}
-            <button class="button ghost small" @click="load()">重新读取</button>
-          </p>
+            <ElButton text size="small" @click="load()">重新读取</ElButton>
+          </ElAlert>
         </template>
-        <div class="table-scroll" tabindex="0" aria-label="周期记录表，可横向滚动">
-          <table class="history-table">
-            <caption class="sr-only">
-              序号、机器、时间、OCR 结果摘要、最终频率、状态与操作
-            </caption>
-            <colgroup>
-              <col class="history-column-number" />
-              <col span="2" />
-              <col class="history-column-summary" />
-              <col span="3" />
-            </colgroup>
-            <thead>
-              <tr>
-                <th scope="col">序号</th>
-                <th scope="col">机器</th>
-                <th scope="col">时间</th>
-                <th scope="col">OCR 结果摘要</th>
-                <th scope="col">最终频率</th>
-                <th scope="col">状态</th>
-                <th scope="col">操作</th>
-              </tr>
-            </thead>
-            <tbody v-if="data?.records.length">
-              <tr v-for="(item, recordIndex) in data.records" :key="item.cycle_id">
-                <!-- 按当前显示结果的分页信息计算连续序号。 -->
-                <td class="history-row-number">
-                  {{ (data.page - 1) * data.page_size + recordIndex + 1 }}
-                </td>
-                <td class="history-machine-name" :title="item.machine_name">
-                  {{ item.machine_name }}
-                </td>
-                <td :title="formatDate(item.finish_time)">
-                  <time>{{ formatDate(item.finish_time) }}</time>
-                </td>
-                <td class="history-record-summary" :title="effectiveLines(item).join('\n')">
-                  {{ summarizeRecord(item) }}
-                </td>
-                <td class="history-frequency">
-                  {{ formatFrequency(item.final_frequency_hz)
-                  }}<template v-if="item.final_frequency_hz != null"> Hz</template>
-                </td>
-                <td class="history-status">
-                  <span class="badge" :class="reviewStatus(item)">{{
-                    reviewLabels[reviewStatus(item)]
-                  }}</span>
-                </td>
-                <td>
-                  <button
-                    class="button ghost small history-view-button"
-                    :aria-label="`查看周期 ${item.cycle_id}`"
-                    :disabled="loading || stale"
-                    @click="selectedId = item.cycle_id"
-                  >
-                    查看 <ChevronRight :size="14" />
-                  </button>
-                </td>
-              </tr>
-            </tbody>
-            <tbody v-else>
-              <tr>
-                <td colspan="7" class="history-status-cell">
-                  <StatePanel
-                    :loading="loading && !data"
-                    :error="data ? '' : error"
-                    :empty="Boolean(data && !data.records.length)"
-                    :title="stale ? '上次查询没有历史记录' : '当前条件下没有历史记录'"
-                    @retry="load()"
-                  />
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <template #footer>
-          <PaginationBar
-            v-if="data"
-            :page="data.page"
-            :disabled="stale"
-            :pages="data.total_pages"
-            :total="data.total"
-            :loading="loading"
-            @change="load"
+        <ElTable
+          :data="data?.records ?? []"
+          row-key="cycle_id"
+          class="history-table"
+          aria-label="周期记录表"
+        >
+          <ElTableColumn label="序号" width="64" align="center" class-name="history-row-number">
+            <template #default="{ $index }">{{
+              ((data?.page ?? 1) - 1) * (data?.page_size ?? 20) + $index + 1
+            }}</template>
+          </ElTableColumn>
+          <ElTableColumn
+            prop="machine_name"
+            label="机器"
+            min-width="130"
+            show-overflow-tooltip
+            class-name="history-machine-name"
           />
+          <ElTableColumn label="时间" min-width="180">
+            <template #default="{ row: item }"
+              ><time>{{ formatDate(item.finish_time) }}</time></template
+            >
+          </ElTableColumn>
+          <ElTableColumn
+            label="OCR 结果摘要"
+            min-width="220"
+            show-overflow-tooltip
+            class-name="history-record-summary"
+          >
+            <template #default="{ row: item }"
+              ><span :title="effectiveLines(item).join('\n')">{{
+                summarizeRecord(item)
+              }}</span></template
+            >
+          </ElTableColumn>
+          <ElTableColumn
+            label="最终频率"
+            min-width="125"
+            align="right"
+            class-name="history-frequency"
+          >
+            <template #default="{ row: item }"
+              >{{ formatFrequency(item.final_frequency_hz)
+              }}<template v-if="item.final_frequency_hz != null"> Hz</template></template
+            >
+          </ElTableColumn>
+          <ElTableColumn label="状态" width="110" align="center" class-name="history-status">
+            <template #default="{ row: item }"
+              ><ElTag
+                disable-transitions
+                :type="
+                  reviewStatus(item) === 'normal'
+                    ? 'success'
+                    : reviewStatus(item) === 'pending'
+                      ? 'warning'
+                      : 'primary'
+                "
+                effect="light"
+                >{{ reviewLabels[reviewStatus(item)] }}</ElTag
+              ></template
+            >
+          </ElTableColumn>
+          <ElTableColumn label="操作" width="90" fixed="right" align="center">
+            <template #default="{ row: item }"
+              ><ElButton
+                text
+                type="primary"
+                class="history-view-button"
+                :aria-label="`查看周期 ${item.cycle_id}`"
+                :disabled="loading || stale"
+                @click="selectedId = item.cycle_id"
+                >查看<ElIcon><ArrowRight /></ElIcon></ElButton
+            ></template>
+          </ElTableColumn>
+          <template #empty
+            ><StatePanel
+              :loading="loading && !data"
+              :error="data ? '' : error"
+              :empty="Boolean(data && !data.records.length)"
+              :title="stale ? '上次查询没有历史记录' : '当前条件下没有历史记录'"
+              @retry="load()"
+          /></template>
+        </ElTable>
+        <template #footer>
+          <div v-if="data" class="pagination" :aria-busy="loading">
+            <span aria-live="polite"
+              >共 {{ data.total }} 条 · 第 {{ data.page }} /
+              {{ Math.max(1, data.total_pages) }} 页</span
+            >
+            <ElPagination
+              :current-page="data.page"
+              :page-count="Math.max(1, data.total_pages)"
+              layout="prev, pager, next"
+              :disabled="loading || stale"
+              @current-change="load"
+            />
+          </div>
           <div v-else class="pagination history-record-count">— 条记录</div>
         </template>
       </ResultsRegion>
     </section>
-    <AppDialog
-      :open="Boolean(selectedId)"
+    <ElDialog
+      append-to-body
+      destroy-on-close
+      align-center
+      :model-value="Boolean(selectedId)"
       title="周期详情"
-      content-class="history-record-dialog"
-      @update:open="!$event && (selectedId = '')"
+      class="history-record-dialog"
+      @update:model-value="!$event && (selectedId = '')"
     >
-      <template #heading-actions>
-        <span v-if="record" class="badge history-detail-status" :class="reviewStatus(record)">{{
-          reviewLabels[reviewStatus(record)]
-        }}</span>
+      <template #header="{ titleId, titleClass }"
+        ><div class="dialog-heading">
+          <h2 :id="titleId" :class="titleClass">周期详情</h2>
+          <ElTag
+            disable-transitions
+            class="history-detail-status"
+            v-if="record"
+            :type="
+              reviewStatus(record) === 'normal'
+                ? 'success'
+                : reviewStatus(record) === 'pending'
+                  ? 'warning'
+                  : 'primary'
+            "
+            >{{ reviewLabels[reviewStatus(record)] }}</ElTag
+          >
+        </div>
       </template>
       <div class="history-detail-scroll" :aria-busy="detail.loading.value">
         <StatePanel
@@ -277,20 +312,17 @@ async function copyCycleId() {
           title="记录已不存在"
           @retry="readDetail"
         />
-        <Transition name="record-feedback">
-          <p v-if="record && detail.loading.value" class="record-update-feedback" role="status">
-            <LoaderCircle class="spin" :size="14" aria-hidden="true" />正在更新记录详情
-          </p>
-        </Transition>
-        <p v-if="record && detail.error.value" class="inline-error" role="alert">
-          详情更新失败，显示上次读取结果：{{ detail.error.value }}
-          <button class="button ghost small" @click="readDetail">重新读取</button>
+        <p v-if="record && detail.loading.value" class="record-update-feedback" role="status">
+          <ElIcon class="is-loading" :size="14" aria-hidden="true"><Loading /></ElIcon
+          >正在更新记录详情
         </p>
-        <Transition name="record-feedback">
-          <p v-if="saveMessage" class="notice success" role="status">
-            <Check :size="16" />{{ saveMessage }}
-          </p>
-        </Transition>
+        <ElAlert type="error" :closable="false" v-if="record && detail.error.value" role="alert">
+          详情更新失败，显示上次读取结果：{{ detail.error.value }}
+          <ElButton text size="small" @click="readDetail">重新读取</ElButton>
+        </ElAlert>
+        <ElAlert type="success" :closable="false" show-icon v-if="saveMessage" role="status">
+          {{ saveMessage }}
+        </ElAlert>
         <template v-if="record">
           <section class="history-summary-card" aria-label="周期摘要">
             <div class="history-summary-machine">
@@ -313,7 +345,9 @@ async function copyCycleId() {
             <section v-if="record.reviewed_at" class="history-result-card history-final-result">
               <div class="history-result-heading">
                 <h3>人工最终结果</h3>
-                <span><Check :size="14" />已确认</span>
+                <span
+                  ><ElIcon :size="14"><Check /></ElIcon>已确认</span
+                >
               </div>
               <p class="history-result-text">{{ effectiveLines(record).join('\n') || '--' }}</p>
             </section>
@@ -330,135 +364,83 @@ async function copyCycleId() {
           >
             <h3 id="history-review-title">人工复核</h3>
             <label for="history-review-text">可修正 OCR 结果，每行一条</label>
-            <textarea
+            <ElInput
+              type="textarea"
+              :rows="5"
               id="history-review-text"
               v-model="draft.text"
               :disabled="saving"
               spellcheck="false"
               placeholder="输入已核实的文字"
             />
-            <p v-if="saveError" class="inline-error" role="alert">{{ saveError }}</p>
+            <ElAlert type="error" :closable="false" v-if="saveError" role="alert">{{
+              saveError
+            }}</ElAlert>
             <div class="history-review-actions">
-              <button class="button secondary" :disabled="saving" @click="completeReview(false)">
-                确认无误
-              </button>
-              <button class="button primary" :disabled="saving" @click="completeReview(true)">
-                <LoaderCircle v-if="saving" class="spin" :size="15" aria-hidden="true" />
+              <ElButton :disabled="saving" @click="completeReview(false)"> 确认无误 </ElButton>
+              <ElButton
+                type="primary"
+                :loading="saving"
+                :aria-busy="saving"
+                :disabled="saving"
+                @click="completeReview(true)"
+              >
                 {{ saving ? (refreshingReview ? '正在更新' : '正在保存') : '保存并完成复核' }}
-              </button>
+              </ElButton>
             </div>
           </section>
           <EvidenceViewer :key="record.cycle_id" :cycle-id="record.cycle_id" compact />
-          <dl class="history-record-meta" aria-label="记录信息">
-            <div class="history-cycle-meta">
-              <dt>周期编号</dt>
-              <dd>
-                <span>{{ record.cycle_id }}</span
-                ><button
-                  class="icon-button"
-                  aria-label="复制周期编号"
-                  :disabled="copying"
-                  :aria-busy="copying"
-                  @click="copyCycleId"
-                >
-                  <LoaderCircle v-if="copying" class="spin" :size="14" aria-hidden="true" />
-                  <Check v-else-if="copyMessage" :size="14" aria-hidden="true" />
-                  <Copy v-else :size="14" aria-hidden="true" />
-                </button>
-              </dd>
-            </div>
-            <div v-if="record.reviewed_at" class="history-reviewed-meta">
-              <dt>复核时间</dt>
-              <dd>{{ formatDate(record.reviewed_at) }}</dd>
-            </div>
-            <div class="history-start-meta">
-              <dt>开始时间</dt>
-              <dd>{{ formatDate(record.start_time) }}</dd>
-            </div>
-            <div class="history-finish-meta">
-              <dt>结束时间</dt>
-              <dd>{{ formatDate(record.finish_time) }}</dd>
-            </div>
-            <div class="history-directory-meta">
-              <dt>证据目录</dt>
-              <dd>{{ record.evidence_directory || '--' }}</dd>
-            </div>
-          </dl>
-          <Transition name="record-feedback">
-            <p v-if="copyMessage" class="notice success" role="status">
-              <Check :size="15" />{{ copyMessage }}
-            </p>
-          </Transition>
-          <p v-if="copyError" class="inline-error" role="alert">{{ copyError }}</p>
+          <ElDescriptions
+            class="history-record-meta"
+            :column="2"
+            border
+            size="small"
+            aria-label="记录信息"
+          >
+            <ElDescriptionsItem label="周期编号">
+              <span>{{ record.cycle_id }}</span
+              ><ElButton
+                text
+                circle
+                :icon="CopyDocument"
+                aria-label="复制周期编号"
+                :loading="copying"
+                :disabled="copying"
+                :aria-busy="copying"
+                @click="copyCycleId"
+              />
+            </ElDescriptionsItem>
+            <ElDescriptionsItem v-if="record.reviewed_at" label="复核时间">{{
+              formatDate(record.reviewed_at)
+            }}</ElDescriptionsItem>
+            <ElDescriptionsItem label="开始时间">{{
+              formatDate(record.start_time)
+            }}</ElDescriptionsItem>
+            <ElDescriptionsItem label="结束时间">{{
+              formatDate(record.finish_time)
+            }}</ElDescriptionsItem>
+            <ElDescriptionsItem label="证据目录" :span="2">{{
+              record.evidence_directory || '--'
+            }}</ElDescriptionsItem>
+          </ElDescriptions>
+          <ElAlert type="success" :closable="false" show-icon v-if="copyMessage" role="status">
+            {{ copyMessage }}
+          </ElAlert>
+          <ElAlert type="error" :closable="false" v-if="copyError" role="alert">{{
+            copyError
+          }}</ElAlert>
         </template>
       </div>
       <div class="dialog-actions history-detail-actions">
-        <button class="button secondary" @click="selectedId = ''">关闭</button>
+        <ElButton @click="selectedId = ''">关闭</ElButton>
       </div>
-    </AppDialog>
+    </ElDialog>
   </div>
 </template>
 
 <style scoped>
-/* 列表使用单行摘要和紧凑行高。 */
-.history-results {
-  padding: 12px 16px 0;
-}
-.history-table {
-  table-layout: fixed;
-  min-width: 880px;
-}
-.history-column-summary {
-  width: 30%;
-}
-/* 序号列固定窄宽度，并使用等宽数字。 */
-.history-column-number {
-  width: 56px;
-}
-.history-row-number {
-  font-variant-numeric: tabular-nums;
-}
-.history-table th {
-  height: 44px;
-  padding: 10px 8px;
-  font-size: 12px;
-}
-.history-table td {
-  height: 58px;
-  padding: 10px 8px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.history-machine-name,
-.history-record-summary {
-  font-weight: 500;
-  color: #25313f;
-}
-.history-frequency,
-.history-table time {
-  font-variant-numeric: tabular-nums;
-}
-.history-table th,
-.history-table td {
-  text-align: center;
-}
-.history-view-button {
-  padding: 6px 8px;
-  gap: 2px;
-  color: #4f7fc8;
-}
-.history-table .history-status-cell {
-  padding: 0;
-  white-space: normal;
-}
-.history-results :deep(.pagination) {
-  padding: 12px 8px;
-}
-.history-record-count {
-  min-height: 54px;
-}
 /* 详情标题和底部关闭固定，卡片正文在同一区域滚动。 */
-:global(.dialog-panel.history-record-dialog) {
+:global(.el-dialog.history-record-dialog) {
   width: min(800px, calc(100vw - 40px));
   height: min(740px, calc(100dvh - 80px));
   max-height: calc(100dvh - 40px);
@@ -468,14 +450,21 @@ async function copyCycleId() {
   padding: 24px;
   overflow: hidden;
 }
-:global(.history-record-dialog .dialog-heading) {
+:global(.history-record-dialog .el-dialog__header) {
   align-items: center;
   gap: 12px;
   margin-bottom: 0;
   flex: none;
 }
-:global(.history-record-dialog .dialog-heading > div:first-child) {
+:global(.history-record-dialog .el-dialog__header > div:first-child) {
   margin-right: auto;
+}
+:global(.history-record-dialog .el-dialog__body) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
 }
 .history-detail-status {
   flex: none;
@@ -499,13 +488,6 @@ async function copyCycleId() {
   border: 0;
 }
 /* 摘要卡左侧显示机器和完成时间，右侧突出最终频率。 */
-.history-summary-card,
-.history-record-meta {
-  padding: 16px 18px;
-  border: 1px solid #eef1f5;
-  border-radius: 12px;
-  background: #f7f9fc;
-}
 .history-summary-card {
   display: flex;
   align-items: center;
@@ -614,10 +596,8 @@ async function copyCycleId() {
   color: var(--muted);
   font-size: 12px;
 }
-.history-review-editor textarea {
-  height: 125px;
+.history-review-editor :deep(textarea) {
   min-height: 125px;
-  resize: vertical;
 }
 .history-review-actions {
   display: flex;
@@ -625,59 +605,8 @@ async function copyCycleId() {
   gap: 10px;
   flex-wrap: wrap;
 }
-/* 底部记录信息保持两列，证据目录占满一行。 */
-.history-record-meta {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-  margin: 0;
-  font-size: 12px;
-}
-.history-record-meta > div {
-  min-width: 0;
-  display: grid;
-  grid-template-columns: 72px minmax(0, 1fr);
-  align-items: center;
-  gap: 12px;
-}
-.history-record-meta dt {
-  color: var(--muted);
-}
-.history-record-meta dd {
-  margin: 0;
-  color: #344054;
-  overflow-wrap: anywhere;
-}
-.history-cycle-meta dd {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-.history-cycle-meta dd > span {
-  min-width: 0;
-}
-.history-cycle-meta button {
-  flex: none;
-  width: 26px;
-  height: 26px;
-}
-.history-reviewed-meta {
-  grid-column: 2;
-  grid-row: 1;
-}
-.history-start-meta {
-  grid-column: 1;
-  grid-row: 2;
-}
-.history-finish-meta {
-  grid-column: 2;
-  grid-row: 2;
-}
-.history-record-meta .history-directory-meta {
-  grid-column: 1 / -1;
-}
 @media (max-width: 600px) {
-  :global(.dialog-panel.history-record-dialog) {
+  :global(.el-dialog.history-record-dialog) {
     padding: 18px;
     height: calc(100dvh - 40px);
   }
@@ -692,13 +621,6 @@ async function copyCycleId() {
   }
   .history-result-cards {
     flex-direction: column;
-  }
-  .history-record-meta {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .history-record-meta > div {
-    grid-column: 1;
-    grid-row: auto;
   }
 }
 </style>

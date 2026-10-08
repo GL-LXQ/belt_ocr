@@ -4,7 +4,7 @@ import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-uti
 import { configureApi } from '../lib/api'
 import type { EvidencePage } from '../lib/types'
 import EvidenceViewer from './EvidenceViewer.vue'
-import AppDialog from './AppDialog.vue'
+import { ElDialog } from 'element-plus'
 
 const desktop = vi.hoisted(() => ({ native: false, invoke: vi.fn() }))
 vi.mock('@tauri-apps/api/core', () => ({
@@ -14,11 +14,12 @@ vi.mock('@tauri-apps/api/core', () => ({
 
 // 保留大图弹窗的内容和关闭事件，替换浮层挂载容器。
 const DialogHarness = defineComponent({
-  props: ['open', 'title'],
-  emits: ['update:open'],
-  template: `<section v-if="open" role="dialog" :aria-label="title">
-    <button aria-label="关闭对话框" @click="$emit('update:open', false)">×</button>
-    <slot />
+  props: ['modelValue', 'title', 'beforeClose'],
+  emits: ['update:modelValue'],
+  template: `<section v-if="modelValue" role="dialog" :aria-label="title">
+    <header><slot name="header" title-id="test-title" title-class="test-title"><h2>{{ title }}</h2></slot></header>
+    <button aria-label="关闭对话框" @click="$emit('update:modelValue', false)">关闭</button>
+    <slot /><slot name="footer" />
   </section>`,
 })
 const wrappers: VueWrapper[] = []
@@ -108,7 +109,7 @@ function deferredResponse() {
 function mountViewer(props: { cycleId?: string; compact?: boolean; active?: boolean } = {}) {
   const wrapper = mount(EvidenceViewer, {
     props: { cycleId: 'session-one', ...props },
-    global: { stubs: { AppDialog: DialogHarness } },
+    global: { stubs: { ElDialog: DialogHarness } },
   })
   wrappers.push(wrapper)
   return wrapper
@@ -156,7 +157,7 @@ describe('历史记录紧凑证据预览', () => {
 
     expect(wrapper.get('.evidence-viewer').attributes('aria-label')).toBe('证据图片')
     expect(wrapper.find('.evidence-preview').exists()).toBe(false)
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.find('.el-dialog').exists()).toBe(false)
     expect(wrapper.find('.evidence-canvas').exists()).toBe(true)
     expect(wrapper.get('.evidence-toolbar').text()).toContain('现存 6 张')
     expect(wrapper.findAll('.evidence-file')).toHaveLength(6)
@@ -218,10 +219,10 @@ describe('历史记录紧凑证据预览', () => {
     expect(dialog.get('.evidence-controls').text()).toContain('125%')
     expect(dialog.get('.evidence-zoom').attributes('style')).toContain('width: 125%')
     const source = dialog.get('.evidence-canvas img').attributes('src')
-    await dialog.get('[aria-label="关闭对话框"]').trigger('click')
+    await dialog.get('[aria-label="关闭对话框"], .el-dialog__headerbtn').trigger('click')
     await flushPromises()
 
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.find('.el-dialog').exists()).toBe(false)
     expect(wrapper.findAll('.evidence-thumbnail')).toHaveLength(4)
     expect(revokeObjectURL).toHaveBeenCalledWith(source)
     expect(requests.filter(({ url }) => url.searchParams.has('page'))).toHaveLength(1)
@@ -250,7 +251,7 @@ describe('历史记录紧凑证据预览', () => {
     expect(wrapper.get('.evidence-filename').text()).toBe('frame-24.jpg')
     await wrapper.get('[aria-label="下一张图片"]').trigger('click')
     await flushPromises()
-    await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
+    await wrapper.get('[aria-label="关闭对话框"], .el-dialog__headerbtn').trigger('click')
     await flushPromises()
     expect(
       wrapper.findAll('.evidence-thumbnail img').map((image) => image.attributes('alt')),
@@ -289,11 +290,11 @@ describe('历史记录紧凑证据预览', () => {
     expect(revokeObjectURL).toHaveBeenCalledWith(oldSource)
     const pending = requests.find(({ url }) => url.searchParams.get('page') === '2')!
 
-    await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
+    await wrapper.get('[aria-label="关闭对话框"], .el-dialog__headerbtn').trigger('click')
     expect(pending.options.signal?.aborted).toBe(true)
     nextPage.resolve(success(evidencePage(25, 2)))
     await flushPromises()
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.find('.el-dialog').exists()).toBe(false)
     expect(
       wrapper.findAll('.evidence-thumbnail img').map((image) => image.attributes('alt')),
     ).toEqual(['frame-1.jpg', 'frame-2.jpg', 'frame-3.jpg', 'frame-4.jpg'])
@@ -310,27 +311,27 @@ describe('历史记录紧凑证据预览', () => {
     expect(wrapper.get('.evidence-canvas').element).toBe(canvas)
     expect(wrapper.get('.evidence-filename').text()).toBe('frame-3.jpg')
     expect(wrapper.get('.evidence-canvas img').attributes('alt')).toBe('frame-3.jpg')
-    expect(wrapper.get('.evidence-canvas img').classes()).not.toContain('is-ready')
+    expect(wrapper.get('.evidence-canvas .el-image').classes()).not.toContain('is-ready')
     expect(
       wrapper.findAll('.evidence-file').map((button) => button.attributes('aria-pressed')),
     ).toEqual(['false', 'false', 'true', 'false', 'false', 'false'])
     expect(revokeObjectURL).toHaveBeenCalledWith(firstSource)
     await wrapper.get('.evidence-canvas img').trigger('load')
-    expect(wrapper.get('.evidence-canvas img').classes()).toContain('is-ready')
+    expect(wrapper.get('.evidence-canvas .el-image').classes()).toContain('is-ready')
   })
 
   it('弹窗退出内容仍在时立即释放原图，关闭期间不再读取或显示迟到解码', async () => {
     const PresenceHarness = defineComponent({
-      props: ['open'],
-      emits: ['update:open'],
-      template: `<section class="dialog-presence" :data-open="open">
-        <button aria-label="关闭对话框" @click="$emit('update:open', false)">关闭</button>
+      props: ['modelValue'],
+      emits: ['update:modelValue'],
+      template: `<section class="dialog-presence" :data-open="modelValue">
+        <button aria-label="关闭对话框" @click="$emit('update:modelValue', false)">关闭</button>
         <slot />
       </section>`,
     })
     const wrapper = mount(EvidenceViewer, {
       props: { cycleId: 'session-one', compact: true },
-      global: { stubs: { AppDialog: PresenceHarness } },
+      global: { stubs: { ElDialog: PresenceHarness } },
     })
     wrappers.push(wrapper)
     await flushPromises()
@@ -352,7 +353,7 @@ describe('历史记录紧凑证据预览', () => {
     )
     await image.trigger('load')
     const requestCount = requests.length
-    await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
+    await wrapper.get('[aria-label="关闭对话框"], .el-dialog__headerbtn').trigger('click')
     expect(wrapper.get('.dialog-presence').element).toBe(presence)
     expect(wrapper.get('.dialog-presence').attributes('data-open')).toBe('false')
     expect(wrapper.find('.evidence-canvas img').exists()).toBe(false)
@@ -363,7 +364,7 @@ describe('历史记录紧凑证据预览', () => {
     expect(requests).toHaveLength(requestCount)
     await wrapper.get('.evidence-thumbnail').trigger('click')
     await flushPromises()
-    expect(wrapper.get('.evidence-canvas img').classes()).not.toContain('is-ready')
+    expect(wrapper.get('.evidence-canvas .el-image').classes()).not.toContain('is-ready')
     expect(wrapper.get('.evidence-filename').text()).toBe('frame-1.jpg')
   })
 
@@ -399,7 +400,7 @@ describe('历史记录紧凑证据预览', () => {
     await flushPromises()
 
     // 点击大图弹窗的目录按钮并核对错误原文。
-    await wrapper.get('.evidence-toolbar .button').trigger('click')
+    await wrapper.get('.evidence-toolbar .el-button.is-text').trigger('click')
     await flushPromises()
     expect(desktop.invoke).toHaveBeenCalledWith('open_evidence_folder', {
       cycleId: 'session-one',
@@ -420,7 +421,7 @@ describe('历史记录紧凑证据预览', () => {
     expect(wrapper.get('[role="status"]').text()).toContain(title)
     expect(wrapper.find('.evidence-folder-button').exists()).toBe(state !== 'missing_directory')
     expect(wrapper.findAll('.evidence-thumbnail')).toHaveLength(0)
-    await wrapper.get('.text-button').trigger('click')
+    await wrapper.get('.el-button.is-text').trigger('click')
     await flushPromises()
     expect(requests).toHaveLength(2)
   })
@@ -446,10 +447,10 @@ describe('历史记录紧凑证据预览', () => {
     expect(wrapper.find('.evidence-thumbnail button').exists()).toBe(false)
     await wrapper.get('.evidence-thumbnail').trigger('click')
     await flushPromises()
-    expect(wrapper.get('.evidence-canvas .text-button').text()).toBe('重新读取')
+    expect(wrapper.get('.evidence-canvas .el-button.is-text').text()).toBe('重新读取')
     respond = (url) =>
       url.search ? success(evidencePage(1)) : new Response(new Blob(['recovered']))
-    await wrapper.get('.evidence-canvas .text-button').trigger('click')
+    await wrapper.get('.evidence-canvas .el-button.is-text').trigger('click')
     await flushPromises()
     expect(wrapper.get('.evidence-canvas img').attributes('alt')).toBe('frame-1.jpg')
   })
@@ -479,7 +480,7 @@ describe('历史记录紧凑证据预览', () => {
     await wrapper.setProps({ cycleId: 'session-two' })
     await flushPromises()
     expect(oldRequest.options.signal?.aborted).toBe(true)
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.find('.el-dialog').exists()).toBe(false)
     pending.resolve(success(evidencePage(6)))
     rejectFolder(new Error('旧目录错误'))
     await flushPromises()
@@ -501,18 +502,18 @@ describe('历史记录紧凑证据预览', () => {
     await wrapper.setProps({ active: false })
     await flushPromises()
     expect(requests).toHaveLength(count)
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.find('.el-dialog').exists()).toBe(false)
     expect(wrapper.find('img').exists()).toBe(false)
     sources.forEach((source) => expect(revokeObjectURL).toHaveBeenCalledWith(source))
   })
 
   it('真实嵌套弹窗关闭大图时保留外层记录详情', async () => {
     const parent = defineComponent({
-      components: { AppDialog, EvidenceViewer },
+      components: { ElDialog, EvidenceViewer },
       setup: () => ({ open: ref(true) }),
-      template: `<AppDialog v-model:open="open" title="记录详情">
+      template: `<ElDialog v-model="open" title="记录详情">
         <EvidenceViewer cycle-id="session-one" compact />
-      </AppDialog>`,
+      </ElDialog>`,
     })
     const wrapper = mount(parent, { attachTo: document.body })
     wrappers.push(wrapper)
@@ -520,19 +521,19 @@ describe('历史记录紧凑证据预览', () => {
     const body = new DOMWrapper(document.body)
     await body.findAll('.evidence-thumbnail')[2]!.trigger('click')
     await flushPromises()
-    expect(body.findAll('[role="dialog"]')).toHaveLength(2)
+    expect(body.findAll('.el-dialog')).toHaveLength(2)
     expect(body.get('.evidence-filename').text()).toBe('frame-3.jpg')
-    await body.findAll('[aria-label="关闭对话框"]')[1]!.trigger('click')
+    await body.findAll('[aria-label="关闭对话框"], .el-dialog__headerbtn')[1]!.trigger('click')
     await flushPromises()
-    expect(body.findAll('[role="dialog"]')).toHaveLength(1)
-    expect(body.get('[role="dialog"]').text()).toContain('记录详情')
+    expect(body.findAll('.el-dialog')).toHaveLength(1)
+    expect(body.get('.el-dialog').text()).toContain('记录详情')
     expect(body.find('.evidence-canvas').exists()).toBe(false)
     await body.get('.evidence-thumbnail').trigger('click')
     await flushPromises()
     await body.get('.evidence-canvas').trigger('keydown', { key: 'Escape' })
     await flushPromises()
-    expect(body.findAll('[role="dialog"]')).toHaveLength(1)
-    expect(body.get('[role="dialog"]').text()).toContain('记录详情')
+    expect(body.findAll('.el-dialog')).toHaveLength(1)
+    expect(body.get('.el-dialog').text()).toContain('记录详情')
   })
 
   it('缓存页面失活时关闭弹窗，返回后恢复第一页预览', async () => {
@@ -548,7 +549,7 @@ describe('历史记录紧凑证据预览', () => {
           },
         ),
     })
-    const wrapper = mount(parent, { global: { stubs: { AppDialog: DialogHarness } } })
+    const wrapper = mount(parent, { global: { stubs: { ElDialog: DialogHarness } } })
     wrappers.push(wrapper)
     await flushPromises()
     await wrapper.get('.evidence-thumbnail').trigger('click')
@@ -557,7 +558,7 @@ describe('历史记录紧凑证据预览', () => {
     await flushPromises()
     visible.value = true
     await flushPromises()
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.find('.el-dialog').exists()).toBe(false)
     expect(wrapper.findAll('.evidence-thumbnail')).toHaveLength(4)
     expect(requests.filter(({ url }) => url.search)).toHaveLength(2)
   })

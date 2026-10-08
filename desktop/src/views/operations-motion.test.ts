@@ -23,9 +23,13 @@ vi.mock('../lib/api', async (importOriginal) => ({
 }))
 
 const DialogHarness = defineComponent({
-  props: ['open'],
-  emits: ['update:open'],
-  template: '<section v-if="open" role="dialog"><slot /></section>',
+  props: ['modelValue', 'title', 'beforeClose'],
+  emits: ['update:modelValue'],
+  template: `<section v-if="modelValue" role="dialog" :aria-label="title">
+    <header><slot name="header" title-id="test-title" title-class="test-title"><h2>{{ title }}</h2></slot></header>
+    <button aria-label="关闭对话框" @click="$emit('update:modelValue', false)">关闭</button>
+    <slot /><slot name="footer" />
+  </section>`,
 })
 const mountedPages: VueWrapper[] = []
 const machine: Machine = {
@@ -61,7 +65,7 @@ function mountPage(component: Component) {
           routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }],
         }),
       ],
-      stubs: { AppDialog: DialogHarness, BeltAnimation: true, RouterLink: true },
+      stubs: { ElDialog: DialogHarness, BeltAnimation: true, RouterLink: true },
     },
   })
   mountedPages.push(wrapper)
@@ -209,7 +213,7 @@ describe('真实操作状态与轻量动效', () => {
     const stop = createDeferred<Snapshot>()
     vi.mocked(api).mockImplementationOnce(() => stop.promise)
     await getButton(wrapper, '停止监测').trigger('click')
-    await wrapper.get('[role="dialog"] .danger').trigger('click')
+    await wrapper.get('[role="dialog"] .el-button--danger').trigger('click')
     expect(api).toHaveBeenLastCalledWith('/monitoring/stop', { method: 'POST' })
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
     expect(getButton(wrapper, '正在停止').attributes('aria-busy')).toBe('true')
@@ -226,7 +230,9 @@ describe('真实操作状态与轻量动效', () => {
     await flushPromises()
     expect(getButton(wrapper, '正在停止').attributes('aria-busy')).toBe('true')
     expect(getButton(wrapper, '启动监测').attributes('aria-busy')).toBe('false')
-    expect(wrapper.get('.stage-list li[aria-busy="true"]').text()).toBe('图像采集')
+    expect(wrapper.get('.cycle-steps .el-step[aria-busy="true"] .el-step__title').text()).toBe(
+      '图像采集',
+    )
 
     // 运行字段和告警直接跟随本次快照，视觉过渡不延后故障遮罩。
     const failed = createSnapshot({ sequence: 2 })
@@ -236,8 +242,10 @@ describe('真实操作状态与轻量动效', () => {
     await nextTick()
     expect(wrapper.get('.machine-card').classes()).toContain('has-failure')
     expect(wrapper.get('.machine-failure-overlay strong').text()).toBe('故障')
-    expect(wrapper.get('.stage-list li.failed').attributes('aria-label')).toBe('图像采集：失败')
-    expect(wrapper.find('.stage-list li[aria-busy="true"]').exists()).toBe(false)
+    expect(wrapper.get('.cycle-steps .el-step:has(.is-error)').attributes('aria-label')).toBe(
+      '图像采集：失败',
+    )
+    expect(wrapper.find('.cycle-steps .el-step[aria-busy="true"]').exists()).toBe(false)
 
     // 恢复后不残留故障遮罩，频率数值与当前步骤没有滚动或延迟。
     const recovered = createSnapshot({ sequence: 3 })
@@ -252,9 +260,11 @@ describe('真实操作状态与轻量动效', () => {
     await nextTick()
     expect(wrapper.get('.machine-card').classes()).not.toContain('has-failure')
     expect(wrapper.find('.machine-failure-overlay').exists()).toBe(false)
-    expect(wrapper.get('.stage-list li[aria-busy="true"]').text()).toBe('频率采集')
-    expect(wrapper.findAll('.stage-list li[aria-busy="true"]')).toHaveLength(2)
-    expect(wrapper.find('.stage-list [aria-current]').exists()).toBe(false)
+    expect(wrapper.get('.cycle-steps .el-step[aria-busy="true"] .el-step__title').text()).toBe(
+      '频率采集',
+    )
+    expect(wrapper.findAll('.cycle-steps .el-step[aria-busy="true"]')).toHaveLength(2)
+    expect(wrapper.find('.cycle-steps [aria-current]').exists()).toBe(false)
     expect(wrapper.get('.frequency-value').text()).toContain('61.25')
   })
 
@@ -267,11 +277,13 @@ describe('真实操作状态与轻量动效', () => {
     await getButton(wrapper, '校验配置').trigger('click')
     expect(getButton(wrapper, '正在校验').attributes('aria-busy')).toBe('true')
     expect(getButton(wrapper, '保存配置').attributes('aria-busy')).toBe('false')
-    expect(wrapper.find('.save-message').exists()).toBe(false)
+    expect(wrapper.find('.configuration-messages .el-alert--success').exists()).toBe(false)
     validate.resolve({ settings: { ...settings, modbus_serial_port: 'COM8' } })
     await flushPromises()
-    expect(wrapper.get('.save-message').text()).toBe('配置校验通过，尚未写入文件。')
-    expect(wrapper.get('.configuration-messages .badge').text()).toBe('有未保存修改')
+    expect(wrapper.get('.configuration-messages .el-alert--success').text()).toBe(
+      '配置校验通过，尚未写入文件。',
+    )
+    expect(wrapper.get('.configuration-messages .el-tag').text()).toBe('有未保存修改')
 
     // 新保存立即清除旧校验结果，失败保留草稿并恢复再次操作。
     const save = createDeferred<unknown>()
@@ -279,7 +291,7 @@ describe('真实操作状态与轻量动效', () => {
     await wrapper.get('form').trigger('submit')
     expect(getButton(wrapper, '正在保存').attributes('aria-busy')).toBe('true')
     expect(getButton(wrapper, '校验配置').attributes('aria-busy')).toBe('false')
-    expect(wrapper.find('.save-message').exists()).toBe(false)
+    expect(wrapper.find('.configuration-messages .el-alert--success').exists()).toBe(false)
     await wrapper.get('form').trigger('submit')
     expect(
       vi.mocked(api).mock.calls.filter(([, options]) => options?.method === 'PUT'),
@@ -289,7 +301,7 @@ describe('真实操作状态与轻量动效', () => {
     expect(wrapper.get<HTMLInputElement>('#modbus_serial_port').element.value).toBe('COM8')
     expect(wrapper.get('#modbus_serial_port').attributes('aria-invalid')).toBe('true')
     expect(getButton(wrapper, '保存配置').attributes('aria-busy')).toBe('false')
-    expect(wrapper.find('.save-message').exists()).toBe(false)
+    expect(wrapper.find('.configuration-messages .el-alert--success').exists()).toBe(false)
   })
 
   it('机器启用请求保留已保存标签，失败移除等待标记并保留重试入口', async () => {
@@ -299,22 +311,24 @@ describe('真实操作状态与轻量动效', () => {
     vi.mocked(api).mockImplementationOnce(() => save.promise)
     await wrapper.get('.machine-enabled-trigger').trigger('keydown', { key: 'ArrowDown' })
     await flushPromises()
-    const menu = new DOMWrapper(document.body).get('.machine-enabled-menu')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await flushPromises()
+    const menu = new DOMWrapper(document.body).get('[role="menu"]')
     expect(menu.attributes('inert')).toBeUndefined()
-    expect(menu.attributes('aria-hidden')).toBe('false')
+    expect(menu.isVisible()).toBe(true)
     await new DOMWrapper(document.body).get('[role="menuitem"]').trigger('click')
     await flushPromises()
     const trigger = wrapper.get('.machine-enabled-trigger')
     expect(trigger.text()).toBe('已启用')
     expect(trigger.attributes('aria-busy')).toBe('true')
-    expect(trigger.find('.operation-spinner').exists()).toBe(true)
-    expect(wrapper.find('.notice.success').exists()).toBe(false)
+    expect(trigger.find('.is-loading').exists()).toBe(true)
+    expect(wrapper.find('.el-alert--success').exists()).toBe(false)
     save.reject(new ApiError('机器正在使用', 409))
     await flushPromises()
     expect(trigger.text()).toBe('已启用')
     expect(trigger.attributes('aria-busy')).toBe('false')
     expect(trigger.attributes('disabled')).toBeUndefined()
-    expect(trigger.find('.operation-spinner').exists()).toBe(false)
+    expect(trigger.find('.is-loading').exists()).toBe(false)
     expect(wrapper.get('[role="alert"]').text()).toContain('机器正在使用')
   })
 
@@ -327,11 +341,11 @@ describe('真实操作状态与轻量动效', () => {
     await wrapper.get('.machine-editor-form').trigger('submit')
     expect(api).toHaveBeenLastCalledWith('/machines/1', expect.objectContaining({ method: 'PUT' }))
     expect(getButton(wrapper, '正在保存').attributes('aria-busy')).toBe('true')
-    expect(wrapper.find('.notice.success').exists()).toBe(false)
+    expect(wrapper.find('.el-alert--success').exists()).toBe(false)
     save.resolve({ machine_id: 1 })
     await flushPromises()
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
-    expect(wrapper.get('.notice.success').text()).toBe('机器配置已保存。')
+    expect(wrapper.get('.el-alert--success').text()).toBe('机器配置已保存。')
 
     // 删除请求不复用上次保存成功的提示，失败仍保留确认窗口。
     await getButton(wrapper, '移除').trigger('click')
@@ -340,7 +354,7 @@ describe('真实操作状态与轻量动效', () => {
     await getButton(wrapper, '确认移除').trigger('click')
     expect(api).toHaveBeenLastCalledWith('/machines/1', { method: 'DELETE' })
     expect(getButton(wrapper, '正在移除').attributes('aria-busy')).toBe('true')
-    expect(wrapper.find('.notice.success').exists()).toBe(false)
+    expect(wrapper.find('.el-alert--success').exists()).toBe(false)
     removal.reject(new ApiError('暂时无法移除', 503))
     await flushPromises()
     expect(wrapper.get('[role="dialog"] [role="alert"]').text()).toBe('暂时无法移除')
@@ -348,41 +362,16 @@ describe('真实操作状态与轻量动效', () => {
     expect(getButton(wrapper, '保留机器').attributes('disabled')).toBeUndefined()
   })
 
-  it('只读原生折叠可以反复开合，动效不依赖事件完成或延迟业务操作', async () => {
+  it('只读参数折叠可反复开合，不发送接口请求', async () => {
     const wrapper = mountPage(ConfigurationView)
     await flushPromises()
-    const details = wrapper.get<HTMLDetailsElement>('details')
-    expect(details.element.firstElementChild?.tagName).toBe('SUMMARY')
-    details.element.open = true
-    await details.trigger('toggle')
-    details.element.open = false
-    await details.trigger('toggle')
-    details.element.open = true
-    await details.trigger('toggle')
-    expect(details.element.open).toBe(true)
-    expect(details.text()).toContain('/private/measurements.db')
+    const toggle = wrapper.get('.readonly-section .el-collapse-item__header')
+    for (const expanded of [true, false, true]) {
+      await toggle.trigger('click')
+      expect(toggle.attributes('aria-expanded')).toBe(String(expanded))
+    }
+    expect(wrapper.get('.readonly-list').text()).toContain('/private/measurements.db')
     expect(vi.mocked(api).mock.calls).toHaveLength(2)
-
-    // 仅使用支持检测下的原生尺寸插值，减弱动态效果保留完整静态内容。
-    expect(configurationSource).toContain('@supports (interpolate-size: allow-keywords)')
-    expect(configurationSource).toContain('.readonly-section[open]::details-content')
-    expect(configurationSource).toMatch(
-      /@media \(prefers-reduced-motion: reduce\)[\s\S]*?transition: none/,
-    )
-    expect(configurationSource).toMatch(
-      /\.readonly-section\[open\] summary > svg\s*\{\s*transform: rotate\(180deg\)/,
-    )
-    expect(configurationSource.split('@media (prefers-reduced-motion: reduce)')[1]).not.toContain(
-      'transform: none',
-    )
-    expect(realtimeSource).toContain('color var(--motion-state) var(--motion-ease)')
-    expect(realtimeSource).toContain('.stage-list li.running .stage-icon')
-    expect(realtimeSource).toMatch(
-      /@media \(prefers-reduced-motion: reduce\)[\s\S]*?transition: none/,
-    )
-    expect(configurationSource + realtimeSource).not.toMatch(
-      /@(?:transitionend|animationend)|setTimeout\(/,
-    )
   })
 })
 

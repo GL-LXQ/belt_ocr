@@ -64,7 +64,10 @@ describe('相机采集精简', () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
     const camera = wrapper.get('[aria-label="相机采集"]')
-    expect(camera.findAll('.field-name').map((field) => field.text())).toEqual(['曝光时间', '增益'])
+    expect(camera.findAll('.el-form-item__label').map((field) => field.text())).toEqual([
+      '曝光时间',
+      '增益',
+    ])
     expect(camera.findAll('input')).toHaveLength(2)
     expect(camera.find('select').exists()).toBe(false)
     for (const key of hiddenFields) {

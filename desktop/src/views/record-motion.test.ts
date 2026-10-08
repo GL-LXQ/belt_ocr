@@ -1,7 +1,8 @@
+import { findSelect, updateFilter } from '../testControls'
 import { AbnormalHandlingStatus } from '../lib/types'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
-import PaginationBar from '../components/PaginationBar.vue'
+import { ElPagination } from 'element-plus'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { readFileSync } from 'node:fs'
@@ -11,8 +12,13 @@ import HistoryView from './HistoryView.vue'
 import AbnormalView from './AbnormalView.vue'
 
 const DialogHarness = defineComponent({
-  props: ['open'],
-  template: '<section v-if="open" role="dialog"><slot /></section>',
+  props: ['modelValue', 'title', 'beforeClose'],
+  emits: ['update:modelValue'],
+  template: `<section v-if="modelValue" role="dialog" :aria-label="title">
+    <header><slot name="header" title-id="test-title" title-class="test-title"><h2>{{ title }}</h2></slot></header>
+    <button aria-label="关闭对话框" @click="$emit('update:modelValue', false)">关闭</button>
+    <slot /><slot name="footer" />
+  </section>`,
 })
 const record = {
   cycle_id: 'session-31',
@@ -55,7 +61,7 @@ const cases = [
     filter: '[aria-label="搜索识别文字"]',
     value: '新的查询',
     panel: '.history-results',
-    row: '.history-record-summary',
+    row: 'tbody .history-record-summary',
     open: '[aria-label="查看周期 session-31"]',
     copy: '[aria-label="复制周期编号"]',
   },
@@ -68,7 +74,7 @@ const cases = [
     filter: 'select[aria-label="异常机器"]',
     value: '1',
     panel: '.abnormal-events-panel',
-    row: '.abnormal-reason-cell',
+    row: 'tbody .abnormal-reason-cell',
     open: '[aria-label="查看异常事件 31"]',
     copy: '.abnormal-cycle-value button',
   },
@@ -130,7 +136,7 @@ function mountPage(entry: (typeof cases)[number]) {
           routes: [{ path: '/', component: entry.view }],
         }),
       ],
-      stubs: { AppDialog: DialogHarness },
+      stubs: { ElDialog: DialogHarness },
     },
   })
   wrappers.push(wrapper)
@@ -246,7 +252,7 @@ describe.each(cases)('$name列表反馈', (entry) => {
           ? oldQuery.promise
           : resetQuery.promise
         : original(url, options)
-    await wrapper.get(entry.filter).setValue(entry.value)
+    await updateFilter(wrapper, entry.filter, entry.value)
     await wrapper.get('form').trigger('submit')
     expect(wrapper.get(entry.row).text()).toBe('原始记录')
     expect(wrapper.get('.results-content').attributes('inert')).toBeDefined()
@@ -298,7 +304,7 @@ describe.each(cases)('$name列表反馈', (entry) => {
     await flushPromises()
     expect(wrapper.get(entry.row).text()).toBe('原始记录')
     expect(wrapper.get('.pagination').text()).toContain('第 1 / 3 页')
-    expect(wrapper.get('.pagination').attributes('aria-busy')).toBe('false')
+    expect(wrapper.get(entry.panel).attributes('aria-busy')).toBe('false')
     expect(wrapper.get(entry.open).attributes('disabled')).toBeDefined()
     expect(wrapper.get('.results-content').attributes('inert')).toBeDefined()
     expect(wrapper.get('.record-update-error').text()).toContain('网络断开')
@@ -325,10 +331,10 @@ describe.each(cases)('$name列表反馈', (entry) => {
       if (url.pathname !== `/api/v1${entry.path}`) return original(url, options)
       return url.searchParams.get('page') === '2' ? next.promise : back.promise
     }
-    wrapper.findComponent(PaginationBar).vm.$emit('change', 2)
+    wrapper.findComponent(ElPagination).vm.$emit('current-change', 2)
     await flushPromises()
     const nextRequest = requests.at(-1)!
-    wrapper.findComponent(PaginationBar).vm.$emit('change', 1)
+    wrapper.findComponent(ElPagination).vm.$emit('current-change', 1)
     await flushPromises()
     expect(nextRequest.options.signal?.aborted).toBe(true)
     back.resolve(pageResponse(entry, '最新第一页'))
@@ -352,7 +358,7 @@ describe.each(cases)('$name列表反馈', (entry) => {
         return success({ [entry.field]: [], page: 2, page_size: 20, total: 1, total_pages: 1 })
       return corrected.promise
     }
-    wrapper.findComponent(PaginationBar).vm.$emit('change', 3)
+    wrapper.findComponent(ElPagination).vm.$emit('current-change', 3)
     await flushPromises()
     expect(requests.at(-1)!.url.searchParams.get('page')).toBe('1')
     expect(wrapper.get(entry.row).text()).toBe('原始记录')
@@ -385,54 +391,40 @@ describe.each(cases)('$name列表反馈', (entry) => {
     )
     await wrapper.get(entry.copy).trigger('click')
     expect(wrapper.get(entry.copy).attributes('aria-busy')).toBe('true')
-    expect(wrapper.get(entry.copy).find('.spin').exists()).toBe(true)
+    expect(wrapper.get(entry.copy).find('.is-loading').exists()).toBe(true)
     await wrapper.get(entry.copy).trigger('click')
     expect(writeText).toHaveBeenCalledTimes(1)
-    expect(wrapper.find('.notice.success').exists()).toBe(false)
+    expect(wrapper.find('.el-alert--success').exists()).toBe(false)
     complete()
     await flushPromises()
     expect(wrapper.get(entry.copy).attributes('aria-busy')).toBe('false')
-    expect(wrapper.get('.notice.success').text()).toContain('已复制')
+    expect(wrapper.get('.el-alert--success').text()).toContain('已复制')
   })
 })
 
 describe('详情开合与减弱动态效果', () => {
-  it('技术详情连续开关即时反映目标状态，关闭时禁用隐藏控件', async () => {
+  it('技术详情反复开关后保留原始堆栈并隐藏折叠内容', async () => {
     const wrapper = mountPage(cases[1])
     await flushPromises()
     await wrapper.get(cases[1].open).trigger('click')
     await flushPromises()
-    const toggle = wrapper.get('.abnormal-traceback-toggle')
-    const tracebackContent = wrapper.get('#abnormal-event-traceback')
+    const toggle = wrapper.get('.el-collapse-item__header')
     for (const expanded of [true, false, true, false]) {
       await toggle.trigger('click')
       expect(toggle.attributes('aria-expanded')).toBe(String(expanded))
-      expect(tracebackContent.attributes('aria-hidden')).toBe(String(!expanded))
-      expect(tracebackContent.attributes('data-state')).toBe(expanded ? 'open' : 'closed')
-      expect(tracebackContent.attributes('inert') !== undefined).toBe(!expanded)
-      expect(toggle.find('.abnormal-traceback-expanded').exists()).toBe(expanded)
+      await vi.waitFor(() =>
+        expect(wrapper.get('.el-collapse-item__wrap').isVisible()).toBe(expanded),
+      )
     }
   })
 
-  it('运动只使用统一时长，加载结束无退出等待，减弱动态保留静态内容', () => {
+  it('查询反馈不等待动画，组件主题支持减少运动', () => {
     for (const view of ['HistoryView', 'AbnormalView']) {
-      const source = readFileSync(resolve(process.cwd(), `src/views/${view}.vue`), 'utf8')
-      expect(source).not.toMatch(/setTimeout|transition-delay|animation-delay|mode="out-in"/)
-      expect(source).not.toContain('TransitionGroup')
+      const source = readFileSync(resolve(process.cwd(), 'src/views/' + view + '.vue'), 'utf8')
+      expect(source).not.toMatch(/setTimeout|transition-delay|animation-delay/)
     }
-    const styles = readFileSync(resolve(process.cwd(), 'src/style.css'), 'utf8')
-    expect(styles).toContain('opacity var(--motion-state) var(--motion-ease)')
-    expect(styles).toMatch(
-      /\.record-update-feedback\.record-feedback-leave-active\s*\{\s*transition: none;/,
-    )
-    expect(styles).toContain('@media (prefers-reduced-motion: reduce)')
-    const abnormal = readFileSync(resolve(process.cwd(), 'src/views/AbnormalView.vue'), 'utf8')
-    expect(abnormal).toMatch(/\.abnormal-traceback-content\s*\{[^}]*grid-template-rows: 0fr;/)
-    expect(abnormal).toMatch(
-      /\.abnormal-traceback-content\[data-state='open'\]\s*\{[^}]*grid-template-rows: 1fr;/,
-    )
-    expect(abnormal).toMatch(
-      /\.abnormal-handling-chevron,\s*\.abnormal-traceback-chevron\s*\{\s*transition: transform var\(--motion-state\)/,
+    expect(readFileSync(resolve(process.cwd(), 'src/style.css'), 'utf8')).toContain(
+      'prefers-reduced-motion: reduce',
     )
   })
 })

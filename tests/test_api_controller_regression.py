@@ -457,10 +457,10 @@ def test_unexpected_service_error_is_not_hidden(api_services):
     """
     client, machine_service, _, _ = api_services
     machine_service.list_machines.side_effect = RuntimeError("程序错误")
-    response = client.get("/api/v1/machines", headers={"Origin": "http://localhost:1420"})
+    response = client.get("/api/v1/machines", headers={"Origin": "http://localhost:1421"})
     assert response.status_code == 500
     assert response.json()["message"] == "服务处理失败，请查看本机日志后重试。"
     assert "程序错误" not in response.text
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["x-content-type-options"] == "nosniff"
-    assert response.headers["access-control-allow-origin"] == "http://localhost:1420"
+    assert response.headers["access-control-allow-origin"] == "http://localhost:1421"

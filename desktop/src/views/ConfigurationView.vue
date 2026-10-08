@@ -1,26 +1,31 @@
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
+import type { Component } from 'vue'
 import {
-  Save,
+  computed,
+  nextTick,
+  onActivated,
+  onBeforeUnmount,
+  onDeactivated,
+  onMounted,
+  ref,
+} from 'vue'
+import {
+  DocumentChecked,
   Check,
-  RotateCcw,
-  ShieldCheck,
-  LockKeyhole,
-  ChevronDown,
+  RefreshLeft,
+  CircleCheck,
+  Lock,
   Camera,
-  Cable,
-  Activity,
-  Clock3,
-  Layers,
-  Database,
-  HardDriveDownload,
-  LoaderCircle,
-  type LucideIcon,
-} from 'lucide-vue-next'
+  Connection,
+  DataLine,
+  Timer,
+  Collection,
+  Coin,
+  Download,
+} from '@element-plus/icons-vue'
 import { api, ApiError, errorText } from '../lib/api'
 import type { Configuration, Machine } from '../lib/types'
 import { runtime } from '../composables/useRuntime'
-import AppDialog from '../components/AppDialog.vue'
 import StatePanel from '../components/StatePanel.vue'
 interface ConfigField {
   key: string
@@ -29,7 +34,7 @@ interface ConfigField {
   nullable?: boolean
   type: 'number' | 'text'
 }
-const groups: { name: string; icon: LucideIcon; tone: string; fields: ConfigField[] }[] = [
+const groups: { name: string; icon: Component; tone: string; fields: ConfigField[] }[] = [
   {
     name: '相机采集',
     icon: Camera,
@@ -47,7 +52,7 @@ const groups: { name: string; icon: LucideIcon; tone: string; fields: ConfigFiel
   },
   {
     name: 'IO 通信',
-    icon: Cable,
+    icon: Connection,
     tone: 'green',
     fields: [
       { key: 'modbus_serial_port', label: '串口', type: 'text' },
@@ -57,7 +62,7 @@ const groups: { name: string; icon: LucideIcon; tone: string; fields: ConfigFiel
   },
   {
     name: '频率采集',
-    icon: Activity,
+    icon: DataLine,
     tone: 'purple',
     fields: [
       { key: 'minimum_frequency_hz', label: '有效频率下限', type: 'number', unit: 'Hz' },
@@ -66,7 +71,7 @@ const groups: { name: string; icon: LucideIcon; tone: string; fields: ConfigFiel
   },
   {
     name: '识别与周期',
-    icon: Clock3,
+    icon: Timer,
     tone: 'orange',
     fields: [
       { key: 'ocr_result_timeout_ms', label: 'OCR 处理期限', type: 'number', unit: 'ms' },
@@ -78,7 +83,7 @@ const groups: { name: string; icon: LucideIcon; tone: string; fields: ConfigFiel
 const previewGroups = [
   {
     name: '数据分表',
-    icon: Database,
+    icon: Coin,
     tone: 'purple',
     fields: [
       { id: 'preview-partition-period', label: '分表周期', value: '每 1 个月' },
@@ -88,7 +93,7 @@ const previewGroups = [
   },
   {
     name: '数据备份',
-    icon: HardDriveDownload,
+    icon: Download,
     tone: 'green',
     fields: [
       { id: 'preview-backup-directory', label: '备份目录', value: 'D:\\BeltVision\\backups' },
@@ -188,6 +193,10 @@ async function load() {
  * Returns: 无；只更新对应草稿字段。
  */
 function updateField(field: ConfigField, value: string) {
+  // 记录当前字段的输入焦点。
+  const inputWasFocused = document.activeElement?.id === field.key
+
+  // 按字段类型更新草稿，并保留异常原文。
   const numeric = Number(value)
   draft.value[field.key] =
     field.nullable && value === ''
@@ -199,10 +208,17 @@ function updateField(field: ConfigField, value: string) {
             ? numeric
             : value
         : value
+
+  // 清除已修正字段的错误标记。
   invalidFields.value = invalidFields.value.filter(
     (item) => item.field !== field.key || !Number.isFinite(numeric),
   )
+
+  // 清除上次操作反馈。
   message.value = ''
+
+  // 输入类型更新后恢复原字段焦点。
+  if (inputWasFocused) void nextTick(() => document.getElementById(field.key)?.focus())
 }
 /**
  * 更新 DI 草稿并保留清空或异常输入给后端校验。
@@ -210,14 +226,26 @@ function updateField(field: ConfigField, value: string) {
  * Returns: 无；草稿通道更新，未保存文件。
  */
 function updateChannel(id: string, value: string) {
+  // 记录当前通道的输入焦点。
+  const inputId = `machine-channel-${id}`
+  const inputWasFocused = document.activeElement?.id === inputId
+
+  // 更新通道草稿并保留空值和异常原文。
   const updated = { ...channels.value }
   const numeric = Number(value)
   updated[id] = value === '' ? null : Number.isFinite(numeric) ? numeric : value
+  draft.value.io_machine_channels = updated
+
+  // 清除已修正通道的错误标记。
   invalidFields.value = invalidFields.value.filter(
     (item) => item.field !== `io_machine_channels.${id}` || !Number.isFinite(numeric),
   )
-  draft.value.io_machine_channels = updated
+
+  // 清除上次操作反馈。
   message.value = ''
+
+  // 输入类型更新后恢复原通道焦点。
+  if (inputWasFocused) void nextTick(() => document.getElementById(inputId)?.focus())
 }
 /**
  * 向后端校验或带版本保存可编辑配置。
@@ -293,250 +321,249 @@ onActivated(() => {
 </script>
 <template>
   <div class="page-stack configuration-page">
-    <div class="page-intro">
-      <p class="page-description">统一管理现场采集参数。修改先保留为草稿，校验通过后再保存。</p>
-    </div>
-    <div v-if="locked" class="notice warning">
-      监测运行期间不能保存配置。请先停止监测，已有草稿会保留。
-    </div>
-    <StatePanel
-      v-if="loading || !initialized"
-      :loading="loading"
-      :error="error"
-      @retry="load"
-    /><template v-if="initialized && !loading"
-      ><div v-if="invalidFields.length" class="notice warning" role="alert">
-        <span
-          >配置包含需要修正的非有限数值：<span v-for="item in invalidFields" :key="item.field"
-            >{{ item.field }} = {{ item.raw_value }}（{{ item.message }}）。</span
-          ></span
+    <p class="page-description">统一管理现场采集参数。修改先保留为草稿，校验通过后再保存。</p>
+    <ElAlert
+      v-if="locked"
+      type="warning"
+      :closable="false"
+      show-icon
+      title="监测运行期间不能保存配置。请先停止监测，已有草稿会保留。"
+    />
+    <StatePanel v-if="loading || !initialized" :loading="loading" :error="error" @retry="load" />
+    <template v-if="initialized && !loading">
+      <ElAlert v-if="invalidFields.length" type="warning" :closable="false" show-icon>
+        配置包含需要修正的非有限数值：<span v-for="item in invalidFields" :key="item.field"
+          >{{ item.field }} = {{ item.raw_value }}（{{ item.message }}）。</span
         >
-      </div>
-      <form class="configuration-panel" :aria-busy="saving" @submit.prevent="submit(true)">
-        <fieldset :disabled="saving" class="form-fieldset">
-          <div class="configuration-sections">
-            <section
-              v-for="group in groups"
-              :key="group.name"
-              class="panel configuration-section parameter-card"
-              :aria-label="group.name"
-            >
-              <div class="configuration-heading">
-                <span class="config-icon" :class="`config-icon-${group.tone}`" aria-hidden="true">
-                  <component :is="group.icon" :size="19" />
-                </span>
-                <h2>{{ group.name }}</h2>
-              </div>
-              <div class="form-grid">
-                <label
-                  v-for="field in group.fields"
-                  :key="field.key"
-                  class="field-label"
-                  :for="field.key"
-                  ><span class="field-name">{{ field.label }}</span
-                  ><span class="input-unit" :class="{ 'has-unit': field.unit }"
-                    ><input
-                      :id="field.key"
-                      :type="
-                        invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
-                      "
-                      :value="draft[field.key] ?? ''"
-                      :step="field.type === 'number' ? 'any' : undefined"
-                      :placeholder="field.nullable ? '沿用设备设置' : ''"
-                      :aria-invalid="
-                        fieldError === field.key ||
-                        invalidFields.some((item) => item.field === field.key)
-                      "
-                      @input="updateField(field, ($event.target as HTMLInputElement).value)"
-                    /><span v-if="field.unit">{{ field.unit }}</span></span
-                  ></label
-                >
-              </div>
-            </section>
-            <section
-              v-for="group in previewGroups"
-              :key="group.name"
-              class="panel configuration-section parameter-card configuration-preview"
-              :aria-label="group.name"
-            >
-              <div class="configuration-heading">
-                <span class="config-icon" :class="`config-icon-${group.tone}`" aria-hidden="true">
-                  <component :is="group.icon" :size="19" />
-                </span>
-                <h2>{{ group.name }}</h2>
-              </div>
-              <div class="form-grid">
-                <label
-                  v-for="field in group.fields"
-                  :key="field.id"
-                  class="field-label"
-                  :for="field.id"
-                  ><span class="field-name">{{ field.label }}</span
-                  ><span class="input-unit"
-                    ><input :id="field.id" type="text" :value="field.value" readonly /></span
-                ></label>
-                <div v-if="group.action" class="preview-actions">
-                  <button class="button secondary" type="button">{{ group.action }}</button>
-                </div>
-              </div>
-            </section>
-            <section
-              class="panel configuration-section configuration-channels"
-              aria-labelledby="configuration-channels-title"
-            >
-              <div class="configuration-heading">
-                <span class="config-icon config-icon-blue" aria-hidden="true">
-                  <Layers :size="19" />
-                </span>
-                <h2 id="configuration-channels-title">机器与 DI 通道</h2>
-              </div>
-              <div v-if="!channelIds.length" class="muted">添加机器后，可在此配置 DI 通道。</div>
-              <div v-else class="channel-list">
-                <label v-for="id in channelIds" :key="id" class="channel-row"
-                  ><span class="channel-identity" :title="`机器 ${id}`">{{
-                    machines.find((machine) => String(machine.id) === id)?.machine_name ||
-                    `保留绑定 · 机器 ${id}`
-                  }}</span
-                  ><span class="input-unit has-unit"
-                    ><input
-                      :type="
-                        invalidFields.some((item) => item.field === `io_machine_channels.${id}`)
-                          ? 'text'
-                          : 'number'
-                      "
-                      step="1"
-                      :value="channels[id] ?? ''"
-                      :aria-label="`机器 ${id} DI 通道`"
-                      :aria-invalid="
-                        fieldError === `io_machine_channels.${id}` ||
-                        invalidFields.some((item) => item.field === `io_machine_channels.${id}`)
-                      "
-                      placeholder="未绑定"
-                      @input="updateChannel(id, ($event.target as HTMLInputElement).value)"
-                    /><span>DI</span></span
-                  ></label
-                >
-              </div>
-            </section>
-            <details class="panel readonly-section">
-              <summary>
-                <span><LockKeyhole :size="17" />只读运行参数</span><ChevronDown :size="17" />
-              </summary>
-              <dl class="readonly-list">
-                <div v-for="[key, value] in readonlyFields" :key="key">
-                  <dt class="mono">{{ key }}</dt>
-                  <dd class="mono">
-                    {{
-                      value === null
-                        ? '未设置'
-                        : typeof value === 'object'
-                          ? JSON.stringify(value)
-                          : String(value)
-                    }}
-                  </dd>
-                </div>
-              </dl>
-            </details>
-          </div>
-          <div class="configuration-footer">
-            <div class="configuration-messages">
-              <span v-if="dirty" class="badge pending">有未保存修改</span
-              ><span v-else class="badge normal"><Check :size="13" />已与配置同步</span>
-              <p v-if="error" class="inline-error" role="alert">{{ error }}</p>
-              <p v-if="conflict" class="muted">
-                草稿仍保留。请重新读取最新配置，再检查并应用需要的修改。
-              </p>
-              <p v-if="message" class="save-message" role="status">
-                <Check :size="16" />{{ message }}
-              </p>
+      </ElAlert>
+      <ElForm
+        class="configuration-panel"
+        label-position="left"
+        label-width="112px"
+        :disabled="saving"
+        :aria-busy="saving"
+        @submit.prevent="submit(true)"
+      >
+        <div class="configuration-sections">
+          <section
+            v-for="group in groups"
+            :key="group.name"
+            class="panel configuration-section parameter-card"
+            :aria-label="group.name"
+          >
+            <div class="configuration-heading">
+              <ElIcon class="config-icon" :class="`config-icon-${group.tone}`" :size="19"
+                ><component :is="group.icon"
+              /></ElIcon>
+              <h2>{{ group.name }}</h2>
             </div>
-            <div class="inline-actions">
-              <button class="button ghost" type="button" :disabled="saving" @click="requestReload">
-                <RotateCcw :size="15" />重新读取</button
-              ><button
-                class="button secondary"
-                :class="{ 'operation-pending': pendingOperation === 'validate' }"
-                :aria-busy="pendingOperation === 'validate'"
-                type="button"
-                :disabled="saving"
-                @click="submit(false)"
+            <!-- 保留字符串输入与原有数值转换、可空值和异常值处理。 -->
+            <ElFormItem
+              v-for="field in group.fields"
+              :key="field.key"
+              :label="field.label"
+              :for="field.key"
+              :error="
+                fieldError === field.key
+                  ? error
+                  : invalidFields.find((item) => item.field === field.key)?.message
+              "
+            >
+              <ElInput
+                :key="invalidFields.some((item) => item.field === field.key) ? 'text' : field.type"
+                :id="field.key"
+                :model-value="String(draft[field.key] ?? '')"
+                :type="invalidFields.some((item) => item.field === field.key) ? 'text' : field.type"
+                :step="field.type === 'number' ? 'any' : undefined"
+                :placeholder="field.nullable ? '沿用设备设置' : ''"
+                :aria-invalid="
+                  fieldError === field.key || invalidFields.some((item) => item.field === field.key)
+                "
+                @update:model-value="updateField(field, $event)"
               >
-                <LoaderCircle
-                  v-if="pendingOperation === 'validate'"
-                  class="operation-spinner"
-                  :size="16"
-                  aria-hidden="true"
-                /><ShieldCheck v-else :size="16" />{{
-                  pendingOperation === 'validate' ? '正在校验' : '校验配置'
-                }}</button
-              ><button
-                class="button primary"
-                :class="{ 'operation-pending': pendingOperation === 'save' }"
-                :aria-busy="pendingOperation === 'save'"
-                type="submit"
-                :disabled="saving || locked || conflict || !dirty"
-              >
-                <LoaderCircle
-                  v-if="pendingOperation === 'save'"
-                  class="operation-spinner"
-                  :size="16"
-                  aria-hidden="true"
-                /><Save v-else :size="16" />{{
-                  pendingOperation === 'save' ? '正在保存' : '保存配置'
-                }}
-              </button>
+                <template v-if="field.unit" #suffix>{{ field.unit }}</template>
+              </ElInput>
+            </ElFormItem>
+          </section>
+          <section
+            v-for="group in previewGroups"
+            :key="group.name"
+            class="panel configuration-section parameter-card configuration-preview"
+            :aria-label="group.name"
+          >
+            <div class="configuration-heading">
+              <ElIcon class="config-icon" :class="`config-icon-${group.tone}`" :size="19"
+                ><component :is="group.icon"
+              /></ElIcon>
+              <h2>{{ group.name }}</h2>
             </div>
+            <ElFormItem
+              v-for="field in group.fields"
+              :key="field.id"
+              :label="field.label"
+              :for="field.id"
+            >
+              <ElInput :id="field.id" :model-value="field.value" readonly />
+            </ElFormItem>
+            <ElFormItem v-if="group.action" class="preview-actions"
+              ><ElButton>{{ group.action }}</ElButton></ElFormItem
+            >
+          </section>
+          <section
+            class="panel configuration-section configuration-channels"
+            aria-labelledby="configuration-channels-title"
+          >
+            <div class="configuration-heading">
+              <ElIcon class="config-icon config-icon-blue" :size="19"><Collection /></ElIcon>
+              <h2 id="configuration-channels-title">机器与 DI 通道</h2>
+            </div>
+            <ElEmpty
+              v-if="!channelIds.length"
+              :image-size="48"
+              description="添加机器后，可在此配置 DI 通道。"
+            />
+            <div v-else class="channel-list">
+              <ElFormItem
+                v-for="machineId in channelIds"
+                :key="machineId"
+                :label="
+                  machines.find((machine) => String(machine.id) === machineId)?.machine_name ||
+                  `保留绑定 · 机器 ${machineId}`
+                "
+                :error="
+                  fieldError === `io_machine_channels.${machineId}`
+                    ? error
+                    : invalidFields.find(
+                        (item) => item.field === `io_machine_channels.${machineId}`,
+                      )?.message
+                "
+              >
+                <ElInput
+                  :key="
+                    invalidFields.some((item) => item.field === `io_machine_channels.${machineId}`)
+                      ? 'text'
+                      : 'number'
+                  "
+                  :id="`machine-channel-${machineId}`"
+                  :type="
+                    invalidFields.some((item) => item.field === `io_machine_channels.${machineId}`)
+                      ? 'text'
+                      : 'number'
+                  "
+                  step="1"
+                  :model-value="String(channels[machineId] ?? '')"
+                  :aria-label="`机器 ${machineId} DI 通道`"
+                  :aria-invalid="
+                    fieldError === `io_machine_channels.${machineId}` ||
+                    invalidFields.some((item) => item.field === `io_machine_channels.${machineId}`)
+                  "
+                  placeholder="未绑定"
+                  @update:model-value="updateChannel(machineId, $event)"
+                  ><template #suffix>DI</template></ElInput
+                >
+              </ElFormItem>
+            </div>
+          </section>
+          <ElCollapse class="panel readonly-section">
+            <ElCollapseItem name="readonly">
+              <template #title
+                ><ElIcon><Lock /></ElIcon><span>只读运行参数</span></template
+              >
+              <ElDescriptions :column="1" border size="small" class="readonly-list">
+                <ElDescriptionsItem v-for="[key, value] in readonlyFields" :key="key" :label="key">
+                  {{
+                    value === null
+                      ? '未设置'
+                      : typeof value === 'object'
+                        ? JSON.stringify(value)
+                        : String(value)
+                  }}
+                </ElDescriptionsItem>
+              </ElDescriptions>
+            </ElCollapseItem>
+          </ElCollapse>
+        </div>
+        <div class="configuration-footer panel">
+          <div class="configuration-messages">
+            <ElTag :type="dirty ? 'warning' : 'success'" disable-transitions>
+              <ElIcon v-if="!dirty"><Check /></ElIcon>{{ dirty ? '有未保存修改' : '已与配置同步' }}
+            </ElTag>
+            <ElAlert v-if="error" type="error" :closable="false" :title="error" />
+            <p v-if="conflict" class="muted">
+              草稿仍保留。请重新读取最新配置，再检查并应用需要的修改。
+            </p>
+            <ElAlert
+              v-if="message"
+              type="success"
+              :closable="false"
+              :title="message"
+              role="status"
+            />
           </div>
-        </fieldset>
-      </form></template
-    ><AppDialog
-      :open="reloadDialog"
+          <div class="inline-actions">
+            <ElButton :icon="RefreshLeft" :disabled="saving" @click="requestReload"
+              >重新读取</ElButton
+            >
+            <ElButton
+              :icon="CircleCheck"
+              :loading="pendingOperation === 'validate'"
+              :aria-busy="pendingOperation === 'validate'"
+              :disabled="saving"
+              @click="submit(false)"
+              >{{ pendingOperation === 'validate' ? '正在校验' : '校验配置' }}</ElButton
+            >
+            <ElButton
+              type="primary"
+              native-type="submit"
+              :icon="DocumentChecked"
+              :loading="pendingOperation === 'save'"
+              :aria-busy="pendingOperation === 'save'"
+              :disabled="saving || locked || conflict || !dirty"
+              >{{ pendingOperation === 'save' ? '正在保存' : '保存配置' }}</ElButton
+            >
+          </div>
+        </div>
+      </ElForm>
+    </template>
+    <ElDialog
+      v-model="reloadDialog"
       title="重新读取并放弃草稿？"
-      description="当前未保存的修改将被最新已保存配置替换。"
-      @update:open="reloadDialog = $event"
-      ><div class="dialog-actions">
-        <button class="button secondary" @click="reloadDialog = false">保留草稿</button
-        ><button
-          class="button danger"
+      width="520"
+      append-to-body
+      destroy-on-close
+      align-center
+    >
+      <p class="dialog-description">当前未保存的修改将被最新已保存配置替换。</p>
+      <template #footer
+        ><ElButton @click="reloadDialog = false">保留草稿</ElButton>
+        <ElButton
+          type="danger"
           @click="
-            ($event) => {
+            () => {
               reloadDialog = false
               load()
             }
           "
-        >
-          放弃草稿并读取
-        </button>
-      </div></AppDialog
-    >
+          >放弃草稿并读取</ElButton
+        ></template
+      >
+    </ElDialog>
   </div>
 </template>
 
 <style scoped>
+/* 参数卡片按页面宽度排列，DI 和只读参数占满一行。 */
 .configuration-page {
-  width: 100%;
-  align-self: flex-start;
-  gap: 16px;
   container-type: inline-size;
-}
-.configuration-panel {
-  min-width: 0;
 }
 .configuration-sections {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  align-items: stretch;
   gap: 16px;
-}
-.configuration-section,
-.readonly-section {
-  min-width: 0;
-  border-color: #e2e8f0;
-  border-radius: 12px;
-  box-shadow: 0 2px 6px #20365103;
 }
 .configuration-section {
   padding: 18px;
+  min-width: 0;
 }
 .configuration-channels,
 .readonly-section {
@@ -546,153 +573,66 @@ onActivated(() => {
   display: flex;
   align-items: center;
   gap: 10px;
-  margin: 0 0 16px;
+  margin-bottom: 18px;
 }
 .configuration-heading h2 {
-  margin: 0;
-  color: #344151;
   font-size: 14px;
   font-weight: 600;
-  line-height: 1.5;
 }
 .config-icon {
   width: 32px;
   height: 32px;
   border-radius: 9px;
+  flex: none;
 }
 .config-icon-blue {
-  color: #376dca;
-  background: #edf3ff;
+  color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
 }
 .config-icon-green {
-  color: #208266;
-  background: #eaf7f1;
+  color: var(--el-color-success);
+  background: var(--el-color-success-light-9);
 }
 .config-icon-purple {
   color: #7854bb;
   background: #f2edfc;
 }
 .config-icon-orange {
-  color: #b57132;
-  background: #fff3e8;
+  color: var(--el-color-warning);
+  background: var(--el-color-warning-light-9);
 }
-.configuration-section .form-grid,
+.configuration-section :deep(.el-form-item) {
+  margin-bottom: 16px;
+}
+.configuration-section :deep(.el-form-item:last-child) {
+  margin-bottom: 0;
+}
+.configuration-section :deep(.el-form-item__label) {
+  justify-content: flex-end;
+  height: auto;
+  line-height: 20px;
+  padding-top: 10px;
+  overflow-wrap: anywhere;
+}
 .channel-list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  align-items: start;
-  gap: 10px 16px;
-}
-.configuration-section .field-label,
-.preview-actions,
-.channel-row {
-  display: grid;
-  grid-template-columns: 112px minmax(0, 200px);
-  min-width: 0;
-  align-items: start;
-  justify-content: start;
-  gap: 0 8px;
-  color: #4d5c6d;
-  font-size: 12px;
-  line-height: 1.5;
-}
-.configuration-section .field-label {
-  grid-column: auto;
-}
-.preview-actions .button {
-  grid-column: 2;
-  justify-self: start;
-}
-.field-name,
-.channel-identity {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  min-height: 40px;
-  min-width: 0;
-  text-align: right;
-  overflow-wrap: anywhere;
-}
-.configuration-section input {
-  min-width: 0;
-  height: 40px;
-  min-height: 40px;
-  border-radius: 8px;
-}
-.configuration-section input:hover:not(:disabled):not(:focus):not([aria-invalid='true']) {
-  border-color: #b6c6dc;
-}
-.configuration-section .input-unit {
-  min-width: 0;
-  width: 100%;
-}
-.configuration-section .input-unit input {
-  padding-right: 10px;
-  font-variant-numeric: tabular-nums;
-}
-.configuration-section .has-unit input {
-  padding-right: 44px;
-}
-.configuration-section .input-unit > span {
-  font-size: 11px;
+  gap: 0 32px;
 }
 .readonly-section {
-  padding: 0;
+  padding: 0 18px;
 }
-.readonly-section summary {
-  gap: 16px;
-  padding: 15px 18px;
-  border-radius: 11px;
-  color: #4d5c6d;
-  font-size: 12px;
-  transition: background-color var(--motion-state) var(--motion-ease);
-}
-.readonly-section summary:hover {
-  background: #f8fafc;
-}
-.readonly-section summary > svg {
-  flex: none;
-  transition: transform var(--motion-state) var(--motion-ease);
-}
-.readonly-section[open] summary > svg {
-  transform: rotate(180deg);
-}
-/* 支持原生折叠插值的浏览器平滑展开，其他浏览器保持原生即时开合。 */
-@supports (interpolate-size: allow-keywords) {
-  .readonly-section::details-content {
-    interpolate-size: allow-keywords;
-    block-size: 0;
-    overflow: clip;
-    transition:
-      block-size var(--motion-state) var(--motion-ease),
-      content-visibility var(--motion-state) allow-discrete;
-  }
-  .readonly-section[open]::details-content {
-    block-size: auto;
-  }
-}
-.readonly-list {
-  grid-template-columns: minmax(0, 1fr);
-  gap: 16px 32px;
-  margin: 0 18px 18px;
-  padding-top: 16px;
-  border-top: 1px solid #edf0f4;
-}
-.readonly-list dt,
-.readonly-list dd {
-  font-size: 11px;
+.readonly-section :deep(.el-collapse-item__header) {
+  gap: 10px;
 }
 .configuration-footer {
-  position: static;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
   gap: 16px 24px;
   margin-top: 16px;
   padding: 16px 18px;
-  border: 1px solid #e2e8f0;
-  border-radius: 12px;
-  background: #fff;
-  backdrop-filter: none;
-  box-shadow: none;
 }
 .configuration-messages {
   display: flex;
@@ -701,77 +641,20 @@ onActivated(() => {
   align-items: flex-start;
   gap: 8px;
   min-width: 0;
-  overflow-wrap: anywhere;
-}
-.configuration-messages .muted,
-.save-message {
-  font-size: 12px;
-}
-.save-message {
-  align-items: flex-start;
-  line-height: 1.6;
-}
-.save-message svg {
-  flex: none;
-  margin-top: 2px;
 }
 .configuration-footer .inline-actions {
-  width: auto;
   flex-wrap: wrap;
-  gap: 8px;
-}
-.configuration-footer .button {
-  flex: none;
-  min-height: 40px;
-  padding: 9px 14px;
-  font-size: 12px;
 }
 @container (min-width: 736px) {
   .configuration-sections,
-  .readonly-list {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
   .channel-list {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    column-gap: 54px;
   }
 }
 @container (min-width: 1112px) {
-  .configuration-sections {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
+  .configuration-sections,
   .channel-list {
     grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-@container (max-width: 520px) {
-  .configuration-footer .inline-actions {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    width: 100%;
-  }
-  .configuration-footer .button {
-    min-height: 44px;
-  }
-  .configuration-footer .button.primary {
-    grid-column: 1 / -1;
-  }
-}
-@container (max-width: 360px) {
-  .configuration-section {
-    padding: 14px;
-  }
-  .configuration-section .field-label,
-  .preview-actions,
-  .channel-row {
-    grid-template-columns: 104px minmax(0, 200px);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .readonly-section summary,
-  .readonly-section summary > svg,
-  .readonly-section::details-content {
-    transition: none;
   }
 }
 </style>

@@ -70,7 +70,6 @@ async def test_shutdown_log_describes_pending_cycles(
         runtime.application_exit_requested.set()
     elif stop_mode == "failure":
         runtime.failure = RuntimeError("测试故障")
-        runtime.application_exit_requested.set()
 
     # 执行两次停止并核对只输出一份停止上下文。
     caplog.set_level(logging.INFO)
@@ -112,6 +111,7 @@ async def test_system_failure_stops_signals_and_schedules_shutdown_once(
     runtime = SystemRuntime(config)
     runtime.accepting_signals = True
     runtime._shutdown_system_and_release_resources = AsyncMock()
+    runtime.database.save_abnormal_event = Mock()
     storage_error = OSError("证据图片写入失败")
     notifications = []
     runtime.notify_system_failure = lambda: notifications.append(
@@ -126,6 +126,7 @@ async def test_system_failure_stops_signals_and_schedules_shutdown_once(
     assert notifications[-1][0] is storage_error
     assert len(notifications) == 2
     await shutdown_task
+    await runtime.system_failure_audit_task
 
     # 核对首次故障和信号入口状态。
     assert runtime.failure is storage_error
@@ -163,6 +164,7 @@ async def test_failure_notification_error_does_not_interrupt_shutdown(tmp_path, 
     runtime.notify_system_failure = Mock(side_effect=RuntimeError("通知投递失败"))
     runtime.text_recognizer.request_abort = Mock()
     runtime._shutdown_system_and_release_resources = AsyncMock()
+    runtime.database.save_abnormal_event = Mock()
     runtime.handle_system_failure(root)
 
     # 核对通知异常没有覆盖首次故障，停止流程仍正常执行。
@@ -173,6 +175,7 @@ async def test_failure_notification_error_does_not_interrupt_shutdown(tmp_path, 
     runtime.text_recognizer.request_abort.assert_called_once()
     assert runtime.shutdown_task is not None
     await runtime.shutdown_task
+    await runtime.system_failure_audit_task
     runtime._shutdown_system_and_release_resources.assert_awaited_once()
     runtime.notify_system_failure.assert_called_once()
     assert runtime.cleanup_diagnostics == []
@@ -259,6 +262,7 @@ async def test_io_read_error_precedes_close_error(tmp_path: Path) -> None:
     runtime.database.initialize()
     machine = SimpleNamespace(
         cycle_contexts={},
+        audited_system_error=None,
         discard_pending_events=Mock(),
         release_resources=AsyncMock(),
     )

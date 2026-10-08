@@ -1,3 +1,4 @@
+import { getDescription } from '../testControls'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
@@ -10,12 +11,12 @@ import HistoryView from './HistoryView.vue'
 
 // 仅替换浮层挂载位置，保留标题槽、真实表单和证据组件。
 const DialogHarness = defineComponent({
-  props: ['open', 'title', 'contentClass'],
-  emits: ['update:open'],
-  template: `<section v-if="open" role="dialog" :aria-label="title" :class="contentClass">
-    <header><h2>{{ title }}</h2><slot name="heading-actions" /></header>
-    <button aria-label="关闭对话框" @click="$emit('update:open', false)">×</button>
-    <slot />
+  props: ['modelValue', 'title', 'beforeClose'],
+  emits: ['update:modelValue'],
+  template: `<section v-if="modelValue" role="dialog" :aria-label="title">
+    <header><slot name="header" title-id="test-title" title-class="test-title"><h2>{{ title }}</h2></slot></header>
+    <button aria-label="关闭对话框" @click="$emit('update:modelValue', false)">关闭</button>
+    <slot /><slot name="footer" />
   </section>`,
 })
 const wrappers: VueWrapper[] = []
@@ -78,7 +79,7 @@ function deferredResponse() {
 function mountPage() {
   const wrapper = mount(HistoryView, {
     attachTo: document.body,
-    global: { stubs: { AppDialog: DialogHarness } },
+    global: { stubs: { ElDialog: DialogHarness } },
   })
   wrappers.push(wrapper)
   return wrapper
@@ -150,9 +151,9 @@ describe('历史页布局还原', () => {
     await flushPromises()
 
     // 翻页请求未完成时，旧记录仍显示第一页的序号。
-    expect(wrapper.get('.history-row-number').text()).toBe('1')
+    expect(wrapper.get('tbody .history-row-number').text()).toBe('1')
     await wrapper.get('[aria-label="下一页"]').trigger('click')
-    expect(wrapper.get('.history-row-number').text()).toBe('1')
+    expect(wrapper.get('tbody .history-row-number').text()).toBe('1')
 
     // 第二页响应返回后，序号从 21 继续递增。
     secondPage.resolve(
@@ -165,7 +166,10 @@ describe('历史页布局还原', () => {
       }),
     )
     await flushPromises()
-    expect(wrapper.findAll('.history-row-number').map((cell) => cell.text())).toEqual(['21', '22'])
+    expect(wrapper.findAll('tbody .history-row-number').map((cell) => cell.text())).toEqual([
+      '21',
+      '22',
+    ])
   })
 
   it('展示序号及原有六列与单行摘要，仅在底部显示总数', async () => {
@@ -189,7 +193,7 @@ describe('历史页布局还原', () => {
       '待复核',
       '查看',
     ])
-    expect(wrapper.get('.history-record-summary').attributes('title')).toBe(
+    expect(wrapper.get('tbody .history-record-summary [title]').attributes('title')).toBe(
       record.recognized_lines.join('\n'),
     )
     expect(wrapper.find('.table-heading').exists()).toBe(false)
@@ -208,12 +212,12 @@ describe('历史页布局还原', () => {
     }
     const wrapper = mountPage()
     await flushPromises()
-    expect(wrapper.get('.history-record-summary').text()).toBe('FINAL LINE；SECOND')
-    expect(wrapper.get('.history-frequency').text()).toBe('—')
+    expect(wrapper.get('tbody .history-record-summary').text()).toBe('FINAL LINE；SECOND')
+    expect(wrapper.get('tbody .history-frequency').text()).toBe('—')
     record = { ...record, reviewed_lines: [] }
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(wrapper.get('.history-record-summary').text()).toBe('--')
+    expect(wrapper.get('tbody .history-record-summary').text()).toBe('--')
   })
 
   it('待复核详情在同一滚动区按摘要、结果、原因、编辑、证据、元数据排列', async () => {
@@ -227,7 +231,11 @@ describe('历史页布局还原', () => {
     expect(
       Array.from(body.element.children)
         .filter((element) => element.tagName !== 'TRANSITION-STUB')
-        .map((element) => element.className),
+        .map(
+          (element) =>
+            Array.from(element.classList).find((name) => !name.startsWith('el-')) ||
+            element.className,
+        ),
     ).toEqual([
       'history-summary-card',
       'history-result-cards',
@@ -251,8 +259,8 @@ describe('历史页布局还原', () => {
       '确认无误',
       '保存并完成复核',
     ])
-    expect(body.get('.history-directory-meta dd').text()).toBe(record.evidence_directory)
-    expect(body.get('.history-cycle-meta dd').text()).toBe(record.cycle_id)
+    expect(getDescription(body, '证据目录').text()).toBe(record.evidence_directory)
+    expect(getDescription(body, '周期编号').text()).toBe(record.cycle_id)
     expect(body.find('.history-reviewed-meta').exists()).toBe(false)
     expect(dialog.get('.history-detail-actions').element.parentElement).toBe(dialog.element)
     expect(requests.some((request) => request.url.pathname === `${recordPath}/evidence`)).toBe(true)
@@ -276,7 +284,7 @@ describe('历史页布局还原', () => {
       expect(wrapper.find('.history-review-reason').exists()).toBe(true)
       expect(wrapper.find('textarea').exists()).toBe(false)
       expect(wrapper.find('.history-review-actions').exists()).toBe(false)
-      expect(wrapper.get('.history-reviewed-meta dd').text()).toBe(formatDate(record.reviewed_at))
+      expect(getDescription(wrapper, '复核时间').text()).toBe(formatDate(record.reviewed_at))
     },
   )
 
@@ -389,7 +397,7 @@ describe('历史页布局还原', () => {
     await flushPromises()
     const dialog = wrapper.get('[role="dialog"]')
     expect(dialog.get('[role="alert"]').text()).toContain('详情同步失败')
-    expect(dialog.get('.notice.success').text()).toBe('复核结果已保存。')
+    expect(dialog.get('.el-alert--success').text()).toBe('复核结果已保存。')
     expect(dialog.find('.history-review-editor').exists()).toBe(false)
     expect(dialog.find('.history-detail-status').exists()).toBe(false)
     expect(requests.filter((request) => request.url.pathname.endsWith('/review'))).toHaveLength(1)
@@ -474,8 +482,8 @@ describe('历史页布局还原', () => {
         : new Response(JSON.stringify({ success: false, message: '旧保存错误' }), { status: 503 }),
     )
     await flushPromises()
-    expect(wrapper.find('.notice.success').exists()).toBe(false)
-    expect(wrapper.find('.history-review-editor .inline-error').exists()).toBe(false)
+    expect(wrapper.find('.el-alert--success').exists()).toBe(false)
+    expect(wrapper.find('.history-review-editor .el-alert--error').exists()).toBe(false)
     if (outcome === '成功') {
       expect(wrapper.find('textarea').exists()).toBe(false)
       expect(wrapper.get('.history-detail-status').text()).toBe('已复核')
@@ -493,8 +501,8 @@ describe('历史页布局还原', () => {
     writeText.mockRejectedValueOnce(new Error('剪贴板拒绝'))
     await wrapper.get('[aria-label="复制周期编号"]').trigger('click')
     await flushPromises()
-    expect(wrapper.get('.inline-error').text()).toContain('剪贴板拒绝')
-    expect(wrapper.get('.history-cycle-meta dd').text()).toBe(record.cycle_id)
+    expect(wrapper.get('.el-alert--error').text()).toContain('剪贴板拒绝')
+    expect(getDescription(wrapper, '周期编号').text()).toBe(record.cycle_id)
   })
 
   it('不存在或读取失败的详情保留关闭和重试入口', async () => {
@@ -519,14 +527,11 @@ describe('历史页布局还原', () => {
     expect(wrapper.get('.history-record-meta').text()).toContain(record.cycle_id)
   })
 
-  it('源码锁定原版表格尺寸与统一滚动结构，不改共享标题或筛选组件', () => {
+  it('表格使用组件库，详情保留独立滚动和业务筛选', () => {
     const source = readFileSync(resolve(process.cwd(), 'src/views/HistoryView.vue'), 'utf8')
-    expect(source).toMatch(/\.history-table th\s*\{[^}]*height: 44px/)
-    expect(source).toMatch(/\.history-table td\s*\{[^}]*height: 58px/)
+    expect(source).toContain('<ElTable')
+    expect(source).toContain('<ElPagination')
     expect(source).toMatch(/\.history-detail-scroll\s*\{[^}]*overflow-y: auto/)
-    expect(source).toMatch(/\.history-review-editor textarea\s*\{[^}]*height: 125px/)
     expect(source).toContain('<RecordFilters')
-    expect(source).not.toContain('TabsRoot')
-    expect(source).not.toContain('page-heading')
   })
 })

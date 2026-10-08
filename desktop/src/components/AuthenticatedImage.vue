@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
-import { ImageOff, LoaderCircle } from 'lucide-vue-next'
+import { Picture, Loading } from '@element-plus/icons-vue'
 import { imageBlob, errorText } from '../lib/api'
 const props = withDefaults(
   defineProps<{ path: string; alt: string; active?: boolean; retryable?: boolean }>(),
@@ -107,27 +107,26 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <div class="authenticated-image" :aria-busy="loading">
-    <img
+    <ElImage
+      fit="contain"
       v-if="source && !error"
       :key="source"
       :src="source"
       :alt="alt"
       :class="{ 'is-ready': ready }"
       :aria-hidden="!ready"
-      decoding="async"
       @load="finishImageLoad"
       @error="failImageLoad"
     />
     <div v-if="error" class="image-placeholder" role="status">
-      <ImageOff :size="25" /><span>{{ error }}</span
-      ><button v-if="retryable !== false" class="text-button" @click.stop="loadImage">
+      <ElIcon :size="25"><Picture /></ElIcon><span>{{ error }}</span
+      ><ElButton text type="primary" v-if="retryable !== false" @click.stop="loadImage">
         重新读取
-      </button>
+      </ElButton>
     </div>
     <div v-else-if="!ready" class="image-placeholder" role="status">
-      <LoaderCircle v-if="loading" class="spin" :size="23" /><span>{{
-        loading ? '正在读取图片' : '图片尚未加载'
-      }}</span>
+      <ElIcon v-if="loading" class="is-loading" :size="23"><Loading /></ElIcon
+      ><span>{{ loading ? '正在读取图片' : '图片尚未加载' }}</span>
     </div>
   </div>
 </template>
@@ -142,11 +141,11 @@ onBeforeUnmount(() => {
   inset: 0;
   width: 100%;
 }
-.authenticated-image > img {
+.authenticated-image > .el-image {
   opacity: 0;
 }
 /* 仅在浏览器确认图片可显示后执行一次轻淡入。 */
-.authenticated-image > img.is-ready {
+.authenticated-image > .el-image.is-ready {
   opacity: 1;
   animation: image-reveal var(--motion-state, 160ms) var(--motion-ease, ease-out);
 }
@@ -159,7 +158,7 @@ onBeforeUnmount(() => {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .authenticated-image > img.is-ready {
+  .authenticated-image > .el-image.is-ready {
     animation: none;
   }
 }

@@ -1,20 +1,12 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
-import { Plus, Pencil, Trash2, Check, ChevronDown, LoaderCircle } from 'lucide-vue-next'
-import {
-  DropdownMenuRoot,
-  DropdownMenuTrigger,
-  DropdownMenuPortal,
-  DropdownMenuContent,
-  DropdownMenuItem,
-} from 'reka-ui'
+import type { DropdownInstance } from 'element-plus'
+import { Plus, EditPen, Delete, ArrowDown } from '@element-plus/icons-vue'
 import { api, ApiError, errorText } from '../lib/api'
 import type { Machine } from '../lib/types'
 import { formatDate } from '../lib/format'
-import { syncDropdownMotionFocus, finishDropdownMotionFocus } from '../lib/menuMotion'
 import { useRequest } from '../composables/useRequest'
 import { runtime } from '../composables/useRuntime'
-import AppDialog from '../components/AppDialog.vue'
 import StatePanel from '../components/StatePanel.vue'
 const request = useRequest<{ machines: Machine[] }>()
 const { data, loading, error } = request
@@ -25,6 +17,15 @@ const formError = ref('')
 const errorField = ref('')
 const notice = ref('')
 const enabledMenuId = ref<number | null>(null)
+const menusActive = ref(true)
+const enabledDropdowns = new Map<number, DropdownInstance>()
+
+// 关闭当前操作之外的菜单，并在离页或刷新时收起浮层。
+watch(enabledMenuId, (machineId) => {
+  for (const [dropdownMachineId, dropdown] of enabledDropdowns) {
+    if (dropdownMachineId !== machineId) dropdown.handleClose()
+  }
+})
 const enabledSavingId = ref<number | null>(null)
 const enabledError = ref('')
 const deleting = ref<Machine | null>(null)
@@ -188,7 +189,9 @@ async function deleteMachine() {
     saving.value = false
   }
 }
+// 缓存离页时卸载菜单浮层并关闭业务弹窗。
 onDeactivated(() => {
+  menusActive.value = false
   enabledMenuId.value = null
   editor.value = false
   deleting.value = null
@@ -198,7 +201,9 @@ watch(locked, (isLocked) => {
 })
 let activated = false
 onMounted(load)
+// 返回缓存页面时恢复菜单入口并刷新机器列表。
 onActivated(() => {
+  menusActive.value = true
   if (activated) void load()
   activated = true
 })
@@ -207,15 +212,26 @@ onActivated(() => {
   <div class="page-stack">
     <div class="page-intro">
       <p class="page-description">管理机器名称、设备绑定与启用状态。</p>
-      <button class="button primary" :disabled="locked || saving" @click="editMachine()">
-        <Plus :size="17" />添加机器
-      </button>
+      <ElButton type="primary" :icon="Plus" :disabled="locked || saving" @click="editMachine()"
+        >添加机器</ElButton
+      >
     </div>
-    <div v-if="locked" class="notice warning">
-      监测尚未完全停止。请先停止监测，并等待设备清理完成后再修改配置。
-    </div>
-    <div v-if="notice" class="notice success" role="status"><Check :size="17" />{{ notice }}</div>
-    <p v-if="enabledError" class="inline-error" role="alert">{{ enabledError }}</p>
+    <ElAlert
+      v-if="locked"
+      type="warning"
+      :closable="false"
+      show-icon
+      title="监测尚未完全停止。请先停止监测，并等待设备清理完成后再修改配置。"
+    />
+    <ElAlert
+      v-if="notice"
+      role="status"
+      type="success"
+      :closable="false"
+      show-icon
+      :title="notice"
+    />
+    <ElAlert v-if="enabledError" type="error" :closable="false" show-icon :title="enabledError" />
     <StatePanel
       :loading="loading"
       :error="error"
@@ -226,451 +242,260 @@ onActivated(() => {
     />
     <section
       v-if="data?.machines.length && !loading && !error"
-      class="panel machine-table-panel"
+      class="panel table-panel"
       aria-label="机器列表"
     >
-      <div class="machine-list-heading">
-        <span>{{ data.machines.length }} 台机器</span>
-        <span>设备配置在下次启动监测时生效</span>
+      <div class="table-heading">
+        <span>{{ data.machines.length }} 台机器</span><span>设备配置在下次启动监测时生效</span>
       </div>
-      <div class="table-scroll" tabindex="0" aria-label="机器配置表，可横向滚动">
-        <table class="machine-table">
-          <caption class="sr-only">
-            机器名称、设备绑定、启用状态与管理操作
-          </caption>
-          <colgroup>
-            <col class="machine-column-id" />
-            <col span="6" />
-          </colgroup>
-          <thead>
-            <tr>
-              <th scope="col">ID</th>
-              <th scope="col">机器名称</th>
-              <th scope="col">相机序列号</th>
-              <th scope="col">频率仪序列号</th>
-              <th scope="col">启用状态</th>
-              <th scope="col">更新时间</th>
-              <th scope="col">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr
-              v-for="machine in data.machines"
-              :key="machine.id"
-              :aria-busy="enabledSavingId === machine.id"
+      <ElTable :data="data.machines" row-key="id" class="machine-table" aria-label="机器配置表">
+        <ElTableColumn prop="id" label="ID" width="64" align="center" />
+        <ElTableColumn prop="machine_name" label="机器名称" min-width="150" show-overflow-tooltip />
+        <ElTableColumn
+          prop="camera_serial"
+          label="相机序列号"
+          min-width="160"
+          show-overflow-tooltip
+        />
+        <ElTableColumn
+          prop="frequency_meter_serial"
+          label="频率仪序列号"
+          min-width="160"
+          show-overflow-tooltip
+        />
+        <ElTableColumn label="启用状态" width="130" align="center">
+          <template #default="{ row: machine }">
+            <ElDropdown
+              v-if="menusActive"
+              trigger="click"
+              :show-timeout="0"
+              :hide-timeout="0"
+              :disabled="locked || saving"
+              :persistent="false"
+              :ref="
+                (instance: unknown) => {
+                  if (instance) enabledDropdowns.set(machine.id, instance as DropdownInstance)
+                  else enabledDropdowns.delete(machine.id)
+                }
+              "
+              @visible-change="
+                (visible: boolean) => {
+                  if (visible) enabledMenuId = machine.id
+                  else if (enabledMenuId === machine.id) enabledMenuId = null
+                }
+              "
+              @command="toggleMachineEnabled(machine)"
             >
-              <td class="machine-id">{{ machine.id }}</td>
-              <td>
-                <strong class="machine-cell-text" :title="machine.machine_name">{{
-                  machine.machine_name
-                }}</strong>
-              </td>
-              <td>
-                <span class="mono machine-cell-text" :title="machine.camera_serial">{{
-                  machine.camera_serial
-                }}</span>
-              </td>
-              <td>
-                <span class="mono machine-cell-text" :title="machine.frequency_meter_serial">{{
-                  machine.frequency_meter_serial
-                }}</span>
-              </td>
-              <td>
-                <DropdownMenuRoot
-                  :open="enabledMenuId === machine.id"
-                  :modal="false"
-                  @update:open="enabledMenuId = $event ? machine.id : null"
-                >
-                  <DropdownMenuTrigger
-                    class="badge machine-enabled-trigger"
-                    @click="syncDropdownMotionFocus"
-                    @keydown="syncDropdownMotionFocus"
-                    :class="[
-                      machine.enabled ? 'normal' : 'offline',
-                      { 'operation-pending': enabledSavingId === machine.id },
-                    ]"
-                    :aria-busy="enabledSavingId === machine.id"
-                    :aria-label="
-                      enabledSavingId === machine.id
-                        ? `正在保存 ${machine.machine_name} 的启用状态`
-                        : `更改 ${machine.machine_name} 的启用状态`
-                    "
-                    :disabled="locked || saving"
-                  >
-                    {{ machine.enabled ? '已启用' : '未启用' }}
-                    <LoaderCircle
-                      v-if="enabledSavingId === machine.id"
-                      class="operation-spinner"
-                      :size="12"
-                      aria-hidden="true"
-                    /><ChevronDown
-                      v-else
-                      class="machine-enabled-chevron"
-                      :size="12"
-                      aria-hidden="true"
-                    />
-                  </DropdownMenuTrigger>
-                  <DropdownMenuPortal>
-                    <DropdownMenuContent
-                      as-child
-                      align="start"
-                      :side-offset="4"
-                      @escape-key-down="syncDropdownMotionFocus"
-                      @close-auto-focus="finishDropdownMotionFocus"
-                    >
-                      <div
-                        class="machine-enabled-menu"
-                        :inert="enabledMenuId === machine.id ? undefined : true"
-                        :aria-hidden="enabledMenuId !== machine.id"
-                      >
-                        <DropdownMenuItem
-                          class="machine-enabled-menu-item"
-                          :disabled="locked || saving"
-                          @select="toggleMachineEnabled(machine)"
-                        >
-                          {{ machine.enabled ? '停用机器' : '启用机器' }}
-                        </DropdownMenuItem>
-                      </div>
-                    </DropdownMenuContent>
-                  </DropdownMenuPortal>
-                </DropdownMenuRoot>
-              </td>
-              <td class="machine-updated">{{ formatMachineDate(machine.updated_at) }}</td>
-              <td>
-                <div class="machine-row-actions">
-                  <button
-                    class="button ghost"
-                    :disabled="locked || saving"
-                    :aria-label="`编辑 ${machine.machine_name}`"
-                    @click="editMachine(machine)"
-                  >
-                    <Pencil :size="14" />编辑
-                  </button>
-                  <button
-                    class="button ghost danger-text"
-                    :disabled="locked || saving"
-                    :aria-label="`移除 ${machine.machine_name}`"
-                    @click="
-                      () => {
-                        deleting = machine
-                        formError = ''
-                      }
-                    "
-                  >
-                    <Trash2 :size="14" />移除
-                  </button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+              <ElButton
+                class="machine-enabled-trigger"
+                size="small"
+                plain
+                :type="machine.enabled ? 'success' : 'info'"
+                :disabled="locked || saving"
+                :loading="enabledSavingId === machine.id"
+                :aria-busy="enabledSavingId === machine.id"
+                :aria-label="
+                  enabledSavingId === machine.id
+                    ? `正在保存 ${machine.machine_name} 的启用状态`
+                    : `更改 ${machine.machine_name} 的启用状态`
+                "
+              >
+                {{ machine.enabled ? '已启用' : '未启用' }}<ElIcon><ArrowDown /></ElIcon>
+              </ElButton>
+              <template #dropdown
+                ><ElDropdownMenu>
+                  <ElDropdownItem command="toggle" :disabled="locked || saving">
+                    {{ machine.enabled ? '停用机器' : '启用机器' }}
+                  </ElDropdownItem>
+                </ElDropdownMenu></template
+              >
+            </ElDropdown>
+          </template>
+        </ElTableColumn>
+        <ElTableColumn label="更新时间" min-width="180" class-name="machine-updated">
+          <template #default="{ row: machine }">{{
+            formatMachineDate(machine.updated_at)
+          }}</template>
+        </ElTableColumn>
+        <ElTableColumn label="操作" width="170" fixed="right" align="center">
+          <template #default="{ row: machine }">
+            <div class="inline-actions">
+              <ElButton
+                text
+                type="primary"
+                :icon="EditPen"
+                :disabled="locked || saving"
+                :aria-label="`编辑 ${machine.machine_name}`"
+                @click="editMachine(machine)"
+                >编辑</ElButton
+              >
+              <ElButton
+                text
+                type="danger"
+                :icon="Delete"
+                :disabled="locked || saving"
+                :aria-label="`移除 ${machine.machine_name}`"
+                @click="
+                  () => {
+                    deleting = machine
+                    formError = ''
+                  }
+                "
+                >移除</ElButton
+              >
+            </div>
+          </template>
+        </ElTableColumn>
+      </ElTable>
     </section>
-    <AppDialog
-      :open="editor"
-      content-class="machine-editor-dialog"
+    <ElDialog
+      :model-value="editor"
       :title="editingId === null ? '添加机器' : '编辑机器'"
-      description="填写机器与设备的绑定信息。关闭后，未保存的草稿仍会保留。"
-      @update:open="
-        ($event) => {
-          if (!saving) editor = $event
+      class="machine-editor-dialog"
+      width="560"
+      append-to-body
+      destroy-on-close
+      align-center
+      :before-close="
+        (done: () => void) => {
+          if (!saving) done()
         }
       "
-      ><form
+      :close-on-click-modal="!saving"
+      :close-on-press-escape="!saving"
+      :show-close="!saving"
+      @update:model-value="!saving && (editor = $event)"
+    >
+      <p class="dialog-description">填写机器与设备的绑定信息。关闭后，未保存的草稿仍会保留。</p>
+      <ElForm
         v-if="draft"
         class="machine-editor-form"
+        :model="draft"
+        label-position="top"
+        :disabled="saving"
         :aria-busy="saving"
         @submit.prevent="saveMachine"
       >
-        <fieldset :disabled="saving" class="form-fieldset machine-editor-fields">
-          <div class="machine-editor-scroll">
-            <div class="machine-form-grid">
-              <label class="field-label"
-                >机器名称 <span class="machine-required">必填</span>
-                <input
-                  v-model="draft.machine_name"
-                  required
-                  maxlength="200"
-                  :aria-invalid="errorField === 'machine_name'"
-                  :aria-describedby="
-                    errorField === 'machine_name' ? 'machine-form-error' : undefined
-                  "
-                  autocomplete="off"
-                />
-              </label>
-              <label class="field-label"
-                >相机序列号 <span class="machine-required">必填</span>
-                <input
-                  v-model="draft.camera_serial"
-                  required
-                  maxlength="200"
-                  :aria-invalid="errorField === 'camera_serial'"
-                  :aria-describedby="
-                    errorField === 'camera_serial' ? 'machine-form-error' : undefined
-                  "
-                  autocomplete="off"
-                  class="mono"
-                />
-              </label>
-              <label class="field-label"
-                >频率仪序列号 <span class="machine-required">必填</span>
-                <input
-                  v-model="draft.frequency_meter_serial"
-                  required
-                  maxlength="200"
-                  :aria-invalid="errorField === 'frequency_meter_serial'"
-                  :aria-describedby="
-                    errorField === 'frequency_meter_serial' ? 'machine-form-error' : undefined
-                  "
-                  autocomplete="off"
-                  class="mono"
-                />
-              </label>
-              <label class="check-label machine-enabled"
-                ><input v-model="draft.enabled" type="checkbox" />启用此机器</label
-              >
-              <label class="field-label"
-                >备注 <span class="machine-required">选填</span
-                ><textarea
-                  v-model="draft.remark"
-                  rows="3"
-                  maxlength="2000"
-                  :aria-invalid="errorField === 'remark'"
-                  :aria-describedby="errorField === 'remark' ? 'machine-form-error' : undefined"
-                />
-              </label>
-            </div>
-            <dl v-if="editingMachine" class="machine-metadata">
-              <div>
-                <dt>机器 ID</dt>
-                <dd>{{ editingMachine.id }}</dd>
-              </div>
-              <div>
-                <dt>创建时间</dt>
-                <dd>{{ formatMachineDate(editingMachine.created_at) }}</dd>
-              </div>
-              <div>
-                <dt>更新时间</dt>
-                <dd>{{ formatMachineDate(editingMachine.updated_at) }}</dd>
-              </div>
-            </dl>
-            <p v-if="formError" id="machine-form-error" class="inline-error" role="alert">
-              {{ formError }}
-            </p>
-          </div>
-          <div class="dialog-actions machine-editor-actions">
-            <button
-              class="button secondary"
-              type="button"
-              :disabled="saving"
-              @click="editor = false"
-            >
-              稍后继续
-            </button>
-            <button
-              class="button primary"
-              :class="{ 'operation-pending': saving }"
-              :aria-busy="saving"
-              type="submit"
-              :disabled="saving || locked"
-            >
-              <LoaderCircle v-if="saving" class="operation-spinner" :size="16" aria-hidden="true" />
-              {{ saving ? '正在保存' : '保存机器' }}
-            </button>
-          </div>
-        </fieldset>
-      </form></AppDialog
-    >
-    <AppDialog
-      :open="Boolean(deleting)"
+        <ElFormItem
+          label="机器名称"
+          required
+          :error="errorField === 'machine_name' ? formError : ''"
+        >
+          <ElInput
+            v-model="draft.machine_name"
+            required
+            maxlength="200"
+            autocomplete="off"
+            aria-label="机器名称"
+            :aria-invalid="errorField === 'machine_name'"
+          />
+        </ElFormItem>
+        <ElFormItem
+          label="相机序列号"
+          required
+          :error="errorField === 'camera_serial' ? formError : ''"
+        >
+          <ElInput
+            v-model="draft.camera_serial"
+            required
+            maxlength="200"
+            autocomplete="off"
+            aria-label="相机序列号"
+            :aria-invalid="errorField === 'camera_serial'"
+          />
+        </ElFormItem>
+        <ElFormItem
+          label="频率仪序列号"
+          required
+          :error="errorField === 'frequency_meter_serial' ? formError : ''"
+        >
+          <ElInput
+            v-model="draft.frequency_meter_serial"
+            required
+            maxlength="200"
+            autocomplete="off"
+            aria-label="频率仪序列号"
+            :aria-invalid="errorField === 'frequency_meter_serial'"
+          />
+        </ElFormItem>
+        <ElFormItem><ElCheckbox v-model="draft.enabled">启用此机器</ElCheckbox></ElFormItem>
+        <ElFormItem label="备注" :error="errorField === 'remark' ? formError : ''">
+          <ElInput
+            v-model="draft.remark"
+            type="textarea"
+            :rows="3"
+            maxlength="2000"
+            aria-label="备注"
+            :aria-invalid="errorField === 'remark'"
+          />
+        </ElFormItem>
+        <ElDescriptions
+          v-if="editingMachine"
+          :column="1"
+          border
+          size="small"
+          class="machine-metadata"
+        >
+          <ElDescriptionsItem label="机器 ID">{{ editingMachine.id }}</ElDescriptionsItem>
+          <ElDescriptionsItem label="创建时间">{{
+            formatMachineDate(editingMachine.created_at)
+          }}</ElDescriptionsItem>
+          <ElDescriptionsItem label="更新时间">{{
+            formatMachineDate(editingMachine.updated_at)
+          }}</ElDescriptionsItem>
+        </ElDescriptions>
+        <ElAlert
+          v-if="formError"
+          id="machine-form-error"
+          type="error"
+          :closable="false"
+          :title="formError"
+        />
+        <div class="dialog-actions">
+          <ElButton :disabled="saving" @click="editor = false">稍后继续</ElButton>
+          <ElButton
+            native-type="submit"
+            type="primary"
+            :loading="saving"
+            :aria-busy="saving"
+            :disabled="saving || locked"
+            >{{ saving ? '正在保存' : '保存机器' }}</ElButton
+          >
+        </div>
+      </ElForm>
+    </ElDialog>
+    <ElDialog
+      :model-value="Boolean(deleting)"
       title="移除机器？"
-      :description="`将从设备列表移除 ${deleting?.machine_name || ''}。历史周期和审计记录仍会保留。`"
-      @update:open="
-        ($event) => {
-          if (!$event && !saving) deleting = null
+      width="520"
+      append-to-body
+      destroy-on-close
+      align-center
+      :before-close="
+        (done: () => void) => {
+          if (!saving) done()
         }
       "
-      ><p v-if="formError" class="inline-error" role="alert">{{ formError }}</p>
-      <div class="dialog-actions">
-        <button class="button secondary" :disabled="saving" @click="deleting = null">
-          保留机器</button
-        ><button
-          class="button danger"
-          :class="{ 'operation-pending': saving }"
+      :close-on-click-modal="!saving"
+      :close-on-press-escape="!saving"
+      :show-close="!saving"
+      @update:model-value="!$event && !saving && (deleting = null)"
+    >
+      <p class="dialog-description">
+        将从设备列表移除 {{ deleting?.machine_name }}。历史周期和审计记录仍会保留。
+      </p>
+      <ElAlert v-if="formError" type="error" :closable="false" :title="formError" />
+      <template #footer>
+        <ElButton :disabled="saving" @click="deleting = null">保留机器</ElButton>
+        <ElButton
+          type="danger"
+          :loading="saving"
           :aria-busy="saving"
           :disabled="saving || locked"
           @click="deleteMachine"
+          >{{ saving ? '正在移除' : '确认移除' }}</ElButton
         >
-          <LoaderCircle v-if="saving" class="operation-spinner" :size="16" aria-hidden="true" />
-          {{ saving ? '正在移除' : '确认移除' }}
-        </button>
-      </div></AppDialog
-    >
+      </template>
+    </ElDialog>
   </div>
 </template>
-
-<style scoped>
-/* 机器列表按固定字段对齐，长名称和序列号保留完整提示。 */
-.machine-table-panel {
-  overflow: hidden;
-}
-.machine-list-heading {
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 16px 18px;
-  color: var(--muted);
-  font-size: 12px;
-}
-.machine-table {
-  table-layout: fixed;
-  min-width: 940px;
-}
-.machine-column-id {
-  width: 52px;
-}
-.machine-table th {
-  padding: 13px 12px;
-  font-size: 12px;
-}
-.machine-table td {
-  height: 54px;
-  padding: 9px 12px;
-  font-size: 12px;
-}
-.machine-table th,
-.machine-table td {
-  text-align: center;
-}
-.machine-table td > strong {
-  font-size: 13px;
-  color: #25313f;
-  font-weight: 550;
-}
-.machine-cell-text {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.machine-updated {
-  font-variant-numeric: tabular-nums;
-}
-.machine-row-actions {
-  display: flex;
-  justify-content: center;
-  gap: 4px;
-}
-.machine-row-actions .button {
-  padding: 7px 5px;
-  gap: 4px;
-  font-size: 12px;
-}
-.machine-table .badge {
-  font-size: 11px;
-  padding: 4px 7px;
-}
-/* 启用状态菜单沿用状态标签与下拉操作的样式。 */
-.machine-enabled-trigger {
-  border: 0;
-}
-.machine-enabled-menu {
-  z-index: 60;
-  min-width: 130px;
-  padding: 4px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: #fff;
-  box-shadow: var(--shadow);
-}
-.machine-enabled-menu-item {
-  padding: 8px 10px;
-  border-radius: 4px;
-  cursor: pointer;
-  font-size: 12px;
-}
-.machine-enabled-menu-item[data-highlighted] {
-  background: #f1f5f9;
-}
-.machine-enabled-menu-item[data-disabled] {
-  cursor: not-allowed;
-  opacity: 0.45;
-}
-/* 编辑正文独立滚动，保存和关闭入口固定在底部。 */
-:global(.dialog-panel.machine-editor-dialog) {
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-:global(.machine-editor-dialog .dialog-heading) {
-  flex: none;
-  margin-bottom: 20px;
-}
-.machine-editor-form,
-.machine-editor-fields {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-}
-.machine-editor-scroll {
-  overflow-y: auto;
-  padding: 0 4px 0 1px;
-}
-.machine-form-grid {
-  display: grid;
-  gap: 16px;
-}
-.machine-form-grid .field-label {
-  display: block;
-  font-size: 13px;
-}
-.machine-form-grid .field-label input,
-.machine-form-grid .field-label textarea {
-  margin-top: 8px;
-  font-size: 13px;
-}
-.machine-required {
-  color: var(--muted);
-  font-size: 11px;
-  margin-left: 5px;
-  font-weight: 400;
-}
-.machine-enabled {
-  margin: 1px 0;
-  font-size: 13px;
-}
-.machine-metadata {
-  display: grid;
-  gap: 8px;
-  padding-top: 18px;
-  margin: 18px 0 0;
-  border-top: 1px solid var(--line);
-  font-size: 12px;
-  color: var(--muted);
-}
-.machine-metadata > div {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-}
-.machine-metadata dd {
-  margin: 0;
-  font-variant-numeric: tabular-nums;
-}
-.machine-editor-actions {
-  flex: none;
-  margin-top: 18px;
-  padding-top: 18px;
-}
-@media (max-width: 680px) {
-  .machine-list-heading {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .machine-row-actions .button {
-    min-width: 44px;
-    min-height: 44px;
-  }
-}
-</style>

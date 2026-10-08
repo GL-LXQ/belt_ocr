@@ -1,21 +1,21 @@
 <script setup lang="ts">
+import { ElDialog } from 'element-plus'
 import { computed, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import {
-  ChevronLeft,
-  ChevronRight,
-  FolderOpen,
+  ArrowLeft,
+  ArrowRight,
+  FolderOpened,
   ZoomIn,
   ZoomOut,
-  RotateCw,
-  Image,
-} from 'lucide-vue-next'
+  RefreshRight,
+  Picture,
+} from '@element-plus/icons-vue'
 import { api, errorText } from '../lib/api'
 import type { EvidencePage } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import AuthenticatedImage from './AuthenticatedImage.vue'
 import StatePanel from './StatePanel.vue'
-import AppDialog from './AppDialog.vue'
 const props = withDefaults(
   defineProps<{ cycleId: string; active?: boolean; compact?: boolean }>(),
   { active: true, compact: false },
@@ -160,21 +160,23 @@ onBeforeUnmount(() => {
         证据图片<span v-if="data?.count != null">（{{ data.count }} 张）</span>
       </h3>
       <div v-if="data?.images.length" class="inline-actions">
-        <button
-          class="icon-button"
+        <ElButton
+          circle
           aria-label="刷新证据图片预览"
           :disabled="loading || !active || !viewActive"
           @click="load(1)"
         >
-          <RotateCw :size="15" />
-        </button>
-        <button
-          class="text-button evidence-view-all"
+          <ElIcon :size="15"><RefreshRight /></ElIcon>
+        </ElButton>
+        <ElButton
+          text
+          type="primary"
+          class="evidence-view-all"
           :disabled="loading || !active || !viewActive"
           @click="expandImage(0)"
         >
           查看全部
-        </button>
+        </ElButton>
       </div>
     </div>
     <div class="evidence-preview-row">
@@ -188,7 +190,7 @@ onBeforeUnmount(() => {
           @retry="load(1)"
         />
         <div v-if="data?.images.length && !loading && !error" class="evidence-preview-grid">
-          <button
+          <ElButton
             v-for="(image, index) in data.images.slice(0, 4)"
             :key="image.image_id"
             class="evidence-thumbnail"
@@ -202,54 +204,67 @@ onBeforeUnmount(() => {
               :active="active && viewActive"
               :retryable="false"
             />
-          </button>
+          </ElButton>
         </div>
-        <button
+        <ElButton
+          text
+          type="primary"
           v-if="data && !data.images.length && !loading && !error"
-          class="text-button"
           @click="load(1)"
         >
           刷新图片列表
-        </button>
+        </ElButton>
       </div>
-      <button
+      <ElButton
+        circle
         v-if="native && data && data.state !== 'missing_directory'"
-        class="icon-button evidence-folder-button"
+        class="evidence-folder-button"
         aria-label="打开证据文件夹"
         title="打开证据文件夹"
         :disabled="!active || !viewActive"
         @click="openFolder"
       >
-        <FolderOpen :size="22" />
-      </button>
+        <ElIcon :size="22"><FolderOpened /></ElIcon>
+      </ElButton>
     </div>
-    <p v-if="folderError" class="inline-error" role="alert">{{ folderError }}</p>
+    <ElAlert type="error" :closable="false" v-if="folderError" role="alert">{{
+      folderError
+    }}</ElAlert>
   </section>
   <component
-    :is="compact ? AppDialog : 'section'"
+    :is="compact ? ElDialog : 'section'"
     v-bind="
       compact
-        ? { open: expanded, title: '证据图片', wide: true }
+        ? {
+            modelValue: expanded,
+            title: '证据图片',
+            width: '920px',
+            appendToBody: true,
+            destroyOnClose: true,
+            alignCenter: true,
+            class: 'evidence-dialog',
+          }
         : { class: 'evidence-viewer', 'aria-label': '证据图片' }
     "
-    @update:open="closeExpanded"
+    @update:model-value="closeExpanded"
   >
     <div class="evidence-toolbar">
       <span
-        ><Image :size="15" />{{
-          data?.count == null ? '图片数量未知' : `现存 ${data.count} 张`
-        }}</span
+        ><ElIcon :size="15"><Picture /></ElIcon
+        >{{ data?.count == null ? '图片数量未知' : `现存 ${data.count} 张` }}</span
       >
       <div class="inline-actions">
-        <button class="icon-button" aria-label="刷新图片列表" :disabled="loading" @click="load(1)">
-          <RotateCw :size="15" /></button
-        ><button v-if="native" class="button ghost small" @click="openFolder">
-          <FolderOpen :size="15" />打开目录
-        </button>
+        <ElButton circle aria-label="刷新图片列表" :disabled="loading" @click="load(1)">
+          <ElIcon :size="15"><RefreshRight /></ElIcon></ElButton
+        ><ElButton text size="small" v-if="native" @click="openFolder">
+          <ElIcon :size="15"><FolderOpened /></ElIcon>打开目录
+        </ElButton>
       </div>
     </div>
     <p v-if="!native" class="muted">在桌面应用中可直接打开本地证据目录。</p>
-    <p v-if="folderError" class="inline-error" role="alert">{{ folderError }}</p>
+    <ElAlert type="error" :closable="false" v-if="folderError" role="alert">{{
+      folderError
+    }}</ElAlert>
     <StatePanel
       v-if="!loading && !currentImage"
       :error="error"
@@ -283,59 +298,59 @@ onBeforeUnmount(() => {
     <template v-if="currentImage && !loading && !error">
       <div class="evidence-controls">
         <div class="inline-actions">
-          <button
-            class="icon-button"
+          <ElButton
+            circle
             aria-label="上一张图片"
             :disabled="page === 1 && selected === 0"
             @click="move(-1)"
           >
-            <ChevronLeft :size="19" /></button
+            <ElIcon :size="19"><ArrowLeft /></ElIcon></ElButton
           ><span class="mono">{{ (page - 1) * 24 + selected + 1 }} / {{ data?.count }}</span
-          ><button
-            class="icon-button"
+          ><ElButton
+            circle
             aria-label="下一张图片"
             :disabled="page === data?.total_pages && selected === (data?.images.length || 0) - 1"
             @click="move(1)"
           >
-            <ChevronRight :size="19" />
-          </button>
+            <ElIcon :size="19"><ArrowRight /></ElIcon>
+          </ElButton>
         </div>
         <div class="inline-actions">
-          <button
-            class="icon-button"
+          <ElButton
+            circle
             aria-label="缩小图片"
             :disabled="zoom <= 1"
             @click="zoom = Math.max(1, zoom - 0.25)"
           >
-            <ZoomOut :size="17" /></button
+            <ElIcon :size="17"><ZoomOut /></ElIcon></ElButton
           ><span class="mono">{{ Math.round(zoom * 100) }}%</span
-          ><button
-            class="icon-button"
+          ><ElButton
+            circle
             aria-label="放大图片"
             :disabled="zoom >= 3"
             @click="zoom = Math.min(3, zoom + 0.25)"
           >
-            <ZoomIn :size="17" />
-          </button>
+            <ElIcon :size="17"><ZoomIn /></ElIcon>
+          </ElButton>
         </div>
       </div>
       <p class="evidence-filename mono">{{ currentImage.filename }}</p>
       <div class="evidence-file-list" aria-label="当前页图片">
-        <button
+        <ElButton
           v-for="(image, index) in data?.images"
           :key="image.image_id"
           class="evidence-file"
           :class="{ active: selected === index }"
           :aria-pressed="selected === index"
           @click="
-            ($event) => {
+            () => {
               selected = index
               zoom = 1
             }
           "
         >
-          <Image :size="14" /><span>{{ image.filename }}</span>
-        </button>
+          <ElIcon :size="14"><Picture /></ElIcon><span>{{ image.filename }}</span>
+        </ElButton>
       </div></template
     >
   </component>
@@ -387,10 +402,7 @@ onBeforeUnmount(() => {
     background-color var(--motion-state, 160ms) var(--motion-ease, ease-out),
     transform var(--motion-press, 100ms) var(--motion-ease, ease-out);
 }
-.evidence-thumbnail:hover {
-  border-color: #a8bfdc;
-  background: #f0f5fc;
-}
+
 .evidence-thumbnail :deep(.authenticated-image) {
   min-height: 0;
   height: 100%;
@@ -408,7 +420,7 @@ onBeforeUnmount(() => {
   height: 44px;
   align-self: center;
 }
-.evidence-preview-content > .text-button {
+.evidence-preview-content > .el-button.is-text {
   margin-top: 8px;
 }
 /* 分页请求与图片切换共用固定画布，加载期间不改变画布高度。 */
@@ -416,27 +428,9 @@ onBeforeUnmount(() => {
   min-height: 100%;
   margin: 0;
 }
-.evidence-file {
-  transition:
-    border-color var(--motion-state, 160ms) var(--motion-ease, ease-out),
-    background-color var(--motion-state, 160ms) var(--motion-ease, ease-out),
-    color var(--motion-state, 160ms) var(--motion-ease, ease-out),
-    transform var(--motion-press, 100ms) var(--motion-ease, ease-out);
-}
-.evidence-file:hover {
-  border-color: #bbcbe0;
-  background-color: #f0f5fc;
-}
-.evidence-thumbnail:active,
-.evidence-file:active {
-  border-color: #91accf;
-  background-color: #eaf1fa;
-  transition-duration: var(--motion-press, 100ms);
-}
-@media (prefers-reduced-motion: reduce) {
-  .evidence-thumbnail,
-  .evidence-file {
-    transition: none;
+@media (max-width: 680px) {
+  .evidence-preview-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 </style>

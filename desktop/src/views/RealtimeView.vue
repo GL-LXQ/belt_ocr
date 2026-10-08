@@ -1,21 +1,9 @@
 <script setup lang="ts">
 import { computed, onActivated, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import {
-  Play,
-  Pause,
-  RotateCw,
-  Cpu,
-  Check,
-  Circle,
-  ScanText,
-  AlertTriangle,
-  LoaderCircle,
-  X,
-} from 'lucide-vue-next'
+import { VideoPlay, VideoPause, RefreshRight, Cpu, Document } from '@element-plus/icons-vue'
 import BeltAnimation from '../components/BeltAnimation.vue'
 import StatePanel from '../components/StatePanel.vue'
-import AppDialog from '../components/AppDialog.vue'
 import { api } from '../lib/api'
 import { formatFrequency, formatOcrResultText, stageLabels } from '../lib/format'
 import type { RuntimeMachine, Snapshot } from '../lib/types'
@@ -53,7 +41,9 @@ watch(
 const selected = computed(() =>
   enabledMachines.value.find((machine) => machine.id === selectedId.value),
 )
-const displayedCycle = computed(() => (selected.value ? getDisplayedCycle(selected.value) : undefined))
+const displayedCycle = computed(() =>
+  selected.value ? getDisplayedCycle(selected.value) : undefined,
+)
 const enabledCount = computed(() => enabledMachines.value.length)
 const connectedCameraCount = computed(
   () => enabledMachines.value.filter((machine) => machine.camera_state === '相机已连接').length,
@@ -176,36 +166,50 @@ onMounted(refreshSummary)
 </script>
 <template>
   <section class="realtime-layout" aria-label="实时监测工作区">
-    <div
+    <ElAlert
+      type="error"
+      :closable="false"
+      show-icon
       v-if="
         runtimeError ||
         runtime?.failure ||
         snapshotRequest.error.value ||
         summaryRequest.error.value
       "
-      class="notice error"
       role="alert"
     >
-      <AlertTriangle :size="18" /><span>{{
+      <span>{{
         runtimeError ||
         runtime?.failure ||
         snapshotRequest.error.value ||
         summaryRequest.error.value
       }}</span>
-    </div>
-    <div v-if="connection !== 'connected'" class="notice warning" role="status">
+    </ElAlert>
+    <ElAlert
+      type="warning"
+      :closable="false"
+      show-icon
+      v-if="connection !== 'connected'"
+      role="status"
+    >
       实时连接中断，当前为最后一次同步状态。重新连接后将自动读取完整快照。
-    </div>
+    </ElAlert>
     <!-- 持续显示已确认的 IO 断线提示。 -->
-    <div v-if="runtime?.io_status === 'disconnected'" class="notice error" role="alert">
-      <AlertTriangle :size="18" /><span>IO 通信中断，正在重连</span>
-    </div>
+    <ElAlert
+      type="error"
+      :closable="false"
+      show-icon
+      v-if="runtime?.io_status === 'disconnected'"
+      role="alert"
+    >
+      <span>IO 通信中断，正在重连</span>
+    </ElAlert>
 
     <!-- 按原有的两张卡片分组展示设备和今日统计。 -->
     <div class="metrics-grid" aria-label="监测总览">
       <article class="metric-card" aria-labelledby="device-summary-title">
         <div class="summary-heading">
-          <Cpu :size="22" />
+          <ElIcon :size="22"><Cpu /></ElIcon>
           <div>
             <h2 id="device-summary-title">设备总览</h2>
             <small>
@@ -233,7 +237,7 @@ onMounted(refreshSummary)
       </article>
       <article class="metric-card" aria-labelledby="today-summary-title">
         <div class="summary-heading">
-          <ScanText :size="22" />
+          <ElIcon :size="22"><Document /></ElIcon>
           <div>
             <h2 id="today-summary-title">今日检测</h2>
             <small>今日检测结果与待处理情况</small>
@@ -259,12 +263,10 @@ onMounted(refreshSummary)
           <span>实时查看各检测机器的连接、周期、频率与识别状态</span>
         </div>
         <div class="inline-actions">
-          <button
-            class="button secondary small"
+          <ElButton
+            size="small"
+            :loading="snapshotRequest.loading.value || summaryRequest.loading.value"
             :aria-busy="snapshotRequest.loading.value || summaryRequest.loading.value"
-            :class="{
-              'operation-pending': snapshotRequest.loading.value || summaryRequest.loading.value,
-            }"
             :disabled="
               snapshotRequest.loading.value ||
               summaryRequest.loading.value ||
@@ -272,33 +274,27 @@ onMounted(refreshSummary)
             "
             @click="refreshOverview"
           >
-            <LoaderCircle
-              v-if="snapshotRequest.loading.value || summaryRequest.loading.value"
-              class="operation-spinner"
-              :size="15"
-              aria-hidden="true"
-            /><RotateCw v-else :size="15" />刷新
-          </button>
-          <button
-            class="button secondary small"
-            :class="{ 'operation-pending': stopping }"
+            <ElIcon :size="15"><RefreshRight /></ElIcon>刷新
+          </ElButton>
+          <ElButton
+            size="small"
+            :loading="stopping"
             :aria-busy="stopping"
             :disabled="!runtime?.running || transition || connection !== 'connected'"
             @click="stopDialog = true"
           >
-            <LoaderCircle v-if="stopping" class="operation-spinner" :size="15" aria-hidden="true" />
-            <Pause v-else :size="15" />{{ stopping ? '正在停止' : '停止监测' }}
-          </button>
-          <button
-            class="button primary small"
-            :class="{ 'operation-pending': starting }"
+            <ElIcon :size="15"><VideoPause /></ElIcon>{{ stopping ? '正在停止' : '停止监测' }}
+          </ElButton>
+          <ElButton
+            type="primary"
+            size="small"
+            :loading="starting"
             :aria-busy="starting"
             :disabled="runtime?.running || transition || connection !== 'connected'"
             @click="requestMonitoring('start')"
           >
-            <LoaderCircle v-if="starting" class="operation-spinner" :size="15" aria-hidden="true" />
-            <Play v-else :size="15" />{{ starting ? '正在启动' : '启动监测' }}
-          </button>
+            <ElIcon :size="15"><VideoPlay /></ElIcon>{{ starting ? '正在启动' : '启动监测' }}
+          </ElButton>
         </div>
       </div>
       <span class="live-caption"
@@ -375,13 +371,13 @@ onMounted(refreshSummary)
             </button>
             <div v-if="machine.failure_reason" class="machine-failure-overlay">
               <strong>故障</strong>
-              <button
-                type="button"
-                class="button secondary small"
+              <ElButton
+                size="small"
+                native-type="button"
                 @click="router.push({ path: '/abnormal', query: { machine_id: machine.id } })"
               >
                 查看异常记录
-              </button>
+              </ElButton>
             </div>
           </div>
         </div>
@@ -394,24 +390,20 @@ onMounted(refreshSummary)
               <h2>{{ selected?.machine_name || '未选择机器' }}</h2>
             </div>
           </div>
-          <dl class="machine-attributes">
-            <div>
-              <dt>相机序列号</dt>
-              <dd>{{ selected?.camera_serial || '—' }}</dd>
-            </div>
-            <div>
-              <dt>频率仪序列号</dt>
-              <dd>{{ selected?.frequency_meter_serial || '—' }}</dd>
-            </div>
-            <div>
-              <dt>本轮流程</dt>
-              <dd>{{ selected ? machineStateLabel(selected) : '—' }}</dd>
-            </div>
-            <div>
-              <dt>相机状态</dt>
-              <dd>{{ selected?.camera_state || '—' }}</dd>
-            </div>
-          </dl>
+          <ElDescriptions class="machine-attributes" :column="2" direction="vertical" size="small">
+            <ElDescriptionsItem label="相机序列号">{{
+              selected?.camera_serial || '—'
+            }}</ElDescriptionsItem>
+            <ElDescriptionsItem label="频率仪序列号">{{
+              selected?.frequency_meter_serial || '—'
+            }}</ElDescriptionsItem>
+            <ElDescriptionsItem label="本轮流程">{{
+              selected ? machineStateLabel(selected) : '—'
+            }}</ElDescriptionsItem>
+            <ElDescriptionsItem label="相机状态">{{
+              selected?.camera_state || '—'
+            }}</ElDescriptionsItem>
+          </ElDescriptions>
           <section class="detail-frequency" aria-labelledby="frequency-result-title">
             <h3 id="frequency-result-title" class="result-label">实时频率</h3>
             <strong v-if="displayedCycle?.final_frequency_hz != null" class="frequency-value"
@@ -427,21 +419,24 @@ onMounted(refreshSummary)
           </section>
           <section class="detail-progress" aria-labelledby="progress-title">
             <h3 id="progress-title" class="result-label">本轮处理</h3>
-            <ol class="stage-list">
-              <li
+            <ElSteps class="cycle-steps" align-center>
+              <ElStep
                 v-for="(label, stage) in stageLabels"
                 :key="stage"
-                :class="displayedCycle?.stages[stage] || 'waiting'"
+                :title="label"
+                :status="
+                  displayedCycle?.stages[stage] === 'success'
+                    ? 'success'
+                    : displayedCycle?.stages[stage] === 'failed'
+                      ? 'error'
+                      : displayedCycle?.stages[stage] === 'running'
+                        ? 'process'
+                        : 'wait'
+                "
                 :aria-busy="displayedCycle?.stages[stage] === 'running'"
                 :aria-label="`${label}：${progressLabels[displayedCycle?.stages[stage] || ''] || '等待中'}`"
-              >
-                <span class="stage-icon"
-                  ><Check v-if="displayedCycle?.stages[stage] === 'success'" :size="13" /><X
-                    v-else-if="displayedCycle?.stages[stage] === 'failed'"
-                    :size="13" /><Circle v-else :size="9" /></span
-                ><span>{{ label }}</span>
-              </li>
-            </ol>
+              />
+            </ElSteps>
           </section>
           <dl class="detail-stats">
             <div>
@@ -457,29 +452,36 @@ onMounted(refreshSummary)
               <dd>—</dd>
             </div>
           </dl>
-          <div
+          <ElAlert
+            type="warning"
+            :closable="false"
+            show-icon
             v-if="
               selected &&
               (selected.warning || selected.camera_error || displayedCycle?.errors.length)
             "
-            class="notice warning"
           >
-            <AlertTriangle :size="16" /><span>{{
+            <span>{{
               selected.warning || selected.camera_error || displayedCycle?.errors.join('；')
             }}</span>
-          </div>
+          </ElAlert>
         </aside>
       </div>
     </div>
-    <AppDialog
-      :open="stopDialog"
+    <ElDialog
+      append-to-body
+      destroy-on-close
+      align-center
+      :model-value="stopDialog"
       title="停止现场监测？"
-      description="系统将先完成周期收尾并释放相机、频率仪与 IO 连接。请等待停止状态确认。"
-      @update:open="stopDialog = $event"
-      ><div class="dialog-actions">
-        <button class="button secondary" @click="stopDialog = false">继续监测</button
-        ><button
-          class="button danger"
+      @update:model-value="stopDialog = $event"
+      ><p class="dialog-description">
+        系统将先完成周期收尾并释放相机、频率仪与 IO 连接。请等待停止状态确认。
+      </p>
+      <div class="dialog-actions">
+        <ElButton @click="stopDialog = false">继续监测</ElButton
+        ><ElButton
+          type="danger"
           @click="
             () => {
               stopDialog = false
@@ -488,8 +490,8 @@ onMounted(refreshSummary)
           "
         >
           停止监测
-        </button>
-      </div></AppDialog
+        </ElButton>
+      </div></ElDialog
     >
   </section>
 </template>
@@ -503,7 +505,7 @@ onMounted(refreshSummary)
   flex: 1;
   min-height: 0;
 }
-.realtime-layout > .notice {
+.realtime-layout > .el-alert {
   margin: 0;
   flex: none;
 }
@@ -748,22 +750,6 @@ onMounted(refreshSummary)
   font-size: 11px;
   color: var(--muted);
 }
-.machine-attributes {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  column-gap: 24px;
-  row-gap: 14px;
-  margin: 0;
-}
-.machine-attributes dt {
-  font-size: 11px;
-  color: var(--muted);
-}
-.machine-attributes dd {
-  margin: 5px 0 0;
-  overflow-wrap: anywhere;
-  font-size: 12px;
-}
 .detail-frequency,
 .detail-ocr {
   margin-top: 18px;
@@ -803,50 +789,6 @@ onMounted(refreshSummary)
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: text;
-}
-.cycle-detail .stage-list {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 0;
-  margin-top: 8px;
-}
-.stage-list li {
-  flex-direction: column;
-  gap: 8px;
-  padding: 2px 0;
-  text-align: center;
-  font-size: 10px;
-  transition: color var(--motion-state) var(--motion-ease);
-}
-.stage-list li:not(:last-child)::after {
-  display: block;
-  left: calc(50% + 13px);
-  top: 12px;
-  width: calc(100% - 26px);
-  height: 1px;
-  transition: background-color var(--motion-state) var(--motion-ease);
-}
-.stage-list li.success::after {
-  background-color: #769acb;
-}
-.stage-list li.running::after {
-  background-color: #b9cee9;
-}
-.stage-list li.failed::after {
-  background-color: #c9817c;
-}
-.stage-icon {
-  width: 22px;
-  height: 22px;
-  flex: none;
-  transition:
-    background-color var(--motion-state) var(--motion-ease),
-    border-color var(--motion-state) var(--motion-ease),
-    color var(--motion-state) var(--motion-ease),
-    box-shadow var(--motion-state) var(--motion-ease);
-}
-.stage-list li.running .stage-icon {
-  box-shadow: 0 0 0 3px #eff5fe;
 }
 .detail-stats {
   display: flex;
@@ -922,11 +864,10 @@ onMounted(refreshSummary)
     width: 100%;
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .stage-list li,
-  .stage-list li::after,
-  .stage-icon {
-    transition: none;
-  }
+.cycle-steps {
+  margin-top: 12px;
+}
+.cycle-steps :deep(.el-step__title) {
+  font-size: 10px;
 }
 </style>
