@@ -41,6 +41,8 @@ BeltVision 是运行在工控机上的多皮带机视觉监测系统：识别皮
 
 当前入口为 **Tauri 2 + Vue 3 / TypeScript 桌面**，本机单独运行 **Python 3.12 + FastAPI / Uvicorn** 后端，状态通过 SSE 更新。桌面界面位于 `desktop/`，后端位于 `src/`。`src/api/app.py` 在应用生命周期中创建共享业务服务，接口直接调用 Service，数据库操作由 Repository 承担；RuntimeHost 负责监测生命周期和写入准入，配置读写使用共享配置服务与锁。
 
+侧栏“数据总览”展示今日、本周和本月的检测工作量与频率判定分布，今日按小时、本周从周一开始按天、本月从一日开始按天统计。当前页面仅使用明确标注的本地演示数据，未接入数据库统计或真实频率仪结果；三个范围共用同一份模拟记录，检测周期以“轮”计、皮带以“条”计，未取得频率判定的皮带不参与合格率计算。图表由 Apache ECharts 绘制，与“实时监测”的实时数据流程分开。
+
 准备 [Python 3.12 与 uv](https://docs.astral.sh/uv/)、Node.js 22.12+（或受 Vite 支持的更新版本）、[Rust 与 Tauri 2 平台依赖](https://v2.tauri.app/start/prerequisites/)。Windows 构建需要 Visual Studio C++ Build Tools 和 WebView2；Linux 开发需要 GTK 3、WebKitGTK 4.1 等开发库。仓库根目录安装锁定 Python 依赖，再安装前端依赖：
 
 ```powershell
@@ -66,7 +68,7 @@ Windows 开发版可双击仓库根目录的 `start-desktop.cmd` 启动，或在
 
 脚本会将 Rust 编译产物固定保存到 `%LOCALAPPDATA%\BeltVision\cargo-target`，后续启动复用编译缓存。启动后保持终端窗口打开；退出时先关闭应用，等待后端清理完成。脚本运行失败会保留错误信息。该构建目录应位于普通完整性级别的本地目录；带有低完整性标签的 EXE 会被 Windows 降权运行，可能导致“打开目录”被拒绝。
 
-其他平台从桌面目录启动开发版。Rust 会使用仓库 `.venv` 中的 Python：
+开发前端地址固定为 `http://127.0.0.1:1421`，Tauri 启动时自动启动 Vite。其他平台从桌面目录启动开发版。Rust 会使用仓库 `.venv` 中的 Python：
 
 ```powershell
 cd desktop

@@ -6,6 +6,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
   DataLine,
+  Histogram,
   Clock,
   Warning,
   Cpu,
@@ -45,6 +46,7 @@ let connectionGeneration = 0
 let initializationController: AbortController | null = null
 const navigation = [
   { path: '/', label: '实时监测', icon: DataLine },
+  { path: '/overview', label: '数据总览', icon: Histogram },
   { path: '/history', label: '历史记录', icon: Clock },
   { path: '/abnormal', label: '异常事件', icon: Warning },
   { path: '/machines', label: '机器管理', icon: Cpu },

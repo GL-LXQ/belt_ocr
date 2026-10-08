@@ -11,8 +11,8 @@ DEFAULT_ORIGINS = frozenset({
     "tauri://localhost",
     "http://tauri.localhost",
     "https://tauri.localhost",
-    "http://localhost:1420",
-    "http://127.0.0.1:1420",
+    "http://localhost:1421",
+    "http://127.0.0.1:1421",
     "http://localhost:5173",
     "http://127.0.0.1:5173",
 })

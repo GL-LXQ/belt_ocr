@@ -10,6 +10,7 @@ import HistoryView from './views/HistoryView.vue'
 import AbnormalView from './views/AbnormalView.vue'
 import MachinesView from './views/MachinesView.vue'
 import ConfigurationView from './views/ConfigurationView.vue'
+import OverviewView from './views/OverviewView.vue'
 import {
   applySnapshot,
   connectRuntime,
@@ -43,6 +44,11 @@ vi.mock('./composables/useRuntime', async (importOriginal) => {
 
 const routes = [
   { path: '/', component: RealtimeView, meta: { title: '实时监测', eyebrow: 'LIVE OPERATIONS' } },
+  {
+    path: '/overview',
+    component: OverviewView,
+    meta: { title: '数据总览', eyebrow: 'DETECTION OVERVIEW' },
+  },
   {
     path: '/history',
     component: HistoryView,
@@ -197,7 +203,7 @@ describe('共享页面标题和导航', () => {
 
   it('通过侧栏切换所有页面，返回和前进同步主标题与选中项', async () => {
     const { wrapper, router } = await mountApp()
-    expect(wrapper.get('.el-menu').findAll('.el-menu-item')).toHaveLength(5)
+    expect(wrapper.get('.el-menu').findAll('.el-menu-item')).toHaveLength(routes.length)
     expect(wrapper.find('.el-menu-item[data-navigation-path="/images"]').exists()).toBe(false)
 
     // 逐个点击真实导航链接，不直接修改路由状态。

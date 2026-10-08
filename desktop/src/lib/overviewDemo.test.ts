@@ -1,0 +1,120 @@
+import { describe, expect, it } from 'vitest'
+import {
+  createOverviewDemoSamples,
+  summarizeOverviewDemo,
+  type OverviewPeriod,
+  type OverviewSample,
+} from './overviewDemo'
+
+const referenceTime = new Date(2026, 9, 8, 18, 30)
+const periods: OverviewPeriod[] = ['today', 'week', 'month']
+
+describe('数据总览演示统计', () => {
+  it.each(periods)('%s 的指标、趋势与机器汇总保持一致', (period) => {
+    const samples = createOverviewDemoSamples(referenceTime)
+    const summary = summarizeOverviewDemo(samples, period, referenceTime)
+    const selectedSamples = samples.filter((sample) => sample.recordedAt >= summary.startDate)
+
+    // 将卡片轮数与原始记录、时间轴和机器轮数分别核对。
+    const expectedCycles = selectedSamples.reduce((total, sample) => total + sample.cycleCount, 0)
+    expect(summary.cycleCount).toBeGreaterThan(0)
+    expect(summary.cycleCount).toBe(expectedCycles)
+    expect(summary.trend.reduce((total, bucket) => total + (bucket.cycleCount ?? 0), 0)).toBe(
+      expectedCycles,
+    )
+    expect(summary.machines.reduce((total, machine) => total + machine.cycleCount, 0)).toBe(
+      expectedCycles,
+    )
+
+    // 分别核对三类皮带数量和只包含已判定皮带的合格率。
+    for (const field of ['passedBeltCount', 'failedBeltCount', 'unjudgedBeltCount'] as const) {
+      const expectedCount = selectedSamples.reduce((total, sample) => total + sample[field], 0)
+      expect(summary[field]).toBe(expectedCount)
+      expect(summary.machines.reduce((total, machine) => total + machine[field], 0)).toBe(
+        expectedCount,
+      )
+    }
+    expect(summary.judgedBeltCount).toBe(summary.passedBeltCount + summary.failedBeltCount)
+    expect(summary.passRate).toBeCloseTo((summary.passedBeltCount / summary.judgedBeltCount) * 100)
+    expect(summary.unjudgedBeltCount).toBeGreaterThan(0)
+    expect(summary.cycleCount).not.toBe(summary.judgedBeltCount)
+  })
+
+  it('同一快照生成稳定数据，切换范围不重造检测结果', () => {
+    const samples = createOverviewDemoSamples(referenceTime)
+    expect(createOverviewDemoSamples(referenceTime)).toEqual(samples)
+    const today = summarizeOverviewDemo(samples, 'today', referenceTime)
+    const week = summarizeOverviewDemo(samples, 'week', referenceTime)
+    const month = summarizeOverviewDemo(samples, 'month', referenceTime)
+
+    // 当前日数据同时包含在本周和本月的对应日期中。
+    expect(week.trend.find((bucket) => bucket.label === '10/8')?.cycleCount).toBe(today.cycleCount)
+    expect(month.trend.find((bucket) => bucket.label === '10/8')?.cycleCount).toBe(today.cycleCount)
+    expect(month.cycleCount).toBeGreaterThan(week.cycleCount)
+    expect(week.cycleCount).toBeGreaterThan(today.cycleCount)
+    expect(summarizeOverviewDemo(samples, 'today', referenceTime)).toEqual(today)
+  })
+
+  it('时间轴按小时或自然日分组，未来时段不生成结果', () => {
+    const samples = createOverviewDemoSamples(referenceTime)
+    const today = summarizeOverviewDemo(samples, 'today', referenceTime)
+    const week = summarizeOverviewDemo(samples, 'week', referenceTime)
+    const month = summarizeOverviewDemo(samples, 'month', referenceTime)
+
+    // 今日保留二十四小时，本周从周一开始，本月从一日开始。
+    expect(today.trend).toHaveLength(24)
+    expect(today.trend[0].label).toBe('00:00')
+    expect(week.trend).toHaveLength(7)
+    expect(week.trend[0].label).toBe('10/5')
+    expect(month.trend).toHaveLength(31)
+    expect(month.trend[0].label).toBe('10/1')
+
+    // 尚未到达的小时和日期使用空值，不展示模拟检测量。
+    expect(today.trend.slice(19).every((bucket) => bucket.cycleCount === null)).toBe(true)
+    expect(week.trend.slice(4).every((bucket) => bucket.cycleCount === null)).toBe(true)
+    expect(month.trend.slice(8).every((bucket) => bucket.cycleCount === null)).toBe(true)
+    expect(samples.every((sample) => sample.recordedAt < referenceTime)).toBe(true)
+  })
+
+  it.each([new Date(2027, 0, 1, 18), new Date(2026, 9, 1, 18)])(
+    '跨月或跨年时本周保留前一个月的记录：%s',
+    (snapshotTime) => {
+      const samples = createOverviewDemoSamples(snapshotTime)
+      const week = summarizeOverviewDemo(samples, 'week', snapshotTime)
+      const month = summarizeOverviewDemo(samples, 'month', snapshotTime)
+      expect(week.startDate.getDay()).toBe(1)
+      expect(week.startDate.getMonth()).not.toBe(month.startDate.getMonth())
+      expect(week.cycleCount).toBeGreaterThan(month.cycleCount)
+      expect(week.trend[0].cycleCount).toBeGreaterThan(0)
+    },
+  )
+
+  it('闰年二月保留二十九天，零点合格率显示无判定结果', () => {
+    const midnight = new Date(2028, 1, 29)
+    const samples = createOverviewDemoSamples(midnight)
+    const month = summarizeOverviewDemo(samples, 'month', midnight)
+    const today = summarizeOverviewDemo(samples, 'today', midnight)
+    expect(month.trend).toHaveLength(29)
+    expect(today.cycleCount).toBe(0)
+    expect(today.judgedBeltCount).toBe(0)
+    expect(today.passRate).toBeNull()
+  })
+
+  it('未判定皮带不影响合格率，检测轮数与皮带数量分别累计', () => {
+    const samples: OverviewSample[] = [
+      {
+        recordedAt: new Date(2026, 9, 8, 8),
+        machineId: 1,
+        cycleCount: 3,
+        passedBeltCount: 4,
+        failedBeltCount: 1,
+        unjudgedBeltCount: 20,
+      },
+    ]
+    const summary = summarizeOverviewDemo(samples, 'today', referenceTime)
+    expect(summary.cycleCount).toBe(3)
+    expect(summary.judgedBeltCount).toBe(5)
+    expect(summary.passRate).toBe(80)
+    expect(summary.trend[8].cycleCount).toBe(3)
+  })
+})

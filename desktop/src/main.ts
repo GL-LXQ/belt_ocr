@@ -15,6 +15,11 @@ const router = createRouter({
   routes: [
     { path: '/', component: RealtimeView, meta: { title: '实时监测', eyebrow: 'LIVE OPERATIONS' } },
     {
+      path: '/overview',
+      component: () => import('./views/OverviewView.vue'),
+      meta: { title: '数据总览', eyebrow: 'DETECTION OVERVIEW' },
+    },
+    {
       path: '/history',
       component: HistoryView,
       meta: { title: '历史记录', eyebrow: 'CYCLE ARCHIVE' },

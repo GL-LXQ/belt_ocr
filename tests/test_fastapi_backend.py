@@ -196,8 +196,8 @@ def test_health_requires_token_and_trusted_origin(api_client):
         None  # 认证成功和失败响应均已验证
     """
     assert api_client.get("/api/v1/health").status_code == 401
-    expired = api_client.get("/api/v1/health", headers={"Origin": "http://localhost:1420"})
-    assert expired.headers["access-control-allow-origin"] == "http://localhost:1420"
+    expired = api_client.get("/api/v1/health", headers={"Origin": "http://localhost:1421"})
+    assert expired.headers["access-control-allow-origin"] == "http://localhost:1421"
     assert expired.json()["success"] is False
     assert api_client.get("/api/v1/health", headers=AUTH).json()["data"]["ready"] is True
     assert api_client.get("/api/v1/health", headers=AUTH).json()["data"]["protocol"] == 2
@@ -502,10 +502,13 @@ def test_unexpected_error_keeps_trusted_origin_and_private_cache_headers(configu
         application, base_url="http://127.0.0.1", client=("127.0.0.1", 1000), raise_server_exceptions=False,
     ) as client:
         application.state.cycle_record_service.list_records = Mock(side_effect=RuntimeError("隔离未知故障"))
-        response = client.get("/api/v1/records", headers=dict(AUTH, Origin="http://localhost:1420"))
+        response = client.get(
+            "/api/v1/records",
+            headers=dict(AUTH, Origin="http://localhost:1421"),
+        )
     assert response.status_code == 500
     assert response.json()["success"] is False
-    assert response.headers["access-control-allow-origin"] == "http://localhost:1420"
+    assert response.headers["access-control-allow-origin"] == "http://localhost:1421"
     assert response.headers["cache-control"] == "no-store"
 
 
