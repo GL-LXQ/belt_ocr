@@ -1619,8 +1619,8 @@ class MachineRuntime:
                     len(qualified_frames),
                 )
 
-                # 等待共享 OCR 使用权。
-                async with self.text_recognizer.acquire_ocr_access():
+                # 等待空闲 OCR Worker。
+                async with self.text_recognizer.acquire_ocr_access() as ocr_process:
                     # 取得 OCR 使用权后记录实际排队时长。
                     logger.debug(
                         "OCR排队结束 machine_id=%s cycle_id=%s，等待 %.3f 秒",
@@ -1652,12 +1652,14 @@ class MachineRuntime:
                     # 在线程中识别合格帧，并生成最终文字和证据图片。
                     try:
                         with self.text_recognizer.request_ocr(
+                            ocr_process,
                             cycle.machine_id,
                             cycle.cycle_id,
                             self.config.ocr_result_timeout_ms / 1000,
                         ):
                             result = await (
                                 self.text_recognizer.recognize_qualified_frames_async(
+                                    ocr_process,
                                     cycle.cycle_id,
                                     cycle_frames,
                                     qualified_frames,

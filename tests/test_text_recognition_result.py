@@ -8,10 +8,12 @@ from unittest.mock import Mock
 
 import pytest
 
+from ocr_workers import create_test_recognizer
+
 import src.text_recognizer as text_recognizer
 from src.camera.hikrobot_sdk import PIXEL_TYPE_MONO8, CameraFrame
 from src.models import OCRResult
-from src.text_recognizer import OCRProcessingError, TextRecognizer
+from src.text_recognizer import OCRProcessingError
 
 
 RELIABLE_MODEL_LINES = (
@@ -34,7 +36,7 @@ async def test_cancelled_resource_wait_preserves_current_owner() -> None:
             None  # 原占用者退出前其他请求持续无法进入
     """
     # 启动一个持续占用共享 OCR 资源的任务。
-    recognizer = TextRecognizer()
+    recognizer = create_test_recognizer()
     owner_acquired = asyncio.Event()
     owner_release = asyncio.Event()
 
@@ -123,13 +125,16 @@ def recognize_model_results(model_results: object) -> OCRResult:
     )
 
     # 先整理原始帧，再用指定模型结果运行 OCR。
-    recognizer = TextRecognizer()
+    recognizer = create_test_recognizer()
     recognizer.recognize_images = Mock(return_value=model_results)
     cycle_frames, qualified_frames = recognizer.prepare_frames_for_ocr(
         "session-1", "capture-1", "camera-1", (camera_frame,)
     )
     return recognizer.recognize_qualified_frames(
-        "session-1", cycle_frames, qualified_frames
+        recognizer.ocr_pool.workers[0],
+        "session-1",
+        cycle_frames,
+        qualified_frames,
     )
 
 
@@ -160,7 +165,7 @@ def test_prepare_frames_for_ocr_preserves_frame_identity_and_filter_order() -> N
     third_frame = replace(first_frame, frame_number=3)
 
     # 调用初筛并保留其返回顺序。
-    recognizer = TextRecognizer()
+    recognizer = create_test_recognizer()
     recognizer.select_qualified_frames = Mock(
         side_effect=lambda cycle_frames: (
             cycle_frames[2], cycle_frames[0]
@@ -210,7 +215,7 @@ def test_recognize_images_reuses_process_and_preserves_order(
     process = Mock()
     process.recognize_images.side_effect = [expected_results[:2], expected_results[2:]]
     process_factory = Mock(return_value=process)
-    monkeypatch.setattr(text_recognizer, "OcrProcess", process_factory)
+    monkeypatch.setattr("src.ocr.worker_pool.OcrProcess", process_factory)
     monkeypatch.chdir(tmp_path)
 
     # 建立按像素值区分的三张 Mono8 原始帧。
@@ -232,9 +237,9 @@ def test_recognize_images_reuses_process_and_preserves_order(
     )
 
     # 分两次识别并核对每张图片的结果顺序。
-    recognizer = TextRecognizer()
-    first_results = recognizer.recognize_images([first_frame, second_frame])
-    later_results = recognizer.recognize_images([third_frame])
+    recognizer = create_test_recognizer()
+    first_results = recognizer.recognize_images(process, [first_frame, second_frame])
+    later_results = recognizer.recognize_images(process, [third_frame])
     assert first_results[0] is expected_results[0]
     assert first_results[1] is expected_results[1]
     assert later_results[0] is expected_results[2]
@@ -243,7 +248,7 @@ def test_recognize_images_reuses_process_and_preserves_order(
     module_directory = Path(text_recognizer.__file__).resolve().parent
     config_path = module_directory / "ocr" / "config.yaml"
     process_factory.assert_called_once_with(config_path)
-    assert recognizer.ocr_process is process
+    assert recognizer.ocr_pool.workers[0] is process
     sent_images = [image for call in process.recognize_images.call_args_list for image in call.args[0]]
     assert [image[0] for image in sent_images] == ["1", "2", "3"]
     for image, frame in zip(sent_images, (first_frame, second_frame, third_frame)):
@@ -268,8 +273,8 @@ def test_initialize_delegates_to_shared_process_without_inference(
     # 初始化和关闭均委托同一个管理器，真实进程复用另用 spawn 测试。
     process = Mock()
     process_factory = Mock(return_value=process)
-    monkeypatch.setattr(text_recognizer, "OcrProcess", process_factory)
-    recognizer = TextRecognizer()
+    monkeypatch.setattr("src.ocr.worker_pool.OcrProcess", process_factory)
+    recognizer = create_test_recognizer()
     recognizer.initialize()
     recognizer.initialize()
     process_factory.assert_called_once()
@@ -307,15 +312,17 @@ def test_recognize_qualified_frames_consumes_engine_result() -> None:
         "image_path": None,
         "blocks": [{"bbox": [0, 0, 2, 1], "lines": list(RELIABLE_MODEL_LINES)}],
     }]
-    recognizer = TextRecognizer()
-    recognizer.ocr_process = process
+    recognizer = create_test_recognizer(process)
 
     # 整理原始帧后执行识别并核对原有终选结果。
     cycle_frames, qualified_frames = recognizer.prepare_frames_for_ocr(
         "session-1", "capture-1", "camera-1", (frame,)
     )
     result = recognizer.recognize_qualified_frames(
-        "session-1", cycle_frames, qualified_frames
+        recognizer.ocr_pool.workers[0],
+        "session-1",
+        cycle_frames,
+        qualified_frames,
     )
     assert result.recognized_lines == tuple(
         line["text"] for line in RELIABLE_MODEL_LINES
@@ -350,21 +357,20 @@ def test_recognize_images_keeps_known_and_unknown_error_boundaries() -> None:
         image_bytes=b"\x01\x02",
     )
     process = Mock()
-    recognizer = TextRecognizer()
-    recognizer.ocr_process = process
+    recognizer = create_test_recognizer(process)
 
     # 非 Mono8 和错误字节长度转为 OCRProcessingError。
     invalid_frames = (replace(frame, pixel_type=0), replace(frame, image_bytes=b"\x01"))
     for invalid_frame in invalid_frames:
         with pytest.raises(OCRProcessingError):
-            recognizer.recognize_images([invalid_frame])
+            recognizer.recognize_images(process, [invalid_frame])
     process.recognize_images.assert_not_called()
 
     # 模型中的未知程序异常保持原始异常对象。
     error = RuntimeError("未知模型错误")
     process.recognize_images.side_effect = error
     with pytest.raises(RuntimeError) as captured_error:
-        recognizer.recognize_images([frame])
+        recognizer.recognize_images(process, [frame])
     assert captured_error.value is error
 
 
@@ -530,7 +536,7 @@ def test_consecutive_candidates_keep_text_evidence_and_review_order(
         }
         for candidate_values in candidate_values_by_frame
     ]
-    recognizer = TextRecognizer()
+    recognizer = create_test_recognizer()
     recognizer.recognize_images = Mock(return_value=model_results)
 
     # 将三帧送入完整识别流程。
@@ -538,7 +544,10 @@ def test_consecutive_candidates_keep_text_evidence_and_review_order(
         "session-1", "capture-1", "camera-1", camera_frames
     )
     result = recognizer.recognize_qualified_frames(
-        "session-1", cycle_frames, qualified_frames
+        recognizer.ocr_pool.workers[0],
+        "session-1",
+        cycle_frames,
+        qualified_frames,
     )
 
     # 核对引擎原始文字保留大小写和空白。

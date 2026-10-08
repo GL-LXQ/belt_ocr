@@ -1,4 +1,5 @@
 ocr:
+  worker_count: 3
   device: gpu:0
   detection_model: PP-OCRv6_medium_det
   recognition_model: PP-OCRv6_medium_rec

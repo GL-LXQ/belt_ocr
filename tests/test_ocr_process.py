@@ -13,11 +13,12 @@ import time
 
 import pytest
 
+from ocr_workers import create_test_recognizer
+
 from src.async_utils import run_blocking_operation
 from src.ocr import process as process_module
 from src.ocr.process import OcrAbortedError, OcrProcess, OcrProcessError
 from ocr_workers import fake_ocr_worker, run_owned_test_parent
-from src.text_recognizer import TextRecognizer
 from unittest.mock import Mock
 
 
@@ -466,9 +467,9 @@ async def test_waiting_cycle_cannot_abort_real_owner(tmp_path):
     Returns:
         None  # A 保持在途并正常完成，B 未进入进程请求
     """
-    recognizer = TextRecognizer()
+    recognizer = create_test_recognizer()
     manager = create_manager(tmp_path, "gate")
-    recognizer.ocr_process = manager
+    recognizer.ocr_pool = create_test_recognizer(manager).ocr_pool
     await run_blocking_operation(recognizer.initialize)
 
     async def perform_cycle(cycle_id):
@@ -481,7 +482,7 @@ async def test_waiting_cycle_cannot_abort_real_owner(tmp_path):
             list  # 本轮图像结果
         """
         async with recognizer.acquire_ocr_access():
-            with recognizer.request_ocr("1", cycle_id, 3):
+            with recognizer.request_ocr(manager, "1", cycle_id, 3):
                 return await run_blocking_operation(manager.recognize_images, [("frame", 1, 1, b"a")])
 
     owner = asyncio.create_task(perform_cycle("A"))
@@ -584,10 +585,11 @@ def test_windows_ownership_failure_never_loads_model(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("application_exit", [False, True])
-async def test_monitor_stop_drains_real_ocr_and_app_exit_aborts(tmp_path, application_exit):
+async def test_monitor_stop_drains_real_ocr_and_app_exit_aborts(tmp_path, application_exit, capture_executor):
     """正常停止允许已关闭周期提交，应用退出立即放弃未完成 OCR。
 
     Args:
+        capture_executor: 测试用独立采集线程池。
         tmp_path: 临时数据库及假 worker 配置目录。
         application_exit: 是否退出整个应用。
 
@@ -600,10 +602,10 @@ async def test_monitor_stop_drains_real_ocr_and_app_exit_aborts(tmp_path, applic
     from test_machine_direct_storage import create_background_runtime, read_abnormal_events
 
     # 将真实 OCR 子进程接入测试运行时，并初始化识别器。
-    runtime, machine = create_background_runtime(tmp_path / "runtime")
+    runtime, machine = create_background_runtime(tmp_path / "runtime", capture_executor)
     manager = create_manager(tmp_path, "gate")
     recognizer = machine.text_recognizer
-    recognizer.ocr_process = manager
+    recognizer.ocr_pool = create_test_recognizer(manager).ocr_pool
     runtime.text_recognizer = recognizer
     runtime.runtime_loop = asyncio.get_running_loop()
     runtime.has_started = True
@@ -612,10 +614,11 @@ async def test_monitor_stop_drains_real_ocr_and_app_exit_aborts(tmp_path, applic
     await run_blocking_operation(recognizer.initialize)
     original_recognize = recognizer.recognize_qualified_frames.side_effect
 
-    def recognize_before_business_result(cycle_id, cycle_frames, qualified_frames):
+    def recognize_before_business_result(ocr_process, cycle_id, cycle_frames, qualified_frames):
         """先通过真实 IPC 完成推理，再使用既有测试业务结果。
 
         Args:
+            ocr_process: 当前周期独占的 Worker。
             cycle_id: 本轮编号。
             cycle_frames: 本轮全部证据帧。
             qualified_frames: 本轮合格帧。
@@ -624,7 +627,7 @@ async def test_monitor_stop_drains_real_ocr_and_app_exit_aborts(tmp_path, applic
             OCRResult(...)  # 继续经过真实保存流程的结果
         """
         manager.recognize_images([("frame", 1, 1, b"a")])
-        return original_recognize(cycle_id, cycle_frames, qualified_frames)
+        return original_recognize(ocr_process, cycle_id, cycle_frames, qualified_frames)
 
     recognizer.recognize_qualified_frames.side_effect = recognize_before_business_result
     try:
@@ -663,10 +666,11 @@ async def test_monitor_stop_drains_real_ocr_and_app_exit_aborts(tmp_path, applic
 
 
 @pytest.mark.asyncio
-async def test_real_spawn_keeps_parent_heartbeat_and_capture_schedule(tmp_path):
+async def test_real_spawn_keeps_parent_heartbeat_and_capture_schedule(tmp_path, capture_executor):
     """真实子进程持续占用 GIL 时父进程仍可调度下一轮采集。
 
     Args:
+        capture_executor: 测试用独立采集线程池。
         tmp_path: 临时目录。
 
     Returns:
@@ -676,7 +680,7 @@ async def test_real_spawn_keeps_parent_heartbeat_and_capture_schedule(tmp_path):
 
     manager = create_manager(tmp_path, "busy")
     await run_blocking_operation(manager.initialize)
-    runtime, machine = create_background_runtime(tmp_path / "runtime")
+    runtime, machine = create_background_runtime(tmp_path / "runtime", capture_executor)
     recognition = asyncio.create_task(run_blocking_operation(recognize, manager, 5))
     try:
         await asyncio.to_thread(wait_for_file, tmp_path / "entered")
@@ -772,10 +776,11 @@ def test_production_worker_initialization_reports_real_traceback(tmp_path, monke
 @pytest.mark.parametrize(
     "ending", ["normal_stop", "application_exit", "process_failure"]
 )
-async def test_system_stop_reclaims_cycles_waiting_for_shared_ocr(tmp_path, ending):
+async def test_system_stop_reclaims_cycles_waiting_for_shared_ocr(tmp_path, ending, capture_executor):
     """验证执行中止或进程故障时，共享 OCR 排队任务随系统退出。
 
     Args:
+        capture_executor: 测试用独立采集线程池。
         tmp_path: 假 OCR 子进程配置和测试数据库目录。
         ending: 正常停止到期、应用退出或真实子进程崩溃。
 
@@ -788,10 +793,10 @@ async def test_system_stop_reclaims_cycles_waiting_for_shared_ocr(tmp_path, endi
     from test_machine_direct_storage import create_background_runtime
 
     # 接入真实受控 OCR 子进程，保留机器主流程和系统停止流程。
-    runtime, machine = create_background_runtime(tmp_path / "runtime")
+    runtime, machine = create_background_runtime(tmp_path / "runtime", capture_executor)
     recognizer = machine.text_recognizer
     manager = create_manager(tmp_path, "gate")
-    recognizer.ocr_process = manager
+    recognizer.ocr_pool = create_test_recognizer(manager).ocr_pool
     runtime.text_recognizer = recognizer
     runtime.runtime_loop = asyncio.get_running_loop()
     runtime.has_started = True
@@ -800,10 +805,11 @@ async def test_system_stop_reclaims_cycles_waiting_for_shared_ocr(tmp_path, endi
     original_recognize = recognizer.recognize_qualified_frames.side_effect
     recognizer.acquire_ocr_access = Mock(wraps=recognizer.acquire_ocr_access)
 
-    def recognize_after_worker(cycle_id, cycle_frames, qualified_frames):
+    def recognize_after_worker(ocr_process, cycle_id, cycle_frames, qualified_frames):
         """等待实际子进程返回后生成测试周期结果。
 
         Args:
+            ocr_process: 当前周期独占的 Worker。
             cycle_id: 本轮周期编号。
             cycle_frames: 本轮全部帧。
             qualified_frames: 本轮合格帧。
@@ -819,7 +825,7 @@ async def test_system_stop_reclaims_cycles_waiting_for_shared_ocr(tmp_path, endi
                 )
         """
         manager.recognize_images([("frame", 1, 1, b"a")])
-        return original_recognize(cycle_id, cycle_frames, qualified_frames)
+        return original_recognize(ocr_process, cycle_id, cycle_frames, qualified_frames)
 
     recognizer.recognize_qualified_frames.side_effect = recognize_after_worker
     recognition_tasks = []
@@ -861,7 +867,7 @@ async def test_system_stop_reclaims_cycles_waiting_for_shared_ocr(tmp_path, endi
         assert not machine.cycle_contexts
         assert not runtime.worker_tasks
         assert not runtime.cleanup_failed
-        assert not recognizer._processing_lock.locked()
+        assert recognizer.ocr_pool._stopping
         assert not manager._supervisor.is_alive()
         if ending == "process_failure":
             assert isinstance(runtime.failure, OcrProcessError)

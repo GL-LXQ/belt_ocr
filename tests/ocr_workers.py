@@ -163,3 +163,27 @@ def run_owned_test_parent(config_path, ready_path):
             manager.recognize_images([("frame", 1, 1, b"a")])
     while True:
         time.sleep(1)
+
+
+def create_test_recognizer(manager=None):
+    """为串行生命周期测试创建显式单 Worker 的识别器。
+
+    Args:
+        manager: 可注入真实假 Worker 管理器或受控替身。
+
+    Returns:
+        TextRecognizer(...)  # 使用单 Worker 池的测试识别器
+    """
+    from unittest.mock import patch
+
+    from src.ocr.worker_pool import OcrWorkerPool
+    from src.text_recognizer import TextRecognizer
+
+    # 保留真实分配流程，仅在指定管理器时替换进程构造。
+    config_path = Path(__file__).resolve().parents[1] / "src" / "ocr" / "config.yaml"
+    if manager is None:
+        pool = OcrWorkerPool(config_path, worker_count=1)
+    else:
+        with patch("src.ocr.worker_pool.OcrProcess", return_value=manager):
+            pool = OcrWorkerPool(config_path, worker_count=1)
+    return TextRecognizer(ocr_pool=pool)

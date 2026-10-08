@@ -442,10 +442,10 @@ class SystemRuntime:
             if all(machine.camera.sdk_camera is None for machine in self.machines.values()):
                 raise MvsError("所有启用机器的相机均连接失败")
 
-            # 等待共享 OCR 子进程完成模型初始化。
-            logger.info("开始加载共享OCR模型")
+            # 等待全部 OCR Worker 完成模型初始化。
+            logger.info("开始初始化OCR Worker 进程池")
             await self.text_recognizer.initialize_async()
-            logger.info("共享OCR模型已准备完成")
+            logger.info("OCR Worker 进程池已准备完成")
 
             # 初始化期间收到停止请求时结束启动。
             if self.stop_requested.is_set():

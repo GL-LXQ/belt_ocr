@@ -867,10 +867,16 @@ async def test_host_keeps_ocr_root_when_cleanup_fails(tmp_path, isolated_ownersh
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("initializing", [False, True])
-async def test_host_finishes_failed_cleanup_while_real_ocr_call_remains(tmp_path, isolated_ownership, initializing):
+async def test_host_finishes_failed_cleanup_while_real_ocr_call_remains(
+    tmp_path,
+    isolated_ownership,
+    initializing,
+    capture_executor,
+):
     """真实宿主循环结束时保留未结束的 OCR 操作、周期及设备所有权。
 
     Args:
+        capture_executor: 测试用独立采集线程池。
         tmp_path: 临时数据库目录。
         isolated_ownership: 隔离硬件锁。
         initializing: 是否在初始化阶段制造残留调用。
@@ -908,16 +914,16 @@ async def test_host_finishes_failed_cleanup_while_real_ocr_call_remains(tmp_path
         Returns:
             SystemRuntime(...)  # 保留真实故障、停止及存储流程
         """
-        runtime, machine = create_background_runtime(tmp_path / "runtime")
+        runtime, machine = create_background_runtime(tmp_path / "runtime", capture_executor)
         runtime.hardware_lock = hardware_lock
         runtime.runtime_loop = asyncio.get_running_loop()
         runtime.text_recognizer = machine.text_recognizer
         runtime.modbus_client = SimpleNamespace(disconnect=AsyncMock())
         recognizer = runtime.text_recognizer
-        recognizer.initialize = block_operation
+        recognizer.ocr_pool.workers[0].initialize = block_operation
         recognizer.recognize_qualified_frames = block_operation
         recognizer.close_async = AsyncMock(side_effect=RuntimeError("测试 OCR 回收失败"))
-        resources.update(runtime=runtime, machine=machine, manager=recognizer.ocr_process)
+        resources.update(runtime=runtime, machine=machine, manager=recognizer.ocr_pool.workers[0])
 
         async def start(notify_system_failure=None, **runtime_callbacks):
             """进入真实 OCR 异步接口，跳过现场硬件初始化。

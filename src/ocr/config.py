@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class OCRConfig(BaseModel):
+    worker_count: int = Field(default=1, ge=1)
     device: str = "cpu"
     detection_model: str = "PP-OCRv6_medium_det"
     recognition_model: str = "PP-OCRv6_medium_rec"

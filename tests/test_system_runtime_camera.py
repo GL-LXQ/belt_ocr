@@ -157,7 +157,8 @@ async def test_camera_connection_failure_preserves_other_machine(
         if not initialization_finished.wait(timeout=5):
             raise TimeoutError("测试未放行 OCR 初始化")
 
-    runtime.text_recognizer.initialize = Mock(side_effect=initialize_ocr)
+    for worker in runtime.text_recognizer.ocr_pool.workers:
+        worker.initialize = Mock(side_effect=initialize_ocr)
 
     # 启动运行时并核对故障机器与正常机器的连接状态。
     startup_task = asyncio.create_task(runtime.start(
@@ -220,8 +221,8 @@ async def test_camera_connection_failure_preserves_other_machine(
             assert machine.waiting_cycle_reset
             machine.notify_overall_status.assert_called_once_with()
         assert runtime.failure is None
-        runtime.text_recognizer.initialize.assert_called_once_with()
-        assert len(initialization_thread_ids) == 1
+        runtime.text_recognizer.ocr_pool.workers[0].initialize.assert_called_once_with()
+        assert len(initialization_thread_ids) == 3
         assert initialization_thread_ids[0] != threading.get_ident()
     finally:
         # 停止测试后台任务并关闭本地运行库。
@@ -407,6 +408,7 @@ async def test_all_camera_connections_failed_stops_startup(
         machine_config=MachineConfig("1", "1号皮带机", "camera-1", "meter-1"),
         camera=SimpleNamespace(sdk_camera=None),
         cycle_contexts={},
+        audited_system_error=None,
         discard_pending_events=Mock(),
         release_resources=AsyncMock(),
     )
@@ -419,7 +421,7 @@ async def test_all_camera_connections_failed_stops_startup(
     modbus_client = SimpleNamespace(disconnect=AsyncMock())
     monkeypatch.setattr("src.runtime.system_runtime.load_mvs_sdk", Mock(return_value=camera_sdk))
     monkeypatch.setattr("src.runtime.system_runtime.ModbusClient", Mock(return_value=modbus_client))
-    runtime.text_recognizer.initialize = Mock()
+    runtime.text_recognizer.ocr_pool.workers[0].initialize = Mock()
 
     # 启动全部相机不可用的运行时并核对失败收尾。
     with pytest.raises(MvsError, match="所有启用机器的相机均连接失败"):
@@ -427,7 +429,7 @@ async def test_all_camera_connections_failed_stops_startup(
     assert not runtime.accepting_signals
     assert not runtime.worker_tasks
     assert machine.camera.sdk_camera is None
-    runtime.text_recognizer.initialize.assert_not_called()
+    runtime.text_recognizer.ocr_pool.workers[0].initialize.assert_not_called()
     camera_sdk.close.assert_called_once()
     assert runtime.modbus_client is None
     modbus_client.disconnect.assert_not_awaited()
@@ -461,6 +463,7 @@ async def test_ocr_initialization_failure_stops_startup(
         machine_config=MachineConfig("1", "1号皮带机", "camera-1", "meter-1"),
         camera=SimpleNamespace(sdk_camera=None),
         cycle_contexts={},
+        audited_system_error=None,
         discard_pending_events=Mock(),
         release_resources=AsyncMock(),
     )
@@ -473,12 +476,12 @@ async def test_ocr_initialization_failure_stops_startup(
 
     # 在相机连接后令 OCR 初始化抛错。
     initialization_error = RuntimeError("OCR 模型加载失败")
-    runtime.text_recognizer.initialize = Mock(side_effect=initialization_error)
+    runtime.text_recognizer.ocr_pool.workers[0].initialize = Mock(side_effect=initialization_error)
     with pytest.raises(RuntimeError, match="OCR 模型加载失败"):
         await runtime.start()
 
     # 核对初始化顺序和启动失败清理结果。
-    runtime.text_recognizer.initialize.assert_called_once_with()
+    runtime.text_recognizer.ocr_pool.workers[0].initialize.assert_called_once_with()
     camera_sdk.open_camera.assert_called_once()
     assert not runtime.accepting_signals
     assert not runtime.worker_tasks
@@ -518,6 +521,7 @@ async def test_cancelled_startup_waits_for_ocr_before_releasing_resources(
         machine_config=MachineConfig("1", "1号皮带机", "camera-1", "meter-1"),
         camera=SimpleNamespace(sdk_camera=None),
         cycle_contexts={},
+        audited_system_error=None,
         discard_pending_events=Mock(),
         release_resources=AsyncMock(),
     )
@@ -546,7 +550,8 @@ async def test_cancelled_startup_waits_for_ocr_before_releasing_resources(
         if not initialization_finished.wait(timeout=5):
             raise TimeoutError("测试未放行 OCR 初始化")
 
-    runtime.text_recognizer.initialize = Mock(side_effect=initialize_ocr)
+    for worker in runtime.text_recognizer.ocr_pool.workers:
+        worker.initialize = Mock(side_effect=initialize_ocr)
     startup_task = asyncio.create_task(runtime.start())
     try:
         # 反复取消启动不能提前结束底层初始化或关闭资源。

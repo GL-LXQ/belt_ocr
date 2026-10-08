@@ -9,9 +9,11 @@ import weakref
 
 import pytest
 
+from ocr_workers import create_test_recognizer
+
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
 from src.ocr.process import OcrProcessError
-from src.text_recognizer import OCRProcessingError, TextRecognizer
+from src.text_recognizer import OCRProcessingError
 from test_ocr_process import create_manager, recognize, wait_for_file
 
 
@@ -46,9 +48,14 @@ async def run_rejected_cycle(recognizer, *, malformed_pixels):
     cycle_reference = weakref.ref(cycle_frames[0])
 
     # 保留诊断文字，但不让业务调用方保留异常或原图。
-    with recognizer.request_ocr("machine", "cycle", 5):
+    with recognizer.request_ocr(recognizer.ocr_pool.workers[0], "machine", "cycle", 5):
         try:
-            await recognizer.recognize_qualified_frames_async("cycle", cycle_frames, qualified_frames)
+            await recognizer.recognize_qualified_frames_async(
+                recognizer.ocr_pool.workers[0],
+                "cycle",
+                cycle_frames,
+                qualified_frames,
+            )
         except OCRProcessingError as error:
             diagnostic = "".join(traceback.format_exception(error))
         else:
@@ -70,8 +77,7 @@ async def test_completed_nonfatal_error_releases_source_frames(tmp_path, monkeyp
         None  # 原图已释放，原始诊断保留，后续请求复用同一进程
     """
     manager = create_manager(tmp_path)
-    recognizer = TextRecognizer()
-    recognizer.ocr_process = manager
+    recognizer = create_test_recognizer(manager)
     try:
         # 初始化并完成一次真实 IPC，确认没有触碰模型或硬件。
         await recognizer.initialize_async()
@@ -178,8 +184,7 @@ async def test_fully_settled_cycle_does_not_remain_in_ocr_exception(tmp_path, ca
         None  # 周期已回收，审计已保存，原图可释放
     """
     manager = create_manager(tmp_path)
-    recognizer = TextRecognizer()
-    recognizer.ocr_process = manager
+    recognizer = create_test_recognizer(manager)
     database = None
     try:
         await recognizer.initialize_async()

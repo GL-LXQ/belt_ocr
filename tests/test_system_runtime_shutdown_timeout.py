@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from ocr_workers import create_test_recognizer
+
 from src.config_util import AppConfig, MachineConfig, load_config
 from src.enums import CycleState, OCRState
 from src.models import Cycle, OCRResult
@@ -93,6 +95,7 @@ async def test_normal_stop_uses_one_thirty_second_budget_for_all_machines(
     cycles = []
 
     # 记录共享 OCR 的实际排队次数。
+    runtime.text_recognizer = create_test_recognizer()
     recognizer = runtime.text_recognizer
     original_acquire_ocr = recognizer.acquire_ocr_access
     requested_ocr_count = 0
@@ -117,13 +120,14 @@ async def test_normal_stop_uses_one_thirty_second_budget_for_all_machines(
             all_ocr_requested.set()
 
         # 通过原有共享锁串行执行各周期识别。
-        async with original_acquire_ocr():
-            yield
+        async with original_acquire_ocr() as ocr_process:
+            yield ocr_process
 
-    async def recognize_after_release(cycle_id, cycle_frames, qualified_frames):
+    async def recognize_after_release(ocr_process, cycle_id, cycle_frames, qualified_frames):
         """等待所属机器放行，再返回该周期的模拟识别和证据结果。
 
         Args:
+            ocr_process: 当前周期独占的 Worker。
             cycle_id: 当前识别周期编号。
             cycle_frames: 当前周期的全部测试帧。
             qualified_frames: 当前周期的合格证据帧。

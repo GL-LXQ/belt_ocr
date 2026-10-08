@@ -295,6 +295,7 @@ async def test_next_cycle_capture_overlaps_previous_jpg_encoding(
     allow_ocr_result = (asyncio.Event(), asyncio.Event())
 
     async def recognize_frames(
+        ocr_process,
         cycle_id: str,
         cycle_frames: tuple[CycleFrame, ...],
         qualified_frames: tuple[CycleFrame, ...],
@@ -302,6 +303,7 @@ async def test_next_cycle_capture_overlaps_previous_jpg_encoding(
         """在关闭后返回所属周期的模拟 OCR 文字和真实采集证据。
 
         Args:
+            ocr_process: 当前周期独占的 Worker。
             cycle_id: 当前识别周期编号。
             cycle_frames: 真实帧准备逻辑生成的全部周期帧。
             qualified_frames: 当前周期进入识别的证据帧。

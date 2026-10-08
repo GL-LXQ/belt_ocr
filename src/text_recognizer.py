@@ -1,6 +1,5 @@
 """处理一轮 OCR，包括帧整理、帧筛选、文字识别和最终结果生成。"""
 
-import asyncio
 import logging
 import math
 import re
@@ -13,7 +12,9 @@ from pathlib import Path
 
 from src.models import CycleFrame, OCRResult
 from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
+from src.ocr.config import load_config
 from src.ocr.process import OcrProcess
+from src.ocr.worker_pool import OcrWorkerPool
 
 
 logger = logging.getLogger(__name__)
@@ -37,42 +38,45 @@ def _serial_number_of(candidate: dict) -> int:
 
 
 class TextRecognizer:
-    """管理共享 OCR 子进程的使用，并提供帧筛选、识别和结果整理流程。"""
+    """管理 OCR 进程池的使用，并提供帧筛选、识别和结果整理流程。"""
 
-    def __init__(self, ocr_config_path: Path | None = None) -> None:
-        """初始化系统共享的 OCR 访问控制和 OCR 子进程。
+    def __init__(self, ocr_config_path: Path | None = None, *, ocr_pool: OcrWorkerPool | None = None) -> None:
+        """初始化 OCR 配置和独立 Worker 进程池。
 
         Args:
             ocr_config_path: 可选的独立 OCR 配置文件路径。
+            ocr_pool: 测试可注入受控的 Worker 进程池。
 
         Returns:
             返回示例：
                 None  # OCR 访问控制和进程引用已初始化
         """
-        # 创建共享 OCR 访问锁。
-        self._processing_lock = asyncio.Lock()
+        # 确定本次监测使用的 OCR 配置路径。
         self.ocr_config_path = ocr_config_path or Path(__file__).resolve().parent / "ocr" / "config.yaml"
 
-        # 创建共享 OCR 管理器，暂不启动子进程。
-        self.ocr_process = OcrProcess(self.ocr_config_path)
+        # 按配置创建独立 Worker，暂不启动子进程。
+        if ocr_pool is None:
+            config = load_config(self.ocr_config_path)
+            ocr_pool = OcrWorkerPool(self.ocr_config_path, worker_count=config.ocr.worker_count)
+        self.ocr_pool = ocr_pool
 
     @asynccontextmanager
-    async def acquire_ocr_access(self) -> AsyncIterator[None]:
-        """等待共享 OCR 使用权，并在退出上下文时自动释放。
+    async def acquire_ocr_access(self) -> AsyncIterator[OcrProcess]:
+        """等待空闲 OCR Worker，并在退出上下文时自动释放。
 
         Args:
             无外部参数。
 
         Returns:
             返回示例：
-                None  # 进入上下文后独占 OCR 子进程的使用权
+                OcrProcess(...)  # 进入上下文后独占该 Worker 的使用权
         """
-        # 按锁的等待顺序取得使用权，退出上下文时释放。
-        async with self._processing_lock:
-            yield
+        # 取得空闲 Worker，退出上下文时归还。
+        async with self.ocr_pool.acquire() as ocr_process:
+            yield ocr_process
 
     def initialize(self) -> None:
-        """初始化本次监测独占的 OCR 子进程。
+        """初始化本次监测使用的全部 OCR Worker。
 
         Args:
             无外部参数。
@@ -80,10 +84,10 @@ class TextRecognizer:
         Returns:
             None  # 子进程模型已就绪
         """
-        self.ocr_process.initialize()
+        self.ocr_pool.initialize()
 
     async def initialize_async(self) -> None:
-        """在 OCR 专属线程中初始化，并等待模型就绪。
+        """依次在 OCR 专属线程中初始化，并等待全部模型就绪。
 
         Args:
             无外部参数。
@@ -91,12 +95,13 @@ class TextRecognizer:
         Returns:
             None  # 初始化完成或已报告中止
         """
-        await self.ocr_process.run_operation(self.initialize)
+        await self.ocr_pool.initialize_async()
 
-    async def recognize_qualified_frames_async(self, cycle_id, cycle_frames, qualified_frames):
+    async def recognize_qualified_frames_async(self, ocr_process, cycle_id, cycle_frames, qualified_frames):
         """在 OCR 专属线程中识别并整理本轮文字和证据。
 
         Args:
+            ocr_process: 本轮独占的 OCR Worker。
             cycle_id: 所属周期编号。
             cycle_frames: 本轮全部帧。
             qualified_frames: 本轮合格帧。
@@ -110,8 +115,9 @@ class TextRecognizer:
                 review_reason=None,  # 待复核原因
             )
         """
-        return await self.ocr_process.run_operation(
+        return await ocr_process.run_operation(
             self.recognize_qualified_frames,
+            ocr_process,
             cycle_id,
             cycle_frames,
             qualified_frames,
@@ -127,7 +133,7 @@ class TextRecognizer:
         Returns:
             True  # 本轮仍占用实际 OCR 调用和载荷
         """
-        return self.ocr_process.has_pending_operation(machine_id, cycle_id)
+        return self.ocr_pool.has_pending_operation(machine_id, cycle_id)
 
     def detach_failed_operation(self, error):
         """在 OCR 清理失败后停止业务等待，实际线程继续保留到执行结束。
@@ -138,7 +144,7 @@ class TextRecognizer:
         Returns:
             None  # 后续请求已禁用，残留资源继续由 OCR 模块持有
         """
-        self.ocr_process.detach_failed_operation(error)
+        self.ocr_pool.detach_failed_operation(error)
 
     def set_failure_handler(self, callback) -> None:
         """设置由进程管理器通知的线程安全故障入口。
@@ -149,12 +155,13 @@ class TextRecognizer:
         Returns:
             None  # 故障入口已设置
         """
-        self.ocr_process.on_failure = callback
+        self.ocr_pool.set_failure_handler(callback)
 
-    def request_ocr(self, machine_id, cycle_id, timeout_seconds):
-        """为已取得共享锁的周期登记整轮识别期限。
+    def request_ocr(self, ocr_process, machine_id, cycle_id, timeout_seconds):
+        """为已取得 Worker 的周期登记整轮识别期限。
 
         Args:
+            ocr_process: 本轮独占的 OCR Worker。
             machine_id: 所属机器编号。
             cycle_id: 所属周期编号。
             timeout_seconds: 整轮硬执行期限。
@@ -162,7 +169,7 @@ class TextRecognizer:
         Returns:
             contextmanager  # 包围实际识别调用的请求上下文
         """
-        return self.ocr_process.request(machine_id, cycle_id, timeout_seconds)
+        return ocr_process.request(machine_id, cycle_id, timeout_seconds)
 
     def request_abort(self) -> None:
         """请求中止本次监测的 OCR 初始化或识别。
@@ -173,7 +180,7 @@ class TextRecognizer:
         Returns:
             None  # 不等待通信结束
         """
-        self.ocr_process.request_abort()
+        self.ocr_pool.request_abort()
 
     def close(self) -> None:
         """回收本次监测的 OCR 资源。
@@ -184,7 +191,7 @@ class TextRecognizer:
         Returns:
             None  # 进程和相关等待已结束
         """
-        self.ocr_process.close()
+        self.ocr_pool.close()
 
     async def close_async(self) -> None:
         """等待 OCR 自有资源回收，不占用保存和相机使用的执行器。
@@ -195,7 +202,7 @@ class TextRecognizer:
         Returns:
             None  # OCR 已完成回收，否则报告清理失败
         """
-        await self.ocr_process.close_async()
+        await self.ocr_pool.close_async()
 
     def prepare_frames_for_ocr(
         self,
@@ -316,6 +323,7 @@ class TextRecognizer:
 
     def recognize_qualified_frames(
         self,
+        ocr_process: OcrProcess,
         cycle_id: str,
         cycle_frames: tuple[CycleFrame, ...],
         qualified_frames: tuple[CycleFrame, ...],
@@ -323,6 +331,7 @@ class TextRecognizer:
         """识别合格帧，并生成最终文字和证据图片。
 
         Args:
+            ocr_process: 本轮独占的 OCR Worker。
             cycle_id: 当前周期的周期编号。
             cycle_frames: 本轮整理后的全部周期帧。
             qualified_frames: 本轮筛选后需要进入 OCR 的帧。
@@ -360,6 +369,7 @@ class TextRecognizer:
 
         # 调用 OCR 子进程识别本轮全部合格帧。
         image_results = self.recognize_images(
+            ocr_process,
             [frame.camera_frame for frame in qualified_frames],
             frame_ids=[frame.frame_id for frame in qualified_frames],
         )
@@ -463,10 +473,17 @@ class TextRecognizer:
         """
         return frames
 
-    def recognize_images(self, camera_frames: list[CameraFrame], *, frame_ids=None) -> list[dict]:
-        """校验 CameraFrame 并向共享 OCR 子进程提交原始图像字节。
+    def recognize_images(
+        self,
+        ocr_process: OcrProcess,
+        camera_frames: list[CameraFrame],
+        *,
+        frame_ids=None,
+    ) -> list[dict]:
+        """校验 CameraFrame 并向本轮 OCR Worker 提交原始图像字节。
 
         Args:
+            ocr_process: 本轮独占的 OCR Worker。
             camera_frames: 按顺序排列、需要识别的 CameraFrame。
             frame_ids: 所属周期的帧编号，直接调用时使用 SDK 帧编号。
 
@@ -501,7 +518,7 @@ class TextRecognizer:
             images.append((frame_id, camera_frame.width, camera_frame.height, camera_frame.image_bytes))
 
         # 子进程返回整轮原始结果，文字筛选仍由本进程完成。
-        return self.ocr_process.recognize_images(images)
+        return ocr_process.recognize_images(images)
 
     def _serial_number_of(candidate: dict) -> int:
         """返回 8 字符编号前 7 位数字对应的整数。
