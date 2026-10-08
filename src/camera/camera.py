@@ -45,10 +45,21 @@ class CaptureTask:
                         "received_frame_count": 0,  # SDK 接收帧数
                         "retained_frame_count": 0,  # 保存帧数
                         "actual_frame_rate_fps": 0.0,  # 本轮实际接收并保留的平均 FPS
+                        "capture_thread_wait_ms": 20.0,  # START 到采集线程执行的毫秒数
+                        "sdk_prepare_ms": 30.0,  # 启动取流并清空缓存的毫秒数，未启动时为 None
+                        "first_frame_wait_ms": None,  # SDK 就绪到首帧返回的毫秒数，无首帧时为 None
+                        "start_to_first_frame_ms": None,  # START 到首帧返回的毫秒数，无首帧时为 None
+                        "remaining_capture_window_ms": 950.0,  # SDK 就绪到原截止时间的毫秒数，未启动时为 None
                     },
                 )
         """
-        # 准备本轮图片列表和采集统计的起点。
+        # 记录采集线程实际开始时间。
+        thread_started_at = time.monotonic()
+        sdk_start_at = None
+        sdk_ready_at = None
+        first_frame_at = None
+
+        # 准备本轮图片列表和原定采集截止时间。
         frames = []
         initial_frame_count = self.sdk_camera.received_frame_count
         deadline = self.capture_start_time + self.duration_seconds
@@ -56,7 +67,9 @@ class CaptureTask:
         try:
             # 未收到停止信号且窗口未到期时启动取流。
             if not self.stop_requested.is_set() and time.monotonic() < deadline:
+                sdk_start_at = time.monotonic()
                 self.sdk_camera.start_grabbing()
+                sdk_ready_at = time.monotonic()
 
             # 窗口内循环读取单帧，直到收到停止信号或窗口到期。
             while not self.stop_requested.is_set() and time.monotonic() < deadline:
@@ -64,6 +77,10 @@ class CaptureTask:
                 frame = self.sdk_camera.read_frame(self.stop_requested, self.timeout_ms)
                 if frame is None:
                     continue
+
+                # 记录第一张有效帧完成读取、复制和缓存释放后的返回时间。
+                if first_frame_at is None:
+                    first_frame_at = time.monotonic()
 
                 # 保存本次读取的帧，允许保留停止信号或窗口到期时的尾帧。
                 frames.append(frame)
@@ -94,6 +111,14 @@ class CaptureTask:
         if capture_duration_seconds > 0:
             actual_frame_rate_fps = len(frames) / capture_duration_seconds
 
+        # 计算已完成的启动阶段耗时，未发生的阶段保留 None。
+        sdk_prepare_ms = (sdk_ready_at - sdk_start_at) * 1000 if sdk_ready_at is not None else None
+        first_frame_wait_ms = (first_frame_at - sdk_ready_at) * 1000 if first_frame_at is not None else None
+        start_to_first_frame_ms = (
+            (first_frame_at - self.capture_start_time) * 1000 if first_frame_at is not None else None
+        )
+        remaining_capture_window_ms = (deadline - sdk_ready_at) * 1000 if sdk_ready_at is not None else None
+
         # 返回本轮全部帧和统计。
         return CaptureResult(
             frames=tuple(frames),
@@ -102,6 +127,11 @@ class CaptureTask:
                 "received_frame_count": self.sdk_camera.received_frame_count - initial_frame_count,
                 "retained_frame_count": len(frames),
                 "actual_frame_rate_fps": actual_frame_rate_fps,
+                "capture_thread_wait_ms": (thread_started_at - self.capture_start_time) * 1000,
+                "sdk_prepare_ms": sdk_prepare_ms,
+                "first_frame_wait_ms": first_frame_wait_ms,
+                "start_to_first_frame_ms": start_to_first_frame_ms,
+                "remaining_capture_window_ms": remaining_capture_window_ms,
             },
         )
 
@@ -381,14 +411,32 @@ class Camera:
             ))
             return
 
-        # 记录本轮采集完成的帧数、耗时和实际平均 FPS。
+        # 格式化启动统计，缺失或未发生的阶段显示 None。
+        startup_timings = {}
+        for name in (
+            "capture_thread_wait_ms",
+            "sdk_prepare_ms",
+            "first_frame_wait_ms",
+            "remaining_capture_window_ms",
+            "start_to_first_frame_ms",
+        ):
+            value = result.statistics.get(name)
+            startup_timings[name] = "None" if value is None else f"{value:.1f} ms"
+
+        # 用一条日志记录采集结果和启动阶段耗时。
         logger.info(
-            "相机采集完成 machine_id=%s cycle_id=%s，采集 %s 张，耗时 %.0f ms，实际约 %.1f FPS",
+            "相机采集完成 machine_id=%s cycle_id=%s，采集 %s 张，耗时 %.0f ms，实际约 %.1f FPS，"
+            "线程等待 %s，SDK准备 %s，首帧等待 %s，准备后剩余窗口 %s，START到首帧 %s",
             self.machine_id,
             cycle_id,
             len(result.frames),
             result.statistics["capture_duration_seconds"] * 1000,
             result.statistics["actual_frame_rate_fps"],
+            startup_timings["capture_thread_wait_ms"],
+            startup_timings["sdk_prepare_ms"],
+            startup_timings["first_frame_wait_ms"],
+            startup_timings["remaining_capture_window_ms"],
+            startup_timings["start_to_first_frame_ms"],
         )
 
         try:

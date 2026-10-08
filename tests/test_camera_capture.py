@@ -160,14 +160,13 @@ def test_capture_statistics_use_retained_frames_and_actual_duration(
     # 固定采集窗口内的时间，并单独提供停流后的实际耗时。
     sdk_camera.read_frame = Mock(side_effect=read_frame)
     capture_task = CaptureTask(sdk_camera, 10.0, 1.0, 50)
-    capture_times = [10.0] * (retained_frame_count + 1)
+    clock = Mock(return_value=10.0)
     if retained_frame_count == 0:
         capture_task.stop_requested.set()
-        capture_times = []
-    capture_times.append(10.0 + capture_duration_seconds)
+    sdk_camera.stop_grabbing.side_effect = lambda: setattr(clock, "return_value", 10.0 + capture_duration_seconds)
     monkeypatch.setattr(
         "src.camera.camera.time",
-        SimpleNamespace(monotonic=Mock(side_effect=capture_times)),
+        SimpleNamespace(monotonic=clock),
     )
 
     # 核对实际耗时与两种帧数统计，平均 FPS 只使用保留帧数。
@@ -372,6 +371,132 @@ async def test_capture_cleanup_keeps_error_classification(
     assert not camera.available
 
 
+def test_capture_startup_timings_preserve_original_deadline(monkeypatch):
+    """用固定阶段时间验证启动统计、原截止时间和帧顺序。
+
+    Args:
+        monkeypatch: 替换采集模块时钟的工具。
+
+    Returns:
+        None  # 五项启动统计、原始帧顺序和 FPS 均符合预期
+    """
+    clock = Mock(return_value=10.02)
+    monkeypatch.setattr("src.camera.camera.time", SimpleNamespace(monotonic=clock))
+    frames = (object(), object())
+    readings = iter(((10.15, None), (10.35, frames[0]), (11.0, frames[1])))
+    sdk_camera = SimpleNamespace(
+        received_frame_count=0,
+        start_grabbing=Mock(side_effect=lambda: setattr(clock, "return_value", 10.05)),
+        stop_grabbing=Mock(side_effect=lambda: setattr(clock, "return_value", 11.016)),
+    )
+
+    def read_frame(stop_requested, timeout_ms):
+        """按预设时间返回无帧或原始帧。
+
+        Args:
+            stop_requested: 本轮停止标志。
+            timeout_ms: 原有单次取帧超时。
+
+        Returns:
+            None  # 尚未收到有效帧
+            object()  # 本次收到的原始帧
+        """
+        assert not stop_requested.is_set()
+        assert timeout_ms == 50
+        returned_at, frame = next(readings)
+        clock.return_value = returned_at
+        if frame is not None:
+            sdk_camera.received_frame_count += 1
+        return frame
+
+    # 原截止时间到达后不再读帧，停流时间仍计入原总耗时。
+    sdk_camera.read_frame = Mock(side_effect=read_frame)
+    task = CaptureTask(sdk_camera, 10.0, 1.0, 50)
+    result = task.run_capture()
+    assert result.frames == frames
+    assert sdk_camera.read_frame.call_count == 3
+    sdk_camera.start_grabbing.assert_called_once_with()
+    sdk_camera.stop_grabbing.assert_called_once_with()
+
+    # 首帧计时包含第一次无帧等待，不会被第二张图片覆盖。
+    assert result.statistics == pytest.approx({
+        "capture_duration_seconds": 1.016,
+        "received_frame_count": 2,
+        "retained_frame_count": 2,
+        "actual_frame_rate_fps": 2 / 1.016,
+        "capture_thread_wait_ms": 20.0,
+        "sdk_prepare_ms": 30.0,
+        "first_frame_wait_ms": 300.0,
+        "start_to_first_frame_ms": 350.0,
+        "remaining_capture_window_ms": 950.0,
+    })
+
+
+@pytest.mark.parametrize("stage", ["empty", "expired", "stopped", "preparation_overrun"])
+@pytest.mark.asyncio
+async def test_unreached_capture_stages_remain_none(monkeypatch, caplog, capture_executor, stage):
+    """验证无帧及未启动采集的阶段统计保持 None，结果仍正常交付。
+
+    Args:
+        monkeypatch: 替换采集模块时钟的工具。
+        caplog: 采集完成日志。
+        capture_executor: 采集专用线程池。
+        stage: 无帧、窗口到期、提前停止或准备超出窗口。
+
+    Returns:
+        None  # 未发生阶段没有虚假耗时，原截止时间和结果交付保持不变
+    """
+    clock = Mock(return_value=11.1 if stage == "expired" else 10.02)
+    monkeypatch.setattr("src.camera.camera.time", SimpleNamespace(monotonic=clock))
+    camera = create_test_delivery_camera(AsyncMock(), capture_executor)
+    ready_at = 11.2 if stage == "preparation_overrun" else 10.05
+    camera.sdk_camera.start_grabbing.side_effect = lambda: setattr(clock, "return_value", ready_at)
+
+    def return_empty_frame(stop_requested, timeout_ms):
+        """在原窗口到期时返回无帧。
+
+        Args:
+            stop_requested: 本轮停止标志。
+            timeout_ms: 单次取帧超时。
+
+        Returns:
+            None  # 本轮没有有效帧
+        """
+        clock.return_value = 11.0
+        return None
+
+    # 通过真实异步交付入口验证空结果、完成日志和采集锁释放。
+    camera.sdk_camera.read_frame.side_effect = return_empty_frame
+    with caplog.at_level(logging.INFO, logger="src.camera.camera"):
+        task, delivery = camera.start_capture("empty-cycle", 10.0)
+        if stage == "stopped":
+            task.stop_requested.set()
+        await delivery
+    result = camera.publish_event.await_args.args[0].payload
+    assert result.frames == ()
+    assert result.statistics["first_frame_wait_ms"] is None
+    assert result.statistics["start_to_first_frame_ms"] is None
+    assert result.statistics["actual_frame_rate_fps"] == 0
+    assert "首帧等待 None" in caplog.text
+    assert "START到首帧 None" in caplog.text
+
+    # 已过窗口或提前停止时不启动取流；准备超时保留负的剩余窗口。
+    if stage in {"expired", "stopped"}:
+        camera.sdk_camera.start_grabbing.assert_not_called()
+        assert result.statistics["sdk_prepare_ms"] is None
+        assert result.statistics["remaining_capture_window_ms"] is None
+    else:
+        camera.sdk_camera.start_grabbing.assert_called_once_with()
+        assert result.statistics["sdk_prepare_ms"] == pytest.approx((ready_at - 10.02) * 1000)
+        assert result.statistics["remaining_capture_window_ms"] == pytest.approx((11.0 - ready_at) * 1000)
+    if stage != "empty":
+        camera.sdk_camera.read_frame.assert_not_called()
+    camera.sdk_camera.stop_grabbing.assert_called_once_with()
+    camera.on_system_failure.assert_not_called()
+    assert task.capture_finished.is_set()
+    assert not camera.is_capturing
+
+
 def create_test_delivery_camera(publish_event, capture_executor) -> Camera:
     """建立保留真实采集锁和任务回调的测试相机。
 
@@ -438,10 +563,10 @@ async def test_capture_completion_logs_actual_frame_rate_once(
     """
     # 模拟单帧采集耗时四分之一秒。
     camera = create_test_delivery_camera(AsyncMock(), capture_executor=capture_executor)
-    monkeypatch.setattr(
-        "src.camera.camera.time",
-        SimpleNamespace(monotonic=Mock(side_effect=[10.0, 10.0, 10.25])),
-    )
+    clock = Mock(return_value=10.02)
+    camera.sdk_camera.start_grabbing.side_effect = lambda: setattr(clock, "return_value", 10.05)
+    camera.sdk_camera.stop_grabbing.side_effect = lambda: setattr(clock, "return_value", 10.25)
+    monkeypatch.setattr("src.camera.camera.time", SimpleNamespace(monotonic=clock))
     with caplog.at_level(logging.INFO, logger="src.camera.camera"):
         capture_task, delivery_task = camera.start_capture("session-1", 10.0)
         await delivery_task
@@ -456,6 +581,8 @@ async def test_capture_completion_logs_actual_frame_rate_once(
     completion_message = completion_messages[0]
     for expected_text in (
         "machine_id=1", "cycle_id=session-1", "采集 1 张", "耗时 250 ms", "实际约 4.0 FPS",
+        "线程等待 20.0 ms", "SDK准备 30.0 ms", "首帧等待 0.0 ms",
+        "准备后剩余窗口 950.0 ms", "START到首帧 50.0 ms",
     ):
         assert expected_text in completion_message
     assert "capture_summary" not in completion_message

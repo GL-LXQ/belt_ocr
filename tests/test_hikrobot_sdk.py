@@ -1,12 +1,103 @@
 """验证 MVS 相机启动参数写入和失败清理。"""
 
 import ctypes
+import logging
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
 
-from src.camera.hikrobot_sdk import MvsError, MvsSdk
+from src.camera.camera import CaptureTask
+from src.camera.hikrobot_sdk import MvsCamera, MvsError, MvsSdk
+
+
+@pytest.mark.parametrize("failed_stage", [None, "start", "clear"])
+def test_start_grabbing_timings_preserve_sdk_order_and_cleanup(monkeypatch, caplog, failed_stage):
+    """验证两个 SDK 启动阶段的耗时日志及原有失败清理顺序。
+
+    Args:
+        monkeypatch: 替换 SDK 和采集模块时钟的工具。
+        caplog: SDK 启动日志。
+        failed_stage: 启动取流或清空缓存失败，None 表示成功。
+
+    Returns:
+        None  # 耗时准确，失败首因、故障标志和停流调用保持原样
+    """
+    clock = Mock(return_value=10.0)
+    monkeypatch.setattr("src.camera.hikrobot_sdk.time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr("src.camera.camera.time", SimpleNamespace(monotonic=clock))
+    handle = Mock()
+    camera = MvsCamera(SimpleNamespace(errors=SimpleNamespace(MV_OK=0)), handle, "timing-camera")
+
+    def start_grabbing():
+        """模拟 SDK 启动取流耗时及返回码。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            0  # 启动成功
+            1  # 启动失败
+        """
+        clock.return_value = 10.12
+        return 1 if failed_stage == "start" else 0
+
+    def clear_image_buffer():
+        """模拟 SDK 清空图像缓存耗时及返回码。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            0  # 清空成功
+            2  # 清空失败
+        """
+        clock.return_value = 10.15
+        return 2 if failed_stage == "clear" else 0
+
+    def read_empty_frame(stop_requested, timeout_ms):
+        """停止本轮读取并返回无帧。
+
+        Args:
+            stop_requested: 本轮停止标志。
+            timeout_ms: 单次取帧超时。
+
+        Returns:
+            None  # 本轮无有效帧
+        """
+        stop_requested.set()
+        return None
+
+    # 保留真实启动与停流封装，模拟 SDK 返回码和读帧。
+    handle.MV_CC_StartGrabbing.side_effect = start_grabbing
+    handle.MV_CC_ClearImageBuffer.side_effect = clear_image_buffer
+    handle.MV_CC_StopGrabbing.return_value = 0
+    camera.read_frame = Mock(side_effect=read_empty_frame)
+    task = CaptureTask(camera, 10.0, 1.0, 50)
+    with caplog.at_level(logging.DEBUG, logger="src.camera.hikrobot_sdk"):
+        if failed_stage is None:
+            result = task.run_capture()
+            assert result.statistics["sdk_prepare_ms"] == pytest.approx(150)
+        else:
+            operation_name = "StartGrabbing" if failed_stage == "start" else "ClearImageBuffer"
+            with pytest.raises(MvsError, match=operation_name):
+                task.run_capture()
+            camera.read_frame.assert_not_called()
+
+    # 仅在两个阶段都成功时输出一条阶段耗时日志。
+    messages = [record.getMessage() for record in caplog.records if record.name == "src.camera.hikrobot_sdk"]
+    if failed_stage is None:
+        assert messages == [
+            "相机启动取流完成，相机序列号：timing-camera，StartGrabbing 120.0 ms，ClearImageBuffer 30.0 ms"
+        ]
+    else:
+        assert messages == []
+    expected_calls = [call.MV_CC_StartGrabbing()]
+    if failed_stage != "start":
+        expected_calls.extend([call.MV_CC_ClearImageBuffer(), call.MV_CC_StopGrabbing()])
+    assert handle.mock_calls == expected_calls
+    assert camera.faulted is (failed_stage is not None)
+    assert not camera.grabbing
 
 
 class DeviceInformation(ctypes.Structure):

@@ -101,7 +101,9 @@ class MvsCamera:
             raise MvsError(f"相机不可用：{self.serial}")
 
         # 启动连续取流，失败时标记设备故障。
+        grabbing_started_at = time.monotonic()
         return_code = self.handle.MV_CC_StartGrabbing()
+        grabbing_finished_at = time.monotonic()
         if return_code != self.binding.errors.MV_OK:
             self.faulted = True
             raise MvsError(f"启动相机采集失败（StartGrabbing），错误码：0x{return_code:08X}")
@@ -109,9 +111,19 @@ class MvsCamera:
         self.grabbing = True
 
         # 清空取流缓存，后续读取本轮新收到的图像。
+        clearing_started_at = time.monotonic()
         return_code = self.handle.MV_CC_ClearImageBuffer()
+        clearing_finished_at = time.monotonic()
         if return_code != self.binding.errors.MV_OK:
             raise MvsError(f"清空相机图像缓存失败（ClearImageBuffer），错误码：0x{return_code:08X}")
+
+        # 两步成功后记录各自 SDK 调用耗时。
+        logger.debug(
+            "相机启动取流完成，相机序列号：%s，StartGrabbing %.1f ms，ClearImageBuffer %.1f ms",
+            self.serial,
+            (grabbing_finished_at - grabbing_started_at) * 1000,
+            (clearing_finished_at - clearing_started_at) * 1000,
+        )
 
     def read_frame(self, stop_requested: threading.Event, timeout_ms: int) -> CameraFrame | None:
         """取得一帧、复制图像及元数据，并在返回前释放 SDK Buffer。
