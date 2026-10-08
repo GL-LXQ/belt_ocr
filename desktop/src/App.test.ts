@@ -43,11 +43,15 @@ vi.mock('./composables/useRuntime', async (importOriginal) => {
 })
 
 const routes = [
-  { path: '/', component: RealtimeView, meta: { title: '实时监测', eyebrow: 'LIVE OPERATIONS' } },
   {
     path: '/overview',
     component: OverviewView,
     meta: { title: '数据总览', eyebrow: 'DETECTION OVERVIEW' },
+  },
+  {
+    path: '/realtime',
+    component: RealtimeView,
+    meta: { title: '实时监测', eyebrow: 'LIVE OPERATIONS' },
   },
   {
     path: '/history',
@@ -87,7 +91,10 @@ let fetchMock: ReturnType<typeof vi.fn>
  *   }
  */
 async function mountApp(path = '/') {
-  const router = createRouter({ history: createMemoryHistory(), routes })
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/', redirect: '/overview' }, ...routes],
+  })
   await router.push(path)
   await router.isReady()
   const wrapper = mount(App, { attachTo: document.body, global: { plugins: [router] } })
@@ -203,6 +210,9 @@ describe('共享页面标题和导航', () => {
 
   it('通过侧栏切换所有页面，返回和前进同步主标题与选中项', async () => {
     const { wrapper, router } = await mountApp()
+    expect(router.currentRoute.value.path).toBe('/overview')
+    expect(wrapper.findComponent(OverviewView).exists()).toBe(true)
+    expect(wrapper.get('.el-menu-item.is-active').text()).toBe('数据总览')
     expect(wrapper.get('.el-menu').findAll('.el-menu-item')).toHaveLength(routes.length)
     expect(wrapper.find('.el-menu-item[data-navigation-path="/images"]').exists()).toBe(false)
 
@@ -262,6 +272,8 @@ describe('共享页面标题和导航', () => {
     const brand = wrapper.get('a.brand')
     expect(brand.attributes('href')).toBe('/')
     await brand.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/overview')
     expect(sidebar.classes()).not.toContain('mobile-open')
     expect(wrapper.find('.sidebar-scrim').exists()).toBe(false)
   })
@@ -288,7 +300,9 @@ describe('共享页面标题和导航', () => {
     expect(wrapper.findComponent(AbnormalView).exists()).toBe(false)
     expect(wrapper.findComponent(MachinesView).exists()).toBe(false)
     const source = readFileSync(resolve(process.cwd(), 'src/App.vue'), 'utf8')
-    expect(source).toContain('<RouteViewport :route-key="route.path" :live="route.path === \'/\'">')
+    expect(source).toContain(
+      '<RouteViewport :route-key="route.path" :live="route.path === \'/realtime\'">',
+    )
     expect(source).not.toContain('mode="out-in"')
     expect(source).not.toContain('.page-leave-active')
   })
@@ -409,7 +423,7 @@ describe('共享外壳连接生命周期', () => {
 
   it('实时页连接前后保留同一标题与公共内容容器', async () => {
     backendStatus = { phase: 'failed', message: '本地服务尚未启动', retryAllowed: true }
-    const { wrapper } = await mountApp('/')
+    const { wrapper } = await mountApp('/realtime')
     const heading = wrapper.get('.page-heading').element
     const content = wrapper.get('main.main-content').element
     expect(wrapper.get('h1').text()).toBe('实时监测')

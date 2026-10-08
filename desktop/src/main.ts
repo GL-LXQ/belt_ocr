@@ -13,11 +13,16 @@ import './style.css'
 const router = createRouter({
   history: createWebHashHistory(),
   routes: [
-    { path: '/', component: RealtimeView, meta: { title: '实时监测', eyebrow: 'LIVE OPERATIONS' } },
+    { path: '/', redirect: '/overview' },
     {
       path: '/overview',
       component: () => import('./views/OverviewView.vue'),
       meta: { title: '数据总览', eyebrow: 'DETECTION OVERVIEW' },
+    },
+    {
+      path: '/realtime',
+      component: RealtimeView,
+      meta: { title: '实时监测', eyebrow: 'LIVE OPERATIONS' },
     },
     {
       path: '/history',

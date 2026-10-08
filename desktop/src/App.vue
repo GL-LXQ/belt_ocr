@@ -32,7 +32,7 @@ import RouteViewport from './components/RouteViewport.vue'
 const route = useRoute()
 const router = useRouter()
 const ready = ref(false)
-const realtimeLayout = computed(() => ready.value && route.path === '/')
+const realtimeLayout = computed(() => ready.value && route.path === '/realtime')
 const loading = ref(true)
 const startupError = ref('')
 const mobileMenu = ref(false)
@@ -45,8 +45,8 @@ let initializing = false
 let connectionGeneration = 0
 let initializationController: AbortController | null = null
 const navigation = [
-  { path: '/', label: '实时监测', icon: DataLine },
   { path: '/overview', label: '数据总览', icon: Histogram },
+  { path: '/realtime', label: '实时监测', icon: DataLine },
   { path: '/history', label: '历史记录', icon: Clock },
   { path: '/abnormal', label: '异常事件', icon: Warning },
   { path: '/machines', label: '机器管理', icon: Cpu },
@@ -303,7 +303,7 @@ onBeforeUnmount(() => {
           >
         </section>
         <RouterView v-else v-slot="{ Component }">
-          <RouteViewport :route-key="route.path" :live="route.path === '/'">
+          <RouteViewport :route-key="route.path" :live="route.path === '/realtime'">
             <KeepAlive><component :is="Component" /></KeepAlive>
           </RouteViewport>
         </RouterView>

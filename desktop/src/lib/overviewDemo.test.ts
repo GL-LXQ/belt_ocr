@@ -15,7 +15,7 @@ describe('数据总览演示统计', () => {
     const summary = summarizeOverviewDemo(samples, period, referenceTime)
     const selectedSamples = samples.filter((sample) => sample.recordedAt >= summary.startDate)
 
-    // 将卡片轮数与原始记录、时间轴和机器轮数分别核对。
+    // 将检测总数与原始记录、时间轴和机器检测数量分别核对。
     const expectedCycles = selectedSamples.reduce((total, sample) => total + sample.cycleCount, 0)
     expect(summary.cycleCount).toBeGreaterThan(0)
     expect(summary.cycleCount).toBe(expectedCycles)
@@ -37,7 +37,14 @@ describe('数据总览演示统计', () => {
     expect(summary.judgedBeltCount).toBe(summary.passedBeltCount + summary.failedBeltCount)
     expect(summary.passRate).toBeCloseTo((summary.passedBeltCount / summary.judgedBeltCount) * 100)
     expect(summary.unjudgedBeltCount).toBeGreaterThan(0)
-    expect(summary.cycleCount).not.toBe(summary.judgedBeltCount)
+    expect(summary.cycleCount).toBe(summary.judgedBeltCount + summary.unjudgedBeltCount)
+
+    // 每份记录和每台机器均满足三类判定数量之和等于检测总数。
+    for (const record of [...selectedSamples, ...summary.machines]) {
+      expect(record.cycleCount).toBe(
+        record.passedBeltCount + record.failedBeltCount + record.unjudgedBeltCount,
+      )
+    }
   })
 
   it('同一快照生成稳定数据，切换范围不重造检测结果', () => {
@@ -100,21 +107,44 @@ describe('数据总览演示统计', () => {
     expect(today.passRate).toBeNull()
   })
 
-  it('未判定皮带不影响合格率，检测轮数与皮带数量分别累计', () => {
+  it('检测总数包含未判定结果，合格率仅使用已判定数量', () => {
     const samples: OverviewSample[] = [
       {
         recordedAt: new Date(2026, 9, 8, 8),
         machineId: 1,
-        cycleCount: 3,
+        cycleCount: 25,
         passedBeltCount: 4,
         failedBeltCount: 1,
         unjudgedBeltCount: 20,
       },
     ]
     const summary = summarizeOverviewDemo(samples, 'today', referenceTime)
-    expect(summary.cycleCount).toBe(3)
+    expect(summary.cycleCount).toBe(25)
     expect(summary.judgedBeltCount).toBe(5)
     expect(summary.passRate).toBe(80)
-    expect(summary.trend[8].cycleCount).toBe(3)
+    expect(summary.trend[8].cycleCount).toBe(25)
+  })
+
+  it.each([
+    { passedBeltCount: 0, failedBeltCount: 0, unjudgedBeltCount: 5, passRate: null },
+    { passedBeltCount: 5, failedBeltCount: 0, unjudgedBeltCount: 0, passRate: 100 },
+    { passedBeltCount: 0, failedBeltCount: 5, unjudgedBeltCount: 0, passRate: 0 },
+    { passedBeltCount: 0, failedBeltCount: 0, unjudgedBeltCount: 0, passRate: null },
+  ])('正确处理单一判定和无检测结果：%j', (counts) => {
+    const cycleCount = counts.passedBeltCount + counts.failedBeltCount + counts.unjudgedBeltCount
+    const samples: OverviewSample[] = [
+      {
+        recordedAt: new Date(2026, 9, 8, 8),
+        machineId: 1,
+        cycleCount,
+        passedBeltCount: counts.passedBeltCount,
+        failedBeltCount: counts.failedBeltCount,
+        unjudgedBeltCount: counts.unjudgedBeltCount,
+      },
+    ]
+    const summary = summarizeOverviewDemo(samples, 'today', referenceTime)
+    expect(summary.cycleCount).toBe(cycleCount)
+    expect(summary.passRate).toBe(counts.passRate)
+    expect(summary.judgedBeltCount + summary.unjudgedBeltCount).toBe(cycleCount)
   })
 })

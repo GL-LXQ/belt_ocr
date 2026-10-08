@@ -1,13 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import {
-  Calendar,
-  CircleCheckFilled,
-  Coin,
-  InfoFilled,
-  PieChart,
-  WarningFilled,
-} from '@element-plus/icons-vue'
+import { Calendar, CircleCheckFilled, Coin, PieChart, WarningFilled } from '@element-plus/icons-vue'
 import type { EChartsOption } from 'echarts'
 import OverviewChart from '../components/OverviewChart.vue'
 import {
@@ -27,13 +20,6 @@ const periodOptions = [
 ]
 const summary = computed(() => summarizeOverviewDemo(samples, selectedPeriod.value, referenceTime))
 const numberFormatter = new Intl.NumberFormat('zh-CN')
-const snapshotLabel = new Intl.DateTimeFormat('zh-CN', {
-  month: '2-digit',
-  day: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: false,
-}).format(referenceTime)
 
 // 展示当前范围的自然日期和统计粒度。
 const dateRangeLabel = computed(() => {
@@ -82,12 +68,12 @@ const chartDefaults: EChartsOption = {
   },
 }
 
-// 将小时或每日检测轮数绘制为蓝色平滑面积图。
+// 将小时或每日检测数量绘制为蓝色平滑面积图。
 const trendOption = computed<EChartsOption>(() => ({
   ...chartDefaults,
-  aria: { enabled: true, description: `检测量趋势，总计 ${summary.value.cycleCount} 轮。` },
+  aria: { enabled: true, description: `检测量趋势，检测总数 ${summary.value.cycleCount}。` },
   grid: { left: 44, right: 14, top: 27, bottom: 30 },
-  tooltip: { ...chartDefaults.tooltip, trigger: 'axis', valueFormatter: (value) => `${value} 轮` },
+  tooltip: { ...chartDefaults.tooltip, trigger: 'axis' },
   xAxis: {
     type: 'category',
     boundaryGap: false,
@@ -98,8 +84,6 @@ const trendOption = computed<EChartsOption>(() => ({
   },
   yAxis: {
     type: 'value',
-    name: '检测轮数',
-    nameTextStyle: { color: '#8493a9', align: 'left', padding: [0, 0, 0, -30] },
     minInterval: 1,
     splitNumber: 4,
     axisLabel: { color: '#71829a' },
@@ -107,7 +91,7 @@ const trendOption = computed<EChartsOption>(() => ({
   },
   series: [
     {
-      name: '已入库检测周期',
+      name: '检测总数',
       type: 'line',
       smooth: 0.3,
       symbol: 'circle',
@@ -134,15 +118,14 @@ const trendOption = computed<EChartsOption>(() => ({
   ],
 }))
 
-// 用机器颜色对应横向柱状图和不合格分布图。
+// 用横向柱状图展示各机器的检测总数。
 const machineVolumeOption = computed<EChartsOption>(() => ({
   ...chartDefaults,
-  aria: { enabled: true, description: '六台演示机器的已入库检测轮数。' },
+  aria: { enabled: true, description: '各机器检测数量。' },
   grid: { left: 50, right: 48, top: 6, bottom: 29 },
   tooltip: {
     ...chartDefaults.tooltip,
     trigger: 'axis',
-    valueFormatter: (value) => `${value} 轮`,
     axisPointer: { type: 'shadow' },
   },
   xAxis: {
@@ -162,7 +145,7 @@ const machineVolumeOption = computed<EChartsOption>(() => ({
   },
   series: [
     {
-      name: '已入库检测周期',
+      name: '检测总数',
       type: 'bar',
       barWidth: 16,
       showBackground: true,
@@ -190,7 +173,7 @@ const machineVolumeOption = computed<EChartsOption>(() => ({
 }))
 
 /**
- * 创建频率状态或机器不合格数量的环形图配置。
+ * 创建频率状态的环形图配置。
  * Args:
  *   items: 需要绘制的分类、数量和颜色。
  * Returns:
@@ -199,7 +182,7 @@ const machineVolumeOption = computed<EChartsOption>(() => ({
  *     tooltip: {
  *       ...chartDefaults.tooltip, // 共用提示样式
  *       trigger: 'item', // 鼠标悬停在分类上时显示
- *       formatter: '{b}<br/>{c} 条 · {d}%', // 展示名称、条数和占比
+ *       valueFormatter: (value) => '6 · 85.7%', // 展示数量和同一口径的占比
  *     },
  *     series: [
  *       {
@@ -216,7 +199,7 @@ const machineVolumeOption = computed<EChartsOption>(() => ({
  *         data: [
  *           {
  *             name: '频率合格', // 分类名称
- *             value: 13, // 分类皮带条数
+ *             value: 6, // 分类皮带条数
  *             itemStyle: {
  *               color: '#35b889', // 分类颜色
  *               borderColor: '#fff', // 扇区分隔线颜色
@@ -231,9 +214,18 @@ const machineVolumeOption = computed<EChartsOption>(() => ({
 function createDistributionOption(
   items: { name: string; count: number; color: string }[],
 ): EChartsOption {
+  // 用分类总数计算悬停占比。
+  const total = items.reduce((count, item) => count + item.count, 0)
+
+  // 配置环形图和与图例一致的数量显示。
   return {
     ...chartDefaults,
-    tooltip: { ...chartDefaults.tooltip, trigger: 'item', formatter: '{b}<br/>{c} 条 · {d}%' },
+    tooltip: {
+      ...chartDefaults.tooltip,
+      trigger: 'item',
+      valueFormatter: (value) =>
+        `${numberFormatter.format(Number(value))} · ${formatShare(Number(value), total)}`,
+    },
     series: [
       {
         type: 'pie',
@@ -252,22 +244,57 @@ function createDistributionOption(
   }
 }
 const statusOption = computed(() => createDistributionOption(statusItems.value))
-const machineFailureOption = computed(() =>
-  createDistributionOption(
-    summary.value.machines.map((machine) => ({
-      name: machine.name,
-      count: machine.failedBeltCount,
-      color: machine.color,
-    })),
-  ),
-)
+
+// 用橙色柱状图展示各机器的频率不合格数量。
+const machineFailureOption = computed<EChartsOption>(() => ({
+  ...chartDefaults,
+  aria: { enabled: true, description: '各机器频率不合格数量。' },
+  grid: { left: 38, right: 14, top: 22, bottom: 29 },
+  tooltip: { ...chartDefaults.tooltip, trigger: 'axis', axisPointer: { type: 'shadow' } },
+  xAxis: {
+    type: 'category',
+    data: summary.value.machines.map((machine) => machine.name),
+    axisTick: { show: false },
+    axisLine: { lineStyle: { color: '#dfe8f3' } },
+    axisLabel: { color: '#71829a', interval: 0, margin: 12 },
+  },
+  yAxis: {
+    type: 'value',
+    minInterval: 1,
+    splitNumber: 4,
+    axisLabel: { color: '#71829a' },
+    splitLine: { lineStyle: { color: '#edf2f8', type: 'dashed' } },
+  },
+  series: [
+    {
+      name: '频率不合格',
+      type: 'bar',
+      barMaxWidth: 28,
+      label: { show: true, position: 'top', color: '#31445f', fontWeight: 600 },
+      itemStyle: {
+        borderRadius: [4, 4, 0, 0],
+        color: {
+          type: 'linear',
+          x: 0,
+          y: 0,
+          x2: 0,
+          y2: 1,
+          colorStops: [
+            { offset: 0, color: '#fb9c46' },
+            { offset: 1, color: '#ffd3a3' },
+          ],
+        },
+      },
+      data: summary.value.machines.map((machine) => machine.failedBeltCount),
+    },
+  ],
+}))
 </script>
 
 <template>
   <section class="overview-page" aria-label="检测数据总览">
     <div class="overview-toolbar">
       <div class="overview-description">
-        <p>统计已入库检测周期，掌握检测工作量与频率判定结果</p>
         <ElTag class="demo-tag" size="small" effect="light" disable-transitions>演示数据</ElTag>
       </div>
       <div class="overview-period-controls">
@@ -278,7 +305,7 @@ const machineFailureOption = computed(() =>
       </div>
     </div>
 
-    <!-- 四项指标分别展示周期轮数、判定条数和判定合格率。 -->
+    <!-- 四项指标展示检测总数、频率判定数量和合格率。 -->
     <div class="overview-metrics" aria-live="polite" aria-atomic="true">
       <article class="overview-metric metric-cycles" data-metric="cycles">
         <div class="metric-main">
@@ -286,13 +313,12 @@ const machineFailureOption = computed(() =>
             ><ElIcon><Coin /></ElIcon
           ></span>
           <div>
-            <h2>已入库检测周期</h2>
+            <h2>检测总数</h2>
             <p class="metric-number">
-              {{ numberFormatter.format(summary.cycleCount) }}<span>轮</span>
+              {{ numberFormatter.format(summary.cycleCount) }}
             </p>
           </div>
         </div>
-        <p class="metric-caption"><span class="metric-dot" />已完成并保存的检测周期</p>
         <svg class="metric-wave" viewBox="0 0 160 64" aria-hidden="true">
           <path d="M0 55 C24 57 24 33 50 36 S87 50 108 26 S138 9 160 12 V64 H0Z" />
         </svg>
@@ -303,16 +329,12 @@ const machineFailureOption = computed(() =>
             ><ElIcon><CircleCheckFilled /></ElIcon
           ></span>
           <div>
-            <h2>频率合格皮带</h2>
+            <h2>频率合格</h2>
             <p class="metric-number">
-              {{ numberFormatter.format(summary.passedBeltCount) }}<span>条</span>
+              {{ numberFormatter.format(summary.passedBeltCount) }}
             </p>
           </div>
         </div>
-        <p class="metric-caption">
-          已判定中占比
-          <strong>{{ formatShare(summary.passedBeltCount, summary.judgedBeltCount) }}</strong>
-        </p>
         <svg class="metric-wave" viewBox="0 0 160 64" aria-hidden="true">
           <path d="M0 55 C24 57 24 33 50 36 S87 50 108 26 S138 9 160 12 V64 H0Z" />
         </svg>
@@ -323,16 +345,12 @@ const machineFailureOption = computed(() =>
             ><ElIcon><WarningFilled /></ElIcon
           ></span>
           <div>
-            <h2>频率不合格皮带</h2>
+            <h2>频率不合格</h2>
             <p class="metric-number">
-              {{ numberFormatter.format(summary.failedBeltCount) }}<span>条</span>
+              {{ numberFormatter.format(summary.failedBeltCount) }}
             </p>
           </div>
         </div>
-        <p class="metric-caption">
-          已判定中占比
-          <strong>{{ formatShare(summary.failedBeltCount, summary.judgedBeltCount) }}</strong>
-        </p>
         <svg class="metric-wave" viewBox="0 0 160 64" aria-hidden="true">
           <path d="M0 55 C24 57 24 33 50 36 S87 50 108 26 S138 9 160 12 V64 H0Z" />
         </svg>
@@ -350,7 +368,6 @@ const machineFailureOption = computed(() =>
             </p>
           </div>
         </div>
-        <p class="metric-caption">仅统计已获得频率判定的皮带</p>
         <svg class="metric-wave" viewBox="0 0 160 64" aria-hidden="true">
           <path d="M0 55 C24 57 24 33 50 36 S87 50 108 26 S138 9 160 12 V64 H0Z" />
         </svg>
@@ -363,22 +380,19 @@ const machineFailureOption = computed(() =>
         <header class="overview-panel-heading">
           <div>
             <h2>检测量趋势</h2>
-            <p>已入库检测周期的时间分布</p>
           </div>
           <span class="chart-badge">{{ aggregationLabel }}</span>
         </header>
         <OverviewChart
           :option="trendOption"
-          :label="`检测量趋势，总计 ${summary.cycleCount} 轮，${aggregationLabel}`"
+          :label="`检测量趋势，检测总数 ${summary.cycleCount}，${aggregationLabel}`"
         />
       </article>
       <article class="overview-panel">
         <header class="overview-panel-heading">
           <div>
             <h2>频率状态分布</h2>
-            <p>仅包含已获得频率判定的皮带</p>
           </div>
-          <span class="chart-unit">单位：条</span>
         </header>
         <div class="distribution-layout">
           <div class="distribution-donut">
@@ -390,7 +404,7 @@ const machineFailureOption = computed(() =>
             <div v-else class="empty-donut" />
             <div class="donut-center">
               <strong>{{ numberFormatter.format(summary.judgedBeltCount) }}</strong
-              ><span>已判定（条）</span>
+              ><span>已判定</span>
             </div>
           </div>
           <ul class="distribution-legend" aria-label="频率状态数量和占比">
@@ -404,61 +418,28 @@ const machineFailureOption = computed(() =>
         </div>
         <p class="distribution-note">
           未判定
-          <strong>{{ numberFormatter.format(summary.unjudgedBeltCount) }}</strong> 条，不计入合格率
+          <strong>{{ numberFormatter.format(summary.unjudgedBeltCount) }}</strong>
         </p>
       </article>
 
-      <!-- 机器图表分别展示检测轮数和不合格皮带的构成。 -->
+      <!-- 机器图表分别展示检测总数和频率不合格数量。 -->
       <article class="overview-panel">
         <header class="overview-panel-heading">
           <div>
             <h2>各机器检测量对比</h2>
-            <p>六台演示机器的检测工作量</p>
           </div>
-          <span class="chart-unit">单位：轮</span>
         </header>
-        <OverviewChart :option="machineVolumeOption" label="各机器已入库检测轮数对比" />
+        <OverviewChart :option="machineVolumeOption" label="各机器检测数量对比" />
       </article>
       <article class="overview-panel">
         <header class="overview-panel-heading">
           <div>
             <h2>各机器频率不合格分布</h2>
-            <p>各机器占全部不合格皮带的比例</p>
           </div>
-          <span class="chart-unit">单位：条</span>
         </header>
-        <div class="distribution-layout">
-          <div class="distribution-donut">
-            <OverviewChart
-              v-if="summary.failedBeltCount"
-              :option="machineFailureOption"
-              label="各机器频率不合格皮带数量及占比"
-            />
-            <div v-else class="empty-donut" />
-            <div class="donut-center">
-              <strong>{{ numberFormatter.format(summary.failedBeltCount) }}</strong
-              ><span>不合格（条）</span>
-            </div>
-          </div>
-          <ul class="distribution-legend machine-legend" aria-label="各机器不合格数量和占比">
-            <li v-for="machine in summary.machines" :key="machine.machineId">
-              <span class="legend-label"
-                ><i :style="{ background: machine.color }" />{{ machine.name }}</span
-              ><strong>{{ numberFormatter.format(machine.failedBeltCount) }}</strong
-              ><span>{{ formatShare(machine.failedBeltCount, summary.failedBeltCount) }}</span>
-            </li>
-          </ul>
-        </div>
+        <OverviewChart :option="machineFailureOption" label="各机器频率不合格数量" />
       </article>
     </div>
-
-    <footer class="overview-footnote">
-      <p>
-        <ElIcon><InfoFilled /></ElIcon
-        >本页为本地模拟数据，非现场实测；检测周期以“轮”计，皮带以“条”计。
-      </p>
-      <span>演示快照：{{ snapshotLabel }}</span>
-    </footer>
   </section>
 </template>
 
@@ -488,11 +469,6 @@ const machineFailureOption = computed(() =>
 .overview-description {
   flex-wrap: wrap;
   gap: 8px;
-}
-.overview-description p {
-  font-size: 12px;
-  color: #6a7d98;
-  line-height: 1.8;
 }
 .demo-tag {
   --el-tag-text-color: #5479b2;
@@ -617,26 +593,6 @@ const machineFailureOption = computed(() =>
   font-weight: 600;
   margin-left: 3px;
 }
-.metric-caption {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: #8290a7;
-  font-size: 10px;
-  margin-top: 22px;
-}
-.metric-caption strong {
-  color: #536681;
-  font-weight: 600;
-}
-.metric-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--metric-color);
-}
 .metric-wave {
   position: absolute;
   width: 140px;
@@ -680,24 +636,12 @@ const machineFailureOption = computed(() =>
   color: var(--overview-ink);
   line-height: 1.4;
 }
-.overview-panel-heading p {
-  margin-top: 5px;
-  font-size: 10px;
-  color: #8a98ad;
-  line-height: 1.5;
-}
 .chart-badge {
   padding: 5px 9px;
   border-radius: 6px;
   background: #edf4ff;
   color: #5685c9;
   font-size: 10px;
-  white-space: nowrap;
-}
-.chart-unit {
-  color: #8a98ad;
-  font-size: 10px;
-  padding-top: 4px;
   white-space: nowrap;
 }
 
@@ -772,9 +716,6 @@ const machineFailureOption = computed(() =>
   height: 8px;
   border-radius: 50%;
 }
-.machine-legend {
-  gap: 17px;
-}
 .distribution-note {
   text-align: center;
   color: #91a0b5;
@@ -791,28 +732,6 @@ const machineFailureOption = computed(() =>
   margin: 27px auto;
   border: 20px solid #edf2f8;
   border-radius: 50%;
-}
-
-/* 页脚持续标注数据来源和本次演示快照时间。 */
-.overview-footnote {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  color: #8295b2;
-  font-size: 10px;
-  line-height: 1.8;
-}
-.overview-footnote p {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-}
-.overview-footnote .el-icon {
-  flex: none;
-  color: #74a7ef;
-  font-size: 14px;
 }
 
 /* 常用小屏桌面缩小卡片间距，并保持图表标签完整。 */
@@ -858,10 +777,6 @@ const machineFailureOption = computed(() =>
   .metric-main {
     align-items: flex-start;
     flex-direction: column;
-  }
-  .metric-caption {
-    line-height: 1.6;
-    min-height: 32px;
   }
   .distribution-layout {
     grid-template-columns: minmax(120px, 1fr) minmax(130px, 1fr);

@@ -51,9 +51,9 @@ const demoMachines = [
  *     {
  *       recordedAt: new Date('2026-10-08T08:00:00'), // 模拟记录所属小时
  *       machineId: 1, // 演示机器编号
- *       cycleCount: 8, // 已入库检测轮数
- *       passedBeltCount: 13, // 频率合格皮带条数
- *       failedBeltCount: 2, // 频率不合格皮带条数
+ *       cycleCount: 8, // 已保存的检测总数
+ *       passedBeltCount: 6, // 频率合格皮带条数
+ *       failedBeltCount: 1, // 频率不合格皮带条数
  *       unjudgedBeltCount: 1, // 未取得频率判定的皮带条数
  *     },
  *   ]
@@ -75,17 +75,18 @@ export function createOverviewDemoSamples(referenceTime: Date): OverviewSample[]
   while (sampleTime < referenceTime) {
     const elapsedHour = Math.min(1, (referenceTime.getTime() - sampleTime.getTime()) / 3_600_000)
     for (const machine of demoMachines) {
-      // 计算每台机器在当前小时完成的轮数和皮带条数。
+      // 按一次检测对应一条皮带计算当前小时的检测总数。
       const variation = 0.88 + ((sampleTime.getDate() * 7 + machine.machineId * 3) % 9) * 0.04
       const workload = (7.8 - machine.machineId * 0.65) * hourlyWeights[sampleTime.getHours()]
       const cycleCount = Math.floor(workload * variation * elapsedHour)
-      const beltCount = cycleCount * 2
 
       // 将模拟皮带分为合格、不合格和未判定三类。
-      const unjudgedBeltCount = Math.floor(beltCount * 0.08)
-      const judgedBeltCount = beltCount - unjudgedBeltCount
+      const unjudgedBeltCount = Math.floor(cycleCount * 0.08)
+      const judgedBeltCount = cycleCount - unjudgedBeltCount
       const failureRatio = 0.12 + ((sampleTime.getDate() + machine.machineId) % 5) * 0.025
       const failedBeltCount = Math.round(judgedBeltCount * failureRatio)
+
+      // 保存当前小时的模拟检测结果。
       samples.push({
         recordedAt: new Date(sampleTime),
         machineId: machine.machineId,
@@ -110,16 +111,16 @@ export function createOverviewDemoSamples(referenceTime: Date): OverviewSample[]
  *   {
  *     startDate: new Date('2026-10-08T00:00:00'), // 所选范围起点
  *     endDate: new Date('2026-10-08T18:00:00'), // 统计截至时间
- *     cycleCount: 8, // 已入库检测轮数
- *     passedBeltCount: 13, // 频率合格皮带条数
- *     failedBeltCount: 2, // 频率不合格皮带条数
+ *     cycleCount: 8, // 已保存的检测总数
+ *     passedBeltCount: 6, // 频率合格皮带条数
+ *     failedBeltCount: 1, // 频率不合格皮带条数
  *     unjudgedBeltCount: 1, // 未取得频率判定的皮带条数
- *     judgedBeltCount: 15, // 已取得频率判定的皮带条数
- *     passRate: 86.66666666666667, // 合格率百分数，无判定结果时为 null
+ *     judgedBeltCount: 7, // 已取得频率判定的皮带条数
+ *     passRate: 85.71428571428571, // 合格率百分数，无判定结果时为 null
  *     trend: [
  *       {
  *         label: '08:00', // 小时或日期标签
- *         cycleCount: 8, // 该时段轮数，未来时段为 null
+ *         cycleCount: 8, // 该时段检测数量，未来时段为 null
  *       },
  *     ],
  *     machines: [
@@ -127,9 +128,9 @@ export function createOverviewDemoSamples(referenceTime: Date): OverviewSample[]
  *         machineId: 1, // 演示机器编号
  *         name: '1号机', // 演示机器名称
  *         color: '#3283f5', // 机器图表颜色
- *         cycleCount: 8, // 机器检测轮数
- *         passedBeltCount: 13, // 机器合格皮带条数
- *         failedBeltCount: 2, // 机器不合格皮带条数
+ *         cycleCount: 8, // 机器检测数量
+ *         passedBeltCount: 6, // 机器合格皮带条数
+ *         failedBeltCount: 1, // 机器不合格皮带条数
  *         unjudgedBeltCount: 1, // 机器未判定皮带条数
  *       },
  *     ],
@@ -166,7 +167,7 @@ export function summarizeOverviewDemo(
     }
   })
 
-  // 从同一份记录累计各机器工作量、频率结果和时间段轮数。
+  // 从同一份记录累计各机器工作量、频率结果和时间段检测数量。
   const machines = demoMachines.map((machine) => ({
     ...machine,
     cycleCount: 0,
