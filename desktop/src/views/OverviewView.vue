@@ -41,9 +41,10 @@ const dateRangeLabel = computed(() => {
   const endDate = summary.value.endDate
   const startLabel = `${startDate.getMonth() + 1}月${startDate.getDate()}日`
   const endLabel = `${endDate.getMonth() + 1}月${endDate.getDate()}日`
-  return selectedPeriod.value === 'today'
-    ? `${endDate.getFullYear()}年${endLabel}`
-    : `${endDate.getFullYear()}年 ${startLabel} — ${endLabel}`
+  if (selectedPeriod.value === 'today') return `${endDate.getFullYear()}年${endLabel}`
+  if (startDate.getFullYear() !== endDate.getFullYear())
+    return `${startDate.getFullYear()}年${startLabel} — ${endDate.getFullYear()}年${endLabel}`
+  return `${endDate.getFullYear()}年 ${startLabel} — ${endLabel}`
 })
 const aggregationLabel = computed(() =>
   selectedPeriod.value === 'today' ? '按小时统计' : '按天统计',
@@ -203,6 +204,7 @@ const machineVolumeOption = computed<EChartsOption>(() => ({
  *     series: [
  *       {
  *         type: 'pie', // 环形图
+ *         percentPrecision: 1, // 百分数显示一位小数
  *         radius: ['65%', '86%'], // 内外半径
  *         center: ['50%', '50%'], // 环形图中心
  *         label: {
@@ -235,6 +237,7 @@ function createDistributionOption(
     series: [
       {
         type: 'pie',
+        percentPrecision: 1,
         radius: ['65%', '86%'],
         center: ['50%', '50%'],
         label: { show: false },

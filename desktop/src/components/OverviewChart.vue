@@ -57,7 +57,9 @@ onDeactivated(() => {
 // 页面销毁时释放尺寸监听和图表实例。
 onBeforeUnmount(() => {
   resizeObserver?.disconnect()
+  resizeObserver = undefined
   chart?.dispose()
+  chart = undefined
 })
 </script>
 

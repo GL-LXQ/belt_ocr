@@ -93,6 +93,16 @@ describe('数据总览页面交互', () => {
     expect(fetchSpy).not.toHaveBeenCalled()
   })
 
+  it('跨年本周日期分别展示起止年份', async () => {
+    vi.setSystemTime(new Date(2027, 0, 1, 18))
+    wrapper = mount(OverviewView, { global: { stubs: { OverviewChart: true } } })
+    const weekControl = wrapper
+      .findAll('.el-segmented__item')
+      .find((control) => control.text() === '本周')!
+    await weekControl.get('input').setValue()
+    expect(wrapper.get('.overview-date').text()).toBe('2026年12月28日 — 2027年1月1日')
+  })
+
   it('当日尚无检测时展示空分布，合格率不伪造为零或百分之百', () => {
     vi.setSystemTime(new Date(2026, 9, 8))
     wrapper = mount(OverviewView, { global: { stubs: { OverviewChart: true } } })
