@@ -50,7 +50,11 @@ npm ci
 cd ..
 ```
 
-现场相机仍使用 **Windows 海康 MVS SDK**。项目已将 CPU 版 `paddlepaddle==3.3.0` 纳入正式依赖和锁文件，`uv sync` 会从飞桨官方 CPU 源自动安装到项目 `.venv`，后续同步也会保留该依赖。源码默认 OCR 配置是 `src/ocr/config.yaml`，当前设备为 `cpu`，`enable_mkldnn: false` 关闭 oneDNN 加速，避开 PaddlePaddle 3.3.0 实际推理时的 PIR 属性转换异常；CPU 处理期限需根据单轮图片数量和实际耗时设置。如需部署到 NVIDIA GPU 机器，须按 [PaddlePaddle 官方安装说明](https://www.paddlepaddle.org.cn/documentation/docs/zh/install/index_cn.html)，将依赖替换为匹配目标设备的 GPU 版、更新下载源和锁文件，并将 OCR 设备改为 `gpu:0`。先核对模型路径、ROI、预处理与离线模型可用性；不能把依赖安装成功当作模型或硬件验证成功。
+现场相机仍使用 **Windows 海康 MVS SDK**。项目当前使用 GPU 版 `paddlepaddle-gpu==3.3.0`，从飞桨官方 CUDA 12.6 源安装；Windows 所需的 NVIDIA CUDA 和 cuDNN 运行库也已明确纳入依赖和锁文件，`uv sync --frozen` 会安装到项目 `.venv`，无需单独安装完整 CUDA Toolkit。目标机器需要兼容的 NVIDIA GPU 和驱动，安装条件参见 [PaddlePaddle 官方安装说明](https://www.paddlepaddle.org.cn/documentation/docs/zh/install/pip/windows-pip.html)。源码默认 OCR 配置是 `src/ocr/config.yaml`，当前设备为 `gpu:0`，`enable_mkldnn: false`。
+
+当前 Windows Paddle GPU 包实际使用 cuDNN 9.9 编译，但包内依赖声明仍要求 9.5.1.17；项目明确锁定 `nvidia-cudnn-cu12==9.9.0.52`，与实际编译版本保持一致。`uv pip check` 会报告这项上游版本声明冲突，须结合下述 GPU 运算和实际模型推理验证，不能仅按旧声明改回 cuDNN 9.5。
+
+更换依赖前先停止监测并退出桌面程序，同步完成后使用 `.venv` 解释器确认 `paddle.is_compiled_with_cuda()` 为 `True`、`paddle.device.cuda.device_count()` 大于 0，并在 `paddle.set_device("gpu:0")` 后执行 `paddle.utils.run_check()`；还须用实际图片验证模型推理，不能把依赖安装成功当作模型或硬件验证成功。若日志出现 GPU 不可用并切换 CPU，说明本轮没有使用 GPU。部署到无 NVIDIA GPU 的机器时，须将 Paddle 依赖及下载源改回 CPU 版、移除 Windows NVIDIA 运行库依赖、重新生成锁文件并将 OCR 设备改为 `cpu`；CPU 推理保持 `enable_mkldnn: false`，处理期限根据图片数量和实际耗时设置。运行前仍须核对模型路径、ROI、预处理与离线模型可用性。
 
 启动前核对 `config/config.yaml`：
 

@@ -1,5 +1,5 @@
 ocr:
-  device: cpu
+  device: gpu:0
   detection_model: PP-OCRv6_medium_det
   recognition_model: PP-OCRv6_medium_rec
   detection_model_dir: null
