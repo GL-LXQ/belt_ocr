@@ -6,6 +6,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
   Activity,
   History,
+  ChartNoAxesCombined,
   TriangleAlert,
   Cpu,
   SlidersHorizontal,
@@ -30,6 +31,7 @@ import RouteViewport from './components/RouteViewport.vue'
 const route = useRoute()
 const ready = ref(false)
 const realtimeLayout = computed(() => ready.value && route.path === '/')
+const overviewLayout = computed(() => route.path === '/overview')
 const loading = ref(true)
 const startupError = ref('')
 const mobileMenu = ref(false)
@@ -44,6 +46,7 @@ let initializationController: AbortController | null = null
 const navigation = [
   { path: '/', label: '实时监测', icon: Activity },
   { path: '/history', label: '历史记录', icon: History },
+  { path: '/overview', label: '数据总览', icon: ChartNoAxesCombined },
   { path: '/abnormal', label: '异常事件', icon: TriangleAlert },
   { path: '/machines', label: '机器管理', icon: Cpu },
   { path: '/configuration', label: '系统配置', icon: SlidersHorizontal },
@@ -168,7 +171,7 @@ onBeforeUnmount(() => {
 })
 </script>
 <template>
-  <div class="app-shell">
+  <div class="app-shell" :class="{ 'overview-shell': overviewLayout }">
     <aside id="sidebar-navigation" class="sidebar" :class="{ 'mobile-open': mobileMenu }">
       <a href="#/" class="brand" @click="mobileMenu = false"
         ><span class="brand-mark"><span></span><span></span></span
@@ -219,7 +222,10 @@ onBeforeUnmount(() => {
             </button>
             <h1>{{ route.meta.title }}</h1>
           </div>
-          <div class="page-heading-status">
+          <div v-if="overviewLayout" class="page-heading-status">
+            <span class="workspace-chip">第一阶段 · 静态演示</span>
+          </div>
+          <div v-else class="page-heading-status">
             <span class="workspace-chip"
               ><span class="status-dot" :class="{ online: runtime?.status === 'running' }"></span
               >{{ monitoringLabels[runtime?.status ?? 'stopped'] }}</span
@@ -231,7 +237,7 @@ onBeforeUnmount(() => {
         </header>
         <RuntimeAlerts />
         <div
-          v-if="!ready"
+          v-if="!ready && !overviewLayout"
           class="startup-panel panel"
           :class="{ 'startup-failed': startupError }"
           :aria-busy="loading"
@@ -273,7 +279,7 @@ onBeforeUnmount(() => {
           </RouteViewport>
         </RouterView>
       </main>
-      <footer class="workspace-footer">
+      <footer v-if="!overviewLayout" class="workspace-footer">
         <span>每一轮周期，都有迹可循。</span><span>本地处理 · 实时同步</span>
       </footer>
     </div>
