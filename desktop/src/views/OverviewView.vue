@@ -423,7 +423,7 @@ const machineFailureOption = computed<EChartsOption>(() => ({
       </article>
 
       <!-- 机器图表分别展示检测总数和频率不合格数量。 -->
-      <article class="overview-panel">
+      <article class="overview-panel overview-machine-panel">
         <header class="overview-panel-heading">
           <div>
             <h2>各机器检测量对比</h2>
@@ -431,7 +431,7 @@ const machineFailureOption = computed<EChartsOption>(() => ({
         </header>
         <OverviewChart :option="machineVolumeOption" label="各机器检测数量对比" />
       </article>
-      <article class="overview-panel">
+      <article class="overview-panel overview-machine-panel">
         <header class="overview-panel-heading">
           <div>
             <h2>各机器频率不合格分布</h2>
@@ -718,11 +718,12 @@ const machineFailureOption = computed<EChartsOption>(() => ({
 }
 .distribution-note {
   text-align: center;
-  color: #91a0b5;
-  font-size: 10px;
+  color: #667a96;
+  font-size: 11px;
   line-height: 1.8;
 }
 .distribution-note strong {
+  color: #536782;
   font-weight: 500;
 }
 .empty-donut {
@@ -732,6 +733,13 @@ const machineFailureOption = computed<EChartsOption>(() => ({
   margin: 27px auto;
   border: 20px solid #edf2f8;
   border-radius: 50%;
+}
+
+/* 双列桌面布局随窗口高度同步扩展两张机器图表。 */
+@media (min-width: 1181px) {
+  .overview-machine-panel :deep(.overview-chart) {
+    height: clamp(232px, calc(25dvh + 32px), 296px);
+  }
 }
 
 /* 常用小屏桌面缩小卡片间距，并保持图表标签完整。 */
