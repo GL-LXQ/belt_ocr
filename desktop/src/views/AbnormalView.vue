@@ -1,24 +1,15 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { ChevronDown, ChevronRight, Copy, Check, FileText, LoaderCircle } from 'lucide-vue-next'
+import type { DropdownInstance } from 'element-plus'
+import { ArrowDown, CopyDocument, Document } from '@element-plus/icons-vue'
 import { invoke } from '@tauri-apps/api/core'
-import {
-  DropdownMenuRoot,
-  DropdownMenuTrigger,
-  DropdownMenuPortal,
-  DropdownMenuContent,
-  DropdownMenuItem,
-} from 'reka-ui'
 import { api, query, errorText } from '../lib/api'
 import { formatDate } from '../lib/format'
-import { syncDropdownMotionFocus, finishDropdownMotionFocus } from '../lib/menuMotion'
 import { AbnormalHandlingStatus, type AbnormalEvent, type Machine } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import StatePanel from '../components/StatePanel.vue'
 import DateRangeFilter from '../components/DateRangeFilter.vue'
-import AppDialog from '../components/AppDialog.vue'
-import PaginationBar from '../components/PaginationBar.vue'
 import ResultsRegion from '../components/ResultsRegion.vue'
 const empty = () => ({
   machine_id: '',
@@ -71,6 +62,15 @@ const copyingLabel = ref('')
 const savingEventId = ref<number | null>(null)
 const refreshingHandling = ref(false)
 const handlingMenuId = ref<number | null>(null)
+const menusActive = ref(true)
+const handlingDropdowns = new Map<number, DropdownInstance>()
+
+// 关闭当前操作之外的菜单，并在离页或查询时收起浮层。
+watch(handlingMenuId, (eventId) => {
+  for (const [dropdownEventId, dropdown] of handlingDropdowns) {
+    if (dropdownEventId !== eventId) dropdown.handleClose()
+  }
+})
 const handlingError = ref('')
 const detailHandlingError = ref('')
 const handlingMessage = ref('')
@@ -323,7 +323,9 @@ let activated = false
 onScopeDispose(() => {
   active = false
 })
+// 缓存离页时卸载菜单浮层并关闭异常详情。
 onDeactivated(() => {
+  menusActive.value = false
   active = false
   handlingMenuId.value = null
   closeDetail()
@@ -339,7 +341,9 @@ onMounted(async () => {
     /* 页面错误由列表请求展示。 */
   }
 })
+// 返回缓存页面时恢复菜单入口和当前查询。
 onActivated(() => {
+  menusActive.value = true
   active = true
   if (activated) {
     loadRouteSelection()
@@ -357,212 +361,217 @@ watch(
 </script>
 <template>
   <div class="page-stack">
-    <form class="filter-panel abnormal-filters" @submit.prevent="search">
+    <ElForm class="filter-panel abnormal-filters" @submit.prevent="search">
       <div class="filter-primary">
         <div class="filter-conditions">
-          <select v-model="filters.machine_id" aria-label="异常机器">
-            <option value="">全部机器</option>
-            <option v-for="machine in machineOptions" :key="machine" :value="machine">
-              {{ machineNames[machine] || machine }}
-            </option>
-          </select>
+          <ElSelect v-model="filters.machine_id" aria-label="异常机器">
+            <ElOption value="" label="全部机器" />
+            <ElOption
+              v-for="machine in machineOptions"
+              :key="machine"
+              :value="machine"
+              :label="machineNames[machine] || machine"
+            />
+          </ElSelect>
           <DateRangeFilter
             :start-date="filters.start_date"
             :end-date="filters.end_date"
             @update:range="filters = { ...filters, ...$event }"
           />
-          <select v-model="filters.handling_status" aria-label="处理状态">
-            <option value="">全部</option>
-            <option :value="AbnormalHandlingStatus.PENDING">待处理</option>
-            <option :value="AbnormalHandlingStatus.HANDLED">已处理</option>
-          </select>
+          <ElSelect v-model="filters.handling_status" aria-label="处理状态">
+            <ElOption value="" label="全部" />
+            <ElOption :value="AbnormalHandlingStatus.PENDING" label="待处理" />
+            <ElOption :value="AbnormalHandlingStatus.HANDLED" label="已处理" />
+          </ElSelect>
         </div>
         <div class="filter-actions">
-          <button class="button ghost" type="button" @click="reset">重置</button>
-          <button
-            class="button primary"
-            type="submit"
-            :disabled="loading"
+          <ElButton @click="reset">重置</ElButton>
+          <ElButton
+            type="primary"
+            native-type="submit"
+            :loading="loading"
             :aria-busy="loading"
             :aria-label="loading ? '正在查询' : '查询'"
+            >查询</ElButton
           >
-            <LoaderCircle v-if="loading" class="spin" :size="14" aria-hidden="true" />查询
-          </button>
         </div>
       </div>
-    </form>
-    <p v-if="handlingError" class="inline-error abnormal-handling-error" role="alert">
-      {{ handlingError }}
-    </p>
-    <Transition name="record-feedback">
-      <p v-if="handlingMessage" class="notice success abnormal-handling-feedback" role="status">
-        <Check :size="15" aria-hidden="true" />{{ handlingMessage }}
-      </p>
-    </Transition>
-    <div class="panel table-panel abnormal-events-panel" :aria-busy="loading">
+    </ElForm>
+    <ElAlert
+      v-if="handlingError"
+      class="abnormal-handling-error"
+      type="error"
+      :closable="false"
+      :title="handlingError"
+    />
+    <ElAlert
+      v-if="handlingMessage"
+      class="abnormal-handling-feedback"
+      type="success"
+      :closable="false"
+      :title="handlingMessage"
+    />
+    <section class="panel table-panel abnormal-events-panel" :aria-busy="loading">
       <ResultsRegion
         :busy="loading && Boolean(data)"
         :blocked="Boolean(data) && (loading || stale)"
         :revision="revision"
       >
         <template #feedback>
-          <p v-if="data && loading" class="record-update-feedback" role="status">
-            <LoaderCircle class="spin" :size="14" aria-hidden="true" />正在更新，显示上次查询结果
-          </p>
-          <p v-else-if="data && error" class="inline-error record-update-error" role="alert">
-            更新失败，显示上次查询结果：{{ error }}
-            <button class="button ghost small" @click="load()">重新读取</button>
-          </p>
+          <ElAlert
+            class="record-update-feedback"
+            v-if="data && loading"
+            type="info"
+            :closable="false"
+            title="正在更新，显示上次查询结果"
+          />
+          <ElAlert
+            v-else-if="data && error"
+            class="record-update-error"
+            type="error"
+            :closable="false"
+          >
+            更新失败，显示上次查询结果：{{ error
+            }}<ElButton text @click="load()">重新读取</ElButton>
+          </ElAlert>
         </template>
-        <div class="table-scroll">
-          <table class="abnormal-events-table" aria-label="异常事件列表">
-            <colgroup>
-              <col class="abnormal-column-number" />
-              <col span="5" />
-            </colgroup>
-            <thead>
-              <tr>
-                <th scope="col">序号</th>
-                <th scope="col">机器</th>
-                <th scope="col">记录时间</th>
-                <th scope="col">异常原因</th>
-                <th scope="col">处理状态</th>
-                <th scope="col">操作</th>
-              </tr>
-            </thead>
-            <tbody v-if="data && events.length">
-              <tr v-for="(event, eventIndex) in events" :key="event.abnormal_event_id">
-                <!-- 按当前显示结果的分页信息计算连续序号。 -->
-                <td class="abnormal-row-number">
-                  {{ (data.page - 1) * data.page_size + eventIndex + 1 }}
-                </td>
-                <td :title="machineNames[event.machine_id] || event.machine_id || '--'">
-                  {{ machineNames[event.machine_id] || event.machine_id || '--' }}
-                </td>
-                <td :title="formatDate(event.create_time)">{{ formatDate(event.create_time) }}</td>
-                <td class="abnormal-reason-cell" :title="event.reason">{{ event.reason }}</td>
-                <td>
-                  <DropdownMenuRoot
-                    :open="handlingMenuId === event.abnormal_event_id"
-                    :modal="false"
-                    @update:open="handlingMenuId = $event ? event.abnormal_event_id : null"
-                  >
-                    <DropdownMenuTrigger
-                      class="badge abnormal-handling-status abnormal-handling-trigger"
-                      @click="syncDropdownMotionFocus"
-                      @keydown="syncDropdownMotionFocus"
-                      :class="
-                        event.handling_status === AbnormalHandlingStatus.PENDING
-                          ? 'pending'
-                          : 'reviewed'
-                      "
-                      :aria-label="`更改异常事件 ${event.abnormal_event_id} 的处理状态`"
+        <ElTable
+          :data="events"
+          row-key="abnormal_event_id"
+          class="abnormal-events-table"
+          aria-label="异常事件列表"
+        >
+          <ElTableColumn label="序号" width="64" align="center" class-name="abnormal-row-number">
+            <template #default="{ $index }">{{
+              ((data?.page ?? 1) - 1) * (data?.page_size ?? 20) + $index + 1
+            }}</template>
+          </ElTableColumn>
+          <ElTableColumn label="机器" min-width="130" show-overflow-tooltip>
+            <template #default="{ row: event }">{{
+              machineNames[event.machine_id] || event.machine_id || '--'
+            }}</template>
+          </ElTableColumn>
+          <ElTableColumn label="记录时间" min-width="180">
+            <template #default="{ row: event }">{{ formatDate(event.create_time) }}</template>
+          </ElTableColumn>
+          <ElTableColumn
+            prop="reason"
+            label="异常原因"
+            min-width="260"
+            show-overflow-tooltip
+            class-name="abnormal-reason-cell"
+          />
+          <ElTableColumn label="处理状态" width="130" align="center">
+            <template #default="{ row: event }">
+              <ElDropdown
+                v-if="menusActive"
+                trigger="click"
+                :show-timeout="0"
+                :hide-timeout="0"
+                :disabled="savingEventId !== null || loading || stale"
+                :persistent="false"
+                :ref="
+                  (instance: unknown) => {
+                    if (instance)
+                      handlingDropdowns.set(event.abnormal_event_id, instance as DropdownInstance)
+                    else handlingDropdowns.delete(event.abnormal_event_id)
+                  }
+                "
+                @command="updateHandling(event)"
+                @visible-change="
+                  (visible: boolean) => {
+                    if (visible) handlingMenuId = event.abnormal_event_id
+                    else if (handlingMenuId === event.abnormal_event_id) handlingMenuId = null
+                  }
+                "
+              >
+                <ElButton
+                  size="small"
+                  plain
+                  class="abnormal-handling-trigger"
+                  :type="
+                    event.handling_status === AbnormalHandlingStatus.PENDING ? 'warning' : 'primary'
+                  "
+                  :disabled="savingEventId !== null || loading || stale"
+                  :loading="savingEventId === event.abnormal_event_id"
+                  :aria-busy="savingEventId === event.abnormal_event_id"
+                  :aria-label="`更改异常事件 ${event.abnormal_event_id} 的处理状态`"
+                >
+                  {{ event.handling_status === AbnormalHandlingStatus.PENDING ? '待处理' : '已处理'
+                  }}<ElIcon><ArrowDown /></ElIcon>
+                </ElButton>
+                <template #dropdown
+                  ><ElDropdownMenu>
+                    <ElDropdownItem
+                      command="toggle"
                       :disabled="savingEventId !== null || loading || stale"
-                      :aria-busy="savingEventId === event.abnormal_event_id"
+                      :aria-label="
+                        event.handling_status === AbnormalHandlingStatus.PENDING
+                          ? `标记异常事件 ${event.abnormal_event_id} 为已处理`
+                          : `将异常事件 ${event.abnormal_event_id} 设为待处理`
+                      "
                     >
                       {{
                         event.handling_status === AbnormalHandlingStatus.PENDING
-                          ? '待处理'
-                          : '已处理'
+                          ? '标记已处理'
+                          : '设为待处理'
                       }}
-                      <LoaderCircle
-                        v-if="savingEventId === event.abnormal_event_id"
-                        class="spin"
-                        :size="12"
-                        aria-hidden="true"
-                      />
-                      <ChevronDown
-                        v-else
-                        class="abnormal-handling-chevron"
-                        :size="12"
-                        aria-hidden="true"
-                      />
-                    </DropdownMenuTrigger>
-                    <DropdownMenuPortal>
-                      <DropdownMenuContent
-                        as-child
-                        align="start"
-                        :side-offset="4"
-                        @escape-key-down="syncDropdownMotionFocus"
-                        @close-auto-focus="finishDropdownMotionFocus"
-                      >
-                        <div
-                          class="abnormal-handling-menu"
-                          :inert="handlingMenuId === event.abnormal_event_id ? undefined : true"
-                          :aria-hidden="handlingMenuId !== event.abnormal_event_id"
-                        >
-                          <DropdownMenuItem
-                            as-child
-                            :disabled="savingEventId !== null || loading || stale"
-                            @select="updateHandling(event)"
-                          >
-                            <div
-                              class="abnormal-handling-menu-item"
-                              :aria-label="
-                                event.handling_status === AbnormalHandlingStatus.PENDING
-                                  ? `标记异常事件 ${event.abnormal_event_id} 为已处理`
-                                  : `将异常事件 ${event.abnormal_event_id} 设为待处理`
-                              "
-                            >
-                              {{
-                                event.handling_status === AbnormalHandlingStatus.PENDING
-                                  ? '标记已处理'
-                                  : '设为待处理'
-                              }}
-                            </div>
-                          </DropdownMenuItem>
-                        </div>
-                      </DropdownMenuContent>
-                    </DropdownMenuPortal>
-                  </DropdownMenuRoot>
-                </td>
-                <td>
-                  <button
-                    class="button ghost small abnormal-view-button"
-                    :aria-label="`查看异常事件 ${event.abnormal_event_id}`"
-                    :disabled="loading || stale"
-                    @click="showEvent(event.abnormal_event_id)"
-                  >
-                    查看
-                  </button>
-                </td>
-              </tr>
-            </tbody>
-            <tbody v-else>
-              <tr>
-                <td colspan="6" class="abnormal-status-cell">
-                  <StatePanel
-                    :loading="loading && !data"
-                    :error="data ? '' : error"
-                    :empty="Boolean(data && !events.length)"
-                    :title="stale ? '上次查询没有异常事件' : '当前条件下没有异常事件'"
-                    description="所有异常均按原始记录展示。"
-                    @retry="load"
-                  />
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+                    </ElDropdownItem>
+                  </ElDropdownMenu></template
+                >
+              </ElDropdown>
+            </template>
+          </ElTableColumn>
+          <ElTableColumn label="操作" width="90" fixed="right" align="center">
+            <template #default="{ row: event }">
+              <ElButton
+                text
+                type="primary"
+                class="abnormal-view-button"
+                :disabled="loading || stale"
+                :aria-label="`查看异常事件 ${event.abnormal_event_id}`"
+                @click="showEvent(event.abnormal_event_id)"
+                >查看</ElButton
+              >
+            </template>
+          </ElTableColumn>
+          <template #empty
+            ><StatePanel
+              :loading="loading && !data"
+              :error="data ? '' : error"
+              :empty="Boolean(data && !events.length)"
+              :title="stale ? '上次查询没有异常事件' : '当前条件下没有异常事件'"
+              description="所有异常均按原始记录展示。"
+              @retry="load()"
+          /></template>
+        </ElTable>
         <template #footer>
-          <PaginationBar
-            v-if="data"
-            :page="data.page"
-            :disabled="stale"
-            :pages="data.total_pages"
-            :total="data.total"
-            :loading="loading"
-            @change="load"
-          />
-          <div v-else class="pagination abnormal-event-count">— 条事件</div>
+          <div v-if="data" class="pagination" :aria-busy="loading">
+            <span aria-live="polite"
+              >共 {{ data.total }} 条 · 第 {{ data.page }} /
+              {{ Math.max(1, data.total_pages) }} 页</span
+            >
+            <ElPagination
+              :current-page="data.page"
+              :page-count="Math.max(1, data.total_pages)"
+              layout="prev, pager, next"
+              :disabled="loading || stale"
+              @current-change="load"
+            />
+          </div>
+          <div v-else class="pagination">— 条事件</div>
         </template>
       </ResultsRegion>
-    </div>
-    <AppDialog
-      :open="selected !== null"
+    </section>
+    <ElDialog
+      :model-value="selected !== null"
       title="事件详情"
-      content-class="abnormal-event-dialog"
-      @update:open="!$event && closeDetail()"
+      class="abnormal-event-dialog"
+      width="720"
+      append-to-body
+      destroy-on-close
+      align-center
+      @update:model-value="!$event && closeDetail()"
     >
       <StatePanel
         :loading="detail.loading.value"
@@ -574,181 +583,150 @@ watch(
       />
       <template v-if="detail.data.value?.event">
         <h3 class="abnormal-detail-reason">{{ detail.data.value.event.reason }}</h3>
-        <dl class="abnormal-detail-summary" aria-label="事件概况">
-          <div>
-            <dt>机器</dt>
-            <dd>
-              {{
-                machineNames[detail.data.value.event.machine_id] ||
-                detail.data.value.event.machine_id ||
-                '--'
-              }}
-            </dd>
-          </div>
-          <div>
-            <dt>记录时间</dt>
-            <dd>{{ formatDate(detail.data.value.event.create_time) }}</dd>
-          </div>
-          <div>
-            <dt>处理状态</dt>
-            <dd>
-              <span
-                class="badge abnormal-handling-status"
-                :class="
-                  detail.data.value.event.handling_status === AbnormalHandlingStatus.PENDING
-                    ? 'pending'
-                    : 'reviewed'
-                "
-                >{{
-                  detail.data.value.event.handling_status === AbnormalHandlingStatus.PENDING
-                    ? '待处理'
-                    : '已处理'
-                }}</span
-              >
-            </dd>
-          </div>
-          <div>
-            <dt>更新时间</dt>
-            <dd>{{ formatDate(detail.data.value.event.update_time) }}</dd>
-          </div>
-        </dl>
-        <dl class="abnormal-detail-identifiers" aria-label="事件定位信息">
-          <div>
-            <dt>异常编号</dt>
-            <dd class="abnormal-event-value">
-              <span class="mono">{{ detail.data.value.event.abnormal_event_id }}</span>
-              <button
-                class="button ghost small"
+        <ElDescriptions
+          class="abnormal-detail-summary"
+          :column="2"
+          border
+          size="small"
+          aria-label="事件概况"
+        >
+          <ElDescriptionsItem label="机器">{{
+            machineNames[detail.data.value.event.machine_id] ||
+            detail.data.value.event.machine_id ||
+            '--'
+          }}</ElDescriptionsItem>
+          <ElDescriptionsItem label="记录时间">{{
+            formatDate(detail.data.value.event.create_time)
+          }}</ElDescriptionsItem>
+          <ElDescriptionsItem label="处理状态"
+            ><ElTag
+              disable-transitions
+              :type="
+                detail.data.value.event.handling_status === AbnormalHandlingStatus.PENDING
+                  ? 'warning'
+                  : 'primary'
+              "
+              >{{
+                detail.data.value.event.handling_status === AbnormalHandlingStatus.PENDING
+                  ? '待处理'
+                  : '已处理'
+              }}</ElTag
+            ></ElDescriptionsItem
+          >
+          <ElDescriptionsItem label="更新时间">{{
+            formatDate(detail.data.value.event.update_time)
+          }}</ElDescriptionsItem>
+        </ElDescriptions>
+        <ElDescriptions
+          class="abnormal-detail-identifiers"
+          :column="1"
+          border
+          size="small"
+          aria-label="事件定位信息"
+        >
+          <ElDescriptionsItem label="异常编号"
+            ><div class="abnormal-event-value">
+              <span>{{ detail.data.value.event.abnormal_event_id }}</span>
+              <ElButton
+                text
+                type="primary"
+                :icon="Document"
+                :loading="openingLog"
                 :disabled="openingLog"
                 :aria-busy="openingLog"
                 @click="openAbnormalEventLog"
+                >{{ openingLog ? '正在打开' : '打开相关日志' }}</ElButton
               >
-                <LoaderCircle v-if="openingLog" class="spin" :size="14" aria-hidden="true" />
-                <FileText v-else :size="14" aria-hidden="true" />
-                {{ openingLog ? '正在打开' : '打开相关日志' }}
-              </button>
-            </dd>
-          </div>
-          <div v-if="detail.data.value.event.event_id">
-            <dt>来源事件 ID</dt>
-            <dd class="mono">{{ detail.data.value.event.event_id }}</dd>
-          </div>
-          <div>
-            <dt>机器 ID</dt>
-            <dd class="mono">{{ detail.data.value.event.machine_id || '--' }}</dd>
-          </div>
-          <div>
-            <dt>周期编号</dt>
-            <dd class="abnormal-cycle-value">
-              <span class="mono">{{ detail.data.value.event.cycle_id || '--' }}</span>
-              <button
+            </div></ElDescriptionsItem
+          >
+          <ElDescriptionsItem v-if="detail.data.value.event.event_id" label="来源事件 ID">{{
+            detail.data.value.event.event_id
+          }}</ElDescriptionsItem>
+          <ElDescriptionsItem label="机器 ID">{{
+            detail.data.value.event.machine_id || '--'
+          }}</ElDescriptionsItem>
+          <ElDescriptionsItem label="周期编号"
+            ><div class="abnormal-cycle-value">
+              <span>{{ detail.data.value.event.cycle_id || '--' }}</span>
+              <ElButton
                 v-if="detail.data.value.event.cycle_id"
-                class="button ghost small"
+                text
+                type="primary"
+                :icon="CopyDocument"
                 :disabled="Boolean(copyingLabel)"
+                :loading="copyingLabel === '周期编号'"
                 :aria-busy="copyingLabel === '周期编号'"
                 @click="copyValue(detail.data.value.event.cycle_id, '周期编号')"
+                >{{ copyingLabel === '周期编号' ? '正在复制' : '复制周期编号' }}</ElButton
               >
-                <LoaderCircle
-                  v-if="copyingLabel === '周期编号'"
-                  class="spin"
-                  :size="14"
-                  aria-hidden="true"
-                />
-                <Copy v-else :size="14" aria-hidden="true" />{{
-                  copyingLabel === '周期编号' ? '正在复制' : '复制周期编号'
-                }}
-              </button>
-            </dd>
-          </div>
-        </dl>
-        <dl v-if="detail.data.value.event.detail" class="abnormal-detail-identifiers">
-          <div>
-            <dt>补充信息</dt>
-            <dd>{{ detail.data.value.event.detail }}</dd>
-          </div>
-        </dl>
-        <p v-if="logError" class="inline-error" role="alert">{{ logError }}</p>
-        <Transition name="record-feedback">
-          <p v-if="copyMessage" class="notice success" role="status">
-            <Check :size="15" />{{ copyMessage }}
-          </p>
-        </Transition>
-        <p v-if="copyError" class="inline-error" role="alert">{{ copyError }}</p>
+            </div></ElDescriptionsItem
+          >
+          <ElDescriptionsItem v-if="detail.data.value.event.detail" label="补充信息">{{
+            detail.data.value.event.detail
+          }}</ElDescriptionsItem>
+        </ElDescriptions>
+        <ElAlert v-if="logError" type="error" :closable="false" :title="logError" />
+        <ElAlert
+          v-if="copyMessage"
+          type="success"
+          :closable="false"
+          :title="copyMessage"
+          role="status"
+        />
+        <ElAlert v-if="copyError" type="error" :closable="false" :title="copyError" />
         <!-- 仅有真实堆栈时显示技术详情入口。 -->
-        <template v-if="detail.data.value.event.traceback_text">
-          <button
-            class="button ghost small abnormal-traceback-toggle"
-            :aria-expanded="tracebackExpanded"
-            aria-controls="abnormal-event-traceback"
-            @click="tracebackExpanded = !tracebackExpanded"
-          >
-            <ChevronRight
-              :size="16"
-              class="abnormal-traceback-chevron"
-              :class="{ 'abnormal-traceback-expanded': tracebackExpanded }"
-            />技术详情
-          </button>
-          <div
-            :data-state="tracebackExpanded ? 'open' : 'closed'"
-            id="abnormal-event-traceback"
-            class="abnormal-traceback-content"
-            :inert="tracebackExpanded ? undefined : true"
-            :aria-hidden="!tracebackExpanded"
-          >
-            <div class="abnormal-traceback-inner">
-              <pre class="abnormal-traceback-text" tabindex="0">{{
-                detail.data.value.event.traceback_text
-              }}</pre>
-              <div class="abnormal-traceback-actions">
-                <button
-                  class="button ghost small"
-                  :disabled="Boolean(copyingLabel)"
-                  :aria-busy="copyingLabel === '技术详情'"
-                  @click="copyValue(detail.data.value.event.traceback_text, '技术详情')"
-                >
-                  <LoaderCircle
-                    v-if="copyingLabel === '技术详情'"
-                    class="spin"
-                    :size="14"
-                    aria-hidden="true"
-                  />
-                  <Copy v-else :size="14" aria-hidden="true" />{{
-                    copyingLabel === '技术详情' ? '正在复制' : '复制技术详情'
-                  }}
-                </button>
-              </div>
+        <ElCollapse
+          v-if="detail.data.value.event.traceback_text"
+          :model-value="tracebackExpanded ? ['traceback'] : []"
+          @update:model-value="tracebackExpanded = $event.includes('traceback')"
+        >
+          <ElCollapseItem title="技术详情" name="traceback">
+            <pre class="abnormal-traceback-text" tabindex="0">{{
+              detail.data.value.event.traceback_text
+            }}</pre>
+            <div class="abnormal-traceback-actions">
+              <ElButton
+                text
+                type="primary"
+                :icon="CopyDocument"
+                :disabled="Boolean(copyingLabel)"
+                :loading="copyingLabel === '技术详情'"
+                :aria-busy="copyingLabel === '技术详情'"
+                @click="copyValue(detail.data.value.event.traceback_text, '技术详情')"
+                >{{ copyingLabel === '技术详情' ? '正在复制' : '复制技术详情' }}</ElButton
+              >
             </div>
-          </div>
-        </template>
+          </ElCollapseItem>
+        </ElCollapse>
       </template>
-      <p v-if="detailHandlingError" class="inline-error abnormal-handling-error" role="alert">
-        {{ detailHandlingError }}
-      </p>
-      <Transition name="record-feedback">
-        <p v-if="detailHandlingMessage" class="notice success" role="status">
-          <Check :size="15" aria-hidden="true" />{{ detailHandlingMessage }}
-        </p>
-      </Transition>
-      <div class="dialog-actions abnormal-detail-actions">
-        <button class="button secondary" @click="closeDetail">关闭</button>
-        <button
+      <ElAlert
+        v-if="detailHandlingError"
+        class="abnormal-handling-error"
+        type="error"
+        :closable="false"
+        :title="detailHandlingError"
+      />
+      <ElAlert
+        v-if="detailHandlingMessage"
+        type="success"
+        :closable="false"
+        :title="detailHandlingMessage"
+      />
+      <template #footer>
+        <ElButton @click="closeDetail">关闭</ElButton>
+        <ElButton
           v-if="detail.data.value?.event"
-          class="button primary"
+          type="primary"
           :aria-label="
             detail.data.value.event.handling_status === AbnormalHandlingStatus.PENDING
               ? `标记异常事件 ${detail.data.value.event.abnormal_event_id} 为已处理`
               : `将异常事件 ${detail.data.value.event.abnormal_event_id} 设为待处理`
           "
           :disabled="savingEventId !== null || loading || stale"
+          :loading="savingEventId !== null && savingEventId === selected"
           :aria-busy="savingEventId !== null && savingEventId === selected"
           @click="updateHandling(detail.data.value.event)"
         >
-          <LoaderCircle
-            v-if="savingEventId !== null && savingEventId === selected"
-            class="spin"
-            :size="15"
-            aria-hidden="true"
-          />
           {{
             savingEventId !== null && savingEventId === selected
               ? refreshingHandling
@@ -758,179 +736,29 @@ watch(
                 ? '标记已处理'
                 : '设为待处理'
           }}
-        </button>
-      </div>
-    </AppDialog>
+        </ElButton>
+      </template>
+    </ElDialog>
   </div>
 </template>
+
 <style scoped>
-/* 方向箭头随当前开合状态直接反转，不等待前一段动画。 */
-.abnormal-handling-chevron,
-.abnormal-traceback-chevron {
-  transition: transform var(--motion-state) var(--motion-ease);
-}
-.abnormal-handling-trigger[data-state='open'] .abnormal-handling-chevron {
-  transform: rotate(180deg);
-}
-/* 同一节点从当前高度反向折叠，隐藏内容立即退出交互。 */
-.abnormal-traceback-content {
-  display: grid;
-  grid-template-rows: 0fr;
-  opacity: 0;
-  transition:
-    grid-template-rows var(--motion-exit) var(--motion-ease),
-    opacity var(--motion-exit) var(--motion-ease);
-}
-.abnormal-traceback-content[data-state='open'] {
-  grid-template-rows: 1fr;
-  opacity: 1;
-  transition-duration: var(--motion-state);
-}
-.abnormal-traceback-inner {
-  min-height: 0;
-  overflow: hidden;
-}
-@media (prefers-reduced-motion: reduce) {
-  .abnormal-handling-chevron,
-  .abnormal-traceback-chevron,
-  .abnormal-traceback-content {
-    transition: none;
-  }
-}
-.abnormal-events-panel {
-  padding: 12px 16px 0;
-}
-.abnormal-events-table {
-  table-layout: fixed;
-  min-width: 1000px;
-}
-/* 序号列固定窄宽度，并使用等宽数字。 */
-.abnormal-column-number {
-  width: 56px;
-}
-.abnormal-row-number {
-  font-variant-numeric: tabular-nums;
-}
-.abnormal-handling-trigger {
-  border: 0;
-}
-.abnormal-handling-menu {
-  z-index: 60;
-  min-width: 130px;
-  padding: 4px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: #fff;
-  box-shadow: var(--shadow);
-}
-.abnormal-handling-menu-item {
-  padding: 8px 10px;
-  border-radius: 4px;
-  cursor: pointer;
-  font-size: 12px;
-}
-.abnormal-handling-menu-item[data-highlighted] {
-  background: #f1f5f9;
-}
-.abnormal-handling-menu-item[data-disabled] {
-  cursor: not-allowed;
-  opacity: 0.45;
-}
-.abnormal-events-table th,
-.abnormal-events-table td {
-  text-align: center;
-  padding-left: 12px;
-  padding-right: 12px;
-}
-.abnormal-events-table th {
-  font-size: 12px;
-}
-.abnormal-events-table td {
-  height: 58px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.abnormal-reason-cell {
-  font-weight: 600;
-}
-.abnormal-view-button {
-  padding: 6px 8px;
-}
-.abnormal-events-table .abnormal-status-cell {
-  padding: 0;
-  white-space: normal;
-}
-.abnormal-event-count {
-  min-height: 60px;
-}
-/* 将弹窗宽度限定在异常详情，保留共用弹窗的外观。 */
-:global(.dialog-panel.abnormal-event-dialog) {
-  width: min(720px, calc(100vw - 40px));
-}
+/* 详情正文保留长标识和原始堆栈。 */
 .abnormal-detail-reason {
-  margin: 0 0 18px;
+  margin-bottom: 18px;
   font-size: 19px;
-  font-weight: 600;
-  color: var(--text);
   overflow-wrap: anywhere;
 }
-.abnormal-detail-summary {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 24px;
-  margin: 0 0 18px;
-  padding: 16px;
-  background: #f8fafc;
-  border-radius: 10px;
-}
-.abnormal-detail-summary dt,
-.abnormal-detail-identifiers dt {
-  color: #667285;
-  font-size: 12px;
-}
-.abnormal-detail-summary dd {
-  margin: 6px 0 0;
-  font-size: 14px;
-  font-weight: 500;
-  overflow-wrap: anywhere;
-}
+.abnormal-detail-summary,
 .abnormal-detail-identifiers {
-  display: grid;
-  gap: 12px;
-  margin: 0 0 18px;
-}
-.abnormal-detail-identifiers > div {
-  display: grid;
-  grid-template-columns: 90px minmax(0, 1fr);
-  align-items: center;
-  gap: 14px;
-}
-.abnormal-detail-identifiers dd {
-  margin: 0;
-  color: #5e738b;
-  font-size: 12px;
-  overflow-wrap: anywhere;
+  margin-bottom: 18px;
 }
 .abnormal-event-value,
 .abnormal-cycle-value {
   display: flex;
   align-items: center;
   gap: 12px;
-}
-.abnormal-event-value > span,
-.abnormal-cycle-value > span {
-  min-width: 0;
-  flex: 1;
-}
-.abnormal-event-value > button,
-.abnormal-cycle-value > button {
-  flex: none;
-}
-.abnormal-traceback-toggle {
-  margin-bottom: 8px;
-}
-.abnormal-traceback-expanded {
-  transform: rotate(90deg);
+  flex-wrap: wrap;
 }
 .abnormal-traceback-text {
   max-height: 240px;
@@ -938,27 +766,12 @@ watch(
   padding: 12px;
   overflow: auto;
   white-space: pre;
-  font-family: monospace;
-  font-size: 12px;
-  background: #f8fafc;
+  background: var(--el-fill-color-light);
   border-radius: 8px;
 }
 .abnormal-traceback-actions {
   display: flex;
   justify-content: flex-end;
   margin-top: 8px;
-}
-.abnormal-detail-actions {
-  margin-top: 20px;
-}
-@media (max-width: 480px) {
-  .abnormal-detail-summary {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 14px;
-  }
-  .abnormal-event-value,
-  .abnormal-cycle-value {
-    flex-wrap: wrap;
-  }
 }
 </style>

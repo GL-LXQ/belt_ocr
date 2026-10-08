@@ -1,3 +1,6 @@
+import { ElOption } from 'element-plus'
+import { getDescription } from '../testControls'
+import { findSelect, updateFilter } from '../testControls'
 import { AbnormalHandlingStatus } from '../lib/types'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, nextTick, ref, type Component } from 'vue'
@@ -21,12 +24,12 @@ import DateRangeFilter from '../components/DateRangeFilter.vue'
 
 // 只替换浮层容器，保留页面表单和证据组件的真实逻辑。
 const DialogHarness = defineComponent({
-  props: ['open', 'title', 'description'],
-  emits: ['update:open'],
-  template: `<section v-if="open" role="dialog" :aria-label="title">
-    <h2>{{ title }}</h2><p>{{ description }}</p><slot name="heading-actions" />
-    <button aria-label="关闭对话框" @click="$emit('update:open', false)">关闭</button>
-    <slot />
+  props: ['modelValue', 'title', 'beforeClose'],
+  emits: ['update:modelValue'],
+  template: `<section v-if="modelValue" role="dialog" :aria-label="title">
+    <header><slot name="header" title-id="test-title" title-class="test-title"><h2>{{ title }}</h2></slot></header>
+    <button aria-label="关闭对话框" @click="$emit('update:modelValue', false)">关闭</button>
+    <slot /><slot name="footer" />
   </section>`,
 })
 const mountedPages: VueWrapper[] = []
@@ -53,7 +56,7 @@ function mountPage(component: Component, router?: Router) {
             routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }],
           }),
       ],
-      stubs: { AppDialog: DialogHarness, RouterLink: true },
+      stubs: { ElDialog: DialogHarness, RouterLink: true },
     },
   })
   mountedPages.push(wrapper)
@@ -298,9 +301,7 @@ describe('日期范围接入', () => {
       ).toEqual(['重置', '查询'])
       if (component === AbnormalView) expect(wrapper.find('.filter-expanded').exists()).toBe(false)
       else {
-        expect(wrapper.get('.filter-disclosure').attributes('data-state')).toBe('closed')
-        expect(wrapper.get('.filter-disclosure').attributes('aria-hidden')).toBe('true')
-        expect(wrapper.get('.filter-disclosure').attributes('inert')).toBeDefined()
+        expect(wrapper.get('.filter-expanded').isVisible()).toBe(false)
       }
 
       // 快捷选择与确定只更新页面条件，不读取服务器。
@@ -311,7 +312,7 @@ describe('日期范围接入', () => {
         .find((button) => button.text() === '近 7 天')!
         .trigger('click')
       expect(requests).toHaveLength(initialCount)
-      expect(body.find('.date-range-popover').exists()).toBe(true)
+      expect(body.find('.date-range-draft').exists()).toBe(true)
       await body
         .findAll('button')
         .find((button) => button.text() === '确定')!
@@ -378,8 +379,8 @@ describe('历史页面工作流', () => {
     // 编辑筛选不立即请求服务器。
     const initialCount = requests.length
     await wrapper.get('[aria-label="搜索识别文字"]').setValue(' ab + c ')
-    await wrapper.get('#record-review').setValue('pending')
-    await wrapper.get('#record-machine').setValue('1')
+    await updateFilter(wrapper, '#record-review', 'pending')
+    await updateFilter(wrapper, '#record-machine', '1')
     expect(requests).toHaveLength(initialCount)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
@@ -572,6 +573,7 @@ describe('机器页面工作流', () => {
     const trigger = wrapper.get('.machine-enabled-trigger')
     ;(trigger.element as HTMLButtonElement).focus()
     await trigger.trigger('keydown', { key: 'ArrowDown' })
+    await new Promise((resolve) => setTimeout(resolve, 0))
     await flushPromises()
     await new DOMWrapper(document.body)
       .get('[role="menuitem"]')
@@ -584,6 +586,8 @@ describe('机器页面工作流', () => {
 
     // 键盘打开菜单并停用机器，提交内容使用已保存的名称。
     await wrapper.get('.machine-enabled-trigger').trigger('keydown', { key: 'ArrowDown' })
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 0))
     await flushPromises()
     const menuItem = new DOMWrapper(document.body).get('[role="menuitem"]')
     expect(menuItem.text()).toBe('停用机器')
@@ -608,6 +612,8 @@ describe('机器页面工作流', () => {
     await getButton(wrapper, '稍后继续').trigger('click')
     await wrapper.get('.machine-enabled-trigger').trigger('keydown', { key: 'ArrowDown' })
     await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await flushPromises()
     await new DOMWrapper(document.body).get('[role="menuitem"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('.machine-enabled-trigger').text()).toBe('已启用')
@@ -624,6 +630,8 @@ describe('机器页面工作流', () => {
     const wrapper = mountPage(MachinesView)
     await flushPromises()
     await wrapper.get('.machine-enabled-trigger').trigger('keydown', { key: 'ArrowDown' })
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 0))
     await flushPromises()
     await new DOMWrapper(document.body).get('[role="menuitem"]').trigger('click')
     await flushPromises()
@@ -647,10 +655,12 @@ describe('机器页面工作流', () => {
         : createResponse({ machines: [{ ...machine, enabled: false }] })
     await wrapper.get('.machine-enabled-trigger').trigger('keydown', { key: 'ArrowDown' })
     await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await flushPromises()
     await new DOMWrapper(document.body).get('[role="menuitem"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('.machine-enabled-trigger').text()).toBe('未启用')
-    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.find('.el-alert--error').exists()).toBe(false)
   })
 
   it('六台机器在同一表格按固定字段展示，长字段可查看完整内容', async () => {
@@ -669,7 +679,7 @@ describe('机器页面工作流', () => {
     await flushPromises()
 
     // 列表按业务字段对齐，不展示卡片占位和虚构在线状态。
-    expect(wrapper.get('.machine-list-heading').text()).toContain('6 台机器')
+    expect(wrapper.get('.table-heading').text()).toContain('6 台机器')
     expect(wrapper.findAll('th').map((column) => column.text())).toEqual([
       'ID',
       '机器名称',
@@ -679,18 +689,14 @@ describe('机器页面工作流', () => {
       '更新时间',
       '操作',
     ])
-    const rows = wrapper.findAll('.machine-table tbody tr')
+    const rows = wrapper.findAll('.machine-table .el-table__row')
     expect(rows).toHaveLength(6)
-    expect(rows[0].findAll('td')[1].get('[title]').attributes('title')).toBe(
-      machines[0].machine_name,
-    )
-    expect(rows[0].findAll('td')[2].get('[title]').attributes('title')).toBe(
-      machines[0].camera_serial,
-    )
-    expect(rows[0].get('.machine-updated').text()).toBe(formatDate('2026-10-04T02:00:00Z'))
-    expect(rows[5].get('.badge').text()).toBe('未启用')
+    expect(rows[0].findAll('td')[1].text()).toBe(machines[0].machine_name)
+    expect(rows[0].findAll('td')[2].text()).toBe(machines[0].camera_serial)
+    expect(rows[0].get('tbody .machine-updated').text()).toBe(formatDate('2026-10-04T02:00:00Z'))
+    expect(rows[5].get('.machine-enabled-trigger').text()).toBe('未启用')
     expect(wrapper.find('.equipment-grid').exists()).toBe(false)
-    expect(wrapper.get('.table-scroll').attributes('tabindex')).toBe('0')
+    expect(wrapper.findComponent({ name: 'ElTable' }).exists()).toBe(true)
 
     // 编辑窗口保留创建时间、备注和三个必填字段的输入边界。
     await rows[0].get('[aria-label^="编辑 "]').trigger('click')
@@ -708,7 +714,7 @@ describe('机器页面工作流', () => {
     expect((dialog.get('textarea').element as HTMLTextAreaElement).value).toBe('生产线 A')
     expect(
       dialog
-        .get('.machine-editor-actions')
+        .get('.dialog-actions')
         .findAll('button')
         .map((button) => button.text()),
     ).toEqual(['稍后继续', '保存机器'])
@@ -718,7 +724,7 @@ describe('机器页面工作流', () => {
     respond = () => createResponse({ machines: [machine] })
     const wrapper = mountPage(MachinesView)
     await flushPromises()
-    expect(wrapper.get('.machine-updated').text()).toBe('—')
+    expect(wrapper.get('tbody .machine-updated').text()).toBe('—')
 
     // 已打开的草稿在监测状态改变后仍保留，但不允许保存。
     await getButton(wrapper, '编辑').trigger('click')
@@ -746,7 +752,7 @@ describe('机器页面工作流', () => {
       expect(getButton(wrapper, '编辑').attributes('disabled')).toBeDefined()
       expect(wrapper.get('.machine-enabled-trigger').attributes('disabled')).toBeDefined()
       expect(wrapper.get('[aria-label="移除 一号机"]').attributes('disabled')).toBeDefined()
-      expect(wrapper.get('.notice.warning').text()).toContain('尚未完全停止')
+      expect(wrapper.get('.el-alert').text()).toContain('尚未完全停止')
     }
     expect(requests.every((request) => !request.options.method)).toBe(true)
 
@@ -793,7 +799,7 @@ describe('机器页面工作流', () => {
     })
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('机器已添加')
-    expect(wrapper.findAll('.machine-table tbody tr')).toHaveLength(2)
+    expect(wrapper.findAll('.machine-table .el-table__row')).toHaveLength(2)
     await getButton(wrapper, '添加机器').trigger('click')
     expect((wrapper.get('[role="dialog"] input').element as HTMLInputElement).value).toBe('')
   })
@@ -844,7 +850,7 @@ describe('机器页面工作流', () => {
     )
     expect(requests.filter((request) => request.options.method === 'DELETE')).toHaveLength(1)
     expect(wrapper.text()).toContain('机器已移除，已保存的周期记录仍可查询。')
-    expect(wrapper.find('.machine-table tbody tr').exists()).toBe(false)
+    expect(wrapper.find('.machine-table .el-table__row').exists()).toBe(false)
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
     expect(getButton(wrapper, '添加机器').attributes('disabled')).toBeUndefined()
     await getButton(wrapper, '添加机器').trigger('click')
@@ -895,7 +901,7 @@ describe('机器页面工作流', () => {
     await getButton(wrapper, '确认移除').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('已保存的周期记录仍可查询')
-    expect(wrapper.find('.machine-table tbody tr').exists()).toBe(false)
+    expect(wrapper.find('.machine-table .el-table__row').exists()).toBe(false)
   })
 })
 
@@ -961,8 +967,11 @@ describe('配置页面工作流', () => {
     expect(wrapper.text()).toContain('增益必须为有限数值')
 
     // 修正后恢复数值输入，保存载荷不再包含特殊字符串。
+    ;(wrapper.get('#camera_gain').element as HTMLInputElement).focus()
     await wrapper.get('#camera_gain').setValue('2.5')
+    await flushPromises()
     expect(wrapper.get('#camera_gain').attributes('type')).toBe('number')
+    expect(document.activeElement).toBe(wrapper.get('#camera_gain').element)
     expect(wrapper.text()).not.toContain('camera_gain = NaN')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
@@ -1107,15 +1116,20 @@ describe('异常页面工作流', () => {
       page: '1',
       page_size: '20',
     })
-    expect(wrapper.get('option[value="2"]').text()).toBe('二号机')
-    expect((wrapper.get('[aria-label="异常机器"]').element as HTMLSelectElement).value).toBe('2')
+    expect(
+      findSelect(wrapper, 'select[aria-label="异常机器"]')
+        .findAllComponents(ElOption)
+        .find((option) => option.props('value') === '2')!
+        .props('label'),
+    ).toBe('二号机')
+    expect(findSelect(wrapper, 'select[aria-label="异常机器"]').props('modelValue')).toBe('2')
     expect(wrapper.findComponent(DateRangeFilter).props()).toMatchObject({
       startDate: '',
       endDate: '',
     })
 
     // 手动筛选不会被普通数据更新或无关路由字段覆盖。
-    await wrapper.get('[aria-label="异常机器"]').setValue('1')
+    await updateFilter(wrapper, '[aria-label="异常机器"]', '1')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     runtime.value = { ...runtime.value!, sequence: 99 }
@@ -1129,7 +1143,7 @@ describe('异常页面工作流', () => {
     await flushPromises()
     expect(listRequests()).toHaveLength(beforeReturn + 1)
     expect(listRequests().at(-1)!.url.searchParams.get('machine_id')).toBe('2')
-    expect((wrapper.get('[aria-label="异常机器"]').element as HTMLSelectElement).value).toBe('2')
+    expect(findSelect(wrapper, 'select[aria-label="异常机器"]').props('modelValue')).toBe('2')
   })
 
   it('当前页切换机器取消旧读取，未知目标显示 ID，迟到响应不能覆盖新列表', async () => {
@@ -1150,7 +1164,12 @@ describe('异常页面工作流', () => {
     await router.push('/abnormal?machine_id=retired-7')
     await flushPromises()
     expect((oldRequest.options.signal as AbortSignal).aborted).toBe(true)
-    expect(wrapper.get('option[value="retired-7"]').text()).toBe('retired-7')
+    expect(
+      findSelect(wrapper, 'select[aria-label="异常机器"]')
+        .findAllComponents(ElOption)
+        .find((option) => option.props('value') === 'retired-7')!
+        .props('label'),
+    ).toBe('retired-7')
     expect(
       requests.filter((request) => request.url.pathname === '/api/v1/abnormal-events'),
     ).toHaveLength(2)
@@ -1166,7 +1185,7 @@ describe('异常页面工作流', () => {
     await flushPromises()
     expect(wrapper.get('.pagination').text()).toContain('共 0 条')
     expect(wrapper.text()).toContain('当前条件下没有异常事件')
-    expect((wrapper.get('[aria-label="异常机器"]').element as HTMLSelectElement).value).toBe(
+    expect(findSelect(wrapper, 'select[aria-label="异常机器"]').props('modelValue')).toBe(
       'retired-7',
     )
   })
@@ -1177,7 +1196,7 @@ describe('异常页面工作流', () => {
       requests.filter((request) => request.url.pathname === '/api/v1/abnormal-events')
     expect(listRequests()).toHaveLength(1)
     expect(listRequests()[0]!.url.searchParams.has('machine_id')).toBe(false)
-    await wrapper.get('[aria-label="异常机器"]').setValue('1')
+    await updateFilter(wrapper, '[aria-label="异常机器"]', '1')
     wrapper
       .findComponent(DateRangeFilter)
       .vm.$emit('update:range', { start_date: '2026-09-01', end_date: '2026-09-30' })
@@ -1236,7 +1255,7 @@ describe('异常页面工作流', () => {
     const wrapper = mountPage(AbnormalView)
     await flushPromises()
     expect(wrapper.find('[aria-label="完整 周期编号"]').exists()).toBe(false)
-    await wrapper.get('[aria-label="异常机器"]').setValue('1')
+    await updateFilter(wrapper, '[aria-label="异常机器"]', '1')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     await wrapper.get('[aria-label="下一页"]').trigger('click')
@@ -1258,7 +1277,7 @@ describe('异常页面工作流', () => {
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('pre').element.textContent).toBe(event.traceback_text)
-    await wrapper.get('.abnormal-traceback-toggle').trigger('click')
+    await wrapper.get('.el-collapse-item__header').trigger('click')
     await getButton(wrapper, '复制技术详情').trigger('click')
     await flushPromises()
     expect(writeText).toHaveBeenLastCalledWith(event.traceback_text)
@@ -1300,7 +1319,7 @@ describe('异常页面工作流', () => {
     await flushPromises()
     expect(wrapper.get('pre').element.textContent).toBe(event.traceback_text)
     expect(wrapper.text()).not.toContain('复制周期编号')
-    await wrapper.get('.abnormal-traceback-toggle').trigger('click')
+    await wrapper.get('.el-collapse-item__header').trigger('click')
     await getButton(wrapper, '复制技术详情').trigger('click')
     await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('剪贴板被拒绝')
@@ -1441,7 +1460,7 @@ describe('历史记录证据图片工作流', () => {
     await flushPromises()
     oldResponse.resolve(createResponse({ record: records[0] }))
     await flushPromises()
-    expect(wrapper.get('[role="dialog"] .history-cycle-meta dd').text()).toBe('new-record')
+    expect(getDescription(wrapper, '周期编号').text()).toBe('new-record')
     expect(
       requests.some((request) => request.url.pathname === '/api/v1/records/old-record/evidence'),
     ).toBe(false)
@@ -1681,7 +1700,11 @@ describe('实时页面排版与刷新', () => {
     const detail = wrapper.get('.cycle-detail')
     expect(detail.get('.detail-frequency h3').text()).toBe('实时频率')
     expect(detail.get('.frequency-value').text()).toBe('52.5Hz')
-    const sectionOrder = Array.from(detail.element.children).map((child) => child.className)
+    const sectionOrder = Array.from(detail.element.children).map((child) =>
+      Array.from(child.classList)
+        .filter((name) => !name.startsWith('el-'))
+        .join(' '),
+    )
     expect(sectionOrder.slice(0, 6)).toEqual([
       'section-heading compact',
       'machine-attributes',
@@ -1690,17 +1713,14 @@ describe('实时页面排版与刷新', () => {
       'detail-progress',
       'detail-stats',
     ])
-    expect(detail.findAll('.machine-attributes dt').map((item) => item.text())).toEqual([
-      '相机序列号',
-      '频率仪序列号',
-      '本轮流程',
-      '相机状态',
-    ])
+    expect(
+      detail.findAll('.machine-attributes .el-descriptions__label').map((item) => item.text()),
+    ).toEqual(['相机序列号', '频率仪序列号', '本轮流程', '相机状态'])
     expect(detail.get('.ocr-result').text()).toBe(
       'ABCDEFGHIJKLMNOPQRST\n1234567A\n1234568A\n123\n45',
     )
-    expect(detail.findAll('.stage-list li')).toHaveLength(5)
-    expect(detail.get('.stage-list li').attributes('aria-label')).toBe('本轮启动：已完成')
+    expect(detail.findAll('.cycle-steps .el-step')).toHaveLength(5)
+    expect(detail.get('.cycle-steps .el-step').attributes('aria-label')).toBe('本轮启动：已完成')
     expect(detail.findAll('.detail-stats dd').map((item) => item.text())).toEqual(['—', '—', '—'])
 
     // 切换机器后不保留上一台机器的结果或状态。
@@ -1711,8 +1731,10 @@ describe('实时页面排版与刷新', () => {
     expect(detail.text()).toContain('FREQ-2')
     expect(detail.get('.ocr-result').text()).toBe('9876543B')
     expect(detail.text()).not.toContain('ABCDEFGHIJKLMNOPQRST')
-    expect(detail.get('.notice').text()).toContain('相机连接中断')
-    expect(detail.findAll('.stage-list li')[1].attributes('aria-label')).toBe('图像采集：失败')
+    expect(detail.get('.el-alert').text()).toContain('相机连接中断')
+    expect(detail.findAll('.cycle-steps .el-step')[1].attributes('aria-label')).toBe(
+      '图像采集：失败',
+    )
   })
 
   it('刷新并行读取快照与统计，迟到的旧快照不能覆盖 SSE 新状态', async () => {
@@ -2094,7 +2116,7 @@ describe('实时页面工作流', () => {
     await getButton(wrapper, '继续监测').trigger('click')
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
     await getButton(wrapper, '停止监测').trigger('click')
-    await wrapper.get('[role="dialog"] .button.danger').trigger('click')
+    await wrapper.get('[role="dialog"] .el-button--danger').trigger('click')
     expect(runtime.value.running).toBe(true)
     expect(getButton(wrapper, '正在停止').attributes('disabled')).toBeDefined()
     stopResponse.resolve(

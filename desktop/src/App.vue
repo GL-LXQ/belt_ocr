@@ -1,21 +1,22 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
+import { ElOverlay } from 'element-plus'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
-  Activity,
-  History,
-  TriangleAlert,
+  DataLine,
+  Clock,
+  Warning,
   Cpu,
-  SlidersHorizontal,
-  ArrowUpRight,
-  Radio,
-  LoaderCircle,
+  Operation,
+  TopRight,
+  Connection,
+  Loading,
   Menu,
-  Link2,
-  RotateCw,
-} from 'lucide-vue-next'
+  Link,
+  RefreshRight,
+} from '@element-plus/icons-vue'
 import { api, configureApi, errorText } from './lib/api'
 import {
   connectRuntime,
@@ -28,6 +29,7 @@ import type { BackendStatus, Snapshot } from './lib/types'
 import RuntimeAlerts from './components/RuntimeAlerts.vue'
 import RouteViewport from './components/RouteViewport.vue'
 const route = useRoute()
+const router = useRouter()
 const ready = ref(false)
 const realtimeLayout = computed(() => ready.value && route.path === '/')
 const loading = ref(true)
@@ -42,15 +44,12 @@ let initializing = false
 let connectionGeneration = 0
 let initializationController: AbortController | null = null
 const navigation = [
-  { path: '/', label: '实时监测', icon: Activity },
-  { path: '/history', label: '历史记录', icon: History },
-  { path: '/abnormal', label: '异常事件', icon: TriangleAlert },
+  { path: '/', label: '实时监测', icon: DataLine },
+  { path: '/history', label: '历史记录', icon: Clock },
+  { path: '/abnormal', label: '异常事件', icon: Warning },
   { path: '/machines', label: '机器管理', icon: Cpu },
-  { path: '/configuration', label: '系统配置', icon: SlidersHorizontal },
+  { path: '/configuration', label: '系统配置', icon: Operation },
 ]
-const activeNavigationIndex = computed(() =>
-  navigation.findIndex((item) => item.path === route.path),
-)
 const statusLabel = computed(() =>
   connection.value === 'connected'
     ? '实时连接'
@@ -168,174 +167,162 @@ onBeforeUnmount(() => {
 })
 </script>
 <template>
-  <div class="app-shell">
-    <aside id="sidebar-navigation" class="sidebar" :class="{ 'mobile-open': mobileMenu }">
-      <a href="#/" class="brand" @click="mobileMenu = false"
+  <ElContainer class="app-shell">
+    <ElAside
+      id="sidebar-navigation"
+      width="220px"
+      class="sidebar"
+      :class="{ 'mobile-open': mobileMenu }"
+    >
+      <RouterLink to="/" class="brand" @click="mobileMenu = false"
         ><span class="brand-mark"><span></span><span></span></span
-        ><span>Belt<span class="brand-light">Vision</span><small>皮带视觉检测系统</small></span></a
+        ><span
+          >Belt<span class="brand-light">Vision</span><small>皮带视觉检测系统</small></span
+        ></RouterLink
       >
-      <nav
+      <ElMenu
         class="app-navigation"
+        :default-active="route.path"
         aria-label="主导航"
-        :style="{ '--active-navigation-index': activeNavigationIndex }"
+        @select="
+          (path: string) => {
+            router.push(path)
+            mobileMenu = false
+          }
+        "
       >
-        <span v-if="activeNavigationIndex >= 0" class="nav-selection" aria-hidden="true">
-          <span class="nav-active-dot"></span>
-        </span>
-        <RouterLink
+        <ElMenuItem
           v-for="item in navigation"
           :key="item.path"
-          :to="item.path"
-          class="nav-link"
-          :class="{ active: route.path === item.path }"
-          @click="mobileMenu = false"
-          ><component :is="item.icon" :size="19" /><span>{{ item.label }}</span></RouterLink
+          :index="item.path"
+          :data-navigation-path="item.path"
         >
-      </nav>
+          <ElIcon :size="19"><component :is="item.icon" /></ElIcon><span>{{ item.label }}</span>
+        </ElMenuItem>
+      </ElMenu>
       <div class="sidebar-bottom">
         <div class="version-line"><span>BELT VISION</span><span>v0.2</span></div>
       </div>
-    </aside>
-    <Transition name="scrim">
-      <button
-        v-if="mobileMenu"
-        class="sidebar-scrim"
-        aria-label="关闭导航"
-        @click="mobileMenu = false"
-      ></button>
-    </Transition>
-    <div class="workspace" :class="{ 'realtime-workspace': realtimeLayout }">
-      <main id="main-content" class="main-content">
+    </ElAside>
+    <ElOverlay
+      v-if="mobileMenu"
+      class="sidebar-scrim"
+      :z-index="19"
+      role="button"
+      tabindex="0"
+      aria-label="关闭导航"
+      @click="mobileMenu = false"
+      @keydown.enter="mobileMenu = false"
+      @keydown.space.prevent="mobileMenu = false"
+    />
+    <ElContainer
+      direction="vertical"
+      class="workspace"
+      :class="{ 'realtime-workspace': realtimeLayout }"
+    >
+      <ElMain id="main-content" class="main-content">
         <header class="page-heading">
           <div class="page-heading-title">
-            <button
-              class="icon-button mobile-toggle"
+            <ElButton
+              class="mobile-toggle"
+              :icon="Menu"
+              circle
               aria-label="打开导航"
               aria-controls="sidebar-navigation"
               :aria-expanded="mobileMenu"
               @click="mobileMenu = !mobileMenu"
-            >
-              <Menu :size="20" />
-            </button>
+            />
             <h1>{{ route.meta.title }}</h1>
           </div>
           <div class="page-heading-status">
-            <span class="workspace-chip"
-              ><span class="status-dot" :class="{ online: runtime?.status === 'running' }"></span
-              >{{ monitoringLabels[runtime?.status ?? 'stopped'] }}</span
+            <ElTag
+              disable-transitions
+              class="workspace-chip"
+              :type="
+                runtime?.status === 'running'
+                  ? 'success'
+                  : runtime?.status === 'failed'
+                    ? 'danger'
+                    : 'info'
+              "
+              effect="plain"
             >
-            <div class="connection-pill" :class="{ disconnected: connection !== 'connected' }">
-              <Radio :size="14" /><span>{{ ready ? statusLabel : '等待本地服务' }}</span>
-            </div>
+              {{ monitoringLabels[runtime?.status ?? 'stopped'] }}
+            </ElTag>
+            <ElTag
+              disable-transitions
+              class="connection-pill"
+              :type="connection === 'connected' ? 'success' : 'warning'"
+              effect="light"
+            >
+              <ElIcon><Connection /></ElIcon>{{ ready ? statusLabel : '等待本地服务' }}
+            </ElTag>
           </div>
         </header>
         <RuntimeAlerts />
-        <div
+        <section
           v-if="!ready"
           class="startup-panel panel"
           :class="{ 'startup-failed': startupError }"
           :aria-busy="loading"
         >
-          <span class="startup-icon"
-            ><LoaderCircle v-if="loading" class="spin" :size="30" /><Link2 v-else :size="30"
-          /></span>
+          <ElIcon class="startup-icon" :size="30"
+            ><Loading v-if="loading" class="is-loading" /><Link v-else
+          /></ElIcon>
           <h2>{{ loading ? '连接检测工作站' : '本地服务尚未连接' }}</h2>
-          <p :role="startupError ? 'alert' : 'status'">
-            {{ startupError || backendStatus.message }}
-          </p>
-          <form
+          <ElAlert v-if="startupError" type="error" :closable="false" :title="startupError" />
+          <p v-else role="status">{{ backendStatus.message }}</p>
+          <ElForm
             v-if="!native && !loading"
             class="connection-form"
+            label-position="top"
             @submit.prevent="initializeConnection"
           >
-            <label
-              >本地服务访问令牌<input
+            <ElFormItem label="本地服务访问令牌"
+              ><ElInput
                 v-model="browserToken"
                 type="password"
                 autocomplete="off"
-                placeholder="由后端启动命令生成" /></label
-            ><button class="button primary" type="submit">
-              连接本地服务<ArrowUpRight :size="16" /></button
-            ><small>令牌仅保存在本次页面内存，不会存储到浏览器。</small>
-          </form>
-          <button
+                placeholder="由后端启动命令生成"
+                aria-label="本地服务访问令牌"
+            /></ElFormItem>
+            <ElButton type="primary" native-type="submit"
+              >连接本地服务<ElIcon><TopRight /></ElIcon
+            ></ElButton>
+            <small>令牌仅保存在本次页面内存，不会存储到浏览器。</small>
+          </ElForm>
+          <ElButton
             v-else-if="!loading"
-            class="button primary"
+            type="primary"
+            :icon="RefreshRight"
             :disabled="!backendStatus.retryAllowed"
             @click="retryBackend"
+            >重新启动服务</ElButton
           >
-            <RotateCw :size="16" />重新启动服务
-          </button>
-        </div>
+        </section>
         <RouterView v-else v-slot="{ Component }">
           <RouteViewport :route-key="route.path" :live="route.path === '/'">
             <KeepAlive><component :is="Component" /></KeepAlive>
           </RouteViewport>
         </RouterView>
-      </main>
-      <footer class="workspace-footer">
-        <span>每一轮周期，都有迹可循。</span><span>本地处理 · 实时同步</span>
-      </footer>
-    </div>
-    <Transition name="notice">
-      <div v-if="backendStatus.phase === 'stopping'" class="shutdown-banner" role="status">
-        <LoaderCircle class="spin" :size="18" />正在完成周期处理与设备清理，请保持窗口开启。{{
-          backendStatus.message
-        }}
-      </div>
-    </Transition>
-  </div>
+      </ElMain>
+      <ElFooter class="workspace-footer" height="auto"
+        ><span>每一轮周期，都有迹可循。</span><span>本地处理 · 实时同步</span></ElFooter
+      >
+    </ElContainer>
+    <ElAlert
+      v-if="backendStatus.phase === 'stopping'"
+      class="shutdown-banner"
+      type="warning"
+      :closable="false"
+      show-icon
+    >
+      正在完成周期处理与设备清理，请保持窗口开启。{{ backendStatus.message }}
+    </ElAlert>
+  </ElContainer>
 </template>
 
 <style scoped>
-/* 将页面标题、移动导航和运行状态收在同一行。 */
-.page-heading {
-  flex-wrap: wrap;
-  gap: 12px 20px;
-}
-.page-heading-title,
-.page-heading-status {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-.page-heading-status {
-  flex-wrap: wrap;
-}
-
-.startup-panel:not(.startup-failed) {
-  animation: startup-in var(--motion-state) var(--motion-ease);
-}
-@keyframes startup-in {
-  from {
-    opacity: 0.85;
-  }
-  to {
-    opacity: 1;
-  }
-}
-
-/* 遮罩从当前位置反向过渡，关闭后立即让出点击。 */
-.scrim-enter-active,
-.scrim-leave-active,
-.notice-enter-active,
-.notice-leave-active {
-  transition: opacity var(--motion-state) var(--motion-ease);
-}
-.scrim-leave-active,
-.notice-leave-active {
-  transition-duration: var(--motion-exit);
-  pointer-events: none;
-}
-.scrim-enter-from,
-.scrim-leave-to {
-  opacity: 0;
-}
-.notice-enter-from,
-.notice-leave-to {
-  opacity: 0.85;
-}
-
 /* 实时页将窗口剩余高度交给内部滚动区。 */
 .realtime-workspace {
   height: 100dvh;
@@ -345,6 +332,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  overflow: hidden;
 }
 .realtime-workspace .workspace-footer {
   display: none;
@@ -353,6 +341,9 @@ onBeforeUnmount(() => {
   .realtime-workspace {
     height: auto;
     min-height: 100dvh;
+  }
+  .realtime-workspace .main-content {
+    overflow: visible;
   }
 }
 </style>

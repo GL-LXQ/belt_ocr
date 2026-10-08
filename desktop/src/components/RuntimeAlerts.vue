@@ -2,7 +2,6 @@
 import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { runtime } from '../composables/useRuntime'
-import AppDialog from './AppDialog.vue'
 
 const router = useRouter()
 const warningRun = ref<string | null>(null)
@@ -141,32 +140,34 @@ function viewAbnormalRecords() {
 </script>
 
 <template>
-  <div
+  <ElAlert
+    :type="systemFailure ? 'error' : 'warning'"
+    :closable="false"
+    show-icon
     v-if="hasAlerts"
-    class="notice runtime-alert"
+    class="runtime-alert"
     :class="systemFailure ? 'error' : 'warning'"
     :role="systemFailure ? 'alert' : 'status'"
   >
     <span>{{ alertMessage }}</span>
     <div class="inline-actions">
-      <button class="button secondary small" @click="viewAbnormalRecords">查看异常</button>
-      <button v-if="!acknowledged" class="button secondary small" @click="acknowledgeAlerts">
-        知道了
-      </button>
+      <ElButton size="small" @click="viewAbnormalRecords">查看异常</ElButton>
+      <ElButton size="small" v-if="!acknowledged" @click="acknowledgeAlerts"> 知道了 </ElButton>
     </div>
-  </div>
-  <AppDialog
-    :open="dialogOpen"
-    :immediate="Boolean(systemFailure)"
+  </ElAlert>
+  <ElDialog
+    append-to-body
+    destroy-on-close
+    align-center
+    :model-value="dialogOpen"
     :title="systemFailure ? '监测故障' : '检测提醒'"
-    :description="alertMessage"
-    @update:open="!$event && acknowledgeAlerts()"
-  >
+    @update:model-value="!$event && acknowledgeAlerts()"
+    ><p class="dialog-description">{{ alertMessage }}</p>
     <div class="dialog-actions">
-      <button class="button secondary" @click="viewAbnormalRecords">查看异常</button>
-      <button class="button primary" @click="acknowledgeAlerts">知道了</button>
+      <ElButton @click="viewAbnormalRecords">查看异常</ElButton>
+      <ElButton type="primary" @click="acknowledgeAlerts">知道了</ElButton>
     </div>
-  </AppDialog>
+  </ElDialog>
 </template>
 
 <style scoped>
@@ -175,8 +176,5 @@ function viewAbnormalRecords() {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-}
-.runtime-alert.warning {
-  animation: fade-in var(--motion-state) var(--motion-ease);
 }
 </style>

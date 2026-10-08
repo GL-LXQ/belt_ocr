@@ -110,7 +110,7 @@ describe('鉴权图片生命周期', () => {
     await flushPromises()
     const image = wrapper.get('img')
     expect(wrapper.attributes('aria-busy')).toBe('true')
-    expect(image.classes()).not.toContain('is-ready')
+    expect(Array.from(image.element.parentElement!.classList)).not.toContain('is-ready')
     expect(image.attributes('aria-hidden')).toBe('true')
     expect(wrapper.text()).toContain('正在读取图片')
 
@@ -122,11 +122,11 @@ describe('鉴权图片生命周期', () => {
         }),
     )
     await image.trigger('load')
-    expect(image.classes()).not.toContain('is-ready')
+    expect(Array.from(image.element.parentElement!.classList)).not.toContain('is-ready')
     expect(wrapper.attributes('aria-busy')).toBe('true')
     finishDecode()
     await flushPromises()
-    expect(image.classes()).toContain('is-ready')
+    expect(Array.from(image.element.parentElement!.classList)).toContain('is-ready')
     expect(image.attributes('aria-hidden')).toBe('false')
     expect(wrapper.attributes('aria-busy')).toBe('false')
     expect(wrapper.find('.image-placeholder').exists()).toBe(false)
@@ -137,9 +137,9 @@ describe('鉴权图片生命周期', () => {
     const wrapper = mount(AuthenticatedImage, { props: { path: '/api/v1/image', alt: 'image' } })
     wrappers.push(wrapper)
     await flushPromises()
-    expect(wrapper.get('img').classes()).not.toContain('is-ready')
+    expect(wrapper.get('.el-image').classes()).not.toContain('is-ready')
     await wrapper.get('img').trigger('load')
-    expect(wrapper.get('img').classes()).toContain('is-ready')
+    expect(wrapper.get('.el-image').classes()).toContain('is-ready')
     expect(wrapper.attributes('aria-busy')).toBe('false')
   })
 
@@ -167,7 +167,7 @@ describe('鉴权图片生命周期', () => {
       await flushPromises()
       expect(wrapper.text()).toContain('正在读取图片')
       await wrapper.get('img').trigger('load')
-      expect(wrapper.get('img').classes()).toContain('is-ready')
+      expect(wrapper.get('.el-image').classes()).toContain('is-ready')
       expect(wrapper.text()).not.toContain('图片无法解码')
     },
   )
@@ -203,11 +203,11 @@ describe('鉴权图片生命周期', () => {
       expect(revokeObjectURL).toHaveBeenCalledWith('blob:old')
       expect(wrapper.get('img').attributes('src')).toBe('blob:new')
       expect(wrapper.get('img').attributes('alt')).toBe('new')
-      expect(wrapper.get('img').classes()).not.toContain('is-ready')
+      expect(wrapper.get('.el-image').classes()).not.toContain('is-ready')
       expect(wrapper.attributes('aria-busy')).toBe('true')
       expect(wrapper.text()).not.toContain('图片无法解码')
       await wrapper.get('img').trigger('load')
-      expect(wrapper.get('img').classes()).toContain('is-ready')
+      expect(wrapper.get('.el-image').classes()).toContain('is-ready')
     },
   )
 

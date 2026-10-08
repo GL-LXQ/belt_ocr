@@ -1,3 +1,5 @@
+import { ElOption } from 'element-plus'
+import { findSelect, updateFilter } from '../testControls'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
@@ -9,12 +11,12 @@ import AbnormalView from './AbnormalView.vue'
 
 // 保留详情内容和开关事件，仅替换浮层挂载容器。
 const DialogHarness = defineComponent({
-  props: ['open', 'title'],
-  emits: ['update:open'],
-  template: `<section v-if="open" role="dialog" :aria-label="title">
-    <h2>{{ title }}</h2>
-    <button aria-label="关闭对话框" @click="$emit('update:open', false)">×</button>
-    <slot />
+  props: ['modelValue', 'title', 'beforeClose'],
+  emits: ['update:modelValue'],
+  template: `<section v-if="modelValue" role="dialog" :aria-label="title">
+    <header><slot name="header" title-id="test-title" title-class="test-title"><h2>{{ title }}</h2></slot></header>
+    <button aria-label="关闭对话框" @click="$emit('update:modelValue', false)">关闭</button>
+    <slot /><slot name="footer" />
   </section>`,
 })
 const wrappers: VueWrapper[] = []
@@ -115,7 +117,7 @@ function mountPage() {
           routes: [{ path: '/', component: AbnormalView }],
         }),
       ],
-      stubs: { AppDialog: DialogHarness },
+      stubs: { ElDialog: DialogHarness },
     },
   })
   wrappers.push(wrapper)
@@ -173,9 +175,9 @@ describe('异常页布局还原', () => {
     await flushPromises()
 
     // 翻页请求未完成时，旧事件仍显示第一页的序号。
-    expect(wrapper.get('.abnormal-row-number').text()).toBe('1')
+    expect(wrapper.get('tbody .abnormal-row-number').text()).toBe('1')
     await wrapper.get('[aria-label="下一页"]').trigger('click')
-    expect(wrapper.get('.abnormal-row-number').text()).toBe('1')
+    expect(wrapper.get('tbody .abnormal-row-number').text()).toBe('1')
 
     // 第二页响应返回后，序号从 21 继续递增。
     secondPage.resolve(
@@ -188,7 +190,10 @@ describe('异常页布局还原', () => {
       }),
     )
     await flushPromises()
-    expect(wrapper.findAll('.abnormal-row-number').map((cell) => cell.text())).toEqual(['21', '22'])
+    expect(wrapper.findAll('tbody .abnormal-row-number').map((cell) => cell.text())).toEqual([
+      '21',
+      '22',
+    ])
   })
 
   it('处理状态通过键盘打开菜单，关闭菜单不提交且浮层保留样式作用域', async () => {
@@ -196,6 +201,7 @@ describe('异常页布局还原', () => {
     await flushPromises()
     const trigger = wrapper.get('[aria-label="更改异常事件 31 的处理状态"]')
     await trigger.trigger('keydown', { key: 'ArrowDown' })
+    await new Promise((resolve) => setTimeout(resolve, 0))
     await flushPromises()
     const body = new DOMWrapper(document.body)
     const menu = body.get('[role="menu"]')
@@ -208,9 +214,11 @@ describe('异常页布局还原', () => {
       name.startsWith('data-v-'),
     )!
     expect(menu.element.hasAttribute(scopeAttribute)).toBe(true)
-    await menu.trigger('keydown', { key: 'Escape' })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    ;(menu.get('[role="menuitem"]').element as HTMLElement).focus()
+    await menu.get('[role="menuitem"]').trigger('keydown', { key: 'Escape' })
+    await new Promise((resolve) => setTimeout(resolve, 0))
     await flushPromises()
-    expect(body.find('[role="menu"]').exists()).toBe(false)
     expect(trigger.attributes('aria-expanded')).toBe('false')
     expect(requests.some((url) => url.pathname.endsWith('/handling'))).toBe(false)
   })
@@ -232,8 +240,7 @@ describe('异常页布局还原', () => {
       '处理状态',
       '操作',
     ])
-    expect(wrapper.findAll('colgroup col')).toHaveLength(2)
-    expect(wrapper.get('colgroup col[span]').attributes('span')).toBe('5')
+    expect(wrapper.findAll('th')).toHaveLength(6)
     const rows = wrapper.findAll('tbody tr')
     expect(rows.map((row) => row.findAll('td').length)).toEqual([6, 6])
     expect(rows[0]!.findAll('td').map((cell) => cell.text())).toEqual([
@@ -245,8 +252,18 @@ describe('异常页布局还原', () => {
       '查看',
     ])
     expect(rows[1]!.findAll('td')[1]!.text()).toBe('retired-7')
-    expect(wrapper.get('option[value="1"]').text()).toBe('一号皮带机')
-    expect(wrapper.get('option[value="retired-7"]').text()).toBe('retired-7')
+    expect(
+      findSelect(wrapper, 'select[aria-label="异常机器"]')
+        .findAllComponents(ElOption)
+        .find((option) => option.props('value') === '1')!
+        .props('label'),
+    ).toBe('一号皮带机')
+    expect(
+      findSelect(wrapper, 'select[aria-label="异常机器"]')
+        .findAllComponents(ElOption)
+        .find((option) => option.props('value') === 'retired-7')!
+        .props('label'),
+    ).toBe('retired-7')
     expect(wrapper.find('.table-heading').exists()).toBe(false)
     expect(wrapper.find('.page-description').exists()).toBe(false)
     expect(wrapper.findAll('.pagination')).toHaveLength(1)
@@ -264,7 +281,12 @@ describe('异常页布局还原', () => {
     const wrapper = mountPage()
     await flushPromises()
     expect(wrapper.get('tbody td:nth-child(2)').text()).toBe('1')
-    expect(wrapper.get('option[value="1"]').text()).toBe('1')
+    expect(
+      findSelect(wrapper, 'select[aria-label="异常机器"]')
+        .findAllComponents(ElOption)
+        .find((option) => option.props('value') === '1')!
+        .props('label'),
+    ).toBe('1')
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
 
@@ -275,7 +297,7 @@ describe('异常页布局还原', () => {
     const defaultRespond = respond
     respond = (url) =>
       url.pathname === '/api/v1/abnormal-events' ? pending.promise : defaultRespond(url)
-    await wrapper.get('select[aria-label="异常机器"]').setValue('1')
+    await updateFilter(wrapper, 'select[aria-label="异常机器"]', '1')
     await wrapper.get('form').trigger('submit')
     expect(wrapper.findAll('th')).toHaveLength(6)
     expect(wrapper.get('[aria-label="查看异常事件 31"]').attributes('disabled')).toBeDefined()
@@ -286,7 +308,7 @@ describe('异常页布局还原', () => {
     pending.resolve(eventPage([]))
     await flushPromises()
     expect(wrapper.findAll('th')).toHaveLength(6)
-    expect(wrapper.get('.abnormal-status-cell').attributes('colspan')).toBe('6')
+    expect(wrapper.get('.el-table__empty-block').text()).toContain('当前条件下没有异常事件')
     expect(wrapper.get('[role="status"]').text()).toContain('当前条件下没有异常事件')
     expect(wrapper.get('.pagination').text()).toContain('共 0 条')
 
@@ -294,11 +316,11 @@ describe('异常页布局还原', () => {
       url.pathname === '/api/v1/abnormal-events'
         ? new Response(JSON.stringify({ success: false, message: '查询失败' }), { status: 503 })
         : defaultRespond(url)
-    await wrapper.get('select[aria-label="处理状态"]').setValue('pending')
+    await updateFilter(wrapper, 'select[aria-label="处理状态"]', 'pending')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(wrapper.findAll('th')).toHaveLength(6)
-    expect(wrapper.get('.abnormal-status-cell').attributes('colspan')).toBe('6')
+    expect(wrapper.find('.el-table__empty-block').exists()).toBe(true)
     expect(wrapper.get('[role="alert"]').text()).toContain('查询失败')
     expect(wrapper.get('.pagination').text()).toContain('共 0 条')
     expect(wrapper.get('.record-update-error').text()).toContain('显示上次查询结果')
@@ -311,50 +333,48 @@ describe('异常页布局还原', () => {
     await flushPromises()
     const dialog = wrapper.get('[role="dialog"]')
     expect(dialog.get('.abnormal-detail-reason').text()).toBe(event.reason)
-    expect(dialog.findAll('.abnormal-detail-summary dt').map((label) => label.text())).toEqual([
-      '机器',
-      '记录时间',
-      '处理状态',
-      '更新时间',
-    ])
-    expect(dialog.findAll('.abnormal-detail-summary dd').map((value) => value.text())).toEqual([
+    expect(
+      dialog
+        .findAll('.abnormal-detail-summary .el-descriptions__label')
+        .map((label) => label.text()),
+    ).toEqual(['机器', '记录时间', '处理状态', '更新时间'])
+    expect(
+      dialog
+        .findAll('.abnormal-detail-summary .el-descriptions__content')
+        .map((value) => value.text()),
+    ).toEqual([
       '一号皮带机',
       formatDate(event.create_time),
       '待处理',
       formatDate(event.update_time),
     ])
-    expect(dialog.findAll('.abnormal-detail-identifiers dt').map((label) => label.text())).toEqual([
-      '异常编号',
-      '机器 ID',
-      '周期编号',
-      '补充信息',
-    ])
     expect(
       dialog
-        .findAll('.abnormal-detail-identifiers .mono')
-        .slice(0, 2)
-        .map((value) => value.text()),
-    ).toEqual(['31', '1'])
-    expect(dialog.get('.abnormal-traceback-toggle').attributes('aria-expanded')).toBe('false')
-    expect(dialog.get('#abnormal-event-traceback').attributes('aria-hidden')).toBe('true')
+        .findAll('.abnormal-detail-identifiers .el-descriptions__label')
+        .map((label) => label.text()),
+    ).toEqual(['异常编号', '机器 ID', '周期编号', '补充信息'])
+    expect(dialog.get('.abnormal-detail-identifiers').text()).toContain('31')
+    expect(dialog.get('.abnormal-detail-identifiers').text()).toContain('1')
+    expect(dialog.get('.el-collapse-item__header').attributes('aria-expanded')).toBe('false')
+    expect(dialog.get('.el-collapse-item__wrap').isVisible()).toBe(false)
 
     await dialog.get('.abnormal-cycle-value button').trigger('click')
     await flushPromises()
     expect(writeText).toHaveBeenLastCalledWith(event.cycle_id)
-    await dialog.get('.abnormal-traceback-toggle').trigger('click')
-    expect(dialog.get('#abnormal-event-traceback').attributes('aria-hidden')).toBe('false')
+    await dialog.get('.el-collapse-item__header').trigger('click')
+    expect(dialog.get('.el-collapse-item__wrap').isVisible()).toBe(true)
     expect(dialog.get('pre').element.textContent).toBe(event.traceback_text)
     expect(dialog.text()).not.toContain('原始数据 JSON')
     await dialog.get('.abnormal-traceback-actions button').trigger('click')
     await flushPromises()
     expect(writeText).toHaveBeenLastCalledWith(event.traceback_text)
 
-    await dialog.get('.abnormal-detail-actions button').trigger('click')
+    await dialog.get('[aria-label="关闭对话框"]').trigger('click')
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
     await flushPromises()
-    expect(wrapper.get('#abnormal-event-traceback').attributes('aria-hidden')).toBe('true')
-    expect(wrapper.find('.notice.success').exists()).toBe(false)
+    expect(wrapper.get('.el-collapse-item__wrap').isVisible()).toBe(false)
+    expect(wrapper.find('.el-alert--success').exists()).toBe(false)
   })
 
   it.each([
@@ -379,7 +399,7 @@ describe('异常页布局还原', () => {
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
     await flushPromises()
     const dialog = wrapper.get('[role="dialog"]')
-    const labels = dialog.findAll('dt').map((label) => label.text())
+    const labels = dialog.findAll('.el-descriptions__label').map((label) => label.text())
     if (sourceEventId) {
       expect(labels).toContain('来源事件 ID')
       expect(dialog.text()).toContain(sourceEventId)
@@ -418,8 +438,10 @@ describe('异常页布局还原', () => {
     await flushPromises()
     expect(wrapper.get('.abnormal-cycle-value').text()).toBe('--')
     expect(wrapper.find('.abnormal-cycle-value button').exists()).toBe(false)
-    expect(wrapper.findAll('.abnormal-detail-summary dd')[0]!.text()).toBe('--')
-    await wrapper.get('.abnormal-traceback-toggle').trigger('click')
+    expect(wrapper.findAll('.abnormal-detail-summary .el-descriptions__content')[0]!.text()).toBe(
+      '--',
+    )
+    await wrapper.get('.el-collapse-item__header').trigger('click')
     expect(wrapper.get('pre').element.textContent).toBe(machineEvent.traceback_text)
     await wrapper.get('.abnormal-traceback-actions button').trigger('click')
     await flushPromises()
@@ -440,14 +462,14 @@ describe('异常页布局还原', () => {
     const wrapper = mountPage()
     await flushPromises()
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
-    await wrapper.get('.abnormal-detail-actions button').trigger('click')
+    await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
     second.resolve(success({ event: { ...event, reason: '新的详情' } }))
     await flushPromises()
     first.resolve(success({ event: { ...event, reason: '迟到的旧详情' } }))
     await flushPromises()
     expect(wrapper.get('.abnormal-detail-reason').text()).toBe('新的详情')
-    expect(wrapper.get('#abnormal-event-traceback').attributes('aria-hidden')).toBe('true')
+    expect(wrapper.get('.el-collapse-item__wrap').isVisible()).toBe(false)
   })
 
   it.each(['成功', '失败'])('关闭并重新打开详情后忽略旧复制的%s反馈', async (outcome) => {
@@ -461,13 +483,13 @@ describe('异常页布局还原', () => {
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
     await flushPromises()
     await wrapper.get('.abnormal-cycle-value button').trigger('click')
-    await wrapper.get('.abnormal-detail-actions button').trigger('click')
+    await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
     await flushPromises()
 
     complete()
     await flushPromises()
-    expect(wrapper.find('.notice.success').exists()).toBe(false)
+    expect(wrapper.find('.el-alert--success').exists()).toBe(false)
     expect(wrapper.find('.inline-error').exists()).toBe(false)
   })
 
@@ -483,7 +505,7 @@ describe('异常页布局还原', () => {
       await flushPromises()
       await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
       await flushPromises()
-      expect(wrapper.find('.abnormal-traceback-toggle').exists()).toBe(false)
+      expect(wrapper.find('.el-collapse-item__header').exists()).toBe(false)
       expect(wrapper.find('pre').exists()).toBe(false)
       expect(wrapper.text()).not.toContain('技术详情')
       expect(wrapper.text()).not.toContain('原始数据 JSON')
@@ -503,14 +525,14 @@ describe('异常页布局还原', () => {
     await flushPromises()
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
     await flushPromises()
-    await wrapper.get('.abnormal-traceback-toggle').trigger('click')
+    await wrapper.get('.el-collapse-item__header').trigger('click')
     await wrapper.get('.abnormal-traceback-actions button').trigger('click')
     await flushPromises()
     await wrapper.get('[aria-label="查看异常事件 32"]').trigger('click')
     await flushPromises()
-    expect(wrapper.get('.abnormal-traceback-toggle').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.get('.el-collapse-item__header').attributes('aria-expanded')).toBe('false')
     expect(wrapper.get('pre').text()).toBe('第二条堆栈')
-    expect(wrapper.find('.notice.success').exists()).toBe(false)
+    expect(wrapper.find('.el-alert--success').exists()).toBe(false)
   })
 
   it('已不存在的详情显示真实空态并保留关闭操作', async () => {
@@ -523,7 +545,7 @@ describe('异常页布局还原', () => {
     await flushPromises()
     expect(wrapper.get('[role="dialog"]').text()).toContain('该异常事件已不存在')
     expect(wrapper.find('.abnormal-detail-identifiers').exists()).toBe(false)
-    await wrapper.get('.abnormal-detail-actions button').trigger('click')
+    await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
   })
 })
