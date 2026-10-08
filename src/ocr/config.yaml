@@ -15,13 +15,15 @@ ocr:
   text_det_unclip_ratio: 1.5
 roi:
   enabled: true
-  x: 8
-  y: 417
-  w: 986
-  h: 127
-  reference_width: 1000
-  reference_height: 750
-  resize_to_reference: true
+  # 按相机当前输出图片的原始像素坐标裁剪。
+  x: 0
+  y: 380
+  w: 1280
+  h: 224
+  # 确认 MVS 当前输出尺寸后填写宽高，启用尺寸检查。
+  reference_width: null
+  reference_height: null
+  resize_to_reference: false
   scale_if_size_changes: false
 preprocess:
   enabled: true
