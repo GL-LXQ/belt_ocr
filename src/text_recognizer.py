@@ -328,7 +328,7 @@ class TextRecognizer:
         cycle_frames: tuple[CycleFrame, ...],
         qualified_frames: tuple[CycleFrame, ...],
     ) -> OCRResult:
-        """识别合格帧，并生成最终文字和证据图片。
+        """识别合格帧，并生成最终文字、原始置信度和证据图片。
 
         Args:
             ocr_process: 本轮独占的 OCR Worker。
@@ -364,6 +364,7 @@ class TextRecognizer:
                     line_frame_ids=(("capture-1",),),  # 文字对应的证据帧 ID
                     review_frames=(),  # 正常结果没有待复核图片
                     review_reason=None,  # 正常结果没有复核原因
+                    recognized_confidences=(0.95,),  # 与最终文字逐项对应的原始置信度
                 )
         """
 
@@ -406,12 +407,13 @@ class TextRecognizer:
             for frame, image_result in zip(qualified_frames, image_results)
         ]
 
-        # 根据全部 OCR 结果选出最终文字、证据图片和对应的 frame_id。
+        # 根据全部 OCR 结果选出最终文字、置信度及证据关联。
         (
             recognized_lines,
             selected_frames,
             line_frame_ids,
             review_reason,
+            recognized_confidences,
         ) = self.generate_final_text_and_images(frame_results, qualified_frames)
 
         # 没有选出最终文字时，将本轮全部周期帧留给人工复核。
@@ -436,6 +438,7 @@ class TextRecognizer:
             line_frame_ids=line_frame_ids,
             review_frames=cycle_frames if review_reason else (),
             review_reason=review_reason,
+            recognized_confidences=recognized_confidences,
         )
 
     def select_qualified_frames(
@@ -541,8 +544,9 @@ class TextRecognizer:
         tuple[CycleFrame, ...],
         tuple[tuple[str, ...], ...],
         str | None,
+        tuple[float, ...],
     ]:
-        """按 20、8、3、2 字符类别选出最终文字，并确定对应的证据图片。
+        """按 20、8、3、2 字符类别选出最终文字、原始置信度及证据图片。
 
         处理规则：先将文字统一转成大写，并去掉所有空白。
         20 字符不限制格式；3、2 字符必须全部是数字；8 字符必须是前 7 位数字加 1 位字母。
@@ -583,6 +587,7 @@ class TextRecognizer:
                     ),
                     (("capture-1",),),  # 与文字逐项对应的证据帧 ID
                     "没有可靠的 20 位文字",  # 合并后的人工复核原因
+                    (0.95,),  # 与最终文字逐项对应的原始置信度
                 )
         """
         # 低于该置信度的文字不进入最终结果。
@@ -728,6 +733,9 @@ class TextRecognizer:
             candidate["recognized_text"] for candidate in selected_candidates
         )
 
+        # 按同一候选顺序保留每条文字的原始置信度。
+        recognized_confidences = tuple(float(candidate["confidence"]) for candidate in selected_candidates)
+
         # 为每条最终文字记录对应的证据 frame_id。
         line_frame_ids = tuple(
             (candidate["evidence_frame_id"],) for candidate in selected_candidates
@@ -744,12 +752,13 @@ class TextRecognizer:
         # 合并本轮需要人工复核的原因。
         review_reason = "；".join(review_reasons) or None
 
-        # 返回正式识别文字、证据图片、文字对应的 frame_id 和复核原因。
+        # 返回最终文字、证据关联、复核原因及逐条置信度。
         return (
             recognized_lines,
             selected_frames,
             line_frame_ids,
             review_reason,
+            recognized_confidences,
         )
 
     def _select_reliable_candidates(

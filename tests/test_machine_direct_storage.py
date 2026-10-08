@@ -2169,6 +2169,71 @@ async def test_no_qualified_frames_complete_without_ocr_lock(tmp_path, caplog) -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recognized_lines,confidences,expected_details", [
+    (("2926215C", "2926216C", "003"), (0.95123, 0.93876, 0.991), "[2926215C(0.951), 2926216C(0.939), 003(0.991)]"),
+    ((), (), "[]"),
+    (("003", "12"), (0.991,), "[003(0.991), 12(未提供)]"),
+    (("003",), (0.991, 0.88), "[003(0.991)]"),
+    (("003", "12"), (), "[003(未提供), 12(未提供)]"),
+    (("003", "12"), None, "[003(未提供), 12(未提供)]"),
+])
+async def test_ocr_completed_log_preserves_text_and_confidence(
+    tmp_path,
+    caplog,
+    recognized_lines,
+    confidences,
+    expected_details,
+) -> None:
+    """确认识别完成日志保留全部终选文字并兼容缺失置信度的结果。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+        caplog: pytest 捕获的日志。
+        recognized_lines: 按终选顺序排列的文字。
+        confidences: 对应分数，None 表示旧对象没有置信度字段。
+        expected_details: 日志中预期的文字及置信度列表。
+
+    Returns:
+        返回示例：
+            None  # 单条 INFO 日志和原始结果事件已核对
+    """
+    # 建立周期并准备新旧两种 OCR 结果。
+    evidence_frame = create_frame("session-1", "frame-1", b"image-one")
+    machine, database, cycle, _, _ = create_machine(tmp_path, (evidence_frame,))
+    result = OCRResult(recognized_lines, (), (), recognized_confidences=confidences or ())
+    if confidences is None:
+        result = SimpleNamespace(recognized_lines=recognized_lines)
+
+    # 使用受控结果运行现有识别主流程。
+    recognizer = create_test_recognizer()
+    recognizer.prepare_frames_for_ocr = Mock(return_value=((evidence_frame,), (evidence_frame,)))
+    recognizer.recognize_qualified_frames = Mock(return_value=result)
+    machine.text_recognizer = recognizer
+    machine.publish_event = AsyncMock()
+    caplog.set_level(logging.INFO)
+    try:
+        await machine.run_ocr_pipeline(cycle, (evidence_frame.camera_frame,))
+
+        # 核对只有一条识别完成日志且原有信息完整。
+        completed_logs = [record for record in caplog.records if record.getMessage().startswith("OCR识别完成")]
+        assert len(completed_logs) == 1
+        assert completed_logs[0].levelno == logging.INFO
+        message = completed_logs[0].getMessage()
+        assert f"machine_id=1 cycle_id={cycle.cycle_id}，识别 {len(recognized_lines)} 条，耗时 " in message
+        assert message.endswith(f" ms，文字及置信度：{expected_details}")
+
+        # 核对日志格式化后仍发送原始 OCR 完成结果。
+        machine.publish_event.assert_awaited_once()
+        event = machine.publish_event.await_args.args[0]
+        assert event.event_type == EventType.OCR_COMPLETED
+        assert event.payload is result
+    finally:
+        # 关闭测试识别器和数据库。
+        await recognizer.close_async()
+        database.close()
+
+
+@pytest.mark.asyncio
 async def test_invalid_cycle_after_preparation_skips_ocr(tmp_path: Path) -> None:
     """确认预处理结束后失效的周期不进入共享资源等待。
 

@@ -449,12 +449,13 @@ def test_final_text_keeps_category_order_after_normalization() -> None:
     """
     # 按不同于最终顺序的顺序提供四类原始文字。
     model_texts = ("1\u30002", "2\t15", "2926 215c", "abcd 1234567890123456")
+    model_confidences = (0.91234, 0.93456, 0.95678, 0.97891)
     model_lines = [
         {
             "text": model_text,
-            "confidence": 0.95,
+            "confidence": confidence,
         }
-        for model_text in model_texts
+        for model_text, confidence in zip(model_texts, model_confidences)
     ]
     result = recognize_model_lines(model_lines)
 
@@ -466,6 +467,7 @@ def test_final_text_keeps_category_order_after_normalization() -> None:
         "12",
     )
     assert tuple(map(len, result.recognized_lines)) == (20, 8, 3, 2)
+    assert result.recognized_confidences == (0.97891, 0.95678, 0.93456, 0.91234)
 
     # 核对每条文字的证据和正常复核状态。
     assert result.line_frame_ids == (("capture-1-1",),) * 4
@@ -572,6 +574,12 @@ def test_consecutive_candidates_keep_text_evidence_and_review_order(
     if include_two_character_text:
         expected_lines += ("12",)
     assert result.recognized_lines == expected_lines
+
+    # 核对各编号保留自身终选分数，不使用共同证据帧的分数。
+    expected_confidences = (0.95, 0.96, 0.92, 0.90, 0.95)
+    if include_two_character_text:
+        expected_confidences += (0.95,)
+    assert result.recognized_confidences == expected_confidences
 
     # 核对连续编号共用去重后最高置信度候选所在的证据帧。
     expected_frame_ids = (
@@ -722,10 +730,58 @@ def test_no_final_text_combines_review_reasons() -> None:
 
     # 核对无文字时的证据图片和复核原因。
     assert result.recognized_lines == ()
+    assert result.recognized_confidences == ()
     assert len(result.review_frames) == 1
     assert "没有可靠的 20 位文字" in result.review_reason
     assert "没有可靠的 8 位文字" in result.review_reason
     assert "没有最终文字" in result.review_reason
+
+
+@pytest.mark.parametrize("recognized_text", ["12345678901234567890", "2926215C", "003", "12"])
+def test_duplicate_text_preserves_winning_confidence(recognized_text: str) -> None:
+    """确认同一文字的多个候选只保留最终入选候选的原始分数。
+
+    Args:
+        recognized_text: 当前测试类别的有效文字。
+
+    Returns:
+        返回示例：
+            None  # 最终文字及其未舍入的置信度已核对
+    """
+    # 为同一文字提供不同置信度的候选。
+    model_lines = [
+        {
+            "text": recognized_text,
+            "confidence": confidence,
+        }
+        for confidence in (0.81, 0.96789, 0.92)
+    ]
+    result = recognize_model_lines(model_lines)
+
+    # 核对最高分候选的原始置信度与最终文字对应。
+    assert result.recognized_lines == (recognized_text,)
+    assert result.recognized_confidences == (0.96789,)
+
+
+def test_no_qualified_frames_preserves_empty_confidences() -> None:
+    """确认没有合格图片时置信度为空且继续人工复核。
+
+    Args:
+        无外部参数。
+
+    Returns:
+        返回示例：
+            None  # 空文字、空置信度和复核原因已核对
+    """
+    # 使用识别流程生成的原始帧构造无合格图片结果。
+    cycle_frames = recognize_model_lines([]).review_frames
+    result = create_test_recognizer().create_no_qualified_frames_result(cycle_frames)
+
+    # 核对空结果保留原有人工复核行为。
+    assert result.recognized_lines == ()
+    assert result.recognized_confidences == ()
+    assert result.review_frames == cycle_frames
+    assert result.review_reason == "初筛后没有合格图片"
 
 
 def test_model_result_count_mismatch_raises_processing_error() -> None:

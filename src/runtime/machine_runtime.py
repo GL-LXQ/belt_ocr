@@ -1676,13 +1676,26 @@ class MachineRuntime:
                         )
                         raise
 
-                    # OCR 完成后记录本次识别耗时。
+                    # 读取最终置信度，旧对象缺失字段时使用空元组。
+                    recognized_confidences = getattr(result, "recognized_confidences", ())
+                    text_confidence_items = []
+
+                    # 按文字顺序格式化分数，缺失分数时标记未提供。
+                    for line_index, recognized_text in enumerate(result.recognized_lines):
+                        confidence_text = (
+                            f"{recognized_confidences[line_index]:.3f}"
+                            if line_index < len(recognized_confidences) else "未提供"
+                        )
+                        text_confidence_items.append(f"{recognized_text}({confidence_text})")
+
+                    # OCR 完成后记录识别耗时和每条最终文字的置信度。
                     logger.info(
-                        "OCR识别完成 machine_id=%s cycle_id=%s，识别 %s 条，耗时 %.0f ms",
+                        "OCR识别完成 machine_id=%s cycle_id=%s，识别 %s 条，耗时 %.0f ms，文字及置信度：[%s]",
                         cycle.machine_id,
                         cycle.cycle_id,
                         len(result.recognized_lines),
                         (time.monotonic() - processing_started) * 1000,
+                        ", ".join(text_confidence_items),
                     )
                     event_type, payload = EventType.OCR_COMPLETED, result
         except OcrAbortedError:
