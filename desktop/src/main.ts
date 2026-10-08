@@ -3,7 +3,6 @@ import { createRouter, createWebHashHistory } from 'vue-router'
 import App from './App.vue'
 import RealtimeView from './views/RealtimeView.vue'
 import HistoryView from './views/HistoryView.vue'
-import OverviewView from './views/OverviewView.vue'
 import AbnormalView from './views/AbnormalView.vue'
 import MachinesView from './views/MachinesView.vue'
 import ConfigurationView from './views/ConfigurationView.vue'
@@ -16,11 +15,6 @@ const router = createRouter({
       path: '/history',
       component: HistoryView,
       meta: { title: '历史记录', eyebrow: 'CYCLE ARCHIVE' },
-    },
-    {
-      path: '/overview',
-      component: OverviewView,
-      meta: { title: '数据总览', eyebrow: 'PRODUCTION OVERVIEW' },
     },
     {
       path: '/abnormal',

@@ -7,7 +7,6 @@ import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-uti
 import App from './App.vue'
 import RealtimeView from './views/RealtimeView.vue'
 import HistoryView from './views/HistoryView.vue'
-import OverviewView from './views/OverviewView.vue'
 import AbnormalView from './views/AbnormalView.vue'
 import MachinesView from './views/MachinesView.vue'
 import ConfigurationView from './views/ConfigurationView.vue'
@@ -48,11 +47,6 @@ const routes = [
     path: '/history',
     component: HistoryView,
     meta: { title: '历史记录', eyebrow: 'CYCLE ARCHIVE' },
-  },
-  {
-    path: '/overview',
-    component: OverviewView,
-    meta: { title: '数据总览', eyebrow: 'PRODUCTION OVERVIEW' },
   },
   {
     path: '/abnormal',
@@ -173,32 +167,6 @@ afterEach(() => {
 })
 
 describe('共享页面标题和导航', () => {
-  it('后端未连接时可查看演示总览，其他页面继续显示连接面板', async () => {
-    native.isTauri.mockReturnValue(false)
-    fetchMock.mockRejectedValueOnce(new Error('本地服务未连接'))
-    const { wrapper, router } = await mountApp('/overview')
-
-    // 独立展示总览并保留固定演示来源。
-    expect(wrapper.findComponent(OverviewView).exists()).toBe(true)
-    expect(wrapper.find('.startup-panel').exists()).toBe(false)
-    expect(wrapper.get('[data-metric="cycles"] strong').text()).toBe('1,284')
-    expect(wrapper.get('.demo-label').text()).toBe('演示数据')
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/state')
-
-    // 切换到历史页面后恢复原有连接要求。
-    await router.push('/history')
-    await flushPromises()
-    expect(wrapper.findComponent(HistoryView).exists()).toBe(false)
-    expect(wrapper.find('.startup-panel').exists()).toBe(true)
-
-    // 返回总览后仍不请求业务列表或统计。
-    await router.push('/overview')
-    await flushPromises()
-    expect(wrapper.findComponent(OverviewView).exists()).toBe(true)
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-  })
-
   it('公共样式统一桌面和窄屏标题间距，实时页不再覆盖位置', () => {
     const stylesheet = readFileSync(resolve(process.cwd(), 'src/style.css'), 'utf8')
     const appSource = readFileSync(resolve(process.cwd(), 'src/App.vue'), 'utf8')
@@ -233,12 +201,8 @@ describe('共享页面标题和导航', () => {
     expect(wrapper.findComponent(route.component).exists()).toBe(true)
     expect(wrapper.findAll('h1')).toHaveLength(1)
     expect(wrapper.get('main > header h1').text()).toBe(route.meta.title)
-    if (route.path === '/overview') {
-      expect(wrapper.get('.page-heading .workspace-chip').text()).toBe('第一阶段 · 静态演示')
-    } else {
-      expect(wrapper.get('.page-heading .workspace-chip').text()).toBe('监测未运行')
-      expect(wrapper.get('.page-heading .connection-pill').text()).toBe('实时连接')
-    }
+    expect(wrapper.get('.page-heading .workspace-chip').text()).toBe('监测未运行')
+    expect(wrapper.get('.page-heading .connection-pill').text()).toBe('实时连接')
 
     // 删除冗余文字的同时删除原顶栏节点，释放页面上方空间。
     expect(wrapper.find('.topbar').exists()).toBe(false)
@@ -250,7 +214,7 @@ describe('共享页面标题和导航', () => {
 
   it('通过侧栏切换所有页面，返回和前进同步主标题与选中项', async () => {
     const { wrapper, router } = await mountApp()
-    expect(wrapper.get('nav[aria-label="主导航"]').findAll('a')).toHaveLength(6)
+    expect(wrapper.get('nav[aria-label="主导航"]').findAll('a')).toHaveLength(5)
     expect(wrapper.find('nav a[href="/images"]').exists()).toBe(false)
     const selection = wrapper.get('.nav-selection').element
 
