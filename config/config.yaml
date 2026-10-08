@@ -7,7 +7,7 @@ application:
   recovery_database_path: ../runtime/measurements.recovery.sqlite3  # 运行库路径，保存异常事件审计
   evidence_directory: ../runtime/evidence  # 证据图片根目录
 
-  shutdown_timeout_ms: 10000  # 退出收尾期限，毫秒
+  shutdown_timeout_ms: 30000  # 正常停止等待后台周期的总期限，毫秒
 
 # 相机 SDK 目录与单轮采集参数。
 camera:

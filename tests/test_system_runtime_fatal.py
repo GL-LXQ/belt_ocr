@@ -70,7 +70,6 @@ async def test_shutdown_log_describes_pending_cycles(
         runtime.application_exit_requested.set()
     elif stop_mode == "failure":
         runtime.failure = RuntimeError("测试故障")
-        runtime.application_exit_requested.set()
 
     # 执行两次停止并核对只输出一份停止上下文。
     caplog.set_level(logging.INFO)
