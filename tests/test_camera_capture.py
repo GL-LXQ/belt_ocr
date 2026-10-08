@@ -106,6 +106,13 @@ def test_single_empty_frame_does_not_end_capture() -> None:
     assert result.frames == (camera_frame,)
     assert result.statistics["received_frame_count"] == 1
     assert sdk_camera.read_frame.call_count == 2
+    assert result.statistics["read_call_count"] == 2
+    assert result.statistics["empty_read_count"] == 1
+    assert result.statistics["first_frame_number"] is None
+    assert result.statistics["last_frame_number"] is None
+    assert result.statistics["frame_number_gap_count"] == 0
+    assert result.statistics["possible_missing_frame_count"] == 0
+    assert result.statistics["max_frame_interval_ms"] is None
     sdk_camera.stop_grabbing.assert_called_once()
 
 
@@ -371,23 +378,42 @@ async def test_capture_cleanup_keeps_error_classification(
     assert not camera.available
 
 
-def test_capture_startup_timings_preserve_original_deadline(monkeypatch):
+@pytest.mark.parametrize("last_returned_at, stopped_at", [(11.0, 11.016), (11.022, 14.062)])
+@pytest.mark.parametrize(
+    "frame_numbers, gap_count, missing_count, nonincreasing_count",
+    [((1001, 1002), 0, 0, 0), ((1001, 1005), 1, 3, 0), ((1001, 1), 0, 0, 1), ((1001, 1001), 0, 0, 1)],
+)
+def test_capture_startup_timings_preserve_original_deadline(
+    monkeypatch,
+    last_returned_at,
+    stopped_at,
+    frame_numbers,
+    gap_count,
+    missing_count,
+    nonincreasing_count,
+):
     """用固定阶段时间验证启动统计、原截止时间和帧顺序。
 
     Args:
         monkeypatch: 替换采集模块时钟的工具。
+        last_returned_at: 最后一次取帧返回时间。
+        stopped_at: 停止取流完成时间。
+        frame_numbers: 本轮 SDK 帧编号。
+        gap_count: 预期疑似跳号次数。
+        missing_count: 预期疑似缺口数量。
+        nonincreasing_count: 预期编号不递增次数。
 
     Returns:
         None  # 五项启动统计、原始帧顺序和 FPS 均符合预期
     """
     clock = Mock(return_value=10.02)
     monkeypatch.setattr("src.camera.camera.time", SimpleNamespace(monotonic=clock))
-    frames = (object(), object())
-    readings = iter(((10.15, None), (10.35, frames[0]), (11.0, frames[1])))
+    frames = tuple(SimpleNamespace(frame_number=number) for number in frame_numbers)
+    readings = iter(((10.15, None), (10.35, frames[0]), (last_returned_at, frames[1])))
     sdk_camera = SimpleNamespace(
         received_frame_count=0,
         start_grabbing=Mock(side_effect=lambda: setattr(clock, "return_value", 10.05)),
-        stop_grabbing=Mock(side_effect=lambda: setattr(clock, "return_value", 11.016)),
+        stop_grabbing=Mock(side_effect=lambda: setattr(clock, "return_value", stopped_at)),
     )
 
     def read_frame(stop_requested, timeout_ms):
@@ -399,7 +425,9 @@ def test_capture_startup_timings_preserve_original_deadline(monkeypatch):
 
         Returns:
             None  # 尚未收到有效帧
-            object()  # 本次收到的原始帧
+            SimpleNamespace(
+                frame_number=1001,  # 本次收到的 SDK 帧编号
+            )
         """
         assert not stop_requested.is_set()
         assert timeout_ms == 50
@@ -420,15 +448,28 @@ def test_capture_startup_timings_preserve_original_deadline(monkeypatch):
 
     # 首帧计时包含第一次无帧等待，不会被第二张图片覆盖。
     assert result.statistics == pytest.approx({
-        "capture_duration_seconds": 1.016,
+        "capture_duration_seconds": stopped_at - 10.0,
         "received_frame_count": 2,
         "retained_frame_count": 2,
-        "actual_frame_rate_fps": 2 / 1.016,
+        "actual_frame_rate_fps": 2 / (stopped_at - 10.0),
         "capture_thread_wait_ms": 20.0,
         "sdk_prepare_ms": 30.0,
         "first_frame_wait_ms": 300.0,
         "start_to_first_frame_ms": 350.0,
         "remaining_capture_window_ms": 950.0,
+        "read_loop_finished_ms": (last_returned_at - 10.0) * 1000,
+        "read_loop_overrun_ms": (last_returned_at - 11.0) * 1000,
+        "stop_grabbing_ms": (stopped_at - last_returned_at) * 1000,
+        "read_call_count": 3,
+        "empty_read_count": 1,
+        "max_read_frame_ms": (last_returned_at - 10.35) * 1000,
+        "max_frame_interval_ms": (last_returned_at - 10.35) * 1000,
+        "last_frame_returned_ms": (last_returned_at - 10.0) * 1000,
+        "first_frame_number": frame_numbers[0],
+        "last_frame_number": frame_numbers[1],
+        "frame_number_gap_count": gap_count,
+        "possible_missing_frame_count": missing_count,
+        "nonincreasing_frame_number_count": nonincreasing_count,
     })
 
 
@@ -477,6 +518,15 @@ async def test_unreached_capture_stages_remain_none(monkeypatch, caplog, capture
     assert result.statistics["first_frame_wait_ms"] is None
     assert result.statistics["start_to_first_frame_ms"] is None
     assert result.statistics["actual_frame_rate_fps"] == 0
+    assert result.statistics["read_call_count"] == (1 if stage == "empty" else 0)
+    assert result.statistics["empty_read_count"] == (1 if stage == "empty" else 0)
+    assert result.statistics["max_frame_interval_ms"] is None
+    assert result.statistics["last_frame_returned_ms"] is None
+    assert result.statistics["first_frame_number"] is None
+    assert result.statistics["last_frame_number"] is None
+    assert result.statistics["stop_grabbing_ms"] == 0
+    if stage != "empty":
+        assert result.statistics["max_read_frame_ms"] is None
     assert "首帧等待 None" in caplog.text
     assert "START到首帧 None" in caplog.text
 
@@ -586,6 +636,21 @@ async def test_capture_completion_logs_actual_frame_rate_once(
     ):
         assert expected_text in completion_message
     assert "capture_summary" not in completion_message
+
+    # 核对诊断只汇总一次，缺少帧编号和相邻帧时显示 None。
+    diagnostic_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.INFO and "相机取帧诊断" in record.getMessage()
+    ]
+    assert len(diagnostic_messages) == 1
+    for expected_text in (
+        "machine_id=1", "cycle_id=session-1", "取帧循环结束 50.0 ms", "超出截止 0.0 ms",
+        "StopGrabbing 200.0 ms", "取帧调用 1 次", "无帧返回 0 次", "单次取帧最长 0.0 ms",
+        "有效帧最大间隔 None", "最后一帧返回 50.0 ms", "SDK帧编号 None→None",
+        "疑似跳号 0 次", "疑似缺口 0 张", "编号不递增 0 次",
+    ):
+        assert expected_text in diagnostic_messages[0]
 
     # 核对日志统计随成功结果交付，采集资源已释放。
     event = camera.publish_event.await_args.args[0]

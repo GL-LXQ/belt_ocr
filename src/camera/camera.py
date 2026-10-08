@@ -50,6 +50,19 @@ class CaptureTask:
                         "first_frame_wait_ms": None,  # SDK 就绪到首帧返回的毫秒数，无首帧时为 None
                         "start_to_first_frame_ms": None,  # START 到首帧返回的毫秒数，无首帧时为 None
                         "remaining_capture_window_ms": 950.0,  # SDK 就绪到原截止时间的毫秒数，未启动时为 None
+                        "read_loop_finished_ms": 1005.0,  # START 到取帧循环结束的毫秒数
+                        "read_loop_overrun_ms": 5.0,  # 取帧循环超过截止时间的毫秒数
+                        "stop_grabbing_ms": 16.0,  # 停止取流调用的毫秒数
+                        "read_call_count": 0,  # 正常返回的取帧调用次数
+                        "empty_read_count": 0,  # 取帧返回 None 的次数
+                        "max_read_frame_ms": None,  # 最长取帧调用毫秒数，无调用时为 None
+                        "max_frame_interval_ms": None,  # 相邻有效帧最大返回间隔，不足两帧时为 None
+                        "last_frame_returned_ms": None,  # START 到末帧返回的毫秒数，无帧时为 None
+                        "first_frame_number": None,  # 首个可用 SDK 帧编号，无编号时为 None
+                        "last_frame_number": None,  # 最后一个可用 SDK 帧编号，无编号时为 None
+                        "frame_number_gap_count": 0,  # SDK 帧编号向前跳号次数
+                        "possible_missing_frame_count": 0,  # 向前跳号的疑似缺口数量
+                        "nonincreasing_frame_number_count": 0,  # SDK 帧编号不递增次数
                     },
                 )
         """
@@ -58,6 +71,21 @@ class CaptureTask:
         sdk_start_at = None
         sdk_ready_at = None
         first_frame_at = None
+
+        # 初始化取帧耗时和有效帧返回时间统计。
+        read_call_count = 0
+        empty_read_count = 0
+        max_read_frame_ms = None
+        max_frame_interval_ms = None
+        last_frame_at = None
+
+        # 初始化 SDK 帧编号和疑似缺口统计。
+        first_frame_number = None
+        last_frame_number = None
+        previous_frame_number = None
+        frame_number_gap_count = 0
+        possible_missing_frame_count = 0
+        nonincreasing_frame_number_count = 0
 
         # 准备本轮图片列表和原定采集截止时间。
         frames = []
@@ -73,14 +101,47 @@ class CaptureTask:
 
             # 窗口内循环读取单帧，直到收到停止信号或窗口到期。
             while not self.stop_requested.is_set() and time.monotonic() < deadline:
-                # 按固定超时读取一帧，无帧时继续下一次循环。
+                # 统计完整取帧调用耗时，包含等待、复制和缓存释放。
+                read_started_at = time.monotonic()
                 frame = self.sdk_camera.read_frame(self.stop_requested, self.timeout_ms)
+                read_finished_at = time.monotonic()
+                read_frame_ms = (read_finished_at - read_started_at) * 1000
+                read_call_count += 1
+                max_read_frame_ms = (
+                    read_frame_ms if max_read_frame_ms is None else max(max_read_frame_ms, read_frame_ms)
+                )
+
+                # 无帧时累计空返回次数并继续读取。
                 if frame is None:
+                    empty_read_count += 1
                     continue
 
-                # 记录第一张有效帧完成读取、复制和缓存释放后的返回时间。
+                # 记录有效帧返回时间和相邻有效帧的最大间隔。
                 if first_frame_at is None:
-                    first_frame_at = time.monotonic()
+                    first_frame_at = read_finished_at
+                if last_frame_at is not None:
+                    interval_ms = (read_finished_at - last_frame_at) * 1000
+                    max_frame_interval_ms = (
+                        interval_ms if max_frame_interval_ms is None else max(max_frame_interval_ms, interval_ms)
+                    )
+                last_frame_at = read_finished_at
+
+                # 记录可用 SDK 帧编号，跳过没有编号的测试帧。
+                frame_number = getattr(frame, "frame_number", None)
+                if frame_number is not None:
+                    if first_frame_number is None:
+                        first_frame_number = frame_number
+                    last_frame_number = frame_number
+
+                    # 向前跳号累计疑似缺口，回绕或重置只累计不递增次数。
+                    if previous_frame_number is not None:
+                        frame_number_step = frame_number - previous_frame_number
+                        if frame_number_step > 1:
+                            frame_number_gap_count += 1
+                            possible_missing_frame_count += frame_number_step - 1
+                        elif frame_number_step <= 0:
+                            nonincreasing_frame_number_count += 1
+                previous_frame_number = frame_number
 
                 # 保存本次读取的帧，允许保留停止信号或窗口到期时的尾帧。
                 frames.append(frame)
@@ -93,8 +154,12 @@ class CaptureTask:
             logger.exception("相机取流失败，相机序列号：%s", self.sdk_camera.serial)
             raise
         finally:
+            # 记录离开取帧循环的时间。
+            read_loop_finished_at = time.monotonic()
+
             # 在同一线程停止取流。
             try:
+                stop_grabbing_started_at = time.monotonic()
                 self.sdk_camera.stop_grabbing()
             except Exception as cleanup_error:
                 # 停流失败时标记相机故障，并记录清理异常。
@@ -104,6 +169,9 @@ class CaptureTask:
                 # 已分类停流错误保留采集首因，未知清理错误仍交给系统处理。
                 if capture_error is None or not isinstance(cleanup_error, MvsError):
                     raise
+            finally:
+                # 记录停止取流调用结束的时间。
+                stop_grabbing_finished_at = time.monotonic()
 
         # 停止采集后计算本轮耗时和保留图片的平均帧率。
         capture_duration_seconds = time.monotonic() - self.capture_start_time
@@ -119,6 +187,12 @@ class CaptureTask:
         )
         remaining_capture_window_ms = (deadline - sdk_ready_at) * 1000 if sdk_ready_at is not None else None
 
+        # 计算取帧循环、停止取流和末帧返回的诊断耗时。
+        read_loop_finished_ms = (read_loop_finished_at - self.capture_start_time) * 1000
+        read_loop_overrun_ms = max(0.0, (read_loop_finished_at - deadline) * 1000)
+        stop_grabbing_ms = (stop_grabbing_finished_at - stop_grabbing_started_at) * 1000
+        last_frame_returned_ms = (last_frame_at - self.capture_start_time) * 1000 if last_frame_at is not None else None
+
         # 返回本轮全部帧和统计。
         return CaptureResult(
             frames=tuple(frames),
@@ -132,6 +206,19 @@ class CaptureTask:
                 "first_frame_wait_ms": first_frame_wait_ms,
                 "start_to_first_frame_ms": start_to_first_frame_ms,
                 "remaining_capture_window_ms": remaining_capture_window_ms,
+                "read_loop_finished_ms": read_loop_finished_ms,
+                "read_loop_overrun_ms": read_loop_overrun_ms,
+                "stop_grabbing_ms": stop_grabbing_ms,
+                "read_call_count": read_call_count,
+                "empty_read_count": empty_read_count,
+                "max_read_frame_ms": max_read_frame_ms,
+                "max_frame_interval_ms": max_frame_interval_ms,
+                "last_frame_returned_ms": last_frame_returned_ms,
+                "first_frame_number": first_frame_number,
+                "last_frame_number": last_frame_number,
+                "frame_number_gap_count": frame_number_gap_count,
+                "possible_missing_frame_count": possible_missing_frame_count,
+                "nonincreasing_frame_number_count": nonincreasing_frame_number_count,
             },
         )
 
@@ -437,6 +524,41 @@ class Camera:
             startup_timings["first_frame_wait_ms"],
             startup_timings["remaining_capture_window_ms"],
             startup_timings["start_to_first_frame_ms"],
+        )
+
+        # 格式化本轮诊断耗时，缺少数据时保留 None。
+        diagnostic_timings = {}
+        for name in (
+            "read_loop_finished_ms",
+            "read_loop_overrun_ms",
+            "stop_grabbing_ms",
+            "max_read_frame_ms",
+            "max_frame_interval_ms",
+            "last_frame_returned_ms",
+        ):
+            value = result.statistics.get(name)
+            diagnostic_timings[name] = "None" if value is None else f"{value:.1f} ms"
+
+        # 汇总取帧停顿、疑似编号缺口和停止取流耗时。
+        logger.info(
+            "相机取帧诊断 machine_id=%s cycle_id=%s，取帧循环结束 %s，超出截止 %s，StopGrabbing %s，"
+            "取帧调用 %s 次，无帧返回 %s 次，单次取帧最长 %s，有效帧最大间隔 %s，最后一帧返回 %s，"
+            "SDK帧编号 %s→%s，疑似跳号 %s 次，疑似缺口 %s 张，编号不递增 %s 次",
+            self.machine_id,
+            cycle_id,
+            diagnostic_timings["read_loop_finished_ms"],
+            diagnostic_timings["read_loop_overrun_ms"],
+            diagnostic_timings["stop_grabbing_ms"],
+            result.statistics.get("read_call_count"),
+            result.statistics.get("empty_read_count"),
+            diagnostic_timings["max_read_frame_ms"],
+            diagnostic_timings["max_frame_interval_ms"],
+            diagnostic_timings["last_frame_returned_ms"],
+            result.statistics.get("first_frame_number"),
+            result.statistics.get("last_frame_number"),
+            result.statistics.get("frame_number_gap_count"),
+            result.statistics.get("possible_missing_frame_count"),
+            result.statistics.get("nonincreasing_frame_number_count"),
         )
 
         try:
