@@ -2366,12 +2366,14 @@ async def test_ocr_timeout_starts_after_shared_resource_and_cancels_on_completio
         assert recognizer.ocr_pool.workers[0]._deadline is not None
         assert cycle.state == CycleState.RUNNING
 
-        # 识别开始记录实际等待耗时和处理张数。
+        # 识别开始记录 Worker PID、实际等待耗时和处理张数。
         start_record = next(
             record for record in caplog.records if "OCR开始识别" in record.getMessage()
         )
         assert start_record.levelno == logging.INFO
-        assert start_record.args[2] >= 250
+        assert start_record.args[2] == recognizer.ocr_pool.workers[0].process_id
+        assert f"worker_pid={recognizer.ocr_pool.workers[0].process_id}" in start_record.getMessage()
+        assert start_record.args[3] >= 250
         assert start_record.getMessage().endswith("处理 1 张")
 
         # OCR 在期限内完成后不再发布超时事件。

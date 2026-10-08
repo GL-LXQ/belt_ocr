@@ -1642,9 +1642,10 @@ class MachineRuntime:
                     # 记录 OCR 真正开始处理的时间，用于统计识别耗时。
                     processing_started = time.monotonic()
                     logger.info(
-                        "OCR开始识别 machine_id=%s cycle_id=%s，等待 %.0f ms，处理 %s 张",
+                        "OCR开始识别 machine_id=%s cycle_id=%s worker_pid=%s，等待 %.0f ms，处理 %s 张",
                         cycle.machine_id,
                         cycle.cycle_id,
+                        ocr_process.process_id,
                         (processing_started - wait_started) * 1000,
                         len(qualified_frames),
                     )
