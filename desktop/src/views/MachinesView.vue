@@ -28,7 +28,7 @@ const enabledDropdowns = new Map<number, DropdownInstance>()
 function closeEnabledMenu(machineId: number) {
   const dropdown = enabledDropdowns.get(machineId)
   if (!dropdown) return
-  const trigger = dropdown.$el.querySelector<HTMLButtonElement>('button')
+  const trigger = (dropdown.$el as HTMLElement).querySelector('button')
   dropdown.handleClose()
   trigger?.focus()
 }
