@@ -383,21 +383,43 @@ code,
   gap: 10px;
   flex-wrap: wrap;
 }
-.search-field {
+.filter-primary > .el-form-item,
+.filter-conditions > .el-form-item {
+  margin-bottom: 0;
+}
+/* 普通筛选与更多筛选的标签都紧贴各自控件。 */
+.filter-primary .el-form-item__label,
+.filter-expanded .el-form-item__label {
+  width: auto;
+  flex: none;
+  padding-right: 2px;
+  white-space: nowrap;
+}
+.filter-primary > .search-field {
   flex: 1 1 250px;
   max-width: 480px;
+  min-width: 210px;
+}
+.filter-primary > .search-field .el-form-item__content {
+  min-width: 0;
+}
+.filter-primary > .search-field .el-input {
+  width: 100%;
 }
 .filter-conditions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 12px 16px;
   flex-wrap: wrap;
 }
-.filter-conditions > .el-select {
+.filter-conditions > .el-form-item .el-select {
   width: 140px;
 }
-.filter-conditions > .filter-review {
+.filter-conditions > .filter-review .el-select {
   width: 120px;
+}
+.filter-conditions > .filter-date .date-range-trigger {
+  width: 190px;
 }
 .filter-actions {
   display: flex;
@@ -710,9 +732,14 @@ code,
   .filter-conditions {
     width: 100%;
   }
-  .filter-conditions > .el-select {
-    flex: 1;
-    min-width: 120px;
+  .filter-conditions > .el-form-item {
+    max-width: 100%;
+  }
+  .filter-conditions > .el-form-item .el-select {
+    width: 140px;
+  }
+  .filter-primary > .search-field {
+    max-width: 100%;
   }
   .el-dialog {
     --el-dialog-padding-primary: 18px;

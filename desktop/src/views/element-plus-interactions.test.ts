@@ -125,15 +125,20 @@ describe('真实 Element Plus 弹窗和菜单', () => {
     const trigger = wrapper.get<HTMLButtonElement>('[aria-label="更改 1 号机器 的启用状态"]')
     trigger.element.focus()
     await trigger.trigger('keydown', { key: 'ArrowDown' })
-    await new Promise((resolve) => setTimeout(resolve, 50))
-    await flushPromises()
-    const menuItem = body.get<HTMLElement>('[role="menuitem"]')
+    await vi.waitFor(() => {
+      expect(trigger.attributes('aria-expanded')).toBe('true')
+      expect(body.findAll('.el-dropdown-menu').filter((menu) => menu.isVisible())).toHaveLength(1)
+    })
+
+    // 旧菜单可能仍留在 DOM 中，只对当前可见菜单发送 Esc。
+    const openMenu = body.findAll('.el-dropdown-menu').find((menu) => menu.isVisible())!
+    const menuItem = openMenu.get<HTMLElement>('[role="menuitem"]')
     menuItem.element.focus()
     await menuItem.trigger('keydown', { key: 'Escape' })
-    await new Promise((resolve) => setTimeout(resolve, 50))
-    await flushPromises()
-    expect(trigger.attributes('aria-expanded')).toBe('false')
-    expect(document.activeElement).toBe(trigger.element)
+    await vi.waitFor(() => {
+      expect(trigger.attributes('aria-expanded')).toBe('false')
+      expect(document.activeElement).toBe(trigger.element)
+    })
     expect(vi.mocked(api).mock.calls.every(([, options]) => !options?.method)).toBe(true)
   })
 

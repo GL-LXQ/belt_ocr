@@ -10,12 +10,18 @@ describe('真实周期协议闭环', () => {
   it('读取 Python 实际生成的非空 HTTP 和 SSE 数据', () => {
     // 从隔离 Python 服务获取真实回调和路由生成的内容。
     const project = resolve('..')
-    const executable = resolve(project, process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python')
-    const sample = JSON.parse(execFileSync(executable, [resolve(project, 'tests/cycle_protocol_sample.py')], {
-      cwd: project,
-      env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
-      encoding: 'utf-8',
-    })) as { http: Envelope<Snapshot>; sse: string }
+    const executable = resolve(
+      project,
+      process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python',
+    )
+    const sample = JSON.parse(
+      execFileSync(executable, [resolve(project, 'tests/cycle_protocol_sample.py')], {
+        cwd: project,
+        env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+        encoding: 'utf-8',
+        timeout: 20_000,
+      }),
+    ) as { http: Envelope<Snapshot>; sse: string }
 
     // 前端实际状态和展示函数读取新字段，不依赖另一份手写快照。
     expect(sample.http.success).toBe(true)
@@ -40,5 +46,5 @@ describe('真实周期协议闭环', () => {
     expect(runtime.value!.cycles[0].state).toBe('RUNNING')
     expect(getCurrentOrLatestCycle(runtime.value, machine)?.final_frequency_hz).toBe(50)
     expect(animationState(runtime.value, machine).capturing).toBe(false)
-  })
+  }, 25_000)
 })
