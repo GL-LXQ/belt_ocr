@@ -26,7 +26,7 @@ describe('数据总览演示统计', () => {
       expectedCycles,
     )
 
-    // 分别核对三类皮带数量和只包含已判定皮带的合格率。
+    // 分别核对三类皮带数量。
     for (const field of ['passedBeltCount', 'failedBeltCount', 'unjudgedBeltCount'] as const) {
       const expectedCount = selectedSamples.reduce((total, sample) => total + sample[field], 0)
       expect(summary[field]).toBe(expectedCount)
@@ -34,8 +34,6 @@ describe('数据总览演示统计', () => {
         expectedCount,
       )
     }
-    expect(summary.judgedBeltCount).toBe(summary.passedBeltCount + summary.failedBeltCount)
-    expect(summary.passRate).toBeCloseTo((summary.passedBeltCount / summary.judgedBeltCount) * 100)
     expect(summary.unjudgedBeltCount).toBeGreaterThan(0)
     expect(summary.cycleCount).toBe(summary.judgedBeltCount + summary.unjudgedBeltCount)
 

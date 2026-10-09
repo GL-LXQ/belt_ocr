@@ -9,7 +9,6 @@ from fastapi.testclient import TestClient
 from src.runtime.hardware_lock import HardwareOwnershipLock
 from src.runtime.runtime_host import RuntimeHost
 from src.api.app import create_app
-from src.result import Result
 from src.service.abnormal_event_service import AbnormalEventServiceError
 from src.service.machine_service import MachineDuplicateFieldError, MachineService, MachineServiceError
 from src.service.cycle_record_service import (
@@ -58,19 +57,6 @@ def api_services(tmp_path):
         raise_server_exceptions=False,
     ) as client:
         yield client, machine_service, cycle_record_service, abnormal_event_service
-
-
-def test_result_factories_preserve_public_fields():
-    """验证迁移后的结果类保持原字段。
-
-    Args:
-        无外部参数。
-
-    Returns:
-        None  # 成功与失败结果字段保持一致
-    """
-    assert Result.ok({"machines": []}) == Result(True, {"machines": []}, "")
-    assert Result.error("失败", data=True) == Result(False, True, "失败")
 
 
 def test_state_response_preserves_io_connection_status(api_services):

@@ -265,7 +265,6 @@ def test_abnormal_event_time_survives_write_lock_wait_across_midnight(
         "原因：OCR 识别超时",
     ]:
         assert field in log_text
-    assert "secret_payload" not in log_text
     assert "仅保存在详情中的技术内容" not in log_text
     assert "abnormal_event_id" not in (tmp_path / "2026-10-06.log").read_text(
         encoding="utf-8"

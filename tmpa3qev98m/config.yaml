@@ -1,0 +1,12 @@
+application:
+  database_path: data.sqlite3
+  evidence_directory: evidence
+camera:
+  mvs_development_directory: sdk
+  camera_gain: 1.0
+ocr: {}
+frequency: {}
+machine: {}
+io:
+  modbus_serial_port: COM8
+  io_machine_channels: {}

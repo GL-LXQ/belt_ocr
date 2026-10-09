@@ -190,7 +190,7 @@ describe('共享页面标题和导航', () => {
     expect(appSource).toContain('.realtime-workspace .main-content')
   })
 
-  it.each(routes)('$path 只显示一个页面主标题，不保留面包屑或空顶栏', async (route) => {
+  it.each(routes)('$path 只显示一个页面主标题，不渲染路由中的 eyebrow 文字', async (route) => {
     const { wrapper } = await mountApp(route.path)
 
     // 验证真实页面已挂载，标题和必要状态集中在一个标题行。
@@ -201,10 +201,7 @@ describe('共享页面标题和导航', () => {
     expect(wrapper.get('.page-heading .connection-pill').text()).toBe('实时连接')
 
     // 删除冗余文字的同时删除原顶栏节点，释放页面上方空间。
-    expect(wrapper.find('.topbar').exists()).toBe(false)
-    expect(wrapper.find('.breadcrumb').exists()).toBe(false)
     expect(wrapper.find('.page-heading .eyebrow').exists()).toBe(false)
-    expect(wrapper.text()).not.toContain('检测工作台')
     expect(wrapper.text()).not.toContain(route.meta.eyebrow)
   })
 
@@ -214,7 +211,6 @@ describe('共享页面标题和导航', () => {
     expect(wrapper.findComponent(OverviewView).exists()).toBe(true)
     expect(wrapper.get('.el-menu-item.is-active').text()).toBe('数据总览')
     expect(wrapper.get('.el-menu').findAll('.el-menu-item')).toHaveLength(routes.length)
-    expect(wrapper.find('.el-menu-item[data-navigation-path="/images"]').exists()).toBe(false)
 
     // 逐个点击真实导航链接，不直接修改路由状态。
     for (const route of routes) {

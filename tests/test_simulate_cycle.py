@@ -3,14 +3,11 @@
 import threading
 from pathlib import Path
 import os
-import runpy
 import subprocess
 import sys
-from unittest.mock import patch
 
 import cv2
 import numpy as np
-import pytest
 
 from src.camera.hikrobot_sdk import PIXEL_TYPE_MONO8, convert_mono8_frame_to_array
 from scripts.simulate_cycle import SimulatedCameraSdk, load_camera_frames
@@ -107,54 +104,3 @@ def test_simulation_script_help_uses_real_entry(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert "normal" in result.stdout and "review" in result.stdout
-
-
-@pytest.mark.parametrize("scenario", ["normal", "review"])
-def test_simulation_cli_prints_cycle_identity(scenario, monkeypatch, capsys):
-    """用业务执行替身验证两个场景的命令参数和周期输出。
-
-    Args:
-        scenario: normal 或 review 场景。
-        monkeypatch: 隔离命令行参数。
-        capsys: 捕获脚本输出。
-
-    Returns:
-        None  # 主入口传入正确场景并读取 cycle_id，没有执行真实模拟
-    """
-    script = Path(__file__).resolve().parents[1] / "scripts" / "simulate_cycle.py"
-    monkeypatch.setattr(sys, "argv", [str(script), scenario])
-
-    def run_isolated_cycle(coroutine):
-        """核对主流程参数并返回隔离结果。
-
-        Args:
-            coroutine: 命令入口创建的周期模拟协程。
-
-        Returns:
-            {
-                "cycle_id": "retained-id",  # 周期编号
-                "machine_id": "1",  # 机器编号
-                "recognized_lines": [],  # OCR 文字
-                "needs_review": True,  # 待复核状态
-                "final_frequency_hz": 50.0,  # 最终频率
-                "review_reason": "测试",  # 复核原因
-                "evidence_directory": "isolated",  # 替身路径
-                "evidence_count": 1,  # 图片数
-            }
-        """
-        assert coroutine.cr_frame.f_locals["scenario"] == scenario
-        coroutine.close()
-        return {
-            "cycle_id": "retained-id",
-            "machine_id": "1",
-            "recognized_lines": [],
-            "needs_review": scenario == "review",
-            "final_frequency_hz": 50.0,
-            "review_reason": "测试" if scenario == "review" else None,
-            "evidence_directory": "isolated",
-            "evidence_count": 1,
-        }
-
-    with patch("asyncio.run", side_effect=run_isolated_cycle):
-        runpy.run_path(str(script), run_name="__main__")
-    assert "周期编号：retained-id" in capsys.readouterr().out

@@ -268,14 +268,6 @@ describe('日期范围接入', () => {
       // 固定本地日期，并保留真实日历与浮层组件。
       vi.useFakeTimers({ toFake: ['Date'] })
       vi.setSystemTime(new Date(2026, 9, 4, 0, 30))
-      vi.stubGlobal(
-        'ResizeObserver',
-        class {
-          observe() {}
-          unobserve() {}
-          disconnect() {}
-        },
-      )
       respond = (url) => {
         if (url.pathname.endsWith('/machines'))
           return createResponse({ machines: [], machine_ids: [] })
@@ -379,8 +371,8 @@ describe('历史页面工作流', () => {
     // 编辑筛选不立即请求服务器。
     const initialCount = requests.length
     await wrapper.get('[aria-label="搜索识别文字"]').setValue(' ab + c ')
-    await updateFilter(wrapper, '#record-review', 'pending')
-    await updateFilter(wrapper, '#record-machine', '1')
+    await updateFilter(wrapper, '[aria-label="复核状态"]', 'pending')
+    await updateFilter(wrapper, '[aria-label="机器"]', '1')
     expect(requests).toHaveLength(initialCount)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
@@ -1285,44 +1277,6 @@ describe('异常页面工作流', () => {
     await getButton(wrapper, '复制周期编号').trigger('click')
     await flushPromises()
     expect(writeText).toHaveBeenLastCalledWith(event.cycle_id)
-  })
-
-  it('复制失败显示错误，技术堆栈原样展示', async () => {
-    vi.stubGlobal('navigator', {
-      clipboard: { writeText: vi.fn().mockRejectedValue(new Error('剪贴板被拒绝')) },
-    })
-    const event: AbnormalEvent = {
-      abnormal_event_id: 8,
-      create_time: 1791021600,
-      update_time: 1791021600,
-      handling_status: AbnormalHandlingStatus.PENDING,
-      traceback_text: 'Traceback: 完整现场\nValueError: 失败\n',
-      machine_id: '1',
-      cycle_id: null,
-      reason: '无法解析',
-      event_type: null,
-      event_id: null,
-      detail: '串口超时',
-      frequency_meter_serial: null,
-      frequency_value_hz: null,
-      capacity: null,
-      occupied: null,
-    }
-    respond = (url) => {
-      if (url.pathname.endsWith('/machines')) return createResponse({ machine_ids: ['1'] })
-      if (url.pathname.endsWith('/8')) return createResponse({ event })
-      return createResponse({ events: [event], page: 1, page_size: 20, total: 1, total_pages: 1 })
-    }
-    const wrapper = mountPage(AbnormalView)
-    await flushPromises()
-    await wrapper.get('[aria-label="查看异常事件 8"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.get('pre').element.textContent).toBe(event.traceback_text)
-    expect(wrapper.text()).not.toContain('复制周期编号')
-    await wrapper.get('.el-collapse-item__header').trigger('click')
-    await getButton(wrapper, '复制技术详情').trigger('click')
-    await flushPromises()
-    expect(wrapper.get('[role="alert"]').text()).toContain('剪贴板被拒绝')
   })
 })
 

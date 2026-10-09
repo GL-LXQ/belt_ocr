@@ -8,12 +8,7 @@ import { DOMWrapper, type VueWrapper } from '@vue/test-utils'
  * Returns: VueWrapper // 对应的真实 ElSelect 组件
  */
 export function findSelect(wrapper: VueWrapper, selector: string) {
-  // 将原生字段编号映射到迁移后的可访问标签。
-  const fieldLabels: Record<string, string> = {
-    '#record-machine': '机器',
-    '#record-review': '复核状态',
-  }
-  const label = fieldLabels[selector] || selector.match(/aria-label="([^"]+)"/)?.[1]
+  const label = selector.match(/aria-label="([^"]+)"/)?.[1]
   const select = wrapper
     .findAllComponents(ElSelect)
     .find((component) => (label ? component.find(`input[aria-label="${label}"]`).exists() : true))
@@ -33,7 +28,7 @@ export async function updateFilter(wrapper: VueWrapper, selector: string, value:
     wrapper
       .findAllComponents(ElSelect)
       .some((component) => component.find(`input[aria-label="${fieldLabel}"]`).exists())
-  if (selectField || selector.startsWith('select') || selector.startsWith('#record-')) {
+  if (selectField || selector.startsWith('select')) {
     findSelect(wrapper, selector).vm.$emit('update:modelValue', value)
     await nextTick()
   } else {

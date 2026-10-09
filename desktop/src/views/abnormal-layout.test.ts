@@ -129,14 +129,6 @@ beforeEach(() => {
   requests.length = 0
   writeText.mockReset().mockResolvedValue(undefined)
   vi.stubGlobal('navigator', { clipboard: { writeText } })
-  vi.stubGlobal(
-    'ResizeObserver',
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  )
   respond = (url) => {
     if (url.pathname === '/api/v1/machines') return success({ machines: [machine] })
     if (url.pathname === '/api/v1/abnormal-events/machines')

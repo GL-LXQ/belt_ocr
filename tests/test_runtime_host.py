@@ -2,7 +2,6 @@
 
 import asyncio
 from collections import OrderedDict
-from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock

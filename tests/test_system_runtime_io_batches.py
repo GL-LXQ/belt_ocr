@@ -667,17 +667,18 @@ async def test_worker_failure_after_enqueue_reaches_system_failure(
         assert not runtime.accepting_signals
 
         # 批次没有遗留发送协程，第二台事件消费者可由停止流程正常取消。
-        assert asyncio.all_tasks() - original_tasks <= set(listeners)
+        assert asyncio.all_tasks() - original_tasks <= set(listeners) | {runtime.system_failure_audit_task}
         assert listeners[0].done()
         assert not listeners[1].done()
     finally:
         # 结束机器任务，并回收测试周期。
         runtime.stopping = True
         second_stop_release.set()
-        for task in [*listeners, batch_worker]:
-            if not task.done():
+        cleanup_tasks = [*listeners, batch_worker, runtime.system_failure_audit_task]
+        for task in cleanup_tasks:
+            if task is not None and not task.done():
                 task.cancel()
-        await asyncio.gather(*listeners, batch_worker, return_exceptions=True)
+        await asyncio.gather(*cleanup_tasks, return_exceptions=True)
         first_machine.end_onsite_phase = AsyncMock()
         for machine in runtime.machines.values():
             await machine.release_resources("测试退出")

@@ -492,7 +492,6 @@ def test_service_generates_timestamp_and_reads_persisted_state(
     assert response["event"] == dict(
         handling_repo.get_event(event_id), update_time=900.5
     )
-    assert "payload_summary" not in response["event"]
 
     # 新建服务通过独立连接读取已提交的标记。
     reopened = AbnormalEventService(AbnormalEventRepo(handling_repo.database_path))

@@ -34,17 +34,6 @@ class RecordingBackend:
             for image in images
         ]
 
-    def predict(self, image):
-        """复用批量入口提供单图兼容接口。
-
-        Args:
-            image: 待识别的图片数组。
-
-        Returns:
-            [OCRLine(...)]  # 当前图片的文字行
-        """
-        return self.predict_batch([image])[0]
-
 
 @pytest.mark.parametrize(
     ("image_count", "expected_batch_sizes"),

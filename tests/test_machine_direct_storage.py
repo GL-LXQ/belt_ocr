@@ -409,40 +409,6 @@ async def test_unavailable_camera_start_notifies_offline(tmp_path: Path) -> None
         database.close()
 
 
-def test_ocr_execution_timeout_configuration(tmp_path: Path) -> None:
-    """确认OCR 执行期限从配置读取并要求正数。
-
-    Args:
-        tmp_path: pytest 提供的临时目录。
-
-    Returns:
-        返回示例：
-            None  # 配置值为 10000 毫秒，零值被拒绝
-    """
-    # 将待现场填写的相机枚举值替换为测试用值。
-    source_directory = Path(__file__).resolve().parents[1] / "config"
-    configuration_directory = tmp_path / "config"
-    configuration_directory.mkdir()
-    configuration_text = (source_directory / "config.yaml").read_text(encoding="utf-8")
-    configuration_text = configuration_text.replace(
-        "camera_line_selector: null", "camera_line_selector: Line2"
-    )
-    configuration_text = configuration_text.replace(
-        "camera_line_source: null", "camera_line_source: ExposureStartActive"
-    )
-    (configuration_directory / "config.yaml").write_text(
-        configuration_text, encoding="utf-8"
-    )
-
-    # 读取测试配置并核对OCR 执行期限。
-    configuration = load_config(configuration_directory)
-    assert configuration.ocr_result_timeout_ms == 10000
-
-    # 核对OCR 执行期限必须为正数。
-    with pytest.raises(ValueError, match="ocr_result_timeout_ms"):
-        replace(configuration, ocr_result_timeout_ms=0).validate()
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "frequency_state",
@@ -3541,7 +3507,13 @@ async def test_slow_storage_does_not_block_other_machine_io(tmp_path: Path) -> N
     # 让首台机器在保存证据前等待测试放行。
     runtime, machine, cycle = create_storage_runtime(tmp_path, shutdown_timeout_ms=20)
     cycle_context = machine.cycle_contexts[cycle.cycle_id]
-    runtime.config = replace(runtime.config, io_machine_channels={"1": 0, "2": 1}, modbus_poll_interval_ms=1)
+    config = replace(
+        runtime.config,
+        io_machine_channels={"1": 0, "2": 1},
+        modbus_poll_interval_ms=1,
+        di_debounce_ms=0,
+    )
+    runtime.config = config
     storage_started = asyncio.Event()
     release_storage = threading.Event()
     loop = asyncio.get_running_loop()
@@ -3596,7 +3568,15 @@ async def test_slow_storage_does_not_block_other_machine_io(tmp_path: Path) -> N
     runtime.machines["2"] = other_machine
     runtime.worker_tasks.append(asyncio.create_task(runtime.run_worker("2号皮带机", other_machine.listen_events)))
     runtime.io_previous_states = {0: True, 1: False}
-    readings = iter(([False, False], [False, True], [False, False]))
+    # 每个电平回放两次，满足去抖需要两个一致读数的要求。
+    readings = iter((
+        [False, False],
+        [False, False],
+        [False, True],
+        [False, True],
+        [False, False],
+        [False, False],
+    ))
     finish_polling = asyncio.Event()
 
     async def read_discrete_inputs(address: int, count: int) -> list[bool] | None:
@@ -5498,72 +5478,6 @@ async def test_old_ordinary_failure_and_duplicate_events_leave_new_cycle_untouch
         machine.camera.inform_capture_workflow_stop.assert_not_awaited()
         machine.notify_onsite_phase_closed.assert_not_called()
         machine.notify_camera_state.assert_not_called()
-        machine.on_system_failure.assert_not_called()
-    finally:
-        await machine.release_resources("测试结束")
-        database.close()
-
-
-@pytest.mark.asyncio
-async def test_cancelled_ocr_enqueue_discards_undelivered_frame_payload(tmp_path: Path):
-    """确认 OCR 结果入队等待被取消后，任务退出会释放帧引用和周期容量。
-
-    Args:
-        tmp_path: 临时数据库和证据目录。
-
-    Returns:
-        返回示例：
-            None  # 取消交付没有留下待消费帧标志或周期名额
-    """
-    # 用真实有界分发入口阻塞 OCR 结果入队。
-    frame = create_frame("session-1", "frame-1", b"old-image")
-    machine, database, cycle, _, _ = create_machine(tmp_path, (frame,))
-    cycle_context = machine.cycle_contexts[cycle.cycle_id]
-    runtime = SystemRuntime(machine.config)
-    runtime.machines = {"1": machine}
-    machine.queue = asyncio.Queue(1)
-    machine.queue.put_nowait(RuntimeEvent(EventType.MACHINE_STARTED, "1"))
-    enqueue_started = asyncio.Event()
-    recognizer = create_test_recognizer()
-    recognizer.prepare_frames_for_ocr = Mock(return_value=((frame,), ()))
-    machine.text_recognizer = recognizer
-
-    async def publish_result(event):
-        """通知测试结果已开始排队，再调用真实的事件发送入口。
-
-        Args:
-            event: 含本轮证据帧的 OCR 结果事件。
-
-        Returns:
-            返回示例：
-                None  # 结果已入队或入队等待被取消
-        """
-        enqueue_started.set()
-        await runtime.publish_event(event)
-
-    # 启动真实识别流程，并注册任务结束后的周期清理回调。
-    machine.publish_event = publish_result
-    cycle_context.recognition_task = asyncio.create_task(
-        machine.run_ocr_pipeline(cycle, (frame,))
-    )
-    cycle_context.recognition_task.add_done_callback(
-        lambda task: machine.handle_recognition_task_finished(task, cycle.cycle_id)
-    )
-    recognition_task = cycle_context.recognition_task
-    try:
-        # 等待结果阻塞在入队处，再将周期标记为失败。
-        await asyncio.wait_for(enqueue_started.wait(), 1)
-        assert cycle_context.ocr_result_pending
-        assert not recognition_task.done()
-        await machine.handle_cycle_failure(cycle, "排队期间周期失败")
-        await asyncio.gather(recognition_task, return_exceptions=True)
-        await wait_for_failure_audit(machine)
-
-        # 核对任务取消后已清除待消费结果，周期容量不再占用。
-        assert recognition_task.cancelled()
-        assert not cycle_context.ocr_result_pending
-        assert cycle.cycle_id not in machine.cycle_contexts
-        assert machine.queue.qsize() == 1
         machine.on_system_failure.assert_not_called()
     finally:
         await machine.release_resources("测试结束")

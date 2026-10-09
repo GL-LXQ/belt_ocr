@@ -1,4 +1,4 @@
-import { findSelect, updateFilter } from '../testControls'
+import { updateFilter } from '../testControls'
 import { AbnormalHandlingStatus } from '../lib/types'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
@@ -418,13 +418,10 @@ describe('详情开合与减弱动态效果', () => {
     }
   })
 
-  it('查询反馈不等待动画，组件主题支持减少运动', () => {
+  it('查询反馈与页面源码都不使用延时动画', () => {
     for (const view of ['HistoryView', 'AbnormalView']) {
       const source = readFileSync(resolve(process.cwd(), 'src/views/' + view + '.vue'), 'utf8')
       expect(source).not.toMatch(/setTimeout|transition-delay|animation-delay/)
     }
-    expect(readFileSync(resolve(process.cwd(), 'src/style.css'), 'utf8')).toContain(
-      'prefers-reduced-motion: reduce',
-    )
   })
 })

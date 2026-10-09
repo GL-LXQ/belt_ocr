@@ -14,8 +14,6 @@ import type { Configuration, Machine, Snapshot } from '../lib/types'
 import ConfigurationView from './ConfigurationView.vue'
 import MachinesView from './MachinesView.vue'
 import RealtimeView from './RealtimeView.vue'
-import configurationSource from './ConfigurationView.vue?raw'
-import realtimeSource from './RealtimeView.vue?raw'
 
 vi.mock('../lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../lib/api')>()),

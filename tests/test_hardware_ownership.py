@@ -1,6 +1,5 @@
 """验证设备进程锁覆盖直接 Runtime 调用和不同配置目录。"""
 
-import asyncio
 import os
 from pathlib import Path
 import subprocess
@@ -110,7 +109,12 @@ def test_operating_system_lock_excludes_a_separate_process(ownership_path):
         f"lock.path = Path({str(ownership_path)!r}); "
         "lock.acquire(); lock.release()"
     )
-    environment = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+    # 固定子进程输出编码，避免中文异常文本按系统区域编码写出。
+    environment = dict(
+        os.environ,
+        PYTHONPATH=str(Path(__file__).resolve().parents[1]),
+        PYTHONIOENCODING="utf-8",
+    )
     with HardwareOwnershipLock():
         denied = subprocess.run([sys.executable, "-c", source], capture_output=True, env=environment, timeout=5)
     assert denied.returncode != 0

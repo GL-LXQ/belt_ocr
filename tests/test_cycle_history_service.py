@@ -1,38 +1,23 @@
 """保留原界面的纯业务回归，不加载历史 Qt 控件。"""
 
 import json
-
-import os
-
 import sqlite3
-
 from datetime import date, datetime, time, timedelta, timezone
-
 from pathlib import Path
-
 from unittest.mock import Mock
 
 import pytest
 
 from src.config_util import AppConfig
-
 from src.database import Database
-
 from src.repo.machine_repo import MachineRepo
-
-from src.repo.abnormal_event_repo import AbnormalEventRepo
-
 from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo
-
-from src.service.abnormal_event_service import AbnormalEventService
-
 from src.service.cycle_record_service import (
     CycleRecordService,
     CycleRecordServiceError,
     CycleReviewAlreadyCompletedError,
 )
 
-from src.service.machine_service import MachineService
 
 @pytest.fixture
 def cycle_record_service(tmp_path: Path) -> CycleRecordService:

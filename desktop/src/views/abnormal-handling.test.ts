@@ -207,14 +207,6 @@ async function selectHandling(wrapper: VueWrapper, eventId = 31) {
 beforeEach(() => {
   invoke.mockReset().mockResolvedValue(undefined)
   configureApi('http://127.0.0.1:8765')
-  vi.stubGlobal(
-    'ResizeObserver',
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  )
   requests.length = 0
   serverEvents = [{ ...pendingEvent }]
   respond = (url, options) => {
