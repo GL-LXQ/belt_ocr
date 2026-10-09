@@ -365,7 +365,11 @@ watch(
       <div class="filter-primary">
         <div class="filter-conditions">
           <ElFormItem label="机器：">
-            <ElSelect v-model="filters.machine_id" aria-label="异常机器">
+            <ElSelect
+              v-model="filters.machine_id"
+              :empty-values="[null, undefined]"
+              aria-label="异常机器"
+            >
               <ElOption value="" label="全部机器" />
               <ElOption
                 v-for="machine in machineOptions"
@@ -383,8 +387,12 @@ watch(
             />
           </ElFormItem>
           <ElFormItem label="处理状态：">
-            <ElSelect v-model="filters.handling_status" aria-label="处理状态">
-              <ElOption value="" label="全部" />
+            <ElSelect
+              v-model="filters.handling_status"
+              :empty-values="[null, undefined]"
+              aria-label="处理状态"
+            >
+              <ElOption value="" label="全部状态" />
               <ElOption :value="AbnormalHandlingStatus.PENDING" label="待处理" />
               <ElOption :value="AbnormalHandlingStatus.HANDLED" label="已处理" />
             </ElSelect>
