@@ -42,7 +42,9 @@ const expanded = ref(false)
             :model-value="modelValue.review_status"
             :empty-values="[null, undefined]"
             aria-label="复核状态"
-            @update:model-value="emit('update:modelValue', { ...modelValue, review_status: $event })"
+            @update:model-value="
+              emit('update:modelValue', { ...modelValue, review_status: $event })
+            "
           >
             <ElOption value="" label="全部状态" />
             <ElOption value="normal" label="正常" />
