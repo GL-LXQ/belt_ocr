@@ -184,7 +184,7 @@ async def run_cycle_simulation(scenario: str) -> dict:
                 "needs_review": False,  # 历史记录复核状态
                 "final_frequency_hz": 50.0,  # 最终模拟频率
                 "review_reason": None,  # 实际 OCR 复核原因
-                "evidence_directory": "runtime/evidence/...",  # 本轮证据目录
+                "evidence_directory": "evidence/...",  # 本轮证据目录
                 "evidence_count": 1,  # 已保存 JPG 数量
             }
     """
@@ -480,3 +480,4 @@ def run_simulation_cli() -> None:
 
 if __name__ == "__main__":
     run_simulation_cli()
+

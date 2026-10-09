@@ -524,7 +524,7 @@ class CycleRecordRepo:
                     "finish_time": "2026-09-27T08:00:00+00:00",  # 结束时间
                     "recognized_lines": '["ABC"]',  # 正式识别文字 JSON
                     "final_frequency_hz": 50.0,  # 最终频率
-                    "evidence_directory": "runtime/evidence/1",  # 已存证据目录
+                    "evidence_directory": "evidence/1",  # 已存证据目录
                     "needs_review": 0,  # 是否需要人工复核
                     "reviewed_at": None,  # 人工复核时间
                     "reviewed_lines": None,  # 人工修改文字 JSON
@@ -583,7 +583,7 @@ class CycleRecordRepo:
                             "finish_time": "2026-09-27T08:00:00+00:00",  # 结束时间
                             "recognized_lines": '["ABC"]',  # 正式识别文字 JSON
                             "final_frequency_hz": 50.0,  # 最终频率
-                            "evidence_directory": "runtime/evidence/1",  # 已存证据目录
+                            "evidence_directory": "evidence/1",  # 已存证据目录
                             "needs_review": 0,  # 是否需要人工复核
                             "reviewed_at": None,  # 人工复核时间
                             "reviewed_lines": None,  # 人工修改文字 JSON
@@ -647,7 +647,7 @@ class CycleRecordRepo:
                     "finish_time": "2026-09-27T08:00:00+00:00",  # 结束时间
                     "recognized_lines": '["ABC"]',  # 正式识别文字 JSON
                     "final_frequency_hz": 50.0,  # 最终频率
-                    "evidence_directory": "runtime/evidence/1",  # 已存证据目录
+                    "evidence_directory": "evidence/1",  # 已存证据目录
                     "needs_review": 0,  # 是否需要人工复核
                     "reviewed_at": None,  # 人工复核时间
                     "reviewed_lines": None,  # 人工修改文字 JSON
@@ -914,7 +914,7 @@ class CycleRecordRepo:
                     "finish_time": "2026-09-27T08:00:00+00:00",  # 结束时间
                     "recognized_lines": '["ABC"]',  # 正式识别文字 JSON
                     "final_frequency_hz": 50.0,  # 最终频率
-                    "evidence_directory": "runtime/evidence/1",  # 证据目录
+                    "evidence_directory": "evidence/1",  # 证据目录
                     "needs_review": 0,  # 是否需要人工复核
                     "review_reason": None,  # 复核原因
                     "reviewed_at": None,  # 人工复核时间
@@ -965,3 +965,4 @@ class CycleRecordRepo:
                     (reviewed_at, reviewed_lines, cycle_id),
                 )
                 return cursor.rowcount == 1
+

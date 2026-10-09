@@ -4,7 +4,7 @@
 # 数据库与图片路径、退出期限。
 application:
   database_path: ../database/beltvision.sqlite3  # 统一 SQLite 数据库路径
-  evidence_directory: ../runtime/evidence  # 证据图片根目录
+  evidence_directory: ../evidence  # 证据图片根目录
 
   shutdown_timeout_ms: 30000  # 正常停止等待后台周期的总期限，毫秒
 

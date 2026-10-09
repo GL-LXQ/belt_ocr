@@ -18,6 +18,9 @@ pytest-of-meiwe/
 # 现场业务数据库
 /database/
 
+# 现场证据图片
+/evidence/
+
 # 正式运行日志
 /log/
 

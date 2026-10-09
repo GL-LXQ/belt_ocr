@@ -171,7 +171,7 @@ def read_configuration_settings(configuration_directory: Path) -> dict:
         返回示例（可选参数按 YAML 实际内容返回）：
             {
                 "database_path": Path("D:/belt_ocr/runtime/measurements.sqlite3"),  # 业务库绝对路径
-                "evidence_directory": Path("D:/belt_ocr/runtime/evidence"),  # 图片绝对目录
+                "evidence_directory": Path("D:/belt_ocr/evidence"),  # 图片绝对目录
                 "shutdown_timeout_ms": 30000,  # 正常停止等待期限，毫秒
                 "mvs_development_directory": Path("D:/app/HIK/MVS/Development"),  # SDK 目录
                 "mvs_dll_directory": None,  # 使用默认动态库目录
@@ -267,7 +267,7 @@ def load_config(configuration_directory: Path) -> AppConfig:
         返回示例（可选参数按 YAML 实际内容返回）：
             AppConfig(
                 database_path=Path("runtime/measurements.sqlite3"),  # 业务库绝对路径
-                evidence_directory=Path("runtime/evidence"),  # 图片目录绝对路径
+                evidence_directory=Path("evidence"),  # 图片目录绝对路径
                 mvs_development_directory=Path("D:/app/HIK/MVS/Development"),  # SDK 路径
                 capture_window_ms=1000,  # 采集窗口
                 camera_timeout_ms=50,  # 单次取帧超时
