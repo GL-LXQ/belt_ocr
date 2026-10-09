@@ -174,8 +174,8 @@ describe('异常页布局还原', () => {
     // 不只检查选项存在，还确认下拉框实际显示的文字。
     expect(machineSelect.props('modelValue')).toBe('__all__')
     expect(statusSelect.props('modelValue')).toBe('__all__')
-    expect(machineSelect.get('.el-select__selected-item').text()).toBe('全部机器')
-    expect(statusSelect.get('.el-select__selected-item').text()).toBe('全部状态')
+    expect(machineSelect.get('.el-select__placeholder').text()).toBe('全部机器')
+    expect(statusSelect.get('.el-select__placeholder').text()).toBe('全部状态')
     const listRequest = requests.find((request) => request.pathname === '/api/v1/abnormal-events')!
     expect(listRequest.searchParams.has('machine_id')).toBe(false)
     expect(listRequest.searchParams.has('handling_status')).toBe(false)
@@ -198,12 +198,12 @@ describe('异常页布局还原', () => {
     expect(listRequest.searchParams.has('handling_status')).toBe(false)
     expect(
       findSelect(wrapper, 'select[aria-label="异常机器"]')
-        .get('.el-select__selected-item')
+        .get('.el-select__placeholder')
         .text(),
     ).toBe('全部机器')
     expect(
       findSelect(wrapper, 'select[aria-label="处理状态"]')
-        .get('.el-select__selected-item')
+        .get('.el-select__placeholder')
         .text(),
     ).toBe('全部状态')
   })
