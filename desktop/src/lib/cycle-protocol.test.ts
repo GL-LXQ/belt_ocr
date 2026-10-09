@@ -10,7 +10,10 @@ describe('真实周期协议闭环', () => {
   it('读取 Python 实际生成的非空 HTTP 和 SSE 数据', () => {
     // 从隔离 Python 服务获取真实回调和路由生成的内容。
     const project = resolve('..')
-    const executable = resolve(project, process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python')
+    const executable = resolve(
+      project,
+      process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python',
+    )
     const sample = JSON.parse(
       execFileSync(executable, [resolve(project, 'tests/cycle_protocol_sample.py')], {
         cwd: project,
