@@ -364,25 +364,31 @@ watch(
     <ElForm class="filter-panel abnormal-filters" @submit.prevent="search">
       <div class="filter-primary">
         <div class="filter-conditions">
-          <ElSelect v-model="filters.machine_id" aria-label="异常机器">
-            <ElOption value="" label="全部机器" />
-            <ElOption
-              v-for="machine in machineOptions"
-              :key="machine"
-              :value="machine"
-              :label="machineNames[machine] || machine"
+          <ElFormItem label="机器：">
+            <ElSelect v-model="filters.machine_id" aria-label="异常机器">
+              <ElOption value="" label="全部机器" />
+              <ElOption
+                v-for="machine in machineOptions"
+                :key="machine"
+                :value="machine"
+                :label="machineNames[machine] || machine"
+              />
+            </ElSelect>
+          </ElFormItem>
+          <ElFormItem class="filter-date" label="日期范围：">
+            <DateRangeFilter
+              :start-date="filters.start_date"
+              :end-date="filters.end_date"
+              @update:range="filters = { ...filters, ...$event }"
             />
-          </ElSelect>
-          <DateRangeFilter
-            :start-date="filters.start_date"
-            :end-date="filters.end_date"
-            @update:range="filters = { ...filters, ...$event }"
-          />
-          <ElSelect v-model="filters.handling_status" aria-label="处理状态">
-            <ElOption value="" label="全部" />
-            <ElOption :value="AbnormalHandlingStatus.PENDING" label="待处理" />
-            <ElOption :value="AbnormalHandlingStatus.HANDLED" label="已处理" />
-          </ElSelect>
+          </ElFormItem>
+          <ElFormItem label="处理状态：">
+            <ElSelect v-model="filters.handling_status" aria-label="处理状态">
+              <ElOption value="" label="全部" />
+              <ElOption :value="AbnormalHandlingStatus.PENDING" label="待处理" />
+              <ElOption :value="AbnormalHandlingStatus.HANDLED" label="已处理" />
+            </ElSelect>
+          </ElFormItem>
         </div>
         <div class="filter-actions">
           <ElButton @click="reset">重置</ElButton>
