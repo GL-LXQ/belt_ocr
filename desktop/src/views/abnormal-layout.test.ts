@@ -171,10 +171,13 @@ describe('异常页布局还原', () => {
     expect(labels).toEqual(['机器：', '日期范围：', '处理状态：'])
     const machineSelect = findSelect(wrapper, 'select[aria-label="异常机器"]')
     const statusSelect = findSelect(wrapper, 'select[aria-label="处理状态"]')
-    expect(machineSelect.props('modelValue')).toBe('')
-    expect(statusSelect.props('modelValue')).toBe('')
-    expect(machineSelect.props('emptyValues')).toEqual([null, undefined])
-    expect(statusSelect.props('emptyValues')).toEqual([null, undefined])
+    // 不只检查选项存在，还确认下拉框实际显示的文字。
+    expect(machineSelect.props('modelValue')).toBe('__all__')
+    expect(statusSelect.props('modelValue')).toBe('__all__')
+    expect(machineSelect.get('.el-select__selected-item').text()).toBe('全部机器')
+    expect(statusSelect.get('.el-select__selected-item').text()).toBe('全部状态')
+    expect(requests.at(-1)!.searchParams.has('machine_id')).toBe(false)
+    expect(requests.at(-1)!.searchParams.has('handling_status')).toBe(false)
   })
 
   it('翻页后序号连续，加载期间保留当前事件的序号', async () => {
