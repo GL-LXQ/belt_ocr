@@ -15,7 +15,9 @@ afterEach(() => wrapper.unmount())
 
 describe('Element Plus 记录筛选', () => {
   it('每个查询条件都有可见的简短标签', () => {
-    const labels = wrapper.findAll('.filter-panel .el-form-item__label').map((label) => label.text())
+    const labels = wrapper
+      .findAll('.filter-panel .el-form-item__label')
+      .map((label) => label.text())
     expect(labels).toEqual([
       '识别文字：',
       '机器：',
@@ -35,8 +37,12 @@ describe('Element Plus 记录筛选', () => {
       [null, undefined],
     ])
     expect(selects.map((select) => select.props('modelValue'))).toEqual(['', '', 'contains', ''])
-    expect(selects[0]!.findAllComponents(ElOption).map((option) => option.props('label'))).toContain('全部机器')
-    expect(selects[1]!.findAllComponents(ElOption).map((option) => option.props('label'))).toContain('全部状态')
+    expect(
+      selects[0]!.findAllComponents(ElOption).map((option) => option.props('label')),
+    ).toContain('全部机器')
+    expect(
+      selects[1]!.findAllComponents(ElOption).map((option) => option.props('label')),
+    ).toContain('全部状态')
   })
 
   it('更多筛选也显示标签及正确的默认选项', async () => {
