@@ -11,44 +11,50 @@ const expanded = ref(false)
 <template>
   <ElForm class="filter-panel record-filters" @submit.prevent="emit('search')">
     <div class="filter-primary">
-      <ElInput
-        class="search-field"
-        :model-value="modelValue.text_query"
-        :prefix-icon="Search"
-        placeholder="搜索识别文字"
-        aria-label="搜索识别文字"
-        @update:model-value="emit('update:modelValue', { ...modelValue, text_query: $event })"
-      />
-      <div class="filter-conditions">
-        <ElSelect
-          :model-value="modelValue.machine_id"
-          aria-label="机器"
-          @update:model-value="emit('update:modelValue', { ...modelValue, machine_id: $event })"
-        >
-          <ElOption value="" label="全部机器" />
-          <ElOption
-            v-for="machine in machines"
-            :key="machine.machine_id"
-            :value="machine.machine_id"
-            :label="machine.machine_name"
-          />
-        </ElSelect>
-        <ElSelect
-          class="filter-review"
-          :model-value="modelValue.review_status"
-          aria-label="复核状态"
-          @update:model-value="emit('update:modelValue', { ...modelValue, review_status: $event })"
-        >
-          <ElOption value="" label="全部状态" />
-          <ElOption value="normal" label="正常" />
-          <ElOption value="pending" label="待复核" />
-          <ElOption value="reviewed" label="已复核" />
-        </ElSelect>
-        <DateRangeFilter
-          :start-date="modelValue.start_date"
-          :end-date="modelValue.end_date"
-          @update:range="emit('update:modelValue', { ...modelValue, ...$event })"
+      <ElFormItem class="search-field" label="识别文字：">
+        <ElInput
+          :model-value="modelValue.text_query"
+          :prefix-icon="Search"
+          placeholder="搜索识别文字"
+          aria-label="搜索识别文字"
+          @update:model-value="emit('update:modelValue', { ...modelValue, text_query: $event })"
         />
+      </ElFormItem>
+      <div class="filter-conditions">
+        <ElFormItem label="机器：">
+          <ElSelect
+            :model-value="modelValue.machine_id"
+            aria-label="机器"
+            @update:model-value="emit('update:modelValue', { ...modelValue, machine_id: $event })"
+          >
+            <ElOption value="" label="全部机器" />
+            <ElOption
+              v-for="machine in machines"
+              :key="machine.machine_id"
+              :value="machine.machine_id"
+              :label="machine.machine_name"
+            />
+          </ElSelect>
+        </ElFormItem>
+        <ElFormItem class="filter-review" label="复核状态：">
+          <ElSelect
+            :model-value="modelValue.review_status"
+            aria-label="复核状态"
+            @update:model-value="emit('update:modelValue', { ...modelValue, review_status: $event })"
+          >
+            <ElOption value="" label="全部状态" />
+            <ElOption value="normal" label="正常" />
+            <ElOption value="pending" label="待复核" />
+            <ElOption value="reviewed" label="已复核" />
+          </ElSelect>
+        </ElFormItem>
+        <ElFormItem class="filter-date" label="日期范围：">
+          <DateRangeFilter
+            :start-date="modelValue.start_date"
+            :end-date="modelValue.end_date"
+            @update:range="emit('update:modelValue', { ...modelValue, ...$event })"
+          />
+        </ElFormItem>
       </div>
       <div class="filter-actions">
         <ElButton :icon="ArrowDown" :aria-expanded="expanded" @click="expanded = !expanded"
