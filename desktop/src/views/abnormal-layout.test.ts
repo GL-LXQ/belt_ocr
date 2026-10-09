@@ -165,7 +165,9 @@ describe('异常页布局还原', () => {
   it('异常事件三个查询条件均有可见标签', async () => {
     const wrapper = mountPage()
     await flushPromises()
-    const labels = wrapper.findAll('.abnormal-filters .el-form-item__label').map((label) => label.text())
+    const labels = wrapper
+      .findAll('.abnormal-filters .el-form-item__label')
+      .map((label) => label.text())
     expect(labels).toEqual(['机器：', '日期范围：', '处理状态：'])
     const machineSelect = findSelect(wrapper, 'select[aria-label="异常机器"]')
     const statusSelect = findSelect(wrapper, 'select[aria-label="处理状态"]')
