@@ -28,22 +28,25 @@ class PaddleOCRBackend:
         # 导入推理依赖，缺少依赖时提示安装方法。
         try:
             from paddleocr import PaddleOCR
+            from paddlex.inference import load_pipeline_config
         except ImportError as exc:
             raise RuntimeError(
                 "未安装 PaddleOCR/PaddlePaddle。请在项目根目录运行 uv sync。"
             ) from exc
+
+        # 加载完整的 OCR 产线配置，并覆盖两层批大小。
+        pipeline_config = load_pipeline_config("OCR")
+        pipeline_config["batch_size"] = cfg.image_batch_size
+        pipeline_config["SubModules"]["TextDetection"]["batch_size"] = (
+            cfg.image_batch_size
+        )
 
         # 准备模型、设备和批量识别参数。
         kwargs: dict[str, Any] = {
             "text_detection_model_name": cfg.detection_model,
             "text_recognition_model_name": cfg.recognition_model,
             "text_recognition_batch_size": cfg.recognition_batch_size,
-            "paddlex_config": {
-                "batch_size": cfg.image_batch_size,
-                "SubModules": {
-                    "TextDetection": {"batch_size": cfg.image_batch_size},
-                },
-            },
+            "paddlex_config": pipeline_config,
             "use_doc_orientation_classify": False,
             "use_doc_unwarping": False,
             "use_textline_orientation": False,
