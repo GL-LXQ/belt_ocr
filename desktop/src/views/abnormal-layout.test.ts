@@ -176,8 +176,9 @@ describe('异常页布局还原', () => {
     expect(statusSelect.props('modelValue')).toBe('__all__')
     expect(machineSelect.get('.el-select__selected-item').text()).toBe('全部机器')
     expect(statusSelect.get('.el-select__selected-item').text()).toBe('全部状态')
-    expect(requests.at(-1)!.searchParams.has('machine_id')).toBe(false)
-    expect(requests.at(-1)!.searchParams.has('handling_status')).toBe(false)
+    const listRequest = requests.find((request) => request.pathname === '/api/v1/abnormal-events')!
+    expect(listRequest.searchParams.has('machine_id')).toBe(false)
+    expect(listRequest.searchParams.has('handling_status')).toBe(false)
   })
 
   it('翻页后序号连续，加载期间保留当前事件的序号', async () => {
