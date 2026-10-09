@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElOverlay } from 'element-plus'
 import { invoke, isTauri } from '@tauri-apps/api/core'
@@ -26,7 +26,7 @@ import {
   runtime,
   applySnapshot,
 } from './composables/useRuntime'
-import type { BackendStatus, Snapshot } from './lib/types'
+import type { BackendStatus, GpuMemoryUsage, Snapshot } from './lib/types'
 import GpuMemoryStatus from './components/GpuMemoryStatus.vue'
 import RuntimeAlerts from './components/RuntimeAlerts.vue'
 import RouteViewport from './components/RouteViewport.vue'
@@ -34,6 +34,9 @@ const route = useRoute()
 const router = useRouter()
 const ready = ref(false)
 const realtimeLayout = computed(() => ready.value && route.path === '/realtime')
+const gpuMemoryEnabled = computed(
+  () => ready.value && route.path === '/realtime' && connection.value === 'connected',
+)
 const loading = ref(true)
 const startupError = ref('')
 const mobileMenu = ref(false)
@@ -45,6 +48,14 @@ let disposed = false
 let initializing = false
 let connectionGeneration = 0
 let initializationController: AbortController | null = null
+const gpuMemory = ref<{ usedGb: number | null; totalGb: number | null }>({
+  usedGb: null,
+  totalGb: null,
+})
+let gpuMemoryTimer: ReturnType<typeof setTimeout> | undefined
+let gpuMemoryController: AbortController | null = null
+let gpuMemoryGeneration = 0
+let gpuMemoryRequestPending = false
 const navigation = [
   { path: '/overview', label: '数据总览', icon: Histogram },
   { path: '/realtime', label: '实时监测', icon: DataLine },
@@ -67,8 +78,64 @@ const monitoringLabels = {
   stopping: '正在停止',
   failed: '监测故障',
 }
-// 使用固定演示值展示 GPU 显存卡片，后续可替换为后端状态数据。
-const demoGpuMemory = { usedGb: 4.8, totalGb: 8 }
+/** 清空 GPU 显存显示数据。Args: 无。Returns: 无；显存卡片显示无数据状态。 */
+function clearGpuMemory() {
+  gpuMemory.value = { usedGb: null, totalGb: null }
+}
+/** 停止 GPU 显存轮询并取消未完成请求。Args: 无。Returns: 无；轮询资源已释放。 */
+function stopGpuMemoryPolling() {
+  gpuMemoryGeneration++
+  if (gpuMemoryTimer) {
+    clearTimeout(gpuMemoryTimer)
+    gpuMemoryTimer = undefined
+  }
+  gpuMemoryController?.abort()
+  gpuMemoryController = null
+  gpuMemoryRequestPending = false
+  clearGpuMemory()
+}
+/** 请求一次 GPU 显存并安排下一次读取。Args: generation: 当前轮询编号。Returns: Promise<void>；本次读取完成。 */
+async function requestGpuMemory(generation: number) {
+  if (!gpuMemoryEnabled.value || generation !== gpuMemoryGeneration || gpuMemoryRequestPending)
+    return
+  gpuMemoryRequestPending = true
+  const controller = new AbortController()
+  gpuMemoryController = controller
+  try {
+    const memory = await api<GpuMemoryUsage>('/system/gpu-memory', { signal: controller.signal })
+    if (controller.signal.aborted || generation !== gpuMemoryGeneration || !gpuMemoryEnabled.value)
+      return
+    gpuMemory.value = memory.available
+      ? { usedGb: memory.used_gb, totalGb: memory.total_gb }
+      : { usedGb: null, totalGb: null }
+  } catch {
+    if (controller.signal.aborted || generation !== gpuMemoryGeneration) return
+    clearGpuMemory()
+  } finally {
+    const isCurrentRequest = gpuMemoryController === controller
+    if (isCurrentRequest) {
+      gpuMemoryController = null
+      gpuMemoryRequestPending = false
+    }
+    if (isCurrentRequest && generation === gpuMemoryGeneration && gpuMemoryEnabled.value) {
+      gpuMemoryTimer = setTimeout(() => {
+        gpuMemoryTimer = undefined
+        void requestGpuMemory(generation)
+      }, 1000)
+    }
+  }
+}
+/** 根据页面和连接状态启停 GPU 显存轮询。Args: enabled: 是否满足轮询条件。Returns: 无。 */
+function updateGpuMemoryPolling(enabled: boolean) {
+  if (enabled) {
+    if (gpuMemoryRequestPending || gpuMemoryTimer) return
+    gpuMemoryGeneration++
+    void requestGpuMemory(gpuMemoryGeneration)
+    return
+  }
+  stopGpuMemoryPolling()
+}
+watch(gpuMemoryEnabled, updateGpuMemoryPolling, { immediate: true, flush: 'sync' })
 /** 初始化本地服务连接，令牌仅保存在内存。Args: 无。Returns: 无。 */
 async function initializeConnection() {
   // 避免重复初始化，并清除上次连接错误。
@@ -164,6 +231,7 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   disposed = true
+  stopGpuMemoryPolling()
   connectionGeneration++
   initializationController?.abort()
   initializationController = null
@@ -242,9 +310,8 @@ onBeforeUnmount(() => {
           <div class="page-heading-status">
             <GpuMemoryStatus
               v-if="route.path === '/realtime'"
-              :used-gb="demoGpuMemory.usedGb"
-              :total-gb="demoGpuMemory.totalGb"
-              demo
+              :used-gb="gpuMemory.usedGb"
+              :total-gb="gpuMemory.totalGb"
             />
             <ElTag
               disable-transitions

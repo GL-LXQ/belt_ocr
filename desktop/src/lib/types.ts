@@ -146,3 +146,8 @@ export interface BackendStatus {
   phase: 'starting' | 'ready' | 'stopping' | 'stopped' | 'failed'
   message: string
 }
+export interface GpuMemoryUsage {
+  available: boolean
+  used_gb: number | null
+  total_gb: number | null
+}
