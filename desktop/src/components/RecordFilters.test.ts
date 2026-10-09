@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
-import { ElOption, ElSelect } from 'element-plus'
+import { ElSelect } from 'element-plus'
 import RecordFilters from './RecordFilters.vue'
 import DateRangeFilter from './DateRangeFilter.vue'
 import { emptyFilters } from '../composables/useRecords'
@@ -28,21 +28,34 @@ describe('Element Plus 记录筛选', () => {
     ])
   })
 
-  it('空字符串选项显示默认文案，并保持原始查询值', () => {
+  it('首次进入直接显示全部机器和全部状态，而不是请选择', async () => {
+    await flushPromises()
     const selects = wrapper.findAllComponents(ElSelect)
-    expect(selects.map((select) => select.props('emptyValues'))).toEqual([
-      [null, undefined],
-      [null, undefined],
-      undefined,
-      [null, undefined],
+    expect(selects.map((select) => select.props('modelValue'))).toEqual([
+      '__all__',
+      '__all__',
+      'contains',
+      '__all__',
     ])
-    expect(selects.map((select) => select.props('modelValue'))).toEqual(['', '', 'contains', ''])
-    expect(
-      selects[0]!.findAllComponents(ElOption).map((option) => option.props('label')),
-    ).toContain('全部机器')
-    expect(
-      selects[1]!.findAllComponents(ElOption).map((option) => option.props('label')),
-    ).toContain('全部状态')
+    expect(selects[0]!.get('.el-select__selected-item').text()).toBe('全部机器')
+    expect(selects[1]!.get('.el-select__selected-item').text()).toBe('全部状态')
+    expect(selects[2]!.get('.el-select__selected-item').text()).toBe('包含文字')
+    expect(selects[3]!.get('.el-select__selected-item').text()).toBe('不限长度')
+    expect(wrapper.emitted('search')).toBeUndefined()
+  })
+
+  it('选择全部选项后业务条件仍然使用空字符串', async () => {
+    const cases = [
+      { index: 0, field: 'machine_id' },
+      { index: 1, field: 'review_status' },
+      { index: 3, field: 'text_length' },
+    ] as const
+    for (const { index, field } of cases) {
+      await wrapper.setProps({ modelValue: { ...emptyFilters(), [field]: '1' } })
+      wrapper.findAllComponents(ElSelect)[index]!.vm.$emit('update:modelValue', '__all__')
+      await flushPromises()
+      expect(wrapper.emitted('update:modelValue')!.at(-1)![0]).toEqual(emptyFilters())
+    }
   })
 
   it('更多筛选也显示标签及正确的默认选项', async () => {
@@ -55,10 +68,9 @@ describe('Element Plus 记录筛选', () => {
     ])
     const selects = wrapper.findAllComponents(ElSelect)
     expect(selects[2]!.props('modelValue')).toBe('contains')
-    expect(selects[3]!.props('modelValue')).toBe('')
-    expect(selects[3]!.props('emptyValues')).toEqual([null, undefined])
-    expect(selects[2]!.findAllComponents(ElOption)[0]!.props('label')).toBe('包含文字')
-    expect(selects[3]!.findAllComponents(ElOption)[0]!.props('label')).toBe('不限长度')
+    expect(selects[3]!.props('modelValue')).toBe('__all__')
+    expect(selects[2]!.get('.el-select__selected-item').text()).toBe('包含文字')
+    expect(selects[3]!.get('.el-select__selected-item').text()).toBe('不限长度')
   })
 
   it('选择和输入只更新草稿，提交才触发查询', async () => {
