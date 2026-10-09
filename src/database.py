@@ -182,6 +182,8 @@ class Database:
                                 record_values,
                             )
 
+                            # 周期表触发器在当前事务中同步文字索引和 FTS5 数据。
+
                             # 记录本轮内容一致，跳过重复写入。
                             if not inserted:
                                 logger.debug("周期记录已存在且内容一致，跳过重复写入 cycle_id=%s", record.cycle_id)
