@@ -64,16 +64,51 @@ def run_ocr_worker(connection, config_path):
             for batch_start in range(0, image_count, configuration.ocr.image_batch_size):
                 batch_frames = []
                 batch_images = []
+                batch_metadata = []
+                batch_prepared = False
                 batch_end = min(batch_start + configuration.ocr.image_batch_size, image_count)
                 for _ in range(batch_start, batch_end):
-                    frame_id, width, height = connection.recv()
+                    header = connection.recv()
                     pixels = connection.recv_bytes()
+                    if len(header) == 3:
+                        frame_id, width, height = header
+                        metadata = {
+                            "off_x": 0,
+                            "off_y": 0,
+                            "output_scale_x": 1.0,
+                            "output_scale_y": 1.0,
+                        }
+                    elif len(header) == 7:
+                        batch_prepared = True
+                        (
+                            frame_id,
+                            width,
+                            height,
+                            off_x,
+                            off_y,
+                            output_scale_x,
+                            output_scale_y,
+                        ) = header
+                        metadata = {
+                            "off_x": off_x,
+                            "off_y": off_y,
+                            "output_scale_x": output_scale_x,
+                            "output_scale_y": output_scale_y,
+                        }
+                    else:
+                        raise ValueError("OCR 图片头信息格式错误")
                     image = np.frombuffer(pixels, dtype=np.uint8).reshape(height, width)
                     batch_frames.append(frame_id)
                     batch_images.append(image)
+                    batch_metadata.append(metadata)
 
-                # 一次调用完整 OCR 流水线，返回当前批次全部图片结果。
-                batch_results = engine.process_images(batch_images)
+                # 已准备 ROI 的请求只执行增强和推理，旧请求继续走完整图片入口。
+                if batch_prepared:
+                    batch_results = engine.process_prepared_images(
+                        list(zip(batch_images, batch_metadata))
+                    )
+                else:
+                    batch_results = engine.process_images(batch_images)
                 if len(batch_results) != len(batch_frames):
                     raise RuntimeError("OCR 批次结果数量与图片数量不一致")
                 for frame_id, result in zip(batch_frames, batch_results):

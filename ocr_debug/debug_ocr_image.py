@@ -21,8 +21,10 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.ocr.belt_edge_filter import EdgeFilterResult, analyze
+from src.ocr.belt_black_frame_filter import is_black_frame
 from src.ocr.config import load_config
 from src.ocr.engine import BeltOCREngine
+from src.ocr.roi import prepare_roi
 from src.ocr.types import OCRLine
 
 
@@ -446,36 +448,72 @@ def debug_single_image(
             "elapsed_ms": 0.0,
         })
 
-        # 保留纯黑帧筛选位置，并明确记录当前业务尚未实现该筛选。
+        # 先按统一规则准备 ROI，再记录纯黑帧和边缘文字筛选结果。
+        prepare_started_at = perf_counter()
+        prepared_roi = prepare_roi(image, engine.config.roi)
+        roi_image = prepared_roi.image
+        prepare_elapsed_ms = (perf_counter() - prepare_started_at) * 1000
+        save_step(
+            result["steps"],
+            roi_image,
+            output_directory,
+            index=1,
+            file_index=2,
+            name="roi",
+            parameters={
+                "enabled": engine.config.roi.enabled,
+                "configured": {
+                    "x": engine.config.roi.x,
+                    "y": engine.config.roi.y,
+                    "w": engine.config.roi.w,
+                    "h": engine.config.roi.h,
+                },
+                "actual": {
+                    "x": prepared_roi.off_x,
+                    "y": prepared_roi.off_y,
+                    "width": int(roi_image.shape[1]),
+                    "height": int(roi_image.shape[0]),
+                },
+                "output_scale_x": prepared_roi.output_scale_x,
+                "output_scale_y": prepared_roi.output_scale_y,
+            },
+            elapsed_ms=prepare_elapsed_ms,
+        )
+        black_started_at = perf_counter()
+        gray_roi = roi_image if roi_image.ndim == 2 else cv2.cvtColor(roi_image, cv2.COLOR_BGR2GRAY)
+        black_excluded = is_black_frame(gray_roi)
+        black_elapsed_ms = (perf_counter() - black_started_at) * 1000
         save_step(
             result["steps"],
             None,
             output_directory,
-            index=1,
+            index=2,
             name="black_filter",
-            parameters={"implemented": False},
-            elapsed_ms=0.0,
-            result={"implemented": False, "status": "not_implemented"},
+            parameters={
+                "max_average_brightness": 8.0,
+                "bright_pixel_threshold": 25,
+                "max_bright_pixel_ratio": 0.001,
+            },
+            elapsed_ms=black_elapsed_ms,
+            result={"excluded": black_excluded, "implemented": True},
         )
 
-        # 在 ROI 前按正式业务规则执行边缘文字筛选并保存标注图。
-        belt_y = build_belt_range(engine, image)
         edge_started_at = perf_counter()
         edge_result: EdgeFilterResult = analyze(
-            image,
-            belt_y=belt_y,
+            roi_image,
             debug_path=output_directory / "01_edge_filter.png",
         )
         edge_elapsed_ms = (perf_counter() - edge_started_at) * 1000
-        excluded = edge_result.excluded
+        excluded = black_excluded or edge_result.excluded
+        edge_image = cv2.imdecode(
+            np.fromfile(str(output_directory / "01_edge_filter.png"), dtype=np.uint8),
+            cv2.IMREAD_UNCHANGED,
+        )
         save_step(
             result["steps"],
-            cv2.imdecode(
-                np.fromfile(str(output_directory / "01_edge_filter.png"), dtype=np.uint8),
-                cv2.IMREAD_UNCHANGED,
-            ),
+            edge_image,
             output_directory,
-            index=2,
+            index=3,
             file_index=1,
             name="edge_filter",
             parameters={
@@ -492,50 +530,9 @@ def debug_single_image(
             result=edge_result.to_dict(),
         )
 
-        # 通过同一次引擎准备流程取得 ROI 和每个预处理阶段。
+        # 复用同一份 ROI 执行预处理，并保留调试阶段图片。
         next_step_index = 3
         stage_file_index = 2
-
-        def save_roi(roi_image, off_x, off_y, output_scale_x, output_scale_y, elapsed_ms):
-            """保存 ROI 裁剪结果和实际坐标参数。
-
-            Args:
-                roi_image: 裁剪后的 ROI 图片。
-                off_x: ROI 左上角横坐标。
-                off_y: ROI 左上角纵坐标。
-                output_scale_x: 横向尺寸还原比例。
-                output_scale_y: 纵向尺寸还原比例。
-                elapsed_ms: ROI 裁剪和缩放耗时。
-
-            Returns:
-                None  # ROI 步骤已写入结果列表
-            """
-            save_step(
-                result["steps"],
-                roi_image,
-                output_directory,
-                index=next_step_index,
-                file_index=stage_file_index,
-                name="roi",
-                parameters={
-                    "enabled": engine.config.roi.enabled,
-                    "configured": {
-                        "x": engine.config.roi.x,
-                        "y": engine.config.roi.y,
-                        "w": engine.config.roi.w,
-                        "h": engine.config.roi.h,
-                    },
-                    "actual": {
-                        "x": off_x,
-                        "y": off_y,
-                        "width": int(roi_image.shape[1]),
-                        "height": int(roi_image.shape[0]),
-                    },
-                    "output_scale_x": output_scale_x,
-                    "output_scale_y": output_scale_y,
-                },
-                elapsed_ms=elapsed_ms,
-            )
 
         def save_preprocess(step_index, step, stage_image, elapsed_ms):
             """保存一个预处理阶段及其真实耗时。
@@ -563,30 +560,39 @@ def debug_single_image(
                 elapsed_ms=elapsed_ms,
             )
 
-        prepare_started_at = perf_counter()
-        model_input, metadata = engine._prepare_image(
-            image,
-            source_path=None,
-            roi_callback=save_roi,
-            stage_callback=save_preprocess,
-        )
-        prepare_elapsed_ms = (perf_counter() - prepare_started_at) * 1000
-        result["prepare"] = {
-            "elapsed_ms": prepare_elapsed_ms,
-            "metadata": {
-                key: (str(value) if isinstance(value, Path) else value)
-                for key, value in metadata.items()
+        processed = engine.preprocessor.process(roi_image, stage_callback=save_preprocess)
+        metadata = {
+            "roi_width": int(roi_image.shape[1]),
+            "roi_height": int(roi_image.shape[0]),
+            "off_x": prepared_roi.off_x,
+            "off_y": prepared_roi.off_y,
+            "scale_x": processed.scale_x,
+            "scale_y": processed.scale_y,
+            "output_scale_x": prepared_roi.output_scale_x,
+            "output_scale_y": prepared_roi.output_scale_y,
+            "source_path": None,
+        }
+        result["black_filter"] = {
+            "excluded": black_excluded,
+            "parameters": {
+                "max_average_brightness": 8.0,
+                "bright_pixel_threshold": 25,
+                "max_bright_pixel_ratio": 0.001,
             },
         }
+        result["prepare"] = {
+            "elapsed_ms": prepare_elapsed_ms,
+            "metadata": metadata,
+        }
 
-        # 保存即将传给后端的实际 BGR 数组，单图入口不会发生批次补齐。
+        # 保存即将传给后端的实际图片，调试路径继续执行 OCR 便于观察效果。
+        model_input = processed.image
         write_image(output_directory / "model_input.png", model_input)
         result["model_input"] = {
             "image": "model_input.png",
             **image_statistics(model_input),
         }
 
-        # 复用引擎后端和现有结果整理，不因边缘淘汰而跳过 OCR。
         ocr_started_at = perf_counter()
         with engine._lock:
             raw_lines = predict_single_image(engine, model_input)
@@ -616,7 +622,8 @@ def debug_single_image(
         error_message = f"{type(error).__name__}: {error}"
         result["error"] = error_message
 
-    result["edge_filter"] = {"excluded": excluded}
+    result["edge_filter"] = {"excluded": edge_result.excluded if "edge_result" in locals() else False}
+    result["excluded"] = excluded
     result["elapsed_ms"] = (perf_counter() - started_at) * 1000
     (output_directory / "result.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2, default=str),
@@ -720,3 +727,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

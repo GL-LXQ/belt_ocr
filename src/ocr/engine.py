@@ -12,6 +12,7 @@ import numpy as np
 from .config import AppConfig
 from .grouping import group_lines_into_blocks
 from .preprocess import ImagePreprocessor
+from .roi import PreparedROI, prepare_roi
 from .types import OCRLine
 
 
@@ -336,10 +337,14 @@ class BeltOCREngine:
         elif image.ndim == 3 and image.shape[2] == 4:
             image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
 
-        # 按参考尺寸准备并裁剪 ROI。
+        # 按统一规则准备并裁剪 ROI。
         roi_started_at = perf_counter() if roi_callback is not None else 0.0
-        roi_source, output_scale_x, output_scale_y = self._resize_to_reference(image)
-        roi_img, off_x, off_y = self._resolve_roi(roi_source)
+        prepared_roi = prepare_roi(image, self.config.roi)
+        roi_img = prepared_roi.image
+        off_x = prepared_roi.off_x
+        off_y = prepared_roi.off_y
+        output_scale_x = prepared_roi.output_scale_x
+        output_scale_y = prepared_roi.output_scale_y
         if roi_callback is not None:
             roi_callback(
                 roi_img,
@@ -368,6 +373,58 @@ class BeltOCREngine:
             "source_path": source_path,
         }
         return processed.image, metadata
+
+    def process_prepared_images(
+        self,
+        prepared_images: list[tuple[np.ndarray, dict]],
+    ) -> list[dict]:
+        """对已经完成 ROI 裁剪的图片执行批量增强、推理和结果整理。
+
+        Args:
+            prepared_images: 每项包含 ROI 图像和原图坐标还原元数据。
+
+        Returns:
+            [{"image_path": None, "blocks": []}]  # 按输入顺序返回识别结果
+        """
+        if not prepared_images:
+            return []
+
+        # 只执行增强，不再调用 ROI 准备逻辑。
+        processed_images = []
+        metadata_list = []
+        for roi_image, roi_metadata in prepared_images:
+            processed = self.preprocessor.process(roi_image)
+            processed_images.append(processed.image)
+            metadata = {
+                "roi_width": int(roi_image.shape[1]),
+                "roi_height": int(roi_image.shape[0]),
+                "off_x": int(roi_metadata["off_x"]),
+                "off_y": int(roi_metadata["off_y"]),
+                "scale_x": processed.scale_x,
+                "scale_y": processed.scale_y,
+                "output_scale_x": float(roi_metadata["output_scale_x"]),
+                "output_scale_y": float(roi_metadata["output_scale_y"]),
+                "source_path": None,
+            }
+            metadata_list.append(metadata)
+
+        # 按现有批大小调用同一后端批量推理接口。
+        results = []
+        for start_index in range(0, len(processed_images), self.config.ocr.image_batch_size):
+            batch_images = processed_images[start_index:start_index + self.config.ocr.image_batch_size]
+            batch_metadata = metadata_list[start_index:start_index + self.config.ocr.image_batch_size]
+            batch_images = self._pad_batch_images(batch_images)
+            with self._lock:
+                raw_lines_list = self.backend.predict_batch(batch_images)
+            if len(raw_lines_list) != len(batch_metadata):
+                raise RuntimeError(
+                    f"OCR 返回图片数量不一致：输入 {len(batch_metadata)} 张，输出 {len(raw_lines_list)} 张"
+                )
+            results.extend(
+                self._build_result(raw_lines, metadata)
+                for raw_lines, metadata in zip(raw_lines_list, batch_metadata)
+            )
+        return results
 
     @staticmethod
     def _pad_batch_images(images: list[np.ndarray]) -> list[np.ndarray]:

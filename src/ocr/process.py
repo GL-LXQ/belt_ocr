@@ -403,7 +403,7 @@ class OcrProcess:
                     self._cycle_id = None
 
     def recognize_images(self, images):
-        """逐帧发送纯图像数据并读取整轮有序结果。
+        """逐帧发送完整图片数据并读取整轮有序结果。
 
         Args:
             images: 按顺序排列的 frame_id、宽、高和像素字节四元组。
@@ -411,6 +411,21 @@ class OcrProcess:
         Returns:
             [{"blocks": []}]  # 每个输入帧对应一个 Engine 结果
         """
+        return self._recognize_images(images, prepared=False)
+
+    def recognize_prepared_images(self, images):
+        """发送已完成 ROI 裁剪的图片及坐标信息并读取整轮结果。
+
+        Args:
+            images: 按顺序排列的 frame_id、宽、高、像素字节、ROI 偏移和坐标比例八元组。
+
+        Returns:
+            [{"blocks": []}]  # 每个输入帧对应一个 Engine 结果
+        """
+        return self._recognize_images(images, prepared=True)
+
+    def _recognize_images(self, images, *, prepared):
+        """按协议发送图片并读取整轮有序结果。"""
         with self._lock:
             self._raise_if_unavailable()
             if not self._ready or not self._request_active:
@@ -425,12 +440,25 @@ class OcrProcess:
             # 按配置发送当前批次全部图片，再读取这一批的逐图结果。
             for batch_start in range(0, len(images), self.image_batch_size):
                 batch = images[batch_start:batch_start + self.image_batch_size]
-                for frame_id, width, height, pixels in batch:
-                    self._connection.send((frame_id, width, height))
+                for image in batch:
+                    frame_id, width, height, pixels = image[:4]
+                    header = (frame_id, width, height)
+                    if prepared:
+                        header = (
+                            frame_id,
+                            width,
+                            height,
+                            image[4],
+                            image[5],
+                            image[6],
+                            image[7],
+                        )
+                    self._connection.send(header)
                     self._connection.send_bytes(pixels)
 
                 # 检查当前批次每张图片的响应和帧身份。
-                for frame_id, _, _, _ in batch:
+                for image in batch:
+                    frame_id = image[0]
                     message = self._connection.recv()
                     self._raise_worker_failure(message, request_id=request_id, phase="execution")
                     if not isinstance(message, tuple) or len(message) != 4:

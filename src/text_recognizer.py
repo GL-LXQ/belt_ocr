@@ -2,6 +2,7 @@
 
 import logging
 import math
+import numpy as np
 import re
 import time
 from collections import defaultdict
@@ -12,9 +13,12 @@ from pathlib import Path
 
 from src.models import CycleFrame, OCRResult
 from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
+from src.ocr.belt_black_frame_filter import is_black_frame
 from src.ocr.belt_edge_filter import should_exclude
 from src.ocr.config import load_config
 from src.ocr.process import OcrProcess
+from src.ocr.roi import prepare_roi
+from src.ocr.types import PreparedOCRFrame
 from src.ocr.worker_pool import OcrWorkerPool
 
 
@@ -23,6 +27,15 @@ logger = logging.getLogger(__name__)
 
 class OCRProcessingError(Exception):
     """表示本轮 OCR 处理过程中发生了可识别的处理错误。"""
+
+
+class PreparedFrameSelection(tuple):
+    """保存原始合格帧和按相同顺序准备好的 ROI 帧。"""
+
+    def __new__(cls, frames, prepared_frames):
+        instance = super().__new__(cls, frames)
+        instance.prepared_frames = tuple(prepared_frames)
+        return instance
 
 
 def _serial_number_of(candidate: dict) -> int:
@@ -56,11 +69,7 @@ class TextRecognizer:
         self.ocr_config_path = ocr_config_path or Path(__file__).resolve().parent / "ocr" / "config.yaml"
         config = load_config(self.ocr_config_path)
         roi = config.roi
-        self.edge_filter_belt_y = (
-            (roi.y, roi.y + roi.h)
-            if roi.enabled
-            else None
-        )
+        self.roi_config = roi
 
         # 按配置创建独立 Worker，暂不启动子进程。
         if ocr_pool is None:
@@ -379,17 +388,23 @@ class TextRecognizer:
                 )
         """
 
-        # 调用 OCR 子进程识别本轮全部合格帧。
-        image_results = self.recognize_images(
-            ocr_process,
-            [frame.camera_frame for frame in qualified_frames],
-            frame_ids=[frame.frame_id for frame in qualified_frames],
-        )
+        # 兼容旧调用方传入原始 CycleFrame，同时优先复用已经准备好的 ROI。
+        prepared_frames = getattr(qualified_frames, "prepared_frames", ())
+        if prepared_frames and len(prepared_frames) == len(qualified_frames):
+            image_results = self.recognize_prepared_images(ocr_process, prepared_frames)
+            result_frames = tuple(item.original_frame for item in prepared_frames)
+        else:
+            result_frames = tuple(qualified_frames)
+            image_results = self.recognize_images(
+                ocr_process,
+                [frame.camera_frame for frame in result_frames],
+                frame_ids=[frame.frame_id for frame in result_frames],
+            )
 
         # 检查 OCR 返回结果的类型和数量。
         if not isinstance(image_results, list):
             raise OCRProcessingError("模型识别结果不是图片结果列表")
-        if len(image_results) != len(qualified_frames):
+        if len(image_results) != len(result_frames):
             raise OCRProcessingError("模型识别结果数量与图片数量不一致")
 
         # 检查每张图片的 OCR 结果结构是否符合后续处理要求。
@@ -415,7 +430,7 @@ class TextRecognizer:
                 "frame_id": frame.frame_id,
                 "blocks": image_result["blocks"],
             }
-            for frame, image_result in zip(qualified_frames, image_results)
+            for frame, image_result in zip(result_frames, image_results)
         ]
 
         # 根据全部 OCR 结果选出最终文字、置信度及证据关联。
@@ -425,7 +440,7 @@ class TextRecognizer:
             line_frame_ids,
             review_reason,
             recognized_confidences,
-        ) = self.generate_final_text_and_images(frame_results, qualified_frames)
+        ) = self.generate_final_text_and_images(frame_results, result_frames)
 
         # 没有选出最终文字时，将本轮全部周期帧留给人工复核。
         if not recognized_lines:
@@ -452,89 +467,68 @@ class TextRecognizer:
             recognized_confidences=recognized_confidences,
         )
 
-    def filter_black_frames(
-        self, frames: tuple[CycleFrame, ...]
-    ) -> tuple[CycleFrame, ...]:
-        """预留纯黑帧筛选入口，目前保留全部输入帧。
+    def filter_black_frames(self, frames: tuple[CycleFrame, ...]) -> tuple[CycleFrame, ...]:
+        """使用 ROI 灰度图过滤近乎全黑的原始帧。
 
         Args:
-            frames: 按采集顺序排列的 CycleFrame。
+            frames: 按采集顺序排列的原始周期帧。
 
         Returns:
-            返回示例：
-                (
-                    CycleFrame(
-                        cycle_id="session",  # 周期编号
-                        capture_id="capture",  # 采集编号
-                        camera_serial="CAM01",  # 相机序列号
-                        frame_id="capture-1",  # 帧 ID
-                        captured_at="2026-09-19T00:00:00+00:00",  # UTC 接收时间
-                        captured_monotonic=1.0,  # 单调接收时间
-                        camera_frame=CameraFrame(
-                            camera_serial="CAM01",  # 相机序列号
-                            frame_number=1,  # SDK 帧编号
-                            device_timestamp=100,  # 设备时间戳
-                            host_timestamp=200,  # 主机时间戳
-                            received_monotonic=1.0,  # 接收单调时间
-                            width=2,  # 图像宽度
-                            height=1,  # 图像高度
-                            pixel_type=17301505,  # 像素格式编号
-                            lost_packet_count=0,  # 丢包数
-                            image_bytes=b"\x01\x02",  # 原始图像字节
-                        ),
-                    ),
-                )
+            tuple[CycleFrame, ...]  # 保留的原始周期帧
         """
-        # 纯黑帧检测暂未实现，当前直接保留全部帧。
-        return frames
-
-    def select_qualified_frames(
-        self, frames: tuple[CycleFrame, ...]
-    ) -> tuple[CycleFrame, ...]:
-        """按顺序执行纯黑帧占位筛选和边缘文字筛选。
-
-        Args:
-            frames: 按采集顺序排列的 CycleFrame。
-
-        Returns:
-            返回示例：
-                (
-                    CycleFrame(
-                        cycle_id="session",  # 周期编号
-                        capture_id="capture",  # 采集编号
-                        camera_serial="CAM01",  # 相机序列号
-                        frame_id="capture-1",  # 帧 ID
-                        captured_at="2026-09-19T00:00:00+00:00",  # UTC 接收时间
-                        captured_monotonic=1.0,  # 单调接收时间
-                        camera_frame=CameraFrame(
-                            camera_serial="CAM01",  # 相机序列号
-                            frame_number=1,  # SDK 帧编号
-                            device_timestamp=100,  # 设备时间戳
-                            host_timestamp=200,  # 主机时间戳
-                            received_monotonic=1.0,  # 接收单调时间
-                            width=2,  # 图像宽度
-                            height=1,  # 图像高度
-                            pixel_type=17301505,  # 像素格式编号
-                            lost_packet_count=0,  # 丢包数
-                            image_bytes=b"\x01\x02",  # 原始图像字节
-                        ),
-                    ),
-                )
-        """
-        # 先执行纯黑帧筛选占位函数。
-        frames_after_black_filter = self.filter_black_frames(frames)
         qualified_frames = []
-
-        # 转换图像并检测左右边缘疑似文字。
-        for frame in frames_after_black_filter:
+        for frame in frames:
             try:
                 image = convert_mono8_frame_to_array(frame.camera_frame)
-                belt_y = self.edge_filter_belt_y
-                if belt_y is None or not 0 <= belt_y[0] < belt_y[1] <= image.shape[0]:
-                    belt_y = (0, image.shape[0])
-                excluded = should_exclude(image, belt_y=belt_y)
+                roi_image = prepare_roi(image, self.roi_config).image
+            except ValueError:
+                qualified_frames.append(frame)
+                continue
+            if not is_black_frame(roi_image):
+                qualified_frames.append(frame)
+        return tuple(qualified_frames)
+
+    def _prepare_frame_for_ocr(self, frame: CycleFrame) -> PreparedOCRFrame | None:
+        """转换一帧、裁剪 ROI 并完成两项原始图像初筛。
+
+        Args:
+            frame: 待处理的原始周期帧。
+
+        Returns:
+            PreparedOCRFrame  # 合格帧及其 ROI 信息
+            None  # 图片被黑帧或边缘文字规则淘汰
+        """
+        image = convert_mono8_frame_to_array(frame.camera_frame)
+        prepared_roi = prepare_roi(image, self.roi_config)
+        roi_image = prepared_roi.image
+        if is_black_frame(roi_image):
+            return None
+        if should_exclude(roi_image):
+            return None
+        return PreparedOCRFrame(
+            original_frame=frame,
+            roi_image=roi_image,
+            off_x=prepared_roi.off_x,
+            off_y=prepared_roi.off_y,
+            output_scale_x=prepared_roi.output_scale_x,
+            output_scale_y=prepared_roi.output_scale_y,
+        )
+
+    def select_qualified_frames(self, frames: tuple[CycleFrame, ...]) -> PreparedFrameSelection:
+        """按顺序完成 ROI 准备、黑帧筛选和边缘文字筛选。
+
+        Args:
+            frames: 按采集顺序排列的原始周期帧。
+
+        Returns:
+            PreparedFrameSelection  # 元素为原始帧，属性保存对应的 ROI 帧
+        """
+        qualified_frames = []
+        prepared_frames = []
+        for frame in frames:
+            try:
+                prepared_frame = self._prepare_frame_for_ocr(frame)
             except ValueError as error:
-                # 格式异常的原始帧继续交给 OCR 入口按既有规则处理。
                 logger.warning(
                     "图片初筛无法检测 frame_id=%s，保留原帧：%s",
                     frame.frame_id,
@@ -542,13 +536,11 @@ class TextRecognizer:
                 )
                 qualified_frames.append(frame)
                 continue
-
-            # 按原有顺序保留合格的周期帧对象。
-            if not excluded:
-                qualified_frames.append(frame)
-
-        return tuple(qualified_frames)
-
+            if prepared_frame is None:
+                continue
+            qualified_frames.append(frame)
+            prepared_frames.append(prepared_frame)
+        return PreparedFrameSelection(qualified_frames, prepared_frames)
     def recognize_images(
         self,
         ocr_process: OcrProcess,
@@ -595,6 +587,40 @@ class TextRecognizer:
 
         # 子进程返回整轮原始结果，文字筛选仍由本进程完成。
         return ocr_process.recognize_images(images)
+
+    def recognize_prepared_images(
+        self,
+        ocr_process: OcrProcess,
+        prepared_frames: tuple[PreparedOCRFrame, ...],
+    ) -> list[dict]:
+        """将已准备好的 ROI 图像和坐标信息提交给 OCR Worker。
+
+        Args:
+            ocr_process: 本轮独占的 OCR Worker。
+            prepared_frames: 按采集顺序排列的合格 ROI 帧。
+
+        Returns:
+            list[dict]  # 每个 ROI 对应一个 OCR 结果
+        """
+        images = []
+        for prepared_frame in prepared_frames:
+            roi_image = prepared_frame.roi_image
+            if roi_image.ndim != 2 or roi_image.dtype.name != "uint8":
+                raise OCRProcessingError("合格 ROI 必须是二维 Mono8 图像")
+            roi_image = np.ascontiguousarray(roi_image)
+            images.append(
+                (
+                    prepared_frame.frame_id,
+                    int(roi_image.shape[1]),
+                    int(roi_image.shape[0]),
+                    roi_image.tobytes(),
+                    int(prepared_frame.off_x),
+                    int(prepared_frame.off_y),
+                    float(prepared_frame.output_scale_x),
+                    float(prepared_frame.output_scale_y),
+                )
+            )
+        return ocr_process.recognize_prepared_images(images)
 
     def _serial_number_of(candidate: dict) -> int:
         """返回 8 字符编号前 7 位数字对应的整数。
@@ -945,3 +971,4 @@ class TextRecognizer:
         # 最终连续编号按前 7 位数字从小到大排列。
         winning_group.sort(key=_serial_number_of)
         return winning_group
+
