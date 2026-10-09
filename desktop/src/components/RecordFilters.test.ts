@@ -16,7 +16,14 @@ afterEach(() => wrapper.unmount())
 describe('Element Plus 记录筛选', () => {
   it('每个查询条件都有可见的简短标签', () => {
     const labels = wrapper.findAll('.filter-panel .el-form-item__label').map((label) => label.text())
-    expect(labels).toEqual(['识别文字：', '机器：', '复核状态：', '日期范围：', '文字匹配', '完整行长度'])
+    expect(labels).toEqual([
+      '识别文字：',
+      '机器：',
+      '复核状态：',
+      '日期范围：',
+      '文字匹配：',
+      '完整行长度：',
+    ])
   })
 
   it('空字符串选项显示默认文案，并保持原始查询值', () => {
@@ -30,6 +37,22 @@ describe('Element Plus 记录筛选', () => {
     expect(selects.map((select) => select.props('modelValue'))).toEqual(['', '', 'contains', ''])
     expect(selects[0]!.findAllComponents(ElOption).map((option) => option.props('label'))).toContain('全部机器')
     expect(selects[1]!.findAllComponents(ElOption).map((option) => option.props('label'))).toContain('全部状态')
+  })
+
+  it('更多筛选也显示标签及正确的默认选项', async () => {
+    const toggle = wrapper.findAll('button').find((button) => button.text() === '更多筛选')!
+    await toggle.trigger('click')
+    const fields = wrapper.findAll('.filter-expanded .el-form-item')
+    expect(fields.map((field) => field.get('.el-form-item__label').text())).toEqual([
+      '文字匹配：',
+      '完整行长度：',
+    ])
+    const selects = wrapper.findAllComponents(ElSelect)
+    expect(selects[2]!.props('modelValue')).toBe('contains')
+    expect(selects[3]!.props('modelValue')).toBe('')
+    expect(selects[3]!.props('emptyValues')).toEqual([null, undefined])
+    expect(selects[2]!.findAllComponents(ElOption)[0]!.props('label')).toBe('包含文字')
+    expect(selects[3]!.findAllComponents(ElOption)[0]!.props('label')).toBe('不限长度')
   })
 
   it('选择和输入只更新草稿，提交才触发查询', async () => {
