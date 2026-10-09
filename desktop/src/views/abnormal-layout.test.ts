@@ -162,6 +162,13 @@ afterEach(() => {
 })
 
 describe('异常页布局还原', () => {
+  it('异常事件三个查询条件均有可见标签', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    const labels = wrapper.findAll('.abnormal-filters .el-form-item__label').map((label) => label.text())
+    expect(labels).toEqual(['机器：', '日期范围：', '处理状态：'])
+  })
+
   it('翻页后序号连续，加载期间保留当前事件的序号', async () => {
     // 为两页事件提供分页响应，并延迟第二页返回。
     const secondPage = deferredResponse()
