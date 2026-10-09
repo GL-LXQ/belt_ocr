@@ -467,7 +467,7 @@ describe('异常事件人工处理', () => {
     )
     expect(
       findSelect(wrapper, 'select[aria-label="处理状态"]')
-        .get('.el-select__selected-item')
+        .get('.el-select__placeholder')
         .text(),
     ).toBe('全部状态')
     expect(wrapper.findAll('tbody tr')).toHaveLength(2)
