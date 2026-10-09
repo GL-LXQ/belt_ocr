@@ -387,6 +387,12 @@ code,
 .filter-conditions > .el-form-item {
   margin-bottom: 0;
 }
+.filter-primary .el-form-item__label {
+  width: auto;
+  flex: none;
+  padding-right: 6px;
+  white-space: nowrap;
+}
 .filter-primary > .search-field {
   flex: 1 1 250px;
   max-width: 480px;
@@ -401,7 +407,7 @@ code,
 .filter-conditions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 12px 16px;
   flex-wrap: wrap;
 }
 .filter-conditions > .el-form-item .el-select {
