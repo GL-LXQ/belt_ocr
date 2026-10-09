@@ -37,10 +37,10 @@ describe('Element Plus 记录筛选', () => {
       'contains',
       '__all__',
     ])
-    expect(selects[0]!.get('.el-select__selected-item').text()).toBe('全部机器')
-    expect(selects[1]!.get('.el-select__selected-item').text()).toBe('全部状态')
-    expect(selects[2]!.get('.el-select__selected-item').text()).toBe('包含文字')
-    expect(selects[3]!.get('.el-select__selected-item').text()).toBe('不限长度')
+    expect(selects[0]!.get('.el-select__placeholder').text()).toBe('全部机器')
+    expect(selects[1]!.get('.el-select__placeholder').text()).toBe('全部状态')
+    expect(selects[2]!.get('.el-select__placeholder').text()).toBe('包含文字')
+    expect(selects[3]!.get('.el-select__placeholder').text()).toBe('不限长度')
     expect(wrapper.emitted('search')).toBeUndefined()
   })
 
@@ -69,8 +69,8 @@ describe('Element Plus 记录筛选', () => {
     const selects = wrapper.findAllComponents(ElSelect)
     expect(selects[2]!.props('modelValue')).toBe('contains')
     expect(selects[3]!.props('modelValue')).toBe('__all__')
-    expect(selects[2]!.get('.el-select__selected-item').text()).toBe('包含文字')
-    expect(selects[3]!.get('.el-select__selected-item').text()).toBe('不限长度')
+    expect(selects[2]!.get('.el-select__placeholder').text()).toBe('包含文字')
+    expect(selects[3]!.get('.el-select__placeholder').text()).toBe('不限长度')
   })
 
   it('选择和输入只更新草稿，提交才触发查询', async () => {
