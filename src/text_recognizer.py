@@ -12,6 +12,7 @@ from pathlib import Path
 
 from src.models import CycleFrame, OCRResult
 from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
+from src.ocr.belt_edge_filter import should_exclude
 from src.ocr.config import load_config
 from src.ocr.process import OcrProcess
 from src.ocr.worker_pool import OcrWorkerPool
@@ -53,10 +54,16 @@ class TextRecognizer:
         """
         # 确定本次监测使用的 OCR 配置路径。
         self.ocr_config_path = ocr_config_path or Path(__file__).resolve().parent / "ocr" / "config.yaml"
+        config = load_config(self.ocr_config_path)
+        roi = config.roi
+        self.edge_filter_belt_y = (
+            (roi.y, roi.y + roi.h)
+            if roi.enabled
+            else None
+        )
 
         # 按配置创建独立 Worker，暂不启动子进程。
         if ocr_pool is None:
-            config = load_config(self.ocr_config_path)
             ocr_pool = OcrWorkerPool(
                 self.ocr_config_path,
                 worker_count=config.ocr.worker_count,
@@ -445,10 +452,10 @@ class TextRecognizer:
             recognized_confidences=recognized_confidences,
         )
 
-    def select_qualified_frames(
+    def filter_black_frames(
         self, frames: tuple[CycleFrame, ...]
     ) -> tuple[CycleFrame, ...]:
-        """筛选需要进入 OCR 的周期帧；当前还未实现过滤，暂时返回全部帧。
+        """预留纯黑帧筛选入口，目前保留全部输入帧。
 
         Args:
             frames: 按采集顺序排列的 CycleFrame。
@@ -478,7 +485,69 @@ class TextRecognizer:
                     ),
                 )
         """
+        # 纯黑帧检测暂未实现，当前直接保留全部帧。
         return frames
+
+    def select_qualified_frames(
+        self, frames: tuple[CycleFrame, ...]
+    ) -> tuple[CycleFrame, ...]:
+        """按顺序执行纯黑帧占位筛选和边缘文字筛选。
+
+        Args:
+            frames: 按采集顺序排列的 CycleFrame。
+
+        Returns:
+            返回示例：
+                (
+                    CycleFrame(
+                        cycle_id="session",  # 周期编号
+                        capture_id="capture",  # 采集编号
+                        camera_serial="CAM01",  # 相机序列号
+                        frame_id="capture-1",  # 帧 ID
+                        captured_at="2026-09-19T00:00:00+00:00",  # UTC 接收时间
+                        captured_monotonic=1.0,  # 单调接收时间
+                        camera_frame=CameraFrame(
+                            camera_serial="CAM01",  # 相机序列号
+                            frame_number=1,  # SDK 帧编号
+                            device_timestamp=100,  # 设备时间戳
+                            host_timestamp=200,  # 主机时间戳
+                            received_monotonic=1.0,  # 接收单调时间
+                            width=2,  # 图像宽度
+                            height=1,  # 图像高度
+                            pixel_type=17301505,  # 像素格式编号
+                            lost_packet_count=0,  # 丢包数
+                            image_bytes=b"\x01\x02",  # 原始图像字节
+                        ),
+                    ),
+                )
+        """
+        # 先执行纯黑帧筛选占位函数。
+        frames_after_black_filter = self.filter_black_frames(frames)
+        qualified_frames = []
+
+        # 转换图像并检测左右边缘疑似文字。
+        for frame in frames_after_black_filter:
+            try:
+                image = convert_mono8_frame_to_array(frame.camera_frame)
+                belt_y = self.edge_filter_belt_y
+                if belt_y is None or not 0 <= belt_y[0] < belt_y[1] <= image.shape[0]:
+                    belt_y = (0, image.shape[0])
+                excluded = should_exclude(image, belt_y=belt_y)
+            except ValueError as error:
+                # 格式异常的原始帧继续交给 OCR 入口按既有规则处理。
+                logger.warning(
+                    "图片初筛无法检测 frame_id=%s，保留原帧：%s",
+                    frame.frame_id,
+                    str(error),
+                )
+                qualified_frames.append(frame)
+                continue
+
+            # 按原有顺序保留合格的周期帧对象。
+            if not excluded:
+                qualified_frames.append(frame)
+
+        return tuple(qualified_frames)
 
     def recognize_images(
         self,
