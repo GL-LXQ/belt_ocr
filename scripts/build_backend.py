@@ -30,7 +30,9 @@ def check_environment(*, require_ocr: bool) -> list[str]:
         errors.append("需要 Python 3.12，请使用项目 .venv 的解释器。")
 
     # 只检查模块是否存在，不加载模型、不连接 SDK，也不读取现场配置。
-    modules = ["PyInstaller", "fastapi", "uvicorn", "pydantic", "yaml", "numpy", "cv2", "serial", "pymodbus"]
+    modules = [
+        "PyInstaller", "fastapi", "uvicorn", "pydantic", "yaml", "numpy", "cv2", "serial", "pymodbus", "pynvml",
+    ]
     if require_ocr:
         modules.extend(["paddle", "paddleocr", "paddlex"])
     for module in modules:

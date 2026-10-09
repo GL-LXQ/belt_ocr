@@ -161,6 +161,7 @@ dependencies = [
     { name = "nvidia-curand-cu12", marker = "sys_platform == 'win32'" },
     { name = "nvidia-cusolver-cu12", marker = "sys_platform == 'win32'" },
     { name = "nvidia-cusparse-cu12", marker = "sys_platform == 'win32'" },
+    { name = "nvidia-ml-py" },
     { name = "nvidia-nvjitlink-cu12", marker = "sys_platform == 'win32'" },
     { name = "opencv-contrib-python" },
     { name = "paddleocr" },
@@ -194,6 +195,7 @@ requires-dist = [
     { name = "nvidia-curand-cu12", marker = "sys_platform == 'win32'", specifier = "==10.3.7.77" },
     { name = "nvidia-cusolver-cu12", marker = "sys_platform == 'win32'", specifier = "==11.7.1.2" },
     { name = "nvidia-cusparse-cu12", marker = "sys_platform == 'win32'", specifier = "==12.5.4.2" },
+    { name = "nvidia-ml-py", specifier = ">=12,<14" },
     { name = "nvidia-nvjitlink-cu12", marker = "sys_platform == 'win32'", specifier = "==12.6.85" },
     { name = "opencv-contrib-python", specifier = "==4.10.0.84" },
     { name = "paddleocr", specifier = ">=3.7,<4" },
@@ -838,6 +840,15 @@ version = "0.6.3"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/3b/9a/72ef35b399b0e183bc2e8f6f558036922d453c4d8237dab26c666a04244b/nvidia_cusparselt_cu12-0.6.3-py3-none-manylinux2014_x86_64.whl", hash = "sha256:e5c8a26c36445dd2e6812f1177978a24e2d37cacce7e090f297a688d1ec44f46", size = 156785796, upload-time = "2024-10-15T21:29:17.709Z" },
+]
+
+[[package]]
+name = "nvidia-ml-py"
+version = "13.615.71"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/fd/30/b25216758be3d3e2834825d8193609e2d71c770a8bd7984438c058c90268/nvidia_ml_py-13.615.71.tar.gz", hash = "sha256:bebe4e48f51b1dc75028c0815cb7bfa14a31a5bb80be70c9d980c6036953fc3d", size = 57485, upload-time = "2026-09-25T15:15:28.226Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/53/a1/1681dfa1c904d4e3e72e51b55a0ff012d50b766843ef832d584abe2113c6/nvidia_ml_py-13.615.71-py3-none-any.whl", hash = "sha256:959bf4adf6fe1308e4bd739e722236b0d1ec8392e2cefad33ff70c311380b9b6", size = 58132, upload-time = "2026-09-25T15:15:26.54Z" },
 ]
 
 [[package]]

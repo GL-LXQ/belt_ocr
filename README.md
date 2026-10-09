@@ -53,6 +53,7 @@ cd ..
 ```
 
 现场相机仍使用 **Windows 海康 MVS SDK**。项目当前使用 GPU 版 `paddlepaddle-gpu==3.3.0`，从飞桨官方 CUDA 12.6 源安装；Windows 所需的 NVIDIA CUDA 和 cuDNN 运行库也已明确纳入依赖和锁文件，`uv sync --frozen` 会安装到项目 `.venv`，无需单独安装完整 CUDA Toolkit。目标机器需要兼容的 NVIDIA GPU 和驱动，安装条件参见 [PaddlePaddle 官方安装说明](https://www.paddlepaddle.org.cn/documentation/docs/zh/install/pip/windows-pip.html)。源码默认 OCR 配置是 `src/ocr/config.yaml`，当前设备为 `gpu:0`，`enable_mkldnn: false`，`image_batch_size: 8`，`recognition_batch_size: 8`。三个 Worker 各自在同一张 GPU 上加载独立模型，不自动切换设备；显存容量和实际吞吐量须在目标 GPU 验证，初始化失败会停止并回收全部 Worker。图片按相机实际输出的原始像素坐标直接裁剪 ROI，再执行预处理、PaddleOCR 和结果处理；当前 ROI 为 `x=0、y=380、w=1280、h=224`，`resize_to_reference` 与 `scale_if_size_changes` 均为 `false`，不执行整图缩放或 ROI 坐标缩放，当前启用的预处理也不改变尺寸。识别框按预处理实际缩放比例还原后加上 ROI 偏移，映射回相机输出图片。`reference_width`、`reference_height` 暂为 `null`，不校验输入尺寸；确认 MVS 当前输出宽高后应填写这两个字段，以便尺寸变化时报错。MVS 硬件 ROI 调整后，须重新确认软件 ROI 相对于新输出图片的位置与范围。
+后端提供受本机会话认证保护的 `GET /api/v1/system/gpu-memory` 接口，按请求读取整张 GPU 0 的当前显存并以 GiB 返回；NVML 或 NVIDIA GPU 不可用时返回 `available=false`、`used_gb=null` 和 `total_gb=null`，不影响后端启动和其他监测任务。
 
 当前 Windows Paddle GPU 包实际使用 cuDNN 9.9 编译，但包内依赖声明仍要求 9.5.1.17；项目明确锁定 `nvidia-cudnn-cu12==9.9.0.52`，与实际编译版本保持一致。`uv pip check` 会报告这项上游版本声明冲突，须结合下述 GPU 运算和实际模型推理验证，不能仅按旧声明改回 cuDNN 9.5。
 
