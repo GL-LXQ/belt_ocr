@@ -176,7 +176,9 @@ describe('异常页布局还原', () => {
     expect(statusSelect.props('modelValue')).toBe('__all__')
     expect(machineSelect.get('.el-select__placeholder').text()).toBe('全部机器')
     expect(statusSelect.get('.el-select__placeholder').text()).toBe('全部状态')
-    const listRequest = requests.find((request) => request.pathname === '/api/v1/abnormal-events')!
+    const listRequest = requests.find(
+      (request) => request.pathname === '/api/v1/abnormal-events',
+    )!
     expect(listRequest.searchParams.has('machine_id')).toBe(false)
     expect(listRequest.searchParams.has('handling_status')).toBe(false)
   })
