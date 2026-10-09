@@ -29,7 +29,6 @@ class SaveImageParameters(ctypes.Structure):
     ]
 
 
-
 def prepare_encoder():
     """创建含真实 ctypes 图像的纯假编码器。
 
@@ -66,7 +65,6 @@ def prepare_encoder():
         image_bytes=b"\x01\x02\x03\x04",
     )
     return camera, handle, frame
-
 
 
 def test_encoded_bytes_and_input_have_independent_ownership(monkeypatch):
@@ -129,7 +127,6 @@ def test_encoded_bytes_and_input_have_independent_ownership(monkeypatch):
     assert not camera.encoding_lock.locked()
 
 
-
 @pytest.mark.parametrize("failure", ["return_code", "unknown_exception"])
 def test_encoding_failure_releases_lock(failure):
     """编码失败不会遗留编码互斥锁。
@@ -150,7 +147,6 @@ def test_encoding_failure_releases_lock(failure):
     with pytest.raises(error_type):
         camera.encode_image(frame)
     assert not camera.encoding_lock.locked()
-
 
 
 def test_encoding_buffers_release_at_return_without_gc(monkeypatch):

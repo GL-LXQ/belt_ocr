@@ -3,13 +3,14 @@
 import asyncio
 import sqlite3
 import threading
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from src.config_util import AppConfig
-from src.enums import EventType, FrequencyState
+from src.enums import CycleState, EventType, FrequencyState
 from src.models import FrequencyMeasurement, Cycle, RuntimeEvent
 from src.runtime.machine_runtime import CycleContext
 from src.runtime.system_runtime import SystemRuntime
@@ -68,7 +69,7 @@ async def test_ocr_failure_binding_precedes_queued_cycle_timeout(tmp_path, earli
     Returns:
         None  # 首因和审计次数符合接收顺序
     """
-    from src.enums import OCRState, CycleState
+    from src.enums import OCRState
     from test_machine_direct_storage import create_storage_runtime, read_abnormal_events
 
     runtime, machine, cycle = create_storage_runtime(tmp_path)
@@ -201,7 +202,7 @@ async def test_full_queue_isolates_machine_and_reclaims_events(
         返回示例：
             None  # 故障机持续 fault，其他机器运行，周期和回执正常回收
     """
-    from src.enums import CycleState, MachineOverallStatus
+    from src.enums import MachineOverallStatus
 
     # 建立活动周期并填满本机队列。
     runtime = event_runtime
@@ -504,8 +505,6 @@ async def test_overflow_worker_discards_fifo_before_slow_failure_cleanup(event_r
         返回示例：
             None  # 运行中周期各失败一次，已开始的正式保存不被改为失败
     """
-    from src.enums import CycleState
-
     # 建立现场周期、后台周期和已进入正式保存的周期。
     runtime = event_runtime
     machine = runtime.machines["1"]
@@ -609,8 +608,6 @@ async def test_idle_waits_for_background_work_without_active_cycle(
         返回示例：
             None  # 后台资源收尾后才报告 idle
     """
-    from src.enums import CycleState
-
     # 创建一个等待测试放行的后台任务。
     machine = event_runtime.machines["1"]
     release = asyncio.Event()
@@ -679,7 +676,6 @@ async def test_frequency_keeps_generated_cycle_across_close_and_next_start(
         返回示例：
             None  # 旧读数未改变关闭后频率，新读数只进入新 Session
     """
-    from dataclasses import replace
     from src.frequency_adapter import FrequencyAdapter
 
     # 建立已关闭的旧轮和活动的新轮。
@@ -762,9 +758,6 @@ async def test_io_interruption_targets_only_active_cycle(event_runtime: SystemRu
         返回示例：
             None  # 现场轮失败收尾，已 CLOSE 的后台轮继续等待识别
     """
-    from dataclasses import replace
-    from src.enums import CycleState
-
     # 同时保留一个正常 CLOSE 后台周期和一个现场活动周期。
     machine = event_runtime.machines["1"]
     old = Cycle(
@@ -832,7 +825,6 @@ def reset_runtime(event_runtime: SystemRuntime) -> SystemRuntime:
         返回示例：
             SystemRuntime(...)  # 旧轮占用现场，新轮采集由测试相机接收
     """
-    from dataclasses import replace
     from types import SimpleNamespace
     from src.camera.camera import CaptureTask
 
@@ -903,9 +895,6 @@ async def test_io_interruption_targets_cycle_created_by_queued_start(
         返回示例：
             None  # 新周期被中断一次，恢复 CLOSED 按 FIFO 解除复位等待
     """
-    from dataclasses import replace
-    from src.enums import CycleState
-
     # 暂不启动 worker，按现场顺序排入 CLOSE 和 START。
     runtime = reset_runtime
     machine = runtime.machines["1"]
@@ -1123,8 +1112,6 @@ async def test_old_close_does_not_reset_new_physical_cycle(
         返回示例：
             None  # 旧 CLOSE 被隔离，无周期编号的真实 CLOSE 仍能正常复位
     """
-    from dataclasses import replace
-
     # 中断旧轮并等待其上下文回收，复位归属仍须保留。
     runtime = reset_runtime
     machine = runtime.machines["1"]

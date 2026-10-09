@@ -422,8 +422,6 @@ async def test_di_queue_overflow_isolates_without_waiting_for_slow_machine(
         返回示例：
             None  # 首机失败收尾，另一台继续运行，正常停止释放设备锁
     """
-    from src.enums import CycleState
-
     # 保留首机真实关闭流程，第二台等待后续 DI 启动。
     runtime = batch_runtime
     first_machine = runtime.machines["1"]

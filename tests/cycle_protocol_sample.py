@@ -37,7 +37,8 @@ def produce_cycle_protocol() -> dict:
                     "failure_summary": "",  # 故障摘要
                     "cleanup_failed": False,  # 清理失败标记
                     "started_at": None,  # 启动时间
-                    "sequence": 3,  # 快照序号
+                    "io_status": None,  # IO 通信状态，未监测时为空
+                    "sequence": 4,  # 快照序号
                     "machines": [  # 机器状态
                         {
                             "id": "1",  # 机器编号
@@ -48,7 +49,7 @@ def produce_cycle_protocol() -> dict:
                             "remark": "",  # 备注
                             "created_at": None,  # 创建时间
                             "updated_at": None,  # 修改时间
-                            "camera_state": "未连接",  # 相机状态
+                            "camera_state": "未检测",  # 相机状态
                             "camera_error": "",  # 相机错误
                             "failure_reason": "",  # 机器故障
                             "status": "offline",  # 机器状态
@@ -79,7 +80,7 @@ def produce_cycle_protocol() -> dict:
                 },
                 "message": "",  # 响应提示
             },
-            "sse": "event: snapshot...",  # 真实 SSE 字节解码内容
+            "sse": "id: 5\\nevent: snapshot\\ndata: {...}\\n\\n",  # 带现场关闭通知标记的 SSE 帧原文
         }
     """
     with TemporaryDirectory(prefix="belt-cycle-protocol-") as temporary_directory:
@@ -111,6 +112,7 @@ def produce_cycle_protocol() -> dict:
 
             Returns:
                 {  # 与 SystemRuntime.start 一致的回调字典
+                    "notify_io_status": ...,  # 更新 IO 通信状态
                     "notify_camera_state": update_camera_state,  # 更新相机状态
                     "notify_cycle_progress": update_cycle_progress,  # 更新周期进度
                     "notify_ocr_result": update_ocr_result,  # 更新识别文字

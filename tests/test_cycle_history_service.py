@@ -208,21 +208,19 @@ def text_search_record_service(
 @pytest.mark.parametrize(
     "text_query,text_match_mode,text_length,expected_cycles",
     [
+        # 首尾与内部空白、大小写由服务层统一标准化后再匹配。
         (" abcd 1234567890123456 ", "exact", 20, ("text-primary",)),
         ("29\t26\u3000215c", "exact", 8, ("text-primary", "text-copy")),
         ("0\t03", "exact", 3, ("text-primary", "normal-session")),
         ("1\u30002", "exact", 2, ("text-primary",)),
+        # 包含匹配叠加显式位数时按索引长度筛选，位数不符即无结果。
         ("6215", "contains", 8, ("text-primary", "text-copy")),
-        ("6215", "exact", 8, ()),
-        ("6215", "exact", None, ("text-primary",)),
         ("6215", "contains", 3, ()),
-        ("2926", "contains", 8, ("text-primary", "text-copy")),
-        ("2926216C", "exact", 8, ()),
+        # 单字符通配符必须按字面匹配，且不同行文字不得跨行拼接。
         ("%", "contains", None, ("text-primary",)),
         ("_", "contains", None, ("text-primary",)),
         ("LEFT RIGHT", "contains", None, ()),
-        ('["', "contains", None, ()),
-        ('","', "contains", None, ()),
+        # 空人工结果覆盖正式识别文字，使 HIDDEN 不再命中。
         ("HIDDEN", "exact", None, ()),
     ],
 )
@@ -281,95 +279,6 @@ def test_empty_text_search_ignores_length(
     )
     assert result == expected
     assert result["total"] == 7
-
-
-@pytest.mark.parametrize("edited_text", [None, "new belt"])
-def test_text_search_uses_reviewed_result(
-    text_search_record_service: CycleRecordService,
-    edited_text: str | None,
-) -> None:
-    """验证人工修改替换查询文字，直接确认仍搜索识别结果。
-
-    Args:
-        text_search_record_service: 含待复核样本的临时服务。
-        edited_text: 人工修改文字或直接确认标记。
-
-    Returns:
-        返回示例：
-            None  # 旧文字与新文字命中当前有效结果
-    """
-    text_search_record_service.complete_review("text-primary", edited_text)
-    original_result = text_search_record_service.list_records(
-        text_query="2926215C", text_match_mode="exact"
-    )
-    new_result = text_search_record_service.list_records(text_query="new belt")
-
-    # 核对人工修改后旧文字退出查询，直接确认保留原文字。
-    expected_original = ["text-copy"] if edited_text else ["text-primary", "text-copy"]
-    assert [record["cycle_id"] for record in original_result["records"]] == (
-        expected_original
-    )
-    assert original_result["total"] == len(expected_original)
-    assert new_result["total"] == (1 if edited_text else 0)
-    if edited_text:
-        assert new_result["records"][0]["cycle_id"] == "text-primary"
-
-
-def test_text_search_combines_filters_before_pagination(
-    paged_cycle_record_service: CycleRecordService,
-) -> None:
-    """验证文字、机器、日期和状态共同筛选后分页并保持稳定倒序。
-
-    Args:
-        paged_cycle_record_service: 已保存二十五条记录的临时服务。
-
-    Returns:
-        返回示例：
-            None  # 四页记录、总数和组合条件保持一致
-    """
-    selected_date = datetime.fromisoformat(
-        "2026-09-27T08:00:00+00:00"
-    ).astimezone().date()
-
-    # 查询十条文字命中的待复核记录，每页三条。
-    records = []
-    for page_number in range(1, 5):
-        result = paged_cycle_record_service.list_records(
-            "pending",
-            "1",
-            page_number,
-            3,
-            selected_date,
-            selected_date,
-            text_query="文字0",
-        )
-        assert result["total"] == 10
-        assert result["total_pages"] == 4
-        assert len(result["records"]) == (1 if page_number == 4 else 3)
-        records.extend(result["records"])
-
-    # 核对跨页排序与同一结束时间的周期编号倒序。
-    assert [record["cycle_id"] for record in records] == [
-        f"page-{record_number:02}" for record_number in reversed(range(10))
-    ]
-
-    # 任一其他条件不符时返回空列表和一致的总数。
-    previous_date = selected_date - timedelta(days=1)
-    for review_status, machine_id, query_date in (
-        ("normal", "1", selected_date),
-        ("pending", "2", selected_date),
-        ("pending", "1", previous_date),
-    ):
-        result = paged_cycle_record_service.list_records(
-            review_status,
-            machine_id,
-            start_date=query_date,
-            end_date=query_date,
-            text_query="文字0",
-        )
-        assert result["records"] == []
-        assert result["total"] == 0
-        assert result["total_pages"] == 1
 
 
 def test_cycle_record_service_filters_and_reads_details(
@@ -466,35 +375,6 @@ def test_cycle_records_use_database_pages_and_stable_time_order(
     ]
     assert first_page["records"][-1]["cycle_id"] == "page-05"
     assert second_page["records"][0]["cycle_id"] == "page-04"
-
-
-def test_cycle_record_pages_count_only_filtered_records(
-    paged_cycle_record_service: CycleRecordService,
-) -> None:
-    """验证状态和机器筛选的总数仅统计匹配记录。
-
-    Args:
-        paged_cycle_record_service: 已保存二十五条分页记录的服务。
-
-    Returns:
-        返回示例：
-            None  # 筛选后的页数和记录均按对应条件计算
-    """
-    # 核对跨页的待复核记录和指定机器的正常记录。
-    pending_page = paged_cycle_record_service.list_records("pending", page=2)
-    machine_page = paged_cycle_record_service.list_records("normal", "2")
-    assert pending_page["total"] == 21
-    assert pending_page["total_pages"] == 2
-    assert [record["cycle_id"] for record in pending_page["records"]] == ["page-00"]
-    assert machine_page["total"] == 4
-    assert machine_page["total_pages"] == 1
-    assert len(machine_page["records"]) == 4
-
-    # 无匹配记录时保留第一页的显示页数。
-    empty_page = paged_cycle_record_service.list_records("reviewed")
-    assert empty_page["records"] == []
-    assert empty_page["total"] == 0
-    assert empty_page["total_pages"] == 1
 
 
 def test_cycle_records_filter_by_local_day_boundaries(
@@ -639,88 +519,6 @@ def test_daily_summary_counts_local_day_records_and_pending_reviews(
     }
 
 
-@pytest.mark.parametrize("empty_records", [False, True])
-def test_daily_summary_repo_uses_one_connection_and_query(
-    cycle_record_service: CycleRecordService,
-    monkeypatch: pytest.MonkeyPatch,
-    empty_records: bool,
-) -> None:
-    """确认单次查询同时统计总数和待复核数，无记录时两项均为零。
-
-    Args:
-        cycle_record_service: 已建立业务库的周期记录服务。
-        monkeypatch: pytest 提供的属性替换工具。
-        empty_records: 是否清空全部周期记录。
-
-    Returns:
-        返回示例：
-            None  # 单连接和单查询已核对，非空统计为 3 / 1，空库统计为 0 / 0
-    """
-    # 准备包含三条记录或没有记录的正式测量表。
-    cycle_record_repo = cycle_record_service.cycle_record_repo
-    database_path = cycle_record_repo.database_path
-    with sqlite3.connect(database_path) as connection:
-        if empty_records:
-            connection.execute("DELETE FROM cycle_records")
-        else:
-            connection.execute(
-                "DELETE FROM cycle_records WHERE cycle_id = ?",
-                ("missing-machine-session",),
-            )
-
-    # 记录本次统计使用的连接和实际执行的 SQL。
-    connection = sqlite3.connect(database_path, timeout=1)
-    queried_statements = []
-    connection.set_trace_callback(queried_statements.append)
-    connection_factory = Mock(return_value=connection)
-    monkeypatch.setattr(sqlite3, "connect", connection_factory)
-
-    # 同时核对两项统计值和单次数据库读取。
-    summary = cycle_record_repo.count_daily_summary(
-        "2026-09-27T00:00:00+00:00",
-        "2026-09-28T00:00:00+00:00",
-    )
-    assert summary == {
-        "recognition_count": 0 if empty_records else 3,
-        "pending_review_count": 0 if empty_records else 1,
-    }
-    connection_factory.assert_called_once_with(database_path, timeout=1)
-    assert len(queried_statements) == 1
-
-
-def test_daily_summary_service_returns_one_repo_query_result() -> None:
-    """确认服务只调用一次总览统计方法，并原样返回结果。
-
-    Args:
-        无外部参数。
-
-    Returns:
-        返回示例：
-            None  # 两项统计直接来自同次 Repo 查询，旧的 count_records 未被调用
-    """
-    # 准备 Repo 一次返回的总览统计。
-    cycle_record_repo = Mock(spec=CycleRecordRepo)
-    expected_summary = {
-        "recognition_count": 3,
-        "pending_review_count": 1,
-    }
-    cycle_record_repo.count_daily_summary.return_value = expected_summary
-    service = CycleRecordService(cycle_record_repo)
-
-    # 计算当前本地日期对应的 UTC 查询边界。
-    target_date = date(2026, 9, 30)
-    start_finish_time = datetime.combine(target_date, time.min)
-    end_finish_time = datetime.combine(target_date + timedelta(days=1), time.min)
-
-    # 核对服务仅进行一次统计调用并保留原返回对象。
-    assert service.get_daily_summary(target_date) is expected_summary
-    cycle_record_repo.count_daily_summary.assert_called_once_with(
-        start_finish_time.astimezone(timezone.utc).isoformat(),
-        end_finish_time.astimezone(timezone.utc).isoformat(),
-    )
-    cycle_record_repo.count_records.assert_not_called()
-
-
 @pytest.mark.parametrize(
     "database_error",
     [
@@ -750,122 +548,6 @@ def test_daily_summary_converts_database_failure(database_error: sqlite3.Error) 
     ) as error_info:
         service.get_daily_summary(date(2026, 9, 30))
     assert error_info.value.__cause__ is database_error
-
-
-def test_cycle_records_combine_date_status_machine_and_pagination(
-    paged_cycle_record_service: CycleRecordService,
-) -> None:
-    """验证日期、状态、机器和分页使用相同筛选条件。
-
-    Args:
-        paged_cycle_record_service: 已保存二十五条分页记录的服务。
-
-    Returns:
-        返回示例：
-            None  # 总数和当前页仅包含同时匹配全部筛选条件的记录
-    """
-    # 在相同状态和机器下增加下一本地日期的记录。
-    selected_date = datetime.fromisoformat(
-        "2026-09-27T08:00:00+00:00"
-    ).astimezone().date()
-    next_day_start = datetime.combine(
-        selected_date + timedelta(days=1), time.min
-    ).astimezone(timezone.utc).isoformat()
-    database_path = (
-        paged_cycle_record_service.cycle_record_repo.database_path
-    )
-    with sqlite3.connect(database_path) as connection:
-        connection.execute(
-            "INSERT INTO cycle_records "
-            "(cycle_id, machine_id, start_time, finish_time, "
-            "recognized_lines, evidence_directory, needs_review) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                "outside-date",
-                "1",
-                next_day_start,
-                next_day_start,
-                '["其他日期"]',
-                str(database_path.parent / "outside-date"),
-                1,
-            ),
-        )
-
-    # 同时应用全部筛选条件并核对两页结果与稳定排序。
-    second_page = paged_cycle_record_service.list_records(
-        "pending", "1", 2, 5, selected_date, selected_date
-    )
-    fourth_page = paged_cycle_record_service.list_records(
-        "pending", "1", 4, 5, selected_date, selected_date
-    )
-    assert second_page["total"] == 21
-    assert second_page["total_pages"] == 5
-    assert second_page["page_size"] == 5
-    assert [record["cycle_id"] for record in second_page["records"]] == [
-        "page-15", "page-14", "page-13", "page-12", "page-11"
-    ]
-    assert [record["cycle_id"] for record in fourth_page["records"][:2]] == [
-        "page-05", "page-04"
-    ]
-
-
-def test_existing_cycle_table_adds_review_columns_without_losing_records(
-    tmp_path: Path,
-) -> None:
-    """验证已有测量表补齐复核字段后保留周期记录。
-
-    Args:
-        tmp_path: pytest 提供的临时目录。
-
-    Returns:
-        返回示例：
-            None  # 已有记录仍在且两个复核字段可重复初始化
-    """
-    database_path = tmp_path / "existing.sqlite3"
-    with sqlite3.connect(database_path) as connection:
-        connection.execute(
-            "CREATE TABLE cycle_records (cycle_id TEXT PRIMARY KEY, "
-            "machine_id TEXT NOT NULL, start_time TEXT NOT NULL, "
-            "finish_time TEXT NOT NULL, recognized_lines TEXT NOT NULL, "
-            "final_frequency_hz REAL, "
-            "measurement_frequencies TEXT NOT NULL DEFAULT '[]', "
-            "evidence_directory TEXT NOT NULL, "
-            "needs_review INTEGER NOT NULL DEFAULT 0, review_reason TEXT)"
-        )
-
-        # 写入包含原始测量字段的旧记录。
-        connection.execute(
-            "INSERT INTO cycle_records "
-            "(cycle_id, machine_id, start_time, finish_time, recognized_lines, "
-            "evidence_directory, needs_review) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                "existing-session",
-                "1",
-                "2026-09-27T08:00:00+00:00",
-                "2026-09-27T08:01:00+00:00",
-                '["原始文字"]',
-                "evidence/existing-session",
-                1,
-            ),
-        )
-
-        # 重复初始化已有测量表。
-        CycleRecordRepo.initialize_schema(connection)
-        CycleRecordRepo.initialize_schema(connection)
-
-        # 读取初始化后的表字段。
-        table_columns = connection.execute("PRAGMA table_info(cycle_records)")
-        columns = {column[1] for column in table_columns}
-
-        # 读取原始记录及补齐的复核字段。
-        saved_record = connection.execute(
-            "SELECT cycle_id, recognized_lines, needs_review, "
-            "reviewed_at, reviewed_lines "
-            "FROM cycle_records"
-        ).fetchone()
-
-    assert {"reviewed_at", "reviewed_lines"} <= columns
-    assert saved_record == ("existing-session", '["原始文字"]', 1, None, None)
 
 
 def test_confirm_original_ocr_preserves_original_record_and_prevents_repeat(

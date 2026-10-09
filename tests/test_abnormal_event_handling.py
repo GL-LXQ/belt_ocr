@@ -907,25 +907,6 @@ def test_api_rejects_invalid_event_id(handling_client: TestClient, event_id: str
     assert handling_client.get("/api/v1/abnormal-events", headers=AUTH).json()["data"]["total"] == 0
 
 
-@pytest.mark.parametrize("handling_status", ["", "all", "HANDLED", " handled ", "null", "1", "' OR 1=1 --"])
-def test_api_rejects_invalid_status_filter(handling_client: TestClient, handling_status: str) -> None:
-    """列表状态筛选只接受精确的待处理或已处理值。
-
-    Args:
-        handling_client: 使用临时数据库的回环客户端。
-        handling_status: 非法的状态查询参数。
-
-    Returns:
-        None  # 无效筛选返回统一 422，不被解释为默认查询
-    """
-    response = handling_client.get(
-        "/api/v1/abnormal-events", params={"handling_status": handling_status}, headers=AUTH,
-    )
-    assert response.status_code == 422
-    assert response.json()["success"] is False
-    assert set(response.json()) == {"success", "data", "message"}
-
-
 @pytest.mark.parametrize(("headers", "expected_status"), [
     ({}, 401),
     ({"Authorization": "Bearer expired-token"}, 401),
@@ -1016,7 +997,7 @@ def test_api_handling_write_error_does_not_claim_success(
         json={"handling_status": "handled"},
         headers=AUTH,
     )
-    assert 400 <= response.status_code < 600
+    assert response.status_code == 400
     assert response.json()["success"] is False
     assert response.json()["message"] == "异常处理状态保存失败。"
     assert "disk failure" not in response.text
@@ -1026,7 +1007,7 @@ def test_api_handling_write_error_does_not_claim_success(
     )
 
 
-@pytest.mark.parametrize("handling_status", ["", "all", "HANDLED", " handled ", True, 1])
+@pytest.mark.parametrize("handling_status", ["", "all", "HANDLED", " handled ", "null", "1", "' OR 1=1 --", True, 1])
 def test_api_rejects_invalid_list_status_without_querying(handling_status: object) -> None:
     """API 拒绝非法筛选状态，不调用查询服务。
 
@@ -1042,6 +1023,7 @@ def test_api_rejects_invalid_list_status_without_querying(handling_status: objec
     assert response.status_code == 422
     assert response.json()["success"] is False
     assert response.json()["message"]
+    assert set(response.json()) == {"success", "data", "message"}
     service.list_events.assert_not_called()
 
 

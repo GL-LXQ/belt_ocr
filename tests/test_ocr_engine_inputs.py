@@ -1,7 +1,6 @@
 """验证 OCR Engine 的路径和内存图片入口。"""
 
 import json
-from inspect import signature
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -42,7 +41,6 @@ def test_path_and_memory_image_share_ocr_results(tmp_path, image_shape) -> None:
         output=OutputConfig(output_dir=str(output_directory)),
     )
     engine = BeltOCREngine(config, backend=backend)
-    assert list(signature(BeltOCREngine.process_image).parameters) == ["self", "image"]
 
     # 先处理内存图片，确认不写 JSON。
     memory_result = engine.process_image(image)

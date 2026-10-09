@@ -614,7 +614,7 @@ async def test_blocked_late_frequency_audit_does_not_delay_device_stop(tmp_path)
     Returns:
         None  # worker 已退出，资源关闭仍等待后台审计实际写入
     """
-    from src.enums import EventType, OCRState
+    from src.enums import EventType
     from src.models import FrequencyMeasurement, RuntimeEvent
     from test_machine_direct_storage import create_storage_runtime, read_abnormal_events
 

@@ -418,7 +418,7 @@ describe('详情开合与减弱动态效果', () => {
     }
   })
 
-  it('查询反馈与页面源码都不使用延时动画', () => {
+  it('两个列表页源码不使用定时器和延时过渡', () => {
     for (const view of ['HistoryView', 'AbnormalView']) {
       const source = readFileSync(resolve(process.cwd(), 'src/views/' + view + '.vue'), 'utf8')
       expect(source).not.toMatch(/setTimeout|transition-delay|animation-delay/)

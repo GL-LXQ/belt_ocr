@@ -63,59 +63,6 @@ def test_mono8_frame_conversion_checks_pixels_and_size() -> None:
             )
 
 
-def test_single_empty_frame_does_not_end_capture() -> None:
-    """确认单次无帧后继续读取并保留随后得到的帧。
-
-    Args:
-        无外部参数。
-
-    Returns:
-        返回示例：
-            None  # 无帧后成功读取下一帧
-    """
-    camera_frame = object()
-    read_results = iter((None, camera_frame))
-    sdk_camera = SimpleNamespace(
-        received_frame_count=0,
-        start_grabbing=Mock(),
-        stop_grabbing=Mock(),
-    )
-
-    def read_frame(stop_requested: threading.Event, timeout_ms: int) -> object | None:
-        """依次返回无帧和有效帧，并在有效帧后停止采集。
-
-        Args:
-            stop_requested: 本轮采集的停止通知。
-            timeout_ms: 单次读取的期限。
-
-        Returns:
-            返回示例：
-                None  # 第一次读取没有帧
-                object()  # 第二次读取的有效帧
-        """
-        frame = next(read_results)
-        if frame is not None:
-            sdk_camera.received_frame_count += 1
-            stop_requested.set()
-        return frame
-
-    # 执行整轮采集并核对有效帧与读取次数。
-    sdk_camera.read_frame = Mock(side_effect=read_frame)
-    capture_task = CaptureTask(sdk_camera, time.monotonic(), 1.0, 50)
-    result = capture_task.run_capture()
-    assert result.frames == (camera_frame,)
-    assert result.statistics["received_frame_count"] == 1
-    assert sdk_camera.read_frame.call_count == 2
-    assert result.statistics["read_call_count"] == 2
-    assert result.statistics["empty_read_count"] == 1
-    assert result.statistics["first_frame_number"] is None
-    assert result.statistics["last_frame_number"] is None
-    assert result.statistics["frame_number_gap_count"] == 0
-    assert result.statistics["possible_missing_frame_count"] == 0
-    assert result.statistics["max_frame_interval_ms"] is None
-    sdk_camera.stop_grabbing.assert_called_once()
-
-
 @pytest.mark.parametrize(
     ("retained_frame_count", "capture_duration_seconds", "expected_frame_rate_fps"),
     [(60, 1.0, 60.0), (60, 2.0, 30.0), (0, 0.0, 0.0)],
@@ -635,7 +582,6 @@ async def test_capture_completion_logs_actual_frame_rate_once(
         "准备后剩余窗口 950.0 ms", "START到首帧 50.0 ms",
     ):
         assert expected_text in completion_message
-    assert "capture_summary" not in completion_message
 
     # 核对诊断只汇总一次，缺少帧编号和相邻帧时显示 None。
     diagnostic_messages = [

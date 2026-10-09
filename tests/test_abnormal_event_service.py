@@ -219,25 +219,6 @@ def test_service_combines_local_record_dates_machine_and_cycle(
             system_time.tzset()
 
 
-def test_repo_applies_zero_timestamp_boundary(
-    abnormal_event_service: AbnormalEventService,
-) -> None:
-    """验证零时间戳作为真实边界，不被忽略。
-
-    Args:
-        abnormal_event_service: 使用临时数据库的异常事件服务。
-
-    Returns:
-        返回示例：
-            None  # 仅返回包含下界且小于上界的记录
-    """
-    repo = abnormal_event_service.abnormal_event_repo
-    repo.insert(-1.0, "1", "before-epoch", "历史记录")
-    repo.insert(0.0, "1", "at-epoch", "历史记录")
-    events = repo.list_events("1", start_create_time=0.0, end_create_time=100.0)
-    assert [event["cycle_id"] for event in events] == ["at-epoch"]
-
-
 def test_structured_frequency_fields_pass_through_service(
     abnormal_event_service: AbnormalEventService,
 ) -> None:

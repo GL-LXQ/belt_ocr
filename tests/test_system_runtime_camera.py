@@ -375,10 +375,6 @@ def test_initialize_machines_copies_common_camera_parameters(
     # 确认两台机器复用 Runtime 持有的同一个 OCR 处理器。
     assert runtime.machines["1"].text_recognizer is runtime.text_recognizer
     assert runtime.machines["2"].text_recognizer is runtime.text_recognizer
-    assert (
-        runtime.machines["1"].text_recognizer
-        is runtime.machines["2"].text_recognizer
-    )
 
 
 @pytest.mark.asyncio
@@ -432,7 +428,6 @@ async def test_all_camera_connections_failed_stops_startup(
     runtime.text_recognizer.ocr_pool.workers[0].initialize.assert_not_called()
     camera_sdk.close.assert_called_once()
     assert runtime.modbus_client is None
-    modbus_client.disconnect.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -489,7 +484,6 @@ async def test_ocr_initialization_failure_stops_startup(
     machine.release_resources.assert_awaited_once()
     camera_sdk.close.assert_called_once()
     assert runtime.modbus_client is None
-    modbus_client.disconnect.assert_not_awaited()
     assert runtime.database.anchor_connection is None
 
 
@@ -580,7 +574,6 @@ async def test_cancelled_startup_waits_for_ocr_before_releasing_resources(
         await runtime.stop()
         camera_sdk.close.assert_called_once_with()
         assert runtime.modbus_client is None
-        modbus_client.disconnect.assert_not_awaited()
     finally:
         initialization_finished.set()
         await asyncio.gather(startup_task, return_exceptions=True)

@@ -200,7 +200,7 @@ describe('共享页面标题和导航', () => {
     expect(wrapper.get('.page-heading .workspace-chip').text()).toBe('监测未运行')
     expect(wrapper.get('.page-heading .connection-pill').text()).toBe('实时连接')
 
-    // 删除冗余文字的同时删除原顶栏节点，释放页面上方空间。
+    // 路由 meta 中遗留的 eyebrow 英文文字不再渲染。
     expect(wrapper.find('.page-heading .eyebrow').exists()).toBe(false)
     expect(wrapper.text()).not.toContain(route.meta.eyebrow)
   })
