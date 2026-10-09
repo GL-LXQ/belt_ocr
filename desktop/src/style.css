@@ -387,10 +387,12 @@ code,
 .filter-conditions > .el-form-item {
   margin-bottom: 0;
 }
-.filter-primary .el-form-item__label {
+/* 普通筛选与更多筛选的标签都紧贴各自控件。 */
+.filter-primary .el-form-item__label,
+.filter-expanded .el-form-item__label {
   width: auto;
   flex: none;
-  padding-right: 6px;
+  padding-right: 2px;
   white-space: nowrap;
 }
 .filter-primary > .search-field {
