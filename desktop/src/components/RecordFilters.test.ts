@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
-import { ElSelect } from 'element-plus'
+import { ElOption, ElSelect } from 'element-plus'
 import RecordFilters from './RecordFilters.vue'
 import DateRangeFilter from './DateRangeFilter.vue'
 import { emptyFilters } from '../composables/useRecords'
@@ -28,8 +28,8 @@ describe('Element Plus 记录筛选', () => {
       [null, undefined],
     ])
     expect(selects.map((select) => select.props('modelValue'))).toEqual(['', '', 'contains', ''])
-    expect(wrapper.get('.filter-conditions').text()).toContain('全部机器')
-    expect(wrapper.get('.filter-conditions').text()).toContain('全部状态')
+    expect(selects[0]!.findAllComponents(ElOption).map((option) => option.props('label'))).toContain('全部机器')
+    expect(selects[1]!.findAllComponents(ElOption).map((option) => option.props('label'))).toContain('全部状态')
   })
 
   it('选择和输入只更新草稿，提交才触发查询', async () => {
