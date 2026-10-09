@@ -191,11 +191,21 @@ describe('异常页布局还原', () => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
 
-    const listRequest = requests.filter((request) => request.pathname === '/api/v1/abnormal-events').at(-1)!
+    const listRequest = requests
+      .filter((request) => request.pathname === '/api/v1/abnormal-events')
+      .at(-1)!
     expect(listRequest.searchParams.has('machine_id')).toBe(false)
     expect(listRequest.searchParams.has('handling_status')).toBe(false)
-    expect(findSelect(wrapper, 'select[aria-label="异常机器"]').get('.el-select__selected-item').text()).toBe('全部机器')
-    expect(findSelect(wrapper, 'select[aria-label="处理状态"]').get('.el-select__selected-item').text()).toBe('全部状态')
+    expect(
+      findSelect(wrapper, 'select[aria-label="异常机器"]')
+        .get('.el-select__selected-item')
+        .text(),
+    ).toBe('全部机器')
+    expect(
+      findSelect(wrapper, 'select[aria-label="处理状态"]')
+        .get('.el-select__selected-item')
+        .text(),
+    ).toBe('全部状态')
   })
 
   it('翻页后序号连续，加载期间保留当前事件的序号', async () => {
