@@ -31,6 +31,7 @@ from src.api.machine_routes import create_machine_router
 from src.api.cycle_record_routes import create_cycle_record_router
 from src.api.configuration_routes import create_configuration_router
 from src.api.evidence_routes import create_evidence_router
+from src.api.gpu_memory_routes import create_gpu_memory_router
 from src.api.responses import ResourceStreamingResponse, make_response
 from src.api.models import ApiResult, RuntimeSnapshot
 from src.api.security import DEFAULT_ORIGINS, LocalSessionMiddleware
@@ -328,4 +329,7 @@ def create_app(
 
     # 证据路由按请求取得当前服务，复用统一认证与异常处理。
     application.include_router(create_evidence_router(), prefix="/api/v1")
+
+    # GPU 显存查询使用同步路由，由 FastAPI 在线程池中执行 NVML 调用。
+    application.include_router(create_gpu_memory_router(), prefix="/api/v1")
     return application

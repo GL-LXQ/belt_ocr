@@ -19,6 +19,14 @@ class ApiResult(BaseModel, Generic[ResponseData]):
     message: str = ""
 
 
+class GpuMemoryStatus(BaseModel):
+    """定义 GPU 显存查询接口的响应数据。"""
+
+    available: bool
+    used_gb: float | None
+    total_gb: float | None
+
+
 class MachineInput(BaseModel):
     """限制机器配置写入字段和基础输入长度。"""
 

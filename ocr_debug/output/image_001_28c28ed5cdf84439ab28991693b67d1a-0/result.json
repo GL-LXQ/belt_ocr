@@ -1,0 +1,636 @@
+{
+  "input": {
+    "path": "D:/develop/my-projects/belt_ocr/runtime/evidence/20261008/1/6961e9ca8c644e53b36028045ad5e8ab/28c28ed5cdf84439ab28991693b67d1a-0.jpg",
+    "width": 1280,
+    "height": 1024,
+    "channels": 1,
+    "dtype": "uint8",
+    "min_gray": 0.0,
+    "max_gray": 253.0,
+    "mean_gray": 8.181756591796875,
+    "std_gray": 16.45988789970129
+  },
+  "steps": [
+    {
+      "index": 0,
+      "name": "original",
+      "image": "00_original.png",
+      "parameters": {},
+      "width": 1280,
+      "height": 1024,
+      "channels": 1,
+      "dtype": "uint8",
+      "min_gray": 0.0,
+      "max_gray": 253.0,
+      "mean_gray": 8.181756591796875,
+      "std_gray": 16.45988789970129,
+      "elapsed_ms": 0.0
+    },
+    {
+      "index": 1,
+      "name": "black_filter",
+      "image": null,
+      "parameters": {
+        "implemented": false
+      },
+      "elapsed_ms": 0.0,
+      "result": {
+        "implemented": false,
+        "status": "not_implemented"
+      }
+    },
+    {
+      "index": 2,
+      "name": "edge_filter",
+      "image": "01_edge_filter.png",
+      "parameters": {
+        "edge_ratio": 0.035,
+        "belt_y": [
+          380,
+          604
+        ],
+        "edge_width": 45,
+        "sigma": 8.0,
+        "min_height": 6,
+        "min_area": 20,
+        "halo": 40,
+        "contrast_threshold": 35
+      },
+      "elapsed_ms": 34.59890000522137,
+      "width": 1280,
+      "height": 1024,
+      "channels": 3,
+      "dtype": "uint8",
+      "min_gray": 0.0,
+      "max_gray": 253.0,
+      "mean_gray": 8.5041015625,
+      "std_gray": 17.801021648405175,
+      "result": {
+        "excluded": false,
+        "belt_y": [
+          380,
+          604
+        ],
+        "image_width": 1280,
+        "image_height": 1024,
+        "edge_ratio": 0.035,
+        "edge_width": 45,
+        "sigma": 8.0,
+        "min_height": 6,
+        "min_area": 20,
+        "halo": 40,
+        "contrast_threshold": 35,
+        "left_hits": 0,
+        "right_hits": 0,
+        "boxes": []
+      }
+    },
+    {
+      "index": 3,
+      "name": "roi",
+      "image": "02_roi.png",
+      "parameters": {
+        "enabled": true,
+        "configured": {
+          "x": 0,
+          "y": 380,
+          "w": 1280,
+          "h": 224
+        },
+        "actual": {
+          "x": 0,
+          "y": 380,
+          "width": 1280,
+          "height": 224
+        },
+        "output_scale_x": 1.0,
+        "output_scale_y": 1.0
+      },
+      "elapsed_ms": 0.017900019884109497,
+      "width": 1280,
+      "height": 224,
+      "channels": 3,
+      "dtype": "uint8",
+      "min_gray": 0.0,
+      "max_gray": 253.0,
+      "mean_gray": 28.041891043526785,
+      "std_gray": 26.632032538098517
+    },
+    {
+      "index": 4,
+      "name": "tophat",
+      "image": "03_tophat.png",
+      "parameters": {
+        "enabled": true,
+        "type": "tophat",
+        "kernel_size": 21,
+        "shape": "rect"
+      },
+      "elapsed_ms": 0.3872999222949147,
+      "width": 1280,
+      "height": 224,
+      "channels": 1,
+      "dtype": "uint8",
+      "min_gray": 0.0,
+      "max_gray": 223.0,
+      "mean_gray": 13.314878627232142,
+      "std_gray": 18.51804178468658
+    },
+    {
+      "index": 5,
+      "name": "contrast_stretch",
+      "image": "04_contrast_stretch.png",
+      "parameters": {
+        "enabled": true,
+        "type": "contrast_stretch",
+        "low_percentile": 1.0,
+        "high_percentile": 99.0
+      },
+      "elapsed_ms": 2.584999892860651,
+      "width": 1280,
+      "height": 224,
+      "channels": 1,
+      "dtype": "uint8",
+      "min_gray": 0.0,
+      "max_gray": 255.0,
+      "mean_gray": 30.7526123046875,
+      "std_gray": 41.05367162003387
+    },
+    {
+      "index": 6,
+      "name": "remove_horizontal_lines",
+      "image": "05_remove_horizontal_lines.png",
+      "parameters": {
+        "enabled": true,
+        "type": "remove_horizontal_lines",
+        "line_length": 51,
+        "line_height": 1,
+        "vertical_dilate": 2,
+        "strength": 1.0
+      },
+      "elapsed_ms": 0.4233999643474817,
+      "width": 1280,
+      "height": 224,
+      "channels": 1,
+      "dtype": "uint8",
+      "min_gray": 0.0,
+      "max_gray": 255.0,
+      "mean_gray": 21.368282645089284,
+      "std_gray": 36.273096742652235
+    },
+    {
+      "index": 7,
+      "name": "bilateral_filter",
+      "image": "06_bilateral_filter.png",
+      "parameters": {
+        "enabled": true,
+        "type": "bilateral_filter",
+        "diameter": 5,
+        "sigma_color": 35.0,
+        "sigma_space": 15.0
+      },
+      "elapsed_ms": 0.8192999521270394,
+      "width": 1280,
+      "height": 224,
+      "channels": 1,
+      "dtype": "uint8",
+      "min_gray": 0.0,
+      "max_gray": 254.0,
+      "mean_gray": 20.554896763392858,
+      "std_gray": 34.05072596747877
+    },
+    {
+      "index": 8,
+      "name": "tophat",
+      "image": "07_tophat.png",
+      "parameters": {
+        "enabled": true,
+        "type": "tophat",
+        "kernel_size": 21,
+        "shape": "rect"
+      },
+      "elapsed_ms": 0.27710001450031996,
+      "width": 1280,
+      "height": 224,
+      "channels": 1,
+      "dtype": "uint8",
+      "min_gray": 0.0,
+      "max_gray": 250.0,
+      "mean_gray": 15.839320591517858,
+      "std_gray": 33.42012187658796
+    },
+    {
+      "index": 9,
+      "name": "bilateral_filter",
+      "image": "08_bilateral_filter.png",
+      "parameters": {
+        "enabled": true,
+        "type": "bilateral_filter",
+        "diameter": 5,
+        "sigma_color": 35.0,
+        "sigma_space": 15.0
+      },
+      "elapsed_ms": 0.8001000387594104,
+      "width": 1280,
+      "height": 224,
+      "channels": 1,
+      "dtype": "uint8",
+      "min_gray": 0.0,
+      "max_gray": 247.0,
+      "mean_gray": 15.193865094866071,
+      "std_gray": 32.56486738895897
+    },
+    {
+      "index": 10,
+      "name": "tophat",
+      "image": "09_tophat.png",
+      "parameters": {
+        "enabled": true,
+        "type": "tophat",
+        "kernel_size": 21,
+        "shape": "rect"
+      },
+      "elapsed_ms": 0.2606000052765012,
+      "width": 1280,
+      "height": 224,
+      "channels": 1,
+      "dtype": "uint8",
+      "min_gray": 0.0,
+      "max_gray": 246.0,
+      "mean_gray": 13.414787946428572,
+      "std_gray": 32.192561695622516
+    }
+  ],
+  "ocr": {
+    "executed": true,
+    "elapsed_ms": 466.9664999237284,
+    "model_input": "model_input.png",
+    "result_image": "ocr_result.png",
+    "raw_lines": [
+      {
+        "text": "4920244",
+        "confidence": 0.5049883723258972,
+        "bbox": [
+          839,
+          76,
+          946,
+          92
+        ]
+      },
+      {
+        "text": "003",
+        "confidence": 0.9995537400245667,
+        "bbox": [
+          1166,
+          77,
+          1215,
+          102
+        ]
+      },
+      {
+        "text": "2926 215C",
+        "confidence": 0.9992743730545044,
+        "bbox": [
+          837,
+          91,
+          948,
+          115
+        ]
+      },
+      {
+        "text": "2378244 VEGA X 5EPJ1152",
+        "confidence": 0.9468498229980469,
+        "bbox": [
+          39,
+          102,
+          517,
+          137
+        ]
+      },
+      {
+        "text": "003",
+        "confidence": 0.9996106028556824,
+        "bbox": [
+          1166,
+          99,
+          1215,
+          125
+        ]
+      },
+      {
+        "text": "2926 216C",
+        "confidence": 0.9975829720497131,
+        "bbox": [
+          837,
+          113,
+          948,
+          137
+        ]
+      },
+      {
+        "text": "003",
+        "confidence": 0.9996116161346436,
+        "bbox": [
+          1166,
+          122,
+          1215,
+          147
+        ]
+      },
+      {
+        "text": "2378244 VEGA  5EPJ1152",
+        "confidence": 0.9689096808433533,
+        "bbox": [
+          41,
+          139,
+          515,
+          172
+        ]
+      },
+      {
+        "text": "2926 217C",
+        "confidence": 0.992140531539917,
+        "bbox": [
+          837,
+          136,
+          948,
+          161
+        ]
+      },
+      {
+        "text": "003",
+        "confidence": 0.9932896494865417,
+        "bbox": [
+          1166,
+          146,
+          1217,
+          167
+        ]
+      }
+    ],
+    "lines": [
+      {
+        "text": "2378244 VEGA X 5EPJ1152",
+        "bbox": [
+          39,
+          482,
+          517,
+          517
+        ],
+        "confidence": 0.9468498229980469
+      },
+      {
+        "text": "2378244 VEGA  5EPJ1152",
+        "bbox": [
+          41,
+          519,
+          515,
+          552
+        ],
+        "confidence": 0.9689096808433533
+      },
+      {
+        "text": "4920244",
+        "bbox": [
+          839,
+          456,
+          946,
+          472
+        ],
+        "confidence": 0.5049883723258972
+      },
+      {
+        "text": "2926 215C",
+        "bbox": [
+          837,
+          471,
+          948,
+          495
+        ],
+        "confidence": 0.9992743730545044
+      },
+      {
+        "text": "2926 216C",
+        "bbox": [
+          837,
+          493,
+          948,
+          517
+        ],
+        "confidence": 0.9975829720497131
+      },
+      {
+        "text": "2926 217C",
+        "bbox": [
+          837,
+          516,
+          948,
+          541
+        ],
+        "confidence": 0.992140531539917
+      },
+      {
+        "text": "003",
+        "bbox": [
+          1166,
+          457,
+          1215,
+          482
+        ],
+        "confidence": 0.9995537400245667
+      },
+      {
+        "text": "003",
+        "bbox": [
+          1166,
+          479,
+          1215,
+          505
+        ],
+        "confidence": 0.9996106028556824
+      },
+      {
+        "text": "003",
+        "bbox": [
+          1166,
+          502,
+          1215,
+          527
+        ],
+        "confidence": 0.9996116161346436
+      },
+      {
+        "text": "003",
+        "bbox": [
+          1166,
+          526,
+          1217,
+          547
+        ],
+        "confidence": 0.9932896494865417
+      }
+    ],
+    "blocks": [
+      {
+        "bbox": [
+          39,
+          482,
+          517,
+          552
+        ],
+        "lines": [
+          {
+            "text": "2378244 VEGA X 5EPJ1152",
+            "bbox": [
+              39,
+              482,
+              517,
+              517
+            ],
+            "confidence": 0.9468498229980469
+          },
+          {
+            "text": "2378244 VEGA  5EPJ1152",
+            "bbox": [
+              41,
+              519,
+              515,
+              552
+            ],
+            "confidence": 0.9689096808433533
+          }
+        ]
+      },
+      {
+        "bbox": [
+          837,
+          456,
+          948,
+          541
+        ],
+        "lines": [
+          {
+            "text": "4920244",
+            "bbox": [
+              839,
+              456,
+              946,
+              472
+            ],
+            "confidence": 0.5049883723258972
+          },
+          {
+            "text": "2926 215C",
+            "bbox": [
+              837,
+              471,
+              948,
+              495
+            ],
+            "confidence": 0.9992743730545044
+          },
+          {
+            "text": "2926 216C",
+            "bbox": [
+              837,
+              493,
+              948,
+              517
+            ],
+            "confidence": 0.9975829720497131
+          },
+          {
+            "text": "2926 217C",
+            "bbox": [
+              837,
+              516,
+              948,
+              541
+            ],
+            "confidence": 0.992140531539917
+          }
+        ]
+      },
+      {
+        "bbox": [
+          1166,
+          457,
+          1217,
+          547
+        ],
+        "lines": [
+          {
+            "text": "003",
+            "bbox": [
+              1166,
+              457,
+              1215,
+              482
+            ],
+            "confidence": 0.9995537400245667
+          },
+          {
+            "text": "003",
+            "bbox": [
+              1166,
+              479,
+              1215,
+              505
+            ],
+            "confidence": 0.9996106028556824
+          },
+          {
+            "text": "003",
+            "bbox": [
+              1166,
+              502,
+              1215,
+              527
+            ],
+            "confidence": 0.9996116161346436
+          },
+          {
+            "text": "003",
+            "bbox": [
+              1166,
+              526,
+              1217,
+              547
+            ],
+            "confidence": 0.9932896494865417
+          }
+        ]
+      }
+    ],
+    "line_count": 10
+  },
+  "prepare": {
+    "elapsed_ms": 48.623999929986894,
+    "metadata": {
+      "roi_width": 1280,
+      "roi_height": 224,
+      "off_x": 0,
+      "off_y": 380,
+      "scale_x": 1.0,
+      "scale_y": 1.0,
+      "output_scale_x": 1.0,
+      "output_scale_y": 1.0,
+      "source_path": null
+    }
+  },
+  "model_input": {
+    "image": "model_input.png",
+    "width": 1280,
+    "height": 224,
+    "channels": 3,
+    "dtype": "uint8",
+    "min_gray": 0.0,
+    "max_gray": 246.0,
+    "mean_gray": 13.414787946428572,
+    "std_gray": 32.192561695622516
+  },
+  "edge_filter": {
+    "excluded": false
+  },
+  "elapsed_ms": 659.1628999449313
+}
