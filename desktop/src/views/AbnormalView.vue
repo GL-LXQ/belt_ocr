@@ -379,10 +379,7 @@ watch(
       <div class="filter-primary">
         <div class="filter-conditions">
           <ElFormItem label="机器：">
-            <ElSelect
-              v-model="machineSelectValue"
-              aria-label="异常机器"
-            >
+            <ElSelect v-model="machineSelectValue" aria-label="异常机器">
               <ElOption :value="ALL_FILTER_OPTION" label="全部机器" />
               <ElOption
                 v-for="machine in machineOptions"
@@ -400,10 +397,7 @@ watch(
             />
           </ElFormItem>
           <ElFormItem label="处理状态：">
-            <ElSelect
-              v-model="handlingSelectValue"
-              aria-label="处理状态"
-            >
+            <ElSelect v-model="handlingSelectValue" aria-label="处理状态">
               <ElOption :value="ALL_FILTER_OPTION" label="全部状态" />
               <ElOption :value="AbnormalHandlingStatus.PENDING" label="待处理" />
               <ElOption :value="AbnormalHandlingStatus.HANDLED" label="已处理" />
