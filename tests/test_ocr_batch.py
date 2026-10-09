@@ -100,15 +100,48 @@ def test_paddle_backend_configures_official_pipeline_batch(monkeypatch):
     Returns:
         None  # PaddleOCR 收到的 PaddleX 配置已核对
     """
+    loaded_pipeline_names = []
+
+    def fake_load_pipeline_config(pipeline_name):
+        loaded_pipeline_names.append(pipeline_name)
+        return {
+            "pipeline_name": "OCR",
+            "text_type": "general",
+            "SubModules": {
+                "TextDetection": {"module_name": "text_detection"},
+                "TextRecognition": {"module_name": "text_recognition"},
+            },
+        }
+
     class FakePaddleOCR:
         """记录 PaddleOCR 初始化参数的替身。"""
 
         def __init__(self, **kwargs):
             self.kwargs = kwargs
+            self.pipeline_name = kwargs["paddlex_config"]["pipeline_name"]
 
     monkeypatch.setitem(sys.modules, "paddleocr", SimpleNamespace(PaddleOCR=FakePaddleOCR))
-    backend = PaddleOCRBackend(OCRConfig(image_batch_size=4))
+    monkeypatch.setitem(
+        sys.modules,
+        "paddlex.inference",
+        SimpleNamespace(load_pipeline_config=fake_load_pipeline_config),
+    )
+    ocr_config = OCRConfig(
+        image_batch_size=4,
+        recognition_batch_size=6,
+        device="cpu",
+        detection_model="det_model",
+        recognition_model="rec_model",
+    )
+    backend = PaddleOCRBackend(ocr_config)
 
     paddlex_config = backend._ocr.kwargs["paddlex_config"]
+    assert loaded_pipeline_names == ["OCR"]
+    assert backend._ocr.pipeline_name == "OCR"
+    assert paddlex_config["pipeline_name"] == "OCR"
     assert paddlex_config["batch_size"] == 4
     assert paddlex_config["SubModules"]["TextDetection"]["batch_size"] == 4
+    assert backend._ocr.kwargs["text_detection_model_name"] == "det_model"
+    assert backend._ocr.kwargs["text_recognition_model_name"] == "rec_model"
+    assert backend._ocr.kwargs["text_recognition_batch_size"] == 6
+    assert backend._ocr.kwargs["device"] == "cpu"
