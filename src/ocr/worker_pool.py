@@ -16,18 +16,25 @@ logger = logging.getLogger(__name__)
 class OcrWorkerPool:
     """让每个周期独占一个 OCR 进程，空闲不足时异步等待。"""
 
-    def __init__(self, config_path: Path, worker_count: int):
+    def __init__(self, config_path: Path, worker_count: int, image_batch_size: int = 8):
         """创建指定数量的 OCR 管理器，暂不启动子进程。
 
         Args:
             config_path: 所有 Worker 共用的模型配置路径。
             worker_count: 已通过配置校验的 Worker 数量。
+            image_batch_size: 每次发送给 OCR 引擎的图片数量。
 
         Returns:
             None  # 进程列表和分配状态已建立
         """
         # 创建独立进程管理器及空闲队列。
-        self.workers = [OcrProcess(config_path) for _ in range(worker_count)]
+        if image_batch_size == 8:
+            self.workers = [OcrProcess(config_path) for _ in range(worker_count)]
+        else:
+            self.workers = [
+                OcrProcess(config_path, image_batch_size=image_batch_size)
+                for _ in range(worker_count)
+            ]
         self._available = deque(self.workers)
         self._changed = asyncio.Event()
         self._loop = None

@@ -60,18 +60,27 @@ def run_ocr_worker(connection, config_path):
             if kind != "recognize":
                 raise ValueError("未知 OCR 请求")
 
-            # 按原顺序读取每张图片并执行识别。
-            for image_index in range(image_count):
-                frame_id, width, height = connection.recv()
-                pixels = connection.recv_bytes()
-                image = np.frombuffer(pixels, dtype=np.uint8).reshape(height, width)
-                result = engine.process_image(image)
+            # 按配置收齐一个批次的图片，保留帧顺序和身份。
+            for batch_start in range(0, image_count, configuration.ocr.image_batch_size):
+                batch_frames = []
+                batch_images = []
+                batch_end = min(batch_start + configuration.ocr.image_batch_size, image_count)
+                for _ in range(batch_start, batch_end):
+                    frame_id, width, height = connection.recv()
+                    pixels = connection.recv_bytes()
+                    image = np.frombuffer(pixels, dtype=np.uint8).reshape(height, width)
+                    batch_frames.append(frame_id)
+                    batch_images.append(image)
 
-                # 向父进程返回单张图片的识别结果。
-                connection.send(("image", request_id, frame_id, result))
+                # 一次调用完整 OCR 流水线，返回当前批次全部图片结果。
+                batch_results = engine.process_images(batch_images)
+                if len(batch_results) != len(batch_frames):
+                    raise RuntimeError("OCR 批次结果数量与图片数量不一致")
+                for frame_id, result in zip(batch_frames, batch_results):
+                    connection.send(("image", request_id, frame_id, result))
 
-                # 释放已经完成推理的原始图像引用。
-                del image, pixels, result
+                # 释放当前批次已经完成推理的图片引用。
+                del batch_frames, batch_images, batch_results
 
             # 通知父进程本轮全部图片已识别完成。
             connection.send(("complete", request_id, image_count))

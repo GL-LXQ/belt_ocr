@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from pathlib import Path
 import cv2
@@ -10,6 +11,9 @@ from .config import AppConfig
 from .grouping import group_lines_into_blocks
 from .preprocess import ImagePreprocessor
 from .types import OCRLine
+
+
+logger = logging.getLogger(__name__)
 
 
 class BeltOCREngine:
@@ -291,6 +295,206 @@ class BeltOCREngine:
             image_path = debug_dir / f"{path.stem}_{index:02d}_{name}.png"
             cv2.imwrite(str(image_path), stage_image)
 
+    def _prepare_image(
+        self, image: np.ndarray, source_path: Path | None = None
+    ) -> tuple[np.ndarray, dict]:
+        """完成单张图片的格式转换、ROI 裁剪和预处理。
+
+        Args:
+            image: 已加载到内存中的图片数组。
+            source_path: 可选的源图片路径，用于生成调试文件名。
+
+        Returns:
+            返回示例：
+                (
+                    np.zeros((224, 1280, 3), dtype=np.uint8),  # 交给 OCR 的图片
+                    {
+                        "roi_width": 1280,  # ROI 宽度
+                        "roi_height": 224,  # ROI 高度
+                        "off_x": 0,  # ROI 横向偏移
+                        "off_y": 380,  # ROI 纵向偏移
+                        "scale_x": 1.0,  # 预处理横向缩放比例
+                        "scale_y": 1.0,  # 预处理纵向缩放比例
+                        "output_scale_x": 1.0,  # 参考图横向还原比例
+                        "output_scale_y": 1.0,  # 参考图纵向还原比例
+                        "source_path": None,  # 输出结果中的源路径
+                    },
+                )
+        """
+        # 将灰度图或带透明通道的图片转成 BGR。
+        if image.ndim == 2:
+            image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+        elif image.ndim == 3 and image.shape[2] == 4:
+            image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+
+        # 按参考尺寸准备并裁剪 ROI。
+        roi_source, output_scale_x, output_scale_y = self._resize_to_reference(image)
+        roi_img, off_x, off_y = self._resolve_roi(roi_source)
+
+        # 预处理裁剪后的图片。
+        processed = self.preprocessor.process(roi_img)
+        if self.config.preprocess.debug.save_images:
+            debug_path = source_path or Path("memory_image")
+            self._save_debug_images(debug_path, roi_img, processed.stages)
+
+        metadata = {
+            "roi_width": roi_img.shape[1],
+            "roi_height": roi_img.shape[0],
+            "off_x": off_x,
+            "off_y": off_y,
+            "scale_x": processed.scale_x,
+            "scale_y": processed.scale_y,
+            "output_scale_x": output_scale_x,
+            "output_scale_y": output_scale_y,
+            "source_path": source_path,
+        }
+        return processed.image, metadata
+
+    @staticmethod
+    def _pad_batch_images(images: list[np.ndarray]) -> list[np.ndarray]:
+        """将尺寸不同的预处理图片补齐为可堆叠的批次。
+
+        Args:
+            images: 已完成预处理的 BGR 图片列表。
+
+        Returns:
+            返回示例：
+                [np.zeros((224, 1280, 3), dtype=np.uint8)]  # 可批量输入的图片
+        """
+        if not images:
+            return []
+        target_height = max(image.shape[0] for image in images)
+        target_width = max(image.shape[1] for image in images)
+        if all(image.shape[:2] == (target_height, target_width) for image in images):
+            return images
+
+        # 只在右侧和底部补零，保持每张原始 ROI 的左上角坐标不变。
+        logger.debug(
+            "OCR 批次图片尺寸不一致，补齐到 target_width=%s target_height=%s",
+            target_width,
+            target_height,
+        )
+        padded_images = []
+        for image in images:
+            padded = np.zeros(
+                (target_height, target_width, image.shape[2]),
+                dtype=image.dtype,
+            )
+            padded[: image.shape[0], : image.shape[1]] = image
+            padded_images.append(padded)
+        return padded_images
+
+    def _build_result(
+        self, raw_lines: list[OCRLine], metadata: dict
+    ) -> dict:
+        """完成单张图片的文字后处理、分组和结果整理。
+
+        Args:
+            raw_lines: OCR 后端返回的文字行。
+            metadata: `_prepare_image` 返回的坐标还原信息。
+
+        Returns:
+            返回示例：
+                {
+                    "image_path": None,  # 输入图片路径
+                    "blocks": [],  # 识别出的文字块
+                }
+        """
+        # 将文字行坐标还原到原图并执行过滤。
+        lines = self._postprocess_lines(
+            raw_lines,
+            metadata["roi_width"],
+            metadata["roi_height"],
+            metadata["off_x"],
+            metadata["off_y"],
+            scale_x=metadata["scale_x"],
+            scale_y=metadata["scale_y"],
+            output_scale_x=metadata["output_scale_x"],
+            output_scale_y=metadata["output_scale_y"],
+        )
+
+        # 按现有配置将文字行分组。
+        grouping = self.config.grouping
+        blocks = group_lines_into_blocks(
+            lines,
+            horizontal_overlap_ratio=grouping.horizontal_overlap_ratio,
+            center_x_tolerance_ratio=grouping.center_x_tolerance_ratio,
+            max_vertical_gap_ratio=grouping.max_vertical_gap_ratio,
+            min_lines_per_block=grouping.min_lines_per_block,
+        )
+        return {
+            "image_path": (
+                str(metadata["source_path"])
+                if metadata["source_path"] is not None
+                else None
+            ),
+            "blocks": [
+                {
+                    "bbox": block.bbox,
+                    "lines": [
+                        {
+                            "text": line.text,
+                            "bbox": line.bbox,
+                            "confidence": float(line.confidence),
+                        }
+                        for line in block.lines
+                    ],
+                }
+                for block in blocks
+            ],
+        }
+
+    def process_images(self, images: list[np.ndarray]) -> list[dict]:
+        """按配置的图片批大小完成整轮多图 OCR 并保持输入顺序。
+
+        Args:
+            images: 按原始采集顺序排列的图片数组。
+
+        Returns:
+            返回示例：
+                [{"image_path": None, "blocks": []}]  # 每张输入图片对应一个结果
+        """
+        image_batch_size = self.config.ocr.image_batch_size
+        results = []
+        for start_index in range(0, len(images), image_batch_size):
+            batch = images[start_index:start_index + image_batch_size]
+            results.extend(self._process_image_batch(batch))
+        return results
+
+    def _process_image_batch(self, images: list[np.ndarray]) -> list[dict]:
+        """按批次完成多张图片的完整 OCR 流程并保持输入顺序。
+
+        Args:
+            images: 按原始采集顺序排列的图片数组。
+
+        Returns:
+            返回示例：
+                [{"image_path": None, "blocks": []}]  # 每张输入图片对应一个结果
+        """
+        if not images:
+            return []
+
+        # 先完成本批所有图片的独立预处理，再统一调用完整 OCR 流水线。
+        prepared_images = []
+        metadata_list = []
+        for image in images:
+            prepared_image, metadata = self._prepare_image(image)
+            prepared_images.append(prepared_image)
+            metadata_list.append(metadata)
+        batch_images = self._pad_batch_images(prepared_images)
+
+        # 后端一次接收整个图片列表，检测和识别结果仍按图片顺序返回。
+        with self._lock:
+            raw_lines_list = self.backend.predict_batch(batch_images)
+        if len(raw_lines_list) != len(images):
+            raise RuntimeError(
+                f"OCR 返回图片数量不一致：输入 {len(images)} 张，输出 {len(raw_lines_list)} 张"
+            )
+        return [
+            self._build_result(raw_lines, metadata)
+            for raw_lines, metadata in zip(raw_lines_list, metadata_list)
+        ]
+
     def process(self, image_path: str) -> dict:
         """读取图片路径并运行 OCR 处理。
 
@@ -376,71 +580,11 @@ class BeltOCREngine:
                     ],
                 }
         """
-        # 将灰度图或带透明通道的图片转成 BGR。
-        if image.ndim == 2:
-            image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
-        elif image.ndim == 3 and image.shape[2] == 4:
-            image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
-
-        # 按参考尺寸准备并裁剪 ROI。
-        roi_source, output_scale_x, output_scale_y = self._resize_to_reference(image)
-        roi_img, off_x, off_y = self._resolve_roi(roi_source)
-
-        # 预处理裁剪后的图片。
-        processed = self.preprocessor.process(roi_img)
-        ocr_img = processed.image
-
-        # 保存启用的调试图片。
-        if self.config.preprocess.debug.save_images:
-            debug_path = source_path or Path("memory_image")
-            self._save_debug_images(debug_path, roi_img, processed.stages)
-
-        # 串行调用 OCR 后端识别图片。
+        # 完成图片准备、单张推理和现有结果整理。
+        ocr_img, metadata = self._prepare_image(image, source_path=source_path)
         with self._lock:
             raw_lines = self.backend.predict(ocr_img)
-
-        # 将文字行坐标还原到原图并执行过滤。
-        h, w = roi_img.shape[:2]
-        lines = self._postprocess_lines(
-            raw_lines,
-            w,
-            h,
-            off_x,
-            off_y,
-            scale_x=processed.scale_x,
-            scale_y=processed.scale_y,
-            output_scale_x=output_scale_x,
-            output_scale_y=output_scale_y,
-        )
-
-        # 按现有配置将文字行分组。
-        g = self.config.grouping
-        blocks = group_lines_into_blocks(
-            lines,
-            horizontal_overlap_ratio=g.horizontal_overlap_ratio,
-            center_x_tolerance_ratio=g.center_x_tolerance_ratio,
-            max_vertical_gap_ratio=g.max_vertical_gap_ratio,
-            min_lines_per_block=g.min_lines_per_block,
-        )
-
-        # 整理文字块和文字行的返回结构。
-        result = {
-            "image_path": str(source_path) if source_path is not None else None,
-            "blocks": [
-                {
-                    "bbox": block.bbox,
-                    "lines": [
-                        {
-                            "text": line.text,
-                            "bbox": line.bbox,
-                            "confidence": float(line.confidence),
-                        }
-                        for line in block.lines
-                    ],
-                }
-                for block in blocks
-            ],
-        }
+        result = self._build_result(raw_lines, metadata)
 
         # 路径入口按配置保存 OCR 结果。
         if self.config.output.save_json and source_path is not None:

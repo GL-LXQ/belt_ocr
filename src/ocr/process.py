@@ -165,18 +165,20 @@ def create_windows_job(process_handle):
 class OcrProcess:
     """管理一个 OCR 子进程和当前正在执行的请求。"""
 
-    def __init__(self, config_path: Path, *, worker=run_ocr_worker):
+    def __init__(self, config_path: Path, *, worker=run_ocr_worker, image_batch_size: int = 8):
         """建立尚未启动的进程管理器。
 
         Args:
             config_path: OCR 配置路径。
             worker: 可 spawn 的入口，测试可注入假 worker。
+            image_batch_size: 每次发送给 OCR 引擎的图片数量。
 
         Returns:
             None  # 尚未创建进程和监督线程
         """
         self.config_path = str(config_path)
         self.worker = worker
+        self.image_batch_size = image_batch_size
         self.on_failure = None
         self.failure = None
         self.cleanup_error = None
@@ -420,20 +422,23 @@ class OcrProcess:
             results = []
             self._connection.send(("recognize", request_id, self._cycle_id, len(images)))
 
-            # 逐帧发送图片并等待结果，避免两端同时积压整轮图片副本。
-            for frame_id, width, height, pixels in images:
-                self._connection.send((frame_id, width, height))
-                self._connection.send_bytes(pixels)
+            # 按配置发送当前批次全部图片，再读取这一批的逐图结果。
+            for batch_start in range(0, len(images), self.image_batch_size):
+                batch = images[batch_start:batch_start + self.image_batch_size]
+                for frame_id, width, height, pixels in batch:
+                    self._connection.send((frame_id, width, height))
+                    self._connection.send_bytes(pixels)
 
-                # 检查单帧响应是否属于当前请求和图片。
-                message = self._connection.recv()
-                self._raise_worker_failure(message, request_id=request_id, phase="execution")
-                if not isinstance(message, tuple) or len(message) != 4:
-                    raise OcrProcessError(f"OCR 子进程返回失败：{message}")
-                kind, returned_id, returned_frame_id, result = message
-                if (kind, returned_id, returned_frame_id) != ("image", request_id, frame_id):
-                    raise OcrProcessError(f"OCR 返回请求或帧身份不匹配：{message}")
-                results.append(result)
+                # 检查当前批次每张图片的响应和帧身份。
+                for frame_id, _, _, _ in batch:
+                    message = self._connection.recv()
+                    self._raise_worker_failure(message, request_id=request_id, phase="execution")
+                    if not isinstance(message, tuple) or len(message) != 4:
+                        raise OcrProcessError(f"OCR 子进程返回失败：{message}")
+                    kind, returned_id, returned_frame_id, result = message
+                    if (kind, returned_id, returned_frame_id) != ("image", request_id, frame_id):
+                        raise OcrProcessError(f"OCR 返回请求或帧身份不匹配：{message}")
+                    results.append(result)
 
             # 等待整轮完成响应。
             message = self._connection.recv()

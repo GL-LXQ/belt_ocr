@@ -57,7 +57,11 @@ class TextRecognizer:
         # 按配置创建独立 Worker，暂不启动子进程。
         if ocr_pool is None:
             config = load_config(self.ocr_config_path)
-            ocr_pool = OcrWorkerPool(self.ocr_config_path, worker_count=config.ocr.worker_count)
+            ocr_pool = OcrWorkerPool(
+                self.ocr_config_path,
+                worker_count=config.ocr.worker_count,
+                image_batch_size=config.ocr.image_batch_size,
+            )
         self.ocr_pool = ocr_pool
 
     @asynccontextmanager

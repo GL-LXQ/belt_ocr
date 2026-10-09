@@ -17,7 +17,8 @@ class OCRConfig(BaseModel):
     engine: Optional[str] = None
     enable_hpi: bool = False
     enable_mkldnn: bool = False
-    recognition_batch_size: int = 8
+    image_batch_size: int = Field(default=8, ge=1)
+    recognition_batch_size: int = Field(default=8, ge=1)
     text_det_limit_side_len: Optional[int] = 2560
     text_det_limit_type: Optional[str] = "max"
     text_det_thresh: Optional[float] = 0.25
