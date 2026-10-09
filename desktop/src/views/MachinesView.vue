@@ -20,6 +20,19 @@ const enabledMenuId = ref<number | null>(null)
 const menusActive = ref(true)
 const enabledDropdowns = new Map<number, DropdownInstance>()
 
+/**
+ * 关闭键盘操作的菜单，并将焦点恢复到对应机器的按钮。
+ * Args: machineId: 当前菜单所属机器编号。
+ * Returns: undefined // 菜单关闭并恢复按钮焦点
+ */
+function closeEnabledMenu(machineId: number) {
+  const dropdown = enabledDropdowns.get(machineId)
+  if (!dropdown) return
+  const trigger = dropdown.$el.querySelector<HTMLButtonElement>('button')
+  dropdown.handleClose()
+  trigger?.focus()
+}
+
 // 关闭当前操作之外的菜单，并在离页或刷新时收起浮层。
 watch(enabledMenuId, (machineId) => {
   for (const [dropdownMachineId, dropdown] of enabledDropdowns) {
@@ -302,13 +315,13 @@ onActivated(() => {
               >
                 {{ machine.enabled ? '已启用' : '未启用' }}<ElIcon><ArrowDown /></ElIcon>
               </ElButton>
-              <template #dropdown
-                ><ElDropdownMenu>
+              <template #dropdown>
+                <ElDropdownMenu @keydown.esc.capture.stop.prevent="closeEnabledMenu(machine.id)">
                   <ElDropdownItem command="toggle" :disabled="locked || saving">
                     {{ machine.enabled ? '停用机器' : '启用机器' }}
                   </ElDropdownItem>
-                </ElDropdownMenu></template
-              >
+                </ElDropdownMenu>
+              </template>
             </ElDropdown>
           </template>
         </ElTableColumn>
