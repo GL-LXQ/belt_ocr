@@ -407,11 +407,12 @@ async def test_failure_summary_preserves_complete_diagnostic(tmp_path, phase, ti
 
     # 构造包含内部诊断的 OCR 异常或可读的非 OCR 异常。
     runtime = FakeRuntime()
-    diagnostic = f"OCR {phase} 故障：OCR 返回请求或帧身份不匹配：request=7"
-    runtime.failure = OcrProcessError(diagnostic, phase=phase, timed_out=timed_out)
     if phase is None:
         diagnostic = "证据图片写入失败：磁盘空间不足"
         runtime.failure = OSError(diagnostic)
+    else:
+        diagnostic = f"OCR {phase} 故障：OCR 返回请求或帧身份不匹配：request=7"
+        runtime.failure = OcrProcessError(diagnostic, phase=phase, timed_out=timed_out)
 
     # 经实际投递入口及正式模型验证对外故障字段。
     host = create_host(tmp_path, runtime)
