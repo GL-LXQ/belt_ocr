@@ -27,6 +27,7 @@ import {
   applySnapshot,
 } from './composables/useRuntime'
 import type { BackendStatus, Snapshot } from './lib/types'
+import GpuMemoryStatus from './components/GpuMemoryStatus.vue'
 import RuntimeAlerts from './components/RuntimeAlerts.vue'
 import RouteViewport from './components/RouteViewport.vue'
 const route = useRoute()
@@ -66,6 +67,8 @@ const monitoringLabels = {
   stopping: '正在停止',
   failed: '监测故障',
 }
+// 使用固定演示值展示 GPU 显存卡片，后续可替换为后端状态数据。
+const demoGpuMemory = { usedGb: 4.8, totalGb: 8 }
 /** 初始化本地服务连接，令牌仅保存在内存。Args: 无。Returns: 无。 */
 async function initializeConnection() {
   // 避免重复初始化，并清除上次连接错误。
@@ -237,6 +240,12 @@ onBeforeUnmount(() => {
             <h1>{{ route.meta.title }}</h1>
           </div>
           <div class="page-heading-status">
+            <GpuMemoryStatus
+              v-if="route.path === '/realtime'"
+              :used-gb="demoGpuMemory.usedGb"
+              :total-gb="demoGpuMemory.totalGb"
+              demo
+            />
             <ElTag
               disable-transitions
               class="workspace-chip"
