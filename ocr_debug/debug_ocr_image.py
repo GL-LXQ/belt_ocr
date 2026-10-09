@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import sys
 from pathlib import Path
 from time import perf_counter
@@ -229,7 +230,7 @@ def flatten_result_lines(blocks: list[dict]) -> list[dict]:
 
 
 def predict_single_image(engine: BeltOCREngine, image: np.ndarray) -> list[OCRLine]:
-    """通过现有 OCR 后端识别一张已经准备好的图片。
+    """通过正式批量入口识别一张已经准备好的图片。
 
     Args:
         engine: 已初始化且带有 OCR 后端的引擎。
@@ -240,19 +241,60 @@ def predict_single_image(engine: BeltOCREngine, image: np.ndarray) -> list[OCRLi
             [OCRLine("ABC", [1, 2, 30, 12], 0.95)]  # 后端返回的原始文字行
 
     Raises:
-        RuntimeError: 后端缺少单图和批量预测接口时抛出。
+        RuntimeError: 后端缺少批量预测接口或返回数量不一致时抛出。
     """
-    # 优先使用正式单图入口；测试替身只有批量接口时复用批量入口。
-    predict = getattr(engine.backend, "predict", None)
-    if callable(predict):
-        return list(predict(image))
+    # 调试工具按正式 Worker 的批量入口传入单张图片列表。
     predict_batch = getattr(engine.backend, "predict_batch", None)
     if not callable(predict_batch):
-        raise RuntimeError("OCR 后端缺少 predict 或 predict_batch 接口")
+        raise RuntimeError("OCR 后端缺少 predict_batch 接口")
     results = list(predict_batch([image]))
     if len(results) != 1:
         raise RuntimeError(f"OCR 后端返回图片数量不一致: {len(results)}")
     return list(results[0])
+
+
+def clear_result_directory(output_directory: Path) -> None:
+    """清理当前图片结果目录中的旧调试文件。
+
+    Args:
+        output_directory: 当前图片的调试结果目录。
+
+    Returns:
+        None  # 旧结果已清理
+    """
+    # 当前目录只用于保存一张图片的调试结果，清除其中所有旧文件和子目录。
+    if not output_directory.exists():
+        return
+    for child in output_directory.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        elif child.is_file() or child.is_symlink():
+            child.unlink()
+
+
+def clear_previous_outputs(output_directory: Path) -> None:
+    """清理输出根目录中本工具生成的旧图片目录和汇总文件。
+
+    Args:
+        output_directory: 调试结果根目录。
+
+    Returns:
+        None  # 旧的工具结果已清理
+    """
+    # 只删除标准图片结果目录，保留其他用户文件。
+    if not output_directory.exists():
+        return
+    for child in output_directory.iterdir():
+        is_result_directory = (
+            child.is_dir()
+            and not child.is_symlink()
+            and re.fullmatch(r"image_\d+_.+", child.name) is not None
+        )
+        if is_result_directory:
+            shutil.rmtree(child)
+    summary_path = output_directory / "summary.json"
+    if summary_path.is_file():
+        summary_path.unlink()
 
 
 def draw_ocr_result(image: np.ndarray, lines: list[dict], output_path: Path) -> None:
@@ -380,6 +422,7 @@ def debug_single_image(
     """
     started_at = perf_counter()
     output_directory.mkdir(parents=True, exist_ok=True)
+    clear_result_directory(output_directory)
     result: dict[str, Any] = {
         "input": {"path": image_path.as_posix()},
         "steps": [],
@@ -619,6 +662,7 @@ def run_debug(
     engine = engine or create_engine()
     output_directory = Path(output_root) if output_root is not None else Path(__file__).resolve().parent / "output"
     output_directory.mkdir(parents=True, exist_ok=True)
+    clear_previous_outputs(output_directory)
 
     # 逐张生成独立目录，序号避免不同后缀的同名文件相互覆盖。
     started_at = perf_counter()
@@ -662,7 +706,8 @@ def main() -> int:
 
     Returns:
         返回示例：
-            0  # 调试流程已完成，单张图片错误已写入结果 JSON
+            0  # 所有图片处理成功
+            1  # 至少一张图片处理失败
     """
     # 工具只保留输入参数，输出目录和配置遵循项目约定。
     parser = argparse.ArgumentParser(description="运行独立 OCR 全流程调试工具")
@@ -670,7 +715,7 @@ def main() -> int:
     args = parser.parse_args()
     summary = run_debug(args.input)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 0
+    return 1 if summary["failed"] else 0
 
 
 if __name__ == "__main__":

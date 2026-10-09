@@ -65,7 +65,7 @@ cd ..
 - 相机曝光、增益和频闪线路／信号源；启用频闪须填写 `camera_line_selector` 和 `camera_line_source`。`camera_line_mode` 可选：当前 `Line1` 在 MVS 中模式不可修改，设为 `null` 后跳过 `LineMode` 写入；需要设置模式的线路填写非空字符串，写入失败仍报错。串口、Modbus 参数和机器到 DI 的映射。仓库值不是现场通用值，启用机器须绑定互不重复的非负整数通道。
 - 开发验证使用独立配置与临时数据库，不对现场配置或数据库运行测试。可在启动前用绝对路径环境变量 `BELTVISION_CONFIG_DIR`、`BELTVISION_OCR_CONFIG` 指向操作者选择的独立配置。
 
-开发人员可使用独立 OCR 调试工具检查单张图片或文件夹的完整处理过程：`uv run python ocr_debug/debug_ocr_image.py --input "D:\images\test.bmp"`。工具会在 `ocr_debug/output/` 保存原图、边缘筛选、ROI、各道启用预处理、实际模型输入、OCR 标注图和 JSON；文件夹模式还会生成 `summary.json`，不会写入正式数据库或证据目录。
+开发人员可使用独立 OCR 调试工具检查单张图片或文件夹的完整处理过程：`uv run python ocr_debug/debug_ocr_image.py --input "D:\images\test.bmp"`。工具会在 `ocr_debug/output/` 保存原图、边缘筛选、ROI、各道启用预处理、实际模型输入、OCR 标注图和 JSON；每次运行会清理该目录中本工具生成的旧结果，文件夹模式还会生成 `summary.json`，不会写入正式数据库或证据目录；存在失败图片时命令行返回非零退出码。
 
 Windows 开发版可双击仓库根目录的 `start-desktop.cmd` 启动，或在仓库根目录执行：
 

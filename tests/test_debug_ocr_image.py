@@ -1,11 +1,13 @@
 """验证独立 OCR 调试工具的输出和错误隔离。"""
 
 import json
+import sys
 from pathlib import Path
 
 import cv2
 import numpy as np
 
+import ocr_debug.debug_ocr_image as debug_ocr_image
 from ocr_debug.debug_ocr_image import read_image, run_debug
 from src.ocr.config import (
     AppConfig,
@@ -32,6 +34,7 @@ class FakeBackend:
             None  # 测试后端已准备记录输入
         """
         self.images: list[np.ndarray] = []
+        self.batch_calls = 0
 
     def predict(self, image: np.ndarray) -> list[OCRLine]:
         """记录单张模型输入并返回一条识别结果。
@@ -45,6 +48,19 @@ class FakeBackend:
         """
         self.images.append(image.copy())
         return [OCRLine("ABC", [1, 1, 10, 10], 0.95)]
+
+    def predict_batch(self, images: list[np.ndarray]) -> list[list[OCRLine]]:
+        """记录批量模型输入并返回每张图片的一条识别结果。
+
+        Args:
+            images: 传给 OCR 后端的图片列表。
+
+        Returns:
+            返回示例：
+                [[OCRLine("ABC", [1, 1, 10, 10], 0.95)]]  # 每张图片对应一组结果
+        """
+        self.batch_calls += 1
+        return [self.predict(image) for image in images]
 
 
 def create_engine(backend: FakeBackend) -> BeltOCREngine:
@@ -125,6 +141,7 @@ def test_single_image_saves_complete_flow_and_continues_after_edge_exclusion(tmp
     assert summary["success"] == 1
     assert summary["excluded"] == 1
     assert len(backend.images) == 1
+    assert backend.batch_calls == 1
     result_directory = tmp_path / "output" / "image_001_现场图片"
     result = json.loads((result_directory / "result.json").read_text(encoding="utf-8"))
     assert result["edge_filter"]["excluded"] is True
@@ -220,3 +237,57 @@ def test_roi_and_same_stem_files_keep_separate_outputs(tmp_path: Path) -> None:
         assert roi_step["parameters"]["actual"]["width"] == 20
         assert roi_step["parameters"]["actual"]["height"] == 10
         assert not any(step["name"] == "bilateral_filter" for step in result["steps"])
+
+
+def test_repeated_run_removes_old_step_files(tmp_path: Path) -> None:
+    """确认重复运行不会保留上一次的预处理图片。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+
+    Returns:
+        None  # 第二次运行的目录只保留当前结果
+    """
+    image_path = tmp_path / "sample.png"
+    save_png(image_path, np.full((40, 50), 100, dtype=np.uint8))
+    input_directory = tmp_path / "images"
+    input_directory.mkdir()
+    save_png(input_directory / "sample.png", np.full((40, 50), 100, dtype=np.uint8))
+    save_png(input_directory / "second.png", np.full((40, 50), 100, dtype=np.uint8))
+    output_directory = tmp_path / "output"
+
+    run_debug(input_directory, output_directory, engine=create_engine(FakeBackend()))
+    assert (output_directory / "image_001_sample" / "03_tophat.png").is_file()
+    assert (output_directory / "image_002_second" / "result.json").is_file()
+
+    run_debug(image_path, output_directory, engine=create_roi_engine(FakeBackend()))
+
+    result_directory = output_directory / "image_001_sample"
+    assert not (result_directory / "03_tophat.png").exists()
+    assert (result_directory / "02_roi.png").is_file()
+    assert not (output_directory / "image_002_second").exists()
+
+
+def test_main_returns_failure_code_when_any_image_fails(monkeypatch) -> None:
+    """确认命令行在存在失败图片时返回非零退出码。
+
+    Args:
+        monkeypatch: pytest 提供的临时替换工具。
+
+    Returns:
+        None  # 失败汇总返回退出码 1，成功汇总返回退出码 0
+    """
+    monkeypatch.setattr(sys, "argv", ["debug_ocr_image.py", "--input", "sample.png"])
+    monkeypatch.setattr(
+        debug_ocr_image,
+        "run_debug",
+        lambda input_path: {"failed": 1},
+    )
+    assert debug_ocr_image.main() == 1
+
+    monkeypatch.setattr(
+        debug_ocr_image,
+        "run_debug",
+        lambda input_path: {"failed": 0},
+    )
+    assert debug_ocr_image.main() == 0
