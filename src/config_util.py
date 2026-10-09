@@ -50,7 +50,6 @@ class AppConfig:
     max_inflight_cycles: int = 2  # 单机未完整回收周期容量
     event_queue_capacity: int = 128  # 单机事件队列容量
     shutdown_timeout_ms: int = 30000  # 正常停止等待后台周期的总期限，毫秒
-    recovery_database_path: Path | None = None  # 运行库路径覆盖值
     mvs_dll_directory: Path | None = None  # SDK 动态库搜索目录
     modbus_serial_port: str | None = None  # Modbus RTU 串口名称
     modbus_baudrate: int = 9600  # Modbus RTU 波特率
@@ -65,22 +64,6 @@ class AppConfig:
     modbus_reconnect_interval_ms: int = 1000  # 确认 IO 中断后的重连等待间隔
     io_failure_confirm_ms: int = 1000  # 连续未读到有效 DI 的中断确认期限
     io_machine_channels: dict[str, int] = field(default_factory=dict)  # 机器编号到 DI 索引的映射
-
-    @property
-    def recovery_path(self) -> Path:
-        """取得显式配置或按业务库名称生成的运行库路径。
-
-        Args:
-            无外部参数。
-
-        Returns:
-            返回示例：
-                Path("runtime/measurements.recovery.sqlite3")  # 运行库路径
-        """
-        if self.recovery_database_path is not None:
-            return self.recovery_database_path
-
-        return self.database_path.with_suffix(".recovery.sqlite3")
 
     def validate(self) -> None:
         """检查运行参数。
@@ -165,10 +148,6 @@ class AppConfig:
                 if not isinstance(parameter_value, str) or not parameter_value.strip():
                     raise ValueError(f"启用相机频闪时必须配置 {parameter_name}。")
 
-        # 检查运行库与业务库不是同一个文件。
-        if self.recovery_path.resolve() == self.database_path.resolve():
-            raise ValueError("恢复库与最终结果库必须使用不同文件。")
-
         # 检查 Modbus 通信间隔、波特率和起始地址的范围。
         if self.modbus_poll_interval_ms <= 0:
             raise ValueError("modbus_poll_interval_ms 必须大于零。")
@@ -192,7 +171,6 @@ def read_configuration_settings(configuration_directory: Path) -> dict:
         返回示例（可选参数按 YAML 实际内容返回）：
             {
                 "database_path": Path("D:/belt_ocr/runtime/measurements.sqlite3"),  # 业务库绝对路径
-                "recovery_database_path": Path("D:/belt_ocr/runtime/measurements.recovery.sqlite3"),  # 运行库绝对路径
                 "evidence_directory": Path("D:/belt_ocr/runtime/evidence"),  # 图片绝对目录
                 "shutdown_timeout_ms": 30000,  # 正常停止等待期限，毫秒
                 "mvs_development_directory": Path("D:/app/HIK/MVS/Development"),  # SDK 目录
@@ -268,7 +246,7 @@ def prepare_configuration_settings(section_settings: dict, configuration_directo
         settings[path_name] = (configuration_directory / settings[path_name]).resolve()
 
     # 转换已配置的可选路径。
-    for path_name in ("recovery_database_path", "mvs_dll_directory"):
+    for path_name in ("mvs_dll_directory",):
         if settings.get(path_name):
             settings[path_name] = (configuration_directory / settings[path_name]).resolve()
 
@@ -308,7 +286,6 @@ def load_config(configuration_directory: Path) -> AppConfig:
                 max_cycle_open_ms=60000,  # 周期关闭期限
                 event_queue_capacity=128,  # 单机事件队列容量
                 shutdown_timeout_ms=30000,  # 正常停止等待期限，毫秒
-                recovery_database_path=None,  # 运行库路径覆盖值
                 mvs_dll_directory=None,  # SDK 动态库搜索目录
                 modbus_serial_port=None,  # Modbus RTU 串口名称
                 modbus_baudrate=9600,  # Modbus RTU 波特率

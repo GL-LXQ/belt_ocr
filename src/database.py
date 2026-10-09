@@ -18,6 +18,29 @@ from src.repo.abnormal_event_repo import AbnormalEventRepo
 logger = logging.getLogger(__name__)
 
 
+def initialize_database_schema(database_path, machine_repo=None) -> None:
+    """创建统一数据库的全部表、索引和触发器。
+
+    Args:
+        database_path: 统一 SQLite 数据库路径。
+        machine_repo: 可选机器仓储实例。
+
+    Returns:
+        None  # 数据库结构初始化完成
+    """
+    database_path.parent.mkdir(parents=True, exist_ok=True)
+    machine_repository = machine_repo or MachineRepo(database_path)
+    abnormal_event_repository = AbnormalEventRepo(database_path)
+    with closing(sqlite3.connect(database_path, timeout=3)) as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=FULL")
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            machine_repository.create_table(connection)
+            CycleRecordRepo.initialize_schema(connection)
+            abnormal_event_repository.initialize_schema(connection)
+
+
 class Database:
     def __init__(self, config: AppConfig) -> None:
         """初始化各表访问对象和连接状态。
@@ -34,7 +57,7 @@ class Database:
 
         # 创建机器与异常事件表的访问对象。
         self.machine_repo = MachineRepo(config.database_path)
-        self.abnormal_event_repo = AbnormalEventRepo(config.recovery_path)
+        self.abnormal_event_repo = AbnormalEventRepo(config.database_path)
 
         # 创建周期记录写入锁。
         self._cycle_record_write_lock = threading.Lock()
@@ -58,19 +81,17 @@ class Database:
                 None  # 本次运行需要的数据库和实例锁已就绪
         """
         try:
-            # 首次初始化时创建运行库并抢占实例锁。
+            # 首次初始化时创建统一数据库并抢占实例锁。
             if not self.lock_acquired:
                 self.initialize_runtime_database()
 
-            # 每次调用都检查最终结果库结构。
-            self.initialize_result_database()
+            initialize_database_schema(self.config.database_path, self.machine_repo)
         except Exception:
-            # 初始化失败时释放连接和锁，下次调用重新检查双库。
+            # 初始化失败时释放连接和锁。
             self.close()
             raise
 
-        # 记录双库初始化完成及所在路径。
-        logger.info("数据库初始化完成，业务库：%s，运行库：%s", self.config.database_path, self.config.recovery_path)
+        logger.info("统一数据库初始化完成：%s", self.config.database_path)
 
     def initialize_runtime_database(self) -> None:
         """锁定本地实例并创建本地运行表。
@@ -82,8 +103,8 @@ class Database:
             返回示例：
                 None  # 本地运行库和异常事件表已就绪
         """
-        # 取出运行库路径并创建所在目录。
-        runtime_database_path = self.config.recovery_path
+        # 取出统一数据库路径并创建所在目录。
+        runtime_database_path = self.config.database_path
         runtime_database_path.parent.mkdir(parents=True, exist_ok=True)
 
         # 打开实例锁文件。
@@ -115,16 +136,10 @@ class Database:
             self.lock_file = None
             raise RuntimeError("该监测系统已经在运行。") from None
 
-        # 创建异常事件表。
-        with closing(sqlite3.connect(runtime_database_path, timeout=1)) as connection:
-            # 开启 WAL 日志与同步写入。
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("PRAGMA synchronous=FULL")
-            with connection:
-                self.abnormal_event_repo.initialize_schema(connection)
-
-        # 保持本次运行的运行库连接。
+        # 保持本次运行的统一数据库连接。
         self.anchor_connection = sqlite3.connect(runtime_database_path, check_same_thread=False)
+        self.anchor_connection.execute("PRAGMA journal_mode=WAL")
+        self.anchor_connection.execute("PRAGMA synchronous=FULL")
 
     def initialize_result_database(self) -> None:
         """创建业务数据库中的机器表和周期结果表。
@@ -136,20 +151,7 @@ class Database:
             返回示例：
                 None  # 机器表和周期结果表已就绪
         """
-        # 创建业务数据库目录并打开连接。
-        self.config.database_path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.config.database_path)) as connection, connection:
-            # 在业务库初始化时开启 WAL 日志模式。
-            connection.execute("PRAGMA journal_mode=WAL")
-
-            # 将建表和历史数据迁移放入同一事务。
-            connection.execute("BEGIN IMMEDIATE")
-
-            # 创建机器身份、绑定和维护信息表。
-            self.machine_repo.create_table(connection)
-
-            # 创建周期结果表并补齐复核字段和查询索引。
-            CycleRecordRepo.initialize_schema(connection)
+        initialize_database_schema(self.config.database_path, self.machine_repo)
 
     def write_cycle_record(self, record: CycleRecord) -> None:
         """在事务中幂等写入本轮周期记录，并重试一次写锁竞争。

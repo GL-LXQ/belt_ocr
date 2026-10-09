@@ -1,12 +1,11 @@
 """创建 FastAPI 接口，并管理共享业务服务和后台监测。"""
 
 import asyncio
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager
 import json
 import logging
 from pathlib import Path
 import secrets
-import sqlite3
 
 from pydantic import JsonValue
 
@@ -17,6 +16,7 @@ from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 
 from src.config_util import AppConfig, read_configuration_settings
+from src.database import initialize_database_schema
 from src.repo.abnormal_event_repo import AbnormalEventRepo
 from src.repo.machine_repo import MachineRepo
 from src.repo.cycle_record_repo import CycleRecordRepo
@@ -104,34 +104,18 @@ def create_app(
             Returns:
                 None  # 共享服务已保存到 app.state
             """
+            database_path = None
             # 仅在缺少数据库服务时读取路径配置。
             if machine_service is None or cycle_record_service is None or abnormal_event_service is None:
                 settings = read_configuration_settings(configuration_directory)
                 configuration = AppConfig(**settings)
                 database_path = configuration.database_path
-                recovery_path = configuration.recovery_path
 
-                # 初始化缺省机器和周期记录服务使用的业务表。
-                if machine_service is None or cycle_record_service is None:
-                    database_path.parent.mkdir(parents=True, exist_ok=True)
-                    with closing(sqlite3.connect(database_path)) as connection, connection:
-                        # 在业务库初始化时开启 WAL 日志模式。
-                        connection.execute("PRAGMA journal_mode=WAL")
+                # 初始化统一数据库中的全部业务表。
+                initialize_database_schema(database_path)
 
-                        # 将建表和历史数据迁移放入同一事务。
-                        connection.execute("BEGIN IMMEDIATE")
-
-                        # 创建机器信息表。
-                        MachineRepo.create_table(connection)
-
-                        # 创建周期记录表并执行结构迁移。
-                        CycleRecordRepo.initialize_schema(connection)
-
-                # 初始化异常事件服务使用的运行数据库表。
-                if abnormal_event_service is None:
-                    recovery_path.parent.mkdir(parents=True, exist_ok=True)
-                    with closing(sqlite3.connect(recovery_path)) as connection, connection:
-                        AbnormalEventRepo.initialize_schema(connection)
+            if database_path is None:
+                database_path = machine_service.machine_repo.database_path
 
             # 发布数据库服务，注入的服务保持原实例。
             application.state.machine_service = machine_service or MachineService(MachineRepo(database_path))
@@ -139,7 +123,7 @@ def create_app(
                 CycleRecordRepo(database_path)
             )
             application.state.abnormal_event_service = abnormal_event_service or AbnormalEventService(
-                AbnormalEventRepo(recovery_path)
+                AbnormalEventRepo(database_path)
             )
 
             # 为全部配置操作建立共享服务实例。

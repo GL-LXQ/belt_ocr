@@ -15,6 +15,9 @@ pytest-of-meiwe/
 # 模拟运行输出
 /runtime/
 
+# 现场业务数据库
+/database/
+
 # 正式运行日志
 /log/
 
