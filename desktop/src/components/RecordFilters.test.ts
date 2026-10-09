@@ -14,6 +14,11 @@ beforeEach(() => {
 afterEach(() => wrapper.unmount())
 
 describe('Element Plus 记录筛选', () => {
+  it('每个查询条件都有可见的简短标签', () => {
+    const labels = wrapper.findAll('.filter-panel .el-form-item__label').map((label) => label.text())
+    expect(labels).toEqual(['识别文字：', '机器：', '复核状态：', '日期范围：', '文字匹配', '完整行长度'])
+  })
+
   it('选择和输入只更新草稿，提交才触发查询', async () => {
     await wrapper.get('input[aria-label="搜索识别文字"]').setValue('ABC')
     expect(wrapper.emitted('update:modelValue')!.at(-1)).toEqual([
