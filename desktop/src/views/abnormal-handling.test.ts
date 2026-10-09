@@ -378,7 +378,7 @@ describe('异常事件人工处理', () => {
         .findAllComponents(ElOption)
         .map((option) => [option.props('value'), option.props('label')]),
     ).toEqual([
-      ['', '全部'],
+      ['', '全部状态'],
       ['pending', '待处理'],
       ['handled', '已处理'],
     ])
