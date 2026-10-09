@@ -378,7 +378,7 @@ describe('异常事件人工处理', () => {
         .findAllComponents(ElOption)
         .map((option) => [option.props('value'), option.props('label')]),
     ).toEqual([
-      ['', '全部状态'],
+      ['__all__', '全部状态'],
       ['pending', '待处理'],
       ['handled', '已处理'],
     ])
@@ -462,7 +462,14 @@ describe('异常事件人工处理', () => {
       .trigger('click')
     await flushPromises()
     expect(listRequests().at(-1)!.url.searchParams.has('handling_status')).toBe(false)
-    expect(findSelect(wrapper, 'select[aria-label="处理状态"]').props('modelValue')).toBe('')
+    expect(findSelect(wrapper, 'select[aria-label="处理状态"]').props('modelValue')).toBe(
+      '__all__',
+    )
+    expect(
+      findSelect(wrapper, 'select[aria-label="处理状态"]')
+        .get('.el-select__selected-item')
+        .text(),
+    ).toBe('全部状态')
     expect(wrapper.findAll('tbody tr')).toHaveLength(2)
   })
 
