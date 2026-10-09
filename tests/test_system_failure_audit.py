@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from src.config_util import AppConfig
+from src.runtime.hardware_lock import HardwareOwnershipLock
 from src.runtime.system_runtime import SystemRuntime
 
 
@@ -191,6 +192,44 @@ async def test_system_audit_failure_preserves_root(audit_runtime):
     assert runtime.system_failure_audit_task.done()
     assert runtime.system_failure_audit_task.exception() is None
     assert runtime.database.anchor_connection is None
+
+
+@pytest.mark.asyncio
+async def test_system_audit_failure_releases_hardware_lock(audit_runtime, tmp_path):
+    """验证异常记录保存失败仍然释放设备锁，新的监测实例可以重新占用设备。
+
+    Args:
+        audit_runtime: 使用真实异常事件表的运行时。
+        tmp_path: pytest 临时目录。
+
+    Returns:
+        返回示例：
+            None  # 审计失败没有造成清理失败，设备锁已释放且可以重新取得
+    """
+    # 让设备锁使用本次测试的隔离文件，模拟启动阶段已经持有现场设备。
+    runtime = audit_runtime
+    runtime.hardware_lock = HardwareOwnershipLock()
+    runtime.hardware_lock.path = tmp_path / "audit-failure.lock"
+    runtime.hardware_lock.acquire()
+
+    # 仅让首因的异常记录写入失败，其余资源清理保持真实行为。
+    audit_error = OSError("异常事件写入失败")
+    runtime.database.save_abnormal_event = Mock(side_effect=audit_error)
+
+    # 执行故障停止，核对首因、诊断和清理状态。
+    failure = RuntimeError("系统运行首因")
+    runtime.handle_system_failure(failure)
+    await runtime.stop()
+    assert runtime.failure is failure
+    assert runtime.cleanup_diagnostics == [str(audit_error)]
+    assert not runtime.cleanup_failed
+    assert runtime.hardware_lock.file is None
+
+    # 设备锁已随本次失败停止释放，新的实例可以立即连接现场设备。
+    contender = HardwareOwnershipLock()
+    contender.path = runtime.hardware_lock.path
+    contender.acquire()
+    contender.release()
 
 
 @pytest.mark.asyncio

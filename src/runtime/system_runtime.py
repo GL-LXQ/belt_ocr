@@ -1048,9 +1048,15 @@ class SystemRuntime:
                 traceback_text=format_exception_traceback(error),
             )
         except Exception as audit_error:
-            # 将保存失败登记为后续错误。
-            logger.exception("系统故障异常记录保存失败")
-            self.handle_system_failure(audit_error)
+            # 将保存失败登记为附加诊断。
+            self.cleanup_diagnostics.append(str(audit_error))
+
+            # 审计失败只记录简短原因，避免重复进入系统故障处理并阻塞硬件锁释放。
+            logger.error(
+                "系统故障异常记录保存失败 error_type=%s，原因：%s",
+                type(audit_error).__name__,
+                summarize_log_reason(audit_error),
+            )
 
     def handle_system_failure(self, error: Exception) -> None:
         """登记系统首因和缺失的异常记录，关闭信号入口并安排资源释放。
