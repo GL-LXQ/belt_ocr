@@ -1,0 +1,222 @@
+"""验证独立 OCR 调试工具的输出和错误隔离。"""
+
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from ocr_debug.debug_ocr_image import read_image, run_debug
+from src.ocr.config import (
+    AppConfig,
+    BilateralFilterStep,
+    FilterConfig,
+    PreprocessConfig,
+    ROIConfig,
+    TophatStep,
+)
+from src.ocr.engine import BeltOCREngine
+from src.ocr.types import OCRLine
+
+
+class FakeBackend:
+    """记录实际模型输入并返回固定文字的测试后端。"""
+
+    def __init__(self) -> None:
+        """初始化模型输入记录列表。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 测试后端已准备记录输入
+        """
+        self.images: list[np.ndarray] = []
+
+    def predict(self, image: np.ndarray) -> list[OCRLine]:
+        """记录单张模型输入并返回一条识别结果。
+
+        Args:
+            image: 传给 OCR 后端的图片数组。
+
+        Returns:
+            返回示例：
+                [OCRLine("ABC", [1, 1, 10, 10], 0.95)]  # 固定测试文字
+        """
+        self.images.append(image.copy())
+        return [OCRLine("ABC", [1, 1, 10, 10], 0.95)]
+
+
+def create_engine(backend: FakeBackend) -> BeltOCREngine:
+    """创建不加载真实模型的测试引擎。
+
+    Args:
+        backend: 测试 OCR 后端。
+
+    Returns:
+        返回示例：
+            BeltOCREngine(...)  # 使用测试配置的引擎
+    """
+    config = AppConfig(
+        roi=ROIConfig(enabled=False),
+        filters=FilterConfig(discard_edge_lines=False),
+        preprocess=PreprocessConfig(
+            steps=[
+                TophatStep(kernel_size=3),
+                TophatStep(kernel_size=5),
+                BilateralFilterStep(enabled=False),
+            ]
+        ),
+    )
+    return BeltOCREngine(config, backend=backend)
+
+
+def create_roi_engine(backend: FakeBackend) -> BeltOCREngine:
+    """创建启用固定 ROI 且包含禁用步骤的测试引擎。
+
+    Args:
+        backend: 测试 OCR 后端。
+
+    Returns:
+        返回示例：
+            BeltOCREngine(...)  # 使用 ROI 测试配置的引擎
+    """
+    config = AppConfig(
+        roi=ROIConfig(enabled=True, x=5, y=6, w=20, h=10),
+        filters=FilterConfig(discard_edge_lines=False),
+        preprocess=PreprocessConfig(steps=[BilateralFilterStep(enabled=False)]),
+    )
+    return BeltOCREngine(config, backend=backend)
+
+
+def save_png(path: Path, image: np.ndarray) -> None:
+    """使用 OpenCV 编码写入测试图片。
+
+    Args:
+        path: 测试图片路径。
+        image: 测试图片数组。
+
+    Returns:
+        None  # 测试图片已保存
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    success, encoded = cv2.imencode(path.suffix.lower() or ".png", image)
+    assert success
+    encoded.tofile(str(path))
+
+
+def test_single_image_saves_complete_flow_and_continues_after_edge_exclusion(tmp_path: Path) -> None:
+    """确认边缘淘汰图片仍继续 OCR 并保存完整输出。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+
+    Returns:
+        None  # 单图步骤、OCR 结果和实际模型输入已核对
+    """
+    image = np.zeros((100, 100), dtype=np.uint8)
+    image[20:80, :4] = 255
+    image_path = tmp_path / "中文目录" / "现场图片.png"
+    save_png(image_path, image)
+    backend = FakeBackend()
+
+    summary = run_debug(image_path, tmp_path / "output", engine=create_engine(backend))
+
+    assert summary["success"] == 1
+    assert summary["excluded"] == 1
+    assert len(backend.images) == 1
+    result_directory = tmp_path / "output" / "image_001_现场图片"
+    result = json.loads((result_directory / "result.json").read_text(encoding="utf-8"))
+    assert result["edge_filter"]["excluded"] is True
+    assert result["ocr"]["executed"] is True
+    assert result["ocr"]["lines"][0]["text"] == "ABC"
+    assert result["steps"][2]["image"] == "01_edge_filter.png"
+    assert (result_directory / "01_edge_filter.png").is_file()
+    assert (result_directory / "02_roi.png").is_file()
+    np.testing.assert_array_equal(read_image(result_directory / "model_input.png"), backend.images[0])
+    assert (result_directory / "ocr_result.png").is_file()
+
+
+def test_folder_keeps_processing_after_invalid_image(tmp_path: Path) -> None:
+    """确认文件夹中的坏图片记录错误且不阻断后续图片。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+
+    Returns:
+        None  # 汇总数量、失败 JSON 和后续成功图片已核对
+    """
+    input_directory = tmp_path / "输入"
+    input_directory.mkdir()
+    (input_directory / "01_bad.png").write_bytes(b"invalid image")
+    save_png(input_directory / "02_good.png", np.full((40, 50), 80, dtype=np.uint8))
+    backend = FakeBackend()
+
+    summary = run_debug(input_directory, tmp_path / "output", engine=create_engine(backend))
+
+    assert summary["total"] == 2
+    assert summary["success"] == 1
+    assert summary["failed"] == 1
+    assert len(backend.images) == 1
+    saved_summary = json.loads((tmp_path / "output" / "summary.json").read_text(encoding="utf-8"))
+    assert saved_summary["failed"] == 1
+    failed_result = json.loads(
+        (tmp_path / "output" / "image_001_01_bad" / "result.json").read_text(encoding="utf-8")
+    )
+    assert "error" in failed_result
+
+
+def test_preprocess_steps_keep_order_and_duplicate_names(tmp_path: Path) -> None:
+    """确认重复预处理步骤按启用顺序保存且包含统计数据。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+
+    Returns:
+        None  # 预处理步骤顺序、文件名和统计字段已核对
+    """
+    image_path = tmp_path / "sample.bmp"
+    save_png(image_path, np.full((40, 50), 100, dtype=np.uint8))
+
+    summary = run_debug(image_path, tmp_path / "output", engine=create_engine(FakeBackend()))
+
+    assert summary["success"] == 1
+    result_directory = tmp_path / "output" / "image_001_sample"
+    result = json.loads((result_directory / "result.json").read_text(encoding="utf-8"))
+    preprocess_steps = [step for step in result["steps"] if step["name"] == "tophat"]
+    assert len(preprocess_steps) == 2
+    assert preprocess_steps[0]["index"] < preprocess_steps[1]["index"]
+    assert preprocess_steps[0]["image"] != preprocess_steps[1]["image"]
+    assert "mean_gray" in preprocess_steps[0]
+    assert all(step["elapsed_ms"] >= 0 for step in preprocess_steps)
+
+
+def test_roi_and_same_stem_files_keep_separate_outputs(tmp_path: Path) -> None:
+    """确认 ROI 配置生效、禁用步骤不输出且同名不同后缀不会覆盖。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+
+    Returns:
+        None  # ROI 尺寸和两个独立结果目录已核对
+    """
+    input_directory = tmp_path / "images"
+    input_directory.mkdir()
+    image = np.full((30, 40), 100, dtype=np.uint8)
+    save_png(input_directory / "same.png", image)
+    save_png(input_directory / "same.jpg", image)
+    backend = FakeBackend()
+
+    summary = run_debug(input_directory, tmp_path / "output", engine=create_roi_engine(backend))
+
+    assert summary["success"] == 2
+    assert (tmp_path / "output" / "image_001_same" / "02_roi.png").is_file()
+    assert (tmp_path / "output" / "image_002_same" / "02_roi.png").is_file()
+    for index in (1, 2):
+        result = json.loads(
+            (tmp_path / "output" / f"image_{index:03d}_same" / "result.json").read_text(encoding="utf-8")
+        )
+        roi_step = next(step for step in result["steps"] if step["name"] == "roi")
+        assert roi_step["parameters"]["actual"]["width"] == 20
+        assert roi_step["parameters"]["actual"]["height"] == 10
+        assert not any(step["name"] == "bilateral_filter" for step in result["steps"])

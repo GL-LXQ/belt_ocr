@@ -24,6 +24,9 @@ pytest-of-meiwe/
 # 正式运行日志
 /log/
 
+# OCR 调试工具生成的图片和 JSON
+/ocr_debug/output/
+
 # Vue 与 Tauri 构建输出
 node_modules/
 /desktop/src-tauri/target/

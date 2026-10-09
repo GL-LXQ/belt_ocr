@@ -1,0 +1,677 @@
+"""运行独立的 OCR 全流程调试工具。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+from time import perf_counter
+from typing import Any
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+# 从脚本位置确定项目根目录，保证从任意工作目录启动都能导入项目代码。
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.ocr.belt_edge_filter import EdgeFilterResult, analyze
+from src.ocr.config import load_config
+from src.ocr.engine import BeltOCREngine
+from src.ocr.types import OCRLine
+
+
+SUPPORTED_SUFFIXES = {".bmp", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
+
+
+def read_image(image_path: Path) -> np.ndarray:
+    """使用支持 Windows 中文路径的方式读取原始图片。
+
+    Args:
+        image_path: 待读取的图片路径。
+
+    Returns:
+        返回示例：
+            np.zeros((720, 1280), dtype=np.uint8)  # 保留原始通道和像素类型的图片数组
+
+    Raises:
+        ValueError: 图片文件无法被 OpenCV 解码时抛出。
+    """
+    # 先读取原始字节，再交给 OpenCV 解码，避免 cv2.imread 的中文路径问题。
+    encoded = np.fromfile(str(image_path), dtype=np.uint8)
+    image = cv2.imdecode(encoded, cv2.IMREAD_UNCHANGED)
+    if image is None:
+        raise ValueError(f"OpenCV 无法读取图片: {image_path}")
+    return image
+
+
+def write_image(image_path: Path, image: np.ndarray) -> None:
+    """将图片写入支持 Windows 中文路径的目标文件。
+
+    Args:
+        image_path: 图片输出路径。
+        image: 待保存的图片数组。
+
+    Returns:
+        None  # 图片已写入目标路径
+
+    Raises:
+        ValueError: 图片编码失败时抛出。
+    """
+    # 按目标后缀编码后使用原始字节写入，保证中文输出路径可用。
+    suffix = image_path.suffix.lower() or ".png"
+    success, encoded = cv2.imencode(suffix, image)
+    if not success:
+        raise ValueError(f"图片编码失败: {image_path}")
+    image_path.parent.mkdir(parents=True, exist_ok=True)
+    encoded.tofile(str(image_path))
+
+
+def image_statistics(image: np.ndarray) -> dict[str, Any]:
+    """计算图片尺寸、通道、像素类型和灰度统计数据。
+
+    Args:
+        image: 待统计的图片数组。
+
+    Returns:
+        返回示例：
+            {
+                "width": 1280,  # 图片宽度
+                "height": 720,  # 图片高度
+                "channels": 1,  # 通道数量
+                "dtype": "uint8",  # 像素类型
+                "min_gray": 0.0,  # 最小灰度
+                "max_gray": 255.0,  # 最大灰度
+                "mean_gray": 128.0,  # 平均灰度
+                "std_gray": 20.0,  # 灰度标准差
+            }
+    """
+    # 将统计对象统一为灰度图，保持原图数据本身不被修改。
+    if image.ndim == 2:
+        gray = image
+        channels = 1
+    else:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGRA2GRAY if image.shape[2] == 4 else cv2.COLOR_BGR2GRAY)
+        channels = int(image.shape[2])
+
+    # 记录尺寸和基础灰度分布，空数组由读取流程提前拒绝。
+    return {
+        "width": int(image.shape[1]),
+        "height": int(image.shape[0]),
+        "channels": channels,
+        "dtype": str(image.dtype),
+        "min_gray": float(np.min(gray)),
+        "max_gray": float(np.max(gray)),
+        "mean_gray": float(np.mean(gray)),
+        "std_gray": float(np.std(gray)),
+    }
+
+
+def json_parameters(value: Any) -> dict[str, Any]:
+    """将预处理步骤配置转换为 JSON 参数字典。
+
+    Args:
+        value: Pydantic 步骤配置对象。
+
+    Returns:
+        返回示例：
+            {"type": "tophat", "enabled": True, "kernel_size": 21}  # 步骤参数
+    """
+    return value.model_dump(mode="json", exclude_none=True)
+
+
+def create_engine(
+    config_path: Path | None = None,
+    backend: Any | None = None,
+) -> BeltOCREngine:
+    """加载现有 OCR 配置并创建可复用的 OCR 引擎。
+
+    Args:
+        config_path: 可选 OCR 配置路径，默认使用 src/ocr/config.yaml。
+        backend: 可选 OCR 后端替身，测试时用于避免加载真实模型。
+
+    Returns:
+        返回示例：
+            BeltOCREngine(...)  # 已加载配置且可处理多张图片的引擎
+    """
+    # 配置路径固定从项目根目录解析，避免受到当前工作目录影响。
+    path = config_path or PROJECT_ROOT / "src" / "ocr" / "config.yaml"
+    config = load_config(path)
+    return BeltOCREngine(config, backend=backend)
+
+
+def collect_input_paths(input_path: Path) -> list[Path]:
+    """将单张图片或当前目录图片转换为稳定排序的路径列表。
+
+    Args:
+        input_path: 单张图片路径或图片文件夹路径。
+
+    Returns:
+        返回示例：
+            [Path("/images/a.bmp"), Path("/images/b.png")]  # 按文件名排序的图片路径
+
+    Raises:
+        FileNotFoundError: 输入路径不存在时抛出。
+        ValueError: 输入文件后缀不受支持或目录中没有图片时抛出。
+    """
+    # 检查输入路径并区分单张图片和当前目录模式。
+    input_path = input_path.expanduser().resolve()
+    if not input_path.exists():
+        raise FileNotFoundError(f"输入路径不存在: {input_path}")
+    if input_path.is_file():
+        if input_path.suffix.lower() not in SUPPORTED_SUFFIXES:
+            raise ValueError(f"不支持的图片格式: {input_path.suffix}")
+        return [input_path]
+    if not input_path.is_dir():
+        raise ValueError(f"输入路径不是文件或文件夹: {input_path}")
+
+    # 只读取当前目录并按文件名排序，不递归子目录。
+    paths = [
+        path for path in input_path.iterdir()
+        if path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES
+    ]
+    paths.sort(key=lambda path: path.name.casefold())
+    if not paths:
+        raise ValueError(f"文件夹中没有支持的图片: {input_path}")
+    return paths
+
+
+def safe_output_name(name: str) -> str:
+    """清理输入文件名以便作为 Windows 输出目录名称。
+
+    Args:
+        name: 输入文件名主干。
+
+    Returns:
+        返回示例：
+            "sample_image"  # 可用于目录名称的文件名主干
+    """
+    # 保留中文和常见字符，只替换 Windows 文件名中的控制字符。
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")
+    return cleaned or "image"
+
+
+def build_belt_range(engine: BeltOCREngine, image: np.ndarray) -> tuple[int, int]:
+    """按正式业务规则计算边缘筛选的检测行范围。
+
+    Args:
+        engine: 已加载 OCR 配置的引擎。
+        image: 原始图片数组。
+
+    Returns:
+        返回示例：
+            (380, 604)  # 实际传给边缘筛选的行范围
+    """
+    # 正式业务从 ROI 配置得到皮带行范围，范围无效时回退为整幅图片。
+    roi = engine.config.roi
+    belt_y = (roi.y, roi.y + roi.h) if roi.enabled else None
+    if belt_y is None or not 0 <= belt_y[0] < belt_y[1] <= image.shape[0]:
+        return (0, int(image.shape[0]))
+    return belt_y
+
+
+def flatten_result_lines(blocks: list[dict]) -> list[dict]:
+    """将现有 OCR 分组结果展开为文字行列表。
+
+    Args:
+        blocks: OCR 引擎完成后处理的文字块列表。
+
+    Returns:
+        返回示例：
+            [{"text": "ABC", "confidence": 0.9, "bbox": [1, 2, 30, 12]}]  # 文字行
+    """
+    # 保留引擎后处理后的文字、置信度和原图坐标。
+    return [line for block in blocks for line in block.get("lines", [])]
+
+
+def predict_single_image(engine: BeltOCREngine, image: np.ndarray) -> list[OCRLine]:
+    """通过现有 OCR 后端识别一张已经准备好的图片。
+
+    Args:
+        engine: 已初始化且带有 OCR 后端的引擎。
+        image: 实际交给 OCR 的 BGR 图片数组。
+
+    Returns:
+        返回示例：
+            [OCRLine("ABC", [1, 2, 30, 12], 0.95)]  # 后端返回的原始文字行
+
+    Raises:
+        RuntimeError: 后端缺少单图和批量预测接口时抛出。
+    """
+    # 优先使用正式单图入口；测试替身只有批量接口时复用批量入口。
+    predict = getattr(engine.backend, "predict", None)
+    if callable(predict):
+        return list(predict(image))
+    predict_batch = getattr(engine.backend, "predict_batch", None)
+    if not callable(predict_batch):
+        raise RuntimeError("OCR 后端缺少 predict 或 predict_batch 接口")
+    results = list(predict_batch([image]))
+    if len(results) != 1:
+        raise RuntimeError(f"OCR 后端返回图片数量不一致: {len(results)}")
+    return list(results[0])
+
+
+def draw_ocr_result(image: np.ndarray, lines: list[dict], output_path: Path) -> None:
+    """在原始图片上绘制 OCR 文字框、文字和置信度。
+
+    Args:
+        image: 原始图片数组。
+        lines: 已还原到原图坐标的 OCR 文字行。
+        output_path: 标注图片输出路径。
+
+    Returns:
+        None  # OCR 标注图片已写入输出路径
+    """
+    # 将原始灰度或带透明通道图片转换为可绘制的 BGR 副本。
+    if image.ndim == 2:
+        canvas = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    elif image.shape[2] == 4:
+        canvas = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+    else:
+        canvas = image.copy()
+
+    # 优先使用 Windows 中文字体，保证中文识别结果可以显示在标注图上。
+    font = None
+    for font_path in (Path("C:/Windows/Fonts/msyh.ttc"), Path("C:/Windows/Fonts/simsun.ttc")):
+        if font_path.is_file():
+            font = ImageFont.truetype(str(font_path), 18)
+            break
+
+    # 按原图坐标绘制每条识别文字，超出边界的框只在绘制时限制。
+    height, width = canvas.shape[:2]
+    if font is not None:
+        # 使用 Pillow 绘制中文文字，再转换回 OpenCV 的 BGR 格式。
+        pil_image = Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
+        draw = ImageDraw.Draw(pil_image)
+        for line in lines:
+            x1, y1, x2, y2 = [int(value) for value in line["bbox"]]
+            x1, x2 = max(0, min(width - 1, x1)), max(0, min(width - 1, x2))
+            y1, y2 = max(0, min(height - 1, y1)), max(0, min(height - 1, y2))
+            label = f'{line["text"]} ({float(line["confidence"]):.3f})'
+            draw.rectangle((x1, y1, x2, y2), outline=(255, 0, 0), width=2)
+            draw.text((x1, max(0, y1 - 22)), label, fill=(255, 0, 0), font=font)
+        canvas = cv2.cvtColor(np.asarray(pil_image), cv2.COLOR_RGB2BGR)
+    else:
+        # 没有系统字体时仍绘制框和 ASCII 标签，保留位置核对能力。
+        for line in lines:
+            x1, y1, x2, y2 = [int(value) for value in line["bbox"]]
+            x1, x2 = max(0, min(width - 1, x1)), max(0, min(width - 1, x2))
+            y1, y2 = max(0, min(height - 1, y1)), max(0, min(height - 1, y2))
+            cv2.rectangle(canvas, (x1, y1), (x2, y2), (0, 0, 255), 2)
+            label = f'{line["text"]} ({float(line["confidence"]):.3f})'
+            cv2.putText(canvas, label, (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
+    write_image(output_path, canvas)
+
+
+def save_step(
+    steps: list[dict],
+    image: np.ndarray | None,
+    output_directory: Path,
+    *,
+    index: int,
+    file_index: int | None = None,
+    name: str,
+    parameters: dict[str, Any],
+    elapsed_ms: float,
+    result: dict[str, Any] | None = None,
+) -> None:
+    """保存一个流程步骤的图片和 JSON 元数据。
+
+    Args:
+        steps: 当前图片的步骤列表，会被原地追加。
+        image: 步骤输出图片；没有图片的步骤传 None。
+        output_directory: 当前图片结果目录。
+        index: 流程步骤序号。
+        file_index: 图片文件序号；未指定时使用流程步骤序号。
+        name: 流程步骤名称。
+        parameters: 实际使用的步骤参数。
+        elapsed_ms: 步骤耗时毫秒数。
+        result: 可选的步骤结果明细。
+
+    Returns:
+        None  # 步骤图片和元数据已追加
+    """
+    # 图片步骤按执行顺序编号，重复的算法名称也不会覆盖文件。
+    image_name = None
+    file_index = index if file_index is None else file_index
+    step_data: dict[str, Any] = {
+        "index": index,
+        "name": name,
+        "image": image_name,
+        "parameters": parameters,
+        "elapsed_ms": float(elapsed_ms),
+    }
+    if image is not None:
+        image_name = f"{file_index:02d}_{name}.png"
+        write_image(output_directory / image_name, image)
+        step_data["image"] = image_name
+        step_data.update(image_statistics(image))
+    if result is not None:
+        step_data["result"] = result
+    steps.append(step_data)
+
+
+def debug_single_image(
+    image_path: Path,
+    engine: BeltOCREngine,
+    output_directory: Path,
+    image_index: int,
+) -> dict[str, Any]:
+    """执行单张图片的完整调试流程并保存 result.json。
+
+    Args:
+        image_path: 待处理图片路径。
+        engine: 已初始化且可复用的 OCR 引擎。
+        output_directory: 当前图片的结果目录。
+        image_index: 当前图片在输入列表中的稳定序号。
+
+    Returns:
+        返回示例：
+            {
+                "success": True,  # 是否处理成功
+                "result_directory": "image_001_sample",  # 结果目录
+                "excluded": False,  # 正式边缘筛选是否会淘汰
+                "error": None,  # 失败时的错误信息
+            }
+    """
+    started_at = perf_counter()
+    output_directory.mkdir(parents=True, exist_ok=True)
+    result: dict[str, Any] = {
+        "input": {"path": image_path.as_posix()},
+        "steps": [],
+        "ocr": {"executed": False, "lines": [], "blocks": []},
+    }
+    excluded = False
+    error_message = None
+
+    try:
+        # 读取并保存原始图片，同时记录原始像素统计。
+        image = read_image(image_path)
+        original_statistics = image_statistics(image)
+        result["input"].update(original_statistics)
+        write_image(output_directory / "00_original.png", image)
+        result["steps"].append({
+            "index": 0,
+            "name": "original",
+            "image": "00_original.png",
+            "parameters": {},
+            **original_statistics,
+            "elapsed_ms": 0.0,
+        })
+
+        # 保留纯黑帧筛选位置，并明确记录当前业务尚未实现该筛选。
+        save_step(
+            result["steps"],
+            None,
+            output_directory,
+            index=1,
+            name="black_filter",
+            parameters={"implemented": False},
+            elapsed_ms=0.0,
+            result={"implemented": False, "status": "not_implemented"},
+        )
+
+        # 在 ROI 前按正式业务规则执行边缘文字筛选并保存标注图。
+        belt_y = build_belt_range(engine, image)
+        edge_started_at = perf_counter()
+        edge_result: EdgeFilterResult = analyze(
+            image,
+            belt_y=belt_y,
+            debug_path=output_directory / "01_edge_filter.png",
+        )
+        edge_elapsed_ms = (perf_counter() - edge_started_at) * 1000
+        excluded = edge_result.excluded
+        save_step(
+            result["steps"],
+            cv2.imdecode(
+                np.fromfile(str(output_directory / "01_edge_filter.png"), dtype=np.uint8),
+                cv2.IMREAD_UNCHANGED,
+            ),
+            output_directory,
+            index=2,
+            file_index=1,
+            name="edge_filter",
+            parameters={
+                "edge_ratio": edge_result.edge_ratio,
+                "belt_y": list(edge_result.belt_y),
+                "edge_width": edge_result.edge_width,
+                "sigma": edge_result.sigma,
+                "min_height": edge_result.min_height,
+                "min_area": edge_result.min_area,
+                "halo": edge_result.halo,
+                "contrast_threshold": edge_result.contrast_threshold,
+            },
+            elapsed_ms=edge_elapsed_ms,
+            result=edge_result.to_dict(),
+        )
+
+        # 通过同一次引擎准备流程取得 ROI 和每个预处理阶段。
+        next_step_index = 3
+        stage_file_index = 2
+
+        def save_roi(roi_image, off_x, off_y, output_scale_x, output_scale_y, elapsed_ms):
+            """保存 ROI 裁剪结果和实际坐标参数。
+
+            Args:
+                roi_image: 裁剪后的 ROI 图片。
+                off_x: ROI 左上角横坐标。
+                off_y: ROI 左上角纵坐标。
+                output_scale_x: 横向尺寸还原比例。
+                output_scale_y: 纵向尺寸还原比例。
+                elapsed_ms: ROI 裁剪和缩放耗时。
+
+            Returns:
+                None  # ROI 步骤已写入结果列表
+            """
+            save_step(
+                result["steps"],
+                roi_image,
+                output_directory,
+                index=next_step_index,
+                file_index=stage_file_index,
+                name="roi",
+                parameters={
+                    "enabled": engine.config.roi.enabled,
+                    "configured": {
+                        "x": engine.config.roi.x,
+                        "y": engine.config.roi.y,
+                        "w": engine.config.roi.w,
+                        "h": engine.config.roi.h,
+                    },
+                    "actual": {
+                        "x": off_x,
+                        "y": off_y,
+                        "width": int(roi_image.shape[1]),
+                        "height": int(roi_image.shape[0]),
+                    },
+                    "output_scale_x": output_scale_x,
+                    "output_scale_y": output_scale_y,
+                },
+                elapsed_ms=elapsed_ms,
+            )
+
+        def save_preprocess(step_index, step, stage_image, elapsed_ms):
+            """保存一个预处理阶段及其真实耗时。
+
+            Args:
+                step_index: 配置中的步骤序号。
+                step: 当前预处理步骤配置。
+                stage_image: 当前步骤输出图片。
+                elapsed_ms: 当前步骤耗时。
+
+            Returns:
+                None  # 预处理步骤已写入结果列表
+            """
+            nonlocal next_step_index, stage_file_index
+            next_step_index += 1
+            stage_file_index += 1
+            save_step(
+                result["steps"],
+                stage_image,
+                output_directory,
+                index=next_step_index,
+                file_index=stage_file_index,
+                name=step.type,
+                parameters=json_parameters(step),
+                elapsed_ms=elapsed_ms,
+            )
+
+        prepare_started_at = perf_counter()
+        model_input, metadata = engine._prepare_image(
+            image,
+            source_path=None,
+            roi_callback=save_roi,
+            stage_callback=save_preprocess,
+        )
+        prepare_elapsed_ms = (perf_counter() - prepare_started_at) * 1000
+        result["prepare"] = {
+            "elapsed_ms": prepare_elapsed_ms,
+            "metadata": {
+                key: (str(value) if isinstance(value, Path) else value)
+                for key, value in metadata.items()
+            },
+        }
+
+        # 保存即将传给后端的实际 BGR 数组，单图入口不会发生批次补齐。
+        write_image(output_directory / "model_input.png", model_input)
+        result["model_input"] = {
+            "image": "model_input.png",
+            **image_statistics(model_input),
+        }
+
+        # 复用引擎后端和现有结果整理，不因边缘淘汰而跳过 OCR。
+        ocr_started_at = perf_counter()
+        with engine._lock:
+            raw_lines = predict_single_image(engine, model_input)
+        ocr_result = engine._build_result(raw_lines, metadata)
+        ocr_elapsed_ms = (perf_counter() - ocr_started_at) * 1000
+        lines = flatten_result_lines(ocr_result["blocks"])
+        draw_ocr_result(image, lines, output_directory / "ocr_result.png")
+        result["ocr"] = {
+            "executed": True,
+            "elapsed_ms": ocr_elapsed_ms,
+            "model_input": "model_input.png",
+            "result_image": "ocr_result.png",
+            "raw_lines": [
+                {
+                    "text": line.text,
+                    "confidence": float(line.confidence),
+                    "bbox": list(line.bbox),
+                }
+                for line in raw_lines
+            ],
+            "lines": lines,
+            "blocks": ocr_result["blocks"],
+            "line_count": len(lines),
+        }
+    except Exception as error:
+        # 保存已经完成的步骤和错误信息，单张失败不会阻断文件夹处理。
+        error_message = f"{type(error).__name__}: {error}"
+        result["error"] = error_message
+
+    result["edge_filter"] = {"excluded": excluded}
+    result["elapsed_ms"] = (perf_counter() - started_at) * 1000
+    (output_directory / "result.json").write_text(
+        json.dumps(result, ensure_ascii=False, indent=2, default=str),
+        encoding="utf-8",
+    )
+    return {
+        "success": error_message is None,
+        "result_directory": output_directory.name,
+        "excluded": excluded,
+        "error": error_message,
+        "elapsed_ms": result["elapsed_ms"],
+        "image_index": image_index,
+    }
+
+
+def run_debug(
+    input_path: str | Path,
+    output_root: str | Path | None = None,
+    *,
+    engine: BeltOCREngine | None = None,
+) -> dict[str, Any]:
+    """处理单张图片或图片文件夹并生成调试汇总。
+
+    Args:
+        input_path: 单张图片路径或图片文件夹路径。
+        output_root: 结果根目录，默认使用 ocr_debug/output。
+        engine: 可选已初始化引擎，未传入时只创建一次并复用。
+
+    Returns:
+        返回示例：
+            {
+                "total": 1,  # 输入图片总数
+                "success": 1,  # 成功数量
+                "failed": 0,  # 失败数量
+                "excluded": 0,  # 边缘筛选淘汰数量
+                "elapsed_ms": 10.0,  # 总耗时
+                "images": [],  # 每张图片处理结果
+            }
+    """
+    # 先稳定收集输入图片，再初始化一次模型供所有图片复用。
+    input_path = Path(input_path)
+    paths = collect_input_paths(input_path)
+    engine = engine or create_engine()
+    output_directory = Path(output_root) if output_root is not None else Path(__file__).resolve().parent / "output"
+    output_directory.mkdir(parents=True, exist_ok=True)
+
+    # 逐张生成独立目录，序号避免不同后缀的同名文件相互覆盖。
+    started_at = perf_counter()
+    image_results = []
+    for image_index, path in enumerate(paths, start=1):
+        directory_name = f"image_{image_index:03d}_{safe_output_name(path.stem)}"
+        image_results.append(
+            debug_single_image(path, engine, output_directory / directory_name, image_index)
+        )
+
+    # 汇总成功、失败、淘汰数量，并在文件夹模式保存 summary.json。
+    summary = {
+        "total": len(paths),
+        "success": sum(item["success"] for item in image_results),
+        "failed": sum(not item["success"] for item in image_results),
+        "excluded": sum(item["excluded"] for item in image_results),
+        "elapsed_ms": (perf_counter() - started_at) * 1000,
+        "images": image_results,
+    }
+    summary.update({
+        "total_images": summary["total"],
+        "success_count": summary["success"],
+        "succeeded_count": summary["success"],
+        "failed_count": summary["failed"],
+        "excluded_count": summary["excluded"],
+        "total_elapsed_ms": summary["elapsed_ms"],
+    })
+    if Path(input_path).is_dir():
+        (output_directory / "summary.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    return summary
+
+
+def main() -> int:
+    """解析命令行参数并运行 OCR 调试流程。
+
+    Args:
+        无外部参数，命令行参数由 argparse 从 sys.argv 读取。
+
+    Returns:
+        返回示例：
+            0  # 调试流程已完成，单张图片错误已写入结果 JSON
+    """
+    # 工具只保留输入参数，输出目录和配置遵循项目约定。
+    parser = argparse.ArgumentParser(description="运行独立 OCR 全流程调试工具")
+    parser.add_argument("--input", required=True, help="单张图片或图片文件夹路径")
+    args = parser.parse_args()
+    summary = run_debug(args.input)
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

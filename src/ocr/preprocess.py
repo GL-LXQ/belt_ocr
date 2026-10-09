@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from time import perf_counter
+from typing import Callable
 
 import cv2
 import numpy as np
@@ -255,11 +257,16 @@ class ImagePreprocessor:
 
         raise TypeError(f"不支持的预处理步骤: {type(step).__name__}")
 
-    def process(self, image: np.ndarray) -> PreprocessResult:
+    def process(
+        self,
+        image: np.ndarray,
+        stage_callback: Callable[[int, object, np.ndarray, float], None] | None = None,
+    ) -> PreprocessResult:
         """按配置执行预处理并返回各阶段图像和最终缩放比例。
 
         Args:
             image: 待处理的非空图像。
+            stage_callback: 每个启用步骤完成后调用的调试回调，参数依次为步骤序号、步骤配置、图片和耗时毫秒数。
 
         Returns:
             返回示例：
@@ -290,11 +297,16 @@ class ImagePreprocessor:
 
         # 依次执行启用的步骤，并保存各步图像副本。
         stages: list[tuple[str, np.ndarray]] = []
-        for step in self.config.steps:
+        for step_index, step in enumerate(self.config.steps):
             if not step.enabled:
                 continue
+            started_at = perf_counter()
             work = self._apply_step(work, step)
-            stages.append((step.type, work.copy()))
+            stage_image = work.copy()
+            elapsed_ms = (perf_counter() - started_at) * 1000
+            stages.append((step.type, stage_image))
+            if stage_callback is not None:
+                stage_callback(step_index, step, stage_image.copy(), elapsed_ms)
 
         # 根据最终尺寸计算缩放比例，供识别框坐标还原使用。
         final_h, final_w = work.shape[:2]

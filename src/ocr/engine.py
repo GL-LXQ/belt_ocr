@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from collections.abc import Callable
 from pathlib import Path
+from time import perf_counter
 import cv2
 import numpy as np
 
@@ -296,13 +298,20 @@ class BeltOCREngine:
             cv2.imwrite(str(image_path), stage_image)
 
     def _prepare_image(
-        self, image: np.ndarray, source_path: Path | None = None
+        self,
+        image: np.ndarray,
+        source_path: Path | None = None,
+        *,
+        roi_callback: Callable[[np.ndarray, int, int, float, float, float], None] | None = None,
+        stage_callback: Callable[[int, object, np.ndarray, float], None] | None = None,
     ) -> tuple[np.ndarray, dict]:
         """完成单张图片的格式转换、ROI 裁剪和预处理。
 
         Args:
             image: 已加载到内存中的图片数组。
             source_path: 可选的源图片路径，用于生成调试文件名。
+            roi_callback: 裁剪完成后调用的调试回调。
+            stage_callback: 每个启用预处理步骤完成后调用的调试回调。
 
         Returns:
             返回示例：
@@ -328,12 +337,22 @@ class BeltOCREngine:
             image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
 
         # 按参考尺寸准备并裁剪 ROI。
+        roi_started_at = perf_counter() if roi_callback is not None else 0.0
         roi_source, output_scale_x, output_scale_y = self._resize_to_reference(image)
         roi_img, off_x, off_y = self._resolve_roi(roi_source)
+        if roi_callback is not None:
+            roi_callback(
+                roi_img,
+                off_x,
+                off_y,
+                output_scale_x,
+                output_scale_y,
+                (perf_counter() - roi_started_at) * 1000,
+            )
 
         # 预处理裁剪后的图片。
-        processed = self.preprocessor.process(roi_img)
-        if self.config.preprocess.debug.save_images:
+        processed = self.preprocessor.process(roi_img, stage_callback=stage_callback)
+        if self.config.preprocess.debug.save_images and stage_callback is None:
             debug_path = source_path or Path("memory_image")
             self._save_debug_images(debug_path, roi_img, processed.stages)
 
