@@ -20,7 +20,7 @@ import {
   monitoringRequestPending,
   runtimeError,
 } from './composables/useRuntime'
-import type { BackendStatus, RuntimeMachine, Snapshot } from './lib/types'
+import type { BackendStatus, GpuMemoryUsage, RuntimeMachine, Snapshot } from './lib/types'
 
 // 只替换原生进程和实时流边界，保留真实路由、页面和快照更新。
 const native = vi.hoisted(() => ({
@@ -78,6 +78,10 @@ const mountedApps: VueWrapper[] = []
 let backendStatus: BackendStatus
 let publishBackendStatus: (event: { payload: BackendStatus }) => void
 let snapshot: Snapshot
+let gpuMemory: GpuMemoryUsage
+let gpuMemoryFailure = false
+let gpuMemoryRequestHandler: (() => Promise<Response>) | null = null
+let gpuMemoryRequestSignal: AbortSignal | undefined
 let fetchMock: ReturnType<typeof vi.fn>
 
 /**
@@ -119,6 +123,10 @@ beforeEach(() => {
     machines: [],
     cycles: [],
   }
+  gpuMemory = { available: true, used_gb: 4.8, total_gb: 8 }
+  gpuMemoryFailure = false
+  gpuMemoryRequestHandler = null
+  gpuMemoryRequestSignal = undefined
   runtime.value = null
   connection.value = 'closed'
   monitoringRequestPending.value = false
@@ -141,8 +149,14 @@ beforeEach(() => {
   })
 
   // 为六个真实页面提供空列表，不访问硬件或业务数据。
-  fetchMock = vi.fn(async (input: string) => {
+  fetchMock = vi.fn(async (input: string, options?: RequestInit) => {
     const url = new URL(input, 'http://127.0.0.1:8765')
+    if (url.pathname === '/api/v1/system/gpu-memory') {
+      gpuMemoryRequestSignal = options?.signal ?? undefined
+      if (gpuMemoryRequestHandler) return gpuMemoryRequestHandler()
+      if (gpuMemoryFailure) throw new Error('GPU 查询失败')
+      return new Response(JSON.stringify({ success: true, data: gpuMemory, message: '' }))
+    }
     const responses: Record<string, unknown> = {
       '/api/v1/state': snapshot,
       '/api/v1/records/summary': { recognition_count: 0, pending_review_count: 0 },
@@ -174,6 +188,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   mountedApps.splice(0).forEach((wrapper) => wrapper.unmount())
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
@@ -205,6 +220,10 @@ describe('共享页面标题和导航', () => {
       expect(gpuMemory.text()).toContain('GPU 显存')
       expect(gpuMemory.text()).toContain('4.8 / 8 GB')
       expect(gpuMemory.text()).toContain('60%')
+      expect(wrapper.find('.gpu-memory-demo').exists()).toBe(false)
+      expect(
+        fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
+      ).toHaveLength(1)
       expect(wrapper.get('.page-heading-status').element.firstElementChild).toBe(gpuMemory.element)
     }
 
@@ -391,6 +410,150 @@ describe('共享页面标题和导航', () => {
     expect(status.get('.workspace-chip').text()).toBe('监测未运行')
     expect(status.get('.connection-pill').text()).toBe('实时连接')
     expect(status.get('.connection-pill').classes()).not.toContain('el-tag--warning')
+  })
+})
+
+describe('GPU 显存实时刷新', () => {
+  it('进入实时页后立即读取真实显存数据', async () => {
+    const { wrapper } = await mountApp('/realtime')
+    const gpuRequests = fetchMock.mock.calls.filter(([url]) =>
+      String(url).endsWith('/system/gpu-memory'),
+    )
+
+    expect(gpuRequests).toHaveLength(1)
+    expect(wrapper.get('.gpu-memory-value').text()).toBe('4.8 / 8 GB')
+    expect(wrapper.get('.gpu-memory-percentage').text()).toBe('60%')
+    expect(wrapper.find('.gpu-memory-demo').exists()).toBe(false)
+  })
+
+  it('每次请求完成后约一秒刷新下一次显存数据', async () => {
+    vi.useFakeTimers()
+    const { wrapper } = await mountApp('/realtime')
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
+    ).toHaveLength(1)
+
+    gpuMemory = { available: true, used_gb: 6, total_gb: 8 }
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
+    ).toHaveLength(2)
+    expect(wrapper.get('.gpu-memory-value').text()).toBe('6 / 8 GB')
+    expect(wrapper.get('.gpu-memory-percentage').text()).toBe('75%')
+  })
+
+  it('GPU 不可用或接口失败时清除显存数据且不影响监测状态', async () => {
+    vi.useFakeTimers()
+    const { wrapper, router } = await mountApp('/realtime')
+    expect(wrapper.get('.gpu-memory-value').text()).toBe('4.8 / 8 GB')
+
+    gpuMemoryFailure = true
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(wrapper.get('.gpu-memory-value').text()).toBe('--')
+    expect(wrapper.get('.workspace-chip').text()).toBe('监测未运行')
+    expect(runtimeError.value).toBe('')
+
+    await router.push('/history')
+    gpuMemoryFailure = false
+    gpuMemory = { available: false, used_gb: null, total_gb: null }
+    await flushPromises()
+    await router.push('/realtime')
+    await flushPromises()
+    expect(wrapper.get('.gpu-memory-value').text()).toBe('--')
+  })
+
+  it('离开实时页后停止轮询，返回后立即恢复', async () => {
+    vi.useFakeTimers()
+    const { wrapper, router } = await mountApp('/realtime')
+    const initialCount = fetchMock.mock.calls.filter(([url]) =>
+      String(url).endsWith('/system/gpu-memory'),
+    ).length
+
+    await router.push('/history')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
+    ).toHaveLength(initialCount)
+    expect(wrapper.find('.gpu-memory-status').exists()).toBe(false)
+
+    await router.push('/realtime')
+    await flushPromises()
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
+    ).toHaveLength(initialCount + 1)
+  })
+
+  it('连接断开时停止并清空，连接恢复后重新读取', async () => {
+    vi.useFakeTimers()
+    const { wrapper } = await mountApp('/realtime')
+    connection.value = 'reconnecting'
+    await nextTick()
+    expect(wrapper.get('.gpu-memory-value').text()).toBe('--')
+    const disconnectedCount = fetchMock.mock.calls.filter(([url]) =>
+      String(url).endsWith('/system/gpu-memory'),
+    ).length
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
+    ).toHaveLength(disconnectedCount)
+
+    connection.value = 'connected'
+    await flushPromises()
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
+    ).toHaveLength(disconnectedCount + 1)
+  })
+
+  it('未完成请求期间不发送重复请求，过期结果不覆盖清空状态', async () => {
+    vi.useFakeTimers()
+    let resolveGpuRequest!: (response: Response) => void
+    gpuMemoryRequestHandler = () =>
+      new Promise<Response>((resolve) => {
+        resolveGpuRequest = resolve
+      })
+    const { wrapper } = await mountApp('/realtime')
+    await flushPromises()
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
+    ).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
+    ).toHaveLength(1)
+
+    connection.value = 'reconnecting'
+    await nextTick()
+    resolveGpuRequest(
+      new Response(
+        JSON.stringify({
+          success: true,
+          data: { available: true, used_gb: 7, total_gb: 8 },
+          message: '',
+        }),
+      ),
+    )
+    await flushPromises()
+    expect(wrapper.get('.gpu-memory-value').text()).toBe('--')
+  })
+
+  it('组件卸载时取消未完成请求并清理定时任务', async () => {
+    vi.useFakeTimers()
+    gpuMemoryRequestHandler = () => new Promise<Response>(() => {})
+    const { wrapper } = await mountApp('/realtime')
+    await flushPromises()
+    expect(gpuMemoryRequestSignal?.aborted).toBe(false)
+
+    wrapper.unmount()
+    mountedApps.splice(mountedApps.indexOf(wrapper), 1)
+    expect(gpuMemoryRequestSignal?.aborted).toBe(true)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
+    ).toHaveLength(1)
   })
 })
 
