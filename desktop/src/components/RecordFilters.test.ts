@@ -19,6 +19,19 @@ describe('Element Plus 记录筛选', () => {
     expect(labels).toEqual(['识别文字：', '机器：', '复核状态：', '日期范围：', '文字匹配', '完整行长度'])
   })
 
+  it('空字符串选项显示默认文案，并保持原始查询值', () => {
+    const selects = wrapper.findAllComponents(ElSelect)
+    expect(selects.map((select) => select.props('emptyValues'))).toEqual([
+      [null, undefined],
+      [null, undefined],
+      undefined,
+      [null, undefined],
+    ])
+    expect(selects.map((select) => select.props('modelValue'))).toEqual(['', '', 'contains', ''])
+    expect(wrapper.get('.filter-conditions').text()).toContain('全部机器')
+    expect(wrapper.get('.filter-conditions').text()).toContain('全部状态')
+  })
+
   it('选择和输入只更新草稿，提交才触发查询', async () => {
     await wrapper.get('input[aria-label="搜索识别文字"]').setValue('ABC')
     expect(wrapper.emitted('update:modelValue')!.at(-1)).toEqual([
