@@ -167,6 +167,12 @@ describe('异常页布局还原', () => {
     await flushPromises()
     const labels = wrapper.findAll('.abnormal-filters .el-form-item__label').map((label) => label.text())
     expect(labels).toEqual(['机器：', '日期范围：', '处理状态：'])
+    const machineSelect = findSelect(wrapper, 'select[aria-label="异常机器"]')
+    const statusSelect = findSelect(wrapper, 'select[aria-label="处理状态"]')
+    expect(machineSelect.props('modelValue')).toBe('')
+    expect(statusSelect.props('modelValue')).toBe('')
+    expect(machineSelect.props('emptyValues')).toEqual([null, undefined])
+    expect(statusSelect.props('emptyValues')).toEqual([null, undefined])
   })
 
   it('翻页后序号连续，加载期间保留当前事件的序号', async () => {
