@@ -199,10 +199,35 @@ describe('共享页面标题和导航', () => {
     expect(wrapper.get('main > header h1').text()).toBe(route.meta.title)
     expect(wrapper.get('.page-heading .workspace-chip').text()).toBe('监测未运行')
     expect(wrapper.get('.page-heading .connection-pill').text()).toBe('实时连接')
+    const gpuMemory = wrapper.find('.gpu-memory-status')
+    expect(gpuMemory.exists()).toBe(route.path === '/realtime')
+    if (route.path === '/realtime') {
+      expect(gpuMemory.text()).toContain('GPU 显存')
+      expect(gpuMemory.text()).toContain('4.8 / 8 GB')
+      expect(gpuMemory.text()).toContain('60%')
+      expect(wrapper.get('.page-heading-status').element.firstElementChild).toBe(gpuMemory.element)
+    }
 
     // 路由 meta 中遗留的 eyebrow 英文文字不再渲染。
     expect(wrapper.find('.page-heading .eyebrow').exists()).toBe(false)
     expect(wrapper.text()).not.toContain(route.meta.eyebrow)
+  })
+
+  it('GPU 显存卡片跟随实时监测路由显示和隐藏', async () => {
+    const { wrapper, router } = await mountApp('/overview')
+    expect(wrapper.find('.gpu-memory-status').exists()).toBe(false)
+
+    await router.push('/realtime')
+    await flushPromises()
+    expect(wrapper.find('.gpu-memory-status').exists()).toBe(true)
+    expect(wrapper.find('.workspace-chip').exists()).toBe(true)
+    expect(wrapper.find('.connection-pill').exists()).toBe(true)
+
+    await router.push('/history')
+    await flushPromises()
+    expect(wrapper.find('.gpu-memory-status').exists()).toBe(false)
+    expect(wrapper.find('.workspace-chip').exists()).toBe(true)
+    expect(wrapper.find('.connection-pill').exists()).toBe(true)
   })
 
   it('通过侧栏切换所有页面，返回和前进同步主标题与选中项', async () => {
