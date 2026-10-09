@@ -24,6 +24,7 @@ const expanded = ref(false)
         <ElFormItem label="机器：">
           <ElSelect
             :model-value="modelValue.machine_id"
+          :empty-values="[null, undefined]"
             aria-label="机器"
             @update:model-value="emit('update:modelValue', { ...modelValue, machine_id: $event })"
           >
@@ -39,6 +40,7 @@ const expanded = ref(false)
         <ElFormItem class="filter-review" label="复核状态：">
           <ElSelect
             :model-value="modelValue.review_status"
+          :empty-values="[null, undefined]"
             aria-label="复核状态"
             @update:model-value="emit('update:modelValue', { ...modelValue, review_status: $event })"
           >
@@ -88,6 +90,7 @@ const expanded = ref(false)
         <ElFormItem label="完整行长度">
           <ElSelect
             :model-value="modelValue.text_length"
+          :empty-values="[null, undefined]"
             aria-label="完整行长度"
             @update:model-value="emit('update:modelValue', { ...modelValue, text_length: $event })"
           >
