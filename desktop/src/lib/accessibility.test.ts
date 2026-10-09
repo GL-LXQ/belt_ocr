@@ -17,6 +17,12 @@ describe('共享组件主题与可访问入口', () => {
     expect(stylesheet).toContain('--el-component-size: 40px')
   })
 
+  it('普通筛选和更多筛选共用紧凑标签间距', () => {
+    expect(stylesheet).toMatch(
+      /\.filter-primary \.el-form-item__label,\s*\.filter-expanded \.el-form-item__label \{[^}]*padding-right: 2px;/,
+    )
+  })
+
   it('标准控件只使用 Element Plus 和官方图标依赖', () => {
     const manifest = JSON.parse(readFileSync(resolve(process.cwd(), 'package.json'), 'utf8'))
     expect(manifest.dependencies).toHaveProperty('element-plus')
