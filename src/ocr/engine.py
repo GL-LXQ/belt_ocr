@@ -374,55 +374,43 @@ class BeltOCREngine:
         }
         return processed.image, metadata
 
-    def process_prepared_images(
-        self,
-        prepared_images: list[tuple[np.ndarray, dict]],
+    def process_preprocessed_images(
+        self, preprocessed_images: list[tuple[np.ndarray, dict]]
     ) -> list[dict]:
-        """对已经完成 ROI 裁剪的图片执行批量增强、推理和结果整理。
+        """对已经完成 ROI 裁剪和图像增强的图片执行批量推理和结果整理。
 
         Args:
-            prepared_images: 每项包含 ROI 图像和原图坐标还原元数据。
+            preprocessed_images: 每项包含增强图像和完整原图坐标还原元数据。
 
         Returns:
-            [{"image_path": None, "blocks": []}]  # 按输入顺序返回识别结果
+            [
+                {
+                    "image_path": None,  # 输入图片路径
+                    "blocks": [],  # 当前图片的 OCR 文字块
+                },
+            ]
         """
-        if not prepared_images:
-            return []
-
-        # 只执行增强，不再调用 ROI 准备逻辑。
-        processed_images = []
-        metadata_list = []
-        for roi_image, roi_metadata in prepared_images:
-            processed = self.preprocessor.process(roi_image)
-            processed_images.append(processed.image)
-            metadata = {
-                "roi_width": int(roi_image.shape[1]),
-                "roi_height": int(roi_image.shape[0]),
-                "off_x": int(roi_metadata["off_x"]),
-                "off_y": int(roi_metadata["off_y"]),
-                "scale_x": processed.scale_x,
-                "scale_y": processed.scale_y,
-                "output_scale_x": float(roi_metadata["output_scale_x"]),
-                "output_scale_y": float(roi_metadata["output_scale_y"]),
-                "source_path": None,
-            }
-            metadata_list.append(metadata)
-
-        # 按现有批大小调用同一后端批量推理接口。
+        # 按配置取出每批已经增强的图片和坐标元数据。
+        image_batch_size = self.config.ocr.image_batch_size
         results = []
-        for start_index in range(0, len(processed_images), self.config.ocr.image_batch_size):
-            batch_images = processed_images[start_index:start_index + self.config.ocr.image_batch_size]
-            batch_metadata = metadata_list[start_index:start_index + self.config.ocr.image_batch_size]
+        for start_index in range(0, len(preprocessed_images), image_batch_size):
+            batch = preprocessed_images[start_index:start_index + image_batch_size]
+            batch_images = [enhanced_image for enhanced_image, metadata in batch]
+
+            # 补齐批次尺寸后直接执行 PaddleOCR 推理。
             batch_images = self._pad_batch_images(batch_images)
             with self._lock:
                 raw_lines_list = self.backend.predict_batch(batch_images)
-            if len(raw_lines_list) != len(batch_metadata):
+            if len(raw_lines_list) != len(batch):
                 raise RuntimeError(
-                    f"OCR 返回图片数量不一致：输入 {len(batch_metadata)} 张，输出 {len(raw_lines_list)} 张"
+                    f"OCR 返回图片数量不一致：输入 {len(batch)} 张，"
+                    f"输出 {len(raw_lines_list)} 张"
                 )
+
+            # 按输入顺序还原坐标并整理每张图片的文字块。
             results.extend(
-                self._build_result(raw_lines, metadata)
-                for raw_lines, metadata in zip(raw_lines_list, batch_metadata)
+                self._build_result(raw_lines, {**metadata, "source_path": None})
+                for raw_lines, (enhanced_image, metadata) in zip(raw_lines_list, batch)
             )
         return results
 
@@ -452,10 +440,13 @@ class BeltOCREngine:
         )
         padded_images = []
         for image in images:
-            padded = np.zeros(
-                (target_height, target_width, image.shape[2]),
-                dtype=image.dtype,
-            )
+            if image.ndim == 2:
+                padded = np.zeros((target_height, target_width), dtype=image.dtype)
+            else:
+                padded = np.zeros(
+                    (target_height, target_width, image.shape[2]),
+                    dtype=image.dtype,
+                )
             padded[: image.shape[0], : image.shape[1]] = image
             padded_images.append(padded)
         return padded_images
@@ -550,26 +541,14 @@ class BeltOCREngine:
         if not images:
             return []
 
-        # 先完成本批所有图片的独立预处理，再统一调用完整 OCR 流水线。
-        prepared_images = []
-        metadata_list = []
+        # 先完成本批所有图片的 ROI 准备和图像增强。
+        preprocessed_images = []
         for image in images:
-            prepared_image, metadata = self._prepare_image(image)
-            prepared_images.append(prepared_image)
-            metadata_list.append(metadata)
-        batch_images = self._pad_batch_images(prepared_images)
+            enhanced_image, metadata = self._prepare_image(image)
+            preprocessed_images.append((enhanced_image, metadata))
 
-        # 后端一次接收整个图片列表，检测和识别结果仍按图片顺序返回。
-        with self._lock:
-            raw_lines_list = self.backend.predict_batch(batch_images)
-        if len(raw_lines_list) != len(images):
-            raise RuntimeError(
-                f"OCR 返回图片数量不一致：输入 {len(images)} 张，输出 {len(raw_lines_list)} 张"
-            )
-        return [
-            self._build_result(raw_lines, metadata)
-            for raw_lines, metadata in zip(raw_lines_list, metadata_list)
-        ]
+        # 复用增强图入口执行批量推理和结果整理。
+        return self.process_preprocessed_images(preprocessed_images)
 
     def process(self, image_path: str) -> dict:
         """读取图片路径并运行 OCR 处理。

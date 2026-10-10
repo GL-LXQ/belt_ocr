@@ -414,10 +414,10 @@ class OcrProcess:
         return self._recognize_images(images, prepared=False)
 
     def recognize_prepared_images(self, images):
-        """发送已完成 ROI 裁剪的图片及坐标信息并读取整轮结果。
+        """发送已完成 ROI 裁剪和图像增强的图片及坐标信息并读取整轮结果。
 
         Args:
-            images: 按顺序排列的 frame_id、宽、高、像素字节、ROI 偏移和坐标比例八元组。
+            images: 按顺序排列的六元组：帧编号、宽、高、通道数、像素字节和坐标元数据。
 
         Returns:
             [{"blocks": []}]  # 每个输入帧对应一个 Engine 结果
@@ -441,18 +441,19 @@ class OcrProcess:
             for batch_start in range(0, len(images), self.image_batch_size):
                 batch = images[batch_start:batch_start + self.image_batch_size]
                 for image in batch:
-                    frame_id, width, height, pixels = image[:4]
-                    header = (frame_id, width, height)
                     if prepared:
+                        frame_id, width, height, channel_count, pixels, metadata = image
                         header = (
+                            "preprocessed",
                             frame_id,
                             width,
                             height,
-                            image[4],
-                            image[5],
-                            image[6],
-                            image[7],
+                            channel_count,
+                            metadata,
                         )
+                    else:
+                        frame_id, width, height, pixels = image
+                        header = (frame_id, width, height)
                     self._connection.send(header)
                     self._connection.send_bytes(pixels)
 

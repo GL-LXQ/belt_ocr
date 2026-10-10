@@ -3,22 +3,29 @@
 import json
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import cv2
 import numpy as np
+import pytest
 
 import ocr_debug.debug_ocr_image as debug_ocr_image
 from ocr_debug.debug_ocr_image import read_image, run_debug
+from src.camera.hikrobot_sdk import PIXEL_TYPE_MONO8, CameraFrame
+from src.models import CycleFrame
+from src.ocr.belt_edge_filter import analyze
 from src.ocr.config import (
     AppConfig,
     BilateralFilterStep,
     FilterConfig,
     PreprocessConfig,
+    ResizeStep,
     ROIConfig,
     TophatStep,
 )
 from src.ocr.engine import BeltOCREngine
 from src.ocr.types import OCRLine
+from src.text_recognizer import TextRecognizer
 
 
 class FakeBackend:
@@ -121,7 +128,9 @@ def save_png(path: Path, image: np.ndarray) -> None:
     encoded.tofile(str(path))
 
 
-def test_single_image_saves_complete_flow_and_continues_after_edge_exclusion(tmp_path: Path) -> None:
+def test_single_image_saves_complete_flow_and_continues_after_edge_exclusion(
+    tmp_path: Path,
+) -> None:
     """确认边缘淘汰图片仍继续 OCR 并保存完整输出。
 
     Args:
@@ -130,32 +139,63 @@ def test_single_image_saves_complete_flow_and_continues_after_edge_exclusion(tmp
     Returns:
         None  # 单图步骤、OCR 结果和实际模型输入已核对
     """
+    # 创建在增强后仍会触发左侧边缘筛选的图片。
     image = np.zeros((100, 100), dtype=np.uint8)
-    image[20:80, :4] = 255
+    image[20:80, :1] = 255
     image_path = tmp_path / "中文目录" / "现场图片.png"
     save_png(image_path, image)
     backend = FakeBackend()
 
     summary = run_debug(image_path, tmp_path / "output", engine=create_engine(backend))
 
+    # 核对淘汰记录和调试路径继续执行的 OCR 结果。
     assert summary["success"] == 1
     assert summary["excluded"] == 1
     assert len(backend.images) == 1
     assert backend.batch_calls == 1
     result_directory = tmp_path / "output" / "image_001_现场图片"
-    result = json.loads((result_directory / "result.json").read_text(encoding="utf-8"))
+    result = json.loads(
+        (result_directory / "result.json").read_text(encoding="utf-8")
+    )
     assert result["edge_filter"]["excluded"] is True
     assert result["ocr"]["executed"] is True
     assert result["ocr"]["lines"][0]["text"] == "ABC"
+
+    # 核对步骤顺序、无字占位记录和实际保存的文件名。
+    assert [step["name"] for step in result["steps"]] == [
+        "original",
+        "roi",
+        "tophat",
+        "tophat",
+        "no_text_filter",
+        "edge_filter",
+    ]
+    assert result["no_text_filter"] == {
+        "implemented": False,
+        "excluded": False,
+    }
+    assert "black_filter" not in result
     assert result["steps"][1]["image"] == "01_roi.png"
-    assert result["steps"][2]["image"] is None
-    assert result["steps"][3]["image"] == "02_edge_filter.png"
-    assert (result_directory / "01_roi.png").is_file()
-    assert (result_directory / "02_edge_filter.png").is_file()
-    assert not (result_directory / "01_edge_filter.png").exists()
-    assert not (result_directory / "02_roi.png").exists()
-    np.testing.assert_array_equal(read_image(result_directory / "model_input.png"), backend.images[0])
+    assert result["steps"][4]["image"] is None
+    assert result["steps"][5]["image"] == "04_edge_filter.png"
+    np.testing.assert_array_equal(
+        read_image(result_directory / "model_input.png"), backend.images[0]
+    )
     assert (result_directory / "ocr_result.png").is_file()
+
+    # 使用实际模型输入核对完整边缘参数、命中框和标注图片。
+    expected_debug_path = tmp_path / "expected_edge.png"
+    expected_edge = analyze(backend.images[0], debug_path=expected_debug_path)
+    edge_step = result["steps"][5]
+    assert edge_step["result"] == expected_edge.to_dict()
+    assert edge_step["result"]["left_hits"] > 0
+    assert edge_step["result"]["boxes"]
+    for parameter_name, parameter_value in edge_step["parameters"].items():
+        assert parameter_value == expected_edge.to_dict()[parameter_name]
+    np.testing.assert_array_equal(
+        read_image(result_directory / edge_step["image"]),
+        read_image(expected_debug_path),
+    )
 
 
 def test_folder_keeps_processing_after_invalid_image(tmp_path: Path) -> None:
@@ -186,6 +226,18 @@ def test_folder_keeps_processing_after_invalid_image(tmp_path: Path) -> None:
     )
     assert "error" in failed_result
 
+    # 核对成功图片仍保留输入序号和连续的阶段图片序号。
+    assert [item["image_index"] for item in summary["images"]] == [1, 2]
+    result_directory = tmp_path / "output" / "image_002_02_good"
+    successful_result = json.loads(
+        (result_directory / "result.json").read_text(encoding="utf-8")
+    )
+    image_names = [
+        step["image"] for step in successful_result["steps"] if step["image"]
+    ]
+    assert [int(name[:2]) for name in image_names] == list(range(len(image_names)))
+    assert all((result_directory / name).is_file() for name in image_names)
+
 
 def test_preprocess_steps_keep_order_and_duplicate_names(tmp_path: Path) -> None:
     """确认重复预处理步骤按启用顺序保存且包含统计数据。
@@ -213,15 +265,16 @@ def test_preprocess_steps_keep_order_and_duplicate_names(tmp_path: Path) -> None
     expected_step_images = [
         "00_original.png",
         "01_roi.png",
-        "02_edge_filter.png",
+        "02_tophat.png",
         "03_tophat.png",
-        "04_tophat.png",
+        "04_edge_filter.png",
     ]
     actual_step_images = [
         path.name
         for path in sorted(result_directory.glob("[0-9][0-9]_*.png"))
     ]
     assert actual_step_images == expected_step_images
+    assert [step["index"] for step in result["steps"]] == list(range(6))
     for step in result["steps"]:
         if step["image"] is not None:
             assert (result_directory / step["image"]).is_file()
@@ -285,6 +338,241 @@ def test_repeated_run_removes_old_step_files(tmp_path: Path) -> None:
     assert not (result_directory / "03_tophat.png").exists()
     assert (result_directory / "01_roi.png").is_file()
     assert not (output_directory / "image_002_second").exists()
+
+
+@pytest.mark.parametrize("image_count", [1, 2])
+def test_debug_prepares_once_and_shares_enhanced_image(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    image_count: int,
+) -> None:
+    """确认单图和文件夹按顺序处理且过滤与后端共用一次增强结果。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的临时替换工具。
+        image_count: 输入图片数量，单张时直接使用文件入口。
+
+    Returns:
+        None  # 每张图片的执行顺序、调用次数和共享输入已核对
+    """
+    # 准备包含 ROI 和尺寸增强的测试配置及输入文件。
+    backend = FakeBackend()
+    engine = create_roi_engine(backend)
+    engine.config.preprocess.steps = [ResizeStep(scale=2.0)]
+    image_paths = []
+    for image_index in range(image_count):
+        image_path = tmp_path / "input" / f"sample_{image_index}.png"
+        save_png(image_path, np.full((30, 40), 80 + image_index, dtype=np.uint8))
+        image_paths.append(image_path)
+
+    # 记录真实裁剪、增强、两项过滤和后端的执行顺序。
+    operation_calls = Mock()
+    roi_spy = Mock(wraps=debug_ocr_image.prepare_roi)
+    preprocess_spy = Mock(wraps=engine.preprocessor.process)
+    no_text_spy = Mock(wraps=debug_ocr_image.is_no_text_frame)
+    edge_spy = Mock(wraps=debug_ocr_image.analyze)
+    backend_spy = Mock(wraps=backend.predict_batch)
+    for operation_name, operation_spy in (
+        ("prepare_roi", roi_spy),
+        ("enhance", preprocess_spy),
+        ("no_text_filter", no_text_spy),
+        ("edge_filter", edge_spy),
+        ("predict_batch", backend_spy),
+    ):
+        operation_calls.attach_mock(operation_spy, operation_name)
+
+    # 将记录器接入调试路径并处理指定入口。
+    monkeypatch.setattr(debug_ocr_image, "prepare_roi", roi_spy)
+    monkeypatch.setattr(engine.preprocessor, "process", preprocess_spy)
+    monkeypatch.setattr(debug_ocr_image, "is_no_text_frame", no_text_spy)
+    monkeypatch.setattr(debug_ocr_image, "analyze", edge_spy)
+    monkeypatch.setattr(backend, "predict_batch", backend_spy)
+    input_path = image_paths[0] if image_count == 1 else image_paths[0].parent
+    summary = run_debug(input_path, tmp_path / "output", engine=engine)
+
+    # 核对每张图片只有一次裁剪和增强，并按正确顺序进入过滤与 OCR。
+    assert summary["success"] == image_count
+    expected_operations = [
+        "prepare_roi",
+        "enhance",
+        "no_text_filter",
+        "edge_filter",
+        "predict_batch",
+    ]
+    assert [call[0] for call in operation_calls.mock_calls] == (
+        expected_operations * image_count
+    )
+    assert roi_spy.call_count == image_count
+    assert preprocess_spy.call_count == image_count
+
+    # 核对过滤器和后端收到同一增强数组，保存图片与该数组内容一致。
+    for image_index in range(image_count):
+        enhanced_image = no_text_spy.call_args_list[image_index].args[0]
+        assert enhanced_image.shape == (20, 40, 3)
+        assert preprocess_spy.call_args_list[image_index].args[0].shape == (10, 20)
+        assert edge_spy.call_args_list[image_index].args[0] is enhanced_image
+        backend_input = backend_spy.call_args_list[image_index].args[0][0]
+        assert backend_input is enhanced_image
+        result_directory = tmp_path / "output" / (
+            f"image_{image_index + 1:03d}_sample_{image_index}"
+        )
+        np.testing.assert_array_equal(
+            read_image(result_directory / "model_input.png"), enhanced_image
+        )
+
+        # 核对文件名无重复、图片序号连续且 JSON 能定位全部阶段图片。
+        result = json.loads(
+            (result_directory / "result.json").read_text(encoding="utf-8")
+        )
+        image_names = [step["image"] for step in result["steps"] if step["image"]]
+        assert len(image_names) == len(set(image_names))
+        assert [int(name[:2]) for name in image_names] == list(
+            range(len(image_names))
+        )
+        assert all((result_directory / name).is_file() for name in image_names)
+
+
+def test_black_image_passes_placeholder_and_reaches_ocr(tmp_path: Path) -> None:
+    """确认全黑图片被无字占位步骤放行并继续执行调试 OCR。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+
+    Returns:
+        None  # 全黑图片未被占位过滤淘汰且后端收到增强图
+    """
+    # 创建全黑输入并使用固定结果后端执行调试流程。
+    image_path = tmp_path / "black.png"
+    save_png(image_path, np.zeros((40, 50), dtype=np.uint8))
+    backend = FakeBackend()
+    summary = run_debug(image_path, tmp_path / "output", engine=create_engine(backend))
+
+    # 核对无字占位和边缘过滤均放行，旧黑帧步骤已移除。
+    result_directory = tmp_path / "output" / "image_001_black"
+    result = json.loads(
+        (result_directory / "result.json").read_text(encoding="utf-8")
+    )
+    assert summary["success"] == 1
+    assert summary["excluded"] == 0
+    assert result["no_text_filter"] == {
+        "implemented": False,
+        "excluded": False,
+    }
+    no_text_step = next(
+        step for step in result["steps"] if step["name"] == "no_text_filter"
+    )
+    assert no_text_step["result"] == result["no_text_filter"]
+    assert "black_filter" not in result
+    assert all(step["name"] != "black_filter" for step in result["steps"])
+
+    # 核对最终模型输入仍是黑色 BGR 图且 OCR 已执行。
+    assert result["ocr"]["executed"] is True
+    assert len(backend.images) == 1
+    assert backend.images[0].shape == (40, 50, 3)
+    assert not np.any(backend.images[0])
+    np.testing.assert_array_equal(
+        read_image(result_directory / "model_input.png"), backend.images[0]
+    )
+
+
+def test_debug_model_input_matches_text_recognizer(tmp_path: Path) -> None:
+    """确认调试输入与正式帧准备的增强图和坐标还原结果一致。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+
+    Returns:
+        None  # 模型输入、ROI 元数据、坐标和原始帧关联已核对
+    """
+    # 准备同时包含参考尺寸还原和增强缩放的配置。
+    config = AppConfig(
+        roi=ROIConfig(
+            enabled=True,
+            x=5,
+            y=6,
+            w=20,
+            h=10,
+            reference_width=40,
+            reference_height=30,
+            resize_to_reference=True,
+        ),
+        preprocess=PreprocessConfig(steps=[ResizeStep(scale=2.0)]),
+        filters=FilterConfig(discard_edge_lines=False),
+    )
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(config.model_dump_json(), encoding="utf-8")
+
+    # 创建包含原始 Mono8 字节和帧编号的正式输入。
+    image = np.tile(np.arange(80, dtype=np.uint8), (60, 1))
+    camera_frame = CameraFrame(
+        camera_serial="camera_1",
+        frame_number=1,
+        device_timestamp=0,
+        host_timestamp=0,
+        received_monotonic=1.0,
+        width=80,
+        height=60,
+        pixel_type=PIXEL_TYPE_MONO8,
+        lost_packet_count=0,
+        image_bytes=image.tobytes(),
+    )
+    cycle_frame = CycleFrame(
+        cycle_id="cycle_1",
+        capture_id="capture_1",
+        camera_serial="camera_1",
+        frame_id="frame_1",
+        captured_at="2026-10-10T00:00:00+00:00",
+        captured_monotonic=1.0,
+        camera_frame=camera_frame,
+    )
+
+    # 正式路径准备增强图后，通过 Worker 使用的引擎入口执行假后端。
+    recognizer = TextRecognizer(config_path, ocr_pool=object())
+    selection = recognizer.select_qualified_frames((cycle_frame,))
+    assert len(selection.prepared_frames) == 1
+    prepared_frame = selection.prepared_frames[0]
+    metadata = {
+        "roi_width": prepared_frame.roi_width,
+        "roi_height": prepared_frame.roi_height,
+        "off_x": prepared_frame.off_x,
+        "off_y": prepared_frame.off_y,
+        "scale_x": prepared_frame.scale_x,
+        "scale_y": prepared_frame.scale_y,
+        "output_scale_x": prepared_frame.output_scale_x,
+        "output_scale_y": prepared_frame.output_scale_y,
+        "source_path": None,
+    }
+    formal_backend = FakeBackend()
+    formal_engine = BeltOCREngine(config, backend=formal_backend)
+    formal_results = formal_engine.process_preprocessed_images([
+        (prepared_frame.enhanced_image, metadata)
+    ])
+
+    # 将同一原始图片交给调试入口，比较最终模型输入和输出元数据。
+    image_path = tmp_path / "sample.png"
+    save_png(image_path, image)
+    debug_backend = FakeBackend()
+    debug_engine = BeltOCREngine(config, backend=debug_backend)
+    summary = run_debug(image_path, tmp_path / "output", engine=debug_engine)
+    assert summary["success"] == 1
+    result_directory = tmp_path / "output" / "image_001_sample"
+    result = json.loads(
+        (result_directory / "result.json").read_text(encoding="utf-8")
+    )
+    np.testing.assert_array_equal(debug_backend.images[0], formal_backend.images[0])
+    np.testing.assert_array_equal(
+        read_image(result_directory / "model_input.png"),
+        prepared_frame.enhanced_image,
+    )
+    assert result["prepare"]["metadata"] == metadata
+    assert result["ocr"]["blocks"] == formal_results[0]["blocks"]
+    assert result["ocr"]["lines"][0]["bbox"] == [10, 12, 20, 22]
+
+    # 核对原始证据帧保持原对象和原始字节。
+    assert selection[0] is cycle_frame
+    assert prepared_frame.original_frame is cycle_frame
+    assert camera_frame.image_bytes == image.tobytes()
 
 
 def test_main_returns_failure_code_when_any_image_fails(monkeypatch) -> None:

@@ -10,6 +10,7 @@ import src.text_recognizer as text_recognizer
 from src.camera.hikrobot_sdk import PIXEL_TYPE_MONO8, CameraFrame, convert_mono8_frame_to_array
 from src.models import CycleFrame
 from src.ocr.belt_edge_filter import should_exclude
+from src.ocr.belt_no_text_filter import is_no_text_frame
 from src.ocr.config import ROIConfig
 from src.text_recognizer import OCRProcessingError, TextRecognizer
 
@@ -59,25 +60,25 @@ def create_recognizer() -> TextRecognizer:
     return TextRecognizer(ocr_pool=Mock())
 
 
-def test_filter_black_frames_keeps_all_frames() -> None:
-    """确认纯黑帧占位函数保留输入对象、数量和顺序。
+def test_is_no_text_frame_allows_normal_and_black_images() -> None:
+    """确认无字帧占位函数对普通图和全黑图都放行且不修改输入。
 
     Args:
         无外部参数。
 
     Returns:
-        None  # 输入帧未被修改或过滤
+        None  # 两种图片均返回 False 且原始数组内容保持不变
     """
-    recognizer = create_recognizer()
-    first_frame = create_cycle_frame(1, np.zeros((8, 8), dtype=np.uint8))
-    second_frame = create_cycle_frame(2, np.zeros((8, 8), dtype=np.uint8))
-    frames = (first_frame, second_frame)
+    images = (
+        np.full((8, 8), 80, dtype=np.uint8),
+        np.zeros((8, 8), dtype=np.uint8),
+    )
 
-    filtered_frames = recognizer.filter_black_frames(frames)
+    for image in images:
+        original_image = image.copy()
 
-    assert filtered_frames is frames
-    assert filtered_frames == frames
-    assert all(pixel == 0 for frame in filtered_frames for pixel in frame.camera_frame.image_bytes)
+        assert is_no_text_frame(image) is False
+        np.testing.assert_array_equal(image, original_image)
 
 
 def test_select_qualified_frames_filters_left_right_edges_and_preserves_order() -> None:
@@ -195,55 +196,82 @@ def test_should_exclude_keeps_normal_image() -> None:
     assert should_exclude(image, belt_y=(0, image.shape[0])) is False
 
 
-def test_select_qualified_frames_uses_converted_array_and_keeps_metadata(
+def test_select_qualified_frames_uses_enhanced_bgr_once_and_keeps_metadata(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """确认筛选使用二维数组检测并返回未修改的原始周期帧。
+    """确认筛选只裁剪和增强一次，并将同一 BGR 图传给两项过滤。
 
     Args:
         monkeypatch: pytest 提供的函数替换工具。
 
     Returns:
-        None  # 数组检测输入和原始帧元数据均已核对
+        None  # 两项过滤输入、图像格式和原始帧元数据均已核对
     """
     recognizer = create_recognizer()
     recognizer.roi_config = ROIConfig(enabled=False)
     image = (np.arange(12, dtype=np.uint8) + 80).reshape(3, 4)
     frame = create_cycle_frame(1, image)
     original_frame = replace(frame)
-    converted_images = []
+    no_text_images = []
+    edge_images = []
+    original_prepare_roi = text_recognizer.prepare_roi
+    prepare_roi_mock = Mock(wraps=original_prepare_roi)
+    monkeypatch.setattr(text_recognizer, "prepare_roi", prepare_roi_mock)
+    process_mock = Mock(wraps=recognizer.preprocessor.process)
+    monkeypatch.setattr(recognizer.preprocessor, "process", process_mock)
 
-    def record_edge_check(image_array: np.ndarray) -> bool:
-        """记录边缘检测收到的二维图像。
+    def record_no_text_check(image_array: np.ndarray) -> bool:
+        """记录无字帧过滤收到的增强图片。
 
         Args:
-            image_array: Mono8 转换后的图像数组。
+            image_array: 图像增强后的 BGR 数组。
+
         Returns:
             False  # 测试帧保留
         """
-        converted_images.append(image_array)
+        no_text_images.append(image_array)
         return False
 
+    def record_edge_check(image_array: np.ndarray) -> bool:
+        """记录边缘过滤收到的增强图片。
+
+        Args:
+            image_array: 图像增强后的 BGR 数组。
+
+        Returns:
+            False  # 测试帧保留
+        """
+        edge_images.append(image_array)
+        return False
+
+    monkeypatch.setattr(text_recognizer, "is_no_text_frame", record_no_text_check)
     monkeypatch.setattr(text_recognizer, "should_exclude", record_edge_check)
     qualified_frames = recognizer.select_qualified_frames((frame,))
 
     assert qualified_frames == (frame,)
     assert qualified_frames[0] is frame
     assert frame == original_frame
-    np.testing.assert_array_equal(converted_images[0], image)
-    assert converted_images[0].shape == (3, 4)
+    assert prepare_roi_mock.call_count == 1
+    assert process_mock.call_count == 1
+    assert len(no_text_images) == 1
+    assert len(edge_images) == 1
+    enhanced_image = no_text_images[0]
+    assert enhanced_image.ndim == 3
+    assert enhanced_image.shape == (3, 4, 3)
+    assert enhanced_image.dtype == np.uint8
+    assert edge_images[0] is enhanced_image
 
 
 def test_select_qualified_frames_reuses_configured_ocr_roi_height(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """确认生产尺寸图像使用现有 OCR ROI 的纵向范围。
+    """确认生产尺寸图像使用现有 OCR ROI 的纵向范围并输出 BGR 图。
 
     Args:
         monkeypatch: pytest 提供的函数替换工具。
 
     Returns:
-        None  # 边缘检测收到配置中的 ROI 行范围
+        None  # 边缘检测收到配置中的 BGR ROI 尺寸
     """
     recognizer = create_recognizer()
     image = np.full((700, 100), 80, dtype=np.uint8)
@@ -265,7 +293,7 @@ def test_select_qualified_frames_reuses_configured_ocr_roi_height(
     qualified_frames = recognizer.select_qualified_frames((frame,))
 
     assert qualified_frames == (frame,)
-    assert roi_shapes == [(224, 100)]
+    assert roi_shapes == [(224, 100, 3)]
 
 
 def test_select_qualified_frames_raises_for_invalid_image() -> None:

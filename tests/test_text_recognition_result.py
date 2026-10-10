@@ -351,8 +351,20 @@ def test_recognize_qualified_frames_consumes_engine_result(
     process.recognize_prepared_images.assert_called_once()
     assert prepare_roi_mock.call_count == 1
     prepared_image = process.recognize_prepared_images.call_args.args[0][0]
-    assert prepared_image[:6] == ("capture-1-1", 2, 1, b"\x50\x50", 0, 0)
-    assert prepared_image[6:] == (1.0, 1.0)
+    frame_id, width, height, channel_count, pixels, metadata = prepared_image
+    prepared_frame = qualified_frames.prepared_frames[0]
+    assert (frame_id, width, height, channel_count) == ("capture-1-1", 2, 1, 3)
+    assert pixels == prepared_frame.enhanced_image.tobytes()
+    assert metadata == {
+        "roi_width": 2,
+        "roi_height": 1,
+        "off_x": 0,
+        "off_y": 0,
+        "scale_x": 1.0,
+        "scale_y": 1.0,
+        "output_scale_x": 1.0,
+        "output_scale_y": 1.0,
+    }
 
 
 def test_recognize_images_keeps_known_and_unknown_error_boundaries() -> None:

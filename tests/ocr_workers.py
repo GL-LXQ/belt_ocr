@@ -57,8 +57,10 @@ def fake_ocr_worker(connection, config_path):
                 header = connection.recv()
                 if len(header) == 3:
                     frame_id, width, height = header
-                elif len(header) == 7:
-                    frame_id, width, height, *_ = header
+                    channel_count = None
+                    metadata = None
+                elif len(header) == 6 and header[0] == "preprocessed":
+                    _, frame_id, width, height, channel_count, metadata = header
                 else:
                     raise ValueError("OCR 图片头信息格式错误")
                 pixels = connection.recv_bytes()
@@ -70,6 +72,9 @@ def fake_ocr_worker(connection, config_path):
                     "pixel_count": len(pixels),
                     "pid": os.getpid(),
                 }
+                if channel_count is not None:
+                    result["channel_count"] = channel_count
+                    result["metadata"] = metadata
                 (directory / "entered").touch()
 
                 # 模拟原生崩溃、通信中断和明确的模型异常。

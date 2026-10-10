@@ -22,12 +22,16 @@ class OCRBlock:
 
 @dataclass(frozen=True)
 class PreparedOCRFrame:
-    """保存原始周期帧、已裁剪 ROI 和坐标还原信息。"""
+    """保存原始周期帧、增强图片和坐标还原信息。"""
 
     original_frame: CycleFrame
-    roi_image: np.ndarray
+    enhanced_image: np.ndarray
+    roi_width: int
+    roi_height: int
     off_x: int
     off_y: int
+    scale_x: float
+    scale_y: float
     output_scale_x: float
     output_scale_y: float
 

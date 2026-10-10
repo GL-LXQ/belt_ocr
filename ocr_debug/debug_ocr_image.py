@@ -21,7 +21,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.ocr.belt_edge_filter import EdgeFilterResult, analyze
-from src.ocr.belt_black_frame_filter import is_black_frame
+from src.ocr.belt_no_text_filter import is_no_text_frame
 from src.ocr.config import load_config
 from src.ocr.engine import BeltOCREngine
 from src.ocr.roi import prepare_roi
@@ -448,7 +448,7 @@ def debug_single_image(
             "elapsed_ms": 0.0,
         })
 
-        # 先按统一规则准备 ROI，再记录纯黑帧和边缘文字筛选结果。
+        # 先按统一规则准备 ROI。
         prepare_started_at = perf_counter()
         prepared_roi = prepare_roi(image, engine.config.roi)
         roi_image = prepared_roi.image
@@ -479,61 +479,9 @@ def debug_single_image(
             },
             elapsed_ms=prepare_elapsed_ms,
         )
-        black_started_at = perf_counter()
-        gray_roi = roi_image if roi_image.ndim == 2 else cv2.cvtColor(roi_image, cv2.COLOR_BGR2GRAY)
-        black_excluded = is_black_frame(gray_roi)
-        black_elapsed_ms = (perf_counter() - black_started_at) * 1000
-        save_step(
-            result["steps"],
-            None,
-            output_directory,
-            index=2,
-            name="black_filter",
-            parameters={
-                "max_average_brightness": 8.0,
-                "bright_pixel_threshold": 25,
-                "max_bright_pixel_ratio": 0.001,
-            },
-            elapsed_ms=black_elapsed_ms,
-            result={"excluded": black_excluded, "implemented": True},
-        )
-
-        edge_started_at = perf_counter()
-        edge_debug_path = output_directory / "02_edge_filter.png"
-        edge_result: EdgeFilterResult = analyze(
-            roi_image,
-            debug_path=edge_debug_path,
-        )
-        edge_elapsed_ms = (perf_counter() - edge_started_at) * 1000
-        excluded = black_excluded or edge_result.excluded
-        edge_image = cv2.imdecode(
-            np.fromfile(str(edge_debug_path), dtype=np.uint8),
-            cv2.IMREAD_UNCHANGED,
-        )
-        save_step(
-            result["steps"],
-            edge_image,
-            output_directory,
-            index=3,
-            file_index=2,
-            name="edge_filter",
-            parameters={
-                "edge_ratio": edge_result.edge_ratio,
-                "belt_y": list(edge_result.belt_y),
-                "edge_width": edge_result.edge_width,
-                "sigma": edge_result.sigma,
-                "min_height": edge_result.min_height,
-                "min_area": edge_result.min_area,
-                "halo": edge_result.halo,
-                "contrast_threshold": edge_result.contrast_threshold,
-            },
-            elapsed_ms=edge_elapsed_ms,
-            result=edge_result.to_dict(),
-        )
-
-        # 复用同一份 ROI 执行预处理，并保留调试阶段图片。
-        next_step_index = 3
-        stage_file_index = 2
+        # 对 ROI 只执行一次图像增强，并保存每个增强阶段。
+        next_step_index = 1
+        stage_file_index = 1
 
         def save_preprocess(step_index, step, stage_image, elapsed_ms):
             """保存一个预处理阶段及其真实耗时。
@@ -562,6 +510,7 @@ def debug_single_image(
             )
 
         processed = engine.preprocessor.process(roi_image, stage_callback=save_preprocess)
+        enhanced_image = processed.image
         metadata = {
             "roi_width": int(roi_image.shape[1]),
             "roi_height": int(roi_image.shape[0]),
@@ -573,21 +522,55 @@ def debug_single_image(
             "output_scale_y": prepared_roi.output_scale_y,
             "source_path": None,
         }
-        result["black_filter"] = {
-            "excluded": black_excluded,
-            "parameters": {
-                "max_average_brightness": 8.0,
-                "bright_pixel_threshold": 25,
-                "max_bright_pixel_ratio": 0.001,
-            },
-        }
         result["prepare"] = {
             "elapsed_ms": prepare_elapsed_ms,
             "metadata": metadata,
         }
 
+        # 无字帧占位和边缘文字过滤共用增强图片。
+        no_text_started_at = perf_counter()
+        no_text_excluded = is_no_text_frame(enhanced_image)
+        no_text_elapsed_ms = (perf_counter() - no_text_started_at) * 1000
+        save_step(
+            result["steps"],
+            None,
+            output_directory,
+            index=next_step_index + 1,
+            name="no_text_filter",
+            parameters={},
+            elapsed_ms=no_text_elapsed_ms,
+            result={"implemented": False, "excluded": no_text_excluded},
+        )
+
+        edge_started_at = perf_counter()
+        edge_debug_path = output_directory / f"{stage_file_index + 1:02d}_edge_filter.png"
+        edge_result: EdgeFilterResult = analyze(enhanced_image, debug_path=edge_debug_path)
+        edge_elapsed_ms = (perf_counter() - edge_started_at) * 1000
+        excluded = no_text_excluded or edge_result.excluded
+        edge_image = cv2.imdecode(np.fromfile(str(edge_debug_path), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        save_step(
+            result["steps"],
+            edge_image,
+            output_directory,
+            index=next_step_index + 2,
+            file_index=stage_file_index + 1,
+            name="edge_filter",
+            parameters={
+                "edge_ratio": edge_result.edge_ratio,
+                "belt_y": list(edge_result.belt_y),
+                "edge_width": edge_result.edge_width,
+                "sigma": edge_result.sigma,
+                "min_height": edge_result.min_height,
+                "min_area": edge_result.min_area,
+                "halo": edge_result.halo,
+                "contrast_threshold": edge_result.contrast_threshold,
+            },
+            elapsed_ms=edge_elapsed_ms,
+            result=edge_result.to_dict(),
+        )
+
         # 保存即将传给后端的实际图片，调试路径继续执行 OCR 便于观察效果。
-        model_input = processed.image
+        model_input = enhanced_image
         write_image(output_directory / "model_input.png", model_input)
         result["model_input"] = {
             "image": "model_input.png",
@@ -623,6 +606,10 @@ def debug_single_image(
         error_message = f"{type(error).__name__}: {error}"
         result["error"] = error_message
 
+    result["no_text_filter"] = {
+        "implemented": False,
+        "excluded": no_text_excluded if "no_text_excluded" in locals() else False,
+    }
     result["edge_filter"] = {"excluded": edge_result.excluded if "edge_result" in locals() else False}
     result["excluded"] = excluded
     result["elapsed_ms"] = (perf_counter() - started_at) * 1000
@@ -717,7 +704,8 @@ def main() -> int:
             0  # 所有图片处理成功
             1  # 至少一张图片处理失败
     """
-    # 工具只保留输入参数，输出目录和配置遵循项目约定。 uv run python ocr_debug/debug_ocr_image.py --input "C:\Users\meiwe\Desktop\images\debug\1.bmp"
+    # 工具只保留输入参数，输出目录和配置遵循项目约定。
+    # uv run python ocr_debug/debug_ocr_image.py --input "C:\Users\meiwe\Desktop\images\debug\1.bmp"
     parser = argparse.ArgumentParser(description="运行独立 OCR 全流程调试工具")
     parser.add_argument("--input", required=True, help="单张图片或图片文件夹路径")
     args = parser.parse_args()

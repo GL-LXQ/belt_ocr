@@ -65,46 +65,48 @@ def run_ocr_worker(connection, config_path):
                 batch_frames = []
                 batch_images = []
                 batch_metadata = []
-                batch_prepared = False
+                batch_preprocessed = False
+                batch_mode = None
                 batch_end = min(batch_start + configuration.ocr.image_batch_size, image_count)
                 for _ in range(batch_start, batch_end):
                     header = connection.recv()
                     pixels = connection.recv_bytes()
                     if len(header) == 3:
+                        if batch_mode is True:
+                            raise ValueError("OCR 批次混用了原始图片和增强图片")
+                        batch_mode = False
                         frame_id, width, height = header
-                        metadata = {
-                            "off_x": 0,
-                            "off_y": 0,
-                            "output_scale_x": 1.0,
-                            "output_scale_y": 1.0,
-                        }
-                    elif len(header) == 7:
-                        batch_prepared = True
+                        image_shape = (height, width)
+                    elif len(header) == 6 and header[0] == "preprocessed":
+                        if batch_mode is False:
+                            raise ValueError("OCR 批次混用了原始图片和增强图片")
+                        batch_mode = True
+                        batch_preprocessed = True
                         (
+                            input_kind,
                             frame_id,
                             width,
                             height,
-                            off_x,
-                            off_y,
-                            output_scale_x,
-                            output_scale_y,
+                            channel_count,
+                            metadata,
                         ) = header
-                        metadata = {
-                            "off_x": off_x,
-                            "off_y": off_y,
-                            "output_scale_x": output_scale_x,
-                            "output_scale_y": output_scale_y,
-                        }
+                        image_shape = (height, width, channel_count)
+                        batch_metadata.append(metadata)
                     else:
                         raise ValueError("OCR 图片头信息格式错误")
-                    image = np.frombuffer(pixels, dtype=np.uint8).reshape(height, width)
+
+                    expected_size = height * width * (channel_count if batch_preprocessed else 1)
+                    if len(pixels) != expected_size:
+                        raise ValueError("OCR 图片字节长度与尺寸不匹配")
+
+                    # 按通信头中的尺寸还原像素，不执行 ROI 或图像增强。
+                    image = np.frombuffer(pixels, dtype=np.uint8).reshape(image_shape)
                     batch_frames.append(frame_id)
                     batch_images.append(image)
-                    batch_metadata.append(metadata)
 
-                # 已准备 ROI 的请求只执行增强和推理，旧请求继续走完整图片入口。
-                if batch_prepared:
-                    batch_results = engine.process_prepared_images(
+                # 已完成预处理的请求直接推理，旧请求继续走完整图片入口。
+                if batch_preprocessed:
+                    batch_results = engine.process_preprocessed_images(
                         list(zip(batch_images, batch_metadata))
                     )
                 else:
@@ -115,7 +117,7 @@ def run_ocr_worker(connection, config_path):
                     connection.send(("image", request_id, frame_id, result))
 
                 # 释放当前批次已经完成推理的图片引用。
-                del batch_frames, batch_images, batch_results
+                del batch_frames, batch_images, batch_metadata, batch_results
 
             # 通知父进程本轮全部图片已识别完成。
             connection.send(("complete", request_id, image_count))

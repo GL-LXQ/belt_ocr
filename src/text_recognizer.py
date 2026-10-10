@@ -11,12 +11,15 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import cv2
+
 from src.models import CycleFrame, OCRResult
 from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
-from src.ocr.belt_black_frame_filter import is_black_frame
 from src.ocr.belt_edge_filter import should_exclude
+from src.ocr.belt_no_text_filter import is_no_text_frame
 from src.ocr.config import load_config
 from src.ocr.process import OcrProcess
+from src.ocr.preprocess import ImagePreprocessor
 from src.ocr.roi import prepare_roi
 from src.ocr.types import PreparedOCRFrame
 from src.ocr.worker_pool import OcrWorkerPool
@@ -30,21 +33,21 @@ class OCRProcessingError(Exception):
 
 
 class PreparedFrameSelection(tuple):
-    """保存原始合格帧和按相同顺序准备好的 ROI 帧。"""
+    """保存原始合格帧和按相同顺序准备好的增强帧。"""
 
     def __new__(
         cls,
         frames: tuple[CycleFrame, ...],
         prepared_frames: tuple[PreparedOCRFrame, ...],
     ) -> "PreparedFrameSelection":
-        """创建同时保存原始帧和 ROI 帧的选择结果。
+        """创建同时保存原始帧和增强帧的选择结果。
 
         Args:
             frames: 按采集顺序排列的原始合格帧。
-            prepared_frames: 与原始合格帧一一对应的 ROI 帧。
+            prepared_frames: 与原始合格帧一一对应的增强帧。
 
         Returns:
-            PreparedFrameSelection(...)  # 带有原始帧和 ROI 帧的选择结果
+            PreparedFrameSelection(...)  # 带有原始帧和增强帧的选择结果
         """
         instance = super().__new__(cls, frames)
         instance.prepared_frames = tuple(prepared_frames)
@@ -81,8 +84,10 @@ class TextRecognizer:
         # 确定本次监测使用的 OCR 配置路径。
         self.ocr_config_path = ocr_config_path or Path(__file__).resolve().parent / "ocr" / "config.yaml"
         config = load_config(self.ocr_config_path)
-        roi = config.roi
-        self.roi_config = roi
+        self.roi_config = config.roi
+
+        # 复用图像增强器，不在本进程加载 OCR 模型。
+        self.preprocessor = ImagePreprocessor(config.preprocess)
 
         # 按配置创建独立 Worker，暂不启动子进程。
         if ocr_pool is None:
@@ -284,7 +289,7 @@ class TextRecognizer:
                     (cycle_frame,),  # 本轮整理后的全部周期帧
                     PreparedFrameSelection(
                         frames=(cycle_frame,),  # 按原顺序筛选出的原始帧
-                        prepared_frames=(prepared_frame,),  # 对应的已准备 ROI 帧
+                        prepared_frames=(prepared_frame,),  # 对应的已准备增强帧
                     ),
                 )
         """
@@ -410,14 +415,14 @@ class TextRecognizer:
                 )
         """
 
-        # 只接受已经完成 ROI 准备的合格帧选择结果。
+        # 只接受已经完成 ROI 准备和图像增强的合格帧选择结果。
         if not isinstance(qualified_frames, PreparedFrameSelection):
-            raise OCRProcessingError("合格帧缺少已准备的 ROI 数据")
+            raise OCRProcessingError("合格帧缺少已准备的增强数据")
         prepared_frames = qualified_frames.prepared_frames
         if len(prepared_frames) != len(qualified_frames):
-            raise OCRProcessingError("合格帧与 ROI 数量不一致")
+            raise OCRProcessingError("合格帧与增强图片数量不一致")
 
-        # 将已准备好的 ROI 发送给 OCR Worker，避免重复裁剪或回退到整图识别。
+        # 将已准备好的增强图发送给 OCR Worker，避免重复裁剪或增强。
         image_results = self.recognize_prepared_images(ocr_process, prepared_frames)
         result_frames = tuple(qualified_frames)
 
@@ -487,49 +492,54 @@ class TextRecognizer:
             recognized_confidences=recognized_confidences,
         )
 
-    def filter_black_frames(self, frames: tuple[CycleFrame, ...]) -> tuple[CycleFrame, ...]:
-        """使用 ROI 灰度图过滤近乎全黑的原始帧。
-
-        Args:
-            frames: 按采集顺序排列的原始周期帧。
-
-        Returns:
-            tuple[CycleFrame, ...]  # 保留的原始周期帧
-        """
-        qualified_frames = []
-        for frame in frames:
-            try:
-                image = convert_mono8_frame_to_array(frame.camera_frame)
-                roi_image = prepare_roi(image, self.roi_config).image
-            except ValueError:
-                qualified_frames.append(frame)
-                continue
-            if not is_black_frame(roi_image):
-                qualified_frames.append(frame)
-        return tuple(qualified_frames)
-
     def _prepare_frame_for_ocr(self, frame: CycleFrame) -> PreparedOCRFrame | None:
-        """转换一帧、裁剪 ROI 并完成两项原始图像初筛。
+        """转换一帧、裁剪 ROI、增强图片并完成两项初筛。
 
         Args:
             frame: 待处理的原始周期帧。
 
         Returns:
-            PreparedOCRFrame  # 合格帧及其 ROI 信息
-            None  # 图片被黑帧或边缘文字规则淘汰
+            PreparedOCRFrame(
+                original_frame=frame,  # 关联的原始周期帧
+                enhanced_image=np.zeros((20, 40, 3), dtype=np.uint8),  # 增强图
+                roi_width=20,  # 增强前 ROI 宽度
+                roi_height=10,  # 增强前 ROI 高度
+                off_x=0,  # ROI 横向偏移
+                off_y=380,  # ROI 纵向偏移
+                scale_x=2.0,  # 增强横向缩放比例
+                scale_y=2.0,  # 增强纵向缩放比例
+                output_scale_x=1.0,  # 参考图横向还原比例
+                output_scale_y=1.0,  # 参考图纵向还原比例
+            )
+            None  # 图片被无字帧或边缘文字规则淘汰
         """
+        # 将原始 Mono8 帧转为灰度数组并裁剪一次 ROI。
         image = convert_mono8_frame_to_array(frame.camera_frame)
         prepared_roi = prepare_roi(image, self.roi_config)
         roi_image = prepared_roi.image
-        if is_black_frame(roi_image):
+
+        # 对 ROI 执行一次图像增强。
+        processed = self.preprocessor.process(roi_image)
+        enhanced_image = processed.image
+
+        # 先判断增强图片是否为无字帧。
+        if is_no_text_frame(enhanced_image):
             return None
-        if should_exclude(roi_image):
+
+        # 再判断同一张增强图片是否包含边缘文字。
+        if should_exclude(enhanced_image):
             return None
+
+        # 保存增强图片、原始帧和完整坐标还原信息。
         return PreparedOCRFrame(
             original_frame=frame,
-            roi_image=roi_image,
+            enhanced_image=enhanced_image,
+            roi_width=int(roi_image.shape[1]),
+            roi_height=int(roi_image.shape[0]),
             off_x=prepared_roi.off_x,
             off_y=prepared_roi.off_y,
+            scale_x=processed.scale_x,
+            scale_y=processed.scale_y,
             output_scale_x=prepared_roi.output_scale_x,
             output_scale_y=prepared_roi.output_scale_y,
         )
@@ -537,7 +547,7 @@ class TextRecognizer:
     def select_qualified_frames(
         self, frames: tuple[CycleFrame, ...]
     ) -> PreparedFrameSelection:
-        """按顺序完成 ROI 准备、黑帧筛选和边缘文字筛选。
+        """按顺序完成 ROI 准备、图像增强、无字帧筛选和边缘文字筛选。
 
         Args:
             frames: 按采集顺序排列的原始周期帧。
@@ -545,7 +555,7 @@ class TextRecognizer:
         Returns:
             PreparedFrameSelection(
                 frames=(cycle_frame,),  # 按原始顺序排列的合格帧
-                prepared_frames=(prepared_frame,),  # 与合格帧对应的 ROI 帧
+                prepared_frames=(prepared_frame,),  # 与合格帧对应的增强帧
             )
         """
         qualified_frames: list[CycleFrame] = []
@@ -553,7 +563,7 @@ class TextRecognizer:
         for frame in frames:
             try:
                 prepared_frame = self._prepare_frame_for_ocr(frame)
-            except ValueError as error:
+            except (ValueError, cv2.error) as error:
                 raise OCRProcessingError(
                     f"图片准备失败 frame_id={frame.frame_id}：{error}"
                 ) from error
@@ -615,31 +625,51 @@ class TextRecognizer:
         ocr_process: OcrProcess,
         prepared_frames: tuple[PreparedOCRFrame, ...],
     ) -> list[dict]:
-        """将已准备好的 ROI 图像和坐标信息提交给 OCR Worker。
+        """将合格的增强图像和坐标信息提交给 OCR Worker。
 
         Args:
             ocr_process: 本轮独占的 OCR Worker。
-            prepared_frames: 按采集顺序排列的合格 ROI 帧。
+            prepared_frames: 按采集顺序排列的合格增强帧。
 
         Returns:
-            list[dict]  # 每个 ROI 对应一个 OCR 结果
+            [
+                {
+                    "image_path": None,  # 内存图片没有源路径
+                    "blocks": [],  # 当前图片的 OCR 文字块
+                },
+            ]
         """
+        # 将每张增强图转为连续像素，并保留原始帧顺序。
         images = []
         for prepared_frame in prepared_frames:
-            roi_image = prepared_frame.roi_image
-            if roi_image.ndim != 2 or roi_image.dtype.name != "uint8":
-                raise OCRProcessingError("合格 ROI 必须是二维 Mono8 图像")
-            roi_image = np.ascontiguousarray(roi_image)
+            enhanced_image = np.ascontiguousarray(prepared_frame.enhanced_image)
+            if enhanced_image.dtype != np.uint8 or enhanced_image.ndim not in (2, 3):
+                raise OCRProcessingError("合格增强图片必须是 uint8 图像")
+            channel_count = 1 if enhanced_image.ndim == 2 else int(enhanced_image.shape[2])
+            if channel_count not in (1, 3, 4):
+                raise OCRProcessingError("合格增强图片通道数不受支持")
+
+            # 保存增强前 ROI 尺寸、偏移和两级缩放比例。
+            metadata = {
+                "roi_width": prepared_frame.roi_width,
+                "roi_height": prepared_frame.roi_height,
+                "off_x": prepared_frame.off_x,
+                "off_y": prepared_frame.off_y,
+                "scale_x": prepared_frame.scale_x,
+                "scale_y": prepared_frame.scale_y,
+                "output_scale_x": prepared_frame.output_scale_x,
+                "output_scale_y": prepared_frame.output_scale_y,
+            }
+
+            # 发送增强图的宽、高、通道数、像素字节和坐标元数据。
             images.append(
                 (
                     prepared_frame.frame_id,
-                    int(roi_image.shape[1]),
-                    int(roi_image.shape[0]),
-                    roi_image.tobytes(),
-                    int(prepared_frame.off_x),
-                    int(prepared_frame.off_y),
-                    float(prepared_frame.output_scale_x),
-                    float(prepared_frame.output_scale_y),
+                    int(enhanced_image.shape[1]),
+                    int(enhanced_image.shape[0]),
+                    channel_count,
+                    enhanced_image.tobytes(),
+                    metadata,
                 )
             )
         return ocr_process.recognize_prepared_images(images)
