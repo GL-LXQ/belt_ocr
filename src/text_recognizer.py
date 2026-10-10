@@ -32,7 +32,20 @@ class OCRProcessingError(Exception):
 class PreparedFrameSelection(tuple):
     """保存原始合格帧和按相同顺序准备好的 ROI 帧。"""
 
-    def __new__(cls, frames, prepared_frames):
+    def __new__(
+        cls,
+        frames: tuple[CycleFrame, ...],
+        prepared_frames: tuple[PreparedOCRFrame, ...],
+    ) -> "PreparedFrameSelection":
+        """创建同时保存原始帧和 ROI 帧的选择结果。
+
+        Args:
+            frames: 按采集顺序排列的原始合格帧。
+            prepared_frames: 与原始合格帧一一对应的 ROI 帧。
+
+        Returns:
+            PreparedFrameSelection(...)  # 带有原始帧和 ROI 帧的选择结果
+        """
         instance = super().__new__(cls, frames)
         instance.prepared_frames = tuple(prepared_frames)
         return instance
@@ -117,14 +130,20 @@ class TextRecognizer:
         """
         await self.ocr_pool.initialize_async()
 
-    async def recognize_qualified_frames_async(self, ocr_process, cycle_id, cycle_frames, qualified_frames):
+    async def recognize_qualified_frames_async(
+        self,
+        ocr_process: OcrProcess,
+        cycle_id: str,
+        cycle_frames: tuple[CycleFrame, ...],
+        qualified_frames: PreparedFrameSelection,
+    ) -> OCRResult:
         """在 OCR 专属线程中识别并整理本轮文字和证据。
 
         Args:
             ocr_process: 本轮独占的 OCR Worker。
             cycle_id: 所属周期编号。
             cycle_frames: 本轮全部帧。
-            qualified_frames: 本轮合格帧。
+            qualified_frames: 已完成 ROI 准备且按原始顺序保存的合格帧选择结果。
 
         Returns:
             OCRResult(
@@ -230,7 +249,7 @@ class TextRecognizer:
         capture_id: str,
         camera_serial: str,
         frames: tuple[CameraFrame, ...],
-    ) -> tuple[tuple[CycleFrame, ...], tuple[CycleFrame, ...]]:
+    ) -> tuple[tuple[CycleFrame, ...], PreparedFrameSelection]:
         """为本轮相机帧补充周期信息，并筛选需要进入 OCR 的帧。
 
         Args:
@@ -263,7 +282,10 @@ class TextRecognizer:
                 )
                 (
                     (cycle_frame,),  # 本轮整理后的全部周期帧
-                    (cycle_frame,),  # 按原顺序筛选出的 OCR 帧
+                    PreparedFrameSelection(
+                        frames=(cycle_frame,),  # 按原顺序筛选出的原始帧
+                        prepared_frames=(prepared_frame,),  # 对应的已准备 ROI 帧
+                    ),
                 )
         """
         # 本轮没有采集到图片时直接报错。
@@ -346,7 +368,7 @@ class TextRecognizer:
         ocr_process: OcrProcess,
         cycle_id: str,
         cycle_frames: tuple[CycleFrame, ...],
-        qualified_frames: tuple[CycleFrame, ...],
+        qualified_frames: PreparedFrameSelection,
     ) -> OCRResult:
         """识别合格帧，并生成最终文字、原始置信度和证据图片。
 
@@ -354,7 +376,7 @@ class TextRecognizer:
             ocr_process: 本轮独占的 OCR Worker。
             cycle_id: 当前周期的周期编号。
             cycle_frames: 本轮整理后的全部周期帧。
-            qualified_frames: 本轮筛选后需要进入 OCR 的帧。
+            qualified_frames: 已完成 ROI 准备且按原始顺序保存的合格帧选择结果。
 
         Returns:
             返回示例：
@@ -388,18 +410,16 @@ class TextRecognizer:
                 )
         """
 
-        # 兼容旧调用方传入原始 CycleFrame，同时优先复用已经准备好的 ROI。
-        prepared_frames = getattr(qualified_frames, "prepared_frames", ())
-        if prepared_frames and len(prepared_frames) == len(qualified_frames):
-            image_results = self.recognize_prepared_images(ocr_process, prepared_frames)
-            result_frames = tuple(item.original_frame for item in prepared_frames)
-        else:
-            result_frames = tuple(qualified_frames)
-            image_results = self.recognize_images(
-                ocr_process,
-                [frame.camera_frame for frame in result_frames],
-                frame_ids=[frame.frame_id for frame in result_frames],
-            )
+        # 只接受已经完成 ROI 准备的合格帧选择结果。
+        if not isinstance(qualified_frames, PreparedFrameSelection):
+            raise OCRProcessingError("合格帧缺少已准备的 ROI 数据")
+        prepared_frames = qualified_frames.prepared_frames
+        if len(prepared_frames) != len(qualified_frames):
+            raise OCRProcessingError("合格帧与 ROI 数量不一致")
+
+        # 将已准备好的 ROI 发送给 OCR Worker，避免重复裁剪或回退到整图识别。
+        image_results = self.recognize_prepared_images(ocr_process, prepared_frames)
+        result_frames = tuple(qualified_frames)
 
         # 检查 OCR 返回结果的类型和数量。
         if not isinstance(image_results, list):
@@ -514,33 +534,35 @@ class TextRecognizer:
             output_scale_y=prepared_roi.output_scale_y,
         )
 
-    def select_qualified_frames(self, frames: tuple[CycleFrame, ...]) -> PreparedFrameSelection:
+    def select_qualified_frames(
+        self, frames: tuple[CycleFrame, ...]
+    ) -> PreparedFrameSelection:
         """按顺序完成 ROI 准备、黑帧筛选和边缘文字筛选。
 
         Args:
             frames: 按采集顺序排列的原始周期帧。
 
         Returns:
-            PreparedFrameSelection  # 元素为原始帧，属性保存对应的 ROI 帧
+            PreparedFrameSelection(
+                frames=(cycle_frame,),  # 按原始顺序排列的合格帧
+                prepared_frames=(prepared_frame,),  # 与合格帧对应的 ROI 帧
+            )
         """
-        qualified_frames = []
-        prepared_frames = []
+        qualified_frames: list[CycleFrame] = []
+        prepared_frames: list[PreparedOCRFrame] = []
         for frame in frames:
             try:
                 prepared_frame = self._prepare_frame_for_ocr(frame)
             except ValueError as error:
-                logger.warning(
-                    "图片初筛无法检测 frame_id=%s，保留原帧：%s",
-                    frame.frame_id,
-                    str(error),
-                )
-                qualified_frames.append(frame)
-                continue
+                raise OCRProcessingError(
+                    f"图片准备失败 frame_id={frame.frame_id}：{error}"
+                ) from error
             if prepared_frame is None:
                 continue
             qualified_frames.append(frame)
             prepared_frames.append(prepared_frame)
-        return PreparedFrameSelection(qualified_frames, prepared_frames)
+        return PreparedFrameSelection(tuple(qualified_frames), tuple(prepared_frames))
+
     def recognize_images(
         self,
         ocr_process: OcrProcess,

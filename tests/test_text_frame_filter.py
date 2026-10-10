@@ -10,7 +10,8 @@ import src.text_recognizer as text_recognizer
 from src.camera.hikrobot_sdk import PIXEL_TYPE_MONO8, CameraFrame, convert_mono8_frame_to_array
 from src.models import CycleFrame
 from src.ocr.belt_edge_filter import should_exclude
-from src.text_recognizer import TextRecognizer
+from src.ocr.config import ROIConfig
+from src.text_recognizer import OCRProcessingError, TextRecognizer
 
 
 def create_cycle_frame(frame_number: int, image: np.ndarray) -> CycleFrame:
@@ -89,6 +90,7 @@ def test_select_qualified_frames_filters_left_right_edges_and_preserves_order() 
         None  # 仅正常帧进入合格结果
     """
     recognizer = create_recognizer()
+    recognizer.roi_config = ROIConfig(enabled=False)
     left_edge_image = np.zeros((100, 100), dtype=np.uint8)
     left_edge_image[20:80, :4] = 255
     normal_image = np.full((100, 100), 80, dtype=np.uint8)
@@ -120,6 +122,7 @@ def test_select_qualified_frames_handles_empty_and_all_filtered_inputs(
         None  # 两种边界输入均正确处理
     """
     recognizer = create_recognizer()
+    recognizer.roi_config = ROIConfig(enabled=False)
     normal_image = np.full((100, 100), 80, dtype=np.uint8)
     frames = (
         create_cycle_frame(1, normal_image),
@@ -143,6 +146,7 @@ def test_select_qualified_frames_keeps_all_qualified_inputs_in_order(
         None  # 所有原始周期帧均被保留
     """
     recognizer = create_recognizer()
+    recognizer.roi_config = ROIConfig(enabled=False)
     normal_image = np.full((100, 100), 80, dtype=np.uint8)
     frames = (
         create_cycle_frame(1, normal_image),
@@ -203,22 +207,21 @@ def test_select_qualified_frames_uses_converted_array_and_keeps_metadata(
         None  # 数组检测输入和原始帧元数据均已核对
     """
     recognizer = create_recognizer()
-    image = np.arange(12, dtype=np.uint8).reshape(3, 4)
+    recognizer.roi_config = ROIConfig(enabled=False)
+    image = (np.arange(12, dtype=np.uint8) + 80).reshape(3, 4)
     frame = create_cycle_frame(1, image)
     original_frame = replace(frame)
     converted_images = []
 
-    def record_edge_check(image_array: np.ndarray, *, belt_y: tuple[int, int]) -> bool:
+    def record_edge_check(image_array: np.ndarray) -> bool:
         """记录边缘检测收到的二维图像。
 
         Args:
             image_array: Mono8 转换后的图像数组。
-            belt_y: 当前使用的皮带区域行范围。
-
         Returns:
             False  # 测试帧保留
         """
-        converted_images.append((image_array, belt_y))
+        converted_images.append(image_array)
         return False
 
     monkeypatch.setattr(text_recognizer, "should_exclude", record_edge_check)
@@ -227,9 +230,8 @@ def test_select_qualified_frames_uses_converted_array_and_keeps_metadata(
     assert qualified_frames == (frame,)
     assert qualified_frames[0] is frame
     assert frame == original_frame
-    np.testing.assert_array_equal(converted_images[0][0], image)
-    assert converted_images[0][0].shape == (3, 4)
-    assert converted_images[0][1] == (0, 3)
+    np.testing.assert_array_equal(converted_images[0], image)
+    assert converted_images[0].shape == (3, 4)
 
 
 def test_select_qualified_frames_reuses_configured_ocr_roi_height(
@@ -244,38 +246,36 @@ def test_select_qualified_frames_reuses_configured_ocr_roi_height(
         None  # 边缘检测收到配置中的 ROI 行范围
     """
     recognizer = create_recognizer()
-    image = np.zeros((700, 100), dtype=np.uint8)
+    image = np.full((700, 100), 80, dtype=np.uint8)
     frame = create_cycle_frame(1, image)
-    belt_ranges = []
+    roi_shapes = []
 
-    def record_edge_check(image_array: np.ndarray, *, belt_y: tuple[int, int]) -> bool:
-        """记录边缘检测的皮带行范围。
+    def record_edge_check(image_array: np.ndarray) -> bool:
+        """记录边缘检测收到的 ROI 尺寸。
 
         Args:
             image_array: Mono8 转换后的图像数组。
-            belt_y: 当前使用的皮带区域行范围。
-
         Returns:
             False  # 测试帧保留
         """
-        belt_ranges.append(belt_y)
+        roi_shapes.append(image_array.shape)
         return False
 
     monkeypatch.setattr(text_recognizer, "should_exclude", record_edge_check)
     qualified_frames = recognizer.select_qualified_frames((frame,))
 
     assert qualified_frames == (frame,)
-    assert belt_ranges == [(380, 604)]
+    assert roi_shapes == [(224, 100)]
 
 
-def test_select_qualified_frames_keeps_invalid_frame_for_existing_ocr_validation() -> None:
-    """确认异常图像不会被静默当作不合格帧丢弃。
+def test_select_qualified_frames_raises_for_invalid_image() -> None:
+    """确认异常图像会明确报告图片准备失败。
 
     Args:
         无外部参数。
 
     Returns:
-        None  # 异常帧仍保留给既有 OCR 校验边界处理
+            None  # 异常帧不会进入合格帧结果
     """
     recognizer = create_recognizer()
     valid_image = np.zeros((8, 8), dtype=np.uint8)
@@ -283,10 +283,11 @@ def test_select_qualified_frames_keeps_invalid_frame_for_existing_ocr_validation
     invalid_camera_frame = replace(invalid_frame.camera_frame, image_bytes=b"bad")
     invalid_frame = replace(invalid_frame, camera_frame=invalid_camera_frame)
 
-    qualified_frames = recognizer.select_qualified_frames((invalid_frame,))
-
-    assert qualified_frames == (invalid_frame,)
-    assert qualified_frames[0] is invalid_frame
+    with pytest.raises(
+        OCRProcessingError,
+        match="图片准备失败 frame_id=capture-1-1",
+    ):
+        recognizer.select_qualified_frames((invalid_frame,))
 
 
 def test_convert_mono8_frame_to_array_keeps_source_bytes_unchanged() -> None:

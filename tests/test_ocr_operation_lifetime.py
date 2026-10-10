@@ -12,6 +12,7 @@ import pytest
 from ocr_workers import create_test_recognizer
 
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
+from src.ocr.config import ROIConfig
 from src.ocr.process import OcrProcessError
 from src.text_recognizer import OCRProcessingError
 from test_ocr_process import create_manager, recognize, wait_for_file
@@ -43,8 +44,22 @@ async def run_rejected_cycle(recognizer, *, malformed_pixels):
         lost_packet_count=0,
         image_bytes=b"x" * (4 * 1024 * 1024),
     )
-    cycle_frames, qualified_frames = recognizer.prepare_frames_for_ocr("cycle", "capture", "camera-test", (frame,))
     frame_reference = weakref.ref(frame)
+
+    # 图片准备阶段异常时，不申请 OCR Worker，直接记录失败诊断。
+    if malformed_pixels:
+        try:
+            recognizer.prepare_frames_for_ocr("cycle", "capture", "camera-test", (frame,))
+        except OCRProcessingError as error:
+            diagnostic = "".join(traceback.format_exception(error))
+        else:
+            raise AssertionError("异常图片应在准备阶段被拒绝")
+        return frame_reference, None, diagnostic
+
+    recognizer.roi_config = ROIConfig(enabled=False)
+    cycle_frames, qualified_frames = recognizer.prepare_frames_for_ocr(
+        "cycle", "capture", "camera-test", (frame,)
+    )
     cycle_reference = weakref.ref(cycle_frames[0])
 
     # 保留诊断文字，但不让业务调用方保留异常或原图。
@@ -87,13 +102,13 @@ async def test_completed_nonfatal_error_releases_source_frames(tmp_path, monkeyp
             assert results[0]["pid"] == original_pid
 
         if not malformed_pixels:
-            original_recognize = manager.recognize_images
+            original_recognize = manager.recognize_prepared_images
 
             def return_invalid_blocks(images):
                 """在真实通信完成后模拟外部模型结果字段缺失。
 
                 Args:
-                    images: 原始图像通信参数。
+                    images: 已准备 ROI 的图像通信参数。
 
                 Returns:
                     [{"blocks": None}]  # 由生产结果校验拒绝的结构
@@ -102,7 +117,7 @@ async def test_completed_nonfatal_error_releases_source_frames(tmp_path, monkeyp
                 results[0]["blocks"] = None
                 return results
 
-            monkeypatch.setattr(manager, "recognize_images", return_invalid_blocks)
+            monkeypatch.setattr(manager, "recognize_prepared_images", return_invalid_blocks)
 
         # 删除业务侧强引用后检查实际帧对象是否可回收。
         frame_reference, cycle_reference, diagnostic = await run_rejected_cycle(
@@ -113,7 +128,8 @@ async def test_completed_nonfatal_error_releases_source_frames(tmp_path, monkeyp
         assert manager.failure is None
         assert "OCRProcessingError" in diagnostic
         assert frame_reference() is None, "已完成操作的异常仍持有原始帧和 4 MiB 图片"
-        assert cycle_reference() is None
+        if cycle_reference is not None:
+            assert cycle_reference() is None
 
         # 失败属于本轮数据，进程仍应接受下一轮请求。
         monkeypatch.undo()
@@ -152,8 +168,11 @@ async def fail_and_settle_machine_cycle(recognizer, tmp_path):
         lost_packet_count=0,
         image_bytes=b"x" * (4 * 1024 * 1024),
     )
-    cycle_frames, _ = recognizer.prepare_frames_for_ocr("session-1", "capture-1", "camera-1", (frame,))
-    machine, database, cycle, _, _ = create_machine(tmp_path, cycle_frames)
+    machine, database, cycle, _, _ = create_machine(
+        tmp_path,
+        (),
+        review_reason="图片准备失败",
+    )
     machine.text_recognizer = recognizer
     machine.publish_event = machine.handle_event
     machine.active_cycle_id = cycle.cycle_id

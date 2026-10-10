@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from pydantic import ValidationError
 
-from src.ocr.config import OCRConfig, load_config
+from src.ocr.config import OCRConfig, ROIConfig, load_config
 from src.ocr.process import OcrAbortedError, OcrProcessError
 from src.ocr.worker_pool import OcrWorkerPool
 from src.text_recognizer import TextRecognizer
@@ -357,6 +357,7 @@ async def test_machine_pipelines_keep_cycle_and_evidence_identity(tmp_path, monk
     """
     pool = create_pool(tmp_path, monkeypatch, ["gate"] * 3)
     recognizer = TextRecognizer(ocr_pool=pool)
+    recognizer.roi_config = ROIConfig(enabled=False)
     machines = []
     tasks = []
     try:

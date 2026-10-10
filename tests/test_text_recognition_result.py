@@ -13,7 +13,8 @@ from ocr_workers import create_test_recognizer
 import src.text_recognizer as text_recognizer
 from src.camera.hikrobot_sdk import PIXEL_TYPE_MONO8, CameraFrame
 from src.models import OCRResult
-from src.text_recognizer import OCRProcessingError
+from src.ocr.config import ROIConfig
+from src.text_recognizer import OCRProcessingError, PreparedFrameSelection
 
 
 RELIABLE_MODEL_LINES = (
@@ -121,12 +122,15 @@ def recognize_model_results(model_results: object) -> OCRResult:
         height=1,
         pixel_type=17301505,
         lost_packet_count=0,
-        image_bytes=b"image",
+        image_bytes=b"\x50\x50",
     )
 
     # 先整理原始帧，再用指定模型结果运行 OCR。
     recognizer = create_test_recognizer()
-    recognizer.recognize_images = Mock(return_value=model_results)
+    recognizer.roi_config = ROIConfig(enabled=False)
+    recognizer.ocr_pool.workers[0].recognize_prepared_images = Mock(
+        return_value=model_results
+    )
     cycle_frames, qualified_frames = recognizer.prepare_frames_for_ocr(
         "session-1", "capture-1", "camera-1", (camera_frame,)
     )
@@ -159,18 +163,25 @@ def test_prepare_frames_for_ocr_preserves_frame_identity_and_filter_order() -> N
         height=1,
         pixel_type=PIXEL_TYPE_MONO8,
         lost_packet_count=0,
-        image_bytes=b"\x01\x02",
+        image_bytes=b"\x50\x50",
     )
     second_frame = replace(first_frame, frame_number=2)
     third_frame = replace(first_frame, frame_number=3)
 
     # 调用初筛并保留其返回顺序。
     recognizer = create_test_recognizer()
-    recognizer.select_qualified_frames = Mock(
-        side_effect=lambda cycle_frames: (
-            cycle_frames[2], cycle_frames[0]
+    recognizer.roi_config = ROIConfig(enabled=False)
+
+    def select_frames(cycle_frames):
+        """返回按指定顺序排列且带 ROI 数据的合格帧。"""
+        selected_frames = (cycle_frames[2], cycle_frames[0])
+        prepared_frames = tuple(
+            recognizer._prepare_frame_for_ocr(frame)
+            for frame in selected_frames
         )
-    )
+        return PreparedFrameSelection(selected_frames, prepared_frames)
+
+    recognizer.select_qualified_frames = Mock(side_effect=select_frames)
     cycle_frames, qualified_frames = recognizer.prepare_frames_for_ocr(
         "session-1", "capture-1", "camera-1",
         (first_frame, second_frame, third_frame),
@@ -284,7 +295,9 @@ def test_initialize_delegates_to_shared_process_without_inference(
     process.close.assert_called_once()
 
 
-def test_recognize_qualified_frames_consumes_engine_result() -> None:
+def test_recognize_qualified_frames_consumes_engine_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """确认真实识别入口的 blocks 可直接进入现有文字终选。
 
     Args:
@@ -305,14 +318,18 @@ def test_recognize_qualified_frames_consumes_engine_result() -> None:
         height=1,
         pixel_type=PIXEL_TYPE_MONO8,
         lost_packet_count=0,
-        image_bytes=b"\x01\x02",
+        image_bytes=b"\x50\x50",
     )
     process = Mock()
-    process.recognize_images.return_value = [{
+    process.recognize_prepared_images.return_value = [{
         "image_path": None,
         "blocks": [{"bbox": [0, 0, 2, 1], "lines": list(RELIABLE_MODEL_LINES)}],
     }]
     recognizer = create_test_recognizer(process)
+    recognizer.roi_config = ROIConfig(enabled=False)
+    original_prepare_roi = text_recognizer.prepare_roi
+    prepare_roi_mock = Mock(wraps=original_prepare_roi)
+    monkeypatch.setattr(text_recognizer, "prepare_roi", prepare_roi_mock)
 
     # 整理原始帧后执行识别并核对原有终选结果。
     cycle_frames, qualified_frames = recognizer.prepare_frames_for_ocr(
@@ -330,7 +347,12 @@ def test_recognize_qualified_frames_consumes_engine_result() -> None:
     assert result.review_reason is None
     assert result.line_frame_ids == (("capture-1-1",),) * 4
     assert len(result.selected_frames) == 1
-    process.recognize_images.assert_called_once()
+    process.recognize_images.assert_not_called()
+    process.recognize_prepared_images.assert_called_once()
+    assert prepare_roi_mock.call_count == 1
+    prepared_image = process.recognize_prepared_images.call_args.args[0][0]
+    assert prepared_image[:6] == ("capture-1-1", 2, 1, b"\x50\x50", 0, 0)
+    assert prepared_image[6:] == (1.0, 1.0)
 
 
 def test_recognize_images_keeps_known_and_unknown_error_boundaries() -> None:
@@ -372,6 +394,104 @@ def test_recognize_images_keeps_known_and_unknown_error_boundaries() -> None:
     with pytest.raises(RuntimeError) as captured_error:
         recognizer.recognize_images(process, [frame])
     assert captured_error.value is error
+
+
+def test_roi_prepare_failure_aborts_mixed_batch_without_ocr_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """确认混合帧出现 ROI 异常时整轮失败且不进入任一 OCR 入口。
+
+    Args:
+        monkeypatch: pytest 提供的函数替换工具。
+
+    Returns:
+        None  # 异常帧被明确报告，原图识别入口未被调用
+    """
+    first_frame = CameraFrame(
+        camera_serial="camera-1",
+        frame_number=1,
+        device_timestamp=1,
+        host_timestamp=1,
+        received_monotonic=time.monotonic(),
+        width=2,
+        height=1,
+        pixel_type=PIXEL_TYPE_MONO8,
+        lost_packet_count=0,
+        image_bytes=b"\x50\x50",
+    )
+    second_frame = replace(first_frame, frame_number=2)
+    process = Mock()
+    recognizer = create_test_recognizer(process)
+    recognizer.roi_config = ROIConfig(enabled=False)
+    original_prepare_frame = recognizer._prepare_frame_for_ocr
+
+    def prepare_frame(frame):
+        """让第二张图片模拟 ROI 配置异常。"""
+        if frame.frame_id.endswith("-2"):
+            raise ValueError("ROI 配置错误")
+        return original_prepare_frame(frame)
+
+    monkeypatch.setattr(recognizer, "_prepare_frame_for_ocr", prepare_frame)
+
+    with pytest.raises(
+        OCRProcessingError,
+        match="图片准备失败 frame_id=capture-1-2：ROI 配置错误",
+    ):
+        recognizer.prepare_frames_for_ocr(
+            "session-1",
+            "capture-1",
+            "camera-1",
+            (first_frame, second_frame),
+        )
+
+    process.recognize_images.assert_not_called()
+    process.recognize_prepared_images.assert_not_called()
+
+
+def test_recognize_qualified_frames_rejects_unprepared_or_mismatched_input() -> None:
+    """确认正式识别入口拒绝普通帧和 ROI 数量不一致的输入。
+
+    Args:
+        无外部参数。
+
+    Returns:
+        None  # 两种输入契约错误均明确转换为 OCRProcessingError
+    """
+    frame = CameraFrame(
+        camera_serial="camera-1",
+        frame_number=1,
+        device_timestamp=1,
+        host_timestamp=1,
+        received_monotonic=time.monotonic(),
+        width=2,
+        height=1,
+        pixel_type=PIXEL_TYPE_MONO8,
+        lost_packet_count=0,
+        image_bytes=b"\x50\x50",
+    )
+    process = Mock()
+    recognizer = create_test_recognizer(process)
+    recognizer.roi_config = ROIConfig(enabled=False)
+    cycle_frames, qualified_frames = recognizer.prepare_frames_for_ocr(
+        "session-1", "capture-1", "camera-1", (frame,)
+    )
+
+    with pytest.raises(OCRProcessingError, match="缺少已准备的 ROI 数据"):
+        recognizer.recognize_qualified_frames(
+            process,
+            "session-1",
+            cycle_frames,
+            tuple(qualified_frames),
+        )
+    with pytest.raises(OCRProcessingError, match="合格帧与 ROI 数量不一致"):
+        recognizer.recognize_qualified_frames(
+            process,
+            "session-1",
+            cycle_frames,
+            PreparedFrameSelection(tuple(qualified_frames), ()),
+        )
+    process.recognize_images.assert_not_called()
+    process.recognize_prepared_images.assert_not_called()
 
 
 def test_all_reliable_categories_need_no_review() -> None:
@@ -499,7 +619,7 @@ def test_consecutive_candidates_keep_text_evidence_and_review_order(
         height=1,
         pixel_type=PIXEL_TYPE_MONO8,
         lost_packet_count=0,
-        image_bytes=b"\x01\x02",
+        image_bytes=b"\x50\x50",
     )
     camera_frames = tuple(
         replace(first_frame, frame_number=frame_number)
@@ -539,7 +659,8 @@ def test_consecutive_candidates_keep_text_evidence_and_review_order(
         for candidate_values in candidate_values_by_frame
     ]
     recognizer = create_test_recognizer()
-    recognizer.recognize_images = Mock(return_value=model_results)
+    recognizer.roi_config = ROIConfig(enabled=False)
+    recognizer.recognize_prepared_images = Mock(return_value=model_results)
 
     # 将三帧送入完整识别流程。
     cycle_frames, qualified_frames = recognizer.prepare_frames_for_ocr(

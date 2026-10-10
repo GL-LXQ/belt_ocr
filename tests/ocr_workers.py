@@ -54,7 +54,13 @@ def fake_ocr_worker(connection, config_path):
         try:
             kind, request_id, cycle_id, count = connection.recv()
             for frame_index in range(count):
-                frame_id, width, height = connection.recv()
+                header = connection.recv()
+                if len(header) == 3:
+                    frame_id, width, height = header
+                elif len(header) == 7:
+                    frame_id, width, height, *_ = header
+                else:
+                    raise ValueError("OCR 图片头信息格式错误")
                 pixels = connection.recv_bytes()
                 result = {
                     "blocks": [],
