@@ -147,9 +147,13 @@ def test_single_image_saves_complete_flow_and_continues_after_edge_exclusion(tmp
     assert result["edge_filter"]["excluded"] is True
     assert result["ocr"]["executed"] is True
     assert result["ocr"]["lines"][0]["text"] == "ABC"
-    assert result["steps"][2]["image"] == "01_edge_filter.png"
-    assert (result_directory / "01_edge_filter.png").is_file()
-    assert (result_directory / "02_roi.png").is_file()
+    assert result["steps"][1]["image"] == "01_roi.png"
+    assert result["steps"][2]["image"] is None
+    assert result["steps"][3]["image"] == "02_edge_filter.png"
+    assert (result_directory / "01_roi.png").is_file()
+    assert (result_directory / "02_edge_filter.png").is_file()
+    assert not (result_directory / "01_edge_filter.png").exists()
+    assert not (result_directory / "02_roi.png").exists()
     np.testing.assert_array_equal(read_image(result_directory / "model_input.png"), backend.images[0])
     assert (result_directory / "ocr_result.png").is_file()
 
@@ -206,6 +210,21 @@ def test_preprocess_steps_keep_order_and_duplicate_names(tmp_path: Path) -> None
     assert preprocess_steps[0]["image"] != preprocess_steps[1]["image"]
     assert "mean_gray" in preprocess_steps[0]
     assert all(step["elapsed_ms"] >= 0 for step in preprocess_steps)
+    expected_step_images = [
+        "00_original.png",
+        "01_roi.png",
+        "02_edge_filter.png",
+        "03_tophat.png",
+        "04_tophat.png",
+    ]
+    actual_step_images = [
+        path.name
+        for path in sorted(result_directory.glob("[0-9][0-9]_*.png"))
+    ]
+    assert actual_step_images == expected_step_images
+    for step in result["steps"]:
+        if step["image"] is not None:
+            assert (result_directory / step["image"]).is_file()
 
 
 def test_roi_and_same_stem_files_keep_separate_outputs(tmp_path: Path) -> None:
@@ -227,8 +246,8 @@ def test_roi_and_same_stem_files_keep_separate_outputs(tmp_path: Path) -> None:
     summary = run_debug(input_directory, tmp_path / "output", engine=create_roi_engine(backend))
 
     assert summary["success"] == 2
-    assert (tmp_path / "output" / "image_001_same" / "02_roi.png").is_file()
-    assert (tmp_path / "output" / "image_002_same" / "02_roi.png").is_file()
+    assert (tmp_path / "output" / "image_001_same" / "01_roi.png").is_file()
+    assert (tmp_path / "output" / "image_002_same" / "01_roi.png").is_file()
     for index in (1, 2):
         result = json.loads(
             (tmp_path / "output" / f"image_{index:03d}_same" / "result.json").read_text(encoding="utf-8")
@@ -264,7 +283,7 @@ def test_repeated_run_removes_old_step_files(tmp_path: Path) -> None:
 
     result_directory = output_directory / "image_001_sample"
     assert not (result_directory / "03_tophat.png").exists()
-    assert (result_directory / "02_roi.png").is_file()
+    assert (result_directory / "01_roi.png").is_file()
     assert not (output_directory / "image_002_second").exists()
 
 
