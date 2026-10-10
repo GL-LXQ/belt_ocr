@@ -261,20 +261,21 @@ class ImagePreprocessor:
         self,
         image: np.ndarray,
         stage_callback: Callable[[int, object, np.ndarray, float], None] | None = None,
+        *,
+        enable_debug: bool = False,
     ) -> PreprocessResult:
-        """按配置执行预处理并返回各阶段图像和最终缩放比例。
+        """按配置执行预处理并返回最终图像和可选的阶段图像。
 
         Args:
             image: 待处理的非空图像。
             stage_callback: 每个启用步骤完成后调用的调试回调，参数依次为步骤序号、步骤配置、图片和耗时毫秒数。
+            enable_debug: 是否保留每个启用步骤的独立图像副本。
 
         Returns:
             返回示例：
                 PreprocessResult(
                     image=np.zeros((100, 200, 3), dtype=np.uint8),  # 最终 BGR 图像
-                    stages=[  # 已执行步骤及其图像副本
-                        ("grayscale", np.zeros((100, 200), dtype=np.uint8)),  # 灰度结果
-                    ],
+                    stages=[],  # 未开启调试时为空，开启调试时按顺序保存阶段图像副本
                     scale_x=1.0,  # 相对输入宽度的缩放比例
                     scale_y=1.0,  # 相对输入高度的缩放比例
                 )
@@ -295,18 +296,20 @@ class ImagePreprocessor:
                 scale_y=1.0,
             )
 
-        # 依次执行启用的步骤，并保存各步图像副本。
+        # 依次执行启用的步骤。
         stages: list[tuple[str, np.ndarray]] = []
         for step_index, step in enumerate(self.config.steps):
             if not step.enabled:
                 continue
             started_at = perf_counter()
             work = self._apply_step(work, step)
-            stage_image = work.copy()
             elapsed_ms = (perf_counter() - started_at) * 1000
-            stages.append((step.type, stage_image))
+
+            # 调试保存和回调各自保留独立快照，避免后续步骤修改已交付的图片。
+            if enable_debug:
+                stages.append((step.type, work.copy()))
             if stage_callback is not None:
-                stage_callback(step_index, step, stage_image.copy(), elapsed_ms)
+                stage_callback(step_index, step, work.copy(), elapsed_ms)
 
         # 根据最终尺寸计算缩放比例，供识别框坐标还原使用。
         final_h, final_w = work.shape[:2]

@@ -356,7 +356,11 @@ class BeltOCREngine:
             )
 
         # 预处理裁剪后的图片。
-        processed = self.preprocessor.process(roi_img, stage_callback=stage_callback)
+        processed = self.preprocessor.process(
+            roi_img,
+            stage_callback=stage_callback,
+            enable_debug=self.config.preprocess.debug.save_images and stage_callback is None,
+        )
         if self.config.preprocess.debug.save_images and stage_callback is None:
             debug_path = source_path or Path("memory_image")
             self._save_debug_images(debug_path, roi_img, processed.stages)
