@@ -21,6 +21,7 @@ from src.repo.abnormal_event_repo import AbnormalEventRepo
 from src.repo.machine_repo import MachineRepo
 from src.repo.cycle_record_repo import CycleRecordRepo
 from src.runtime.runtime_host import RuntimeHost
+from src.service.gpu_memory_service import GpuMemoryPeakMonitor
 from src.result import Result
 from src.service.abnormal_event_service import AbnormalEventService
 from src.service.machine_service import MachineService
@@ -85,6 +86,7 @@ def create_app(
     session_token = token or secrets.token_urlsafe(32)
     if len(session_token) < 32:
         raise ValueError("会话令牌至少需要 32 个字符。")
+    shared_gpu_memory_monitor = runtime_host.gpu_memory_monitor if runtime_host else GpuMemoryPeakMonitor()
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -140,6 +142,7 @@ def create_app(
             configuration_directory,
             application.state.machine_service.list_machines,
             ocr_config_path,
+            gpu_memory_monitor=shared_gpu_memory_monitor,
         )
         application.state.runtime_host = shared_runtime_host
         application.state.shutdown_requested = asyncio.Event()
@@ -331,5 +334,5 @@ def create_app(
     application.include_router(create_evidence_router(), prefix="/api/v1")
 
     # GPU 显存查询使用同步路由，由 FastAPI 在线程池中执行 NVML 调用。
-    application.include_router(create_gpu_memory_router(), prefix="/api/v1")
+    application.include_router(create_gpu_memory_router(shared_gpu_memory_monitor), prefix="/api/v1")
     return application

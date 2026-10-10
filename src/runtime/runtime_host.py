@@ -16,6 +16,7 @@ from src.ocr.process import OcrProcessError
 from src.runtime.hardware_lock import HardwareOwnershipError, HardwareOwnershipLock
 from src.runtime.system_runtime import SystemRuntime
 from src.result import Result
+from src.service.gpu_memory_service import GpuMemoryPeakMonitor
 
 
 logger = logging.getLogger(__name__)
@@ -52,6 +53,7 @@ class RuntimeHost:
         configuration_loader: Callable = load_config,
         max_clients: int = 16,
         queue_capacity: int = 8,
+        gpu_memory_monitor: GpuMemoryPeakMonitor | None = None,
     ) -> None:
         """保存启动依赖并建立命令锁和客户端容量限制。
 
@@ -63,6 +65,7 @@ class RuntimeHost:
             configuration_loader: 配置读取函数，可在测试中替换。
             max_clients: 同时连接的 SSE 客户端上限。
             queue_capacity: 每个客户端最多等待发送的完整快照数。
+            gpu_memory_monitor: 共享的 GPU 显存峰值监控对象。
 
         Returns:
             None  # 监测尚未启动，未连接现场硬件
@@ -73,6 +76,7 @@ class RuntimeHost:
         self.ocr_config_path = ocr_config_path
         self.runtime_factory = runtime_factory
         self.configuration_loader = configuration_loader
+        self.gpu_memory_monitor = gpu_memory_monitor or GpuMemoryPeakMonitor()
 
         # 创建启停命令锁和跨线程停止标志。
         self.command_lock = asyncio.Lock()
@@ -292,6 +296,10 @@ class RuntimeHost:
             # 发布本次启动的初始状态。
             self.stop_requested.clear()
             self.loop = asyncio.get_running_loop()
+            try:
+                self.gpu_memory_monitor.start_sampling()
+            except Exception as error:
+                logger.warning("GPU 显存峰值采样启动失败：%s", summarize_log_reason(error))
             self.publish_snapshot()
 
             # 启动后台监测任务并登记取消后的恢复回调。
@@ -309,6 +317,10 @@ class RuntimeHost:
             None  # 尚未创建工作线程的取消请求恢复为停止状态
         """
         if task.cancelled() and self.task is task:
+            try:
+                self.gpu_memory_monitor.stop_sampling()
+            except Exception as error:
+                logger.warning("GPU 显存峰值采样清理失败：%s", summarize_log_reason(error))
             self.task = None
             self.status = "stopped"
             self.publish_snapshot()
@@ -418,6 +430,12 @@ class RuntimeHost:
                 self.failure = str(error)
                 self.failure_summary = summarize_failure(error)
         finally:
+            # 运行线程完成资源清理后停止显存采样并保留峰值。
+            try:
+                self.gpu_memory_monitor.stop_sampling()
+            except Exception as error:
+                logger.warning("GPU 显存峰值采样清理失败：%s", summarize_log_reason(error))
+
             # 根据最终故障状态标记监测已停止或失败。
             self.status = "failed" if self.failure else "stopped"
             self.io_status = None

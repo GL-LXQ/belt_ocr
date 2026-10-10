@@ -25,6 +25,7 @@ class GpuMemoryStatus(BaseModel):
     available: bool
     used_gb: float | None
     total_gb: float | None
+    peak_gb: float | None
 
 
 class MachineInput(BaseModel):
