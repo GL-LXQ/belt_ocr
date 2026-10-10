@@ -39,10 +39,10 @@ EDGE_RATIO = 0.03  # 左右各检测图片宽度的 3%
 MIN_EDGE_WIDTH = 4  # 单侧至少检测 4 像素宽；一般不用调
 
 # 亮度检测
-CONTRAST_THRESHOLD = 35  # 像素比周围亮多少才算有效；误检多调大，漏检文字调小，原值 35
+CONTRAST_THRESHOLD = 40  # 像素比周围亮多少才算有效；误检多调大，漏检文字调小，原值 35
 
 # 连通域筛选
-MIN_COMPONENT_HEIGHT = 15  # 连通域至少 15 像素高；小噪点误检多调大，小文字漏检调小
+MIN_COMPONENT_HEIGHT = 10  # 连通域至少 10 像素高；小噪点误检多调大，小文字漏检调小
 MIN_COMPONENT_AREA = 20  # 连通域最小面积（像素）；噪点误检调大，小文字漏检调小
 MAX_WIDTH_HEIGHT_RATIO = 1.3  # 连通域宽度最多是高度的 1.3 倍；横向条纹误检成文字时调小，较宽文字漏检时调大
 
