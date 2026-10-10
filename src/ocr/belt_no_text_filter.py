@@ -1,5 +1,6 @@
 """根据疑似文字连通域的局部聚集情况过滤无字帧。"""
 
+from bisect import bisect_left
 from dataclasses import dataclass
 
 import cv2
@@ -105,16 +106,36 @@ def find_largest_component_cluster(
                     int(max(0, min(maximum_top, candidate_y + offset)))
                 )
 
+    sorted_vertical_positions = sorted(vertical_positions)
     maximum_count = 0
     best_window = None
-    for window_top in sorted(vertical_positions):
-        for window_left in sorted(horizontal_positions):
-            count = sum(
-                window_left <= center_x < window_left + window_width
-                and window_top <= center_y < window_top + window_height
-                for center_x, center_y in centers
-            )
-            if count > maximum_count:
+
+    # 每次只提取当前横向窗口内的连通域 Y 坐标。
+    for window_left in sorted(horizontal_positions):
+        window_right = window_left + window_width
+        y_coordinates = sorted(
+            center_y
+            for center_x, center_y in centers
+            if window_left <= center_x < window_right
+        )
+
+        if not y_coordinates:
+            continue
+
+        # 利用已经排序的 Y 坐标快速统计纵向窗口内的数量。
+        for window_top in sorted_vertical_positions:
+            window_bottom = window_top + window_height
+            start_index = bisect_left(y_coordinates, window_top)
+            end_index = bisect_left(y_coordinates, window_bottom)
+            count = end_index - start_index
+
+            # 保存数量最多的窗口，数量相同时优先选择更靠上、再靠左的窗口。
+            if count > maximum_count or (
+                count == maximum_count
+                and count > 0
+                and best_window is not None
+                and (window_top, window_left) < (best_window[1], best_window[0])
+            ):
                 maximum_count = count
                 best_window = (
                     window_left,
