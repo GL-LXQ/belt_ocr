@@ -25,6 +25,19 @@ RELIABLE_MODEL_LINES = (
 )
 
 
+@pytest.fixture(autouse=True)
+def allow_result_tests_to_reach_ocr(monkeypatch: pytest.MonkeyPatch) -> None:
+    """让 OCR 结果测试直接覆盖识别和终选逻辑。
+
+    Args:
+        monkeypatch: pytest 提供的函数替换工具。
+
+    Returns:
+        None  # 测试中的构造帧统一进入边缘过滤和 OCR 结果流程
+    """
+    monkeypatch.setattr(text_recognizer, "is_no_text_frame", lambda image: False)
+
+
 @pytest.mark.asyncio
 async def test_cancelled_resource_wait_preserves_current_owner() -> None:
     """确认外部取消等待后，共享资源仍由当前占用者持有。
@@ -488,14 +501,14 @@ def test_recognize_qualified_frames_rejects_unprepared_or_mismatched_input() -> 
         "session-1", "capture-1", "camera-1", (frame,)
     )
 
-    with pytest.raises(OCRProcessingError, match="缺少已准备的 ROI 数据"):
+    with pytest.raises(OCRProcessingError, match="缺少已准备的增强数据"):
         recognizer.recognize_qualified_frames(
             process,
             "session-1",
             cycle_frames,
             tuple(qualified_frames),
         )
-    with pytest.raises(OCRProcessingError, match="合格帧与 ROI 数量不一致"):
+    with pytest.raises(OCRProcessingError, match="合格帧与增强图片数量不一致"):
         recognizer.recognize_qualified_frames(
             process,
             "session-1",

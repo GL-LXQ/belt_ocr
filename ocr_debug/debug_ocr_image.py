@@ -21,7 +21,13 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.ocr.belt_edge_filter import EdgeFilterResult, analyze
-from src.ocr.belt_no_text_filter import is_no_text_frame
+from src.ocr.belt_no_text_filter import (
+    CLUSTER_WINDOW_HEIGHT,
+    CLUSTER_WINDOW_WIDTH,
+    MIN_CLUSTER_COMPONENT_COUNT,
+    NoTextFilterResult,
+    analyze_no_text_frame,
+)
 from src.ocr.config import load_config
 from src.ocr.engine import BeltOCREngine
 from src.ocr.roi import prepare_roi
@@ -527,33 +533,67 @@ def debug_single_image(
             "metadata": metadata,
         }
 
-        # 无字帧占位和边缘文字过滤共用增强图片。
+        # 分析增强图片中的疑似文字连通域，并绘制无字帧调试标记。
         no_text_started_at = perf_counter()
-        no_text_excluded = is_no_text_frame(enhanced_image)
+        no_text_result: NoTextFilterResult = analyze_no_text_frame(enhanced_image)
         no_text_elapsed_ms = (perf_counter() - no_text_started_at) * 1000
+        no_text_debug_image = (
+            cv2.cvtColor(enhanced_image, cv2.COLOR_GRAY2BGR)
+            if enhanced_image.ndim == 2
+            else enhanced_image.copy()
+        )
+        for box_x, box_y, box_width, box_height in no_text_result.boxes:
+            cv2.rectangle(
+                no_text_debug_image,
+                (box_x, box_y),
+                (box_x + box_width - 1, box_y + box_height - 1),
+                (0, 0, 255),
+                2,
+            )
+        if no_text_result.cluster_window is not None:
+            window_x, window_y, window_width, window_height = (
+                no_text_result.cluster_window
+            )
+            cv2.rectangle(
+                no_text_debug_image,
+                (window_x, window_y),
+                (window_x + window_width - 1, window_y + window_height - 1),
+                (0, 255, 0),
+                2,
+            )
+        stage_file_index += 1
         save_step(
             result["steps"],
-            None,
+            no_text_debug_image,
             output_directory,
             index=next_step_index + 1,
+            file_index=stage_file_index,
             name="no_text_filter",
-            parameters={},
+            parameters={
+                "min_cluster_component_count": MIN_CLUSTER_COMPONENT_COUNT,
+                "cluster_window_width": CLUSTER_WINDOW_WIDTH,
+                "cluster_window_height": CLUSTER_WINDOW_HEIGHT,
+            },
             elapsed_ms=no_text_elapsed_ms,
-            result={"implemented": False, "excluded": no_text_excluded},
+            result={
+                "implemented": True,
+                **no_text_result.to_dict(),
+            },
         )
 
         edge_started_at = perf_counter()
-        edge_debug_path = output_directory / f"{stage_file_index + 1:02d}_edge_filter.png"
+        stage_file_index += 1
+        edge_debug_path = output_directory / f"{stage_file_index:02d}_edge_filter.png"
         edge_result: EdgeFilterResult = analyze(enhanced_image, debug_path=edge_debug_path)
         edge_elapsed_ms = (perf_counter() - edge_started_at) * 1000
-        excluded = no_text_excluded or edge_result.excluded
+        excluded = no_text_result.excluded or edge_result.excluded
         edge_image = cv2.imdecode(np.fromfile(str(edge_debug_path), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
         save_step(
             result["steps"],
             edge_image,
             output_directory,
             index=next_step_index + 2,
-            file_index=stage_file_index + 1,
+            file_index=stage_file_index,
             name="edge_filter",
             parameters={
                 "edge_ratio": edge_result.edge_ratio,
@@ -606,10 +646,11 @@ def debug_single_image(
         error_message = f"{type(error).__name__}: {error}"
         result["error"] = error_message
 
-    result["no_text_filter"] = {
-        "implemented": False,
-        "excluded": no_text_excluded if "no_text_excluded" in locals() else False,
-    }
+    result["no_text_filter"] = (
+        {"implemented": True, **no_text_result.to_dict()}
+        if "no_text_result" in locals()
+        else {"implemented": True, "excluded": False}
+    )
     result["edge_filter"] = {"excluded": edge_result.excluded if "edge_result" in locals() else False}
     result["excluded"] = excluded
     result["elapsed_ms"] = (perf_counter() - started_at) * 1000

@@ -14,6 +14,7 @@ from ocr_debug.debug_ocr_image import read_image, run_debug
 from src.camera.hikrobot_sdk import PIXEL_TYPE_MONO8, CameraFrame
 from src.models import CycleFrame
 from src.ocr.belt_edge_filter import analyze
+from src.ocr.belt_no_text_filter import analyze_no_text_frame
 from src.ocr.config import (
     AppConfig,
     BilateralFilterStep,
@@ -170,14 +171,13 @@ def test_single_image_saves_complete_flow_and_continues_after_edge_exclusion(
         "no_text_filter",
         "edge_filter",
     ]
-    assert result["no_text_filter"] == {
-        "implemented": False,
-        "excluded": False,
-    }
+    assert result["no_text_filter"]["implemented"] is True
+    assert result["no_text_filter"]["excluded"] is True
+    assert result["no_text_filter"]["component_count"] == 1
     assert "black_filter" not in result
     assert result["steps"][1]["image"] == "01_roi.png"
-    assert result["steps"][4]["image"] is None
-    assert result["steps"][5]["image"] == "04_edge_filter.png"
+    assert result["steps"][4]["image"] == "04_no_text_filter.png"
+    assert result["steps"][5]["image"] == "05_edge_filter.png"
     np.testing.assert_array_equal(
         read_image(result_directory / "model_input.png"), backend.images[0]
     )
@@ -267,7 +267,8 @@ def test_preprocess_steps_keep_order_and_duplicate_names(tmp_path: Path) -> None
         "01_roi.png",
         "02_tophat.png",
         "03_tophat.png",
-        "04_edge_filter.png",
+        "04_no_text_filter.png",
+        "05_edge_filter.png",
     ]
     actual_step_images = [
         path.name
@@ -370,7 +371,7 @@ def test_debug_prepares_once_and_shares_enhanced_image(
     operation_calls = Mock()
     roi_spy = Mock(wraps=debug_ocr_image.prepare_roi)
     preprocess_spy = Mock(wraps=engine.preprocessor.process)
-    no_text_spy = Mock(wraps=debug_ocr_image.is_no_text_frame)
+    no_text_spy = Mock(wraps=debug_ocr_image.analyze_no_text_frame)
     edge_spy = Mock(wraps=debug_ocr_image.analyze)
     backend_spy = Mock(wraps=backend.predict_batch)
     for operation_name, operation_spy in (
@@ -385,7 +386,7 @@ def test_debug_prepares_once_and_shares_enhanced_image(
     # 将记录器接入调试路径并处理指定入口。
     monkeypatch.setattr(debug_ocr_image, "prepare_roi", roi_spy)
     monkeypatch.setattr(engine.preprocessor, "process", preprocess_spy)
-    monkeypatch.setattr(debug_ocr_image, "is_no_text_frame", no_text_spy)
+    monkeypatch.setattr(debug_ocr_image, "analyze_no_text_frame", no_text_spy)
     monkeypatch.setattr(debug_ocr_image, "analyze", edge_spy)
     monkeypatch.setattr(backend, "predict_batch", backend_spy)
     input_path = image_paths[0] if image_count == 1 else image_paths[0].parent
@@ -433,14 +434,14 @@ def test_debug_prepares_once_and_shares_enhanced_image(
         assert all((result_directory / name).is_file() for name in image_names)
 
 
-def test_black_image_passes_placeholder_and_reaches_ocr(tmp_path: Path) -> None:
-    """确认全黑图片被无字占位步骤放行并继续执行调试 OCR。
+def test_black_image_is_excluded_and_reaches_debug_ocr(tmp_path: Path) -> None:
+    """确认全黑图片被无字检测淘汰但继续执行调试 OCR。
 
     Args:
         tmp_path: pytest 提供的临时目录。
 
     Returns:
-        None  # 全黑图片未被占位过滤淘汰且后端收到增强图
+        None  # 全黑图片被正式淘汰但后端仍收到增强图
     """
     # 创建全黑输入并使用固定结果后端执行调试流程。
     image_path = tmp_path / "black.png"
@@ -448,17 +449,16 @@ def test_black_image_passes_placeholder_and_reaches_ocr(tmp_path: Path) -> None:
     backend = FakeBackend()
     summary = run_debug(image_path, tmp_path / "output", engine=create_engine(backend))
 
-    # 核对无字占位和边缘过滤均放行，旧黑帧步骤已移除。
+    # 核对无字检测结果和调试路径继续执行 OCR。
     result_directory = tmp_path / "output" / "image_001_black"
     result = json.loads(
         (result_directory / "result.json").read_text(encoding="utf-8")
     )
     assert summary["success"] == 1
-    assert summary["excluded"] == 0
-    assert result["no_text_filter"] == {
-        "implemented": False,
-        "excluded": False,
-    }
+    assert summary["excluded"] == 1
+    assert result["no_text_filter"]["implemented"] is True
+    assert result["no_text_filter"]["excluded"] is True
+    assert result["no_text_filter"]["component_count"] == 0
     no_text_step = next(
         step for step in result["steps"] if step["name"] == "no_text_filter"
     )
@@ -505,6 +505,8 @@ def test_debug_model_input_matches_text_recognizer(tmp_path: Path) -> None:
 
     # 创建包含原始 Mono8 字节和帧编号的正式输入。
     image = np.tile(np.arange(80, dtype=np.uint8), (60, 1))
+    for position_x in (20, 28, 36, 44):
+        image[12:32, position_x:position_x + 6] = 255
     camera_frame = CameraFrame(
         camera_serial="camera_1",
         frame_number=1,

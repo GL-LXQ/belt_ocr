@@ -60,24 +60,36 @@ def create_recognizer() -> TextRecognizer:
     return TextRecognizer(ocr_pool=Mock())
 
 
-def test_is_no_text_frame_allows_normal_and_black_images() -> None:
-    """确认无字帧占位函数对普通图和全黑图都放行且不修改输入。
+def create_clustered_image(
+    height: int,
+    width: int,
+    top: int = 20,
+) -> np.ndarray:
+    """创建包含四个局部聚集亮色连通域的灰度图。
 
     Args:
-        无外部参数。
+        height: 图片高度。
+        width: 图片宽度。
+        top: 连通域顶部位置。
 
     Returns:
-        None  # 两种图片均返回 False 且原始数组内容保持不变
+        np.ndarray  # 包含四个疑似文字连通域的灰度图片
     """
-    images = (
+    image = np.zeros((height, width), dtype=np.uint8)
+    for position_x in (10, 25, 40, 55):
+        image[top:top + 20, position_x:position_x + 4] = 255
+    return image
+
+
+def test_is_no_text_frame_excludes_normal_and_black_images() -> None:
+    """确认没有疑似文字聚集的普通图和全黑图会被淘汰。"""
+    for image in (
         np.full((8, 8), 80, dtype=np.uint8),
         np.zeros((8, 8), dtype=np.uint8),
-    )
-
-    for image in images:
+    ):
         original_image = image.copy()
 
-        assert is_no_text_frame(image) is False
+        assert is_no_text_frame(image) is True
         np.testing.assert_array_equal(image, original_image)
 
 
@@ -94,7 +106,7 @@ def test_select_qualified_frames_filters_left_right_edges_and_preserves_order() 
     recognizer.roi_config = ROIConfig(enabled=False)
     left_edge_image = np.zeros((100, 100), dtype=np.uint8)
     left_edge_image[20:80, :4] = 255
-    normal_image = np.full((100, 100), 80, dtype=np.uint8)
+    normal_image = create_clustered_image(100, 100)
     right_edge_image = np.zeros((100, 100), dtype=np.uint8)
     right_edge_image[20:80, -4:] = 255
     frames = tuple(
@@ -104,11 +116,29 @@ def test_select_qualified_frames_filters_left_right_edges_and_preserves_order() 
             start=1,
         )
     )
-
     qualified_frames = recognizer.select_qualified_frames(frames)
 
     assert qualified_frames == (frames[1],)
     assert qualified_frames[0] is frames[1]
+
+
+def test_no_text_frame_skips_edge_filter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """确认无字帧淘汰后不会进入边缘文字过滤。
+
+    Args:
+        monkeypatch: pytest 提供的函数替换工具。
+
+    Returns:
+        None  # 无字帧返回空结果且边缘过滤没有调用
+    """
+    recognizer = create_recognizer()
+    recognizer.roi_config = ROIConfig(enabled=False)
+    frame = create_cycle_frame(1, np.zeros((100, 100), dtype=np.uint8))
+    edge_filter = Mock(return_value=False)
+    monkeypatch.setattr(text_recognizer, "should_exclude", edge_filter)
+
+    assert recognizer.select_qualified_frames((frame,)) == ()
+    edge_filter.assert_not_called()
 
 
 def test_select_qualified_frames_handles_empty_and_all_filtered_inputs(
@@ -124,7 +154,7 @@ def test_select_qualified_frames_handles_empty_and_all_filtered_inputs(
     """
     recognizer = create_recognizer()
     recognizer.roi_config = ROIConfig(enabled=False)
-    normal_image = np.full((100, 100), 80, dtype=np.uint8)
+    normal_image = create_clustered_image(100, 100)
     frames = (
         create_cycle_frame(1, normal_image),
         create_cycle_frame(2, normal_image),
@@ -148,7 +178,7 @@ def test_select_qualified_frames_keeps_all_qualified_inputs_in_order(
     """
     recognizer = create_recognizer()
     recognizer.roi_config = ROIConfig(enabled=False)
-    normal_image = np.full((100, 100), 80, dtype=np.uint8)
+    normal_image = create_clustered_image(100, 100)
     frames = (
         create_cycle_frame(1, normal_image),
         create_cycle_frame(2, normal_image),
@@ -274,7 +304,7 @@ def test_select_qualified_frames_reuses_configured_ocr_roi_height(
         None  # 边缘检测收到配置中的 BGR ROI 尺寸
     """
     recognizer = create_recognizer()
-    image = np.full((700, 100), 80, dtype=np.uint8)
+    image = create_clustered_image(700, 100, top=20)
     frame = create_cycle_frame(1, image)
     roi_shapes = []
 

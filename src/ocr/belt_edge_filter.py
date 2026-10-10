@@ -52,6 +52,53 @@ BLUR_WIDTH_DIVISOR = 160  # 模糊强度计算系数；调大减弱模糊，调�
 HALO_SIGMA_MULTIPLIER = 5  # 模糊额外取样宽度倍数；取样不足时调大，通常不调整
 
 
+def get_bright_pixel_mask(gray: np.ndarray, sigma: float) -> np.ndarray:
+    """找出明显比周围更亮的像素。
+
+    Args:
+        gray: 输入的灰度图像数组。
+        sigma: 高斯模糊的标准差。
+
+    Returns:
+        np.ndarray  # 亮度差超过阈值的位置为 1，其余位置为 0 的二值图
+    """
+    blurred = cv2.GaussianBlur(gray, (0, 0), sigma)
+    contrast = cv2.subtract(gray, blurred)
+    return np.uint8(contrast > CONTRAST_THRESHOLD)
+
+
+def find_qualified_components(binary_image: np.ndarray) -> list[list[int]]:
+    """找出高度、面积和宽高比符合要求的连通域。
+
+    Args:
+        binary_image: 亮度差二值图。
+
+    Returns:
+        list[list[int]]  # 每项为 [x, y, width, height] 的合格连通域框
+    """
+    _, _, stats, _ = cv2.connectedComponentsWithStats(binary_image)
+    boxes = []
+    for (
+        component_x,
+        component_y,
+        component_width,
+        component_height,
+        component_area,
+    ) in stats[1:]:
+        if (
+            component_area >= MIN_COMPONENT_AREA
+            and component_height >= MIN_COMPONENT_HEIGHT
+            and component_width <= MAX_WIDTH_HEIGHT_RATIO * component_height
+        ):
+            boxes.append([
+                int(component_x),
+                int(component_y),
+                int(component_width),
+                int(component_height),
+            ])
+    return boxes
+
+
 @dataclass
 class EdgeFilterResult:
     """保存边缘文字检测的实际参数和结果。"""
@@ -191,28 +238,22 @@ def analyze(
     # 分别提取左右边缘的亮度差异，并通过连通域判断疑似字符。
     for left in (True, False):
         region = band[:, :edge_width + halo] if left else band[:, -edge_width - halo:]
-        blurred = cv2.GaussianBlur(region, (0, 0), sigma)
-        contrast = cv2.subtract(region, blurred)
-        edge = contrast[:, :edge_width] if left else contrast[:, -edge_width:]
-        side = np.uint8(edge > CONTRAST_THRESHOLD)
+        bright_mask = get_bright_pixel_mask(region, sigma)
+        side = bright_mask[:, :edge_width] if left else bright_mask[:, -edge_width:]
         offset = 0 if left else width - edge_width
         if debug is not None:
             debug_side = debug[top:bottom, offset:offset + edge_width]
             debug_side[side != 0] = (255, 255, 0)
-        _, _, stats, _ = cv2.connectedComponentsWithStats(side)
-        side_boxes = []
-        for component_x, component_y, component_width, component_height, component_area in stats[1:]:
-            if (
-                component_area >= min_area
-                and component_height >= min_height
-                and component_width <= MAX_WIDTH_HEIGHT_RATIO * component_height
-            ):
-                side_boxes.append([
-                    int(offset + component_x),
-                    int(top + component_y),
-                    int(component_width),
-                    int(component_height),
-                ])
+        side_boxes = [
+            [
+                offset + component_x,
+                top + component_y,
+                component_width,
+                component_height,
+            ]
+            for component_x, component_y, component_width, component_height
+            in find_qualified_components(side)
+        ]
         if debug_path is None and side_boxes:
             return EdgeFilterResult(
                 excluded=True,
