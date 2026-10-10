@@ -48,9 +48,10 @@ let disposed = false
 let initializing = false
 let connectionGeneration = 0
 let initializationController: AbortController | null = null
-const gpuMemory = ref<{ usedGb: number | null; totalGb: number | null }>({
+const gpuMemory = ref<{ usedGb: number | null; totalGb: number | null; peakGb: number | null }>({
   usedGb: null,
   totalGb: null,
+  peakGb: null,
 })
 let gpuMemoryTimer: ReturnType<typeof setTimeout> | undefined
 let gpuMemoryController: AbortController | null = null
@@ -80,7 +81,7 @@ const monitoringLabels = {
 }
 /** 清空 GPU 显存显示数据。Args: 无。Returns: 无；显存卡片显示无数据状态。 */
 function clearGpuMemory() {
-  gpuMemory.value = { usedGb: null, totalGb: null }
+  gpuMemory.value = { usedGb: null, totalGb: null, peakGb: null }
 }
 /** 停止 GPU 显存轮询并取消未完成请求。Args: 无。Returns: 无；轮询资源已释放。 */
 function stopGpuMemoryPolling() {
@@ -106,8 +107,8 @@ async function requestGpuMemory(generation: number) {
     if (controller.signal.aborted || generation !== gpuMemoryGeneration || !gpuMemoryEnabled.value)
       return
     gpuMemory.value = memory.available
-      ? { usedGb: memory.used_gb, totalGb: memory.total_gb }
-      : { usedGb: null, totalGb: null }
+      ? { usedGb: memory.used_gb, totalGb: memory.total_gb, peakGb: memory.peak_gb }
+      : { usedGb: null, totalGb: null, peakGb: memory.peak_gb }
   } catch {
     if (controller.signal.aborted || generation !== gpuMemoryGeneration) return
     clearGpuMemory()
@@ -312,6 +313,7 @@ onBeforeUnmount(() => {
               v-if="route.path === '/realtime'"
               :used-gb="gpuMemory.usedGb"
               :total-gb="gpuMemory.totalGb"
+              :peak-gb="gpuMemory.peakGb"
             />
             <ElTag
               disable-transitions

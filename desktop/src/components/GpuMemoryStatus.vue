@@ -5,12 +5,14 @@ import { Cpu } from '@element-plus/icons-vue'
 interface Props {
   usedGb?: number | null
   totalGb?: number | null
+  peakGb?: number | null
   demo?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
   usedGb: null,
   totalGb: null,
+  peakGb: null,
   demo: false,
 })
 
@@ -46,6 +48,11 @@ const memoryLabel = computed(() =>
   hasValidMemory.value ? `${usedGbLabel.value} / ${totalGbLabel.value} GB` : '--',
 )
 const percentageLabel = computed(() => (hasValidMemory.value ? `${percentage.value}%` : '--'))
+const peakGbLabel = computed(() =>
+  props.peakGb !== null && props.peakGb !== undefined && Number.isFinite(props.peakGb)
+    ? `${props.peakGb.toFixed(1).replace(/\.0$/, '')} GB`
+    : '--',
+)
 </script>
 
 <template>
@@ -70,6 +77,11 @@ const percentageLabel = computed(() => (hasValidMemory.value ? `${percentage.val
           color="var(--el-color-primary)"
         />
         <span class="gpu-memory-percentage">{{ percentageLabel }}</span>
+      </div>
+      <div class="gpu-memory-divider" aria-hidden="true"></div>
+      <div class="gpu-memory-peak">
+        <span>本次监测峰值</span>
+        <strong>{{ peakGbLabel }}</strong>
       </div>
     </div>
   </article>
@@ -159,6 +171,25 @@ const percentageLabel = computed(() => (hasValidMemory.value ? `${percentage.val
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   text-align: right;
+}
+.gpu-memory-divider {
+  height: 1px;
+  margin: 7px 0 6px;
+  background: var(--line);
+}
+.gpu-memory-peak {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--el-text-color-secondary);
+  font-size: 11px;
+}
+.gpu-memory-peak strong {
+  color: var(--el-text-color-primary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 @media (max-width: 680px) {
   .gpu-memory-status {

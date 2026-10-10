@@ -150,4 +150,5 @@ export interface GpuMemoryUsage {
   available: boolean
   used_gb: number | null
   total_gb: number | null
+  peak_gb: number | null
 }

@@ -123,7 +123,7 @@ beforeEach(() => {
     machines: [],
     cycles: [],
   }
-  gpuMemory = { available: true, used_gb: 4.8, total_gb: 8 }
+  gpuMemory = { available: true, used_gb: 4.8, total_gb: 8, peak_gb: 4.8 }
   gpuMemoryFailure = false
   gpuMemoryRequestHandler = null
   gpuMemoryRequestSignal = undefined
@@ -423,6 +423,7 @@ describe('GPU 显存实时刷新', () => {
     expect(gpuRequests).toHaveLength(1)
     expect(wrapper.get('.gpu-memory-value').text()).toBe('4.8 / 8 GB')
     expect(wrapper.get('.gpu-memory-percentage').text()).toBe('60%')
+    expect(wrapper.get('.gpu-memory-peak').text()).toContain('4.8 GB')
     expect(wrapper.find('.gpu-memory-demo').exists()).toBe(false)
   })
 
@@ -433,7 +434,7 @@ describe('GPU 显存实时刷新', () => {
       fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
     ).toHaveLength(1)
 
-    gpuMemory = { available: true, used_gb: 6, total_gb: 8 }
+    gpuMemory = { available: true, used_gb: 6, total_gb: 8, peak_gb: 6.4 }
     await vi.advanceTimersByTimeAsync(1000)
     await flushPromises()
 
@@ -442,6 +443,7 @@ describe('GPU 显存实时刷新', () => {
     ).toHaveLength(2)
     expect(wrapper.get('.gpu-memory-value').text()).toBe('6 / 8 GB')
     expect(wrapper.get('.gpu-memory-percentage').text()).toBe('75%')
+    expect(wrapper.get('.gpu-memory-peak').text()).toContain('6.4 GB')
   })
 
   it('GPU 不可用或接口失败时清除显存数据且不影响监测状态', async () => {
@@ -458,7 +460,7 @@ describe('GPU 显存实时刷新', () => {
 
     await router.push('/history')
     gpuMemoryFailure = false
-    gpuMemory = { available: false, used_gb: null, total_gb: null }
+    gpuMemory = { available: false, used_gb: null, total_gb: null, peak_gb: null }
     await flushPromises()
     await router.push('/realtime')
     await flushPromises()
@@ -531,7 +533,7 @@ describe('GPU 显存实时刷新', () => {
       new Response(
         JSON.stringify({
           success: true,
-          data: { available: true, used_gb: 7, total_gb: 8 },
+          data: { available: true, used_gb: 7, total_gb: 8, peak_gb: 7 },
           message: '',
         }),
       ),

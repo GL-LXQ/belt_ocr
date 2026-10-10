@@ -6,13 +6,14 @@ import GpuMemoryStatus from './GpuMemoryStatus.vue'
 describe('GpuMemoryStatus', () => {
   it('格式化显存值并计算占用百分比', () => {
     const wrapper = mount(GpuMemoryStatus, {
-      props: { usedGb: 4.8, totalGb: 8, demo: true },
+      props: { usedGb: 4.8, totalGb: 8, peakGb: 6.4, demo: true },
     })
 
     expect(wrapper.get('.gpu-memory-title').text()).toContain('GPU 显存')
     expect(wrapper.get('.gpu-memory-demo').text()).toBe('演示')
     expect(wrapper.get('.gpu-memory-value').text()).toBe('4.8 / 8 GB')
     expect(wrapper.get('.gpu-memory-percentage').text()).toBe('60%')
+    expect(wrapper.get('.gpu-memory-peak').text()).toContain('6.4 GB')
     expect(wrapper.findComponent(ElProgress).props('percentage')).toBe(60)
   })
 
@@ -36,6 +37,7 @@ describe('GpuMemoryStatus', () => {
 
     expect(wrapper.get('.gpu-memory-value').text()).toBe('--')
     expect(wrapper.get('.gpu-memory-percentage').text()).toBe('--')
+    expect(wrapper.get('.gpu-memory-peak').text()).toContain('--')
     expect(wrapper.findComponent(ElProgress).exists()).toBe(false)
   })
 
