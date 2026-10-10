@@ -416,10 +416,10 @@ class MachineRuntime:
             self.waiting_cycle_reset = True
             message = "后台处理积压，本次启动未采集，请暂停换带"
             logger.warning(
-                "后台处理积压，本次启动未采集 machine_id=%s，当前占用 %s/%s，请暂停换带",
-                self.machine_config.machine_id,
+                "未结束周期数量已达上限 %s/%s，machine_id=%s，请暂停换带",
                 len(self.cycle_contexts),
                 self.config.max_inflight_cycles,
+                self.machine_config.machine_id,
             )
             if self.notify_machine_warning is not None:
                 self.notify_machine_warning(self.machine_config.machine_id, message)
@@ -1283,7 +1283,7 @@ class MachineRuntime:
 
         # 记录本轮资源释放完成。
         logger.info(
-            "周期处理结束，资源已释放 machine_id=%s cycle_id=%s，最终状态：%s，剩余占用 %s/%s",
+            "周期处理结束，资源已释放 machine_id=%s cycle_id=%s，最终状态：%s，当前未释放周期 %s/%s",
             cycle_context.cycle.machine_id,
             cycle_id,
             cycle_context.cycle.state.value,
@@ -1659,7 +1659,7 @@ class MachineRuntime:
                     # 记录 OCR 真正开始处理的时间，用于统计识别耗时。
                     processing_started = time.monotonic()
                     logger.info(
-                        "OCR开始识别 machine_id=%s cycle_id=%s worker_pid=%s，等待 %.0f ms，处理 %s 张",
+                        "OCR开始识别 machine_id=%s cycle_id=%s worker_pid=%s，等待空闲 Worker 耗时 %.0f ms，处理 %s 张",
                         cycle.machine_id,
                         cycle.cycle_id,
                         ocr_process.process_id,
