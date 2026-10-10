@@ -148,10 +148,10 @@ def find_largest_component_cluster(
 
 
 def analyze_no_text_frame(image: np.ndarray) -> NoTextFilterResult:
-    """分析增强后的 ROI 是否存在局部聚集的疑似文字连通域。
+    """分析 ROI 是否存在局部聚集的疑似文字连通域。
 
     Args:
-        image: 已完成 ROI 裁剪和图像增强的灰度或 BGR 图像数组。
+        image: 已完成 ROI 裁剪的灰度或 BGR 图像数组。
 
     Returns:
         NoTextFilterResult(
@@ -193,7 +193,7 @@ def is_no_text_frame(image: np.ndarray) -> bool:
     """没有足够聚集的疑似文字时淘汰图片。
 
     Args:
-        image: 已完成 ROI 裁剪和图像增强的灰度或 BGR 图像数组。
+        image: 已完成 ROI 裁剪的灰度或 BGR 图像数组。
 
     Returns:
         bool  # 没有达到局部聚集数量要求时返回 True

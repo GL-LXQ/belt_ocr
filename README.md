@@ -52,7 +52,7 @@ npm ci
 cd ..
 ```
 
-现场相机仍使用 **Windows 海康 MVS SDK**。项目当前使用 GPU 版 `paddlepaddle-gpu==3.3.0`，从飞桨官方 CUDA 12.6 源安装；Windows 所需的 NVIDIA CUDA 和 cuDNN 运行库也已明确纳入依赖和锁文件，`uv sync --frozen` 会安装到项目 `.venv`，无需单独安装完整 CUDA Toolkit。目标机器需要兼容的 NVIDIA GPU 和驱动，安装条件参见 [PaddlePaddle 官方安装说明](https://www.paddlepaddle.org.cn/documentation/docs/zh/install/pip/windows-pip.html)。源码默认 OCR 配置是 `src/ocr/config.yaml`，当前设备为 `gpu:0`，`enable_mkldnn: false`，`image_batch_size: 8`，`recognition_batch_size: 8`。三个 Worker 各自在同一张 GPU 上加载独立模型，不自动切换设备；显存容量和实际吞吐量须在目标 GPU 验证，初始化失败会停止并回收全部 Worker。图片按相机实际输出的原始像素坐标直接裁剪 ROI，再执行预处理、PaddleOCR 和结果处理；当前 ROI 为 `x=0、y=380、w=1280、h=224`，`resize_to_reference` 与 `scale_if_size_changes` 均为 `false`，不执行整图缩放或 ROI 坐标缩放，当前启用的预处理也不改变尺寸。识别框按预处理实际缩放比例还原后加上 ROI 偏移，映射回相机输出图片。`reference_width`、`reference_height` 暂为 `null`，不校验输入尺寸；确认 MVS 当前输出宽高后应填写这两个字段，以便尺寸变化时报错。MVS 硬件 ROI 调整后，须重新确认软件 ROI 相对于新输出图片的位置与范围。
+现场相机仍使用 **Windows 海康 MVS SDK**。项目当前使用 GPU 版 `paddlepaddle-gpu==3.3.0`，从飞桨官方 CUDA 12.6 源安装；Windows 所需的 NVIDIA CUDA 和 cuDNN 运行库也已明确纳入依赖和锁文件，`uv sync --frozen` 会安装到项目 `.venv`，无需单独安装完整 CUDA Toolkit。目标机器需要兼容的 NVIDIA GPU 和驱动，安装条件参见 [PaddlePaddle 官方安装说明](https://www.paddlepaddle.org.cn/documentation/docs/zh/install/pip/windows-pip.html)。源码默认 OCR 配置是 `src/ocr/config.yaml`，当前设备为 `gpu:0`，`enable_mkldnn: false`，`image_batch_size: 8`，`recognition_batch_size: 8`。三个 Worker 各自在同一张 GPU 上加载独立模型，不自动切换设备；显存容量和实际吞吐量须在目标 GPU 验证，初始化失败会停止并回收全部 Worker。图片按相机实际输出的原始像素坐标直接裁剪 ROI，先在未经增强的 ROI 上执行无字帧和左右边缘筛选，再对合格图片执行预处理、PaddleOCR 和结果处理；当前 ROI 为 `x=0、y=380、w=1280、h=224`，`resize_to_reference` 与 `scale_if_size_changes` 均为 `false`，不执行整图缩放或 ROI 坐标缩放，当前启用的预处理也不改变尺寸。识别框按预处理实际缩放比例还原后加上 ROI 偏移，映射回相机输出图片。`reference_width`、`reference_height` 暂为 `null`，不校验输入尺寸；确认 MVS 当前输出宽高后应填写这两个字段，以便尺寸变化时报错。MVS 硬件 ROI 调整后，须重新确认软件 ROI 相对于新输出图片的位置与范围。
 后端提供受本机会话认证保护的 `GET /api/v1/system/gpu-memory` 接口，按请求读取整张 GPU 0 的当前显存并以 GiB 返回；NVML 或 NVIDIA GPU 不可用时返回 `available=false`、`used_gb=null` 和 `total_gb=null`，不影响后端启动和其他监测任务。
 
 当前 Windows Paddle GPU 包实际使用 cuDNN 9.9 编译，但包内依赖声明仍要求 9.5.1.17；项目明确锁定 `nvidia-cudnn-cu12==9.9.0.52`，与实际编译版本保持一致。`uv pip check` 会报告这项上游版本声明冲突，须结合下述 GPU 运算和实际模型推理验证，不能仅按旧声明改回 cuDNN 9.5。
@@ -65,7 +65,7 @@ cd ..
 - 相机曝光、增益和频闪线路／信号源；启用频闪须填写 `camera_line_selector` 和 `camera_line_source`。`camera_line_mode` 可选：当前 `Line1` 在 MVS 中模式不可修改，设为 `null` 后跳过 `LineMode` 写入；需要设置模式的线路填写非空字符串，写入失败仍报错。串口、Modbus 参数和机器到 DI 的映射。仓库值不是现场通用值，启用机器须绑定互不重复的非负整数通道。
 - 开发验证使用独立配置与临时数据库，不对现场配置或数据库运行测试。可在启动前用绝对路径环境变量 `BELTVISION_CONFIG_DIR`、`BELTVISION_OCR_CONFIG` 指向操作者选择的独立配置。
 
-开发人员可使用独立 OCR 调试工具检查单张图片或文件夹的完整处理过程：`uv run python ocr_debug/debug_ocr_image.py --input "D:\images\test.bmp"`。工具会在 `ocr_debug/output/` 按原图、ROI、各道启用预处理、无字帧连通域标记、增强后边缘筛选、实际模型输入的顺序保存图片，并在 JSON 中记录无字帧统计和正式淘汰结果；每次运行会清理该目录中本工具生成的旧结果，文件夹模式还会生成 `summary.json`，不会写入正式数据库或证据目录；存在失败图片时命令行返回非零退出码。
+开发人员可使用独立 OCR 调试工具检查单张图片或文件夹的完整处理过程：`uv run python ocr_debug/debug_ocr_image.py --input "D:\images\test.bmp"`。工具会在 `ocr_debug/output/` 按原图、ROI、原始 ROI 无字帧标记、原始 ROI 边缘筛选、各道启用预处理、实际模型输入的顺序保存图片，并在 JSON 中记录无字帧统计和正式淘汰结果，调试图片即使命中过滤也继续执行增强和 OCR；每次运行会清理该目录中本工具生成的旧结果，文件夹模式还会生成 `summary.json`，不会写入正式数据库或证据目录；存在失败图片时命令行返回非零退出码。
 
 Windows 开发版可双击仓库根目录的 `start-desktop.cmd` 启动，或在仓库根目录执行：
 
@@ -94,7 +94,7 @@ Windows 开发版将 WebView2 的窗口缓存保存到项目 `runtime/desktop-we
 
 ## 当前边界与运维
 
-- 每次启动监测按配置创建常驻 OCR 子进程（未配置 `worker_count` 时为 1，最小值为 1），逐个初始化模型，每个模型初始化硬期限为 180 秒；全部就绪后才启动监测，日志输出 Worker 数量和 PID。图片按 Mono8、ROI、图像增强、无字帧连通域聚集筛选、左右边缘筛选的顺序准备，合格的增强图直接发送给 OCR Worker；无字帧筛选要求固定窗口内至少包含 4 个合格连通域，纯黑帧会被淘汰；ROI 准备或图像格式异常会直接使本轮 OCR 失败并上报。OCR Worker 排队不设固定失败期限，排队耗时仅用于诊断；积压沿用每机 `max_inflight_cycles` 限制。YAML 的 `ocr_result_timeout_ms` 和 AppConfig 缺省值当前均为 30000ms。该值从取得空闲 Worker 并开始 OCR 请求后计时，覆盖传输、全部图片推理和完整结果返回，超过会终止 OCR 并停止全部软件监测，须人工重新启动。该期限仍须按现场正常整轮耗时核定。
+- 每次启动监测按配置创建常驻 OCR 子进程（未配置 `worker_count` 时为 1，最小值为 1），逐个初始化模型，每个模型初始化硬期限为 180 秒；全部就绪后才启动监测，日志输出 Worker 数量和 PID。图片按 Mono8、ROI、无字帧连通域聚集筛选、左右边缘筛选、图像增强的顺序准备，被任一道筛选淘汰的图片跳过图像增强，合格的增强图直接发送给 OCR Worker；无字帧筛选要求固定窗口内至少包含 4 个合格连通域，纯黑帧会被淘汰；ROI 准备或图像格式异常会直接使本轮 OCR 失败并上报。OCR Worker 排队不设固定失败期限，排队耗时仅用于诊断；积压沿用每机 `max_inflight_cycles` 限制。YAML 的 `ocr_result_timeout_ms` 和 AppConfig 缺省值当前均为 30000ms。该值从取得空闲 Worker 并开始 OCR 请求后计时，覆盖传输、全部图片推理和完整结果返回，超过会终止 OCR 并停止全部软件监测，须人工重新启动。该期限仍须按现场正常整轮耗时核定。
 - 默认周期容量 2 是保守起始值，内存和持续换带负荷尚需真机验证。实体 STOP/CLOSE 不终止后台 OCR；界面正常停止监测沿用 `shutdown_timeout_ms` 排空，默认等待全部后台周期的总上限为 30 秒，提前完成即进入资源释放。已关闭的周期仍可提交，等待中的既有 OCR 周期仍可取得空闲 Worker，排空到期后中止全部 Worker。已经开始的图片、数据库和审计保存继续安全收尾，之后才关闭 SDK 与数据库，安全清理可能需要额外时间。系统故障、应用退出和初始化失败沿用原有清理流程，不进入该等待阶段。新轮取流与旧轮 JPG 编码并行的 MVS SDK 兼容性仍待真机验证。
 - **真实频率仪协议尚未接入**，当前每轮按间隔生成最多 3 条模拟读数，不能作为现场实测频率。
 - 图片数量只反映现存文件，不能证明证据完整；界面通过受鉴权的分页证据接口加载图片。Tauri“打开目录”只接受记录周期编号，由后端按已保存记录验证目录；浏览器不能直接打开本机文件夹。
