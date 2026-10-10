@@ -35,17 +35,16 @@ import numpy as np
 
 
 # 边缘检测范围
-EDGE_RATIO = 0.03  # 左右检测宽度比例；边缘文字漏检调大，范围过宽调小
-MIN_EDGE_WIDTH = 4  # 单侧最小检测宽度（像素）；通常不调整
+EDGE_RATIO = 0.4999  # 左右各检测图片宽度的 49.99%；想扩大范围就调大，缩小范围就调小
+MIN_EDGE_WIDTH = 4  # 单侧至少检测 4 像素宽；一般不用调
 
 # 亮度检测
-CONTRAST_THRESHOLD = 35  # 最小亮度差；纹理误检调大，暗淡文字漏检调小
+CONTRAST_THRESHOLD = 35  # 像素比周围亮多少才算有效；误检多调大，漏检文字调小，原值 35
 
 # 连通域筛选
-MIN_COMPONENT_HEIGHT = 6  # 连通域最小高度；噪点误检调大，小字符漏检调小
-MIN_COMPONENT_AREA_AT_1280 = 20  # 1280 宽图片的最小面积；噪声误检调大，小笔画漏检调小
-MIN_COMPONENT_AREA = 6  # 动态面积计算的最低限制；通常不调整
-MAX_WIDTH_HEIGHT_RATIO = 2.0  # 连通域最大宽高比；宽文字漏检调大，划痕误检调小
+MIN_COMPONENT_HEIGHT = 15  # 连通域至少 15 像素高；小噪点误检多调大，小文字漏检调小
+MIN_COMPONENT_AREA = 20  # 连通域最小面积（像素）；噪点误检调大，小文字漏检调小
+MAX_WIDTH_HEIGHT_RATIO = 1.3  # 连通域宽度最多是高度的 1.3 倍；横向条纹误检成文字时调小，较宽文字漏检时调大
 
 # 背景模糊
 MIN_BLUR_SIGMA = 2.0  # 最小高斯模糊强度；主要影响窄图，通常不调整
@@ -164,10 +163,8 @@ def analyze(
     sigma = max(MIN_BLUR_SIGMA, width / BLUR_WIDTH_DIVISOR)
     edge_width = max(MIN_EDGE_WIDTH, round(width * edge_ratio))
     min_height = MIN_COMPONENT_HEIGHT
-    min_area = max(
-        MIN_COMPONENT_AREA,
-        round(MIN_COMPONENT_AREA_AT_1280 * (width / 1280) ** 2),
-    )
+    min_area = MIN_COMPONENT_AREA
+
     halo = ceil(HALO_SIGMA_MULTIPLIER * sigma)
     if height < min_height and debug_path is None:
         return EdgeFilterResult(
