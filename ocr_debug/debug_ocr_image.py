@@ -485,9 +485,100 @@ def debug_single_image(
             },
             elapsed_ms=prepare_elapsed_ms,
         )
-        # 对 ROI 只执行一次图像增强，并保存每个增强阶段。
+
+        # 初始化调试步骤和阶段图片的连续编号。
         next_step_index = 1
         stage_file_index = 1
+
+        # 分析原始 ROI 中的疑似文字连通域。
+        no_text_started_at = perf_counter()
+        no_text_result: NoTextFilterResult = analyze_no_text_frame(roi_image)
+        no_text_elapsed_ms = (perf_counter() - no_text_started_at) * 1000
+
+        # 在原始 ROI 副本上绘制红色连通域框。
+        no_text_debug_image = (
+            cv2.cvtColor(roi_image, cv2.COLOR_GRAY2BGR)
+            if roi_image.ndim == 2
+            else roi_image.copy()
+        )
+        for box_x, box_y, box_width, box_height in no_text_result.boxes:
+            cv2.rectangle(
+                no_text_debug_image,
+                (box_x, box_y),
+                (box_x + box_width - 1, box_y + box_height - 1),
+                (0, 0, 255),
+                2,
+            )
+
+        # 绘制数量最多的连通域聚集窗口。
+        if no_text_result.cluster_window is not None:
+            window_x, window_y, window_width, window_height = (
+                no_text_result.cluster_window
+            )
+            cv2.rectangle(
+                no_text_debug_image,
+                (window_x, window_y),
+                (window_x + window_width - 1, window_y + window_height - 1),
+                (0, 255, 0),
+                2,
+            )
+
+        # 保存无字帧调试图片及真实检测统计。
+        next_step_index += 1
+        stage_file_index += 1
+        save_step(
+            result["steps"],
+            no_text_debug_image,
+            output_directory,
+            index=next_step_index,
+            file_index=stage_file_index,
+            name="no_text_filter",
+            parameters={
+                "min_cluster_component_count": MIN_CLUSTER_COMPONENT_COUNT,
+                "cluster_window_width": CLUSTER_WINDOW_WIDTH,
+                "cluster_window_height": CLUSTER_WINDOW_HEIGHT,
+            },
+            elapsed_ms=no_text_elapsed_ms,
+            result={
+                "implemented": True,
+                **no_text_result.to_dict(),
+            },
+        )
+
+        # 分析原始 ROI 的左右边缘并生成调试图片。
+        edge_started_at = perf_counter()
+        next_step_index += 1
+        stage_file_index += 1
+        edge_debug_path = output_directory / f"{stage_file_index:02d}_edge_filter.png"
+        edge_result: EdgeFilterResult = analyze(roi_image, debug_path=edge_debug_path)
+        edge_elapsed_ms = (perf_counter() - edge_started_at) * 1000
+        excluded = no_text_result.excluded or edge_result.excluded
+
+        # 保存边缘过滤步骤及真实检测结果。
+        edge_image = cv2.imdecode(
+            np.fromfile(str(edge_debug_path), dtype=np.uint8),
+            cv2.IMREAD_UNCHANGED,
+        )
+        save_step(
+            result["steps"],
+            edge_image,
+            output_directory,
+            index=next_step_index,
+            file_index=stage_file_index,
+            name="edge_filter",
+            parameters={
+                "edge_ratio": edge_result.edge_ratio,
+                "belt_y": list(edge_result.belt_y),
+                "edge_width": edge_result.edge_width,
+                "sigma": edge_result.sigma,
+                "min_height": edge_result.min_height,
+                "min_area": edge_result.min_area,
+                "halo": edge_result.halo,
+                "contrast_threshold": edge_result.contrast_threshold,
+            },
+            elapsed_ms=edge_elapsed_ms,
+            result=edge_result.to_dict(),
+        )
 
         def save_preprocess(step_index, step, stage_image, elapsed_ms):
             """保存一个预处理阶段及其真实耗时。
@@ -515,8 +606,14 @@ def debug_single_image(
                 elapsed_ms=elapsed_ms,
             )
 
-        processed = engine.preprocessor.process(roi_image, stage_callback=save_preprocess)
+        # 两道过滤完成后继续增强所有调试图片并保存增强阶段。
+        processed = engine.preprocessor.process(
+            roi_image,
+            stage_callback=save_preprocess,
+        )
         enhanced_image = processed.image
+
+        # 保存增强前 ROI 尺寸和完整坐标还原信息。
         metadata = {
             "roi_width": int(roi_image.shape[1]),
             "roi_height": int(roi_image.shape[0]),
@@ -532,82 +629,6 @@ def debug_single_image(
             "elapsed_ms": prepare_elapsed_ms,
             "metadata": metadata,
         }
-
-        # 分析增强图片中的疑似文字连通域，并绘制无字帧调试标记。
-        no_text_started_at = perf_counter()
-        no_text_result: NoTextFilterResult = analyze_no_text_frame(enhanced_image)
-        no_text_elapsed_ms = (perf_counter() - no_text_started_at) * 1000
-        no_text_debug_image = (
-            cv2.cvtColor(enhanced_image, cv2.COLOR_GRAY2BGR)
-            if enhanced_image.ndim == 2
-            else enhanced_image.copy()
-        )
-        for box_x, box_y, box_width, box_height in no_text_result.boxes:
-            cv2.rectangle(
-                no_text_debug_image,
-                (box_x, box_y),
-                (box_x + box_width - 1, box_y + box_height - 1),
-                (0, 0, 255),
-                2,
-            )
-        if no_text_result.cluster_window is not None:
-            window_x, window_y, window_width, window_height = (
-                no_text_result.cluster_window
-            )
-            cv2.rectangle(
-                no_text_debug_image,
-                (window_x, window_y),
-                (window_x + window_width - 1, window_y + window_height - 1),
-                (0, 255, 0),
-                2,
-            )
-        stage_file_index += 1
-        save_step(
-            result["steps"],
-            no_text_debug_image,
-            output_directory,
-            index=next_step_index + 1,
-            file_index=stage_file_index,
-            name="no_text_filter",
-            parameters={
-                "min_cluster_component_count": MIN_CLUSTER_COMPONENT_COUNT,
-                "cluster_window_width": CLUSTER_WINDOW_WIDTH,
-                "cluster_window_height": CLUSTER_WINDOW_HEIGHT,
-            },
-            elapsed_ms=no_text_elapsed_ms,
-            result={
-                "implemented": True,
-                **no_text_result.to_dict(),
-            },
-        )
-
-        edge_started_at = perf_counter()
-        stage_file_index += 1
-        edge_debug_path = output_directory / f"{stage_file_index:02d}_edge_filter.png"
-        edge_result: EdgeFilterResult = analyze(enhanced_image, debug_path=edge_debug_path)
-        edge_elapsed_ms = (perf_counter() - edge_started_at) * 1000
-        excluded = no_text_result.excluded or edge_result.excluded
-        edge_image = cv2.imdecode(np.fromfile(str(edge_debug_path), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
-        save_step(
-            result["steps"],
-            edge_image,
-            output_directory,
-            index=next_step_index + 2,
-            file_index=stage_file_index,
-            name="edge_filter",
-            parameters={
-                "edge_ratio": edge_result.edge_ratio,
-                "belt_y": list(edge_result.belt_y),
-                "edge_width": edge_result.edge_width,
-                "sigma": edge_result.sigma,
-                "min_height": edge_result.min_height,
-                "min_area": edge_result.min_area,
-                "halo": edge_result.halo,
-                "contrast_threshold": edge_result.contrast_threshold,
-            },
-            elapsed_ms=edge_elapsed_ms,
-            result=edge_result.to_dict(),
-        )
 
         # 保存即将传给后端的实际图片，调试路径继续执行 OCR 便于观察效果。
         model_input = enhanced_image

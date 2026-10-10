@@ -493,7 +493,7 @@ class TextRecognizer:
         )
 
     def _prepare_frame_for_ocr(self, frame: CycleFrame) -> PreparedOCRFrame | None:
-        """转换一帧、裁剪 ROI、增强图片并完成两项初筛。
+        """转换一帧、裁剪 ROI、完成两项初筛后增强图片。
 
         Args:
             frame: 待处理的原始周期帧。
@@ -518,17 +518,17 @@ class TextRecognizer:
         prepared_roi = prepare_roi(image, self.roi_config)
         roi_image = prepared_roi.image
 
-        # 对 ROI 执行一次图像增强。
+        # 先在未经增强的 ROI 上判断无字帧。
+        if is_no_text_frame(roi_image):
+            return None
+
+        # 再在未经增强的 ROI 上判断边缘文字。
+        if should_exclude(roi_image):
+            return None
+
+        # 只有通过两项初筛的 ROI 才执行一次图像增强。
         processed = self.preprocessor.process(roi_image)
         enhanced_image = processed.image
-
-        # 先判断增强图片是否为无字帧。
-        if is_no_text_frame(enhanced_image):
-            return None
-
-        # 再判断同一张增强图片是否包含边缘文字。
-        if should_exclude(enhanced_image):
-            return None
 
         # 保存增强图片、原始帧和完整坐标还原信息。
         return PreparedOCRFrame(
@@ -547,7 +547,7 @@ class TextRecognizer:
     def select_qualified_frames(
         self, frames: tuple[CycleFrame, ...]
     ) -> PreparedFrameSelection:
-        """按顺序完成 ROI 准备、图像增强、无字帧筛选和边缘文字筛选。
+        """按顺序完成 ROI 准备、无字帧筛选、边缘文字筛选和图像增强。
 
         Args:
             frames: 按采集顺序排列的原始周期帧。
