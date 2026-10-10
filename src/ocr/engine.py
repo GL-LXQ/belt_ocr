@@ -379,12 +379,16 @@ class BeltOCREngine:
         return processed.image, metadata
 
     def process_preprocessed_images(
-        self, preprocessed_images: list[tuple[np.ndarray, dict]]
+        self,
+        preprocessed_images: list[tuple[np.ndarray, dict]],
+        *,
+        batch_callback: Callable[..., None] | None = None,
     ) -> list[dict]:
         """对已经完成 ROI 裁剪和图像增强的图片执行批量推理和结果整理。
 
         Args:
             preprocessed_images: 每项包含增强图像和完整原图坐标还原元数据。
+            batch_callback: 可选批次回调，参数依次为批次编号、输入起始位置、批次结果、处理耗时毫秒和原始行结果。
 
         Returns:
             [
@@ -404,6 +408,7 @@ class BeltOCREngine:
             # 补齐批次尺寸后直接执行 PaddleOCR 推理。
             batch_images = self._pad_batch_images(batch_images)
             with self._lock:
+                batch_started_at = perf_counter()
                 raw_lines_list = self.backend.predict_batch(batch_images)
             if len(raw_lines_list) != len(batch):
                 raise RuntimeError(
@@ -412,10 +417,19 @@ class BeltOCREngine:
                 )
 
             # 按输入顺序还原坐标并整理每张图片的文字块。
-            results.extend(
+            batch_results = [
                 self._build_result(raw_lines, {**metadata, "source_path": None})
                 for raw_lines, (enhanced_image, metadata) in zip(raw_lines_list, batch)
-            )
+            ]
+            results.extend(batch_results)
+            if batch_callback is not None:
+                batch_callback(
+                    start_index // image_batch_size + 1,
+                    start_index,
+                    batch_results,
+                    (perf_counter() - batch_started_at) * 1000,
+                    raw_lines_list,
+                )
         return results
 
     @staticmethod

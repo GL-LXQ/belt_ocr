@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import re
 import shutil
 import sys
@@ -35,6 +36,7 @@ from src.ocr.types import OCRLine
 
 
 SUPPORTED_SUFFIXES = {".bmp", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
+logger = logging.getLogger("ocr_debug")
 
 
 def read_image(image_path: Path) -> np.ndarray:
@@ -410,6 +412,8 @@ def debug_single_image(
     engine: BeltOCREngine,
     output_directory: Path,
     image_index: int,
+    *,
+    defer_ocr: bool = False,
 ) -> dict[str, Any]:
     """执行单张图片的完整调试流程并保存 result.json。
 
@@ -418,6 +422,7 @@ def debug_single_image(
         engine: 已初始化且可复用的 OCR 引擎。
         output_directory: 当前图片的结果目录。
         image_index: 当前图片在输入列表中的稳定序号。
+        defer_ocr: 是否只完成预处理并把 OCR 留给批量阶段。
 
     Returns:
         返回示例：
@@ -555,10 +560,14 @@ def debug_single_image(
         excluded = no_text_result.excluded or edge_result.excluded
 
         # 保存边缘过滤步骤及真实检测结果。
-        edge_image = cv2.imdecode(
-            np.fromfile(str(edge_debug_path), dtype=np.uint8),
-            cv2.IMREAD_UNCHANGED,
-        )
+        if edge_debug_path.is_file():
+            edge_image = cv2.imdecode(
+                np.fromfile(str(edge_debug_path), dtype=np.uint8),
+                cv2.IMREAD_UNCHANGED,
+            )
+        else:
+            edge_image = roi_image.copy()
+            write_image(edge_debug_path, edge_image)
         save_step(
             result["steps"],
             edge_image,
@@ -638,30 +647,38 @@ def debug_single_image(
             **image_statistics(model_input),
         }
 
-        ocr_started_at = perf_counter()
-        with engine._lock:
-            raw_lines = predict_single_image(engine, model_input)
-        ocr_result = engine._build_result(raw_lines, metadata)
-        ocr_elapsed_ms = (perf_counter() - ocr_started_at) * 1000
-        lines = flatten_result_lines(ocr_result["blocks"])
-        draw_ocr_result(image, lines, output_directory / "ocr_result.png")
-        result["ocr"] = {
-            "executed": True,
-            "elapsed_ms": ocr_elapsed_ms,
-            "model_input": "model_input.png",
-            "result_image": "ocr_result.png",
-            "raw_lines": [
-                {
-                    "text": line.text,
-                    "confidence": float(line.confidence),
-                    "bbox": list(line.bbox),
-                }
-                for line in raw_lines
-            ],
-            "lines": lines,
-            "blocks": ocr_result["blocks"],
-            "line_count": len(lines),
-        }
+        if defer_ocr:
+            result["_ocr_context"] = {
+                "image": image,
+                "model_input": model_input,
+                "metadata": metadata,
+            }
+            logger.debug("图片%03d预处理完成，等待批量 OCR", image_index)
+        else:
+            ocr_started_at = perf_counter()
+            with engine._lock:
+                raw_lines = predict_single_image(engine, model_input)
+            ocr_result = engine._build_result(raw_lines, metadata)
+            ocr_elapsed_ms = (perf_counter() - ocr_started_at) * 1000
+            lines = flatten_result_lines(ocr_result["blocks"])
+            draw_ocr_result(image, lines, output_directory / "ocr_result.png")
+            result["ocr"] = {
+                "executed": True,
+                "elapsed_ms": ocr_elapsed_ms,
+                "model_input": "model_input.png",
+                "result_image": "ocr_result.png",
+                "raw_lines": [
+                    {
+                        "text": line.text,
+                        "confidence": float(line.confidence),
+                        "bbox": list(line.bbox),
+                    }
+                    for line in raw_lines
+                ],
+                "lines": lines,
+                "blocks": ocr_result["blocks"],
+                "line_count": len(lines),
+            }
     except Exception as error:
         # 保存已经完成的步骤和错误信息，单张失败不会阻断文件夹处理。
         error_message = f"{type(error).__name__}: {error}"
@@ -675,6 +692,7 @@ def debug_single_image(
     result["edge_filter"] = {"excluded": edge_result.excluded if "edge_result" in locals() else False}
     result["excluded"] = excluded
     result["elapsed_ms"] = (perf_counter() - started_at) * 1000
+    ocr_context = result.pop("_ocr_context", None)
     (output_directory / "result.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2, default=str),
         encoding="utf-8",
@@ -683,9 +701,13 @@ def debug_single_image(
         "success": error_message is None,
         "result_directory": output_directory.name,
         "excluded": excluded,
+        "no_text_excluded": bool(result["no_text_filter"].get("excluded", False)),
+        "edge_excluded": bool(result["edge_filter"].get("excluded", False)),
         "error": error_message,
         "elapsed_ms": result["elapsed_ms"],
         "image_index": image_index,
+        "_result_data": result,
+        "_ocr_context": ocr_context,
     }
 
 
@@ -694,6 +716,7 @@ def run_debug(
     output_root: str | Path | None = None,
     *,
     engine: BeltOCREngine | None = None,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     """处理单张图片或图片文件夹并生成调试汇总。
 
@@ -701,6 +724,7 @@ def run_debug(
         input_path: 单张图片路径或图片文件夹路径。
         output_root: 结果根目录，默认使用 ocr_debug/output。
         engine: 可选已初始化引擎，未传入时只创建一次并复用。
+        verbose: 是否输出并保存详细 DEBUG 日志。
 
     Returns:
         返回示例：
@@ -721,23 +745,177 @@ def run_debug(
     output_directory.mkdir(parents=True, exist_ok=True)
     clear_previous_outputs(output_directory)
 
+    # 每次运行重新建立文件处理器，避免重复注册导致日志重复输出。
+    log_path = output_directory / "debug.log"
+    for handler in logger.handlers[:]:
+        handler.close()
+        logger.removeHandler(handler)
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(logging.DEBUG if verbose else logging.INFO)
+    logger.addHandler(console_handler)
+    file_handler = logging.FileHandler(log_path, mode="w", encoding="utf-8")
+    file_handler.setLevel(logging.DEBUG)
+    logger.addHandler(file_handler)
+
     # 逐张生成独立目录，序号避免不同后缀的同名文件相互覆盖。
     started_at = perf_counter()
     image_results = []
     for image_index, path in enumerate(paths, start=1):
         directory_name = f"image_{image_index:03d}_{safe_output_name(path.stem)}"
-        image_results.append(
-            debug_single_image(path, engine, output_directory / directory_name, image_index)
+        logger.info("[%03d/%03d] %s | 开始预处理", image_index, len(paths), path.name)
+        item = debug_single_image(
+            path,
+            engine,
+            output_directory / directory_name,
+            image_index,
+            defer_ocr=True,
         )
+        image_results.append(item)
+        steps = item["_result_data"].get("steps", [])
+        roi_step = next((step for step in steps if step["name"] == "roi"), {})
+        no_text_step = next((step for step in steps if step["name"] == "no_text_filter"), {})
+        edge_step = next((step for step in steps if step["name"] == "edge_filter"), {})
+        preprocess_elapsed = sum(
+            step.get("elapsed_ms", 0.0)
+            for step in steps
+            if step["name"] not in {"original", "roi", "no_text_filter", "edge_filter"}
+        )
+        logger.info(
+            "[%03d/%03d] %s | ROI %sx%s %.1fms | 无字%s | 边缘%s | 增强%.1fms | %s",
+            image_index,
+            len(paths),
+            path.name,
+            roi_step.get("width", 0),
+            roi_step.get("height", 0),
+            roi_step.get("elapsed_ms", 0.0),
+            "淘汰" if item["no_text_excluded"] else "通过",
+            "淘汰" if item["edge_excluded"] else "通过",
+            preprocess_elapsed,
+            "正式流程不进入OCR" if item["excluded"] else "等待OCR",
+        )
+        if item["excluded"]:
+            logger.info("[%03d/%03d] %s | 正式流程已淘汰，仅调试识别", image_index, len(paths), path.name)
+        elif item["success"]:
+            logger.info("[%03d/%03d] %s | 等待 OCR", image_index, len(paths), path.name)
+
+    formal_items = [item for item in image_results if item["success"] and not item["excluded"]]
+    diagnostic_items = [item for item in image_results if item["success"] and item["excluded"]]
+    batch_records: list[dict[str, Any]] = []
+
+    def execute_batches(items: list[dict[str, Any]], batch_kind: str) -> float:
+        """执行一组图片的真实批量 OCR，并写回每张图片结果。"""
+        if not items:
+            return 0.0
+        prepared = [
+            (item["_ocr_context"]["model_input"], item["_ocr_context"]["metadata"])
+            for item in items
+        ]
+        total_elapsed = 0.0
+
+        def on_batch(batch_number, start_index, batch_results, elapsed_ms, raw_lines_list):
+            nonlocal total_elapsed
+            batch_items = items[start_index:start_index + len(batch_results)]
+            logger.info(
+                "[%s Batch %02d] 识别完成 | Batch处理耗时%.1fms | 共识别%d行",
+                batch_kind,
+                batch_number,
+                elapsed_ms,
+                sum(len(flatten_result_lines(result["blocks"])) for result in batch_results),
+            )
+            total_elapsed += elapsed_ms
+            batch_records.append({
+                "kind": batch_kind,
+                "batch_number": batch_number,
+                "image_indices": [item["image_index"] for item in batch_items],
+                "image_count": len(batch_items),
+                "elapsed_ms": elapsed_ms,
+            })
+            for item, batch_result, raw_lines in zip(batch_items, batch_results, raw_lines_list):
+                result = item["_result_data"]
+                lines = flatten_result_lines(batch_result["blocks"])
+                image = item["_ocr_context"]["image"]
+                output_directory_for_image = output_directory / item["result_directory"]
+                draw_ocr_result(image, lines, output_directory_for_image / "ocr_result.png")
+                result["ocr"] = {
+                    "executed": True,
+                    "elapsed_ms": None,
+                    "batch_elapsed_ms": elapsed_ms,
+                    "batch_number": batch_number,
+                    "batch_kind": batch_kind,
+                    "model_input": "model_input.png",
+                    "result_image": "ocr_result.png",
+                    "raw_lines": [
+                        {"text": line.text, "confidence": float(line.confidence), "bbox": list(line.bbox)}
+                        for line in raw_lines
+                    ],
+                    "lines": lines,
+                    "blocks": batch_result["blocks"],
+                    "line_count": len(lines),
+                }
+                (output_directory_for_image / "result.json").write_text(
+                    json.dumps(result, ensure_ascii=False, indent=2, default=str),
+                    encoding="utf-8",
+                )
+                logger.info(
+                    "图片%03d：%s",
+                    item["image_index"],
+                    "、".join(f'{line["text"]} ({line["confidence"]:.2f})' for line in lines) or "未识别到文字",
+                )
+
+        try:
+            batch_size = engine.config.ocr.image_batch_size
+            for start_index in range(0, len(items), batch_size):
+                batch_items = items[start_index:start_index + batch_size]
+                image_numbers = ",".join(f"{item['image_index']:03d}" for item in batch_items)
+                logger.info(
+                    "[%s Batch %02d] 开始识别 | 输入%d张 | 图片%s",
+                    batch_kind,
+                    start_index // batch_size + 1,
+                    len(batch_items),
+                    image_numbers,
+                )
+            engine.process_preprocessed_images(prepared, batch_callback=on_batch)
+        except Exception as error:
+            logger.exception("%s OCR 批次失败：%s", batch_kind, error)
+            for item in items:
+                item["success"] = False
+                item["error"] = f"{type(error).__name__}: {error}"
+                item["_result_data"]["error"] = item["error"]
+                (output_directory / item["result_directory"] / "result.json").write_text(
+                    json.dumps(item["_result_data"], ensure_ascii=False, indent=2, default=str),
+                    encoding="utf-8",
+                )
+        return total_elapsed
+
+    formal_elapsed = execute_batches(formal_items, "正式")
+    diagnostic_elapsed = execute_batches(diagnostic_items, "仅调试")
 
     # 汇总成功、失败、淘汰数量，并在文件夹模式保存 summary.json。
+    public_image_results = [
+        {key: value for key, value in item.items() if not key.startswith("_")}
+        for item in image_results
+    ]
     summary = {
         "total": len(paths),
         "success": sum(item["success"] for item in image_results),
         "failed": sum(not item["success"] for item in image_results),
         "excluded": sum(item["excluded"] for item in image_results),
+        "no_text_excluded_count": sum(item["no_text_excluded"] for item in image_results),
+        "edge_excluded_count": sum(item["edge_excluded"] for item in image_results),
         "elapsed_ms": (perf_counter() - started_at) * 1000,
-        "images": image_results,
+        "images": public_image_results,
+        "formal_qualified_count": len(formal_items),
+        "formal_ocr_batch_count": sum(record["kind"] == "正式" for record in batch_records),
+        "formal_ocr_elapsed_ms": formal_elapsed,
+        "formal_ocr_line_count": sum(
+            item["_result_data"].get("ocr", {}).get("line_count", 0) for item in formal_items
+        ),
+        "diagnostic_image_count": len(diagnostic_items),
+        "diagnostic_ocr_batch_count": sum(record["kind"] == "仅调试" for record in batch_records),
+        "batches": batch_records,
+        "debug_log": log_path.name,
     }
     summary.update({
         "total_images": summary["total"],
@@ -752,6 +930,9 @@ def run_debug(
             json.dumps(summary, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+    for handler in logger.handlers[:]:
+        handler.close()
+        logger.removeHandler(handler)
     return summary
 
 
@@ -770,8 +951,9 @@ def main() -> int:
     # uv run python ocr_debug/debug_ocr_image.py --input "C:\Users\meiwe\Desktop\images\debug\1.bmp"
     parser = argparse.ArgumentParser(description="运行独立 OCR 全流程调试工具")
     parser.add_argument("--input", required=True, help="单张图片或图片文件夹路径")
+    parser.add_argument("--verbose", action="store_true", help="输出 DEBUG 级别现场调试日志")
     args = parser.parse_args()
-    summary = run_debug(args.input)
+    summary = run_debug(args.input, verbose=args.verbose)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 1 if summary["failed"] else 0
 
