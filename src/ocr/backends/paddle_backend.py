@@ -111,7 +111,7 @@ class PaddleOCRBackend:
 
     @staticmethod
     def _crop_polygon(image: np.ndarray, polygon: np.ndarray) -> np.ndarray | None:
-        """按四边形透视裁剪文字区域并处理窄长方向。
+        """按 PaddleX 3.7.2 的四边形裁剪逻辑生成文字区域。
 
         Args:
             image: 来源增强图片。
@@ -120,33 +120,66 @@ class PaddleOCRBackend:
         Returns:
             np.ndarray | None  # 有效文字裁剪图，无效区域返回 None
         """
-        top_left, top_right, bottom_right, bottom_left = polygon
-        width = max(np.linalg.norm(top_right - top_left), np.linalg.norm(bottom_right - bottom_left))
-        height = max(np.linalg.norm(bottom_left - top_left), np.linalg.norm(bottom_right - top_right))
-        if width < 1 or height < 1:
+        if polygon.shape != (4, 2):
+            raise RuntimeError("PaddleOCR 检测框格式错误")
+
+        # 先用整数点计算检测框的最小外接旋转矩形。
+        bounding_box = cv2.minAreaRect(polygon.astype(np.int32))
+        rectangle_points = sorted(list(cv2.boxPoints(bounding_box)), key=lambda point: point[0])
+        if rectangle_points[1][1] > rectangle_points[0][1]:
+            index_a, index_d = 0, 1
+        else:
+            index_a, index_d = 1, 0
+        if rectangle_points[3][1] > rectangle_points[2][1]:
+            index_b, index_c = 2, 3
+        else:
+            index_b, index_c = 3, 2
+        ordered_points = np.array(
+            [rectangle_points[index_a], rectangle_points[index_b],
+             rectangle_points[index_c], rectangle_points[index_d]],
+            dtype=np.float32,
+        )
+
+        # 按官方整数截断规则确定透视变换后的尺寸。
+        target_width = int(max(np.linalg.norm(ordered_points[0] - ordered_points[1]),
+                               np.linalg.norm(ordered_points[2] - ordered_points[3])))
+        target_height = int(max(np.linalg.norm(ordered_points[0] - ordered_points[3]),
+                                np.linalg.norm(ordered_points[1] - ordered_points[2])))
+        if target_width < 1 or target_height < 1:
             return None
-        target_width, target_height = max(1, round(width)), max(1, round(height))
-        target = np.array([[0, 0], [target_width - 1, 0], [target_width - 1, target_height - 1],
-                           [0, target_height - 1]], dtype=np.float32)
-        warped = cv2.warpPerspective(image, cv2.getPerspectiveTransform(polygon, target),
-                                     (target_width, target_height), borderMode=cv2.BORDER_REPLICATE)
+
+        # 使用官方目标坐标、边界复制和三次插值执行透视裁剪。
+        target = np.float32([[0, 0], [target_width, 0], [target_width, target_height],
+                             [0, target_height]])
+        matrix = cv2.getPerspectiveTransform(ordered_points, target)
+        warped = cv2.warpPerspective(image, matrix, (target_width, target_height),
+                                     borderMode=cv2.BORDER_REPLICATE, flags=cv2.INTER_CUBIC)
         if warped.size == 0:
             return None
-        if warped.shape[0] > warped.shape[1] * 1.5:
-            warped = cv2.rotate(warped, cv2.ROTATE_90_CLOCKWISE)
+        if warped.shape[0] / warped.shape[1] >= 1.5:
+            warped = np.rot90(warped)
         return warped
 
     @staticmethod
     def _sort_polygons(polygons: list[np.ndarray]) -> list[np.ndarray]:
-        """按阅读顺序排列同一图片的文字框。
+        """按 PaddleX 3.7.2 的四边形排序规则排列文字框。
 
         Args:
             polygons: 未排序的四边形文字框。
 
         Returns:
-            list[np.ndarray]  # 按顶部坐标和左侧坐标排列的文字框
+            list[np.ndarray]  # 按官方规则排列的文字框
         """
-        return sorted(polygons, key=lambda item: (float(np.min(item[:, 1])), float(np.min(item[:, 0]))))
+        sorted_polygons = sorted(polygons, key=lambda item: (item[0][1], item[0][0]))
+        for index in range(len(sorted_polygons) - 1):
+            for compare_index in range(index, -1, -1):
+                current = sorted_polygons[compare_index]
+                following = sorted_polygons[compare_index + 1]
+                if abs(following[0][1] - current[0][1]) < 10 and following[0][0] < current[0][0]:
+                    sorted_polygons[compare_index], sorted_polygons[compare_index + 1] = following, current
+                else:
+                    break
+        return sorted_polygons
 
     def _detect_regions(self, images: list[np.ndarray]) -> list[TextRegion]:
         """检测当前图片批次并收集所有图片的文字区域。
