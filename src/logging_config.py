@@ -125,9 +125,27 @@ def configure_runtime_logging(log_directory: Path) -> DailyLogHandler:
 
     # 添加正式文件处理器，并写入本次启动记录。
     handler = DailyLogHandler(log_directory)
+    if logging.getLogger("src.text_recognizer").isEnabledFor(logging.DEBUG):
+        handler.setLevel(logging.DEBUG)
     root_logger.addHandler(handler)
     logging.getLogger(__name__).info("已启用正式运行日志，目录：%s", log_directory)
     return handler
+
+
+def configure_ocr_frame_debug(enabled: bool) -> None:
+    """切换 OCR 逐帧 DEBUG 日志及正式文件接收级别。
+
+    Args:
+        enabled: 是否开启 OCR 逐帧调试日志。
+
+    Returns:
+        None  # OCR 日志器和正式文件处理器已按开关设置级别
+    """
+    ocr_logger = logging.getLogger("src.text_recognizer")
+    ocr_logger.setLevel(logging.DEBUG if enabled else logging.NOTSET)
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, DailyLogHandler):
+            handler.setLevel(logging.DEBUG if enabled else logging.INFO)
 
 
 def summarize_log_reason(reason: object) -> str:

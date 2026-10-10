@@ -1,5 +1,5 @@
 ocr:
-  worker_count: 3
+  worker_count: 6
   device: gpu:0
   detection_model: PP-OCRv6_medium_det
   recognition_model: PP-OCRv6_medium_rec
@@ -71,6 +71,9 @@ preprocess:
   debug:
     save_images: false
     output_dir: ./debug
+logging:
+  # 开启后输出每张图片的 ROI、过滤和增强 DEBUG 日志。
+  frame_debug: false
 grouping:
   horizontal_overlap_ratio: 0.3
   center_x_tolerance_ratio: 0.45

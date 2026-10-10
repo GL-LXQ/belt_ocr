@@ -27,7 +27,7 @@ from src.camera.hikrobot_sdk import CameraFrame, MvsError
 from src.models import Cycle, CycleFrame, RuntimeEvent, PublishEvent
 from src.async_utils import run_blocking_operation
 from src.ocr.process import OcrAbortedError, OcrProcessError
-from src.text_recognizer import OCRProcessingError, TextRecognizer
+from src.text_recognizer import OCRProcessingError, FrameProcessingStats, TextRecognizer
 from src.database import Database
 from src.repo.cycle_record_repo import CommitIntegrityConflictError, CycleRecord
 
@@ -1588,6 +1588,32 @@ class MachineRuntime:
             # 图片准备完成后清空原始 frames 引用。
             frames = ()
 
+            # 图片准备完成后输出本周期各阶段的真实数量和累计耗时。
+            processing_stats = getattr(qualified_frames, "stats", None) or FrameProcessingStats(len(cycle_frames))
+            logger.info(
+                "图片处理完成 machine_id=%s cycle_id=%s\n"
+                "  采集图片：%s 张\n"
+                "  ROI裁剪后：%s 张，耗时 %.0f ms\n"
+                "  无字帧过滤后剩余：%s 张，耗时 %.0f ms\n"
+                "  边缘文字过滤后剩余：%s 张，耗时 %.0f ms\n"
+                "  图像增强完成：%s 张，耗时 %.0f ms\n"
+                "  最终送入OCR：%s 张\n"
+                "  图片处理总耗时：%.0f ms",
+                cycle.machine_id,
+                cycle.cycle_id,
+                processing_stats.raw_frame_count,
+                processing_stats.roi_frame_count,
+                processing_stats.roi_elapsed_ms,
+                processing_stats.no_text_remaining_count,
+                processing_stats.no_text_elapsed_ms,
+                processing_stats.edge_remaining_count,
+                processing_stats.edge_elapsed_ms,
+                processing_stats.enhanced_count,
+                processing_stats.enhancement_elapsed_ms,
+                processing_stats.enhanced_count,
+                processing_stats.preparation_elapsed_ms,
+            )
+
             # 图片准备完成后，再确认当前周期仍在运行。
             if cycle.state != CycleState.RUNNING:
                 return
@@ -1609,15 +1635,6 @@ class MachineRuntime:
             else:
                 # 记录开始 OCR 排队的时间，用于统计实际等待时长。
                 wait_started = time.monotonic()
-
-                # 记录准备完成的图片数量和等待 OCR 的处理去向。
-                logger.info(
-                    "图片准备完成，等待OCR处理 machine_id=%s cycle_id=%s，采集 %s 张，合格 %s 张",
-                    cycle.machine_id,
-                    cycle.cycle_id,
-                    len(cycle_frames),
-                    len(qualified_frames),
-                )
 
                 # 等待空闲 OCR Worker。
                 async with self.text_recognizer.acquire_ocr_access() as ocr_process:

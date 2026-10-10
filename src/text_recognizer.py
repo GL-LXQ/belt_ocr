@@ -8,6 +8,7 @@ import time
 from collections import defaultdict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -15,8 +16,9 @@ import cv2
 
 from src.models import CycleFrame, OCRResult
 from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
-from src.ocr.belt_edge_filter import should_exclude
-from src.ocr.belt_no_text_filter import is_no_text_frame
+from src.logging_config import configure_ocr_frame_debug
+from src.ocr.belt_edge_filter import analyze as analyze_edge_filter
+from src.ocr.belt_no_text_filter import MIN_CLUSTER_COMPONENT_COUNT, analyze_no_text_frame
 from src.ocr.config import load_config
 from src.ocr.process import OcrProcess
 from src.ocr.preprocess import ImagePreprocessor
@@ -32,6 +34,22 @@ class OCRProcessingError(Exception):
     """表示本轮 OCR 处理过程中发生了可识别的处理错误。"""
 
 
+@dataclass
+class FrameProcessingStats:
+    """保存一个周期图片准备阶段的数量和耗时。"""
+
+    raw_frame_count: int
+    roi_frame_count: int = 0
+    no_text_remaining_count: int = 0
+    edge_remaining_count: int = 0
+    enhanced_count: int = 0
+    roi_elapsed_ms: float = 0.0
+    no_text_elapsed_ms: float = 0.0
+    edge_elapsed_ms: float = 0.0
+    enhancement_elapsed_ms: float = 0.0
+    preparation_elapsed_ms: float = 0.0
+
+
 class PreparedFrameSelection(tuple):
     """保存原始合格帧和按相同顺序准备好的增强帧。"""
 
@@ -39,18 +57,21 @@ class PreparedFrameSelection(tuple):
         cls,
         frames: tuple[CycleFrame, ...],
         prepared_frames: tuple[PreparedOCRFrame, ...],
+        stats: FrameProcessingStats | None = None,
     ) -> "PreparedFrameSelection":
         """创建同时保存原始帧和增强帧的选择结果。
 
         Args:
             frames: 按采集顺序排列的原始合格帧。
             prepared_frames: 与原始合格帧一一对应的增强帧。
+            stats: 当前周期的图片准备统计，可选。
 
         Returns:
             PreparedFrameSelection(...)  # 带有原始帧和增强帧的选择结果
         """
         instance = super().__new__(cls, frames)
         instance.prepared_frames = tuple(prepared_frames)
+        instance.stats = stats
         return instance
 
 
@@ -85,6 +106,9 @@ class TextRecognizer:
         self.ocr_config_path = ocr_config_path or Path(__file__).resolve().parent / "ocr" / "config.yaml"
         config = load_config(self.ocr_config_path)
         self.roi_config = config.roi
+        logging_config = getattr(config, "logging", None)
+        self.frame_debug_enabled = bool(getattr(logging_config, "frame_debug", False))
+        configure_ocr_frame_debug(self.frame_debug_enabled)
 
         # 复用图像增强器，不在本进程加载 OCR 模型。
         self.preprocessor = ImagePreprocessor(config.preprocess)
@@ -296,6 +320,7 @@ class TextRecognizer:
         # 本轮没有采集到图片时直接报错。
         if not frames:
             raise ValueError(f"cycle_id={cycle_id} 本轮没有采集到任何帧。")
+        preparation_started_at = time.perf_counter()
 
         # 逐帧补充周期、采集 ID 和时间信息。
         cycle_frames = []
@@ -319,6 +344,10 @@ class TextRecognizer:
         # 筛选需要进入 OCR 的周期帧。
         cycle_frames = tuple(cycle_frames)
         qualified_frames = self.select_qualified_frames(cycle_frames)
+        if qualified_frames.stats is not None:
+            qualified_frames.stats.preparation_elapsed_ms = (
+                time.perf_counter() - preparation_started_at
+            ) * 1000
         return cycle_frames, qualified_frames
 
     def create_no_qualified_frames_result(
@@ -492,11 +521,18 @@ class TextRecognizer:
             recognized_confidences=recognized_confidences,
         )
 
-    def _prepare_frame_for_ocr(self, frame: CycleFrame) -> PreparedOCRFrame | None:
+    def _prepare_frame_for_ocr(
+        self,
+        frame: CycleFrame,
+        frame_index: int = 1,
+        stats: FrameProcessingStats | None = None,
+    ) -> PreparedOCRFrame | None:
         """转换一帧、裁剪 ROI、完成两项初筛后增强图片。
 
         Args:
             frame: 待处理的原始周期帧。
+            frame_index: 本轮原始图片顺序编号。
+            stats: 当前周期的图片处理统计对象。
 
         Returns:
             PreparedOCRFrame(
@@ -513,21 +549,122 @@ class TextRecognizer:
             )
             None  # 图片被无字帧或边缘文字规则淘汰
         """
+        stats = stats or FrameProcessingStats(raw_frame_count=1)
+        debug_enabled = getattr(self, "frame_debug_enabled", False)
+        debug_lines = [f"第{frame_index:03d}张图片 frame_id={frame.frame_id}"] if debug_enabled else None
+
         # 将原始 Mono8 帧转为灰度数组并裁剪一次 ROI。
-        image = convert_mono8_frame_to_array(frame.camera_frame)
-        prepared_roi = prepare_roi(image, self.roi_config)
+        roi_started_at = time.perf_counter()
+        try:
+            image = convert_mono8_frame_to_array(frame.camera_frame)
+            prepared_roi = prepare_roi(image, self.roi_config)
+        except (ValueError, cv2.error) as error:
+            logger.error(
+                "图片准备失败 cycle_id=%s 图片：第%03d张 frame_id=%s 失败阶段：ROI裁剪 原因：%s",
+                frame.cycle_id,
+                frame_index,
+                frame.frame_id,
+                error,
+            )
+            raise
+        roi_elapsed_ms = (time.perf_counter() - roi_started_at) * 1000
+        stats.roi_frame_count += 1
+        stats.roi_elapsed_ms += roi_elapsed_ms
         roi_image = prepared_roi.image
+        if debug_enabled:
+            debug_lines.append(
+                f"ROI裁剪：完成，{roi_image.shape[1]}×{roi_image.shape[0]}，耗时 {roi_elapsed_ms:.2f} ms"
+            )
 
-        # 先在未经增强的 ROI 上判断无字帧。
-        if is_no_text_frame(roi_image):
+        # 在未经增强的 ROI 上执行无字帧分析，并复用分析结果。
+        no_text_started_at = time.perf_counter()
+        try:
+            no_text_result = analyze_no_text_frame(roi_image)
+        except (ValueError, cv2.error) as error:
+            logger.error(
+                "图片准备失败 cycle_id=%s 图片：第%03d张 frame_id=%s 失败阶段：无字帧过滤 原因：%s",
+                frame.cycle_id,
+                frame_index,
+                frame.frame_id,
+                error,
+            )
+            raise
+        no_text_elapsed_ms = (time.perf_counter() - no_text_started_at) * 1000
+        stats.no_text_elapsed_ms += no_text_elapsed_ms
+        if no_text_result.excluded:
+            if debug_enabled:
+                debug_lines.extend([
+                    f"无字帧过滤：淘汰，耗时 {no_text_elapsed_ms:.2f} ms",
+                    (
+                        f"原因：合格连通域 {no_text_result.component_count} 个，最大聚集区域内疑似字符 "
+                        f"{no_text_result.max_cluster_count} 个，要求至少 {MIN_CLUSTER_COMPONENT_COUNT} 个",
+                    ),
+                    "处理结果：已过滤，不进入OCR",
+                ])
+                logger.debug("\n".join(debug_lines))
             return None
+        stats.no_text_remaining_count += 1
+        if debug_enabled:
+            debug_lines.append(
+                f"无字帧过滤：通过，合格连通域 {no_text_result.component_count} 个，"
+                f"疑似字符聚集 {no_text_result.max_cluster_count} 个，耗时 {no_text_elapsed_ms:.2f} ms"
+            )
 
-        # 再在未经增强的 ROI 上判断边缘文字。
-        if should_exclude(roi_image):
+        # 在未经增强的 ROI 上执行边缘文字分析，并复用分析结果。
+        edge_started_at = time.perf_counter()
+        try:
+            edge_result = analyze_edge_filter(roi_image)
+        except (ValueError, cv2.error) as error:
+            logger.error(
+                "图片准备失败 cycle_id=%s 图片：第%03d张 frame_id=%s 失败阶段：边缘文字过滤 原因：%s",
+                frame.cycle_id,
+                frame_index,
+                frame.frame_id,
+                error,
+            )
+            raise
+        edge_elapsed_ms = (time.perf_counter() - edge_started_at) * 1000
+        stats.edge_elapsed_ms += edge_elapsed_ms
+        if edge_result.excluded:
+            if debug_enabled:
+                side = "左侧" if edge_result.left_hits else "右侧"
+                hit_count = edge_result.left_hits or edge_result.right_hits
+                debug_lines.extend([
+                    f"边缘文字过滤：淘汰，耗时 {edge_elapsed_ms:.2f} ms",
+                    f"原因：{side}边缘发现 {hit_count} 处疑似文字，检测宽度 {edge_result.edge_width} 像素",
+                    "处理结果：已过滤，不进入OCR",
+                ])
+                logger.debug("\n".join(debug_lines))
             return None
+        stats.edge_remaining_count += 1
+        if debug_enabled:
+            debug_lines.append(
+                f"边缘文字过滤：通过，左侧命中 {edge_result.left_hits} 处，右侧命中 "
+                f"{edge_result.right_hits} 处，检测宽度 {edge_result.edge_width} 像素，耗时 {edge_elapsed_ms:.2f} ms"
+            )
 
         # 只有通过两项初筛的 ROI 才执行一次图像增强。
-        processed = self.preprocessor.process(roi_image)
+        enhancement_started_at = time.perf_counter()
+        try:
+            processed = self.preprocessor.process(roi_image)
+        except (ValueError, cv2.error) as error:
+            logger.error(
+                "图片准备失败 cycle_id=%s 图片：第%03d张 frame_id=%s 失败阶段：图像增强 原因：%s",
+                frame.cycle_id,
+                frame_index,
+                frame.frame_id,
+                error,
+            )
+            raise
+        enhancement_elapsed_ms = (time.perf_counter() - enhancement_started_at) * 1000
+        stats.enhanced_count += 1
+        stats.enhancement_elapsed_ms += enhancement_elapsed_ms
+        if debug_enabled:
+            debug_lines.extend([
+                f"图像增强：完成，耗时 {enhancement_elapsed_ms:.2f} ms",
+                "处理结果：进入OCR",
+            ])
+            logger.debug("\n".join(debug_lines))
         enhanced_image = processed.image
 
         # 保存增强图片、原始帧和完整坐标还原信息。
@@ -558,11 +695,13 @@ class TextRecognizer:
                 prepared_frames=(prepared_frame,),  # 与合格帧对应的增强帧
             )
         """
+        stats = FrameProcessingStats(raw_frame_count=len(frames))
+        preparation_started_at = time.perf_counter()
         qualified_frames: list[CycleFrame] = []
         prepared_frames: list[PreparedOCRFrame] = []
-        for frame in frames:
+        for frame_index, frame in enumerate(frames, start=1):
             try:
-                prepared_frame = self._prepare_frame_for_ocr(frame)
+                prepared_frame = self._prepare_frame_for_ocr(frame, frame_index, stats)
             except (ValueError, cv2.error) as error:
                 raise OCRProcessingError(
                     f"图片准备失败 frame_id={frame.frame_id}：{error}"
@@ -571,7 +710,8 @@ class TextRecognizer:
                 continue
             qualified_frames.append(frame)
             prepared_frames.append(prepared_frame)
-        return PreparedFrameSelection(tuple(qualified_frames), tuple(prepared_frames))
+        stats.preparation_elapsed_ms = (time.perf_counter() - preparation_started_at) * 1000
+        return PreparedFrameSelection(tuple(qualified_frames), tuple(prepared_frames), stats)
 
     def recognize_images(
         self,
