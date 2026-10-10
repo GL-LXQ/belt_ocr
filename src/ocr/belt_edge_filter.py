@@ -6,6 +6,51 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+"""
+输入 ROI 灰度图像
+        ↓
+1. 根据 EDGE_RATIO 确定左右边缘检测范围
+   例如 1280 × 0.03 ≈ 38 像素
+        ↓
+2. 对边缘区域进行高斯模糊
+        ↓
+3. 原始区域减去模糊区域
+   得到局部亮度差
+        ↓
+4. 判断亮度差是否大于 35
+   只保留满足条件的亮色像素
+        ↓
+5. 查找相互连接的亮色像素
+   形成连通域
+        ↓
+6. 检查每个连通域
+   ├── 高度 >= MIN_COMPONENT_HEIGHT
+   ├── 面积 >= min_area
+   └── 宽度 <= 高度 × 2
+        ↓
+7. 只要有一个连通域满足全部条件
+   → 认为存在疑似边缘文字
+   → 过滤整张图片
+"""
+
+
+# 边缘检测范围
+EDGE_RATIO = 0.03  # 左右检测宽度比例；边缘文字漏检调大，范围过宽调小
+MIN_EDGE_WIDTH = 4  # 单侧最小检测宽度（像素）；通常不调整
+
+# 亮度检测
+CONTRAST_THRESHOLD = 35  # 最小亮度差；纹理误检调大，暗淡文字漏检调小
+
+# 连通域筛选
+MIN_COMPONENT_HEIGHT = 6  # 连通域最小高度；噪点误检调大，小字符漏检调小
+MIN_COMPONENT_AREA_AT_1280 = 20  # 1280 宽图片的最小面积；噪声误检调大，小笔画漏检调小
+MIN_COMPONENT_AREA = 6  # 动态面积计算的最低限制；通常不调整
+MAX_WIDTH_HEIGHT_RATIO = 2.0  # 连通域最大宽高比；宽文字漏检调大，划痕误检调小
+
+# 背景模糊
+MIN_BLUR_SIGMA = 2.0  # 最小高斯模糊强度；主要影响窄图，通常不调整
+BLUR_WIDTH_DIVISOR = 160  # 模糊强度计算系数；调大减弱模糊，调小增强模糊
+HALO_SIGMA_MULTIPLIER = 5  # 模糊额外取样宽度倍数；取样不足时调大，通常不调整
 
 
 @dataclass
@@ -43,7 +88,7 @@ class EdgeFilterResult:
                     "edge_ratio": 0.03,  # 边缘区域比例
                     "edge_width": 4,  # 单侧边缘宽度
                     "sigma": 2.0,  # 高斯模糊参数
-                    "min_height": 4,  # 最小字符高度
+                    "min_height": 6,  # 最小字符高度
                     "min_area": 6,  # 最小连通域面积
                     "halo": 10,  # 边缘扩展宽度
                     "contrast_threshold": 35,  # 亮度差阈值
@@ -73,7 +118,7 @@ class EdgeFilterResult:
 def analyze(
     image: np.ndarray,
     *,
-    edge_ratio: float = 0.03,
+    edge_ratio: float = EDGE_RATIO,
     belt_y: tuple[int, int] | None = None,
     debug_path: str | Path | None = None,
 ) -> EdgeFilterResult:
@@ -95,7 +140,7 @@ def analyze(
                 edge_ratio=0.03,  # 边缘区域比例
                 edge_width=4,  # 单侧边缘宽度
                 sigma=2.0,  # 高斯模糊参数
-                min_height=4,  # 最小字符高度
+                min_height=6,  # 最小字符高度
                 min_area=6,  # 最小连通域面积
                 halo=10,  # 边缘扩展宽度
                 left_hits=0,  # 左侧命中数量
@@ -116,11 +161,14 @@ def analyze(
 
     # 按图像尺寸计算边缘文字检测参数。
     band = gray[top:bottom]
-    sigma = max(2.0, width / 160)
-    edge_width = max(4, round(width * edge_ratio))
-    min_height = max(4, round(height * 0.006))
-    min_area = max(6, round(20 * (width / 1280) ** 2))
-    halo = ceil(5 * sigma)
+    sigma = max(MIN_BLUR_SIGMA, width / BLUR_WIDTH_DIVISOR)
+    edge_width = max(MIN_EDGE_WIDTH, round(width * edge_ratio))
+    min_height = MIN_COMPONENT_HEIGHT
+    min_area = max(
+        MIN_COMPONENT_AREA,
+        round(MIN_COMPONENT_AREA_AT_1280 * (width / 1280) ** 2),
+    )
+    halo = ceil(HALO_SIGMA_MULTIPLIER * sigma)
     if height < min_height and debug_path is None:
         return EdgeFilterResult(
             excluded=False,
@@ -133,7 +181,7 @@ def analyze(
             min_height=min_height,
             min_area=min_area,
             halo=halo,
-            contrast_threshold=35,
+            contrast_threshold=CONTRAST_THRESHOLD,
             left_hits=0,
             right_hits=0,
             boxes=[],
@@ -149,7 +197,7 @@ def analyze(
         blurred = cv2.GaussianBlur(region, (0, 0), sigma)
         contrast = cv2.subtract(region, blurred)
         edge = contrast[:, :edge_width] if left else contrast[:, -edge_width:]
-        side = np.uint8(edge > 35)
+        side = np.uint8(edge > CONTRAST_THRESHOLD)
         offset = 0 if left else width - edge_width
         if debug is not None:
             debug_side = debug[top:bottom, offset:offset + edge_width]
@@ -160,7 +208,7 @@ def analyze(
             if (
                 component_area >= min_area
                 and component_height >= min_height
-                and component_width <= 2 * component_height
+                and component_width <= MAX_WIDTH_HEIGHT_RATIO * component_height
             ):
                 side_boxes.append([
                     int(offset + component_x),
@@ -180,7 +228,7 @@ def analyze(
                 min_height=min_height,
                 min_area=min_area,
                 halo=halo,
-                contrast_threshold=35,
+                contrast_threshold=CONTRAST_THRESHOLD,
                 left_hits=len(side_boxes) if left else 0,
                 right_hits=len(side_boxes) if not left else 0,
                 boxes=[side_boxes[0]],
@@ -219,7 +267,7 @@ def analyze(
         min_height=min_height,
         min_area=min_area,
         halo=halo,
-        contrast_threshold=35,
+        contrast_threshold=CONTRAST_THRESHOLD,
         left_hits=left_hits,
         right_hits=right_hits,
         boxes=boxes,
@@ -229,7 +277,7 @@ def analyze(
 def should_exclude(
     image: np.ndarray,
     *,
-    edge_ratio: float = 0.03,
+    edge_ratio: float = EDGE_RATIO,
     belt_y: tuple[int, int] | None = None,
     debug_path: str | Path | None = None,
 ) -> bool:

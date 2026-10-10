@@ -717,7 +717,7 @@ def main() -> int:
             0  # 所有图片处理成功
             1  # 至少一张图片处理失败
     """
-    # 工具只保留输入参数，输出目录和配置遵循项目约定。
+    # 工具只保留输入参数，输出目录和配置遵循项目约定。 uv run python ocr_debug/debug_ocr_image.py --input "C:\Users\meiwe\Desktop\images\debug\1.bmp"
     parser = argparse.ArgumentParser(description="运行独立 OCR 全流程调试工具")
     parser.add_argument("--input", required=True, help="单张图片或图片文件夹路径")
     args = parser.parse_args()
