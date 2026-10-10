@@ -458,7 +458,7 @@ def debug_single_image(
             roi_image,
             output_directory,
             index=1,
-            file_index=2,
+            file_index=1,
             name="roi",
             parameters={
                 "enabled": engine.config.roi.enabled,
@@ -499,14 +499,15 @@ def debug_single_image(
         )
 
         edge_started_at = perf_counter()
+        edge_debug_path = output_directory / "02_edge_filter.png"
         edge_result: EdgeFilterResult = analyze(
             roi_image,
-            debug_path=output_directory / "01_edge_filter.png",
+            debug_path=edge_debug_path,
         )
         edge_elapsed_ms = (perf_counter() - edge_started_at) * 1000
         excluded = black_excluded or edge_result.excluded
         edge_image = cv2.imdecode(
-            np.fromfile(str(output_directory / "01_edge_filter.png"), dtype=np.uint8),
+            np.fromfile(str(edge_debug_path), dtype=np.uint8),
             cv2.IMREAD_UNCHANGED,
         )
         save_step(
@@ -514,7 +515,7 @@ def debug_single_image(
             edge_image,
             output_directory,
             index=3,
-            file_index=1,
+            file_index=2,
             name="edge_filter",
             parameters={
                 "edge_ratio": edge_result.edge_ratio,
