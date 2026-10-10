@@ -296,10 +296,6 @@ class RuntimeHost:
             # 发布本次启动的初始状态。
             self.stop_requested.clear()
             self.loop = asyncio.get_running_loop()
-            try:
-                self.gpu_memory_monitor.start_sampling()
-            except Exception as error:
-                logger.warning("GPU 显存峰值采样启动失败：%s", summarize_log_reason(error))
             self.publish_snapshot()
 
             # 启动后台监测任务并登记取消后的恢复回调。
@@ -317,10 +313,6 @@ class RuntimeHost:
             None  # 尚未创建工作线程的取消请求恢复为停止状态
         """
         if task.cancelled() and self.task is task:
-            try:
-                self.gpu_memory_monitor.stop_sampling()
-            except Exception as error:
-                logger.warning("GPU 显存峰值采样清理失败：%s", summarize_log_reason(error))
             self.task = None
             self.status = "stopped"
             self.publish_snapshot()
@@ -405,9 +397,15 @@ class RuntimeHost:
         Returns:
             None  # 监测已终止，结果写入最终快照
         """
-        # 在独立线程运行监测主流程。
-        worker = asyncio.get_running_loop().run_in_executor(None, self.run_runtime_thread)
         try:
+            # 在提交运行线程前启动显存采样，覆盖模型加载阶段。
+            try:
+                self.gpu_memory_monitor.start_sampling()
+            except Exception as error:
+                logger.warning("GPU 显存峰值采样启动失败：%s", summarize_log_reason(error))
+
+            # 在独立线程运行监测主流程。
+            worker = asyncio.get_running_loop().run_in_executor(None, self.run_runtime_thread)
             while True:
                 try:
                     # 等待监测线程结束，取消外层任务不会中断线程。
@@ -431,10 +429,20 @@ class RuntimeHost:
                 self.failure_summary = summarize_failure(error)
         finally:
             # 运行线程完成资源清理后停止显存采样并保留峰值。
-            try:
-                self.gpu_memory_monitor.stop_sampling()
-            except Exception as error:
-                logger.warning("GPU 显存峰值采样清理失败：%s", summarize_log_reason(error))
+            stop_sampling_task = asyncio.create_task(
+                asyncio.to_thread(self.gpu_memory_monitor.stop_sampling),
+                name="beltvision-gpu-memory-stop",
+            )
+            while True:
+                try:
+                    await asyncio.shield(stop_sampling_task)
+                    break
+                except asyncio.CancelledError:
+                    # 外层任务取消时仍要等待采样线程实际退出。
+                    continue
+                except Exception as error:
+                    logger.warning("GPU 显存峰值采样清理失败：%s", summarize_log_reason(error))
+                    break
 
             # 根据最终故障状态标记监测已停止或失败。
             self.status = "failed" if self.failure else "stopped"
