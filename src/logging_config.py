@@ -30,6 +30,8 @@ def format_log_prefix(machine_id=None, cycle_id=None, scope="系统") -> str:
     if machine_id is not None and machine_id != "":
         cycle_suffix = f"·{cycle_id[:8]}" if cycle_id else ""
         return f"【机{machine_id}{cycle_suffix}】"
+    if cycle_id:
+        return f"【周期{cycle_id[:8]}】"
     return f"【{scope}】"
 
 
@@ -68,15 +70,16 @@ class RuntimeLogFormatter(logging.Formatter):
         machine_id = getattr(record, "machine_id", None)
         cycle_id = getattr(record, "cycle_id", None)
 
-        # 从既有日志参数中提取身份，避免要求业务模块改动日志调用方式。
-        machine_match = re.search(r"(?:^|\s)machine_id=([^\s,，]+)", message)
-        cycle_match = re.search(r"(?:^|\s)cycle_id=([^\s,，]+)", message)
-        if machine_id is None and machine_match:
-            machine_id = machine_match.group(1)
-        if cycle_id is None and cycle_match:
-            cycle_id = cycle_match.group(1)
-        message = re.sub(r"\s*machine_id=[^\s,，]+", "", message)
-        message = re.sub(r"\s*cycle_id=[^\s,，]+", "", message)
+        # 从既有日志参数中提取身份，兼容空格和中英文逗号分隔。
+        identity_pattern = re.compile(r"(?:^|[\s,，])(?P<name>machine_id|cycle_id)=(?P<value>[^\s,，]+)")
+        identity_matches = list(identity_pattern.finditer(message))
+        for identity_match in identity_matches:
+            if identity_match.group("name") == "machine_id" and machine_id is None:
+                machine_id = identity_match.group("value")
+            if identity_match.group("name") == "cycle_id" and cycle_id is None:
+                cycle_id = identity_match.group("value")
+        message = identity_pattern.sub("", message)
+        message = re.sub(r"([，,])\s*([，,])", r"\1", message)
 
         # 按明确身份或模块范围生成唯一前缀。
         scope = getattr(record, "log_scope", "系统")

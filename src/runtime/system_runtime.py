@@ -764,14 +764,18 @@ class SystemRuntime:
                     # 启动首读直接初始化机器复位标志。
                     machine.apply_io_baseline(current_state)
 
-                # 记录本机 DI 初始状态。
-                logger.info(
-                    "DI初始状态已确认，本次不触发启动或关闭 machine_id=%s channel=%s state=%s，%s",
-                    machine_id,
-                    channel,
-                    "OPEN" if current_state else "CLOSED",
-                    "等待现场关闭复位" if current_state else "无需等待现场关闭复位",
-                )
+                # 记录需要现场操作的初始状态。
+                if current_state:
+                    logger.info(
+                        "IO通信恢复，等待现场停止复位" if recovery_baseline else "等待现场停止复位",
+                        extra={"machine_id": machine_id},
+                    )
+                else:
+                    logger.debug(
+                        "IO通信恢复，通道%s，已关闭" if recovery_baseline else "IO初始状态正常，通道%s，已关闭",
+                        channel,
+                        extra={"machine_id": machine_id},
+                    )
                 continue
 
             # 电平回到已确认状态时取消该通道的候选变化。

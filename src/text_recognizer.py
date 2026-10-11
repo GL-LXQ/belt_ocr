@@ -604,7 +604,10 @@ class TextRecognizer:
                     ),
                     "处理结果：已过滤，不进入OCR",
                 ])
-                logger.debug("\n".join(debug_lines), extra={"frame_debug": True})
+                logger.debug(
+                    "\n".join(debug_lines),
+                    extra={"frame_debug": True, "cycle_id": frame.cycle_id},
+                )
             return None
         stats.no_text_remaining_count += 1
         if debug_enabled:
@@ -637,7 +640,10 @@ class TextRecognizer:
                     f"原因：{side}边缘发现 {hit_count} 处疑似文字，检测宽度 {edge_result.edge_width} 像素",
                     "处理结果：已过滤，不进入OCR",
                 ])
-                logger.debug("\n".join(debug_lines), extra={"frame_debug": True})
+                logger.debug(
+                    "\n".join(debug_lines),
+                    extra={"frame_debug": True, "cycle_id": frame.cycle_id},
+                )
             return None
         stats.edge_remaining_count += 1
         if debug_enabled:
@@ -667,7 +673,10 @@ class TextRecognizer:
                 f"图像增强：完成，耗时 {enhancement_elapsed_ms:.2f} ms",
                 "处理结果：进入OCR",
             ])
-            logger.debug("\n".join(debug_lines), extra={"frame_debug": True})
+            logger.debug(
+                "\n".join(debug_lines),
+                extra={"frame_debug": True, "cycle_id": frame.cycle_id},
+            )
         enhanced_image = processed.image
 
         # 保存增强图片、原始帧和完整坐标还原信息。
@@ -889,6 +898,7 @@ class TextRecognizer:
 
         # 按 frame_id 建立 CycleFrame 索引。
         frames_by_id = {frame.frame_id: frame for frame in frames}
+        cycle_id = frames[0].cycle_id if frames else None
 
         # 收集 OCR 文字，并按去空白后的字符数分为 20、8、3、2 四类。
         candidates_by_length: defaultdict[int, list[dict]] = defaultdict(list)
@@ -923,7 +933,11 @@ class TextRecognizer:
 
             # 当前类别没有候选时记录复核原因。
             if not candidates:
-                logger.debug("%s字符文字没有候选，人工复核", character_length)
+                logger.debug(
+                    "%s字符文字没有候选，人工复核",
+                    character_length,
+                    extra={"cycle_id": cycle_id},
+                )
                 review_reasons.append(f"没有可靠的 {character_length} 位文字")
                 continue
 
@@ -938,7 +952,11 @@ class TextRecognizer:
 
                 # 候选均不符合格式时记录复核原因。
                 if not candidates:
-                    logger.debug("%s字符文字没有格式正确的候选，人工复核", character_length)
+                    logger.debug(
+                        "%s字符文字没有格式正确的候选，人工复核",
+                        character_length,
+                        extra={"cycle_id": cycle_id},
+                    )
                     review_reasons.append(f"没有格式正确的 {character_length} 位文字")
                     continue
 
@@ -961,7 +979,11 @@ class TextRecognizer:
 
             # 最高置信度仍不足时记录复核原因。
             if best_candidate["confidence"] < minimum_confidence:
-                logger.debug("%s字符文字没有可靠候选，人工复核", character_length)
+                logger.debug(
+                    "%s字符文字没有可靠候选，人工复核",
+                    character_length,
+                    extra={"cycle_id": cycle_id},
+                )
                 review_reasons.append(f"{character_length} 位文字最高置信度不足")
                 continue
 
@@ -994,7 +1016,10 @@ class TextRecognizer:
 
         # 没有可靠的 8 字符候选时，记录人工复核原因。
         if not reliable_eight_candidates:
-            logger.debug("8字符文字没有可靠候选，人工复核")
+            logger.debug(
+                "8字符文字没有可靠候选，人工复核",
+                extra={"cycle_id": cycle_id},
+            )
             review_reasons.append("没有可靠的 8 位文字")
         else:
             # 有可靠候选时，按连续编号规则选出最终 8 字符文字。

@@ -65,6 +65,81 @@ def test_runtime_formatter_preserves_full_cycle_id_once():
     assert "cycle_id=07e3da173ed140bb80d2a76b3bce3e3f" not in message
 
 
+def test_runtime_formatter_extracts_cycle_without_machine_and_cleans_punctuation():
+    record = logging.LogRecord(
+        "src.text_recognizer",
+        logging.INFO,
+        __file__,
+        1,
+        "图片准备失败，cycle_id=%s，原因：ROI裁剪失败",
+        ("07e3da173ed140bb80d2a76b3bce3e3f",),
+        None,
+    )
+
+    message = RuntimeLogFormatter().format(record)
+
+    assert "【周期07e3da17】" in message
+    assert "图片准备失败，原因：ROI裁剪失败" in message
+    assert "，，" not in message
+
+
+def test_runtime_formatter_extracts_machine_after_chinese_comma():
+    record = logging.LogRecord(
+        "src.runtime.machine_runtime",
+        logging.WARNING,
+        __file__,
+        1,
+        "未结束周期数量已达上限 8/8，machine_id=%s，请暂停换带",
+        (1,),
+        None,
+    )
+
+    message = RuntimeLogFormatter().format(record)
+
+    assert "【机1】" in message
+    assert "未结束周期数量已达上限 8/8，请暂停换带" in message
+    assert "，，" not in message
+
+
+def test_runtime_formatter_removes_adjacent_identity_fields_once():
+    record = logging.LogRecord(
+        "src.runtime.machine_runtime",
+        logging.INFO,
+        __file__,
+        1,
+        "周期失败，machine_id=%s，cycle_id=%s，原因：超时",
+        (1, "cycle-4"),
+        None,
+    )
+
+    message = RuntimeLogFormatter().format(record)
+
+    assert "【机1·cycle-4】" in message
+    assert "周期失败，原因：超时" in message
+    assert "，，" not in message
+
+
+def test_runtime_formatter_preserves_exception_traceback_in_detail_file(
+    isolated_root_logger, tmp_path, monkeypatch
+):
+    monkeypatch.delenv("BELTVISION_LOG_DEBUG", raising=False)
+    logger = logging.getLogger("src.runtime.machine_runtime")
+    configure_runtime_logging(tmp_path)
+    try:
+        try:
+            raise RuntimeError("测试异常")
+        except RuntimeError:
+            logger.exception("周期失败 machine_id=%s cycle_id=%s", 1, "cycle-3")
+    finally:
+        close_runtime_logging(tmp_path)
+
+    log_date = datetime.now().strftime("%Y-%m-%d")
+    detail_text = (tmp_path / "debug" / f"{log_date}.log").read_text(encoding="utf-8")
+
+    assert "RuntimeError: 测试异常" in detail_text
+    assert "Traceback (most recent call last)" in detail_text
+
+
 def test_debug_file_is_separate_from_formal_file(isolated_root_logger, tmp_path, monkeypatch):
     monkeypatch.delenv("BELTVISION_LOG_DEBUG", raising=False)
     logger = logging.getLogger("src.runtime.machine_runtime")
@@ -118,7 +193,7 @@ def test_frame_debug_is_independent_from_ordinary_debug(
     configure_ocr_frame_debug(True)
     logging.getLogger("src.text_recognizer").debug(
         "第001张图片 frame_id=frame-1",
-        extra={"frame_debug": True},
+        extra={"frame_debug": True, "cycle_id": "cycle-frame"},
     )
     configure_ocr_frame_debug(False)
     close_runtime_logging(tmp_path)
@@ -129,6 +204,7 @@ def test_frame_debug_is_independent_from_ordinary_debug(
 
     assert "第001张图片" not in formal_text
     assert "第001张图片" in detail_text
+    assert "【周期cycle-fr】" in detail_text
 
 
 @pytest.mark.asyncio
@@ -158,7 +234,7 @@ async def test_slow_log_listener_does_not_block_di_event_loop(isolated_root_logg
             self.received_event_types.append((event_type, machine_id))
 
     def slow_emit(handler, record):
-        if record.getMessage().startswith("DI初始状态已确认"):
+        if record.getMessage().startswith("等待现场停止复位"):
             event_loop.call_soon_threadsafe(listener_started.set)
             release_listener.wait(1)
         original_emit(handler, record)
@@ -166,10 +242,12 @@ async def test_slow_log_listener_does_not_block_di_event_loop(isolated_root_logg
     monkeypatch.setattr(DailyLogHandler, "emit", slow_emit)
     runtime_handler = configure_runtime_logging(tmp_path)
     system_runtime = FakeSystemRuntime()
-    await system_runtime.handle_io_states([False])
+    await system_runtime.handle_io_states([True])
     await asyncio.wait_for(asyncio.to_thread(listener_started.wait, 1), 1)
 
     started_at = time.monotonic()
+    await system_runtime.handle_io_states([False])
+    await system_runtime.handle_io_states([False])
     await system_runtime.handle_io_states([True])
     await system_runtime.handle_io_states([True])
     await system_runtime.handle_io_states([False])
@@ -178,6 +256,7 @@ async def test_slow_log_listener_does_not_block_di_event_loop(isolated_root_logg
 
     assert elapsed_seconds < 0.2
     assert system_runtime.received_event_types == [
+        (EventType.MACHINE_CLOSED, "machine-1"),
         (EventType.MACHINE_STARTED, "machine-1"),
         (EventType.MACHINE_CLOSED, "machine-1"),
     ]

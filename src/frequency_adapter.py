@@ -52,10 +52,9 @@ class FrequencyAdapter:
                 None  # 持续发送 FrequencyMeasured 事件，直到任务取消
         """
         # 记录本次监测的频率数据来源。
-        logger.debug(
-            '频率数据来源：模拟读数，尚未接入真实频率仪，频率仪序列号：%s',
-            self.machine.frequency_meter_serial,
-            extra={'machine_id': self.machine.machine_id},
+        logger.info(
+            "频率来源：模拟读数，未接入真实频率仪",
+            extra={"machine_id": self.machine.machine_id},
         )
 
         # 保存当前读取周期和已发送的读数数量。
