@@ -79,7 +79,8 @@ class RuntimeLogFormatter(logging.Formatter):
             if identity_match.group("name") == "cycle_id" and cycle_id is None:
                 cycle_id = identity_match.group("value")
         message = identity_pattern.sub("", message)
-        message = re.sub(r"([，,])\s*([，,])", r"\1", message)
+        if identity_matches and identity_matches[0].start() == 0:
+            message = re.sub(r"^[ \t]*(?:[，,][ \t]*)?", "", message, count=1)
 
         # 按明确身份或模块范围生成唯一前缀。
         scope = getattr(record, "log_scope", "系统")

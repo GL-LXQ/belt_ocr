@@ -119,6 +119,47 @@ def test_runtime_formatter_removes_adjacent_identity_fields_once():
     assert "，，" not in message
 
 
+@pytest.mark.parametrize(
+    "message, expected_body",
+    [
+        (
+            "解析失败：原始值 A,,B，machine_id=1，原因：格式异常",
+            "解析失败：原始值 A,,B，原因：格式异常",
+        ),
+        (
+            "解析失败：原始值 A，，B，machine_id=1，原因：格式异常",
+            "解析失败：原始值 A，，B，原因：格式异常",
+        ),
+        ("machine_id=1，周期开始", "周期开始"),
+        ("周期开始，machine_id=1", "周期开始"),
+    ],
+)
+def test_runtime_formatter_preserves_body_punctuation(message, expected_body):
+    record = logging.LogRecord("src.runtime.machine_runtime", logging.INFO, __file__, 1, message, (), None)
+
+    formatted_message = RuntimeLogFormatter().format(record)
+
+    assert expected_body in formatted_message
+
+
+def test_runtime_formatter_keeps_extra_identity_and_original_record():
+    message = "周期开始，原始值 A,,B"
+    record = logging.LogRecord("src.runtime.machine_runtime", logging.INFO, __file__, 1, message, (), None)
+    record.machine_id = 1
+    record.cycle_id = "07e3da173ed140bb80d2a76b3bce3e3f"
+
+    formatted_message = RuntimeLogFormatter().format(record)
+
+    assert "【机1·07e3da17】" in formatted_message
+    assert "周期开始，原始值 A,,B" in formatted_message
+    detailed_message = RuntimeLogFormatter(detailed=True).format(record)
+    assert "[machine_id=1 cycle_id=07e3da173ed140bb80d2a76b3bce3e3f]" in detailed_message
+    assert record.msg == message
+    assert record.args == ()
+    assert record.machine_id == 1
+    assert record.cycle_id == "07e3da173ed140bb80d2a76b3bce3e3f"
+
+
 def test_runtime_formatter_preserves_exception_traceback_in_detail_file(
     isolated_root_logger, tmp_path, monkeypatch
 ):
