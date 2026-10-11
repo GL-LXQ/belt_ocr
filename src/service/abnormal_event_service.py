@@ -4,10 +4,12 @@ import logging
 import sqlite3
 import time as system_time
 from datetime import date, datetime, time, timedelta, timezone
+from collections.abc import Callable
 from src.enums import AbnormalHandlingStatus
 
 from src.logging_config import summarize_log_reason
 from src.repo.abnormal_event_repo import AbnormalEventRepo
+from src.database import Database
 
 
 logger = logging.getLogger(__name__)
@@ -20,17 +22,23 @@ class AbnormalEventServiceError(Exception):
 class AbnormalEventService:
     """向异常事件页面提供原始记录和人工处理标记。"""
 
-    def __init__(self, abnormal_event_repo: AbnormalEventRepo) -> None:
+    def __init__(
+        self,
+        abnormal_event_repo: AbnormalEventRepo,
+        database_provider: Callable[[], Database | None] | None = None,
+    ) -> None:
         """保存异常事件表访问对象。
 
         Args:
             abnormal_event_repo: 读取异常事件表的 Repo。
+            database_provider: 返回当前运行数据库对象的可选函数。
 
         Returns:
             返回示例：
                 None  # 异常事件服务已初始化
         """
         self.abnormal_event_repo = abnormal_event_repo
+        self.database_provider = database_provider
 
     def list_machine_ids(self) -> dict[str, list[str]]:
         """读取异常事件关联的机器编号。
@@ -252,11 +260,19 @@ class AbnormalEventService:
         """
         # 使用服务端时间保存人工处理标记。
         try:
-            event = self.abnormal_event_repo.set_handling_status(
-                abnormal_event_id,
-                handling_status,
-                system_time.time(),
-            )
+            database = self.database_provider() if self.database_provider is not None else None
+            if database is None:
+                event = self.abnormal_event_repo.set_handling_status(
+                    abnormal_event_id,
+                    handling_status,
+                    system_time.time(),
+                )
+            else:
+                event = database.set_abnormal_event_handling(
+                    abnormal_event_id,
+                    handling_status,
+                    system_time.time(),
+                )
         except sqlite3.Error as error:
             logger.exception(
                 "异常处理状态保存失败 abnormal_event_id=%s，原因：%s",

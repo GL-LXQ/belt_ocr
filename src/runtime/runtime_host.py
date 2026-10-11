@@ -12,6 +12,7 @@ import threading
 from src.logging_config import summarize_log_reason
 from src.async_utils import run_blocking_operation
 from src.config_util import load_config
+from src.database import Database
 from src.ocr_pipeline.ocr_subprocess import OcrProcessError
 from src.runtime.hardware_lock import HardwareOwnershipError, HardwareOwnershipLock
 from src.runtime.system_runtime import SystemRuntime
@@ -120,6 +121,18 @@ class RuntimeHost:
             True  # 启动、运行、清理或清理失败时仍禁止配置写入
         """
         return self.status in {"starting", "running", "stopping"} or self.cleanup_failed
+
+    def get_runtime_database(self) -> Database | None:
+        """返回当前监测运行使用的数据库对象。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            Database  # 当前运行数据库；未启动时为 None
+        """
+        with self.runtime_lock:
+            return self.runtime.database if self.runtime is not None else None
 
     def snapshot(self) -> dict:
         """复制当前完整机器和周期快照供查询或重连恢复。

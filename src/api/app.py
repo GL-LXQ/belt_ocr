@@ -144,6 +144,10 @@ def create_app(
             ocr_config_path,
             gpu_memory_monitor=shared_gpu_memory_monitor,
         )
+        if abnormal_event_service is None:
+            application.state.abnormal_event_service.database_provider = (
+                shared_runtime_host.get_runtime_database
+            )
         application.state.runtime_host = shared_runtime_host
         application.state.shutdown_requested = asyncio.Event()
 

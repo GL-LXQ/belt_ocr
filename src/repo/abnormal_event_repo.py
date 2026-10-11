@@ -496,24 +496,29 @@ class AbnormalEventRepo:
             }
             None  # 记录不存在
         """
-        # 保存明确处理状态并更新最后修改时间。
-        with (
-            closing(sqlite3.connect(self.database_path, timeout=1)) as connection,
-            connection,
-        ):
-            connection.row_factory = sqlite3.Row
-            connection.execute(
-                "UPDATE abnormal_events SET handling_status = ?, update_time = ? "
-                "WHERE abnormal_event_id = ?",
-                (handling_status.value, update_time, abnormal_event_id),
-            )
+        for attempt_number in range(2):
+            try:
+                # 每次尝试都使用新连接完成完整事务。
+                with closing(sqlite3.connect(self.database_path, timeout=3)) as connection:
+                    with connection:
+                        connection.row_factory = sqlite3.Row
+                        connection.execute(
+                            "UPDATE abnormal_events SET handling_status = ?, update_time = ? "
+                            "WHERE abnormal_event_id = ?",
+                            (handling_status.value, update_time, abnormal_event_id),
+                        )
 
-            # 从本次写入事务中返回事件，未找到时不创建记录。
-            row = connection.execute(
-                "SELECT * FROM abnormal_events WHERE abnormal_event_id = ?",
-                (abnormal_event_id,),
-            ).fetchone()
-            return dict(row) if row is not None else None
+                        # 从本次写入事务中返回事件，未找到时不创建记录。
+                        row = connection.execute(
+                            "SELECT * FROM abnormal_events WHERE abnormal_event_id = ?",
+                            (abnormal_event_id,),
+                        ).fetchone()
+                        return dict(row) if row is not None else None
+            except sqlite3.OperationalError as error:
+                # 仅对 SQLite 写锁竞争进行一次有限重试。
+                if not is_sqlite_busy_error(error) or attempt_number == 1:
+                    raise
+                time.sleep(0.1)
 
 
 def extract_legacy_event_fields(

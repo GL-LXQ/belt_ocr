@@ -7,7 +7,7 @@ import threading
 import time
 from contextlib import closing
 
-from src.enums import EventType
+from src.enums import AbnormalHandlingStatus, EventType
 from src.logging_config import summarize_log_reason
 from src.config_util import AppConfig
 from src.repo.machine_repo import MachineRepo
@@ -327,3 +327,31 @@ class Database:
             record.msecs = (create_time - int(create_time)) * 1000
             logger.handle(record)
         return abnormal_event_id
+
+    def set_abnormal_event_handling(
+        self,
+        abnormal_event_id: int,
+        handling_status: AbnormalHandlingStatus,
+        update_time: float,
+    ) -> dict | None:
+        """在统一数据库写锁内更新异常事件处理状态。
+
+        Args:
+            abnormal_event_id: 异常事件主键。
+            handling_status: 要保存的人工处理状态。
+            update_time: 本次状态修改的 Unix 时间戳。
+
+        Returns:
+            {
+                "abnormal_event_id": 5,  # 异常事件主键
+                "handling_status": "handled",  # 更新后的处理状态
+            }
+            None  # 记录不存在
+        """
+        # 在统一数据库写锁内完成状态更新事务。
+        with self._database_write_lock:
+            return self.abnormal_event_repo.set_handling_status(
+                abnormal_event_id,
+                handling_status,
+                update_time,
+            )
