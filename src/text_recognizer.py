@@ -125,6 +125,8 @@ class TextRecognizer:
             )
         self.ocr_pool = ocr_pool
 
+    # OCR Worker 初始化、访问和生命周期管理。
+
     @asynccontextmanager
     async def acquire_ocr_access(self) -> AsyncIterator[OcrProcess]:
         """等待空闲 OCR Worker，并在退出上下文时自动释放。
@@ -275,6 +277,8 @@ class TextRecognizer:
         """
         await self.ocr_pool.close_async()
 
+    # 图片整理、初筛和增强。
+
     def prepare_frames_for_ocr(
         self,
         cycle_id: str,
@@ -291,34 +295,8 @@ class TextRecognizer:
             frames: 本轮相机原始帧，按接收顺序排列。
 
         Returns:
-            返回示例：
-                cycle_frame = CycleFrame(
-                    cycle_id="session",  # 周期编号
-                    capture_id="capture",  # 采集编号
-                    camera_serial="CAM01",  # 相机序列号
-                    frame_id="capture-1",  # 帧 ID
-                    captured_at="2026-09-19T00:00:00+00:00",  # UTC 接收时间
-                    captured_monotonic=1.0,  # 单调接收时间
-                    camera_frame=CameraFrame(
-                        camera_serial="CAM01",  # 相机序列号
-                        frame_number=1,  # SDK 帧编号
-                        device_timestamp=100,  # 设备时间戳
-                        host_timestamp=200,  # 主机时间戳
-                        received_monotonic=1.0,  # 接收单调时间
-                        width=2,  # 图像宽度
-                        height=1,  # 图像高度
-                        pixel_type=17301505,  # 像素格式编号
-                        lost_packet_count=0,  # 丢包数
-                        image_bytes=b"\x01\x02",  # 原始图像字节
-                    ),
-                )
-                (
-                    (cycle_frame,),  # 本轮整理后的全部周期帧
-                    PreparedFrameSelection(
-                        frames=(cycle_frame,),  # 按原顺序筛选出的原始帧
-                        prepared_frames=(prepared_frame,),  # 对应的已准备增强帧
-                    ),
-                )
+            tuple[tuple[CycleFrame, ...], PreparedFrameSelection]：
+            第一项为补充周期信息后的全部帧，第二项为按原顺序保存的合格原始帧和增强帧。
         """
         # 本轮没有采集到图片时直接报错。
         if not frames:
@@ -344,7 +322,7 @@ class TextRecognizer:
                 camera_frame=frame,
             ))
 
-        # 筛选需要进入 OCR 的周期帧。
+        # 按 Mono8 转换、ROI 裁剪、两项过滤和图像增强的顺序筛选合格帧。
         cycle_frames = tuple(cycle_frames)
         qualified_frames = self.select_qualified_frames(cycle_frames)
         if qualified_frames.stats is not None:
@@ -362,34 +340,7 @@ class TextRecognizer:
             cycle_frames: 本轮整理后的全部周期帧。
 
         Returns:
-            返回示例：
-                cycle_frame = CycleFrame(
-                    cycle_id="session",  # 周期编号
-                    capture_id="capture",  # 采集编号
-                    camera_serial="CAM01",  # 相机序列号
-                    frame_id="capture-1",  # 帧 ID
-                    captured_at="2026-09-19T00:00:00+00:00",  # UTC 接收时间
-                    captured_monotonic=1.0,  # 单调接收时间
-                    camera_frame=CameraFrame(
-                        camera_serial="CAM01",  # 相机序列号
-                        frame_number=1,  # SDK 帧编号
-                        device_timestamp=100,  # 设备时间戳
-                        host_timestamp=200,  # 主机时间戳
-                        received_monotonic=1.0,  # 接收单调时间
-                        width=2,  # 图像宽度
-                        height=1,  # 图像高度
-                        pixel_type=17301505,  # 像素格式编号
-                        lost_packet_count=0,  # 丢包数
-                        image_bytes=b"\x01\x02",  # 原始图像字节
-                    ),
-                )
-                OCRResult(
-                    recognized_lines=(),  # 正式识别文字
-                    selected_frames=(),  # 选中的证据帧
-                    line_frame_ids=(),  # 文字对应的证据帧 ID
-                    review_frames=(cycle_frame,),  # 待人工复核的周期帧
-                    review_reason="初筛后没有合格图片",  # 复核原因
-                )
+            OCRResult：全部原始周期帧进入人工复核，结果原因标记为“初筛后没有合格图片”。
         """
         # 将本轮全部周期帧留给人工复核。
         return OCRResult(
@@ -399,6 +350,8 @@ class TextRecognizer:
             review_frames=cycle_frames,
             review_reason="初筛后没有合格图片",
         )
+
+    # OCR 识别和结果整理。
 
     def recognize_qualified_frames(
         self,
@@ -416,35 +369,7 @@ class TextRecognizer:
             qualified_frames: 已完成 ROI 准备且按原始顺序保存的合格帧选择结果。
 
         Returns:
-            返回示例：
-                selected_frame = CycleFrame(
-                    cycle_id="session",  # 周期编号
-                    capture_id="capture",  # 采集编号
-                    camera_serial="CAM01",  # 相机序列号
-                    frame_id="capture-1",  # 帧 ID
-                    captured_at="2026-09-19T00:00:00+00:00",  # UTC 接收时间
-                    captured_monotonic=1.0,  # 单调接收时间
-                    camera_frame=CameraFrame(
-                        camera_serial="CAM01",  # 相机序列号
-                        frame_number=1,  # SDK 帧编号
-                        device_timestamp=100,  # 设备时间戳
-                        host_timestamp=200,  # 主机时间戳
-                        received_monotonic=1.0,  # 接收单调时间
-                        width=2,  # 图像宽度
-                        height=1,  # 图像高度
-                        pixel_type=17301505,  # 像素格式编号
-                        lost_packet_count=0,  # 丢包数
-                        image_bytes=b"\x01\x02",  # 原始图像字节
-                    ),
-                )
-                OCRResult(
-                    recognized_lines=("ABC",),  # 正式识别文字
-                    selected_frames=(selected_frame,),  # 选中的证据帧
-                    line_frame_ids=(("capture-1",),),  # 文字对应的证据帧 ID
-                    review_frames=(),  # 正常结果没有待复核图片
-                    review_reason=None,  # 正常结果没有复核原因
-                    recognized_confidences=(0.95,),  # 与最终文字逐项对应的原始置信度
-                )
+            OCRResult：包含最终文字、证据帧和必要的人工复核信息。
         """
 
         # 只接受已经完成 ROI 准备和图像增强的合格帧选择结果。
@@ -538,29 +463,18 @@ class TextRecognizer:
             stats: 当前周期的图片处理统计对象。
 
         Returns:
-            PreparedOCRFrame(
-                original_frame=frame,  # 关联的原始周期帧
-                enhanced_image=np.zeros((20, 40, 3), dtype=np.uint8),  # 增强图
-                roi_width=20,  # 增强前 ROI 宽度
-                roi_height=10,  # 增强前 ROI 高度
-                off_x=0,  # ROI 横向偏移
-                off_y=380,  # ROI 纵向偏移
-                scale_x=2.0,  # 增强横向缩放比例
-                scale_y=2.0,  # 增强纵向缩放比例
-                output_scale_x=1.0,  # 参考图横向还原比例
-                output_scale_y=1.0,  # 参考图纵向还原比例
-            )
-            None  # 图片被无字帧或边缘文字规则淘汰
+            PreparedOCRFrame：通过两项初筛并完成增强的图片及坐标信息。
+            None：图片被无字帧或边缘文字规则淘汰。
         """
         stats = stats or FrameProcessingStats(raw_frame_count=1)
         debug_enabled = getattr(self, "frame_debug_enabled", False)
         debug_lines = [f"第{frame_index:03d}张图片 frame_id={frame.frame_id}"] if debug_enabled else None
 
-        # 将原始 Mono8 帧转为灰度数组并裁剪一次 ROI。
+        # 将原始 Mono8 帧转为数组并裁剪一次 ROI。
         roi_started_at = time.perf_counter()
         try:
-            image = convert_mono8_frame_to_array(frame.camera_frame)
-            prepared_roi = prepare_roi(image, self.roi_config)
+            mono8_image = convert_mono8_frame_to_array(frame.camera_frame)
+            prepared_roi = prepare_roi(mono8_image, self.roi_config)
         except (ValueError, cv2.error) as error:
             logger.error(
                 "图片准备失败 cycle_id=%s 图片：第%03d张 frame_id=%s 失败阶段：ROI裁剪 原因：%s",
@@ -579,7 +493,7 @@ class TextRecognizer:
                 f"ROI裁剪：完成，{roi_image.shape[1]}×{roi_image.shape[0]}，耗时 {roi_elapsed_ms:.2f} ms"
             )
 
-        # 在未经增强的 ROI 上执行无字帧分析，并复用分析结果。
+        # 在未经增强的 ROI 上执行无字帧过滤。
         no_text_started_at = time.perf_counter()
         try:
             no_text_result = analyze_no_text_frame(roi_image)
@@ -616,7 +530,7 @@ class TextRecognizer:
                 f"疑似字符聚集 {no_text_result.max_cluster_count} 个，耗时 {no_text_elapsed_ms:.2f} ms"
             )
 
-        # 在未经增强的 ROI 上执行边缘文字分析，并复用分析结果。
+        # 只有通过无字帧过滤，才继续执行边缘文字过滤。
         edge_started_at = time.perf_counter()
         try:
             edge_result = analyze_edge_text(roi_image)
@@ -655,7 +569,7 @@ class TextRecognizer:
         # 只有通过两项初筛的 ROI 才执行一次图像增强。
         enhancement_started_at = time.perf_counter()
         try:
-            processed = self.preprocessor.process(roi_image)
+            preprocess_result = self.preprocessor.process(roi_image)
         except (ValueError, cv2.error) as error:
             logger.error(
                 "图片准备失败 cycle_id=%s 图片：第%03d张 frame_id=%s 失败阶段：图像增强 原因：%s",
@@ -677,7 +591,7 @@ class TextRecognizer:
                 "\n".join(debug_lines),
                 extra={"frame_debug": True, "cycle_id": frame.cycle_id},
             )
-        enhanced_image = processed.image
+        enhanced_image = preprocess_result.image
 
         # 保存增强图片、原始帧和完整坐标还原信息。
         return PreparedOCRFrame(
@@ -687,8 +601,8 @@ class TextRecognizer:
             roi_height=int(roi_image.shape[0]),
             off_x=prepared_roi.off_x,
             off_y=prepared_roi.off_y,
-            scale_x=processed.scale_x,
-            scale_y=processed.scale_y,
+            scale_x=preprocess_result.scale_x,
+            scale_y=preprocess_result.scale_y,
             output_scale_x=prepared_roi.output_scale_x,
             output_scale_y=prepared_roi.output_scale_y,
         )
@@ -825,6 +739,8 @@ class TextRecognizer:
                 )
             )
         return ocr_process.recognize_prepared_images(images)
+
+    # 最终文字、置信度和证据帧整理。
 
     def _serial_number_of(candidate: dict) -> int:
         """返回 8 字符编号前 7 位数字对应的整数。
