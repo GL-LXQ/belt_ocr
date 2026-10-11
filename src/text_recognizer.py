@@ -597,7 +597,7 @@ class TextRecognizer:
                     f"无字帧过滤：淘汰，耗时 {no_text_elapsed_ms:.2f} ms",
                     (
                         f"原因：合格连通域 {no_text_result.component_count} 个，最大聚集区域内疑似字符 "
-                        f"{no_text_result.max_cluster_count} 个，要求至少 {MIN_CLUSTER_COMPONENT_COUNT} 个",
+                        f"{no_text_result.max_cluster_count} 个，要求至少 {MIN_CLUSTER_COMPONENT_COUNT} 个"
                     ),
                     "处理结果：已过滤，不进入OCR",
                 ])
