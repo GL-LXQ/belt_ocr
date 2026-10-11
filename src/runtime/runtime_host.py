@@ -129,10 +129,24 @@ class RuntimeHost:
             无外部参数。
 
         Returns:
-            Database  # 当前运行数据库；未启动时为 None
+            Database  # 当前运行数据库；未启动或数据库未就绪时为 None
         """
         with self.runtime_lock:
             return self.runtime.database if self.runtime is not None else None
+
+    def publish_runtime(self, runtime: SystemRuntime) -> None:
+        """发布已经完成数据库初始化的运行对象。
+
+        Args:
+            runtime: 已完成数据库初始化的当前运行对象。
+
+        Returns:
+            None  # 运行对象已发布，启动期间收到的停止请求已转发
+        """
+        with self.runtime_lock:
+            self.runtime = runtime
+            if self.stop_requested.is_set():
+                runtime.request_stop(self.application_exit_requested.is_set())
 
     def snapshot(self) -> dict:
         """复制当前完整机器和周期快照供查询或重连恢复。
@@ -516,17 +530,12 @@ class RuntimeHost:
                 ocr_config_path=self.ocr_config_path,
             )
 
-            # 发布运行对象时补交此前到达的停止请求。
-            with self.runtime_lock:
-                self.runtime = runtime
-                if self.stop_requested.is_set():
-                    runtime.request_stop(self.application_exit_requested.is_set())
-
             # 启动监测并接入机器、周期和故障通知。
             runtime_callbacks = self.create_runtime_callbacks(machine_states, runtime_cycles, runtime)
             await runtime.start(
                 **runtime_callbacks,
                 notify_system_failure=lambda: self.post_runtime_failure(runtime),
+                notify_database_ready=self.publish_runtime,
             )
             self.loop.call_soon_threadsafe(self.mark_running)
 
