@@ -418,7 +418,7 @@ class SystemRuntime:
                 )
 
                 # 记录本次监测使用的相机配置值。
-                logger.info(
+                logger.debug(
                     "相机配置值 machine_id=%s，相机序列号：%s，像素格式：%s，曝光 %s μs，增益 %s，"
                     "输出线：%s，模式：%s，信号源：%s，闪光灯启用：%s，帧率控制启用：%s，采集窗口 %s ms",
                     machine_config.machine_id,
@@ -443,9 +443,8 @@ class SystemRuntime:
                 raise MvsError("所有启用机器的相机均连接失败")
 
             # 等待全部 OCR Worker 完成模型初始化。
-            logger.info("开始初始化OCR Worker 进程池")
+            logger.debug("开始初始化OCR Worker进程池", extra={"log_scope": "OCR"})
             await self.text_recognizer.initialize_async()
-            logger.info("OCR Worker 进程池已准备完成")
 
             # 初始化期间收到停止请求时结束启动。
             if self.stop_requested.is_set():
@@ -619,6 +618,7 @@ class SystemRuntime:
                     logger.warning(
                         "IO通信中断，等待自动重连，未结束周期将中断，端口：%s",
                         self.config.modbus_serial_port,
+                        extra={"log_scope": "IO"},
                     )
                     io_failure_reported = True
 
@@ -658,7 +658,11 @@ class SystemRuntime:
             # 收到完整 DI 数据后清除连续失败计时。
             recovery_baseline = io_failure_reported
             if failure_started_monotonic is not None:
-                logger.info("IO通信已恢复，端口：%s", self.config.modbus_serial_port)
+                logger.info(
+                    "IO通信已恢复，端口：%s",
+                    self.config.modbus_serial_port,
+                    extra={"log_scope": "IO"},
+                )
             failure_started_monotonic = None
             io_failure_reported = False
 
@@ -694,7 +698,7 @@ class SystemRuntime:
             )
         except Exception as error:
             # 将异常记录保存失败交给现有系统故障入口。
-            logger.exception("保存 IO 中断异常失败")
+            logger.exception("保存 IO 中断异常失败", extra={"log_scope": "IO"})
             self.handle_system_failure(error)
 
     async def handle_io_states(

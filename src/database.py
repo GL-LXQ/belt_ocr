@@ -188,7 +188,10 @@ class Database:
 
                             # 记录本轮内容一致，跳过重复写入。
                             if not inserted:
-                                logger.debug("周期记录已存在且内容一致，跳过重复写入 cycle_id=%s", record.cycle_id)
+                                logger.debug(
+                                    '周期记录已存在且内容一致，跳过重复写入',
+                                    extra={'cycle_id': record.cycle_id},
+                                )
                                 return
                     return
                 except sqlite3.OperationalError as error:
@@ -203,7 +206,10 @@ class Database:
                         raise
 
                     # 关闭本次连接后等待下一次写入尝试。
-                    logger.debug("周期记录写锁竞争，准备重试 cycle_id=%s", record.cycle_id)
+                    logger.debug(
+                        '周期记录写锁竞争，准备重试',
+                        extra={'cycle_id': record.cycle_id},
+                    )
                     time.sleep(0.1)
 
     def close(self) -> None:

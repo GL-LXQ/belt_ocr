@@ -604,7 +604,7 @@ class TextRecognizer:
                     ),
                     "处理结果：已过滤，不进入OCR",
                 ])
-                logger.debug("\n".join(debug_lines))
+                logger.debug("\n".join(debug_lines), extra={"frame_debug": True})
             return None
         stats.no_text_remaining_count += 1
         if debug_enabled:
@@ -637,7 +637,7 @@ class TextRecognizer:
                     f"原因：{side}边缘发现 {hit_count} 处疑似文字，检测宽度 {edge_result.edge_width} 像素",
                     "处理结果：已过滤，不进入OCR",
                 ])
-                logger.debug("\n".join(debug_lines))
+                logger.debug("\n".join(debug_lines), extra={"frame_debug": True})
             return None
         stats.edge_remaining_count += 1
         if debug_enabled:
@@ -667,7 +667,7 @@ class TextRecognizer:
                 f"图像增强：完成，耗时 {enhancement_elapsed_ms:.2f} ms",
                 "处理结果：进入OCR",
             ])
-            logger.debug("\n".join(debug_lines))
+            logger.debug("\n".join(debug_lines), extra={"frame_debug": True})
         enhanced_image = processed.image
 
         # 保存增强图片、原始帧和完整坐标还原信息。

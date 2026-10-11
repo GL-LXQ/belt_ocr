@@ -27,7 +27,11 @@ if str(PROJECT_DIRECTORY) not in sys.path:
 import uvicorn
 
 from src.api.app import create_app
-from src.logging_config import configure_runtime_logging, report_log_io_error
+from src.logging_config import (
+    close_runtime_logging,
+    configure_runtime_logging,
+    report_log_io_error,
+)
 
 
 class DesktopServer(uvicorn.Server):
@@ -325,8 +329,7 @@ def main() -> int:
         timing_logger.propagate = previous_timing_propagation
 
         # 移除正式日志处理器并关闭文件。
-        logging.getLogger().removeHandler(runtime_handler)
-        runtime_handler.close()
+        close_runtime_logging(log_directory)
         sys.stdout = output
 
 
