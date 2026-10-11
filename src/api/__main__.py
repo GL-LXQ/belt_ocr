@@ -242,12 +242,9 @@ def main() -> int:
     sys.stdout = sys.stderr
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
-    # 接入桌面指定目录或源码项目默认目录的正式运行日志。
-    log_directory = Path(os.environ.get("BELTVISION_LOG_DIRECTORY") or SOURCE_DIRECTORY.parent / "log")
-    runtime_handler = configure_runtime_logging(log_directory)
-
     # 将桌面指定的运行诊断日志追加到 UTF-8 文件。
     diagnostic_handler = None
+    diagnostic_queue_handler = None
     timing_logger = logging.getLogger("cycle.timing")
     previous_timing_level = timing_logger.level
     previous_timing_propagation = timing_logger.propagate
@@ -269,22 +266,31 @@ def main() -> int:
             diagnostic_handler.addFilter(
                 lambda record: record.levelno >= logging.INFO or record.name == "cycle.timing"
             )
-            logging.getLogger().addHandler(diagnostic_handler)
-
-            # 时序日志直接进入专项文件，不传播到控制台和正式文件。
-            timing_logger.setLevel(logging.DEBUG)
-            timing_logger.propagate = False
-            timing_logger.addHandler(diagnostic_handler)
+            diagnostic_handler._runtime_accept_timing = True
         except OSError as error:
             logging.getLogger(__name__).warning("运行诊断日志不可写：%s", error)
-        else:
-            # 记录本次后端开始写入诊断日志的时间和进程编号。
-            timing_logger.debug(
-                "已启用运行诊断日志 trace=DIAGNOSTIC_LOG_READY "
-                "process_id=%s path=%s",
-                os.getpid(),
-                diagnostic_log_file,
-            )
+
+    # 接入桌面指定目录或源码项目默认目录的正式运行日志。
+    log_directory = Path(os.environ.get("BELTVISION_LOG_DIRECTORY") or SOURCE_DIRECTORY.parent / "log")
+    runtime_handler = None
+    if diagnostic_handler is not None:
+        runtime_handler = configure_runtime_logging(log_directory, [diagnostic_handler])
+        diagnostic_queue_handler = runtime_handler.create_queue_handler(diagnostic_only=True)
+
+        # 时序日志只进入专项文件，不传播到控制台和正式文件。
+        timing_logger.setLevel(logging.DEBUG)
+        timing_logger.propagate = False
+        timing_logger.addHandler(diagnostic_queue_handler)
+
+        # 记录本次后端开始写入诊断日志的时间和进程编号。
+        timing_logger.debug(
+            "已启用运行诊断日志 trace=DIAGNOSTIC_LOG_READY "
+            "process_id=%s path=%s",
+            os.getpid(),
+            diagnostic_log_file,
+        )
+    else:
+        runtime_handler = configure_runtime_logging(log_directory)
 
     try:
         if arguments.desktop:
@@ -312,10 +318,16 @@ def main() -> int:
         logging.getLogger(__name__).exception("后端运行发生未预期异常")
         return 2
     finally:
-        # 移除诊断日志处理器并关闭文件。
+        # 移除诊断日志队列处理器，避免停止后继续提交记录。
+        if diagnostic_queue_handler is not None:
+            timing_logger.removeHandler(diagnostic_queue_handler)
+
+        # 先排空正式日志队列，再关闭诊断文件处理器。
+        if runtime_handler is not None:
+            runtime_handler.close()
+
+        # 关闭本次启动时创建的诊断日志处理器。
         if diagnostic_handler is not None:
-            logging.getLogger().removeHandler(diagnostic_handler)
-            timing_logger.removeHandler(diagnostic_handler)
             try:
                 diagnostic_handler.close()
             except OSError as error:
@@ -324,9 +336,6 @@ def main() -> int:
         timing_logger.setLevel(previous_timing_level)
         timing_logger.propagate = previous_timing_propagation
 
-        # 移除正式日志处理器并关闭文件。
-        logging.getLogger().removeHandler(runtime_handler)
-        runtime_handler.close()
         sys.stdout = output
 
 
