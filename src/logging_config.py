@@ -10,6 +10,7 @@ from queue import SimpleQueue
 import re
 import sys
 import threading
+import time
 import traceback
 from collections.abc import Iterable
 
@@ -218,6 +219,10 @@ class DailyLogHandler(logging.Handler):
         self._stopping = False
         self._stop_complete = threading.Event()
         self._stopped = False
+        self.queue_depth = 0
+        self.max_queue_depth = 0
+        self.max_queue_delay_seconds = 0.0
+        self.processed_record_count = 0
         self.addFilter(_ExcludeDiagnosticTimingFilter())
 
     def setLevel(self, level: int | str) -> None:
@@ -295,9 +300,13 @@ class DailyLogHandler(logging.Handler):
         with self._lifecycle_lock:
             if not self._accepting_records or self._log_queue is None:
                 return False
+            record._runtime_enqueued_at = time.monotonic()
+            self.queue_depth += 1
+            self.max_queue_depth = max(self.max_queue_depth, self.queue_depth)
             try:
                 self._log_queue.put_nowait(record)
             except Exception as error:
+                self.queue_depth = max(0, self.queue_depth - 1)
                 report_log_io_error(f"正式运行日志提交队列失败，原因：{error}")
                 return False
             return True
@@ -451,6 +460,16 @@ class RuntimeQueueListener(QueueListener):
                 return
             if record is self._sentinel:
                 return
+            enqueue_time = getattr(record, "_runtime_enqueued_at", None)
+            if enqueue_time is not None:
+                queue_delay_seconds = time.monotonic() - enqueue_time
+                self.runtime_log_handler.max_queue_delay_seconds = max(
+                    self.runtime_log_handler.max_queue_delay_seconds,
+                    queue_delay_seconds,
+                )
+            self.runtime_log_handler.queue_depth = max(
+                0, self.runtime_log_handler.queue_depth - 1
+            )
             for handler in self.handlers:
                 if record.levelno < handler.level:
                     continue
@@ -460,6 +479,7 @@ class RuntimeQueueListener(QueueListener):
                     report_log_io_error(
                         f"后台日志处理器执行失败，处理器：{type(handler).__name__}，原因：{error}"
                     )
+            self.runtime_log_handler.processed_record_count += 1
 
 
 class _ExcludeDiagnosticTimingFilter(logging.Filter):
@@ -517,7 +537,8 @@ def configure_runtime_logging(
     root_logger = logging.getLogger()
     root_logger.setLevel(logging.INFO)
 
-    # 已接入的队列处理器直接复用，避免重复创建监听线程。
+    # 已接入的同目录队列处理器直接复用，避免重复创建监听线程。
+    runtime_handlers = []
     for root_handler in root_logger.handlers:
         runtime_handler = getattr(root_handler, "runtime_log_handler", None)
         if (
@@ -525,26 +546,36 @@ def configure_runtime_logging(
             and runtime_handler.log_directory == log_directory
             and not runtime_handler._stopped
         ):
+            queue_level = logging.DEBUG if debug_enabled else logging.INFO
+            runtime_handler.setLevel(logging.INFO)
+            runtime_handler._queue_handler.setLevel(queue_level)
+            for detail_handler in runtime_handler._managed_file_handlers[1:]:
+                for log_filter in detail_handler.filters:
+                    if isinstance(log_filter, DetailedLogFilter):
+                        log_filter.debug_enabled = debug_enabled
             return runtime_handler
+        if isinstance(runtime_handler, DailyLogHandler) and runtime_handler not in runtime_handlers:
+            runtime_handlers.append(runtime_handler)
+
+    # 切换目录前停止全部旧日志上下文，清理队列入口和已关闭的文件处理器。
+    for runtime_handler in runtime_handlers:
+        runtime_handler.stop()
+    for root_handler in root_logger.handlers[:]:
+        if isinstance(root_handler, RuntimeQueueHandler):
+            root_logger.removeHandler(root_handler)
+        elif isinstance(root_handler, DailyLogHandler):
+            root_logger.removeHandler(root_handler)
+            root_handler.close()
 
     for handler in root_logger.handlers:
         if type(handler) is logging.StreamHandler:
             handler.setLevel(logging.INFO)
             handler.setFormatter(RuntimeLogFormatter())
 
-    # 复用同一目录已有的文件处理器，缺少时创建正式和详细文件。
-    root_daily_handlers = [handler for handler in root_logger.handlers if isinstance(handler, DailyLogHandler)]
-    runtime_handler = next(
-        (handler for handler in root_daily_handlers if handler.log_directory == log_directory),
-        None,
-    ) or DailyLogHandler(log_directory)
+    # 创建新目录对应的正式和详细文件处理器。
+    runtime_handler = DailyLogHandler(log_directory)
     detail_directory = (log_directory / "debug").resolve()
-    detail_handler = next(
-        (handler for handler in root_daily_handlers if handler.log_directory == detail_directory),
-        None,
-    )
-    if detail_handler is None:
-        detail_handler = DailyLogHandler(detail_directory)
+    detail_handler = DailyLogHandler(detail_directory)
     detail_handler.setLevel(logging.DEBUG)
     detail_handler.setFormatter(RuntimeLogFormatter(detailed=True))
     if not any(isinstance(item, DetailedLogFilter) for item in detail_handler.filters):
@@ -575,6 +606,7 @@ def configure_runtime_logging(
         *listener_handlers,
         respect_handler_level=True,
     )
+    listener.runtime_log_handler = runtime_handler
     runtime_handler._log_queue = log_queue
     runtime_handler._queue_handler = queue_handler
     runtime_handler._listener = listener
@@ -630,12 +662,30 @@ def close_runtime_logging(log_directory: Path) -> None:
     runtime_handlers = []
     for root_handler in root_logger.handlers:
         runtime_handler = getattr(root_handler, "runtime_log_handler", None)
-        if isinstance(runtime_handler, DailyLogHandler) and runtime_handler.log_directory in directories:
+        if (
+            isinstance(runtime_handler, DailyLogHandler)
+            and runtime_handler.log_directory in directories
+            and runtime_handler not in runtime_handlers
+        ):
             runtime_handlers.append(runtime_handler)
+
+    # 先停止上下文，确保队列排空且监听线程退出。
     for runtime_handler in runtime_handlers:
-        runtime_handler.close()
+        runtime_handler.stop()
+
+    # 清理 root logger 上残留的队列入口和文件处理器。
     for root_handler in root_logger.handlers[:]:
-        if isinstance(root_handler, DailyLogHandler) and root_handler.log_directory in directories:
+        runtime_handler = getattr(root_handler, "runtime_log_handler", None)
+        is_runtime_queue = (
+            isinstance(root_handler, RuntimeQueueHandler)
+            and isinstance(runtime_handler, DailyLogHandler)
+            and runtime_handler.log_directory in directories
+        )
+        is_runtime_file = (
+            isinstance(root_handler, DailyLogHandler)
+            and root_handler.log_directory in directories
+        )
+        if is_runtime_queue or is_runtime_file:
             root_logger.removeHandler(root_handler)
             root_handler.close()
 

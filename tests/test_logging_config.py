@@ -283,7 +283,9 @@ async def test_slow_log_listener_does_not_block_di_event_loop(isolated_root_logg
     monkeypatch.setattr(DailyLogHandler, "emit", slow_emit)
     runtime_handler = configure_runtime_logging(tmp_path)
     system_runtime = FakeSystemRuntime()
-    await system_runtime.handle_io_states([True])
+    started_at = time.monotonic()
+    await asyncio.wait_for(system_runtime.handle_io_states([True]), timeout=0.2)
+    assert time.monotonic() - started_at < 0.2
     await asyncio.wait_for(asyncio.to_thread(listener_started.wait, 1), 1)
 
     started_at = time.monotonic()
@@ -331,6 +333,41 @@ def test_burst_logs_are_complete_and_ordered(isolated_root_logger, tmp_path):
     assert actual_messages == expected_messages
 
 
+def test_reused_runtime_logging_refreshes_debug_switch(isolated_root_logger, tmp_path, monkeypatch):
+    logger = logging.getLogger("src.runtime.machine_runtime")
+    monkeypatch.delenv("BELTVISION_LOG_DEBUG", raising=False)
+    runtime_handler = configure_runtime_logging(tmp_path)
+    queue_handler = runtime_handler._queue_handler
+    detail_filter = next(
+        log_filter
+        for log_filter in runtime_handler._managed_file_handlers[1].filters
+        if hasattr(log_filter, "debug_enabled")
+    )
+
+    monkeypatch.setenv("BELTVISION_LOG_DEBUG", "1")
+    assert configure_runtime_logging(tmp_path) is runtime_handler
+    assert detail_filter.debug_enabled is True
+    assert queue_handler.level == logging.DEBUG
+    logger.debug("开启调试")
+
+    monkeypatch.delenv("BELTVISION_LOG_DEBUG", raising=False)
+    assert configure_runtime_logging(tmp_path) is runtime_handler
+    assert detail_filter.debug_enabled is False
+    assert queue_handler.level == logging.INFO
+    logger.debug("关闭调试")
+    runtime_handler.close()
+
+
+def test_runtime_logging_records_queue_metrics(isolated_root_logger, tmp_path):
+    runtime_handler = configure_runtime_logging(tmp_path)
+    logging.getLogger("tests.metrics").info("队列指标")
+    runtime_handler.close()
+
+    assert runtime_handler.max_queue_depth >= 1
+    assert runtime_handler.processed_record_count >= 1
+    assert runtime_handler.max_queue_delay_seconds >= 0
+
+
 def test_stop_drains_queue_is_idempotent_and_reports_late_records(isolated_root_logger, tmp_path, capsys):
     runtime_handler = configure_runtime_logging(tmp_path)
     queue_handler = runtime_handler.create_queue_handler()
@@ -354,6 +391,61 @@ def test_stop_drains_queue_is_idempotent_and_reports_late_records(isolated_root_
     assert listener_thread is not None and not listener_thread.is_alive()
     assert not any(isinstance(handler, RuntimeQueueHandler) for handler in isolated_root_logger.handlers)
     assert "监听器已停止" in capsys.readouterr().err
+
+
+def test_reconfigure_directory_stops_old_context_and_writes_only_current_directory(
+    isolated_root_logger, tmp_path
+):
+    first_directory = tmp_path / "first"
+    second_directory = tmp_path / "second"
+    logger = logging.getLogger("tests.reconfigure")
+    first_handler = configure_runtime_logging(first_directory)
+    first_listener_thread = first_handler._listener._thread
+    logger.info("first directory message")
+
+    second_handler = configure_runtime_logging(second_directory)
+    logger.info("second directory message")
+    second_handler.close()
+
+    log_name = f"{datetime.now().strftime('%Y-%m-%d')}.log"
+    first_text = (first_directory / log_name).read_text(encoding="utf-8")
+    second_text = (second_directory / log_name).read_text(encoding="utf-8")
+    assert "first directory message" in first_text
+    assert "second directory message" not in first_text
+    assert "second directory message" in second_text
+    assert "first directory message" not in second_text
+    assert first_listener_thread is not None and not first_listener_thread.is_alive()
+    assert not any(isinstance(handler, RuntimeQueueHandler) for handler in isolated_root_logger.handlers)
+
+
+def test_stop_then_reconfigure_creates_new_context(isolated_root_logger, tmp_path):
+    first_directory = tmp_path / "first"
+    second_directory = tmp_path / "second"
+    first_handler = configure_runtime_logging(first_directory)
+    first_listener_thread = first_handler._listener._thread
+    first_handler.stop()
+    first_handler.stop()
+
+    second_handler = configure_runtime_logging(second_directory)
+    logging.getLogger("tests.reconfigure_after_stop").info("new context message")
+    second_handler.close()
+
+    log_name = f"{datetime.now().strftime('%Y-%m-%d')}.log"
+    assert "new context message" in (second_directory / log_name).read_text(encoding="utf-8")
+    assert first_listener_thread is not None and not first_listener_thread.is_alive()
+    assert not any(isinstance(handler, RuntimeQueueHandler) for handler in isolated_root_logger.handlers)
+
+
+def test_close_runtime_logging_removes_queue_and_file_handlers(isolated_root_logger, tmp_path):
+    runtime_handler = configure_runtime_logging(tmp_path)
+    listener_thread = runtime_handler._listener._thread
+
+    close_runtime_logging(tmp_path)
+    close_runtime_logging(tmp_path)
+
+    assert listener_thread is not None and not listener_thread.is_alive()
+    assert not any(isinstance(handler, RuntimeQueueHandler) for handler in isolated_root_logger.handlers)
+    assert not any(isinstance(handler, DailyLogHandler) for handler in isolated_root_logger.handlers)
 
 
 def test_diagnostic_timing_records_are_separate_from_formal_log(isolated_root_logger, tmp_path):

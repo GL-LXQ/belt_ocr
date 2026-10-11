@@ -13,7 +13,11 @@ from src.logging_config import format_exception_traceback, summarize_log_reason
 from src.camera.camera import Camera, CaptureTask
 from src.config_util import MachineConfig, AppConfig
 from src.frequency_adapter import FrequencyAdapter
-from src.evidence_storage import EvidenceWriteError, save_evidence_images
+from src.evidence_storage import (
+    EvidenceWriteError,
+    cleanup_evidence_write,
+    save_evidence_images,
+)
 from src.enums import (
     EventType,
     FrequencyState,
@@ -2098,14 +2102,19 @@ class MachineRuntime:
                 None  # 证据图片和周期记录均已保存
         """
         # 保存本轮证据图片，失败时由图片存储模块清理本次新建文件。
-        save_evidence_images(
+        write_result = save_evidence_images(
             evidence_directory=record.evidence_directory,
             evidence_frames=evidence_frames,
             encode_image=self.camera.encode_image,
         )
 
         # 所有证据图片保存成功后，再写入周期记录。
-        self.database.write_cycle_record(record)
+        try:
+            self.database.write_cycle_record(record)
+        except Exception:
+            # 数据库失败时只清理本次新建的图片和空目录。
+            cleanup_evidence_write(write_result)
+            raise
 
     def schedule_timeout(
         self, cycle: Cycle, event_type: EventType, timeout_ms: int
