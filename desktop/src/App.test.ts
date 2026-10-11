@@ -178,6 +178,14 @@ beforeEach(() => {
         total_pages: 1,
       },
       '/api/v1/configuration': { settings: {}, revision: 'shell-test' },
+      '/api/v1/system/disk-status': {
+        available: true,
+        volume: 'D:',
+        total_bytes: 100_000_000_000,
+        used_bytes: 21_400_000_000,
+        free_bytes: 78_600_000_000,
+        status: 'normal',
+      },
     }
     if (!(url.pathname in responses)) throw new Error(`未配置接口：${url.pathname}`)
     return new Response(
@@ -215,11 +223,11 @@ describe('共享页面标题和导航', () => {
     expect(wrapper.get('.page-heading .workspace-chip').text()).toBe('监测未运行')
     expect(wrapper.get('.page-heading .connection-pill').text()).toBe('实时连接')
     const gpuMemory = wrapper.find('.gpu-memory-status')
-    expect(gpuMemory.exists()).toBe(route.path === '/realtime')
+    expect(gpuMemory.exists()).toBe(true)
+    expect(wrapper.find('.disk-status').exists()).toBe(true)
     if (route.path === '/realtime') {
-      expect(gpuMemory.text()).toContain('GPU 显存')
+      expect(gpuMemory.text()).toContain('GPU 4.8 / 8 GB')
       expect(gpuMemory.text()).toContain('4.8 / 8 GB')
-      expect(gpuMemory.text()).toContain('60%')
       expect(wrapper.find('.gpu-memory-demo').exists()).toBe(false)
       expect(
         fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
@@ -232,19 +240,22 @@ describe('共享页面标题和导航', () => {
     expect(wrapper.text()).not.toContain(route.meta.eyebrow)
   })
 
-  it('GPU 显存卡片跟随实时监测路由显示和隐藏', async () => {
+  it('GPU 和磁盘状态组件在页面切换时保持显示', async () => {
     const { wrapper, router } = await mountApp('/overview')
-    expect(wrapper.find('.gpu-memory-status').exists()).toBe(false)
+    expect(wrapper.find('.gpu-memory-status').exists()).toBe(true)
+    expect(wrapper.find('.disk-status').exists()).toBe(true)
 
     await router.push('/realtime')
     await flushPromises()
     expect(wrapper.find('.gpu-memory-status').exists()).toBe(true)
+    expect(wrapper.find('.disk-status').exists()).toBe(true)
     expect(wrapper.find('.workspace-chip').exists()).toBe(true)
     expect(wrapper.find('.connection-pill').exists()).toBe(true)
 
     await router.push('/history')
     await flushPromises()
-    expect(wrapper.find('.gpu-memory-status').exists()).toBe(false)
+    expect(wrapper.find('.gpu-memory-status').exists()).toBe(true)
+    expect(wrapper.find('.disk-status').exists()).toBe(true)
     expect(wrapper.find('.workspace-chip').exists()).toBe(true)
     expect(wrapper.find('.connection-pill').exists()).toBe(true)
   })
@@ -421,9 +432,8 @@ describe('GPU 显存实时刷新', () => {
     )
 
     expect(gpuRequests).toHaveLength(1)
-    expect(wrapper.get('.gpu-memory-value').text()).toBe('4.8 / 8 GB')
-    expect(wrapper.get('.gpu-memory-percentage').text()).toBe('60%')
-    expect(wrapper.get('.gpu-memory-peak').text()).toContain('4.8 GB')
+    expect(wrapper.get('.gpu-memory-status').text()).toContain('GPU 4.8 / 8 GB')
+    expect(wrapper.get('.gpu-memory-status').text()).toContain('峰值 4.8 GB')
     expect(wrapper.find('.gpu-memory-demo').exists()).toBe(false)
   })
 
@@ -441,20 +451,19 @@ describe('GPU 显存实时刷新', () => {
     expect(
       fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
     ).toHaveLength(2)
-    expect(wrapper.get('.gpu-memory-value').text()).toBe('6 / 8 GB')
-    expect(wrapper.get('.gpu-memory-percentage').text()).toBe('75%')
-    expect(wrapper.get('.gpu-memory-peak').text()).toContain('6.4 GB')
+    expect(wrapper.get('.gpu-memory-status').text()).toContain('GPU 6 / 8 GB')
+    expect(wrapper.get('.gpu-memory-status').text()).toContain('峰值 6.4 GB')
   })
 
   it('GPU 不可用或接口失败时清除显存数据且不影响监测状态', async () => {
     vi.useFakeTimers()
     const { wrapper, router } = await mountApp('/realtime')
-    expect(wrapper.get('.gpu-memory-value').text()).toBe('4.8 / 8 GB')
+    expect(wrapper.get('.gpu-memory-status').text()).toContain('GPU 4.8 / 8 GB')
 
     gpuMemoryFailure = true
     await vi.advanceTimersByTimeAsync(1000)
     await flushPromises()
-    expect(wrapper.get('.gpu-memory-value').text()).toBe('--')
+    expect(wrapper.get('.gpu-memory-status').text()).toContain('GPU --')
     expect(wrapper.get('.workspace-chip').text()).toBe('监测未运行')
     expect(runtimeError.value).toBe('')
 
@@ -464,10 +473,10 @@ describe('GPU 显存实时刷新', () => {
     await flushPromises()
     await router.push('/realtime')
     await flushPromises()
-    expect(wrapper.get('.gpu-memory-value').text()).toBe('--')
+    expect(wrapper.get('.gpu-memory-status').text()).toContain('GPU --')
   })
 
-  it('离开实时页后停止轮询，返回后立即恢复', async () => {
+  it('切换页面后继续轮询且不重复创建任务', async () => {
     vi.useFakeTimers()
     const { wrapper, router } = await mountApp('/realtime')
     const initialCount = fetchMock.mock.calls.filter(([url]) =>
@@ -479,14 +488,14 @@ describe('GPU 显存实时刷新', () => {
     await vi.advanceTimersByTimeAsync(2000)
     expect(
       fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
-    ).toHaveLength(initialCount)
-    expect(wrapper.find('.gpu-memory-status').exists()).toBe(false)
+    ).toHaveLength(initialCount + 2)
+    expect(wrapper.find('.gpu-memory-status').exists()).toBe(true)
 
     await router.push('/realtime')
     await flushPromises()
     expect(
       fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
-    ).toHaveLength(initialCount + 1)
+    ).toHaveLength(initialCount + 2)
   })
 
   it('连接断开时停止并清空，连接恢复后重新读取', async () => {
@@ -494,7 +503,7 @@ describe('GPU 显存实时刷新', () => {
     const { wrapper } = await mountApp('/realtime')
     connection.value = 'reconnecting'
     await nextTick()
-    expect(wrapper.get('.gpu-memory-value').text()).toBe('--')
+    expect(wrapper.get('.gpu-memory-status').text()).toContain('GPU --')
     const disconnectedCount = fetchMock.mock.calls.filter(([url]) =>
       String(url).endsWith('/system/gpu-memory'),
     ).length
@@ -539,7 +548,7 @@ describe('GPU 显存实时刷新', () => {
       ),
     )
     await flushPromises()
-    expect(wrapper.get('.gpu-memory-value').text()).toBe('--')
+    expect(wrapper.get('.gpu-memory-status').text()).toContain('GPU --')
   })
 
   it('组件卸载时取消未完成请求并清理定时任务', async () => {

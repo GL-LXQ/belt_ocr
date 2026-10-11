@@ -270,12 +270,12 @@ code,
   overflow: visible;
 }
 .page-heading {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   flex: none;
   align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
   gap: 12px 20px;
+  min-height: 40px;
   margin-bottom: 16px;
 }
 .page-heading-title,
@@ -285,13 +285,49 @@ code,
   gap: 12px;
 }
 .page-heading-status {
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  gap: 8px;
+  justify-content: flex-end;
+  min-width: 0;
+  width: 498px;
+  white-space: nowrap;
+}
+.page-heading-status .gpu-memory-status {
+  width: 190px;
+  flex: none;
+}
+.page-heading-status .disk-status {
+  width: 126px;
+  flex: none;
+  justify-content: center;
+}
+.page-heading-status .workspace-chip {
+  width: 76px;
+  flex: none;
+  justify-content: center;
+}
+.page-heading-status .connection-pill {
+  width: 82px;
+  flex: none;
+  justify-content: center;
 }
 .page-heading h1 {
   font-size: 26px;
   font-weight: 650;
   line-height: 1.35;
   letter-spacing: -0.04em;
+}
+@media (max-width: 1050px) {
+  .page-heading {
+    display: flex;
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+  .page-heading-status {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
 }
 .workspace-footer {
   display: flex;
@@ -726,7 +762,15 @@ code,
   .page-heading h1 {
     font-size: 24px;
   }
+  .page-heading {
+    display: flex;
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
   .page-heading-status {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
     gap: 8px;
   }
   .filter-conditions {

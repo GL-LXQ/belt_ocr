@@ -36,7 +36,7 @@ const router = useRouter()
 const ready = ref(false)
 const realtimeLayout = computed(() => ready.value && route.path === '/realtime')
 const gpuMemoryEnabled = computed(
-  () => ready.value && route.path === '/realtime' && connection.value === 'connected',
+  () => ready.value && connection.value === 'connected',
 )
 const loading = ref(true)
 const startupError = ref('')
@@ -60,7 +60,7 @@ let gpuMemoryGeneration = 0
 let gpuMemoryRequestPending = false
 const diskStatus = ref<DiskStatusData | null>(null)
 const diskStatusEnabled = computed(
-  () => ready.value && ['/overview', '/realtime'].includes(route.path) && connection.value === 'connected',
+  () => ready.value && connection.value === 'connected',
 )
 let diskStatusTimer: ReturnType<typeof setTimeout> | undefined
 let diskStatusController: AbortController | null = null
@@ -368,12 +368,11 @@ onBeforeUnmount(() => {
           </div>
           <div class="page-heading-status">
             <GpuMemoryStatus
-              v-if="route.path === '/realtime'"
               :used-gb="gpuMemory.usedGb"
               :total-gb="gpuMemory.totalGb"
               :peak-gb="gpuMemory.peakGb"
             />
-            <DiskStatus v-if="route.path === '/overview' || route.path === '/realtime'" :status="diskStatus" />
+            <DiskStatus :status="diskStatus" />
             <ElTag
               disable-transitions
               class="workspace-chip"

@@ -37,7 +37,6 @@ const percentage = computed(() => {
   return Math.min(100, Math.max(0, Math.round(rawPercentage)))
 })
 
-// 将有效显存数值格式为最多一位小数。
 const usedGbLabel = computed(() =>
   hasValidMemory.value ? props.usedGb!.toFixed(1).replace(/\.0$/, '') : '--',
 )
@@ -47,7 +46,6 @@ const totalGbLabel = computed(() =>
 const memoryLabel = computed(() =>
   hasValidMemory.value ? `${usedGbLabel.value} / ${totalGbLabel.value} GB` : '--',
 )
-const percentageLabel = computed(() => (hasValidMemory.value ? `${percentage.value}%` : '--'))
 const peakGbLabel = computed(() =>
   props.peakGb !== null && props.peakGb !== undefined && Number.isFinite(props.peakGb)
     ? `${props.peakGb.toFixed(1).replace(/\.0$/, '')} GB`
@@ -56,88 +54,52 @@ const peakGbLabel = computed(() =>
 </script>
 
 <template>
-  <article class="gpu-memory-status" aria-label="GPU 显存状态">
-    <div class="gpu-memory-icon" aria-hidden="true">
-      <ElIcon :size="18"><Cpu /></ElIcon>
+  <ElPopover placement="bottom-end" trigger="click" :width="250">
+    <template #reference>
+      <button class="gpu-memory-status" type="button" aria-label="GPU 显存状态">
+        <ElIcon :size="17" aria-hidden="true"><Cpu /></ElIcon>
+        <span>GPU {{ memoryLabel }}</span>
+        <span class="gpu-memory-peak-label">· 峰值 {{ peakGbLabel }}</span>
+        <span v-if="demo" class="gpu-memory-demo">演示</span>
+      </button>
+    </template>
+    <div class="gpu-memory-details" aria-label="GPU 显存详细信息">
+      <div><span>显存使用量</span><strong>{{ usedGbLabel }} GB</strong></div>
+      <div><span>显存总容量</span><strong>{{ totalGbLabel }} GB</strong></div>
+      <div><span>使用比例</span><strong>{{ hasValidMemory ? `${percentage}%` : '--' }}</strong></div>
+      <ElProgress
+        v-if="hasValidMemory"
+        :percentage="percentage"
+        :stroke-width="7"
+        :show-text="true"
+        color="var(--el-color-primary)"
+      />
+      <div><span>本次监测峰值</span><strong>{{ peakGbLabel }}</strong></div>
     </div>
-    <div class="gpu-memory-content">
-      <div class="gpu-memory-header">
-        <span class="gpu-memory-title"
-          >GPU 显存 <span v-if="demo" class="gpu-memory-demo">演示</span></span
-        >
-        <strong class="gpu-memory-value">{{ memoryLabel }}</strong>
-      </div>
-      <div class="gpu-memory-meter">
-        <ElProgress
-          v-if="hasValidMemory"
-          class="gpu-memory-progress"
-          :percentage="percentage"
-          :stroke-width="6"
-          :show-text="false"
-          color="var(--el-color-primary)"
-        />
-        <span class="gpu-memory-percentage">{{ percentageLabel }}</span>
-      </div>
-      <div class="gpu-memory-divider" aria-hidden="true"></div>
-      <div class="gpu-memory-peak">
-        <span>本次监测峰值</span>
-        <strong>{{ peakGbLabel }}</strong>
-      </div>
-    </div>
-  </article>
+  </ElPopover>
 </template>
 
 <style scoped>
 .gpu-memory-status {
-  display: flex;
-  flex: 0 1 240px;
+  display: inline-flex;
+  flex: none;
   align-items: center;
-  gap: 10px;
-  min-width: 208px;
-  max-width: 100%;
-  padding: 8px 10px;
-  overflow: hidden;
+  gap: 6px;
+  min-width: 0;
+  padding: 7px 9px;
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 9px;
+  color: var(--el-text-color-secondary);
   background: var(--el-bg-color, #fff);
   box-shadow: var(--shadow);
-}
-.gpu-memory-icon {
-  display: grid;
-  flex: none;
-  width: 32px;
-  height: 32px;
-  place-items: center;
-  border-radius: 9px;
-  color: var(--el-color-primary);
-  background: var(--el-color-primary-light-9);
-}
-.gpu-memory-content {
-  min-width: 0;
-  flex: 1;
-}
-.gpu-memory-header,
-.gpu-memory-meter {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  min-width: 0;
-}
-.gpu-memory-header {
-  gap: 8px;
-  line-height: 1.3;
-}
-.gpu-memory-title {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--el-text-color-secondary);
-  font-size: 11px;
-  text-overflow: ellipsis;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
   white-space: nowrap;
 }
+.gpu-memory-status strong { color: var(--el-text-color-primary); font-variant-numeric: tabular-nums; }
+.gpu-memory-peak-label { color: var(--el-text-color-secondary); }
 .gpu-memory-demo {
-  display: inline-block;
-  margin-left: 4px;
   padding: 1px 4px;
   border: 1px solid var(--el-color-primary-light-7);
   border-radius: 4px;
@@ -145,55 +107,7 @@ const peakGbLabel = computed(() =>
   font-size: 10px;
   line-height: 1.2;
 }
-.gpu-memory-value {
-  flex: none;
-  color: var(--el-text-color-primary);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  font-weight: 600;
-  white-space: nowrap;
-}
-.gpu-memory-meter {
-  gap: 8px;
-  margin-top: 7px;
-}
-.gpu-memory-progress {
-  min-width: 0;
-  flex: 1;
-}
-.gpu-memory-progress :deep(.el-progress-bar__outer) {
-  background: var(--el-color-primary-light-9);
-}
-.gpu-memory-percentage {
-  flex: none;
-  min-width: 30px;
-  color: var(--el-color-primary-dark-2);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  text-align: right;
-}
-.gpu-memory-divider {
-  height: 1px;
-  margin: 7px 0 6px;
-  background: var(--line);
-}
-.gpu-memory-peak {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  color: var(--el-text-color-secondary);
-  font-size: 11px;
-}
-.gpu-memory-peak strong {
-  color: var(--el-text-color-primary);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-@media (max-width: 680px) {
-  .gpu-memory-status {
-    flex-basis: 230px;
-  }
-}
+.gpu-memory-details { display: grid; gap: 8px; color: var(--el-text-color-secondary); font-size: 12px; }
+.gpu-memory-details > div { display: flex; justify-content: space-between; gap: 12px; }
+.gpu-memory-details strong { color: var(--el-text-color-primary); font-variant-numeric: tabular-nums; }
 </style>
