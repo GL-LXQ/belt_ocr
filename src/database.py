@@ -12,7 +12,7 @@ from src.logging_config import summarize_log_reason
 from src.config_util import AppConfig
 from src.repo.machine_repo import MachineRepo
 from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo
-from src.repo.abnormal_event_repo import AbnormalEventRepo
+from src.repo.abnormal_event_repo import AbnormalEventRepo, is_sqlite_busy_error
 
 
 logger = logging.getLogger(__name__)
@@ -59,11 +59,8 @@ class Database:
         self.machine_repo = MachineRepo(config.database_path)
         self.abnormal_event_repo = AbnormalEventRepo(config.database_path)
 
-        # 创建周期记录写入锁。
-        self._cycle_record_write_lock = threading.Lock()
-
-        # 串行保存后台异常事件。
-        self._abnormal_event_write_lock = threading.Lock()
+        # 串行执行所有数据库写入事务。
+        self._database_write_lock = threading.Lock()
 
         # 初始化实例锁文件与运行库连接状态。
         self.lock_file = None
@@ -166,8 +163,8 @@ class Database:
         # 将业务字段整理为周期表对应的列值。
         record_values = CycleRecordRepo.serialize_record_values(record)
 
-        # 串行执行周期记录的数据库事务。
-        with self._cycle_record_write_lock:
+        # 串行执行数据库写入事务。
+        with self._database_write_lock:
             for attempt_number in range(2):
                 try:
                     # 每次尝试都重新连接并执行完整事务。
@@ -192,14 +189,8 @@ class Database:
                                 return
                     return
                 except sqlite3.OperationalError as error:
-                    # 识别当前 Python 版本提供的 SQLite 写锁错误信息。
-                    error_name = getattr(error, "sqlite_errorname", None)
-                    write_lock_busy = (
-                        error_name.startswith("SQLITE_BUSY")
-                        if error_name is not None
-                        else str(error).lower() == "database is locked"
-                    )
-                    if not write_lock_busy or attempt_number == 1:
+                    # 仅对 SQLite 写锁竞争进行一次有限重试。
+                    if not is_sqlite_busy_error(error) or attempt_number == 1:
                         raise
 
                     # 关闭本次连接后等待下一次写入尝试。
@@ -297,8 +288,8 @@ class Database:
         if create_time is None:
             create_time = time.time()
 
-        # 在异常写锁内完成一次数据库写入。
-        with self._abnormal_event_write_lock:
+        # 在统一数据库写锁内完成一次数据库写入。
+        with self._database_write_lock:
             abnormal_event_id = self.abnormal_event_repo.insert(
                 create_time,
                 machine_id,

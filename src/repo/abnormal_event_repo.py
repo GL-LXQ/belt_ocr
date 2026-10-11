@@ -2,9 +2,26 @@
 
 import json
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 from src.enums import AbnormalHandlingStatus, EventType
+
+
+def is_sqlite_busy_error(error: sqlite3.Error) -> bool:
+    """判断数据库异常是否属于 SQLite 写锁竞争。
+
+    Args:
+        error: SQLite 抛出的数据库异常。
+
+    Returns:
+        True  # 属于 SQLITE_BUSY 或 database is locked
+        False  # 不属于写锁竞争
+    """
+    error_name = getattr(error, "sqlite_errorname", None)
+    if isinstance(error_name, str):
+        return error_name.startswith("SQLITE_BUSY")
+    return str(error).lower() == "database is locked"
 
 
 # 列表和分页共用结构化业务字段，技术堆栈单独在详情中读取。
@@ -234,34 +251,41 @@ class AbnormalEventRepo:
             返回示例：
                 1  # 新增异常记录的主键
         """
-        # 在一次事务中写入明确字段和默认处理状态。
-        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
-            with connection:
-                cursor = connection.execute(
-                    "INSERT INTO abnormal_events "
-                    "(create_time, update_time, machine_id, cycle_id, event_type, "
-                    "event_id, reason, detail, frequency_meter_serial, "
-                    "frequency_value_hz, capacity, "
-                    "occupied, handling_status, traceback_text) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        create_time,
-                        create_time,
-                        machine_id,
-                        cycle_id,
-                        event_type.value if event_type is not None else None,
-                        event_id,
-                        reason,
-                        detail,
-                        frequency_meter_serial,
-                        frequency_value_hz,
-                        capacity,
-                        occupied,
-                        AbnormalHandlingStatus.PENDING.value,
-                        traceback_text,
-                    ),
-                )
-                return cursor.lastrowid
+        for attempt_number in range(2):
+            try:
+                # 每次尝试都使用新连接完成完整事务。
+                with closing(sqlite3.connect(self.database_path, timeout=3)) as connection:
+                    with connection:
+                        cursor = connection.execute(
+                            "INSERT INTO abnormal_events "
+                            "(create_time, update_time, machine_id, cycle_id, event_type, "
+                            "event_id, reason, detail, frequency_meter_serial, "
+                            "frequency_value_hz, capacity, "
+                            "occupied, handling_status, traceback_text) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                create_time,
+                                create_time,
+                                machine_id,
+                                cycle_id,
+                                event_type.value if event_type is not None else None,
+                                event_id,
+                                reason,
+                                detail,
+                                frequency_meter_serial,
+                                frequency_value_hz,
+                                capacity,
+                                occupied,
+                                AbnormalHandlingStatus.PENDING.value,
+                                traceback_text,
+                            ),
+                        )
+                        return cursor.lastrowid
+            except sqlite3.OperationalError as error:
+                # 仅对 SQLite 写锁竞争进行一次有限重试。
+                if not is_sqlite_busy_error(error) or attempt_number == 1:
+                    raise
+                time.sleep(0.1)
 
     def list_machine_ids(self) -> list[str]:
         """读取已有异常事件关联的机器编号。
