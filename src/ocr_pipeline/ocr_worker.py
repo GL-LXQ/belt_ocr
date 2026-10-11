@@ -46,7 +46,7 @@ def run_ocr_worker(connection, config_path):
         connection.send(("initializing", "导入推理依赖"))
         import numpy as np
         from .config import load_config
-        from .engine import BeltOCREngine
+        from .ocr_engine import BeltOCREngine
 
         # 读取配置并初始化 OCR 模型。
         configuration = load_config(config_path)

@@ -7,11 +7,10 @@ import numpy as np
 import pytest
 
 from ocr_debug import debug_ocr_image as debug
-from src.ocr.belt_edge_filter import EdgeFilterResult
-from src.ocr.belt_no_text_filter import NoTextFilterResult
-from src.ocr.config import load_config, ROIConfig, PreprocessConfig, GrayscaleStep
-from src.ocr.engine import BeltOCREngine
-from src.ocr.types import OCRLine
+from src.ocr_pipeline.image_filters import EdgeFilterResult, NoTextFilterResult
+from src.ocr_pipeline.config import load_config, ROIConfig, PreprocessConfig, GrayscaleStep
+from src.ocr_pipeline.ocr_engine import BeltOCREngine
+from src.ocr_pipeline.types import OCRLine
 
 
 class RecordingBackend:
@@ -35,7 +34,7 @@ class RecordingBackend:
 
 @pytest.fixture
 def setup_debug(tmp_path, monkeypatch):
-    config = load_config(Path("src/ocr/config.yaml"))
+    config = load_config(Path("src/ocr_pipeline/config.yaml"))
     config.roi = ROIConfig(enabled=True, x=3, y=4, w=24, h=20)
     config.preprocess = PreprocessConfig(enabled=True, steps=[GrayscaleStep()])
     backend = RecordingBackend()
@@ -44,7 +43,7 @@ def setup_debug(tmp_path, monkeypatch):
     input_directory.mkdir()
     monkeypatch.setattr(debug, "analyze_no_text_frame", lambda image: NoTextFilterResult(False, 8, 5, [], None))
     monkeypatch.setattr(
-        debug, "analyze",
+        debug, "analyze_edge_text",
         lambda image, debug_path: EdgeFilterResult(False, (0, 20), 24, 20, .03, 4, 2., 10, 20, 10, 40, 0, 0, []),
     )
     return input_directory, tmp_path / "output", engine, backend
@@ -112,7 +111,7 @@ def test_filters_are_disjoint_and_diagnostic_is_separate(setup_debug, monkeypatc
     write_inputs(inputs, 3)
     monkeypatch.setattr(debug, "analyze_no_text_frame", lambda image: NoTextFilterResult(True, 1, 1, [], None))
     monkeypatch.setattr(
-        debug, "analyze",
+        debug, "analyze_edge_text",
         lambda image, debug_path: EdgeFilterResult(True, (0, 20), 24, 20, .03, 4, 2., 10, 20, 10, 40, 1, 1, []),
     )
     summary = debug.run_debug(inputs, output, engine=engine)
@@ -124,7 +123,9 @@ def test_filters_are_disjoint_and_diagnostic_is_separate(setup_debug, monkeypatc
     assert read_result(output, 1)["edge_filter"]["excluded"] is True
 
 
-@pytest.mark.parametrize("stage", ["read_image", "prepare_roi", "analyze_no_text_frame", "analyze", "process"])
+@pytest.mark.parametrize(
+    "stage", ["read_image", "prepare_roi", "analyze_no_text_frame", "analyze_edge_text", "process"]
+)
 def test_preparation_failure_has_no_false_pass_log(setup_debug, monkeypatch, stage):
     inputs, output, engine, backend = setup_debug
     write_inputs(inputs, 2)

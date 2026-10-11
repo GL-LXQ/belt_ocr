@@ -7,7 +7,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from .process import OcrAbortedError, OcrProcess
+from .ocr_subprocess import OcrAbortedError, OcrProcess
 
 
 logger = logging.getLogger(__name__)
@@ -138,7 +138,7 @@ class OcrWorkerPool:
                     raise OcrAbortedError("OCR Worker 池已停止分配")
                 if self._available:
                     worker = self._available.popleft()
-                    if worker.failure is not None or worker.cleanup_error is not None or worker._abort.is_set():
+                    if not worker.is_ready_for_next_operation():
                         continue
                     break
                 self._changed.clear()
@@ -149,14 +149,7 @@ class OcrWorkerPool:
         finally:
             # 仅归还未停止、未故障且实际调用已结束的 Worker。
             with self._lock:
-                operation = worker.operation
-                if (
-                    not self._stopping
-                    and worker.failure is None
-                    and worker.cleanup_error is None
-                    and not worker._abort.is_set()
-                    and (operation is None or operation.finished.is_set())
-                ):
+                if not self._stopping and worker.is_ready_for_next_operation():
                     self._available.append(worker)
                     self._changed.set()
 

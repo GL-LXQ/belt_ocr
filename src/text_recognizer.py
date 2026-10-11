@@ -17,14 +17,17 @@ import cv2
 from src.models import CycleFrame, OCRResult
 from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
 from src.logging_config import configure_ocr_frame_debug
-from src.ocr.belt_edge_filter import analyze as analyze_edge_filter
-from src.ocr.belt_no_text_filter import MIN_CLUSTER_COMPONENT_COUNT, analyze_no_text_frame
-from src.ocr.config import load_config
-from src.ocr.process import OcrProcess
-from src.ocr.preprocess import ImagePreprocessor
-from src.ocr.roi import prepare_roi
-from src.ocr.types import PreparedOCRFrame
-from src.ocr.worker_pool import OcrWorkerPool
+from src.ocr_pipeline.image_filters import (
+    MIN_CLUSTER_COMPONENT_COUNT,
+    analyze_edge_text,
+    analyze_no_text_frame,
+)
+from src.ocr_pipeline.config import load_config
+from src.ocr_pipeline.ocr_subprocess import OcrProcess
+from src.ocr_pipeline.image_preprocess import ImagePreprocessor
+from src.ocr_pipeline.image_preprocess import prepare_roi
+from src.ocr_pipeline.types import PreparedOCRFrame
+from src.ocr_pipeline.ocr_worker_pool import OcrWorkerPool
 
 
 logger = logging.getLogger(__name__)
@@ -103,7 +106,7 @@ class TextRecognizer:
                 None  # OCR 访问控制和进程引用已初始化
         """
         # 确定本次监测使用的 OCR 配置路径。
-        self.ocr_config_path = ocr_config_path or Path(__file__).resolve().parent / "ocr" / "config.yaml"
+        self.ocr_config_path = ocr_config_path or Path(__file__).resolve().parent / "ocr_pipeline" / "config.yaml"
         config = load_config(self.ocr_config_path)
         self.roi_config = config.roi
         logging_config = getattr(config, "logging", None)
@@ -613,7 +616,7 @@ class TextRecognizer:
         # 在未经增强的 ROI 上执行边缘文字分析，并复用分析结果。
         edge_started_at = time.perf_counter()
         try:
-            edge_result = analyze_edge_filter(roi_image)
+            edge_result = analyze_edge_text(roi_image)
         except (ValueError, cv2.error) as error:
             logger.error(
                 "图片准备失败 cycle_id=%s 图片：第%03d张 frame_id=%s 失败阶段：边缘文字过滤 原因：%s",

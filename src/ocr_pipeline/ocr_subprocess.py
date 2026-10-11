@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .worker import run_ocr_worker
+from .ocr_worker import run_ocr_worker
 
 
 logger = logging.getLogger(__name__)
@@ -299,6 +299,24 @@ class OcrProcess:
             and operation.machine_id == machine_id
             and operation.cycle_id == cycle_id
             and not operation.finished.is_set()
+        )
+
+    def is_ready_for_next_operation(self) -> bool:
+        """判断进程是否可以接收下一次 OCR 操作。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            True  # 进程没有故障、停止请求或未结束操作
+            False  # 进程当前不能接收新的操作
+        """
+        operation = self.operation
+        return (
+            self.failure is None
+            and self.cleanup_error is None
+            and not self._abort.is_set()
+            and (operation is None or operation.finished.is_set())
         )
 
     def initialize(self):

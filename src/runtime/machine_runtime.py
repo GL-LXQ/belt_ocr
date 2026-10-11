@@ -26,7 +26,7 @@ from src.enums import (
 from src.camera.hikrobot_sdk import CameraFrame, MvsError
 from src.models import Cycle, CycleFrame, RuntimeEvent, PublishEvent
 from src.async_utils import run_blocking_operation
-from src.ocr.process import OcrAbortedError, OcrProcessError
+from src.ocr_pipeline.ocr_subprocess import OcrAbortedError, OcrProcessError
 from src.text_recognizer import OCRProcessingError, FrameProcessingStats, TextRecognizer
 from src.database import Database
 from src.repo.cycle_record_repo import CommitIntegrityConflictError, CycleRecord

@@ -5,8 +5,8 @@ import numpy as np
 from paddlex.inference.pipelines.components.common.crop_image_regions import CropByPolys
 from paddlex.inference.pipelines.components.common.sort_boxes import SortQuadBoxes
 
-from src.ocr.backends.paddle_backend import PaddleOCRBackend
-from src.ocr.config import OCRConfig
+from src.ocr_pipeline.backends.paddle_ocr_backend import PaddleOCRBackend
+from src.ocr_pipeline.config import OCRConfig
 
 
 class FakeDetection:
