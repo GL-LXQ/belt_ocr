@@ -53,9 +53,8 @@ class FrequencyAdapter:
         """
         # 记录本次监测的频率数据来源。
         logger.info(
-            "频率数据来源：模拟读数，尚未接入真实频率仪 machine_id=%s，频率仪序列号：%s",
-            self.machine.machine_id,
-            self.machine.frequency_meter_serial,
+            "频率来源：模拟读数，未接入真实频率仪",
+            extra={"machine_id": self.machine.machine_id},
         )
 
         # 保存当前读取周期和已发送的读数数量。
@@ -116,9 +115,8 @@ class FrequencyAdapter:
 
             # 记录本轮已发送的频率读数。
             logger.debug(
-                "频率读数 machine_id=%s cycle_id=%s，第 %s 条，频率 %s Hz",
-                self.machine.machine_id,
-                cycle_id,
+                '频率读数，第 %s 条，频率 %s Hz',
                 readings_sent,
                 value_hz,
+                extra={'machine_id': self.machine.machine_id, 'cycle_id': cycle_id},
             )

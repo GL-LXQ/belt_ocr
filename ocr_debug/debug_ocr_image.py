@@ -21,18 +21,19 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.ocr.belt_edge_filter import EdgeFilterResult, analyze
-from src.ocr.belt_no_text_filter import (
+from src.ocr_pipeline.image_filters import (
     CLUSTER_WINDOW_HEIGHT,
     CLUSTER_WINDOW_WIDTH,
+    EdgeFilterResult,
     MIN_CLUSTER_COMPONENT_COUNT,
     NoTextFilterResult,
+    analyze_edge_text,
     analyze_no_text_frame,
 )
-from src.ocr.config import load_config
-from src.ocr.engine import BeltOCREngine
-from src.ocr.roi import prepare_roi
-from src.ocr.types import OCRLine
+from src.ocr_pipeline.config import load_config
+from src.ocr_pipeline.ocr_engine import BeltOCREngine
+from src.ocr_pipeline.image_preprocess import prepare_roi
+from src.ocr_pipeline.types import OCRLine
 
 
 SUPPORTED_SUFFIXES = {".bmp", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
@@ -142,7 +143,7 @@ def create_engine(
     """加载现有 OCR 配置并创建可复用的 OCR 引擎。
 
     Args:
-        config_path: 可选 OCR 配置路径，默认使用 src/ocr/config.yaml。
+        config_path: 可选 OCR 配置路径，默认使用 src/ocr_pipeline/config.yaml。
         backend: 可选 OCR 后端替身，测试时用于避免加载真实模型。
 
     Returns:
@@ -150,7 +151,7 @@ def create_engine(
             BeltOCREngine(...)  # 已加载配置且可处理多张图片的引擎
     """
     # 配置路径固定从项目根目录解析，避免受到当前工作目录影响。
-    path = config_path or PROJECT_ROOT / "src" / "ocr" / "config.yaml"
+    path = config_path or PROJECT_ROOT / "src" / "ocr_pipeline" / "config.yaml"
     config = load_config(path)
     return BeltOCREngine(config, backend=backend)
 
@@ -568,7 +569,7 @@ def debug_single_image(
         next_step_index += 1
         stage_file_index += 1
         edge_debug_path = output_directory / f"{stage_file_index:02d}_edge_filter.png"
-        edge_result: EdgeFilterResult = analyze(roi_image, debug_path=edge_debug_path)
+        edge_result: EdgeFilterResult = analyze_edge_text(roi_image, debug_path=edge_debug_path)
         edge_elapsed_ms = (perf_counter() - edge_started_at) * 1000
         excluded = no_text_result.excluded or edge_result.excluded
 

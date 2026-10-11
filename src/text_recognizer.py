@@ -17,14 +17,17 @@ import cv2
 from src.models import CycleFrame, OCRResult
 from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
 from src.logging_config import configure_ocr_frame_debug
-from src.ocr.belt_edge_filter import analyze as analyze_edge_filter
-from src.ocr.belt_no_text_filter import MIN_CLUSTER_COMPONENT_COUNT, analyze_no_text_frame
-from src.ocr.config import load_config
-from src.ocr.process import OcrProcess
-from src.ocr.preprocess import ImagePreprocessor
-from src.ocr.roi import prepare_roi
-from src.ocr.types import PreparedOCRFrame
-from src.ocr.worker_pool import OcrWorkerPool
+from src.ocr_pipeline.image_filters import (
+    MIN_CLUSTER_COMPONENT_COUNT,
+    analyze_edge_text,
+    analyze_no_text_frame,
+)
+from src.ocr_pipeline.config import load_config
+from src.ocr_pipeline.ocr_subprocess import OcrProcess
+from src.ocr_pipeline.image_preprocess import ImagePreprocessor
+from src.ocr_pipeline.image_preprocess import prepare_roi
+from src.ocr_pipeline.types import PreparedOCRFrame
+from src.ocr_pipeline.ocr_worker_pool import OcrWorkerPool
 
 
 logger = logging.getLogger(__name__)
@@ -103,7 +106,7 @@ class TextRecognizer:
                 None  # OCR 访问控制和进程引用已初始化
         """
         # 确定本次监测使用的 OCR 配置路径。
-        self.ocr_config_path = ocr_config_path or Path(__file__).resolve().parent / "ocr" / "config.yaml"
+        self.ocr_config_path = ocr_config_path or Path(__file__).resolve().parent / "ocr_pipeline" / "config.yaml"
         config = load_config(self.ocr_config_path)
         self.roi_config = config.roi
         logging_config = getattr(config, "logging", None)
@@ -597,11 +600,14 @@ class TextRecognizer:
                     f"无字帧过滤：淘汰，耗时 {no_text_elapsed_ms:.2f} ms",
                     (
                         f"原因：合格连通域 {no_text_result.component_count} 个，最大聚集区域内疑似字符 "
-                        f"{no_text_result.max_cluster_count} 个，要求至少 {MIN_CLUSTER_COMPONENT_COUNT} 个",
+                        f"{no_text_result.max_cluster_count} 个，要求至少 {MIN_CLUSTER_COMPONENT_COUNT} 个"
                     ),
                     "处理结果：已过滤，不进入OCR",
                 ])
-                logger.debug("\n".join(debug_lines))
+                logger.debug(
+                    "\n".join(debug_lines),
+                    extra={"frame_debug": True, "cycle_id": frame.cycle_id},
+                )
             return None
         stats.no_text_remaining_count += 1
         if debug_enabled:
@@ -613,7 +619,7 @@ class TextRecognizer:
         # 在未经增强的 ROI 上执行边缘文字分析，并复用分析结果。
         edge_started_at = time.perf_counter()
         try:
-            edge_result = analyze_edge_filter(roi_image)
+            edge_result = analyze_edge_text(roi_image)
         except (ValueError, cv2.error) as error:
             logger.error(
                 "图片准备失败 cycle_id=%s 图片：第%03d张 frame_id=%s 失败阶段：边缘文字过滤 原因：%s",
@@ -634,7 +640,10 @@ class TextRecognizer:
                     f"原因：{side}边缘发现 {hit_count} 处疑似文字，检测宽度 {edge_result.edge_width} 像素",
                     "处理结果：已过滤，不进入OCR",
                 ])
-                logger.debug("\n".join(debug_lines))
+                logger.debug(
+                    "\n".join(debug_lines),
+                    extra={"frame_debug": True, "cycle_id": frame.cycle_id},
+                )
             return None
         stats.edge_remaining_count += 1
         if debug_enabled:
@@ -664,7 +673,10 @@ class TextRecognizer:
                 f"图像增强：完成，耗时 {enhancement_elapsed_ms:.2f} ms",
                 "处理结果：进入OCR",
             ])
-            logger.debug("\n".join(debug_lines))
+            logger.debug(
+                "\n".join(debug_lines),
+                extra={"frame_debug": True, "cycle_id": frame.cycle_id},
+            )
         enhanced_image = processed.image
 
         # 保存增强图片、原始帧和完整坐标还原信息。
@@ -886,6 +898,7 @@ class TextRecognizer:
 
         # 按 frame_id 建立 CycleFrame 索引。
         frames_by_id = {frame.frame_id: frame for frame in frames}
+        cycle_id = frames[0].cycle_id if frames else None
 
         # 收集 OCR 文字，并按去空白后的字符数分为 20、8、3、2 四类。
         candidates_by_length: defaultdict[int, list[dict]] = defaultdict(list)
@@ -920,7 +933,11 @@ class TextRecognizer:
 
             # 当前类别没有候选时记录复核原因。
             if not candidates:
-                logger.debug("%s字符文字没有候选，人工复核", character_length)
+                logger.debug(
+                    "%s字符文字没有候选，人工复核",
+                    character_length,
+                    extra={"cycle_id": cycle_id},
+                )
                 review_reasons.append(f"没有可靠的 {character_length} 位文字")
                 continue
 
@@ -935,7 +952,11 @@ class TextRecognizer:
 
                 # 候选均不符合格式时记录复核原因。
                 if not candidates:
-                    logger.debug("%s字符文字没有格式正确的候选，人工复核", character_length)
+                    logger.debug(
+                        "%s字符文字没有格式正确的候选，人工复核",
+                        character_length,
+                        extra={"cycle_id": cycle_id},
+                    )
                     review_reasons.append(f"没有格式正确的 {character_length} 位文字")
                     continue
 
@@ -958,7 +979,11 @@ class TextRecognizer:
 
             # 最高置信度仍不足时记录复核原因。
             if best_candidate["confidence"] < minimum_confidence:
-                logger.debug("%s字符文字没有可靠候选，人工复核", character_length)
+                logger.debug(
+                    "%s字符文字没有可靠候选，人工复核",
+                    character_length,
+                    extra={"cycle_id": cycle_id},
+                )
                 review_reasons.append(f"{character_length} 位文字最高置信度不足")
                 continue
 
@@ -991,7 +1016,10 @@ class TextRecognizer:
 
         # 没有可靠的 8 字符候选时，记录人工复核原因。
         if not reliable_eight_candidates:
-            logger.debug("8字符文字没有可靠候选，人工复核")
+            logger.debug(
+                "8字符文字没有可靠候选，人工复核",
+                extra={"cycle_id": cycle_id},
+            )
             review_reasons.append("没有可靠的 8 位文字")
         else:
             # 有可靠候选时，按连续编号规则选出最终 8 字符文字。

@@ -7,7 +7,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from .process import OcrAbortedError, OcrProcess
+from .ocr_subprocess import OcrAbortedError, OcrProcess
 
 
 logger = logging.getLogger(__name__)
@@ -98,8 +98,13 @@ class OcrWorkerPool:
             self.request_abort()
             raise
 
-        # 输出已就绪的 Worker 数量和进程编号。
-        logger.info("OCR Worker 已全部就绪，数量=%s，PID=%s", len(self.workers), [worker.process_id for worker in self.workers])
+        # 输出模型就绪状态，进程编号放入详细日志。
+        logger.info("模型已就绪，Worker数量%s", len(self.workers), extra={"log_scope": "OCR"})
+        logger.debug(
+            "Worker进程：%s",
+            "、".join(str(worker.process_id) for worker in self.workers),
+            extra={"log_scope": "OCR"},
+        )
 
     async def initialize_async(self):
         """通过各 Worker 的实际操作入口依次等待全部模型就绪。
@@ -117,8 +122,13 @@ class OcrWorkerPool:
             self.request_abort()
             raise
 
-        # 输出已就绪的 Worker 数量和进程编号。
-        logger.info("OCR Worker 已全部就绪，数量=%s，PID=%s", len(self.workers), [worker.process_id for worker in self.workers])
+        # 输出模型就绪状态，进程编号放入详细日志。
+        logger.info("模型已就绪，Worker数量%s", len(self.workers), extra={"log_scope": "OCR"})
+        logger.debug(
+            "Worker进程：%s",
+            "、".join(str(worker.process_id) for worker in self.workers),
+            extra={"log_scope": "OCR"},
+        )
 
     @asynccontextmanager
     async def acquire(self):
@@ -138,7 +148,7 @@ class OcrWorkerPool:
                     raise OcrAbortedError("OCR Worker 池已停止分配")
                 if self._available:
                     worker = self._available.popleft()
-                    if worker.failure is not None or worker.cleanup_error is not None or worker._abort.is_set():
+                    if not worker.is_ready_for_next_operation():
                         continue
                     break
                 self._changed.clear()
@@ -149,14 +159,7 @@ class OcrWorkerPool:
         finally:
             # 仅归还未停止、未故障且实际调用已结束的 Worker。
             with self._lock:
-                operation = worker.operation
-                if (
-                    not self._stopping
-                    and worker.failure is None
-                    and worker.cleanup_error is None
-                    and not worker._abort.is_set()
-                    and (operation is None or operation.finished.is_set())
-                ):
+                if not self._stopping and worker.is_ready_for_next_operation():
                     self._available.append(worker)
                     self._changed.set()
 

@@ -10,9 +10,8 @@ import cv2
 import numpy as np
 
 from .config import AppConfig
-from .grouping import group_lines_into_blocks
-from .preprocess import ImagePreprocessor
-from .roi import PreparedROI, prepare_roi
+from .image_preprocess import ImagePreprocessor, prepare_roi
+from .text_block_grouper import group_lines_into_blocks
 from .types import OCRLine
 
 
@@ -63,92 +62,6 @@ class BeltOCREngine:
             if not any(path == root or root in path.parents for root in resolved_roots):
                 raise PermissionError(f"图片路径不在 allowed_roots 中: {path}")
         return path
-
-    def _resolve_roi(self, image: np.ndarray) -> tuple[np.ndarray, int, int]:
-        """按配置裁剪识别区域并返回其在输入图片中的偏移。
-
-        Args:
-            image: 待裁剪的图片数组。
-
-        Returns:
-            返回示例：
-                (
-                    image,  # 裁剪后的图片数组
-                    10,  # 区域左上角的横坐标
-                    20,  # 区域左上角的纵坐标
-                )
-        """
-        # 未启用 ROI 时使用整张图片。
-        roi = self.config.roi
-        h_img, w_img = image.shape[:2]
-        if not roi.enabled:
-            return image, 0, 0
-
-        # 图片尺寸变化时按参考尺寸缩放 ROI，未允许缩放则报错。
-        x, y, w, h = roi.x, roi.y, roi.w, roi.h
-        if roi.reference_width and roi.reference_height:
-            if (w_img, h_img) != (roi.reference_width, roi.reference_height):
-                if not roi.scale_if_size_changes:
-                    raise ValueError(
-                        f"图像尺寸 {w_img}x{h_img} 与 ROI 参考尺寸 "
-                        f"{roi.reference_width}x{roi.reference_height} 不一致"
-                    )
-                sx = w_img / roi.reference_width
-                sy = h_img / roi.reference_height
-                x, y = round(x * sx), round(y * sy)
-                w, h = round(w * sx), round(h * sy)
-
-        # 将 ROI 限制在图片内，并拒绝空区域。
-        x = max(0, x)
-        y = max(0, y)
-        x2 = min(w_img, x + w)
-        y2 = min(h_img, y + h)
-        if x2 <= x or y2 <= y:
-            raise ValueError("ROI 超出图像范围或面积为 0")
-        return image[y:y2, x:x2], x, y
-
-    def _resize_to_reference(
-        self, image: np.ndarray
-    ) -> tuple[np.ndarray, float, float]:
-        """按配置缩放到参考尺寸，并返回还原原图坐标的比例。
-
-        Args:
-            image: 输入图片数组。
-
-        Returns:
-            返回示例：
-                (
-                    image,  # 调整尺寸后的图片
-                    1.0,  # 横坐标还原到原图的比例
-                    1.0,  # 纵坐标还原到原图的比例
-                )
-        """
-        # 未启用参考尺寸缩放时保留原图。
-        roi = self.config.roi
-        if not roi.enabled or not roi.resize_to_reference:
-            return image, 1.0, 1.0
-
-        # 检查参考尺寸，并跳过尺寸相同的图片。
-        reference_width = roi.reference_width
-        reference_height = roi.reference_height
-        if reference_width is None or reference_height is None:
-            raise ValueError("自动缩放需要配置 ROI 参考尺寸")
-
-        image_height, image_width = image.shape[:2]
-        if (image_width, image_height) == (reference_width, reference_height):
-            return image, 1.0, 1.0
-
-        # 缩放图片并计算坐标还原比例。
-        resized = cv2.resize(
-            image,
-            (reference_width, reference_height),
-            interpolation=cv2.INTER_LINEAR,
-        )
-        return (
-            resized,
-            image_width / reference_width,
-            image_height / reference_height,
-        )
 
     def _touches_edge(self, bbox: list[int], roi_width: int, roi_height: int) -> bool:
         f = self.config.filters

@@ -510,15 +510,22 @@ class Camera:
             value = result.statistics.get(name)
             startup_timings[name] = "None" if value is None else f"{value:.1f} ms"
 
-        # 用一条日志记录采集结果和启动阶段耗时。
+        # 用一条正式日志记录采集结果。
         logger.info(
-            "相机采集完成 machine_id=%s cycle_id=%s，采集 %s 张，耗时 %.0f ms，实际约 %.1f FPS，"
-            "线程等待 %s，SDK准备 %s，首帧等待 %s，准备后剩余窗口 %s，START到首帧 %s",
+            "相机采集完成 machine_id=%s cycle_id=%s，采集 %s 张，耗时 %.0f ms，实际 %.1f FPS",
             self.machine_id,
             cycle_id,
             len(result.frames),
             result.statistics["capture_duration_seconds"] * 1000,
             result.statistics["actual_frame_rate_fps"],
+        )
+
+        # 将采集准备阶段和首帧诊断写入详细日志。
+        logger.debug(
+            "相机准备 machine_id=%s cycle_id=%s，线程等待 %s，SDK准备 %s，首帧等待 %s，"
+            "准备后剩余窗口 %s，START到首帧 %s",
+            self.machine_id,
+            cycle_id,
             startup_timings["capture_thread_wait_ms"],
             startup_timings["sdk_prepare_ms"],
             startup_timings["first_frame_wait_ms"],
@@ -540,7 +547,7 @@ class Camera:
             diagnostic_timings[name] = "None" if value is None else f"{value:.1f} ms"
 
         # 汇总取帧停顿、疑似编号缺口和停止取流耗时。
-        logger.info(
+        logger.debug(
             "相机取帧诊断 machine_id=%s cycle_id=%s，取帧循环结束 %s，超出截止 %s，StopGrabbing %s，"
             "取帧调用 %s 次，无帧返回 %s 次，单次取帧最长 %s，有效帧最大间隔 %s，最后一帧返回 %s，"
             "SDK帧编号 %s→%s，疑似跳号 %s 次，疑似缺口 %s 张，编号不递增 %s 次",

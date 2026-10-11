@@ -13,7 +13,11 @@ from src.logging_config import format_exception_traceback, summarize_log_reason
 from src.camera.camera import Camera, CaptureTask
 from src.config_util import MachineConfig, AppConfig
 from src.frequency_adapter import FrequencyAdapter
-from src.evidence_storage import EvidenceWriteError, save_evidence_images
+from src.evidence_storage import (
+    EvidenceWriteError,
+    cleanup_evidence_write,
+    save_evidence_images,
+)
 from src.enums import (
     EventType,
     FrequencyState,
@@ -26,7 +30,7 @@ from src.enums import (
 from src.camera.hikrobot_sdk import CameraFrame, MvsError
 from src.models import Cycle, CycleFrame, RuntimeEvent, PublishEvent
 from src.async_utils import run_blocking_operation
-from src.ocr.process import OcrAbortedError, OcrProcessError
+from src.ocr_pipeline.ocr_subprocess import OcrAbortedError, OcrProcessError
 from src.text_recognizer import OCRProcessingError, FrameProcessingStats, TextRecognizer
 from src.database import Database
 from src.repo.cycle_record_repo import CommitIntegrityConflictError, CycleRecord
@@ -449,9 +453,12 @@ class MachineRuntime:
         self.cycle_contexts[cycle.cycle_id] = cycle_context
         self.active_cycle_id = cycle.cycle_id
 
-        # 记录周期开始。
+        # 记录周期开始，并保留完整周期编号对应关系。
         logger.info(
-            "开始周期 machine_id=%s cycle_id=%s", cycle.machine_id, cycle.cycle_id
+            "周期开始，完整周期ID=%s machine_id=%s cycle_id=%s",
+            cycle.cycle_id,
+            cycle.machine_id,
+            cycle.cycle_id,
         )
 
         # 记录启动时序和后台任务数量。
@@ -579,15 +586,18 @@ class MachineRuntime:
 
             # 记录实际停流后的现场阶段摘要。
             logger.info(
-                "现场采集已结束 machine_id=%s cycle_id=%s，关闭方式：%s，"
-                "频率读数 %s 条，频率状态：%s，最终频率 %s Hz",
+                "现场测量结束，最终频率 %s Hz machine_id=%s cycle_id=%s",
+                cycle.final_frequency.value_hz if cycle.final_frequency is not None else "无有效",
+                cycle.machine_id,
+                cycle.cycle_id,
+            )
+            logger.debug(
+                "现场采集统计 machine_id=%s cycle_id=%s，关闭方式：%s，频率读数%s条，状态：%s",
                 cycle.machine_id,
                 cycle.cycle_id,
                 "中断关闭" if interrupted else "正常关闭",
                 len(cycle.measurement_frequencies),
                 cycle.frequency_state.value,
-                cycle.final_frequency.value_hz
-                if cycle.final_frequency is not None else None,
             )
 
         # 按关闭原因处理本轮失败或检查结果是否可以保存。
@@ -1281,9 +1291,15 @@ class MachineRuntime:
         if self.notify_cycle_finished is not None:
             self.notify_cycle_finished(cycle_context.cycle)
 
-        # 记录本轮资源释放完成。
+        # 记录本轮资源释放后的最终状态。
         logger.info(
-            "周期处理结束，资源已释放 machine_id=%s cycle_id=%s，最终状态：%s，当前未释放周期 %s/%s",
+            "周期结束，%s machine_id=%s cycle_id=%s",
+            "成功" if cycle_context.cycle.state == CycleState.COMMITTED else "失败",
+            cycle_context.cycle.machine_id,
+            cycle_id,
+        )
+        logger.debug(
+            "周期资源已释放 machine_id=%s cycle_id=%s，最终状态%s，当前未释放周期%s/%s",
             cycle_context.cycle.machine_id,
             cycle_id,
             cycle_context.cycle.state.value,
@@ -1591,17 +1607,20 @@ class MachineRuntime:
             # 图片准备完成后输出本周期各阶段的真实数量和累计耗时。
             processing_stats = getattr(qualified_frames, "stats", None) or FrameProcessingStats(len(cycle_frames))
             logger.info(
-                "图片处理完成 machine_id=%s cycle_id=%s\n"
-                "  采集图片：%s 张\n"
-                "  ROI裁剪后：%s 张，耗时 %.0f ms\n"
-                "  无字帧过滤后剩余：%s 张，耗时 %.0f ms\n"
-                "  边缘文字过滤后剩余：%s 张，耗时 %.0f ms\n"
-                "  图像增强完成：%s 张，耗时 %.0f ms\n"
-                "  最终送入OCR：%s 张\n"
-                "  图片处理总耗时：%.0f ms",
+                "图片处理完成，采集%s张，合格%s张，耗时%.0fms machine_id=%s cycle_id=%s",
+                processing_stats.raw_frame_count,
+                processing_stats.enhanced_count,
+                processing_stats.preparation_elapsed_ms,
                 cycle.machine_id,
                 cycle.cycle_id,
-                processing_stats.raw_frame_count,
+            )
+
+            # 保留各图片处理阶段的数量和耗时。
+            logger.debug(
+                "图片处理阶段 machine_id=%s cycle_id=%s，ROI%s张%.0fms，无字帧剩余%s张%.0fms，"
+                "边缘文字剩余%s张%.0fms，增强%s张%.0fms",
+                cycle.machine_id,
+                cycle.cycle_id,
                 processing_stats.roi_frame_count,
                 processing_stats.roi_elapsed_ms,
                 processing_stats.no_text_remaining_count,
@@ -1610,8 +1629,6 @@ class MachineRuntime:
                 processing_stats.edge_elapsed_ms,
                 processing_stats.enhanced_count,
                 processing_stats.enhancement_elapsed_ms,
-                processing_stats.enhanced_count,
-                processing_stats.preparation_elapsed_ms,
             )
 
             # 图片准备完成后，再确认当前周期仍在运行。
@@ -1620,8 +1637,8 @@ class MachineRuntime:
 
             # 没有合格帧时，记录跳过识别和转人工复核。
             if not qualified_frames:
-                logger.info(
-                    "没有合格图片，本轮跳过OCR，转人工复核 machine_id=%s cycle_id=%s，采集 %s 张",
+                logger.warning(
+                    "图片全部被过滤，跳过OCR，需要人工复核 machine_id=%s cycle_id=%s，采集%s张",
                     cycle.machine_id,
                     cycle.cycle_id,
                     len(cycle_frames),
@@ -1705,13 +1722,18 @@ class MachineRuntime:
                         )
                         text_confidence_items.append(f"{recognized_text}({confidence_text})")
 
-                    # OCR 完成后记录识别耗时和每条最终文字的置信度。
+                    # OCR 完成后记录识别数量和耗时。
                     logger.info(
-                        "OCR识别完成 machine_id=%s cycle_id=%s，识别 %s 条，耗时 %.0f ms，文字及置信度：[%s]",
-                        cycle.machine_id,
-                        cycle.cycle_id,
+                        "OCR识别完成，%s条，耗时%.0fms machine_id=%s cycle_id=%s",
                         len(result.recognized_lines),
                         (time.monotonic() - processing_started) * 1000,
+                        cycle.machine_id,
+                        cycle.cycle_id,
+                    )
+                    logger.debug(
+                        "OCR识别结果 machine_id=%s cycle_id=%s，文字及置信度：[%s]",
+                        cycle.machine_id,
+                        cycle.cycle_id,
                         ", ".join(text_confidence_items),
                     )
                     event_type, payload = EventType.OCR_COMPLETED, result
@@ -1897,7 +1919,7 @@ class MachineRuntime:
         cycle.ocr_result = None
 
         # 记录即将保存的证据图片数量和周期结果。
-        logger.info(
+        logger.debug(
             "准备保存本轮周期结果 machine_id=%s cycle_id=%s，证据 %s 张，需要复核：%s，最终频率 %s Hz",
             cycle.machine_id,
             cycle.cycle_id,
@@ -2080,14 +2102,19 @@ class MachineRuntime:
                 None  # 证据图片和周期记录均已保存
         """
         # 保存本轮证据图片，失败时由图片存储模块清理本次新建文件。
-        save_evidence_images(
+        write_result = save_evidence_images(
             evidence_directory=record.evidence_directory,
             evidence_frames=evidence_frames,
             encode_image=self.camera.encode_image,
         )
 
         # 所有证据图片保存成功后，再写入周期记录。
-        self.database.write_cycle_record(record)
+        try:
+            self.database.write_cycle_record(record)
+        except Exception:
+            # 数据库失败时只清理本次新建的图片和空目录。
+            cleanup_evidence_write(write_result)
+            raise
 
     def schedule_timeout(
         self, cycle: Cycle, event_type: EventType, timeout_ms: int

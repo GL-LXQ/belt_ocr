@@ -1,7 +1,7 @@
 import numpy as np
 
-from src.ocr.config import DebugConfig, GrayscaleStep, InvertStep, PreprocessConfig, ResizeStep
-from src.ocr.preprocess import ImagePreprocessor, PreprocessResult
+from src.ocr_pipeline.config import DebugConfig, GrayscaleStep, InvertStep, PreprocessConfig, ResizeStep
+from src.ocr_pipeline.image_preprocess import ImagePreprocessor, PreprocessResult
 
 
 def make_preprocessor() -> ImagePreprocessor:
@@ -145,8 +145,8 @@ def test_save_images_path_enables_stage_collection(monkeypatch, tmp_path):
     Returns:
         None: 断言引擎传入了正确的调试参数。
     """
-    from src.ocr.config import AppConfig
-    from src.ocr.engine import BeltOCREngine
+    from src.ocr_pipeline.config import AppConfig
+    from src.ocr_pipeline.ocr_engine import BeltOCREngine
 
     config = AppConfig(
         preprocess=PreprocessConfig(

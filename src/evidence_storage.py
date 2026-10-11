@@ -1,6 +1,7 @@
-"""逐帧编码并保存证据图片，清理图片阶段失败时本次新建的文件。"""
+"""逐帧编码并保存证据图片，记录并清理本次新建的文件和目录。"""
 
 from collections.abc import Callable
+from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
@@ -20,11 +21,19 @@ class EvidenceWriteError(RuntimeError):
     """证据图片写入失败。"""
 
 
+@dataclass(frozen=True)
+class EvidenceWriteResult:
+    """保存本轮证据时实际新建的文件和目录。"""
+
+    created_image_paths: tuple[Path, ...]
+    created_directory_paths: tuple[Path, ...]
+
+
 def save_evidence_images(
     evidence_directory: Path,
     evidence_frames: tuple[CycleFrame, ...],
     encode_image: Callable[[CameraFrame], bytes],
-) -> None:
+) -> EvidenceWriteResult:
     """逐帧编码并保存证据图片，失败时清理本次新建的图片。
 
     Args:
@@ -34,10 +43,14 @@ def save_evidence_images(
 
     Returns:
         返回示例：
-            None  # 本轮证据图片已保存，已有文件保持不变
+            EvidenceWriteResult(
+                created_image_paths=(Path("evidence/cycle/frame.jpg"),),
+                created_directory_paths=(Path("evidence/cycle"),),
+            )  # 本轮实际新建的图片和目录
     """
     # 记录本次实际新建的证据图片路径。
     created_image_paths: list[Path] = []
+    created_directory_paths: list[Path] = []
     try:
         # 按传入顺序处理证据帧，跳过已有图片。
         for frame in evidence_frames:
@@ -55,19 +68,74 @@ def save_evidence_images(
 
             # 在写入前登记本次新路径，再原子保存图片。
             created_image_paths.append(image_path)
+            missing_directories = collect_missing_directories(image_path.parent)
+            for directory_path in missing_directories:
+                if directory_path not in created_directory_paths:
+                    created_directory_paths.append(directory_path)
             save_evidence_image(image_data, image_path)
     except Exception as error:
-        # 图片阶段失败时逐张清理本次登记的文件。
-        for image_path in created_image_paths:
-            try:
-                image_path.unlink(missing_ok=True)
-            except OSError:
-                logger.exception("证据图片清理失败，文件：%s", image_path)
+        cleanup_evidence_write(
+            EvidenceWriteResult(
+                created_image_paths=tuple(created_image_paths),
+                created_directory_paths=tuple(created_directory_paths),
+            )
+        )
 
         # 将文件操作错误转换为证据图片写入异常。
         if isinstance(error, OSError):
             raise EvidenceWriteError("证据图片写入失败") from error
         raise
+    return EvidenceWriteResult(
+        created_image_paths=tuple(created_image_paths),
+        created_directory_paths=tuple(created_directory_paths),
+    )
+
+
+def collect_missing_directories(directory_path: Path) -> tuple[Path, ...]:
+    """收集保存前不存在的目录，顺序为从上级目录到目标目录。
+
+    Args:
+        directory_path: 需要保存证据图片的目录。
+
+    Returns:
+        返回示例：
+            (
+                Path("evidence"),  # 保存前不存在的上级目录
+                Path("evidence/cycle"),  # 保存前不存在的目标目录
+            )
+    """
+    missing_directories: list[Path] = []
+    current_directory = directory_path
+    while not current_directory.exists():
+        missing_directories.append(current_directory)
+        current_directory = current_directory.parent
+    missing_directories.reverse()
+    return tuple(missing_directories)
+
+
+def cleanup_evidence_write(write_result: EvidenceWriteResult) -> None:
+    """删除本次保存新建的证据图片和空目录。
+
+    Args:
+        write_result: 本次保存实际新建的文件和目录。
+
+    Returns:
+        返回示例：
+            None  # 本次新建路径已尽量清理
+    """
+    # 先删除本次新建的图片，保留其他周期已有文件。
+    for image_path in write_result.created_image_paths:
+        try:
+            image_path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("证据图片清理失败，文件：%s", image_path)
+
+    # 再从目标目录向上删除本次新建的空目录。
+    for directory_path in reversed(write_result.created_directory_paths):
+        try:
+            directory_path.rmdir()
+        except OSError:
+            pass
 
 
 def save_evidence_image(image_data: bytes, image_path: Path) -> None:

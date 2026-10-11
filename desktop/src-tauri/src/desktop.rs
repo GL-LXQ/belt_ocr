@@ -400,7 +400,7 @@ mod abnormal_event_log_tests {
 ///         arguments: vec!["-m".into(), "src.api".into(), "--desktop".into()],  // 启动参数
 ///         working_directory: PathBuf::from("D:/project"),  // 后端工作目录
 ///         config_directory: PathBuf::from("D:/project/config"),  // 业务配置目录
-///         ocr_config_path: PathBuf::from("D:/project/src/ocr/config.yaml"),  // OCR 配置路径
+///         ocr_config_path: PathBuf::from("D:/project/src/ocr_pipeline/config.yaml"),  // OCR 配置路径
 ///         log_directory: PathBuf::from("D:/project/log"),  // 正式日志根目录
 ///     })
 ///     Err("...")  // 后端路径或配置解析失败
@@ -422,7 +422,7 @@ fn resolve_launch(app: &tauri::AppHandle) -> Result<LaunchConfig, String> {
             .to_path_buf();
         let (python, virtual_environment_executable) = resolve_development_python(&root)?;
         let config = root.join("config");
-        let ocr = root.join("src/ocr/config.yaml");
+        let ocr = root.join("src/ocr_pipeline/config.yaml");
         (
             python,
             virtual_environment_executable,

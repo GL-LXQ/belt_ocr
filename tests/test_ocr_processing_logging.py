@@ -2,8 +2,7 @@ from types import SimpleNamespace
 
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
 from src.models import CycleFrame
-from src.ocr.belt_edge_filter import EdgeFilterResult
-from src.ocr.belt_no_text_filter import NoTextFilterResult
+from src.ocr_pipeline.image_filters import EdgeFilterResult, NoTextFilterResult
 import src.text_recognizer as text_recognizer_module
 
 
@@ -22,7 +21,7 @@ def _create_recognizer(monkeypatch, no_text_result, edge_result):
     recognizer.preprocessor = _Preprocessor()
     recognizer.frame_debug_enabled = False
     monkeypatch.setattr(text_recognizer_module, "analyze_no_text_frame", lambda image: no_text_result)
-    monkeypatch.setattr(text_recognizer_module, "analyze_edge_filter", lambda image: edge_result)
+    monkeypatch.setattr(text_recognizer_module, "analyze_edge_text", lambda image: edge_result)
     return recognizer
 
 
