@@ -92,6 +92,17 @@ function mountPage() {
 async function openRecord(wrapper: VueWrapper) {
   await wrapper.get(`[aria-label="查看周期 ${initialRecord.cycle_id}"]`).trigger('click')
   await flushPromises()
+  const checkbox = wrapper.find('.evidence-select-checkbox input')
+  if (checkbox.exists()) await checkbox.setValue(true)
+}
+/** 点击二次确认弹窗的完成按钮。 */
+async function confirmReview(wrapper: VueWrapper) {
+  const dialogs = wrapper.findAll('[role="dialog"]')
+  const confirmation = dialogs[dialogs.length - 1]!
+  await confirmation
+    .findAll('button')
+    .find((button) => button.text().includes('确认完成'))!
+    .trigger('click')
 }
 
 beforeEach(() => {
@@ -107,9 +118,19 @@ beforeEach(() => {
     if (url.pathname === recordPath) return success({ record })
     if (url.pathname.endsWith('/evidence'))
       return success({
-        images: [],
-        state: 'no_jpg',
-        count: 0,
+        images:
+          record.needs_review && !record.reviewed_at
+            ? [
+                {
+                  image_id: 'evidence-1',
+                  filename: 'evidence-1.jpg',
+                  url: '/evidence-1',
+                  thumbnail_url: '/evidence-1-thumb',
+                },
+              ]
+            : [],
+        state: record.needs_review && !record.reviewed_at ? 'available' : 'no_jpg',
+        count: record.needs_review && !record.reviewed_at ? 1 : 0,
         page: 1,
         page_size: 24,
         total_pages: 1,
@@ -254,7 +275,7 @@ describe('历史页布局还原', () => {
     expect((body.get('textarea').element as HTMLTextAreaElement).value).toBe(
       record.recognized_lines.join('\n'),
     )
-    expect(body.find('input[type="checkbox"]').exists()).toBe(false)
+    expect(body.find('.evidence-select-checkbox input').exists()).toBe(true)
     expect(body.findAll('.history-review-actions button').map((button) => button.text())).toEqual([
       '确认无误',
       '保存并完成复核',
@@ -320,13 +341,14 @@ describe('历史页布局还原', () => {
     await openRecord(wrapper)
     await wrapper.get('textarea').setValue('这个草稿不应提交')
     await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
+    await confirmReview(wrapper)
     await flushPromises()
     expect(
       JSON.parse(
         requests.find((request) => request.url.pathname.endsWith('/review'))!.options
           .body as string,
       ),
-    ).toEqual({ edited_text: null })
+    ).toEqual({ edited_text: null, selected_image_ids: ['evidence-1'] })
     expect(wrapper.find('textarea').exists()).toBe(false)
     expect(wrapper.get('.history-final-result .history-result-text').text()).toBe(
       record.recognized_lines.join('\n'),
@@ -338,14 +360,32 @@ describe('历史页布局还原', () => {
     await openRecord(wrapper)
     await wrapper.get('textarea').setValue(' raw \n edited ')
     await wrapper.findAll('.history-review-actions button')[1]!.trigger('click')
+    await confirmReview(wrapper)
     await flushPromises()
     expect(
       JSON.parse(
         requests.filter((request) => request.url.pathname.endsWith('/review')).at(-1)!.options
           .body as string,
       ),
-    ).toEqual({ edited_text: ' raw \n edited ' })
+    ).toEqual({ edited_text: ' raw \n edited ', selected_image_ids: ['evidence-1'] })
     expect(wrapper.get('.history-final-result').text()).toContain('SERVER-NORMALIZED')
+  })
+
+  it('取消最终确认不提交复核并保留图片选择', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    await wrapper.findAll('.history-review-actions button')[1]!.trigger('click')
+    const confirmation = wrapper.findAll('[role="dialog"]')[1]!
+    await confirmation
+      .findAll('button')
+      .find((button) => button.text() === '取消')!
+      .trigger('click')
+    expect(requests.filter((request) => request.url.pathname.endsWith('/review'))).toHaveLength(0)
+    expect(wrapper.find('textarea').exists()).toBe(true)
+    expect(
+      (wrapper.get('.evidence-select-checkbox input').element as HTMLInputElement).checked,
+    ).toBe(true)
   })
 
   it('保存时禁用两个入口，失败保留草稿并允许重试', async () => {
@@ -358,9 +398,8 @@ describe('历史页布局还原', () => {
     await openRecord(wrapper)
     await wrapper.get('textarea').setValue('未保存的文字')
     await wrapper.findAll('.history-review-actions button')[1]!.trigger('click')
-    for (const button of wrapper.findAll('.history-review-actions button'))
-      expect(button.attributes('disabled')).toBeDefined()
-    await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
+    expect(wrapper.findAll('[role="dialog"]')[1]!.text()).toContain('确认复核完成后')
+    await confirmReview(wrapper)
     expect(requests.filter((request) => request.url.pathname.endsWith('/review'))).toHaveLength(1)
     pending.resolve(
       new Response(JSON.stringify({ success: false, message: '保存失败' }), { status: 503 }),
@@ -394,6 +433,7 @@ describe('历史页布局还原', () => {
     await flushPromises()
     await openRecord(wrapper)
     await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
+    await confirmReview(wrapper)
     await flushPromises()
     const dialog = wrapper.get('[role="dialog"]')
     expect(dialog.get('[role="alert"]').text()).toContain('详情同步失败')
@@ -472,6 +512,7 @@ describe('历史页布局还原', () => {
     await flushPromises()
     await openRecord(wrapper)
     await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
+    await confirmReview(wrapper)
     await wrapper.get('.history-detail-actions button').trigger('click')
     await openRecord(wrapper)
     if (outcome === '成功')

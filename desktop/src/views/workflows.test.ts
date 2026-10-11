@@ -145,6 +145,15 @@ function getButton(wrapper: VueWrapper, label: string) {
   if (!button) throw new Error(`找不到按钮：${label}`)
   return button
 }
+/** 点击二次确认弹窗的完成按钮。 */
+async function confirmReview(wrapper: VueWrapper) {
+  const dialogs = wrapper.findAll('[role="dialog"]')
+  const confirmation = dialogs[dialogs.length - 1]!
+  await confirmation
+    .findAll('button')
+    .find((button) => button.text().includes('确认完成'))!
+    .trigger('click')
+}
 
 /**
  * 生成可手动完成的接口读取。
@@ -206,9 +215,16 @@ beforeEach(() => {
     }
     if (url.pathname.endsWith('/evidence'))
       return createResponse({
-        images: [],
-        state: 'no_jpg',
-        count: 0,
+        images: [
+          {
+            image_id: 'evidence-1',
+            filename: 'evidence-1.jpg',
+            url: '/evidence-1',
+            thumbnail_url: '/evidence-1-thumb',
+          },
+        ],
+        state: 'available',
+        count: 1,
         page: 1,
         page_size: 24,
         total_pages: 1,
@@ -421,6 +437,7 @@ describe('历史页面工作流', () => {
     await wrapper.get('[aria-label="查看周期 review-1"]').trigger('click')
     await flushPromises()
     expect(requests.some((request) => request.url.pathname.endsWith('/evidence'))).toBe(true)
+    await wrapper.get('.evidence-select-checkbox input').setValue(true)
 
     await wrapper.get('textarea').setValue(' corrected \n second ')
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
@@ -429,7 +446,9 @@ describe('历史页面工作流', () => {
     expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe(
       ' corrected \n second ',
     )
+    await wrapper.get('.evidence-select-checkbox input').setValue(true)
     await getButton(wrapper, '保存并完成复核').trigger('click')
+    await confirmReview(wrapper)
     await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('复核保存失败')
     expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe(
@@ -439,11 +458,13 @@ describe('历史页面工作流', () => {
     // 服务端接收原始草稿，前端不自行规范化复核结果。
     failSave = false
     await getButton(wrapper, '保存并完成复核').trigger('click')
+    await confirmReview(wrapper)
     await flushPromises()
     const reviewRequests = requests.filter((request) => request.url.pathname.endsWith('/review'))
     expect(reviewRequests).toHaveLength(2)
     expect(JSON.parse(reviewRequests[1].options.body as string)).toEqual({
       edited_text: ' corrected \n second ',
+      selected_image_ids: ['evidence-1'],
     })
     expect(wrapper.text()).toContain('复核结果已保存。')
     expect(wrapper.text()).toContain('CORRECTED')

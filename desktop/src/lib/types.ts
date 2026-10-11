@@ -66,6 +66,9 @@ export interface CycleRecord {
   review_reason?: string | null
   reviewed_at: string | null
   reviewed_lines: string[] | null
+  retained_evidence_filenames?: string[] | null
+  evidence_cleanup_pending?: boolean
+  evidence_cleanup_failed_count?: number
 }
 export interface RecordPage {
   records: CycleRecord[]
@@ -135,6 +138,12 @@ export interface EvidencePage {
   page: number
   page_size: number
   total_pages: number
+}
+export interface ReviewResult {
+  retained_count: number
+  deleted_count: number
+  cleanup_failed_count: number
+  cleanup_pending: boolean
 }
 export type Configuration = Record<
   string,

@@ -106,7 +106,15 @@ function deferredResponse() {
  * Returns:
  *   VueWrapper // 可读取和操作组件 DOM 的包装器
  */
-function mountViewer(props: { cycleId?: string; compact?: boolean; active?: boolean } = {}) {
+function mountViewer(
+  props: {
+    cycleId?: string
+    compact?: boolean
+    active?: boolean
+    selectable?: boolean
+    selectedImageIds?: string[]
+  } = {},
+) {
   const wrapper = mount(EvidenceViewer, {
     props: { cycleId: 'session-one', ...props },
     global: { stubs: { ElDialog: DialogHarness } },
@@ -561,5 +569,40 @@ describe('历史记录紧凑证据预览', () => {
     expect(wrapper.find('.el-dialog').exists()).toBe(false)
     expect(wrapper.findAll('.evidence-thumbnail')).toHaveLength(4)
     expect(requests.filter(({ url }) => url.search)).toHaveLength(2)
+  })
+
+  it('人工复核默认不选图片，选中状态跨页保留', async () => {
+    respond = (url) =>
+      url.searchParams.has('page')
+        ? success(evidencePage(25, Number(url.searchParams.get('page'))))
+        : new Response(new Blob(['image']))
+    const selectedImageIds = ref<string[]>([])
+    const wrapper = mount(EvidenceViewer, {
+      props: {
+        cycleId: 'session-one',
+        selectable: true,
+        selectedImageIds: selectedImageIds.value,
+        'onUpdate:selectedImageIds': (imageIds: string[]) => {
+          selectedImageIds.value = imageIds
+          void wrapper.setProps({ selectedImageIds: imageIds })
+        },
+      },
+      global: { stubs: { ElDialog: DialogHarness } },
+    })
+    wrappers.push(wrapper)
+    await flushPromises()
+    expect(
+      wrapper
+        .findAll('input[type="checkbox"]')
+        .every((input) => (input.element as HTMLInputElement).checked === false),
+    ).toBe(true)
+    await wrapper.find('.evidence-current-checkbox input').setValue(true)
+    expect(selectedImageIds.value).toEqual(['1'])
+    for (let pageStep = 0; pageStep < 24; pageStep += 1) {
+      await wrapper.get('[aria-label="下一张图片"]').trigger('click')
+    }
+    await flushPromises()
+    expect(wrapper.get('.evidence-filename').text()).toBe('frame-25.jpg')
+    expect(selectedImageIds.value).toEqual(['1'])
   })
 })

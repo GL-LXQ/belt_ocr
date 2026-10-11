@@ -98,7 +98,10 @@ class CycleRecordRepo:
                 needs_review INTEGER NOT NULL DEFAULT 0,
                 review_reason TEXT,
                 reviewed_at TEXT,
-                reviewed_lines TEXT
+                reviewed_lines TEXT,
+                retained_evidence_filenames TEXT,
+                evidence_cleanup_pending INTEGER NOT NULL DEFAULT 0,
+                evidence_cleanup_failed_count INTEGER NOT NULL DEFAULT 0
             );
         """)
 
@@ -112,6 +115,18 @@ class CycleRecordRepo:
         if "reviewed_lines" not in existing_columns:
             connection.execute(
                 "ALTER TABLE cycle_records ADD COLUMN reviewed_lines TEXT"
+            )
+        if "retained_evidence_filenames" not in existing_columns:
+            connection.execute(
+                "ALTER TABLE cycle_records ADD COLUMN retained_evidence_filenames TEXT"
+            )
+        if "evidence_cleanup_pending" not in existing_columns:
+            connection.execute(
+                "ALTER TABLE cycle_records ADD COLUMN evidence_cleanup_pending INTEGER NOT NULL DEFAULT 0"
+            )
+        if "evidence_cleanup_failed_count" not in existing_columns:
+            connection.execute(
+                "ALTER TABLE cycle_records ADD COLUMN evidence_cleanup_failed_count INTEGER NOT NULL DEFAULT 0"
             )
 
         # 创建按结束时间和周期编号倒序查询的索引。
@@ -659,7 +674,9 @@ class CycleRecordRepo:
             "COALESCE(machine.machine_name, record.machine_id) AS machine_name, "
             "record.finish_time, record.recognized_lines, "
             "record.final_frequency_hz, record.evidence_directory, record.needs_review, "
-            "record.reviewed_at, record.reviewed_lines "
+            "record.reviewed_at, record.reviewed_lines, "
+            "record.retained_evidence_filenames, record.evidence_cleanup_pending, "
+            "record.evidence_cleanup_failed_count "
             "FROM cycle_records AS record "
             "LEFT JOIN machine ON CAST(machine.id AS TEXT) = record.machine_id"
             + where_clause
@@ -931,7 +948,9 @@ class CycleRecordRepo:
                 "record.start_time, record.finish_time, record.recognized_lines, "
                 "record.final_frequency_hz, record.evidence_directory, "
                 "record.needs_review, record.review_reason, "
-                "record.reviewed_at, record.reviewed_lines "
+                "record.reviewed_at, record.reviewed_lines, "
+                "record.retained_evidence_filenames, record.evidence_cleanup_pending, "
+                "record.evidence_cleanup_failed_count "
                 "FROM cycle_records AS record "
                 "LEFT JOIN machine ON CAST(machine.id AS TEXT) = record.machine_id "
                 "WHERE record.cycle_id = ?",
@@ -940,7 +959,11 @@ class CycleRecordRepo:
         return dict(row) if row is not None else None
 
     def complete_review(
-        self, cycle_id: str, reviewed_at: str, reviewed_lines: str | None
+        self,
+        cycle_id: str,
+        reviewed_at: str,
+        reviewed_lines: str | None,
+        retained_evidence_filenames: str,
     ) -> bool:
         """只对尚未复核的周期记录写入人工结论。
 
@@ -948,6 +971,7 @@ class CycleRecordRepo:
             cycle_id: 待复核的周期编号。
             reviewed_at: UTC ISO 格式的复核时间。
             reviewed_lines: 人工文字 JSON；确认原结果时为 None。
+            retained_evidence_filenames: 已验证留存图片文件名 JSON。
 
         Returns:
             返回示例：
@@ -959,10 +983,40 @@ class CycleRecordRepo:
             with connection:
                 cursor = connection.execute(
                     "UPDATE cycle_records "
-                    "SET reviewed_at = ?, reviewed_lines = ? "
+                    "SET reviewed_at = ?, reviewed_lines = ?, "
+                    "retained_evidence_filenames = ?, evidence_cleanup_pending = 1, "
+                    "evidence_cleanup_failed_count = 0 "
                     "WHERE cycle_id = ? AND needs_review = 1 "
                     "AND reviewed_at IS NULL",
-                    (reviewed_at, reviewed_lines, cycle_id),
+                    (reviewed_at, reviewed_lines, retained_evidence_filenames, cycle_id),
+                )
+                return cursor.rowcount == 1
+
+    def update_evidence_cleanup_status(
+        self,
+        cycle_id: str,
+        cleanup_pending: bool,
+        failed_count: int,
+    ) -> bool:
+        """保存证据图片清理状态。
+
+        Args:
+            cycle_id: 已完成复核的周期编号。
+            cleanup_pending: 是否仍有图片等待清理。
+            failed_count: 本次清理失败的文件数量。
+
+        Returns:
+            True  # 已更新对应记录
+            False  # 记录不存在或没有留存清单
+        """
+        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
+            with connection:
+                cursor = connection.execute(
+                    "UPDATE cycle_records SET evidence_cleanup_pending = ?, "
+                    "evidence_cleanup_failed_count = ? "
+                    "WHERE cycle_id = ? AND reviewed_at IS NOT NULL "
+                    "AND retained_evidence_filenames IS NOT NULL",
+                    (int(cleanup_pending), failed_count, cycle_id),
                 )
                 return cursor.rowcount == 1
 

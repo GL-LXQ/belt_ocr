@@ -9,7 +9,7 @@ import {
   reviewLabels,
   reviewStatus,
 } from '../lib/format'
-import type { CycleRecord } from '../lib/types'
+import type { CycleRecord, ReviewResult } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import { useRecords } from '../composables/useRecords'
 import RecordFilters from '../components/RecordFilters.vue'
@@ -26,11 +26,27 @@ const saving = ref(false)
 const refreshingReview = ref(false)
 const saveError = ref('')
 const saveMessage = ref('')
+const cleanupError = ref('')
+const cleanupRetrying = ref(false)
+const confirmVisible = ref(false)
+const confirmText = ref<string | null>(null)
+const confirmSelectedImageIds = ref<string[]>([])
+const evidenceCount = ref<number | null>(null)
+const evidenceState = ref('')
+const selectedEvidenceImageIds = ref<string[]>([])
 const copyError = ref('')
 const copyMessage = ref('')
 const copying = ref(false)
 const draft = computed(() => drafts[selectedId.value])
 const pending = computed(() => record.value && reviewStatus(record.value) === 'pending')
+const retainedCount = computed(() => selectedEvidenceImageIds.value.length)
+const deleteCount = computed(() =>
+  evidenceCount.value == null ? null : Math.max(0, evidenceCount.value - retainedCount.value),
+)
+const evidenceReady = computed(
+  () =>
+    evidenceState.value === 'available' && evidenceCount.value != null && evidenceCount.value > 0,
+)
 let detailSequence = 0
 let copySequence = 0
 onDeactivated(() => {
@@ -66,12 +82,17 @@ watch(selectedId, (id) => {
   copySequence += 1
   saveError.value = ''
   saveMessage.value = ''
+  cleanupError.value = ''
+  confirmVisible.value = false
   copyError.value = ''
   copyMessage.value = ''
   copying.value = false
   detail.cancel()
   detail.data.value = null
   if (id) {
+    selectedEvidenceImageIds.value = []
+    evidenceCount.value = null
+    evidenceState.value = ''
     drafts[id] ??= { text: '', initialized: false }
     void readDetail()
   }
@@ -83,36 +104,61 @@ watch(record, (value) => {
     drafts[value.cycle_id].initialized = true
   }
 })
-/**
- * 保存修正文字或确认原始结果，由服务端完成一次性复核校验。
- * Args: useEditedText: true 保存编辑文字，false 确认原始结果。
- * Returns: Promise<void>；保存成功后刷新当前详情和历史列表，失败保留草稿。
- */
-async function completeReview(useEditedText: boolean) {
-  // 检查记录是否可复核，并保存本次详情编号和提交文字。
+/** 打开最终复核确认弹窗，并固定当前文字和图片选择。 */
+function openReviewConfirmation(useEditedText: boolean) {
   if (!record.value || !draft.value || !pending.value || saving.value) return
+  if (!evidenceReady.value) {
+    saveError.value = '证据图片列表尚未成功加载，无法完成复核。'
+    return
+  }
+  if (!selectedEvidenceImageIds.value.length) {
+    saveError.value = '请至少选择一张留存证据图片。'
+    return
+  }
+  confirmText.value = useEditedText ? draft.value.text : null
+  confirmSelectedImageIds.value = [...selectedEvidenceImageIds.value]
+  confirmVisible.value = true
+}
+/**
+ * 保存复核结论并在数据库提交后清理未选择的证据图片。
+ * Args: 无，使用确认弹窗固定的文字和图片集合。
+ * Returns: Promise<void>；保存后刷新详情、历史列表和证据状态。
+ */
+async function completeReview() {
+  if (!record.value || !pending.value || saving.value || !confirmVisible.value) return
   const id = record.value.cycle_id
   const currentDetail = detailSequence
-  const editedText = useEditedText ? draft.value.text : null
-  // 禁用重复提交并清除上次保存提示。
+  const editedText = confirmText.value
+  const selectedImageIds = [...confirmSelectedImageIds.value]
+  if (!selectedImageIds.length) {
+    confirmVisible.value = false
+    saveError.value = '请至少选择一张留存证据图片。'
+    return
+  }
+  confirmVisible.value = false
   saving.value = true
   saveError.value = ''
   saveMessage.value = ''
+  cleanupError.value = ''
   try {
-    // 提交人工文字；文字为 null 时确认原识别结果。
-    await api(`/records/${encodeURIComponent(id)}/review`, {
+    const result = await api<ReviewResult>(`/records/${encodeURIComponent(id)}/review`, {
       method: 'POST',
-      body: JSON.stringify({ edited_text: editedText }),
+      body: JSON.stringify({ edited_text: editedText, selected_image_ids: selectedImageIds }),
     })
+    const cleanupPending = result?.cleanup_pending === true
+    const cleanupFailedCount = result?.cleanup_failed_count ?? 0
+    const currentDetailIsOpen = selectedId.value === id && currentDetail === detailSequence
+    if (currentDetailIsOpen) {
+      cleanupError.value = cleanupPending
+        ? `复核结果已保存，但有 ${cleanupFailedCount} 张未选中图片清理失败，请重新清理。`
+        : ''
+      saveMessage.value = cleanupPending ? '' : '复核结果已保存。'
+    }
     refreshingReview.value = true
-    // 同一记录再次打开时同步已保存状态，只保留当前操作的反馈。
     if (selectedId.value === id) {
-      if (currentDetail === detailSequence) saveMessage.value = '复核结果已保存。'
-      // 移除旧待复核详情，刷新失败时也不能重复提交。
       detail.data.value = null
       await readDetail()
     }
-    // 按当前筛选刷新历史列表。
     await load()
   } catch (failure) {
     if (selectedId.value === id && currentDetail === detailSequence)
@@ -121,6 +167,34 @@ async function completeReview(useEditedText: boolean) {
     saving.value = false
     refreshingReview.value = false
   }
+}
+/** 重新执行服务端依据留存清单进行的证据图片清理。 */
+async function retryCleanup() {
+  if (!record.value || cleanupRetrying.value) return
+  cleanupRetrying.value = true
+  saveError.value = ''
+  try {
+    const result = await api<ReviewResult>(
+      `/records/${encodeURIComponent(record.value.cycle_id)}/review/cleanup`,
+      { method: 'POST' },
+    )
+    const cleanupPending = result?.cleanup_pending === true
+    const cleanupFailedCount = result?.cleanup_failed_count ?? 0
+    cleanupError.value = cleanupPending
+      ? `复核结果已保存，但有 ${cleanupFailedCount} 张未选中图片清理失败，请重新清理。`
+      : ''
+    if (!cleanupPending) saveMessage.value = '复核结果已保存，证据图片已清理。'
+    await readDetail()
+  } catch (failure) {
+    cleanupError.value = errorText(failure)
+  } finally {
+    cleanupRetrying.value = false
+  }
+}
+/** 接收证据查看器的目录状态和当前周期图片总数。 */
+function updateEvidenceStatus(status: { count: number | null; state: string }) {
+  evidenceCount.value = status.count
+  evidenceState.value = status.state
 }
 /**
  * 复制当前记录的完整周期编号。
@@ -376,20 +450,61 @@ async function copyCycleId() {
             <ElAlert type="error" :closable="false" v-if="saveError" role="alert">{{
               saveError
             }}</ElAlert>
+            <p class="history-evidence-statistics">
+              本周期证据图片：{{ evidenceCount == null ? '未确认' : `${evidenceCount} 张` }} ·
+              已选择保留：{{ retainedCount }} 张 · 确认后将删除：{{
+                deleteCount == null ? '未确认' : `${deleteCount} 张`
+              }}
+            </p>
+            <p v-if="!evidenceReady" class="muted">
+              证据图片列表尚未成功加载或没有可选择的图片，无法完成复核。
+            </p>
+            <p v-else-if="!retainedCount" class="muted">请至少选择一张留存证据图片。</p>
             <div class="history-review-actions">
-              <ElButton :disabled="saving" @click="completeReview(false)"> 确认无误 </ElButton>
+              <ElButton
+                :disabled="saving || !evidenceReady || !retainedCount"
+                @click="openReviewConfirmation(false)"
+              >
+                确认无误
+              </ElButton>
               <ElButton
                 type="primary"
                 :loading="saving"
                 :aria-busy="saving"
-                :disabled="saving"
-                @click="completeReview(true)"
+                :disabled="saving || !evidenceReady || !retainedCount"
+                @click="openReviewConfirmation(true)"
               >
                 {{ saving ? (refreshingReview ? '正在更新' : '正在保存') : '保存并完成复核' }}
               </ElButton>
             </div>
           </section>
-          <EvidenceViewer :key="record.cycle_id" :cycle-id="record.cycle_id" compact />
+          <ElAlert
+            v-if="cleanupError || record.evidence_cleanup_pending"
+            type="warning"
+            :closable="false"
+            class="history-cleanup-warning"
+            role="alert"
+          >
+            {{
+              cleanupError ||
+              `复核结果已保存，但有 ${record.evidence_cleanup_failed_count || 0} 张未选中图片清理失败，请重新清理。`
+            }}
+            <ElButton
+              text
+              :loading="cleanupRetrying"
+              :disabled="cleanupRetrying"
+              @click="retryCleanup"
+              >重新清理</ElButton
+            >
+          </ElAlert>
+          <EvidenceViewer
+            :key="`${record.cycle_id}-${record.reviewed_at || 'pending'}-${record.evidence_cleanup_pending || false}-${record.evidence_cleanup_failed_count || 0}`"
+            :cycle-id="record.cycle_id"
+            :selectable="Boolean(pending) && !saving"
+            v-model:selected-image-ids="selectedEvidenceImageIds"
+            @status="updateEvidenceStatus"
+            compact
+          />
           <ElDescriptions
             class="history-record-meta"
             :column="2"
@@ -434,6 +549,32 @@ async function copyCycleId() {
       <div class="dialog-actions history-detail-actions">
         <ElButton @click="selectedId = ''">关闭</ElButton>
       </div>
+    </ElDialog>
+    <ElDialog
+      v-model="confirmVisible"
+      title="确认完成复核？"
+      width="500px"
+      append-to-body
+      align-center
+      class="history-review-confirmation"
+    >
+      <p>确认复核完成后，系统将保留已选中的证据图片，未选中的图片将被永久删除，且无法恢复。</p>
+      <p>本周期图片：{{ evidenceCount }} 张</p>
+      <p>保留图片：{{ confirmSelectedImageIds.length }} 张</p>
+      <p>删除图片：{{ Math.max(0, (evidenceCount || 0) - confirmSelectedImageIds.length) }} 张</p>
+      <p v-if="evidenceCount === confirmSelectedImageIds.length">
+        本次将保留全部证据图片，不会删除图片。
+      </p>
+      <template #footer>
+        <ElButton @click="confirmVisible = false">取消</ElButton>
+        <ElButton
+          type="primary"
+          :disabled="saving || !confirmSelectedImageIds.length"
+          @click="completeReview"
+        >
+          {{ evidenceCount === confirmSelectedImageIds.length ? '确认完成复核' : '确认完成并删除' }}
+        </ElButton>
+      </template>
     </ElDialog>
   </div>
 </template>
@@ -604,6 +745,14 @@ async function copyCycleId() {
   justify-content: flex-end;
   gap: 10px;
   flex-wrap: wrap;
+}
+.history-evidence-statistics {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.history-cleanup-warning {
+  flex-shrink: 0;
 }
 @media (max-width: 600px) {
   :global(.el-dialog.history-record-dialog) {

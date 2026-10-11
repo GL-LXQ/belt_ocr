@@ -17,9 +17,19 @@ import { useRequest } from '../composables/useRequest'
 import AuthenticatedImage from './AuthenticatedImage.vue'
 import StatePanel from './StatePanel.vue'
 const props = withDefaults(
-  defineProps<{ cycleId: string; active?: boolean; compact?: boolean }>(),
+  defineProps<{
+    cycleId: string
+    active?: boolean
+    compact?: boolean
+    selectable?: boolean
+    selectedImageIds?: string[]
+  }>(),
   { active: true, compact: false },
 )
+const emit = defineEmits<{
+  'update:selectedImageIds': [imageIds: string[]]
+  status: [status: { count: number | null; state: string }]
+}>()
 const request = useRequest<EvidencePage>()
 const { data, loading, error } = request
 const page = ref(1)
@@ -48,6 +58,7 @@ async function load(target = page.value, index = 0) {
   page.value = target
   selected.value = index
   zoom.value = 1
+  emit('status', { count: null, state: '' })
   // 清空旧列表后读取新页，过期请求不会更新当前预览。
   const result = await request.run(
     (signal) =>
@@ -57,8 +68,25 @@ async function load(target = page.value, index = 0) {
       ),
     true,
   )
+  if (result) emit('status', { count: result.count, state: result.state })
   // 向前跨页时选中上一页最后一张图片。
   if (result && index < 0) selected.value = Math.max(0, result.images.length - 1)
+}
+/**
+ * 切换图片是否作为长期留存证据。
+ * Args: imageId: 证据图片编号。
+ * Returns: undefined // 向父页面发送新的留存编号集合
+ */
+function toggleImage(imageId: string) {
+  if (!props.selectable || !props.active || !viewActive.value) return
+  const imageIds = new Set(props.selectedImageIds ?? [])
+  if (imageIds.has(imageId)) imageIds.delete(imageId)
+  else imageIds.add(imageId)
+  emit('update:selectedImageIds', [...imageIds])
+}
+/** 返回图片是否已被人工标记为长期留存。 */
+function isImageSelected(imageId: string) {
+  return (props.selectedImageIds ?? []).includes(imageId)
 }
 /**
  * 切换图片并在边界读取相邻分页。
@@ -126,6 +154,7 @@ watch(
     folderSequence++
     expanded.value = false
     data.value = null
+    emit('status', { count: null, state: '' })
     page.value = 1
     selected.value = 0
     folderError.value = ''
@@ -203,6 +232,14 @@ onBeforeUnmount(() => {
               :alt="image.filename"
               :active="active && viewActive"
               :retryable="false"
+            />
+            <ElCheckbox
+              v-if="selectable"
+              class="evidence-select-checkbox"
+              :model-value="isImageSelected(image.image_id)"
+              :aria-label="`保留证据图片 ${image.filename}`"
+              @click.stop
+              @change="toggleImage(image.image_id)"
             />
           </ElButton>
         </div>
@@ -335,6 +372,15 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <p class="evidence-filename mono">{{ currentImage.filename }}</p>
+      <ElCheckbox
+        v-if="selectable"
+        class="evidence-current-checkbox"
+        :model-value="isImageSelected(currentImage.image_id)"
+        :aria-label="`保留当前证据图片 ${currentImage.filename}`"
+        @change="toggleImage(currentImage.image_id)"
+      >
+        保留这张图片
+      </ElCheckbox>
       <div class="evidence-file-list" aria-label="当前页图片">
         <ElButton
           v-for="(image, index) in data?.images"
@@ -350,9 +396,15 @@ onBeforeUnmount(() => {
           "
         >
           <ElIcon :size="14"><Picture /></ElIcon><span>{{ image.filename }}</span>
-        </ElButton>
-      </div></template
-    >
+          <ElCheckbox
+            v-if="selectable"
+            :model-value="isImageSelected(image.image_id)"
+            :aria-label="`保留证据图片 ${image.filename}`"
+            @click.stop
+            @change="toggleImage(image.image_id)"
+          />
+        </ElButton></div
+    ></template>
   </component>
 </template>
 
@@ -390,6 +442,7 @@ onBeforeUnmount(() => {
   gap: 12px;
 }
 .evidence-thumbnail {
+  position: relative;
   min-width: 0;
   height: 120px;
   padding: 10px;
@@ -401,6 +454,20 @@ onBeforeUnmount(() => {
     border-color var(--motion-state, 160ms) var(--motion-ease, ease-out),
     background-color var(--motion-state, 160ms) var(--motion-ease, ease-out),
     transform var(--motion-press, 100ms) var(--motion-ease, ease-out);
+}
+.evidence-select-checkbox {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 1;
+  padding: 3px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.9);
+}
+.evidence-current-checkbox {
+  display: flex;
+  justify-content: center;
+  margin: 10px 0;
 }
 
 .evidence-thumbnail :deep(.authenticated-image) {

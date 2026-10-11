@@ -249,6 +249,9 @@ class CycleRecordService:
                     "review_reason": None,  # 复核原因
                     "reviewed_at": None,  # 人工复核时间
                     "reviewed_lines": None,  # 人工修改后的文字
+                    "retained_evidence_filenames": None,  # 新流程保存的留存图片文件名
+                    "evidence_cleanup_pending": False,  # 是否仍有图片待清理
+                    "evidence_cleanup_failed_count": 0,  # 清理失败数量
                 },
             }
             {
@@ -280,6 +283,9 @@ class CycleRecordService:
                         "review_reason": None,  # 复核原因
                         "reviewed_at": None,  # 人工复核时间
                         "reviewed_lines": None,  # 人工修改后的文字
+                    "retained_evidence_filenames": None,  # 新流程保存的留存图片文件名
+                    "evidence_cleanup_pending": False,  # 是否仍有图片待清理
+                    "evidence_cleanup_failed_count": 0,  # 清理失败数量
                     },
                 }
                 {
@@ -301,16 +307,21 @@ class CycleRecordService:
             # 抛出可直接展示的业务提示。
             raise CycleRecordServiceError("历史详情读取失败。") from error
 
-    def complete_review(self, cycle_id: str, edited_text: str | None = None) -> None:
-        """确认正式识别文字或保存人工文字并完成一条记录的复核。
+    def complete_review(
+        self,
+        cycle_id: str,
+        edited_text: str | None,
+        selected_image_ids: list[str],
+    ) -> dict[str, int | bool]:
+        """确认文字并保存留存图片，提交成功后清理未选图片。
 
         Args:
             cycle_id: 待复核的周期编号。
             edited_text: 人工编辑的多行文字；None 表示确认正式识别文字。
+            selected_image_ids: 前端选择保留的证据图片编号。
 
         Returns:
-            返回示例：
-                None  # 已写入复核时间和可选人工结果
+            dict  # 包含留存数量、删除数量和清理失败状态
         """
         # 整理并检查待复核的周期编号。
         cycle_id = self.normalize_cycle_id(cycle_id)
@@ -332,11 +343,27 @@ class CycleRecordService:
             # 将人工文字整理为 JSON。
             reviewed_lines = json.dumps(tuple(recognized_lines), ensure_ascii=False)
 
+        # 验证当前记录和人工选择的证据图片。
+        from src.service.evidence_service import EvidenceAccessError, EvidenceService
+
+        record = self.get_record(cycle_id)["record"]
+        if record is None:
+            raise CycleRecordServiceError("周期记录不存在。")
+        if not record["needs_review"] or record["reviewed_at"] is not None:
+            raise CycleReviewAlreadyCompletedError("该记录已完成复核。")
+        try:
+            retained_names = EvidenceService(self).validate_selected_images(
+                cycle_id, selected_image_ids
+            )
+        except EvidenceAccessError as error:
+            raise CycleRecordServiceError(str(error)) from error
+
         # 使用当前 UTC 时间保存人工复核结果。
         reviewed_at = datetime.now(timezone.utc).isoformat()
+        retained_json = json.dumps(retained_names, ensure_ascii=False)
         try:
             updated = self.cycle_record_repo.complete_review(
-                cycle_id, reviewed_at, reviewed_lines
+                cycle_id, reviewed_at, reviewed_lines, retained_json
             )
         except sqlite3.Error as error:
             # 记录复核写入的数据库故障。
@@ -348,6 +375,32 @@ class CycleRecordService:
         # 未更新记录时提示复核已完成。
         if not updated:
             raise CycleReviewAlreadyCompletedError("该记录已完成复核。")
+
+        # 数据库提交后才清理未选择的图片。
+        cleanup_result = EvidenceService(self).cleanup_unretained_images(cycle_id)
+        return {
+            "retained_count": len(retained_names),
+            "deleted_count": int(cleanup_result["deleted_count"]),
+            "cleanup_failed_count": int(cleanup_result["failed_count"]),
+            "cleanup_pending": bool(cleanup_result["cleanup_pending"]),
+        }
+
+    def retry_evidence_cleanup(self, cycle_id: str) -> dict[str, int | bool]:
+        """按数据库中已保存的留存清单重试证据清理。
+
+        Args:
+            cycle_id: 已完成复核的周期编号。
+
+        Returns:
+            dict  # 本次删除数量、失败数量和待清理状态
+        """
+        cycle_id = self.normalize_cycle_id(cycle_id)
+        from src.service.evidence_service import EvidenceAccessError, EvidenceService
+
+        try:
+            return EvidenceService(self).cleanup_unretained_images(cycle_id)
+        except EvidenceAccessError as error:
+            raise CycleRecordServiceError(str(error)) from error
 
     def decode_record_fields(self, record: dict) -> None:
         """将一条记录中的 JSON 文字和复核标志转成页面字段。
@@ -366,6 +419,17 @@ class CycleRecordService:
         if record["reviewed_lines"] is not None:
             record["reviewed_lines"] = tuple(json.loads(record["reviewed_lines"]))
 
+        # 解析新流程保存的留存证据文件名，旧记录保持 None。
+        if record.get("retained_evidence_filenames") is not None:
+            retained_names = json.loads(record["retained_evidence_filenames"])
+            if not isinstance(retained_names, list) or any(
+                not isinstance(filename, str) for filename in retained_names
+            ):
+                raise json.JSONDecodeError("留存证据清单必须是字符串数组", "", 0)
+            record["retained_evidence_filenames"] = retained_names
+
         # 将复核标志转换为布尔值。
         record["needs_review"] = bool(record["needs_review"])
+        record["evidence_cleanup_pending"] = bool(record.get("evidence_cleanup_pending", 0))
+        record["evidence_cleanup_failed_count"] = int(record.get("evidence_cleanup_failed_count", 0))
 

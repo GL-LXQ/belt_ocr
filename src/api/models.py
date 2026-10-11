@@ -2,7 +2,7 @@
 
 from typing import Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, field_validator
 
 
 from src.enums import AbnormalHandlingStatus
@@ -51,10 +51,19 @@ class MachineInput(BaseModel):
 
 
 class ReviewInput(BaseModel):
-    """保存本次人工复核的可选修改文字。"""
+    """保存本次人工复核文字和最终留存证据图片。"""
 
     model_config = ConfigDict(extra="forbid")
     edited_text: str | None = Field(default=None, max_length=20000)
+    selected_image_ids: list[str]
+
+    @field_validator("selected_image_ids")
+    @classmethod
+    def validate_selected_image_ids(cls, image_ids: list[str]) -> list[str]:
+        """拒绝没有留存图片的复核请求。"""
+        if not image_ids:
+            raise ValueError("请至少选择一张留存证据图片。")
+        return image_ids
 
 
 class AbnormalHandlingInput(BaseModel):

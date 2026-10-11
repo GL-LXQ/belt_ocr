@@ -142,26 +142,39 @@ def create_cycle_record_router() -> APIRouter:
 
     @router.post("/records/{cycle_id}/review", response_model=ApiResult[JsonValue], name="review_record")
     async def complete_cycle_review(cycle_id: str, review_input: ReviewInput, request: Request):
-        """保存人工复核结果，拒绝重复复核。
+        """保存人工复核结果、留存清单并清理未选证据。
 
         Args:
             cycle_id: 待复核周期编号。
-            review_input: 可选人工修改文字。
+            review_input: 人工修改文字和选择留存的图片编号。
             request: 当前已认证请求。
 
         Returns:
-            ApiResult(...)  # 重复复核返回 HTTP 409 并保留原业务提示
+            ApiResult(...)  # data 包含清理结果，重复复核返回 HTTP 409
         """
         # 在线程中保存复核，并保留重复复核的刷新标记。
         try:
-            await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 request.app.state.cycle_record_service.complete_review,
                 cycle_id,
                 review_input.edited_text,
+                review_input.selected_image_ids,
             )
-            return make_response(Result.ok())
+            return make_response(Result.ok(result))
         except CycleReviewAlreadyCompletedError as error:
             return make_response(Result.error(str(error), data=True), 409)
+        except CycleRecordServiceError as error:
+            return make_response(Result.error(str(error)), 409)
+
+    @router.post("/records/{cycle_id}/review/cleanup", response_model=ApiResult[JsonValue], name="retry_review_cleanup")
+    async def retry_review_cleanup(cycle_id: str, request: Request):
+        """按已保存留存清单重试清理未选证据图片。"""
+        try:
+            result = await asyncio.to_thread(
+                request.app.state.cycle_record_service.retry_evidence_cleanup,
+                cycle_id,
+            )
+            return make_response(Result.ok(result))
         except CycleRecordServiceError as error:
             return make_response(Result.error(str(error)), 409)
 
