@@ -47,3 +47,19 @@ def test_disk_status_returns_unavailable_on_os_error(monkeypatch):
         "free_bytes": None,
         "status": "unavailable",
     }
+
+
+def test_disk_status_returns_unavailable_for_invalid_yaml_root_type(tmp_path):
+    (tmp_path / "config.yaml").write_text("- invalid\n", encoding="utf-8")
+
+    result = disk_status_service.DiskStatusService(tmp_path).get_disk_status()
+
+    assert result == disk_status_service.unavailable_disk_status()
+
+
+def test_disk_status_returns_unavailable_for_invalid_configuration_section_type(tmp_path):
+    (tmp_path / "config.yaml").write_text("application: [invalid]\n", encoding="utf-8")
+
+    result = disk_status_service.DiskStatusService(tmp_path).get_disk_status()
+
+    assert result == disk_status_service.unavailable_disk_status()

@@ -72,6 +72,6 @@ class DiskStatusService:
         try:
             settings = read_configuration_settings(self.configuration_directory)
             evidence_directory = settings["evidence_directory"]
-        except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError):
             return unavailable_disk_status()
         return get_disk_status(evidence_directory)
