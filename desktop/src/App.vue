@@ -26,8 +26,9 @@ import {
   runtime,
   applySnapshot,
 } from './composables/useRuntime'
-import type { BackendStatus, GpuMemoryUsage, Snapshot } from './lib/types'
+import type { BackendStatus, DiskStatus as DiskStatusData, GpuMemoryUsage, Snapshot } from './lib/types'
 import GpuMemoryStatus from './components/GpuMemoryStatus.vue'
+import DiskStatus from './components/DiskStatus.vue'
 import RuntimeAlerts from './components/RuntimeAlerts.vue'
 import RouteViewport from './components/RouteViewport.vue'
 const route = useRoute()
@@ -57,6 +58,14 @@ let gpuMemoryTimer: ReturnType<typeof setTimeout> | undefined
 let gpuMemoryController: AbortController | null = null
 let gpuMemoryGeneration = 0
 let gpuMemoryRequestPending = false
+const diskStatus = ref<DiskStatusData | null>(null)
+const diskStatusEnabled = computed(
+  () => ready.value && ['/overview', '/realtime'].includes(route.path) && connection.value === 'connected',
+)
+let diskStatusTimer: ReturnType<typeof setTimeout> | undefined
+let diskStatusController: AbortController | null = null
+let diskStatusGeneration = 0
+let diskStatusRequestPending = false
 const navigation = [
   { path: '/overview', label: '数据总览', icon: Histogram },
   { path: '/realtime', label: '实时监测', icon: DataLine },
@@ -137,6 +146,53 @@ function updateGpuMemoryPolling(enabled: boolean) {
   stopGpuMemoryPolling()
 }
 watch(gpuMemoryEnabled, updateGpuMemoryPolling, { immediate: true, flush: 'sync' })
+function clearDiskStatus() {
+  diskStatus.value = null
+}
+function stopDiskStatusPolling() {
+  diskStatusGeneration++
+  if (diskStatusTimer) clearTimeout(diskStatusTimer)
+  diskStatusTimer = undefined
+  diskStatusController?.abort()
+  diskStatusController = null
+  diskStatusRequestPending = false
+  clearDiskStatus()
+}
+async function requestDiskStatus(generation: number) {
+  if (!diskStatusEnabled.value || generation !== diskStatusGeneration || diskStatusRequestPending) return
+  diskStatusRequestPending = true
+  const controller = new AbortController()
+  diskStatusController = controller
+  try {
+    const result = await api<DiskStatusData>('/system/disk-status', { signal: controller.signal })
+    if (!controller.signal.aborted && generation === diskStatusGeneration && diskStatusEnabled.value) {
+      diskStatus.value = result
+    }
+  } catch {
+    if (!controller.signal.aborted && generation === diskStatusGeneration) clearDiskStatus()
+  } finally {
+    if (diskStatusController === controller) {
+      diskStatusController = null
+      diskStatusRequestPending = false
+      if (generation === diskStatusGeneration && diskStatusEnabled.value) {
+        diskStatusTimer = setTimeout(() => {
+          diskStatusTimer = undefined
+          void requestDiskStatus(generation)
+        }, 60000)
+      }
+    }
+  }
+}
+function updateDiskStatusPolling(enabled: boolean) {
+  if (!enabled) {
+    stopDiskStatusPolling()
+    return
+  }
+  if (diskStatusRequestPending || diskStatusTimer) return
+  diskStatusGeneration++
+  void requestDiskStatus(diskStatusGeneration)
+}
+watch(diskStatusEnabled, updateDiskStatusPolling, { immediate: true, flush: 'sync' })
 /** 初始化本地服务连接，令牌仅保存在内存。Args: 无。Returns: 无。 */
 async function initializeConnection() {
   // 避免重复初始化，并清除上次连接错误。
@@ -217,6 +273,7 @@ onMounted(async () => {
         initializing = false
         loading.value = false
         disconnectRuntime()
+        stopDiskStatusPolling()
         ready.value = false
         startupError.value = event.payload.message
       }
@@ -233,6 +290,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   disposed = true
   stopGpuMemoryPolling()
+  stopDiskStatusPolling()
   connectionGeneration++
   initializationController?.abort()
   initializationController = null
@@ -315,6 +373,7 @@ onBeforeUnmount(() => {
               :total-gb="gpuMemory.totalGb"
               :peak-gb="gpuMemory.peakGb"
             />
+            <DiskStatus v-if="route.path === '/overview' || route.path === '/realtime'" :status="diskStatus" />
             <ElTag
               disable-transitions
               class="workspace-chip"

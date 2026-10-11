@@ -293,7 +293,7 @@ class SystemRuntime:
         notify_cycle_finished: Callable[[Cycle], None] | None = None,
         notify_system_failure: Callable[[], None] | None = None,
         notify_io_status: Callable[[str], None] | None = None,
-        notify_database_ready: Callable[[Database], None] | None = None,
+        notify_runtime_ready: Callable[["SystemRuntime"], None] | None = None,
     ) -> None:
         """初始化本次运行的机器状态和存储，启动监听与处理任务。
 
@@ -307,7 +307,7 @@ class SystemRuntime:
             notify_cycle_finished: 可选周期结束通知，接收资源已释放的 Cycle 业务对象。
             notify_system_failure: 可选系统故障通知，在首次故障或资源清理错误更新后调用。
             notify_io_status: 可选 IO 通信状态通知，接收 connected 或 disconnected。
-            notify_database_ready: 可选数据库就绪通知，接收已完成初始化的 Database。
+            notify_runtime_ready: 可选运行对象就绪通知，接收已完成数据库初始化的 SystemRuntime。
             notify_machine_status: 可选机器整体状态通知函数，接收机器编号和
                 online、offline 或 fault。
 
@@ -340,8 +340,8 @@ class SystemRuntime:
             self.database.initialize()
 
             # 数据库初始化完成后再通知宿主发布运行对象。
-            if notify_database_ready is not None:
-                notify_database_ready(self.database)
+            if notify_runtime_ready is not None:
+                notify_runtime_ready(self)
 
             # 读取启用机器并逐台建立机器运行对象。
             self.initialize_machines(

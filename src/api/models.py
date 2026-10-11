@@ -28,6 +28,17 @@ class GpuMemoryStatus(BaseModel):
     peak_gb: float | None
 
 
+class DiskStatus(BaseModel):
+    """定义证据存储磁盘查询接口的响应数据。"""
+
+    available: bool
+    volume: str | None
+    total_bytes: int | None
+    used_bytes: int | None
+    free_bytes: int | None
+    status: Literal["normal", "warning", "critical", "unavailable"]
+
+
 class MachineInput(BaseModel):
     """限制机器配置写入字段和基础输入长度。"""
 

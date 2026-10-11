@@ -33,6 +33,7 @@ from src.api.cycle_record_routes import create_cycle_record_router
 from src.api.configuration_routes import create_configuration_router
 from src.api.evidence_routes import create_evidence_router
 from src.api.gpu_memory_routes import create_gpu_memory_router
+from src.api.disk_status_routes import create_disk_status_router
 from src.api.responses import ResourceStreamingResponse, make_response
 from src.api.models import ApiResult, RuntimeSnapshot
 from src.api.security import DEFAULT_ORIGINS, LocalSessionMiddleware
@@ -339,4 +340,5 @@ def create_app(
 
     # GPU 显存查询使用同步路由，由 FastAPI 在线程池中执行 NVML 调用。
     application.include_router(create_gpu_memory_router(shared_gpu_memory_monitor), prefix="/api/v1")
+    application.include_router(create_disk_status_router(configuration_directory), prefix="/api/v1")
     return application

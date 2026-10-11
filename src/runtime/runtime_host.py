@@ -535,7 +535,7 @@ class RuntimeHost:
             await runtime.start(
                 **runtime_callbacks,
                 notify_system_failure=lambda: self.post_runtime_failure(runtime),
-                notify_database_ready=self.publish_runtime,
+                notify_runtime_ready=self.publish_runtime,
             )
             self.loop.call_soon_threadsafe(self.mark_running)
 

@@ -152,3 +152,11 @@ export interface GpuMemoryUsage {
   total_gb: number | null
   peak_gb: number | null
 }
+export interface DiskStatus {
+  available: boolean
+  volume: string | null
+  total_bytes: number | null
+  used_bytes: number | null
+  free_bytes: number | null
+  status: 'normal' | 'warning' | 'critical' | 'unavailable'
+}
