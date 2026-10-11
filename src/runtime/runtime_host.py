@@ -366,7 +366,10 @@ class RuntimeHost:
 
             # 写入成功后刷新机器列表。
             if result.success:
-                await self.refresh_machines()
+                try:
+                    await self.refresh_machines()
+                except Exception:
+                    logger.exception("配置已保存，但机器列表刷新失败")
             return result
 
     def perform_locked_mutation(self, operation: Callable[[], Result]) -> Result:
