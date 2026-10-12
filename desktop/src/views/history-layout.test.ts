@@ -241,7 +241,7 @@ describe('历史页布局还原', () => {
     expect(wrapper.get('tbody .history-record-summary').text()).toBe('--')
   })
 
-  it('待复核详情在同一滚动区按摘要、结果、原因、编辑、证据、元数据排列', async () => {
+  it('待复核详情在同一滚动区按概况、结果、编辑、证据、编号排列', async () => {
     const wrapper = mountPage()
     await flushPromises()
     await openRecord(wrapper)
@@ -254,35 +254,36 @@ describe('历史页布局还原', () => {
         .filter((element) => element.tagName !== 'TRANSITION-STUB')
         .map(
           (element) =>
-            Array.from(element.classList).find((name) => !name.startsWith('el-')) ||
-            element.className,
+            Array.from(element.classList).find(
+              (name) => !name.startsWith('el-') && !name.startsWith('is-'),
+            ) || element.className,
         ),
     ).toEqual([
-      'history-summary-card',
-      'history-result-cards',
-      'history-review-reason',
-      'history-review-editor',
+      'history-detail-summary',
+      'history-result-row',
+      'history-review-card',
       'evidence-preview',
-      'history-record-meta',
+      'history-detail-identifiers',
     ])
-    expect(body.get('.history-summary-machine h3').text()).toBe(record.machine_name)
-    expect(body.get('.history-summary-machine time').text()).toBe(formatDate(record.finish_time))
-    expect(body.get('.history-summary-frequency').text()).toContain('52.125 Hz')
+    expect(getDescription(body, '机器').text()).toBe(record.machine_name)
+    expect(getDescription(body, '完成时间').text()).toBe(formatDate(record.finish_time))
+    expect(getDescription(body, '开始时间').text()).toBe(formatDate(record.start_time))
+    expect(getDescription(body, '最终频率').text()).toBe('52.125 Hz')
     expect(body.get('.history-original-result').text()).toContain(
       record.recognized_lines.join('\n'),
     )
-    expect(body.get('.history-review-reason p').text()).toBe(record.review_reason)
+    expect(getDescription(body, '复核原因').text()).toBe(record.review_reason)
     expect((body.get('textarea').element as HTMLTextAreaElement).value).toBe(
       record.recognized_lines.join('\n'),
     )
     expect(body.find('.evidence-select-checkbox input').exists()).toBe(true)
-    expect(body.findAll('.history-review-actions button').map((button) => button.text())).toEqual([
-      '确认无误',
-      '保存并完成复核',
-    ])
+    expect(dialog.findAll('.history-review-actions button').map((button) => button.text())).toEqual(
+      ['确认无误', '保存并完成复核'],
+    )
     expect(getDescription(body, '证据目录').text()).toBe(record.evidence_directory)
     expect(getDescription(body, '周期编号').text()).toBe(record.cycle_id)
-    expect(body.find('.history-reviewed-meta').exists()).toBe(false)
+    const metaLabels = body.findAll('.el-descriptions__label').map((item) => item.text())
+    expect(metaLabels).not.toContain('复核时间')
     expect(dialog.get('.history-detail-actions').element.parentElement).toBe(dialog.element)
     expect(requests.some((request) => request.url.pathname === `${recordPath}/evidence`)).toBe(true)
   })
@@ -302,7 +303,7 @@ describe('历史页布局还原', () => {
         (reviewedLines ?? record.recognized_lines).join('\n') || '--',
       )
       expect(wrapper.get('.history-final-result').text()).toContain('已确认')
-      expect(wrapper.find('.history-review-reason').exists()).toBe(true)
+      expect(getDescription(wrapper, '复核原因').text()).toBe(record.review_reason)
       expect(wrapper.find('textarea').exists()).toBe(false)
       expect(wrapper.find('.history-review-actions').exists()).toBe(false)
       expect(getDescription(wrapper, '复核时间').text()).toBe(formatDate(record.reviewed_at))
@@ -316,10 +317,11 @@ describe('历史页布局还原', () => {
     await openRecord(wrapper)
     expect(wrapper.get('.history-detail-status').text()).toBe('正常')
     expect(wrapper.get('.history-original-result .history-result-text').text()).toBe('--')
-    expect(wrapper.get('.history-summary-frequency strong').text()).toBe('—')
+    expect(getDescription(wrapper, '最终频率').text()).toBe('—')
     expect(wrapper.find('.history-final-result').exists()).toBe(false)
-    expect(wrapper.find('.history-review-reason').exists()).toBe(false)
-    expect(wrapper.find('.history-review-editor').exists()).toBe(false)
+    const labels = wrapper.findAll('.el-descriptions__label').map((item) => item.text())
+    expect(labels).not.toContain('复核原因')
+    expect(wrapper.find('.history-review-card').exists()).toBe(false)
   })
 
   it('确认无误提交 null，保存文字提交原始草稿，并在成功后切为只读', async () => {
@@ -500,7 +502,7 @@ describe('历史页布局还原', () => {
     await flushPromises()
     first.resolve(success({ record: { ...record, machine_name: '旧详情' } }))
     await flushPromises()
-    expect(wrapper.get('.history-summary-machine h3').text()).toBe('新详情')
+    expect(getDescription(wrapper, '机器').text()).toBe('新详情')
   })
 
   it.each(['成功', '失败'])('关闭再打开同一记录后忽略旧保存的%s反馈', async (outcome) => {
@@ -554,7 +556,7 @@ describe('历史页布局还原', () => {
     await flushPromises()
     await openRecord(wrapper)
     expect(wrapper.get('[role="dialog"]').text()).toContain('记录已不存在')
-    expect(wrapper.find('.history-record-meta').exists()).toBe(false)
+    expect(wrapper.find('.history-detail-identifiers').exists()).toBe(false)
     await wrapper.get('.history-detail-actions button').trigger('click')
     respond = (url, options) =>
       url.pathname === recordPath
@@ -565,7 +567,7 @@ describe('历史页布局还原', () => {
     respond = defaultRespond
     await wrapper.get('[role="alert"] button').trigger('click')
     await flushPromises()
-    expect(wrapper.get('.history-record-meta').text()).toContain(record.cycle_id)
+    expect(wrapper.get('.history-detail-identifiers').text()).toContain(record.cycle_id)
   })
 
   it('表格使用组件库，详情保留独立滚动和业务筛选', () => {
@@ -574,5 +576,12 @@ describe('历史页布局还原', () => {
     expect(source).toContain('<ElPagination')
     expect(source).toMatch(/\.history-detail-scroll\s*\{[^}]*overflow-y: auto/)
     expect(source).toContain('<RecordFilters')
+  })
+
+  it('详情内容使用描述列表和卡片，样式只引用主题变量', () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/views/HistoryView.vue'), 'utf8')
+    expect(source).toContain('<ElDescriptions')
+    expect(source).toContain('<ElCard')
+    expect(source).not.toMatch(/#[0-9a-fA-F]{6}\b/)
   })
 })
