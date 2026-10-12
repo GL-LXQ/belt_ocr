@@ -97,8 +97,7 @@ code,
   font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
   font-variant-numeric: tabular-nums;
 }
-.muted,
-.page-description {
+.muted {
   color: var(--muted);
   font-size: 13px;
   line-height: 1.8;
@@ -331,13 +330,6 @@ code,
     flex-wrap: wrap;
     justify-content: flex-start;
   }
-}
-.workspace-footer {
-  display: flex;
-  justify-content: space-between;
-  padding: 0 24px 20px;
-  color: var(--muted);
-  font-size: 11px;
 }
 .el-button.mobile-toggle {
   display: none;

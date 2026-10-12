@@ -259,7 +259,6 @@ async function copyOcrText() {
 </script>
 <template>
   <div class="page-stack">
-    <p class="page-description">从皮带文字，找到每一次周期</p>
     <RecordFilters
       v-model="filters"
       :machines="machines"

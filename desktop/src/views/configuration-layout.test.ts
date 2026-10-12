@@ -132,7 +132,7 @@ describe('系统配置分区布局', () => {
     expect(wrapper.get('[aria-label="IO 通信"] .el-input__suffix').text()).toBe('bps')
     expect(wrapper.find('.configuration-heading p').exists()).toBe(false)
     expect(wrapper.find('.readonly-section > p').exists()).toBe(false)
-    expect(wrapper.get('.page-description').text()).toContain('统一管理现场采集参数')
+    expect(wrapper.find('.page-description').exists()).toBe(false)
 
     // 部署参数始终保留为只读，主要编辑项不放入折叠区域。
     expect(wrapper.findAll('.readonly-section')).toHaveLength(1)
@@ -214,7 +214,7 @@ describe('系统配置分区布局', () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
     const footer = wrapper.get('.configuration-footer')
-    expect(wrapper.get('.page-description').find('.el-tag').exists()).toBe(false)
+    expect(wrapper.find('.page-description').exists()).toBe(false)
     expect(wrapper.findAll('.el-tag')).toHaveLength(1)
     expect(footer.get('.configuration-messages').text()).toBe('已与配置同步')
     expect(footer.findAll('button').map((button) => button.text())).toEqual([

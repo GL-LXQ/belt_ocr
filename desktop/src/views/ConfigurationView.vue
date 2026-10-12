@@ -321,7 +321,6 @@ onActivated(() => {
 </script>
 <template>
   <div class="page-stack configuration-page">
-    <p class="page-description">统一管理现场采集参数。修改先保留为草稿，校验通过后再保存。</p>
     <ElAlert
       v-if="locked"
       type="warning"
