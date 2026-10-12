@@ -352,7 +352,7 @@ onBeforeUnmount(() => {
       class="workspace"
       :class="{ 'realtime-workspace': realtimeLayout }"
     >
-      <ElMain id="main-content" class="main-content">
+      <ElMain id="main-content" class="main-content" :class="{ 'history-main-content': route.path === '/history' }">
         <header class="page-heading">
           <div class="page-heading-title">
             <ElButton

@@ -58,19 +58,12 @@ describe('Element Plus 记录筛选', () => {
     }
   })
 
-  it('更多筛选也显示标签及正确的默认选项', async () => {
-    const toggle = wrapper.findAll('button').find((button) => button.text() === '更多筛选')!
-    await toggle.trigger('click')
-    const fields = wrapper.findAll('.filter-expanded .el-form-item')
-    expect(fields.map((field) => field.get('.el-form-item__label').text())).toEqual([
-      '文字匹配：',
-      '完整行长度：',
-    ])
-    const selects = wrapper.findAllComponents(ElSelect)
-    expect(selects[2]!.props('modelValue')).toBe('contains')
-    expect(selects[3]!.props('modelValue')).toBe('__all__')
-    expect(selects[2]!.get('.el-select__placeholder').text()).toBe('包含文字')
-    expect(selects[3]!.get('.el-select__placeholder').text()).toBe('不限长度')
+  it('直接显示原更多筛选中的条件，不再提供折叠入口', () => {
+    expect(wrapper.find('button').text()).not.toContain('更多筛选')
+    expect(wrapper.find('.filter-expanded').exists()).toBe(false)
+    expect(wrapper.findAllComponents(ElSelect)).toHaveLength(4)
+    expect(wrapper.find('[aria-label="文字匹配"]').exists()).toBe(true)
+    expect(wrapper.find('[aria-label="完整行长度"]').exists()).toBe(true)
   })
 
   it('选择和输入只更新草稿，提交才触发查询', async () => {
@@ -88,17 +81,14 @@ describe('Element Plus 记录筛选', () => {
     expect(wrapper.emitted('search')).toEqual([[]])
   })
 
-  it('行长度保留字符串类型，收起筛选不清空草稿', async () => {
-    const toggle = wrapper.findAll('button').find((button) => button.text() === '更多筛选')!
-    await toggle.trigger('click')
+  it('文字匹配和完整行长度只更新草稿', async () => {
+    wrapper.findAllComponents(ElSelect)[2].vm.$emit('update:modelValue', 'exact')
+    await wrapper.setProps({ modelValue: { ...emptyFilters(), text_match_mode: 'exact' } })
     wrapper.findAllComponents(ElSelect)[3].vm.$emit('update:modelValue', '20')
     await flushPromises()
-    const updated = wrapper.emitted('update:modelValue')!.at(-1)![0]
-    expect(updated).toEqual({ ...emptyFilters(), text_length: '20' })
-    await wrapper.setProps({ modelValue: updated })
-    await toggle.trigger('click')
-    await toggle.trigger('click')
-    expect(wrapper.findAllComponents(ElSelect)[3].props('modelValue')).toBe('20')
+    expect(wrapper.emitted('update:modelValue')!.at(-1)).toEqual([
+      { ...emptyFilters(), text_match_mode: 'exact', text_length: '20' },
+    ])
     expect(wrapper.emitted('search')).toBeUndefined()
   })
 

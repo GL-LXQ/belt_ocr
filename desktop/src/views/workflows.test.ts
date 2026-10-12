@@ -307,10 +307,7 @@ describe('日期范围接入', () => {
           .slice(-2)
           .map((button) => button.text()),
       ).toEqual(['重置', '查询'])
-      if (component === AbnormalView) expect(wrapper.find('.filter-expanded').exists()).toBe(false)
-      else {
-        expect(wrapper.get('.filter-expanded').isVisible()).toBe(false)
-      }
+      expect(wrapper.find('.filter-expanded').exists()).toBe(false)
 
       // 快捷选择与确定只更新页面条件，不读取服务器。
       await wrapper.get('.date-range-trigger').trigger('click')
@@ -358,7 +355,7 @@ describe('日期范围接入', () => {
         page: '2',
       })
 
-      // 不展开更多筛选即可重置，并回到第一页清除日期参数。
+      // 重置回到第一页并清除日期参数。
       await getButton(wrapper, '重置').trigger('click')
       await flushPromises()
       latest = requests.filter((request) => request.url.pathname === endpoint).at(-1)!

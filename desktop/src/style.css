@@ -271,6 +271,18 @@ code,
   padding: 18px 24px 24px;
   overflow: visible;
 }
+.history-main-content {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+}
+.history-main-content > .route-viewport {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
 .page-heading {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -402,7 +414,8 @@ code,
 }
 .filter-panel {
   container-type: inline-size;
-  padding: 12px;
+  flex: none;
+  padding: 10px 12px;
   background: #fff;
   border: 1px solid var(--line);
   border-radius: 12px;
@@ -411,25 +424,25 @@ code,
 .filter-primary {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 .filter-primary > .el-form-item,
 .filter-conditions > .el-form-item {
   margin-bottom: 0;
 }
-/* 普通筛选与更多筛选的标签都紧贴各自控件。 */
+/* 筛选标签紧贴各自控件。 */
 .filter-primary .el-form-item__label,
-.filter-expanded .el-form-item__label {
+.filter-conditions .el-form-item__label {
   width: auto;
   flex: none;
   padding-right: 2px;
   white-space: nowrap;
 }
 .filter-primary > .search-field {
-  flex: 1 1 250px;
-  max-width: 480px;
-  min-width: 210px;
+  flex: 1 1 220px;
+  max-width: none;
+  min-width: 180px;
 }
 .filter-primary > .search-field .el-form-item__content {
   min-width: 0;
@@ -440,36 +453,30 @@ code,
 .filter-conditions {
   display: flex;
   align-items: center;
-  gap: 12px 16px;
+  flex: 0 1 auto;
+  gap: 8px 12px;
   flex-wrap: wrap;
 }
 .filter-conditions > .el-form-item .el-select {
-  width: 140px;
+  width: 128px;
 }
 .filter-conditions > .filter-review .el-select {
-  width: 120px;
+  width: 112px;
 }
 .filter-conditions > .filter-date .date-range-trigger {
-  width: 190px;
+  width: 180px;
+}
+.filter-conditions > .filter-match .el-select {
+  width: 116px;
+}
+.filter-conditions > .filter-length .el-select {
+  width: 112px;
 }
 .filter-actions {
   display: flex;
   align-items: center;
   gap: 8px;
-}
-.filter-expanded {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
-}
-.filter-expanded .el-select {
-  width: 150px;
-}
-.filter-expanded .el-form-item {
-  margin-bottom: 0;
+  margin-left: auto;
 }
 .dialog-description {
   margin-bottom: 20px;

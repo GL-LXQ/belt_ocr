@@ -1,6 +1,5 @@
 <script setup lang="ts">
-import { Search, ArrowDown } from '@element-plus/icons-vue'
-import { ref } from 'vue'
+import { Search } from '@element-plus/icons-vue'
 import DateRangeFilter from './DateRangeFilter.vue'
 import type { RecordFilters, RecordMachine } from '../lib/types'
 
@@ -8,7 +7,6 @@ defineProps<{ modelValue: RecordFilters; machines: RecordMachine[]; loading?: bo
 const emit = defineEmits<{ 'update:modelValue': [value: RecordFilters]; search: []; reset: [] }>()
 // 下拉框使用明确的“全部”选项，提交查询时仍传递空字符串。
 const ALL_FILTER_OPTION = '__all__'
-const expanded = ref(false)
 </script>
 <template>
   <ElForm class="filter-panel record-filters" @submit.prevent="emit('search')">
@@ -67,25 +65,7 @@ const expanded = ref(false)
             @update:range="emit('update:modelValue', { ...modelValue, ...$event })"
           />
         </ElFormItem>
-      </div>
-      <div class="filter-actions">
-        <ElButton :icon="ArrowDown" :aria-expanded="expanded" @click="expanded = !expanded"
-          >更多筛选</ElButton
-        >
-        <ElButton @click="emit('reset')">重置</ElButton>
-        <ElButton
-          native-type="submit"
-          type="primary"
-          :loading="loading"
-          :aria-busy="Boolean(loading)"
-          :aria-label="loading ? '正在查询' : '查询'"
-          >查询</ElButton
-        >
-      </div>
-    </div>
-    <ElCollapseTransition>
-      <div v-show="expanded" class="filter-expanded">
-        <ElFormItem label="文字匹配：">
+        <ElFormItem class="filter-match" label="文字匹配：">
           <ElSelect
             :model-value="modelValue.text_match_mode"
             aria-label="文字匹配"
@@ -97,7 +77,7 @@ const expanded = ref(false)
             <ElOption value="exact" label="整行相等" />
           </ElSelect>
         </ElFormItem>
-        <ElFormItem label="完整行长度：">
+        <ElFormItem class="filter-length" label="完整行长度：">
           <ElSelect
             :model-value="modelValue.text_length || ALL_FILTER_OPTION"
             aria-label="完整行长度"
@@ -118,6 +98,17 @@ const expanded = ref(false)
           </ElSelect>
         </ElFormItem>
       </div>
-    </ElCollapseTransition>
+      <div class="filter-actions">
+        <ElButton @click="emit('reset')">重置</ElButton>
+        <ElButton
+          native-type="submit"
+          type="primary"
+          :loading="loading"
+          :aria-busy="Boolean(loading)"
+          :aria-label="loading ? '正在查询' : '查询'"
+          >查询</ElButton
+        >
+      </div>
+    </div>
   </ElForm>
 </template>

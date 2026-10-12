@@ -1,7 +1,15 @@
 <script setup lang="ts">
-import { computed, onDeactivated, reactive, ref, watch } from 'vue'
 import {
-  ArrowRight,
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onDeactivated,
+  onMounted,
+  reactive,
+  ref,
+  watch,
+} from 'vue'
+import {
   CircleCheckFilled,
   Clock,
   CopyDocument,
@@ -29,6 +37,7 @@ import ResultsRegion from '../components/ResultsRegion.vue'
 import EvidenceViewer from '../components/EvidenceViewer.vue'
 const { filters, machines, data, loading, error, stale, revision, load, search, reset } =
   useRecords()
+const historyResults = ref<HTMLElement>()
 const selectedId = ref('')
 const detail = useRequest<{ record: CycleRecord | null }>()
 const record = computed(() => detail.data.value?.record)
@@ -61,6 +70,27 @@ const evidenceReady = computed(
   () =>
     evidenceState.value === 'available' && evidenceCount.value != null && evidenceCount.value > 0,
 )
+let resultsObserver: ResizeObserver | null = null
+function updateHistoryRowHeight() {
+  const container = historyResults.value
+  const table = container?.querySelector<HTMLElement>('.history-table')
+  const header = table?.querySelector<HTMLElement>('.el-table__header-wrapper')
+  const footer = container?.querySelector<HTMLElement>('.results-footer')
+  if (!container || !table || !header || !footer) return
+  if ((data.value?.records.length ?? 0) < 20) {
+    table.style.removeProperty('--history-row-height')
+    return
+  }
+  const styles = getComputedStyle(container)
+  const availableHeight =
+    container.clientHeight -
+    header.offsetHeight -
+    footer.offsetHeight -
+    parseFloat(styles.paddingTop) -
+    parseFloat(styles.paddingBottom)
+  if (availableHeight <= 0) return
+  table.style.setProperty('--history-row-height', `${Math.max(32, availableHeight / 20)}px`)
+}
 /**
  * 生成未选中证据图片的清理失败提示。
  * Args: failedCount: 清理失败的图片数量。
@@ -78,6 +108,13 @@ let copySequence = 0
 onDeactivated(() => {
   selectedId.value = ''
 })
+onMounted(() => {
+  resultsObserver = new ResizeObserver(updateHistoryRowHeight)
+  if (historyResults.value) resultsObserver.observe(historyResults.value)
+  void nextTick(updateHistoryRowHeight)
+})
+onBeforeUnmount(() => resultsObserver?.disconnect())
+watch(revision, () => void nextTick(updateHistoryRowHeight))
 /**
  * 将前两行最终文字整理为单行列表摘要。
  * Args: value: 当前周期记录。
@@ -258,7 +295,7 @@ async function copyOcrText() {
 }
 </script>
 <template>
-  <div class="page-stack">
+  <div class="page-stack history-page">
     <RecordFilters
       v-model="filters"
       :machines="machines"
@@ -266,7 +303,12 @@ async function copyOcrText() {
       @search="search"
       @reset="reset"
     />
-    <section class="panel table-panel history-results" aria-label="历史记录" :aria-busy="loading">
+    <section
+      ref="historyResults"
+      class="panel table-panel history-results"
+      aria-label="历史记录"
+      :aria-busy="loading"
+    >
       <ResultsRegion
         :busy="loading && Boolean(data)"
         :blocked="Boolean(data) && (loading || stale)"
@@ -330,8 +372,8 @@ async function copyOcrText() {
             class-name="history-frequency"
           >
             <template #default="{ row: item }"
-              >{{ formatFrequency(item.final_frequency_hz)
-              }}<template v-if="item.final_frequency_hz != null"> Hz</template></template
+              ><span>{{ formatFrequency(item.final_frequency_hz) }}</span
+              ><span v-if="item.final_frequency_hz != null" class="frequency-unit"> Hz</span></template
             >
           </ElTableColumn>
           <ElTableColumn label="状态" width="110" align="center" class-name="history-status">
@@ -359,7 +401,7 @@ async function copyOcrText() {
                 :aria-label="`查看周期 ${item.cycle_id}`"
                 :disabled="loading || stale"
                 @click="selectedId = item.cycle_id"
-                >查看<ElIcon><ArrowRight /></ElIcon></ElButton
+                >查看</ElButton
             ></template>
           </ElTableColumn>
           <template #empty
@@ -711,6 +753,103 @@ async function copyOcrText() {
 </template>
 
 <style scoped>
+/* 历史表格填满页面剩余空间，分页固定在卡片底部。 */
+.history-page {
+  min-height: 0;
+  flex: 1;
+  gap: 12px;
+}
+.history-results {
+  min-height: 0;
+  flex: 1;
+  display: flex;
+}
+.history-results :deep(.results-region),
+.history-results :deep(.results-main),
+.history-results :deep(.results-body),
+.history-results :deep(.results-content) {
+  min-height: 0;
+}
+.history-results :deep(.results-region) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+.history-results :deep(.results-main) {
+  flex: 1;
+  overflow: hidden;
+}
+.history-results :deep(.results-body),
+.history-results :deep(.results-content) {
+  height: 100%;
+}
+.history-results :deep(.results-footer) {
+  flex: none;
+}
+.history-results :deep(.el-table) {
+  width: 100%;
+  color: var(--el-text-color-primary);
+  font-size: 13px;
+}
+.history-results :deep(.el-table__inner-wrapper::before) {
+  display: none;
+}
+.history-results :deep(.el-table th.el-table__cell) {
+  height: 36px;
+  padding: 0;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--el-fill-color-lighter);
+  border-bottom: 1px solid var(--line);
+}
+.history-results :deep(.el-table td.el-table__cell) {
+  height: var(--history-row-height, 38px);
+  padding: 0;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+.history-results :deep(.el-table__body tr:hover > td.el-table__cell) {
+  background: var(--el-color-primary-light-9);
+}
+.history-results :deep(.el-table .cell) {
+  min-width: 0;
+  line-height: 1.4;
+}
+.history-results :deep(.history-row-number .cell),
+.history-results :deep(.history-machine-name .cell),
+.history-results :deep(.history-frequency .cell) {
+  font-variant-numeric: tabular-nums;
+}
+.history-results :deep(.history-record-summary .cell) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.history-results :deep(.history-frequency .cell) {
+  color: var(--el-text-color-primary);
+  font-weight: 600;
+}
+.history-results :deep(.history-frequency .frequency-unit) {
+  color: var(--el-text-color-secondary);
+  font-size: 11px;
+  font-weight: 400;
+}
+.history-results :deep(.history-status .el-tag) {
+  border: 0;
+  border-radius: 999px;
+  font-size: 12px;
+}
+.history-results :deep(.history-status .el-tag::before) {
+  width: 5px;
+  height: 5px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: currentcolor;
+  content: '';
+}
+.history-results :deep(.history-view-button) {
+  padding: 4px 8px;
+}
 /* 详情标题和底部操作固定，卡片正文在同一区域滚动。 */
 :global(.el-dialog.history-record-dialog) {
   width: min(1180px, calc(100vw - 40px));
