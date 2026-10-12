@@ -1,6 +1,17 @@
 <script setup lang="ts">
 import { computed, onDeactivated, reactive, ref, watch } from 'vue'
-import { ArrowRight, CopyDocument, Loading } from '@element-plus/icons-vue'
+import {
+  ArrowRight,
+  CircleCheckFilled,
+  Clock,
+  CopyDocument,
+  DataLine,
+  Document,
+  EditPen,
+  Loading,
+  Postcard,
+  WarningFilled,
+} from '@element-plus/icons-vue'
 import { api, errorText } from '../lib/api'
 import {
   effectiveLines,
@@ -37,11 +48,14 @@ const selectedEvidenceImageIds = ref<string[]>([])
 const copyError = ref('')
 const copyMessage = ref('')
 const copying = ref(false)
+const ocrCopyError = ref('')
+const ocrCopyMessage = ref('')
+const ocrCopying = ref(false)
 const draft = computed(() => drafts[selectedId.value])
 const pending = computed(() => record.value && reviewStatus(record.value) === 'pending')
 const retainedCount = computed(() => selectedEvidenceImageIds.value.length)
-const deleteCount = computed(() =>
-  evidenceCount.value == null ? null : Math.max(0, evidenceCount.value - retainedCount.value),
+const reviewLineCount = computed(() =>
+  draft.value ? draft.value.text.split('\n').filter((line) => line.trim()).length : 0,
 )
 const evidenceReady = computed(
   () =>
@@ -99,6 +113,9 @@ watch(selectedId, (id) => {
   copyError.value = ''
   copyMessage.value = ''
   copying.value = false
+  ocrCopyError.value = ''
+  ocrCopyMessage.value = ''
+  ocrCopying.value = false
   detail.cancel()
   detail.data.value = null
   if (id) {
@@ -222,6 +239,21 @@ async function copyCycleId() {
     if (currentCopy === copySequence) copyError.value = `无法复制：${errorText(failure)}`
   } finally {
     if (currentCopy === copySequence) copying.value = false
+  }
+}
+/** 复制当前周期的原始 OCR 文字。 */
+async function copyOcrText() {
+  if (!record.value || ocrCopying.value) return
+  ocrCopying.value = true
+  ocrCopyMessage.value = ''
+  ocrCopyError.value = ''
+  try {
+    await navigator.clipboard.writeText(record.value.recognized_lines.join('\n'))
+    ocrCopyMessage.value = 'OCR 原文已复制。'
+  } catch (failure) {
+    ocrCopyError.value = `无法复制：${errorText(failure)}`
+  } finally {
+    ocrCopying.value = false
   }
 }
 </script>
@@ -416,159 +448,201 @@ async function copyCycleId() {
           :title="saveMessage"
         />
         <template v-if="record">
-          <ElDescriptions
-            class="history-detail-summary"
-            :column="2"
-            border
-            size="small"
-            aria-label="周期概况"
-          >
-            <ElDescriptionsItem label="机器">{{ record.machine_name }}</ElDescriptionsItem>
-            <ElDescriptionsItem label="完成时间">
-              <time>{{ formatDate(record.finish_time) }}</time>
-            </ElDescriptionsItem>
-            <ElDescriptionsItem label="开始时间">{{
-              formatDate(record.start_time)
-            }}</ElDescriptionsItem>
-            <ElDescriptionsItem label="最终频率">
-              <strong class="history-detail-frequency"
-                >{{ formatFrequency(record.final_frequency_hz)
-                }}<template v-if="record.final_frequency_hz != null"> Hz</template></strong
-              >
-            </ElDescriptionsItem>
-            <ElDescriptionsItem v-if="record.needs_review" label="复核原因" :span="2">
-              <p class="history-reason-text">{{ record.review_reason || '--' }}</p>
-            </ElDescriptionsItem>
-          </ElDescriptions>
-          <ElRow class="history-result-row" :gutter="12">
-            <ElCol :xs="24" :sm="record.reviewed_at ? 12 : 24">
-              <ElCard class="history-result-card history-original-result" shadow="never">
-                <template #header>
-                  <span class="history-result-title">OCR 识别结果</span>
-                </template>
-                <p class="history-result-text">{{ record.recognized_lines.join('\n') || '--' }}</p>
-              </ElCard>
-            </ElCol>
-            <ElCol v-if="record.reviewed_at" :xs="24" :sm="12">
-              <ElCard class="history-result-card history-final-result" shadow="never">
-                <template #header>
-                  <div class="history-result-heading">
-                    <span class="history-result-title">人工最终结果</span>
-                    <ElTag disable-transitions type="success" size="small" effect="light"
-                      >已确认</ElTag
-                    >
-                  </div>
-                </template>
-                <p class="history-result-text">{{ effectiveLines(record).join('\n') || '--' }}</p>
-              </ElCard>
-            </ElCol>
-          </ElRow>
-          <ElCard v-if="pending && draft" class="history-review-card" shadow="never">
-            <template #header>
-              <span id="history-review-title" class="history-result-title">人工复核</span>
-            </template>
-            <div
-              class="history-review-editor"
-              role="group"
-              aria-labelledby="history-review-title"
-              :aria-busy="saving"
-            >
-              <label for="history-review-text">可修正 OCR 结果，每行一条</label>
-              <ElInput
-                type="textarea"
-                :rows="5"
-                id="history-review-text"
-                v-model="draft.text"
-                :disabled="saving"
-                spellcheck="false"
-                placeholder="输入已核实的文字"
-              />
-              <ElAlert
-                type="error"
-                :closable="false"
-                v-if="saveError"
-                role="alert"
-                :title="saveError"
-              />
-              <p class="history-evidence-statistics">
-                本周期证据图片：{{ evidenceCount == null ? '未确认' : `${evidenceCount} 张` }} ·
-                已选择保留：{{ retainedCount }} 张 · 确认后将删除：{{
-                  deleteCount == null ? '未确认' : `${deleteCount} 张`
-                }}
-              </p>
-              <p v-if="!evidenceReady" class="muted">
-                证据图片列表尚未成功加载或没有可选择的图片，无法完成复核。
-              </p>
-              <p v-else-if="!retainedCount" class="muted">请至少选择一张留存证据图片。</p>
+          <section class="history-detail-summary" aria-label="周期概况">
+            <div class="history-detail-metrics">
+              <div class="history-detail-metric">
+                <ElIcon class="history-detail-metric-icon" :size="17"><Postcard /></ElIcon>
+                <div class="history-detail-metric-text">
+                  <span>机器编号</span>
+                  <strong>{{ record.machine_name }}</strong>
+                </div>
+              </div>
+              <div class="history-detail-metric">
+                <ElIcon class="history-detail-metric-icon" :size="17"><Clock /></ElIcon>
+                <div class="history-detail-metric-text">
+                  <span>开始时间</span>
+                  <time>{{ formatDate(record.start_time) }}</time>
+                </div>
+              </div>
+              <div class="history-detail-metric">
+                <ElIcon class="history-detail-metric-icon" :size="17"><Clock /></ElIcon>
+                <div class="history-detail-metric-text">
+                  <span>完成时间</span>
+                  <time>{{ formatDate(record.finish_time) }}</time>
+                </div>
+              </div>
+              <div class="history-detail-metric">
+                <ElIcon class="history-detail-metric-icon" :size="17"><DataLine /></ElIcon>
+                <div class="history-detail-metric-text">
+                  <span>最终频率</span>
+                  <strong class="history-detail-frequency"
+                    >{{ formatFrequency(record.final_frequency_hz)
+                    }}<template v-if="record.final_frequency_hz != null"> Hz</template></strong
+                  >
+                </div>
+              </div>
             </div>
-          </ElCard>
-          <ElAlert
-            v-if="cleanupError || record.evidence_cleanup_pending"
-            type="warning"
-            :closable="false"
-            show-icon
-            class="history-cleanup-warning"
-            role="alert"
-            :title="cleanupWarning"
-          >
-            <ElButton
-              text
-              :loading="cleanupRetrying"
-              :disabled="cleanupRetrying"
-              @click="retryCleanup"
-              >重新清理</ElButton
-            >
-          </ElAlert>
-          <EvidenceViewer
-            :key="`${record.cycle_id}-${record.reviewed_at || 'pending'}-${record.evidence_cleanup_pending || false}-${record.evidence_cleanup_failed_count || 0}`"
-            :cycle-id="record.cycle_id"
-            :selectable="Boolean(pending) && !saving"
-            v-model:selected-image-ids="selectedEvidenceImageIds"
-            @status="updateEvidenceStatus"
-            compact
-          />
-          <ElDescriptions
-            class="history-detail-identifiers"
-            :column="2"
-            border
-            size="small"
-            aria-label="记录信息"
-          >
-            <ElDescriptionsItem label="周期编号">
-              <span>{{ record.cycle_id }}</span
-              ><ElButton
-                text
-                circle
-                :icon="CopyDocument"
-                aria-label="复制周期编号"
-                :loading="copying"
-                :disabled="copying"
-                :aria-busy="copying"
-                @click="copyCycleId"
-              />
-            </ElDescriptionsItem>
-            <ElDescriptionsItem v-if="record.reviewed_at" label="复核时间">{{
-              formatDate(record.reviewed_at)
-            }}</ElDescriptionsItem>
-            <ElDescriptionsItem label="证据目录" :span="2">{{
-              record.evidence_directory || '--'
-            }}</ElDescriptionsItem>
-          </ElDescriptions>
-          <ElAlert
-            type="success"
-            :closable="false"
-            show-icon
-            v-if="copyMessage"
-            role="status"
-            :title="copyMessage"
-          />
-          <ElAlert
-            type="error"
-            :closable="false"
-            v-if="copyError"
-            role="alert"
-            :title="copyError"
-          />
+            <ElAlert
+              v-if="record.needs_review"
+              type="warning"
+              :closable="false"
+              show-icon
+              class="history-reason-alert"
+              :title="`复核原因：${record.review_reason || '--'}`"
+            />
+          </section>
+          <div class="history-detail-columns">
+            <EvidenceViewer
+              :key="`${record.cycle_id}-${record.reviewed_at || 'pending'}-${record.evidence_cleanup_pending || false}-${record.evidence_cleanup_failed_count || 0}`"
+              :cycle-id="record.cycle_id"
+              :selectable="Boolean(pending) && !saving"
+              v-model:selected-image-ids="selectedEvidenceImageIds"
+              @status="updateEvidenceStatus"
+              compact
+              detail
+            />
+            <div class="history-detail-side">
+              <section class="history-result-panel history-original-result">
+                <div class="history-result-heading">
+                  <span class="history-result-title"
+                    ><ElIcon :size="15"><Document /></ElIcon>OCR 识别结果</span
+                  >
+                  <ElButton
+                    text
+                    type="primary"
+                    size="small"
+                    :loading="ocrCopying"
+                    :disabled="ocrCopying"
+                    @click="copyOcrText"
+                    ><ElIcon><CopyDocument /></ElIcon>复制</ElButton
+                  >
+                </div>
+                <p class="history-result-text">
+                  {{ record.recognized_lines.join('\n') || '--' }}
+                </p>
+                <p v-if="ocrCopyMessage" class="history-copy-feedback" role="status">
+                  {{ ocrCopyMessage }}
+                </p>
+                <p v-if="ocrCopyError" class="history-copy-error" role="alert">
+                  {{ ocrCopyError }}
+                </p>
+              </section>
+              <section v-if="record.reviewed_at" class="history-result-panel history-final-result">
+                <div class="history-result-heading">
+                  <span class="history-result-title">人工最终结果</span>
+                  <ElTag disable-transitions type="success" size="small" effect="light"
+                    >已确认</ElTag
+                  >
+                </div>
+                <p class="history-result-text">{{ effectiveLines(record).join('\n') || '--' }}</p>
+              </section>
+              <section v-if="pending && draft" class="history-result-panel history-review-card">
+                <div
+                  class="history-review-editor"
+                  role="group"
+                  aria-labelledby="history-review-title"
+                  :aria-busy="saving"
+                >
+                  <div class="history-result-heading">
+                    <span class="history-result-title" id="history-review-title"
+                      ><ElIcon :size="15"><EditPen /></ElIcon>人工复核</span
+                    >
+                    <span class="history-review-hint">可修改</span>
+                  </div>
+                  <ElInput
+                    type="textarea"
+                    :rows="6"
+                    id="history-review-text"
+                    v-model="draft.text"
+                    :disabled="saving"
+                    spellcheck="false"
+                    placeholder="输入已核实的文字"
+                  />
+                  <div class="history-review-counter">
+                    <span>每行一条，可根据证据图片修正。</span>
+                    <span>{{ reviewLineCount }} 行</span>
+                  </div>
+                  <ElAlert
+                    type="info"
+                    :closable="false"
+                    show-icon
+                    title="完成复核时，必须至少选择一张证据图片。未选中的图片将在确认后删除。"
+                  />
+                  <ElAlert
+                    type="error"
+                    :closable="false"
+                    v-if="saveError"
+                    role="alert"
+                    :title="saveError"
+                  />
+                  <p v-if="!evidenceReady" class="muted">
+                    证据图片列表尚未成功加载或没有可选择的图片，无法完成复核。
+                  </p>
+                </div>
+              </section>
+              <ElAlert
+                v-if="cleanupError || record.evidence_cleanup_pending"
+                type="warning"
+                :closable="false"
+                show-icon
+                class="history-cleanup-warning"
+                role="alert"
+                :title="cleanupWarning"
+              >
+                <ElButton
+                  text
+                  :loading="cleanupRetrying"
+                  :disabled="cleanupRetrying"
+                  @click="retryCleanup"
+                  >重新清理</ElButton
+                >
+              </ElAlert>
+              <ElCollapse class="history-detail-identifiers" aria-label="更多信息">
+                <ElCollapseItem title="更多信息" name="more">
+                  <ElDescriptions :column="1" size="small" aria-label="记录信息">
+                    <ElDescriptionsItem label="周期编号">
+                      <div class="history-identifier-value">
+                        <span>{{ record.cycle_id }}</span>
+                        <ElButton
+                          text
+                          circle
+                          :icon="CopyDocument"
+                          aria-label="复制周期编号"
+                          :loading="copying"
+                          :disabled="copying"
+                          :aria-busy="copying"
+                          @click="copyCycleId"
+                        />
+                      </div>
+                    </ElDescriptionsItem>
+                    <ElDescriptionsItem v-if="record.reviewed_at" label="复核时间">{{
+                      formatDate(record.reviewed_at)
+                    }}</ElDescriptionsItem>
+                    <ElDescriptionsItem label="证据目录">
+                      <div class="history-identifier-value">
+                        <span>{{ record.evidence_directory || '--' }}</span>
+                      </div>
+                    </ElDescriptionsItem>
+                  </ElDescriptions>
+                  <ElAlert
+                    type="success"
+                    :closable="false"
+                    show-icon
+                    v-if="copyMessage"
+                    role="status"
+                    :title="copyMessage"
+                  />
+                  <ElAlert
+                    type="error"
+                    :closable="false"
+                    v-if="copyError"
+                    role="alert"
+                    :title="copyError"
+                  />
+                </ElCollapseItem>
+              </ElCollapse>
+            </div>
+          </div>
         </template>
       </div>
       <template #footer>
@@ -597,22 +671,42 @@ async function copyCycleId() {
     <ElDialog
       v-model="confirmVisible"
       title="确认完成复核？"
-      width="500px"
+      width="min(520px, calc(100vw - 40px))"
       append-to-body
       align-center
       class="history-review-confirmation"
     >
-      <p>确认复核完成后，系统将保留已选中的证据图片，未选中的图片将被永久删除，且无法恢复。</p>
-      <p>本周期图片：{{ evidenceCount }} 张</p>
-      <p>保留图片：{{ confirmSelectedImageIds.length }} 张</p>
-      <p>删除图片：{{ Math.max(0, (evidenceCount || 0) - confirmSelectedImageIds.length) }} 张</p>
-      <p v-if="evidenceCount === confirmSelectedImageIds.length">
-        本次将保留全部证据图片，不会删除图片。
+      <div class="review-confirm-warning">
+        <ElIcon :size="20"><WarningFilled /></ElIcon>
+        <span
+          >确认复核完成后，系统将保留已选中的证据图片，未选中的图片将被永久删除，且无法恢复。</span
+        >
+      </div>
+      <div class="review-confirm-counters">
+        <div class="review-confirm-counter">
+          <span>本周期图片</span>
+          <strong>{{ evidenceCount ?? 0 }}<small>张</small></strong>
+        </div>
+        <div class="review-confirm-counter keep">
+          <span>保留图片</span>
+          <strong>{{ confirmSelectedImageIds.length }}<small>张</small></strong>
+        </div>
+        <div class="review-confirm-counter drop">
+          <span>删除图片</span>
+          <strong
+            >{{ Math.max(0, (evidenceCount || 0) - confirmSelectedImageIds.length)
+            }}<small>张</small></strong
+          >
+        </div>
+      </div>
+      <p v-if="evidenceCount === confirmSelectedImageIds.length" class="review-confirm-note">
+        <ElIcon :size="15"><CircleCheckFilled /></ElIcon>
+        <span>本次将保留全部证据图片，不会删除图片。</span>
       </p>
       <template #footer>
         <ElButton @click="confirmVisible = false">取消</ElButton>
         <ElButton
-          type="primary"
+          :type="evidenceCount === confirmSelectedImageIds.length ? 'primary' : 'danger'"
           :disabled="saving || !confirmSelectedImageIds.length"
           @click="completeReview"
         >
@@ -626,9 +720,9 @@ async function copyCycleId() {
 <style scoped>
 /* 详情标题和底部操作固定，卡片正文在同一区域滚动。 */
 :global(.el-dialog.history-record-dialog) {
-  width: min(800px, calc(100vw - 40px));
-  height: min(740px, calc(100dvh - 80px));
-  max-height: calc(100dvh - 40px);
+  width: min(1180px, calc(100vw - 40px));
+  height: min(880px, 90dvh);
+  max-height: 90dvh;
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -654,6 +748,7 @@ async function copyCycleId() {
 .history-detail-status {
   flex: none;
 }
+/* 整个详情只有一个滚动区域，左右两栏在同一行内顶部对齐。 */
 .history-detail-scroll {
   min-height: 0;
   flex: 1;
@@ -665,6 +760,169 @@ async function copyCycleId() {
 }
 .history-detail-scroll > * {
   flex-shrink: 0;
+}
+.history-detail-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  align-items: start;
+  gap: 20px;
+}
+.history-detail-side {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+/* 概况卡片用图标区分字段，频率使用主题色突出。 */
+.history-detail-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.history-detail-metric {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: var(--el-fill-color-light);
+}
+.history-detail-metric-icon {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+}
+.history-detail-metric-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.history-detail-metric span {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+}
+.history-detail-metric strong,
+.history-detail-metric time {
+  overflow: hidden;
+  color: var(--el-text-color-primary);
+  font-size: 15px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.history-reason-alert {
+  margin-top: 12px;
+}
+.history-reason-alert :deep(.el-alert__title) {
+  font-size: 13px;
+  font-weight: 500;
+}
+.history-detail-frequency {
+  color: var(--el-color-primary);
+}
+/* 结果区域只保留标题和内容底色，避免卡片层层嵌套。 */
+.history-result-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.history-result-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.history-result-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--el-text-color-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+.history-result-text {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 8px;
+  color: var(--el-text-color-regular);
+  background: var(--el-fill-color-light);
+  font-size: 13px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.history-final-result .history-result-text {
+  color: var(--el-text-color-primary);
+  background: var(--el-color-primary-light-9);
+}
+.history-copy-feedback,
+.history-copy-error {
+  margin: 0;
+  font-size: 12px;
+}
+.history-copy-feedback {
+  color: var(--el-color-success);
+}
+.history-copy-error {
+  color: var(--el-color-danger);
+}
+.history-review-hint {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+}
+.history-review-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.history-review-editor :deep(textarea) {
+  min-height: 132px;
+  line-height: 1.8;
+}
+.history-review-counter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+}
+/* 更多信息折叠行把复制按钮贴到行尾。 */
+.history-detail-identifiers :deep(.el-collapse-item__header) {
+  height: 42px;
+  color: var(--el-text-color-primary);
+  font-size: 14px;
+  font-weight: 600;
+}
+.history-detail-identifiers :deep(.el-collapse-item__content) {
+  padding-bottom: 6px;
+}
+.history-detail-identifiers :deep(.el-descriptions__body) {
+  background: transparent;
+}
+.history-detail-identifiers :deep(.el-descriptions__cell) {
+  vertical-align: middle;
+}
+.history-identifier-value {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.history-identifier-value > span {
+  min-width: 0;
+}
+.history-identifier-value .el-button {
+  margin-left: auto;
+  flex: none;
 }
 /* 底部操作区分隔线对齐内容区，按钮间距沿用组件库设置。 */
 .history-detail-actions {
@@ -682,90 +940,84 @@ async function copyCycleId() {
 .history-detail-actions .history-review-actions .el-button + .el-button {
   margin-left: 0;
 }
-/* 概况表只用主色突出最终频率，其他字段保持描述列表默认样式。 */
-.history-detail-frequency {
-  color: var(--el-color-primary);
-  font-size: 15px;
-  font-weight: 600;
-}
-.history-reason-text {
-  margin: 0;
-  line-height: 1.7;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-/* 原始结果与人工最终结果并排展示，同一行的两张卡片等高。 */
-.history-result-row :deep(.el-col) {
+/* 二次确认弹窗用警告条和数量卡片说明删除范围。 */
+.review-confirm-warning {
   display: flex;
-}
-.history-result-card,
-.history-review-card {
-  --el-card-border-radius: 12px;
-  --el-card-padding: 16px;
-}
-.history-result-card {
-  flex: 1;
-  min-width: 0;
-}
-.history-original-result {
-  --el-card-border-color: var(--el-border-color-light);
-  --el-card-bg-color: var(--el-fill-color-light);
-}
-.history-final-result {
-  --el-card-border-color: var(--el-color-primary-light-7);
-  --el-card-bg-color: var(--el-color-primary-light-9);
-}
-.history-result-card :deep(.el-card__header) {
-  padding: 10px 16px;
-}
-.history-result-title {
-  color: var(--el-text-color-primary);
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--el-color-warning-light-9);
+  color: var(--el-color-warning-dark-2);
   font-size: 13px;
-  font-weight: 600;
+  line-height: 1.7;
 }
-.history-result-heading {
+.review-confirm-warning .el-icon {
+  flex: none;
+  margin-top: 3px;
+  color: var(--el-color-warning);
+}
+.review-confirm-counters {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+}
+.review-confirm-counter {
+  min-width: 0;
+  padding: 12px 8px;
+  border-radius: 10px;
+  background: var(--el-fill-color-light);
+  text-align: center;
+}
+.review-confirm-counter span {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.review-confirm-counter strong {
+  color: var(--el-text-color-primary);
+  font-size: 22px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.review-confirm-counter small {
+  margin-left: 3px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.review-confirm-counter.keep strong {
+  color: var(--el-color-success);
+}
+.review-confirm-counter.drop strong {
+  color: var(--el-color-danger);
+}
+.review-confirm-note {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.history-result-text {
-  margin: 0;
-  color: var(--el-text-color-regular);
-  font-size: 13px;
-  line-height: 1.7;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-/* 待复核记录使用警告色卡片，提交操作移到弹窗底部。 */
-.history-review-card {
-  --el-card-border-color: var(--el-color-warning-light-7);
-}
-.history-review-card :deep(.el-card__header) {
-  padding: 10px 16px;
-}
-.history-review-editor {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.history-review-editor label {
-  color: var(--muted);
+  gap: 6px;
+  margin: 12px 0 0;
+  color: var(--el-color-success);
   font-size: 12px;
 }
-.history-review-editor :deep(textarea) {
-  min-height: 125px;
+:global(.history-review-confirmation .el-dialog__footer) {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
 }
-.history-evidence-statistics {
-  margin: 0;
-  color: var(--muted);
-  font-size: 12px;
+@media (max-width: 900px) {
+  .history-detail-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 @media (max-width: 600px) {
   :global(.el-dialog.history-record-dialog) {
     padding: 18px;
     height: calc(100dvh - 40px);
+  }
+  .history-detail-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 </style>

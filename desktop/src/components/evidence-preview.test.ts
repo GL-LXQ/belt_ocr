@@ -34,9 +34,10 @@ let respond: (url: URL) => Response | Promise<Response>
  *   count: 证据图片总数。
  *   page: 当前页码。
  *   cycleId: 图片所属周期标识。
+ *   size: 每页图片数量。
  * Returns:
  *   object // 证据分页数据
- *     images // 当前页最多 24 张图片
+ *     images // 当前页最多 size 张图片
  *       image_id // 图片编号
  *       filename // 原始文件名
  *       url // 鉴权原图地址
@@ -44,13 +45,13 @@ let respond: (url: URL) => Response | Promise<Response>
  *     state // available 或 no_jpg
  *     count // 证据图片总数
  *     page // 当前页码
- *     page_size // 每页 24 张
+ *     page_size // 每页图片数量
  *     total_pages // 总页数，至少一页
  */
-function evidencePage(count = 6, page = 1, cycleId = 'session-one'): EvidencePage {
-  const start = (page - 1) * 24
+function evidencePage(count = 6, page = 1, cycleId = 'session-one', size = 24): EvidencePage {
+  const start = (page - 1) * size
   return {
-    images: Array.from({ length: Math.min(24, Math.max(0, count - start)) }, (_, index) => {
+    images: Array.from({ length: Math.min(size, Math.max(0, count - start)) }, (_, index) => {
       const imageId = String(start + index + 1)
       const path = `/api/v1/records/${encodeURIComponent(cycleId)}/evidence/${imageId}`
       return {
@@ -63,8 +64,8 @@ function evidencePage(count = 6, page = 1, cycleId = 'session-one'): EvidencePag
     state: count ? 'available' : 'no_jpg',
     count,
     page,
-    page_size: 24,
-    total_pages: Math.max(1, Math.ceil(count / 24)),
+    page_size: size,
+    total_pages: Math.max(1, Math.ceil(count / size)),
   }
 }
 
@@ -102,7 +103,7 @@ function deferredResponse() {
 /**
  * 挂载证据组件并登记卸载清理。
  * Args:
- *   props: 周期标识和可选的紧凑、激活状态。
+ *   props: 周期标识和可选的紧凑、详情、激活状态。
  * Returns:
  *   VueWrapper // 可读取和操作组件 DOM 的包装器
  */
@@ -110,6 +111,7 @@ function mountViewer(
   props: {
     cycleId?: string
     compact?: boolean
+    detail?: boolean
     active?: boolean
     selectable?: boolean
     selectedImageIds?: string[]
@@ -604,5 +606,163 @@ describe('历史记录紧凑证据预览', () => {
     await flushPromises()
     expect(wrapper.get('.evidence-filename').text()).toBe('frame-25.jpg')
     expect(selectedImageIds.value).toEqual(['1'])
+  })
+})
+
+describe('周期详情左栏证据复核面板', () => {
+  /**
+   * 挂载详情左栏并按请求的每页数量返回证据。
+   * Args:
+   *   count: 证据图片总数。
+   * Returns:
+   *   object // 详情面板测试数据
+   *     wrapper // 可操作 DOM 的组件包装器
+   *     imageIds // 当前留存的证据图片编号
+   */
+  function mountDetail(count: number) {
+    respond = (url) =>
+      url.search
+        ? success(
+            evidencePage(
+              count,
+              Number(url.searchParams.get('page')),
+              'session-one',
+              Number(url.searchParams.get('page_size')),
+            ),
+          )
+        : new Response(new Blob(['authenticated-image']))
+    const imageIds = ref<string[]>([])
+    const wrapper = mount(EvidenceViewer, {
+      props: {
+        cycleId: 'session-one',
+        compact: true,
+        detail: true,
+        selectable: true,
+        selectedImageIds: imageIds.value,
+        'onUpdate:selectedImageIds': (nextIds: string[]) => {
+          imageIds.value = nextIds
+          void wrapper.setProps({ selectedImageIds: nextIds })
+        },
+      },
+      global: { stubs: { ElDialog: DialogHarness } },
+    })
+    wrappers.push(wrapper)
+    return { wrapper, imageIds }
+  }
+
+  it('每页读取六张缩略图，默认不勾选任何留存图片', async () => {
+    const { wrapper } = mountDetail(13)
+    await flushPromises()
+
+    expect(wrapper.get('.evidence-detail-title').text()).toBe('证据图片')
+    expect(wrapper.get('.evidence-detail-heading small').text()).toBe('（13 张）')
+    expect(wrapper.findAll('.evidence-detail-thumbnail')).toHaveLength(6)
+    expect(wrapper.get('.evidence-canvas img').attributes('alt')).toBe('frame-1.jpg')
+    expect(wrapper.get('.evidence-detail-number').text()).toBe('1 / 13')
+    expect(wrapper.get('.evidence-detail-selection').text()).toContain('已选择 0 张')
+    const listing = requests.find(({ url }) => url.search)!
+    expect(listing.url.searchParams.get('page_size')).toBe('6')
+    expect(
+      requests.every(
+        ({ options }) =>
+          (options.headers as Record<string, string>).Authorization === 'Bearer evidence-token',
+      ),
+    ).toBe(true)
+    expect(wrapper.find('.evidence-thumbnail').exists()).toBe(false)
+    expect(wrapper.find('.evidence-view-all').exists()).toBe(false)
+    expect(
+      wrapper
+        .findAll('.evidence-select-checkbox input')
+        .every((input) => (input.element as HTMLInputElement).checked === false),
+    ).toBe(true)
+  })
+
+  it('点击缩略图立即切换大图，勾选跨页保留并同步已选数量', async () => {
+    const { wrapper, imageIds } = mountDetail(13)
+    await flushPromises()
+    await wrapper.findAll('.evidence-detail-preview')[2]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.evidence-canvas img').attributes('alt')).toBe('frame-3.jpg')
+    expect(wrapper.get('.evidence-detail-number').text()).toBe('3 / 13')
+    expect(wrapper.findAll('.evidence-detail-thumbnail')[2]!.classes()).toContain('active')
+    expect(wrapper.get('[aria-pressed="true"].evidence-detail-preview').text()).toContain('#3')
+
+    const firstPage = wrapper.findAll('.evidence-select-checkbox input')
+    await firstPage[0]!.setValue(true)
+    await firstPage[2]!.setValue(true)
+    expect(imageIds.value).toEqual(['1', '3'])
+
+    await wrapper.get('[aria-label="下一页"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.evidence-detail-selection').text()).toContain('已选择 2 张')
+    expect(wrapper.findAll('.evidence-detail-sequence').map((tag) => tag.text())).toEqual([
+      '#7',
+      '#8',
+      '#9',
+      '#10',
+      '#11',
+      '#12',
+    ])
+    await wrapper.findAll('.evidence-select-checkbox input')[0]!.setValue(true)
+    expect(imageIds.value).toEqual(['1', '3', '7'])
+
+    await wrapper.get('[aria-label="上一页"]').trigger('click')
+    await flushPromises()
+    expect(
+      wrapper
+        .findAll('.evidence-select-checkbox input')
+        .filter((input) => (input.element as HTMLInputElement).checked),
+    ).toHaveLength(2)
+  })
+
+  it('放大原图沿用当前分页，关闭后保留分页、勾选和方向键切图', async () => {
+    const { wrapper, imageIds } = mountDetail(13)
+    await flushPromises()
+    await wrapper.findAll('.evidence-select-checkbox input')[4]!.setValue(true)
+    await wrapper.get('[aria-label="下一页"]').trigger('click')
+    await flushPromises()
+    await wrapper.findAll('.evidence-detail-preview')[1]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.evidence-detail-number').text()).toBe('8 / 13')
+
+    await wrapper.get('[aria-label="放大查看原图"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.get('[role="dialog"]')
+    expect(dialog.attributes('aria-label')).toBe('证据原图 8 / 13')
+    expect(dialog.get('img').attributes('alt')).toBe('frame-8.jpg')
+    await dialog.get('[aria-label="关闭对话框"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.get('.evidence-detail-number').text()).toBe('8 / 13')
+    expect(imageIds.value).toEqual(['5'])
+    await wrapper.get('.evidence-canvas').trigger('keydown', { key: 'ArrowRight' })
+    await flushPromises()
+    expect(wrapper.get('.evidence-canvas img').attributes('alt')).toBe('frame-9.jpg')
+    expect(wrapper.get('.evidence-detail-number').text()).toBe('9 / 13')
+  })
+
+  it('末页只渲染剩余缩略图，最后一张禁用下一张', async () => {
+    const { wrapper } = mountDetail(13)
+    await flushPromises()
+    await wrapper.get('[aria-label="下一页"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[aria-label="下一页"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.evidence-detail-sequence').map((tag) => tag.text())).toEqual([
+      '#13',
+    ])
+    expect(wrapper.get('.evidence-detail-number').text()).toBe('13 / 13')
+    expect(wrapper.get('[aria-label="下一张图片"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[aria-label="放大查看原图"]').attributes('disabled')).toBeUndefined()
+  })
+
+  it('详情面板空状态保留原有提示，不渲染缩略图与分页', async () => {
+    const { wrapper } = mountDetail(0)
+    await flushPromises()
+    expect(wrapper.get('[role="status"]').text()).toContain('证据目录中没有 JPG / JPEG 图片')
+    expect(wrapper.find('.evidence-canvas').exists()).toBe(false)
+    expect(wrapper.find('.evidence-detail-footer').exists()).toBe(false)
+    expect(wrapper.findAll('.evidence-detail-thumbnail')).toHaveLength(0)
   })
 })

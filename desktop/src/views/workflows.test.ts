@@ -450,7 +450,7 @@ describe('历史页面工作流', () => {
     await getButton(wrapper, '保存并完成复核').trigger('click')
     await confirmReview(wrapper)
     await flushPromises()
-    expect(wrapper.get('[role="alert"]').text()).toContain('复核保存失败')
+    expect(wrapper.get('.history-review-editor .el-alert--error').text()).toContain('复核保存失败')
     expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe(
       ' corrected \n second ',
     )
@@ -510,7 +510,7 @@ describe('历史页面延迟读取与缓存', () => {
     expect(wrapper.text()).toContain('OCR 识别结果')
 
     const evidenceRequest = requests.find((request) => request.url.pathname.endsWith('/evidence'))!
-    expect(evidenceRequest.url.searchParams.get('page_size')).toBe('24')
+    expect(evidenceRequest.url.searchParams.get('page_size')).toBe('6')
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
     await flushPromises()
     expect(evidenceRequest.options.signal?.aborted).toBe(true)
@@ -1330,9 +1330,9 @@ describe('历史记录证据图片工作流', () => {
       request.url.pathname.endsWith('/evidence'),
     )
     expect(evidenceRequests).toHaveLength(1)
-    expect(evidenceRequests[0].url.searchParams.get('page_size')).toBe('24')
+    expect(evidenceRequests[0].url.searchParams.get('page_size')).toBe('6')
     expect(wrapper.get('[role="dialog"]').text()).toContain('证据目录不存在')
-    expect(wrapper.find('.evidence-view-all').exists()).toBe(false)
+    expect(wrapper.find('.evidence-detail-thumbnail').exists()).toBe(false)
   })
 
   it('完整图片按选择鉴权读取，切图和关闭详情释放对象地址', async () => {
@@ -1371,7 +1371,7 @@ describe('历史记录证据图片工作流', () => {
           state: 'available',
           count: 2,
           page: 1,
-          page_size: 24,
+          page_size: 6,
           total_pages: 1,
         })
       if (url.pathname.includes('/images/'))
@@ -1382,9 +1382,8 @@ describe('历史记录证据图片工作流', () => {
     await flushPromises()
     await wrapper.get('.history-view-button').trigger('click')
     await flushPromises()
-    expect(requests.some((request) => request.url.pathname.endsWith('/images/first'))).toBe(false)
-    await wrapper.get('.evidence-view-all').trigger('click')
-    await flushPromises()
+
+    // 详情打开后缩略图与当前原图一起读取，其余原图等到切换时才读取。
     const firstSource = wrapper.get('.evidence-canvas img').attributes('src')
     expect(wrapper.get('.evidence-canvas img').attributes('alt')).toBe('first.jpg')
     const firstRead = requests.find((request) => request.url.pathname.endsWith('/images/first'))!
