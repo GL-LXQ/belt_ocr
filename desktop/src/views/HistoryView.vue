@@ -777,6 +777,7 @@ async function copyOcrText() {
 .history-detail-metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-auto-rows: 1fr;
   gap: 12px;
 }
 .history-detail-metric {
@@ -811,12 +812,11 @@ async function copyOcrText() {
 }
 .history-detail-metric strong,
 .history-detail-metric time {
-  overflow: hidden;
   color: var(--el-text-color-primary);
   font-size: 15px;
   font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 .history-reason-alert {
   margin-top: 12px;
@@ -825,7 +825,7 @@ async function copyOcrText() {
   font-size: 13px;
   font-weight: 500;
 }
-.history-detail-frequency {
+.history-detail-metric .history-detail-frequency {
   color: var(--el-color-primary);
 }
 /* 结果区域只保留标题和内容底色，避免卡片层层嵌套。 */
@@ -1006,6 +1006,12 @@ async function copyOcrText() {
   padding-top: 14px;
   border-top: 1px solid var(--line);
 }
+/* 概况卡片随窗口缩窄切换列数。 */
+@media (max-width: 1200px) {
+  .history-detail-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
 @media (max-width: 900px) {
   .history-detail-columns {
     grid-template-columns: minmax(0, 1fr);
@@ -1017,7 +1023,7 @@ async function copyOcrText() {
     height: calc(100dvh - 40px);
   }
   .history-detail-metrics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 </style>
