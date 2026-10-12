@@ -222,9 +222,8 @@ onActivated(() => {
 })
 </script>
 <template>
-  <div class="page-stack">
+  <div class="page-stack machines-page">
     <div class="page-intro">
-      <p class="page-description">管理机器名称、设备绑定与启用状态。</p>
       <ElButton type="primary" :icon="Plus" :disabled="locked || saving" @click="editMachine()"
         >添加机器</ElButton
       >

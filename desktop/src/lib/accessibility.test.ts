@@ -17,9 +17,9 @@ describe('共享组件主题与可访问入口', () => {
     expect(stylesheet).toContain('--el-component-size: 40px')
   })
 
-  it('普通筛选和更多筛选共用紧凑标签间距', () => {
+  it('筛选标签使用紧凑间距', () => {
     expect(stylesheet).toMatch(
-      /\.filter-primary \.el-form-item__label,\s*\.filter-expanded \.el-form-item__label \{[^}]*padding-right: 2px;/,
+      /\.filter-primary \.el-form-item__label,\s*\.filter-conditions \.el-form-item__label \{[^}]*padding-right: 2px;/,
     )
   })
 

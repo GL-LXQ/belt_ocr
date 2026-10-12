@@ -97,8 +97,7 @@ code,
   font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
   font-variant-numeric: tabular-nums;
 }
-.muted,
-.page-description {
+.muted {
   color: var(--muted);
   font-size: 13px;
   line-height: 1.8;
@@ -272,6 +271,18 @@ code,
   padding: 18px 24px 24px;
   overflow: visible;
 }
+.history-main-content {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+}
+.history-main-content > .route-viewport {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
 .page-heading {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -331,13 +342,6 @@ code,
     flex-wrap: wrap;
     justify-content: flex-start;
   }
-}
-.workspace-footer {
-  display: flex;
-  justify-content: space-between;
-  padding: 0 24px 20px;
-  color: var(--muted);
-  font-size: 11px;
 }
 .el-button.mobile-toggle {
   display: none;
@@ -410,34 +414,43 @@ code,
 }
 .filter-panel {
   container-type: inline-size;
-  padding: 12px;
+  flex: none;
+  padding: 10px 12px;
   background: #fff;
   border: 1px solid var(--line);
   border-radius: 12px;
   box-shadow: var(--shadow);
 }
+.record-filters {
+  --el-component-size: 36px;
+  --filter-control-width: 140px;
+  --filter-label-width: 84px;
+  font-size: var(--el-font-size-base);
+}
 .filter-primary {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 .filter-primary > .el-form-item,
 .filter-conditions > .el-form-item {
   margin-bottom: 0;
 }
-/* 普通筛选与更多筛选的标签都紧贴各自控件。 */
+/* 筛选标签紧贴各自控件。 */
 .filter-primary .el-form-item__label,
-.filter-expanded .el-form-item__label {
-  width: auto;
+.filter-conditions .el-form-item__label {
+  width: var(--filter-label-width);
   flex: none;
   padding-right: 2px;
   white-space: nowrap;
+  font-size: var(--el-font-size-base);
+  line-height: var(--el-component-size);
 }
 .filter-primary > .search-field {
-  flex: 1 1 250px;
-  max-width: 480px;
-  min-width: 210px;
+  flex: 1 1 220px;
+  max-width: none;
+  min-width: 180px;
 }
 .filter-primary > .search-field .el-form-item__content {
   min-width: 0;
@@ -448,35 +461,72 @@ code,
 .filter-conditions {
   display: flex;
   align-items: center;
-  gap: 12px 16px;
+  flex: 0 1 auto;
+  gap: 8px 12px;
   flex-wrap: wrap;
 }
 .filter-conditions > .el-form-item .el-select {
-  width: 140px;
-}
-.filter-conditions > .filter-review .el-select {
-  width: 120px;
+  width: var(--filter-control-width);
 }
 .filter-conditions > .filter-date .date-range-trigger {
-  width: 190px;
+  width: var(--filter-control-width);
+}
+.record-filters .el-input__wrapper,
+.record-filters .el-select__wrapper,
+.record-filters .date-range-trigger {
+  min-height: var(--el-component-size);
+  height: var(--el-component-size);
+  font-size: var(--el-font-size-base);
+}
+.record-filters .el-input__inner,
+.record-filters .el-select__selected-item {
+  font-size: var(--el-font-size-base);
 }
 .filter-actions {
   display: flex;
   align-items: center;
   gap: 8px;
+  margin-left: auto;
 }
-.filter-expanded {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
+/* 列表页统一表头、行高和悬停状态。 */
+.abnormal-events-table,
+.machine-table {
+  width: 100%;
+  color: var(--el-text-color-primary);
+  font-size: 13px;
 }
-.filter-expanded .el-select {
-  width: 150px;
+.abnormal-events-table .el-table__inner-wrapper::before,
+.machine-table .el-table__inner-wrapper::before {
+  display: none;
 }
-.filter-expanded .el-form-item {
+.abnormal-events-table th.el-table__cell,
+.machine-table th.el-table__cell {
+  height: 36px;
+  padding: 0;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--el-fill-color-lighter);
+  border-bottom: 1px solid var(--line);
+}
+.abnormal-events-table td.el-table__cell,
+.machine-table td.el-table__cell {
+  height: 38px;
+  padding: 0;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+.abnormal-events-table .el-table__body tr:hover > td.el-table__cell,
+.machine-table .el-table__body tr:hover > td.el-table__cell {
+  background: var(--el-color-primary-light-9);
+}
+.abnormal-events-table .cell,
+.machine-table .cell {
+  min-width: 0;
+  line-height: 1.4;
+}
+/* 机器页面的顶部操作区与筛选区保持相同的控件高度。 */
+.machines-page .page-intro {
+  min-height: 36px;
   margin-bottom: 0;
 }
 .dialog-description {

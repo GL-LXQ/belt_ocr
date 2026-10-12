@@ -352,7 +352,7 @@ onBeforeUnmount(() => {
       class="workspace"
       :class="{ 'realtime-workspace': realtimeLayout }"
     >
-      <ElMain id="main-content" class="main-content">
+      <ElMain id="main-content" class="main-content" :class="{ 'history-main-content': route.path === '/history' }">
         <header class="page-heading">
           <div class="page-heading-title">
             <ElButton
@@ -444,9 +444,6 @@ onBeforeUnmount(() => {
           </RouteViewport>
         </RouterView>
       </ElMain>
-      <ElFooter class="workspace-footer" height="auto"
-        ><span>每一轮周期，都有迹可循。</span><span>本地处理 · 实时同步</span></ElFooter
-      >
     </ElContainer>
     <ElAlert
       v-if="backendStatus.phase === 'stopping'"
@@ -471,9 +468,6 @@ onBeforeUnmount(() => {
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
-}
-.realtime-workspace .workspace-footer {
-  display: none;
 }
 @media (max-width: 1050px) {
   .realtime-workspace {

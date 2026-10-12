@@ -307,10 +307,7 @@ describe('日期范围接入', () => {
           .slice(-2)
           .map((button) => button.text()),
       ).toEqual(['重置', '查询'])
-      if (component === AbnormalView) expect(wrapper.find('.filter-expanded').exists()).toBe(false)
-      else {
-        expect(wrapper.get('.filter-expanded').isVisible()).toBe(false)
-      }
+      expect(wrapper.find('.filter-expanded').exists()).toBe(false)
 
       // 快捷选择与确定只更新页面条件，不读取服务器。
       await wrapper.get('.date-range-trigger').trigger('click')
@@ -358,7 +355,7 @@ describe('日期范围接入', () => {
         page: '2',
       })
 
-      // 不展开更多筛选即可重置，并回到第一页清除日期参数。
+      // 重置回到第一页并清除日期参数。
       await getButton(wrapper, '重置').trigger('click')
       await flushPromises()
       latest = requests.filter((request) => request.url.pathname === endpoint).at(-1)!
@@ -447,17 +444,17 @@ describe('历史页面工作流', () => {
       ' corrected \n second ',
     )
     await wrapper.get('.evidence-select-checkbox input').setValue(true)
-    await getButton(wrapper, '保存并完成复核').trigger('click')
+    await getButton(wrapper, '完成复核').trigger('click')
     await confirmReview(wrapper)
     await flushPromises()
-    expect(wrapper.get('[role="alert"]').text()).toContain('复核保存失败')
+    expect(wrapper.get('.history-review-editor .el-alert--error').text()).toContain('复核保存失败')
     expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe(
       ' corrected \n second ',
     )
 
     // 服务端接收原始草稿，前端不自行规范化复核结果。
     failSave = false
-    await getButton(wrapper, '保存并完成复核').trigger('click')
+    await getButton(wrapper, '完成复核').trigger('click')
     await confirmReview(wrapper)
     await flushPromises()
     const reviewRequests = requests.filter((request) => request.url.pathname.endsWith('/review'))
@@ -510,7 +507,7 @@ describe('历史页面延迟读取与缓存', () => {
     expect(wrapper.text()).toContain('OCR 识别结果')
 
     const evidenceRequest = requests.find((request) => request.url.pathname.endsWith('/evidence'))!
-    expect(evidenceRequest.url.searchParams.get('page_size')).toBe('24')
+    expect(evidenceRequest.url.searchParams.get('page_size')).toBe('6')
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
     await flushPromises()
     expect(evidenceRequest.options.signal?.aborted).toBe(true)
@@ -1330,9 +1327,9 @@ describe('历史记录证据图片工作流', () => {
       request.url.pathname.endsWith('/evidence'),
     )
     expect(evidenceRequests).toHaveLength(1)
-    expect(evidenceRequests[0].url.searchParams.get('page_size')).toBe('24')
+    expect(evidenceRequests[0].url.searchParams.get('page_size')).toBe('6')
     expect(wrapper.get('[role="dialog"]').text()).toContain('证据目录不存在')
-    expect(wrapper.find('.evidence-view-all').exists()).toBe(false)
+    expect(wrapper.find('.evidence-detail-thumbnail').exists()).toBe(false)
   })
 
   it('完整图片按选择鉴权读取，切图和关闭详情释放对象地址', async () => {
@@ -1371,7 +1368,7 @@ describe('历史记录证据图片工作流', () => {
           state: 'available',
           count: 2,
           page: 1,
-          page_size: 24,
+          page_size: 6,
           total_pages: 1,
         })
       if (url.pathname.includes('/images/'))
@@ -1382,9 +1379,8 @@ describe('历史记录证据图片工作流', () => {
     await flushPromises()
     await wrapper.get('.history-view-button').trigger('click')
     await flushPromises()
-    expect(requests.some((request) => request.url.pathname.endsWith('/images/first'))).toBe(false)
-    await wrapper.get('.evidence-view-all').trigger('click')
-    await flushPromises()
+
+    // 详情打开后缩略图与当前原图一起读取，其余原图等到切换时才读取。
     const firstSource = wrapper.get('.evidence-canvas img').attributes('src')
     expect(wrapper.get('.evidence-canvas img').attributes('alt')).toBe('first.jpg')
     const firstRead = requests.find((request) => request.url.pathname.endsWith('/images/first'))!

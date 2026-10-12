@@ -1,7 +1,7 @@
 import { getDescription } from '../testControls'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
-import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { configureApi } from '../lib/api'
@@ -103,6 +103,19 @@ async function confirmReview(wrapper: VueWrapper) {
     .findAll('button')
     .find((button) => button.text().includes('确认完成'))!
     .trigger('click')
+}
+/**
+ * 按标签读取详情概况卡片中的数值。
+ * Args:
+ *   wrapper: 详情弹窗或滚动区包装器；label: 概况字段的显示标签。
+ * Returns:
+ *   DOMWrapper // 字段值节点
+ */
+function getMetric(wrapper: { findAll(selector: string): DOMWrapper<Element>[] }, label: string) {
+  const card = wrapper
+    .findAll('.history-detail-metric')
+    .find((item) => item.get('span').text() === label)!
+  return new DOMWrapper(card.element.querySelector('strong, time')!)
 }
 
 beforeEach(() => {
@@ -241,7 +254,7 @@ describe('历史页布局还原', () => {
     expect(wrapper.get('tbody .history-record-summary').text()).toBe('--')
   })
 
-  it('待复核详情在同一滚动区按概况、结果、编辑、证据、编号排列', async () => {
+  it('待复核详情左栏展示证据、右栏展示 OCR 与复核输入', async () => {
     const wrapper = mountPage()
     await flushPromises()
     await openRecord(wrapper)
@@ -258,27 +271,22 @@ describe('历史页布局还原', () => {
               (name) => !name.startsWith('el-') && !name.startsWith('is-'),
             ) || element.className,
         ),
-    ).toEqual([
-      'history-detail-summary',
-      'history-result-row',
-      'history-review-card',
-      'evidence-preview',
-      'history-detail-identifiers',
-    ])
-    expect(getDescription(body, '机器').text()).toBe(record.machine_name)
-    expect(getDescription(body, '完成时间').text()).toBe(formatDate(record.finish_time))
-    expect(getDescription(body, '开始时间').text()).toBe(formatDate(record.start_time))
-    expect(getDescription(body, '最终频率').text()).toBe('52.125 Hz')
+    ).toEqual(['history-detail-summary', 'history-detail-columns'])
+    expect(body.findAll('.history-detail-metric')).toHaveLength(4)
+    expect(getMetric(body, '机器编号').text()).toBe(record.machine_name)
+    expect(getMetric(body, '完成时间').text()).toBe(formatDate(record.finish_time))
+    expect(getMetric(body, '开始时间').text()).toBe(formatDate(record.start_time))
+    expect(getMetric(body, '最终频率').text()).toBe('52.125 Hz')
     expect(body.get('.history-original-result').text()).toContain(
       record.recognized_lines.join('\n'),
     )
-    expect(getDescription(body, '复核原因').text()).toBe(record.review_reason)
+    expect(body.get('.history-reason-alert').text()).toBe(`复核原因：${record.review_reason}`)
     expect((body.get('textarea').element as HTMLTextAreaElement).value).toBe(
       record.recognized_lines.join('\n'),
     )
     expect(body.find('.evidence-select-checkbox input').exists()).toBe(true)
     expect(dialog.findAll('.history-review-actions button').map((button) => button.text())).toEqual(
-      ['确认无误', '保存并完成复核'],
+      ['完成复核'],
     )
     expect(getDescription(body, '证据目录').text()).toBe(record.evidence_directory)
     expect(getDescription(body, '周期编号').text()).toBe(record.cycle_id)
@@ -289,13 +297,13 @@ describe('历史页布局还原', () => {
   })
 
   it.each([null, ['人工结果'], []])(
-    '已复核详情保留原文与人工结果并排，禁止再次编辑：%s',
+    '已复核详情保留原文与人工结果，禁止再次编辑：%s',
     async (reviewedLines) => {
       record = { ...record, reviewed_at: '2026-10-03T11:00:00Z', reviewed_lines: reviewedLines }
       const wrapper = mountPage()
       await flushPromises()
       await openRecord(wrapper)
-      expect(wrapper.findAll('.history-result-card')).toHaveLength(2)
+      expect(wrapper.findAll('.history-result-panel')).toHaveLength(2)
       expect(wrapper.get('.history-original-result .history-result-text').text()).toBe(
         record.recognized_lines.join('\n'),
       )
@@ -303,7 +311,7 @@ describe('历史页布局还原', () => {
         (reviewedLines ?? record.recognized_lines).join('\n') || '--',
       )
       expect(wrapper.get('.history-final-result').text()).toContain('已确认')
-      expect(getDescription(wrapper, '复核原因').text()).toBe(record.review_reason)
+      expect(wrapper.get('.history-reason-alert').text()).toBe(`复核原因：${record.review_reason}`)
       expect(wrapper.find('textarea').exists()).toBe(false)
       expect(wrapper.find('.history-review-actions').exists()).toBe(false)
       expect(getDescription(wrapper, '复核时间').text()).toBe(formatDate(record.reviewed_at))
@@ -317,14 +325,13 @@ describe('历史页布局还原', () => {
     await openRecord(wrapper)
     expect(wrapper.get('.history-detail-status').text()).toBe('正常')
     expect(wrapper.get('.history-original-result .history-result-text').text()).toBe('--')
-    expect(getDescription(wrapper, '最终频率').text()).toBe('—')
+    expect(getMetric(wrapper, '最终频率').text()).toBe('—')
     expect(wrapper.find('.history-final-result').exists()).toBe(false)
-    const labels = wrapper.findAll('.el-descriptions__label').map((item) => item.text())
-    expect(labels).not.toContain('复核原因')
+    expect(wrapper.find('.history-reason-alert').exists()).toBe(false)
     expect(wrapper.find('.history-review-card').exists()).toBe(false)
   })
 
-  it('确认无误提交 null，保存文字提交原始草稿，并在成功后切为只读', async () => {
+  it('完成复核始终提交当前草稿，并在成功后切为只读', async () => {
     const defaultRespond = respond
     respond = (url, options) => {
       if (url.pathname === `${recordPath}/review`) {
@@ -332,7 +339,7 @@ describe('历史页布局还原', () => {
         record = {
           ...record,
           reviewed_at: '2026-10-03T11:00:00Z',
-          reviewed_lines: submitted == null ? null : ['SERVER-NORMALIZED'],
+          reviewed_lines: ['SERVER-NORMALIZED'],
         }
         return success({ record })
       }
@@ -350,18 +357,18 @@ describe('历史页布局还原', () => {
         requests.find((request) => request.url.pathname.endsWith('/review'))!.options
           .body as string,
       ),
-    ).toEqual({ edited_text: null, selected_image_ids: ['evidence-1'] })
+    ).toEqual({ edited_text: '这个草稿不应提交', selected_image_ids: ['evidence-1'] })
     expect(wrapper.find('textarea').exists()).toBe(false)
     expect(wrapper.get('.history-final-result .history-result-text').text()).toBe(
-      record.recognized_lines.join('\n'),
+      'SERVER-NORMALIZED',
     )
 
-    // 重新读取另一条待复核状态，保存按钮使用用户的原始草稿。
+    // 重新读取另一条待复核状态，完成复核按钮继续提交当前草稿。
     record = { ...initialRecord }
     await wrapper.get('.history-detail-actions button').trigger('click')
     await openRecord(wrapper)
     await wrapper.get('textarea').setValue(' raw \n edited ')
-    await wrapper.findAll('.history-review-actions button')[1]!.trigger('click')
+    await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
     await confirmReview(wrapper)
     await flushPromises()
     expect(
@@ -377,8 +384,23 @@ describe('历史页布局还原', () => {
     const wrapper = mountPage()
     await flushPromises()
     await openRecord(wrapper)
-    await wrapper.findAll('.history-review-actions button')[1]!.trigger('click')
+    await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
     const confirmation = wrapper.findAll('[role="dialog"]')[1]!
+    // 全部保留时按真实数量给出说明，确认按钮沿用主色。
+    expect(confirmation.findAll('.review-confirm-counter').map((card) => card.text())).toEqual([
+      '本周期图片1张',
+      '保留图片1张',
+      '删除图片0张',
+    ])
+    expect(confirmation.get('.review-confirm-note').text()).toBe(
+      '本次将保留全部证据图片，不会删除图片。',
+    )
+    expect(
+      confirmation
+        .findAll('button')
+        .find((button) => button.text() === '确认完成复核')!
+        .classes(),
+    ).toContain('el-button--primary')
     await confirmation
       .findAll('button')
       .find((button) => button.text() === '取消')!
@@ -390,6 +412,43 @@ describe('历史页布局还原', () => {
     ).toBe(true)
   })
 
+  it('确认弹窗按真实数量提示删除范围并改用危险色按钮', async () => {
+    const defaultRespond = respond
+    respond = (url, options) => {
+      if (!url.pathname.endsWith('/evidence')) return defaultRespond(url, options)
+      return success({
+        images: ['first', 'second', 'third'].map((imageId) => ({
+          image_id: imageId,
+          filename: `${imageId}.jpg`,
+          url: `/${imageId}`,
+          thumbnail_url: `/${imageId}-thumb`,
+        })),
+        state: 'available',
+        count: 3,
+        page: 1,
+        page_size: 24,
+        total_pages: 1,
+      })
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+    // 三条证据只勾选第一条，确认弹窗需要说明剩余两条会被删除。
+    await openRecord(wrapper)
+    await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
+    const confirmation = wrapper.findAll('[role="dialog"]').at(-1)!
+    expect(confirmation.findAll('.review-confirm-counter').map((card) => card.text())).toEqual([
+      '本周期图片3张',
+      '保留图片1张',
+      '删除图片2张',
+    ])
+    expect(confirmation.find('.review-confirm-note').exists()).toBe(false)
+    const confirmButton = confirmation
+      .findAll('button')
+      .find((button) => button.text().includes('确认'))!
+    expect(confirmButton.text()).toBe('确认完成并删除')
+    expect(confirmButton.classes()).toContain('el-button--danger')
+  })
+
   it('保存时禁用两个入口，失败保留草稿并允许重试', async () => {
     const pending = deferredResponse()
     const defaultRespond = respond
@@ -399,7 +458,7 @@ describe('历史页布局还原', () => {
     await flushPromises()
     await openRecord(wrapper)
     await wrapper.get('textarea').setValue('未保存的文字')
-    await wrapper.findAll('.history-review-actions button')[1]!.trigger('click')
+    await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
     expect(wrapper.findAll('[role="dialog"]')[1]!.text()).toContain('确认复核完成后')
     await confirmReview(wrapper)
     expect(requests.filter((request) => request.url.pathname.endsWith('/review'))).toHaveLength(1)
@@ -407,7 +466,7 @@ describe('历史页布局还原', () => {
       new Response(JSON.stringify({ success: false, message: '保存失败' }), { status: 503 }),
     )
     await flushPromises()
-    expect(wrapper.get('.history-review-editor [role="alert"]').text()).toBe('保存失败')
+    expect(wrapper.get('.history-review-editor .el-alert--error').text()).toBe('保存失败')
     expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('未保存的文字')
     expect(
       wrapper
@@ -502,7 +561,7 @@ describe('历史页布局还原', () => {
     await flushPromises()
     first.resolve(success({ record: { ...record, machine_name: '旧详情' } }))
     await flushPromises()
-    expect(getDescription(wrapper, '机器').text()).toBe('新详情')
+    expect(getMetric(wrapper, '机器编号').text()).toBe('新详情')
   })
 
   it.each(['成功', '失败'])('关闭再打开同一记录后忽略旧保存的%s反馈', async (outcome) => {
@@ -578,10 +637,10 @@ describe('历史页布局还原', () => {
     expect(source).toContain('<RecordFilters')
   })
 
-  it('详情内容使用描述列表和卡片，样式只引用主题变量', () => {
+  it('详情内容使用描述列表和折叠区，样式只引用主题变量', () => {
     const source = readFileSync(resolve(process.cwd(), 'src/views/HistoryView.vue'), 'utf8')
     expect(source).toContain('<ElDescriptions')
-    expect(source).toContain('<ElCard')
+    expect(source).toContain('<ElCollapse')
     expect(source).not.toMatch(/#[0-9a-fA-F]{6}\b/)
   })
 })
