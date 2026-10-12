@@ -286,7 +286,7 @@ describe('历史页布局还原', () => {
     )
     expect(body.find('.evidence-select-checkbox input').exists()).toBe(true)
     expect(dialog.findAll('.history-review-actions button').map((button) => button.text())).toEqual(
-      ['确认无误', '保存并完成复核'],
+      ['完成复核'],
     )
     expect(getDescription(body, '证据目录').text()).toBe(record.evidence_directory)
     expect(getDescription(body, '周期编号').text()).toBe(record.cycle_id)
@@ -331,7 +331,7 @@ describe('历史页布局还原', () => {
     expect(wrapper.find('.history-review-card').exists()).toBe(false)
   })
 
-  it('确认无误提交 null，保存文字提交原始草稿，并在成功后切为只读', async () => {
+  it('完成复核始终提交当前草稿，并在成功后切为只读', async () => {
     const defaultRespond = respond
     respond = (url, options) => {
       if (url.pathname === `${recordPath}/review`) {
@@ -339,7 +339,7 @@ describe('历史页布局还原', () => {
         record = {
           ...record,
           reviewed_at: '2026-10-03T11:00:00Z',
-          reviewed_lines: submitted == null ? null : ['SERVER-NORMALIZED'],
+          reviewed_lines: ['SERVER-NORMALIZED'],
         }
         return success({ record })
       }
@@ -357,18 +357,18 @@ describe('历史页布局还原', () => {
         requests.find((request) => request.url.pathname.endsWith('/review'))!.options
           .body as string,
       ),
-    ).toEqual({ edited_text: null, selected_image_ids: ['evidence-1'] })
+    ).toEqual({ edited_text: '这个草稿不应提交', selected_image_ids: ['evidence-1'] })
     expect(wrapper.find('textarea').exists()).toBe(false)
     expect(wrapper.get('.history-final-result .history-result-text').text()).toBe(
-      record.recognized_lines.join('\n'),
+      'SERVER-NORMALIZED',
     )
 
-    // 重新读取另一条待复核状态，保存按钮使用用户的原始草稿。
+    // 重新读取另一条待复核状态，完成复核按钮继续提交当前草稿。
     record = { ...initialRecord }
     await wrapper.get('.history-detail-actions button').trigger('click')
     await openRecord(wrapper)
     await wrapper.get('textarea').setValue(' raw \n edited ')
-    await wrapper.findAll('.history-review-actions button')[1]!.trigger('click')
+    await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
     await confirmReview(wrapper)
     await flushPromises()
     expect(
@@ -384,7 +384,7 @@ describe('历史页布局还原', () => {
     const wrapper = mountPage()
     await flushPromises()
     await openRecord(wrapper)
-    await wrapper.findAll('.history-review-actions button')[1]!.trigger('click')
+    await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
     const confirmation = wrapper.findAll('[role="dialog"]')[1]!
     // 全部保留时按真实数量给出说明，确认按钮沿用主色。
     expect(confirmation.findAll('.review-confirm-counter').map((card) => card.text())).toEqual([
@@ -458,7 +458,7 @@ describe('历史页布局还原', () => {
     await flushPromises()
     await openRecord(wrapper)
     await wrapper.get('textarea').setValue('未保存的文字')
-    await wrapper.findAll('.history-review-actions button')[1]!.trigger('click')
+    await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
     expect(wrapper.findAll('[role="dialog"]')[1]!.text()).toContain('确认复核完成后')
     await confirmReview(wrapper)
     expect(requests.filter((request) => request.url.pathname.endsWith('/review'))).toHaveLength(1)

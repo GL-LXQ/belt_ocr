@@ -134,7 +134,7 @@ watch(record, (value) => {
   }
 })
 /** 打开最终复核确认弹窗，并固定当前文字和图片选择。 */
-function openReviewConfirmation(useEditedText: boolean) {
+function openReviewConfirmation() {
   if (!record.value || !draft.value || !pending.value || saving.value) return
   if (!evidenceReady.value) {
     saveError.value = '证据图片列表尚未成功加载，无法完成复核。'
@@ -144,7 +144,7 @@ function openReviewConfirmation(useEditedText: boolean) {
     saveError.value = '请至少选择一张留存证据图片。'
     return
   }
-  confirmText.value = useEditedText ? draft.value.text : null
+  confirmText.value = draft.value.text
   confirmSelectedImageIds.value = [...selectedEvidenceImageIds.value]
   confirmVisible.value = true
 }
@@ -649,19 +649,13 @@ async function copyOcrText() {
           <ElButton @click="selectedId = ''">关闭</ElButton>
           <div v-if="record && pending && draft" class="history-review-actions">
             <ElButton
-              :disabled="saving || !evidenceReady || !retainedCount"
-              @click="openReviewConfirmation(false)"
-            >
-              确认无误
-            </ElButton>
-            <ElButton
               type="primary"
               :loading="saving"
               :aria-busy="saving"
               :disabled="saving || !evidenceReady || !retainedCount"
-              @click="openReviewConfirmation(true)"
+              @click="openReviewConfirmation"
             >
-              {{ saving ? (refreshingReview ? '正在更新' : '正在保存') : '保存并完成复核' }}
+              {{ saving ? (refreshingReview ? '正在更新' : '正在保存') : '完成复核' }}
             </ElButton>
           </div>
         </div>

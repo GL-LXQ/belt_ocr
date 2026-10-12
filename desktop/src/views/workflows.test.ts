@@ -447,7 +447,7 @@ describe('历史页面工作流', () => {
       ' corrected \n second ',
     )
     await wrapper.get('.evidence-select-checkbox input').setValue(true)
-    await getButton(wrapper, '保存并完成复核').trigger('click')
+    await getButton(wrapper, '完成复核').trigger('click')
     await confirmReview(wrapper)
     await flushPromises()
     expect(wrapper.get('.history-review-editor .el-alert--error').text()).toContain('复核保存失败')
@@ -457,7 +457,7 @@ describe('历史页面工作流', () => {
 
     // 服务端接收原始草稿，前端不自行规范化复核结果。
     failSave = false
-    await getButton(wrapper, '保存并完成复核').trigger('click')
+    await getButton(wrapper, '完成复核').trigger('click')
     await confirmReview(wrapper)
     await flushPromises()
     const reviewRequests = requests.filter((request) => request.url.pathname.endsWith('/review'))
