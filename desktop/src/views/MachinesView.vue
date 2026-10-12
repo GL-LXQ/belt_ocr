@@ -222,7 +222,7 @@ onActivated(() => {
 })
 </script>
 <template>
-  <div class="page-stack">
+  <div class="page-stack machines-page">
     <div class="page-intro">
       <ElButton type="primary" :icon="Plus" :disabled="locked || saving" @click="editMachine()"
         >添加机器</ElButton

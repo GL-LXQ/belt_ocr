@@ -375,7 +375,7 @@ watch(
 </script>
 <template>
   <div class="page-stack">
-    <ElForm class="filter-panel abnormal-filters" @submit.prevent="search">
+    <ElForm class="filter-panel record-filters abnormal-filters" @submit.prevent="search">
       <div class="filter-primary">
         <div class="filter-conditions">
           <ElFormItem label="机器：">

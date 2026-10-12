@@ -421,6 +421,12 @@ code,
   border-radius: 12px;
   box-shadow: var(--shadow);
 }
+.record-filters {
+  --el-component-size: 36px;
+  --filter-control-width: 140px;
+  --filter-label-width: 84px;
+  font-size: var(--el-font-size-base);
+}
 .filter-primary {
   display: flex;
   align-items: center;
@@ -434,10 +440,12 @@ code,
 /* 筛选标签紧贴各自控件。 */
 .filter-primary .el-form-item__label,
 .filter-conditions .el-form-item__label {
-  width: auto;
+  width: var(--filter-label-width);
   flex: none;
   padding-right: 2px;
   white-space: nowrap;
+  font-size: var(--el-font-size-base);
+  line-height: var(--el-component-size);
 }
 .filter-primary > .search-field {
   flex: 1 1 220px;
@@ -458,25 +466,68 @@ code,
   flex-wrap: wrap;
 }
 .filter-conditions > .el-form-item .el-select {
-  width: 128px;
-}
-.filter-conditions > .filter-review .el-select {
-  width: 112px;
+  width: var(--filter-control-width);
 }
 .filter-conditions > .filter-date .date-range-trigger {
-  width: 180px;
+  width: var(--filter-control-width);
 }
-.filter-conditions > .filter-match .el-select {
-  width: 116px;
+.record-filters .el-input__wrapper,
+.record-filters .el-select__wrapper,
+.record-filters .date-range-trigger {
+  min-height: var(--el-component-size);
+  height: var(--el-component-size);
+  font-size: var(--el-font-size-base);
 }
-.filter-conditions > .filter-length .el-select {
-  width: 112px;
+.record-filters .el-input__inner,
+.record-filters .el-select__selected-item {
+  font-size: var(--el-font-size-base);
 }
 .filter-actions {
   display: flex;
   align-items: center;
   gap: 8px;
   margin-left: auto;
+}
+/* 列表页统一表头、行高和悬停状态。 */
+.abnormal-events-table,
+.machine-table {
+  width: 100%;
+  color: var(--el-text-color-primary);
+  font-size: 13px;
+}
+.abnormal-events-table .el-table__inner-wrapper::before,
+.machine-table .el-table__inner-wrapper::before {
+  display: none;
+}
+.abnormal-events-table th.el-table__cell,
+.machine-table th.el-table__cell {
+  height: 36px;
+  padding: 0;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--el-fill-color-lighter);
+  border-bottom: 1px solid var(--line);
+}
+.abnormal-events-table td.el-table__cell,
+.machine-table td.el-table__cell {
+  height: 38px;
+  padding: 0;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+.abnormal-events-table .el-table__body tr:hover > td.el-table__cell,
+.machine-table .el-table__body tr:hover > td.el-table__cell {
+  background: var(--el-color-primary-light-9);
+}
+.abnormal-events-table .cell,
+.machine-table .cell {
+  min-width: 0;
+  line-height: 1.4;
+}
+/* 机器页面的顶部操作区与筛选区保持相同的控件高度。 */
+.machines-page .page-intro {
+  min-height: 36px;
+  margin-bottom: 0;
 }
 .dialog-description {
   margin-bottom: 20px;
