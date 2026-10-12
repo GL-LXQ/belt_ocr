@@ -351,16 +351,8 @@ class MachineRuntime:
         if not is_open or self.active_cycle is None:
             self.pending_reset_cycle_id = None
 
-    async def handle_machine_start(self, event: RuntimeEvent | None = None) -> None:
-        """检查接收条件，创建本轮周期档案并启动采集窗口和超时任务。
-
-        Args:
-            event: 当前真实 START 事件，直接调用时可省略。
-
-        Returns:
-            返回示例：
-                None  # 启动本轮周期，或在不满足接收条件时提前结束
-        """
+    def can_start_new_cycle(self, event: RuntimeEvent | None = None) -> bool:
+        """检查是否允许开始新的测量周期，并处理拒绝启动的状态更新。"""
         # 现场仍被当前周期占用时，忽略重复启动信号。
         if self.active_cycle is not None:
             logger.warning(
@@ -368,7 +360,7 @@ class MachineRuntime:
                 self.machine_config.machine_id,
                 self.active_cycle.cycle_id,
             )
-            return
+            return False
 
         # 机器已经发生故障时，忽略新的启动信号。
         if self.machine_failure_reason is not None:
@@ -377,7 +369,7 @@ class MachineRuntime:
                 self.machine_config.machine_id,
                 summarize_log_reason(self.machine_failure_reason),
             )
-            return
+            return False
 
         # 还在等待现场复位时，忽略新的启动信号。
         if self.waiting_cycle_reset:
@@ -385,7 +377,7 @@ class MachineRuntime:
                 "等待现场关闭复位，已忽略启动 machine_id=%s",
                 self.machine_config.machine_id,
             )
-            return
+            return False
 
         # 清除旧周期的复位编号，后续 CLOSE 按本轮状态处理。
         self.pending_reset_cycle_id = None
@@ -413,7 +405,7 @@ class MachineRuntime:
                 else "相机仍在采集，本次启动未采集"
             )
             self.record_rejected_start(reason, event)
-            return
+            return False
 
         # 达到周期容量时拒收本次启动并等待现场关闭复位。
         if len(self.cycle_contexts) >= self.config.max_inflight_cycles:
@@ -435,6 +427,23 @@ class MachineRuntime:
                 capacity=self.config.max_inflight_cycles,
                 occupied=len(self.cycle_contexts),
             )
+            return False
+
+        return True
+
+    async def handle_machine_start(self, event: RuntimeEvent | None = None) -> None:
+        """检查接收条件，创建本轮周期档案并启动采集窗口和超时任务。
+
+        Args:
+            event: 当前真实 START 事件，直接调用时可省略。
+
+        Returns:
+            返回示例：
+                None  # 启动本轮周期，或在不满足接收条件时提前结束
+        """
+        # 检查本次是否允许创建新周期。
+        can_start = self.can_start_new_cycle(event)
+        if not can_start:
             return
 
         # 创建新的周期，并生成周期编号、采集 ID 和开始时间。

@@ -488,7 +488,7 @@ class SystemRuntime:
             if initial_states is None or len(initial_states) < input_count:
                 raise RuntimeError("监测启动失败：无法读取完整 IO/DI 状态，请检查 Modbus 连接。")
 
-            # 首次读取期间收到停止请求时结束启动。
+            # 首次读取期间收到停止监测请求时结束启动。
             if self.stop_requested.is_set():
                 raise OcrAbortedError("监测启动已取消")
 
