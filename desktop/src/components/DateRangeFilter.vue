@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Calendar, ArrowDown } from '@element-plus/icons-vue'
+import { ArrowDown } from '@element-plus/icons-vue'
 
 const props = defineProps<{ startDate: string; endDate: string }>()
 const emit = defineEmits<{
@@ -77,7 +77,6 @@ function applyRange() {
     <template #reference>
       <ElButton
         class="date-range-trigger"
-        :icon="Calendar"
         :aria-label="`日期范围：${rangeLabel}`"
         :title="rangeLabel"
         >{{ rangeLabel }}<ElIcon><ArrowDown /></ElIcon

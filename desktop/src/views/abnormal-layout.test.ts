@@ -160,7 +160,7 @@ describe('异常页布局还原', () => {
     const labels = wrapper
       .findAll('.abnormal-filters .el-form-item__label')
       .map((label) => label.text())
-    expect(labels).toEqual(['机器：', '日期范围：', '处理状态：'])
+    expect(labels).toEqual(['机器', '日期', '状态'])
     const machineSelect = findSelect(wrapper, 'select[aria-label="异常机器"]')
     const statusSelect = findSelect(wrapper, 'select[aria-label="处理状态"]')
     // 不只检查选项存在，还确认下拉框实际显示的文字。

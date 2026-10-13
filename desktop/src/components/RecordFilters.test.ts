@@ -19,11 +19,11 @@ describe('Element Plus 记录筛选', () => {
       .findAll('.filter-panel .el-form-item__label')
       .map((label) => label.text())
     expect(labels).toEqual([
-      '机器：',
-      '复核状态：',
-      '日期范围：',
-      '文字匹配：',
-      '完整行长度：',
+      '机器',
+      '复核',
+      '日期',
+      '匹配',
+      '长度',
     ])
     expect(wrapper.find('.search-field .el-form-item__label').exists()).toBe(false)
     expect(wrapper.get('input[aria-label="搜索识别文字"]').attributes('placeholder')).toBe(

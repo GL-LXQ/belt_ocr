@@ -427,14 +427,37 @@ code,
 .table-results .results-main {
   flex: 1;
   min-height: 0;
-  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 .table-results .results-body,
 .table-results .results-content {
-  height: 100%;
+  min-height: 0;
+}
+.table-results .results-body {
+  flex: 1;
+  overflow: auto;
 }
 .table-results .results-footer {
   flex: none;
+}
+.table-page-shell {
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+}
+.table-page-shell > .filter-panel {
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 12px 12px 0 0;
+  box-shadow: none;
 }
 .table-heading {
   padding: 4px 0 16px;
@@ -455,15 +478,11 @@ code,
   container-type: inline-size;
   flex: none;
   padding: 10px 12px;
-  background: #fff;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  box-shadow: var(--shadow);
+  background: transparent;
 }
 .record-filters {
   --el-component-size: 36px;
   --filter-control-width: 120px;
-  --filter-label-width: 84px;
   font-size: var(--el-font-size-base);
 }
 .filter-primary {
@@ -480,17 +499,27 @@ code,
 /* 筛选标签紧贴各自控件。 */
 .filter-primary .el-form-item__label,
 .filter-conditions .el-form-item__label {
-  width: var(--filter-label-width);
+  width: auto;
   flex: none;
-  padding-right: 2px;
+  padding: 0 4px 0 0;
   white-space: nowrap;
-  font-size: var(--el-font-size-base);
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
   line-height: var(--el-component-size);
 }
+.filter-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.filter-label .el-icon {
+  color: var(--el-color-primary);
+  font-size: 15px;
+}
 .filter-primary > .search-field {
-  flex: 1 1 220px;
+  flex: 0 1 230px;
   max-width: none;
-  min-width: 180px;
+  min-width: 220px;
 }
 .filter-primary > .search-field .el-form-item__content {
   min-width: 0;
@@ -502,12 +531,27 @@ code,
   display: flex;
   align-items: center;
   flex: 1 1 0;
-  gap: 8px 12px;
+  gap: 0;
   flex-wrap: wrap;
   min-width: 0;
+  border-left: 1px solid #edf0f5;
 }
 .filter-conditions > .el-form-item {
   min-width: 0;
+  padding: 0 12px;
+  border-right: 1px solid #edf0f5;
+  border-radius: 8px;
+  transition: background-color 160ms ease;
+}
+.filter-conditions > .el-form-item:hover {
+  background: #f6f8fb;
+}
+.filter-conditions > .el-form-item.filter-active {
+  color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+}
+.filter-conditions > .el-form-item.filter-active .el-form-item__label {
+  color: var(--el-color-primary);
 }
 .filter-conditions > .el-form-item .el-select {
   width: var(--filter-control-width);
@@ -522,9 +566,52 @@ code,
   height: var(--el-component-size);
   font-size: var(--el-font-size-base);
 }
+.record-filters .el-input__wrapper {
+  padding: 0 12px;
+  background: #f4f6fa;
+  border: 1px solid #edf0f5;
+  border-radius: 10px;
+  box-shadow: none;
+}
+.record-filters .el-input__wrapper:hover,
+.record-filters .el-input__wrapper.is-focus {
+  border-color: #d7e5fb;
+  box-shadow: 0 0 0 1px #d7e5fb;
+}
+.record-filters .el-select__wrapper {
+  padding: 0 4px;
+  background: transparent;
+  border-radius: 8px;
+  box-shadow: none;
+}
+.record-filters .el-select__wrapper:hover,
+.record-filters .el-select__wrapper.is-focused {
+  background: #f6f8fb;
+  box-shadow: none;
+}
+.record-filters .date-range-trigger {
+  padding: 0 4px;
+  color: var(--el-text-color-primary);
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+}
+.record-filters .date-range-trigger:hover,
+.record-filters .date-range-trigger:focus-visible {
+  color: var(--el-text-color-primary);
+  background: #f6f8fb;
+  border: 0;
+}
 .record-filters .el-input__inner,
 .record-filters .el-select__selected-item {
+  color: var(--el-text-color-primary);
   font-size: var(--el-font-size-base);
+}
+.record-filters .el-input__prefix,
+.record-filters .el-input__prefix-inner,
+.record-filters .el-select__caret,
+.record-filters .date-range-trigger .el-icon {
+  color: var(--el-color-primary);
 }
 .filter-actions {
   display: flex;
@@ -533,6 +620,21 @@ code,
   margin-left: auto;
   flex: none;
 }
+.filter-reset-button {
+  color: var(--el-text-color-secondary);
+  background: transparent;
+  border: 0;
+}
+.filter-reset-button:hover,
+.filter-reset-button:focus-visible {
+  color: var(--el-text-color-primary);
+  background: #f6f8fb;
+  border: 0;
+}
+.filter-actions > .el-button--primary {
+  min-width: 72px;
+  border-radius: 9px;
+}
 /* 宽筛选栏将条件组压缩到同一行，控件宽度随可用空间收缩。 */
 @container (min-width: 960px) {
   .filter-primary {
@@ -540,8 +642,8 @@ code,
     gap: 6px;
   }
   .filter-primary > .search-field {
-    flex: 0 1 210px;
-    min-width: 180px;
+    flex: 0 1 230px;
+    min-width: 220px;
   }
   .filter-primary > .search-field .el-form-item__label {
     width: auto;
@@ -550,7 +652,7 @@ code,
   .filter-conditions {
     flex: 1 1 auto;
     flex-wrap: nowrap;
-    gap: 4px;
+    gap: 0;
   }
   .filter-conditions > .el-form-item {
     flex: 1 1 0;

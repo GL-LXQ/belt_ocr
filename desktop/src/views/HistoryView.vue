@@ -267,18 +267,19 @@ async function copyOcrText() {
 </script>
 <template>
   <div class="page-stack table-page history-page">
-    <RecordFilters
-      v-model="filters"
-      :machines="machines"
-      :loading="loading"
-      @search="search"
-      @reset="reset"
-    />
-    <section
+    <section class="table-page-shell">
+      <RecordFilters
+        v-model="filters"
+        :machines="machines"
+        :loading="loading"
+        @search="search"
+        @reset="reset"
+      />
+      <section
       class="panel table-panel table-results history-results"
       aria-label="历史记录"
       :aria-busy="loading"
-    >
+      >
       <ResultsRegion
         :busy="loading && Boolean(data)"
         :blocked="Boolean(data) && (loading || stale)"
@@ -400,6 +401,7 @@ async function copyOcrText() {
           <div v-else class="pagination history-record-count">— 条记录</div>
         </template>
       </ResultsRegion>
+      </section>
     </section>
     <ElDialog
       append-to-body

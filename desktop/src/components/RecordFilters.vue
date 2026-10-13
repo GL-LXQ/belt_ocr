@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Search } from '@element-plus/icons-vue'
+import { Calendar, CircleCheck, Cpu, Link, Refresh, Search } from '@element-plus/icons-vue'
 import DateRangeFilter from './DateRangeFilter.vue'
 import type { RecordFilters, RecordMachine } from '../lib/types'
 
@@ -11,7 +11,7 @@ const ALL_FILTER_OPTION = '__all__'
 <template>
   <ElForm class="filter-panel record-filters" @submit.prevent="emit('search')">
     <div class="filter-primary">
-      <ElFormItem class="search-field">
+        <ElFormItem class="search-field">
         <ElInput
           :model-value="modelValue.text_query"
           :prefix-icon="Search"
@@ -21,7 +21,8 @@ const ALL_FILTER_OPTION = '__all__'
         />
       </ElFormItem>
       <div class="filter-conditions">
-        <ElFormItem label="机器：">
+        <ElFormItem :class="{ 'filter-active': Boolean(modelValue.machine_id) }">
+          <template #label><span class="filter-label"><ElIcon><Cpu /></ElIcon>机器</span></template>
           <ElSelect
             :model-value="modelValue.machine_id || ALL_FILTER_OPTION"
             aria-label="机器"
@@ -41,7 +42,13 @@ const ALL_FILTER_OPTION = '__all__'
             />
           </ElSelect>
         </ElFormItem>
-        <ElFormItem class="filter-review" label="复核状态：">
+        <ElFormItem
+          class="filter-review"
+          :class="{ 'filter-active': Boolean(modelValue.review_status) }"
+        >
+          <template #label
+            ><span class="filter-label"><ElIcon><CircleCheck /></ElIcon>复核</span></template
+          >
           <ElSelect
             :model-value="modelValue.review_status || ALL_FILTER_OPTION"
             aria-label="复核状态"
@@ -58,14 +65,24 @@ const ALL_FILTER_OPTION = '__all__'
             <ElOption value="reviewed" label="已复核" />
           </ElSelect>
         </ElFormItem>
-        <ElFormItem class="filter-date" label="日期范围：">
+        <ElFormItem
+          class="filter-date"
+          :class="{ 'filter-active': Boolean(modelValue.start_date || modelValue.end_date) }"
+        >
+          <template #label
+            ><span class="filter-label"><ElIcon><Calendar /></ElIcon>日期</span></template
+          >
           <DateRangeFilter
             :start-date="modelValue.start_date"
             :end-date="modelValue.end_date"
             @update:range="emit('update:modelValue', { ...modelValue, ...$event })"
           />
         </ElFormItem>
-        <ElFormItem class="filter-match" label="文字匹配：">
+        <ElFormItem
+          class="filter-match"
+          :class="{ 'filter-active': modelValue.text_match_mode !== 'contains' }"
+        >
+          <template #label><span class="filter-label"><ElIcon><Link /></ElIcon>匹配</span></template>
           <ElSelect
             :model-value="modelValue.text_match_mode"
             aria-label="文字匹配"
@@ -77,7 +94,20 @@ const ALL_FILTER_OPTION = '__all__'
             <ElOption value="exact" label="整行相等" />
           </ElSelect>
         </ElFormItem>
-        <ElFormItem class="filter-length" label="完整行长度：">
+        <ElFormItem
+          class="filter-length"
+          :class="{ 'filter-active': Boolean(modelValue.text_length) }"
+        >
+          <template #label>
+            <span class="filter-label">
+              <ElIcon aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M3 5h10M8 5v14M5 19h6M15 10h6M18 10v9M16 19h4" />
+                </svg>
+              </ElIcon>
+              长度
+            </span>
+          </template>
           <ElSelect
             :model-value="modelValue.text_length || ALL_FILTER_OPTION"
             aria-label="完整行长度"
@@ -99,10 +129,14 @@ const ALL_FILTER_OPTION = '__all__'
         </ElFormItem>
       </div>
       <div class="filter-actions">
-        <ElButton @click="emit('reset')">重置</ElButton>
+        <ElButton class="filter-reset-button" @click="emit('reset')">
+          <ElIcon aria-hidden="true"><Refresh /></ElIcon>
+          重置
+        </ElButton>
         <ElButton
           native-type="submit"
           type="primary"
+          :icon="Search"
           :loading="loading"
           :aria-busy="Boolean(loading)"
           :aria-label="loading ? '正在查询' : '查询'"

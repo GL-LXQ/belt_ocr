@@ -2,7 +2,7 @@
 import { computed, onActivated, onDeactivated, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import type { DropdownInstance } from 'element-plus'
-import { ArrowDown, CopyDocument, Document } from '@element-plus/icons-vue'
+import { ArrowDown, Calendar, CircleCheck, CopyDocument, Cpu, Document, Refresh, Search } from '@element-plus/icons-vue'
 import { invoke } from '@tauri-apps/api/core'
 import { api, query, errorText } from '../lib/api'
 import { formatDate } from '../lib/format'
@@ -378,10 +378,12 @@ watch(
 </script>
 <template>
   <div class="page-stack table-page abnormal-page">
-    <ElForm class="filter-panel record-filters abnormal-filters" @submit.prevent="search">
+    <section class="table-page-shell">
+      <ElForm class="filter-panel record-filters abnormal-filters" @submit.prevent="search">
       <div class="filter-primary">
         <div class="filter-conditions">
-          <ElFormItem label="机器：">
+          <ElFormItem :class="{ 'filter-active': Boolean(filters.machine_id) }">
+            <template #label><span class="filter-label"><ElIcon><Cpu /></ElIcon>机器</span></template>
             <ElSelect v-model="machineSelectValue" aria-label="异常机器">
               <ElOption :value="ALL_FILTER_OPTION" label="全部机器" />
               <ElOption
@@ -392,14 +394,25 @@ watch(
               />
             </ElSelect>
           </ElFormItem>
-          <ElFormItem class="filter-date" label="日期范围：">
+          <ElFormItem
+            class="filter-date"
+            :class="{ 'filter-active': Boolean(filters.start_date || filters.end_date) }"
+          >
+            <template #label
+              ><span class="filter-label"><ElIcon><Calendar /></ElIcon>日期</span></template
+            >
             <DateRangeFilter
               :start-date="filters.start_date"
               :end-date="filters.end_date"
               @update:range="filters = { ...filters, ...$event }"
             />
           </ElFormItem>
-          <ElFormItem label="处理状态：">
+          <ElFormItem
+            :class="{ 'filter-active': Boolean(filters.handling_status) }"
+          >
+            <template #label
+              ><span class="filter-label"><ElIcon><CircleCheck /></ElIcon>状态</span></template
+            >
             <ElSelect v-model="handlingSelectValue" aria-label="处理状态">
               <ElOption :value="ALL_FILTER_OPTION" label="全部状态" />
               <ElOption :value="AbnormalHandlingStatus.PENDING" label="待处理" />
@@ -408,10 +421,14 @@ watch(
           </ElFormItem>
         </div>
         <div class="filter-actions">
-          <ElButton @click="reset">重置</ElButton>
+          <ElButton class="filter-reset-button" @click="reset">
+            <ElIcon aria-hidden="true"><Refresh /></ElIcon>
+            重置
+          </ElButton>
           <ElButton
             type="primary"
             native-type="submit"
+            :icon="Search"
             :loading="loading"
             :aria-busy="loading"
             :aria-label="loading ? '正在查询' : '查询'"
@@ -585,6 +602,7 @@ watch(
           <div v-else class="pagination">— 条事件</div>
         </template>
       </ResultsRegion>
+    </section>
     </section>
     <ElDialog
       :model-value="selected !== null"
