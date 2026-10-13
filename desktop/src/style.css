@@ -207,14 +207,6 @@ code,
   color: #5a6879;
   font-weight: 450;
 }
-.brand small {
-  display: block;
-  font-size: 10px;
-  font-weight: 450;
-  margin-top: 6px;
-  letter-spacing: 0.04em;
-  color: var(--muted);
-}
 .brand-mark {
   position: relative;
   width: 31px;
@@ -290,7 +282,7 @@ code,
 }
 .page-heading {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr);
   flex: none;
   align-items: center;
   gap: 12px 20px;
@@ -303,32 +295,71 @@ code,
   align-items: center;
   gap: 12px;
 }
+/* 状态栏单行排列，模块之间用极淡竖线分隔。 */
 .page-heading-status {
   flex-wrap: nowrap;
-  gap: 8px;
+  gap: 12px;
   justify-content: flex-end;
   min-width: 0;
-  width: 498px;
   white-space: nowrap;
 }
-.page-heading-status .gpu-memory-status {
-  width: 190px;
+/* 模块之间用极淡竖线分隔，画在伪元素上，避免被模块自身的 border 重置覆盖。 */
+.page-heading-status > * + *::before {
+  content: '';
   flex: none;
+  width: 1px;
+  height: 16px;
+  margin-right: 5px;
+  background: var(--el-border-color-light);
 }
-.page-heading-status .disk-status {
-  width: 126px;
-  flex: none;
-  justify-content: center;
+/* 状态模块统一为图标 + 名称 + 数值 + 进度条 + 百分比。 */
+.page-heading-status .status-name {
+  color: var(--el-text-color-secondary);
 }
-.page-heading-status .workspace-chip {
-  width: 76px;
-  flex: none;
-  justify-content: center;
+.page-heading-status .status-value {
+  color: var(--el-text-color-primary);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
 }
-.page-heading-status .connection-pill {
-  width: 82px;
+/* 进度条默认 72px，窗口变窄时先压缩它，保住文字不被裁切。 */
+.page-heading-status .status-bar {
+  flex: 0 1 auto;
+  width: 72px;
+  min-width: 24px;
+}
+.page-heading-status .status-percent {
+  min-width: 2.8em;
+  color: var(--el-text-color-secondary);
+  font-variant-numeric: tabular-nums;
+}
+/* 监测与连接状态只保留圆点和文字。 */
+.monitoring-status,
+.connection-status {
+  display: inline-flex;
   flex: none;
-  justify-content: center;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+}
+.page-heading-status .status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  background: currentcolor;
+}
+/* 状态色只作用于状态栏，避免与组件库的 is-active 等类名相互影响。 */
+.page-heading-status .is-idle {
+  color: var(--el-text-color-placeholder);
+}
+.page-heading-status .is-pending {
+  color: var(--el-color-warning);
+}
+.page-heading-status .is-active {
+  color: var(--el-color-success);
+}
+.page-heading-status .is-fault {
+  color: var(--el-color-danger);
 }
 .page-heading h1 {
   font-size: 26px;

@@ -12,7 +12,6 @@ import {
   Cpu,
   Operation,
   TopRight,
-  Connection,
   Loading,
   Menu,
   Link,
@@ -89,6 +88,22 @@ const monitoringLabels = {
   stopping: '正在停止',
   failed: '监测故障',
 }
+// 监测圆点沿用现有快照状态：运行绿色、故障红色、其余灰色。
+const monitoringState = computed(() =>
+  runtime.value?.status === 'running'
+    ? 'active'
+    : runtime.value?.status === 'failed'
+      ? 'fault'
+      : 'idle',
+)
+// 连接圆点沿用现有连接阶段：已连接绿色、连接或重连中橙色、已断开红色。
+const connectionState = computed(() =>
+  connection.value === 'connected'
+    ? 'active'
+    : connection.value === 'closed'
+      ? 'fault'
+      : 'pending',
+)
 /** 清空 GPU 显存显示数据。Args: 无。Returns: 无；显存卡片显示无数据状态。 */
 function clearGpuMemory() {
   gpuMemory.value = { usedGb: null, totalGb: null, peakGb: null }
@@ -309,9 +324,8 @@ onBeforeUnmount(() => {
     >
       <RouterLink to="/" class="brand" @click="mobileMenu = false"
         ><span class="brand-mark"><span></span><span></span></span
-        ><span
-          >Belt<span class="brand-light">Vision</span><small>皮带视觉检测系统</small></span
-        ></RouterLink
+        ><span>Belt<span class="brand-light">Vision</span></span
+      ></RouterLink
       >
       <ElMenu
         class="app-navigation"
@@ -377,28 +391,16 @@ onBeforeUnmount(() => {
               :peak-gb="gpuMemory.peakGb"
             />
             <DiskStatus :status="diskStatus" />
-            <ElTag
-              disable-transitions
-              class="workspace-chip"
-              :type="
-                runtime?.status === 'running'
-                  ? 'success'
-                  : runtime?.status === 'failed'
-                    ? 'danger'
-                    : 'info'
-              "
-              effect="plain"
+            <span class="monitoring-status" :class="`is-${monitoringState}`"
+              ><span class="status-dot" aria-hidden="true" />{{
+                monitoringLabels[runtime?.status ?? 'stopped']
+              }}</span
             >
-              {{ monitoringLabels[runtime?.status ?? 'stopped'] }}
-            </ElTag>
-            <ElTag
-              disable-transitions
-              class="connection-pill"
-              :type="connection === 'connected' ? 'success' : 'warning'"
-              effect="light"
+            <span class="connection-status" :class="`is-${connectionState}`"
+              ><span class="status-dot" aria-hidden="true" />{{
+                ready ? statusLabel : '等待本地服务'
+              }}</span
             >
-              <ElIcon><Connection /></ElIcon>{{ ready ? statusLabel : '等待本地服务' }}
-            </ElTag>
           </div>
         </header>
         <RuntimeAlerts />

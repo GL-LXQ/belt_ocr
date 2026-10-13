@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { DataBoard } from '@element-plus/icons-vue'
+import { Monitor } from '@element-plus/icons-vue'
 import type { DiskStatus as DiskStatusData } from '../lib/types'
 
 const props = defineProps<{ status: DiskStatusData | null }>()
@@ -30,17 +30,36 @@ const statusClass = computed(() => `disk-status-${hasValidCapacity.value ? props
 const freeLabel = computed(() =>
   hasValidCapacity.value ? `${(props.status!.free_bytes! / 1e9).toFixed(1)} GB` : '--',
 )
+// 进度条颜色跟随现有磁盘状态，缺失数据时留空灰色条。
+const barColor = computed(() => {
+  if (!hasValidCapacity.value) return 'var(--el-fill-color)'
+  return {
+    normal: 'var(--el-color-success)',
+    warning: 'var(--el-color-warning)',
+    critical: 'var(--el-color-danger)',
+    unavailable: 'var(--el-fill-color)',
+  }[props.status!.status]
+})
 const formatBytes = (value: number | null) =>
   value === null || !Number.isFinite(value) ? '--' : `${(value / 1e9).toFixed(1)} GB`
 </script>
 
 <template>
-  <ElPopover placement="bottom-end" trigger="click" :width="270">
+  <ElPopover placement="bottom-end" trigger="hover" :width="270">
     <template #reference>
       <button class="disk-status" :class="statusClass" type="button" aria-label="磁盘状态">
-        <ElIcon :size="17" aria-hidden="true"><DataBoard /></ElIcon>
-        <span>{{ hasValidCapacity ? '磁盘剩余' : '磁盘状态未知' }}</span>
-        <strong v-if="hasValidCapacity">{{ freeLabel }}</strong>
+        <ElIcon :size="16" aria-hidden="true"><Monitor /></ElIcon>
+        <span class="status-name">磁盘</span>
+        <span class="status-name">剩余</span>
+        <strong class="status-value">{{ freeLabel }}</strong>
+        <ElProgress
+          class="status-bar"
+          :percentage="percentage"
+          :stroke-width="4"
+          :show-text="false"
+          :color="barColor"
+        />
+        <span class="status-percent">{{ hasValidCapacity ? `${percentage}%` : '--' }}</span>
       </button>
     </template>
     <div class="disk-details" aria-label="磁盘详细信息">
@@ -58,23 +77,21 @@ const formatBytes = (value: number | null) =>
 <style scoped>
 .disk-status {
   display: inline-flex;
+  flex: 0 1 auto;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
-  padding: 7px 9px;
-  border: 1px solid var(--line);
-  border-radius: 9px;
+  padding: 0;
+  border: 0;
   color: var(--el-text-color-secondary);
-  background: var(--el-bg-color, #fff);
-  box-shadow: var(--shadow);
+  background: transparent;
   cursor: pointer;
   font: inherit;
   font-size: 12px;
+  white-space: nowrap;
 }
-.disk-status strong { color: var(--el-text-color-primary); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.disk-status-warning { border-color: var(--el-color-warning-light-5); color: var(--el-color-warning-dark-2); }
-.disk-status-critical { border-color: var(--el-color-danger-light-5); color: var(--el-color-danger); }
-.disk-status-unavailable { color: var(--el-text-color-placeholder); }
+.disk-status-warning .status-percent { color: var(--el-color-warning); }
+.disk-status-critical .status-percent { color: var(--el-color-danger); }
 .disk-details { display: grid; gap: 8px; color: var(--el-text-color-secondary); font-size: 12px; }
 .disk-details > div { display: flex; justify-content: space-between; gap: 12px; }
 .disk-details strong { color: var(--el-text-color-primary); font-variant-numeric: tabular-nums; }

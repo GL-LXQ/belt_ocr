@@ -220,13 +220,13 @@ describe('共享页面标题和导航', () => {
     expect(wrapper.findComponent(route.component).exists()).toBe(true)
     expect(wrapper.findAll('h1')).toHaveLength(1)
     expect(wrapper.get('main > header h1').text()).toBe(route.meta.title)
-    expect(wrapper.get('.page-heading .workspace-chip').text()).toBe('监测未运行')
-    expect(wrapper.get('.page-heading .connection-pill').text()).toBe('实时连接')
+    expect(wrapper.get('.page-heading .monitoring-status').text()).toBe('监测未运行')
+    expect(wrapper.get('.page-heading .connection-status').text()).toBe('实时连接')
     const gpuMemory = wrapper.find('.gpu-memory-status')
     expect(gpuMemory.exists()).toBe(true)
     expect(wrapper.find('.disk-status').exists()).toBe(true)
     if (route.path === '/realtime') {
-      expect(gpuMemory.text()).toContain('GPU 4.8 / 8 GB')
+      expect(gpuMemory.text()).toContain('4.8 / 8 GB')
       expect(gpuMemory.text()).toContain('4.8 / 8 GB')
       expect(wrapper.find('.gpu-memory-demo').exists()).toBe(false)
       expect(
@@ -249,15 +249,15 @@ describe('共享页面标题和导航', () => {
     await flushPromises()
     expect(wrapper.find('.gpu-memory-status').exists()).toBe(true)
     expect(wrapper.find('.disk-status').exists()).toBe(true)
-    expect(wrapper.find('.workspace-chip').exists()).toBe(true)
-    expect(wrapper.find('.connection-pill').exists()).toBe(true)
+    expect(wrapper.find('.monitoring-status').exists()).toBe(true)
+    expect(wrapper.find('.connection-status').exists()).toBe(true)
 
     await router.push('/history')
     await flushPromises()
     expect(wrapper.find('.gpu-memory-status').exists()).toBe(true)
     expect(wrapper.find('.disk-status').exists()).toBe(true)
-    expect(wrapper.find('.workspace-chip').exists()).toBe(true)
-    expect(wrapper.find('.connection-pill').exists()).toBe(true)
+    expect(wrapper.find('.monitoring-status').exists()).toBe(true)
+    expect(wrapper.find('.connection-status').exists()).toBe(true)
   })
 
   it('通过侧栏切换所有页面，返回和前进同步主标题与选中项', async () => {
@@ -399,28 +399,28 @@ describe('共享页面标题和导航', () => {
   it('标题行保留监测启停与连接重连状态', async () => {
     const { wrapper } = await mountApp('/machines')
     const status = wrapper.get('.page-heading')
-    expect(status.get('.workspace-chip').text()).toBe('监测未运行')
+    expect(status.get('.monitoring-status').text()).toBe('监测未运行')
 
     // 运行快照更新后，监测状态与指示点同步变化。
     applySnapshot({ ...snapshot, sequence: 2, running: true, status: 'running' })
     await nextTick()
-    expect(status.get('.workspace-chip').text()).toBe('监测已启动')
-    expect(status.get('.workspace-chip').classes()).toContain('el-tag--success')
+    expect(status.get('.monitoring-status').text()).toBe('监测已启动')
+    expect(status.get('.monitoring-status').classes()).toContain('is-active')
 
     // 重连期间继续显示上次监测状态和当前连接状态。
     connection.value = 'reconnecting'
     await nextTick()
-    expect(status.get('.connection-pill').text()).toBe('正在重连')
-    expect(status.get('.connection-pill').classes()).toContain('el-tag--warning')
-    expect(status.get('.workspace-chip').text()).toBe('监测已启动')
+    expect(status.get('.connection-status').text()).toBe('正在重连')
+    expect(status.get('.connection-status').classes()).toContain('is-pending')
+    expect(status.get('.monitoring-status').text()).toBe('监测已启动')
 
     // 新快照和连接恢复后，不保留过期的状态文字。
     applySnapshot({ ...snapshot, sequence: 3 })
     connection.value = 'connected'
     await nextTick()
-    expect(status.get('.workspace-chip').text()).toBe('监测未运行')
-    expect(status.get('.connection-pill').text()).toBe('实时连接')
-    expect(status.get('.connection-pill').classes()).not.toContain('el-tag--warning')
+    expect(status.get('.monitoring-status').text()).toBe('监测未运行')
+    expect(status.get('.connection-status').text()).toBe('实时连接')
+    expect(status.get('.connection-status').classes()).not.toContain('is-pending')
   })
 })
 
@@ -432,8 +432,8 @@ describe('GPU 显存实时刷新', () => {
     )
 
     expect(gpuRequests).toHaveLength(1)
-    expect(wrapper.get('.gpu-memory-status').text()).toContain('GPU 4.8 / 8 GB')
-    expect(wrapper.get('.gpu-memory-status').text()).toContain('峰值 4.8 GB')
+    expect(wrapper.get('.gpu-memory-status').text()).toContain('4.8 / 8 GB')
+    expect(wrapper.get('.gpu-memory-status').text()).toContain('60%')
     expect(wrapper.find('.gpu-memory-demo').exists()).toBe(false)
   })
 
@@ -451,20 +451,20 @@ describe('GPU 显存实时刷新', () => {
     expect(
       fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
     ).toHaveLength(2)
-    expect(wrapper.get('.gpu-memory-status').text()).toContain('GPU 6 / 8 GB')
-    expect(wrapper.get('.gpu-memory-status').text()).toContain('峰值 6.4 GB')
+    expect(wrapper.get('.gpu-memory-status').text()).toContain('6 / 8 GB')
+    expect(wrapper.get('.gpu-memory-status').text()).toContain('75%')
   })
 
   it('GPU 不可用或接口失败时清除显存数据且不影响监测状态', async () => {
     vi.useFakeTimers()
     const { wrapper, router } = await mountApp('/realtime')
-    expect(wrapper.get('.gpu-memory-status').text()).toContain('GPU 4.8 / 8 GB')
+    expect(wrapper.get('.gpu-memory-status').text()).toContain('4.8 / 8 GB')
 
     gpuMemoryFailure = true
     await vi.advanceTimersByTimeAsync(1000)
     await flushPromises()
-    expect(wrapper.get('.gpu-memory-status').text()).toContain('GPU --')
-    expect(wrapper.get('.workspace-chip').text()).toBe('监测未运行')
+    expect(wrapper.get('.gpu-memory-status .status-value').text()).toBe('--')
+    expect(wrapper.get('.monitoring-status').text()).toBe('监测未运行')
     expect(runtimeError.value).toBe('')
 
     await router.push('/history')
@@ -473,7 +473,7 @@ describe('GPU 显存实时刷新', () => {
     await flushPromises()
     await router.push('/realtime')
     await flushPromises()
-    expect(wrapper.get('.gpu-memory-status').text()).toContain('GPU --')
+    expect(wrapper.get('.gpu-memory-status .status-value').text()).toBe('--')
   })
 
   it('切换页面后继续轮询且不重复创建任务', async () => {
@@ -503,7 +503,7 @@ describe('GPU 显存实时刷新', () => {
     const { wrapper } = await mountApp('/realtime')
     connection.value = 'reconnecting'
     await nextTick()
-    expect(wrapper.get('.gpu-memory-status').text()).toContain('GPU --')
+    expect(wrapper.get('.gpu-memory-status .status-value').text()).toBe('--')
     const disconnectedCount = fetchMock.mock.calls.filter(([url]) =>
       String(url).endsWith('/system/gpu-memory'),
     ).length
@@ -548,7 +548,7 @@ describe('GPU 显存实时刷新', () => {
       ),
     )
     await flushPromises()
-    expect(wrapper.get('.gpu-memory-status').text()).toContain('GPU --')
+    expect(wrapper.get('.gpu-memory-status .status-value').text()).toBe('--')
   })
 
   it('组件卸载时取消未完成请求并清理定时任务', async () => {
@@ -652,7 +652,7 @@ describe('共享外壳连接生命周期', () => {
     )
     const { wrapper } = await mountApp('/history')
     expect(wrapper.get('h1').text()).toBe('历史记录')
-    expect(wrapper.get('.connection-pill').text()).toBe('等待本地服务')
+    expect(wrapper.get('.connection-status').text()).toBe('等待本地服务')
     expect(wrapper.get('.startup-panel').text()).toContain('访问令牌无效')
     expect(wrapper.findComponent(HistoryView).exists()).toBe(false)
 
@@ -666,7 +666,7 @@ describe('共享外壳连接生命周期', () => {
     )
     expect(wrapper.find('.startup-panel').exists()).toBe(false)
     expect(wrapper.findComponent(HistoryView).exists()).toBe(true)
-    expect(wrapper.get('.connection-pill').text()).toBe('实时连接')
+    expect(wrapper.get('.connection-status').text()).toBe('实时连接')
     expect(connectRuntime).toHaveBeenCalledTimes(1)
   })
 
@@ -696,7 +696,7 @@ describe('共享外壳连接生命周期', () => {
     await flushPromises()
     expect(disconnectRuntime).toHaveBeenCalledTimes(1)
     expect(wrapper.get('h1').text()).toBe('机器管理')
-    expect(wrapper.get('.connection-pill').text()).toBe('等待本地服务')
+    expect(wrapper.get('.connection-status').text()).toBe('等待本地服务')
     expect(wrapper.get('.startup-panel').text()).toContain('正在等待旧进程退出')
     expect(wrapper.get('.startup-panel button').attributes('disabled')).toBeDefined()
     expect(wrapper.findComponent(MachinesView).exists()).toBe(false)
@@ -901,7 +901,7 @@ describe('跨页面运行告警', () => {
       'OCR 识别超时，请暂停换带，待资源释放完成后重新启动监测。',
     )
     expect(body.get('.el-dialog').text()).not.toContain('后台处理未完成')
-    expect(wrapper.get('.workspace-chip').text()).toBe('正在停止')
+    expect(wrapper.get('.monitoring-status').text()).toBe('正在停止')
     await body.get('.dialog-actions .el-button--primary').trigger('click')
     await flushPromises()
 
@@ -1031,7 +1031,7 @@ describe('跨页面运行告警', () => {
   ] as const)('顶部 %s 按 status 显示，资源占用布尔值不产生红色事件', async (status, label) => {
     snapshot = { ...snapshot, status, running: true, started_at: 'run-1' }
     const { wrapper } = await mountApp('/machines')
-    expect(wrapper.get('.workspace-chip').text()).toBe(label)
+    expect(wrapper.get('.monitoring-status').text()).toBe(label)
     expect(wrapper.find('.runtime-alert').exists()).toBe(false)
     expect(document.querySelector('.el-dialog')).toBeNull()
   })

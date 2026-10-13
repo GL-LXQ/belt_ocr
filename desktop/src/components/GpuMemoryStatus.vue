@@ -54,12 +54,20 @@ const peakGbLabel = computed(() =>
 </script>
 
 <template>
-  <ElPopover placement="bottom-end" trigger="click" :width="250">
+  <ElPopover placement="bottom-end" trigger="hover" :width="250">
     <template #reference>
       <button class="gpu-memory-status" type="button" aria-label="GPU 显存状态">
-        <ElIcon :size="17" aria-hidden="true"><Cpu /></ElIcon>
-        <span>GPU {{ memoryLabel }}</span>
-        <span class="gpu-memory-peak-label">· 峰值 {{ peakGbLabel }}</span>
+        <ElIcon :size="16" aria-hidden="true"><Cpu /></ElIcon>
+        <span class="status-name">GPU 显存</span>
+        <strong class="status-value">{{ memoryLabel }}</strong>
+        <ElProgress
+          class="status-bar"
+          :percentage="percentage"
+          :stroke-width="4"
+          :show-text="false"
+          color="var(--el-color-primary)"
+        />
+        <span class="status-percent">{{ hasValidMemory ? `${percentage}%` : '--' }}</span>
         <span v-if="demo" class="gpu-memory-demo">演示</span>
       </button>
     </template>
@@ -82,23 +90,19 @@ const peakGbLabel = computed(() =>
 <style scoped>
 .gpu-memory-status {
   display: inline-flex;
-  flex: none;
+  flex: 0 1 auto;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
-  padding: 7px 9px;
-  border: 1px solid var(--line);
-  border-radius: 9px;
+  padding: 0;
+  border: 0;
   color: var(--el-text-color-secondary);
-  background: var(--el-bg-color, #fff);
-  box-shadow: var(--shadow);
+  background: transparent;
   cursor: pointer;
   font: inherit;
   font-size: 12px;
   white-space: nowrap;
 }
-.gpu-memory-status strong { color: var(--el-text-color-primary); font-variant-numeric: tabular-nums; }
-.gpu-memory-peak-label { color: var(--el-text-color-secondary); }
 .gpu-memory-demo {
   padding: 1px 4px;
   border: 1px solid var(--el-color-primary-light-7);
