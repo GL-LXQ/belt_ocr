@@ -33,6 +33,7 @@ import RuntimeAlerts from './components/RuntimeAlerts.vue'
 import RouteViewport from './components/RouteViewport.vue'
 const route = useRoute()
 const router = useRouter()
+const tablePageLayout = computed(() => ['/history', '/abnormal', '/machines'].includes(route.path))
 const ready = ref(false)
 const realtimeLayout = computed(() => ready.value && route.path === '/realtime')
 const gpuMemoryEnabled = computed(
@@ -352,10 +353,10 @@ onBeforeUnmount(() => {
       class="workspace"
       :class="{
         'realtime-workspace': realtimeLayout,
-        'history-workspace': route.path === '/history',
+        'table-page-workspace': tablePageLayout,
       }"
     >
-      <ElMain id="main-content" class="main-content" :class="{ 'history-main-content': route.path === '/history' }">
+      <ElMain id="main-content" class="main-content" :class="{ 'table-page-main': tablePageLayout }">
         <header class="page-heading">
           <div class="page-heading-title">
             <ElButton

@@ -1,10 +1,7 @@
 <script setup lang="ts">
 import {
   computed,
-  nextTick,
-  onBeforeUnmount,
   onDeactivated,
-  onMounted,
   reactive,
   ref,
   watch,
@@ -31,13 +28,13 @@ import {
 import type { CycleRecord, ReviewResult } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import { useRecords } from '../composables/useRecords'
+import { usePagedTableRowHeight } from '../composables/usePagedTableRowHeight'
 import RecordFilters from '../components/RecordFilters.vue'
 import StatePanel from '../components/StatePanel.vue'
 import ResultsRegion from '../components/ResultsRegion.vue'
 import EvidenceViewer from '../components/EvidenceViewer.vue'
 const { filters, machines, data, loading, error, stale, revision, load, search, reset } =
   useRecords()
-const historyResults = ref<HTMLElement>()
 const selectedId = ref('')
 const detail = useRequest<{ record: CycleRecord | null }>()
 const record = computed(() => detail.data.value?.record)
@@ -70,26 +67,8 @@ const evidenceReady = computed(
   () =>
     evidenceState.value === 'available' && evidenceCount.value != null && evidenceCount.value > 0,
 )
-let resultsObserver: ResizeObserver | null = null
-function updateHistoryRowHeight() {
-  const container = historyResults.value
-  const table = container?.querySelector<HTMLElement>('.history-table')
-  const header = table?.querySelector<HTMLElement>('.el-table__header-wrapper')
-  const resultsMain = container?.querySelector<HTMLElement>('.results-main')
-  if (!container || !table || !header || !resultsMain) return
-  if ((data.value?.records.length ?? 0) < 20) {
-    table.style.removeProperty('--history-row-height')
-    return
-  }
-  const availableHeight = resultsMain.clientHeight - header.offsetHeight
-  if (availableHeight <= 0) return
-  // 按结果区剩余高度分配 20 行，并保留表格控件所需的最小空间。
-  const minimumHistoryRowHeight = 24
-  table.style.setProperty(
-    '--history-row-height',
-    `${Math.max(minimumHistoryRowHeight, availableHeight / 20)}px`,
-  )
-}
+const historyRowCount = computed(() => data.value?.records.length ?? 0)
+usePagedTableRowHeight(historyRowCount, revision, '.history-table')
 /**
  * 生成未选中证据图片的清理失败提示。
  * Args: failedCount: 清理失败的图片数量。
@@ -107,13 +86,6 @@ let copySequence = 0
 onDeactivated(() => {
   selectedId.value = ''
 })
-onMounted(() => {
-  resultsObserver = new ResizeObserver(updateHistoryRowHeight)
-  if (historyResults.value) resultsObserver.observe(historyResults.value)
-  void nextTick(updateHistoryRowHeight)
-})
-onBeforeUnmount(() => resultsObserver?.disconnect())
-watch(revision, () => void nextTick(updateHistoryRowHeight))
 /**
  * 将前两行最终文字整理为单行列表摘要。
  * Args: value: 当前周期记录。
@@ -294,7 +266,7 @@ async function copyOcrText() {
 }
 </script>
 <template>
-  <div class="page-stack history-page">
+  <div class="page-stack table-page history-page">
     <RecordFilters
       v-model="filters"
       :machines="machines"
@@ -303,8 +275,7 @@ async function copyOcrText() {
       @reset="reset"
     />
     <section
-      ref="historyResults"
-      class="panel table-panel history-results"
+      class="panel table-panel table-results history-results"
       aria-label="历史记录"
       :aria-busy="loading"
     >
@@ -752,40 +723,6 @@ async function copyOcrText() {
 </template>
 
 <style scoped>
-/* 历史表格填满页面剩余空间，分页固定在卡片底部。 */
-.history-page {
-  min-height: 0;
-  flex: 1;
-  gap: 12px;
-}
-.history-results {
-  min-height: 0;
-  flex: 1;
-  display: flex;
-}
-.history-results :deep(.results-region),
-.history-results :deep(.results-main),
-.history-results :deep(.results-body),
-.history-results :deep(.results-content) {
-  min-height: 0;
-}
-.history-results :deep(.results-region) {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-}
-.history-results :deep(.results-main) {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-}
-.history-results :deep(.results-body),
-.history-results :deep(.results-content) {
-  height: 100%;
-}
-.history-results :deep(.results-footer) {
-  flex: none;
-}
 .history-results :deep(.el-table) {
   width: 100%;
   color: var(--el-text-color-primary);
@@ -804,7 +741,7 @@ async function copyOcrText() {
   border-bottom: 1px solid var(--line);
 }
 .history-results :deep(.el-table td.el-table__cell) {
-  height: var(--history-row-height, 38px);
+  height: var(--table-row-height, 38px);
   padding: 0;
   border-bottom: 1px solid var(--el-border-color-lighter);
 }

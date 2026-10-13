@@ -222,7 +222,7 @@ onActivated(() => {
 })
 </script>
 <template>
-  <div class="page-stack machines-page">
+  <div class="page-stack table-page machines-page">
     <div class="page-intro">
       <ElButton type="primary" :icon="Plus" :disabled="locked || saving" @click="editMachine()"
         >添加机器</ElButton
@@ -254,7 +254,7 @@ onActivated(() => {
     />
     <section
       v-if="data?.machines.length && !loading && !error"
-      class="panel table-panel"
+      class="panel table-panel table-results machine-results"
       aria-label="机器列表"
     >
       <div class="table-heading">

@@ -11,6 +11,7 @@ import { useRequest } from '../composables/useRequest'
 import StatePanel from '../components/StatePanel.vue'
 import DateRangeFilter from '../components/DateRangeFilter.vue'
 import ResultsRegion from '../components/ResultsRegion.vue'
+import { usePagedTableRowHeight } from '../composables/usePagedTableRowHeight'
 const empty = () => ({
   machine_id: '',
   start_date: '',
@@ -96,6 +97,8 @@ const loadedQuery = ref('')
 const requestedQuery = ref('')
 const revision = ref(0)
 const stale = computed(() => Boolean(data.value && loadedQuery.value !== requestedQuery.value))
+const abnormalRowCount = computed(() => data.value?.events.length ?? 0)
+usePagedTableRowHeight(abnormalRowCount, revision, '.abnormal-events-table')
 /**
  * 读取异常事件的服务端分页。
  * Args: target: 要读取的页码。
@@ -374,7 +377,7 @@ watch(
 )
 </script>
 <template>
-  <div class="page-stack">
+  <div class="page-stack table-page abnormal-page">
     <ElForm class="filter-panel record-filters abnormal-filters" @submit.prevent="search">
       <div class="filter-primary">
         <div class="filter-conditions">
@@ -431,7 +434,7 @@ watch(
       :closable="false"
       :title="handlingMessage"
     />
-    <section class="panel table-panel abnormal-events-panel" :aria-busy="loading">
+    <section class="panel table-panel table-results abnormal-events-panel" :aria-busy="loading">
       <ResultsRegion
         :busy="loading && Boolean(data)"
         :blocked="Boolean(data) && (loading || stale)"

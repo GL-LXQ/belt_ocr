@@ -638,14 +638,19 @@ describe('历史页布局还原', () => {
   })
 
   it('历史列表按结果区剩余高度分配行高并保留不足空间时的滚动', () => {
-    const historySource = readFileSync(resolve(process.cwd(), 'src/views/HistoryView.vue'), 'utf8')
+    const rowHeightSource = readFileSync(
+      resolve(process.cwd(), 'src/composables/usePagedTableRowHeight.ts'),
+      'utf8',
+    )
     const styleSource = readFileSync(resolve(process.cwd(), 'src/style.css'), 'utf8')
-    expect(historySource).toContain('const availableHeight = resultsMain.clientHeight - header.offsetHeight')
-    expect(historySource).toContain('availableHeight / 20')
-    expect(historySource).not.toContain('Math.max(32, availableHeight / 20)')
-    expect(historySource).toMatch(/\.history-results :deep\(\.results-main\)\s*\{[^}]*overflow: auto/)
-    expect(styleSource).toMatch(/\.history-workspace\s*\{[^}]*height: 100dvh[^}]*min-height: 0/)
-    expect(styleSource).toMatch(/\.history-main-content\s*\{[^}]*overflow-y: auto/)
+    expect(rowHeightSource).toContain(
+      'const availableHeight = resultsMain.clientHeight - header.offsetHeight',
+    )
+    expect(rowHeightSource).toContain('availableHeight / 20')
+    expect(rowHeightSource).not.toContain('Math.max(32, availableHeight / 20)')
+    expect(styleSource).toMatch(/\.table-results \.results-main\s*\{[^}]*overflow: auto/)
+    expect(styleSource).toMatch(/\.table-page-workspace\s*\{[^}]*height: 100dvh[^}]*min-height: 0/)
+    expect(styleSource).toMatch(/\.table-page-main\s*\{[^}]*overflow-y: auto/)
   })
 
   it('详情内容使用描述列表和折叠区，样式只引用主题变量', () => {
