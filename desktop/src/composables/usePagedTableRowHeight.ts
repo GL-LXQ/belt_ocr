@@ -28,11 +28,11 @@ export function usePagedTableRowHeight(
     }
     const availableHeight = resultsMain.clientHeight - header.offsetHeight
     if (availableHeight <= 0) return
-    // 按结果区剩余高度分配 20 行，并保留表格控件所需的最小空间。
+    // 按结果区剩余高度分配 20 行，行高取整数避免累计误差撑出滚动条。
     const minimumTableRowHeight = 24
     table.style.setProperty(
       '--table-row-height',
-      `${Math.max(minimumTableRowHeight, availableHeight / 20)}px`,
+      `${Math.max(minimumTableRowHeight, Math.floor(availableHeight / 20))}px`,
     )
   }
 

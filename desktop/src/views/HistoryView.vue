@@ -68,7 +68,7 @@ const evidenceReady = computed(
     evidenceState.value === 'available' && evidenceCount.value != null && evidenceCount.value > 0,
 )
 const historyRowCount = computed(() => data.value?.records.length ?? 0)
-usePagedTableRowHeight(historyRowCount, revision, '.history-table')
+const { resultsContainer } = usePagedTableRowHeight(historyRowCount, revision, '.history-table')
 /**
  * 生成未选中证据图片的清理失败提示。
  * Args: failedCount: 清理失败的图片数量。
@@ -276,9 +276,10 @@ async function copyOcrText() {
         @reset="reset"
       />
       <section
-      class="panel table-panel table-results history-results"
-      aria-label="历史记录"
-      :aria-busy="loading"
+        ref="resultsContainer"
+        class="panel table-panel table-results history-results"
+        aria-label="历史记录"
+        :aria-busy="loading"
       >
       <ResultsRegion
         :busy="loading && Boolean(data)"
@@ -307,7 +308,8 @@ async function copyOcrText() {
           class="history-table"
           aria-label="周期记录表"
         >
-          <ElTableColumn label="序号" width="64" align="center" class-name="history-row-number">
+          <!-- 序号 72px、摘要 340px 固定，其余列用最小宽度均分剩余空间。 -->
+          <ElTableColumn label="序号" width="72" class-name="history-row-number">
             <template #default="{ $index }">{{
               ((data?.page ?? 1) - 1) * (data?.page_size ?? 20) + $index + 1
             }}</template>
@@ -315,18 +317,18 @@ async function copyOcrText() {
           <ElTableColumn
             prop="machine_name"
             label="机器"
-            min-width="130"
+            min-width="120"
             show-overflow-tooltip
             class-name="history-machine-name"
           />
-          <ElTableColumn label="时间" min-width="180">
+          <ElTableColumn label="时间" min-width="120" show-overflow-tooltip>
             <template #default="{ row: item }"
               ><time>{{ formatDate(item.finish_time) }}</time></template
             >
           </ElTableColumn>
           <ElTableColumn
             label="OCR 结果摘要"
-            min-width="220"
+            width="340"
             show-overflow-tooltip
             class-name="history-record-summary"
           >
@@ -338,7 +340,7 @@ async function copyOcrText() {
           </ElTableColumn>
           <ElTableColumn
             label="最终频率"
-            min-width="125"
+            min-width="120"
             align="right"
             class-name="history-frequency"
           >
@@ -347,7 +349,7 @@ async function copyOcrText() {
               ><span v-if="item.final_frequency_hz != null" class="frequency-unit"> Hz</span></template
             >
           </ElTableColumn>
-          <ElTableColumn label="状态" width="110" align="center" class-name="history-status">
+          <ElTableColumn label="状态" min-width="120" align="center" class-name="history-status">
             <template #default="{ row: item }"
               ><ElTag
                 disable-transitions
@@ -363,7 +365,7 @@ async function copyOcrText() {
               ></template
             >
           </ElTableColumn>
-          <ElTableColumn label="操作" width="90" fixed="right" align="center">
+          <ElTableColumn label="操作" min-width="120" fixed="right" align="center">
             <template #default="{ row: item }"
               ><ElButton
                 text
@@ -725,35 +727,7 @@ async function copyOcrText() {
 </template>
 
 <style scoped>
-.history-results :deep(.el-table) {
-  width: 100%;
-  color: var(--el-text-color-primary);
-  font-size: 13px;
-}
-.history-results :deep(.el-table__inner-wrapper::before) {
-  display: none;
-}
-.history-results :deep(.el-table th.el-table__cell) {
-  height: 36px;
-  padding: 0;
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-  font-weight: 600;
-  background: var(--el-fill-color-lighter);
-  border-bottom: 1px solid var(--line);
-}
-.history-results :deep(.el-table td.el-table__cell) {
-  height: var(--table-row-height, 38px);
-  padding: 0;
-  border-bottom: 1px solid var(--el-border-color-lighter);
-}
-.history-results :deep(.el-table__body tr:hover > td.el-table__cell) {
-  background: var(--el-color-primary-light-9);
-}
-.history-results :deep(.el-table .cell) {
-  min-width: 0;
-  line-height: 1.4;
-}
+/* 表格通用样式见 style.css 的列表页表格规则，这里只保留历史记录专有样式。 */
 .history-results :deep(.history-row-number .cell),
 .history-results :deep(.history-machine-name .cell),
 .history-results :deep(.history-frequency .cell) {
@@ -776,8 +750,8 @@ async function copyOcrText() {
 .history-results :deep(.history-status .el-tag) {
   border: 0;
   border-radius: 999px;
-  height: 24px;
-  line-height: 22px;
+  height: 22px;
+  line-height: 20px;
   font-size: 12px;
 }
 .history-results :deep(.history-status .el-tag::before) {
@@ -789,9 +763,9 @@ async function copyOcrText() {
   content: '';
 }
 .history-results :deep(.history-view-button) {
-  height: 24px;
-  min-height: 24px;
-  padding: 2px 8px;
+  height: 22px;
+  min-height: 22px;
+  padding: 1px 8px;
 }
 /* 详情标题和底部操作固定，卡片正文在同一区域滚动。 */
 :global(.el-dialog.history-record-dialog) {

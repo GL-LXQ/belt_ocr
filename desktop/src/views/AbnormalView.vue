@@ -98,7 +98,7 @@ const requestedQuery = ref('')
 const revision = ref(0)
 const stale = computed(() => Boolean(data.value && loadedQuery.value !== requestedQuery.value))
 const abnormalRowCount = computed(() => data.value?.events.length ?? 0)
-usePagedTableRowHeight(abnormalRowCount, revision, '.abnormal-events-table')
+const { resultsContainer } = usePagedTableRowHeight(abnormalRowCount, revision, '.abnormal-events-table')
 /**
  * 读取异常事件的服务端分页。
  * Args: target: 要读取的页码。
@@ -451,7 +451,11 @@ watch(
       :closable="false"
       :title="handlingMessage"
     />
-    <section class="panel table-panel table-results abnormal-events-panel" :aria-busy="loading">
+    <section
+      ref="resultsContainer"
+      class="panel table-panel table-results abnormal-events-panel"
+      :aria-busy="loading"
+    >
       <ResultsRegion
         :busy="loading && Boolean(data)"
         :blocked="Boolean(data) && (loading || stale)"
@@ -481,27 +485,28 @@ watch(
           class="abnormal-events-table"
           aria-label="异常事件列表"
         >
-          <ElTableColumn label="序号" width="64" align="center" class-name="abnormal-row-number">
+          <!-- 序号 72px、异常原因 340px 固定，其余列用最小宽度均分剩余空间。 -->
+          <ElTableColumn label="序号" width="72" class-name="abnormal-row-number">
             <template #default="{ $index }">{{
               ((data?.page ?? 1) - 1) * (data?.page_size ?? 20) + $index + 1
             }}</template>
           </ElTableColumn>
-          <ElTableColumn label="机器" min-width="130" show-overflow-tooltip>
+          <ElTableColumn label="机器" min-width="120" show-overflow-tooltip>
             <template #default="{ row: event }">{{
               machineNames[event.machine_id] || event.machine_id || '--'
             }}</template>
           </ElTableColumn>
-          <ElTableColumn label="记录时间" min-width="180">
+          <ElTableColumn label="记录时间" min-width="120" show-overflow-tooltip>
             <template #default="{ row: event }">{{ formatDate(event.create_time) }}</template>
           </ElTableColumn>
           <ElTableColumn
             prop="reason"
             label="异常原因"
-            min-width="260"
+            width="340"
             show-overflow-tooltip
             class-name="abnormal-reason-cell"
           />
-          <ElTableColumn label="处理状态" width="130" align="center">
+          <ElTableColumn label="处理状态" min-width="120" align="center">
             <template #default="{ row: event }">
               <ElDropdown
                 v-if="menusActive"
@@ -562,7 +567,7 @@ watch(
               </ElDropdown>
             </template>
           </ElTableColumn>
-          <ElTableColumn label="操作" width="90" fixed="right" align="center">
+          <ElTableColumn label="操作" min-width="120" fixed="right" align="center">
             <template #default="{ row: event }">
               <ElButton
                 text

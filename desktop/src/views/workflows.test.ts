@@ -695,8 +695,8 @@ describe('机器页面工作流', () => {
       '机器名称',
       '相机序列号',
       '频率仪序列号',
-      '启用状态',
       '更新时间',
+      '启用状态',
       '操作',
     ])
     const rows = wrapper.findAll('.machine-table .el-table__row')

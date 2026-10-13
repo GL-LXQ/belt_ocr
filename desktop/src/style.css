@@ -132,8 +132,8 @@ code,
   color: var(--el-text-color-regular);
 }
 .el-table {
-  --el-table-header-bg-color: #f6f8fc;
-  --el-table-header-text-color: #617287;
+  --el-table-header-bg-color: #f5f7fa;
+  --el-table-header-text-color: #435165;
   --el-table-row-hover-bg-color: #f7faff;
 }
 .el-table th.el-table__cell {
@@ -405,7 +405,6 @@ code,
 }
 .table-panel {
   overflow: hidden;
-  padding: 12px 16px 0;
 }
 .table-results {
   min-height: 0;
@@ -442,25 +441,22 @@ code,
 .table-results .results-footer {
   flex: none;
 }
+/* 筛选栏和表格各自成卡片，之间只保留间距。 */
 .table-page-shell {
   min-height: 0;
   flex: 1;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  gap: 12px;
+}
+.table-page-shell > .filter-panel {
   background: #fff;
   border: 1px solid var(--line);
   border-radius: 12px;
   box-shadow: var(--shadow);
 }
-.table-page-shell > .filter-panel {
-  border: 0;
-  border-bottom: 1px solid var(--line);
-  border-radius: 12px 12px 0 0;
-  box-shadow: none;
-}
 .table-heading {
-  padding: 4px 0 16px;
+  padding: 12px 16px;
   color: var(--muted);
   font-size: 12px;
 }
@@ -470,14 +466,14 @@ code,
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 12px;
-  padding: 14px 0;
+  padding: 14px 16px;
   color: var(--muted);
   font-size: 12px;
 }
 .filter-panel {
   container-type: inline-size;
   flex: none;
-  padding: 10px 12px;
+  padding: 12px 16px;
   background: transparent;
 }
 .record-filters {
@@ -675,42 +671,48 @@ code,
   }
 }
 /* 列表页统一表头、行高和悬停状态。 */
+.history-table,
 .abnormal-events-table,
 .machine-table {
   width: 100%;
   color: var(--el-text-color-primary);
   font-size: 13px;
 }
+.history-table .el-table__inner-wrapper::before,
 .abnormal-events-table .el-table__inner-wrapper::before,
 .machine-table .el-table__inner-wrapper::before {
   display: none;
 }
+/* 表头使用浅灰蓝底色和深色文字，与数据行拉开层次。 */
+.history-table th.el-table__cell,
 .abnormal-events-table th.el-table__cell,
 .machine-table th.el-table__cell {
-  height: 36px;
+  height: 44px;
   padding: 0;
-  color: var(--el-text-color-secondary);
+  color: var(--el-text-color-regular);
   font-size: 12px;
   font-weight: 600;
-  background: var(--el-fill-color-lighter);
-  border-bottom: 1px solid var(--line);
+  background: var(--el-table-header-bg-color);
+  border-bottom: 1px solid var(--el-border-color-lighter);
 }
+.history-table td.el-table__cell,
 .abnormal-events-table td.el-table__cell,
 .machine-table td.el-table__cell {
-  height: 38px;
+  height: var(--table-row-height, 38px);
   padding: 0;
   border-bottom: 1px solid var(--el-border-color-lighter);
 }
-.table-results .abnormal-events-table td.el-table__cell {
-  height: var(--table-row-height, 38px);
-}
+.history-table .el-table__body tr:hover > td.el-table__cell,
 .abnormal-events-table .el-table__body tr:hover > td.el-table__cell,
 .machine-table .el-table__body tr:hover > td.el-table__cell {
   background: var(--el-color-primary-light-9);
 }
+/* 单元格只靠左右留白分列，不绘制竖向分隔线。 */
+.history-table .cell,
 .abnormal-events-table .cell,
 .machine-table .cell {
   min-width: 0;
+  padding: 0 16px;
   line-height: 1.4;
 }
 /* 机器页面的顶部操作区与筛选区保持相同的控件高度。 */

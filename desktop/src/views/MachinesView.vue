@@ -275,6 +275,11 @@ onActivated(() => {
           min-width="160"
           show-overflow-tooltip
         />
+        <ElTableColumn label="更新时间" min-width="180" class-name="machine-updated">
+          <template #default="{ row: machine }">{{
+            formatMachineDate(machine.updated_at)
+          }}</template>
+        </ElTableColumn>
         <ElTableColumn label="启用状态" width="130" align="center">
           <template #default="{ row: machine }">
             <ElDropdown
@@ -323,11 +328,6 @@ onActivated(() => {
               </template>
             </ElDropdown>
           </template>
-        </ElTableColumn>
-        <ElTableColumn label="更新时间" min-width="180" class-name="machine-updated">
-          <template #default="{ row: machine }">{{
-            formatMachineDate(machine.updated_at)
-          }}</template>
         </ElTableColumn>
         <ElTableColumn label="操作" width="170" fixed="right" align="center">
           <template #default="{ row: machine }">

@@ -643,12 +643,15 @@ describe('历史页布局还原', () => {
       'utf8',
     )
     const styleSource = readFileSync(resolve(process.cwd(), 'src/style.css'), 'utf8')
+    const viewSource = readFileSync(resolve(process.cwd(), 'src/views/HistoryView.vue'), 'utf8')
     expect(rowHeightSource).toContain(
       'const availableHeight = resultsMain.clientHeight - header.offsetHeight',
     )
     expect(rowHeightSource).toContain('availableHeight / 20')
+    expect(rowHeightSource).toContain('Math.floor(availableHeight / 20)')
     expect(rowHeightSource).not.toContain('Math.max(32, availableHeight / 20)')
-    expect(styleSource).toMatch(/\.table-results \.results-main\s*\{[^}]*overflow: auto/)
+    expect(viewSource).toContain('ref="resultsContainer"')
+    expect(styleSource).toMatch(/\.table-results \.results-body\s*\{[^}]*overflow: auto/)
     expect(styleSource).toMatch(/\.table-page-workspace\s*\{[^}]*height: 100dvh[^}]*min-height: 0/)
     expect(styleSource).toMatch(/\.table-page-main\s*\{[^}]*overflow-y: auto/)
   })
