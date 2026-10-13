@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from src.logging_config import format_exception_traceback, summarize_log_reason
-from src.async_utils import run_operation_in_executor
+from src.async_utils import run_in_thread_pool
 from src.enums import EventType
 from src.models import CaptureResult, RuntimeEvent, PublishEvent
 from src.camera.hikrobot_sdk import CameraFrame, MvsCamera
@@ -268,10 +268,10 @@ class Camera:
         # 初始化 SDK 相机对象空位。
         self.sdk_camera: MvsCamera | None = None
 
-        # 保存现场采集和结果发送任务。
+        # 保存现场采集和采集流程任务。
         self.current_capture: CaptureTask | None = None
-        self.delivery_task: asyncio.Task | None = None
-        self.unfinished_delivery_tasks: set[asyncio.Task] = set()
+        self.capture_workflow_task: asyncio.Task | None = None
+        self.unfinished_capture_workflow_tasks: set[asyncio.Task] = set()
 
     @property
     def available(self) -> bool:
@@ -328,7 +328,7 @@ class Camera:
             返回示例：
                 (
                     capture_task,  # 所属现场采集任务
-                    delivery_task,  # 本轮采集结果发送任务
+                    capture_workflow_task,  # 本轮采集流程任务
                 )
         """
         # 取出本机 SDK 相机对象。
@@ -355,11 +355,11 @@ class Camera:
             sdk_camera.capture_lock.release()
             raise
 
-        # 创建采集和结果发送的异步流程。
+        # 创建相机采集和结果发送的异步流程。
         capture_workflow = self.capture_and_deliver_result(cycle_id, capture_task)
         try:
             # 将本轮采集流程作为后台任务运行。
-            self.delivery_task = asyncio.create_task(capture_workflow)
+            self.capture_workflow_task = asyncio.create_task(capture_workflow)
         except Exception:
             # 创建失败时关闭尚未启动的协程并归还相机占用。
             capture_workflow.close()
@@ -368,27 +368,27 @@ class Camera:
 
         # 登记采集引用与结束回调。
         self.current_capture = capture_task
-        delivery_task = self.delivery_task
-        self.unfinished_delivery_tasks.add(delivery_task)
-        delivery_task.add_done_callback(
+        capture_workflow_task = self.capture_workflow_task
+        self.unfinished_capture_workflow_tasks.add(capture_workflow_task)
+        capture_workflow_task.add_done_callback(
             lambda task: self.handle_capture_task_finished(task, capture_task)
         )
 
         # 记录本轮采集启动参数。
         logger.info("相机开始采集 machine_id=%s cycle_id=%s，相机序列号：%s", self.machine_id, cycle_id, self.sdk_camera.serial)
 
-        return capture_task, delivery_task
+        return capture_task, capture_workflow_task
 
     def handle_capture_task_finished(
         self,
         task: asyncio.Task,
         capture_task: CaptureTask,
     ) -> None:
-        """清除本轮采集和结果发送任务，并报告未处理异常。
+        """清除本轮采集和采集流程任务，并报告未处理异常。
 
         Args:
-            task: 已结束的采集结果发送任务。
-            capture_task: 该发送任务对应的现场采集任务。
+            task: 已结束的采集流程任务。
+            capture_task: 该采集流程任务对应的现场采集任务。
 
         Returns:
             返回示例：
@@ -397,16 +397,16 @@ class Camera:
         # 释放本轮采集锁，包括后台任务尚未运行就被取消的情况。
         self.finish_capture(capture_task)
 
-        # 清除已结束的结果发送任务。
-        self.unfinished_delivery_tasks.discard(task)
-        if self.delivery_task is task:
-            self.delivery_task = None
+        # 清除已结束的采集流程任务。
+        self.unfinished_capture_workflow_tasks.discard(task)
+        if self.capture_workflow_task is task:
+            self.capture_workflow_task = None
 
         # 任务被取消时不再读取异常。
         if task.cancelled():
             return
 
-        # 将采集或结果发送错误上报为系统故障。
+        # 将采集或流程错误上报为系统故障。
         error = task.exception()
         if error is not None:
             self.on_system_failure(error)
@@ -442,7 +442,7 @@ class Camera:
 
         Returns:
             返回示例：
-                None  # 指定采集已停止，结果发送仍可继续排队
+                None  # 指定采集已停止，采集流程仍可继续排队
         """
         if capture_task is not None:
             capture_task.stop_requested.set()
@@ -462,7 +462,7 @@ class Camera:
         capture_error: MvsError | None = None
         try:
             # 在专用线程池执行采集，取消时等待实际采集结束。
-            result = await run_operation_in_executor(
+            result = await run_in_thread_pool(
                 self.capture_executor,
                 capture_task.run_capture,
             )
@@ -578,24 +578,24 @@ class Camera:
             raise
 
     async def stop(self) -> None:
-        """停止当前采集并等待全部结果发送任务结束。
+        """停止当前采集并等待全部采集流程任务结束。
 
         Args:
             无外部参数。
 
         Returns:
             返回示例：
-                None  # 本机采集和结果发送全部结束
+                None  # 本机采集流程全部结束
         """
         # 有采集任务时发出停止通知。
         if self.current_capture is not None:
             self.current_capture.stop_requested.set()
 
-        # 等待全部结果发送任务，包括上一轮仍在排队的任务。
-        tasks = tuple(self.unfinished_delivery_tasks)
+        # 等待全部采集流程任务，包括上一轮仍在排队的任务。
+        tasks = tuple(self.unfinished_capture_workflow_tasks)
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
-        # 将结果发送任务的失败返回给停止流程。
+        # 将采集流程任务的失败返回给停止流程。
         for result in results:
             if isinstance(result, Exception):
                 raise result

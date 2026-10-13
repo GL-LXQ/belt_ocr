@@ -19,7 +19,7 @@ async def run_blocking_operation(operation, *arguments, **keyword_arguments):
             None  # 同步函数无返回值时透传 None
             "runtime/measurements.sqlite3"  # 同步函数返回字符串时透传该结果
     """
-    return await run_operation_in_executor(
+    return await run_in_thread_pool(
         None,
         operation,
         *arguments,
@@ -27,7 +27,7 @@ async def run_blocking_operation(operation, *arguments, **keyword_arguments):
     )
 
 
-async def run_operation_in_executor(
+async def run_in_thread_pool(
     executor: Executor | None,
     operation,
     /,

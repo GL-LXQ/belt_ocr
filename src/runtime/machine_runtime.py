@@ -53,7 +53,7 @@ class CycleContext:
 
     cycle: Cycle  # 本轮业务状态
     capture_task: CaptureTask | None = None  # 本轮现场采集
-    delivery_task: asyncio.Task | None = None  # 本轮相机结果发送任务
+    capture_workflow_task: asyncio.Task | None = None  # 本轮相机采集流程任务
     recognition_task: asyncio.Task | None = None  # 本轮 OCR 任务
     result_storage_task: asyncio.Task | None = None  # 本轮正式结果保存
     failure_audit_task: asyncio.Task | None = None  # 本轮失败记录保存任务
@@ -491,14 +491,14 @@ class MachineRuntime:
 
         # 启动相机采集。
         cycle_context.capture_result_pending = True
-        cycle_context.capture_task, cycle_context.delivery_task = (
+        cycle_context.capture_task, cycle_context.capture_workflow_task = (
             self.camera.start_capture(
                 cycle.cycle_id,
                 cycle.capture_start_time,
             )
         )
-        cycle_context.delivery_task.add_done_callback(
-            lambda task: self.handle_delivery_finished(task, cycle.cycle_id)
+        cycle_context.capture_workflow_task.add_done_callback(
+            lambda task: self.handle_capture_workflow_finished(task, cycle.cycle_id)
         )
 
         # 让后续频率读数归到当前周期。
@@ -1284,9 +1284,9 @@ class MachineRuntime:
         if self.text_recognizer.has_pending_operation(self.machine_config.machine_id, cycle_id):
             return
 
-        # 检查结果发送、识别和保存任务是否全部完成。
+        # 检查采集流程、识别和保存任务是否全部完成。
         tasks = (
-            cycle_context.delivery_task,
+            cycle_context.capture_workflow_task,
             cycle_context.recognition_task,
             cycle_context.result_storage_task,
             cycle_context.failure_audit_task,
@@ -1349,21 +1349,21 @@ class MachineRuntime:
         # 检查图片处理结束后的周期释放条件。
         self.release_finished_cycle(cycle_context.cycle.cycle_id)
 
-    def handle_delivery_finished(self, task: asyncio.Task, cycle_id: str) -> None:
-        """清除相机结果发送任务，队列中的图片继续保留到事件处理结束。
+    def handle_capture_workflow_finished(self, task: asyncio.Task, cycle_id: str) -> None:
+        """清除相机采集流程任务，队列中的图片继续保留到事件处理结束。
 
         Args:
-            task: 已结束的相机结果发送任务。
+            task: 已结束的相机采集流程任务。
             cycle_id: 所属周期编号。
 
         Returns:
             返回示例：
-                None  # 本轮结果发送任务已清除，新轮采集不受影响
+                None  # 本轮采集流程任务已清除，新轮采集不受影响
         """
-        # 清除本轮已结束的发送任务及发送失败时的图片占用标志。
+        # 清除本轮已结束的采集流程任务及失败时的图片占用标志。
         cycle_context = self.cycle_contexts.get(cycle_id)
-        if cycle_context is not None and cycle_context.delivery_task is task:
-            cycle_context.delivery_task = None
+        if cycle_context is not None and cycle_context.capture_workflow_task is task:
+            cycle_context.capture_workflow_task = None
             if task.cancelled() or task.exception() is not None:
                 cycle_context.capture_result_pending = False
 
@@ -1515,11 +1515,11 @@ class MachineRuntime:
         return bool(
             self.cycle_contexts
             or self.background_audit_tasks
-            or self.camera.unfinished_delivery_tasks
+            or self.camera.unfinished_capture_workflow_tasks
         )
 
     async def release_resources(self, shutdown_reason: str) -> None:
-        """停止本机采集并等待周期、结果发送和记录保存任务结束。
+        """停止本机采集并等待周期、采集流程和记录保存任务结束。
 
         Args:
             shutdown_reason: 退出时未完成业务周期的失败原因。
@@ -1538,7 +1538,7 @@ class MachineRuntime:
             except Exception as error:
                 self.on_system_failure(error)
 
-        # 停止相机并等待剩余采集结果发送完毕。
+        # 停止相机并等待剩余采集流程完毕。
         try:
             await self.camera.stop()
         except Exception as error:
