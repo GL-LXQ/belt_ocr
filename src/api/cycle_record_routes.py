@@ -10,10 +10,7 @@ from pydantic import JsonValue
 from src.api.models import ApiResult, ReviewInput
 from src.api.responses import make_response
 from src.result import Result
-from src.service.cycle_record_service import (
-    CycleRecordServiceError,
-    CycleReviewAlreadyCompletedError,
-)
+from src.exceptions import CycleRecordServiceError, CycleReviewAlreadyCompletedError
 
 
 def create_cycle_record_router() -> APIRouter:

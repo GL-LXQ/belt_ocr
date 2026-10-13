@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 
 import yaml
+from src.exceptions import ConfigurationValidationError
 
 
 @dataclass(frozen=True)
@@ -308,24 +309,6 @@ def load_config(configuration_directory: Path) -> AppConfig:
     # 校验运行参数后返回配置对象。
     config.validate()
     return config
-
-
-class ConfigurationValidationError(ValueError):
-    """保存配置校验错误对应的表单字段。"""
-
-    def __init__(self, message: str, field: str) -> None:
-        """记录可读提示和需要修正的字段。
-
-        Args:
-            message: 可直接展示的错误说明。
-            field: 配置键或 io_machine_channels.机器编号。
-
-        Returns:
-            返回示例：
-                None  # 错误说明和字段已记录
-        """
-        super().__init__(message)
-        self.field = field
 
 
 def validate_io_configuration(config: AppConfig, enabled_machine_ids: set[str]) -> None:

@@ -6,19 +6,12 @@ import logging
 import os
 from pathlib import Path
 
-from src.camera.hikrobot_sdk import CameraFrame, MvsError
+from src.camera.hikrobot_sdk import CameraFrame
+from src.exceptions import EvidenceWriteError, ImageEncodingError, MvsError
 from src.models import CycleFrame
 
 
 logger = logging.getLogger(__name__)
-
-
-class ImageEncodingError(RuntimeError):
-    """证据图片编码过程中发生的未知异常。"""
-
-
-class EvidenceWriteError(RuntimeError):
-    """证据图片写入失败。"""
 
 
 @dataclass(frozen=True)

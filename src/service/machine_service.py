@@ -5,54 +5,10 @@ import sqlite3
 
 from src.logging_config import summarize_log_reason
 from src.repo.machine_repo import MachineRepo
+from src.exceptions import MachineDuplicateFieldError, MachineRequiredFieldError, MachineServiceError
 
 
 logger = logging.getLogger(__name__)
-
-
-class MachineServiceError(Exception):
-    """表示机器业务操作失败。"""
-
-
-class MachineRequiredFieldError(MachineServiceError):
-    """表示机器必填字段为空。"""
-
-    def __init__(self, field: str, message: str) -> None:
-        """保存缺失字段和对应提示。
-
-        Args:
-            field: 缺失的机器字段名。
-            message: 对应字段的必填提示。
-
-        Returns:
-            None  # 缺失字段和提示已保存
-        """
-        self.field = field
-        super().__init__(message)
-
-
-# 机器字段重复时返回给界面的提示文案。
-DUPLICATE_FIELD_MESSAGES = {
-    "machine_name": "机器名称已存在，请修改。",
-    "camera_serial": "相机序列号已被其他机器使用。",
-    "frequency_meter_serial": "频率仪序列号已被其他机器使用。",
-}
-
-
-class MachineDuplicateFieldError(MachineServiceError):
-    """表示机器字段与现有记录重复。"""
-
-    def __init__(self, field: str) -> None:
-        """保存重复字段和对应提示。
-
-        Args:
-            field: 与现有机器重复的字段名。
-
-        Returns:
-            None  # 重复字段和提示已保存
-        """
-        self.field = field
-        super().__init__(DUPLICATE_FIELD_MESSAGES[field])
 
 
 class MachineService:

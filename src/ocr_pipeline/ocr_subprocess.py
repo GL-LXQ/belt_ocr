@@ -12,49 +12,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .ocr_worker import run_ocr_worker
+from src.exceptions import OcrAbortedError, OcrProcessError
 
 
 logger = logging.getLogger(__name__)
 INITIALIZATION_TIMEOUT_SECONDS = 180.0
 CLEANUP_TIMEOUT_SECONDS = 5.0
-
-
-class OcrProcessError(RuntimeError):
-    """携带共享 OCR 故障及所属请求。"""
-
-    def __init__(
-        self,
-        message,
-        *,
-        phase=None,
-        machine_id=None,
-        cycle_id=None,
-        timed_out=False,
-        traceback_text: str | None = None,
-    ):
-        """保存 OCR 故障的执行阶段、周期编号和异常堆栈。
-
-        Args:
-            message: 可读故障说明。
-            phase: 初始化、执行或空闲阶段。
-            machine_id: 源机器编号。
-            cycle_id: 源周期编号。
-            timed_out: 是否超过硬期限。
-            traceback_text: worker 返回的真实 Python 堆栈，没有时为空。
-
-        Returns:
-            None  # 故障信息已保存
-        """
-        super().__init__(message)
-        self.phase = phase
-        self.machine_id = machine_id
-        self.cycle_id = cycle_id
-        self.timed_out = timed_out
-        self.traceback_text = traceback_text
-
-
-class OcrAbortedError(RuntimeError):
-    """表示程序已主动请求停止 OCR。"""
 
 
 @dataclass

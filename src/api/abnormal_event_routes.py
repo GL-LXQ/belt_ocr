@@ -11,7 +11,7 @@ from src.enums import AbnormalHandlingStatus
 from src.api.models import AbnormalHandlingInput, ApiResult
 from src.api.responses import make_response
 from src.result import Result
-from src.service.abnormal_event_service import AbnormalEventServiceError
+from src.exceptions import AbnormalEventServiceError
 
 
 def create_abnormal_event_router() -> APIRouter:

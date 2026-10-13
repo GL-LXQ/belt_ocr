@@ -7,17 +7,10 @@ from datetime import date, datetime, time, timedelta, timezone
 
 from src.logging_config import summarize_log_reason
 from src.repo.cycle_record_repo import CycleRecordRepo
+from src.exceptions import CycleRecordServiceError, CycleReviewAlreadyCompletedError, EvidenceAccessError
 
 
 logger = logging.getLogger(__name__)
-
-
-class CycleRecordServiceError(Exception):
-    """表示周期记录读取、复核写入或文字解析失败。"""
-
-
-class CycleReviewAlreadyCompletedError(CycleRecordServiceError):
-    """表示这条记录已经完成复核或不属于待复核记录。"""
 
 
 class CycleRecordService:
@@ -344,7 +337,7 @@ class CycleRecordService:
             reviewed_lines = json.dumps(tuple(recognized_lines), ensure_ascii=False)
 
         # 验证当前记录和人工选择的证据图片。
-        from src.service.evidence_service import EvidenceAccessError, EvidenceService
+        from src.service.evidence_service import EvidenceService
 
         record = self.get_record(cycle_id)["record"]
         if record is None:
@@ -395,7 +388,7 @@ class CycleRecordService:
             dict  # 本次删除数量、失败数量和待清理状态
         """
         cycle_id = self.normalize_cycle_id(cycle_id)
-        from src.service.evidence_service import EvidenceAccessError, EvidenceService
+        from src.service.evidence_service import EvidenceService
 
         try:
             return EvidenceService(self).cleanup_unretained_images(cycle_id)

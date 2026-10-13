@@ -14,10 +14,10 @@ import yaml
 
 from src.config_util import (
     AppConfig,
-    ConfigurationValidationError,
     prepare_configuration_settings,
     validate_io_configuration,
 )
+from src.exceptions import ConfigurationServiceError, ConfigurationValidationError
 
 
 logger = logging.getLogger(__name__)
@@ -44,24 +44,6 @@ INTEGER_FIELDS = {
     "modbus_baudrate", "modbus_unit_id", "ocr_result_timeout_ms", "max_cycle_open_ms",
 }
 TEXT_FIELDS = {"camera_line_selector", "camera_line_mode", "camera_line_source", "modbus_serial_port"}
-
-
-class ConfigurationServiceError(Exception):
-    """表示可以在配置页面展示的读取、校验或保存错误。"""
-
-    def __init__(self, message: str, field: str | None = None) -> None:
-        """记录错误说明和可选的表单字段。
-
-        Args:
-            message: 可直接展示的错误说明。
-            field: 可定位的配置键或 DI 机器字段。
-
-        Returns:
-            返回示例：
-                None  # 错误说明和字段已保存
-        """
-        super().__init__(message)
-        self.field = field
 
 
 class ConfigurationService:

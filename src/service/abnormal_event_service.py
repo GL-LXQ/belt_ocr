@@ -10,13 +10,10 @@ from src.enums import AbnormalHandlingStatus
 from src.logging_config import summarize_log_reason
 from src.repo.abnormal_event_repo import AbnormalEventRepo
 from src.database import Database
+from src.exceptions import AbnormalEventServiceError
 
 
 logger = logging.getLogger(__name__)
-
-
-class AbnormalEventServiceError(Exception):
-    """表示异常事件查询或处理标记失败。"""
 
 
 class AbnormalEventService:

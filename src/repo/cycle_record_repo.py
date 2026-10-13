@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from src.exceptions import CommitIntegrityConflictError
 
 
 @dataclass(frozen=True)
@@ -21,10 +22,6 @@ class CycleRecord:
     evidence_directory: Path  # 本轮证据图片目录
     needs_review: bool  # 是否需要人工复核
     review_reason: str | None  # 人工复核原因
-
-
-class CommitIntegrityConflictError(ValueError):
-    """标记同一周期已有记录与本次提交内容冲突。"""
 
 
 class CycleRecordRepo:

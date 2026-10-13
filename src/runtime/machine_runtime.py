@@ -27,13 +27,20 @@ from src.enums import (
     ProgressStatus,
     CycleState,
 )
-from src.camera.hikrobot_sdk import CameraFrame, MvsError
+from src.camera.hikrobot_sdk import CameraFrame
+from src.exceptions import (
+    CommitIntegrityConflictError,
+    EvidenceWriteError,
+    MvsError,
+    OCRProcessingError,
+    OcrAbortedError,
+    OcrProcessError,
+)
 from src.models import Cycle, CycleFrame, RuntimeEvent, PublishEvent
 from src.async_utils import run_blocking_operation
-from src.ocr_pipeline.ocr_subprocess import OcrAbortedError, OcrProcessError
-from src.text_recognizer import OCRProcessingError, FrameProcessingStats, TextRecognizer
+from src.text_recognizer import FrameProcessingStats, TextRecognizer
 from src.database import Database
-from src.repo.cycle_record_repo import CommitIntegrityConflictError, CycleRecord
+from src.repo.cycle_record_repo import CycleRecord
 
 
 logger = logging.getLogger(__name__)

@@ -13,14 +13,11 @@ from types import SimpleNamespace
 
 import numpy as np
 from numpy.typing import NDArray
+from src.exceptions import MvsError
 
 
 PIXEL_TYPE_MONO8 = 0x01080001
 logger = logging.getLogger(__name__)
-
-
-class MvsError(RuntimeError):
-    """记录 SDK 操作失败。"""
 
 
 @dataclass(frozen=True)

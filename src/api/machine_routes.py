@@ -10,12 +10,8 @@ from pydantic import JsonValue
 from src.api.models import ApiResult, MachineInput
 from src.api.responses import make_response
 from src.result import Result
-from src.service.machine_service import (
-    MachineDuplicateFieldError,
-    MachineRequiredFieldError,
-    MachineService,
-    MachineServiceError,
-)
+from src.service.machine_service import MachineService
+from src.exceptions import MachineDuplicateFieldError, MachineRequiredFieldError, MachineServiceError
 
 
 def save_machine_configuration(

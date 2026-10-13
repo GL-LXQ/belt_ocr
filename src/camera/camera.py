@@ -12,7 +12,8 @@ from src.logging_config import format_exception_traceback, summarize_log_reason
 from src.async_utils import run_operation_in_executor
 from src.enums import EventType
 from src.models import CaptureResult, RuntimeEvent, PublishEvent
-from src.camera.hikrobot_sdk import CameraFrame, MvsCamera, MvsError
+from src.camera.hikrobot_sdk import CameraFrame, MvsCamera
+from src.exceptions import MvsError
 
 
 logger = logging.getLogger(__name__)

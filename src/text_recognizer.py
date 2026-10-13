@@ -15,6 +15,7 @@ from pathlib import Path
 import cv2
 
 from src.models import CycleFrame, OCRResult
+from src.exceptions import OCRProcessingError
 from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
 from src.logging_config import configure_ocr_frame_debug
 from src.ocr_pipeline.image_filters import (
@@ -31,10 +32,6 @@ from src.ocr_pipeline.ocr_worker_pool import OcrWorkerPool
 
 
 logger = logging.getLogger(__name__)
-
-
-class OCRProcessingError(Exception):
-    """表示本轮 OCR 处理过程中发生了可识别的处理错误。"""
 
 
 @dataclass

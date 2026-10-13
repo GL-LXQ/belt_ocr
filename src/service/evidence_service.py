@@ -11,6 +11,7 @@ from typing import BinaryIO
 
 from src.evidence_order import build_evidence_image_sort_key
 from src.service.cycle_record_service import CycleRecordService
+from src.exceptions import EvidenceAccessError
 
 
 logger = logging.getLogger(__name__)
@@ -22,23 +23,6 @@ class EvidenceFile:
 
     image_id: str
     path: Path
-
-
-class EvidenceAccessError(Exception):
-    """保存可展示的证据访问故障及 HTTP 状态。"""
-
-    def __init__(self, message: str, status_code: int = 404) -> None:
-        """保存本次证据访问失败。
-
-        Args:
-            message: 可展示的中文提示。
-            status_code: 对应 HTTP 状态码。
-
-        Returns:
-            None  # 错误对象已初始化
-        """
-        super().__init__(message)
-        self.status_code = status_code
 
 
 class EvidenceService:

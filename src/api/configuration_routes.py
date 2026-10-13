@@ -12,8 +12,7 @@ from src.config_util import AppConfig
 from src.api.models import ApiResult, ConfigurationInput, ConfigurationSaveInput
 from src.api.responses import make_response
 from src.result import Result
-from src.service.configuration_service import ConfigurationServiceError
-from src.service.machine_service import MachineServiceError
+from src.exceptions import ConfigurationServiceError, MachineServiceError
 
 
 def make_configuration_response(result: Result, failure_status: int = 400) -> JSONResponse:

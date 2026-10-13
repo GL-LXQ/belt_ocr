@@ -4,10 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 from typing import BinaryIO
-
-
-class HardwareOwnershipError(RuntimeError):
-    """表示另一个监测实例仍然占用现场设备。"""
+from src.exceptions import HardwareOwnershipError
 
 
 class HardwareOwnershipLock:
