@@ -11,7 +11,7 @@ const ALL_FILTER_OPTION = '__all__'
 <template>
   <ElForm class="filter-panel record-filters" @submit.prevent="emit('search')">
     <div class="filter-primary">
-      <ElFormItem class="search-field" label="识别文字：">
+      <ElFormItem class="search-field">
         <ElInput
           :model-value="modelValue.text_query"
           :prefix-icon="Search"

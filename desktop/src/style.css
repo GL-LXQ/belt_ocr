@@ -428,7 +428,7 @@ code,
 }
 .record-filters {
   --el-component-size: 36px;
-  --filter-control-width: 140px;
+  --filter-control-width: 120px;
   --filter-label-width: 84px;
   font-size: var(--el-font-size-base);
 }
@@ -437,6 +437,7 @@ code,
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 .filter-primary > .el-form-item,
 .filter-conditions > .el-form-item {
@@ -466,9 +467,13 @@ code,
 .filter-conditions {
   display: flex;
   align-items: center;
-  flex: 0 1 auto;
+  flex: 1 1 0;
   gap: 8px 12px;
   flex-wrap: wrap;
+  min-width: 0;
+}
+.filter-conditions > .el-form-item {
+  min-width: 0;
 }
 .filter-conditions > .el-form-item .el-select {
   width: var(--filter-control-width);
@@ -492,6 +497,46 @@ code,
   align-items: center;
   gap: 8px;
   margin-left: auto;
+  flex: none;
+}
+/* 宽筛选栏将条件组压缩到同一行，控件宽度随可用空间收缩。 */
+@container (min-width: 960px) {
+  .filter-primary {
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  .filter-primary > .search-field {
+    flex: 0 1 210px;
+    min-width: 180px;
+  }
+  .filter-primary > .search-field .el-form-item__label {
+    width: auto;
+    flex: none;
+  }
+  .filter-conditions {
+    flex: 1 1 auto;
+    flex-wrap: nowrap;
+    gap: 4px;
+  }
+  .filter-conditions > .el-form-item {
+    flex: 1 1 0;
+  }
+  .filter-conditions .el-form-item__label {
+    width: auto;
+    flex: none;
+  }
+  .filter-conditions > .el-form-item .el-form-item__content {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .filter-conditions > .el-form-item .el-select,
+  .filter-conditions > .filter-date .date-range-trigger {
+    width: 100%;
+    min-width: 0;
+  }
+  .filter-actions {
+    gap: 6px;
+  }
 }
 /* 列表页统一表头、行高和悬停状态。 */
 .abnormal-events-table,

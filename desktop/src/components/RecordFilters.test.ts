@@ -14,18 +14,21 @@ beforeEach(() => {
 afterEach(() => wrapper.unmount())
 
 describe('Element Plus 记录筛选', () => {
-  it('每个查询条件都有可见的简短标签', () => {
+  it('查询条件保留简短标签，搜索框使用自身的可访问名称', () => {
     const labels = wrapper
       .findAll('.filter-panel .el-form-item__label')
       .map((label) => label.text())
     expect(labels).toEqual([
-      '识别文字：',
       '机器：',
       '复核状态：',
       '日期范围：',
       '文字匹配：',
       '完整行长度：',
     ])
+    expect(wrapper.find('.search-field .el-form-item__label').exists()).toBe(false)
+    expect(wrapper.get('input[aria-label="搜索识别文字"]').attributes('placeholder')).toBe(
+      '搜索识别文字',
+    )
   })
 
   it('首次进入直接显示全部机器和全部状态，而不是请选择', async () => {
