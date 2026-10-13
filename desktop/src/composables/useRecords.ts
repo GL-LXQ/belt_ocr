@@ -21,6 +21,7 @@ export function useRecords(pageSize = 20) {
   const loadedQuery = ref('')
   const requestedQuery = ref('')
   const revision = ref(0)
+  const machineRequestVersion = ref(0)
   const stale = computed(() =>
     Boolean(request.data.value && loadedQuery.value !== requestedQuery.value),
   )
@@ -52,8 +53,11 @@ export function useRecords(pageSize = 20) {
    * Returns: Promise<void> // 读取成功后更新机器列表，失败时保留已有列表
    */
   async function loadRecordMachines() {
+    const requestVersion = machineRequestVersion.value + 1
+    machineRequestVersion.value = requestVersion
     try {
-      machines.value = (await api<{ machines: RecordMachine[] }>('/records/machines')).machines
+      const result = await api<{ machines: RecordMachine[] }>('/records/machines')
+      if (requestVersion === machineRequestVersion.value) machines.value = result.machines
     } catch {
       // 读取失败时保留已有机器列表。
     }
