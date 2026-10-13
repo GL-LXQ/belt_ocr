@@ -1698,8 +1698,9 @@ class MachineRuntime:
             # 图片准备完成后输出本周期各阶段的真实数量和累计耗时。
             processing_stats = getattr(qualified_frames, "stats", None) or FrameProcessingStats(len(cycle_frames))
             logger.info(
-                "图片处理完成，采集%s张，合格%s张，耗时%.0fms machine_id=%s cycle_id=%s",
+                "图片处理完成，采集%s张，初筛合格%s张，实际增强%s张，耗时%.0fms machine_id=%s cycle_id=%s",
                 processing_stats.raw_frame_count,
+                processing_stats.edge_remaining_count,
                 processing_stats.enhanced_count,
                 processing_stats.preparation_elapsed_ms,
                 cycle.machine_id,
@@ -1767,7 +1768,7 @@ class MachineRuntime:
                     # 记录 OCR 真正开始处理的时间，用于统计识别耗时。
                     processing_started = time.monotonic()
                     logger.info(
-                        "OCR开始识别 machine_id=%s cycle_id=%s worker_pid=%s，等待空闲 Worker 耗时 %.0f ms，处理 %s 张",
+                        "OCR开始识别 machine_id=%s cycle_id=%s worker_pid=%s，等待空闲 Worker 耗时 %.0f ms，进入OCR %s 张",
                         cycle.machine_id,
                         cycle.cycle_id,
                         ocr_process.process_id,

@@ -339,12 +339,12 @@ def _write_debug(path: str | Path, image: np.ndarray) -> None:
 # 无字帧过滤
 
 
-# 无字帧聚集判断参数；窗口内至少 4 个连通域才保留，误检多调大，文字漏检调小。
-MIN_CLUSTER_COMPONENT_COUNT = 4
-# 聚集窗口宽度；文字分布较宽时调大，分散误检多时调小。
-CLUSTER_WINDOW_WIDTH = 200
-# 聚集窗口高度；文字行间距较大时调大，跨行误检多时调小。
-CLUSTER_WINDOW_HEIGHT = 80
+# 无字帧聚集判断参数；窗口内至少 2 个连通域才保留。
+MIN_CLUSTER_COMPONENT_COUNT = 2
+# 聚集窗口宽度。
+CLUSTER_WINDOW_WIDTH = 100
+# 聚集窗口高度。
+CLUSTER_WINDOW_HEIGHT = 100
 
 
 @dataclass(frozen=True)

@@ -21,6 +21,25 @@ class OCRBlock:
 
 
 @dataclass(frozen=True)
+class PreparedROIFrame:
+    """保存完成 ROI 裁剪和初筛、尚未增强的周期帧。"""
+
+    original_frame: CycleFrame
+    roi_image: np.ndarray
+    roi_width: int
+    roi_height: int
+    off_x: int
+    off_y: int
+    output_scale_x: float
+    output_scale_y: float
+
+    @property
+    def frame_id(self) -> str:
+        """返回原始帧编号。"""
+        return self.original_frame.frame_id
+
+
+@dataclass(frozen=True)
 class PreparedOCRFrame:
     """保存原始周期帧、增强图片和坐标还原信息。"""
 
