@@ -448,6 +448,17 @@ class MachineRuntime:
             返回示例：
                 None  # 启动本轮周期，或在不满足接收条件时提前结束
         """
+        # 记录启动信号进入机器处理流程的时间和排队耗时。
+        if event is not None:
+            timing_logger.debug(
+                "开始处理启动信号 trace=START_SIGNAL_PROCESSING machine_id=%s event_id=%s received_at=%s "
+                "queue_wait_ms=%.1f",
+                event.machine_id,
+                event.event_id,
+                event.received_at,
+                (time.monotonic() - event.received_monotonic) * 1000,
+            )
+
         # 检查本次是否允许创建新周期。
         can_start = self.can_start_new_cycle(event)
         if not can_start:
@@ -759,15 +770,6 @@ class MachineRuntime:
                 return
 
             case EventType.MACHINE_STARTED:
-                # 记录启动信号进入机器处理流程的时间和排队耗时。
-                timing_logger.debug(
-                    "开始处理启动信号 trace=START_SIGNAL_PROCESSING machine_id=%s event_id=%s received_at=%s "
-                    "queue_wait_ms=%.1f",
-                    event.machine_id,
-                    event.event_id,
-                    event.received_at,
-                    (time.monotonic() - event.received_monotonic) * 1000,
-                )
                 await self.handle_machine_start(event)
                 return
 
@@ -785,23 +787,7 @@ class MachineRuntime:
 
             # IO 通信中断时，结束仍在采集的当前周期。
             case EventType.IO_INTERRUPTED:
-                if (
-                    event.cycle_id is not None
-                    and event.cycle_id != self.active_cycle_id
-                ):
-                    return
-                cycle = self.active_cycle
-
-                # 只中断尚未收到关闭信号的周期。
-                if cycle is not None and cycle.capture_stop_time is None:
-                    await self.end_onsite_phase(
-                        interrupted=True, failure_reason="IO 通信中断"
-                    )
-
-                # IO 通信恢复后，需要重新确认现场状态才能开始下一轮周期。
-                self.waiting_cycle_reset = True
-                if cycle is None:
-                    self.pending_reset_cycle_id = None
+                await self.handle_io_interrupted(event)
                 return
 
         # 没有周期编号的频率读数无法确定属于哪次周期，只记录异常。
@@ -823,10 +809,9 @@ class MachineRuntime:
 
         # 按事件编号取得所属后台周期。
         cycle_context = self.cycle_contexts.get(event.cycle_id)
-        cycle = cycle_context.cycle if cycle_context is not None else None
 
         # 未知周期事件直接忽略，避免旧事件影响当前周期。
-        if cycle is None:
+        if cycle_context is None:
             logger.debug(
                 "已忽略未知周期事件 machine_id=%s cycle_id=%s，当前周期：%s，事件类型：%s",
                 event.machine_id,
@@ -835,31 +820,10 @@ class MachineRuntime:
                 event.event_type,
             )
             return
+        cycle = cycle_context.cycle
 
         if event.event_type == EventType.CAPTURE_FAILED:
-            # 通知界面当前机器的相机故障。
-            if self.notify_camera_state is not None:
-                self.notify_camera_state(
-                    self.machine_config.machine_id, "相机故障", event.payload
-                )
-
-            if cycle.state == CycleState.RUNNING:
-                # 通知界面本轮图像采集失败。
-                if self.notify_cycle_progress is not None:
-                    self.notify_cycle_progress(
-                        cycle.machine_id,
-                        cycle.cycle_id,
-                        ProgressStage.IMAGE_CAPTURE,
-                        ProgressStatus.FAILED,
-                    )
-
-                # 保存相机返回的具体错误。
-                cycle.errors.append(event.payload)
-
-            # 标记机器故障，并结束仍在运行的当前周期。
-            await self.handle_machine_failure(
-                cycle, "相机采集失败", traceback_text=event.traceback_text
-            )
+            await self.handle_capture_failed(cycle, event)
             return
 
         # 收到周期超时时，只处理尚未关闭的当前周期。
@@ -891,129 +855,22 @@ class MachineRuntime:
         # 处理当前周期的采集、OCR 和频率事件。
         match event.event_type:
             case EventType.CAPTURE_COMPLETED:
-                # 只有尚未开始 OCR 时才接收这次采集结果。
-                if cycle.ocr_state != OCRState.WAITING:
-                    return
-
-                # 保存本轮采集统计。
-                capture_result = event.payload
-                cycle.capture_summary = capture_result.statistics
-
-                # 记录本轮采集帧数和统计信息。
-                logger.debug(
-                    "相机采集结果已进入周期流程 machine_id=%s cycle_id=%s，采集 %s 张",
-                    cycle.machine_id,
-                    cycle.cycle_id,
-                    len(capture_result.frames),
-                )
-
-                # 本轮没有采到图片时，通知界面采集失败。
-                if not capture_result.frames:
-                    if self.notify_cycle_progress is not None:
-                        self.notify_cycle_progress(
-                            cycle.machine_id,
-                            cycle.cycle_id,
-                            ProgressStage.IMAGE_CAPTURE,
-                            ProgressStatus.FAILED,
-                        )
-
-                    # 本轮没有采到图片时，按周期失败处理。
-                    await self.handle_cycle_failure(cycle, "本轮未采集到图像")
-                    return
-
-                # 通知界面图像采集完成，OCR 开始。
-                if self.notify_cycle_progress is not None:
-                    self.notify_cycle_progress(
-                        cycle.machine_id,
-                        cycle.cycle_id,
-                        ProgressStage.IMAGE_CAPTURE,
-                        ProgressStatus.SUCCESS,
-                    )
-                    self.notify_cycle_progress(
-                        cycle.machine_id,
-                        cycle.cycle_id,
-                        ProgressStage.CHARACTER_RECOGNITION,
-                        ProgressStatus.RUNNING,
-                    )
-
-                # 将本轮标记为识别中，并启动 OCR 任务。
-                cycle.ocr_state = OCRState.RUNNING
-
-                task = asyncio.create_task(
-                    self.run_ocr_pipeline(cycle, capture_result.frames)
-                )
-                cycle_context.recognition_task = task
-                task.add_done_callback(
-                    lambda task: self.handle_recognition_task_finished(
-                        task,
-                        cycle.cycle_id,
-                    )
-                )
-                logger.debug(
-                    "本轮OCR流程已启动 machine_id=%s cycle_id=%s",
-                    cycle.machine_id,
-                    cycle.cycle_id,
-                )
+                await self.handle_capture_completed(cycle, cycle_context, event)
                 return
 
             case EventType.OCR_COMPLETED:
-                # 只有 OCR 仍在处理中时才接收结果。
-                if cycle.ocr_state != OCRState.RUNNING:
+                ocr_completion_handled = self.handle_ocr_completed(cycle, event)
+                if not ocr_completion_handled:
                     return
-
-                # 保存 OCR 结果，并将 OCR 状态改为已完成。
-                cycle.ocr_result = event.payload
-                cycle.ocr_state = OCRState.COMPLETED
-
-                # 把本轮最终识别文字发送给界面。
-                if self.notify_ocr_result is not None:
-                    self.notify_ocr_result(
-                        cycle.machine_id,
-                        cycle.cycle_id,
-                        cycle.ocr_result.recognized_lines,
-                    )
-
-                # 通知界面 OCR 已完成。
-                if self.notify_cycle_progress is not None:
-                    self.notify_cycle_progress(
-                        cycle.machine_id,
-                        cycle.cycle_id,
-                        ProgressStage.CHARACTER_RECOGNITION,
-                        ProgressStatus.SUCCESS,
-                    )
 
             case EventType.OCR_FAILED | EventType.OCR_TIMEOUT:
-                # OCR 已经结束时，忽略重复到达的失败或超时事件。
-                if cycle.ocr_state not in {OCRState.WAITING, OCRState.RUNNING}:
-                    return
-
-                # 记录 OCR 执行超时及期限。
-                if event.event_type == EventType.OCR_TIMEOUT:
-                    logger.error(
-                        "OCR识别超时 machine_id=%s cycle_id=%s，超过 %g 秒执行期限",
-                        cycle.machine_id,
-                        cycle.cycle_id,
-                        self.config.ocr_result_timeout_ms / 1000,
-                    )
-
-                # 更新 OCR 状态；执行失败时同时保存错误信息。
-                cycle.ocr_state = (
-                    OCRState.TIMED_OUT
-                    if event.event_type == EventType.OCR_TIMEOUT
-                    else OCRState.FAILED
+                ocr_failure_handled = self.handle_ocr_failure(
+                    cycle,
+                    cycle_context,
+                    event,
                 )
-                if event.event_type == EventType.OCR_FAILED:
-                    cycle.errors.append(event.payload)
-                    cycle_context.failure_traceback_text = event.traceback_text
-
-                # 通知界面 OCR 失败。
-                if self.notify_cycle_progress is not None:
-                    self.notify_cycle_progress(
-                        cycle.machine_id,
-                        cycle.cycle_id,
-                        ProgressStage.CHARACTER_RECOGNITION,
-                        ProgressStatus.FAILED,
-                    )
+                if not ocr_failure_handled:
+                    return
 
             # 处理新的有效频率读数。
             case EventType.FREQUENCY_MEASURED:
@@ -1037,6 +894,235 @@ class MachineRuntime:
 
         # 事件处理完成后，统一检查本轮是否失败或可以保存结果。
         await self.try_finalize_cycle_result(cycle)
+
+    async def handle_io_interrupted(self, event: RuntimeEvent) -> None:
+        """处理 IO 通信中断事件，结束仍在采集的当前周期。
+
+        Args:
+            event: 包含中断来源周期编号的业务事件。
+
+        Returns:
+            None，中断已处理或事件不属于当前现场周期。
+        """
+        # 忽略不属于当前现场周期的中断事件。
+        if event.cycle_id is not None and event.cycle_id != self.active_cycle_id:
+            return
+        cycle = self.active_cycle
+
+        # 只中断尚未收到关闭信号的周期。
+        if cycle is not None and cycle.capture_stop_time is None:
+            await self.end_onsite_phase(interrupted=True, failure_reason="IO 通信中断")
+
+        # 标记现场等待复位。
+        self.waiting_cycle_reset = True
+        if cycle is None:
+            self.pending_reset_cycle_id = None
+
+    async def handle_capture_completed(
+        self,
+        cycle: Cycle,
+        cycle_context: CycleContext,
+        event: RuntimeEvent,
+    ) -> None:
+        """处理相机采集完成事件并启动本轮 OCR。
+
+        Args:
+            cycle: 事件所属的周期档案。
+            cycle_context: 事件所属周期的运行资源。
+            event: 包含采集结果的业务事件。
+
+        Returns:
+            None，采集结果已处理，或已忽略重复结果。
+        """
+        # 只有尚未开始 OCR 时才接收这次采集结果。
+        if cycle.ocr_state != OCRState.WAITING:
+            return
+
+        # 保存本轮采集统计。
+        capture_result = event.payload
+        cycle.capture_summary = capture_result.statistics
+
+        # 记录本轮采集帧数和统计信息。
+        logger.debug(
+            "相机采集结果已进入周期流程 machine_id=%s cycle_id=%s，采集 %s 张",
+            cycle.machine_id,
+            cycle.cycle_id,
+            len(capture_result.frames),
+        )
+
+        # 本轮没有采到图片时，通知界面采集失败。
+        if not capture_result.frames:
+            if self.notify_cycle_progress is not None:
+                self.notify_cycle_progress(
+                    cycle.machine_id,
+                    cycle.cycle_id,
+                    ProgressStage.IMAGE_CAPTURE,
+                    ProgressStatus.FAILED,
+                )
+
+            # 本轮没有采到图片时，按周期失败处理。
+            await self.handle_cycle_failure(cycle, "本轮未采集到图像")
+            return
+
+        # 通知界面图像采集完成。
+        if self.notify_cycle_progress is not None:
+            self.notify_cycle_progress(
+                cycle.machine_id,
+                cycle.cycle_id,
+                ProgressStage.IMAGE_CAPTURE,
+                ProgressStatus.SUCCESS,
+            )
+
+            # 通知界面 OCR 开始。
+            self.notify_cycle_progress(
+                cycle.machine_id,
+                cycle.cycle_id,
+                ProgressStage.CHARACTER_RECOGNITION,
+                ProgressStatus.RUNNING,
+            )
+
+        # 将本轮标记为识别中，并启动 OCR 任务。
+        cycle.ocr_state = OCRState.RUNNING
+        task = asyncio.create_task(self.run_ocr_pipeline(cycle, capture_result.frames))
+        cycle_context.recognition_task = task
+
+        # 注册 OCR 任务的完成回调。
+        task.add_done_callback(
+            lambda task: self.handle_recognition_task_finished(
+                task,
+                cycle.cycle_id,
+            )
+        )
+
+        # 记录本轮 OCR 流程已启动。
+        logger.debug(
+            "本轮OCR流程已启动 machine_id=%s cycle_id=%s",
+            cycle.machine_id,
+            cycle.cycle_id,
+        )
+
+    async def handle_capture_failed(self, cycle: Cycle, event: RuntimeEvent) -> None:
+        """处理相机采集失败事件并登记机器故障。
+
+        Args:
+            cycle: 事件所属的周期档案。
+            event: 包含相机错误信息的业务事件。
+
+        Returns:
+            None，相机故障和周期失败已处理。
+        """
+        # 通知界面当前机器的相机故障。
+        if self.notify_camera_state is not None:
+            self.notify_camera_state(
+                self.machine_config.machine_id, "相机故障", event.payload
+            )
+
+        if cycle.state == CycleState.RUNNING:
+            # 通知界面本轮图像采集失败。
+            if self.notify_cycle_progress is not None:
+                self.notify_cycle_progress(
+                    cycle.machine_id,
+                    cycle.cycle_id,
+                    ProgressStage.IMAGE_CAPTURE,
+                    ProgressStatus.FAILED,
+                )
+
+            # 保存相机返回的具体错误。
+            cycle.errors.append(event.payload)
+
+        # 标记机器故障，并结束仍在运行的当前周期。
+        await self.handle_machine_failure(
+            cycle, "相机采集失败", traceback_text=event.traceback_text
+        )
+
+    def handle_ocr_completed(self, cycle: Cycle, event: RuntimeEvent) -> bool:
+        """处理 OCR 完成事件并通知界面识别结果。
+
+        Args:
+            cycle: 事件所属的周期档案。
+            event: 包含 OCR 结果的业务事件。
+
+        Returns:
+            True，OCR 结果已保存并通知界面；False，OCR 状态不符合接收条件。
+        """
+        # 只有 OCR 仍在处理中时才接收结果。
+        if cycle.ocr_state != OCRState.RUNNING:
+            return False
+
+        # 保存 OCR 结果，并将 OCR 状态改为已完成。
+        cycle.ocr_result = event.payload
+        cycle.ocr_state = OCRState.COMPLETED
+
+        # 把本轮最终识别文字发送给界面。
+        if self.notify_ocr_result is not None:
+            self.notify_ocr_result(
+                cycle.machine_id,
+                cycle.cycle_id,
+                cycle.ocr_result.recognized_lines,
+            )
+
+        # 通知界面 OCR 已完成。
+        if self.notify_cycle_progress is not None:
+            self.notify_cycle_progress(
+                cycle.machine_id,
+                cycle.cycle_id,
+                ProgressStage.CHARACTER_RECOGNITION,
+                ProgressStatus.SUCCESS,
+            )
+
+        return True
+
+    def handle_ocr_failure(
+        self,
+        cycle: Cycle,
+        cycle_context: CycleContext,
+        event: RuntimeEvent,
+    ) -> bool:
+        """处理 OCR 失败或超时事件并更新周期状态。
+
+        Args:
+            cycle: 事件所属的周期档案。
+            cycle_context: 事件所属周期的运行资源。
+            event: 包含 OCR 失败或超时信息的业务事件。
+
+        Returns:
+            True，OCR 失败或超时已处理；False，OCR 已结束并忽略本次事件。
+        """
+        # OCR 已经结束时，忽略重复到达的失败或超时事件。
+        if cycle.ocr_state not in {OCRState.WAITING, OCRState.RUNNING}:
+            return False
+
+        # 记录 OCR 执行超时及期限。
+        if event.event_type == EventType.OCR_TIMEOUT:
+            logger.error(
+                "OCR识别超时 machine_id=%s cycle_id=%s，超过 %g 秒执行期限",
+                cycle.machine_id,
+                cycle.cycle_id,
+                self.config.ocr_result_timeout_ms / 1000,
+            )
+
+        # 更新 OCR 状态。
+        cycle.ocr_state = (
+            OCRState.TIMED_OUT
+            if event.event_type == EventType.OCR_TIMEOUT
+            else OCRState.FAILED
+        )
+
+        # 执行失败时保存错误信息。
+        if event.event_type == EventType.OCR_FAILED:
+            cycle.errors.append(event.payload)
+            cycle_context.failure_traceback_text = event.traceback_text
+
+        # 通知界面 OCR 失败。
+        if self.notify_cycle_progress is not None:
+            self.notify_cycle_progress(
+                cycle.machine_id,
+                cycle.cycle_id,
+                ProgressStage.CHARACTER_RECOGNITION,
+                ProgressStatus.FAILED,
+            )
+
+        return True
 
     async def handle_machine_failure(
         self,
