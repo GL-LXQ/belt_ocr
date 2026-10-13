@@ -811,28 +811,23 @@ class CycleRecordRepo:
                 text_condition += " AND text_index.text_length = ?"
                 parameters.append(text_length)
 
-            # 短文字查询先按周期条件缩小范围，再检查文字内容。
+            # 按文字索引关联周期，确保文字和长度条件由同一行满足。
             text_source = "cycle_text_index AS text_index"
-            use_correlated_text_filter = (
-                text_match_mode == "contains"
-                and not use_exact_index
-                and len(text_query) < 3
-            )
             if text_match_mode == "contains" and not use_exact_index and len(text_query) >= 3:
                 text_source += " JOIN cycle_text_fts AS text_search ON text_search.rowid = text_index.id"
-            if use_correlated_text_filter:
-                conditions.append(
-                    "EXISTS (SELECT 1 FROM " + text_source
-                    + " WHERE text_index.cycle_id = record.cycle_id AND "
-                    + text_condition + ")"
-                )
-            else:
-                # 其他文字查询先从文字索引取得周期编号，避免遍历周期 JSON 字段。
-                conditions.append(
-                    "record.cycle_id IN (SELECT text_index.cycle_id FROM " + text_source
-                    + " WHERE "
-                    + text_condition + ")"
-                )
+            conditions.append(
+                "EXISTS (SELECT 1 FROM " + text_source
+                + " WHERE text_index.cycle_id = record.cycle_id AND "
+                + text_condition + ")"
+            )
+        elif text_length is not None:
+            # 没有文字查询时，只按完整行长度筛选文字索引。
+            conditions.append(
+                "EXISTS (SELECT 1 FROM cycle_text_index AS text_index "
+                "WHERE text_index.cycle_id = record.cycle_id "
+                "AND text_index.text_length = ?)"
+            )
+            parameters.append(text_length)
 
         # 合并筛选条件并返回对应参数。
         where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
