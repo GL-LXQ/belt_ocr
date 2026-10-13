@@ -51,6 +51,7 @@ class AppConfig:
     max_inflight_cycles: int = 2  # 单机未完整回收周期容量
     event_queue_capacity: int = 128  # 单机事件队列容量
     shutdown_timeout_ms: int = 30000  # 正常停止等待后台周期的总期限，毫秒
+    log_level: str = "INFO"  # 正式运行日志级别
     mvs_dll_directory: Path | None = None  # SDK 动态库搜索目录
     modbus_serial_port: str | None = None  # Modbus RTU 串口名称
     modbus_baudrate: int = 9600  # Modbus RTU 波特率
@@ -346,3 +347,6 @@ def validate_io_configuration(config: AppConfig, enabled_machine_ids: set[str]) 
         if channel in used_channels:
             raise ConfigurationValidationError("启用机器不能绑定相同的 DI 通道。", field)
         used_channels.add(channel)
+
+
+

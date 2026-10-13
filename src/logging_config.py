@@ -517,6 +517,7 @@ class _MarkDiagnosticTimingFilter(logging.Filter):
 def configure_runtime_logging(
     log_directory: Path,
     additional_handlers: Iterable[logging.Handler] = (),
+    log_level: int | str | None = None,
 ) -> DailyLogHandler:
     """配置正式日志、详细日志和控制台，同一目录只添加一次。
 
@@ -528,14 +529,18 @@ def configure_runtime_logging(
         DailyLogHandler(...)  # 已接入根 logger 队列的正式文件处理器
     """
     # 设置普通业务调试级别，保持第三方日志默认 INFO。
-    debug_enabled = os.environ.get("BELTVISION_LOG_DEBUG", "").lower() in {
+    configured_level = log_level or os.environ.get("BELTVISION_LOG_LEVEL", "INFO")
+    normalized_level = logging.getLevelName(str(configured_level).upper())
+    if not isinstance(normalized_level, int):
+        raise ValueError(f"不支持的日志级别：{configured_level}")
+    debug_enabled = normalized_level <= logging.DEBUG or os.environ.get("BELTVISION_LOG_DEBUG", "").lower() in {
         "1", "true", "yes",
     }
-    logging.getLogger("src").setLevel(logging.DEBUG if debug_enabled else logging.INFO)
+    logging.getLogger("src").setLevel(normalized_level)
     # 统一已有控制台格式，将控制台接收级别固定为 INFO。
     log_directory = log_directory.resolve()
     root_logger = logging.getLogger()
-    root_logger.setLevel(logging.INFO)
+    root_logger.setLevel(normalized_level)
 
     # 已接入的同目录队列处理器直接复用，避免重复创建监听线程。
     runtime_handlers = []
@@ -547,7 +552,7 @@ def configure_runtime_logging(
             and not runtime_handler._stopped
         ):
             queue_level = logging.DEBUG if debug_enabled else logging.INFO
-            runtime_handler.setLevel(logging.INFO)
+            runtime_handler.setLevel(normalized_level)
             runtime_handler._queue_handler.setLevel(queue_level)
             for detail_handler in runtime_handler._managed_file_handlers[1:]:
                 for log_filter in detail_handler.filters:
@@ -569,7 +574,7 @@ def configure_runtime_logging(
 
     for handler in root_logger.handlers:
         if type(handler) is logging.StreamHandler:
-            handler.setLevel(logging.INFO)
+            handler.setLevel(normalized_level)
             handler.setFormatter(RuntimeLogFormatter())
 
     # 创建新目录对应的正式和详细文件处理器。
@@ -614,7 +619,7 @@ def configure_runtime_logging(
     runtime_handler._managed_root_handlers = managed_root_handlers
     runtime_handler._managed_file_handlers = [runtime_handler, detail_handler]
     runtime_handler._timing_filters = timing_filters
-    queue_level = logging.DEBUG if debug_enabled else logging.INFO
+    queue_level = normalized_level
     queue_handler.setLevel(queue_level)
     with runtime_handler._lifecycle_lock:
         runtime_handler._accepting_records = True

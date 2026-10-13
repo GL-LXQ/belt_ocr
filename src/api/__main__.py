@@ -236,6 +236,7 @@ def main() -> int:
     parser.add_argument("--config-dir", type=Path, default=SOURCE_DIRECTORY.parent / "config")
     parser.add_argument("--ocr-config", type=Path)
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"))
     arguments = parser.parse_args()
     # 将 stdout 留给握手消息，普通输出和日志转到 stderr。
     output = sys.stdout
@@ -274,7 +275,7 @@ def main() -> int:
     log_directory = Path(os.environ.get("BELTVISION_LOG_DIRECTORY") or SOURCE_DIRECTORY.parent / "log")
     runtime_handler = None
     if diagnostic_handler is not None:
-        runtime_handler = configure_runtime_logging(log_directory, [diagnostic_handler])
+        runtime_handler = configure_runtime_logging(log_directory, [diagnostic_handler], arguments.log_level)
         diagnostic_queue_handler = runtime_handler.create_queue_handler(diagnostic_only=True)
 
         # 时序日志只进入专项文件，不传播到控制台和正式文件。
@@ -290,7 +291,7 @@ def main() -> int:
             diagnostic_log_file,
         )
     else:
-        runtime_handler = configure_runtime_logging(log_directory)
+        runtime_handler = configure_runtime_logging(log_directory, log_level=arguments.log_level)
 
     try:
         if arguments.desktop:

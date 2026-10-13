@@ -355,3 +355,4 @@ def load_config(path: str | Path) -> AppConfig:
     path = Path(path)
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     return AppConfig.model_validate(data)
+

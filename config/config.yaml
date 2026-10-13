@@ -61,3 +61,7 @@ io:
   modbus_reconnect_interval_ms: 1000  # 确认 IO 中断后的重连等待间隔，毫秒
   io_failure_confirm_ms: 1000  # 连续未读到有效 DI 的中断确认期限，毫秒
   io_machine_channels: {"1": 0}  # 机器编号到 DI 通道索引的映射，键为机器编号字符串
+
+# 正式运行日志级别，可选 DEBUG、INFO、WARNING、ERROR、CRITICAL。
+logging:
+  log_level: DEBUG   
