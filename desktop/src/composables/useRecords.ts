@@ -47,6 +47,17 @@ export function useRecords(pageSize = 20) {
       }
     })
   }
+  /**
+   * 读取历史记录中的机器筛选选项。
+   * Returns: Promise<void> // 读取成功后更新机器列表，失败时保留已有列表
+   */
+  async function loadRecordMachines() {
+    try {
+      machines.value = (await api<{ machines: RecordMachine[] }>('/records/machines')).machines
+    } catch {
+      // 读取失败时保留已有机器列表。
+    }
+  }
   // 同步提交显示页码、查询标识和过渡版本，避免先渲染新行再测量旧高度。
   watch(
     request.data,
@@ -68,19 +79,27 @@ export function useRecords(pageSize = 20) {
     void search()
   }
   let activated = false
-  // 返回已打开过的页面时刷新当前页。
+  // 返回已打开过的页面时刷新记录和机器筛选选项。
   onActivated(() => {
-    if (activated) void load()
+    if (activated) {
+      void Promise.all([load(), loadRecordMachines()])
+    }
     activated = true
   })
-  onMounted(async () => {
-    // 首次打开时读取记录，并加载机器筛选选项。
-    void load()
-    try {
-      machines.value = (await api<{ machines: RecordMachine[] }>('/records/machines')).machines
-    } catch {
-      /* 保留列表读取错误作为主要提示。 */
-    }
+  onMounted(() => {
+    // 首次打开时读取记录和机器筛选选项。
+    void Promise.all([load(), loadRecordMachines()])
   })
-  return { ...request, filters, applied, machines, page, stale, revision, load, search, reset }
+  return {
+    ...request,
+    filters,
+    applied,
+    machines,
+    page,
+    stale,
+    revision,
+    load,
+    search,
+    reset,
+  }
 }
