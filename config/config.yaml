@@ -48,7 +48,7 @@ machine:
 
 # Modbus RTU 串口参数与机器到 DI 通道的绑定关系。
 io:
-  modbus_serial_port: COM6  # Modbus RTU 串口号
+  modbus_serial_port: COM8  # Modbus RTU 串口号
   modbus_baudrate: 115200  # 波特率
   modbus_parity: N  # 校验方式
   modbus_stopbits: 1  # 停止位数量

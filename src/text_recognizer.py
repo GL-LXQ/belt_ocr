@@ -35,6 +35,18 @@ logger = logging.getLogger(__name__)
 MAX_OCR_FRAME_COUNT = 24
 
 
+def normalize_text(text: str) -> str:
+    """清洗 OCR 文字，只保留英文字母和数字并统一为大写。
+
+    Args:
+        text: OCR 模型返回的原始文字。
+
+    Returns:
+        清洗后的大写文字，可能为空字符串。
+    """
+    return re.sub(r"[^A-Za-z0-9]", "", text).upper()
+
+
 def select_frame_indices(
     frame_count: int,
     max_frames: int = MAX_OCR_FRAME_COUNT,
@@ -857,7 +869,7 @@ class TextRecognizer:
     ]:
         """按 20、8、3、2 字符类别选出最终文字、原始置信度及证据图片。
 
-        处理规则：先将文字统一转成大写，并去掉所有空白。
+        处理规则：先清洗文字，只保留英文字母和数字并统一转成大写。
         20 字符不限制格式；3、2 字符必须全部是数字；8 字符必须是前 7 位数字加 1 位字母。
         20、3、2 字符各选置信度最高的一条；8 字符先去重并过滤低置信度候选，
         再按连续编号规则选择。
@@ -906,13 +918,16 @@ class TextRecognizer:
         frames_by_id = {frame.frame_id: frame for frame in frames}
         cycle_id = frames[0].cycle_id if frames else None
 
-        # 收集 OCR 文字，并按去空白后的字符数分为 20、8、3、2 四类。
+        # 收集 OCR 文字，并按规范化后的字符数分为 20、8、3、2 四类。
         candidates_by_length: defaultdict[int, list[dict]] = defaultdict(list)
         for frame_result in frame_results:
             for block in frame_result["blocks"]:
                 for line in block["lines"]:
-                    # 将 OCR 文字转为大写并删除所有空白。
-                    recognized_text = re.sub(r"\s+", "", line["text"].upper())
+                    # 清洗 OCR 文字并统一转换为大写。
+                    recognized_text = normalize_text(line["text"])
+                    if not recognized_text:
+                        continue
+
                     character_length = len(recognized_text)
                     if character_length not in (20, 8, 3, 2):
                         continue
@@ -1100,7 +1115,7 @@ class TextRecognizer:
         Returns:
             返回示例：
                 [{
-                    "recognized_text": "2926215C",  # 大写且无空白的正式识别文字
+                    "recognized_text": "2926215C",  # 仅含英文字母和数字的正式识别文字
                     "confidence": 0.95,  # 该行的识别置信度
                     "frame_id": "capture-1",  # 来源图片编号
                 }]
@@ -1134,7 +1149,7 @@ class TextRecognizer:
         Returns:
             返回示例：
                 [{
-                    "recognized_text": "2926215C",  # 大写且无空白的正式识别文字
+                    "recognized_text": "2926215C",  # 仅含英文字母和数字的正式识别文字
                     "confidence": 0.95,  # 该行的识别置信度
                     "frame_id": "capture-1",  # 来源图片编号
                 }]

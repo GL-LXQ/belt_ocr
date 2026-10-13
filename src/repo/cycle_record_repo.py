@@ -16,7 +16,7 @@ class CycleRecord:
     cycle_id: str  # 周期编号
     start_time: str  # 本轮开始时间
     finish_time: str  # 本轮周期结束时间
-    recognized_lines: tuple[str, ...]  # 大写且去除所有空白的正式识别文字
+    recognized_lines: tuple[str, ...]  # 仅含英文字母和数字的正式识别文字
     final_frequency_hz: float | None  # 最终频率
     measurement_frequencies: tuple[dict, ...]  # 频率明细
     evidence_directory: Path  # 本轮证据图片目录
