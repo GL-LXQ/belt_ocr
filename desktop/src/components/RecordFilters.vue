@@ -129,13 +129,12 @@ const ALL_FILTER_OPTION = '__all__'
         </ElFormItem>
       </div>
       <div class="filter-actions">
-        <ElButton class="filter-reset-button" @click="emit('reset')">
+        <ElButton @click="emit('reset')">
           <ElIcon aria-hidden="true"><Refresh /></ElIcon>
           重置
         </ElButton>
         <ElButton
           native-type="submit"
-          type="primary"
           :icon="Search"
           :loading="loading"
           :aria-busy="Boolean(loading)"

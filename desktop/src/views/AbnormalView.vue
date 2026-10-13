@@ -431,12 +431,11 @@ watch(
           </ElFormItem>
         </div>
         <div class="filter-actions">
-          <ElButton class="filter-reset-button" @click="reset">
+          <ElButton @click="reset">
             <ElIcon aria-hidden="true"><Refresh /></ElIcon>
             重置
           </ElButton>
           <ElButton
-            type="primary"
             native-type="submit"
             :icon="Search"
             :loading="loading"

@@ -120,6 +120,73 @@ async def test_shutdown_and_late_events_are_fifo_and_queue_drains(tmp_path: Path
 
 
 @pytest.mark.asyncio
+async def test_event_error_clears_payload_before_setting_acknowledgement(
+    tmp_path: Path,
+) -> None:
+    machine = make_machine(make_config(tmp_path), FakeDatabase())
+    cycle = make_cycle()
+    cycle_context = CycleContext(cycle, capture_result_pending=True)
+    machine.cycle_contexts[cycle.cycle_id] = cycle_context
+
+    async def raise_event_error(event: RuntimeEvent) -> None:
+        raise RuntimeError("事件处理失败")
+
+    machine.process_event = raise_event_error
+    acknowledgement = asyncio.get_running_loop().create_future()
+    event = RuntimeEvent(
+        EventType.CAPTURE_COMPLETED,
+        "machine-1",
+        cycle.cycle_id,
+        acknowledgement=acknowledgement,
+    )
+    worker = asyncio.create_task(machine.listen_events())
+    await machine.queue.put(event)
+
+    with pytest.raises(RuntimeError, match="事件处理失败"):
+        await worker
+
+    await machine.queue.join()
+    assert not cycle_context.capture_result_pending
+    with pytest.raises(RuntimeError, match="事件处理失败"):
+        acknowledgement.result()
+
+
+@pytest.mark.asyncio
+async def test_event_cancellation_clears_payload_and_cancels_acknowledgement(
+    tmp_path: Path,
+) -> None:
+    machine = make_machine(make_config(tmp_path), FakeDatabase())
+    cycle = make_cycle()
+    cycle_context = CycleContext(cycle, capture_result_pending=True)
+    machine.cycle_contexts[cycle.cycle_id] = cycle_context
+    processing_started = asyncio.Event()
+
+    async def wait_for_cancellation(event: RuntimeEvent) -> None:
+        processing_started.set()
+        await asyncio.Future()
+
+    machine.process_event = wait_for_cancellation
+    acknowledgement = asyncio.get_running_loop().create_future()
+    event = RuntimeEvent(
+        EventType.CAPTURE_COMPLETED,
+        "machine-1",
+        cycle.cycle_id,
+        acknowledgement=acknowledgement,
+    )
+    worker = asyncio.create_task(machine.listen_events())
+    await machine.queue.put(event)
+    await processing_started.wait()
+
+    worker.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await worker
+
+    await machine.queue.join()
+    assert not cycle_context.capture_result_pending
+    assert acknowledgement.cancelled()
+
+
+@pytest.mark.asyncio
 async def test_late_ocr_after_shutdown_can_commit_normally(tmp_path: Path) -> None:
     config = make_config(tmp_path)
     database = FakeDatabase()

@@ -616,20 +616,17 @@ code,
   margin-left: auto;
   flex: none;
 }
-.filter-reset-button {
+/* 筛选栏的重置与查询按钮使用同一套轻量样式。 */
+.filter-actions > .el-button {
   color: var(--el-text-color-secondary);
   background: transparent;
   border: 0;
 }
-.filter-reset-button:hover,
-.filter-reset-button:focus-visible {
+.filter-actions > .el-button:hover,
+.filter-actions > .el-button:focus-visible {
   color: var(--el-text-color-primary);
   background: #f6f8fb;
   border: 0;
-}
-.filter-actions > .el-button--primary {
-  min-width: 72px;
-  border-radius: 9px;
 }
 /* 宽筛选栏将条件组压缩到同一行，控件宽度随可用空间收缩。 */
 @container (min-width: 960px) {
