@@ -75,21 +75,20 @@ function updateHistoryRowHeight() {
   const container = historyResults.value
   const table = container?.querySelector<HTMLElement>('.history-table')
   const header = table?.querySelector<HTMLElement>('.el-table__header-wrapper')
-  const footer = container?.querySelector<HTMLElement>('.results-footer')
-  if (!container || !table || !header || !footer) return
+  const resultsMain = container?.querySelector<HTMLElement>('.results-main')
+  if (!container || !table || !header || !resultsMain) return
   if ((data.value?.records.length ?? 0) < 20) {
     table.style.removeProperty('--history-row-height')
     return
   }
-  const styles = getComputedStyle(container)
-  const availableHeight =
-    container.clientHeight -
-    header.offsetHeight -
-    footer.offsetHeight -
-    parseFloat(styles.paddingTop) -
-    parseFloat(styles.paddingBottom)
+  const availableHeight = resultsMain.clientHeight - header.offsetHeight
   if (availableHeight <= 0) return
-  table.style.setProperty('--history-row-height', `${Math.max(32, availableHeight / 20)}px`)
+  // 按结果区剩余高度分配 20 行，并保留表格控件所需的最小空间。
+  const minimumHistoryRowHeight = 24
+  table.style.setProperty(
+    '--history-row-height',
+    `${Math.max(minimumHistoryRowHeight, availableHeight / 20)}px`,
+  )
 }
 /**
  * 生成未选中证据图片的清理失败提示。
@@ -777,7 +776,8 @@ async function copyOcrText() {
 }
 .history-results :deep(.results-main) {
   flex: 1;
-  overflow: hidden;
+  min-height: 0;
+  overflow: auto;
 }
 .history-results :deep(.results-body),
 .history-results :deep(.results-content) {
@@ -837,6 +837,8 @@ async function copyOcrText() {
 .history-results :deep(.history-status .el-tag) {
   border: 0;
   border-radius: 999px;
+  height: 24px;
+  line-height: 22px;
   font-size: 12px;
 }
 .history-results :deep(.history-status .el-tag::before) {
@@ -848,7 +850,9 @@ async function copyOcrText() {
   content: '';
 }
 .history-results :deep(.history-view-button) {
-  padding: 4px 8px;
+  height: 24px;
+  min-height: 24px;
+  padding: 2px 8px;
 }
 /* 详情标题和底部操作固定，卡片正文在同一区域滚动。 */
 :global(.el-dialog.history-record-dialog) {

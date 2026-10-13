@@ -266,6 +266,10 @@ code,
   min-width: 0;
   min-height: 100dvh;
 }
+.history-workspace {
+  height: 100dvh;
+  min-height: 0;
+}
 .main-content {
   width: 100%;
   padding: 18px 24px 24px;
@@ -275,7 +279,8 @@ code,
   display: flex;
   flex-direction: column;
   min-height: 0;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 .history-main-content > .route-viewport {
   display: flex;

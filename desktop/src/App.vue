@@ -350,7 +350,10 @@ onBeforeUnmount(() => {
     <ElContainer
       direction="vertical"
       class="workspace"
-      :class="{ 'realtime-workspace': realtimeLayout }"
+      :class="{
+        'realtime-workspace': realtimeLayout,
+        'history-workspace': route.path === '/history',
+      }"
     >
       <ElMain id="main-content" class="main-content" :class="{ 'history-main-content': route.path === '/history' }">
         <header class="page-heading">
