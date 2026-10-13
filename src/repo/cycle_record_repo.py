@@ -912,11 +912,13 @@ class CycleRecordRepo:
         with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
-                "SELECT DISTINCT record.machine_id, "
-                "COALESCE(machine.machine_name, record.machine_id) AS machine_name "
-                "FROM cycle_records AS record "
-                "LEFT JOIN machine ON CAST(machine.id AS TEXT) = record.machine_id "
-                "ORDER BY machine_name, record.machine_id"
+                "WITH historical_machines AS ("
+                "SELECT DISTINCT machine_id FROM cycle_records"
+                ") SELECT history.machine_id, "
+                "COALESCE(machine.machine_name, history.machine_id) AS machine_name "
+                "FROM historical_machines AS history "
+                "LEFT JOIN machine ON CAST(machine.id AS TEXT) = history.machine_id "
+                "ORDER BY machine_name, history.machine_id"
             ).fetchall()
         return [dict(row) for row in rows]
 
