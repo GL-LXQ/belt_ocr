@@ -242,8 +242,12 @@ class MachineRuntime:
                     if event.acknowledgement is not None:
                         event.acknowledgement.cancel()
                 else:
-                    # 处理当前事件。
-                    await self.handle_event(event)
+                    try:
+                        # 处理当前事件。
+                        await self.process_event(event)
+                    finally:
+                        # 清除当前事件的图片占用标志。
+                        self.discard_event_payload(event)
 
                     # 通知等待方本次事件已处理完成。
                     if event.acknowledgement is not None:
@@ -736,21 +740,6 @@ class MachineRuntime:
         timeout_task = cycle_context.deadline_tasks.get(EventType.CYCLE_TIMEOUT)
         if timeout_task is not None:
             timeout_task.cancel()
-
-    async def handle_event(self, event: RuntimeEvent) -> None:
-        """处理周期事件，并清除该事件的图片占用标志。
-
-        Args:
-            event: 带有机器与周期编号的业务事件。
-
-        Returns:
-            返回示例：
-                None  # 事件已处理，不再等待读取其中的图片
-        """
-        try:
-            await self.process_event(event)
-        finally:
-            self.discard_event_payload(event)
 
     async def process_event(self, event: RuntimeEvent) -> None:
         """按事件类型处理机器信号和周期数据，并检查本轮是否完成。

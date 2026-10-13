@@ -2,7 +2,17 @@
 import { computed, onActivated, onDeactivated, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import type { DropdownInstance } from 'element-plus'
-import { ArrowDown, Calendar, CircleCheck, CopyDocument, Cpu, Document, Refresh, Search } from '@element-plus/icons-vue'
+import {
+  ArrowDown,
+  Calendar,
+  CircleCheck,
+  CopyDocument,
+  Cpu,
+  Document,
+  Refresh,
+  Search,
+  View,
+} from '@element-plus/icons-vue'
 import { invoke } from '@tauri-apps/api/core'
 import { api, query, errorText } from '../lib/api'
 import { formatDate } from '../lib/format'
@@ -572,6 +582,7 @@ watch(
               <ElButton
                 text
                 type="primary"
+                :icon="View"
                 class="abnormal-view-button"
                 :disabled="loading || stale"
                 :aria-label="`查看异常事件 ${event.abnormal_event_id}`"

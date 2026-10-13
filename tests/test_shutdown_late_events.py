@@ -102,7 +102,7 @@ async def test_shutdown_and_late_events_are_fifo_and_queue_drains(tmp_path: Path
     async def record_event(event: RuntimeEvent) -> None:
         handled_events.append(event.event_type)
 
-    machine.handle_event = record_event
+    machine.process_event = record_event
     worker = asyncio.create_task(machine.listen_events())
     await machine.queue.put(RuntimeEvent(EventType.SHUTDOWN, "machine-1"))
     await machine.queue.put(RuntimeEvent(EventType.CAPTURE_COMPLETED, "machine-1", "cycle-1"))

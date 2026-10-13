@@ -15,6 +15,7 @@ import {
   EditPen,
   Loading,
   Postcard,
+  View,
   WarningFilled,
 } from '@element-plus/icons-vue'
 import { api, errorText } from '../lib/api'
@@ -370,6 +371,7 @@ async function copyOcrText() {
               ><ElButton
                 text
                 type="primary"
+                :icon="View"
                 class="history-view-button"
                 :aria-label="`查看周期 ${item.cycle_id}`"
                 :disabled="loading || stale"
