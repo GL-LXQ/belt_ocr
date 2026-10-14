@@ -34,6 +34,7 @@ class AppConfig:
     evidence_directory: Path  # 证据图片根目录
     mvs_development_directory: Path  # MVS SDK 开发目录
     capture_window_ms: int = 1000  # 单轮采集窗口，毫秒
+    capture_target_frame_count: int = 120  # 单轮自动停止的目标有效帧数
     camera_timeout_ms: int = 50  # 单次取帧超时，毫秒
     camera_pixel_format: str | None = None  # 公共相机像素格式
     camera_exposure_time_us: float | None = None  # 公共相机曝光时间，微秒
@@ -83,7 +84,7 @@ class AppConfig:
 
         # 列出必须为正数的期限、间隔和容量参数名。
         positive_parameters = (
-            "capture_window_ms", "camera_timeout_ms",
+            "capture_window_ms", "capture_target_frame_count", "camera_timeout_ms",
             "frequency_interval_ms",
             "ocr_result_timeout_ms",
             "max_cycle_open_ms", "event_queue_capacity",

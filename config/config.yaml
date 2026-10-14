@@ -14,6 +14,7 @@ camera:
   mvs_dll_directory: null  # SDK 动态库目录，省略时查找 Windows 公共 MVS Runtime
 
   capture_window_ms: 1000  # 单轮采集窗口，毫秒
+  capture_target_frame_count: 120  # 单轮自动停止的目标有效帧数
   camera_timeout_ms: 50  # 单次取帧超时，毫秒
 
   # 每次打开相机后写入的公共运行参数。
