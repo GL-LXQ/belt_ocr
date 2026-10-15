@@ -13,6 +13,7 @@ def create_text_filter_repository(tmp_path: Path) -> CycleRecordRepo:
     records = {
         "cycle-one": [
             "ABC",
+            "ABC123456789012345",
             "12345678",
             "A" * 9,
             "B" * 16,
@@ -63,7 +64,13 @@ def test_text_and_length_must_match_the_same_line(tmp_path: Path) -> None:
 
     assert get_cycle_ids(repository, text_query="ABC", text_length=8) == ["cycle-two"]
     assert get_cycle_ids(repository, text_query="ABC", text_length=3) == ["cycle-one"]
-    assert get_cycle_ids(repository, text_query="ABC", text_length="long") == []
+    assert get_cycle_ids(repository, text_query="ABC", text_length="long") == ["cycle-one"]
+    assert get_cycle_ids(
+        repository,
+        text_query="12345678",
+        text_match_mode="contains",
+        text_length="long",
+    ) == ["cycle-one"]
     assert get_cycle_ids(repository, text_query="A" * 9, text_length="long") == ["cycle-one"]
     assert get_cycle_ids(repository, text_query="B" * 16, text_length="long") == ["cycle-one"]
     assert get_cycle_ids(repository, text_query="C" * 18, text_length="long") == ["cycle-one"]
