@@ -916,32 +916,6 @@ describe('机器页面工作流', () => {
 })
 
 describe('配置页面工作流', () => {
-  it('校验只发送可编辑字段，保留脏草稿并显示后端字段错误', async () => {
-    respond = (url) => {
-      if (url.pathname === '/api/v1/machines') return createResponse({ machines: [machine] })
-      if (url.pathname === '/api/v1/configuration/validate')
-        return createFailure('频率下限必须小于上限', 400, 'minimum_frequency_hz')
-      return createResponse({ settings, revision: 'revision-1' })
-    }
-    const wrapper = mountPage(ConfigurationView)
-    await flushPromises()
-    expect(getButton(wrapper, '保存配置').attributes('disabled')).toBeDefined()
-    await wrapper.get('#minimum_frequency_hz').setValue('200')
-    await wrapper.get('#camera_exposure_time_us').setValue('')
-    await getButton(wrapper, '校验配置').trigger('click')
-    await flushPromises()
-    const validation = requests.find((request) => request.url.pathname.endsWith('/validate'))!
-    const body = JSON.parse(validation.options.body as string)
-    expect(validation.options.method).toBe('POST')
-    expect(body.settings.minimum_frequency_hz).toBe(200)
-    expect(body.settings.camera_exposure_time_us).toBeNull()
-    expect(body.settings).not.toHaveProperty('database_path')
-    expect(body).not.toHaveProperty('revision')
-    expect(requests.some((request) => request.options.method === 'PUT')).toBe(false)
-    expect(wrapper.get('#minimum_frequency_hz').attributes('aria-invalid')).toBe('true')
-    expect(wrapper.text()).toContain('有未保存修改')
-  })
-
   it('非有限配置显示原始文字，未修正时原样提交，修正后保存真实数值', async () => {
     respond = (url, options) => {
       if (url.pathname === '/api/v1/machines') return createResponse({ machines: [machine] })

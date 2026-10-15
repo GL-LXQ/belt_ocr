@@ -13,7 +13,6 @@ import {
   DocumentChecked,
   Check,
   RefreshLeft,
-  CircleCheck,
   Lock,
   Camera,
   Connection,
@@ -120,7 +119,7 @@ const baseline = ref('')
 const machines = ref<Machine[]>([])
 const invalidFields = ref<{ field: string; raw_value: string; message: string }[]>([])
 const loading = ref(false)
-const pendingOperation = ref<'save' | 'validate' | null>(null)
+const pendingOperation = ref<'save' | null>(null)
 const saving = computed(() => pendingOperation.value !== null)
 const error = ref('')
 const fieldError = ref('')
@@ -248,39 +247,37 @@ function updateChannel(id: string, value: string) {
   if (inputWasFocused) void nextTick(() => document.getElementById(inputId)?.focus())
 }
 /**
- * 向后端校验或带版本保存可编辑配置。
- * Args: save: true 保存，false 仅校验。
+ * 向后端保存可编辑配置并执行完整校验。
+ * Args: 无。
  * Returns: Promise<void>；显示成功、字段错误或版本冲突。
  */
-async function submit(save: boolean) {
+async function submit() {
   // 禁止重复操作，并清除上次字段错误和提示。
   if (saving.value) return
-  pendingOperation.value = save ? 'save' : 'validate'
+  pendingOperation.value = 'save'
   error.value = ''
   fieldError.value = ''
   message.value = ''
   try {
-    // 校验时只发送草稿，保存时同时发送读取到的版本。
+    // 保存时提交草稿和读取到的版本，由后端完成完整校验。
     const result = await api<{ settings: Configuration; revision?: string }>(
-      save ? '/configuration' : '/configuration/validate',
+      '/configuration',
       {
-        method: save ? 'PUT' : 'POST',
+        method: 'PUT',
         body: JSON.stringify({
           settings: draft.value,
-          ...(save ? { revision: revision.value } : {}),
+          revision: revision.value,
         }),
       },
     )
-    if (save) {
-      // 用已保存配置重新建立草稿和修改比较内容。
-      settings.value = result.settings
-      revision.value = result.revision || revision.value
-      draft.value = structuredClone(
-        Object.fromEntries(Object.entries(result.settings).filter(([key]) => editable.has(key))),
-      )
-      baseline.value = JSON.stringify(draft.value)
-      message.value = '配置已保存，下次启动监测时生效。'
-    } else message.value = '配置校验通过，尚未写入文件。'
+    // 用已保存配置重新建立草稿和修改比较内容。
+    settings.value = result.settings
+    revision.value = result.revision || revision.value
+    draft.value = structuredClone(
+      Object.fromEntries(Object.entries(result.settings).filter(([key]) => editable.has(key))),
+    )
+    baseline.value = JSON.stringify(draft.value)
+    message.value = '配置已保存，下次启动监测时生效。'
   } catch (failure) {
     // 显示字段错误或版本冲突，保留当前草稿。
     error.value = errorText(failure)
@@ -341,7 +338,7 @@ onActivated(() => {
         label-width="112px"
         :disabled="saving"
         :aria-busy="saving"
-        @submit.prevent="submit(true)"
+        @submit.prevent="submit()"
       >
         <div class="configuration-sections">
           <section
@@ -502,14 +499,6 @@ onActivated(() => {
           <div class="inline-actions">
             <ElButton :icon="RefreshLeft" :disabled="saving" @click="requestReload"
               >重新读取</ElButton
-            >
-            <ElButton
-              :icon="CircleCheck"
-              :loading="pendingOperation === 'validate'"
-              :aria-busy="pendingOperation === 'validate'"
-              :disabled="saving"
-              @click="submit(false)"
-              >{{ pendingOperation === 'validate' ? '正在校验' : '校验配置' }}</ElButton
             >
             <ElButton
               type="primary"

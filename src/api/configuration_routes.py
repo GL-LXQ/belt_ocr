@@ -9,7 +9,7 @@ from pydantic import JsonValue
 from starlette.responses import JSONResponse
 
 from src.config_util import AppConfig
-from src.api.models import ApiResult, ConfigurationInput, ConfigurationSaveInput
+from src.api.models import ApiResult, ConfigurationSaveInput
 from src.api.responses import make_response
 from src.result import Result
 from src.exceptions import ConfigurationServiceError, MachineServiceError
@@ -67,7 +67,7 @@ def make_configuration_response(result: Result, failure_status: int = 400) -> JS
 
 
 def create_configuration_router() -> APIRouter:
-    """创建复用应用共享服务的三个配置接口。
+    """创建复用应用共享服务的两个配置接口。
 
     Args:
         无外部参数。
@@ -102,35 +102,6 @@ def create_configuration_router() -> APIRouter:
         except ConfigurationServiceError as error:
             configuration_result = Result.error(str(error), data={"field": error.field})
         return make_configuration_response(configuration_result)
-
-    @router.post("/configuration/validate", response_model=ApiResult[JsonValue])
-    async def validate_configuration(configuration_input: ConfigurationInput, request: Request):
-        """复用现有配置校验，返回字段定位错误。
-
-        Args:
-            configuration_input: 待校验的可编辑配置字段。
-            request: 当前已认证请求。
-
-        Returns:
-            JSONResponse({
-                "success": True,  # 校验通过
-                "data": None,  # 无附加数据
-                "message": "",  # 操作提示
-            })
-        """
-        # 在线程中查询机器并校验草稿，转换预期服务错误。
-        try:
-            await asyncio.to_thread(
-                request.app.state.configuration_service.validate_configuration,
-                configuration_input.settings,
-                request.app.state.machine_service.list_machines,
-            )
-            validation_result = Result.ok()
-        except ConfigurationServiceError as error:
-            validation_result = Result.error(str(error), data={"field": error.field})
-        except MachineServiceError as error:
-            validation_result = Result.error(f"无法校验机器与 DI 绑定：{error}")
-        return make_response(validation_result)
 
     @router.put("/configuration", response_model=ApiResult[JsonValue])
     async def save_configuration(configuration_input: ConfigurationSaveInput, request: Request):

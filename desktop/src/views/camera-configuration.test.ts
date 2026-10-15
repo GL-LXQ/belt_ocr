@@ -90,10 +90,6 @@ describe('相机采集精简', () => {
     // 可见字段可以修改，隐藏字段保留原有类型和值。
     await wrapper.get('#camera_exposure_time_us').setValue('160')
     await wrapper.get('#camera_gain').setValue('1.5')
-    await getButton('校验配置').trigger('click')
-    await flushPromises()
-    const validation = vi.mocked(api).mock.calls.at(-1)!
-    expect(JSON.parse(validation[1]!.body as string).settings).toMatchObject(hidden)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     const save = vi.mocked(api).mock.calls.find(([, options]) => options?.method === 'PUT')!
@@ -104,13 +100,9 @@ describe('相机采集精简', () => {
     expect(settings).toMatchObject(hidden)
     expect(wrapper.text()).toContain('已与配置同步')
 
-    // 重新读取和再次校验继续保留隐藏值。
+    // 重新读取后继续保留已保存的隐藏值。
     await getButton('重新读取').trigger('click')
     await flushPromises()
-    await getButton('校验配置').trigger('click')
-    await flushPromises()
-    const revalidation = vi.mocked(api).mock.calls.at(-1)!
-    expect(JSON.parse(revalidation[1]!.body as string).settings).toMatchObject(hidden)
     expect(wrapper.get<HTMLInputElement>('#camera_exposure_time_us').element.value).toBe('160')
   })
 
@@ -119,16 +111,16 @@ describe('相机采集精简', () => {
     await flushPromises()
     await wrapper.get('#camera_exposure_time_us').setValue('')
     await wrapper.get('#camera_gain').setValue('')
-    await getButton('校验配置').trigger('click')
+    await wrapper.get('form').trigger('submit')
     await flushPromises()
-    const validation = vi.mocked(api).mock.calls.at(-1)!
-    expect(JSON.parse(validation[1]!.body as string).settings).toMatchObject({
+    const save = vi.mocked(api).mock.calls.at(-1)!
+    expect(JSON.parse(save[1]!.body as string).settings).toMatchObject({
       camera_exposure_time_us: null,
       camera_gain: null,
     })
     await wrapper.get('#camera_gain').setValue('-1')
     vi.mocked(api).mockRejectedValueOnce(new ApiError('增益不能为负数。', 400, 'camera_gain'))
-    await getButton('校验配置').trigger('click')
+    await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(wrapper.get('#camera_gain').attributes('aria-invalid')).toBe('true')
     expect(wrapper.get<HTMLInputElement>('#camera_gain').element.value).toBe('-1')
@@ -142,7 +134,7 @@ describe('相机采集精简', () => {
     vi.mocked(api).mockRejectedValueOnce(
       new ApiError('启用相机频闪时必须配置 camera_line_source。', 400, 'camera_line_source'),
     )
-    await getButton('校验配置').trigger('click')
+    await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(wrapper.get('.configuration-footer [role="alert"]').text()).toContain(
       '启用相机频闪时必须配置 camera_line_source。',

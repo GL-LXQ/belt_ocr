@@ -266,30 +266,16 @@ describe('真实操作状态与轻量动效', () => {
     expect(wrapper.get('.frequency-value').text()).toContain('61.25')
   })
 
-  it('校验与保存各自显示真实待处理状态，成功消息只在接口完成后出现', async () => {
+  it('保存显示真实待处理状态，成功消息只在接口完成后出现', async () => {
     const wrapper = mountPage(ConfigurationView)
     await flushPromises()
     await wrapper.get('#modbus_serial_port').setValue('COM8')
-    const validate = createDeferred<unknown>()
-    vi.mocked(api).mockImplementationOnce(() => validate.promise)
-    await getButton(wrapper, '校验配置').trigger('click')
-    expect(getButton(wrapper, '正在校验').attributes('aria-busy')).toBe('true')
-    expect(getButton(wrapper, '保存配置').attributes('aria-busy')).toBe('false')
-    expect(wrapper.find('.configuration-messages .el-alert--success').exists()).toBe(false)
-    validate.resolve({ settings: { ...settings, modbus_serial_port: 'COM8' } })
-    await flushPromises()
-    expect(wrapper.get('.configuration-messages .el-alert--success').text()).toBe(
-      '配置校验通过，尚未写入文件。',
-    )
-    expect(wrapper.get('.configuration-messages .el-tag').text()).toBe('有未保存修改')
-
-    // 新保存立即清除旧校验结果，失败保留草稿并恢复再次操作。
     const save = createDeferred<unknown>()
     vi.mocked(api).mockImplementationOnce(() => save.promise)
     await wrapper.get('form').trigger('submit')
     expect(getButton(wrapper, '正在保存').attributes('aria-busy')).toBe('true')
-    expect(getButton(wrapper, '校验配置').attributes('aria-busy')).toBe('false')
     expect(wrapper.find('.configuration-messages .el-alert--success').exists()).toBe(false)
+    // 保存进行期间禁止重复提交，失败保留草稿并恢复再次操作。
     await wrapper.get('form').trigger('submit')
     expect(
       vi.mocked(api).mock.calls.filter(([, options]) => options?.method === 'PUT'),

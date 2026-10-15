@@ -175,18 +175,17 @@ describe('系统配置分区布局', () => {
     expect(wrapper.find('[role="status"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('待接入')
 
-    // 修改真实参数后，校验与保存仍只提交原有配置字段。
+    // 修改真实参数后只提交保存请求，并只发送可编辑配置字段。
     await wrapper.get('#modbus_serial_port').setValue('COM8')
     const { database_path, deployment_option, ...editableSettings } = settings
-    for (const label of ['校验配置', '保存配置']) {
-      await getButton(label).trigger('click')
-      await flushPromises()
-      const request = vi.mocked(api).mock.calls.at(-1)!
-      expect(JSON.parse(request[1]!.body as string).settings).toEqual({
-        ...editableSettings,
-        modbus_serial_port: 'COM8',
-      })
-    }
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const request = vi.mocked(api).mock.calls.at(-1)!
+    expect(request[1]?.method).toBe('PUT')
+    expect(JSON.parse(request[1]!.body as string).settings).toEqual({
+      ...editableSettings,
+      modbus_serial_port: 'COM8',
+    })
   })
 
   it('参数与通道按内容宽度排列，并采用组件库表单标签', () => {
@@ -210,7 +209,7 @@ describe('系统配置分区布局', () => {
     expect(wrapper.find('.config-icon [tabindex], .config-icon button').exists()).toBe(false)
   })
 
-  it('同步、草稿和校验反馈只集中在底部操作区，原有按钮保持完整', async () => {
+  it('同步、草稿和保存反馈只集中在底部操作区', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
     const footer = wrapper.get('.configuration-footer')
@@ -219,33 +218,16 @@ describe('系统配置分区布局', () => {
     expect(footer.get('.configuration-messages').text()).toBe('已与配置同步')
     expect(footer.findAll('button').map((button) => button.text())).toEqual([
       '重新读取',
-      '校验配置',
       '保存配置',
     ])
 
-    // 校验不会保存草稿，结果与未保存状态保留在同一个操作区。
+    // 保存时执行后端校验，成功后同步页面状态。
     await wrapper.get('#modbus_serial_port').setValue('COM8')
     expect(footer.get('.configuration-messages').text()).toBe('有未保存修改')
-    await getButton('校验配置').trigger('click')
+    await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(footer.get('.el-tag').text()).toBe('有未保存修改')
-    expect(footer.get('[role="status"]').text()).toBe('配置校验通过，尚未写入文件。')
-    expect(getButton('保存配置').attributes('disabled')).toBeUndefined()
-  })
-
-  it('校验只提交原有配置字段，不提交部署参数或版本号', async () => {
-    wrapper = mount(ConfigurationView)
-    await flushPromises()
-    await getButton('校验配置').trigger('click')
-    await flushPromises()
-    const validation = vi.mocked(api).mock.calls.at(-1)!
-    expect(validation[0]).toBe('/configuration/validate')
-    const body = JSON.parse(validation[1]!.body as string)
-    expect(body.settings.camera_strobe_enabled).toBeNull()
-    expect(body.settings).not.toHaveProperty('database_path')
-    expect(body.settings).not.toHaveProperty('deployment_option')
-    expect(body).not.toHaveProperty('revision')
-    expect(vi.mocked(api).mock.calls.some(([, options]) => options?.method === 'PUT')).toBe(false)
+    expect(footer.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
+    expect(footer.get('.el-tag').text()).toBe('已与配置同步')
   })
 
   it('机器通道保留长名称、新机器空绑定与已移除机器的原绑定', async () => {
@@ -263,15 +245,15 @@ describe('系统配置分区布局', () => {
 
     // 修改新增机器的绑定时保留其他通道，尤其是当前机器列表以外的绑定。
     await wrapper.get('[aria-label="机器 2 DI 通道"]').setValue('3')
-    await getButton('校验配置').trigger('click')
+    await wrapper.get('form').trigger('submit')
     await flushPromises()
-    const validation = vi.mocked(api).mock.calls.at(-1)!
-    expect(JSON.parse(validation[1]!.body as string).settings.io_machine_channels).toEqual({
+    const save = vi.mocked(api).mock.calls.at(-1)!
+    expect(JSON.parse(save[1]!.body as string).settings.io_machine_channels).toEqual({
       '1': 0,
       '2': 3,
       '88': 7,
     })
-    expect(wrapper.text()).toContain('有未保存修改')
+    expect(wrapper.text()).toContain('已与配置同步')
   })
 
   it('读取到异常 DI 数值时保留原文并标记控件，修正后移除错误标记', async () => {

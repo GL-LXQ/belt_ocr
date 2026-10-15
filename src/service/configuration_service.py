@@ -238,22 +238,6 @@ class ConfigurationService:
             document[section] = deepcopy(document.get(section) or {})
             document[section]["io_machine_channels"] = updated
 
-    def validate_configuration(self, draft: dict, machine_reader: Callable[[], dict]) -> None:
-        """检查草稿是否可保存，不读取设备或写入文件。
-
-        Args:
-            draft: 当前页面草稿。
-            machine_reader: 同步查询当前机器记录的函数。
-
-        Returns:
-            返回示例：
-                None  # 草稿通过运行配置与 DI 校验
-        """
-        # 在配置锁内查询当前机器并校验草稿。
-        with self._lock:
-            machines = machine_reader()["machines"]
-            self.prepare_configuration(draft, machines)
-
     def save_configuration(self, draft: dict, machine_reader: Callable[[], dict], *, expected_revision: str) -> dict:
         """校验草稿并原子替换配置文件，成功后更新最近保存的内容。
 
