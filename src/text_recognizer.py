@@ -866,11 +866,11 @@ class TextRecognizer:
         str | None,
         tuple[float, ...],
     ]:
-        """按 20、8、3、2 字符类别选出最终文字、原始置信度及证据图片。
+        """按长文本、8、3、2 字符类别选出最终文字、原始置信度及证据图片。
 
         处理规则：先清洗文字，只保留英文字母和数字并统一转成大写。
-        20 字符不限制格式；3、2 字符必须全部是数字；8 字符必须是前 7 位数字加 1 位字母。
-        20、3、2 字符各选置信度最高的一条；8 字符先去重并过滤低置信度候选，
+        长文本长度必须大于 8 位且选取最长候选；3、2 字符必须全部是数字；
+        8 字符必须是前 7 位数字加 1 位字母。8 字符先去重并过滤低置信度候选，
         再按连续编号规则选择。
         8 字符最终使用其中置信度最高候选所在的图片作为共同证据。
         某类没有候选、格式不符合要求或置信度不足时，记录人工复核原因。
@@ -882,7 +882,7 @@ class TextRecognizer:
         Returns:
             返回示例：
                 (
-                    ("003",),  # 正式识别文字，按 20、8、3、2 类别排列
+                    ("LONGTEXT",),  # 正式识别文字，按长文本、8、3、2 类别排列
                     (  # 最终证据帧，同一帧只保留一次
                         CycleFrame(
                             cycle_id="session",  # 周期编号
@@ -906,7 +906,7 @@ class TextRecognizer:
                         ),
                     ),
                     (("capture-1",),),  # 与文字逐项对应的证据帧 ID
-                    "没有可靠的 20 位文字",  # 合并后的人工复核原因
+                    "没有可靠的长文本",  # 合并后的人工复核原因
                     (0.95,),  # 与最终文字逐项对应的原始置信度
                 )
         """
@@ -917,8 +917,9 @@ class TextRecognizer:
         frames_by_id = {frame.frame_id: frame for frame in frames}
         cycle_id = frames[0].cycle_id if frames else None
 
-        # 收集 OCR 文字，并按规范化后的字符数分为 20、8、3、2 四类。
+        # 收集 OCR 文字，并按规范化后的字符数分成长文本、8、3、2 四类。
         candidates_by_length: defaultdict[int, list[dict]] = defaultdict(list)
+        long_text_candidates: list[dict] = []
         for frame_result in frame_results:
             for block in frame_result["blocks"]:
                 for line in block["lines"]:
@@ -928,7 +929,15 @@ class TextRecognizer:
                         continue
 
                     character_length = len(recognized_text)
-                    if character_length not in (20, 8, 3, 2):
+                    if character_length > 8:
+                        long_text_candidates.append({
+                            "recognized_text": recognized_text,
+                            "confidence": line.get("confidence"),
+                            "frame_id": frame_result["frame_id"],
+                        })
+                        continue
+
+                    if character_length not in (8, 3, 2):
                         continue
 
                     # 保存正式识别候选、置信度和来源 frame_id。
@@ -947,8 +956,42 @@ class TextRecognizer:
             2: r"[0-9]{2}",
         }
 
-        # 20、3、2 字符类别各选出一条最终文字。
-        for character_length in (20, 3, 2):
+        # 检查长文本候选的置信度是否有效。
+        for candidate in long_text_candidates:
+            confidence = candidate["confidence"]
+            confidence_is_usable = (
+                not isinstance(confidence, bool)
+                and isinstance(confidence, (int, float))
+                and math.isfinite(confidence)
+            )
+            if not confidence_is_usable:
+                raise OCRProcessingError("长文本置信度不是有限数值")
+
+        # 过滤低置信度长文本，并优先选择字符数最长、置信度最高的一条。
+        reliable_long_text_candidates = [
+            candidate
+            for candidate in long_text_candidates
+            if candidate["confidence"] >= minimum_confidence
+        ]
+        if not reliable_long_text_candidates:
+            logger.debug(
+                "长文本没有可靠候选，人工复核",
+                extra={"cycle_id": cycle_id},
+            )
+            review_reasons.append("没有可靠的长文本")
+        else:
+            best_long_text_candidate = max(
+                reliable_long_text_candidates,
+                key=lambda candidate: (
+                    len(candidate["recognized_text"]),
+                    candidate["confidence"],
+                ),
+            )
+            best_long_text_candidate["evidence_frame_id"] = best_long_text_candidate["frame_id"]
+            selected_candidates.append(best_long_text_candidate)
+
+        # 3 字符和 2 字符类别各选出一条最终文字。
+        for character_length in (3, 2):
             candidates = candidates_by_length.get(character_length, [])
 
             # 当前类别没有候选时记录复核原因。
@@ -961,7 +1004,7 @@ class TextRecognizer:
                 review_reasons.append(f"没有可靠的 {character_length} 位文字")
                 continue
 
-            # 20 字符候选不限制格式；3、2 字符候选只保留纯数字。
+            # 3、2 字符候选只保留纯数字。
             pattern = text_patterns.get(character_length)
             if pattern is not None:
                 candidates = [
@@ -1056,15 +1099,16 @@ class TextRecognizer:
                 candidate["evidence_frame_id"] = evidence_frame_id
             selected_candidates.extend(eight_winners)
 
-        # 将最终结果按 20、8、3、2 字符类别排序。
+        # 将最终结果按长文本、8、3、2 字符类别排序。
         category_order = {
-            20: 0,
             8: 1,
             3: 2,
             2: 3,
         }
         selected_candidates.sort(
-            key=lambda candidate: category_order[len(candidate["recognized_text"])]
+            key=lambda candidate: (
+                0 if len(candidate["recognized_text"]) > 8 else category_order[len(candidate["recognized_text"])],
+            )
         )
 
         # 按已排序候选生成正式识别文字。
