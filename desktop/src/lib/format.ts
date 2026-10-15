@@ -67,9 +67,5 @@ export const stageLabels: Record<string, string> = {
  *   '暂无识别结果' // 没有可展示的文字
  */
 export function formatOcrResultText(recognizedLines: string[]) {
-  return (
-    [20, 8, 3, 2]
-      .flatMap((length) => recognizedLines.filter((line) => line.length === length))
-      .join('\n') || '暂无识别结果'
-  )
+  return recognizedLines.join('\n') || '暂无识别结果'
 }

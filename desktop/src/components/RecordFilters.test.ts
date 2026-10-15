@@ -87,10 +87,10 @@ describe('Element Plus 记录筛选', () => {
   it('文字匹配和完整行长度只更新草稿', async () => {
     wrapper.findAllComponents(ElSelect)[2].vm.$emit('update:modelValue', 'exact')
     await wrapper.setProps({ modelValue: { ...emptyFilters(), text_match_mode: 'exact' } })
-    wrapper.findAllComponents(ElSelect)[3].vm.$emit('update:modelValue', '20')
+    wrapper.findAllComponents(ElSelect)[3].vm.$emit('update:modelValue', 'long')
     await flushPromises()
     expect(wrapper.emitted('update:modelValue')!.at(-1)).toEqual([
-      { ...emptyFilters(), text_match_mode: 'exact', text_length: '20' },
+      { ...emptyFilters(), text_match_mode: 'exact', text_length: 'long' },
     ])
     expect(wrapper.emitted('search')).toBeUndefined()
   })

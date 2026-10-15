@@ -9,10 +9,10 @@ describe('实时 OCR 文字展示', () => {
   it('同类多条保留输入顺序，分类展示不修改后端数组', () => {
     const lines = ['12', '1234568A', '123', 'ABCDEFGHIJKLMNOPQRST', '1234567A']
     const original = [...lines]
-    expect(formatOcrResultText(lines)).toBe('ABCDEFGHIJKLMNOPQRST\n1234568A\n1234567A\n123\n12')
+    expect(formatOcrResultText(lines)).toBe(lines.join('\n'))
     expect(lines).toEqual(original)
   })
-  it('与旧界面一致，只展示四种正式类别', () => {
-    expect(formatOcrResultText(['OTHER', 'AB'])).toBe('AB')
+  it('按后端返回顺序展示长文本和其他文字', () => {
+    expect(formatOcrResultText(['OTHER', 'AB'])).toBe('OTHER\nAB')
   })
 })

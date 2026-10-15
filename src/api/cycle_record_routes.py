@@ -35,7 +35,7 @@ def create_cycle_record_router() -> APIRouter:
         end_date: date | None = None,
         text_query: Annotated[str | None, Query(max_length=500)] = None,
         text_match_mode: Literal["contains", "exact"] = "contains",
-        text_length: int | None = None,
+        text_length: Literal["long", "8", "3", "2"] | None = None,
     ):
         """按原有业务规则分页筛选历史和图片管理记录。
 
@@ -49,7 +49,7 @@ def create_cycle_record_router() -> APIRouter:
             end_date: 本地结束日期。
             text_query: 文字查询内容。
             text_match_mode: 包含或精确匹配。
-            text_length: 完整行的位数限制。
+            text_length: long 表示大于 8 位，8、3、2 表示精确长度。
 
         Returns:
             ApiResult(...)  # data 包含 records、page、page_size、total 和 total_pages

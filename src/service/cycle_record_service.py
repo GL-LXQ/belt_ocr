@@ -68,7 +68,7 @@ class CycleRecordService:
         *,
         text_query: str | None = None,
         text_match_mode: str = "contains",
-        text_length: int | None = None,
+        text_length: str | int | None = None,
     ) -> dict:
         """分页读取筛选结果并转换文字与复核字段。
 
@@ -81,7 +81,7 @@ class CycleRecordService:
             end_date: 可选的本地结束日期。
             text_query: 查询文字，入口统一去除空白并转大写。
             text_match_mode: contains 表示包含，exact 表示整行相等。
-            text_length: 被查询行的完整长度，None 表示全部长度。
+            text_length: long 表示大于 8 位，8、3、2 表示精确长度，None 表示全部长度。
 
         Returns:
             返回示例：
@@ -110,9 +110,13 @@ class CycleRecordService:
         if start_date is not None and end_date is not None and start_date > end_date:
             raise CycleRecordServiceError("开始日期不能晚于结束日期。")
 
+        # 将前端传入的精确长度转换为整数。
+        if text_length in ("8", "3", "2"):
+            text_length = int(text_length)
+
         # 检查完整行的文字位数选项。
-        if text_length not in (None, 20, 8, 3, 2):
-            raise CycleRecordServiceError("文字位数无效，请选择全部、20 位、8 位、3 位或 2 位。")
+        if text_length not in (None, "long", 8, 3, 2):
+            raise CycleRecordServiceError("文字位数无效，请选择全部、>8 位、8 位、3 位或 2 位。")
 
         # 将查询词统一为大写且无空白的文字。
         text_query = "".join((text_query or "").split()).upper() or None

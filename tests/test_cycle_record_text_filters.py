@@ -11,7 +11,15 @@ def create_text_filter_repository(tmp_path: Path) -> CycleRecordRepo:
     database_path = tmp_path / "database.sqlite3"
     initialize_database_schema(database_path)
     records = {
-        "cycle-one": ["ABC", "12345678"],
+        "cycle-one": [
+            "ABC",
+            "12345678",
+            "A" * 9,
+            "B" * 16,
+            "C" * 18,
+            "D" * 20,
+            "E" * 22,
+        ],
         "cycle-two": ["ABCDEFGH"],
         "cycle-three": [],
     }
@@ -46,7 +54,7 @@ def test_text_length_filters_without_text_query(tmp_path: Path) -> None:
     repository = create_text_filter_repository(tmp_path)
 
     assert get_cycle_ids(repository, text_length=8) == ["cycle-two", "cycle-one"]
-    assert get_cycle_ids(repository, text_length=20) == []
+    assert get_cycle_ids(repository, text_length="long") == ["cycle-one"]
     assert set(get_cycle_ids(repository)) == {"cycle-one", "cycle-two", "cycle-three"}
 
 
@@ -55,6 +63,12 @@ def test_text_and_length_must_match_the_same_line(tmp_path: Path) -> None:
 
     assert get_cycle_ids(repository, text_query="ABC", text_length=8) == ["cycle-two"]
     assert get_cycle_ids(repository, text_query="ABC", text_length=3) == ["cycle-one"]
+    assert get_cycle_ids(repository, text_query="ABC", text_length="long") == []
+    assert get_cycle_ids(repository, text_query="A" * 9, text_length="long") == ["cycle-one"]
+    assert get_cycle_ids(repository, text_query="B" * 16, text_length="long") == ["cycle-one"]
+    assert get_cycle_ids(repository, text_query="C" * 18, text_length="long") == ["cycle-one"]
+    assert get_cycle_ids(repository, text_query="D" * 20, text_length="long") == ["cycle-one"]
+    assert get_cycle_ids(repository, text_query="E" * 22, text_length="long") == ["cycle-one"]
     assert get_cycle_ids(repository, text_query="ABC") == ["cycle-two", "cycle-one"]
     assert get_cycle_ids(repository, text_query="AB") == ["cycle-two", "cycle-one"]
     assert get_cycle_ids(repository, text_query="ABCDEFGH", text_match_mode="exact") == ["cycle-two"]
@@ -72,4 +86,4 @@ def test_reviewed_lines_are_used_for_length_filter(tmp_path: Path) -> None:
             (json.dumps(["ABCDEFGHIJKLMNOPQRST"]), "cycle-three"),
         )
 
-    assert get_cycle_ids(repository, text_length=20) == ["cycle-three"]
+    assert get_cycle_ids(repository, text_length="long") == ["cycle-three", "cycle-one"]

@@ -120,10 +120,15 @@ const ALL_FILTER_OPTION = '__all__'
           >
             <ElOption :value="ALL_FILTER_OPTION" label="不限长度" />
             <ElOption
-              v-for="length in [20, 8, 3, 2]"
-              :key="length"
-              :value="String(length)"
-              :label="`${length} 位`"
+              v-for="length in [
+                { value: 'long', label: '>8 位' },
+                { value: '8', label: '8 位' },
+                { value: '3', label: '3 位' },
+                { value: '2', label: '2 位' },
+              ]"
+              :key="length.value"
+              :value="length.value"
+              :label="length.label"
             />
           </ElSelect>
         </ElFormItem>
