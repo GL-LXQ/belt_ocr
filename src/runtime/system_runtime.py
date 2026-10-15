@@ -36,14 +36,14 @@ class SystemRuntime:
         self,
         config: AppConfig,
         hardware_lock: HardwareOwnershipLock | None = None,
-        ocr_config_path: Path | None = None,
+        configuration_directory: Path | None = None,
     ) -> None:
         """保存运行配置，创建数据库和运行状态。
 
         Args:
             config: 数据库路径、采集期限和退出参数。
             hardware_lock: 启动准备阶段已经持有的设备锁。
-            ocr_config_path: 可选的独立 OCR 配置文件路径。
+            configuration_directory: 当前运行使用的配置目录。
 
         Returns:
             返回示例：
@@ -59,7 +59,8 @@ class SystemRuntime:
 
         # 创建数据库和共享 OCR 处理器。
         self.database = Database(config)
-        self.text_recognizer = TextRecognizer(ocr_config_path) if ocr_config_path is not None else TextRecognizer()
+        configuration_directory = configuration_directory or Path(__file__).resolve().parents[2] / "config"
+        self.text_recognizer = TextRecognizer(configuration_directory)
 
         # 登记机器运行对象与后台任务列表。
         self.machines: dict[str, MachineRuntime] = {}

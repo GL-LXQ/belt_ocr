@@ -126,23 +126,22 @@ def _serial_number_of(candidate: dict) -> int:
 class TextRecognizer:
     """管理 OCR 进程池的使用，并提供帧筛选、识别和结果整理流程。"""
 
-    def __init__(self, ocr_config_path: Path | None = None, *, ocr_pool: OcrWorkerPool | None = None) -> None:
+    def __init__(self, configuration_directory: Path, *, ocr_pool: OcrWorkerPool | None = None) -> None:
         """初始化 OCR 配置和独立 Worker 进程池。
 
         Args:
-            ocr_config_path: 可选的独立 OCR 配置文件路径。
+            configuration_directory: 当前运行使用的配置目录。
             ocr_pool: 测试可注入受控的 Worker 进程池。
 
         Returns:
             返回示例：
                 None  # OCR 访问控制和进程引用已初始化
         """
-        # 确定本次监测使用的 OCR 配置路径。
-        self.ocr_config_path = ocr_config_path or Path(__file__).resolve().parent / "ocr_pipeline" / "config.yaml"
-        config = load_config(self.ocr_config_path)
+        # 从当前配置目录读取统一配置文件。
+        self.configuration_path = configuration_directory.resolve() / "config.yaml"
+        config = load_config(self.configuration_path)
         self.roi_config = config.roi
-        logging_config = getattr(config, "logging", None)
-        self.frame_debug_enabled = bool(getattr(logging_config, "frame_debug", False))
+        self.frame_debug_enabled = config.diagnostics.enabled
         configure_ocr_frame_debug(self.frame_debug_enabled)
 
         # 复用图像增强器，不在本进程加载 OCR 模型。
@@ -151,7 +150,7 @@ class TextRecognizer:
         # 按配置创建独立 Worker，暂不启动子进程。
         if ocr_pool is None:
             ocr_pool = OcrWorkerPool(
-                self.ocr_config_path,
+                self.configuration_path,
                 worker_count=config.ocr.worker_count,
                 image_batch_size=config.ocr.image_batch_size,
             )

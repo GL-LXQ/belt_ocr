@@ -45,7 +45,6 @@ pub struct LaunchConfig {
     pub arguments: Vec<String>,
     pub working_directory: PathBuf,
     pub config_directory: PathBuf,
-    pub ocr_config_path: PathBuf,
     pub log_directory: PathBuf,
 }
 
@@ -97,7 +96,6 @@ struct Bootstrap<'a> {
     host: &'static str,
     port: u16,
     config_dir: &'a std::path::Path,
-    ocr_config_path: &'a std::path::Path,
     parent_pid: u32,
 }
 
@@ -226,14 +224,15 @@ impl Supervisor {
                 return;
             }
         };
-        if !launch.executable.is_file()
-            || !launch.config_directory.join("config.yaml").is_file()
-            || !launch.ocr_config_path.is_file()
-        {
-            self.finish(false, format!(
-                "缺少 Python/sidecar 或配置。请核对程序 {}、配置目录 {}、OCR 配置 {} 后重新启动应用。",
-                launch.executable.display(), launch.config_directory.display(), launch.ocr_config_path.display()
-            ));
+        if !launch.executable.is_file() || !launch.config_directory.join("config.yaml").is_file() {
+            self.finish(
+                false,
+                format!(
+                    "缺少 Python/sidecar 或配置。请核对程序 {}、配置目录 {} 后重新启动应用。",
+                    launch.executable.display(),
+                    launch.config_directory.display()
+                ),
+            );
             return;
         }
 
@@ -296,7 +295,6 @@ impl Supervisor {
             host: "127.0.0.1",
             port: 0,
             config_dir: &launch.config_directory,
-            ocr_config_path: &launch.ocr_config_path,
             parent_pid: std::process::id(),
         };
         let wrote_bootstrap = input.as_mut().is_some_and(|stdin| {
@@ -555,7 +553,6 @@ mod tests {
              io:\n  modbus_serial_port: COM8\n  io_machine_channels: {}\n",
         )
         .unwrap();
-        std::fs::write(directory.join("ocr.yaml"), "{}").unwrap();
 
         // 使用桌面的同一解释器配置启动真实后端。
         let (executable, virtual_environment_executable) =
@@ -568,7 +565,6 @@ mod tests {
                 arguments: vec!["-m".into(), "src.api".into(), "--desktop".into()],
                 working_directory: project_directory,
                 config_directory: directory.clone(),
-                ocr_config_path: directory.join("ocr.yaml"),
                 log_directory: directory.join("log"),
             }),
             Arc::new(|_| {}),
@@ -620,7 +616,6 @@ mod tests {
             std::env::temp_dir().join(format!("belt-supervisor-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("config.yaml"), "{}").unwrap();
-        std::fs::write(directory.join("ocr.yaml"), "{}").unwrap();
         std::fs::write(directory.join("child.py"), r#"
 import json, os, sys, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -656,7 +651,6 @@ server.shutdown()
                 arguments: vec![directory.join("child.py").to_string_lossy().into_owned()],
                 working_directory: directory.clone(),
                 config_directory: directory.clone(),
-                ocr_config_path: directory.join("ocr.yaml"),
                 log_directory: directory.join("log"),
             }),
             Arc::new(|_| {}),
@@ -694,7 +688,6 @@ server.shutdown()
         let directory = std::env::temp_dir().join(format!("belt-crash-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("config.yaml"), "{}").unwrap();
-        std::fs::write(directory.join("ocr.yaml"), "{}").unwrap();
         let (exit_sender, exit_receiver) = mpsc::channel();
         let supervisor = Supervisor::create(
             Ok(LaunchConfig {
@@ -706,7 +699,6 @@ server.shutdown()
                 ],
                 working_directory: directory.clone(),
                 config_directory: directory.clone(),
-                ocr_config_path: directory.join("ocr.yaml"),
                 log_directory: directory.join("log"),
             }),
             Arc::new(|_| {}),

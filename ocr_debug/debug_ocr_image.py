@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import shutil
 import sys
@@ -143,7 +144,7 @@ def create_engine(
     """加载现有 OCR 配置并创建可复用的 OCR 引擎。
 
     Args:
-        config_path: 可选 OCR 配置路径，默认使用 src/ocr_pipeline/config.yaml。
+        config_path: 可选统一配置文件路径，默认使用 config/config.yaml。
         backend: 可选 OCR 后端替身，测试时用于避免加载真实模型。
 
     Returns:
@@ -151,7 +152,8 @@ def create_engine(
             BeltOCREngine(...)  # 已加载配置且可处理多张图片的引擎
     """
     # 配置路径固定从项目根目录解析，避免受到当前工作目录影响。
-    path = config_path or PROJECT_ROOT / "src" / "ocr_pipeline" / "config.yaml"
+    configured_directory = Path(os.environ.get("BELTVISION_CONFIG_DIR", PROJECT_ROOT / "config"))
+    path = config_path or configured_directory / "config.yaml"
     config = load_config(path)
     return BeltOCREngine(config, backend=backend)
 

@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Annotated, List, Literal, Optional, Union
 
 import yaml
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator, model_validator
 
 
 class OCRConfig(BaseModel):
@@ -307,6 +307,10 @@ class LoggingConfig(BaseModel):
     frame_debug: bool = False
 
 
+class DiagnosticsConfig(BaseModel):
+    enabled: StrictBool = False
+
+
 class GroupingConfig(BaseModel):
     horizontal_overlap_ratio: float = 0.30
     center_x_tolerance_ratio: float = 0.45
@@ -344,6 +348,7 @@ class AppConfig(BaseModel):
     roi: ROIConfig = Field(default_factory=ROIConfig)
     preprocess: PreprocessConfig = Field(default_factory=PreprocessConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    diagnostics: DiagnosticsConfig = Field(default_factory=DiagnosticsConfig)
     grouping: GroupingConfig = Field(default_factory=GroupingConfig)
     filters: FilterConfig = Field(default_factory=FilterConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)

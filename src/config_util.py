@@ -238,6 +238,9 @@ def prepare_configuration_settings(section_settings: dict, configuration_directo
     source_sections: dict[str, str] = {}
     for section_name in ("application", "camera", "ocr", "frequency", "machine", "io"):
         for name, value in (section_settings.get(section_name) or {}).items():
+            # 公共配置只读取 OCR 超时，不展开模型和图像处理参数。
+            if section_name == "ocr" and name != "ocr_result_timeout_ms":
+                continue
             # 同名键跨段落重复时抛出异常并报出两个来源段。
             if name in source_sections:
                 raise ValueError(f"配置项 {name} 同时出现在配置段 {source_sections[name]} 和 {section_name}。")

@@ -400,71 +400,58 @@ mod abnormal_event_log_tests {
 ///         arguments: vec!["-m".into(), "src.api".into(), "--desktop".into()],  // 启动参数
 ///         working_directory: PathBuf::from("D:/project"),  // 后端工作目录
 ///         config_directory: PathBuf::from("D:/project/config"),  // 业务配置目录
-///         ocr_config_path: PathBuf::from("D:/project/src/ocr_pipeline/config.yaml"),  // OCR 配置路径
 ///         log_directory: PathBuf::from("D:/project/log"),  // 正式日志根目录
 ///     })
 ///     Err("...")  // 后端路径或配置解析失败
 fn resolve_launch(app: &tauri::AppHandle) -> Result<LaunchConfig, String> {
     // 开发模式使用仓库专属 Python 3.12；发布模式只运行随包提供的 sidecar。
-    let (
-        executable,
-        virtual_environment_executable,
-        arguments,
-        working_directory,
-        default_config,
-        default_ocr,
-    ) = if cfg!(debug_assertions) {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_path_buf();
-        let (python, virtual_environment_executable) = resolve_development_python(&root)?;
-        let config = root.join("config");
-        let ocr = root.join("src/ocr_pipeline/config.yaml");
-        (
-            python,
-            virtual_environment_executable,
-            vec!["-m".into(), "src.api".into(), "--desktop".into()],
-            root,
-            config,
-            ocr,
-        )
-    } else {
-        let resources = app
-            .path()
-            .resource_dir()
-            .map_err(|error| error.to_string())?;
-        let config = app
-            .path()
-            .app_config_dir()
-            .map_err(|error| error.to_string())?;
-        let runtime = resources.join("backend-runtime");
-        let binary = if cfg!(target_os = "windows") {
-            "beltvision-backend.exe"
+    let (executable, virtual_environment_executable, arguments, working_directory, default_config) =
+        if cfg!(debug_assertions) {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            let (python, virtual_environment_executable) = resolve_development_python(&root)?;
+            let config = root.join("config");
+            (
+                python,
+                virtual_environment_executable,
+                vec!["-m".into(), "src.api".into(), "--desktop".into()],
+                root,
+                config,
+            )
         } else {
-            "beltvision-backend"
+            let resources = app
+                .path()
+                .resource_dir()
+                .map_err(|error| error.to_string())?;
+            let config = app
+                .path()
+                .app_config_dir()
+                .map_err(|error| error.to_string())?;
+            let runtime = resources.join("backend-runtime");
+            let binary = if cfg!(target_os = "windows") {
+                "beltvision-backend.exe"
+            } else {
+                "beltvision-backend"
+            };
+            (
+                runtime.join(binary),
+                None,
+                vec!["--desktop".into()],
+                runtime,
+                config.clone(),
+            )
         };
-        (
-            runtime.join(binary),
-            None,
-            vec!["--desktop".into()],
-            runtime,
-            config.clone(),
-            config.join("ocr.yaml"),
-        )
-    };
 
     // 操作者可在启动应用前指定配置；相对环境路径一律拒绝。
     let config_directory = std::env::var_os("BELTVISION_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or(default_config);
-    let ocr_config_path = std::env::var_os("BELTVISION_OCR_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or(default_ocr);
-    if !config_directory.is_absolute() || !ocr_config_path.is_absolute() {
-        return Err("BELTVISION_CONFIG_DIR 和 BELTVISION_OCR_CONFIG 必须使用绝对路径。".into());
+    if !config_directory.is_absolute() {
+        return Err("BELTVISION_CONFIG_DIR 必须使用绝对路径。".into());
     }
 
     // 按运行模式确定正式日志根目录。
@@ -481,7 +468,6 @@ fn resolve_launch(app: &tauri::AppHandle) -> Result<LaunchConfig, String> {
         arguments,
         working_directory,
         config_directory,
-        ocr_config_path,
         log_directory,
     })
 }

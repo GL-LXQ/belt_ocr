@@ -34,7 +34,7 @@ class RecordingBackend:
 
 @pytest.fixture
 def setup_debug(tmp_path, monkeypatch):
-    config = load_config(Path("src/ocr_pipeline/config.yaml"))
+    config = load_config(Path("config/config.yaml"))
     config.roi = ROIConfig(enabled=True, x=3, y=4, w=24, h=20)
     config.preprocess = PreprocessConfig(enabled=True, steps=[GrayscaleStep()])
     backend = RecordingBackend()

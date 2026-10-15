@@ -49,7 +49,6 @@ class RuntimeHost:
         self,
         configuration_directory: Path,
         machine_reader: Callable[[], dict],
-        ocr_config_path: Path | None = None,
         runtime_factory: Callable = SystemRuntime,
         configuration_loader: Callable = load_config,
         max_clients: int = 16,
@@ -61,7 +60,6 @@ class RuntimeHost:
         Args:
             configuration_directory: 公共 YAML 配置目录。
             machine_reader: 返回机器列表的业务查询函数。
-            ocr_config_path: 可选的独立 OCR 配置路径。
             runtime_factory: 创建 SystemRuntime 的工厂，可在测试中替换。
             configuration_loader: 配置读取函数，可在测试中替换。
             max_clients: 同时连接的 SSE 客户端上限。
@@ -74,7 +72,6 @@ class RuntimeHost:
         # 保存配置读取和运行对象创建入口。
         self.configuration_directory = configuration_directory
         self.machine_reader = machine_reader
-        self.ocr_config_path = ocr_config_path
         self.runtime_factory = runtime_factory
         self.configuration_loader = configuration_loader
         self.gpu_memory_monitor = gpu_memory_monitor or GpuMemoryPeakMonitor()
@@ -526,8 +523,8 @@ class RuntimeHost:
             configuration = self.configuration_loader(self.configuration_directory)
             runtime = self.runtime_factory(
                 configuration,
+                configuration_directory=self.configuration_directory,
                 hardware_lock=ownership,
-                ocr_config_path=self.ocr_config_path,
             )
 
             # 启动监测并接入机器、周期和故障通知。

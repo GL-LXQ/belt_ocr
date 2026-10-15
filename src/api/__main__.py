@@ -63,11 +63,8 @@ async def serve_backend(options: dict, desktop: bool, output) -> int:
     # 校验配置文件路径。
     try:
         configuration_directory = Path(options["config_dir"]).expanduser().resolve()
-        ocr_path = Path(options["ocr_config_path"]).expanduser().resolve() if options.get("ocr_config_path") else None
         if not (configuration_directory / "config.yaml").is_file():
             raise ValueError("配置目录必须包含 config.yaml。")
-        if ocr_path is not None and not ocr_path.is_file():
-            raise ValueError("OCR 配置文件不存在。")
 
         # 校验回环监听地址和端口范围。
         if options.get("host", "127.0.0.1") != "127.0.0.1":
@@ -99,7 +96,7 @@ async def serve_backend(options: dict, desktop: bool, output) -> int:
 
     # 创建应用并启动 HTTP 服务。
     try:
-        application = create_app(configuration_directory, token, ocr_path)
+        application = create_app(configuration_directory, token)
         server = DesktopServer(uvicorn.Config(application, access_log=False, log_config=None, workers=1))
         server_task = asyncio.create_task(server.serve(sockets=[listener]))
 
@@ -234,7 +231,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="BeltVision 本机 FastAPI 后端")
     parser.add_argument("--desktop", action="store_true", help="从 stdin 读取桌面临时启动参数")
     parser.add_argument("--config-dir", type=Path, default=SOURCE_DIRECTORY.parent / "config")
-    parser.add_argument("--ocr-config", type=Path)
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"))
     arguments = parser.parse_args()
@@ -310,7 +306,6 @@ def main() -> int:
             # 将开发启动参数转换为后端选项。
             options = {
                 "config_dir": str(arguments.config_dir),
-                "ocr_config_path": str(arguments.ocr_config) if arguments.ocr_config else None,
                 "port": arguments.port,
             }
         # 运行后端并等待正常关闭或启动失败。

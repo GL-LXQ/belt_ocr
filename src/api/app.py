@@ -59,7 +59,6 @@ def make_runtime_response(result: Result, failure_status: int = 400) -> JSONResp
 def create_app(
     configuration_directory: Path,
     token: str | None = None,
-    ocr_config_path: Path | None = None,
     runtime_host: RuntimeHost | None = None,
     allowed_origins: frozenset[str] = DEFAULT_ORIGINS,
     *,
@@ -73,7 +72,6 @@ def create_app(
     Args:
         configuration_directory: 公共配置目录。
         token: 宿主通过内存传入的临时令牌，省略时生成新令牌。
-        ocr_config_path: 独立 OCR 配置路径。
         runtime_host: 可选的运行宿主，供隔离测试注入。
         allowed_origins: 允许访问的准确浏览器来源。
         machine_service: 可选的机器服务，供隔离测试注入。
@@ -142,7 +140,6 @@ def create_app(
         shared_runtime_host = runtime_host or RuntimeHost(
             configuration_directory,
             application.state.machine_service.list_machines,
-            ocr_config_path,
             gpu_memory_monitor=shared_gpu_memory_monitor,
         )
         if abnormal_event_service is None:
