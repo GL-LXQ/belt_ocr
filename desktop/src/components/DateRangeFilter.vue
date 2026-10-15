@@ -79,7 +79,8 @@ function applyRange() {
         class="date-range-trigger"
         :aria-label="`日期范围：${rangeLabel}`"
         :title="rangeLabel"
-        >{{ rangeLabel }}<ElIcon><ArrowDown /></ElIcon
+        ><span class="date-range-label">{{ rangeLabel }}</span
+        ><ElIcon><ArrowDown /></ElIcon
       ></ElButton>
     </template>
     <ElForm class="date-range-draft" label-position="top" @submit.prevent.stop>
@@ -141,11 +142,29 @@ function applyRange() {
   width: 230px;
   max-width: 100%;
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 4px;
 }
-.date-range-trigger :deep(span) {
+/* ElButton 自带的内层容器负责排版，箭头跟在文字后面，间距按控件宽度比例缩放。 */
+.date-range-trigger :deep(> span) {
+  flex: 1;
   min-width: 0;
+  gap: 8%;
+}
+.date-range-label {
+  min-width: 0;
+  max-width: calc(100% - 16px);
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.date-range-trigger :deep(.el-icon) {
+  flex: none;
+}
+.date-range-trigger :deep(.el-icon svg) {
+  display: block;
 }
 .date-range-draft :deep(.el-date-editor) {
   width: 100%;

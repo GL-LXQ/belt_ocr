@@ -1,28 +1,75 @@
 <script setup lang="ts">
-import { Calendar, CircleCheck, Cpu, Link, Refresh, Search } from '@element-plus/icons-vue'
+import { computed } from 'vue'
+import {
+  Calendar,
+  CircleCheck,
+  Close,
+  Cpu,
+  Link,
+  Plus,
+  Refresh,
+  Search,
+} from '@element-plus/icons-vue'
 import DateRangeFilter from './DateRangeFilter.vue'
-import type { RecordFilters, RecordMachine } from '../lib/types'
+import type { AdditionalTextLength, RecordFilters, RecordMachine } from '../lib/types'
 
-defineProps<{ modelValue: RecordFilters; machines: RecordMachine[]; loading?: boolean }>()
+const props = defineProps<{
+  modelValue: RecordFilters
+  machines: RecordMachine[]
+  loading?: boolean
+}>()
 const emit = defineEmits<{ 'update:modelValue': [value: RecordFilters]; search: []; reset: [] }>()
 // 下拉框使用明确的“全部”选项，提交查询时仍传递空字符串。
 const ALL_FILTER_OPTION = '__all__'
+const additionalLengthOptions: { value: AdditionalTextLength; label: string }[] = [
+  { value: '8', label: '8 位' },
+  { value: '3', label: '3 位' },
+  { value: '2', label: '2 位' },
+]
+const availableAdditionalLengths = computed(() =>
+  additionalLengthOptions.filter(
+    (option) =>
+      !props.modelValue.additional_text_conditions.some(
+        (condition) => condition.length === option.value,
+      ),
+  ),
+)
+
+// 更新附加文字条件草稿。
+function updateAdditionalConditions(conditions: RecordFilters['additional_text_conditions']) {
+  emit('update:modelValue', { ...props.modelValue, additional_text_conditions: conditions })
+}
+
+// 添加、修改和移除附加文字条件。
+function addAdditionalCondition(length: AdditionalTextLength) {
+  updateAdditionalConditions([...props.modelValue.additional_text_conditions, { length, text: '' }])
+}
+
+function updateAdditionalText(index: number, text: string) {
+  const conditions = props.modelValue.additional_text_conditions.map((condition, conditionIndex) =>
+    conditionIndex === index ? { ...condition, text } : condition,
+  )
+  updateAdditionalConditions(conditions)
+}
+
+function removeAdditionalCondition(index: number) {
+  updateAdditionalConditions(
+    props.modelValue.additional_text_conditions.filter(
+      (_, conditionIndex) => conditionIndex !== index,
+    ),
+  )
+}
 </script>
 <template>
   <ElForm class="filter-panel record-filters" @submit.prevent="emit('search')">
     <div class="filter-primary">
-        <ElFormItem class="search-field">
-        <ElInput
-          :model-value="modelValue.text_query"
-          :prefix-icon="Search"
-          placeholder="搜索识别文字"
-          aria-label="搜索识别文字"
-          @update:model-value="emit('update:modelValue', { ...modelValue, text_query: $event })"
-        />
-      </ElFormItem>
       <div class="filter-conditions">
         <ElFormItem :class="{ 'filter-active': Boolean(modelValue.machine_id) }">
-          <template #label><span class="filter-label"><ElIcon><Cpu /></ElIcon>机器</span></template>
+          <template #label
+            ><span class="filter-label"
+              ><ElIcon><Cpu /></ElIcon>机器</span
+            ></template
+          >
           <ElSelect
             :model-value="modelValue.machine_id || ALL_FILTER_OPTION"
             aria-label="机器"
@@ -47,7 +94,9 @@ const ALL_FILTER_OPTION = '__all__'
           :class="{ 'filter-active': Boolean(modelValue.review_status) }"
         >
           <template #label
-            ><span class="filter-label"><ElIcon><CircleCheck /></ElIcon>复核</span></template
+            ><span class="filter-label"
+              ><ElIcon><CircleCheck /></ElIcon>状态</span
+            ></template
           >
           <ElSelect
             :model-value="modelValue.review_status || ALL_FILTER_OPTION"
@@ -70,7 +119,9 @@ const ALL_FILTER_OPTION = '__all__'
           :class="{ 'filter-active': Boolean(modelValue.start_date || modelValue.end_date) }"
         >
           <template #label
-            ><span class="filter-label"><ElIcon><Calendar /></ElIcon>日期</span></template
+            ><span class="filter-label"
+              ><ElIcon><Calendar /></ElIcon>日期</span
+            ></template
           >
           <DateRangeFilter
             :start-date="modelValue.start_date"
@@ -82,7 +133,11 @@ const ALL_FILTER_OPTION = '__all__'
           class="filter-match"
           :class="{ 'filter-active': modelValue.text_match_mode !== 'contains' }"
         >
-          <template #label><span class="filter-label"><ElIcon><Link /></ElIcon>匹配</span></template>
+          <template #label
+            ><span class="filter-label"
+              ><ElIcon><Link /></ElIcon>匹配</span
+            ></template
+          >
           <ElSelect
             :model-value="modelValue.text_match_mode"
             aria-label="文字匹配"
@@ -101,16 +156,23 @@ const ALL_FILTER_OPTION = '__all__'
           <template #label>
             <span class="filter-label">
               <ElIcon aria-hidden="true">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
                   <path d="M3 5h10M8 5v14M5 19h6M15 10h6M18 10v9M16 19h4" />
                 </svg>
               </ElIcon>
-              长度
+              位数
             </span>
           </template>
           <ElSelect
             :model-value="modelValue.text_length || ALL_FILTER_OPTION"
-            aria-label="完整行长度"
+            aria-label="完整行位数"
             @update:model-value="
               emit('update:modelValue', {
                 ...modelValue,
@@ -118,7 +180,7 @@ const ALL_FILTER_OPTION = '__all__'
               })
             "
           >
-            <ElOption :value="ALL_FILTER_OPTION" label="不限长度" />
+            <ElOption :value="ALL_FILTER_OPTION" label="不限位数" />
             <ElOption
               v-for="length in [
                 { value: 'long', label: '>8 位' },
@@ -133,6 +195,15 @@ const ALL_FILTER_OPTION = '__all__'
           </ElSelect>
         </ElFormItem>
       </div>
+      <ElFormItem class="search-field">
+        <ElInput
+          :model-value="modelValue.text_query"
+          :prefix-icon="Search"
+          placeholder="搜索识别文字"
+          aria-label="搜索识别文字"
+          @update:model-value="emit('update:modelValue', { ...modelValue, text_query: $event })"
+        />
+      </ElFormItem>
       <div class="filter-actions">
         <ElButton @click="emit('reset')">
           <ElIcon aria-hidden="true"><Refresh /></ElIcon>
@@ -146,6 +217,52 @@ const ALL_FILTER_OPTION = '__all__'
           :aria-label="loading ? '正在查询' : '查询'"
           >查询</ElButton
         >
+      </div>
+    </div>
+    <div class="additional-text-conditions">
+      <div
+        v-for="(condition, index) in modelValue.additional_text_conditions"
+        :key="condition.length"
+        class="additional-text-condition"
+      >
+        <span class="additional-text-condition-label">{{ condition.length }} 位文字</span>
+        <ElInput
+          :model-value="condition.text"
+          :aria-label="`${condition.length} 位文字`"
+          :placeholder="`输入 ${condition.length} 位文字`"
+          @update:model-value="updateAdditionalText(index, $event)"
+        />
+        <ElButton
+          text
+          class="remove-text-condition-button"
+          :aria-label="`移除 ${condition.length} 位文字条件`"
+          @click="removeAdditionalCondition(index)"
+        >
+          <ElIcon aria-hidden="true"><Close /></ElIcon>
+        </ElButton>
+      </div>
+      <div class="additional-text-toolbar">
+        <ElDropdown trigger="click" @command="addAdditionalCondition">
+          <ElButton text type="primary" class="add-text-condition-button">
+            <ElIcon aria-hidden="true"><Plus /></ElIcon>
+            追加条件
+          </ElButton>
+          <template #dropdown>
+            <ElDropdownMenu>
+              <ElDropdownItem
+                v-for="option in additionalLengthOptions"
+                :key="option.value"
+                :command="option.value"
+                :disabled="!availableAdditionalLengths.some((item) => item.value === option.value)"
+              >
+                追加 {{ option.label }}文字
+              </ElDropdownItem>
+            </ElDropdownMenu>
+          </template>
+        </ElDropdown>
+        <div v-if="!availableAdditionalLengths.length" class="additional-text-hint">
+          已添加全部文字条件
+        </div>
       </div>
     </div>
   </ElForm>

@@ -10,7 +10,20 @@ export const emptyFilters = (): RecordFilters => ({
   text_query: '',
   text_match_mode: 'contains',
   text_length: '',
+  additional_text_conditions: [],
 })
+// 将前端组合条件转换为当前后端支持的单文字查询参数。
+function toRequestFilters(filters: RecordFilters) {
+  const { additional_text_conditions: _, ...requestFilters } = filters
+  const filledAdditionalConditions = filters.additional_text_conditions.filter((condition) =>
+    condition.text.trim(),
+  )
+  if (!requestFilters.text_query.trim() && filledAdditionalConditions.length === 1) {
+    requestFilters.text_query = filledAdditionalConditions[0].text
+    requestFilters.text_length = filledAdditionalConditions[0].length
+  }
+  return requestFilters
+}
 /** 管理筛选草稿、分页及页面激活时的刷新。Args: 每页数量。Returns: 筛选、分页、读取状态。 */
 export function useRecords(pageSize = 20) {
   const filters = ref(emptyFilters())
@@ -22,6 +35,7 @@ export function useRecords(pageSize = 20) {
   const requestedQuery = ref('')
   const revision = ref(0)
   const machineRequestVersion = ref(0)
+  const filterNotice = ref('')
   const stale = computed(() =>
     Boolean(request.data.value && loadedQuery.value !== requestedQuery.value),
   )
@@ -32,7 +46,7 @@ export function useRecords(pageSize = 20) {
    */
   async function load(target = page.value) {
     // 保存本次查询使用的筛选条件和目标页码。
-    const currentFilters = { ...applied.value }
+    const currentFilters = toRequestFilters(applied.value)
     const nextQuery = query({ ...currentFilters, page: target, page_size: pageSize })
     page.value = target
     requestedQuery.value = nextQuery
@@ -68,17 +82,34 @@ export function useRecords(pageSize = 20) {
     (result) => {
       if (!result) return
       page.value = result.page
-      loadedQuery.value = query({ ...applied.value, page: result.page, page_size: pageSize })
+      loadedQuery.value = query({
+        ...toRequestFilters(applied.value),
+        page: result.page,
+        page_size: pageSize,
+      })
       requestedQuery.value = loadedQuery.value
       revision.value += 1
     },
     { flush: 'sync' },
   )
   async function search() {
-    applied.value = { ...filters.value }
+    const filledAdditionalConditions = filters.value.additional_text_conditions.filter(
+      (condition) => condition.text.trim(),
+    )
+    const hasMainText = Boolean(filters.value.text_query.trim())
+    if (
+      filledAdditionalConditions.length > 1 ||
+      (hasMainText && filledAdditionalConditions.length)
+    ) {
+      filterNotice.value = '组合查询待后端接入，当前未提交查询。'
+      return
+    }
+    filterNotice.value = ''
+    applied.value = { ...filters.value, additional_text_conditions: filledAdditionalConditions }
     await load(1)
   }
   function reset() {
+    filterNotice.value = ''
     filters.value = emptyFilters()
     void search()
   }
@@ -98,6 +129,7 @@ export function useRecords(pageSize = 20) {
     ...request,
     filters,
     applied,
+    filterNotice,
     machines,
     page,
     stale,

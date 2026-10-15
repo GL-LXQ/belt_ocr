@@ -81,6 +81,11 @@ export interface RecordMachine {
   machine_id: string
   machine_name: string
 }
+export type AdditionalTextLength = '8' | '3' | '2'
+export interface AdditionalTextCondition {
+  length: AdditionalTextLength
+  text: string
+}
 export interface RecordFilters {
   review_status: string
   machine_id: string
@@ -89,6 +94,7 @@ export interface RecordFilters {
   text_query: string
   text_match_mode: string
   text_length: string
+  additional_text_conditions: AdditionalTextCondition[]
 }
 export enum AbnormalHandlingStatus {
   PENDING = 'pending',

@@ -34,7 +34,20 @@ import RecordFilters from '../components/RecordFilters.vue'
 import StatePanel from '../components/StatePanel.vue'
 import ResultsRegion from '../components/ResultsRegion.vue'
 import EvidenceViewer from '../components/EvidenceViewer.vue'
-const { filters, machines, data, loading, error, stale, revision, load, search, reset } =
+const {
+  filters,
+  applied,
+  machines,
+  data,
+  loading,
+  error,
+  stale,
+  revision,
+  filterNotice,
+  load,
+  search,
+  reset,
+} =
   useRecords()
 const selectedId = ref('')
 const detail = useRequest<{ record: CycleRecord | null }>()
@@ -70,6 +83,74 @@ const evidenceReady = computed(
 )
 const historyRowCount = computed(() => data.value?.records.length ?? 0)
 const { resultsContainer } = usePagedTableRowHeight(historyRowCount, revision, '.history-table')
+// 整理已提交的文字、机器、复核、日期和匹配条件标签。
+const appliedFilterTags = computed(() => {
+  const tags: { key: string; label: string }[] = []
+  if (applied.value.text_query.trim()) {
+    const lengthLabel = applied.value.text_length
+      ? `（${applied.value.text_length === 'long' ? '>8' : applied.value.text_length} 位）`
+      : ''
+    tags.push({ key: 'main-text', label: `文字${lengthLabel}：${applied.value.text_query}` })
+  } else if (applied.value.text_length) {
+    const lengthLabel = applied.value.text_length === 'long' ? '>8' : applied.value.text_length
+    tags.push({ key: 'main-length', label: `位数：${lengthLabel} 位` })
+  }
+  applied.value.additional_text_conditions.forEach((condition, index) => {
+    if (condition.text.trim()) {
+      tags.push({
+        key: `additional-text-${index}`,
+        label: `${condition.length} 位文字：${condition.text}`,
+      })
+    }
+  })
+  if (applied.value.machine_id) {
+    const machine = machines.value.find((item) => item.machine_id === applied.value.machine_id)
+    tags.push({ key: 'machine', label: `机器：${machine?.machine_name ?? applied.value.machine_id}` })
+  }
+  if (applied.value.review_status) {
+    tags.push({ key: 'review-status', label: `复核：${reviewLabels[applied.value.review_status] ?? applied.value.review_status}` })
+  }
+  if (applied.value.start_date || applied.value.end_date) {
+    tags.push({
+      key: 'date',
+      label: `日期：${applied.value.start_date || '开始'} 至 ${applied.value.end_date || '结束'}`,
+    })
+  }
+  if (applied.value.text_match_mode !== 'contains') {
+    tags.push({ key: 'match-mode', label: '匹配：整行相等' })
+  }
+  return tags
+})
+
+// 删除已应用条件后使用剩余条件重新查询。
+function removeAppliedFilter(key: string) {
+  const nextFilters = {
+    ...applied.value,
+    additional_text_conditions: [...applied.value.additional_text_conditions],
+  }
+  if (key === 'main-text') {
+    nextFilters.text_query = ''
+    nextFilters.text_length = ''
+  } else if (key === 'main-length') {
+    nextFilters.text_length = ''
+  } else if (key.startsWith('additional-text-')) {
+    const conditionIndex = Number(key.replace('additional-text-', ''))
+    nextFilters.additional_text_conditions = nextFilters.additional_text_conditions.filter(
+      (_, index) => index !== conditionIndex,
+    )
+  } else if (key === 'machine') {
+    nextFilters.machine_id = ''
+  } else if (key === 'review-status') {
+    nextFilters.review_status = ''
+  } else if (key === 'date') {
+    nextFilters.start_date = ''
+    nextFilters.end_date = ''
+  } else if (key === 'match-mode') {
+    nextFilters.text_match_mode = 'contains'
+  }
+  filters.value = nextFilters
+  void search()
+}
 /**
  * 生成未选中证据图片的清理失败提示。
  * Args: failedCount: 清理失败的图片数量。
@@ -276,6 +357,31 @@ async function copyOcrText() {
         @search="search"
         @reset="reset"
       />
+      <ElAlert
+        v-if="filterNotice"
+        class="record-filter-notice"
+        type="info"
+        :closable="false"
+        role="status"
+      >
+        {{ filterNotice }}
+      </ElAlert>
+      <div
+        v-if="appliedFilterTags.length"
+        class="applied-filter-tags"
+        aria-label="已应用筛选条件"
+      >
+        <span class="applied-filter-title">已应用</span>
+        <ElTag
+          v-for="tag in appliedFilterTags"
+          :key="tag.key"
+          closable
+          effect="plain"
+          @close="removeAppliedFilter(tag.key)"
+        >
+          {{ tag.label }}
+        </ElTag>
+      </div>
       <section
         ref="resultsContainer"
         class="panel table-panel table-results history-results"

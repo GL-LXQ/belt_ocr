@@ -415,6 +415,61 @@ describe('历史页面工作流', () => {
     expect((wrapper.get('[aria-label="搜索识别文字"]').element as HTMLInputElement).value).toBe('')
   })
 
+  it('同时填写主文字和附加文字时提示待接入且不发送组合查询', async () => {
+    const defaultRespond = respond
+    respond = (url, options) =>
+      url.pathname === '/api/v1/records'
+        ? createRecordPage([createRecord('filter-1')])
+        : defaultRespond(url, options)
+    const wrapper = mountPage(HistoryView)
+    const body = new DOMWrapper(document.body)
+    await flushPromises()
+    const initialRecordRequestCount = requests.filter(
+      (request) => request.url.pathname === '/api/v1/records',
+    ).length
+    await wrapper.get('[aria-label="搜索识别文字"]').setValue('BATCH')
+    await wrapper.get('.add-text-condition-button').trigger('click')
+    await flushPromises()
+    await body
+      .findAll('.el-dropdown-menu li')
+      .find((item) => item.text().includes('8 位文字'))!
+      .trigger('click')
+    await flushPromises()
+    await wrapper.get('[aria-label="8 位文字"]').setValue('1234567A')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    expect(requests.filter((request) => request.url.pathname === '/api/v1/records')).toHaveLength(
+      initialRecordRequestCount,
+    )
+    expect(wrapper.text()).toContain('组合查询待后端接入')
+  })
+
+  it('只填写一个附加文字条件时使用现有文字查询接口', async () => {
+    const defaultRespond = respond
+    respond = (url, options) =>
+      url.pathname === '/api/v1/records'
+        ? createRecordPage([createRecord('filter-2')])
+        : defaultRespond(url, options)
+    const wrapper = mountPage(HistoryView)
+    const body = new DOMWrapper(document.body)
+    await flushPromises()
+    await wrapper.get('.add-text-condition-button').trigger('click')
+    await flushPromises()
+    await body
+      .findAll('.el-dropdown-menu li')
+      .find((item) => item.text().includes('3 位文字'))!
+      .trigger('click')
+    await flushPromises()
+    await wrapper.get('[aria-label="3 位文字"]').setValue('123')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const latest = requests.filter((request) => request.url.pathname === '/api/v1/records').at(-1)!
+    expect(latest.url.searchParams.get('text_query')).toBe('123')
+    expect(latest.url.searchParams.get('text_length')).toBe('3')
+    expect(wrapper.get('[aria-label="已应用筛选条件"]').text()).toContain('3 位文字：123')
+  })
+
   it('按周期保留复核草稿，服务端失败后可原样重试并只刷新保存结果', async () => {
     let record = createRecord('review-1')
     let failSave = true

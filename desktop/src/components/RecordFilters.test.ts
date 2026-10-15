@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { ElSelect } from 'element-plus'
 import RecordFilters from './RecordFilters.vue'
 import DateRangeFilter from './DateRangeFilter.vue'
@@ -18,13 +18,7 @@ describe('Element Plus 记录筛选', () => {
     const labels = wrapper
       .findAll('.filter-panel .el-form-item__label')
       .map((label) => label.text())
-    expect(labels).toEqual([
-      '机器',
-      '复核',
-      '日期',
-      '匹配',
-      '长度',
-    ])
+    expect(labels).toEqual(['机器', '状态', '日期', '匹配', '位数'])
     expect(wrapper.find('.search-field .el-form-item__label').exists()).toBe(false)
     expect(wrapper.get('input[aria-label="搜索识别文字"]').attributes('placeholder')).toBe(
       '搜索识别文字',
@@ -43,7 +37,7 @@ describe('Element Plus 记录筛选', () => {
     expect(selects[0]!.get('.el-select__placeholder').text()).toBe('全部机器')
     expect(selects[1]!.get('.el-select__placeholder').text()).toBe('全部状态')
     expect(selects[2]!.get('.el-select__placeholder').text()).toBe('包含文字')
-    expect(selects[3]!.get('.el-select__placeholder').text()).toBe('不限长度')
+    expect(selects[3]!.get('.el-select__placeholder').text()).toBe('不限位数')
     expect(wrapper.emitted('search')).toBeUndefined()
   })
 
@@ -66,7 +60,7 @@ describe('Element Plus 记录筛选', () => {
     expect(wrapper.find('.filter-expanded').exists()).toBe(false)
     expect(wrapper.findAllComponents(ElSelect)).toHaveLength(4)
     expect(wrapper.find('[aria-label="文字匹配"]').exists()).toBe(true)
-    expect(wrapper.find('[aria-label="完整行长度"]').exists()).toBe(true)
+    expect(wrapper.find('[aria-label="完整行位数"]').exists()).toBe(true)
   })
 
   it('选择和输入只更新草稿，提交才触发查询', async () => {
@@ -84,7 +78,7 @@ describe('Element Plus 记录筛选', () => {
     expect(wrapper.emitted('search')).toEqual([[]])
   })
 
-  it('文字匹配和完整行长度只更新草稿', async () => {
+  it('文字匹配和完整行位数只更新草稿', async () => {
     wrapper.findAllComponents(ElSelect)[2].vm.$emit('update:modelValue', 'exact')
     await wrapper.setProps({ modelValue: { ...emptyFilters(), text_match_mode: 'exact' } })
     wrapper.findAllComponents(ElSelect)[3].vm.$emit('update:modelValue', 'long')
@@ -93,6 +87,32 @@ describe('Element Plus 记录筛选', () => {
       { ...emptyFilters(), text_match_mode: 'exact', text_length: 'long' },
     ])
     expect(wrapper.emitted('search')).toBeUndefined()
+  })
+
+  it('按需添加和移除唯一的附加文字条件', async () => {
+    const body = new DOMWrapper(document.body)
+    await wrapper.get('.add-text-condition-button').trigger('click')
+    await flushPromises()
+    await body
+      .findAll('.el-dropdown-menu li')
+      .find((item) => item.text().includes('8 位文字'))!
+      .trigger('click')
+    await flushPromises()
+    expect(wrapper.emitted('update:modelValue')!.at(-1)![0]).toEqual({
+      ...emptyFilters(),
+      additional_text_conditions: [{ length: '8', text: '' }],
+    })
+
+    await wrapper.setProps({
+      modelValue: {
+        ...emptyFilters(),
+        additional_text_conditions: [{ length: '8', text: '1234567A' }],
+      },
+    })
+    expect(wrapper.find('[aria-label="8 位文字"]').exists()).toBe(true)
+    await wrapper.get('[aria-label="移除 8 位文字条件"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.emitted('update:modelValue')!.at(-1)![0]).toEqual(emptyFilters())
   })
 
   it('日期确认不触发查询，重置只发出一个重置事件', async () => {
