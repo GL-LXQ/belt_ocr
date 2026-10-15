@@ -59,7 +59,8 @@ class SystemRuntime:
 
         # 创建数据库和共享 OCR 处理器。
         self.database = Database(config)
-        configuration_directory = configuration_directory or Path(__file__).resolve().parents[2] / "config"
+        # 统一 OCR 和公共运行配置使用的目录。
+        configuration_directory = (configuration_directory or Path(__file__).resolve().parents[2] / "config").resolve()
         self.text_recognizer = TextRecognizer(configuration_directory)
 
         # 登记机器运行对象与后台任务列表。

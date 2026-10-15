@@ -70,7 +70,8 @@ class RuntimeHost:
             None  # 监测尚未启动，未连接现场硬件
         """
         # 保存配置读取和运行对象创建入口。
-        self.configuration_directory = configuration_directory
+        # 统一保存当前运行使用的配置目录，后续读取和传递都使用同一路径。
+        self.configuration_directory = configuration_directory.resolve()
         self.machine_reader = machine_reader
         self.runtime_factory = runtime_factory
         self.configuration_loader = configuration_loader
@@ -521,6 +522,17 @@ class RuntimeHost:
 
             # 读取运行配置并创建监测对象。
             configuration = self.configuration_loader(self.configuration_directory)
+            logger.info(
+                "本次监测加载配置目录=%s，曝光=%s μs，增益=%s，Modbus=%s/%s/%s，OCR期限=%s ms，周期期限=%s ms",
+                self.configuration_directory,
+                configuration.camera_exposure_time_us,
+                configuration.camera_gain,
+                configuration.modbus_serial_port,
+                configuration.modbus_baudrate,
+                configuration.modbus_unit_id,
+                configuration.ocr_result_timeout_ms,
+                configuration.max_cycle_open_ms,
+            )
             runtime = self.runtime_factory(
                 configuration,
                 configuration_directory=self.configuration_directory,
