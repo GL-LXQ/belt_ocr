@@ -104,6 +104,31 @@ def test_long_text_filters_low_confidence_before_selecting_longest_candidate():
     assert result[4] == (0.81,)
 
 
+def test_long_text_prefers_longer_candidate_when_both_confidences_are_reliable():
+    recognizer = text_recognizer_module.TextRecognizer.__new__(text_recognizer_module.TextRecognizer)
+    first_frame = SimpleNamespace(cycle_id="cycle-1", frame_id="frame-1")
+    second_frame = SimpleNamespace(cycle_id="cycle-1", frame_id="frame-2")
+    frame_results = [
+        {
+            "frame_id": "frame-1",
+            "blocks": [{"lines": [{"text": "A" * 16, "confidence": 0.99}]}],
+        },
+        {
+            "frame_id": "frame-2",
+            "blocks": [{"lines": [{"text": "B" * 22, "confidence": 0.85}]}],
+        },
+    ]
+
+    result = recognizer.generate_final_text_and_images(
+        frame_results,
+        (first_frame, second_frame),
+    )
+
+    assert result[0] == ("B" * 22,)
+    assert result[1] == (second_frame,)
+    assert result[4] == (0.85,)
+
+
 def test_long_text_same_length_uses_highest_confidence_and_keeps_other_categories_order():
     recognizer = text_recognizer_module.TextRecognizer.__new__(text_recognizer_module.TextRecognizer)
     frame = SimpleNamespace(cycle_id="cycle-1", frame_id="frame-1")
