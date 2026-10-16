@@ -95,6 +95,9 @@ class RuntimeHost:
         self.started_at: str | None = None
         self.io_status: str | None = None
         self.sequence = 0
+        # 异常版本跨监测启停保留，新增编号与人工处理变更分开记录。
+        self.abnormal_events_revision = 0
+        self.abnormal_events_latest_id = 0
         self.machine_states: list[dict] = []
         self.cycles: list[dict] = []
 
@@ -142,9 +145,34 @@ class RuntimeHost:
             None  # 运行对象已发布，启动期间收到的停止请求已转发
         """
         with self.runtime_lock:
+            runtime.database.abnormal_event_repo.notify_change = self.post_abnormal_events_change
             self.runtime = runtime
             if self.stop_requested.is_set():
                 runtime.request_stop(self.application_exit_requested.is_set())
+
+    def post_abnormal_events_change(self, abnormal_event_id: int | None) -> None:
+        """将已提交的异常变更投递到 API 事件循环，不等待状态发布。
+
+        Args:
+            abnormal_event_id: 新增记录编号；人工处理状态变化时为 None。
+
+        Returns:
+            None  # 保存线程完成投递，不等待 SSE 客户端
+        """
+        if self.loop is None:
+            return
+        try:
+            self.loop.call_soon_threadsafe(self.publish_abnormal_events_change, abnormal_event_id)
+        except RuntimeError:
+            # API 已退出时保留已提交记录，停止发送通知。
+            logger.debug("API 事件循环已关闭，异常记录已保存。")
+
+    def publish_abnormal_events_change(self, abnormal_event_id: int | None) -> None:
+        """在 API 事件循环中递增版本并发布完整快照。"""
+        self.abnormal_events_revision += 1
+        if abnormal_event_id is not None:
+            self.abnormal_events_latest_id = max(self.abnormal_events_latest_id, abnormal_event_id)
+        self.publish_snapshot()
 
     def snapshot(self) -> dict:
         """复制当前完整机器和周期快照供查询或重连恢复。
@@ -162,6 +190,8 @@ class RuntimeHost:
                 "started_at": None,  # 本次启动时间
                 "io_status": None,  # 当前 IO 通信状态，未监测时为空
                 "sequence": 0,  # 单调快照编号
+                "abnormal_events_revision": 0,  # 已提交的异常变更版本
+                "abnormal_events_latest_id": 0,  # 本次服务最近新增编号，未新增时为 0
                 "machines": [],  # 全部机器的运行状态
                 "cycles": [],  # 全部活动周期和有界最近周期
             }
@@ -175,6 +205,8 @@ class RuntimeHost:
             "started_at": self.started_at,
             "io_status": self.io_status,
             "sequence": self.sequence,
+            "abnormal_events_revision": self.abnormal_events_revision,
+            "abnormal_events_latest_id": self.abnormal_events_latest_id,
             "machines": self.machine_states,
             "cycles": self.cycles,
         })

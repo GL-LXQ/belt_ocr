@@ -93,7 +93,7 @@ def test_runtime_host_uses_latest_configuration_on_each_start(tmp_path: Path, mo
     class FakeRuntime:
         failure = None
         cleanup_failed = False
-        database = object()
+        database = SimpleNamespace(abnormal_event_repo=SimpleNamespace())
         machines = {}
 
         async def start(self, **callbacks):

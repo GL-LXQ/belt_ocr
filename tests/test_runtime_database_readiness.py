@@ -25,7 +25,7 @@ class BlockingRuntime:
 
     def __init__(self, host: RuntimeHost) -> None:
         self.host = host
-        self.database = object()
+        self.database = SimpleNamespace(abnormal_event_repo=SimpleNamespace())
         self.machines = {}
         self.failure = None
         self.cleanup_failed = False

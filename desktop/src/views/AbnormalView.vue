@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, onMounted, onScopeDispose, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import type { DropdownInstance } from 'element-plus'
 import {
   ArrowDown,
@@ -18,6 +18,7 @@ import { api, query, errorText } from '../lib/api'
 import { formatDate } from '../lib/format'
 import { AbnormalHandlingStatus, type AbnormalEvent, type Machine } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
+import { abnormalEventsHandlingChange } from '../composables/useAbnormalNotifications'
 import StatePanel from '../components/StatePanel.vue'
 import DateRangeFilter from '../components/DateRangeFilter.vue'
 import ResultsRegion from '../components/ResultsRegion.vue'
@@ -29,6 +30,7 @@ const empty = () => ({
   handling_status: '' as AbnormalHandlingStatus | '',
 })
 const route = useRoute()
+const router = useRouter()
 // 下拉框用独立的“全部”选项值，业务筛选仍以空字符串表示不限。
 const ALL_FILTER_OPTION = '__all__'
 const filters = ref(empty())
@@ -178,7 +180,6 @@ function reset() {
  * Returns: Promise<void>；仅当前选择更新详情。
  */
 async function showEvent(id: number) {
-  if (loading.value || stale.value) return
   detailSequence += 1
   openingLog.value = false
   logError.value = ''
@@ -216,6 +217,12 @@ function closeDetail() {
   copySequence += 1
   copyingLabel.value = ''
   detail.cancel()
+
+  // 关闭路由指定的详情后移除编号，允许再次打开同一条记录。
+  if (active && route.path === '/abnormal' && route.query.event_id) {
+    const { event_id, ...remainingQuery } = route.query
+    void router.replace({ query: remainingQuery })
+  }
 }
 
 /**
@@ -279,6 +286,8 @@ async function updateHandling(event: AbnormalEvent) {
             : AbnormalHandlingStatus.PENDING,
       }),
     })
+    // 保存确认后立即同步共享提醒，离页也保留这次通知。
+    abnormalEventsHandlingChange.value += 1
     if (!active) return
     refreshingHandling.value = true
 
@@ -344,6 +353,10 @@ function loadRouteSelection() {
   } else {
     void load()
   }
+
+  // 路由指定异常编号时直接打开详情，不依赖列表所在页。
+  const eventId = Number(route.query.event_id)
+  if (Number.isSafeInteger(eventId) && eventId > 0) void showEvent(eventId)
 }
 let active = false
 let activated = false
@@ -383,6 +396,19 @@ watch(
   () => route.query.machine_id,
   () => {
     if (active && route.path === '/abnormal') loadRouteSelection()
+  },
+)
+// 已在异常页时直接读取新的目标详情，不依赖当前分页和筛选。
+watch(
+  () => route.query.event_id,
+  (target) => {
+    if (!active || route.path !== '/abnormal') return
+    const eventId = Number(target)
+    if (Number.isSafeInteger(eventId) && eventId > 0) {
+      void showEvent(eventId)
+    } else {
+      closeDetail()
+    }
   },
 )
 </script>

@@ -28,7 +28,7 @@ import {
 import type { BackendStatus, DiskStatus as DiskStatusData, GpuMemoryUsage, Snapshot } from './lib/types'
 import GpuMemoryStatus from './components/GpuMemoryStatus.vue'
 import DiskStatus from './components/DiskStatus.vue'
-import RuntimeAlerts from './components/RuntimeAlerts.vue'
+import AbnormalNotifications from './components/AbnormalNotifications.vue'
 import RouteViewport from './components/RouteViewport.vue'
 const route = useRoute()
 const router = useRouter()
@@ -396,6 +396,7 @@ onBeforeUnmount(() => {
                 monitoringLabels[runtime?.status ?? 'stopped']
               }}</span
             >
+            <AbnormalNotifications />
             <span class="connection-status" :class="`is-${connectionState}`"
               ><span class="status-dot" aria-hidden="true" />{{
                 ready ? statusLabel : '等待本地服务'
@@ -403,7 +404,12 @@ onBeforeUnmount(() => {
             >
           </div>
         </header>
-        <RuntimeAlerts />
+        <ElAlert
+          v-if="runtime?.cleanup_failed"
+          type="error"
+          :closable="false"
+          title="资源释放失败，暂不可重新启动监测，请查看日志并完成资源清理。"
+        />
         <section
           v-if="!ready"
           class="startup-panel panel"

@@ -269,6 +269,33 @@ afterEach(() => {
 })
 
 describe('异常事件人工处理', () => {
+  it('路由编号直接打开不在筛选结果中的详情，关闭后可再次打开，离页后不接收旧详情', async () => {
+    serverEvents = [{ ...pendingEvent }, { ...otherEvent }]
+    const { wrapper, router } = await mountPage('/abnormal?machine_id=missing&event_id=31')
+    expect(wrapper.get('.abnormal-detail-reason').text()).toBe(pendingEvent.reason)
+    expect(wrapper.find('[aria-label="查看异常事件 31"]').exists()).toBe(false)
+    await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query.event_id).toBeUndefined()
+    expect(router.currentRoute.value.query.machine_id).toBe('missing')
+    await router.push('/abnormal?machine_id=missing&event_id=31')
+    await flushPromises()
+    expect(wrapper.get('.abnormal-detail-reason').text()).toBe(pendingEvent.reason)
+
+    // 新目标读取未完成时离页，迟到结果不能重新打开详情。
+    const delayed = createDeferredResponse()
+    const defaultRespond = respond
+    respond = (url, options) => url.pathname === '/api/v1/abnormal-events/32'
+      ? delayed.promise : defaultRespond(url, options)
+    await router.push('/abnormal?event_id=32')
+    await flushPromises()
+    await router.push('/other')
+    delayed.resolve(createResponse({ event: otherEvent }))
+    await flushPromises()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(handlingRequests()).toHaveLength(0)
+  })
+
   it('按历史记录的本地日期打开日志，并阻止重复点击', async () => {
     // 使用本地午夜后的历史时间，确认没有按 UTC 或今天定位。
     const recordedDate = new Date(2020, 0, 2, 0, 30)

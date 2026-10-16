@@ -4,6 +4,7 @@ import json
 import sqlite3
 import time
 from contextlib import closing
+from collections.abc import Callable
 from pathlib import Path
 from src.enums import AbnormalHandlingStatus, EventType
 
@@ -214,6 +215,7 @@ class AbnormalEventRepo:
                 None  # 初始化异常事件表访问对象
         """
         self.database_path = database_path
+        self.notify_change: Callable[[int | None], None] | None = None
 
     def insert(
         self,
@@ -280,12 +282,18 @@ class AbnormalEventRepo:
                                 traceback_text,
                             ),
                         )
-                        return cursor.lastrowid
+                        abnormal_event_id = cursor.lastrowid
             except sqlite3.OperationalError as error:
                 # 仅对 SQLite 写锁竞争进行一次有限重试。
                 if not is_sqlite_busy_error(error) or attempt_number == 1:
                     raise
                 time.sleep(0.1)
+                continue
+
+            # 提交成功后通知异常变更，并携带新增记录编号。
+            if self.notify_change is not None:
+                self.notify_change(abnormal_event_id)
+            return abnormal_event_id
 
     def list_machine_ids(self) -> list[str]:
         """读取已有异常事件关联的机器编号。
@@ -513,12 +521,18 @@ class AbnormalEventRepo:
                             "SELECT * FROM abnormal_events WHERE abnormal_event_id = ?",
                             (abnormal_event_id,),
                         ).fetchone()
-                        return dict(row) if row is not None else None
+                        event = dict(row) if row is not None else None
             except sqlite3.OperationalError as error:
                 # 仅对 SQLite 写锁竞争进行一次有限重试。
                 if not is_sqlite_busy_error(error) or attempt_number == 1:
                     raise
                 time.sleep(0.1)
+                continue
+
+            # 提交成功后通知状态变更，不将人工处理作为新增异常。
+            if event is not None and self.notify_change is not None:
+                self.notify_change(None)
+            return event
 
 
 def extract_legacy_event_fields(

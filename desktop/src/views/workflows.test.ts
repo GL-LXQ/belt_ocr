@@ -1789,7 +1789,7 @@ describe('实时页面排版与刷新', () => {
         .map((value) => value.text()),
     ).toEqual(['2', '1', '1'])
 
-    // 清空机器故障后仍展示全局 OCR 故障和控制限制。
+    // 系统故障交给共享提醒，实时页保留原有控制限制。
     runtime.value = {
       ...snapshot,
       status: 'failed',
@@ -1799,7 +1799,7 @@ describe('实时页面排版与刷新', () => {
     }
     await nextTick()
     expect(wrapper.find('.machine-failure-overlay').exists()).toBe(false)
-    expect(wrapper.get('[role="alert"]').text()).toContain('OCR 整轮硬超时')
+    expect(wrapper.text()).not.toContain('OCR 整轮硬超时')
     expect(getButton(wrapper, '启动监测').attributes('disabled')).toBeDefined()
   })
 

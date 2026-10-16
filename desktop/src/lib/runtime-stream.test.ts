@@ -5,6 +5,8 @@ import { connectRuntime, connection, disconnectRuntime, runtime } from '../compo
 import type { Snapshot } from './types'
 const makeSnapshot = (sequence: number): Snapshot => ({
   sequence,
+  abnormal_events_revision: sequence,
+  abnormal_events_latest_id: sequence + 20,
   status: 'stopped',
   running: false,
   failure_summary: '',
@@ -62,10 +64,14 @@ describe('实时断线恢复', () => {
     const running = connectRuntime()
     await vi.advanceTimersByTimeAsync(0)
     expect((runtime.value as Snapshot | null)?.sequence).toBe(6)
+    expect((runtime.value as Snapshot | null)?.abnormal_events_revision).toBe(6)
+    expect((runtime.value as Snapshot | null)?.abnormal_events_latest_id).toBe(26)
     expect(connection.value).toBe('reconnecting')
     await vi.advanceTimersByTimeAsync(1000)
     expect(snapshots).toBe(2)
     expect((runtime.value as Snapshot | null)?.sequence).toBe(2)
+    expect((runtime.value as Snapshot | null)?.abnormal_events_revision).toBe(2)
+    expect((runtime.value as Snapshot | null)?.abnormal_events_latest_id).toBe(22)
     expect(connection.value).toBe('connected')
     expect(fetch.mock.calls.map(([url]) => url)).toEqual([
       '/api/v1/state',

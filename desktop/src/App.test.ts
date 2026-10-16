@@ -749,276 +749,182 @@ function createWarningMachine(
   }
 }
 
-describe('跨页面运行告警', () => {
-  it('同一红色首因的短原因和清理诊断变化不生成新事件', async () => {
-    snapshot = {
-      ...snapshot,
-      started_at: 'run-1',
-      status: 'stopping',
-      failure: '原始诊断',
-      failure_summary: 'OCR 识别超时',
-    }
+describe('统一异常提醒与运行状态', () => {
+  it('新增记录自动展开同一气泡，关闭后新记录再提醒，同步失败保留数量并显示错误', async () => {
+    let events: {
+      abnormal_event_id: number
+      reason: string
+      machine_id: string
+      create_time: number
+    }[] = []
+    let failRead = false
+    const defaultFetch = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation(async (input: string, options?: RequestInit) => {
+      const url = new URL(input)
+      if (url.pathname !== '/api/v1/abnormal-events') return defaultFetch(input, options)
+      if (failRead) throw new Error('异常查询超时')
+      return new Response(JSON.stringify({ success: true, data: { events, total: events.length } }))
+    })
+    snapshot = { ...snapshot, abnormal_events_revision: 0, abnormal_events_latest_id: 0 }
     const { wrapper } = await mountApp('/machines')
     const body = new DOMWrapper(document.body)
-    await body.get('.dialog-actions .el-button--primary').trigger('click')
-    await flushPromises()
+    const trigger = wrapper.get('.abnormal-notifications-trigger')
+    expect(wrapper.find('.abnormal-notifications-badge sup').exists()).toBe(false)
 
-    // 只更新简短原因和清理状态，核对同一故障不会再次弹窗。
+    // 新记录展开浮层，连续新增只更新同一个浮层节点。
+    events = [{ abnormal_event_id: 1, reason: '同一原因', machine_id: '', create_time: 1791021600 }]
     applySnapshot({
       ...snapshot,
       sequence: 2,
-      cleanup_failed: true,
-      failure_summary: 'OCR 初始化超时',
+      abnormal_events_revision: 1,
+      abnormal_events_latest_id: 1,
     })
     await flushPromises()
-    expect(body.find('.el-dialog').exists()).toBe(false)
-    expect(wrapper.get('.runtime-alert').text()).toContain('OCR 初始化超时且资源释放失败')
-  })
-
-  it('多机合并并跨页保留，同事件重复快照和重连不重弹，成功周期不清除漏采历史', async () => {
-    snapshot = {
-      ...snapshot,
-      started_at: 'run-1',
-      status: 'running',
-      running: true,
-      machines: [
-        createWarningMachine('1', '一号皮带机', 1),
-        createWarningMachine('2', '二号皮带机', 1),
-      ],
-    }
-    const { wrapper, router } = await mountApp('/machines')
-    const body = new DOMWrapper(document.body)
-    expect(body.findAll('.el-dialog')).toHaveLength(1)
-    expect(body.get('.el-dialog__title').text()).toBe('检测提醒')
-    expect(body.get('.el-dialog').text()).toContain('一号皮带机、二号皮带机后台处理未完成')
-    expect(body.get('.el-dialog').text()).not.toContain('OCR 忙')
-    await body.get('.dialog-actions .el-button--primary').trigger('click')
-    await flushPromises()
-
-    // 确认后切页及重连保留漏采历史，不重复弹窗。
-    await router.push('/history')
-    await flushPromises()
-    expect(wrapper.get('.runtime-alert').text()).toContain('本次监测有未采集记录')
-    connection.value = 'reconnecting'
-    applySnapshot({ ...snapshot, sequence: 20 })
-    await nextTick()
-    connection.value = 'connected'
-    applySnapshot({ ...snapshot, sequence: 1 }, true)
-    await flushPromises()
-    expect(body.find('.el-dialog').exists()).toBe(false)
-
-    // 容量释放和新周期成功均不表示原皮带已经补测。
-    applySnapshot({
-      ...snapshot,
-      sequence: 2,
-      machines: snapshot.machines.map((machine) => ({
-        ...machine,
-        warning: '',
-        inflight_count: 0,
-        waiting_cycle_reset: false,
-      })),
-      cycles: [
-        {
-          machine_id: '1',
-          cycle_id: 'later-success',
-          state: 'COMMITTED',
-          onsite_phase_closed: true,
-          stages: {},
-          recognized_lines: [],
-          final_frequency_hz: 50,
-          start_time: null,
-          finish_time: null,
-          errors: [],
-        },
-      ],
-    })
-    await flushPromises()
-    expect(wrapper.get('.runtime-alert').text()).toContain('本次监测有未采集记录')
-    expect(body.find('.el-dialog').exists()).toBe(false)
+    const popover = body.get('.abnormal-notifications-popover').element
+    events = [{ ...events[0]!, abnormal_event_id: 2 }, ...events]
     applySnapshot({
       ...snapshot,
       sequence: 3,
-      status: 'starting',
-      started_at: 'run-2',
-      machines: [],
+      abnormal_events_revision: 2,
+      abnormal_events_latest_id: 2,
     })
     await flushPromises()
-    expect(wrapper.find('.runtime-alert').exists()).toBe(false)
-  })
+    expect(body.get('.abnormal-notifications-popover').element).toBe(popover)
+    expect(body.findAll('.notification-event')).toHaveLength(2)
+    await body.get('[aria-label="关闭异常提醒"]').trigger('click')
+    await flushPromises()
+    expect(trigger.attributes('aria-expanded')).toBe('false')
 
-  it('弹窗打开时合并新事件，确认后同文案的新版本再次提醒', async () => {
-    snapshot = {
-      ...snapshot,
-      started_at: 'run-1',
-      machines: [createWarningMachine('1', '一号机', 1)],
-    }
-    const { wrapper } = await mountApp('/machines')
-    const body = new DOMWrapper(document.body)
-    applySnapshot({
-      ...snapshot,
-      sequence: 2,
-      machines: [createWarningMachine('1', '一号机', 2), createWarningMachine('2', '二号机', 1)],
-    })
-    await flushPromises()
-    expect(body.findAll('.el-dialog')).toHaveLength(1)
-    expect(body.get('.el-dialog').text()).toContain('一号机、二号机后台处理未完成')
-    await body.get('.dialog-actions .el-button--primary').trigger('click')
-    await flushPromises()
-    expect(wrapper.get('.runtime-alert').text()).toContain('本次监测有未采集记录')
-
-    // 新版本只重新提醒有新拒收的机器。
-    applySnapshot({
-      ...snapshot,
-      sequence: 3,
-      machines: [createWarningMachine('1', '一号机', 2), createWarningMachine('2', '二号机', 2)],
-    })
-    await flushPromises()
-    expect(body.findAll('.el-dialog')).toHaveLength(1)
-    expect(body.get('.el-dialog').text()).toContain('二号机后台处理未完成')
-    expect(body.get('.el-dialog').text()).not.toContain('一号机')
-  })
-
-  it('红色替换橙色，清理失败不重弹，starting 保留旧故障，新启动失败再次提醒', async () => {
-    snapshot = {
-      ...snapshot,
-      started_at: 'run-1',
-      machines: [createWarningMachine('1', '一号机', 1)],
-    }
-    const { wrapper, router } = await mountApp('/machines')
-    const body = new DOMWrapper(document.body)
-    const failure = {
-      ...snapshot,
-      status: 'stopping' as const,
-      running: true,
-      failure: 'OCR execution 原始诊断 machine=1',
-      failure_summary: 'OCR 识别超时',
-    }
-    applySnapshot({ ...failure, sequence: 2 })
-    await flushPromises()
-    expect(body.findAll('.el-dialog')).toHaveLength(1)
-    expect(body.get('.el-dialog__title').text()).toBe('监测故障')
-    expect(body.get('.el-dialog').text()).toContain(
-      'OCR 识别超时，请暂停换带，待资源释放完成后重新启动监测。',
-    )
-    expect(body.get('.el-dialog').text()).not.toContain('后台处理未完成')
-    expect(wrapper.get('.monitoring-status').text()).toBe('正在停止')
-    await body.get('.dialog-actions .el-button--primary').trigger('click')
-    await flushPromises()
-
-    // 同一故障只更新红色提示，不再弹窗，也不补弹期间收到的机器提醒。
-    applySnapshot({
-      ...failure,
-      sequence: 3,
-      status: 'failed',
-      cleanup_failed: true,
-      machines: [createWarningMachine('1', '一号机', 2)],
-    })
-    await flushPromises()
-    expect(body.find('.el-dialog').exists()).toBe(false)
-    expect(wrapper.get('.runtime-alert.error').text()).toContain(
-      'OCR 识别超时且资源释放失败，暂不可重启，请暂停换带并查看异常。',
-    )
-    await router.push('/abnormal')
-    await flushPromises()
-    expect(wrapper.find('.runtime-alert.error').exists()).toBe(true)
-
-    // 启动时保留旧故障提示，新一轮发生相同故障时仍需再次提醒。
+    // 关闭后新编号可以重新展开，查询失败仍展示最后有效结果。
+    events = [{ ...events[0]!, abnormal_event_id: 3 }, ...events]
     applySnapshot({
       ...snapshot,
       sequence: 4,
-      started_at: 'run-2',
-      status: 'starting',
-      machines: [],
+      abnormal_events_revision: 3,
+      abnormal_events_latest_id: 3,
     })
     await flushPromises()
-    expect(wrapper.find('.runtime-alert.error').exists()).toBe(true)
-    expect(body.find('.el-dialog').exists()).toBe(false)
-    applySnapshot({ ...failure, sequence: 5, started_at: 'run-2', status: 'failed', machines: [] })
-    await flushPromises()
-    expect(body.findAll('.el-dialog')).toHaveLength(1)
-    await body.get('.dialog-actions .el-button--primary').trigger('click')
-    await flushPromises()
-
-    // 只有后续运行真正 running 才移除旧红条。
+    expect(trigger.attributes('aria-expanded')).toBe('true')
+    failRead = true
     applySnapshot({
       ...snapshot,
-      sequence: 6,
-      started_at: 'run-3',
-      status: 'starting',
-      machines: [],
+      sequence: 5,
+      abnormal_events_revision: 4,
+      abnormal_events_latest_id: 4,
     })
     await flushPromises()
-    expect(wrapper.find('.runtime-alert.error').exists()).toBe(true)
-    applySnapshot({
-      ...snapshot,
-      sequence: 7,
-      started_at: 'run-3',
-      status: 'running',
-      running: true,
-      machines: [],
-    })
-    await flushPromises()
-    expect(wrapper.find('.runtime-alert').exists()).toBe(false)
-    expect(body.find('.el-dialog').exists()).toBe(false)
+    expect(trigger.attributes('aria-label')).toContain('3 条待处理，同步失败')
+    expect(body.get('.abnormal-notifications-popover').text()).toContain('异常查询超时')
+    expect(body.findAll('.notification-event')).toHaveLength(3)
   })
 
-  it.each(['知道了', '关闭', 'Escape'])(
-    '%s 只确认提示，保留键盘焦点恢复且不发送控制命令',
-    async (action) => {
-      const { wrapper } = await mountApp('/machines')
-      const body = new DOMWrapper(document.body)
-      const previousFocus = wrapper.get<HTMLAnchorElement>(
-        '.el-menu-item[data-navigation-path="/machines"]',
-      )
-      previousFocus.element.focus()
-      applySnapshot({
-        ...snapshot,
-        sequence: 2,
-        started_at: 'run-1',
-        machines: [createWarningMachine('1', '一号机', 1)],
-      })
-      await flushPromises()
-      const dialog = body.get('.el-dialog')
-      expect(dialog.element.contains(document.activeElement)).toBe(true)
-
-      // 原 ElDialog 保留 Tab 焦点限制及统一关闭入口。
-      const acknowledgeButton = dialog.get<HTMLButtonElement>('.dialog-actions .el-button--primary')
-      acknowledgeButton.element.focus()
-      await acknowledgeButton.trigger('keydown', { key: 'Tab' })
-      expect(dialog.element.contains(document.activeElement)).toBe(true)
-      if (action === 'Escape') await dialog.trigger('keydown', { key: 'Escape' })
-      else if (action === '关闭') await dialog.get('.el-dialog__headerbtn').trigger('click')
-      else await acknowledgeButton.trigger('click')
-      await flushPromises()
-      await new Promise((resolve) => setTimeout(resolve, 0))
-      expect(body.find('.el-dialog').exists()).toBe(false)
-      expect(document.activeElement).toBe(previousFocus.element)
-      expect(wrapper.get('.runtime-alert').text()).toContain('本次监测有未采集记录')
-      expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/monitoring/'))).toBe(false)
-      expect(
-        native.invoke.mock.calls.every(([command]) =>
-          ['get_backend_status', 'get_backend_connection'].includes(command),
-        ),
-      ).toBe(true)
-    },
-  )
-
-  it('查看异常先关闭弹窗再导航，未知系统故障保留实际原因', async () => {
+  it('运行故障和机器警告不生成重复事件，资源清理失败仍明确提示', async () => {
     snapshot = {
       ...snapshot,
       started_at: 'run-1',
       status: 'stopping',
       running: true,
-      failure: '证据图片写入失败：磁盘空间不足',
+      failure: '原始系统故障',
+      failure_summary: 'OCR 识别超时',
+      machines: [createWarningMachine('1', '一号机', 1)],
     }
+    const { wrapper } = await mountApp('/machines')
+    expect(wrapper.get('.monitoring-status').text()).toBe('正在停止')
+    expect(wrapper.find('.runtime-alert').exists()).toBe(false)
+    expect(document.querySelector('.el-dialog')).toBeNull()
+    expect(wrapper.get('.abnormal-notifications-trigger').attributes('aria-label')).toContain(
+      '0 条待处理',
+    )
+
+    // 系统清理提示保留，不计入异常徽标。
+    applySnapshot({ ...snapshot, sequence: 2, cleanup_failed: true })
+    await flushPromises()
+    expect(wrapper.text()).toContain('资源释放失败，暂不可重新启动监测')
+    expect(wrapper.get('.abnormal-notifications-trigger').attributes('aria-label')).toContain(
+      '0 条待处理',
+    )
+  })
+
+  it('历史记录静默显示总数，最多五条，按编号打开详情，处理成功立即同步', async () => {
+    const history = Array.from({ length: 7 }, (_, index) => ({
+      abnormal_event_id: 31 + index,
+      machine_id: '1',
+      reason: `异常原因 ${31 + index}`,
+      create_time: 1791021600,
+      update_time: 1791021600,
+      handling_status: 'pending',
+      cycle_id: null,
+      event_type: null,
+      event_id: null,
+      detail: null,
+      frequency_meter_serial: null,
+      frequency_value_hz: null,
+      capacity: null,
+      occupied: null,
+    }))
+    const defaultFetch = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation(async (input: string, options?: RequestInit) => {
+      const url = new URL(input)
+      if (!url.pathname.startsWith('/api/v1/abnormal-events')) return defaultFetch(input, options)
+      const eventId = Number(url.pathname.split('/')[4])
+      const event = history.find((entry) => entry.abnormal_event_id === eventId)
+      if (options?.method === 'PUT' && event)
+        event.handling_status = JSON.parse(String(options.body)).handling_status
+      const pending = url.searchParams.get('handling_status') === 'pending'
+      const events = pending
+        ? history.filter((entry) => entry.handling_status === 'pending')
+        : history
+      const data = event
+        ? { event }
+        : url.pathname.endsWith('/machines')
+          ? { machine_ids: ['1'] }
+          : {
+              events: events.slice(0, Number(url.searchParams.get('page_size')) || 20),
+              total: events.length,
+              page: 1,
+              page_size: 20,
+              total_pages: 1,
+            }
+      return new Response(JSON.stringify({ success: true, data, message: '' }))
+    })
+    snapshot = { ...snapshot, machines: [createWarningMachine('1', '一号皮带机', 0)] }
     const { wrapper, router } = await mountApp('/machines')
     const body = new DOMWrapper(document.body)
-    expect(body.get('.el-dialog').text()).toContain('证据图片写入失败：磁盘空间不足')
-    await body.get('.dialog-actions .el-button:not(.el-button--primary)').trigger('click')
+    const trigger = wrapper.get('.abnormal-notifications-trigger')
+    expect(trigger.attributes('aria-label')).toContain('7 条待处理')
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+    await trigger.trigger('click')
     await flushPromises()
-    expect(router.currentRoute.value.path).toBe('/abnormal')
-    expect(body.find('.el-dialog').exists()).toBe(false)
-    expect(wrapper.find('.runtime-alert.error').exists()).toBe(true)
+    await vi.waitFor(() => expect(body.findAll('.notification-event')).toHaveLength(5))
+    expect(body.get('.notification-event').text()).toContain('一号皮带机')
+    await body.get('.notification-event').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query.event_id).toBe('31')
+    expect(body.get('.abnormal-detail-reason').text()).toBe('异常原因 31')
+
+    // 处理成功无需等待 SSE，真实机器警告保持原状态。
+    const handlingButton = body
+      .findAll('.abnormal-event-dialog button')
+      .find((button) => button.text().includes('标记已处理'))!
+    await handlingButton.trigger('click')
+    await flushPromises()
+    expect(trigger.attributes('aria-label')).toContain('6 条待处理')
+    expect(runtime.value!.machines[0]!.warning).toContain('本次启动未采集')
+    expect(body.get('.abnormal-detail-reason').text()).toBe('异常原因 31')
+    await body.get('.abnormal-event-dialog .el-dialog__headerbtn').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query.event_id).toBeUndefined()
+
+    // 同一页面从气泡打开另一条记录，查看和关闭不提交处理状态。
+    await trigger.trigger('click')
+    await flushPromises()
+    await vi.waitFor(() => expect(body.findAll('.notification-event')).toHaveLength(5))
+    expect(body.get('.notification-event').text()).toContain('异常原因 32')
+    await body.get('.notification-event').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query.event_id).toBe('32')
+    expect(body.get('.abnormal-detail-reason').text()).toBe('异常原因 32')
+    expect(fetchMock.mock.calls.filter(([, options]) => options?.method === 'PUT')).toHaveLength(1)
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/monitoring/'))).toBe(false)
   })
 
@@ -1028,7 +934,7 @@ describe('跨页面运行告警', () => {
     ['stopping', '正在停止'],
     ['failed', '监测故障'],
     ['stopped', '监测未运行'],
-  ] as const)('顶部 %s 按 status 显示，资源占用布尔值不产生红色事件', async (status, label) => {
+  ] as const)('顶部 %s 按 status 独立显示', async (status, label) => {
     snapshot = { ...snapshot, status, running: true, started_at: 'run-1' }
     const { wrapper } = await mountApp('/machines')
     expect(wrapper.get('.monitoring-status').text()).toBe(label)

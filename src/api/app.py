@@ -142,6 +142,11 @@ def create_app(
             application.state.machine_service.list_machines,
             gpu_memory_monitor=shared_gpu_memory_monitor,
         )
+        # 未启动监测时也通过同一事件循环发布异常处理状态。
+        shared_runtime_host.loop = asyncio.get_running_loop()
+        application.state.abnormal_event_service.abnormal_event_repo.notify_change = (
+            shared_runtime_host.post_abnormal_events_change
+        )
         if abnormal_event_service is None:
             application.state.abnormal_event_service.database_provider = (
                 shared_runtime_host.get_runtime_database

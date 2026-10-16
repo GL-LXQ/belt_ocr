@@ -137,5 +137,7 @@ class RuntimeSnapshot(BaseModel):
     started_at: str | None
     io_status: Literal["connected", "disconnected"] | None = None
     sequence: int = Field(ge=0)
+    abnormal_events_revision: int = Field(default=0, ge=0)
+    abnormal_events_latest_id: int = Field(default=0, ge=0)
     machines: list[RuntimeMachine]
     cycles: list[RuntimeCycle]

@@ -188,7 +188,6 @@ onMounted(refreshSummary)
       show-icon
       v-if="
         runtimeError ||
-        runtime?.failure ||
         snapshotRequest.error.value ||
         summaryRequest.error.value
       "
@@ -196,7 +195,6 @@ onMounted(refreshSummary)
     >
       <span>{{
         runtimeError ||
-        runtime?.failure ||
         snapshotRequest.error.value ||
         summaryRequest.error.value
       }}</span>
