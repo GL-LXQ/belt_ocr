@@ -155,7 +155,14 @@ def create_configuration_router() -> APIRouter:
                     request.app.state.machine_service.list_machines,
                     expected_revision=configuration_input.revision,
                 )
-                return Result.ok(snapshot, "配置已保存，下次开始监测时生效。")
+
+                # SDK 路径变更时提示完全重启软件。
+                message = (
+                    "SDK 路径已保存，请完全退出并重新打开软件后再启动监测。"
+                    if snapshot["restart_required"]
+                    else "配置已保存，下次启动监测时生效。"
+                )
+                return Result.ok(snapshot, message)
             except ConfigurationConflictError as error:
                 conflict_detected = True
                 return Result.error(str(error), data={"field": error.field})

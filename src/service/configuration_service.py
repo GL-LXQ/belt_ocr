@@ -14,6 +14,7 @@ import yaml
 from pydantic import ValidationError
 
 from src.ocr_pipeline.config import DiagnosticsConfig, ROIConfig
+from src.camera.hikrobot_sdk import MVS_BINDING_RELATIVE_PATH
 
 from src.config_util import (
     AppConfig,
@@ -224,6 +225,16 @@ class ConfigurationService:
             if type(value) is type(baseline_value) and value == baseline_value:
                 continue
 
+            # SDK 路径变更时检查官方绑定文件。
+            if name == "mvs_development_directory":
+                development_directory = (self.configuration_directory / value).resolve()
+                binding_path = development_directory / MVS_BINDING_RELATIVE_PATH
+                if not binding_path.is_file():
+                    raise ConfigurationServiceError(
+                        f"未找到官方 Python 绑定文件：{binding_path}",
+                        name,
+                    )
+
             # 将独立段落的字段写回对应 YAML 段落。
             if section_name in ("roi", "diagnostics"):
                 document[section_name] = deepcopy(document.get(section_name) or {})
@@ -340,6 +351,7 @@ class ConfigurationService:
                         "database_path": Path("/config/data.sqlite3"),  # 只读展示路径
                     },
                     "revision": "SHA-256 摘要",  # 已保存文件字节的版本
+                    "restart_required": False,  # 本次是否修改 SDK 路径
                 }
         """
         with self._lock:
@@ -356,6 +368,12 @@ class ConfigurationService:
 
             # 先完成校验，保留未知段落、未展示字段和原始相对路径。
             document, settings = self.prepare_configuration(draft, machines)
+
+            # 标记本次保存是否修改 SDK 路径。
+            restart_required = (
+                settings["mvs_development_directory"]
+                != self.settings["mvs_development_directory"]
+            )
             temporary_path = None
             try:
                 if self.configuration_path.read_bytes() != self.source_bytes:
@@ -370,6 +388,7 @@ class ConfigurationService:
                     return {
                         "settings": deepcopy(self.settings),
                         "revision": sha256(self.source_bytes).hexdigest(),
+                        "restart_required": False,
                     }
 
                 # 在同目录写完临时文件并关闭句柄，兼容 Windows 替换。
@@ -409,4 +428,5 @@ class ConfigurationService:
             return {
                 "settings": deepcopy(settings),
                 "revision": sha256(content).hexdigest(),
+                "restart_required": restart_required,
             }

@@ -372,7 +372,9 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
     expected["roi"].update({"enabled": False, "x": -10})
     expected["diagnostics"]["enabled"] = False
     assert yaml.safe_load(configuration_path.read_text(encoding="utf-8")) == expected
-    assert service.read_configuration() == saved
+    assert service.read_configuration()["settings"] == saved["settings"]
+    assert service.read_configuration()["revision"] == saved["revision"]
+    assert saved["restart_required"] is False
 
     # 运行模块重新加载采集参数、ROI 和诊断开关。
     configuration = load_config(tmp_path)
@@ -384,8 +386,13 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
     assert recognition.roi.w == 640
     assert recognition.diagnostics.enabled is False
 
+    # 创建新目录中的官方绑定文件。
+    binding_path = tmp_path.parent / "新 SDK/Development/Samples/Python/MvImport"
+    binding_path.mkdir(parents=True, exist_ok=True)
+    (binding_path / "MvCameraControl_class.py").write_text("", encoding="utf-8")
+
     # 修改 SDK 路径后按现有规则解析，其他路径仍保持原值。
-    service.save_configuration(
+    saved = service.save_configuration(
         {"mvs_development_directory": "../新 SDK/Development"},
         lambda: {"machines": [{"id": 1, "enabled": True}]},
         expected_revision=saved["revision"],
@@ -395,6 +402,7 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
         tmp_path / "../新 SDK/Development"
     ).resolve()
     assert configuration.database_path == (tmp_path / "database.sqlite3").resolve()
+    assert saved["restart_required"] is True
 
 
 def test_extended_configuration_rejects_invalid_values_without_writing(tmp_path):
@@ -492,3 +500,110 @@ def test_runtime_guard_blocks_extended_configuration_save(tmp_path, monkeypatch)
 
     asyncio.run(check_monitoring_guard())
     assert load_config(tmp_path).capture_target_frame_count == 240
+
+
+def test_sdk_path_validation_preserves_file_and_allows_unchanged_path(tmp_path):
+    """验证 SDK 路径变更检查绑定文件，原路径不变时可保存其他参数。"""
+    import pytest
+
+    create_configuration_file(tmp_path)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    original_bytes = service.configuration_path.read_bytes()
+    machine_reader = lambda: {"machines": [{"id": 1, "enabled": True}]}
+
+    # 不存在的目录和缺少官方绑定的目录均不能保存。
+    (tmp_path / "empty-sdk").mkdir()
+    for directory in ("missing-sdk", "empty-sdk"):
+        with pytest.raises(ConfigurationServiceError) as failure:
+            service.save_configuration(
+                {"mvs_development_directory": directory},
+                machine_reader,
+                expected_revision=snapshot["revision"],
+            )
+        assert failure.value.field == "mvs_development_directory"
+        assert "MvCameraControl_class.py" in str(failure.value)
+        assert service.configuration_path.read_bytes() == original_bytes
+        assert service.read_configuration() == snapshot
+
+    # 原 SDK 路径不存在但未修改时，允许保存普通参数。
+    saved = service.save_configuration(
+        {"mvs_development_directory": "mvs", "capture_window_ms": 1500},
+        machine_reader,
+        expected_revision=snapshot["revision"],
+    )
+    assert saved["restart_required"] is False
+    assert load_config(tmp_path).capture_window_ms == 1500
+
+    # 无变化保存不要求重启，也不改写文件。
+    saved_bytes = service.configuration_path.read_bytes()
+    unchanged = service.save_configuration(
+        {"mvs_development_directory": "mvs"},
+        machine_reader,
+        expected_revision=saved["revision"],
+    )
+    assert unchanged["restart_required"] is False
+    assert service.configuration_path.read_bytes() == saved_bytes
+
+
+def test_saved_sdk_change_reports_restart_and_keeps_loader_guard(tmp_path, monkeypatch):
+    """验证接口提示与已加载 SDK 后的路径切换保护一致。"""
+    import pytest
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from src.api.configuration_routes import create_configuration_router
+    from src.camera import hikrobot_sdk
+    from src.exceptions import MvsError
+
+    create_configuration_file(tmp_path)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    binding_path = tmp_path / "new-sdk" / hikrobot_sdk.MVS_BINDING_RELATIVE_PATH
+    binding_path.parent.mkdir(parents=True)
+    binding_path.write_text("", encoding="utf-8")
+
+    # 模拟本进程已经加载旧 SDK，保留真实加载函数的目录保护。
+    dll_directory = tmp_path / "runtime"
+    monkeypatch.setattr(
+        hikrobot_sdk,
+        "_binding_directories",
+        ((tmp_path / "mvs").resolve(), dll_directory),
+    )
+
+    # 使用真实配置接口和保存服务，仅替换宿主写入调度。
+    async def run_mutation(operation):
+        return operation()
+
+    application = FastAPI()
+    application.state.configuration_service = service
+    application.state.machine_service = SimpleNamespace(
+        list_machines=lambda: {"machines": [{"id": 1, "enabled": True}]},
+    )
+    application.state.runtime_host = SimpleNamespace(run_mutation=run_mutation)
+    application.include_router(create_configuration_router())
+    with TestClient(application) as client:
+        response = client.put("/configuration", json={
+            "settings": {"mvs_development_directory": "new-sdk"},
+            "revision": snapshot["revision"],
+        })
+        assert response.status_code == 200
+        result = response.json()
+        assert result["data"]["restart_required"] is True
+        assert result["message"] == (
+            "SDK 路径已保存，请完全退出并重新打开软件后再启动监测。"
+        )
+
+        # 保存普通参数时仍返回下次启动监测的提示。
+        response = client.put("/configuration", json={
+            "settings": {"capture_target_frame_count": 240},
+            "revision": result["data"]["revision"],
+        })
+        assert response.status_code == 200
+        assert response.json()["data"]["restart_required"] is False
+        assert response.json()["message"] == "配置已保存，下次启动监测时生效。"
+
+    # 新路径已保存，但同一进程仍拒绝加载不同的 SDK。
+    configuration = load_config(tmp_path)
+    with pytest.raises(MvsError, match="SDK 路径修改后请重启应用"):
+        hikrobot_sdk.load_mvs_sdk(configuration.mvs_development_directory, dll_directory)

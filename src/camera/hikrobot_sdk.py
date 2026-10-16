@@ -17,6 +17,7 @@ from src.exceptions import MvsError
 
 
 PIXEL_TYPE_MONO8 = 0x01080001
+MVS_BINDING_RELATIVE_PATH = Path("Samples/Python/MvImport/MvCameraControl_class.py")
 logger = logging.getLogger(__name__)
 
 
@@ -630,8 +631,9 @@ def load_mvs_sdk(development_directory: Path, dll_directory: Path | None = None)
         raise MvsError("SDK 路径修改后请重启应用。")
 
     # 将官方 Python 绑定目录加入模块搜索路径。
-    import_directory = development_directory / "Samples" / "Python" / "MvImport"
-    if not (import_directory / "MvCameraControl_class.py").is_file():
+    binding_path = development_directory / MVS_BINDING_RELATIVE_PATH
+    import_directory = binding_path.parent
+    if not binding_path.is_file():
         raise MvsError(f"未找到官方 Python 绑定：{import_directory}")
     if str(import_directory) not in sys.path:
         sys.path.insert(0, str(import_directory))

@@ -273,7 +273,11 @@ async function submit() {
   message.value = ''
   try {
     // 保存时提交草稿和读取到的版本，由后端完成完整校验。
-    const result = await api<{ settings: Configuration; revision?: string }>('/configuration', {
+    const result = await api<{
+      settings: Configuration
+      revision?: string
+      restart_required: boolean
+    }>('/configuration', {
       method: 'PUT',
       body: JSON.stringify({
         settings: draft.value,
@@ -287,7 +291,10 @@ async function submit() {
       Object.fromEntries(Object.entries(result.settings).filter(([key]) => editable.has(key))),
     )
     baseline.value = JSON.stringify(draft.value)
-    message.value = '配置已保存，下次启动监测时生效。'
+    // 按后端返回的生效范围显示保存结果。
+    message.value = result.restart_required
+      ? 'SDK 路径已保存，请完全退出并重新打开软件后再启动监测。'
+      : '配置已保存，下次启动监测时生效。'
   } catch (failure) {
     // 显示字段错误或版本冲突，保留当前草稿。
     error.value = errorText(failure)
@@ -565,6 +572,7 @@ onActivated(() => {
                 "
               />
             </ElFormItem>
+            <p class="muted">修改 SDK 路径后，请完全退出并重新打开软件再启动监测。</p>
           </section>
           <ElCollapse class="panel readonly-section">
             <ElCollapseItem name="readonly">

@@ -55,10 +55,18 @@ beforeEach(() => {
   vi.mocked(api).mockReset()
   vi.mocked(api).mockImplementation(async (path, options) => {
     if (path === '/machines') return { machines: [] }
+    let restartRequired = false
     if (options?.method === 'PUT') {
+      restartRequired =
+        JSON.parse(options.body as string).settings.mvs_development_directory !==
+        settings.mvs_development_directory
       settings = { ...settings, ...JSON.parse(options.body as string).settings }
     }
-    return { settings: structuredClone(settings), revision: 'revision-1' }
+    return {
+      settings: structuredClone(settings),
+      revision: 'revision-1',
+      restart_required: restartRequired,
+    }
   })
 })
 
@@ -115,6 +123,10 @@ describe('相机采集精简', () => {
       mvs_development_directory: 'D:/相机 SDK/MVS/Development',
     })
 
+    expect(wrapper.get('[role="status"]').text()).toBe(
+      'SDK 路径已保存，请完全退出并重新打开软件后再启动监测。',
+    )
+
     // 重新读取后显示已保存值，再开启 ROI 恢复输入。
     await getButton('重新读取').trigger('click')
     await flushPromises()
@@ -124,6 +136,32 @@ describe('相机采集精简', () => {
     )
     await wrapper.get('[aria-label="启用识别区域"]').trigger('click')
     expect(wrapper.get('[id="roi.x"]').attributes('disabled')).toBeUndefined()
+  })
+
+  it('SDK 路径被拒绝时保留草稿并标记路径输入框', async () => {
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+    await wrapper.get('#mvs_development_directory').setValue('D:/missing-sdk')
+    vi.mocked(api).mockRejectedValueOnce(
+      new ApiError(
+        '未找到官方 Python 绑定文件：D:/missing-sdk/Samples/Python/MvImport/MvCameraControl_class.py',
+        400,
+        'mvs_development_directory',
+      ),
+    )
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    // 保存失败后保留用户输入，不显示成功提示。
+    expect(wrapper.get<HTMLTextAreaElement>('#mvs_development_directory').element.value).toBe(
+      'D:/missing-sdk',
+    )
+    expect(wrapper.get('#mvs_development_directory').attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get('.configuration-footer [role="alert"]').text()).toContain(
+      '未找到官方 Python 绑定文件',
+    )
+    expect(wrapper.find('[role="status"]').exists()).toBe(false)
+    expect(settings.mvs_development_directory).toBe('../MVS/Development')
   })
 
   it.each([
@@ -147,6 +185,7 @@ describe('相机采集精简', () => {
       revision: 'revision-1',
     })
     expect(settings).toMatchObject(hidden)
+    expect(wrapper.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
     expect(wrapper.text()).toContain('已与配置同步')
 
     // 重新读取后继续保留已保存的隐藏值。
