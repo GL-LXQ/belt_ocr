@@ -10,8 +10,14 @@ import {
   Refresh,
   Search,
 } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
 import DateRangeFilter from './DateRangeFilter.vue'
-import type { AdditionalTextLength, RecordFilters, RecordMachine } from '../lib/types'
+import {
+  textLengthOptions,
+  type AdditionalTextLength,
+  type RecordFilters,
+  type RecordMachine,
+} from '../lib/types'
 
 const props = defineProps<{
   modelValue: RecordFilters
@@ -21,14 +27,12 @@ const props = defineProps<{
 const emit = defineEmits<{ 'update:modelValue': [value: RecordFilters]; search: []; reset: [] }>()
 // 下拉框使用明确的“全部”选项，提交查询时仍传递空字符串。
 const ALL_FILTER_OPTION = '__all__'
-const additionalLengthOptions: { value: AdditionalTextLength; label: string }[] = [
-  { value: '8', label: '8 位' },
-  { value: '3', label: '3 位' },
-  { value: '2', label: '2 位' },
-]
+const additionalLengthOptions = textLengthOptions
+// 根据主筛选和已添加条件计算仍可追加的文字类别。
 const availableAdditionalLengths = computed(() =>
   additionalLengthOptions.filter(
     (option) =>
+      option.value !== props.modelValue.text_length &&
       !props.modelValue.additional_text_conditions.some(
         (condition) => condition.length === option.value,
       ),
@@ -58,6 +62,24 @@ function removeAdditionalCondition(index: number) {
       (_, conditionIndex) => conditionIndex !== index,
     ),
   )
+}
+
+function updateTextLength(length: string) {
+  if (
+    length &&
+    props.modelValue.additional_text_conditions.some((condition) => condition.length === length)
+  ) {
+    ElMessage.warning('该类别已添加，请先移除对应追加条件。')
+    return
+  }
+  emit('update:modelValue', {
+    ...props.modelValue,
+    text_length: length === ALL_FILTER_OPTION ? '' : length,
+  })
+}
+
+function getTextLengthLabel(length: AdditionalTextLength) {
+  return textLengthOptions.find((option) => option.value === length)?.label ?? length
 }
 </script>
 <template>
@@ -173,21 +195,11 @@ function removeAdditionalCondition(index: number) {
           <ElSelect
             :model-value="modelValue.text_length || ALL_FILTER_OPTION"
             aria-label="完整行位数"
-            @update:model-value="
-              emit('update:modelValue', {
-                ...modelValue,
-                text_length: $event === ALL_FILTER_OPTION ? '' : $event,
-              })
-            "
+            @update:model-value="updateTextLength"
           >
             <ElOption :value="ALL_FILTER_OPTION" label="不限位数" />
             <ElOption
-              v-for="length in [
-                { value: 'long', label: '>8 位' },
-                { value: '8', label: '8 位' },
-                { value: '3', label: '3 位' },
-                { value: '2', label: '2 位' },
-              ]"
+              v-for="length in textLengthOptions"
               :key="length.value"
               :value="length.value"
               :label="length.label"
@@ -225,24 +237,30 @@ function removeAdditionalCondition(index: number) {
         :key="condition.length"
         class="additional-text-condition"
       >
-        <span class="additional-text-condition-label">{{ condition.length }} 位文字</span>
+        <span class="additional-text-condition-label"
+          >{{ getTextLengthLabel(condition.length) }}文字</span
+        >
         <ElInput
           :model-value="condition.text"
-          :aria-label="`${condition.length} 位文字`"
-          :placeholder="`输入 ${condition.length} 位文字`"
+          :aria-label="`${getTextLengthLabel(condition.length)}文字`"
+          :placeholder="`输入 ${getTextLengthLabel(condition.length)}文字`"
           @update:model-value="updateAdditionalText(index, $event)"
         />
         <ElButton
           text
           class="remove-text-condition-button"
-          :aria-label="`移除 ${condition.length} 位文字条件`"
+          :aria-label="`移除 ${getTextLengthLabel(condition.length)}文字条件`"
           @click="removeAdditionalCondition(index)"
         >
           <ElIcon aria-hidden="true"><Close /></ElIcon>
         </ElButton>
       </div>
       <div class="additional-text-toolbar">
-        <ElDropdown trigger="click" @command="addAdditionalCondition">
+        <ElDropdown
+          v-if="availableAdditionalLengths.length"
+          trigger="click"
+          @command="addAdditionalCondition"
+        >
           <ElButton text type="primary" class="add-text-condition-button">
             <ElIcon aria-hidden="true"><Plus /></ElIcon>
             追加条件
@@ -250,10 +268,9 @@ function removeAdditionalCondition(index: number) {
           <template #dropdown>
             <ElDropdownMenu>
               <ElDropdownItem
-                v-for="option in additionalLengthOptions"
+                v-for="option in availableAdditionalLengths"
                 :key="option.value"
                 :command="option.value"
-                :disabled="!availableAdditionalLengths.some((item) => item.value === option.value)"
               >
                 追加 {{ option.label }}文字
               </ElDropdownItem>

@@ -95,7 +95,7 @@ describe('Element Plus 记录筛选', () => {
     await flushPromises()
     await body
       .findAll('.el-dropdown-menu li')
-      .find((item) => item.text().includes('8 位文字'))!
+      .find((item) => item.text() === '追加 8 位文字')!
       .trigger('click')
     await flushPromises()
     expect(wrapper.emitted('update:modelValue')!.at(-1)![0]).toEqual({
@@ -113,6 +113,56 @@ describe('Element Plus 记录筛选', () => {
     await wrapper.get('[aria-label="移除 8 位文字条件"]').trigger('click')
     await flushPromises()
     expect(wrapper.emitted('update:modelValue')!.at(-1)![0]).toEqual(emptyFilters())
+  })
+
+  it('根据主筛选和已添加条件过滤追加类别', async () => {
+    await wrapper.setProps({
+      modelValue: {
+        ...emptyFilters(),
+        text_length: '8',
+        additional_text_conditions: [{ length: 'long', text: '' }],
+      },
+    })
+    await wrapper.get('.add-text-condition-button').trigger('click')
+    await flushPromises()
+    const options = new DOMWrapper(document.body)
+      .findAll('.el-dropdown-menu li')
+      .map((item) => item.text())
+    expect(options).toEqual(['追加 3 位文字', '追加 2 位文字'])
+  })
+
+  it('主筛选切换到已添加类别时保留原条件并提示', async () => {
+    await wrapper.setProps({
+      modelValue: {
+        ...emptyFilters(),
+        text_length: '8',
+        text_query: 'MAIN',
+        additional_text_conditions: [{ length: '3', text: 'ABC' }],
+      },
+    })
+    const textLengthSelect = wrapper.findAllComponents(ElSelect)[3]!
+    const emittedCount = wrapper.emitted('update:modelValue')?.length ?? 0
+    textLengthSelect.vm.$emit('update:modelValue', '3')
+    await flushPromises()
+    expect(wrapper.emitted('update:modelValue')?.length ?? 0).toBe(emittedCount)
+    expect(textLengthSelect.props('modelValue')).toBe('8')
+    expect(new DOMWrapper(document.body).find('.el-message').text()).toContain('该类别已添加')
+  })
+
+  it('全部类别已使用时隐藏追加入口', async () => {
+    await wrapper.setProps({
+      modelValue: {
+        ...emptyFilters(),
+        additional_text_conditions: [
+          { length: 'long', text: '' },
+          { length: '8', text: '' },
+          { length: '3', text: '' },
+          { length: '2', text: '' },
+        ],
+      },
+    })
+    expect(wrapper.find('.add-text-condition-button').exists()).toBe(false)
+    expect(wrapper.find('.additional-text-hint').text()).toBe('已添加全部文字条件')
   })
 
   it('日期确认不触发查询，重置只发出一个重置事件', async () => {

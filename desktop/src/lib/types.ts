@@ -81,7 +81,13 @@ export interface RecordMachine {
   machine_id: string
   machine_name: string
 }
-export type AdditionalTextLength = '8' | '3' | '2'
+export type AdditionalTextLength = 'long' | '8' | '3' | '2'
+export const textLengthOptions: { value: AdditionalTextLength; label: string }[] = [
+  { value: 'long', label: '>8 位' },
+  { value: '8', label: '8 位' },
+  { value: '3', label: '3 位' },
+  { value: '2', label: '2 位' },
+]
 export interface AdditionalTextCondition {
   length: AdditionalTextLength
   text: string

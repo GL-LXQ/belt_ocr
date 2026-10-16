@@ -9,8 +9,8 @@ camera:
   capture_target_frame_count: 120
   camera_timeout_ms: 50
   camera_pixel_format: Mono8
-  camera_exposure_time_us: 80.0
-  camera_gain: 0.0
+  camera_exposure_time_us: 80
+  camera_gain: 0
   camera_frame_rate_enabled: false
   camera_line_selector: Line1
   camera_line_mode: null
@@ -37,13 +37,13 @@ ocr:
 frequency:
   frequency_interval_ms: 100
   minimum_frequency_hz: 0.01
-  maximum_frequency_hz: 10000.0
+  maximum_frequency_hz: 10000
 machine:
   max_inflight_cycles: 8
   max_cycle_open_ms: 60000
   event_queue_capacity: 128
 io:
-  modbus_serial_port: COM8
+  modbus_serial_port: COM6
   modbus_baudrate: 115200
   modbus_parity: N
   modbus_stopbits: 1
