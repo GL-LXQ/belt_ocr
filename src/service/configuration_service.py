@@ -116,6 +116,7 @@ class ConfigurationService:
         self.source_bytes: bytes | None = None
         self.document = {}
         self.settings = {}
+        self.restart_required = False
 
     def read_configuration(self) -> dict:
         """读取原始配置供页面修改，暂不执行启动前的配置校验。
@@ -154,6 +155,7 @@ class ConfigurationService:
             return {
                 "settings": deepcopy(settings),
                 "revision": sha256(source_bytes).hexdigest(),
+                "restart_required": self.restart_required,
             }
 
     def prepare_configuration(self, draft: dict, machines: list[dict]) -> tuple[dict, dict]:
@@ -351,7 +353,7 @@ class ConfigurationService:
                         "database_path": Path("/config/data.sqlite3"),  # 只读展示路径
                     },
                     "revision": "SHA-256 摘要",  # 已保存文件字节的版本
-                    "restart_required": False,  # 本次是否修改 SDK 路径
+                    "restart_required": False,  # 当前服务实例是否仍要求重启软件
                 }
         """
         with self._lock:
@@ -369,8 +371,8 @@ class ConfigurationService:
             # 先完成校验，保留未知段落、未展示字段和原始相对路径。
             document, settings = self.prepare_configuration(draft, machines)
 
-            # 标记本次保存是否修改 SDK 路径。
-            restart_required = (
+            # 检查本次保存是否修改 SDK 路径。
+            sdk_path_changed = (
                 settings["mvs_development_directory"]
                 != self.settings["mvs_development_directory"]
             )
@@ -388,7 +390,7 @@ class ConfigurationService:
                     return {
                         "settings": deepcopy(self.settings),
                         "revision": sha256(self.source_bytes).hexdigest(),
-                        "restart_required": False,
+                        "restart_required": self.restart_required,
                     }
 
                 # 在同目录写完临时文件并关闭句柄，兼容 Windows 替换。
@@ -425,8 +427,9 @@ class ConfigurationService:
             self.source_bytes = content
             self.document = document
             self.settings = settings
+            self.restart_required = self.restart_required or sdk_path_changed
             return {
                 "settings": deepcopy(settings),
                 "revision": sha256(content).hexdigest(),
-                "restart_required": restart_required,
+                "restart_required": self.restart_required,
             }

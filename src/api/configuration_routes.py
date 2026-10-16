@@ -156,7 +156,7 @@ def create_configuration_router() -> APIRouter:
                     expected_revision=configuration_input.revision,
                 )
 
-                # SDK 路径变更时提示完全重启软件。
+                # 当前服务仍要求重启时，继续提示完全重启软件。
                 message = (
                     "SDK 路径已保存，请完全退出并重新打开软件后再启动监测。"
                     if snapshot["restart_required"]

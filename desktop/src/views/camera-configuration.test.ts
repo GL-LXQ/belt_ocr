@@ -53,13 +53,14 @@ beforeEach(() => {
     modbus_serial_port: 'COM3',
   }
   vi.mocked(api).mockReset()
+  let restartRequired = false
   vi.mocked(api).mockImplementation(async (path, options) => {
     if (path === '/machines') return { machines: [] }
-    let restartRequired = false
     if (options?.method === 'PUT') {
       restartRequired =
+        restartRequired ||
         JSON.parse(options.body as string).settings.mvs_development_directory !==
-        settings.mvs_development_directory
+          settings.mvs_development_directory
       settings = { ...settings, ...JSON.parse(options.body as string).settings }
     }
     return {
@@ -136,6 +137,31 @@ describe('相机采集精简', () => {
     )
     await wrapper.get('[aria-label="启用识别区域"]').trigger('click')
     expect(wrapper.get('[id="roi.x"]').attributes('disabled')).toBeUndefined()
+  })
+
+  it('SDK 路径保存后，保存普通参数、重新读取和重进页面仍提示重启', async () => {
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+    await wrapper.get('#mvs_development_directory').setValue('D:/new-sdk')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const restartMessage = 'SDK 路径已保存，请完全退出并重新打开软件后再启动监测。'
+    expect(wrapper.get('[role="status"]').text()).toBe(restartMessage)
+
+    // 后续普通参数保存继续展示后端保留的重启要求。
+    await wrapper.get('#camera_exposure_time_us').setValue('160')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('[role="status"]').text()).toBe(restartMessage)
+    await getButton('重新读取').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="status"]').text()).toBe(restartMessage)
+
+    // 重建页面后从读取接口恢复提示。
+    wrapper.unmount()
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+    expect(wrapper.get('[role="status"]').text()).toBe(restartMessage)
   })
 
   it('SDK 路径被拒绝时保留草稿并标记路径输入框', async () => {

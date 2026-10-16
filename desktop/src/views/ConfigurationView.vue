@@ -173,6 +173,7 @@ async function load() {
       api<{
         settings: Configuration
         revision: string
+        restart_required: boolean
         invalid_fields?: { field: string; raw_value: string; message: string }[]
       }>('/configuration', { signal }),
       api<{ machines: Machine[] }>('/machines', { signal }),
@@ -184,6 +185,12 @@ async function load() {
     settings.value = configuration.settings
     revision.value = configuration.revision
     machines.value = list.machines
+
+    // 重新读取后继续显示本次软件运行期间的重启要求。
+    if (configuration.restart_required) {
+      message.value = 'SDK 路径已保存，请完全退出并重新打开软件后再启动监测。'
+    }
+
     // 复制可编辑字段作为草稿，并记录初始内容供修改检测使用。
     draft.value = structuredClone(
       Object.fromEntries(

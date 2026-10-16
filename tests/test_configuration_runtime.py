@@ -594,14 +594,28 @@ def test_saved_sdk_change_reports_restart_and_keeps_loader_guard(tmp_path, monke
             "SDK 路径已保存，请完全退出并重新打开软件后再启动监测。"
         )
 
-        # 保存普通参数时仍返回下次启动监测的提示。
+        # 保存普通参数后继续保留 SDK 的重启要求。
         response = client.put("/configuration", json={
             "settings": {"capture_target_frame_count": 240},
             "revision": result["data"]["revision"],
         })
         assert response.status_code == 200
-        assert response.json()["data"]["restart_required"] is False
-        assert response.json()["message"] == "配置已保存，下次启动监测时生效。"
+        assert response.json()["data"]["restart_required"] is True
+        assert response.json()["message"] == result["message"]
+
+        # 重新读取和无变化保存都不能清除重启要求。
+        snapshot = client.get("/configuration").json()["data"]
+        assert snapshot["restart_required"] is True
+        response = client.put("/configuration", json={
+            "settings": {},
+            "revision": snapshot["revision"],
+        })
+        assert response.json()["data"]["restart_required"] is True
+        assert response.json()["message"] == result["message"]
+
+    # 软件重新启动后，新建配置服务不继承旧的内存标记。
+    restarted_service = ConfigurationService(tmp_path)
+    assert restarted_service.read_configuration()["restart_required"] is False
 
     # 新路径已保存，但同一进程仍拒绝加载不同的 SDK。
     configuration = load_config(tmp_path)
