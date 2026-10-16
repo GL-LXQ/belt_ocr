@@ -137,6 +137,7 @@ const saving = computed(() => pendingOperation.value !== null)
 const error = ref('')
 const fieldError = ref('')
 const message = ref('')
+const restartRequired = ref(false)
 const conflict = ref(false)
 const reloadDialog = ref(false)
 const initialized = ref(false)
@@ -186,10 +187,8 @@ async function load() {
     revision.value = configuration.revision
     machines.value = list.machines
 
-    // 重新读取后继续显示本次软件运行期间的重启要求。
-    if (configuration.restart_required) {
-      message.value = 'SDK 路径已保存，请完全退出并重新打开软件后再启动监测。'
-    }
+    // 从读取结果同步独立的重启状态。
+    restartRequired.value = configuration.restart_required
 
     // 复制可编辑字段作为草稿，并记录初始内容供修改检测使用。
     draft.value = structuredClone(
@@ -298,10 +297,9 @@ async function submit() {
       Object.fromEntries(Object.entries(result.settings).filter(([key]) => editable.has(key))),
     )
     baseline.value = JSON.stringify(draft.value)
-    // 按后端返回的生效范围显示保存结果。
-    message.value = result.restart_required
-      ? 'SDK 路径已保存，请完全退出并重新打开软件后再启动监测。'
-      : '配置已保存，下次启动监测时生效。'
+    // 同步重启状态，普通保存反馈单独展示。
+    restartRequired.value = result.restart_required
+    message.value = result.restart_required ? '' : '配置已保存，下次启动监测时生效。'
   } catch (failure) {
     // 显示字段错误或版本冲突，保留当前草稿。
     error.value = errorText(failure)
@@ -342,6 +340,15 @@ onActivated(() => {
 </script>
 <template>
   <div class="page-stack configuration-page">
+    <ElAlert
+      v-if="restartRequired"
+      class="configuration-restart-reminder"
+      type="warning"
+      :closable="false"
+      show-icon
+      title="SDK 路径已保存，请完全退出并重新打开软件后再启动监测。"
+      role="status"
+    />
     <ElAlert
       v-if="locked"
       type="warning"

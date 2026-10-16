@@ -1,3 +1,4 @@
+import { defineComponent, ref, nextTick } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { api, ApiError } from '../lib/api'
@@ -162,6 +163,77 @@ describe('相机采集精简', () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
     expect(wrapper.get('[role="status"]').text()).toBe(restartMessage)
+  })
+
+  it('未保存草稿经过 KeepAlive 切页和保存失败后仍提醒重启', async () => {
+    const showConfiguration = ref(true)
+    const host = defineComponent({
+      components: { ConfigurationView },
+      setup: () => ({ showConfiguration }),
+      template:
+        '<KeepAlive><ConfigurationView v-if="showConfiguration" /><div v-else>另一页</div></KeepAlive>',
+    })
+    wrapper = mount(host)
+    await flushPromises()
+    await wrapper.get('#mvs_development_directory').setValue('D:/new-sdk')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('.configuration-restart-reminder').text()).toContain(
+      '请完全退出并重新打开软件',
+    )
+
+    // 修改数值和开关后保留重启提醒，不提交草稿。
+    await wrapper.get('#camera_exposure_time_us').setValue('160')
+    await wrapper.get('[aria-label="OCR 诊断模式"]').trigger('click')
+    await wrapper.get('[aria-label="启用识别区域"]').trigger('click')
+    expect(wrapper.find('.configuration-restart-reminder').exists()).toBe(true)
+    vi.mocked(api).mockClear()
+    showConfiguration.value = false
+    await nextTick()
+    showConfiguration.value = true
+    await nextTick()
+    await flushPromises()
+
+    // 缓存返回不重新读取，草稿和重启提醒仍保留。
+    expect(api).not.toHaveBeenCalled()
+    expect(wrapper.get<HTMLInputElement>('#camera_exposure_time_us').element.value).toBe('160')
+    expect(wrapper.text()).toContain('有未保存修改')
+    expect(wrapper.find('.configuration-restart-reminder').exists()).toBe(true)
+
+    // 保存失败时同时显示字段错误与重启提醒。
+    vi.mocked(api).mockRejectedValueOnce(
+      new ApiError('曝光时间校验失败', 400, 'camera_exposure_time_us'),
+    )
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.find('.configuration-restart-reminder').exists()).toBe(true)
+    await flushPromises()
+    expect(wrapper.get('.configuration-footer [role="alert"]').text()).toContain('曝光时间校验失败')
+    expect(wrapper.find('.configuration-restart-reminder').exists()).toBe(true)
+    expect(wrapper.get<HTMLInputElement>('#camera_exposure_time_us').element.value).toBe('160')
+  })
+
+  it('读取失败保留重启提醒，成功读取已清除的后端状态后移除提醒', async () => {
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+    await wrapper.get('#mvs_development_directory').setValue('D:/new-sdk')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    // 配置读取失败不清除已知的重启要求。
+    vi.mocked(api).mockRejectedValueOnce(new ApiError('读取失败', 500))
+    await getButton('重新读取').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.configuration-restart-reminder').exists()).toBe(true)
+
+    // 后端成功返回无需重启时，页面同步清除提醒。
+    vi.mocked(api).mockResolvedValueOnce({
+      settings: structuredClone(settings),
+      revision: 'revision-2',
+      restart_required: false,
+    })
+    await getButton('重新读取').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.configuration-restart-reminder').exists()).toBe(false)
   })
 
   it('SDK 路径被拒绝时保留草稿并标记路径输入框', async () => {
