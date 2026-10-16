@@ -14,8 +14,10 @@ from src.config_util import AppConfig
 from src.database import initialize_database_schema
 from src.enums import AbnormalHandlingStatus
 from src.exceptions import MvsError
+from src.modbus_client import ModbusClient
 from src.repo.machine_repo import MachineRepo
 from src.runtime import system_runtime as system_runtime_module
+from src.runtime.hardware_lock import HardwareOwnershipLock
 from src.runtime.runtime_host import RuntimeHost
 from src.service.abnormal_event_service import AbnormalEventService
 
@@ -151,6 +153,88 @@ async def test_audit_failure_stops_startup_after_pending_operation(
         for task in runtime.worker_tasks:
             task.cancel()
         await asyncio.gather(*runtime.worker_tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_io_error_during_audit_failure_cleanup_preserves_original_failure(
+    camera_environment, monkeypatch, tmp_path, caplog
+):
+    """验证入库失败后 IO 连接抛错仍保留首因，正常释放资源和设备锁。"""
+    # 使用独立设备锁和真实运行数据库。
+    configuration, camera_sdk = camera_environment
+    camera_sdk.failed_serials = {"CAM2"}
+    hardware_lock = HardwareOwnershipLock()
+    hardware_lock.path = tmp_path / "hardware-owner.lock"
+    runtime = system_runtime_module.SystemRuntime(configuration, hardware_lock)
+
+    # 在 IO 连接开始后触发相机异常写入失败。
+    audit_error = sqlite3.OperationalError("相机连接异常写入失败")
+    allow_audit_failure = threading.Event()
+    transport_closed = asyncio.Event()
+    save_event = runtime.database.save_abnormal_event
+
+    def fail_camera_audit(reason, **fields):
+        if reason == "相机连接失败":
+            assert allow_audit_failure.wait(5)
+            raise audit_error
+        return save_event(reason, **fields)
+
+    monkeypatch.setattr(runtime.database, "save_abnormal_event", fail_camera_audit)
+
+    # 等待清理关闭连接后，让真实 ModbusClient 继续访问已清空的客户端。
+    async def connect_until_transport_closed():
+        allow_audit_failure.set()
+        await transport_closed.wait()
+
+    transport = SimpleNamespace(
+        connect=connect_until_transport_closed,
+        close=Mock(side_effect=transport_closed.set),
+        connected=False,
+    )
+    monkeypatch.setattr(system_runtime_module, "ModbusClient", ModbusClient)
+    monkeypatch.setattr(ModbusClient, "_create_client", lambda client: transport)
+
+    # 观察 OCR 和相机资源的关闭调用。
+    close_recognizer = AsyncMock(wraps=runtime.text_recognizer.close_async)
+    close_camera_sdk = Mock(wraps=camera_sdk.close)
+    monkeypatch.setattr(runtime.text_recognizer, "close_async", close_recognizer)
+    monkeypatch.setattr(camera_sdk, "close", close_camera_sdk)
+    try:
+        # 启动抛出原始入库异常，不把 IO 后续错误登记为清理失败。
+        with pytest.raises(sqlite3.OperationalError) as raised_error:
+            await asyncio.wait_for(runtime.start(), 5)
+        assert raised_error.value is audit_error
+        assert runtime.failure is audit_error
+        assert not runtime.cleanup_failed
+        assert runtime.cleanup_diagnostics == []
+        assert not runtime.has_started and not runtime.accepting_signals
+
+        # 底层 IO 异常及其堆栈仍保留在日志中。
+        io_errors = [
+            record for record in caplog.records
+            if record.getMessage() == "启动时读取 IO/DI 状态失败"
+        ]
+        assert len(io_errors) == 1
+        assert isinstance(io_errors[0].exc_info[1], AttributeError)
+
+        # 检查设备、线程池和数据库已完成清理。
+        close_recognizer.assert_awaited_once()
+        close_camera_sdk.assert_called_once()
+        transport.close.assert_called_once()
+        assert runtime.shutdown_task.done()
+        assert runtime.capture_executor is None and runtime.worker_tasks == []
+        assert runtime.database.anchor_connection is None
+        assert not runtime.database.lock_acquired
+
+        # 设备锁已释放，可以再次获取。
+        assert hardware_lock.file is None
+        hardware_lock.acquire()
+        hardware_lock.release()
+    finally:
+        # 放行后台写入并释放测试失败时保留的设备锁。
+        allow_audit_failure.set()
+        await runtime.stop()
+        hardware_lock.release()
 
 
 @pytest.fixture

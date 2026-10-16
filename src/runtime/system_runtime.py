@@ -520,6 +520,10 @@ class SystemRuntime:
                 # 记录底层读取异常。
                 logger.exception("启动时读取 IO/DI 状态失败")
 
+                # 已有系统故障时抛出原始异常。
+                if self.failure is not None:
+                    raise self.failure
+
                 # 向上层返回明确的启动失败原因。
                 raise RuntimeError("监测启动失败：无法读取 IO/DI 状态，请检查 Modbus 连接。") from error
 
