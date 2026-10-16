@@ -20,10 +20,11 @@ PROJECT_DIRECTORY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIRECTORY))
 
 from src.database import initialize_database_schema
-from src.repo.machine_repo import MachineRepo
+from src.config_util import load_config
 
 
 DEFAULT_OUTPUT_ROOT = PROJECT_DIRECTORY / "runtime" / "ocr-history-test"
+DEFAULT_PRODUCTION_OUTPUT_ROOT = PROJECT_DIRECTORY / "runtime" / "ocr-history-production"
 REFERENCE_TIME = datetime(2026, 10, 16, 16, 0, tzinfo=timezone.utc)
 RANDOM_SEED = 20261016
 MACHINE_NAMES = ("皮带机 1", "皮带机 2", "皮带机 3", "皮带机 4")
@@ -138,6 +139,7 @@ def build_production_records(
     record_count: int,
     evidence_root: Path,
     random_generator: random.Random,
+    machine_ids: tuple[str, ...] = ("1", "2", "3", "4"),
 ) -> list[FixtureRecord]:
     """生成指定数量的随机生产记录和 45 条分页专项记录。
 
@@ -145,6 +147,7 @@ def build_production_records(
         record_count: 随机生产记录数量。
         evidence_root: 周期证据目录根路径。
         random_generator: 固定种子的随机数生成器。
+        machine_ids: 可用机器编号。
 
     Returns:
         list[FixtureRecord]: 待写入数据库的生产记录。
@@ -157,7 +160,7 @@ def build_production_records(
     for record_index in range(record_count):
         is_page_record = record_index < page_record_count
         cycle_id = f"PAGE{record_index + 1:03d}" if is_page_record else f"R{record_index - page_record_count + 1:04d}"
-        machine_id = str(record_index % len(MACHINE_NAMES) + 1)
+        machine_id = machine_ids[record_index % len(machine_ids)]
         finish_time = REFERENCE_TIME - timedelta(seconds=(record_index + 1) * time_step_seconds)
         if record_index == record_count - 2:
             finish_time = datetime(2026, 10, 16, 14, 59, tzinfo=timezone.utc)
@@ -206,25 +209,29 @@ def build_production_records(
     return records
 
 
-def build_fixed_records(evidence_root: Path) -> list[FixtureRecord]:
+def build_fixed_records(
+    evidence_root: Path,
+    machine_ids: tuple[str, ...] = ("1", "2", "3", "4"),
+) -> list[FixtureRecord]:
     """生成用于人工核对组合筛选的 T01 至 T10 固定记录。
 
     Args:
         evidence_root: 周期证据目录根路径。
+        machine_ids: 可用机器编号。
 
     Returns:
         list[FixtureRecord]: 固定验证记录。
     """
     fixed_data = (
-        ("T01", "1", "2026-10-16T15:40:00+00:00", ("2926214C", "832", "14", "BATCH20261016"), 50.0, False, None, None),
-        ("T02", "2", "2026-10-16T15:41:00+00:00", ("2926214D", "832", "14", "BATCH20261016"), 50.0, False, None, None),
-        ("T03", "3", "2026-10-16T15:42:00+00:00", ("2926214C", "456", "14", "BATCH20261016"), 50.0, False, None, None),
-        ("T04", "4", "2026-10-16T15:43:00+00:00", ("2926214C", "14", "BATCH20261016"), 50.0, True, None, None),
-        ("T05", "1", "2026-10-16T15:44:00+00:00", ("2926214C", "832", "14", "BATCH20261017"), 50.0, False, None, None),
-        ("T06", "2", "2026-10-16T15:45:00+00:00", ("2926214C", "832", "BATCH20261016"), 50.0, True, None, None),
+        ("T01", 0, "2026-10-16T15:40:00+00:00", ("2926214C", "832", "14", "BATCH20261016"), 50.0, False, None, None),
+        ("T02", 1, "2026-10-16T15:41:00+00:00", ("2926214D", "832", "14", "BATCH20261016"), 50.0, False, None, None),
+        ("T03", 2, "2026-10-16T15:42:00+00:00", ("2926214C", "456", "14", "BATCH20261016"), 50.0, False, None, None),
+        ("T04", 3, "2026-10-16T15:43:00+00:00", ("2926214C", "14", "BATCH20261016"), 50.0, True, None, None),
+        ("T05", 0, "2026-10-16T15:44:00+00:00", ("2926214C", "832", "14", "BATCH20261017"), 50.0, False, None, None),
+        ("T06", 1, "2026-10-16T15:45:00+00:00", ("2926214C", "832", "BATCH20261016"), 50.0, True, None, None),
         (
             "T07",
-            "3",
+            2,
             "2026-10-16T15:46:00+00:00",
             ("2926214D", "832", "14", "BATCH20261016"),
             50.0,
@@ -234,7 +241,7 @@ def build_fixed_records(evidence_root: Path) -> list[FixtureRecord]:
         ),
         (
             "T08",
-            "4",
+            3,
             "2026-10-16T15:47:00+00:00",
             ("2926214C", "832", "14", "BATCH20261016"),
             50.0,
@@ -242,11 +249,12 @@ def build_fixed_records(evidence_root: Path) -> list[FixtureRecord]:
             "2026-10-16T15:51:00+00:00",
             ("2926214C", "834", "14", "BATCH20261016"),
         ),
-        ("T09", "1", "2026-10-16T15:48:00+00:00", (), None, True, None, None),
-        ("T10", "2", "2026-10-16T15:49:00+00:00", ("8326214C", "456", "07", "BATCH20261016"), 50.0, False, None, None),
+        ("T09", 0, "2026-10-16T15:48:00+00:00", (), None, True, None, None),
+        ("T10", 1, "2026-10-16T15:49:00+00:00", ("8326214C", "456", "07", "BATCH20261016"), 50.0, False, None, None),
     )
     records = []
-    for cycle_id, machine_id, finish_time, lines, frequency, needs_review, reviewed_at, reviewed_lines in fixed_data:
+    for cycle_id, machine_index, finish_time, lines, frequency, needs_review, reviewed_at, reviewed_lines in fixed_data:
+        machine_id = machine_ids[machine_index]
         measurement_frequencies = () if frequency is None else (
             {
                 "cycle_id": cycle_id,
@@ -280,20 +288,32 @@ def serialize_optional_lines(lines: tuple[str, ...] | None) -> str | None:
     return None if lines is None else json.dumps(lines, ensure_ascii=False)
 
 
-def insert_records(database_path: Path, records: Iterable[FixtureRecord]) -> None:
+def insert_records(connection: sqlite3.Connection, records: Iterable[FixtureRecord]) -> None:
     """批量写入周期记录，让数据库触发器维护文字索引。
 
     Args:
-        database_path: 独立测试数据库路径。
+        connection: 主流程已开启事务的数据库连接。
         records: 待写入的周期记录。
 
     Returns:
-        None: 周期记录已写入数据库。
+        None: 周期记录已写入，事务由主流程提交。
     """
+    # 读取机器实际绑定的频率仪序列号。
+    frequency_meter_serials = dict(connection.execute(
+        "SELECT CAST(id AS TEXT), frequency_meter_serial FROM machine"
+    ))
+
     record_values = []
 
     # 将业务字段转换为周期表的 JSON 和标志位。
     for record in records:
+        measurement_frequencies = [
+            {
+                **measurement,
+                "frequency_meter_serial": frequency_meter_serials[record.machine_id],
+            }
+            for measurement in record.measurement_frequencies
+        ]
         record_values.append((
             record.cycle_id,
             record.machine_id,
@@ -301,38 +321,71 @@ def insert_records(database_path: Path, records: Iterable[FixtureRecord]) -> Non
             record.finish_time,
             json.dumps(record.recognized_lines, ensure_ascii=False),
             record.final_frequency_hz,
-            json.dumps(record.measurement_frequencies, ensure_ascii=False),
+            json.dumps(measurement_frequencies, ensure_ascii=False),
             record.evidence_directory,
             int(record.needs_review),
             record.review_reason,
             record.reviewed_at,
             serialize_optional_lines(record.reviewed_lines),
         ))
-    # 在同一事务中批量插入周期记录。
-    with closing(sqlite3.connect(database_path)) as connection, connection:
-        # 将本次批量插入的 SQLite 临时数据放入内存。
-        connection.execute("PRAGMA temp_store=MEMORY")
-        connection.executemany(
-            "INSERT INTO cycle_records ("
-            "cycle_id, machine_id, start_time, finish_time, recognized_lines, "
-            "final_frequency_hz, measurement_frequencies, evidence_directory, "
-            "needs_review, review_reason, reviewed_at, reviewed_lines"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            record_values,
-        )
+
+    # 批量插入周期记录，并由触发器同步文字索引。
+    connection.executemany(
+        "INSERT INTO cycle_records ("
+        "cycle_id, machine_id, start_time, finish_time, recognized_lines, "
+        "final_frequency_hz, measurement_frequencies, evidence_directory, "
+        "needs_review, review_reason, reviewed_at, reviewed_lines"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        record_values,
+    )
 
 
-def write_machines(database_path: Path) -> None:
-    """写入供历史页面筛选使用的四台模拟皮带机。"""
-    machine_repository = MachineRepo(database_path)
-    for machine_index, machine_name in enumerate(MACHINE_NAMES, start=1):
-        machine_repository.insert(
-            machine_name,
-            f"CAM-TEST-{machine_index}",
-            f"FREQ-{machine_index}",
-            enabled=True,
-            remark="历史筛选模拟数据",
+def write_machines(connection: sqlite3.Connection) -> tuple[str, ...]:
+    """补齐供历史页面筛选使用的四台模拟皮带机。
+
+    Args:
+        connection: 主流程已开启事务的数据库连接。
+
+    Returns:
+        tuple[str, ...]: 可用于周期记录的机器编号。
+    """
+    # 读取现有机器及其占用的名称和设备序列号。
+    existing_machines = connection.execute(
+        "SELECT id, machine_name, camera_serial, frequency_meter_serial "
+        "FROM machine WHERE is_deleted = 0 ORDER BY id"
+    ).fetchall()
+    machine_ids = [str(machine[0]) for machine in existing_machines[:4]]
+    machine_names = {machine[1] for machine in existing_machines}
+    camera_serials = {machine[2] for machine in existing_machines}
+    frequency_meter_serials = {machine[3] for machine in existing_machines}
+
+    # 跳过已占用的名称和序列号，补齐四台机器。
+    machine_number = 0
+    while len(machine_ids) < 4:
+        machine_number += 1
+        machine_name = f"皮带机 {machine_number}"
+        camera_serial = f"CAM-TEST-{machine_number}"
+        frequency_meter_serial = f"FREQ-{machine_number}"
+        if (
+            machine_name in machine_names
+            or camera_serial in camera_serials
+            or frequency_meter_serial in frequency_meter_serials
+        ):
+            continue
+
+        cursor = connection.execute(
+            "INSERT INTO machine "
+            "(machine_name, camera_serial, frequency_meter_serial, enabled, remark) "
+            "VALUES (?, ?, ?, 1, ?)",
+            (
+                machine_name,
+                camera_serial,
+                frequency_meter_serial,
+                "历史筛选模拟数据",
+            ),
         )
+        machine_ids.append(str(cursor.lastrowid))
+    return tuple(machine_ids)
 
 
 def write_test_config(output_root: Path) -> Path:
@@ -360,6 +413,8 @@ def build_manifest(
     mode: str,
     records: list[FixtureRecord],
     random_record_count: int,
+    database_path: Path | None = None,
+    machine_ids: tuple[str, ...] = ("1", "2", "3", "4"),
 ) -> dict[str, object]:
     """生成固定查询、分页和状态统计的机器可读预期清单。
 
@@ -368,6 +423,8 @@ def build_manifest(
         mode: basic 或 stress 数据模式。
         records: 已生成的全部周期记录。
         random_record_count: 随机生产记录数量。
+        database_path: 数据库路径，省略时使用输出目录中的测试数据库。
+        machine_ids: 可用机器编号。
 
     Returns:
         dict[str, object]: 可序列化的预期查询清单。
@@ -376,6 +433,11 @@ def build_manifest(
     page_records = [record.cycle_id for record in records if record.cycle_id.startswith("PAGE")]
     cross_day_records = [record.cycle_id for record in records if record.cycle_id.startswith("R")][-2:]
     page_slices = [page_records[index:index + 20] for index in range(0, len(page_records), 20)]
+    manifest_database_path = database_path or output_root / "data" / "history.sqlite3"
+    try:
+        manifest_database_path_value = str(manifest_database_path.relative_to(output_root))
+    except ValueError:
+        manifest_database_path_value = str(manifest_database_path)
     status_counts = {
         "normal": sum(not record.needs_review for record in records),
         "pending": sum(record.needs_review and record.reviewed_at is None for record in records),
@@ -383,11 +445,11 @@ def build_manifest(
     }
     return {
         "mode": mode,
-        "database_path": str((output_root / "data" / "history.sqlite3").relative_to(output_root)),
+        "database_path": manifest_database_path_value,
         "record_count": len(records),
         "random_record_count": random_record_count,
         "fixed_record_count": 10,
-        "machine_ids": ["1", "2", "3", "4"],
+        "machine_ids": list(machine_ids),
         "status_counts": status_counts,
         "fixed_record_ids": [f"T{index:02d}" for index in range(1, 11)],
         "cross_day_record_ids": cross_day_records,
@@ -458,26 +520,40 @@ def build_manifest(
     }
 
 
-def generate_history_fixture(output_root: Path, mode: str = "basic", force: bool = False) -> dict[str, object]:
-    """创建独立 OCR 历史模拟数据库、配置和预期清单。
+def generate_history_fixture(
+    output_root: Path,
+    mode: str = "basic",
+    force: bool = False,
+    database_path: Path | None = None,
+    evidence_root: Path | None = None,
+) -> dict[str, object]:
+    """生成 OCR 历史模拟记录并写入指定数据库。
 
     Args:
         output_root: 独立测试输出目录。
         mode: basic 生成 410 条记录，stress 生成 3410 条记录。
-        force: 是否覆盖本脚本已生成的独立文件。
+        force: 是否覆盖本脚本已生成的独立文件，仅适用于独立测试数据库。
+        database_path: 可选业务数据库路径，提供后直接写入该数据库。
+        evidence_root: 可选证据目录，省略时使用输出目录下的 evidence。
 
     Returns:
-        dict[str, object]: 输出目录、数据库、配置和清单路径及记录数量。
+        dict[str, object]: 数据库、配置、备份和清单路径及记录数量。
     """
     output_root = output_root.resolve()
-    database_path = output_root / "data" / "history.sqlite3"
+    use_business_database = database_path is not None
+    database_path = (database_path or output_root / "data" / "history.sqlite3").resolve()
     manifest_path = output_root / "expected_results.json"
-    config_path = output_root / "config" / "config.yaml"
+    if use_business_database:
+        config_path = PROJECT_DIRECTORY / "config" / "config.yaml"
+    else:
+        config_path = output_root / "config" / "config.yaml"
 
     # 清理本脚本上一次生成的独立文件。
-    if database_path.exists() and not force:
+    if use_business_database and force:
+        raise ValueError("业务数据库模式不能使用 --force，请先确认后手动清理数据库。")
+    if database_path.exists() and not force and not use_business_database:
         raise FileExistsError(f"测试数据库已存在，请先清理或使用 --force：{database_path}")
-    if force:
+    if force and not use_business_database:
         for database_file in (
             database_path,
             Path(f"{database_path}-wal"),
@@ -490,33 +566,65 @@ def generate_history_fixture(output_root: Path, mode: str = "basic", force: bool
 
     output_root.mkdir(parents=True, exist_ok=True)
     database_path.parent.mkdir(parents=True, exist_ok=True)
-    evidence_root = output_root / "evidence"
+    evidence_root = (evidence_root or output_root / "evidence").resolve()
     evidence_root.mkdir(parents=True, exist_ok=True)
 
-    # 准备独立配置、随机记录和固定验证记录。
-    write_test_config(output_root)
+    # 通过 SQLite 在线备份保存业务数据库当前内容。
+    backup_path = None
+    if use_business_database and database_path.exists():
+        backup_time = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        backup_path = output_root / f"before-import-{backup_time}.sqlite3"
+        with closing(sqlite3.connect(database_path)) as source_connection:
+            with closing(sqlite3.connect(backup_path)) as backup_connection:
+                source_connection.backup(backup_connection)
+
+    # 准备独立配置或使用现有业务配置。
+    if not use_business_database:
+        write_test_config(output_root)
 
     random_record_count = 400 if mode == "basic" else 3400
     random_generator = random.Random(RANDOM_SEED)
-    records = build_production_records(random_record_count, evidence_root, random_generator)
-    records.extend(build_fixed_records(evidence_root))
 
-    # 初始化表结构、机器信息和周期文字索引。
+    # 复用现有方法初始化表结构和触发器。
     initialize_database_schema(database_path)
-    write_machines(database_path)
-    insert_records(database_path, records)
+
+    # 在同一事务中补齐机器并写入模拟周期，退出后关闭连接。
+    with closing(sqlite3.connect(database_path, timeout=3)) as connection, connection:
+        connection.execute("PRAGMA temp_store=MEMORY")
+        connection.execute("BEGIN IMMEDIATE")
+        machine_ids = write_machines(connection)
+        records = build_production_records(
+            random_record_count,
+            evidence_root,
+            random_generator,
+            machine_ids,
+        )
+        records.extend(build_fixed_records(evidence_root, machine_ids))
+        insert_records(connection, records)
+        total_record_count = connection.execute("SELECT COUNT(*) FROM cycle_records").fetchone()[0]
+
+    # 创建固定记录的空证据目录。
     for record in records[-10:]:
         (evidence_root / record.cycle_id).mkdir(parents=True, exist_ok=True)
 
     # 保存机器可读取的预期查询结果。
-    manifest = build_manifest(output_root, mode, records, 400 if mode == "basic" else 3400)
+    manifest = build_manifest(
+        output_root,
+        mode,
+        records,
+        400 if mode == "basic" else 3400,
+        database_path,
+        machine_ids,
+    )
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return {
         "output_root": str(output_root),
         "database_path": str(database_path),
         "config_path": str(config_path),
         "manifest_path": str(manifest_path),
+        "backup_path": str(backup_path) if backup_path else None,
         "record_count": len(records),
+        "total_record_count": total_record_count,
         "mode": mode,
     }
 
@@ -540,6 +648,7 @@ def parse_arguments() -> argparse.Namespace:
     argument_parser.add_argument("--mode", choices=("basic", "stress"), default="basic")
     argument_parser.add_argument("--force", action="store_true", help="覆盖指定输出目录中的本脚本生成文件")
     argument_parser.add_argument("--clean", action="store_true", help="删除指定的独立测试输出目录")
+    argument_parser.add_argument("--production", action="store_true", help="直接写入开发阶段业务数据库")
     return argument_parser.parse_args()
 
 
@@ -547,16 +656,34 @@ def main() -> None:
     """串联参数解析、数据生成或测试目录清理并输出结果。"""
     arguments = parse_arguments()
     if arguments.clean:
+        if arguments.production:
+            raise ValueError("业务数据库模式不能使用 --clean，请保留业务数据库并按需手动清理记录。")
         clean_history_fixture(arguments.output_root)
         print(f"已清理：{arguments.output_root.resolve()}")
         return
-    result = generate_history_fixture(arguments.output_root, arguments.mode, arguments.force)
+    if arguments.production:
+        config = load_config(PROJECT_DIRECTORY / "config")
+        output_root = arguments.output_root
+        if output_root == DEFAULT_OUTPUT_ROOT:
+            output_root = DEFAULT_PRODUCTION_OUTPUT_ROOT
+        result = generate_history_fixture(
+            output_root,
+            arguments.mode,
+            arguments.force,
+            config.database_path,
+            config.evidence_directory,
+        )
+    else:
+        result = generate_history_fixture(arguments.output_root, arguments.mode, arguments.force)
     print(f"模式：{result['mode']}")
     print(f"记录数：{result['record_count']}")
+    print(f"数据库总记录数：{result['total_record_count']}")
     print(f"测试目录：{result['output_root']}")
     print(f"数据库：{result['database_path']}")
     print(f"配置：{result['config_path']}")
     print(f"预期清单：{result['manifest_path']}")
+    if result["backup_path"]:
+        print(f"导入前备份：{result['backup_path']}")
 
 
 if __name__ == "__main__":

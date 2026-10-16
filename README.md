@@ -63,7 +63,7 @@ cd ..
 
 - 统一数据库、证据目录与 MVS SDK 路径；文件内相对路径以 `config/` 为基准。后端进程开始导入 MVS 绑定后，修改 Development 或 DLL 目录须重启应用，仅停止再启动监测不会切换 SDK；原目录仍可重试加载。
 - 相机曝光、增益和频闪线路／信号源；启用频闪须填写 `camera_line_selector` 和 `camera_line_source`。`camera_line_mode` 可选：当前 `Line1` 在 MVS 中模式不可修改，设为 `null` 后跳过 `LineMode` 写入；需要设置模式的线路填写非空字符串，写入失败仍报错。串口、Modbus 参数和机器到 DI 的映射。仓库值不是现场通用值，启用机器须绑定互不重复的非负整数通道。
-- 开发验证使用独立配置与临时数据库，不对现场配置或数据库运行测试。可在启动前用绝对路径环境变量 `BELTVISION_CONFIG_DIR` 指向操作者选择的独立配置。
+- 自动化测试使用独立配置与临时数据库，不对现场数据库运行测试。可在启动前用绝对路径环境变量 `BELTVISION_CONFIG_DIR` 指向操作者选择的独立配置。开发阶段人工验证历史筛选时，可执行 `uv run python scripts/generate_ocr_history_data.py --production --mode basic`，向当前配置的业务库追加 410 条模拟记录并保留原有数据，随后按平常方式启动桌面程序即可查看；导入前会在 `runtime/ocr-history-production/` 保存 SQLite 备份。独立数据库模式、压力模式与筛选预期见 [OCR 历史筛选模拟数据](docs/ocr_history_test_data.md)。
 
 开发人员可使用独立 OCR 调试工具检查单张图片或文件夹的完整处理过程：`uv run python ocr_debug/debug_ocr_image.py --input "D:\images\test.bmp"`，现场需要完整详细日志时追加 `--verbose`。工具会在 `ocr_debug/output/` 按原图、ROI、原始 ROI 无字帧标记、原始 ROI 边缘筛选、各道启用预处理、实际模型输入的顺序保存图片，并在 JSON 中记录无字帧统计、正式淘汰结果和实际 OCR Batch 关联；正式合格图片按 `config/config.yaml` 的 `ocr.image_batch_size` 执行跨图片推理，被过滤图片单独执行仅调试 Batch。每次运行会清理该目录中本工具生成的旧结果，文件夹模式还会生成 `summary.json` 和 `debug.log`，不会写入正式数据库或证据目录；存在失败图片时命令行返回非零退出码。
 

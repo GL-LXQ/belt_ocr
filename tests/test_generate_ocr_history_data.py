@@ -4,6 +4,8 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+import pytest
+
 from scripts.generate_ocr_history_data import (
     PAGE_BATCH_TEXT,
     PAGE_EIGHT_TEXT,
@@ -16,6 +18,7 @@ from scripts.generate_ocr_history_data import (
     generate_history_fixture,
 )
 from src.repo.cycle_record_repo import CycleRecordRepo
+from src.database import initialize_database_schema
 
 
 def test_fixed_records_keep_original_and_reviewed_texts(tmp_path: Path) -> None:
@@ -116,4 +119,86 @@ def test_generate_fixture_writes_queryable_database(tmp_path: Path) -> None:
 
     clean_history_fixture(output_root)
     assert not output_root.exists()
+
+
+@pytest.fixture
+def business_database_path(tmp_path: Path) -> Path:
+    """创建包含已有机器和业务记录的开发数据库。"""
+    database_path = tmp_path / "business.sqlite3"
+    initialize_database_schema(database_path)
+
+    # 写入编号不连续且占用部分测试名称、序列号的已有机器。
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO machine "
+            "(id, machine_name, camera_serial, frequency_meter_serial) "
+            "VALUES (9, '皮带机 2', 'CAM-TEST-1', 'FREQ-3')"
+        )
+
+        # 保留一条与模拟数据无关的已有业务记录。
+        connection.execute(
+            "INSERT INTO cycle_records "
+            "(cycle_id, machine_id, start_time, finish_time, recognized_lines, "
+            "evidence_directory) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "existing-cycle",
+                "9",
+                "2026-10-12T00:00:00+00:00",
+                "2026-10-12T00:01:00+00:00",
+                '["EXISTINGTEXT"]',
+                str(tmp_path / "existing-evidence"),
+            ),
+        )
+    return database_path
+
+
+def test_business_import_preserves_existing_records_and_machine_bindings(
+    tmp_path: Path,
+    business_database_path: Path,
+) -> None:
+    repository = CycleRecordRepo(business_database_path)
+    original_record = repository.get_record("existing-cycle")
+
+    # 向已有数据库追加模拟记录并保留导入前的快照。
+    result = generate_history_fixture(
+        tmp_path / "output",
+        database_path=business_database_path,
+        evidence_root=tmp_path / "evidence",
+    )
+    assert result["record_count"] == 410
+    assert result["total_record_count"] == 411
+    assert repository.get_record("existing-cycle") == original_record
+    with closing(sqlite3.connect(result["backup_path"])) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM cycle_records").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM machine").fetchone()[0] == 1
+
+    # 核对机器编号映射和频率仪序列号使用已有绑定。
+    with closing(sqlite3.connect(business_database_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM machine").fetchone()[0] == 4
+        machine_id, measurement_json = connection.execute(
+            "SELECT machine_id, measurement_frequencies "
+            "FROM cycle_records WHERE cycle_id = 'T01'"
+        ).fetchone()
+    assert machine_id == "9"
+    assert json.loads(measurement_json)[0]["frequency_meter_serial"] == "FREQ-3"
+
+
+def test_business_import_rolls_back_machine_and_cycle_changes_on_duplicate(
+    tmp_path: Path,
+    business_database_path: Path,
+) -> None:
+    # 将已有周期改为固定验证编号，制造实际编号冲突。
+    with closing(sqlite3.connect(business_database_path)) as connection, connection:
+        connection.execute(
+            "UPDATE cycle_records SET cycle_id = 'T01' WHERE cycle_id = 'existing-cycle'"
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        generate_history_fixture(tmp_path / "output", database_path=business_database_path)
+
+    # 确认机器和周期记录都回滚，原始数据仍然保留。
+    with closing(sqlite3.connect(business_database_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM cycle_records").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM machine").fetchone()[0] == 1
+        assert connection.execute("SELECT cycle_id FROM cycle_records").fetchone()[0] == "T01"
 
