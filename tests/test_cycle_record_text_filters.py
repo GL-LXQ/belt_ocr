@@ -125,7 +125,7 @@ def test_text_and_length_must_match_the_same_line(tmp_path: Path) -> None:
     assert [record["cycle_id"] for record in page["records"]] == ["cycle-one"]
 
 
-def test_reviewed_lines_are_used_for_length_filter(tmp_path: Path) -> None:
+def test_legacy_reviewed_lines_are_searchable_without_category(tmp_path: Path) -> None:
     repository = create_text_filter_repository(tmp_path)
     with closing(sqlite3.connect(repository.database_path)) as connection, connection:
         connection.execute(
@@ -133,7 +133,9 @@ def test_reviewed_lines_are_used_for_length_filter(tmp_path: Path) -> None:
             (json.dumps(["ABCDEFGHIJKLMNOPQRST"]), "cycle-three"),
         )
 
-    assert get_cycle_ids(repository, text_length="long") == ["cycle-three", "cycle-one"]
+    assert get_cycle_ids(repository, text_length="long") == ["cycle-one"]
+    assert get_cycle_ids(repository, text_query="ABCDEFGHIJKLMNOPQRST", text_match_mode="exact") == ["cycle-three"]
+    assert get_cycle_ids(repository, text_query="IJK") == ["cycle-three"]
 
 
 def test_multiple_text_conditions_must_match_same_cycle_on_different_lines(tmp_path: Path) -> None:
@@ -265,13 +267,27 @@ def test_fts_conditions_use_non_correlated_query_plan(tmp_path: Path) -> None:
 
 def test_multiple_text_conditions_use_reviewed_lines(tmp_path: Path) -> None:
     repository = create_combination_repository(tmp_path)
+    reviewed_items = [
+        {
+            "category": "8",
+            "text": "292621",
+        },
+        {
+            "category": "3",
+            "text": "83",
+        },
+        {
+            "category": "long",
+            "text": "BATCH20261016",
+        },
+    ]
     with closing(sqlite3.connect(repository.database_path)) as connection, connection:
         connection.execute(
             "UPDATE cycle_records SET needs_review = 1, reviewed_at = ?, reviewed_lines = ? "
             "WHERE cycle_id = ?",
             (
                 "2026-10-16T01:00:00+00:00",
-                json.dumps(["2926214C", "832", "BATCH20261016"]),
+                json.dumps(reviewed_items),
                 "cycle-combination-three",
             ),
         )
@@ -281,13 +297,22 @@ def test_multiple_text_conditions_use_reviewed_lines(tmp_path: Path) -> None:
         text_query="2926",
         text_length=8,
         additional_text_conditions=[
-            ("3", "832"),
+            ("3", "83"),
             ("long", "BATCH"),
         ],
         limit=20,
     )
 
     assert [record["cycle_id"] for record in page["records"]] == ["cycle-combination-three"]
+
+    # 精确匹配同样按输入类别查询短文字。
+    exact_page = repository.get_record_page(
+        text_query="292621",
+        text_match_mode="exact",
+        text_length=8,
+        additional_text_conditions=[("3", "83"), ("long", "BATCH20261016")],
+    )
+    assert [record["cycle_id"] for record in exact_page["records"]] == ["cycle-combination-three"]
 
 
 def test_service_normalizes_conditions_and_ignores_blank_text(tmp_path: Path) -> None:
@@ -330,3 +355,135 @@ def test_service_rejects_additional_condition_matching_main_length(tmp_path: Pat
             text_length="8",
             additional_text_conditions=json.dumps([{"length": "8", "text": "2926"}]),
         )
+
+
+def test_category_index_schema_and_normal_ocr_sync(tmp_path: Path) -> None:
+    repository = create_text_filter_repository(tmp_path)
+    with closing(sqlite3.connect(repository.database_path)) as connection:
+        columns = [column[1] for column in connection.execute("PRAGMA table_info(cycle_text_index)")]
+        rows = connection.execute(
+            "SELECT text_category, text_value FROM cycle_text_index WHERE cycle_id = ?",
+            ("cycle-one",),
+        ).fetchall()
+    assert columns == ["id", "cycle_id", "text_category", "text_value"]
+    assert ("8", "12345678") in rows
+    assert ("3", "ABC") in rows
+    assert ("long", "ABC123456789012345") in rows
+
+    # 再次初始化不重复写入索引。
+    initialize_database_schema(repository.database_path)
+    assert get_cycle_ids(repository, text_query="ABC", text_length=3) == ["cycle-one"]
+
+
+def test_same_text_in_different_categories_and_null_category_deduplication(tmp_path: Path) -> None:
+    repository = create_text_filter_repository(tmp_path)
+    reviewed_items = [
+        {
+            "category": category,
+            "text": "12",
+        }
+        for category in ("8", "8", "3", "2")
+    ]
+
+    # 同类别重复文字去重，不同类别的相同文字各保留一条。
+    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+        connection.execute(
+            "UPDATE cycle_records SET reviewed_lines = ? WHERE cycle_id = ?",
+            (json.dumps(reviewed_items), "cycle-three"),
+        )
+        categories = connection.execute(
+            "SELECT text_category FROM cycle_text_index WHERE cycle_id = ? ORDER BY text_category",
+            ("cycle-three",),
+        ).fetchall()
+    assert categories == [("2",), ("3",), ("8",)]
+    for category in ("8", "3", "2"):
+        cycle_ids = get_cycle_ids(repository, text_query="12", text_match_mode="exact", text_length=category)
+        assert cycle_ids == ["cycle-three"]
+
+    # 旧版纯文本重复项也去重，不推断类别。
+    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+        connection.execute(
+            "UPDATE cycle_records SET reviewed_lines = ? WHERE cycle_id = ?",
+            (json.dumps(["12", "12"]), "cycle-three"),
+        )
+        rows = connection.execute(
+            "SELECT text_category, text_value FROM cycle_text_index WHERE cycle_id = ?",
+            ("cycle-three",),
+        ).fetchall()
+    assert rows == [(None, "12")]
+    assert get_cycle_ids(repository, text_query="12", text_match_mode="exact") == ["cycle-three"]
+    assert get_cycle_ids(repository, text_query="12", text_length=2) == []
+
+
+def test_category_and_fts_indexes_follow_review_update_and_delete(tmp_path: Path) -> None:
+    repository = create_text_filter_repository(tmp_path)
+    reviewed_items = [{
+        "category": "8",
+        "text": "ABC",
+    }]
+    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+        connection.execute(
+            "UPDATE cycle_records SET reviewed_lines = ? WHERE cycle_id = ?",
+            (json.dumps(reviewed_items), "cycle-three"),
+        )
+    assert get_cycle_ids(repository, text_query="ABC", text_match_mode="exact", text_length=8) == ["cycle-three"]
+
+    # 只改类别也会刷新索引，文字本身不变。
+    reviewed_items[0]["category"] = "3"
+    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+        connection.execute(
+            "UPDATE cycle_records SET reviewed_lines = ? WHERE cycle_id = ?",
+            (json.dumps(reviewed_items), "cycle-three"),
+        )
+    assert get_cycle_ids(repository, text_query="ABC", text_length=3) == ["cycle-three", "cycle-one"]
+    assert get_cycle_ids(repository, text_query="ABC", text_match_mode="exact", text_length=8) == []
+
+    # 删除周期时清理普通索引和 FTS5 条目。
+    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+        connection.execute("DELETE FROM cycle_records WHERE cycle_id = ?", ("cycle-three",))
+    assert get_cycle_ids(repository, text_query="ABC", text_length=3) == ["cycle-one"]
+
+
+def test_contains_query_does_not_infer_exact_match_from_category_length() -> None:
+    condition, parameters = CycleRecordRepo._build_text_condition("12345678", "contains", 8)
+    assert "cycle_text_fts MATCH" in condition
+    assert "text_index.text_value =" not in condition
+    assert parameters[-1] == "8"
+
+
+def test_legacy_review_with_same_text_removes_ocr_category(tmp_path: Path) -> None:
+    repository = create_text_filter_repository(tmp_path)
+    assert get_cycle_ids(repository, text_query="ABCDEFGH", text_length=8) == ["cycle-two"]
+
+    # 旧版复核文字与 OCR 相同时，类别仍切换为空。
+    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+        connection.execute(
+            "UPDATE cycle_records SET reviewed_lines = recognized_lines WHERE cycle_id = ?",
+            ("cycle-two",),
+        )
+    assert get_cycle_ids(repository, text_query="ABCDEFGH", text_length=8) == []
+    assert get_cycle_ids(repository, text_query="ABCDEFGH") == ["cycle-two"]
+
+    # 清除复核结果后恢复原 OCR 类别。
+    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+        connection.execute("UPDATE cycle_records SET reviewed_lines = NULL WHERE cycle_id = ?", ("cycle-two",))
+    assert get_cycle_ids(repository, text_query="ABCDEFGH", text_length=8) == ["cycle-two"]
+
+
+def test_old_index_is_rejected_without_deleting_database_or_evidence(tmp_path: Path) -> None:
+    database_path = tmp_path / "old.sqlite3"
+    evidence_path = tmp_path / "evidence.jpg"
+    evidence_path.write_bytes(b"keep")
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE cycle_text_index "
+            "(id INTEGER PRIMARY KEY, cycle_id TEXT, text_length INTEGER, text_value TEXT)"
+        )
+        connection.execute("INSERT INTO cycle_text_index VALUES (1, 'old-cycle', 6, '123456')")
+
+    # 结构不兼容时明确提示，不重建或迁移旧索引。
+    with pytest.raises(ValueError, match="请确认后使用新开发数据库"):
+        initialize_database_schema(database_path)
+    with closing(sqlite3.connect(database_path)) as connection:
+        assert connection.execute("SELECT * FROM cycle_text_index").fetchall() == [(1, "old-cycle", 6, "123456")]
+    assert evidence_path.read_bytes() == b"keep"

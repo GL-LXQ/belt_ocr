@@ -55,6 +55,10 @@ export interface Snapshot {
   machines: RuntimeMachine[]
   cycles: RuntimeCycle[]
 }
+export interface ReviewItem {
+  category: 'long' | '>8' | '8' | '3' | '2'
+  text: string
+}
 export interface CycleRecord {
   cycle_id: string
   machine_id: string
@@ -68,6 +72,7 @@ export interface CycleRecord {
   review_reason?: string | null
   reviewed_at: string | null
   reviewed_lines: string[] | null
+  reviewed_items?: ReviewItem[] | null
   retained_evidence_filenames?: string[] | null
   evidence_cleanup_pending?: boolean
   evidence_cleanup_failed_count?: number

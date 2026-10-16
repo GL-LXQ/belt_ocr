@@ -114,8 +114,8 @@ export function useRecords(pageSize = 20) {
         filterNotice.value = '>8 位文字整行相等时，去除空白后的文字长度必须大于 8 位。'
       } else {
         const requiredLength = Number(condition.length)
-        if (exactMatch ? textLength === requiredLength : textLength <= requiredLength) continue
-        filterNotice.value = `${condition.length} 位文字${exactMatch ? '整行相等' : '包含查询'}时，去除空白后的文字长度${exactMatch ? '必须等于' : '不能超过'} ${condition.length} 位。`
+        if (textLength <= requiredLength) continue
+        filterNotice.value = `${condition.length} 位类别的查询文字不能超过 ${condition.length} 个字符。`
       }
       return
     }

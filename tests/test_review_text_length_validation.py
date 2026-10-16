@@ -1,4 +1,4 @@
-"""校验人工复核保存前的 >8、8、3、2 位位数规则。"""
+"""验证分类复核、旧版纯文本兼容和保存前校验。"""
 
 import json
 import sqlite3
@@ -6,7 +6,10 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from src.api.cycle_record_routes import create_cycle_record_router
 from src.database import initialize_database_schema
 from src.repo.cycle_record_repo import CycleRecordRepo
 from src.service.cycle_record_service import (
@@ -18,30 +21,31 @@ from src.service.evidence_service import EvidenceService
 
 
 LONG_TEXT = "BATCH20261016G"
-EIGHT_TEXT = "1234567A"
-SECOND_EIGHT_TEXT = "7654321B"
 THREE_TEXT = "003"
-TWO_TEXT = "45"
 
 
-def create_pending_review_service(tmp_path: Path) -> tuple[CycleRecordService, Path]:
+def create_pending_review_service(tmp_path: Path, eight_count: int = 1) -> tuple[CycleRecordService, Path]:
     """建立一条缺少可靠 2 位文字、带两张证据图片的待复核记录。
 
     Args:
         tmp_path: 本次测试使用的临时目录。
+        eight_count: OCR 识别出的 8 位文字数量。
 
     Returns:
         (CycleRecordService, Path)  # 周期记录服务和该周期的证据图片目录
     """
+    # 建立数据库和证据目录。
     database_path = tmp_path / "database.sqlite3"
     evidence_directory = tmp_path / "evidence" / "cycle-1"
     evidence_directory.mkdir(parents=True)
     initialize_database_schema(database_path)
+
+    # 写入带指定数量 OCR 文字的待复核记录。
     values = (
         "machine-1",
         "start",
         "finish",
-        json.dumps([LONG_TEXT, EIGHT_TEXT, THREE_TEXT]),
+        json.dumps([LONG_TEXT, *[f"1234567{index}" for index in range(eight_count)], THREE_TEXT]),
         50.0,
         str(evidence_directory),
         "[]",
@@ -51,96 +55,294 @@ def create_pending_review_service(tmp_path: Path) -> tuple[CycleRecordService, P
     with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         CycleRecordRepo.insert_or_verify_record(connection, "cycle-1", values)
+
+    # 准备两张证据图片。
     for filename in ("1.jpg", "2.jpg"):
         (evidence_directory / filename).write_bytes(b"jpeg")
-    return CycleRecordService(CycleRecordRepo(database_path)), evidence_directory
+    return (
+        CycleRecordService(CycleRecordRepo(database_path)),
+        evidence_directory,
+    )
 
 
 def get_image_id(service: CycleRecordService, filename: str) -> str:
     return EvidenceService.build_image_id("cycle-1", filename)
 
 
-def test_valid_review_lengths_are_accepted() -> None:
-    validate_reviewed_line_lengths([LONG_TEXT, EIGHT_TEXT, THREE_TEXT, TWO_TEXT])
+def create_review_items(eight_count: int = 1) -> list[dict[str, str]]:
+    """创建每个类别都有内容的复核请求。"""
+    eight_items = [
+        {
+            "category": "8",
+            "text": "292621",
+        }
+        for _ in range(eight_count)
+    ]
+    return [
+        {
+            "category": ">8",
+            "text": LONG_TEXT,
+        },
+        *eight_items,
+        {
+            "category": "3",
+            "text": "12",
+        },
+        {
+            "category": "2",
+            "text": "0",
+        },
+    ]
 
 
-def test_multiple_eight_character_lines_are_accepted() -> None:
-    validate_reviewed_line_lengths(
-        [LONG_TEXT, EIGHT_TEXT, SECOND_EIGHT_TEXT, THREE_TEXT, TWO_TEXT]
-    )
+@pytest.mark.parametrize("category", ["8", "3", "2"])
+def test_length_check_accepts_zero_through_maximum(category: str) -> None:
+    for length in range(int(category) + 1):
+        item = {
+            "category": category,
+            "text": "字" * length,
+        }
+        validate_reviewed_line_lengths([item])
 
 
-@pytest.mark.parametrize(
-    ("reviewed_lines", "expected_problem"),
-    [
-        # 8 位文字代替了 >8 位类别。
-        ([EIGHT_TEXT, THREE_TEXT, TWO_TEXT], ">8 位文字需要 1 条，当前 0 条"),
-        # 两条 >8 位文字。
-        ([LONG_TEXT, "BATCH20261017H", EIGHT_TEXT, THREE_TEXT, TWO_TEXT], ">8 位文字需要 1 条，当前 2 条"),
-        # 没有 8 位文字。
-        ([LONG_TEXT, THREE_TEXT, TWO_TEXT], "缺少 8 位文字"),
-        # 3 位文字写成 4 位。
-        ([LONG_TEXT, EIGHT_TEXT, "0034", TWO_TEXT], "3 位文字需要 1 条，当前 0 条"),
-        # 没有 2 位文字。
-        ([LONG_TEXT, EIGHT_TEXT, THREE_TEXT], "2 位文字需要 1 条，当前 0 条"),
-        # 7 位和 1 位文字落在四个类别之外。
-        ([LONG_TEXT, "1234567", THREE_TEXT, "4"], "位数不合格的文字：1234567、4"),
-    ],
-)
-def test_invalid_review_lengths_are_rejected(reviewed_lines: list[str], expected_problem: str) -> None:
-    with pytest.raises(CycleRecordServiceError, match=expected_problem):
-        validate_reviewed_line_lengths(reviewed_lines)
+@pytest.mark.parametrize(("category", "text"), [("8", "123456789"), ("3", "1234"), ("2", "123")])
+def test_length_check_rejects_over_maximum(category: str, text: str) -> None:
+    item = {
+        "category": category,
+        "text": text,
+    }
+    with pytest.raises(CycleRecordServiceError, match=f"{category}位文字最多允许{category}个字符"):
+        validate_reviewed_line_lengths([item])
 
 
-def test_complete_review_rejects_wrong_lengths_and_keeps_record(tmp_path: Path) -> None:
+@pytest.mark.parametrize("text", ["123456", "a-字!?", "02", "123", "12345678"])
+def test_short_text_validates_by_input_category_and_saves(tmp_path: Path, text: str) -> None:
+    # 准备短文字和非数字字母字符。
     service, evidence_directory = create_pending_review_service(tmp_path)
+    items = create_review_items()
+    items[1]["text"] = text
+    items[2]["text"] = "字!"
+    items[3]["text"] = "?"
 
-    with pytest.raises(CycleRecordServiceError, match="2 位文字需要 1 条"):
+    # 提交分类复核并保存留存证据。
+    service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")], reviewed_items=items)
+
+    # 重新创建服务并读取持久化的类别和兼容文字列表。
+    reloaded_service = CycleRecordService(CycleRecordRepo(service.cycle_record_repo.database_path))
+    record = reloaded_service.get_record("cycle-1")["record"]
+    assert record["reviewed_lines"] == (LONG_TEXT, text.upper(), "字!", "?")
+    assert [item["category"] for item in record["reviewed_items"]] == ["long", "8", "3", "2"]
+    assert record["reviewed_items"][1]["text"] == text.upper()
+    assert [path.name for path in evidence_directory.iterdir()] == ["1.jpg"]
+    assert reloaded_service.list_records()["records"][0]["reviewed_items"] == record["reviewed_items"]
+
+    # 保存后的短文字可按原 8 位类别精确查找。
+    assert reloaded_service.list_records(text_query=text, text_match_mode="exact", text_length=8)["total"] == 1
+    assert reloaded_service.list_records(text_query=text, text_match_mode="exact", text_length=3)["total"] == 0
+
+
+@pytest.mark.parametrize("category", [">8", "8", "3", "2"])
+@pytest.mark.parametrize("blank", ["", " \t "])
+def test_submit_ignores_blank_items(tmp_path: Path, category: str, blank: str) -> None:
+    # 将指定类别清空。
+    service, evidence_directory = create_pending_review_service(tmp_path)
+    items = create_review_items()
+    next(item for item in items if item["category"] == category)["text"] = blank
+
+    # 空输入项被移除，其余内容仍正常保存。
+    service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")], reviewed_items=items)
+    record = service.get_record("cycle-1")["record"]
+    assert record["reviewed_at"] is not None
+    assert len(record["reviewed_items"]) == 3
+    assert all(item["text"] for item in record["reviewed_items"])
+    assert {path.name for path in evidence_directory.iterdir()} == {"1.jpg"}
+
+
+@pytest.mark.parametrize("eight_count", [1, 2])
+def test_submit_can_have_fewer_items_than_ocr(tmp_path: Path, eight_count: int) -> None:
+    service, _ = create_pending_review_service(tmp_path, eight_count=3)
+    service.complete_review(
+        "cycle-1",
+        None,
+        [get_image_id(service, "1.jpg")],
+        reviewed_items=create_review_items(eight_count),
+    )
+    assert len(service.get_record("cycle-1")["record"]["reviewed_items"]) == eight_count + 3
+
+
+@pytest.mark.parametrize("eight_count", [10, 11])
+def test_submit_limits_eight_category_to_ten(tmp_path: Path, eight_count: int) -> None:
+    service, _ = create_pending_review_service(tmp_path)
+    if eight_count == 11:
+        with pytest.raises(CycleRecordServiceError, match="8位文字最多允许10条"):
+            service.complete_review(
+                "cycle-1",
+                None,
+                [get_image_id(service, "1.jpg")],
+                reviewed_items=create_review_items(eight_count),
+            )
+    else:
         service.complete_review(
             "cycle-1",
-            f"{LONG_TEXT}\n{EIGHT_TEXT}\n{THREE_TEXT}\n",
+            None,
             [get_image_id(service, "1.jpg")],
+            reviewed_items=create_review_items(eight_count),
         )
+        assert len(service.get_record("cycle-1")["record"]["reviewed_lines"]) == 13
 
+
+@pytest.mark.parametrize("category", [">8", "3", "2"])
+def test_single_item_categories_reject_duplicates(tmp_path: Path, category: str) -> None:
+    service, _ = create_pending_review_service(tmp_path)
+    items = create_review_items()
+    items.append(next(item.copy() for item in items if item["category"] == category))
+
+    # 单项类别出现第二条时拒绝保存。
+    with pytest.raises(CycleRecordServiceError, match=f"{category}位文字最多允许1条"):
+        service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")], reviewed_items=items)
+
+
+@pytest.mark.parametrize("category", [">8", "8", "3", "2"])
+def test_submit_accepts_absent_category(tmp_path: Path, category: str) -> None:
+    service, _ = create_pending_review_service(tmp_path)
+    items = [item for item in create_review_items() if item["category"] != category]
+    service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")], reviewed_items=items)
+    assert len(service.get_record("cycle-1")["record"]["reviewed_items"]) == 3
+
+
+def test_long_category_has_no_maximum_length(tmp_path: Path) -> None:
+    service, _ = create_pending_review_service(tmp_path)
+    items = create_review_items()
+    items[0]["text"] = "字!?" * 10000
+    service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")], reviewed_items=items)
+    assert service.get_record("cycle-1")["record"]["reviewed_lines"][0] == items[0]["text"]
+
+
+@pytest.mark.parametrize(("request_kind", "expected_status"), [("eleven", 409), ("both", 422), ("unknown", 422)])
+def test_http_rejects_extra_items_and_ambiguous_formats(
+    tmp_path: Path,
+    request_kind: str,
+    expected_status: int,
+) -> None:
+    # 构造超量、双格式或未知类别的外部请求。
+    service, _ = create_pending_review_service(tmp_path)
+    payload = {
+        "reviewed_items": create_review_items(11 if request_kind == "eleven" else 1),
+        "selected_image_ids": [get_image_id(service, "1.jpg")],
+    }
+    if request_kind == "both":
+        payload["edited_text"] = "旧版文字"
+    if request_kind == "unknown":
+        payload["reviewed_items"][1]["category"] = "6"
+
+    # 请求必须在写入和图片清理之前被拒绝。
+    application = FastAPI()
+    application.state.cycle_record_service = service
+    application.include_router(create_cycle_record_router())
+    with TestClient(application) as client:
+        response = client.post("/records/cycle-1/review", json=payload)
+    assert response.status_code == expected_status
+    assert service.get_record("cycle-1")["record"]["reviewed_at"] is None
+    if request_kind == "eleven":
+        assert "8位文字最多允许10条" in response.json()["message"]
+
+
+@pytest.mark.parametrize("category", [">8", "8", "3", "2"])
+def test_http_rejects_invalid_lengths_without_frontend(tmp_path: Path, category: str) -> None:
+    # 绕过输入框限制构造错误长度。
+    service, evidence_directory = create_pending_review_service(tmp_path)
+    items = create_review_items()
+    next(item for item in items if item["category"] == category)["text"] = (
+        "12345678" if category == ">8" else "X" * (int(category) + 1)
+    )
+    # 直接调用真实复核路由。
+    application = FastAPI()
+    application.state.cycle_record_service = service
+    application.include_router(create_cycle_record_router())
+    with TestClient(application) as client:
+        response = client.post(
+            "/records/cycle-1/review",
+            json={
+                "reviewed_items": items,
+                "selected_image_ids": [get_image_id(service, "1.jpg")],
+            },
+        )
+    # 拒绝请求后不写入复核结果，也不清理图片。
+    assert response.status_code == 409
     assert service.get_record("cycle-1")["record"]["reviewed_at"] is None
     assert {path.name for path in evidence_directory.iterdir()} == {"1.jpg", "2.jpg"}
 
 
-def test_complete_review_accepts_valid_lines_and_saves_order(tmp_path: Path) -> None:
-    service, evidence_directory = create_pending_review_service(tmp_path)
-
-    result = service.complete_review(
-        "cycle-1",
-        f"{LONG_TEXT}\n{EIGHT_TEXT}\n{SECOND_EIGHT_TEXT}\n{THREE_TEXT}\n{TWO_TEXT}",
-        [get_image_id(service, "1.jpg")],
-    )
-
-    assert result["retained_count"] == 1
-    assert [path.name for path in evidence_directory.iterdir()] == ["1.jpg"]
-    assert service.get_record("cycle-1")["record"]["reviewed_lines"] == (
-        LONG_TEXT,
-        EIGHT_TEXT,
-        SECOND_EIGHT_TEXT,
-        THREE_TEXT,
-        TWO_TEXT,
-    )
-
-
-def test_complete_review_normalizes_text_before_length_check(tmp_path: Path) -> None:
+@pytest.mark.parametrize("structured", [False, True])
+def test_http_accepts_both_formats(tmp_path: Path, structured: bool) -> None:
+    # 分别准备新版分类格式和旧版纯文本格式。
     service, _ = create_pending_review_service(tmp_path)
+    payload = {
+        "selected_image_ids": [get_image_id(service, "1.jpg")],
+    }
+    if structured:
+        payload["reviewed_items"] = create_review_items()
+    else:
+        payload["edited_text"] = " batch 2026 1016g \n292621\n12\n0\n"
 
-    service.complete_review(
-        "cycle-1",
-        f" batch 2026 1016g \n {EIGHT_TEXT} \n{THREE_TEXT}\n{TWO_TEXT} ",
-        [get_image_id(service, "1.jpg")],
-    )
+    # 使用真实路由提交复核请求。
+    application = FastAPI()
+    application.state.cycle_record_service = service
+    application.include_router(create_cycle_record_router())
+    with TestClient(application) as client:
+        response = client.post("/records/cycle-1/review", json=payload)
 
-    assert service.get_record("cycle-1")["record"]["reviewed_lines"] == (
-        "BATCH20261016G",
-        EIGHT_TEXT,
-        THREE_TEXT,
-        TWO_TEXT,
-    )
+    # 新版读取类别，旧版仍读取纯文字且不推断类别。
+    assert response.status_code == 200
+    record = service.get_record("cycle-1")["record"]
+    assert record["reviewed_lines"] == (LONG_TEXT, "292621", "12", "0")
+    if structured:
+        assert record["reviewed_items"][1] == create_review_items()[1]
+    else:
+        assert record["reviewed_items"] is None
+
+
+def test_initialize_database_keeps_historical_plain_text(tmp_path: Path) -> None:
+    # 写入历史纯文本复核结果。
+    service, _ = create_pending_review_service(tmp_path)
+    database_path = service.cycle_record_repo.database_path
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.execute(
+            "UPDATE cycle_records SET reviewed_lines = ?, reviewed_at = ? WHERE cycle_id = ?",
+            (json.dumps(["123456", "12", "0"]), "2026-10-16T00:00:00+00:00", "cycle-1"),
+        )
+    # 再次初始化仍读取原结果，不推断类别。
+    initialize_database_schema(database_path)
+    record = service.get_record("cycle-1")["record"]
+    assert record["reviewed_lines"] == ("123456", "12", "0")
+    assert record["reviewed_items"] is None
+
+
+def test_empty_review_replaces_ocr_and_clears_index(tmp_path: Path) -> None:
+    service, _ = create_pending_review_service(tmp_path, eight_count=3)
+    items = create_review_items()
+    for item in items:
+        item["text"] = " "
+    service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")], reviewed_items=items)
+
+    # 全部留空表示人工最终结果为空，不回退到原 OCR。
+    record = service.get_record("cycle-1")["record"]
+    assert record["reviewed_lines"] == ()
+    assert record["reviewed_items"] == []
+    assert record["recognized_lines"]
+    assert service.list_records(text_query=LONG_TEXT)["total"] == 0
+
+
+def test_blank_items_do_not_count_towards_category_limit(tmp_path: Path) -> None:
+    service, _ = create_pending_review_service(tmp_path)
+    items = create_review_items(10)
+    for category in (">8", "8", "3", "2"):
+        items.append({
+            "category": category,
+            "text": " ",
+        })
+    service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")], reviewed_items=items)
+    assert len(service.get_record("cycle-1")["record"]["reviewed_items"]) == 13
 
 
 def test_confirm_original_result_skips_length_check(tmp_path: Path) -> None:

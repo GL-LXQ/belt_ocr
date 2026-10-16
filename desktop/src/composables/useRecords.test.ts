@@ -125,11 +125,11 @@ describe('历史组合查询参数', () => {
   )
 
   it.each([
-    ['8', '1234567', 'exact'],
+    ['8', '123456789', 'exact'],
     ['8', '123456789', 'contains'],
-    ['3', '12', 'exact'],
+    ['3', '1234', 'exact'],
     ['3', '1234', 'contains'],
-    ['2', '1', 'exact'],
+    ['2', '123', 'exact'],
     ['2', '123', 'contains'],
     ['long', '12345678', 'exact'],
   ] as const)('阻止 %s 位的 %s 使用 %s 查询，保留草稿和结果', async (length, text, mode) => {
@@ -146,7 +146,7 @@ describe('历史组合查询参数', () => {
       const draft = JSON.stringify(records.filters.value)
       await records.search()
       expect(requests).toHaveLength(requestCount)
-      expect(records.filterNotice.value).toContain('去除空白后的文字长度')
+      expect(records.filterNotice.value).not.toBe('')
       expect(JSON.stringify(records.filters.value)).toBe(draft)
       expect(records.data.value).toBe(previousData)
       expect(records.applied.value).toBe(previousApplied)
@@ -154,6 +154,9 @@ describe('历史组合查询参数', () => {
   })
 
   it.each([
+    ['8', '292621', 'exact'],
+    ['3', '12', 'exact'],
+    ['2', '0', 'exact'],
     ['8', '1234 5678', 'exact'],
     ['3', '8\t3\n2', 'exact'],
     ['2', 'A\u0085B', 'exact'],
@@ -168,6 +171,14 @@ describe('历史组合查询参数', () => {
     expect(JSON.parse(requests.at(-1)!.searchParams.get('additional_text_conditions')!)).toEqual([
       { length, text },
     ])
+
+    // 主筛选同样允许按类别精确查找短文字。
+    records.filters.value.additional_text_conditions = []
+    records.filters.value.text_length = length
+    records.filters.value.text_query = text
+    await records.search()
+    expect(requests.at(-1)!.searchParams.get('text_length')).toBe(length)
+    expect(requests.at(-1)!.searchParams.get('text_query')).toBe(text)
   })
 
   it('忽略所有空白追加条件，主位数仍可单独提交', async () => {

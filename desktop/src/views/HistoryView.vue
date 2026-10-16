@@ -1,11 +1,5 @@
 <script setup lang="ts">
-import {
-  computed,
-  onDeactivated,
-  reactive,
-  ref,
-  watch,
-} from 'vue'
+import { computed, onDeactivated, reactive, ref, watch } from 'vue'
 import {
   CircleCheckFilled,
   Clock,
@@ -28,7 +22,12 @@ import {
   reviewLabels,
   reviewStatus,
 } from '../lib/format'
-import { textLengthOptions, type CycleRecord, type ReviewResult } from '../lib/types'
+import {
+  textLengthOptions,
+  type CycleRecord,
+  type ReviewItem,
+  type ReviewResult,
+} from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import { useRecords } from '../composables/useRecords'
 import { usePagedTableRowHeight } from '../composables/usePagedTableRowHeight'
@@ -49,8 +48,7 @@ const {
   load,
   search,
   reset,
-} =
-  useRecords()
+} = useRecords()
 const selectedId = ref('')
 const detail = useRequest<{ record: CycleRecord | null }>()
 const record = computed(() => detail.data.value?.record)
@@ -70,7 +68,7 @@ const saveMessage = ref('')
 const cleanupError = ref('')
 const cleanupRetrying = ref(false)
 const confirmVisible = ref(false)
-const confirmText = ref<string | null>(null)
+const confirmItems = ref<ReviewItem[]>([])
 const confirmSelectedImageIds = ref<string[]>([])
 const evidenceCount = ref<number | null>(null)
 const evidenceState = ref('')
@@ -82,12 +80,13 @@ const ocrCopyError = ref('')
 const ocrCopyMessage = ref('')
 const ocrCopying = ref(false)
 const draft = computed(() => drafts[selectedId.value])
+const reviewAttempted = ref(false)
 const pending = computed(() => record.value && reviewStatus(record.value) === 'pending')
 const retainedCount = computed(() => selectedEvidenceImageIds.value.length)
-// 草稿未就绪时返回空提示，模板可以直接按字段读取。
+// 点击完成复核后再显示各输入项的错误。
 const reviewErrors = computed(() =>
-  draft.value
-    ? reviewFieldErrors(draft.value)
+  draft.value && reviewAttempted.value
+    ? getReviewFieldErrors(draft.value)
     : { longText: '', eightTexts: [] as string[], threeText: '', twoText: '' },
 )
 const reviewIsValid = computed(() => {
@@ -97,19 +96,16 @@ const reviewIsValid = computed(() => {
     !errors.longText &&
     !errors.threeText &&
     !errors.twoText &&
-    errors.eightTexts.length &&
-    errors.eightTexts.every((message) => !message),
+    errors.eightTexts.every((message) => !message) &&
+    !reviewSummary.value,
   )
 })
-// 位数不合格时给出一句汇总提示，全部合格时不显示。
+// 提交时检查最终非空条目的数量上限。
 const reviewSummary = computed(() => {
   const current = draft.value
-  if (!current || reviewIsValid.value) return ''
-  const fields = [current.longText, ...current.eightTexts, current.threeText, current.twoText]
-  const filledCount = fields.filter((field) => field.trim()).length
-  return filledCount < fields.length
-    ? `共 ${fields.length} 条文字，已填写 ${filledCount} 条，请补全后完成复核。`
-    : '存在位数不符合要求的文字，请核实后完成复核。'
+  if (!current || !reviewAttempted.value) return ''
+  const filledCount = current.eightTexts.filter((text) => text.trim()).length
+  return filledCount > 10 ? '8位文字最多允许10条' : ''
 })
 const evidenceReady = computed(
   () =>
@@ -127,34 +123,40 @@ function getTextLengthLabel(length: string) {
  *   value: 输入内容；label: 位数标签；lengthHint: 位数要求说明；isCorrectLength: 位数是否合格。
  * Returns:
  *   '' // 内容合格，不需要提示
- *   '需要填写2位文字' // 内容为空
- *   '2位文字需要正好 2 位' // 有内容但位数不合格
+ *   '' // 空输入项不提交
+ *   '2位文字需要最多 2 个字符' // 超过最大长度
  */
-function reviewTextError(
+function getReviewTextError(
   value: string,
   label: string,
   lengthHint: string,
   isCorrectLength: (length: number) => boolean,
 ) {
-  const text = value.trim()
-  if (!text) return `需要填写${label}`
-  return isCorrectLength(text.length) ? '' : `${label}需要${lengthHint}`
+  const text = value.replace(/\s/g, '').toUpperCase()
+  if (!text) return ''
+  return isCorrectLength(value.length) && isCorrectLength(text.length)
+    ? ''
+    : `${label}需要${lengthHint}`
 }
 /**
  * 按位数规则检查复核草稿的每个输入框。
  * Args: value: 当前周期的复核草稿。
  * Returns:
  *   { longText: '', eightTexts: ['', ''], threeText: '', twoText: '' } // 全部合格，没有提示
- *   { longText: '', eightTexts: ['', '需要填写8位文字'], ... } // 与输入框逐项对应的提示文字
  */
-function reviewFieldErrors(value: ReviewDraft) {
+function getReviewFieldErrors(value: ReviewDraft) {
   return {
-    longText: reviewTextError(value.longText, '>8位文字', '超过 8 位', (length) => length > 8),
+    longText: getReviewTextError(value.longText, '>8位文字', '超过 8 位', (length) => length > 8),
     eightTexts: value.eightTexts.map((text) =>
-      reviewTextError(text, '8位文字', '正好 8 位', (length) => length === 8),
+      getReviewTextError(text, '8位文字', '最多 8 个字符', (length) => length <= 8),
     ),
-    threeText: reviewTextError(value.threeText, '3位文字', '正好 3 位', (length) => length === 3),
-    twoText: reviewTextError(value.twoText, '2位文字', '正好 2 位', (length) => length === 2),
+    threeText: getReviewTextError(
+      value.threeText,
+      '3位文字',
+      '最多 3 个字符',
+      (length) => length <= 3,
+    ),
+    twoText: getReviewTextError(value.twoText, '2位文字', '最多 2 个字符', (length) => length <= 2),
   }
 }
 /**
@@ -185,20 +187,24 @@ function createReviewDraft(lines: string[]): ReviewDraft {
     if (line.length > 8 && !value.longText) value.longText = line
     else if (line.length === 3 && !value.threeText) value.threeText = line
     else if (line.length === 2 && !value.twoText) value.twoText = line
-    else value.eightTexts.push(line)
+    else if (value.eightTexts.length < 10) value.eightTexts.push(line)
   })
   if (!value.eightTexts.length) value.eightTexts.push('')
   return value
 }
 /**
- * 按 >8、8、3、2 位顺序拼接复核文字。
+ * 按输入区域为每条人工文字附上类别。
  * Args: value: 当前周期的复核草稿。
- * Returns: 'LONGTEXT\n1234567A\n123\n45' // 与后端多行解析一致的提交文字
+ * Returns: ReviewItem[] // 按 >8、8、3、2 位顺序提交类别和文字
  */
-function reviewDraftText(value: ReviewDraft) {
-  return [value.longText, ...value.eightTexts, value.threeText, value.twoText]
-    .map((field) => field.trim())
-    .join('\n')
+function buildReviewItems(value: ReviewDraft): ReviewItem[] {
+  const items: ReviewItem[] = [
+    { category: '>8', text: value.longText },
+    ...value.eightTexts.map((text): ReviewItem => ({ category: '8', text })),
+    { category: '3', text: value.threeText },
+    { category: '2', text: value.twoText },
+  ]
+  return items.filter((item) => item.text.trim())
 }
 
 // 整理已提交的文字、机器、复核、日期和匹配条件标签。
@@ -223,10 +229,16 @@ const appliedFilterTags = computed(() => {
   })
   if (applied.value.machine_id) {
     const machine = machines.value.find((item) => item.machine_id === applied.value.machine_id)
-    tags.push({ key: 'machine', label: `机器：${machine?.machine_name ?? applied.value.machine_id}` })
+    tags.push({
+      key: 'machine',
+      label: `机器：${machine?.machine_name ?? applied.value.machine_id}`,
+    })
   }
   if (applied.value.review_status) {
-    tags.push({ key: 'review-status', label: `复核：${reviewLabels[applied.value.review_status] ?? applied.value.review_status}` })
+    tags.push({
+      key: 'review-status',
+      label: `复核：${reviewLabels[applied.value.review_status] ?? applied.value.review_status}`,
+    })
   }
   if (applied.value.start_date || applied.value.end_date) {
     tags.push({
@@ -317,6 +329,7 @@ watch(selectedId, (id) => {
   saveError.value = ''
   saveMessage.value = ''
   cleanupError.value = ''
+  reviewAttempted.value = false
   confirmVisible.value = false
   copyError.value = ''
   copyMessage.value = ''
@@ -335,14 +348,14 @@ watch(selectedId, (id) => {
   }
 })
 watch(record, (value) => {
-  // 每条记录只初始化一次草稿，重新打开时保留用户编辑。
-  if (value && drafts[value.cycle_id] && !drafts[value.cycle_id].initialized) {
-    drafts[value.cycle_id] = createReviewDraft(effectiveLines(value))
+  // 待复核记录只用原 OCR 初始化一次草稿。
+  if (value && pending.value && drafts[value.cycle_id] && !drafts[value.cycle_id].initialized) {
+    drafts[value.cycle_id] = createReviewDraft(value.recognized_lines)
   }
 })
 /** 在 8 位文字区域追加一条空白输入。 */
 function addEightTextRow() {
-  draft.value?.eightTexts.push('')
+  if (draft.value && draft.value.eightTexts.length < 10) draft.value.eightTexts.push('')
 }
 /**
  * 删除一条 8 位文字输入。
@@ -355,6 +368,7 @@ function removeEightTextRow(index: number) {
 /** 打开最终复核确认弹窗，并固定当前文字和图片选择。 */
 function openReviewConfirmation() {
   if (!record.value || !draft.value || !pending.value || saving.value) return
+  reviewAttempted.value = true
   // 位数校验未通过时不进入确认流程，提示已经逐项显示在输入框附近。
   if (!reviewIsValid.value) return
   if (!evidenceReady.value) {
@@ -365,7 +379,7 @@ function openReviewConfirmation() {
     saveError.value = '请至少选择一张留存证据图片。'
     return
   }
-  confirmText.value = reviewDraftText(draft.value)
+  confirmItems.value = buildReviewItems(draft.value)
   confirmSelectedImageIds.value = [...selectedEvidenceImageIds.value]
   confirmVisible.value = true
 }
@@ -383,7 +397,7 @@ async function completeReview() {
   }
   const id = record.value.cycle_id
   const currentDetail = detailSequence
-  const editedText = confirmText.value
+  const reviewedItems = confirmItems.value
   const selectedImageIds = [...confirmSelectedImageIds.value]
   if (!selectedImageIds.length) {
     confirmVisible.value = false
@@ -398,7 +412,7 @@ async function completeReview() {
   try {
     const result = await api<ReviewResult>(`/records/${encodeURIComponent(id)}/review`, {
       method: 'POST',
-      body: JSON.stringify({ edited_text: editedText, selected_image_ids: selectedImageIds }),
+      body: JSON.stringify({ reviewed_items: reviewedItems, selected_image_ids: selectedImageIds }),
     })
     const cleanupPending = result?.cleanup_pending === true
     const cleanupFailedCount = result?.cleanup_failed_count ?? 0
@@ -838,8 +852,10 @@ async function copyOcrText() {
                       <template v-for="(eightText, index) in draft.eightTexts" :key="index">
                         <div class="history-review-line">
                           <ElInput
-                            v-model="draft.eightTexts[index]"
+                            :model-value="draft.eightTexts[index]"
+                            @update:model-value="draft.eightTexts[index] = $event.slice(0, 8)"
                             aria-label="8位文字"
+                            maxlength="8"
                             :class="reviewErrors.eightTexts[index] ? 'history-review-invalid' : ''"
                             :disabled="saving"
                             placeholder="请输入8位文字"
@@ -869,6 +885,7 @@ async function copyOcrText() {
                         </p>
                       </template>
                       <button
+                        v-if="draft.eightTexts.length < 10"
                         class="history-review-add"
                         type="button"
                         aria-label="新增8位文字"
@@ -886,8 +903,10 @@ async function copyOcrText() {
                     <div class="history-review-controls">
                       <ElInput
                         id="history-review-three-text"
-                        v-model="draft.threeText"
+                        :model-value="draft.threeText"
+                        @update:model-value="draft.threeText = $event.slice(0, 3)"
                         aria-label="3位文字"
+                        maxlength="3"
                         :class="reviewErrors.threeText ? 'history-review-invalid' : ''"
                         :disabled="saving"
                         placeholder="请输入3位文字"
@@ -909,8 +928,10 @@ async function copyOcrText() {
                     <div class="history-review-controls">
                       <ElInput
                         id="history-review-two-text"
-                        v-model="draft.twoText"
+                        :model-value="draft.twoText"
+                        @update:model-value="draft.twoText = $event.slice(0, 2)"
                         aria-label="2位文字"
+                        maxlength="2"
                         :class="reviewErrors.twoText ? 'history-review-invalid' : ''"
                         :disabled="saving"
                         placeholder="请输入2位文字"

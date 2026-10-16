@@ -27,7 +27,7 @@ class CycleRecord:
 class CycleRecordRepo:
     """管理周期结果表结构、正式记录写入、历史读取和人工复核。"""
 
-    TEXT_INDEX_SCHEMA_VERSION = 1
+    TEXT_INDEX_SCHEMA_VERSION = 2
 
     def __init__(self, database_path: Path) -> None:
         """保存周期结果所在的业务数据库路径。
@@ -138,35 +138,26 @@ class CycleRecordRepo:
             ON cycle_records (machine_id, finish_time DESC, cycle_id DESC)
         """)
 
-        # 建立文字索引表、FTS5 表和两套触发器。
-        text_index_requires_migration = CycleRecordRepo.initialize_text_index_schema(connection)
-
-        # 首次升级时从已有周期记录生成文字索引并记录版本。
-        if text_index_requires_migration:
-            CycleRecordRepo.migrate_text_index(connection)
-            connection.execute(
-                f"PRAGMA user_version = {CycleRecordRepo.TEXT_INDEX_SCHEMA_VERSION}"
-            )
+        # 创建类别索引和自动同步触发器。
+        CycleRecordRepo.initialize_text_index_schema(connection)
+        connection.execute(f"PRAGMA user_version = {CycleRecordRepo.TEXT_INDEX_SCHEMA_VERSION}")
 
     @staticmethod
-    def initialize_text_index_schema(connection: sqlite3.Connection) -> bool:
-        """创建文字索引结构并返回是否需要迁移历史文字。
+    def initialize_text_index_schema(connection: sqlite3.Connection) -> None:
+        """创建类别文字索引及 FTS5 同步机制，不迁移旧索引。
 
         Args:
             connection: 已开启初始化事务的业务数据库连接。
 
         Returns:
-            True  # 文字索引尚未完成当前版本的历史迁移
-            False  # 文字索引结构和历史迁移版本均已完成
+            None；旧索引结构不兼容时提示使用新开发数据库。
         """
-        existing_tables = {
-            row[0]
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )
-        }
-        text_index_exists = "cycle_text_index" in existing_tables
-        fts_exists = "cycle_text_fts" in existing_tables
+        # 旧索引保留原样，由开发人员确认后重建数据库。
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(cycle_text_index)")}
+        if columns and columns != {"id", "cycle_id", "text_category", "text_value"}:
+            raise ValueError("文字索引结构已变更，请确认后使用新开发数据库；现有数据库和证据图片未删除。")
+        if not columns and connection.execute("SELECT 1 FROM cycle_records LIMIT 1").fetchone():
+            raise ValueError("现有周期记录没有类别索引，请确认后使用新开发数据库，不自动迁移历史索引。")
 
         # 在创建正式表前确认当前 SQLite 支持 FTS5 trigram。
         connection.execute("DROP TABLE IF EXISTS temp.cycle_text_fts_probe")
@@ -188,17 +179,22 @@ class CycleRecordRepo:
             CREATE TABLE IF NOT EXISTS cycle_text_index (
                 id INTEGER PRIMARY KEY,
                 cycle_id TEXT NOT NULL,
-                text_length INTEGER NOT NULL,
+                text_category TEXT,
                 text_value TEXT NOT NULL,
-                UNIQUE (cycle_id, text_length, text_value),
                 FOREIGN KEY (cycle_id) REFERENCES cycle_records (cycle_id)
             )
+        """)
+
+        # 同周期同类别去重，无类别的旧文字也按内容去重。
+        connection.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_cycle_text_index_unique_text
+            ON cycle_text_index (cycle_id, COALESCE(text_category, ''), text_value)
         """)
 
         # 创建完整文字匹配索引。
         connection.execute("""
             CREATE INDEX IF NOT EXISTS idx_cycle_text_index_text_value
-            ON cycle_text_index (text_value, text_length, cycle_id)
+            ON cycle_text_index (text_value, text_category, cycle_id)
         """)
 
         # 创建使用外部内容表的 FTS5 trigram 索引。
@@ -240,47 +236,59 @@ class CycleRecordRepo:
             END
         """)
 
-        # 让直接写入周期表的历史维护脚本也同步有效文字索引。
-        connection.execute("""
+        # OCR 沿用终选类别规则，人工分类结果直接读取保存的类别。
+        select_effective_text = """
+            SELECT NEW.cycle_id,
+                CASE
+                    WHEN NEW.reviewed_lines IS NULL THEN
+                        CASE
+                            WHEN length(line.value) > 8 THEN 'long'
+                            WHEN length(line.value) IN (8, 3, 2) THEN CAST(length(line.value) AS TEXT)
+                            ELSE NULL
+                        END
+                    WHEN line.type = 'object' THEN json_extract(line.value, '$.category')
+                    ELSE NULL
+                END,
+                CASE WHEN line.type = 'object' THEN json_extract(line.value, '$.text') ELSE line.value END
+            FROM json_each(
+                CASE
+                    WHEN json_valid(COALESCE(NEW.reviewed_lines, NEW.recognized_lines))
+                    THEN COALESCE(NEW.reviewed_lines, NEW.recognized_lines)
+                    ELSE '[]'
+                END
+            ) AS line
+            WHERE CASE
+                WHEN line.type = 'text' THEN line.value <> ''
+                WHEN line.type = 'object' THEN json_extract(line.value, '$.text') <> ''
+                ELSE 0
+            END
+        """
+
+        # 新增周期时生成有效文字索引。
+        connection.execute(f"""
             CREATE TRIGGER IF NOT EXISTS cycle_records_after_insert_text_index
             AFTER INSERT ON cycle_records
             BEGIN
-                INSERT OR IGNORE INTO cycle_text_index (
-                    cycle_id, text_length, text_value
-                )
-                SELECT NEW.cycle_id, length(value), CAST(value AS TEXT)
-                FROM json_each(
-                    CASE
-                        WHEN json_valid(COALESCE(NEW.reviewed_lines, NEW.recognized_lines))
-                        THEN COALESCE(NEW.reviewed_lines, NEW.recognized_lines)
-                        ELSE '[]'
-                    END
-                )
-                WHERE type = 'text' AND value <> '';
+                INSERT OR IGNORE INTO cycle_text_index (cycle_id, text_category, text_value)
+                {select_effective_text};
             END
         """)
-        connection.execute("""
+
+        # 复核文字或类别变更时重建该周期的有效索引。
+        connection.execute(f"""
             CREATE TRIGGER IF NOT EXISTS cycle_records_after_update_text_index
             AFTER UPDATE OF cycle_id, recognized_lines, reviewed_lines ON cycle_records
             WHEN OLD.cycle_id IS NOT NEW.cycle_id
-                OR COALESCE(OLD.reviewed_lines, OLD.recognized_lines)
-                    IS NOT COALESCE(NEW.reviewed_lines, NEW.recognized_lines)
+                OR OLD.reviewed_lines IS NOT NEW.reviewed_lines
+                OR (NEW.reviewed_lines IS NULL AND OLD.recognized_lines IS NOT NEW.recognized_lines)
             BEGIN
                 DELETE FROM cycle_text_index WHERE cycle_id = OLD.cycle_id;
-                INSERT OR IGNORE INTO cycle_text_index (
-                    cycle_id, text_length, text_value
-                )
-                SELECT NEW.cycle_id, length(value), CAST(value AS TEXT)
-                FROM json_each(
-                    CASE
-                        WHEN json_valid(COALESCE(NEW.reviewed_lines, NEW.recognized_lines))
-                        THEN COALESCE(NEW.reviewed_lines, NEW.recognized_lines)
-                        ELSE '[]'
-                    END
-                )
-                WHERE type = 'text' AND value <> '';
+                INSERT OR IGNORE INTO cycle_text_index (cycle_id, text_category, text_value)
+                {select_effective_text};
             END
         """)
+
+        # 删除周期时同步移除文字索引。
         connection.execute("""
             CREATE TRIGGER IF NOT EXISTS cycle_records_after_delete_text_index
             AFTER DELETE ON cycle_records
@@ -288,74 +296,6 @@ class CycleRecordRepo:
                 DELETE FROM cycle_text_index WHERE cycle_id = OLD.cycle_id;
             END
         """)
-
-        user_version = connection.execute("PRAGMA user_version").fetchone()[0]
-        return (
-            not text_index_exists
-            or not fts_exists
-            or user_version < CycleRecordRepo.TEXT_INDEX_SCHEMA_VERSION
-        )
-
-    @staticmethod
-    def migrate_text_index(connection: sqlite3.Connection) -> None:
-        """从现有周期记录生成去重后的有效文字索引。
-
-        Args:
-            connection: 已开启初始化事务的业务数据库连接。
-
-        Returns:
-            None  # 历史文字已写入文字索引，事务仍由调用方提交或回滚
-        """
-        # 清空旧的部分索引，避免失败重试时遗留不完整内容。
-        connection.execute("DELETE FROM cycle_text_index")
-
-        # 按稳定行号分批读取有效文字来源。
-        last_record_rowid = None
-        while True:
-            query = (
-                "SELECT rowid, cycle_id, reviewed_lines, recognized_lines "
-                "FROM cycle_records"
-            )
-            parameters = ()
-            if last_record_rowid is not None:
-                query += " WHERE rowid > ?"
-                parameters = (last_record_rowid,)
-            query += " ORDER BY rowid LIMIT 256"
-            rows = connection.execute(
-                query,
-                parameters,
-            ).fetchall()
-            if not rows:
-                break
-
-            index_rows = []
-            for record_rowid, cycle_id, reviewed_lines, recognized_lines in rows:
-                serialized_lines = reviewed_lines if reviewed_lines is not None else recognized_lines
-                try:
-                    lines = json.loads(serialized_lines)
-                except (TypeError, json.JSONDecodeError) as error:
-                    raise ValueError(
-                        f"周期 {cycle_id} 的文字索引迁移失败：JSON 无效"
-                    ) from error
-                if not isinstance(lines, list) or any(not isinstance(line, str) for line in lines):
-                    raise ValueError(f"周期 {cycle_id} 的文字索引迁移失败：文字必须是字符串数组")
-
-                # 只保存非空字符串，并去除同一周期内的重复文字。
-                unique_lines = list(dict.fromkeys(
-                    line for line in lines if isinstance(line, str) and line
-                ))
-                index_rows.extend(
-                    (cycle_id, len(line), line) for line in unique_lines
-                )
-
-            # 在当前迁移事务中写入本批历史文字。
-            if index_rows:
-                connection.executemany(
-                    "INSERT INTO cycle_text_index (cycle_id, text_length, text_value) "
-                    "VALUES (?, ?, ?)",
-                    index_rows,
-                )
-            last_record_rowid = rows[-1][0]
 
     @staticmethod
     def migrate_frequency_payloads(connection: sqlite3.Connection) -> None:
@@ -526,7 +466,7 @@ class CycleRecordRepo:
             end_finish_time: 可选的 UTC 结束时间排他上界。
             text_query: 已标准化的查询文字，None 表示不筛选文字。
             text_match_mode: contains 表示字面包含，exact 表示整行相等。
-            text_length: long 表示大于 8 位，8、3、2 表示精确长度，None 表示全部长度。
+            text_length: long、8、3、2 表示业务类别，None 表示不限类别。
             additional_text_conditions: 已标准化的附加文字条件。
 
         Returns:
@@ -586,7 +526,7 @@ class CycleRecordRepo:
             end_finish_time: 可选的 UTC 结束时间排他上界。
             text_query: 已标准化的查询文字，None 表示不筛选文字。
             text_match_mode: contains 表示字面包含，exact 表示整行相等。
-            text_length: long 表示大于 8 位，8、3、2 表示精确长度，None 表示全部长度。
+            text_length: long、8、3、2 表示业务类别，None 表示不限类别。
             additional_text_conditions: 已标准化的附加文字条件。
 
         Returns:
@@ -712,7 +652,7 @@ class CycleRecordRepo:
             end_finish_time: 可选的 UTC 结束时间排他上界。
             text_query: 已标准化的查询文字，None 表示不筛选文字。
             text_match_mode: contains 表示字面包含，exact 表示整行相等。
-            text_length: long 表示大于 8 位，8、3、2 表示精确长度，None 表示全部长度。
+            text_length: long、8、3、2 表示业务类别，None 表示不限类别。
             additional_text_conditions: 已标准化的附加文字条件。
 
         Returns:
@@ -759,7 +699,7 @@ class CycleRecordRepo:
             end_finish_time: 可选的 UTC 结束时间排他上界。
             text_query: 已标准化的查询文字，空值表示不筛选文字。
             text_match_mode: contains 表示字面包含，exact 表示整行相等。
-            text_length: long 表示大于 8 位，8、3、2 表示精确长度，None 表示全部长度。
+            text_length: long、8、3、2 表示业务类别，None 表示不限类别。
             additional_text_conditions: 已标准化的附加文字条件。
 
         Returns:
@@ -828,18 +768,14 @@ class CycleRecordRepo:
         Args:
             text_query: 已标准化的查询文字。
             text_match_mode: contains 表示字面包含，exact 表示整行相等。
-            text_length: long 表示大于 8 位，其他数字表示精确长度。
+            text_length: long、8、3、2 表示业务类别，None 表示不限类别。
 
         Returns:
             tuple[str | None, list[str | int]]  # SQL 条件和绑定参数
         """
         parameters: list[str | int] = []
         if text_query:
-            use_exact_index = text_match_mode == "exact" or (
-                text_match_mode == "contains"
-                and text_length is not None
-                and text_length == len(text_query)
-            )
+            use_exact_index = text_match_mode == "exact"
             if use_exact_index:
                 text_condition = "text_index.text_value = ?"
                 parameters.append(text_query)
@@ -856,15 +792,12 @@ class CycleRecordRepo:
                 text_condition = "instr(text_index.text_value, ?) > 0"
                 parameters.append(text_query)
 
-            # 将文字长度限制加入同一条文字索引条件。
+            # 将业务类别限制加入同一条文字索引条件。
             if text_length is not None:
-                if text_length == "long":
-                    text_condition += " AND text_index.text_length > 8"
-                else:
-                    text_condition += " AND text_index.text_length = ?"
-                    parameters.append(text_length)
+                text_condition += " AND text_index.text_category = ?"
+                parameters.append(str(text_length))
 
-            # 将文字和长度条件绑定到同一索引行，再按周期筛选。
+            # 将文字和类别条件绑定到同一索引行，再按周期筛选。
             text_source = "cycle_text_index AS text_index"
             use_correlated_text_filter = (
                 text_match_mode == "contains"
@@ -904,19 +837,11 @@ class CycleRecordRepo:
         if text_length is None:
             return None, parameters
 
-        # 没有文字查询时，只按完整行长度筛选文字索引。
-        length_condition = (
-            "text_index.text_length > 8"
-            if text_length == "long"
-            else "text_index.text_length = ?"
-        )
-        if text_length != "long":
-            parameters.append(text_length)
+        # 没有文字查询时，只按业务类别筛选文字索引。
+        parameters.append(str(text_length))
         return (
             "EXISTS (SELECT 1 FROM cycle_text_index AS text_index "
-            "WHERE text_index.cycle_id = record.cycle_id AND "
-            + length_condition
-            + ")",
+            "WHERE text_index.cycle_id = record.cycle_id AND text_index.text_category = ?)",
             parameters,
         )
 

@@ -365,7 +365,12 @@ describe('历史页布局还原', () => {
           .body as string,
       ),
     ).toEqual({
-      edited_text: 'BATCH20261016G\n1234567A\n003\n45',
+      reviewed_items: [
+        { category: '>8', text: 'BATCH20261016G' },
+        { category: '8', text: '1234567A' },
+        { category: '3', text: '003' },
+        { category: '2', text: '45' },
+      ],
       selected_image_ids: ['evidence-1'],
     })
     expect(wrapper.find('.history-review-card').exists()).toBe(false)
@@ -377,7 +382,7 @@ describe('历史页布局还原', () => {
     record = { ...initialRecord }
     await wrapper.get('.history-detail-actions button').trigger('click')
     await openRecord(wrapper)
-    await setReviewField(wrapper, '2位文字', ' 46 ')
+    await setReviewField(wrapper, '2位文字', '46')
     await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
     await confirmReview(wrapper)
     await flushPromises()
@@ -387,7 +392,12 @@ describe('历史页布局还原', () => {
           .body as string,
       ),
     ).toEqual({
-      edited_text: 'BATCH20261016G\n1234567A\n003\n46',
+      reviewed_items: [
+        { category: '>8', text: 'BATCH20261016G' },
+        { category: '8', text: '1234567A' },
+        { category: '3', text: '003' },
+        { category: '2', text: '46' },
+      ],
       selected_image_ids: ['evidence-1'],
     })
     expect(wrapper.get('.history-final-result').text()).toContain('SERVER-NORMALIZED')
@@ -706,10 +716,12 @@ describe('人工复核位数输入', () => {
     return JSON.parse(
       requests.filter((request) => request.url.pathname.endsWith('/review')).at(-1)!.options
         .body as string,
-    ).edited_text as string
+    )
+      .reviewed_items.map((item: { text: string }) => item.text)
+      .join('\n') as string
   }
 
-  it('OCR 文字按位数填入输入框，缺失的 2 位保持空白并立即提示', async () => {
+  it('OCR 文字填入输入框作参考，缺失类别不阻止提交', async () => {
     record = {
       ...record,
       recognized_lines: ['BATCHPROD20261016G', '2926215C', '2926216C', '2926217C', '003'],
@@ -721,39 +733,38 @@ describe('人工复核位数输入', () => {
     expect(getReviewFields(wrapper, '8位文字')).toEqual(['2926215C', '2926216C', '2926217C'])
     expect(getReviewField(wrapper, '3位文字')).toBe('003')
     expect(getReviewField(wrapper, '2位文字')).toBe('')
-    expect(wrapper.text()).toContain('需要填写2位文字')
-    expect(wrapper.text()).toContain('共 6 条文字，已填写 5 条，请补全后完成复核。')
+    expect(wrapper.findAll('.history-review-error')).toHaveLength(0)
+    expect(await submitReview(wrapper)).toBe('BATCHPROD20261016G\n2926215C\n2926216C\n2926217C\n003')
   })
 
-  it('位数不合格时逐项提示，点击完成复核不进入确认也不提交', async () => {
+  it('>8 位非空内容不足 9 字符时拒绝提交', async () => {
     const wrapper = mountPage()
     await flushPromises()
     await openRecord(wrapper)
     await setReviewField(wrapper, '>8位文字', 'SHORT')
     await setReviewField(wrapper, '3位文字', '0034')
     await setReviewField(wrapper, '2位文字', '4')
-    expect(wrapper.text()).toContain('>8位文字需要超过 8 位')
-    expect(wrapper.text()).toContain('3位文字需要正好 3 位')
-    expect(wrapper.text()).toContain('2位文字需要正好 2 位')
-    expect(wrapper.text()).toContain('存在位数不符合要求的文字，请核实后完成复核。')
     await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
     await flushPromises()
+    expect(wrapper.text()).toContain('>8位文字需要超过 8 位')
+    expect(getReviewField(wrapper, '3位文字')).toBe('003')
+    expect(wrapper.text()).not.toContain('2位文字需要')
     expect(requests.filter((request) => request.url.pathname.endsWith('/review'))).toHaveLength(0)
     expect(wrapper.findAll('[role="dialog"]')).toHaveLength(1)
   })
 
-  it('8 位文字逐条填写，新增行未填写时阻止提交', async () => {
+  it('8 位新增空行在提交时忽略，填写后可再次提交', async () => {
     const wrapper = mountPage()
     await flushPromises()
     await openRecord(wrapper)
     await wrapper.get('[aria-label="新增8位文字"]').trigger('click')
     expect(getReviewFields(wrapper, '8位文字')).toEqual(['1234567A', ''])
-    expect(wrapper.text()).toContain('需要填写8位文字')
-    expect(wrapper.text()).toContain('共 5 条文字，已填写 4 条，请补全后完成复核。')
+    expect(wrapper.findAll('.history-review-error')).toHaveLength(0)
+    expect(await submitReview(wrapper)).toBe('BATCH20261016G\n1234567A\n003\n45')
 
     await setReviewField(wrapper, '8位文字', '7654321B', 1)
     expect(wrapper.findAll('.history-review-error')).toHaveLength(0)
-    expect(wrapper.text()).not.toContain('请补全后完成复核')
+    expect(wrapper.text()).not.toContain('未填写')
     expect(await submitReview(wrapper)).toBe('BATCH20261016G\n1234567A\n7654321B\n003\n45')
   })
 
@@ -774,9 +785,118 @@ describe('人工复核位数输入', () => {
     const wrapper = mountPage()
     await flushPromises()
     await openRecord(wrapper)
-    expect(wrapper.text()).toContain('共 4 条文字，已填写 3 条，请补全后完成复核。')
+    expect(wrapper.findAll('.history-review-error')).toHaveLength(0)
     await setReviewField(wrapper, '2位文字', '45')
-    expect(wrapper.text()).not.toContain('需要填写2位文字')
+    expect(wrapper.text()).not.toContain('2位文字还有1条未填写')
     expect(await submitReview(wrapper)).toBe('BATCH20261016G\n1234567A\n003\n45')
+  })
+
+  it('8、3、2 位输入框设置最大长度，>8 位没有上限', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    for (const length of [8, 3, 2]) {
+      expect(wrapper.get(`input[aria-label="${length}位文字"]`).attributes('maxlength')).toBe(
+        String(length),
+      )
+    }
+    expect(wrapper.get('input[aria-label=">8位文字"]').attributes('maxlength')).toBeUndefined()
+  })
+
+  it.each([
+    ['292621', '12', '0'],
+    ['字-a!?', '字!', '?'],
+    ['123', '12', '0'],
+  ])('短文字和任意字符按原输入区域提交：%s / %s / %s', async (eightText, threeText, twoText) => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    await setReviewField(wrapper, '8位文字', eightText)
+    await setReviewField(wrapper, '3位文字', threeText)
+    await setReviewField(wrapper, '2位文字', twoText)
+    await submitReview(wrapper)
+    expect(
+      JSON.parse(
+        requests.filter((request) => request.url.pathname.endsWith('/review')).at(-1)!.options
+          .body as string,
+      ),
+    ).toEqual({
+      reviewed_items: [
+        { category: '>8', text: 'BATCH20261016G' },
+        { category: '8', text: eightText },
+        { category: '3', text: threeText },
+        { category: '2', text: twoText },
+      ],
+      selected_image_ids: ['evidence-1'],
+    })
+  })
+
+  it.each([
+    ['8位文字', '123456789'],
+    ['3位文字', '1234'],
+    ['2位文字', '123'],
+  ])('%s 输入或粘贴超长内容时截断至最大长度', async (label, text) => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    await setReviewField(wrapper, label, text)
+    expect(getReviewField(wrapper, label)).toBe(text.slice(0, -1))
+    expect(await submitReview(wrapper)).toContain(text.slice(0, -1))
+  })
+
+  it('8 位最多新增到 10 条，删除后可继续新增', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    for (let count = 1; count < 10; count += 1) {
+      await wrapper.get('[aria-label="新增8位文字"]').trigger('click')
+    }
+    expect(getReviewFields(wrapper, '8位文字')).toHaveLength(10)
+    expect(wrapper.find('[aria-label="新增8位文字"]').exists()).toBe(false)
+    await wrapper.findAll('[aria-label="删除该条8位文字"]')[9]!.trigger('click')
+    await wrapper.get('[aria-label="新增8位文字"]').trigger('click')
+    expect(getReviewFields(wrapper, '8位文字')).toHaveLength(10)
+    for (let index = 0; index < 10; index += 1) {
+      await setReviewField(wrapper, '8位文字', String(index), index)
+    }
+    expect((await submitReview(wrapper)).split('\n')).toHaveLength(13)
+  })
+
+  it.each(['>8位文字', '8位文字', '3位文字', '2位文字'])('%s 留空时忽略该项', async (label) => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    await setReviewField(wrapper, label, '')
+    expect(wrapper.findAll('.history-review-error')).toHaveLength(0)
+    expect((await submitReview(wrapper)).split('\n')).toHaveLength(3)
+    expect(wrapper.text()).not.toContain('未填写')
+  })
+
+  it('OCR 有三条 8 位文字，删除至一条仍可提交', async () => {
+    record = {
+      ...record,
+      recognized_lines: ['BATCH20261016G', '1234567A', '1234567B', '1234567C', '003', '45'],
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    await wrapper.findAll('[aria-label="删除该条8位文字"]')[2]!.trigger('click')
+    await wrapper.findAll('[aria-label="删除该条8位文字"]')[1]!.trigger('click')
+    expect(await submitReview(wrapper)).toBe('BATCH20261016G\n1234567A\n003\n45')
+  })
+
+  it('全部留空时提交空结果，仍保留证据图片选择', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    for (const label of ['>8位文字', '8位文字', '3位文字', '2位文字']) {
+      await setReviewField(wrapper, label, ' ')
+    }
+    expect(await submitReview(wrapper)).toBe('')
+    const request = requests.filter((request) => request.url.pathname.endsWith('/review')).at(-1)!
+    expect(JSON.parse(request.options.body as string)).toEqual({
+      reviewed_items: [],
+      selected_image_ids: ['evidence-1'],
+    })
   })
 })

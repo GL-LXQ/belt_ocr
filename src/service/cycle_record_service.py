@@ -13,45 +13,66 @@ from src.exceptions import CycleRecordServiceError, CycleReviewAlreadyCompletedE
 logger = logging.getLogger(__name__)
 
 
-def validate_reviewed_line_lengths(reviewed_lines: list[str]) -> None:
-    """按 >8、8、3、2 位四个类别检查人工复核文字的位数，位数不合格时抛出可展示提示。
+def validate_reviewed_line_lengths(reviewed_items: list[dict[str, str]]) -> None:
+    """按输入类别检查文字长度，不检查必填数量。
 
     Args:
-        reviewed_lines: 已去除空白并转为大写的复核文字。
+        reviewed_items: 每项包含 category 类别和 text 文字。
 
     Returns:
-        返回示例：
-            None  # 位数合格，可以保存
+        None；长度不合格时抛出可展示的错误。
     """
-    # 按位数把复核文字分组，位数落在四类之外的单独收集。
-    long_lines = [line for line in reviewed_lines if len(line) > 8]
-    eight_lines = [line for line in reviewed_lines if len(line) == 8]
-    three_lines = [line for line in reviewed_lines if len(line) == 3]
-    two_lines = [line for line in reviewed_lines if len(line) == 2]
-    invalid_lines = [
-        line
-        for line in reviewed_lines
-        if len(line) not in (8, 3, 2) and len(line) < 8
+    # 逐条检查所属类别的长度要求。
+    problems: list[str] = []
+    for item in reviewed_items:
+        category, text = item["category"], item["text"]
+        if category in (">8", "long"):
+            if len(text) <= 8:
+                problems.append(">8位文字需要超过 8 位")
+        elif len(text) > int(category):
+            problems.append(f"{category}位文字最多允许{category}个字符：{text}")
+
+    # 一次返回所有超出长度要求的文字。
+    if problems:
+        raise CycleRecordServiceError("；".join(problems))
+
+
+def prepare_reviewed_items(reviewed_items: list[dict[str, str]]) -> list[dict[str, str]]:
+    """移除空项，标准化分类文字并检查条数和长度。
+
+    Args:
+        reviewed_items: 已由接口模型确认类别和字段类型的人工文字。
+
+    Returns:
+        list[dict]：按原输入顺序保留 category 和标准化后的 text。
+    """
+    # 忽略空白输入项。
+    filled_items = [item for item in reviewed_items if item["text"].strip()]
+
+    # 去掉空白并转为大写，将长文本类别统一为 long。
+    normalized_items = [
+        {
+            "category": "long" if item["category"] == ">8" else item["category"],
+            "text": "".join(item["text"].split()).upper(),
+        }
+        for item in filled_items
     ]
 
-    # 汇总每个位数类别的缺陷，一次性提示操作人员。
+    # 按最终非空条目检查各类别的数量上限。
     problems: list[str] = []
-    if len(long_lines) != 1:
-        problems.append(f">8 位文字需要 1 条，当前 {len(long_lines)} 条")
-    if not eight_lines:
-        problems.append("缺少 8 位文字")
-    if len(three_lines) != 1:
-        problems.append(f"3 位文字需要 1 条，当前 {len(three_lines)} 条")
-    if len(two_lines) != 1:
-        problems.append(f"2 位文字需要 1 条，当前 {len(two_lines)} 条")
-    if invalid_lines:
-        problems.append("存在位数不合格的文字：" + "、".join(invalid_lines))
-
-    # 位数不合格时拒绝保存。
+    for category in ("long", "8", "3", "2"):
+        count = sum(item["category"] == category for item in normalized_items)
+        maximum_count = 10 if category == "8" else 1
+        if count > maximum_count:
+            label = ">8" if category == "long" else category
+            problems.append(f"{label}位文字最多允许{maximum_count}条，当前{count}条")
     if problems:
-        raise CycleRecordServiceError(
-            "人工复核文字位数不正确，请核实：" + "；".join(problems) + "。"
-        )
+        raise CycleRecordServiceError("；".join(problems))
+
+    # 检查原输入和标准化文字的长度。
+    validate_reviewed_line_lengths(filled_items)
+    validate_reviewed_line_lengths(normalized_items)
+    return normalized_items
 
 
 class CycleRecordService:
@@ -123,7 +144,7 @@ class CycleRecordService:
             end_date: 可选的本地结束日期。
             text_query: 查询文字，入口统一去除空白并转大写。
             text_match_mode: contains 表示包含，exact 表示整行相等。
-            text_length: long 表示大于 8 位，8、3、2 表示精确长度，None 表示全部长度。
+            text_length: long、8、3、2 表示业务类别，None 表示不限类别。
             additional_text_conditions: JSON 格式的附加文字条件数组。
 
         Returns:
@@ -157,7 +178,7 @@ class CycleRecordService:
         if text_length in ("8", "3", "2"):
             text_length = int(text_length)
 
-        # 检查完整行的文字位数选项。
+        # 检查文字类别选项。
         if text_length not in (None, "long", 8, 3, 2):
             raise CycleRecordServiceError("文字位数无效，请选择全部、>8 位、8 位、3 位或 2 位。")
 
@@ -404,6 +425,8 @@ class CycleRecordService:
         cycle_id: str,
         edited_text: str | None,
         selected_image_ids: list[str],
+        *,
+        reviewed_items: list[dict[str, str]] | None = None,
     ) -> dict[str, int | bool]:
         """确认文字并保存留存图片，提交成功后清理未选图片。
 
@@ -411,6 +434,7 @@ class CycleRecordService:
             cycle_id: 待复核的周期编号。
             edited_text: 人工编辑的多行文字；None 表示确认正式识别文字。
             selected_image_ids: 前端选择保留的证据图片编号。
+            reviewed_items: 新版逐条提交的类别和文字；None 表示使用旧版纯文本。
 
         Returns:
             dict  # 包含留存数量、删除数量和清理失败状态
@@ -418,34 +442,38 @@ class CycleRecordService:
         # 整理并检查待复核的周期编号。
         cycle_id = self.normalize_cycle_id(cycle_id)
 
-        # 确认原结果时保持人工文字为空。
-        reviewed_lines = None
-        if edited_text is not None:
-            # 按行去除所有空白并转为大写。
-            recognized_lines = []
-            for edited_line in edited_text.splitlines():
-                recognized_line = "".join(edited_line.split()).upper()
-                if recognized_line:
-                    recognized_lines.append(recognized_line)
-
-            # 拒绝没有有效文字的人工结果。
-            if not recognized_lines:
-                raise CycleRecordServiceError("人工复核结果至少需要一条有效文字。")
-
-            # 校验人工文字的位数，避免错误数据入库。
-            validate_reviewed_line_lengths(recognized_lines)
-
-            # 将人工文字整理为 JSON。
-            reviewed_lines = json.dumps(tuple(recognized_lines), ensure_ascii=False)
-
-        # 验证当前记录和人工选择的证据图片。
-        from src.service.evidence_service import EvidenceService
-
+        # 读取周期记录并检查复核状态。
         record = self.get_record(cycle_id)["record"]
         if record is None:
             raise CycleRecordServiceError("周期记录不存在。")
         if not record["needs_review"] or record["reviewed_at"] is not None:
             raise CycleReviewAlreadyCompletedError("该记录已完成复核。")
+
+        # 未提交人工文字时保持复核文字为空。
+        reviewed_lines = None
+
+        # 新版按输入类别校验并保存分类结果。
+        if reviewed_items is not None:
+            normalized_items = prepare_reviewed_items(reviewed_items)
+            reviewed_lines = json.dumps(normalized_items, ensure_ascii=False)
+        elif edited_text is not None:
+            # 按行去除所有空白并转为大写。
+            normalized_lines = []
+            for edited_line in edited_text.splitlines():
+                normalized_line = "".join(edited_line.split()).upper()
+                if normalized_line:
+                    normalized_lines.append(normalized_line)
+
+            # 拒绝没有有效文字的人工结果。
+            if not normalized_lines:
+                raise CycleRecordServiceError("人工复核结果至少需要一条有效文字。")
+
+            # 旧版纯文本直接保存，不推断类别。
+            reviewed_lines = json.dumps(normalized_lines, ensure_ascii=False)
+
+        # 验证当前记录和人工选择的证据图片。
+        from src.service.evidence_service import EvidenceService
+
         try:
             retained_names = EvidenceService(self).validate_selected_images(
                 cycle_id, selected_image_ids
@@ -510,9 +538,15 @@ class CycleRecordService:
         # 解析正式识别文字 JSON。
         record["recognized_lines"] = tuple(json.loads(record["recognized_lines"]))
 
-        # 解析已保存的人工复核文字 JSON。
+        # 读取新版分类结果，同时保留页面使用的纯文字列表。
+        record["reviewed_items"] = None
         if record["reviewed_lines"] is not None:
-            record["reviewed_lines"] = tuple(json.loads(record["reviewed_lines"]))
+            reviewed_lines = json.loads(record["reviewed_lines"])
+            if not reviewed_lines or isinstance(reviewed_lines[0], dict):
+                record["reviewed_items"] = reviewed_lines
+                record["reviewed_lines"] = tuple(item["text"] for item in reviewed_lines)
+            else:
+                record["reviewed_lines"] = tuple(reviewed_lines)
 
         # 解析新流程保存的留存证据文件名，旧记录保持 None。
         if record.get("retained_evidence_filenames") is not None:

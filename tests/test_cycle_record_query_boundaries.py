@@ -106,7 +106,6 @@ def test_reviewed_lines_replace_original_lines_in_text_index(tmp_path: Path) -> 
         repository,
         text_query="FINAL",
         text_match_mode="exact",
-        text_length=5,
     ) == ["date-end"]
     assert get_cycle_ids(
         repository,

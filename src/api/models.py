@@ -2,7 +2,7 @@
 
 from typing import Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, field_validator, model_validator
 
 
 from src.enums import AbnormalHandlingStatus
@@ -50,12 +50,28 @@ class MachineInput(BaseModel):
     remark: str | None = Field(default=None, max_length=2000)
 
 
+class ReviewItem(BaseModel):
+    """保存人工输入区域对应的类别和文字。"""
+
+    model_config = ConfigDict(extra="forbid")
+    category: Literal["long", ">8", "8", "3", "2"]
+    text: str
+
+
 class ReviewInput(BaseModel):
     """保存本次人工复核文字和最终留存证据图片。"""
 
     model_config = ConfigDict(extra="forbid")
     edited_text: str | None = Field(default=None, max_length=20000)
+    reviewed_items: list[ReviewItem] | None = None
     selected_image_ids: list[str]
+
+    @model_validator(mode="after")
+    def validate_review_format(self) -> "ReviewInput":
+        """拒绝同时提供两种人工文字格式的请求。"""
+        if self.edited_text is not None and self.reviewed_items is not None:
+            raise ValueError("人工复核不能同时提交纯文本和分类文字。")
+        return self
 
     @field_validator("selected_image_ids")
     @classmethod

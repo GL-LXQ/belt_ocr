@@ -50,7 +50,7 @@ def create_cycle_record_router() -> APIRouter:
             end_date: 本地结束日期。
             text_query: 文字查询内容。
             text_match_mode: 包含或精确匹配。
-            text_length: long 表示大于 8 位，8、3、2 表示精确长度。
+            text_length: long、8、3、2 表示业务类别。
             additional_text_conditions: JSON 格式的附加文字条件数组。
 
         Returns:
@@ -159,6 +159,10 @@ def create_cycle_record_router() -> APIRouter:
                 cycle_id,
                 review_input.edited_text,
                 review_input.selected_image_ids,
+                reviewed_items=(
+                    [item.model_dump() for item in review_input.reviewed_items]
+                    if review_input.reviewed_items is not None else None
+                ),
             )
             return make_response(Result.ok(result))
         except CycleReviewAlreadyCompletedError as error:

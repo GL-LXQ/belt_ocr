@@ -606,19 +606,19 @@ describe('历史页面工作流', () => {
     expect(requests.some((request) => request.url.pathname.endsWith('/evidence'))).toBe(true)
     await wrapper.get('.evidence-select-checkbox input').setValue(true)
 
-    await setReviewField(wrapper, '8位文字', ' 1234567A ')
+    await setReviewField(wrapper, '8位文字', '1234567A')
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
     await wrapper.get('[aria-label="查看周期 review-1"]').trigger('click')
     await flushPromises()
-    expect(getReviewField(wrapper, '8位文字')).toBe(' 1234567A ')
+    expect(getReviewField(wrapper, '8位文字')).toBe('1234567A')
     await wrapper.get('.evidence-select-checkbox input').setValue(true)
     await getButton(wrapper, '完成复核').trigger('click')
     await confirmReview(wrapper)
     await flushPromises()
     expect(wrapper.get('.history-review-editor .el-alert--error').text()).toContain('复核保存失败')
-    expect(getReviewField(wrapper, '8位文字')).toBe(' 1234567A ')
+    expect(getReviewField(wrapper, '8位文字')).toBe('1234567A')
 
-    // 提交时按 >8、8、3、2 位顺序拼接，并去掉每条文字的首尾空白。
+    // 提交时保留各输入区域的类别。
     failSave = false
     await getButton(wrapper, '完成复核').trigger('click')
     await confirmReview(wrapper)
@@ -626,7 +626,12 @@ describe('历史页面工作流', () => {
     const reviewRequests = requests.filter((request) => request.url.pathname.endsWith('/review'))
     expect(reviewRequests).toHaveLength(2)
     expect(JSON.parse(reviewRequests[1].options.body as string)).toEqual({
-      edited_text: 'BATCH20261016G\n1234567A\n003\n45',
+      reviewed_items: [
+        { category: '>8', text: 'BATCH20261016G' },
+        { category: '8', text: '1234567A' },
+        { category: '3', text: '003' },
+        { category: '2', text: '45' },
+      ],
       selected_image_ids: ['evidence-1'],
     })
     expect(wrapper.text()).toContain('复核结果已保存。')
@@ -647,11 +652,15 @@ describe('历史页面工作流', () => {
     await wrapper.get('[aria-label="查看周期 blank-draft"]').trigger('click')
     await flushPromises()
     await setReviewField(wrapper, '2位文字', '')
-    expect(wrapper.text()).toContain('需要填写2位文字')
+    expect(wrapper.findAll('.history-review-error')).toHaveLength(0)
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
     await wrapper.get('[aria-label="查看周期 blank-draft"]').trigger('click')
     await flushPromises()
     expect(getReviewField(wrapper, '2位文字')).toBe('')
+    await wrapper.get('.evidence-select-checkbox input').setValue(true)
+    await getButton(wrapper, '完成复核').trigger('click')
+    expect(wrapper.findAll('.history-review-error')).toHaveLength(0)
+    expect(wrapper.findAll('[role="dialog"]')).toHaveLength(2)
   })
 })
 
