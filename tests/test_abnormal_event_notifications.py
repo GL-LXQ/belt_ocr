@@ -143,6 +143,12 @@ def test_stopped_api_handling_updates_pending_count_and_snapshot(tmp_path: Path)
         result = client.get(pending).json()["data"]
         assert result["total"] == 7
         assert len(result["events"]) == 5
+        baseline = client.get(pending + "&after_event_id=0").json()["data"]
+        assert baseline["latest_event_id"] == max(event_ids)
+        assert baseline["has_new_pending_events"] is True
+        synchronized = client.get(pending + f"&after_event_id={max(event_ids)}").json()["data"]
+        assert synchronized["has_new_pending_events"] is False
+        assert client.get(pending + "&after_event_id=-1").status_code == 422
         assert client.get("/api/v1/state").json()["data"]["abnormal_events_revision"] == 0
 
         for revision, handling_status, total in [(1, "handled", 6), (2, "pending", 7)]:
@@ -167,3 +173,44 @@ def test_closed_api_loop_does_not_turn_saved_event_into_write_failure(tmp_path: 
     event_id = database.save_abnormal_event("退出时保存完成")
     assert database.abnormal_event_repo.get_event(event_id)["reason"] == "退出时保存完成"
     assert host.abnormal_events_revision == 0
+
+
+def test_new_handled_event_does_not_use_old_pending_event_to_notify(tmp_path: Path) -> None:
+    database = create_database(tmp_path)
+    old_event_id = database.save_abnormal_event("历史待处理")
+    new_event_id = database.save_abnormal_event("新增后立即处理")
+    database.set_abnormal_event_handling(new_event_id, AbnormalHandlingStatus.HANDLED, 10)
+
+    # 总数仍为一，但新增编号范围内没有待处理记录。
+    result = database.abnormal_event_repo.get_event_page(
+        handling_status=AbnormalHandlingStatus.PENDING, after_event_id=old_event_id,
+    )
+    assert result["total"] == 1
+    assert result["latest_event_id"] == new_event_id
+    assert result["has_new_pending_events"] is False
+
+
+def test_notification_baseline_includes_handled_history_and_checks_beyond_first_page(tmp_path: Path) -> None:
+    database = create_database(tmp_path)
+    for number in range(5):
+        database.save_abnormal_event(f"历史待处理 {number}", create_time=100 + number)
+    handled_id = database.save_abnormal_event("历史已处理", create_time=200)
+    database.set_abnormal_event_handling(handled_id, AbnormalHandlingStatus.HANDLED, 201)
+    repository = database.abnormal_event_repo
+
+    # 初次基线包含已处理记录，恢复历史待处理不属于新增。
+    baseline = repository.get_event_page(
+        handling_status=AbnormalHandlingStatus.PENDING, limit=5, after_event_id=0,
+    )["latest_event_id"]
+    assert baseline == handled_id
+    database.set_abnormal_event_handling(handled_id, AbnormalHandlingStatus.PENDING, 202)
+    assert repository.get_event_page(after_event_id=baseline)["has_new_pending_events"] is False
+
+    # 延迟入库的记录时间较早，不在前五条中也能被新增存在性查询找到。
+    delayed_id = database.save_abnormal_event("延迟保存的新异常", create_time=1)
+    result = repository.get_event_page(
+        handling_status=AbnormalHandlingStatus.PENDING, limit=5, after_event_id=baseline,
+    )
+    assert delayed_id not in [event["abnormal_event_id"] for event in result["events"]]
+    assert result["latest_event_id"] == delayed_id
+    assert result["has_new_pending_events"] is True

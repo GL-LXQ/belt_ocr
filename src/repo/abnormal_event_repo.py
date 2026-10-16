@@ -385,6 +385,7 @@ class AbnormalEventRepo:
         handling_status: AbnormalHandlingStatus | None = None,
         limit: int = 20,
         offset: int = 0,
+        after_event_id: int | None = None,
     ) -> dict:
         """在同一只读快照中读取异常总数与当前页。
 
@@ -396,11 +397,14 @@ class AbnormalEventRepo:
             handling_status: pending 表示待处理，handled 表示已处理，None 表示全部。
             limit: 当前页最多读取条数。
             offset: 跳过的匹配条数。
+            after_event_id: 提醒已同步的编号，指定时查询后续待处理记录是否存在。
 
         Returns:
             {
                 "events": [],  # 当前页异常事件
                 "total": 0,  # 所有匹配事件的数量
+                "latest_event_id": 0,  # 指定 after_event_id 时返回全库最新编号
+                "has_new_pending_events": False,  # 编号基线之后是否存在待处理记录
             }
         """
         # 生成总数统计和当前页共用的筛选条件。
@@ -430,10 +434,22 @@ class AbnormalEventRepo:
                 "SELECT COUNT(*) FROM abnormal_events" + where_clause, parameters
             ).fetchone()[0]
             events = connection.execute(query, [*parameters, limit, offset]).fetchall()
-            return {
+            result = {
                 "events": [dict(event) for event in events],
                 "total": total,
             }
+
+            # 在同一读快照中确认全库编号基线和新增待处理记录，不受分页影响。
+            if after_event_id is not None:
+                result["latest_event_id"] = connection.execute(
+                    "SELECT COALESCE(MAX(abnormal_event_id), 0) FROM abnormal_events"
+                ).fetchone()[0]
+                result["has_new_pending_events"] = bool(connection.execute(
+                    "SELECT EXISTS(SELECT 1 FROM abnormal_events "
+                    "WHERE abnormal_event_id > ? AND handling_status = ?)",
+                    (after_event_id, AbnormalHandlingStatus.PENDING.value),
+                ).fetchone()[0])
+            return result
 
     def get_event(self, abnormal_event_id: int) -> dict | None:
         """按异常事件主键读取完整记录。

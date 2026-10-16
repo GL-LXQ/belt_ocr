@@ -71,6 +71,7 @@ class AbnormalEventService:
         handling_status: AbnormalHandlingStatus | None = None,
         page: int | None = None,
         page_size: int = 20,
+        after_event_id: int | None = None,
     ) -> dict:
         """按机器、周期和本地日期查询结构化异常列表。
 
@@ -82,6 +83,7 @@ class AbnormalEventService:
             handling_status: pending 表示待处理，handled 表示已处理，None 表示全部。
             page: 可选的一起始页码，None 沿用原始完整查询。
             page_size: 每页条数。
+            after_event_id: 提醒已同步的编号，分页查询同时确认后续待处理记录。
 
         Returns:
             返回示例：
@@ -152,6 +154,7 @@ class AbnormalEventService:
                     handling_status=handling_status,
                     limit=page_size,
                     offset=(page - 1) * page_size,
+                    after_event_id=after_event_id,
                 )
 
                 # 补齐分页信息。

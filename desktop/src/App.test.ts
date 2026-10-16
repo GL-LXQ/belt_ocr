@@ -172,6 +172,8 @@ beforeEach(() => {
       '/api/v1/abnormal-events/machines': { machine_ids: [] },
       '/api/v1/abnormal-events': {
         events: [],
+        latest_event_id: 0,
+        has_new_pending_events: false,
         page: 1,
         page_size: 20,
         total: 0,
@@ -763,7 +765,19 @@ describe('统一异常提醒与运行状态', () => {
       const url = new URL(input)
       if (url.pathname !== '/api/v1/abnormal-events') return defaultFetch(input, options)
       if (failRead) throw new Error('异常查询超时')
-      return new Response(JSON.stringify({ success: true, data: { events, total: events.length } }))
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            events,
+            total: events.length,
+            latest_event_id: Math.max(0, ...events.map((event) => event.abnormal_event_id)),
+            has_new_pending_events: events.some(
+              (event) => event.abnormal_event_id > Number(url.searchParams.get('after_event_id')),
+            ),
+          },
+        }),
+      )
     })
     snapshot = { ...snapshot, abnormal_events_revision: 0, abnormal_events_latest_id: 0 }
     const { wrapper } = await mountApp('/machines')
@@ -881,6 +895,12 @@ describe('统一异常提醒与运行状态', () => {
           : {
               events: events.slice(0, Number(url.searchParams.get('page_size')) || 20),
               total: events.length,
+              latest_event_id: 37,
+              has_new_pending_events: events.some(
+                (entry) =>
+                  entry.handling_status === 'pending' &&
+                  entry.abnormal_event_id > Number(url.searchParams.get('after_event_id')),
+              ),
               page: 1,
               page_size: 20,
               total_pages: 1,

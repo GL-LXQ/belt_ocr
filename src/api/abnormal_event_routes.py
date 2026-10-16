@@ -37,6 +37,7 @@ def create_abnormal_event_router() -> APIRouter:
         handling_status: AbnormalHandlingStatus | None = None,
         page: Annotated[int, Query(ge=1, le=1_000_000_000)] = 1,
         page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+        after_event_id: Annotated[int | None, Query(ge=0, le=2**63 - 1)] = None,
     ):
         """按机器、周期和日期筛选异常事件。
 
@@ -49,6 +50,7 @@ def create_abnormal_event_router() -> APIRouter:
             handling_status: pending 表示待处理，handled 表示已处理，省略时查询全部。
             page: 当前页码。
             page_size: 每页条数，上限 200。
+            after_event_id: 提醒已同步的编号，返回全库最新编号及后续待处理记录存在性。
 
         Returns:
             ApiResult(...)  # data.events 为异常事件列表
@@ -68,6 +70,7 @@ def create_abnormal_event_router() -> APIRouter:
                 handling_status=handling_status,
                 page=page,
                 page_size=page_size,
+                after_event_id=after_event_id,
             )
             return make_response(Result.ok(event_page))
         except AbnormalEventServiceError as error:

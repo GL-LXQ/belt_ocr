@@ -45,7 +45,7 @@ function publishChange(revision: number, eventId: number) {
 
 beforeEach(() => {
   vi.mocked(api).mockReset()
-  vi.mocked(api).mockResolvedValue({ events: [createEvent(5)], total: 12 })
+  vi.mocked(api).mockResolvedValue(createPage(5, false, [5], 12))
   connection.value = 'connected'
   runtime.value = {
     status: 'stopped',
@@ -67,67 +67,149 @@ afterEach(() => {
   scopes.splice(0).forEach((scope) => scope.stop())
 })
 
+function createPage(
+  latestEventId: number,
+  hasNewPendingEvents: boolean,
+  eventIds = [5],
+  total = eventIds.length,
+) {
+  return {
+    events: eventIds.map(createEvent),
+    total,
+    latest_event_id: latestEventId,
+    has_new_pending_events: hasNewPendingEvents,
+  }
+}
+
 describe('待处理异常同步', () => {
-  it('首次读取历史建立静默基线，使用服务端总数，普通快照和停止不触发查询', async () => {
+  it('首次基线尚未建立时人工同步静默建基线，恢复连接不重复提醒', async () => {
+    connection.value = 'reconnecting'
+    const notifications = startNotifications()
+    vi.mocked(api).mockResolvedValue(createPage(100, true, [100]))
+    abnormalEventsHandlingChange.value++
+    await flushPromises()
+    expect(notifications.total.value).toBe(1)
+    expect(notifications.visible.value).toBe(false)
+
+    // 人工查询已经建立数据库基线，恢复连接使用已确认编号。
+    vi.mocked(api).mockResolvedValue(createPage(100, false, [100]))
+    connection.value = 'connected'
+    await flushPromises()
+    expect(vi.mocked(api).mock.calls.at(-1)![0]).toContain('after_event_id=100')
+    expect(notifications.visible.value).toBe(false)
+  })
+
+  it('首次成功查询使用全库编号建立静默基线，徽标使用总数，普通快照不查询', async () => {
+    vi.mocked(api).mockResolvedValue(createPage(100, true, [5], 12))
     const notifications = startNotifications()
     await flushPromises()
     expect(api).toHaveBeenCalledWith(
-      '/abnormal-events?handling_status=pending&page=1&page_size=5',
+      '/abnormal-events?handling_status=pending&page=1&page_size=5&after_event_id=0',
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     )
     expect(notifications.total.value).toBe(12)
-    expect(notifications.events.value).toHaveLength(1)
     expect(notifications.visible.value).toBe(false)
 
-    // 监测状态和故障原因变化不生成数据库之外的异常。
-    runtime.value = { ...runtime.value!, status: 'failed', failure: '未成功入库的故障' }
-    runtime.value = { ...runtime.value!, status: 'stopped', sequence: 3 }
+    // 全库基线包含未展示的已处理历史，恢复待处理不触发新提醒。
+    vi.mocked(api).mockResolvedValue(createPage(100, false, [100, 5]))
+    publishChange(10, 0)
     await flushPromises()
-    expect(api).toHaveBeenCalledTimes(1)
-    expect(notifications.total.value).toBe(12)
+    expect(vi.mocked(api).mock.calls.at(-1)![0]).toContain('after_event_id=100')
+    expect(notifications.visible.value).toBe(false)
+    runtime.value = { ...runtime.value!, status: 'failed', failure: '未成功入库的故障' }
+    runtime.value = { ...runtime.value!, status: 'stopped' }
+    await flushPromises()
+    expect(api).toHaveBeenCalledTimes(2)
   })
 
-  it('不同编号的同原因异常连续合并，手动关闭后只有新编号再次展开', async () => {
+  it('新增 B 已处理而旧 A 待处理时不展开，恢复 B 待处理也不当成新增', async () => {
     const notifications = startNotifications()
     await flushPromises()
-    vi.mocked(api).mockResolvedValue({ events: [createEvent(7), createEvent(6)], total: 14 })
+    vi.mocked(api).mockResolvedValue(createPage(6, false, [5]))
+    publishChange(11, 6)
+    await flushPromises()
+    expect(notifications.total.value).toBe(1)
+    expect(notifications.visible.value).toBe(false)
+
+    // 已确认的新增编号仍推进，恢复处理状态只刷新列表。
+    vi.mocked(api).mockResolvedValue(createPage(6, false, [6, 5]))
+    publishChange(12, 6)
+    await flushPromises()
+    expect(vi.mocked(api).mock.calls.at(-1)![0]).toContain('after_event_id=6')
+    expect(notifications.visible.value).toBe(false)
+  })
+
+  it('新待处理不在前五条时仍展开，连续新增合并，关闭后旧批次不重弹', async () => {
+    const notifications = startNotifications()
+    await flushPromises()
+    vi.mocked(api).mockResolvedValue(createPage(6, true, [5, 4, 3, 2, 1], 6))
+    publishChange(10, 6)
+    await flushPromises()
+    expect(notifications.visible.value).toBe(true)
+    expect(notifications.events.value.map((event) => event.abnormal_event_id)).not.toContain(6)
+
+    // 同文案的新编号继续更新，旧编号状态变化不重弹。
+    vi.mocked(api).mockResolvedValue(createPage(7, true, [7, 6, 5]))
     publishChange(11, 7)
     await flushPromises()
     expect(notifications.visible.value).toBe(true)
-    expect(notifications.events.value.map((event) => event.abnormal_event_id)).toEqual([7, 6])
-
-    // 已打开时更新同一个浮层，关闭后旧编号不重复提醒。
-    publishChange(12, 8)
-    await flushPromises()
-    expect(notifications.visible.value).toBe(true)
     notifications.visible.value = false
-    publishChange(13, 8)
+    vi.mocked(api).mockResolvedValue(createPage(7, false, [7, 6, 5]))
+    publishChange(12, 7)
     await flushPromises()
     expect(notifications.visible.value).toBe(false)
-    publishChange(14, 9)
-    await flushPromises()
-    expect(notifications.visible.value).toBe(true)
   })
 
-  it('人工处理立即查询并移除记录，恢复从未展示的历史待处理也不自动展开', async () => {
+  it('SSE 重连期间人工处理立即通过 HTTP 移除记录，恢复待处理不误弹', async () => {
     const notifications = startNotifications()
     await flushPromises()
-    vi.mocked(api).mockResolvedValue({ events: [], total: 0 })
+    connection.value = 'reconnecting'
+    vi.mocked(api).mockResolvedValue(createPage(6, false, []))
     abnormalEventsHandlingChange.value++
     await flushPromises()
+    expect(api).toHaveBeenCalledTimes(2)
     expect(notifications.total.value).toBe(0)
     expect(notifications.events.value).toEqual([])
 
-    // 历史记录可能不在原来五条中，编号不作为本次新增编号。
-    vi.mocked(api).mockResolvedValue({ events: [createEvent(100)], total: 1 })
-    publishChange(10, 5)
+    // 恢复断线期间新增后已处理的记录，连接未恢复也同步列表。
+    vi.mocked(api).mockResolvedValue(createPage(6, false, [6]))
+    abnormalEventsHandlingChange.value++
     await flushPromises()
-    expect(notifications.events.value[0]!.abnormal_event_id).toBe(100)
+    expect(notifications.total.value).toBe(1)
     expect(notifications.visible.value).toBe(false)
-    expect(runtime.value!.status).toBe('stopped')
+    connection.value = 'connected'
+    await flushPromises()
+    expect(vi.mocked(api).mock.calls.at(-1)![0]).toContain('after_event_id=6')
+    expect(notifications.visible.value).toBe(false)
   })
 
-  it('重连补查列表，旧事件不重弹，断线期间新事件展开，重新打开软件静默', async () => {
+  it('重连期间人工刷新失败保留结果，成功查询新待处理可提醒，恢复连接不重弹', async () => {
+    const notifications = startNotifications()
+    await flushPromises()
+    connection.value = 'reconnecting'
+    vi.mocked(api).mockRejectedValueOnce(new Error('读取超时'))
+    abnormalEventsHandlingChange.value++
+    await flushPromises()
+    expect(notifications.total.value).toBe(12)
+    expect(notifications.error.value).toBe('读取超时')
+
+    // 人工查询依据数据库确认真正新增待处理，并推进已同步编号。
+    vi.mocked(api).mockResolvedValue(createPage(7, true, [7]))
+    abnormalEventsHandlingChange.value++
+    await flushPromises()
+    expect(notifications.total.value).toBe(1)
+    expect(notifications.visible.value).toBe(true)
+    notifications.visible.value = false
+    vi.mocked(api).mockResolvedValue(createPage(7, false, [7]))
+    publishChange(11, 7)
+    connection.value = 'connected'
+    await flushPromises()
+    expect(vi.mocked(api).mock.calls.at(-1)![0]).toContain('after_event_id=7')
+    expect(notifications.visible.value).toBe(false)
+    expect(notifications.error.value).toBe('')
+  })
+
+  it('重连补查旧事件不重弹，重新连接软件及后端版本回退都静默建立基线', async () => {
     const notifications = startNotifications()
     await flushPromises()
     connection.value = 'reconnecting'
@@ -136,22 +218,20 @@ describe('待处理异常同步', () => {
     expect(api).toHaveBeenCalledTimes(2)
     expect(notifications.visible.value).toBe(false)
 
-    // 断线期间发生新增，恢复后仍能与已知编号比较。
-    connection.value = 'reconnecting'
-    publishChange(11, 7)
-    expect(api).toHaveBeenCalledTimes(2)
-    connection.value = 'connected'
-    await flushPromises()
-    expect(notifications.visible.value).toBe(true)
-    notifications.visible.value = false
+    // 新软件连接和后端重启均以首次成功查询为历史基线。
     connection.value = 'closed'
+    vi.mocked(api).mockResolvedValue(createPage(8, true, [8]))
     publishChange(12, 8)
     connection.value = 'connected'
     await flushPromises()
     expect(notifications.visible.value).toBe(false)
+    publishChange(0, 0)
+    await flushPromises()
+    expect(vi.mocked(api).mock.calls.at(-1)![0]).toContain('after_event_id=0')
+    expect(notifications.visible.value).toBe(false)
   })
 
-  it('连续版本请求乱序时旧响应不能覆盖最新列表或再次弹出', async () => {
+  it('人工刷新与 SSE 查询乱序时只接受最新响应，过期结果不能推进基线', async () => {
     const notifications = startNotifications()
     await flushPromises()
     let finishOldRequest!: (value: unknown) => void
@@ -163,21 +243,24 @@ describe('待处理异常同步', () => {
     )
     publishChange(10, 6)
     const oldSignal = vi.mocked(api).mock.calls.at(-1)![1]!.signal!
-    vi.mocked(api).mockResolvedValue({ events: [createEvent(7)], total: 1 })
-    publishChange(11, 7)
+    vi.mocked(api).mockResolvedValue(createPage(7, true, [7]))
+    abnormalEventsHandlingChange.value++
     await flushPromises()
     expect(oldSignal.aborted).toBe(true)
     notifications.visible.value = false
 
-    // 模拟已中止的旧网络请求仍然返回。
-    finishOldRequest({ events: [createEvent(6)], total: 99 })
+    // 旧请求即使返回更大的编号，也不能改变列表或下一次查询的基线。
+    finishOldRequest(createPage(99, true, [99], 99))
     await flushPromises()
     expect(notifications.total.value).toBe(1)
-    expect(notifications.events.value[0]!.abnormal_event_id).toBe(7)
     expect(notifications.visible.value).toBe(false)
+    vi.mocked(api).mockResolvedValue(createPage(7, false, [7]))
+    publishChange(11, 7)
+    await flushPromises()
+    expect(vi.mocked(api).mock.calls.at(-1)![0]).toContain('after_event_id=7')
   })
 
-  it('查询失败保留有效数据和新事件提醒机会，手动重试成功后恢复', async () => {
+  it('查询失败保留数据和新增提醒机会，重试成功后恢复', async () => {
     const notifications = startNotifications()
     await flushPromises()
     vi.mocked(api).mockRejectedValueOnce(new Error('读取超时'))
@@ -185,16 +268,15 @@ describe('待处理异常同步', () => {
     await flushPromises()
     expect(notifications.error.value).toBe('读取超时')
     expect(notifications.total.value).toBe(12)
-    expect(notifications.events.value[0]!.abnormal_event_id).toBe(5)
     expect(notifications.visible.value).toBe(false)
-    vi.mocked(api).mockResolvedValue({ events: [createEvent(6)], total: 13 })
+    vi.mocked(api).mockResolvedValue(createPage(6, true, [6], 13))
     await notifications.refresh()
-    expect(notifications.error.value).toBe('')
     expect(notifications.total.value).toBe(13)
     expect(notifications.visible.value).toBe(true)
+    expect(vi.mocked(api).mock.calls.at(-1)![0]).toContain('after_event_id=5')
   })
 
-  it('首次基线查询未完成时的新版本仍会提醒，断线使请求失效', async () => {
+  it('基线查询被新版本取代时以首次有效数据库结果为准，断线后的旧响应失效', async () => {
     let finishBaseline!: (value: unknown) => void
     vi.mocked(api).mockImplementationOnce(
       () =>
@@ -203,14 +285,15 @@ describe('待处理异常同步', () => {
         }),
     )
     const notifications = startNotifications()
+    vi.mocked(api).mockResolvedValue(createPage(6, true, [6]))
     publishChange(10, 6)
     await flushPromises()
-    expect(notifications.visible.value).toBe(true)
-    finishBaseline({ events: [], total: 0 })
+    expect(notifications.visible.value).toBe(false)
+    finishBaseline(createPage(5, true, []))
     await flushPromises()
-    expect(notifications.total.value).toBe(12)
+    expect(notifications.total.value).toBe(1)
 
-    // 网络断开后旧结果不能覆盖上次有效状态。
+    // 断线使尚未完成的自动读取失效，不清空上次有效结果。
     let finishDisconnected!: (value: unknown) => void
     vi.mocked(api).mockImplementationOnce(
       () =>
@@ -220,8 +303,8 @@ describe('待处理异常同步', () => {
     )
     publishChange(11, 7)
     connection.value = 'reconnecting'
-    finishDisconnected({ events: [], total: 0 })
+    finishDisconnected(createPage(7, true, []))
     await flushPromises()
-    expect(notifications.total.value).toBe(12)
+    expect(notifications.total.value).toBe(1)
   })
 })

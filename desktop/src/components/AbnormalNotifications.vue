@@ -56,7 +56,7 @@ function viewEvents(eventId?: number) {
     </div>
     <ElAlert v-if="error" type="error" :closable="false" show-icon>
       异常同步失败，保留上次结果。{{ error }}
-      <ElButton link type="primary" :loading="loading" @click="refresh">重试</ElButton>
+      <ElButton link type="primary" :loading="loading" @click="refresh()">重试</ElButton>
     </ElAlert>
     <p v-else-if="connection !== 'connected'" role="status">实时连接中断，恢复后同步异常。</p>
     <div class="notification-list" :aria-busy="loading">
