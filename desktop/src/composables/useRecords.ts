@@ -97,9 +97,10 @@ export function useRecords(pageSize = 20) {
       (condition) => condition.text.trim(),
     )
     const hasMainText = Boolean(filters.value.text_query.trim())
+    const hasMainLength = Boolean(filters.value.text_length)
     if (
       filledAdditionalConditions.length > 1 ||
-      (hasMainText && filledAdditionalConditions.length)
+      ((hasMainText || hasMainLength) && filledAdditionalConditions.length)
     ) {
       filterNotice.value = '组合查询待后端接入，当前未提交查询。'
       return

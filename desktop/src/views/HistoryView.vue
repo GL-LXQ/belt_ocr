@@ -26,7 +26,7 @@ import {
   reviewLabels,
   reviewStatus,
 } from '../lib/format'
-import type { CycleRecord, ReviewResult } from '../lib/types'
+import { textLengthOptions, type CycleRecord, type ReviewResult } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import { useRecords } from '../composables/useRecords'
 import { usePagedTableRowHeight } from '../composables/usePagedTableRowHeight'
@@ -83,6 +83,11 @@ const evidenceReady = computed(
 )
 const historyRowCount = computed(() => data.value?.records.length ?? 0)
 const { resultsContainer } = usePagedTableRowHeight(historyRowCount, revision, '.history-table')
+
+function getTextLengthLabel(length: string) {
+  return textLengthOptions.find((option) => option.value === length)?.label ?? `${length} 位`
+}
+
 // 整理已提交的文字、机器、复核、日期和匹配条件标签。
 const appliedFilterTags = computed(() => {
   const tags: { key: string; label: string }[] = []
@@ -99,7 +104,7 @@ const appliedFilterTags = computed(() => {
     if (condition.text.trim()) {
       tags.push({
         key: `additional-text-${index}`,
-        label: `${condition.length} 位文字：${condition.text}`,
+        label: `${getTextLengthLabel(condition.length)}文字：${condition.text}`,
       })
     }
   })

@@ -432,10 +432,63 @@ describe('历史页面工作流', () => {
     await flushPromises()
     await body
       .findAll('.el-dropdown-menu li')
-      .find((item) => item.text().includes('8 位文字'))!
+      .find((item) => item.text() === '追加 8 位文字')!
       .trigger('click')
     await flushPromises()
     await wrapper.get('[aria-label="8 位文字"]').setValue('1234567A')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    expect(requests.filter((request) => request.url.pathname === '/api/v1/records')).toHaveLength(
+      initialRecordRequestCount,
+    )
+    expect(wrapper.text()).toContain('组合查询待后端接入')
+  })
+
+  it('追加长文本后显示统一的位数标签', async () => {
+    const defaultRespond = respond
+    respond = (url, options) =>
+      url.pathname === '/api/v1/records'
+        ? createRecordPage([createRecord('filter-long')])
+        : defaultRespond(url, options)
+    const wrapper = mountPage(HistoryView)
+    const body = new DOMWrapper(document.body)
+    await flushPromises()
+    await wrapper.get('.add-text-condition-button').trigger('click')
+    await flushPromises()
+    await body
+      .findAll('.el-dropdown-menu li')
+      .find((item) => item.text() === '追加 >8 位文字')!
+      .trigger('click')
+    await flushPromises()
+    await wrapper.get('[aria-label=">8 位文字"]').setValue('ABC123')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    expect(wrapper.get('[aria-label="已应用筛选条件"]').text()).toContain('>8 位文字：ABC123')
+  })
+
+  it('主位数和已填写附加文字组合时提示待接入且不发送查询', async () => {
+    const defaultRespond = respond
+    respond = (url, options) =>
+      url.pathname === '/api/v1/records'
+        ? createRecordPage([createRecord('filter-length-combination')])
+        : defaultRespond(url, options)
+    const wrapper = mountPage(HistoryView)
+    const body = new DOMWrapper(document.body)
+    await flushPromises()
+    const initialRecordRequestCount = requests.filter(
+      (request) => request.url.pathname === '/api/v1/records',
+    ).length
+    await updateFilter(wrapper, '[aria-label="完整行位数"]', '8')
+    await wrapper.get('.add-text-condition-button').trigger('click')
+    await flushPromises()
+    await body
+      .findAll('.el-dropdown-menu li')
+      .find((item) => item.text() === '追加 >8 位文字')!
+      .trigger('click')
+    await flushPromises()
+    await wrapper.get('[aria-label=">8 位文字"]').setValue('ABC123')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
 
