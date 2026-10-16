@@ -326,13 +326,80 @@ describe('历史页布局还原', () => {
     },
   )
 
+  it('OCR 原始结果和人工最终结果分别显示各自的类别前缀', async () => {
+    record = {
+      ...record,
+      recognized_items: [
+        { category: 'long', text: 'BATCH20261016G' },
+        { category: '8', text: '1234567A' },
+        { category: '3', text: '003' },
+        { category: '2', text: '45' },
+      ],
+      reviewed_at: '2026-10-03T11:00:00Z',
+      reviewed_lines: ['BATCH20261016G', '292621', '12', '0'],
+      reviewed_items: [
+        { category: 'long', text: 'BATCH20261016G' },
+        { category: '8', text: '292621' },
+        { category: '3', text: '12' },
+        { category: '2', text: '0' },
+      ],
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    expect(wrapper.get('.history-original-result .history-result-text').text()).toBe(
+      '>8：BATCH20261016G\n8位：1234567A\n3位：003\n2位：45',
+    )
+    expect(wrapper.get('.history-final-result .history-result-text').text()).toBe(
+      '>8：BATCH20261016G\n8位：292621\n3位：12\n2位：0',
+    )
+  })
+
+  it('只确认原 OCR 时，人工最终结果沿用 OCR 类别', async () => {
+    record = {
+      ...record,
+      recognized_items: [{ category: '8', text: '1234567A' }],
+      recognized_lines: ['1234567A'],
+      reviewed_at: '2026-10-03T11:00:00Z',
+      reviewed_lines: null,
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    expect(wrapper.get('.history-final-result .history-result-text').text()).toBe('8位：1234567A')
+  })
+
+  it('OCR 缺少 2 位时显示缺失，人工最终结果只显示保存的文字', async () => {
+    record = {
+      ...record,
+      recognized_lines: ['BATCH20261016G', '1234567A', '003'],
+      recognized_items: [
+        { category: 'long', text: 'BATCH20261016G' },
+        { category: '8', text: '1234567A' },
+        { category: '3', text: '003' },
+      ],
+      reviewed_at: '2026-10-03T11:00:00Z',
+      reviewed_lines: ['292621'],
+      reviewed_items: [{ category: '8', text: '292621' }],
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    expect(wrapper.get('.history-original-result .history-result-text').text()).toBe(
+      '>8：BATCH20261016G\n8位：1234567A\n3位：003\n2位：缺失',
+    )
+    expect(wrapper.get('.history-final-result .history-result-text').text()).toBe('8位：292621')
+  })
+
   it('正常记录只有原始结果，隐藏复核原因、最终结果和编辑操作', async () => {
     record = { ...record, needs_review: false, recognized_lines: [], final_frequency_hz: null }
     const wrapper = mountPage()
     await flushPromises()
     await openRecord(wrapper)
     expect(wrapper.get('.history-detail-status').text()).toBe('正常')
-    expect(wrapper.get('.history-original-result .history-result-text').text()).toBe('--')
+    expect(wrapper.get('.history-original-result .history-result-text').text()).toBe(
+      '>8：缺失\n8位：缺失\n3位：缺失\n2位：缺失',
+    )
     expect(getMetric(wrapper, '最终频率').text()).toBe('—')
     expect(wrapper.find('.history-final-result').exists()).toBe(false)
     expect(wrapper.find('.history-detail-reason').exists()).toBe(false)

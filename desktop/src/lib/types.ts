@@ -66,6 +66,7 @@ export interface CycleRecord {
   start_time?: string
   finish_time: string
   recognized_lines: string[]
+  recognized_items?: { category: ReviewItem['category'] | null; text: string }[]
   final_frequency_hz: number | null
   evidence_directory: string
   needs_review: boolean

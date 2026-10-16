@@ -43,7 +43,7 @@ machine:
   max_cycle_open_ms: 60000
   event_queue_capacity: 128
 io:
-  modbus_serial_port: COM6
+  modbus_serial_port: COM8
   modbus_baudrate: 115200
   modbus_parity: N
   modbus_stopbits: 1

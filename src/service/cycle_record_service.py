@@ -538,6 +538,16 @@ class CycleRecordService:
         # 解析正式识别文字 JSON。
         record["recognized_lines"] = tuple(json.loads(record["recognized_lines"]))
 
+        # 按 OCR 终选和索引的类别规则提供原始文字标签。
+        record["recognized_items"] = []
+        for text in record["recognized_lines"]:
+            length = len(text)
+            category = "long" if length > 8 else str(length) if length in (8, 3, 2) else None
+            record["recognized_items"].append({
+                "category": category,
+                "text": text,
+            })
+
         # 读取新版分类结果，同时保留页面使用的纯文字列表。
         record["reviewed_items"] = None
         if record["reviewed_lines"] is not None:

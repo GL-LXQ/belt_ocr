@@ -1,5 +1,46 @@
 import { describe, expect, it } from 'vitest'
-import { formatOcrResultText } from './format'
+import { formatCategorizedLines, formatOcrDetailText, formatOcrResultText } from './format'
+
+describe('周期详情 OCR 缺失提示', () => {
+  it('补齐缺失类别，同类多条保留顺序，不修改原数据', () => {
+    const items = [
+      { category: '8', text: '1234567A' },
+      { category: '8', text: '1234567B' },
+      { category: '>8', text: 'BATCH20261016' },
+      { category: null, text: 'OTHER' },
+    ]
+    const original = structuredClone(items)
+    expect(formatOcrDetailText([], items)).toBe(
+      '>8：BATCH20261016\n8位：1234567A\n8位：1234567B\n3位：缺失\n2位：缺失\nOTHER',
+    )
+    expect(items).toEqual(original)
+  })
+
+  it('空 OCR 显示四类缺失，旧接口的无类别文字不猜类别', () => {
+    expect(formatOcrDetailText([], [])).toBe('>8：缺失\n8位：缺失\n3位：缺失\n2位：缺失')
+    expect(formatOcrDetailText([])).toBe('>8：缺失\n8位：缺失\n3位：缺失\n2位：缺失')
+    expect(formatOcrDetailText(['123456'], null)).toBe('123456')
+  })
+})
+
+describe('详情文字类别前缀', () => {
+  it('按保存的类别显示，短文字不重新分类', () => {
+    expect(formatCategorizedLines([], [
+      { category: 'long', text: 'BATCH20261016' },
+      { category: '8', text: '292621' },
+      { category: '8', text: '12' },
+      { category: '3', text: '12' },
+      { category: '2', text: '0' },
+    ])).toBe('>8：BATCH20261016\n8位：292621\n8位：12\n3位：12\n2位：0')
+  })
+
+  it('没有类别的旧文字保留原文，空结果显示占位符', () => {
+    expect(formatCategorizedLines(['123456'], null)).toBe('123456')
+    expect(formatCategorizedLines([], [{ category: null, text: 'OTHER' }])).toBe('OTHER')
+    expect(formatCategorizedLines([], [])).toBe('--')
+    expect(formatCategorizedLines([], [{ category: '>8', text: 'BATCH20261016' }])).toBe('>8：BATCH20261016')
+  })
+})
 
 describe('实时 OCR 文字展示', () => {
   it('空结果显示提示，缺失类别不生成占位行', () => {

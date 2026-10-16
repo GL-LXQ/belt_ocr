@@ -351,3 +351,36 @@ def test_confirm_original_result_skips_length_check(tmp_path: Path) -> None:
     service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")])
 
     assert service.get_record("cycle-1")["record"]["reviewed_lines"] is None
+
+
+def test_ocr_display_categories_match_index_and_survive_review(tmp_path: Path) -> None:
+    service, _ = create_pending_review_service(tmp_path)
+    database_path = service.cycle_record_repo.database_path
+
+    # 为原 OCR 准备四类文字和一条没有类别的旧文字。
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.execute(
+            "UPDATE cycle_records SET recognized_lines = ? WHERE cycle_id = ?",
+            (json.dumps([LONG_TEXT, "2926215C", "123", "02", "OTHER"]), "cycle-1"),
+        )
+        indexed_items = set(connection.execute(
+            "SELECT text_category, text_value FROM cycle_text_index WHERE cycle_id = ?",
+            ("cycle-1",),
+        ).fetchall())
+
+    # 展示类别与原 OCR 的索引类别一致。
+    original_items = service.get_record("cycle-1")["record"]["recognized_items"]
+    assert {(item["category"], item["text"]) for item in original_items} == indexed_items
+    assert [item["category"] for item in original_items] == ["long", "8", "3", "2", None]
+
+    # 复核后保留原 OCR 标签，人工短文字按保存的类别显示。
+    service.complete_review(
+        "cycle-1",
+        None,
+        [get_image_id(service, "1.jpg")],
+        reviewed_items=create_review_items(),
+    )
+    record = service.get_record("cycle-1")["record"]
+    assert record["recognized_items"] == original_items
+    assert record["reviewed_items"][1]["category"] == "8"
+    assert record["reviewed_items"][1]["text"] == "292621"

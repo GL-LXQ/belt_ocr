@@ -45,6 +45,47 @@ export function reviewStatus(record: CycleRecord) {
 export function effectiveLines(record: CycleRecord) {
   return record.reviewed_lines ?? record.recognized_lines
 }
+/**
+ * 按保存的业务类别给每行文字添加前缀，无类别时保留原文。
+ * Args: lines: 兼容旧接口的纯文字；items: 带类别的文字条目。
+ * Returns: '8位：292621\n3位：12'；没有文字时返回 '--'。
+ */
+export function formatCategorizedLines(
+  lines: string[],
+  items?: { category: string | null; text: string }[] | null,
+) {
+  const displayLines = items?.map(({ category, text }) => {
+    if (!category) return text
+    const label = category === 'long' || category === '>8' ? '>8' : `${category}位`
+    return `${label}：${text}`
+  }) ?? lines
+  return displayLines.join('\n') || '--'
+}
+/**
+ * 展示周期详情的 OCR 文字，并补齐缺失类别提示。
+ * Args: lines: 原始 OCR 文字；items: 后端返回的 OCR 类别和文字。
+ * Returns: 四类 OCR 结果，缺少的类别显示“缺失”；旧接口无类别时保留原文。
+ */
+export function formatOcrDetailText(
+  lines: string[],
+  items?: { category: string | null; text: string }[] | null,
+) {
+  if (!items && lines.length) return formatCategorizedLines(lines)
+
+  // 按类别整理 OCR 文字，为没有文字的类别补上缺失提示。
+  const categorizedItems = (items ?? []).map((item) => ({
+    ...item,
+    category: item.category === '>8' ? 'long' : item.category,
+  }))
+  const displayItems = ['long', '8', '3', '2'].flatMap((category) => {
+    const matches = categorizedItems.filter((item) => item.category === category)
+    return matches.length ? matches : [{ category, text: '缺失' }]
+  })
+
+  // 无类别文字保留原文，接在分类结果后面。
+  displayItems.push(...categorizedItems.filter((item) => item.category === null))
+  return formatCategorizedLines(lines, displayItems)
+}
 export const reviewLabels: Record<string, string> = {
   normal: '正常',
   pending: '待复核',

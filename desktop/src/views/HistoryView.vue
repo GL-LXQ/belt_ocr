@@ -17,8 +17,10 @@ import {
 import { api, errorText } from '../lib/api'
 import {
   effectiveLines,
+  formatCategorizedLines,
   formatDate,
   formatFrequency,
+  formatOcrDetailText,
   reviewLabels,
   reviewStatus,
 } from '../lib/format'
@@ -792,7 +794,7 @@ async function copyOcrText() {
                   >
                 </div>
                 <p class="history-result-text">
-                  {{ record.recognized_lines.join('\n') || '--' }}
+                  {{ formatOcrDetailText(record.recognized_lines, record.recognized_items) }}
                 </p>
                 <p v-if="ocrCopyMessage" class="history-copy-feedback" role="status">
                   {{ ocrCopyMessage }}
@@ -808,7 +810,14 @@ async function copyOcrText() {
                     >已确认</ElTag
                   >
                 </div>
-                <p class="history-result-text">{{ effectiveLines(record).join('\n') || '--' }}</p>
+                <p class="history-result-text">
+                  {{
+                    formatCategorizedLines(
+                      effectiveLines(record),
+                      record.reviewed_lines === null ? record.recognized_items : record.reviewed_items,
+                    )
+                  }}
+                </p>
               </section>
               <section v-if="pending && draft" class="history-result-panel history-review-card">
                 <div
