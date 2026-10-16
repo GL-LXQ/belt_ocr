@@ -640,14 +640,14 @@ describe('异常事件人工处理', () => {
     }))
     const { wrapper } = await mountPage()
     await updateFilter(wrapper, 'select[aria-label="处理状态"]', 'pending')
-    await updateFilter(wrapper, 'select[aria-label="异常机器"]', '1')
+    await updateFilter(wrapper, 'select[aria-label="异常来源"]', '1')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     await wrapper.get('[aria-label="下一页"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('.pagination').text()).toContain('第 2 / 2 页')
     await updateFilter(wrapper, 'select[aria-label="处理状态"]', 'handled')
-    await updateFilter(wrapper, 'select[aria-label="异常机器"]', '2')
+    await updateFilter(wrapper, 'select[aria-label="异常来源"]', '2')
     const readsBeforeWrite = listRequests().length
     await selectHandling(wrapper)
     await flushPromises()
@@ -663,7 +663,7 @@ describe('异常事件人工处理', () => {
     expect(wrapper.get('.pagination').text()).toContain('共 20 条 · 第 1 / 1 页')
     expect(wrapper.find('[aria-label="查看异常事件 31"]').exists()).toBe(false)
     expect(findSelect(wrapper, 'select[aria-label="处理状态"]').props('modelValue')).toBe('handled')
-    expect(findSelect(wrapper, 'select[aria-label="异常机器"]').props('modelValue')).toBe('2')
+    expect(findSelect(wrapper, 'select[aria-label="异常来源"]').props('modelValue')).toBe('2')
   })
 
   it('已处理筛选将最后一条设为待处理时刷新为空结果', async () => {
@@ -687,7 +687,7 @@ describe('异常事件人工处理', () => {
     respond = (url, options) =>
       options.method === 'PUT' ? pending.promise : defaultRespond(url, options)
     await selectHandling(wrapper)
-    await updateFilter(wrapper, 'select[aria-label="异常机器"]', '2')
+    await updateFilter(wrapper, 'select[aria-label="异常来源"]', '2')
     await updateFilter(wrapper, 'select[aria-label="处理状态"]', 'pending')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
@@ -787,7 +787,7 @@ describe('异常事件人工处理', () => {
     respond = (url, options) =>
       options.method === 'PUT' ? pending.promise : defaultRespond(url, options)
     await selectHandling(wrapper)
-    await updateFilter(wrapper, 'select[aria-label="异常机器"]', '2')
+    await updateFilter(wrapper, 'select[aria-label="异常来源"]', '2')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     pending.resolve(createFailure('上一筛选的写入失败'))
@@ -814,7 +814,7 @@ describe('异常事件人工处理', () => {
     await flushPromises()
     expect(listRequests().at(-1)!.url.searchParams.get('machine_id')).toBe('2')
     expect(wrapper.get('tbody').text()).toContain(otherEvent.reason)
-    expect(findSelect(wrapper, 'select[aria-label="异常机器"]').props('modelValue')).toBe('2')
+    expect(findSelect(wrapper, 'select[aria-label="异常来源"]').props('modelValue')).toBe('2')
     const failure = createDeferredResponse()
     respond = (url, options) =>
       options.method === 'PUT' ? failure.promise : defaultRespond(url, options)

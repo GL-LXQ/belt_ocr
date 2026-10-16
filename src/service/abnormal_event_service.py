@@ -69,6 +69,7 @@ class AbnormalEventService:
         end_date: date | None = None,
         *,
         handling_status: AbnormalHandlingStatus | None = None,
+        system_only: bool = False,
         page: int | None = None,
         page_size: int = 20,
         after_event_id: int | None = None,
@@ -81,6 +82,7 @@ class AbnormalEventService:
             start_date: 可选的本地记录开始日期。
             end_date: 可选的本地记录结束日期，包含整天。
             handling_status: pending 表示待处理，handled 表示已处理，None 表示全部。
+            system_only: 是否只查询没有所属机器的系统级异常。
             page: 可选的一起始页码，None 沿用原始完整查询。
             page_size: 每页条数。
             after_event_id: 提醒已同步的编号，分页查询同时确认后续待处理记录。
@@ -141,6 +143,7 @@ class AbnormalEventService:
                     start_create_time=start_create_time,
                     end_create_time=end_create_time,
                     handling_status=handling_status,
+                    system_only=system_only,
                 )
                 result = {
                     "events": events,
@@ -152,6 +155,7 @@ class AbnormalEventService:
                     start_create_time=start_create_time,
                     end_create_time=end_create_time,
                     handling_status=handling_status,
+                    system_only=system_only,
                     limit=page_size,
                     offset=(page - 1) * page_size,
                     after_event_id=after_event_id,

@@ -322,6 +322,7 @@ class AbnormalEventRepo:
         end_create_time: float | None = None,
         *,
         handling_status: AbnormalHandlingStatus | None = None,
+        system_only: bool = False,
     ) -> list[dict]:
         """按机器、完整周期编号和记录时间查询异常事件。
 
@@ -331,6 +332,7 @@ class AbnormalEventRepo:
             start_create_time: 记录时间的 Unix 时间戳下界，包含该时刻。
             end_create_time: 记录时间的 Unix 时间戳上界，不包含该时刻。
             handling_status: pending 表示待处理，handled 表示已处理，None 表示全部。
+            system_only: 是否只查询没有所属机器的系统级异常。
 
         Returns:
             返回示例：
@@ -358,6 +360,7 @@ class AbnormalEventRepo:
             start_create_time,
             end_create_time,
             handling_status,
+            system_only=system_only,
         )
 
         # 生成按记录时间和主键倒序排列的查询。
@@ -383,6 +386,7 @@ class AbnormalEventRepo:
         end_create_time: float | None = None,
         *,
         handling_status: AbnormalHandlingStatus | None = None,
+        system_only: bool = False,
         limit: int = 20,
         offset: int = 0,
         after_event_id: int | None = None,
@@ -395,6 +399,7 @@ class AbnormalEventRepo:
             start_create_time: 包含的时间下界。
             end_create_time: 不包含的时间上界。
             handling_status: pending 表示待处理，handled 表示已处理，None 表示全部。
+            system_only: 是否只查询没有所属机器的系统级异常。
             limit: 当前页最多读取条数。
             offset: 跳过的匹配条数。
             after_event_id: 提醒已同步的编号，指定时查询后续待处理记录是否存在。
@@ -414,6 +419,7 @@ class AbnormalEventRepo:
             start_create_time,
             end_create_time,
             handling_status,
+            system_only=system_only,
         )
         # 生成按时间和主键倒序的分页查询。
         query = (
@@ -681,10 +687,13 @@ def build_event_filter(
     start_create_time: float | None,
     end_create_time: float | None,
     handling_status: AbnormalHandlingStatus | None = None,
+    *,
+    system_only: bool = False,
 ) -> tuple[str, list]:
     """为旧版查询与分页查询建立同一套异常筛选条件。
 
     Args:
+        system_only: 是否只查询没有所属机器的系统级异常。
         machine_id: 可选机器编号。
         cycle_id: 可选完整周期编号。
         start_create_time: 包含的时间下界。
@@ -697,12 +706,16 @@ def build_event_filter(
             ["1"],  # 与条件对应的参数
         )
     """
-    # 组合机器和完整周期编号的精确筛选条件。
+    # 按系统级或指定机器筛选异常来源。
     conditions = []
     parameters = []
-    if machine_id is not None:
+    if system_only:
+        conditions.append("(machine_id IS NULL OR machine_id = '')")
+    elif machine_id is not None:
         conditions.append("machine_id = ?")
         parameters.append(machine_id)
+
+    # 筛选完整周期编号。
     if cycle_id is not None:
         conditions.append("cycle_id = ?")
         parameters.append(cycle_id)

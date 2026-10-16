@@ -71,7 +71,7 @@ const cases = [
     path: '/abnormal-events',
     field: 'events',
     item: event,
-    filter: 'select[aria-label="异常机器"]',
+    filter: 'select[aria-label="异常来源"]',
     value: '1',
     panel: '.abnormal-events-panel',
     row: 'tbody .abnormal-reason-cell',

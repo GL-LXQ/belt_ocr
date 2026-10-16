@@ -25,19 +25,24 @@ import ResultsRegion from '../components/ResultsRegion.vue'
 import { usePagedTableRowHeight } from '../composables/usePagedTableRowHeight'
 const empty = () => ({
   machine_id: '',
+  system_only: '',
   start_date: '',
   end_date: '',
   handling_status: '' as AbnormalHandlingStatus | '',
 })
 const route = useRoute()
 const router = useRouter()
-// 下拉框用独立的“全部”选项值，业务筛选仍以空字符串表示不限。
+// 将全部、系统级和机器选项转换为对应查询条件。
 const ALL_FILTER_OPTION = '__all__'
+const SYSTEM_FILTER_OPTION = '__system__'
 const filters = ref(empty())
-const machineSelectValue = computed({
-  get: () => filters.value.machine_id || ALL_FILTER_OPTION,
+const sourceSelectValue = computed({
+  get: () =>
+    filters.value.system_only ? SYSTEM_FILTER_OPTION : filters.value.machine_id || ALL_FILTER_OPTION,
   set: (value: string) => {
-    filters.value.machine_id = value === ALL_FILTER_OPTION ? '' : value
+    filters.value.system_only = value === SYSTEM_FILTER_OPTION ? 'true' : ''
+    filters.value.machine_id =
+      value === ALL_FILTER_OPTION || value === SYSTEM_FILTER_OPTION ? '' : value
   },
 })
 const handlingSelectValue = computed({
@@ -67,6 +72,10 @@ const machineNames = computed(() =>
     ]),
   ),
 )
+/** 显示异常来源，机器名称缺失时保留原始编号。 */
+function formatEventSource(machineId: string | null) {
+  return machineId ? machineNames.value[machineId] || machineId : '系统级'
+}
 // 为路由目标和当前筛选补齐机器选项，保留接口原始列表。
 const machineOptions = computed(() => {
   const targetMachine = route.query.machine_id
@@ -418,10 +427,11 @@ watch(
       <ElForm class="filter-panel record-filters abnormal-filters" @submit.prevent="search">
       <div class="filter-primary">
         <div class="filter-conditions">
-          <ElFormItem :class="{ 'filter-active': Boolean(filters.machine_id) }">
-            <template #label><span class="filter-label"><ElIcon><Cpu /></ElIcon>机器</span></template>
-            <ElSelect v-model="machineSelectValue" aria-label="异常机器">
-              <ElOption :value="ALL_FILTER_OPTION" label="全部机器" />
+          <ElFormItem :class="{ 'filter-active': Boolean(filters.machine_id || filters.system_only) }">
+            <template #label><span class="filter-label"><ElIcon><Cpu /></ElIcon>异常来源</span></template>
+            <ElSelect v-model="sourceSelectValue" aria-label="异常来源">
+              <ElOption :value="ALL_FILTER_OPTION" label="全部异常" />
+              <ElOption :value="SYSTEM_FILTER_OPTION" label="系统级异常" />
               <ElOption
                 v-for="machine in machineOptions"
                 :key="machine"
@@ -526,9 +536,9 @@ watch(
               ((data?.page ?? 1) - 1) * (data?.page_size ?? 20) + $index + 1
             }}</template>
           </ElTableColumn>
-          <ElTableColumn label="机器" min-width="120" show-overflow-tooltip>
+          <ElTableColumn label="异常来源" min-width="120" show-overflow-tooltip>
             <template #default="{ row: event }">{{
-              machineNames[event.machine_id] || event.machine_id || '--'
+              formatEventSource(event.machine_id)
             }}</template>
           </ElTableColumn>
           <ElTableColumn label="记录时间" min-width="120" show-overflow-tooltip>
@@ -672,10 +682,8 @@ watch(
           size="small"
           aria-label="事件概况"
         >
-          <ElDescriptionsItem label="机器">{{
-            machineNames[detail.data.value.event.machine_id] ||
-            detail.data.value.event.machine_id ||
-            '--'
+          <ElDescriptionsItem label="异常来源">{{
+            formatEventSource(detail.data.value.event.machine_id)
           }}</ElDescriptionsItem>
           <ElDescriptionsItem label="记录时间">{{
             formatDate(detail.data.value.event.create_time)

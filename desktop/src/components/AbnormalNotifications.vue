@@ -68,7 +68,7 @@ function viewEvents(eventId?: number) {
       >
         <strong>{{ event.reason }}</strong>
         <span>{{
-          machineNames[event.machine_id] || (event.machine_id ? `机器 ${event.machine_id}` : '系统')
+          machineNames[event.machine_id || ''] || (event.machine_id ? `机器 ${event.machine_id}` : '系统')
         }}</span>
         <time>{{ formatDate(event.create_time) }}</time>
       </button>

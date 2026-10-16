@@ -126,7 +126,7 @@ export interface AbnormalEvent {
   abnormal_event_id: number
   create_time: number
   update_time: number
-  machine_id: string
+  machine_id: string | null
   cycle_id: string | null
   event_type: RuntimeEventType | null
   event_id: string | null

@@ -1270,19 +1270,19 @@ describe('异常页面工作流', () => {
       page_size: '20',
     })
     expect(
-      findSelect(wrapper, 'select[aria-label="异常机器"]')
+      findSelect(wrapper, 'select[aria-label="异常来源"]')
         .findAllComponents(ElOption)
         .find((option) => option.props('value') === '2')!
         .props('label'),
     ).toBe('二号机')
-    expect(findSelect(wrapper, 'select[aria-label="异常机器"]').props('modelValue')).toBe('2')
+    expect(findSelect(wrapper, 'select[aria-label="异常来源"]').props('modelValue')).toBe('2')
     expect(wrapper.findComponent(DateRangeFilter).props()).toMatchObject({
       startDate: '',
       endDate: '',
     })
 
     // 手动筛选不会被普通数据更新或无关路由字段覆盖。
-    await updateFilter(wrapper, '[aria-label="异常机器"]', '1')
+    await updateFilter(wrapper, '[aria-label="异常来源"]', '1')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     runtime.value = { ...runtime.value!, sequence: 99 }
@@ -1296,7 +1296,7 @@ describe('异常页面工作流', () => {
     await flushPromises()
     expect(listRequests()).toHaveLength(beforeReturn + 1)
     expect(listRequests().at(-1)!.url.searchParams.get('machine_id')).toBe('2')
-    expect(findSelect(wrapper, 'select[aria-label="异常机器"]').props('modelValue')).toBe('2')
+    expect(findSelect(wrapper, 'select[aria-label="异常来源"]').props('modelValue')).toBe('2')
   })
 
   it('当前页切换机器取消旧读取，未知目标显示 ID，迟到响应不能覆盖新列表', async () => {
@@ -1318,7 +1318,7 @@ describe('异常页面工作流', () => {
     await flushPromises()
     expect((oldRequest.options.signal as AbortSignal).aborted).toBe(true)
     expect(
-      findSelect(wrapper, 'select[aria-label="异常机器"]')
+      findSelect(wrapper, 'select[aria-label="异常来源"]')
         .findAllComponents(ElOption)
         .find((option) => option.props('value') === 'retired-7')!
         .props('label'),
@@ -1338,7 +1338,7 @@ describe('异常页面工作流', () => {
     await flushPromises()
     expect(wrapper.get('.pagination').text()).toContain('共 0 条')
     expect(wrapper.text()).toContain('当前条件下没有异常事件')
-    expect(findSelect(wrapper, 'select[aria-label="异常机器"]').props('modelValue')).toBe(
+    expect(findSelect(wrapper, 'select[aria-label="异常来源"]').props('modelValue')).toBe(
       'retired-7',
     )
   })
@@ -1349,7 +1349,7 @@ describe('异常页面工作流', () => {
       requests.filter((request) => request.url.pathname === '/api/v1/abnormal-events')
     expect(listRequests()).toHaveLength(1)
     expect(listRequests()[0]!.url.searchParams.has('machine_id')).toBe(false)
-    await updateFilter(wrapper, '[aria-label="异常机器"]', '1')
+    await updateFilter(wrapper, '[aria-label="异常来源"]', '1')
     wrapper
       .findComponent(DateRangeFilter)
       .vm.$emit('update:range', { start_date: '2026-09-01', end_date: '2026-09-30' })
@@ -1408,7 +1408,7 @@ describe('异常页面工作流', () => {
     const wrapper = mountPage(AbnormalView)
     await flushPromises()
     expect(wrapper.find('[aria-label="完整 周期编号"]').exists()).toBe(false)
-    await updateFilter(wrapper, '[aria-label="异常机器"]', '1')
+    await updateFilter(wrapper, '[aria-label="异常来源"]', '1')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     await wrapper.get('[aria-label="下一页"]').trigger('click')

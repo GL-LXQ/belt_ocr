@@ -1,5 +1,5 @@
 import { ElOption } from 'element-plus'
-import { findSelect, updateFilter } from '../testControls'
+import { findSelect, getDescription, updateFilter } from '../testControls'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
@@ -8,6 +8,7 @@ import { configureApi } from '../lib/api'
 import { formatDate } from '../lib/format'
 import { AbnormalHandlingStatus, type AbnormalEvent, type Machine } from '../lib/types'
 import AbnormalView from './AbnormalView.vue'
+import DateRangeFilter from '../components/DateRangeFilter.vue'
 
 // 保留详情内容和开关事件，仅替换浮层挂载容器。
 const DialogHarness = defineComponent({
@@ -154,23 +155,96 @@ afterEach(() => {
 })
 
 describe('异常页布局还原', () => {
+  it('系统来源与日期状态共同查询，切换机器和重置时清除系统条件', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+
+    // 系统选项只转换为查询条件，不作为机器编号发送。
+    await updateFilter(wrapper, 'select[aria-label="异常来源"]', '__system__')
+    await updateFilter(wrapper, 'select[aria-label="处理状态"]', 'pending')
+    wrapper.getComponent(DateRangeFilter).vm.$emit('update:range', {
+      start_date: '2026-10-16',
+      end_date: '2026-10-16',
+    })
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    let parameters = requests
+      .filter((request) => request.pathname === '/api/v1/abnormal-events')
+      .at(-1)!.searchParams
+    expect(parameters.get('system_only')).toBe('true')
+    expect(parameters.has('machine_id')).toBe(false)
+    expect(parameters.get('handling_status')).toBe('pending')
+    expect(parameters.get('start_date')).toBe('2026-10-16')
+    expect(parameters.get('end_date')).toBe('2026-10-16')
+
+    // 选择具体机器后只提交真实机器编号。
+    await updateFilter(wrapper, 'select[aria-label="异常来源"]', '1')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    parameters = requests
+      .filter((request) => request.pathname === '/api/v1/abnormal-events')
+      .at(-1)!.searchParams
+    expect(parameters.get('machine_id')).toBe('1')
+    expect(parameters.has('system_only')).toBe(false)
+
+    // 重置系统筛选后恢复全部来源、日期和状态。
+    await updateFilter(wrapper, 'select[aria-label="异常来源"]', '__system__')
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '重置')!
+      .trigger('click')
+    await flushPromises()
+    parameters = requests
+      .filter((request) => request.pathname === '/api/v1/abnormal-events')
+      .at(-1)!.searchParams
+    for (const field of [
+      'machine_id',
+      'system_only',
+      'start_date',
+      'end_date',
+      'handling_status',
+    ]) {
+      expect(parameters.has(field)).toBe(false)
+    }
+    expect(
+      findSelect(wrapper, 'select[aria-label="异常来源"]').get('.el-select__placeholder').text(),
+    ).toBe('全部异常')
+  })
+
+  it.each([null, ''])('空归属 %s 在列表和详情均显示系统级并保留原始机器 ID', async (machineId) => {
+    const defaultRespond = respond
+    const systemEvent = { ...event, machine_id: machineId }
+    respond = (url) => {
+      if (url.pathname === '/api/v1/abnormal-events') return eventPage([systemEvent])
+      if (url.pathname === '/api/v1/abnormal-events/31') return success({ event: systemEvent })
+      return defaultRespond(url)
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.get('tbody tr').findAll('td')[1]!.text()).toBe('系统级')
+
+    // 详情来源与列表一致，机器 ID 保留空值占位。
+    await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+    await flushPromises()
+    expect(getDescription(wrapper.get('[role="dialog"]'), '异常来源').text()).toBe('系统级')
+    expect(getDescription(wrapper.get('[role="dialog"]'), '机器 ID').text()).toBe('--')
+  })
+
   it('异常事件三个查询条件均有可见标签', async () => {
     const wrapper = mountPage()
     await flushPromises()
     const labels = wrapper
       .findAll('.abnormal-filters .el-form-item__label')
       .map((label) => label.text())
-    expect(labels).toEqual(['机器', '日期', '状态'])
-    const machineSelect = findSelect(wrapper, 'select[aria-label="异常机器"]')
+    expect(labels).toEqual(['异常来源', '日期', '状态'])
+    const machineSelect = findSelect(wrapper, 'select[aria-label="异常来源"]')
     const statusSelect = findSelect(wrapper, 'select[aria-label="处理状态"]')
     // 不只检查选项存在，还确认下拉框实际显示的文字。
     expect(machineSelect.props('modelValue')).toBe('__all__')
     expect(statusSelect.props('modelValue')).toBe('__all__')
-    expect(machineSelect.get('.el-select__placeholder').text()).toBe('全部机器')
+    expect(machineSelect.get('.el-select__placeholder').text()).toBe('全部异常')
     expect(statusSelect.get('.el-select__placeholder').text()).toBe('全部状态')
-    const listRequest = requests.find(
-      (request) => request.pathname === '/api/v1/abnormal-events',
-    )!
+    const listRequest = requests.find((request) => request.pathname === '/api/v1/abnormal-events')!
     expect(listRequest.searchParams.has('machine_id')).toBe(false)
     expect(listRequest.searchParams.has('handling_status')).toBe(false)
   })
@@ -178,9 +252,9 @@ describe('异常页布局还原', () => {
   it('从具体筛选切回全部时显示正确文案，查询不带机器和状态条件', async () => {
     const wrapper = mountPage()
     await flushPromises()
-    await updateFilter(wrapper, 'select[aria-label="异常机器"]', '1')
+    await updateFilter(wrapper, 'select[aria-label="异常来源"]', '1')
     await updateFilter(wrapper, 'select[aria-label="处理状态"]', 'pending')
-    await updateFilter(wrapper, 'select[aria-label="异常机器"]', '__all__')
+    await updateFilter(wrapper, 'select[aria-label="异常来源"]', '__all__')
     await updateFilter(wrapper, 'select[aria-label="处理状态"]', '__all__')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
@@ -191,14 +265,10 @@ describe('异常页布局还原', () => {
     expect(listRequest.searchParams.has('machine_id')).toBe(false)
     expect(listRequest.searchParams.has('handling_status')).toBe(false)
     expect(
-      findSelect(wrapper, 'select[aria-label="异常机器"]')
-        .get('.el-select__placeholder')
-        .text(),
-    ).toBe('全部机器')
+      findSelect(wrapper, 'select[aria-label="异常来源"]').get('.el-select__placeholder').text(),
+    ).toBe('全部异常')
     expect(
-      findSelect(wrapper, 'select[aria-label="处理状态"]')
-        .get('.el-select__placeholder')
-        .text(),
+      findSelect(wrapper, 'select[aria-label="处理状态"]').get('.el-select__placeholder').text(),
     ).toBe('全部状态')
   })
 
@@ -274,7 +344,7 @@ describe('异常页布局还原', () => {
 
     expect(wrapper.findAll('th').map((cell) => cell.text())).toEqual([
       '序号',
-      '机器',
+      '异常来源',
       '记录时间',
       '异常原因',
       '处理状态',
@@ -293,13 +363,13 @@ describe('异常页布局还原', () => {
     ])
     expect(rows[1]!.findAll('td')[1]!.text()).toBe('retired-7')
     expect(
-      findSelect(wrapper, 'select[aria-label="异常机器"]')
+      findSelect(wrapper, 'select[aria-label="异常来源"]')
         .findAllComponents(ElOption)
         .find((option) => option.props('value') === '1')!
         .props('label'),
     ).toBe('一号皮带机')
     expect(
-      findSelect(wrapper, 'select[aria-label="异常机器"]')
+      findSelect(wrapper, 'select[aria-label="异常来源"]')
         .findAllComponents(ElOption)
         .find((option) => option.props('value') === 'retired-7')!
         .props('label'),
@@ -322,7 +392,7 @@ describe('异常页布局还原', () => {
     await flushPromises()
     expect(wrapper.get('tbody td:nth-child(2)').text()).toBe('1')
     expect(
-      findSelect(wrapper, 'select[aria-label="异常机器"]')
+      findSelect(wrapper, 'select[aria-label="异常来源"]')
         .findAllComponents(ElOption)
         .find((option) => option.props('value') === '1')!
         .props('label'),
@@ -337,7 +407,7 @@ describe('异常页布局还原', () => {
     const defaultRespond = respond
     respond = (url) =>
       url.pathname === '/api/v1/abnormal-events' ? pending.promise : defaultRespond(url)
-    await updateFilter(wrapper, 'select[aria-label="异常机器"]', '1')
+    await updateFilter(wrapper, 'select[aria-label="异常来源"]', '1')
     await wrapper.get('form').trigger('submit')
     expect(wrapper.findAll('th')).toHaveLength(6)
     expect(wrapper.get('[aria-label="查看异常事件 31"]').attributes('disabled')).toBeDefined()
@@ -377,7 +447,7 @@ describe('异常页布局还原', () => {
       dialog
         .findAll('.abnormal-detail-summary .el-descriptions__label')
         .map((label) => label.text()),
-    ).toEqual(['机器', '记录时间', '处理状态', '更新时间'])
+    ).toEqual(['异常来源', '记录时间', '处理状态', '更新时间'])
     expect(
       dialog
         .findAll('.abnormal-detail-summary .el-descriptions__content')
@@ -453,7 +523,7 @@ describe('异常页布局还原', () => {
     expect(labels).toContain('更新时间')
   })
 
-  it('机器级事件保留空 RuntimeCycle 提示，复制失败仍可查看技术详情', async () => {
+  it('系统级事件保留空 RuntimeCycle 提示，复制失败仍可查看技术详情', async () => {
     const defaultRespond = respond
     const machineEvent = {
       ...event,
@@ -479,7 +549,7 @@ describe('异常页布局还原', () => {
     expect(wrapper.get('.abnormal-cycle-value').text()).toBe('--')
     expect(wrapper.find('.abnormal-cycle-value button').exists()).toBe(false)
     expect(wrapper.findAll('.abnormal-detail-summary .el-descriptions__content')[0]!.text()).toBe(
-      '--',
+      '系统级',
     )
     await wrapper.get('.el-collapse-item__header').trigger('click')
     expect(wrapper.get('pre').element.textContent).toBe(machineEvent.traceback_text)
