@@ -69,6 +69,7 @@ class CycleRecordService:
         text_query: str | None = None,
         text_match_mode: str = "contains",
         text_length: str | int | None = None,
+        additional_text_conditions: str | list[dict] | None = None,
     ) -> dict:
         """分页读取筛选结果并转换文字与复核字段。
 
@@ -82,6 +83,7 @@ class CycleRecordService:
             text_query: 查询文字，入口统一去除空白并转大写。
             text_match_mode: contains 表示包含，exact 表示整行相等。
             text_length: long 表示大于 8 位，8、3、2 表示精确长度，None 表示全部长度。
+            additional_text_conditions: JSON 格式的附加文字条件数组。
 
         Returns:
             返回示例：
@@ -120,6 +122,10 @@ class CycleRecordService:
 
         # 将查询词统一为大写且无空白的文字。
         text_query = "".join((text_query or "").split()).upper() or None
+        additional_conditions = self.normalize_additional_text_conditions(
+            additional_text_conditions,
+            text_length,
+        )
 
         try:
             # 将本地开始日期转换为 UTC 下界。
@@ -148,6 +154,7 @@ class CycleRecordService:
                 text_query=text_query,
                 text_match_mode=text_match_mode,
                 text_length=text_length,
+                additional_text_conditions=additional_conditions,
             )
             records = record_page["records"]
             total = record_page["total"]
@@ -171,6 +178,53 @@ class CycleRecordService:
 
             # 抛出可直接展示的业务提示。
             raise CycleRecordServiceError("历史记录读取失败。") from error
+
+    @staticmethod
+    def normalize_additional_text_conditions(
+        raw_conditions: str | list[dict] | None,
+        main_text_length: str | int | None,
+    ) -> list[tuple[str, str]]:
+        """解析并标准化附加文字条件。
+
+        Args:
+            raw_conditions: JSON 字符串或已解析的附加条件数组。
+            main_text_length: 主筛选使用的文字位数。
+
+        Returns:
+            list[tuple[str, str]]  # 有效条件的位数和值，空文字已移除
+        """
+        if raw_conditions is None or raw_conditions == "":
+            return []
+        if isinstance(raw_conditions, str):
+            try:
+                parsed_conditions = json.loads(raw_conditions)
+            except json.JSONDecodeError as error:
+                raise CycleRecordServiceError("附加文字条件格式无效。") from error
+        else:
+            parsed_conditions = raw_conditions
+        if not isinstance(parsed_conditions, list):
+            raise CycleRecordServiceError("附加文字条件必须是数组。")
+
+        allowed_lengths = {"long", "8", "3", "2"}
+        normalized_main_length = str(main_text_length) if main_text_length is not None else None
+        seen_lengths: set[str] = set()
+        normalized_conditions: list[tuple[str, str]] = []
+        for condition in parsed_conditions:
+            if not isinstance(condition, dict) or set(condition) != {"length", "text"}:
+                raise CycleRecordServiceError("附加文字条件必须包含 length 和 text 字段。")
+            length = condition["length"]
+            text = condition["text"]
+            if not isinstance(length, str) or length not in allowed_lengths:
+                raise CycleRecordServiceError("附加文字条件的文字位数无效。")
+            if not isinstance(text, str):
+                raise CycleRecordServiceError("附加文字条件的文字必须是文本。")
+            if length in seen_lengths or length == normalized_main_length:
+                raise CycleRecordServiceError("附加文字条件不能重复使用同一文字位数。")
+            seen_lengths.add(length)
+            normalized_text = "".join(text.split()).upper()
+            if normalized_text:
+                normalized_conditions.append((length, normalized_text))
+        return normalized_conditions
 
     def get_daily_summary(self, target_date: date) -> dict[str, int]:
         """统计指定本地日期内已入库的识别记录和待复核记录。

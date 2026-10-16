@@ -513,6 +513,7 @@ class CycleRecordRepo:
         text_query: str | None = None,
         text_match_mode: str = "contains",
         text_length: str | int | None = None,
+        additional_text_conditions: list[tuple[str, str]] | None = None,
     ) -> list[dict]:
         """按复核状态、机器、结束时间和有效文字分页读取周期历史。
 
@@ -526,6 +527,7 @@ class CycleRecordRepo:
             text_query: 已标准化的查询文字，None 表示不筛选文字。
             text_match_mode: contains 表示字面包含，exact 表示整行相等。
             text_length: long 表示大于 8 位，8、3、2 表示精确长度，None 表示全部长度。
+            additional_text_conditions: 已标准化的附加文字条件。
 
         Returns:
             返回示例：
@@ -551,6 +553,7 @@ class CycleRecordRepo:
             text_query,
             text_match_mode,
             text_length,
+            additional_text_conditions,
         )
 
         # 读取周期结果和对应机器名称。
@@ -570,6 +573,7 @@ class CycleRecordRepo:
         text_query: str | None = None,
         text_match_mode: str = "contains",
         text_length: str | int | None = None,
+        additional_text_conditions: list[tuple[str, str]] | None = None,
     ) -> dict:
         """在同一只读快照中统计并读取当前页周期记录。
 
@@ -583,6 +587,7 @@ class CycleRecordRepo:
             text_query: 已标准化的查询文字，None 表示不筛选文字。
             text_match_mode: contains 表示字面包含，exact 表示整行相等。
             text_length: long 表示大于 8 位，8、3、2 表示精确长度，None 表示全部长度。
+            additional_text_conditions: 已标准化的附加文字条件。
 
         Returns:
             返回示例：
@@ -613,6 +618,7 @@ class CycleRecordRepo:
             text_query,
             text_match_mode,
             text_length,
+            additional_text_conditions,
         )
 
         # 显式开启读事务，保持两次查询使用同一快照。
@@ -695,6 +701,7 @@ class CycleRecordRepo:
         text_query: str | None = None,
         text_match_mode: str = "contains",
         text_length: str | int | None = None,
+        additional_text_conditions: list[tuple[str, str]] | None = None,
     ) -> int:
         """统计当前复核状态、机器、结束时间和有效文字条件下的记录。
 
@@ -706,6 +713,7 @@ class CycleRecordRepo:
             text_query: 已标准化的查询文字，None 表示不筛选文字。
             text_match_mode: contains 表示字面包含，exact 表示整行相等。
             text_length: long 表示大于 8 位，8、3、2 表示精确长度，None 表示全部长度。
+            additional_text_conditions: 已标准化的附加文字条件。
 
         Returns:
             返回示例：
@@ -720,6 +728,7 @@ class CycleRecordRepo:
             text_query,
             text_match_mode,
             text_length,
+            additional_text_conditions,
         )
 
         # 查询符合筛选条件的记录总数。
@@ -739,6 +748,7 @@ class CycleRecordRepo:
         text_query: str | None,
         text_match_mode: str,
         text_length: str | int | None,
+        additional_text_conditions: list[tuple[str, str]] | None,
     ) -> tuple[str, list[str | int]]:
         """整理周期记录列表和总数共用的 SQL 条件与绑定参数。
 
@@ -750,6 +760,7 @@ class CycleRecordRepo:
             text_query: 已标准化的查询文字，空值表示不筛选文字。
             text_match_mode: contains 表示字面包含，exact 表示整行相等。
             text_length: long 表示大于 8 位，8、3、2 表示精确长度，None 表示全部长度。
+            additional_text_conditions: 已标准化的附加文字条件。
 
         Returns:
             返回示例：
@@ -783,7 +794,46 @@ class CycleRecordRepo:
             conditions.append("record.finish_time < ?")
             parameters.append(end_finish_time)
 
-        # 使用普通索引匹配完整文字或短包含文字。
+        # 添加主文字条件，并按同一周期独立组合附加条件。
+        text_conditions = [(text_query, text_length)]
+        text_conditions.extend(
+            (condition_text, condition_length)
+            for condition_length, condition_text in additional_text_conditions or []
+        )
+        for condition_text, condition_length in text_conditions:
+            text_condition, text_parameters = self._build_text_condition(
+                condition_text,
+                text_match_mode,
+                condition_length,
+            )
+            if text_condition:
+                conditions.append(text_condition)
+                parameters.extend(text_parameters)
+
+        # 合并筛选条件并返回对应参数。
+        where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
+        return (
+            where_clause,
+            parameters,
+        )
+
+    @staticmethod
+    def _build_text_condition(
+        text_query: str | None,
+        text_match_mode: str,
+        text_length: str | int | None,
+    ) -> tuple[str | None, list[str | int]]:
+        """构造一组文字条件对应的周期级 EXISTS 查询。
+
+        Args:
+            text_query: 已标准化的查询文字。
+            text_match_mode: contains 表示字面包含，exact 表示整行相等。
+            text_length: long 表示大于 8 位，其他数字表示精确长度。
+
+        Returns:
+            tuple[str | None, list[str | int]]  # SQL 条件和绑定参数
+        """
+        parameters: list[str | int] = []
         if text_query:
             use_exact_index = text_match_mode == "exact" or (
                 text_match_mode == "contains"
@@ -814,48 +864,34 @@ class CycleRecordRepo:
                     text_condition += " AND text_index.text_length = ?"
                     parameters.append(text_length)
 
-            # 按文字索引关联周期，确保文字和长度条件由同一行满足。
+            # 将文字和长度条件绑定到同一索引行，再按周期筛选。
             text_source = "cycle_text_index AS text_index"
-            use_correlated_text_filter = (
-                text_match_mode == "contains"
-                and not use_exact_index
-                and len(text_query) < 3
-            )
             if text_match_mode == "contains" and not use_exact_index and len(text_query) >= 3:
                 text_source += " JOIN cycle_text_fts AS text_search ON text_search.rowid = text_index.id"
-            if use_correlated_text_filter:
-                conditions.append(
-                    "EXISTS (SELECT 1 FROM " + text_source
-                    + " WHERE text_index.cycle_id = record.cycle_id AND "
-                    + text_condition + ")"
-                )
-            else:
-                # 其他文字查询先从文字索引取得周期编号，避免遍历周期 JSON 字段。
-                conditions.append(
-                    "record.cycle_id IN (SELECT text_index.cycle_id FROM " + text_source
-                    + " WHERE "
-                    + text_condition + ")"
-                )
-        elif text_length is not None:
-            # 没有文字查询时，只按完整行长度筛选文字索引。
-            length_condition = (
-                "text_index.text_length > 8"
-                if text_length == "long"
-                else "text_index.text_length = ?"
+            return (
+                "EXISTS (SELECT 1 FROM "
+                + text_source
+                + " WHERE text_index.cycle_id = record.cycle_id AND "
+                + text_condition
+                + ")",
+                parameters,
             )
-            conditions.append(
-                "EXISTS (SELECT 1 FROM cycle_text_index AS text_index "
-                "WHERE text_index.cycle_id = record.cycle_id AND "
-                + length_condition
-                + ")"
-            )
-            if text_length != "long":
-                parameters.append(text_length)
+        if text_length is None:
+            return None, parameters
 
-        # 合并筛选条件并返回对应参数。
-        where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
+        # 没有文字查询时，只按完整行长度筛选文字索引。
+        length_condition = (
+            "text_index.text_length > 8"
+            if text_length == "long"
+            else "text_index.text_length = ?"
+        )
+        if text_length != "long":
+            parameters.append(text_length)
         return (
-            where_clause,
+            "EXISTS (SELECT 1 FROM cycle_text_index AS text_index "
+            "WHERE text_index.cycle_id = record.cycle_id AND "
+            + length_condition
+            + ")",
             parameters,
         )
 
