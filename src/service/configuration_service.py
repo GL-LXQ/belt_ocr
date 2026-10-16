@@ -17,7 +17,11 @@ from src.config_util import (
     prepare_configuration_settings,
     validate_io_configuration,
 )
-from src.exceptions import ConfigurationServiceError, ConfigurationValidationError
+from src.exceptions import (
+    ConfigurationConflictError,
+    ConfigurationServiceError,
+    ConfigurationValidationError,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -266,14 +270,16 @@ class ConfigurationService:
             except OSError as error:
                 raise ConfigurationServiceError("无法读取配置版本，请重新读取配置。", "revision") from error
             if sha256(current_bytes).hexdigest() != expected_revision:
-                raise ConfigurationServiceError("配置已被其他窗口修改，请重新读取后再保存。", "revision")
+                raise ConfigurationConflictError("配置已被其他窗口修改，请重新读取后再保存。", "revision")
 
             # 先完成校验，保留未知段落、未展示字段和原始相对路径。
             document, settings = self.prepare_configuration(draft, machines)
             temporary_path = None
             try:
                 if self.configuration_path.read_bytes() != self.source_bytes:
-                    raise ConfigurationServiceError("配置文件已被外部修改，草稿已保留；请重新读取并核对后再保存。")
+                    raise ConfigurationConflictError(
+                        "配置文件已被外部修改，草稿已保留；请重新读取并核对后再保存。"
+                    )
 
                 # 比较序列化内容，保留整数与小数类型变化；内容相同则跳过写入。
                 content = yaml.safe_dump(document, allow_unicode=True, sort_keys=False).encode("utf-8")
@@ -299,7 +305,9 @@ class ConfigurationService:
 
                 # 替换前再次检查外部修改，失败时原文件保持不变。
                 if self.configuration_path.read_bytes() != self.source_bytes:
-                    raise ConfigurationServiceError("配置文件已被外部修改，草稿已保留；请重新读取并核对后再保存。")
+                    raise ConfigurationConflictError(
+                        "配置文件已被外部修改，草稿已保留；请重新读取并核对后再保存。"
+                    )
                 os.replace(temporary_path, self.configuration_path)
                 temporary_path = None
             except (OSError, UnicodeError, yaml.YAMLError) as error:

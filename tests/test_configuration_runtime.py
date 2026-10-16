@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import yaml
 
 from src.config_util import load_config
+from src.exceptions import ConfigurationConflictError, ConfigurationServiceError
 from src.runtime import runtime_host as runtime_host_module
 from src.runtime import system_runtime as system_runtime_module
 from src.runtime.runtime_host import RuntimeHost
@@ -282,3 +283,38 @@ def test_system_runtime_passes_modbus_parameters_during_start(tmp_path: Path, mo
         "timeout": 0.5,
     }
     assert captured_read_arguments == {"address": 0, "count": 1}
+
+
+def test_configuration_revision_mismatch_uses_conflict_error(tmp_path: Path) -> None:
+    """验证配置版本变化使用专用冲突异常。"""
+    create_configuration_file(tmp_path)
+    service = ConfigurationService(tmp_path)
+    service.read_configuration()
+
+    try:
+        service.save_configuration({}, lambda: {"machines": []}, expected_revision="0" * 64)
+    except ConfigurationConflictError as error:
+        assert error.field == "revision"
+    else:
+        raise AssertionError("配置版本不匹配时应抛出 ConfigurationConflictError")
+
+
+def test_configuration_validation_error_is_not_conflict_error(tmp_path: Path) -> None:
+    """验证普通配置校验错误不使用冲突异常。"""
+    create_configuration_file(tmp_path)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    draft = {key: value for key, value in snapshot["settings"].items() if key in EDITABLE_SECTIONS}
+    draft["camera_gain"] = "invalid"
+
+    try:
+        service.save_configuration(
+            draft,
+            lambda: {"machines": []},
+            expected_revision=snapshot["revision"],
+        )
+    except ConfigurationServiceError as error:
+        assert not isinstance(error, ConfigurationConflictError)
+        assert error.field == "camera_gain"
+    else:
+        raise AssertionError("非法配置值应抛出 ConfigurationServiceError")

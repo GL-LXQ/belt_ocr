@@ -1,4 +1,4 @@
-"""提供共享配置的读取、校验和受运行保护的保存接口。"""
+"""提供共享配置的读取和受运行保护的保存接口。"""
 
 import asyncio
 from dataclasses import fields
@@ -12,7 +12,11 @@ from src.config_util import AppConfig
 from src.api.models import ApiResult, ConfigurationSaveInput
 from src.api.responses import make_response
 from src.result import Result
-from src.exceptions import ConfigurationServiceError, MachineServiceError
+from src.exceptions import (
+    ConfigurationConflictError,
+    ConfigurationServiceError,
+    MachineServiceError,
+)
 
 
 def make_configuration_response(result: Result, failure_status: int = 400) -> JSONResponse:
@@ -73,7 +77,7 @@ def create_configuration_router() -> APIRouter:
         无外部参数。
 
     Returns:
-        APIRouter()  # 包含配置读取、校验和保存接口
+        APIRouter()  # 包含配置读取和保存接口
     """
     router = APIRouter()
 
@@ -122,6 +126,8 @@ def create_configuration_router() -> APIRouter:
                 "message": "配置已保存，下次开始监测时生效。",  # 生效提示
             })
         """
+        conflict_detected = False
+
         def save_configuration_draft() -> Result:
             """调用配置服务保存草稿并转换预期服务错误。
 
@@ -138,6 +144,8 @@ def create_configuration_router() -> APIRouter:
                     message="配置已保存，下次开始监测时生效。",  # 生效提示
                 )
             """
+            nonlocal conflict_detected
+
             # 使用共享服务查询机器、核对版本并原子保存。
             try:
                 snapshot = request.app.state.configuration_service.save_configuration(
@@ -146,6 +154,9 @@ def create_configuration_router() -> APIRouter:
                     expected_revision=configuration_input.revision,
                 )
                 return Result.ok(snapshot, "配置已保存，下次开始监测时生效。")
+            except ConfigurationConflictError as error:
+                conflict_detected = True
+                return Result.error(str(error), data={"field": error.field})
             except ConfigurationServiceError as error:
                 return Result.error(str(error), data={"field": error.field})
             except MachineServiceError as error:
@@ -153,6 +164,6 @@ def create_configuration_router() -> APIRouter:
 
         # 由宿主检查监测是否已停止，再执行配置保存和机器快照刷新。
         configuration_result = await request.app.state.runtime_host.run_mutation(save_configuration_draft)
-        return make_configuration_response(configuration_result, 409)
+        return make_configuration_response(configuration_result, 409 if conflict_detected else 400)
 
     return router

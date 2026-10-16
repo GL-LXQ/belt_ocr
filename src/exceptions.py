@@ -72,6 +72,10 @@ class ConfigurationServiceError(Exception):
         self.field = field
 
 
+class ConfigurationConflictError(ConfigurationServiceError):
+    """表示保存前读取的配置版本已失效。"""
+
+
 # 机器、历史记录和异常事件服务异常。
 class MachineServiceError(Exception):
     """表示机器业务操作失败。"""
