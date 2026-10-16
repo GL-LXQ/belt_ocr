@@ -49,7 +49,7 @@ const connectedCameraCount = computed(
   () => enabledMachines.value.filter((machine) => machine.camera_state === '相机已连接').length,
 )
 const faultCount = computed(
-  () => enabledMachines.value.filter((machine) => machine.failure_reason).length,
+  () => enabledMachines.value.filter((machine) => hasMachineFailure(machine)).length,
 )
 const transition = computed(
   () =>
@@ -91,6 +91,22 @@ async function requestMonitoring(action: 'start' | 'stop') {
  */
 function getDisplayedCycle(machine: RuntimeMachine) {
   return getCurrentOrLatestCycle(runtime.value, machine)
+}
+/**
+ * 判断机器是否处于相机连接失败状态。
+ * Args: machine: 当前机器快照。
+ * Returns: boolean // 相机是否明确连接失败
+ */
+function hasCameraConnectionFailure(machine: RuntimeMachine) {
+  return machine.camera_state === '连接失败'
+}
+/**
+ * 判断机器是否需要显示故障遮罩。
+ * Args: machine: 当前机器快照。
+ * Returns: boolean // 机器是否存在故障原因或相机连接失败
+ */
+function hasMachineFailure(machine: RuntimeMachine) {
+  return Boolean(machine.failure_reason) || hasCameraConnectionFailure(machine)
 }
 /**
  * 读取当前活动周期对应的本地动画开关。
@@ -323,7 +339,7 @@ onMounted(refreshSummary)
               class="machine-card"
               :class="{
                 selected: selected?.id === machine.id,
-                'has-failure': Boolean(machine.failure_reason),
+                'has-failure': hasMachineFailure(machine),
               }"
               @click="selectedId = machine.id"
               :aria-pressed="selected?.id === machine.id"
@@ -369,8 +385,8 @@ onMounted(refreshSummary)
                 </div>
               </div>
             </button>
-            <div v-if="machine.failure_reason" class="machine-failure-overlay">
-              <strong>故障</strong>
+            <div v-if="hasMachineFailure(machine)" class="machine-failure-overlay">
+              <strong>{{ hasCameraConnectionFailure(machine) ? '相机连接失败' : '故障' }}</strong>
               <ElButton
                 size="small"
                 native-type="button"

@@ -1,0 +1,287 @@
+import asyncio
+import threading
+from collections import OrderedDict
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from src.api.abnormal_event_routes import create_abnormal_event_router
+from src.config_util import AppConfig
+from src.database import initialize_database_schema
+from src.enums import AbnormalHandlingStatus
+from src.exceptions import MvsError
+from src.repo.machine_repo import MachineRepo
+from src.runtime import system_runtime as system_runtime_module
+from src.runtime.runtime_host import RuntimeHost
+from src.service.abnormal_event_service import AbnormalEventService
+
+
+class FakeTextRecognizer:
+    def __init__(self, configuration_directory):
+        return None
+
+    def set_failure_handler(self, callback):
+        return None
+
+    async def initialize_async(self):
+        await asyncio.sleep(0)
+
+    async def close_async(self):
+        return None
+
+    def request_abort(self):
+        return None
+
+
+class FakeModbusClient:
+    def __init__(self, **kwargs):
+        return None
+
+    async def read_discrete_inputs(self, **kwargs):
+        return [False] * kwargs["count"]
+
+    async def disconnect(self):
+        return None
+
+
+class FakeCameraSdk:
+    def __init__(self):
+        self.failed_serials = set()
+        self.opened_serials = []
+
+    def open_camera(self, serial_number, **kwargs):
+        self.opened_serials.append(serial_number)
+        if serial_number in self.failed_serials:
+            raise MvsError(f"未找到相机：{serial_number}")
+        return SimpleNamespace(closed=False, faulted=False)
+
+    def close(self):
+        return None
+
+
+class FakeOwnershipLock:
+    def acquire(self):
+        return None
+
+    def release(self):
+        return None
+
+
+@pytest.fixture
+def camera_environment(tmp_path, monkeypatch):
+    """准备四台机器的真实数据库和不访问现场设备的运行依赖。"""
+    # 创建独立配置和统一数据库。
+    configuration = AppConfig(
+        database_path=tmp_path / "runtime.db",
+        evidence_directory=tmp_path / "evidence",
+        mvs_development_directory=tmp_path,
+        modbus_serial_port="COM3",
+        io_machine_channels={str(number): number - 1 for number in range(1, 5)},
+    )
+    initialize_database_schema(configuration.database_path)
+
+    # 在机器表登记四台已启用机器。
+    repository = MachineRepo(configuration.database_path)
+    for number in range(1, 5):
+        repository.insert(f"测试机器{number}", f"CAM{number}", f"FREQ{number}")
+
+    # 替换外部设备依赖，保留真实机器和数据库流程。
+    camera_sdk = FakeCameraSdk()
+    monkeypatch.setattr(system_runtime_module, "TextRecognizer", FakeTextRecognizer)
+    monkeypatch.setattr(system_runtime_module, "ModbusClient", FakeModbusClient)
+    monkeypatch.setattr(
+        system_runtime_module, "load_mvs_sdk", lambda *arguments: camera_sdk
+    )
+    return configuration, camera_sdk
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_serials", [set(), {"CAM2"}, {"CAM2", "CAM3"}])
+async def test_camera_connections_save_one_pending_event_per_failed_machine(
+    camera_environment, failed_serials
+):
+    """验证成功相机继续监测，每台失败相机只保存一条待处理异常。"""
+    configuration, camera_sdk = camera_environment
+    camera_sdk.failed_serials = failed_serials
+    runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
+    service = AbnormalEventService(runtime.database.abnormal_event_repo)
+    try:
+        # 完成启动并等待本次登记的后台异常保存。
+        await runtime.start()
+        audit_tasks = [
+            task
+            for machine in runtime.machines.values()
+            for task in tuple(machine.background_audit_tasks)
+        ]
+        await asyncio.gather(*audit_tasks)
+
+        # 检查全部相机均已尝试连接，成功相机保持可用。
+        assert runtime.has_started and runtime.accepting_signals
+        assert runtime.failure is None
+        assert camera_sdk.opened_serials == ["CAM1", "CAM2", "CAM3", "CAM4"]
+        connected_count = sum(
+            machine.camera.available for machine in runtime.machines.values()
+        )
+        assert connected_count == 4 - len(failed_serials)
+
+        # 从现有查询服务读取待处理数量和机器级异常字段。
+        event_page = service.list_events(
+            handling_status=AbnormalHandlingStatus.PENDING, page=1
+        )
+        assert event_page["total"] == len(failed_serials)
+        assert {event["machine_id"] for event in event_page["events"]} == {
+            serial.removeprefix("CAM") for serial in failed_serials
+        }
+        for event in event_page["events"]:
+            camera_serial = f"CAM{event['machine_id']}"
+            assert event["reason"] == "相机连接失败"
+            assert event["cycle_id"] is None and event["event_type"] is None
+            assert event["handling_status"] == "pending"
+            assert f"相机序列号：{camera_serial}" in event["detail"]
+            assert f"未找到相机：{camera_serial}" in event["detail"]
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_all_camera_failures_only_save_system_startup_event(camera_environment):
+    """验证所有相机失败时只保存系统级启动失败。"""
+    configuration, camera_sdk = camera_environment
+    camera_sdk.failed_serials = {f"CAM{number}" for number in range(1, 5)}
+    runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
+
+    # 启动失败流程会完成异常保存并关闭运行数据库。
+    with pytest.raises(MvsError, match="所有启用机器的相机均连接失败"):
+        await runtime.start()
+
+    # 使用现有读取入口确认没有额外的机器级连接失败记录。
+    events = runtime.database.abnormal_event_repo.list_events()
+    assert len(events) == 1
+    assert events[0]["reason"] == "所有启用机器的相机均连接失败"
+    assert events[0]["machine_id"] == "" and events[0]["cycle_id"] is None
+    assert runtime.database.anchor_connection is None
+
+
+@pytest.mark.asyncio
+async def test_camera_audit_does_not_delay_start_and_finishes_before_close(
+    camera_environment, monkeypatch
+):
+    """验证慢异常保存不等待启动，退出时等待保存完成后再关闭数据库。"""
+    configuration, camera_sdk = camera_environment
+    camera_sdk.failed_serials = {"CAM2"}
+    runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
+    save_started = threading.Event()
+    allow_save = threading.Event()
+    database_closed = threading.Event()
+    save_event = runtime.database.save_abnormal_event
+    close_database = runtime.database.close
+
+    # 暂停异常写入，并观察真实数据库的关闭时机。
+    def save_delayed_event(reason, **fields):
+        save_started.set()
+        assert allow_save.wait(5)
+        return save_event(reason, **fields)
+
+    def close_observed_database():
+        close_database()
+        database_closed.set()
+
+    monkeypatch.setattr(runtime.database, "save_abnormal_event", save_delayed_event)
+    monkeypatch.setattr(runtime.database, "close", close_observed_database)
+    try:
+        # 写入仍暂停时，启动已完成且成功机器可用。
+        await asyncio.wait_for(runtime.start(), 1)
+        assert await asyncio.to_thread(save_started.wait, 1)
+        assert runtime.accepting_signals and runtime.machines["1"].camera.available
+        assert not allow_save.is_set()
+
+        # 直接进入应用退出收尾，数据库必须继续等待后台审计。
+        runtime.request_stop(application_exit=True)
+        stop_task = asyncio.create_task(runtime.stop())
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(stop_task), 0.05)
+        assert not database_closed.is_set()
+
+        # 放行写入后，异常保留且数据库完成关闭。
+        allow_save.set()
+        await asyncio.wait_for(stop_task, 1)
+        assert database_closed.is_set()
+        assert len(runtime.database.abnormal_event_repo.list_events()) == 1
+    finally:
+        allow_save.set()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_camera_history_and_state_survive_handling_snapshots_and_restart(
+    camera_environment, tmp_path
+):
+    """验证快照不重复记录，人工处理不解除故障，重新启动可恢复连接。"""
+    configuration, camera_sdk = camera_environment
+    camera_sdk.failed_serials = {"CAM2"}
+    runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
+    service = AbnormalEventService(
+        runtime.database.abnormal_event_repo, database_provider=lambda: runtime.database
+    )
+
+    # 接入真实宿主快照回调和现有异常事件接口。
+    repository = runtime.database.machine_repo
+    host = RuntimeHost(tmp_path, lambda: {"machines": repository.list_all()})
+    host.loop = asyncio.get_running_loop()
+    machines = {
+        machine["id"]: machine
+        for machine in host.prepare_machine_states(repository.list_all())
+    }
+    cycles = OrderedDict()
+    application = FastAPI()
+    application.state.abnormal_event_service = service
+    application.include_router(create_abnormal_event_router())
+    try:
+        # 连接失败后反复生成快照，异常记录仍只有一条。
+        await runtime.start(**host.create_runtime_callbacks(machines, cycles, runtime))
+        await asyncio.gather(*tuple(runtime.machines["2"].background_audit_tasks))
+        for snapshot_number in range(3):
+            host.collect_runtime_snapshot(runtime, machines, cycles)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=application), base_url="http://test"
+        ) as client:
+            response = await client.get(
+                "/abnormal-events",
+                params={"machine_id": "2", "handling_status": "pending"},
+            )
+            event_page = response.json()["data"]
+            assert response.status_code == 200 and event_page["total"] == 1
+            event_id = event_page["events"][0]["abnormal_event_id"]
+
+            # 人工处理仅更新记录状态，相机失败状态和失败原因保持原样。
+            response = await client.put(
+                f"/abnormal-events/{event_id}/handling",
+                json={"handling_status": "handled"},
+            )
+            assert response.json()["data"]["event"]["handling_status"] == "handled"
+            assert machines["2"]["camera_state"] == "连接失败"
+            assert machines["2"]["camera_error"] == "未找到相机：CAM2"
+            assert runtime.machines["2"].machine_failure_reason is None
+            assert not runtime.machines["2"].camera.available
+
+        # 连接失败期间的 START 仍独立保存原有漏采记录。
+        await runtime.handle_start("2")
+        await asyncio.gather(*tuple(runtime.machines["2"].background_audit_tasks))
+        pending_events = service.list_events(
+            handling_status=AbnormalHandlingStatus.PENDING, page=1
+        )
+        assert pending_events["events"][0]["reason"] == "相机不可用，本次启动未采集"
+        await runtime.stop()
+
+        # 下一次启动恢复相机连接，已处理的历史异常继续保留。
+        camera_sdk.failed_serials.clear()
+        runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
+        await runtime.start(**host.create_runtime_callbacks(machines, cycles, runtime))
+        assert machines["2"]["camera_state"] == "相机已连接"
+        assert runtime.machines["2"].camera.available
+        assert service.get_event(event_id)["event"]["handling_status"] == "handled"
+        assert service.list_events(page=1)["total"] == 2
+    finally:
+        await runtime.stop()

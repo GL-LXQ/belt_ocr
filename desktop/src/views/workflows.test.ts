@@ -1621,7 +1621,81 @@ function createLayoutSnapshot(): Snapshot {
 }
 
 describe('实时页面排版与刷新', () => {
-  it('机器标题仅显示相机状态，故障遮罩只取机器原因，启用机器统计允许重叠', async () => {
+  it('相机明确连接失败时显示相机故障遮罩并沿用机器筛选', async () => {
+    const snapshot = createLayoutSnapshot()
+    snapshot.machines[0]!.camera_state = '连接中'
+    snapshot.machines[1]!.camera_state = '连接失败'
+    snapshot.machines[1]!.failure_reason = ''
+    runtime.value = snapshot
+    respond = () => createResponse({ recognition_count: 0, pending_review_count: 0 })
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }],
+    })
+    await router.push('/')
+    const wrapper = mountPage(RealtimeView, router)
+    await flushPromises()
+
+    const cards = wrapper.findAll('.machine-card-container')
+    expect(cards[0]!.find('.machine-failure-overlay').exists()).toBe(false)
+    expect(cards[1]!.get('.machine-card').classes()).toContain('has-failure')
+    expect(cards[1]!.get('.machine-failure-overlay strong').text()).toBe('相机连接失败')
+    expect(
+      wrapper
+        .findAll('.summary-metrics')[0]!
+        .findAll('dd')
+        .map((value) => value.text()),
+    ).toEqual(['2', '0', '1'])
+
+    await cards[1]!.get('.machine-failure-overlay button').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/abnormal')
+    expect(router.currentRoute.value.query).toEqual({ machine_id: '2' })
+
+    // 新快照中的相机恢复连接后清除卡片故障提示。
+    runtime.value = {
+      ...snapshot,
+      machines: snapshot.machines.map((machine) => ({
+        ...machine,
+        camera_state: '相机已连接',
+        failure_reason: '',
+      })),
+    }
+    await nextTick()
+    expect(wrapper.find('.machine-failure-overlay').exists()).toBe(false)
+    expect(wrapper.find('.machine-card.has-failure').exists()).toBe(false)
+    expect(
+      wrapper
+        .findAll('.summary-metrics')[0]!
+        .findAll('dd')
+        .map((value) => value.text()),
+    ).toEqual(['2', '2', '0'])
+  })
+
+  it.each([
+    ['连接中', 'starting'],
+    ['未检测', 'stopped'],
+    ['未连接', 'stopped'],
+  ] as const)('相机状态为%s时不显示故障遮罩', async (cameraState, runtimeStatus) => {
+    const snapshot = createLayoutSnapshot()
+    runtime.value = {
+      ...snapshot,
+      status: runtimeStatus,
+      machines: snapshot.machines.map((machine) => ({
+        ...machine,
+        camera_state: cameraState,
+        failure_reason: '',
+      })),
+    }
+    respond = () => createResponse({ recognition_count: 0, pending_review_count: 0 })
+    const wrapper = mountPage(RealtimeView)
+    await flushPromises()
+
+    expect(wrapper.find('.machine-failure-overlay').exists()).toBe(false)
+    expect(wrapper.find('.machine-card.has-failure').exists()).toBe(false)
+  })
+
+  it('机器标题仅显示相机状态，非连接失败相机状态不显示遮罩，启用机器统计允许重叠', async () => {
     const snapshot = createLayoutSnapshot()
     snapshot.machines[0]!.status = 'offline'
     snapshot.machines[0]!.failure_reason = '机器故障原始信息'

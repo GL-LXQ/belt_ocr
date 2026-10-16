@@ -378,6 +378,9 @@ class SystemRuntime:
             # 加载相机驱动。
             self.camera_sdk = load_mvs_sdk(self.config.mvs_development_directory, self.config.mvs_dll_directory)
 
+            # 收集本次启动中相机连接失败的信息。
+            camera_connection_failures = []
+
             # 逐台机器打开相机并绑定到本机采集器。
             for machine in self.machines.values():
                 machine_config = machine.machine_config
@@ -401,6 +404,7 @@ class SystemRuntime:
                     )
                 # 记录单台相机设备连接失败。
                 except MvsError as error:
+                    failure_reason = str(error)
                     logger.error(
                         "相机连接失败 machine_id=%s，相机序列号：%s，原因：%s",
                         machine_config.machine_id,
@@ -408,7 +412,16 @@ class SystemRuntime:
                         summarize_log_reason(error),
                     )
                     if notify_camera_state is not None:
-                        notify_camera_state(machine_config.machine_id, "连接失败", str(error))
+                        notify_camera_state(machine_config.machine_id, "连接失败", failure_reason)
+
+                    # 缓存失败相机的机器身份、序列号、原因和确认时间。
+                    camera_connection_failures.append((
+                        machine,
+                        machine_config.machine_id,
+                        machine_config.camera_serial,
+                        failure_reason,
+                        time.time(),
+                    ))
 
                     # 继续初始化其他相机。
                     continue
@@ -452,6 +465,23 @@ class SystemRuntime:
             # 所有相机连接失败时结束本次启动。
             if all(machine.camera.sdk_camera is None for machine in self.machines.values()):
                 raise MvsError("所有启用机器的相机均连接失败")
+
+            # 部分相机连接成功时，异步保存每台失败相机的机器级异常。
+            for machine, machine_id, camera_serial, failure_reason, create_time in camera_connection_failures:
+                audit_task = asyncio.create_task(
+                    run_blocking_operation(
+                        self.database.save_abnormal_event,
+                        "相机连接失败",
+                        create_time=create_time,
+                        machine_id=machine_id,
+                        cycle_id=None,
+                        detail=f"相机序列号：{camera_serial}；失败原因：{failure_reason}",
+                    )
+                )
+
+                # 登记到本机后台审计，停止时等待保存完成。
+                machine.background_audit_tasks.add(audit_task)
+                audit_task.add_done_callback(machine.handle_background_audit_finished)
 
             # 等待全部 OCR Worker 完成模型初始化。
             logger.debug("开始初始化OCR Worker进程池", extra={"log_scope": "OCR"})
