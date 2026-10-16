@@ -21,6 +21,7 @@ import ConfigurationView from './ConfigurationView.vue'
 import AbnormalView from './AbnormalView.vue'
 import RealtimeView from './RealtimeView.vue'
 import DateRangeFilter from '../components/DateRangeFilter.vue'
+import RecordFilters from '../components/RecordFilters.vue'
 
 // 只替换浮层容器，保留页面表单和证据组件的真实逻辑。
 const DialogHarness = defineComponent({
@@ -368,6 +369,54 @@ describe('日期范围接入', () => {
 })
 
 describe('历史页面工作流', () => {
+  it('组合标签只显示有效条件，删除标签使用剩余已应用条件查询', async () => {
+    const defaultRespond = respond
+    respond = (url, options) =>
+      url.pathname === '/api/v1/records'
+        ? createRecordPage([createRecord('combined')], Number(url.searchParams.get('page')), 3)
+        : defaultRespond(url, options)
+    const wrapper = mountPage(HistoryView)
+    await flushPromises()
+
+    // 提交三条文字条件和一条空白追加条件。
+    const filterPanel = wrapper.getComponent(RecordFilters)
+    filterPanel.vm.$emit('update:modelValue', {
+      ...filterPanel.props('modelValue'),
+      text_query: '1234567A',
+      text_length: '8',
+      additional_text_conditions: [
+        { length: '3', text: '832' },
+        { length: 'long', text: 'BATCH2026' },
+        { length: '2', text: ' \t' },
+      ],
+    })
+    await nextTick()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const tags = wrapper.get('[aria-label="已应用筛选条件"]')
+    expect(tags.text()).toContain('3 位文字：832')
+    expect(tags.text()).toContain('>8 位文字：BATCH2026')
+    expect(tags.text()).not.toContain('2 位文字')
+
+    // 翻页后编辑未提交草稿，再删除已应用的追加标签。
+    await wrapper.get('[aria-label="下一页"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[aria-label="搜索识别文字"]').setValue('未提交')
+    await tags
+      .findAll('.el-tag')
+      .find((tag) => tag.text().includes('3 位文字'))!
+      .get('.el-tag__close')
+      .trigger('click')
+    await flushPromises()
+    const latest = requests.filter((request) => request.url.pathname === '/api/v1/records').at(-1)!
+    expect(latest.url.searchParams.get('page')).toBe('1')
+    expect(latest.url.searchParams.get('text_query')).toBe('1234567A')
+    expect(JSON.parse(latest.url.searchParams.get('additional_text_conditions')!)).toEqual([
+      { length: 'long', text: 'BATCH2026' },
+    ])
+    expect(tags.text()).not.toContain('3 位文字')
+  })
+
   it('查询才应用筛选，翻页沿用已应用值，重置返回第一页', async () => {
     const defaultRespond = respond
     respond = (url, options) =>
@@ -415,7 +464,7 @@ describe('历史页面工作流', () => {
     expect((wrapper.get('[aria-label="搜索识别文字"]').element as HTMLInputElement).value).toBe('')
   })
 
-  it('同时填写主文字和附加文字时提示待接入且不发送组合查询', async () => {
+  it('同时填写主文字和附加文字时发送组合查询', async () => {
     const defaultRespond = respond
     respond = (url, options) =>
       url.pathname === '/api/v1/records'
@@ -440,9 +489,13 @@ describe('历史页面工作流', () => {
     await flushPromises()
 
     expect(requests.filter((request) => request.url.pathname === '/api/v1/records')).toHaveLength(
-      initialRecordRequestCount,
+      initialRecordRequestCount + 1,
     )
-    expect(wrapper.text()).toContain('组合查询待后端接入')
+    const latest = requests.filter((request) => request.url.pathname === '/api/v1/records').at(-1)!
+    expect(latest.url.searchParams.get('text_query')).toBe('BATCH')
+    expect(JSON.parse(latest.url.searchParams.get('additional_text_conditions')!)).toEqual([
+      { length: '8', text: '1234567A' },
+    ])
   })
 
   it('追加长文本后显示统一的位数标签', async () => {
@@ -468,7 +521,7 @@ describe('历史页面工作流', () => {
     expect(wrapper.get('[aria-label="已应用筛选条件"]').text()).toContain('>8 位文字：ABC123')
   })
 
-  it('主位数和已填写附加文字组合时提示待接入且不发送查询', async () => {
+  it('主位数没有关键词时仍与附加文字组合查询', async () => {
     const defaultRespond = respond
     respond = (url, options) =>
       url.pathname === '/api/v1/records'
@@ -493,12 +546,17 @@ describe('历史页面工作流', () => {
     await flushPromises()
 
     expect(requests.filter((request) => request.url.pathname === '/api/v1/records')).toHaveLength(
-      initialRecordRequestCount,
+      initialRecordRequestCount + 1,
     )
-    expect(wrapper.text()).toContain('组合查询待后端接入')
+    const latest = requests.filter((request) => request.url.pathname === '/api/v1/records').at(-1)!
+    expect(latest.url.searchParams.has('text_query')).toBe(false)
+    expect(latest.url.searchParams.get('text_length')).toBe('8')
+    expect(JSON.parse(latest.url.searchParams.get('additional_text_conditions')!)).toEqual([
+      { length: 'long', text: 'ABC123' },
+    ])
   })
 
-  it('只填写一个附加文字条件时使用现有文字查询接口', async () => {
+  it('只填写一个附加文字条件时保留追加参数和标签', async () => {
     const defaultRespond = respond
     respond = (url, options) =>
       url.pathname === '/api/v1/records'
@@ -518,8 +576,11 @@ describe('历史页面工作流', () => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     const latest = requests.filter((request) => request.url.pathname === '/api/v1/records').at(-1)!
-    expect(latest.url.searchParams.get('text_query')).toBe('123')
-    expect(latest.url.searchParams.get('text_length')).toBe('3')
+    expect(latest.url.searchParams.has('text_query')).toBe(false)
+    expect(latest.url.searchParams.has('text_length')).toBe(false)
+    expect(JSON.parse(latest.url.searchParams.get('additional_text_conditions')!)).toEqual([
+      { length: '3', text: '123' },
+    ])
     expect(wrapper.get('[aria-label="已应用筛选条件"]').text()).toContain('3 位文字：123')
   })
 

@@ -57,6 +57,9 @@ io:
   io_failure_confirm_ms: 1000
   io_machine_channels:
     '1': 0
+    '2': 1
+    '3': 2
+    '4': 3
 logging:
   log_level: DEBUG
   frame_debug: false

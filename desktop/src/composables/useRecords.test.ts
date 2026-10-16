@@ -1,0 +1,188 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { defineComponent, ref } from 'vue'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { configureApi } from '../lib/api'
+import { useRecords } from './useRecords'
+
+let records: ReturnType<typeof useRecords>
+let wrapper: VueWrapper
+const visible = ref(true)
+const requests: URL[] = []
+
+beforeEach(async () => {
+  // 记录实际 GET 参数并返回三页记录。
+  configureApi('http://localhost')
+  requests.length = 0
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: string) => {
+      const url = new URL(input)
+      requests.push(url)
+      const data = url.pathname.endsWith('/machines')
+        ? { machines: [] }
+        : {
+            records: [],
+            page: Number(url.searchParams.get('page')),
+            total: 60,
+            total_pages: 3,
+            page_size: 20,
+          }
+      return new Response(JSON.stringify({ success: true, data }))
+    }),
+  )
+
+  // 在缓存页面中运行真实筛选和请求逻辑。
+  visible.value = true
+  const RecordsPage = defineComponent({
+    setup() {
+      records = useRecords()
+      return () => null
+    },
+  })
+  wrapper = mount(
+    defineComponent({
+      components: { RecordsPage },
+      setup: () => ({ visible }),
+      template: '<KeepAlive><RecordsPage v-if="visible" /></KeepAlive>',
+    }),
+  )
+  await flushPromises()
+})
+
+afterEach(() => {
+  wrapper.unmount()
+  vi.unstubAllGlobals()
+})
+
+describe('历史组合查询参数', () => {
+  it.each(['contains', 'exact'])(
+    '以 %s 提交全部条件，草稿编辑不影响翻页、刷新和重新激活',
+    async (mode) => {
+      // 同时提交主文字、追加条件及原有筛选。
+      records.filters.value = {
+        text_query: '1234567A',
+        text_length: '8',
+        text_match_mode: mode,
+        additional_text_conditions: [
+          { length: '3', text: '832' },
+          { length: 'long', text: 'BATCH2026A' },
+        ],
+        machine_id: '1',
+        review_status: 'pending',
+        start_date: '2026-10-01',
+        end_date: '2026-10-16',
+      }
+      await records.search()
+      const submitted = requests.at(-1)!.searchParams
+      expect(Object.fromEntries(submitted)).toEqual({
+        text_query: '1234567A',
+        text_length: '8',
+        text_match_mode: mode,
+        additional_text_conditions: JSON.stringify([
+          { length: '3', text: '832' },
+          { length: 'long', text: 'BATCH2026A' },
+        ]),
+        machine_id: '1',
+        review_status: 'pending',
+        start_date: '2026-10-01',
+        end_date: '2026-10-16',
+        page: '1',
+        page_size: '20',
+      })
+
+      // 直接修改追加对象，检查已应用条件与草稿隔离。
+      records.filters.value.text_query = '未提交'
+      records.filters.value.additional_text_conditions[0]!.text = '999'
+      await records.load(2)
+      await records.load()
+      expect(requests.at(-1)!.searchParams.get('page')).toBe('2')
+      expect(requests.at(-1)!.searchParams.get('additional_text_conditions')).toBe(
+        submitted.get('additional_text_conditions'),
+      )
+      expect(records.applied.value.additional_text_conditions[0]!.text).toBe('832')
+
+      // 返回缓存页面时沿用已应用条件和页码。
+      visible.value = false
+      await flushPromises()
+      visible.value = true
+      await flushPromises()
+      const reactivated = requests.filter((url) => url.pathname.endsWith('/records')).at(-1)!
+      expect(Object.fromEntries(reactivated.searchParams)).toEqual({
+        ...Object.fromEntries(submitted),
+        page: '2',
+      })
+
+      // 重置清空条件并回到第一页。
+      records.reset()
+      await flushPromises()
+      expect(Object.fromEntries(requests.at(-1)!.searchParams)).toEqual({
+        text_match_mode: 'contains',
+        page: '1',
+        page_size: '20',
+      })
+      expect(records.applied.value.additional_text_conditions).toEqual([])
+    },
+  )
+
+  it.each([
+    ['8', '1234567', 'exact'],
+    ['8', '123456789', 'contains'],
+    ['3', '12', 'exact'],
+    ['3', '1234', 'contains'],
+    ['2', '1', 'exact'],
+    ['2', '123', 'contains'],
+    ['long', '12345678', 'exact'],
+  ] as const)('阻止 %s 位的 %s 使用 %s 查询，保留草稿和结果', async (length, text, mode) => {
+    const previousData = records.data.value
+    const previousApplied = records.applied.value
+    const requestCount = requests.length
+
+    // 主文字与追加文字执行相同的位数检查。
+    for (const additional of [false, true]) {
+      records.filters.value.text_match_mode = mode
+      records.filters.value.text_length = additional ? '' : length
+      records.filters.value.text_query = additional ? '' : text
+      records.filters.value.additional_text_conditions = additional ? [{ length, text }] : []
+      const draft = JSON.stringify(records.filters.value)
+      await records.search()
+      expect(requests).toHaveLength(requestCount)
+      expect(records.filterNotice.value).toContain('去除空白后的文字长度')
+      expect(JSON.stringify(records.filters.value)).toBe(draft)
+      expect(records.data.value).toBe(previousData)
+      expect(records.applied.value).toBe(previousApplied)
+    }
+  })
+
+  it.each([
+    ['8', '1234 5678', 'exact'],
+    ['3', '8\t3\n2', 'exact'],
+    ['2', 'A\u0085B', 'exact'],
+    ['long', 'BATCH 2026', 'exact'],
+    ['long', 'AB', 'contains'],
+    ['3', '😀AB', 'exact'],
+  ] as const)('接受 %s 位的 %s 使用 %s 查询', async (length, text, mode) => {
+    records.filters.value.text_match_mode = mode
+    records.filters.value.additional_text_conditions = [{ length, text }]
+    await records.search()
+    expect(records.filterNotice.value).toBe('')
+    expect(JSON.parse(requests.at(-1)!.searchParams.get('additional_text_conditions')!)).toEqual([
+      { length, text },
+    ])
+  })
+
+  it('忽略所有空白追加条件，主位数仍可单独提交', async () => {
+    records.filters.value.text_query = '\t\u0085 '
+    records.filters.value.text_length = '8'
+    records.filters.value.additional_text_conditions = [{ length: '3', text: '\n \u001c\u3000' }]
+    await records.search()
+    expect(Object.fromEntries(requests.at(-1)!.searchParams)).toEqual({
+      text_match_mode: 'contains',
+      text_length: '8',
+      page: '1',
+      page_size: '20',
+    })
+    expect(records.applied.value.additional_text_conditions).toEqual([])
+    expect(records.applied.value.text_query).toBe('')
+    expect(records.filters.value.additional_text_conditions).toHaveLength(1)
+  })
+})

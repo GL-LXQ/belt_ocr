@@ -12,17 +12,19 @@ export const emptyFilters = (): RecordFilters => ({
   text_length: '',
   additional_text_conditions: [],
 })
-// 将前端组合条件转换为当前后端支持的单文字查询参数。
+// 按后端规则去除空白并转大写，用于检查有效文字及位数。
+function normalizeQueryText(text: string) {
+  return text.replace(/[\p{White_Space}\u001c-\u001f]/gu, '').toUpperCase()
+}
+// 将追加条件序列化为 GET 查询参数。
 function toRequestFilters(filters: RecordFilters) {
-  const { additional_text_conditions: _, ...requestFilters } = filters
-  const filledAdditionalConditions = filters.additional_text_conditions.filter((condition) =>
-    condition.text.trim(),
-  )
-  if (!requestFilters.text_query.trim() && filledAdditionalConditions.length === 1) {
-    requestFilters.text_query = filledAdditionalConditions[0].text
-    requestFilters.text_length = filledAdditionalConditions[0].length
+  const { additional_text_conditions, ...requestFilters } = filters
+  return {
+    ...requestFilters,
+    additional_text_conditions: additional_text_conditions.length
+      ? JSON.stringify(additional_text_conditions)
+      : undefined,
   }
-  return requestFilters
 }
 /** 管理筛选草稿、分页及页面激活时的刷新。Args: 每页数量。Returns: 筛选、分页、读取状态。 */
 export function useRecords(pageSize = 20) {
@@ -93,20 +95,38 @@ export function useRecords(pageSize = 20) {
     { flush: 'sync' },
   )
   async function search() {
-    const filledAdditionalConditions = filters.value.additional_text_conditions.filter(
-      (condition) => condition.text.trim(),
-    )
-    const hasMainText = Boolean(filters.value.text_query.trim())
-    const hasMainLength = Boolean(filters.value.text_length)
-    if (
-      filledAdditionalConditions.length > 1 ||
-      ((hasMainText || hasMainLength) && filledAdditionalConditions.length)
-    ) {
-      filterNotice.value = '组合查询待后端接入，当前未提交查询。'
+    // 过滤空白追加条件，并复制当前草稿。
+    const filledAdditionalConditions = filters.value.additional_text_conditions
+      .filter((condition) => normalizeQueryText(condition.text))
+      .map((condition) => ({ ...condition }))
+    const textConditions = [
+      { length: filters.value.text_length, text: filters.value.text_query },
+      ...filledAdditionalConditions,
+    ]
+
+    // 检查主条件和追加条件的文字位数。
+    const exactMatch = filters.value.text_match_mode === 'exact'
+    for (const condition of textConditions) {
+      const textLength = Array.from(normalizeQueryText(condition.text)).length
+      if (!textLength || !condition.length) continue
+      if (condition.length === 'long') {
+        if (!exactMatch || textLength > 8) continue
+        filterNotice.value = '>8 位文字整行相等时，去除空白后的文字长度必须大于 8 位。'
+      } else {
+        const requiredLength = Number(condition.length)
+        if (exactMatch ? textLength === requiredLength : textLength <= requiredLength) continue
+        filterNotice.value = `${condition.length} 位文字${exactMatch ? '整行相等' : '包含查询'}时，去除空白后的文字长度${exactMatch ? '必须等于' : '不能超过'} ${condition.length} 位。`
+      }
       return
     }
+
+    // 应用有效条件，并从第一页读取查询结果。
     filterNotice.value = ''
-    applied.value = { ...filters.value, additional_text_conditions: filledAdditionalConditions }
+    applied.value = {
+      ...filters.value,
+      text_query: normalizeQueryText(filters.value.text_query) ? filters.value.text_query : '',
+      additional_text_conditions: filledAdditionalConditions,
+    }
     await load(1)
   }
   function reset() {
