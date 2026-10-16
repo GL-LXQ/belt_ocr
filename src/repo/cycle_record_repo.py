@@ -823,7 +823,7 @@ class CycleRecordRepo:
         text_match_mode: str,
         text_length: str | int | None,
     ) -> tuple[str | None, list[str | int]]:
-        """构造一组文字条件对应的周期级 EXISTS 查询。
+        """构造一组文字条件对应的周期级筛选 SQL。
 
         Args:
             text_query: 已标准化的查询文字。
@@ -866,12 +866,37 @@ class CycleRecordRepo:
 
             # 将文字和长度条件绑定到同一索引行，再按周期筛选。
             text_source = "cycle_text_index AS text_index"
-            if text_match_mode == "contains" and not use_exact_index and len(text_query) >= 3:
-                text_source += " JOIN cycle_text_fts AS text_search ON text_search.rowid = text_index.id"
+            use_correlated_text_filter = (
+                text_match_mode == "contains"
+                and not use_exact_index
+                and len(text_query) < 3
+            )
+            if (
+                text_match_mode == "contains"
+                and not use_exact_index
+                and len(text_query) >= 3
+            ):
+                text_source += (
+                    " JOIN cycle_text_fts AS text_search"
+                    " ON text_search.rowid = text_index.id"
+                )
+
+            # 短关键词按周期检查是否存在符合条件的文字行。
+            if use_correlated_text_filter:
+                return (
+                    "EXISTS (SELECT 1 FROM "
+                    + text_source
+                    + " WHERE text_index.cycle_id = record.cycle_id AND "
+                    + text_condition
+                    + ")",
+                    parameters,
+                )
+
+            # 精确匹配和 FTS5 查询先从文字索引取得符合条件的周期编号。
             return (
-                "EXISTS (SELECT 1 FROM "
+                "record.cycle_id IN (SELECT text_index.cycle_id FROM "
                 + text_source
-                + " WHERE text_index.cycle_id = record.cycle_id AND "
+                + " WHERE "
                 + text_condition
                 + ")",
                 parameters,

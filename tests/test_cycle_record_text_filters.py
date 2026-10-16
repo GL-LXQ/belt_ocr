@@ -2,8 +2,13 @@ import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-import pytest
+from unittest.mock import patch
 
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from src.api.cycle_record_routes import create_cycle_record_router
 from src.database import initialize_database_schema
 from src.exceptions import CycleRecordServiceError
 from src.repo.cycle_record_repo import CycleRecordRepo
@@ -151,20 +156,111 @@ def test_multiple_text_conditions_must_match_same_cycle_on_different_lines(tmp_p
 def test_multiple_text_conditions_support_exact_matching_and_pagination(tmp_path: Path) -> None:
     repository = create_combination_repository(tmp_path)
 
-    page = repository.get_record_page(
-        text_query="2926214C",
-        text_match_mode="exact",
-        text_length=8,
-        additional_text_conditions=[
+    # 将第二个周期补齐为同时满足三个文字条件的记录。
+    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+        connection.execute(
+            "UPDATE cycle_records SET recognized_lines = ? WHERE cycle_id = ?",
+            (
+                json.dumps(["2926214C", "832", "BATCH20261016"]),
+                "cycle-combination-two",
+            ),
+        )
+
+    # 分别读取第一页和第二页。
+    filters = {
+        "text_query": "2926214C",
+        "text_match_mode": "exact",
+        "text_length": 8,
+        "additional_text_conditions": [
             ("3", "832"),
             ("long", "BATCH20261016"),
         ],
-        limit=1,
-        offset=0,
+    }
+    first_page = repository.get_record_page(limit=1, offset=0, **filters)
+    second_page = repository.get_record_page(limit=1, offset=1, **filters)
+
+    # 校验两页共用的总数和按结束时间倒序排列的记录。
+    assert first_page["total"] == second_page["total"] == 2
+    assert [record["cycle_id"] for record in first_page["records"]] == [
+        "cycle-combination-two"
+    ]
+    assert [record["cycle_id"] for record in second_page["records"]] == [
+        "cycle-combination-one"
+    ]
+
+
+def test_records_route_passes_json_conditions_to_service(tmp_path: Path) -> None:
+    # 为记录接口配置真实的服务和数据库。
+    service = CycleRecordService(create_combination_repository(tmp_path))
+    application = FastAPI()
+    application.state.cycle_record_service = service
+    application.include_router(create_cycle_record_router())
+    conditions_json = json.dumps([
+        {"length": "3", "text": " 83 2 "},
+        {"length": "long", "text": " batch "},
+    ])
+
+    # 通过 HTTP 查询参数传入 JSON，并保留真实的服务处理过程。
+    with TestClient(application) as client, patch.object(
+        service, "list_records", wraps=service.list_records
+    ) as list_records_call:
+        response = client.get(
+            "/records",
+            params={
+                "text_query": "2926",
+                "text_length": "8",
+                "additional_text_conditions": conditions_json,
+            },
+        )
+        assert response.status_code == 200
+        assert list_records_call.call_args.kwargs["additional_text_conditions"] == (
+            conditions_json
+        )
+
+        # 校验服务解析和标准化后的组合查询结果。
+        response_data = response.json()["data"]
+        assert response_data["total"] == 1
+        assert [record["cycle_id"] for record in response_data["records"]] == [
+            "cycle-combination-one"
+        ]
+
+        # 校验非法 JSON 使用现有业务错误响应。
+        invalid_response = client.get(
+            "/records", params={"additional_text_conditions": "[invalid"}
+        )
+        assert invalid_response.status_code == 400
+        assert invalid_response.json()["success"] is False
+        assert invalid_response.json()["message"] == "附加文字条件格式无效。"
+
+
+def test_fts_conditions_use_non_correlated_query_plan(tmp_path: Path) -> None:
+    repository = create_combination_repository(tmp_path)
+
+    # 使用列表与总数共用的真实 SQL 筛选条件。
+    where_clause, parameters = repository._build_record_filters(
+        review_status=None,
+        machine_id=None,
+        start_finish_time=None,
+        end_finish_time=None,
+        text_query="2926",
+        text_match_mode="contains",
+        text_length=8,
+        additional_text_conditions=[("long", "BATCH")],
     )
 
-    assert page["total"] == 1
-    assert [record["cycle_id"] for record in page["records"]] == ["cycle-combination-one"]
+    # 读取 SQLite 对组合文字查询生成的执行计划。
+    with closing(sqlite3.connect(repository.database_path)) as connection:
+        query_plan = connection.execute(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM cycle_records AS record"
+            + where_clause,
+            parameters,
+        ).fetchall()
+    plan_details = [row[3] for row in query_plan]
+
+    # 确认 FTS5 使用虚拟表索引，并通过非关联子查询筛选周期。
+    assert any("VIRTUAL TABLE INDEX" in detail for detail in plan_details)
+    assert sum("LIST SUBQUERY" in detail for detail in plan_details) == 2
+    assert not any("CORRELATED" in detail for detail in plan_details)
 
 
 def test_multiple_text_conditions_use_reviewed_lines(tmp_path: Path) -> None:
