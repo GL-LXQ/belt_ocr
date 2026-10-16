@@ -487,8 +487,12 @@ class SystemRuntime:
             logger.debug("开始初始化OCR Worker进程池", extra={"log_scope": "OCR"})
             await self.text_recognizer.initialize_async()
 
-            # 初始化期间收到停止请求时结束启动。
-            if self.stop_requested.is_set():
+            # 初始化期间发生系统故障时抛出原始异常。
+            if self.failure is not None:
+                raise self.failure
+
+            # 收到停止请求或已安排资源清理时结束启动。
+            if self.stop_requested.is_set() or self.shutdown_task is not None:
                 raise OcrAbortedError("监测启动已取消")
 
             # 创建本次监测使用的 Modbus 客户端。
@@ -519,13 +523,17 @@ class SystemRuntime:
                 # 向上层返回明确的启动失败原因。
                 raise RuntimeError("监测启动失败：无法读取 IO/DI 状态，请检查 Modbus 连接。") from error
 
+            # 首次读取期间发生系统故障时抛出原始异常。
+            if self.failure is not None:
+                raise self.failure
+
+            # 收到停止请求或已安排资源清理时结束启动。
+            if self.stop_requested.is_set() or self.shutdown_task is not None:
+                raise OcrAbortedError("监测启动已取消")
+
             # 未读到完整 DI 状态时拒绝本次启动。
             if initial_states is None or len(initial_states) < input_count:
                 raise RuntimeError("监测启动失败：无法读取完整 IO/DI 状态，请检查 Modbus 连接。")
-
-            # 首次读取期间收到停止监测请求时结束启动。
-            if self.stop_requested.is_set():
-                raise OcrAbortedError("监测启动已取消")
 
             # 将已初始化的机器设为等待现场复位。
             for machine in self.machines.values():

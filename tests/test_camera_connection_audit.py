@@ -1,7 +1,9 @@
 import asyncio
+import sqlite3
 import threading
 from collections import OrderedDict
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -67,6 +69,88 @@ class FakeOwnershipLock:
 
     def release(self):
         return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("startup_stage", ["ocr", "io"])
+async def test_audit_failure_stops_startup_after_pending_operation(
+    camera_environment, monkeypatch, startup_stage
+):
+    """验证 OCR 或 IO 等待期间入库失败后，启动保留原始故障并结束。"""
+    # 准备单台连接失败和同一个数据库写入异常。
+    configuration, camera_sdk = camera_environment
+    camera_sdk.failed_serials = {"CAM2"}
+    runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
+    audit_error = sqlite3.OperationalError("相机连接异常写入失败")
+    allow_audit_failure = threading.Event()
+    save_event = runtime.database.save_abnormal_event
+
+    # 在指定启动阶段放行失败，系统首因仍通过真实数据库保存。
+    def fail_camera_audit(reason, **fields):
+        if reason == "相机连接失败":
+            assert allow_audit_failure.wait(5)
+            raise audit_error
+        return save_event(reason, **fields)
+
+    monkeypatch.setattr(runtime.database, "save_abnormal_event", fail_camera_audit)
+
+    # 在故障清理完成后返回已完成操作的成功结果。
+    async def finish_operation_after_shutdown():
+        allow_audit_failure.set()
+        await runtime.failure_event.wait()
+        await runtime.shutdown_task
+
+    async def read_inputs_after_shutdown(client, **arguments):
+        await finish_operation_after_shutdown()
+        return [False] * arguments["count"]
+
+    # 分别控制 OCR 初始化和 IO 首读的返回时机。
+    if startup_stage == "ocr":
+        monkeypatch.setattr(
+            runtime.text_recognizer,
+            "initialize_async",
+            finish_operation_after_shutdown,
+        )
+    else:
+        monkeypatch.setattr(
+            FakeModbusClient, "read_discrete_inputs", read_inputs_after_shutdown
+        )
+
+    # 观察客户端创建、断开和运行就绪通知。
+    client_factory = Mock(side_effect=FakeModbusClient)
+    disconnect_client = AsyncMock()
+    notify_io_status = Mock()
+    monkeypatch.setattr(system_runtime_module, "ModbusClient", client_factory)
+    monkeypatch.setattr(FakeModbusClient, "disconnect", disconnect_client)
+    try:
+        # 启动必须抛出同一个入库异常，不重新开放信号入口。
+        with pytest.raises(sqlite3.OperationalError) as raised_error:
+            await asyncio.wait_for(runtime.start(notify_io_status=notify_io_status), 5)
+        assert raised_error.value is audit_error
+        assert runtime.failure is audit_error
+        assert not runtime.stop_requested.is_set()
+        assert not runtime.has_started and not runtime.accepting_signals
+
+        # 清理已完成，启动没有新建监听任务或发布 IO 就绪状态。
+        assert runtime.shutdown_task.done() and runtime.stopping
+        assert not runtime.cleanup_failed
+        assert runtime.database.anchor_connection is None
+        assert runtime.worker_tasks == []
+        notify_io_status.assert_not_called()
+        assert client_factory.call_count == (0 if startup_stage == "ocr" else 1)
+        assert disconnect_client.await_count == (0 if startup_stage == "ocr" else 1)
+
+        # 系统首因仅保存一次，仍保留原始数据库错误说明。
+        events = runtime.database.abnormal_event_repo.list_events()
+        assert len(events) == 1
+        assert events[0]["reason"] == str(audit_error)
+    finally:
+        # 放行写入并清理测试失败时可能遗留的启动任务。
+        allow_audit_failure.set()
+        await runtime.stop()
+        for task in runtime.worker_tasks:
+            task.cancel()
+        await asyncio.gather(*runtime.worker_tasks, return_exceptions=True)
 
 
 @pytest.fixture
