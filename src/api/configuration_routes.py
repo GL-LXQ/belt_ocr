@@ -12,6 +12,7 @@ from src.config_util import AppConfig
 from src.api.models import ApiResult, ConfigurationSaveInput
 from src.api.responses import make_response
 from src.result import Result
+from src.service.configuration_service import EDITABLE_SECTIONS
 from src.exceptions import (
     ConfigurationConflictError,
     ConfigurationServiceError,
@@ -32,6 +33,7 @@ def make_configuration_response(result: Result, failure_status: int = 400) -> JS
     if not result.success:
         return make_response(result, failure_status)
     known_fields = {field.name for field in fields(AppConfig)}
+    known_fields.update(EDITABLE_SECTIONS)
     invalid_fields = []
 
     def preserve_invalid_number(value, path):

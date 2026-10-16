@@ -85,11 +85,11 @@ describe('系统配置分区布局', () => {
 
     // 参数按卡片分组，DI 通道独立通栏，所有卡片共用一个保存表单。
     const sections = wrapper.findAll('section.configuration-section')
-    expect(wrapper.findAll('.panel')).toHaveLength(9)
+    expect(wrapper.findAll('.panel')).toHaveLength(11)
     expect(wrapper.findAll('form')).toHaveLength(1)
     expect(wrapper.findAll('.parameter-card')).toHaveLength(6)
     expect(wrapper.get('.configuration-channels h2').text()).toBe('机器与 DI 通道')
-    expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(7)
+    expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(9)
     expect(sections.map((section) => section.get('h2').text())).toEqual([
       '相机采集',
       'IO 通信',
@@ -97,10 +97,12 @@ describe('系统配置分区布局', () => {
       '识别与周期',
       '数据分表',
       '数据备份',
+      '图像识别区域',
       '机器与 DI 通道',
+      '设备环境',
     ])
     expect(sections.slice(0, 4).map((section) => section.findAll('.el-form-item').length)).toEqual([
-      2, 3, 2, 2,
+      4, 3, 2, 3,
     ])
     for (const section of sections) {
       expect(section.element.firstElementChild?.classList.contains('configuration-heading')).toBe(
@@ -109,9 +111,9 @@ describe('系统配置分区布局', () => {
     }
     for (const label of wrapper.findAll('.parameter-card .el-form-item__label')) {
       expect(label.text()).not.toBe('')
-      expect(wrapper.find('#' + label.attributes('for')).exists()).toBe(true)
+      expect(wrapper.find('[id="' + label.attributes('for') + '"]').exists()).toBe(true)
     }
-    expect(wrapper.findAll('.config-icon')).toHaveLength(7)
+    expect(wrapper.findAll('.config-icon')).toHaveLength(9)
     expect(wrapper.find('.config-icon button').exists()).toBe(false)
 
     // 频率上下限相邻且保留各自的输入标签，增益不添加未经确认的单位。

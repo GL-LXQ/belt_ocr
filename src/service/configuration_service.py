@@ -11,6 +11,9 @@ import tempfile
 from threading import RLock
 
 import yaml
+from pydantic import ValidationError
+
+from src.ocr_pipeline.config import DiagnosticsConfig, ROIConfig
 
 from src.config_util import (
     AppConfig,
@@ -29,6 +32,15 @@ logger = logging.getLogger(__name__)
 
 # 保存范围与系统配置页面的可编辑字段一致。
 EDITABLE_SECTIONS = {
+    "capture_window_ms": "camera",
+    "capture_target_frame_count": "camera",
+    "mvs_development_directory": "camera",
+    "roi.enabled": "roi",
+    "roi.x": "roi",
+    "roi.y": "roi",
+    "roi.w": "roi",
+    "roi.h": "roi",
+    "diagnostics.enabled": "diagnostics",
     "camera_exposure_time_us": "camera",
     "camera_gain": "camera",
     "camera_line_selector": "camera",
@@ -45,9 +57,40 @@ EDITABLE_SECTIONS = {
     "io_machine_channels": "io",
 }
 INTEGER_FIELDS = {
+    "capture_window_ms", "capture_target_frame_count",
+    "roi.x", "roi.y", "roi.w", "roi.h",
     "modbus_baudrate", "modbus_unit_id", "ocr_result_timeout_ms", "max_cycle_open_ms",
 }
 TEXT_FIELDS = {"camera_line_selector", "camera_line_mode", "camera_line_source", "modbus_serial_port"}
+
+
+def prepare_editable_settings(document: dict, settings: dict) -> dict:
+    """补充页面字段，保留 SDK 原始路径和独立段落的实际值。
+
+    Args:
+        document: 原始 YAML 文档。
+        settings: 公共运行参数。
+
+    Returns:
+        页面配置副本，独立段落字段使用 roi.x 等带段落名的键。
+    """
+    # 从原始段落取出 SDK 路径。
+    settings = deepcopy(settings)
+    for section_name in ("application", "camera", "ocr", "frequency", "machine", "io"):
+        section = document.get(section_name) or {}
+        if "mvs_development_directory" in section:
+            settings["mvs_development_directory"] = section["mvs_development_directory"]
+
+    # 缺省字段使用运行模块的默认值，已配置的值保持原样。
+    for name in ("capture_window_ms", "capture_target_frame_count"):
+        settings.setdefault(name, AppConfig.__dataclass_fields__[name].default)
+    for section_name, model in (("roi", ROIConfig), ("diagnostics", DiagnosticsConfig)):
+        section = document.get(section_name) or {}
+        for name, definition in model.model_fields.items():
+            key = f"{section_name}.{name}"
+            if key in EDITABLE_SECTIONS:
+                settings[key] = section.get(name, definition.default)
+    return settings
 
 
 class ConfigurationService:
@@ -95,6 +138,7 @@ class ConfigurationService:
                 source_bytes = self.configuration_path.read_bytes()
                 document = yaml.safe_load(source_bytes.decode("utf-8"))
                 settings = prepare_configuration_settings(document, self.configuration_directory)
+                settings = prepare_editable_settings(document, settings)
             except FileNotFoundError as error:
                 raise ConfigurationServiceError("未找到配置文件，请检查配置目录后重新读取。") from error
             except (OSError, UnicodeError) as error:
@@ -161,6 +205,31 @@ class ConfigurationService:
             if name == "camera_strobe_enabled" and value is not None and type(value) is not bool:
                 raise ConfigurationServiceError("频闪输出必须是开启、关闭或沿用设备。", name)
 
+            # 独立段落的开关只接受布尔值。
+            if (
+                name in ("roi.enabled", "diagnostics.enabled")
+                and type(value) is not bool
+            ):
+                raise ConfigurationServiceError(f"{name} 必须是布尔值。", name)
+
+            # 检查 SDK 路径文本。
+            if name == "mvs_development_directory":
+                if not isinstance(value, str) or not value.strip():
+                    raise ConfigurationServiceError("相机 SDK 路径必须是非空文本。", name)
+                if any(ord(character) < 32 for character in value):
+                    raise ConfigurationServiceError("相机 SDK 路径不能包含控制字符。", name)
+
+            # 未修改的字段不写回，保留缺省配置和原有路径。
+            baseline_value = self.settings.get(name)
+            if type(value) is type(baseline_value) and value == baseline_value:
+                continue
+
+            # 将独立段落的字段写回对应 YAML 段落。
+            if section_name in ("roi", "diagnostics"):
+                document[section_name] = deepcopy(document.get(section_name) or {})
+                document[section_name][name.split(".")[1]] = deepcopy(value)
+                continue
+
             # 保留原字段所属段落，未配置的新字段才使用固定业务段落。
             target_section = next(
                 (section for section in ("application", "camera", "ocr", "frequency", "machine", "io")
@@ -173,6 +242,19 @@ class ConfigurationService:
         # 只允许调整已有绑定或为实际机器补绑，不接受虚构机器编号。
         if "io_machine_channels" in draft:
             self.merge_channel_mapping(document, draft["io_machine_channels"], machines)
+
+        # 复用 OCR 段落校验，保留关闭 ROI 时的零尺寸及负坐标规则。
+        section_models = (("roi", ROIConfig), ("diagnostics", DiagnosticsConfig))
+        for section_name, model in section_models:
+            try:
+                model.model_validate(document.get(section_name) or {})
+            except ValidationError as error:
+                detail = error.errors()[0]
+                field_name = str(detail["loc"][0]) if detail["loc"] else "w"
+                raise ConfigurationServiceError(
+                    f"{section_name} 配置校验失败：{detail['msg']}",
+                    f"{section_name}.{field_name}",
+                ) from error
 
         # 校验合并后的完整运行配置。
         try:
@@ -198,7 +280,7 @@ class ConfigurationService:
             raise ConfigurationServiceError(f"配置校验失败：{message}", field) from error
         return (
             document,
-            settings,
+            prepare_editable_settings(document, settings),
         )
 
     def merge_channel_mapping(self, document: dict, mapping: object, machines: list[dict]) -> None:

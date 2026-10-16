@@ -31,7 +31,7 @@ interface ConfigField {
   label: string
   unit?: string
   nullable?: boolean
-  type: 'number' | 'text'
+  type: 'number' | 'text' | 'switch'
 }
 const groups: { name: string; icon: Component; tone: string; fields: ConfigField[] }[] = [
   {
@@ -47,6 +47,8 @@ const groups: { name: string; icon: Component; tone: string; fields: ConfigField
         type: 'number',
       },
       { key: 'camera_gain', label: '增益', nullable: true, type: 'number' },
+      { key: 'capture_window_ms', label: '采集时长', unit: 'ms', type: 'number' },
+      { key: 'capture_target_frame_count', label: '目标帧数', unit: '张', type: 'number' },
     ],
   },
   {
@@ -75,6 +77,7 @@ const groups: { name: string; icon: Component; tone: string; fields: ConfigField
     fields: [
       { key: 'ocr_result_timeout_ms', label: 'OCR 处理期限', type: 'number', unit: 'ms' },
       { key: 'max_cycle_open_ms', label: '周期期限', type: 'number', unit: 'ms' },
+      { key: 'diagnostics.enabled', label: 'OCR 诊断模式', type: 'switch' },
     ],
   },
 ]
@@ -103,7 +106,17 @@ const previewGroups = [
     action: '立即备份',
   },
 ]
+// ROI 坐标共用数字输入与异常值处理。
+const regionFields: ConfigField[] = [
+  { key: 'roi.x', label: '起始 X 坐标', type: 'number' },
+  { key: 'roi.y', label: '起始 Y 坐标', type: 'number' },
+  { key: 'roi.w', label: '区域宽度', type: 'number' },
+  { key: 'roi.h', label: '区域高度', type: 'number' },
+]
 const editable = new Set([
+  ...regionFields.map((field) => field.key),
+  'roi.enabled',
+  'mvs_development_directory',
   ...groups.flatMap((group) => group.fields.map((field) => field.key)),
   'io_machine_channels',
   // 隐藏的相机字段继续随草稿原样保留。
@@ -260,16 +273,13 @@ async function submit() {
   message.value = ''
   try {
     // 保存时提交草稿和读取到的版本，由后端完成完整校验。
-    const result = await api<{ settings: Configuration; revision?: string }>(
-      '/configuration',
-      {
-        method: 'PUT',
-        body: JSON.stringify({
-          settings: draft.value,
-          revision: revision.value,
-        }),
-      },
-    )
+    const result = await api<{ settings: Configuration; revision?: string }>('/configuration', {
+      method: 'PUT',
+      body: JSON.stringify({
+        settings: draft.value,
+        revision: revision.value,
+      }),
+    })
     // 用已保存配置重新建立草稿和修改比较内容。
     settings.value = result.settings
     revision.value = result.revision || revision.value
@@ -365,7 +375,21 @@ onActivated(() => {
                   : invalidFields.find((item) => item.field === field.key)?.message
               "
             >
+              <ElSwitch
+                v-if="field.type === 'switch'"
+                :id="field.key"
+                :model-value="draft[field.key] === true"
+                :aria-label="field.label"
+                :aria-invalid="fieldError === field.key"
+                @update:model-value="
+                  (value: string | number | boolean) => {
+                    draft[field.key] = value
+                    message = ''
+                  }
+                "
+              />
               <ElInput
+                v-else
                 :key="invalidFields.some((item) => item.field === field.key) ? 'text' : field.type"
                 :id="field.key"
                 :model-value="String(draft[field.key] ?? '')"
@@ -404,6 +428,60 @@ onActivated(() => {
             <ElFormItem v-if="group.action" class="preview-actions"
               ><ElButton>{{ group.action }}</ElButton></ElFormItem
             >
+          </section>
+          <section
+            class="panel configuration-section configuration-region"
+            aria-label="图像识别区域"
+          >
+            <div class="configuration-heading">
+              <ElIcon class="config-icon config-icon-purple" :size="19"><Camera /></ElIcon>
+              <h2>图像识别区域</h2>
+            </div>
+            <ElFormItem
+              label="启用识别区域"
+              for="roi.enabled"
+              :error="fieldError === 'roi.enabled' ? error : ''"
+            >
+              <ElSwitch
+                id="roi.enabled"
+                :model-value="draft['roi.enabled'] === true"
+                aria-label="启用识别区域"
+                @update:model-value="
+                  (value: string | number | boolean) => {
+                    draft['roi.enabled'] = value
+                    message = ''
+                  }
+                "
+              />
+            </ElFormItem>
+            <div class="region-fields">
+              <ElFormItem
+                v-for="field in regionFields"
+                :key="field.key"
+                :label="field.label"
+                :for="field.key"
+                :error="
+                  fieldError === field.key
+                    ? error
+                    : invalidFields.find((item) => item.field === field.key)?.message
+                "
+              >
+                <ElInput
+                  :id="field.key"
+                  :model-value="String(draft[field.key] ?? '')"
+                  :type="invalidFields.some((item) => item.field === field.key) ? 'text' : 'number'"
+                  step="1"
+                  :disabled="draft['roi.enabled'] !== true"
+                  :aria-invalid="
+                    fieldError === field.key ||
+                    invalidFields.some((item) => item.field === field.key)
+                  "
+                  @update:model-value="updateField(field, $event)"
+                >
+                  <template #suffix>px</template>
+                </ElInput>
+              </ElFormItem>
+            </div>
           </section>
           <section
             class="panel configuration-section configuration-channels"
@@ -459,6 +537,34 @@ onActivated(() => {
                 >
               </ElFormItem>
             </div>
+          </section>
+          <section
+            class="panel configuration-section configuration-environment"
+            aria-label="设备环境"
+          >
+            <div class="configuration-heading">
+              <ElIcon class="config-icon config-icon-green" :size="19"><Connection /></ElIcon>
+              <h2>设备环境</h2>
+            </div>
+            <ElFormItem
+              label="相机 SDK 路径"
+              for="mvs_development_directory"
+              :error="fieldError === 'mvs_development_directory' ? error : ''"
+            >
+              <ElInput
+                id="mvs_development_directory"
+                type="textarea"
+                :autosize="{ minRows: 1 }"
+                :model-value="String(draft.mvs_development_directory ?? '')"
+                :aria-invalid="fieldError === 'mvs_development_directory'"
+                @update:model-value="
+                  updateField(
+                    { key: 'mvs_development_directory', label: '相机 SDK 路径', type: 'text' },
+                    $event,
+                  )
+                "
+              />
+            </ElFormItem>
           </section>
           <ElCollapse class="panel readonly-section">
             <ElCollapseItem name="readonly">
@@ -553,6 +659,8 @@ onActivated(() => {
   padding: 18px;
   min-width: 0;
 }
+.configuration-region,
+.configuration-environment,
 .configuration-channels,
 .readonly-section {
   grid-column: 1 / -1;
@@ -601,6 +709,18 @@ onActivated(() => {
   line-height: 20px;
   padding-top: 10px;
   overflow-wrap: anywhere;
+}
+.region-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 16px;
+}
+.region-fields :deep(.el-form-item) {
+  margin-bottom: 0;
+}
+.configuration-environment :deep(textarea) {
+  overflow-wrap: anywhere;
+  resize: none;
 }
 .channel-list {
   display: grid;

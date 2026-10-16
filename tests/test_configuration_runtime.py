@@ -318,3 +318,177 @@ def test_configuration_validation_error_is_not_conflict_error(tmp_path: Path) ->
         assert error.field == "camera_gain"
     else:
         raise AssertionError("非法配置值应抛出 ConfigurationServiceError")
+
+
+def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
+    """验证新增字段写回所属段落，并传入运行模块的配置读取器。"""
+    from src.ocr_pipeline.config import load_config as load_ocr_configuration
+
+    create_configuration_file(tmp_path)
+    configuration_path = tmp_path / "config.yaml"
+    document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
+    document["roi"] = {
+        "enabled": True,
+        "x": 10,
+        "y": 20,
+        "w": 640,
+        "h": 240,
+        "reference_width": 1920,
+        "reference_height": 1080,
+        "scale_if_size_changes": True,
+    }
+    document["diagnostics"] = {"enabled": True, "future_option": "保留"}
+    document["custom_section"] = {"path": "../original", "value": 42}
+    configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    assert snapshot["settings"]["roi.x"] == 10
+    assert snapshot["settings"]["diagnostics.enabled"] is True
+    assert snapshot["settings"]["mvs_development_directory"] == "mvs"
+
+    # 修改新增字段，并保留所有未展示的配置。
+    draft = {
+        name: value
+        for name, value in snapshot["settings"].items()
+        if name in EDITABLE_SECTIONS
+    }
+    draft.update({
+        "capture_window_ms": 2000,
+        "capture_target_frame_count": 240,
+        "roi.enabled": False,
+        "roi.x": -10,
+        "diagnostics.enabled": False,
+    })
+    saved = service.save_configuration(
+        draft,
+        lambda: {"machines": [{"id": 1, "enabled": True}]},
+        expected_revision=snapshot["revision"],
+    )
+    expected = yaml.safe_load(yaml.safe_dump(document))
+    expected["camera"].update({
+        "capture_window_ms": 2000,
+        "capture_target_frame_count": 240,
+    })
+    expected["roi"].update({"enabled": False, "x": -10})
+    expected["diagnostics"]["enabled"] = False
+    assert yaml.safe_load(configuration_path.read_text(encoding="utf-8")) == expected
+    assert service.read_configuration() == saved
+
+    # 运行模块重新加载采集参数、ROI 和诊断开关。
+    configuration = load_config(tmp_path)
+    recognition = load_ocr_configuration(configuration_path)
+    assert configuration.capture_window_ms == 2000
+    assert configuration.capture_target_frame_count == 240
+    assert recognition.roi.enabled is False
+    assert recognition.roi.x == -10
+    assert recognition.roi.w == 640
+    assert recognition.diagnostics.enabled is False
+
+    # 修改 SDK 路径后按现有规则解析，其他路径仍保持原值。
+    service.save_configuration(
+        {"mvs_development_directory": "../新 SDK/Development"},
+        lambda: {"machines": [{"id": 1, "enabled": True}]},
+        expected_revision=saved["revision"],
+    )
+    configuration = load_config(tmp_path)
+    assert configuration.mvs_development_directory == (
+        tmp_path / "../新 SDK/Development"
+    ).resolve()
+    assert configuration.database_path == (tmp_path / "database.sqlite3").resolve()
+
+
+def test_extended_configuration_rejects_invalid_values_without_writing(tmp_path):
+    """验证非法类型和范围被拒绝，配置文件及读取基线保持不变。"""
+    import pytest
+
+    create_configuration_file(tmp_path)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    original_bytes = service.configuration_path.read_bytes()
+    invalid_drafts = [
+        {"capture_window_ms": 0},
+        {"capture_window_ms": True},
+        {"capture_target_frame_count": 1.5},
+        {"capture_target_frame_count": -1},
+        {"roi.x": "12"},
+        {"roi.y": False},
+        {"roi.w": None},
+        {"roi.h": 1.5},
+        {"roi.enabled": 1},
+        {"roi.enabled": True, "roi.w": 0, "roi.h": 100},
+        {"diagnostics.enabled": "false"},
+        {"mvs_development_directory": None},
+        {"mvs_development_directory": "   "},
+        {"mvs_development_directory": "sdk\x00path"},
+        {"roi.reference_width": 100},
+    ]
+
+    # 逐项提交非法草稿，核对原文件和服务基线。
+    for draft in invalid_drafts:
+        with pytest.raises(ConfigurationServiceError):
+            service.save_configuration(
+                draft,
+                lambda: {"machines": [{"id": 1, "enabled": True}]},
+                expected_revision=snapshot["revision"],
+            )
+        assert service.configuration_path.read_bytes() == original_bytes
+        assert service.read_configuration() == snapshot
+
+
+def test_configuration_response_includes_independent_section_fields(tmp_path):
+    """验证接口保留 ROI 和诊断字段以及原始 SDK 相对路径。"""
+    import json
+
+    from src.api.configuration_routes import make_configuration_response
+    from src.result import Result
+
+    create_configuration_file(tmp_path)
+    snapshot = ConfigurationService(tmp_path).read_configuration()
+    response = make_configuration_response(Result.ok(snapshot))
+    settings = json.loads(response.body)["data"]["settings"]
+    assert settings["roi.enabled"] is False
+    assert settings["roi.w"] == 0
+    assert settings["diagnostics.enabled"] is False
+    assert settings["capture_window_ms"] == 1000
+    assert settings["capture_target_frame_count"] == 120
+    assert settings["mvs_development_directory"] == "mvs"
+
+
+def test_runtime_guard_blocks_extended_configuration_save(tmp_path, monkeypatch):
+    """验证监测活动期间不写入配置，完全停止后允许保存。"""
+    from src.result import Result
+
+    create_configuration_file(tmp_path)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    original_bytes = service.configuration_path.read_bytes()
+    machine_reader = lambda: {"machines": [{"id": 1, "enabled": True}]}
+    host = RuntimeHost(tmp_path, machine_reader)
+
+    # 复用真实配置保存，只替换硬件锁和快照刷新。
+    def save_draft():
+        return Result.ok(service.save_configuration(
+            {"capture_target_frame_count": 240, "diagnostics.enabled": True},
+            machine_reader,
+            expected_revision=snapshot["revision"],
+        ))
+
+    async def refresh_machines():
+        return None
+
+    monkeypatch.setattr(host, "perform_locked_mutation", lambda operation: operation())
+    monkeypatch.setattr(host, "refresh_machines", refresh_machines)
+
+    # 启动、运行和停止清理均禁止保存。
+    async def check_monitoring_guard():
+        for status in ("starting", "running", "stopping"):
+            host.status = status
+            result = await host.run_mutation(save_draft)
+            assert result.success is False
+            assert service.configuration_path.read_bytes() == original_bytes
+        host.status = "stopped"
+        result = await host.run_mutation(save_draft)
+        assert result.success is True
+
+    asyncio.run(check_monitoring_guard())
+    assert load_config(tmp_path).capture_target_frame_count == 240
