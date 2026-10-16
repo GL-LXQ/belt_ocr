@@ -1,4 +1,5 @@
 import { getDescription } from '../testControls'
+import { getReviewField, setReviewField } from '../testControls'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
@@ -28,7 +29,7 @@ const initialRecord: CycleRecord = {
   machine_name: '一号皮带机',
   start_time: '2026-10-03T10:00:00Z',
   finish_time: '2026-10-03T10:00:05Z',
-  recognized_lines: ['ORIGINAL-1', 'ORIGINAL-2', 'ORIGINAL-3'],
+  recognized_lines: ['BATCH20261016G', '1234567A', '003', '45'],
   final_frequency_hz: 52.125,
   evidence_directory: '/test/evidence/<readonly>',
   needs_review: true,
@@ -222,7 +223,7 @@ describe('历史页布局还原', () => {
       '1',
       record.machine_name,
       formatDate(record.finish_time),
-      'ORIGINAL-1；ORIGINAL-2…',
+      'BATCH20261016G；1234567A…',
       '52.125 Hz',
       '待复核',
       '查看',
@@ -259,7 +260,7 @@ describe('历史页布局还原', () => {
     await flushPromises()
     await openRecord(wrapper)
     const dialog = wrapper.get('[role="dialog"]')
-    expect(dialog.get('header').text()).toBe('周期详情待复核')
+    expect(dialog.get('header').text()).toContain('周期详情')
     expect(dialog.find('[role="tablist"]').exists()).toBe(false)
     const body = dialog.get('.history-detail-scroll')
     expect(
@@ -280,10 +281,17 @@ describe('历史页布局还原', () => {
     expect(body.get('.history-original-result').text()).toContain(
       record.recognized_lines.join('\n'),
     )
-    expect(body.get('.history-reason-alert').text()).toBe(`复核原因：${record.review_reason}`)
-    expect((body.get('textarea').element as HTMLTextAreaElement).value).toBe(
-      record.recognized_lines.join('\n'),
-    )
+    // 复核原因与状态标签同在标题行内，概况区不再单独占一行。
+    expect(dialog.get('.history-detail-status').text()).toBe('待复核')
+    expect(dialog.get('.history-detail-reason').text()).toBe(`复核原因：${record.review_reason}`)
+    expect(body.find('.history-detail-reason').exists()).toBe(false)
+    // 正式识别文字按位数填入对应输入框，合格状态不显示提示。
+    expect(getReviewField(body, '>8位文字')).toBe('BATCH20261016G')
+    expect(getReviewField(body, '8位文字')).toBe('1234567A')
+    expect(getReviewField(body, '3位文字')).toBe('003')
+    expect(getReviewField(body, '2位文字')).toBe('45')
+    expect(body.findAll('.history-review-error')).toHaveLength(0)
+    expect(body.find('.history-review-summary').exists()).toBe(false)
     expect(body.find('.evidence-select-checkbox input').exists()).toBe(true)
     expect(dialog.findAll('.history-review-actions button').map((button) => button.text())).toEqual(
       ['完成复核'],
@@ -311,8 +319,8 @@ describe('历史页布局还原', () => {
         (reviewedLines ?? record.recognized_lines).join('\n') || '--',
       )
       expect(wrapper.get('.history-final-result').text()).toContain('已确认')
-      expect(wrapper.get('.history-reason-alert').text()).toBe(`复核原因：${record.review_reason}`)
-      expect(wrapper.find('textarea').exists()).toBe(false)
+      expect(wrapper.get('.history-detail-reason').text()).toBe(`复核原因：${record.review_reason}`)
+      expect(wrapper.find('.history-review-card').exists()).toBe(false)
       expect(wrapper.find('.history-review-actions').exists()).toBe(false)
       expect(getDescription(wrapper, '复核时间').text()).toBe(formatDate(record.reviewed_at))
     },
@@ -327,7 +335,7 @@ describe('历史页布局还原', () => {
     expect(wrapper.get('.history-original-result .history-result-text').text()).toBe('--')
     expect(getMetric(wrapper, '最终频率').text()).toBe('—')
     expect(wrapper.find('.history-final-result').exists()).toBe(false)
-    expect(wrapper.find('.history-reason-alert').exists()).toBe(false)
+    expect(wrapper.find('.history-detail-reason').exists()).toBe(false)
     expect(wrapper.find('.history-review-card').exists()).toBe(false)
   })
 
@@ -335,7 +343,6 @@ describe('历史页布局还原', () => {
     const defaultRespond = respond
     respond = (url, options) => {
       if (url.pathname === `${recordPath}/review`) {
-        const submitted = JSON.parse(options.body as string).edited_text
         record = {
           ...record,
           reviewed_at: '2026-10-03T11:00:00Z',
@@ -348,7 +355,7 @@ describe('历史页布局还原', () => {
     const wrapper = mountPage()
     await flushPromises()
     await openRecord(wrapper)
-    await wrapper.get('textarea').setValue('这个草稿不应提交')
+    await setReviewField(wrapper, '3位文字', '003')
     await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
     await confirmReview(wrapper)
     await flushPromises()
@@ -357,8 +364,11 @@ describe('历史页布局还原', () => {
         requests.find((request) => request.url.pathname.endsWith('/review'))!.options
           .body as string,
       ),
-    ).toEqual({ edited_text: '这个草稿不应提交', selected_image_ids: ['evidence-1'] })
-    expect(wrapper.find('textarea').exists()).toBe(false)
+    ).toEqual({
+      edited_text: 'BATCH20261016G\n1234567A\n003\n45',
+      selected_image_ids: ['evidence-1'],
+    })
+    expect(wrapper.find('.history-review-card').exists()).toBe(false)
     expect(wrapper.get('.history-final-result .history-result-text').text()).toBe(
       'SERVER-NORMALIZED',
     )
@@ -367,7 +377,7 @@ describe('历史页布局还原', () => {
     record = { ...initialRecord }
     await wrapper.get('.history-detail-actions button').trigger('click')
     await openRecord(wrapper)
-    await wrapper.get('textarea').setValue(' raw \n edited ')
+    await setReviewField(wrapper, '2位文字', ' 46 ')
     await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
     await confirmReview(wrapper)
     await flushPromises()
@@ -376,7 +386,10 @@ describe('历史页布局还原', () => {
         requests.filter((request) => request.url.pathname.endsWith('/review')).at(-1)!.options
           .body as string,
       ),
-    ).toEqual({ edited_text: ' raw \n edited ', selected_image_ids: ['evidence-1'] })
+    ).toEqual({
+      edited_text: 'BATCH20261016G\n1234567A\n003\n46',
+      selected_image_ids: ['evidence-1'],
+    })
     expect(wrapper.get('.history-final-result').text()).toContain('SERVER-NORMALIZED')
   })
 
@@ -406,7 +419,7 @@ describe('历史页布局还原', () => {
       .find((button) => button.text() === '取消')!
       .trigger('click')
     expect(requests.filter((request) => request.url.pathname.endsWith('/review'))).toHaveLength(0)
-    expect(wrapper.find('textarea').exists()).toBe(true)
+    expect(wrapper.find('.history-review-card').exists()).toBe(true)
     expect(
       (wrapper.get('.evidence-select-checkbox input').element as HTMLInputElement).checked,
     ).toBe(true)
@@ -457,7 +470,7 @@ describe('历史页布局还原', () => {
     const wrapper = mountPage()
     await flushPromises()
     await openRecord(wrapper)
-    await wrapper.get('textarea').setValue('未保存的文字')
+    await setReviewField(wrapper, '8位文字', '8765432A')
     await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
     expect(wrapper.findAll('[role="dialog"]')[1]!.text()).toContain('确认复核完成后')
     await confirmReview(wrapper)
@@ -467,7 +480,7 @@ describe('历史页布局还原', () => {
     )
     await flushPromises()
     expect(wrapper.get('.history-review-editor .el-alert--error').text()).toBe('保存失败')
-    expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('未保存的文字')
+    expect(getReviewField(wrapper, '8位文字')).toBe('8765432A')
     expect(
       wrapper
         .findAll('.history-review-actions button')
@@ -587,9 +600,9 @@ describe('历史页布局还原', () => {
     expect(wrapper.find('.el-alert--success').exists()).toBe(false)
     expect(wrapper.find('.history-review-editor .el-alert--error').exists()).toBe(false)
     if (outcome === '成功') {
-      expect(wrapper.find('textarea').exists()).toBe(false)
+      expect(wrapper.find('.history-review-card').exists()).toBe(false)
       expect(wrapper.get('.history-detail-status').text()).toBe('已复核')
-    } else expect(wrapper.find('textarea').exists()).toBe(true)
+    } else expect(wrapper.find('.history-review-card').exists()).toBe(true)
   })
 
   it('复制完整周期编号并保留可恢复的复制错误', async () => {
@@ -661,5 +674,109 @@ describe('历史页布局还原', () => {
     expect(source).toContain('<ElDescriptions')
     expect(source).toContain('<ElCollapse')
     expect(source).not.toMatch(/#[0-9a-fA-F]{6}\b/)
+  })
+})
+
+describe('人工复核位数输入', () => {
+  /**
+   * 读取某一位数标签下全部输入框的内容。
+   * Args: wrapper: 已打开详情的页面；label: 位数标签。
+   * Returns: string[] // 按输入框顺序排列的文字
+   */
+  function getReviewFields(wrapper: VueWrapper, label: string) {
+    return wrapper
+      .findAll(`input[aria-label="${label}"]`)
+      .map((input) => (input.element as HTMLInputElement).value)
+  }
+  /** 点击完成复核并确认，返回服务端收到的人工文字。 */
+  async function submitReview(wrapper: VueWrapper) {
+    const defaultRespond = respond
+    respond = (url) =>
+      url.pathname.endsWith('/review')
+        ? success({
+            retained_count: 1,
+            deleted_count: 0,
+            cleanup_failed_count: 0,
+            cleanup_pending: false,
+          })
+        : defaultRespond(url, {})
+    await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
+    await confirmReview(wrapper)
+    await flushPromises()
+    return JSON.parse(
+      requests.filter((request) => request.url.pathname.endsWith('/review')).at(-1)!.options
+        .body as string,
+    ).edited_text as string
+  }
+
+  it('OCR 文字按位数填入输入框，缺失的 2 位保持空白并立即提示', async () => {
+    record = {
+      ...record,
+      recognized_lines: ['BATCHPROD20261016G', '2926215C', '2926216C', '2926217C', '003'],
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    expect(getReviewField(wrapper, '>8位文字')).toBe('BATCHPROD20261016G')
+    expect(getReviewFields(wrapper, '8位文字')).toEqual(['2926215C', '2926216C', '2926217C'])
+    expect(getReviewField(wrapper, '3位文字')).toBe('003')
+    expect(getReviewField(wrapper, '2位文字')).toBe('')
+    expect(wrapper.text()).toContain('需要填写2位文字')
+    expect(wrapper.text()).toContain('共 6 条文字，已填写 5 条，请补全后完成复核。')
+  })
+
+  it('位数不合格时逐项提示，点击完成复核不进入确认也不提交', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    await setReviewField(wrapper, '>8位文字', 'SHORT')
+    await setReviewField(wrapper, '3位文字', '0034')
+    await setReviewField(wrapper, '2位文字', '4')
+    expect(wrapper.text()).toContain('>8位文字需要超过 8 位')
+    expect(wrapper.text()).toContain('3位文字需要正好 3 位')
+    expect(wrapper.text()).toContain('2位文字需要正好 2 位')
+    expect(wrapper.text()).toContain('存在位数不符合要求的文字，请核实后完成复核。')
+    await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
+    await flushPromises()
+    expect(requests.filter((request) => request.url.pathname.endsWith('/review'))).toHaveLength(0)
+    expect(wrapper.findAll('[role="dialog"]')).toHaveLength(1)
+  })
+
+  it('8 位文字逐条填写，新增行未填写时阻止提交', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    await wrapper.get('[aria-label="新增8位文字"]').trigger('click')
+    expect(getReviewFields(wrapper, '8位文字')).toEqual(['1234567A', ''])
+    expect(wrapper.text()).toContain('需要填写8位文字')
+    expect(wrapper.text()).toContain('共 5 条文字，已填写 4 条，请补全后完成复核。')
+
+    await setReviewField(wrapper, '8位文字', '7654321B', 1)
+    expect(wrapper.findAll('.history-review-error')).toHaveLength(0)
+    expect(wrapper.text()).not.toContain('请补全后完成复核')
+    expect(await submitReview(wrapper)).toBe('BATCH20261016G\n1234567A\n7654321B\n003\n45')
+  })
+
+  it('新增的 8 位文字可以删除，只剩一条时不再显示删除入口', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    await wrapper.get('[aria-label="新增8位文字"]').trigger('click')
+    expect(wrapper.findAll('[aria-label="删除该条8位文字"]')).toHaveLength(2)
+    await wrapper.findAll('[aria-label="删除该条8位文字"]')[1]!.trigger('click')
+    expect(getReviewFields(wrapper, '8位文字')).toEqual(['1234567A'])
+    expect(wrapper.findAll('[aria-label="删除该条8位文字"]')).toHaveLength(0)
+    expect(await submitReview(wrapper)).toBe('BATCH20261016G\n1234567A\n003\n45')
+  })
+
+  it('补齐 OCR 缺失的 2 位文字后可以完成复核', async () => {
+    record = { ...record, recognized_lines: ['BATCH20261016G', '1234567A', '003'] }
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    expect(wrapper.text()).toContain('共 4 条文字，已填写 3 条，请补全后完成复核。')
+    await setReviewField(wrapper, '2位文字', '45')
+    expect(wrapper.text()).not.toContain('需要填写2位文字')
+    expect(await submitReview(wrapper)).toBe('BATCH20261016G\n1234567A\n003\n45')
   })
 })

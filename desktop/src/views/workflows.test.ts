@@ -1,6 +1,7 @@
 import { ElOption } from 'element-plus'
 import { getDescription } from '../testControls'
 import { findSelect, updateFilter } from '../testControls'
+import { getReviewField, setReviewField } from '../testControls'
 import { AbnormalHandlingStatus } from '../lib/types'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, nextTick, ref, type Component } from 'vue'
@@ -103,7 +104,7 @@ function createRecord(cycleId: string, overrides: Partial<CycleRecord> = {}): Cy
     machine_name: '一号机',
     start_time: '2026-10-03T10:00:00Z',
     finish_time: '2026-10-03T10:00:05Z',
-    recognized_lines: [`ORIGINAL-${cycleId}`],
+    recognized_lines: ['BATCH20261016G', '1234567A', '003', '45'],
     final_frequency_hz: 52.5,
     evidence_directory: '/evidence',
     needs_review: true,
@@ -605,23 +606,19 @@ describe('历史页面工作流', () => {
     expect(requests.some((request) => request.url.pathname.endsWith('/evidence'))).toBe(true)
     await wrapper.get('.evidence-select-checkbox input').setValue(true)
 
-    await wrapper.get('textarea').setValue(' corrected \n second ')
+    await setReviewField(wrapper, '8位文字', ' 1234567A ')
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
     await wrapper.get('[aria-label="查看周期 review-1"]').trigger('click')
     await flushPromises()
-    expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe(
-      ' corrected \n second ',
-    )
+    expect(getReviewField(wrapper, '8位文字')).toBe(' 1234567A ')
     await wrapper.get('.evidence-select-checkbox input').setValue(true)
     await getButton(wrapper, '完成复核').trigger('click')
     await confirmReview(wrapper)
     await flushPromises()
     expect(wrapper.get('.history-review-editor .el-alert--error').text()).toContain('复核保存失败')
-    expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe(
-      ' corrected \n second ',
-    )
+    expect(getReviewField(wrapper, '8位文字')).toBe(' 1234567A ')
 
-    // 服务端接收原始草稿，前端不自行规范化复核结果。
+    // 提交时按 >8、8、3、2 位顺序拼接，并去掉每条文字的首尾空白。
     failSave = false
     await getButton(wrapper, '完成复核').trigger('click')
     await confirmReview(wrapper)
@@ -629,12 +626,12 @@ describe('历史页面工作流', () => {
     const reviewRequests = requests.filter((request) => request.url.pathname.endsWith('/review'))
     expect(reviewRequests).toHaveLength(2)
     expect(JSON.parse(reviewRequests[1].options.body as string)).toEqual({
-      edited_text: ' corrected \n second ',
+      edited_text: 'BATCH20261016G\n1234567A\n003\n45',
       selected_image_ids: ['evidence-1'],
     })
     expect(wrapper.text()).toContain('复核结果已保存。')
     expect(wrapper.text()).toContain('CORRECTED')
-    expect(wrapper.find('textarea').exists()).toBe(false)
+    expect(wrapper.find('.history-review-editor').exists()).toBe(false)
   })
 
   it('关闭并重开详情不覆盖用户主动清空的复核草稿', async () => {
@@ -649,11 +646,12 @@ describe('历史页面工作流', () => {
     await flushPromises()
     await wrapper.get('[aria-label="查看周期 blank-draft"]').trigger('click')
     await flushPromises()
-    await wrapper.get('textarea').setValue('')
+    await setReviewField(wrapper, '2位文字', '')
+    expect(wrapper.text()).toContain('需要填写2位文字')
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
     await wrapper.get('[aria-label="查看周期 blank-draft"]').trigger('click')
     await flushPromises()
-    expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('')
+    expect(getReviewField(wrapper, '2位文字')).toBe('')
   })
 })
 
@@ -713,7 +711,7 @@ describe('历史页面延迟读取与缓存', () => {
     await flushPromises()
     await wrapper.get('[aria-label="查看周期 cached-review"]').trigger('click')
     await flushPromises()
-    await wrapper.get('textarea').setValue('待核实的草稿')
+    await setReviewField(wrapper, '>8位文字', 'DRAFT20261016X')
     showHistory.value = false
     await flushPromises()
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
@@ -723,7 +721,7 @@ describe('历史页面延迟读取与缓存', () => {
     expect(requests.filter((request) => request.url.pathname === '/api/v1/records')).toHaveLength(2)
     await wrapper.get('[aria-label="查看周期 cached-review"]').trigger('click')
     await flushPromises()
-    expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('待核实的草稿')
+    expect(getReviewField(wrapper, '>8位文字')).toBe('DRAFT20261016X')
     expect(
       requests.filter((request) => request.url.pathname === '/api/v1/records/cached-review'),
     ).toHaveLength(2)

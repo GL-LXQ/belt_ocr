@@ -14,6 +14,8 @@ import {
   Document,
   EditPen,
   Loading,
+  Minus,
+  Plus,
   Postcard,
   View,
   WarningFilled,
@@ -52,7 +54,15 @@ const {
 const selectedId = ref('')
 const detail = useRequest<{ record: CycleRecord | null }>()
 const record = computed(() => detail.data.value?.record)
-const drafts = reactive<Record<string, { text: string; initialized: boolean }>>({})
+/** 人工复核按位数分区保存的输入草稿。 */
+interface ReviewDraft {
+  longText: string
+  eightTexts: string[]
+  threeText: string
+  twoText: string
+  initialized: boolean
+}
+const drafts = reactive<Record<string, ReviewDraft>>({})
 const saving = ref(false)
 const refreshingReview = ref(false)
 const saveError = ref('')
@@ -74,9 +84,33 @@ const ocrCopying = ref(false)
 const draft = computed(() => drafts[selectedId.value])
 const pending = computed(() => record.value && reviewStatus(record.value) === 'pending')
 const retainedCount = computed(() => selectedEvidenceImageIds.value.length)
-const reviewLineCount = computed(() =>
-  draft.value ? draft.value.text.split('\n').filter((line) => line.trim()).length : 0,
+// 草稿未就绪时返回空提示，模板可以直接按字段读取。
+const reviewErrors = computed(() =>
+  draft.value
+    ? reviewFieldErrors(draft.value)
+    : { longText: '', eightTexts: [] as string[], threeText: '', twoText: '' },
 )
+const reviewIsValid = computed(() => {
+  const errors = reviewErrors.value
+  return Boolean(
+    draft.value &&
+    !errors.longText &&
+    !errors.threeText &&
+    !errors.twoText &&
+    errors.eightTexts.length &&
+    errors.eightTexts.every((message) => !message),
+  )
+})
+// 位数不合格时给出一句汇总提示，全部合格时不显示。
+const reviewSummary = computed(() => {
+  const current = draft.value
+  if (!current || reviewIsValid.value) return ''
+  const fields = [current.longText, ...current.eightTexts, current.threeText, current.twoText]
+  const filledCount = fields.filter((field) => field.trim()).length
+  return filledCount < fields.length
+    ? `共 ${fields.length} 条文字，已填写 ${filledCount} 条，请补全后完成复核。`
+    : '存在位数不符合要求的文字，请核实后完成复核。'
+})
 const evidenceReady = computed(
   () =>
     evidenceState.value === 'available' && evidenceCount.value != null && evidenceCount.value > 0,
@@ -86,6 +120,85 @@ const { resultsContainer } = usePagedTableRowHeight(historyRowCount, revision, '
 
 function getTextLengthLabel(length: string) {
   return textLengthOptions.find((option) => option.value === length)?.label ?? `${length} 位`
+}
+/**
+ * 检查一条复核文字的位数。
+ * Args:
+ *   value: 输入内容；label: 位数标签；lengthHint: 位数要求说明；isCorrectLength: 位数是否合格。
+ * Returns:
+ *   '' // 内容合格，不需要提示
+ *   '需要填写2位文字' // 内容为空
+ *   '2位文字需要正好 2 位' // 有内容但位数不合格
+ */
+function reviewTextError(
+  value: string,
+  label: string,
+  lengthHint: string,
+  isCorrectLength: (length: number) => boolean,
+) {
+  const text = value.trim()
+  if (!text) return `需要填写${label}`
+  return isCorrectLength(text.length) ? '' : `${label}需要${lengthHint}`
+}
+/**
+ * 按位数规则检查复核草稿的每个输入框。
+ * Args: value: 当前周期的复核草稿。
+ * Returns:
+ *   { longText: '', eightTexts: ['', ''], threeText: '', twoText: '' } // 全部合格，没有提示
+ *   { longText: '', eightTexts: ['', '需要填写8位文字'], ... } // 与输入框逐项对应的提示文字
+ */
+function reviewFieldErrors(value: ReviewDraft) {
+  return {
+    longText: reviewTextError(value.longText, '>8位文字', '超过 8 位', (length) => length > 8),
+    eightTexts: value.eightTexts.map((text) =>
+      reviewTextError(text, '8位文字', '正好 8 位', (length) => length === 8),
+    ),
+    threeText: reviewTextError(value.threeText, '3位文字', '正好 3 位', (length) => length === 3),
+    twoText: reviewTextError(value.twoText, '2位文字', '正好 2 位', (length) => length === 2),
+  }
+}
+/**
+ * 建立尚未填入识别文字的复核草稿。
+ * Args: 无。
+ * Returns:
+ *   ReviewDraft // initialized 为 false，等待详情读取后填入文字
+ */
+function createEmptyReviewDraft(): ReviewDraft {
+  return { longText: '', eightTexts: [''], threeText: '', twoText: '', initialized: false }
+}
+/**
+ * 把已有文字按位数分到各输入区域。
+ * Args: lines: 待复核周期的正式识别文字。
+ * Returns:
+ *   ReviewDraft // 每个位数区域已填充，8 位至少保留一条输入框
+ */
+function createReviewDraft(lines: string[]): ReviewDraft {
+  const value: ReviewDraft = {
+    longText: '',
+    eightTexts: [],
+    threeText: '',
+    twoText: '',
+    initialized: true,
+  }
+  lines.forEach((line) => {
+    // 单条区域只接住第一条文字，其余文字落到 8 位区域等待人工修正。
+    if (line.length > 8 && !value.longText) value.longText = line
+    else if (line.length === 3 && !value.threeText) value.threeText = line
+    else if (line.length === 2 && !value.twoText) value.twoText = line
+    else value.eightTexts.push(line)
+  })
+  if (!value.eightTexts.length) value.eightTexts.push('')
+  return value
+}
+/**
+ * 按 >8、8、3、2 位顺序拼接复核文字。
+ * Args: value: 当前周期的复核草稿。
+ * Returns: 'LONGTEXT\n1234567A\n123\n45' // 与后端多行解析一致的提交文字
+ */
+function reviewDraftText(value: ReviewDraft) {
+  return [value.longText, ...value.eightTexts, value.threeText, value.twoText]
+    .map((field) => field.trim())
+    .join('\n')
 }
 
 // 整理已提交的文字、机器、复核、日期和匹配条件标签。
@@ -217,20 +330,33 @@ watch(selectedId, (id) => {
     selectedEvidenceImageIds.value = []
     evidenceCount.value = null
     evidenceState.value = ''
-    drafts[id] ??= { text: '', initialized: false }
+    drafts[id] ??= createEmptyReviewDraft()
     void readDetail()
   }
 })
 watch(record, (value) => {
   // 每条记录只初始化一次草稿，重新打开时保留用户编辑。
   if (value && drafts[value.cycle_id] && !drafts[value.cycle_id].initialized) {
-    drafts[value.cycle_id].text = effectiveLines(value).join('\n')
-    drafts[value.cycle_id].initialized = true
+    drafts[value.cycle_id] = createReviewDraft(effectiveLines(value))
   }
 })
+/** 在 8 位文字区域追加一条空白输入。 */
+function addEightTextRow() {
+  draft.value?.eightTexts.push('')
+}
+/**
+ * 删除一条 8 位文字输入。
+ * Args: index: 待删除的输入行序号。
+ * Returns: 无
+ */
+function removeEightTextRow(index: number) {
+  draft.value?.eightTexts.splice(index, 1)
+}
 /** 打开最终复核确认弹窗，并固定当前文字和图片选择。 */
 function openReviewConfirmation() {
   if (!record.value || !draft.value || !pending.value || saving.value) return
+  // 位数校验未通过时不进入确认流程，提示已经逐项显示在输入框附近。
+  if (!reviewIsValid.value) return
   if (!evidenceReady.value) {
     saveError.value = '证据图片列表尚未成功加载，无法完成复核。'
     return
@@ -239,7 +365,7 @@ function openReviewConfirmation() {
     saveError.value = '请至少选择一张留存证据图片。'
     return
   }
-  confirmText.value = draft.value.text
+  confirmText.value = reviewDraftText(draft.value)
   confirmSelectedImageIds.value = [...selectedEvidenceImageIds.value]
   confirmVisible.value = true
 }
@@ -250,6 +376,11 @@ function openReviewConfirmation() {
  */
 async function completeReview() {
   if (!record.value || !pending.value || saving.value || !confirmVisible.value) return
+  // 提交前再完整校验一次位数，草稿不合格时不发送请求。
+  if (!reviewIsValid.value) {
+    confirmVisible.value = false
+    return
+  }
   const id = record.value.cycle_id
   const currentDetail = detailSequence
   const editedText = confirmText.value
@@ -528,7 +659,7 @@ async function copyOcrText() {
       @update:model-value="!$event && (selectedId = '')"
     >
       <template #header="{ titleId, titleClass }"
-        ><div class="dialog-heading">
+        ><div class="dialog-heading history-detail-heading">
           <h2 :id="titleId" :class="titleClass">周期详情</h2>
           <ElTag
             disable-transitions
@@ -543,6 +674,15 @@ async function copyOcrText() {
             "
             >{{ reviewLabels[reviewStatus(record)] }}</ElTag
           >
+          <!-- 复核原因贴在标题行右端，过长时省略并用 title 保留完整内容。 -->
+          <p
+            v-if="record && record.needs_review"
+            class="history-detail-reason"
+            :title="`复核原因：${record.review_reason || '--'}`"
+          >
+            <ElIcon :size="14"><WarningFilled /></ElIcon>
+            <span>复核原因：{{ record.review_reason || '--' }}</span>
+          </p>
         </div>
       </template>
       <div class="history-detail-scroll" :aria-busy="detail.loading.value">
@@ -610,14 +750,6 @@ async function copyOcrText() {
                 </div>
               </div>
             </div>
-            <ElAlert
-              v-if="record.needs_review"
-              type="warning"
-              :closable="false"
-              show-icon
-              class="history-reason-alert"
-              :title="`复核原因：${record.review_reason || '--'}`"
-            />
           </section>
           <div class="history-detail-columns">
             <EvidenceViewer
@@ -677,24 +809,129 @@ async function copyOcrText() {
                     >
                     <span class="history-review-hint">可修改</span>
                   </div>
-                  <ElInput
-                    type="textarea"
-                    :rows="6"
-                    id="history-review-text"
-                    v-model="draft.text"
-                    :disabled="saving"
-                    spellcheck="false"
-                    placeholder="输入已核实的文字"
-                  />
-                  <div class="history-review-counter">
-                    <span>每行一条，可根据证据图片修正。</span>
-                    <span>{{ reviewLineCount }} 行</span>
+                  <div class="history-review-field">
+                    <label class="history-review-label" for="history-review-long-text"
+                      >&gt;8位文字</label
+                    >
+                    <div class="history-review-controls">
+                      <ElInput
+                        id="history-review-long-text"
+                        v-model="draft.longText"
+                        aria-label=">8位文字"
+                        :class="reviewErrors.longText ? 'history-review-invalid' : ''"
+                        :disabled="saving"
+                        placeholder="请输入>8位文字"
+                        spellcheck="false"
+                      >
+                        <template v-if="reviewErrors.longText" #suffix>
+                          <ElIcon class="history-review-invalid-icon"><WarningFilled /></ElIcon>
+                        </template>
+                      </ElInput>
+                      <p v-if="reviewErrors.longText" class="history-review-error" role="alert">
+                        {{ reviewErrors.longText }}
+                      </p>
+                    </div>
+                  </div>
+                  <div class="history-review-field">
+                    <span class="history-review-label">8位文字</span>
+                    <div class="history-review-controls">
+                      <template v-for="(eightText, index) in draft.eightTexts" :key="index">
+                        <div class="history-review-line">
+                          <ElInput
+                            v-model="draft.eightTexts[index]"
+                            aria-label="8位文字"
+                            :class="reviewErrors.eightTexts[index] ? 'history-review-invalid' : ''"
+                            :disabled="saving"
+                            placeholder="请输入8位文字"
+                            spellcheck="false"
+                          >
+                            <template v-if="reviewErrors.eightTexts[index]" #suffix>
+                              <ElIcon class="history-review-invalid-icon"><WarningFilled /></ElIcon>
+                            </template>
+                          </ElInput>
+                          <button
+                            v-if="draft.eightTexts.length > 1"
+                            class="history-review-remove"
+                            type="button"
+                            aria-label="删除该条8位文字"
+                            :disabled="saving"
+                            @click="removeEightTextRow(index)"
+                          >
+                            <ElIcon :size="14"><Minus /></ElIcon>
+                          </button>
+                        </div>
+                        <p
+                          v-if="reviewErrors.eightTexts[index]"
+                          class="history-review-error"
+                          role="alert"
+                        >
+                          {{ reviewErrors.eightTexts[index] }}
+                        </p>
+                      </template>
+                      <button
+                        class="history-review-add"
+                        type="button"
+                        aria-label="新增8位文字"
+                        :disabled="saving"
+                        @click="addEightTextRow"
+                      >
+                        <ElIcon :size="16"><Plus /></ElIcon>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="history-review-field">
+                    <label class="history-review-label" for="history-review-three-text"
+                      >3位文字</label
+                    >
+                    <div class="history-review-controls">
+                      <ElInput
+                        id="history-review-three-text"
+                        v-model="draft.threeText"
+                        aria-label="3位文字"
+                        :class="reviewErrors.threeText ? 'history-review-invalid' : ''"
+                        :disabled="saving"
+                        placeholder="请输入3位文字"
+                        spellcheck="false"
+                      >
+                        <template v-if="reviewErrors.threeText" #suffix>
+                          <ElIcon class="history-review-invalid-icon"><WarningFilled /></ElIcon>
+                        </template>
+                      </ElInput>
+                      <p v-if="reviewErrors.threeText" class="history-review-error" role="alert">
+                        {{ reviewErrors.threeText }}
+                      </p>
+                    </div>
+                  </div>
+                  <div class="history-review-field">
+                    <label class="history-review-label" for="history-review-two-text"
+                      >2位文字</label
+                    >
+                    <div class="history-review-controls">
+                      <ElInput
+                        id="history-review-two-text"
+                        v-model="draft.twoText"
+                        aria-label="2位文字"
+                        :class="reviewErrors.twoText ? 'history-review-invalid' : ''"
+                        :disabled="saving"
+                        placeholder="请输入2位文字"
+                        spellcheck="false"
+                      >
+                        <template v-if="reviewErrors.twoText" #suffix>
+                          <ElIcon class="history-review-invalid-icon"><WarningFilled /></ElIcon>
+                        </template>
+                      </ElInput>
+                      <p v-if="reviewErrors.twoText" class="history-review-error" role="alert">
+                        {{ reviewErrors.twoText }}
+                      </p>
+                    </div>
                   </div>
                   <ElAlert
+                    v-if="reviewSummary"
+                    class="history-review-summary"
                     type="info"
                     :closable="false"
                     show-icon
-                    title="完成复核时，必须至少选择一张证据图片。未选中的图片将在确认后删除。"
+                    :title="reviewSummary"
                   />
                   <ElAlert
                     type="error"
@@ -980,12 +1217,31 @@ async function copyOcrText() {
   overflow-wrap: anywhere;
   white-space: normal;
 }
-.history-reason-alert {
-  margin-top: 12px;
+/* 标题行铺满可用宽度，复核原因靠右显示。 */
+.history-detail-heading {
+  flex: 1;
+  min-width: 0;
 }
-.history-reason-alert :deep(.el-alert__title) {
-  font-size: 13px;
-  font-weight: 500;
+.history-detail-reason {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0 0 0 auto;
+  padding: 4px 10px;
+  border-radius: 999px;
+  color: var(--el-color-warning-dark-2);
+  background: var(--el-color-warning-light-9);
+  font-size: 12px;
+  font-weight: 400;
+}
+.history-detail-reason .el-icon {
+  flex: none;
+}
+.history-detail-reason span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .history-detail-metric .history-detail-frequency {
   color: var(--el-color-primary);
@@ -1045,16 +1301,75 @@ async function copyOcrText() {
   flex-direction: column;
   gap: 10px;
 }
-.history-review-editor :deep(textarea) {
-  min-height: 132px;
-  line-height: 1.8;
+/* 位数标签占固定一列，各类输入框左边缘严格对齐。 */
+.history-review-field {
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr);
+  column-gap: 10px;
 }
-.history-review-counter {
+.history-review-label {
+  color: var(--el-text-color-regular);
+  font-size: 13px;
+  line-height: 32px;
+}
+.history-review-controls {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.history-review-line {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+}
+.history-review-line .el-input {
+  flex: 1;
+  min-width: 0;
+}
+.history-review-add,
+.history-review-remove {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  color: var(--el-color-primary);
+  background: transparent;
+  cursor: pointer;
+}
+.history-review-add {
+  width: 26px;
+  height: 26px;
+}
+.history-review-remove {
+  flex: none;
+  width: 24px;
+  height: 24px;
   color: var(--el-text-color-secondary);
+}
+.history-review-add:hover,
+.history-review-remove:hover {
+  background: var(--el-color-primary-light-9);
+}
+.history-review-remove:hover {
+  color: var(--el-color-danger);
+}
+.history-review-add:focus-visible,
+.history-review-remove:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: 1px;
+}
+.history-review-invalid :deep(.el-input__wrapper) {
+  box-shadow: 0 0 0 1px var(--el-color-danger) inset;
+}
+.history-review-invalid-icon {
+  color: var(--el-color-danger);
+}
+.history-review-error {
+  margin: -4px 0 0;
+  color: var(--el-color-danger);
   font-size: 12px;
 }
 /* 更多信息折叠行把复制按钮贴到行尾。 */

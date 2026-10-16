@@ -64,7 +64,7 @@ def test_review_keeps_multiple_or_all_selected_images(tmp_path: Path) -> None:
     evidence = EvidenceService(service)
     selected = [image.image_id for image in evidence.list_files("cycle-1")[0][:2]]
 
-    result = service.complete_review("cycle-1", "FINAL", selected)
+    result = service.complete_review("cycle-1", "BATCH20261016G\n1234567A\n003\n45", selected)
 
     assert result["retained_count"] == 2
     assert {path.name for path in directory.iterdir()} == {"1.jpg", "2.jpg"}
@@ -160,7 +160,11 @@ def test_completed_review_cannot_be_submitted_again_and_old_record_is_not_cleane
     service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")])
 
     with pytest.raises(CycleReviewAlreadyCompletedError):
-        service.complete_review("cycle-1", "CHANGED", [get_image_id(service, "2.jpg")])
+        service.complete_review(
+            "cycle-1",
+            "BATCH20261016G\n1234567A\n003\n45",
+            [get_image_id(service, "2.jpg")],
+        )
 
     old_service, old_directory = create_review_service(tmp_path / "old")
     add_images(old_directory, "1.jpg", "2.jpg")

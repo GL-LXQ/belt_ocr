@@ -48,3 +48,43 @@ export function getDescription(
   const field = wrapper.findAll('.el-descriptions__label').find((item) => item.text() === label)!
   return new DOMWrapper(field.element.nextElementSibling!)
 }
+/**
+ * 查找人工复核的位数输入框。
+ * Args: wrapper: 页面或详情包装器；label: 位数标签；index: 同一标签下的第几条输入。
+ * Returns:
+ *   DOMWrapper // 对应的输入框节点
+ */
+function getReviewInput(
+  wrapper: { findAll(selector: string): DOMWrapper<Element>[] },
+  label: string,
+  index: number,
+) {
+  const input = wrapper.findAll(`input[aria-label="${label}"]`)[index]
+  if (!input) throw new Error(`找不到复核输入框：${label} 第 ${index + 1} 条`)
+  return input
+}
+/**
+ * 填写人工复核输入框。
+ * Args: wrapper: 页面或详情包装器；label: 位数标签；value: 输入内容；index: 同一标签下的第几条输入。
+ * Returns: Promise<void> // 复核草稿已更新
+ */
+export async function setReviewField(
+  wrapper: { findAll(selector: string): DOMWrapper<Element>[] },
+  label: string,
+  value: string,
+  index = 0,
+) {
+  await getReviewInput(wrapper, label, index).setValue(value)
+}
+/**
+ * 读取人工复核输入框的内容。
+ * Args: wrapper: 页面或详情包装器；label: 位数标签；index: 同一标签下的第几条输入。
+ * Returns: '1234567A' // 输入框当前文字
+ */
+export function getReviewField(
+  wrapper: { findAll(selector: string): DOMWrapper<Element>[] },
+  label: string,
+  index = 0,
+) {
+  return (getReviewInput(wrapper, label, index).element as HTMLInputElement).value
+}

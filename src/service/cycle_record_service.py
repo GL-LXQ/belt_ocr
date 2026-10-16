@@ -13,6 +13,47 @@ from src.exceptions import CycleRecordServiceError, CycleReviewAlreadyCompletedE
 logger = logging.getLogger(__name__)
 
 
+def validate_reviewed_line_lengths(reviewed_lines: list[str]) -> None:
+    """按 >8、8、3、2 位四个类别检查人工复核文字的位数，位数不合格时抛出可展示提示。
+
+    Args:
+        reviewed_lines: 已去除空白并转为大写的复核文字。
+
+    Returns:
+        返回示例：
+            None  # 位数合格，可以保存
+    """
+    # 按位数把复核文字分组，位数落在四类之外的单独收集。
+    long_lines = [line for line in reviewed_lines if len(line) > 8]
+    eight_lines = [line for line in reviewed_lines if len(line) == 8]
+    three_lines = [line for line in reviewed_lines if len(line) == 3]
+    two_lines = [line for line in reviewed_lines if len(line) == 2]
+    invalid_lines = [
+        line
+        for line in reviewed_lines
+        if len(line) not in (8, 3, 2) and len(line) < 8
+    ]
+
+    # 汇总每个位数类别的缺陷，一次性提示操作人员。
+    problems: list[str] = []
+    if len(long_lines) != 1:
+        problems.append(f">8 位文字需要 1 条，当前 {len(long_lines)} 条")
+    if not eight_lines:
+        problems.append("缺少 8 位文字")
+    if len(three_lines) != 1:
+        problems.append(f"3 位文字需要 1 条，当前 {len(three_lines)} 条")
+    if len(two_lines) != 1:
+        problems.append(f"2 位文字需要 1 条，当前 {len(two_lines)} 条")
+    if invalid_lines:
+        problems.append("存在位数不合格的文字：" + "、".join(invalid_lines))
+
+    # 位数不合格时拒绝保存。
+    if problems:
+        raise CycleRecordServiceError(
+            "人工复核文字位数不正确，请核实：" + "；".join(problems) + "。"
+        )
+
+
 class CycleRecordService:
     """提供周期记录查询、统计和人工复核操作。"""
 
@@ -390,6 +431,9 @@ class CycleRecordService:
             # 拒绝没有有效文字的人工结果。
             if not recognized_lines:
                 raise CycleRecordServiceError("人工复核结果至少需要一条有效文字。")
+
+            # 校验人工文字的位数，避免错误数据入库。
+            validate_reviewed_line_lengths(recognized_lines)
 
             # 将人工文字整理为 JSON。
             reviewed_lines = json.dumps(tuple(recognized_lines), ensure_ascii=False)
