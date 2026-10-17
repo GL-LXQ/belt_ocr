@@ -71,21 +71,26 @@ io:
     '2': 1
     '3': 2
     '4': 3
+
+# 日志配置
 logging:
-  log_level: DEBUG
-  frame_debug: false
+  log_level: DEBUG    # INFO（正式生产推荐）、DEBUG（开发排查）、WARNING、ERROR、CRITICAL
+
 roi:
-  enabled: true
+  enabled: true   # 是否裁剪ROI区域，false 表示使用整张图。
   x: 0
   y: 450
   w: 1280
   h: 224
-  reference_width: null
-  reference_height: null
-  resize_to_reference: false
-  scale_if_size_changes: false
+  reference_width: null    # 设置 ROI 坐标时使用的参考图片宽度；null 表示未指定参考尺寸。
+  reference_height: null    # 设置 ROI 坐标时使用的参考图片高度；null 表示未指定参考尺寸。
+  resize_to_reference: false    # 是否先把整张图片缩放到参考尺寸，再按 x/y/w/h 裁剪。
+  scale_if_size_changes: false    # 图片尺寸与参考尺寸不同时，是否按比例换算 ROI 坐标；需要先设置参考宽高。
+
+# OCR 前的图像增强
 preprocess:
-  enabled: true
+  enabled: true    # 是否开启图像增强
+  # 各步骤中的 enabled=false 表示跳过该步。
   steps:
   - type: tophat
     enabled: true
@@ -123,34 +128,26 @@ preprocess:
     enabled: true
     kernel_size: 21
     shape: rect
-  debug:
-    save_images: false
-    output_dir: ./debug
+
+# 把位置接近的文字行分到同一个文字块（block）
 grouping:
-  horizontal_overlap_ratio: 0.3
-  center_x_tolerance_ratio: 0.45
-  max_vertical_gap_ratio: 1.8
-  min_lines_per_block: 1
+  horizontal_overlap_ratio: 0.3    # 两行文字的水平重叠比例达到此值，可认为水平位置接近。
+  center_x_tolerance_ratio: 0.45    # 两行中心的水平偏差上限，相对较宽文字行的宽度计算；满足它也可分到同块。
+  max_vertical_gap_ratio: 1.8    # 两行之间允许的最大竖直间距，相对两行中较大的行高计算。
+  min_lines_per_block: 1    # 一个文字块至少需要多少行；1 表示单独一行也保留。
+
+# 对 OCR 已识别出的文字行做基础过滤
 filters:
-  min_confidence: 0.0
-  discard_edge_lines: false
-  edge_margin_px: 3
+  min_confidence: 0.0    # 识别置信度下限；0.0 表示不因置信度低而丢弃文字行。
+  discard_edge_lines: false    # 是否丢弃检测框接近 ROI 边缘的文字行；false 表示保留
+  edge_margin_px: 3    # 边缘判断的距离，单位像素；只有 discard_edge_lines=true 时起作用。
   edge_sides:
   - left
   - right
   - top
   - bottom
-  strip_text: true
-output:
-  save_json: true
-  output_dir: ./output
-  ensure_ascii: false
-  indent: 2
-security:
-  allowed_roots: []
-server:
-  host: 127.0.0.1
-  port: 8000
-  log_level: info
+  strip_text: true    # 是否去掉每行识别文字开头和结尾的空白字符。
+
+# 正常监测过程的 OCR 逐帧诊断
 diagnostics:
-  enabled: false
+  enabled: false     # true 开启详细逐帧诊断日志；false 关闭，正常生产建议关闭。
