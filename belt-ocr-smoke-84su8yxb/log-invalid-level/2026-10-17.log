@@ -1,0 +1,4 @@
+2026-10-17 10:18:47 INFO logging_config 【系统】已启用正式运行日志，目录：D:\develop\my-projects\belt_ocr\belt-ocr-smoke-84su8yxb\log-invalid-level
+2026-10-17 10:18:47 INFO error 【系统】Started server process [5340]
+2026-10-17 10:18:47 INFO error 【系统】Waiting for application startup.
+2026-10-17 10:18:48 INFO error 【系统】Application startup complete.

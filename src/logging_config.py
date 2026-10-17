@@ -15,6 +15,16 @@ import traceback
 from collections.abc import Iterable
 
 
+# 正式运行日志支持的级别名称，统一按大写比较。
+SUPPORTED_LOG_LEVELS = {
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "WARNING": logging.WARNING,
+    "ERROR": logging.ERROR,
+    "CRITICAL": logging.CRITICAL,
+}
+
+
 def format_log_prefix(machine_id=None, cycle_id=None, scope="系统") -> str:
     """根据当前日志携带的身份生成短标识。
 
@@ -517,8 +527,8 @@ class _MarkDiagnosticTimingFilter(logging.Filter):
 def configure_runtime_logging(
     log_directory: Path,
     additional_handlers: Iterable[logging.Handler] = (),
-    log_level: int | str | None = None,
-    configuration_log_level: int | str | None = None,
+    log_level: str | None = None,
+    configuration_log_level: str | None = None,
 ) -> DailyLogHandler:
     """配置正式日志、详细日志和控制台，同一目录只添加一次。
 
@@ -532,9 +542,16 @@ def configure_runtime_logging(
         DailyLogHandler(...)  # 已接入根 logger 队列的正式文件处理器
     """
     # 按命令行、环境变量、配置文件和默认值的顺序确定日志级别。
-    configured_level = log_level or os.environ.get("BELTVISION_LOG_LEVEL") or configuration_log_level or "INFO"
-    normalized_level = logging.getLevelName(str(configured_level).upper())
-    if not isinstance(normalized_level, int):
+    configured_level = log_level
+    if configured_level is None:
+        configured_level = os.environ.get("BELTVISION_LOG_LEVEL")
+    if configured_level is None:
+        configured_level = configuration_log_level
+    if configured_level is None:
+        configured_level = "INFO"
+    # 只接受五种标准级别名，false、0 等非法取值直接报错。
+    normalized_level = SUPPORTED_LOG_LEVELS.get(str(configured_level).upper())
+    if normalized_level is None:
         raise ValueError(f"不支持的日志级别：{configured_level}，可选值：DEBUG、INFO、WARNING、ERROR、CRITICAL。")
     debug_enabled = normalized_level <= logging.DEBUG or os.environ.get("BELTVISION_LOG_DEBUG", "").lower() in {
         "1", "true", "yes",
@@ -637,7 +654,7 @@ def configure_runtime_logging(
 
 
 def configure_ocr_frame_debug(enabled: bool) -> None:
-    """独立切换 OCR 逐帧日志，不修改正式日志接收级别。
+    """独立切换 OCR 逐帧日志，不降低业务日志已确定的接收级别。
 
     Args:
         enabled: 是否开启 OCR 逐帧调试日志。
@@ -645,12 +662,15 @@ def configure_ocr_frame_debug(enabled: bool) -> None:
     Returns:
         None  # 逐帧日志器已按开关设置级别
     """
-    logger = logging.getLogger("src.text_recognizer")
     ordinary_debug_enabled = os.environ.get("BELTVISION_LOG_DEBUG", "").lower() in {
         "1", "true", "yes",
     }
-    logger.setLevel(logging.DEBUG if enabled or ordinary_debug_enabled else logging.INFO)
-    queue_level = logging.DEBUG if enabled or ordinary_debug_enabled else logging.INFO
+    # 业务级别由正式日志初始化确定，逐帧开关关闭时只恢复到该级别。
+    business_level = logging.getLogger().level
+    debug_active = enabled or ordinary_debug_enabled or business_level <= logging.DEBUG
+    logger = logging.getLogger("src.text_recognizer")
+    logger.setLevel(logging.DEBUG if debug_active else business_level)
+    queue_level = logging.DEBUG if debug_active else business_level
     for root_handler in logging.getLogger().handlers:
         runtime_handler = getattr(root_handler, "runtime_log_handler", None)
         if isinstance(runtime_handler, DailyLogHandler):

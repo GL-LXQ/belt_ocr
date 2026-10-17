@@ -594,8 +594,39 @@ def test_configuration_log_level_enables_business_debug(isolated_root_logger, tm
     assert "配置信息" in detail_text
 
 
-def test_invalid_configuration_log_level_raises(isolated_root_logger, tmp_path, monkeypatch):
+def test_ocr_frame_debug_off_keeps_configuration_debug(isolated_root_logger, tmp_path, monkeypatch):
+    """验证启动监测关闭逐帧调试后，配置文件开启的业务 DEBUG 仍然生效。"""
+    monkeypatch.delenv("BELTVISION_LOG_LEVEL", raising=False)
+    monkeypatch.delenv("BELTVISION_LOG_DEBUG", raising=False)
+    src_logger = logging.getLogger("src")
+    ocr_logger = logging.getLogger("src.text_recognizer")
+    original_src_level = src_logger.level
+    original_ocr_level = ocr_logger.level
+    logger = logging.getLogger("src.runtime.machine_runtime")
+    try:
+        configure_runtime_logging(tmp_path, configuration_log_level="DEBUG")
+        # 模拟启动监测时 TextRecognizer 关闭逐帧调试。
+        configure_ocr_frame_debug(False)
+        queue_handler = next(
+            handler for handler in isolated_root_logger.handlers if isinstance(handler, RuntimeQueueHandler)
+        )
+        assert queue_handler.level == logging.DEBUG
+        logger.debug("监测中调试 machine_id=%s", 1)
+    finally:
+        close_runtime_logging(tmp_path)
+        src_logger.setLevel(original_src_level)
+        ocr_logger.setLevel(original_ocr_level)
+
+    log_date = datetime.now().strftime("%Y-%m-%d")
+    formal_text = (tmp_path / f"{log_date}.log").read_text(encoding="utf-8")
+    detail_text = (tmp_path / "debug" / f"{log_date}.log").read_text(encoding="utf-8")
+    assert "监测中调试" not in formal_text
+    assert "监测中调试" in detail_text
+
+
+@pytest.mark.parametrize("invalid_level", ["VERBOSE", "NOTSET", "WARN", "FATAL", "", False, 0])
+def test_invalid_configuration_log_level_raises(isolated_root_logger, tmp_path, monkeypatch, invalid_level):
     """验证非法的配置文件日志级别明确报错。"""
     monkeypatch.delenv("BELTVISION_LOG_LEVEL", raising=False)
-    with pytest.raises(ValueError, match="不支持的日志级别：VERBOSE"):
-        configure_runtime_logging(tmp_path, configuration_log_level="VERBOSE")
+    with pytest.raises(ValueError, match="不支持的日志级别"):
+        configure_runtime_logging(tmp_path, configuration_log_level=invalid_level)

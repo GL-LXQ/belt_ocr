@@ -1,6 +1,7 @@
 """验证后端启动按配置、命令行和环境变量确定日志级别。"""
 
 from contextlib import contextmanager
+from datetime import datetime
 import io
 import json
 import logging
@@ -114,3 +115,26 @@ def test_backend_startup_reads_desktop_bootstrap_configuration(tmp_path, monkeyp
     assert captured_options["config_dir"] == str(configuration_directory)
     assert captured_options["token"] == "a" * 32
     assert applied_src_level == logging.WARNING
+
+
+def test_backend_startup_failure_reason_enters_formal_log(tmp_path, monkeypatch):
+    """验证配置解析失败时后端退出并把原因写入正式日志。"""
+    configuration_directory = tmp_path / "config"
+    configuration_directory.mkdir()
+    (configuration_directory / "config.yaml").write_text("logging: [", encoding="utf-8")
+    log_directory = tmp_path / "log"
+    monkeypatch.setenv("BELTVISION_LOG_DIRECTORY", str(log_directory))
+    monkeypatch.delenv("BELTVISION_LOG_LEVEL", raising=False)
+    monkeypatch.delenv("BELTVISION_LOG_DEBUG", raising=False)
+    monkeypatch.delenv("BELTVISION_DIAGNOSTIC_LOG", raising=False)
+    monkeypatch.setattr(sys, "argv", ["backend", "--config-dir", str(configuration_directory)])
+    captured_options = capture_backend_options(monkeypatch)
+
+    with preserve_logging_state():
+        exit_code = backend_main.main()
+
+    assert exit_code == 2
+    assert captured_options == {}
+    log_text = (log_directory / f"{datetime.now().strftime('%Y-%m-%d')}.log").read_text(encoding="utf-8")
+    assert "后端启动失败" in log_text
+    assert "配置文件解析失败" in log_text

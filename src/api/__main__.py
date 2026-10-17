@@ -247,6 +247,8 @@ def main() -> int:
     timing_logger = logging.getLogger("cycle.timing")
     previous_timing_level = timing_logger.level
     previous_timing_propagation = timing_logger.propagate
+    # 接入桌面指定目录或源码项目默认目录的正式运行日志。
+    log_directory = Path(os.environ.get("BELTVISION_LOG_DIRECTORY") or SOURCE_DIRECTORY.parent / "log")
     try:
         # 读取桌面启动消息或开发启动参数，确定配置目录。
         if arguments.desktop:
@@ -290,8 +292,7 @@ def main() -> int:
             except OSError as error:
                 logging.getLogger(__name__).warning("运行诊断日志不可写：%s", error)
 
-        # 接入桌面指定目录或源码项目默认目录的正式运行日志。
-        log_directory = Path(os.environ.get("BELTVISION_LOG_DIRECTORY") or SOURCE_DIRECTORY.parent / "log")
+        # 接入正式运行日志。
         if diagnostic_handler is not None:
             runtime_handler = configure_runtime_logging(
                 log_directory,
@@ -323,6 +324,12 @@ def main() -> int:
         # 运行后端并等待正常关闭或启动失败。
         return asyncio.run(serve_backend(options, arguments.desktop, output))
     except (OSError, ValueError, TypeError) as error:
+        # 正式日志尚未建立时按默认级别补建，确保失败原因写入正式日志文件。
+        if runtime_handler is None:
+            try:
+                runtime_handler = configure_runtime_logging(log_directory)
+            except ValueError:
+                runtime_handler = None
         logging.getLogger(__name__).error("后端启动失败：%s", error)
         return 2
     except Exception:

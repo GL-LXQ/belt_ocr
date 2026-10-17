@@ -1,0 +1,7 @@
+application:
+  database_path: ../runtime/smoke.sqlite3
+  evidence_directory: ../evidence
+camera:
+  mvs_development_directory: D:/app/HIK/MVS/Development
+logging:
+  log_level: DEBUG
