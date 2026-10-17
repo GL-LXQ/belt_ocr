@@ -1,15 +1,18 @@
+# 数据保存及停止监测
 application:
-  database_path: ../database/beltvision.sqlite3
-  evidence_directory: ../evidence
-  shutdown_timeout_ms: 30000
+  database_path: ../database/beltvision.sqlite3   # 业务数据库文件；相对路径以 config.yaml 所在目录为基准。
+  evidence_directory: ../evidence   # 证据保存目录
+  shutdown_timeout_ms: 30000    # 停止监测时，等待未完成后台任务结束的时间，单位毫秒
+
+# 工业相机连接与采集
 camera:
-  mvs_development_directory: D:/app/HIK/MVS/Development
-  mvs_dll_directory: null
-  capture_window_ms: 1000
-  capture_target_frame_count: 120
-  camera_timeout_ms: 50
-  camera_pixel_format: Mono8
-  camera_exposure_time_us: 80
+  mvs_development_directory: D:/app/HIK/MVS/Development    # 海康 MVS SDK 的 Development 目录
+  mvs_dll_directory: null   # SDK 动态库的单独目录；null 表示按 SDK 默认位置查找。
+  capture_window_ms: 1000   # 相机取流时间； 从现场 START 信号受理时开始计时，单位毫秒
+  capture_target_frame_count: 120    # 一轮采集的最大帧数，时间或帧数先到即停
+  camera_timeout_ms: 50    # 每次等待相机返回一帧的超时时间，单位毫秒
+  camera_pixel_format: Mono8    # 相机输出格式；Mono8 表示 8 位灰度图。
+  camera_exposure_time_us: 80    # 曝光时间，单位微秒；80 表示 0.08 毫秒，设置后关闭自动曝光。
   camera_gain: 0
   camera_frame_rate_enabled: false
   camera_line_selector: Line1

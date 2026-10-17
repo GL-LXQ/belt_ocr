@@ -529,3 +529,73 @@ def test_ocr_debug_level_updates_queue_handler(isolated_root_logger, tmp_path):
     finally:
         ocr_logger.setLevel(previous_level)
         runtime_handler.close()
+
+
+@pytest.mark.parametrize(
+    "command_level, environment_level, configuration_level, expected_level",
+    [
+        ("ERROR", "WARNING", "debug", logging.ERROR),
+        (None, "WARNING", "debug", logging.WARNING),
+        (None, None, "debug", logging.DEBUG),
+        (None, None, None, logging.INFO),
+    ],
+)
+def test_log_level_priority(
+    command_level,
+    environment_level,
+    configuration_level,
+    expected_level,
+    isolated_root_logger,
+    tmp_path,
+    monkeypatch,
+):
+    """验证命令行、环境变量、配置文件和默认值的日志级别优先级。"""
+    if environment_level is None:
+        monkeypatch.delenv("BELTVISION_LOG_LEVEL", raising=False)
+    else:
+        monkeypatch.setenv("BELTVISION_LOG_LEVEL", environment_level)
+    monkeypatch.delenv("BELTVISION_LOG_DEBUG", raising=False)
+    src_logger = logging.getLogger("src")
+    original_level = src_logger.level
+    try:
+        configure_runtime_logging(
+            tmp_path,
+            log_level=command_level,
+            configuration_log_level=configuration_level,
+        )
+        assert src_logger.level == expected_level
+        assert isolated_root_logger.level == expected_level
+    finally:
+        close_runtime_logging(tmp_path)
+        src_logger.setLevel(original_level)
+
+
+def test_configuration_log_level_enables_business_debug(isolated_root_logger, tmp_path, monkeypatch):
+    """验证配置文件 DEBUG 级别让普通业务 DEBUG 进入详细日志。"""
+    monkeypatch.delenv("BELTVISION_LOG_LEVEL", raising=False)
+    monkeypatch.delenv("BELTVISION_LOG_DEBUG", raising=False)
+    src_logger = logging.getLogger("src")
+    original_level = src_logger.level
+    logger = logging.getLogger("src.runtime.machine_runtime")
+    try:
+        configure_runtime_logging(tmp_path, configuration_log_level="DEBUG")
+        logger.debug("配置调试 machine_id=%s", 1)
+        logger.info("配置信息 machine_id=%s", 1)
+    finally:
+        close_runtime_logging(tmp_path)
+        src_logger.setLevel(original_level)
+
+    log_date = datetime.now().strftime("%Y-%m-%d")
+    formal_text = (tmp_path / f"{log_date}.log").read_text(encoding="utf-8")
+    detail_text = (tmp_path / "debug" / f"{log_date}.log").read_text(encoding="utf-8")
+    assert "配置调试" not in formal_text
+    assert "配置信息" in formal_text
+    assert "配置调试" in detail_text
+    assert "配置信息" in detail_text
+
+
+def test_invalid_configuration_log_level_raises(isolated_root_logger, tmp_path, monkeypatch):
+    """验证非法的配置文件日志级别明确报错。"""
+    monkeypatch.delenv("BELTVISION_LOG_LEVEL", raising=False)
+    with pytest.raises(ValueError, match="不支持的日志级别：VERBOSE"):
+        configure_runtime_logging(tmp_path, configuration_log_level="VERBOSE")

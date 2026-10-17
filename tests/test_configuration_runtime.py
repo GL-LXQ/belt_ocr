@@ -2,9 +2,10 @@ import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import yaml
 
-from src.config_util import load_config
+from src.config_util import load_config, read_log_level
 from src.exceptions import ConfigurationConflictError, ConfigurationServiceError
 from src.runtime import runtime_host as runtime_host_module
 from src.runtime import system_runtime as system_runtime_module
@@ -621,3 +622,23 @@ def test_saved_sdk_change_reports_restart_and_keeps_loader_guard(tmp_path, monke
     configuration = load_config(tmp_path)
     with pytest.raises(MvsError, match="SDK 路径修改后请重启应用"):
         hikrobot_sdk.load_mvs_sdk(configuration.mvs_development_directory, dll_directory)
+
+
+def test_read_log_level_returns_declared_value_and_none_when_missing(tmp_path):
+    """验证只读取 logging.log_level，缺失段或文件时返回 None。"""
+    configuration_path = tmp_path / "config.yaml"
+    configuration_path.write_text("logging:\n  log_level: debug\n", encoding="utf-8")
+    assert read_log_level(tmp_path) == "debug"
+
+    configuration_path.write_text("application: {}\n", encoding="utf-8")
+    assert read_log_level(tmp_path) is None
+
+    configuration_path.unlink()
+    assert read_log_level(tmp_path) is None
+
+
+def test_read_log_level_rejects_malformed_configuration(tmp_path):
+    """验证 YAML 解析失败时明确报错。"""
+    (tmp_path / "config.yaml").write_text("logging: [", encoding="utf-8")
+    with pytest.raises(ValueError, match="配置文件解析失败"):
+        read_log_level(tmp_path)

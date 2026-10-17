@@ -27,6 +27,7 @@ if str(PROJECT_DIRECTORY) not in sys.path:
 import uvicorn
 
 from src.api.app import create_app
+from src.config_util import read_log_level
 from src.logging_config import configure_runtime_logging, report_log_io_error
 
 
@@ -232,84 +233,98 @@ def main() -> int:
     parser.add_argument("--desktop", action="store_true", help="从 stdin 读取桌面临时启动参数")
     parser.add_argument("--config-dir", type=Path, default=SOURCE_DIRECTORY.parent / "config")
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"))
+    parser.add_argument("--log-level", type=str.upper, choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"))
     arguments = parser.parse_args()
     # 将 stdout 留给握手消息，普通输出和日志转到 stderr。
     output = sys.stdout
     sys.stdout = sys.stderr
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
-    # 将桌面指定的运行诊断日志追加到 UTF-8 文件。
+    # 记录日志处理器与周期时序日志器的初始状态，供退出时恢复。
+    runtime_handler = None
     diagnostic_handler = None
     diagnostic_queue_handler = None
     timing_logger = logging.getLogger("cycle.timing")
     previous_timing_level = timing_logger.level
     previous_timing_propagation = timing_logger.propagate
-    diagnostic_log_path = os.environ.get("BELTVISION_DIAGNOSTIC_LOG")
-    if diagnostic_log_path:
-        diagnostic_log_file = Path(diagnostic_log_path)
-        try:
-            # 创建日志目录并打开 UTF-8 追加文件。
-            diagnostic_log_file.parent.mkdir(parents=True, exist_ok=True)
-            diagnostic_handler = logging.FileHandler(
-                diagnostic_log_file, encoding="utf-8"
-            )
-
-            # 设置诊断文件的日志格式。
-            diagnostic_handler.setFormatter(
-                logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
-            )
-            # 将普通日志和周期时序 DEBUG 写入诊断文件。
-            diagnostic_handler.addFilter(
-                lambda record: record.levelno >= logging.INFO or record.name == "cycle.timing"
-            )
-            diagnostic_handler._runtime_accept_timing = True
-        except OSError as error:
-            logging.getLogger(__name__).warning("运行诊断日志不可写：%s", error)
-
-    # 接入桌面指定目录或源码项目默认目录的正式运行日志。
-    log_directory = Path(os.environ.get("BELTVISION_LOG_DIRECTORY") or SOURCE_DIRECTORY.parent / "log")
-    runtime_handler = None
-    if diagnostic_handler is not None:
-        runtime_handler = configure_runtime_logging(log_directory, [diagnostic_handler], arguments.log_level)
-        diagnostic_queue_handler = runtime_handler.create_queue_handler(diagnostic_only=True)
-
-        # 时序日志只进入专项文件，不传播到控制台和正式文件。
-        timing_logger.setLevel(logging.DEBUG)
-        timing_logger.propagate = False
-        timing_logger.addHandler(diagnostic_queue_handler)
-
-        # 记录本次后端开始写入诊断日志的时间和进程编号。
-        timing_logger.debug(
-            "已启用运行诊断日志 trace=DIAGNOSTIC_LOG_READY "
-            "process_id=%s path=%s",
-            os.getpid(),
-            diagnostic_log_file,
-        )
-    else:
-        runtime_handler = configure_runtime_logging(log_directory, log_level=arguments.log_level)
-
     try:
+        # 读取桌面启动消息或开发启动参数，确定配置目录。
         if arguments.desktop:
-            # 读取并校验桌面启动消息。
-            try:
-                line = sys.stdin.buffer.readline(65537)
-                if len(line) > 65536:
-                    raise ValueError("桌面启动消息过长。")
-                options = json.loads(line)
-                if not isinstance(options, dict) or "config_dir" not in options or "token" not in options:
-                    raise ValueError("桌面启动消息缺少 config_dir 或 token。")
-            except (OSError, ValueError, TypeError) as error:
-                logging.getLogger(__name__).error("后端启动失败：%s", error)
-                return 2
+            # 读取并校验桌面启动消息，桌面模式以消息中的配置目录为准。
+            line = sys.stdin.buffer.readline(65537)
+            if len(line) > 65536:
+                raise ValueError("桌面启动消息过长。")
+            options = json.loads(line)
+            if not isinstance(options, dict) or "config_dir" not in options or "token" not in options:
+                raise ValueError("桌面启动消息缺少 config_dir 或 token。")
         else:
             # 将开发启动参数转换为后端选项。
             options = {
                 "config_dir": str(arguments.config_dir),
                 "port": arguments.port,
             }
+
+        # 读取配置文件中 logging.log_level 声明的日志级别。
+        configuration_log_level = read_log_level(Path(options["config_dir"]).expanduser())
+
+        # 将桌面指定的运行诊断日志追加到 UTF-8 文件。
+        diagnostic_log_path = os.environ.get("BELTVISION_DIAGNOSTIC_LOG")
+        if diagnostic_log_path:
+            diagnostic_log_file = Path(diagnostic_log_path)
+            try:
+                # 创建日志目录并打开 UTF-8 追加文件。
+                diagnostic_log_file.parent.mkdir(parents=True, exist_ok=True)
+                diagnostic_handler = logging.FileHandler(
+                    diagnostic_log_file, encoding="utf-8"
+                )
+
+                # 设置诊断文件的日志格式。
+                diagnostic_handler.setFormatter(
+                    logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+                )
+                # 将普通日志和周期时序 DEBUG 写入诊断文件。
+                diagnostic_handler.addFilter(
+                    lambda record: record.levelno >= logging.INFO or record.name == "cycle.timing"
+                )
+                diagnostic_handler._runtime_accept_timing = True
+            except OSError as error:
+                logging.getLogger(__name__).warning("运行诊断日志不可写：%s", error)
+
+        # 接入桌面指定目录或源码项目默认目录的正式运行日志。
+        log_directory = Path(os.environ.get("BELTVISION_LOG_DIRECTORY") or SOURCE_DIRECTORY.parent / "log")
+        if diagnostic_handler is not None:
+            runtime_handler = configure_runtime_logging(
+                log_directory,
+                [diagnostic_handler],
+                log_level=arguments.log_level,
+                configuration_log_level=configuration_log_level,
+            )
+            diagnostic_queue_handler = runtime_handler.create_queue_handler(diagnostic_only=True)
+
+            # 时序日志只进入专项文件，不传播到控制台和正式文件。
+            timing_logger.setLevel(logging.DEBUG)
+            timing_logger.propagate = False
+            timing_logger.addHandler(diagnostic_queue_handler)
+
+            # 记录本次后端开始写入诊断日志的时间和进程编号。
+            timing_logger.debug(
+                "已启用运行诊断日志 trace=DIAGNOSTIC_LOG_READY "
+                "process_id=%s path=%s",
+                os.getpid(),
+                diagnostic_log_file,
+            )
+        else:
+            runtime_handler = configure_runtime_logging(
+                log_directory,
+                log_level=arguments.log_level,
+                configuration_log_level=configuration_log_level,
+            )
+
         # 运行后端并等待正常关闭或启动失败。
         return asyncio.run(serve_backend(options, arguments.desktop, output))
+    except (OSError, ValueError, TypeError) as error:
+        logging.getLogger(__name__).error("后端启动失败：%s", error)
+        return 2
     except Exception:
         logging.getLogger(__name__).exception("后端运行发生未预期异常")
         return 2

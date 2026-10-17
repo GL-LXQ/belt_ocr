@@ -263,6 +263,30 @@ def prepare_configuration_settings(section_settings: dict, configuration_directo
     return settings
 
 
+def read_log_level(configuration_directory: Path) -> str | None:
+    """读取配置文件中 logging 段声明的日志级别，不做级别合法性校验。
+
+    Args:
+        configuration_directory: 包含 config.yaml 的配置目录。
+
+    Returns:
+        "DEBUG"  # 配置文件声明的日志级别
+        None  # 配置文件或 logging.log_level 缺失
+    """
+    # 配置文件缺失时返回 None，交由后端启动校验统一报错。
+    configuration_path = configuration_directory / "config.yaml"
+    if not configuration_path.is_file():
+        return None
+
+    # 解析 YAML 文件并提取日志级别，格式错误直接终止启动。
+    try:
+        with configuration_path.open(encoding="utf-8") as config_file:
+            section_settings = yaml.safe_load(config_file) or {}
+    except yaml.YAMLError as error:
+        raise ValueError(f"配置文件解析失败：{configuration_path}") from error
+    return (section_settings.get("logging") or {}).get("log_level")
+
+
 def load_config(configuration_directory: Path) -> AppConfig:
     """读取配置文件的公共参数，构建并校验运行配置。
 
