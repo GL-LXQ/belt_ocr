@@ -558,6 +558,10 @@ def configure_runtime_logging(
     }
     # 普通调试开启时业务日志器接收 DEBUG，文件分离仍由处理器级别保证。
     logging.getLogger("src").setLevel(logging.DEBUG if debug_enabled else normalized_level)
+
+    # pymodbus 只输出 WARNING 及以上级别的日志。
+    logging.getLogger("pymodbus").setLevel(logging.WARNING)
+
     # 统一已有控制台格式，将控制台接收级别固定为 INFO。
     log_directory = log_directory.resolve()
     root_logger = logging.getLogger()

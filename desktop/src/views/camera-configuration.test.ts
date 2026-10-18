@@ -91,6 +91,7 @@ describe('相机采集配置', () => {
       '启动拍照延迟',
       '采集停止模式',
       '采集时长',
+      '相机 SDK 路径',
     ])
     expect(camera.findAll('.el-input input')).toHaveLength(4)
     expect(camera.find('select').exists()).toBe(false)
@@ -105,6 +106,16 @@ describe('相机采集配置', () => {
     expect(wrapper.get('#capture_window_ms').attributes('step')).toBe('1')
     expect(wrapper.get('#capture_window_ms').attributes('min')).toBe('1')
     expect(wrapper.get('#capture_window_ms').attributes('max')).toBe('5000')
+
+    // SDK 路径及重启说明归入相机卡片的滚动内容。
+    const cameraContent = camera.get('.configuration-card-content')
+    expect(wrapper.findAll('#mvs_development_directory')).toHaveLength(1)
+    expect(cameraContent.get<HTMLTextAreaElement>('#mvs_development_directory').element.value).toBe(
+      '../MVS/Development',
+    )
+    expect(cameraContent.text()).toContain('修改 SDK 路径后，请完全退出并重新打开软件再启动监测。')
+
+    // 隐藏的相机字段仍不单独展示。
     for (const key of hiddenFields) {
       expect(wrapper.find(`#${key}`).exists()).toBe(false)
       expect(wrapper.get('.readonly-section').text()).not.toContain(key)
@@ -127,6 +138,7 @@ describe('相机采集配置', () => {
       '采集停止模式',
       '目标帧数',
       '最长采集时长',
+      '相机 SDK 路径',
     ])
     expect(camera.text()).toContain('达到目标帧数后停止；最长采集时长作为安全超时上限。')
 

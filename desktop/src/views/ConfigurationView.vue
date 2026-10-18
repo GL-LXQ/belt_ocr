@@ -423,82 +423,110 @@ onActivated(() => {
               /></ElIcon>
               <h2>{{ group.name }}</h2>
             </div>
-            <!-- 按停止方式显示采集参数，隐藏字段继续保留在草稿中。 -->
-            <template v-for="field in group.fields" :key="field.key">
-              <ElFormItem
-                v-if="
-                  field.key !== 'capture_target_frame_count' || draft.capture_stop_mode === 'frames'
-                "
-                :label="
-                  field.key === 'capture_window_ms' && draft.capture_stop_mode === 'frames'
-                    ? '最长采集时长'
-                    : field.label
-                "
-                :for="field.key"
-                :error="
-                  fieldError === field.key
-                    ? error
-                    : invalidFields.find((item) => item.field === field.key)?.message
-                "
-              >
-                <!-- 选择按时间或按帧数停止本轮采集。 -->
-                <ElRadioGroup
-                  v-if="field.type === 'radio'"
-                  :id="field.key"
-                  :model-value="draft[field.key] ?? 'duration'"
-                  :aria-label="field.label"
-                  :aria-invalid="
-                    fieldError === field.key ||
-                    invalidFields.some((item) => item.field === field.key)
+            <!-- 卡片内容在固定高度内滚动。 -->
+            <div class="configuration-card-content">
+              <!-- 按停止方式显示采集参数，隐藏字段继续保留在草稿中。 -->
+              <template v-for="field in group.fields" :key="field.key">
+                <ElFormItem
+                  v-if="
+                    field.key !== 'capture_target_frame_count' ||
+                    draft.capture_stop_mode === 'frames'
                   "
-                  @update:model-value="updateField(field, String($event))"
+                  :label="
+                    field.key === 'capture_window_ms' && draft.capture_stop_mode === 'frames'
+                      ? '最长采集时长'
+                      : field.label
+                  "
+                  :for="field.key"
+                  :error="
+                    fieldError === field.key
+                      ? error
+                      : invalidFields.find((item) => item.field === field.key)?.message
+                  "
                 >
-                  <ElRadioButton value="duration">按时间采集</ElRadioButton>
-                  <ElRadioButton value="frames">按帧数采集</ElRadioButton>
-                </ElRadioGroup>
-                <ElSwitch
-                  v-else-if="field.type === 'switch'"
-                  :id="field.key"
-                  :model-value="draft[field.key] === true"
-                  :aria-label="field.label"
-                  :aria-invalid="fieldError === field.key"
-                  @update:model-value="
-                    (value: string | number | boolean) => {
-                      draft[field.key] = value
-                      message = ''
-                    }
-                  "
-                />
-                <ElInput
-                  v-else
-                  :key="
-                    invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
-                  "
-                  :id="field.key"
-                  :model-value="String(draft[field.key] ?? '')"
-                  :type="
-                    invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
-                  "
-                  :step="field.step ?? (field.type === 'number' ? 'any' : undefined)"
-                  :min="field.minimum"
-                  :max="field.maximum"
-                  :placeholder="field.nullable ? '沿用设备设置' : ''"
-                  :aria-invalid="
-                    fieldError === field.key ||
-                    invalidFields.some((item) => item.field === field.key)
-                  "
-                  @update:model-value="updateField(field, $event)"
-                >
-                  <template v-if="field.unit" #suffix>{{ field.unit }}</template>
-                </ElInput>
-              </ElFormItem>
-            </template>
-            <p v-if="group.description" class="muted">
-              {{ group.description }}
-              <template v-if="draft.capture_stop_mode === 'frames'">
-                达到目标帧数后停止；最长采集时长作为安全超时上限。
+                  <!-- 选择按时间或按帧数停止本轮采集。 -->
+                  <ElRadioGroup
+                    v-if="field.type === 'radio'"
+                    :id="field.key"
+                    :model-value="draft[field.key] ?? 'duration'"
+                    :aria-label="field.label"
+                    :aria-invalid="
+                      fieldError === field.key ||
+                      invalidFields.some((item) => item.field === field.key)
+                    "
+                    @update:model-value="updateField(field, String($event))"
+                  >
+                    <ElRadioButton value="duration">按时间采集</ElRadioButton>
+                    <ElRadioButton value="frames">按帧数采集</ElRadioButton>
+                  </ElRadioGroup>
+                  <ElSwitch
+                    v-else-if="field.type === 'switch'"
+                    :id="field.key"
+                    :model-value="draft[field.key] === true"
+                    :aria-label="field.label"
+                    :aria-invalid="fieldError === field.key"
+                    @update:model-value="
+                      (value: string | number | boolean) => {
+                        draft[field.key] = value
+                        message = ''
+                      }
+                    "
+                  />
+                  <ElInput
+                    v-else
+                    :key="
+                      invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
+                    "
+                    :id="field.key"
+                    :model-value="String(draft[field.key] ?? '')"
+                    :type="
+                      invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
+                    "
+                    :step="field.step ?? (field.type === 'number' ? 'any' : undefined)"
+                    :min="field.minimum"
+                    :max="field.maximum"
+                    :placeholder="field.nullable ? '沿用设备设置' : ''"
+                    :aria-invalid="
+                      fieldError === field.key ||
+                      invalidFields.some((item) => item.field === field.key)
+                    "
+                    @update:model-value="updateField(field, $event)"
+                  >
+                    <template v-if="field.unit" #suffix>{{ field.unit }}</template>
+                  </ElInput>
+                </ElFormItem>
               </template>
-            </p>
+              <p v-if="group.description" class="muted">
+                {{ group.description }}
+                <template v-if="draft.capture_stop_mode === 'frames'">
+                  达到目标帧数后停止；最长采集时长作为安全超时上限。
+                </template>
+              </p>
+              <!-- 相机 SDK 路径与采集参数放在同一张卡片中。 -->
+              <template v-if="group.name === '相机采集'">
+                <ElFormItem
+                  class="camera-sdk-path"
+                  label="相机 SDK 路径"
+                  for="mvs_development_directory"
+                  :error="fieldError === 'mvs_development_directory' ? error : ''"
+                >
+                  <ElInput
+                    id="mvs_development_directory"
+                    type="textarea"
+                    :autosize="{ minRows: 1 }"
+                    :model-value="String(draft.mvs_development_directory ?? '')"
+                    :aria-invalid="fieldError === 'mvs_development_directory'"
+                    @update:model-value="
+                      updateField(
+                        { key: 'mvs_development_directory', label: '相机 SDK 路径', type: 'text' },
+                        $event,
+                      )
+                    "
+                  />
+                </ElFormItem>
+                <p class="muted">修改 SDK 路径后，请完全退出并重新打开软件再启动监测。</p>
+              </template>
+            </div>
           </section>
           <section
             v-for="group in previewGroups"
@@ -512,17 +540,19 @@ onActivated(() => {
               /></ElIcon>
               <h2>{{ group.name }}</h2>
             </div>
-            <ElFormItem
-              v-for="field in group.fields"
-              :key="field.id"
-              :label="field.label"
-              :for="field.id"
-            >
-              <ElInput :id="field.id" :model-value="field.value" readonly />
-            </ElFormItem>
-            <ElFormItem v-if="group.action" class="preview-actions"
-              ><ElButton>{{ group.action }}</ElButton></ElFormItem
-            >
+            <div class="configuration-card-content">
+              <ElFormItem
+                v-for="field in group.fields"
+                :key="field.id"
+                :label="field.label"
+                :for="field.id"
+              >
+                <ElInput :id="field.id" :model-value="field.value" readonly />
+              </ElFormItem>
+              <ElFormItem v-if="group.action" class="preview-actions"
+                ><ElButton>{{ group.action }}</ElButton></ElFormItem
+              >
+            </div>
           </section>
           <section
             class="panel configuration-section configuration-region"
@@ -633,35 +663,6 @@ onActivated(() => {
               </ElFormItem>
             </div>
           </section>
-          <section
-            class="panel configuration-section configuration-environment"
-            aria-label="设备环境"
-          >
-            <div class="configuration-heading">
-              <ElIcon class="config-icon config-icon-green" :size="19"><Connection /></ElIcon>
-              <h2>设备环境</h2>
-            </div>
-            <ElFormItem
-              label="相机 SDK 路径"
-              for="mvs_development_directory"
-              :error="fieldError === 'mvs_development_directory' ? error : ''"
-            >
-              <ElInput
-                id="mvs_development_directory"
-                type="textarea"
-                :autosize="{ minRows: 1 }"
-                :model-value="String(draft.mvs_development_directory ?? '')"
-                :aria-invalid="fieldError === 'mvs_development_directory'"
-                @update:model-value="
-                  updateField(
-                    { key: 'mvs_development_directory', label: '相机 SDK 路径', type: 'text' },
-                    $event,
-                  )
-                "
-              />
-            </ElFormItem>
-            <p class="muted">修改 SDK 路径后，请完全退出并重新打开软件再启动监测。</p>
-          </section>
           <ElCollapse class="panel readonly-section">
             <ElCollapseItem name="readonly">
               <template #title
@@ -755,8 +756,26 @@ onActivated(() => {
   padding: 18px;
   min-width: 0;
 }
+/* 参数卡片固定高度，标题保留在内容滚动区之外。 */
+.parameter-card {
+  display: flex;
+  flex-direction: column;
+  height: 380px;
+  overflow: hidden;
+}
+.parameter-card .configuration-heading {
+  flex: none;
+}
+.configuration-card-content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: #d5dae1 transparent;
+}
 .configuration-region,
-.configuration-environment,
 .configuration-channels,
 .readonly-section {
   grid-column: 1 / -1;
@@ -814,9 +833,12 @@ onActivated(() => {
 .region-fields :deep(.el-form-item) {
   margin-bottom: 0;
 }
-.configuration-environment :deep(textarea) {
+.configuration-card-content :deep(textarea) {
   overflow-wrap: anywhere;
   resize: none;
+}
+.camera-sdk-path {
+  margin-top: 16px;
 }
 .channel-list {
   display: grid;

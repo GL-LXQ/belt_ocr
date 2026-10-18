@@ -630,3 +630,81 @@ def test_invalid_configuration_log_level_raises(isolated_root_logger, tmp_path, 
     monkeypatch.delenv("BELTVISION_LOG_LEVEL", raising=False)
     with pytest.raises(ValueError, match="不支持的日志级别"):
         configure_runtime_logging(tmp_path, configuration_log_level=invalid_level)
+
+
+@pytest.mark.parametrize("log_level", ["DEBUG", "INFO"])
+def test_pymodbus_warning_level_preserves_business_logs_and_handler_reuse(
+    isolated_root_logger,
+    tmp_path,
+    monkeypatch,
+    capsys,
+    log_level,
+):
+    """第三方通信日志仅保留告警，业务日志及重复配置保持原行为。"""
+    monkeypatch.delenv("BELTVISION_LOG_DEBUG", raising=False)
+    logger_names = (
+        "pymodbus",
+        "pymodbus.client",
+        "src",
+        "src.modbus_client",
+        "src.runtime",
+        "src.runtime.system_runtime",
+    )
+    loggers = {name: logging.getLogger(name) for name in logger_names}
+    original_levels = {name: logger.level for name, logger in loggers.items()}
+
+    # 让子日志器继承级别，并准备真实控制台输出。
+    for logger in loggers.values():
+        logger.setLevel(logging.NOTSET)
+    isolated_root_logger.addHandler(logging.StreamHandler())
+    try:
+        runtime_handler = configure_runtime_logging(tmp_path, log_level=log_level)
+        assert loggers["pymodbus"].level == logging.WARNING
+        assert loggers["pymodbus.client"].getEffectiveLevel() == logging.WARNING
+
+        # 同目录复用时重新应用第三方级别，保持处理器集合不变。
+        original_handlers = tuple(isolated_root_logger.handlers)
+        loggers["pymodbus"].setLevel(logging.DEBUG)
+        reused_handler = configure_runtime_logging(tmp_path, log_level=log_level)
+        assert reused_handler is runtime_handler
+        assert loggers["pymodbus"].level == logging.WARNING
+        assert tuple(isolated_root_logger.handlers) == original_handlers
+
+        # 向第三方父子日志器发送全部标准级别。
+        for logger_name in ("pymodbus", "pymodbus.client"):
+            for message_level in (
+                logging.DEBUG,
+                logging.INFO,
+                logging.WARNING,
+                logging.ERROR,
+                logging.CRITICAL,
+            ):
+                loggers[logger_name].log(
+                    message_level,
+                    "通信消息 %s %s",
+                    logger_name,
+                    logging.getLevelName(message_level),
+                )
+
+        # 发送项目自身的 Modbus 和系统运行日志。
+        for logger_name in ("src.modbus_client", "src.runtime.system_runtime"):
+            loggers[logger_name].debug("业务消息 %s DEBUG", logger_name)
+            loggers[logger_name].info("业务消息 %s INFO", logger_name)
+    finally:
+        # 排空日志队列后恢复本次修改的日志器级别。
+        close_runtime_logging(tmp_path)
+        for logger_name, original_level in original_levels.items():
+            loggers[logger_name].setLevel(original_level)
+
+    # 逐条核对过滤结果，并确认复用配置不会产生重复输出。
+    console_output = capsys.readouterr().err
+    for logger_name in ("pymodbus", "pymodbus.client"):
+        for message_level in ("DEBUG", "INFO"):
+            assert f"通信消息 {logger_name} {message_level}" not in console_output
+        for message_level in ("WARNING", "ERROR", "CRITICAL"):
+            assert console_output.count(f"通信消息 {logger_name} {message_level}") == 1
+    for logger_name in ("src.modbus_client", "src.runtime.system_runtime"):
+        assert console_output.count(f"业务消息 {logger_name} INFO") == 1
+        assert console_output.count(f"业务消息 {logger_name} DEBUG") == int(
+            log_level == "DEBUG"
+        )
