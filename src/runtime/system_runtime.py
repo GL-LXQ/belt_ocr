@@ -248,6 +248,7 @@ class SystemRuntime:
                 camera_line_source=self.config.camera_line_source,
                 camera_strobe_enabled=self.config.camera_strobe_enabled,
                 camera_frame_rate_enabled=self.config.camera_frame_rate_enabled,
+                camera_frame_rate_fps=self.config.camera_frame_rate_fps,
             )
 
             # 建立本机采集器，接入事件入口与系统故障回调。
@@ -403,6 +404,7 @@ class SystemRuntime:
                         line_source=machine_config.camera_line_source,
                         strobe_enabled=machine_config.camera_strobe_enabled,
                         frame_rate_enabled=machine_config.camera_frame_rate_enabled,
+                        frame_rate_fps=machine_config.camera_frame_rate_fps,
                     )
                 # 记录单台相机设备连接失败。
                 except MvsError as error:
@@ -445,7 +447,8 @@ class SystemRuntime:
                 logger.debug(
                     "相机配置值 machine_id=%s，相机序列号：%s，像素格式：%s，曝光 %s μs，增益 %s，"
                     "输出线：%s，模式：%s，信号源：%s，闪光灯启用：%s，帧率控制启用：%s，"
-                    "采集窗口 %s ms，启动拍照延迟 %s ms，停止模式：%s，目标帧数 %s",
+                    "目标帧率 %s FPS，采集窗口 %s ms，启动拍照延迟 %s ms，"
+                    "停止模式：%s，目标帧数 %s",
                     machine_config.machine_id,
                     machine_config.camera_serial,
                     machine_config.camera_pixel_format,
@@ -456,6 +459,7 @@ class SystemRuntime:
                     machine_config.camera_line_source,
                     machine_config.camera_strobe_enabled,
                     machine_config.camera_frame_rate_enabled,
+                    machine_config.camera_frame_rate_fps,
                     self.config.capture_window_ms,
                     self.config.capture_start_delay_ms,
                     self.config.capture_stop_mode,

@@ -2,6 +2,7 @@ import asyncio
 import sqlite3
 import threading
 from collections import OrderedDict
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -54,9 +55,11 @@ class FakeCameraSdk:
     def __init__(self):
         self.failed_serials = set()
         self.opened_serials = []
+        self.opened_parameters = {}
 
     def open_camera(self, serial_number, **kwargs):
         self.opened_serials.append(serial_number)
+        self.opened_parameters[serial_number] = kwargs
         if serial_number in self.failed_serials:
             raise MvsError(f"未找到相机：{serial_number}")
         return SimpleNamespace(closed=False, faulted=False)
@@ -263,6 +266,39 @@ def camera_environment(tmp_path, monkeypatch):
         system_runtime_module, "load_mvs_sdk", lambda *arguments: camera_sdk
     )
     return configuration, camera_sdk
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frame_rate_enabled", [False, True])
+async def test_three_machines_apply_common_frame_rate_configuration(
+    camera_environment, frame_rate_enabled
+):
+    """验证三台机器打开相机时收到相同的公共帧率开关和目标值。"""
+    # 配置公共帧率，并保留三台启用机器。
+    configuration, camera_sdk = camera_environment
+    configuration = replace(
+        configuration,
+        camera_frame_rate_enabled=frame_rate_enabled,
+        camera_frame_rate_fps=125.5,
+    )
+    MachineRepo(configuration.database_path).soft_delete(4)
+    runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
+    try:
+        # 启动真实运行流程，检查每台相机的 SDK 入参。
+        await runtime.start()
+        assert camera_sdk.opened_serials == ["CAM1", "CAM2", "CAM3"]
+        for parameters in camera_sdk.opened_parameters.values():
+            assert parameters["frame_rate_enabled"] is frame_rate_enabled
+            assert parameters["frame_rate_fps"] == 125.5
+
+        # 检查机器配置保留公共帧率，监测启动后等待现有业务信号。
+        assert runtime.has_started and runtime.accepting_signals
+        for machine in runtime.machines.values():
+            machine_configuration = machine.machine_config
+            assert machine_configuration.camera_frame_rate_enabled is frame_rate_enabled
+            assert machine_configuration.camera_frame_rate_fps == 125.5
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio

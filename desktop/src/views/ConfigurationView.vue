@@ -40,14 +40,12 @@ const groups: {
   name: string
   icon: Component
   tone: string
-  description?: string
   fields: ConfigField[]
 }[] = [
   {
     name: '相机采集',
     icon: Camera,
     tone: 'blue',
-    description: '启动拍照延迟从 START 信号开始计算；采集时长不包含等待时间。',
     fields: [
       {
         key: 'camera_exposure_time_us',
@@ -57,6 +55,13 @@ const groups: {
         type: 'number',
       },
       { key: 'camera_gain', label: '增益', nullable: true, type: 'number' },
+      { key: 'camera_frame_rate_enabled', label: '限制相机帧率', type: 'switch' },
+      {
+        key: 'camera_frame_rate_fps',
+        label: '目标帧率',
+        unit: 'FPS',
+        type: 'number',
+      },
       {
         key: 'capture_start_delay_ms',
         label: '启动拍照延迟',
@@ -144,6 +149,12 @@ const previewGroups = [
     ],
     action: '立即备份',
   },
+]
+// 普通参数和数据预览排在通栏相机卡片之前。
+const configurationCards = [
+  ...groups.slice(1).map((group) => ({ type: 'parameters' as const, group })),
+  ...previewGroups.map((group) => ({ type: 'preview' as const, group })),
+  { type: 'parameters' as const, group: groups[0]! },
 ]
 // ROI 坐标共用数字输入与异常值处理。
 const regionFields: ConfigField[] = [
@@ -412,21 +423,84 @@ onActivated(() => {
       >
         <div class="configuration-sections">
           <section
-            v-for="group in groups"
-            :key="group.name"
-            class="panel configuration-section parameter-card"
-            :aria-label="group.name"
+            class="panel configuration-section parameter-card configuration-region"
+            aria-label="图像识别区域"
           >
             <div class="configuration-heading">
-              <ElIcon class="config-icon" :class="`config-icon-${group.tone}`" :size="19"
-                ><component :is="group.icon"
-              /></ElIcon>
-              <h2>{{ group.name }}</h2>
+              <ElIcon class="config-icon config-icon-purple" :size="19"><Camera /></ElIcon>
+              <h2>图像识别区域</h2>
             </div>
-            <!-- 卡片内容在固定高度内滚动。 -->
             <div class="configuration-card-content">
+              <ElFormItem
+                label="启用识别区域"
+                for="roi.enabled"
+                :error="fieldError === 'roi.enabled' ? error : ''"
+              >
+                <ElSwitch
+                  id="roi.enabled"
+                  :model-value="draft['roi.enabled'] === true"
+                  aria-label="启用识别区域"
+                  @update:model-value="
+                    (value: string | number | boolean) => {
+                      draft['roi.enabled'] = value
+                      message = ''
+                    }
+                  "
+                />
+              </ElFormItem>
+              <ElFormItem
+                v-for="field in regionFields"
+                :key="field.key"
+                :label="field.label"
+                :for="field.key"
+                :error="
+                  fieldError === field.key
+                    ? error
+                    : invalidFields.find((item) => item.field === field.key)?.message
+                "
+              >
+                <ElInput
+                  :id="field.key"
+                  :model-value="String(draft[field.key] ?? '')"
+                  :type="invalidFields.some((item) => item.field === field.key) ? 'text' : 'number'"
+                  step="1"
+                  :disabled="draft['roi.enabled'] !== true"
+                  :aria-invalid="
+                    fieldError === field.key ||
+                    invalidFields.some((item) => item.field === field.key)
+                  "
+                  @update:model-value="updateField(field, $event)"
+                >
+                  <template #suffix>px</template>
+                </ElInput>
+              </ElFormItem>
+            </div>
+          </section>
+          <section
+            v-for="card in configurationCards"
+            :key="card.group.name"
+            class="panel configuration-section"
+            :class="[
+              card.group.name === '相机采集' ? 'configuration-camera' : 'parameter-card',
+              { 'configuration-preview': card.type === 'preview' },
+            ]"
+            :aria-label="card.group.name"
+          >
+            <div class="configuration-heading">
+              <ElIcon class="config-icon" :class="`config-icon-${card.group.tone}`" :size="19"
+                ><component :is="card.group.icon"
+              /></ElIcon>
+              <h2>{{ card.group.name }}</h2>
+            </div>
+            <!-- 按卡片布局展示参数字段。 -->
+            <div
+              v-if="card.type === 'parameters'"
+              :class="
+                card.group.name === '相机采集' ? 'camera-fields' : 'configuration-card-content'
+              "
+            >
               <!-- 按停止方式显示采集参数，隐藏字段继续保留在草稿中。 -->
-              <template v-for="field in group.fields" :key="field.key">
+              <template v-for="field in card.group.fields" :key="field.key">
                 <ElFormItem
                   v-if="
                     field.key !== 'capture_target_frame_count' ||
@@ -472,6 +546,7 @@ onActivated(() => {
                       }
                     "
                   />
+                  <!-- 关闭帧率限制时禁用目标帧率输入，保留草稿数值。 -->
                   <ElInput
                     v-else
                     :key="
@@ -485,6 +560,11 @@ onActivated(() => {
                     :step="field.step ?? (field.type === 'number' ? 'any' : undefined)"
                     :min="field.minimum"
                     :max="field.maximum"
+                    :disabled="
+                      saving ||
+                      (field.key === 'camera_frame_rate_fps' &&
+                        draft.camera_frame_rate_enabled !== true)
+                    "
                     :placeholder="field.nullable ? '沿用设备设置' : ''"
                     :aria-invalid="
                       fieldError === field.key ||
@@ -496,117 +576,26 @@ onActivated(() => {
                   </ElInput>
                 </ElFormItem>
               </template>
-              <p v-if="group.description" class="muted">
-                {{ group.description }}
-                <template v-if="draft.capture_stop_mode === 'frames'">
-                  达到目标帧数后停止；最长采集时长作为安全超时上限。
-                </template>
-              </p>
-              <!-- 相机 SDK 路径与采集参数放在同一张卡片中。 -->
-              <template v-if="group.name === '相机采集'">
-                <ElFormItem
-                  class="camera-sdk-path"
-                  label="相机 SDK 路径"
-                  for="mvs_development_directory"
-                  :error="fieldError === 'mvs_development_directory' ? error : ''"
-                >
-                  <ElInput
-                    id="mvs_development_directory"
-                    type="textarea"
-                    :autosize="{ minRows: 1 }"
-                    :model-value="String(draft.mvs_development_directory ?? '')"
-                    :aria-invalid="fieldError === 'mvs_development_directory'"
-                    @update:model-value="
-                      updateField(
-                        { key: 'mvs_development_directory', label: '相机 SDK 路径', type: 'text' },
-                        $event,
-                      )
-                    "
-                  />
-                </ElFormItem>
-                <p class="muted">修改 SDK 路径后，请完全退出并重新打开软件再启动监测。</p>
-              </template>
             </div>
-          </section>
-          <section
-            v-for="group in previewGroups"
-            :key="group.name"
-            class="panel configuration-section parameter-card configuration-preview"
-            :aria-label="group.name"
-          >
-            <div class="configuration-heading">
-              <ElIcon class="config-icon" :class="`config-icon-${group.tone}`" :size="19"
-                ><component :is="group.icon"
-              /></ElIcon>
-              <h2>{{ group.name }}</h2>
-            </div>
-            <div class="configuration-card-content">
+            <div v-else class="configuration-card-content">
               <ElFormItem
-                v-for="field in group.fields"
+                v-for="field in card.group.fields"
                 :key="field.id"
                 :label="field.label"
                 :for="field.id"
               >
                 <ElInput :id="field.id" :model-value="field.value" readonly />
               </ElFormItem>
-              <ElFormItem v-if="group.action" class="preview-actions"
-                ><ElButton>{{ group.action }}</ElButton></ElFormItem
+              <ElFormItem v-if="card.group.action" class="preview-actions"
+                ><ElButton>{{ card.group.action }}</ElButton></ElFormItem
               >
             </div>
-          </section>
-          <section
-            class="panel configuration-section configuration-region"
-            aria-label="图像识别区域"
-          >
-            <div class="configuration-heading">
-              <ElIcon class="config-icon config-icon-purple" :size="19"><Camera /></ElIcon>
-              <h2>图像识别区域</h2>
-            </div>
-            <ElFormItem
-              label="启用识别区域"
-              for="roi.enabled"
-              :error="fieldError === 'roi.enabled' ? error : ''"
+            <p
+              v-if="card.group.name === '相机采集' && draft.capture_stop_mode === 'frames'"
+              class="muted"
             >
-              <ElSwitch
-                id="roi.enabled"
-                :model-value="draft['roi.enabled'] === true"
-                aria-label="启用识别区域"
-                @update:model-value="
-                  (value: string | number | boolean) => {
-                    draft['roi.enabled'] = value
-                    message = ''
-                  }
-                "
-              />
-            </ElFormItem>
-            <div class="region-fields">
-              <ElFormItem
-                v-for="field in regionFields"
-                :key="field.key"
-                :label="field.label"
-                :for="field.key"
-                :error="
-                  fieldError === field.key
-                    ? error
-                    : invalidFields.find((item) => item.field === field.key)?.message
-                "
-              >
-                <ElInput
-                  :id="field.key"
-                  :model-value="String(draft[field.key] ?? '')"
-                  :type="invalidFields.some((item) => item.field === field.key) ? 'text' : 'number'"
-                  step="1"
-                  :disabled="draft['roi.enabled'] !== true"
-                  :aria-invalid="
-                    fieldError === field.key ||
-                    invalidFields.some((item) => item.field === field.key)
-                  "
-                  @update:model-value="updateField(field, $event)"
-                >
-                  <template #suffix>px</template>
-                </ElInput>
-              </ElFormItem>
-            </div>
+              达到目标帧数后停止；最长采集时长作为安全超时上限。
+            </p>
           </section>
           <section
             class="panel configuration-section configuration-channels"
@@ -662,6 +651,36 @@ onActivated(() => {
                 >
               </ElFormItem>
             </div>
+          </section>
+          <!-- 相机 SDK 路径在设备环境卡片中单独展示。 -->
+          <section
+            class="panel configuration-section configuration-environment"
+            aria-label="设备环境"
+          >
+            <div class="configuration-heading">
+              <ElIcon class="config-icon config-icon-green" :size="19"><Connection /></ElIcon>
+              <h2>设备环境</h2>
+            </div>
+            <ElFormItem
+              label="相机 SDK 路径"
+              for="mvs_development_directory"
+              :error="fieldError === 'mvs_development_directory' ? error : ''"
+            >
+              <ElInput
+                id="mvs_development_directory"
+                type="textarea"
+                :autosize="{ minRows: 1 }"
+                :model-value="String(draft.mvs_development_directory ?? '')"
+                :aria-invalid="fieldError === 'mvs_development_directory'"
+                @update:model-value="
+                  updateField(
+                    { key: 'mvs_development_directory', label: '相机 SDK 路径', type: 'text' },
+                    $event,
+                  )
+                "
+              />
+            </ElFormItem>
+            <p class="muted">修改 SDK 路径后，请完全退出并重新打开软件再启动监测。</p>
           </section>
           <ElCollapse class="panel readonly-section">
             <ElCollapseItem name="readonly">
@@ -743,7 +762,7 @@ onActivated(() => {
 </template>
 
 <style scoped>
-/* 参数卡片按页面宽度排列，DI 和只读参数占满一行。 */
+/* 参数卡片按页面宽度排列。 */
 .configuration-page {
   container-type: inline-size;
 }
@@ -775,7 +794,9 @@ onActivated(() => {
   scrollbar-width: thin;
   scrollbar-color: #d5dae1 transparent;
 }
-.configuration-region,
+/* 相机、设备环境、DI 通道和只读参数占满一行。 */
+.configuration-camera,
+.configuration-environment,
 .configuration-channels,
 .readonly-section {
   grid-column: 1 / -1;
@@ -825,20 +846,20 @@ onActivated(() => {
   padding-top: 10px;
   overflow-wrap: anywhere;
 }
-.region-fields {
+.camera-fields {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
   gap: 16px;
 }
-.region-fields :deep(.el-form-item) {
+.camera-fields :deep(.el-form-item) {
   margin-bottom: 0;
 }
-.configuration-card-content :deep(textarea) {
+.configuration-camera > .muted {
+  margin-top: 16px;
+}
+.configuration-environment :deep(textarea) {
   overflow-wrap: anywhere;
   resize: none;
-}
-.camera-sdk-path {
-  margin-top: 16px;
 }
 .channel-list {
   display: grid;

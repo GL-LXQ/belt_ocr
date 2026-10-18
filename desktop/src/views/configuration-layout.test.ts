@@ -15,6 +15,8 @@ vi.mock('../lib/api', async (importOriginal) => ({
 const settings: Configuration = {
   camera_exposure_time_us: 1200,
   camera_gain: null,
+  camera_frame_rate_enabled: false,
+  camera_frame_rate_fps: 100,
   camera_line_selector: null,
   camera_line_mode: null,
   camera_line_source: null,
@@ -85,23 +87,24 @@ describe('系统配置分区布局', () => {
 
     // 参数按卡片分组，DI 通道独立通栏，所有卡片共用一个保存表单。
     const sections = wrapper.findAll('section.configuration-section')
-    expect(wrapper.findAll('.panel')).toHaveLength(10)
+    expect(wrapper.findAll('.panel')).toHaveLength(11)
     expect(wrapper.findAll('form')).toHaveLength(1)
     expect(wrapper.findAll('.parameter-card')).toHaveLength(6)
     expect(wrapper.get('.configuration-channels h2').text()).toBe('机器与 DI 通道')
-    expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(8)
+    expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(9)
     expect(sections.map((section) => section.get('h2').text())).toEqual([
-      '相机采集',
+      '图像识别区域',
       'IO 通信',
       '频率采集',
       '识别与周期',
       '数据分表',
       '数据备份',
-      '图像识别区域',
+      '相机采集',
       '机器与 DI 通道',
+      '设备环境',
     ])
     expect(sections.slice(0, 4).map((section) => section.findAll('.el-form-item').length)).toEqual([
-      6, 3, 2, 3,
+      5, 3, 2, 3,
     ])
     for (const section of sections) {
       expect(section.element.firstElementChild?.classList.contains('configuration-heading')).toBe(
@@ -112,9 +115,9 @@ describe('系统配置分区布局', () => {
       expect(label.text()).not.toBe('')
       expect(wrapper.find('[id="' + label.attributes('for') + '"]').exists()).toBe(true)
     }
-    expect(wrapper.findAll('.config-icon')).toHaveLength(8)
+    expect(wrapper.findAll('.config-icon')).toHaveLength(9)
     expect(wrapper.find('.config-icon button').exists()).toBe(false)
-    expect(wrapper.find('[aria-label="设备环境"]').exists()).toBe(false)
+    expect(wrapper.get('[aria-label="设备环境"] h2').text()).toBe('设备环境')
 
     // 频率上下限相邻且保留各自的输入标签，增益不添加未经确认的单位。
     expect(sections[2]!.findAll('input').map((input) => input.attributes('id'))).toEqual([
@@ -190,9 +193,33 @@ describe('系统配置分区布局', () => {
     })
   })
 
-  it('参数与通道按内容宽度排列，并采用组件库表单标签', () => {
+  it('识别区域保留紧凑滚动卡片，相机参数通栏并按内容宽度排列', async () => {
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+
+    // 识别区域标题保留在滚动内容之外，所有坐标跟随开关放在紧凑卡片中。
+    const regionCard = wrapper.get('[aria-label="图像识别区域"]')
+    expect(regionCard.classes()).toContain('parameter-card')
+    expect(regionCard.element.firstElementChild?.className).toBe('configuration-heading')
+    expect(regionCard.get('.configuration-card-content').findAll('.el-form-item')).toHaveLength(5)
+    expect(regionCard.find('.configuration-card-content .configuration-heading').exists()).toBe(
+      false,
+    )
+
+    // 相机字段在整行内排列，内容高度不再受紧凑卡片的滚动区限制。
+    const cameraCard = wrapper.get('[aria-label="相机采集"]')
+    expect(cameraCard.classes()).toContain('configuration-camera')
+    expect(cameraCard.classes()).not.toContain('parameter-card')
+    expect(cameraCard.find('.configuration-card-content').exists()).toBe(false)
+    expect(cameraCard.get('.camera-fields').findAll('.el-form-item')).toHaveLength(7)
+
+    // 保留卡片与通道断点，并将自适应多列布局用于相机字段。
     const styles = configurationSource.split('<style scoped>')[1]!
     expect(styles).toContain('container-type: inline-size')
+    expect(styles).toMatch(/\.configuration-camera,[\s\S]*?grid-column: 1 \/ -1/)
+    expect(styles).toMatch(
+      /\.camera-fields \{[^}]*grid-template-columns: repeat\(auto-fit, minmax\(min\(100%, 320px\), 1fr\)\)/,
+    )
     expect(styles).toMatch(/@container \(min-width: 736px\)[\s\S]*?repeat\(2, minmax\(0, 1fr\)\)/)
     expect(styles).toMatch(/@container \(min-width: 1112px\)[\s\S]*?repeat\(3, minmax\(0, 1fr\)\)/)
     expect(styles).toContain('.el-form-item__label')

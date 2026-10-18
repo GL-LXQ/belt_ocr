@@ -38,6 +38,8 @@ beforeEach(() => {
   settings = {
     camera_exposure_time_us: 80,
     camera_gain: 0,
+    camera_frame_rate_enabled: false,
+    camera_frame_rate_fps: 100,
     capture_start_delay_ms: 1800,
     capture_stop_mode: 'duration',
     capture_target_frame_count: 120,
@@ -88,16 +90,19 @@ describe('相机采集配置', () => {
     expect(camera.findAll('.el-form-item__label').map((field) => field.text())).toEqual([
       '曝光时间',
       '增益',
+      '限制相机帧率',
+      '目标帧率',
       '启动拍照延迟',
       '采集停止模式',
       '采集时长',
-      '相机 SDK 路径',
     ])
-    expect(camera.findAll('.el-input input')).toHaveLength(4)
+    expect(camera.findAll('.el-input input')).toHaveLength(5)
     expect(camera.find('select').exists()).toBe(false)
     expect(camera.get<HTMLInputElement>('input[value="duration"]').element.checked).toBe(true)
     expect(camera.get<HTMLInputElement>('input[value="frames"]').element.checked).toBe(false)
-    expect(camera.text()).toContain('启动拍照延迟从 START 信号开始计算；采集时长不包含等待时间。')
+    expect(camera.text()).not.toContain(
+      '启动拍照延迟从 START 信号开始计算；采集时长不包含等待时间。',
+    )
     expect(wrapper.find('#capture_target_frame_count').exists()).toBe(false)
     expect(wrapper.get('.readonly-section').text()).not.toContain('capture_target_frame_count')
     expect(wrapper.get('#capture_start_delay_ms').attributes('step')).toBe('1')
@@ -107,13 +112,14 @@ describe('相机采集配置', () => {
     expect(wrapper.get('#capture_window_ms').attributes('min')).toBe('1')
     expect(wrapper.get('#capture_window_ms').attributes('max')).toBe('5000')
 
-    // SDK 路径及重启说明归入相机卡片的滚动内容。
-    const cameraContent = camera.get('.configuration-card-content')
+    // SDK 路径及重启说明保留在独立设备环境卡片中。
+    const environment = wrapper.get('[aria-label="设备环境"]')
+    expect(camera.find('#mvs_development_directory').exists()).toBe(false)
     expect(wrapper.findAll('#mvs_development_directory')).toHaveLength(1)
-    expect(cameraContent.get<HTMLTextAreaElement>('#mvs_development_directory').element.value).toBe(
+    expect(environment.get<HTMLTextAreaElement>('#mvs_development_directory').element.value).toBe(
       '../MVS/Development',
     )
-    expect(cameraContent.text()).toContain('修改 SDK 路径后，请完全退出并重新打开软件再启动监测。')
+    expect(environment.text()).toContain('修改 SDK 路径后，请完全退出并重新打开软件再启动监测。')
 
     // 隐藏的相机字段仍不单独展示。
     for (const key of hiddenFields) {
@@ -134,11 +140,12 @@ describe('相机采集配置', () => {
     expect(camera.findAll('.el-form-item__label').map((field) => field.text())).toEqual([
       '曝光时间',
       '增益',
+      '限制相机帧率',
+      '目标帧率',
       '启动拍照延迟',
       '采集停止模式',
       '目标帧数',
       '最长采集时长',
-      '相机 SDK 路径',
     ])
     expect(camera.text()).toContain('达到目标帧数后停止；最长采集时长作为安全超时上限。')
 
@@ -152,6 +159,110 @@ describe('相机采集配置', () => {
     expect(wrapper.get('#capture_window_ms').attributes('max')).toBe('5000')
     expect(wrapper.get('.readonly-section').text()).not.toContain('capture_stop_mode')
     expect(wrapper.get('.readonly-section').text()).not.toContain('capture_target_frame_count')
+  })
+
+  it('帧率限制默认关闭，切换保留目标值并保存开关和小数帧率', async () => {
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+
+    // 默认显示公共帧率配置，关闭时禁用目标帧率输入。
+    const frameRateSwitch = wrapper.get('[aria-label="限制相机帧率"]')
+    const frameRateInput = wrapper.get<HTMLInputElement>('#camera_frame_rate_fps')
+    expect(frameRateSwitch.attributes('aria-checked')).toBe('false')
+    expect(frameRateInput.element.value).toBe('100')
+    expect(frameRateInput.attributes('disabled')).toBeDefined()
+    expect(frameRateInput.attributes('step')).toBe('any')
+    expect(frameRateInput.attributes('max')).toBeUndefined()
+    expect(wrapper.get('.readonly-section').text()).not.toContain('camera_frame_rate')
+    expect(wrapper.get('[aria-label="相机采集"]').text()).toContain('FPS')
+
+    // 开启后编辑小数帧率，多次切换保留输入值。
+    await frameRateSwitch.trigger('click')
+    expect(frameRateInput.attributes('disabled')).toBeUndefined()
+    await frameRateInput.setValue('125.5')
+    await frameRateSwitch.trigger('click')
+    expect(frameRateInput.attributes('disabled')).toBeDefined()
+    expect(frameRateInput.element.value).toBe('125.5')
+    await frameRateSwitch.trigger('click')
+    expect(frameRateInput.element.value).toBe('125.5')
+
+    // 保存并重新读取后显示已启用的目标帧率。
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(settings).toMatchObject({
+      camera_frame_rate_enabled: true,
+      camera_frame_rate_fps: 125.5,
+    })
+    await getButton('重新读取').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[aria-label="限制相机帧率"]').attributes('aria-checked')).toBe('true')
+    expect(wrapper.get<HTMLInputElement>('#camera_frame_rate_fps').element.value).toBe('125.5')
+    expect(wrapper.get('#camera_frame_rate_fps').attributes('disabled')).toBeUndefined()
+
+    // 关闭后仍提交并保留目标值，重新读取继续禁用输入。
+    await wrapper.get('[aria-label="限制相机帧率"]').trigger('click')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const saveRequest = vi.mocked(api).mock.calls.at(-1)!
+    expect(JSON.parse(saveRequest[1]!.body as string).settings).toMatchObject({
+      camera_frame_rate_enabled: false,
+      camera_frame_rate_fps: 125.5,
+    })
+    await getButton('重新读取').trigger('click')
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('#camera_frame_rate_fps').element.value).toBe('125.5')
+    expect(wrapper.get('#camera_frame_rate_fps').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('已与配置同步')
+  })
+
+  it.each(['0', '-1', ''])('目标帧率 %s 保存失败时保留输入并显示字段错误', async (inputValue) => {
+    settings.camera_frame_rate_enabled = true
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+
+    // 提交输入值，并沿用后端校验错误提示。
+    await wrapper.get('#camera_frame_rate_fps').setValue(inputValue)
+    const errorMessage = '目标帧率必须为有限正数。'
+    vi.mocked(api).mockRejectedValueOnce(new ApiError(errorMessage, 400, 'camera_frame_rate_fps'))
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('#camera_frame_rate_fps').attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get<HTMLInputElement>('#camera_frame_rate_fps').element.value).toBe(inputValue)
+    expect(wrapper.get('.configuration-footer [role="alert"]').text()).toContain(errorMessage)
+    expect(wrapper.find('[role="status"]').exists()).toBe(false)
+  })
+
+  it('非有限目标帧率保留原文，修正后恢复数字输入并清除字段错误', async () => {
+    settings.camera_frame_rate_enabled = true
+    settings.camera_frame_rate_fps = 'Infinity'
+    vi.mocked(api).mockResolvedValueOnce({
+      settings: structuredClone(settings),
+      revision: 'revision-1',
+      restart_required: false,
+      invalid_fields: [
+        {
+          field: 'camera_frame_rate_fps',
+          raw_value: 'Infinity',
+          message: '配置包含非有限数值，请输入有效数字。',
+        },
+      ],
+    })
+
+    // 原样显示配置中的非有限数值和字段错误。
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('#camera_frame_rate_fps').element.value).toBe('Infinity')
+    expect(wrapper.get('#camera_frame_rate_fps').attributes('type')).toBe('text')
+    expect(wrapper.get('#camera_frame_rate_fps').attributes('aria-invalid')).toBe('true')
+
+    // 修正后恢复数字输入，保存有限正数。
+    await wrapper.get('#camera_frame_rate_fps').setValue('0.5')
+    expect(wrapper.get('#camera_frame_rate_fps').attributes('type')).toBe('number')
+    expect(wrapper.get('#camera_frame_rate_fps').attributes('aria-invalid')).toBe('false')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(settings.camera_frame_rate_fps).toBe(0.5)
+    expect(wrapper.text()).not.toContain('camera_frame_rate_fps = Infinity')
   })
 
   it('非有限数值的停止模式修正为单选值后清除字段错误', async () => {

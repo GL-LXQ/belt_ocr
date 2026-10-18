@@ -46,6 +46,8 @@ EDITABLE_SECTIONS = {
     "diagnostics.enabled": "diagnostics",
     "camera_exposure_time_us": "camera",
     "camera_gain": "camera",
+    "camera_frame_rate_enabled": "camera",
+    "camera_frame_rate_fps": "camera",
     "camera_line_selector": "camera",
     "camera_line_mode": "camera",
     "camera_line_source": "camera",
@@ -91,6 +93,8 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
         "capture_stop_mode",
         "capture_window_ms",
         "capture_target_frame_count",
+        "camera_frame_rate_enabled",
+        "camera_frame_rate_fps",
     ):
         settings.setdefault(name, AppConfig.__dataclass_fields__[name].default)
     for section_name, model in (("roi", ROIConfig), ("diagnostics", DiagnosticsConfig)):
@@ -216,9 +220,13 @@ class ConfigurationService:
             if name == "camera_strobe_enabled" and value is not None and type(value) is not bool:
                 raise ConfigurationServiceError("频闪输出必须是开启、关闭或沿用设备。", name)
 
-            # 独立段落的开关只接受布尔值。
+            # 帧率限制和独立段落的开关只接受布尔值。
             if (
-                name in ("roi.enabled", "diagnostics.enabled")
+                name in (
+                    "camera_frame_rate_enabled",
+                    "roi.enabled",
+                    "diagnostics.enabled",
+                )
                 and type(value) is not bool
             ):
                 raise ConfigurationServiceError(f"{name} 必须是布尔值。", name)

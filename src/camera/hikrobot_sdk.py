@@ -416,6 +416,7 @@ class MvsSdk:
         line_source: str | None = None,
         strobe_enabled: bool | None = None,
         frame_rate_enabled: bool = False,
+        frame_rate_fps: float = 100.0,
     ) -> MvsCamera:
         """按序列号打开相机，写入采集、图像和频闪参数。
 
@@ -428,7 +429,8 @@ class MvsSdk:
             line_mode: 可选线路模式名称。
             line_source: 可选线路信号源名称。
             strobe_enabled: 可选频闪输出使能值。
-            frame_rate_enabled: 帧率控制开关，默认关闭，开启时沿用设备已有帧率值。
+            frame_rate_enabled: 帧率限制开关，默认关闭。
+            frame_rate_fps: 启用帧率限制时写入的目标帧率，单位 FPS。
 
         Returns:
             返回示例：
@@ -509,6 +511,17 @@ class MvsSdk:
                     "设置相机参数 AcquisitionFrameRateEnable 失败，"
                     f"错误码：0x{return_code:08X}"
                 )
+
+            # 启用限制后写入目标帧率。
+            if frame_rate_enabled:
+                return_code = handle.MV_CC_SetFloatValue(
+                    "AcquisitionFrameRate", frame_rate_fps
+                )
+                if return_code != self.binding.errors.MV_OK:
+                    raise MvsError(
+                        "设置相机参数 AcquisitionFrameRate 失败，"
+                        f"错误码：0x{return_code:08X}"
+                    )
 
             # 先选择输出线路，再写入该线路的模式和信号源。
             line_parameters = [

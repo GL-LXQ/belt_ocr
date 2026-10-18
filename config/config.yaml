@@ -16,7 +16,8 @@ camera:
   camera_pixel_format: Mono8    # 相机输出格式；Mono8 表示 8 位灰度图。
   camera_exposure_time_us: 80    # 曝光时间，单位微秒；80 表示 0.08 毫秒，设置后关闭自动曝光。
   camera_gain: 0    # 手动增益，0 表示设为 0，设置后关闭自动增益。
-  camera_frame_rate_enabled: false    # 是否启用帧率控制，false表示不启用，即相机按最大帧数取流
+  camera_frame_rate_enabled: false    # 是否启用相机帧率限制
+  camera_frame_rate_fps: 100    # 目标帧率，单位 FPS
   camera_line_selector: Line1    # 设置频闪输出时操作的相机线路
   camera_line_mode: null    # 相机线路模式；null 表示不主动改动，沿用设备当前设置。
   camera_line_source: ExposureStartActive     # 线路输出的信号源；ExposureStartActive 为相机提供的曝光相关信号名称。

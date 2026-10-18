@@ -133,6 +133,8 @@ def test_runtime_host_uses_latest_configuration_on_each_start(tmp_path: Path, mo
     }
     draft.update(
         camera_gain=2.5,
+        camera_frame_rate_enabled=True,
+        camera_frame_rate_fps=125.5,
         modbus_baudrate=115200,
         ocr_result_timeout_ms=5000,
         capture_start_delay_ms=1800,
@@ -146,6 +148,8 @@ def test_runtime_host_uses_latest_configuration_on_each_start(tmp_path: Path, mo
 
     assert len(created_runtimes) == 2
     assert loaded_configurations[0].camera_gain == 0.0
+    assert loaded_configurations[0].camera_frame_rate_enabled is False
+    assert loaded_configurations[0].camera_frame_rate_fps == 100.0
     assert loaded_configurations[0].modbus_baudrate == 9600
     assert loaded_configurations[0].ocr_result_timeout_ms == 30000
     assert loaded_configurations[0].capture_start_delay_ms == 0
@@ -153,6 +157,8 @@ def test_runtime_host_uses_latest_configuration_on_each_start(tmp_path: Path, mo
     assert loaded_configurations[0].capture_window_ms == 2000
     assert loaded_configurations[0].capture_target_frame_count == 120
     assert loaded_configurations[1].camera_gain == 2.5
+    assert loaded_configurations[1].camera_frame_rate_enabled is True
+    assert loaded_configurations[1].camera_frame_rate_fps == 125.5
     assert loaded_configurations[1].modbus_baudrate == 115200
     assert loaded_configurations[1].ocr_result_timeout_ms == 5000
     assert loaded_configurations[1].capture_start_delay_ms == 1800
@@ -168,6 +174,8 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(tmp_path: Path
         load_config(tmp_path),
         capture_stop_mode="frames",
         capture_target_frame_count=240,
+        camera_frame_rate_enabled=True,
+        camera_frame_rate_fps=125.5,
     )
     captured_machine_configs = []
     captured_camera_parameters = []
@@ -219,6 +227,8 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(tmp_path: Path
     machine_config = captured_machine_configs[0]
     assert machine_config.camera_exposure_time_us == 80.0
     assert machine_config.camera_gain == 0.0
+    assert machine_config.camera_frame_rate_enabled is True
+    assert machine_config.camera_frame_rate_fps == 125.5
     assert captured_camera_parameters == [{
         "capture_stop_mode": "frames",
         "capture_target_frame_count": 240,
@@ -274,6 +284,7 @@ def test_system_runtime_passes_modbus_parameters_during_start(tmp_path: Path, mo
             camera_line_source=None,
             camera_strobe_enabled=None,
             camera_frame_rate_enabled=False,
+            camera_frame_rate_fps=100.0,
         )
         camera = SimpleNamespace(sdk_camera=None)
         frequency_adapter = SimpleNamespace(listen_measurements=lambda: None)
@@ -804,6 +815,164 @@ def test_capture_timing_configuration_round_trip(
     assert saved["settings"]["capture_start_delay_ms"] == capture_start_delay_ms
     assert saved["settings"]["capture_window_ms"] == capture_window_ms
     assert saved["restart_required"] is False
+
+
+@pytest.mark.parametrize("existing_frame_rate_enabled", [None, False, True])
+def test_legacy_configuration_uses_default_target_frame_rate(
+    tmp_path, existing_frame_rate_enabled
+):
+    """验证旧配置补充目标帧率，并保留原有开关和其他相机参数。"""
+    # 创建缺少目标帧率的旧配置，并保留已有开关。
+    create_configuration_file(tmp_path)
+    configuration_path = tmp_path / "config.yaml"
+    document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
+    if existing_frame_rate_enabled is not None:
+        document["camera"]["camera_frame_rate_enabled"] = existing_frame_rate_enabled
+    configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
+
+    # 运行配置和页面读取到相同的缺省目标帧率。
+    configuration = load_config(tmp_path)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    expected_enabled = existing_frame_rate_enabled is True
+    assert configuration.camera_frame_rate_enabled is expected_enabled
+    assert configuration.camera_frame_rate_fps == 100.0
+    assert snapshot["settings"]["camera_frame_rate_enabled"] is expected_enabled
+    assert snapshot["settings"]["camera_frame_rate_fps"] == 100.0
+
+    # 保存其他相机参数后，旧配置继续使用默认目标帧率。
+    saved = service.save_configuration(
+        {"camera_gain": 2.5},
+        lambda: {"machines": [{"id": 1, "enabled": True}]},
+        expected_revision=snapshot["revision"],
+    )
+    assert load_config(tmp_path).camera_frame_rate_fps == 100.0
+    assert saved["settings"]["camera_frame_rate_enabled"] is expected_enabled
+    assert saved["settings"]["camera_frame_rate_fps"] == 100.0
+    assert service.read_configuration()["settings"] == saved["settings"]
+
+
+@pytest.mark.parametrize("target_frame_rate", [1, 0.5, 125.5, 1000000])
+def test_frame_rate_configuration_round_trip_preserves_disabled_target(
+    tmp_path, target_frame_rate
+):
+    """验证保存并切换开关时保留目标 FPS，运行配置使用保存值。"""
+    # 准备页面读取基线和机器绑定。
+    create_configuration_file(tmp_path)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    machine_reader = lambda: {"machines": [{"id": 1, "enabled": True}]}
+
+    # 开启限制并保存整数或小数目标帧率。
+    saved = service.save_configuration(
+        {
+            "camera_frame_rate_enabled": True,
+            "camera_frame_rate_fps": target_frame_rate,
+        },
+        machine_reader,
+        expected_revision=snapshot["revision"],
+    )
+    configuration = load_config(tmp_path)
+    assert configuration.camera_frame_rate_enabled is True
+    assert configuration.camera_frame_rate_fps == target_frame_rate
+    assert saved["settings"]["camera_frame_rate_fps"] == target_frame_rate
+
+    # 只关闭限制，保存的目标值仍在 camera 段落中。
+    disabled = service.save_configuration(
+        {"camera_frame_rate_enabled": False},
+        machine_reader,
+        expected_revision=saved["revision"],
+    )
+    document = yaml.safe_load(service.configuration_path.read_text(encoding="utf-8"))
+    assert document["camera"]["camera_frame_rate_enabled"] is False
+    assert document["camera"]["camera_frame_rate_fps"] == target_frame_rate
+    assert load_config(tmp_path).camera_frame_rate_fps == target_frame_rate
+    assert disabled["settings"]["camera_frame_rate_fps"] == target_frame_rate
+
+    # 新配置服务重新读取后开启限制，继续使用原来的目标值。
+    restarted_service = ConfigurationService(tmp_path)
+    reread = restarted_service.read_configuration()
+    assert reread["settings"]["camera_frame_rate_enabled"] is False
+    assert reread["settings"]["camera_frame_rate_fps"] == target_frame_rate
+    restarted_service.save_configuration(
+        {"camera_frame_rate_enabled": True},
+        machine_reader,
+        expected_revision=reread["revision"],
+    )
+    configuration = load_config(tmp_path)
+    assert configuration.camera_frame_rate_enabled is True
+    assert configuration.camera_frame_rate_fps == target_frame_rate
+
+
+@pytest.mark.parametrize("frame_rate_enabled", [False, True])
+@pytest.mark.parametrize(
+    "target_frame_rate",
+    [True, False, "100", "", None, 0, -1, float("inf"), -float("inf"), float("nan")],
+)
+def test_frame_rate_configuration_rejects_invalid_target_without_writing(
+    tmp_path, frame_rate_enabled, target_frame_rate
+):
+    """验证两种开关状态均拒绝非法 FPS，失败草稿不改写配置。"""
+    # 准备完整运行配置与原始文件基线。
+    create_configuration_file(tmp_path)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    original_bytes = service.configuration_path.read_bytes()
+    configuration = load_config(tmp_path)
+
+    # 直接运行配置校验，确认布尔值、文本和非正有限数都被拒绝。
+    invalid_configuration = replace(
+        configuration,
+        camera_frame_rate_enabled=frame_rate_enabled,
+        camera_frame_rate_fps=target_frame_rate,
+    )
+    with pytest.raises(ValueError, match="camera_frame_rate_fps"):
+        invalid_configuration.validate()
+
+    # 页面保存失败时指出目标帧率字段，原文件和服务基线保持不变。
+    with pytest.raises(ConfigurationServiceError) as failure:
+        service.save_configuration(
+            {
+                "camera_frame_rate_enabled": frame_rate_enabled,
+                "camera_frame_rate_fps": target_frame_rate,
+            },
+            lambda: {"machines": [{"id": 1, "enabled": True}]},
+            expected_revision=snapshot["revision"],
+        )
+    assert failure.value.field == "camera_frame_rate_fps"
+    assert service.configuration_path.read_bytes() == original_bytes
+    assert service.read_configuration() == snapshot
+
+    # 手工写入非法目标值后，下次启动读取同样拒绝该配置。
+    document = yaml.safe_load(original_bytes.decode("utf-8"))
+    document["camera"]["camera_frame_rate_enabled"] = frame_rate_enabled
+    document["camera"]["camera_frame_rate_fps"] = target_frame_rate
+    service.configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    with pytest.raises(ValueError, match="camera_frame_rate_fps"):
+        load_config(tmp_path)
+
+
+@pytest.mark.parametrize("frame_rate_enabled", [None, 0, 1, "false"])
+def test_frame_rate_configuration_rejects_non_boolean_switch(
+    tmp_path, frame_rate_enabled
+):
+    """验证帧率限制开关只接受布尔值，非法草稿不写入文件。"""
+    # 准备配置读取基线。
+    create_configuration_file(tmp_path)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    original_bytes = service.configuration_path.read_bytes()
+
+    # 提交非法开关并检查字段提示与原文件。
+    with pytest.raises(ConfigurationServiceError) as failure:
+        service.save_configuration(
+            {"camera_frame_rate_enabled": frame_rate_enabled},
+            lambda: {"machines": [{"id": 1, "enabled": True}]},
+            expected_revision=snapshot["revision"],
+        )
+    assert failure.value.field == "camera_frame_rate_enabled"
+    assert service.configuration_path.read_bytes() == original_bytes
+    assert service.read_configuration() == snapshot
 
 
 @pytest.mark.parametrize(

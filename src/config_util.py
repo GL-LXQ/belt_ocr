@@ -24,6 +24,7 @@ class MachineConfig:
     camera_line_source: str | None = None  # 相机线路信号源
     camera_strobe_enabled: bool | None = None  # 是否启用相机频闪输出
     camera_frame_rate_enabled: bool = False  # 是否启用相机帧率控制
+    camera_frame_rate_fps: float = 100.0  # 相机目标帧率，单位 FPS
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,7 @@ class AppConfig:
     camera_line_source: str | None = None  # 公共相机线路信号源
     camera_strobe_enabled: bool | None = None  # 是否启用公共相机频闪输出
     camera_frame_rate_enabled: bool = False  # 是否启用公共相机帧率控制
+    camera_frame_rate_fps: float = 100.0  # 公共相机目标帧率，单位 FPS
     frequency_interval_ms: int = 100  # 频率读取间隔配置
     minimum_frequency_hz: float = 0.01  # 有效频率下限
     maximum_frequency_hz: float = 10000.0  # 有效频率上限
@@ -104,9 +106,10 @@ class AppConfig:
             if type(value) is not int or not minimum <= value <= maximum:
                 raise ValueError(f"{parameter} 必须是 {minimum}～{maximum} 范围内的整数。")
 
-        # 列出必须为正数的期限、间隔和容量参数名。
+        # 列出必须为正数的帧率、期限、间隔和容量参数名。
         positive_parameters = (
             "camera_timeout_ms",
+            "camera_frame_rate_fps",
             "frequency_interval_ms",
             "ocr_result_timeout_ms",
             "max_cycle_open_ms", "event_queue_capacity",
@@ -209,6 +212,7 @@ def read_configuration_settings(configuration_directory: Path) -> dict:
                 "camera_exposure_time_us": 80.0,  # 相机曝光时间，微秒
                 "camera_gain": 0.0,  # 相机增益
                 "camera_frame_rate_enabled": False,  # 相机帧率控制开关
+                "camera_frame_rate_fps": 100.0,  # 相机目标帧率，单位 FPS
                 "camera_line_selector": None,  # 相机输出线路待现场填写
                 "camera_line_mode": "Strobe",  # 相机线路模式
                 "camera_line_source": None,  # 相机线路信号源待现场填写
@@ -334,6 +338,7 @@ def load_config(configuration_directory: Path) -> AppConfig:
                 camera_exposure_time_us=80.0,  # 相机曝光时间，微秒
                 camera_gain=0.0,  # 相机增益
                 camera_frame_rate_enabled=False,  # 相机帧率控制开关
+                camera_frame_rate_fps=100.0,  # 相机目标帧率，单位 FPS
                 camera_line_selector="现场线路值",  # 相机输出线路
                 camera_line_mode="Strobe",  # 相机线路模式
                 camera_line_source="现场信号源值",  # 相机线路信号源
