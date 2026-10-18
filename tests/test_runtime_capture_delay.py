@@ -1,0 +1,310 @@
+import asyncio
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+import pytest_asyncio
+
+from src.config_util import AppConfig
+from src.enums import EventType
+from src.models import FrequencyMeasurement, RuntimeEvent
+from src.runtime import system_runtime as system_runtime_module
+
+
+@pytest_asyncio.fixture
+async def delayed_runtime(tmp_path, monkeypatch):
+    """准备真实机器运行时、采集器和独立数据库。"""
+    # 替换 OCR 处理器，保留真实运行时和数据库。
+    recognizer = SimpleNamespace(
+        close_async=AsyncMock(),
+        request_abort=Mock(),
+        has_pending_operation=Mock(return_value=False),
+    )
+    monkeypatch.setattr(
+        system_runtime_module, "TextRecognizer", lambda directory: recognizer
+    )
+    configuration = AppConfig(
+        database_path=tmp_path / "runtime.db",
+        evidence_directory=tmp_path / "evidence",
+        mvs_development_directory=tmp_path,
+        capture_start_delay_ms=1800,
+    )
+    runtime = system_runtime_module.SystemRuntime(configuration, Mock())
+    runtime.database.initialize()
+
+    # 登记三台机器，建立本次监测共用的采集线程池。
+    for machine_number in range(1, 4):
+        runtime.database.machine_repo.insert(
+            f"测试机器{machine_number}",
+            f"CAM{machine_number}",
+            f"FREQ{machine_number}",
+        )
+    runtime.initialize_machines()
+
+    # 延迟结束前调用 SDK 启动取流即使测试失败。
+    for machine in runtime.machines.values():
+        machine.camera.sdk_camera = SimpleNamespace(
+            closed=False,
+            faulted=False,
+            capture_lock=threading.Lock(),
+            serial=machine.machine_config.camera_serial,
+            received_frame_count=0,
+            start_grabbing=Mock(side_effect=AssertionError("不应启动取流")),
+            stop_grabbing=Mock(),
+        )
+        machine.initialized = True
+
+    try:
+        yield runtime
+    finally:
+        # 清理测试中的采集、审计和数据库资源。
+        runtime.application_exit_requested.set()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_start_delay_uses_received_event_time(delayed_runtime):
+    """验证事件排队时间计入启动延迟。"""
+    # 使用已经排队一段时间的 START 事件启动周期。
+    machine = delayed_runtime.machines["1"]
+    received_monotonic = time.monotonic() - 0.4
+    event = RuntimeEvent(
+        EventType.MACHINE_STARTED,
+        "1",
+        received_monotonic=received_monotonic,
+    )
+    await machine.handle_machine_start(event)
+
+    # 周期与采集任务沿用同一个 START 接收时间。
+    assert machine.active_cycle.capture_start_time == received_monotonic
+    assert machine.camera.current_capture.capture_start_time == received_monotonic
+    assert machine.camera.capture_start_delay_ms == 1800
+    machine.camera.sdk_camera.start_grabbing.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_direct_start_records_current_monotonic_time(delayed_runtime):
+    """验证直接调用启动入口时记录当前单调时间。"""
+    machine = delayed_runtime.machines["1"]
+    started_at = time.monotonic()
+    await machine.handle_machine_start()
+
+    assert started_at <= machine.active_cycle.capture_start_time <= time.monotonic()
+    assert machine.camera.current_capture.capture_start_time == (
+        machine.active_cycle.capture_start_time
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stop_event_type",
+    [EventType.MACHINE_CLOSED, EventType.IO_INTERRUPTED, EventType.SHUTDOWN],
+)
+async def test_machine_events_stop_capture_during_delay(
+    delayed_runtime, stop_event_type
+):
+    """验证机器事件在延迟期间立即停采并归还采集锁。"""
+    # 启动周期并等待采集流程进入异步延迟。
+    machine = delayed_runtime.machines["1"]
+    await machine.handle_machine_start(RuntimeEvent(EventType.MACHINE_STARTED, "1"))
+    capture_task = machine.camera.current_capture
+    workflow_task = machine.camera.capture_workflow_task
+    await asyncio.sleep(0)
+
+    # 通过真实事件入口停止等待中的采集。
+    event = RuntimeEvent(stop_event_type, "1")
+    await asyncio.wait_for(machine.process_event(event), 0.3)
+    await asyncio.wait_for(workflow_task, 0.3)
+
+    # 等待结束后没有启动 SDK，也没有遗留采集锁。
+    assert capture_task.stop_requested.is_set()
+    assert capture_task.capture_finished.is_set()
+    assert not machine.camera.sdk_camera.capture_lock.locked()
+    assert machine.active_cycle_id is None
+    machine.camera.sdk_camera.start_grabbing.assert_not_called()
+    machine.camera.sdk_camera.stop_grabbing.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cycle_failure_stops_capture_during_delay(delayed_runtime):
+    """验证周期失败可以取消尚未开始的采集。"""
+    # 在采集延迟期间登记周期失败。
+    machine = delayed_runtime.machines["1"]
+    await machine.handle_machine_start()
+    capture_task = machine.camera.current_capture
+    workflow_task = machine.camera.capture_workflow_task
+    await asyncio.sleep(0)
+    await asyncio.wait_for(
+        machine.handle_cycle_failure(machine.active_cycle, "测试周期失败"), 0.3
+    )
+    await asyncio.wait_for(workflow_task, 0.3)
+
+    # 失败处理完成后归还采集锁，不启动相机。
+    assert capture_task.stop_requested.is_set()
+    assert capture_task.capture_finished.is_set()
+    assert not machine.camera.sdk_camera.capture_lock.locked()
+    machine.camera.sdk_camera.start_grabbing.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_three_machine_starts_and_close_do_not_wait_for_delay(delayed_runtime):
+    """验证三台机器和同机关闭均不等待拍照延迟。"""
+    # 为每台机器运行真实 FIFO 事件处理任务。
+    workers = [
+        asyncio.create_task(machine.listen_events())
+        for machine in delayed_runtime.machines.values()
+    ]
+    delayed_runtime.worker_tasks.extend(workers)
+    try:
+        # 三台机器的 START 都应在延迟结束前处理完成。
+        for machine_id in delayed_runtime.machines:
+            await delayed_runtime.publish_event(
+                RuntimeEvent(EventType.MACHINE_STARTED, machine_id)
+            )
+        await asyncio.wait_for(
+            asyncio.gather(
+                *(
+                    machine.queue.join()
+                    for machine in delayed_runtime.machines.values()
+                )
+            ),
+            0.3,
+        )
+        assert all(
+            machine.active_cycle is not None
+            for machine in delayed_runtime.machines.values()
+        )
+
+        # 等待拍照期间，第二台机器仍能接收本轮频率读数。
+        second_machine = delayed_runtime.machines["2"]
+        measurement = FrequencyMeasurement(
+            cycle_id=second_machine.active_cycle_id,
+            frequency_meter_serial="FREQ2",
+            value_hz=50.0,
+        )
+        await delayed_runtime.publish_event(
+            RuntimeEvent(
+                EventType.FREQUENCY_MEASURED,
+                "2",
+                measurement.cycle_id,
+                measurement,
+            )
+        )
+        await asyncio.wait_for(second_machine.queue.join(), 0.3)
+        assert second_machine.active_cycle.measurement_frequencies == [measurement]
+
+        # 第一台机器关闭后，另外两台机器仍在等待拍照。
+        await delayed_runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
+        await asyncio.wait_for(delayed_runtime.machines["1"].queue.join(), 0.3)
+        assert delayed_runtime.machines["1"].active_cycle_id is None
+        assert all(
+            delayed_runtime.machines[machine_id].active_cycle is not None
+            for machine_id in ("2", "3")
+        )
+    finally:
+        # 停止事件处理任务，剩余资源由测试夹具统一回收。
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        delayed_runtime.worker_tasks.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_reason", ["application_exit", "system_failure"])
+async def test_shutdown_cancels_delay_before_slow_ocr_cleanup(
+    delayed_runtime, stop_reason
+):
+    """验证慢 OCR 清理不会让待拍照任务继续启动。"""
+    # 启动相机延迟，并将剩余等待缩短至 50ms。
+    machine = delayed_runtime.machines["1"]
+    event = RuntimeEvent(
+        EventType.MACHINE_STARTED,
+        "1",
+        received_monotonic=time.monotonic() - 1.75,
+    )
+    await machine.handle_machine_start(event)
+    capture_task = machine.camera.current_capture
+    workflow_task = machine.camera.capture_workflow_task
+
+    # 保持 OCR 清理等待，观察此期间的相机任务。
+    cleanup_started = asyncio.Event()
+    allow_cleanup = asyncio.Event()
+
+    async def wait_for_cleanup():
+        cleanup_started.set()
+        await allow_cleanup.wait()
+
+    delayed_runtime.text_recognizer.close_async.side_effect = wait_for_cleanup
+    if stop_reason == "application_exit":
+        delayed_runtime.request_stop(application_exit=True)
+    else:
+        delayed_runtime.handle_system_failure(RuntimeError("测试系统故障"))
+    stop_task = asyncio.create_task(delayed_runtime.stop())
+    try:
+        # OCR 仍在清理时，采集等待已取消并归还锁。
+        await asyncio.wait_for(cleanup_started.wait(), 0.3)
+        await asyncio.wait_for(workflow_task, 0.3)
+        assert not stop_task.done()
+        assert capture_task.stop_requested.is_set()
+        assert not machine.camera.sdk_camera.capture_lock.locked()
+        machine.camera.sdk_camera.start_grabbing.assert_not_called()
+
+        # 慢 OCR 清理期间忽略另一台机器迟到的启动处理。
+        second_machine = delayed_runtime.machines["2"]
+        await second_machine.handle_machine_start()
+        assert not second_machine.accepting_starts
+        assert second_machine.active_cycle is None
+        assert second_machine.camera.current_capture is None
+        second_machine.camera.sdk_camera.start_grabbing.assert_not_called()
+    finally:
+        # 放行清理并确认系统停止任务完整退出。
+        allow_cleanup.set()
+        await asyncio.wait_for(stop_task, 2)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_ignores_start_queued_before_stopping(
+    delayed_runtime, monkeypatch
+):
+    """验证停止期间晚处理的排队 START 不会创建采集。"""
+    # 在第二台机器队列中预先放入 START，暂不启动它的 worker。
+    first_machine = delayed_runtime.machines["1"]
+    second_machine = delayed_runtime.machines["2"]
+    await delayed_runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, "2"))
+    first_shutdown_started = asyncio.Event()
+    allow_first_shutdown = asyncio.Event()
+    process_first_event = first_machine.process_event
+
+    # 阻塞第一台机器的 SHUTDOWN 回执，让停止流程保持排空阶段。
+    async def block_first_shutdown(event):
+        if event.event_type == EventType.SHUTDOWN:
+            first_shutdown_started.set()
+            await allow_first_shutdown.wait()
+        await process_first_event(event)
+
+    monkeypatch.setattr(first_machine, "process_event", block_first_shutdown)
+    first_worker = asyncio.create_task(first_machine.listen_events())
+    delayed_runtime.worker_tasks.append(first_worker)
+    stop_task = asyncio.create_task(delayed_runtime.stop())
+    try:
+        # 第一台机器仍未完成关闭时，再启动其余机器 worker。
+        await asyncio.wait_for(first_shutdown_started.wait(), 0.3)
+        assert delayed_runtime.stopping
+        delayed_runtime.worker_tasks.extend(
+            asyncio.create_task(machine.listen_events())
+            for machine in (second_machine, delayed_runtime.machines["3"])
+        )
+        await asyncio.wait_for(second_machine.queue.join(), 0.3)
+
+        # 第二台机器消费了旧 START，但没有登记周期或调用 SDK。
+        assert not second_machine.accepting_starts
+        assert second_machine.active_cycle is None
+        assert second_machine.cycle_contexts == {}
+        assert second_machine.camera.current_capture is None
+        second_machine.camera.sdk_camera.start_grabbing.assert_not_called()
+    finally:
+        # 放行第一台机器关闭，并等待整个系统安全停止。
+        allow_first_shutdown.set()
+        await asyncio.wait_for(stop_task, 2)

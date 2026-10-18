@@ -38,8 +38,8 @@ beforeEach(() => {
   settings = {
     camera_exposure_time_us: 80,
     camera_gain: 0,
-    capture_window_ms: 1000,
-    capture_target_frame_count: 120,
+    capture_start_delay_ms: 1800,
+    capture_window_ms: 2000,
     'roi.enabled': true,
     'roi.x': 12,
     'roi.y': 24,
@@ -78,19 +78,28 @@ afterEach(() => {
   runtime.value = null
 })
 
-describe('相机采集精简', () => {
-  it('显示曝光、增益和采集上限，不在只读参数中重新显示隐藏字段', async () => {
+describe('相机采集配置', () => {
+  it('显示曝光、增益、启动延迟和时长，不显示目标帧数和隐藏字段', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
     const camera = wrapper.get('[aria-label="相机采集"]')
     expect(camera.findAll('.el-form-item__label').map((field) => field.text())).toEqual([
       '曝光时间',
       '增益',
+      '启动拍照延迟',
       '采集时长',
-      '目标帧数',
     ])
     expect(camera.findAll('input')).toHaveLength(4)
     expect(camera.find('select').exists()).toBe(false)
+    expect(camera.text()).toContain('启动拍照延迟从 START 信号开始计算；采集时长不包含等待时间。')
+    expect(wrapper.find('#capture_target_frame_count').exists()).toBe(false)
+    expect(wrapper.get('.readonly-section').text()).not.toContain('capture_target_frame_count')
+    expect(wrapper.get('#capture_start_delay_ms').attributes('step')).toBe('1')
+    expect(wrapper.get('#capture_start_delay_ms').attributes('min')).toBe('0')
+    expect(wrapper.get('#capture_start_delay_ms').attributes('max')).toBe('10000')
+    expect(wrapper.get('#capture_window_ms').attributes('step')).toBe('1')
+    expect(wrapper.get('#capture_window_ms').attributes('min')).toBe('1')
+    expect(wrapper.get('#capture_window_ms').attributes('max')).toBe('5000')
     for (const key of hiddenFields) {
       expect(wrapper.find(`#${key}`).exists()).toBe(false)
       expect(wrapper.get('.readonly-section').text()).not.toContain(key)
@@ -101,8 +110,8 @@ describe('相机采集精简', () => {
   it('读取实际值，关闭 ROI 保留坐标，保存并重新读取新配置', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
-    expect(wrapper.get<HTMLInputElement>('#capture_window_ms').element.value).toBe('1000')
-    expect(wrapper.get<HTMLInputElement>('#capture_target_frame_count').element.value).toBe('120')
+    expect(wrapper.get<HTMLInputElement>('#capture_start_delay_ms').element.value).toBe('1800')
+    expect(wrapper.get<HTMLInputElement>('#capture_window_ms').element.value).toBe('2000')
     expect(wrapper.get('[aria-label="OCR 诊断模式"]').attributes('aria-checked')).toBe('true')
 
     // 关闭识别区域后禁用坐标，诊断开关独立修改。
@@ -110,14 +119,14 @@ describe('相机采集精简', () => {
     await wrapper.get('[aria-label="OCR 诊断模式"]').trigger('click')
     expect(wrapper.get('[id="roi.x"]').attributes('disabled')).toBeDefined()
     expect(wrapper.get<HTMLInputElement>('[id="roi.x"]').element.value).toBe('12')
-    await wrapper.get('#capture_window_ms').setValue('2000')
-    await wrapper.get('#capture_target_frame_count').setValue('240')
+    await wrapper.get('#capture_start_delay_ms').setValue('2500')
+    await wrapper.get('#capture_window_ms').setValue('3000')
     await wrapper.get('#mvs_development_directory').setValue('D:/相机 SDK/MVS/Development')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(settings).toMatchObject({
-      capture_window_ms: 2000,
-      capture_target_frame_count: 240,
+      capture_start_delay_ms: 2500,
+      capture_window_ms: 3000,
       'roi.enabled': false,
       'roi.x': 12,
       'roi.w': 800,
@@ -132,12 +141,57 @@ describe('相机采集精简', () => {
     // 重新读取后显示已保存值，再开启 ROI 恢复输入。
     await getButton('重新读取').trigger('click')
     await flushPromises()
-    expect(wrapper.get<HTMLInputElement>('#capture_window_ms').element.value).toBe('2000')
+    expect(wrapper.get<HTMLInputElement>('#capture_start_delay_ms').element.value).toBe('2500')
+    expect(wrapper.get<HTMLInputElement>('#capture_window_ms').element.value).toBe('3000')
     expect(wrapper.get<HTMLTextAreaElement>('#mvs_development_directory').element.value).toBe(
       'D:/相机 SDK/MVS/Development',
     )
     await wrapper.get('[aria-label="启用识别区域"]').trigger('click')
     expect(wrapper.get('[id="roi.x"]').attributes('disabled')).toBeUndefined()
+  })
+
+  it.each([0, 1800, 3200, 10000])(
+    '启动拍照延迟 %s 毫秒按整数提交且不提交目标帧数',
+    async (startDelay) => {
+      wrapper = mount(ConfigurationView)
+      await flushPromises()
+
+      // 提交当前延迟和采集时长，保留原有配置保存协议。
+      await wrapper.get('#capture_start_delay_ms').setValue(String(startDelay))
+      await wrapper.get('#capture_window_ms').setValue('2500')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      const saveRequest = vi
+        .mocked(api)
+        .mock.calls.find(([, options]) => options?.method === 'PUT')!
+      const savedConfiguration = JSON.parse(saveRequest[1]!.body as string)
+      expect(savedConfiguration.settings).toMatchObject({
+        capture_start_delay_ms: startDelay,
+        capture_window_ms: 2500,
+      })
+      expect(savedConfiguration.settings).not.toHaveProperty('capture_target_frame_count')
+      expect(savedConfiguration.revision).toBe('revision-1')
+      expect(wrapper.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
+    },
+  )
+
+  it.each([
+    ['capture_start_delay_ms', '-1', '启动拍照延迟必须为非负整数。'],
+    ['capture_start_delay_ms', '1.5', '启动拍照延迟必须为非负整数。'],
+    ['capture_window_ms', '0', '采集时长必须为正整数。'],
+  ])('相机配置 %s 校验失败时保留输入并标记字段', async (field, inputValue, errorMessage) => {
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+
+    // 提交原始输入，并在对应配置项展示后端校验错误。
+    await wrapper.get(`#${field}`).setValue(inputValue)
+    vi.mocked(api).mockRejectedValueOnce(new ApiError(errorMessage, 400, field))
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get(`#${field}`).attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get<HTMLInputElement>(`#${field}`).element.value).toBe(inputValue)
+    expect(wrapper.get('.configuration-footer [role="alert"]').text()).toContain(errorMessage)
+    expect(wrapper.find('[role="status"]').exists()).toBe(false)
   })
 
   it('SDK 路径保存后，保存普通参数、重新读取和重进页面仍提示重启', async () => {

@@ -150,6 +150,9 @@ class MachineRuntime:
         self.waiting_cycle_reset = False
         self.pending_reset_cycle_id: str | None = None  # 等待真实 CLOSE 复位的中断周期
 
+        # 保存本次运行是否继续受理启动事件。
+        self.accepting_starts = True
+
         # 保存机器故障和初始化状态。
         self.machine_failure_reason: str | None = None
         self.initialized = False
@@ -364,6 +367,14 @@ class MachineRuntime:
 
     def can_start_new_cycle(self, event: RuntimeEvent | None = None) -> bool:
         """检查是否允许开始新的测量周期，并处理拒绝启动的状态更新。"""
+        # 停止期间忽略尚未处理的启动事件。
+        if not self.accepting_starts:
+            logger.debug(
+                "监测系统正在停止，已忽略启动 machine_id=%s",
+                self.machine_config.machine_id,
+            )
+            return False
+
         # 现场仍被当前周期占用时，忽略重复启动信号。
         if self.active_cycle is not None:
             logger.warning(
@@ -468,6 +479,11 @@ class MachineRuntime:
         if not can_start:
             return
 
+        # 沿用 START 接收时间，直接调用时记录当前单调时间。
+        capture_start_time = (
+            event.received_monotonic if event is not None else time.monotonic()
+        )
+
         # 创建新的周期，并生成周期编号、采集 ID 和开始时间。
         cycle = Cycle(
             cycle_id=uuid4().hex,
@@ -476,7 +492,7 @@ class MachineRuntime:
             frequency_meter_serial=self.machine_config.frequency_meter_serial,
             capture_id=uuid4().hex,
             start_time=datetime.now(timezone.utc).isoformat(),
-            capture_start_time=asyncio.get_running_loop().time(),
+            capture_start_time=capture_start_time,
         )
 
         # 先登记本轮上下文和现场占用。
@@ -504,7 +520,7 @@ class MachineRuntime:
             cycle.start_time,
         )
 
-        # 启动相机采集。
+        # 登记相机采集流程，由采集器异步等待配置延迟。
         cycle_context.capture_result_pending = True
         cycle_context.capture_task, cycle_context.capture_workflow_task = (
             self.camera.start_capture(

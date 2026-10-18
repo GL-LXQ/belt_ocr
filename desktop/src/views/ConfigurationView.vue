@@ -31,13 +31,23 @@ interface ConfigField {
   label: string
   unit?: string
   nullable?: boolean
+  step?: number
+  minimum?: number
+  maximum?: number
   type: 'number' | 'text' | 'switch'
 }
-const groups: { name: string; icon: Component; tone: string; fields: ConfigField[] }[] = [
+const groups: {
+  name: string
+  icon: Component
+  tone: string
+  description?: string
+  fields: ConfigField[]
+}[] = [
   {
     name: '相机采集',
     icon: Camera,
     tone: 'blue',
+    description: '启动拍照延迟从 START 信号开始计算；采集时长不包含等待时间。',
     fields: [
       {
         key: 'camera_exposure_time_us',
@@ -47,8 +57,24 @@ const groups: { name: string; icon: Component; tone: string; fields: ConfigField
         type: 'number',
       },
       { key: 'camera_gain', label: '增益', nullable: true, type: 'number' },
-      { key: 'capture_window_ms', label: '采集时长', unit: 'ms', type: 'number' },
-      { key: 'capture_target_frame_count', label: '目标帧数', unit: '张', type: 'number' },
+      {
+        key: 'capture_start_delay_ms',
+        label: '启动拍照延迟',
+        unit: 'ms',
+        step: 1,
+        minimum: 0,
+        maximum: 10000,
+        type: 'number',
+      },
+      {
+        key: 'capture_window_ms',
+        label: '采集时长',
+        unit: 'ms',
+        step: 1,
+        minimum: 1,
+        maximum: 5000,
+        type: 'number',
+      },
     ],
   },
   {
@@ -415,7 +441,9 @@ onActivated(() => {
                 :id="field.key"
                 :model-value="String(draft[field.key] ?? '')"
                 :type="invalidFields.some((item) => item.field === field.key) ? 'text' : field.type"
-                :step="field.type === 'number' ? 'any' : undefined"
+                :step="field.step ?? (field.type === 'number' ? 'any' : undefined)"
+                :min="field.minimum"
+                :max="field.maximum"
                 :placeholder="field.nullable ? '沿用设备设置' : ''"
                 :aria-invalid="
                   fieldError === field.key || invalidFields.some((item) => item.field === field.key)
@@ -425,6 +453,7 @@ onActivated(() => {
                 <template v-if="field.unit" #suffix>{{ field.unit }}</template>
               </ElInput>
             </ElFormItem>
+            <p v-if="group.description" class="muted">{{ group.description }}</p>
           </section>
           <section
             v-for="group in previewGroups"

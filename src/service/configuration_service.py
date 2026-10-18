@@ -33,8 +33,8 @@ logger = logging.getLogger(__name__)
 
 # 保存范围与系统配置页面的可编辑字段一致。
 EDITABLE_SECTIONS = {
+    "capture_start_delay_ms": "camera",
     "capture_window_ms": "camera",
-    "capture_target_frame_count": "camera",
     "mvs_development_directory": "camera",
     "roi.enabled": "roi",
     "roi.x": "roi",
@@ -58,7 +58,7 @@ EDITABLE_SECTIONS = {
     "io_machine_channels": "io",
 }
 INTEGER_FIELDS = {
-    "capture_window_ms", "capture_target_frame_count",
+    "capture_start_delay_ms", "capture_window_ms",
     "roi.x", "roi.y", "roi.w", "roi.h",
     "modbus_baudrate", "modbus_unit_id", "ocr_result_timeout_ms", "max_cycle_open_ms",
 }
@@ -83,7 +83,7 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
             settings["mvs_development_directory"] = section["mvs_development_directory"]
 
     # 缺省字段使用运行模块的默认值，已配置的值保持原样。
-    for name in ("capture_window_ms", "capture_target_frame_count"):
+    for name in ("capture_start_delay_ms", "capture_window_ms"):
         settings.setdefault(name, AppConfig.__dataclass_fields__[name].default)
     for section_name, model in (("roi", ROIConfig), ("diagnostics", DiagnosticsConfig)):
         section = document.get(section_name) or {}
@@ -184,6 +184,10 @@ class ConfigurationService:
         if not isinstance(draft, dict):
             raise ConfigurationServiceError("配置草稿必须是字段字典。")
         document = deepcopy(self.document)
+
+        # 保存时移除旧相机配置中的自动停止帧数。
+        camera_settings = document.get("camera") or {}
+        camera_settings.pop("capture_target_frame_count", None)
 
         # 拒绝伪造的只读或未知字段修改，不将展示用绝对路径写回。
         for name, value in draft.items():

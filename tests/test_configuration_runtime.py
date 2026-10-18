@@ -130,7 +130,13 @@ def test_runtime_host_uses_latest_configuration_on_each_start(tmp_path: Path, mo
     draft = {
         key: value for key, value in snapshot["settings"].items() if key in EDITABLE_SECTIONS
     }
-    draft.update(camera_gain=2.5, modbus_baudrate=115200, ocr_result_timeout_ms=5000)
+    draft.update(
+        camera_gain=2.5,
+        modbus_baudrate=115200,
+        ocr_result_timeout_ms=5000,
+        capture_start_delay_ms=1800,
+        capture_window_ms=2500,
+    )
     service.save_configuration(draft, machine_reader, expected_revision=snapshot["revision"])
 
     asyncio.run(run_once())
@@ -139,9 +145,13 @@ def test_runtime_host_uses_latest_configuration_on_each_start(tmp_path: Path, mo
     assert loaded_configurations[0].camera_gain == 0.0
     assert loaded_configurations[0].modbus_baudrate == 9600
     assert loaded_configurations[0].ocr_result_timeout_ms == 30000
+    assert loaded_configurations[0].capture_start_delay_ms == 0
+    assert loaded_configurations[0].capture_window_ms == 2000
     assert loaded_configurations[1].camera_gain == 2.5
     assert loaded_configurations[1].modbus_baudrate == 115200
     assert loaded_configurations[1].ocr_result_timeout_ms == 5000
+    assert loaded_configurations[1].capture_start_delay_ms == 1800
+    assert loaded_configurations[1].capture_window_ms == 2500
 
 
 def test_system_runtime_passes_camera_parameters_to_machine_setup(tmp_path: Path, monkeypatch) -> None:
@@ -354,8 +364,8 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
         if name in EDITABLE_SECTIONS
     }
     draft.update({
-        "capture_window_ms": 2000,
-        "capture_target_frame_count": 240,
+        "capture_start_delay_ms": 1800,
+        "capture_window_ms": 2500,
         "roi.enabled": False,
         "roi.x": -10,
         "diagnostics.enabled": False,
@@ -367,8 +377,8 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
     )
     expected = yaml.safe_load(yaml.safe_dump(document))
     expected["camera"].update({
-        "capture_window_ms": 2000,
-        "capture_target_frame_count": 240,
+        "capture_start_delay_ms": 1800,
+        "capture_window_ms": 2500,
     })
     expected["roi"].update({"enabled": False, "x": -10})
     expected["diagnostics"]["enabled"] = False
@@ -380,8 +390,8 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
     # 运行模块重新加载采集参数、ROI 和诊断开关。
     configuration = load_config(tmp_path)
     recognition = load_ocr_configuration(configuration_path)
-    assert configuration.capture_window_ms == 2000
-    assert configuration.capture_target_frame_count == 240
+    assert configuration.capture_start_delay_ms == 1800
+    assert configuration.capture_window_ms == 2500
     assert recognition.roi.enabled is False
     assert recognition.roi.x == -10
     assert recognition.roi.w == 640
@@ -417,8 +427,8 @@ def test_extended_configuration_rejects_invalid_values_without_writing(tmp_path)
     invalid_drafts = [
         {"capture_window_ms": 0},
         {"capture_window_ms": True},
-        {"capture_target_frame_count": 1.5},
-        {"capture_target_frame_count": -1},
+        {"capture_start_delay_ms": 1.5},
+        {"capture_start_delay_ms": -1},
         {"roi.x": "12"},
         {"roi.y": False},
         {"roi.w": None},
@@ -458,8 +468,9 @@ def test_configuration_response_includes_independent_section_fields(tmp_path):
     assert settings["roi.enabled"] is False
     assert settings["roi.w"] == 0
     assert settings["diagnostics.enabled"] is False
-    assert settings["capture_window_ms"] == 1000
-    assert settings["capture_target_frame_count"] == 120
+    assert settings["capture_start_delay_ms"] == 0
+    assert settings["capture_window_ms"] == 2000
+    assert "capture_target_frame_count" not in settings
     assert settings["mvs_development_directory"] == "mvs"
 
 
@@ -477,7 +488,7 @@ def test_runtime_guard_blocks_extended_configuration_save(tmp_path, monkeypatch)
     # 复用真实配置保存，只替换硬件锁和快照刷新。
     def save_draft():
         return Result.ok(service.save_configuration(
-            {"capture_target_frame_count": 240, "diagnostics.enabled": True},
+            {"capture_start_delay_ms": 1800, "diagnostics.enabled": True},
             machine_reader,
             expected_revision=snapshot["revision"],
         ))
@@ -500,7 +511,7 @@ def test_runtime_guard_blocks_extended_configuration_save(tmp_path, monkeypatch)
         assert result.success is True
 
     asyncio.run(check_monitoring_guard())
-    assert load_config(tmp_path).capture_target_frame_count == 240
+    assert load_config(tmp_path).capture_start_delay_ms == 1800
 
 
 def test_sdk_path_validation_preserves_file_and_allows_unchanged_path(tmp_path):
@@ -597,7 +608,7 @@ def test_saved_sdk_change_reports_restart_and_keeps_loader_guard(tmp_path, monke
 
         # 保存普通参数后继续保留 SDK 的重启要求。
         response = client.put("/configuration", json={
-            "settings": {"capture_target_frame_count": 240},
+            "settings": {"capture_start_delay_ms": 1800},
             "revision": result["data"]["revision"],
         })
         assert response.status_code == 200
@@ -642,3 +653,121 @@ def test_read_log_level_rejects_malformed_configuration(tmp_path):
     (tmp_path / "config.yaml").write_text("logging: [", encoding="utf-8")
     with pytest.raises(ValueError, match="配置文件解析失败"):
         read_log_level(tmp_path)
+
+
+def test_legacy_capture_configuration_uses_no_delay_and_ignores_frame_limit(tmp_path):
+    """验证旧配置沿用采集时长，缺少延迟时立即拍照。"""
+    create_configuration_file(tmp_path)
+    configuration_path = tmp_path / "config.yaml"
+    document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
+    document["camera"].update({
+        "capture_window_ms": 1000,
+        "capture_target_frame_count": 120,
+    })
+    configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
+
+    # 运行配置和页面均移除旧帧数限制。
+    configuration = load_config(tmp_path)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    assert configuration.capture_start_delay_ms == 0
+    assert configuration.capture_window_ms == 1000
+    assert not hasattr(configuration, "capture_target_frame_count")
+    assert snapshot["settings"]["capture_start_delay_ms"] == 0
+    assert "capture_target_frame_count" not in snapshot["settings"]
+
+    # 保存新延迟时清理已经弃用的帧数配置。
+    saved = service.save_configuration(
+        {"capture_start_delay_ms": 1800},
+        lambda: {"machines": [{"id": 1, "enabled": True}]},
+        expected_revision=snapshot["revision"],
+    )
+    saved_document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
+    assert "capture_target_frame_count" not in saved_document["camera"]
+    assert load_config(tmp_path).capture_start_delay_ms == 1800
+    assert "capture_target_frame_count" not in saved["settings"]
+
+    # 配置页面不能继续编辑已弃用的帧数限制。
+    with pytest.raises(ConfigurationServiceError) as failure:
+        service.save_configuration(
+            {"capture_target_frame_count": 240},
+            lambda: {"machines": [{"id": 1, "enabled": True}]},
+            expected_revision=saved["revision"],
+        )
+    assert failure.value.field == "capture_target_frame_count"
+
+
+@pytest.mark.parametrize(
+    ("capture_start_delay_ms", "capture_window_ms"),
+    [(0, 1), (1800, 2000), (75, 3125), (10000, 5000)],
+)
+def test_capture_timing_configuration_round_trip(
+    tmp_path, capture_start_delay_ms, capture_window_ms
+):
+    """验证合法延迟和采集时长经过保存后供下次运行加载。"""
+    create_configuration_file(tmp_path)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    draft = {
+        "capture_start_delay_ms": capture_start_delay_ms,
+        "capture_window_ms": capture_window_ms,
+    }
+
+    # 保存页面草稿并重新读取运行参数。
+    saved = service.save_configuration(
+        draft,
+        lambda: {"machines": [{"id": 1, "enabled": True}]},
+        expected_revision=snapshot["revision"],
+    )
+    configuration = load_config(tmp_path)
+    assert configuration.capture_start_delay_ms == capture_start_delay_ms
+    assert configuration.capture_window_ms == capture_window_ms
+    assert saved["settings"]["capture_start_delay_ms"] == capture_start_delay_ms
+    assert saved["settings"]["capture_window_ms"] == capture_window_ms
+    assert saved["restart_required"] is False
+
+
+@pytest.mark.parametrize(
+    ("parameter_name", "parameter_value"),
+    [
+        ("capture_start_delay_ms", -1),
+        ("capture_start_delay_ms", 10001),
+        ("capture_start_delay_ms", True),
+        ("capture_start_delay_ms", 1.5),
+        ("capture_start_delay_ms", "1800"),
+        ("capture_start_delay_ms", None),
+        ("capture_window_ms", 0),
+        ("capture_window_ms", -1),
+        ("capture_window_ms", 5001),
+        ("capture_window_ms", False),
+        ("capture_window_ms", 2000.0),
+        ("capture_window_ms", "2000"),
+        ("capture_window_ms", None),
+    ],
+)
+def test_capture_timing_rejects_invalid_page_and_file_values(
+    tmp_path, parameter_name, parameter_value
+):
+    """验证页面保存和直接修改 YAML 均执行相同的采集参数校验。"""
+    create_configuration_file(tmp_path)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    original_bytes = service.configuration_path.read_bytes()
+
+    # 页面提交非法值时保留原文件和读取基线。
+    with pytest.raises(ConfigurationServiceError) as failure:
+        service.save_configuration(
+            {parameter_name: parameter_value},
+            lambda: {"machines": [{"id": 1, "enabled": True}]},
+            expected_revision=snapshot["revision"],
+        )
+    assert failure.value.field == parameter_name
+    assert service.configuration_path.read_bytes() == original_bytes
+    assert service.read_configuration() == snapshot
+
+    # 直接修改 YAML 后，运行配置加载同样拒绝非法值。
+    document = yaml.safe_load(original_bytes.decode("utf-8"))
+    document["camera"][parameter_name] = parameter_value
+    service.configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    with pytest.raises(ValueError, match=parameter_name):
+        load_config(tmp_path)

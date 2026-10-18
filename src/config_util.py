@@ -33,8 +33,8 @@ class AppConfig:
     database_path: Path  # 业务库文件路径
     evidence_directory: Path  # 证据图片根目录
     mvs_development_directory: Path  # MVS SDK 开发目录
-    capture_window_ms: int = 1000  # 单轮采集窗口，毫秒
-    capture_target_frame_count: int = 120  # 单轮自动停止的目标有效帧数
+    capture_start_delay_ms: int = 0  # START 到启动拍照的等待时间，毫秒
+    capture_window_ms: int = 2000  # SDK 取流准备完成后的采集时间，毫秒
     camera_timeout_ms: int = 50  # 单次取帧超时，毫秒
     camera_pixel_format: str | None = None  # 公共相机像素格式
     camera_exposure_time_us: float | None = None  # 公共相机曝光时间，微秒
@@ -82,9 +82,18 @@ class AppConfig:
         if type(self.max_inflight_cycles) is not int or self.max_inflight_cycles <= 0:
             raise ValueError("max_inflight_cycles 必须是正整数。")
 
+        # 拍照延迟和采集时长只接受规定范围内的整数。
+        for parameter, minimum, maximum in (
+            ("capture_start_delay_ms", 0, 10000),
+            ("capture_window_ms", 1, 5000),
+        ):
+            value = getattr(self, parameter)
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise ValueError(f"{parameter} 必须是 {minimum}～{maximum} 范围内的整数。")
+
         # 列出必须为正数的期限、间隔和容量参数名。
         positive_parameters = (
-            "capture_window_ms", "capture_target_frame_count", "camera_timeout_ms",
+            "camera_timeout_ms",
             "frequency_interval_ms",
             "ocr_result_timeout_ms",
             "max_cycle_open_ms", "event_queue_capacity",
@@ -178,7 +187,8 @@ def read_configuration_settings(configuration_directory: Path) -> dict:
                 "shutdown_timeout_ms": 30000,  # 正常停止等待期限，毫秒
                 "mvs_development_directory": Path("D:/app/HIK/MVS/Development"),  # SDK 目录
                 "mvs_dll_directory": None,  # 使用默认动态库目录
-                "capture_window_ms": 1000,  # 采集窗口，毫秒
+                "capture_start_delay_ms": 1800,  # START 到拍照的延迟，毫秒
+                "capture_window_ms": 2000,  # 取流准备完成后的采集时间，毫秒
                 "camera_timeout_ms": 50,  # 取帧超时，毫秒
                 "camera_pixel_format": "Mono8",  # 相机像素格式
                 "camera_exposure_time_us": 80.0,  # 相机曝光时间，微秒
@@ -241,6 +251,11 @@ def prepare_configuration_settings(section_settings: dict, configuration_directo
             # 公共配置只读取 OCR 超时，不展开模型和图像处理参数。
             if section_name == "ocr" and name != "ocr_result_timeout_ms":
                 continue
+
+            # 忽略旧配置中的自动停止帧数。
+            if name == "capture_target_frame_count":
+                continue
+
             # 同名键跨段落重复时抛出异常并报出两个来源段。
             if name in source_sections:
                 raise ValueError(f"配置项 {name} 同时出现在配置段 {source_sections[name]} 和 {section_name}。")
@@ -299,7 +314,8 @@ def load_config(configuration_directory: Path) -> AppConfig:
                 database_path=Path("runtime/measurements.sqlite3"),  # 业务库绝对路径
                 evidence_directory=Path("evidence"),  # 图片目录绝对路径
                 mvs_development_directory=Path("D:/app/HIK/MVS/Development"),  # SDK 路径
-                capture_window_ms=1000,  # 采集窗口
+                capture_start_delay_ms=1800,  # START 到拍照的延迟
+                capture_window_ms=2000,  # 取流准备完成后的采集时间
                 camera_timeout_ms=50,  # 单次取帧超时
                 camera_pixel_format="Mono8",  # 相机像素格式
                 camera_exposure_time_us=80.0,  # 相机曝光时间，微秒

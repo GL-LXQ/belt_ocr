@@ -255,7 +255,7 @@ class SystemRuntime:
                 machine_config.machine_id,
                 machine_config.machine_name,
                 self.config.capture_window_ms,
-                self.config.capture_target_frame_count,
+                self.config.capture_start_delay_ms,
                 self.config.camera_timeout_ms,
                 self.publish_event,
                 self.handle_system_failure,
@@ -443,7 +443,7 @@ class SystemRuntime:
                 logger.debug(
                     "相机配置值 machine_id=%s，相机序列号：%s，像素格式：%s，曝光 %s μs，增益 %s，"
                     "输出线：%s，模式：%s，信号源：%s，闪光灯启用：%s，帧率控制启用：%s，"
-                    "采集窗口 %s ms，目标帧数 %s",
+                    "采集窗口 %s ms，启动拍照延迟 %s ms",
                     machine_config.machine_id,
                     machine_config.camera_serial,
                     machine_config.camera_pixel_format,
@@ -455,7 +455,7 @@ class SystemRuntime:
                     machine_config.camera_strobe_enabled,
                     machine_config.camera_frame_rate_enabled,
                     self.config.capture_window_ms,
-                    self.config.capture_target_frame_count,
+                    self.config.capture_start_delay_ms,
                 )
 
                 # 打开成功时通知界面相机已连接。
@@ -1381,6 +1381,17 @@ class SystemRuntime:
         # 关闭信号入口并标记进入停止流程。
         self.accepting_signals = False
         self.stopping = True
+
+        # 停止受理每台机器尚未处理的启动事件。
+        for machine in self.machines.values():
+            machine.accepting_starts = False
+
+        # 立即取消延迟拍照或通知在途采集停止。
+        for machine in self.machines.values():
+            capture_task = machine.camera.current_capture
+            if capture_task is not None:
+                capture_task.stop_requested.set()
+                capture_task.stop_notified.set()
 
         # 无故障且已启动后台任务时，在退出期限内完成周期收尾。
         try:

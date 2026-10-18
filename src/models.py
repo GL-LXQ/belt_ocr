@@ -88,7 +88,7 @@ class Cycle:
     frequency_meter_serial: str  # 本轮使用的频率仪序列号
     capture_id: str  # 本轮采集编号，用于生成图片编号
     start_time: str  # 本轮创建时的 UTC 时间
-    capture_start_time: float  # 本轮相机采集图片的起始时间，受理 START 时记录，单调时钟秒数
+    capture_start_time: float  # START 接收时的单调时间，直接调用启动时记录当前时间
     capture_stop_time: float | None = None  # 本轮相机采集图片的停止截止时间，关闭或中断时记录，单调时钟秒数
     finish_time: str | None = None  # 本轮准备保存结果或处理失败时的 UTC 时间
     state: CycleState = CycleState.RUNNING  # 本轮任务的整体处理状态

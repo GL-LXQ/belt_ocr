@@ -24,11 +24,14 @@ class CaptureTask:
     """保存采集参数、停止信号和完成通知。"""
 
     sdk_camera: MvsCamera  # 本轮使用的 SDK 相机对象
-    capture_start_time: float  # 本轮采集开始的单调时间
+    capture_start_time: float  # START 事件记录的单调时间
     duration_seconds: float  # 本轮采集窗口秒数
     timeout_ms: int  # 单次取帧超时毫秒数
-    target_frame_count: int = 120  # 本轮自动停止的目标有效帧数
+    capture_start_delay_ms: int = 0  # START 到启动取流的配置延迟
+    delay_wait_ms: float = 0.0  # 异步延迟等待的实际毫秒数
+    capture_submitted_at: float | None = None  # 提交采集线程池的单调时间
     stop_requested: threading.Event = field(default_factory=threading.Event)  # 停止采集通知
+    stop_notified: asyncio.Event = field(default_factory=asyncio.Event)  # 唤醒延迟等待
     capture_finished: asyncio.Event = field(default_factory=asyncio.Event)  # 采集与停流结束通知
     lock_released: bool = False  # 所属采集锁是否已归还
 
@@ -43,18 +46,19 @@ class CaptureTask:
                 CaptureResult(
                     frames=(),  # 本轮原始帧集合
                     statistics={
-                        "capture_duration_seconds": 1.0,  # 采集耗时秒数
+                        "capture_duration_seconds": 2.005,  # 实际拍照耗时秒数
                         "received_frame_count": 0,  # SDK 接收帧数
                         "retained_frame_count": 0,  # 保存帧数
-                        "target_frame_count": 120,  # 本轮目标有效帧数
-                        "stop_reason": "frame_count",  # 停止原因
+                        "stop_reason": "duration",  # 停止原因
                         "actual_frame_rate_fps": 0.0,  # 本轮实际接收并保留的平均 FPS
-                        "capture_thread_wait_ms": 20.0,  # START 到采集线程执行的毫秒数
+                        "capture_start_delay_ms": 1800,  # 配置的启动延迟
+                        "delay_wait_ms": 1800.0,  # 实际异步等待毫秒数
+                        "capture_thread_wait_ms": 20.0,  # 提交到采集线程执行的毫秒数
                         "sdk_prepare_ms": 30.0,  # 启动取流并清空缓存的毫秒数，未启动时为 None
                         "first_frame_wait_ms": None,  # SDK 就绪到首帧返回的毫秒数，无首帧时为 None
                         "start_to_first_frame_ms": None,  # START 到首帧返回的毫秒数，无首帧时为 None
-                        "remaining_capture_window_ms": 950.0,  # SDK 就绪到原截止时间的毫秒数，未启动时为 None
-                        "read_loop_finished_ms": 1005.0,  # START 到取帧循环结束的毫秒数
+                        "remaining_capture_window_ms": 2000.0,  # SDK 就绪后的完整窗口
+                        "read_loop_finished_ms": 3855.0,  # START 到取帧循环结束的毫秒数
                         "read_loop_overrun_ms": 5.0,  # 取帧循环超过截止时间的毫秒数
                         "stop_grabbing_ms": 16.0,  # 停止取流调用的毫秒数
                         "read_call_count": 0,  # 正常返回的取帧调用次数
@@ -91,26 +95,24 @@ class CaptureTask:
         possible_missing_frame_count = 0
         nonincreasing_frame_number_count = 0
 
-        # 准备本轮图片列表和原定采集截止时间。
+        # 准备本轮图片列表和采集截止时间空位。
         frames = []
         initial_frame_count = self.sdk_camera.received_frame_count
-        deadline = self.capture_start_time + self.duration_seconds
+        deadline = None
         stop_reason = None
         capture_error = None
         try:
-            # 未收到停止信号且窗口未到期时启动取流。
-            if not self.stop_requested.is_set() and time.monotonic() < deadline:
+            # 未收到停止信号时启动取流，SDK 就绪后计算完整采集窗口。
+            if not self.stop_requested.is_set():
                 sdk_start_at = time.monotonic()
                 self.sdk_camera.start_grabbing()
                 sdk_ready_at = time.monotonic()
+                deadline = sdk_ready_at + self.duration_seconds
 
-            # 循环读取单帧，现场关闭、目标帧数和时间窗口都可以结束采集。
+            # 持续读取单帧，现场关闭或时间窗口到期时结束采集。
             while True:
                 if self.stop_requested.is_set():
                     stop_reason = "external_close"
-                    break
-                if len(frames) >= self.target_frame_count:
-                    stop_reason = "frame_count"
                     break
                 if time.monotonic() >= deadline:
                     stop_reason = "duration"
@@ -123,7 +125,9 @@ class CaptureTask:
                 read_frame_ms = (read_finished_at - read_started_at) * 1000
                 read_call_count += 1
                 max_read_frame_ms = (
-                    read_frame_ms if max_read_frame_ms is None else max(max_read_frame_ms, read_frame_ms)
+                    read_frame_ms
+                    if max_read_frame_ms is None
+                    else max(max_read_frame_ms, read_frame_ms)
                 )
 
                 # 无帧时累计空返回次数并继续读取。
@@ -137,7 +141,9 @@ class CaptureTask:
                 if last_frame_at is not None:
                     interval_ms = (read_finished_at - last_frame_at) * 1000
                     max_frame_interval_ms = (
-                        interval_ms if max_frame_interval_ms is None else max(max_frame_interval_ms, interval_ms)
+                        interval_ms
+                        if max_frame_interval_ms is None
+                        else max(max_frame_interval_ms, interval_ms)
                     )
                 last_frame_at = read_finished_at
 
@@ -161,15 +167,11 @@ class CaptureTask:
                 # 保存本次读取的帧，允许保留停止信号或窗口到期时的尾帧。
                 frames.append(frame)
 
-                # 现场关闭优先于目标帧数，避免关闭时继续等待或读取下一帧。
+                # 收到现场关闭后保留尾帧并立即退出。
                 if self.stop_requested.is_set():
                     stop_reason = "external_close"
                     break
 
-                # 达到目标帧数后立即结束，避免多保存下一帧。
-                if len(frames) >= self.target_frame_count:
-                    stop_reason = "frame_count"
-                    break
         except Exception as error:
             # 保存采集首因。
             capture_error = error
@@ -198,37 +200,65 @@ class CaptureTask:
                 # 记录停止取流调用结束的时间。
                 stop_grabbing_finished_at = time.monotonic()
 
-        # 停止采集后计算本轮耗时和保留图片的平均帧率。
-        capture_duration_seconds = time.monotonic() - self.capture_start_time
+        # 从 SDK 就绪到取帧结束计算实际拍照耗时和平均帧率。
+        capture_duration_seconds = (
+            read_loop_finished_at - sdk_ready_at if sdk_ready_at is not None else 0.0
+        )
         actual_frame_rate_fps = 0.0
         if capture_duration_seconds > 0:
             actual_frame_rate_fps = len(frames) / capture_duration_seconds
 
         # 计算已完成的启动阶段耗时，未发生的阶段保留 None。
-        sdk_prepare_ms = (sdk_ready_at - sdk_start_at) * 1000 if sdk_ready_at is not None else None
-        first_frame_wait_ms = (first_frame_at - sdk_ready_at) * 1000 if first_frame_at is not None else None
-        start_to_first_frame_ms = (
-            (first_frame_at - self.capture_start_time) * 1000 if first_frame_at is not None else None
+        sdk_prepare_ms = (
+            (sdk_ready_at - sdk_start_at) * 1000 if sdk_ready_at is not None else None
         )
-        remaining_capture_window_ms = (deadline - sdk_ready_at) * 1000 if sdk_ready_at is not None else None
+        first_frame_wait_ms = (
+            (first_frame_at - sdk_ready_at) * 1000
+            if first_frame_at is not None else None
+        )
+        start_to_first_frame_ms = (
+            (first_frame_at - self.capture_start_time) * 1000
+            if first_frame_at is not None else None
+        )
+        remaining_capture_window_ms = (
+            self.duration_seconds * 1000 if sdk_ready_at is not None else None
+        )
+
+        # 单独统计线程池排队时间，不包含异步延迟等待。
+        capture_thread_wait_ms = (
+            (thread_started_at - self.capture_submitted_at) * 1000
+            if self.capture_submitted_at is not None else 0.0
+        )
 
         # 计算取帧循环、停止取流和末帧返回的诊断耗时。
         read_loop_finished_ms = (read_loop_finished_at - self.capture_start_time) * 1000
-        read_loop_overrun_ms = max(0.0, (read_loop_finished_at - deadline) * 1000)
+        read_loop_overrun_ms = (
+            max(0.0, (read_loop_finished_at - deadline) * 1000)
+            if deadline is not None else 0.0
+        )
         stop_grabbing_ms = (stop_grabbing_finished_at - stop_grabbing_started_at) * 1000
-        last_frame_returned_ms = (last_frame_at - self.capture_start_time) * 1000 if last_frame_at is not None else None
+        last_frame_returned_ms = (
+            (last_frame_at - self.capture_start_time) * 1000
+            if last_frame_at is not None else None
+        )
+
+        # 统计 SDK 本轮接收的帧数。
+        received_frame_count = (
+            self.sdk_camera.received_frame_count - initial_frame_count
+        )
 
         # 返回本轮全部帧和统计。
         return CaptureResult(
             frames=tuple(frames),
             statistics={
                 "capture_duration_seconds": capture_duration_seconds,
-                "received_frame_count": self.sdk_camera.received_frame_count - initial_frame_count,
+                "received_frame_count": received_frame_count,
                 "retained_frame_count": len(frames),
-                "target_frame_count": self.target_frame_count,
                 "stop_reason": stop_reason,
                 "actual_frame_rate_fps": actual_frame_rate_fps,
-                "capture_thread_wait_ms": (thread_started_at - self.capture_start_time) * 1000,
+                "capture_start_delay_ms": self.capture_start_delay_ms,
+                "delay_wait_ms": self.delay_wait_ms,
+                "capture_thread_wait_ms": capture_thread_wait_ms,
                 "sdk_prepare_ms": sdk_prepare_ms,
                 "first_frame_wait_ms": first_frame_wait_ms,
                 "start_to_first_frame_ms": start_to_first_frame_ms,
@@ -258,7 +288,7 @@ class Camera:
         machine_id: str,
         machine_name: str,
         capture_window_ms: int,
-        capture_target_frame_count: int,
+        capture_start_delay_ms: int,
         camera_timeout_ms: int,
         publish_event: PublishEvent,
         on_system_failure: Callable[[Exception], None],
@@ -270,7 +300,7 @@ class Camera:
             machine_id: 本机编号。
             machine_name: 本机名称。
             capture_window_ms: 单轮采集窗口毫秒数。
-            capture_target_frame_count: 单轮自动停止的目标有效帧数。
+            capture_start_delay_ms: START 到启动取流的延迟毫秒数。
             camera_timeout_ms: 单帧读取超时毫秒数。
             publish_event: 整轮采集结果的事件发送入口。
             on_system_failure: 系统故障回调，把采集异常交给运行时处理。
@@ -284,7 +314,7 @@ class Camera:
         self.machine_id = machine_id
         self.machine_name = machine_name
         self.capture_window_ms = capture_window_ms
-        self.capture_target_frame_count = capture_target_frame_count
+        self.capture_start_delay_ms = capture_start_delay_ms
         self.camera_timeout_ms = camera_timeout_ms
 
         # 登记事件入口与系统故障回调。
@@ -314,7 +344,11 @@ class Camera:
                 True  # 相机已打开且未关闭、无故障
                 False  # 相机未打开、已关闭或有故障
         """
-        return self.sdk_camera is not None and not self.sdk_camera.closed and not self.sdk_camera.faulted
+        return (
+            self.sdk_camera is not None
+            and not self.sdk_camera.closed
+            and not self.sdk_camera.faulted
+        )
 
     @property
     def is_capturing(self) -> bool:
@@ -351,7 +385,7 @@ class Camera:
 
         Args:
             cycle_id: 周期编号。
-            capture_start_time: START 受理时的单调时间。
+            capture_start_time: START 事件记录的单调时间。
 
         Returns:
             返回示例：
@@ -377,7 +411,7 @@ class Camera:
                 capture_start_time=capture_start_time,
                 duration_seconds=self.capture_window_ms / 1000,
                 timeout_ms=self.camera_timeout_ms,
-                target_frame_count=self.capture_target_frame_count,
+                capture_start_delay_ms=self.capture_start_delay_ms,
             )
 
         except Exception:
@@ -404,8 +438,16 @@ class Camera:
             lambda task: self.handle_capture_task_finished(task, capture_task)
         )
 
-        # 记录本轮采集启动参数。
-        logger.info("相机开始采集 machine_id=%s cycle_id=%s，相机序列号：%s", self.machine_id, cycle_id, self.sdk_camera.serial)
+        # 记录本轮计划采用的启动延迟和采集窗口。
+        logger.info(
+            "相机采集已安排 machine_id=%s cycle_id=%s，相机序列号：%s，"
+            "启动延迟 %s ms，采集窗口 %s ms",
+            self.machine_id,
+            cycle_id,
+            sdk_camera.serial,
+            self.capture_start_delay_ms,
+            self.capture_window_ms,
+        )
 
         return capture_task, capture_workflow_task
 
@@ -476,10 +518,15 @@ class Camera:
         """
         if capture_task is not None:
             capture_task.stop_requested.set()
+            capture_task.stop_notified.set()
             await capture_task.capture_finished.wait()
 
-    async def capture_and_deliver_result(self, cycle_id: str, capture_task: CaptureTask) -> None:
-        """在线程中完成采集，再发布本轮采集结果。
+    async def capture_and_deliver_result(
+        self,
+        cycle_id: str,
+        capture_task: CaptureTask,
+    ) -> None:
+        """等待启动延迟，在线程中完成采集，再发布本轮结果。
 
         Args:
             cycle_id: 帧集合所属周期。
@@ -491,11 +538,44 @@ class Camera:
         """
         capture_error: MvsError | None = None
         try:
-            # 在专用线程池执行采集，取消时等待实际采集结束。
-            result = await run_in_thread_pool(
-                self.capture_executor,
-                capture_task.run_capture,
+            # 按 START 事件时间计算剩余延迟，停止通知可立即结束等待。
+            delay_wait_started_at = time.monotonic()
+            delay_deadline = (
+                capture_task.capture_start_time
+                + capture_task.capture_start_delay_ms / 1000
             )
+            remaining_delay_seconds = delay_deadline - delay_wait_started_at
+            if remaining_delay_seconds > 0 and not capture_task.stop_requested.is_set():
+                try:
+                    await asyncio.wait_for(
+                        capture_task.stop_notified.wait(), remaining_delay_seconds
+                    )
+                except TimeoutError:
+                    pass
+            capture_task.delay_wait_ms = (
+                time.monotonic() - delay_wait_started_at
+            ) * 1000
+
+            # 等待期间已经关闭时交付空结果，不提交相机采集线程。
+            if capture_task.stop_requested.is_set():
+                result = CaptureResult(
+                    frames=(),
+                    statistics={
+                        "capture_start_delay_ms": capture_task.capture_start_delay_ms,
+                        "delay_wait_ms": capture_task.delay_wait_ms,
+                        "capture_duration_seconds": 0.0,
+                        "received_frame_count": 0,
+                        "retained_frame_count": 0,
+                        "actual_frame_rate_fps": 0.0,
+                        "stop_reason": "external_close",
+                    },
+                )
+            else:
+                # 延迟结束后提交采集，线程执行前再次检查所属停止信号。
+                capture_task.capture_submitted_at = time.monotonic()
+                result = await run_in_thread_pool(
+                    self.capture_executor, capture_task.run_capture
+                )
         except MvsError as error:
             # 登记本轮明确的相机采集故障。
             capture_error = error
@@ -532,6 +612,7 @@ class Camera:
         # 格式化启动统计，缺失或未发生的阶段显示 None。
         startup_timings = {}
         for name in (
+            "delay_wait_ms",
             "capture_thread_wait_ms",
             "sdk_prepare_ms",
             "first_frame_wait_ms",
@@ -543,7 +624,8 @@ class Camera:
 
         # 用一条正式日志记录采集结果。
         logger.info(
-            "相机采集完成 machine_id=%s cycle_id=%s，采集 %s 张，耗时 %.0f ms，实际 %.1f FPS，停止原因：%s",
+            "相机采集完成 machine_id=%s cycle_id=%s，采集 %s 张，实际拍照 %.0f ms，"
+            "实际 %.1f FPS，停止原因：%s",
             self.machine_id,
             cycle_id,
             len(result.frames),
@@ -554,16 +636,38 @@ class Camera:
 
         # 将采集准备阶段和首帧诊断写入详细日志。
         logger.debug(
-            "相机准备 machine_id=%s cycle_id=%s，线程等待 %s，SDK准备 %s，首帧等待 %s，"
-            "准备后剩余窗口 %s，START到首帧 %s",
+            "相机准备 machine_id=%s cycle_id=%s，配置延迟 %s ms，延迟等待 %s，"
+            "线程排队 %s，SDK准备 %s，首帧等待 %s，准备后窗口 %s，START到首帧 %s",
             self.machine_id,
             cycle_id,
+            capture_task.capture_start_delay_ms,
+            startup_timings["delay_wait_ms"],
             startup_timings["capture_thread_wait_ms"],
             startup_timings["sdk_prepare_ms"],
             startup_timings["first_frame_wait_ms"],
             startup_timings["remaining_capture_window_ms"],
             startup_timings["start_to_first_frame_ms"],
         )
+
+        # START 到首帧超出配置延迟和 400ms 容差时记录告警。
+        start_to_first_frame_ms = result.statistics.get("start_to_first_frame_ms")
+        if (
+            start_to_first_frame_ms is not None
+            and start_to_first_frame_ms > capture_task.capture_start_delay_ms + 400
+        ):
+            logger.warning(
+                "相机首帧延迟超限 machine_id=%s cycle_id=%s，配置延迟 %s ms，"
+                "START到首帧 %.1f ms，允许额外延迟 400 ms，延迟等待 %s，"
+                "线程排队 %s，SDK准备 %s，首帧等待 %s",
+                self.machine_id,
+                cycle_id,
+                capture_task.capture_start_delay_ms,
+                start_to_first_frame_ms,
+                startup_timings["delay_wait_ms"],
+                startup_timings["capture_thread_wait_ms"],
+                startup_timings["sdk_prepare_ms"],
+                startup_timings["first_frame_wait_ms"],
+            )
 
         # 格式化本轮诊断耗时，缺少数据时保留 None。
         diagnostic_timings = {}
@@ -602,10 +706,21 @@ class Camera:
 
         try:
             # 向机器流程发送整轮采集结果。
-            await self.publish_event(RuntimeEvent(EventType.CAPTURE_COMPLETED, self.machine_id, cycle_id, result))
+            await self.publish_event(
+                RuntimeEvent(
+                    EventType.CAPTURE_COMPLETED,
+                    self.machine_id,
+                    cycle_id,
+                    result,
+                )
+            )
         except Exception:
             # 记录结果发送错误并继续抛出。
-            logger.exception("相机采集结果交付到周期流程失败 machine_id=%s cycle_id=%s", self.machine_id, cycle_id)
+            logger.exception(
+                "相机采集结果交付到周期流程失败 machine_id=%s cycle_id=%s",
+                self.machine_id,
+                cycle_id,
+            )
             raise
 
     async def stop(self) -> None:
@@ -621,6 +736,7 @@ class Camera:
         # 有采集任务时发出停止通知。
         if self.current_capture is not None:
             self.current_capture.stop_requested.set()
+            self.current_capture.stop_notified.set()
 
         # 等待全部采集流程任务，包括上一轮仍在排队的任务。
         tasks = tuple(self.unfinished_capture_workflow_tasks)
