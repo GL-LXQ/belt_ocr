@@ -93,7 +93,7 @@ describe('相机采集配置', () => {
       '限制相机帧率',
       '曝光时间',
       '增益',
-      '目标帧率',
+      '帧率',
       '启动拍照延迟',
       '采集时长',
       '采集超时时间',
@@ -153,7 +153,7 @@ describe('相机采集配置', () => {
       '限制相机帧率',
       '曝光时间',
       '增益',
-      '目标帧率',
+      '帧率',
       '启动拍照延迟',
       '目标帧数',
       '采集超时时间',
@@ -178,13 +178,14 @@ describe('相机采集配置', () => {
     expect(wrapper.get('.readonly-section').text()).not.toContain('capture_window_ms')
   })
 
-  it('帧率限制默认关闭，切换保留目标值并保存开关和小数帧率', async () => {
+  it('关闭限制时划掉帧率并提示最大帧率，切换和保存保留目标值', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
 
-    // 默认显示公共帧率配置，关闭时禁用目标帧率输入。
+    // 关闭限制时保留帧率数字，禁用输入并显示划线和最大帧率提示。
     const frameRateSwitch = wrapper.get('[aria-label="限制相机帧率"]')
     const frameRateInput = wrapper.get<HTMLInputElement>('#camera_frame_rate_fps')
+    const frameRateControl = wrapper.get('.frame-rate-unlimited')
     expect(frameRateSwitch.attributes('aria-checked')).toBe('false')
     expect(frameRateInput.element.value).toBe('100')
     expect(frameRateInput.attributes('disabled')).toBeDefined()
@@ -192,16 +193,47 @@ describe('相机采集配置', () => {
     expect(frameRateInput.attributes('max')).toBeUndefined()
     expect(wrapper.get('.readonly-section').text()).not.toContain('camera_frame_rate')
     expect(wrapper.get('[aria-label="相机采集"]').text()).toContain('FPS')
+    expect(wrapper.findAll('.frame-rate-unlimited')).toHaveLength(1)
+    expect(wrapper.find('.frame-rate-unlimited #camera_frame_rate_fps').exists()).toBe(true)
+    expect(frameRateControl.get('.el-input__prefix-inner .frame-rate-unlimited-value').text()).toBe(
+      '100',
+    )
+    expect(
+      frameRateControl
+        .get('.el-input__prefix-inner .frame-rate-unlimited-value + .frame-rate-unlimited-label')
+        .text(),
+    ).toBe('最大帧率')
+    expect(frameRateControl.get('.el-input__suffix-inner').text()).toBe('FPS')
 
-    // 开启后编辑小数帧率，多次切换保留输入值。
+    // 开启限制后恢复普通输入，隐藏最大帧率提示。
     await frameRateSwitch.trigger('click')
     expect(frameRateInput.attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('.frame-rate-unlimited').exists()).toBe(false)
+    expect(wrapper.find('.frame-rate-unlimited-label').exists()).toBe(false)
+    expect(frameRateControl.find('.el-input__prefix').exists()).toBe(false)
+    expect(frameRateControl.get('.el-input__suffix-inner').text()).toBe('FPS')
     await frameRateInput.setValue('125.5')
+
+    // 多次切换保留小数帧率，并同步切换划线和提示。
     await frameRateSwitch.trigger('click')
     expect(frameRateInput.attributes('disabled')).toBeDefined()
     expect(frameRateInput.element.value).toBe('125.5')
+    expect(wrapper.find('.frame-rate-unlimited').exists()).toBe(true)
+    expect(frameRateControl.get('.el-input__prefix-inner .frame-rate-unlimited-value').text()).toBe(
+      '125.5',
+    )
+    expect(
+      frameRateControl
+        .get('.el-input__prefix-inner .frame-rate-unlimited-value + .frame-rate-unlimited-label')
+        .text(),
+    ).toBe('最大帧率')
+    expect(frameRateControl.get('.el-input__suffix-inner').text()).toBe('FPS')
     await frameRateSwitch.trigger('click')
     expect(frameRateInput.element.value).toBe('125.5')
+    expect(wrapper.find('.frame-rate-unlimited').exists()).toBe(false)
+    expect(wrapper.find('.frame-rate-unlimited-label').exists()).toBe(false)
+    expect(frameRateControl.find('.el-input__prefix').exists()).toBe(false)
+    expect(frameRateControl.get('.el-input__suffix-inner').text()).toBe('FPS')
 
     // 保存并重新读取后显示已启用的目标帧率。
     await wrapper.get('form').trigger('submit')
@@ -215,8 +247,11 @@ describe('相机采集配置', () => {
     expect(wrapper.get('[aria-label="限制相机帧率"]').attributes('aria-checked')).toBe('true')
     expect(wrapper.get<HTMLInputElement>('#camera_frame_rate_fps').element.value).toBe('125.5')
     expect(wrapper.get('#camera_frame_rate_fps').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('.frame-rate-unlimited').exists()).toBe(false)
+    expect(wrapper.find('.frame-rate-unlimited-label').exists()).toBe(false)
+    expect(wrapper.find('.frame-rate-unlimited-value').exists()).toBe(false)
 
-    // 关闭后仍提交并保留目标值，重新读取继续禁用输入。
+    // 关闭后仍提交目标值，重新读取后保留数字、划线和最大帧率提示。
     await wrapper.get('[aria-label="限制相机帧率"]').trigger('click')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
@@ -229,6 +264,17 @@ describe('相机采集配置', () => {
     await flushPromises()
     expect(wrapper.get<HTMLInputElement>('#camera_frame_rate_fps').element.value).toBe('125.5')
     expect(wrapper.get('#camera_frame_rate_fps').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('.frame-rate-unlimited').exists()).toBe(true)
+    const reloadedFrameRateControl = wrapper.get('.frame-rate-unlimited')
+    expect(
+      reloadedFrameRateControl.get('.el-input__prefix-inner .frame-rate-unlimited-value').text(),
+    ).toBe('125.5')
+    expect(
+      reloadedFrameRateControl
+        .get('.el-input__prefix-inner .frame-rate-unlimited-value + .frame-rate-unlimited-label')
+        .text(),
+    ).toBe('最大帧率')
+    expect(reloadedFrameRateControl.get('.el-input__suffix-inner').text()).toBe('FPS')
     expect(wrapper.text()).toContain('已与配置同步')
   })
 
