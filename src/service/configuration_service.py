@@ -4,6 +4,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import fields
 from hashlib import sha256
+from io import StringIO
 import logging
 import os
 from pathlib import Path
@@ -12,6 +13,9 @@ from threading import RLock
 
 import yaml
 from pydantic import ValidationError
+from ruamel.yaml import YAML
+from ruamel.yaml.error import YAMLError as RoundTripYamlError
+from ruamel.yaml.representer import SafeRepresenter
 
 from src.ocr_pipeline.config import DiagnosticsConfig, ROIConfig
 from src.camera.hikrobot_sdk import MVS_BINDING_RELATIVE_PATH
@@ -70,6 +74,40 @@ INTEGER_FIELDS = {
     "modbus_baudrate", "modbus_unit_id", "ocr_result_timeout_ms", "max_cycle_open_ms",
 }
 TEXT_FIELDS = {"camera_line_selector", "camera_line_mode", "camera_line_source", "modbus_serial_port"}
+
+
+def merge_commented_configuration_values(
+    original_settings: dict,
+    updated_settings: dict,
+    commented_settings: dict,
+) -> None:
+    """将变更值写入带注释的配置树。
+
+    Args:
+        original_settings: 保存前的业务配置。
+        updated_settings: 校验后的业务配置。
+        commented_settings: 保留原注释和格式的配置树。
+
+    Returns:
+        None，变更值已写入配置树。
+    """
+    # 逐层更新映射中的配置值。
+    for name, value in updated_settings.items():
+        original_value = original_settings.get(name)
+        if isinstance(original_value, dict) and isinstance(value, dict):
+            merge_commented_configuration_values(
+                original_value, value, commented_settings[name]
+            )
+            continue
+
+        # 未变化的配置保留原有文本表示。
+        if (
+            name in original_settings
+            and type(value) is type(original_value)
+            and value == original_value
+        ):
+            continue
+        commented_settings[name] = deepcopy(value)
 
 
 def prepare_editable_settings(document: dict, settings: dict) -> dict:
@@ -412,6 +450,28 @@ class ConfigurationService:
                         "restart_required": self.restart_required,
                     }
 
+                # 保留配置中的引号和显式 null。
+                yaml_formatter = YAML()
+                yaml_formatter.preserve_quotes = True
+                yaml_formatter.representer.add_representer(
+                    type(None), SafeRepresenter.represent_none
+                )
+
+                # 按原换行格式更新配置树中的数值，保留注释和空行。
+                source_text = self.source_bytes.decode("utf-8")
+                yaml_formatter.line_break = "\r\n" if "\r\n" in source_text else "\n"
+                commented_document = yaml_formatter.load(
+                    source_text.replace("\r\n", "\n")
+                )
+                merge_commented_configuration_values(
+                    self.document, document, commented_document
+                )
+
+                # 将带注释的配置树输出为待保存内容。
+                content_buffer = StringIO()
+                yaml_formatter.dump(commented_document, content_buffer)
+                content = content_buffer.getvalue().encode("utf-8")
+
                 # 在同目录写完临时文件并关闭句柄，兼容 Windows 替换。
                 with tempfile.NamedTemporaryFile(
                     dir=self.configuration_directory,
@@ -432,7 +492,7 @@ class ConfigurationService:
                     )
                 os.replace(temporary_path, self.configuration_path)
                 temporary_path = None
-            except (OSError, UnicodeError, yaml.YAMLError) as error:
+            except (OSError, UnicodeError, yaml.YAMLError, RoundTripYamlError) as error:
                 raise ConfigurationServiceError(f"配置保存失败，草稿已保留。请检查磁盘空间和文件权限。\n{error}") from error
             finally:
                 # 清理保存失败后留下的临时文件。

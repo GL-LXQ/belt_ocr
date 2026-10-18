@@ -12,7 +12,7 @@ camera:
   capture_stop_mode: duration   # 采集停止模式：duration 按时间，frames 按帧数
   capture_window_ms: 2000   # 按时间采集的正常停止时间，单位毫秒
   capture_target_frame_count: 120   # 按帧数停止时的目标有效帧数
-  capture_timeout_ms: 3000   # 两种模式共用的采集超时时间，单位毫秒
+  capture_timeout_ms: 5000   # 两种模式共用的采集超时时间，单位毫秒
   camera_timeout_ms: 50    # 每次等待相机返回一帧的超时时间，单位毫秒
   camera_pixel_format: Mono8    # 相机输出格式；Mono8 表示 8 位灰度图。
   camera_exposure_time_us: 80    # 曝光时间，单位微秒；80 表示 0.08 毫秒，设置后关闭自动曝光。

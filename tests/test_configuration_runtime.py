@@ -45,6 +45,157 @@ def create_configuration_file(configuration_directory: Path) -> None:
     )
 
 
+def test_configuration_saves_preserve_comments_and_unedited_settings(
+    tmp_path: Path,
+) -> None:
+    """验证连续保存保留中文注释、引号和未编辑的 OCR 参数。"""
+    # 写入包含头注释、行尾注释和独立段落的完整配置。
+    source = """# 现场系统配置，请保留参数说明。
+
+application:
+  database_path: "database.sqlite3" # 业务数据库路径
+  evidence_directory: 'evidence'
+
+camera:
+  mvs_development_directory: "mvs" # 相机 SDK 路径
+  camera_exposure_time_us: 80.0
+  camera_gain: 0.0 # 相机增益
+  capture_stop_mode: duration
+  capture_window_ms: 2000
+  capture_target_frame_count: 120
+  # 两种采集模式共用的超时时间，单位毫秒。
+  capture_timeout_ms: 3000 # 现场采集保护
+
+ocr:
+  ocr_result_timeout_ms: 30000
+  # 保留未在系统页面展示的模型参数。
+  angle_list: [0, 180] # 识别角度
+  engine: null
+  model_directory: 'models/custom'
+frequency:
+  minimum_frequency_hz: 0.01
+  maximum_frequency_hz: 10000.0
+machine:
+  max_cycle_open_ms: 60000
+io:
+  modbus_serial_port: COM3
+  modbus_baudrate: 9600
+  modbus_unit_id: 1
+  io_machine_channels:
+    "1": 0 # 一号机输入通道
+    2: 1 # 二号机输入通道
+roi:
+  enabled: true
+  x: 10 # 识别区域左边界
+  y: 20
+  w: 640
+  h: 240
+"""
+    configuration_path = tmp_path / "config.yaml"
+    configuration_path.write_text(source, encoding="utf-8")
+    original_document = yaml.safe_load(source)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    machine_reader = lambda: {"machines": [{"id": 1, "enabled": True}]}
+
+    # 同一服务连续保存采集参数、识别区域和机器通道。
+    for timeout_ms, camera_gain, region_left, channel in (
+        (4500, 2.5, 30, 3),
+        (5000, 3.5, 40, 4),
+    ):
+        snapshot = service.save_configuration(
+            {
+                "capture_timeout_ms": timeout_ms,
+                "camera_gain": camera_gain,
+                "roi.x": region_left,
+                "io_machine_channels": {"1": channel},
+            },
+            machine_reader,
+            expected_revision=snapshot["revision"],
+        )
+
+        # 核对全部原注释以及未编辑字段的引号、列表和空行。
+        saved_source = configuration_path.read_text(encoding="utf-8")
+        for source_line in source.splitlines():
+            if "#" in source_line:
+                assert source_line[source_line.index("#"):] in saved_source
+        assert 'database_path: "database.sqlite3"' in saved_source
+        assert "evidence_directory: 'evidence'" in saved_source
+        assert 'mvs_development_directory: "mvs"' in saved_source
+        assert "angle_list: [0, 180]" in saved_source
+        assert "engine: null" in saved_source
+        assert "model_directory: 'models/custom'" in saved_source
+        assert f'"1": {channel}' in saved_source
+        assert "\n\ncamera:\n" in saved_source
+        saved_document = yaml.safe_load(saved_source)
+        assert saved_document["ocr"] == original_document["ocr"]
+        assert saved_document["roi"]["x"] == region_left
+        assert saved_document["io"]["io_machine_channels"] == {"1": channel, 2: 1}
+
+        # 运行配置重新读取修改后的超时、增益和机器通道。
+        configuration = load_config(tmp_path)
+        assert configuration.capture_timeout_ms == timeout_ms
+        assert configuration.camera_gain == camera_gain
+        assert configuration.io_machine_channels == {"1": channel, "2": 1}
+        assert snapshot["settings"]["roi.x"] == region_left
+
+    # 新建服务读取与连续保存后的页面配置保持一致。
+    assert ConfigurationService(tmp_path).read_configuration() == snapshot
+
+
+def test_unchanged_or_rejected_saves_preserve_commented_file(tmp_path: Path) -> None:
+    """验证无变化、非法草稿和版本冲突均不改写带注释的配置。"""
+    # 为完整配置添加中文头注释和超时字段行尾说明。
+    create_configuration_file(tmp_path)
+    configuration_path = tmp_path / "config.yaml"
+    source = "# 现场配置说明\n\n" + configuration_path.read_text(encoding="utf-8")
+    source = source.replace(
+        "capture_timeout_ms: 3000",
+        "capture_timeout_ms: 3000 # 两种模式共用的采集超时",
+    )
+    configuration_path.write_text(source, encoding="utf-8")
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    original_bytes = configuration_path.read_bytes()
+    machine_reader = lambda: {"machines": [{"id": 1, "enabled": True}]}
+
+    # 提交页面完整未修改草稿时，文件字节和版本保持不变。
+    draft = {
+        name: value
+        for name, value in snapshot["settings"].items()
+        if name in EDITABLE_SECTIONS
+    }
+    unchanged = service.save_configuration(
+        draft,
+        machine_reader,
+        expected_revision=snapshot["revision"],
+    )
+    assert unchanged == snapshot
+    assert configuration_path.read_bytes() == original_bytes
+
+    # 非法超时被拒绝后，原注释和读取基线保持不变。
+    with pytest.raises(ConfigurationServiceError):
+        service.save_configuration(
+            {"capture_timeout_ms": 0},
+            machine_reader,
+            expected_revision=snapshot["revision"],
+        )
+    assert configuration_path.read_bytes() == original_bytes
+    assert service.source_bytes == original_bytes
+
+    # 外部新增注释后，过期页面保存被拒绝并保留外部文件。
+    external_bytes = original_bytes + "\n# 外部补充说明\n".encode("utf-8")
+    configuration_path.write_bytes(external_bytes)
+    with pytest.raises(ConfigurationConflictError):
+        service.save_configuration(
+            {"camera_gain": 2.5},
+            machine_reader,
+            expected_revision=snapshot["revision"],
+        )
+    assert configuration_path.read_bytes() == external_bytes
+    assert service.source_bytes == original_bytes
+
+
 def test_saved_configuration_is_loaded_by_next_runtime(tmp_path: Path) -> None:
     """验证保存后的配置文件可由下一次运行重新读取。"""
     create_configuration_file(tmp_path)
