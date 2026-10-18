@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -135,7 +136,9 @@ def test_runtime_host_uses_latest_configuration_on_each_start(tmp_path: Path, mo
         modbus_baudrate=115200,
         ocr_result_timeout_ms=5000,
         capture_start_delay_ms=1800,
+        capture_stop_mode="frames",
         capture_window_ms=2500,
+        capture_target_frame_count=240,
     )
     service.save_configuration(draft, machine_reader, expected_revision=snapshot["revision"])
 
@@ -146,19 +149,28 @@ def test_runtime_host_uses_latest_configuration_on_each_start(tmp_path: Path, mo
     assert loaded_configurations[0].modbus_baudrate == 9600
     assert loaded_configurations[0].ocr_result_timeout_ms == 30000
     assert loaded_configurations[0].capture_start_delay_ms == 0
+    assert loaded_configurations[0].capture_stop_mode == "duration"
     assert loaded_configurations[0].capture_window_ms == 2000
+    assert loaded_configurations[0].capture_target_frame_count == 120
     assert loaded_configurations[1].camera_gain == 2.5
     assert loaded_configurations[1].modbus_baudrate == 115200
     assert loaded_configurations[1].ocr_result_timeout_ms == 5000
     assert loaded_configurations[1].capture_start_delay_ms == 1800
+    assert loaded_configurations[1].capture_stop_mode == "frames"
     assert loaded_configurations[1].capture_window_ms == 2500
+    assert loaded_configurations[1].capture_target_frame_count == 240
 
 
 def test_system_runtime_passes_camera_parameters_to_machine_setup(tmp_path: Path, monkeypatch) -> None:
     """验证运行配置中的相机参数会传入机器初始化对象。"""
     create_configuration_file(tmp_path)
-    configuration = load_config(tmp_path)
+    configuration = replace(
+        load_config(tmp_path),
+        capture_stop_mode="frames",
+        capture_target_frame_count=240,
+    )
     captured_machine_configs = []
+    captured_camera_parameters = []
 
     class FakeDatabase:
         def __init__(self, config):
@@ -181,8 +193,8 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(tmp_path: Path
             }]
 
     class FakeCamera:
-        def __init__(self, *args):
-            return None
+        def __init__(self, *arguments, **keyword_arguments):
+            captured_camera_parameters.append(keyword_arguments)
 
     class FakeFrequencyAdapter:
         def __init__(self, *args):
@@ -207,6 +219,10 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(tmp_path: Path
     machine_config = captured_machine_configs[0]
     assert machine_config.camera_exposure_time_us == 80.0
     assert machine_config.camera_gain == 0.0
+    assert captured_camera_parameters == [{
+        "capture_stop_mode": "frames",
+        "capture_target_frame_count": 240,
+    }]
 
 
 def test_system_runtime_passes_modbus_parameters_during_start(tmp_path: Path, monkeypatch) -> None:
@@ -469,8 +485,9 @@ def test_configuration_response_includes_independent_section_fields(tmp_path):
     assert settings["roi.w"] == 0
     assert settings["diagnostics.enabled"] is False
     assert settings["capture_start_delay_ms"] == 0
+    assert settings["capture_stop_mode"] == "duration"
     assert settings["capture_window_ms"] == 2000
-    assert "capture_target_frame_count" not in settings
+    assert settings["capture_target_frame_count"] == 120
     assert settings["mvs_development_directory"] == "mvs"
 
 
@@ -655,46 +672,108 @@ def test_read_log_level_rejects_malformed_configuration(tmp_path):
         read_log_level(tmp_path)
 
 
-def test_legacy_capture_configuration_uses_no_delay_and_ignores_frame_limit(tmp_path):
-    """验证旧配置沿用采集时长，缺少延迟时立即拍照。"""
+@pytest.mark.parametrize("existing_target_frame_count", [None, 240])
+def test_legacy_capture_configuration_uses_duration_mode(
+    tmp_path,
+    existing_target_frame_count,
+):
+    """旧配置缺少停止方式时按时长采集，保留已有目标帧数。"""
     create_configuration_file(tmp_path)
     configuration_path = tmp_path / "config.yaml"
     document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
-    document["camera"].update({
-        "capture_window_ms": 1000,
-        "capture_target_frame_count": 120,
-    })
+    document["camera"]["capture_window_ms"] = 1000
+    if existing_target_frame_count is not None:
+        document["camera"]["capture_target_frame_count"] = existing_target_frame_count
     configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
 
-    # 运行配置和页面均移除旧帧数限制。
+    # 运行配置和页面补充缺省停止方式及缺省目标帧数。
     configuration = load_config(tmp_path)
     service = ConfigurationService(tmp_path)
     snapshot = service.read_configuration()
+    expected_target_frame_count = existing_target_frame_count or 120
     assert configuration.capture_start_delay_ms == 0
+    assert configuration.capture_stop_mode == "duration"
     assert configuration.capture_window_ms == 1000
-    assert not hasattr(configuration, "capture_target_frame_count")
+    assert configuration.capture_target_frame_count == expected_target_frame_count
     assert snapshot["settings"]["capture_start_delay_ms"] == 0
-    assert "capture_target_frame_count" not in snapshot["settings"]
+    assert snapshot["settings"]["capture_stop_mode"] == "duration"
+    assert (
+        snapshot["settings"]["capture_target_frame_count"]
+        == expected_target_frame_count
+    )
 
-    # 保存新延迟时清理已经弃用的帧数配置。
+    # 保存其他配置时保留原有目标帧数。
     saved = service.save_configuration(
         {"capture_start_delay_ms": 1800},
         lambda: {"machines": [{"id": 1, "enabled": True}]},
         expected_revision=snapshot["revision"],
     )
     saved_document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
-    assert "capture_target_frame_count" not in saved_document["camera"]
+    assert (
+        saved_document["camera"].get("capture_target_frame_count")
+        == existing_target_frame_count
+    )
     assert load_config(tmp_path).capture_start_delay_ms == 1800
-    assert "capture_target_frame_count" not in saved["settings"]
+    assert (
+        saved["settings"]["capture_target_frame_count"] == expected_target_frame_count
+    )
 
-    # 配置页面不能继续编辑已弃用的帧数限制。
-    with pytest.raises(ConfigurationServiceError) as failure:
-        service.save_configuration(
-            {"capture_target_frame_count": 240},
-            lambda: {"machines": [{"id": 1, "enabled": True}]},
-            expected_revision=saved["revision"],
-        )
-    assert failure.value.field == "capture_target_frame_count"
+    # 切换为按帧数停止，并保存新的目标帧数。
+    switched = service.save_configuration(
+        {
+            "capture_stop_mode": "frames",
+            "capture_target_frame_count": 360,
+        },
+        lambda: {"machines": [{"id": 1, "enabled": True}]},
+        expected_revision=saved["revision"],
+    )
+    configuration = load_config(tmp_path)
+    assert configuration.capture_stop_mode == "frames"
+    assert configuration.capture_target_frame_count == 360
+    assert switched["settings"]["capture_target_frame_count"] == 360
+
+
+@pytest.mark.parametrize("target_frame_count", [1, 120, 1000000])
+def test_capture_stop_mode_round_trip_preserves_inactive_parameters(
+    tmp_path,
+    target_frame_count,
+):
+    """双向切换停止方式，保留未启用方式对应的参数。"""
+    create_configuration_file(tmp_path)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    machine_reader = lambda: {"machines": [{"id": 1, "enabled": True}]}
+
+    # 配置按帧数停止，同时保留采集时长。
+    saved = service.save_configuration(
+        {
+            "capture_stop_mode": "frames",
+            "capture_window_ms": 2500,
+            "capture_target_frame_count": target_frame_count,
+        },
+        machine_reader,
+        expected_revision=snapshot["revision"],
+    )
+    configuration = load_config(tmp_path)
+    assert configuration.capture_stop_mode == "frames"
+    assert configuration.capture_target_frame_count == target_frame_count
+    assert configuration.capture_window_ms == 2500
+    assert saved["settings"]["capture_stop_mode"] == "frames"
+    assert saved["settings"]["capture_target_frame_count"] == target_frame_count
+
+    # 只切换回按时长停止，原目标帧数保持不变。
+    switched = service.save_configuration(
+        {"capture_stop_mode": "duration"},
+        machine_reader,
+        expected_revision=saved["revision"],
+    )
+    configuration = load_config(tmp_path)
+    assert configuration.capture_stop_mode == "duration"
+    assert configuration.capture_target_frame_count == target_frame_count
+    assert configuration.capture_window_ms == 2500
+    assert switched["settings"]["capture_stop_mode"] == "duration"
+    assert switched["settings"]["capture_target_frame_count"] == target_frame_count
+    assert service.read_configuration()["settings"] == switched["settings"]
 
 
 @pytest.mark.parametrize(
@@ -736,6 +815,22 @@ def test_capture_timing_configuration_round_trip(
         ("capture_start_delay_ms", 1.5),
         ("capture_start_delay_ms", "1800"),
         ("capture_start_delay_ms", None),
+        ("capture_stop_mode", "both"),
+        ("capture_stop_mode", "frames "),
+        ("capture_stop_mode", "DURATION"),
+        ("capture_stop_mode", ""),
+        ("capture_stop_mode", True),
+        ("capture_stop_mode", 1),
+        ("capture_stop_mode", None),
+        ("capture_stop_mode", []),
+        ("capture_stop_mode", {}),
+        ("capture_target_frame_count", 0),
+        ("capture_target_frame_count", -1),
+        ("capture_target_frame_count", True),
+        ("capture_target_frame_count", 120.0),
+        ("capture_target_frame_count", "120"),
+        ("capture_target_frame_count", None),
+        ("capture_target_frame_count", []),
         ("capture_window_ms", 0),
         ("capture_window_ms", -1),
         ("capture_window_ms", 5001),
@@ -745,7 +840,7 @@ def test_capture_timing_configuration_round_trip(
         ("capture_window_ms", None),
     ],
 )
-def test_capture_timing_rejects_invalid_page_and_file_values(
+def test_capture_configuration_rejects_invalid_page_and_file_values(
     tmp_path, parameter_name, parameter_value
 ):
     """验证页面保存和直接修改 YAML 均执行相同的采集参数校验。"""

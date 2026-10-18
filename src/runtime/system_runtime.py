@@ -260,6 +260,8 @@ class SystemRuntime:
                 self.publish_event,
                 self.handle_system_failure,
                 self.capture_executor,
+                capture_stop_mode=self.config.capture_stop_mode,
+                capture_target_frame_count=self.config.capture_target_frame_count,
             )
 
             # 建立本机频率接收适配器。
@@ -443,7 +445,7 @@ class SystemRuntime:
                 logger.debug(
                     "相机配置值 machine_id=%s，相机序列号：%s，像素格式：%s，曝光 %s μs，增益 %s，"
                     "输出线：%s，模式：%s，信号源：%s，闪光灯启用：%s，帧率控制启用：%s，"
-                    "采集窗口 %s ms，启动拍照延迟 %s ms",
+                    "采集窗口 %s ms，启动拍照延迟 %s ms，停止模式：%s，目标帧数 %s",
                     machine_config.machine_id,
                     machine_config.camera_serial,
                     machine_config.camera_pixel_format,
@@ -456,6 +458,8 @@ class SystemRuntime:
                     machine_config.camera_frame_rate_enabled,
                     self.config.capture_window_ms,
                     self.config.capture_start_delay_ms,
+                    self.config.capture_stop_mode,
+                    self.config.capture_target_frame_count,
                 )
 
                 # 打开成功时通知界面相机已连接。

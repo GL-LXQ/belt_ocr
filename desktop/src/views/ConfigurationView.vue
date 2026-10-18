@@ -34,7 +34,7 @@ interface ConfigField {
   step?: number
   minimum?: number
   maximum?: number
-  type: 'number' | 'text' | 'switch'
+  type: 'number' | 'text' | 'switch' | 'radio'
 }
 const groups: {
   name: string
@@ -64,6 +64,19 @@ const groups: {
         step: 1,
         minimum: 0,
         maximum: 10000,
+        type: 'number',
+      },
+      {
+        key: 'capture_stop_mode',
+        label: '采集停止模式',
+        type: 'radio',
+      },
+      {
+        key: 'capture_target_frame_count',
+        label: '目标帧数',
+        unit: '张',
+        step: 1,
+        minimum: 1,
         type: 'number',
       },
       {
@@ -255,7 +268,7 @@ function updateField(field: ConfigField, value: string) {
 
   // 清除已修正字段的错误标记。
   invalidFields.value = invalidFields.value.filter(
-    (item) => item.field !== field.key || !Number.isFinite(numeric),
+    (item) => item.field !== field.key || (field.type !== 'radio' && !Number.isFinite(numeric)),
   )
 
   // 清除上次操作反馈。
@@ -410,50 +423,82 @@ onActivated(() => {
               /></ElIcon>
               <h2>{{ group.name }}</h2>
             </div>
-            <!-- 保留字符串输入与原有数值转换、可空值和异常值处理。 -->
-            <ElFormItem
-              v-for="field in group.fields"
-              :key="field.key"
-              :label="field.label"
-              :for="field.key"
-              :error="
-                fieldError === field.key
-                  ? error
-                  : invalidFields.find((item) => item.field === field.key)?.message
-              "
-            >
-              <ElSwitch
-                v-if="field.type === 'switch'"
-                :id="field.key"
-                :model-value="draft[field.key] === true"
-                :aria-label="field.label"
-                :aria-invalid="fieldError === field.key"
-                @update:model-value="
-                  (value: string | number | boolean) => {
-                    draft[field.key] = value
-                    message = ''
-                  }
+            <!-- 按停止方式显示采集参数，隐藏字段继续保留在草稿中。 -->
+            <template v-for="field in group.fields" :key="field.key">
+              <ElFormItem
+                v-if="
+                  field.key !== 'capture_target_frame_count' || draft.capture_stop_mode === 'frames'
                 "
-              />
-              <ElInput
-                v-else
-                :key="invalidFields.some((item) => item.field === field.key) ? 'text' : field.type"
-                :id="field.key"
-                :model-value="String(draft[field.key] ?? '')"
-                :type="invalidFields.some((item) => item.field === field.key) ? 'text' : field.type"
-                :step="field.step ?? (field.type === 'number' ? 'any' : undefined)"
-                :min="field.minimum"
-                :max="field.maximum"
-                :placeholder="field.nullable ? '沿用设备设置' : ''"
-                :aria-invalid="
-                  fieldError === field.key || invalidFields.some((item) => item.field === field.key)
+                :label="
+                  field.key === 'capture_window_ms' && draft.capture_stop_mode === 'frames'
+                    ? '最长采集时长'
+                    : field.label
                 "
-                @update:model-value="updateField(field, $event)"
+                :for="field.key"
+                :error="
+                  fieldError === field.key
+                    ? error
+                    : invalidFields.find((item) => item.field === field.key)?.message
+                "
               >
-                <template v-if="field.unit" #suffix>{{ field.unit }}</template>
-              </ElInput>
-            </ElFormItem>
-            <p v-if="group.description" class="muted">{{ group.description }}</p>
+                <!-- 选择按时间或按帧数停止本轮采集。 -->
+                <ElRadioGroup
+                  v-if="field.type === 'radio'"
+                  :id="field.key"
+                  :model-value="draft[field.key] ?? 'duration'"
+                  :aria-label="field.label"
+                  :aria-invalid="
+                    fieldError === field.key ||
+                    invalidFields.some((item) => item.field === field.key)
+                  "
+                  @update:model-value="updateField(field, String($event))"
+                >
+                  <ElRadioButton value="duration">按时间采集</ElRadioButton>
+                  <ElRadioButton value="frames">按帧数采集</ElRadioButton>
+                </ElRadioGroup>
+                <ElSwitch
+                  v-else-if="field.type === 'switch'"
+                  :id="field.key"
+                  :model-value="draft[field.key] === true"
+                  :aria-label="field.label"
+                  :aria-invalid="fieldError === field.key"
+                  @update:model-value="
+                    (value: string | number | boolean) => {
+                      draft[field.key] = value
+                      message = ''
+                    }
+                  "
+                />
+                <ElInput
+                  v-else
+                  :key="
+                    invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
+                  "
+                  :id="field.key"
+                  :model-value="String(draft[field.key] ?? '')"
+                  :type="
+                    invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
+                  "
+                  :step="field.step ?? (field.type === 'number' ? 'any' : undefined)"
+                  :min="field.minimum"
+                  :max="field.maximum"
+                  :placeholder="field.nullable ? '沿用设备设置' : ''"
+                  :aria-invalid="
+                    fieldError === field.key ||
+                    invalidFields.some((item) => item.field === field.key)
+                  "
+                  @update:model-value="updateField(field, $event)"
+                >
+                  <template v-if="field.unit" #suffix>{{ field.unit }}</template>
+                </ElInput>
+              </ElFormItem>
+            </template>
+            <p v-if="group.description" class="muted">
+              {{ group.description }}
+              <template v-if="draft.capture_stop_mode === 'frames'">
+                达到目标帧数后停止；最长采集时长作为安全超时上限。
+              </template>
+            </p>
           </section>
           <section
             v-for="group in previewGroups"

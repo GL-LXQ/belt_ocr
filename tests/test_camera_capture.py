@@ -184,6 +184,8 @@ def test_capture_exceeds_120_frames_and_keeps_full_ready_window(capture_clock):
         duration_seconds=2,
         timeout_ms=1,
         capture_start_delay_ms=1800,
+        capture_stop_mode="duration",
+        target_frame_count=120,
         delay_wait_ms=1800,
         capture_submitted_at=1.8,
     )
@@ -193,6 +195,8 @@ def test_capture_exceeds_120_frames_and_keeps_full_ready_window(capture_clock):
     # 核对完整窗口和分阶段耗时。
     assert len(result.frames) == 200
     assert statistics["stop_reason"] == "duration"
+    assert statistics["capture_stop_mode"] == "duration"
+    assert statistics["target_frame_count"] == 120
     assert statistics["capture_duration_seconds"] == pytest.approx(2)
     assert statistics["capture_start_delay_ms"] == 1800
     assert statistics["delay_wait_ms"] == 1800
@@ -210,12 +214,22 @@ def test_capture_exceeds_120_frames_and_keeps_full_ready_window(capture_clock):
     assert sdk_camera.stopped is True
 
 
-def test_capture_close_has_priority_and_retains_final_frame(capture_clock):
+@pytest.mark.parametrize("capture_stop_mode", ["duration", "frames"])
+def test_capture_close_has_priority_and_retains_final_frame(
+    capture_clock, capture_stop_mode
+):
     """读帧期间收到 CLOSE 时保留尾帧，并优先记录现场关闭。"""
     sdk_camera = FakeSdkCamera()
     sdk_camera.clock = capture_clock
     sdk_camera.stop_after_read_count = 1
-    capture_task = CaptureTask(sdk_camera, 0, 0.001, 1)
+    capture_task = CaptureTask(
+        sdk_camera,
+        0,
+        0.001,
+        1,
+        capture_stop_mode=capture_stop_mode,
+        target_frame_count=1,
+    )
 
     result = capture_task.run_capture()
 
@@ -223,6 +237,137 @@ def test_capture_close_has_priority_and_retains_final_frame(capture_clock):
     assert result.frames[0].frame_number == 1
     assert result.statistics["stop_reason"] == "external_close"
     assert result.statistics["capture_duration_seconds"] == pytest.approx(0.01)
+    assert sdk_camera.stopped is True
+
+
+def test_frames_mode_stops_at_valid_frame_target(capture_clock):
+    """帧数模式只统计有效图片，达到目标后不再读取下一帧。"""
+    sdk_camera = FakeSdkCamera()
+    sdk_camera.clock = capture_clock
+    sdk_camera.frame_numbers = [10, None, 11, 12]
+    capture_task = CaptureTask(
+        sdk_camera,
+        0,
+        2,
+        1,
+        capture_stop_mode="frames",
+        target_frame_count=3,
+    )
+
+    # 四次读取收到三张有效图片后结束采集。
+    result = capture_task.run_capture()
+    assert [frame.frame_number for frame in result.frames] == [10, 11, 12]
+    assert result.statistics["stop_reason"] == "frame_count"
+    assert result.statistics["capture_stop_mode"] == "frames"
+    assert result.statistics["target_frame_count"] == 3
+    assert result.statistics["retained_frame_count"] == 3
+    assert result.statistics["received_frame_count"] == 3
+    assert result.statistics["read_call_count"] == 4
+    assert result.statistics["empty_read_count"] == 1
+    assert result.statistics["capture_duration_seconds"] == pytest.approx(0.04)
+    assert sdk_camera.stopped is True
+
+
+@pytest.mark.parametrize(
+    ("window_ms", "stop_reason"),
+    [(25, "frame_timeout"), (30, "frame_count"), (35, "frame_count")],
+)
+def test_frames_mode_uses_target_frame_return_time(
+    capture_clock, window_ms, stop_reason
+):
+    """目标帧在截止前、截止时或截止后返回时记录对应停止原因。"""
+    sdk_camera = FakeSdkCamera()
+    sdk_camera.clock = capture_clock
+    capture_task = CaptureTask(
+        sdk_camera,
+        0,
+        window_ms / 1000,
+        1,
+        capture_stop_mode="frames",
+        target_frame_count=3,
+    )
+
+    # 保留最后返回的目标帧，并按其返回时间记录先达到的条件。
+    result = capture_task.run_capture()
+    assert len(result.frames) == 3
+    assert result.statistics["stop_reason"] == stop_reason
+    assert result.statistics["capture_duration_seconds"] == pytest.approx(0.03)
+    assert result.statistics["read_loop_overrun_ms"] == pytest.approx(
+        max(0, 30 - window_ms)
+    )
+
+
+def test_frames_mode_keeps_target_reason_after_late_bookkeeping(capture_clock):
+    """目标帧在截止前已返回，后续统计耗时不改变达到帧数的原因。"""
+    sdk_camera = FakeSdkCamera()
+    sdk_camera.clock = capture_clock
+
+    # 帧编号读取推进时间，模拟取帧返回后的统计耗时。
+    class SlowFrameMetadata:
+        @property
+        def frame_number(self):
+            capture_clock.advance(20)
+            return 1
+
+    def return_frame(stop_requested, timeout_ms):
+        capture_clock.advance(10)
+        sdk_camera.received_frame_count += 1
+        return SlowFrameMetadata()
+
+    sdk_camera.read_frame = return_frame
+    capture_task = CaptureTask(
+        sdk_camera,
+        0,
+        0.02,
+        1,
+        capture_stop_mode="frames",
+        target_frame_count=1,
+    )
+
+    # 首帧在 10ms 返回，统计结束到 30ms 时仍记录达到目标帧数。
+    result = capture_task.run_capture()
+    assert len(result.frames) == 1
+    assert result.statistics["last_frame_returned_ms"] == pytest.approx(10)
+    assert result.statistics["capture_duration_seconds"] == pytest.approx(0.03)
+    assert result.statistics["stop_reason"] == "frame_count"
+
+
+@pytest.mark.parametrize("first_frame_number", [10, None])
+def test_frames_mode_timeout_keeps_actual_frames_and_ready_window(
+    capture_clock, first_frame_number
+):
+    """帧数不足时按安全窗口结束，保留实际帧数和分阶段耗时。"""
+    sdk_camera = FakeSdkCamera()
+    sdk_camera.clock = capture_clock
+    sdk_camera.startup_duration_ms = 300
+    sdk_camera.frame_numbers = [first_frame_number, None, None, None, None]
+    capture_clock.advance(2100)
+
+    # SDK 准备后仍保留完整的 50ms 安全窗口。
+    capture_task = CaptureTask(
+        sdk_camera=sdk_camera,
+        capture_start_time=0,
+        duration_seconds=0.05,
+        timeout_ms=1,
+        capture_start_delay_ms=1800,
+        capture_stop_mode="frames",
+        target_frame_count=120,
+        delay_wait_ms=1800,
+        capture_submitted_at=1.8,
+    )
+    result = capture_task.run_capture()
+    expected_frame_count = int(first_frame_number is not None)
+
+    # 超时原因与实际采集图片一致，不登记为已达到目标帧数。
+    assert len(result.frames) == expected_frame_count
+    assert result.statistics["stop_reason"] == "frame_timeout"
+    assert result.statistics["retained_frame_count"] == expected_frame_count
+    assert result.statistics["received_frame_count"] == expected_frame_count
+    assert result.statistics["target_frame_count"] == 120
+    assert result.statistics["capture_thread_wait_ms"] == pytest.approx(300)
+    assert result.statistics["sdk_prepare_ms"] == pytest.approx(300)
+    assert result.statistics["capture_duration_seconds"] == pytest.approx(0.05)
+    assert result.statistics["remaining_capture_window_ms"] == 50
     assert sdk_camera.stopped is True
 
 
@@ -255,6 +400,7 @@ def test_capture_preserves_read_and_frame_number_diagnostics(capture_clock):
     ("configured_delay_ms", "elapsed_before_workflow_ms", "remaining_delay_ms"),
     [(0, 0, 0), (1800, 0, 1800), (750, 0, 750), (1800, 700, 1100), (1800, 2000, 0)],
 )
+@pytest.mark.parametrize("capture_stop_mode", ["duration", "frames"])
 def test_capture_delay_uses_original_start_time(
     camera_resources,
     capture_clock,
@@ -262,10 +408,12 @@ def test_capture_delay_uses_original_start_time(
     configured_delay_ms,
     elapsed_before_workflow_ms,
     remaining_delay_ms,
+    capture_stop_mode,
 ):
     """按 START 的原始时间等待剩余延迟，不从流程实际执行时重新计时。"""
     camera = camera_resources.camera
     camera.capture_start_delay_ms = configured_delay_ms
+    camera.capture_stop_mode = capture_stop_mode
     camera_resources.sdk_camera.clock = capture_clock
     capture_clock.advance(elapsed_before_workflow_ms)
 
@@ -284,6 +432,7 @@ def test_capture_delay_uses_original_start_time(
     )
     completed_event = camera_resources.published_events[0]
     assert completed_event.event_type == EventType.CAPTURE_COMPLETED
+    assert completed_event.payload.statistics["capture_stop_mode"] == capture_stop_mode
     assert camera_resources.sdk_camera.capture_lock.locked() is False
 
 
@@ -335,13 +484,16 @@ def test_capture_delay_expires_without_starting_early(camera_resources):
 
 
 @pytest.mark.parametrize("stop_mode", ["close", "stop", "cancel", "cancel_before_run"])
+@pytest.mark.parametrize("capture_stop_mode", ["duration", "frames"])
 def test_delayed_capture_stop_releases_lock_without_starting(
     camera_resources,
     stop_mode,
+    capture_stop_mode,
 ):
     """延迟中的关闭、停止及取消均归还采集锁，且不启动 SDK。"""
     camera = camera_resources.camera
     camera.capture_start_delay_ms = 1800
+    camera.capture_stop_mode = capture_stop_mode
 
     async def stop_capture():
         capture_task, workflow = camera.start_capture("cycle", time.monotonic())
@@ -373,11 +525,15 @@ def test_delayed_capture_stop_releases_lock_without_starting(
     assert not camera_resources.system_failures
     if stop_mode in ("close", "stop"):
         assert camera_resources.published_events[0].payload.frames == ()
+        statistics = camera_resources.published_events[0].payload.statistics
+        assert statistics["capture_stop_mode"] == capture_stop_mode
+        assert statistics["stop_reason"] == "external_close"
     else:
         assert camera_resources.published_events == []
 
 
-def test_three_cameras_capture_concurrently():
+@pytest.mark.parametrize("capture_stop_mode", ["duration", "frames"])
+def test_three_cameras_capture_concurrently(capture_stop_mode):
     """三台相机可以同时进入 SDK 取流，无需逐台排队。"""
     start_barrier = threading.Barrier(3)
     published_events = []
@@ -399,6 +555,7 @@ def test_three_cameras_capture_concurrently():
                 publish_event=publish_event,
                 on_system_failure=system_failures.append,
                 capture_executor=executor,
+                capture_stop_mode=capture_stop_mode,
             )
             camera.sdk_camera = FakeSdkCamera()
             camera.sdk_camera.start_barrier = start_barrier
@@ -469,12 +626,14 @@ def test_first_frame_warning_respects_delay_and_400ms_threshold(
 
 
 @pytest.mark.parametrize("failure_phase", ["start", "read", "stop"])
+@pytest.mark.parametrize("capture_stop_mode", ["duration", "frames"])
 def test_sdk_failure_stops_stream_and_publishes_capture_failed(
-    camera_resources, capture_clock, failure_phase
+    camera_resources, capture_clock, failure_phase, capture_stop_mode
 ):
     """SDK 的已分类异常均执行停流并向所属周期发送采集失败事件。"""
     sdk_camera = camera_resources.sdk_camera
     sdk_camera.clock = capture_clock
+    camera_resources.camera.capture_stop_mode = capture_stop_mode
     capture_error = MvsError(f"SDK {failure_phase} 失败")
     setattr(sdk_camera, f"{failure_phase}_error", capture_error)
 

@@ -102,7 +102,7 @@ describe('系统配置分区布局', () => {
       '设备环境',
     ])
     expect(sections.slice(0, 4).map((section) => section.findAll('.el-form-item').length)).toEqual([
-      4, 3, 2, 3,
+      5, 3, 2, 3,
     ])
     for (const section of sections) {
       expect(section.element.firstElementChild?.classList.contains('configuration-heading')).toBe(

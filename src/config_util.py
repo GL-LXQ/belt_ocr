@@ -34,7 +34,9 @@ class AppConfig:
     evidence_directory: Path  # 证据图片根目录
     mvs_development_directory: Path  # MVS SDK 开发目录
     capture_start_delay_ms: int = 0  # START 到启动拍照的等待时间，毫秒
-    capture_window_ms: int = 2000  # SDK 取流准备完成后的采集时间，毫秒
+    capture_stop_mode: str = "duration"  # 自动停止方式：duration 按时长，frames 按帧数
+    capture_window_ms: int = 2000  # SDK 就绪后的采集时长，帧数模式下为最长时间，毫秒
+    capture_target_frame_count: int = 120  # 按帧数停止时的目标有效帧数
     camera_timeout_ms: int = 50  # 单次取帧超时，毫秒
     camera_pixel_format: str | None = None  # 公共相机像素格式
     camera_exposure_time_us: float | None = None  # 公共相机曝光时间，微秒
@@ -81,6 +83,17 @@ class AppConfig:
         # 单机周期容量只接受正整数。
         if type(self.max_inflight_cycles) is not int or self.max_inflight_cycles <= 0:
             raise ValueError("max_inflight_cycles 必须是正整数。")
+
+        # 自动停止方式只接受按时长或按帧数。
+        if self.capture_stop_mode not in ("duration", "frames"):
+            raise ValueError("capture_stop_mode 必须是 duration 或 frames。")
+
+        # 目标有效帧数只接受正整数。
+        if (
+            type(self.capture_target_frame_count) is not int
+            or self.capture_target_frame_count <= 0
+        ):
+            raise ValueError("capture_target_frame_count 必须是正整数。")
 
         # 拍照延迟和采集时长只接受规定范围内的整数。
         for parameter, minimum, maximum in (
@@ -188,7 +201,9 @@ def read_configuration_settings(configuration_directory: Path) -> dict:
                 "mvs_development_directory": Path("D:/app/HIK/MVS/Development"),  # SDK 目录
                 "mvs_dll_directory": None,  # 使用默认动态库目录
                 "capture_start_delay_ms": 1800,  # START 到拍照的延迟，毫秒
+                "capture_stop_mode": "duration",  # 按时长自动停止
                 "capture_window_ms": 2000,  # 取流准备完成后的采集时间，毫秒
+                "capture_target_frame_count": 120,  # 按帧数停止时的目标有效帧数
                 "camera_timeout_ms": 50,  # 取帧超时，毫秒
                 "camera_pixel_format": "Mono8",  # 相机像素格式
                 "camera_exposure_time_us": 80.0,  # 相机曝光时间，微秒
@@ -252,10 +267,6 @@ def prepare_configuration_settings(section_settings: dict, configuration_directo
             if section_name == "ocr" and name != "ocr_result_timeout_ms":
                 continue
 
-            # 忽略旧配置中的自动停止帧数。
-            if name == "capture_target_frame_count":
-                continue
-
             # 同名键跨段落重复时抛出异常并报出两个来源段。
             if name in source_sections:
                 raise ValueError(f"配置项 {name} 同时出现在配置段 {source_sections[name]} 和 {section_name}。")
@@ -315,7 +326,9 @@ def load_config(configuration_directory: Path) -> AppConfig:
                 evidence_directory=Path("evidence"),  # 图片目录绝对路径
                 mvs_development_directory=Path("D:/app/HIK/MVS/Development"),  # SDK 路径
                 capture_start_delay_ms=1800,  # START 到拍照的延迟
+                capture_stop_mode="duration",  # 按时长自动停止
                 capture_window_ms=2000,  # 取流准备完成后的采集时间
+                capture_target_frame_count=120,  # 按帧数停止时的目标有效帧数
                 camera_timeout_ms=50,  # 单次取帧超时
                 camera_pixel_format="Mono8",  # 相机像素格式
                 camera_exposure_time_us=80.0,  # 相机曝光时间，微秒

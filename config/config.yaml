@@ -9,7 +9,9 @@ camera:
   mvs_development_directory: D:/app/HIK/MVS/Development    # 海康 MVS SDK 的 Development 目录
   mvs_dll_directory: null   # SDK 动态库的单独目录；null 表示按 SDK 默认位置查找。
   capture_start_delay_ms: 1800   # 收到 START 信号后，延迟启动拍照的时间，单位毫秒
-  capture_window_ms: 2000   # SDK 取流准备完成后的拍照时间，不含启动等待，单位毫秒
+  capture_stop_mode: duration   # 自动停止方式：duration 按时长，frames 按有效帧数
+  capture_window_ms: 2000   # SDK 就绪后的采集时长；帧数模式下为最长采集时间，单位毫秒
+  capture_target_frame_count: 120   # 按帧数停止时的目标有效帧数
   camera_timeout_ms: 50    # 每次等待相机返回一帧的超时时间，单位毫秒
   camera_pixel_format: Mono8    # 相机输出格式；Mono8 表示 8 位灰度图。
   camera_exposure_time_us: 80    # 曝光时间，单位微秒；80 表示 0.08 毫秒，设置后关闭自动曝光。

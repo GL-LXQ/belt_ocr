@@ -8,13 +8,14 @@ import pytest
 import pytest_asyncio
 
 from src.config_util import AppConfig
+from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
 from src.enums import EventType
 from src.models import FrequencyMeasurement, RuntimeEvent
 from src.runtime import system_runtime as system_runtime_module
 
 
-@pytest_asyncio.fixture
-async def delayed_runtime(tmp_path, monkeypatch):
+@pytest_asyncio.fixture(params=["duration", "frames"])
+async def delayed_runtime(tmp_path, monkeypatch, request):
     """准备真实机器运行时、采集器和独立数据库。"""
     # 替换 OCR 处理器，保留真实运行时和数据库。
     recognizer = SimpleNamespace(
@@ -30,6 +31,8 @@ async def delayed_runtime(tmp_path, monkeypatch):
         evidence_directory=tmp_path / "evidence",
         mvs_development_directory=tmp_path,
         capture_start_delay_ms=1800,
+        capture_stop_mode=request.param,
+        capture_target_frame_count=240,
     )
     runtime = system_runtime_module.SystemRuntime(configuration, Mock())
     runtime.database.initialize()
@@ -81,6 +84,8 @@ async def test_start_delay_uses_received_event_time(delayed_runtime):
     assert machine.active_cycle.capture_start_time == received_monotonic
     assert machine.camera.current_capture.capture_start_time == received_monotonic
     assert machine.camera.capture_start_delay_ms == 1800
+    assert machine.camera.capture_stop_mode == delayed_runtime.config.capture_stop_mode
+    assert machine.camera.capture_target_frame_count == 240
     machine.camera.sdk_camera.start_grabbing.assert_not_called()
 
 
@@ -308,3 +313,64 @@ async def test_shutdown_ignores_start_queued_before_stopping(
         # 放行第一台机器关闭，并等待整个系统安全停止。
         allow_first_shutdown.set()
         await asyncio.wait_for(stop_task, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delayed_runtime", ["frames"], indirect=True)
+async def test_frame_timeout_delivers_available_images_to_ocr(
+    delayed_runtime, monkeypatch
+):
+    """验证帧数未足时保留实际图片并进入原有 OCR 入口。"""
+    # 准备实际灰度图像帧，采集窗口短于一次取帧耗时。
+    machine = delayed_runtime.machines["1"]
+    sdk_camera = machine.camera.sdk_camera
+    frame = CameraFrame(
+        camera_serial="CAM1",
+        frame_number=1,
+        device_timestamp=1,
+        host_timestamp=1,
+        received_monotonic=time.monotonic(),
+        width=2,
+        height=2,
+        pixel_type=PIXEL_TYPE_MONO8,
+        lost_packet_count=0,
+        image_bytes=b"\x00\x40\x80\xff",
+    )
+    machine.camera.capture_start_delay_ms = 0
+    machine.camera.capture_window_ms = 5
+    sdk_camera.start_grabbing = Mock()
+
+    # 单次取帧在安全窗口到期后返回一张真实图像。
+    def read_frame(stop_requested, timeout_ms):
+        time.sleep(0.01)
+        sdk_camera.received_frame_count += 1
+        return frame
+
+    sdk_camera.read_frame = Mock(side_effect=read_frame)
+    recognize_frames = AsyncMock()
+    monkeypatch.setattr(machine, "run_ocr_pipeline", recognize_frames)
+
+    # 通过真实相机流程完成取帧和采集结果交付。
+    await machine.handle_machine_start()
+    cycle = machine.active_cycle
+    workflow_task = machine.camera.capture_workflow_task
+    await asyncio.wait_for(workflow_task, 1)
+    event = machine.queue.get_nowait()
+    assert event.event_type == EventType.CAPTURE_COMPLETED
+    assert event.payload.frames == (frame,)
+    assert event.payload.statistics["stop_reason"] == "frame_timeout"
+    assert event.payload.statistics["retained_frame_count"] == 1
+
+    # 复用原有采集完成处理，将图片交给 OCR 入口。
+    try:
+        await machine.process_event(event)
+        recognition_task = machine.cycle_contexts[cycle.cycle_id].recognition_task
+        await asyncio.wait_for(recognition_task, 1)
+    finally:
+        machine.discard_event_payload(event)
+        machine.queue.task_done()
+
+    recognize_frames.assert_awaited_once_with(cycle, (frame,))
+    assert cycle.capture_summary["stop_reason"] == "frame_timeout"
+    sdk_camera.start_grabbing.assert_called_once()
+    sdk_camera.stop_grabbing.assert_called_once()

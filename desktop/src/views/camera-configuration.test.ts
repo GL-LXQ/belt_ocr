@@ -39,6 +39,8 @@ beforeEach(() => {
     camera_exposure_time_us: 80,
     camera_gain: 0,
     capture_start_delay_ms: 1800,
+    capture_stop_mode: 'duration',
+    capture_target_frame_count: 120,
     capture_window_ms: 2000,
     'roi.enabled': true,
     'roi.x': 12,
@@ -79,7 +81,7 @@ afterEach(() => {
 })
 
 describe('相机采集配置', () => {
-  it('显示曝光、增益、启动延迟和时长，不显示目标帧数和隐藏字段', async () => {
+  it('按时间采集显示启动延迟和采集时长，目标帧数保留在草稿中', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
     const camera = wrapper.get('[aria-label="相机采集"]')
@@ -87,10 +89,13 @@ describe('相机采集配置', () => {
       '曝光时间',
       '增益',
       '启动拍照延迟',
+      '采集停止模式',
       '采集时长',
     ])
-    expect(camera.findAll('input')).toHaveLength(4)
+    expect(camera.findAll('.el-input input')).toHaveLength(4)
     expect(camera.find('select').exists()).toBe(false)
+    expect(camera.get<HTMLInputElement>('input[value="duration"]').element.checked).toBe(true)
+    expect(camera.get<HTMLInputElement>('input[value="frames"]').element.checked).toBe(false)
     expect(camera.text()).toContain('启动拍照延迟从 START 信号开始计算；采集时长不包含等待时间。')
     expect(wrapper.find('#capture_target_frame_count').exists()).toBe(false)
     expect(wrapper.get('.readonly-section').text()).not.toContain('capture_target_frame_count')
@@ -105,6 +110,99 @@ describe('相机采集配置', () => {
       expect(wrapper.get('.readonly-section').text()).not.toContain(key)
     }
     expect(getButton('保存配置').attributes('disabled')).toBeDefined()
+  })
+
+  it('按帧数采集显示目标张数、最长采集时长和安全超时说明', async () => {
+    settings.capture_stop_mode = 'frames'
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+
+    // 按帧数模式显示目标帧数，时间输入作为安全超时上限。
+    const camera = wrapper.get('[aria-label="相机采集"]')
+    expect(camera.get<HTMLInputElement>('input[value="frames"]').element.checked).toBe(true)
+    expect(camera.findAll('.el-form-item__label').map((field) => field.text())).toEqual([
+      '曝光时间',
+      '增益',
+      '启动拍照延迟',
+      '采集停止模式',
+      '目标帧数',
+      '最长采集时长',
+    ])
+    expect(camera.text()).toContain('达到目标帧数后停止；最长采集时长作为安全超时上限。')
+
+    // 目标张数只要求正整数，时间范围沿用现有约定。
+    const targetFrameInput = wrapper.get<HTMLInputElement>('#capture_target_frame_count')
+    expect(targetFrameInput.element.value).toBe('120')
+    expect(targetFrameInput.attributes('min')).toBe('1')
+    expect(targetFrameInput.attributes('step')).toBe('1')
+    expect(targetFrameInput.attributes('max')).toBeUndefined()
+    expect(wrapper.get('#capture_window_ms').attributes('min')).toBe('1')
+    expect(wrapper.get('#capture_window_ms').attributes('max')).toBe('5000')
+    expect(wrapper.get('.readonly-section').text()).not.toContain('capture_stop_mode')
+    expect(wrapper.get('.readonly-section').text()).not.toContain('capture_target_frame_count')
+  })
+
+  it('非有限数值的停止模式修正为单选值后清除字段错误', async () => {
+    settings.capture_stop_mode = 'NaN'
+    vi.mocked(api).mockResolvedValueOnce({
+      settings: structuredClone(settings),
+      revision: 'revision-1',
+      restart_required: false,
+      invalid_fields: [
+        {
+          field: 'capture_stop_mode',
+          raw_value: 'NaN',
+          message: '配置包含非有限数值，请输入有效数字。',
+        },
+      ],
+    })
+
+    // 读取后端保留的非法模式，并显示对应字段错误。
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+    expect(wrapper.get('#capture_stop_mode').attributes('aria-invalid')).toBe('true')
+    expect(wrapper.text()).toContain('capture_stop_mode = NaN')
+
+    // 选择合法模式后清除读取错误，并保留当前选中的模式。
+    await wrapper.get('input[value="frames"]').setValue()
+    expect(wrapper.get('#capture_stop_mode').attributes('aria-invalid')).toBe('false')
+    expect(wrapper.text()).not.toContain('capture_stop_mode = NaN')
+    expect(wrapper.get<HTMLInputElement>('input[value="frames"]').element.checked).toBe(true)
+  })
+
+  it('切换模式保留目标帧数和时长，保存后重新读取当前模式及数值', async () => {
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+
+    // 在按帧数模式修改两项参数，再切回按时间模式。
+    await wrapper.get('input[value="frames"]').setValue()
+    await wrapper.get('#capture_target_frame_count').setValue('240')
+    await wrapper.get('#capture_window_ms').setValue('3500')
+    await wrapper.get('input[value="duration"]').setValue()
+    expect(wrapper.find('#capture_target_frame_count').exists()).toBe(false)
+    expect(wrapper.get<HTMLInputElement>('#capture_window_ms').element.value).toBe('3500')
+    expect(wrapper.get('[aria-label="相机采集"]').text()).not.toContain('安全超时上限')
+
+    // 切回按帧数模式时保留隐藏的目标张数和刚修改的时长。
+    await wrapper.get('#capture_window_ms').setValue('4000')
+    await wrapper.get('input[value="frames"]').setValue()
+    expect(wrapper.get<HTMLInputElement>('#capture_target_frame_count').element.value).toBe('240')
+    expect(wrapper.get<HTMLInputElement>('#capture_window_ms').element.value).toBe('4000')
+
+    // 保存完整相机草稿，并通过原有读取操作恢复相同模式。
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(settings).toMatchObject({
+      capture_stop_mode: 'frames',
+      capture_target_frame_count: 240,
+      capture_window_ms: 4000,
+    })
+    expect(wrapper.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
+    await getButton('重新读取').trigger('click')
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('input[value="frames"]').element.checked).toBe(true)
+    expect(wrapper.get<HTMLInputElement>('#capture_target_frame_count').element.value).toBe('240')
+    expect(wrapper.get<HTMLInputElement>('#capture_window_ms').element.value).toBe('4000')
   })
 
   it('读取实际值，关闭 ROI 保留坐标，保存并重新读取新配置', async () => {
@@ -151,7 +249,7 @@ describe('相机采集配置', () => {
   })
 
   it.each([0, 1800, 3200, 10000])(
-    '启动拍照延迟 %s 毫秒按整数提交且不提交目标帧数',
+    '启动拍照延迟 %s 毫秒按整数提交且保留隐藏的目标帧数',
     async (startDelay) => {
       wrapper = mount(ConfigurationView)
       await flushPromises()
@@ -167,9 +265,10 @@ describe('相机采集配置', () => {
       const savedConfiguration = JSON.parse(saveRequest[1]!.body as string)
       expect(savedConfiguration.settings).toMatchObject({
         capture_start_delay_ms: startDelay,
+        capture_stop_mode: 'duration',
+        capture_target_frame_count: 120,
         capture_window_ms: 2500,
       })
-      expect(savedConfiguration.settings).not.toHaveProperty('capture_target_frame_count')
       expect(savedConfiguration.revision).toBe('revision-1')
       expect(wrapper.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
     },
@@ -179,9 +278,16 @@ describe('相机采集配置', () => {
     ['capture_start_delay_ms', '-1', '启动拍照延迟必须为非负整数。'],
     ['capture_start_delay_ms', '1.5', '启动拍照延迟必须为非负整数。'],
     ['capture_window_ms', '0', '采集时长必须为正整数。'],
+    ['capture_target_frame_count', '0', '目标帧数必须为正整数。'],
+    ['capture_target_frame_count', '1.5', '目标帧数必须为正整数。'],
   ])('相机配置 %s 校验失败时保留输入并标记字段', async (field, inputValue, errorMessage) => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
+
+    // 目标帧数校验在对应的按帧数模式展示。
+    if (field === 'capture_target_frame_count') {
+      await wrapper.get('input[value="frames"]').setValue()
+    }
 
     // 提交原始输入，并在对应配置项展示后端校验错误。
     await wrapper.get(`#${field}`).setValue(inputValue)
