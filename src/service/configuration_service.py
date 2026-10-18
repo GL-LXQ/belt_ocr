@@ -37,6 +37,7 @@ EDITABLE_SECTIONS = {
     "capture_stop_mode": "camera",
     "capture_window_ms": "camera",
     "capture_target_frame_count": "camera",
+    "capture_timeout_ms": "camera",
     "mvs_development_directory": "camera",
     "roi.enabled": "roi",
     "roi.x": "roi",
@@ -64,6 +65,7 @@ EDITABLE_SECTIONS = {
 INTEGER_FIELDS = {
     "capture_start_delay_ms", "capture_window_ms",
     "capture_target_frame_count",
+    "capture_timeout_ms",
     "roi.x", "roi.y", "roi.w", "roi.h",
     "modbus_baudrate", "modbus_unit_id", "ocr_result_timeout_ms", "max_cycle_open_ms",
 }
@@ -93,6 +95,7 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
         "capture_stop_mode",
         "capture_window_ms",
         "capture_target_frame_count",
+        "capture_timeout_ms",
         "camera_frame_rate_enabled",
         "camera_frame_rate_fps",
     ):

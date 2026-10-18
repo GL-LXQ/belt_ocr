@@ -9,7 +9,7 @@ import pytest_asyncio
 
 from src.config_util import AppConfig
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
-from src.enums import EventType
+from src.enums import CycleState, EventType
 from src.models import FrequencyMeasurement, RuntimeEvent
 from src.runtime import system_runtime as system_runtime_module
 
@@ -316,12 +316,12 @@ async def test_shutdown_ignores_start_queued_before_stopping(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("delayed_runtime", ["frames"], indirect=True)
-async def test_frame_timeout_delivers_available_images_to_ocr(
-    delayed_runtime, monkeypatch
+@pytest.mark.parametrize("has_images", [True, False])
+async def test_capture_timeout_continues_ocr_or_fails_without_images(
+    delayed_runtime, monkeypatch, has_images
 ):
-    """验证帧数未足时保留实际图片并进入原有 OCR 入口。"""
-    # 准备实际灰度图像帧，采集窗口短于一次取帧耗时。
+    """验证两种模式超时后保留图片进入 OCR，无图片时沿用周期失败。"""
+    # 准备实际灰度图像帧。
     machine = delayed_runtime.machines["1"]
     sdk_camera = machine.camera.sdk_camera
     frame = CameraFrame(
@@ -338,11 +338,14 @@ async def test_frame_timeout_delivers_available_images_to_ocr(
     )
     machine.camera.capture_start_delay_ms = 0
     machine.camera.capture_window_ms = 5
+    machine.camera.capture_timeout_ms = 8
     sdk_camera.start_grabbing = Mock()
 
-    # 单次取帧在安全窗口到期后返回一张真实图像。
+    # 单次取帧在采集超时后返回真实图像或空结果。
     def read_frame(stop_requested, timeout_ms):
-        time.sleep(0.01)
+        time.sleep(0.03)
+        if not has_images:
+            return None
         sdk_camera.received_frame_count += 1
         return frame
 
@@ -357,20 +360,28 @@ async def test_frame_timeout_delivers_available_images_to_ocr(
     await asyncio.wait_for(workflow_task, 1)
     event = machine.queue.get_nowait()
     assert event.event_type == EventType.CAPTURE_COMPLETED
-    assert event.payload.frames == (frame,)
-    assert event.payload.statistics["stop_reason"] == "frame_timeout"
-    assert event.payload.statistics["retained_frame_count"] == 1
+    assert event.payload.frames == ((frame,) if has_images else ())
+    assert event.payload.statistics["stop_reason"] == "capture_timeout"
+    assert event.payload.statistics["retained_frame_count"] == int(has_images)
+    assert not sdk_camera.capture_lock.locked()
 
-    # 复用原有采集完成处理，将图片交给 OCR 入口。
+    # 复用采集完成入口处理有效图片或空结果。
     try:
         await machine.process_event(event)
-        recognition_task = machine.cycle_contexts[cycle.cycle_id].recognition_task
-        await asyncio.wait_for(recognition_task, 1)
+        if has_images:
+            recognition_task = machine.cycle_contexts[cycle.cycle_id].recognition_task
+            await asyncio.wait_for(recognition_task, 1)
     finally:
         machine.discard_event_payload(event)
         machine.queue.task_done()
 
-    recognize_frames.assert_awaited_once_with(cycle, (frame,))
-    assert cycle.capture_summary["stop_reason"] == "frame_timeout"
+    # 有图片时启动 OCR，无图片时保留原有失败原因。
+    if has_images:
+        recognize_frames.assert_awaited_once_with(cycle, (frame,))
+    else:
+        recognize_frames.assert_not_awaited()
+        assert cycle.state == CycleState.FAILED
+        assert cycle.errors == ["本轮未采集到图像"]
+    assert cycle.capture_summary["stop_reason"] == "capture_timeout"
     sdk_camera.start_grabbing.assert_called_once()
     sdk_camera.stop_grabbing.assert_called_once()

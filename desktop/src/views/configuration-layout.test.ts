@@ -17,6 +17,10 @@ const settings: Configuration = {
   camera_gain: null,
   camera_frame_rate_enabled: false,
   camera_frame_rate_fps: 100,
+  capture_stop_mode: 'duration',
+  capture_window_ms: 2000,
+  capture_target_frame_count: 120,
+  capture_timeout_ms: 3000,
   camera_line_selector: null,
   camera_line_mode: null,
   camera_line_source: null,
@@ -126,11 +130,9 @@ describe('系统配置分区布局', () => {
     ])
     expect(
       wrapper
-        .get('[aria-label="相机采集"]')
-        .findAll('.el-form-item')[1]
-        .find('.el-input__suffix')
-        .exists(),
-    ).toBe(false)
+        .get('[aria-label="相机采集"] [for="camera_gain"]')
+        .element.parentElement?.querySelector('.el-input__suffix'),
+    ).toBeNull()
 
     // 字段单位保留，分区和只读参数的小标题下不再显示说明。
     expect(wrapper.get('[aria-label="相机采集"] .el-input__suffix').text()).toBe('μs')
@@ -193,7 +195,7 @@ describe('系统配置分区布局', () => {
     })
   })
 
-  it('识别区域保留紧凑滚动卡片，相机参数通栏并按内容宽度排列', async () => {
+  it('识别区域保留紧凑滚动卡片，相机控制项与下方参数按列对齐', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
 
@@ -206,19 +208,27 @@ describe('系统配置分区布局', () => {
       false,
     )
 
-    // 相机字段在整行内排列，内容高度不再受紧凑卡片的滚动区限制。
+    // 相机控制项单独放在首行，其余参数在下方排列。
     const cameraCard = wrapper.get('[aria-label="相机采集"]')
     expect(cameraCard.classes()).toContain('configuration-camera')
     expect(cameraCard.classes()).not.toContain('parameter-card')
     expect(cameraCard.find('.configuration-card-content').exists()).toBe(false)
-    expect(cameraCard.get('.camera-fields').findAll('.el-form-item')).toHaveLength(7)
+    const cameraControls = cameraCard.get('.camera-controls')
+    const cameraFields = cameraCard.get('.camera-fields')
+    expect(
+      cameraControls.findAll('.el-form-item__label').map((field) => field.attributes('for')),
+    ).toEqual(['capture_stop_mode', 'camera_frame_rate_enabled'])
+    expect(cameraControls.element.nextElementSibling).toBe(cameraFields.element)
+    expect(cameraFields.findAll('.el-form-item')).toHaveLength(6)
+    expect(cameraCard.findAll('.el-form-item')).toHaveLength(8)
+    expect(cameraFields.get('[for="capture_timeout_ms"]').text()).toBe('采集超时时间')
 
-    // 保留卡片与通道断点，并将自适应多列布局用于相机字段。
+    // 保留卡片与通道断点，相机控制项与下方参数共用自适应列宽。
     const styles = configurationSource.split('<style scoped>')[1]!
     expect(styles).toContain('container-type: inline-size')
     expect(styles).toMatch(/\.configuration-camera,[\s\S]*?grid-column: 1 \/ -1/)
     expect(styles).toMatch(
-      /\.camera-fields \{[^}]*grid-template-columns: repeat\(auto-fit, minmax\(min\(100%, 320px\), 1fr\)\)/,
+      /\.camera-controls,\s*\.camera-fields \{[^}]*grid-template-columns: repeat\(auto-fill, minmax\(min\(100%, 320px\), 1fr\)\)/,
     )
     expect(styles).toMatch(/@container \(min-width: 736px\)[\s\S]*?repeat\(2, minmax\(0, 1fr\)\)/)
     expect(styles).toMatch(/@container \(min-width: 1112px\)[\s\S]*?repeat\(3, minmax\(0, 1fr\)\)/)

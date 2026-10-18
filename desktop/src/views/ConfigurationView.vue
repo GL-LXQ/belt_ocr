@@ -48,6 +48,12 @@ const groups: {
     tone: 'blue',
     fields: [
       {
+        key: 'capture_stop_mode',
+        label: '采集停止模式',
+        type: 'radio',
+      },
+      { key: 'camera_frame_rate_enabled', label: '限制相机帧率', type: 'switch' },
+      {
         key: 'camera_exposure_time_us',
         label: '曝光时间',
         unit: 'μs',
@@ -55,7 +61,6 @@ const groups: {
         type: 'number',
       },
       { key: 'camera_gain', label: '增益', nullable: true, type: 'number' },
-      { key: 'camera_frame_rate_enabled', label: '限制相机帧率', type: 'switch' },
       {
         key: 'camera_frame_rate_fps',
         label: '目标帧率',
@@ -72,11 +77,6 @@ const groups: {
         type: 'number',
       },
       {
-        key: 'capture_stop_mode',
-        label: '采集停止模式',
-        type: 'radio',
-      },
-      {
         key: 'capture_target_frame_count',
         label: '目标帧数',
         unit: '张',
@@ -91,6 +91,14 @@ const groups: {
         step: 1,
         minimum: 1,
         maximum: 5000,
+        type: 'number',
+      },
+      {
+        key: 'capture_timeout_ms',
+        label: '采集超时时间',
+        unit: 'ms',
+        step: 1,
+        minimum: 1,
         type: 'number',
       },
     ],
@@ -151,10 +159,20 @@ const previewGroups = [
   },
 ]
 // 普通参数和数据预览排在通栏相机卡片之前。
+const cameraGroup = groups[0]!
 const configurationCards = [
-  ...groups.slice(1).map((group) => ({ type: 'parameters' as const, group })),
+  ...groups.slice(1).map((group) => ({
+    type: 'parameters' as const,
+    group,
+    fieldRows: [group.fields],
+  })),
   ...previewGroups.map((group) => ({ type: 'preview' as const, group })),
-  { type: 'parameters' as const, group: groups[0]! },
+  {
+    type: 'parameters' as const,
+    group: cameraGroup,
+    // 相机首行只显示停止模式和帧率开关。
+    fieldRows: [cameraGroup.fields.slice(0, 2), cameraGroup.fields.slice(2)],
+  },
 ]
 // ROI 坐标共用数字输入与异常值处理。
 const regionFields: ConfigField[] = [
@@ -493,90 +511,94 @@ onActivated(() => {
               <h2>{{ card.group.name }}</h2>
             </div>
             <!-- 按卡片布局展示参数字段。 -->
-            <div
-              v-if="card.type === 'parameters'"
-              :class="
-                card.group.name === '相机采集' ? 'camera-fields' : 'configuration-card-content'
-              "
-            >
-              <!-- 按停止方式显示采集参数，隐藏字段继续保留在草稿中。 -->
-              <template v-for="field in card.group.fields" :key="field.key">
-                <ElFormItem
-                  v-if="
-                    field.key !== 'capture_target_frame_count' ||
-                    draft.capture_stop_mode === 'frames'
-                  "
-                  :label="
-                    field.key === 'capture_window_ms' && draft.capture_stop_mode === 'frames'
-                      ? '最长采集时长'
-                      : field.label
-                  "
-                  :for="field.key"
-                  :error="
-                    fieldError === field.key
-                      ? error
-                      : invalidFields.find((item) => item.field === field.key)?.message
-                  "
-                >
-                  <!-- 选择按时间或按帧数停止本轮采集。 -->
-                  <ElRadioGroup
-                    v-if="field.type === 'radio'"
-                    :id="field.key"
-                    :model-value="draft[field.key] ?? 'duration'"
-                    :aria-label="field.label"
-                    :aria-invalid="
-                      fieldError === field.key ||
-                      invalidFields.some((item) => item.field === field.key)
+            <template v-if="card.type === 'parameters'">
+              <div
+                v-for="(fieldRow, fieldRowIndex) in card.fieldRows"
+                :key="fieldRowIndex"
+                :class="
+                  card.group.name === '相机采集'
+                    ? fieldRowIndex === 0
+                      ? 'camera-controls'
+                      : 'camera-fields'
+                    : 'configuration-card-content'
+                "
+              >
+                <!-- 按停止方式显示采集参数，隐藏字段继续保留在草稿中。 -->
+                <template v-for="field in fieldRow" :key="field.key">
+                  <ElFormItem
+                    v-if="
+                      (field.key !== 'capture_target_frame_count' ||
+                        draft.capture_stop_mode === 'frames') &&
+                      (field.key !== 'capture_window_ms' || draft.capture_stop_mode === 'duration')
                     "
-                    @update:model-value="updateField(field, String($event))"
+                    :label="field.label"
+                    :for="field.key"
+                    :error="
+                      fieldError === field.key
+                        ? error
+                        : invalidFields.find((item) => item.field === field.key)?.message
+                    "
                   >
-                    <ElRadioButton value="duration">按时间采集</ElRadioButton>
-                    <ElRadioButton value="frames">按帧数采集</ElRadioButton>
-                  </ElRadioGroup>
-                  <ElSwitch
-                    v-else-if="field.type === 'switch'"
-                    :id="field.key"
-                    :model-value="draft[field.key] === true"
-                    :aria-label="field.label"
-                    :aria-invalid="fieldError === field.key"
-                    @update:model-value="
-                      (value: string | number | boolean) => {
-                        draft[field.key] = value
-                        message = ''
-                      }
-                    "
-                  />
-                  <!-- 关闭帧率限制时禁用目标帧率输入，保留草稿数值。 -->
-                  <ElInput
-                    v-else
-                    :key="
-                      invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
-                    "
-                    :id="field.key"
-                    :model-value="String(draft[field.key] ?? '')"
-                    :type="
-                      invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
-                    "
-                    :step="field.step ?? (field.type === 'number' ? 'any' : undefined)"
-                    :min="field.minimum"
-                    :max="field.maximum"
-                    :disabled="
-                      saving ||
-                      (field.key === 'camera_frame_rate_fps' &&
-                        draft.camera_frame_rate_enabled !== true)
-                    "
-                    :placeholder="field.nullable ? '沿用设备设置' : ''"
-                    :aria-invalid="
-                      fieldError === field.key ||
-                      invalidFields.some((item) => item.field === field.key)
-                    "
-                    @update:model-value="updateField(field, $event)"
-                  >
-                    <template v-if="field.unit" #suffix>{{ field.unit }}</template>
-                  </ElInput>
-                </ElFormItem>
-              </template>
-            </div>
+                    <!-- 选择按时间或按帧数停止本轮采集。 -->
+                    <ElRadioGroup
+                      v-if="field.type === 'radio'"
+                      :id="field.key"
+                      :model-value="draft[field.key] ?? 'duration'"
+                      :aria-label="field.label"
+                      :aria-invalid="
+                        fieldError === field.key ||
+                        invalidFields.some((item) => item.field === field.key)
+                      "
+                      @update:model-value="updateField(field, String($event))"
+                    >
+                      <ElRadioButton value="duration">按时间采集</ElRadioButton>
+                      <ElRadioButton value="frames">按帧数采集</ElRadioButton>
+                    </ElRadioGroup>
+                    <ElSwitch
+                      v-else-if="field.type === 'switch'"
+                      :id="field.key"
+                      :model-value="draft[field.key] === true"
+                      :aria-label="field.label"
+                      :aria-invalid="fieldError === field.key"
+                      @update:model-value="
+                        (value: string | number | boolean) => {
+                          draft[field.key] = value
+                          message = ''
+                        }
+                      "
+                    />
+                    <!-- 关闭帧率限制时禁用目标帧率输入，保留草稿数值。 -->
+                    <ElInput
+                      v-else
+                      :key="
+                        invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
+                      "
+                      :id="field.key"
+                      :model-value="String(draft[field.key] ?? '')"
+                      :type="
+                        invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
+                      "
+                      :step="field.step ?? (field.type === 'number' ? 'any' : undefined)"
+                      :min="field.minimum"
+                      :max="field.maximum"
+                      :disabled="
+                        saving ||
+                        (field.key === 'camera_frame_rate_fps' &&
+                          draft.camera_frame_rate_enabled !== true)
+                      "
+                      :placeholder="field.nullable ? '沿用设备设置' : ''"
+                      :aria-invalid="
+                        fieldError === field.key ||
+                        invalidFields.some((item) => item.field === field.key)
+                      "
+                      @update:model-value="updateField(field, $event)"
+                    >
+                      <template v-if="field.unit" #suffix>{{ field.unit }}</template>
+                    </ElInput>
+                  </ElFormItem>
+                </template>
+              </div>
+            </template>
             <div v-else class="configuration-card-content">
               <ElFormItem
                 v-for="field in card.group.fields"
@@ -590,12 +612,6 @@ onActivated(() => {
                 ><ElButton>{{ card.group.action }}</ElButton></ElFormItem
               >
             </div>
-            <p
-              v-if="card.group.name === '相机采集' && draft.capture_stop_mode === 'frames'"
-              class="muted"
-            >
-              达到目标帧数后停止；最长采集时长作为安全超时上限。
-            </p>
           </section>
           <section
             class="panel configuration-section configuration-channels"
@@ -846,11 +862,17 @@ onActivated(() => {
   padding-top: 10px;
   overflow-wrap: anywhere;
 }
+/* 首行控制项与下方参数使用相同列宽和间距。 */
+.camera-controls,
 .camera-fields {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
   gap: 16px;
 }
+.camera-controls {
+  margin-bottom: 16px;
+}
+.camera-controls :deep(.el-form-item),
 .camera-fields :deep(.el-form-item) {
   margin-bottom: 0;
 }

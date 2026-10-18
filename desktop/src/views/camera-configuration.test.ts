@@ -44,6 +44,7 @@ beforeEach(() => {
     capture_stop_mode: 'duration',
     capture_target_frame_count: 120,
     capture_window_ms: 2000,
+    capture_timeout_ms: 3000,
     'roi.enabled': true,
     'roi.x': 12,
     'roi.y': 24,
@@ -83,20 +84,21 @@ afterEach(() => {
 })
 
 describe('相机采集配置', () => {
-  it('按时间采集显示启动延迟和采集时长，目标帧数保留在草稿中', async () => {
+  it('按时间采集显示采集时长和独立超时，目标帧数保留在草稿中', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
     const camera = wrapper.get('[aria-label="相机采集"]')
     expect(camera.findAll('.el-form-item__label').map((field) => field.text())).toEqual([
+      '采集停止模式',
+      '限制相机帧率',
       '曝光时间',
       '增益',
-      '限制相机帧率',
       '目标帧率',
       '启动拍照延迟',
-      '采集停止模式',
       '采集时长',
+      '采集超时时间',
     ])
-    expect(camera.findAll('.el-input input')).toHaveLength(5)
+    expect(camera.findAll('.el-input input')).toHaveLength(6)
     expect(camera.find('select').exists()).toBe(false)
     expect(camera.get<HTMLInputElement>('input[value="duration"]').element.checked).toBe(true)
     expect(camera.get<HTMLInputElement>('input[value="frames"]').element.checked).toBe(false)
@@ -111,6 +113,15 @@ describe('相机采集配置', () => {
     expect(wrapper.get('#capture_window_ms').attributes('step')).toBe('1')
     expect(wrapper.get('#capture_window_ms').attributes('min')).toBe('1')
     expect(wrapper.get('#capture_window_ms').attributes('max')).toBe('5000')
+
+    // 采集超时使用独立正整数输入，不限制固定最大值。
+    const captureTimeoutInput = wrapper.get<HTMLInputElement>('#capture_timeout_ms')
+    expect(captureTimeoutInput.element.value).toBe('3000')
+    expect(captureTimeoutInput.attributes('step')).toBe('1')
+    expect(captureTimeoutInput.attributes('min')).toBe('1')
+    expect(captureTimeoutInput.attributes('max')).toBeUndefined()
+    expect(captureTimeoutInput.attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('.readonly-section').text()).not.toContain('capture_timeout_ms')
 
     // SDK 路径及重启说明保留在独立设备环境卡片中。
     const environment = wrapper.get('[aria-label="设备环境"]')
@@ -129,36 +140,42 @@ describe('相机采集配置', () => {
     expect(getButton('保存配置').attributes('disabled')).toBeDefined()
   })
 
-  it('按帧数采集显示目标张数、最长采集时长和安全超时说明', async () => {
+  it('按帧数采集显示目标帧数和独立超时，隐藏采集时长', async () => {
     settings.capture_stop_mode = 'frames'
     wrapper = mount(ConfigurationView)
     await flushPromises()
 
-    // 按帧数模式显示目标帧数，时间输入作为安全超时上限。
+    // 按帧数模式显示目标帧数和共用超时，不显示正常采集时长。
     const camera = wrapper.get('[aria-label="相机采集"]')
     expect(camera.get<HTMLInputElement>('input[value="frames"]').element.checked).toBe(true)
     expect(camera.findAll('.el-form-item__label').map((field) => field.text())).toEqual([
+      '采集停止模式',
+      '限制相机帧率',
       '曝光时间',
       '增益',
-      '限制相机帧率',
       '目标帧率',
       '启动拍照延迟',
-      '采集停止模式',
       '目标帧数',
-      '最长采集时长',
+      '采集超时时间',
     ])
-    expect(camera.text()).toContain('达到目标帧数后停止；最长采集时长作为安全超时上限。')
+    expect(camera.find('#capture_window_ms').exists()).toBe(false)
+    expect(camera.text()).not.toContain('最长采集时长')
 
-    // 目标张数只要求正整数，时间范围沿用现有约定。
+    // 目标帧数和采集超时均使用正整数输入。
     const targetFrameInput = wrapper.get<HTMLInputElement>('#capture_target_frame_count')
     expect(targetFrameInput.element.value).toBe('120')
     expect(targetFrameInput.attributes('min')).toBe('1')
     expect(targetFrameInput.attributes('step')).toBe('1')
     expect(targetFrameInput.attributes('max')).toBeUndefined()
-    expect(wrapper.get('#capture_window_ms').attributes('min')).toBe('1')
-    expect(wrapper.get('#capture_window_ms').attributes('max')).toBe('5000')
+    const captureTimeoutInput = wrapper.get<HTMLInputElement>('#capture_timeout_ms')
+    expect(captureTimeoutInput.element.value).toBe('3000')
+    expect(captureTimeoutInput.attributes('min')).toBe('1')
+    expect(captureTimeoutInput.attributes('step')).toBe('1')
+    expect(captureTimeoutInput.attributes('max')).toBeUndefined()
+    expect(captureTimeoutInput.attributes('disabled')).toBeUndefined()
     expect(wrapper.get('.readonly-section').text()).not.toContain('capture_stop_mode')
     expect(wrapper.get('.readonly-section').text()).not.toContain('capture_target_frame_count')
+    expect(wrapper.get('.readonly-section').text()).not.toContain('capture_window_ms')
   })
 
   it('帧率限制默认关闭，切换保留目标值并保存开关和小数帧率', async () => {
@@ -293,24 +310,33 @@ describe('相机采集配置', () => {
     expect(wrapper.get<HTMLInputElement>('input[value="frames"]').element.checked).toBe(true)
   })
 
-  it('切换模式保留目标帧数和时长，保存后重新读取当前模式及数值', async () => {
+  it('切换模式保留目标帧数、时长和共用超时，保存后重新读取', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
 
-    // 在按帧数模式修改两项参数，再切回按时间模式。
-    await wrapper.get('input[value="frames"]').setValue()
-    await wrapper.get('#capture_target_frame_count').setValue('240')
+    // 在时间模式修改采集时长和独立超时。
     await wrapper.get('#capture_window_ms').setValue('3500')
+    await wrapper.get('#capture_timeout_ms').setValue('5000')
+
+    // 切到帧数模式时隐藏时长，继续编辑目标帧数和超时。
+    await wrapper.get('input[value="frames"]').setValue()
+    expect(wrapper.find('#capture_window_ms').exists()).toBe(false)
+    await wrapper.get('#capture_target_frame_count').setValue('240')
+    expect(wrapper.get<HTMLInputElement>('#capture_timeout_ms').element.value).toBe('5000')
+    await wrapper.get('#capture_timeout_ms').setValue('6000')
+
+    // 切回时间模式后保留隐藏的帧数与共用超时。
     await wrapper.get('input[value="duration"]').setValue()
     expect(wrapper.find('#capture_target_frame_count').exists()).toBe(false)
     expect(wrapper.get<HTMLInputElement>('#capture_window_ms').element.value).toBe('3500')
-    expect(wrapper.get('[aria-label="相机采集"]').text()).not.toContain('安全超时上限')
+    expect(wrapper.get<HTMLInputElement>('#capture_timeout_ms').element.value).toBe('6000')
 
-    // 切回按帧数模式时保留隐藏的目标张数和刚修改的时长。
+    // 再次切换后保留目标帧数，采集时长仍随草稿提交。
     await wrapper.get('#capture_window_ms').setValue('4000')
     await wrapper.get('input[value="frames"]').setValue()
     expect(wrapper.get<HTMLInputElement>('#capture_target_frame_count').element.value).toBe('240')
-    expect(wrapper.get<HTMLInputElement>('#capture_window_ms').element.value).toBe('4000')
+    expect(wrapper.find('#capture_window_ms').exists()).toBe(false)
+    expect(wrapper.get<HTMLInputElement>('#capture_timeout_ms').element.value).toBe('6000')
 
     // 保存完整相机草稿，并通过原有读取操作恢复相同模式。
     await wrapper.get('form').trigger('submit')
@@ -319,12 +345,15 @@ describe('相机采集配置', () => {
       capture_stop_mode: 'frames',
       capture_target_frame_count: 240,
       capture_window_ms: 4000,
+      capture_timeout_ms: 6000,
     })
     expect(wrapper.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
     await getButton('重新读取').trigger('click')
     await flushPromises()
     expect(wrapper.get<HTMLInputElement>('input[value="frames"]').element.checked).toBe(true)
     expect(wrapper.get<HTMLInputElement>('#capture_target_frame_count').element.value).toBe('240')
+    expect(wrapper.get<HTMLInputElement>('#capture_timeout_ms').element.value).toBe('6000')
+    await wrapper.get('input[value="duration"]').setValue()
     expect(wrapper.get<HTMLInputElement>('#capture_window_ms').element.value).toBe('4000')
   })
 
@@ -342,12 +371,14 @@ describe('相机采集配置', () => {
     expect(wrapper.get<HTMLInputElement>('[id="roi.x"]').element.value).toBe('12')
     await wrapper.get('#capture_start_delay_ms').setValue('2500')
     await wrapper.get('#capture_window_ms').setValue('3000')
+    await wrapper.get('#capture_timeout_ms').setValue('4000')
     await wrapper.get('#mvs_development_directory').setValue('D:/相机 SDK/MVS/Development')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(settings).toMatchObject({
       capture_start_delay_ms: 2500,
       capture_window_ms: 3000,
+      capture_timeout_ms: 4000,
       'roi.enabled': false,
       'roi.x': 12,
       'roi.w': 800,
@@ -364,6 +395,7 @@ describe('相机采集配置', () => {
     await flushPromises()
     expect(wrapper.get<HTMLInputElement>('#capture_start_delay_ms').element.value).toBe('2500')
     expect(wrapper.get<HTMLInputElement>('#capture_window_ms').element.value).toBe('3000')
+    expect(wrapper.get<HTMLInputElement>('#capture_timeout_ms').element.value).toBe('4000')
     expect(wrapper.get<HTMLTextAreaElement>('#mvs_development_directory').element.value).toBe(
       'D:/相机 SDK/MVS/Development',
     )
@@ -391,6 +423,7 @@ describe('相机采集配置', () => {
         capture_stop_mode: 'duration',
         capture_target_frame_count: 120,
         capture_window_ms: 2500,
+        capture_timeout_ms: 3000,
       })
       expect(savedConfiguration.revision).toBe('revision-1')
       expect(wrapper.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
@@ -401,6 +434,9 @@ describe('相机采集配置', () => {
     ['capture_start_delay_ms', '-1', '启动拍照延迟必须为非负整数。'],
     ['capture_start_delay_ms', '1.5', '启动拍照延迟必须为非负整数。'],
     ['capture_window_ms', '0', '采集时长必须为正整数。'],
+    ['capture_timeout_ms', '0', '采集超时时间必须为正整数。'],
+    ['capture_timeout_ms', '1.5', '采集超时时间必须为正整数。'],
+    ['capture_timeout_ms', '2000', '采集超时时间必须大于采集时长。'],
     ['capture_target_frame_count', '0', '目标帧数必须为正整数。'],
     ['capture_target_frame_count', '1.5', '目标帧数必须为正整数。'],
   ])('相机配置 %s 校验失败时保留输入并标记字段', async (field, inputValue, errorMessage) => {
@@ -421,6 +457,23 @@ describe('相机采集配置', () => {
     expect(wrapper.get<HTMLInputElement>(`#${field}`).element.value).toBe(inputValue)
     expect(wrapper.get('.configuration-footer [role="alert"]').text()).toContain(errorMessage)
     expect(wrapper.find('[role="status"]').exists()).toBe(false)
+  })
+
+  it('帧数模式采集超时保存失败时保留输入并显示字段错误', async () => {
+    settings.capture_stop_mode = 'frames'
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+
+    // 帧数模式提交独立超时输入，并显示后端字段错误。
+    await wrapper.get('#capture_timeout_ms').setValue('0')
+    const errorMessage = '采集超时时间必须为正整数。'
+    vi.mocked(api).mockRejectedValueOnce(new ApiError(errorMessage, 400, 'capture_timeout_ms'))
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('#capture_timeout_ms').attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get<HTMLInputElement>('#capture_timeout_ms').element.value).toBe('0')
+    expect(wrapper.get('.configuration-footer [role="alert"]').text()).toContain(errorMessage)
+    expect(wrapper.get<HTMLInputElement>('input[value="frames"]').element.checked).toBe(true)
   })
 
   it('SDK 路径保存后，保存普通参数、重新读取和重进页面仍提示重启', async () => {
