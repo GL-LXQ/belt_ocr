@@ -310,6 +310,40 @@ class TextRecognizer:
 
     # 图片整理、初筛和增强。
 
+    def create_cycle_frame(
+        self,
+        cycle_id: str,
+        capture_id: str,
+        camera_serial: str,
+        frame: CameraFrame,
+    ) -> CycleFrame:
+        """为一张相机帧补充所属周期、采集编号和接收时间。
+
+        Args:
+            cycle_id: 当前周期编号。
+            capture_id: 本轮采集编号。
+            camera_serial: 相机序列号。
+            frame: 已复制为独立像素字节的相机帧。
+
+        Returns:
+            包含原始相机帧和本轮身份信息的周期帧。
+        """
+        # 根据单调接收时间换算这一帧的 UTC 接收时间。
+        captured_at = datetime.now(timezone.utc) - timedelta(
+            seconds=time.monotonic() - frame.received_monotonic
+        )
+
+        # 生成带有周期和采集信息的 CycleFrame。
+        return CycleFrame(
+            cycle_id=cycle_id,
+            capture_id=capture_id,
+            camera_serial=camera_serial,
+            frame_id=f"{capture_id}-{frame.frame_number}",
+            captured_at=captured_at.isoformat(),
+            captured_monotonic=frame.received_monotonic,
+            camera_frame=frame,
+        )
+
     def prepare_frames_for_ocr(
         self,
         cycle_id: str,
@@ -335,32 +369,21 @@ class TextRecognizer:
         preparation_started_at = time.perf_counter()
 
         # 逐帧补充周期、采集 ID 和时间信息。
-        cycle_frames = []
-        for frame in frames:
-            # 根据单调接收时间换算这一帧的 UTC 接收时间。
-            captured_at = datetime.now(timezone.utc) - timedelta(
-                seconds=time.monotonic() - frame.received_monotonic
-            )
-
-            # 生成带有周期和采集信息的 CycleFrame。
-            cycle_frames.append(CycleFrame(
-                cycle_id=cycle_id,
-                capture_id=capture_id,
-                camera_serial=camera_serial,
-                frame_id=f"{capture_id}-{frame.frame_number}",
-                captured_at=captured_at.isoformat(),
-                captured_monotonic=frame.received_monotonic,
-                camera_frame=frame,
-            ))
+        cycle_frames = tuple(
+            self.create_cycle_frame(cycle_id, capture_id, camera_serial, frame)
+            for frame in frames
+        )
 
         # 完成 Mono8 转换、ROI 裁剪和初筛，抽帧后增强选中的图片。
-        cycle_frames = tuple(cycle_frames)
         qualified_frames = self.select_qualified_frames(cycle_frames)
         if qualified_frames.stats is not None:
             qualified_frames.stats.preparation_elapsed_ms = (
                 time.perf_counter() - preparation_started_at
             ) * 1000
-        return cycle_frames, qualified_frames
+        return (
+            cycle_frames,
+            qualified_frames,
+        )
 
     def create_no_qualified_frames_result(
         self, cycle_frames: tuple[CycleFrame, ...]
@@ -690,7 +713,6 @@ class TextRecognizer:
         stats = FrameProcessingStats(raw_frame_count=len(frames))
         preparation_started_at = time.perf_counter()
         qualified_roi_frames: list[tuple[int, PreparedROIFrame]] = []
-        prepared_frames: list[PreparedOCRFrame] = []
         for frame_index, frame in enumerate(frames, start=1):
             try:
                 prepared_roi_frame = self._filter_frame_for_ocr(frame, frame_index, stats)
@@ -702,6 +724,27 @@ class TextRecognizer:
                 continue
             qualified_roi_frames.append((frame_index, prepared_roi_frame))
 
+        # 完成均匀抽帧和增强，并记录整个图片准备阶段的耗时。
+        selection = self.select_and_enhance_frames(qualified_roi_frames, stats)
+        stats.preparation_elapsed_ms = (
+            time.perf_counter() - preparation_started_at
+        ) * 1000
+        return selection
+
+    def select_and_enhance_frames(
+        self,
+        qualified_roi_frames: list[tuple[int, PreparedROIFrame]],
+        stats: FrameProcessingStats,
+    ) -> PreparedFrameSelection:
+        """从按采集顺序汇总的初筛结果中均匀抽帧并增强。
+
+        Args:
+            qualified_roi_frames: 原始采集序号和合格 ROI，按采集顺序排列。
+            stats: 本轮初筛统计，继续累计增强数量和耗时。
+
+        Returns:
+            按原始顺序保存的最多 24 张原始帧、增强帧和本轮统计。
+        """
         # 按初筛合格帧的顺序抽取最多 24 张图片。
         selected_indices = select_frame_indices(len(qualified_roi_frames))
         selected_roi_frames = [qualified_roi_frames[index] for index in selected_indices]
@@ -721,6 +764,7 @@ class TextRecognizer:
                 )
 
         # 只对抽中的 ROI 执行图像增强。
+        prepared_frames: list[PreparedOCRFrame] = []
         for frame_index, prepared_roi_frame in selected_roi_frames:
             try:
                 prepared_frames.append(
@@ -737,7 +781,6 @@ class TextRecognizer:
             prepared_roi_frame.original_frame
             for _, prepared_roi_frame in selected_roi_frames
         )
-        stats.preparation_elapsed_ms = (time.perf_counter() - preparation_started_at) * 1000
         return PreparedFrameSelection(qualified_frames, tuple(prepared_frames), stats)
 
     def recognize_images(

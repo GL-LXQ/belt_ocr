@@ -7,12 +7,14 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from uuid import uuid4
 
 from src.logging_config import format_exception_traceback, summarize_log_reason
 from src.camera.camera import Camera, CaptureTask
 from src.config_util import MachineConfig, AppConfig
 from src.frequency_adapter import FrequencyAdapter
+from src.frame_screening import FrameScreeningContext, FrameScreeningWorker
 from src.evidence_storage import (
     EvidenceWriteError,
     cleanup_evidence_write,
@@ -62,6 +64,7 @@ class CycleContext:
     ocr_result_pending: bool = False  # 识别结果中的帧尚未消费或丢弃
     ocr_failure: OcrProcessError | None = None  # 已接收的源周期 OCR 故障
     failure_traceback_text: str | None = None  # 本轮尚未保存的异常堆栈
+    frame_screening: FrameScreeningContext | None = None  # 本轮后台初筛与图片占用
 
 
 class MachineRuntime:
@@ -84,6 +87,7 @@ class MachineRuntime:
         notify_machine_status: Callable[[str, str], None] | None = None,
         notify_machine_warning: Callable[[str, str], None] | None = None,
         notify_cycle_finished: Callable[[Cycle], None] | None = None,
+        frame_screening_worker: FrameScreeningWorker | None = None,
     ) -> None:
         """初始化单台机器运行时及其业务依赖。
 
@@ -105,6 +109,7 @@ class MachineRuntime:
             notify_cycle_finished: 可选周期结束通知，在资源释放后发送 Cycle 业务对象。
             notify_machine_status: 可选机器整体状态通知函数，接收机器编号和
                 online、offline 或 fault。
+            frame_screening_worker: 本机独立的后台初筛工作线程。
 
         Returns:
             返回示例：
@@ -120,6 +125,7 @@ class MachineRuntime:
 
         # 保存共享 OCR 识别器、数据库和事件发送入口。
         self.text_recognizer = text_recognizer
+        self.frame_screening_worker = frame_screening_worker
         self.database = database
         self.publish_event = publish_event
 
@@ -522,12 +528,45 @@ class MachineRuntime:
 
         # 登记相机采集流程，由采集器异步等待配置延迟。
         cycle_context.capture_result_pending = True
-        cycle_context.capture_task, cycle_context.capture_workflow_task = (
-            self.camera.start_capture(
-                cycle.cycle_id,
-                cycle.capture_start_time,
+        capture_callbacks = {}
+        if self.frame_screening_worker is not None:
+            # 初筛异常只停止所属采集，不修改相机硬件故障状态。
+            def stop_failed_frame_processing(error: OCRProcessingError) -> None:
+                capture_task = cycle_context.capture_task
+                if capture_task is not None and not capture_task.lock_released:
+                    capture_task.frame_processing_error = error
+                    capture_task.stop_requested.set()
+
+            # 为本轮建立独立初筛上下文和逐帧交接入口。
+            screening = self.frame_screening_worker.begin_cycle(
+                cycle, stop_failed_frame_processing
             )
-        )
+            cycle_context.frame_screening = screening
+            screening.completion.add_done_callback(
+                lambda future: self.handle_frame_screening_finished(cycle.cycle_id)
+            )
+            capture_callbacks = {
+                "on_frame_received": partial(
+                    self.frame_screening_worker.submit_frame, screening
+                ),
+                "on_capture_finished": screening.finish_capture,
+            }
+
+        # 启动失败时关闭本轮图片入口并取消尚未执行的初筛。
+        try:
+            cycle_context.capture_task, cycle_context.capture_workflow_task = (
+                self.camera.start_capture(
+                    cycle.cycle_id,
+                    cycle.capture_start_time,
+                    **capture_callbacks,
+                )
+            )
+        except Exception:
+            if cycle_context.frame_screening is not None:
+                cycle_context.frame_screening.cancel()
+                cycle_context.frame_screening.finish_capture()
+            cycle_context.capture_result_pending = False
+            raise
         cycle_context.capture_workflow_task.add_done_callback(
             lambda task: self.handle_capture_workflow_finished(task, cycle.cycle_id)
         )
@@ -947,6 +986,17 @@ class MachineRuntime:
         capture_result = event.payload
         cycle.capture_summary = capture_result.statistics
 
+        # 保存采集结束时的初筛积压数量。
+        if cycle_context.frame_screening is not None:
+            pending_frame_count = cycle_context.frame_screening.pending_at_capture_end
+            cycle.capture_summary["pending_screening_frame_count"] = pending_frame_count
+            logger.debug(
+                "相机采集结束待初筛 machine_id=%s cycle_id=%s，剩余%s张",
+                cycle.machine_id,
+                cycle.cycle_id,
+                pending_frame_count,
+            )
+
         # 记录本轮采集帧数和统计信息。
         logger.debug(
             "相机采集结果已进入周期流程 machine_id=%s cycle_id=%s，采集 %s 张",
@@ -1252,6 +1302,8 @@ class MachineRuntime:
         )
 
         # 取消本轮 OCR，实际任务结束前继续保留周期资源。
+        if cycle_context.frame_screening is not None:
+            cycle_context.frame_screening.cancel()
         if cycle_context.recognition_task is not None:
             cycle_context.recognition_task.cancel()
 
@@ -1390,6 +1442,14 @@ class MachineRuntime:
         if cycle_context.deadline_tasks:
             return
 
+        # 等待本轮在途初筛退出后归还图片预算。
+        screening = cycle_context.frame_screening
+        if screening is not None:
+            if not screening.completion.done():
+                return
+            self.frame_screening_worker.release_context(screening)
+            cycle_context.frame_screening = None
+
         # 释放本轮图片引用和周期上下文。
         cycle_context.cycle.ocr_result = None
         del self.cycle_contexts[cycle_id]
@@ -1440,6 +1500,11 @@ class MachineRuntime:
         # 检查图片处理结束后的周期释放条件。
         self.release_finished_cycle(cycle_context.cycle.cycle_id)
 
+    def handle_frame_screening_finished(self, cycle_id: str) -> None:
+        """在所属初筛收尾后检查周期释放条件。"""
+        self.release_finished_cycle(cycle_id)
+        self.state_changed.set()
+
     def handle_capture_workflow_finished(self, task: asyncio.Task, cycle_id: str) -> None:
         """清除相机采集流程任务，队列中的图片继续保留到事件处理结束。
 
@@ -1457,6 +1522,8 @@ class MachineRuntime:
             cycle_context.capture_workflow_task = None
             if task.cancelled() or task.exception() is not None:
                 cycle_context.capture_result_pending = False
+                if cycle_context.frame_screening is not None:
+                    cycle_context.frame_screening.cancel()
 
         # 检查周期释放条件并通知状态等待方。
         self.release_finished_cycle(cycle_id)
@@ -1619,6 +1686,11 @@ class MachineRuntime:
             返回示例：
                 None  # 所有周期资源已回收，机器已通知离线
         """
+        # 取消各轮排队初筛，正在执行的单帧处理继续收尾。
+        for cycle_context in self.cycle_contexts.values():
+            if cycle_context.frame_screening is not None:
+                cycle_context.frame_screening.cancel()
+
         # 中断仍在现场采集的周期。
         if self.active_cycle_id is not None:
             try:
@@ -1674,6 +1746,10 @@ class MachineRuntime:
         # 丢弃退出后的剩余事件。
         self.discard_pending_events()
 
+        # 等待本机初筛线程退出并清除剩余图片引用。
+        if self.frame_screening_worker is not None:
+            await run_blocking_operation(self.frame_screening_worker.close)
+
         # 释放全部任务已结束的周期资源。
         for cycle_context in contexts:
             cycle_context.capture_result_pending = False
@@ -1698,15 +1774,58 @@ class MachineRuntime:
                 None  # 最终结果或失败原因通过事件发送
         """
         traceback_text = None
+        cycle_context = self.cycle_contexts.get(cycle.cycle_id)
+        screening = getattr(cycle_context, "frame_screening", None)
         try:
-            # 在线程中准备本轮图片，并筛选需要进入 OCR 的帧。
-            cycle_frames, qualified_frames = await run_blocking_operation(
-                self.text_recognizer.prepare_frames_for_ocr,
-                cycle.cycle_id,
-                cycle.capture_id,
-                cycle.camera_serial,
-                frames,
-            )
+            if screening is not None:
+                # 等待本轮尾帧初筛完成，按原始采集顺序取得结果。
+                cycle_frames, qualified_roi_frames, processing_stats = (
+                    await screening.wait_finished()
+                )
+                screening_wait_ms = max(
+                    0.0,
+                    screening.screening_finished_at - screening.capture_finished_at,
+                ) * 1000
+                cycle.capture_summary.update({
+                    "pending_screening_frame_count": screening.pending_at_capture_end,
+                    "screening_wait_ms": screening_wait_ms,
+                    "screening_elapsed_ms": screening.screening_elapsed_ms,
+                    "screening_qualified_frame_count": len(qualified_roi_frames),
+                })
+
+                # 记录采集结束后的初筛积压和实际等待耗时。
+                logger.debug(
+                    "图片初筛完成 machine_id=%s cycle_id=%s，"
+                    "采集结束待筛%s张，结束后等待%.0fms，初筛累计%.0fms，合格%s张",
+                    cycle.machine_id,
+                    cycle.cycle_id,
+                    screening.pending_at_capture_end,
+                    screening_wait_ms,
+                    screening.screening_elapsed_ms,
+                    len(qualified_roi_frames),
+                )
+
+                # 复用原有均匀抽帧和增强流程，只处理抽中的最多24张。
+                enhancement_started_at = time.perf_counter()
+                qualified_frames = await run_blocking_operation(
+                    self.text_recognizer.select_and_enhance_frames,
+                    qualified_roi_frames,
+                    processing_stats,
+                )
+                processing_stats.preparation_elapsed_ms = (
+                    screening.screening_elapsed_ms
+                    + (time.perf_counter() - enhancement_started_at) * 1000
+                )
+                qualified_roi_frames = []
+            else:
+                # 直接调用识别入口时，继续支持整轮图片准备。
+                cycle_frames, qualified_frames = await run_blocking_operation(
+                    self.text_recognizer.prepare_frames_for_ocr,
+                    cycle.cycle_id,
+                    cycle.capture_id,
+                    cycle.camera_serial,
+                    frames,
+                )
 
             # 图片准备完成后清空原始 frames 引用。
             frames = ()
@@ -1845,6 +1964,11 @@ class MachineRuntime:
                         ", ".join(text_confidence_items),
                     )
                     event_type, payload = EventType.OCR_COMPLETED, result
+        except asyncio.CancelledError:
+            # 周期取消时停止排队初筛，所属线程继续回收在途图片。
+            if screening is not None:
+                screening.cancel()
+            raise
         except OcrAbortedError:
             # 主动停止后由系统退出流程处理本轮周期。
             return
@@ -1865,6 +1989,19 @@ class MachineRuntime:
 
         # 只有当前周期仍在运行时才发送 OCR 结果。
         if cycle.state == CycleState.RUNNING:
+            # 记录从受理START到本轮OCR结果返回的总耗时。
+            if event_type == EventType.OCR_COMPLETED:
+                start_to_ocr_result_ms = (
+                    time.monotonic() - cycle.capture_start_time
+                ) * 1000
+                cycle.capture_summary["start_to_ocr_result_ms"] = start_to_ocr_result_ms
+                timing_logger.debug(
+                    "START到OCR结果返回 machine_id=%s cycle_id=%s，耗时%.0fms",
+                    cycle.machine_id,
+                    cycle.cycle_id,
+                    start_to_ocr_result_ms,
+                )
+
             # 标记结果中的图片尚待处理，事件处理前不释放本轮资源。
             cycle_context = self.cycle_contexts[cycle.cycle_id]
             cycle_context.ocr_result_pending = event_type == EventType.OCR_COMPLETED

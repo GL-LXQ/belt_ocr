@@ -1,0 +1,668 @@
+"""使用真实运行时和受控线程验证采集与图片初筛并行。"""
+
+import asyncio
+import json
+import logging
+import threading
+import time
+from contextlib import asynccontextmanager, nullcontext
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
+from src.config_util import AppConfig
+from src.enums import CycleState, EventType, OCRState
+from src.models import OCRResult, RuntimeEvent
+from src.ocr_pipeline.image_preprocess import ImagePreprocessor
+from src.runtime import system_runtime as system_runtime_module
+from src import text_recognizer as text_recognizer_module
+
+
+class SimulatedStreamingCamera:
+    """按固定间隔生成独立图片，并保留各轮采集记录。"""
+
+    def __init__(self, serial, frame_interval_seconds):
+        # 登记设备状态和各轮图片记录。
+        self.serial = serial
+        self.closed = False
+        self.faulted = False
+        self.capture_lock = threading.Lock()
+        self.received_frame_count = 0
+        self.frame_interval_seconds = frame_interval_seconds
+        self.capture_round = 0
+        self.frame_sequence = 0
+        self.captured_frames = {}
+        self.stopped = threading.Event()
+
+        # 配置单次取帧的受控等待。
+        self.blocked_read_sequence = None
+        self.read_blocked = threading.Event()
+        self.allow_frame_return = threading.Event()
+
+    def start_grabbing(self):
+        # 初始化新一轮帧序号和停流状态。
+        self.capture_round += 1
+        self.frame_sequence = 0
+        self.captured_frames[self.capture_round] = []
+        self.stopped.clear()
+
+    def read_frame(self, stop_requested, timeout_ms):
+        # 在配置的取帧位置等待外部放行。
+        if self.frame_sequence + 1 == self.blocked_read_sequence:
+            self.read_blocked.set()
+            assert self.allow_frame_return.wait(timeout=3)
+        time.sleep(self.frame_interval_seconds)
+        self.frame_sequence += 1
+
+        # 为每轮图片生成独立字节和连续 SDK 帧编号。
+        image_value = self.capture_round * 40 + self.frame_sequence
+        frame = CameraFrame(
+            camera_serial=self.serial,
+            frame_number=self.capture_round * 1000 + self.frame_sequence,
+            device_timestamp=self.frame_sequence,
+            host_timestamp=self.frame_sequence,
+            received_monotonic=time.monotonic(),
+            width=2,
+            height=2,
+            pixel_type=PIXEL_TYPE_MONO8,
+            lost_packet_count=0,
+            image_bytes=bytes([image_value]) * 4,
+        )
+        self.received_frame_count += 1
+        self.captured_frames[self.capture_round].append(frame)
+        return frame
+
+    def stop_grabbing(self):
+        self.stopped.set()
+
+
+async def wait_until(predicate):
+    """在有限期限内等待真实线程和运行时状态变化。"""
+    async with asyncio.timeout(3):
+        while not predicate():
+            await asyncio.sleep(0.002)
+
+
+@asynccontextmanager
+async def create_runtime(
+    temporary_directory,
+    monkeypatch,
+    *,
+    machine_count=1,
+    frame_count=8,
+    frame_interval_seconds=0.005,
+    filter_operation=None,
+    worker_count=1,
+    queue_capacity=64,
+    parallel=True,
+):
+    """建立真实系统、机器事件处理和图片初筛，替换实际 OCR。"""
+    # 保留真实图片转换、ROI、筛选、均匀抽帧和增强逻辑。
+    recognizer = text_recognizer_module.TextRecognizer.__new__(
+        text_recognizer_module.TextRecognizer
+    )
+    recognizer.roi_config = SimpleNamespace(enabled=False)
+    recognizer.preprocessor = ImagePreprocessor(SimpleNamespace(enabled=False))
+    recognizer.frame_debug_enabled = False
+    original_filter = recognizer._filter_frame_for_ocr
+    recognized_inputs = {}
+
+    def filter_frame(frame, frame_index, stats):
+        if filter_operation is not None:
+            filter_operation(frame, frame_index)
+        return original_filter(frame, frame_index, stats)
+
+    @asynccontextmanager
+    async def acquire_ocr_access():
+        yield SimpleNamespace(process_id=12345)
+
+    async def recognize_frames(process, cycle_id, cycle_frames, selected_frames):
+        # 记录实际 OCR 输入并模拟固定的识别耗时。
+        await asyncio.sleep(0.015)
+        recognized_inputs[cycle_id] = tuple(
+            frame.camera_frame.frame_number for frame in selected_frames
+        )
+        return OCRResult(
+            recognized_lines=("12345678",),
+            selected_frames=(),
+            line_frame_ids=((),),
+            recognized_confidences=(0.99,),
+        )
+
+    recognizer._filter_frame_for_ocr = filter_frame
+    recognizer.acquire_ocr_access = acquire_ocr_access
+    recognizer.request_ocr = lambda *arguments: nullcontext()
+    recognizer.recognize_qualified_frames_async = recognize_frames
+    recognizer.has_pending_operation = Mock(return_value=False)
+    recognizer.request_abort = Mock()
+    recognizer.close_async = AsyncMock()
+
+    # 受控筛选器保留每帧处理顺序，避免图片内容影响并发测试。
+    monkeypatch.setattr(
+        text_recognizer_module,
+        "analyze_no_text_frame",
+        lambda image: SimpleNamespace(excluded=False),
+    )
+    monkeypatch.setattr(
+        text_recognizer_module,
+        "analyze_edge_text",
+        lambda image: SimpleNamespace(excluded=False),
+    )
+    monkeypatch.setattr(
+        system_runtime_module, "TextRecognizer", lambda directory: recognizer
+    )
+
+    # 创建独立数据库和四机可共用的真实采集执行器。
+    configuration = AppConfig(
+        database_path=temporary_directory / "runtime.db",
+        evidence_directory=temporary_directory / "evidence",
+        mvs_development_directory=temporary_directory,
+        capture_start_delay_ms=0,
+        capture_stop_mode="frames",
+        capture_target_frame_count=frame_count,
+        capture_timeout_ms=2000,
+        frame_screening_worker_count=worker_count,
+        frame_screening_queue_capacity=queue_capacity,
+    )
+    runtime = system_runtime_module.SystemRuntime(configuration, Mock())
+    runtime.runtime_loop = asyncio.get_running_loop()
+    runtime.database.initialize()
+    for machine_number in range(1, machine_count + 1):
+        runtime.database.machine_repo.insert(
+            f"机器{machine_number}",
+            f"CAM{machine_number}",
+            f"FREQ{machine_number}",
+        )
+    runtime.initialize_machines()
+
+    # 使用模拟相机替换硬件，启动真实机器业务事件处理。
+    screening_workers = []
+    for machine in runtime.machines.values():
+        machine.camera.sdk_camera = SimulatedStreamingCamera(
+            machine.machine_config.camera_serial, frame_interval_seconds
+        )
+        machine.initialized = True
+        screening_workers.append(machine.frame_screening_worker)
+        if not parallel:
+            machine.frame_screening_worker.close()
+            machine.frame_screening_worker = None
+        runtime.worker_tasks.append(asyncio.create_task(machine.listen_events()))
+    runtime.recognized_inputs = recognized_inputs
+    runtime.screening_workers = screening_workers
+
+    try:
+        yield runtime
+    finally:
+        # 放行相机受控读取，完整回收系统与初筛线程。
+        for machine in runtime.machines.values():
+            machine.camera.sdk_camera.allow_frame_return.set()
+        runtime.application_exit_requested.set()
+        await asyncio.wait_for(runtime.stop(), 3)
+
+
+async def start_cycle(runtime, machine_id="1"):
+    """通过真实业务事件创建周期并返回所属上下文。"""
+    machine = runtime.machines[machine_id]
+    await runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, machine_id))
+    await asyncio.wait_for(machine.queue.join(), 1)
+    return machine.cycle_contexts[machine.active_cycle_id]
+
+
+@pytest.mark.asyncio
+async def test_slow_screening_keeps_capture_running_and_releases_lock(
+    tmp_path, monkeypatch
+):
+    """初筛首帧等待期间，相机仍采满目标帧并释放现场锁。"""
+    screening_started = threading.Event()
+    allow_screening = threading.Event()
+
+    def pause_screening(frame, frame_index):
+        screening_started.set()
+        assert allow_screening.wait(timeout=3)
+
+    async with create_runtime(
+        tmp_path, monkeypatch, filter_operation=pause_screening
+    ) as runtime:
+        try:
+            context = await start_cycle(runtime)
+            await wait_until(screening_started.is_set)
+            await asyncio.wait_for(context.capture_task.capture_finished.wait(), 1)
+
+            # 初筛仍在等待时，相机已经交付完整八帧。
+            assert not context.frame_screening.completion.done()
+            assert not runtime.machines["1"].camera.is_capturing
+            assert context.frame_screening.pending_at_capture_end == 8
+            frames = runtime.machines["1"].camera.sdk_camera.captured_frames[1]
+            assert [frame.frame_number for frame in frames] == list(range(1001, 1009))
+            assert context.capture_task.frame_processing_error is None
+        finally:
+            allow_screening.set()
+
+        # 放行后按原始顺序完成本轮 OCR。
+        await wait_until(lambda: context.cycle.cycle_id in runtime.recognized_inputs)
+        assert runtime.recognized_inputs[context.cycle.cycle_id] == tuple(
+            range(1001, 1009)
+        )
+
+
+@pytest.mark.asyncio
+async def test_close_stops_camera_before_screening_and_keeps_tail_frame(
+    tmp_path, monkeypatch
+):
+    """提前 CLOSE 归还相机锁，读取中的尾帧继续完成初筛。"""
+    screening_started = threading.Event()
+    allow_screening = threading.Event()
+
+    def pause_screening(frame, frame_index):
+        screening_started.set()
+        assert allow_screening.wait(timeout=3)
+
+    async with create_runtime(
+        tmp_path, monkeypatch, filter_operation=pause_screening
+    ) as runtime:
+        machine = runtime.machines["1"]
+        camera = machine.camera.sdk_camera
+        camera.blocked_read_sequence = 2
+        try:
+            context = await start_cycle(runtime)
+            await wait_until(camera.read_blocked.is_set)
+            await wait_until(screening_started.is_set)
+
+            # CLOSE 到达时放行正在读取的第二帧。
+            await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
+            await wait_until(context.capture_task.stop_requested.is_set)
+            camera.allow_frame_return.set()
+            await asyncio.wait_for(machine.queue.join(), 1)
+            assert camera.stopped.is_set()
+            assert not machine.camera.is_capturing
+            assert machine.active_cycle_id is None
+            assert not context.frame_screening.completion.done()
+            assert len(camera.captured_frames[1]) == 2
+        finally:
+            camera.allow_frame_return.set()
+            allow_screening.set()
+
+        # 已采集的两张图片全部按顺序进入 OCR。
+        await wait_until(lambda: context.cycle.cycle_id in runtime.recognized_inputs)
+        assert runtime.recognized_inputs[context.cycle.cycle_id] == (1001, 1002)
+
+
+@pytest.mark.asyncio
+async def test_old_screening_failure_does_not_stop_next_cycle(tmp_path, monkeypatch):
+    """旧轮慢初筛失败时，新轮继续独立采集并正常识别。"""
+    first_screening_started = threading.Event()
+    allow_old_failure = threading.Event()
+    first_cycle_identifier = None
+
+    def delay_old_failure(frame, frame_index):
+        nonlocal first_cycle_identifier
+        if first_cycle_identifier is None:
+            first_cycle_identifier = frame.cycle_id
+        if frame.cycle_id == first_cycle_identifier and frame_index == 1:
+            first_screening_started.set()
+            assert allow_old_failure.wait(timeout=3)
+            raise ValueError("旧周期初筛失败")
+
+    async with create_runtime(
+        tmp_path,
+        monkeypatch,
+        frame_count=12,
+        filter_operation=delay_old_failure,
+        worker_count=2,
+    ) as runtime:
+        machine = runtime.machines["1"]
+        try:
+            old_context = await start_cycle(runtime)
+            await wait_until(first_screening_started.is_set)
+            await asyncio.wait_for(old_context.capture_task.capture_finished.wait(), 1)
+            await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
+            await asyncio.wait_for(machine.queue.join(), 1)
+
+            # 旧轮仍保留后台任务时，允许新轮占用相机采集。
+            new_context = await start_cycle(runtime)
+            await wait_until(lambda: machine.camera.sdk_camera.capture_round == 2)
+            assert new_context.cycle.cycle_id != old_context.cycle.cycle_id
+            assert not old_context.frame_screening.completion.done()
+            allow_old_failure.set()
+            await wait_until(lambda: old_context.cycle.state == CycleState.FAILED)
+            assert not new_context.capture_task.stop_requested.is_set()
+            assert machine.active_cycle_id == new_context.cycle.cycle_id
+            assert not machine.camera.sdk_camera.faulted
+
+            # 新轮独立采满目标帧，旧轮图片不进入新轮 OCR。
+            await wait_until(
+                lambda: new_context.cycle.cycle_id in runtime.recognized_inputs
+            )
+            assert runtime.recognized_inputs[new_context.cycle.cycle_id] == tuple(
+                range(2001, 2013)
+            )
+            assert old_context.cycle.cycle_id not in runtime.recognized_inputs
+            assert new_context.capture_task.frame_processing_error is None
+        finally:
+            allow_old_failure.set()
+
+
+@pytest.mark.asyncio
+async def test_single_screening_worker_keeps_new_capture_isolated_after_old_cancel(
+    tmp_path, monkeypatch
+):
+    """单个初筛线程被旧轮占用时，新轮照常采集且不受旧轮取消影响。"""
+    old_screening_started = threading.Event()
+    allow_old_screening = threading.Event()
+    old_cycle_identifier = None
+
+    def pause_old_screening(frame, frame_index):
+        nonlocal old_cycle_identifier
+        if old_cycle_identifier is None:
+            old_cycle_identifier = frame.cycle_id
+        if frame.cycle_id == old_cycle_identifier and frame_index == 1:
+            old_screening_started.set()
+            assert allow_old_screening.wait(timeout=3)
+
+    async with create_runtime(
+        tmp_path, monkeypatch, filter_operation=pause_old_screening
+    ) as runtime:
+        machine = runtime.machines["1"]
+        try:
+            old_context = await start_cycle(runtime)
+            await wait_until(old_screening_started.is_set)
+            await asyncio.wait_for(old_context.capture_task.capture_finished.wait(), 1)
+            await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
+            await asyncio.wait_for(machine.queue.join(), 1)
+
+            # 新轮取帧不等待旧轮占用的唯一初筛线程。
+            new_context = await start_cycle(runtime)
+            await asyncio.wait_for(new_context.capture_task.capture_finished.wait(), 1)
+            assert len(machine.camera.sdk_camera.captured_frames[2]) == 8
+            assert not new_context.frame_screening.completion.done()
+            assert not machine.camera.is_capturing
+            assert len(machine.frame_screening_worker._threads) == 1
+
+            # 按真实周期失败入口取消旧轮，只影响旧轮处理上下文。
+            await machine.handle_cycle_failure(old_context.cycle, "测试取消旧轮")
+            assert old_context.frame_screening.cancelled
+            assert not new_context.frame_screening.cancelled
+            assert not new_context.capture_task.stop_requested.is_set()
+            assert machine.active_cycle_id == new_context.cycle.cycle_id
+            assert not machine.camera.sdk_camera.faulted
+        finally:
+            allow_old_screening.set()
+
+        # 旧轮排队图片回收后，唯一线程继续完成新轮全部图片。
+        await wait_until(
+            lambda: new_context.cycle.cycle_id in runtime.recognized_inputs
+        )
+        assert runtime.recognized_inputs[new_context.cycle.cycle_id] == tuple(
+            range(2001, 2009)
+        )
+        assert old_context.cycle.cycle_id not in runtime.recognized_inputs
+        assert runtime.failure is None
+
+
+@pytest.mark.asyncio
+async def test_four_machines_match_serial_frames_and_reduce_elapsed_time(
+    tmp_path, monkeypatch
+):
+    """四机并发前后保留相同帧和抽帧结果，并减少串行等待。"""
+    measurements = {}
+
+    def delay_screening(frame, frame_index):
+        time.sleep(0.008)
+
+    for parallel in (False, True):
+        async with create_runtime(
+            tmp_path / str(parallel),
+            monkeypatch,
+            machine_count=4,
+            frame_count=32,
+            frame_interval_seconds=0.008,
+            filter_operation=delay_screening,
+            parallel=parallel,
+        ) as runtime:
+            # 同时受理四台机器 START，等待每轮真实 OCR 入口返回。
+            contexts = await asyncio.gather(
+                *(start_cycle(runtime, str(number)) for number in range(1, 5))
+            )
+            await wait_until(lambda: len(runtime.recognized_inputs) == 4)
+            await wait_until(
+                lambda: all(
+                    "start_to_ocr_result_ms" in context.cycle.capture_summary
+                    for context in contexts
+                )
+            )
+
+            # 记录帧数、编号缺口、均匀抽帧和端到端耗时。
+            measurements[parallel] = [
+                {
+                    "count": context.cycle.capture_summary["retained_frame_count"],
+                    "gaps": context.cycle.capture_summary[
+                        "possible_missing_frame_count"
+                    ],
+                    "selected": runtime.recognized_inputs[context.cycle.cycle_id],
+                    "capture_ms": context.cycle.capture_summary[
+                        "capture_duration_seconds"
+                    ] * 1000,
+                    "elapsed_ms": context.cycle.capture_summary[
+                        "start_to_ocr_result_ms"
+                    ],
+                }
+                for context in contexts
+            ]
+            assert runtime.failure is None
+
+    # 输出四台机器前后对照的紧凑验收记录。
+    comparison_summary = {
+        mode_name: [
+            {
+                "frames": measurement["count"],
+                "gaps": measurement["gaps"],
+                "capture_ms": round(measurement["capture_ms"], 1),
+                "start_to_ocr_ms": round(measurement["elapsed_ms"], 1),
+            }
+            for measurement in measurements[parallel]
+        ]
+        for mode_name, parallel in (("serial", False), ("parallel", True))
+    }
+    print(json.dumps(comparison_summary))
+
+    # 并行采集完整性和抽帧结果与串行基线一致。
+    for serial, parallel in zip(measurements[False], measurements[True]):
+        assert serial["count"] == parallel["count"] == 32
+        assert serial["gaps"] == parallel["gaps"] == 0
+        assert serial["selected"] == parallel["selected"]
+        assert len(parallel["selected"]) == 24
+        assert parallel["capture_ms"] < serial["capture_ms"] + 150
+        assert parallel["elapsed_ms"] < serial["elapsed_ms"] * 0.8
+
+
+@pytest.mark.asyncio
+async def test_monitor_stop_cancels_pending_screening_and_releases_resources(
+    tmp_path, monkeypatch
+):
+    """停止监测取消积压图片，最后释放线程、队列和内存预算。"""
+    screening_started = threading.Event()
+    allow_screening = threading.Event()
+    processed_frame_numbers = []
+
+    def pause_screening(frame, frame_index):
+        processed_frame_numbers.append(frame.camera_frame.frame_number)
+        screening_started.set()
+        assert allow_screening.wait(timeout=3)
+
+    async with create_runtime(
+        tmp_path, monkeypatch, filter_operation=pause_screening
+    ) as runtime:
+        stop_task = None
+        try:
+            context = await start_cycle(runtime)
+            await wait_until(screening_started.is_set)
+            await asyncio.wait_for(context.capture_task.capture_finished.wait(), 1)
+
+            # 应用退出取消排队图片，正在执行的一张图片继续收尾。
+            runtime.application_exit_requested.set()
+            stop_task = asyncio.create_task(runtime.stop())
+            await wait_until(lambda: context.frame_screening.cancelled)
+            assert not runtime.machines["1"].camera.is_capturing
+            assert not stop_task.done()
+        finally:
+            allow_screening.set()
+            if stop_task is not None:
+                await asyncio.wait_for(stop_task, 3)
+
+        assert processed_frame_numbers == [1001]
+        assert runtime.frame_screening_memory_budget.used_bytes == 0
+        for worker in runtime.screening_workers:
+            assert worker.queue.empty()
+            assert worker.queue.unfinished_tasks == 0
+            assert all(not thread.is_alive() for thread in worker._threads)
+
+
+@pytest.mark.asyncio
+async def test_monitor_stop_during_first_read_discards_cancelled_tail_safely(
+    tmp_path, monkeypatch, caplog
+):
+    """停止监测时读取中的首帧返回，取消周期安全回收尾帧。"""
+    caplog.set_level(logging.ERROR, logger="src.frame_screening")
+
+    async with create_runtime(tmp_path, monkeypatch) as runtime:
+        machine = runtime.machines["1"]
+        camera = machine.camera.sdk_camera
+        camera.blocked_read_sequence = 1
+        stop_task = None
+        try:
+            context = await start_cycle(runtime)
+            await wait_until(camera.read_blocked.is_set)
+            assert camera.received_frame_count == 0
+
+            # 首帧仍在读取时停止监测，先等所属初筛上下文取消。
+            runtime.application_exit_requested.set()
+            stop_task = asyncio.create_task(runtime.stop())
+            await wait_until(lambda: context.frame_screening.cancelled)
+            assert not context.capture_task.capture_finished.is_set()
+            assert machine.camera.is_capturing
+        finally:
+            # 放行已在读取的尾帧，让原有停流和清理流程收尾。
+            camera.allow_frame_return.set()
+            if stop_task is not None:
+                await asyncio.wait_for(stop_task, 3)
+
+        # 已取消轮次安全释放尾帧，不将相机误标为故障。
+        assert camera.received_frame_count == 1
+        assert camera.stopped.is_set()
+        assert context.capture_task.capture_finished.is_set()
+        assert context.capture_task.frame_processing_error is None
+        assert not camera.capture_lock.locked()
+        assert not camera.faulted
+        assert runtime.frame_screening_memory_budget.used_bytes == 0
+        assert runtime.failure is None
+
+        # 所有初筛线程和队列引用均已回收，不记录取消输入错误。
+        for worker in runtime.screening_workers:
+            assert worker.queue.empty()
+            assert worker.queue.unfinished_tasks == 0
+            assert all(not thread.is_alive() for thread in worker._threads)
+        assert not any(
+            "输入已经关闭" in record.getMessage()
+            for record in caplog.records
+            if record.levelno >= logging.ERROR
+        )
+
+
+@pytest.mark.asyncio
+async def test_all_frames_filtered_keeps_original_review_order_without_ocr(
+    tmp_path, monkeypatch
+):
+    """并行初筛全部淘汰时保留所有原图复核，跳过后续增强和 OCR。"""
+    async with create_runtime(tmp_path, monkeypatch) as runtime:
+        # 无字帧全部淘汰后，不再执行边缘筛选和图像增强。
+        monkeypatch.setattr(
+            text_recognizer_module,
+            "analyze_no_text_frame",
+            lambda image: SimpleNamespace(excluded=True),
+        )
+        analyze_edge_text = Mock(side_effect=AssertionError("不应执行边缘筛选"))
+        enhance_image = Mock(side_effect=AssertionError("不应执行图像增强"))
+        monkeypatch.setattr(
+            text_recognizer_module, "analyze_edge_text", analyze_edge_text
+        )
+        monkeypatch.setattr(
+            runtime.text_recognizer.preprocessor,
+            "process",
+            enhance_image,
+        )
+
+        # 等待真实 OCR_COMPLETED 事件进入本轮业务状态。
+        context = await start_cycle(runtime)
+        await wait_until(lambda: context.cycle.ocr_state == OCRState.COMPLETED)
+        result = context.cycle.ocr_result
+        original_frames = runtime.machines["1"].camera.sdk_camera.captured_frames[1]
+
+        # 人工复核保留全部原始图片、原始顺序和对应周期。
+        assert runtime.recognized_inputs == {}
+        assert result.recognized_lines == ()
+        assert result.selected_frames == ()
+        assert result.review_reason == "初筛后没有合格图片"
+        assert tuple(frame.camera_frame for frame in result.review_frames) == tuple(
+            original_frames
+        )
+        frame_numbers = [
+            frame.camera_frame.frame_number for frame in result.review_frames
+        ]
+        assert frame_numbers == list(range(1001, 1009))
+        assert all(
+            frame.cycle_id == context.cycle.cycle_id for frame in result.review_frames
+        )
+
+        # 统计完整记录八张原图，后续步骤没有处理任何图片。
+        statistics = context.frame_screening.stats
+        assert statistics.raw_frame_count == statistics.roi_frame_count == 8
+        assert statistics.no_text_remaining_count == 0
+        assert statistics.edge_remaining_count == 0
+        assert statistics.enhanced_count == 0
+        assert context.cycle.capture_summary["screening_qualified_frame_count"] == 0
+        analyze_edge_text.assert_not_called()
+        enhance_image.assert_not_called()
+        assert runtime.failure is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["filter", "queue", "memory"])
+async def test_screening_failure_stops_only_its_cycle_without_deadlock(
+    tmp_path, monkeypatch, failure_kind
+):
+    """筛选异常、队列不足和内存不足均结束本轮且不禁用相机。"""
+    screening_started = threading.Event()
+    allow_screening = threading.Event()
+
+    def fail_or_pause_screening(frame, frame_index):
+        screening_started.set()
+        if failure_kind == "filter":
+            raise ValueError("初筛测试异常")
+        assert allow_screening.wait(timeout=3)
+
+    async with create_runtime(
+        tmp_path,
+        monkeypatch,
+        frame_count=32,
+        filter_operation=fail_or_pause_screening,
+        queue_capacity=1 if failure_kind == "queue" else 64,
+    ) as runtime:
+        machine = runtime.machines["1"]
+        if failure_kind == "memory":
+            runtime.frame_screening_memory_budget.limit_bytes = 3
+        try:
+            context = await start_cycle(runtime)
+            await asyncio.wait_for(context.capture_task.capture_finished.wait(), 1)
+            assert context.capture_task.frame_processing_error is not None
+            assert not machine.camera.sdk_camera.faulted
+            assert not machine.camera.is_capturing
+            assert context.frame_screening.error is not None
+        finally:
+            allow_screening.set()
+
+        # 失败事件仅终止本周期，系统仍可继续处理其他周期。
+        await wait_until(lambda: context.cycle.state == CycleState.FAILED)
+        assert context.cycle.cycle_id not in runtime.recognized_inputs
+        assert runtime.failure is None

@@ -5,6 +5,7 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +13,7 @@ import pytest
 from src.camera import camera as camera_module
 from src.camera.camera import Camera, CaptureTask
 from src.enums import EventType
-from src.exceptions import MvsError
+from src.exceptions import MvsError, OCRProcessingError
 
 
 class SimulatedClock:
@@ -784,3 +785,203 @@ def test_sdk_failure_stops_stream_and_publishes_capture_failed(
     assert event.cycle_id == "cycle"
     assert event.payload == str(capture_error)
     assert "MvsError" in event.traceback_text
+
+
+@pytest.mark.parametrize("capture_stop_mode", ["duration", "frames"])
+def test_frame_callback_receives_close_tail_frame(capture_stop_mode):
+    """关闭信号与有效帧同时返回时，末帧仍交接一次。"""
+    sdk_camera = FakeSdkCamera()
+    sdk_camera.stop_after_read_count = 1
+    received_frames = []
+
+    # 在真实采集线程中记录末帧及本轮序号。
+    capture_task = CaptureTask(
+        sdk_camera,
+        time.monotonic(),
+        1,
+        1,
+        capture_stop_mode=capture_stop_mode,
+        on_frame_received=lambda frame, frame_sequence: received_frames.append(
+            (frame, frame_sequence)
+        ),
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        capture_result = executor.submit(capture_task.run_capture).result(timeout=1)
+
+    # 核对末帧、停止原因和停流状态。
+    assert received_frames == [(capture_result.frames[0], 1)]
+    assert capture_result.statistics["stop_reason"] == "external_close"
+    assert sdk_camera.stopped is True
+    assert sdk_camera.faulted is False
+
+
+def test_frame_handoff_continues_capture_while_processing_waits(camera_resources):
+    """后台初筛尚未结束时，相机仍采满目标帧并释放锁。"""
+    camera = camera_resources.camera
+    camera.capture_stop_mode = "frames"
+    camera.capture_target_frame_count = 4
+    frame_queue = Queue(maxsize=4)
+    processing_started = threading.Event()
+    processing_released = threading.Event()
+    processed_frames = []
+
+    # 第二次取帧等待后台初筛开始，形成可观测的重叠。
+    original_read_frame = camera.sdk_camera.read_frame
+
+    def read_frame(stop_requested, timeout_ms):
+        if camera.sdk_camera.read_call_count == 1:
+            assert processing_started.wait(timeout=1)
+        return original_read_frame(stop_requested, timeout_ms)
+
+    camera.sdk_camera.read_frame = read_frame
+
+    def process_received_frames():
+        # 首张图片进入初筛后停在受控等待点。
+        for frame_index in range(4):
+            frame, frame_sequence = frame_queue.get(timeout=1)
+            processing_started.set()
+            assert processing_released.wait(timeout=2)
+            processed_frames.append((frame.frame_number, frame_sequence))
+
+    async def capture_frames():
+        # 每帧仅交接到独立队列，不在采集线程执行初筛。
+        capture_task, workflow = camera.start_capture(
+            "parallel-cycle",
+            time.monotonic(),
+            on_frame_received=lambda frame, sequence: frame_queue.put_nowait(
+                (frame, sequence)
+            ),
+        )
+        await asyncio.wait_for(workflow, 1)
+        return capture_task
+
+    # 固定后台线程等待期间，验证采集完成且采集锁已归还。
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        processing_task = executor.submit(process_received_frames)
+        try:
+            capture_task = asyncio.run(capture_frames())
+            assert processing_started.is_set()
+            assert not processing_task.done()
+            assert camera.sdk_camera.read_call_count == 4
+            assert camera.sdk_camera.stopped is True
+            assert capture_task.capture_finished.is_set()
+            assert not camera.sdk_camera.capture_lock.locked()
+        finally:
+            processing_released.set()
+        processing_task.result(timeout=1)
+
+    # 核对每张图片按原采集顺序交接且没有缺失。
+    assert processed_frames == [(1, 1), (2, 2), (3, 3), (4, 4)]
+    assert camera_resources.system_failures == []
+
+
+def test_frame_handoff_failure_stops_cycle_without_camera_fault(camera_resources):
+    """图片交接错误结束本轮，保留完成事件并归还采集锁。"""
+    processing_error = OCRProcessingError("本轮图片交接队列容量不足")
+
+    def reject_frame(frame, frame_sequence):
+        raise processing_error
+
+    async def capture_frames():
+        capture_task, workflow = camera_resources.camera.start_capture(
+            "failed-cycle",
+            time.monotonic(),
+            on_frame_received=reject_frame,
+        )
+        await asyncio.wait_for(workflow, 1)
+        return capture_task
+
+    # 核对处理错误归属、采集结束通知和相机资源。
+    capture_task = asyncio.run(capture_frames())
+    sdk_camera = camera_resources.sdk_camera
+    assert capture_task.frame_processing_error is processing_error
+    assert capture_task.capture_finished.is_set()
+    assert sdk_camera.stopped is True
+    assert sdk_camera.faulted is False
+    assert not sdk_camera.capture_lock.locked()
+    assert camera_resources.system_failures == []
+
+    # 错误通过原有完成事件进入所属周期处理。
+    assert len(camera_resources.published_events) == 1
+    event = camera_resources.published_events[0]
+    assert event.event_type == EventType.CAPTURE_COMPLETED
+    assert event.cycle_id == "failed-cycle"
+    assert len(event.payload.frames) == 1
+    assert event.payload.statistics["stop_reason"] == "frame_processing_failed"
+
+
+@pytest.mark.parametrize("capture_delay_ms", [0, 1800])
+def test_close_completion_hook_runs_after_lock_release_once(
+    camera_resources,
+    capture_delay_ms,
+):
+    """现场 CLOSE 后完成回调观察到锁已释放，重复结束不会再次回调。"""
+    camera = camera_resources.camera
+    camera.capture_start_delay_ms = capture_delay_ms
+    camera.capture_window_ms = 2000
+    frame_received = threading.Event()
+    completion_observations = []
+    capture_task = None
+
+    def record_capture_finished():
+        # 记录完成通知触发时的本轮资源状态。
+        completion_observations.append(
+            (
+                camera.sdk_camera.capture_lock.locked(),
+                capture_task.capture_finished.is_set(),
+            )
+        )
+
+    async def close_capture():
+        nonlocal capture_task
+        capture_task, workflow = camera.start_capture(
+            "closed-cycle",
+            time.monotonic(),
+            on_frame_received=lambda frame, frame_sequence: frame_received.set(),
+            on_capture_finished=record_capture_finished,
+        )
+
+        # 无延迟时等到相机取得有效帧，再关闭现场采集。
+        if capture_delay_ms == 0:
+            assert await asyncio.to_thread(frame_received.wait, 1)
+        await asyncio.wait_for(camera.inform_capture_workflow_stop(capture_task), 1)
+        await asyncio.wait_for(workflow, 1)
+        camera.finish_capture(capture_task)
+
+    asyncio.run(close_capture())
+    assert completion_observations == [(False, True)]
+    assert camera.sdk_camera.stopped is (capture_delay_ms == 0)
+    assert camera.current_capture is None
+    assert camera_resources.system_failures == []
+
+
+@pytest.mark.parametrize("failure_timing", ["before_read", "after_read"])
+def test_background_processing_stop_preserves_failure_reason(failure_timing):
+    """后台初筛发出停止信号时保留图片处理失败原因。"""
+    sdk_camera = FakeSdkCamera()
+    processing_error = OCRProcessingError("本轮初筛执行失败")
+    capture_task = CaptureTask(sdk_camera, time.monotonic(), 1, 1)
+
+    def record_processing_failure():
+        capture_task.frame_processing_error = processing_error
+        capture_task.stop_requested.set()
+
+    # 分别在取帧前和有效帧返回时模拟后台失败通知。
+    if failure_timing == "before_read":
+        record_processing_failure()
+    else:
+        original_read_frame = sdk_camera.read_frame
+
+        def read_frame(stop_requested, timeout_ms):
+            frame = original_read_frame(stop_requested, timeout_ms)
+            record_processing_failure()
+            return frame
+
+        sdk_camera.read_frame = read_frame
+
+    # 核对失败分类及相机停流状态。
+    capture_result = capture_task.run_capture()
+    assert capture_result.statistics["stop_reason"] == "frame_processing_failed"
+    assert len(capture_result.frames) == int(failure_timing == "after_read")
+    assert sdk_camera.stopped is True
+    assert sdk_camera.faulted is False

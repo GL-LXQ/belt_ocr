@@ -34,6 +34,7 @@ class AppConfig:
     database_path: Path  # 业务库文件路径
     evidence_directory: Path  # 证据图片根目录
     mvs_development_directory: Path  # MVS SDK 开发目录
+    frame_screening_memory_limit_mib: int = 2048  # 全部机器图片初筛内存预算，单位 MiB
     capture_start_delay_ms: int = 0  # START 到启动拍照的等待时间，毫秒
     capture_stop_mode: str = "duration"  # 自动停止方式：duration 按时长，frames 按帧数
     capture_window_ms: int = 2000  # 时间模式的正常采集时长，毫秒
@@ -56,6 +57,8 @@ class AppConfig:
     max_cycle_open_ms: int = 60000  # 周期关闭期限，毫秒
     max_inflight_cycles: int = 2  # 单机未完整回收周期容量
     event_queue_capacity: int = 128  # 单机事件队列容量
+    frame_screening_worker_count: int = 1  # 单机图片初筛工作线程数
+    frame_screening_queue_capacity: int = 256  # 单机图片交接队列容量
     shutdown_timeout_ms: int = 30000  # 正常停止等待后台周期的总期限，毫秒
     log_level: str = "INFO"  # 正式运行日志级别
     mvs_dll_directory: Path | None = None  # SDK 动态库搜索目录
@@ -86,6 +89,16 @@ class AppConfig:
         # 单机周期容量只接受正整数。
         if type(self.max_inflight_cycles) is not int or self.max_inflight_cycles <= 0:
             raise ValueError("max_inflight_cycles 必须是正整数。")
+
+        # 图片初筛线程数、队列容量和内存预算只接受正整数。
+        for parameter_name in (
+            "frame_screening_worker_count",
+            "frame_screening_queue_capacity",
+            "frame_screening_memory_limit_mib",
+        ):
+            parameter_value = getattr(self, parameter_name)
+            if type(parameter_value) is not int or parameter_value <= 0:
+                raise ValueError(f"{parameter_name} 必须是正整数。")
 
         # 自动停止方式只接受按时长或按帧数。
         if self.capture_stop_mode not in ("duration", "frames"):

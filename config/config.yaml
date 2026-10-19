@@ -3,6 +3,7 @@ application:
   database_path: ../database/beltvision.sqlite3   # 业务数据库文件；相对路径以 config.yaml 所在目录为基准。
   evidence_directory: ../evidence   # 证据保存目录
   shutdown_timeout_ms: 30000    # 停止监测时，等待未完成后台任务结束的时间，单位毫秒
+  frame_screening_memory_limit_mib: 2048    # 全部机器图片初筛内存预算，单位 MiB
 
 # 工业相机连接与采集
 camera:
@@ -56,6 +57,8 @@ machine:
   max_inflight_cycles: 8    # 单台机器最多保留多少个尚未完全处理、回收的周期；达到上限会拒收新周期。
   max_cycle_open_ms: 60000   # 一个周期从现场启动起等待结束的最长期限，单位毫秒
   event_queue_capacity: 128    # 单台机器等待处理的事件队列容量
+  frame_screening_worker_count: 1    # 单台机器图片初筛工作线程数
+  frame_screening_queue_capacity: 256    # 单台机器图片交接队列容量
 
 # Modbus RTU 串口和 IO 输入
 io:

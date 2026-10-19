@@ -370,6 +370,8 @@ async def test_runtime_logs_counts_and_preserves_review_frames(monkeypatch, capl
         camera_serial="CAM01",
         machine_id="machine-1",
         state=CycleState.RUNNING,
+        capture_start_time=0.0,
+        capture_summary={},
     )
     frames = tuple(_create_frame(index).camera_frame for index in range(1, 31))
     with caplog.at_level("DEBUG"):

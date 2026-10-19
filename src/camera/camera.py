@@ -13,7 +13,7 @@ from src.async_utils import run_in_thread_pool
 from src.enums import EventType
 from src.models import CaptureResult, RuntimeEvent, PublishEvent
 from src.camera.hikrobot_sdk import CameraFrame, MvsCamera
-from src.exceptions import MvsError
+from src.exceptions import MvsError, OCRProcessingError
 
 
 logger = logging.getLogger(__name__)
@@ -37,6 +37,11 @@ class CaptureTask:
     capture_finished: asyncio.Event = field(default_factory=asyncio.Event)  # 采集与停流结束通知
     lock_released: bool = False  # 所属采集锁是否已归还
     capture_timeout_ms: int = 3000  # 两种模式共用的采集超时毫秒数
+
+    # 保存本轮图片交接入口和交接失败结果。
+    on_frame_received: Callable[[CameraFrame, int], None] | None = None
+    on_capture_finished: Callable[[], None] | None = None
+    frame_processing_error: OCRProcessingError | None = None  # 本轮图片交接错误
 
     def run_capture(self) -> CaptureResult:
         """循环采集图片，停止相机后返回整轮图片和统计。
@@ -123,7 +128,10 @@ class CaptureTask:
             # 每次取帧前先处理外部停止，再检查采集期限。
             while True:
                 if self.stop_requested.is_set():
-                    stop_reason = "external_close"
+                    stop_reason = (
+                        "frame_processing_failed"
+                        if self.frame_processing_error is not None else "external_close"
+                    )
                     break
 
                 # 达到安全超时时停止，不再发起下一次 SDK 读取。
@@ -191,9 +199,21 @@ class CaptureTask:
                     # 保留停止信号或采集期限到达时返回的尾帧。
                     frames.append(frame)
 
+                    # 将已复制的有效帧和采集序号交给本轮图片处理。
+                    if self.on_frame_received is not None:
+                        try:
+                            self.on_frame_received(frame, len(frames))
+                        except OCRProcessingError as error:
+                            self.frame_processing_error = error
+                            stop_reason = "frame_processing_failed"
+                            break
+
                 # 收到现场关闭后保留尾帧并立即退出。
                 if self.stop_requested.is_set():
-                    stop_reason = "external_close"
+                    stop_reason = (
+                        "frame_processing_failed"
+                        if self.frame_processing_error is not None else "external_close"
+                    )
                     break
 
                 # 帧数模式按目标帧返回时间区分正常完成和采集超时。
@@ -459,12 +479,17 @@ class Camera:
         self,
         cycle_id: str,
         capture_start_time: float,
+        *,
+        on_frame_received: Callable[[CameraFrame, int], None] | None = None,
+        on_capture_finished: Callable[[], None] | None = None,
     ) -> tuple[CaptureTask, asyncio.Task]:
         """启动本轮采集任务，采集结束后一次性发送结果。
 
         Args:
             cycle_id: 周期编号。
             capture_start_time: START 事件记录的单调时间。
+            on_frame_received: 非阻塞交接已复制帧及本轮帧序号的回调。
+            on_capture_finished: 停流且释放采集锁后执行的非阻塞完成回调。
 
         Returns:
             返回示例：
@@ -494,6 +519,8 @@ class Camera:
                 capture_stop_mode=self.capture_stop_mode,
                 target_frame_count=self.capture_target_frame_count,
                 capture_timeout_ms=self.capture_timeout_ms,
+                on_frame_received=on_frame_received,
+                on_capture_finished=on_capture_finished,
             )
 
         except Exception:
@@ -584,6 +611,10 @@ class Camera:
             capture_task.sdk_camera.capture_lock.release()
             capture_task.lock_released = True
             capture_task.capture_finished.set()
+
+            # 通知本轮图片处理采集已结束，不等待后台初筛。
+            if capture_task.on_capture_finished is not None:
+                capture_task.on_capture_finished()
 
         # 仅清理仍指向所属采集的现场引用。
         if self.current_capture is capture_task:

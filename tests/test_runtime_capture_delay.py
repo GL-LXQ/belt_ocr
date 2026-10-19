@@ -11,17 +11,33 @@ from src.config_util import AppConfig
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
 from src.enums import CycleState, EventType
 from src.models import FrequencyMeasurement, RuntimeEvent
+from src.ocr_pipeline.image_preprocess import ImagePreprocessor
 from src.runtime import system_runtime as system_runtime_module
+from src import text_recognizer as text_recognizer_module
 
 
 @pytest_asyncio.fixture(params=["duration", "frames"])
 async def delayed_runtime(tmp_path, monkeypatch, request):
     """准备真实机器运行时、采集器和独立数据库。"""
     # 替换 OCR 处理器，保留真实运行时和数据库。
-    recognizer = SimpleNamespace(
-        close_async=AsyncMock(),
-        request_abort=Mock(),
-        has_pending_operation=Mock(return_value=False),
+    recognizer = text_recognizer_module.TextRecognizer.__new__(
+        text_recognizer_module.TextRecognizer
+    )
+    recognizer.close_async = AsyncMock()
+    recognizer.request_abort = Mock()
+    recognizer.has_pending_operation = Mock(return_value=False)
+    recognizer.roi_config = SimpleNamespace(enabled=False)
+    recognizer.preprocessor = ImagePreprocessor(SimpleNamespace(enabled=False))
+    recognizer.frame_debug_enabled = False
+    monkeypatch.setattr(
+        text_recognizer_module,
+        "analyze_no_text_frame",
+        lambda image: SimpleNamespace(excluded=False),
+    )
+    monkeypatch.setattr(
+        text_recognizer_module,
+        "analyze_edge_text",
+        lambda image: SimpleNamespace(excluded=False),
     )
     monkeypatch.setattr(
         system_runtime_module, "TextRecognizer", lambda directory: recognizer

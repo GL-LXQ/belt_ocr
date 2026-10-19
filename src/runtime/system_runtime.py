@@ -18,6 +18,7 @@ from src.exceptions import MvsError, OcrAbortedError, OcrProcessError
 from src.config_util import AppConfig, MachineConfig, validate_io_configuration
 from src.repo.machine_repo import MachineRepo
 from src.frequency_adapter import FrequencyAdapter
+from src.frame_screening import FrameMemoryBudget, FrameScreeningWorker
 from src.runtime.machine_runtime import MachineRuntime
 from src.enums import EventType, ProgressStage, ProgressStatus
 from src.models import Cycle, RuntimeEvent
@@ -62,6 +63,11 @@ class SystemRuntime:
         # 统一 OCR 和公共运行配置使用的目录。
         configuration_directory = (configuration_directory or Path(__file__).resolve().parents[2] / "config").resolve()
         self.text_recognizer = TextRecognizer(configuration_directory)
+
+        # 为所有机器和未回收周期共用原图与初筛ROI内存预算。
+        self.frame_screening_memory_budget = FrameMemoryBudget(
+            config.frame_screening_memory_limit_mib * 1024 * 1024
+        )
 
         # 登记机器运行对象与后台任务列表。
         self.machines: dict[str, MachineRuntime] = {}
@@ -287,6 +293,13 @@ class SystemRuntime:
                 notify_machine_status=notify_machine_status,
                 notify_machine_warning=notify_machine_warning,
                 notify_cycle_finished=notify_cycle_finished,
+                frame_screening_worker=FrameScreeningWorker(
+                    self.text_recognizer,
+                    machine_config.machine_id,
+                    self.config.frame_screening_worker_count,
+                    self.config.frame_screening_queue_capacity,
+                    self.frame_screening_memory_budget,
+                ),
             )
 
     async def start(
@@ -1419,6 +1432,10 @@ class SystemRuntime:
         # 停止接收事件并清除队列中的图片引用。
         self.releasing_resources = True
         for machine in self.machines.values():
+            # 取消剩余周期的排队初筛，当前单帧处理继续收尾。
+            for cycle_context in machine.cycle_contexts.values():
+                if cycle_context.frame_screening is not None:
+                    cycle_context.frame_screening.cancel()
             machine.discard_pending_events()
 
         # 先终止 OCR 并解除通信等待，再等待机器级任务收尾。
