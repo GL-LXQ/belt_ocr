@@ -27,7 +27,7 @@ camera:
 # OCR 模型、进程和文字检测
 ocr:
   ocr_result_timeout_ms: 30000    # 单轮 OCR 等待结果的超时时间，单位毫秒
-  worker_count: 6    # OCR 工作进程数量
+  worker_count: 3    # OCR 工作进程数量
   # device: gpu:0     # gpu:0 表示第一块 GPU，cpu 表示使用 CPU
   device: cpu
   detection_model: PP-OCRv6_medium_det    # PaddleOCR 文字检测模型
