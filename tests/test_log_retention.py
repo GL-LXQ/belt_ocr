@@ -3,6 +3,7 @@
 from datetime import date, datetime, timedelta
 import logging
 from pathlib import Path
+import threading
 
 import pytest
 
@@ -393,3 +394,98 @@ def test_runtime_configuration_retains_debug_history_and_drains_queue(
     assert "调试历史" in debug_text
     assert "队列延迟记录" in debug_text
     assert record.created == datetime(2026, 9, 19, 8, 30, 0).timestamp()
+
+
+def test_rollover_deletion_failure_keeps_delayed_and_current_records(
+    tmp_path, local_clock, create_log_handler, monkeypatch, capsys
+):
+    # 打开前一天日志，并保留即将在跨天时过期的边界文件。
+    expired_path = tmp_path / "2026-09-20.log"
+    expired_path.write_text("边界历史", encoding="utf-8")
+    handler = create_log_handler(tmp_path)
+    handler.emit(create_log_record(datetime(2026, 10, 19, 23, 59, 59)))
+    active_stream = handler.stream
+
+    # 同日清理完成后增加一个跨天时无法删除的旧文件。
+    blocked_path = tmp_path / "2026-09-19.log"
+    blocked_path.write_text("占用历史", encoding="utf-8")
+    original_unlink = Path.unlink
+    deletion_attempts = []
+
+    def reject_blocked_file(log_path, *arguments, **keyword_arguments):
+        if log_path == blocked_path:
+            deletion_attempts.append(log_path)
+            raise PermissionError("跨天日志文件被占用")
+        return original_unlink(log_path, *arguments, **keyword_arguments)
+
+    # 跨天后的首条延迟日志仍写入原文件，同时尝试清理过期文件。
+    monkeypatch.setattr(Path, "unlink", reject_blocked_file)
+    local_clock.current = datetime(2026, 10, 20, 0, 0, 1)
+    handler.emit(create_log_record(datetime(2026, 10, 19, 23, 59, 59), "跨天延迟"))
+    assert handler.stream is active_stream
+    assert not active_stream.closed
+    assert not expired_path.exists()
+    assert blocked_path.read_text(encoding="utf-8") == "占用历史"
+
+    # 后续超期记录和当天记录正常写入当天文件，不重复尝试清理。
+    handler.emit(create_log_record(datetime(2026, 9, 20, 8, 0, 0), "超期延迟"))
+    handler.emit(create_log_record(local_clock.current, "当天记录"))
+    previous_text = (tmp_path / "2026-10-19.log").read_text(encoding="utf-8")
+    current_text = (tmp_path / "2026-10-20.log").read_text(encoding="utf-8")
+    assert "跨天延迟" in previous_text
+    assert "2026-09-20 08:00:00 INFO" in current_text
+    assert "超期延迟" in current_text and "当天记录" in current_text
+    assert not expired_path.exists()
+    assert deletion_attempts == [blocked_path]
+    assert "跨天日志文件被占用" in capsys.readouterr().err
+
+
+def test_queued_records_cross_midnight_without_recreating_expired_formal_file(
+    tmp_path, local_clock, isolated_logging
+):
+    # 保留午夜前仍在三十天范围内的旧日志。
+    local_clock.current = datetime(2026, 10, 19, 23, 59, 59)
+    expired_path = tmp_path / "2026-09-20.log"
+    expired_path.write_text("午夜前历史", encoding="utf-8")
+    listener_paused = threading.Event()
+    release_listener = threading.Event()
+
+    # 在正式处理器写入前暂停后台队列消费。
+    class PausedLogHandler(logging.Handler):
+        def emit(self, record):
+            if record.getMessage() == "等待跨天":
+                listener_paused.set()
+                assert release_listener.wait(2)
+
+    paused_handler = PausedLogHandler()
+    handler = configure_runtime_logging(tmp_path, [paused_handler], log_level="DEBUG")
+    queue_handler = handler.create_queue_handler()
+    delayed_record = create_log_record(datetime(2026, 9, 20, 8, 30, 0), "积压旧记录")
+    original_created = delayed_record.created
+
+    try:
+        # 午夜前排入日志，等待后台队列停在首条业务记录。
+        queue_handler.emit(create_log_record(local_clock.current, "等待跨天"))
+        assert listener_paused.wait(1)
+        queue_handler.emit(delayed_record)
+        assert expired_path.exists()
+
+        # 午夜后恢复消费，并通过原有停止流程排空队列。
+        local_clock.current = datetime(2026, 10, 20, 0, 0, 1)
+        queue_handler.emit(create_log_record(local_clock.current, "午夜后记录"))
+    finally:
+        release_listener.set()
+        handler.stop()
+        paused_handler.close()
+
+    # 正式旧文件不重建，延迟和当日日志均保存原始时间及内容。
+    assert not expired_path.exists()
+    current_text = (tmp_path / "2026-10-20.log").read_text(encoding="utf-8")
+    assert "2026-09-20 08:30:00 INFO" in current_text
+    assert "积压旧记录" in current_text and "午夜后记录" in current_text
+    assert delayed_record.created == original_created
+    assert handler.last_cleanup_date == date(2026, 10, 20)
+
+    # DEBUG 文件继续按原始日期保存延迟记录。
+    debug_text = (tmp_path / "debug" / "2026-09-20.log").read_text(encoding="utf-8")
+    assert "积压旧记录" in debug_text
