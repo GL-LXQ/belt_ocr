@@ -1,7 +1,7 @@
 """配置按本地日期保存的正式后端日志。"""
 
 from copy import copy
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import logging
 from logging.handlers import QueueHandler, QueueListener
 import os
@@ -201,19 +201,22 @@ def format_exception_traceback(error: Exception) -> str | None:
 
 
 class DailyLogHandler(logging.Handler):
-    """按记录日期切换 UTF-8 日志文件。"""
+    """按记录日期切换 UTF-8 日志文件，并按需清理过期日志。"""
 
-    def __init__(self, log_directory: Path):
+    def __init__(self, log_directory: Path, retention_days: int | None = None):
         """保存日志目录并初始化文件状态。
 
         Args:
             log_directory: 正式日志的根目录。
+            retention_days: 保留的自然日数量，包含当天，None 表示不清理。
 
         Returns:
             None  # 日志处理器已初始化，尚未打开文件
         """
         super().__init__(logging.INFO)
         self.log_directory = log_directory.resolve()
+        self.retention_days = retention_days
+        self.last_cleanup_date: date | None = None
         self.log_path = None
         self.stream = None
         self.setFormatter(RuntimeLogFormatter())
@@ -235,6 +238,59 @@ class DailyLogHandler(logging.Handler):
         self.processed_record_count = 0
         self.addFilter(_ExcludeDiagnosticTimingFilter())
 
+        # 初始化时按系统本地日期清理一次过期日志。
+        if self.retention_days is not None:
+            self.cleanup_expired_logs(datetime.now().date())
+
+    def cleanup_expired_logs(self, current_date: date) -> None:
+        """清理当前本地日期之前超出保留期的普通日志文件。
+
+        Args:
+            current_date: 本次清理采用的系统本地日期。
+
+        Returns:
+            None  # 已检查过期文件，清理故障仅输出到 stderr。
+        """
+        # 未启用清理或当天已检查时跳过扫描。
+        if self.retention_days is None or self.last_cleanup_date == current_date:
+            return
+
+        # 登记本次清理日期，并计算包含当天的保留边界。
+        self.last_cleanup_date = current_date
+        first_retained_date = current_date - timedelta(days=self.retention_days - 1)
+
+        # 只扫描日志目录当前一层的标准日期文件名。
+        log_filename_pattern = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.log")
+        try:
+            with os.scandir(self.log_directory) as log_entries:
+                for log_entry in log_entries:
+                    if log_filename_pattern.fullmatch(log_entry.name) is None:
+                        continue
+
+                    # 跳过文件名中不存在的日历日期。
+                    try:
+                        log_date = date.fromisoformat(log_entry.name[:-4])
+                    except ValueError:
+                        continue
+
+                    # 保留最近日志、未来日志和当前打开的文件。
+                    log_path = Path(log_entry.path)
+                    if log_date >= first_retained_date:
+                        continue
+                    if log_path == self.log_path and self.stream is not None:
+                        continue
+
+                    # 只删除普通文件，单个文件失败后继续处理其他文件。
+                    try:
+                        if log_entry.is_file(follow_symlinks=False):
+                            log_path.unlink()
+                    except OSError as error:
+                        report_log_io_error(f"过期日志删除失败，文件：{log_path}，原因：{error}")
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            report_log_io_error(f"日志目录清理失败，目录：{self.log_directory}，原因：{error}")
+
     def setLevel(self, level: int | str) -> None:
         """设置文件处理器级别，并同步根队列入口级别。
 
@@ -249,7 +305,7 @@ class DailyLogHandler(logging.Handler):
             self._queue_handler.setLevel(level)
 
     def emit(self, record: logging.LogRecord) -> None:
-        """切换到记录日期对应的文件并写入日志。
+        """切换日志文件，按本地日期清理过期日志并写入记录。
 
         Args:
             record: logger 分发的日志记录。
@@ -261,9 +317,17 @@ class DailyLogHandler(logging.Handler):
             report_log_io_error("正式运行日志监听器已停止，无法写入新的日志记录。")
             return
 
-        # 根据日志记录的本地日期确定文件路径。
-        log_date = datetime.fromtimestamp(record.created).strftime("%Y-%m-%d")
-        log_path = self.log_directory / f"{log_date}.log"
+        # 根据日志记录的本地日期确定目标日期。
+        log_date = datetime.fromtimestamp(record.created).date()
+        current_date = None
+
+        # 超出保留期的延迟日志写入当天文件，保留记录的原始时间。
+        if self.retention_days is not None:
+            current_date = datetime.now().date()
+            first_retained_date = current_date - timedelta(days=self.retention_days - 1)
+            if log_date < first_retained_date:
+                log_date = current_date
+        log_path = self.log_directory / f"{log_date.isoformat()}.log"
         try:
             # 日期切换时释放原文件，并打开目标日期文件。
             if self.log_path != log_path or self.stream is None:
@@ -273,6 +337,10 @@ class DailyLogHandler(logging.Handler):
                 log_path.parent.mkdir(parents=True, exist_ok=True)
                 self.stream = log_path.open("a", encoding="utf-8")
                 self.log_path = log_path
+
+            # 系统本地日期变化后，在首次写入时清理过期文件。
+            if current_date is not None and self.last_cleanup_date != current_date:
+                self.cleanup_expired_logs(current_date)
 
             # 写入完整消息和异常堆栈，并立即刷新。
             self.stream.write(self.format(record) + "\n")
@@ -603,7 +671,7 @@ def configure_runtime_logging(
             handler.setFormatter(RuntimeLogFormatter())
 
     # 创建新目录对应的正式和详细文件处理器。
-    runtime_handler = DailyLogHandler(log_directory)
+    runtime_handler = DailyLogHandler(log_directory, retention_days=30)
     detail_directory = (log_directory / "debug").resolve()
     detail_handler = DailyLogHandler(detail_directory)
     detail_handler.setLevel(logging.DEBUG)
