@@ -15,6 +15,7 @@ from src.runtime.system_runtime import SystemRuntime
 class FakeCamera:
     def __init__(self) -> None:
         self.available = True
+        self.is_capturing = False
         self.unfinished_capture_workflow_tasks: set[asyncio.Task] = set()
 
     async def inform_capture_workflow_stop(self, capture_task) -> None:

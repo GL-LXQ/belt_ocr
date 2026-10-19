@@ -88,6 +88,7 @@ class MachineRuntime:
         notify_machine_warning: Callable[[str, str], None] | None = None,
         notify_cycle_finished: Callable[[Cycle], None] | None = None,
         frame_screening_worker: FrameScreeningWorker | None = None,
+        is_system_stopping: Callable[[], bool] | None = None,
     ) -> None:
         """初始化单台机器运行时及其业务依赖。
 
@@ -110,6 +111,7 @@ class MachineRuntime:
             notify_machine_status: 可选机器整体状态通知函数，接收机器编号和
                 online、offline 或 fault。
             frame_screening_worker: 本机独立的后台初筛工作线程。
+            is_system_stopping: 可选系统停止状态查询，用于取消未完成的周期耗时统计。
 
         Returns:
             返回示例：
@@ -141,6 +143,7 @@ class MachineRuntime:
         # 保存系统故障回调和状态变化通知。
         self.on_system_failure = on_system_failure
         self.state_changed = state_changed
+        self.is_system_stopping = is_system_stopping
 
         # 保存已经成功写入周期异常记录的系统错误。
         self.audited_system_error: Exception | None = None
@@ -155,6 +158,9 @@ class MachineRuntime:
         self.cycle_contexts: dict[str, CycleContext] = {}
         self.waiting_cycle_reset = False
         self.pending_reset_cycle_id: str | None = None  # 等待真实 CLOSE 复位的中断周期
+
+        # 保存已正常停流、等待下一周期启动条件恢复的原周期。
+        self.pending_cycle_timing: Cycle | None = None
 
         # 保存本次运行是否继续受理启动事件。
         self.accepting_starts = True
@@ -371,10 +377,69 @@ class MachineRuntime:
         if not is_open or self.active_cycle is None:
             self.pending_reset_cycle_id = None
 
+        # 复位状态更新后检查上一周期是否已恢复启动条件。
+        self.log_cycle_ready_duration()
+
+    def get_cycle_start_rejection_reason(self) -> str | None:
+        """查询新周期的首个启动阻碍，不记录日志或修改状态。"""
+        # 按原有受理顺序检查系统、现场和机器状态。
+        if not self.accepting_starts:
+            return "stopping"
+        if self.active_cycle is not None:
+            return "active_cycle"
+        if self.machine_failure_reason is not None:
+            return "machine_failure"
+        if self.waiting_cycle_reset:
+            return "waiting_reset"
+
+        # 检查相机连接和采集锁占用。
+        if not self.camera.available:
+            return "camera_unavailable"
+        if self.camera.is_capturing:
+            return "camera_capturing"
+
+        # 检查尚未释放的周期是否占满容量。
+        if len(self.cycle_contexts) >= self.config.max_inflight_cycles:
+            return "cycle_capacity"
+        return None
+
+    def log_cycle_ready_duration(self) -> None:
+        """在正常关闭周期重新具备启动条件时记录一次耗时。"""
+        # 没有等待就绪的周期时跳过统计。
+        cycle = self.pending_cycle_timing
+        if cycle is None:
+            return
+
+        # 停止、故障或周期失败后取消本轮统计。
+        rejection_reason = self.get_cycle_start_rejection_reason()
+        if (
+            rejection_reason in {"stopping", "machine_failure"}
+            or cycle.state == CycleState.FAILED
+            or (self.is_system_stopping is not None and self.is_system_stopping())
+        ):
+            self.pending_cycle_timing = None
+            return
+
+        # 启动条件尚未恢复时保留原周期继续等待。
+        if rejection_reason is not None:
+            return
+
+        # 清除待计时引用并输出原周期从 START 到就绪的耗时。
+        self.pending_cycle_timing = None
+        duration_ms = (time.monotonic() - cycle.capture_start_time) * 1000
+        logger.info(
+            "本周期耗时 %.0fms machine_id=%s cycle_id=%s",
+            duration_ms,
+            cycle.machine_id,
+            cycle.cycle_id,
+        )
+
     def can_start_new_cycle(self, event: RuntimeEvent | None = None) -> bool:
         """检查是否允许开始新的测量周期，并处理拒绝启动的状态更新。"""
+        rejection_reason = self.get_cycle_start_rejection_reason()
+
         # 停止期间忽略尚未处理的启动事件。
-        if not self.accepting_starts:
+        if rejection_reason == "stopping":
             logger.debug(
                 "监测系统正在停止，已忽略启动 machine_id=%s",
                 self.machine_config.machine_id,
@@ -382,7 +447,7 @@ class MachineRuntime:
             return False
 
         # 现场仍被当前周期占用时，忽略重复启动信号。
-        if self.active_cycle is not None:
+        if rejection_reason == "active_cycle":
             logger.warning(
                 "当前周期尚未结束，已忽略启动 machine_id=%s cycle_id=%s",
                 self.machine_config.machine_id,
@@ -391,7 +456,7 @@ class MachineRuntime:
             return False
 
         # 机器已经发生故障时，忽略新的启动信号。
-        if self.machine_failure_reason is not None:
+        if rejection_reason == "machine_failure":
             logger.warning(
                 "机器处于故障状态，已忽略启动 machine_id=%s，原因：%s",
                 self.machine_config.machine_id,
@@ -400,7 +465,7 @@ class MachineRuntime:
             return False
 
         # 还在等待现场复位时，忽略新的启动信号。
-        if self.waiting_cycle_reset:
+        if rejection_reason == "waiting_reset":
             logger.warning(
                 "等待现场关闭复位，已忽略启动 machine_id=%s",
                 self.machine_config.machine_id,
@@ -411,7 +476,7 @@ class MachineRuntime:
         self.pending_reset_cycle_id = None
 
         # 相机不可用或仍在采集时，不能开始新的周期。
-        if not self.camera.available or self.camera.is_capturing:
+        if rejection_reason in {"camera_unavailable", "camera_capturing"}:
             # 相机不可用时同步机器整体状态。
             if not self.camera.available:
                 self.notify_overall_status()
@@ -436,7 +501,7 @@ class MachineRuntime:
             return False
 
         # 达到周期容量时拒收本次启动并等待现场关闭复位。
-        if len(self.cycle_contexts) >= self.config.max_inflight_cycles:
+        if rejection_reason == "cycle_capacity":
             self.waiting_cycle_reset = True
             message = "后台处理积压，本次启动未采集，请暂停换带"
             logger.warning(
@@ -484,6 +549,9 @@ class MachineRuntime:
         can_start = self.can_start_new_cycle(event)
         if not can_start:
             return
+
+        # 创建新周期前完成上一周期尚未输出的就绪统计。
+        self.log_cycle_ready_duration()
 
         # 沿用 START 接收时间，直接调用时记录当前单调时间。
         capture_start_time = (
@@ -631,6 +699,10 @@ class MachineRuntime:
         cycle = self.active_cycle
         reset_was_pending = self.waiting_cycle_reset
 
+        # 异常关闭取消尚未完成的正常周期计时。
+        if interrupted:
+            self.pending_cycle_timing = None
+
         # 当前没有周期时，正常关闭信号只用于解除等待复位状态。
         if cycle is None:
             if not interrupted:
@@ -643,6 +715,9 @@ class MachineRuntime:
                         "现场关闭复位完成 machine_id=%s",
                         self.machine_config.machine_id,
                     )
+
+                # 真实 CLOSE 解除复位后检查上一周期的启动条件。
+                self.log_cycle_ready_duration()
             return
 
         # 取得本轮上下文，重复关闭继续等待所属相机停流。
@@ -670,6 +745,10 @@ class MachineRuntime:
         if self.active_cycle_id == cycle.cycle_id:
             self.active_cycle_id = None
 
+            # 正常停流后独立保留原周期的计时归属。
+            if not interrupted:
+                self.pending_cycle_timing = cycle
+
             # 记录实际停流后的现场阶段摘要。
             logger.info(
                 "现场测量结束，最终频率 %s Hz machine_id=%s cycle_id=%s",
@@ -694,6 +773,7 @@ class MachineRuntime:
 
         # 检查本轮释放条件并通知状态等待方。
         self.release_finished_cycle(cycle.cycle_id)
+        self.log_cycle_ready_duration()
         self.state_changed.set()
 
     def begin_onsite_close(
@@ -952,6 +1032,9 @@ class MachineRuntime:
         if event.cycle_id is not None and event.cycle_id != self.active_cycle_id:
             return
         cycle = self.active_cycle
+
+        # IO 中断取消等待启动条件恢复的周期计时。
+        self.pending_cycle_timing = None
 
         # 只中断尚未收到关闭信号的周期。
         if cycle is not None and cycle.capture_stop_time is None:
@@ -1280,6 +1363,10 @@ class MachineRuntime:
                 self.on_system_failure(system_error)
             return
 
+        # 当前待计时周期失败后不再记录正常就绪耗时。
+        if self.pending_cycle_timing is cycle:
+            self.pending_cycle_timing = None
+
         # 确认本轮需要记录失败后，固定异常时间。
         create_time = time.time()
 
@@ -1453,6 +1540,9 @@ class MachineRuntime:
         # 释放本轮图片引用和周期上下文。
         cycle_context.cycle.ocr_result = None
         del self.cycle_contexts[cycle_id]
+
+        # 周期容量释放后检查等待中的原周期是否已经就绪。
+        self.log_cycle_ready_duration()
 
         # 发送周期结束通知，包含最终错误、结束时间和频率。
         if self.notify_cycle_finished is not None:
@@ -1686,6 +1776,9 @@ class MachineRuntime:
             返回示例：
                 None  # 所有周期资源已回收，机器已通知离线
         """
+        # 资源释放期间取消尚未完成的周期计时。
+        self.pending_cycle_timing = None
+
         # 取消各轮排队初筛，正在执行的单帧处理继续收尾。
         for cycle_context in self.cycle_contexts.values():
             if cycle_context.frame_screening is not None:

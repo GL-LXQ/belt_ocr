@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import threading
 import time
 from types import SimpleNamespace
@@ -81,6 +82,70 @@ async def delayed_runtime(tmp_path, monkeypatch, request):
         # 清理测试中的采集、审计和数据库资源。
         runtime.application_exit_requested.set()
         await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_reason", ["request_stop", "system_failure", "stop"])
+async def test_cycle_timing_ignores_stop_before_cleanup_runs(
+    delayed_runtime, monkeypatch, caplog, stop_reason
+):
+    """验证停止状态先于清理任务生效时，不输出现场就绪耗时。"""
+    # 启动真实采集并保留本轮现场周期。
+    machine = delayed_runtime.machines["1"]
+    await machine.handle_machine_start()
+    stop_capture = machine.camera.inform_capture_workflow_stop
+    capture_stopped = asyncio.Event()
+    allow_close_return = asyncio.Event()
+    allow_system_cleanup = asyncio.Event()
+    stop_task = None
+
+    # 相机安全停流后暂停 CLOSE 返回。
+    async def wait_before_close_return(capture_task):
+        await stop_capture(capture_task)
+        capture_stopped.set()
+        await allow_close_return.wait()
+
+    # 暂停系统清理任务，保留机器原有的受理状态。
+    cleanup_system = delayed_runtime._shutdown_system_and_release_resources
+
+    async def wait_before_system_cleanup():
+        await allow_system_cleanup.wait()
+        await cleanup_system()
+
+    monkeypatch.setattr(
+        machine.camera, "inform_capture_workflow_stop", wait_before_close_return
+    )
+    monkeypatch.setattr(
+        delayed_runtime,
+        "_shutdown_system_and_release_resources",
+        wait_before_system_cleanup,
+    )
+
+    # 在 CLOSE 等待返回期间发起停止或系统故障。
+    with caplog.at_level(logging.INFO):
+        close_task = asyncio.create_task(machine.end_onsite_phase())
+        await asyncio.wait_for(capture_stopped.wait(), 1)
+        if stop_reason == "request_stop":
+            delayed_runtime.request_stop()
+        elif stop_reason == "system_failure":
+            delayed_runtime.handle_system_failure(RuntimeError("测试系统故障"))
+        else:
+            stop_task = asyncio.create_task(delayed_runtime.stop())
+            await asyncio.sleep(0)
+
+        # 清理尚未修改受理状态时，CLOSE 返回仍不记录正常耗时。
+        assert machine.accepting_starts
+        allow_close_return.set()
+        try:
+            await asyncio.wait_for(close_task, 1)
+            assert not machine.camera.is_capturing
+            assert machine.pending_cycle_timing is None
+            assert "本周期耗时" not in caplog.text
+        finally:
+            allow_system_cleanup.set()
+            await delayed_runtime.stop()
+            if stop_task is not None:
+                await stop_task
 
 
 @pytest.mark.asyncio

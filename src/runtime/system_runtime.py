@@ -287,6 +287,11 @@ class SystemRuntime:
                 notify_cycle_progress=notify_cycle_progress,
                 on_system_failure=self.handle_system_failure,
                 state_changed=self.state_changed,
+                is_system_stopping=lambda: (
+                    self.stop_requested.is_set()
+                    or self.failure is not None
+                    or self.shutdown_task is not None
+                ),
                 notify_camera_state=notify_camera_state,
                 notify_ocr_result=notify_ocr_result,
                 notify_onsite_phase_closed=notify_onsite_phase_closed,
