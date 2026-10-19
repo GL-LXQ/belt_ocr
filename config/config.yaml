@@ -28,7 +28,8 @@ camera:
 ocr:
   ocr_result_timeout_ms: 30000    # 单轮 OCR 等待结果的超时时间，单位毫秒
   worker_count: 6    # OCR 工作进程数量
-  device: gpu:0     # gpu:0 表示第一块 GPU，cpu 表示使用 CPU
+  # device: gpu:0     # gpu:0 表示第一块 GPU，cpu 表示使用 CPU
+  device: cpu
   detection_model: PP-OCRv6_medium_det    # PaddleOCR 文字检测模型
   recognition_model: PP-OCRv6_medium_rec     # PaddleOCR 文字识别模型
   detection_model_dir: null    # 自定义文字检测模型目录；null 表示使用模型名称对应的默认模型。
@@ -40,7 +41,7 @@ ocr:
   recognition_batch_size: 8    # 进入rec模型的batch_size
   text_det_limit_side_len: 1280    # 文字检测前的图片尺寸限制；配合下方 max，长边最多按 1280 像素处理。
   text_det_limit_type: max    # 图片尺寸限制方式；max 表示限制最长边。
-  text_det_thresh: 0.25    # det模型判定文字像素的阈值；降低后更容易保留较弱的文字区域。
+  text_det_thresh: 0.4    # det模型判定文字像素的阈值；降低后更容易保留较弱的文字区域。 初始0.25
   text_det_box_thresh: 0.45    # det模型保留文字框的置信度阈值；降低后可能找出更多框，也可能增加误检
   text_det_unclip_ratio: 1.5    # 检测框向外扩展的比例；增大后裁出的文字区域通常更宽。
 
@@ -101,7 +102,7 @@ preprocess:
     kernel_size: 21
     shape: rect
   - type: contrast_stretch
-    enabled: true
+    enabled: false
     low_percentile: 1.0
     high_percentile: 99.0
   - type: remove_horizontal_lines
@@ -120,16 +121,16 @@ preprocess:
     low_percentile: 1.0
     high_percentile: 99.0
   - type: tophat
-    enabled: true
+    enabled: false
     kernel_size: 21
     shape: rect
   - type: bilateral_filter
-    enabled: true
+    enabled: false
     diameter: 5
     sigma_color: 35.0
     sigma_space: 15.0
   - type: tophat
-    enabled: true
+    enabled: false
     kernel_size: 21
     shape: rect
 
