@@ -1,8 +1,14 @@
+import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from src.database import Database, initialize_database_schema
 from src.evidence_storage import save_evidence_images
+from src.exceptions import EvidenceWriteError
 from src.models import CycleFrame
 from src.repo.cycle_record_repo import CycleRecord
 from src.runtime.machine_runtime import MachineRuntime
@@ -35,35 +41,103 @@ def create_cycle_record(evidence_directory: Path) -> CycleRecord:
     )
 
 
-def test_database_failure_cleans_only_new_images_and_empty_directories(tmp_path: Path) -> None:
+@pytest.mark.parametrize("failure_stage", ["image", "database"])
+@pytest.mark.parametrize("directory_exists", [False, True])
+@pytest.mark.parametrize("shared_date_directory", [False, True])
+def test_save_failure_cleans_only_new_images_and_empty_directories(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_stage: str,
+    directory_exists: bool,
+    shared_date_directory: bool,
+) -> None:
+    # 准备当前周期的年月日目录。
     evidence_root = tmp_path / "evidence"
-    existing_directory = evidence_root / "2026-10-11" / "existing-cycle"
-    existing_directory.mkdir(parents=True)
-    existing_image = existing_directory / "existing.jpg"
-    existing_image.write_bytes(b"existing")
+    date_directory = evidence_root / "2026" / "10" / "11"
 
-    current_directory = evidence_root / "2026-10-11" / "new-cycle"
-    frame = create_cycle_frame("new-frame")
+    # 在同日或其他年份保留其他机器、周期的图片。
+    protected_date_directory = (
+        date_directory
+        if shared_date_directory
+        else evidence_root / "2025" / "10" / "11"
+    )
+    protected_directories = (
+        protected_date_directory / "machine-1" / "existing-cycle",
+        protected_date_directory / "machine-2" / "other-cycle",
+        evidence_root / "20261011" / "machine-1" / "old-cycle",
+    )
+    for directory in protected_directories:
+        directory.mkdir(parents=True)
+        (directory / "existing.jpg").write_bytes(b"existing")
+
+    # 按场景准备当前周期已有目录和文件。
+    current_directory = date_directory / "machine-1" / "new-cycle"
+    if directory_exists:
+        current_directory.mkdir(parents=True)
+        (current_directory / "existing.jpg").write_bytes(b"existing")
+        (current_directory / "notes.txt").write_bytes(b"notes")
+
+    # 使用临时数据库执行正常的保存事务。
+    database_path = tmp_path / "database.sqlite3"
+    initialize_database_schema(database_path)
     runtime = MachineRuntime.__new__(MachineRuntime)
-    runtime.camera = type("CameraStub", (), {"encode_image": lambda _, frame: b"new"})()
-    runtime.database = type(
-        "DatabaseStub",
-        (),
-        {"write_cycle_record": lambda _, record: (_ for _ in ()).throw(RuntimeError("database locked"))},
-    )()
+    runtime.camera = SimpleNamespace(encode_image=lambda camera_frame: b"new")
+    runtime.database = Database(SimpleNamespace(database_path=database_path))
+    frames = (create_cycle_frame("new-frame-1"), create_cycle_frame("new-frame-2"))
 
-    with pytest.raises(RuntimeError, match="database locked"):
+    # 在第二张图片替换或数据库插入时触发失败。
+    if failure_stage == "image":
+        original_replace = os.replace
+
+        def fail_second_image(source_path: Path, destination_path: Path) -> None:
+            if destination_path == current_directory / "new-frame-2.jpg":
+                raise OSError("image write failed")
+            original_replace(source_path, destination_path)
+
+        monkeypatch.setattr(os, "replace", fail_second_image)
+        expected_error = EvidenceWriteError
+        expected_message = "证据图片写入失败"
+    else:
+        with closing(sqlite3.connect(database_path)) as connection, connection:
+            connection.execute(
+                "CREATE TRIGGER reject_cycle_record BEFORE INSERT ON cycle_records "
+                "BEGIN SELECT RAISE(ABORT, 'database rejected'); END"
+            )
+        expected_error = sqlite3.IntegrityError
+        expected_message = "database rejected"
+
+    with pytest.raises(expected_error, match=expected_message):
         runtime.save_evidence_images_and_cycle_record(
-            create_cycle_record(current_directory),
-            (frame,),
+            create_cycle_record(current_directory), frames
         )
 
-    assert not current_directory.exists()
-    assert existing_image.read_bytes() == b"existing"
+    # 只移除本次新建的图片和目录，保留已有文件。
+    if directory_exists:
+        assert {path.name for path in current_directory.iterdir()} == {
+            "existing.jpg",
+            "notes.txt",
+        }
+        assert (current_directory / "existing.jpg").read_bytes() == b"existing"
+        assert (current_directory / "notes.txt").read_bytes() == b"notes"
+    else:
+        assert not current_directory.exists()
+        if shared_date_directory:
+            assert current_directory.parent.is_dir()
+        else:
+            assert not (evidence_root / "2026").exists()
+
+    # 回滚完成后其他机器、周期和旧结构的图片均保持原内容。
+    for directory in protected_directories:
+        assert (directory / "existing.jpg").read_bytes() == b"existing"
+
+    # 失败周期不写入数据库记录。
+    with closing(sqlite3.connect(database_path)) as connection:
+        record_count = connection.execute("SELECT COUNT(*) FROM cycle_records")
+        assert record_count.fetchone() == (0,)
 
 
 def test_existing_images_are_not_reported_as_new(tmp_path: Path) -> None:
-    evidence_directory = tmp_path / "evidence" / "cycle"
+    evidence_directory = tmp_path / "evidence/2026/10/11/machine-1/cycle-1"
     evidence_directory.mkdir(parents=True)
     existing_image = evidence_directory / "frame-1.jpg"
     existing_image.write_bytes(b"existing")

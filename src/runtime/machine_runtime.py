@@ -2217,12 +2217,15 @@ class MachineRuntime:
 
         # 根据周期开始时间确定证据图片的日期目录。
         local_start_time = datetime.fromisoformat(cycle.start_time).astimezone()
-        local_start_date = local_start_time.strftime("%Y%m%d")
 
-        # 按日期、机器和周期生成本轮证据图片目录。
+        # 按年、月、日、机器和周期生成本轮证据图片目录。
         evidence_directory = (
-            self.config.evidence_directory / local_start_date
-            / cycle.machine_id / cycle.cycle_id
+            self.config.evidence_directory
+            / f"{local_start_time.year:04d}"
+            / f"{local_start_time.month:02d}"
+            / f"{local_start_time.day:02d}"
+            / cycle.machine_id
+            / cycle.cycle_id
         )
 
         # 生成本轮要写入数据库的周期记录。
