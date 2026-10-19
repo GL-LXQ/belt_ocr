@@ -17,6 +17,11 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+# 修改这里的图片路径，不带 --input 参数运行时使用此路径。  uv run python ocr_debug/debug_ocr_image.py
+DEFAULT_INPUT_PATH = Path(
+    r"D:\develop\my-projects\belt_ocr\images\scene\Image_20261017150708103.bmp"
+)
+
 # 从脚本位置确定项目根目录，保证从任意工作目录启动都能导入项目代码。
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -1057,12 +1062,17 @@ def main() -> int:
             0  # 所有图片处理成功
             1  # 至少一张图片处理失败
     """
-    # 工具只保留输入参数，输出目录和配置遵循项目约定。
-    # uv run python ocr_debug/debug_ocr_image.py --input "C:\Users\meiwe\Desktop\images\debug\1.bmp"
+    # 读取命令行参数，未指定输入时使用顶部配置的图片路径。
     parser = argparse.ArgumentParser(description="运行独立 OCR 全流程调试工具")
-    parser.add_argument("--input", required=True, help="单张图片或图片文件夹路径")
+    parser.add_argument(
+        "--input",
+        default=DEFAULT_INPUT_PATH,
+        help="单张图片或图片文件夹路径，默认使用脚本顶部的 DEFAULT_INPUT_PATH",
+    )
     parser.add_argument("--verbose", action="store_true", help="输出 DEBUG 级别现场调试日志")
     args = parser.parse_args()
+
+    # 执行 OCR 调试并输出汇总结果。
     summary = run_debug(args.input, verbose=args.verbose)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 1 if summary["failed"] else 0

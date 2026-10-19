@@ -8,7 +8,7 @@ application:
 camera:
   mvs_development_directory: D:/app/HIK/MVS/Development    # 海康 MVS SDK 的 Development 目录
   mvs_dll_directory: null   # SDK 动态库的单独目录；null 表示按 SDK 默认位置查找。
-  capture_start_delay_ms: 1800   # 收到 START 信号后，延迟启动拍照的时间，单位毫秒
+  capture_start_delay_ms: 0   # 收到 START 信号后，延迟启动拍照的时间，单位毫秒
   capture_stop_mode: duration   # 采集停止模式：duration 按时间，frames 按帧数
   capture_window_ms: 2000   # 按时间采集的正常停止时间，单位毫秒
   capture_target_frame_count: 120   # 按帧数停止时的目标有效帧数
