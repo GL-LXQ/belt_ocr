@@ -90,7 +90,7 @@ describe('相机采集配置', () => {
     await flushPromises()
 
     // 读取单选项并核对默认保存格式。
-    const formatControl = wrapper.get('[aria-label="证据图片保存格式"]')
+    const formatControl = wrapper.get('[aria-label="证据图片格式"]')
     expect(formatControl.text()).toContain('JPG（生产推荐）')
     expect(formatControl.text()).toContain('BMP（现场调试）')
     expect(formatControl.get<HTMLInputElement>('input[value="jpg"]').element.checked).toBe(true)
@@ -111,13 +111,13 @@ describe('相机采集配置', () => {
     expect(wrapper.get<HTMLInputElement>('input[value="jpg"]').element.checked).toBe(false)
   })
 
-  it('监测运行期间禁止切换证据图片保存格式', async () => {
+  it('监测运行期间禁止切换证据图片格式', async () => {
     runtime.value = { running: true } as Snapshot
     wrapper = mount(ConfigurationView)
     await flushPromises()
 
     // 运行期间保持原选择，并禁用保存格式和配置提交。
-    const formatControl = wrapper.get('[aria-label="证据图片保存格式"]')
+    const formatControl = wrapper.get('[aria-label="证据图片格式"]')
     for (const input of formatControl.findAll('input')) {
       expect(input.attributes('disabled')).toBeDefined()
     }
@@ -317,7 +317,7 @@ describe('相机采集配置', () => {
         .text(),
     ).toBe('最大帧率')
     expect(reloadedFrameRateControl.get('.el-input__suffix-inner').text()).toBe('FPS')
-    expect(wrapper.text()).toContain('已与配置同步')
+    expect(wrapper.text()).toContain('已保存')
   })
 
   it.each(['0', '-1', ''])('目标帧率 %s 保存失败时保留输入并显示字段错误', async (inputValue) => {
@@ -621,7 +621,7 @@ describe('相机采集配置', () => {
     // 缓存返回不重新读取，草稿和重启提醒仍保留。
     expect(api).not.toHaveBeenCalled()
     expect(wrapper.get<HTMLInputElement>('#camera_exposure_time_us').element.value).toBe('160')
-    expect(wrapper.text()).toContain('有未保存修改')
+    expect(wrapper.text()).toContain('有未保存的修改')
     expect(wrapper.find('.configuration-restart-reminder').exists()).toBe(true)
 
     // 保存失败时同时显示字段错误与重启提醒。
@@ -708,7 +708,7 @@ describe('相机采集配置', () => {
     })
     expect(settings).toMatchObject(hidden)
     expect(wrapper.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
-    expect(wrapper.text()).toContain('已与配置同步')
+    expect(wrapper.text()).toContain('已保存')
 
     // 重新读取后继续保留已保存的隐藏值。
     await getButton('重新读取').trigger('click')
@@ -750,7 +750,7 @@ describe('相机采集配置', () => {
       '启用相机频闪时必须配置 camera_line_source。',
     )
     expect(wrapper.get<HTMLInputElement>('#camera_gain').element.value).toBe('2')
-    expect(wrapper.text()).toContain('有未保存修改')
+    expect(wrapper.text()).toContain('有未保存的修改')
     expect(wrapper.find('#camera_line_source').exists()).toBe(false)
   })
 })

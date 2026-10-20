@@ -177,7 +177,7 @@ describe('系统配置分区布局', () => {
     await getButton('立即备份').trigger('click')
     await flushPromises()
     expect(api).not.toHaveBeenCalled()
-    expect(wrapper.get('.configuration-messages').text()).toBe('已与配置同步')
+    expect(wrapper.get('.configuration-messages').text()).toBe('已保存')
     expect(getButton('保存配置').attributes('disabled')).toBeDefined()
     expect(wrapper.find('[role="status"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('待接入')
@@ -254,7 +254,7 @@ describe('系统配置分区布局', () => {
     const footer = wrapper.get('.configuration-footer')
     expect(wrapper.find('.page-description').exists()).toBe(false)
     expect(wrapper.findAll('.el-tag')).toHaveLength(1)
-    expect(footer.get('.configuration-messages').text()).toBe('已与配置同步')
+    expect(footer.get('.configuration-messages').text()).toBe('已保存')
     expect(footer.findAll('button').map((button) => button.text())).toEqual([
       '重新读取',
       '保存配置',
@@ -262,11 +262,11 @@ describe('系统配置分区布局', () => {
 
     // 保存时执行后端校验，成功后同步页面状态。
     await wrapper.get('#modbus_serial_port').setValue('COM8')
-    expect(footer.get('.configuration-messages').text()).toBe('有未保存修改')
+    expect(footer.get('.configuration-messages').text()).toBe('有未保存的修改')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(footer.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
-    expect(footer.get('.el-tag').text()).toBe('已与配置同步')
+    expect(footer.get('.el-tag').text()).toBe('已保存')
   })
 
   it('机器通道保留长名称、新机器空绑定与已移除机器的原绑定', async () => {
@@ -292,7 +292,7 @@ describe('系统配置分区布局', () => {
       '2': 3,
       '88': 7,
     })
-    expect(wrapper.text()).toContain('已与配置同步')
+    expect(wrapper.text()).toContain('已保存')
   })
 
   it('读取到异常 DI 数值时保留原文并标记控件，修正后移除错误标记', async () => {
@@ -358,7 +358,7 @@ describe('系统配置分区布局', () => {
     completeSave({ settings: { ...settings, modbus_serial_port: 'COM8' }, revision: 'revision-2' })
     await flushPromises()
     expect(wrapper.get('#modbus_serial_port').attributes('disabled')).toBeUndefined()
-    expect(wrapper.text()).toContain('已与配置同步')
+    expect(wrapper.text()).toContain('已保存')
     expect(getButton('保存配置').attributes('disabled')).toBeDefined()
   })
 })

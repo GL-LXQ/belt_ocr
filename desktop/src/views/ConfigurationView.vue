@@ -137,7 +137,7 @@ const groups: {
       { key: 'diagnostics.enabled', label: 'OCR 诊断模式', type: 'switch' },
       {
         key: 'evidence_image_format',
-        label: '证据图片保存格式',
+        label: '证据图片格式',
         type: 'radio',
         options: [
           { value: 'jpg', label: 'JPG（生产推荐）' },
@@ -553,7 +553,7 @@ onActivated(() => {
                         : invalidFields.find((item) => item.field === field.key)?.message
                     "
                   >
-                    <!-- 选择采集停止模式或证据图片保存格式。 -->
+                    <!-- 显示字段对应的单选控件。 -->
                     <ElRadioGroup
                       v-if="field.type === 'radio'"
                       :id="field.key"
@@ -566,12 +566,13 @@ onActivated(() => {
                       "
                       @update:model-value="updateField(field, String($event))"
                     >
-                      <ElRadioButton
+                      <ElRadio
                         v-for="option in field.options"
                         :key="option.value"
                         :value="option.value"
-                        >{{ option.label }}</ElRadioButton
                       >
+                        {{ option.label }}
+                      </ElRadio>
                     </ElRadioGroup>
                     <ElSwitch
                       v-else-if="field.type === 'switch'"
@@ -755,10 +756,11 @@ onActivated(() => {
             </ElCollapseItem>
           </ElCollapse>
         </div>
-        <div class="configuration-footer panel">
+        <!-- 保存栏随页面滚动吸附在底部。 -->
+        <div class="configuration-footer panel" :class="{ 'has-unsaved-changes': dirty }">
           <div class="configuration-messages">
             <ElTag :type="dirty ? 'warning' : 'success'" disable-transitions>
-              <ElIcon v-if="!dirty"><Check /></ElIcon>{{ dirty ? '有未保存修改' : '已与配置同步' }}
+              <ElIcon v-if="!dirty"><Check /></ElIcon>{{ dirty ? '有未保存的修改' : '已保存' }}
             </ElTag>
             <ElAlert v-if="error" type="error" :closable="false" :title="error" />
             <p v-if="conflict" class="muted">
@@ -900,6 +902,11 @@ onActivated(() => {
   padding-top: 10px;
   overflow-wrap: anywhere;
 }
+/* 单选项与左侧标签使用相同的行高。 */
+#capture_stop_mode :deep(.el-radio),
+#evidence_image_format :deep(.el-radio) {
+  height: var(--el-component-size);
+}
 /* 首行控制项与下方参数使用相同列宽和间距。 */
 .camera-controls,
 .camera-fields {
@@ -955,7 +962,11 @@ onActivated(() => {
 .readonly-section :deep(.el-collapse-item__header) {
   gap: 10px;
 }
+/* 保存栏保留原有布局空间，并吸附在视口底部。 */
 .configuration-footer {
+  position: sticky;
+  bottom: 16px;
+  z-index: 10;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -963,6 +974,11 @@ onActivated(() => {
   gap: 16px 24px;
   margin-top: 16px;
   padding: 16px 18px;
+  box-shadow: 0 -4px 20px rgb(36 55 71 / 10%);
+}
+/* 未保存的修改同时显示橙色边框和状态提示。 */
+.configuration-footer.has-unsaved-changes {
+  border-color: var(--el-color-warning-light-5);
 }
 .configuration-messages {
   display: flex;
@@ -974,6 +990,16 @@ onActivated(() => {
 }
 .configuration-footer .inline-actions {
   flex-wrap: wrap;
+}
+/* 窄窗口中状态单独占行，保存按钮靠右排列。 */
+@container (max-width: 520px) {
+  .configuration-messages {
+    flex-basis: 100%;
+  }
+  .configuration-footer .inline-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
 }
 @container (min-width: 736px) {
   .configuration-sections,
