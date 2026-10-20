@@ -798,53 +798,6 @@ class TextRecognizer:
         )
         return PreparedFrameSelection(qualified_frames, tuple(prepared_frames), stats)
 
-    def recognize_images(
-        self,
-        ocr_process: OcrProcess,
-        camera_frames: list[CameraFrame],
-        *,
-        frame_ids=None,
-    ) -> list[dict]:
-        """校验 CameraFrame 并向本轮 OCR Worker 提交原始图像字节。
-
-        Args:
-            ocr_process: 本轮独占的 OCR Worker。
-            camera_frames: 按顺序排列、需要识别的 CameraFrame。
-            frame_ids: 所属周期的帧编号，直接调用时使用 SDK 帧编号。
-
-        Returns:
-            返回示例：
-                [
-                    {
-                        "image_path": None,  # 内存图片没有路径
-                        "blocks": [  # 当前图片的文字块
-                            {
-                                "bbox": [1, 2, 10, 12],  # 文字块坐标
-                                "lines": [  # 文字块中的文字行
-                                    {
-                                        "text": "123",  # 文字内容
-                                        "bbox": [1, 2, 10, 12],  # 文字行坐标
-                                        "confidence": 0.95,  # 识别置信度
-                                    }
-                                ],
-                            }
-                        ],
-                    },
-                ]
-        """
-        # 校验 Mono8 尺寸和像素格式，保留原始字节引用。
-        images = []
-        for frame_index, camera_frame in enumerate(camera_frames):
-            try:
-                convert_mono8_frame_to_array(camera_frame)
-            except ValueError as error:
-                raise OCRProcessingError(str(error)) from error
-            frame_id = frame_ids[frame_index] if frame_ids is not None else str(camera_frame.frame_number)
-            images.append((frame_id, camera_frame.width, camera_frame.height, camera_frame.image_bytes))
-
-        # 子进程返回整轮原始结果，文字筛选仍由本进程完成。
-        return ocr_process.recognize_images(images)
-
     def recognize_prepared_images(
         self,
         ocr_process: OcrProcess,

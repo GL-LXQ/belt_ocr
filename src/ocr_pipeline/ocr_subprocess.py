@@ -379,17 +379,6 @@ class OcrProcess:
                     self._machine_id = None
                     self._cycle_id = None
 
-    def recognize_images(self, images):
-        """逐帧发送完整图片数据并读取整轮有序结果。
-
-        Args:
-            images: 按顺序排列的 frame_id、宽、高和像素字节四元组。
-
-        Returns:
-            [{"blocks": []}]  # 每个输入帧对应一个 Engine 结果
-        """
-        return self._recognize_images(images, prepared=False)
-
     def recognize_prepared_images(self, images):
         """发送已完成 ROI 裁剪和图像增强的图片及坐标信息并读取整轮结果。
 
@@ -399,10 +388,6 @@ class OcrProcess:
         Returns:
             [{"blocks": []}]  # 每个输入帧对应一个 Engine 结果
         """
-        return self._recognize_images(images, prepared=True)
-
-    def _recognize_images(self, images, *, prepared):
-        """按协议发送图片并读取整轮有序结果。"""
         with self._lock:
             self._raise_if_unavailable()
             if not self._ready or not self._request_active:
@@ -418,19 +403,15 @@ class OcrProcess:
             for batch_start in range(0, len(images), self.image_batch_size):
                 batch = images[batch_start:batch_start + self.image_batch_size]
                 for image in batch:
-                    if prepared:
-                        frame_id, width, height, channel_count, pixels, metadata = image
-                        header = (
-                            "preprocessed",
-                            frame_id,
-                            width,
-                            height,
-                            channel_count,
-                            metadata,
-                        )
-                    else:
-                        frame_id, width, height, pixels = image
-                        header = (frame_id, width, height)
+                    frame_id, width, height, channel_count, pixels, metadata = image
+                    header = (
+                        "preprocessed",
+                        frame_id,
+                        width,
+                        height,
+                        channel_count,
+                        metadata,
+                    )
                     self._connection.send(header)
                     self._connection.send_bytes(pixels)
 

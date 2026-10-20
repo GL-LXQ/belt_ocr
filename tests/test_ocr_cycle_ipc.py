@@ -6,6 +6,7 @@ import multiprocessing
 from pathlib import Path
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -92,14 +93,11 @@ def create_protocol_manager():
         assert errors == []
 
 
-@pytest.mark.parametrize("prepared", [False, True])
 @pytest.mark.parametrize("image_count", [0, 1, 2, 5])
 def test_cycle_sends_all_batches_before_receiving_ordered_results(
-    create_protocol_manager, prepared, image_count
+    create_protocol_manager, image_count
 ):
     images = build_preprocessed_images(image_count)
-    if not prepared:
-        images = [(image[0], 40, 20, image[4][:800]) for image in images]
     observed_requests = []
 
     # 模拟先接收全部批次，再按输入帧顺序输出整周期结果。
@@ -107,20 +105,21 @@ def test_cycle_sends_all_batches_before_receiving_ordered_results(
         request_id, cycle_id, received_frames = receive_cycle(connection, 2)
         observed_requests.append((request_id, cycle_id, received_frames))
         for header, pixels in received_frames:
-            frame_id = header[1] if prepared else header[0]
+            frame_id = header[1]
             connection.send(("image", request_id, frame_id, {"frame": frame_id}))
         connection.send(("complete", request_id, len(received_frames)))
 
     manager, errors = create_protocol_manager(serve_cycle)
     with manager.request("machine-a", "cycle-a", 3):
-        recognize = (
-            manager.recognize_prepared_images if prepared else manager.recognize_images
-        )
-        results = recognize(images)
+        results = manager.recognize_prepared_images(images)
 
+    # 核对增强图协议、像素和坐标信息与原始输入逐项对应。
+    expected_frames = [
+        (("preprocessed", *image[:4], image[5]), image[4]) for image in images
+    ]
     assert results == [{"frame": image[0]} for image in images]
     assert observed_requests[0][:2] == (1, "cycle-a")
-    assert len(observed_requests[0][2]) == image_count
+    assert observed_requests[0][2] == expected_frames
     assert manager._communication_finished.is_set()
     assert manager.failure is None
     assert errors == []
@@ -283,32 +282,15 @@ def test_worker_debug_logs_reach_existing_parent_logger(
     assert record.machine_id == "machine-a"
 
 
-@pytest.mark.parametrize("prepared", [False, True])
-def test_actual_worker_calls_engine_once_for_entire_cycle(monkeypatch, prepared):
-    engine_calls = []
-    prepared_identifiers = []
-    configuration = AppConfig()
-    configuration.ocr.image_batch_size = 2
-
-    class SimulatedEngine:
-        def __init__(self, configuration):
-            pass
-
-        def _prepare_image(self, image):
-            identifier = int(image[0, 0])
-            prepared_identifiers.append(identifier)
-            return image, {"identifier": identifier}
-
-        def process_preprocessed_cycle(self, images):
-            engine_calls.append(images)
-            return [{"index": index} for index in range(len(images))]
-
-    # 替换模型加载和父进程握手，保留真实 Worker 收发主流程。
+@pytest.fixture
+def create_worker_connection(monkeypatch):
+    """启动真实 Worker 收发线程，并在测试结束时关闭连接。"""
     import src.ocr_pipeline.config as configuration_module
     import src.ocr_pipeline.ocr_engine as engine_module
 
-    monkeypatch.setattr(configuration_module, "load_config", lambda path: configuration)
-    monkeypatch.setattr(engine_module, "BeltOCREngine", SimulatedEngine)
+    resources = []
+
+    # 替换进程握手和标准输出，保留真实 Worker 请求处理。
     monkeypatch.setattr(
         worker_module, "wait_for_parent_release", lambda connection: True
     )
@@ -316,49 +298,152 @@ def test_actual_worker_calls_engine_once_for_entire_cycle(monkeypatch, prepared)
     pipeline_logger = logging.getLogger("src.ocr_pipeline")
     monkeypatch.setattr(pipeline_logger, "level", pipeline_logger.level)
     monkeypatch.setattr(pipeline_logger, "propagate", pipeline_logger.propagate)
-    parent_connection, child_connection = multiprocessing.Pipe()
-    thread = threading.Thread(
-        target=worker_module.run_ocr_worker,
-        args=(child_connection, "unused.yaml"),
-        daemon=True,
-    )
-    thread.start()
 
-    try:
-        # 跨三个传输批次发送图片，并核对只有接收确认提前返回。
-        assert parent_connection.recv() == ("initializing", "导入推理依赖")
-        assert parent_connection.recv() == ("initializing", "初始化推理模型")
-        assert parent_connection.recv() == ("ready",)
-        parent_connection.send(("recognize", 1, "cycle-a", 5))
-        for identifier in range(5):
-            image = np.full((4, 8, 3 if prepared else 1), identifier, np.uint8)
-            if prepared:
-                header = (
-                    "preprocessed", f"frame-{identifier}", 8, 4, 3,
-                    {"identifier": identifier},
-                )
-            else:
-                header = (f"frame-{identifier}", 8, 4)
-            parent_connection.send(header)
-            parent_connection.send_bytes(image.tobytes())
-            if identifier in (1, 3, 4):
-                assert parent_connection.recv() == ("received", 1, identifier + 1)
-                if identifier < 4:
-                    assert engine_calls == []
+    def create_connection(configuration, engine_type):
+        """替换模型初始化并返回已完成握手的 Worker 通信连接。"""
+        monkeypatch.setattr(
+            configuration_module, "load_config", lambda path: configuration
+        )
+        monkeypatch.setattr(engine_module, "BeltOCREngine", engine_type)
 
-        # 整周期入口只执行一次，逐图结果仍按原帧编号返回。
-        for identifier in range(5):
-            assert parent_connection.recv() == (
-                "image", 1, f"frame-{identifier}", {"index": identifier}
-            )
-        assert parent_connection.recv() == ("complete", 1, 5)
-        assert len(engine_calls) == 1
-        assert [item[1]["identifier"] for item in engine_calls[0]] == list(range(5))
-        assert prepared_identifiers == ([] if prepared else list(range(5)))
-    finally:
+        # 建立双向管道并在线程中运行真实 Worker。
+        parent_connection, child_connection = multiprocessing.Pipe()
+        thread = threading.Thread(
+            target=worker_module.run_ocr_worker,
+            args=(child_connection, "unused.yaml"),
+            daemon=True,
+        )
+        resources.append((parent_connection, thread))
+        thread.start()
+
+        # 在限定时间内接收完整初始化握手。
+        for message in [
+            ("initializing", "导入推理依赖"),
+            ("initializing", "初始化推理模型"),
+            ("ready",),
+        ]:
+            assert parent_connection.poll(2)
+            assert parent_connection.recv() == message
+        return parent_connection
+
+    yield create_connection
+
+    # 关闭父端并确认 Worker 不再等待下一次请求。
+    for parent_connection, thread in resources:
         parent_connection.close()
         thread.join(2)
         assert not thread.is_alive()
+
+
+@pytest.mark.parametrize(
+    ("image_count", "channel_count"), [(0, 3), (1, 1), (1, 3), (1, 4), (5, 3)]
+)
+def test_actual_worker_calls_engine_once_for_entire_cycle(
+    create_worker_connection, image_count, channel_count
+):
+    engine_calls = []
+    configuration = AppConfig()
+    configuration.ocr.image_batch_size = 2
+
+    class SimulatedEngine:
+        _prepare_image = Mock(side_effect=AssertionError("Worker 不得重复增强图片"))
+
+        def __init__(self, configuration):
+            pass
+
+        def process_preprocessed_cycle(self, images):
+            engine_calls.append(images)
+            return [{"index": index} for index in range(len(images))]
+
+    connection = create_worker_connection(configuration, SimulatedEngine)
+    images = build_preprocessed_images(image_count)
+    expected_images = []
+    connection.send(("recognize", 1, "cycle-a", image_count))
+
+    # 按批发送增强图，并保留完整像素和坐标信息用于逐项核对。
+    for identifier, payload in enumerate(images):
+        frame_id, width, height = payload[:3]
+        metadata = payload[5]
+        image = np.arange(height * width * channel_count, dtype=np.uint8)
+        image += identifier
+        image = image.reshape(height, width, channel_count)
+
+        # 提交当前帧对应的图像头、像素字节和坐标信息。
+        expected_images.append((image, metadata))
+        connection.send(
+            ("preprocessed", frame_id, width, height, channel_count, metadata)
+        )
+        connection.send_bytes(image.tobytes())
+
+        # 每批只返回接收确认，收齐周期之前不得开始推理。
+        received_count = identifier + 1
+        if received_count % 2 == 0 or received_count == image_count:
+            assert connection.poll(2)
+            assert connection.recv() == ("received", 1, received_count)
+            if received_count < image_count:
+                assert engine_calls == []
+
+    # 整周期入口只执行一次，结果仍按原帧顺序返回。
+    for identifier in range(image_count):
+        assert connection.poll(2)
+        assert connection.recv() == (
+            "image", 1, f"frame-{identifier}", {"index": identifier}
+        )
+    assert connection.poll(2)
+    assert connection.recv() == ("complete", 1, image_count)
+    assert len(engine_calls) == 1
+    SimulatedEngine._prepare_image.assert_not_called()
+
+    # 重建图片必须保留原始像素、通道维度和对应的坐标元数据。
+    assert len(engine_calls[0]) == image_count
+    for actual, expected in zip(engine_calls[0], expected_images):
+        np.testing.assert_array_equal(actual[0], expected[0])
+        assert actual[1] == expected[1]
+
+
+@pytest.mark.parametrize(
+    ("header", "pixel_count", "message_fragment"),
+    [
+        (("frame-0", 8, 4), 32, "头信息格式错误"),
+        (("raw", "frame-0", 8, 4, 3, {}), 96, "头信息格式错误"),
+        (("preprocessed", "frame-0", 8, 4, 3), 96, "头信息格式错误"),
+        (("preprocessed", "frame-0", 8, 4, 3, {}, None), 96, "头信息格式错误"),
+        (["preprocessed", "frame-0", 8, 4, 3, {}], 96, "头信息格式错误"),
+        (None, 96, "头信息格式错误"),
+        (("preprocessed", "frame-0", 0, 4, 3, {}), 0, "尺寸"),
+        (("preprocessed", "frame-0", 8, -1, 3, {}), 0, "尺寸"),
+        (("preprocessed", "frame-0", 8, 4, 0, {}), 0, "通道"),
+        (("preprocessed", "frame-0", 8, 4, 2, {}), 64, "通道"),
+        (("preprocessed", "frame-0", 8, 4, 3, {}), 95, "字节长度"),
+        (("preprocessed", "frame-0", 8, 4, 3, {}), 97, "字节长度"),
+    ],
+)
+def test_actual_worker_rejects_old_headers_and_invalid_preprocessed_payloads(
+    create_worker_connection, header, pixel_count, message_fragment
+):
+    configuration = AppConfig()
+
+    class SimulatedEngine:
+        process_preprocessed_cycle = Mock()
+        _prepare_image = Mock()
+
+        def __init__(self, configuration):
+            pass
+
+    # 向真实 Worker 提交旧协议或无效增强图载荷。
+    connection = create_worker_connection(configuration, SimulatedEngine)
+    connection.send(("recognize", 7, "cycle-invalid", 1))
+    connection.send(header)
+    connection.send_bytes(bytes(pixel_count))
+
+    # 错误必须在限定时间内返回，不能进入预处理或模型推理。
+    assert connection.poll(2)
+    kind, request_id, traceback_text = connection.recv()
+    assert (kind, request_id) == ("error", 7)
+    assert "ValueError:" in traceback_text
+    assert message_fragment in traceback_text
+    SimulatedEngine._prepare_image.assert_not_called()
+    SimulatedEngine.process_preprocessed_cycle.assert_not_called()
 
 
 def test_actual_worker_reuses_engine_across_three_isolated_cycle_requests(monkeypatch):

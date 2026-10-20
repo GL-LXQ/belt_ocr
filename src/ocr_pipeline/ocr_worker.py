@@ -94,45 +94,40 @@ def run_ocr_worker(connection, config_path):
             # 保存当前周期全部图片、原始帧编号和坐标元数据。
             cycle_frames = []
             cycle_images = []
-            cycle_mode = None
             image_batch_size = configuration.ocr.image_batch_size
             for batch_start in range(0, image_count, image_batch_size):
                 batch_end = min(batch_start + image_batch_size, image_count)
                 for _ in range(batch_start, batch_end):
+                    # 接收增强图片消息头和对应的像素字节。
                     header = connection.recv()
                     pixels = connection.recv_bytes()
-                    if len(header) == 3:
-                        if cycle_mode is True:
-                            raise ValueError("OCR 周期混用了原始图片和增强图片")
-                        cycle_mode = False
-                        frame_id, width, height = header
-                        image_shape = (height, width)
-                        channel_count = 1
-                    elif len(header) == 6 and header[0] == "preprocessed":
-                        if cycle_mode is False:
-                            raise ValueError("OCR 周期混用了原始图片和增强图片")
-                        cycle_mode = True
-                        (
-                            input_kind,
-                            frame_id,
-                            width,
-                            height,
-                            channel_count,
-                            metadata,
-                        ) = header
-                        image_shape = (height, width, channel_count)
-                    else:
+                    if (
+                        not isinstance(header, tuple)
+                        or len(header) != 6
+                        or header[0] != "preprocessed"
+                    ):
                         raise ValueError("OCR 图片头信息格式错误")
+                    (
+                        input_kind,
+                        frame_id,
+                        width,
+                        height,
+                        channel_count,
+                        metadata,
+                    ) = header
 
-                    # 核对外部图片载荷并按通信头还原像素。
+                    # 核对增强图尺寸、通道数和像素载荷长度。
+                    if width <= 0 or height <= 0 or channel_count not in (1, 3, 4):
+                        raise ValueError("OCR 增强图片尺寸或通道数无效")
                     expected_size = height * width * channel_count
                     if len(pixels) != expected_size:
                         raise ValueError("OCR 图片字节长度与尺寸不匹配")
+
+                    # 按增强图消息头重建图片像素。
+                    image_shape = (height, width, channel_count)
                     image = np.frombuffer(pixels, dtype=np.uint8).reshape(image_shape)
 
-                    # 原始图片在进入周期推理前完成 ROI 裁剪和增强。
-                    if not cycle_mode:
-                        image, metadata = engine._prepare_image(image)
+                    # 按接收顺序保存增强图、帧编号和坐标元数据。
                     cycle_frames.append(frame_id)
                     cycle_images.append((image, metadata))
                     del image, metadata, pixels
