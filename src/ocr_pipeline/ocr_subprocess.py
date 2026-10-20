@@ -317,11 +317,7 @@ class OcrProcess:
 
             # 等待消息期间检查停止和故障，不依赖对端关闭才能结束初始化。
             while True:
-                with self._lock:
-                    self._raise_if_unavailable()
-                if not self._connection.poll(0.05):
-                    continue
-                message = self._connection.recv()
+                message = self._receive_worker_message(request_id=None)
                 if isinstance(message, tuple) and len(message) == 2 and message[0] == "initializing":
                     logger.debug("Worker %s：%s", self.process_id, message[1])
                     continue
@@ -418,7 +414,7 @@ class OcrProcess:
             results = []
             self._connection.send(("recognize", request_id, self._cycle_id, len(images)))
 
-            # 按配置发送当前批次全部图片，再读取这一批的逐图结果。
+            # 按配置分批发送图片，每批收齐后继续发送下一批。
             for batch_start in range(0, len(images), self.image_batch_size):
                 batch = images[batch_start:batch_start + self.image_batch_size]
                 for image in batch:
@@ -438,20 +434,32 @@ class OcrProcess:
                     self._connection.send(header)
                     self._connection.send_bytes(pixels)
 
-                # 检查当前批次每张图片的响应和帧身份。
-                for image in batch:
-                    frame_id = image[0]
-                    message = self._connection.recv()
-                    self._raise_worker_failure(message, request_id=request_id, phase="execution")
-                    if not isinstance(message, tuple) or len(message) != 4:
-                        raise OcrProcessError(f"OCR 子进程返回失败：{message}")
-                    kind, returned_id, returned_frame_id, result = message
-                    if (kind, returned_id, returned_frame_id) != ("image", request_id, frame_id):
-                        raise OcrProcessError(f"OCR 返回请求或帧身份不匹配：{message}")
-                    results.append(result)
+                # 核对当前请求的累计接收数量。
+                message = self._receive_worker_message(request_id=request_id)
+                self._raise_worker_failure(
+                    message, request_id=request_id, phase="execution"
+                )
+                batch_end = batch_start + len(batch)
+                if message != ("received", request_id, batch_end):
+                    raise OcrProcessError(f"OCR 图片接收确认不匹配：{message}")
+
+            # 全部图片发完后按原始帧顺序读取周期结果。
+            for image in images:
+                frame_id = image[0]
+                message = self._receive_worker_message(request_id=request_id)
+                self._raise_worker_failure(
+                    message, request_id=request_id, phase="execution"
+                )
+                if not isinstance(message, tuple) or len(message) != 4:
+                    raise OcrProcessError(f"OCR 子进程返回失败：{message}")
+                kind, returned_id, returned_frame_id, result = message
+                expected_identity = ("image", request_id, frame_id)
+                if (kind, returned_id, returned_frame_id) != expected_identity:
+                    raise OcrProcessError(f"OCR 返回请求或帧身份不匹配：{message}")
+                results.append(result)
 
             # 等待整轮完成响应。
-            message = self._connection.recv()
+            message = self._receive_worker_message(request_id=request_id)
             self._raise_worker_failure(message, request_id=request_id, phase="execution")
 
             # 核对整轮结果和原始截止时间，再恢复空闲状态。
@@ -473,6 +481,31 @@ class OcrProcess:
         finally:
             self._communication_finished.set()
             self._wake.set()
+
+    def _receive_worker_message(self, *, request_id):
+        """接收协议响应，并将期间的 OCR 日志转给现有日志处理器。"""
+        while True:
+            with self._lock:
+                self._raise_if_unavailable()
+                self._check_deadline()
+            if not self._connection.poll(0.05):
+                continue
+            message = self._connection.recv()
+            if not isinstance(message, tuple) or not message or message[0] != "log":
+                return message
+
+            # 核对日志所属请求，再恢复来源和日志级别。
+            _, returned_id, logger_name, level, message_text = message
+            if returned_id != request_id:
+                raise OcrProcessError("OCR 日志请求身份不匹配")
+            logging.getLogger(logger_name).log(
+                level,
+                "Worker %s request_id=%s cycle_id=%s：%s",
+                self.process_id,
+                request_id,
+                self._cycle_id,
+                message_text,
+            )
 
     def _raise_worker_failure(self, message, *, request_id, phase):
         """校验 worker 错误响应并分离简短异常说明和完整堆栈。

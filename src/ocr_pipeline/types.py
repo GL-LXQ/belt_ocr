@@ -6,6 +6,10 @@ import numpy as np
 from src.models import CycleFrame
 
 
+class TextOrientationUnknownError(Exception):
+    """表示本周期文字方向无法可靠确定，需要保留原图人工复核。"""
+
+
 @dataclass(frozen=True)
 class OCRLine:
     text: str

@@ -12,7 +12,7 @@ import numpy as np
 from .config import AppConfig
 from .image_preprocess import ImagePreprocessor, prepare_roi
 from .text_block_grouper import group_lines_into_blocks
-from .types import OCRLine
+from .types import OCRLine, TextOrientationUnknownError
 
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,9 @@ class BeltOCREngine:
         self.config = config
         if backend is None:
             from .backends import PaddleOCRBackend
-            backend = PaddleOCRBackend(config.ocr)
+            backend = PaddleOCRBackend(
+                config.ocr, edge_margin_px=config.filters.edge_margin_px
+            )
         self.backend = backend
 
         # 创建预处理器和串行推理锁。
@@ -290,6 +292,46 @@ class BeltOCREngine:
             "source_path": source_path,
         }
         return processed.image, metadata
+
+    def process_preprocessed_cycle(
+        self, preprocessed_images: list[tuple[np.ndarray, dict]]
+    ) -> list[dict]:
+        """统一判断当前周期文字方向，再完成识别、坐标还原和分组。
+
+        Args:
+            preprocessed_images: 当前周期按帧顺序排列的增强图片和坐标元数据。
+
+        Returns:
+            每张图片对应一个含 blocks 的结果；方向未知时附带 review_reason。
+        """
+        if not preprocessed_images:
+            return []
+
+        # 将整轮增强图片交给后端执行周期方向判断和分批识别。
+        images = [image for image, metadata in preprocessed_images]
+        try:
+            with self._lock:
+                raw_lines_list = self.backend.predict_cycle(images)
+        except TextOrientationUnknownError:
+            return [
+                {
+                    "image_path": None,
+                    "blocks": [],
+                    "review_reason": "无法确定文字方向。",
+                }
+                for image, metadata in preprocessed_images
+            ]
+
+        # 核对逐图结果数量，保持图片和坐标元数据一一对应。
+        if len(raw_lines_list) != len(preprocessed_images):
+            raise RuntimeError(
+                f"OCR 返回图片数量不一致：输入 {len(preprocessed_images)} 张，"
+                f"输出 {len(raw_lines_list)} 张"
+            )
+        return [
+            self._build_result(raw_lines, {**metadata, "source_path": None})
+            for raw_lines, (image, metadata) in zip(raw_lines_list, preprocessed_images)
+        ]
 
     def process_preprocessed_images(
         self,

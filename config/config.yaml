@@ -34,6 +34,8 @@ ocr:
   device: cpu
   detection_model: PP-OCRv6_medium_det    # PaddleOCR 文字检测模型
   recognition_model: PP-OCRv6_medium_rec     # PaddleOCR 文字识别模型
+  orientation_model: PP-LCNet_x0_25_textline_ori    # 文字行 0°、180° 方向分类模型。
+  orientation_confidence_threshold: 0.90    # CLS 置信度达到此值时采用该判断；每周期至少两框可靠且方向一致。
   detection_model_dir: null    # 自定义文字检测模型目录；null 表示使用模型名称对应的默认模型。
   recognition_model_dir: null    # 自定义文字识别模型目录；null 表示使用模型名称对应的默认模型。
   engine: null    # 底层推理引擎；null 表示使用 PaddleOCR 默认设置。
@@ -149,7 +151,7 @@ grouping:
 filters:
   min_confidence: 0.0    # 识别置信度下限；0.0 表示不因置信度低而丢弃文字行。
   discard_edge_lines: false    # 是否丢弃检测框接近 ROI 边缘的文字行；false 表示保留
-  edge_margin_px: 3    # 边缘判断的距离，单位像素；只有 discard_edge_lines=true 时起作用。
+  edge_margin_px: 3    # 贴边过滤的像素范围；方向选框也复用此范围，在增强图边缘降低候选优先级。
   edge_sides:
   - left
   - right

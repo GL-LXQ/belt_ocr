@@ -460,6 +460,21 @@ class TextRecognizer:
                     ):
                         raise OCRProcessingError("模型文字行缺少 text 字符串")
 
+        # 方向无法确定时，跳过文字终选并保留本周期全部原始图片。
+        direction_review_reason = "无法确定文字方向。"
+        if any(
+            image_result.get("review_reason") == direction_review_reason
+            for image_result in image_results
+        ):
+            logger.debug("本轮文字方向未知，人工复核 cycle_id=%s", cycle_id)
+            return OCRResult(
+                recognized_lines=(),
+                selected_frames=(),
+                line_frame_ids=(),
+                review_frames=cycle_frames,
+                review_reason=direction_review_reason,
+            )
+
         # 按输入顺序将 OCR 结果与对应的 frame_id 组合。
         frame_results = [
             {

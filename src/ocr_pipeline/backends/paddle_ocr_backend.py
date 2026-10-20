@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from time import perf_counter
 from typing import Any
 
 import cv2
 import numpy as np
 
 from ..config import OCRConfig
-from ..types import OCRLine
+from ..types import OCRLine, TextOrientationUnknownError
 
 logger = logging.getLogger(__name__)
 
@@ -26,47 +27,81 @@ class TextRegion:
 class PaddleOCRBackend:
     """使用 PaddleOCR 独立检测和识别模块执行跨图片文字区域批量识别。"""
 
-    def __init__(self, cfg: OCRConfig):
-        """按配置加载并复用独立文字检测、识别模型。
+    def __init__(self, configuration: OCRConfig, *, edge_margin_px: int = 3):
+        """按配置加载并复用文字检测、方向分类和识别模型。
 
         Args:
-            cfg: OCR 模型、设备、批大小及检测参数配置。
+            configuration: OCR 模型、设备、批大小及检测参数配置。
+            edge_margin_px: 候选排序复用的边缘像素范围，按增强图尺寸比较。
 
         Returns:
-            None  # 两个模型已加载并可重复执行推理
+            None  # 三个模型已加载并可重复执行推理
         """
         try:
-            from paddleocr import TextDetection, TextRecognition
+            from paddleocr import (
+                TextDetection,
+                TextLineOrientationClassification,
+                TextRecognition,
+            )
         except ImportError as exc:
-            raise RuntimeError("未安装 PaddleOCR/PaddlePaddle。请在项目根目录运行 uv sync。") from exc
+            raise RuntimeError(
+                "未安装 PaddleOCR/PaddlePaddle。请在项目根目录运行 uv sync。"
+            ) from exc
+
+        # 分别准备检测和识别模型的加载配置。
         detection_kwargs: dict[str, Any] = {
-            "model_name": cfg.detection_model, "device": cfg.device,
-            "enable_hpi": cfg.enable_hpi, "enable_mkldnn": cfg.enable_mkldnn,
+            "model_name": configuration.detection_model,
+            "device": configuration.device,
+            "enable_hpi": configuration.enable_hpi,
+            "enable_mkldnn": configuration.enable_mkldnn,
         }
         recognition_kwargs: dict[str, Any] = {
-            "model_name": cfg.recognition_model, "device": cfg.device,
-            "enable_hpi": cfg.enable_hpi, "enable_mkldnn": cfg.enable_mkldnn,
+            "model_name": configuration.recognition_model,
+            "device": configuration.device,
+            "enable_hpi": configuration.enable_hpi,
+            "enable_mkldnn": configuration.enable_mkldnn,
         }
-        if cfg.detection_model_dir:
-            detection_kwargs["model_dir"] = cfg.detection_model_dir
-        if cfg.recognition_model_dir:
-            recognition_kwargs["model_dir"] = cfg.recognition_model_dir
-        if cfg.engine:
-            detection_kwargs["engine"] = cfg.engine
-            recognition_kwargs["engine"] = cfg.engine
+
+        # 按现有设备和推理引擎配置加载方向分类模型。
+        orientation_kwargs: dict[str, Any] = {
+            "model_name": configuration.orientation_model,
+            "device": configuration.device,
+            "enable_hpi": configuration.enable_hpi,
+            "enable_mkldnn": configuration.enable_mkldnn,
+            "topk": 1,
+        }
+
+        # 应用自定义模型目录和统一推理引擎。
+        if configuration.detection_model_dir:
+            detection_kwargs["model_dir"] = configuration.detection_model_dir
+        if configuration.recognition_model_dir:
+            recognition_kwargs["model_dir"] = configuration.recognition_model_dir
+        if configuration.engine:
+            detection_kwargs["engine"] = configuration.engine
+            recognition_kwargs["engine"] = configuration.engine
+            orientation_kwargs["engine"] = configuration.engine
+
+        # 收集配置中已填写的文字检测参数。
         self._detection_kwargs = {
             name: value for name, value in (
-                ("limit_side_len", cfg.text_det_limit_side_len),
-                ("limit_type", cfg.text_det_limit_type),
-                ("thresh", cfg.text_det_thresh),
-                ("box_thresh", cfg.text_det_box_thresh),
-                ("unclip_ratio", cfg.text_det_unclip_ratio),
+                ("limit_side_len", configuration.text_det_limit_side_len),
+                ("limit_type", configuration.text_det_limit_type),
+                ("thresh", configuration.text_det_thresh),
+                ("box_thresh", configuration.text_det_box_thresh),
+                ("unclip_ratio", configuration.text_det_unclip_ratio),
             ) if value is not None
         }
+
+        # 加载三个长期复用的模型并保存批量和置信度设置。
         self._detection = TextDetection(**detection_kwargs, **self._detection_kwargs)
+        self._orientation = TextLineOrientationClassification(**orientation_kwargs)
         self._recognition = TextRecognition(**recognition_kwargs)
-        self._image_batch_size = cfg.image_batch_size
-        self._recognition_batch_size = cfg.recognition_batch_size
+        self._image_batch_size = configuration.image_batch_size
+        self._recognition_batch_size = configuration.recognition_batch_size
+        self._edge_margin_px = edge_margin_px
+        self._orientation_confidence_threshold = (
+            configuration.orientation_confidence_threshold
+        )
 
     @staticmethod
     def _payload_from_result(result: Any) -> dict:
@@ -190,10 +225,30 @@ class PaddleOCRBackend:
         Returns:
             list[TextRegion]  # 当前图片批次内按图片和行顺序排列的区域
         """
-        kwargs = {"input": images, "batch_size": self._image_batch_size, **self._detection_kwargs}
+        # 在右侧和底部补齐本批图片，裁剪仍使用未补齐的原始增强图。
+        target_height = max(image.shape[0] for image in images)
+        target_width = max(image.shape[1] for image in images)
+        detection_images = [
+            cv2.copyMakeBorder(
+                image, 0, target_height - image.shape[0],
+                0, target_width - image.shape[1], cv2.BORDER_CONSTANT,
+            )
+            if image.shape[:2] != (target_height, target_width) else image
+            for image in images
+        ]
+        kwargs = {
+            "input": detection_images,
+            "batch_size": self._image_batch_size,
+            **self._detection_kwargs,
+        }
         detection_results = list(self._detection.predict(**kwargs))
         if len(detection_results) != len(images):
-            raise RuntimeError(f"PaddleOCR 检测返回图片数量不一致：输入 {len(images)} 张，输出 {len(detection_results)} 张")
+            raise RuntimeError(
+                f"PaddleOCR 检测返回图片数量不一致：输入 {len(images)} 张，"
+                f"输出 {len(detection_results)} 张"
+            )
+
+        # 按官方文字框顺序裁剪本批图片的全部文字区域。
         regions: list[TextRegion] = []
         for image_index, result in enumerate(detection_results):
             payload = self._payload_from_result(result)
@@ -204,21 +259,37 @@ class PaddleOCRBackend:
                     regions.append(TextRegion(image_index, line_index, polygon, crop))
         return regions
 
-    def _recognize_regions(self, regions: list[TextRegion]) -> list[tuple[str, float]]:
+    def _recognize_regions(
+        self, regions: list[TextRegion], direction: int = 0
+    ) -> list[tuple[str, float]]:
         """把当前图片批次的全部文字区域交给官方识别模块分批推理。
 
         Args:
             regions: 当前图片批次收集的文字区域。
+            direction: 本周期已确认的文字方向，180 时只旋转文字裁剪图。
 
         Returns:
             list[tuple[str, float]]  # 与 regions 顺序一致的文字和置信度
         """
         if not regions:
             return []
-        results = list(self._recognition.predict(input=[region.image for region in regions],
-                                                 batch_size=self._recognition_batch_size))
+
+        # 按周期方向处理全部文字裁剪图，保持检测框和区域顺序不变。
+        recognition_images = [
+            cv2.rotate(region.image, cv2.ROTATE_180)
+            if direction == 180 else region.image
+            for region in regions
+        ]
+        results = list(self._recognition.predict(
+            input=recognition_images, batch_size=self._recognition_batch_size
+        ))
         if len(results) != len(regions):
-            raise RuntimeError(f"PaddleOCR 识别返回区域数量不一致：输入 {len(regions)} 个，输出 {len(results)} 个")
+            raise RuntimeError(
+                f"PaddleOCR 识别返回区域数量不一致：输入 {len(regions)} 个，"
+                f"输出 {len(results)} 个"
+            )
+
+        # 按区域顺序提取识别文字和置信度。
         recognized: list[tuple[str, float]] = []
         for result in results:
             payload = self._payload_from_result(result)
@@ -233,30 +304,176 @@ class PaddleOCRBackend:
             recognized.append((str(text), float(score)))
         return recognized
 
+    def _select_orientation_regions(
+        self, regions: list[TextRegion], images: list[np.ndarray]
+    ) -> list[TextRegion]:
+        """按横向长度和边界位置安排有效方向候选。
+
+        Args:
+            regions: 裁剪阶段已保留的全部有效文字区域。
+            images: 按全周期索引排列的原始增强图片。
+
+        Returns:
+            list[TextRegion]: 按优先级排序的候选，不限制来源图片。
+        """
+        # 读取真实 ROI 边界，标记贴边候选并保留所有有效裁剪图。
+        ranked_regions = []
+        for region in regions:
+            height, width = region.image.shape[:2]
+            source_height, source_width = images[region.image_index].shape[:2]
+            left, top = np.min(region.polygon, axis=0)
+            right, bottom = np.max(region.polygon, axis=0)
+            touches_edge = (
+                left <= self._edge_margin_px
+                or top <= self._edge_margin_px
+                or right >= source_width - self._edge_margin_px
+                or bottom >= source_height - self._edge_margin_px
+            )
+            priority = (height > width, touches_edge, -width, -height)
+            ranked_regions.append((priority, region))
+
+        # 直接按候选优先级排序，首次选框和补判共用此顺序。
+        return [
+            region
+            for priority, region in sorted(ranked_regions, key=lambda item: item[0])
+        ]
+
+    def _classify_orientation(self, regions: list[TextRegion]) -> list[int]:
+        """批量分类文字方向，仅返回达到置信度阈值的方向。
+
+        Args:
+            regions: 本轮选择的一到两个新文字区域。
+
+        Returns:
+            list[int]: 可靠判断的角度，每项为 0 或 180。
+        """
+        results = list(self._orientation.predict(
+            input=[region.image for region in regions], batch_size=len(regions)
+        ))
+        if len(results) != len(regions):
+            raise RuntimeError("PaddleOCR 方向分类返回区域数量不一致")
+
+        # 按官方标签读取每个样本的方向和置信度。
+        direction_labels = {
+            "0_degree": 0,
+            "180_degree": 180,
+        }
+        reliable_directions = []
+        for result in results:
+            payload = self._payload_from_result(result)
+            label = payload["label_names"][0]
+            score = round(float(payload["scores"][0]), 5)
+            if label not in direction_labels or not 0 <= score <= 1:
+                raise RuntimeError("PaddleOCR 方向分类结果格式错误")
+            if score >= self._orientation_confidence_threshold:
+                reliable_directions.append(direction_labels[label])
+        return reliable_directions
+
+    def predict_cycle(self, images: list[np.ndarray]) -> list[list[OCRLine]]:
+        """检测本周期全部图片，确认统一方向后按原批次执行识别。
+
+        Args:
+            images: 本周期按帧顺序排列的增强图片。
+
+        Returns:
+            list[list[OCRLine]]: 与输入图片一一对应的文字行。
+            方向无法确定时抛出 TextOrientationUnknownError。
+        """
+        # 为本次调用建立独立的方向判断和耗时统计。
+        direction = None
+        classification_call_count = 0
+        classification_elapsed_ms = 0.0
+        detected_batches = []
+        all_regions = []
+        try:
+            if not images:
+                return []
+
+            # 按现有图片批大小检测一次，保存裁剪图和全周期图片索引。
+            for batch_start in range(0, len(images), self._image_batch_size):
+                batch = images[batch_start:batch_start + self._image_batch_size]
+                regions = [
+                    replace(region, image_index=region.image_index + batch_start)
+                    for region in self._detect_regions(batch)
+                ]
+                detected_batches.append(regions)
+                all_regions.extend(regions)
+
+            # 首次选取两个有效区域，不足两个时直接进入人工复核。
+            candidates = self._select_orientation_regions(all_regions, images)
+            if len(candidates) < 2:
+                raise TextOrientationUnknownError("无法确定文字方向。")
+            selected_regions = candidates[:2]
+            classification_started_at = perf_counter()
+            classification_call_count += 1
+            try:
+                reliable_directions = self._classify_orientation(selected_regions)
+            finally:
+                classification_elapsed_ms += (
+                    perf_counter() - classification_started_at
+                ) * 1000
+
+            # 任意两个可靠方向相反时直接进入人工复核。
+            if len(set(reliable_directions)) > 1:
+                raise TextOrientationUnknownError("无法确定文字方向。")
+
+            # 按缺少的可靠判断数量补充新区域，最多再调用一次 CLS。
+            if len(reliable_directions) < 2:
+                supplemental_count = 2 - len(reliable_directions)
+                supplemental_regions = candidates[2:2 + supplemental_count]
+                if len(supplemental_regions) < supplemental_count:
+                    raise TextOrientationUnknownError("无法确定文字方向。")
+                classification_started_at = perf_counter()
+                classification_call_count += 1
+                try:
+                    reliable_directions.extend(
+                        self._classify_orientation(supplemental_regions)
+                    )
+                finally:
+                    classification_elapsed_ms += (
+                        perf_counter() - classification_started_at
+                    ) * 1000
+
+            # 至少两个可靠判断一致且没有可靠冲突时确认周期方向。
+            if len(reliable_directions) < 2 or len(set(reliable_directions)) != 1:
+                raise TextOrientationUnknownError("无法确定文字方向。")
+            direction = reliable_directions[0]
+
+            # 统一裁剪图方向后按原检测批次识别，保留原始框坐标。
+            output: list[list[OCRLine]] = [[] for _ in images]
+            for regions in detected_batches:
+                recognized = self._recognize_regions(regions, direction)
+                for region, (text, score) in zip(regions, recognized):
+                    output[region.image_index].append(OCRLine(
+                        text=text,
+                        bbox=[
+                            int(np.min(region.polygon[:, 0])),
+                            int(np.min(region.polygon[:, 1])),
+                            int(np.max(region.polygon[:, 0])),
+                            int(np.max(region.polygon[:, 1])),
+                        ],
+                        confidence=score,
+                    ))
+            return output
+        finally:
+            # 汇总本周期的方向分类次数、最终方向和累计耗时。
+            logger.debug(
+                "OCR周期方向判断 cls_calls=%s direction=%s cls_elapsed_ms=%.3f",
+                classification_call_count,
+                direction if direction is not None else "unknown",
+                classification_elapsed_ms,
+            )
+
     def predict_batch(self, images: list[np.ndarray]) -> list[list[OCRLine]]:
-        """跨图片收集文字区域并返回每张图片的 OCR 文字行。
+        """将直接传入的一批图片作为独立请求完成方向判断和识别。
 
         Args:
             images: 已完成 ROI 裁剪和预处理的图片列表。
 
         Returns:
-            list[list[OCRLine]]  # 每个内层列表对应一张输入图片
+            list[list[OCRLine]]: 与输入图片一一对应的文字行。
         """
-        if not images:
-            return []
-        regions = self._detect_regions(images)
-        recognized = self._recognize_regions(regions)
-        output: list[list[OCRLine]] = [[] for _ in images]
-        for region, (text, score) in zip(regions, recognized):
-            output[region.image_index].append(OCRLine(
-                text=text,
-                bbox=[int(np.min(region.polygon[:, 0])), int(np.min(region.polygon[:, 1])),
-                      int(np.max(region.polygon[:, 0])), int(np.max(region.polygon[:, 1]))],
-                confidence=score,
-            ))
-        logger.debug("OCR跨图片批量识别完成 image_count=%s region_count=%s recognition_batch_size=%s",
-                     len(images), len(regions), self._recognition_batch_size)
-        return output
+        return self.predict_cycle(images)
 
     def predict(self, image: np.ndarray) -> list[OCRLine]:
         """识别单张图片并返回文字行。

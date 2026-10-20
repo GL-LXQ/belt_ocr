@@ -35,11 +35,28 @@ class FakeRecognition:
                 for index, _ in enumerate(input)]
 
 
+class FakeOrientation:
+    """为批量方向判断返回一致的正向结果。"""
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+
+    def predict(self, *, input, batch_size):
+        return [
+            {
+                "label_names": ["0_degree"],
+                "scores": [0.99],
+            }
+            for image in input
+        ]
+
+
 def test_predict_batch_merges_regions_across_images(monkeypatch):
     FakeDetection.calls.clear()
     FakeRecognition.calls.clear()
     monkeypatch.setitem(sys.modules, "paddleocr", types.SimpleNamespace(
         TextDetection=FakeDetection,
+        TextLineOrientationClassification=FakeOrientation,
         TextRecognition=FakeRecognition,
     ))
     backend = PaddleOCRBackend(OCRConfig(image_batch_size=8, recognition_batch_size=8))
