@@ -304,7 +304,7 @@ describe('系统配置分区布局', () => {
       machines[0]!.machine_name,
     )
     expect(wrapper.get('.channel-list .el-form-item').find('small').exists()).toBe(false)
-    expect(wrapper.text()).toContain('保留绑定 · 机器 88')
+    expect(wrapper.text()).toContain('绑定 · 机器 88')
     expect(wrapper.get<HTMLInputElement>('[aria-label="机器 1 DI 通道"]').element.value).toBe('0')
     expect(wrapper.get<HTMLInputElement>('[aria-label="机器 2 DI 通道"]').element.value).toBe('')
     expect(wrapper.get<HTMLInputElement>('[aria-label="机器 88 DI 通道"]').element.value).toBe('7')

@@ -663,7 +663,7 @@ onActivated(() => {
                 :key="machineId"
                 :label="
                   machines.find((machine) => String(machine.id) === machineId)?.machine_name ||
-                  `保留绑定 · 机器 ${machineId}`
+                  `绑定 · 机器 ${machineId}`
                 "
                 :error="
                   fieldError === `io_machine_channels.${machineId}`
@@ -922,10 +922,14 @@ onActivated(() => {
   overflow-wrap: anywhere;
   resize: none;
 }
+/* 机器通道统一使用网格行间距。 */
 .channel-list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 0 32px;
+  gap: 16px 32px;
+}
+.channel-list :deep(.el-form-item) {
+  margin-bottom: 0;
 }
 .readonly-section {
   padding: 0 18px;
