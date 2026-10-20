@@ -381,13 +381,58 @@ class SystemRuntime:
 
             # 记录本次运行加载的启用机器。
             logger.debug(
-                "已加载启用机器，共 %s 台：%s",
+                "启用机器%s台：%s",
                 len(self.machines),
-                ",".join(
-                    f"{machine.machine_config.machine_name}(machine_id={machine.machine_config.machine_id})"
+                "、".join(
+                    machine.machine_config.machine_name
                     for machine in self.machines.values()
                 ),
             )
+
+            # 整理本次监测共用的相机图像参数。
+            camera_configuration_details = [
+                self.config.camera_pixel_format or "像素格式沿用设备设置",
+                "曝光沿用设备设置"
+                if self.config.camera_exposure_time_us is None
+                else f"曝光{self.config.camera_exposure_time_us:g}μs",
+                "增益沿用设备设置"
+                if self.config.camera_gain is None
+                else f"增益{self.config.camera_gain:g}",
+            ]
+
+            # 只记录参与本次采集控制的帧率和停止参数。
+            camera_configuration_details.append(
+                f"帧率限制{self.config.camera_frame_rate_fps:g}FPS"
+                if self.config.camera_frame_rate_enabled
+                else "帧率限制关闭"
+            )
+            camera_configuration_details.append(
+                f"时间模式{self.config.capture_window_ms}ms"
+                if self.config.capture_stop_mode == "duration"
+                else f"帧数模式目标{self.config.capture_target_frame_count}帧"
+            )
+
+            # 补充采集超时、启动延迟和单次取帧超时。
+            camera_configuration_details.extend([
+                f"采集超时{self.config.capture_timeout_ms}ms",
+                f"启动延迟{self.config.capture_start_delay_ms}ms",
+                f"取帧超时{self.config.camera_timeout_ms}ms",
+            ])
+
+            # 补充已配置的相机输出线路和频闪参数。
+            for parameter_name, parameter_value in (
+                ("输出线", self.config.camera_line_selector),
+                ("线路模式", self.config.camera_line_mode),
+                ("信号源", self.config.camera_line_source),
+                ("频闪启用", self.config.camera_strobe_enabled),
+            ):
+                if parameter_value is not None:
+                    camera_configuration_details.append(
+                        f"{parameter_name}{parameter_value}"
+                    )
+
+            # 统一输出本次生效的公共相机配置。
+            logger.debug("相机配置：%s", "，".join(camera_configuration_details))
 
             # 校验当前启用机器的串口和 DI 通道绑定。
             self.validate_io_configuration()
@@ -396,6 +441,9 @@ class SystemRuntime:
             serial_port = self.config.modbus_serial_port
             if serial_port is None:
                 raise ValueError("未配置 Modbus RTU 串口。")
+
+            # 标记本次监测进入相机连接阶段。
+            logger.debug("──────── 相机连接 ────────")
 
             # 加载相机驱动。
             self.camera_sdk = load_mvs_sdk(self.config.mvs_development_directory, self.config.mvs_dll_directory)
@@ -462,30 +510,6 @@ class SystemRuntime:
                     machine_config.camera_serial,
                 )
 
-                # 记录本次监测使用的相机配置值。
-                logger.debug(
-                    "相机配置值 machine_id=%s，相机序列号：%s，像素格式：%s，曝光 %s μs，增益 %s，"
-                    "输出线：%s，模式：%s，信号源：%s，闪光灯启用：%s，帧率控制启用：%s，"
-                    "目标帧率 %s FPS，时间模式采集时长 %s ms，启动拍照延迟 %s ms，"
-                    "停止模式：%s，目标帧数 %s，采集超时 %s ms",
-                    machine_config.machine_id,
-                    machine_config.camera_serial,
-                    machine_config.camera_pixel_format,
-                    machine_config.camera_exposure_time_us,
-                    machine_config.camera_gain,
-                    machine_config.camera_line_selector,
-                    machine_config.camera_line_mode,
-                    machine_config.camera_line_source,
-                    machine_config.camera_strobe_enabled,
-                    machine_config.camera_frame_rate_enabled,
-                    machine_config.camera_frame_rate_fps,
-                    self.config.capture_window_ms,
-                    self.config.capture_start_delay_ms,
-                    self.config.capture_stop_mode,
-                    self.config.capture_target_frame_count,
-                    self.config.capture_timeout_ms,
-                )
-
                 # 打开成功时通知界面相机已连接。
                 if notify_camera_state is not None:
                     notify_camera_state(machine_config.machine_id, "相机已连接", "IO、频率仪尚未接入")
@@ -512,6 +536,7 @@ class SystemRuntime:
                 audit_task.add_done_callback(machine.handle_background_audit_finished)
 
             # 等待全部 OCR Worker 完成模型初始化。
+            logger.debug("──────── OCR 模型初始化 ────────", extra={"log_scope": "OCR"})
             logger.debug("开始初始化OCR Worker进程池", extra={"log_scope": "OCR"})
             await self.text_recognizer.initialize_async()
 
@@ -522,6 +547,9 @@ class SystemRuntime:
             # 收到停止请求或已安排资源清理时结束启动。
             if self.stop_requested.is_set() or self.shutdown_task is not None:
                 raise OcrAbortedError("监测启动已取消")
+
+            # 标记本次监测进入 IO 初始化阶段。
+            logger.debug("──────── IO 初始化与监测就绪 ────────", extra={"log_scope": "IO"})
 
             # 创建本次监测使用的 Modbus 客户端。
             self.modbus_client = ModbusClient(
@@ -608,8 +636,11 @@ class SystemRuntime:
             for machine in self.machines.values():
                 machine.notify_overall_status()
 
+            # 统一记录本次监测的频率数据来源。
+            logger.info("频率来源：模拟读数，未接入真实频率仪")
+
             # 记录 Runtime 已正式启动并开放现场信号入口。
-            logger.info("监测系统启动完成，启用 %s 台机器，IO端口：%s", len(self.machines), serial_port)
+            logger.info("监测系统启动完成，启用%s台机器，IO端口：%s", len(self.machines), serial_port)
         except OcrAbortedError:
             # 主动停止初始化不登记模型故障。
             await self.stop()

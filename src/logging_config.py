@@ -645,7 +645,8 @@ def configure_runtime_logging(
             and not runtime_handler._stopped
         ):
             queue_level = logging.DEBUG if debug_enabled else normalized_level
-            runtime_handler.setLevel(normalized_level)
+            # 正式文件保持 INFO 下限，详细文件单独接收 DEBUG。
+            runtime_handler.setLevel(max(logging.INFO, normalized_level))
             runtime_handler._queue_handler.setLevel(queue_level)
             for detail_handler in runtime_handler._managed_file_handlers[1:]:
                 for log_filter in detail_handler.filters:

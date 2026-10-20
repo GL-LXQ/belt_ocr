@@ -1,16 +1,12 @@
 """为当前周期生成模拟频率读数并发送事件。"""
 
 import asyncio
-import logging
 import math
 import random
 
 from src.config_util import MachineConfig, AppConfig
 from src.enums import EventType
 from src.models import FrequencyMeasurement, RuntimeEvent, PublishEvent
-
-
-logger = logging.getLogger(__name__)
 
 
 class FrequencyAdapter:
@@ -51,12 +47,6 @@ class FrequencyAdapter:
             返回示例：
                 None  # 持续发送 FrequencyMeasured 事件，直到任务取消
         """
-        # 记录本次监测的频率数据来源。
-        logger.info(
-            "频率来源：模拟读数，未接入真实频率仪",
-            extra={"machine_id": self.machine.machine_id},
-        )
-
         # 保存当前读取周期和已发送的读数数量。
         reading_cycle_id: str | None = None
         readings_sent = 0

@@ -101,7 +101,7 @@ class ModbusClient:
             return False
 
         # 记录连接成功的串口名称。
-        logger.debug("Modbus串口连接成功，端口：%s，设备地址：%s", self.serial_port, self.unit_id)
+        logger.debug("Modbus连接成功，%s，设备地址%s", self.serial_port, self.unit_id)
         return True
 
     async def disconnect(self) -> None:

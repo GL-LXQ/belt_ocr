@@ -547,24 +547,29 @@ class RuntimeHost:
         runtime = None
         runtime_cycles: OrderedDict[str, dict] = OrderedDict()
         try:
+            # 标记本次监测开始读取系统配置。
+            logger.debug("──────── 系统初始化 ────────")
+
             # 读取机器配置并发布初始展示状态。
             rows = self.machine_reader()["machines"]
             machine_states = {machine["id"]: machine for machine in self.prepare_machine_states(rows)}
             self.loop.call_soon_threadsafe(self.receive_runtime_snapshot, deepcopy(list(machine_states.values())), [])
 
-            # 读取运行配置并创建监测对象。
+            # 读取本次监测的运行配置。
             configuration = self.configuration_loader(self.configuration_directory)
-            logger.info(
-                "本次监测加载配置目录=%s，曝光=%s μs，增益=%s，Modbus=%s/%s/%s，OCR期限=%s ms，周期期限=%s ms",
+
+            # 记录配置来源、Modbus 连接参数和运行期限。
+            logger.debug(
+                "配置目录：%s，Modbus：%s/%s/%s，OCR期限%sms，周期期限%sms",
                 self.configuration_directory,
-                configuration.camera_exposure_time_us,
-                configuration.camera_gain,
                 configuration.modbus_serial_port,
                 configuration.modbus_baudrate,
                 configuration.modbus_unit_id,
                 configuration.ocr_result_timeout_ms,
                 configuration.max_cycle_open_ms,
             )
+
+            # 使用本次配置创建监测对象。
             runtime = self.runtime_factory(
                 configuration,
                 configuration_directory=self.configuration_directory,

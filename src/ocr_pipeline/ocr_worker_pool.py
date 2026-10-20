@@ -98,13 +98,8 @@ class OcrWorkerPool:
             self.request_abort()
             raise
 
-        # 输出模型就绪状态，进程编号放入详细日志。
+        # 输出所有模型的就绪状态和 Worker 数量。
         logger.info("模型已就绪，Worker数量%s", len(self.workers), extra={"log_scope": "OCR"})
-        logger.debug(
-            "Worker进程：%s",
-            "、".join(str(worker.process_id) for worker in self.workers),
-            extra={"log_scope": "OCR"},
-        )
 
     async def initialize_async(self):
         """通过各 Worker 的实际操作入口依次等待全部模型就绪。
@@ -122,13 +117,8 @@ class OcrWorkerPool:
             self.request_abort()
             raise
 
-        # 输出模型就绪状态，进程编号放入详细日志。
+        # 输出所有模型的就绪状态和 Worker 数量。
         logger.info("模型已就绪，Worker数量%s", len(self.workers), extra={"log_scope": "OCR"})
-        logger.debug(
-            "Worker进程：%s",
-            "、".join(str(worker.process_id) for worker in self.workers),
-            extra={"log_scope": "OCR"},
-        )
 
     @asynccontextmanager
     async def acquire(self):

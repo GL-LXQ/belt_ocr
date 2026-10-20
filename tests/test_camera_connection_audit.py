@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import sqlite3
 import threading
 from collections import OrderedDict
@@ -14,10 +15,11 @@ from src.api.abnormal_event_routes import create_abnormal_event_router
 from src.config_util import AppConfig
 from src.database import initialize_database_schema
 from src.enums import AbnormalHandlingStatus
-from src.exceptions import MvsError
+from src.exceptions import MvsError, OcrProcessError
 from src.modbus_client import ModbusClient
 from src.repo.machine_repo import MachineRepo
 from src.runtime import system_runtime as system_runtime_module
+from src.runtime import runtime_host as runtime_host_module
 from src.runtime.hardware_lock import HardwareOwnershipLock
 from src.runtime.runtime_host import RuntimeHost
 from src.service.abnormal_event_service import AbnormalEventService
@@ -270,16 +272,27 @@ def camera_environment(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("frame_rate_enabled", [False, True])
+@pytest.mark.parametrize("capture_stop_mode", ["duration", "frames"])
 async def test_three_machines_apply_common_frame_rate_configuration(
-    camera_environment, frame_rate_enabled
+    camera_environment, frame_rate_enabled, capture_stop_mode, caplog
 ):
-    """验证三台机器打开相机时收到相同的公共帧率开关和目标值。"""
+    """验证公共相机参数实际生效，日志只记录当前启用的采集控制。"""
     # 配置公共帧率，并保留三台启用机器。
+    caplog.set_level(logging.DEBUG)
     configuration, camera_sdk = camera_environment
     configuration = replace(
         configuration,
+        camera_pixel_format="Mono8",
+        camera_exposure_time_us=86.5,
+        camera_gain=2.5,
         camera_frame_rate_enabled=frame_rate_enabled,
         camera_frame_rate_fps=125.5,
+        capture_stop_mode=capture_stop_mode,
+        capture_window_ms=2300,
+        capture_target_frame_count=247,
+        capture_timeout_ms=5300,
+        capture_start_delay_ms=1700,
+        camera_timeout_ms=75,
     )
     MachineRepo(configuration.database_path).soft_delete(4)
     runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
@@ -297,6 +310,34 @@ async def test_three_machines_apply_common_frame_rate_configuration(
             machine_configuration = machine.machine_config
             assert machine_configuration.camera_frame_rate_enabled is frame_rate_enabled
             assert machine_configuration.camera_frame_rate_fps == 125.5
+
+        # 公共相机配置只输出一条，并保留实际生效的公共值。
+        configuration_messages = [
+            record.getMessage() for record in caplog.records
+            if record.getMessage().startswith("相机配置：")
+        ]
+        assert len(configuration_messages) == 1
+        configuration_message = configuration_messages[0]
+        for expected_value in (
+            "Mono8", "曝光86.5μs", "增益2.5", "采集超时5300ms",
+            "启动延迟1700ms", "取帧超时75ms",
+        ):
+            assert expected_value in configuration_message
+
+        # 停止模式只显示参与本次停止判断的控制参数。
+        if capture_stop_mode == "duration":
+            assert "时间模式2300ms" in configuration_message
+            assert "247" not in configuration_message
+        else:
+            assert "帧数模式目标247帧" in configuration_message
+            assert "2300" not in configuration_message
+
+        # 关闭帧率限制时隐藏保存的目标帧率。
+        if frame_rate_enabled:
+            assert "帧率限制125.5FPS" in configuration_message
+        else:
+            assert "帧率限制关闭" in configuration_message
+            assert "125.5" not in configuration_message
     finally:
         await runtime.stop()
 
@@ -304,9 +345,10 @@ async def test_three_machines_apply_common_frame_rate_configuration(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failed_serials", [set(), {"CAM2"}, {"CAM2", "CAM3"}])
 async def test_camera_connections_save_one_pending_event_per_failed_machine(
-    camera_environment, failed_serials
+    camera_environment, failed_serials, caplog
 ):
     """验证成功相机继续监测，每台失败相机只保存一条待处理异常。"""
+    caplog.set_level(logging.DEBUG)
     configuration, camera_sdk = camera_environment
     camera_sdk.failed_serials = failed_serials
     runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
@@ -345,13 +387,32 @@ async def test_camera_connections_save_one_pending_event_per_failed_machine(
             assert event["handling_status"] == "pending"
             assert f"相机序列号：{camera_serial}" in event["detail"]
             assert f"未找到相机：{camera_serial}" in event["detail"]
+
+        # 部分相机失败仍进入后续阶段，每台相机保留独立连接结果。
+        messages = [record.getMessage() for record in caplog.records]
+        assert [message for message in messages if message.startswith("────────")] == [
+            "──────── 相机连接 ────────",
+            "──────── OCR 模型初始化 ────────",
+            "──────── IO 初始化与监测就绪 ────────",
+        ]
+        for serial_number in camera_sdk.opened_serials:
+            connection_result = "失败" if serial_number in failed_serials else "成功"
+            matching_messages = [
+                message for message in messages
+                if message.startswith(f"相机连接{connection_result}")
+                and f"相机序列号：{serial_number}" in message
+            ]
+            assert len(matching_messages) == 1
     finally:
         await runtime.stop()
 
 
 @pytest.mark.asyncio
-async def test_all_camera_failures_only_save_system_startup_event(camera_environment):
+async def test_all_camera_failures_only_save_system_startup_event(
+    camera_environment, caplog
+):
     """验证所有相机失败时只保存系统级启动失败。"""
+    caplog.set_level(logging.DEBUG)
     configuration, camera_sdk = camera_environment
     camera_sdk.failed_serials = {f"CAM{number}" for number in range(1, 5)}
     runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
@@ -366,6 +427,15 @@ async def test_all_camera_failures_only_save_system_startup_event(camera_environ
     assert events[0]["reason"] == "所有启用机器的相机均连接失败"
     assert events[0]["machine_id"] == "" and events[0]["cycle_id"] is None
     assert runtime.database.anchor_connection is None
+
+    # 相机阶段失败时保留原始原因，不输出未进入阶段的分隔符。
+    messages = [record.getMessage() for record in caplog.records]
+    assert [message for message in messages if message.startswith("────────")] == [
+        "──────── 相机连接 ────────",
+    ]
+    assert sum(message.startswith("相机连接失败") for message in messages) == 4
+    assert "监测系统初始化失败，原因：所有启用机器的相机均连接失败" in messages
+    assert not any(message.startswith("频率来源：") for message in messages)
 
 
 @pytest.mark.asyncio
@@ -487,5 +557,270 @@ async def test_camera_history_and_state_survive_handling_snapshots_and_restart(
         assert runtime.machines["2"].camera.available
         assert service.get_event(event_id)["event"]["handling_status"] == "handled"
         assert service.list_events(page=1)["total"] == 2
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_monitoring_restart_logs_four_phases_and_one_frequency_source(
+    camera_environment, tmp_path, monkeypatch, caplog
+):
+    """验证宿主重复启动均按业务阶段记录日志，公共信息每次只输出一次。"""
+    # 使用真实宿主和运行对象，替换现场设备锁。
+    caplog.set_level(logging.DEBUG)
+    configuration, camera_sdk = camera_environment
+    repository = MachineRepo(configuration.database_path)
+    created_runtimes = []
+    monkeypatch.setattr(runtime_host_module, "HardwareOwnershipLock", FakeOwnershipLock)
+
+    # 通过模拟传输运行真实 Modbus 连接和首读流程。
+    response = SimpleNamespace(bits=[False] * 4, isError=lambda: False)
+    transport = SimpleNamespace(
+        connect=AsyncMock(),
+        read_discrete_inputs=AsyncMock(return_value=response),
+        close=Mock(),
+        connected=True,
+    )
+    monkeypatch.setattr(system_runtime_module, "ModbusClient", ModbusClient)
+    monkeypatch.setattr(ModbusClient, "_create_client", lambda client: transport)
+
+    # 每次创建新的运行对象。
+    def create_runtime(configuration, **arguments):
+        runtime = system_runtime_module.SystemRuntime(configuration, **arguments)
+        runtime.run_worker = Mock(wraps=runtime.run_worker)
+        created_runtimes.append(runtime)
+        return runtime
+
+    host = RuntimeHost(
+        tmp_path,
+        lambda: {"machines": repository.list_all()},
+        runtime_factory=create_runtime,
+        configuration_loader=lambda directory: configuration,
+    )
+    host.loop = asyncio.get_running_loop()
+
+    # 宿主确认启动成功后请求停止，结束持续监测循环。
+    monkeypatch.setattr(host, "mark_running", host.stop_requested.set)
+    expected_phases = [
+        "──────── 系统初始化 ────────",
+        "──────── 相机连接 ────────",
+        "──────── OCR 模型初始化 ────────",
+        "──────── IO 初始化与监测就绪 ────────",
+    ]
+
+    for startup_number in range(2):
+        # 重复启动前清除宿主停止标志，记录本次启动的日志范围。
+        host.stop_requested.clear()
+        first_record = len(caplog.records)
+        await host.run_runtime()
+        records = caplog.records[first_record:]
+        messages = [record.getMessage() for record in records]
+
+        # 四个阶段按实际进入顺序各输出一次，均使用 DEBUG。
+        phase_records = [
+            record for record in records
+            if record.getMessage().startswith("────────")
+        ]
+        assert [record.getMessage() for record in phase_records] == expected_phases
+        assert all(record.levelno == logging.DEBUG for record in phase_records)
+        assert messages.index(expected_phases[0]) < messages.index("监测系统开始启动")
+        assert messages.index(expected_phases[1]) < next(
+            index for index, message in enumerate(messages)
+            if message.startswith("相机连接成功")
+        )
+        assert messages.index(expected_phases[2]) < messages.index(
+            "开始初始化OCR Worker进程池"
+        )
+        assert messages.index(expected_phases[3]) < messages.index(
+            "Modbus连接成功，COM3，设备地址1"
+        )
+
+        # 机器名单、公共配置和频率来源按本次监测统一记录。
+        assert "启用机器4台：测试机器1、测试机器2、测试机器3、测试机器4" in messages
+        assert sum(message.startswith("相机配置：") for message in messages) == 1
+        frequency_source = "频率来源：模拟读数，未接入真实频率仪"
+        assert messages.count(frequency_source) == 1
+        completion_index = next(
+            index for index, message in enumerate(messages)
+            if message.startswith("监测系统启动完成")
+        )
+        assert messages.index(frequency_source) < completion_index
+
+        # 本次监测已经完成正常资源释放，没有现场周期被触发。
+        runtime = created_runtimes[startup_number]
+        assert runtime.has_started and runtime.failure is None
+        assert runtime.database.anchor_connection is None
+        assert not runtime.worker_tasks
+        assert all(not machine.cycle_contexts for machine in runtime.machines.values())
+
+        # 监听任务继续按原有顺序创建。
+        expected_workers = ["Modbus IO监听"]
+        for machine in runtime.machines.values():
+            machine_name = machine.machine_config.machine_name
+            expected_workers.extend([
+                f"{machine_name} 事件处理", f"{machine_name} 频率监听",
+            ])
+        assert [
+            arguments.args[0] for arguments in runtime.run_worker.call_args_list
+        ] == expected_workers
+
+    # 两次启动分别连接并关闭设备，不复用上一轮运行对象。
+    assert len(created_runtimes) == 2
+    assert created_runtimes[0] is not created_runtimes[1]
+    assert camera_sdk.opened_serials == ["CAM1", "CAM2", "CAM3", "CAM4"] * 2
+    assert transport.connect.await_count == 2
+    assert transport.close.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_configuration_load_failure_logs_only_system_initialization_phase(
+    camera_environment, tmp_path, monkeypatch, caplog
+):
+    """验证配置读取失败时已经记录系统阶段，不创建运行对象或进入设备阶段。"""
+    # 准备配置读取故障和设备锁观察点。
+    caplog.set_level(logging.DEBUG)
+    configuration, camera_sdk = camera_environment
+    repository = MachineRepo(configuration.database_path)
+    ownership_lock = Mock(spec=FakeOwnershipLock)
+    monkeypatch.setattr(
+        runtime_host_module, "HardwareOwnershipLock", lambda: ownership_lock
+    )
+    configuration_error = ValueError("模拟配置加载失败")
+    runtime_factory = Mock()
+
+    # 配置读取入口确认系统阶段已经开始。
+    def load_failing_configuration(directory):
+        messages = [record.getMessage() for record in caplog.records]
+        assert messages == ["──────── 系统初始化 ────────"]
+        raise configuration_error
+
+    host = RuntimeHost(
+        tmp_path,
+        lambda: {"machines": repository.list_all()},
+        runtime_factory=runtime_factory,
+        configuration_loader=load_failing_configuration,
+    )
+    host.loop = asyncio.get_running_loop()
+
+    # 失败沿用已有异常契约，设备锁正常释放。
+    with pytest.raises(ValueError) as raised_error:
+        await host.run_runtime()
+    assert raised_error.value is configuration_error
+    runtime_factory.assert_not_called()
+    ownership_lock.acquire.assert_called_once()
+    ownership_lock.release.assert_called_once()
+
+    # 未进入相机、OCR 和 IO 阶段，不输出其分隔符。
+    messages = [record.getMessage() for record in caplog.records]
+    assert messages == ["──────── 系统初始化 ────────"]
+    assert not camera_sdk.opened_serials
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_stage", ["ocr", "io"])
+async def test_startup_failure_logs_only_entered_phases_and_preserves_error(
+    camera_environment, monkeypatch, caplog, failed_stage
+):
+    """验证 OCR 和 IO 初始化失败时保留原故障、阶段边界和资源清理行为。"""
+    # 准备实际运行对象和相机资源关闭观察点。
+    caplog.set_level(logging.DEBUG)
+    configuration, camera_sdk = camera_environment
+    runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
+    close_camera_sdk = Mock(wraps=camera_sdk.close)
+    monkeypatch.setattr(camera_sdk, "close", close_camera_sdk)
+
+    # 在指定阶段抛出外部依赖故障。
+    if failed_stage == "ocr":
+        startup_error = OcrProcessError("模型初始化失败", phase="initialization")
+        monkeypatch.setattr(
+            runtime.text_recognizer,
+            "initialize_async",
+            AsyncMock(side_effect=startup_error),
+        )
+    else:
+        startup_error = ConnectionError("模拟串口连接中断")
+        monkeypatch.setattr(
+            FakeModbusClient,
+            "read_discrete_inputs",
+            AsyncMock(side_effect=startup_error),
+        )
+
+    # 执行真实启动失败处理，并检查已有异常契约。
+    with pytest.raises(RuntimeError) as raised_error:
+        await runtime.start()
+    if failed_stage == "ocr":
+        assert raised_error.value is startup_error
+        assert runtime.modbus_client is None
+    else:
+        assert raised_error.value.__cause__ is startup_error
+        assert str(raised_error.value) == (
+            "监测启动失败：无法读取 IO/DI 状态，请检查 Modbus 连接。"
+        )
+
+    # 只记录已经进入的阶段，失败之后不记录频率来源和启动完成。
+    messages = [record.getMessage() for record in caplog.records]
+    expected_phases = [
+        "──────── 相机连接 ────────",
+        "──────── OCR 模型初始化 ────────",
+    ]
+    if failed_stage == "io":
+        expected_phases.append("──────── IO 初始化与监测就绪 ────────")
+    assert [message for message in messages if message.startswith("────────")] == (
+        expected_phases
+    )
+    assert any(message.startswith("监测系统初始化失败，原因：") for message in messages)
+    assert not any(message.startswith("频率来源：") for message in messages)
+    assert not any(message.startswith("监测系统启动完成") for message in messages)
+
+    # IO 原始异常仍有完整堆栈，后续阶段没有监听任务遗留。
+    if failed_stage == "io":
+        error_records = [
+            record for record in caplog.records
+            if record.getMessage() == "启动时读取 IO/DI 状态失败"
+        ]
+        assert len(error_records) == 1
+        assert error_records[0].exc_info[1] is startup_error
+    assert runtime.failure is raised_error.value
+    assert not runtime.has_started and not runtime.accepting_signals
+    assert not runtime.worker_tasks and not runtime.cleanup_failed
+    assert runtime.database.anchor_connection is None
+    close_camera_sdk.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial_state", [False, True])
+async def test_initial_io_logs_match_closed_or_waiting_for_reset_state(
+    camera_environment, monkeypatch, caplog, initial_state
+):
+    """验证首份 DI 日志与现场开关状态一致，不把开启状态记录为已关闭。"""
+    # 为全部机器提供相同的现场 DI 初始状态。
+    caplog.set_level(logging.DEBUG)
+    configuration, camera_sdk = camera_environment
+    monkeypatch.setattr(
+        FakeModbusClient,
+        "read_discrete_inputs",
+        AsyncMock(return_value=[initial_state] * 4),
+    )
+    runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
+    try:
+        # 启动后按机器身份检查初始状态日志。
+        await runtime.start()
+        initial_records = [
+            record for record in caplog.records
+            if record.getMessage().startswith("IO初始状态正常")
+            or record.getMessage() == "等待现场停止复位"
+        ]
+        assert len(initial_records) == 4
+        assert {record.machine_id for record in initial_records} == {"1", "2", "3", "4"}
+
+        # 开启时保留复位提示，关闭时按通道记录 DEBUG 基线。
+        for record in initial_records:
+            if initial_state:
+                assert record.getMessage() == "等待现场停止复位"
+                assert record.levelno == logging.INFO
+            else:
+                channel = configuration.io_machine_channels[record.machine_id]
+                assert record.getMessage() == f"IO初始状态正常，通道{channel}，已关闭"
+                assert record.levelno == logging.DEBUG
     finally:
         await runtime.stop()

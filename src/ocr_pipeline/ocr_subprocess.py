@@ -323,7 +323,7 @@ class OcrProcess:
                     continue
                 message = self._connection.recv()
                 if isinstance(message, tuple) and len(message) == 2 and message[0] == "initializing":
-                    logger.debug("OCR 子进程初始化阶段 process_id=%s stage=%s", self.process_id, message[1])
+                    logger.debug("Worker %s：%s", self.process_id, message[1])
                     continue
                 break
 
@@ -668,12 +668,11 @@ class OcrProcess:
             self._connection, child_connection = context.Pipe()
             process = context.Process(target=self.worker, args=(child_connection, self.config_path), name="belt-ocr")
             self._process = process
-            logger.debug("开始创建 OCR 子进程 config_path=%s", self.config_path)
             process.start()
             self.process_id = process.pid
             child_connection.close()
             child_connection = None
-            logger.debug("OCR 子进程已启动 process_id=%s", self.process_id)
+            logger.debug("Worker已启动，PID=%s", self.process_id)
 
             # 先将子进程加入 Windows Job，避免父进程退出后遗留 OCR 进程。
             if os.name == "nt":
@@ -684,7 +683,6 @@ class OcrProcess:
             self._raise_if_unavailable()
             self._connection.send(("start",))
             self._transport_ready.set()
-            logger.debug("OCR 子进程已放行模型初始化 process_id=%s", self.process_id)
 
             # 持续检查请求超时和子进程意外退出。
             while not self._abort.is_set() and self.failure is None:

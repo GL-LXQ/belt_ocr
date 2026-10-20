@@ -226,6 +226,67 @@ def test_ordinary_debug_writes_only_to_detail_file(
     assert "后台队列细节" in detail_text
 
 
+@pytest.mark.parametrize("log_level", ["DEBUG", "INFO"])
+@pytest.mark.parametrize("reuse_logging", [False, True])
+def test_startup_stage_debug_separators_follow_log_level_and_file_filter(
+    isolated_root_logger, tmp_path, monkeypatch, capsys, log_level, reuse_logging
+):
+    """验证四个启动阶段分隔符只进入 DEBUG 控制台和详细日志。"""
+    # 清除环境变量，并保存本次使用的业务日志器级别。
+    monkeypatch.delenv("BELTVISION_LOG_LEVEL", raising=False)
+    monkeypatch.delenv("BELTVISION_LOG_DEBUG", raising=False)
+    logger_names = ("src", "src.runtime", "src.runtime.system_runtime")
+    loggers = {name: logging.getLogger(name) for name in logger_names}
+    original_levels = {name: logger.level for name, logger in loggers.items()}
+
+    # 准备四个阶段及真实控制台输出。
+    stage_messages = (
+        ("系统", "──────── 系统初始化 ────────"),
+        ("系统", "──────── 相机连接 ────────"),
+        ("OCR", "──────── OCR 模型初始化 ────────"),
+        ("IO", "──────── IO 初始化与监测就绪 ────────"),
+    )
+    isolated_root_logger.addHandler(logging.StreamHandler())
+    for logger in loggers.values():
+        logger.setLevel(logging.NOTSET)
+
+    try:
+        # 配置真实日志处理器，并覆盖同目录复用的启动方式。
+        runtime_handler = configure_runtime_logging(tmp_path, log_level=log_level)
+        if reuse_logging:
+            reused_handler = configure_runtime_logging(tmp_path, log_level=log_level)
+            assert reused_handler is runtime_handler
+
+        # 按实际阶段顺序输出 DEBUG 分隔符和启动完成信息。
+        logger = loggers["src.runtime.system_runtime"]
+        for log_scope, message in stage_messages:
+            logger.debug(message, extra={"log_scope": log_scope})
+        logger.info("监测系统启动完成")
+    finally:
+        # 排空日志队列并恢复业务日志器级别。
+        close_runtime_logging(tmp_path)
+        for logger_name, original_level in original_levels.items():
+            loggers[logger_name].setLevel(original_level)
+
+    # 读取正式、详细日志和控制台的最终输出。
+    log_name = f"{datetime.now().strftime('%Y-%m-%d')}.log"
+    formal_text = (tmp_path / log_name).read_text(encoding="utf-8")
+    detail_path = tmp_path / "debug" / log_name
+    detail_text = (
+        detail_path.read_text(encoding="utf-8") if detail_path.exists() else ""
+    )
+    console_output = capsys.readouterr().err
+
+    # 逐条核对分隔符的范围、次数和 INFO 文件过滤结果。
+    for log_scope, message in stage_messages:
+        expected_message = f"【{log_scope}】{message}"
+        assert message not in formal_text
+        assert detail_text.count(expected_message) == int(log_level == "DEBUG")
+        assert console_output.count(expected_message) == int(log_level == "DEBUG")
+    assert "监测系统启动完成" in formal_text
+    assert console_output.count("监测系统启动完成") == 1
+
+
 def test_frame_debug_is_independent_from_ordinary_debug(
     isolated_root_logger, tmp_path, monkeypatch
 ):
