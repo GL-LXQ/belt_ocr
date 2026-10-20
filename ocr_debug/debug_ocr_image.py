@@ -39,7 +39,6 @@ from src.ocr_pipeline.image_filters import (
 from src.ocr_pipeline.config import load_config
 from src.ocr_pipeline.ocr_engine import BeltOCREngine
 from src.ocr_pipeline.image_preprocess import prepare_roi
-from src.ocr_pipeline.types import OCRLine
 
 
 SUPPORTED_SUFFIXES = {".bmp", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
@@ -214,25 +213,6 @@ def safe_output_name(name: str) -> str:
     return cleaned or "image"
 
 
-def build_belt_range(engine: BeltOCREngine, image: np.ndarray) -> tuple[int, int]:
-    """按正式业务规则计算边缘筛选的检测行范围。
-
-    Args:
-        engine: 已加载 OCR 配置的引擎。
-        image: 原始图片数组。
-
-    Returns:
-        返回示例：
-            (380, 604)  # 实际传给边缘筛选的行范围
-    """
-    # 正式业务从 ROI 配置得到皮带行范围，范围无效时回退为整幅图片。
-    roi = engine.config.roi
-    belt_y = (roi.y, roi.y + roi.h) if roi.enabled else None
-    if belt_y is None or not 0 <= belt_y[0] < belt_y[1] <= image.shape[0]:
-        return (0, int(image.shape[0]))
-    return belt_y
-
-
 def flatten_result_lines(blocks: list[dict]) -> list[dict]:
     """将现有 OCR 分组结果展开为文字行列表。
 
@@ -245,30 +225,6 @@ def flatten_result_lines(blocks: list[dict]) -> list[dict]:
     """
     # 保留引擎后处理后的文字、置信度和原图坐标。
     return [line for block in blocks for line in block.get("lines", [])]
-
-
-def predict_single_image(engine: BeltOCREngine, image: np.ndarray) -> list[OCRLine]:
-    """通过正式批量入口识别一张已经准备好的图片。
-
-    Args:
-        engine: 已初始化且带有 OCR 后端的引擎。
-        image: 实际交给 OCR 的 BGR 图片数组。
-
-    Returns:
-        返回示例：
-            [OCRLine("ABC", [1, 2, 30, 12], 0.95)]  # 后端返回的原始文字行
-
-    Raises:
-        RuntimeError: 后端缺少批量预测接口或返回数量不一致时抛出。
-    """
-    # 调试工具按正式 Worker 的批量入口传入单张图片列表。
-    predict_batch = getattr(engine.backend, "predict_batch", None)
-    if not callable(predict_batch):
-        raise RuntimeError("OCR 后端缺少 predict_batch 接口")
-    results = list(predict_batch([image]))
-    if len(results) != 1:
-        raise RuntimeError(f"OCR 后端返回图片数量不一致: {len(results)}")
-    return list(results[0])
 
 
 def clear_result_directory(output_directory: Path) -> None:
@@ -424,22 +380,19 @@ def save_step(
     )
 
 
-def debug_single_image(
+def prepare_debug_image(
     image_path: Path,
     engine: BeltOCREngine,
     output_directory: Path,
     image_index: int,
-    *,
-    defer_ocr: bool = False,
 ) -> dict[str, Any]:
-    """执行单张图片的完整调试流程并保存 result.json。
+    """准备单张调试图片并保存预处理步骤及 result.json。
 
     Args:
         image_path: 待处理图片路径。
         engine: 已初始化且可复用的 OCR 引擎。
         output_directory: 当前图片的结果目录。
         image_index: 当前图片在输入列表中的稳定序号。
-        defer_ocr: 是否只完成预处理并把 OCR 留给批量阶段。
 
     Returns:
         返回示例：
@@ -670,39 +623,13 @@ def debug_single_image(
             **image_statistics(model_input),
         }
 
-        if defer_ocr:
-            result["_ocr_context"] = {
-                "image": image,
-                "model_input": model_input,
-                "metadata": metadata,
-            }
-            logger.debug("图片%03d预处理完成，等待批量 OCR", image_index)
-        else:
-            failure_stage = "OCR"
-            ocr_started_at = perf_counter()
-            with engine._lock:
-                raw_lines = predict_single_image(engine, model_input)
-            ocr_result = engine._build_result(raw_lines, metadata)
-            ocr_elapsed_ms = (perf_counter() - ocr_started_at) * 1000
-            lines = flatten_result_lines(ocr_result["blocks"])
-            draw_ocr_result(image, lines, output_directory / "ocr_result.png")
-            result["ocr"] = {
-                "executed": True,
-                "elapsed_ms": ocr_elapsed_ms,
-                "model_input": "model_input.png",
-                "result_image": "ocr_result.png",
-                "raw_lines": [
-                    {
-                        "text": line.text,
-                        "confidence": float(line.confidence),
-                        "bbox": list(line.bbox),
-                    }
-                    for line in raw_lines
-                ],
-                "lines": lines,
-                "blocks": ocr_result["blocks"],
-                "line_count": len(lines),
-            }
+        # 将已准备图片和坐标信息交给后续周期推理。
+        result["_ocr_context"] = {
+            "image": image,
+            "model_input": model_input,
+            "metadata": metadata,
+        }
+        logger.debug("图片%03d预处理完成，等待周期 OCR", image_index)
     except Exception as error:
         # 保存已经完成的步骤和错误信息，单张失败不会阻断文件夹处理。
         error_message = f"{type(error).__name__}: {error}"
@@ -718,7 +645,7 @@ def debug_single_image(
     excluded = result["no_text_filter"]["excluded"] or result["edge_filter"]["excluded"]
     result["excluded"] = excluded
     result["status"] = "failed" if error_message else "prepared"
-    result["elapsed_ms"] = (perf_counter() - started_at) * 1000
+    result["preparation_elapsed_ms"] = (perf_counter() - started_at) * 1000
     ocr_context = result.pop("_ocr_context", None)
     (output_directory / "result.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2, default=str),
@@ -733,171 +660,232 @@ def debug_single_image(
         "no_text_excluded": bool(result["no_text_filter"].get("excluded", False)),
         "edge_excluded": bool(result["edge_filter"].get("excluded", False)),
         "error": error_message,
-        "elapsed_ms": result["elapsed_ms"],
+        "preparation_elapsed_ms": result["preparation_elapsed_ms"],
         "image_index": image_index,
         "_result_data": result,
         "_ocr_context": ocr_context,
     }
 
 
-def save_batch_results(items, batch_results, raw_results, record, output_directory):
-    """保存当前批次每张图片的识别结果和标记图片。
+def save_cycle_results(items, results, diagnostics, cycle, output_directory):
+    """保存周期逐图结果、已完成的 DET 信息和真实识别行。
 
     Args:
-        items: 当前批次的图片记录。
-        batch_results: 引擎整理后的结果。
-        raw_results: 后端原始识别行。
-        record: 当前批次的编号、类别和耗时。
-        output_directory: 本次运行输出目录。
+        items: 当前周期已准备的图片记录。
+        results: 统一核心返回的结果，执行故障时为空列表。
+        diagnostics: 每张图片已完成的检测和识别诊断。
+        cycle: 当前周期的方向、状态和真实耗时。
+        output_directory: 本次调试输出目录。
 
     Returns:
-        None  # 图片结果已保存，保存耗时已写入批次记录
+        None: 逐图 JSON 和标注图已保存。
     """
     save_started_at = perf_counter()
-    for item, batch_result, raw_lines in zip(items, batch_results, raw_results):
-        # 保存原图坐标结果和模型输入坐标结果。
+    for image_index, (item, diagnostic) in enumerate(zip(items, diagnostics)):
+        # 组合本图结果、原始识别行和周期状态。
         result = item["_result_data"]
-        lines = flatten_result_lines(batch_result["blocks"])
+        blocks = results[image_index]["blocks"] if results else []
+        lines = flatten_result_lines(blocks)
         directory = output_directory / item["result_directory"]
+        item["status"] = result["status"] = cycle["status"]
+        item["success"] = cycle["status"] != "failed"
+        item["error"] = result["error"] = cycle["error"]
+        item["failure_stage"] = result["failure_stage"] = (
+            "OCR" if cycle["status"] == "failed" else None
+        )
+        review_reason = cycle.get("review_reason")
+        item["review_reason"] = result["review_reason"] = review_reason
         result["ocr"] = {
             "executed": True,
-            "status": "success",
-            "elapsed_ms": None,
-            "batch_elapsed_ms": record["elapsed_ms"],
-            "batch_number": record["batch_number"],
-            "batch_kind": record["kind"],
+            "recognition_executed": diagnostic["recognition_completed"],
+            "status": cycle["status"],
+            "cycle_kind": cycle["kind"],
+            "cycle_elapsed_ms": cycle["elapsed_ms"],
+            "direction": cycle["direction"],
+            "cls_calls": cycle["cls_calls"],
+            "classification_elapsed_ms": cycle["classification_elapsed_ms"],
+            "detection_batch_number": diagnostic["batch_number"],
+            "detection_batch_elapsed_ms": diagnostic["detection_elapsed_ms"],
+            "recognition_batch_elapsed_ms": diagnostic["recognition_elapsed_ms"],
             "model_input": "model_input.png",
-            "result_image": "ocr_result.png",
+            "detection_regions": diagnostic["detection_regions"],
+            "detection_image": None,
+            "result_image": None,
+            "review_reason": review_reason,
             "raw_lines": [
                 {
                     "text": line.text,
                     "confidence": float(line.confidence),
                     "bbox": list(line.bbox),
                 }
-                for line in raw_lines
+                for line in diagnostic["raw_lines"]
             ],
             "lines": lines,
-            "blocks": batch_result["blocks"],
+            "blocks": blocks,
             "line_count": len(lines),
         }
-        # 保存失败只影响当前图片，保留已经返回的识别内容。
+
+        # 在增强图上保存已完成的 DET 标注，不填充识别文字或置信度。
         try:
-            draw_ocr_result(item["_ocr_context"]["image"], lines, directory / "ocr_result.png")
-            item["status"] = result["status"] = "success"
+            if diagnostic["detection_elapsed_ms"] is not None:
+                detection_image = item["_ocr_context"]["model_input"].copy()
+                for region in diagnostic["detection_regions"]:
+                    polygon = np.asarray(region["polygon"], dtype=np.int32)
+                    cv2.polylines(detection_image, [polygon], True, (0, 0, 255), 1)
+                write_image(directory / "det_result.png", detection_image)
+                result["ocr"]["detection_image"] = "det_result.png"
+
+            # 在原图上保存核心已返回的文字框，未知方向时保持空文字。
+            draw_ocr_result(
+                item["_ocr_context"]["image"], lines, directory / "ocr_result.png"
+            )
+            result["ocr"]["result_image"] = "ocr_result.png"
         except Exception as error:
             item["success"] = False
             item["status"] = result["status"] = "failed"
             item["failure_stage"] = result["failure_stage"] = "OCR结果保存"
             item["error"] = result["error"] = f"{type(error).__name__}: {error}"
             logger.exception("图片%03d | OCR结果保存失败", item["image_index"])
-        (directory / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        # 按输入顺序显示文字，并在详细日志中保留完整精度和坐标。
-        logger.info(
-            "图片%03d：%s", item["image_index"],
-            "、".join(f'{line["text"]} ({line["confidence"]:.2f})' for line in lines) or "未识别到文字",
+        # 写入逐图结果并显示真实识别内容或复核原因。
+        (directory / "result.json").write_text(
+            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        message = review_reason or "、".join(
+            f'{line["text"]} ({line["confidence"]:.2f})' for line in lines
+        ) or cycle["error"] or "未识别到文字"
+        logger.info("图片%03d：%s", item["image_index"], message)
         logger.debug("图片%03d | OCR实际结果=%s", item["image_index"], result["ocr"])
-    record["result_save_elapsed_ms"] = (perf_counter() - save_started_at) * 1000
-    logger.debug("Batch结果保存耗时%.3fms（不计入Batch处理耗时）", record["result_save_elapsed_ms"])
+    cycle["result_save_elapsed_ms"] = (perf_counter() - save_started_at) * 1000
 
 
-def execute_debug_batches(items, batch_kind, engine, output_directory, batch_records):
-    """逐批识别当前类别图片，失败后停止该类别后续批次。
+def execute_debug_cycle(
+    items, cycle_kind, engine, output_directory, batch_records, cycle_records
+):
+    """将同一类别的图片作为一次独立请求提交统一周期核心。
 
     Args:
         items: 按原始顺序排列的已准备图片。
-        batch_kind: 正式或仅调试类别。
-        engine: 项目现有批量引擎。
+        cycle_kind: 正式或仅调试类别。
+        engine: 生产和调试共用的 OCR 引擎。
         output_directory: 结果根目录。
-        batch_records: 本次运行批次记录列表，原地追加。
+        batch_records: 按实际完成阶段追加的 DET 和 REC 批次信息。
+        cycle_records: 本次调试已执行的独立周期信息。
 
     Returns:
-        None  # 图片状态和批次记录已更新
+        None: 该组周期状态和图片诊断已保存。
     """
-    batch_size = engine.config.ocr.image_batch_size
-    stop_reason = None
-    for start_index in range(0, len(items), batch_size):
-        # 当前编号独立于引擎内部的单次调用编号。
-        batch_items = items[start_index:start_index + batch_size]
-        batch_number = start_index // batch_size + 1
-        record = {
-            "kind": batch_kind,
-            "batch_number": batch_number,
-            "image_indices": [item["image_index"] for item in batch_items],
-            "image_count": len(batch_items),
-            "status": "not_executed",
-            "elapsed_ms": None,
-            "error": None,
+    if not items:
+        return
+
+    # 建立本组独立的周期统计和逐图诊断。
+    cycle = {
+        "kind": cycle_kind,
+        "image_indices": [item["image_index"] for item in items],
+        "image_count": len(items),
+        "status": "running",
+        "direction": None,
+        "cls_calls": 0,
+        "classification_elapsed_ms": 0.0,
+        "elapsed_ms": None,
+        "error": None,
+    }
+    cycle_records.append(cycle)
+    diagnostics = [
+        {
+            "detection_regions": [],
+            "raw_lines": [],
+            "batch_number": None,
+            "detection_elapsed_ms": None,
+            "recognition_elapsed_ms": None,
+            "recognition_completed": False,
         }
+        for item in items
+    ]
+
+    def collect_diagnostics(event):
+        """保留核心已完成阶段的数据，不重新执行模型。"""
+        if event["stage"] == "orientation":
+            cycle["direction"] = event["direction"]
+            cycle["cls_calls"] = event["cls_calls"]
+            cycle["classification_elapsed_ms"] = event["elapsed_ms"]
+            return
+
+        # 按真实阶段保存批次耗时和对应的输入图片编号。
+        start_index = event["start_index"]
+        batch_items = items[start_index:start_index + event["image_count"]]
+        record = {
+            "kind": cycle_kind,
+            "stage": event["stage"],
+            "batch_number": event["batch_number"],
+            "start_index": start_index,
+            "image_indices": [item["image_index"] for item in batch_items],
+            "image_count": event["image_count"],
+            "status": "success",
+            "elapsed_ms": event["elapsed_ms"],
+        }
+        if event["stage"] == "recognition":
+            record["region_count"] = event["region_count"]
+            record["recognition_batch_size"] = event["recognition_batch_size"]
         batch_records.append(record)
-        if stop_reason is None:
-            # 只在实际调用前输出当前批次开始日志。
-            prepared = [(item["_ocr_context"]["model_input"], item["_ocr_context"]["metadata"]) for item in batch_items]
-            logger.info(
-                "[%s Batch %02d] 开始识别 | 输入%d张 | 图片%s",
-                batch_kind, batch_number, len(batch_items), record["image_indices"],
-            )
-            raw_results = []
+        logger.info(
+            "[%s %s 图批%02d] 完成 | 所属图片%d张 | 阶段耗时%.3fms",
+            cycle_kind, event["stage"], event["batch_number"],
+            event["image_count"], event["elapsed_ms"],
+        )
 
-            def collect_raw_results(local_number, local_start, results, elapsed_ms, raw_lines):
-                """接收引擎本次执行已经生成的原始行。
+        # 保存检测框及其所属图片，保留增强图坐标。
+        if event["stage"] == "detection":
+            for image_index in range(start_index, start_index + len(batch_items)):
+                diagnostics[image_index]["batch_number"] = event["batch_number"]
+                diagnostics[image_index]["detection_elapsed_ms"] = event["elapsed_ms"]
+            for region in event["regions"]:
+                diagnostics[region.image_index]["detection_regions"].append({
+                    "polygon": region.polygon.tolist(),
+                    "line_index": region.line_index,
+                })
+        else:
+            # 保存核心已经识别出的原始行，不分摊共享批次耗时。
+            for local_index, raw_lines in enumerate(event["raw_lines"]):
+                diagnostic = diagnostics[start_index + local_index]
+                diagnostic["raw_lines"] = raw_lines
+                diagnostic["recognition_elapsed_ms"] = event["elapsed_ms"]
+                diagnostic["recognition_completed"] = bool(raw_lines)
 
-                Args:
-                    local_number: 引擎内部批次编号。
-                    local_start: 引擎内部输入起点。
-                    results: 引擎整理后的结果。
-                    elapsed_ms: 引擎内部耗时。
-                    raw_lines: 每张图片的原始行。
-
-                Returns:
-                    None  # 原始行已保留，不重复执行识别
-                """
-                raw_results.extend(raw_lines)
-
-            # 计时包含尺寸补齐和结果整理，不包含调试图片保存。
-            batch_started_at = perf_counter()
-            try:
-                batch_results = engine.process_preprocessed_images(prepared, batch_callback=collect_raw_results)
-            except Exception as error:
-                record["elapsed_ms"] = (perf_counter() - batch_started_at) * 1000
-                record["status"] = "failed"
-                record["error"] = f"{type(error).__name__}: {error}"
-                stop_reason = f"Batch {batch_number:02d} 失败：{record['error']}"
-                logger.exception(
-                    "[%s Batch %02d] 识别失败 | 图片%s | Batch处理耗时%.3fms",
-                    batch_kind, batch_number, record["image_indices"], record["elapsed_ms"],
-                )
-            else:
-                record["elapsed_ms"] = (perf_counter() - batch_started_at) * 1000
-                record["status"] = "success"
-                logger.info(
-                    "[%s Batch %02d] 识别完成 | Batch处理耗时%.3fms | 共识别%d行",
-                    batch_kind, batch_number, record["elapsed_ms"],
-                    sum(len(flatten_result_lines(result["blocks"])) for result in batch_results),
-                )
-                save_batch_results(batch_items, batch_results, raw_results, record, output_directory)
-                continue
-
-        # 失败和未执行分别落盘，不触碰此前成功批次。
-        record["error"] = record["error"] or stop_reason
-        logger.info("[%s Batch %02d] 状态=%s | %s", batch_kind, batch_number, record["status"], record["error"])
-        for item in batch_items:
-            result = item["_result_data"]
-            item["success"] = False
-            item["status"] = result["status"] = record["status"]
-            item["error"] = result["error"] = record["error"]
-            item["failure_stage"] = result["failure_stage"] = "OCR" if record["status"] == "failed" else None
-            result["ocr"].update({
-                "executed": record["status"] == "failed",
-                "status": record["status"],
-                "batch_number": batch_number,
-                "batch_kind": batch_kind,
-                "batch_elapsed_ms": record["elapsed_ms"],
-            })
-            (output_directory / item["result_directory"] / "result.json").write_text(
-                json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8",
-            )
+    # 该组只调用一次周期入口，计时包含诊断回调和结果整理。
+    prepared = [
+        (item["_ocr_context"]["model_input"], item["_ocr_context"]["metadata"])
+        for item in items
+    ]
+    logger.info("[%s 周期] 开始识别 | 输入%d张", cycle_kind, len(items))
+    cycle_started_at = perf_counter()
+    results = []
+    try:
+        results = engine.process_preprocessed_cycle(
+            prepared, diagnostic_callback=collect_diagnostics
+        )
+    except Exception as error:
+        cycle["elapsed_ms"] = (perf_counter() - cycle_started_at) * 1000
+        cycle["status"] = "failed"
+        cycle["error"] = f"{type(error).__name__}: {error}"
+        logger.exception("[%s 周期] OCR执行失败", cycle_kind)
+    else:
+        cycle["elapsed_ms"] = (perf_counter() - cycle_started_at) * 1000
+        review_reason = next(
+            (
+                result["review_reason"]
+                for result in results if result.get("review_reason")
+            ),
+            None,
+        )
+        cycle["status"] = "review_required" if review_reason else "success"
+        cycle["review_reason"] = review_reason
+        logger.info(
+            "[%s 周期] %s | 周期耗时%.3fms | CLS调用%d次 | 方向=%s",
+            cycle_kind, review_reason or "识别完成", cycle["elapsed_ms"],
+            cycle["cls_calls"], cycle["direction"],
+        )
+    save_cycle_results(items, results, diagnostics, cycle, output_directory)
 
 
 def run_debug(
@@ -953,12 +941,11 @@ def run_debug(
     image_results = []
     for image_index, path in enumerate(paths, start=1):
         directory_name = f"image_{image_index:03d}_{safe_output_name(path.stem)}"
-        item = debug_single_image(
+        item = prepare_debug_image(
             path,
             engine,
             output_directory / directory_name,
             image_index,
-            defer_ocr=True,
         )
         image_results.append(item)
         if not item["success"]:
@@ -969,8 +956,6 @@ def run_debug(
             continue
         steps = item["_result_data"].get("steps", [])
         roi_step = next((step for step in steps if step["name"] == "roi"), {})
-        no_text_step = next((step for step in steps if step["name"] == "no_text_filter"), {})
-        edge_step = next((step for step in steps if step["name"] == "edge_filter"), {})
         preprocess_elapsed = sum(
             step.get("elapsed_ms", 0.0)
             for step in steps
@@ -993,44 +978,69 @@ def run_debug(
     diagnostic_items = [item for item in image_results if item["success"] and item["excluded"]]
     batch_records: list[dict[str, Any]] = []
 
-    execute_debug_batches(formal_items, "正式", engine, output_directory, batch_records)
-    execute_debug_batches(diagnostic_items, "仅调试", engine, output_directory, batch_records)
-    formal_records = [record for record in batch_records if record["kind"] == "正式"]
-    diagnostic_records = [record for record in batch_records if record["kind"] == "仅调试"]
+    cycle_records: list[dict[str, Any]] = []
+    execute_debug_cycle(
+        formal_items, "正式", engine, output_directory, batch_records, cycle_records
+    )
+    execute_debug_cycle(
+        diagnostic_items, "仅调试", engine, output_directory,
+        batch_records, cycle_records,
+    )
+    formal_batches = [record for record in batch_records if record["kind"] == "正式"]
+    diagnostic_batches = [
+        record for record in batch_records if record["kind"] == "仅调试"
+    ]
+    formal_cycles = [record for record in cycle_records if record["kind"] == "正式"]
+    diagnostic_cycles = [
+        record for record in cycle_records if record["kind"] == "仅调试"
+    ]
 
-    # 汇总成功、失败、淘汰数量，并在文件夹模式保存 summary.json。
+    # 汇总独立周期状态、阶段批次和真实调用耗时。
     public_image_results = [
         {key: value for key, value in item.items() if not key.startswith("_")}
         for item in image_results
     ]
     summary = {
         "total": len(paths),
-        "success": sum(item["success"] for item in image_results),
+        "success": sum(item["status"] == "success" for item in image_results),
+        "review_required": sum(
+            item["status"] == "review_required" for item in image_results
+        ),
         "failed": sum(item["status"] == "failed" for item in image_results),
-        "not_executed": sum(item["status"] == "not_executed" for item in image_results),
         "excluded": sum(item["excluded"] for item in image_results),
         "no_text_excluded_count": sum(item["no_text_excluded"] for item in image_results),
         "edge_excluded_count": sum(item["edge_excluded"] and not item["no_text_excluded"] for item in image_results),
         "elapsed_ms": (perf_counter() - started_at) * 1000,
         "images": public_image_results,
         "formal_qualified_count": len(formal_items),
-        "formal_ocr_batch_count": sum(record["status"] == "success" for record in formal_records),
-        "formal_failed_batch_count": sum(record["status"] == "failed" for record in formal_records),
-        "formal_not_executed_batch_count": sum(record["status"] == "not_executed" for record in formal_records),
-        "formal_ocr_input_count": sum(
-            record["image_count"] for record in formal_records if record["status"] != "not_executed"
+        "formal_ocr_cycle_count": len(formal_cycles),
+        "formal_detection_batch_count": sum(
+            record["stage"] == "detection" for record in formal_batches
         ),
-        "formal_ocr_elapsed_ms": sum(record["elapsed_ms"] or 0 for record in formal_records),
+        "formal_recognition_call_count": sum(
+            record["stage"] == "recognition" for record in formal_batches
+        ),
+        "formal_ocr_input_count": sum(
+            record["image_count"] for record in formal_cycles
+        ),
+        "formal_ocr_elapsed_ms": sum(record["elapsed_ms"] for record in formal_cycles),
         "formal_ocr_line_count": sum(
-            item["_result_data"].get("ocr", {}).get("line_count", 0) for item in formal_items
+            item["_result_data"].get("ocr", {}).get("line_count", 0)
+            for item in formal_items
         ),
         "diagnostic_image_count": len(diagnostic_items),
-        "diagnostic_ocr_batch_count": sum(record["status"] == "success" for record in diagnostic_records),
-        "diagnostic_failed_batch_count": sum(record["status"] == "failed" for record in diagnostic_records),
-        "diagnostic_not_executed_batch_count": sum(
-            record["status"] == "not_executed" for record in diagnostic_records
+        "diagnostic_ocr_cycle_count": len(diagnostic_cycles),
+        "diagnostic_detection_batch_count": sum(
+            record["stage"] == "detection" for record in diagnostic_batches
+        ),
+        "diagnostic_recognition_call_count": sum(
+            record["stage"] == "recognition" for record in diagnostic_batches
+        ),
+        "diagnostic_ocr_elapsed_ms": sum(
+            record["elapsed_ms"] for record in diagnostic_cycles
         ),
         "batches": batch_records,
+        "cycles": cycle_records,
         "debug_log": log_path.name,
     }
     summary.update({

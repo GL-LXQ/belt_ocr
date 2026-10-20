@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from time import perf_counter
 from typing import Any
@@ -369,11 +370,17 @@ class PaddleOCRBackend:
                 reliable_directions.append(direction_labels[label])
         return reliable_directions
 
-    def predict_cycle(self, images: list[np.ndarray]) -> list[list[OCRLine]]:
+    def predict_cycle(
+        self,
+        images: list[np.ndarray],
+        *,
+        diagnostic_callback: Callable[[dict], None] | None = None,
+    ) -> list[list[OCRLine]]:
         """检测本周期全部图片，确认统一方向后按原批次执行识别。
 
         Args:
             images: 本周期按帧顺序排列的增强图片。
+            diagnostic_callback: 可选只读回调，接收已完成批次及周期方向统计。
 
         Returns:
             list[list[OCRLine]]: 与输入图片一一对应的文字行。
@@ -392,12 +399,26 @@ class PaddleOCRBackend:
             # 按现有图片批大小检测一次，保存裁剪图和全周期图片索引。
             for batch_start in range(0, len(images), self._image_batch_size):
                 batch = images[batch_start:batch_start + self._image_batch_size]
+                detection_started_at = (
+                    perf_counter() if diagnostic_callback is not None else 0.0
+                )
                 regions = [
                     replace(region, image_index=region.image_index + batch_start)
                     for region in self._detect_regions(batch)
                 ]
                 detected_batches.append(regions)
                 all_regions.extend(regions)
+
+                # 向调试调用方提供当前批次的检测区域和实际耗时。
+                if diagnostic_callback is not None:
+                    diagnostic_callback({
+                        "stage": "detection",
+                        "batch_number": batch_start // self._image_batch_size + 1,
+                        "start_index": batch_start,
+                        "image_count": len(batch),
+                        "elapsed_ms": (perf_counter() - detection_started_at) * 1000,
+                        "regions": regions,
+                    })
 
             # 首次选取两个有效区域，不足两个时直接进入人工复核。
             candidates = self._select_orientation_regions(all_regions, images)
@@ -441,7 +462,10 @@ class PaddleOCRBackend:
 
             # 统一裁剪图方向后按原检测批次识别，保留原始框坐标。
             output: list[list[OCRLine]] = [[] for _ in images]
-            for regions in detected_batches:
+            for batch_index, regions in enumerate(detected_batches):
+                recognition_started_at = (
+                    perf_counter() if diagnostic_callback is not None else 0.0
+                )
                 recognized = self._recognize_regions(regions, direction)
                 for region, (text, score) in zip(regions, recognized):
                     output[region.image_index].append(OCRLine(
@@ -454,6 +478,21 @@ class PaddleOCRBackend:
                         ],
                         confidence=score,
                     ))
+
+                # 向调试调用方提供实际调用 REC 的批次及原始文字行。
+                if diagnostic_callback is not None and regions:
+                    batch_start = batch_index * self._image_batch_size
+                    batch_end = min(batch_start + self._image_batch_size, len(images))
+                    diagnostic_callback({
+                        "stage": "recognition",
+                        "batch_number": batch_index + 1,
+                        "start_index": batch_start,
+                        "image_count": batch_end - batch_start,
+                        "region_count": len(regions),
+                        "recognition_batch_size": self._recognition_batch_size,
+                        "elapsed_ms": (perf_counter() - recognition_started_at) * 1000,
+                        "raw_lines": output[batch_start:batch_end],
+                    })
             return output
         finally:
             # 汇总本周期的最终方向、分类调用次数和耗时合计。
@@ -464,25 +503,11 @@ class PaddleOCRBackend:
                 classification_elapsed_ms,
             )
 
-    def predict_batch(self, images: list[np.ndarray]) -> list[list[OCRLine]]:
-        """将直接传入的一批图片作为独立请求完成方向判断和识别。
-
-        Args:
-            images: 已完成 ROI 裁剪和预处理的图片列表。
-
-        Returns:
-            list[list[OCRLine]]: 与输入图片一一对应的文字行。
-        """
-        return self.predict_cycle(images)
-
-    def predict(self, image: np.ndarray) -> list[OCRLine]:
-        """识别单张图片并返回文字行。
-
-        Args:
-            image: 已完成 ROI 裁剪和预处理的图片数组。
-
-        Returns:
-            list[OCRLine]  # 当前图片检测到的文字行
-        """
-        results = self.predict_batch([image])
-        return results[0] if results else []
+            # 在方向未知或模型异常时也交付已完成的方向统计。
+            if diagnostic_callback is not None:
+                diagnostic_callback({
+                    "stage": "orientation",
+                    "direction": direction,
+                    "cls_calls": classification_call_count,
+                    "elapsed_ms": classification_elapsed_ms,
+                })

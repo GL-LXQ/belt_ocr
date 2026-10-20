@@ -274,10 +274,13 @@ def test_worker_debug_logs_reach_existing_parent_logger(
     manager, errors = create_protocol_manager(serve_logged_cycle)
     with manager.request("machine-a", "cycle-a", 3):
         manager.recognize_prepared_images(build_preprocessed_images(1))
-    assert any(
-        "request_id=1 cycle_id=cycle-a：CLS calls=1 direction=180" in message
-        for message in caplog.messages
+    record = next(
+        record for record in caplog.records
+        if record.getMessage() == "CLS calls=1 direction=180"
     )
+    assert record.request_id == 1
+    assert record.cycle_id == "cycle-a"
+    assert record.machine_id == "machine-a"
 
 
 @pytest.mark.parametrize("prepared", [False, True])

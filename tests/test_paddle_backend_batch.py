@@ -51,7 +51,7 @@ class FakeOrientation:
         ]
 
 
-def test_predict_batch_merges_regions_across_images(monkeypatch):
+def test_predict_cycle_merges_regions_across_images(monkeypatch):
     FakeDetection.calls.clear()
     FakeRecognition.calls.clear()
     monkeypatch.setitem(sys.modules, "paddleocr", types.SimpleNamespace(
@@ -60,7 +60,8 @@ def test_predict_batch_merges_regions_across_images(monkeypatch):
         TextRecognition=FakeRecognition,
     ))
     backend = PaddleOCRBackend(OCRConfig(image_batch_size=8, recognition_batch_size=8))
-    output = backend.predict_batch([np.zeros((30, 40, 3), dtype=np.uint8) for _ in range(3)])
+    images = [np.zeros((30, 40, 3), dtype=np.uint8) for image_index in range(3)]
+    output = backend.predict_cycle(images)
 
     assert len(FakeDetection.calls) == 1
     assert len(FakeDetection.calls[0][0]) == 3

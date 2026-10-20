@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import json
-import logging
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -13,9 +11,6 @@ from .config import AppConfig
 from .image_preprocess import ImagePreprocessor, prepare_roi
 from .text_block_grouper import group_lines_into_blocks
 from .types import OCRLine, TextOrientationUnknownError
-
-
-logger = logging.getLogger(__name__)
 
 
 class BeltOCREngine:
@@ -42,28 +37,6 @@ class BeltOCREngine:
         # 创建预处理器和串行推理锁。
         self.preprocessor = ImagePreprocessor(config.preprocess)
         self._lock = threading.Lock()
-
-    def _validate_input_path(self, image_path: str) -> Path:
-        """检查输入图片存在且位于允许访问的目录中。
-
-        Args:
-            image_path: 输入图片路径。
-
-        Returns:
-            返回示例：
-                Path("/images/sample.png")  # 检查通过的绝对路径
-        """
-        path = Path(image_path).expanduser().resolve()
-        if not path.is_file():
-            raise FileNotFoundError(f"图片不存在: {path}")
-
-        # 配置了允许目录时，检查图片是否位于其中。
-        roots = self.config.security.allowed_roots
-        if roots:
-            resolved_roots = [Path(r).expanduser().resolve() for r in roots]
-            if not any(path == root or root in path.parents for root in resolved_roots):
-                raise PermissionError(f"图片路径不在 allowed_roots 中: {path}")
-        return path
 
     def _touches_edge(self, bbox: list[int], roi_width: int, roi_height: int) -> bool:
         f = self.config.filters
@@ -294,12 +267,16 @@ class BeltOCREngine:
         return processed.image, metadata
 
     def process_preprocessed_cycle(
-        self, preprocessed_images: list[tuple[np.ndarray, dict]]
+        self,
+        preprocessed_images: list[tuple[np.ndarray, dict]],
+        *,
+        diagnostic_callback: Callable[[dict], None] | None = None,
     ) -> list[dict]:
         """统一判断当前周期文字方向，再完成识别、坐标还原和分组。
 
         Args:
             preprocessed_images: 当前周期按帧顺序排列的增强图片和坐标元数据。
+            diagnostic_callback: 可选只读回调，接收已完成批次及周期方向统计。
 
         Returns:
             每张图片对应一个含 blocks 的结果；方向未知时附带 review_reason。
@@ -311,7 +288,12 @@ class BeltOCREngine:
         images = [image for image, metadata in preprocessed_images]
         try:
             with self._lock:
-                raw_lines_list = self.backend.predict_cycle(images)
+                if diagnostic_callback is None:
+                    raw_lines_list = self.backend.predict_cycle(images)
+                else:
+                    raw_lines_list = self.backend.predict_cycle(
+                        images, diagnostic_callback=diagnostic_callback
+                    )
         except TextOrientationUnknownError:
             return [
                 {
@@ -333,100 +315,7 @@ class BeltOCREngine:
             for raw_lines, (image, metadata) in zip(raw_lines_list, preprocessed_images)
         ]
 
-    def process_preprocessed_images(
-        self,
-        preprocessed_images: list[tuple[np.ndarray, dict]],
-        *,
-        batch_callback: Callable[..., None] | None = None,
-    ) -> list[dict]:
-        """对已经完成 ROI 裁剪和图像增强的图片执行批量推理和结果整理。
-
-        Args:
-            preprocessed_images: 每项包含增强图像和完整原图坐标还原元数据。
-            batch_callback: 可选批次回调，参数依次为批次编号、输入起始位置、批次结果、处理耗时毫秒和原始行结果。
-
-        Returns:
-            [
-                {
-                    "image_path": None,  # 输入图片路径
-                    "blocks": [],  # 当前图片的 OCR 文字块
-                },
-            ]
-        """
-        # 按配置取出每批已经增强的图片和坐标元数据。
-        image_batch_size = self.config.ocr.image_batch_size
-        results = []
-        for start_index in range(0, len(preprocessed_images), image_batch_size):
-            batch = preprocessed_images[start_index:start_index + image_batch_size]
-            batch_images = [enhanced_image for enhanced_image, metadata in batch]
-
-            # 补齐批次尺寸后直接执行 PaddleOCR 推理。
-            batch_images = self._pad_batch_images(batch_images)
-            with self._lock:
-                batch_started_at = perf_counter()
-                raw_lines_list = self.backend.predict_batch(batch_images)
-            if len(raw_lines_list) != len(batch):
-                raise RuntimeError(
-                    f"OCR 返回图片数量不一致：输入 {len(batch)} 张，"
-                    f"输出 {len(raw_lines_list)} 张"
-                )
-
-            # 按输入顺序还原坐标并整理每张图片的文字块。
-            batch_results = [
-                self._build_result(raw_lines, {**metadata, "source_path": None})
-                for raw_lines, (enhanced_image, metadata) in zip(raw_lines_list, batch)
-            ]
-            results.extend(batch_results)
-            if batch_callback is not None:
-                batch_callback(
-                    start_index // image_batch_size + 1,
-                    start_index,
-                    batch_results,
-                    (perf_counter() - batch_started_at) * 1000,
-                    raw_lines_list,
-                )
-        return results
-
-    @staticmethod
-    def _pad_batch_images(images: list[np.ndarray]) -> list[np.ndarray]:
-        """将尺寸不同的预处理图片补齐为可堆叠的批次。
-
-        Args:
-            images: 已完成预处理的 BGR 图片列表。
-
-        Returns:
-            返回示例：
-                [np.zeros((224, 1280, 3), dtype=np.uint8)]  # 可批量输入的图片
-        """
-        if not images:
-            return []
-        target_height = max(image.shape[0] for image in images)
-        target_width = max(image.shape[1] for image in images)
-        if all(image.shape[:2] == (target_height, target_width) for image in images):
-            return images
-
-        # 只在右侧和底部补零，保持每张原始 ROI 的左上角坐标不变。
-        logger.debug(
-            "OCR 批次图片尺寸不一致，补齐到 target_width=%s target_height=%s",
-            target_width,
-            target_height,
-        )
-        padded_images = []
-        for image in images:
-            if image.ndim == 2:
-                padded = np.zeros((target_height, target_width), dtype=image.dtype)
-            else:
-                padded = np.zeros(
-                    (target_height, target_width, image.shape[2]),
-                    dtype=image.dtype,
-                )
-            padded[: image.shape[0], : image.shape[1]] = image
-            padded_images.append(padded)
-        return padded_images
-
-    def _build_result(
-        self, raw_lines: list[OCRLine], metadata: dict
-    ) -> dict:
+    def _build_result(self, raw_lines: list[OCRLine], metadata: dict) -> dict:
         """完成单张图片的文字后处理、分组和结果整理。
 
         Args:
@@ -483,148 +372,3 @@ class BeltOCREngine:
                 for block in blocks
             ],
         }
-
-    def process_images(self, images: list[np.ndarray]) -> list[dict]:
-        """按配置的图片批大小完成整轮多图 OCR 并保持输入顺序。
-
-        Args:
-            images: 按原始采集顺序排列的图片数组。
-
-        Returns:
-            返回示例：
-                [{"image_path": None, "blocks": []}]  # 每张输入图片对应一个结果
-        """
-        image_batch_size = self.config.ocr.image_batch_size
-        results = []
-        for start_index in range(0, len(images), image_batch_size):
-            batch = images[start_index:start_index + image_batch_size]
-            results.extend(self._process_image_batch(batch))
-        return results
-
-    def _process_image_batch(self, images: list[np.ndarray]) -> list[dict]:
-        """按批次完成多张图片的完整 OCR 流程并保持输入顺序。
-
-        Args:
-            images: 按原始采集顺序排列的图片数组。
-
-        Returns:
-            返回示例：
-                [{"image_path": None, "blocks": []}]  # 每张输入图片对应一个结果
-        """
-        if not images:
-            return []
-
-        # 先完成本批所有图片的 ROI 准备和图像增强。
-        preprocessed_images = []
-        for image in images:
-            enhanced_image, metadata = self._prepare_image(image)
-            preprocessed_images.append((enhanced_image, metadata))
-
-        # 复用增强图入口执行批量推理和结果整理。
-        return self.process_preprocessed_images(preprocessed_images)
-
-    def process(self, image_path: str) -> dict:
-        """读取图片路径并运行 OCR 处理。
-
-        Args:
-            image_path: 待读取的图片路径。
-
-        Returns:
-            返回示例：
-                {
-                    "image_path": "/images/sample.png",  # 输入图片路径
-                    "blocks": [  # 识别出的文字块
-                        {
-                            "bbox": [10, 20, 30, 40],  # 文字块坐标
-                            "lines": [  # 文字块中的文字行
-                                {
-                                    "text": "示例",  # 文字内容
-                                    "bbox": [10, 20, 30, 40],  # 文字行坐标
-                                    "confidence": 0.9,  # 文字置信度
-                                }
-                            ],
-                        }
-                    ],
-                }
-        """
-        # 检查路径并读取图片。
-        path = self._validate_input_path(image_path)
-        image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
-        if image is None:
-            raise ValueError(f"OpenCV 无法读取图片: {path}")
-
-        return self._process_image(image, source_path=path)
-
-    def process_image(self, image: np.ndarray) -> dict:
-        """对内存中的图片运行 OCR 处理。
-
-        Args:
-            image: 已加载到内存中的图片数组。
-
-        Returns:
-            返回示例：
-                {
-                    "image_path": None,  # 内存图片没有路径
-                    "blocks": [  # 识别出的文字块
-                        {
-                            "bbox": [10, 20, 30, 40],  # 文字块坐标
-                            "lines": [  # 文字块中的文字行
-                                {
-                                    "text": "示例",  # 文字内容
-                                    "bbox": [10, 20, 30, 40],  # 文字行坐标
-                                    "confidence": 0.9,  # 文字置信度
-                                }
-                            ],
-                        }
-                    ],
-                }
-        """
-        return self._process_image(image)
-
-    def _process_image(
-        self, image: np.ndarray, source_path: Path | None = None
-    ) -> dict:
-        """执行路径入口与内存入口共用的 OCR 处理流程。
-
-        Args:
-            image: 已加载到内存中的图片数组。
-            source_path: 路径入口传入的图片路径；内存入口无需提供。
-
-        Returns:
-            返回示例：
-                {
-                    "image_path": None,  # 内存图片没有路径
-                    "blocks": [  # 识别出的文字块
-                        {
-                            "bbox": [10, 20, 30, 40],  # 文字块坐标
-                            "lines": [  # 文字块中的文字行
-                                {
-                                    "text": "示例",  # 文字内容
-                                    "bbox": [10, 20, 30, 40],  # 文字行坐标
-                                    "confidence": 0.9,  # 文字置信度
-                                }
-                            ],
-                        }
-                    ],
-                }
-        """
-        # 完成图片准备、单张推理和现有结果整理。
-        ocr_img, metadata = self._prepare_image(image, source_path=source_path)
-        with self._lock:
-            raw_lines = self.backend.predict(ocr_img)
-        result = self._build_result(raw_lines, metadata)
-
-        # 路径入口按配置保存 OCR 结果。
-        if self.config.output.save_json and source_path is not None:
-            out_dir = Path(self.config.output.output_dir).expanduser()
-            out_dir.mkdir(parents=True, exist_ok=True)
-            out_path = out_dir / f"{source_path.stem}.json"
-            out_path.write_text(
-                json.dumps(
-                    result,
-                    ensure_ascii=self.config.output.ensure_ascii,
-                    indent=self.config.output.indent,
-                ),
-                encoding="utf-8",
-            )
-        return result
