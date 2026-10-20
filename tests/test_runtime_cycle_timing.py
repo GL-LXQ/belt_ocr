@@ -236,7 +236,16 @@ def collect_duration_records(caplog):
         record
         for record in caplog.records
         if record.name == machine_runtime_module.__name__
-        and record.getMessage().startswith("机器可开始下一周期，距本轮启动：")
+        and record.getMessage().startswith("下一周期可启动，从本周期收到启动信号到下一周期就绪：")
+    ]
+
+
+def collect_completion_records(caplog):
+    """取得周期资源全部释放后输出的结束日志。"""
+    return [
+        record for record in caplog.records
+        if record.name == machine_runtime_module.__name__
+        and record.getMessage().startswith("周期结束，结果：")
     ]
 
 
@@ -267,12 +276,13 @@ async def test_normal_close_logs_received_start_duration_once(timing_runtime, ca
     assert len(records) == 1
     assert records[0].levelno == logging.INFO
     assert records[0].getMessage() == (
-        "机器可开始下一周期，距本轮启动：5120ms "
+        "下一周期可启动，从本周期收到启动信号到下一周期就绪：5120ms "
         f"machine_id=1 cycle_id={context.cycle.cycle_id}"
     )
     formatted_message = RuntimeLogFormatter().format(records[0])
     expected_message = (
-        f"【机1·{context.cycle.cycle_id[:8]}】机器可开始下一周期，距本轮启动：5120ms"
+        f"【机1·{context.cycle.cycle_id[:8]}】"
+        "下一周期可启动，从本周期收到启动信号到下一周期就绪：5120ms"
     )
     assert expected_message in formatted_message
     assert not machine.camera.is_capturing
@@ -334,7 +344,30 @@ async def test_ready_duration_does_not_wait_for_background_processing(
     assert background_task is not None and not background_task.done()
     records = collect_duration_records(caplog)
     assert len(records) == 1
-    assert "机器可开始下一周期，距本轮启动：2500ms" in records[0].getMessage()
+    assert "下一周期可启动，从本周期收到启动信号到下一周期就绪：2500ms" in records[0].getMessage()
+
+    # 后台任务未完成时，下一周期已就绪但本周期尚未结束。
+    assert collect_completion_records(caplog) == []
+    timing_runtime.clock.current += 1.75
+    if background_stage == "recognition":
+        timing_runtime.allow_recognition.set()
+        await background_task
+        await asyncio.sleep(0)
+        await finish_saved_cycle(machine, context)
+    else:
+        timing_runtime.allow_storage.set()
+        await background_task
+        await asyncio.sleep(0)
+
+    # 全部资源释放后记录独立的总耗时，不修改已输出的就绪耗时。
+    completion_records = collect_completion_records(caplog)
+    assert len(completion_records) == 1
+    assert completion_records[0].getMessage() == (
+        "周期结束，结果：成功，总耗时：4250ms "
+        f"machine_id=1 cycle_id={context.cycle.cycle_id}"
+    )
+    assert context.cycle.cycle_id not in machine.cycle_contexts
+    assert collect_duration_records(caplog) == records
 
 
 @pytest.mark.asyncio
@@ -503,7 +536,7 @@ async def test_capacity_recovery_logs_waiting_cycle_once(timing_runtime, caplog)
     records = collect_duration_records(caplog)
     assert len(records) == 1
     assert records[0].getMessage() == (
-        "机器可开始下一周期，距本轮启动：5250ms "
+        "下一周期可启动，从本周期收到启动信号到下一周期就绪：5250ms "
         f"machine_id=1 cycle_id={context.cycle.cycle_id}"
     )
     machine.release_finished_cycle(previous_context.cycle.cycle_id)
@@ -530,6 +563,14 @@ async def test_removed_cycle_keeps_timing_until_reset_recovers(
     assert context.cycle.cycle_id not in machine.cycle_contexts
     assert collect_duration_records(caplog) == []
 
+    # 周期已经结束，但现场尚未复位时不能记录下一周期就绪。
+    completion_records = collect_completion_records(caplog)
+    assert len(completion_records) == 1
+    assert completion_records[0].getMessage() == (
+        "周期结束，结果：成功，总耗时：1000ms "
+        f"machine_id=1 cycle_id={context.cycle.cycle_id}"
+    )
+
     # 使用真实 CLOSE 或 CLOSED 基线恢复现场启动条件。
     timing_runtime.clock.current += 2
     if reset_source == "close":
@@ -539,9 +580,10 @@ async def test_removed_cycle_keeps_timing_until_reset_recovers(
     records = collect_duration_records(caplog)
     assert len(records) == 1
     assert records[0].getMessage() == (
-        "机器可开始下一周期，距本轮启动：3000ms "
+        "下一周期可启动，从本周期收到启动信号到下一周期就绪：3000ms "
         f"machine_id=1 cycle_id={context.cycle.cycle_id}"
     )
+    assert collect_completion_records(caplog) == completion_records
 
 
 @pytest.mark.asyncio
@@ -550,6 +592,7 @@ async def test_four_machines_keep_consecutive_cycle_time_and_identity(
 ):
     """四机连续两轮各自保留开始时间，旧回调不影响新周期。"""
     expected_messages = []
+    all_contexts = []
     for round_number in range(2):
         # 并发启动四台相机，每台机器使用独立的 START 接收时间。
         started_contexts = await asyncio.gather(
@@ -562,6 +605,7 @@ async def test_four_machines_keep_consecutive_cycle_time_and_identity(
                 )
             )
         )
+        all_contexts.extend(started_contexts)
         timing_runtime.clock.current += 2 + round_number
 
         # 并发关闭现场，按每台机器和每轮的原始起点计算预期日志。
@@ -570,7 +614,7 @@ async def test_four_machines_keep_consecutive_cycle_time_and_identity(
                 timing_runtime.clock.current - context.cycle.capture_start_time
             ) * 1000
             expected_messages.append(
-                f"机器可开始下一周期，距本轮启动：{duration_ms:.0f}ms "
+                f"下一周期可启动，从本周期收到启动信号到下一周期就绪：{duration_ms:.0f}ms "
                 f"machine_id={context.cycle.machine_id} "
                 f"cycle_id={context.cycle.cycle_id}"
             )
@@ -592,6 +636,34 @@ async def test_four_machines_keep_consecutive_cycle_time_and_identity(
         record.getMessage() for record in collect_duration_records(caplog)
     ]
     assert sorted(actual_messages) == sorted(expected_messages)
+
+    # 交错完成新旧周期保存，各轮总耗时沿用对应的 START 起点。
+    expected_completion_messages = []
+    for context in reversed(all_contexts):
+        timing_runtime.clock.current += 0.75
+        duration_ms = (
+            timing_runtime.clock.current - context.cycle.capture_start_time
+        ) * 1000
+        expected_completion_messages.append(
+            f"周期结束，结果：成功，总耗时：{duration_ms:.0f}ms "
+            f"machine_id={context.cycle.machine_id} cycle_id={context.cycle.cycle_id}"
+        )
+        machine = timing_runtime.machines[context.cycle.machine_id]
+        await finish_saved_cycle(machine, context)
+
+    # 重复旧周期释放不补记结束日志，也不修改下一周期就绪日志。
+    for context in all_contexts:
+        machine = timing_runtime.machines[context.cycle.machine_id]
+        machine.release_finished_cycle(context.cycle.cycle_id)
+    completion_records = collect_completion_records(caplog)
+    assert len(completion_records) == 8
+    assert all(record.levelno == logging.INFO for record in completion_records)
+    assert sorted(record.getMessage() for record in completion_records) == sorted(
+        expected_completion_messages
+    )
+    assert sorted(
+        record.getMessage() for record in collect_duration_records(caplog)
+    ) == sorted(expected_messages)
 
 
 @pytest.mark.asyncio
@@ -638,3 +710,132 @@ async def test_io_interruption_cancels_timing_waiting_for_capacity(
     machine.apply_io_baseline(False)
     machine.log_cycle_ready_duration()
     assert collect_duration_records(caplog) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "resource_guard",
+    ["operation", "task_reference", "payload", "deadline", "screening"],
+)
+async def test_total_duration_waits_for_resource_release_and_finished_callback(
+    timing_runtime, caplog, resource_guard
+):
+    """验证所有释放条件恢复并完成周期通知后才记录总耗时。"""
+    # 完成真实采集和现场关闭，保留尚未消费的采集载荷。
+    machine = timing_runtime.machines["1"]
+    start_time = timing_runtime.clock.current
+    context = await start_received_cycle(machine, start_time)
+    timing_runtime.clock.current = start_time + 1
+    await close_received_cycle(machine, context)
+    cycle_id = context.cycle.cycle_id
+
+    # 为已完成的周期保留一个真实释放条件。
+    if resource_guard == "operation":
+        machine.text_recognizer.has_pending_operation.return_value = True
+    elif resource_guard in {"task_reference", "deadline"}:
+        completed_task = asyncio.create_task(asyncio.sleep(0))
+        await completed_task
+        if resource_guard == "task_reference":
+            context.recognition_task = completed_task
+        else:
+            context.deadline_tasks[EventType.OCR_TIMEOUT] = completed_task
+    elif resource_guard == "payload":
+        context.ocr_result_pending = True
+    else:
+        screening = SimpleNamespace(
+            completion=asyncio.get_running_loop().create_future()
+        )
+        context.frame_screening = screening
+        machine.frame_screening_worker = SimpleNamespace(
+            release_context=Mock(), close=Mock()
+        )
+
+    # 终态和采集载荷已清理，剩余条件仍阻止周期结束日志。
+    context.cycle.state = CycleState.COMMITTED
+    machine.discard_pending_events()
+    timing_runtime.clock.current = start_time + 3
+    machine.release_finished_cycle(cycle_id)
+    assert cycle_id in machine.cycle_contexts
+    assert collect_completion_records(caplog) == []
+
+    # 周期通知在资源释放后执行，并推进原日志输出前的计时终点。
+    finished_cycles = []
+
+    def notify_cycle_finished(cycle):
+        assert cycle_id not in machine.cycle_contexts
+        assert cycle.ocr_result is None
+        assert collect_completion_records(caplog) == []
+        timing_runtime.clock.current += 0.02
+        finished_cycles.append(cycle)
+
+    machine.notify_cycle_finished = notify_cycle_finished
+    timing_runtime.clock.current = start_time + 4
+
+    # 通过原有完成回调恢复各类资源条件。
+    if resource_guard == "operation":
+        machine.text_recognizer.has_pending_operation.return_value = False
+        machine.handle_frame_screening_finished(cycle_id)
+    elif resource_guard == "task_reference":
+        machine.handle_recognition_task_finished(completed_task, cycle_id)
+    elif resource_guard == "payload":
+        machine.discard_event_payload(
+            RuntimeEvent(EventType.OCR_COMPLETED, "1", cycle_id)
+        )
+    elif resource_guard == "deadline":
+        machine.handle_deadline_finished(
+            completed_task,
+            cycle_id,
+            EventType.OCR_TIMEOUT,
+        )
+    else:
+        screening.completion.set_result(None)
+        machine.handle_frame_screening_finished(cycle_id)
+        machine.frame_screening_worker.release_context.assert_called_once_with(
+            screening
+        )
+
+    # 总耗时包含通知回调的20ms，重复释放只保留原有一条 INFO。
+    machine.release_finished_cycle(cycle_id)
+    machine.handle_frame_screening_finished(cycle_id)
+    records = collect_completion_records(caplog)
+    assert len(records) == 1 and records[0].levelno == logging.INFO
+    assert records[0].getMessage() == (
+        f"周期结束，结果：成功，总耗时：4020ms machine_id=1 cycle_id={cycle_id}"
+    )
+    assert finished_cycles == [context.cycle]
+
+
+@pytest.mark.asyncio
+async def test_failed_cycle_total_duration_is_logged_after_audit_and_payload_release(
+    timing_runtime, caplog
+):
+    """验证失败审计完成且图片载荷释放后，原周期仅记录一次失败总耗时。"""
+    # 正常关闭后触发原有失败处理，图片载荷继续保留。
+    machine = timing_runtime.machines["1"]
+    start_time = timing_runtime.clock.current
+    context = await start_received_cycle(machine, start_time)
+    timing_runtime.clock.current = start_time + 1
+    await close_received_cycle(machine, context)
+    await machine.handle_cycle_failure(context.cycle, "测试周期失败")
+    audit_task = context.failure_audit_task
+    await audit_task
+    await asyncio.sleep(0)
+
+    # 审计回调已结束，但未消费的采集载荷阻止资源释放。
+    assert context.cycle.state == CycleState.FAILED
+    assert context.failure_audit_task is None and context.capture_result_pending
+    assert context.cycle.cycle_id in machine.cycle_contexts
+    assert collect_completion_records(caplog) == []
+
+    # 丢弃真实采集结果后，释放入口记录从本轮 START 开始的总耗时。
+    timing_runtime.clock.current = start_time + 6.25
+    machine.discard_pending_events()
+    machine.release_finished_cycle(context.cycle.cycle_id)
+    machine.handle_failure_audit_finished(audit_task, context.cycle, None)
+    records = collect_completion_records(caplog)
+    assert len(records) == 1 and records[0].levelno == logging.INFO
+    assert records[0].getMessage() == (
+        "周期结束，结果：失败，总耗时：6250ms "
+        f"machine_id=1 cycle_id={context.cycle.cycle_id}"
+    )
+    assert context.cycle.cycle_id not in machine.cycle_contexts

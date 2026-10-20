@@ -140,7 +140,7 @@ async def test_cycle_timing_ignores_stop_before_cleanup_runs(
             await asyncio.wait_for(close_task, 1)
             assert not machine.camera.is_capturing
             assert machine.pending_cycle_timing is None
-            assert "机器可开始下一周期" not in caplog.text
+            assert "下一周期可启动" not in caplog.text
         finally:
             allow_system_cleanup.set()
             await delayed_runtime.stop()

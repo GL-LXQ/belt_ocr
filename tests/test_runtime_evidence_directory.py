@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import logging
+import time
 from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -409,9 +410,17 @@ async def test_image_format_keeps_original_evidence_selection(
 
 @pytest.mark.asyncio
 async def test_cycle_end_log_waits_for_resource_release(
-    evidence_runtime, onsite_clock, caplog
+    evidence_runtime, onsite_clock, monkeypatch, caplog
 ):
     """数据库已保存但图片仍待消费时，不提前记录周期结束。"""
+    # 只控制机器运行时的单调时钟，保留异常记录使用的实际时间。
+    clock = SimpleNamespace(seconds=2.0)
+    monkeypatch.setattr(
+        machine_runtime_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock.seconds, time=time.time),
+    )
+
     # 保留一项图片占用，让保存完成后的周期暂时无法释放。
     caplog.set_level(logging.DEBUG, logger=machine_runtime_module.__name__)
     machine = evidence_runtime.create_machine("1")
@@ -428,6 +437,7 @@ async def test_cycle_end_log_waits_for_resource_release(
     assert context.result_storage_task is None
 
     # 剩余资源占用期间只记录保存成功，不记录结束或资源已释放。
+    clock.seconds = 3.5
     machine.release_finished_cycle("cycle-1")
     assert machine.cycle_contexts["cycle-1"] is context
     assert sum("周期结果已保存" in record.getMessage() for record in caplog.records) == 1
@@ -435,6 +445,7 @@ async def test_cycle_end_log_waits_for_resource_release(
     assert not any("周期资源已释放" in record.getMessage() for record in caplog.records)
 
     # 消费图片后释放周期，并确认重复检查不产生重复结束日志。
+    clock.seconds = 6.432
     context.capture_result_pending = False
     machine.release_finished_cycle("cycle-1")
     machine.release_finished_cycle("cycle-1")
@@ -453,7 +464,9 @@ async def test_cycle_end_log_waits_for_resource_release(
     # 结束和资源数量使用已释放周期的身份及当前容量。
     formatter = RuntimeLogFormatter(detailed=True)
     assert end_records[0].levelno == logging.INFO
-    assert "【机1·cycle-1】周期结束，结果：成功" in formatter.format(end_records[0])
+    end_message = formatter.format(end_records[0])
+    assert "【机1·cycle-1】周期结束，结果：成功，总耗时：5432ms" in end_message
+    assert "[machine_id=1 cycle_id=cycle-1]" in end_message
     assert resource_records[0].levelno == logging.DEBUG
     resource_message = formatter.format(resource_records[0])
     assert "【机1·cycle-1】周期资源已释放，未结束周期：0/" in resource_message
@@ -466,6 +479,14 @@ async def test_evidence_write_failure_does_not_log_success(
     evidence_runtime, onsite_clock, monkeypatch, caplog
 ):
     """部分证据写入失败时保留原故障流程，并只记录失败周期结束。"""
+    # 控制本轮失败后的释放计时，异常记录继续使用实际时间。
+    clock = SimpleNamespace(seconds=2.0)
+    monkeypatch.setattr(
+        machine_runtime_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock.seconds, time=time.time),
+    )
+
     # 接收本轮保存统计及失败流程日志。
     caplog.set_level(logging.DEBUG, logger=machine_runtime_module.__name__)
     caplog.set_level(logging.DEBUG, logger=evidence_storage.__name__)
@@ -478,6 +499,7 @@ async def test_evidence_write_failure_does_not_log_success(
         """第一张正常写入，第二张触发磁盘故障。"""
         attempted_image_paths.append(image_path)
         if len(attempted_image_paths) == 2:
+            clock.seconds = 8.125
             raise OSError("第二张证据写盘失败")
         original_save_image(image_data, image_path)
 
@@ -505,6 +527,14 @@ async def test_evidence_write_failure_does_not_log_success(
     assert not any("周期结束，结果：成功" in message for message in messages)
     assert not any("保存完成" in message for message in messages)
     assert sum("周期结束，结果：失败" in message for message in messages) == 1
+    end_records = [
+        record for record in caplog.records
+        if record.getMessage().startswith("周期结束")
+    ]
+    assert end_records[0].levelno == logging.INFO
+    end_message = formatter.format(end_records[0])
+    assert "【机2·cycle-2】周期结束，结果：失败，总耗时：7125ms" in end_message
+    assert "[machine_id=2 cycle_id=cycle-2]" in end_message
     statistics_records = [
         record for record in caplog.records
         if record.name == evidence_storage.__name__

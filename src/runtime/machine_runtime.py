@@ -428,7 +428,7 @@ class MachineRuntime:
         self.pending_cycle_timing = None
         duration_ms = (time.monotonic() - cycle.capture_start_time) * 1000
         logger.info(
-            "机器可开始下一周期，距本轮启动：%.0fms machine_id=%s cycle_id=%s",
+            "下一周期可启动，从本周期收到启动信号到下一周期就绪：%.0fms machine_id=%s cycle_id=%s",
             duration_ms,
             cycle.machine_id,
             cycle.cycle_id,
@@ -1509,10 +1509,16 @@ class MachineRuntime:
         if self.notify_cycle_finished is not None:
             self.notify_cycle_finished(cycle_context.cycle)
 
-        # 记录本轮资源释放后的最终状态。
+        # 计算本周期收到 START 到资源释放后的实际总耗时。
+        total_duration_ms = (
+            time.monotonic() - cycle_context.cycle.capture_start_time
+        ) * 1000
+
+        # 记录本轮资源释放后的最终状态和总耗时。
         logger.info(
-            "周期结束，结果：%s machine_id=%s cycle_id=%s",
+            "周期结束，结果：%s，总耗时：%.0fms machine_id=%s cycle_id=%s",
             "成功" if cycle_context.cycle.state == CycleState.COMMITTED else "失败",
+            total_duration_ms,
             cycle_context.cycle.machine_id,
             cycle_id,
         )

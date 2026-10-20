@@ -45,7 +45,7 @@ ocr:
   recognition_batch_size: 8    # 进入rec模型的batch_size
   text_det_limit_side_len: 1280    # 文字检测前的图片尺寸限制；配合下方 max，长边最多按 1280 像素处理。
   text_det_limit_type: max    # 图片尺寸限制方式；max 表示限制最长边。
-  text_det_thresh: 0.4    # det模型判定文字像素的阈值；降低后更容易保留较弱的文字区域。 初始0.25
+  text_det_thresh: 0.4s    # det模型判定文字像素的阈值；降低后更容易保留较弱的文字区域。 初始0.25
   text_det_box_thresh: 0.45    # det模型保留文字框的置信度阈值；降低后可能找出更多框，也可能增加误检
   text_det_unclip_ratio: 1.5    # 检测框向外扩展的比例；增大后裁出的文字区域通常更宽。
 
