@@ -749,12 +749,13 @@ class MachineRuntime:
             if not interrupted:
                 self.pending_cycle_timing = cycle
 
-            # 记录实际停流后的现场阶段摘要。
-            logger.info(
-                "现场阶段结束，相机：已停止采集 machine_id=%s cycle_id=%s",
-                cycle.machine_id,
-                cycle.cycle_id,
-            )
+            # 相机仍可用时记录正常停流后的现场阶段摘要。
+            if self.camera.available:
+                logger.info(
+                    "现场阶段结束，相机：已停止采集 machine_id=%s cycle_id=%s",
+                    cycle.machine_id,
+                    cycle.cycle_id,
+                )
 
         # 按关闭原因处理本轮失败或检查结果是否可以保存。
         if interrupted:

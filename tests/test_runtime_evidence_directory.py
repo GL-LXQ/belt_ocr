@@ -512,7 +512,8 @@ async def test_evidence_write_failure_does_not_log_success(
     assert len(statistics_records) == 1
     statistics_message = formatter.format(statistics_records[0])
     assert "【机2·cycle-2】证据保存统计" in statistics_message
-    assert "图片：2张，已写入：1张" in statistics_message
+    assert "图片：2张，失败前写入：1张" in statistics_message
+    assert "结果：写入失败，已尝试清理" in statistics_message
     assert "[machine_id=2 cycle_id=cycle-2]" in statistics_message
     assert any(
         record.levelno == logging.ERROR and "证据图片保存失败" in record.getMessage()

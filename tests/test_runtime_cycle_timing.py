@@ -16,6 +16,7 @@ from src.camera import camera as camera_module
 from src.camera.camera import Camera
 from src.config_util import AppConfig, MachineConfig
 from src.enums import CycleState, EventType, OCRState
+from src.exceptions import MvsError
 from src.frequency_adapter import FrequencyAdapter
 from src.logging_config import RuntimeLogFormatter
 from src.models import FrequencyMeasurement, OCRResult, RuntimeEvent
@@ -148,6 +149,7 @@ async def timing_runtime(tmp_path, monkeypatch, caplog):
             allow_recognition=allow_recognition,
             allow_storage=allow_storage,
             is_system_stopping=is_system_stopping,
+            failures=failures,
         )
     finally:
         # 放行测试后台任务并停止新的启动处理。
@@ -369,6 +371,113 @@ async def test_close_waits_for_safe_stop_and_observes_system_stop(
     # SDK 停流完成之后才记录现场阶段结束。
     messages = [record.getMessage() for record in caplog.records]
     assert sum(message.startswith("现场阶段结束") for message in messages) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("log_level", [logging.INFO, logging.DEBUG])
+@pytest.mark.parametrize("camera_faulted", [False, True])
+async def test_onsite_close_reports_stop_success_only_for_healthy_camera(
+    timing_runtime, caplog, log_level, camera_faulted
+):
+    """验证正常停流保留 INFO，已有相机故障时不误报成功。"""
+    # 启动真实采集后设置当前相机已有的故障状态。
+    caplog.set_level(log_level, logger=machine_runtime_module.__name__)
+    machine = timing_runtime.machines["1"]
+    context = await start_received_cycle(machine, timing_runtime.clock.current)
+    sdk_camera = machine.camera.sdk_camera
+    sdk_camera.faulted = camera_faulted
+    capture_task = context.capture_task
+
+    # 正常执行原有关闭、停流、结果交付和锁释放。
+    await close_received_cycle(machine, context)
+    assert sdk_camera.stop_entered.is_set()
+    assert sdk_camera.faulted is camera_faulted
+    assert not sdk_camera.capture_lock.locked()
+    assert capture_task.lock_released and capture_task.capture_finished.is_set()
+    assert machine.camera.current_capture is None
+    assert machine.active_cycle_id is None
+    assert timing_runtime.failures == []
+
+    # 只有相机仍健康时才输出肯定的停止采集描述。
+    phase_records = [
+        record for record in caplog.records
+        if record.getMessage().startswith("现场阶段结束")
+    ]
+    assert len(phase_records) == int(not camera_faulted)
+    if phase_records:
+        assert phase_records[0].levelno == logging.INFO
+        message = RuntimeLogFormatter(detailed=True).format(phase_records[0])
+        assert "现场阶段结束，相机：已停止采集" in message
+        assert f"machine_id=1 cycle_id={context.cycle.cycle_id}" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("log_level", [logging.INFO, logging.DEBUG])
+@pytest.mark.parametrize("error_type", [MvsError, RuntimeError])
+async def test_stop_grabbing_failure_keeps_error_and_does_not_log_stop_success(
+    timing_runtime, monkeypatch, caplog, log_level, error_type
+):
+    """验证停流失败仍通知结束和释放采集锁，且不记录停流成功。"""
+    # 在真实 SDK 停流调用处模拟已分类或未分类异常。
+    caplog.set_level(log_level, logger=machine_runtime_module.__name__)
+    caplog.set_level(log_level, logger=camera_module.__name__)
+    machine = timing_runtime.machines["1"]
+    context = await start_received_cycle(machine, timing_runtime.clock.current)
+    sdk_camera = machine.camera.sdk_camera
+    capture_task = context.capture_task
+    workflow_task = context.capture_workflow_task
+    stop_error = error_type("模拟停止取流失败")
+    stop_grabbing = sdk_camera.stop_grabbing
+
+    def fail_stop_grabbing():
+        stop_grabbing()
+        raise stop_error
+
+    monkeypatch.setattr(sdk_camera, "stop_grabbing", fail_stop_grabbing)
+
+    # 原有现场等待仍会返回，采集流程继续传播原故障。
+    await asyncio.wait_for(machine.end_onsite_phase(), 1)
+    if error_type is MvsError:
+        await asyncio.wait_for(workflow_task, 1)
+    else:
+        with pytest.raises(RuntimeError) as raised_error:
+            await asyncio.wait_for(workflow_task, 1)
+        assert raised_error.value is stop_error
+    await asyncio.sleep(0)
+
+    # 停流异常仍标记相机故障、释放锁并发送原有结束通知。
+    assert sdk_camera.faulted
+    assert not sdk_camera.capture_lock.locked()
+    assert capture_task.lock_released and capture_task.capture_finished.is_set()
+    assert machine.camera.current_capture is None
+    assert machine.active_cycle_id is None
+    assert not machine.camera.available
+
+    # 原始停流异常保留堆栈，不再产生肯定的停流成功描述。
+    stop_records = [
+        record for record in caplog.records
+        if record.getMessage().startswith("相机停止取流失败")
+    ]
+    assert len(stop_records) == 1
+    assert stop_records[0].levelno == logging.ERROR
+    assert stop_records[0].exc_info[1] is stop_error
+    assert not any(
+        "相机：已停止采集" in record.getMessage() for record in caplog.records
+    )
+
+    # 已分类错误交付原始失败事件，其他错误继续上报系统故障。
+    if error_type is MvsError:
+        event = machine.queue.get_nowait()
+        assert event.event_type == EventType.CAPTURE_FAILED
+        assert event.machine_id == "1" and event.cycle_id == context.cycle.cycle_id
+        assert event.payload == str(stop_error)
+        assert "MvsError: 模拟停止取流失败" in event.traceback_text
+        machine.discard_event_payload(event)
+        machine.queue.task_done()
+        assert timing_runtime.failures == []
+    else:
+        assert stop_error in timing_runtime.failures
+        assert machine.queue.empty()
 
 
 @pytest.mark.asyncio

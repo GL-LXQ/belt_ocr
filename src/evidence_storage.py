@@ -53,6 +53,9 @@ def save_evidence_images(
     created_image_paths: list[Path] = []
     created_directory_paths: list[Path] = []
 
+    # 设置正常保存的统计文案。
+    storage_result_format = "已写入：%s张"
+
     # 记录本轮编码、磁盘写入和总耗时。
     storage_started_at = time.perf_counter()
     encoding_duration_seconds = 0.0
@@ -92,6 +95,10 @@ def save_evidence_images(
                 writing_duration_seconds += time.perf_counter() - writing_started_at
             saved_image_count += 1
     except Exception as error:
+        # 设置失败保存及清理尝试的统计文案。
+        storage_result_format = "失败前写入：%s张，结果：写入失败，已尝试清理"
+
+        # 尝试清理本次新建的证据文件和目录。
         cleanup_evidence_write(
             EvidenceWriteResult(
                 created_image_paths=tuple(created_image_paths),
@@ -106,8 +113,9 @@ def save_evidence_images(
     finally:
         # 每轮汇总保存格式、图片数量及各阶段耗时。
         logger.debug(
-            "证据保存统计，格式：%s，图片：%s张，已写入：%s张，"
-            "编码：%.1fms，写盘：%.1fms，总耗时：%.1fms",
+            "证据保存统计，格式：%s，图片：%s张，"
+            + storage_result_format
+            + "，编码：%.1fms，写盘：%.1fms，总耗时：%.1fms",
             evidence_image_format.upper(),
             len(evidence_frames),
             saved_image_count,

@@ -742,13 +742,14 @@ class Camera:
             startup_timings[name] = "未发生" if value is None else f"{value:.1f}ms"
 
         # 将本轮原始停止原因转换为中文说明。
+        stop_reason = result.statistics["stop_reason"]
         stop_reason_text = {
             "duration": "达到采集时长",
             "frame_count": "达到目标帧数",
             "capture_timeout": "采集超时",
             "external_close": "现场关闭",
             "frame_processing_failed": "图片处理失败",
-        }[result.statistics["stop_reason"]]
+        }.get(stop_reason, f"未知停止原因：{stop_reason}")
 
         # 用一条正式日志记录采集结果。
         logger.info(

@@ -637,6 +637,63 @@ def test_capture_logs_real_results_and_chinese_stop_reason(
         assert "cycle_id=" not in record.getMessage()
 
 
+@pytest.mark.parametrize("log_level", [logging.INFO, logging.DEBUG])
+def test_unknown_stop_reason_preserves_capture_delivery(
+    camera_resources, capture_clock, monkeypatch, caplog, log_level
+):
+    """验证未知停止原因不阻断采集结果交付，日志保留原始原因和完整身份。"""
+    # 保留真实采集，只在采集结果中注入未来的停止原因。
+    caplog.set_level(log_level, logger=camera_module.__name__)
+    camera = camera_resources.camera
+    camera_resources.sdk_camera.clock = capture_clock
+    run_capture = CaptureTask.run_capture
+    capture_observations = []
+    unknown_stop_reason = "future_stop_reason"
+
+    def capture_with_unknown_stop_reason(capture_task):
+        result = run_capture(capture_task)
+        result.statistics["stop_reason"] = unknown_stop_reason
+        capture_observations.append((result, dict(result.statistics)))
+        return result
+
+    monkeypatch.setattr(CaptureTask, "run_capture", capture_with_unknown_stop_reason)
+    cycle_id = "unknown-stop-cycle-0123456789"
+
+    async def run_capture_workflow():
+        capture_task, workflow = camera.start_capture(cycle_id, 0)
+        await asyncio.wait_for(workflow, 1)
+
+    # 经过真实结果整理和发布入口，原始统计与帧保持完整。
+    asyncio.run(run_capture_workflow())
+    assert len(camera_resources.published_events) == 1
+    event = camera_resources.published_events[0]
+    result, statistics_before_delivery = capture_observations[0]
+    assert event.event_type == EventType.CAPTURE_COMPLETED
+    assert event.machine_id == "1" and event.cycle_id == cycle_id
+    assert event.payload is result
+    assert event.payload.statistics == statistics_before_delivery
+    assert event.payload.statistics["stop_reason"] == unknown_stop_reason
+    assert [frame.frame_number for frame in event.payload.frames] == [1, 2]
+    assert camera_resources.system_failures == []
+    assert camera_resources.sdk_camera.stopped and not camera.is_capturing
+
+    # INFO 安全显示未知原因，DEBUG 明细遵循当前日志级别。
+    records = [
+        record for record in caplog.records if record.name == camera_module.__name__
+    ]
+    completion_records = [
+        record for record in records if record.levelno == logging.INFO
+    ]
+    assert len(completion_records) == 1
+    assert completion_records[0].getMessage().endswith(
+        f"停止原因：未知停止原因：{unknown_stop_reason}"
+    )
+    debug_records = [record for record in records if record.levelno == logging.DEBUG]
+    assert len(debug_records) == (3 if log_level == logging.DEBUG else 0)
+    for record in records:
+        assert record.machine_id == "1" and record.cycle_id == cycle_id
+
+
 @pytest.mark.parametrize(
     ("configured_delay_ms", "elapsed_before_workflow_ms", "remaining_delay_ms"),
     [(0, 0, 0), (1800, 0, 1800), (750, 0, 750), (1800, 700, 1100), (1800, 2000, 0)],
