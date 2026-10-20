@@ -15,6 +15,7 @@ from src.exceptions import EvidenceAccessError
 
 
 logger = logging.getLogger(__name__)
+EVIDENCE_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".bmp")
 
 
 @dataclass(frozen=True)
@@ -105,7 +106,7 @@ class EvidenceService:
             raise EvidenceAccessError("证据目录读取失败。", 409) from error
 
     def list_files(self, cycle_id: str) -> tuple[list[EvidenceFile], str]:
-        """仅枚举一条记录目录当前层的 JPG 和 JPEG 文件。
+        """仅枚举一条记录目录当前层的 JPG、JPEG 和 BMP 文件。
 
         Args:
             cycle_id: 请求查看的周期编号。
@@ -119,7 +120,7 @@ class EvidenceService:
         return self._list_files(cycle_id, apply_retained=True)
 
     def list_all_files(self, cycle_id: str) -> tuple[list[EvidenceFile], str]:
-        """枚举当前周期目录内的全部普通 JPG/JPEG 文件。
+        """枚举当前周期目录内的全部普通 JPG、JPEG 和 BMP 文件。
 
         Args:
             cycle_id: 请求处理的周期编号。
@@ -140,16 +141,18 @@ class EvidenceService:
         try:
             directory = self.resolve_directory(cycle_id)
 
-            # 只列出当前目录中的普通 JPG 文件，为每张图片生成编号。
+            # 只列出当前目录中的普通证据图片。
             files = []
             with os.scandir(directory) as entries:
                 for entry in entries:
-                    if Path(entry.name).suffix.lower() not in (".jpg", ".jpeg"):
+                    if Path(entry.name).suffix.lower() not in EVIDENCE_IMAGE_SUFFIXES:
                         continue
                     if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
                         continue
                     if retained_names is not None and entry.name not in retained_names:
                         continue
+
+                    # 根据当前周期和文件名生成图片编号。
                     image_id = self.build_image_id(cycle_id, entry.name)
                     files.append(EvidenceFile(image_id, Path(entry.path)))
         except EvidenceAccessError as error:
@@ -162,7 +165,7 @@ class EvidenceService:
 
         # 按图片中的数值帧号排序。
         files.sort(key=lambda image: build_evidence_image_sort_key(image.path))
-        return files, "available" if files else "no_jpg"
+        return files, "available" if files else "no_images"
 
     def validate_selected_images(
         self,
@@ -185,7 +188,7 @@ class EvidenceService:
         files, state = self.list_all_files(cycle_id)
         if state != "available":
             messages = {
-                "no_jpg": "证据目录中没有可选择的 JPG / JPEG 图片。",
+                "no_images": "证据目录中没有可选择的 JPG / JPEG / BMP 图片。",
                 "missing_directory": "证据目录不存在，无法完成复核。",
                 "access_denied": "没有读取证据目录的权限，无法完成复核。",
                 "read_error": "证据目录读取失败，无法完成复核。",
@@ -296,7 +299,7 @@ class EvidenceService:
             # 逐项匹配图片编号，不保存其他文件条目。
             with os.scandir(directory) as entries:
                 for entry in entries:
-                    if Path(entry.name).suffix.lower() not in (".jpg", ".jpeg"):
+                    if Path(entry.name).suffix.lower() not in EVIDENCE_IMAGE_SUFFIXES:
                         continue
                     if retained_names is not None and entry.name not in retained_names:
                         continue

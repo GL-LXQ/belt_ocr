@@ -173,7 +173,7 @@ def verify_backup(backup_directory: Path, *, manifest: dict | None = None) -> di
             {
                 "cycle_count": 2,  # 周期记录数
                 "machine_count": 1,  # 机器记录数
-                "image_count": 8,  # JPG 证据文件数
+                "image_count": 8,  # JPG、JPEG 和 BMP 证据文件数
             }
     """
     # 读取清单格式与文件列表，不修改备份文件。
@@ -219,7 +219,7 @@ def verify_backup(backup_directory: Path, *, manifest: dict | None = None) -> di
     mappings = manifest["records"]
     if records != [(item[identity_key], item["source_directory"]) for item in mappings]:
         raise ValueError("备份路径映射与数据库记录不一致。")
-    # 检查每条记录的备份证据目录，并收集实际 JPG 文件。
+    # 检查每条记录的备份证据目录。
     image_paths = set()
     for item in mappings:
         evidence_directory = resolve_backup_path(backup_directory, item["backup_directory"])
@@ -229,12 +229,14 @@ def verify_backup(backup_directory: Path, *, manifest: dict | None = None) -> di
             or not evidence_directory.is_dir()
         ):
             raise ValueError(f"备份证据目录不合法：{item[identity_key]}")
+
+        # 收集当前目录中的 JPG、JPEG 和 BMP 证据文件。
         images = [
             path for path in evidence_directory.iterdir()
-            if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg"}
+            if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".bmp"}
         ]
         if not images:
-            raise ValueError(f"记录缺少 JPG 证据：{item[identity_key]}")
+            raise ValueError(f"记录缺少 JPG / JPEG / BMP 证据：{item[identity_key]}")
         image_paths.update(path.relative_to(backup_directory).as_posix() for path in images)
     if expected_paths != image_paths | {"measurements.sqlite3"}:
         raise ValueError("备份图片与记录目录不一致。")
@@ -423,17 +425,17 @@ def create_backup(
         if evidence_directory in copied_directories:
             continue
 
-        # 检查证据目录中的文件，收集全部 JPG，拒绝嵌套目录和符号链接。
+        # 收集当前目录中的普通 JPG、JPEG 和 BMP 证据。
         image_paths = []
         for image_path in evidence_directory.iterdir():
             if image_path.is_symlink() or image_path.is_dir():
                 raise ValueError(f"证据目录存在符号链接或嵌套目录：{image_path}")
-            if image_path.suffix.lower() in {".jpg", ".jpeg"}:
+            if image_path.suffix.lower() in {".jpg", ".jpeg", ".bmp"}:
                 if not image_path.is_file():
                     raise ValueError(f"证据不是普通图片文件：{image_path}")
                 image_paths.append(image_path)
         if not image_paths:
-            raise ValueError(f"记录缺少 JPG 证据：{cycle_id}")
+            raise ValueError(f"记录缺少 JPG / JPEG / BMP 证据：{cycle_id}")
         # 复制图片并同步写盘，再核对复制前后的摘要。
         target_directory = staging_directory / relative_directory
         target_directory.mkdir(parents=True)

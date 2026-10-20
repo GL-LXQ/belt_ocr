@@ -1,7 +1,9 @@
 """验证新周期按现场开始日期保存证据目录，并将实际路径写入数据库。"""
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -40,28 +42,27 @@ def onsite_clock(monkeypatch):
     return clock
 
 
-@pytest.fixture
-def evidence_runtime(tmp_path):
+@pytest.fixture(params=["jpg", "bmp"])
+def evidence_runtime(tmp_path, request):
     """创建临时数据库，并以真实保存流程构造机器运行对象。"""
     # 使用独立配置根目录和临时 SQLite 数据库。
     configuration = AppConfig(
         database_path=tmp_path / "runtime.db",
         evidence_directory=tmp_path / "configured-evidence",
         mvs_development_directory=tmp_path,
+        evidence_image_format=request.param,
     )
     initialize_database_schema(configuration.database_path)
     database = Database(configuration)
     failures = []
 
-    # 在实际入库前检查本轮两张证据已经完整写入。
+    # 在实际入库前检查本轮证据已经完整写入。
     write_record = database.write_cycle_record
 
     def write_after_images(record):
-        assert {path.name for path in record.evidence_directory.iterdir()} == {
-            "frame-1.jpg",
-            "frame-2.jpg",
-        }
-        for image_path in record.evidence_directory.iterdir():
+        image_paths = tuple(record.evidence_directory.iterdir())
+        assert image_paths
+        for image_path in image_paths:
             assert image_path.read_bytes() == b"encoded-image"
         write_record(record)
 
@@ -226,8 +227,8 @@ async def test_saved_evidence_uses_local_start_date_and_matches_database(
     images, state = EvidenceService(service).list_files("cycle-1")
     assert state == "available"
     assert {image.path for image in images} == {
-        expected_directory / "frame-1.jpg",
-        expected_directory / "frame-2.jpg",
+        expected_directory / f"frame-1.{machine.config.evidence_image_format}",
+        expected_directory / f"frame-2.{machine.config.evidence_image_format}",
     }
     evidence_runtime.database.write_cycle_record.assert_called_once()
     assert evidence_runtime.failures == []
@@ -267,9 +268,170 @@ async def test_machine_and_cycle_evidence_directories_stay_isolated(
         )
         assert record["evidence_directory"] == str(expected_directory)
         assert {path.name for path in expected_directory.iterdir()} == {
-            "frame-1.jpg",
-            "frame-2.jpg",
+            f"frame-1.{evidence_runtime.configuration.evidence_image_format}",
+            f"frame-2.{evidence_runtime.configuration.evidence_image_format}",
         }
         saved_directories.add(record["evidence_directory"])
     assert len(saved_directories) == 4
+    assert evidence_runtime.failures == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("business_case", ["normal", "ocr_review", "frequency_missing"])
+async def test_image_format_keeps_original_evidence_selection(
+    evidence_runtime, onsite_clock, business_case
+):
+    # 准备已选证据和本轮另外采集的原始帧。
+    machine = evidence_runtime.create_machine("1")
+    context = create_closed_cycle(machine, "cycle-1", "2026-10-19T03:00:00+00:00")
+    selected_frames = context.cycle.ocr_result.selected_frames
+    additional_frames = tuple(
+        replace(frame, frame_id=f"frame-{frame_number}", camera_frame=object())
+        for frame, frame_number in zip(selected_frames, (3, 4))
+    )
+    captured_frames = selected_frames + additional_frames
+
+    # 只在 OCR 待复核时选择全部采集帧。
+    review_reason = "文字识别需要复核" if business_case == "ocr_review" else None
+    context.cycle.ocr_result = replace(
+        context.cycle.ocr_result,
+        review_frames=captured_frames,
+        review_reason=review_reason,
+    )
+    if business_case == "frequency_missing":
+        context.cycle.final_frequency = None
+        context.cycle.measurement_frequencies.clear()
+        context.cycle.frequency_state = FrequencyState.FAILED
+
+    # 等待后台保存和任务回调结束。
+    await machine.try_finalize_cycle_result(context.cycle)
+    storage_task = context.result_storage_task
+    await storage_task
+    await asyncio.sleep(0)
+
+    # 图片数量、帧编号和编码输入始终遵循原有业务选择。
+    repository = CycleRecordRepo(evidence_runtime.configuration.database_path)
+    record = repository.get_record("cycle-1")
+    saved_frames = captured_frames if review_reason else selected_frames
+    image_format = machine.config.evidence_image_format
+    image_directory = evidence_runtime.configuration.evidence_directory.joinpath(
+        "2026", "10", "19", "1", "cycle-1"
+    )
+    assert {image.name for image in image_directory.iterdir()} == {
+        f"{frame.frame_id}.{image_format}" for frame in saved_frames
+    }
+    assert machine.camera.encode_image.call_count == len(saved_frames)
+    for encode_call, frame in zip(
+        machine.camera.encode_image.call_args_list, saved_frames
+    ):
+        assert encode_call.args == (frame.camera_frame,)
+        assert encode_call.kwargs == {"image_format": image_format}
+
+    # 周期记录保存复核状态，后台任务与图片引用均完成释放。
+    assert record["needs_review"] == (business_case != "normal")
+    assert context.cycle.state == CycleState.COMMITTED
+    assert context.cycle.ocr_result is None
+    assert context.result_storage_task is None
+    assert "cycle-1" not in machine.cycle_contexts
+    assert evidence_runtime.failures == []
+
+
+@pytest.mark.asyncio
+async def test_background_storage_preserves_capacity_and_waits_during_stop(
+    evidence_runtime, onsite_clock
+):
+    # 让第一张证据的编码在线程中等待。
+    machine = evidence_runtime.create_machine("1")
+    machine.config = replace(machine.config, max_inflight_cycles=1)
+    machine.camera.available = True
+    machine.camera.is_capturing = False
+    machine.camera.stop = AsyncMock()
+    context = create_closed_cycle(machine, "cycle-1", "2026-10-19T03:00:00+00:00")
+    encoding_started = Event()
+    finish_encoding = Event()
+    encoding_thread_ids = []
+
+    def encode_after_release(camera_frame, image_format="jpg"):
+        encoding_thread_ids.append(get_ident())
+        encoding_started.set()
+        assert finish_encoding.wait(timeout=5)
+        return b"encoded-image"
+
+    machine.camera.encode_image.side_effect = encode_after_release
+    event_loop_thread_id = get_ident()
+
+    # 保存任务执行期间，事件循环继续运行且本轮仍占用周期位置。
+    await machine.try_finalize_cycle_result(context.cycle)
+    storage_task = context.result_storage_task
+    shutdown_task = None
+    try:
+        assert await asyncio.to_thread(encoding_started.wait, 5)
+        assert context.cycle.state == CycleState.SAVING_RESULT
+        assert machine.cycle_contexts["cycle-1"] is context
+        assert machine.get_cycle_start_rejection_reason() == "cycle_capacity"
+        assert not storage_task.done()
+        evidence_runtime.database.write_cycle_record.assert_not_called()
+
+        # 停止监测继续等待已经开始的证据保存。
+        shutdown_task = asyncio.create_task(machine.release_resources("停止监测"))
+        await asyncio.sleep(0)
+        assert not shutdown_task.done()
+    finally:
+        finish_encoding.set()
+        await storage_task
+        if shutdown_task is not None:
+            await shutdown_task
+        await asyncio.sleep(0)
+
+    # 编码始终位于后台线程，保存完成后归还周期位置。
+    assert encoding_thread_ids
+    assert all(thread_id != event_loop_thread_id for thread_id in encoding_thread_ids)
+    assert context.cycle.state == CycleState.COMMITTED
+    assert context.result_storage_task is None
+    assert "cycle-1" not in machine.cycle_contexts
+    assert machine.get_cycle_start_rejection_reason() is None
+    machine.camera.stop.assert_awaited_once()
+    assert evidence_runtime.failures == []
+
+
+@pytest.mark.asyncio
+async def test_new_monitor_format_preserves_previous_cycle_images(
+    evidence_runtime, onsite_clock
+):
+    # 第一轮监测按当前配置完成保存。
+    first_machine = evidence_runtime.create_machine("1")
+    first_context = create_closed_cycle(
+        first_machine, "cycle-1", "2026-10-19T03:00:00+00:00"
+    )
+    await first_machine.try_finalize_cycle_result(first_context.cycle)
+    await first_context.result_storage_task
+    first_format = first_machine.config.evidence_image_format
+
+    # 下一轮监测使用另一份格式配置和新的周期身份。
+    second_machine = evidence_runtime.create_machine("1")
+    second_format = "bmp" if first_format == "jpg" else "jpg"
+    second_machine.config = replace(
+        second_machine.config, evidence_image_format=second_format
+    )
+    second_context = create_closed_cycle(
+        second_machine, "cycle-2", "2026-10-19T03:00:00+00:00"
+    )
+    await second_machine.try_finalize_cycle_result(second_context.cycle)
+    await second_context.result_storage_task
+
+    # 两轮保留各自后缀、原始身份和完整图片内容。
+    cycle_directory = evidence_runtime.configuration.evidence_directory.joinpath(
+        "2026", "10", "19", "1"
+    )
+    for cycle_id, image_format in (
+        ("cycle-1", first_format),
+        ("cycle-2", second_format),
+    ):
+        image_paths = tuple((cycle_directory / cycle_id).iterdir())
+        assert {image.name for image in image_paths} == {
+            f"frame-1.{image_format}",
+            f"frame-2.{image_format}",
+        }
+        assert all(image.read_bytes() == b"encoded-image" for image in image_paths)
+    assert first_machine.config.evidence_image_format == first_format
     assert evidence_runtime.failures == []

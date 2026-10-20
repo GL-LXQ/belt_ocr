@@ -1,0 +1,112 @@
+"""验证证据备份、校验和恢复完整保留 JPG、JPEG 与 BMP。"""
+
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from scripts.backup_cycles import create_backup, restore_backup, verify_backup
+from src.database import initialize_database_schema
+
+
+@pytest.fixture(name="backup_source")
+def create_backup_source(tmp_path: Path):
+    """创建包含一条周期记录的真实数据库与证据目录。"""
+    # 初始化业务数据库和本轮证据目录。
+    database_path = tmp_path / "business.sqlite3"
+    evidence_root = tmp_path / "evidence"
+    evidence_directory = evidence_root / "2026" / "10" / "20" / "1" / "cycle-1"
+    evidence_directory.mkdir(parents=True)
+    initialize_database_schema(database_path)
+
+    # 写入记录中授权的绝对证据目录。
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO cycle_records "
+            "(cycle_id, machine_id, start_time, finish_time, recognized_lines, "
+            "evidence_directory) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "cycle-1",
+                "1",
+                "2026-10-20T00:00:00+00:00",
+                "2026-10-20T00:00:01+00:00",
+                '["OCRTEXT"]',
+                str(evidence_directory),
+            ),
+        )
+    return SimpleNamespace(
+        database_path=database_path,
+        evidence_root=evidence_root,
+        evidence_directory=evidence_directory,
+    )
+
+
+@pytest.mark.parametrize(
+    "filenames",
+    [
+        ("frame-1.jpg",),
+        ("frame-1.bmp",),
+        ("frame-1.jpg", "frame-2.JPEG", "frame-3.BMP"),
+    ],
+)
+def test_backup_and_restore_preserve_all_evidence_formats(
+    tmp_path: Path, backup_source, filenames: tuple[str, ...]
+) -> None:
+    # 为每张证据准备不同内容，并保留不属于图片的旁文件。
+    original_contents = {filename: filename.encode("ascii") for filename in filenames}
+    for filename, content in original_contents.items():
+        (backup_source.evidence_directory / filename).write_bytes(content)
+    notes_path = backup_source.evidence_directory / "notes.txt"
+    notes_path.write_bytes(b"keep notes")
+
+    # 执行实际 SQLite 快照和证据复制。
+    backup_directory = create_backup(
+        backup_source.database_path,
+        backup_source.evidence_root,
+        tmp_path / "backup",
+    )
+    manifest = json.loads((backup_directory / "manifest.json").read_text("utf-8"))
+    relative_directory = Path(manifest["records"][0]["backup_directory"])
+    backup_images = backup_directory / relative_directory
+
+    # 备份清单与实际图片均包含全部格式，没有遗漏 BMP。
+    assert manifest["image_count"] == len(filenames)
+    assert {
+        Path(item["path"]).name
+        for item in manifest["files"]
+        if item["path"] != "measurements.sqlite3"
+    } == set(filenames)
+    assert verify_backup(backup_directory)["image_count"] == len(filenames)
+    for filename, content in original_contents.items():
+        assert (backup_images / filename).read_bytes() == content
+
+    # 恢复后继续校验完整文件和重映射的证据目录。
+    restored_directory = restore_backup(backup_directory, tmp_path / "restored")
+    assert verify_backup(restored_directory)["image_count"] == len(filenames)
+    restored_images = restored_directory / relative_directory
+    assert {image.name for image in restored_images.iterdir()} == set(filenames)
+    for filename, content in original_contents.items():
+        assert (restored_images / filename).read_bytes() == content
+        assert (backup_source.evidence_directory / filename).read_bytes() == content
+
+    restored_database_path = restored_directory / "measurements.sqlite3"
+    with closing(sqlite3.connect(restored_database_path)) as connection:
+        restored_path = connection.execute(
+            "SELECT evidence_directory FROM cycle_records WHERE cycle_id='cycle-1'"
+        ).fetchone()[0]
+    assert restored_path == str(restored_images)
+    assert notes_path.read_bytes() == b"keep notes"
+
+
+def test_backup_reports_supported_formats_when_evidence_is_missing(
+    tmp_path: Path, backup_source
+) -> None:
+    with pytest.raises(ValueError, match="缺少 JPG / JPEG / BMP 证据"):
+        create_backup(
+            backup_source.database_path,
+            backup_source.evidence_root,
+            tmp_path / "backup",
+        )

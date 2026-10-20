@@ -34,7 +34,9 @@ class EvidencePageData(BaseModel):
     """说明一个证据目录的当前分页结果。"""
 
     images: list[EvidenceImageData]
-    state: Literal["available", "no_jpg", "missing_directory", "access_denied", "read_error"]
+    state: Literal[
+        "available", "no_images", "missing_directory", "access_denied", "read_error"
+    ]
     count: int | None
     page: int
     page_size: int
@@ -112,7 +114,7 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
             return evidence_error_response(error)
 
         # 目录异常时不伪造图片数量，成功枚举后才显示现存数量。
-        count = len(files) if state in ("available", "no_jpg") else None
+        count = len(files) if state in ("available", "no_images") else None
         total_pages = max(1, (len(files) + page_size - 1) // page_size)
 
         # 生成当前页的原图和缩略图访问地址。
@@ -162,7 +164,7 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
             thumbnail: 是否生成有限尺寸的缩略图。
 
         Returns:
-            Response(...)  # JPEG 字节或统一中文错误响应
+            Response(...)  # 原图、JPEG 缩略图或统一中文错误响应
         """
         try:
             image_file, filename, size = resolve_service(request).open_image(cycle_id, image_id)
@@ -176,8 +178,8 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
                 with image_file, THUMBNAIL_SLOTS, warnings.catch_warnings():
                     warnings.simplefilter("error", Image.DecompressionBombWarning)
                     with Image.open(image_file) as source:
-                        if source.format != "JPEG":
-                            raise UnidentifiedImageError("证据不是 JPEG 图片。")
+                        if source.format not in ("JPEG", "BMP"):
+                            raise UnidentifiedImageError("证据不是 JPEG 或 BMP 图片。")
 
                         # 生成最大边长为 640 像素的 JPEG 缩略图。
                         source.thumbnail((640, 640))
@@ -187,6 +189,21 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
             except (OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning):
                 return evidence_error_response(EvidenceAccessError("图片无法解码，原始文件仍保留。", 422))
 
+        # 根据原图文件头确定响应格式。
+        try:
+            image_signature = image_file.read(2)
+            image_file.seek(0)
+            media_type = {b"\xff\xd8": "image/jpeg", b"BM": "image/bmp"}.get(
+                image_signature
+            )
+            if media_type is None:
+                raise UnidentifiedImageError("证据不是 JPEG 或 BMP 图片。")
+        except (OSError, ValueError):
+            image_file.close()
+            return evidence_error_response(
+                EvidenceAccessError("图片无法识别，原始文件仍保留。", 422)
+            )
+
         # 原图分块读取，不在服务端缓存完整图片。
         def iterate_image():
             """从已打开的文件逐块读取图片。
@@ -195,7 +212,7 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
                 无。
 
             Returns:
-                bytes  # 每块最多 65536 字节的 JPEG 内容
+                bytes  # 每块最多 65536 字节的原图内容
             """
             while image_chunk := image_file.read(65536):
                 yield image_chunk
@@ -204,7 +221,7 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
         headers["Content-Disposition"] = f"inline; filename*=UTF-8''{quote(filename, safe='')}"
         return ResourceStreamingResponse(
             iterate_image(),
-            media_type="image/jpeg",
+            media_type=media_type,
             headers=headers,
             release=lambda: run_blocking_operation(image_file.close),
         )

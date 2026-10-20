@@ -143,7 +143,7 @@ beforeEach(() => {
                 },
               ]
             : [],
-        state: record.needs_review && !record.reviewed_at ? 'available' : 'no_jpg',
+        state: record.needs_review && !record.reviewed_at ? 'available' : 'no_images',
         count: record.needs_review && !record.reviewed_at ? 1 : 0,
         page: 1,
         page_size: 24,

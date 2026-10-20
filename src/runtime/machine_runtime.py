@@ -2442,11 +2442,19 @@ class MachineRuntime:
             返回示例：
                 None  # 证据图片和周期记录均已保存
         """
+        # 从本轮监测配置固定文件后缀和相机编码格式。
+        evidence_image_format = self.config.evidence_image_format
+        encode_image = partial(
+            self.camera.encode_image,
+            image_format=evidence_image_format,
+        )
+
         # 保存本轮证据图片，失败时由图片存储模块清理本次新建文件。
         write_result = save_evidence_images(
             evidence_directory=record.evidence_directory,
             evidence_frames=evidence_frames,
-            encode_image=self.camera.encode_image,
+            encode_image=encode_image,
+            evidence_image_format=evidence_image_format,
         )
 
         # 所有证据图片保存成功后，再写入周期记录。

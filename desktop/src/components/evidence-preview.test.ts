@@ -42,7 +42,7 @@ let respond: (url: URL) => Response | Promise<Response>
  *       filename // 原始文件名
  *       url // 鉴权原图地址
  *       thumbnail_url // 鉴权缩略图地址
- *     state // available 或 no_jpg
+ *     state // available 或 no_images
  *     count // 证据图片总数
  *     page // 当前页码
  *     page_size // 每页图片数量
@@ -61,7 +61,7 @@ function evidencePage(count = 6, page = 1, cycleId = 'session-one', size = 24): 
         thumbnail_url: `${path}/thumbnail`,
       }
     }),
-    state: count ? 'available' : 'no_jpg',
+    state: count ? 'available' : 'no_images',
     count,
     page,
     page_size: size,
@@ -161,6 +161,31 @@ afterEach(() => {
 })
 
 describe('历史记录紧凑证据预览', () => {
+  it('JPG、JPEG、BMP 混合证据保持服务端顺序，并读取选中的原图', async () => {
+    // 生成同一周期中三种后缀的混合证据列表。
+    const images = evidencePage(3)
+    images.images[1]!.filename = 'frame-2.jpeg'
+    images.images[2]!.filename = 'frame-3.bmp'
+    respond = (url) =>
+      url.searchParams.has('page')
+        ? success(images)
+        : new Response(new Blob(['image'], { type: 'image/bmp' }))
+    const wrapper = mountViewer()
+    await flushPromises()
+
+    // 文件列表按接口顺序展示，切换后显示 BMP 原图文件名。
+    expect(wrapper.findAll('.evidence-file').map((file) => file.text())).toEqual([
+      'frame-1.jpg',
+      'frame-2.jpeg',
+      'frame-3.bmp',
+    ])
+    await wrapper.get('[aria-label="下一张图片"]').trigger('click')
+    await wrapper.get('[aria-label="下一张图片"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.evidence-canvas img').attributes('alt')).toBe('frame-3.bmp')
+    expect(requests.some(({ url }) => url.pathname.endsWith('/evidence/3'))).toBe(true)
+  })
+
   it('默认模式仍直接显示完整查看器并默认读取原图', async () => {
     const wrapper = mountViewer()
     await flushPromises()
@@ -419,7 +444,7 @@ describe('历史记录紧凑证据预览', () => {
   })
 
   it.each([
-    ['no_jpg', '证据目录中没有 JPG / JPEG 图片', 0],
+    ['no_images', '证据目录中没有 JPG / JPEG / BMP 图片', 0],
     ['missing_directory', '证据目录不存在', null],
     ['access_denied', '没有读取证据目录的权限', null],
     ['read_error', '证据目录读取失败', null],
@@ -760,7 +785,7 @@ describe('周期详情左栏证据复核面板', () => {
   it('详情面板空状态保留原有提示，不渲染缩略图与分页', async () => {
     const { wrapper } = mountDetail(0)
     await flushPromises()
-    expect(wrapper.get('[role="status"]').text()).toContain('证据目录中没有 JPG / JPEG 图片')
+    expect(wrapper.get('[role="status"]').text()).toContain('证据目录中没有 JPG / JPEG / BMP 图片')
     expect(wrapper.find('.evidence-canvas').exists()).toBe(false)
     expect(wrapper.find('.evidence-detail-footer').exists()).toBe(false)
     expect(wrapper.findAll('.evidence-detail-thumbnail')).toHaveLength(0)

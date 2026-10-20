@@ -51,7 +51,7 @@ const currentNumber = computed(
 const selectedCount = computed(() => props.selectedImageIds?.length ?? 0)
 const native = isTauri()
 const stateMessages: Record<string, string> = {
-  no_jpg: '证据目录中没有 JPG / JPEG 图片',
+  no_images: '证据目录中没有 JPG / JPEG / BMP 图片',
   missing_directory: '证据目录不存在',
   access_denied: '没有读取证据目录的权限',
   read_error: '证据目录读取失败',

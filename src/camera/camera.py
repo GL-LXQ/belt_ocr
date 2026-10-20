@@ -463,17 +463,21 @@ class Camera:
         """
         return self.sdk_camera is not None and self.sdk_camera.capture_lock.locked()
 
-    def encode_image(self, camera_frame: CameraFrame) -> bytes:
-        """将独立相机帧编码为 JPG 文件字节。
+    def encode_image(
+        self,
+        camera_frame: CameraFrame,
+        image_format: str = "jpg",
+    ) -> bytes:
+        """将独立相机帧编码为指定格式的图片文件字节。
 
         Args:
             camera_frame: 已复制到程序内存的原始相机帧。
+            image_format: 本轮监测确定的保存格式，接受 jpg 或 bmp。
 
         Returns:
-            返回示例：
-                b"\xff\xd8...\xff\xd9"  # 完整 JPG 文件字节，示例省略图片内容
+            bytes  # 当前配置格式的完整图片文件字节
         """
-        return self.sdk_camera.encode_image(camera_frame)
+        return self.sdk_camera.encode_image(camera_frame, image_format=image_format)
 
     def start_capture(
         self,

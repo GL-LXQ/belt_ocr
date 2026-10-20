@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { api, ApiError } from '../lib/api'
 import { runtime } from '../composables/useRuntime'
-import type { Configuration } from '../lib/types'
+import type { Configuration, Snapshot } from '../lib/types'
 import ConfigurationView from './ConfigurationView.vue'
 
 vi.mock('../lib/api', async (importOriginal) => ({
@@ -36,6 +36,7 @@ function getButton(label: string) {
 beforeEach(() => {
   runtime.value = null
   settings = {
+    evidence_image_format: 'jpg',
     camera_exposure_time_us: 80,
     camera_gain: 0,
     camera_frame_rate_enabled: false,
@@ -84,6 +85,47 @@ afterEach(() => {
 })
 
 describe('相机采集配置', () => {
+  it('证据格式默认 JPG，切换 BMP 后按原流程保存和重新读取', async () => {
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+
+    // 读取单选项并核对默认保存格式。
+    const formatControl = wrapper.get('[aria-label="证据图片保存格式"]')
+    expect(formatControl.text()).toContain('JPG（生产推荐）')
+    expect(formatControl.text()).toContain('BMP（现场调试）')
+    expect(formatControl.get<HTMLInputElement>('input[value="jpg"]').element.checked).toBe(true)
+    expect(wrapper.get('.readonly-section').text()).not.toContain('evidence_image_format')
+
+    // 保存 BMP 草稿并显示下一次启动生效的反馈。
+    await formatControl.get('input[value="bmp"]').setValue(true)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const saveRequest = vi.mocked(api).mock.calls.find(([, options]) => options?.method === 'PUT')!
+    expect(JSON.parse(saveRequest[1]!.body as string).settings.evidence_image_format).toBe('bmp')
+    expect(wrapper.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
+
+    // 重新读取后保持已保存的 BMP 选项。
+    await getButton('重新读取').trigger('click')
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('input[value="bmp"]').element.checked).toBe(true)
+    expect(wrapper.get<HTMLInputElement>('input[value="jpg"]').element.checked).toBe(false)
+  })
+
+  it('监测运行期间禁止切换证据图片保存格式', async () => {
+    runtime.value = { running: true } as Snapshot
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+
+    // 运行期间保持原选择，并禁用保存格式和配置提交。
+    const formatControl = wrapper.get('[aria-label="证据图片保存格式"]')
+    for (const input of formatControl.findAll('input')) {
+      expect(input.attributes('disabled')).toBeDefined()
+    }
+    expect(formatControl.get<HTMLInputElement>('input[value="jpg"]').element.checked).toBe(true)
+    expect(getButton('保存配置').attributes('disabled')).toBeDefined()
+    expect(vi.mocked(api).mock.calls.some(([, options]) => options?.method === 'PUT')).toBe(false)
+  })
+
   it('按时间采集显示采集时长和独立超时，目标帧数保留在草稿中', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()

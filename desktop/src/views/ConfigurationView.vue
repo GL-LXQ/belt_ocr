@@ -35,6 +35,7 @@ interface ConfigField {
   minimum?: number
   maximum?: number
   type: 'number' | 'text' | 'switch' | 'radio'
+  options?: { value: string; label: string }[]
 }
 const groups: {
   name: string
@@ -51,6 +52,10 @@ const groups: {
         key: 'capture_stop_mode',
         label: '采集停止模式',
         type: 'radio',
+        options: [
+          { value: 'duration', label: '按时间采集' },
+          { value: 'frames', label: '按帧数采集' },
+        ],
       },
       { key: 'camera_frame_rate_enabled', label: '限制相机帧率', type: 'switch' },
       {
@@ -130,6 +135,15 @@ const groups: {
       { key: 'ocr_result_timeout_ms', label: 'OCR 处理期限', type: 'number', unit: 'ms' },
       { key: 'max_cycle_open_ms', label: '周期期限', type: 'number', unit: 'ms' },
       { key: 'diagnostics.enabled', label: 'OCR 诊断模式', type: 'switch' },
+      {
+        key: 'evidence_image_format',
+        label: '证据图片保存格式',
+        type: 'radio',
+        options: [
+          { value: 'jpg', label: 'JPG（生产推荐）' },
+          { value: 'bmp', label: 'BMP（现场调试）' },
+        ],
+      },
     ],
   },
 ]
@@ -539,11 +553,12 @@ onActivated(() => {
                         : invalidFields.find((item) => item.field === field.key)?.message
                     "
                   >
-                    <!-- 选择按时间或按帧数停止本轮采集。 -->
+                    <!-- 选择采集停止模式或证据图片保存格式。 -->
                     <ElRadioGroup
                       v-if="field.type === 'radio'"
                       :id="field.key"
-                      :model-value="draft[field.key] ?? 'duration'"
+                      :model-value="draft[field.key] ?? field.options?.[0]?.value"
+                      :disabled="field.key === 'evidence_image_format' && locked"
                       :aria-label="field.label"
                       :aria-invalid="
                         fieldError === field.key ||
@@ -551,8 +566,12 @@ onActivated(() => {
                       "
                       @update:model-value="updateField(field, String($event))"
                     >
-                      <ElRadioButton value="duration">按时间采集</ElRadioButton>
-                      <ElRadioButton value="frames">按帧数采集</ElRadioButton>
+                      <ElRadioButton
+                        v-for="option in field.options"
+                        :key="option.value"
+                        :value="option.value"
+                        >{{ option.label }}</ElRadioButton
+                      >
                     </ElRadioGroup>
                     <ElSwitch
                       v-else-if="field.type === 'switch'"

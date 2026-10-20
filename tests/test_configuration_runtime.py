@@ -45,6 +45,99 @@ def create_configuration_file(configuration_directory: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("image_format", [None, "jpg", "bmp"])
+def test_evidence_image_format_loads_default_and_configured_values(
+    tmp_path: Path,
+    image_format: str | None,
+) -> None:
+    """验证旧配置默认 JPG，显式 JPG 和 BMP 保持原值。"""
+    # 为当前场景写入可选的证据图片保存格式。
+    create_configuration_file(tmp_path)
+    configuration_path = tmp_path / "config.yaml"
+    document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
+    if image_format is not None:
+        document["application"]["evidence_image_format"] = image_format
+        configuration_path.write_text(
+            yaml.safe_dump(document, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+
+    # 运行配置和页面快照使用相同的格式默认值。
+    configuration = load_config(tmp_path)
+    snapshot = ConfigurationService(tmp_path).read_configuration()
+    expected_format = image_format or "jpg"
+    assert configuration.evidence_image_format == expected_format
+    assert snapshot["settings"]["evidence_image_format"] == expected_format
+
+
+@pytest.mark.parametrize("image_format", ["bmp", "jpg"])
+def test_evidence_image_format_saves_to_application_section(
+    tmp_path: Path,
+    image_format: str,
+) -> None:
+    """验证保存格式沿用现有配置流程并写回 application。"""
+    # 从相反的已保存格式开始读取页面草稿。
+    create_configuration_file(tmp_path)
+    configuration_path = tmp_path / "config.yaml"
+    document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
+    document["application"]["evidence_image_format"] = (
+        "jpg" if image_format == "bmp" else "bmp"
+    )
+    configuration_path.write_text(
+        yaml.safe_dump(document, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+
+    # 保存单个格式字段并重新读取页面和运行配置。
+    saved_snapshot = service.save_configuration(
+        {"evidence_image_format": image_format},
+        lambda: {"machines": [{"id": 1, "enabled": True}]},
+        expected_revision=snapshot["revision"],
+    )
+    saved_document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
+    assert saved_document["application"]["evidence_image_format"] == image_format
+    assert saved_snapshot["settings"]["evidence_image_format"] == image_format
+    assert saved_snapshot["restart_required"] is False
+    assert load_config(tmp_path).evidence_image_format == image_format
+
+
+@pytest.mark.parametrize(
+    "image_format",
+    ["jpeg", "BMP", "png", "", None, True, 85, ["bmp"], {"format": "bmp"}],
+)
+def test_evidence_image_format_rejects_invalid_configuration_and_drafts(
+    tmp_path: Path,
+    image_format: object,
+) -> None:
+    """验证非法格式被启动校验和页面保存拒绝。"""
+    # 从合法文件读取页面基线后提交非法格式。
+    create_configuration_file(tmp_path)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    configuration_path = tmp_path / "config.yaml"
+    original_bytes = configuration_path.read_bytes()
+    with pytest.raises(ConfigurationServiceError) as error_information:
+        service.save_configuration(
+            {"evidence_image_format": image_format},
+            lambda: {"machines": [{"id": 1, "enabled": True}]},
+            expected_revision=snapshot["revision"],
+        )
+    assert error_information.value.field == "evidence_image_format"
+    assert configuration_path.read_bytes() == original_bytes
+
+    # 手工写入相同非法值时，启动读取同样拒绝。
+    document = yaml.safe_load(original_bytes)
+    document["application"]["evidence_image_format"] = image_format
+    configuration_path.write_text(
+        yaml.safe_dump(document, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="evidence_image_format 必须是 jpg 或 bmp"):
+        load_config(tmp_path)
+
+
 def test_configuration_saves_preserve_comments_and_unedited_settings(
     tmp_path: Path,
 ) -> None:
@@ -287,6 +380,7 @@ def test_runtime_host_uses_latest_configuration_on_each_start(tmp_path: Path, mo
         key: value for key, value in snapshot["settings"].items() if key in EDITABLE_SECTIONS
     }
     draft.update(
+        evidence_image_format="bmp",
         camera_gain=2.5,
         camera_frame_rate_enabled=True,
         camera_frame_rate_fps=125.5,
@@ -303,6 +397,8 @@ def test_runtime_host_uses_latest_configuration_on_each_start(tmp_path: Path, mo
     asyncio.run(run_once())
 
     assert len(created_runtimes) == 2
+    assert loaded_configurations[0].evidence_image_format == "jpg"
+    assert loaded_configurations[1].evidence_image_format == "bmp"
     assert loaded_configurations[0].camera_gain == 0.0
     assert loaded_configurations[0].camera_frame_rate_enabled is False
     assert loaded_configurations[0].camera_frame_rate_fps == 100.0
@@ -672,6 +768,7 @@ def test_configuration_response_includes_independent_section_fields(tmp_path):
     assert settings["capture_window_ms"] == 2000
     assert settings["capture_target_frame_count"] == 120
     assert settings["capture_timeout_ms"] == 3000
+    assert settings["evidence_image_format"] == "jpg"
     assert settings["mvs_development_directory"] == "mvs"
 
 
@@ -689,7 +786,11 @@ def test_runtime_guard_blocks_extended_configuration_save(tmp_path, monkeypatch)
     # 复用真实配置保存，只替换硬件锁和快照刷新。
     def save_draft():
         return Result.ok(service.save_configuration(
-            {"capture_start_delay_ms": 1800, "diagnostics.enabled": True},
+            {
+                "capture_start_delay_ms": 1800,
+                "diagnostics.enabled": True,
+                "evidence_image_format": "bmp",
+            },
             machine_reader,
             expected_revision=snapshot["revision"],
         ))
@@ -713,6 +814,7 @@ def test_runtime_guard_blocks_extended_configuration_save(tmp_path, monkeypatch)
 
     asyncio.run(check_monitoring_guard())
     assert load_config(tmp_path).capture_start_delay_ms == 1800
+    assert load_config(tmp_path).evidence_image_format == "bmp"
 
 
 def test_sdk_path_validation_preserves_file_and_allows_unchanged_path(tmp_path):

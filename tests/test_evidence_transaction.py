@@ -3,12 +3,13 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from src.database import Database, initialize_database_schema
 from src.evidence_storage import save_evidence_images
-from src.exceptions import EvidenceWriteError
+from src.exceptions import EvidenceWriteError, MvsError
 from src.models import CycleFrame
 from src.repo.cycle_record_repo import CycleRecord
 from src.runtime.machine_runtime import MachineRuntime
@@ -41,7 +42,8 @@ def create_cycle_record(evidence_directory: Path) -> CycleRecord:
     )
 
 
-@pytest.mark.parametrize("failure_stage", ["image", "database"])
+@pytest.mark.parametrize("evidence_image_format", ["jpg", "bmp"])
+@pytest.mark.parametrize("failure_stage", ["encoding", "image", "database"])
 @pytest.mark.parametrize("directory_exists", [False, True])
 @pytest.mark.parametrize("shared_date_directory", [False, True])
 def test_save_failure_cleans_only_new_images_and_empty_directories(
@@ -50,6 +52,7 @@ def test_save_failure_cleans_only_new_images_and_empty_directories(
     failure_stage: str,
     directory_exists: bool,
     shared_date_directory: bool,
+    evidence_image_format: str,
 ) -> None:
     # 准备当前周期的年月日目录。
     evidence_root = tmp_path / "evidence"
@@ -69,28 +72,36 @@ def test_save_failure_cleans_only_new_images_and_empty_directories(
     for directory in protected_directories:
         directory.mkdir(parents=True)
         (directory / "existing.jpg").write_bytes(b"existing")
+        (directory / "existing.bmp").write_bytes(b"existing-bmp")
 
     # 按场景准备当前周期已有目录和文件。
     current_directory = date_directory / "machine-1" / "new-cycle"
     if directory_exists:
         current_directory.mkdir(parents=True)
         (current_directory / "existing.jpg").write_bytes(b"existing")
+        (current_directory / "existing.bmp").write_bytes(b"existing-bmp")
         (current_directory / "notes.txt").write_bytes(b"notes")
 
     # 使用临时数据库执行正常的保存事务。
     database_path = tmp_path / "database.sqlite3"
     initialize_database_schema(database_path)
     runtime = MachineRuntime.__new__(MachineRuntime)
-    runtime.camera = SimpleNamespace(encode_image=lambda camera_frame: b"new")
+    runtime.config = SimpleNamespace(evidence_image_format=evidence_image_format)
+    runtime.camera = SimpleNamespace(encode_image=Mock(return_value=b"new"))
     runtime.database = Database(SimpleNamespace(database_path=database_path))
     frames = (create_cycle_frame("new-frame-1"), create_cycle_frame("new-frame-2"))
 
-    # 在第二张图片替换或数据库插入时触发失败。
-    if failure_stage == "image":
+    # 在第二张图片编码、替换或数据库插入时触发失败。
+    if failure_stage == "encoding":
+        runtime.camera.encode_image.side_effect = [b"new", MvsError("encode failed")]
+        expected_error = MvsError
+        expected_message = "encode failed"
+    elif failure_stage == "image":
         original_replace = os.replace
 
         def fail_second_image(source_path: Path, destination_path: Path) -> None:
-            if destination_path == current_directory / "new-frame-2.jpg":
+            failed_image = current_directory / f"new-frame-2.{evidence_image_format}"
+            if destination_path == failed_image:
                 raise OSError("image write failed")
             original_replace(source_path, destination_path)
 
@@ -115,9 +126,11 @@ def test_save_failure_cleans_only_new_images_and_empty_directories(
     if directory_exists:
         assert {path.name for path in current_directory.iterdir()} == {
             "existing.jpg",
+            "existing.bmp",
             "notes.txt",
         }
         assert (current_directory / "existing.jpg").read_bytes() == b"existing"
+        assert (current_directory / "existing.bmp").read_bytes() == b"existing-bmp"
         assert (current_directory / "notes.txt").read_bytes() == b"notes"
     else:
         assert not current_directory.exists()
@@ -129,6 +142,12 @@ def test_save_failure_cleans_only_new_images_and_empty_directories(
     # 回滚完成后其他机器、周期和旧结构的图片均保持原内容。
     for directory in protected_directories:
         assert (directory / "existing.jpg").read_bytes() == b"existing"
+        assert (directory / "existing.bmp").read_bytes() == b"existing-bmp"
+
+    # 每帧只尝试一次指定格式，失败后不切换编码方式。
+    assert runtime.camera.encode_image.call_count == 2
+    for encode_call in runtime.camera.encode_image.call_args_list:
+        assert encode_call.kwargs == {"image_format": evidence_image_format}
 
     # 失败周期不写入数据库记录。
     with closing(sqlite3.connect(database_path)) as connection:
@@ -136,18 +155,32 @@ def test_save_failure_cleans_only_new_images_and_empty_directories(
         assert record_count.fetchone() == (0,)
 
 
-def test_existing_images_are_not_reported_as_new(tmp_path: Path) -> None:
+@pytest.mark.parametrize("evidence_image_format", [None, "jpg", "bmp"])
+def test_existing_images_are_not_reported_as_new(
+    tmp_path: Path, evidence_image_format: str | None
+) -> None:
+    # 按默认格式或指定格式准备已保存图片。
     evidence_directory = tmp_path / "evidence/2026/10/11/machine-1/cycle-1"
     evidence_directory.mkdir(parents=True)
-    existing_image = evidence_directory / "frame-1.jpg"
+    image_suffix = evidence_image_format or "jpg"
+    existing_image = evidence_directory / f"frame-1.{image_suffix}"
     existing_image.write_bytes(b"existing")
 
+    # 已有文件不重新编码，也不登记为本次新建文件。
+    encode_image = Mock(return_value=b"replacement")
+    format_options = (
+        {"evidence_image_format": evidence_image_format}
+        if evidence_image_format is not None
+        else {}
+    )
     result = save_evidence_images(
         evidence_directory,
         (create_cycle_frame("frame-1"),),
-        lambda frame: b"replacement",
+        encode_image,
+        **format_options,
     )
 
     assert result.created_image_paths == ()
     assert result.created_directory_paths == ()
     assert existing_image.read_bytes() == b"existing"
+    encode_image.assert_not_called()

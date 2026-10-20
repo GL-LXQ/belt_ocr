@@ -78,7 +78,7 @@ def load_camera_frames(
 
 
 class SimulatedCameraSdk:
-    """只提供现有 Camera 所需的测试帧和 JPG 编码接口。"""
+    """提供现有 Camera 所需的测试帧和图片编码接口。"""
 
     def __init__(self, camera_serial: str, frames: tuple[CameraFrame, ...]) -> None:
         """保存待读取的原始帧并创建相机占用锁。
@@ -152,18 +152,19 @@ class SimulatedCameraSdk:
         """
         pass
 
-    def encode_image(self, frame: CameraFrame) -> bytes:
-        """将本轮 Mono8 原始帧编码为 JPG 证据图片。
+    def encode_image(self, frame: CameraFrame, image_format: str = "jpg") -> bytes:
+        """将本轮 Mono8 原始帧编码为指定格式的证据图片。
 
         Args:
             frame: 待保存的 Mono8 相机帧。
+            image_format: 当前模拟使用的证据图片格式，接受 jpg 或 bmp。
 
         Returns:
-            返回示例：
-                b"\xff\xd8..."  # JPG 图片字节
+            bytes  # 指定格式的完整图片字节
         """
+        # 使用当前格式编码原始灰度像素。
         image_numpy = convert_mono8_frame_to_array(frame)
-        encoded, image_data = cv2.imencode(".jpg", image_numpy)
+        encoded, image_data = cv2.imencode(f".{image_format}", image_numpy)
         if not encoded:
             raise RuntimeError("模拟证据图片编码失败")
         return image_data.tobytes()
@@ -185,7 +186,8 @@ async def run_cycle_simulation(scenario: str) -> dict:
                 "final_frequency_hz": 50.0,  # 最终模拟频率
                 "review_reason": None,  # 实际 OCR 复核原因
                 "evidence_directory": "evidence/...",  # 本轮证据目录
-                "evidence_count": 1,  # 已保存 JPG 数量
+                "evidence_image_format": "jpg",  # 本轮使用的保存格式
+                "evidence_count": 1,  # 已保存证据图片数量
             }
     """
     # 读取正式存储路径，并仅在模拟进程内调整期限。
@@ -196,6 +198,7 @@ async def run_cycle_simulation(scenario: str) -> dict:
         ocr_result_timeout_ms=600000,
         max_cycle_open_ms=600000,
     )
+    evidence_image_format = config.evidence_image_format
     scenario_directory_name = (
         "imgs" if scenario == "normal" else "test_images_without_results"
     )
@@ -402,16 +405,18 @@ async def run_cycle_simulation(scenario: str) -> dict:
         record = cycle_record_service.get_record(cycle_id)["record"]
         if record is None:
             raise RuntimeError("周期记录没有写入业务库")
-        # 核对复核状态、最终频率和 JPG 证据是否与场景一致。
+        # 按本轮配置的格式读取已保存证据。
         evidence_directory = Path(record["evidence_directory"])
-        evidence_paths = sorted(evidence_directory.glob("*.jpg"))
+        evidence_paths = sorted(evidence_directory.glob(f"*.{evidence_image_format}"))
+
+        # 核对复核状态、最终频率和证据图片是否与场景一致。
         expected_review = scenario == "review"
         if record["needs_review"] != expected_review:
             raise RuntimeError("历史记录复核状态与真实 OCR 结果不一致")
         if record["final_frequency_hz"] != 50.0:
             raise RuntimeError("历史记录没有保存模拟有效频率")
         if not evidence_directory.is_dir() or not evidence_paths:
-            raise RuntimeError("本轮证据 JPG 没有保存")
+            raise RuntimeError("本轮证据图片没有保存")
         if expected_review:
             if record["review_reason"] != ocr_review_reason:
                 raise RuntimeError("历史复核原因与真实 OCR 结果不一致")
@@ -429,6 +434,7 @@ async def run_cycle_simulation(scenario: str) -> dict:
             "final_frequency_hz": record["final_frequency_hz"],
             "review_reason": record["review_reason"],
             "evidence_directory": str(evidence_directory),
+            "evidence_image_format": evidence_image_format,
             "evidence_count": len(evidence_paths),
         }
     finally:
@@ -475,7 +481,8 @@ def run_simulation_cli() -> None:
     print(f"最终频率：{result['final_frequency_hz']:.1f} Hz")
     print(f"复核原因：{result['review_reason'] or '--'}")
     print(f"证据目录：{result['evidence_directory']}")
-    print(f"JPG 数量：{result['evidence_count']}")
+    print(f"证据格式：{result['evidence_image_format'].upper()}")
+    print(f"证据数量：{result['evidence_count']}")
 
 
 if __name__ == "__main__":

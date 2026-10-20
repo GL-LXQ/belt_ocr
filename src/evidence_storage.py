@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
+import time
 
 from src.camera.hikrobot_sdk import CameraFrame
 from src.exceptions import EvidenceWriteError, ImageEncodingError, MvsError
@@ -26,13 +27,15 @@ def save_evidence_images(
     evidence_directory: Path,
     evidence_frames: tuple[CycleFrame, ...],
     encode_image: Callable[[CameraFrame], bytes],
+    evidence_image_format: str = "jpg",
 ) -> EvidenceWriteResult:
     """逐帧编码并保存证据图片，失败时清理本次新建的图片。
 
     Args:
         evidence_directory: 本轮证据图片的保存目录。
         evidence_frames: 按保存顺序排列的本轮证据帧。
-        encode_image: 将原始相机帧编码为 JPG 字节的同步函数。
+        encode_image: 将原始相机帧编码为指定格式字节的同步函数。
+        evidence_image_format: 本轮监测确定的保存格式，接受 jpg 或 bmp。
 
     Returns:
         返回示例：
@@ -44,28 +47,45 @@ def save_evidence_images(
     # 记录本次实际新建的证据图片路径。
     created_image_paths: list[Path] = []
     created_directory_paths: list[Path] = []
+
+    # 记录本轮编码、磁盘写入和总耗时。
+    storage_started_at = time.perf_counter()
+    encoding_duration_seconds = 0.0
+    writing_duration_seconds = 0.0
+    saved_image_count = 0
     try:
         # 按传入顺序处理证据帧，跳过已有图片。
         for frame in evidence_frames:
-            image_path = evidence_directory / f"{frame.frame_id}.jpg"
+            image_filename = f"{frame.frame_id}.{evidence_image_format}"
+            image_path = evidence_directory / image_filename
             if image_path.exists():
                 continue
 
             # 编码当前相机帧，保留 SDK 错误并包装其他编码异常。
+            encoding_started_at = time.perf_counter()
             try:
                 image_data = encode_image(frame.camera_frame)
             except MvsError:
                 raise
             except Exception as error:
                 raise ImageEncodingError("相机图片编码失败") from error
+            finally:
+                encoding_duration_seconds += time.perf_counter() - encoding_started_at
 
-            # 在写入前登记本次新路径，再原子保存图片。
+            # 在写入前登记本次新建的文件和目录。
             created_image_paths.append(image_path)
             missing_directories = collect_missing_directories(image_path.parent)
             for directory_path in missing_directories:
                 if directory_path not in created_directory_paths:
                     created_directory_paths.append(directory_path)
-            save_evidence_image(image_data, image_path)
+
+            # 原子保存图片并累计本帧磁盘写入耗时。
+            writing_started_at = time.perf_counter()
+            try:
+                save_evidence_image(image_data, image_path)
+            finally:
+                writing_duration_seconds += time.perf_counter() - writing_started_at
+            saved_image_count += 1
     except Exception as error:
         cleanup_evidence_write(
             EvidenceWriteResult(
@@ -78,6 +98,19 @@ def save_evidence_images(
         if isinstance(error, OSError):
             raise EvidenceWriteError("证据图片写入失败") from error
         raise
+    finally:
+        # 每轮汇总保存格式、图片数量及各阶段耗时。
+        logger.debug(
+            "证据保存统计，目录：%s，格式：%s，图片 %s 张，已写入 %s 张，"
+            "编码累计 %.1f ms，磁盘写入累计 %.1f ms，总耗时 %.1f ms",
+            evidence_directory,
+            evidence_image_format.upper(),
+            len(evidence_frames),
+            saved_image_count,
+            encoding_duration_seconds * 1000,
+            writing_duration_seconds * 1000,
+            (time.perf_counter() - storage_started_at) * 1000,
+        )
     return EvidenceWriteResult(
         created_image_paths=tuple(created_image_paths),
         created_directory_paths=tuple(created_directory_paths),
@@ -150,7 +183,9 @@ def save_evidence_image(image_data: bytes, image_path: Path) -> None:
 
         # 将图片写入临时文件并同步到磁盘。
         with temporary_path.open("wb") as evidence_file:
-            evidence_file.write(image_data)
+            written_length = evidence_file.write(image_data)
+            if written_length != len(image_data):
+                raise OSError("证据图片未完整写入")
             evidence_file.flush()
             os.fsync(evidence_file.fileno())
 

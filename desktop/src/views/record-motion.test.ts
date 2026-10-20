@@ -157,7 +157,7 @@ beforeEach(() => {
     if (url.pathname.endsWith('/evidence'))
       return success({
         images: [],
-        state: 'no_jpg',
+        state: 'no_images',
         count: 0,
         page: 1,
         page_size: 24,

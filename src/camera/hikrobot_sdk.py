@@ -210,37 +210,47 @@ class MvsCamera:
 
         return frame
 
-    def encode_image(self, frame: CameraFrame) -> bytes:
-        """通过 MVS SDK 将独立原始帧编码成 JPG 图片。
+    def encode_image(self, frame: CameraFrame, image_format: str = "jpg") -> bytes:
+        """通过 MVS SDK 将独立原始帧编码成 JPG 或 BMP 图片。
 
         Args:
             frame: 已复制到程序内存的图像及像素格式信息。
+            image_format: 本轮监测确定的保存格式，接受 jpg 或 bmp。
 
         Returns:
-            返回示例：
-                b"\xff\xd8...\xff\xd9"  # 完整 JPG 文件字节，示例省略图片内容
+            bytes  # 当前配置格式的完整图片文件字节
         """
-        # 为当前帧建立输入缓存和图片输出缓存。
+        # 复制当前帧的原始像素作为编码输入。
         source_buffer = (ctypes.c_ubyte * len(frame.image_bytes)).from_buffer_copy(
             frame.image_bytes
         )
+
+        # 按每像素四字节预留行对齐空间，并预留 BMP 文件头和调色板空间。
         output_capacity = frame.width * frame.height * 4 + 2048
         output_buffer = (ctypes.c_ubyte * output_capacity)()
 
         # 填入原始图像地址、字节数、像素格式和尺寸。
         parameters = self.binding.parameters.MV_SAVE_IMAGE_PARAM_EX3()
-        parameters.pData = ctypes.cast(ctypes.byref(source_buffer), ctypes.POINTER(ctypes.c_ubyte))
+        parameters.pData = ctypes.cast(source_buffer, ctypes.POINTER(ctypes.c_ubyte))
         parameters.nDataLen = len(frame.image_bytes)
         parameters.enPixelType = frame.pixel_type
         parameters.nWidth = frame.width
         parameters.nHeight = frame.height
 
-        # 设置 JPG 文件输出、压缩质量和 Bayer 插值参数。
-        parameters.pImageBuffer = ctypes.cast(ctypes.byref(output_buffer), ctypes.POINTER(ctypes.c_ubyte))
+        # 设置图片输出缓存和 Bayer 插值参数。
+        parameters.pImageBuffer = ctypes.cast(
+            output_buffer,
+            ctypes.POINTER(ctypes.c_ubyte),
+        )
         parameters.nBufferSize = output_capacity
-        parameters.enImageType = self.binding.parameters.MV_Image_Jpeg
-        parameters.nJpgQuality = 85
         parameters.iMethodValue = 1
+
+        # 按启动配置设置输出格式，仅 JPG 设置压缩质量。
+        if image_format == "jpg":
+            parameters.enImageType = self.binding.parameters.MV_Image_Jpeg
+            parameters.nJpgQuality = 85
+        else:
+            parameters.enImageType = self.binding.parameters.MV_Image_Bmp
 
         # 串行执行同一设备的图片编码。
         with self.encoding_lock:
@@ -248,13 +258,19 @@ class MvsCamera:
 
         # 编码失败时抛出异常。
         if return_code != self.binding.errors.MV_OK:
-            raise MvsError(f"图像编码为 JPG 失败（SaveImageEx3(JPEG)），错误码：0x{return_code:08X}")
+            raise MvsError(
+                f"图像编码为 {image_format.upper()} 失败（SaveImageEx3），"
+                f"错误码：0x{return_code:08X}"
+            )
 
-        # 编码返回空内容时抛出异常。
-        if parameters.nImageLen == 0:
-            raise MvsError("SaveImageEx3(JPEG) 未返回图片内容")
+        # 检查 SDK 返回长度后再读取输出缓存。
+        if not 0 < parameters.nImageLen <= output_capacity:
+            raise MvsError(
+                f"SaveImageEx3({image_format.upper()}) 返回的图片长度无效："
+                f"{parameters.nImageLen}，缓存容量：{output_capacity}"
+            )
 
-        # 复制编码后的 JPG 文件字节并返回。
+        # 按 SDK 实际返回长度复制完整图片文件字节。
         return ctypes.string_at(output_buffer, parameters.nImageLen)
 
     def stop_grabbing(self) -> None:

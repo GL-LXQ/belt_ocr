@@ -34,6 +34,7 @@ class AppConfig:
     database_path: Path  # 业务库文件路径
     evidence_directory: Path  # 证据图片根目录
     mvs_development_directory: Path  # MVS SDK 开发目录
+    evidence_image_format: str = "jpg"  # 证据图片保存格式：jpg 或 bmp
     frame_screening_memory_limit_mib: int = 2048  # 全部机器图片初筛内存预算，单位 MiB
     capture_start_delay_ms: int = 0  # START 到启动拍照的等待时间，毫秒
     capture_stop_mode: str = "duration"  # 自动停止方式：duration 按时长，frames 按帧数
@@ -86,6 +87,10 @@ class AppConfig:
             返回示例：
                 None  # 配置符合运行要求，非法配置抛出 ValueError
         """
+        # 证据图片保存格式只接受 JPG 或 BMP。
+        if self.evidence_image_format not in ("jpg", "bmp"):
+            raise ValueError("evidence_image_format 必须是 jpg 或 bmp。")
+
         # 单机周期容量只接受正整数。
         if type(self.max_inflight_cycles) is not int or self.max_inflight_cycles <= 0:
             raise ValueError("max_inflight_cycles 必须是正整数。")

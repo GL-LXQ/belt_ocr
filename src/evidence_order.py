@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 
 
-EVIDENCE_FRAME_NAME = re.compile(r"([0-9a-f]{32})-(0|[1-9][0-9]*)\.jpg")
+EVIDENCE_FRAME_NAME = re.compile(r"([0-9a-f]{32})-(0|[1-9][0-9]*)\.(?:jpe?g|bmp)")
 
 
 def build_evidence_image_sort_key(path: Path) -> tuple[str, int, str, str]:
@@ -25,7 +25,7 @@ def build_evidence_image_sort_key(path: Path) -> tuple[str, int, str, str]:
     # 提取文件名并匹配标准证据帧格式。
     filename = path.name
     folded_filename = filename.casefold()
-    frame_match = EVIDENCE_FRAME_NAME.fullmatch(filename)
+    frame_match = EVIDENCE_FRAME_NAME.fullmatch(folded_filename)
 
     # 标准文件使用采集编号和帧号，其他文件保留词法顺序。
     return (

@@ -585,13 +585,29 @@ describe('历史页面工作流', () => {
     expect(wrapper.get('[aria-label="已应用筛选条件"]').text()).toContain('3 位文字：123')
   })
 
-  it('按周期保留复核草稿，服务端失败后可原样重试并只刷新保存结果', async () => {
+  it.each(['jpg', 'bmp'])('%s 证据复核失败后可原样重试并只刷新保存结果', async (imageFormat) => {
     let record = createRecord('review-1')
     let failSave = true
     const defaultRespond = respond
     respond = (url, options) => {
       if (url.pathname === '/api/v1/records') return createRecordPage([record])
       if (url.pathname === '/api/v1/records/review-1') return createResponse({ record })
+      if (url.pathname.endsWith('/evidence'))
+        return createResponse({
+          images: [
+            {
+              image_id: 'evidence-1',
+              filename: `evidence-1.${imageFormat}`,
+              url: '/evidence-1',
+              thumbnail_url: '/evidence-1-thumb',
+            },
+          ],
+          state: 'available',
+          count: 1,
+          page: 1,
+          page_size: 6,
+          total_pages: 1,
+        })
       if (url.pathname === '/api/v1/records/review-1/review') {
         if (failSave) return createFailure('复核保存失败，请重试', 503)
         record = { ...record, reviewed_at: '2026-10-03T11:00:00Z', reviewed_lines: ['CORRECTED'] }
@@ -690,7 +706,7 @@ describe('历史页面延迟读取与缓存', () => {
     evidenceResponse.resolve(
       createResponse({
         images: [],
-        state: 'no_jpg',
+        state: 'no_images',
         count: 0,
         page: 1,
         page_size: 24,
@@ -1503,7 +1519,7 @@ describe('历史记录证据图片工作流', () => {
       },
       {
         image_id: 'second',
-        filename: 'second.jpg',
+        filename: 'second.bmp',
         url: '/api/v1/records/image-record/images/second',
         thumbnail_url: '/api/v1/records/image-record/images/second/thumbnail',
       },
@@ -1522,7 +1538,11 @@ describe('历史记录证据图片工作流', () => {
           total_pages: 1,
         })
       if (url.pathname.includes('/images/'))
-        return new Response(new Blob(['image bytes'], { type: 'image/jpeg' }))
+        return new Response(
+          new Blob(['image bytes'], {
+            type: url.pathname.endsWith('/second') ? 'image/bmp' : 'image/jpeg',
+          }),
+        )
       return defaultRespond(url, options)
     }
     const wrapper = mountPage(HistoryView)
@@ -1542,7 +1562,7 @@ describe('历史记录证据图片工作流', () => {
     await wrapper.get('[aria-label="下一张图片"]').trigger('click')
     await flushPromises()
     expect(revokeObjectURL).toHaveBeenCalledWith(firstSource)
-    expect(wrapper.get('.evidence-canvas img').attributes('alt')).toBe('second.jpg')
+    expect(wrapper.get('.evidence-canvas img').attributes('alt')).toBe('second.bmp')
     expect(wrapper.get('[aria-label="下一张图片"]').attributes('disabled')).toBeDefined()
     const secondSource = wrapper.get('.evidence-canvas img').attributes('src')
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
@@ -1563,7 +1583,7 @@ describe('历史记录证据图片工作流', () => {
       if (url.pathname.endsWith('/evidence'))
         return createResponse({
           images: [],
-          state: 'no_jpg',
+          state: 'no_images',
           count: 0,
           page: 1,
           page_size: 24,

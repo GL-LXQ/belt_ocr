@@ -56,20 +56,24 @@ def get_image_id(service: CycleRecordService, filename: str) -> str:
 
 
 @pytest.mark.parametrize("date_directory", [Path("20261011"), Path("2026/10/11")])
+@pytest.mark.parametrize("image_format", ["jpg", "bmp"])
 def test_review_keeps_selected_image_and_deletes_other_images(
-    tmp_path: Path, date_directory: Path
+    tmp_path: Path, date_directory: Path, image_format: str
 ) -> None:
     service, directory = create_review_service(tmp_path, date_directory)
-    add_images(directory, "1.jpg", "2.jpg", "3.jpeg")
+    retained_filename = f"2.{image_format}"
+    add_images(directory, f"1.{image_format}", retained_filename, "3.jpeg")
 
-    result = service.complete_review("cycle-1", None, [get_image_id(service, "2.jpg")])
+    result = service.complete_review(
+        "cycle-1", None, [get_image_id(service, retained_filename)]
+    )
 
     assert result["retained_count"] == 1
     assert result["deleted_count"] == 2
-    assert [path.name for path in directory.iterdir()] == ["2.jpg"]
+    assert [path.name for path in directory.iterdir()] == [retained_filename]
     images, state = EvidenceService(service).list_files("cycle-1")
     assert state == "available"
-    assert [image.path.name for image in images] == ["2.jpg"]
+    assert [image.path.name for image in images] == [retained_filename]
 
 
 def test_review_keeps_multiple_or_all_selected_images(tmp_path: Path) -> None:
@@ -149,12 +153,19 @@ def test_database_failure_does_not_delete_images(
 
 
 @pytest.mark.parametrize("date_directory", [Path("20261011"), Path("2026/10/11")])
+@pytest.mark.parametrize("image_format", ["jpg", "bmp"])
 def test_failed_cleanup_keeps_result_and_retry_uses_saved_list(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, date_directory: Path
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    date_directory: Path,
+    image_format: str,
 ) -> None:
     service, directory = create_review_service(tmp_path, date_directory)
-    add_images(directory, "1.jpg", "2.jpg", "3.jpg")
-    blocked_path = directory / "2.jpg"
+    retained_filename = f"1.{image_format}"
+    blocked_filename = f"2.{image_format}"
+    removed_filename = f"3.{image_format}"
+    add_images(directory, retained_filename, blocked_filename, removed_filename)
+    blocked_path = directory / blocked_filename
     original_unlink = Path.unlink
 
     def fail_one(path: Path, missing_ok: bool = False):
@@ -163,20 +174,22 @@ def test_failed_cleanup_keeps_result_and_retry_uses_saved_list(
         return original_unlink(path, missing_ok=missing_ok)
 
     monkeypatch.setattr(Path, "unlink", fail_one)
-    result = service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")])
+    result = service.complete_review(
+        "cycle-1", None, [get_image_id(service, retained_filename)]
+    )
     monkeypatch.undo()
 
     assert result["cleanup_pending"] is True
     assert result["cleanup_failed_count"] == 1
     assert service.get_record("cycle-1")["record"]["reviewed_at"] is not None
-    assert (directory / "1.jpg").exists()
-    assert (directory / "2.jpg").exists()
+    assert (directory / retained_filename).exists()
+    assert (directory / blocked_filename).exists()
 
     retry_result = service.retry_evidence_cleanup("cycle-1")
     assert retry_result["cleanup_pending"] is False
-    assert (directory / "1.jpg").exists()
-    assert not (directory / "2.jpg").exists()
-    assert not (directory / "3.jpg").exists()
+    assert (directory / retained_filename).exists()
+    assert not (directory / blocked_filename).exists()
+    assert not (directory / removed_filename).exists()
 
 
 def test_completed_review_cannot_be_submitted_again_and_old_record_is_not_cleaned(
@@ -211,7 +224,7 @@ def test_new_and_old_directories_coexist_without_cross_cycle_cleanup(
     old_service, old_directory = create_review_service(
         tmp_path, Path("20261011"), "old-cycle"
     )
-    add_images(new_directory, "1.jpg", "2.jpg")
+    add_images(new_directory, "1.bmp", "2.bmp")
     add_images(old_directory, "1.jpg", "2.jpg")
 
     # 保留同日其他机器和同机器其他周期的图片。
@@ -237,9 +250,9 @@ def test_new_and_old_directories_coexist_without_cross_cycle_cleanup(
             assert image_file.read() == b"jpeg"
 
     # 复核新周期后，仅删除该周期未留存的图片。
-    result = service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")])
+    result = service.complete_review("cycle-1", None, [get_image_id(service, "1.bmp")])
     assert result["deleted_count"] == 1
-    assert {path.name for path in new_directory.iterdir()} == {"1.jpg"}
+    assert {path.name for path in new_directory.iterdir()} == {"1.bmp"}
     for directory in (old_directory, *other_directories):
         assert {path.name for path in directory.iterdir()} == {"1.jpg", "2.jpg"}
 
@@ -248,7 +261,7 @@ def test_new_and_old_directories_coexist_without_cross_cycle_cleanup(
     old_result = old_service.complete_review("old-cycle", None, [old_image_id])
     assert old_result["deleted_count"] == 1
     assert {path.name for path in old_directory.iterdir()} == {"2.jpg"}
-    assert {path.name for path in new_directory.iterdir()} == {"1.jpg"}
+    assert {path.name for path in new_directory.iterdir()} == {"1.bmp"}
     for directory in other_directories:
         assert {path.name for path in directory.iterdir()} == {"1.jpg", "2.jpg"}
 

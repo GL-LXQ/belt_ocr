@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 
 # 保存范围与系统配置页面的可编辑字段一致。
 EDITABLE_SECTIONS = {
+    "evidence_image_format": "application",
     "capture_start_delay_ms": "camera",
     "capture_stop_mode": "camera",
     "capture_window_ms": "camera",
@@ -129,6 +130,7 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
 
     # 缺省字段使用运行模块的默认值，已配置的值保持原样。
     for name in (
+        "evidence_image_format",
         "capture_start_delay_ms",
         "capture_stop_mode",
         "capture_window_ms",
