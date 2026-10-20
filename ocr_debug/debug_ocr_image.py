@@ -19,7 +19,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 # 修改这里的图片路径，不带 --input 参数运行时使用此路径。  uv run python ocr_debug/debug_ocr_image.py
 DEFAULT_INPUT_PATH = Path(
-    r"D:\develop\my-projects\belt_ocr\images\scene\Image_20261017150708103.bmp"
+    r"D:\develop\my-projects\belt_ocr\images\miss4_rotated_180\1.bmp"
 )
 
 # 从脚本位置确定项目根目录，保证从任意工作目录启动都能导入项目代码。

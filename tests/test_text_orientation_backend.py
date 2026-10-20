@@ -1,8 +1,10 @@
 """使用模拟模型验证周期文字方向、批量推理和周期隔离。"""
 
 import logging
+import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -477,6 +479,35 @@ def test_classifier_uses_existing_device_and_engine(simulated_backend):
         "enable_mkldnn": False,
         "topk": 1,
     }
+
+
+def test_backend_defaults_to_project_model_cache(simulated_backend, monkeypatch):
+    """验证未指定缓存时，模型初始化使用项目缓存目录。"""
+    # 清除外部设置并记录检测模型初始化时的缓存位置。
+    monkeypatch.delenv("PADDLE_PDX_CACHE_HOME", raising=False)
+    cache_directories = []
+    simulated_backend.constructors.TextDetection.side_effect = (
+        lambda **arguments: cache_directories.append(
+            os.environ["PADDLE_PDX_CACHE_HOME"]
+        ) or SimpleNamespace(predict=simulated_backend.models.detect)
+    )
+
+    # 创建后端并核对实际采用的缓存目录。
+    PaddleOCRBackend(OCRConfig())
+
+    expected_directory = Path(__file__).resolve().parents[1] / ".cache" / "paddlex"
+    assert cache_directories == [str(expected_directory)]
+    assert os.environ["PADDLE_PDX_CACHE_HOME"] == str(expected_directory)
+
+
+def test_backend_keeps_explicit_model_cache(simulated_backend, monkeypatch, tmp_path):
+    """验证后端保留操作者显式指定的模型缓存目录。"""
+    cache_directory = str(tmp_path / "configured-model-cache")
+    monkeypatch.setenv("PADDLE_PDX_CACHE_HOME", cache_directory)
+
+    PaddleOCRBackend(OCRConfig())
+
+    assert os.environ["PADDLE_PDX_CACHE_HOME"] == cache_directory
 
 
 def test_classifier_load_failure_is_not_direction_unknown(simulated_backend):

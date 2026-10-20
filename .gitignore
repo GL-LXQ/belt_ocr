@@ -33,6 +33,9 @@ node_modules/
 /desktop/src-tauri/binaries/
 .pytest_cache/
 
+# PaddleX 模型、下载锁和运行缓存
+/.cache/paddlex/
+
 # 本地后端打包验证缓存
 /.codex-temp/backend-build/
 /.codex-temp/backend-packaging.log

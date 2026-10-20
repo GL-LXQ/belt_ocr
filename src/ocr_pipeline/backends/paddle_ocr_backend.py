@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from pathlib import Path
 from time import perf_counter
 from typing import Any
 
@@ -38,6 +40,12 @@ class PaddleOCRBackend:
         Returns:
             None  # 三个模型已加载并可重复执行推理
         """
+        # 在导入 PaddleOCR 前设置项目模型缓存目录。
+        model_cache_directory = (
+            Path(__file__).resolve().parents[3] / ".cache" / "paddlex"
+        )
+        os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(model_cache_directory))
+
         try:
             from paddleocr import (
                 TextDetection,
