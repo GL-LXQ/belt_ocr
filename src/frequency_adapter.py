@@ -1,12 +1,16 @@
 """为当前周期生成模拟频率读数并发送事件。"""
 
 import asyncio
+import logging
 import math
 import random
 
 from src.config_util import MachineConfig, AppConfig
 from src.enums import EventType
 from src.models import FrequencyMeasurement, RuntimeEvent, PublishEvent
+
+
+logger = logging.getLogger(__name__)
 
 
 class FrequencyAdapter:
