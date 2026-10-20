@@ -91,8 +91,8 @@ describe('相机采集配置', () => {
 
     // 读取单选项并核对默认保存格式。
     const formatControl = wrapper.get('[aria-label="证据图片格式"]')
-    expect(formatControl.text()).toContain('JPG（生产推荐）')
-    expect(formatControl.text()).toContain('BMP（现场调试）')
+    const optionLabels = formatControl.findAll('.el-radio__label').map((option) => option.text())
+    expect(optionLabels).toEqual(['JPG（生产）', 'BMP（调试）'])
     expect(formatControl.get<HTMLInputElement>('input[value="jpg"]').element.checked).toBe(true)
     expect(wrapper.get('.readonly-section').text()).not.toContain('evidence_image_format')
 

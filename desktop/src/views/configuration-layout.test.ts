@@ -89,19 +89,18 @@ describe('系统配置分区布局', () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
 
-    // 参数按卡片分组，DI 通道独立通栏，所有卡片共用一个保存表单。
+    // 参数按通栏卡片分组，所有卡片共用一个保存表单。
     const sections = wrapper.findAll('section.configuration-section')
-    expect(wrapper.findAll('.panel')).toHaveLength(11)
+    expect(wrapper.findAll('.panel')).toHaveLength(10)
     expect(wrapper.findAll('form')).toHaveLength(1)
-    expect(wrapper.findAll('.parameter-card')).toHaveLength(6)
+    expect(wrapper.find('.parameter-card, .configuration-card-content').exists()).toBe(false)
     expect(wrapper.get('.configuration-channels h2').text()).toBe('机器与 DI 通道')
-    expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(9)
+    expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(8)
     expect(sections.map((section) => section.get('h2').text())).toEqual([
       '图像识别区域',
       'IO 通信',
       '频率采集',
       '识别与周期',
-      '数据分表',
       '数据备份',
       '相机采集',
       '机器与 DI 通道',
@@ -115,11 +114,13 @@ describe('系统配置分区布局', () => {
         true,
       )
     }
-    for (const label of wrapper.findAll('.parameter-card .el-form-item__label')) {
+    for (const label of wrapper.findAll(
+      '.configuration-controls .el-form-item__label, .configuration-fields .el-form-item__label',
+    )) {
       expect(label.text()).not.toBe('')
       expect(wrapper.find('[id="' + label.attributes('for') + '"]').exists()).toBe(true)
     }
-    expect(wrapper.findAll('.config-icon')).toHaveLength(9)
+    expect(wrapper.findAll('.config-icon')).toHaveLength(8)
     expect(wrapper.find('.config-icon button').exists()).toBe(false)
     expect(wrapper.get('[aria-label="设备环境"] h2').text()).toBe('设备环境')
 
@@ -154,16 +155,13 @@ describe('系统配置分区布局', () => {
     )
   })
 
-  it('数据管理卡片只显示固定值，点击不请求接口或改变草稿', async () => {
+  it('数据备份卡片只显示固定值，点击不请求接口或改变草稿', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
     const cards = wrapper.findAll('.configuration-preview')
-    expect(cards).toHaveLength(2)
+    expect(cards).toHaveLength(1)
     expect(
       cards[0]!.findAll<HTMLInputElement>('input').map((input) => input.element.value),
-    ).toEqual(['每 1 个月', '2026-10-01', '2026-11-01'])
-    expect(
-      cards[1]!.findAll<HTMLInputElement>('input').map((input) => input.element.value),
     ).toEqual(['D:\\BeltVision\\backups', '已开启', '2026-10-01 00:05', '成功'])
 
     // 示例控件不接受修改，操作按钮不触发表单提交或额外请求。
@@ -195,26 +193,39 @@ describe('系统配置分区布局', () => {
     })
   })
 
-  it('识别区域保留紧凑滚动卡片，相机控制项与下方参数按列对齐', async () => {
+  it('配置卡片统一通栏，模式开关置于首行并与下方参数按列对齐', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
 
-    // 识别区域标题保留在滚动内容之外，所有坐标跟随开关放在紧凑卡片中。
+    // 识别区域开关放在首行，四个坐标在下方独立排列。
     const regionCard = wrapper.get('[aria-label="图像识别区域"]')
-    expect(regionCard.classes()).toContain('parameter-card')
     expect(regionCard.element.firstElementChild?.className).toBe('configuration-heading')
-    expect(regionCard.get('.configuration-card-content').findAll('.el-form-item')).toHaveLength(5)
-    expect(regionCard.find('.configuration-card-content .configuration-heading').exists()).toBe(
-      false,
-    )
+    const regionControls = regionCard.get('.configuration-controls')
+    const regionFields = regionCard.get('.configuration-fields')
+    expect(
+      regionControls.findAll('.el-form-item__label').map((field) => field.attributes('for')),
+    ).toEqual(['roi.enabled'])
+    expect(regionControls.element.nextElementSibling).toBe(regionFields.element)
+    expect(
+      regionFields.findAll('.el-form-item__label').map((field) => field.attributes('for')),
+    ).toEqual(['roi.x', 'roi.y', 'roi.w', 'roi.h'])
+
+    // 证据格式和诊断模式放在首行，处理期限保留在下方。
+    const recognitionCard = wrapper.get('[aria-label="识别与周期"]')
+    const recognitionControls = recognitionCard.get('.configuration-controls')
+    const recognitionFields = recognitionCard.get('.configuration-fields')
+    expect(
+      recognitionControls.findAll('.el-form-item__label').map((field) => field.attributes('for')),
+    ).toEqual(['evidence_image_format', 'diagnostics.enabled'])
+    expect(recognitionControls.element.nextElementSibling).toBe(recognitionFields.element)
+    expect(
+      recognitionFields.findAll('.el-form-item__label').map((field) => field.attributes('for')),
+    ).toEqual(['ocr_result_timeout_ms', 'max_cycle_open_ms'])
 
     // 相机控制项单独放在首行，其余参数在下方排列。
     const cameraCard = wrapper.get('[aria-label="相机采集"]')
-    expect(cameraCard.classes()).toContain('configuration-camera')
-    expect(cameraCard.classes()).not.toContain('parameter-card')
-    expect(cameraCard.find('.configuration-card-content').exists()).toBe(false)
-    const cameraControls = cameraCard.get('.camera-controls')
-    const cameraFields = cameraCard.get('.camera-fields')
+    const cameraControls = cameraCard.get('.configuration-controls')
+    const cameraFields = cameraCard.get('.configuration-fields')
     expect(
       cameraControls.findAll('.el-form-item__label').map((field) => field.attributes('for')),
     ).toEqual(['capture_stop_mode', 'camera_frame_rate_enabled'])
@@ -223,15 +234,31 @@ describe('系统配置分区布局', () => {
     expect(cameraCard.findAll('.el-form-item')).toHaveLength(8)
     expect(cameraFields.get('[for="capture_timeout_ms"]').text()).toBe('采集超时时间')
 
-    // 保留卡片与通道断点，相机控制项与下方参数共用自适应列宽。
+    // 普通参数卡片直接排列字段，不增加空的控制行。
+    for (const sectionName of ['IO 通信', '频率采集', '数据备份']) {
+      const section = wrapper.get(`[aria-label="${sectionName}"]`)
+      expect(section.find('.configuration-controls').exists()).toBe(false)
+      expect(section.get('.configuration-fields').findAll('.el-form-item').length).toBeGreaterThan(
+        0,
+      )
+    }
+
+    // 卡片保持单列，控制项、参数和 DI 通道按宽度自动换列。
     const styles = configurationSource.split('<style scoped>')[1]!
     expect(styles).toContain('container-type: inline-size')
-    expect(styles).toMatch(/\.configuration-camera,[\s\S]*?grid-column: 1 \/ -1/)
     expect(styles).toMatch(
-      /\.camera-controls,\s*\.camera-fields \{[^}]*grid-template-columns: repeat\(auto-fill, minmax\(min\(100%, 320px\), 1fr\)\)/,
+      /\.configuration-sections \{[^}]*grid-template-columns: minmax\(0, 1fr\)/,
     )
-    expect(styles).toMatch(/@container \(min-width: 736px\)[\s\S]*?repeat\(2, minmax\(0, 1fr\)\)/)
-    expect(styles).toMatch(/@container \(min-width: 1112px\)[\s\S]*?repeat\(3, minmax\(0, 1fr\)\)/)
+    expect(styles.match(/\.configuration-sections/g)).toHaveLength(1)
+    expect(styles).toMatch(
+      /\.configuration-controls,\s*\.configuration-fields \{[^}]*grid-template-columns: minmax\(0, 1fr\)/,
+    )
+    expect(styles).toMatch(
+      /@container \(min-width: 736px\)[\s\S]*?\.configuration-controls,[\s\S]*?\.configuration-fields,[\s\S]*?\.channel-list \{[^}]*repeat\(2, minmax\(0, 1fr\)\)/,
+    )
+    expect(styles).toMatch(
+      /@container \(min-width: 960px\)[\s\S]*?\.configuration-controls,[\s\S]*?\.configuration-fields,[\s\S]*?\.channel-list \{[^}]*repeat\(3, minmax\(0, 1fr\)\)/,
+    )
     expect(styles).toContain('.el-form-item__label')
   })
 

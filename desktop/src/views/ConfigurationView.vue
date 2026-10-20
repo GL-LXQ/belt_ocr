@@ -19,7 +19,6 @@ import {
   DataLine,
   Timer,
   Collection,
-  Coin,
   Download,
 } from '@element-plus/icons-vue'
 import { api, ApiError, errorText } from '../lib/api'
@@ -132,33 +131,23 @@ const groups: {
     icon: Timer,
     tone: 'orange',
     fields: [
-      { key: 'ocr_result_timeout_ms', label: 'OCR 处理期限', type: 'number', unit: 'ms' },
-      { key: 'max_cycle_open_ms', label: '周期期限', type: 'number', unit: 'ms' },
-      { key: 'diagnostics.enabled', label: 'OCR 诊断模式', type: 'switch' },
       {
         key: 'evidence_image_format',
         label: '证据图片格式',
         type: 'radio',
         options: [
-          { value: 'jpg', label: 'JPG（生产推荐）' },
-          { value: 'bmp', label: 'BMP（现场调试）' },
+          { value: 'jpg', label: 'JPG（生产）' },
+          { value: 'bmp', label: 'BMP（调试）' },
         ],
       },
+      { key: 'diagnostics.enabled', label: 'OCR 诊断模式', type: 'switch' },
+      { key: 'ocr_result_timeout_ms', label: 'OCR 处理期限', type: 'number', unit: 'ms' },
+      { key: 'max_cycle_open_ms', label: '周期期限', type: 'number', unit: 'ms' },
     ],
   },
 ]
 // 数据管理卡片只展示固定示例，不加入可编辑配置。
 const previewGroups = [
-  {
-    name: '数据分表',
-    icon: Coin,
-    tone: 'purple',
-    fields: [
-      { id: 'preview-partition-period', label: '分表周期', value: '每 1 个月' },
-      { id: 'preview-partition-start', label: '生效日期', value: '2026-10-01' },
-      { id: 'preview-partition-next', label: '下次切换', value: '2026-11-01' },
-    ],
-  },
   {
     name: '数据备份',
     icon: Download,
@@ -172,21 +161,27 @@ const previewGroups = [
     action: '立即备份',
   },
 ]
-// 普通参数和数据预览排在通栏相机卡片之前。
-const cameraGroup = groups[0]!
+// 每张参数卡片先排列模式和开关，再排列具体参数。
+const parameterCards = groups.map((group) => ({
+  type: 'parameters' as const,
+  group,
+  fieldRows: [
+    {
+      type: 'controls',
+      fields: group.fields.filter((field) => field.type === 'radio' || field.type === 'switch'),
+    },
+    {
+      type: 'parameters',
+      fields: group.fields.filter((field) => field.type !== 'radio' && field.type !== 'switch'),
+    },
+  ].filter((fieldRow) => fieldRow.fields.length > 0),
+}))
+
+// 普通参数和数据预览排在相机采集卡片之前。
 const configurationCards = [
-  ...groups.slice(1).map((group) => ({
-    type: 'parameters' as const,
-    group,
-    fieldRows: [group.fields],
-  })),
+  ...parameterCards.slice(1),
   ...previewGroups.map((group) => ({ type: 'preview' as const, group })),
-  {
-    type: 'parameters' as const,
-    group: cameraGroup,
-    // 相机首行只显示停止模式和帧率开关。
-    fieldRows: [cameraGroup.fields.slice(0, 2), cameraGroup.fields.slice(2)],
-  },
+  parameterCards[0]!,
 ]
 // ROI 坐标共用数字输入与异常值处理。
 const regionFields: ConfigField[] = [
@@ -455,14 +450,15 @@ onActivated(() => {
       >
         <div class="configuration-sections">
           <section
-            class="panel configuration-section parameter-card configuration-region"
+            class="panel configuration-section configuration-region"
             aria-label="图像识别区域"
           >
             <div class="configuration-heading">
               <ElIcon class="config-icon config-icon-purple" :size="19"><Camera /></ElIcon>
               <h2>图像识别区域</h2>
             </div>
-            <div class="configuration-card-content">
+            <!-- 识别区域开关单独放在首行。 -->
+            <div class="configuration-controls">
               <ElFormItem
                 label="启用识别区域"
                 for="roi.enabled"
@@ -480,6 +476,9 @@ onActivated(() => {
                   "
                 />
               </ElFormItem>
+            </div>
+            <!-- 识别区域坐标在开关下方按列排列。 -->
+            <div class="configuration-fields">
               <ElFormItem
                 v-for="field in regionFields"
                 :key="field.key"
@@ -512,10 +511,7 @@ onActivated(() => {
             v-for="card in configurationCards"
             :key="card.group.name"
             class="panel configuration-section"
-            :class="[
-              card.group.name === '相机采集' ? 'configuration-camera' : 'parameter-card',
-              { 'configuration-preview': card.type === 'preview' },
-            ]"
+            :class="{ 'configuration-preview': card.type === 'preview' }"
             :aria-label="card.group.name"
           >
             <div class="configuration-heading">
@@ -527,18 +523,14 @@ onActivated(() => {
             <!-- 按卡片布局展示参数字段。 -->
             <template v-if="card.type === 'parameters'">
               <div
-                v-for="(fieldRow, fieldRowIndex) in card.fieldRows"
-                :key="fieldRowIndex"
+                v-for="fieldRow in card.fieldRows"
+                :key="fieldRow.type"
                 :class="
-                  card.group.name === '相机采集'
-                    ? fieldRowIndex === 0
-                      ? 'camera-controls'
-                      : 'camera-fields'
-                    : 'configuration-card-content'
+                  fieldRow.type === 'controls' ? 'configuration-controls' : 'configuration-fields'
                 "
               >
                 <!-- 按停止方式显示采集参数，隐藏字段继续保留在草稿中。 -->
-                <template v-for="field in fieldRow" :key="field.key">
+                <template v-for="field in fieldRow.fields" :key="field.key">
                   <ElFormItem
                     v-if="
                       (field.key !== 'capture_target_frame_count' ||
@@ -638,7 +630,7 @@ onActivated(() => {
                 </template>
               </div>
             </template>
-            <div v-else class="configuration-card-content">
+            <div v-else class="configuration-fields">
               <ElFormItem
                 v-for="field in card.group.fields"
                 :key="field.id"
@@ -818,7 +810,7 @@ onActivated(() => {
 </template>
 
 <style scoped>
-/* 参数卡片按页面宽度排列。 */
+/* 参数卡片统一通栏排列。 */
 .configuration-page {
   container-type: inline-size;
 }
@@ -830,32 +822,6 @@ onActivated(() => {
 .configuration-section {
   padding: 18px;
   min-width: 0;
-}
-/* 参数卡片固定高度，标题保留在内容滚动区之外。 */
-.parameter-card {
-  display: flex;
-  flex-direction: column;
-  height: 380px;
-  overflow: hidden;
-}
-.parameter-card .configuration-heading {
-  flex: none;
-}
-.configuration-card-content {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  overflow-x: hidden;
-  scrollbar-gutter: stable;
-  scrollbar-width: thin;
-  scrollbar-color: #d5dae1 transparent;
-}
-/* 相机、设备环境、DI 通道和只读参数占满一行。 */
-.configuration-camera,
-.configuration-environment,
-.configuration-channels,
-.readonly-section {
-  grid-column: 1 / -1;
 }
 .configuration-heading {
   display: flex;
@@ -902,27 +868,32 @@ onActivated(() => {
   padding-top: 10px;
   overflow-wrap: anywhere;
 }
-/* 单选项与左侧标签使用相同的行高。 */
-#capture_stop_mode :deep(.el-radio),
-#evidence_image_format :deep(.el-radio) {
+/* 首行单选项和开关与左侧标签使用相同的行高。 */
+.configuration-controls :deep(.el-radio),
+.configuration-controls :deep(.el-switch) {
   height: var(--el-component-size);
 }
+/* 首行单选项统一使用紧凑间距，空间不足时自动换行。 */
+.configuration-controls :deep(.el-radio-group) {
+  gap: 0 8px;
+}
+.configuration-controls :deep(.el-radio) {
+  margin-right: 0;
+}
 /* 首行控制项与下方参数使用相同列宽和间距。 */
-.camera-controls,
-.camera-fields {
+.configuration-controls,
+.configuration-fields {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
 }
-.camera-controls {
+.configuration-controls {
+  align-items: start;
   margin-bottom: 16px;
 }
-.camera-controls :deep(.el-form-item),
-.camera-fields :deep(.el-form-item) {
+.configuration-controls :deep(.el-form-item),
+.configuration-fields :deep(.el-form-item) {
   margin-bottom: 0;
-}
-.configuration-camera > .muted {
-  margin-top: 16px;
 }
 /* 关闭限制时让提示紧跟划线数值，单位保持在输入框右侧。 */
 .frame-rate-unlimited :deep(.el-input__inner) {
@@ -1002,15 +973,25 @@ onActivated(() => {
   }
 }
 @container (min-width: 736px) {
-  .configuration-sections,
+  .configuration-controls,
+  .configuration-fields,
   .channel-list {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
-@container (min-width: 1112px) {
-  .configuration-sections,
+@container (min-width: 960px) {
+  .configuration-controls,
+  .configuration-fields,
   .channel-list {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+/* 原三列宽度的窗口统一显示四列控制项和参数。 */
+@container (min-width: 1112px) {
+  .configuration-controls,
+  .configuration-fields,
+  .channel-list {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 </style>
