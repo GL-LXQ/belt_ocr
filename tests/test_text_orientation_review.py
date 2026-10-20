@@ -25,9 +25,14 @@ from src.text_recognizer import PreparedFrameSelection, TextRecognizer
 
 
 @pytest.fixture
-def recognizer():
-    """加载真实识别器配置，只替换不启动模型的进程池。"""
-    configuration_directory = Path(__file__).resolve().parents[1] / "config"
+def recognizer(tmp_path):
+    """使用独立配置初始化识别器，只替换不启动模型的进程池。"""
+    # 在临时目录写入默认 OCR 配置。
+    configuration_directory = tmp_path / "config"
+    configuration_directory.mkdir()
+    (configuration_directory / "config.yaml").write_text("{}", encoding="utf-8")
+
+    # 使用模拟进程池保留真实识别和复核流程。
     worker_pool = SimpleNamespace(has_pending_operation=Mock(return_value=False))
     return TextRecognizer(configuration_directory, ocr_pool=worker_pool)
 

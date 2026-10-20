@@ -42,6 +42,22 @@ from src.ocr_pipeline.image_preprocess import prepare_roi
 
 
 SUPPORTED_SUFFIXES = {".bmp", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
+PREPROCESS_STEP_NAMES = {
+    "grayscale": "灰度转换",
+    "resize": "尺寸调整",
+    "gamma": "Gamma校正",
+    "gaussian_blur": "高斯滤波",
+    "median_blur": "中值滤波",
+    "bilateral_filter": "双边滤波",
+    "contrast_stretch": "对比度拉伸",
+    "clahe": "CLAHE",
+    "sharpen": "锐化",
+    "threshold": "二值化",
+    "tophat": "顶帽变换",
+    "remove_horizontal_lines": "横线去除",
+    "morphology": "形态学处理",
+    "invert": "像素反色",
+}
 logger = logging.getLogger("ocr_debug")
 
 
@@ -369,15 +385,17 @@ def save_step(
     if result is not None:
         step_data["result"] = result
     steps.append(step_data)
-    logger.debug(
-        "%s | 步骤=%s | 参数=%s | 结果=%s | 步骤耗时%.3fms%s",
-        output_directory.name,
-        name,
-        parameters,
-        result,
-        elapsed_ms,
-        "（含过滤标记图片保存）" if name == "edge_filter" else "",
-    )
+
+    # 详细模式逐项显示配置，检测结果由对应阶段单独展示。
+    for parameter_name, parameter_value in parameters.items():
+        if isinstance(parameter_value, dict):
+            for field_name, field_value in parameter_value.items():
+                logger.debug(
+                    "   %s 配置 %s.%s=%s",
+                    name, parameter_name, field_name, field_value,
+                )
+        else:
+            logger.debug("   %s 配置 %s=%s", name, parameter_name, parameter_value)
 
 
 def prepare_debug_image(
@@ -414,12 +432,23 @@ def prepare_debug_image(
     excluded = False
     error_message = None
     failure_stage = "读取图片"
+    logger.info("\n【图片%03d】%s", image_index, image_path.name)
 
     try:
-        # 读取并保存原始图片，同时记录原始像素统计。
+        # 读取图片并记录读取耗时及实际尺寸。
+        read_started_at = perf_counter()
         image = read_image(image_path)
+        read_elapsed_ms = (perf_counter() - read_started_at) * 1000
         original_statistics = image_statistics(image)
         result["input"].update(original_statistics)
+        logger.info(
+            "01 读取图片：成功，%d×%d，%d通道，耗时%.3fms",
+            original_statistics["width"], original_statistics["height"],
+            original_statistics["channels"], read_elapsed_ms,
+        )
+
+        # 保存原始图片和像素统计。
+        failure_stage = "原图诊断保存"
         write_image(output_directory / "00_original.png", image)
         result["steps"].append({
             "index": 0,
@@ -427,7 +456,7 @@ def prepare_debug_image(
             "image": "00_original.png",
             "parameters": {},
             **original_statistics,
-            "elapsed_ms": 0.0,
+            "elapsed_ms": read_elapsed_ms,
         })
 
         # 先按统一规则准备 ROI。
@@ -436,6 +465,11 @@ def prepare_debug_image(
         prepared_roi = prepare_roi(image, engine.config.roi)
         roi_image = prepared_roi.image
         prepare_elapsed_ms = (perf_counter() - prepare_started_at) * 1000
+        logger.info(
+            "02 ROI裁剪：%s，%d×%d，耗时%.3fms",
+            "完成" if engine.config.roi.enabled else "未启用，使用原图",
+            roi_image.shape[1], roi_image.shape[0], prepare_elapsed_ms,
+        )
         save_step(
             result["steps"],
             roi_image,
@@ -472,6 +506,12 @@ def prepare_debug_image(
         no_text_started_at = perf_counter()
         no_text_result: NoTextFilterResult = analyze_no_text_frame(roi_image)
         no_text_elapsed_ms = (perf_counter() - no_text_started_at) * 1000
+        logger.info(
+            "03 无字帧过滤：%s，疑似文字连通域%d个，最大聚集%d个，耗时%.3fms",
+            "淘汰" if no_text_result.excluded else "通过",
+            no_text_result.component_count, no_text_result.max_cluster_count,
+            no_text_elapsed_ms,
+        )
 
         # 在原始 ROI 副本上绘制红色连通域框。
         no_text_debug_image = (
@@ -529,9 +569,16 @@ def prepare_debug_image(
         next_step_index += 1
         stage_file_index += 1
         edge_debug_path = output_directory / f"{stage_file_index:02d}_edge_filter.png"
-        edge_result: EdgeFilterResult = analyze_edge_text(roi_image, debug_path=edge_debug_path)
+        edge_result: EdgeFilterResult = analyze_edge_text(
+            roi_image, debug_path=edge_debug_path
+        )
         edge_elapsed_ms = (perf_counter() - edge_started_at) * 1000
         excluded = no_text_result.excluded or edge_result.excluded
+        logger.info(
+            "04 边缘文字过滤：%s，左侧%d个，右侧%d个，耗时%.3fms（含过滤标注保存）",
+            "淘汰" if edge_result.excluded else "通过",
+            edge_result.left_hits, edge_result.right_hits, edge_elapsed_ms,
+        )
 
         # 保存边缘过滤步骤及真实检测结果。
         if edge_debug_path.is_file():
@@ -578,6 +625,11 @@ def prepare_debug_image(
             nonlocal next_step_index, stage_file_index
             next_step_index += 1
             stage_file_index += 1
+            logger.info(
+                "   %s：完成，%d×%d，耗时%.3fms",
+                PREPROCESS_STEP_NAMES[step.type],
+                stage_image.shape[1], stage_image.shape[0], elapsed_ms,
+            )
             save_step(
                 result["steps"],
                 stage_image,
@@ -591,6 +643,11 @@ def prepare_debug_image(
 
         # 两道过滤完成后继续增强所有调试图片并保存增强阶段。
         failure_stage = "图像增强"
+        logger.info("05 图像增强")
+        if not engine.config.preprocess.enabled:
+            logger.info("   未启用增强，仅转换模型输入格式")
+        elif not any(step.enabled for step in engine.config.preprocess.steps):
+            logger.info("   无启用的增强步骤，仅转换模型输入格式")
         processed = engine.preprocessor.process(
             roi_image,
             stage_callback=save_preprocess,
@@ -629,12 +686,22 @@ def prepare_debug_image(
             "model_input": model_input,
             "metadata": metadata,
         }
-        logger.debug("图片%03d预处理完成，等待周期 OCR", image_index)
+        logger.info(
+            "06 模型输入：准备完成，%d×%d，%d通道，model_input.png保存成功，"
+            "准备总耗时%.3fms（含阶段图片保存）",
+            model_input.shape[1], model_input.shape[0],
+            result["model_input"]["channels"], (perf_counter() - started_at) * 1000,
+        )
+        if excluded:
+            logger.info("分组：仅调试组。正式生产不会送入OCR，本次继续诊断识别。")
+        else:
+            logger.info("分组：正式组，等待周期OCR。")
     except Exception as error:
         # 保存已经完成的步骤和错误信息，单张失败不会阻断文件夹处理。
         error_message = f"{type(error).__name__}: {error}"
         result["error"] = error_message
         result["failure_stage"] = failure_stage
+        logger.error("%s：失败，%s；未进入OCR。", failure_stage, error_message)
 
     result["no_text_filter"] = (
         {"implemented": True, **no_text_result.to_dict()}
@@ -651,6 +718,9 @@ def prepare_debug_image(
         json.dumps(result, ensure_ascii=False, indent=2, default=str),
         encoding="utf-8",
     )
+    if error_message:
+        logger.info("【图片%03d·结果保存】", image_index)
+        logger.info("已完成阶段的诊断图片及result.json已保存：%s", output_directory)
     return {
         "success": error_message is None,
         "status": result["status"],
@@ -695,6 +765,27 @@ def save_cycle_results(items, results, diagnostics, cycle, output_directory):
         )
         review_reason = cycle.get("review_reason")
         item["review_reason"] = result["review_reason"] = review_reason
+
+        # 显示统一核心返回的后处理结果和原图文字框。
+        logger.info("\n【图片%03d·后处理】", item["image_index"])
+        if cycle["status"] == "failed":
+            logger.info("未取得完整后处理结果：OCR执行失败，%s", cycle["error"])
+        elif review_reason:
+            logger.info("%s REC已跳过，无正式识别文字。", review_reason)
+        else:
+            logger.info("有效文字：%d条，Block：%d组", len(lines), len(blocks))
+            logger.info("最终文字：%s", "、".join(line["text"] for line in lines) or "无")
+            if not diagnostic["detection_regions"]:
+                logger.info("未检测到文字，本图未执行REC。")
+            elif not lines:
+                logger.info("REC原始结果经现有过滤后无有效文字。")
+        for line in lines:
+            logger.debug(
+                "   原图文字框：%s，文字：%s，置信度%.5f",
+                line["bbox"], line["text"], line["confidence"],
+            )
+
+        # 保留逐图原始识别行、周期状态和共享批次耗时。
         result["ocr"] = {
             "executed": True,
             "recognition_executed": diagnostic["recognition_completed"],
@@ -726,6 +817,8 @@ def save_cycle_results(items, results, diagnostics, cycle, output_directory):
         }
 
         # 在增强图上保存已完成的 DET 标注，不填充识别文字或置信度。
+        logger.info("【图片%03d·结果保存】", item["image_index"])
+        image_save_started_at = perf_counter()
         try:
             if diagnostic["detection_elapsed_ms"] is not None:
                 detection_image = item["_ocr_context"]["model_input"].copy()
@@ -747,15 +840,26 @@ def save_cycle_results(items, results, diagnostics, cycle, output_directory):
             item["error"] = result["error"] = f"{type(error).__name__}: {error}"
             logger.exception("图片%03d | OCR结果保存失败", item["image_index"])
 
-        # 写入逐图结果并显示真实识别内容或复核原因。
+        # 写入逐图结果并显示实际生成的诊断文件。
         (directory / "result.json").write_text(
             json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
         )
-        message = review_reason or "、".join(
-            f'{line["text"]} ({line["confidence"]:.2f})' for line in lines
-        ) or cycle["error"] or "未识别到文字"
-        logger.info("图片%03d：%s", item["image_index"], message)
-        logger.debug("图片%03d | OCR实际结果=%s", item["image_index"], result["ocr"])
+        saved_images = [step["image"] for step in result["steps"] if step["image"]]
+        saved_images.append("model_input.png")
+        saved_images.extend(
+            result["ocr"][field_name]
+            for field_name in ("detection_image", "result_image")
+            if result["ocr"][field_name]
+        )
+        logger.info("诊断图片：%s", "、".join(saved_images))
+        logger.info("result.json：保存成功，目录：%s", directory)
+        logger.info(
+            "结果：%s，结果保存耗时%.3fms（不含模型推理）",
+            {"success": "成功", "review_required": "待复核", "failed": "失败"}[
+                item["status"]
+            ],
+            (perf_counter() - image_save_started_at) * 1000,
+        )
     cycle["result_save_elapsed_ms"] = (perf_counter() - save_started_at) * 1000
 
 
@@ -802,13 +906,50 @@ def execute_debug_cycle(
         }
         for item in items
     ]
+    group_name = f"{cycle_kind}组"
 
     def collect_diagnostics(event):
         """保留核心已完成阶段的数据，不重新执行模型。"""
+        if event["stage"] == "classification":
+            # 显示本轮已经取得的分类结果，不再调用模型。
+            cycle.setdefault("classification_rounds", []).append(event)
+            logger.info("\n【%s·CLS第%d轮】", group_name, event["call_number"])
+            if event["supplemental"]:
+                logger.info("触发补充CLS：%s", event["reason"])
+            logger.info(
+                "选取候选文字框：%d个，可靠性阈值：%.2f",
+                event["candidate_count"], event["confidence_threshold"],
+            )
+            for candidate_index, candidate in enumerate(event["candidates"], start=1):
+                logger.info(
+                    "文字框%d（图片%03d·框%d）：%d°，置信度%.5f，%s",
+                    candidate_index, items[candidate["image_index"]]["image_index"],
+                    candidate["line_index"] + 1, candidate["direction"],
+                    candidate["confidence"],
+                    "可靠" if candidate["reliable"] else "不可靠",
+                )
+            logger.info("本轮CLS耗时：%.3fms", event["elapsed_ms"])
+            return
+
         if event["stage"] == "orientation":
             cycle["direction"] = event["direction"]
             cycle["cls_calls"] = event["cls_calls"]
             cycle["classification_elapsed_ms"] = event["elapsed_ms"]
+            cycle["orientation_status"] = event["status"]
+            cycle["orientation_reason"] = event["reason"]
+            logger.info("\n【%s·CLS结果】", group_name)
+            if event["status"] == "reliable":
+                logger.info("结果：确定本周期方向为%d°", event["direction"])
+                if event["direction"] == 180:
+                    logger.info("文字裁剪图：统一旋转180°后送入REC")
+                else:
+                    logger.info("文字裁剪图：保持原方向送入REC")
+            elif event["status"] == "unknown":
+                logger.info("结果：无法确定文字方向。")
+                logger.info("判断依据：%s REC已跳过。", event["reason"])
+            else:
+                logger.error("方向判断流程执行失败：%s", event["reason"])
+            logger.info("CLS调用：%d次，累计耗时%.3fms", event["cls_calls"], event["elapsed_ms"])
             return
 
         # 按真实阶段保存批次耗时和对应的输入图片编号。
@@ -828,14 +969,14 @@ def execute_debug_cycle(
             record["region_count"] = event["region_count"]
             record["recognition_batch_size"] = event["recognition_batch_size"]
         batch_records.append(record)
-        logger.info(
-            "[%s %s 图批%02d] 完成 | 所属图片%d张 | 阶段耗时%.3fms",
-            cycle_kind, event["stage"], event["batch_number"],
-            event["image_count"], event["elapsed_ms"],
-        )
 
         # 保存检测框及其所属图片，保留增强图坐标。
         if event["stage"] == "detection":
+            logger.info("\n【%s·DET第%d批】", group_name, event["batch_number"])
+            logger.info(
+                "输入图片：%d张，编号：%s", event["image_count"],
+                "、".join(f'{item["image_index"]:03d}' for item in batch_items),
+            )
             for image_index in range(start_index, start_index + len(batch_items)):
                 diagnostics[image_index]["batch_number"] = event["batch_number"]
                 diagnostics[image_index]["detection_elapsed_ms"] = event["elapsed_ms"]
@@ -844,20 +985,58 @@ def execute_debug_cycle(
                     "polygon": region.polygon.tolist(),
                     "line_index": region.line_index,
                 })
+                logger.debug(
+                    "   图片%03d·框%d：%s",
+                    items[region.image_index]["image_index"],
+                    region.line_index + 1, region.polygon.tolist(),
+                )
+            for image_index in range(start_index, start_index + len(batch_items)):
+                region_count = len(diagnostics[image_index]["detection_regions"])
+                logger.info(
+                    "图片%03d：%s", items[image_index]["image_index"],
+                    f"检测到{region_count}个文字框" if region_count
+                    else "未检测到文字",
+                )
+            logger.info(
+                "本批文字框：%d个，DET耗时：%.3fms（整批，含裁剪）",
+                len(event["regions"]), event["elapsed_ms"],
+            )
         else:
+            logger.info("\n【%s·REC第%d批】", group_name, event["batch_number"])
+            logger.info(
+                "实际识别区域：%d个，所属图片：%s",
+                event["region_count"],
+                "、".join(f'{item["image_index"]:03d}' for item in batch_items),
+            )
+            logger.info(
+                "本批对应DET图批的一次REC调用，内部文字区域batch_size=%d",
+                event["recognition_batch_size"],
+            )
+
             # 保存核心已经识别出的原始行，不分摊共享批次耗时。
+            recognition_line_number = 0
             for local_index, raw_lines in enumerate(event["raw_lines"]):
                 diagnostic = diagnostics[start_index + local_index]
                 diagnostic["raw_lines"] = raw_lines
                 diagnostic["recognition_elapsed_ms"] = event["elapsed_ms"]
                 diagnostic["recognition_completed"] = bool(raw_lines)
+                for line in raw_lines:
+                    recognition_line_number += 1
+                    logger.info(
+                        "原始文字%d（图片%03d）：%s，置信度%.5f",
+                        recognition_line_number,
+                        batch_items[local_index]["image_index"],
+                        line.text or "（空文字）", line.confidence,
+                    )
+                    logger.debug("   增强图文字框：%s", line.bbox)
+            logger.info("REC调用耗时：%.3fms（整批，含方向矫正和结果整理）", event["elapsed_ms"])
 
     # 该组只调用一次周期入口，计时包含诊断回调和结果整理。
     prepared = [
         (item["_ocr_context"]["model_input"], item["_ocr_context"]["metadata"])
         for item in items
     ]
-    logger.info("[%s 周期] 开始识别 | 输入%d张", cycle_kind, len(items))
+    logger.info("\n【%s·周期】开始识别，输入%d张", group_name, len(items))
     cycle_started_at = perf_counter()
     results = []
     try:
@@ -868,7 +1047,7 @@ def execute_debug_cycle(
         cycle["elapsed_ms"] = (perf_counter() - cycle_started_at) * 1000
         cycle["status"] = "failed"
         cycle["error"] = f"{type(error).__name__}: {error}"
-        logger.exception("[%s 周期] OCR执行失败", cycle_kind)
+        logger.exception("【%s·周期】OCR执行失败：%s", group_name, cycle["error"])
     else:
         cycle["elapsed_ms"] = (perf_counter() - cycle_started_at) * 1000
         review_reason = next(
@@ -881,9 +1060,9 @@ def execute_debug_cycle(
         cycle["status"] = "review_required" if review_reason else "success"
         cycle["review_reason"] = review_reason
         logger.info(
-            "[%s 周期] %s | 周期耗时%.3fms | CLS调用%d次 | 方向=%s",
-            cycle_kind, review_reason or "识别完成", cycle["elapsed_ms"],
-            cycle["cls_calls"], cycle["direction"],
+            "【%s·周期】%s，周期耗时%.3fms（含诊断输出和后处理，不含结果保存）",
+            group_name, "待人工复核" if review_reason else "识别完成",
+            cycle["elapsed_ms"],
         )
     save_cycle_results(items, results, diagnostics, cycle, output_directory)
 
@@ -901,7 +1080,7 @@ def run_debug(
         input_path: 单张图片路径或图片文件夹路径。
         output_root: 结果根目录，默认使用 ocr_debug/output。
         engine: 可选已初始化引擎，未传入时只创建一次并复用。
-        verbose: 是否输出并保存详细 DEBUG 日志。
+        verbose: 是否在控制台额外输出配置及坐标，文件始终保存 DEBUG 日志。
 
     Returns:
         返回示例：
@@ -914,11 +1093,14 @@ def run_debug(
                 "images": [],  # 每张图片处理结果
             }
     """
-    # 先稳定收集输入图片，再初始化一次模型供所有图片复用。
+    # 稳定收集输入图片并准备调试目录。
+    started_at = perf_counter()
     input_path = Path(input_path)
     paths = collect_input_paths(input_path)
-    engine = engine or create_engine()
-    output_directory = Path(output_root) if output_root is not None else Path(__file__).resolve().parent / "output"
+    output_directory = (
+        Path(output_root) if output_root is not None
+        else Path(__file__).resolve().parent / "output"
+    )
     output_directory.mkdir(parents=True, exist_ok=True)
     clear_previous_outputs(output_directory)
 
@@ -936,8 +1118,23 @@ def run_debug(
     file_handler.setLevel(logging.DEBUG)
     logger.addHandler(file_handler)
 
+    # 初始化一次模型并将真实加载故障记录到诊断日志。
+    if engine is None:
+        logger.info("初始化OCR引擎")
+        try:
+            engine = create_engine()
+        except Exception:
+            logger.exception("OCR引擎初始化失败，未执行图片OCR。")
+            for handler in logger.handlers[:]:
+                handler.close()
+                logger.removeHandler(handler)
+            raise
+
+    # 详细模式显示本次实际使用的模型及批次配置。
+    for parameter_name, parameter_value in engine.config.ocr.model_dump().items():
+        logger.debug("OCR配置 %s=%s", parameter_name, parameter_value)
+
     # 逐张生成独立目录，序号避免不同后缀的同名文件相互覆盖。
-    started_at = perf_counter()
     image_results = []
     for image_index, path in enumerate(paths, start=1):
         directory_name = f"image_{image_index:03d}_{safe_output_name(path.stem)}"
@@ -948,32 +1145,6 @@ def run_debug(
             image_index,
         )
         image_results.append(item)
-        if not item["success"]:
-            logger.error(
-                "[%03d/%03d] %s | 图片处理失败：%s | 原因：%s | 未进入OCR",
-                image_index, len(paths), path.name, item["failure_stage"], item["error"],
-            )
-            continue
-        steps = item["_result_data"].get("steps", [])
-        roi_step = next((step for step in steps if step["name"] == "roi"), {})
-        preprocess_elapsed = sum(
-            step.get("elapsed_ms", 0.0)
-            for step in steps
-            if step["name"] not in {"original", "roi", "no_text_filter", "edge_filter"}
-        )
-        logger.info(
-            "[%03d/%03d] %s | ROI %sx%s %.1fms | 无字%s | 边缘%s | 增强%.1fms | %s",
-            image_index,
-            len(paths),
-            path.name,
-            roi_step.get("width", 0),
-            roi_step.get("height", 0),
-            roi_step.get("elapsed_ms", 0.0),
-            "淘汰" if item["no_text_excluded"] else "通过",
-            "仅诊断" if item["no_text_excluded"] else ("淘汰" if item["edge_excluded"] else "通过"),
-            preprocess_elapsed,
-            "正式流程不进入OCR" if item["excluded"] else "等待OCR",
-        )
     formal_items = [item for item in image_results if item["success"] and not item["excluded"]]
     diagnostic_items = [item for item in image_results if item["success"] and item["excluded"]]
     batch_records: list[dict[str, Any]] = []
@@ -1055,6 +1226,43 @@ def run_debug(
         json.dumps(summary, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+
+    # 只显示本次统计及输出位置，完整诊断数据保留在 JSON 文件。
+    logger.info("\n【调试汇总】")
+    logger.info(
+        "图片总数：%d，成功：%d，待复核：%d，失败：%d",
+        summary["total"], summary["success"], summary["review_required"],
+        summary["failed"],
+    )
+    logger.info(
+        "正式组：%d张，仅调试组：%d张，准备失败：%d张",
+        len(formal_items), len(diagnostic_items),
+        sum(item["_ocr_context"] is None for item in image_results),
+    )
+    for cycle in cycle_records:
+        detection_count = sum(
+            record["kind"] == cycle["kind"] and record["stage"] == "detection"
+            for record in batch_records
+        )
+        recognition_count = sum(
+            record["kind"] == cycle["kind"] and record["stage"] == "recognition"
+            for record in batch_records
+        )
+        logger.info(
+            "%s组：DET完成%d批，CLS调用%d次，方向%s，REC完成%d次调用，%s",
+            cycle["kind"], detection_count, cycle["cls_calls"],
+            f'{cycle["direction"]}°' if cycle["direction"] is not None else "未确定",
+            recognition_count,
+            {"success": "成功", "review_required": "待复核", "failed": "执行失败"}[
+                cycle["status"]
+            ],
+        )
+    if not cycle_records:
+        logger.info("DET、CLS、REC均未执行：没有准备成功的图片。")
+    logger.info("实际总耗时：%.3fms（含模型初始化和逐图诊断保存）", summary["elapsed_ms"])
+    logger.info("调试输出目录：%s", output_directory.resolve())
+    logger.info("汇总文件：%s", (output_directory / "summary.json").resolve())
+    logger.info("诊断日志：%s", log_path.resolve())
     for handler in logger.handlers[:]:
         handler.close()
         logger.removeHandler(handler)
@@ -1082,9 +1290,8 @@ def main() -> int:
     parser.add_argument("--verbose", action="store_true", help="输出 DEBUG 级别现场调试日志")
     args = parser.parse_args()
 
-    # 执行 OCR 调试并输出汇总结果。
+    # 执行 OCR 调试并保留原有退出状态。
     summary = run_debug(args.input, verbose=args.verbose)
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 1 if summary["failed"] else 0
 
 

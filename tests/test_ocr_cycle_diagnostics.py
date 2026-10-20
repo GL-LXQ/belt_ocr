@@ -108,7 +108,9 @@ def test_cycle_diagnostics_keep_batches_without_extra_inference(
     assert diagnostic_models.recognition.call_count == 3
     assert len(diagnostic_models.orientation.call_args.kwargs["input"]) == 2
     assert [event["stage"] for event in events] == (
-        ["detection"] * 3 + ["recognition"] * 3 + ["orientation"]
+        ["detection"] * 3
+        + ["classification", "orientation"]
+        + ["recognition"] * 3
     )
 
     # 核对检测诊断使用全周期图片索引和真实阶段耗时。
@@ -122,7 +124,7 @@ def test_cycle_diagnostics_keep_batches_without_extra_inference(
         assert event["elapsed_ms"] == pytest.approx(1.0)
 
     # 核对原始文字、原始检测框和正式结果的坐标还原。
-    for event in events[3:6]:
+    for event in events[5:8]:
         assert len(event["raw_lines"]) == 8
         assert event["region_count"] == 8
         assert event["recognition_batch_size"] == 8
@@ -134,11 +136,30 @@ def test_cycle_diagnostics_keep_batches_without_extra_inference(
     assert results[0]["blocks"][0]["lines"][0]["bbox"] == [12, 22, 22, 28]
 
     # 核对整个周期的方向统计和送入 REC 的裁剪方向。
-    assert events[-1] == {
+    assert events[4] == {
         "stage": "orientation",
+        "status": "reliable",
         "direction": direction,
         "cls_calls": 1,
         "elapsed_ms": pytest.approx(1.0),
+        "candidate_count": 24,
+        "reason": None,
+    }
+    assert events[3] == {
+        "stage": "classification",
+        "call_number": 1,
+        "supplemental": False,
+        "reason": None,
+        "candidate_count": 2,
+        "confidence_threshold": 0.90,
+        "elapsed_ms": pytest.approx(1.0),
+        "candidates": [{
+            "image_index": image_index,
+            "line_index": 0,
+            "direction": direction,
+            "confidence": 0.99,
+            "reliable": True,
+        } for image_index in range(2)],
     }
     expected = PaddleOCRBackend._crop_polygon(
         prepared[0][0], diagnostic_models.polygon
@@ -179,7 +200,10 @@ def test_unknown_direction_preserves_detection_without_recognition(diagnostic_mo
     assert [event["stage"] for event in events] == ["detection", "orientation"]
     assert len(events[0]["regions"]) == 1
     assert events[-1]["direction"] is None
+    assert events[-1]["status"] == "unknown"
     assert events[-1]["cls_calls"] == 0
+    assert events[-1]["candidate_count"] == 1
+    assert events[-1]["reason"] == "有效文字框不足两个，未执行 CLS。"
     diagnostic_models.orientation.assert_not_called()
     diagnostic_models.recognition.assert_not_called()
 
@@ -221,12 +245,198 @@ def test_real_model_failure_keeps_diagnostics_and_propagates(
             prepare_cycle(2), diagnostic_callback=events.append
         )
 
-    assert events[-1]["stage"] == "orientation"
+    orientation_events = [
+        event for event in events if event["stage"] == "orientation"
+    ]
+    assert len(orientation_events) == 1
+    orientation_event = orientation_events[0]
     assert not any(event["stage"] == "recognition" for event in events)
     if failed_stage == "detection":
         assert len(events) == 1
-        assert events[-1]["cls_calls"] == 0
+        assert orientation_event["cls_calls"] == 0
     else:
         assert len(events[0]["regions"]) == 2
-        assert events[-1]["cls_calls"] == 1
-    assert events[-1]["direction"] == (0 if failed_stage == "recognition" else None)
+        assert orientation_event["cls_calls"] == 1
+    assert orientation_event["direction"] == (
+        0 if failed_stage == "recognition" else None
+    )
+    assert orientation_event["status"] == (
+        "reliable" if failed_stage == "recognition" else "failed"
+    )
+    assert orientation_event["reason"] == (
+        None if failed_stage == "recognition" else "模型推理失败"
+    )
+
+
+@pytest.mark.parametrize(
+    "initial_results, supplemental_results, expected_direction, expected_reason",
+    [
+        ([(0, 0.90), (180, 0.5)], [(0, 0.95)], 0, None),
+        ([(0, 0.5), (180, 0.5)], [(180, 0.98), (180, 0.99)], 180, None),
+        ([(0, 0.99), (180, 0.99)], [], None, "可靠方向发生冲突。"),
+        (
+            [(0, 0.99), (0, 0.5)],
+            [(180, 0.99)],
+            None,
+            "补判后可靠方向发生冲突。",
+        ),
+        (
+            [(0, 0.5), (0, 0.5)],
+            [(180, 0.99), (180, 0.5)],
+            None,
+            "补判后仍不足两个可靠一致判断。",
+        ),
+    ],
+)
+def test_classification_diagnostics_explain_actual_supplemental_results(
+    diagnostic_models,
+    monkeypatch,
+    initial_results,
+    supplemental_results,
+    expected_direction,
+    expected_reason,
+):
+    """验证候选诊断复用真实分类结果，准确说明补判与可靠冲突。"""
+    # 为两轮分类提供不同方向与置信度，并固定实际调用耗时。
+    classification_batches = [initial_results]
+    if supplemental_results:
+        classification_batches.append(supplemental_results)
+    diagnostic_models.orientation.side_effect = [
+        [{
+            "label_names": [f"{direction}_degree"],
+            "scores": [np.float32(confidence)],
+        } for direction, confidence in batch]
+        for batch in classification_batches
+    ]
+    timestamps = count(1)
+    monkeypatch.setattr(
+        backend_module, "perf_counter", lambda: next(timestamps) / 1000
+    )
+
+    # 调用统一周期入口并收集实际发生顺序中的诊断。
+    engine = BeltOCREngine(AppConfig())
+    events = []
+    results = engine.process_preprocessed_cycle(
+        prepare_cycle(4), diagnostic_callback=events.append
+    )
+    classification_events = [
+        event for event in events if event["stage"] == "classification"
+    ]
+    orientation_event = next(
+        event for event in events if event["stage"] == "orientation"
+    )
+
+    # 核对每轮样本、可靠性、来源及耗时，不增加任何推理。
+    assert len(classification_events) == len(classification_batches)
+    assert diagnostic_models.orientation.call_count == len(classification_batches)
+    classified_image_indices = []
+    for call_number, (event, batch) in enumerate(
+        zip(classification_events, classification_batches), start=1
+    ):
+        assert event["call_number"] == call_number
+        assert event["supplemental"] == (call_number == 2)
+        assert event["candidate_count"] == len(batch)
+        assert event["confidence_threshold"] == 0.90
+        assert event["elapsed_ms"] == pytest.approx(1.0)
+        assert [candidate["direction"] for candidate in event["candidates"]] == [
+            direction for direction, confidence in batch
+        ]
+        assert [candidate["confidence"] for candidate in event["candidates"]] == [
+            confidence for direction, confidence in batch
+        ]
+        assert [candidate["reliable"] for candidate in event["candidates"]] == [
+            confidence >= 0.90 for direction, confidence in batch
+        ]
+        classified_image_indices.extend(
+            candidate["image_index"] for candidate in event["candidates"]
+        )
+    assert classified_image_indices == list(range(len(classified_image_indices)))
+    assert classification_events[0]["reason"] is None
+    if supplemental_results:
+        assert classification_events[1]["reason"] == (
+            "仅有一个可靠判断，补充一个文字框。"
+            if len(supplemental_results) == 1
+            else "首次两个判断均不可靠，补充两个文字框。"
+        )
+
+    # 核对最终方向在 REC 之前报告，未知方向不产生识别结果。
+    assert orientation_event["direction"] == expected_direction
+    assert orientation_event["reason"] == expected_reason
+    assert orientation_event["cls_calls"] == len(classification_batches)
+    assert orientation_event["elapsed_ms"] == pytest.approx(
+        float(len(classification_batches))
+    )
+    expected_stages = (
+        ["detection"]
+        + ["classification"] * len(classification_batches)
+        + ["orientation"]
+    )
+    if expected_direction is None:
+        assert orientation_event["status"] == "unknown"
+        assert all(result["review_reason"] == "无法确定文字方向。" for result in results)
+        diagnostic_models.recognition.assert_not_called()
+    else:
+        assert orientation_event["status"] == "reliable"
+        expected_stages.append("recognition")
+        assert diagnostic_models.recognition.call_count == 1
+    assert [event["stage"] for event in events] == expected_stages
+
+
+def test_reliable_orientation_is_reported_before_recognition_starts(diagnostic_models):
+    """验证真实 REC 调用开始前已交付候选分类和最终方向。"""
+    events = []
+
+    def recognize_after_direction(**arguments):
+        """检查当前诊断顺序并返回实际识别批次的模拟结果。"""
+        assert [event["stage"] for event in events] == [
+            "detection", "classification", "orientation"
+        ]
+        return [{
+            "rec_text": "A123",
+            "rec_score": 0.98,
+        } for image in arguments["input"]]
+
+    diagnostic_models.recognition.side_effect = recognize_after_direction
+    engine = BeltOCREngine(AppConfig())
+
+    engine.process_preprocessed_cycle(
+        prepare_cycle(2), diagnostic_callback=events.append
+    )
+
+    assert diagnostic_models.orientation.call_count == 1
+    assert diagnostic_models.recognition.call_count == 1
+
+
+def test_default_backend_does_not_collect_candidate_diagnostics(
+    diagnostic_models, monkeypatch,
+):
+    """验证未启用诊断的周期不收集额外候选明细。"""
+    backend = PaddleOCRBackend(OCRConfig())
+    classify_orientation = Mock(wraps=backend._classify_orientation)
+    monkeypatch.setattr(backend, "_classify_orientation", classify_orientation)
+
+    backend.predict_cycle([image for image, metadata in prepare_cycle(2)])
+
+    assert classify_orientation.call_args.args[1] is None
+    assert diagnostic_models.orientation.call_count == 1
+    assert diagnostic_models.recognition.call_count == 1
+
+
+def test_no_text_reports_unknown_without_fake_classification(diagnostic_models):
+    """验证无文字时准确报告候选不足，不产生伪造 CLS 或 REC 事件。"""
+    diagnostic_models.detection.side_effect = lambda **arguments: [
+        {"dt_polys": []} for image in arguments["input"]
+    ]
+    engine = BeltOCREngine(AppConfig())
+    events = []
+
+    results = engine.process_preprocessed_cycle(
+        prepare_cycle(2), diagnostic_callback=events.append
+    )
+
+    assert [event["stage"] for event in events] == ["detection", "orientation"]
+    assert events[-1]["candidate_count"] == 0
+    assert events[-1]["status"] == "unknown"
+    assert all(result["review_reason"] == "无法确定文字方向。" for result in results)
+    diagnostic_models.orientation.assert_not_called()
+    diagnostic_models.recognition.assert_not_called()

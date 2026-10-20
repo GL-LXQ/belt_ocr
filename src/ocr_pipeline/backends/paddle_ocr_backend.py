@@ -347,11 +347,16 @@ class PaddleOCRBackend:
             for priority, region in sorted(ranked_regions, key=lambda item: item[0])
         ]
 
-    def _classify_orientation(self, regions: list[TextRegion]) -> list[int]:
+    def _classify_orientation(
+        self,
+        regions: list[TextRegion],
+        diagnostic_results: list[dict] | None = None,
+    ) -> list[int]:
         """批量分类文字方向，仅返回达到置信度阈值的方向。
 
         Args:
             regions: 本轮选择的一到两个新文字区域。
+            diagnostic_results: 调试时接收本轮已经取得的分类结果。
 
         Returns:
             list[int]: 可靠判断的角度，每项为 0 或 180。
@@ -368,7 +373,7 @@ class PaddleOCRBackend:
             "180_degree": 180,
         }
         reliable_directions = []
-        for result in results:
+        for region, result in zip(regions, results):
             payload = self._payload_from_result(result)
             label = payload["label_names"][0]
             score = round(float(payload["scores"][0]), 5)
@@ -376,6 +381,16 @@ class PaddleOCRBackend:
                 raise RuntimeError("PaddleOCR 方向分类结果格式错误")
             if score >= self._orientation_confidence_threshold:
                 reliable_directions.append(direction_labels[label])
+
+            # 仅为诊断请求保存候选来源、方向和可靠性。
+            if diagnostic_results is not None:
+                diagnostic_results.append({
+                    "image_index": region.image_index,
+                    "line_index": region.line_index,
+                    "direction": direction_labels[label],
+                    "confidence": score,
+                    "reliable": score >= self._orientation_confidence_threshold,
+                })
         return reliable_directions
 
     def predict_cycle(
@@ -400,8 +415,13 @@ class PaddleOCRBackend:
         classification_elapsed_ms = 0.0
         detected_batches = []
         all_regions = []
+        candidates = []
+        orientation_status = "unknown"
+        orientation_reason = None
+        orientation_reported = False
         try:
             if not images:
+                orientation_reason = "没有输入图片。"
                 return []
 
             # 按现有图片批大小检测一次，保存裁剪图和全周期图片索引。
@@ -431,19 +451,38 @@ class PaddleOCRBackend:
             # 首次选取两个有效区域，不足两个时直接进入人工复核。
             candidates = self._select_orientation_regions(all_regions, images)
             if len(candidates) < 2:
+                orientation_reason = "有效文字框不足两个，未执行 CLS。"
                 raise TextOrientationUnknownError("无法确定文字方向。")
             selected_regions = candidates[:2]
+            classification_diagnostics = [] if diagnostic_callback else None
             classification_started_at = perf_counter()
             classification_call_count += 1
             try:
-                reliable_directions = self._classify_orientation(selected_regions)
+                reliable_directions = self._classify_orientation(
+                    selected_regions, classification_diagnostics
+                )
             finally:
-                classification_elapsed_ms += (
+                classification_round_elapsed_ms = (
                     perf_counter() - classification_started_at
                 ) * 1000
+                classification_elapsed_ms += classification_round_elapsed_ms
+
+            # 在后续判断和 REC 前交付本轮真实分类结果。
+            if diagnostic_callback is not None:
+                diagnostic_callback({
+                    "stage": "classification",
+                    "call_number": classification_call_count,
+                    "supplemental": False,
+                    "reason": None,
+                    "candidate_count": len(selected_regions),
+                    "confidence_threshold": self._orientation_confidence_threshold,
+                    "elapsed_ms": classification_round_elapsed_ms,
+                    "candidates": classification_diagnostics,
+                })
 
             # 任意两个可靠方向相反时直接进入人工复核。
             if len(set(reliable_directions)) > 1:
+                orientation_reason = "可靠方向发生冲突。"
                 raise TextOrientationUnknownError("无法确定文字方向。")
 
             # 按缺少的可靠判断数量补充新区域，最多再调用一次 CLS。
@@ -451,22 +490,65 @@ class PaddleOCRBackend:
                 supplemental_count = 2 - len(reliable_directions)
                 supplemental_regions = candidates[2:2 + supplemental_count]
                 if len(supplemental_regions) < supplemental_count:
+                    orientation_reason = "可靠判断不足两个，补充文字框不足。"
                     raise TextOrientationUnknownError("无法确定文字方向。")
+                supplemental_reason = (
+                    "仅有一个可靠判断，补充一个文字框。"
+                    if supplemental_count == 1
+                    else "首次两个判断均不可靠，补充两个文字框。"
+                )
+                classification_diagnostics = [] if diagnostic_callback else None
                 classification_started_at = perf_counter()
                 classification_call_count += 1
                 try:
                     reliable_directions.extend(
-                        self._classify_orientation(supplemental_regions)
+                        self._classify_orientation(
+                            supplemental_regions, classification_diagnostics
+                        )
                     )
                 finally:
-                    classification_elapsed_ms += (
+                    classification_round_elapsed_ms = (
                         perf_counter() - classification_started_at
                     ) * 1000
+                    classification_elapsed_ms += classification_round_elapsed_ms
+
+                # 补判只报告新文字框已经产生的分类结果。
+                if diagnostic_callback is not None:
+                    diagnostic_callback({
+                        "stage": "classification",
+                        "call_number": classification_call_count,
+                        "supplemental": True,
+                        "reason": supplemental_reason,
+                        "candidate_count": len(supplemental_regions),
+                        "confidence_threshold": (
+                            self._orientation_confidence_threshold
+                        ),
+                        "elapsed_ms": classification_round_elapsed_ms,
+                        "candidates": classification_diagnostics,
+                    })
 
             # 至少两个可靠判断一致且没有可靠冲突时确认周期方向。
             if len(reliable_directions) < 2 or len(set(reliable_directions)) != 1:
+                orientation_reason = (
+                    "补判后可靠方向发生冲突。"
+                    if len(set(reliable_directions)) > 1
+                    else "补判后仍不足两个可靠一致判断。"
+                )
                 raise TextOrientationUnknownError("无法确定文字方向。")
             direction = reliable_directions[0]
+
+            # 确定周期方向后立即报告，再执行文字识别。
+            if diagnostic_callback is not None:
+                orientation_reported = True
+                diagnostic_callback({
+                    "stage": "orientation",
+                    "status": "reliable",
+                    "direction": direction,
+                    "cls_calls": classification_call_count,
+                    "elapsed_ms": classification_elapsed_ms,
+                    "candidate_count": len(candidates),
+                    "reason": None,
+                })
 
             # 统一裁剪图方向后按原检测批次识别，保留原始框坐标。
             output: list[list[OCRLine]] = [[] for _ in images]
@@ -502,6 +584,13 @@ class PaddleOCRBackend:
                         "raw_lines": output[batch_start:batch_end],
                     })
             return output
+        except TextOrientationUnknownError:
+            raise
+        except Exception as exception:
+            # 模型执行异常单独记录为失败并继续向调用方抛出。
+            orientation_status = "failed"
+            orientation_reason = str(exception)
+            raise
         finally:
             # 汇总本周期的最终方向、分类调用次数和耗时合计。
             logger.debug(
@@ -512,10 +601,13 @@ class PaddleOCRBackend:
             )
 
             # 在方向未知或模型异常时也交付已完成的方向统计。
-            if diagnostic_callback is not None:
+            if diagnostic_callback is not None and not orientation_reported:
                 diagnostic_callback({
                     "stage": "orientation",
+                    "status": orientation_status,
                     "direction": direction,
                     "cls_calls": classification_call_count,
                     "elapsed_ms": classification_elapsed_ms,
+                    "candidate_count": len(candidates),
+                    "reason": orientation_reason,
                 })

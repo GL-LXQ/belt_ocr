@@ -1,7 +1,6 @@
 """验证 Debug 周期执行、阶段诊断、错误状态和日志。"""
 
 import json
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -10,10 +9,10 @@ from ocr_debug import debug_ocr_image as debug
 from src.ocr_pipeline.backends.paddle_ocr_backend import TextRegion
 from src.ocr_pipeline.image_filters import EdgeFilterResult, NoTextFilterResult
 from src.ocr_pipeline.config import (
+    AppConfig,
     GrayscaleStep,
     PreprocessConfig,
     ROIConfig,
-    load_config,
 )
 from src.ocr_pipeline.ocr_engine import BeltOCREngine
 from src.ocr_pipeline.types import OCRLine, TextOrientationUnknownError
@@ -38,12 +37,14 @@ class RecordingBackend:
         # 模型调用前应已写入当前组的周期开始日志。
         if self.log_path:
             log = self.log_path.read_text(encoding="utf-8")
-            assert "[正式 周期] 开始识别" in log
+            assert "【正式组·周期】" in log
             assert "Batch 01] 开始识别" not in log
 
         # 为整个请求准备原始识别行和固定检测框。
         direction = None
         classification_call_count = 0
+        orientation_reported = False
+        orientation_status = "failed"
         raw_lines = [
             [OCRLine(f"T{identifier}", [1, 2, 8, 9], identifier / 100)]
             for identifier in identifiers
@@ -71,9 +72,45 @@ class RecordingBackend:
 
             # 每次周期独立判断方向，方向未知时跳过全部 REC。
             classification_call_count = 1
-            if len(self.calls) in self.unknown_requests:
+            unknown_direction = len(self.calls) in self.unknown_requests
+            if diagnostic_callback is not None:
+                diagnostic_callback({
+                    "stage": "classification",
+                    "call_number": 1,
+                    "supplemental": False,
+                    "reason": None,
+                    "candidate_count": 2,
+                    "confidence_threshold": 0.90,
+                    "elapsed_ms": 1.0,
+                    "candidates": [
+                        {
+                            "image_index": min(candidate_index, len(images) - 1),
+                            "line_index": 0,
+                            "direction": (
+                                180 if unknown_direction and candidate_index else 0
+                            ),
+                            "confidence": 0.98,
+                            "reliable": True,
+                        }
+                        for candidate_index in range(2)
+                    ],
+                })
+            if unknown_direction:
+                orientation_status = "unknown"
                 raise TextOrientationUnknownError("无法确定文字方向。")
             direction = 0
+            orientation_status = "reliable"
+            if diagnostic_callback is not None:
+                diagnostic_callback({
+                    "stage": "orientation",
+                    "direction": direction,
+                    "cls_calls": classification_call_count,
+                    "elapsed_ms": 1.0,
+                    "status": orientation_status,
+                    "candidate_count": 2,
+                    "reason": None,
+                })
+                orientation_reported = True
 
             # 按图片批次报告原始识别行和共享批次耗时。
             for batch_start in range(0, len(images), self.image_batch_size):
@@ -93,21 +130,27 @@ class RecordingBackend:
             return raw_lines
         finally:
             # 正常、方向未知和执行故障均提供已完成的分类统计。
-            if diagnostic_callback is not None:
+            if diagnostic_callback is not None and not orientation_reported:
                 diagnostic_callback({
                     "stage": "orientation",
                     "direction": direction,
                     "cls_calls": classification_call_count,
                     "elapsed_ms": float(classification_call_count),
+                    "status": orientation_status,
+                    "candidate_count": 2 if classification_call_count else 0,
+                    "reason": (
+                        "可靠方向存在冲突" if orientation_status == "unknown" else None
+                    ),
                 })
 
 
 @pytest.fixture
 def setup_debug(tmp_path, monkeypatch):
     """创建保留真实预处理、坐标还原和诊断输出的调试引擎。"""
-    config = load_config(Path("config/config.yaml"))
+    config = AppConfig()
     config.roi = ROIConfig(enabled=True, x=3, y=4, w=24, h=20)
     config.preprocess = PreprocessConfig(enabled=True, steps=[GrayscaleStep()])
+    config.filters.discard_edge_lines = False
     backend = RecordingBackend(
         config.ocr.image_batch_size, config.ocr.recognition_batch_size
     )
@@ -352,10 +395,12 @@ def test_preparation_failure_has_no_false_pass_log(setup_debug, monkeypatch, sta
     assert summary["success"] == 1
     assert backend.calls == [[2]]
     log = (output / "debug.log").read_text(encoding="utf-8")
-    frame_log = next(line for line in log.splitlines() if "[001/002]" in line)
-    assert "图片处理失败" in frame_log and "未进入OCR" in frame_log
-    assert "通过" not in frame_log and "等待OCR" not in frame_log
-    assert "0.0ms" not in frame_log
+    frame_log = log.split("【图片001】", 1)[1].split("【图片002】", 1)[0]
+    failure_log = next(line for line in frame_log.splitlines() if "失败" in line)
+    assert "阶段失败" in failure_log
+    assert "通过" not in failure_log and "等待OCR" not in failure_log
+    assert "0.0ms" not in failure_log
+    assert "06 模型输入：准备完成" not in frame_log
     assert read_result(output, 1)["failure_stage"]
 
 
@@ -363,15 +408,17 @@ def test_verbose_and_repeated_logging(setup_debug, capsys):
     inputs, output, engine, backend = setup_debug
     write_inputs(inputs, 1)
     debug.run_debug(inputs, output, engine=engine)
-    assert "参数=" not in capsys.readouterr().err
+    default_console = capsys.readouterr().err
+    assert "min_cluster_component_count" not in default_console
+    assert "'raw_lines':" not in default_console
     debug.run_debug(inputs, output, engine=engine, verbose=True)
     console = capsys.readouterr().err
     log = (output / "debug.log").read_text(encoding="utf-8")
     for key in [
-        "actual", "component_count", "max_cluster_count", "min_cluster_component_count",
-        "edge_width", "left_hits", "right_hits", "sigma", "grayscale", "步骤耗时",
-        "OCR实际结果",
+        "actual", "min_cluster_component_count", "edge_width", "sigma",
+        "grayscale", "原图文字框",
     ]:
         assert key in log and key in console
-    assert log.count("[正式 周期] 开始识别") == 1
+    assert log.count("【正式组·周期】开始识别") == 1
+    assert "'raw_lines':" not in console
     assert not debug.logger.handlers
