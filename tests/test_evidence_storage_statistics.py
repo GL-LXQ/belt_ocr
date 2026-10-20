@@ -105,7 +105,7 @@ def test_storage_logs_cycle_totals_without_per_frame_info(
         expected_result = f"已写入：{expected_written_count}张"
     else:
         expected_result = (
-            f"失败前写入：{expected_written_count}张，结果：写入失败，已尝试清理"
+            f"失败前写入：{expected_written_count}张，结果：保存失败，已尝试清理"
         )
     assert message == (
         f"证据保存统计，格式：{image_format.upper()}，图片：2张，"
@@ -196,7 +196,7 @@ def test_encoding_failure_logs_pre_failure_writes_and_preserves_error(
     total_duration_ms = encoding_duration_ms + writing_duration_ms
     assert record.getMessage() == (
         f"证据保存统计，格式：{image_format.upper()}，图片：2张，"
-        f"失败前写入：{written_count}张，结果：写入失败，已尝试清理，"
+        f"失败前写入：{written_count}张，结果：保存失败，已尝试清理，"
         f"编码：{encoding_duration_ms:.1f}ms，写盘：{writing_duration_ms:.1f}ms，"
         f"总耗时：{total_duration_ms:.1f}ms"
     )
@@ -278,7 +278,7 @@ def test_cleanup_failure_preserves_files_original_error_and_failure_log(
     statistics_record = statistics_records[0]
     assert statistics_record.getMessage() == (
         f"证据保存统计，格式：{image_format.upper()}，图片：2张，"
-        "失败前写入：1张，结果：写入失败，已尝试清理，"
+        "失败前写入：1张，结果：保存失败，已尝试清理，"
         "编码：40.0ms，写盘：60.0ms，总耗时：100.0ms"
     )
     assert statistics_record.levelno == logging.DEBUG

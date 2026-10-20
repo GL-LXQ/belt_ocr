@@ -96,7 +96,7 @@ def save_evidence_images(
             saved_image_count += 1
     except Exception as error:
         # 设置失败保存及清理尝试的统计文案。
-        storage_result_format = "失败前写入：%s张，结果：写入失败，已尝试清理"
+        storage_result_format = "失败前写入：%s张，结果：保存失败，已尝试清理"
 
         # 尝试清理本次新建的证据文件和目录。
         cleanup_evidence_write(
