@@ -1,7 +1,10 @@
+import asyncio
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import replace
 from itertools import count
+import logging
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import cv2
 import pytest
@@ -9,9 +12,11 @@ import pytest
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
 from src.enums import CycleState, EventType
 from src.exceptions import OCRProcessingError
-from src.models import CycleFrame
+from src.logging_config import RuntimeLogFormatter
+from src.models import CycleFrame, OCRResult
 from src.ocr_pipeline.image_filters import EdgeFilterResult, NoTextFilterResult
 import src.text_recognizer as text_recognizer_module
+from src.runtime import machine_runtime as machine_runtime_module
 
 
 class _Preprocessor:
@@ -323,7 +328,10 @@ def test_stage_timings_count_only_executed_operations(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("has_qualified_frames", [False, True])
-async def test_runtime_logs_counts_and_preserves_review_frames(monkeypatch, caplog, has_qualified_frames):
+@pytest.mark.parametrize("log_level", [logging.INFO, logging.DEBUG])
+async def test_runtime_logs_counts_and_preserves_review_frames(
+    monkeypatch, caplog, has_qualified_frames, log_level
+):
     from src.runtime.machine_runtime import MachineRuntime
 
     # 使用真实准备流程和受控 Worker，不启动相机或模型。
@@ -374,7 +382,7 @@ async def test_runtime_logs_counts_and_preserves_review_frames(monkeypatch, capl
         capture_summary={},
     )
     frames = tuple(_create_frame(index).camera_frame for index in range(1, 31))
-    with caplog.at_level("DEBUG"):
+    with caplog.at_level(log_level, logger=MachineRuntime.__module__):
         await runtime.run_ocr_pipeline(cycle, frames)
 
     # 两种情况都保留全部原始帧供复核。
@@ -382,9 +390,202 @@ async def test_runtime_logs_counts_and_preserves_review_frames(monkeypatch, capl
     assert tuple(frame.camera_frame for frame in events[0].payload.review_frames) == frames
     if has_qualified_frames:
         assert submitted_counts == [24]
-        assert "采集30张，初筛合格30张，实际增强24张" in caplog.text
-        assert "进入OCR 24 张" in caplog.text
+        assert "初筛保留：30张，进入OCR：24张，处理耗时合计：" in caplog.text
+        assert "OCR开始识别 machine_id=machine-1 cycle_id=cycle-1，图片：24张" in caplog.text
+        assert "OCR识别完成，文字：0条，耗时：" in caplog.text
+        assert events[0].payload.review_reason is not None
     else:
         assert submitted_counts == []
-        assert "采集30张，初筛合格0张，实际增强0张" in caplog.text
+        assert "初筛保留：0张，进入OCR：0张，处理耗时合计：" in caplog.text
         assert "跳过OCR" in caplog.text
+
+    # 开发明细只在 DEBUG 记录，正常排队结束日志不再重复输出。
+    assert ("图片处理明细" in caplog.text) is (log_level == logging.DEBUG)
+    assert ("OCR调度" in caplog.text) is (
+        has_qualified_frames and log_level == logging.DEBUG
+    )
+    assert "OCR排队结束 machine_id=" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("log_level", [logging.INFO, logging.DEBUG])
+@pytest.mark.parametrize("expire_while_waiting", [False, True])
+async def test_ocr_logs_start_only_after_valid_worker_access(
+    monkeypatch, caplog, log_level, expire_while_waiting
+):
+    """验证实际排队、周期失效和识别结果的日志时点、耗时与身份。"""
+    # 保留真实图片准备流程，使用受控 Worker 和识别结果。
+    passed_filter = NoTextFilterResult(False, 2, 2, [], None)
+    passed_edge = EdgeFilterResult(
+        False, (0, 2), 2, 2, .03, 4, 2., 10, 20, 10, 40, 0, 0, []
+    )
+    recognizer = _create_recognizer(monkeypatch, passed_filter, passed_edge)
+    result = OCRResult(
+        recognized_lines=("BATCH20261020", "2926214D", "834", "23"),
+        selected_frames=(),
+        line_frame_ids=((), (), (), ()),
+        recognized_confidences=(.96, .95, .92, .91),
+    )
+
+    # 固定单调时间，分别模拟一毫秒排队和五千五百毫秒识别。
+    clock = SimpleNamespace(current=10.0)
+    monkeypatch.setattr(
+        machine_runtime_module, "time", SimpleNamespace(monotonic=lambda: clock.current)
+    )
+
+    async def recognize_frames(*arguments):
+        clock.current += 5.5
+        return result
+
+    recognition_operation = AsyncMock(side_effect=recognize_frames)
+    monkeypatch.setattr(
+        recognizer,
+        "recognize_qualified_frames_async",
+        recognition_operation,
+    )
+    monkeypatch.setattr(recognizer, "request_ocr", lambda *arguments: nullcontext())
+
+    # 在取得空闲 Worker 之前暂停排队。
+    worker_wait_started = asyncio.Event()
+    allow_worker_access = asyncio.Event()
+
+    @asynccontextmanager
+    async def acquire_worker():
+        worker_wait_started.set()
+        await allow_worker_access.wait()
+        yield SimpleNamespace(process_id=15320)
+
+    monkeypatch.setattr(recognizer, "acquire_ocr_access", acquire_worker)
+
+    # 使用独立的完整周期身份执行真实 OCR 主流程。
+    cycle_identifier = "07e3da173ed140bb80d2a76b3bce3e3f"
+    cycle = SimpleNamespace(
+        cycle_id=cycle_identifier,
+        capture_id="capture-1",
+        camera_serial="CAM01",
+        machine_id="1",
+        state=CycleState.RUNNING,
+        capture_start_time=0.0,
+        capture_summary={},
+    )
+    runtime = machine_runtime_module.MachineRuntime.__new__(
+        machine_runtime_module.MachineRuntime
+    )
+    runtime.text_recognizer = recognizer
+    runtime.config = SimpleNamespace(ocr_result_timeout_ms=30000)
+    runtime.cycle_contexts = {
+        cycle_identifier: SimpleNamespace(ocr_result_pending=False),
+    }
+    runtime.publish_event = AsyncMock()
+    caplog.set_level(log_level, logger=machine_runtime_module.__name__)
+
+    # 排队期间不得记录真正开始识别或 Worker 调度。
+    pipeline_task = asyncio.create_task(
+        runtime.run_ocr_pipeline(cycle, (_create_frame(1).camera_frame,))
+    )
+    try:
+        await asyncio.wait_for(worker_wait_started.wait(), 1)
+        assert "OCR开始识别" not in caplog.text
+        assert "OCR调度" not in caplog.text
+        clock.current += .001
+        if expire_while_waiting:
+            cycle.state = CycleState.FAILED
+        allow_worker_access.set()
+        await asyncio.wait_for(pipeline_task, 1)
+
+        # 失效周期只保留取消诊断，不执行推理或交付结果。
+        if expire_while_waiting:
+            recognition_operation.assert_not_awaited()
+            runtime.publish_event.assert_not_awaited()
+            assert "OCR开始识别" not in caplog.text
+            assert "OCR调度" not in caplog.text
+            assert ("周期已失效，已取消识别" in caplog.text) is (
+                log_level == logging.DEBUG
+            )
+            return
+
+        # 正常结果保持原对象，识别条数和耗时使用实际结果与时钟。
+        recognition_operation.assert_awaited_once()
+        runtime.publish_event.assert_awaited_once()
+        assert runtime.publish_event.await_args.args[0].payload is result
+        messages = [
+            RuntimeLogFormatter().format(record) for record in caplog.records
+            if record.name == machine_runtime_module.__name__
+        ]
+        prefix = "【机1·07e3da17】"
+        assert sum(f"{prefix}OCR开始识别，图片：1张" in value for value in messages) == 1
+        assert sum(
+            f"{prefix}OCR识别完成，文字：4条，耗时：5500ms" in value
+            for value in messages
+        ) == 1
+
+        # DEBUG 记录调度和置信度，INFO 不携带这些开发明细。
+        if log_level == logging.DEBUG:
+            assert any(
+                f"{prefix}OCR调度，进程：15320，排队耗时：1ms" in value
+                for value in messages
+            )
+            assert any(
+                "识别文字及置信度：BATCH20261020(0.960)，2926214D(0.950)，"
+                "834(0.920)，23(0.910)" in value
+                for value in messages
+            )
+        else:
+            assert "OCR调度" not in caplog.text
+            assert "识别文字及置信度" not in caplog.text
+    finally:
+        # 回收测试创建的识别任务。
+        pipeline_task.cancel()
+        await asyncio.gather(pipeline_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["normal", "cancelled", "failed"])
+async def test_ocr_task_recovery_logs_only_cancellation_or_failure(caplog, outcome):
+    """验证正常回收保持安静，取消与异常仍保留诊断并完成原有回收。"""
+    # 创建正常完成、被取消或抛出异常的真实任务。
+    error = RuntimeError("模拟 OCR 后台异常")
+
+    async def finish_recognition():
+        if outcome == "failed":
+            raise error
+
+    recognition_task = asyncio.create_task(finish_recognition())
+    if outcome == "cancelled":
+        recognition_task.cancel()
+    await asyncio.gather(recognition_task, return_exceptions=True)
+
+    # 只替换资源释放和故障通知，执行真实完成回调。
+    runtime = machine_runtime_module.MachineRuntime.__new__(
+        machine_runtime_module.MachineRuntime
+    )
+    context = SimpleNamespace(recognition_task=recognition_task)
+    runtime.cycle_contexts = {"cycle-1": context}
+    runtime.machine_config = SimpleNamespace(machine_id="1")
+    runtime.on_system_failure = Mock()
+    runtime.release_finished_cycle = Mock()
+    runtime.state_changed = asyncio.Event()
+    caplog.set_level(logging.DEBUG, logger=machine_runtime_module.__name__)
+    runtime.handle_recognition_task_finished(recognition_task, "cycle-1")
+
+    # 三种结果均清理任务引用并检查资源释放条件。
+    assert context.recognition_task is None
+    runtime.release_finished_cycle.assert_called_once_with("cycle-1")
+    assert runtime.state_changed.is_set()
+    recovery_messages = [
+        record.getMessage() for record in caplog.records
+        if record.getMessage().startswith("OCR后台任务")
+    ]
+
+    # 异常继续上报原对象，正常结果不再重复记录回收日志。
+    if outcome == "normal":
+        assert recovery_messages == []
+        runtime.on_system_failure.assert_not_called()
+    elif outcome == "cancelled":
+        assert len(recovery_messages) == 1
+        assert recovery_messages[0].startswith("OCR后台任务已取消并回收")
+        runtime.on_system_failure.assert_not_called()
+    else:
+        assert len(recovery_messages) == 1
+        assert recovery_messages[0].startswith("OCR后台任务异常结束并回收")
+        runtime.on_system_failure.assert_called_once_with(error)

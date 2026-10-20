@@ -494,17 +494,19 @@ class OcrProcess:
             if not isinstance(message, tuple) or not message or message[0] != "log":
                 return message
 
-            # 核对日志所属请求，再恢复来源和日志级别。
+            # 核对日志所属请求，再恢复来源、级别和完整周期身份。
             _, returned_id, logger_name, level, message_text = message
             if returned_id != request_id:
                 raise OcrProcessError("OCR 日志请求身份不匹配")
             logging.getLogger(logger_name).log(
                 level,
-                "Worker %s request_id=%s cycle_id=%s：%s",
-                self.process_id,
-                request_id,
-                self._cycle_id,
                 message_text,
+                extra={
+                    "machine_id": self._machine_id,
+                    "cycle_id": self._cycle_id,
+                    "process_id": self.process_id,
+                    "request_id": request_id,
+                },
             )
 
     def _raise_worker_failure(self, message, *, request_id, phase):

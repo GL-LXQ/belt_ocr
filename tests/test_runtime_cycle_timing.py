@@ -18,7 +18,7 @@ from src.config_util import AppConfig, MachineConfig
 from src.enums import CycleState, EventType, OCRState
 from src.frequency_adapter import FrequencyAdapter
 from src.logging_config import RuntimeLogFormatter
-from src.models import OCRResult, RuntimeEvent
+from src.models import FrequencyMeasurement, OCRResult, RuntimeEvent
 from src.runtime import machine_runtime as machine_runtime_module
 from src.runtime.machine_runtime import MachineRuntime
 
@@ -234,18 +234,30 @@ def collect_duration_records(caplog):
         record
         for record in caplog.records
         if record.name == machine_runtime_module.__name__
-        and record.getMessage().startswith("本周期耗时 ")
+        and record.getMessage().startswith("机器可开始下一周期，距本轮启动：")
     ]
 
 
 @pytest.mark.asyncio
 async def test_normal_close_logs_received_start_duration_once(timing_runtime, caplog):
     """正常关闭后沿用 START 接收时间，仅记录一次 INFO。"""
+    caplog.set_level(logging.DEBUG, logger=machine_runtime_module.__name__)
     machine = timing_runtime.machines["1"]
     received_time = timing_runtime.clock.current - 0.4
     context = await start_received_cycle(machine, received_time)
     workflow = context.capture_workflow_task
     timing_runtime.clock.current = received_time + 5.12
+
+    # 接收有效模拟频率，正常关闭仍保留最终频率业务结果。
+    measurement = FrequencyMeasurement(
+        context.cycle.cycle_id, machine.machine_config.frequency_meter_serial, 17.12573
+    )
+    await machine.process_event(RuntimeEvent(
+        EventType.FREQUENCY_MEASURED,
+        "1",
+        context.cycle.cycle_id,
+        measurement,
+    ))
 
     # 通过真实 CLOSE 停流，核对耗时与现有日志格式化结果。
     await close_received_cycle(machine, context)
@@ -253,13 +265,34 @@ async def test_normal_close_logs_received_start_duration_once(timing_runtime, ca
     assert len(records) == 1
     assert records[0].levelno == logging.INFO
     assert records[0].getMessage() == (
-        f"本周期耗时 5120ms machine_id=1 cycle_id={context.cycle.cycle_id}"
+        "机器可开始下一周期，距本轮启动：5120ms "
+        f"machine_id=1 cycle_id={context.cycle.cycle_id}"
     )
     formatted_message = RuntimeLogFormatter().format(records[0])
-    expected_message = f"【机1·{context.cycle.cycle_id[:8]}】本周期耗时 5120ms"
+    expected_message = (
+        f"【机1·{context.cycle.cycle_id[:8]}】机器可开始下一周期，距本轮启动：5120ms"
+    )
     assert expected_message in formatted_message
     assert not machine.camera.is_capturing
     assert machine.active_cycle is None
+
+    # 关闭受理和实际停流分别记录一次，顺序保持现场执行顺序。
+    phase_records = [
+        record for record in caplog.records
+        if record.getMessage().startswith(("现场关闭已受理", "现场阶段结束"))
+    ]
+    assert len(phase_records) == 2
+    phase_messages = [RuntimeLogFormatter().format(record) for record in phase_records]
+    prefix = f"【机1·{context.cycle.cycle_id[:8]}】"
+    assert f"{prefix}现场关闭已受理，方式：正常关闭" in phase_messages[0]
+    assert f"{prefix}现场阶段结束，相机：已停止采集" in phase_messages[1]
+    assert all(record.levelno == logging.INFO for record in phase_records)
+
+    # 日志不输出模拟频率数值或重复采集统计。
+    assert context.cycle.final_frequency is measurement
+    assert "17.12573" not in caplog.text
+    for removed_message in ("频率读数，第", "频率采集结束", "现场采集统计"):
+        assert removed_message not in caplog.text
 
     # 重复 CLOSE 和后台完成通知不再输出耗时。
     await machine.end_onsite_phase()
@@ -299,7 +332,7 @@ async def test_ready_duration_does_not_wait_for_background_processing(
     assert background_task is not None and not background_task.done()
     records = collect_duration_records(caplog)
     assert len(records) == 1
-    assert "本周期耗时 2500ms" in records[0].getMessage()
+    assert "机器可开始下一周期，距本轮启动：2500ms" in records[0].getMessage()
 
 
 @pytest.mark.asyncio
@@ -321,12 +354,21 @@ async def test_close_waits_for_safe_stop_and_observes_system_stop(
     assert machine.active_cycle is context.cycle
     assert collect_duration_records(caplog) == []
 
+    # 现场关闭已受理，但相机仍未实际停流，不输出现场阶段结束。
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum(message.startswith("现场关闭已受理") for message in messages) == 1
+    assert not any(message.startswith("现场阶段结束") for message in messages)
+
     # 放行实际停流，读取关闭等待期间发生的系统停止状态。
     timing_runtime.is_system_stopping.return_value = system_stops
     camera.allow_stop.set()
     await asyncio.wait_for(close_task, 1)
     assert not camera.capture_lock.locked()
     assert len(collect_duration_records(caplog)) == int(not system_stops)
+
+    # SDK 停流完成之后才记录现场阶段结束。
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum(message.startswith("现场阶段结束") for message in messages) == 1
 
 
 @pytest.mark.asyncio
@@ -352,7 +394,8 @@ async def test_capacity_recovery_logs_waiting_cycle_once(timing_runtime, caplog)
     records = collect_duration_records(caplog)
     assert len(records) == 1
     assert records[0].getMessage() == (
-        f"本周期耗时 5250ms machine_id=1 cycle_id={context.cycle.cycle_id}"
+        "机器可开始下一周期，距本轮启动：5250ms "
+        f"machine_id=1 cycle_id={context.cycle.cycle_id}"
     )
     machine.release_finished_cycle(previous_context.cycle.cycle_id)
     machine.handle_frame_screening_finished(context.cycle.cycle_id)
@@ -387,7 +430,8 @@ async def test_removed_cycle_keeps_timing_until_reset_recovers(
     records = collect_duration_records(caplog)
     assert len(records) == 1
     assert records[0].getMessage() == (
-        f"本周期耗时 3000ms machine_id=1 cycle_id={context.cycle.cycle_id}"
+        "机器可开始下一周期，距本轮启动：3000ms "
+        f"machine_id=1 cycle_id={context.cycle.cycle_id}"
     )
 
 
@@ -417,7 +461,7 @@ async def test_four_machines_keep_consecutive_cycle_time_and_identity(
                 timing_runtime.clock.current - context.cycle.capture_start_time
             ) * 1000
             expected_messages.append(
-                f"本周期耗时 {duration_ms:.0f}ms "
+                f"机器可开始下一周期，距本轮启动：{duration_ms:.0f}ms "
                 f"machine_id={context.cycle.machine_id} "
                 f"cycle_id={context.cycle.cycle_id}"
             )

@@ -551,19 +551,11 @@ class Camera:
             lambda task: self.handle_capture_task_finished(task, capture_task)
         )
 
-        # 记录本轮启动延迟、正常停止条件和采集超时。
-        logger.info(
-            "相机采集已安排 machine_id=%s cycle_id=%s，相机序列号：%s，"
-            "启动延迟 %s ms，采集模式 %s，采集时长 %s ms，目标帧数 %s，"
-            "采集超时 %s ms",
-            self.machine_id,
-            cycle_id,
-            sdk_camera.serial,
+        # 记录本轮采集任务的启动延迟。
+        logger.debug(
+            "相机采集已安排，启动延迟：%sms",
             self.capture_start_delay_ms,
-            self.capture_stop_mode,
-            self.capture_window_ms,
-            self.capture_target_frame_count,
-            self.capture_timeout_ms,
+            extra={"machine_id": self.machine_id, "cycle_id": cycle_id},
         )
 
         return capture_task, capture_workflow_task
@@ -736,7 +728,7 @@ class Camera:
             ))
             return
 
-        # 格式化启动统计，缺失或未发生的阶段显示 None。
+        # 格式化启动统计，未发生的阶段保留说明。
         startup_timings = {}
         for name in (
             "delay_wait_ms",
@@ -747,29 +739,31 @@ class Camera:
             "start_to_first_frame_ms",
         ):
             value = result.statistics.get(name)
-            startup_timings[name] = "None" if value is None else f"{value:.1f} ms"
+            startup_timings[name] = "未发生" if value is None else f"{value:.1f}ms"
+
+        # 将本轮原始停止原因转换为中文说明。
+        stop_reason_text = {
+            "duration": "达到采集时长",
+            "frame_count": "达到目标帧数",
+            "capture_timeout": "采集超时",
+            "external_close": "现场关闭",
+            "frame_processing_failed": "图片处理失败",
+        }[result.statistics["stop_reason"]]
 
         # 用一条正式日志记录采集结果。
         logger.info(
-            "相机采集完成 machine_id=%s cycle_id=%s，模式 %s，"
-            "采集 %s 张，实际拍照 %.0f ms，"
-            "实际 %.1f FPS，停止原因：%s",
-            self.machine_id,
-            cycle_id,
-            capture_task.capture_stop_mode,
+            "相机采集完成，图片：%s张，耗时：%.0fms，帧率：%.1fFPS，停止原因：%s",
             len(result.frames),
             result.statistics["capture_duration_seconds"] * 1000,
             result.statistics["actual_frame_rate_fps"],
-            result.statistics["stop_reason"],
+            stop_reason_text,
+            extra={"machine_id": self.machine_id, "cycle_id": cycle_id},
         )
 
         # 将采集准备阶段和首帧诊断写入详细日志。
         logger.debug(
-            "相机准备 machine_id=%s cycle_id=%s，配置延迟 %s ms，延迟等待 %s，"
-            "线程排队 %s，SDK准备 %s，首帧等待 %s，时间模式采集时长 %s，"
-            "START到首帧 %s",
-            self.machine_id,
-            cycle_id,
+            "相机准备耗时，配置延迟：%sms，延迟等待：%s，线程排队：%s，"
+            "SDK准备：%s，首帧等待：%s，时间模式采集时长：%s，START到首帧：%s",
             capture_task.capture_start_delay_ms,
             startup_timings["delay_wait_ms"],
             startup_timings["capture_thread_wait_ms"],
@@ -777,6 +771,7 @@ class Camera:
             startup_timings["first_frame_wait_ms"],
             startup_timings["remaining_capture_window_ms"],
             startup_timings["start_to_first_frame_ms"],
+            extra={"machine_id": self.machine_id, "cycle_id": cycle_id},
         )
 
         # START 到首帧超出配置延迟和 400ms 容差时记录告警。
@@ -786,20 +781,19 @@ class Camera:
             and start_to_first_frame_ms > capture_task.capture_start_delay_ms + 400
         ):
             logger.warning(
-                "相机首帧延迟超限 machine_id=%s cycle_id=%s，配置延迟 %s ms，"
-                "START到首帧 %.1f ms，允许额外延迟 400 ms，延迟等待 %s，"
-                "线程排队 %s，SDK准备 %s，首帧等待 %s",
-                self.machine_id,
-                cycle_id,
+                "相机首帧延迟超限，配置延迟：%sms，START到首帧：%.1fms，"
+                "允许额外延迟：400ms，延迟等待：%s，线程排队：%s，"
+                "SDK准备：%s，首帧等待：%s",
                 capture_task.capture_start_delay_ms,
                 start_to_first_frame_ms,
                 startup_timings["delay_wait_ms"],
                 startup_timings["capture_thread_wait_ms"],
                 startup_timings["sdk_prepare_ms"],
                 startup_timings["first_frame_wait_ms"],
+                extra={"machine_id": self.machine_id, "cycle_id": cycle_id},
             )
 
-        # 格式化本轮诊断耗时，缺少数据时保留 None。
+        # 格式化本轮诊断耗时，未发生的操作保留说明。
         diagnostic_timings = {}
         for name in (
             "read_loop_finished_ms",
@@ -811,16 +805,14 @@ class Camera:
             "last_frame_returned_ms",
         ):
             value = result.statistics.get(name)
-            diagnostic_timings[name] = "None" if value is None else f"{value:.1f} ms"
+            diagnostic_timings[name] = "未发生" if value is None else f"{value:.1f}ms"
 
         # 汇总取帧停顿、疑似编号缺口和停止取流耗时。
         logger.debug(
-            "相机取帧诊断 machine_id=%s cycle_id=%s，取帧循环结束 %s，超出截止 %s，"
-            "超出采集超时 %s，StopGrabbing %s，"
-            "取帧调用 %s 次，无帧返回 %s 次，单次取帧最长 %s，有效帧最大间隔 %s，最后一帧返回 %s，"
-            "SDK帧编号 %s→%s，疑似跳号 %s 次，疑似缺口 %s 张，编号不递增 %s 次",
-            self.machine_id,
-            cycle_id,
+            "相机取帧检查，取帧循环结束：%s，超出采集截止：%s，超出采集超时：%s，"
+            "停止取流：%s，取帧调用：%s次，空返回：%s次，单次最长：%s，"
+            "最大帧间隔：%s，末帧返回：%s，帧编号：%s→%s，"
+            "疑似跳号：%s次，疑似缺帧：%s张，编号异常：%s次",
             diagnostic_timings["read_loop_finished_ms"],
             diagnostic_timings["read_loop_overrun_ms"],
             diagnostic_timings["capture_timeout_overrun_ms"],
@@ -835,6 +827,7 @@ class Camera:
             result.statistics.get("frame_number_gap_count"),
             result.statistics.get("possible_missing_frame_count"),
             result.statistics.get("nonincreasing_frame_number_count"),
+            extra={"machine_id": self.machine_id, "cycle_id": cycle_id},
         )
 
         try:

@@ -3,15 +3,19 @@
 import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import logging
 from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from src import evidence_storage
 from src.config_util import AppConfig, MachineConfig
 from src.database import Database, initialize_database_schema
 from src.enums import CycleState, FrequencyState, OCRState
+from src.exceptions import EvidenceWriteError
+from src.logging_config import RuntimeLogFormatter
 from src.models import Cycle, CycleFrame, FrequencyMeasurement, OCRResult
 from src.repo.cycle_record_repo import CycleRecordRepo
 from src.runtime import machine_runtime as machine_runtime_module
@@ -236,8 +240,12 @@ async def test_saved_evidence_uses_local_start_date_and_matches_database(
 
 @pytest.mark.asyncio
 async def test_machine_and_cycle_evidence_directories_stay_isolated(
-    evidence_runtime, onsite_clock
+    evidence_runtime, onsite_clock, caplog
 ):
+    # 同时接收运行期和后台证据保存日志。
+    caplog.set_level(logging.DEBUG, logger=machine_runtime_module.__name__)
+    caplog.set_level(logging.DEBUG, logger=evidence_storage.__name__)
+
     # 为两台机器分别准备同日的两个周期。
     contexts = []
     storage_tasks = []
@@ -255,6 +263,7 @@ async def test_machine_and_cycle_evidence_directories_stay_isolated(
 
     # 并发保存到同一证据根目录，等待全部数据库事务结束。
     await asyncio.gather(*storage_tasks)
+    await asyncio.sleep(0)
     repository = CycleRecordRepo(evidence_runtime.configuration.database_path)
     saved_directories = set()
 
@@ -275,12 +284,40 @@ async def test_machine_and_cycle_evidence_directories_stay_isolated(
     assert len(saved_directories) == 4
     assert evidence_runtime.failures == []
 
+    # 四个交错周期各自保留完整身份和全部保存、释放日志。
+    formatter = RuntimeLogFormatter(detailed=True)
+    log_messages = [formatter.format(record) for record in caplog.records]
+    for context in contexts:
+        cycle = context.cycle
+        identity = f"[machine_id={cycle.machine_id} cycle_id={cycle.cycle_id}]"
+        cycle_messages = [message for message in log_messages if identity in message]
+        assert len(cycle_messages) == 5
+        assert sum("证据保存统计" in message for message in cycle_messages) == 1
+        assert sum("周期结果已保存" in message for message in cycle_messages) == 1
+        assert sum("周期结束，结果：成功" in message for message in cycle_messages) == 1
+        assert sum("周期资源已释放" in message for message in cycle_messages) == 1
+
+    # 证据存储直接使用所属记录的机器和周期身份。
+    storage_records = [
+        record for record in caplog.records
+        if record.name == evidence_storage.__name__
+    ]
+    assert {
+        (record.machine_id, record.cycle_id) for record in storage_records
+    } == {
+        (context.cycle.machine_id, context.cycle.cycle_id) for context in contexts
+    }
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("business_case", ["normal", "ocr_review", "frequency_missing"])
 async def test_image_format_keeps_original_evidence_selection(
-    evidence_runtime, onsite_clock, business_case
+    evidence_runtime, onsite_clock, business_case, caplog
 ):
+    # 接收实际结果保存、证据统计和资源释放日志。
+    caplog.set_level(logging.DEBUG, logger=machine_runtime_module.__name__)
+    caplog.set_level(logging.DEBUG, logger=evidence_storage.__name__)
+
     # 准备已选证据和本轮另外采集的原始帧。
     machine = evidence_runtime.create_machine("1")
     context = create_closed_cycle(machine, "cycle-1", "2026-10-19T03:00:00+00:00")
@@ -292,7 +329,7 @@ async def test_image_format_keeps_original_evidence_selection(
     captured_frames = selected_frames + additional_frames
 
     # 只在 OCR 待复核时选择全部采集帧。
-    review_reason = "文字识别需要复核" if business_case == "ocr_review" else None
+    review_reason = "无法确定文字方向。" if business_case == "ocr_review" else None
     context.cycle.ocr_result = replace(
         context.cycle.ocr_result,
         review_frames=captured_frames,
@@ -334,6 +371,153 @@ async def test_image_format_keeps_original_evidence_selection(
     assert context.result_storage_task is None
     assert "cycle-1" not in machine.cycle_contexts
     assert evidence_runtime.failures == []
+
+    # 成功保存的复核状态与数据库一致，结束日志位于资源释放节点。
+    review_messages = {
+        "normal": "人工复核：否",
+        "ocr_review": "人工复核：是，原因：无法确定文字方向。",
+        "frequency_missing": "人工复核：是，原因：没有找到最终频率，请人工复核。",
+    }
+    expected_events = (
+        (logging.DEBUG, f"准备保存周期结果，证据：{len(saved_frames)}张"),
+        (
+            logging.DEBUG,
+            f"证据保存统计，格式：{image_format.upper()}，图片：{len(saved_frames)}张，"
+            f"已写入：{len(saved_frames)}张，编码：",
+        ),
+        (logging.INFO, "周期结果已保存，" + review_messages[business_case]),
+        (logging.INFO, "周期结束，结果：成功"),
+        (
+            logging.DEBUG,
+            "周期资源已释放，未结束周期：0/" + str(machine.config.max_inflight_cycles),
+        ),
+    )
+    records = [
+        log_record for log_record in caplog.records
+        if log_record.name in {
+            machine_runtime_module.__name__, evidence_storage.__name__
+        }
+    ]
+    assert len(records) == len(expected_events)
+    formatter = RuntimeLogFormatter(detailed=True)
+    for log_record, (expected_level, expected_message) in zip(records, expected_events):
+        assert log_record.levelno == expected_level
+        formatted_message = formatter.format(log_record)
+        assert "【机1·cycle-1】" + expected_message in formatted_message
+        assert "[machine_id=1 cycle_id=cycle-1]" in formatted_message
+
+
+@pytest.mark.asyncio
+async def test_cycle_end_log_waits_for_resource_release(
+    evidence_runtime, onsite_clock, caplog
+):
+    """数据库已保存但图片仍待消费时，不提前记录周期结束。"""
+    # 保留一项图片占用，让保存完成后的周期暂时无法释放。
+    caplog.set_level(logging.DEBUG, logger=machine_runtime_module.__name__)
+    machine = evidence_runtime.create_machine("1")
+    context = create_closed_cycle(machine, "cycle-1", "2026-10-19T03:00:00+00:00")
+    context.capture_result_pending = True
+
+    # 运行真实保存流程，并等待保存任务回调完成。
+    await machine.try_finalize_cycle_result(context.cycle)
+    await context.result_storage_task
+    await asyncio.sleep(0)
+    repository = CycleRecordRepo(evidence_runtime.configuration.database_path)
+    assert repository.get_record("cycle-1")["machine_id"] == "1"
+    assert context.cycle.state == CycleState.COMMITTED
+    assert context.result_storage_task is None
+
+    # 剩余资源占用期间只记录保存成功，不记录结束或资源已释放。
+    machine.release_finished_cycle("cycle-1")
+    assert machine.cycle_contexts["cycle-1"] is context
+    assert sum("周期结果已保存" in record.getMessage() for record in caplog.records) == 1
+    assert not any("周期结束" in record.getMessage() for record in caplog.records)
+    assert not any("周期资源已释放" in record.getMessage() for record in caplog.records)
+
+    # 消费图片后释放周期，并确认重复检查不产生重复结束日志。
+    context.capture_result_pending = False
+    machine.release_finished_cycle("cycle-1")
+    machine.release_finished_cycle("cycle-1")
+    assert "cycle-1" not in machine.cycle_contexts
+    assert context.cycle.ocr_result is None
+    end_records = [
+        record for record in caplog.records
+        if record.getMessage().startswith("周期结束")
+    ]
+    resource_records = [
+        record for record in caplog.records
+        if record.getMessage().startswith("周期资源已释放")
+    ]
+    assert len(end_records) == len(resource_records) == 1
+
+    # 结束和资源数量使用已释放周期的身份及当前容量。
+    formatter = RuntimeLogFormatter(detailed=True)
+    assert end_records[0].levelno == logging.INFO
+    assert "【机1·cycle-1】周期结束，结果：成功" in formatter.format(end_records[0])
+    assert resource_records[0].levelno == logging.DEBUG
+    resource_message = formatter.format(resource_records[0])
+    assert "【机1·cycle-1】周期资源已释放，未结束周期：0/" in resource_message
+    assert f"未结束周期：0/{machine.config.max_inflight_cycles}" in resource_message
+    assert evidence_runtime.failures == []
+
+
+@pytest.mark.asyncio
+async def test_evidence_write_failure_does_not_log_success(
+    evidence_runtime, onsite_clock, monkeypatch, caplog
+):
+    """部分证据写入失败时保留原故障流程，并只记录失败周期结束。"""
+    # 接收本轮保存统计及失败流程日志。
+    caplog.set_level(logging.DEBUG, logger=machine_runtime_module.__name__)
+    caplog.set_level(logging.DEBUG, logger=evidence_storage.__name__)
+    machine = evidence_runtime.create_machine("2")
+    context = create_closed_cycle(machine, "cycle-2", "2026-10-19T03:00:00+00:00")
+    original_save_image = evidence_storage.save_evidence_image
+    attempted_image_paths = []
+
+    def fail_second_image(image_data, image_path):
+        """第一张正常写入，第二张触发磁盘故障。"""
+        attempted_image_paths.append(image_path)
+        if len(attempted_image_paths) == 2:
+            raise OSError("第二张证据写盘失败")
+        original_save_image(image_data, image_path)
+
+    # 让真实证据保存失败，并等待原有异常审计和完成回调。
+    monkeypatch.setattr(evidence_storage, "save_evidence_image", fail_second_image)
+    await machine.try_finalize_cycle_result(context.cycle)
+    await context.result_storage_task
+    if context.failure_audit_task is not None:
+        await context.failure_audit_task
+    await asyncio.sleep(0)
+
+    # 本轮未写入正式结果，证据回滚，原系统故障正常上报。
+    evidence_runtime.database.write_cycle_record.assert_not_called()
+    assert not attempted_image_paths[0].exists()
+    assert not attempted_image_paths[1].exists()
+    assert context.cycle.state == CycleState.FAILED
+    assert "cycle-2" not in machine.cycle_contexts
+    assert len(evidence_runtime.failures) == 1
+    assert isinstance(evidence_runtime.failures[0], EvidenceWriteError)
+
+    # 失败统计保留实际写入数量，不出现成功保存或成功结束提示。
+    formatter = RuntimeLogFormatter(detailed=True)
+    messages = [formatter.format(record) for record in caplog.records]
+    assert not any("周期结果已保存" in message for message in messages)
+    assert not any("周期结束，结果：成功" in message for message in messages)
+    assert not any("保存完成" in message for message in messages)
+    assert sum("周期结束，结果：失败" in message for message in messages) == 1
+    statistics_records = [
+        record for record in caplog.records
+        if record.name == evidence_storage.__name__
+    ]
+    assert len(statistics_records) == 1
+    statistics_message = formatter.format(statistics_records[0])
+    assert "【机2·cycle-2】证据保存统计" in statistics_message
+    assert "图片：2张，已写入：1张" in statistics_message
+    assert "[machine_id=2 cycle_id=cycle-2]" in statistics_message
+    assert any(
+        record.levelno == logging.ERROR and "证据图片保存失败" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 @pytest.mark.asyncio

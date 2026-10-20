@@ -13,6 +13,7 @@ import pytest
 from src.ocr_pipeline.backends.paddle_ocr_backend import PaddleOCRBackend
 from src.ocr_pipeline.config import OCRConfig
 from src.ocr_pipeline.types import TextOrientationUnknownError
+import src.ocr_pipeline.backends.paddle_ocr_backend as backend_module
 
 
 def create_polygon(left=12, top=15, width=120, height=20):
@@ -110,12 +111,15 @@ def simulated_backend(monkeypatch):
 
 
 @pytest.mark.parametrize("direction", [0, 180])
-def test_reliable_pair_corrects_all_crops_once(simulated_backend, direction, caplog):
+def test_reliable_pair_corrects_all_crops_once(
+    simulated_backend, direction, caplog, monkeypatch
+):
     models = simulated_backend.models
     images = create_images(5)
     originals = [image.copy() for image in images]
     models.classification_batches = [[create_classification(direction)] * 2]
     caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(backend_module, "perf_counter", Mock(side_effect=[1.0, 1.0286]))
 
     output = simulated_backend.backend.predict_cycle(images)
 
@@ -140,7 +144,10 @@ def test_reliable_pair_corrects_all_crops_once(simulated_backend, direction, cap
         np.testing.assert_array_equal(crop, expected)
         np.testing.assert_array_equal(image, original)
         assert lines[0].bbox == [12, 15, 132, 35]
-    assert f"cls_calls=1 direction={direction} cls_elapsed_ms=" in caplog.text
+    assert caplog.messages == [
+        f"OCR文字方向判断，方向：{direction}°，分类调用：1次，耗时：28.6ms"
+    ]
+    assert caplog.records[0].levelno == logging.DEBUG
 
 
 @pytest.mark.parametrize(
@@ -154,7 +161,7 @@ def test_reliable_pair_corrects_all_crops_once(simulated_backend, direction, cap
 )
 def test_supplement_only_runs_one_new_batch(
     simulated_backend, initial_scores, supplemental_scores,
-    expected_batch_sizes, confirmed,
+    expected_batch_sizes, confirmed, caplog,
 ):
     models = simulated_backend.models
     models.classification_batches = [
@@ -162,6 +169,7 @@ def test_supplement_only_runs_one_new_batch(
         [create_classification(180, score) for score in supplemental_scores],
     ]
     images = create_images(6)
+    caplog.set_level(logging.DEBUG)
 
     if confirmed:
         assert len(simulated_backend.backend.predict_cycle(images)) == 6
@@ -176,6 +184,11 @@ def test_supplement_only_runs_one_new_batch(
     ]
     assert len({id(image) for image in classified_images}) == len(classified_images)
     assert len(models.detection_calls) == 3
+    expected_direction = "180°" if confirmed else "无法确定"
+    assert caplog.messages[0].startswith(
+        f"OCR文字方向判断，方向：{expected_direction}，分类调用：2次，耗时："
+    )
+    assert caplog.messages[0].endswith("ms")
 
 
 @pytest.mark.parametrize("supplemental", [False, True])
@@ -195,18 +208,22 @@ def test_any_reliable_conflict_requires_review(simulated_backend, supplemental):
 
 @pytest.mark.parametrize("available_count", [0, 1])
 def test_insufficient_regions_never_runs_recognition(
-    simulated_backend, available_count,
+    simulated_backend, available_count, caplog,
 ):
     models = simulated_backend.models
     models.polygons = {
         image_number: [create_polygon()] if image_number <= available_count else []
         for image_number in range(1, 5)
     }
+    caplog.set_level(logging.DEBUG)
     with pytest.raises(TextOrientationUnknownError):
         simulated_backend.backend.predict_cycle(create_images(4))
     assert len(models.detection_calls) == 2
     assert models.classification_calls == []
     assert models.recognition_calls == []
+    assert caplog.messages == [
+        "OCR文字方向判断，方向：无法确定，分类调用：0次，耗时：0.0ms"
+    ]
 
 
 def test_candidates_can_come_from_later_detection_batches(simulated_backend):

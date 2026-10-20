@@ -502,16 +502,27 @@ def test_capture_timeout_delivers_result_and_releases_lock(
     assert event.payload.statistics["capture_timeout_overrun_ms"] == pytest.approx(5)
 
 
-def test_capture_preserves_read_and_frame_number_diagnostics(capture_clock):
+def test_capture_preserves_read_and_frame_number_diagnostics(
+    camera_resources, capture_clock, caplog
+):
     """保留空帧、读帧间隔、编号跳跃和编号重置的诊断。"""
-    sdk_camera = FakeSdkCamera()
+    # 使用真实采集流程记录全部取帧诊断。
+    caplog.set_level(logging.DEBUG, logger=camera_module.__name__)
+    camera = camera_resources.camera
+    camera.capture_window_ms = 2000
+    sdk_camera = camera_resources.sdk_camera
     sdk_camera.clock = capture_clock
     sdk_camera.startup_duration_ms = 20
     sdk_camera.frame_numbers = [10, None, 13, 13, 2]
     sdk_camera.stop_after_read_count = 5
-    capture_task = CaptureTask(sdk_camera, 0, 2, 1)
 
-    result = capture_task.run_capture()
+    async def run_capture():
+        capture_task, workflow = camera.start_capture("diagnostic-cycle", 0)
+        await asyncio.wait_for(workflow, 1)
+
+    # 采集并交付真实统计，不替换采集和停流实现。
+    asyncio.run(run_capture())
+    result = camera_resources.published_events[0].payload
     statistics = result.statistics
 
     assert len(result.frames) == 4
@@ -525,6 +536,105 @@ def test_capture_preserves_read_and_frame_number_diagnostics(capture_clock):
     assert statistics["frame_number_gap_count"] == 1
     assert statistics["possible_missing_frame_count"] == 2
     assert statistics["nonincreasing_frame_number_count"] == 2
+
+    # 准备日志保留配置延迟、各阶段耗时和 START 到首帧时间。
+    messages = [record.getMessage() for record in caplog.records]
+    assert (
+        "相机准备耗时，配置延迟：0ms，延迟等待：0.0ms，线程排队：0.0ms，"
+        "SDK准备：20.0ms，首帧等待：10.0ms，时间模式采集时长：2000.0ms，"
+        "START到首帧：30.0ms"
+    ) in messages
+
+    # 取帧日志保留截止、超时、空返回、帧间隔和 SDK 帧编号指标。
+    assert (
+        "相机取帧检查，取帧循环结束：70.0ms，超出采集截止：0.0ms，"
+        "超出采集超时：0.0ms，停止取流：0.0ms，取帧调用：5次，空返回：1次，"
+        "单次最长：10.0ms，最大帧间隔：20.0ms，末帧返回：70.0ms，帧编号：10→2，"
+        "疑似跳号：1次，疑似缺帧：2张，编号异常：2次"
+    ) in messages
+
+
+@pytest.mark.parametrize("log_level", [logging.INFO, logging.DEBUG])
+@pytest.mark.parametrize(
+    (
+        "capture_stop_mode", "capture_timeout_ms", "stop_after_read_count",
+        "stop_reason", "stop_reason_text", "expected_frame_count",
+    ),
+    [
+        ("duration", 3000, None, "duration", "达到采集时长", 2),
+        ("frames", 3000, None, "frame_count", "达到目标帧数", 3),
+        ("duration", 15, None, "capture_timeout", "采集超时", 2),
+        ("duration", 3000, 1, "external_close", "现场关闭", 1),
+    ],
+)
+def test_capture_logs_real_results_and_chinese_stop_reason(
+    camera_resources,
+    capture_clock,
+    caplog,
+    log_level,
+    capture_stop_mode,
+    capture_timeout_ms,
+    stop_after_read_count,
+    stop_reason,
+    stop_reason_text,
+    expected_frame_count,
+):
+    """验证实际采集的四种停止分支、统计和 INFO、DEBUG 日志。"""
+    # 配置本轮真实采集模式和可控的现场停止时点。
+    caplog.set_level(log_level, logger=camera_module.__name__)
+    camera = camera_resources.camera
+    camera.capture_stop_mode = capture_stop_mode
+    camera.capture_target_frame_count = 3
+    camera.capture_timeout_ms = capture_timeout_ms
+    sdk_camera = camera_resources.sdk_camera
+    sdk_camera.clock = capture_clock
+    sdk_camera.stop_after_read_count = stop_after_read_count
+    cycle_id = "capture-cycle-0123456789"
+
+    async def run_capture():
+        capture_task, workflow = camera.start_capture(cycle_id, 0)
+        await asyncio.wait_for(workflow, 1)
+
+    # 执行采集、停流和结果交付，确认统计保持实际值。
+    asyncio.run(run_capture())
+    result = camera_resources.published_events[0].payload
+    assert len(result.frames) == expected_frame_count
+    assert result.statistics["stop_reason"] == stop_reason
+    assert result.statistics["capture_duration_seconds"] == pytest.approx(
+        expected_frame_count * 0.01
+    )
+    assert result.statistics["actual_frame_rate_fps"] == pytest.approx(100)
+    assert sdk_camera.read_call_count == expected_frame_count
+    assert sdk_camera.stopped and not sdk_camera.capture_lock.locked()
+
+    # 正式日志只输出一次真实图片、拍照耗时、帧率和中文停止原因。
+    records = [
+        record for record in caplog.records if record.name == camera_module.__name__
+    ]
+    completion_records = [
+        record for record in records if record.levelno == logging.INFO
+    ]
+    expected_duration_ms = expected_frame_count * 10
+    assert [record.getMessage() for record in completion_records] == [
+        f"相机采集完成，图片：{expected_frame_count}张，耗时：{expected_duration_ms}ms，"
+        f"帧率：100.0FPS，停止原因：{stop_reason_text}"
+    ]
+
+    # DEBUG 保留安排、准备和取帧检查，INFO 隐藏这三条日志。
+    debug_records = [record for record in records if record.levelno == logging.DEBUG]
+    if log_level == logging.DEBUG:
+        assert len(debug_records) == 3
+        assert debug_records[0].getMessage() == "相机采集已安排，启动延迟：0ms"
+        assert debug_records[1].getMessage().startswith("相机准备耗时，")
+        assert debug_records[2].getMessage().startswith("相机取帧检查，")
+    else:
+        assert debug_records == []
+
+    # 正文不重复身份，日志记录保留完整机器和周期字段。
+    for record in records:
+        assert record.machine_id == "1" and record.cycle_id == cycle_id
+        assert "machine_id=" not in record.getMessage()
+        assert "cycle_id=" not in record.getMessage()
 
 
 @pytest.mark.parametrize(
@@ -747,7 +857,7 @@ def test_first_frame_warning_respects_delay_and_400ms_threshold(
         for record in records
     )
     assert any(
-        record.levelno == logging.DEBUG and "相机取帧诊断" in record.getMessage()
+        record.levelno == logging.DEBUG and "相机取帧检查" in record.getMessage()
         for record in records
     )
     statistics = camera_resources.published_events[0].payload.statistics
@@ -875,8 +985,11 @@ def test_frame_handoff_continues_capture_while_processing_waits(camera_resources
     assert camera_resources.system_failures == []
 
 
-def test_frame_handoff_failure_stops_cycle_without_camera_fault(camera_resources):
+def test_frame_handoff_failure_stops_cycle_without_camera_fault(
+    camera_resources, caplog
+):
     """图片交接错误结束本轮，保留完成事件并归还采集锁。"""
+    caplog.set_level(logging.INFO, logger=camera_module.__name__)
     processing_error = OCRProcessingError("本轮图片交接队列容量不足")
 
     def reject_frame(frame, frame_sequence):
@@ -908,6 +1021,14 @@ def test_frame_handoff_failure_stops_cycle_without_camera_fault(camera_resources
     assert event.cycle_id == "failed-cycle"
     assert len(event.payload.frames) == 1
     assert event.payload.statistics["stop_reason"] == "frame_processing_failed"
+
+    # 处理失败保留原始统计值，日志显示对应的中文停止原因。
+    completion_messages = [
+        record.getMessage() for record in caplog.records
+        if record.getMessage().startswith("相机采集完成，")
+    ]
+    assert len(completion_messages) == 1
+    assert completion_messages[0].endswith("停止原因：图片处理失败")
 
 
 @pytest.mark.parametrize("capture_delay_ms", [0, 1800])

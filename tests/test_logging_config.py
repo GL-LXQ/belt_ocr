@@ -24,6 +24,12 @@ from src.runtime.system_runtime import SystemRuntime
 
 @pytest.fixture
 def isolated_root_logger():
+    # 保存日志配置函数会修改的命名日志器级别。
+    logger_names = ("src", "src.text_recognizer", "pymodbus")
+    original_logger_levels = {
+        logger_name: logging.getLogger(logger_name).level for logger_name in logger_names
+    }
+
     root_logger = logging.getLogger()
     original_handlers = list(root_logger.handlers)
     original_level = root_logger.level
@@ -38,6 +44,10 @@ def isolated_root_logger():
         for handler in original_handlers:
             root_logger.addHandler(handler)
         root_logger.setLevel(original_level)
+
+        # 恢复业务、OCR 和 Modbus 日志器的原始级别。
+        for logger_name, logger_level in original_logger_levels.items():
+            logging.getLogger(logger_name).setLevel(logger_level)
 
 
 def test_format_log_prefix_uses_short_cycle_identifier():

@@ -1,12 +1,14 @@
 """验证相机初始化期间的帧率设置和失败资源清理。"""
 
 import ctypes
+import logging
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, call
 
 import pytest
 
 from src.camera.hikrobot_sdk import MvsSdk
+from src.camera import hikrobot_sdk as sdk_module
 from src.exceptions import MvsError
 
 
@@ -98,6 +100,41 @@ def test_disabled_frame_rate_does_not_write_target(simulated_sdk):
     handle.MV_CC_SetFloatValue.assert_not_called()
     handle.MV_CC_StartGrabbing.assert_not_called()
     assert sdk.cameras["CAM001"] is camera
+
+
+@pytest.mark.parametrize("log_level", [logging.INFO, logging.DEBUG])
+def test_sdk_startup_logs_real_step_timings(
+    simulated_sdk, monkeypatch, caplog, log_level
+):
+    """验证 SDK 启动日志使用真实步骤耗时，并只在 DEBUG 输出。"""
+    # 打开模拟设备，并固定启动取流和清空缓存的计时。
+    sdk, handle = simulated_sdk
+    camera = sdk.open_camera("CAM001")
+    clock_values = iter([0, 0.0041, 0.0041, 0.0053])
+    monkeypatch.setattr(
+        sdk_module, "time", SimpleNamespace(monotonic=lambda: next(clock_values))
+    )
+    caplog.set_level(log_level, logger=sdk_module.__name__)
+
+    # 执行真实 SDK 适配方法，保持设备操作顺序。
+    camera.start_grabbing()
+    assert handle.mock_calls[-2:] == [
+        call.MV_CC_StartGrabbing(),
+        call.MV_CC_ClearImageBuffer(),
+    ]
+    assert camera.grabbing
+
+    # DEBUG 使用中文键值和紧贴数值的单位，INFO 不输出启动细节。
+    records = [
+        record for record in caplog.records if record.name == sdk_module.__name__
+    ]
+    expected_messages = []
+    if log_level == logging.DEBUG:
+        expected_messages = [
+            "相机SDK启动完成，序列号：CAM001，启动取流：4.1ms，清空缓存：1.2ms"
+        ]
+    assert [record.getMessage() for record in records] == expected_messages
+    assert all(record.levelno == logging.DEBUG for record in records)
 
 
 def test_existing_caller_defaults_to_disabled_frame_rate(simulated_sdk):

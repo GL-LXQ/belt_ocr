@@ -117,7 +117,7 @@ class MvsCamera:
 
         # 两步成功后记录各自 SDK 调用耗时。
         logger.debug(
-            "相机启动取流完成，相机序列号：%s，StartGrabbing %.1f ms，ClearImageBuffer %.1f ms",
+            "相机SDK启动完成，序列号：%s，启动取流：%.1fms，清空缓存：%.1fms",
             self.serial,
             (grabbing_finished_at - grabbing_started_at) * 1000,
             (clearing_finished_at - clearing_started_at) * 1000,

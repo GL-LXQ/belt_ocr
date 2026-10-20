@@ -1,4 +1,4 @@
-"""验证活动周期的模拟频率读数和日志级别过滤。"""
+"""验证活动周期继续生成模拟频率读数且不输出正常读数日志。"""
 
 import asyncio
 import logging
@@ -18,7 +18,7 @@ from src.frequency_adapter import FrequencyAdapter
 async def test_active_cycle_publishes_three_readings_and_keeps_listening(
     tmp_path, monkeypatch, caplog, log_level
 ):
-    """验证两种日志级别下连续完成三条有效读数并保持监听。"""
+    """验证两种日志级别下连续发送三条读数，保持监听且无读数日志。"""
     # 设置真实频率适配器的日志级别和固定有效读数。
     caplog.set_level(log_level, logger=frequency_adapter_module.__name__)
     monkeypatch.setattr(
@@ -81,22 +81,13 @@ async def test_active_cycle_publishes_three_readings_and_keeps_listening(
             assert event.payload.frequency_meter_serial == "meter-1"
             assert event.payload.value_hz == 12.5
 
-        # DEBUG 保留三条完整读数日志，INFO 不输出逐条读数。
+        # INFO 和 DEBUG 均不输出模拟频率读数日志。
         reading_records = [
             record for record in caplog.records
             if record.name == frequency_adapter_module.__name__
             and record.getMessage().startswith("频率读数，第 ")
         ]
-        expected_messages = []
-        if log_level == logging.DEBUG:
-            expected_messages = [
-                f"频率读数，第 {reading_number} 条，频率 12.5 Hz"
-                for reading_number in range(1, 4)
-            ]
-        assert [record.getMessage() for record in reading_records] == expected_messages
-        for record in reading_records:
-            assert record.levelno == logging.DEBUG
-            assert record.machine_id == "machine-1" and record.cycle_id == "cycle-1"
+        assert not reading_records
     finally:
         # 取消受控等待并回收测试创建的两个任务。
         listener_task.cancel()

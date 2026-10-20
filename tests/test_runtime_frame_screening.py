@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 from contextlib import asynccontextmanager, nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -14,8 +15,10 @@ import pytest
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
 from src.config_util import AppConfig
 from src.enums import CycleState, EventType, OCRState
-from src.models import OCRResult, RuntimeEvent
+from src.logging_config import RuntimeLogFormatter
+from src.models import FrequencyMeasurement, OCRResult, RuntimeEvent
 from src.ocr_pipeline.image_preprocess import ImagePreprocessor
+from src.repo.cycle_record_repo import CycleRecordRepo
 from src.runtime import system_runtime as system_runtime_module
 from src import text_recognizer as text_recognizer_module
 
@@ -208,6 +211,195 @@ async def start_cycle(runtime, machine_id="1"):
     await runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, machine_id))
     await asyncio.wait_for(machine.queue.join(), 1)
     return machine.cycle_contexts[machine.active_cycle_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("log_level", [logging.INFO, logging.DEBUG])
+async def test_normal_cycle_logs_capture_processing_storage_and_release(
+    tmp_path, monkeypatch, caplog, log_level
+):
+    """真实正常周期按级别记录关键节点，保留原始初筛和处理统计。"""
+    # 按业务日志级别接收本轮采集、处理和证据保存消息。
+    logger_names = (
+        "src",
+        "src.camera.camera",
+        "src.runtime.machine_runtime",
+        "src.evidence_storage",
+    )
+    for logger_name in logger_names:
+        caplog.set_level(log_level, logger=logger_name)
+    caplog.handler.setLevel(logging.DEBUG)
+    processing_statistics = {}
+    recognized_lines = ("BATCH20261020", "2926214D", "834", "23")
+
+    def delay_screening(frame, frame_index):
+        """保留可观察的尾帧初筛积压和实际等待时间。"""
+        time.sleep(0.006)
+
+    async def recognize_four_lines(process, cycle_id, cycle_frames, selected_frames):
+        """从本轮原始帧中选出四张证据，返回四条文字及置信度。"""
+        processing_statistics[cycle_id] = selected_frames.stats
+        await asyncio.sleep(0.015)
+        evidence_frames = cycle_frames[:4]
+        return OCRResult(
+            recognized_lines=recognized_lines,
+            selected_frames=evidence_frames,
+            line_frame_ids=tuple((frame.frame_id,) for frame in evidence_frames),
+            recognized_confidences=(0.96, 0.95, 0.92, 0.91),
+        )
+
+    async with create_runtime(
+        tmp_path,
+        monkeypatch,
+        frame_interval_seconds=0.002,
+        filter_operation=delay_screening,
+    ) as runtime:
+        # 只替换实际推理和 SDK 编码，保留原有采集、处理及保存流程。
+        machine = runtime.machines["1"]
+        monkeypatch.setattr(
+            runtime.text_recognizer,
+            "recognize_qualified_frames_async",
+            recognize_four_lines,
+        )
+        machine.camera.encode_image = Mock(return_value=b"encoded-evidence")
+        caplog.clear()
+
+        # 通过真实 START 完成采集、并行初筛和 OCR 调度。
+        context = await start_cycle(runtime)
+        cycle = context.cycle
+        screening = context.frame_screening
+        await wait_until(lambda: cycle.ocr_state == OCRState.COMPLETED)
+        statistics = processing_statistics[cycle.cycle_id]
+
+        # 送入有效频率事件，再正常关闭现场。
+        measurement = FrequencyMeasurement(
+            cycle.cycle_id, cycle.frequency_meter_serial, 47.25
+        )
+        await runtime.publish_event(
+            RuntimeEvent(
+                EventType.FREQUENCY_MEASURED,
+                cycle.machine_id,
+                cycle.cycle_id,
+                measurement,
+            )
+        )
+        await asyncio.wait_for(machine.queue.join(), 1)
+        await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
+        await asyncio.wait_for(machine.queue.join(), 1)
+        await wait_until(lambda: cycle.cycle_id not in machine.cycle_contexts)
+
+        # 真实 SQLite 记录和四张证据均已保存，周期资源已经释放。
+        repository = CycleRecordRepo(runtime.config.database_path)
+        record = repository.get_record(cycle.cycle_id)
+        assert cycle.state == CycleState.COMMITTED
+        assert tuple(json.loads(record["recognized_lines"])) == recognized_lines
+        assert record["final_frequency_hz"] == 47.25
+        assert not record["needs_review"]
+        assert len(tuple(Path(record["evidence_directory"]).glob("*.jpg"))) == 4
+        assert machine.camera.encode_image.call_count == 4
+        assert runtime.frame_screening_memory_budget.used_bytes == 0
+        assert runtime.failure is None
+
+        # 原始初筛统计保留真实积压、实际等待和逐张处理耗时合计。
+        summary = cycle.capture_summary
+        assert (
+            summary["pending_screening_frame_count"] == screening.pending_at_capture_end
+        )
+        assert summary["screening_elapsed_ms"] == screening.screening_elapsed_ms
+        expected_wait_ms = max(
+            0.0, screening.screening_finished_at - screening.capture_finished_at
+        ) * 1000
+        assert summary["screening_wait_ms"] == expected_wait_ms
+        assert statistics.preparation_elapsed_ms >= summary["screening_elapsed_ms"]
+
+        # 整理本轮业务日志，逐条检查完整机器和周期身份。
+        records = [
+            log_record for log_record in caplog.records
+            if log_record.name in logger_names
+        ]
+        if log_level == logging.INFO:
+            assert all(log_record.levelno >= logging.INFO for log_record in records)
+        detailed_formatter = RuntimeLogFormatter(detailed=True)
+        identity = f"[machine_id=1 cycle_id={cycle.cycle_id}]"
+        for log_record in records:
+            assert identity in detailed_formatter.format(log_record)
+        formatter = RuntimeLogFormatter()
+        messages = [formatter.format(log_record) for log_record in records]
+
+        # INFO 节点各出现一次，处理总耗时沿用实际统计口径。
+        info_events = (
+            "周期开始，完整周期ID：" + cycle.cycle_id,
+            "相机采集完成，图片：8张，耗时：",
+            "图片处理完成，初筛保留：8张，进入OCR：8张，"
+            f"处理耗时合计：{statistics.preparation_elapsed_ms:.0f}ms",
+            "OCR开始识别，图片：8张",
+            "OCR识别完成，文字：4条，耗时：",
+            "现场关闭已受理，方式：正常关闭",
+            "现场阶段结束，相机：已停止采集",
+            "机器可开始下一周期，距本轮启动：",
+            "周期结果已保存，人工复核：否",
+            "周期结束，结果：成功",
+        )
+        for event_message in info_events:
+            matching_records = [
+                log_record for log_record in records
+                if event_message in formatter.format(log_record)
+            ]
+            assert len(matching_records) == 1
+            assert matching_records[0].levelno == logging.INFO
+
+        # DEBUG 节点各出现一次，INFO 模式不输出这些执行明细。
+        debug_events = (
+            "相机采集已安排，启动延迟：0ms",
+            "相机准备耗时，",
+            "相机取帧检查，",
+            "图片初筛完成，"
+            f"停拍未筛完：{summary['pending_screening_frame_count']}张，"
+            f"停拍后等待：{summary['screening_wait_ms']:.0f}ms，"
+            f"逐张处理耗时合计：{summary['screening_elapsed_ms']:.0f}ms",
+            "图片处理明细，ROI裁剪：8张/",
+            "OCR调度，进程：12345，排队耗时：",
+            "识别文字及置信度：BATCH20261020(0.960)，2926214D(0.950)，"
+            "834(0.920)，23(0.910)",
+            "准备保存周期结果，证据：4张",
+            "证据保存统计，格式：JPG，图片：4张，已写入：4张，",
+            "周期资源已释放，未结束周期：0/"
+            + str(machine.config.max_inflight_cycles),
+        )
+        for event_message in debug_events:
+            matching_records = [
+                log_record for log_record in records
+                if event_message in formatter.format(log_record)
+            ]
+            assert len(matching_records) == int(log_level == logging.DEBUG)
+            assert all(
+                log_record.levelno == logging.DEBUG for log_record in matching_records
+            )
+
+        # 正常周期不输出已删除的重复消息或模拟频率数值。
+        removed_messages = (
+            "相机采集结束待初筛",
+            "相机采集结果已进入周期流程",
+            "本轮OCR流程已启动",
+            "OCR排队结束",
+            "OCR后台任务已结束并回收",
+            "频率读数",
+            "频率采集结束",
+            "现场采集统计",
+            "最终频率",
+            "47.25",
+        )
+        assert all(
+            removed_message not in message
+            for removed_message in removed_messages
+            for message in messages
+        )
+
+        # 只在本次测试临时目录输出可阅读的 DEBUG 正常周期样例。
+        if log_level == logging.DEBUG:
+            example_path = tmp_path / "cycle_debug_example.log"
+            example_path.write_text("\n".join(messages) + "\n", encoding="utf-8")
+            print(f"正常周期 DEBUG 日志示例：{example_path.resolve()}")
 
 
 @pytest.mark.asyncio

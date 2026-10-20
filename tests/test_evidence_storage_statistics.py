@@ -9,12 +9,30 @@ import pytest
 
 from src import evidence_storage
 from src.exceptions import EvidenceWriteError
+from src.logging_config import RuntimeLogFormatter
 
 
 @pytest.mark.parametrize("image_format", ["jpg", "bmp"])
-@pytest.mark.parametrize("write_fails", [False, True])
+@pytest.mark.parametrize(
+    (
+        "failed_image_number",
+        "expected_written_count",
+        "expected_encoding_ms",
+        "expected_writing_ms",
+        "expected_total_ms",
+    ),
+    [(None, 2, 40, 60, 100), (1, 0, 20, 30, 50), (2, 1, 40, 60, 100)],
+)
 def test_storage_logs_cycle_totals_without_per_frame_info(
-    tmp_path, monkeypatch, caplog, image_format, write_fails
+    tmp_path,
+    monkeypatch,
+    caplog,
+    image_format,
+    failed_image_number,
+    expected_written_count,
+    expected_encoding_ms,
+    expected_writing_ms,
+    expected_total_ms,
 ):
     """每轮以 DEBUG 汇总编码、写入和总耗时，失败也记录已用时间。"""
     # 固定时钟并准备两张原始帧。
@@ -28,26 +46,52 @@ def test_storage_logs_cycle_totals_without_per_frame_info(
     )
     caplog.set_level(logging.DEBUG, logger=evidence_storage.__name__)
 
+    # 准备独立于保存目录的机器和完整周期身份。
+    evidence_directory = tmp_path / "unrelated-evidence-location"
+    machine_id = "2"
+    cycle_id = "07e3da173ed140bb80d2a76b3bce3e3f"
+    attempted_image_paths = []
+
     def encode_image(camera_frame):
         clock.seconds += 0.02
         return b"encoded"
 
     def save_image(image_data, image_path):
+        # 记录本帧写入尝试。
         clock.seconds += 0.03
-        if write_fails:
+        attempted_image_paths.append(image_path)
+
+        # 在指定帧模拟磁盘写入失败。
+        if len(attempted_image_paths) == failed_image_number:
             raise OSError("磁盘写入失败")
+
+        # 写入本次模拟保存的图片。
+        image_path.parent.mkdir(parents=True, exist_ok=True)
+        image_path.write_bytes(image_data)
 
     # 执行一轮保存，写入失败时沿用证据故障分类。
     monkeypatch.setattr(evidence_storage, "save_evidence_image", save_image)
-    if write_fails:
+    if failed_image_number is not None:
         with pytest.raises(EvidenceWriteError):
             evidence_storage.save_evidence_images(
-                tmp_path, frames, encode_image, image_format
+                evidence_directory,
+                frames,
+                encode_image,
+                image_format,
+                machine_id=machine_id,
+                cycle_id=cycle_id,
             )
+        assert not evidence_directory.exists()
     else:
         evidence_storage.save_evidence_images(
-            tmp_path, frames, encode_image, image_format
+            evidence_directory,
+            frames,
+            encode_image,
+            image_format,
+            machine_id=machine_id,
+            cycle_id=cycle_id,
         )
+        assert len(tuple(evidence_directory.iterdir())) == expected_written_count
 
     # 只有一条周期汇总日志，且格式、数量和分段计时正确。
     records = [
@@ -57,13 +101,20 @@ def test_storage_logs_cycle_totals_without_per_frame_info(
     assert len(records) == 1
     assert records[0].levelno == logging.DEBUG
     message = records[0].getMessage()
-    assert f"格式：{image_format.upper()}，图片 2 张" in message
-    if write_fails:
-        assert "已写入 0 张" in message
-        assert "编码累计 20.0 ms，磁盘写入累计 30.0 ms，总耗时 50.0 ms" in message
-    else:
-        assert "已写入 2 张" in message
-        assert "编码累计 40.0 ms，磁盘写入累计 60.0 ms，总耗时 100.0 ms" in message
+    assert message == (
+        f"证据保存统计，格式：{image_format.upper()}，图片：2张，"
+        f"已写入：{expected_written_count}张，编码：{expected_encoding_ms:.1f}ms，"
+        f"写盘：{expected_writing_ms:.1f}ms，总耗时：{expected_total_ms:.1f}ms"
+    )
+    assert "保存完成" not in message
+    assert "保存成功" not in message
+
+    # 汇总日志沿用调用者身份，并由既有格式器生成机器周期前缀。
+    assert records[0].machine_id == machine_id
+    assert records[0].cycle_id == cycle_id
+    formatted_message = RuntimeLogFormatter(detailed=True).format(records[0])
+    assert f"【机2·07e3da17】{message}" in formatted_message
+    assert f"[machine_id={machine_id} cycle_id={cycle_id}]" in formatted_message
 
 
 @pytest.mark.parametrize("image_format", ["jpg", "bmp"])

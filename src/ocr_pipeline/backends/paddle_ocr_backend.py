@@ -456,11 +456,11 @@ class PaddleOCRBackend:
                     ))
             return output
         finally:
-            # 汇总本周期的方向分类次数、最终方向和累计耗时。
+            # 汇总本周期的最终方向、分类调用次数和耗时合计。
             logger.debug(
-                "OCR周期方向判断 cls_calls=%s direction=%s cls_elapsed_ms=%.3f",
+                "OCR文字方向判断，方向：%s，分类调用：%s次，耗时：%.1fms",
+                f"{direction}°" if direction is not None else "无法确定",
                 classification_call_count,
-                direction if direction is not None else "unknown",
                 classification_elapsed_ms,
             )
 

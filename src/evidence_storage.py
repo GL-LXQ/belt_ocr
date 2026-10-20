@@ -28,6 +28,9 @@ def save_evidence_images(
     evidence_frames: tuple[CycleFrame, ...],
     encode_image: Callable[[CameraFrame], bytes],
     evidence_image_format: str = "jpg",
+    *,
+    machine_id: str | None = None,
+    cycle_id: str | None = None,
 ) -> EvidenceWriteResult:
     """逐帧编码并保存证据图片，失败时清理本次新建的图片。
 
@@ -36,6 +39,8 @@ def save_evidence_images(
         evidence_frames: 按保存顺序排列的本轮证据帧。
         encode_image: 将原始相机帧编码为指定格式字节的同步函数。
         evidence_image_format: 本轮监测确定的保存格式，接受 jpg 或 bmp。
+        machine_id: 本轮证据所属的机器编号。
+        cycle_id: 本轮证据所属的完整周期编号。
 
     Returns:
         返回示例：
@@ -101,15 +106,18 @@ def save_evidence_images(
     finally:
         # 每轮汇总保存格式、图片数量及各阶段耗时。
         logger.debug(
-            "证据保存统计，目录：%s，格式：%s，图片 %s 张，已写入 %s 张，"
-            "编码累计 %.1f ms，磁盘写入累计 %.1f ms，总耗时 %.1f ms",
-            evidence_directory,
+            "证据保存统计，格式：%s，图片：%s张，已写入：%s张，"
+            "编码：%.1fms，写盘：%.1fms，总耗时：%.1fms",
             evidence_image_format.upper(),
             len(evidence_frames),
             saved_image_count,
             encoding_duration_seconds * 1000,
             writing_duration_seconds * 1000,
             (time.perf_counter() - storage_started_at) * 1000,
+            extra={
+                "machine_id": machine_id,
+                "cycle_id": cycle_id,
+            },
         )
     return EvidenceWriteResult(
         created_image_paths=tuple(created_image_paths),
