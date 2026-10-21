@@ -268,7 +268,7 @@ def test_scale_reaches_detection_without_changing_other_models(
     assert "limit_type=" in log_text
     assert "limit_side_len=" in log_text
     assert "DET模型调用耗时：" in log_text
-    assert "模型内部实际输入尺寸未采集" in log_text
+    assert "DET尺寸说明：" not in log_text
     for height, width in dimensions:
         assert f"原始增强图{width}×{height}" in log_text
 
@@ -359,6 +359,99 @@ def test_default_outputs_are_isolated_and_explicit_output_is_preserved(
     assert (explicit_directory / "summary.json").is_file()
     assert (explicit_directory / "image_001_001" / "result.json").is_file()
     assert not list(explicit_directory.glob("scale_*"))
+
+
+def test_saves_actual_paddlex_resized_image(create_debug_environment, monkeypatch):
+    """从 PaddleX 真正执行的 Resize 阶段保存图像，而不是额外插值生成。"""
+    environment = create_debug_environment()
+    write_input_images(environment.input_directory, [(100, 240), (100, 240)])
+    monkeypatch.setattr(debug, "DEFAULT_DET_SCALE", 1.5)
+
+    original_resize_outputs = []
+
+    def resize_step(*, imgs, limit_side_len, limit_type, max_side_limit):
+        assert limit_type == "min"
+        assert limit_side_len == 150
+        assert max_side_limit == 4000
+        resized = [
+            cv2.resize(image, (352, 160), interpolation=cv2.INTER_LINEAR)
+            for image in imgs
+        ]
+        original_resize_outputs.extend(image.copy() for image in resized)
+        return resized, [None] * len(resized)
+
+    predictor = SimpleNamespace(
+        max_side_limit=4000,
+        pre_tfs={"Resize": resize_step},
+    )
+    detection = environment.engine.backend._detection
+    original_predict = detection.predict
+    detection.paddlex_predictor = predictor
+
+    def predict_through_resize(*, input, batch_size, **kwargs):
+        # 模拟 PaddleX 在归一化之前实际调用 Resize 的过程。
+        predictor.pre_tfs["Resize"](
+            imgs=[cv2.cvtColor(image, cv2.COLOR_BGR2RGB) for image in input],
+            limit_side_len=kwargs["limit_side_len"],
+            limit_type=kwargs["limit_type"],
+            max_side_limit=kwargs.get("max_side_limit", 4000),
+        )
+        return original_predict(input=input, batch_size=batch_size, **kwargs)
+
+    detection.predict = predict_through_resize
+    summary = debug.run_debug(
+        environment.input_directory,
+        environment.output_directory,
+        engine=environment.engine,
+    )
+
+    assert summary["success"] == 2
+    assert len(environment.models.detection_calls) == 1
+    assert predictor.pre_tfs["Resize"] is resize_step
+    assert len(original_resize_outputs) == 2
+    for index, resized_rgb in enumerate(original_resize_outputs, start=1):
+        result, directory = read_image_result(environment.output_directory, index)
+        assert result["ocr"]["det_resized_input"] == "det/det_resized_input.png"
+        resized_path = directory / result["ocr"]["det_resized_input"]
+        assert resized_path.is_file()
+        np.testing.assert_array_equal(
+            debug.read_image(resized_path),
+            cv2.cvtColor(resized_rgb, cv2.COLOR_RGB2BGR),
+        )
+        assert result["ocr"]["det_resolution"]["internal_input_size"] == {
+            "width": 352,
+            "height": 160,
+        }
+        assert debug.read_image(directory / "model_input.png").shape[:2] == (100, 240)
+    log = (environment.output_directory / "debug.log").read_text(encoding="utf-8")
+    assert "DET实际缩放图352×160" in log
+    assert "DET尺寸说明：" not in log
+
+
+def test_resize_processor_is_restored_after_detection_error():
+    """推理失败也不能留下调试替换的 PaddleX 处理器。"""
+    def resize_step(*, imgs, **kwargs):
+        return imgs, [None] * len(imgs)
+
+    predictor = SimpleNamespace(
+        max_side_limit=4000,
+        pre_tfs={"Resize": resize_step},
+    )
+
+    def failing_predict(*, input, batch_size, **kwargs):
+        predictor.pre_tfs["Resize"](imgs=input)
+        raise RuntimeError("模拟 DET 推理失败")
+
+    detection = SimpleNamespace(paddlex_predictor=predictor, predict=failing_predict)
+    debug_detection = debug.DebugTextDetection(detection, 1.5)
+    with pytest.raises(RuntimeError, match="模拟 DET 推理失败"):
+        debug_detection.predict(
+            input=[np.zeros((100, 240, 3), dtype=np.uint8)],
+            batch_size=1,
+            limit_type="max",
+            limit_side_len=1280,
+        )
+    assert predictor.pre_tfs["Resize"] is resize_step
 
 
 def test_debug_scaling_does_not_change_later_production_calls(
