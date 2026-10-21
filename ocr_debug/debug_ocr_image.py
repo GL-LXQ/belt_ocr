@@ -5,10 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import sys
+from copy import copy
+from numbers import Real
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -23,6 +26,9 @@ DEFAULT_INPUT_PATH = Path(
     # r"D:\develop\my-projects\belt_ocr\images\miss4\1.bmp"
     r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150705353.bmp"
 )
+
+# DET 检测分辨率倍率；1.0 保持原始配置
+DEFAULT_DET_SCALE = 1.5
 
 # 从脚本位置确定项目根目录，保证从任意工作目录启动都能导入项目代码。
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +45,7 @@ from src.ocr_pipeline.image_filters import (
     analyze_no_text_frame,
 )
 from src.ocr_pipeline.config import load_config
+from src.ocr_pipeline.backends.paddle_ocr_backend import PaddleOCRBackend
 from src.ocr_pipeline.ocr_engine import BeltOCREngine
 from src.ocr_pipeline.image_preprocess import prepare_roi
 
@@ -61,6 +68,86 @@ PREPROCESS_STEP_NAMES = {
     "invert": "像素反色",
 }
 logger = logging.getLogger("ocr_debug")
+
+
+class DebugTextDetection:
+    """为本次调试覆盖 DET 尺寸参数并记录调用耗时。"""
+
+    def __init__(self, detection: Any, scale: float):
+        """保留现有检测模型和本次实验倍率。"""
+        self.detection = detection
+        self.scale = scale
+        self.last_prediction = None
+
+    def predict(self, *, input, batch_size, **kwargs):
+        """使用 PaddleOCR 内部缩放完成一次原有 DET 批次。
+
+        Args:
+            input: 后端已补齐到统一尺寸的增强图批次。
+            batch_size: 原有 DET 批大小。
+            **kwargs: 原有检测尺寸和阈值参数。
+
+        Returns:
+            原始检测结果列表，文字框保持 PaddleOCR 还原后的增强图坐标。
+        """
+        # 读取已加载模型的尺寸默认值。
+        predictor = getattr(self.detection, "paddlex_predictor", None)
+        resize = getattr(predictor, "pre_tfs", {}).get("Resize")
+        max_side_limit = kwargs.get(
+            "max_side_limit", getattr(predictor, "max_side_limit", None)
+        )
+
+        # 按本批实际补边尺寸计算目标短边，保留所有检测阈值。
+        input_height = max(image.shape[0] for image in input)
+        input_width = max(image.shape[1] for image in input)
+        if self.scale > 1.0:
+            short_side_length = min(input_height, input_width)
+            kwargs["limit_type"] = "min"
+            kwargs["limit_side_len"] = round(short_side_length * self.scale)
+
+            # 目标长边超过现有上限时，仅提高本次调用的尺寸上限。
+            target_long_side = math.ceil(
+                max(input_height, input_width)
+                * kwargs["limit_side_len"] / short_side_length
+            )
+            if max_side_limit is not None and target_long_side > max_side_limit:
+                max_side_limit = kwargs["max_side_limit"] = target_long_side
+
+        # 记录配置目标，将未采集的模型内部尺寸明确留空。
+        resolution = {
+            "det_scale": self.scale,
+            "padded_input_width": input_width,
+            "padded_input_height": input_height,
+            "limit_type": kwargs.get("limit_type", getattr(resize, "limit_type", None)),
+            "limit_side_len": kwargs.get(
+                "limit_side_len", getattr(resize, "limit_side_len", None)
+            ),
+            "max_side_limit": max_side_limit,
+            "internal_input_size": None,
+            "input_size_note": (
+                "模型内部实际输入尺寸未采集；记录值为配置目标，"
+                "实际尺寸由 PaddleX 缩放、最大边限制和 32 像素对齐决定"
+            ),
+        }
+        self.last_prediction = resolution
+        logger.info(
+            "DET分辨率实验：倍率%g，补边输入%d×%d，limit_type=%s，"
+            "limit_side_len=%s，max_side_limit=%s",
+            self.scale, input_width, input_height,
+            resolution["limit_type"], resolution["limit_side_len"],
+            resolution["max_side_limit"],
+        )
+        logger.info("DET尺寸说明：%s；空参数表示沿用模型默认值。", resolution["input_size_note"])
+
+        # 原样提交增强图并完整读取本次结果，不额外执行模型。
+        started_at = perf_counter()
+        try:
+            return list(
+                self.detection.predict(input=input, batch_size=batch_size, **kwargs)
+            )
+        finally:
+            resolution["prediction_elapsed_ms"] = (perf_counter() - started_at) * 1000
+            logger.info("DET模型调用耗时：%.3fms", resolution["prediction_elapsed_ms"])
 
 
 def read_image(image_path: Path) -> np.ndarray:
@@ -796,6 +883,7 @@ def save_cycle_results(items, results, diagnostics, cycle, output_directory):
             "classification_elapsed_ms": cycle["classification_elapsed_ms"],
             "detection_batch_number": diagnostic["batch_number"],
             "detection_batch_elapsed_ms": diagnostic["detection_elapsed_ms"],
+            "det_resolution": diagnostic["det_resolution"],
             "recognition_batch_elapsed_ms": diagnostic["recognition_elapsed_ms"],
             "model_input": "model_input.png",
             "detection_regions": diagnostic["detection_regions"],
@@ -897,6 +985,7 @@ def execute_debug_cycle(
             "raw_lines": [],
             "batch_number": None,
             "detection_elapsed_ms": None,
+            "det_resolution": None,
             "recognition_elapsed_ms": None,
             "recognition_completed": False,
         }
@@ -984,8 +1073,24 @@ def execute_debug_cycle(
             record["recognition_batch_size"] = event["recognition_batch_size"]
         batch_records.append(record)
 
-        # 保存检测框及其所属图片，保留增强图坐标。
         if event["stage"] == "detection":
+            # 将本批调用参数与逐图原始增强尺寸一起写入诊断。
+            detection = getattr(engine.backend, "_detection", None)
+            if isinstance(detection, DebugTextDetection) and detection.last_prediction:
+                record["det_resolution"] = detection.last_prediction
+                for item, diagnostic in zip(batch_items, diagnostics[start_index:]):
+                    enhanced = item["_ocr_context"]["model_input"]
+                    diagnostic["det_resolution"] = {
+                        **detection.last_prediction,
+                        "enhanced_width": int(enhanced.shape[1]),
+                        "enhanced_height": int(enhanced.shape[0]),
+                    }
+                    logger.info(
+                        "图片%03d：原始增强图%d×%d",
+                        item["image_index"], enhanced.shape[1], enhanced.shape[0],
+                    )
+
+            # 保存检测框及其所属图片，保留增强图坐标。
             logger.info("\n【%s·DET第%d批】", group_name, event["batch_number"])
             logger.info(
                 "输入图片：%d张，编号：%s", event["image_count"],
@@ -1112,7 +1217,7 @@ def run_debug(
 
     Args:
         input_path: 单张图片路径或图片文件夹路径。
-        output_root: 结果根目录，默认使用 ocr_debug/output。
+        output_root: 结果根目录，默认按倍率保存在 ocr_debug/output/scale_*。
         engine: 可选已初始化引擎，未传入时只创建一次并复用。
         verbose: 是否在控制台额外输出配置及坐标，文件始终保存 DEBUG 日志。
 
@@ -1127,13 +1232,24 @@ def run_debug(
                 "images": [],  # 每张图片处理结果
             }
     """
-    # 稳定收集输入图片并准备调试目录。
+    # 检查顶部倍率，非法参数不创建目录或加载模型。
+    if (
+        isinstance(DEFAULT_DET_SCALE, bool)
+        or not isinstance(DEFAULT_DET_SCALE, Real)
+        or not math.isfinite(DEFAULT_DET_SCALE)
+        or DEFAULT_DET_SCALE < 1.0
+    ):
+        raise ValueError("DEFAULT_DET_SCALE 必须是有限且不小于 1.0 的数值")
+    det_scale = float(DEFAULT_DET_SCALE)
+
+    # 稳定收集输入图片并准备本倍率的独立调试目录。
     started_at = perf_counter()
     input_path = Path(input_path)
     paths = collect_input_paths(input_path)
     output_directory = (
         Path(output_root) if output_root is not None
         else Path(__file__).resolve().parent / "output"
+        / f"scale_{str(det_scale).replace('.', '_')}"
     )
     output_directory.mkdir(parents=True, exist_ok=True)
     clear_previous_outputs(output_directory)
@@ -1151,6 +1267,7 @@ def run_debug(
     file_handler = logging.FileHandler(log_path, mode="w", encoding="utf-8")
     file_handler.setLevel(logging.DEBUG)
     logger.addHandler(file_handler)
+    logger.info("本次DET实验倍率：%g", det_scale)
 
     # 初始化一次模型并将真实加载故障记录到诊断日志。
     if engine is None:
@@ -1163,6 +1280,16 @@ def run_debug(
                 handler.close()
                 logger.removeHandler(handler)
             raise
+
+    # 为本次调试复制引擎和后端外壳，模型与原配置继续复用。
+    if isinstance(engine.backend, PaddleOCRBackend):
+        debug_backend = copy(engine.backend)
+        debug_backend._detection = DebugTextDetection(
+            engine.backend._detection,
+            det_scale,
+        )
+        engine = copy(engine)
+        engine.backend = debug_backend
 
     # 详细模式显示本次实际使用的模型及批次配置。
     for parameter_name, parameter_value in engine.config.ocr.model_dump().items():
@@ -1206,6 +1333,7 @@ def run_debug(
         for item in image_results
     ]
     summary = {
+        "det_scale": det_scale,
         "total": len(paths),
         "success": sum(item["status"] == "success" for item in image_results),
         "review_required": sum(
