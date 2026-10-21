@@ -2,6 +2,7 @@
 
 import sys
 
+import numpy as np
 import pytest
 
 from ocr_debug import debug_ocr_image as debug
@@ -11,6 +12,7 @@ from src.ocr_pipeline.image_filters import NoTextFilterResult
 # 复用真实周期引擎和模拟模型，控制台测试不维护另一套推理流程。
 from test_ocr_debug_cycle_orientation import (
     create_classification,
+    create_polygon,
     debug_cycle,
     read_result,
     write_inputs,
@@ -31,6 +33,21 @@ def test_default_console_follows_actual_cycle_order(debug_cycle, capsys, monkeyp
     write_inputs(debug_cycle.input_directory, 2)
     debug_cycle.models.classification_batches = [[create_classification(180)] * 2]
     recognition_predict = debug_cycle.engine.backend._recognition.predict
+    classification_predict = debug_cycle.engine.backend._orientation.predict
+
+    def verify_saved_inputs_before_classification(**arguments):
+        # 模型开始推理前，检测图和实际分类输入图都已经保存。
+        for identifier, image in enumerate(arguments["input"], start=1):
+            directory = (
+                debug_cycle.output_directory
+                / f"image_{identifier:03d}_{identifier:03d}"
+            )
+            assert (directory / "det/det_result.png").is_file()
+            saved_crop = debug.read_image(directory / "det/crop_01.png")
+            saved_input = debug.read_image(directory / "cls/input_01.png")
+            np.testing.assert_array_equal(saved_crop, image)
+            np.testing.assert_array_equal(saved_input, image)
+        return classification_predict(**arguments)
 
     def verify_orientation_log_before_recognition(**arguments):
         log = (debug_cycle.output_directory / "debug.log").read_text(
@@ -40,6 +57,11 @@ def test_default_console_follows_actual_cycle_order(debug_cycle, capsys, monkeyp
         assert "【正式组·REC第1批】" not in log
         return recognition_predict(**arguments)
 
+    monkeypatch.setattr(
+        debug_cycle.engine.backend._orientation,
+        "predict",
+        verify_saved_inputs_before_classification,
+    )
     monkeypatch.setattr(
         debug_cycle.engine.backend._recognition,
         "predict",
@@ -78,6 +100,13 @@ def test_default_console_follows_actual_cycle_order(debug_cycle, capsys, monkeyp
     assert "可靠性阈值：0.90" in console
     assert "CLS调用：1次" in console
     assert "DET耗时" in console and "REC调用耗时" in console
+    assert console.count("DET裁剪图：已保存1张") == 2
+    assert console.count("【正式组·CLS第1轮】") == 1
+    for identifier in (1, 2):
+        assert console.count(
+            f"候选{identifier}：图片{identifier:03d}·框1，"
+            "已保存 cls/input_01.png"
+        ) == 1
     assert "result.json" in console and "summary.json" in console
     assert "debug.log" in console
     assert "'raw_lines':" not in console and '"images": [' not in console
@@ -87,6 +116,15 @@ def test_default_console_follows_actual_cycle_order(debug_cycle, capsys, monkeyp
     assert read_result(debug_cycle.output_directory, 1)["steps"][0][
         "elapsed_ms"
     ] > 0
+
+    # 新增文件仅放在所属图片下，JSON 继续使用简单相对路径。
+    assert not (debug_cycle.output_directory / "det").exists()
+    assert not (debug_cycle.output_directory / "cls").exists()
+    for identifier in (1, 2):
+        result = read_result(debug_cycle.output_directory, identifier)
+        assert result["ocr"]["detection_image"] == "det/det_result.png"
+        assert result["ocr"]["det_crops"] == ["det/crop_01.png"]
+        assert result["ocr"]["cls_inputs"] == ["cls/input_01.png"]
 
 
 def test_folder_batches_share_one_classification_log(debug_cycle, capsys):
@@ -116,6 +154,20 @@ def test_folder_batches_share_one_classification_log(debug_cycle, capsys):
     assert len(debug_cycle.models.detection_calls) == 3
     assert len(debug_cycle.models.recognition_calls) == 3
     assert len(debug_cycle.models.classification_calls) == 1
+
+    # 未选为分类候选的图片只保存 DET 裁剪图。
+    for identifier in range(1, 25):
+        result = read_result(debug_cycle.output_directory, identifier)
+        assert result["ocr"]["det_crops"] == ["det/crop_01.png"]
+        assert result["ocr"]["cls_inputs"] == (
+            ["cls/input_01.png"] if identifier <= 2 else []
+        )
+        if identifier > 2:
+            directory = (
+                debug_cycle.output_directory
+                / f"image_{identifier:03d}_{identifier:03d}"
+            )
+            assert not (directory / "cls").exists()
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -184,6 +236,17 @@ def test_console_explains_supplemental_classification(
         len(call[0]) for call in debug_cycle.models.classification_calls
     ] == expected_sizes
 
+    # 两轮各展示一次输入及保存文件，按来源图片分别编号。
+    selected_count = sum(expected_sizes)
+    assert console.count("【正式组·CLS第1轮】") == 1
+    assert console.count("【正式组·CLS第2轮】") == 1
+    assert console.count("已保存 cls/input_01.png") == selected_count
+    for identifier in range(1, 5):
+        result = read_result(debug_cycle.output_directory, identifier)
+        assert result["ocr"]["cls_inputs"] == (
+            ["cls/input_01.png"] if identifier <= selected_count else []
+        )
+
 
 @pytest.mark.parametrize("scenario", ["single_box", "no_boxes", "conflict"])
 def test_console_unknown_orientation_skips_recognition(debug_cycle, capsys, scenario):
@@ -213,6 +276,23 @@ def test_console_unknown_orientation_skips_recognition(debug_cycle, capsys, scen
     assert debug_cycle.models.recognition_calls == []
     assert read_result(debug_cycle.output_directory, 1)["ocr"]["raw_lines"] == []
 
+    # 无框时仍有检测标注图，只有实际执行分类的场景保存输入图。
+    for identifier in range(1, image_count + 1):
+        result = read_result(debug_cycle.output_directory, identifier)
+        directory = (
+            debug_cycle.output_directory
+            / f"image_{identifier:03d}_{identifier:03d}"
+        )
+        assert (directory / "det/det_result.png").is_file()
+        assert result["ocr"]["det_crops"] == (
+            [] if scenario == "no_boxes" else ["det/crop_01.png"]
+        )
+        assert result["ocr"]["cls_inputs"] == (
+            ["cls/input_01.png"] if scenario == "conflict" else []
+        )
+        if scenario != "conflict":
+            assert not (directory / "cls").exists()
+
 
 def test_console_model_failure_is_not_orientation_review(debug_cycle, capsys):
     """真实模型异常显示执行失败，不输出方向未知复核结果。"""
@@ -229,6 +309,22 @@ def test_console_model_failure_is_not_orientation_review(debug_cycle, capsys):
     assert "结果：无法确定文字方向。" not in console
     assert "【正式组·REC第" not in console
     assert summary["failed"] == 2 and summary["review_required"] == 0
+
+    # CLS 抛出异常后，模型收到的输入仍与已经保存的图片完全一致。
+    assert console.count("【正式组·CLS第1轮】") == 1
+    assert console.count("已保存 cls/input_01.png") == 2
+    submitted_images = debug_cycle.models.classification_calls[0][0]
+    for identifier, image in enumerate(submitted_images, start=1):
+        result = read_result(debug_cycle.output_directory, identifier)
+        directory = (
+            debug_cycle.output_directory
+            / f"image_{identifier:03d}_{identifier:03d}"
+        )
+        assert result["ocr"]["det_crops"] == ["det/crop_01.png"]
+        assert result["ocr"]["cls_inputs"] == ["cls/input_01.png"]
+        np.testing.assert_array_equal(
+            debug.read_image(directory / "cls/input_01.png"), image
+        )
 
 
 def test_console_groups_and_postprocessed_results_are_distinct(
@@ -271,6 +367,142 @@ def test_console_groups_and_postprocessed_results_are_distinct(
     result = read_result(debug_cycle.output_directory, 2)
     assert result["ocr"]["raw_lines"][0]["text"] == "BELT002"
     assert result["ocr"]["lines"] == []
+
+    # 两个组复用周期内部索引，保存时仍映射到正确的原图目录。
+    selected_identifiers = (2, 4, 1, 3)
+    submitted_images = [
+        image
+        for call in debug_cycle.models.classification_calls
+        for image in call[0]
+    ]
+    for identifier, image in zip(selected_identifiers, submitted_images):
+        directory = (
+            debug_cycle.output_directory
+            / f"image_{identifier:03d}_{identifier:03d}"
+        )
+        assert read_result(debug_cycle.output_directory, identifier)["ocr"][
+            "cls_inputs"
+        ] == ["cls/input_01.png"]
+        np.testing.assert_array_equal(
+            debug.read_image(directory / "cls/input_01.png"), image
+        )
+
+
+def test_multiple_regions_keep_original_pixels_and_supplemental_sequence(
+    debug_cycle, monkeypatch, capsys
+):
+    """同图多个有效裁剪保留原始像素，补判继续编号且跳过未选框。"""
+    write_inputs(debug_cycle.input_directory, 1)
+    models = debug_cycle.models
+    polygon = create_polygon() - np.array([0, 5], dtype=np.float32)
+    models.polygons[1] = [
+        polygon + np.array([0, region_index * 14], dtype=np.float32)
+        for region_index in range(5)
+    ]
+    models.polygons[1].append(np.full((4, 2), [180, 90], dtype=np.float32))
+    models.classification_batches = [
+        [create_classification(180, 0.5)] * 2,
+        [create_classification(180)] * 2,
+    ]
+
+    # 捕获后端实际生成的有效区域，核对保存内容时不重新裁剪。
+    detected_regions = []
+    detect_regions = debug_cycle.engine.backend._detect_regions
+
+    def record_detected_regions(images):
+        regions = detect_regions(images)
+        detected_regions.extend(regions)
+        return regions
+
+    monkeypatch.setattr(
+        debug_cycle.engine.backend, "_detect_regions", record_detected_regions
+    )
+    summary = debug.run_debug(
+        debug_cycle.input_directory,
+        debug_cycle.output_directory,
+        engine=debug_cycle.engine,
+    )
+    console = capsys.readouterr().err
+
+    # 仅有效区域有裁剪文件，分类只保存实际提交的前四个区域。
+    directory = debug_cycle.output_directory / "image_001_001"
+    result = read_result(debug_cycle.output_directory, 1)
+    assert result["ocr"]["det_crops"] == [
+        f"det/crop_{crop_number:02d}.png" for crop_number in range(1, 6)
+    ]
+    assert result["ocr"]["cls_inputs"] == [
+        f"cls/input_{input_number:02d}.png" for input_number in range(1, 5)
+    ]
+    assert len(list((directory / "det").glob("crop_*.png"))) == 5
+    assert len(list((directory / "cls").glob("input_*.png"))) == 4
+    for relative_path, region in zip(result["ocr"]["det_crops"], detected_regions):
+        np.testing.assert_array_equal(
+            debug.read_image(directory / relative_path), region.image
+        )
+
+    # CLS 保存原方向，REC 按原有方向判定统一旋转后识别。
+    submitted_images = [
+        image for call in models.classification_calls for image in call[0]
+    ]
+    for relative_path, image in zip(result["ocr"]["cls_inputs"], submitted_images):
+        np.testing.assert_array_equal(
+            debug.read_image(directory / relative_path), image
+        )
+    np.testing.assert_array_equal(
+        models.recognition_calls[0][0][0],
+        np.rot90(detected_regions[0].image, 2),
+    )
+
+    # 首次和补判各输出一次保存信息，文件编号跨轮次延续。
+    assert console.count("DET裁剪图：已保存5张") == 1
+    assert console.count("【正式组·CLS第1轮】") == 1
+    assert console.count("【正式组·CLS第2轮】") == 1
+    for input_number in range(1, 5):
+        assert console.count(f"已保存 cls/input_{input_number:02d}.png") == 1
+    assert summary["success"] == 1
+    assert len(models.detection_calls) == len(models.recognition_calls) == 1
+    assert [len(call[0]) for call in models.classification_calls] == [2, 2]
+
+
+def test_repeated_run_clears_old_crops_and_inputs_in_chinese_directory(debug_cycle):
+    """中文输出目录重复运行时清理旧裁剪图及不再执行的分类输入。"""
+    write_inputs(debug_cycle.input_directory, 1)
+    output_directory = debug_cycle.output_directory / "中文调试结果"
+    models = debug_cycle.models
+    polygon = create_polygon()
+    models.polygons[1] = [polygon, polygon + [0, 30]]
+    models.classification_batches = [[create_classification(0)] * 2]
+    first_summary = debug.run_debug(
+        debug_cycle.input_directory,
+        output_directory,
+        engine=debug_cycle.engine,
+    )
+
+    # 首次运行同一图片提供两个候选并保存完整调试文件。
+    directory = output_directory / "image_001_001"
+    assert first_summary["success"] == 1
+    assert (directory / "det/crop_02.png").is_file()
+    assert (directory / "cls/input_02.png").is_file()
+    assert (directory / "ocr_result.png").is_file()
+
+    # 下次只剩一个有效区域，方向复核时不残留首次的图片和记录。
+    models.polygons[1] = [polygon]
+    second_summary = debug.run_debug(
+        debug_cycle.input_directory,
+        output_directory,
+        engine=debug_cycle.engine,
+    )
+    result = read_result(output_directory, 1)
+    assert second_summary["review_required"] == 1
+    assert result["ocr"]["det_crops"] == ["det/crop_01.png"]
+    assert result["ocr"]["cls_inputs"] == []
+    assert (directory / "det/det_result.png").is_file()
+    assert (directory / "det/crop_01.png").is_file()
+    assert not (directory / "det/crop_02.png").exists()
+    assert not (directory / "cls").exists()
+    assert (directory / "ocr_result.png").is_file()
+    assert len(models.detection_calls) == 2
+    assert len(models.classification_calls) == len(models.recognition_calls) == 1
 
 
 @pytest.mark.parametrize("failed_count", [0, 1])

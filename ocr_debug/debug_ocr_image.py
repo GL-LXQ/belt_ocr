@@ -19,7 +19,9 @@ from PIL import Image, ImageDraw, ImageFont
 
 # 修改这里的图片路径，不带 --input 参数运行时使用此路径。  uv run python ocr_debug/debug_ocr_image.py
 DEFAULT_INPUT_PATH = Path(
-    r"D:\develop\my-projects\belt_ocr\images\miss4_rotated_180\1.bmp"
+    # r"D:\develop\my-projects\belt_ocr\images\miss4_rotated_180\1.bmp"
+    # r"D:\develop\my-projects\belt_ocr\images\miss4\1.bmp"
+    r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150705353.bmp"
 )
 
 # 从脚本位置确定项目根目录，保证从任意工作目录启动都能导入项目代码。
@@ -390,10 +392,7 @@ def save_step(
     for parameter_name, parameter_value in parameters.items():
         if isinstance(parameter_value, dict):
             for field_name, field_value in parameter_value.items():
-                logger.debug(
-                    "   %s 配置 %s.%s=%s",
-                    name, parameter_name, field_name, field_value,
-                )
+                logger.debug("   %s 配置 %s.%s=%s", name, parameter_name, field_name, field_value)
         else:
             logger.debug("   %s 配置 %s=%s", name, parameter_name, parameter_value)
 
@@ -800,7 +799,9 @@ def save_cycle_results(items, results, diagnostics, cycle, output_directory):
             "recognition_batch_elapsed_ms": diagnostic["recognition_elapsed_ms"],
             "model_input": "model_input.png",
             "detection_regions": diagnostic["detection_regions"],
-            "detection_image": None,
+            "detection_image": diagnostic["detection_image"],
+            "det_crops": diagnostic["det_crops"],
+            "cls_inputs": diagnostic["cls_inputs"],
             "result_image": None,
             "review_reason": review_reason,
             "raw_lines": [
@@ -816,18 +817,10 @@ def save_cycle_results(items, results, diagnostics, cycle, output_directory):
             "line_count": len(lines),
         }
 
-        # 在增强图上保存已完成的 DET 标注，不填充识别文字或置信度。
+        # 记录逐图结果保存阶段和耗时。
         logger.info("【图片%03d·结果保存】", item["image_index"])
         image_save_started_at = perf_counter()
         try:
-            if diagnostic["detection_elapsed_ms"] is not None:
-                detection_image = item["_ocr_context"]["model_input"].copy()
-                for region in diagnostic["detection_regions"]:
-                    polygon = np.asarray(region["polygon"], dtype=np.int32)
-                    cv2.polylines(detection_image, [polygon], True, (0, 0, 255), 1)
-                write_image(directory / "det_result.png", detection_image)
-                result["ocr"]["detection_image"] = "det_result.png"
-
             # 在原图上保存核心已返回的文字框，未知方向时保持空文字。
             draw_ocr_result(
                 item["_ocr_context"]["image"], lines, directory / "ocr_result.png"
@@ -898,6 +891,9 @@ def execute_debug_cycle(
     diagnostics = [
         {
             "detection_regions": [],
+            "detection_image": None,
+            "det_crops": [],
+            "cls_inputs": [],
             "raw_lines": [],
             "batch_number": None,
             "detection_elapsed_ms": None,
@@ -910,16 +906,34 @@ def execute_debug_cycle(
 
     def collect_diagnostics(event):
         """保留核心已完成阶段的数据，不重新执行模型。"""
+        if event["stage"] == "classification_input":
+            logger.info("\n【%s·CLS第%d轮】", group_name, event["call_number"])
+            logger.info("输入图片：%d张", len(event["regions"]))
+
+            # 在推理前按所属图片保存本轮实际选中的裁剪图。
+            for candidate_index, region in enumerate(event["regions"], start=1):
+                item = items[region.image_index]
+                diagnostic = diagnostics[region.image_index]
+                input_number = len(diagnostic["cls_inputs"]) + 1
+                input_path = f"cls/input_{input_number:02d}.png"
+                directory = output_directory / item["result_directory"]
+                write_image(directory / input_path, region.image)
+                diagnostic["cls_inputs"].append(input_path)
+
+                # 显示实际保存的候选来源和相对路径。
+                logger.info(
+                    "候选%d：图片%03d·框%d，已保存 %s",
+                    candidate_index, item["image_index"],
+                    region.line_index + 1, input_path,
+                )
+            return
+
         if event["stage"] == "classification":
             # 显示本轮已经取得的分类结果，不再调用模型。
             cycle.setdefault("classification_rounds", []).append(event)
-            logger.info("\n【%s·CLS第%d轮】", group_name, event["call_number"])
             if event["supplemental"]:
                 logger.info("触发补充CLS：%s", event["reason"])
-            logger.info(
-                "选取候选文字框：%d个，可靠性阈值：%.2f",
-                event["candidate_count"], event["confidence_threshold"],
-            )
+            logger.info("可靠性阈值：%.2f", event["confidence_threshold"])
             for candidate_index, candidate in enumerate(event["candidates"], start=1):
                 logger.info(
                     "文字框%d（图片%03d·框%d）：%d°，置信度%.5f，%s",
@@ -981,22 +995,44 @@ def execute_debug_cycle(
                 diagnostics[image_index]["batch_number"] = event["batch_number"]
                 diagnostics[image_index]["detection_elapsed_ms"] = event["elapsed_ms"]
             for region in event["regions"]:
-                diagnostics[region.image_index]["detection_regions"].append({
+                diagnostic = diagnostics[region.image_index]
+                diagnostic["detection_regions"].append({
                     "polygon": region.polygon.tolist(),
                     "line_index": region.line_index,
                 })
+
+                # 直接保存 DET 已生成的文字裁剪图。
+                crop_number = len(diagnostic["det_crops"]) + 1
+                crop_path = f"det/crop_{crop_number:02d}.png"
+                item = items[region.image_index]
+                directory = output_directory / item["result_directory"]
+                write_image(directory / crop_path, region.image)
+                diagnostic["det_crops"].append(crop_path)
                 logger.debug(
                     "   图片%03d·框%d：%s",
                     items[region.image_index]["image_index"],
                     region.line_index + 1, region.polygon.tolist(),
                 )
             for image_index in range(start_index, start_index + len(batch_items)):
-                region_count = len(diagnostics[image_index]["detection_regions"])
+                # 在模型输入图上绘制本图有效检测框并保存。
+                item = items[image_index]
+                diagnostic = diagnostics[image_index]
+                detection_image = item["_ocr_context"]["model_input"].copy()
+                for region in diagnostic["detection_regions"]:
+                    polygon = np.asarray(region["polygon"], dtype=np.int32)
+                    cv2.polylines(detection_image, [polygon], True, (0, 0, 255), 1)
+                directory = output_directory / item["result_directory"]
+                write_image(directory / "det/det_result.png", detection_image)
+                diagnostic["detection_image"] = "det/det_result.png"
+
+                # 显示本图检测框和实际保存的裁剪图数量。
+                region_count = len(diagnostic["detection_regions"])
                 logger.info(
                     "图片%03d：%s", items[image_index]["image_index"],
                     f"检测到{region_count}个文字框" if region_count
                     else "未检测到文字",
                 )
+                logger.info("DET裁剪图：已保存%d张", len(diagnostic["det_crops"]))
             logger.info(
                 "本批文字框：%d个，DET耗时：%.3fms（整批，含裁剪）",
                 len(event["regions"]), event["elapsed_ms"],
@@ -1008,10 +1044,8 @@ def execute_debug_cycle(
                 event["region_count"],
                 "、".join(f'{item["image_index"]:03d}' for item in batch_items),
             )
-            logger.info(
-                "本批对应DET图批的一次REC调用，内部文字区域batch_size=%d",
-                event["recognition_batch_size"],
-            )
+            logger.info("本批对应DET图批的一次REC调用，内部文字区域batch_size=%d",
+                        event["recognition_batch_size"])
 
             # 保存核心已经识别出的原始行，不分摊共享批次耗时。
             recognition_line_number = 0

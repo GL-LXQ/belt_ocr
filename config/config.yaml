@@ -34,8 +34,8 @@ ocr:
   device: cpu
   detection_model: PP-OCRv6_medium_det    # PaddleOCR 文字检测模型
   recognition_model: PP-OCRv6_medium_rec     # PaddleOCR 文字识别模型
-  orientation_model: PP-LCNet_x0_25_textline_ori    # 文字行 0°、180° 方向分类模型。
-  orientation_confidence_threshold: 0.90    # CLS 置信度达到此值时采用该判断；每周期至少两框可靠且方向一致。
+  orientation_model: PP-LCNet_x1_0_textline_ori    # 文字行 0°、180° 方向分类模型。
+  orientation_confidence_threshold: 0.70    # CLS 置信度达到此值时采用该判断；每周期至少两框可靠且方向一致。
   detection_model_dir: null    # 自定义文字检测模型目录；null 表示使用模型名称对应的默认模型。
   recognition_model_dir: null    # 自定义文字识别模型目录；null 表示使用模型名称对应的默认模型。
   engine: null    # 底层推理引擎；null 表示使用 PaddleOCR 默认设置。
@@ -47,7 +47,7 @@ ocr:
   text_det_limit_type: max    # 图片尺寸限制方式；max 表示限制最长边。
   text_det_thresh: 0.4    # det模型判定文字像素的阈值；降低后更容易保留较弱的文字区域。 初始0.25
   text_det_box_thresh: 0.45    # det模型保留文字框的置信度阈值；降低后可能找出更多框，也可能增加误检
-  text_det_unclip_ratio: 1.5    # 检测框向外扩展的比例；增大后裁出的文字区域通常更宽。
+  text_det_unclip_ratio: 1.3    # 检测框向外扩展的比例；增大后裁出的文字区域通常更宽。
 
 # 频率读数：当前接的是模拟读数，不是真实频率仪
 frequency:

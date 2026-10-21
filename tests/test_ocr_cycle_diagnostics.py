@@ -109,7 +109,7 @@ def test_cycle_diagnostics_keep_batches_without_extra_inference(
     assert len(diagnostic_models.orientation.call_args.kwargs["input"]) == 2
     assert [event["stage"] for event in events] == (
         ["detection"] * 3
-        + ["classification", "orientation"]
+        + ["classification_input", "classification", "orientation"]
         + ["recognition"] * 3
     )
 
@@ -124,7 +124,7 @@ def test_cycle_diagnostics_keep_batches_without_extra_inference(
         assert event["elapsed_ms"] == pytest.approx(1.0)
 
     # 核对原始文字、原始检测框和正式结果的坐标还原。
-    for event in events[5:8]:
+    for event in events[6:9]:
         assert len(event["raw_lines"]) == 8
         assert event["region_count"] == 8
         assert event["recognition_batch_size"] == 8
@@ -136,7 +136,7 @@ def test_cycle_diagnostics_keep_batches_without_extra_inference(
     assert results[0]["blocks"][0]["lines"][0]["bbox"] == [12, 22, 22, 28]
 
     # 核对整个周期的方向统计和送入 REC 的裁剪方向。
-    assert events[4] == {
+    assert events[5] == {
         "stage": "orientation",
         "status": "reliable",
         "direction": direction,
@@ -145,7 +145,7 @@ def test_cycle_diagnostics_keep_batches_without_extra_inference(
         "candidate_count": 24,
         "reason": None,
     }
-    assert events[3] == {
+    assert events[4] == {
         "stage": "classification",
         "call_number": 1,
         "supplemental": False,
@@ -161,6 +161,15 @@ def test_cycle_diagnostics_keep_batches_without_extra_inference(
             "reliable": True,
         } for image_index in range(2)],
     }
+
+    # 核对 CLS 输入事件直接复用 DET 区域和实际提交的裁剪图。
+    assert events[3]["call_number"] == 1
+    classification_images = diagnostic_models.orientation.call_args.kwargs["input"]
+    for region_index, region in enumerate(events[3]["regions"]):
+        assert region is events[0]["regions"][region_index]
+        assert region.image is classification_images[region_index]
+
+    # 核对 REC 裁剪图按最终方向完成旋转。
     expected = PaddleOCRBackend._crop_polygon(
         prepared[0][0], diagnostic_models.polygon
     )
@@ -257,6 +266,8 @@ def test_real_model_failure_keeps_diagnostics_and_propagates(
     else:
         assert len(events[0]["regions"]) == 2
         assert orientation_event["cls_calls"] == 1
+        assert events[1]["stage"] == "classification_input"
+        assert len(events[1]["regions"]) == 2
     assert orientation_event["direction"] == (
         0 if failed_stage == "recognition" else None
     )
@@ -368,7 +379,7 @@ def test_classification_diagnostics_explain_actual_supplemental_results(
     )
     expected_stages = (
         ["detection"]
-        + ["classification"] * len(classification_batches)
+        + ["classification_input", "classification"] * len(classification_batches)
         + ["orientation"]
     )
     if expected_direction is None:
@@ -389,7 +400,7 @@ def test_reliable_orientation_is_reported_before_recognition_starts(diagnostic_m
     def recognize_after_direction(**arguments):
         """检查当前诊断顺序并返回实际识别批次的模拟结果。"""
         assert [event["stage"] for event in events] == [
-            "detection", "classification", "orientation"
+            "detection", "classification_input", "classification", "orientation"
         ]
         return [{
             "rec_text": "A123",
@@ -418,8 +429,88 @@ def test_default_backend_does_not_collect_candidate_diagnostics(
     backend.predict_cycle([image for image, metadata in prepare_cycle(2)])
 
     assert classify_orientation.call_args.args[1] is None
+    assert diagnostic_models.detection.call_count == 1
     assert diagnostic_models.orientation.call_count == 1
     assert diagnostic_models.recognition.call_count == 1
+
+
+@pytest.mark.parametrize("failed_call_number", [None, 1, 2])
+def test_classification_inputs_arrive_before_inference_and_outside_model_timing(
+    diagnostic_models, monkeypatch, failed_call_number,
+):
+    """验证两轮 CLS 提前交付原始裁剪图，异常时保留输入且不计回调耗时。"""
+    # 使用可推进的时钟记录回调和模型各自消耗的时间。
+    elapsed_seconds = [0.0]
+    events = []
+    monkeypatch.setattr(backend_module, "perf_counter", lambda: elapsed_seconds[0])
+
+    def collect_diagnostics(event):
+        """记录诊断，并模拟输入图片保存所需的时间。"""
+        events.append(event)
+        if event["stage"] == "classification_input":
+            elapsed_seconds[0] += 5.0
+
+    def classify_after_input(**arguments):
+        """检查推理前已交付相同区域，并返回补判所需的分类结果。"""
+        call_number = diagnostic_models.orientation.call_count
+        input_event = events[-1]
+        assert input_event["stage"] == "classification_input"
+        assert input_event["call_number"] == call_number
+        assert len(input_event["regions"]) == len(arguments["input"])
+
+        # 核对每张模型输入直接使用本轮原始 DET 裁剪图。
+        detection_regions = events[0]["regions"]
+        region_start = (call_number - 1) * 2
+        for region_index, region in enumerate(input_event["regions"]):
+            assert region is detection_regions[region_start + region_index]
+            assert region.image is arguments["input"][region_index]
+            expected_image = PaddleOCRBackend._crop_polygon(
+                prepared[region.image_index][0], region.polygon
+            )
+            np.testing.assert_array_equal(region.image, expected_image)
+
+        # 模拟实际分类耗时，并按指定轮次抛出模型异常。
+        elapsed_seconds[0] += 0.25
+        if call_number == failed_call_number:
+            raise RuntimeError("CLS 推理失败")
+        return [{
+            "label_names": ["180_degree"],
+            "scores": [0.5 if call_number == 1 else 0.99],
+        } for image in arguments["input"]]
+
+    # 执行首次分类和补判，异常仍原样交给调用方。
+    diagnostic_models.orientation.side_effect = classify_after_input
+    engine = BeltOCREngine(AppConfig())
+    prepared = prepare_cycle(4)
+    if failed_call_number is None:
+        engine.process_preprocessed_cycle(
+            prepared, diagnostic_callback=collect_diagnostics
+        )
+    else:
+        with pytest.raises(RuntimeError, match="CLS 推理失败"):
+            engine.process_preprocessed_cycle(
+                prepared, diagnostic_callback=collect_diagnostics
+            )
+
+    # 核对实际调用轮次和耗时只包含模型执行，不包含输入保存。
+    expected_call_count = failed_call_number or 2
+    input_events = [
+        event for event in events if event["stage"] == "classification_input"
+    ]
+    orientation_event = next(
+        event for event in events if event["stage"] == "orientation"
+    )
+    assert len(input_events) == expected_call_count
+    assert orientation_event["elapsed_ms"] == pytest.approx(250 * expected_call_count)
+    assert all(
+        event["elapsed_ms"] == pytest.approx(250.0)
+        for event in events if event["stage"] == "classification"
+    )
+    assert diagnostic_models.detection.call_count == 1
+    assert diagnostic_models.orientation.call_count == expected_call_count
+    assert diagnostic_models.recognition.call_count == (
+        1 if failed_call_number is None else 0
+    )
 
 
 def test_no_text_reports_unknown_without_fake_classification(diagnostic_models):

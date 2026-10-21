@@ -403,7 +403,7 @@ class PaddleOCRBackend:
 
         Args:
             images: 本周期按帧顺序排列的增强图片。
-            diagnostic_callback: 可选只读回调，接收已完成批次及周期方向统计。
+            diagnostic_callback: 可选只读回调，接收 CLS 输入区域、批次结果和方向统计。
 
         Returns:
             list[list[OCRLine]]: 与输入图片一一对应的文字行。
@@ -455,6 +455,14 @@ class PaddleOCRBackend:
                 raise TextOrientationUnknownError("无法确定文字方向。")
             selected_regions = candidates[:2]
             classification_diagnostics = [] if diagnostic_callback else None
+
+            # 在首次分类前交付实际输入区域。
+            if diagnostic_callback is not None:
+                diagnostic_callback({
+                    "stage": "classification_input",
+                    "call_number": classification_call_count + 1,
+                    "regions": selected_regions,
+                })
             classification_started_at = perf_counter()
             classification_call_count += 1
             try:
@@ -498,6 +506,14 @@ class PaddleOCRBackend:
                     else "首次两个判断均不可靠，补充两个文字框。"
                 )
                 classification_diagnostics = [] if diagnostic_callback else None
+
+                # 在补判分类前交付本轮新选中的输入区域。
+                if diagnostic_callback is not None:
+                    diagnostic_callback({
+                        "stage": "classification_input",
+                        "call_number": classification_call_count + 1,
+                        "regions": supplemental_regions,
+                    })
                 classification_started_at = perf_counter()
                 classification_call_count += 1
                 try:

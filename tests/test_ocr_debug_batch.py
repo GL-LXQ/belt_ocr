@@ -73,7 +73,24 @@ class RecordingBackend:
             # 每次周期独立判断方向，方向未知时跳过全部 REC。
             classification_call_count = 1
             unknown_direction = len(self.calls) in self.unknown_requests
+
+            # 在分类结果前交付本轮实际提交的文字区域。
             if diagnostic_callback is not None:
+                diagnostic_callback({
+                    "stage": "classification_input",
+                    "call_number": 1,
+                    "regions": [
+                        TextRegion(
+                            min(candidate_index, len(images) - 1),
+                            0,
+                            polygon,
+                            images[min(candidate_index, len(images) - 1)],
+                        )
+                        for candidate_index in range(2)
+                    ],
+                })
+
+                # 报告模拟模型已完成的方向分类结果。
                 diagnostic_callback({
                     "stage": "classification",
                     "call_number": 1,
@@ -245,9 +262,31 @@ def test_cycle_order_and_results(setup_debug, count):
             "02_no_text_filter.png",
             "03_edge_filter.png",
             "model_input.png",
-            "det_result.png",
+            "det/det_result.png",
             "ocr_result.png",
         ])
+
+        # 裁剪图和分类图分别引用当前图片目录中的实际文件。
+        assert result["ocr"]["detection_image"] == "det/det_result.png"
+        assert result["ocr"]["det_crops"] == ["det/crop_01.png"]
+        input_count = 2 if count == 1 else int(identifier <= 2)
+        assert result["ocr"]["cls_inputs"] == [
+            f"cls/input_{input_number:02d}.png"
+            for input_number in range(1, input_count + 1)
+        ]
+        assert not (directory / "det_result.png").exists()
+
+        # 模拟后端直接使用模型输入作为裁剪图，保存时不得改动像素。
+        model_input = debug.read_image(directory / "model_input.png")
+        np.testing.assert_array_equal(
+            debug.read_image(directory / "det/crop_01.png"), model_input
+        )
+        for input_name in result["ocr"]["cls_inputs"]:
+            np.testing.assert_array_equal(
+                debug.read_image(directory / input_name), model_input
+            )
+        if not input_count:
+            assert not (directory / "cls").exists()
 
 
 @pytest.mark.parametrize("fail_at", [2, 3])
@@ -277,6 +316,12 @@ def test_failed_cycle_preserves_completed_diagnostics(setup_debug, fail_at):
         assert bool(result["ocr"]["detection_regions"]) == (
             identifier <= completed_images
         )
+
+        # 只为完成检测的图片保存裁剪图，故障前没有执行分类。
+        assert result["ocr"]["det_crops"] == (
+            ["det/crop_01.png"] if identifier <= completed_images else []
+        )
+        assert result["ocr"]["cls_inputs"] == []
 
 
 def test_filters_are_disjoint_and_diagnostic_is_separate(setup_debug, monkeypatch):
@@ -357,6 +402,21 @@ def test_unknown_direction_is_review_and_next_request_is_independent(setup_debug
     assert len(result["ocr"]["detection_regions"]) == 1
     assert result["ocr"]["recognition_executed"] is False
     assert "无法确定文字方向。" in (output / "debug.log").read_text(encoding="utf-8")
+
+    # 方向未知时仍保留检测图和本次已经提交的分类输入图。
+    directory = output / "image_001_001"
+    assert result["ocr"]["det_crops"] == ["det/crop_01.png"]
+    assert result["ocr"]["cls_inputs"] == [
+        "cls/input_01.png", "cls/input_02.png"
+    ]
+    assert all(
+        (directory / relative_path).is_file()
+        for relative_path in [
+            result["ocr"]["detection_image"],
+            *result["ocr"]["det_crops"],
+            *result["ocr"]["cls_inputs"],
+        ]
+    )
 
     # 重用同一引擎发起新请求，方向和正式文字结果独立产生。
     next_summary = debug.run_debug(inputs, output, engine=engine)
