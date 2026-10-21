@@ -238,6 +238,7 @@ class PaddleOCRBackend:
         *,
         diagnostic_callback: Callable[[dict], None] | None = None,
         detection_context: dict | None = None,
+        timing: dict | None = None,
     ) -> list[list[np.ndarray]]:
         """按现有补边和批大小检测图片，仅返回原始四边形。
 
@@ -245,6 +246,7 @@ class PaddleOCRBackend:
             images: 已完成 ROI、过滤和增强的图片。
             diagnostic_callback: 接收两阶段检测输入、结果和失败状态的回调。
             detection_context: 检测阶段、原图索引及裁剪区域编号。
+            timing: 接收本批模型调用耗时和第一次结果返回时间。
 
         Returns:
             list[list[np.ndarray]]: 与输入图片一一对应的未排序四边形。
@@ -272,9 +274,12 @@ class PaddleOCRBackend:
                 "stage": "detection_pass_input",
                 "images": detection_images,
             })
-        started_at = perf_counter() if diagnostic_callback is not None else 0.0
+        started_at = (
+            perf_counter() if diagnostic_callback or timing is not None else 0.0
+        )
         try:
             detection_results = list(self._detection.predict(**kwargs))
+            model_finished_at = perf_counter() if timing is not None else 0.0
             if len(detection_results) != len(images):
                 raise RuntimeError(
                     f"PaddleOCR 检测返回图片数量不一致：输入 {len(images)} 张，"
@@ -300,20 +305,35 @@ class PaddleOCRBackend:
                 })
             raise
 
+        # 记录模型调用耗时和第一次可用检测结果的返回时刻。
+        if timing is not None:
+            pass_name = (detection_context or {}).get("pass_name", "first")
+            elapsed_field = f"{pass_name}_detection_elapsed_ms"
+            timing[elapsed_field] = timing.get(elapsed_field, 0.0) + (
+                model_finished_at - started_at
+            ) * 1000
+            if pass_name == "first":
+                timing["first_detection_returned_at"] = perf_counter()
+
         # 向诊断回调报告本次模型调用的完整结果。
         if diagnostic_callback is not None:
             diagnostic_callback({
                 **detection_context,
                 "stage": "detection_pass",
                 "status": "success",
-                "elapsed_ms": (perf_counter() - started_at) * 1000,
+                "elapsed_ms": (
+                    (model_finished_at - started_at) * 1000
+                    if timing is not None else (perf_counter() - started_at) * 1000
+                ),
                 "polygons_by_image": polygons_by_image,
             })
         return polygons_by_image
 
-    def _detect_regions(self, images: list[np.ndarray]) -> list[TextRegion]:
+    def _detect_regions(
+        self, images: list[np.ndarray], timing: dict | None = None
+    ) -> list[TextRegion]:
         """执行原有单次检测并按官方顺序裁剪文字区域。"""
-        polygons_by_image = self._detect_polygons(images)
+        polygons_by_image = self._detect_polygons(images, timing=timing)
         regions: list[TextRegion] = []
         for image_index, polygons in enumerate(polygons_by_image):
             for line_index, polygon in enumerate(self._sort_polygons(polygons)):
@@ -403,6 +423,7 @@ class PaddleOCRBackend:
         images: list[np.ndarray],
         batch_start: int,
         diagnostic_callback: Callable[[dict], None] | None,
+        timing: dict | None = None,
     ) -> list[TextRegion]:
         """粗定位后逐张裁图重新检测，汇总最终文字区域。
 
@@ -410,6 +431,7 @@ class PaddleOCRBackend:
             images: 当前批次的原始增强图片。
             batch_start: 当前批次在周期内的起始图片索引。
             diagnostic_callback: 可选逐阶段诊断回调。
+            timing: 接收本批首次结果返回及最终文字区域就绪时间。
 
         Returns:
             list[TextRegion]: 第二次检测还原并排序后的有效文字区域。
@@ -419,13 +441,17 @@ class PaddleOCRBackend:
         polygons_by_image = self._detect_polygons(
             images,
             diagnostic_callback=diagnostic_callback,
+            timing=timing,
             detection_context={
                 "pass_name": "first",
                 "batch_number": batch_number,
                 "image_indices": list(range(batch_start, batch_start + len(images))),
             },
         )
+        # 标记后续横向聚合和裁剪检测所属阶段。
         regions = []
+        if timing is not None:
+            timing["failure_stage"] = "第二次 DET"
         for image_index, (image, polygons) in enumerate(zip(images, polygons_by_image)):
             cycle_image_index = batch_start + image_index
             plan = self._plan_detection_crops(polygons, image.shape[1])
@@ -452,6 +478,7 @@ class PaddleOCRBackend:
                 crop_polygons = self._detect_polygons(
                     [cropped_image],
                     diagnostic_callback=diagnostic_callback,
+                    timing=timing,
                     detection_context={
                         "pass_name": "second",
                         "batch_number": batch_number,
@@ -493,6 +520,10 @@ class PaddleOCRBackend:
                             "box_index": candidate["box_index"],
                         })
 
+            # 在本图最终文字区域就绪时记录边界。
+            if timing is not None:
+                timing["final_regions_ready_at"] = perf_counter()
+
             # 仅在启用诊断时整理可序列化的原始框及还原框。
             if diagnostic_callback is not None:
                 diagnostic_callback({
@@ -520,13 +551,17 @@ class PaddleOCRBackend:
         return regions
 
     def _recognize_regions(
-        self, regions: list[TextRegion], direction: int = 0
+        self,
+        regions: list[TextRegion],
+        direction: int = 0,
+        timing: dict | None = None,
     ) -> list[tuple[str, float]]:
         """把当前图片批次的全部文字区域交给官方识别模块分批推理。
 
         Args:
             regions: 当前图片批次收集的文字区域。
             direction: 本周期已确认的文字方向，180 时只旋转文字裁剪图。
+            timing: 接收首次 REC 开始时间和模型调用累计耗时。
 
         Returns:
             list[tuple[str, float]]  # 与 regions 顺序一致的文字和置信度
@@ -540,9 +575,19 @@ class PaddleOCRBackend:
             if direction == 180 else region.image
             for region in regions
         ]
-        results = list(self._recognition.predict(
-            input=recognition_images, batch_size=self._recognition_batch_size
-        ))
+        # 在实际模型调用前记录边界，保留异常调用的实际耗时。
+        if timing is not None:
+            model_started_at = perf_counter()
+            timing.setdefault("first_recognition_started_at", model_started_at)
+        try:
+            results = list(self._recognition.predict(
+                input=recognition_images, batch_size=self._recognition_batch_size
+            ))
+        finally:
+            if timing is not None:
+                timing["recognition_elapsed_ms"] += (
+                    perf_counter() - model_started_at
+                ) * 1000
         if len(results) != len(regions):
             raise RuntimeError(
                 f"PaddleOCR 识别返回区域数量不一致：输入 {len(regions)} 个，"
@@ -654,7 +699,7 @@ class PaddleOCRBackend:
 
         Args:
             images: 本周期按帧顺序排列的增强图片。
-            diagnostic_callback: 可选只读回调，接收 CLS 输入区域、批次结果和方向统计。
+            diagnostic_callback: 接收输入区域、批次结果、方向统计和周期耗时的回调。
 
         Returns:
             list[list[OCRLine]]: 与输入图片一一对应的文字行。
@@ -670,6 +715,15 @@ class PaddleOCRBackend:
         orientation_status = "unknown"
         orientation_reason = None
         orientation_reported = False
+
+        # 仅为诊断请求保留周期边界，不在后端实例上共享计时状态。
+        cycle_timing = {
+            "recognition_elapsed_ms": 0.0,
+            "failure_stage": "DET",
+        } if diagnostic_callback is not None else None
+        batch_timing = None
+        intermediate_elapsed_ms = 0.0
+        cycle_failed = False
         try:
             if not images:
                 orientation_reason = "没有输入图片。"
@@ -678,15 +732,23 @@ class PaddleOCRBackend:
             # 按现有图片批大小检测，保存最终裁剪图和全周期图片索引。
             for batch_start in range(0, len(images), self._image_batch_size):
                 batch = images[batch_start:batch_start + self._image_batch_size]
+                batch_timing = {} if diagnostic_callback is not None else None
+                if cycle_timing is not None:
+                    cycle_timing["failure_stage"] = "DET"
+                    batch_timing["failure_stage"] = (
+                        "第一次 DET" if self._two_stage_det_enabled else "DET"
+                    )
                 detection_started_at = (
                     perf_counter() if diagnostic_callback is not None else 0.0
                 )
                 if self._two_stage_det_enabled:
                     detected_regions = self._detect_two_stage_regions(
-                        batch, batch_start, diagnostic_callback
+                        batch, batch_start, diagnostic_callback, batch_timing
                     )
                 else:
-                    detected_regions = self._detect_regions(batch)
+                    detected_regions = self._detect_regions(batch, batch_timing)
+                    if batch_timing is not None:
+                        batch_timing["final_regions_ready_at"] = perf_counter()
                 regions = [
                     replace(region, image_index=region.image_index + batch_start)
                     for region in detected_regions
@@ -694,8 +756,27 @@ class PaddleOCRBackend:
                 detected_batches.append(regions)
                 all_regions.extend(regions)
 
-                # 向调试调用方提供当前批次的检测区域和实际耗时。
+                # 记录周期首个返回时刻和当前批次就绪时刻。
                 if diagnostic_callback is not None:
+                    cycle_timing.setdefault(
+                        "first_detection_returned_at",
+                        batch_timing["first_detection_returned_at"],
+                    )
+                    cycle_timing["all_detection_ready_at"] = (
+                        batch_timing["final_regions_ready_at"]
+                    )
+
+                    # 累加已完成批次的中间处理时间。
+                    if self._two_stage_det_enabled:
+                        batch_timing["intermediate_elapsed_ms"] = (
+                            batch_timing["final_regions_ready_at"]
+                            - batch_timing["first_detection_returned_at"]
+                        ) * 1000
+                        intermediate_elapsed_ms += batch_timing[
+                            "intermediate_elapsed_ms"
+                        ]
+
+                    # 交付本批检测区域和耗时。
                     diagnostic_callback({
                         "stage": "detection",
                         "batch_number": batch_start // self._image_batch_size + 1,
@@ -704,9 +785,15 @@ class PaddleOCRBackend:
                         "elapsed_ms": (perf_counter() - detection_started_at) * 1000,
                         "regions": regions,
                         "two_stage_det_enabled": self._two_stage_det_enabled,
+                        "timing": {
+                            name: value for name, value in batch_timing.items()
+                            if name.endswith("_ms")
+                        },
                     })
 
             # 首次选取两个有效区域，不足两个时直接进入人工复核。
+            if cycle_timing is not None:
+                cycle_timing["failure_stage"] = "CLS"
             candidates = self._select_orientation_regions(all_regions, images)
             if len(candidates) < 2:
                 orientation_reason = "有效文字框不足两个，未执行 CLS。"
@@ -826,11 +913,13 @@ class PaddleOCRBackend:
 
             # 统一裁剪图方向后按原检测批次识别，保留原始框坐标。
             output: list[list[OCRLine]] = [[] for _ in images]
+            if cycle_timing is not None:
+                cycle_timing["failure_stage"] = "REC"
             for batch_index, regions in enumerate(detected_batches):
                 recognition_started_at = (
                     perf_counter() if diagnostic_callback is not None else 0.0
                 )
-                recognized = self._recognize_regions(regions, direction)
+                recognized = self._recognize_regions(regions, direction, cycle_timing)
                 for region, (text, score) in zip(regions, recognized):
                     output[region.image_index].append(OCRLine(
                         text=text,
@@ -862,6 +951,7 @@ class PaddleOCRBackend:
             raise
         except Exception as exception:
             # 模型执行异常单独记录为失败并继续向调用方抛出。
+            cycle_failed = True
             orientation_status = "failed"
             orientation_reason = str(exception)
             raise
@@ -884,4 +974,47 @@ class PaddleOCRBackend:
                     "elapsed_ms": classification_elapsed_ms,
                     "candidate_count": len(candidates),
                     "reason": orientation_reason,
+                })
+
+            # 交付周期真实边界的差值，未进入 REC 时保留空值。
+            if cycle_timing is not None:
+                recognition_started_at = cycle_timing.get(
+                    "first_recognition_started_at"
+                )
+                timing_summary = {
+                    "detection_to_recognition_elapsed_ms": None,
+                    "recognition_elapsed_ms": cycle_timing["recognition_elapsed_ms"],
+                    "recognition_started": recognition_started_at is not None,
+                    "failure_stage": None,
+                    "elapsed_scope": "调试实际经过时间，含区间内诊断回调及写盘",
+                    "detection_model_scope": "模型调用含包装器及内部概率图导出，非纯推理",
+                }
+
+                # 保留失败位置，并在真实进入 REC 后计算周期区间。
+                if cycle_failed:
+                    timing_summary["failure_stage"] = (
+                        batch_timing["failure_stage"]
+                        if cycle_timing["failure_stage"] == "DET" and batch_timing
+                        else cycle_timing["failure_stage"]
+                    )
+                if recognition_started_at is not None:
+                    timing_summary["detection_to_recognition_elapsed_ms"] = (
+                        recognition_started_at - cycle_timing["all_detection_ready_at"]
+                    ) * 1000
+
+                # 两阶段模式增加批次累计和周期连续时间。
+                if self._two_stage_det_enabled:
+                    timing_summary["intermediate_elapsed_ms"] = intermediate_elapsed_ms
+                    first_detection_elapsed_ms = None
+                    if recognition_started_at is not None:
+                        first_detection_elapsed_ms = (
+                            recognition_started_at
+                            - cycle_timing["first_detection_returned_at"]
+                        ) * 1000
+                    timing_summary["first_detection_to_recognition_elapsed_ms"] = (
+                        first_detection_elapsed_ms
+                    )
+                diagnostic_callback({
+                    "stage": "cycle_timing",
+                    **timing_summary,
                 })

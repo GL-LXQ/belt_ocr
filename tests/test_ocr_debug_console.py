@@ -54,7 +54,7 @@ def test_default_console_follows_actual_cycle_order(debug_cycle, capsys, monkeyp
             encoding="utf-8"
         )
         assert "结果：确定本周期方向为180°" in log
-        assert "【正式组·REC第1批】" not in log
+        assert "【REC第1批】" not in log
         return recognition_predict(**arguments)
 
     monkeypatch.setattr(
@@ -74,40 +74,42 @@ def test_default_console_follows_actual_cycle_order(debug_cycle, capsys, monkeyp
     )
     captured = capsys.readouterr()
     console = captured.err
+    assert "正式组·" not in console
+    log = (debug_cycle.output_directory / "debug.log").read_text(encoding="utf-8")
 
     # 两张图片先完成准备，再执行一次正式组周期。
     assert_messages_in_order(console, [
-        "【图片001】",
-        "01 读取图片",
-        "02 ROI裁剪",
-        "03 无字帧过滤",
-        "04 边缘文字过滤",
-        "05 图像增强",
-        "06 模型输入",
-        "【图片002】",
-        "【正式组·DET第1批】",
-        "【正式组·CLS第1轮】",
+        "【OCR 调试启动】",
+        "【图片准备】",
+        "【单次 DET · 第1/1批】",
+        "【DET 检测汇总】",
+        "【CLS第1轮】",
         "180°",
-        "置信度0.990",
-        "【正式组·REC第1批】",
-        "BELT001",
+        "【REC第1批】",
+        "【后处理与结果】",
         "【图片001·后处理】",
-        "【图片001·结果保存】",
+        "BELT001",
+        "【耗时汇总】",
+        "【调试完成】",
     ])
     assert "输入图片：2张" in console
-    assert "疑似文字连通域8个" in console
-    assert "左侧0个，右侧0个" in console
-    assert "可靠性阈值：0.90" in console
+    assert "疑似文字连通域8个" in log
+    assert "疑似文字连通域8个" not in console
+    assert "左侧0个，右侧0个" in log
+    assert "左侧0个，右侧0个" not in console
+    assert "可靠性阈值：0.90" in log
+    assert "可靠性阈值：0.90" not in console
     assert "CLS调用：1次" in console
     assert "DET耗时" in console and "REC调用耗时" in console
-    assert console.count("DET裁剪图：已保存1张") == 2
-    assert console.count("【正式组·CLS第1轮】") == 1
+    assert log.count("DET裁剪图：已保存1张") == 2
+    assert console.count("【CLS第1轮】") == 1
     for identifier in (1, 2):
-        assert console.count(
+        assert log.count(
             f"候选{identifier}：图片{identifier:03d}·框1，"
             "已保存 cls/input_01.png"
         ) == 1
-    assert "result.json" in console and "summary.json" in console
+    assert "result.json" in log and "summary.json" in console
+    assert "已保存 cls/" not in console and "原始文字1" not in console
     assert "debug.log" in console
     assert "'raw_lines':" not in console and '"images": [' not in console
     assert captured.out == ""
@@ -137,18 +139,19 @@ def test_folder_batches_share_one_classification_log(debug_cycle, capsys):
         engine=debug_cycle.engine,
     )
     console = capsys.readouterr().err
+    log = (debug_cycle.output_directory / "debug.log").read_text(encoding="utf-8")
 
     assert_messages_in_order(console, [
-        "【图片024】",
-        "【正式组·DET第1批】",
-        "【正式组·DET第2批】",
-        "【正式组·DET第3批】",
-        "【正式组·CLS第1轮】",
-        "【正式组·REC第1批】",
-        "【正式组·REC第2批】",
-        "【正式组·REC第3批】",
+        "【图片准备】",
+        "【单次 DET · 第1/3批】",
+        "【单次 DET · 第2/3批】",
+        "【单次 DET · 第3/3批】",
+        "【CLS第1轮】",
+        "【REC第1批】",
+        "【REC第2批】",
+        "【REC第3批】",
     ])
-    assert console.count("【正式组·CLS第1轮】") == 1
+    assert console.count("【CLS第1轮】") == 1
     assert summary["formal_detection_batch_count"] == 3
     assert summary["formal_recognition_call_count"] == 3
     assert len(debug_cycle.models.detection_calls) == 3
@@ -187,6 +190,7 @@ def test_console_only_reports_enabled_enhancement_steps(debug_cycle, capsys, ena
         engine=debug_cycle.engine,
     )
     console = capsys.readouterr().err
+    log = (debug_cycle.output_directory / "debug.log").read_text(encoding="utf-8")
     step_names = [
         step["name"]
         for step in read_result(debug_cycle.output_directory, 1)["steps"]
@@ -195,9 +199,9 @@ def test_console_only_reports_enabled_enhancement_steps(debug_cycle, capsys, ena
     assert ("gamma" in step_names) is enabled
     assert "灰度化：完成" not in console
     if enabled:
-        assert "Gamma校正：完成" in console
+        assert "Gamma校正：完成" in log
     else:
-        assert "未启用" in console
+        assert "未启用" in log
         assert "Gamma校正：完成" not in console
 
 
@@ -223,13 +227,14 @@ def test_console_explains_supplemental_classification(
         engine=debug_cycle.engine,
     )
     console = capsys.readouterr().err
+    log = (debug_cycle.output_directory / "debug.log").read_text(encoding="utf-8")
     assert_messages_in_order(console, [
-        "【正式组·CLS第1轮】",
+        "【CLS第1轮】",
         "不可靠",
-        "【正式组·CLS第2轮",
+        "【CLS第2轮",
         "180°",
         "CLS调用：2次",
-        "【正式组·REC第1批】",
+        "【REC第1批】",
     ])
     assert "触发补充CLS：" in console and "可靠" in console
     assert [
@@ -238,9 +243,9 @@ def test_console_explains_supplemental_classification(
 
     # 两轮各展示一次输入及保存文件，按来源图片分别编号。
     selected_count = sum(expected_sizes)
-    assert console.count("【正式组·CLS第1轮】") == 1
-    assert console.count("【正式组·CLS第2轮】") == 1
-    assert console.count("已保存 cls/input_01.png") == selected_count
+    assert console.count("【CLS第1轮】") == 1
+    assert console.count("【CLS第2轮】") == 1
+    assert log.count("已保存 cls/input_01.png") == selected_count
     for identifier in range(1, 5):
         result = read_result(debug_cycle.output_directory, identifier)
         assert result["ocr"]["cls_inputs"] == (
@@ -264,10 +269,11 @@ def test_console_unknown_orientation_skips_recognition(debug_cycle, capsys, scen
         engine=debug_cycle.engine,
     )
     console = capsys.readouterr().err
+    log = (debug_cycle.output_directory / "debug.log").read_text(encoding="utf-8")
 
     assert "结果：无法确定文字方向。" in console
     assert "REC已跳过" in console
-    assert "【正式组·REC第" not in console
+    assert "【REC第" not in console
     assert "OCR执行失败" not in console
     if scenario == "no_boxes":
         assert "未检测到文字" in console
@@ -304,15 +310,16 @@ def test_console_model_failure_is_not_orientation_review(debug_cycle, capsys):
         engine=debug_cycle.engine,
     )
     console = capsys.readouterr().err
+    log = (debug_cycle.output_directory / "debug.log").read_text(encoding="utf-8")
     assert "OCR执行失败" in console
     assert "模拟CLS推理异常" in console
     assert "结果：无法确定文字方向。" not in console
-    assert "【正式组·REC第" not in console
+    assert "【REC第" not in console
     assert summary["failed"] == 2 and summary["review_required"] == 0
 
     # CLS 抛出异常后，模型收到的输入仍与已经保存的图片完全一致。
-    assert console.count("【正式组·CLS第1轮】") == 1
-    assert console.count("已保存 cls/input_01.png") == 2
+    assert console.count("【CLS第1轮】") == 1
+    assert log.count("已保存 cls/input_01.png") == 2
     submitted_images = debug_cycle.models.classification_calls[0][0]
     for identifier, image in enumerate(submitted_images, start=1):
         result = read_result(debug_cycle.output_directory, identifier)
@@ -348,20 +355,20 @@ def test_console_groups_and_postprocessed_results_are_distinct(
         engine=debug_cycle.engine,
     )
     console = capsys.readouterr().err
+    log = (debug_cycle.output_directory / "debug.log").read_text(encoding="utf-8")
 
     assert_messages_in_order(console, [
-        "【正式组·DET第1批】",
-        "【正式组·CLS第1轮】",
-        "【正式组·REC第1批】",
-        "BELT002",
+        "【单次 DET · 第1/1批】",
+        "【CLS第1轮】",
+        "【REC第1批】",
         "【图片002·后处理】",
         "有效文字：0条",
-        "【仅调试组·DET第1批】",
+        "【仅调试组·单次 DET · 第1/1批】",
         "【仅调试组·CLS第1轮】",
         "【仅调试组·REC第1批】",
-        "BELT001",
     ])
-    assert "正式生产不会送入OCR" in console
+    assert "BELT002" in log and "BELT001" in log
+    assert "正式生产不会送入OCR" in log
     assert "仅调试组" in console
     assert summary["formal_qualified_count"] == summary["diagnostic_image_count"] == 2
     result = read_result(debug_cycle.output_directory, 2)
@@ -409,8 +416,8 @@ def test_multiple_regions_keep_original_pixels_and_supplemental_sequence(
     detected_regions = []
     detect_regions = debug_cycle.engine.backend._detect_regions
 
-    def record_detected_regions(images):
-        regions = detect_regions(images)
+    def record_detected_regions(images, timing=None):
+        regions = detect_regions(images, timing)
         detected_regions.extend(regions)
         return regions
 
@@ -423,6 +430,7 @@ def test_multiple_regions_keep_original_pixels_and_supplemental_sequence(
         engine=debug_cycle.engine,
     )
     console = capsys.readouterr().err
+    log = (debug_cycle.output_directory / "debug.log").read_text(encoding="utf-8")
 
     # 仅有效区域有裁剪文件，分类只保存实际提交的前四个区域。
     directory = debug_cycle.output_directory / "image_001_001"
@@ -454,11 +462,11 @@ def test_multiple_regions_keep_original_pixels_and_supplemental_sequence(
     )
 
     # 首次和补判各输出一次保存信息，文件编号跨轮次延续。
-    assert console.count("DET裁剪图：已保存5张") == 1
-    assert console.count("【正式组·CLS第1轮】") == 1
-    assert console.count("【正式组·CLS第2轮】") == 1
+    assert log.count("DET裁剪图：已保存5张") == 1
+    assert console.count("【CLS第1轮】") == 1
+    assert console.count("【CLS第2轮】") == 1
     for input_number in range(1, 5):
-        assert console.count(f"已保存 cls/input_{input_number:02d}.png") == 1
+        assert log.count(f"已保存 cls/input_{input_number:02d}.png") == 1
     assert summary["success"] == 1
     assert len(models.detection_calls) == len(models.recognition_calls) == 1
     assert [len(call[0]) for call in models.classification_calls] == [2, 2]
@@ -554,5 +562,5 @@ def test_model_initialization_failure_is_logged_and_reraised(
     assert "OCR引擎初始化失败" in console and "模拟模型加载失败" in console
     assert "OCR引擎初始化失败" in log and "模拟模型加载失败" in log
     assert "结果：无法确定文字方向。" not in console
-    assert "【正式组·DET第" not in console
+    assert "【DET第" not in console
     assert not debug.logger.handlers

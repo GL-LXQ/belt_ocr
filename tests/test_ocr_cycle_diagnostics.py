@@ -110,7 +110,7 @@ def test_cycle_diagnostics_keep_batches_without_extra_inference(
     assert [event["stage"] for event in events] == (
         ["detection"] * 3
         + ["classification_input", "classification", "orientation"]
-        + ["recognition"] * 3
+        + ["recognition"] * 3 + ["cycle_timing"]
     )
 
     # 核对检测诊断使用全周期图片索引和真实阶段耗时。
@@ -121,14 +121,14 @@ def test_cycle_diagnostics_keep_batches_without_extra_inference(
         assert [region.image_index for region in event["regions"]] == list(
             range((batch_number - 1) * 8, batch_number * 8)
         )
-        assert event["elapsed_ms"] == pytest.approx(1.0)
+        assert event["elapsed_ms"] == pytest.approx(5.0)
 
     # 核对原始文字、原始检测框和正式结果的坐标还原。
     for event in events[6:9]:
         assert len(event["raw_lines"]) == 8
         assert event["region_count"] == 8
         assert event["recognition_batch_size"] == 8
-        assert event["elapsed_ms"] == pytest.approx(1.0)
+        assert event["elapsed_ms"] == pytest.approx(3.0)
         assert event["raw_lines"][0][0].text == " A123 "
         assert event["raw_lines"][0][0].bbox == [5, 5, 25, 15]
     assert len(results) == 24
@@ -206,13 +206,15 @@ def test_unknown_direction_preserves_detection_without_recognition(diagnostic_mo
         "blocks": [],
         "review_reason": "无法确定文字方向。",
     }]
-    assert [event["stage"] for event in events] == ["detection", "orientation"]
+    assert [event["stage"] for event in events] == [
+        "detection", "orientation", "cycle_timing",
+    ]
     assert len(events[0]["regions"]) == 1
-    assert events[-1]["direction"] is None
-    assert events[-1]["status"] == "unknown"
-    assert events[-1]["cls_calls"] == 0
-    assert events[-1]["candidate_count"] == 1
-    assert events[-1]["reason"] == "有效文字框不足两个，未执行 CLS。"
+    assert events[-2]["direction"] is None
+    assert events[-2]["status"] == "unknown"
+    assert events[-2]["cls_calls"] == 0
+    assert events[-2]["candidate_count"] == 1
+    assert events[-2]["reason"] == "有效文字框不足两个，未执行 CLS。"
     diagnostic_models.orientation.assert_not_called()
     diagnostic_models.recognition.assert_not_called()
 
@@ -261,7 +263,7 @@ def test_real_model_failure_keeps_diagnostics_and_propagates(
     orientation_event = orientation_events[0]
     assert not any(event["stage"] == "recognition" for event in events)
     if failed_stage == "detection":
-        assert len(events) == 1
+        assert len(events) == 2
         assert orientation_event["cls_calls"] == 0
     else:
         assert len(events[0]["regions"]) == 2
@@ -390,7 +392,7 @@ def test_classification_diagnostics_explain_actual_supplemental_results(
         assert orientation_event["status"] == "reliable"
         expected_stages.append("recognition")
         assert diagnostic_models.recognition.call_count == 1
-    assert [event["stage"] for event in events] == expected_stages
+    assert [event["stage"] for event in events] == expected_stages + ["cycle_timing"]
 
 
 def test_reliable_orientation_is_reported_before_recognition_starts(diagnostic_models):
@@ -525,9 +527,11 @@ def test_no_text_reports_unknown_without_fake_classification(diagnostic_models):
         prepare_cycle(2), diagnostic_callback=events.append
     )
 
-    assert [event["stage"] for event in events] == ["detection", "orientation"]
-    assert events[-1]["candidate_count"] == 0
-    assert events[-1]["status"] == "unknown"
+    assert [event["stage"] for event in events] == [
+        "detection", "orientation", "cycle_timing",
+    ]
+    assert events[-2]["candidate_count"] == 0
+    assert events[-2]["status"] == "unknown"
     assert all(result["review_reason"] == "无法确定文字方向。" for result in results)
     diagnostic_models.orientation.assert_not_called()
     diagnostic_models.recognition.assert_not_called()

@@ -37,7 +37,7 @@ class RecordingBackend:
         # 模型调用前应已写入当前组的周期开始日志。
         if self.log_path:
             log = self.log_path.read_text(encoding="utf-8")
-            assert "【正式组·周期】" in log
+            assert "【周期】" in log
             assert "Batch 01] 开始识别" not in log
 
         # 为整个请求准备原始识别行和固定检测框。
@@ -479,6 +479,6 @@ def test_verbose_and_repeated_logging(setup_debug, capsys):
         "grayscale", "原图文字框",
     ]:
         assert key in log and key in console
-    assert log.count("【正式组·周期】开始识别") == 1
+    assert log.count("【周期】开始识别") == 1
     assert "'raw_lines':" not in console
     assert not debug.logger.handlers
