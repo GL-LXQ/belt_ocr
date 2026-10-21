@@ -957,7 +957,7 @@ def save_cycle_results(items, results, diagnostics, cycle, output_directory):
         saved_images.append("model_input.png")
         saved_images.extend(
             result["ocr"][field_name]
-            for field_name in ("detection_image", "result_image")
+            for field_name in ("det_resized_input", "detection_image", "result_image")
             if result["ocr"][field_name]
         )
         logger.info("诊断图片：%s", "、".join(saved_images))
