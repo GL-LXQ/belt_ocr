@@ -43,6 +43,10 @@ ocr:
   enable_mkldnn: false    # 是否启用 MKL-DNN（CPU 推理加速）；当前 GPU 方案中关闭。
   image_batch_size: 8    # 进入det模型的batch_size
   recognition_batch_size: 8    # 进入rec模型的batch_size
+  two_stage_det_enabled: false    # 先定位横向文字区域，再裁图重新检测。
+  det_initial_group_gap_px: 25    # 初步文字组允许的水平空白，单位像素。
+  det_crop_group_gap_px: 300    # 最终裁剪组允许的水平空白，单位像素。
+  det_crop_margin_px: 40    # 裁剪区域左右各扩充的像素数。
   text_det_limit_side_len: 1280    # 文字检测前的图片尺寸限制；配合下方 max，长边最多按 1280 像素处理。
   text_det_limit_type: max    # 图片尺寸限制方式；max 表示限制最长边。
   text_det_thresh: 0.4    # det模型判定文字像素的阈值；降低后更容易保留较弱的文字区域。 初始0.25

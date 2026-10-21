@@ -355,3 +355,151 @@ def test_debug_restores_probability_directory_after_detection_error(
     environment.detection.predict.assert_called_once()
     assert not environment.classification_calls
     assert not environment.recognition_calls
+
+
+def test_two_stage_debug_artifacts_and_real_probability_sources(
+    probability_environment,
+):
+    environment = probability_environment
+    original_predict = environment.detection.predict
+    first_polygons = [
+        np.array([[100, 15], [140, 15], [140, 35], [100, 35]], dtype=np.float32),
+        np.array([[600, 50], [640, 50], [640, 70], [600, 70]], dtype=np.float32),
+    ]
+    second_polygons = [
+        np.array([[10, 15], [40, 15], [40, 35], [10, 35]], dtype=np.float32),
+        np.array([[10, 50], [40, 50], [40, 70], [10, 70]], dtype=np.float32),
+    ]
+    planned_polygons = iter([
+        [first_polygons, []], [second_polygons], [second_polygons], [second_polygons],
+    ])
+
+    # 保留真实概率导出，仅为两次检测安排不同的模拟文字框。
+    def predict_two_stages(**arguments):
+        results = original_predict(**arguments)
+        for result, polygons in zip(results, next(planned_polygons)):
+            result["dt_polys"] = polygons
+        return results
+
+    environment.detection.predict = predict_two_stages
+    for image_index in (1, 2):
+        debug.write_image(
+            environment.input_directory / f"{image_index:03d}.bmp",
+            np.full((100, 1000, 3), image_index, dtype=np.uint8),
+        )
+    summary = debug.run_debug(
+        environment.input_directory,
+        environment.output_directory,
+        engine=environment.engine,
+        two_stage_det_enabled=True,
+    )
+
+    # 原引擎保持单次检测配置，仅本次调试启用两阶段。
+    assert summary["success"] == 2
+    assert summary["two_stage_det_enabled"]
+    assert not environment.engine.backend._two_stage_det_enabled
+    assert len(environment.detection_calls) == 4
+    assert len(set(environment.directory_values)) == 4
+    assert environment.postprocess is environment.predictor.post_op
+
+    # 每张图片保留完整的坐标、裁剪依据和独立阶段文件。
+    for image_index, crop_count in ((1, 2), (2, 1)):
+        directory = environment.output_directory / (
+            f"image_{image_index:03d}_{image_index:03d}"
+        )
+        result = json.loads((directory / "result.json").read_text(encoding="utf-8"))
+        information = result["ocr"]["two_stage_det"]
+        assert information["source_image_index"] == image_index
+        assert information["first"]["status"] == "success"
+        assert information["second"]["status"] == "success"
+        assert information["first"]["elapsed_ms"] >= 0
+        assert information["second"]["elapsed_ms"] >= 0
+        assert information["full_image_fallback"] == (image_index == 2)
+        assert len(information["crops"]) == crop_count
+        assert information["first"]["box_count"] == (2 if image_index == 1 else 0)
+        assert not information["second"]["deduplication_applied"]
+        assert not (directory / "det/det_result.png").exists()
+        for filename in (
+            "first_det.png", "first_det_boxes.json", "x_groups.png",
+            "crop_plan.png", "final_det.png", "final_det_boxes.json",
+        ):
+            assert (directory / "det" / filename).is_file()
+
+        # 实际裁剪输入保持原图完整高度和像素。
+        enhanced = debug.read_image(directory / "model_input.png")
+        for crop_index, crop in enumerate(information["crops"]):
+            assert crop["source_image_index"] == image_index
+            assert crop["cycle_image_index"] == image_index - 1
+            assert crop["height"] == 100
+            np.testing.assert_array_equal(
+                debug.read_image(directory / crop["input_image"]),
+                enhanced[:, crop["crop_x1"]:crop["crop_x2"]],
+            )
+            assert (directory / crop["detection_image"]).is_file()
+            restored = [
+                record for record in information["second"]["candidates"]
+                if record["crop_index"] == crop_index
+            ]
+            for record, polygon in zip(restored, crop["boxes"]):
+                np.testing.assert_array_equal(record["original_polygon"], polygon)
+                np.testing.assert_array_equal(
+                    record["polygon"], np.array(polygon) + [crop["crop_x1"], 0]
+                )
+
+        # 两阶段概率文件均来自真实后处理，按各自原图和裁剪阶段归档。
+        for stage in [information["first"], *information["crops"]]:
+            assert len(stage["probability_files"]) == 6
+            probability_path = next(
+                path for path in stage["probability_files"] if path.endswith(".npy")
+            )
+            np.testing.assert_array_equal(
+                np.load(directory / probability_path),
+                environment.probability_maps[image_index - 1],
+            )
+        final = json.loads(
+            (directory / "det/final_det_boxes.json").read_text(encoding="utf-8")
+        )
+        assert final["final_boxes"] == information["second"]["final_boxes"]
+        assert [record["polygon"] for record in final["final_boxes"]] == [
+            record["polygon"] for record in result["ocr"]["detection_regions"]
+        ]
+    assert len(list(environment.output_directory.rglob("det_probability.npy"))) == 5
+
+
+def test_two_stage_debug_retains_first_pass_on_second_failure(probability_environment):
+    environment = probability_environment
+    original_predict = environment.detection.predict
+    call_count = 0
+
+    # 保留第一次真实导出，第二次模拟模型推理失败。
+    def fail_second_detection(**arguments):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 2:
+            raise RuntimeError("第二次 DET 推理失败")
+        return original_predict(**arguments)
+
+    environment.detection.predict = fail_second_detection
+    debug.write_image(
+        environment.input_directory / "001.bmp",
+        np.ones((100, 240, 3), dtype=np.uint8),
+    )
+    summary = debug.run_debug(
+        environment.input_directory,
+        environment.output_directory,
+        engine=environment.engine,
+        two_stage_det_enabled=True,
+    )
+
+    directory = environment.output_directory / "image_001_001"
+    result = json.loads((directory / "result.json").read_text(encoding="utf-8"))
+    information = result["ocr"]["two_stage_det"]
+    assert summary["failed"] == 1
+    assert information["first"]["status"] == "success"
+    assert information["second"]["status"] == "failed"
+    assert information["crops"][0]["status"] == "failed"
+    assert (directory / "det/first_det.png").is_file()
+    assert (directory / "det/region_01_input.png").is_file()
+    assert not (directory / "det/final_det.png").exists()
+    assert not environment.classification_calls
+    assert not environment.recognition_calls

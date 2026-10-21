@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -107,6 +108,12 @@ class PaddleOCRBackend:
         self._recognition = TextRecognition(**recognition_kwargs)
         self._image_batch_size = configuration.image_batch_size
         self._recognition_batch_size = configuration.recognition_batch_size
+        # 保存两阶段检测的横向聚合配置。
+        self._two_stage_det_enabled = configuration.two_stage_det_enabled
+        self._det_initial_group_gap_px = configuration.det_initial_group_gap_px
+        self._det_crop_group_gap_px = configuration.det_crop_group_gap_px
+        self._det_crop_margin_px = configuration.det_crop_margin_px
+
         self._edge_margin_px = edge_margin_px
         self._orientation_confidence_threshold = (
             configuration.orientation_confidence_threshold
@@ -225,14 +232,22 @@ class PaddleOCRBackend:
                     break
         return sorted_polygons
 
-    def _detect_regions(self, images: list[np.ndarray]) -> list[TextRegion]:
-        """检测当前图片批次并收集所有图片的文字区域。
+    def _detect_polygons(
+        self,
+        images: list[np.ndarray],
+        *,
+        diagnostic_callback: Callable[[dict], None] | None = None,
+        detection_context: dict | None = None,
+    ) -> list[list[np.ndarray]]:
+        """按现有补边和批大小检测图片，仅返回原始四边形。
 
         Args:
             images: 已完成 ROI、过滤和增强的图片。
+            diagnostic_callback: 接收两阶段检测输入、结果和失败状态的回调。
+            detection_context: 检测阶段、原图索引及裁剪区域编号。
 
         Returns:
-            list[TextRegion]  # 当前图片批次内按图片和行顺序排列的区域
+            list[list[np.ndarray]]: 与输入图片一一对应的未排序四边形。
         """
         # 在右侧和底部补齐本批图片，裁剪仍使用未补齐的原始增强图。
         target_height = max(image.shape[0] for image in images)
@@ -250,22 +265,258 @@ class PaddleOCRBackend:
             "batch_size": self._image_batch_size,
             **self._detection_kwargs,
         }
-        detection_results = list(self._detection.predict(**kwargs))
-        if len(detection_results) != len(images):
-            raise RuntimeError(
-                f"PaddleOCR 检测返回图片数量不一致：输入 {len(images)} 张，"
-                f"输出 {len(detection_results)} 张"
-            )
+        # 在模型执行前交付图片来源及实际补边输入。
+        if diagnostic_callback is not None:
+            diagnostic_callback({
+                **detection_context,
+                "stage": "detection_pass_input",
+                "images": detection_images,
+            })
+        started_at = perf_counter() if diagnostic_callback is not None else 0.0
+        try:
+            detection_results = list(self._detection.predict(**kwargs))
+            if len(detection_results) != len(images):
+                raise RuntimeError(
+                    f"PaddleOCR 检测返回图片数量不一致：输入 {len(images)} 张，"
+                    f"输出 {len(detection_results)} 张"
+                )
 
-        # 按官方文字框顺序裁剪本批图片的全部文字区域。
+            # 校验模型返回的原始坐标，保留每张图片的全部检测框。
+            polygons_by_image = [
+                [
+                    self._ordered_polygon(polygon)
+                    for polygon in self._payload_from_result(result).get("dt_polys", [])
+                ]
+                for result in detection_results
+            ]
+        except Exception as exception:
+            if diagnostic_callback is not None:
+                diagnostic_callback({
+                    **detection_context,
+                    "stage": "detection_pass",
+                    "status": "failed",
+                    "elapsed_ms": (perf_counter() - started_at) * 1000,
+                    "error": str(exception),
+                })
+            raise
+
+        # 向诊断回调报告本次模型调用的完整结果。
+        if diagnostic_callback is not None:
+            diagnostic_callback({
+                **detection_context,
+                "stage": "detection_pass",
+                "status": "success",
+                "elapsed_ms": (perf_counter() - started_at) * 1000,
+                "polygons_by_image": polygons_by_image,
+            })
+        return polygons_by_image
+
+    def _detect_regions(self, images: list[np.ndarray]) -> list[TextRegion]:
+        """执行原有单次检测并按官方顺序裁剪文字区域。"""
+        polygons_by_image = self._detect_polygons(images)
         regions: list[TextRegion] = []
-        for image_index, result in enumerate(detection_results):
-            payload = self._payload_from_result(result)
-            polygons = [self._ordered_polygon(item) for item in payload.get("dt_polys", [])]
+        for image_index, polygons in enumerate(polygons_by_image):
             for line_index, polygon in enumerate(self._sort_polygons(polygons)):
                 crop = self._crop_polygon(images[image_index], polygon)
                 if crop is not None:
                     regions.append(TextRegion(image_index, line_index, polygon, crop))
+        return regions
+
+    def _plan_detection_crops(self, polygons: list[np.ndarray], width: int) -> dict:
+        """按横向间距生成两层文字组和完整高度裁剪计划。
+
+        Args:
+            polygons: 第一次检测返回的全部四边形。
+            width: 当前增强图宽度。
+
+        Returns:
+            dict: 两层分组、有效裁剪范围、原始框索引及完整图兜底原因。
+        """
+        # 按左边界排列全部原始框的横向范围。
+        intervals = sorted(
+            [
+                {
+                    "x_min": float(polygon[:, 0].min()),
+                    "x_max": float(polygon[:, 0].max()),
+                    "first_box_indices": [index],
+                }
+                for index, polygon in enumerate(polygons)
+            ],
+            key=lambda interval: interval["x_min"],
+        )
+
+        # 依次完成初步文字组和最终裁剪组的连续聚合。
+        grouping_layers = []
+        for gap in (self._det_initial_group_gap_px, self._det_crop_group_gap_px):
+            groups = []
+            for interval in intervals:
+                if groups and interval["x_min"] - groups[-1]["x_max"] <= gap:
+                    groups[-1]["x_max"] = max(groups[-1]["x_max"], interval["x_max"])
+                    groups[-1]["first_box_indices"].extend(
+                        interval["first_box_indices"]
+                    )
+                else:
+                    groups.append({
+                        **interval,
+                        "first_box_indices": list(interval["first_box_indices"]),
+                    })
+            grouping_layers.append(groups)
+            intervals = groups
+
+        # 按边距扩充最终裁剪组，并截断到图片有效横向范围。
+        crops = []
+        for group in grouping_layers[1]:
+            left = max(0, math.floor(group["x_min"]) - self._det_crop_margin_px)
+            right = min(width, math.ceil(group["x_max"]) + self._det_crop_margin_px)
+            if left >= right:
+                raise RuntimeError("PaddleOCR 检测框无法生成有效横向裁剪区域")
+            crops.append({
+                "crop_x1": left,
+                "crop_x2": right,
+                "first_box_indices": list(group["first_box_indices"]),
+            })
+
+        # 首次零框时保留完整增强图进入第二次检测。
+        fallback_reason = None
+        if not polygons:
+            fallback_reason = "第一次 DET 未返回文字框"
+            crops.append({
+                "crop_x1": 0,
+                "crop_x2": width,
+                "first_box_indices": [],
+            })
+        return {
+            "initial_groups": grouping_layers[0],
+            "crop_groups": grouping_layers[1],
+            "crops": crops,
+            "full_image_fallback": fallback_reason is not None,
+            "fallback_reason": fallback_reason,
+            "parameters": {
+                "det_initial_group_gap_px": self._det_initial_group_gap_px,
+                "det_crop_group_gap_px": self._det_crop_group_gap_px,
+                "det_crop_margin_px": self._det_crop_margin_px,
+            },
+        }
+
+    def _detect_two_stage_regions(
+        self,
+        images: list[np.ndarray],
+        batch_start: int,
+        diagnostic_callback: Callable[[dict], None] | None,
+    ) -> list[TextRegion]:
+        """粗定位后逐张裁图重新检测，汇总最终文字区域。
+
+        Args:
+            images: 当前批次的原始增强图片。
+            batch_start: 当前批次在周期内的起始图片索引。
+            diagnostic_callback: 可选逐阶段诊断回调。
+
+        Returns:
+            list[TextRegion]: 第二次检测还原并排序后的有效文字区域。
+        """
+        # 第一次检测沿用现有批量补边，仅取得原始四边形。
+        batch_number = batch_start // self._image_batch_size + 1
+        polygons_by_image = self._detect_polygons(
+            images,
+            diagnostic_callback=diagnostic_callback,
+            detection_context={
+                "pass_name": "first",
+                "batch_number": batch_number,
+                "image_indices": list(range(batch_start, batch_start + len(images))),
+            },
+        )
+        regions = []
+        for image_index, (image, polygons) in enumerate(zip(images, polygons_by_image)):
+            cycle_image_index = batch_start + image_index
+            plan = self._plan_detection_crops(polygons, image.shape[1])
+
+            # 为每张裁剪图保留原图索引和实际宽高。
+            for crop_index, crop in enumerate(plan["crops"]):
+                crop.update({
+                    "crop_index": crop_index,
+                    "cycle_image_index": cycle_image_index,
+                    "width": crop["crop_x2"] - crop["crop_x1"],
+                    "height": image.shape[0],
+                })
+            if diagnostic_callback is not None:
+                diagnostic_callback({
+                    "stage": "detection_crop_plan",
+                    "image_index": cycle_image_index,
+                    "plan": plan,
+                })
+
+            # 各裁剪图独立调用同一模型，保持完整高度和原始像素。
+            candidates = []
+            for crop in plan["crops"]:
+                cropped_image = image[:, crop["crop_x1"]:crop["crop_x2"]]
+                crop_polygons = self._detect_polygons(
+                    [cropped_image],
+                    diagnostic_callback=diagnostic_callback,
+                    detection_context={
+                        "pass_name": "second",
+                        "batch_number": batch_number,
+                        "image_indices": [cycle_image_index],
+                        "crop_index": crop["crop_index"],
+                    },
+                )[0]
+
+                # 将第二次四边形还原到当前原始增强图坐标。
+                for box_index, polygon in enumerate(crop_polygons):
+                    restored_polygon = polygon.copy()
+                    restored_polygon[:, 0] += crop["crop_x1"]
+                    candidates.append({
+                        "crop_index": crop["crop_index"],
+                        "box_index": box_index,
+                        "original_polygon": polygon,
+                        "polygon": restored_polygon,
+                    })
+
+            # 汇总所有裁剪区域的检测框，沿用原有文字框排序。
+            sources = {id(candidate["polygon"]): candidate for candidate in candidates}
+            ordered = self._sort_polygons(
+                [candidate["polygon"] for candidate in candidates]
+            )
+            final_boxes = []
+            for line_index, polygon in enumerate(ordered):
+                text_image = self._crop_polygon(image, polygon)
+                candidate = sources[id(polygon)]
+                candidate["crop_valid"] = text_image is not None
+                if text_image is not None:
+                    regions.append(
+                        TextRegion(image_index, line_index, polygon, text_image)
+                    )
+                    if diagnostic_callback is not None:
+                        final_boxes.append({
+                            "line_index": line_index,
+                            "polygon": polygon.tolist(),
+                            "crop_index": candidate["crop_index"],
+                            "box_index": candidate["box_index"],
+                        })
+
+            # 仅在启用诊断时整理可序列化的原始框及还原框。
+            if diagnostic_callback is not None:
+                diagnostic_callback({
+                    "stage": "detection_final",
+                    "image_index": cycle_image_index,
+                    "summary": {
+                        "status": "success",
+                        "raw_box_count": len(candidates),
+                        "box_count": len(final_boxes),
+                        "deduplication_applied": False,
+                        "deduplication_note": "首版按不重叠裁剪范围直接汇总，不执行去重",
+                        "candidates": [
+                            {
+                                **candidate,
+                                "original_polygon": (
+                                    candidate["original_polygon"].tolist()
+                                ),
+                                "polygon": candidate["polygon"].tolist(),
+                            }
+                            for candidate in candidates
+                        ],
+                        "final_boxes": final_boxes,
+                    },
+                })
         return regions
 
     def _recognize_regions(
@@ -424,15 +675,21 @@ class PaddleOCRBackend:
                 orientation_reason = "没有输入图片。"
                 return []
 
-            # 按现有图片批大小检测一次，保存裁剪图和全周期图片索引。
+            # 按现有图片批大小检测，保存最终裁剪图和全周期图片索引。
             for batch_start in range(0, len(images), self._image_batch_size):
                 batch = images[batch_start:batch_start + self._image_batch_size]
                 detection_started_at = (
                     perf_counter() if diagnostic_callback is not None else 0.0
                 )
+                if self._two_stage_det_enabled:
+                    detected_regions = self._detect_two_stage_regions(
+                        batch, batch_start, diagnostic_callback
+                    )
+                else:
+                    detected_regions = self._detect_regions(batch)
                 regions = [
                     replace(region, image_index=region.image_index + batch_start)
-                    for region in self._detect_regions(batch)
+                    for region in detected_regions
                 ]
                 detected_batches.append(regions)
                 all_regions.extend(regions)
@@ -446,6 +703,7 @@ class PaddleOCRBackend:
                         "image_count": len(batch),
                         "elapsed_ms": (perf_counter() - detection_started_at) * 1000,
                         "regions": regions,
+                        "two_stage_det_enabled": self._two_stage_det_enabled,
                     })
 
             # 首次选取两个有效区域，不足两个时直接进入人工复核。

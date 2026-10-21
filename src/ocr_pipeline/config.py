@@ -21,6 +21,11 @@ class OCRConfig(BaseModel):
     enable_mkldnn: bool = False
     image_batch_size: int = Field(default=8, ge=1)
     recognition_batch_size: int = Field(default=8, ge=1)
+    # 两阶段检测开关及横向分组、裁剪边距。
+    two_stage_det_enabled: bool = False
+    det_initial_group_gap_px: int = Field(default=25, ge=0)
+    det_crop_group_gap_px: int = Field(default=300, ge=0)
+    det_crop_margin_px: int = Field(default=40, ge=0)
     text_det_limit_side_len: Optional[int] = 2560
     text_det_limit_type: Optional[str] = "max"
     text_det_thresh: Optional[float] = 0.25

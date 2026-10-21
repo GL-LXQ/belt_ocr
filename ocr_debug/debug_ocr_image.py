@@ -10,7 +10,8 @@ import os
 import re
 import shutil
 import sys
-from copy import copy
+import tempfile
+from copy import copy, deepcopy
 from numbers import Real
 from pathlib import Path
 from time import perf_counter
@@ -83,6 +84,11 @@ class DebugTextDetection:
         self.scale = scale
         self.last_prediction = None
         self.last_resized_images = []
+        # 两阶段诊断按原图和检测阶段指定概率图归属。
+        self.probability_targets = []
+        self.probability_directory = None
+        self.last_probability_paths = []
+        self.last_unmapped_probability_paths = []
 
     def predict(self, *, input, batch_size, **kwargs):
         """使用 PaddleOCR 内部缩放完成一次原有 DET 批次。
@@ -157,6 +163,16 @@ class DebugTextDetection:
 
             pre_tfs["Resize"] = capture_resize
 
+        # 为两阶段调用建立独立的真实概率图导出目录。
+        previous_directory = os.environ.get("BELTVISION_DET_PROBABILITY_DIR")
+        export_directory = None
+        self.last_probability_paths = []
+        self.last_unmapped_probability_paths = []
+        if self.probability_targets:
+            self.probability_directory.mkdir(parents=True, exist_ok=True)
+            export_directory = Path(tempfile.mkdtemp(dir=self.probability_directory))
+            os.environ["BELTVISION_DET_PROBABILITY_DIR"] = str(export_directory)
+
         # 原样执行一次 DET，结束后恢复 PaddleX 原处理器。
         started_at = perf_counter()
         try:
@@ -166,6 +182,29 @@ class DebugTextDetection:
         finally:
             if original_resize is not None:
                 pre_tfs["Resize"] = original_resize
+            if export_directory is not None:
+                if previous_directory is None:
+                    os.environ.pop("BELTVISION_DET_PROBABILITY_DIR", None)
+                else:
+                    os.environ["BELTVISION_DET_PROBABILITY_DIR"] = previous_directory
+
+                # 按真实后处理的递增图片编号归档本次概率文件。
+                exported_directories = sorted(export_directory.glob("image_*"))
+                if len(exported_directories) == len(self.probability_targets):
+                    for source, target in zip(
+                        exported_directories, self.probability_targets
+                    ):
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(source), str(target))
+                        self.last_probability_paths.append(sorted(target.iterdir()))
+                    export_directory.rmdir()
+                elif exported_directories:
+                    self.last_unmapped_probability_paths = sorted(
+                        export_directory.rglob("*.*")
+                    )
+                    logger.warning("概率图数量与输入不一致，保留原文件，不分配图片归属：%s", export_directory)
+                else:
+                    export_directory.rmdir()
             if len(self.last_resized_images) == len(input) and self.last_resized_images:
                 width = int(self.last_resized_images[0].shape[1])
                 height = int(self.last_resized_images[0].shape[0])
@@ -936,6 +975,8 @@ def save_cycle_results(items, results, diagnostics, cycle, output_directory):
             "blocks": blocks,
             "line_count": len(lines),
         }
+        if "two_stage_det" in diagnostic:
+            result["ocr"]["two_stage_det"] = diagnostic["two_stage_det"]
 
         # 记录逐图结果保存阶段和耗时。
         logger.info("【图片%03d·结果保存】", item["image_index"])
@@ -974,6 +1015,193 @@ def save_cycle_results(items, results, diagnostics, cycle, output_directory):
             (perf_counter() - image_save_started_at) * 1000,
         )
     cycle["result_save_elapsed_ms"] = (perf_counter() - save_started_at) * 1000
+
+
+def save_two_stage_diagnostics(
+    event,
+    items,
+    diagnostics,
+    detection,
+    output_directory,
+):
+    """保存生产核心交付的两阶段坐标、图片及真实模型诊断。
+
+    Args:
+        event: 检测输入、检测结果、裁剪计划或最终结果事件。
+        items: 当前周期的逐图记录。
+        diagnostics: 接收已完成诊断的逐图字典。
+        detection: 本次调试使用的检测模型包装器。
+        output_directory: 本次调试输出目录。
+
+    Returns:
+        None: 已更新逐图诊断并保存对应文件。
+    """
+    # 在模型调用前设置本批概率文件的目标目录。
+    if event["stage"] == "detection_pass_input":
+        targets = []
+        for position, image_index in enumerate(event["image_indices"]):
+            item = items[image_index]
+            directory = output_directory / item["result_directory"]
+            information = diagnostics[image_index].setdefault("two_stage_det", {})
+            if event["pass_name"] == "first":
+                prefix = "first"
+                information["first"] = {"status": "running"}
+                information["second"] = {"status": "not_started"}
+            else:
+                prefix = f'region_{event["crop_index"] + 1:02d}'
+                crop = information["crops"][event["crop_index"]]
+                crop["status"] = "running"
+                crop["input_image"] = f"det/{prefix}_input.png"
+                write_image(directory / crop["input_image"], event["images"][position])
+                information["second"]["status"] = "running"
+            targets.append(directory / "det" / f"{prefix}_probability")
+        detection.probability_targets = targets
+        detection.probability_directory = output_directory / "det_probability"
+        return
+
+    # 将每次模型调用的真实结果和耗时归属到对应原图。
+    if event["stage"] == "detection_pass":
+        for position, image_index in enumerate(event["image_indices"]):
+            item = items[image_index]
+            directory = output_directory / item["result_directory"]
+            information = diagnostics[image_index]["two_stage_det"]
+            if event["pass_name"] == "first":
+                record = information["first"]
+                prefix = "first"
+                canvas = item["_ocr_context"]["model_input"].copy()
+            else:
+                record = information["crops"][event["crop_index"]]
+                prefix = f'region_{event["crop_index"] + 1:02d}'
+                enhanced = item["_ocr_context"]["model_input"]
+                canvas = enhanced[:, record["crop_x1"]:record["crop_x2"]].copy()
+                information["second"]["status"] = event["status"]
+
+            # 保留共享批次时间，未将第一次批次耗时分摊到单图。
+            record.update({
+                "status": event["status"],
+                "elapsed_ms": event["elapsed_ms"],
+                "timing_scope": "batch" if prefix == "first" else "crop",
+                "batch_number": event["batch_number"],
+                "resolution": detection.last_prediction,
+                "probability_files": [],
+            })
+            if detection.last_probability_paths:
+                record["probability_files"] = [
+                    path.relative_to(directory).as_posix()
+                    for path in detection.last_probability_paths[position]
+                ]
+            if detection.last_unmapped_probability_paths:
+                record["unmapped_probability_files"] = [
+                    os.path.relpath(path, directory).replace("\\", "/")
+                    for path in detection.last_unmapped_probability_paths
+                ]
+
+            # 保存 PaddleX 实际缩放图，不生成替代图片。
+            if len(detection.last_resized_images) == len(event["image_indices"]):
+                resized_path = f"det/{prefix}_resized_input.png"
+                write_image(
+                    directory / resized_path,
+                    cv2.cvtColor(
+                        detection.last_resized_images[position], cv2.COLOR_RGB2BGR
+                    ),
+                )
+                record["resized_input"] = resized_path
+            if event["status"] == "failed":
+                record["error"] = event["error"]
+                continue
+
+            # 绘制本次检测原始框并保留未裁剪、未排序的坐标。
+            polygons = event["polygons_by_image"][position]
+            record["boxes"] = [polygon.tolist() for polygon in polygons]
+            record["box_count"] = len(polygons)
+            logger.info(
+                "图片%03d：%s DET完成，%d框，调用耗时%.3fms（%s）",
+                item["image_index"], prefix, len(polygons),
+                event["elapsed_ms"], record["timing_scope"],
+            )
+            for polygon in polygons:
+                cv2.polylines(canvas, [polygon.astype(np.int32)], True, (0, 0, 255), 1)
+            record["detection_image"] = f"det/{prefix}_det.png"
+            write_image(directory / record["detection_image"], canvas)
+            if prefix == "first":
+                record["boxes_file"] = "det/first_det_boxes.json"
+                (directory / record["boxes_file"]).write_text(
+                    json.dumps(record["boxes"], ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+        return
+
+    # 接收生产核心生成的裁剪计划及最终检测结果。
+    image_index = event["image_index"]
+    item = items[image_index]
+    directory = output_directory / item["result_directory"]
+    information = diagnostics[image_index]["two_stage_det"]
+    enhanced = item["_ocr_context"]["model_input"]
+    if event["stage"] == "detection_crop_plan":
+        information.update(deepcopy(event["plan"]))
+        information["source_image_index"] = item["image_index"]
+        information["cycle_image_index"] = image_index
+        logger.info(
+            "图片%03d：初步文字组%d个，第二次DET输入%d张，完整图兜底：%s",
+            item["image_index"], len(information["initial_groups"]),
+            len(information["crops"]), information["fallback_reason"] or "否",
+        )
+
+        # 在不同高度绘制初步组和裁剪组的横向范围。
+        canvas = enhanced.copy()
+        for groups, height, color in (
+            (information["initial_groups"], enhanced.shape[0] // 3, (0, 180, 0)),
+            (information["crop_groups"], enhanced.shape[0] * 2 // 3, (0, 128, 255)),
+        ):
+            for number, group in enumerate(groups, start=1):
+                left, right = math.floor(group["x_min"]), math.ceil(group["x_max"])
+                cv2.line(canvas, (left, height), (right, height), color, 3)
+                cv2.putText(canvas, str(number), (left, height - 3), 0, 0.5, color, 1)
+        information["groups_image"] = "det/x_groups.png"
+        write_image(directory / information["groups_image"], canvas)
+
+        # 按生产核心给出的边界绘制实际裁剪计划。
+        canvas = enhanced.copy()
+        for crop in information["crops"]:
+            crop["source_image_index"] = item["image_index"]
+            crop["status"] = "not_started"
+            cv2.rectangle(
+                canvas,
+                (crop["crop_x1"], 0),
+                (crop["crop_x2"] - 1, enhanced.shape[0] - 1),
+                (0, 128, 255),
+                2,
+            )
+        information["crop_plan_image"] = "det/crop_plan.png"
+        write_image(directory / information["crop_plan_image"], canvas)
+        return
+
+    # 保存还原坐标及最终有效框来源。
+    information["second"].update(event["summary"])
+    information["second"]["elapsed_ms"] = sum(
+        crop["elapsed_ms"] for crop in information["crops"]
+    )
+    information["second"]["timing_scope"] = "image_crop_calls"
+    information["final_boxes_file"] = "det/final_det_boxes.json"
+    (directory / information["final_boxes_file"]).write_text(
+        json.dumps(
+            {
+                "source_image_index": item["image_index"],
+                "cycle_image_index": image_index,
+                **information["second"],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    canvas = enhanced.copy()
+    for record in event["summary"]["final_boxes"]:
+        polygon = np.asarray(record["polygon"], dtype=np.int32)
+        cv2.polylines(canvas, [polygon], True, (0, 0, 255), 1)
+    information["final_image"] = "det/final_det.png"
+    write_image(directory / information["final_image"], canvas)
+    diagnostics[image_index]["detection_image"] = information["final_image"]
 
 
 def execute_debug_cycle(
@@ -1028,6 +1256,14 @@ def execute_debug_cycle(
 
     def collect_diagnostics(event):
         """保留核心已完成阶段的数据，不重新执行模型。"""
+        if event["stage"] in {
+            "detection_pass_input", "detection_pass",
+            "detection_crop_plan", "detection_final",
+        }:
+            save_two_stage_diagnostics(
+                event, items, diagnostics, engine.backend._detection, output_directory
+            )
+            return
         if event["stage"] == "classification_input":
             logger.info("\n【%s·CLS第%d轮】", group_name, event["call_number"])
             logger.info("输入图片：%d张", len(event["regions"]))
@@ -1109,7 +1345,11 @@ def execute_debug_cycle(
         if event["stage"] == "detection":
             # 将本批调用参数与逐图原始增强尺寸一起写入诊断。
             detection = getattr(engine.backend, "_detection", None)
-            if isinstance(detection, DebugTextDetection) and detection.last_prediction:
+            if (
+                isinstance(detection, DebugTextDetection)
+                and detection.last_prediction
+                and not event.get("two_stage_det_enabled", False)
+            ):
                 record["det_resolution"] = detection.last_prediction
                 for item, diagnostic in zip(batch_items, diagnostics[start_index:]):
                     enhanced = item["_ocr_context"]["model_input"]
@@ -1175,6 +1415,12 @@ def execute_debug_cycle(
                 # 在模型输入图上绘制本图有效检测框并保存。
                 item = items[image_index]
                 diagnostic = diagnostics[image_index]
+                if "two_stage_det" in diagnostic:
+                    logger.info(
+                        "图片%03d：两阶段 DET 最终保留%d框",
+                        item["image_index"], len(diagnostic["detection_regions"]),
+                    )
+                    continue
                 detection_image = item["_ocr_context"]["model_input"].copy()
                 for region in diagnostic["detection_regions"]:
                     polygon = np.asarray(region["polygon"], dtype=np.int32)
@@ -1278,6 +1524,7 @@ def run_debug(
     *,
     engine: BeltOCREngine | None = None,
     verbose: bool = False,
+    two_stage_det_enabled: bool | None = None,
 ) -> dict[str, Any]:
     """处理单张图片或图片文件夹并生成调试汇总。
 
@@ -1286,6 +1533,7 @@ def run_debug(
         output_root: 结果根目录，默认按倍率保存在 ocr_debug/output/scale_*。
         engine: 可选已初始化引擎，未传入时只创建一次并复用。
         verbose: 是否在控制台额外输出配置及坐标，文件始终保存 DEBUG 日志。
+        two_stage_det_enabled: 本次调试的两阶段开关，None 表示沿用后端配置。
 
     Returns:
         返回示例：
@@ -1350,15 +1598,22 @@ def run_debug(
     # 为本次调试复制引擎和后端外壳，模型与原配置继续复用。
     if isinstance(engine.backend, PaddleOCRBackend):
         debug_backend = copy(engine.backend)
+        if two_stage_det_enabled is not None:
+            debug_backend._two_stage_det_enabled = two_stage_det_enabled
         debug_backend._detection = DebugTextDetection(
             engine.backend._detection,
             det_scale,
         )
         engine = copy(engine)
         engine.backend = debug_backend
+        logger.info("本次两阶段DET：%s", debug_backend._two_stage_det_enabled)
 
     # 详细模式显示本次实际使用的模型及批次配置。
     for parameter_name, parameter_value in engine.config.ocr.model_dump().items():
+        if parameter_name == "two_stage_det_enabled":
+            parameter_value = getattr(
+                engine.backend, "_two_stage_det_enabled", parameter_value
+            )
         logger.debug("OCR配置 %s=%s", parameter_name, parameter_value)
 
     # 逐张生成独立目录，序号避免不同后缀的同名文件相互覆盖。
@@ -1400,6 +1655,9 @@ def run_debug(
     ]
     summary = {
         "det_scale": det_scale,
+        "two_stage_det_enabled": getattr(
+            engine.backend, "_two_stage_det_enabled", False
+        ),
         "total": len(paths),
         "success": sum(item["status"] == "success" for item in image_results),
         "review_required": sum(
@@ -1516,10 +1774,22 @@ def main() -> int:
         help="单张图片或图片文件夹路径，默认使用脚本顶部的 DEFAULT_INPUT_PATH",
     )
     parser.add_argument("--verbose", action="store_true", help="输出 DEBUG 级别现场调试日志")
+    parser.add_argument(
+        "--two-stage-det",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="调试默认启用两阶段 DET；--no-two-stage-det 使用单次 DET",
+    )
+    parser.add_argument("--output", type=Path, help="本次调试输出目录")
     args = parser.parse_args()
 
     # 执行 OCR 调试并保留原有退出状态。
-    summary = run_debug(args.input, verbose=args.verbose)
+    summary = run_debug(
+        args.input,
+        args.output,
+        verbose=args.verbose,
+        two_stage_det_enabled=args.two_stage_det,
+    )
     return 1 if summary["failed"] else 0
 
 

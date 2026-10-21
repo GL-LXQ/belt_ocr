@@ -506,24 +506,29 @@ def test_repeated_run_clears_old_crops_and_inputs_in_chinese_directory(debug_cyc
 
 
 @pytest.mark.parametrize("failed_count", [0, 1])
+@pytest.mark.parametrize(
+    "detection_arguments, enabled",
+    [([], True), (["--no-two-stage-det"], False)],
+)
 def test_main_preserves_exit_status_without_printing_summary(
-    monkeypatch, capsys, failed_count
+    monkeypatch, capsys, failed_count, detection_arguments, enabled
 ):
     """命令行保留退出状态和参数，末尾不再打印整份汇总JSON。"""
     calls = []
 
-    def record_debug_run(input_path, *, verbose):
-        calls.append((input_path, verbose))
+    def record_debug_run(input_path, output_root, *, verbose, two_stage_det_enabled):
+        calls.append((input_path, output_root, verbose, two_stage_det_enabled))
         return {"failed": failed_count, "images": [{"text": "JSON_SENTINEL"}]}
 
     monkeypatch.setattr(debug, "run_debug", record_debug_run)
     monkeypatch.setattr(
         sys,
         "argv",
-        ["debug_ocr_image.py", "--input", "example.bmp", "--verbose"],
+        ["debug_ocr_image.py", "--input", "example.bmp", "--verbose"]
+        + detection_arguments,
     )
     assert debug.main() == (1 if failed_count else 0)
-    assert calls == [("example.bmp", True)]
+    assert calls == [("example.bmp", None, True, enabled)]
     captured = capsys.readouterr()
     assert captured.out == captured.err == ""
 
