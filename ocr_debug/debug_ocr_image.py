@@ -78,6 +78,7 @@ class DebugTextDetection:
         self.detection = detection
         self.scale = scale
         self.last_prediction = None
+        self.last_resized_images = []
 
     def predict(self, *, input, batch_size, **kwargs):
         """使用 PaddleOCR 内部缩放完成一次原有 DET 批次。
@@ -137,15 +138,41 @@ class DebugTextDetection:
             resolution["limit_type"], resolution["limit_side_len"],
             resolution["max_side_limit"],
         )
-        logger.info("DET尺寸说明：%s；空参数表示沿用模型默认值。", resolution["input_size_note"])
 
-        # 原样提交增强图并完整读取本次结果，不额外执行模型。
+        # 临时观察 PaddleX 实际缩放输出，保留归一化之前的 RGB 图片。
+        # 调试结束后立即恢复原处理器，不修改生产模型。
+        pre_tfs = getattr(predictor, "pre_tfs", None)
+        original_resize = pre_tfs.get("Resize") if isinstance(pre_tfs, dict) else None
+        self.last_resized_images = []
+
+        if original_resize is not None:
+            def capture_resize(*args, **resize_kwargs):
+                resized_images, image_shapes = original_resize(*args, **resize_kwargs)
+                self.last_resized_images.extend(image.copy() for image in resized_images)
+                return resized_images, image_shapes
+
+            pre_tfs["Resize"] = capture_resize
+
+        # 原样执行一次 DET，结束后恢复 PaddleX 原处理器。
         started_at = perf_counter()
         try:
             return list(
                 self.detection.predict(input=input, batch_size=batch_size, **kwargs)
             )
         finally:
+            if original_resize is not None:
+                pre_tfs["Resize"] = original_resize
+            if len(self.last_resized_images) == len(input) and self.last_resized_images:
+                width = int(self.last_resized_images[0].shape[1])
+                height = int(self.last_resized_images[0].shape[0])
+                if all(
+                    image.shape[:2] == (height, width)
+                    for image in self.last_resized_images
+                ):
+                    resolution["internal_input_size"] = {"width": width, "height": height}
+                    resolution["input_size_note"] = (
+                        "PaddleX Resize 阶段实际输出，位于归一化之前"
+                    )
             resolution["prediction_elapsed_ms"] = (perf_counter() - started_at) * 1000
             logger.info("DET模型调用耗时：%.3fms", resolution["prediction_elapsed_ms"])
 
@@ -884,6 +911,7 @@ def save_cycle_results(items, results, diagnostics, cycle, output_directory):
             "detection_batch_number": diagnostic["batch_number"],
             "detection_batch_elapsed_ms": diagnostic["detection_elapsed_ms"],
             "det_resolution": diagnostic["det_resolution"],
+            "det_resized_input": diagnostic["det_resized_input"],
             "recognition_batch_elapsed_ms": diagnostic["recognition_elapsed_ms"],
             "model_input": "model_input.png",
             "detection_regions": diagnostic["detection_regions"],
@@ -929,7 +957,7 @@ def save_cycle_results(items, results, diagnostics, cycle, output_directory):
         saved_images.append("model_input.png")
         saved_images.extend(
             result["ocr"][field_name]
-            for field_name in ("detection_image", "result_image")
+            for field_name in ("det_resized_input", "detection_image", "result_image")
             if result["ocr"][field_name]
         )
         logger.info("诊断图片：%s", "、".join(saved_images))
@@ -986,6 +1014,7 @@ def execute_debug_cycle(
             "batch_number": None,
             "detection_elapsed_ms": None,
             "det_resolution": None,
+            "det_resized_input": None,
             "recognition_elapsed_ms": None,
             "recognition_completed": False,
         }
@@ -1089,6 +1118,26 @@ def execute_debug_cycle(
                         "图片%03d：原始增强图%d×%d",
                         item["image_index"], enhanced.shape[1], enhanced.shape[0],
                     )
+
+                # 直接保存本次 PaddleX Resize 阶段输出的图片，避免二次缩放产生偏差。
+                if len(detection.last_resized_images) == len(batch_items):
+                    for item, diagnostic, resized_rgb in zip(
+                        batch_items, diagnostics[start_index:], detection.last_resized_images
+                    ):
+                        image_path = "det/det_resized_input.png"
+                        directory = output_directory / item["result_directory"]
+                        write_image(
+                            directory / image_path,
+                            cv2.cvtColor(resized_rgb, cv2.COLOR_RGB2BGR),
+                        )
+                        diagnostic["det_resized_input"] = image_path
+                        logger.info(
+                            "图片%03d：DET实际缩放图%d×%d，已保存%s",
+                            item["image_index"],
+                            resized_rgb.shape[1], resized_rgb.shape[0], image_path,
+                        )
+                else:
+                    logger.warning("本次未取得 PaddleX 实际缩放图，不生成替代图片。")
 
             # 保存检测框及其所属图片，保留增强图坐标。
             logger.info("\n【%s·DET第%d批】", group_name, event["batch_number"])
