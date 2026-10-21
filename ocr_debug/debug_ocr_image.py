@@ -24,7 +24,8 @@ from PIL import Image, ImageDraw, ImageFont
 DEFAULT_INPUT_PATH = Path(
     # r"D:\develop\my-projects\belt_ocr\images\miss4_rotated_180\1.bmp"
     # r"D:\develop\my-projects\belt_ocr\images\miss4\1.bmp"
-    r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150705353.bmp"
+    # r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150705353.bmp"    #2位粘连
+    r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150706071.bmp"
 )
 
 # DET 检测分辨率倍率；1.0 保持原始配置
@@ -1225,6 +1226,13 @@ def execute_debug_cycle(
         for item in items
     ]
     logger.info("\n【%s·周期】开始识别，输入%d张", group_name, len(items))
+
+    # 将第三方后处理生成的概率图写入本次调试输出目录。
+    probability_directory = (output_directory / "det_probability").resolve()
+    previous_probability_directory = os.environ.get("BELTVISION_DET_PROBABILITY_DIR")
+    os.environ["BELTVISION_DET_PROBABILITY_DIR"] = str(probability_directory)
+    logger.info("DET概率图保存目录：%s", probability_directory)
+
     cycle_started_at = perf_counter()
     results = []
     try:
@@ -1252,6 +1260,12 @@ def execute_debug_cycle(
             group_name, "待人工复核" if review_reason else "识别完成",
             cycle["elapsed_ms"],
         )
+    finally:
+        # 恢复本次调用之前的概率图输出目录设置。
+        if previous_probability_directory is None:
+            os.environ.pop("BELTVISION_DET_PROBABILITY_DIR", None)
+        else:
+            os.environ["BELTVISION_DET_PROBABILITY_DIR"] = previous_probability_directory
     save_cycle_results(items, results, diagnostics, cycle, output_directory)
 
 
