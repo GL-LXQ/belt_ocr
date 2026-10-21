@@ -43,7 +43,7 @@ def test_default_console_follows_actual_cycle_order(debug_cycle, capsys, monkeyp
                 / f"image_{identifier:03d}_{identifier:03d}"
             )
             assert (directory / "det/det_result.png").is_file()
-            saved_crop = debug.read_image(directory / "det/crop_01.png")
+            saved_crop = debug.read_image(directory / "det/first_det_crops/crop_01.png")
             saved_input = debug.read_image(directory / "cls/input_01.png")
             np.testing.assert_array_equal(saved_crop, image)
             np.testing.assert_array_equal(saved_input, image)
@@ -123,7 +123,7 @@ def test_default_console_follows_actual_cycle_order(debug_cycle, capsys, monkeyp
     for identifier in (1, 2):
         result = read_result(debug_cycle.output_directory, identifier)
         assert result["ocr"]["detection_image"] == "det/det_result.png"
-        assert result["ocr"]["det_crops"] == ["det/crop_01.png"]
+        assert result["ocr"]["det_crops"] == ["det/first_det_crops/crop_01.png"]
         assert result["ocr"]["cls_inputs"] == ["cls/input_01.png"]
 
 
@@ -158,7 +158,7 @@ def test_folder_batches_share_one_classification_log(debug_cycle, capsys):
     # 未选为分类候选的图片只保存 DET 裁剪图。
     for identifier in range(1, 25):
         result = read_result(debug_cycle.output_directory, identifier)
-        assert result["ocr"]["det_crops"] == ["det/crop_01.png"]
+        assert result["ocr"]["det_crops"] == ["det/first_det_crops/crop_01.png"]
         assert result["ocr"]["cls_inputs"] == (
             ["cls/input_01.png"] if identifier <= 2 else []
         )
@@ -285,7 +285,7 @@ def test_console_unknown_orientation_skips_recognition(debug_cycle, capsys, scen
         )
         assert (directory / "det/det_result.png").is_file()
         assert result["ocr"]["det_crops"] == (
-            [] if scenario == "no_boxes" else ["det/crop_01.png"]
+            [] if scenario == "no_boxes" else ["det/first_det_crops/crop_01.png"]
         )
         assert result["ocr"]["cls_inputs"] == (
             ["cls/input_01.png"] if scenario == "conflict" else []
@@ -320,7 +320,7 @@ def test_console_model_failure_is_not_orientation_review(debug_cycle, capsys):
             debug_cycle.output_directory
             / f"image_{identifier:03d}_{identifier:03d}"
         )
-        assert result["ocr"]["det_crops"] == ["det/crop_01.png"]
+        assert result["ocr"]["det_crops"] == ["det/first_det_crops/crop_01.png"]
         assert result["ocr"]["cls_inputs"] == ["cls/input_01.png"]
         np.testing.assert_array_equal(
             debug.read_image(directory / "cls/input_01.png"), image
@@ -428,12 +428,12 @@ def test_multiple_regions_keep_original_pixels_and_supplemental_sequence(
     directory = debug_cycle.output_directory / "image_001_001"
     result = read_result(debug_cycle.output_directory, 1)
     assert result["ocr"]["det_crops"] == [
-        f"det/crop_{crop_number:02d}.png" for crop_number in range(1, 6)
+        f"det/first_det_crops/crop_{crop_number:02d}.png" for crop_number in range(1, 6)
     ]
     assert result["ocr"]["cls_inputs"] == [
         f"cls/input_{input_number:02d}.png" for input_number in range(1, 5)
     ]
-    assert len(list((directory / "det").glob("crop_*.png"))) == 5
+    assert len(list((directory / "det/first_det_crops").glob("crop_*.png"))) == 5
     assert len(list((directory / "cls").glob("input_*.png"))) == 4
     for relative_path, region in zip(result["ocr"]["det_crops"], detected_regions):
         np.testing.assert_array_equal(
@@ -481,7 +481,7 @@ def test_repeated_run_clears_old_crops_and_inputs_in_chinese_directory(debug_cyc
     # 首次运行同一图片提供两个候选并保存完整调试文件。
     directory = output_directory / "image_001_001"
     assert first_summary["success"] == 1
-    assert (directory / "det/crop_02.png").is_file()
+    assert (directory / "det/first_det_crops/crop_02.png").is_file()
     assert (directory / "cls/input_02.png").is_file()
     assert (directory / "ocr_result.png").is_file()
 
@@ -494,11 +494,11 @@ def test_repeated_run_clears_old_crops_and_inputs_in_chinese_directory(debug_cyc
     )
     result = read_result(output_directory, 1)
     assert second_summary["review_required"] == 1
-    assert result["ocr"]["det_crops"] == ["det/crop_01.png"]
+    assert result["ocr"]["det_crops"] == ["det/first_det_crops/crop_01.png"]
     assert result["ocr"]["cls_inputs"] == []
     assert (directory / "det/det_result.png").is_file()
-    assert (directory / "det/crop_01.png").is_file()
-    assert not (directory / "det/crop_02.png").exists()
+    assert (directory / "det/first_det_crops/crop_01.png").is_file()
+    assert not (directory / "det/first_det_crops/crop_02.png").exists()
     assert not (directory / "cls").exists()
     assert (directory / "ocr_result.png").is_file()
     assert len(models.detection_calls) == 2

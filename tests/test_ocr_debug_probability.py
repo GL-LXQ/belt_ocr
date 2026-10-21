@@ -419,9 +419,16 @@ def test_two_stage_debug_artifacts_and_real_probability_sources(
         assert information["first"]["box_count"] == (2 if image_index == 1 else 0)
         assert not information["second"]["deduplication_applied"]
         assert not (directory / "det/det_result.png").exists()
+        assert result["ocr"]["det_crops"] == [
+            f"det/second_det_crops/crop_{number:02d}.png"
+            for number in range(1, crop_count * 2 + 1)
+        ]
+        assert all((directory / path).is_file() for path in result["ocr"]["det_crops"])
         for filename in (
-            "first_det.png", "first_det_boxes.json", "x_groups.png",
-            "crop_plan.png", "final_det.png", "final_det_boxes.json",
+            "first_det_result.png", "first_det_boxes.json", "group_result.png",
+            "second_det_crop_bounds.png",
+            "second_det_mapped_result.png",
+            "second_det_mapped_boxes.json",
         ):
             assert (directory / "det" / filename).is_file()
 
@@ -431,6 +438,9 @@ def test_two_stage_debug_artifacts_and_real_probability_sources(
             assert crop["source_image_index"] == image_index
             assert crop["cycle_image_index"] == image_index - 1
             assert crop["height"] == 100
+            group_directory = f"det/second_det_groups/group_{crop_index + 1:02d}"
+            assert crop["input_image"] == f"{group_directory}/input.png"
+            assert crop["detection_image"] == f"{group_directory}/det_result.png"
             np.testing.assert_array_equal(
                 debug.read_image(directory / crop["input_image"]),
                 enhanced[:, crop["crop_x1"]:crop["crop_x2"]],
@@ -447,8 +457,18 @@ def test_two_stage_debug_artifacts_and_real_probability_sources(
                 )
 
         # 两阶段概率文件均来自真实后处理，按各自原图和裁剪阶段归档。
-        for stage in [information["first"], *information["crops"]]:
+        for stage_index, stage in enumerate(
+            [information["first"], *information["crops"]]
+        ):
             assert len(stage["probability_files"]) == 6
+            expected_directory = (
+                "det/probability/first_det" if stage_index == 0
+                else f"det/probability/second_det/group_{stage_index:02d}"
+            )
+            assert all(
+                Path(path).parent.as_posix() == expected_directory
+                for path in stage["probability_files"]
+            )
             probability_path = next(
                 path for path in stage["probability_files"] if path.endswith(".npy")
             )
@@ -457,7 +477,7 @@ def test_two_stage_debug_artifacts_and_real_probability_sources(
                 environment.probability_maps[image_index - 1],
             )
         final = json.loads(
-            (directory / "det/final_det_boxes.json").read_text(encoding="utf-8")
+            (directory / "det/second_det_mapped_boxes.json").read_text(encoding="utf-8")
         )
         assert final["final_boxes"] == information["second"]["final_boxes"]
         assert [record["polygon"] for record in final["final_boxes"]] == [
@@ -498,8 +518,8 @@ def test_two_stage_debug_retains_first_pass_on_second_failure(probability_enviro
     assert information["first"]["status"] == "success"
     assert information["second"]["status"] == "failed"
     assert information["crops"][0]["status"] == "failed"
-    assert (directory / "det/first_det.png").is_file()
-    assert (directory / "det/region_01_input.png").is_file()
-    assert not (directory / "det/final_det.png").exists()
+    assert (directory / "det/first_det_result.png").is_file()
+    assert (directory / "det/second_det_groups/group_01/input.png").is_file()
+    assert not (directory / "det/second_det_mapped_result.png").exists()
     assert not environment.classification_calls
     assert not environment.recognition_calls

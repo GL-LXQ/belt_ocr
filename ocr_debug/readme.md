@@ -1,0 +1,66 @@
+# OCR 调试输出说明
+
+在项目根目录运行：
+
+```powershell
+uv run python ocr_debug/debug_ocr_image.py
+```
+
+默认读取脚本顶部的 `DEFAULT_INPUT_PATH`，启用两阶段 DET，输出到 `ocr_debug/output/scale_1_0/`（目录名随 `DEFAULT_DET_SCALE` 变化）。可用 `--input` 指定图片或同一条皮带的图片文件夹，用 `--output` 指定输出目录，用 `--no-two-stage-det` 对照单次检测。再次运行会清理所选输出目录中的旧调试结果。
+
+## 输出根目录
+
+| 文件或目录 | 用途 |
+|---|---|
+| `summary.json` | 本次所有图片的状态、批次和耗时汇总。 |
+| `debug.log` | 本次完整调试日志。 |
+| `image_001_图片名/` | 单张图片的全部处理结果，以下路径均相对于此目录。 |
+| `det_probability/` | 概率导出的临时目录；两阶段正常输出归档到逐图 `det/probability/`，无法确认归属的文件保留在这里。单次模式的概率图也保存在这里。 |
+
+## 逐图预处理与识别结果
+
+| 文件或目录 | 用途 |
+|---|---|
+| `00_original.png` | 原始图片。 |
+| `01_roi.png` | ROI 裁剪后的图片。 |
+| `02_no_text_filter.png` | 无字帧初筛标注。 |
+| `03_edge_filter.png` | 边缘文字初筛标注。 |
+| `04_*.png`、`05_*.png` 等 | 各项已启用的增强步骤，按执行顺序编号。 |
+| `model_input.png` | 预处理完成后交给 OCR 后端的完整增强图，也是第一次 DET 的接口输入。 |
+| `cls/input_XX.png` | 实际送入方向分类模型的文字裁剪图，补判继续编号；未执行时不生成。 |
+| `ocr_result.png` | 在原始图片上标出的最终 OCR 结果。 |
+| `result.json` | 本图状态、文字、坐标、方向、耗时、裁剪依据和各产物的相对路径。 |
+
+## 两阶段检测：`det/`
+
+| 文件或目录 | 用途 |
+|---|---|
+| `first_det_resized_input.png` | 第一次 DET 经批次补边及 PaddleX 缩放后的图片，位于归一化之前；可能与 `model_input.png` 相同。 |
+| `first_det_result.png` | 第一次检测框绘制在完整增强图上的结果，用于粗定位。 |
+| `first_det_boxes.json` | 第一次检测返回的全部四边形坐标。 |
+| `group_result.png` | 横向分组结果：绿色为初步文字组，橙色为最终裁剪组。 |
+| `second_det_crop_bounds.png` | 完整增强图上的实际裁剪边界，包含左右边距。 |
+| `second_det_groups/group_XX/input.png` | 该组实际送入第二次 DET 的裁剪图，只裁 X 轴，保留完整高度。 |
+| `second_det_groups/group_XX/resized_input.png` | 该组经 PaddleX 缩放后、归一化前的图片。 |
+| `second_det_groups/group_XX/det_result.png` | 第二次检测框绘制在该组裁剪图上的结果。 |
+| `second_det_mapped_result.png` | 各组的第二次检测框还原坐标后，汇总绘制在完整增强图上的结果。 |
+| `second_det_mapped_boxes.json` | 第二次检测的原始框、还原框、最终有效框及来源组索引。 |
+| `second_det_crops/crop_XX.png` | 最终文字框的逐框裁剪图，供 CLS、REC 使用；尚未按 CLS 结果做 180° 矫正。 |
+
+`group_XX` 编号表示最终裁剪组，`crop_XX` 编号表示本图的最终文字框，两者独立编号。JSON 中的 `crop_index` 从 0 开始，对应文件中的 `group_01`、`group_02` 等。
+
+首次零框时使用完整增强图重检。首次完全漏掉远处文字组时，安全边距不能保证找回，排查时结合裁剪边界和实际输入图查看。
+
+## 概率图：`det/probability/`
+
+第一次保存在 `first_det/`，第二次按组保存在 `second_det/group_XX/`。每个目录包含：
+
+| 文件 | 用途 |
+|---|---|
+| `det_probability.npy` | 模型输出的原始浮点概率图。 |
+| `det_probability.png` | 概率热力图。 |
+| `det_binary_0.25.png` 等 | 按 0.25、0.30、0.35、0.40 阈值生成的二值图，不代表本次模型实际采用的阈值。 |
+
+缩放图仅在取得真实 PaddleX 输出时保存。概率导出依赖本机 PaddleX 的临时研发修改；正式部署前需恢复官方源码或移除无条件写盘逻辑。
+
+单次检测模式使用 `det/det_result.png`、`det/det_resized_input.png` 和 `det/first_det_crops/crop_XX.png`，不生成两阶段分组产物。

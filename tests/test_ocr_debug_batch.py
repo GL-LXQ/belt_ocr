@@ -268,7 +268,7 @@ def test_cycle_order_and_results(setup_debug, count):
 
         # 裁剪图和分类图分别引用当前图片目录中的实际文件。
         assert result["ocr"]["detection_image"] == "det/det_result.png"
-        assert result["ocr"]["det_crops"] == ["det/crop_01.png"]
+        assert result["ocr"]["det_crops"] == ["det/first_det_crops/crop_01.png"]
         input_count = 2 if count == 1 else int(identifier <= 2)
         assert result["ocr"]["cls_inputs"] == [
             f"cls/input_{input_number:02d}.png"
@@ -279,7 +279,7 @@ def test_cycle_order_and_results(setup_debug, count):
         # 模拟后端直接使用模型输入作为裁剪图，保存时不得改动像素。
         model_input = debug.read_image(directory / "model_input.png")
         np.testing.assert_array_equal(
-            debug.read_image(directory / "det/crop_01.png"), model_input
+            debug.read_image(directory / "det/first_det_crops/crop_01.png"), model_input
         )
         for input_name in result["ocr"]["cls_inputs"]:
             np.testing.assert_array_equal(
@@ -319,7 +319,7 @@ def test_failed_cycle_preserves_completed_diagnostics(setup_debug, fail_at):
 
         # 只为完成检测的图片保存裁剪图，故障前没有执行分类。
         assert result["ocr"]["det_crops"] == (
-            ["det/crop_01.png"] if identifier <= completed_images else []
+            ["det/first_det_crops/crop_01.png"] if identifier <= completed_images else []
         )
         assert result["ocr"]["cls_inputs"] == []
 
@@ -405,7 +405,7 @@ def test_unknown_direction_is_review_and_next_request_is_independent(setup_debug
 
     # 方向未知时仍保留检测图和本次已经提交的分类输入图。
     directory = output / "image_001_001"
-    assert result["ocr"]["det_crops"] == ["det/crop_01.png"]
+    assert result["ocr"]["det_crops"] == ["det/first_det_crops/crop_01.png"]
     assert result["ocr"]["cls_inputs"] == [
         "cls/input_01.png", "cls/input_02.png"
     ]

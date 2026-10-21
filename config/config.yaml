@@ -105,7 +105,7 @@ roi:
 
 # OCR 前的图像增强
 preprocess:
-  enabled: false    # 是否开启图像增强
+  enabled: true    # 是否开启图像增强
   # 各步骤中的 enabled=false 表示跳过该步。
   steps:
   - type: tophat

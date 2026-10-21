@@ -27,9 +27,9 @@ DEFAULT_INPUT_PATH = Path(
     # r"D:\develop\my-projects\belt_ocr\images\miss4\1.bmp"
     # r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150705353.bmp"    #2位粘连
     # r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150706972.bmp"    #2位粘连
-    # r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150708075.bmp"    #2位被截断
+    r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150708075.bmp"    #2位被截断
     # r"D:\develop\my-projects\belt_ocr\images\crop_without_left_code\Image_20261017150708075_x_only.bmp"
-    r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150706960.bmp"
+    # r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150706960.bmp"
 )
 
 # DET 检测分辨率倍率；1.0 保持原始配置
@@ -1044,17 +1044,20 @@ def save_two_stage_diagnostics(
             directory = output_directory / item["result_directory"]
             information = diagnostics[image_index].setdefault("two_stage_det", {})
             if event["pass_name"] == "first":
-                prefix = "first"
+                probability_directory = directory / "det" / "probability" / "first_det"
                 information["first"] = {"status": "running"}
                 information["second"] = {"status": "not_started"}
             else:
-                prefix = f'region_{event["crop_index"] + 1:02d}'
+                prefix = f'group_{event["crop_index"] + 1:02d}'
+                probability_directory = (
+                    directory / "det" / "probability" / "second_det" / prefix
+                )
                 crop = information["crops"][event["crop_index"]]
                 crop["status"] = "running"
-                crop["input_image"] = f"det/{prefix}_input.png"
+                crop["input_image"] = f"det/second_det_groups/{prefix}/input.png"
                 write_image(directory / crop["input_image"], event["images"][position])
                 information["second"]["status"] = "running"
-            targets.append(directory / "det" / f"{prefix}_probability")
+            targets.append(probability_directory)
         detection.probability_targets = targets
         detection.probability_directory = output_directory / "det_probability"
         return
@@ -1071,7 +1074,7 @@ def save_two_stage_diagnostics(
                 canvas = item["_ocr_context"]["model_input"].copy()
             else:
                 record = information["crops"][event["crop_index"]]
-                prefix = f'region_{event["crop_index"] + 1:02d}'
+                prefix = f'group_{event["crop_index"] + 1:02d}'
                 enhanced = item["_ocr_context"]["model_input"]
                 canvas = enhanced[:, record["crop_x1"]:record["crop_x2"]].copy()
                 information["second"]["status"] = event["status"]
@@ -1098,7 +1101,10 @@ def save_two_stage_diagnostics(
 
             # 保存 PaddleX 实际缩放图，不生成替代图片。
             if len(detection.last_resized_images) == len(event["image_indices"]):
-                resized_path = f"det/{prefix}_resized_input.png"
+                resized_path = (
+                    "det/first_det_resized_input.png" if event["pass_name"] == "first"
+                    else f"det/second_det_groups/{prefix}/resized_input.png"
+                )
                 write_image(
                     directory / resized_path,
                     cv2.cvtColor(
@@ -1121,7 +1127,10 @@ def save_two_stage_diagnostics(
             )
             for polygon in polygons:
                 cv2.polylines(canvas, [polygon.astype(np.int32)], True, (0, 0, 255), 1)
-            record["detection_image"] = f"det/{prefix}_det.png"
+            record["detection_image"] = (
+                "det/first_det_result.png" if event["pass_name"] == "first"
+                else f"det/second_det_groups/{prefix}/det_result.png"
+            )
             write_image(directory / record["detection_image"], canvas)
             if prefix == "first":
                 record["boxes_file"] = "det/first_det_boxes.json"
@@ -1157,7 +1166,7 @@ def save_two_stage_diagnostics(
                 left, right = math.floor(group["x_min"]), math.ceil(group["x_max"])
                 cv2.line(canvas, (left, height), (right, height), color, 3)
                 cv2.putText(canvas, str(number), (left, height - 3), 0, 0.5, color, 1)
-        information["groups_image"] = "det/x_groups.png"
+        information["groups_image"] = "det/group_result.png"
         write_image(directory / information["groups_image"], canvas)
 
         # 按生产核心给出的边界绘制实际裁剪计划。
@@ -1172,7 +1181,7 @@ def save_two_stage_diagnostics(
                 (0, 128, 255),
                 2,
             )
-        information["crop_plan_image"] = "det/crop_plan.png"
+        information["crop_plan_image"] = "det/second_det_crop_bounds.png"
         write_image(directory / information["crop_plan_image"], canvas)
         return
 
@@ -1182,7 +1191,7 @@ def save_two_stage_diagnostics(
         crop["elapsed_ms"] for crop in information["crops"]
     )
     information["second"]["timing_scope"] = "image_crop_calls"
-    information["final_boxes_file"] = "det/final_det_boxes.json"
+    information["final_boxes_file"] = "det/second_det_mapped_boxes.json"
     (directory / information["final_boxes_file"]).write_text(
         json.dumps(
             {
@@ -1199,7 +1208,7 @@ def save_two_stage_diagnostics(
     for record in event["summary"]["final_boxes"]:
         polygon = np.asarray(record["polygon"], dtype=np.int32)
         cv2.polylines(canvas, [polygon], True, (0, 0, 255), 1)
-    information["final_image"] = "det/final_det.png"
+    information["final_image"] = "det/second_det_mapped_result.png"
     write_image(directory / information["final_image"], canvas)
     diagnostics[image_index]["detection_image"] = information["final_image"]
 
@@ -1399,9 +1408,13 @@ def execute_debug_cycle(
                     "line_index": region.line_index,
                 })
 
-                # 直接保存 DET 已生成的文字裁剪图。
+                # 按检测阶段归档最终文字框裁剪图。
+                crop_directory_name = (
+                    "second_det_crops" if event.get("two_stage_det_enabled", False)
+                    else "first_det_crops"
+                )
                 crop_number = len(diagnostic["det_crops"]) + 1
-                crop_path = f"det/crop_{crop_number:02d}.png"
+                crop_path = f"det/{crop_directory_name}/crop_{crop_number:02d}.png"
                 item = items[region.image_index]
                 directory = output_directory / item["result_directory"]
                 write_image(directory / crop_path, region.image)
