@@ -200,8 +200,8 @@ class PaddleOCRBackend:
                                      borderMode=cv2.BORDER_REPLICATE, flags=cv2.INTER_CUBIC)
         if warped.size == 0:
             return None
-        if warped.shape[0] / warped.shape[1] >= 1.5:
-            warped = np.rot90(warped)
+        # if warped.shape[0] / warped.shape[1] >= 1.5:
+        #     warped = np.rot90(warped)
         return warped
 
     @staticmethod

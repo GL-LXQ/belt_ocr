@@ -28,7 +28,7 @@ DEFAULT_INPUT_PATH = Path(
 )
 
 # DET 检测分辨率倍率；1.0 保持原始配置
-DEFAULT_DET_SCALE = 1.5
+DEFAULT_DET_SCALE = 2.0
 
 # 从脚本位置确定项目根目录，保证从任意工作目录启动都能导入项目代码。
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
