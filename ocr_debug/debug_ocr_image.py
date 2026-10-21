@@ -25,7 +25,10 @@ DEFAULT_INPUT_PATH = Path(
     # r"D:\develop\my-projects\belt_ocr\images\miss4_rotated_180\1.bmp"
     # r"D:\develop\my-projects\belt_ocr\images\miss4\1.bmp"
     # r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150705353.bmp"    #2位粘连
-    r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150706071.bmp"
+    # r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150706972.bmp"    #2位粘连
+    # r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150708075.bmp"    #2位被截断
+    # r"D:\develop\my-projects\belt_ocr\images\crop_without_left_code\Image_20261017150708075_x_only.bmp"
+    r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150706960.bmp"
 )
 
 # DET 检测分辨率倍率；1.0 保持原始配置
