@@ -305,7 +305,7 @@ class PaddleOCRBackend:
                 })
             raise
 
-        # 记录模型调用耗时和第一次可用检测结果的返回时刻。
+        # 记录模型调用耗时和第一次检测框解析完成的时刻。
         if timing is not None:
             pass_name = (detection_context or {}).get("pass_name", "first")
             elapsed_field = f"{pass_name}_detection_elapsed_ms"
@@ -520,7 +520,7 @@ class PaddleOCRBackend:
                             "box_index": candidate["box_index"],
                         })
 
-            # 在本图最终文字区域就绪时记录边界。
+            # 在本图最终文字裁剪完成后、诊断保存前记录边界。
             if timing is not None:
                 timing["final_regions_ready_at"] = perf_counter()
 
@@ -1002,7 +1002,7 @@ class PaddleOCRBackend:
                         recognition_started_at - cycle_timing["all_detection_ready_at"]
                     ) * 1000
 
-                # 两阶段模式增加批次累计和周期连续时间。
+                # 从首批检测框解析完成时刻计算周期连续时间。
                 if self._two_stage_det_enabled:
                     timing_summary["intermediate_elapsed_ms"] = intermediate_elapsed_ms
                     first_detection_elapsed_ms = None

@@ -142,6 +142,7 @@ def test_two_stage_console_counts_and_json(debug_cycle, capsys, image_count, ver
         verbose=verbose,
     )
     console = capsys.readouterr().err
+    assert "正式组" not in console
     batch_count = (image_count + 1) // 2
     assert f"两阶段 DET · 第{batch_count}/{batch_count}批" in console
     assert console.count("X轴聚合：生成") == batch_count
@@ -167,6 +168,22 @@ def test_two_stage_console_counts_and_json(debug_cycle, capsys, image_count, ver
         sum(record["intermediate_elapsed_ms"] for record in batches)
     )
     assert sum(record["crop_count"] for record in batches) == image_count
+
+    # 核对显示名称直接使用 JSON 中的耗时，数值只保留三位小数。
+    assert "起点：第一次DET检测框解析完成" in console
+    assert "终点：第二次DET最终文字裁剪完成" in console
+    assert "包含：X轴聚合、裁剪、第二次DET及区间内诊断保存" in console
+    for field_name, label in (
+        ("intermediate_elapsed_ms", "首次DET框解析完成 → 最终文字裁剪完成（各批累计）"),
+        ("detection_to_recognition_elapsed_ms", "全部文字裁剪完成 → 首次REC模型调用"),
+        ("first_detection_to_recognition_elapsed_ms", "周期首批DET框解析完成 → 首次REC模型调用"),
+    ):
+        assert f"{label}：{cycle[field_name]:.3f}ms" in console
+    for batch in batches:
+        assert f'中间处理耗时：{batch["intermediate_elapsed_ms"]:.3f}ms' in console
+    assert "第一次DET返回 →" not in console and "全部DET就绪 →" not in console
+
+    # 逐图文件继续保留共享 DET 批次和裁剪调用耗时。
     for image_index in range(1, image_count + 1):
         result = read_result(debug_cycle.output_directory, image_index)["ocr"]
         batch = batches[result["detection_batch_number"] - 1]
@@ -217,6 +234,8 @@ def test_two_stage_console_boundaries(debug_cycle, monkeypatch, capsys, scenario
         assert cycle["recognition_started"] is True
     else:
         assert "未进入 REC" in console
+        assert "全部文字裁剪完成 → 首次REC模型调用：未进入 REC" in console
+        assert "周期首批DET框解析完成 → 首次REC模型调用：未进入 REC" in console
         assert cycle["detection_to_recognition_elapsed_ms"] is None
         assert cycle["first_detection_to_recognition_elapsed_ms"] is None
         assert not debug_cycle.models.recognition_calls

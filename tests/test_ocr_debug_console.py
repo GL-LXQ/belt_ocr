@@ -74,7 +74,7 @@ def test_default_console_follows_actual_cycle_order(debug_cycle, capsys, monkeyp
     )
     captured = capsys.readouterr()
     console = captured.err
-    assert "正式组·" not in console
+    assert "正式组" not in console
     log = (debug_cycle.output_directory / "debug.log").read_text(encoding="utf-8")
 
     # 两张图片先完成准备，再执行一次正式组周期。
@@ -111,6 +111,9 @@ def test_default_console_follows_actual_cycle_order(debug_cycle, capsys, monkeyp
     assert "result.json" in log and "summary.json" in console
     assert "已保存 cls/" not in console and "原始文字1" not in console
     assert "debug.log" in console
+    assert "中间处理耗时" not in console
+    assert "周期首批DET框解析完成" not in console
+    assert "second_detection_elapsed_ms" not in summary["batches"][0]
     assert "'raw_lines':" not in console and '"images": [' not in console
     assert captured.out == ""
     assert summary["success"] == 2
@@ -363,13 +366,15 @@ def test_console_groups_and_postprocessed_results_are_distinct(
         "【REC第1批】",
         "【图片002·后处理】",
         "有效文字：0条",
-        "【仅调试组·单次 DET · 第1/1批】",
-        "【仅调试组·CLS第1轮】",
-        "【仅调试组·REC第1批】",
+        "【初筛淘汰图片 · 单次 DET · 第1/1批】",
+        "【初筛淘汰图片 · CLS第1轮】",
+        "【初筛淘汰图片 · REC第1批】",
     ])
     assert "BELT002" in log and "BELT001" in log
-    assert "正式生产不会送入OCR" in log
-    assert "仅调试组" in console
+    assert "图片初筛淘汰，单独执行调试OCR" in log
+    assert "初筛淘汰调试图片：2张" in console
+    assert "正常OCR图片：2张" in console
+    assert "正式组" not in console and "正式组" not in log
     assert summary["formal_qualified_count"] == summary["diagnostic_image_count"] == 2
     result = read_result(debug_cycle.output_directory, 2)
     assert result["ocr"]["raw_lines"][0]["text"] == "BELT002"
