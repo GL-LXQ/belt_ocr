@@ -114,6 +114,11 @@ class PaddleOCRBackend:
         self._det_crop_group_gap_px = configuration.det_crop_group_gap_px
         self._det_crop_margin_px = configuration.det_crop_margin_px
 
+        # 保存当前图片批次内的裁剪去重配置。
+        self._det_crop_dedup_enabled = configuration.det_crop_dedup_enabled
+        self._det_crop_dedup_width_ratio = configuration.det_crop_dedup_width_ratio
+        self._det_crop_dedup_keep_count = configuration.det_crop_dedup_keep_count
+
         self._edge_margin_px = edge_margin_px
         self._orientation_confidence_threshold = (
             configuration.orientation_confidence_threshold
@@ -239,6 +244,7 @@ class PaddleOCRBackend:
         diagnostic_callback: Callable[[dict], None] | None = None,
         detection_context: dict | None = None,
         timing: dict | None = None,
+        scores_by_image: list[list[float] | None] | None = None,
     ) -> list[list[np.ndarray]]:
         """按现有补边和批大小检测图片，仅返回原始四边形。
 
@@ -247,6 +253,7 @@ class PaddleOCRBackend:
             diagnostic_callback: 接收两阶段检测输入、结果和失败状态的回调。
             detection_context: 检测阶段、原图索引及裁剪区域编号。
             timing: 接收本批模型调用耗时和第一次结果返回时间。
+            scores_by_image: 可选接收与原始框顺序对应的 DET 分数，无效时为 None。
 
         Returns:
             list[list[np.ndarray]]: 与输入图片一一对应的未排序四边形。
@@ -287,13 +294,30 @@ class PaddleOCRBackend:
                 )
 
             # 校验模型返回的原始坐标，保留每张图片的全部检测框。
-            polygons_by_image = [
-                [
+            polygons_by_image = []
+            for result in detection_results:
+                payload = self._payload_from_result(result)
+                polygons = [
                     self._ordered_polygon(polygon)
-                    for polygon in self._payload_from_result(result).get("dt_polys", [])
+                    for polygon in payload.get("dt_polys", [])
                 ]
-                for result in detection_results
-            ]
+                polygons_by_image.append(polygons)
+
+                # 仅在请求分数时读取原始数组，保留与检测框相同的顺序。
+                if scores_by_image is not None:
+                    scores = None
+                    try:
+                        raw_scores = np.asarray(payload.get("dt_scores"))
+                        if (
+                            raw_scores.shape == (len(polygons),)
+                            and raw_scores.dtype.kind in "fiu"
+                            and np.isfinite(raw_scores).all()
+                            and ((raw_scores >= 0) & (raw_scores <= 1)).all()
+                        ):
+                            scores = raw_scores.astype(float).tolist()
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+                    scores_by_image.append(scores)
         except Exception as exception:
             if diagnostic_callback is not None:
                 diagnostic_callback({
@@ -418,6 +442,210 @@ class PaddleOCRBackend:
             },
         }
 
+    def _collect_detection_crop_candidates(
+        self,
+        plans: list[dict],
+        scores_by_image: list[list[float] | None],
+        image_widths: list[int],
+    ) -> list[dict]:
+        """整理完整裁剪组的原始宽度、边界完整性和检测分数。
+
+        Args:
+            plans: 当前批次按原图顺序保存的两层裁剪计划。
+            scores_by_image: 与各图原始框一一对应的有效分数或 None。
+            image_widths: 各图未补边的实际宽度。
+
+        Returns:
+            list[dict]: 按图片和裁剪编号排列的候选，包含宽度组合和选优依据。
+        """
+        candidates = []
+        for plan, scores, image_width in zip(plans, scores_by_image, image_widths):
+            for crop in plan["crops"]:
+                # 使用原始框索引找回当前裁剪内从左到右的第一层组。
+                box_indices = set(crop["first_box_indices"])
+                initial_groups = [
+                    group for group in plan["initial_groups"]
+                    if group["first_box_indices"][0] in box_indices
+                ]
+                group_widths = [
+                    group["x_max"] - group["x_min"] for group in initial_groups
+                ]
+
+                # 按第一层组计算中位数，取其中最低值作为候选检测分数。
+                group_scores = None
+                if scores is not None and initial_groups:
+                    group_scores = [
+                        float(np.median([
+                            scores[index] for index in group["first_box_indices"]
+                        ]))
+                        for group in initial_groups
+                    ]
+
+                # 记录第二层合并后的原始总宽度。
+                raw_width = None
+                full_margin = False
+                if initial_groups:
+                    left = initial_groups[0]["x_min"]
+                    right = initial_groups[-1]["x_max"]
+                    raw_width = right - left
+
+                    # 检查两侧能否完整扩充配置边距。
+                    full_margin = (
+                        math.floor(left) - self._det_crop_margin_px >= 0
+                        and math.ceil(right) + self._det_crop_margin_px <= image_width
+                    )
+
+                # 保留候选来源和逐层检测分数。
+                candidates.append({
+                    "image_index": crop["cycle_image_index"],
+                    "crop_index": crop["crop_index"],
+                    "raw_width": raw_width,
+                    "initial_group_widths": group_widths,
+                    "full_margin": full_margin,
+                    "initial_group_scores": group_scores,
+                    "detection_score": min(group_scores) if group_scores else None,
+                    "full_image_fallback": plan["full_image_fallback"],
+                })
+        return candidates
+
+    def _are_detection_crops_similar(self, candidate: dict, member: dict) -> bool:
+        """比较不同图片候选的原始总宽度和从左到右的第一层宽度。"""
+        # 同图、整图兜底和只有一个内部组的候选不参与归类。
+        if (
+            candidate["image_index"] == member["image_index"]
+            or len(candidate["initial_group_widths"]) < 2
+            or len(member["initial_group_widths"]) < 2
+        ):
+            return False
+
+        # 比较第二层合并后的原始总宽度。
+        maximum_width = max(candidate["raw_width"], member["raw_width"])
+        if maximum_width <= 0 or (
+            abs(candidate["raw_width"] - member["raw_width"]) / maximum_width
+            > self._det_crop_dedup_width_ratio
+        ):
+            return False
+
+        # 比较候选各自包含的第一层组数。
+        if (
+            len(candidate["initial_group_widths"])
+            != len(member["initial_group_widths"])
+        ):
+            return False
+
+        # 逐项比较对应宽度，零宽组保守保留。
+        for candidate_width, member_width in zip(
+            candidate["initial_group_widths"], member["initial_group_widths"]
+        ):
+            if min(candidate_width, member_width) <= 0 or (
+                abs(candidate_width - member_width) / max(candidate_width, member_width)
+                > self._det_crop_dedup_width_ratio
+            ):
+                return False
+        return True
+
+    def _select_detection_crops(
+        self,
+        candidates: list[dict],
+        batch_number: int,
+        diagnostic_callback: Callable[[dict], None] | None,
+    ) -> set[tuple[int, int]]:
+        """按全部成员相似归类，依次按完整性、检测分数和图片顺序选优。
+
+        Args:
+            candidates: 当前批次的完整第二层候选及其选优依据。
+            batch_number: 当前 DET 图片批次编号。
+            diagnostic_callback: 可选接收归类、保留结果及选择原因的回调。
+
+        Returns:
+            set[tuple[int, int]]: 保留候选的周期图片索引和原始裁剪编号。
+        """
+        # 新候选必须与类内全部成员相似，包括后续被淘汰的成员。
+        similar_classes = []
+        for candidate in candidates:
+            for members in similar_classes:
+                if all(
+                    self._are_detection_crops_similar(candidate, member)
+                    for member in members
+                ):
+                    members.append(candidate)
+                    break
+            else:
+                similar_classes.append([candidate])
+
+        # 任一成员分数无效时，全类跳过分数比较。
+        retained = set()
+        class_diagnostics = [] if diagnostic_callback is not None else None
+        for members in similar_classes:
+            compare_scores = all(
+                member["detection_score"] is not None for member in members
+            )
+
+            # 完整性优先，同等完整性按有效分数和原图顺序排序。
+            ranked = sorted(
+                members,
+                key=lambda member: (
+                    not member["full_margin"],
+                    -member["detection_score"] if compare_scores else 0,
+                    member["image_index"],
+                    member["crop_index"],
+                ),
+            )
+
+            # 每类保留配置数量的完整裁剪区域。
+            selected = ranked[:self._det_crop_dedup_keep_count]
+            retained.update(
+                (member["image_index"], member["crop_index"]) for member in selected
+            )
+
+            # 仅在诊断开启时整理每个保留候选相对淘汰候选的选择原因。
+            if class_diagnostics is not None:
+                discarded = ranked[self._det_crop_dedup_keep_count:]
+                records = []
+                for member in members:
+                    kept = (member["image_index"], member["crop_index"]) in retained
+                    if not kept:
+                        reason = "相似类别内排序未进入保留名额"
+                    elif member["full_image_fallback"]:
+                        reason = "第一次 DET 零框，整图兜底保留"
+                    elif len(member["initial_group_widths"]) < 2:
+                        reason = "单个内部文字组，保守保留"
+                    elif len(members) == 1:
+                        reason = "没有明确相似的其他图片候选"
+                    elif not discarded:
+                        reason = "类别候选数量未超过保留数量"
+                    elif member["full_margin"] != discarded[0]["full_margin"]:
+                        reason = "裁剪左右边距完整"
+                    elif compare_scores and (
+                        member["detection_score"] != discarded[0]["detection_score"]
+                    ):
+                        reason = "最低第一层组 DET 分数中位数较高"
+                    else:
+                        reason = "原始图片顺序优先"
+                    records.append({
+                        **member,
+                        "retained": kept,
+                        "reason": reason,
+                    })
+                class_diagnostics.append({
+                    "confidence_comparison_used": compare_scores,
+                    "candidates": records,
+                })
+
+        # 向诊断回调交付批内裁剪数量和选择结果。
+        if diagnostic_callback is not None:
+            diagnostic_callback({
+                "stage": "detection_crop_deduplication",
+                "batch_number": batch_number,
+                "candidate_count": len(candidates),
+                "retained_count": len(retained),
+                "discarded_count": len(candidates) - len(retained),
+                "width_ratio": self._det_crop_dedup_width_ratio,
+                "keep_count": self._det_crop_dedup_keep_count,
+                "classes": class_diagnostics,
+            })
+        return retained
+
     def _detect_two_stage_regions(
         self,
         images: list[np.ndarray],
@@ -425,7 +653,7 @@ class PaddleOCRBackend:
         diagnostic_callback: Callable[[dict], None] | None,
         timing: dict | None = None,
     ) -> list[TextRegion]:
-        """粗定位后逐张裁图重新检测，汇总最终文字区域。
+        """按批收集和筛选裁剪计划，再逐张重检并汇总最终文字区域。
 
         Args:
             images: 当前批次的原始增强图片。
@@ -436,12 +664,14 @@ class PaddleOCRBackend:
         Returns:
             list[TextRegion]: 第二次检测还原并排序后的有效文字区域。
         """
-        # 第一次检测沿用现有批量补边，仅取得原始四边形。
+        # 第一次检测沿用现有批量补边，去重开启时同时读取检测分数。
         batch_number = batch_start // self._image_batch_size + 1
+        scores_by_image = [] if self._det_crop_dedup_enabled else None
         polygons_by_image = self._detect_polygons(
             images,
             diagnostic_callback=diagnostic_callback,
             timing=timing,
+            scores_by_image=scores_by_image,
             detection_context={
                 "pass_name": "first",
                 "batch_number": batch_number,
@@ -450,11 +680,13 @@ class PaddleOCRBackend:
         )
         # 标记后续横向聚合和裁剪检测所属阶段。
         regions = []
+        plans = []
         if timing is not None:
             timing["failure_stage"] = "第二次 DET"
         for image_index, (image, polygons) in enumerate(zip(images, polygons_by_image)):
             cycle_image_index = batch_start + image_index
             plan = self._plan_detection_crops(polygons, image.shape[1])
+            plans.append(plan)
 
             # 为每张裁剪图保留原图索引和实际宽高。
             for crop_index, crop in enumerate(plan["crops"]):
@@ -471,9 +703,27 @@ class PaddleOCRBackend:
                     "plan": plan,
                 })
 
+        # 收齐当前图片批次的计划，再筛选完整第二层裁剪区域。
+        retained = None
+        if self._det_crop_dedup_enabled:
+            crop_candidates = self._collect_detection_crop_candidates(
+                plans, scores_by_image, [image.shape[1] for image in images]
+            )
+            retained = self._select_detection_crops(
+                crop_candidates, batch_number, diagnostic_callback
+            )
+
+        # 按原始图片和裁剪编号执行保留计划。
+        for image_index, (image, plan) in enumerate(zip(images, plans)):
+            cycle_image_index = batch_start + image_index
+
             # 各裁剪图独立调用同一模型，保持完整高度和原始像素。
             candidates = []
             for crop in plan["crops"]:
+                if retained is not None and (
+                    cycle_image_index, crop["crop_index"]
+                ) not in retained:
+                    continue
                 cropped_image = image[:, crop["crop_x1"]:crop["crop_x2"]]
                 crop_polygons = self._detect_polygons(
                     [cropped_image],
@@ -534,7 +784,7 @@ class PaddleOCRBackend:
                         "raw_box_count": len(candidates),
                         "box_count": len(final_boxes),
                         "deduplication_applied": False,
-                        "deduplication_note": "首版按不重叠裁剪范围直接汇总，不执行去重",
+                        "deduplication_note": "第二次 DET 框按原规则汇总，不做框级去重",
                         "candidates": [
                             {
                                 **candidate,

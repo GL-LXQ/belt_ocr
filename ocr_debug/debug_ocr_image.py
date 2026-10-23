@@ -29,7 +29,7 @@ DEFAULT_INPUT_PATH = Path(
     # r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150706972.bmp"    #2位粘连
     # r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150708075.bmp"    #2位被截断
     # r"D:\develop\my-projects\belt_ocr\images\crop_without_left_code\Image_20261017150708075_x_only.bmp"
-    r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150708035.bmp"
+    r"D:\develop\my-projects\belt_ocr\images\test"
 )
 
 # DET 检测分辨率倍率；1.0 保持原始配置
@@ -1149,6 +1149,26 @@ def save_two_stage_diagnostics(
                 )
         return
 
+    # 将批内去重汇总和各候选的选择依据保存到对应原图。
+    if event["stage"] == "detection_crop_deduplication":
+        summary = {
+            name: value for name, value in event.items() if name != "stage"
+        }
+        for similar_class in event["classes"]:
+            for candidate in similar_class["candidates"]:
+                information = diagnostics[candidate["image_index"]]["two_stage_det"]
+                information["crop_deduplication"] = summary
+                crop = information["crops"][candidate["crop_index"]]
+                crop["deduplication"] = candidate
+                if not candidate["retained"]:
+                    crop["status"] = "skipped_duplicate"
+        logger.debug(
+            "DET第%d批裁剪去重：候选%d个，保留%d个，淘汰%d个；详情：%s",
+            event["batch_number"], event["candidate_count"],
+            event["retained_count"], event["discarded_count"], event["classes"],
+        )
+        return
+
     # 接收生产核心生成的裁剪计划及最终检测结果。
     image_index = event["image_index"]
     item = items[image_index]
@@ -1210,6 +1230,7 @@ def save_two_stage_diagnostics(
     ]
     information["second"]["elapsed_ms"] = sum(
         crop["elapsed_ms"] for crop in information["crops"]
+        if crop["status"] != "skipped_duplicate"
     )
     information["second"]["timing_scope"] = "image_crop_calls"
     information["final_boxes_file"] = "det/second_det_mapped_boxes.json"
@@ -1320,6 +1341,7 @@ def execute_debug_cycle(
         if event["stage"] in {
             "detection_pass_input", "detection_pass",
             "detection_crop_plan", "detection_final",
+            "detection_crop_deduplication",
         }:
             save_two_stage_diagnostics(
                 event, items, diagnostics, engine.backend._detection, output_directory
@@ -1537,6 +1559,17 @@ def execute_debug_cycle(
                 )
                 record["first_box_count"] = first_box_count
                 record["crop_count"] = crop_count
+                # 分别记录原始计划数量和筛选后的实际第二次检测调用数量。
+                record["second_detection_call_count"] = sum(
+                    crop["status"] != "skipped_duplicate"
+                    for diagnostic in batch_diagnostics
+                    for crop in diagnostic["two_stage_det"]["crops"]
+                )
+                deduplication = batch_diagnostics[0]["two_stage_det"].get(
+                    "crop_deduplication"
+                )
+                if deduplication is not None:
+                    record["crop_deduplication"] = deduplication
                 logger.info(
                     "  第一次 DET：检测到%d个框，调用耗时%.3fms",
                     first_box_count, record["first_detection_elapsed_ms"],
@@ -1588,11 +1621,21 @@ def execute_debug_cycle(
                 if "two_stage_det" in diagnostic:
                     information = diagnostic["two_stage_det"]
                     fallback_reason = information["fallback_reason"]
+
+                    # 在原有逐图摘要中显示实际裁剪数量和淘汰数量。
+                    discarded_count = sum(
+                        crop["status"] == "skipped_duplicate"
+                        for crop in information["crops"]
+                    )
+                    retained_count = len(information["crops"]) - discarded_count
+                    crop_description = f"裁剪{retained_count}张"
+                    if discarded_count:
+                        crop_description += f"（去重淘汰{discarded_count}张）"
                     logger.info(
                         "    图片%03d：首次%d框 → %s → 最终%d框%s",
                         item["image_index"], information["first"]["box_count"],
                         "完整图兜底" if information["full_image_fallback"]
-                        else f'裁剪{len(information["crops"])}张',
+                        else crop_description,
                         len(diagnostic["detection_regions"]),
                         f"（{fallback_reason}）" if fallback_reason else "",
                     )

@@ -26,6 +26,12 @@ class OCRConfig(BaseModel):
     det_initial_group_gap_px: int = Field(default=25, ge=0)
     det_crop_group_gap_px: int = Field(default=300, ge=0)
     det_crop_margin_px: int = Field(default=40, ge=0)
+    # 批内第二层裁剪去重及每类保留数量。
+    det_crop_dedup_enabled: StrictBool = False
+    det_crop_dedup_width_ratio: float = Field(
+        default=0.05, ge=0, le=1, strict=True, allow_inf_nan=False
+    )
+    det_crop_dedup_keep_count: int = Field(default=1, ge=1, strict=True)
     text_det_limit_side_len: Optional[int] = 2560
     text_det_limit_type: Optional[str] = "max"
     text_det_thresh: Optional[float] = 0.25
