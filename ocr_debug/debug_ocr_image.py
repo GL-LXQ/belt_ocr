@@ -894,6 +894,172 @@ def prepare_debug_image(
     }
 
 
+def format_image_numbers(image_numbers):
+    """将连续三个及以上的图片编号合并为区间。"""
+    # 按输入顺序划分连续编号。
+    number_groups = []
+    for number in image_numbers:
+        if number_groups and number == number_groups[-1][-1] + 1:
+            number_groups[-1].append(number)
+        else:
+            number_groups.append([number])
+
+    # 短序列逐个显示，长序列显示首尾编号。
+    labels = []
+    for group in number_groups:
+        if len(group) >= 3:
+            labels.append(f"{group[0]:03d}～{group[-1]:03d}")
+        else:
+            labels.extend(f"{number:03d}" for number in group)
+    return "、".join(labels) or "无"
+
+
+def format_crop_selections(items, diagnostics):
+    """按原图顺序显示保留及去重跳过的裁剪区域。
+
+    Args:
+        items: 当前批次的原图记录。
+        diagnostics: 与原图对应的已完成检测诊断。
+
+    Returns:
+        list[str]: 保留区域和跳过区域的编号说明。
+    """
+    # 分别收集保留及跳过区域，单区域图片使用原图编号。
+    selections = []
+    for skipped in (False, True):
+        labels = []
+        single_numbers = []
+        for item, diagnostic in zip(items, diagnostics):
+            crops = diagnostic["two_stage_det"]["crops"]
+            for crop_index, crop in enumerate(crops, start=1):
+                if (crop["status"] == "skipped_duplicate") != skipped:
+                    continue
+                if len(crops) == 1:
+                    single_numbers.append(item["image_index"])
+                    continue
+
+                # 多区域图片保留裁剪编号，并结束前面的连续图片区间。
+                if single_numbers:
+                    labels.append(format_image_numbers(single_numbers))
+                    single_numbers = []
+                labels.append(f'{item["image_index"]:03d}/区域{crop_index}')
+        if single_numbers:
+            labels.append(format_image_numbers(single_numbers))
+        selections.append("、".join(labels) or "无")
+    return selections
+
+
+def report_crop_deduplication(summary, items, diagnostics):
+    """显示被去重区域的原文件名及同类最终保留区域。
+
+    Args:
+        summary: 当前批次的去重诊断。
+        items: 当前周期按原始顺序排列的图片记录。
+        diagnostics: 当前周期逐图检测诊断。
+
+    Returns:
+        None: 去重对应关系已写入控制台及日志。
+    """
+    # 仅输出存在淘汰候选的类别，保留项沿用实际选优结果。
+    for similar_class in summary["classes"]:
+        candidates = similar_class["candidates"]
+        if all(candidate["retained"] for candidate in candidates):
+            continue
+        retained_labels = []
+        skipped_labels = []
+        for candidate in candidates:
+            item = items[candidate["image_index"]]
+            filename = Path(item["_result_data"]["input"]["path"]).name
+            label = f'{item["image_index"]:03d}（{filename}）'
+
+            # 多裁剪图片附加原始区域编号。
+            crops = diagnostics[candidate["image_index"]]["two_stage_det"]["crops"]
+            if len(crops) > 1:
+                label += f'/区域{candidate["crop_index"] + 1}'
+            if candidate["retained"]:
+                retained_labels.append(label)
+            else:
+                skipped_labels.append(label)
+
+        # 每类合并为一行，先列出保留参照，再列出去重跳过区域。
+        logger.info(
+            "  参照：%s → 去重跳过：%s",
+            "、".join(retained_labels), "、".join(skipped_labels),
+        )
+
+
+def report_detection_summary(cycle, records, diagnostics):
+    """汇总当前周期已执行的检测调用和候选裁剪数量。
+
+    Args:
+        cycle: 当前周期的分组和检测调用记录。
+        records: 当前周期已完成的检测批次。
+        diagnostics: 各原图已完成的检测诊断。
+
+    Returns:
+        None: 摘要已写入控制台及日志。
+    """
+    # 正常组显示独立标题，单次检测直接汇总批次记录。
+    formal = cycle["kind"] == "正式"
+    if formal:
+        logger.info("\n【DET汇总】")
+    calls = cycle["detection_calls"]
+    if not calls:
+        logger.info(
+            "单次DET：%d张，%d次调用，%d框，%.0fms",
+            sum(record["image_count"] for record in records), len(records),
+            sum(record["region_count"] for record in records),
+            sum(
+                record.get("first_detection_elapsed_ms", record["elapsed_ms"])
+                for record in records
+            ),
+        )
+        return
+
+    # 第一次检测按实际调用累计，第二次按完整候选计划统计。
+    first_calls = [call for call in calls if call["pass_name"] == "first"]
+    second_calls = [call for call in calls if call["pass_name"] == "second"]
+    candidate_count = sum(
+        len(diagnostic.get("two_stage_det", {}).get("crops", []))
+        for diagnostic in diagnostics
+    )
+    discarded_count = sum(
+        crop["status"] == "skipped_duplicate"
+        for diagnostic in diagnostics
+        for crop in diagnostic.get("two_stage_det", {}).get("crops", [])
+    )
+    if formal:
+        logger.info(
+            "第一次：%d张，%d次调用，%d框，%.0fms",
+            sum(len(call["image_indices"]) for call in first_calls),
+            len(first_calls), sum(call.get("box_count", 0) for call in first_calls),
+            sum(call["elapsed_ms"] for call in first_calls),
+        )
+        logger.info(
+            "第二次：%d个候选 → %d次调用，%d框，%.0fms",
+            candidate_count, len(second_calls),
+            sum(call.get("box_count", 0) for call in second_calls),
+            sum(call["elapsed_ms"] for call in second_calls),
+        )
+    else:
+        logger.info(
+            "第一次DET：%d框，%.0fms",
+            sum(call.get("box_count", 0) for call in first_calls),
+            sum(call["elapsed_ms"] for call in first_calls),
+        )
+        logger.info(
+            "裁剪%d→%d（去重%d），第二次DET：%d框，%.0fms",
+            candidate_count, candidate_count - discarded_count, discarded_count,
+            sum(call.get("box_count", 0) for call in second_calls),
+            sum(call["elapsed_ms"] for call in second_calls),
+        )
+
+    # 调用失败时保留已完成统计并明确失败次数。
+    failed_calls = sum(call["status"] == "failed" for call in calls)
+    if failed_calls:
+        logger.info("DET执行失败：%d次，以上框数仅统计已完成调用", failed_calls)
+
+
 def save_cycle_results(items, results, diagnostics, cycle, output_directory):
     """保存周期逐图结果、已完成的 DET 信息和真实识别行。
 
@@ -923,19 +1089,60 @@ def save_cycle_results(items, results, diagnostics, cycle, output_directory):
         review_reason = cycle.get("review_reason")
         item["review_reason"] = result["review_reason"] = review_reason
 
-        # 显示统一核心返回的后处理结果和原图文字框。
-        logger.info("\n【图片%03d·后处理】", item["image_index"])
+        # 区分整图去重、第二次检测零框和识别后无有效文字。
+        crops = diagnostic.get("two_stage_det", {}).get("crops", [])
+        skipped_count = sum(crop["status"] == "skipped_duplicate" for crop in crops)
+        item["deduplication_skipped"] = bool(crops) and skipped_count == len(crops)
+        item["has_text_result"] = bool(lines)
+        filename = Path(result["input"]["path"]).name
+        description = ""
+        if item["deduplication_skipped"]:
+            description = "去重跳过"
+        elif lines:
+            description = (
+                f'{len(lines)}条｜{len(blocks)}组｜'
+                + "、".join(line["text"] for line in lines)
+            )
+        elif diagnostic["batch_number"] is not None:
+            if crops and not diagnostic["detection_regions"]:
+                if all(
+                    crop["status"] == "skipped_duplicate"
+                    or (crop["status"] == "success" and crop["box_count"] == 0)
+                    for crop in crops
+                ):
+                    description = "第二次 DET 未检测到文字"
+                else:
+                    description = "第二次 DET 无有效文字裁剪"
+            elif not diagnostic["detection_regions"]:
+                description = "DET 未检测到文字"
+            elif diagnostic["recognition_completed"]:
+                description = "识别后无有效文字"
+
+        # 在逐图结果中补充部分去重及周期复核、执行失败状态。
+        if skipped_count and not item["deduplication_skipped"]:
+            description += f"｜部分去重：跳过{skipped_count}/{len(crops)}个区域"
         if cycle["status"] == "failed":
-            logger.info("未取得完整后处理结果：OCR执行失败，%s", cycle["error"])
+            description += f'｜执行失败：{cycle["error"]}'
         elif review_reason:
-            logger.info("%s REC已跳过，无正式识别文字。", review_reason)
+            description += f"｜待复核：{review_reason}"
+        logger.info(
+            "图片%03d（%s）｜%s", item["image_index"], filename,
+            description.lstrip("｜"),
+        )
+
+        # 将逐图结果及原始坐标继续写入详细日志。
+        logger.debug("\n【图片%03d·后处理】", item["image_index"])
+        if cycle["status"] == "failed":
+            logger.debug("未取得完整后处理结果：OCR执行失败，%s", cycle["error"])
+        elif review_reason:
+            logger.debug("%s REC已跳过，无正式识别文字。", review_reason)
         else:
-            logger.info("有效文字：%d条，Block：%d组", len(lines), len(blocks))
-            logger.info("最终文字：%s", "、".join(line["text"] for line in lines) or "无")
+            logger.debug("有效文字：%d条，Block：%d组", len(lines), len(blocks))
+            logger.debug("最终文字：%s", "、".join(line["text"] for line in lines) or "无")
             if not diagnostic["detection_regions"]:
-                logger.info("未检测到文字，本图未执行REC。")
+                logger.debug("本图状态：%s，本图未执行REC。", description)
             elif not lines:
-                logger.info("REC原始结果经现有过滤后无有效文字。")
+                logger.debug("REC原始结果经现有过滤后无有效文字。")
         for line in lines:
             logger.debug(
                 "   原图文字框：%s，文字：%s，置信度%.5f",
@@ -945,6 +1152,8 @@ def save_cycle_results(items, results, diagnostics, cycle, output_directory):
         # 保留逐图原始识别行、周期状态和共享批次耗时。
         result["ocr"] = {
             "executed": True,
+            "deduplication_skipped": item["deduplication_skipped"],
+            "has_text_result": item["has_text_result"],
             "recognition_executed": diagnostic["recognition_completed"],
             "status": cycle["status"],
             "cycle_kind": cycle["kind"],
@@ -1358,8 +1567,9 @@ def execute_debug_cycle(
                 record for record in batch_records
                 if record["kind"] == cycle_kind and record["stage"] == "detection"
             ]
-            logger.info("\n【%sDET 检测汇总】", group_prefix)
-            logger.info(
+            report_detection_summary(cycle, detection_records, diagnostics)
+            logger.debug("\n【%sDET 检测汇总】", group_prefix)
+            logger.debug(
                 "  完成：%d/%d批，最终有效文字框：%d个",
                 len(detection_records), batch_count,
                 sum(len(diagnostic["detection_regions"]) for diagnostic in diagnostics),
@@ -1370,7 +1580,7 @@ def execute_debug_cycle(
                     if call["pass_name"] == pass_name
                 ]
                 if calls:
-                    logger.info(
+                    logger.debug(
                         "  %s：%d张输入，完成%d次调用，失败%d次，调用累计耗时%.3fms",
                         label, sum(len(call["image_indices"]) for call in calls),
                         sum(call["status"] == "success" for call in calls),
@@ -1380,7 +1590,7 @@ def execute_debug_cycle(
             if detection_records and all(
                 "first_detection_elapsed_ms" in record for record in detection_records
             ) and not cycle["detection_calls"]:
-                logger.info(
+                logger.debug(
                     "  单次 DET：调用累计耗时%.3fms",
                     sum(
                         record["first_detection_elapsed_ms"]
@@ -1389,17 +1599,17 @@ def execute_debug_cycle(
                 )
             # 汇总已完成批次的中间处理时间。
             if any("intermediate_elapsed_ms" in record for record in detection_records):
-                logger.info(
+                logger.debug(
                     "  中间处理累计耗时：%.3fms（已完成批次）",
                     sum(
                         record["intermediate_elapsed_ms"] for record in detection_records
                     ),
                 )
-            logger.info("  DET调用含包装器及内部概率图导出，不代表纯模型推理耗时。")
+            logger.debug("  DET调用含包装器及内部概率图导出，不代表纯模型推理耗时。")
 
         if event["stage"] == "classification_input":
-            logger.info("\n【%sCLS第%d轮】", group_prefix, event["call_number"])
-            logger.info(
+            logger.debug("\n【%sCLS第%d轮】", group_prefix, event["call_number"])
+            logger.debug(
                 "%s：%d个文字框",
                 "初次候选" if event["call_number"] == 1 else "补判候选",
                 len(event["regions"]),
@@ -1427,12 +1637,12 @@ def execute_debug_cycle(
             # 显示本轮已经取得的分类结果，不再调用模型。
             cycle.setdefault("classification_rounds", []).append(event)
             if event["supplemental"]:
-                logger.info("触发补充CLS：%s", event["reason"])
+                logger.debug("触发补充CLS：%s", event["reason"])
             logger.debug("可靠性阈值：%.2f", event["confidence_threshold"])
             reliable_count = sum(
                 candidate["reliable"] for candidate in event["candidates"]
             )
-            logger.info(
+            logger.debug(
                 "可靠判断：%d个，不可靠：%d个", reliable_count,
                 event["candidate_count"] - reliable_count,
             )
@@ -1444,7 +1654,7 @@ def execute_debug_cycle(
                     candidate["confidence"],
                     "可靠" if candidate["reliable"] else "不可靠",
                 )
-            logger.info("本轮CLS耗时：%.3fms", event["elapsed_ms"])
+            logger.debug("本轮CLS耗时：%.3fms", event["elapsed_ms"])
             return
 
         if event["stage"] == "orientation":
@@ -1453,16 +1663,37 @@ def execute_debug_cycle(
             cycle["classification_elapsed_ms"] = event["elapsed_ms"]
             cycle["orientation_status"] = event["status"]
             cycle["orientation_reason"] = event["reason"]
-            logger.info("\n【%sCLS结果】", group_prefix)
+            # 将首次及补判结果合并为一条方向摘要。
+            rounds = cycle.get("classification_rounds", [])
+            candidate_count = sum(record["candidate_count"] for record in rounds)
+            reliable_count = sum(
+                candidate["reliable"]
+                for record in rounds for candidate in record["candidates"]
+            )
+            label = "\n【CLS】" if cycle_kind == "正式" else "CLS："
             if event["status"] == "reliable":
-                logger.info("结果：确定本周期方向为%d°", event["direction"])
+                logger.info(
+                    "%s方向%d°｜可靠%d/%d｜%d次｜%.0fms",
+                    label, event["direction"], reliable_count, candidate_count,
+                    event["cls_calls"], event["elapsed_ms"],
+                )
+            else:
+                logger.info(
+                    "%s%s｜可靠%d/%d｜%d次｜%.0fms｜%s｜REC已跳过",
+                    label, "待复核" if event["status"] == "unknown" else "执行失败",
+                    reliable_count, candidate_count, event["cls_calls"],
+                    event["elapsed_ms"], event["reason"],
+                )
+            logger.debug("\n【%sCLS结果】", group_prefix)
+            if event["status"] == "reliable":
+                logger.debug("结果：确定本周期方向为%d°", event["direction"])
                 if event["direction"] == 180:
-                    logger.info("文字裁剪图：统一旋转180°后送入REC")
+                    logger.debug("文字裁剪图：统一旋转180°后送入REC")
                 else:
-                    logger.info("文字裁剪图：保持原方向送入REC")
+                    logger.debug("文字裁剪图：保持原方向送入REC")
             elif event["status"] == "unknown":
-                logger.info("结果：无法确定文字方向。")
-                logger.info("判断依据：%s REC已跳过。", event["reason"])
+                logger.debug("结果：无法确定文字方向。")
+                logger.debug("判断依据：%s REC已跳过。", event["reason"])
             else:
                 logger.error(
                     "%s：%s",
@@ -1470,7 +1701,9 @@ def execute_debug_cycle(
                     else "CLS未执行，上游阶段失败",
                     event["reason"],
                 )
-            logger.info("CLS调用：%d次，累计耗时%.3fms", event["cls_calls"], event["elapsed_ms"])
+            logger.debug(
+                "CLS调用：%d次，累计耗时%.3fms", event["cls_calls"], event["elapsed_ms"],
+            )
             return
 
         # 按真实阶段保存批次耗时和对应的输入图片编号。
@@ -1536,12 +1769,12 @@ def execute_debug_cycle(
                     logger.warning("本次未取得 PaddleX 实际缩放图，不生成替代图片。")
 
             # 保存检测框及其所属图片，保留增强图坐标。
-            logger.info(
+            logger.debug(
                 "\n【%s%s · 第%d/%d批】", group_prefix,
                 "两阶段 DET" if event.get("two_stage_det_enabled") else "单次 DET",
                 event["batch_number"], batch_count,
             )
-            logger.info(
+            logger.debug(
                 "输入图片：%d张，编号：%s", event["image_count"],
                 "、".join(f'{item["image_index"]:03d}' for item in batch_items),
             )
@@ -1570,23 +1803,23 @@ def execute_debug_cycle(
                 )
                 if deduplication is not None:
                     record["crop_deduplication"] = deduplication
-                logger.info(
+                logger.debug(
                     "  第一次 DET：检测到%d个框，调用耗时%.3fms",
                     first_box_count, record["first_detection_elapsed_ms"],
                 )
-                logger.info("  X轴聚合：生成%d张裁剪图", crop_count)
-                logger.info(
+                logger.debug("  X轴聚合：生成%d张裁剪图", crop_count)
+                logger.debug(
                     "  第二次 DET：得到%d个最终文字框，调用累计耗时%.3fms",
                     len(event["regions"]), record["second_detection_elapsed_ms"],
                 )
-                logger.info(
+                logger.debug(
                     "  中间处理耗时：%.3fms",
                     record["intermediate_elapsed_ms"],
                 )
-                logger.info("    起点：第一次DET检测框解析完成")
-                logger.info("    终点：第二次DET最终文字裁剪完成")
-                logger.info("    包含：X轴聚合、裁剪、第二次DET及区间内诊断保存")
-            logger.info("  逐图结果：")
+                logger.debug("    起点：第一次DET检测框解析完成")
+                logger.debug("    终点：第二次DET最终文字裁剪完成")
+                logger.debug("    包含：X轴聚合、裁剪、第二次DET及区间内诊断保存")
+            logger.debug("  逐图结果：")
             for image_index in range(start_index, start_index + len(batch_items)):
                 diagnostics[image_index]["batch_number"] = event["batch_number"]
                 diagnostics[image_index]["detection_elapsed_ms"] = event["elapsed_ms"]
@@ -1631,7 +1864,7 @@ def execute_debug_cycle(
                     crop_description = f"裁剪{retained_count}张"
                     if discarded_count:
                         crop_description += f"（去重淘汰{discarded_count}张）"
-                    logger.info(
+                    logger.debug(
                         "    图片%03d：首次%d框 → %s → 最终%d框%s",
                         item["image_index"], information["first"]["box_count"],
                         "完整图兜底" if information["full_image_fallback"]
@@ -1650,20 +1883,63 @@ def execute_debug_cycle(
 
                 # 显示本图检测框和实际保存的裁剪图数量。
                 region_count = len(diagnostic["detection_regions"])
-                logger.info(
+                logger.debug(
                     "图片%03d：%s", items[image_index]["image_index"],
                     f"检测到{region_count}个文字框" if region_count
                     else "未检测到文字",
                 )
                 logger.debug("DET裁剪图：已保存%d张", len(diagnostic["det_crops"]))
             logger.log(
-                logging.DEBUG if event.get("two_stage_det_enabled") else logging.INFO,
+                logging.DEBUG,
                 "本批文字框：%d个，DET耗时：%.3fms（整批，含裁剪）",
                 len(event["regions"]), event["elapsed_ms"],
             )
+            # 正常图片每批显示一行统计及裁剪保留、跳过编号。
+            if cycle_kind == "正式":
+                if event.get("two_stage_det_enabled"):
+                    retained_count = record["second_detection_call_count"]
+                    logger.info(
+                        "第%d/%d批｜%d张｜首次%d框 %.0fms｜"
+                        "裁剪%d→%d（去重%d）｜二次%d框 %.0fms",
+                        event["batch_number"], batch_count, len(batch_items),
+                        first_box_count, record["first_detection_elapsed_ms"],
+                        crop_count, retained_count, crop_count - retained_count,
+                        sum(
+                            crop["box_count"]
+                            for diagnostic in batch_diagnostics
+                            for crop in diagnostic["two_stage_det"]["crops"]
+                            if crop["status"] == "success"
+                        ),
+                        record["second_detection_elapsed_ms"],
+                    )
+                    retained, skipped = format_crop_selections(
+                        batch_items, batch_diagnostics
+                    )
+                    logger.info("  保留：%s｜跳过：%s", retained, skipped)
+                    if deduplication is not None:
+                        report_crop_deduplication(deduplication, items, diagnostics)
+                    logger.info("")
+                else:
+                    logger.info(
+                        "第%d/%d批｜%d张｜DET %d框 %.0fms",
+                        event["batch_number"], batch_count, len(batch_items),
+                        len(event["regions"]),
+                        record.get("first_detection_elapsed_ms", event["elapsed_ms"]),
+                    )
         else:
-            logger.info("\n【%sREC第%d批】", group_prefix, event["batch_number"])
-            logger.info(
+            if cycle_kind == "正式":
+                if not any(
+                    previous["kind"] == cycle_kind
+                    and previous["stage"] == "recognition"
+                    for previous in batch_records[:-1]
+                ):
+                    logger.info("\n【REC】")
+                logger.info(
+                    "第%d/%d批｜输入%d框｜%.0fms", event["batch_number"], batch_count,
+                    event["region_count"], event["elapsed_ms"],
+                )
+            logger.debug("\n【%sREC第%d批】", group_prefix, event["batch_number"])
+            logger.debug(
                 "实际识别区域：%d个，所属图片：%s",
                 event["region_count"],
                 "、".join(f'{item["image_index"]:03d}' for item in batch_items),
@@ -1687,7 +1963,7 @@ def execute_debug_cycle(
                         line.text or "（空文字）", line.confidence,
                     )
                     logger.debug("   增强图文字框：%s", line.bbox)
-            logger.info(
+            logger.debug(
                 "识别完成：%d条文字，REC调用耗时：%.3fms（含方向矫正和结果整理）",
                 recognition_line_number,
                 event["elapsed_ms"],
@@ -1698,9 +1974,17 @@ def execute_debug_cycle(
         (item["_ocr_context"]["model_input"], item["_ocr_context"]["metadata"])
         for item in items
     ]
-    logger.info("\n【%s周期】开始识别，输入%d张", group_prefix, len(items))
+    if cycle_kind == "正式":
+        logger.info("\n【正常OCR · DET】")
+    else:
+        logger.info("\n【初筛淘汰图片 · 单独调试】")
+        logger.info(
+            "输入%d张：%s", len(items),
+            format_image_numbers([item["image_index"] for item in items]),
+        )
+    logger.debug("\n【%s周期】开始识别，输入%d张", group_prefix, len(items))
     if cycle_kind == "仅调试":
-        logger.info("单独执行调试OCR，不参与正常图片的CLS方向判断。")
+        logger.debug("单独执行调试OCR，不参与正常图片的CLS方向判断。")
 
     # 将第三方后处理生成的概率图写入本次调试输出目录。
     probability_directory = (output_directory / "det_probability").resolve()
@@ -1730,7 +2014,7 @@ def execute_debug_cycle(
         )
         cycle["status"] = "review_required" if review_reason else "success"
         cycle["review_reason"] = review_reason
-        logger.info(
+        logger.debug(
             "【%s周期】%s，周期耗时%.3fms（含诊断输出和后处理，不含结果保存）",
             group_prefix, "待人工复核" if review_reason else "识别完成",
             cycle["elapsed_ms"],
@@ -1749,9 +2033,9 @@ def execute_debug_cycle(
             for record in batch_records
         )
     if not recognition_executed:
-        logger.info("【%sREC】未执行，未进入 REC", group_prefix)
+        logger.info("REC：未执行，未进入 REC")
     elif "recognition_elapsed_ms" in cycle:
-        logger.info("REC模型调用累计耗时：%.3fms", cycle["recognition_elapsed_ms"])
+        logger.debug("REC模型调用累计耗时：%.3fms", cycle["recognition_elapsed_ms"])
     if cycle.get("failure_stage"):
         logger.error("失败位置：%s，已完成阶段统计保留。", cycle["failure_stage"])
         for item, diagnostic in zip(items, diagnostics):
@@ -1759,18 +2043,45 @@ def execute_debug_cycle(
             if information and diagnostic["batch_number"] is None:
                 first = information["first"]
                 second = information["second"]
-                logger.info(
+                logger.debug(
                     "图片%03d：首次%s框 → 裁剪%d张 → 最终%s框（本批未完成）",
                     item["image_index"], first.get("box_count", "未完成"),
                     len(information.get("crops", [])), second.get("box_count", "未完成"),
                 )
-    logger.info("\n【%s后处理与结果】", group_prefix)
+    # 单独调试组将全部 REC 批次合并为一条统计。
+    if cycle_kind == "仅调试" and recognition_executed:
+        recognition_records = [
+            record for record in batch_records
+            if record["kind"] == cycle_kind and record["stage"] == "recognition"
+        ]
+        logger.info(
+            "REC：输入%d框，%.0fms",
+            sum(record["region_count"] for record in recognition_records),
+            sum(record["elapsed_ms"] for record in recognition_records),
+        )
+    if cycle_kind == "正式":
+        logger.info("\n【正常OCR · 结果】")
+    logger.debug("\n【%s后处理与结果】", group_prefix)
     save_cycle_results(items, results, diagnostics, cycle, output_directory)
-    logger.info(
+    skipped_numbers = [
+        item["image_index"] for item in items if item["deduplication_skipped"]
+    ]
+    if cycle_kind == "正式":
+        logger.info("\n【正常周期汇总】")
+        logger.info(
+            "处理%d张｜去重跳过%d张｜OCR耗时%.0fms",
+            len(items), len(skipped_numbers), cycle["elapsed_ms"],
+        )
+    else:
+        logger.info(
+            "去重跳过：%s｜OCR耗时%.0fms",
+            format_image_numbers(skipped_numbers), cycle["elapsed_ms"],
+        )
+    logger.debug(
         "Block分组、文字终选：%s",
         "完成" if cycle["status"] == "success" else "未取得完整结果",
     )
-    logger.info(
+    logger.debug(
         "成功：%d张，待复核：%d张，失败：%d张",
         sum(item["status"] == "success" for item in items),
         sum(item["status"] == "review_required" for item in items),
@@ -1778,7 +2089,7 @@ def execute_debug_cycle(
     )
 
     # 使用后端事件的同一组耗时字段显示周期汇总。
-    logger.info("\n【%s耗时汇总】调试实际经过时间，含区间内诊断写盘", group_prefix)
+    logger.debug("\n【%s耗时汇总】调试实际经过时间，含区间内诊断写盘", group_prefix)
     for field_name, label in (
         ("intermediate_elapsed_ms", "首次DET框解析完成 → 最终文字裁剪完成（各批累计）"),
         ("detection_to_recognition_elapsed_ms", "全部文字裁剪完成 → 首次REC模型调用"),
@@ -1786,14 +2097,14 @@ def execute_debug_cycle(
     ):
         if field_name in cycle:
             elapsed_ms = cycle[field_name]
-            logger.info(
+            logger.debug(
                 "  %s：%s", label,
                 "未进入 REC" if elapsed_ms is None else f"{elapsed_ms:.3f}ms",
             )
-    logger.info("  REC前区间包含方向判断、输入准备及区间内诊断保存。")
+    logger.debug("  REC前区间包含方向判断、输入准备及区间内诊断保存。")
     if "first_detection_to_recognition_elapsed_ms" in cycle:
-        logger.info("  周期连续时间还包含后续批次的首次DET及相关处理，不是前两项之和。")
-    logger.info("  OCR周期耗时：%.3fms", cycle["elapsed_ms"])
+        logger.debug("  周期连续时间还包含后续批次的首次DET及相关处理，不是前两项之和。")
+    logger.debug("  OCR周期耗时：%.3fms", cycle["elapsed_ms"])
 
 
 def run_debug(
@@ -1859,13 +2170,13 @@ def run_debug(
     file_handler = logging.FileHandler(log_path, mode="w", encoding="utf-8")
     file_handler.setLevel(logging.DEBUG)
     logger.addHandler(file_handler)
-    logger.info("【OCR 调试启动】")
-    logger.info("  输入图片：%d张，DET实验倍率：%g", len(paths), det_scale)
+    logger.info("【OCR调试启动】")
+    logger.debug("  输入图片：%d张，DET实验倍率：%g", len(paths), det_scale)
     logger.debug("本次DET实验倍率：%g", det_scale)
 
     # 初始化一次模型并将真实加载故障记录到诊断日志。
     if engine is None and paths:
-        logger.info("初始化OCR引擎")
+        logger.debug("初始化OCR引擎")
         try:
             engine = create_engine()
         except Exception:
@@ -1887,14 +2198,37 @@ def run_debug(
             )
             engine = copy(engine)
             engine.backend = debug_backend
+        # 启动摘要读取本次引擎实际使用的检测模式和去重参数。
+        two_stage_enabled = getattr(engine.backend, "_two_stage_det_enabled", False)
+        deduplication_enabled = getattr(
+            engine.backend, "_det_crop_dedup_enabled", False,
+        )
+        deduplication_description = "关闭"
+        if two_stage_enabled and deduplication_enabled:
+            width_ratio = engine.backend._det_crop_dedup_width_ratio
+            keep_count = engine.backend._det_crop_dedup_keep_count
+            deduplication_description = f"{width_ratio * 100:g}%，每类留{keep_count}组"
+        elif not two_stage_enabled:
+            deduplication_description = "不适用（单次DET）"
         logger.info(
+            "图片：%d张｜%s｜设备：%s", len(paths),
+            "两阶段DET" if two_stage_enabled else "单次DET",
+            engine.config.ocr.device.upper(),
+        )
+        logger.info(
+            "DET batch：%d｜REC batch：%d｜文字组去重宽度差异上限：%s",
+            engine.config.ocr.image_batch_size,
+            engine.config.ocr.recognition_batch_size,
+            deduplication_description,
+        )
+        logger.debug(
             "  检测模式：%s，DET batch：%d，REC batch：%d",
             "两阶段 DET" if getattr(engine.backend, "_two_stage_det_enabled", False)
             else "单次 DET",
             engine.config.ocr.image_batch_size,
             engine.config.ocr.recognition_batch_size,
         )
-        logger.info(
+        logger.debug(
             "  模型：DET=%s，CLS=%s，REC=%s，设备=%s",
             engine.config.ocr.detection_model,
             engine.config.ocr.orientation_model,
@@ -1902,7 +2236,7 @@ def run_debug(
             engine.config.ocr.device,
         )
         if getattr(engine.backend, "_two_stage_det_enabled", False):
-            logger.info(
+            logger.debug(
                 "  裁剪参数：初步聚合%dpx，组间合并%dpx，左右扩充%dpx",
                 engine.backend._det_initial_group_gap_px,
                 engine.backend._det_crop_group_gap_px,
@@ -1918,8 +2252,10 @@ def run_debug(
             logger.debug("OCR配置 %s=%s", parameter_name, parameter_value)
 
     # 逐张生成独立目录，序号避免不同后缀的同名文件相互覆盖。
+    if engine is None:
+        logger.info("图片：%d张｜未加载模型", len(paths))
     logger.info("\n【图片准备】")
-    logger.info("  输入图片：%d张", len(paths))
+    logger.debug("  输入图片：%d张", len(paths))
     preparation_started_at = perf_counter()
     image_results = []
     for image_index, path in enumerate(paths, start=1):
@@ -1934,27 +2270,54 @@ def run_debug(
     formal_items = [item for item in image_results if item["success"] and not item["excluded"]]
     diagnostic_items = [item for item in image_results if item["success"] and item["excluded"]]
     batch_records: list[dict[str, Any]] = []
-    logger.info(
+    logger.debug(
         "  ROI、初筛、图像增强：完成%d张，失败%d张",
         len(formal_items) + len(diagnostic_items),
         len(image_results) - len(formal_items) - len(diagnostic_items),
     )
-    logger.info("  通过初筛：%d张，进入正常OCR", len(formal_items))
-    logger.info("  初筛淘汰：%d张（单独执行调试OCR）", len(diagnostic_items))
-    logger.info(
+    logger.debug("  通过初筛：%d张，进入正常OCR", len(formal_items))
+    logger.debug("  初筛淘汰：%d张（单独执行调试OCR）", len(diagnostic_items))
+    logger.debug(
         "    无字帧淘汰：%d张",
         sum(item["no_text_excluded"] for item in diagnostic_items),
     )
-    logger.info(
+    logger.debug(
         "    边缘文字额外淘汰：%d张",
         sum(
             item["edge_excluded"] and not item["no_text_excluded"]
             for item in diagnostic_items
         ),
     )
-    logger.info(
+    logger.debug(
         "  模型输入：%d张，准备总耗时：%.3fms（含诊断保存）",
         len(formal_items) + len(diagnostic_items),
+        (perf_counter() - preparation_started_at) * 1000,
+    )
+    # 初筛淘汰按互斥原因统计，准备耗时包含本阶段诊断保存。
+    no_text_count = sum(item["no_text_excluded"] for item in diagnostic_items)
+    edge_count = sum(
+        item["edge_excluded"] and not item["no_text_excluded"]
+        for item in diagnostic_items
+    )
+    screening_description = f"通过初筛：{len(formal_items)}张｜边缘淘汰：{edge_count}张"
+    if no_text_count:
+        screening_description += f"｜无字淘汰：{no_text_count}张"
+    logger.info(screening_description)
+
+    # 按全局图片顺序列出边缘淘汰图片的编号和原文件名。
+    if edge_count:
+        excluded_labels = [
+            f'{item["image_index"]:03d}'
+            f'（{Path(item["_result_data"]["input"]["path"]).name}）'
+            for item in diagnostic_items
+            if item["edge_excluded"] and not item["no_text_excluded"]
+        ]
+        logger.info("边缘淘汰图片：%s", "、".join(excluded_labels))
+
+    # 显示准备失败数量及包含诊断保存的准备耗时。
+    logger.info(
+        "准备失败：%d张｜耗时：%.0fms",
+        len(image_results) - len(formal_items) - len(diagnostic_items),
         (perf_counter() - preparation_started_at) * 1000,
     )
 
@@ -1991,6 +2354,13 @@ def run_debug(
             item["status"] == "review_required" for item in image_results
         ),
         "failed": sum(item["status"] == "failed" for item in image_results),
+        "completed_count": sum(item["status"] != "failed" for item in image_results),
+        "text_result_count": sum(
+            item.get("has_text_result", False) for item in image_results
+        ),
+        "deduplication_skipped_count": sum(
+            item.get("deduplication_skipped", False) for item in image_results
+        ),
         "excluded": sum(item["excluded"] for item in image_results),
         "no_text_excluded_count": sum(item["no_text_excluded"] for item in image_results),
         "edge_excluded_count": sum(item["edge_excluded"] and not item["no_text_excluded"] for item in image_results),
@@ -2042,14 +2412,20 @@ def run_debug(
 
     # 只显示本次统计及输出位置，完整诊断数据保留在 JSON 文件。
     logger.info("\n【调试完成】")
+    logger.info("处理完成：%d张", summary["completed_count"])
+    logger.info("产生文字结果：%d张", summary["text_result_count"])
+    logger.info("去重跳过：%d张", summary["deduplication_skipped_count"])
     logger.info(
+        "待复核：%d张｜执行失败：%d张", summary["review_required"], summary["failed"],
+    )
+    logger.debug(
         "图片总数：%d，成功：%d，待复核：%d，失败：%d",
         summary["total"], summary["success"], summary["review_required"],
         summary["failed"],
     )
-    logger.info("正常OCR图片：%d张", len(formal_items))
-    logger.info("初筛淘汰调试图片：%d张", len(diagnostic_items))
-    logger.info(
+    logger.debug("正常OCR图片：%d张", len(formal_items))
+    logger.debug("初筛淘汰调试图片：%d张", len(diagnostic_items))
+    logger.debug(
         "准备失败：%d张",
         sum(item["_ocr_context"] is None for item in image_results),
     )
@@ -2062,7 +2438,7 @@ def run_debug(
             record["kind"] == cycle["kind"] and record["stage"] == "recognition"
             for record in batch_records
         )
-        logger.info(
+        logger.debug(
             "%s：DET完成%d批，CLS调用%d次，方向%s，REC完成%d次调用，%s",
             "正常OCR" if cycle["kind"] == "正式" else "初筛淘汰图片调试OCR",
             detection_count, cycle["cls_calls"],
@@ -2074,10 +2450,13 @@ def run_debug(
         )
     if not cycle_records:
         logger.info("DET、CLS、REC均未执行：没有准备成功的图片。")
-    logger.info("实际总耗时：%.3fms（含模型初始化和逐图诊断保存）", summary["elapsed_ms"])
-    logger.info("调试输出目录：%s", output_directory.resolve())
-    logger.info("汇总文件：%s", (output_directory / "summary.json").resolve())
-    logger.info("诊断日志：%s", log_path.resolve())
+    logger.info("总耗时：%.0fms（含模型初始化、诊断保存）", summary["elapsed_ms"])
+    logger.info("输出目录：%s", output_directory.resolve())
+    logger.info("报告：summary.json｜诊断：debug.log")
+    logger.debug("实际总耗时：%.3fms（含模型初始化和逐图诊断保存）", summary["elapsed_ms"])
+    logger.debug("调试输出目录：%s", output_directory.resolve())
+    logger.debug("汇总文件：%s", (output_directory / "summary.json").resolve())
+    logger.debug("诊断日志：%s", log_path.resolve())
     for handler in logger.handlers[:]:
         handler.close()
         logger.removeHandler(handler)

@@ -142,18 +142,19 @@ def test_two_stage_console_counts_and_json(debug_cycle, capsys, image_count, ver
         verbose=verbose,
     )
     console = capsys.readouterr().err
+    log = (debug_cycle.output_directory / "debug.log").read_text(encoding="utf-8")
     assert "正式组" not in console
     batch_count = (image_count + 1) // 2
-    assert f"两阶段 DET · 第{batch_count}/{batch_count}批" in console
-    assert console.count("X轴聚合：生成") == batch_count
+    assert f"第{batch_count}/{batch_count}批｜" in console
+    assert log.count("X轴聚合：生成") == batch_count
     for image_index in range(1, image_count + 1):
-        assert console.count(
+        assert log.count(
             f"图片{image_index:03d}：首次1框 → 裁剪1张 → 最终1框"
         ) == 1
     assert ("原始检测框坐标" in console) is verbose
     assert ("置信度0.990" in console) is verbose
     assert ("原始文字1" in console) is verbose
-    assert "最终文字：BELT001" in console
+    assert "图片001（001.bmp）｜1条｜1组｜BELT001" in console
 
     # 周期时间保存在汇总中，逐图只保留原有批次归属及每裁剪调用时间。
     saved = json.loads(
@@ -168,19 +169,33 @@ def test_two_stage_console_counts_and_json(debug_cycle, capsys, image_count, ver
         sum(record["intermediate_elapsed_ms"] for record in batches)
     )
     assert sum(record["crop_count"] for record in batches) == image_count
+    assert (
+        f"第一次：{image_count}张，{batch_count}次调用，{image_count}框，"
+        f'{sum(record["first_detection_elapsed_ms"] for record in batches):.0f}ms'
+    ) in console
 
-    # 核对显示名称直接使用 JSON 中的耗时，数值只保留三位小数。
-    assert "起点：第一次DET检测框解析完成" in console
-    assert "终点：第二次DET最终文字裁剪完成" in console
-    assert "包含：X轴聚合、裁剪、第二次DET及区间内诊断保存" in console
+    # 详细日志保留原始计时口径，控制台只显示整数毫秒。
+    assert "起点：第一次DET检测框解析完成" in log
+    assert "终点：第二次DET最终文字裁剪完成" in log
+    assert "包含：X轴聚合、裁剪、第二次DET及区间内诊断保存" in log
     for field_name, label in (
         ("intermediate_elapsed_ms", "首次DET框解析完成 → 最终文字裁剪完成（各批累计）"),
         ("detection_to_recognition_elapsed_ms", "全部文字裁剪完成 → 首次REC模型调用"),
         ("first_detection_to_recognition_elapsed_ms", "周期首批DET框解析完成 → 首次REC模型调用"),
     ):
-        assert f"{label}：{cycle[field_name]:.3f}ms" in console
+        assert f"{label}：{cycle[field_name]:.3f}ms" in log
     for batch in batches:
-        assert f'中间处理耗时：{batch["intermediate_elapsed_ms"]:.3f}ms' in console
+        assert f'中间处理耗时：{batch["intermediate_elapsed_ms"]:.3f}ms' in log
+        assert (
+            f'首次{batch["first_box_count"]}框 '
+            f'{batch["first_detection_elapsed_ms"]:.0f}ms'
+        ) in console
+        assert (
+            f'二次{batch["region_count"]}框 '
+            f'{batch["second_detection_elapsed_ms"]:.0f}ms'
+        ) in console
+    assert f'OCR耗时{cycle["elapsed_ms"]:.0f}ms' in console
+    assert ("中间处理耗时" in console) is verbose
     assert "第一次DET返回 →" not in console and "全部DET就绪 →" not in console
 
     # 逐图文件继续保留共享 DET 批次和裁剪调用耗时。
@@ -228,24 +243,28 @@ def test_two_stage_console_boundaries(debug_cycle, monkeypatch, capsys, scenario
         two_stage_det_enabled=True,
     )
     console = capsys.readouterr().err
+    log = (debug_cycle.output_directory / "debug.log").read_text(encoding="utf-8")
     cycle = summary["cycles"][0]
     if scenario == "fallback":
-        assert console.count("首次0框 → 完整图兜底 → 最终1框") == 2
+        assert log.count("首次0框 → 完整图兜底 → 最终1框") == 2
+        assert "裁剪2→2（去重0）" in console
         assert cycle["recognition_started"] is True
     else:
         assert "未进入 REC" in console
-        assert "全部文字裁剪完成 → 首次REC模型调用：未进入 REC" in console
-        assert "周期首批DET框解析完成 → 首次REC模型调用：未进入 REC" in console
+        assert "全部文字裁剪完成 → 首次REC模型调用：未进入 REC" in log
+        assert "周期首批DET框解析完成 → 首次REC模型调用：未进入 REC" in log
         assert cycle["detection_to_recognition_elapsed_ms"] is None
         assert cycle["first_detection_to_recognition_elapsed_ms"] is None
         assert not debug_cycle.models.recognition_calls
     if scenario == "empty_second":
-        assert console.count("首次1框 → 裁剪1张 → 最终0框") == 2
+        assert console.count("｜第二次 DET 未检测到文字") == 2
+        assert summary["deduplication_skipped_count"] == 0
+        assert summary["text_result_count"] == 0
     if scenario == "conflict":
         assert "可靠方向发生冲突" in console
     if scenario == "failure":
         assert "失败位置：第二次 DET" in console
-        assert "首次1框 → 裁剪1张 → 最终1框（本批未完成）" in console
+        assert "首次1框 → 裁剪1张 → 最终1框（本批未完成）" in log
         assert cycle["detection_calls"][-1]["status"] == "failed"
         assert cycle["intermediate_elapsed_ms"] == 0
         assert read_result(debug_cycle.output_directory, 1)["ocr"]["detection_regions"]
@@ -354,7 +373,9 @@ def test_preparation_failure_keeps_original_image_numbers(debug_cycle, capsys):
     console = capsys.readouterr().err
     assert summary["success"] == 2 and summary["failed"] == 1
     assert summary["cycles"][0]["image_indices"] == [1, 3]
-    assert "编号：001、003" in console
+    assert "保留：001、003｜跳过：无" in console
+    assert "处理完成：2张" in console
+    assert "待复核：0张｜执行失败：1张" in console
     assert "图片002：首次" not in console
     assert "读取图片：失败" in console
 
@@ -383,8 +404,8 @@ def test_multiple_crops_count_calls_once_per_source(debug_cycle, monkeypatch, ca
         two_stage_det_enabled=True,
     )
     console = capsys.readouterr().err
-    assert console.count("首次2框 → 裁剪2张 → 最终2框") == 2
-    assert "X轴聚合：生成4张裁剪图" in console
+    assert "裁剪4→4（去重0）" in console
+    assert "保留：001/区域1、001/区域2、002/区域1、002/区域2｜跳过：无" in console
     batch = summary["batches"][0]
     calls = summary["cycles"][0]["detection_calls"]
     assert batch["crop_count"] == batch["first_box_count"] == batch["region_count"] == 4
