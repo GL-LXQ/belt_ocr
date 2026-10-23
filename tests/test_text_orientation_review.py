@@ -210,6 +210,69 @@ def test_unknown_orientation_skips_text_selection_and_keeps_all_frames(
     select_text.assert_not_called()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["orientation_unknown", "no_text", "success"])
+async def test_cycle_result_passes_diagnostics_to_existing_storage(
+    recognizer, review_runtime, monkeypatch, outcome,
+):
+    # 为三个业务出口准备同一周期的独立诊断载荷。
+    machine = review_runtime.create_machine("1")
+    frames = create_cycle_frames("1", "cycle-1")
+    selection = prepare_selection(frames)
+    recognizer.save_cls_diagnostics = True
+    diagnostics = {
+        "machine_id": "1",
+        "cycle_id": "cycle-1",
+        "direction": None if outcome == "orientation_unknown" else 0,
+        "reason": "可靠方向发生冲突。" if outcome == "orientation_unknown" else None,
+        "rounds": [{
+            "call_number": 1,
+            "candidate_count": 1,
+            "candidates": [{
+                "input_path": "round_01/candidate_01.png",
+                "image": np.full((3, 8, 3), 125, dtype=np.uint8),
+                "confidence": 0.987654321,
+            }],
+        }],
+    }
+
+    # 模拟已通过 IPC 核对身份的周期结果，保留真实识别器整理流程。
+    def recognize_images(images, cls_diagnostics):
+        cls_diagnostics.update(diagnostics)
+        return [
+            {
+                "blocks": [],
+                "review_reason": "无法确定文字方向。" if outcome == "orientation_unknown" else None,
+            }
+            for image in images
+        ]
+
+    final_text = ("BELT123456",) if outcome == "success" else ()
+    select_text = Mock(return_value=(final_text, selection[:1], ((frames[1].frame_id,),), None, (0.99,)))
+    monkeypatch.setattr(recognizer, "generate_final_text_and_images", select_text)
+    worker = SimpleNamespace(recognize_prepared_images=recognize_images)
+    result = recognizer.recognize_qualified_frames(worker, "cycle-1", frames, selection)
+    assert result.cls_diagnostics["cycle_id"] == "cycle-1"
+    if outcome == "orientation_unknown":
+        select_text.assert_not_called()
+
+    # 经过真实后台证据保存和数据库写入，三个出口均保留 CLS 文件。
+    context = create_closed_cycle(machine, "cycle-1", result)
+    await machine.try_finalize_cycle_result(context.cycle)
+    await context.result_storage_task
+    await asyncio.sleep(0)
+    record = CycleRecordRepo(review_runtime.configuration.database_path).get_record("cycle-1")
+    directory = Path(record["evidence_directory"])
+    report = json.loads((directory / "cls/results.json").read_text(encoding="utf-8"))
+    assert report["machine_id"] == "1"
+    assert report["cycle_id"] == "cycle-1"
+    assert report["direction"] == diagnostics["direction"]
+    assert report["rounds"][0]["candidates"][0]["confidence"] == 0.987654321
+    assert (directory / "cls/round_01/candidate_01.png").is_file()
+    assert record["needs_review"] == (outcome != "success")
+    assert context.cycle.state == CycleState.COMMITTED
+
+
 @pytest.mark.parametrize(
     "invalid_results, expected_error",
     [

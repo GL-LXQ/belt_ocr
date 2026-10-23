@@ -151,6 +151,31 @@ def test_protocol_rejects_mismatched_request_and_frame(
     assert manager._communication_finished.is_set()
 
 
+@pytest.mark.parametrize("mismatch", ["request", "cycle", "payload_cycle"])
+def test_diagnostics_reject_other_request_or_cycle(create_protocol_manager, mismatch):
+    # 在正常逐图结果后发送归属错误的独立 CLS 载荷。
+    def serve_cycle(connection):
+        request_id, cycle_id, received_frames = receive_cycle(connection, 2)
+        for header, pixels in received_frames:
+            connection.send(("image", request_id, header[1], {"blocks": []}))
+        connection.send((
+            "cls_diagnostics",
+            request_id + (mismatch == "request"),
+            "other-cycle" if mismatch == "cycle" else cycle_id,
+            {
+                "cycle_id": "other-cycle" if mismatch == "payload_cycle" else cycle_id,
+                "rounds": [],
+            },
+        ))
+
+    manager, errors = create_protocol_manager(serve_cycle)
+    diagnostics = {}
+    with manager.request("machine-a", "cycle-a", 3):
+        with pytest.raises(OcrProcessError, match="CLS 诊断请求或周期身份不匹配"):
+            manager.recognize_prepared_images(build_preprocessed_images(1), diagnostics)
+    assert diagnostics == {}
+
+
 @pytest.mark.parametrize("after_acknowledgement", [False, True])
 def test_worker_model_failure_keeps_original_traceback(
     create_protocol_manager, after_acknowledgement

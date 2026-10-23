@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 import pytest
 
-from src.ocr_pipeline.backends.paddle_ocr_backend import PaddleOCRBackend
+from src.ocr_pipeline.backends.paddle_ocr_backend import PaddleOCRBackend, TextRegion
 from src.ocr_pipeline.config import OCRConfig
 from src.ocr_pipeline.types import TextOrientationUnknownError
 import src.ocr_pipeline.backends.paddle_ocr_backend as backend_module
@@ -153,22 +153,25 @@ def test_reliable_pair_corrects_all_crops_once(
 
 
 @pytest.mark.parametrize(
-    "initial_scores, supplemental_scores, expected_batch_sizes, confirmed",
+    "score_batches, confirmed",
     [
-        ([0.99, 0.5], [0.95], [2, 1], True),
-        ([0.5, 0.5], [0.96, 0.98], [2, 2], True),
-        ([0.99, 0.5], [0.5], [2, 1], False),
-        ([0.5, 0.5], [0.95, 0.5], [2, 2], False),
+        ([[0.99, 0.5], [0.95]], True),
+        ([[0.5, 0.5], [0.96, 0.98]], True),
+        ([[0.99, 0.5], [0.5], [0.95]], True),
+        ([[0.5, 0.5], [0.5, 0.5], [0.96, 0.98]], True),
+        ([[0.5, 0.5], [0.95, 0.5], [0.96]], True),
+        ([[0.99, 0.5], [0.5], [0.5]], False),
+        ([[0.5, 0.5], [0.95, 0.5], [0.5]], False),
+        ([[0.5, 0.5], [0.5, 0.5], [0.5, 0.5]], False),
     ],
 )
-def test_supplement_only_runs_one_new_batch(
-    simulated_backend, initial_scores, supplemental_scores,
-    expected_batch_sizes, confirmed, caplog,
+def test_supplement_stops_after_success_or_three_rounds(
+    simulated_backend, score_batches, confirmed, caplog,
 ):
     models = simulated_backend.models
     models.classification_batches = [
-        [create_classification(180, score) for score in initial_scores],
-        [create_classification(180, score) for score in supplemental_scores],
+        [create_classification(180, score) for score in scores]
+        for scores in score_batches
     ]
     images = create_images(6)
     caplog.set_level(logging.DEBUG)
@@ -180,7 +183,9 @@ def test_supplement_only_runs_one_new_batch(
             simulated_backend.backend.predict_cycle(images)
         assert models.recognition_calls == []
 
-    assert [call[1] for call in models.classification_calls] == expected_batch_sizes
+    assert [call[1] for call in models.classification_calls] == [
+        len(scores) for scores in score_batches
+    ]
     classified_images = [
         image for call in models.classification_calls for image in call[0]
     ]
@@ -188,7 +193,8 @@ def test_supplement_only_runs_one_new_batch(
     assert len(models.detection_calls) == 3
     expected_direction = "180°" if confirmed else "无法确定"
     assert caplog.messages[0].startswith(
-        f"OCR文字方向判断，方向：{expected_direction}，分类调用：2次，耗时："
+        f"OCR文字方向判断，方向：{expected_direction}，"
+        f"分类调用：{len(score_batches)}次，耗时："
     )
     assert caplog.messages[0].endswith("ms")
 
@@ -205,6 +211,21 @@ def test_any_reliable_conflict_requires_review(simulated_backend, supplemental):
         simulated_backend.backend.predict_cycle(create_images(4))
 
     assert len(models.classification_calls) == (2 if supplemental else 1)
+    assert models.recognition_calls == []
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_third_round_keeps_model_failure_and_reliable_conflict_separate(simulated_backend, conflict):
+    models = simulated_backend.models
+    models.classification_batches = [
+        [create_classification(0, 0.99), create_classification(0, 0.5)],
+        [create_classification(0, 0.5)],
+        [create_classification(180)] if conflict else RuntimeError("第三轮模型故障"),
+    ]
+    expected_error = TextOrientationUnknownError if conflict else RuntimeError
+    with pytest.raises(expected_error):
+        simulated_backend.backend.predict_cycle(create_images(6))
+    assert [call[1] for call in models.classification_calls] == [2, 1, 1]
     assert models.recognition_calls == []
 
 
@@ -241,138 +262,122 @@ def test_candidates_can_come_from_later_detection_batches(simulated_backend):
     assert len(models.recognition_calls) == 2
 
 
-def test_candidates_prefer_two_long_lines_from_same_image(simulated_backend):
-    models = simulated_backend.models
-    first_polygon = create_polygon(width=180)
-    second_polygon = create_polygon(top=50, width=160)
-    other_image_polygon = create_polygon(width=40)
-    models.polygons = {
-        1: [first_polygon, second_polygon],
-        2: [other_image_polygon],
-    }
-    models.classification_batches = [[create_classification(0)] * 2]
-    images = create_images(2)
-
-    simulated_backend.backend.predict_cycle(images)
-
-    selected_crops = models.classification_calls[0][0]
-    np.testing.assert_array_equal(
-        selected_crops[0], PaddleOCRBackend._crop_polygon(images[0], first_polygon)
-    )
-    np.testing.assert_array_equal(
-        selected_crops[1],
-        PaddleOCRBackend._crop_polygon(images[0], second_polygon),
-    )
-    assert len(models.recognition_calls[0][0]) == 3
-
-
-@pytest.mark.parametrize("supplemental_count", [1, 2])
-def test_supplemental_candidates_can_remain_in_same_image(
-    simulated_backend, supplemental_count,
-):
-    models = simulated_backend.models
-    models.polygons = {
-        1: [
-            create_polygon(top=15 + index * 20, width=180 - index * 20, height=12)
-            for index in range(4)
-        ],
-        2: [create_polygon(width=40)],
-    }
-    models.classification_batches = [
-        [
-            create_classification(0, 0.99 if supplemental_count == 1 else 0.5),
-            create_classification(0, 0.5),
-        ],
-        [create_classification(0)] * supplemental_count,
-    ]
-    images = create_images(2)
-
-    simulated_backend.backend.predict_cycle(images)
-
-    # 补判继续使用同图中较长的新框，不优先切换到另一张图片。
-    assert [call[1] for call in models.classification_calls] == [2, supplemental_count]
-    supplemental_crops = models.classification_calls[1][0]
-    for crop, polygon in zip(
-        supplemental_crops, models.polygons[1][2:2 + supplemental_count]
-    ):
-        np.testing.assert_array_equal(
-            crop, PaddleOCRBackend._crop_polygon(images[0], polygon)
-        )
-    assert len(models.detection_calls) == 1
-    assert len(models.recognition_calls) == 1
-
-
 @pytest.mark.parametrize(
-    "polygons",
+    "heights, expected_indices",
     [
-        [create_polygon(width=2, height=2), create_polygon(top=50, width=3, height=2)],
-        [
-            create_polygon(width=8, height=10),
-            create_polygon(top=50, width=9, height=10),
-        ],
-        [create_polygon(left=0), create_polygon(left=0, top=50)],
+        ([20], [0]),
+        ([10, 20], [1, 0]),
+        ([20, 10], [0, 1]),
+        ([40, 12, 30], [1, 0, 2]),
+        ([20, 25, 10, 15], [2, 1, 0, 3]),
+        ([20, 10, 25, 15], [1, 2, 0, 3]),
+        ([10, 15, 40, 20, 30], [2, 1, 3, 0, 4]),
+        ([10, 15, 40, 20, 30, 25], [3, 2, 1, 4, 0, 5]),
+        ([10, 15, 20, 40, 30, 25, 15], [3, 2, 4, 1, 5, 0, 6]),
     ],
 )
+def test_group_candidates_follow_vertical_position_and_middle_row_rules(
+    simulated_backend, heights, expected_indices,
+):
+    # 故意反转输入顺序，行高与上下位置没有排序关系。
+    regions = [
+        TextRegion(
+            0, index, create_polygon(top=100 * index, height=height),
+            np.zeros((height, 120, 3), dtype=np.uint8),
+        )
+        for index, height in enumerate(heights)
+    ]
+    candidates = simulated_backend.backend._select_orientation_regions(list(reversed(regions)))
+    assert [region.line_index for region in candidates] == expected_indices
+    assert len({id(region) for region in candidates}) == len(regions)
+
+
+@pytest.mark.parametrize("multiline_count", [0, 1, 2, 3])
+def test_group_priority_uses_median_width_and_two_multiline_groups(
+    simulated_backend, multiline_count,
+):
+    # 图片零只有一行，其余图片各有独立文字组。
+    regions = [TextRegion(0, 0, create_polygon(width=1000), np.zeros((20, 1000, 3)))]
+    for image_index in range(1, 4):
+        widths = [100 * image_index]
+        if image_index <= multiline_count:
+            widths = [100 * image_index, 100 * image_index, 1500]
+        for line_index, width in enumerate(widths):
+            regions.append(TextRegion(
+                image_index, line_index, create_polygon(top=line_index * 50, width=width),
+                np.zeros((20, width, 3)),
+            ))
+
+    # 多行组中一个异常宽框不能改变中位宽度排序。
+    candidates = simulated_backend.backend._select_orientation_regions(regions)
+    preferred = list(range(multiline_count, 0, -1))[:2]
+    expected_images = preferred + [index for index in (0, 3, 2, 1) if index not in preferred]
+    assert [region.image_index for region in candidates[:4]] == expected_images
+    assert [region.line_index for region in candidates[:4]] == [
+        1 if 0 < index <= multiline_count else 0 for index in expected_images
+    ]
+    assert len({id(region) for region in candidates}) == len(regions)
+
+
+def test_first_choices_precede_remaining_rows_from_longer_groups(simulated_backend):
+    # 同图有两个分开的长文字组，另一张图只有一行。
+    regions = [
+        TextRegion(
+            image_index, line_index, create_polygon(left=left, top=top, width=width, height=height),
+            np.zeros((height, width, 3)),
+        )
+        for image_index, line_index, left, top, width, height in [
+            (0, 0, 10, 10, 180, 10),
+            (0, 1, 10, 50, 180, 20),
+            (0, 2, 250, 10, 120, 20),
+            (0, 3, 250, 50, 120, 10),
+            (1, 0, 10, 10, 40, 20),
+        ]
+    ]
+    candidates = simulated_backend.backend._select_orientation_regions(regions)
+    assert [(region.image_index, region.line_index) for region in candidates] == [
+        (0, 1), (0, 2), (1, 0), (0, 0), (0, 3),
+    ]
+
+
+def test_three_rounds_can_use_remaining_rows_of_one_group(simulated_backend):
+    # 六行文字只属于一个组，中间第四行比第三行矮。
+    models = simulated_backend.models
+    polygons = [
+        create_polygon(top=5 + index * 15, height=6 if index == 3 else 10)
+        for index in range(6)
+    ]
+    models.polygons = {1: polygons}
+    models.classification_batches = [
+        [create_classification(180, 0.5)] * 2,
+        [create_classification(180, 0.5)] * 2,
+        [create_classification(180, 0.99)] * 2,
+    ]
+    images = create_images(1)
+    results = simulated_backend.backend.predict_cycle(images)
+
+    # 三轮按中间向两侧使用所有行，各行只执行一次 CLS。
+    actual_inputs = [image for call in models.classification_calls for image in call[0]]
+    for actual, line_index in zip(actual_inputs, [3, 2, 1, 4, 0, 5]):
+        expected = PaddleOCRBackend._crop_polygon(images[0], polygons[line_index])
+        np.testing.assert_array_equal(actual, expected)
+    assert [call[1] for call in models.classification_calls] == [2, 2, 2]
+    assert len(results[0]) == 6
+
+
+@pytest.mark.parametrize("width, height, left", [(2, 2, 12), (8, 10, 12), (120, 20, 0)])
 def test_small_vertical_and_edge_crops_remain_valid_candidates(
-    simulated_backend, polygons,
+    simulated_backend, width, height, left,
 ):
     models = simulated_backend.models
-    models.polygons = {1: polygons}
+    models.polygons = {1: [
+        create_polygon(left=left, width=width, height=height),
+        create_polygon(left=left, top=50, width=width, height=height),
+    ]}
     models.classification_batches = [[create_classification(0)] * 2]
-
     output = simulated_backend.backend.predict_cycle(create_images(1))
-
     assert len(output[0]) == 2
     assert [call[1] for call in models.classification_calls] == [2]
-    assert len(models.recognition_calls[0][0]) == 2
-
-
-def test_edge_crops_have_lower_priority_without_being_discarded(simulated_backend):
-    models = simulated_backend.models
-    edge_polygon = create_polygon(left=0, width=210)
-    first_inner_polygon = create_polygon(top=45, width=100)
-    second_inner_polygon = create_polygon(top=72, width=80)
-    models.polygons = {
-        1: [edge_polygon, first_inner_polygon, second_inner_polygon],
-    }
-    models.classification_batches = [[create_classification(0)] * 2]
-    images = create_images(1)
-
-    output = simulated_backend.backend.predict_cycle(images)
-
-    selected_crops = models.classification_calls[0][0]
-    for selected_crop, polygon in zip(
-        selected_crops, [first_inner_polygon, second_inner_polygon]
-    ):
-        np.testing.assert_array_equal(
-            selected_crop, PaddleOCRBackend._crop_polygon(images[0], polygon)
-        )
-    assert len(output[0]) == 3
-    assert len(models.recognition_calls[0][0]) == 3
-
-
-@pytest.mark.parametrize("lower_priority", ["vertical", "edge"])
-def test_candidates_preserve_horizontal_and_inner_priorities(
-    simulated_backend, lower_priority,
-):
-    models = simulated_backend.models
-    models.polygons = {
-        1: [create_polygon(width=120), create_polygon(top=50, width=110)],
-        2: [
-            create_polygon(width=8, height=10)
-            if lower_priority == "vertical" else create_polygon(left=0),
-        ],
-    }
-    models.classification_batches = [[create_classification(0)] * 2]
-
-    images = create_images(2)
-    simulated_backend.backend.predict_cycle(images)
-
-    selected_crops = models.classification_calls[0][0]
-    for selected_crop, polygon in zip(selected_crops, models.polygons[1]):
-        np.testing.assert_array_equal(
-            selected_crop, PaddleOCRBackend._crop_polygon(images[0], polygon)
-        )
 
 
 def test_empty_detection_crops_are_not_used_for_classification(simulated_backend):
@@ -442,10 +447,22 @@ def test_failed_and_unknown_cycles_leave_no_direction(simulated_backend):
     np.testing.assert_array_equal(models.recognition_calls[-1][0][0], expected)
 
 
-def test_confidence_threshold_accepts_official_float32_boundary(simulated_backend):
+@pytest.mark.parametrize("confidence", [np.float32(0.90), 0.8999999, 0.90, 0.9000001])
+def test_confidence_threshold_uses_original_precision(simulated_backend, confidence):
     models = simulated_backend.models
-    models.classification_batches = [[create_classification(0, np.float32(0.90))] * 2]
-    assert len(simulated_backend.backend.predict_cycle(create_images(2))) == 2
+    models.classification_batches = [[create_classification(0, confidence)] * 2]
+    events = []
+    if float(confidence) >= 0.90:
+        simulated_backend.backend.predict_cycle(
+            create_images(2), classification_callback=events.append
+        )
+    else:
+        with pytest.raises(TextOrientationUnknownError):
+            simulated_backend.backend.predict_cycle(
+                create_images(2), classification_callback=events.append
+            )
+    classification = next(event for event in events if event["stage"] == "classification")
+    assert classification["candidates"][0]["confidence"] == float(confidence)
     assert len(models.classification_calls) == 1
 
 

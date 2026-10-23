@@ -19,6 +19,7 @@ from src.evidence_storage import (
     EvidenceWriteError,
     cleanup_evidence_write,
     save_evidence_images,
+    save_cls_diagnostics,
 )
 from src.enums import (
     EventType,
@@ -2241,8 +2242,11 @@ class MachineRuntime:
         )
 
         # 启动本轮保存任务，不阻塞机器事件和 DI 轮询。
+        storage_arguments = (cycle, record, evidence_frames)
+        if ocr_result.cls_diagnostics is not None:
+            storage_arguments += (ocr_result.cls_diagnostics,)
         cycle_context.result_storage_task = asyncio.create_task(
-            self.store_cycle_result(cycle, record, evidence_frames)
+            self.store_cycle_result(*storage_arguments)
         )
         cycle_context.result_storage_task.add_done_callback(
             lambda task: self.handle_result_storage_finished(task, cycle.cycle_id)
@@ -2285,6 +2289,7 @@ class MachineRuntime:
         cycle: Cycle,
         record: CycleRecord,
         evidence_frames: tuple[CycleFrame, ...],
+        cls_diagnostics: dict | None = None,
     ) -> None:
         """保存证据和周期记录，并更新所属周期的最终状态。
 
@@ -2292,6 +2297,7 @@ class MachineRuntime:
             cycle: 当前正在保存结果的周期。
             record: 本轮正式周期记录。
             evidence_frames: 本轮需要保存的证据帧。
+            cls_diagnostics: 本周期可选的 CLS 诊断证据。
 
         Returns:
             返回示例：
@@ -2299,10 +2305,11 @@ class MachineRuntime:
         """
         # 在线程中保存证据图片，然后写入周期记录。
         try:
+            storage_arguments = (record, evidence_frames)
+            if cls_diagnostics is not None:
+                storage_arguments += (cls_diagnostics,)
             await run_blocking_operation(
-                self.save_evidence_images_and_cycle_record,
-                record,
-                evidence_frames,
+                self.save_evidence_images_and_cycle_record, *storage_arguments
             )
         except MvsError as error:
             # 保存证据图片编码错误。
@@ -2402,12 +2409,14 @@ class MachineRuntime:
         self,
         record: CycleRecord,
         evidence_frames: tuple[CycleFrame, ...],
+        cls_diagnostics: dict | None = None,
     ) -> None:
         """逐张保存证据图片，再写入本轮周期记录。
 
         Args:
             record: 本轮周期的业务字段和证据图片目录。
             evidence_frames: 本轮需要保存的原始帧。
+            cls_diagnostics: 本周期可选的 CLS 诊断证据。
 
         Returns:
             返回示例：
@@ -2437,6 +2446,15 @@ class MachineRuntime:
             # 数据库失败时只清理本次新建的图片和空目录。
             cleanup_evidence_write(write_result)
             raise
+
+        # 周期正式结果写入成功后，在现有保存线程中保存 CLS 诊断。
+        if cls_diagnostics is not None:
+            save_cls_diagnostics(
+                record.evidence_directory,
+                cls_diagnostics,
+                record.machine_id,
+                record.cycle_id,
+            )
 
     def schedule_timeout(
         self, cycle: Cycle, event_type: EventType, timeout_ms: int

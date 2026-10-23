@@ -33,6 +33,7 @@ def _create_recognizer(monkeypatch, no_text_result, edge_result):
     recognizer.roi_config = SimpleNamespace(enabled=False)
     recognizer.preprocessor = _Preprocessor()
     recognizer.frame_debug_enabled = False
+    recognizer.save_cls_diagnostics = False
     monkeypatch.setattr(text_recognizer_module, "analyze_no_text_frame", lambda image: no_text_result)
     monkeypatch.setattr(text_recognizer_module, "analyze_edge_text", lambda image: edge_result)
     return recognizer

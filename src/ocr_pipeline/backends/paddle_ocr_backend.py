@@ -26,6 +26,7 @@ class TextRegion:
     line_index: int
     polygon: np.ndarray
     image: np.ndarray
+    initial_group_index: int | None = None
 
 
 class PaddleOCRBackend:
@@ -366,6 +367,31 @@ class PaddleOCRBackend:
                     regions.append(TextRegion(image_index, line_index, polygon, crop))
         return regions
 
+    @staticmethod
+    def _merge_horizontal_intervals(intervals: list[dict], maximum_gap: int) -> list[dict]:
+        """按横向间距合并范围，并保留每组的检测框索引。
+
+        Args:
+            intervals: 各检测框或已有组的横向范围和 first_box_indices。
+            maximum_gap: 允许合并的最大横向间距。
+
+        Returns:
+            按左边界排列的文字组。
+        """
+        groups = []
+        for interval in sorted(intervals, key=lambda interval: interval["x_min"]):
+            # 将横向相邻或重叠的范围合并到当前组。
+            if groups and interval["x_min"] - groups[-1]["x_max"] <= maximum_gap:
+                groups[-1]["x_max"] = max(groups[-1]["x_max"], interval["x_max"])
+                groups[-1]["first_box_indices"].extend(interval["first_box_indices"])
+            else:
+                # 为新的横向范围建立独立组，复制其检测框索引。
+                groups.append({
+                    **interval,
+                    "first_box_indices": list(interval["first_box_indices"]),
+                })
+        return groups
+
     def _plan_detection_crops(self, polygons: list[np.ndarray], width: int) -> dict:
         """按横向间距生成两层文字组和完整高度裁剪计划。
 
@@ -392,20 +418,8 @@ class PaddleOCRBackend:
         # 依次完成初步文字组和最终裁剪组的连续聚合。
         grouping_layers = []
         for gap in (self._det_initial_group_gap_px, self._det_crop_group_gap_px):
-            groups = []
-            for interval in intervals:
-                if groups and interval["x_min"] - groups[-1]["x_max"] <= gap:
-                    groups[-1]["x_max"] = max(groups[-1]["x_max"], interval["x_max"])
-                    groups[-1]["first_box_indices"].extend(
-                        interval["first_box_indices"]
-                    )
-                else:
-                    groups.append({
-                        **interval,
-                        "first_box_indices": list(interval["first_box_indices"]),
-                    })
-            grouping_layers.append(groups)
-            intervals = groups
+            intervals = self._merge_horizontal_intervals(intervals, gap)
+            grouping_layers.append(intervals)
 
         # 按边距扩充最终裁剪组，并截断到图片有效横向范围。
         crops = []
@@ -759,8 +773,20 @@ class PaddleOCRBackend:
                 candidate = sources[id(polygon)]
                 candidate["crop_valid"] = text_image is not None
                 if text_image is not None:
+                    # 按还原后的 X 重叠长度关联初步组，并列时保留靠左组。
+                    left = float(np.min(polygon[:, 0]))
+                    right = float(np.max(polygon[:, 0]))
+                    overlaps = [
+                        max(0.0, min(right, group["x_max"]) - max(left, group["x_min"]))
+                        for group in plan["initial_groups"]
+                    ]
+                    initial_group_index = None
+                    if overlaps and max(overlaps) > 0:
+                        initial_group_index = max(range(len(overlaps)), key=overlaps.__getitem__)
+
+                    # 保留有效最终框及其归组结果，未匹配框交给 CLS 兜底分组。
                     regions.append(
-                        TextRegion(image_index, line_index, polygon, text_image)
+                        TextRegion(image_index, line_index, polygon, text_image, initial_group_index)
                     )
                     if diagnostic_callback is not None:
                         final_boxes.append({
@@ -859,39 +885,95 @@ class PaddleOCRBackend:
             recognized.append((str(text), float(score)))
         return recognized
 
-    def _select_orientation_regions(
-        self, regions: list[TextRegion], images: list[np.ndarray]
-    ) -> list[TextRegion]:
-        """按横向长度和边界位置安排有效方向候选。
+    @staticmethod
+    def _order_group_orientation_regions(regions: list[TextRegion]) -> list[TextRegion]:
+        """按上下位置选出首选行，再从中间向两侧安排剩余行。
 
         Args:
-            regions: 裁剪阶段已保留的全部有效文字区域。
-            images: 按全周期索引排列的原始增强图片。
+            regions: 同一张图、同一文字组中的最终有效检测框。
 
         Returns:
-            list[TextRegion]: 按优先级排序的候选，不限制来源图片。
+            首选行在前、所有其他行不重复排列的候选列表。
         """
-        # 读取真实 ROI 边界，标记贴边候选并保留所有有效裁剪图。
-        ranked_regions = []
-        for region in regions:
-            height, width = region.image.shape[:2]
-            source_height, source_width = images[region.image_index].shape[:2]
-            left, top = np.min(region.polygon, axis=0)
-            right, bottom = np.max(region.polygon, axis=0)
-            touches_edge = (
-                left <= self._edge_margin_px
-                or top <= self._edge_margin_px
-                or right >= source_width - self._edge_margin_px
-                or bottom >= source_height - self._edge_margin_px
-            )
-            priority = (height > width, touches_edge, -width, -height)
-            ranked_regions.append((priority, region))
+        # 按检测框的纵向中心排序，保留真实上下位置。
+        ordered_regions = sorted(regions, key=lambda region: float(
+            np.min(region.polygon[:, 1]) + np.max(region.polygon[:, 1])
+        ))
+        row_count = len(ordered_regions)
+        middle_position = (row_count - 1) / 2
+        row_indices = sorted(
+            range(row_count), key=lambda index: (abs(index - middle_position), index)
+        )
 
-        # 直接按候选优先级排序，首次选框和补判共用此顺序。
-        return [
-            region
-            for priority, region in sorted(ranked_regions, key=lambda item: item[0])
+        # 两行时优先较高行，其他偶数行优先中间两行中较矮的一行。
+        if row_count % 2 == 0:
+            first_region = ordered_regions[row_indices[0]]
+            second_region = ordered_regions[row_indices[1]]
+            first_height = float(np.ptp(first_region.polygon[:, 1]))
+            second_height = float(np.ptp(second_region.polygon[:, 1]))
+            choose_second = (
+                second_height > first_height if row_count == 2
+                else second_height < first_height
+            )
+            if choose_second:
+                row_indices[0], row_indices[1] = row_indices[1], row_indices[0]
+        return [ordered_regions[index] for index in row_indices]
+
+    def _select_orientation_regions(self, regions: list[TextRegion]) -> list[TextRegion]:
+        """按文字组宽度、行数和组内位置安排整个周期的 CLS 候选。
+
+        Args:
+            regions: 最终 DET 裁剪出的有效区域及其初步文字组编号。
+
+        Returns:
+            各组首选行在前、剩余行在后的候选列表，不重复使用文本框。
+        """
+        # 将不同图片的检测框分别归组，不合并重复拍摄的文字行数。
+        regions_by_image = {}
+        for region in regions:
+            regions_by_image.setdefault(region.image_index, []).append(region)
+        text_groups = []
+        for image_regions in regions_by_image.values():
+            matched_groups = {}
+            unmatched_regions = []
+            for region in image_regions:
+                if region.initial_group_index is None:
+                    unmatched_regions.append(region)
+                else:
+                    matched_groups.setdefault(region.initial_group_index, []).append(region)
+            text_groups.extend(matched_groups.values())
+
+            # 单次 DET 或未匹配初步组的最终框，复用横向间距合并逻辑。
+            intervals = [{
+                "x_min": float(np.min(region.polygon[:, 0])),
+                "x_max": float(np.max(region.polygon[:, 0])),
+                "first_box_indices": [index],
+            } for index, region in enumerate(unmatched_regions)]
+            fallback_groups = self._merge_horizontal_intervals(intervals, self._det_initial_group_gap_px)
+            text_groups.extend([
+                [unmatched_regions[index] for index in group["first_box_indices"]]
+                for group in fallback_groups
+            ])
+
+        # 用最终框宽度的中位数排序，避免单个异常宽框主导组顺序。
+        text_groups.sort(key=lambda group: -float(np.median([
+            np.ptp(region.polygon[:, 0]) for region in group
+        ])))
+        ordered_groups = [self._order_group_orientation_regions(group) for group in text_groups]
+        preferred_indices = [
+            index for index, group in enumerate(ordered_groups) if len(group) >= 2
+        ][:2]
+
+        # 优先两个多行长文字组，再按宽度补齐其他组的首选行。
+        first_choice_indices = preferred_indices + [
+            index for index in range(len(ordered_groups)) if index not in preferred_indices
         ]
+        candidates = [ordered_groups[index][0] for index in first_choice_indices]
+
+        # 各组首选行全部用完后，按组宽从中间向两侧使用剩余行。
+        for group in ordered_groups:
+            candidates.extend(group[1:])
+        return candidates
 
     def _classify_orientation(
         self,
@@ -922,7 +1004,7 @@ class PaddleOCRBackend:
         for region, result in zip(regions, results):
             payload = self._payload_from_result(result)
             label = payload["label_names"][0]
-            score = round(float(payload["scores"][0]), 5)
+            score = float(payload["scores"][0])
             if label not in direction_labels or not 0 <= score <= 1:
                 raise RuntimeError("PaddleOCR 方向分类结果格式错误")
             if score >= self._orientation_confidence_threshold:
@@ -944,12 +1026,14 @@ class PaddleOCRBackend:
         images: list[np.ndarray],
         *,
         diagnostic_callback: Callable[[dict], None] | None = None,
+        classification_callback: Callable[[dict], None] | None = None,
     ) -> list[list[OCRLine]]:
         """检测本周期全部图片，确认统一方向后按原批次执行识别。
 
         Args:
             images: 本周期按帧顺序排列的增强图片。
             diagnostic_callback: 接收输入区域、批次结果、方向统计和周期耗时的回调。
+            classification_callback: 仅接收 CLS 输入、结果和方向统计的生产回调。
 
         Returns:
             list[list[OCRLine]]: 与输入图片一一对应的文字行。
@@ -965,6 +1049,7 @@ class PaddleOCRBackend:
         orientation_status = "unknown"
         orientation_reason = None
         orientation_reported = False
+        orientation_callback = classification_callback or diagnostic_callback
 
         # 仅为诊断请求保留周期边界，不在后端实例上共享计时状态。
         cycle_timing = {
@@ -1041,117 +1126,87 @@ class PaddleOCRBackend:
                         },
                     })
 
-            # 首次选取两个有效区域，不足两个时直接进入人工复核。
+            # 按统一候选顺序补足可靠结果，最多调用三轮 CLS。
             if cycle_timing is not None:
                 cycle_timing["failure_stage"] = "CLS"
-            candidates = self._select_orientation_regions(all_regions, images)
-            if len(candidates) < 2:
-                orientation_reason = "有效文字框不足两个，未执行 CLS。"
-                raise TextOrientationUnknownError("无法确定文字方向。")
-            selected_regions = candidates[:2]
-            classification_diagnostics = [] if diagnostic_callback else None
-
-            # 在首次分类前交付实际输入区域。
-            if diagnostic_callback is not None:
-                diagnostic_callback({
-                    "stage": "classification_input",
-                    "call_number": classification_call_count + 1,
-                    "regions": selected_regions,
-                })
-            classification_started_at = perf_counter()
-            classification_call_count += 1
-            try:
-                reliable_directions = self._classify_orientation(
-                    selected_regions, classification_diagnostics
-                )
-            finally:
-                classification_round_elapsed_ms = (
-                    perf_counter() - classification_started_at
-                ) * 1000
-                classification_elapsed_ms += classification_round_elapsed_ms
-
-            # 在后续判断和 REC 前交付本轮真实分类结果。
-            if diagnostic_callback is not None:
-                diagnostic_callback({
-                    "stage": "classification",
-                    "call_number": classification_call_count,
-                    "supplemental": False,
-                    "reason": None,
-                    "candidate_count": len(selected_regions),
-                    "confidence_threshold": self._orientation_confidence_threshold,
-                    "elapsed_ms": classification_round_elapsed_ms,
-                    "candidates": classification_diagnostics,
-                })
-
-            # 任意两个可靠方向相反时直接进入人工复核。
-            if len(set(reliable_directions)) > 1:
-                orientation_reason = "可靠方向发生冲突。"
-                raise TextOrientationUnknownError("无法确定文字方向。")
-
-            # 按缺少的可靠判断数量补充新区域，最多再调用一次 CLS。
-            if len(reliable_directions) < 2:
-                supplemental_count = 2 - len(reliable_directions)
-                supplemental_regions = candidates[2:2 + supplemental_count]
-                if len(supplemental_regions) < supplemental_count:
-                    orientation_reason = "可靠判断不足两个，补充文字框不足。"
+            candidates = self._select_orientation_regions(all_regions)
+            reliable_directions = []
+            used_candidate_count = 0
+            for round_number in range(1, 4):
+                required_count = 2 - len(reliable_directions)
+                selected_regions = candidates[
+                    used_candidate_count:used_candidate_count + required_count
+                ]
+                if len(selected_regions) < required_count:
+                    orientation_reason = (
+                        "有效文字框不足两个，未执行 CLS。"
+                        if round_number == 1
+                        else "可靠判断不足两个，补充文字框不足。"
+                    )
                     raise TextOrientationUnknownError("无法确定文字方向。")
-                supplemental_reason = (
-                    "仅有一个可靠判断，补充一个文字框。"
-                    if supplemental_count == 1
-                    else "首次两个判断均不可靠，补充两个文字框。"
-                )
-                classification_diagnostics = [] if diagnostic_callback else None
+                used_candidate_count += required_count
 
-                # 在补判分类前交付本轮新选中的输入区域。
-                if diagnostic_callback is not None:
-                    diagnostic_callback({
+                # 记录本轮补判原因及实际输入，不重新裁剪文字框。
+                supplemental_reason = None
+                if round_number > 1:
+                    supplemental_reason = (
+                        "仅有一个可靠判断，补充一个文字框。"
+                        if required_count == 1
+                        else "尚无可靠判断，补充两个文字框。"
+                    )
+                classification_diagnostics = [] if orientation_callback else None
+                if orientation_callback is not None:
+                    orientation_callback({
                         "stage": "classification_input",
-                        "call_number": classification_call_count + 1,
-                        "regions": supplemental_regions,
+                        "call_number": round_number,
+                        "regions": selected_regions,
                     })
+
+                # 执行本轮分类并累计可靠方向。
                 classification_started_at = perf_counter()
                 classification_call_count += 1
                 try:
-                    reliable_directions.extend(
-                        self._classify_orientation(
-                            supplemental_regions, classification_diagnostics
-                        )
-                    )
+                    reliable_directions.extend(self._classify_orientation(
+                        selected_regions, classification_diagnostics
+                    ))
                 finally:
+                    # 累计本轮模型调用的实际耗时。
                     classification_round_elapsed_ms = (
                         perf_counter() - classification_started_at
                     ) * 1000
                     classification_elapsed_ms += classification_round_elapsed_ms
 
-                # 补判只报告新文字框已经产生的分类结果。
-                if diagnostic_callback is not None:
-                    diagnostic_callback({
+                # 交付全部真实置信度，包括未达到阈值的结果。
+                if orientation_callback is not None:
+                    orientation_callback({
                         "stage": "classification",
-                        "call_number": classification_call_count,
-                        "supplemental": True,
+                        "call_number": round_number,
+                        "supplemental": round_number > 1,
                         "reason": supplemental_reason,
-                        "candidate_count": len(supplemental_regions),
-                        "confidence_threshold": (
-                            self._orientation_confidence_threshold
-                        ),
+                        "candidate_count": len(selected_regions),
+                        "confidence_threshold": self._orientation_confidence_threshold,
                         "elapsed_ms": classification_round_elapsed_ms,
                         "candidates": classification_diagnostics,
                     })
 
-            # 至少两个可靠判断一致且没有可靠冲突时确认周期方向。
-            if len(reliable_directions) < 2 or len(set(reliable_directions)) != 1:
-                orientation_reason = (
-                    "补判后可靠方向发生冲突。"
-                    if len(set(reliable_directions)) > 1
-                    else "补判后仍不足两个可靠一致判断。"
-                )
+                # 可靠方向冲突时立即复核，两个可靠同向结果到齐后停止。
+                if len(set(reliable_directions)) > 1:
+                    orientation_reason = (
+                        "可靠方向发生冲突。" if round_number == 1
+                        else "补判后可靠方向发生冲突。"
+                    )
+                    raise TextOrientationUnknownError("无法确定文字方向。")
+                if len(reliable_directions) == 2:
+                    direction = reliable_directions[0]
+                    break
+            else:
+                orientation_reason = "三轮 CLS 后仍不足两个可靠一致判断。"
                 raise TextOrientationUnknownError("无法确定文字方向。")
-            direction = reliable_directions[0]
 
             # 确定周期方向后立即报告，再执行文字识别。
-            if diagnostic_callback is not None:
+            if orientation_callback is not None:
                 orientation_reported = True
-                diagnostic_callback({
+                orientation_callback({
                     "stage": "orientation",
                     "status": "reliable",
                     "direction": direction,
@@ -1215,8 +1270,8 @@ class PaddleOCRBackend:
             )
 
             # 在方向未知或模型异常时也交付已完成的方向统计。
-            if diagnostic_callback is not None and not orientation_reported:
-                diagnostic_callback({
+            if orientation_callback is not None and not orientation_reported:
+                orientation_callback({
                     "stage": "orientation",
                     "status": orientation_status,
                     "direction": direction,

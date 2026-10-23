@@ -68,6 +68,7 @@ class OCRResult:
     review_frames: tuple[CycleFrame, ...] = ()  # 待复核时保留的全部原始帧
     review_reason: str | None = None  # 待复核原因
     recognized_confidences: tuple[float, ...] = ()  # 与最终文字按索引对应的原始识别置信度
+    cls_diagnostics: dict | None = field(default=None, repr=False)  # 本周期的 CLS 证据
 
 
 @dataclass(frozen=True)

@@ -36,6 +36,7 @@ ocr:
   recognition_model: PP-OCRv6_medium_rec     # PaddleOCR 文字识别模型
   orientation_model: PP-LCNet_x1_0_textline_ori    # 文字行 0°、180° 方向分类模型。
   orientation_confidence_threshold: 0.70    # CLS 置信度达到此值时采用该判断；每周期至少两框可靠且方向一致。
+  save_cls_diagnostics: false  # 是否保存正式运行每轮CLS的输入图片、方向和置信度；默认不保存
   detection_model_dir: null    # 自定义文字检测模型目录；null 表示使用模型名称对应的默认模型。
   recognition_model_dir: null    # 自定义文字识别模型目录；null 表示使用模型名称对应的默认模型。
   engine: null    # 底层推理引擎；null 表示使用 PaddleOCR 默认设置。

@@ -227,6 +227,39 @@ def test_debug_supplements_orientation_once(
     assert len(models.detection_calls) == len(models.recognition_calls) == 1
 
 
+@pytest.mark.parametrize("last_score", [0.987654321, 0.5])
+def test_debug_preserves_third_round_inputs_and_raw_scores(debug_cycle, last_score):
+    # 前两轮只得到一个可靠方向，第三轮补一个新的文字框。
+    write_inputs(debug_cycle.input_directory, 4)
+    models = debug_cycle.models
+    models.classification_batches = [
+        [create_classification(180, 0.99), create_classification(0, 0.5)],
+        [create_classification(0, 0.5)],
+        [create_classification(180, last_score)],
+    ]
+    summary = debug.run_debug(
+        debug_cycle.input_directory, debug_cycle.output_directory,
+        engine=debug_cycle.engine,
+    )
+
+    # 调试摘要保留三轮记录，成功与复核都保存实际执行的输入。
+    confirmed = last_score >= 0.90
+    assert summary["success"] == (4 if confirmed else 0)
+    assert summary["review_required"] == (0 if confirmed else 4)
+    assert summary["failed"] == 0
+    cycle = summary["cycles"][0]
+    assert cycle["cls_calls"] == 3
+    assert cycle["classification_rounds"][2]["candidates"][0]["confidence"] == last_score
+    assert [call[1] for call in models.classification_calls] == [2, 1, 1]
+    actual_inputs = [image for call in models.classification_calls for image in call[0]]
+    for identifier, input_image in enumerate(actual_inputs, start=1):
+        result = read_result(debug_cycle.output_directory, identifier)
+        directory = debug_cycle.output_directory / f"image_{identifier:03d}_{identifier:03d}"
+        assert len(result["ocr"]["cls_inputs"]) == 1
+        saved_image = cv2.imread(str(directory / result["ocr"]["cls_inputs"][0]))
+        np.testing.assert_array_equal(saved_image, input_image)
+
+
 @pytest.mark.parametrize("single_image", [False, True])
 def test_unknown_direction_keeps_detection_without_recognition(
     debug_cycle, single_image

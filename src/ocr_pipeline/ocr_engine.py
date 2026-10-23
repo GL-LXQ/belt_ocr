@@ -271,12 +271,14 @@ class BeltOCREngine:
         preprocessed_images: list[tuple[np.ndarray, dict]],
         *,
         diagnostic_callback: Callable[[dict], None] | None = None,
+        classification_callback: Callable[[dict], None] | None = None,
     ) -> list[dict]:
         """统一判断当前周期文字方向，再完成识别、坐标还原和分组。
 
         Args:
             preprocessed_images: 当前周期按帧顺序排列的增强图片和坐标元数据。
             diagnostic_callback: 可选只读回调，接收已完成批次及周期方向统计。
+            classification_callback: 可选生产回调，仅接收 CLS 诊断事件。
 
         Returns:
             每张图片对应一个含 blocks 的结果；方向未知时附带 review_reason。
@@ -288,7 +290,13 @@ class BeltOCREngine:
         images = [image for image, metadata in preprocessed_images]
         try:
             with self._lock:
-                if diagnostic_callback is None:
+                if classification_callback is not None:
+                    raw_lines_list = self.backend.predict_cycle(
+                        images,
+                        diagnostic_callback=diagnostic_callback,
+                        classification_callback=classification_callback,
+                    )
+                elif diagnostic_callback is None:
                     raw_lines_list = self.backend.predict_cycle(images)
                 else:
                     raw_lines_list = self.backend.predict_cycle(

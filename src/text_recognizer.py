@@ -141,6 +141,7 @@ class TextRecognizer:
         self.configuration_path = configuration_directory.resolve() / "config.yaml"
         config = load_config(self.configuration_path)
         self.roi_config = config.roi
+        self.save_cls_diagnostics = config.ocr.save_cls_diagnostics
         self.frame_debug_enabled = config.diagnostics.enabled
         configure_ocr_frame_debug(self.frame_debug_enabled)
 
@@ -434,7 +435,14 @@ class TextRecognizer:
             raise OCRProcessingError("合格帧与增强图片数量不一致")
 
         # 将已准备好的增强图发送给 OCR Worker，避免重复裁剪或增强。
-        image_results = self.recognize_prepared_images(ocr_process, prepared_frames)
+        cls_diagnostics = None
+        if self.save_cls_diagnostics:
+            cls_diagnostics = {}
+            image_results = self.recognize_prepared_images(
+                ocr_process, prepared_frames, cls_diagnostics=cls_diagnostics
+            )
+        else:
+            image_results = self.recognize_prepared_images(ocr_process, prepared_frames)
         result_frames = tuple(qualified_frames)
 
         # 检查 OCR 返回结果的类型和数量。
@@ -473,6 +481,7 @@ class TextRecognizer:
                 line_frame_ids=(),
                 review_frames=cycle_frames,
                 review_reason=direction_review_reason,
+                cls_diagnostics=cls_diagnostics,
             )
 
         # 按输入顺序将 OCR 结果与对应的 frame_id 组合。
@@ -506,6 +515,7 @@ class TextRecognizer:
                 line_frame_ids=(),
                 review_frames=cycle_frames,
                 review_reason=review_reason,
+                cls_diagnostics=cls_diagnostics,
             )
 
         # 返回最终文字及其证据，需要复核时保留全部原图。
@@ -516,6 +526,7 @@ class TextRecognizer:
             review_frames=cycle_frames if review_reason else (),
             review_reason=review_reason,
             recognized_confidences=recognized_confidences,
+            cls_diagnostics=cls_diagnostics,
         )
 
     def _filter_frame_for_ocr(
@@ -802,12 +813,14 @@ class TextRecognizer:
         self,
         ocr_process: OcrProcess,
         prepared_frames: tuple[PreparedOCRFrame, ...],
+        cls_diagnostics: dict | None = None,
     ) -> list[dict]:
         """将合格的增强图像和坐标信息提交给 OCR Worker。
 
         Args:
             ocr_process: 本轮独占的 OCR Worker。
             prepared_frames: 按采集顺序排列的合格增强帧。
+            cls_diagnostics: 开启保存时接收本周期独立的 CLS 诊断载荷。
 
         Returns:
             [
@@ -850,6 +863,8 @@ class TextRecognizer:
                     metadata,
                 )
             )
+        if cls_diagnostics is not None:
+            return ocr_process.recognize_prepared_images(images, cls_diagnostics)
         return ocr_process.recognize_prepared_images(images)
 
     # 最终文字、置信度和证据帧整理。

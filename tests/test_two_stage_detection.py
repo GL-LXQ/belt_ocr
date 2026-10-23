@@ -114,6 +114,75 @@ def test_outside_detection_box_raises_instead_of_empty_crop(create_backend):
         backend._plan_detection_crops([create_polygon(1100, 1200)], 1000)
 
 
+def test_final_boxes_reuse_initial_groups_and_keep_unmatched_boxes(create_backend):
+    # 两个初步组会合并到一个 300px 裁剪组，最终框包含跨组和无重叠情况。
+    backend, detection, orientation, recognition, _ = create_backend()
+    initial_polygons = [create_polygon(100, 180), create_polygon(240, 310)]
+    final_polygons = [
+        create_polygon(110, 170, 5, 15),
+        create_polygon(150, 270, 30, 40),
+        create_polygon(110, 170, 60, 70),
+        create_polygon(170, 300, 10, 30),
+        create_polygon(250, 300, 50, 60),
+        create_polygon(195, 225, 80, 88),
+        create_polygon(200, 230, 100, 115),
+    ]
+    crop_polygons = [polygon - np.array([60, 0]) for polygon in final_polygons]
+    detection.predict.side_effect = [
+        [{"dt_polys": initial_polygons}],
+        [{"dt_polys": crop_polygons}],
+    ]
+    image = np.zeros((140, 500, 3), dtype=np.uint8)
+    regions = backend._detect_two_stage_regions([image], 0, None)
+
+    # 最终框按最大重叠归组，等长重叠归左组，未匹配框仍保留。
+    expected_groups = [0, 0, 0, 1, 1, None, None]
+    for polygon, expected_group in zip(final_polygons, expected_groups):
+        region = next(region for region in regions if np.array_equal(region.polygon, polygon))
+        assert region.initial_group_index == expected_group
+    assert detection.predict.call_count == 2
+    assert detection.predict.call_args.kwargs["input"][0].shape == (140, 290, 3)
+
+    # 首选两个多行长组，再使用兜底组，不能把七行当作同一文字组。
+    candidates = backend._select_orientation_regions(regions)
+    for candidate, polygon in zip(candidates[:3], [final_polygons[3], final_polygons[1], final_polygons[6]]):
+        np.testing.assert_array_equal(candidate.polygon, polygon)
+    assert len({id(region) for region in candidates}) == 7
+    orientation.predict.assert_not_called()
+    recognition.predict.assert_not_called()
+
+
+def test_empty_first_detection_groups_final_boxes_with_existing_gap(create_backend, monkeypatch):
+    # 第一次检测零框时保留整图，最终框按同一横向间距规则兜底。
+    backend, detection, orientation, recognition, _ = create_backend()
+    detect_polygons = Mock(wraps=backend._detect_polygons)
+    monkeypatch.setattr(backend, "_detect_polygons", detect_polygons)
+    final_polygons = [
+        create_polygon(10, 60, 10, 20),
+        create_polygon(10, 60, 30, 50),
+        create_polygon(150, 190, 10, 20),
+    ]
+    detection.predict.side_effect = [
+        [{"dt_polys": []}],
+        [{"dt_polys": final_polygons}],
+    ]
+    events = []
+    backend.predict_cycle(
+        [np.zeros((80, 240, 3), dtype=np.uint8)], classification_callback=events.append
+    )
+    selected = next(event["regions"] for event in events if event["stage"] == "classification_input")
+    np.testing.assert_array_equal(selected[0].polygon, final_polygons[1])
+    np.testing.assert_array_equal(selected[1].polygon, final_polygons[2])
+    assert {event["stage"] for event in events} == {
+        "classification_input", "classification", "orientation",
+    }
+    assert orientation.predict.call_count == recognition.predict.call_count == 1
+    assert all(
+        call.kwargs["diagnostic_callback"] is None and call.kwargs["timing"] is None
+        for call in detect_polygons.call_args_list
+    )
+
+
 def test_disabled_two_stage_detection_preserves_calls_and_results(create_backend):
     backend, detection, orientation, recognition, _ = create_backend()
     backend._two_stage_det_enabled = False

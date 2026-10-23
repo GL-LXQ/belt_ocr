@@ -14,6 +14,7 @@ class OCRConfig(BaseModel):
     recognition_model: str = "PP-OCRv6_medium_rec"
     orientation_model: str = "PP-LCNet_x0_25_textline_ori"
     orientation_confidence_threshold: float = Field(default=0.90, ge=0, le=1)
+    save_cls_diagnostics: StrictBool = False
     detection_model_dir: Optional[str] = None
     recognition_model_dir: Optional[str] = None
     engine: Optional[str] = None

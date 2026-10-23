@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import json
 import logging
 import os
 from pathlib import Path
@@ -13,6 +14,73 @@ from src.models import CycleFrame
 
 
 logger = logging.getLogger(__name__)
+
+
+def save_cls_diagnostics(evidence_directory: Path, diagnostics: dict, machine_id: str, cycle_id: str) -> None:
+    """保存实际 CLS 输入和完整结果，失败时记录错误并清理本次文件。
+
+    Args:
+        evidence_directory: 已确定归属的周期证据目录。
+        diagnostics: 当前周期的 CLS 轮次、输入像素和模型结果。
+        machine_id: 证据所属机器编号。
+        cycle_id: 证据所属周期编号。
+
+    Returns:
+        None，诊断保存失败不向业务流程抛出异常。
+    """
+    created_paths = []
+    created_directories = []
+    try:
+        # 核对证据目录对应的机器和周期身份。
+        if (diagnostics["machine_id"], diagnostics["cycle_id"]) != (machine_id, cycle_id):
+            raise ValueError("CLS 诊断与证据目录的机器或周期身份不匹配")
+
+        # 独占创建诊断目录，保留已有文件。
+        directory = evidence_directory / "cls"
+        missing_directories = collect_missing_directories(directory)
+        directory.mkdir(parents=True, exist_ok=False)
+        created_directories.extend(missing_directories)
+
+        # 逐轮无损编码实际输入像素，JSON 中仅保留相对文件路径。
+        import cv2
+
+        report = {name: value for name, value in diagnostics.items() if name != "rounds"}
+        report["rounds"] = []
+        for round_record in diagnostics["rounds"]:
+            candidates = []
+            for candidate in round_record["candidates"]:
+                image_path = directory / candidate["input_path"]
+                encoded, image_bytes = cv2.imencode(".png", candidate["image"])
+                if not encoded:
+                    raise ValueError("CLS 输入图片 PNG 编码失败")
+
+                # 登记本次新建的候选图片和目录。
+                created_directories.extend(collect_missing_directories(image_path.parent))
+                created_paths.append(image_path)
+
+                # 原子写入候选图片，并从 JSON 记录中移除像素数组。
+                save_evidence_image(image_bytes.tobytes(), image_path)
+                candidates.append({
+                    name: value for name, value in candidate.items() if name != "image"
+                })
+            report["rounds"].append({
+                **round_record,
+                "candidates": candidates,
+            })
+
+        # 保留原始浮点精度，原子写入当前周期的诊断汇总。
+        report_path = directory / "results.json"
+        report_bytes = json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
+        created_paths.append(report_path)
+        save_evidence_image(report_bytes, report_path)
+    except Exception:
+        logger.exception(
+            "CLS 诊断保存失败 machine_id=%s cycle_id=%s", machine_id, cycle_id
+        )
+        cleanup_evidence_write(EvidenceWriteResult(
+            created_image_paths=tuple(created_paths),
+            created_directory_paths=tuple(created_directories),
+        ))
 
 
 @dataclass(frozen=True)

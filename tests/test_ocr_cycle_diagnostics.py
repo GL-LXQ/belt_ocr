@@ -297,7 +297,7 @@ def test_real_model_failure_keeps_diagnostics_and_propagates(
             [(0, 0.5), (0, 0.5)],
             [(180, 0.99), (180, 0.5)],
             None,
-            "补判后仍不足两个可靠一致判断。",
+            "可靠判断不足两个，补充文字框不足。",
         ),
     ],
 )
@@ -317,7 +317,7 @@ def test_classification_diagnostics_explain_actual_supplemental_results(
     diagnostic_models.orientation.side_effect = [
         [{
             "label_names": [f"{direction}_degree"],
-            "scores": [np.float32(confidence)],
+            "scores": [confidence],
         } for direction, confidence in batch]
         for batch in classification_batches
     ]
@@ -369,7 +369,7 @@ def test_classification_diagnostics_explain_actual_supplemental_results(
         assert classification_events[1]["reason"] == (
             "仅有一个可靠判断，补充一个文字框。"
             if len(supplemental_results) == 1
-            else "首次两个判断均不可靠，补充两个文字框。"
+            else "尚无可靠判断，补充两个文字框。"
         )
 
     # 核对最终方向在 REC 之前报告，未知方向不产生识别结果。
