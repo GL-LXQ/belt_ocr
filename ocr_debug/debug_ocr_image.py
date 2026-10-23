@@ -12,7 +12,6 @@ import shutil
 import sys
 import tempfile
 from copy import copy, deepcopy
-from numbers import Real
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -31,9 +30,6 @@ DEFAULT_INPUT_PATH = Path(
     # r"D:\develop\my-projects\belt_ocr\images\crop_without_left_code\Image_20261017150708075_x_only.bmp"
     r"D:\develop\my-projects\belt_ocr\images\test"
 )
-
-# DET 检测分辨率倍率；1.0 保持原始配置
-DEFAULT_DET_SCALE = 1.0
 
 # 从脚本位置确定项目根目录，保证从任意工作目录启动都能导入项目代码。
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -76,12 +72,11 @@ logger = logging.getLogger("ocr_debug")
 
 
 class DebugTextDetection:
-    """为本次调试覆盖 DET 尺寸参数并记录调用耗时。"""
+    """记录 DET 实际缩放图、概率图和调用耗时。"""
 
-    def __init__(self, detection: Any, scale: float):
-        """保留现有检测模型和本次实验倍率。"""
+    def __init__(self, detection: Any):
+        """复用现有检测模型并初始化诊断记录。"""
         self.detection = detection
-        self.scale = scale
         self.last_prediction = None
         self.last_resized_images = []
         # 两阶段诊断按原图和检测阶段指定概率图归属。
@@ -108,25 +103,12 @@ class DebugTextDetection:
             "max_side_limit", getattr(predictor, "max_side_limit", None)
         )
 
-        # 按本批实际补边尺寸计算目标短边，保留所有检测阈值。
+        # 读取本批实际补边尺寸。
         input_height = max(image.shape[0] for image in input)
         input_width = max(image.shape[1] for image in input)
-        if self.scale > 1.0:
-            short_side_length = min(input_height, input_width)
-            kwargs["limit_type"] = "min"
-            kwargs["limit_side_len"] = round(short_side_length * self.scale)
-
-            # 目标长边超过现有上限时，仅提高本次调用的尺寸上限。
-            target_long_side = math.ceil(
-                max(input_height, input_width)
-                * kwargs["limit_side_len"] / short_side_length
-            )
-            if max_side_limit is not None and target_long_side > max_side_limit:
-                max_side_limit = kwargs["max_side_limit"] = target_long_side
 
         # 记录配置目标，将未采集的模型内部尺寸明确留空。
         resolution = {
-            "det_scale": self.scale,
             "padded_input_width": input_width,
             "padded_input_height": input_height,
             "limit_type": kwargs.get("limit_type", getattr(resize, "limit_type", None)),
@@ -142,9 +124,9 @@ class DebugTextDetection:
         }
         self.last_prediction = resolution
         logger.debug(
-            "DET分辨率实验：倍率%g，补边输入%d×%d，limit_type=%s，"
+            "DET尺寸：补边输入%d×%d，limit_type=%s，"
             "limit_side_len=%s，max_side_limit=%s",
-            self.scale, input_width, input_height,
+            input_width, input_height,
             resolution["limit_type"], resolution["limit_side_len"],
             resolution["max_side_limit"],
         )
@@ -2119,7 +2101,7 @@ def run_debug(
 
     Args:
         input_path: 单张图片路径或图片文件夹路径。
-        output_root: 结果根目录，默认按倍率保存在 ocr_debug/output/scale_*。
+        output_root: 结果根目录，默认保存在 ocr_debug/output/current/。
         engine: 可选已初始化引擎，未传入时只创建一次并复用。
         verbose: 是否在控制台额外输出配置及坐标，文件始终保存 DEBUG 日志。
         two_stage_det_enabled: 本次调试的两阶段开关，None 表示沿用后端配置。
@@ -2135,24 +2117,13 @@ def run_debug(
                 "images": [],  # 每张图片处理结果
             }
     """
-    # 检查顶部倍率，非法参数不创建目录或加载模型。
-    if (
-        isinstance(DEFAULT_DET_SCALE, bool)
-        or not isinstance(DEFAULT_DET_SCALE, Real)
-        or not math.isfinite(DEFAULT_DET_SCALE)
-        or DEFAULT_DET_SCALE < 1.0
-    ):
-        raise ValueError("DEFAULT_DET_SCALE 必须是有限且不小于 1.0 的数值")
-    det_scale = float(DEFAULT_DET_SCALE)
-
-    # 稳定收集输入图片并准备本倍率的独立调试目录。
+    # 稳定收集输入图片并准备调试输出目录。
     started_at = perf_counter()
     input_path = Path(input_path)
     paths = collect_input_paths(input_path)
     output_directory = (
         Path(output_root) if output_root is not None
-        else Path(__file__).resolve().parent / "output"
-        / f"scale_{str(det_scale).replace('.', '_')}"
+        else Path(__file__).resolve().parent / "output" / "current"
     )
     output_directory.mkdir(parents=True, exist_ok=True)
     clear_previous_outputs(output_directory)
@@ -2171,8 +2142,7 @@ def run_debug(
     file_handler.setLevel(logging.DEBUG)
     logger.addHandler(file_handler)
     logger.info("【OCR调试启动】")
-    logger.debug("  输入图片：%d张，DET实验倍率：%g", len(paths), det_scale)
-    logger.debug("本次DET实验倍率：%g", det_scale)
+    logger.debug("  输入图片：%d张", len(paths))
 
     # 初始化一次模型并将真实加载故障记录到诊断日志。
     if engine is None and paths:
@@ -2194,7 +2164,6 @@ def run_debug(
                 debug_backend._two_stage_det_enabled = two_stage_det_enabled
             debug_backend._detection = DebugTextDetection(
                 engine.backend._detection,
-                det_scale,
             )
             engine = copy(engine)
             engine.backend = debug_backend
@@ -2344,7 +2313,6 @@ def run_debug(
         for item in image_results
     ]
     summary = {
-        "det_scale": det_scale,
         "two_stage_det_enabled": getattr(
             getattr(engine, "backend", None), "_two_stage_det_enabled", False
         ),

@@ -149,7 +149,14 @@ def probability_environment(tmp_path, monkeypatch, probability_maps):
     """将真实 PaddleX 后处理接入模拟 DET，保留项目引擎与裁剪流程。"""
     postprocess = DBPostProcess()
     monkeypatch.setattr(postprocess, "boxes_from_bitmap", Mock(return_value=([], [])))
-    predictor = SimpleNamespace(pre_tfs={}, post_op=postprocess)
+    # 模拟模型内部 Resize，保留实际返回的像素供诊断采集。
+    def resize_images(*, imgs):
+        resized_images = [cv2.resize(image, (192, 64)) for image in imgs]
+        return resized_images, [None] * len(imgs)
+
+    predictor = SimpleNamespace(
+        pre_tfs={"Resize": resize_images}, post_op=postprocess
+    )
     polygons = [
         np.array([[12, 15], [132, 15], [132, 35], [12, 35]], dtype=np.float32),
         np.array([[12, 50], [132, 50], [132, 70], [12, 70]], dtype=np.float32),
@@ -162,6 +169,9 @@ def probability_environment(tmp_path, monkeypatch, probability_maps):
     # 在原后处理入口直接保存，不允许调试包装器替换后处理对象。
     def predict_detection(*, input, batch_size, **kwargs):
         assert predictor.post_op is postprocess
+        predictor.pre_tfs["Resize"](
+            imgs=[cv2.cvtColor(image, cv2.COLOR_BGR2RGB) for image in input]
+        )
         directory_values.append(os.environ.get(PROBABILITY_DIRECTORY_KEY))
         detection_calls.append((input, batch_size, kwargs.copy()))
         batch_maps = [probability_maps[int(image[0, 0, 0]) - 1] for image in input]
@@ -234,7 +244,6 @@ def test_debug_routes_direct_outputs_without_replacing_postprocess(
     probability_environment, monkeypatch, image_count
 ):
     environment = probability_environment
-    monkeypatch.setattr(debug, "DEFAULT_DET_SCALE", 1.5)
     monkeypatch.setenv(PROBABILITY_DIRECTORY_KEY, "original_probability_directory")
     dimensions = [(100, 240), (120, 200), (96, 320)]
     original_images = []
@@ -324,7 +333,6 @@ def test_debug_restores_probability_directory_after_detection_error(
     probability_environment, monkeypatch, original_directory
 ):
     environment = probability_environment
-    monkeypatch.setattr(debug, "DEFAULT_DET_SCALE", 1.0)
     if original_directory is None:
         monkeypatch.delenv(PROBABILITY_DIRECTORY_KEY, raising=False)
     else:
@@ -362,6 +370,9 @@ def test_two_stage_debug_artifacts_and_real_probability_sources(
 ):
     environment = probability_environment
     original_predict = environment.detection.predict
+    original_resize = environment.predictor.pre_tfs["Resize"]
+    original_directory = os.environ.get(PROBABILITY_DIRECTORY_KEY)
+    original_parameters = environment.engine.backend._detection_kwargs.copy()
     first_polygons = [
         np.array([[100, 15], [140, 15], [140, 35], [100, 35]], dtype=np.float32),
         np.array([[600, 50], [640, 50], [640, 70], [600, 70]], dtype=np.float32),
@@ -399,6 +410,12 @@ def test_two_stage_debug_artifacts_and_real_probability_sources(
     assert summary["two_stage_det_enabled"]
     assert not environment.engine.backend._two_stage_det_enabled
     assert len(environment.detection_calls) == 4
+    assert environment.predictor.pre_tfs["Resize"] is original_resize
+    assert os.environ.get(PROBABILITY_DIRECTORY_KEY) == original_directory
+    assert all(
+        parameters == original_parameters
+        for images, batch_size, parameters in environment.detection_calls
+    )
     assert len(set(environment.directory_values)) == 4
     assert environment.postprocess is environment.predictor.post_op
 
@@ -460,6 +477,19 @@ def test_two_stage_debug_artifacts_and_real_probability_sources(
         for stage_index, stage in enumerate(
             [information["first"], *information["crops"]]
         ):
+            # 两阶段缩放图逐像素对应模型内部 Resize 的真实输出。
+            input_path = stage.get("input_image", "model_input.png")
+            expected_resized = cv2.resize(
+                debug.read_image(directory / input_path), (192, 64)
+            )
+            np.testing.assert_array_equal(
+                debug.read_image(directory / stage["resized_input"]), expected_resized
+            )
+            assert stage["resolution"]["internal_input_size"] == {
+                "width": 192,
+                "height": 64,
+            }
+            assert stage["resolution"]["prediction_elapsed_ms"] >= 0
             assert len(stage["probability_files"]) == 6
             expected_directory = (
                 "det/probability/first_det" if stage_index == 0

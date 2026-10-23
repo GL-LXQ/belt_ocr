@@ -1,4 +1,4 @@
-"""验证调试入口只调整 DET 内部检测分辨率。"""
+"""验证调试入口沿用 DET 配置并保留真实尺寸诊断。"""
 
 import copy
 import json
@@ -136,7 +136,6 @@ def read_image_result(output_directory, identifier):
     return result, directory
 
 
-@pytest.mark.parametrize("scale", [1.0, 1.5, 2.0])
 @pytest.mark.parametrize(
     "dimensions",
     [
@@ -146,13 +145,12 @@ def read_image_result(output_directory, identifier):
     ],
     ids=["single", "multiple", "mixed_dimensions"],
 )
-def test_scale_reaches_detection_without_changing_other_models(
-    create_debug_environment, monkeypatch, scale, dimensions
+def test_detection_preserves_parameters_inputs_and_other_models(
+    create_debug_environment, dimensions
 ):
     environment = create_debug_environment()
     models = environment.models
     originals = write_input_images(environment.input_directory, dimensions)
-    monkeypatch.setattr(debug, "DEFAULT_DET_SCALE", scale)
     models.direction = 180
     original_backend = environment.engine.backend
     original_detection = original_backend._detection
@@ -167,10 +165,9 @@ def test_scale_reaches_detection_without_changing_other_models(
         input_path, environment.output_directory, engine=environment.engine
     )
 
-    # 按现有批次补齐后的实际高宽计算目标短边。
+    # 核对原有批大小和补边后的实际尺寸。
     assert summary["success"] == len(originals)
     assert summary["failed"] == summary["review_required"] == 0
-    assert summary["det_scale"] == scale
     expected_batch_count = (len(originals) + 1) // 2
     assert len(models.detection_calls) == expected_batch_count
     detection_batches = [
@@ -185,16 +182,10 @@ def test_scale_reaches_detection_without_changing_other_models(
             (padded_height, padded_width)
         ] * len(batch_images)
         expected_parameters = original_parameters.copy()
-        if scale > 1:
-            expected_parameters.update({
-                "limit_type": "min",
-                "limit_side_len": round(min(padded_height, padded_width) * scale),
-            })
         assert call["parameters"] == expected_parameters
 
         # 批次诊断只记录配置目标，未采集的内部尺寸明确留空。
         resolution = detection_batches[batch_number]["det_resolution"]
-        assert resolution["det_scale"] == scale
         assert resolution["padded_input_height"] == padded_height
         assert resolution["padded_input_width"] == padded_width
         assert resolution["limit_type"] == expected_parameters["limit_type"]
@@ -257,14 +248,12 @@ def test_scale_reaches_detection_without_changing_other_models(
         resolution = result["ocr"]["det_resolution"]
         assert resolution["enhanced_height"] == original.shape[0]
         assert resolution["enhanced_width"] == original.shape[1]
-        assert resolution["det_scale"] == scale
         assert resolution["internal_input_size"] is None
 
-    # 日志保留实验倍率、配置目标、真实增强图尺寸及模型调用耗时。
+    # 日志保留配置目标、真实增强图尺寸及模型调用耗时。
     log_text = (environment.output_directory / "debug.log").read_text(
         encoding="utf-8"
     )
-    assert f"本次DET实验倍率：{scale:g}" in log_text
     assert "limit_type=" in log_text
     assert "limit_side_len=" in log_text
     assert "DET模型调用耗时：" in log_text
@@ -281,12 +270,11 @@ def test_scale_reaches_detection_without_changing_other_models(
     ],
     ids=["configured_min", "model_defaults"],
 )
-def test_scale_one_preserves_existing_detection_size_settings(
-    create_debug_environment, monkeypatch, detection_settings
+def test_preserves_existing_detection_size_settings(
+    create_debug_environment, detection_settings
 ):
     environment = create_debug_environment(**detection_settings)
     write_input_images(environment.input_directory, [(100, 240)])
-    monkeypatch.setattr(debug, "DEFAULT_DET_SCALE", 1.0)
     original_parameters = environment.engine.backend._detection_kwargs.copy()
 
     summary = debug.run_debug(
@@ -299,57 +287,31 @@ def test_scale_one_preserves_existing_detection_size_settings(
     assert environment.models.detection_calls[0]["parameters"] == original_parameters
 
 
-@pytest.mark.parametrize(
-    "scale",
-    [-1, 0, 0.99, float("nan"), float("inf"), float("-inf"), "1.5", None, True],
-)
-def test_invalid_scale_fails_before_detection(
-    create_debug_environment, monkeypatch, scale
-):
-    environment = create_debug_environment()
-    write_input_images(environment.input_directory, [(100, 240)])
-    monkeypatch.setattr(debug, "DEFAULT_DET_SCALE", scale)
-
-    with pytest.raises(ValueError, match="DEFAULT_DET_SCALE"):
-        debug.run_debug(
-            environment.input_directory,
-            environment.output_directory,
-            engine=environment.engine,
-        )
-
-    assert not environment.models.detection_calls
-    assert not environment.models.classification_calls
-    assert not environment.models.recognition_calls
-
-
-def test_default_outputs_are_isolated_and_explicit_output_is_preserved(
+def test_default_output_preserves_history_and_explicit_output(
     create_debug_environment, monkeypatch, tmp_path
 ):
     environment = create_debug_environment()
     write_input_images(environment.input_directory, [(100, 240)])
     monkeypatch.setattr(debug, "__file__", str(tmp_path / "debug_ocr_image.py"))
-    saved_summaries = {}
 
-    # 连续运行三个倍率，保留每个倍率已保存的结果。
-    scale_directories = [
-        (1.0, "scale_1_0"),
-        (1.5, "scale_1_5"),
-        (2.0, "scale_2_0"),
-    ]
-    for scale, directory_name in scale_directories:
-        monkeypatch.setattr(debug, "DEFAULT_DET_SCALE", scale)
+    # 保存历史实验文件和当前目录中的用户文件。
+    historical_file = tmp_path / "output/scale_1_0/summary.json"
+    historical_file.parent.mkdir(parents=True)
+    historical_file.write_text("历史结果", encoding="utf-8")
+    output_directory = tmp_path / "output/current"
+    output_directory.mkdir()
+    user_file = output_directory / "notes.txt"
+    user_file.write_text("用户文件", encoding="utf-8")
+
+    # 重复运行默认目录，只清理本工具管理的旧结果。
+    for iteration in range(2):
         debug.run_debug(environment.input_directory, engine=environment.engine)
-        output_directory = tmp_path / "output" / directory_name
         result, directory = read_image_result(output_directory, 1)
         assert result["status"] == "success"
         assert (directory / "model_input.png").is_file()
-        assert (directory / result["ocr"]["detection_image"]).is_file()
-        assert (output_directory / "debug.log").is_file()
-        saved_summaries[output_directory / "summary.json"] = (
-            output_directory / "summary.json"
-        ).read_bytes()
-    for path, contents in saved_summaries.items():
-        assert path.read_bytes() == contents
+        assert (output_directory / "summary.json").is_file()
+        assert historical_file.read_text(encoding="utf-8") == "历史结果"
+        assert user_file.read_text(encoding="utf-8") == "用户文件"
 
     # 显式指定的目录保持原来的落盘位置。
     explicit_directory = tmp_path / "explicit"
@@ -357,21 +319,19 @@ def test_default_outputs_are_isolated_and_explicit_output_is_preserved(
         environment.input_directory, explicit_directory, engine=environment.engine
     )
     assert (explicit_directory / "summary.json").is_file()
-    assert (explicit_directory / "image_001_001" / "result.json").is_file()
-    assert not list(explicit_directory.glob("scale_*"))
+    assert (explicit_directory / "image_001_001/result.json").is_file()
 
 
-def test_saves_actual_paddlex_resized_image(create_debug_environment, monkeypatch):
+def test_saves_actual_paddlex_resized_image(create_debug_environment):
     """从 PaddleX 真正执行的 Resize 阶段保存图像，而不是额外插值生成。"""
     environment = create_debug_environment()
     write_input_images(environment.input_directory, [(100, 240), (100, 240)])
-    monkeypatch.setattr(debug, "DEFAULT_DET_SCALE", 1.5)
 
     original_resize_outputs = []
 
     def resize_step(*, imgs, limit_side_len, limit_type, max_side_limit):
-        assert limit_type == "min"
-        assert limit_side_len == 150
+        assert limit_type == "max"
+        assert limit_side_len == 2560
         assert max_side_limit == 4000
         resized = [
             cv2.resize(image, (352, 160), interpolation=cv2.INTER_LINEAR)
@@ -443,7 +403,7 @@ def test_resize_processor_is_restored_after_detection_error():
         raise RuntimeError("模拟 DET 推理失败")
 
     detection = SimpleNamespace(paddlex_predictor=predictor, predict=failing_predict)
-    debug_detection = debug.DebugTextDetection(detection, 1.5)
+    debug_detection = debug.DebugTextDetection(detection)
     with pytest.raises(RuntimeError, match="模拟 DET 推理失败"):
         debug_detection.predict(
             input=[np.zeros((100, 240, 3), dtype=np.uint8)],
@@ -454,12 +414,9 @@ def test_resize_processor_is_restored_after_detection_error():
     assert predictor.pre_tfs["Resize"] is resize_step
 
 
-def test_debug_scaling_does_not_change_later_production_calls(
-    create_debug_environment, monkeypatch
-):
+def test_debug_does_not_change_later_production_calls(create_debug_environment):
     environment = create_debug_environment()
     images = write_input_images(environment.input_directory, [(100, 240)])
-    monkeypatch.setattr(debug, "DEFAULT_DET_SCALE", 2.0)
     backend = environment.engine.backend
     parameters = backend._detection_kwargs.copy()
 
@@ -474,18 +431,12 @@ def test_debug_scaling_does_not_change_later_production_calls(
 
     assert len(results) == 1
     assert len(environment.models.detection_calls) == 2
-    assert environment.models.detection_calls[0]["parameters"]["limit_type"] == "min"
+    assert environment.models.detection_calls[0]["parameters"] == parameters
     assert environment.models.detection_calls[1]["parameters"] == parameters
     assert backend._detection_kwargs == parameters
 
 
-@pytest.mark.parametrize(
-    "scale, expected_limit, expected_maximum",
-    [(1.0, 2560, 4000), (1.5, 150, 4000), (2.0, 200, 4800)],
-)
-def test_wide_image_raises_maximum_only_when_target_exceeds_default(
-    create_debug_environment, scale, expected_limit, expected_maximum
-):
+def test_wide_image_preserves_model_limits(create_debug_environment):
     environment = create_debug_environment()
     backend = environment.engine.backend
     detection = backend._detection
@@ -493,23 +444,16 @@ def test_wide_image_raises_maximum_only_when_target_exceeds_default(
     image = np.full((100, 2400, 3), 50, dtype=np.uint8)
     original_parameters = backend._detection_kwargs.copy()
 
-    # 用调试后端执行原有检测步骤，按目标长边决定是否覆盖最大边。
+    # 用调试后端执行原有检测步骤，核对检测结果和原始尺寸参数。
     debug_backend = copy.copy(backend)
-    debug_detection = debug.DebugTextDetection(detection, scale)
+    debug_detection = debug.DebugTextDetection(detection)
     debug_backend._detection = debug_detection
     regions = debug_backend._detect_regions([image])
     call = environment.models.detection_calls[0]
     expected_parameters = original_parameters.copy()
-    if scale > 1:
-        expected_parameters.update({
-            "limit_type": "min",
-            "limit_side_len": expected_limit,
-        })
-    if expected_maximum > 4000:
-        expected_parameters["max_side_limit"] = expected_maximum
     assert call["parameters"] == expected_parameters
-    assert debug_detection.last_prediction["limit_side_len"] == expected_limit
-    assert debug_detection.last_prediction["max_side_limit"] == expected_maximum
+    assert debug_detection.last_prediction["limit_side_len"] == 2560
+    assert debug_detection.last_prediction["max_side_limit"] == 4000
     assert len(regions) == 2
     np.testing.assert_array_equal(call["images"][0], image)
 
@@ -520,3 +464,46 @@ def test_wide_image_raises_maximum_only_when_target_exceeds_default(
     assert backend._detection is detection
     assert backend._detection_kwargs == original_parameters
     assert detection.paddlex_predictor.max_side_limit == 4000
+
+
+@pytest.mark.parametrize("two_stage_enabled", [True, False])
+def test_command_line_preserves_explicit_output(monkeypatch, tmp_path, two_stage_enabled):
+    # 传入输出目录和检测模式，记录主流程接收的参数。
+    output_directory = tmp_path / "指定输出"
+    arguments = ["debug_ocr_image.py", "--output", str(output_directory)]
+    if not two_stage_enabled:
+        arguments.append("--no-two-stage-det")
+    monkeypatch.setattr(sys, "argv", arguments)
+    run_debug = Mock(return_value={"failed": 0})
+    monkeypatch.setattr(debug, "run_debug", run_debug)
+
+    # 命令行沿用默认输入，并原样传递指定目录与检测模式。
+    assert debug.main() == 0
+    run_debug.assert_called_once_with(
+        debug.DEFAULT_INPUT_PATH,
+        output_directory,
+        verbose=False,
+        two_stage_det_enabled=two_stage_enabled,
+    )
+
+
+@pytest.mark.parametrize("limit_type", ["min", "max"])
+def test_detection_forwards_explicit_limits_and_results(limit_type):
+    # 配置显式尺寸上限和模拟模型返回值。
+    images = [np.ones((100, 2400, 3), dtype=np.uint8)]
+    parameters = {
+        "limit_type": limit_type,
+        "limit_side_len": 960,
+        "max_side_limit": 2048,
+        "thresh": 0.31,
+    }
+    expected_results = [{"dt_polys": create_polygons()}]
+    detection = SimpleNamespace(predict=Mock(return_value=expected_results))
+    debug_detection = debug.DebugTextDetection(detection)
+
+    # 包装器原样传递输入和参数，并保留模型返回的检测对象。
+    results = debug_detection.predict(input=images, batch_size=2, **parameters)
+    detection.predict.assert_called_once_with(input=images, batch_size=2, **parameters)
+    assert detection.predict.call_args.kwargs["input"] is images
+    assert results[0] is expected_results[0]
+    assert debug_detection.last_prediction["max_side_limit"] == 2048
