@@ -298,8 +298,7 @@ def test_default_output_preserves_history_and_explicit_output(
     historical_file = tmp_path / "output/scale_1_0/summary.json"
     historical_file.parent.mkdir(parents=True)
     historical_file.write_text("历史结果", encoding="utf-8")
-    output_directory = tmp_path / "output/current"
-    output_directory.mkdir()
+    output_directory = tmp_path / "output"
     user_file = output_directory / "notes.txt"
     user_file.write_text("用户文件", encoding="utf-8")
 

@@ -2101,7 +2101,7 @@ def run_debug(
 
     Args:
         input_path: 单张图片路径或图片文件夹路径。
-        output_root: 结果根目录，默认保存在 ocr_debug/output/current/。
+        output_root: 结果根目录，默认保存在 ocr_debug/output/。
         engine: 可选已初始化引擎，未传入时只创建一次并复用。
         verbose: 是否在控制台额外输出配置及坐标，文件始终保存 DEBUG 日志。
         two_stage_det_enabled: 本次调试的两阶段开关，None 表示沿用后端配置。
@@ -2123,7 +2123,7 @@ def run_debug(
     paths = collect_input_paths(input_path)
     output_directory = (
         Path(output_root) if output_root is not None
-        else Path(__file__).resolve().parent / "output" / "current"
+        else Path(__file__).resolve().parent / "output"
     )
     output_directory.mkdir(parents=True, exist_ok=True)
     clear_previous_outputs(output_directory)

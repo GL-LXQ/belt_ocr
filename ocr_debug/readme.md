@@ -6,7 +6,7 @@
 uv run python ocr_debug/debug_ocr_image.py
 ```
 
-默认读取脚本顶部的 `DEFAULT_INPUT_PATH`，启用两阶段 DET，输出到 `ocr_debug/output/current/`。可用 `--input` 指定图片或同一条皮带的图片文件夹，用 `--output` 指定输出目录，用 `--no-two-stage-det` 对照单次检测。DET 尺寸沿用现有 OCR 配置。再次运行只清理所选输出目录中本工具管理的旧调试结果，不迁移或删除历史 `scale_*` 实验目录。
+默认读取脚本顶部的 `DEFAULT_INPUT_PATH`，启用两阶段 DET，输出到 `ocr_debug/output/`。可用 `--input` 指定图片或同一条皮带的图片文件夹，用 `--output` 指定输出目录，用 `--no-two-stage-det` 对照单次检测。DET 尺寸沿用现有 OCR 配置。再次运行只清理所选输出目录中本工具管理的旧调试结果，不迁移或删除历史 `scale_*` 实验目录。
 
 ## 输出根目录
 
