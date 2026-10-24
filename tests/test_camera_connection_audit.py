@@ -90,6 +90,7 @@ async def test_audit_failure_stops_startup_after_pending_operation(
     runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
     audit_error = sqlite3.OperationalError("相机连接异常写入失败")
     allow_audit_failure = threading.Event()
+    failure_notification = asyncio.Event()
     save_event = runtime.database.save_abnormal_event
 
     # 在指定启动阶段放行失败，系统首因仍通过真实数据库保存。
@@ -101,10 +102,10 @@ async def test_audit_failure_stops_startup_after_pending_operation(
 
     monkeypatch.setattr(runtime.database, "save_abnormal_event", fail_camera_audit)
 
-    # 在故障清理完成后返回已完成操作的成功结果。
+    # 收到系统故障通知并完成清理后，返回已完成操作的成功结果。
     async def finish_operation_after_shutdown():
         allow_audit_failure.set()
-        await runtime.failure_event.wait()
+        await failure_notification.wait()
         await runtime.shutdown_task
 
     async def read_inputs_after_shutdown(client, **arguments):
@@ -132,7 +133,13 @@ async def test_audit_failure_stops_startup_after_pending_operation(
     try:
         # 启动必须抛出同一个入库异常，不重新开放信号入口。
         with pytest.raises(sqlite3.OperationalError) as raised_error:
-            await asyncio.wait_for(runtime.start(notify_io_status=notify_io_status), 5)
+            await asyncio.wait_for(
+                runtime.start(
+                    notify_io_status=notify_io_status,
+                    notify_system_failure=failure_notification.set,
+                ),
+                5,
+            )
         assert raised_error.value is audit_error
         assert runtime.failure is audit_error
         assert not runtime.stop_requested.is_set()

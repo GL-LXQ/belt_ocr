@@ -324,10 +324,6 @@ class PreprocessConfig(BaseModel):
     debug: DebugConfig = Field(default_factory=DebugConfig)
 
 
-class LoggingConfig(BaseModel):
-    frame_debug: bool = False
-
-
 class DiagnosticsConfig(BaseModel):
     enabled: StrictBool = False
 
@@ -347,38 +343,16 @@ class FilterConfig(BaseModel):
     strip_text: bool = True
 
 
-class OutputConfig(BaseModel):
-    save_json: bool = True
-    output_dir: str = "./output"
-    ensure_ascii: bool = False
-    indent: int = 2
-
-
-class SecurityConfig(BaseModel):
-    allowed_roots: List[str] = Field(default_factory=list)
-
-
-class ServerConfig(BaseModel):
-    host: str = "127.0.0.1"
-    port: int = 8000
-    log_level: str = "info"
-
-
 class AppConfig(BaseModel):
     ocr: OCRConfig = Field(default_factory=OCRConfig)
     roi: ROIConfig = Field(default_factory=ROIConfig)
     preprocess: PreprocessConfig = Field(default_factory=PreprocessConfig)
-    logging: LoggingConfig = Field(default_factory=LoggingConfig)
     diagnostics: DiagnosticsConfig = Field(default_factory=DiagnosticsConfig)
     grouping: GroupingConfig = Field(default_factory=GroupingConfig)
     filters: FilterConfig = Field(default_factory=FilterConfig)
-    output: OutputConfig = Field(default_factory=OutputConfig)
-    security: SecurityConfig = Field(default_factory=SecurityConfig)
-    server: ServerConfig = Field(default_factory=ServerConfig)
 
 
 def load_config(path: str | Path) -> AppConfig:
     path = Path(path)
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     return AppConfig.model_validate(data)
-

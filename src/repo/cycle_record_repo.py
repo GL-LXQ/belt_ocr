@@ -631,54 +631,6 @@ class CycleRecordRepo:
         # 将查询结果整理为业务字段字典。
         return [dict(row) for row in rows]
 
-    def count_records(
-        self,
-        review_status: str | None = None,
-        machine_id: str | None = None,
-        start_finish_time: str | None = None,
-        end_finish_time: str | None = None,
-        *,
-        text_query: str | None = None,
-        text_match_mode: str = "contains",
-        text_length: str | int | None = None,
-        additional_text_conditions: list[tuple[str, str]] | None = None,
-    ) -> int:
-        """统计当前复核状态、机器、结束时间和有效文字条件下的记录。
-
-        Args:
-            review_status: None 表示全部，normal、pending、reviewed 表示查询状态。
-            machine_id: None 表示全部机器，否则筛选指定机器。
-            start_finish_time: 可选的 UTC 结束时间下界。
-            end_finish_time: 可选的 UTC 结束时间排他上界。
-            text_query: 已标准化的查询文字，None 表示不筛选文字。
-            text_match_mode: contains 表示字面包含，exact 表示整行相等。
-            text_length: long、8、3、2 表示业务类别，None 表示不限类别。
-            additional_text_conditions: 已标准化的附加文字条件。
-
-        Returns:
-            返回示例：
-                25  # 当前筛选条件下的周期记录数
-        """
-        # 生成列表与总数共用的筛选条件。
-        where_clause, parameters = self._build_record_filters(
-            review_status,
-            machine_id,
-            start_finish_time,
-            end_finish_time,
-            text_query,
-            text_match_mode,
-            text_length,
-            additional_text_conditions,
-        )
-
-        # 查询符合筛选条件的记录总数。
-        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
-            row = connection.execute(
-                "SELECT COUNT(*) FROM cycle_records AS record" + where_clause,
-                parameters,
-            ).fetchone()
-        return row[0]
-
     def _build_record_filters(
         self,
         review_status: str | None,
@@ -1022,4 +974,3 @@ class CycleRecordRepo:
                     (int(cleanup_pending), failed_count, cycle_id),
                 )
                 return cursor.rowcount == 1
-

@@ -337,31 +337,6 @@ class PreparedROI:
     output_scale_x: float
     output_scale_y: float
 
-    @property
-    def offset_x(self) -> int:
-        """返回 ROI 在参考图片中的横向偏移。
-
-        Args:
-            无外部参数。
-
-        Returns:
-            100  # ROI 横向偏移示例
-        """
-        return self.off_x
-
-    @property
-    def offset_y(self) -> int:
-        """返回 ROI 在参考图片中的纵向偏移。
-
-        Args:
-            无外部参数。
-
-        Returns:
-            200  # ROI 纵向偏移示例
-        """
-        return self.off_y
-
-
 def prepare_roi(image: np.ndarray, config: ROIConfig) -> PreparedROI:
     """按配置缩放并裁剪图片，返回 ROI 和坐标还原信息。
 

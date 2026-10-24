@@ -290,33 +290,6 @@ def analyze_edge_text(
     )
 
 
-def should_exclude_edge_text(
-    image: np.ndarray,
-    *,
-    edge_ratio: float = EDGE_RATIO,
-    belt_y: tuple[int, int] | None = None,
-    debug_path: str | Path | None = None,
-) -> bool:
-    """判断图像左右边缘是否存在需要过滤的疑似文字。
-
-    Args:
-        image: 待检测的灰度或 BGR 图像数组。
-        edge_ratio: 左右边缘检测区域占图像宽度的比例。
-        belt_y: 检测区域的上、下边界，不传时使用完整图像高度。
-        debug_path: 可选的调试图片输出路径。
-
-    Returns:
-        返回示例：
-            True  # 左右边缘存在符合规则的疑似字符
-    """
-    return analyze_edge_text(
-        image,
-        edge_ratio=edge_ratio,
-        belt_y=belt_y,
-        debug_path=debug_path,
-    ).excluded
-
-
 def _write_debug(path: str | Path, image: np.ndarray) -> None:
     """保存边缘检测调试图像。
 
@@ -512,15 +485,3 @@ def analyze_no_text_frame(image: np.ndarray) -> NoTextFilterResult:
         boxes=boxes,
         cluster_window=cluster_window,
     )
-
-
-def is_no_text_frame(image: np.ndarray) -> bool:
-    """没有足够聚集的疑似文字时淘汰图片。
-
-    Args:
-        image: 已完成 ROI 裁剪的灰度或 BGR 图像数组。
-
-    Returns:
-        bool  # 没有达到局部聚集数量要求时返回 True
-    """
-    return analyze_no_text_frame(image).excluded

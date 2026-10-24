@@ -138,18 +138,6 @@ class Database:
         self.anchor_connection.execute("PRAGMA journal_mode=WAL")
         self.anchor_connection.execute("PRAGMA synchronous=FULL")
 
-    def initialize_result_database(self) -> None:
-        """创建业务数据库中的机器表和周期结果表。
-
-        Args:
-            无外部参数。
-
-        Returns:
-            返回示例：
-                None  # 机器表和周期结果表已就绪
-        """
-        initialize_database_schema(self.config.database_path, self.machine_repo)
-
     def write_cycle_record(self, record: CycleRecord) -> None:
         """在事务中幂等写入本轮周期记录，并重试一次写锁竞争。
 

@@ -235,38 +235,3 @@ class MachineService:
 
             # 抛出可直接展示的业务提示。
             raise MachineServiceError("机器列表读取失败。") from error
-
-    def list_enabled_machines(self) -> dict[str, list[dict]]:
-        """按编号读取全部已启用机器信息。
-
-        Args:
-            无外部参数。
-
-        Returns:
-            返回示例：
-                {
-                    "machines": [  # 已启用机器列表
-                        {
-                            "id": 1,  # 机器编号
-                            "machine_name": "皮带机",  # 机器名称
-                            "camera_serial": "CAM001",  # 相机序列号
-                            "frequency_meter_serial": "FREQ001",  # 频率仪序列号
-                            "enabled": True,  # 是否启用
-                            "created_at": "2026-09-20 08:00:00",  # UTC 创建时间
-                            "updated_at": "2026-09-20 08:00:00",  # UTC 修改时间
-                            "remark": "",  # 备注，无备注时为空字符串
-                        },
-                    ],
-                }
-        """
-        # 读取已启用机器列表。
-        try:
-            return {
-                "machines": self.machine_repo.list_enabled(),
-            }
-        except sqlite3.Error as error:
-            # 记录数据库故障详情。
-            logger.exception("机器列表读取失败，原因：%s", summarize_log_reason(error))
-
-            # 抛出可直接展示的业务提示。
-            raise MachineServiceError("机器列表读取失败。") from error

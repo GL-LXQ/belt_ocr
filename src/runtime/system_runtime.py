@@ -88,7 +88,6 @@ class SystemRuntime:
         # 登记故障记录、故障通知与退出任务引用。
         self.failure: Exception | None = None
         self.notify_system_failure: Callable[[], None] | None = None
-        self.failure_event = asyncio.Event()
         self.shutdown_task: asyncio.Task[None] | None = None
 
         # 登记普通系统首因的后台异常保存任务。
@@ -975,18 +974,6 @@ class SystemRuntime:
         """
         await self.send_signal(EventType.MACHINE_STARTED, machine_id)
 
-    async def handle_close(self, machine_id: str) -> None:
-        """处理某台皮带机正常关闭，不等待后台识别和保存。
-
-        Args:
-            machine_id: 接收关闭信号的机器编号。
-
-        Returns:
-            返回示例：
-                None  # 关闭事件已处理完成，不等待后台识别和保存
-        """
-        await self.send_signal(EventType.MACHINE_CLOSED, machine_id)
-
     async def send_signal(self, event_type: EventType, machine_id: str, payload=None) -> None:
         """把入口信号送入对应机器队列，并等待本次事件处理回执。
 
@@ -1260,8 +1247,7 @@ class SystemRuntime:
         # 请求停止 OCR。
         self.text_recognizer.request_abort()
 
-        # 唤醒等待故障和状态变化的任务。
-        self.failure_event.set()
+        # 唤醒等待状态变化的任务。
         self.state_changed.set()
 
         # 未创建退出任务时启动一次资源清理。
@@ -1296,23 +1282,6 @@ class SystemRuntime:
             # 记录后台运行异常并交给系统故障入口。
             logger.error("后台任务失败，任务：%s，原因：%s", component, summarize_log_reason(error))
             self.handle_system_failure(error)
-
-    async def wait_for_failure(self) -> None:
-        """等待首次故障并向主流程抛出原始异常。
-
-        Args:
-            无外部参数。
-
-        Returns:
-            无正常返回值。
-            返回示例：
-                None  # 等待到故障后抛出该异常，不返回数据
-        """
-        # 等待后台故障通知。
-        await self.failure_event.wait()
-
-        # 抛出首次故障。
-        raise self.failure
 
     async def wait_until_idle(self, timeout_seconds: float = 30) -> None:
         """等待全部周期处理结束，收到程序故障时立即抛出异常。
