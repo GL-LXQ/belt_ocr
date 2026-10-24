@@ -190,17 +190,17 @@ def test_invalid_lengths_and_non_numeric_short_text_are_excluded():
     assert "没有可靠的 8 位文字" in result[3]
 
 
-def test_eight_character_deduplication_sequence_and_shared_evidence_unchanged():
-    # 8 位使用统一门槛，保留去重、连续编号和共同证据图片。
+def test_eight_character_winners_keep_nonconsecutive_numbers_and_actual_evidence():
+    # 两个相邻编号和一个远端编号分别使用自身最高置信度来源。
     result, frames = select_text([
         [("1234567A", 0.9), ("1234568A", 0.91), ("1234569A", 0.89999)],
         [("1234567A", 0.95), ("9999999B", 0.99), ("12345678", 1.0)],
     ])
 
-    assert result[0] == ("1234567A", "1234568A")
-    assert result[4] == (0.95, 0.91)
-    assert result[2] == (("frame-2",), ("frame-2",))
-    assert result[1] == (frames[1],)
+    assert result[0] == ("1234567A", "1234568A", "9999999B")
+    assert result[4] == (0.95, 0.91, 0.99)
+    assert result[2] == (("frame-2",), ("frame-1",), ("frame-2",))
+    assert result[1] == (frames[1], frames[0])
 
 
 def test_eight_character_candidate_at_unified_threshold_is_preserved():
@@ -211,19 +211,118 @@ def test_eight_character_candidate_at_unified_threshold_is_preserved():
     assert result[1] == frames
 
 
-def test_low_confidence_duplicate_does_not_take_eight_character_sort_position():
-    # 第一张图片中的低置信度编号不应占据后续同分候选的排序位置。
+def test_low_confidence_duplicate_does_not_supply_eight_character_evidence():
+    # 第一张图片中的低置信度编号不作为后续合格编号的证据。
     result, frames = select_text([
         [("0000001A", 0.5)],
         [("0000010B", 0.95), ("0000020C", 0.95), ("0000030D", 0.95)],
         [("0000001A", 0.95)],
     ])
 
-    # 没有连续编号时，按合格候选首次出现的顺序保留前三条。
-    assert result[0] == ("0000010B", "0000020C", "0000030D")
-    assert result[4] == (0.95,) * 3
-    assert result[2] == (("frame-2",),) * 3
-    assert result[1] == (frames[1],)
+    # 所有不连续编号按完整编号升序输出，各自保留实际来源。
+    assert result[0] == ("0000001A", "0000010B", "0000020C", "0000030D")
+    assert result[4] == (0.95,) * 4
+    assert result[2] == (("frame-3",), ("frame-2",), ("frame-2",), ("frame-2",))
+    assert result[1] == (frames[2], frames[1])
+
+
+@pytest.mark.parametrize(
+    "challenger_lines, winner, confidence",
+    [
+        ([("9000000A", 0.92)] * 5 + [("0000001A", 0.99)], "9000000A", 0.92),
+        (
+            [("9000000A", 0.9), ("9000000A", 0.99)] + [("0000001A", 0.95)] * 2,
+            "9000000A",
+            0.99,
+        ),
+        ([("0000001B", 0.95), ("0000001A", 0.95)], "0000001A", 0.95),
+        (
+            [("4226152-e", 0.9), ("4226152 E", 0.91), ("4226152E", 0.92)]
+            + [("0000001A", 0.99)] * 2,
+            "4226152E",
+            0.92,
+        ),
+        (
+            [("0000001A", 0.89999)] * 10
+            + [("0000001A", 0.99), ("9000000A", 0.9), ("9000000A", 0.9)],
+            "9000000A",
+            0.9,
+        ),
+    ],
+    ids=["count", "confidence", "text", "normalization", "filter_before_count"],
+)
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_eight_character_ranking_at_six_result_limit(
+    challenger_lines,
+    winner,
+    confidence,
+    reverse_order,
+):
+    # 五个高票编号占据前五名，另外两个编号争夺最后一个名额。
+    leading_texts = tuple(f"{number * 1000000:07d}A" for number in range(1, 6))
+    leading_lines = [(text, 0.99) for text in leading_texts for occurrence in range(10)]
+    lines = leading_lines + challenger_lines
+    result, frames = select_text([list(reversed(lines)) if reverse_order else lines])
+
+    # 先验证入选内容，再验证保存顺序及对应置信度。
+    expected_texts = tuple(sorted((*leading_texts, winner)))
+    assert result[0] == expected_texts
+    assert result[4] == tuple(
+        confidence if text == winner else 0.99 for text in expected_texts
+    )
+    assert result[2] == (("frame-1",),) * 6
+    assert result[1] == frames
+    assert "8 位" not in result[3]
+
+
+@pytest.mark.parametrize("candidate_count", [0, 1, 5, 6, 7])
+def test_eight_character_count_limit_preserves_review_behavior(candidate_count):
+    # 其他类别各有唯一结果，8 位编号全部不连续且完全同分。
+    texts = tuple(f"{number * 10:07d}A" for number in range(candidate_count))
+    lines = [(text, 0.95) for text in reversed(texts)]
+    lines.extend([("ABCDEFGHI", 0.96), ("001", 0.97), ("14", 0.98)])
+    result, frames = select_text([lines])
+
+    # 八位编号最多保留六个，只有缺少合格编号时增加复核原因。
+    selected_count = min(candidate_count, 6)
+    assert result[0] == ("ABCDEFGHI", *texts[:6], "001", "14")
+    assert result[4] == (0.96, *((0.95,) * selected_count), 0.97, 0.98)
+    assert result[2] == (("frame-1",),) * (selected_count + 3)
+    assert result[1] == frames
+    assert result[3] == ("没有可靠的 8 位文字" if candidate_count == 0 else None)
+
+
+@pytest.mark.parametrize(
+    "invalid_text",
+    ["123456A", "12345678A", "A1234567", "123A5678", "12345678", "ABCDEFGH"],
+)
+def test_invalid_eight_character_format_cannot_take_a_result_slot(invalid_text):
+    # 六个合格编号与多条错误长度或错误位置的候选同时输入。
+    texts = tuple(f"{number * 10:07d}A" for number in range(6))
+    lines = [(text, 0.9) for text in texts] + [(invalid_text, 0.99)] * 10
+    result, frames = select_text([lines])
+
+    # 长于八位的内容仍归入长文本，其余错误格式不产生结果。
+    expected_long_texts = (invalid_text,) if len(invalid_text) > 8 else ()
+    assert result[0] == (*expected_long_texts, *texts)
+    assert result[4] == (0.99,) * len(expected_long_texts) + (0.9,) * 6
+    assert result[2] == (("frame-1",),) * len(result[0])
+    assert result[1] == frames
+
+
+def test_eight_character_evidence_ties_keep_first_source_and_frame_order():
+    # 同一编号跨帧出现，最高分并列时保留原始输入中最早的来源。
+    result, frames = select_text([
+        [("0000000Z", 0.91), ("0000010B", 0.999123)],
+        [("0000000Z", 0.987654), ("0000000A", 0.95)],
+        [("0000000Z", 0.987654), ("0000000A", 0.95), ("0000010B", 0.999123)],
+    ])
+
+    # 按数字及末尾字母升序对齐文字、原始分数和来源，重复图片只保存一次。
+    assert result[0] == ("0000000A", "0000000Z", "0000010B")
+    assert result[4] == (0.95, 0.987654, 0.999123)
+    assert result[2] == (("frame-2",), ("frame-2",), ("frame-1",))
+    assert result[1] == (frames[1], frames[0])
 
 
 def test_review_reasons_keep_category_order_after_shared_filtering():

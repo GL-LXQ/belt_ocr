@@ -44,7 +44,7 @@ def test_yaml_threshold_controls_all_four_categories(tmp_path, minimum_confidenc
         "blocks": [{"lines": lines + rejected_lines}],
     }]
 
-    # 低于门槛的行不参与投票或连续编号，四类均保留阈值边界上的文字。
+    # 低于门槛的行不参与计票，四类均保留阈值边界上的文字。
     result = recognizer.generate_final_text_and_images(frame_results, (frame,))
     assert result[0] == qualified_texts
     assert result[1] == (frame,)

@@ -1,4 +1,4 @@
-"""验证方向未知和文字冲突沿用人工复核、原始证据和数据库保存流程。"""
+"""验证文字终选、方向未知和文字冲突的证据及数据库保存流程。"""
 
 import asyncio
 import json
@@ -338,6 +338,101 @@ async def test_tied_text_votes_preserve_partial_results_and_all_original_evidenc
     assert {image.name for image in directory.iterdir()} == {f"{frame.frame_id}.jpg" for frame in frames}
     for frame in frames:
         assert (directory / f"{frame.frame_id}.jpg").read_bytes() == frame.camera_frame.image_bytes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image_format", ["jpg", "bmp"])
+@pytest.mark.parametrize("has_tied_votes", [False, True])
+async def test_eight_character_sources_survive_result_and_evidence_storage(
+    recognizer,
+    review_runtime,
+    image_format,
+    has_tied_votes,
+):
+    # 两张抽选图分别提供不连续的八位编号，合计七个不同编号。
+    machine = review_runtime.create_machine("1")
+    machine.config = replace(machine.config, evidence_image_format=image_format)
+    frames = create_cycle_frames("1", "cycle-1")
+    first_lines = [(f"{number:07d}A", 0.9) for number in (10, 30, 50, 70)]
+    second_lines = [(f"{number:07d}A", 0.95) for number in (20, 40, 60)]
+
+    # 其他三类在第二张抽选图提供更高分，按场景制造三位文字并列。
+    first_lines.extend([("ABCDEFGHI", 0.91), ("001", 0.91), ("14", 0.91)])
+    second_short_text = "007" if has_tied_votes else "001"
+    second_lines.extend([
+        ("ABCDEFGHI", 0.95), (second_short_text, 0.95), ("14", 0.95),
+    ])
+
+    # 模拟一次 Worker 返回，保留真实终选和结果整理流程。
+    image_results = []
+    for lines in (first_lines, second_lines):
+        image_results.append({
+            "blocks": [{"lines": [
+                {"text": text, "confidence": confidence}
+                for text, confidence in lines
+            ]}],
+        })
+    worker = SimpleNamespace(recognize_prepared_images=Mock(return_value=image_results))
+    result = recognizer.recognize_qualified_frames(
+        worker,
+        "cycle-1",
+        frames,
+        prepare_selection(frames),
+    )
+
+    # 核对六个编号升序输出，其他类别与逐行置信度保持对应。
+    expected_numbers = tuple(f"{number:07d}A" for number in range(10, 70, 10))
+    expected_short_texts = ("14",) if has_tied_votes else ("001", "14")
+    expected_lines = ("ABCDEFGHI", *expected_numbers, *expected_short_texts)
+    assert result.recognized_lines == expected_lines
+    assert result.recognized_confidences == (
+        (0.95,) + (0.9, 0.95) * 3 + (0.95,) * len(expected_short_texts)
+    )
+    assert worker.recognize_prepared_images.call_count == 1
+
+    # 按最终文字顺序去重证据，复核时另外保留全部原始帧。
+    assert result.line_frame_ids == (
+        (("frame-3",),)
+        + (("frame-2",), ("frame-3",)) * 3
+        + (("frame-3",),) * len(expected_short_texts)
+    )
+    assert result.selected_frames == (frames[2], frames[1])
+    assert result.review_frames == (frames if has_tied_votes else ())
+    expected_reason = (
+        "3 位文字存在冲突，最高票数并列：001（1 票）、007（1 票），无法确定最终结果。"
+        if has_tied_votes else None
+    )
+    assert result.review_reason == expected_reason
+
+    # 执行真实后台证据写入及 SQLite 保存。
+    context = create_closed_cycle(machine, "cycle-1", result)
+    await machine.try_finalize_cycle_result(context.cycle)
+    await context.result_storage_task
+    await asyncio.sleep(0)
+    repository = CycleRecordRepo(review_runtime.configuration.database_path)
+    record = repository.get_record("cycle-1")
+
+    # 核对数据库文字顺序和复核状态。
+    assert json.loads(record["recognized_lines"]) == list(expected_lines)
+    assert record["needs_review"] == int(has_tied_votes)
+    assert record["review_reason"] == expected_reason
+    assert context.cycle.state == CycleState.COMMITTED
+    assert review_runtime.failures == []
+
+    # 核对保存文件的原始像素、编码顺序及次数。
+    saved_frames = frames if has_tied_votes else result.selected_frames
+    directory = Path(record["evidence_directory"])
+    assert {image.name for image in directory.iterdir()} == {
+        f"{frame.frame_id}.{image_format}" for frame in saved_frames
+    }
+    assert machine.camera.encode_image.call_count == len(saved_frames)
+    for frame, encoding_call in zip(
+        saved_frames, machine.camera.encode_image.call_args_list
+    ):
+        assert encoding_call.args == (frame.camera_frame,)
+        assert encoding_call.kwargs == {"image_format": image_format}
+        evidence_path = directory / f"{frame.frame_id}.{image_format}"
+        assert evidence_path.read_bytes() == frame.camera_frame.image_bytes
 
 
 @pytest.mark.asyncio

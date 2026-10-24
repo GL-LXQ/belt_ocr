@@ -110,19 +110,6 @@ class PreparedFrameSelection(tuple):
         return instance
 
 
-def _serial_number_of(candidate: dict) -> int:
-    """返回 8 字符候选前 7 位数字对应的整数。
-
-    Args:
-        candidate: 包含 recognized_text 的 8 字符候选。
-
-    Returns:
-        返回示例：
-            2926215  # 前七位数字组成的整数
-    """
-    return int(candidate["recognized_text"][:7])
-
-
 class TextRecognizer:
     """管理 OCR 进程池的使用，并提供帧筛选、识别和结果整理流程。"""
 
@@ -873,9 +860,9 @@ class TextRecognizer:
         四类文字统一使用配置中的最低置信度，等于门槛时保留。
         长文本、3、2 字符按合格的完整文字计票，最高票数并列时人工复核；
         获胜文字使用最高置信度候选的实际来源作为证据，同分时保留先出现的一条。
-        8 字符必须是前 7 位数字加 1 位字母，通过统一过滤后先去重，
-        再按连续编号规则选择。
-        8 字符最终使用其中置信度最高候选所在的图片作为共同证据。
+        8 字符必须是前 7 位数字加 1 位字母，通过统一过滤后按完整编号计数，
+        按次数降序、最高置信度降序、编号升序选取前 6 条，再按编号升序输出。
+        每个编号使用自身最高置信度候选的实际来源作为证据，同分时保留先出现的一条。
         某类没有候选、格式不符合要求或置信度不足时，记录人工复核原因。
 
         Args:
@@ -1007,17 +994,16 @@ class TextRecognizer:
             else:
                 selected_candidates.append(best_candidate)
 
-        # 8 位在统一过滤后去重，再执行原有连续编号终选。
+        # 8 位按完整编号计数，选取排名前 6 条并按编号升序排列。
         reliable_eight_candidates = reliable_candidates_by_category.get("8 位", [])
         if reliable_eight_candidates:
-            unique_eight_candidates = self._deduplicate_eight_character_candidates(reliable_eight_candidates)
-            eight_winners = self._select_eight_character_winners(unique_eight_candidates)
+            eight_winners = self._select_eight_character_winners(
+                reliable_eight_candidates,
+            )
 
-            # 选择最高置信度的 8 位结果图片作为本类别的共同证据。
-            best_eight_candidate = max(eight_winners, key=lambda candidate: candidate["confidence"])
-            evidence_frame_id = best_eight_candidate["frame_id"]
+            # 每个编号关联自身最高置信度候选的实际来源图片。
             for candidate in eight_winners:
-                candidate["evidence_frame_id"] = evidence_frame_id
+                candidate["evidence_frame_id"] = candidate["frame_id"]
             selected_candidates.extend(eight_winners)
 
         # 将最终结果按长文本、8、3、2 字符类别排序。
@@ -1110,24 +1096,23 @@ class TextRecognizer:
             None,
         )
 
-    def _deduplicate_eight_character_candidates(self, candidates: list[dict]) -> list[dict]:
-        """相同 8 字符文字只保留置信度最高的一条。
+    def _select_eight_character_winners(self, candidates: list[dict]) -> list[dict]:
+        """按完整编号计数排名，选取最多 6 条并按编号升序返回。
 
         Args:
-            candidates: 已通过格式检查和统一置信度过滤的 8 字符候选。
+            candidates: 已通过格式和统一置信度过滤的全部 8 位候选，每条代表一行。
 
         Returns:
-            返回示例：
-                [{
-                    "recognized_text": "2926215C",  # 仅含英文字母和数字的正式识别文字
-                    "confidence": 0.95,  # 该行的识别置信度
-                    "frame_id": "capture-1",  # 来源图片编号
-                }]
+            按编号升序排列的获胜候选，保留各自最高置信度及实际来源 frame_id。
         """
-        # 相同文字只保留置信度最高的一条；置信度相同时保留先出现的候选。
+        # 每条合格 REC 行计一次，按完整编号累计出现次数。
+        occurrence_counts: defaultdict[str, int] = defaultdict(int)
         best_candidate_by_text: dict[str, dict] = {}
         for candidate in candidates:
             recognized_text = candidate["recognized_text"]
+            occurrence_counts[recognized_text] += 1
+
+            # 保存最高置信度候选，置信度相同时保留先出现的一行。
             current_candidate = best_candidate_by_text.get(recognized_text)
             if (
                 current_candidate is None
@@ -1135,81 +1120,19 @@ class TextRecognizer:
             ):
                 best_candidate_by_text[recognized_text] = candidate
 
-        # 按合格内容首次出现的顺序返回去重结果。
-        return list(best_candidate_by_text.values())
-
-    def _select_eight_character_winners(self, candidates: list[dict]) -> list[dict]:
-        """从可靠的 8 字符候选中选出最终结果。
-
-        优先选择最长的连续编号组；没有连续编号时，选择置信度最高的前三条。
-
-        Args:
-            candidates: 已去重并过滤低置信度候选的 8 字符候选。
-
-        Returns:
-            返回示例：
-                [{
-                    "recognized_text": "2926215C",  # 仅含英文字母和数字的正式识别文字
-                    "confidence": 0.95,  # 该行的识别置信度
-                    "frame_id": "capture-1",  # 来源图片编号
-                }]
-        """
-        # 按置信度从高到低排列，同分保留先出现的候选。
-        ordered_candidates = sorted(
-            candidates,
-            key=lambda candidate: candidate["confidence"],
-            reverse=True,
-        )
-
-        # 只在置信度最高的前 5 条候选中寻找连续编号。
-        top_candidates = ordered_candidates[:5]
-
-        # 按编号最后一位字母分组。
-        candidates_by_suffix: defaultdict[str, list[dict]] = defaultdict(list)
-        for candidate in top_candidates:
-            suffix = candidate["recognized_text"][-1]
-            candidates_by_suffix[suffix].append(candidate)
-
-        # 收集所有长度至少为 2 的连续编号组。
-        consecutive_groups: list[list[dict]] = []
-        for suffix_candidates in candidates_by_suffix.values():
-            ordered_suffix_candidates = sorted(suffix_candidates, key=_serial_number_of)
-            current_group: list[dict] = []
-            for candidate in ordered_suffix_candidates:
-                # 当前编号与上一编号相差 1 时并入当前组。
-                if (
-                    current_group
-                    and _serial_number_of(candidate)
-                    == _serial_number_of(current_group[-1]) + 1
-                ):
-                    current_group.append(candidate)
-                    continue
-
-                # 连续关系中断时，保存当前连续组；至少包含 2 个编号才算有效。
-                if len(current_group) >= 2:
-                    consecutive_groups.append(current_group)
-
-                # 从当前编号开始新的连续组。
-                current_group = [candidate]
-
-            # 保存当前字母分组末尾的连续编号组。
-            if len(current_group) >= 2:
-                consecutive_groups.append(current_group)
-
-        # 没有找到连续编号时，返回置信度最高的前三条。
-        if not consecutive_groups:
-            return top_candidates[:3]
-
-        # 优先选择包含编号最多的连续组；数量相同时，选择组内最低置信度更高的一组。
-        winning_group = max(
-            consecutive_groups,
-            key=lambda group: (
-                len(group),
-                min(candidate["confidence"] for candidate in group),
+        # 按次数降序、最高置信度降序、完整编号升序排名。
+        ranked_candidates = sorted(
+            best_candidate_by_text.values(),
+            key=lambda candidate: (
+                -occurrence_counts[candidate["recognized_text"]],
+                -candidate["confidence"],
+                candidate["recognized_text"],
             ),
         )
 
-        # 最终连续编号按前 7 位数字从小到大排列。
-        winning_group.sort(key=_serial_number_of)
-        return winning_group
+        # 选取前 6 条后按固定七位数字及末尾字母升序排列，保留前导零。
+        return sorted(
+            ranked_candidates[:6],
+            key=lambda candidate: candidate["recognized_text"],
+        )
 
