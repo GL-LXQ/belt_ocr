@@ -30,6 +30,7 @@ class _Preprocessor:
 
 def _create_recognizer(monkeypatch, no_text_result, edge_result):
     recognizer = text_recognizer_module.TextRecognizer.__new__(text_recognizer_module.TextRecognizer)
+    recognizer.final_text_min_confidence = 0.9
     recognizer.roi_config = SimpleNamespace(enabled=False)
     recognizer.preprocessor = _Preprocessor()
     recognizer.frame_debug_enabled = False

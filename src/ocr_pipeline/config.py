@@ -26,6 +26,8 @@ class OCRConfig(BaseModel):
     enable_mkldnn: bool = False
     image_batch_size: int = Field(default=8, ge=1)
     recognition_batch_size: int = Field(default=8, ge=1)
+    # 四类文字终选共用的最低置信度。
+    final_text_min_confidence: float = Field(default=0.9, ge=0, le=1, strict=True, allow_inf_nan=False)
     # 第一次 DET 的横向分组、整组尺寸门槛和裁剪边距。
     det_initial_group_gap_px: int = Field(default=25, ge=0)
     det_initial_group_min_width_px: int = Field(default=20, ge=0)

@@ -141,6 +141,7 @@ class TextRecognizer:
         self.configuration_path = configuration_directory.resolve() / "config.yaml"
         config = load_config(self.configuration_path)
         self.roi_config = config.roi
+        self.final_text_min_confidence = config.ocr.final_text_min_confidence
         self.frame_debug_enabled = config.diagnostics.enabled
         configure_ocr_frame_debug(self.frame_debug_enabled)
 
@@ -880,7 +881,10 @@ class TextRecognizer:
         """按长文本、8、3、2 字符类别选出最终文字、原始置信度及证据图片。
 
         处理规则：先清洗文字，只保留英文字母和数字并统一转成大写。
-        长文本长度必须大于 8 位且选取最长候选；3、2 字符必须全部是数字；
+        长文本长度必须大于 8 位；3、2 字符必须全部是数字。
+        四类文字统一使用配置中的最低置信度，等于门槛时保留。
+        长文本、3、2 字符按合格的完整文字计票，最高票数并列时人工复核；
+        获胜文字使用最高置信度候选的实际来源作为证据，同分时保留先出现的一条。
         8 字符必须是前 7 位数字加 1 位字母。8 字符先去重并过滤低置信度候选，
         再按连续编号规则选择。
         8 字符最终使用其中置信度最高候选所在的图片作为共同证据。
@@ -893,7 +897,7 @@ class TextRecognizer:
         Returns:
             返回示例：
                 (
-                    ("LONGTEXT",),  # 正式识别文字，按长文本、8、3、2 类别排列
+                    ("LONGTEXT123",),  # 正式识别文字，按长文本、8、3、2 类别排列
                     (  # 最终证据帧，同一帧只保留一次
                         CycleFrame(
                             cycle_id="session",  # 周期编号
@@ -917,12 +921,12 @@ class TextRecognizer:
                         ),
                     ),
                     (("capture-1",),),  # 与文字逐项对应的证据帧 ID
-                    "没有可靠的长文本",  # 合并后的人工复核原因
+                    "没有可靠的 3 位文字；没有可靠的 2 位文字；没有可靠的 8 位文字",  # 合并后的复核原因
                     (0.95,),  # 与最终文字逐项对应的原始置信度
                 )
         """
-        # 低于该置信度的文字不进入最终结果。
-        minimum_confidence = 0.8
+        # 四类文字终选共用配置中的置信度门槛。
+        minimum_confidence = self.final_text_min_confidence
 
         # 按 frame_id 建立 CycleFrame 索引。
         frames_by_id = {frame.frame_id: frame for frame in frames}
@@ -978,7 +982,7 @@ class TextRecognizer:
             if not confidence_is_usable:
                 raise OCRProcessingError("长文本置信度不是有限数值")
 
-        # 过滤低置信度长文本，并优先选择字符数最长、置信度最高的一条。
+        # 只保留达到投票门槛的长文本行，每行独立参与计票。
         reliable_long_text_candidates = [
             candidate
             for candidate in long_text_candidates
@@ -991,15 +995,12 @@ class TextRecognizer:
             )
             review_reasons.append("没有可靠的长文本")
         else:
-            best_long_text_candidate = max(
-                reliable_long_text_candidates,
-                key=lambda candidate: (
-                    len(candidate["recognized_text"]),
-                    candidate["confidence"],
-                ),
-            )
-            best_long_text_candidate["evidence_frame_id"] = best_long_text_candidate["frame_id"]
-            selected_candidates.append(best_long_text_candidate)
+            # 按完整长文本投票，并列时保留复核原因。
+            best_candidate, conflict_reason = self._select_text_by_votes(reliable_long_text_candidates, ">8 位")
+            if conflict_reason is not None:
+                review_reasons.append(conflict_reason)
+            else:
+                selected_candidates.append(best_candidate)
 
         # 3 字符和 2 字符类别各选出一条最终文字。
         for character_length in (3, 2):
@@ -1045,14 +1046,14 @@ class TextRecognizer:
                 if not confidence_is_usable:
                     raise OCRProcessingError(f"{character_length} 位文字置信度不是有限数值")
 
-            # 选出当前类别置信度最高的候选。
-            best_candidate = max(
-                candidates,
-                key=lambda candidate: candidate["confidence"],
-            )
+            # 只保留达到投票门槛的数字行，不合并同图中的重复行。
+            reliable_candidates = [
+                candidate for candidate in candidates
+                if candidate["confidence"] >= minimum_confidence
+            ]
 
-            # 最高置信度仍不足时记录复核原因。
-            if best_candidate["confidence"] < minimum_confidence:
+            # 全部候选都低于门槛时沿用缺少可靠文字的复核处理。
+            if not reliable_candidates:
                 logger.debug(
                     "%s字符文字没有可靠候选，人工复核",
                     character_length,
@@ -1061,8 +1062,12 @@ class TextRecognizer:
                 review_reasons.append(f"{character_length} 位文字最高置信度不足")
                 continue
 
-            best_candidate["evidence_frame_id"] = best_candidate["frame_id"]
-            selected_candidates.append(best_candidate)
+            # 按完整数字文字投票，并列类别不生成最终文字。
+            best_candidate, conflict_reason = self._select_text_by_votes(reliable_candidates, f"{character_length} 位")
+            if conflict_reason is not None:
+                review_reasons.append(conflict_reason)
+            else:
+                selected_candidates.append(best_candidate)
 
         # 8 字符候选必须是前 7 位数字加 1 位字母。
         eight_candidates = [
@@ -1153,6 +1158,44 @@ class TextRecognizer:
             line_frame_ids,
             review_reason,
             recognized_confidences,
+        )
+
+    def _select_text_by_votes(self, candidates: list[dict], category: str) -> tuple[dict | None, str | None]:
+        """按完整内容计票，选出唯一获胜文字及其实际证据来源。
+
+        Args:
+            candidates: 已通过格式及置信度过滤的非空候选列表，每条代表一行。
+            category: 用于复核原因的类别名称，如 >8 位、3 位或 2 位。
+
+        Returns:
+            获胜候选和复核原因；最高票数并列时候选为空。
+        """
+        # 每条合格文字行计一票，按完整内容收集支持候选。
+        candidates_by_text: defaultdict[str, list[dict]] = defaultdict(list)
+        for candidate in candidates:
+            candidates_by_text[candidate["recognized_text"]].append(candidate)
+
+        # 找出最高票数对应的全部内容，并按文字顺序固定输出。
+        highest_vote_count = max(len(supporters) for supporters in candidates_by_text.values())
+        winning_texts = sorted(
+            text for text, supporters in candidates_by_text.items()
+            if len(supporters) == highest_vote_count
+        )
+
+        # 最高票数并列时只列出并列内容，返回人工复核原因。
+        if len(winning_texts) > 1:
+            tied_candidates = "、".join(f"{text}（{highest_vote_count} 票）" for text in winning_texts)
+            return (
+                None,
+                f"{category}文字存在冲突，最高票数并列：{tied_candidates}，无法确定最终结果。",
+            )
+
+        # 获胜内容选择最高置信度的实际来源，同分时保留先出现的一行。
+        winner = max(candidates_by_text[winning_texts[0]], key=lambda candidate: candidate["confidence"])
+        winner["evidence_frame_id"] = winner["frame_id"]
+        return (
+            winner,
+            None,
         )
 
     def _select_reliable_candidates(

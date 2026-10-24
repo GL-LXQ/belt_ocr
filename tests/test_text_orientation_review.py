@@ -1,4 +1,4 @@
-"""验证方向未知结果沿用人工复核、原始证据和数据库保存流程。"""
+"""验证方向未知和文字冲突沿用人工复核、原始证据和数据库保存流程。"""
 
 import asyncio
 import json
@@ -289,6 +289,55 @@ async def test_unknown_orientation_preserves_all_evidence_and_commits_review(
     assert context.cycle.ocr_result is None
     assert "cycle-1" not in machine.cycle_contexts
     assert review_runtime.failures == []
+
+
+@pytest.mark.asyncio
+async def test_tied_text_votes_preserve_partial_results_and_all_original_evidence(recognizer, review_runtime):
+    # 两张抽选图中的 3 位文字票数并列，其余类别各有可靠结果。
+    machine = review_runtime.create_machine("1")
+    frames = create_cycle_frames("1", "cycle-1")
+    worker = SimpleNamespace(recognize_prepared_images=Mock(return_value=[
+        {
+            "blocks": [{"lines": [
+                {"text": "ABCDEFGHI", "confidence": 0.95},
+                {"text": "1234567A", "confidence": 0.9},
+                {"text": "001", "confidence": 0.95},
+                {"text": "14", "confidence": 0.95},
+            ]}],
+        },
+        {
+            "blocks": [{"lines": [{"text": "007", "confidence": 0.99}]}],
+        },
+    ]))
+
+    # 通过正式识别入口整理投票结果，不增加 Worker 推理调用。
+    result = recognizer.recognize_qualified_frames(worker, "cycle-1", frames, prepare_selection(frames))
+    assert worker.recognize_prepared_images.call_count == 1
+    assert result.recognized_lines == ("ABCDEFGHI", "1234567A", "14")
+    assert result.recognized_confidences == (0.95, 0.9, 0.95)
+    assert result.line_frame_ids == (("frame-2",),) * 3
+    assert result.selected_frames == (frames[1],)
+    assert result.review_frames is frames
+
+    # 使用真实 Runtime 将部分文字和全部原始证据保存到数据库及目录。
+    context = create_closed_cycle(machine, "cycle-1", result)
+    await machine.try_finalize_cycle_result(context.cycle)
+    await context.result_storage_task
+    await asyncio.sleep(0)
+    record = CycleRecordRepo(review_runtime.configuration.database_path).get_record("cycle-1")
+
+    # 复核记录保留已选文字及稳定的并列原因。
+    assert json.loads(record["recognized_lines"]) == ["ABCDEFGHI", "1234567A", "14"]
+    assert record["needs_review"] == 1
+    assert record["review_reason"] == "3 位文字存在冲突，最高票数并列：001（1 票）、007（1 票），无法确定最终结果。"
+    assert context.cycle.state == CycleState.COMMITTED
+    assert review_runtime.failures == []
+
+    # 包括未送入 OCR 的三张图片在内，全部原始帧均保留。
+    directory = Path(record["evidence_directory"])
+    assert {image.name for image in directory.iterdir()} == {f"{frame.frame_id}.jpg" for frame in frames}
+    for frame in frames:
+        assert (directory / f"{frame.frame_id}.jpg").read_bytes() == frame.camera_frame.image_bytes
 
 
 @pytest.mark.asyncio

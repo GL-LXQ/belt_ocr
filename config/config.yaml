@@ -43,6 +43,7 @@ ocr:
   enable_mkldnn: false    # 是否启用 MKL-DNN（CPU 推理加速）；当前 GPU 方案中关闭。
   image_batch_size: 8    # 进入det模型的batch_size
   recognition_batch_size: 8    # 进入rec模型的batch_size
+  final_text_min_confidence: 0.9    # 四类文字终选共用的最低置信度，等于门槛时保留。
   det_initial_group_gap_px: 25    # 初步文字组允许的水平空白，单位像素。
   det_initial_group_min_width_px: 20    # 初步文字组整体包围范围的最小宽度，单位像素。
   det_initial_group_min_height_px: 30    # 初步文字组整体包围范围的最小高度，单位像素。
