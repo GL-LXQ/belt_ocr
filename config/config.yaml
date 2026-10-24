@@ -34,9 +34,8 @@ ocr:
   device: cpu
   detection_model: PP-OCRv6_medium_det    # PaddleOCR 文字检测模型
   recognition_model: PP-OCRv6_medium_rec     # PaddleOCR 文字识别模型
-  orientation_model: PP-LCNet_x1_0_textline_ori    # 文字行 0°、180° 方向分类模型。
-  orientation_confidence_threshold: 0.70    # CLS 置信度达到此值时采用该判断；每周期至少两框可靠且方向一致。
-  save_cls_diagnostics: false  # 是否保存正式运行每轮CLS的输入图片、方向和置信度；默认不保存
+  orientation_zero_degree_width_order: descending    # 宽度递减对应0°；ascending 表示递增对应0°。
+  orientation_min_width_difference_px: 10    # 判向时每对相邻文字组的最小宽度差，单位像素。
   detection_model_dir: null    # 自定义文字检测模型目录；null 表示使用模型名称对应的默认模型。
   recognition_model_dir: null    # 自定义文字识别模型目录；null 表示使用模型名称对应的默认模型。
   engine: null    # 底层推理引擎；null 表示使用 PaddleOCR 默认设置。
@@ -44,11 +43,12 @@ ocr:
   enable_mkldnn: false    # 是否启用 MKL-DNN（CPU 推理加速）；当前 GPU 方案中关闭。
   image_batch_size: 8    # 进入det模型的batch_size
   recognition_batch_size: 8    # 进入rec模型的batch_size
-  two_stage_det_enabled: false    # 先定位横向文字区域，再裁图重新检测。
   det_initial_group_gap_px: 25    # 初步文字组允许的水平空白，单位像素。
+  det_initial_group_min_width_px: 20    # 初步文字组整体包围范围的最小宽度，单位像素。
+  det_initial_group_min_height_px: 30    # 初步文字组整体包围范围的最小高度，单位像素。
   det_crop_group_gap_px: 300    # 最终裁剪组允许的水平空白，单位像素。
   det_crop_margin_px: 40    # 裁剪区域左右各扩充的像素数。
-  det_crop_dedup_enabled: true    # 对当前图片批次的完整裁剪组轻去重，仅在两阶段 DET 启用时生效。
+  det_crop_dedup_enabled: true    # 对当前图片批次的完整裁剪组轻去重。
   det_crop_dedup_width_ratio: 0.08    # 原始总宽度和各初步组宽度的最大相对差异。
   det_crop_dedup_keep_count: 1    # 每类相似文字组保留数量。
   text_det_limit_side_len: 1280    # 文字检测前的图片尺寸限制；配合下方 max，长边最多按 1280 像素处理。

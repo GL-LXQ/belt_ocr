@@ -12,9 +12,13 @@ class OCRConfig(BaseModel):
     device: str = "cpu"
     detection_model: str = "PP-OCRv6_medium_det"
     recognition_model: str = "PP-OCRv6_medium_rec"
-    orientation_model: str = "PP-LCNet_x0_25_textline_ori"
-    orientation_confidence_threshold: float = Field(default=0.90, ge=0, le=1)
-    save_cls_diagnostics: StrictBool = False
+    # 文字组宽度排列与 0° 的对应关系及最小相邻宽度差。
+    orientation_zero_degree_width_order: Literal["ascending", "descending"] = (
+        "descending"
+    )
+    orientation_min_width_difference_px: float = Field(
+        default=10, gt=0, allow_inf_nan=False
+    )
     detection_model_dir: Optional[str] = None
     recognition_model_dir: Optional[str] = None
     engine: Optional[str] = None
@@ -22,9 +26,10 @@ class OCRConfig(BaseModel):
     enable_mkldnn: bool = False
     image_batch_size: int = Field(default=8, ge=1)
     recognition_batch_size: int = Field(default=8, ge=1)
-    # 两阶段检测开关及横向分组、裁剪边距。
-    two_stage_det_enabled: bool = False
+    # 第一次 DET 的横向分组、整组尺寸门槛和裁剪边距。
     det_initial_group_gap_px: int = Field(default=25, ge=0)
+    det_initial_group_min_width_px: int = Field(default=20, ge=0)
+    det_initial_group_min_height_px: int = Field(default=30, ge=0)
     det_crop_group_gap_px: int = Field(default=300, ge=0)
     det_crop_margin_px: int = Field(default=40, ge=0)
     # 批内第二层裁剪去重及每类保留数量。

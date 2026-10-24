@@ -136,34 +136,17 @@ def run_ocr_worker(connection, config_path):
                 connection.send(("received", request_id, batch_end))
 
             # 收齐当前周期图片后统一判断方向并执行批量识别。
-            collector = None
-            if configuration.ocr.save_cls_diagnostics:
-                from .cls_diagnostics import ClassificationDiagnosticsCollector
-
-                collector = ClassificationDiagnosticsCollector(
-                    cycle_id, cycle_frames, cycle_images
-                )
-                cycle_results = engine.process_preprocessed_cycle(
-                    cycle_images, classification_callback=collector.collect_event
-                )
-            else:
-                cycle_results = engine.process_preprocessed_cycle(cycle_images)
+            cycle_results = engine.process_preprocessed_cycle(cycle_images)
             if len(cycle_results) != len(cycle_frames):
                 raise RuntimeError("OCR 周期结果数量与图片数量不一致")
             for frame_id, result in zip(cycle_frames, cycle_results):
                 connection.send(("image", request_id, frame_id, result))
 
-            # 每周期单独传递一次 CLS 证据，不放入逐图 OCR 结果。
-            if collector is not None:
-                connection.send((
-                    "cls_diagnostics", request_id, cycle_id, collector.diagnostics
-                ))
-
             # 通知父进程本轮全部图片已识别完成。
             connection.send(("complete", request_id, image_count))
 
             # 清除已完成周期的图片、元数据和结果引用。
-            del cycle_frames, cycle_images, cycle_results, collector
+            del cycle_frames, cycle_images, cycle_results
     except (EOFError, BrokenPipeError):
         pass
     except Exception:

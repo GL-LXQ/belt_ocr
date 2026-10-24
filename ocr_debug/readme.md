@@ -6,7 +6,7 @@
 uv run python ocr_debug/debug_ocr_image.py
 ```
 
-默认读取脚本顶部的 `DEFAULT_INPUT_PATH`，启用两阶段 DET，输出到 `ocr_debug/output/`。可用 `--input` 指定图片或同一条皮带的图片文件夹，用 `--output` 指定输出目录，用 `--no-two-stage-det` 对照单次检测。DET 尺寸沿用现有 OCR 配置。再次运行只清理所选输出目录中本工具管理的旧调试结果，不迁移或删除历史 `scale_*` 实验目录。
+默认读取脚本顶部的 `DEFAULT_INPUT_PATH`，固定使用文字组判向的两阶段 DET，输出到 `ocr_debug/output/`。可用 `--input` 指定图片或同一条皮带的图片文件夹，用 `--output` 指定输出目录。DET 尺寸沿用现有 OCR 配置。再次运行只清理所选输出目录中本工具管理的旧调试结果，不迁移或删除历史 `scale_*` 实验目录。
 
 ## 输出根目录
 
@@ -40,16 +40,16 @@ uv run python ocr_debug/debug_ocr_image.py
 | `first_det_boxes.json` | 第一次检测返回的全部四边形坐标。 |
 | `group_result.png` | 横向分组结果：绿色为初步文字组，橙色为最终裁剪组。 |
 | `second_det_crop_bounds.png` | 完整增强图上的实际裁剪边界，包含左右边距。 |
-| `second_det_groups/group_XX/input.png` | 该组实际送入第二次 DET 的裁剪图，只裁 X 轴，保留完整高度。 |
+| `second_det_groups/group_XX/input.png` | 该组实际送入第二次 DET 的裁剪图，只裁 X 轴并保留完整高度，180°时已旋转。 |
 | `second_det_groups/group_XX/resized_input.png` | 该组经 PaddleX 缩放后、归一化前的图片。 |
 | `second_det_groups/group_XX/det_result.png` | 第二次检测框绘制在该组裁剪图上的结果。 |
 | `second_det_mapped_result.png` | 各组的第二次检测框还原坐标后，汇总绘制在完整增强图上的结果。 |
 | `second_det_mapped_boxes.json` | 第二次检测的原始框、还原框、最终有效框及来源组索引。 |
-| `second_det_crops/crop_XX.png` | 最终文字框的逐框裁剪图，供 CLS、REC 使用；尚未按 CLS 结果做 180° 矫正。 |
+| `second_det_crops/crop_XX.png` | 已矫正方向的文字行裁剪图，直接送入 REC，不再旋转。 |
 
 `group_XX` 编号表示最终裁剪组，`crop_XX` 编号表示本图的最终文字框，两者独立编号。JSON 中的 `crop_index` 从 0 开始，对应文件中的 `group_01`、`group_02` 等。
 
-首次零框时使用完整增强图重检。首次完全漏掉远处文字组时，安全边距不能保证找回，排查时结合裁剪边界和实际输入图查看。
+首次零框的图片仅在其他图片已可靠判向时才用完整增强图重检。整个周期无法判向时保留首次检测与分组信息，跳过第二次 DET 和 REC。首次完全漏掉远处文字组时，安全边距不能保证找回，排查时结合裁剪边界和实际输入图查看。
 
 ## 概率图：`det/probability/`
 
@@ -63,4 +63,4 @@ uv run python ocr_debug/debug_ocr_image.py
 
 缩放图仅在取得真实 PaddleX 输出时保存。概率导出依赖本机 PaddleX 的临时研发修改；正式部署前需恢复官方源码或移除无条件写盘逻辑。
 
-单次检测模式使用 `det/det_result.png`、`det/det_resized_input.png` 和 `det/first_det_crops/crop_XX.png`，不生成两阶段分组产物。
+判向依据保存在逐图 `result.json` 的 `ocr.orientation` 和 `summary.json` 的 `cycles[].orientation`。包括选中图片编号、有效组数、整组宽高、X范围、排序规则和各候选拒绝原因；不创建额外中间文件。模型输入图、首次框和裁剪计划均使用未旋转坐标，第二次检测局部框对应已旋转裁剪图，最终标注框恢复到原增强图坐标。

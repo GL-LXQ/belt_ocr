@@ -151,36 +151,13 @@ def test_protocol_rejects_mismatched_request_and_frame(
     assert manager._communication_finished.is_set()
 
 
-@pytest.mark.parametrize("mismatch", ["request", "cycle", "payload_cycle"])
-def test_diagnostics_reject_other_request_or_cycle(create_protocol_manager, mismatch):
-    # 在正常逐图结果后发送归属错误的独立 CLS 载荷。
-    def serve_cycle(connection):
-        request_id, cycle_id, received_frames = receive_cycle(connection, 2)
-        for header, pixels in received_frames:
-            connection.send(("image", request_id, header[1], {"blocks": []}))
-        connection.send((
-            "cls_diagnostics",
-            request_id + (mismatch == "request"),
-            "other-cycle" if mismatch == "cycle" else cycle_id,
-            {
-                "cycle_id": "other-cycle" if mismatch == "payload_cycle" else cycle_id,
-                "rounds": [],
-            },
-        ))
-
-    manager, errors = create_protocol_manager(serve_cycle)
-    diagnostics = {}
-    with manager.request("machine-a", "cycle-a", 3):
-        with pytest.raises(OcrProcessError, match="CLS 诊断请求或周期身份不匹配"):
-            manager.recognize_prepared_images(build_preprocessed_images(1), diagnostics)
-    assert diagnostics == {}
 
 
 @pytest.mark.parametrize("after_acknowledgement", [False, True])
 def test_worker_model_failure_keeps_original_traceback(
     create_protocol_manager, after_acknowledgement
 ):
-    traceback_text = "Traceback\nRuntimeError: CLS 推理失败\n"
+    traceback_text = "Traceback\nRuntimeError: DET 推理失败\n"
 
     # 在图片接收阶段或完整周期推理阶段发送真实故障协议。
     def serve_failed_cycle(connection):
@@ -193,7 +170,7 @@ def test_worker_model_failure_keeps_original_traceback(
 
     manager, errors = create_protocol_manager(serve_failed_cycle)
     with manager.request("machine-a", "cycle-a", 3):
-        with pytest.raises(OcrProcessError, match="CLS 推理失败") as information:
+        with pytest.raises(OcrProcessError, match="DET 推理失败") as information:
             manager.recognize_prepared_images(build_preprocessed_images(1))
     assert information.value.traceback_text == traceback_text
     assert information.value.cycle_id == "cycle-a"
@@ -290,7 +267,7 @@ def test_worker_debug_logs_reach_existing_parent_logger(
     def serve_logged_cycle(connection):
         request_id, cycle_id, frames = receive_cycle(connection, 2)
         connection.send(
-            ("log", request_id, logger_name, logging.DEBUG, "CLS calls=1 direction=180")
+            ("log", request_id, logger_name, logging.DEBUG, "文字组判向 direction=180")
         )
         connection.send(("image", request_id, frames[0][0][1], {"blocks": []}))
         connection.send(("complete", request_id, len(frames)))
@@ -300,7 +277,7 @@ def test_worker_debug_logs_reach_existing_parent_logger(
         manager.recognize_prepared_images(build_preprocessed_images(1))
     record = next(
         record for record in caplog.records
-        if record.getMessage() == "CLS calls=1 direction=180"
+        if record.getMessage() == "文字组判向 direction=180"
     )
     assert record.request_id == 1
     assert record.cycle_id == "cycle-a"
@@ -485,7 +462,7 @@ def test_actual_worker_reuses_engine_across_three_isolated_cycle_requests(monkey
     class RecordingCycleBackend:
         """记录每轮像素来源，并按当前输入生成独立结果和日志。"""
 
-        def __init__(self, configuration, *, edge_margin_px):
+        def __init__(self, configuration):
             initializations.append(self)
 
         def predict_cycle(self, images):
@@ -497,7 +474,7 @@ def test_actual_worker_reuses_engine_across_three_isolated_cycle_requests(monkey
 
             # 输出当前周期调试日志和按图片顺序排列的文字行。
             logging.getLogger(logger_name).debug(
-                "CLS calls=1 direction=%s cycle=%s", direction, cycle_number
+                "文字组判向 direction=%s cycle=%s", direction, cycle_number
             )
             return [
                 [
@@ -562,7 +539,7 @@ def test_actual_worker_reuses_engine_across_three_isolated_cycle_requests(monkey
             # 日志身份和每张图片结果都必须属于当前请求。
             assert parent_connection.recv() == (
                 "log", cycle_number, logger_name, logging.DEBUG,
-                f"CLS calls=1 direction={direction} cycle={cycle_number}",
+                f"文字组判向 direction={direction} cycle={cycle_number}",
             )
             for identifier in range(image_count):
                 kind, request_id, frame_id, result = parent_connection.recv()
@@ -598,7 +575,7 @@ def test_engine_cycle_preserves_coordinates_and_business_failure_boundary(failur
             if failure == "unknown":
                 raise TextOrientationUnknownError
             if failure == "model":
-                raise RuntimeError("CLS 执行失败")
+                raise RuntimeError("DET 执行失败")
             if failure == "count":
                 return []
             return [

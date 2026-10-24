@@ -18,6 +18,37 @@ def create_detection_result(intervals, scores=None):
     }
 
 
+def test_cycle_deduplication_stays_within_original_batches(create_backend):
+    backend, detection, recognition, _ = create_backend(
+        image_batch_size=2, det_crop_dedup_enabled=True
+    )
+    first_result = create_detection_result([(100, 200), (260, 310)])
+    second_result = create_detection_result([(10, 40)])
+    detection.predict.side_effect = [
+        [first_result, first_result],
+        [first_result, first_result],
+        [second_result],
+        [second_result],
+    ]
+    events = []
+    results = backend.predict_cycle(
+        [np.zeros((60, 600, 3), dtype=np.uint8)] * 4,
+        diagnostic_callback=events.append,
+    )
+
+    # 相同裁剪只在原批次内去重，两个批次分别保留自己的首张图片。
+    assert [len(lines) for lines in results] == [1, 0, 1, 0]
+    assert [
+        len(call.kwargs["input"]) for call in detection.predict.call_args_list
+    ] == [2, 2, 1, 1]
+    assert recognition.predict.call_count == 2
+    reports = [
+        event for event in events if event["stage"] == "detection_crop_deduplication"
+    ]
+    assert [report["batch_number"] for report in reports] == [1, 2]
+    assert [report["discarded_count"] for report in reports] == [1, 1]
+
+
 def run_two_stage_detection(backend, detection, first_results, *, callback=True):
     """执行真实两阶段入口，返回最终文字区域和诊断事件。"""
     # 首次提供指定框，后续各裁剪检测返回两个未排序的文字框。
@@ -26,9 +57,11 @@ def run_two_stage_detection(backend, detection, first_results, *, callback=True)
     images = [np.zeros((60, 1200, 3), dtype=np.uint8) for result in first_results]
     events = []
 
-    regions = backend._detect_two_stage_regions(
-        images, 0, events.append if callback else None
-    )
+    # 去重专项保留窄组，只验证批内筛选和来源编号。
+    backend._det_initial_group_min_width_px = 0
+    diagnostic_callback = events.append if callback else None
+    prepared = backend._prepare_detection_batch(images, 0, diagnostic_callback)
+    regions = backend._detect_crop_regions(images, 0, prepared, 0, diagnostic_callback)
     return regions, events
 
 
@@ -232,72 +265,6 @@ def test_keep_two_selects_best_scores_but_executes_in_source_order(create_backen
     assert [region.image_index for region in regions] == [1, 1, 2, 2]
 
 
-def test_enabled_deduplication_does_not_change_single_detection(create_backend):
-    backend, detection, orientation, recognition, _ = create_backend(
-        det_crop_dedup_enabled=True
-    )
-    backend._two_stage_det_enabled = False
-    detection.predict.return_value = [
-        create_detection_result([(100, 200), (260, 310)], [0.9, 0.9])
-    ] * 2
-    images = [np.zeros((60, 1200, 3), dtype=np.uint8) for index in range(2)]
-    output = backend.predict_cycle(images)
-
-    assert detection.predict.call_count == 1
-    assert [len(lines) for lines in output] == [2, 2]
-    assert orientation.predict.call_count == recognition.predict.call_count == 1
-
-
-def test_cycle_preserves_batches_empty_outputs_coordinates_and_classification(
-    create_backend,
-):
-    backend, detection, orientation, recognition, _ = create_backend(
-        det_crop_dedup_enabled=True
-    )
-    first_result = create_detection_result([(100, 200), (260, 310)])
-    second_result = create_detection_result([(50, 70), (10, 30)])
-    images = [np.zeros((60, 1200, 3), dtype=np.uint8) for index in range(10)]
-
-    # 连续执行两个周期，每周期包含一个 8 张批次和一个 2 张尾批。
-    for cycle_index in range(2):
-        detection.reset_mock()
-        detection.predict.side_effect = [
-            [first_result] * 8, [second_result], [first_result] * 2, [second_result],
-        ]
-        events = []
-        output = backend.predict_cycle(images, diagnostic_callback=events.append)
-
-        batch_sizes = [
-            len(call.kwargs["input"]) for call in detection.predict.call_args_list
-        ]
-        assert batch_sizes == [8, 1, 2, 1]
-        assert len(output) == 10
-        assert [index for index, lines in enumerate(output) if lines] == [0, 8]
-        for image_index in (0, 8):
-            assert [line.bbox for line in output[image_index]] == [
-                [70, 5, 90, 20], [110, 5, 130, 20],
-            ]
-
-        # 诊断保留尾批原始图片索引，以及被淘汰图片的空最终结果。
-        reports = [
-            event for event in events
-            if event["stage"] == "detection_crop_deduplication"
-        ]
-        assert [report["candidate_count"] for report in reports] == [8, 2]
-        assert reports[1]["classes"][0]["candidates"][0]["image_index"] == 8
-        final_events = [
-            event for event in events if event["stage"] == "detection_final"
-        ]
-        assert [event["image_index"] for event in final_events] == list(range(10))
-        assert final_events[1]["summary"]["box_count"] == 0
-
-    assert orientation.predict.call_count == 2
-    assert recognition.predict.call_count == 4
-    assert all(
-        call.kwargs["batch_size"] == 8 for call in recognition.predict.call_args_list
-    )
-
-
 def test_retained_crop_keeps_nonzero_original_crop_index(create_backend):
     backend, detection, *_ = create_backend(det_crop_dedup_enabled=True)
     regions, events = run_two_stage_detection(backend, detection, [
@@ -348,7 +315,6 @@ def test_deduplication_configuration_rejects_invalid_values(parameters):
 
 def test_deduplication_configuration_defaults_and_supported_keep_count():
     configuration = OCRConfig()
-    assert not configuration.two_stage_det_enabled
     assert not configuration.det_crop_dedup_enabled
     assert configuration.det_crop_dedup_width_ratio == 0.05
     assert configuration.det_crop_dedup_keep_count == 1

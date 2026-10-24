@@ -379,12 +379,11 @@ class OcrProcess:
                     self._machine_id = None
                     self._cycle_id = None
 
-    def recognize_prepared_images(self, images, cls_diagnostics=None):
+    def recognize_prepared_images(self, images):
         """发送已完成 ROI 裁剪和图像增强的图片及坐标信息并读取整轮结果。
 
         Args:
             images: 按顺序排列的六元组：帧编号、宽、高、通道数、像素字节和坐标元数据。
-            cls_diagnostics: 开启保存时接收独立的周期诊断数据。
 
         Returns:
             [{"blocks": []}]  # 每个输入帧对应一个 Engine 结果
@@ -443,22 +442,6 @@ class OcrProcess:
             # 等待整轮完成响应。
             message = self._receive_worker_message(request_id=request_id)
             self._raise_worker_failure(message, request_id=request_id, phase="execution")
-
-            # 核对诊断载荷的请求和周期，并补充本次独占请求的机器编号。
-            if isinstance(message, tuple) and message[0] == "cls_diagnostics":
-                if (
-                    len(message) != 4 or message[1] != request_id
-                    or message[2] != self._cycle_id
-                    or message[3]["cycle_id"] != self._cycle_id
-                ):
-                    raise OcrProcessError("CLS 诊断请求或周期身份不匹配")
-                if cls_diagnostics is not None:
-                    cls_diagnostics.update(message[3])
-                    cls_diagnostics["machine_id"] = self._machine_id
-                message = self._receive_worker_message(request_id=request_id)
-                self._raise_worker_failure(
-                    message, request_id=request_id, phase="execution"
-                )
 
             # 核对整轮结果和原始截止时间，再恢复空闲状态。
             with self._lock:

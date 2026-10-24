@@ -158,11 +158,10 @@ def probability_environment(tmp_path, monkeypatch, probability_maps):
         pre_tfs={"Resize": resize_images}, post_op=postprocess
     )
     polygons = [
-        np.array([[12, 15], [132, 15], [132, 35], [12, 35]], dtype=np.float32),
-        np.array([[12, 50], [132, 50], [132, 70], [12, 70]], dtype=np.float32),
+        np.array([[12, 15], [112, 15], [112, 45], [12, 45]], dtype=np.float32),
+        np.array([[150, 50], [190, 50], [190, 80], [150, 80]], dtype=np.float32),
     ]
     detection_calls = []
-    classification_calls = []
     recognition_calls = []
     directory_values = []
 
@@ -181,10 +180,6 @@ def probability_environment(tmp_path, monkeypatch, probability_maps):
         })
         return [{"dt_polys": polygons} for image in input]
 
-    def predict_classification(*, input, batch_size):
-        classification_calls.append((input, batch_size))
-        return [{"label_names": ["0_degree"], "scores": [0.99]} for image in input]
-
     def predict_recognition(*, input, batch_size):
         recognition_calls.append((input, batch_size))
         return [{"rec_text": "BELT123", "rec_score": 0.99} for image in input]
@@ -193,9 +188,6 @@ def probability_environment(tmp_path, monkeypatch, probability_maps):
     detection = SimpleNamespace(paddlex_predictor=predictor, predict=predict_detection)
     constructors = SimpleNamespace(
         TextDetection=Mock(return_value=detection),
-        TextLineOrientationClassification=Mock(
-            return_value=SimpleNamespace(predict=predict_classification)
-        ),
         TextRecognition=Mock(
             return_value=SimpleNamespace(predict=predict_recognition)
         ),
@@ -231,7 +223,6 @@ def probability_environment(tmp_path, monkeypatch, probability_maps):
         probability_maps=probability_maps,
         polygons=polygons,
         detection_calls=detection_calls,
-        classification_calls=classification_calls,
         recognition_calls=recognition_calls,
         directory_values=directory_values,
         input_directory=input_directory,
@@ -239,93 +230,6 @@ def probability_environment(tmp_path, monkeypatch, probability_maps):
     )
 
 
-@pytest.mark.parametrize("image_count", [1, 3])
-def test_debug_routes_direct_outputs_without_replacing_postprocess(
-    probability_environment, monkeypatch, image_count
-):
-    environment = probability_environment
-    monkeypatch.setenv(PROBABILITY_DIRECTORY_KEY, "original_probability_directory")
-    dimensions = [(100, 240), (120, 200), (96, 320)]
-    original_images = []
-
-    # 保存尺寸不同且裁剪区域不对称的原始图片。
-    for image_index, (height, width) in enumerate(dimensions[:image_count], start=1):
-        image = np.full((height, width, 3), image_index, dtype=np.uint8)
-        image[15:25, 12:72] = 100 + image_index
-        image[50:60, 12:72] = 150 + image_index
-        original_images.append(image)
-        debug.write_image(environment.input_directory / f"{image_index:03d}.bmp", image)
-    original_parameters = environment.engine.backend._detection_kwargs.copy()
-    original_configuration = environment.engine.config.model_dump()
-    summary = debug.run_debug(
-        environment.input_directory,
-        environment.output_directory,
-        engine=environment.engine,
-    )
-
-    # 所有 Batch 使用本次调试目录，结束后恢复原环境设置。
-    probability_directory = environment.output_directory / "det_probability"
-    batch_count = (image_count + 1) // 2
-    assert summary["success"] == image_count
-    assert summary["failed"] == summary["review_required"] == 0
-    assert environment.directory_values == [str(probability_directory)] * batch_count
-    assert os.environ[PROBABILITY_DIRECTORY_KEY] == "original_probability_directory"
-    directories = sorted(probability_directory.iterdir())
-    assert len(directories) == image_count
-    for directory, expected in zip(directories, environment.probability_maps):
-        np.testing.assert_array_equal(
-            np.load(directory / "det_probability.npy"), expected
-        )
-
-    # 单图和多图只执行原有模型调用，正式配置保持原样。
-    assert len(environment.detection_calls) == batch_count
-    assert environment.postprocess.boxes_from_bitmap.call_count == image_count
-    assert environment.predictor.post_op is environment.postprocess
-    assert len(environment.classification_calls) == 1
-    assert len(environment.recognition_calls) == batch_count
-    assert environment.engine.backend._detection is environment.detection
-    assert environment.engine.backend._detection_kwargs == original_parameters
-    assert environment.engine.config.model_dump() == original_configuration
-    for images, batch_size, parameters in environment.detection_calls:
-        assert parameters["thresh"] == 0.31
-        assert parameters["box_thresh"] == 0.57
-        assert parameters["unclip_ratio"] == 1.73
-        assert batch_size == 2
-
-    # 增强图和检测坐标保持原样，结果里不残留旧的概率采集元数据。
-    for image_index, original in enumerate(original_images, start=1):
-        directory = environment.output_directory / (
-            f"image_{image_index:03d}_{image_index:03d}"
-        )
-        result = json.loads((directory / "result.json").read_text(encoding="utf-8"))
-        assert "det_probability" not in result["ocr"]
-        assert [line["bbox"] for line in result["ocr"]["raw_lines"]] == [
-            [12, 15, 132, 35],
-            [12, 50, 132, 70],
-        ]
-        np.testing.assert_array_equal(
-            debug.read_image(directory / "model_input.png"), original
-        )
-        assert (directory / result["ocr"]["detection_image"]).is_file()
-        assert not list((directory / "det").glob("det_probability*"))
-
-    # CLS 和 REC 使用原增强图裁剪，没有按概率图尺寸缩放。
-    expected_crops = [
-        PaddleOCRBackend._crop_polygon(image, polygon)
-        for image in original_images
-        for polygon in environment.polygons
-    ]
-    for crop, expected in zip(environment.classification_calls[0][0], expected_crops):
-        np.testing.assert_array_equal(crop, expected)
-    recognition_crops = [
-        image for call in environment.recognition_calls for image in call[0]
-    ]
-    assert len(recognition_crops) == len(expected_crops)
-    for crop, expected in zip(recognition_crops, expected_crops):
-        np.testing.assert_array_equal(crop, expected)
-    assert (environment.output_directory / "summary.json").is_file()
-    log_text = (environment.output_directory / "debug.log").read_text(encoding="utf-8")
-    assert str(probability_directory) in log_text
 
 
 @pytest.mark.parametrize("original_directory", [None, "previous_probability_output"])
@@ -345,7 +249,7 @@ def test_debug_restores_probability_directory_after_detection_error(
     # 在检测入口核对临时路径，然后模拟模型异常。
     def failing_detection(*, input, batch_size, **kwargs):
         assert Path(os.environ[PROBABILITY_DIRECTORY_KEY]) == (
-            environment.output_directory / "det_probability"
+            environment.output_directory / "image_001_001/det/probability/first_det"
         )
         assert environment.predictor.post_op is environment.postprocess
         raise RuntimeError("模拟 DET 推理失败")
@@ -361,7 +265,6 @@ def test_debug_restores_probability_directory_after_detection_error(
     assert os.environ.get(PROBABILITY_DIRECTORY_KEY) == original_directory
     assert environment.predictor.post_op is environment.postprocess
     environment.detection.predict.assert_called_once()
-    assert not environment.classification_calls
     assert not environment.recognition_calls
 
 
@@ -374,8 +277,8 @@ def test_two_stage_debug_artifacts_and_real_probability_sources(
     original_directory = os.environ.get(PROBABILITY_DIRECTORY_KEY)
     original_parameters = environment.engine.backend._detection_kwargs.copy()
     first_polygons = [
-        np.array([[100, 15], [140, 15], [140, 35], [100, 35]], dtype=np.float32),
-        np.array([[600, 50], [640, 50], [640, 70], [600, 70]], dtype=np.float32),
+        np.array([[100, 15], [160, 15], [160, 45], [100, 45]], dtype=np.float32),
+        np.array([[600, 50], [640, 50], [640, 80], [600, 80]], dtype=np.float32),
     ]
     second_polygons = [
         np.array([[10, 15], [40, 15], [40, 35], [10, 35]], dtype=np.float32),
@@ -402,13 +305,10 @@ def test_two_stage_debug_artifacts_and_real_probability_sources(
         environment.input_directory,
         environment.output_directory,
         engine=environment.engine,
-        two_stage_det_enabled=True,
     )
 
-    # 原引擎保持单次检测配置，仅本次调试启用两阶段。
+    # 原引擎和实际模型参数保持不变。
     assert summary["success"] == 2
-    assert summary["two_stage_det_enabled"]
-    assert not environment.engine.backend._two_stage_det_enabled
     assert len(environment.detection_calls) == 4
     assert environment.predictor.pre_tfs["Resize"] is original_resize
     assert os.environ.get(PROBABILITY_DIRECTORY_KEY) == original_directory
@@ -538,7 +438,6 @@ def test_two_stage_debug_retains_first_pass_on_second_failure(probability_enviro
         environment.input_directory,
         environment.output_directory,
         engine=environment.engine,
-        two_stage_det_enabled=True,
     )
 
     directory = environment.output_directory / "image_001_001"
@@ -551,5 +450,4 @@ def test_two_stage_debug_retains_first_pass_on_second_failure(probability_enviro
     assert (directory / "det/first_det_result.png").is_file()
     assert (directory / "det/second_det_groups/group_01/input.png").is_file()
     assert not (directory / "det/second_det_mapped_result.png").exists()
-    assert not environment.classification_calls
     assert not environment.recognition_calls

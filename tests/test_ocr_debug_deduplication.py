@@ -8,7 +8,6 @@ import pytest
 from ocr_debug import debug_ocr_image as debug
 from src.ocr_pipeline.image_filters import EdgeFilterResult
 from test_ocr_debug_cycle_orientation import (
-    create_classification,
     debug_cycle,
     read_result,
     write_inputs,
@@ -20,7 +19,6 @@ def test_debug_records_skipped_crops_and_actual_detection_calls(debug_cycle, cap
     # 为三张原图提供相同的两个内部文字组。
     write_inputs(debug_cycle.input_directory, 3)
     debug_cycle.engine.backend._det_crop_dedup_enabled = True
-    debug_cycle.models.classification_batches = [[create_classification(0)] * 2]
     debug_cycle.models.polygons = {
         identifier: [create_polygon(40, 100), create_polygon(140, 180)]
         for identifier in range(1, 4)
@@ -29,7 +27,6 @@ def test_debug_records_skipped_crops_and_actual_detection_calls(debug_cycle, cap
         debug_cycle.input_directory,
         debug_cycle.output_directory,
         engine=debug_cycle.engine,
-        two_stage_det_enabled=True,
     )
 
     # 汇总保留原始计划数，同时记录实际第二次 DET 调用数。
@@ -89,20 +86,24 @@ def test_partial_deduplication_keeps_image_in_text_results(
             np.full((100, 1000, 3), identifier, dtype=np.uint8),
         )
     debug_cycle.engine.backend._det_crop_dedup_enabled = True
-    debug_cycle.models.classification_batches = [[create_classification(0)] * 2]
 
     # 首次检测生成一个可去重双组区域和一个保守保留的单组区域。
     def detect(**arguments):
         polygons = (
-            [create_polygon(40, 80), create_polygon(120, 160), create_polygon(600, 640)]
-            if len(arguments["input"]) == 2 else [create_polygon(10, 30)]
+            [
+                create_polygon(40, 100),
+                create_polygon(140, 180),
+                create_polygon(600, 620),
+            ]
+            if len(arguments["input"]) == 2
+            else [create_polygon(10, 30)]
         )
         return [{"dt_polys": polygons} for image in arguments["input"]]
 
     monkeypatch.setattr(debug_cycle.engine.backend._detection, "predict", detect)
     summary = debug.run_debug(
         debug_cycle.input_directory, debug_cycle.output_directory,
-        engine=debug_cycle.engine, two_stage_det_enabled=True,
+        engine=debug_cycle.engine,
     )
     console = capsys.readouterr().err
     assert "裁剪4→3（去重1）" in console
@@ -128,7 +129,6 @@ def test_full_folder_summary_separates_completed_text_and_skipped(
         number for number in range(1, 35) if number not in excluded_numbers
     ]
     debug_cycle.engine.backend._det_crop_dedup_enabled = True
-    debug_cycle.models.classification_batches = [[create_classification(0)] * 2] * 2
 
     # 正常组每批保留3、4、4、3类，淘汰组单独保留2类。
     group_numbers = {}
@@ -155,7 +155,7 @@ def test_full_folder_summary_separates_completed_text_and_skipped(
     )
     summary = debug.run_debug(
         debug_cycle.input_directory, debug_cycle.output_directory,
-        engine=debug_cycle.engine, two_stage_det_enabled=True,
+        engine=debug_cycle.engine,
     )
     console = capsys.readouterr().err
     assert "通过初筛：31张｜边缘淘汰：3张" in console
@@ -185,7 +185,7 @@ def test_full_folder_summary_separates_completed_text_and_skipped(
     assert summary["text_result_count"] == 16
     assert summary["deduplication_skipped_count"] == 18
     assert len(debug_cycle.models.detection_calls) == 5 + 16
-    assert len(debug_cycle.models.classification_calls) == 2
+    assert len(summary["cycles"]) == 2
 
     # 单独调试组保留自己的001类，不受正常组的去重结果影响。
     discarded = [item for item in summary["images"] if item["deduplication_skipped"]]
@@ -204,7 +204,6 @@ def test_deduplication_references_actual_selected_images(
     write_inputs(debug_cycle.input_directory, 3)
     debug_cycle.engine.backend._det_crop_dedup_enabled = True
     debug_cycle.engine.backend._det_crop_dedup_keep_count = keep_count
-    debug_cycle.models.classification_batches = [[create_classification(0)] * 2]
 
     # 三张图片宽度一致，后面的图片具有更高的检测分数。
     def detect(**arguments):
@@ -219,7 +218,7 @@ def test_deduplication_references_actual_selected_images(
     monkeypatch.setattr(debug_cycle.engine.backend._detection, "predict", detect)
     debug.run_debug(
         debug_cycle.input_directory, debug_cycle.output_directory,
-        engine=debug_cycle.engine, two_stage_det_enabled=True,
+        engine=debug_cycle.engine,
     )
     console = capsys.readouterr().err
     retained = "003（003.bmp）" if keep_count == 1 else "002（002.bmp）、003（003.bmp）"
