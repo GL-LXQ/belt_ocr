@@ -855,18 +855,6 @@ class TextRecognizer:
 
     # 最终文字、置信度和证据帧整理。
 
-    def _serial_number_of(candidate: dict) -> int:
-        """返回 8 字符编号前 7 位数字对应的整数。
-
-        Args:
-            candidate: 包含 recognized_text 的 8 字符候选。
-
-        Returns:
-            返回示例：
-                2926215  # 前七位数字组成的整数
-        """
-        return int(candidate["recognized_text"][:7])
-
     def generate_final_text_and_images(
         self,
         frame_results: list[dict],
