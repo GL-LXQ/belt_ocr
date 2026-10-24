@@ -107,9 +107,12 @@ class CaptureTask:
         possible_missing_frame_count = 0
         nonincreasing_frame_number_count = 0
 
+        # 记录本轮开始前的 SDK 累计帧数和异常图像次数。
+        initial_frame_count = self.sdk_camera.received_frame_count
+        initial_abnormal_image_count = self.sdk_camera.abnormal_image_count
+
         # 准备本轮图片列表和采集截止时间空位。
         frames = []
-        initial_frame_count = self.sdk_camera.received_frame_count
         duration_deadline = None
         timeout_deadline = None
         stop_reason = None
@@ -331,12 +334,18 @@ class CaptureTask:
             self.sdk_camera.received_frame_count - initial_frame_count
         )
 
+        # 在归还采集锁前固定本轮异常图像次数。
+        abnormal_image_count = (
+            self.sdk_camera.abnormal_image_count - initial_abnormal_image_count
+        )
+
         # 返回本轮全部帧和统计。
         return CaptureResult(
             frames=tuple(frames),
             statistics={
                 "capture_duration_seconds": capture_duration_seconds,
                 "received_frame_count": received_frame_count,
+                "abnormal_image_count": abnormal_image_count,
                 "retained_frame_count": len(frames),
                 "capture_stop_mode": self.capture_stop_mode,
                 "target_frame_count": self.target_frame_count,
@@ -684,6 +693,7 @@ class Camera:
                         "delay_wait_ms": capture_task.delay_wait_ms,
                         "capture_duration_seconds": 0.0,
                         "received_frame_count": 0,
+                        "abnormal_image_count": 0,
                         "retained_frame_count": 0,
                         "actual_frame_rate_fps": 0.0,
                         "stop_reason": "external_close",
@@ -727,6 +737,14 @@ class Camera:
                 traceback_text=format_exception_traceback(capture_error),
             ))
             return
+
+        # 本轮丢弃过异常图像时，汇总记录一次警告。
+        if result.statistics["abnormal_image_count"]:
+            logger.warning(
+                "本轮采集丢弃异常图像：%s张",
+                result.statistics["abnormal_image_count"],
+                extra={"machine_id": self.machine_id, "cycle_id": cycle_id},
+            )
 
         # 格式化启动统计，未发生的阶段保留说明。
         startup_timings = {}

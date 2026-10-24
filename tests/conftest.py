@@ -1,0 +1,87 @@
+"""提供底层相机取帧模拟，供采集和机器运行流程测试使用。"""
+
+import ctypes
+import time
+from collections import deque
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from src.camera import camera as camera_module
+from src.camera import hikrobot_sdk as sdk_module
+from src.camera.hikrobot_sdk import MvsCamera, PIXEL_TYPE_MONO8
+
+
+@pytest.fixture
+def simulated_frame_source(monkeypatch):
+    """模拟 SDK 返回码和图像缓存，保留真实 MvsCamera 取帧逻辑。"""
+    # 设置实际 SDK 错误码和待返回的取帧结果。
+    errors = SimpleNamespace(
+        MV_OK=0,
+        MV_E_NODATA=0x80000007,
+        MV_E_ABNORMAL_IMAGE=0x8000000B,
+    )
+    source = SimpleNamespace(
+        errors=errors,
+        return_codes=deque(),
+        default_return_code=errors.MV_OK,
+        elapsed_ms=0,
+        read_count=0,
+    )
+
+    # 每次读取推进十毫秒，只替换采集模块使用的时钟。
+    started_at = time.monotonic()
+    capture_clock = SimpleNamespace(
+        monotonic=lambda: started_at + source.elapsed_ms / 1000,
+    )
+    monkeypatch.setattr(camera_module, "time", capture_clock)
+    monkeypatch.setattr(sdk_module, "time", capture_clock)
+
+    # 保留像素缓存，供真实 read_frame 复制图像字节。
+    source.pixel_buffer = (ctypes.c_ubyte * 4)(0, 64, 128, 255)
+
+    def receive_image_buffer(frame_buffer, timeout_ms):
+        """按序返回 SDK 错误码，成功时填写图像地址和元数据。"""
+        # 推进单次读取耗时并选取返回码。
+        source.elapsed_ms += 10
+        source.read_count += 1
+        return_code = (
+            source.return_codes.popleft()
+            if source.return_codes else source.default_return_code
+        )
+        if return_code != errors.MV_OK:
+            return return_code
+
+        # 填写成功帧的尺寸、像素格式和时间戳。
+        frame_buffer.pBufAddr = ctypes.addressof(source.pixel_buffer)
+        frame_buffer.stFrameInfo = SimpleNamespace(
+            nFrameLenEx=4,
+            nFrameLen=4,
+            nFrameNum=source.read_count,
+            nDevTimeStampHigh=0,
+            nDevTimeStampLow=source.read_count,
+            nHostTimeStamp=source.read_count,
+            nExtendWidth=2,
+            nWidth=2,
+            nExtendHeight=2,
+            nHeight=2,
+            enPixelType=PIXEL_TYPE_MONO8,
+            nLostPacket=0,
+        )
+        return errors.MV_OK
+
+    # 只替换 SDK 句柄入口，启动、读取和停流仍经过业务代码。
+    source.handle = SimpleNamespace(
+        MV_CC_StartGrabbing=Mock(return_value=errors.MV_OK),
+        MV_CC_ClearImageBuffer=Mock(return_value=errors.MV_OK),
+        MV_CC_GetImageBuffer=Mock(side_effect=receive_image_buffer),
+        MV_CC_FreeImageBuffer=Mock(return_value=errors.MV_OK),
+        MV_CC_StopGrabbing=Mock(return_value=errors.MV_OK),
+    )
+    binding = SimpleNamespace(
+        errors=errors,
+        parameters=SimpleNamespace(MV_FRAME_OUT=SimpleNamespace),
+    )
+    source.camera = MvsCamera(binding, source.handle, "CAM1")
+    return source

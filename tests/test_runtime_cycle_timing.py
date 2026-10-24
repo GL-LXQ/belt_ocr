@@ -34,6 +34,7 @@ class ControlledCamera:
         self.faulted = False
         self.capture_lock = threading.Lock()
         self.received_frame_count = 0
+        self.abnormal_image_count = 0
 
         # 登记取帧和停流的线程同步点。
         self.frame_received = threading.Event()

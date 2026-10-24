@@ -71,6 +71,7 @@ async def delayed_runtime(tmp_path, monkeypatch, request):
             capture_lock=threading.Lock(),
             serial=machine.machine_config.camera_serial,
             received_frame_count=0,
+            abnormal_image_count=0,
             start_grabbing=Mock(side_effect=AssertionError("不应启动取流")),
             stop_grabbing=Mock(),
         )
@@ -466,3 +467,103 @@ async def test_capture_timeout_continues_ocr_or_fails_without_images(
     assert cycle.capture_summary["stop_reason"] == "capture_timeout"
     sdk_camera.start_grabbing.assert_called_once()
     sdk_camera.stop_grabbing.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_images", [True, False])
+async def test_sdk_abnormal_images_allow_next_cycle_after_close(
+    delayed_runtime,
+    simulated_frame_source,
+    monkeypatch,
+    has_images,
+    caplog,
+):
+    """坏帧或全坏帧经过真实 SDK 判断后，关闭再启动仍能采集。"""
+    # 使用真实 SDK 适配器，首轮持续返回异常图像或先返回一张有效图。
+    source = simulated_frame_source
+    source.default_return_code = source.errors.MV_E_ABNORMAL_IMAGE
+    if has_images:
+        source.return_codes.append(source.errors.MV_OK)
+    machine = delayed_runtime.machines["1"]
+    machine.camera.sdk_camera = source.camera
+    machine.camera.capture_start_delay_ms = 0
+    machine.camera.capture_window_ms = 35
+    machine.camera.capture_timeout_ms = 55
+    machine.camera.capture_target_frame_count = 2
+    recognize_frames = AsyncMock()
+    monkeypatch.setattr(machine, "run_ocr_pipeline", recognize_frames)
+
+    # 首轮经过真实 START、采集完成事件和机器结果处理。
+    with caplog.at_level(logging.WARNING):
+        await machine.process_event(RuntimeEvent(EventType.MACHINE_STARTED, "1"))
+        first_cycle = machine.active_cycle
+        await asyncio.wait_for(machine.camera.capture_workflow_task, 1)
+    first_event = machine.queue.get_nowait()
+    try:
+        await machine.process_event(first_event)
+    finally:
+        machine.discard_event_payload(first_event)
+        machine.queue.task_done()
+    context = machine.cycle_contexts[first_cycle.cycle_id]
+    if has_images:
+        await asyncio.wait_for(context.recognition_task, 1)
+    else:
+        await asyncio.wait_for(context.failure_audit_task, 1)
+
+    # 两种模式均按原有期限退出，零图片只导致当前周期失败。
+    expected_read_count = 4 if machine.camera.capture_stop_mode == "duration" else 6
+    expected_bad_count = expected_read_count - int(has_images)
+    expected_stop_reason = (
+        "duration" if machine.camera.capture_stop_mode == "duration"
+        else "capture_timeout"
+    )
+    assert source.handle.MV_CC_GetImageBuffer.call_count == expected_read_count
+    assert first_cycle.capture_summary["stop_reason"] == expected_stop_reason
+    assert first_cycle.capture_summary["abnormal_image_count"] == expected_bad_count
+    assert first_cycle.capture_summary["retained_frame_count"] == int(has_images)
+    assert source.camera.abnormal_image_count == expected_bad_count
+    assert source.camera.faulted is False
+    assert machine.machine_failure_reason is None
+    if has_images:
+        recognize_frames.assert_awaited_once()
+    else:
+        assert first_cycle.state == CycleState.FAILED
+        assert first_cycle.errors == ["本轮未采集到图像"]
+        recognize_frames.assert_not_awaited()
+
+    # 真实 CLOSE 完成本轮现场复位，再让 SDK 持续返回正常图像。
+    await machine.process_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
+    assert machine.active_cycle_id is None
+    source.default_return_code = source.errors.MV_OK
+    await machine.process_event(RuntimeEvent(EventType.MACHINE_STARTED, "1"))
+    second_cycle = machine.active_cycle
+    assert second_cycle is not None
+    assert second_cycle.cycle_id != first_cycle.cycle_id
+    await asyncio.wait_for(machine.camera.capture_workflow_task, 1)
+
+    # 第二轮统计不继承首轮坏帧，正常图像继续进入 OCR。
+    second_event = machine.queue.get_nowait()
+    try:
+        await machine.process_event(second_event)
+    finally:
+        machine.discard_event_payload(second_event)
+        machine.queue.task_done()
+    second_context = machine.cycle_contexts[second_cycle.cycle_id]
+    await asyncio.wait_for(second_context.recognition_task, 1)
+    assert second_event.event_type == EventType.CAPTURE_COMPLETED
+    assert second_cycle.capture_summary["abnormal_image_count"] == 0
+    assert second_cycle.capture_summary["retained_frame_count"] > 0
+    assert source.camera.abnormal_image_count == expected_bad_count
+    assert source.camera.faulted is False
+    assert machine.machine_failure_reason is None
+    assert source.handle.MV_CC_StartGrabbing.call_count == 2
+    assert source.handle.MV_CC_StopGrabbing.call_count == 2
+
+    # 只有首轮出现坏帧时记录一次汇总警告。
+    warnings = [
+        record for record in caplog.records
+        if "本轮采集丢弃异常图像" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].cycle_id == first_cycle.cycle_id
+    assert warnings[0].getMessage() == f"本轮采集丢弃异常图像：{expected_bad_count}张"

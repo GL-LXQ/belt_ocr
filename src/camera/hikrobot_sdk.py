@@ -81,6 +81,7 @@ class MvsCamera:
     faulted: bool = False  # 设备是否已出现故障
     grabbing: bool = False  # 设备是否处于取流状态
     received_frame_count: int = 0  # 已从 SDK 取得的帧数
+    abnormal_image_count: int = 0  # SDK 返回异常图像的累计次数
     capture_lock: object = field(default_factory=threading.Lock)  # 采集与关闭的独占锁
     encoding_lock: object = field(default_factory=threading.Lock)  # 同一设备编码的串行锁
 
@@ -132,7 +133,7 @@ class MvsCamera:
 
         Returns:
             返回示例：
-                None  # 已收到停止通知或 SDK 无数据
+                None  # 已停止、SDK 无数据或本帧图像异常
                 CameraFrame(
                     camera_serial="CAM001",  # 相机序列号
                     frame_number=1,  # SDK 帧编号
@@ -156,6 +157,11 @@ class MvsCamera:
 
         # 无图像时返回空结果。
         if return_code == self.binding.errors.MV_E_NODATA:
+            return None
+
+        # 累计异常图像次数，跳过本帧。
+        if return_code == self.binding.errors.MV_E_ABNORMAL_IMAGE:
+            self.abnormal_image_count += 1
             return None
 
         # 其他 SDK 错误登记为设备故障。

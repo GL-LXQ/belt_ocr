@@ -33,6 +33,7 @@ class SimulatedStreamingCamera:
         self.faulted = False
         self.capture_lock = threading.Lock()
         self.received_frame_count = 0
+        self.abnormal_image_count = 0
         self.frame_interval_seconds = frame_interval_seconds
         self.capture_round = 0
         self.frame_sequence = 0

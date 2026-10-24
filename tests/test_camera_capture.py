@@ -39,6 +39,7 @@ class FakeSdkCamera:
         self.faulted = False
         self.capture_lock = threading.Lock()
         self.received_frame_count = 0
+        self.abnormal_image_count = 0
         self.read_call_count = 0
 
         # 配置各阶段耗时和测试帧序列。
@@ -168,6 +169,110 @@ def camera_resources():
             published_events=published_events,
             system_failures=system_failures,
         )
+
+
+@pytest.mark.parametrize("capture_stop_mode", ["duration", "frames"])
+def test_sdk_abnormal_images_are_skipped_and_counted(
+    camera_resources,
+    simulated_frame_source,
+    caplog,
+    capture_stop_mode,
+):
+    """直接返回 SDK 坏帧错误码，验证正常帧、计数和汇总日志。"""
+    # 在两张有效图像之间插入无数据和两次异常图像。
+    source = simulated_frame_source
+    source.return_codes.extend([
+        source.errors.MV_OK,
+        source.errors.MV_E_ABNORMAL_IMAGE,
+        source.errors.MV_E_NODATA,
+        source.errors.MV_E_ABNORMAL_IMAGE,
+        source.errors.MV_OK,
+    ])
+    camera = camera_resources.camera
+    camera.sdk_camera = source.camera
+    camera.capture_stop_mode = capture_stop_mode
+    camera.capture_window_ms = 49
+    camera.capture_target_frame_count = 2
+
+    # 通过真实采集流程读取、复制、释放图像并交付结果。
+    async def capture_images():
+        capture_task, workflow = camera.start_capture(
+            "bad-frame-cycle",
+            camera_module.time.monotonic(),
+        )
+        await asyncio.wait_for(workflow, 1)
+        await asyncio.sleep(0)
+        return capture_task
+
+    with caplog.at_level(logging.WARNING):
+        capture_task = asyncio.run(capture_images())
+    event = camera_resources.published_events[0]
+    result = event.payload
+
+    # 只有成功帧保留原始字节，且归还对应的 SDK 缓存。
+    assert event.event_type == EventType.CAPTURE_COMPLETED
+    assert [frame.frame_number for frame in result.frames] == [1, 5]
+    assert all(frame.image_bytes == b"\x00\x40\x80\xff" for frame in result.frames)
+    assert source.handle.MV_CC_GetImageBuffer.call_count == 5
+    assert source.handle.MV_CC_FreeImageBuffer.call_count == 2
+    source.handle.MV_CC_StopGrabbing.assert_called_once()
+
+    # 无数据不算坏帧，坏帧不算有效帧，也不触发设备故障。
+    assert result.statistics["received_frame_count"] == 2
+    assert result.statistics["retained_frame_count"] == 2
+    assert result.statistics["empty_read_count"] == 3
+    assert result.statistics["abnormal_image_count"] == 2
+    assert source.camera.abnormal_image_count == 2
+    assert source.camera.faulted is False
+    assert camera.available is True
+    assert capture_task.lock_released is True
+    assert camera_resources.system_failures == []
+
+    # 本周期只记录一条异常图像警告，并保留机器和周期归属。
+    warnings = [
+        record for record in caplog.records
+        if "本轮采集丢弃异常图像" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].getMessage() == "本轮采集丢弃异常图像：2张"
+    assert warnings[0].levelno == logging.WARNING
+    assert warnings[0].machine_id == "1"
+    assert warnings[0].cycle_id == "bad-frame-cycle"
+
+
+def test_other_sdk_read_error_still_faults_camera(
+    camera_resources,
+    simulated_frame_source,
+):
+    """底层取帧返回无效句柄错误时，保留故障保护和拒采行为。"""
+    # 直接模拟 GetImageBuffer 返回 MV_E_HANDLE。
+    source = simulated_frame_source
+    source.default_return_code = 0x80000000
+    camera = camera_resources.camera
+    camera.sdk_camera = source.camera
+
+    async def capture_images():
+        capture_task, workflow = camera.start_capture("device-error-cycle", 0)
+        await asyncio.wait_for(workflow, 1)
+        await asyncio.sleep(0)
+
+        # 故障周期结束后，下一周期仍应拒绝启动。
+        with pytest.raises(MvsError, match="相机不可用"):
+            camera.start_capture("next-cycle", 0)
+        return capture_task
+
+    capture_task = asyncio.run(capture_images())
+    event = camera_resources.published_events[0]
+
+    # 保留采集失败事件和设备故障，不把设备错误计入坏帧。
+    assert event.event_type == EventType.CAPTURE_FAILED
+    assert "80000000" in event.payload
+    assert source.camera.faulted is True
+    assert source.camera.abnormal_image_count == 0
+    assert source.camera.received_frame_count == 0
+    assert capture_task.lock_released is True
+    source.handle.MV_CC_FreeImageBuffer.assert_not_called()
+    source.handle.MV_CC_StopGrabbing.assert_called_once()
 
 
 def test_capture_exceeds_120_frames_and_keeps_full_ready_window(capture_clock):
@@ -826,6 +931,7 @@ def test_delayed_capture_stop_releases_lock_without_starting(
         statistics = camera_resources.published_events[0].payload.statistics
         assert statistics["capture_stop_mode"] == capture_stop_mode
         assert statistics["stop_reason"] == "external_close"
+        assert statistics["abnormal_image_count"] == 0
     else:
         assert camera_resources.published_events == []
 

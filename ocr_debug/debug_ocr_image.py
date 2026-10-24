@@ -28,7 +28,7 @@ DEFAULT_INPUT_PATH = Path(
     # r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150706972.bmp"    #2位粘连
     # r"D:\develop\my-projects\belt_ocr\images\clean\Image_20261017150708075.bmp"    #2位被截断
     # r"D:\develop\my-projects\belt_ocr\images\crop_without_left_code\Image_20261017150708075_x_only.bmp"
-    r"D:\develop\my-projects\belt_ocr\images\test_180_ocr"
+    r"D:\develop\my-projects\belt_ocr\images\test"
 )
 
 # 从脚本位置确定项目根目录，保证从任意工作目录启动都能导入项目代码。
