@@ -885,7 +885,7 @@ class TextRecognizer:
         四类文字统一使用配置中的最低置信度，等于门槛时保留。
         长文本、3、2 字符按合格的完整文字计票，最高票数并列时人工复核；
         获胜文字使用最高置信度候选的实际来源作为证据，同分时保留先出现的一条。
-        8 字符必须是前 7 位数字加 1 位字母。8 字符先去重并过滤低置信度候选，
+        8 字符必须是前 7 位数字加 1 位字母，通过统一过滤后先去重，
         再按连续编号规则选择。
         8 字符最终使用其中置信度最高候选所在的图片作为共同证据。
         某类没有候选、格式不符合要求或置信度不足时，记录人工复核原因。
@@ -932,110 +932,59 @@ class TextRecognizer:
         frames_by_id = {frame.frame_id: frame for frame in frames}
         cycle_id = frames[0].cycle_id if frames else None
 
-        # 收集 OCR 文字，并按规范化后的字符数分成长文本、8、3、2 四类。
-        candidates_by_length: defaultdict[int, list[dict]] = defaultdict(list)
-        long_text_candidates: list[dict] = []
+        # 按原有复核顺序准备四类候选及格式规则。
+        candidates_by_category: dict[str, list[dict]] = {
+            ">8 位": [],
+            "3 位": [],
+            "2 位": [],
+            "8 位": [],
+        }
+        text_patterns = {
+            "3 位": r"[0-9]{3}",
+            "2 位": r"[0-9]{2}",
+            "8 位": r"[0-9]{7}[A-Z]",
+        }
+
+        # 清洗文字，按字符数收集候选并保留每条文字行的来源。
         for frame_result in frame_results:
             for block in frame_result["blocks"]:
                 for line in block["lines"]:
-                    # 清洗 OCR 文字并统一转换为大写。
                     recognized_text = normalize_text(line["text"])
-                    if not recognized_text:
-                        continue
-
                     character_length = len(recognized_text)
-                    if character_length > 8:
-                        long_text_candidates.append({
-                            "recognized_text": recognized_text,
-                            "confidence": line.get("confidence"),
-                            "frame_id": frame_result["frame_id"],
-                        })
+                    if character_length <= 8 and character_length not in (8, 3, 2):
                         continue
 
-                    if character_length not in (8, 3, 2):
-                        continue
-
-                    # 保存正式识别候选、置信度和来源 frame_id。
-                    candidates_by_length[character_length].append({
+                    category = ">8 位" if character_length > 8 else f"{character_length} 位"
+                    candidates_by_category[category].append({
                         "recognized_text": recognized_text,
                         "confidence": line.get("confidence"),
                         "frame_id": frame_result["frame_id"],
                     })
 
-        selected_candidates: list[dict] = []
-        review_reasons: list[str] = []
-
-        # 3 字符和 2 字符候选必须全部是数字。
-        text_patterns = {
-            3: r"[0-9]{3}",
-            2: r"[0-9]{2}",
-        }
-
-        # 检查长文本候选的置信度是否有效。
-        for candidate in long_text_candidates:
-            confidence = candidate["confidence"]
-            confidence_is_usable = (
-                not isinstance(confidence, bool)
-                and isinstance(confidence, (int, float))
-                and math.isfinite(confidence)
-            )
-            if not confidence_is_usable:
-                raise OCRProcessingError("长文本置信度不是有限数值")
-
-        # 只保留达到投票门槛的长文本行，每行独立参与计票。
-        reliable_long_text_candidates = [
-            candidate
-            for candidate in long_text_candidates
-            if candidate["confidence"] >= minimum_confidence
-        ]
-        if not reliable_long_text_candidates:
-            logger.debug(
-                "长文本没有可靠候选，人工复核",
-                extra={"cycle_id": cycle_id},
-            )
-            review_reasons.append("没有可靠的长文本")
-        else:
-            # 按完整长文本投票，并列时保留复核原因。
-            best_candidate, conflict_reason = self._select_text_by_votes(reliable_long_text_candidates, ">8 位")
-            if conflict_reason is not None:
-                review_reasons.append(conflict_reason)
-            else:
-                selected_candidates.append(best_candidate)
-
-        # 3 字符和 2 字符类别各选出一条最终文字。
-        for character_length in (3, 2):
-            candidates = candidates_by_length.get(character_length, [])
-
-            # 当前类别没有候选时记录复核原因。
+        # 四类统一检查格式和置信度，保留原有缺少可靠候选的复核原因。
+        reliable_candidates_by_category: dict[str, list[dict]] = {}
+        review_reasons_by_category: dict[str, str] = {}
+        for category, candidates in candidates_by_category.items():
+            category_description = "长文本" if category == ">8 位" else f" {category}文字"
+            missing_reason = f"没有可靠的{category_description}"
             if not candidates:
-                logger.debug(
-                    "%s字符文字没有候选，人工复核",
-                    character_length,
-                    extra={"cycle_id": cycle_id},
-                )
-                review_reasons.append(f"没有可靠的 {character_length} 位文字")
+                review_reasons_by_category[category] = missing_reason
                 continue
 
-            # 3、2 字符候选只保留纯数字。
-            pattern = text_patterns.get(character_length)
-            if pattern is not None:
+            # 3、2 位只保留纯数字，8 位只保留前七位数字加一位字母。
+            if category in text_patterns:
                 candidates = [
-                    candidate
-                    for candidate in candidates
-                    if re.fullmatch(pattern, candidate["recognized_text"])
+                    candidate for candidate in candidates
+                    if re.fullmatch(text_patterns[category], candidate["recognized_text"])
                 ]
+            if not candidates:
+                review_reasons_by_category[category] = (
+                    f"没有格式正确的 {category}文字" if category in ("3 位", "2 位") else missing_reason
+                )
+                continue
 
-                # 候选均不符合格式时记录复核原因。
-                if not candidates:
-                    logger.debug(
-                        "%s字符文字没有格式正确的候选，人工复核",
-                        character_length,
-                        extra={"cycle_id": cycle_id},
-                    )
-                    review_reasons.append(f"没有格式正确的 {character_length} 位文字")
-                    continue
-
-            # 检查当前类别所有候选的置信度是否有效。
+            # 检查全部格式正确的候选，非法置信度继续抛出处理异常。
+            reliable_candidates = []
             for candidate in candidates:
                 confidence = candidate["confidence"]
                 confidence_is_usable = (
@@ -1044,72 +993,40 @@ class TextRecognizer:
                     and math.isfinite(confidence)
                 )
                 if not confidence_is_usable:
-                    raise OCRProcessingError(f"{character_length} 位文字置信度不是有限数值")
+                    error_category = "长文本" if category == ">8 位" else f"{category}文字"
+                    raise OCRProcessingError(f"{error_category}置信度不是有限数值")
 
-            # 只保留达到投票门槛的数字行，不合并同图中的重复行。
-            reliable_candidates = [
-                candidate for candidate in candidates
-                if candidate["confidence"] >= minimum_confidence
-            ]
+                # 四类使用同一门槛，保留合格行的原始顺序和重复内容。
+                if confidence >= minimum_confidence:
+                    reliable_candidates.append(candidate)
 
-            # 全部候选都低于门槛时沿用缺少可靠文字的复核处理。
+            # 记录过滤后的候选，或沿用全部低于门槛的复核原因。
+            reliable_candidates_by_category[category] = reliable_candidates
             if not reliable_candidates:
-                logger.debug(
-                    "%s字符文字没有可靠候选，人工复核",
-                    character_length,
-                    extra={"cycle_id": cycle_id},
+                review_reasons_by_category[category] = (
+                    f"{category}文字最高置信度不足" if category in ("3 位", "2 位") else missing_reason
                 )
-                review_reasons.append(f"{character_length} 位文字最高置信度不足")
-                continue
 
-            # 按完整数字文字投票，并列类别不生成最终文字。
-            best_candidate, conflict_reason = self._select_text_by_votes(reliable_candidates, f"{character_length} 位")
+        # 长文本、3 位、2 位分别按完整内容投票，并列类别不生成结果。
+        selected_candidates: list[dict] = []
+        for category in (">8 位", "3 位", "2 位"):
+            reliable_candidates = reliable_candidates_by_category.get(category, [])
+            if not reliable_candidates:
+                continue
+            best_candidate, conflict_reason = self._select_text_by_votes(reliable_candidates, category)
             if conflict_reason is not None:
-                review_reasons.append(conflict_reason)
+                review_reasons_by_category[category] = conflict_reason
             else:
                 selected_candidates.append(best_candidate)
 
-        # 8 字符候选必须是前 7 位数字加 1 位字母。
-        eight_candidates = [
-            candidate
-            for candidate in candidates_by_length.get(8, [])
-            if re.fullmatch(r"[0-9]{7}[A-Za-z]", candidate["recognized_text"])
-        ]
+        # 8 位在统一过滤后去重，再执行原有连续编号终选。
+        reliable_eight_candidates = reliable_candidates_by_category.get("8 位", [])
+        if reliable_eight_candidates:
+            unique_eight_candidates = self._deduplicate_eight_character_candidates(reliable_eight_candidates)
+            eight_winners = self._select_eight_character_winners(unique_eight_candidates)
 
-        # 检查 8 字符候选的置信度是否有效。
-        for candidate in eight_candidates:
-            confidence = candidate["confidence"]
-            confidence_is_usable = (
-                not isinstance(confidence, bool)
-                and isinstance(confidence, (int, float))
-                and math.isfinite(confidence)
-            )
-            if not confidence_is_usable:
-                raise OCRProcessingError("8 位文字置信度不是有限数值")
-
-        # 相同 8 字符文字只保留置信度最高的一条，并过滤低置信度候选。
-        reliable_eight_candidates = self._select_reliable_candidates(
-            eight_candidates,
-            minimum_confidence,
-        )
-
-        # 没有可靠的 8 字符候选时，记录人工复核原因。
-        if not reliable_eight_candidates:
-            logger.debug(
-                "8字符文字没有可靠候选，人工复核",
-                extra={"cycle_id": cycle_id},
-            )
-            review_reasons.append("没有可靠的 8 位文字")
-        else:
-            # 有可靠候选时，按连续编号规则选出最终 8 字符文字。
-            eight_winners = self._select_eight_character_winners(
-                reliable_eight_candidates
-            )
-
-            # 选择最高置信度的 8 字符结果图片作为本类别的共同证据。
-            best_eight_candidate = max(
-                eight_winners, key=lambda candidate: candidate["confidence"]
-            )
+            # 选择最高置信度的 8 位结果图片作为本类别的共同证据。
+            best_eight_candidate = max(eight_winners, key=lambda candidate: candidate["confidence"])
             evidence_frame_id = best_eight_candidate["frame_id"]
             for candidate in eight_winners:
                 candidate["evidence_frame_id"] = evidence_frame_id
@@ -1148,8 +1065,15 @@ class TextRecognizer:
             frames_by_id[frame_id] for frame_id in selected_frame_ids
         )
 
-        # 合并本轮需要人工复核的原因。
+        # 按原有类别顺序合并复核原因并记录日志。
+        review_reasons = [
+            review_reasons_by_category[category]
+            for category in candidates_by_category
+            if category in review_reasons_by_category
+        ]
         review_reason = "；".join(review_reasons) or None
+        if review_reason:
+            logger.debug("文字终选需要人工复核：%s", review_reason, extra={"cycle_id": cycle_id})
 
         # 返回最终文字、证据关联、复核原因及逐条置信度。
         return (
@@ -1198,16 +1122,11 @@ class TextRecognizer:
             None,
         )
 
-    def _select_reliable_candidates(
-        self,
-        candidates: list[dict],
-        minimum_confidence: float,
-    ) -> list[dict]:
-        """相同 8 字符文字只保留置信度最高的一条，并过滤低置信度候选。
+    def _deduplicate_eight_character_candidates(self, candidates: list[dict]) -> list[dict]:
+        """相同 8 字符文字只保留置信度最高的一条。
 
         Args:
-            candidates: 格式正确的 8 字符候选。
-            minimum_confidence: 保留的最低置信度。
+            candidates: 已通过格式检查和统一置信度过滤的 8 字符候选。
 
         Returns:
             返回示例：
@@ -1228,12 +1147,8 @@ class TextRecognizer:
             ):
                 best_candidate_by_text[recognized_text] = candidate
 
-        # 过滤低于最低置信度的候选。
-        return [
-            candidate
-            for candidate in best_candidate_by_text.values()
-            if candidate["confidence"] >= minimum_confidence
-        ]
+        # 按合格内容首次出现的顺序返回去重结果。
+        return list(best_candidate_by_text.values())
 
     def _select_eight_character_winners(self, candidates: list[dict]) -> list[dict]:
         """从可靠的 8 字符候选中选出最终结果。

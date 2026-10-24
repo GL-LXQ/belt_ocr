@@ -209,3 +209,34 @@ def test_eight_character_candidate_at_unified_threshold_is_preserved():
     assert result[0] == ("1234567A",)
     assert result[4] == (0.9,)
     assert result[1] == frames
+
+
+def test_low_confidence_duplicate_does_not_take_eight_character_sort_position():
+    # 第一张图片中的低置信度编号不应占据后续同分候选的排序位置。
+    result, frames = select_text([
+        [("0000001A", 0.5)],
+        [("0000010B", 0.95), ("0000020C", 0.95), ("0000030D", 0.95)],
+        [("0000001A", 0.95)],
+    ])
+
+    # 没有连续编号时，按合格候选首次出现的顺序保留前三条。
+    assert result[0] == ("0000010B", "0000020C", "0000030D")
+    assert result[4] == (0.95,) * 3
+    assert result[2] == (("frame-2",),) * 3
+    assert result[1] == (frames[1],)
+
+
+def test_review_reasons_keep_category_order_after_shared_filtering():
+    # 长文字进入投票后并列，其他类别在统一过滤阶段即缺少可靠候选。
+    result, frames = select_text([[
+        ("ABCDEFGHI", 0.95), ("BCDEFGHIJ", 0.95), ("001", 0.89999),
+        ("A1", 0.99), ("1234567A", 0.89999),
+    ]])
+
+    assert result[0] == ()
+    assert result[3].split("；") == [
+        ">8 位文字存在冲突，最高票数并列：ABCDEFGHI（1 票）、BCDEFGHIJ（1 票），无法确定最终结果。",
+        "3 位文字最高置信度不足",
+        "没有格式正确的 2 位文字",
+        "没有可靠的 8 位文字",
+    ]
