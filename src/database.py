@@ -316,12 +316,12 @@ class Database:
             logger.handle(record)
         return abnormal_event_id
 
-    def update_abnormal_event_details(self, abnormal_event_id, detail, traceback_text):
-        """在写锁内更新持续告警的详情，不新增异常事件。"""
+    def update_abnormal_event_details(self, abnormal_event_id, detail):
+        """在写锁内更新中断期间的累计详情，不新增异常事件。"""
         update_time = time.time()
         with self._database_write_lock:
             self.abnormal_event_repo.update_details(
-                abnormal_event_id, detail, traceback_text, update_time
+                abnormal_event_id, detail, update_time
             )
 
     def set_abnormal_event_handling(

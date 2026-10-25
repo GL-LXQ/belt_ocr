@@ -62,7 +62,7 @@ class FakeRecognizer:
     def set_failure_handler(self, handler) -> None:
         return None
 
-    def set_recovery_handlers(self, availability_handler, recovery_failure_handler):
+    def set_recovery_handlers(self, availability_handler, worker_failure_handler):
         return None
 
 

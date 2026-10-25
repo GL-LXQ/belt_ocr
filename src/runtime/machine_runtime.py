@@ -381,8 +381,15 @@ class MachineRuntime:
         # 复位状态更新后检查上一周期是否已恢复启动条件。
         self.log_cycle_ready_duration()
 
-    def get_cycle_start_rejection_reason(self) -> str | None:
+    def get_cycle_start_rejection_reason(
+        self,
+        ocr_paused: bool | None = None,
+    ) -> str | None:
         """查询新周期的首个启动阻碍，不记录日志或修改状态。"""
+        # START 使用入队时的暂停状态，其他查询使用当前状态。
+        if ocr_paused is None:
+            ocr_paused = self.ocr_paused
+
         # 按原有受理顺序检查系统、现场和机器状态。
         if not self.accepting_starts:
             return "stopping"
@@ -392,7 +399,7 @@ class MachineRuntime:
             return "machine_failure"
         if self.waiting_cycle_reset:
             return "waiting_reset"
-        if self.ocr_paused:
+        if ocr_paused:
             return "ocr_unavailable"
 
         # 检查相机连接和采集锁占用。
@@ -439,7 +446,9 @@ class MachineRuntime:
 
     def can_start_new_cycle(self, event: RuntimeEvent | None = None) -> bool:
         """检查是否允许开始新的测量周期，并处理拒绝启动的状态更新。"""
-        rejection_reason = self.get_cycle_start_rejection_reason()
+        rejection_reason = self.get_cycle_start_rejection_reason(
+            event.ocr_paused_at_receipt if event is not None else None
+        )
 
         # 停止期间忽略尚未处理的启动事件。
         if rejection_reason == "stopping":
@@ -481,11 +490,10 @@ class MachineRuntime:
         # OCR 暂停期间拒收新周期，并等待本次现场信号关闭复位。
         if rejection_reason == "ocr_unavailable":
             self.waiting_cycle_reset = True
-            message = "OCR 不可用，监测已暂停，本次启动未采集"
+            message = "启动时 OCR 不可用，本周期已跳过采集，请等待现场关闭复位"
             logger.warning("%s machine_id=%s", message, self.machine_config.machine_id)
             if self.notify_machine_warning is not None:
                 self.notify_machine_warning(self.machine_config.machine_id, message)
-            self.record_rejected_start(message, event)
             return False
 
         # 相机不可用或仍在采集时，不能开始新的周期。
@@ -1365,7 +1373,10 @@ class MachineRuntime:
         # 取消本轮 OCR，实际任务结束前继续保留周期资源。
         if cycle_context.frame_screening is not None:
             cycle_context.frame_screening.cancel()
-        if cycle_context.recognition_task is not None:
+        if (
+            cycle_context.recognition_task is not None
+            and cycle_context.recognition_task is not asyncio.current_task()
+        ):
             cycle_context.recognition_task.cancel()
 
         # 清空本轮 OCR 结果。
@@ -2051,8 +2062,21 @@ class MachineRuntime:
         except OcrAbortedError:
             # 主动停止后由系统退出流程处理本轮周期。
             return
-        except OcrProcessError:
-            # 进程故障已由独立回调交给原周期收尾。
+        except OcrProcessError as error:
+            # 回调尚未绑定故障时，使用当前周期身份保存原始错误。
+            if cycle_context is not None and cycle_context.ocr_failure is None:
+                cycle_error = OcrProcessError(
+                    str(error),
+                    phase=error.phase,
+                    machine_id=cycle.machine_id,
+                    cycle_id=cycle.cycle_id,
+                    timed_out=error.timed_out,
+                    traceback_text=error.traceback_text,
+                )
+                self.bind_ocr_failure(cycle_error)
+
+            # 与故障回调共用周期失败流程，已结束的周期不重复保存。
+            await self.handle_cycle_failure(cycle, str(error))
             return
         except OCRProcessingError as error:
             # 图片准备或 OCR 出现已知错误时，发送 OCR 失败事件。
