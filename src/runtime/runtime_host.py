@@ -94,6 +94,7 @@ class RuntimeHost:
         self.failure_summary = ""
         self.started_at: str | None = None
         self.io_status: str | None = None
+        self.ocr_paused = False
         self.sequence = 0
         # 异常版本跨监测启停保留，新增编号与人工处理变更分开记录。
         self.abnormal_events_revision = 0
@@ -204,6 +205,7 @@ class RuntimeHost:
             "cleanup_failed": self.cleanup_failed,
             "started_at": self.started_at,
             "io_status": self.io_status,
+            "ocr_paused": self.ocr_paused,
             "sequence": self.sequence,
             "abnormal_events_revision": self.abnormal_events_revision,
             "abnormal_events_latest_id": self.abnormal_events_latest_id,
@@ -341,6 +343,7 @@ class RuntimeHost:
             # 设置启动状态，准备期间禁止修改机器和配置。
             self.status = "starting"
             self.io_status = None
+            self.ocr_paused = False
             self.failure = ""
             self.failure_summary = ""
             self.started_at = datetime.now(timezone.utc).isoformat()
@@ -507,6 +510,7 @@ class RuntimeHost:
             # 根据最终故障状态标记监测已停止或失败。
             self.status = "failed" if self.failure else "stopped"
             self.io_status = None
+            self.ocr_paused = False
 
             # 正常停止后重置机器连接和故障展示。
             if self.status == "stopped" and not self.cleanup_failed:
@@ -913,6 +917,7 @@ class RuntimeHost:
             self.receive_runtime_snapshot,
             deepcopy(list(machines.values())),
             deepcopy(list(cycles.values())),
+            getattr(runtime, "ocr_paused", False),
         )
 
     def receive_io_status(self, io_status: str) -> None:
@@ -932,17 +937,23 @@ class RuntimeHost:
         self.io_status = io_status
         self.publish_snapshot()
 
-    def receive_runtime_snapshot(self, machines: list[dict], cycles: list[dict]) -> None:
+    def receive_runtime_snapshot(
+        self, machines: list[dict], cycles: list[dict], ocr_paused: bool = False
+    ) -> None:
         """在 API 事件循环中发布变化后的完整机器与周期快照。
 
         Args:
             machines: 所有机器的展示状态。
             cycles: 当前完整周期展示状态。
+            ocr_paused: 是否因全部 OCR Worker 不可用而暂停新周期。
 
         Returns:
             None  # 未变化时不增加消息数量
         """
-        if self.machine_states == machines and self.cycles == cycles:
+        if (
+            self.machine_states == machines and self.cycles == cycles
+            and self.ocr_paused == ocr_paused
+        ):
             return
 
         # 保存更新前每台机器的活动周期编号。
@@ -954,6 +965,7 @@ class RuntimeHost:
         # 更新机器与周期状态并发布完整快照。
         self.machine_states = machines
         self.cycles = cycles
+        self.ocr_paused = ocr_paused
         self.publish_snapshot()
 
         # 只在新周期首次进入快照时记录发布位置。

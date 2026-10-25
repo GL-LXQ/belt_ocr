@@ -32,6 +32,12 @@ class FakeTextRecognizer:
     def set_failure_handler(self, callback):
         return None
 
+    def set_recovery_handlers(self, availability_handler, recovery_failure_handler):
+        return None
+
+    def stop_recovery(self):
+        return None
+
     async def initialize_async(self):
         await asyncio.sleep(0)
 

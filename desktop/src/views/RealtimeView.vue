@@ -219,6 +219,17 @@ onMounted(refreshSummary)
       <span>IO 通信中断，正在重连</span>
     </ElAlert>
 
+    <!-- 显示 OCR 暂停状态，恢复后自动移除提示。 -->
+    <ElAlert
+      v-if="runtime?.ocr_paused"
+      type="error"
+      :closable="false"
+      show-icon
+      role="alert"
+    >
+      OCR 不可用，监测已暂停，正在自动恢复。暂停期间的新启动不采集，请暂停换带。
+    </ElAlert>
+
     <!-- 按原有的两张卡片分组展示设备和今日统计。 -->
     <div class="metrics-grid" aria-label="监测总览">
       <article class="metric-card" aria-labelledby="device-summary-title">

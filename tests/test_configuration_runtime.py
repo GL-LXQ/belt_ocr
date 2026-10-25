@@ -524,6 +524,12 @@ def test_system_runtime_passes_modbus_parameters_during_start(tmp_path: Path, mo
         def set_failure_handler(self, callback):
             return None
 
+        def set_recovery_handlers(self, availability_handler, recovery_failure_handler):
+            return None
+
+        def stop_recovery(self):
+            return None
+
         async def initialize_async(self):
             return None
 

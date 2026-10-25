@@ -579,6 +579,16 @@ class OcrProcess:
             if thread is None and self.operation is not None:
                 thread = self.operation.thread
 
+        # 超时后的后台清理已完整结束时，允许恢复流程继续重建。
+        if (
+            self._closed.is_set()
+            and (thread is None or not thread.is_alive())
+            and self._process is None and self._job is None
+            and (self._connection is None or self._connection.closed)
+            and (self.operation is None or self.operation.finished.is_set())
+        ):
+            self.cleanup_error = None
+
         # 监督线程执行资源回收，当前循环只等待其状态。
         cancelled = False
         while thread is not None and thread.is_alive():
