@@ -850,8 +850,15 @@ describe('统一异常提醒与运行状态', () => {
       '0 条待处理',
     )
 
+    // 清理成功后显示监测故障，实时连接和现有页面继续保留。
+    applySnapshot({ ...snapshot, sequence: 2, status: 'failed', running: false })
+    await flushPromises()
+    expect(wrapper.get('.monitoring-status').text()).toBe('监测故障')
+    expect(wrapper.get('.monitoring-status').classes()).toContain('is-fault')
+    expect(wrapper.get('.connection-status').text()).toBe('实时连接')
+
     // 系统清理提示保留，不计入异常徽标。
-    applySnapshot({ ...snapshot, sequence: 2, cleanup_failed: true })
+    applySnapshot({ ...snapshot, sequence: 3, status: 'failed', running: false, cleanup_failed: true })
     await flushPromises()
     expect(wrapper.text()).toContain('资源释放失败，暂不可重新启动监测')
     expect(wrapper.get('.abnormal-notifications-trigger').attributes('aria-label')).toContain(

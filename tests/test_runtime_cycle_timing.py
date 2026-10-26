@@ -313,6 +313,7 @@ async def test_normal_close_logs_received_start_duration_once(timing_runtime, ca
     machine.handle_frame_screening_finished(context.cycle.cycle_id)
     machine.log_cycle_ready_duration()
     assert len(collect_duration_records(caplog)) == 1
+    assert timing_runtime.failures == []
 
 
 @pytest.mark.asyncio

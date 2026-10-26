@@ -159,6 +159,7 @@ def test_worker_initialization_preserves_failure_details(
 
     assert failures == [error_information.value]
     assert failures[0].phase == "initialization"
+    assert str(failures[0]).startswith("OCR 初始化故障：")
     assert "close_process" in operations
     if failure_kind == "model":
         assert failures[0].traceback_text == traceback_text
@@ -168,6 +169,37 @@ def test_worker_initialization_preserves_failure_details(
         assert "OCR 超过硬执行期限" in str(failures[0])
     else:
         assert "OCR 子进程异常退出，exitcode=17" in str(failures[0])
+
+
+def test_idle_worker_exit_reports_once_and_reclaims_process(create_simulated_worker):
+    """空闲子进程退出时保留系统级身份，并回收监督线程。"""
+    worker, operations, failures = create_simulated_worker([("ready",)])
+    failure_received = threading.Event()
+
+    # 保留原有通知内容，并等待监督线程发现空闲进程退出。
+    def receive_failure(error):
+        failures.append(error)
+        failure_received.set()
+
+    worker.on_failure = receive_failure
+    try:
+        worker.initialize()
+        worker._process.exitcode = 17
+        worker._process.alive = False
+        worker._wake.set()
+        assert failure_received.wait(2)
+    finally:
+        worker.close()
+
+    # 同一次故障只回调一次，不继承机器或周期身份。
+    assert len(failures) == 1
+    assert failures[0].phase == "idle"
+    assert str(failures[0]) == "OCR 空闲故障：OCR 子进程异常退出，exitcode=17"
+    assert failures[0].machine_id is None and failures[0].cycle_id is None
+    assert "exitcode=17" in str(failures[0])
+    assert "_supervise" in failures[0].traceback_text
+    assert not worker._supervisor.is_alive()
+    assert "close_process" in operations
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from .ocr_worker import run_ocr_worker
 from src.exceptions import OcrAbortedError, OcrProcessError
+from src.logging_config import format_exception_traceback
 
 
 logger = logging.getLogger(__name__)
@@ -646,13 +647,28 @@ class OcrProcess:
             if self.failure is not None or self._abort.is_set():
                 return
             phase = error.phase if isinstance(error, OcrProcessError) and error.phase else self._phase
+
+            # 将故障原因中的阶段名称转换为中文。
+            phase_name = {
+                "initialization": "初始化",
+                "execution": "执行",
+                "idle": "空闲",
+            }[phase]
+
+            # 优先保留子进程堆栈，否则记录父进程捕获的异常堆栈。
+            traceback_text = error.traceback_text if isinstance(error, OcrProcessError) else None
+            if traceback_text is None:
+                traceback_text = format_exception_traceback(error)
+
+            # 异常没有文本时使用类型名称作为故障原因。
+            reason = str(error) or type(error).__name__
             self.failure = OcrProcessError(
-                f"OCR {phase} 故障：{error}",
+                f"OCR {phase_name}故障：{reason}",
                 phase=phase,
                 machine_id=self._machine_id,
                 cycle_id=self._cycle_id,
                 timed_out=isinstance(error, OcrProcessError) and error.timed_out,
-                traceback_text=error.traceback_text if isinstance(error, OcrProcessError) else None,
+                traceback_text=traceback_text,
             )
             failure = self.failure
             callback = self.on_failure

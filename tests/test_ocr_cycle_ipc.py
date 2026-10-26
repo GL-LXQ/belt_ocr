@@ -173,6 +173,8 @@ def test_worker_model_failure_keeps_original_traceback(
         with pytest.raises(OcrProcessError, match="DET 推理失败") as information:
             manager.recognize_prepared_images(build_preprocessed_images(1))
     assert information.value.traceback_text == traceback_text
+    assert str(information.value) == "OCR 执行故障：RuntimeError: DET 推理失败"
+    assert information.value.phase == "execution"
     assert information.value.cycle_id == "cycle-a"
     assert manager._communication_finished.is_set()
 
@@ -222,9 +224,12 @@ def test_closed_peer_finishes_cycle_without_deadlock(create_protocol_manager):
 
     manager, errors = create_protocol_manager(serve_closed_cycle)
     with manager.request("machine-a", "cycle-a", 3):
-        with pytest.raises(OcrProcessError):
+        with pytest.raises(OcrProcessError) as information:
             manager.recognize_prepared_images(build_preprocessed_images(5))
     assert manager._communication_finished.is_set()
+    assert "EOFError" in information.value.traceback_text
+    assert "_receive_worker_message" in information.value.traceback_text
+    assert "EOFError" in str(information.value)
 
 
 @pytest.mark.parametrize("wait_for_result", [False, True])
@@ -249,6 +254,7 @@ def test_cycle_deadline_remains_model_failure_before_acknowledgement_or_results(
 
     # 超时仍上报执行故障，并释放通信等待和对端线程。
     assert information.value.timed_out is True
+    assert str(information.value) == "OCR 执行故障：OCR 超过硬执行期限"
     assert information.value.phase == "execution"
     assert information.value.machine_id == "machine-a"
     assert information.value.cycle_id == "cycle-a"

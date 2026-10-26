@@ -1269,8 +1269,8 @@ class SystemRuntime:
             # 持续执行任务入口。
             await run_worker()
 
-            # 非停止流程中任务自行结束时按故障抛出。
-            if not self.stopping:
+            # 未停止且没有系统故障时，将后台任务自行结束记为故障。
+            if not self.stopping and self.failure is None:
                 raise RuntimeError(f"后台任务意外结束：{component}")
         except asyncio.CancelledError:
             # 非停止流程中的取消按故障登记。
