@@ -295,31 +295,6 @@ class AbnormalEventRepo:
                 self.notify_change(abnormal_event_id)
             return abnormal_event_id
 
-    def update_details(self, abnormal_event_id, detail, traceback_text, update_time):
-        """更新持续告警的详情，保留首次时间和人工处理状态。
-
-        Args:
-            abnormal_event_id: 本次持续故障使用的记录编号。
-            detail: 最近一次故障说明和累计失败次数。
-            traceback_text: 最近一次故障的原始堆栈。
-            update_time: 本次更新的 Unix 时间戳。
-
-        Returns:
-            None  # 原有告警已更新，变更通知不包含新增编号
-        """
-        # 在同一记录上更新最新故障详情。
-        with closing(sqlite3.connect(self.database_path, timeout=3)) as connection:
-            with connection:
-                connection.execute(
-                    "UPDATE abnormal_events SET detail = ?, traceback_text = ?, "
-                    "update_time = ? WHERE abnormal_event_id = ?",
-                    (detail, traceback_text, update_time, abnormal_event_id),
-                )
-
-        # 发布内容变更，保留人工处理状态。
-        if self.notify_change is not None:
-            self.notify_change(None)
-
     def list_machine_ids(self) -> list[str]:
         """读取已有异常事件关联的机器编号。
 

@@ -2198,33 +2198,6 @@ describe('实时页面排版与刷新', () => {
 })
 
 describe('实时页面工作流', () => {
-  it('OCR 全部不可用时显示暂停，恢复后自动移除提示', async () => {
-    // 使用监测仍在运行但新周期已暂停的完整快照。
-    runtime.value = {
-      status: 'running',
-      running: true,
-      ocr_paused: true,
-      failure: '',
-      failure_summary: '',
-      cleanup_failed: false,
-      started_at: null,
-      sequence: 1,
-      machines: [],
-      cycles: [],
-    }
-    respond = () => createResponse({ today_total: 0, pending_review: 0 })
-    const wrapper = mountPage(RealtimeView)
-    await flushPromises()
-    expect(wrapper.get('[role="alert"]').text()).toContain('OCR 不可用，监测已暂停')
-    expect(wrapper.get('[role="alert"]').text()).toContain('暂停期间的新启动不采集')
-
-    // 恢复快照移除暂停提示，不要求用户重新启动监测。
-    runtime.value = { ...runtime.value, sequence: 2, ocr_paused: false }
-    await nextTick()
-    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
-    expect(runtime.value.status).toBe('running')
-  })
-
   it('IO 确认断线时持续显示告警，恢复后显示正常状态', async () => {
     // 使用没有活动周期的完整运行快照挂载监测页面。
     runtime.value = {

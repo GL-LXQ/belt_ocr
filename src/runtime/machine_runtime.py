@@ -164,7 +164,6 @@ class MachineRuntime:
 
         # 保存本次运行是否继续受理启动事件。
         self.accepting_starts = True
-        self.ocr_paused = False
 
         # 保存机器故障和初始化状态。
         self.machine_failure_reason: str | None = None
@@ -392,8 +391,6 @@ class MachineRuntime:
             return "machine_failure"
         if self.waiting_cycle_reset:
             return "waiting_reset"
-        if self.ocr_paused:
-            return "ocr_unavailable"
 
         # 检查相机连接和采集锁占用。
         if not self.camera.available:
@@ -477,16 +474,6 @@ class MachineRuntime:
 
         # 清除旧周期的复位编号，后续 CLOSE 按本轮状态处理。
         self.pending_reset_cycle_id = None
-
-        # OCR 暂停期间拒收新周期，并等待本次现场信号关闭复位。
-        if rejection_reason == "ocr_unavailable":
-            self.waiting_cycle_reset = True
-            message = "OCR 不可用，监测已暂停，本次启动未采集"
-            logger.warning("%s machine_id=%s", message, self.machine_config.machine_id)
-            if self.notify_machine_warning is not None:
-                self.notify_machine_warning(self.machine_config.machine_id, message)
-            self.record_rejected_start(message, event)
-            return False
 
         # 相机不可用或仍在采集时，不能开始新的周期。
         if rejection_reason in {"camera_unavailable", "camera_capturing"}:
@@ -2050,9 +2037,6 @@ class MachineRuntime:
             raise
         except OcrAbortedError:
             # 主动停止后由系统退出流程处理本轮周期。
-            return
-        except OcrProcessError:
-            # 进程故障已由独立回调交给原周期收尾。
             return
         except OCRProcessingError as error:
             # 图片准备或 OCR 出现已知错误时，发送 OCR 失败事件。

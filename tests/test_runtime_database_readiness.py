@@ -62,9 +62,6 @@ class FakeRecognizer:
     def set_failure_handler(self, handler) -> None:
         return None
 
-    def set_recovery_handlers(self, availability_handler, recovery_failure_handler):
-        return None
-
 
 class FakeRuntimeHardwareLock:
     """模拟运行时使用的设备锁。"""

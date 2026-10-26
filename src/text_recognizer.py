@@ -263,16 +263,6 @@ class TextRecognizer:
         """
         return ocr_process.request(machine_id, cycle_id, timeout_seconds)
 
-    def set_recovery_handlers(self, availability_handler, recovery_failure_handler):
-        """将容量变化和持续恢复告警交给进程池通知。"""
-        self.ocr_pool.set_recovery_handlers(
-            availability_handler, recovery_failure_handler
-        )
-
-    def stop_recovery(self):
-        """停止后台重建，保留健康 Worker 的在途识别。"""
-        self.ocr_pool.stop_recovery()
-
     def request_abort(self) -> None:
         """请求中止本次监测的 OCR 初始化或识别。
 

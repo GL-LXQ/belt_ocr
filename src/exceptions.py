@@ -7,7 +7,7 @@ class MvsError(RuntimeError):
 
 
 class OcrProcessError(RuntimeError):
-    """携带单个 OCR 进程故障及所属请求。"""
+    """携带共享 OCR 故障及所属请求。"""
 
     def __init__(
         self,
