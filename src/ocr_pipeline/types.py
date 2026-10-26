@@ -29,7 +29,7 @@ class PreparedROIFrame:
     """保存通过初筛、尚未增强的相机区域图片。"""
 
     original_frame: CycleFrame
-    roi_image: np.ndarray
+    roi_image: np.ndarray  # 与原始相机帧的 image_bytes 共享像素。
     roi_width: int
     roi_height: int
     off_x: int

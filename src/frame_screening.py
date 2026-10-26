@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 
 class FrameMemoryBudget:
-    """按字节统计各机器尚未释放的原始图片和合格 ROI。"""
+    """按字节统计各机器尚未释放的相机图片，初筛引用共用这份预算。"""
 
     def __init__(self, limit_bytes: int) -> None:
         self.limit_bytes = limit_bytes
@@ -342,13 +342,10 @@ class FrameScreeningWorker:
             )
             elapsed_ms = (time.perf_counter() - screening_started_at) * 1000
 
-            # 在短锁内登记合格 ROI 内存和按序保存本轮结果。
+            # 按序保存初筛结果，合格 ROI 共用已登记的原始像素。
             with context._lock:
                 if not context.cancelled and context.error is None:
                     if prepared_roi_frame is not None:
-                        byte_count = prepared_roi_frame.roi_image.nbytes
-                        self.memory_budget.reserve(byte_count)
-                        context._reserved_bytes += byte_count
                         context._qualified_roi_frames[frame_index] = prepared_roi_frame
                     context._cycle_frames[frame_index] = cycle_frame
         except Exception as error:

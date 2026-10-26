@@ -67,7 +67,7 @@ class SystemRuntime:
         self.camera_region = load_ocr_config(configuration_directory / "config.yaml").roi.get_camera_region()
         self.text_recognizer = TextRecognizer(configuration_directory)
 
-        # 为所有机器和未回收周期共用原图与初筛ROI内存预算。
+        # 为所有机器和未回收周期共用相机图片内存预算。
         self.frame_screening_memory_budget = FrameMemoryBudget(
             config.frame_screening_memory_limit_mib * 1024 * 1024
         )

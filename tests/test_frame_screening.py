@@ -1,16 +1,18 @@
 """使用真实固定线程验证图片交接、周期隔离和资源回收。"""
 
 import asyncio
+from dataclasses import replace
 import gc
 import threading
 import time
 import weakref
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import pytest
 
-from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
+from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8, convert_mono8_frame_to_array
 from src.exceptions import OCRProcessingError, OcrAbortedError
 from src.frame_screening import FrameMemoryBudget, FrameScreeningWorker
 from src.ocr_pipeline.types import PreparedROIFrame
@@ -43,7 +45,7 @@ def create_frame(frame_number=1):
 
 
 def prepare_roi_frame(frame, stats):
-    """记录一张通过初筛的图片，并创建具有独立内存的 ROI。"""
+    """记录通过初筛的图片，ROI 直接引用相机像素。"""
     # 更新三个初筛阶段的完成数量和耗时。
     stats.roi_frame_count += 1
     stats.no_text_remaining_count += 1
@@ -52,10 +54,10 @@ def prepare_roi_frame(frame, stats):
     stats.no_text_elapsed_ms += 2.0
     stats.edge_elapsed_ms += 3.0
 
-    # 保留原始周期帧和四字节 ROI 图片。
+    # 保留原始周期帧和共享像素的 ROI。
     return PreparedROIFrame(
         original_frame=frame,
-        roi_image=np.ones((2, 2), dtype=np.uint8),
+        roi_image=convert_mono8_frame_to_array(frame.camera_frame),
         roi_width=2,
         roi_height=2,
         off_x=0,
@@ -117,7 +119,7 @@ async def test_slow_screening_does_not_block_frame_submission():
         assert context.screening_elapsed_ms > 0
         assert context.screening_finished_at >= context.capture_finished_at
         assert context.completion.result() is None
-        assert worker.memory_budget.used_bytes == 48
+        assert worker.memory_budget.used_bytes == 24
         assert failures == []
         assert tuple(worker._threads) == initial_threads
     finally:
@@ -229,8 +231,8 @@ async def test_full_queue_stops_source_cycle_without_waiting_or_losing_work():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("limit_bytes", [3, 7])
-async def test_raw_and_roi_memory_limits_fail_source_cycle(limit_bytes):
-    """原图或 ROI 超过预算时只结束所属周期，已登记内存最终归还。"""
+async def test_raw_memory_limit_still_fails_source_cycle(limit_bytes):
+    """新增相机图片超过预算时仍结束所属周期，并归还已登记内存。"""
     failures = []
     worker = create_worker(
         lambda frame, frame_index, stats: prepare_roi_frame(frame, stats),
@@ -238,15 +240,14 @@ async def test_raw_and_roi_memory_limits_fail_source_cycle(limit_bytes):
     )
     context = worker.begin_cycle(create_cycle(), failures.append)
     try:
-        # 原始图片在交接时申请内存，合格 ROI 在初筛后申请内存。
-        if limit_bytes < 4:
-            with pytest.raises(OCRProcessingError, match="内存预算不足"):
-                worker.submit_frame(context, create_frame(), 1)
-        else:
+        # 七字节预算可保留首张四字节图片，但放不下第二张。
+        if limit_bytes >= 4:
             worker.submit_frame(context, create_frame(), 1)
+        with pytest.raises(OCRProcessingError, match="内存预算不足"):
+            worker.submit_frame(context, create_frame(2), 2)
         context.finish_capture()
 
-        # 两个阶段的失败都通过同一个源周期完成通知返回。
+        # 预算不足只通知源周期，已登记的图片仍在回收前保留计数。
         with pytest.raises(OCRProcessingError, match="内存预算不足"):
             await asyncio.wait_for(context.wait_finished(), 1)
         assert failures == [context.error]
@@ -254,6 +255,47 @@ async def test_raw_and_roi_memory_limits_fail_source_cycle(limit_bytes):
     finally:
         await asyncio.to_thread(worker.close)
     assert worker.memory_budget.used_bytes == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget_multiplier", [1, 1.5, 3])
+async def test_camera_roi_counts_shared_pixels_once_and_reuses_budget(budget_multiplier):
+    """真实初筛共享像素，预算恰好容纳一张图时也能连续完成周期。"""
+    # 构造能通过真实无字和边缘筛选的相机区域图片。
+    image = np.full((228, 1280), 230, np.uint8)
+    for baseline in (48, 98, 148, 198):
+        cv2.putText(image, "BELT12345  1234567A  001  14", (80, baseline), cv2.FONT_HERSHEY_SIMPLEX, 1.3, 20, 2)
+    frame = replace(create_frame(), width=1280, height=228, image_bytes=image.tobytes())
+    pixel_bytes = len(frame.image_bytes)
+
+    # 使用正式识别器的初筛方法，不启动 OCR 模型。
+    recognizer = TextRecognizer.__new__(TextRecognizer)
+    recognizer.frame_debug_enabled = False
+    budget = FrameMemoryBudget(int(pixel_bytes * budget_multiplier))
+    worker = FrameScreeningWorker(recognizer, "machine-1", 1, 16, budget)
+    failures = []
+    try:
+        for cycle_number in (1, 2):
+            # 首轮完成并回收后，下一轮复用同一份预算。
+            context = worker.begin_cycle(create_cycle(cycle_number), failures.append)
+            worker.submit_frame(context, frame, 1)
+            context.finish_capture()
+            frames, qualified, stats = await asyncio.wait_for(context.wait_finished(), 2)
+
+            # 合格图片与原始帧共享像素，只登记一次字节数。
+            assert len(frames) == len(qualified) == stats.edge_remaining_count == 1
+            prepared = qualified[0][1]
+            assert np.shares_memory(prepared.roi_image, np.frombuffer(frame.image_bytes, dtype=np.uint8))
+            assert prepared.roi_image.flags.owndata is False
+            assert budget.used_bytes == pixel_bytes
+            assert failures == []
+
+            # 周期回收后预算清零。
+            worker.release_context(context)
+            assert budget.used_bytes == 0
+    finally:
+        await asyncio.to_thread(worker.close)
+    assert budget.used_bytes == 0
 
 
 @pytest.mark.asyncio
