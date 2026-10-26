@@ -295,12 +295,13 @@ class AbnormalEventRepo:
                 self.notify_change(abnormal_event_id)
             return abnormal_event_id
 
-    def update_details(self, abnormal_event_id, detail, update_time):
-        """更新中断记录的累计详情，保留首次时间和人工处理状态。
+    def update_details(self, abnormal_event_id, detail, traceback_text, update_time):
+        """更新持续告警的详情，保留首次时间和人工处理状态。
 
         Args:
-            abnormal_event_id: 本次中断使用的记录编号。
-            detail: 中断期间累计的业务信息。
+            abnormal_event_id: 本次持续故障使用的记录编号。
+            detail: 最近一次故障说明和累计失败次数。
+            traceback_text: 最近一次故障的原始堆栈。
             update_time: 本次更新的 Unix 时间戳。
 
         Returns:
@@ -310,9 +311,9 @@ class AbnormalEventRepo:
         with closing(sqlite3.connect(self.database_path, timeout=3)) as connection:
             with connection:
                 connection.execute(
-                    "UPDATE abnormal_events SET detail = ?, update_time = ? "
-                    "WHERE abnormal_event_id = ?",
-                    (detail, update_time, abnormal_event_id),
+                    "UPDATE abnormal_events SET detail = ?, traceback_text = ?, "
+                    "update_time = ? WHERE abnormal_event_id = ?",
+                    (detail, traceback_text, update_time, abnormal_event_id),
                 )
 
         # 发布内容变更，保留人工处理状态。

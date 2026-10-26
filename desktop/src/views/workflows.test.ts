@@ -2217,7 +2217,6 @@ describe('实时页面工作流', () => {
     await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('OCR 不可用，监测已暂停')
     expect(wrapper.get('[role="alert"]').text()).toContain('暂停期间的新启动不采集')
-    expect(wrapper.get('[role="alert"]').text()).toContain('若重建失败，请人工处理或重新启动监测')
 
     // 恢复快照移除暂停提示，不要求用户重新启动监测。
     runtime.value = { ...runtime.value, sequence: 2, ocr_paused: false }

@@ -7,7 +7,7 @@ import re
 import time
 from collections import defaultdict
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,7 +15,7 @@ from pathlib import Path
 import cv2
 
 from src.models import CycleFrame, OCRResult
-from src.exceptions import OcrAbortedError, OcrProcessError, OCRProcessingError
+from src.exceptions import OCRProcessingError
 from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
 from src.logging_config import configure_ocr_frame_debug
 from src.ocr_pipeline.image_filters import (
@@ -33,26 +33,6 @@ from src.ocr_pipeline.ocr_worker_pool import OcrWorkerPool
 
 logger = logging.getLogger(__name__)
 MAX_OCR_FRAME_COUNT = 24
-
-
-@contextmanager
-def classify_image_processing_errors(stage: str):
-    """将当前周期的图片处理异常转换为 OCRProcessingError。
-
-    Args:
-        stage: 本次图片处理阶段，用于记录失败位置。
-
-    Returns:
-        上下文管理器，保留 Worker 故障、主动停止和内存不足异常。
-    """
-    try:
-        yield
-    except (MemoryError, OcrAbortedError, OcrProcessError, OCRProcessingError):
-        # 已分类错误和内存不足继续交给原有流程。
-        raise
-    except Exception as error:
-        # 本周期处理失败时保留阶段、实际错误和原始堆栈。
-        raise OCRProcessingError(f"{stage}失败：{error}") from error
 
 
 def normalize_text(text: str) -> str:
@@ -283,10 +263,10 @@ class TextRecognizer:
         """
         return ocr_process.request(machine_id, cycle_id, timeout_seconds)
 
-    def set_recovery_handlers(self, availability_handler, worker_failure_handler):
-        """将容量变化和 Worker 单次故障告警交给进程池通知。"""
+    def set_recovery_handlers(self, availability_handler, recovery_failure_handler):
+        """将容量变化和持续恢复告警交给进程池通知。"""
         self.ocr_pool.set_recovery_handlers(
-            availability_handler, worker_failure_handler
+            availability_handler, recovery_failure_handler
         )
 
     def stop_recovery(self):
@@ -381,28 +361,27 @@ class TextRecognizer:
             tuple[tuple[CycleFrame, ...], PreparedFrameSelection]：
             第一项为补充周期信息后的全部帧，第二项为按原顺序保存的合格原始帧和增强帧。
         """
-        with classify_image_processing_errors("图片准备"):
-            # 本轮没有采集到图片时直接报错。
-            if not frames:
-                raise ValueError(f"cycle_id={cycle_id} 本轮没有采集到任何帧。")
-            preparation_started_at = time.perf_counter()
+        # 本轮没有采集到图片时直接报错。
+        if not frames:
+            raise ValueError(f"cycle_id={cycle_id} 本轮没有采集到任何帧。")
+        preparation_started_at = time.perf_counter()
 
-            # 逐帧补充周期、采集 ID 和时间信息。
-            cycle_frames = tuple(
-                self.create_cycle_frame(cycle_id, capture_id, camera_serial, frame)
-                for frame in frames
-            )
+        # 逐帧补充周期、采集 ID 和时间信息。
+        cycle_frames = tuple(
+            self.create_cycle_frame(cycle_id, capture_id, camera_serial, frame)
+            for frame in frames
+        )
 
-            # 完成 Mono8 转换、ROI 裁剪和初筛，抽帧后增强选中的图片。
-            qualified_frames = self.select_qualified_frames(cycle_frames)
-            if qualified_frames.stats is not None:
-                qualified_frames.stats.preparation_elapsed_ms = (
-                    time.perf_counter() - preparation_started_at
-                ) * 1000
-            return (
-                cycle_frames,
-                qualified_frames,
-            )
+        # 完成 Mono8 转换、ROI 裁剪和初筛，抽帧后增强选中的图片。
+        qualified_frames = self.select_qualified_frames(cycle_frames)
+        if qualified_frames.stats is not None:
+            qualified_frames.stats.preparation_elapsed_ms = (
+                time.perf_counter() - preparation_started_at
+            ) * 1000
+        return (
+            cycle_frames,
+            qualified_frames,
+        )
 
     def create_no_qualified_frames_result(
         self, cycle_frames: tuple[CycleFrame, ...]
@@ -445,98 +424,97 @@ class TextRecognizer:
             OCRResult：包含最终文字、证据帧和必要的人工复核信息。
         """
 
-        with classify_image_processing_errors("OCR 识别结果处理"):
-            # 只接受已经完成抽帧、ROI 准备和图像增强的 OCR 输入。
-            if not isinstance(qualified_frames, PreparedFrameSelection):
-                raise OCRProcessingError("合格帧缺少已准备的增强数据")
-            prepared_frames = qualified_frames.prepared_frames
-            if len(prepared_frames) != len(qualified_frames):
-                raise OCRProcessingError("合格帧与增强图片数量不一致")
+        # 只接受已经完成抽帧、ROI 准备和图像增强的 OCR 输入。
+        if not isinstance(qualified_frames, PreparedFrameSelection):
+            raise OCRProcessingError("合格帧缺少已准备的增强数据")
+        prepared_frames = qualified_frames.prepared_frames
+        if len(prepared_frames) != len(qualified_frames):
+            raise OCRProcessingError("合格帧与增强图片数量不一致")
 
-            # 将已准备好的增强图发送给 OCR Worker，避免重复裁剪或增强。
-            image_results = self.recognize_prepared_images(ocr_process, prepared_frames)
-            result_frames = tuple(qualified_frames)
+        # 将已准备好的增强图发送给 OCR Worker，避免重复裁剪或增强。
+        image_results = self.recognize_prepared_images(ocr_process, prepared_frames)
+        result_frames = tuple(qualified_frames)
 
-            # 检查 OCR 返回结果的类型和数量。
-            if not isinstance(image_results, list):
-                raise OCRProcessingError("模型识别结果不是图片结果列表")
-            if len(image_results) != len(result_frames):
-                raise OCRProcessingError("模型识别结果数量与图片数量不一致")
+        # 检查 OCR 返回结果的类型和数量。
+        if not isinstance(image_results, list):
+            raise OCRProcessingError("模型识别结果不是图片结果列表")
+        if len(image_results) != len(result_frames):
+            raise OCRProcessingError("模型识别结果数量与图片数量不一致")
 
-            # 检查每张图片的 OCR 结果结构是否符合后续处理要求。
-            for image_result in image_results:
-                if not isinstance(image_result, dict) or not isinstance(
-                    image_result.get("blocks"), list
-                ):
-                    raise OCRProcessingError("模型单图结果缺少 blocks 列表")
-                for block in image_result["blocks"]:
-                    if not isinstance(block, dict) or not isinstance(
-                        block.get("lines"), list
-                    ):
-                        raise OCRProcessingError("模型文字块缺少 lines 列表")
-                    for line in block["lines"]:
-                        if not isinstance(line, dict) or not isinstance(
-                            line.get("text"), str
-                        ):
-                            raise OCRProcessingError("模型文字行缺少 text 字符串")
-
-            # 方向无法确定时，跳过文字终选并保留本周期全部原始图片。
-            direction_review_reason = "无法确定文字方向。"
-            if any(
-                image_result.get("review_reason") == direction_review_reason
-                for image_result in image_results
+        # 检查每张图片的 OCR 结果结构是否符合后续处理要求。
+        for image_result in image_results:
+            if not isinstance(image_result, dict) or not isinstance(
+                image_result.get("blocks"), list
             ):
-                logger.debug("本轮文字方向未知，人工复核 cycle_id=%s", cycle_id)
-                return OCRResult(
-                    recognized_lines=(),
-                    selected_frames=(),
-                    line_frame_ids=(),
-                    review_frames=cycle_frames,
-                    review_reason=direction_review_reason,
-                )
+                raise OCRProcessingError("模型单图结果缺少 blocks 列表")
+            for block in image_result["blocks"]:
+                if not isinstance(block, dict) or not isinstance(
+                    block.get("lines"), list
+                ):
+                    raise OCRProcessingError("模型文字块缺少 lines 列表")
+                for line in block["lines"]:
+                    if not isinstance(line, dict) or not isinstance(
+                        line.get("text"), str
+                    ):
+                        raise OCRProcessingError("模型文字行缺少 text 字符串")
 
-            # 按输入顺序将 OCR 结果与对应的 frame_id 组合。
-            frame_results = [
-                {
-                    "frame_id": frame.frame_id,
-                    "blocks": image_result["blocks"],
-                }
-                for frame, image_result in zip(result_frames, image_results)
-            ]
-
-            # 根据全部 OCR 结果选出最终文字、置信度及证据关联。
-            (
-                recognized_lines,
-                selected_frames,
-                line_frame_ids,
-                review_reason,
-                recognized_confidences,
-            ) = self.generate_final_text_and_images(frame_results, result_frames)
-
-            # 没有选出最终文字时，将本轮全部周期帧留给人工复核。
-            if not recognized_lines:
-                logger.debug("本轮没有最终文字，人工复核 cycle_id=%s", cycle_id)
-                review_reason = (
-                    f"{review_reason}；没有最终文字"
-                    if review_reason else "没有最终文字"
-                )
-                return OCRResult(
-                    recognized_lines=(),
-                    selected_frames=(),
-                    line_frame_ids=(),
-                    review_frames=cycle_frames,
-                    review_reason=review_reason,
-                )
-
-            # 返回最终文字及其证据，需要复核时保留全部原图。
+        # 方向无法确定时，跳过文字终选并保留本周期全部原始图片。
+        direction_review_reason = "无法确定文字方向。"
+        if any(
+            image_result.get("review_reason") == direction_review_reason
+            for image_result in image_results
+        ):
+            logger.debug("本轮文字方向未知，人工复核 cycle_id=%s", cycle_id)
             return OCRResult(
-                recognized_lines=recognized_lines,
-                selected_frames=selected_frames,
-                line_frame_ids=line_frame_ids,
-                review_frames=cycle_frames if review_reason else (),
-                review_reason=review_reason,
-                recognized_confidences=recognized_confidences,
+                recognized_lines=(),
+                selected_frames=(),
+                line_frame_ids=(),
+                review_frames=cycle_frames,
+                review_reason=direction_review_reason,
             )
+
+        # 按输入顺序将 OCR 结果与对应的 frame_id 组合。
+        frame_results = [
+            {
+                "frame_id": frame.frame_id,
+                "blocks": image_result["blocks"],
+            }
+            for frame, image_result in zip(result_frames, image_results)
+        ]
+
+        # 根据全部 OCR 结果选出最终文字、置信度及证据关联。
+        (
+            recognized_lines,
+            selected_frames,
+            line_frame_ids,
+            review_reason,
+            recognized_confidences,
+        ) = self.generate_final_text_and_images(frame_results, result_frames)
+
+        # 没有选出最终文字时，将本轮全部周期帧留给人工复核。
+        if not recognized_lines:
+            logger.debug("本轮没有最终文字，人工复核 cycle_id=%s", cycle_id)
+            review_reason = (
+                f"{review_reason}；没有最终文字"
+                if review_reason else "没有最终文字"
+            )
+            return OCRResult(
+                recognized_lines=(),
+                selected_frames=(),
+                line_frame_ids=(),
+                review_frames=cycle_frames,
+                review_reason=review_reason,
+            )
+
+        # 返回最终文字及其证据，需要复核时保留全部原图。
+        return OCRResult(
+            recognized_lines=recognized_lines,
+            selected_frames=selected_frames,
+            line_frame_ids=line_frame_ids,
+            review_frames=cycle_frames if review_reason else (),
+            review_reason=review_reason,
+            recognized_confidences=recognized_confidences,
+        )
 
     def _filter_frame_for_ocr(
         self,
@@ -780,44 +758,43 @@ class TextRecognizer:
         Returns:
             按原始顺序保存的最多 24 张原始帧、增强帧和本轮统计。
         """
-        with classify_image_processing_errors("图片抽帧和增强"):
-            # 按初筛合格帧的顺序抽取最多 24 张图片。
-            selected_indices = select_frame_indices(len(qualified_roi_frames))
-            selected_roi_frames = [qualified_roi_frames[index] for index in selected_indices]
+        # 按初筛合格帧的顺序抽取最多 24 张图片。
+        selected_indices = select_frame_indices(len(qualified_roi_frames))
+        selected_roi_frames = [qualified_roi_frames[index] for index in selected_indices]
 
-            # 记录未被抽中的原始图片编号。
-            if getattr(self, "frame_debug_enabled", False):
-                for qualified_index, frame_entry in enumerate(qualified_roi_frames):
-                    if qualified_index in selected_indices:
-                        continue
-                    original_frame_index, prepared_roi_frame = frame_entry
-                    frame = prepared_roi_frame.original_frame
-                    logger.debug(
-                        "第%03d张图片 frame_id=%s\n均匀抽帧：未选中\n处理结果：不进入OCR",
-                        original_frame_index,
-                        frame.frame_id,
-                        extra={"frame_debug": True, "cycle_id": frame.cycle_id},
-                    )
+        # 记录未被抽中的原始图片编号。
+        if getattr(self, "frame_debug_enabled", False):
+            for qualified_index, frame_entry in enumerate(qualified_roi_frames):
+                if qualified_index in selected_indices:
+                    continue
+                original_frame_index, prepared_roi_frame = frame_entry
+                frame = prepared_roi_frame.original_frame
+                logger.debug(
+                    "第%03d张图片 frame_id=%s\n均匀抽帧：未选中\n处理结果：不进入OCR",
+                    original_frame_index,
+                    frame.frame_id,
+                    extra={"frame_debug": True, "cycle_id": frame.cycle_id},
+                )
 
-            # 只对抽中的 ROI 执行图像增强。
-            prepared_frames: list[PreparedOCRFrame] = []
-            for frame_index, prepared_roi_frame in selected_roi_frames:
-                try:
-                    prepared_frames.append(
-                        self._enhance_frame_for_ocr(prepared_roi_frame, frame_index, stats)
-                    )
-                except (ValueError, cv2.error) as error:
-                    frame = prepared_roi_frame.original_frame
-                    raise OCRProcessingError(
-                        f"图片准备失败 frame_id={frame.frame_id}：{error}"
-                    ) from error
+        # 只对抽中的 ROI 执行图像增强。
+        prepared_frames: list[PreparedOCRFrame] = []
+        for frame_index, prepared_roi_frame in selected_roi_frames:
+            try:
+                prepared_frames.append(
+                    self._enhance_frame_for_ocr(prepared_roi_frame, frame_index, stats)
+                )
+            except (ValueError, cv2.error) as error:
+                frame = prepared_roi_frame.original_frame
+                raise OCRProcessingError(
+                    f"图片准备失败 frame_id={frame.frame_id}：{error}"
+                ) from error
 
-            # 按相同顺序返回抽中的原始帧、增强帧和本轮统计。
-            qualified_frames = tuple(
-                prepared_roi_frame.original_frame
-                for _, prepared_roi_frame in selected_roi_frames
-            )
-            return PreparedFrameSelection(qualified_frames, tuple(prepared_frames), stats)
+        # 按相同顺序返回抽中的原始帧、增强帧和本轮统计。
+        qualified_frames = tuple(
+            prepared_roi_frame.original_frame
+            for _, prepared_roi_frame in selected_roi_frames
+        )
+        return PreparedFrameSelection(qualified_frames, tuple(prepared_frames), stats)
 
     def recognize_prepared_images(
         self,

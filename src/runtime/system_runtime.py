@@ -6,7 +6,7 @@ import time
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from pathlib import Path
 from src.runtime.hardware_lock import HardwareOwnershipLock
 from datetime import datetime, timezone
@@ -30,16 +30,6 @@ from src.modbus_client import ModbusClient
 
 logger = logging.getLogger(__name__)
 timing_logger = logging.getLogger("cycle.timing")
-
-
-@dataclass
-class OcrInterruption:
-    """保存一次全部 Worker 不可用期间的跳过数量和记录状态。"""
-
-    create_time: float  # 全部 Worker 不可用的确认时间
-    skipped_cycles: dict[str, int]  # 各机器跳过的周期数量
-    changed: asyncio.Event = field(default_factory=asyncio.Event)  # 唤醒后台保存
-    finished: bool = False  # 已恢复或监测已停止
 
 
 class SystemRuntime:
@@ -117,11 +107,6 @@ class SystemRuntime:
         self.ocr_paused = False
         self.cleanup_diagnostics: list[str] = []
 
-        # 保存当前 OCR 中断及等待现场关闭的跳过周期。
-        self.ocr_interruption: OcrInterruption | None = None
-        self.ocr_interruption_tasks: set[asyncio.Task[None]] = set()
-        self.ocr_skipped_machine_ids: set[str] = set()
-
         # 登记 Modbus 客户端空位，客户端在启动校验通过后创建。
         self.modbus_client: ModbusClient | None = None
 
@@ -184,10 +169,10 @@ class SystemRuntime:
         if not self.has_started:
             self.handle_system_failure(error)
             return
-        if error.cycle_id is None:
+        if self.stopping or error.cycle_id is None:
             return
 
-        # 停止期间仍处理原周期故障，忽略重复通知和已结束周期。
+        # 将故障绑定到原周期，忽略重复通知和已结束周期。
         machine = self.machines.get(error.machine_id)
         if machine is None:
             return
@@ -229,95 +214,46 @@ class SystemRuntime:
         for machine in self.machines.values():
             machine.ocr_paused = paused
         if paused:
-            # 每次全部不可用时新建一条记录，后续只更新跳过数量。
-            interruption = OcrInterruption(
-                time.time(),
-                {machine_id: 0 for machine_id in self.machines},
-            )
-            self.ocr_interruption = interruption
-            interruption.changed.set()
-            audit_task = asyncio.create_task(self.save_ocr_interruption(interruption))
-            self.ocr_interruption_tasks.add(audit_task)
-            audit_task.add_done_callback(self.ocr_interruption_tasks.discard)
-            logger.warning("OCR 不可用，监测已暂停，等待本次重建或人工处理")
+            logger.warning("OCR 不可用，监测已暂停，等待自动恢复")
         else:
-            # 结束本次累计，保留尚未收到 CLOSE 的机器复位状态。
-            self.ocr_interruption.finished = True
-            self.ocr_interruption.changed.set()
-            self.ocr_interruption = None
             logger.info("OCR 已恢复，继续接收新周期，健康 Worker 数量：%s", healthy_worker_count)
         self.state_changed.set()
 
-    async def save_ocr_interruption(self, interruption: OcrInterruption) -> None:
-        """串行保存一次 OCR 中断及各机器跳过的周期数量。
-
-        Args:
-            interruption: 本次中断的确认时间、跳过数量和结束状态。
-
-        Returns:
-            None: 中断结束后的最终数量已保存，写入失败交给系统故障入口。
-        """
-        abnormal_event_id = None
-        saved_counts = None
-        try:
-            while True:
-                # 取得本次待保存数量，写入期间的新变化留待下一轮处理。
-                await interruption.changed.wait()
-                interruption.changed.clear()
-                skipped_counts = interruption.skipped_cycles.copy()
-                detail = "跳过周期数：" + "；".join(
-                    f"机器 {machine_id}：{count}"
-                    for machine_id, count in skipped_counts.items()
-                )
-
-                # 首次新建异常，后续更新同一条记录并保留人工处理状态。
-                if abnormal_event_id is None:
-                    abnormal_event_id = await run_blocking_operation(
-                        self.database.save_abnormal_event,
-                        "全部 OCR Worker 不可用，暂停期间跳过采集",
-                        create_time=interruption.create_time,
-                        detail=detail,
-                    )
-                elif skipped_counts != saved_counts:
-                    await run_blocking_operation(
-                        self.database.update_abnormal_event_details,
-                        abnormal_event_id,
-                        detail,
-                    )
-                saved_counts = skipped_counts
-
-                # 恢复或停止后，等待最后一批数量写入完成再退出。
-                if interruption.finished and not interruption.changed.is_set():
-                    return
-        except Exception as error:
-            logger.exception("保存 OCR 中断及跳过周期数量失败")
-            self.handle_system_failure(error)
-
-    async def save_worker_failure(self, worker_index, stage, error):
-        """为 Worker 的进程故障或单次重建失败保存一条告警。
+    async def save_worker_recovery_failure(
+        self, worker_index, failure_count, error, abnormal_event_id
+    ):
+        """为一个 Worker 的本次恢复过程保存或更新同一条异常。
 
         Args:
             worker_index: Worker 在进程池中的位置。
-            stage: 进程故障或重建失败。
-            error: 该阶段的实际异常。
+            failure_count: 本次恢复连续失败次数，零表示空闲进程退出。
+            error: 最近一次恢复或清理异常。
+            abnormal_event_id: 本次恢复已有的异常编号，首次为空。
 
         Returns:
-            None  # 告警已保存，保存失败交给系统故障入口
+            int | None  # 合并使用的异常编号，保存失败时保留原编号
         """
-        reason = f"OCR Worker {worker_index + 1} {stage}"
-        traceback_text = (
-            getattr(error, "traceback_text", None) or format_exception_traceback(error)
-        )
+        reason = f"OCR Worker {worker_index + 1} 自动恢复异常"
+        detail = f"连续恢复失败 {failure_count} 次；最近原因：{error}"
+        traceback_text = getattr(error, "traceback_text", None)
         try:
-            # 记录 Worker 身份和真实错误，不创建虚假的周期关联。
+            # 首次告警新建记录，后续失败更新原因和次数。
+            if abnormal_event_id is None:
+                return await run_blocking_operation(
+                    self.database.save_abnormal_event,
+                    reason,
+                    detail=detail,
+                    traceback_text=traceback_text,
+                )
             await run_blocking_operation(
-                self.database.save_abnormal_event,
-                reason,
-                detail=str(error),
-                traceback_text=traceback_text,
+                self.database.update_abnormal_event_details,
+                abnormal_event_id,
+                detail,
+                traceback_text,
             )
         except Exception as audit_error:
             self.handle_system_failure(audit_error)
+        return abnormal_event_id
 
     async def settle_ocr_failure(self) -> None:
         """为发生 OCR 故障的周期保存失败记录，没有对应周期时单独保存异常。
@@ -509,7 +445,7 @@ class SystemRuntime:
         self.runtime_loop = asyncio.get_running_loop()
         self.text_recognizer.set_failure_handler(self.post_ocr_failure)
         self.text_recognizer.set_recovery_handlers(
-            self.update_ocr_availability, self.save_worker_failure
+            self.update_ocr_availability, self.save_worker_recovery_failure
         )
 
         # 获取设备锁，禁止其他进程同时连接现场设备。
@@ -1241,21 +1177,6 @@ class SystemRuntime:
             received_monotonic=time.monotonic(),
         )
 
-        # 在入口固定 START 是否跳过，同一轮重复 START 只累计一次。
-        if event.event_type == EventType.MACHINE_STARTED:
-            event = replace(event, ocr_paused_at_receipt=self.ocr_paused)
-            if self.ocr_paused and not self.stopping:
-                if event.machine_id not in self.ocr_skipped_machine_ids:
-                    self.ocr_skipped_machine_ids.add(event.machine_id)
-                    self.ocr_interruption.skipped_cycles[event.machine_id] += 1
-                    self.ocr_interruption.changed.set()
-
-        # 现场关闭后允许累计下一轮，IO 恢复时的关闭电平同样复位。
-        if event.event_type == EventType.MACHINE_CLOSED or (
-            event.event_type == EventType.IO_BASELINE_RECEIVED and not event.payload
-        ):
-            self.ocr_skipped_machine_ids.discard(event.machine_id)
-
         # 立即追加到本机 FIFO 队列，不等待空位或业务执行。
         try:
             machine.queue.put_nowait(event)
@@ -1674,13 +1595,6 @@ class SystemRuntime:
 
         # 等待局部 OCR 故障的周期收尾任务结束。
         await asyncio.gather(*tuple(self.worker_failure_tasks))
-
-        # 停止本次 OCR 中断累计，保存最终数量后再关闭数据库。
-        if self.ocr_interruption is not None:
-            self.ocr_interruption.finished = True
-            self.ocr_interruption.changed.set()
-            self.ocr_interruption = None
-        await asyncio.gather(*tuple(self.ocr_interruption_tasks))
 
         # 等待 OCR 异常保存完成，避免提前关闭数据库。
         if self.ocr_failure_task is not None:

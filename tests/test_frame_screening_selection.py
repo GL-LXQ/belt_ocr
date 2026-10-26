@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
-from src.exceptions import OCRProcessingError
 from src.ocr_pipeline.image_preprocess import ImagePreprocessor
 import src.text_recognizer as text_recognizer_module
 
@@ -141,5 +140,5 @@ def test_select_and_enhance_frames_preserves_empty_selection_statistics():
 def test_prepare_frames_for_ocr_keeps_zero_frame_failure():
     recognizer = create_recognizer()
 
-    with pytest.raises(OCRProcessingError, match="cycle_id=cycle-1 本轮没有采集到任何帧"):
+    with pytest.raises(ValueError, match="cycle_id=cycle-1 本轮没有采集到任何帧"):
         recognizer.prepare_frames_for_ocr("cycle-1", "capture-1", "camera-1", ())
