@@ -10,7 +10,8 @@ dependencies = [
     "pillow>=11,<13",
     "numpy>=1.26,<3",
     "opencv-contrib-python==4.10.0.84",
-    "paddlepaddle-gpu==3.3.0",
+    "paddlepaddle-gpu==3.3.0; sys_platform == 'win32'",
+    "paddlepaddle==3.3.0; sys_platform == 'darwin'",
     "paddleocr>=3.7,<4",
     # 安装 Windows Paddle GPU 包使用的 CUDA 运行库。
     "nvidia-cuda-runtime-cu12==12.6.77; sys_platform == 'win32'",
