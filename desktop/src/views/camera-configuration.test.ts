@@ -46,7 +46,6 @@ beforeEach(() => {
     capture_target_frame_count: 120,
     capture_window_ms: 2000,
     capture_timeout_ms: 3000,
-    'roi.enabled': true,
     'roi.x': 12,
     'roi.y': 24,
     'roi.w': 800,
@@ -85,6 +84,22 @@ afterEach(() => {
 })
 
 describe('相机采集配置', () => {
+  it('ROI 四项不能留空，坐标允许零，尺寸必须大于零', async () => {
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+
+    // 校验实际输入控件的必填和数值范围。
+    for (const field of ['roi.x', 'roi.y', 'roi.w', 'roi.h']) {
+      const input = wrapper.get<HTMLInputElement>(`[id="${field}"]`)
+      await input.setValue('')
+      expect(input.element.checkValidity()).toBe(false)
+      await input.setValue('0')
+      expect(input.element.checkValidity()).toBe(field === 'roi.x' || field === 'roi.y')
+      await input.setValue('1')
+      expect(input.element.checkValidity()).toBe(true)
+    }
+  })
+
   it('证据格式默认 JPG，切换 BMP 后按原流程保存和重新读取', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
@@ -445,17 +460,22 @@ describe('相机采集配置', () => {
     expect(wrapper.get<HTMLInputElement>('#capture_window_ms').element.value).toBe('4000')
   })
 
-  it('读取实际值，关闭 ROI 保留坐标，保存并重新读取新配置', async () => {
+  it('ROI 始终可编辑，保存并重新读取四个必填参数', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
     expect(wrapper.get<HTMLInputElement>('#capture_start_delay_ms').element.value).toBe('1800')
     expect(wrapper.get<HTMLInputElement>('#capture_window_ms').element.value).toBe('2000')
     expect(wrapper.get('[aria-label="OCR 诊断模式"]').attributes('aria-checked')).toBe('true')
 
-    // 关闭识别区域后禁用坐标，诊断开关独立修改。
-    await wrapper.get('[aria-label="启用识别区域"]').trigger('click')
+    // 识别区域没有开关，四个参数始终必填。
+    expect(wrapper.find('[aria-label="启用识别区域"]').exists()).toBe(false)
+    for (const field of ['roi.x', 'roi.y', 'roi.w', 'roi.h']) {
+      const input = wrapper.get<HTMLInputElement>(`[id="${field}"]`)
+      expect(input.element.required).toBe(true)
+      expect(input.element.disabled).toBe(false)
+    }
     await wrapper.get('[aria-label="OCR 诊断模式"]').trigger('click')
-    expect(wrapper.get('[id="roi.x"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[id="roi.x"]').attributes('disabled')).toBeUndefined()
     expect(wrapper.get<HTMLInputElement>('[id="roi.x"]').element.value).toBe('12')
     await wrapper.get('#capture_start_delay_ms').setValue('2500')
     await wrapper.get('#capture_window_ms').setValue('3000')
@@ -467,7 +487,6 @@ describe('相机采集配置', () => {
       capture_start_delay_ms: 2500,
       capture_window_ms: 3000,
       capture_timeout_ms: 4000,
-      'roi.enabled': false,
       'roi.x': 12,
       'roi.w': 800,
       'diagnostics.enabled': false,
@@ -478,7 +497,7 @@ describe('相机采集配置', () => {
       'SDK 路径已保存，请完全退出并重新打开软件后再启动监测。',
     )
 
-    // 重新读取后显示已保存值，再开启 ROI 恢复输入。
+    // 重新读取后显示已保存值，坐标仍可编辑。
     await getButton('重新读取').trigger('click')
     await flushPromises()
     expect(wrapper.get<HTMLInputElement>('#capture_start_delay_ms').element.value).toBe('2500')
@@ -487,7 +506,6 @@ describe('相机采集配置', () => {
     expect(wrapper.get<HTMLTextAreaElement>('#mvs_development_directory').element.value).toBe(
       'D:/相机 SDK/MVS/Development',
     )
-    await wrapper.get('[aria-label="启用识别区域"]').trigger('click')
     expect(wrapper.get('[id="roi.x"]').attributes('disabled')).toBeUndefined()
   })
 
@@ -609,7 +627,6 @@ describe('相机采集配置', () => {
     // 修改数值和开关后保留重启提醒，不提交草稿。
     await wrapper.get('#camera_exposure_time_us').setValue('160')
     await wrapper.get('[aria-label="OCR 诊断模式"]').trigger('click')
-    await wrapper.get('[aria-label="启用识别区域"]').trigger('click')
     expect(wrapper.find('.configuration-restart-reminder').exists()).toBe(true)
     vi.mocked(api).mockClear()
     showConfiguration.value = false

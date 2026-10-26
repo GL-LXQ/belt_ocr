@@ -14,7 +14,7 @@ from paddlex.inference.models.text_detection.processors import DBPostProcess
 
 from ocr_debug import debug_ocr_image as debug
 from src.ocr_pipeline.backends.paddle_ocr_backend import PaddleOCRBackend
-from src.ocr_pipeline.config import AppConfig, GrayscaleStep, PreprocessConfig
+from src.ocr_pipeline.config import ROIConfig, AppConfig, GrayscaleStep, PreprocessConfig
 from src.ocr_pipeline.image_filters import EdgeFilterResult, NoTextFilterResult
 from src.ocr_pipeline.ocr_engine import BeltOCREngine
 
@@ -193,7 +193,10 @@ def probability_environment(tmp_path, monkeypatch, probability_maps):
         ),
     )
     monkeypatch.setitem(sys.modules, "paddleocr", constructors)
-    configuration = AppConfig(preprocess=PreprocessConfig(steps=[GrayscaleStep()]))
+    configuration = AppConfig(
+        roi=ROIConfig(x=0, y=0, w=1000, h=100),
+        preprocess=PreprocessConfig(steps=[GrayscaleStep()]),
+    )
     configuration.ocr.image_batch_size = 2
     configuration.ocr.recognition_batch_size = 5
     configuration.ocr.text_det_thresh = 0.31

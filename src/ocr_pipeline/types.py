@@ -26,7 +26,7 @@ class OCRBlock:
 
 @dataclass(frozen=True)
 class PreparedROIFrame:
-    """保存完成 ROI 裁剪和初筛、尚未增强的周期帧。"""
+    """保存通过初筛、尚未增强的相机区域图片。"""
 
     original_frame: CycleFrame
     roi_image: np.ndarray

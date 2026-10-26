@@ -16,7 +16,8 @@ def test_yaml_threshold_controls_all_four_categories(tmp_path, minimum_confidenc
     # 从 YAML 配置创建正式识别器，使用无需加载模型的进程池。
     configuration_path = tmp_path / "config.yaml"
     configuration_path.write_text(
-        f"ocr:\n  final_text_min_confidence: {minimum_confidence}\n",
+        f"ocr:\n  final_text_min_confidence: {minimum_confidence}\n"
+        "roi:\n  x: 0\n  y: 0\n  w: 1280\n  h: 224\n",
         encoding="utf-8",
     )
     recognizer = TextRecognizer(tmp_path, ocr_pool=SimpleNamespace())

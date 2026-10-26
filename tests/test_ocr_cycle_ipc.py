@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from src.exceptions import OcrAbortedError, OcrProcessError
-from src.ocr_pipeline.config import AppConfig
+from src.ocr_pipeline.config import ROIConfig, AppConfig
 from src.ocr_pipeline.ocr_engine import BeltOCREngine
 from src.ocr_pipeline.ocr_subprocess import OcrProcess
 import src.ocr_pipeline.ocr_worker as worker_module
@@ -350,7 +350,7 @@ def test_actual_worker_calls_engine_once_for_entire_cycle(
     create_worker_connection, image_count, channel_count
 ):
     engine_calls = []
-    configuration = AppConfig()
+    configuration = AppConfig(roi=ROIConfig(x=0, y=0, w=40, h=20))
     configuration.ocr.image_batch_size = 2
 
     class SimulatedEngine:
@@ -429,7 +429,7 @@ def test_actual_worker_calls_engine_once_for_entire_cycle(
 def test_actual_worker_rejects_old_headers_and_invalid_preprocessed_payloads(
     create_worker_connection, header, pixel_count, message_fragment
 ):
-    configuration = AppConfig()
+    configuration = AppConfig(roi=ROIConfig(x=0, y=0, w=40, h=20))
 
     class SimulatedEngine:
         process_preprocessed_cycle = Mock()
@@ -458,7 +458,7 @@ def test_actual_worker_reuses_engine_across_three_isolated_cycle_requests(monkey
     import src.ocr_pipeline.backends as backend_module
     import src.ocr_pipeline.config as configuration_module
 
-    configuration = AppConfig()
+    configuration = AppConfig(roi=ROIConfig(x=0, y=0, w=40, h=20))
     configuration.ocr.image_batch_size = 2
     configuration.filters.discard_edge_lines = False
     initializations = []
@@ -589,7 +589,7 @@ def test_engine_cycle_preserves_coordinates_and_business_failure_boundary(failur
                 [OCRLine("DEF", [4, 6, 24, 18], 0.97)],
             ]
 
-    configuration = AppConfig()
+    configuration = AppConfig(roi=ROIConfig(x=0, y=0, w=40, h=20))
     configuration.filters.discard_edge_lines = False
     engine = BeltOCREngine(configuration, backend=SimulatedBackend())
     images = build_preprocessed_images(2)

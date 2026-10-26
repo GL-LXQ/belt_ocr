@@ -11,7 +11,7 @@ import pytest
 
 from ocr_debug import debug_ocr_image as debug
 from src.ocr_pipeline.backends.paddle_ocr_backend import PaddleOCRBackend
-from src.ocr_pipeline.config import AppConfig, GrayscaleStep, PreprocessConfig
+from src.ocr_pipeline.config import ROIConfig, AppConfig, GrayscaleStep, PreprocessConfig
 from src.ocr_pipeline.image_filters import EdgeFilterResult, NoTextFilterResult
 from src.ocr_pipeline.ocr_engine import BeltOCREngine
 from test_two_stage_detection import create_polygon
@@ -54,7 +54,10 @@ def debug_cycle(tmp_path, monkeypatch):
         TextRecognition=Mock(return_value=SimpleNamespace(predict=models.recognize)),
     )
     monkeypatch.setitem(sys.modules, "paddleocr", constructors)
-    configuration = AppConfig(preprocess=PreprocessConfig(steps=[GrayscaleStep()]))
+    configuration = AppConfig(
+        roi=ROIConfig(x=0, y=0, w=240, h=100),
+        preprocess=PreprocessConfig(steps=[GrayscaleStep()]),
+    )
     configuration.ocr.image_batch_size = 8
     configuration.ocr.recognition_batch_size = 5
     backend = PaddleOCRBackend(configuration.ocr)

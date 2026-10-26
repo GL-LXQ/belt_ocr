@@ -97,28 +97,28 @@ def test_only_uniformly_selected_frames_are_enhanced(monkeypatch):
     assert recognizer.preprocessor.call_count == 24
 
 
-def test_roi_is_prepared_once_for_each_captured_frame(monkeypatch):
+def test_camera_frame_is_converted_once_without_software_crop(monkeypatch):
     no_text_result = NoTextFilterResult(False, 8, 8, [], (0, 0, 2, 2))
     edge_result = EdgeFilterResult(False, (0, 2), 2, 2, 0.03, 4, 2.0, 10, 20, 10, 40, 0, 0, [])
     recognizer = _create_recognizer(monkeypatch, no_text_result, edge_result)
-    original_prepare_roi = text_recognizer_module.prepare_roi
-    prepare_roi_call_count = 0
+    original_convert_frame = text_recognizer_module.convert_mono8_frame_to_array
+    convert_frame_call_count = 0
 
-    def count_prepare_roi(image, config):
-        nonlocal prepare_roi_call_count
-        prepare_roi_call_count += 1
-        return original_prepare_roi(image, config)
+    def count_convert_frame(frame):
+        nonlocal convert_frame_call_count
+        convert_frame_call_count += 1
+        return original_convert_frame(frame)
 
-    monkeypatch.setattr(text_recognizer_module, "prepare_roi", count_prepare_roi)
+    monkeypatch.setattr(text_recognizer_module, "convert_mono8_frame_to_array", count_convert_frame)
     recognizer.select_qualified_frames(tuple(_create_frame(index) for index in range(1, 31)))
 
-    assert prepare_roi_call_count == 30
+    assert convert_frame_call_count == 30
     assert recognizer.preprocessor.call_count == 24
 
 
 @pytest.mark.parametrize("error_type", [ValueError, cv2.error])
 @pytest.mark.parametrize(
-    "stage", ["prepare_roi", "analyze_no_text_frame", "analyze_edge_text", "process"]
+    "stage", ["convert_mono8_frame_to_array", "analyze_no_text_frame", "analyze_edge_text", "process"]
 )
 def test_preparation_failure_keeps_exception_boundary(monkeypatch, caplog, stage, error_type):
     no_text_result = NoTextFilterResult(False, 8, 8, [], (0, 0, 2, 2))
@@ -136,29 +136,25 @@ def test_preparation_failure_keeps_exception_boundary(monkeypatch, caplog, stage
     assert "处理结果：进入OCR" not in caplog.text
 
 
-def test_selected_frame_keeps_original_frame_and_roi_coordinates(monkeypatch):
+def test_selected_camera_roi_keeps_evidence_pixels_and_zero_origin(monkeypatch):
     no_text_result = NoTextFilterResult(False, 8, 8, [], (0, 0, 1, 2))
     edge_result = EdgeFilterResult(False, (0, 2), 2, 2, 0.03, 4, 2.0, 10, 20, 10, 40, 0, 0, [])
     recognizer = _create_recognizer(monkeypatch, no_text_result, edge_result)
-    recognizer.roi_config = SimpleNamespace(
-        enabled=True,
-        x=1,
-        y=0,
-        w=1,
-        h=2,
-        reference_width=None,
-        reference_height=None,
-        resize_to_reference=False,
-        scale_if_size_changes=False,
+    original_frame = _create_frame(1)
+    camera_frame = replace(
+        original_frame.camera_frame,
+        width=1280,
+        height=224,
+        image_bytes=bytes(range(256)) * 1120,
     )
-
-    selection = recognizer.select_qualified_frames((_create_frame(1),))
+    selection = recognizer.select_qualified_frames((replace(original_frame, camera_frame=camera_frame),))
     prepared_frame = selection.prepared_frames[0]
 
     assert prepared_frame.original_frame is selection[0]
     assert prepared_frame.frame_id == selection[0].frame_id
-    assert (prepared_frame.off_x, prepared_frame.off_y) == (1, 0)
-    assert (prepared_frame.roi_width, prepared_frame.roi_height) == (1, 2)
+    assert (prepared_frame.off_x, prepared_frame.off_y) == (0, 0)
+    assert (prepared_frame.roi_width, prepared_frame.roi_height) == (1280, 224)
+    assert prepared_frame.enhanced_image.tobytes() == camera_frame.image_bytes
 
 
 def test_no_qualified_frames_keep_all_original_frames_for_review(monkeypatch):

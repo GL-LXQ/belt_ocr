@@ -48,20 +48,37 @@ class OCRConfig(BaseModel):
 
 
 class ROIConfig(BaseModel):
-    enabled: bool = False
-    x: int = 0
-    y: int = 0
-    w: int = 0
-    h: int = 0
+    x: int = Field(ge=0, strict=True)
+    y: int = Field(ge=0, strict=True)
+    w: int = Field(gt=0, strict=True)
+    h: int = Field(gt=0, strict=True)
     reference_width: Optional[int] = None
     reference_height: Optional[int] = None
     resize_to_reference: bool = False
     scale_if_size_changes: bool = False
 
+    def get_camera_region(self) -> tuple[int, int, int, int]:
+        """将识别区域转换为相机输出区域。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            返回相机区域的 x、y、宽、高。
+        """
+        # 相机坐标直接使用像素值，不执行软件缩放。
+        if self.resize_to_reference or self.scale_if_size_changes:
+            raise ValueError("相机 ROI 不支持参考尺寸缩放，请关闭 resize_to_reference 和 scale_if_size_changes")
+
+        return (
+            self.x,
+            self.y,
+            self.w,
+            self.h,
+        )
+
     @model_validator(mode="after")
     def validate_roi(self):
-        if self.enabled and (self.w <= 0 or self.h <= 0):
-            raise ValueError("ROI enabled 时 w/h 必须大于 0")
         if self.resize_to_reference and (
             not self.reference_width
             or not self.reference_height
@@ -345,7 +362,7 @@ class FilterConfig(BaseModel):
 
 class AppConfig(BaseModel):
     ocr: OCRConfig = Field(default_factory=OCRConfig)
-    roi: ROIConfig = Field(default_factory=ROIConfig)
+    roi: ROIConfig
     preprocess: PreprocessConfig = Field(default_factory=PreprocessConfig)
     diagnostics: DiagnosticsConfig = Field(default_factory=DiagnosticsConfig)
     grouping: GroupingConfig = Field(default_factory=GroupingConfig)

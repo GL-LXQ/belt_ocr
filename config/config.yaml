@@ -8,7 +8,8 @@ application:
 
 # 工业相机连接与采集
 camera:
-  mvs_development_directory: D:/app/HIK/MVS/Development    # 海康 MVS SDK 的 Development 目录
+  # mvs_development_directory: D:/app/HIK/MVS/Development    # Windows 海康 MVS SDK 的 Development 目录，保留供工控机使用。
+  mvs_development_directory: /Library/Frameworks/MvCameraControl.framework/Versions/A    # Mac 原生 SDK 目录，本次通过临时桥接实测。
   mvs_dll_directory: null   # SDK 动态库的单独目录；null 表示按 SDK 默认位置查找。
   capture_start_delay_ms: 0   # 收到 START 信号后，延迟启动拍照的时间，单位毫秒
   capture_stop_mode: duration   # 采集停止模式：duration 按时间，frames 按帧数
@@ -97,16 +98,16 @@ logging:
   log_level: DEBUG    # INFO（正式生产推荐）、DEBUG（开发排查）、WARNING、ERROR、CRITICAL
 
 roi:
-  enabled: true   # 是否裁剪ROI区域，false 表示使用整张图。
+  # 相机采集区域必填，修改后下次启动监测生效。
   x: 0
-  y: 450
+  y: 448
   w: 1280
   # w: 480
-  h: 224
-  reference_width: null    # 设置 ROI 坐标时使用的参考图片宽度；null 表示未指定参考尺寸。
-  reference_height: null    # 设置 ROI 坐标时使用的参考图片高度；null 表示未指定参考尺寸。
-  resize_to_reference: false    # 是否先把整张图片缩放到参考尺寸，再按 x/y/w/h 裁剪。
-  scale_if_size_changes: false    # 图片尺寸与参考尺寸不同时，是否按比例换算 ROI 坐标；需要先设置参考宽高。
+  h: 228
+  reference_width: null    # 仅供旧全幅图片离线调试使用的参考宽度。
+  reference_height: null    # 仅供旧全幅图片离线调试使用的参考高度。
+  resize_to_reference: false    # 离线调试是否先缩放到参考尺寸；正式采集必须为 false。
+  scale_if_size_changes: false    # 离线调试是否按参考尺寸换算坐标；正式采集必须为 false。
 
 # OCR 前的图像增强
 preprocess:

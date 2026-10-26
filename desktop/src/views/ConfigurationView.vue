@@ -192,7 +192,6 @@ const regionFields: ConfigField[] = [
 ]
 const editable = new Set([
   ...regionFields.map((field) => field.key),
-  'roi.enabled',
   'mvs_development_directory',
   ...groups.flatMap((group) => group.fields.map((field) => field.key)),
   'io_machine_channels',
@@ -457,27 +456,7 @@ onActivated(() => {
               <ElIcon class="config-icon config-icon-purple" :size="19"><Camera /></ElIcon>
               <h2>图像识别区域</h2>
             </div>
-            <!-- 识别区域开关单独放在首行。 -->
-            <div class="configuration-controls">
-              <ElFormItem
-                label="启用识别区域"
-                for="roi.enabled"
-                :error="fieldError === 'roi.enabled' ? error : ''"
-              >
-                <ElSwitch
-                  id="roi.enabled"
-                  :model-value="draft['roi.enabled'] === true"
-                  aria-label="启用识别区域"
-                  @update:model-value="
-                    (value: string | number | boolean) => {
-                      draft['roi.enabled'] = value
-                      message = ''
-                    }
-                  "
-                />
-              </ElFormItem>
-            </div>
-            <!-- 识别区域坐标在开关下方按列排列。 -->
+            <!-- 四个区域参数始终可编辑。 -->
             <div class="configuration-fields">
               <ElFormItem
                 v-for="field in regionFields"
@@ -495,7 +474,8 @@ onActivated(() => {
                   :model-value="String(draft[field.key] ?? '')"
                   :type="invalidFields.some((item) => item.field === field.key) ? 'text' : 'number'"
                   step="1"
-                  :disabled="draft['roi.enabled'] !== true"
+                  required
+                  :min="field.key === 'roi.w' || field.key === 'roi.h' ? 1 : 0"
                   :aria-invalid="
                     fieldError === field.key ||
                     invalidFields.some((item) => item.field === field.key)

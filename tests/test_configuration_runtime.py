@@ -30,6 +30,12 @@ def create_configuration_file(configuration_directory: Path) -> None:
             "capture_target_frame_count": 120,
             "capture_timeout_ms": 3000,
         },
+        "roi": {
+            "x": 0,
+            "y": 450,
+            "w": 1280,
+            "h": 224,
+        },
         "ocr": {"ocr_result_timeout_ms": 30000},
         "frequency": {"minimum_frequency_hz": 0.01, "maximum_frequency_hz": 10000.0},
         "machine": {"max_cycle_open_ms": 60000},
@@ -178,7 +184,6 @@ io:
     "1": 0 # 一号机输入通道
     2: 1 # 二号机输入通道
 roi:
-  enabled: true
   x: 10 # 识别区域左边界
   y: 20
   w: 640
@@ -503,9 +508,19 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(
     assert captured_camera_parameters == [expected_camera_parameters] * 3
 
 
-def test_system_runtime_passes_modbus_parameters_during_start(tmp_path: Path, monkeypatch) -> None:
-    """验证启动监测时 Modbus 客户端使用当前运行配置。"""
+@pytest.mark.parametrize("region_height", [224, 1024])
+def test_system_runtime_passes_modbus_and_camera_roi_parameters(tmp_path: Path, monkeypatch, region_height) -> None:
+    """验证启动监测时相机区域和 Modbus 参数来自当前配置目录。"""
     create_configuration_file(tmp_path)
+    configuration_path = tmp_path / "config.yaml"
+    document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
+    document["roi"] = {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": region_height,
+    }
+    configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
     configuration = load_config(tmp_path)
     captured_client_arguments = {}
     captured_read_arguments = {}
@@ -577,7 +592,10 @@ def test_system_runtime_passes_modbus_parameters_during_start(tmp_path: Path, mo
     runtime.handle_io_states = lambda states: asyncio.sleep(0)
     runtime.run_worker = lambda name, operation: asyncio.sleep(0)
 
-    asyncio.run(runtime.start())
+    try:
+        asyncio.run(runtime.start())
+    finally:
+        runtime.hardware_lock.release()
 
     assert captured_client_arguments == {
         "serial_port": "COM3",
@@ -589,6 +607,9 @@ def test_system_runtime_passes_modbus_parameters_during_start(tmp_path: Path, mo
         "timeout": 0.5,
     }
     assert captured_read_arguments == {"address": 0, "count": 1}
+    assert runtime.machines["1"].camera.sdk_camera.parameters["image_region"] == (
+        (0, 0, 1280, region_height)
+    )
 
 
 def test_configuration_revision_mismatch_uses_conflict_error(tmp_path: Path) -> None:
@@ -634,14 +655,13 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
     configuration_path = tmp_path / "config.yaml"
     document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
     document["roi"] = {
-        "enabled": True,
         "x": 10,
         "y": 20,
         "w": 640,
         "h": 240,
         "reference_width": 1920,
         "reference_height": 1080,
-        "scale_if_size_changes": True,
+        "scale_if_size_changes": False,
     }
     document["diagnostics"] = {"enabled": True, "future_option": "保留"}
     document["custom_section"] = {"path": "../original", "value": 42}
@@ -661,8 +681,7 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
     draft.update({
         "capture_start_delay_ms": 1800,
         "capture_window_ms": 2500,
-        "roi.enabled": False,
-        "roi.x": -10,
+        "roi.x": 30,
         "diagnostics.enabled": False,
     })
     saved = service.save_configuration(
@@ -675,7 +694,7 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
         "capture_start_delay_ms": 1800,
         "capture_window_ms": 2500,
     })
-    expected["roi"].update({"enabled": False, "x": -10})
+    expected["roi"]["x"] = 30
     expected["diagnostics"]["enabled"] = False
     assert yaml.safe_load(configuration_path.read_text(encoding="utf-8")) == expected
     assert service.read_configuration()["settings"] == saved["settings"]
@@ -687,8 +706,7 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
     recognition = load_ocr_configuration(configuration_path)
     assert configuration.capture_start_delay_ms == 1800
     assert configuration.capture_window_ms == 2500
-    assert recognition.roi.enabled is False
-    assert recognition.roi.x == -10
+    assert recognition.roi.x == 30
     assert recognition.roi.w == 640
     assert recognition.diagnostics.enabled is False
 
@@ -729,7 +747,17 @@ def test_extended_configuration_rejects_invalid_values_without_writing(tmp_path)
         {"roi.w": None},
         {"roi.h": 1.5},
         {"roi.enabled": 1},
-        {"roi.enabled": True, "roi.w": 0, "roi.h": 100},
+        {"roi.w": 0, "roi.h": 100},
+        {
+            "roi.x": -1,
+            "roi.w": 1280,
+            "roi.h": 224,
+        },
+        {
+            "roi.y": -1,
+            "roi.w": 1280,
+            "roi.h": 224,
+        },
         {"diagnostics.enabled": "false"},
         {"mvs_development_directory": None},
         {"mvs_development_directory": "   "},
@@ -749,6 +777,35 @@ def test_extended_configuration_rejects_invalid_values_without_writing(tmp_path)
         assert service.read_configuration() == snapshot
 
 
+def test_missing_roi_is_displayed_empty_and_cannot_be_saved_until_complete(tmp_path):
+    """缺失 ROI 时显示空字段，填写完整后才能保存。"""
+    create_configuration_file(tmp_path)
+    configuration_path = tmp_path / "config.yaml"
+    document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
+    del document["roi"]
+    configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+
+    # 缺失值不补默认尺寸，读取结果保持可由页面填写。
+    assert "roi.enabled" not in snapshot["settings"]
+    for field_name in ("x", "y", "w", "h"):
+        assert snapshot["settings"][f"roi.{field_name}"] is None
+    with pytest.raises(ConfigurationServiceError, match="roi"):
+        service.save_configuration({}, lambda: {"machines": []}, expected_revision=snapshot["revision"])
+
+    # 填写完整区域后按同一配置保存流程生效。
+    draft = {
+        "roi.x": 0,
+        "roi.y": 0,
+        "roi.w": 1280,
+        "roi.h": 1024,
+    }
+    saved = service.save_configuration(draft, lambda: {"machines": []}, expected_revision=snapshot["revision"])
+    assert all(saved["settings"][name] == value for name, value in draft.items())
+    assert "enabled" not in yaml.safe_load(configuration_path.read_text(encoding="utf-8"))["roi"]
+
+
 def test_configuration_response_includes_independent_section_fields(tmp_path):
     """验证接口保留 ROI 和诊断字段以及原始 SDK 相对路径。"""
     import json
@@ -760,8 +817,8 @@ def test_configuration_response_includes_independent_section_fields(tmp_path):
     snapshot = ConfigurationService(tmp_path).read_configuration()
     response = make_configuration_response(Result.ok(snapshot))
     settings = json.loads(response.body)["data"]["settings"]
-    assert settings["roi.enabled"] is False
-    assert settings["roi.w"] == 0
+    assert "roi.enabled" not in settings
+    assert settings["roi.w"] == 1280
     assert settings["diagnostics.enabled"] is False
     assert settings["capture_start_delay_ms"] == 0
     assert settings["capture_stop_mode"] == "duration"

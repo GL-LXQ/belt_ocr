@@ -85,6 +85,69 @@ class MvsCamera:
     capture_lock: object = field(default_factory=threading.Lock)  # 采集与关闭的独占锁
     encoding_lock: object = field(default_factory=threading.Lock)  # 同一设备编码的串行锁
 
+    def _read_integer_parameter(self, name: str):
+        """读取整数节点的当前值、范围和步进。"""
+        parameter = self.binding.parameters.MVCC_INTVALUE_EX()
+        return_code = self.handle.MV_CC_GetIntValueEx(name, parameter)
+        if return_code != self.binding.errors.MV_OK:
+            raise MvsError(f"读取相机参数 {name} 失败，错误码：0x{return_code:08X}")
+        return parameter
+
+    def _set_integer_parameter(self, name: str, value: int) -> None:
+        """按设备当前范围和步进校验并写入整数节点。"""
+        # 每次写入前读取该节点当前允许的范围。
+        parameter = self._read_integer_parameter(name)
+        if not parameter.nMin <= value <= parameter.nMax or (
+            parameter.nInc > 0 and (value - parameter.nMin) % parameter.nInc != 0
+        ):
+            raise MvsError(
+                f"相机参数 {name}={value} 不符合设备要求："
+                f"范围 {parameter.nMin}～{parameter.nMax}，步进 {parameter.nInc}"
+            )
+
+        # 将通过校验的值写入设备。
+        return_code = self.handle.MV_CC_SetIntValueEx(name, value)
+        if return_code != self.binding.errors.MV_OK:
+            raise MvsError(f"设置相机参数 {name} 失败，错误码：0x{return_code:08X}")
+
+    def configure_image_region(self, image_region: tuple[int, int, int, int]) -> None:
+        """在开始取流前设置输出区域，并读回确认。
+
+        Args:
+            image_region: 必填的 x、y、宽、高；全幅也使用明确的区域尺寸。
+
+        Returns:
+            None，设备设置失败或读回不一致时抛出 MvsError。
+        """
+        # 清除旧偏移，再调整输出尺寸。
+        self._set_integer_parameter("OffsetX", 0)
+        self._set_integer_parameter("OffsetY", 0)
+
+        # 先写尺寸，再按新尺寸校验和写入偏移。
+        offset_x, offset_y, width, height = image_region
+        expected_parameters = {
+            "Width": width,
+            "Height": height,
+            "OffsetX": offset_x,
+            "OffsetY": offset_y,
+        }
+        for name, value in expected_parameters.items():
+            self._set_integer_parameter(name, value)
+
+        # 全部写完后逐项核对设备实际值。
+        for name, value in expected_parameters.items():
+            actual_value = self._read_integer_parameter(name).nCurValue
+            if actual_value != value:
+                raise MvsError(f"相机参数 {name} 读回不一致：要求 {value}，实际 {actual_value}")
+        logger.info(
+            "相机输出区域已确认，序列号：%s，X：%d，Y：%d，宽：%d，高：%d",
+            self.serial,
+            offset_x,
+            offset_y,
+            width,
+            height,
+        )
+
     def start_grabbing(self) -> None:
         """启动本轮连续取流并清理历史缓存。
 
@@ -439,6 +502,8 @@ class MvsSdk:
         strobe_enabled: bool | None = None,
         frame_rate_enabled: bool = False,
         frame_rate_fps: float = 100.0,
+        *,
+        image_region: tuple[int, int, int, int],
     ) -> MvsCamera:
         """按序列号打开相机，写入采集、图像和频闪参数。
 
@@ -453,6 +518,7 @@ class MvsSdk:
             strobe_enabled: 可选频闪输出使能值。
             frame_rate_enabled: 帧率限制开关，默认关闭。
             frame_rate_fps: 启用帧率限制时写入的目标帧率，单位 FPS。
+            image_region: 必填的相机输出区域 x、y、宽、高。
 
         Returns:
             返回示例：
@@ -508,6 +574,9 @@ class MvsSdk:
                         f"设置相机参数 {parameter_name} 失败，"
                         f"错误码：0x{return_code:08X}"
                     )
+
+            # 在取流前设置输出区域并核对设备读回值。
+            camera.configure_image_region(image_region)
 
             # 写入已提供的手动曝光时间和增益。
             float_parameters = [("ExposureTime", exposure_time_us), ("Gain", gain)]

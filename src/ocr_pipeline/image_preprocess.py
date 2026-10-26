@@ -337,12 +337,13 @@ class PreparedROI:
     output_scale_x: float
     output_scale_y: float
 
-def prepare_roi(image: np.ndarray, config: ROIConfig) -> PreparedROI:
+def prepare_roi(image: np.ndarray, config: ROIConfig, *, input_is_roi: bool = False) -> PreparedROI:
     """按配置缩放并裁剪图片，返回 ROI 和坐标还原信息。
 
     Args:
         image: 原始图片数组，形状为高度、宽度或高度、宽度、通道数。
-        config: ROI 配置，包含开关、区域位置和参考尺寸参数。
+        config: 必填的区域位置、尺寸和可选参考尺寸参数。
+        input_is_roi: 输入已是相机裁剪图时直接使用原图。
 
     Returns:
         PreparedROI(
@@ -361,12 +362,24 @@ def prepare_roi(image: np.ndarray, config: ROIConfig) -> PreparedROI:
     image_height, image_width = image.shape[:2]
     if image_height <= 0 or image_width <= 0:
         raise ValueError("输入图片面积必须大于 0")
+
+    # 相机已裁剪的图片保持原尺寸和原点。
+    if input_is_roi:
+        return PreparedROI(
+            image=np.ascontiguousarray(image),
+            off_x=0,
+            off_y=0,
+            output_scale_x=1.0,
+            output_scale_y=1.0,
+        )
+
+    # 准备全幅旧图的缩放比例。
     roi_source = image
     output_scale_x = 1.0
     output_scale_y = 1.0
 
     # 启用参考尺寸缩放时，先将整张图片调整到参考大小。
-    if config.enabled and config.resize_to_reference:
+    if config.resize_to_reference:
         reference_width = config.reference_width
         reference_height = config.reference_height
         if reference_width is None or reference_height is None:
@@ -381,15 +394,6 @@ def prepare_roi(image: np.ndarray, config: ROIConfig) -> PreparedROI:
             output_scale_y = image_height / reference_height
 
     source_height, source_width = roi_source.shape[:2]
-    if not config.enabled:
-        return PreparedROI(
-            image=np.ascontiguousarray(roi_source),
-            off_x=0,
-            off_y=0,
-            output_scale_x=output_scale_x,
-            output_scale_y=output_scale_y,
-        )
-
     # 参考尺寸不同时按比例调整 ROI，未允许调整时直接报告配置错误。
     roi_x, roi_y, roi_width, roi_height = config.x, config.y, config.w, config.h
     if config.reference_width and config.reference_height:

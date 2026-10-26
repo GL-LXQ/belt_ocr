@@ -30,7 +30,10 @@ def recognizer(tmp_path):
     # 在临时目录写入默认 OCR 配置。
     configuration_directory = tmp_path / "config"
     configuration_directory.mkdir()
-    (configuration_directory / "config.yaml").write_text("{}", encoding="utf-8")
+    (configuration_directory / "config.yaml").write_text(
+        "roi:\n  x: 0\n  y: 0\n  w: 1280\n  h: 224\n",
+        encoding="utf-8",
+    )
 
     # 使用模拟进程池保留真实识别和复核流程。
     worker_pool = SimpleNamespace(has_pending_operation=Mock(return_value=False))

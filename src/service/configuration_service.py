@@ -44,7 +44,6 @@ EDITABLE_SECTIONS = {
     "capture_target_frame_count": "camera",
     "capture_timeout_ms": "camera",
     "mvs_development_directory": "camera",
-    "roi.enabled": "roi",
     "roi.x": "roi",
     "roi.y": "roi",
     "roi.w": "roi",
@@ -145,7 +144,7 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
         for name, definition in model.model_fields.items():
             key = f"{section_name}.{name}"
             if key in EDITABLE_SECTIONS:
-                settings[key] = section.get(name, definition.default)
+                settings[key] = section.get(name, None if definition.is_required() else definition.default)
     return settings
 
 
@@ -267,7 +266,6 @@ class ConfigurationService:
             if (
                 name in (
                     "camera_frame_rate_enabled",
-                    "roi.enabled",
                     "diagnostics.enabled",
                 )
                 and type(value) is not bool
@@ -315,11 +313,13 @@ class ConfigurationService:
         if "io_machine_channels" in draft:
             self.merge_channel_mapping(document, draft["io_machine_channels"], machines)
 
-        # 复用 OCR 段落校验，保留关闭 ROI 时的零尺寸及负坐标规则。
+        # 校验独立段落，并检查必填 ROI 可以直接作为相机区域。
         section_models = (("roi", ROIConfig), ("diagnostics", DiagnosticsConfig))
         for section_name, model in section_models:
             try:
-                model.model_validate(document.get(section_name) or {})
+                validated_section = model.model_validate(document.get(section_name) or {})
+                if section_name == "roi":
+                    validated_section.get_camera_region()
             except ValidationError as error:
                 detail = error.errors()[0]
                 field_name = str(detail["loc"][0]) if detail["loc"] else "w"
@@ -327,6 +327,9 @@ class ConfigurationService:
                     f"{section_name} 配置校验失败：{detail['msg']}",
                     f"{section_name}.{field_name}",
                 ) from error
+
+            except ValueError as error:
+                raise ConfigurationServiceError(str(error), f"{section_name}.w") from error
 
         # 校验合并后的完整运行配置。
         try:

@@ -573,6 +573,9 @@ async def test_monitoring_restart_logs_four_phases_and_one_frequency_source(
     camera_environment, tmp_path, monkeypatch, caplog
 ):
     """验证宿主重复启动均按业务阶段记录日志，公共信息每次只输出一次。"""
+    # 提供运行对象读取的相机区域配置。
+    (tmp_path / "config.yaml").write_text("roi:\n  x: 0\n  y: 0\n  w: 1280\n  h: 1024\n", encoding="utf-8")
+
     # 使用真实宿主和运行对象，替换现场设备锁。
     caplog.set_level(logging.DEBUG)
     configuration, camera_sdk = camera_environment

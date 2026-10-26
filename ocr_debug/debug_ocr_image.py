@@ -553,6 +553,8 @@ def prepare_debug_image(
     engine: BeltOCREngine,
     output_directory: Path,
     image_index: int,
+    *,
+    input_is_roi: bool = False,
 ) -> dict[str, Any]:
     """准备单张调试图片并保存预处理步骤及 result.json。
 
@@ -561,6 +563,7 @@ def prepare_debug_image(
         engine: 已初始化且可复用的 OCR 引擎。
         output_directory: 当前图片的结果目录。
         image_index: 当前图片在输入列表中的稳定序号。
+        input_is_roi: 输入是否已经是相机裁剪后的图片，为 True 时不再裁剪。
 
     Returns:
         返回示例：
@@ -609,15 +612,15 @@ def prepare_debug_image(
             "elapsed_ms": read_elapsed_ms,
         })
 
-        # 先按统一规则准备 ROI。
+        # 已裁剪图片直接使用，旧全幅图片继续按配置裁剪。
         failure_stage = "ROI裁剪"
         prepare_started_at = perf_counter()
-        prepared_roi = prepare_roi(image, engine.config.roi)
+        prepared_roi = prepare_roi(image, engine.config.roi, input_is_roi=input_is_roi)
         roi_image = prepared_roi.image
         prepare_elapsed_ms = (perf_counter() - prepare_started_at) * 1000
         logger.debug(
             "02 ROI裁剪：%s，%d×%d，耗时%.3fms",
-            "完成" if engine.config.roi.enabled else "未启用，使用原图",
+            "不再裁剪，使用输入图片" if input_is_roi else "完成",
             roi_image.shape[1], roi_image.shape[0], prepare_elapsed_ms,
         )
         save_step(
@@ -628,7 +631,7 @@ def prepare_debug_image(
             file_index=1,
             name="roi",
             parameters={
-                "enabled": engine.config.roi.enabled,
+                "input_is_roi": input_is_roi,
                 "configured": {
                     "x": engine.config.roi.x,
                     "y": engine.config.roi.y,
@@ -1856,6 +1859,7 @@ def run_debug(
     *,
     engine: BeltOCREngine | None = None,
     verbose: bool = False,
+    input_is_roi: bool = False,
 ) -> dict[str, Any]:
     """处理单张图片或图片文件夹并生成调试汇总。
 
@@ -1864,6 +1868,7 @@ def run_debug(
         output_root: 结果根目录，默认保存在 ocr_debug/output/。
         engine: 可选已初始化引擎，未传入时只创建一次并复用。
         verbose: 是否在控制台额外输出配置及坐标，文件始终保存 DEBUG 日志。
+        input_is_roi: 输入是否已由相机裁剪，默认按旧全幅图片处理。
 
     Returns:
         返回示例：
@@ -1981,6 +1986,7 @@ def run_debug(
             engine,
             output_directory / directory_name,
             image_index,
+            input_is_roi=input_is_roi,
         )
         image_results.append(item)
     formal_items = [item for item in image_results if item["success"] and not item["excluded"]]
@@ -2195,6 +2201,7 @@ def main() -> int:
     )
     parser.add_argument("--verbose", action="store_true", help="输出 DEBUG 级别现场调试日志")
     parser.add_argument("--output", type=Path, help="本次调试输出目录")
+    parser.add_argument("--input-is-roi", action="store_true", help="输入已由相机裁剪，跳过软件 ROI 裁剪")
     args = parser.parse_args()
 
     # 执行 OCR 调试并保留原有退出状态。
@@ -2202,6 +2209,7 @@ def main() -> int:
         args.input,
         args.output,
         verbose=args.verbose,
+        input_is_roi=args.input_is_roi,
     )
     return 1 if summary["failed"] else 0
 

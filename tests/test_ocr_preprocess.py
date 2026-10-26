@@ -145,10 +145,11 @@ def test_save_images_path_enables_stage_collection(monkeypatch, tmp_path):
     Returns:
         None: 断言引擎传入了正确的调试参数。
     """
-    from src.ocr_pipeline.config import AppConfig
+    from src.ocr_pipeline.config import ROIConfig, AppConfig
     from src.ocr_pipeline.ocr_engine import BeltOCREngine
 
     config = AppConfig(
+        roi=ROIConfig(x=0, y=0, w=4, h=3),
         preprocess=PreprocessConfig(
             steps=[GrayscaleStep()],
             debug=DebugConfig(save_images=True, output_dir=str(tmp_path)),

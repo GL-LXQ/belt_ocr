@@ -24,6 +24,7 @@ from src.enums import EventType, ProgressStage, ProgressStatus
 from src.models import Cycle, RuntimeEvent
 from src.async_utils import run_blocking_operation
 from src.text_recognizer import TextRecognizer
+from src.ocr_pipeline.config import load_config as load_ocr_config
 from src.database import Database
 from src.modbus_client import ModbusClient
 
@@ -58,10 +59,12 @@ class SystemRuntime:
         # 创建周期状态变化通知。
         self.state_changed = asyncio.Event()
 
-        # 创建数据库和共享 OCR 处理器。
+        # 创建周期数据库。
         self.database = Database(config)
-        # 统一 OCR 和公共运行配置使用的目录。
+
+        # 从同一配置目录读取相机区域和 OCR 参数。
         configuration_directory = (configuration_directory or Path(__file__).resolve().parents[2] / "config").resolve()
+        self.camera_region = load_ocr_config(configuration_directory / "config.yaml").roi.get_camera_region()
         self.text_recognizer = TextRecognizer(configuration_directory)
 
         # 为所有机器和未回收周期共用原图与初筛ROI内存预算。
@@ -471,6 +474,7 @@ class SystemRuntime:
                         strobe_enabled=machine_config.camera_strobe_enabled,
                         frame_rate_enabled=machine_config.camera_frame_rate_enabled,
                         frame_rate_fps=machine_config.camera_frame_rate_fps,
+                        image_region=self.camera_region,
                     )
                 # 记录单台相机设备连接失败。
                 except MvsError as error:

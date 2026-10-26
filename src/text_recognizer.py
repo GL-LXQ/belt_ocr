@@ -26,7 +26,6 @@ from src.ocr_pipeline.image_filters import (
 from src.ocr_pipeline.config import load_config
 from src.ocr_pipeline.ocr_subprocess import OcrProcess
 from src.ocr_pipeline.image_preprocess import ImagePreprocessor
-from src.ocr_pipeline.image_preprocess import prepare_roi
 from src.ocr_pipeline.types import PreparedOCRFrame, PreparedROIFrame
 from src.ocr_pipeline.ocr_worker_pool import OcrWorkerPool
 
@@ -127,7 +126,6 @@ class TextRecognizer:
         # 从当前配置目录读取统一配置文件。
         self.configuration_path = configuration_directory.resolve() / "config.yaml"
         config = load_config(self.configuration_path)
-        self.roi_config = config.roi
         self.final_text_min_confidence = config.ocr.final_text_min_confidence
         self.frame_debug_enabled = config.diagnostics.enabled
         configure_ocr_frame_debug(self.frame_debug_enabled)
@@ -362,7 +360,7 @@ class TextRecognizer:
             for frame in frames
         )
 
-        # 完成 Mono8 转换、ROI 裁剪和初筛，抽帧后增强选中的图片。
+        # 转换并初筛相机图片，抽帧后增强选中的图片。
         qualified_frames = self.select_qualified_frames(cycle_frames)
         if qualified_frames.stats is not None:
             qualified_frames.stats.preparation_elapsed_ms = (
@@ -512,7 +510,7 @@ class TextRecognizer:
         frame_index: int = 1,
         stats: FrameProcessingStats | None = None,
     ) -> PreparedROIFrame | None:
-        """转换一帧、裁剪 ROI 并完成两项初筛。
+        """转换相机输出帧并完成两项初筛。
 
         Args:
             frame: 待处理的原始周期帧。
@@ -527,14 +525,13 @@ class TextRecognizer:
         debug_enabled = getattr(self, "frame_debug_enabled", False)
         debug_lines = [f"第{frame_index:03d}张图片 frame_id={frame.frame_id}"] if debug_enabled else None
 
-        # 将原始 Mono8 帧转为数组并裁剪一次 ROI。
+        # 直接使用相机输出区域，坐标以采集到的证据图片为准。
         roi_started_at = time.perf_counter()
         try:
-            mono8_image = convert_mono8_frame_to_array(frame.camera_frame)
-            prepared_roi = prepare_roi(mono8_image, self.roi_config)
+            roi_image = convert_mono8_frame_to_array(frame.camera_frame)
         except (ValueError, cv2.error) as error:
             logger.error(
-                "图片准备失败 cycle_id=%s 图片：第%03d张 frame_id=%s 失败阶段：ROI裁剪 原因：%s",
+                "图片准备失败 cycle_id=%s 图片：第%03d张 frame_id=%s 失败阶段：相机图像转换 原因：%s",
                 frame.cycle_id,
                 frame_index,
                 frame.frame_id,
@@ -544,10 +541,9 @@ class TextRecognizer:
         roi_elapsed_ms = (time.perf_counter() - roi_started_at) * 1000
         stats.roi_frame_count += 1
         stats.roi_elapsed_ms += roi_elapsed_ms
-        roi_image = prepared_roi.image
         if debug_enabled:
             debug_lines.append(
-                f"ROI裁剪：完成，{roi_image.shape[1]}×{roi_image.shape[0]}，耗时 {roi_elapsed_ms:.2f} ms"
+                f"相机图像转换：完成，{roi_image.shape[1]}×{roi_image.shape[0]}，耗时 {roi_elapsed_ms:.2f} ms"
             )
 
         # 在未经增强的 ROI 上执行无字帧过滤。
@@ -634,10 +630,10 @@ class TextRecognizer:
             roi_image=roi_image,
             roi_width=int(roi_image.shape[1]),
             roi_height=int(roi_image.shape[0]),
-            off_x=prepared_roi.off_x,
-            off_y=prepared_roi.off_y,
-            output_scale_x=prepared_roi.output_scale_x,
-            output_scale_y=prepared_roi.output_scale_y,
+            off_x=0,
+            off_y=0,
+            output_scale_x=1.0,
+            output_scale_y=1.0,
         )
 
     def _enhance_frame_for_ocr(

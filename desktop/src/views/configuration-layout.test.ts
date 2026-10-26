@@ -107,7 +107,7 @@ describe('系统配置分区布局', () => {
       '设备环境',
     ])
     expect(sections.slice(0, 4).map((section) => section.findAll('.el-form-item').length)).toEqual([
-      5, 3, 2, 4,
+      4, 3, 2, 4,
     ])
     for (const section of sections) {
       expect(section.element.firstElementChild?.classList.contains('configuration-heading')).toBe(
@@ -197,15 +197,11 @@ describe('系统配置分区布局', () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
 
-    // 识别区域开关放在首行，四个坐标在下方独立排列。
+    // 识别区域仅保留四个必填参数。
     const regionCard = wrapper.get('[aria-label="图像识别区域"]')
     expect(regionCard.element.firstElementChild?.className).toBe('configuration-heading')
-    const regionControls = regionCard.get('.configuration-controls')
+    expect(regionCard.find('.configuration-controls').exists()).toBe(false)
     const regionFields = regionCard.get('.configuration-fields')
-    expect(
-      regionControls.findAll('.el-form-item__label').map((field) => field.attributes('for')),
-    ).toEqual(['roi.enabled'])
-    expect(regionControls.element.nextElementSibling).toBe(regionFields.element)
     expect(
       regionFields.findAll('.el-form-item__label').map((field) => field.attributes('for')),
     ).toEqual(['roi.x', 'roi.y', 'roi.w', 'roi.h'])

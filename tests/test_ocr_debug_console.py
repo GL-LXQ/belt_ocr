@@ -45,13 +45,17 @@ def test_console_explains_rejected_groups_and_skipped_models(debug_cycle, capsys
 
 
 @pytest.mark.parametrize("failed_count", [0, 1])
-def test_main_preserves_output_and_exit_status(monkeypatch, tmp_path, failed_count):
+@pytest.mark.parametrize("input_is_roi", [False, True])
+def test_main_preserves_output_and_exit_status(monkeypatch, tmp_path, failed_count, input_is_roi):
     output = tmp_path / "指定输出"
-    monkeypatch.setattr(sys, "argv", ["debug_ocr_image.py", "--output", str(output)])
+    arguments = ["debug_ocr_image.py", "--output", str(output)]
+    if input_is_roi:
+        arguments.append("--input-is-roi")
+    monkeypatch.setattr(sys, "argv", arguments)
     run_debug = Mock(return_value={"failed": failed_count})
     monkeypatch.setattr(debug, "run_debug", run_debug)
     assert debug.main() == int(failed_count > 0)
-    run_debug.assert_called_once_with(debug.DEFAULT_INPUT_PATH, output, verbose=False)
+    run_debug.assert_called_once_with(debug.DEFAULT_INPUT_PATH, output, verbose=False, input_is_roi=input_is_roi)
 
 
 def test_model_initialization_failure_is_logged_and_reraised(debug_cycle, monkeypatch):
