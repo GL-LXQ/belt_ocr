@@ -14,6 +14,7 @@ import numpy as np
 
 from ..config import OCRConfig
 from ..group_orientation import determine_group_orientation
+from ..second_detection_image import prepare_second_detection_image
 from ..types import OCRLine, TextOrientationUnknownError
 
 logger = logging.getLogger(__name__)
@@ -732,7 +733,7 @@ class PaddleOCRBackend:
         diagnostic_callback: Callable[[dict], None] | None = None,
         timing: dict | None = None,
     ) -> list[TextRegion]:
-        """对去重后的裁剪图矫正方向，再执行第二次 DET 并还原坐标。
+        """准备去重后的第二次 DET 输入，提取文字行并还原坐标。
 
         Args:
             images: 当前批次的原始增强图片。
@@ -763,18 +764,24 @@ class PaddleOCRBackend:
         for image_index, (image, plan) in enumerate(zip(images, plans)):
             cycle_image_index = batch_start + image_index
 
-            # 各裁剪图保持完整高度，矫正方向后独立执行第二次 DET。
+            # 按保留的横向裁剪组独立准备第二次 DET 输入。
             candidates = []
             for crop in plan["crops"]:
                 if retained is not None and (
                     cycle_image_index, crop["crop_index"]
                 ) not in retained:
                     continue
-                cropped_image = image[:, crop["crop_x1"]:crop["crop_x2"]]
-                if direction == 180:
-                    cropped_image = cv2.rotate(cropped_image, cv2.ROTATE_180)
+                first_polygons = [
+                    prepared_batch["polygons_by_image"][image_index][box_index]
+                    for box_index in crop["first_box_indices"]
+                ]
+                detection_image, inverse_transform, preprocessing = prepare_second_detection_image(
+                    image, first_polygons, crop["crop_x1"], crop["crop_x2"], direction
+                )
+
+                # 在扶正、少量裁剪和底部补边后的图片中重新检测。
                 crop_polygons = self._detect_polygons(
-                    [cropped_image],
+                    [detection_image],
                     diagnostic_callback=diagnostic_callback,
                     timing=timing,
                     detection_context={
@@ -783,24 +790,18 @@ class PaddleOCRBackend:
                         "image_indices": [cycle_image_index],
                         "crop_index": crop["crop_index"],
                         "direction": direction,
+                        "preprocessing": preprocessing,
                     },
                 )[0]
 
                 # 将第二次四边形还原到当前原始增强图坐标。
                 for box_index, polygon in enumerate(crop_polygons):
-                    restored_polygon = polygon.copy()
+                    restored_polygon = cv2.transform(polygon[None], inverse_transform)[0]
                     if direction == 180:
-                        restored_polygon[:, 0] = (
-                            cropped_image.shape[1] - 1 - restored_polygon[:, 0]
-                        )
-                        restored_polygon[:, 1] = (
-                            cropped_image.shape[0] - 1 - restored_polygon[:, 1]
-                        )
                         restored_polygon = restored_polygon[[2, 3, 0, 1]]
-                    restored_polygon[:, 0] += crop["crop_x1"]
 
-                    # 从已矫正方向的裁剪图提取正向文字行。
-                    text_image = self._crop_polygon(cropped_image, polygon)
+                    # 从实际第二次 DET 输入提取正向文字行。
+                    text_image = self._crop_polygon(detection_image, polygon)
                     candidates.append({
                         "crop_index": crop["crop_index"],
                         "box_index": box_index,

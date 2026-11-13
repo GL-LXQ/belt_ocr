@@ -14,6 +14,7 @@ from src.ocr_pipeline.backends.paddle_ocr_backend import PaddleOCRBackend
 from src.ocr_pipeline.config import ROIConfig, AppConfig, GrayscaleStep, PreprocessConfig
 from src.ocr_pipeline.image_filters import EdgeFilterResult, NoTextFilterResult
 from src.ocr_pipeline.ocr_engine import BeltOCREngine
+from src.ocr_pipeline.second_detection_image import prepare_second_detection_image
 from test_two_stage_detection import create_polygon
 
 
@@ -129,16 +130,28 @@ def test_debug_saves_corrected_crops_and_original_coordinate_results(debug_cycle
         actual_input = debug_cycle.models.detection_calls[identifier][0][0]
         np.testing.assert_array_equal(saved_input, actual_input)
         original = debug.read_image(directory / "model_input.png")
-        expected = cv2.rotate(original, cv2.ROTATE_180) if direction else original
+        crop = information["crops"][0]
+        expected, inverse, preprocessing = prepare_second_detection_image(
+            original, polygons, crop["crop_x1"], crop["crop_x2"], direction
+        )
         np.testing.assert_array_equal(saved_input, expected)
+        assert crop["preprocessing"] == preprocessing
+        assert [crop["width"], crop["height"]] == [expected.shape[1], expected.shape[0]]
+        assert not saved_input[-32:].any()
+
+        # 检测框叠加在实际第二次 DET 输入上。
+        expected_overlay = saved_input.copy()
+        for polygon in polygons:
+            cv2.polylines(expected_overlay, [polygon.astype(np.int32)], True, (0, 0, 255), 1)
+        saved_overlay = debug.read_image(directory / crop["detection_image"])
+        np.testing.assert_array_equal(saved_overlay, expected_overlay)
 
         # 第二次 DET 的框还原到原图。
         expected_boxes = []
         for polygon in polygons:
-            restored = polygon.copy()
+            restored = cv2.transform(polygon[None], inverse)[0]
             if direction == 180:
-                restored[:, 0] = expected.shape[1] - 1 - restored[:, 0]
-                restored[:, 1] = expected.shape[0] - 1 - restored[:, 1]
+                restored = restored[[2, 3, 0, 1]]
             expected_boxes.append([*restored.min(axis=0), *restored.max(axis=0)])
         actual_boxes = [
             [*np.min(box["polygon"], axis=0), *np.max(box["polygon"], axis=0)]

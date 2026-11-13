@@ -1249,6 +1249,9 @@ def save_two_stage_diagnostics(
                 )
                 crop = information["crops"][event["crop_index"]]
                 crop["status"] = "running"
+                crop["width"] = event["images"][position].shape[1]
+                crop["height"] = event["images"][position].shape[0]
+                crop["preprocessing"] = deepcopy(event["preprocessing"])
                 crop["input_image"] = f"det/second_det_groups/{prefix}/input.png"
                 write_image(directory / crop["input_image"], event["images"][position])
                 logger.debug(
@@ -1275,8 +1278,7 @@ def save_two_stage_diagnostics(
             else:
                 record = information["crops"][event["crop_index"]]
                 prefix = f'group_{event["crop_index"] + 1:02d}'
-                enhanced = item["_ocr_context"]["model_input"]
-                canvas = enhanced[:, record["crop_x1"]:record["crop_x2"]].copy()
+                canvas = read_image(directory / record["input_image"])
                 information["second"]["status"] = event["status"]
 
             # 保留共享批次时间，未将第一次批次耗时分摊到单图。

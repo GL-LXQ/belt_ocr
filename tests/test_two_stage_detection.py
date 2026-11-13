@@ -10,6 +10,7 @@ import pytest
 
 from src.ocr_pipeline.backends.paddle_ocr_backend import PaddleOCRBackend
 from src.ocr_pipeline.config import OCRConfig
+from src.ocr_pipeline.second_detection_image import prepare_second_detection_image
 from src.ocr_pipeline.types import TextOrientationUnknownError
 
 
@@ -112,11 +113,12 @@ def test_all_first_passes_precede_rotated_second_pass_and_recognition(create_bac
     for image, call in zip(images, calls[2:]):
         plan = backend._plan_detection_crops(first_polygons, image.shape[1])
         crop = plan["crops"][0]
-        cropped = image[:, crop["crop_x1"]:crop["crop_x2"]]
-        if direction == 180:
-            cropped = cv2.rotate(cropped, cv2.ROTATE_180)
+        cropped, inverse, _ = prepare_second_detection_image(
+            image, first_polygons, crop["crop_x1"], crop["crop_x2"], direction
+        )
         np.testing.assert_array_equal(call.kwargs["input"][0], cropped)
-        crops.append((cropped, crop))
+        assert not cropped[-32:].any()
+        crops.append((cropped, inverse))
     assert [event["stage"] for event in events].index("orientation") < next(
         index for index, event in enumerate(events)
         if event["stage"] == "detection_pass_input" and event["pass_name"] == "second"
@@ -128,15 +130,12 @@ def test_all_first_passes_precede_rotated_second_pass_and_recognition(create_bac
         for image in call.kwargs["input"]
     ]
     expected_recognition = []
-    for image_index, (cropped, crop) in enumerate(crops):
+    for image_index, (cropped, inverse) in enumerate(crops):
         expected_regions = []
         for polygon in second_polygons:
-            restored = polygon.copy()
+            restored = cv2.transform(polygon[None], inverse)[0]
             if direction == 180:
-                restored[:, 0] = cropped.shape[1] - 1 - restored[:, 0]
-                restored[:, 1] = cropped.shape[0] - 1 - restored[:, 1]
                 restored = restored[[2, 3, 0, 1]]
-            restored[:, 0] += crop["crop_x1"]
             expected_regions.append((restored, backend._crop_polygon(cropped, polygon)))
         expected_regions.sort(key=lambda region: region[0][0, 1])
         assert [line.bbox for line in output[image_index]] == [
