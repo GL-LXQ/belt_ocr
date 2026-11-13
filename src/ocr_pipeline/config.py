@@ -12,13 +12,6 @@ class OCRConfig(BaseModel):
     device: str = "cpu"
     detection_model: str = "PP-OCRv6_medium_det"
     recognition_model: str = "PP-OCRv6_medium_rec"
-    # 文字组宽度排列与 0° 的对应关系及最小相邻宽度差。
-    orientation_zero_degree_width_order: Literal["ascending", "descending"] = (
-        "descending"
-    )
-    orientation_min_width_difference_px: float = Field(
-        default=10, gt=0, allow_inf_nan=False
-    )
     detection_model_dir: Optional[str] = None
     recognition_model_dir: Optional[str] = None
     engine: Optional[str] = None

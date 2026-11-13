@@ -101,12 +101,12 @@ def read_result(output_directory, identifier):
 
 
 @pytest.mark.parametrize("direction", [0, 180])
-def test_debug_saves_corrected_crops_and_original_coordinate_results(
-    debug_cycle, direction
-):
+def test_debug_saves_corrected_crops_and_original_coordinate_results(debug_cycle, direction):
     write_inputs(debug_cycle.input_directory, 3)
-    if direction == 180:
-        debug_cycle.engine.backend._orientation_zero_degree_width_order = "ascending"
+    widths = [70, 30, 35] if direction == 0 else [35, 30, 70]
+    positions = [10, 110, 180] if direction == 0 else [10, 90, 160]
+    polygons = [create_polygon(left, left + width) for left, width in zip(positions, widths)]
+    debug_cycle.models.polygons = {identifier: polygons for identifier in range(1, 4)}
     summary = debug.run_debug(
         debug_cycle.input_directory, debug_cycle.output_directory,
         engine=debug_cycle.engine,
@@ -115,8 +115,8 @@ def test_debug_saves_corrected_crops_and_original_coordinate_results(
     assert summary["cycles"][0]["direction"] == direction
     report = summary["cycles"][0]["orientation"]
     assert report["source_image_index"] == 1
-    assert report["selected"]["group_count"] == 2
-    assert [group["height"] for group in report["selected"]["groups"]] == [40, 40]
+    assert report["selected"]["group_count"] == 3
+    assert [group["height"] for group in report["selected"]["groups"]] == [40, 40, 40]
 
     # 第二次 DET 输入文件与模型输入逐像素一致，REC 文件保持正向。
     for identifier in range(1, 4):
@@ -128,10 +128,28 @@ def test_debug_saves_corrected_crops_and_original_coordinate_results(
         )
         actual_input = debug_cycle.models.detection_calls[identifier][0][0]
         np.testing.assert_array_equal(saved_input, actual_input)
-        original = debug.read_image(directory / "model_input.png")[:, :220]
+        original = debug.read_image(directory / "model_input.png")
         expected = cv2.rotate(original, cv2.ROTATE_180) if direction else original
         np.testing.assert_array_equal(saved_input, expected)
-        assert information["second"]["final_boxes"]
+
+        # 第二次 DET 的框还原到原图。
+        expected_boxes = []
+        for polygon in polygons:
+            restored = polygon.copy()
+            if direction == 180:
+                restored[:, 0] = expected.shape[1] - 1 - restored[:, 0]
+                restored[:, 1] = expected.shape[0] - 1 - restored[:, 1]
+            expected_boxes.append([*restored.min(axis=0), *restored.max(axis=0)])
+        actual_boxes = [
+            [*np.min(box["polygon"], axis=0), *np.max(box["polygon"], axis=0)]
+            for box in information["second"]["final_boxes"]
+        ]
+        assert sorted(actual_boxes) == sorted(expected_boxes)
+        assert sorted(line["bbox"] for line in result["ocr"]["raw_lines"]) == sorted(expected_boxes)
+
+        # 各图片的裁剪计划保留原始编号。
+        assert information["source_image_index"] == identifier
+        assert result["ocr"]["orientation"]["source_image_index"] == 1
         assert not (directory / "cls").exists()
         assert "cls_inputs" not in result["ocr"]
     saved_recognition = [
@@ -150,8 +168,51 @@ def test_debug_saves_corrected_crops_and_original_coordinate_results(
         for images, batch_size in debug_cycle.models.recognition_calls
         for image in images
     ]
+    assert len(saved_recognition) == len(actual_recognition) == 9
     for saved, actual in zip(saved_recognition, actual_recognition):
         np.testing.assert_array_equal(saved, actual)
+
+
+@pytest.mark.parametrize(
+    "widths_by_image, selected_identifier, direction",
+    [
+        ([[35, 70], [70, 35], [70, 30, 35]], 3, 0),
+        ([[35, 70, 30], [70, 70, 30], [40, 45]], 3, 180),
+        ([[35, 70, 30], [35, 30, 70]], 2, 180),
+    ],
+)
+def test_debug_uses_three_group_priority_and_two_group_fallback(
+    debug_cycle,
+    widths_by_image,
+    selected_identifier,
+    direction,
+):
+    write_inputs(debug_cycle.input_directory, len(widths_by_image))
+    debug_cycle.engine.backend._image_batch_size = 2
+
+    # 为每张图片保留独立初步组，三组候选可以位于后续 DET 批次。
+    for identifier, widths in enumerate(widths_by_image, 1):
+        left = 5
+        polygons = []
+        for width in widths:
+            polygons.append(create_polygon(left, left + width))
+            left += width + 30
+        debug_cycle.models.polygons[identifier] = polygons
+
+    # 调试输出使用正式核心的方向，并将选图索引关联回原始图片编号。
+    summary = debug.run_debug(
+        debug_cycle.input_directory,
+        debug_cycle.output_directory,
+        engine=debug_cycle.engine,
+    )
+    report = summary["cycles"][0]["orientation"]
+    assert summary["success"] == len(widths_by_image)
+    assert report["source_image_index"] == selected_identifier
+    assert report["direction"] == direction
+    for identifier in range(1, len(widths_by_image) + 1):
+        result = read_result(debug_cycle.output_directory, identifier)
+        assert result["ocr"]["direction"] == direction
+        assert result["ocr"]["orientation"]["source_image_index"] == selected_identifier
 
 
 def test_unknown_direction_saves_first_pass_only(debug_cycle):

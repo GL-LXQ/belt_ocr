@@ -114,14 +114,6 @@ class PaddleOCRBackend:
         self._det_crop_dedup_width_ratio = configuration.det_crop_dedup_width_ratio
         self._det_crop_dedup_keep_count = configuration.det_crop_dedup_keep_count
 
-        # 保存文字组排列与角度的映射及最小相邻宽度差。
-        self._orientation_zero_degree_width_order = (
-            configuration.orientation_zero_degree_width_order
-        )
-        self._orientation_min_width_difference_px = (
-            configuration.orientation_min_width_difference_px
-        )
-
     @staticmethod
     def _payload_from_result(result: Any) -> dict:
         """从 PaddleOCR 结果对象中取出字典载荷。
@@ -978,8 +970,6 @@ class PaddleOCRBackend:
             started_at = perf_counter()
             orientation_report = determine_group_orientation(
                 [plan for batch in prepared_batches for plan in batch["plans"]],
-                self._orientation_zero_degree_width_order,
-                self._orientation_min_width_difference_px,
             )
             orientation_report["elapsed_ms"] = (perf_counter() - started_at) * 1000
             direction = orientation_report["direction"]

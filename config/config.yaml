@@ -8,8 +8,8 @@ application:
 
 # 工业相机连接与采集
 camera:
-  # mvs_development_directory: D:/app/HIK/MVS/Development    # Windows 海康 MVS SDK 的 Development 目录，保留供工控机使用。
-  mvs_development_directory: /Library/Frameworks/MvCameraControl.framework/Versions/A    # Mac 原生 SDK 目录，本次通过临时桥接实测。
+  mvs_development_directory: D:\develop\other\MVS_Win_STD_5.1.1_261015\MVS\Development    # Windows 海康 MVS SDK 的 Development 目录，保留供工控机使用。
+  # mvs_development_directory: /Library/Frameworks/MvCameraControl.framework/Versions/A    # Mac 原生 SDK 目录，本次通过临时桥接实测。
   mvs_dll_directory: null   # SDK 动态库的单独目录；null 表示按 SDK 默认位置查找。
   capture_start_delay_ms: 0   # 收到 START 信号后，延迟启动拍照的时间，单位毫秒
   capture_stop_mode: duration   # 采集停止模式：duration 按时间，frames 按帧数
@@ -31,19 +31,17 @@ camera:
 ocr:
   ocr_result_timeout_ms: 30000    # 单轮 OCR 等待结果的超时时间，单位毫秒
   worker_count: 3    # OCR 工作进程数量
-  # device: gpu:0     # gpu:0 表示第一块 GPU，cpu 表示使用 CPU
-  device: cpu
+  device: gpu:0     # gpu:0 表示第一块 GPU，cpu 表示使用 CPU
+  # device: cpu
   detection_model: PP-OCRv6_medium_det    # PaddleOCR 文字检测模型
   recognition_model: PP-OCRv6_medium_rec     # PaddleOCR 文字识别模型
-  orientation_zero_degree_width_order: descending    # 宽度递减对应0°；ascending 表示递增对应0°。
-  orientation_min_width_difference_px: 10    # 判向时每对相邻文字组的最小宽度差，单位像素。
   detection_model_dir: null    # 自定义文字检测模型目录；null 表示使用模型名称对应的默认模型。
   recognition_model_dir: null    # 自定义文字识别模型目录；null 表示使用模型名称对应的默认模型。
   engine: null    # 底层推理引擎；null 表示使用 PaddleOCR 默认设置。
   enable_hpi: false    # 是否开启 PaddleOCR 的高性能推理选项。
   enable_mkldnn: false    # 是否启用 MKL-DNN（CPU 推理加速）；当前 GPU 方案中关闭。
   image_batch_size: 8    # 进入det模型的batch_size
-  recognition_batch_size: 8    # 进入rec模型的batch_size
+  recognition_batch_size: 1    # 进入rec模型的batch_size
   final_text_min_confidence: 0.9    # 四类文字终选共用的最低置信度，等于门槛时保留。
   det_initial_group_gap_px: 25    # 初步文字组允许的水平空白，单位像素。
   det_initial_group_min_width_px: 20    # 初步文字组整体包围范围的最小宽度，单位像素。

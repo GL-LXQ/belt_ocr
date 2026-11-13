@@ -80,6 +80,8 @@ def test_partial_deduplication_keeps_image_in_text_results(
     debug_cycle, monkeypatch, capsys,
 ):
     """同图部分区域去重不计为整图跳过，显示各自裁剪编号。"""
+    # 按完整图片宽度设置 ROI，保留两个分开的裁剪区域。
+    debug_cycle.engine.config.roi.w = 1000
     for identifier in (1, 2):
         debug.write_image(
             debug_cycle.input_directory / f"{identifier:03d}.bmp",

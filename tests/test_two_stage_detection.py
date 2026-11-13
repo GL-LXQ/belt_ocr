@@ -80,11 +80,16 @@ def test_group_boundaries_and_continuous_merging(
 
 
 @pytest.mark.parametrize("direction", [0, 180])
-def test_all_first_passes_precede_rotated_second_pass_and_recognition(
-    create_backend, direction
-):
+@pytest.mark.parametrize("small_group_widths", [(50, 45), (45, 45), (45, 50)])
+def test_all_first_passes_precede_rotated_second_pass_and_recognition(create_backend, direction, small_group_widths):
     backend, detection, recognition, constructors = create_backend(image_batch_size=2)
-    first_polygons = create_direction_polygons(direction)
+    widths = [120, *small_group_widths]
+    if direction == 180:
+        widths.reverse()
+    first_polygons = [
+        create_polygon(left, left + width)
+        for left, width in zip((60, 220, 380), widths)
+    ]
     second_polygons = [create_polygon(10, 45, 10, 30), create_polygon(60, 90, 40, 60)]
     detection.predict.side_effect = [
         [{"dt_polys": first_polygons}] * 2,
@@ -151,11 +156,54 @@ def test_all_first_passes_precede_rotated_second_pass_and_recognition(
         np.testing.assert_array_equal(image, original)
 
 
-@pytest.mark.parametrize("polygons", [[], [create_polygon(100, 150)]])
-def test_unknown_direction_completes_first_passes_but_skips_remaining_models(
-    create_backend, polygons
-):
+@pytest.mark.parametrize(
+    "arrangements, selected_index, direction",
+    [
+        ([([30, 120], [40, 40]), ([120, 30], [40, 40]), ([120, 45, 50], [40, 45, 40])], 2, 0),
+        ([([50, 120, 45], [40] * 3), ([120, 120, 45], [40] * 3), ([50, 45], [40] * 2)], 2, 0),
+        ([([50, 120, 45], [40] * 3), ([45, 50, 120], [40] * 3)], 1, 180),
+        ([([120, 45, 50], [40, 45, 40]), ([45, 45, 120], [40] * 3)], 1, 180),
+    ],
+)
+def test_cycle_prefers_three_groups_before_two_group_fallback(create_backend, arrangements, selected_index, direction):
     backend, detection, recognition, _ = create_backend(image_batch_size=2)
+
+    # 为每张图片生成不同组数、宽度和高度的第一次 DET 结果。
+    first_results = [
+        {
+            "dt_polys": [
+                create_polygon(60 + group_index * 160, 60 + group_index * 160 + width, 5, 5 + height)
+                for group_index, (width, height) in enumerate(zip(widths, heights))
+            ],
+        }
+        for widths, heights in arrangements
+    ]
+    detection.predict.side_effect = [
+        *[first_results[start:start + 2] for start in range(0, len(first_results), 2)],
+        *[[{"dt_polys": [create_polygon(10, 40)]}] for image_index in range(len(first_results))],
+    ]
+
+    # 周期判向结果来自选中的初步文字组，并保留所有来源图片的输出。
+    events = []
+    results = backend.predict_cycle(
+        [np.full((80, 600, 3), image_index, dtype=np.uint8) for image_index in range(len(arrangements))],
+        diagnostic_callback=events.append,
+    )
+    orientation = next(event for event in events if event["stage"] == "orientation")
+    assert orientation["image_index"] == selected_index
+    assert orientation["direction"] == direction
+    assert len(results) == len(arrangements)
+    assert all(len(lines) == 1 for lines in results)
+    assert recognition.predict.called
+
+
+@pytest.mark.parametrize("widths", [[], [50], [50, 50], [45, 120, 50], [120, 120, 45], [120, 80, 50, 30]])
+def test_unknown_direction_completes_first_passes_but_skips_remaining_models(create_backend, widths):
+    backend, detection, recognition, _ = create_backend(image_batch_size=2)
+    polygons = [
+        create_polygon(20 + group_index * 160, 20 + group_index * 160 + width)
+        for group_index, width in enumerate(widths)
+    ]
     detection.predict.side_effect = [
         [{"dt_polys": polygons}] * 2, [{"dt_polys": polygons}],
     ]
@@ -209,13 +257,11 @@ def test_cycle_direction_is_not_reused(create_backend):
     assert recognition.predict.call_count == 2
 
 
-def test_worker_backends_keep_separate_mapping_and_cycle_state(create_backend):
+def test_worker_backends_keep_independent_cycle_directions(create_backend):
     first_backend, first_detection, _, _ = create_backend()
-    second_backend, second_detection, second_recognition, _ = create_backend(
-        orientation_zero_degree_width_order="ascending"
-    )
+    second_backend, second_detection, second_recognition, _ = create_backend()
 
-    # 两个 Worker 后端使用相反映射，交替处理相同的文字组排列。
+    # 两个 Worker 后端交替处理不同方向的文字组。
     images = [np.zeros((80, 600, 3), dtype=np.uint8)]
     for backend, detection, expected in [
         (first_backend, first_detection, 0),
@@ -223,7 +269,7 @@ def test_worker_backends_keep_separate_mapping_and_cycle_state(create_backend):
         (first_backend, first_detection, 0),
     ]:
         detection.predict.side_effect = [
-            [{"dt_polys": create_direction_polygons()}],
+            [{"dt_polys": create_direction_polygons(expected)}],
             [{"dt_polys": [create_polygon(10, 40)]}],
         ]
         events = []

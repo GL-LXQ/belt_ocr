@@ -1,11 +1,9 @@
-"""验证文字组判向的配置、拒绝条件和稳定选图顺序。"""
+"""验证最宽文字组判向、三组优先和两组兜底的选图规则。"""
 
 from copy import deepcopy
 
 import pytest
-from pydantic import ValidationError
 
-from src.ocr_pipeline.config import OCRConfig
 from src.ocr_pipeline.group_orientation import determine_group_orientation
 
 
@@ -26,16 +24,25 @@ def create_plan(widths, heights=None):
     }
 
 
-@pytest.mark.parametrize("widths", [[100, 60, 30], [100, 60], [120, 100, 60, 30]])
-@pytest.mark.parametrize("width_order", ["descending", "ascending"])
-@pytest.mark.parametrize("reverse", [False, True])
-def test_monotonic_groups_follow_configured_angle(widths, width_order, reverse):
-    widths = list(reversed(widths)) if reverse else widths
+@pytest.mark.parametrize(
+    "widths, direction",
+    [
+        ([120, 50, 45], 0),
+        ([45, 50, 120], 180),
+        ([120, 45, 45], 0),
+        ([45, 45, 120], 180),
+        ([120, 45, 50], 0),
+        ([50, 45, 120], 180),
+    ],
+)
+def test_three_groups_use_widest_position_without_comparing_other_widths(widths, direction):
     plan = create_plan(widths)
     original = deepcopy(plan)
-    report = determine_group_orientation([plan], width_order, 10)
-    actual_order = "ascending" if reverse else "descending"
-    assert report["direction"] == (0 if width_order == actual_order else 180)
+    report = determine_group_orientation([plan])
+    assert report["direction"] == direction
+    assert report["status"] == "reliable"
+    assert report["image_index"] == 0
+    assert report["selected"]["group_count"] == 3
     assert report["selected"]["groups"][0]["height"] == 80
     assert plan == original
 
@@ -45,59 +52,147 @@ def test_monotonic_groups_follow_configured_angle(widths, width_order, reverse):
     [
         ([], "不足两个"),
         ([100], "不足两个"),
-        ([100, 90, 80, 70, 60], "超过四个"),
-        ([100, 99, 30], "宽度差不足"),
-        ([100, 100], "宽度差不足"),
-        ([100, 30, 60], "不是连续"),
-        ([30, 100, 60], "不是连续"),
+        ([120, 100, 60, 30], "数量不是两个或三个"),
+        ([120, 100, 90, 60, 30], "数量不是两个或三个"),
+        ([45, 120, 50], "位于中间"),
+        ([120, 120, 45], "唯一最宽"),
+        ([45, 120, 120], "唯一最宽"),
+        ([120, 45, 120], "唯一最宽"),
+        ([120, 120, 120], "唯一最宽"),
+        ([100, 100], "唯一最宽"),
     ],
 )
-def test_invalid_arrangements_are_rejected(widths, reason):
-    report = determine_group_orientation([create_plan(widths)], "descending", 10)
+def test_unusable_groups_leave_direction_unknown(widths, reason):
+    report = determine_group_orientation([create_plan(widths)])
     assert report["direction"] is None
+    assert report["status"] == "unknown"
+    assert report["image_index"] is None
+    assert report["selected"] is None
     assert reason in report["candidates"][0]["reason"]
 
 
-def test_width_difference_boundary():
-    assert determine_group_orientation([create_plan([40, 30])], "descending", 10)[
-        "direction"
-    ] == 0
-    assert determine_group_orientation([create_plan([39.9, 30])], "descending", 10)[
-        "direction"
-    ] is None
+def test_no_images_leave_direction_unknown():
+    report = determine_group_orientation([])
+    assert report["direction"] is None
+    assert report["status"] == "unknown"
+    assert report["candidates"] == []
 
 
-@pytest.mark.parametrize(
-    "plans, selected_index",
-    [
-        ([create_plan([100, 60]), create_plan([100, 60, 30])], 1),
-        ([create_plan([100, 60], [80, 85]), create_plan([100, 60], [80, 81])], 1),
-        ([create_plan([100, 90, 30]), create_plan([100, 60, 30])], 1),
-        ([create_plan([100, 60]), create_plan([100, 60])], 0),
-        ([create_plan([100, 60], [80, 81]), create_plan([100, 30], [80, 82])], 0),
-        ([create_plan([100, 99, 30]), create_plan([60, 30])], 1),
-        ([create_plan([100, 60, 80]), create_plan([60, 30])], 1),
-        ([create_plan([100, 90, 80, 70, 60]), create_plan([60, 30])], 1),
-    ],
-)
-def test_selection_uses_count_height_minimum_gap_and_original_order(
-    plans, selected_index
-):
-    report = determine_group_orientation(plans, "descending", 10)
-    assert report["image_index"] == selected_index
+def test_three_group_selection_uses_overall_height_difference():
+    plans = [
+        create_plan([120, 50, 45], [80, 85, 84]),
+        create_plan([45, 50, 120], [80, 81, 80]),
+        create_plan([120, 50, 45], [80, 82, 80]),
+    ]
+    report = determine_group_orientation(plans)
+    assert report["image_index"] == 1
+    assert report["direction"] == 180
+    assert report["selected"]["height_difference"] == 1
+
+
+def test_three_group_height_tie_uses_original_order_without_width_tiebreaker():
+    plans = [
+        create_plan([120, 119, 45], [80, 82, 81]),
+        create_plan([45, 60, 200], [82, 80, 81]),
+    ]
+    report = determine_group_orientation(plans)
+    assert report["image_index"] == 0
     assert report["direction"] == 0
 
 
+@pytest.mark.parametrize("unusable_widths", [[45, 120, 50], [120, 45, 120], [120, 120, 45]])
+def test_unusable_three_group_candidate_skips_to_next_three_group_image(unusable_widths):
+    plans = [
+        create_plan([120, 45]),
+        create_plan(unusable_widths),
+        create_plan([50, 45, 120], [80, 82, 81]),
+    ]
+    report = determine_group_orientation(plans)
+    assert report["image_index"] == 2
+    assert report["direction"] == 180
+    assert report["selected"]["group_count"] == 3
+
+
+def test_usable_three_group_image_precedes_better_two_group_image():
+    plans = [
+        create_plan([120, 45]),
+        create_plan([50, 45, 120], [80, 90, 85]),
+    ]
+    report = determine_group_orientation(plans)
+    assert report["image_index"] == 1
+    assert report["direction"] == 180
+
+
 @pytest.mark.parametrize(
-    "parameters",
-    [
-        {"orientation_zero_degree_width_order": "invalid"},
-        {"orientation_min_width_difference_px": 0},
-        {"orientation_min_width_difference_px": -1},
-        {"orientation_min_width_difference_px": float("nan")},
-        {"orientation_min_width_difference_px": float("inf")},
-    ],
+    "widths, direction",
+    [([40, 30], 0), ([30, 40], 180), ([30.5, 30], 0), ([30, 30.5], 180)],
 )
-def test_invalid_orientation_configuration_is_rejected(parameters):
-    with pytest.raises(ValidationError):
-        OCRConfig(**parameters)
+def test_two_groups_use_wider_position_without_minimum_difference(widths, direction):
+    report = determine_group_orientation([create_plan(widths)])
+    assert report["direction"] == direction
+    assert report["selected"]["group_count"] == 2
+    assert report["selected"]["width_difference"] == abs(widths[0] - widths[1])
+
+
+def test_two_group_selection_prefers_height_difference_before_width_difference():
+    plans = [
+        create_plan([200, 30], [80, 85]),
+        create_plan([30, 31], [80, 81]),
+    ]
+    report = determine_group_orientation(plans)
+    assert report["image_index"] == 1
+    assert report["direction"] == 180
+
+
+def test_two_group_height_tie_prefers_larger_width_difference():
+    plans = [
+        create_plan([120, 110], [80, 82]),
+        create_plan([45, 120], [82, 80]),
+    ]
+    report = determine_group_orientation(plans)
+    assert report["image_index"] == 1
+    assert report["direction"] == 180
+
+
+def test_two_group_height_and_width_tie_use_original_order():
+    plans = [
+        create_plan([120, 45], [80, 82]),
+        create_plan([45, 120], [82, 80]),
+    ]
+    report = determine_group_orientation(plans)
+    assert report["image_index"] == 0
+    assert report["direction"] == 0
+
+
+def test_equal_two_group_widths_skip_to_next_candidate():
+    plans = [
+        create_plan([120, 120]),
+        create_plan([45, 50], [80, 81]),
+    ]
+    report = determine_group_orientation(plans)
+    assert report["image_index"] == 1
+    assert report["direction"] == 180
+
+
+def test_two_group_fallback_starts_only_after_all_three_group_images_are_unusable():
+    plans = [
+        create_plan([120, 50]),
+        create_plan([45, 120, 50]),
+        create_plan([120, 120, 45]),
+    ]
+    report = determine_group_orientation(plans)
+    assert report["image_index"] == 0
+    assert report["direction"] == 0
+    assert [candidate["group_count"] for candidate in report["candidates"]] == [3, 3, 2]
+    assert all(candidate["reason"] for candidate in report["candidates"][:2])
+
+
+def test_group_positions_are_sorted_without_changing_initial_or_crop_groups():
+    plan = create_plan([120, 45, 50])
+    plan["initial_groups"].reverse()
+    plan["crop_groups"] = create_plan([45, 50, 120])["initial_groups"]
+    original = deepcopy(plan)
+    report = determine_group_orientation([plan])
+    assert report["direction"] == 0
+    assert [group["width"] for group in report["selected"]["groups"]] == [120, 45, 50]
+    assert plan == original
