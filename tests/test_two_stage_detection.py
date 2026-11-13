@@ -91,7 +91,7 @@ def test_all_first_passes_precede_rotated_second_pass_and_recognition(create_bac
         create_polygon(left, left + width)
         for left, width in zip((60, 220, 380), widths)
     ]
-    second_polygons = [create_polygon(10, 45, 10, 30), create_polygon(60, 90, 40, 60)]
+    second_polygons = [create_polygon(10, 45, 210, 225), create_polygon(60, 90, 225, 240)]
     detection.predict.side_effect = [
         [{"dt_polys": first_polygons}] * 2,
         [{"dt_polys": first_polygons}],
@@ -113,11 +113,15 @@ def test_all_first_passes_precede_rotated_second_pass_and_recognition(create_bac
     for image, call in zip(images, calls[2:]):
         plan = backend._plan_detection_crops(first_polygons, image.shape[1])
         crop = plan["crops"][0]
-        cropped, inverse, _ = prepare_second_detection_image(
+        cropped, inverse, preprocessing = prepare_second_detection_image(
             image, first_polygons, crop["crop_x1"], crop["crop_x2"], direction
         )
         np.testing.assert_array_equal(call.kwargs["input"][0], cropped)
-        assert not cropped[-32:].any()
+        assert cropped.shape[0] % 32 == 0
+        assert cropped.shape[1] == crop["crop_x2"] - crop["crop_x1"]
+        assert preprocessing["vertical_margin_px"] == 200
+        assert not cropped[:preprocessing["top_padding_px"]].any()
+        assert not cropped[-preprocessing["bottom_padding_px"]:].any()
         crops.append((cropped, inverse))
     assert [event["stage"] for event in events].index("orientation") < next(
         index for index, event in enumerate(events)

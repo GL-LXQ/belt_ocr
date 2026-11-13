@@ -779,7 +779,7 @@ class PaddleOCRBackend:
                     image, first_polygons, crop["crop_x1"], crop["crop_x2"], direction
                 )
 
-                # 在扶正、少量裁剪和底部补边后的图片中重新检测。
+                # 在方向校正、上下背景调整后的图片中重新检测。
                 crop_polygons = self._detect_polygons(
                     [detection_image],
                     diagnostic_callback=diagnostic_callback,

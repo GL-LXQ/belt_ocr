@@ -31,15 +31,20 @@ class RecordingModels:
         self.detection_calls.append((input, batch_size))
         if len(self.detection_calls) == self.fail_at:
             raise RuntimeError("模拟 DET 失败")
-        return [
-            {
-                "dt_polys": self.polygons.get(
-                    int(image[0, 0, 0]),
-                    [create_polygon(40, 100), create_polygon(140, 180)],
-                ),
-            }
-            for image in input
-        ]
+
+        # 从真实像素行读取图片编号，跳过顶部黑色补边。
+        results = []
+        for image in input:
+            source_top = int(np.flatnonzero(image[:, 0, 0])[0])
+            identifier = int(image[source_top, 0, 0])
+            polygons = self.polygons.get(identifier, [create_polygon(40, 100), create_polygon(140, 180)])
+
+            # 将模拟框平移到补边后的实际图片区域。
+            offset = np.array([0, source_top], dtype=np.float32)
+            results.append({
+                "dt_polys": [polygon + offset for polygon in polygons],
+            })
+        return results
 
     def recognize(self, *, input, batch_size):
         self.recognition_calls.append((input, batch_size))
@@ -137,18 +142,24 @@ def test_debug_saves_corrected_crops_and_original_coordinate_results(debug_cycle
         np.testing.assert_array_equal(saved_input, expected)
         assert crop["preprocessing"] == preprocessing
         assert [crop["width"], crop["height"]] == [expected.shape[1], expected.shape[0]]
-        assert not saved_input[-32:].any()
+        assert saved_input.shape[0] % 32 == 0
+        assert saved_input.shape[1] == crop["crop_x2"] - crop["crop_x1"]
+        assert preprocessing["vertical_margin_px"] == 200
+        assert not saved_input[:preprocessing["top_padding_px"]].any()
+        assert not saved_input[-preprocessing["bottom_padding_px"]:].any()
 
         # 检测框叠加在实际第二次 DET 输入上。
         expected_overlay = saved_input.copy()
-        for polygon in polygons:
+        offset = np.array([0, preprocessing["top_padding_px"]], dtype=np.float32)
+        second_polygons = [polygon + offset for polygon in polygons]
+        for polygon in second_polygons:
             cv2.polylines(expected_overlay, [polygon.astype(np.int32)], True, (0, 0, 255), 1)
         saved_overlay = debug.read_image(directory / crop["detection_image"])
         np.testing.assert_array_equal(saved_overlay, expected_overlay)
 
         # 第二次 DET 的框还原到原图。
         expected_boxes = []
-        for polygon in polygons:
+        for polygon in second_polygons:
             restored = cv2.transform(polygon[None], inverse)[0]
             if direction == 180:
                 restored = restored[[2, 3, 0, 1]]

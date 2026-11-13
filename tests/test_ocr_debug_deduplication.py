@@ -98,7 +98,7 @@ def test_partial_deduplication_keeps_image_in_text_results(
                 create_polygon(600, 620),
             ]
             if len(arguments["input"]) == 2
-            else [create_polygon(10, 30)]
+            else [create_polygon(10, 30, 210, 240)]
         )
         return [{"dt_polys": polygons} for image in arguments["input"]]
 
