@@ -625,13 +625,21 @@ class CycleDisplacementFilter:
         self.baseline_std = landmark_std
         self.baseline_shape = downsampled_shape
 
-    def evaluate_frame(self, image: np.ndarray, *, cycle_id: str = "", frame_id: str = "") -> DisplacementFilterResult:
+    def evaluate_frame(
+        self,
+        image: np.ndarray,
+        *,
+        cycle_id: str = "",
+        frame_id: str = "",
+        debug_details: dict | None = None,
+    ) -> DisplacementFilterResult:
         """计算当前帧相对上一合格帧的向右位移并给出保留或丢弃决策。
 
         Args:
             image: 已完成基础初筛的 ROI 灰度或 BGR 图像。
             cycle_id: 当前帧所属周期编号，用于日志追踪。
             frame_id: 当前帧编号，用于日志追踪。
+            debug_details: 可选调试容器，写入本次实际计算的下采样坐标和对比度。
 
         Returns:
             DisplacementFilterResult(...)  # 单帧位移过滤指标与决策
@@ -674,6 +682,28 @@ class CycleDisplacementFilter:
         current_std = float(np.std(current_landmark))
 
         with self._lock:
+            # 记录匹配前的基准区域和当前参考区域。
+            if debug_details is not None:
+                baseline_box = None
+                if self.baseline_landmark is not None:
+                    baseline_box = [
+                        self.baseline_left,
+                        self.baseline_top,
+                        self.baseline_left + self.baseline_landmark.shape[1],
+                        self.baseline_bottom,
+                    ]
+                debug_details.update({
+                    "downsampled_size": [downsampled_width, downsampled_height],
+                    "effective_factor": effective_factor,
+                    "reference_box": [left, top, right, bottom],
+                    "baseline_box": baseline_box,
+                    "baseline_size": list(reversed(self.baseline_shape)) if self.baseline_shape is not None else None,
+                    "baseline_std": self.baseline_std if baseline_box is not None else None,
+                    "current_std": current_std,
+                    "search_box": None,
+                    "match_box": None,
+                })
+
             # 本周期首帧无条件入库并缓存为初始路标基准。
             if self.baseline_landmark is None or self.baseline_shape != downsampled.shape:
                 self._update_baseline(current_landmark, left, top, bottom, current_std, downsampled.shape)
@@ -733,6 +763,18 @@ class CycleDisplacementFilter:
             match_score = float(max_value)
             shift_x = float((max_location[0] - self.baseline_left) * effective_factor)
             reported_std = self.baseline_std
+
+            # 记录本次搜索区域和最佳匹配位置。
+            if debug_details is not None:
+                match_left, match_top = max_location
+                match_top += search_top
+                debug_details["search_box"] = [0, search_top, downsampled_width, search_bottom]
+                debug_details["match_box"] = [
+                    match_left,
+                    match_top,
+                    match_left + self.baseline_landmark.shape[1],
+                    match_top + self.baseline_landmark.shape[0],
+                ]
 
             # 匹配相似度低于阈值时视为旧文字已移出画面，放行并更新基准。
             if match_score < self.config.min_match_score:

@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>位移过滤逐帧调试</title>
+  <style>
+    :root { color-scheme: light dark; font-family: "Microsoft YaHei", system-ui, sans-serif; }
+    body { margin: 0; background: light-dark(#f4f6f8, #16191d); color: light-dark(#202a35, #e5eaf0); }
+    main { max-width: 1320px; margin: auto; padding: 24px; }
+    h1 { margin: 0 0 12px; font-size: 24px; }
+    p { margin: 8px 0; }
+    .toolbar, .metrics { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 16px 0; }
+    button, select { padding: 10px 12px; font: inherit; }
+    select { max-width: 100%; min-width: 0; }
+    .metrics > div { padding: 12px 16px; background: light-dark(#ffffff, #222830); border-radius: 8px; }
+    .label { color: light-dark(#536171, #b3bdca); font-size: 14px; }
+    strong, code { font-variant-numeric: tabular-nums; }
+    img { display: block; max-width: 100%; height: auto; }
+    .frame-name, .baseline, pre { overflow-wrap: anywhere; }
+    .baseline { line-height: 1.8; }
+    details { margin-top: 20px; }
+    summary { cursor: pointer; padding: 8px 0; }
+    pre { white-space: pre-wrap; font-size: 13px; }
+    a { color: light-dark(#145fa3, #8ac3ff); }
+    @media (max-width: 600px) { main { padding: 14px; } select { width: 100%; } }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>位移过滤逐帧调试</h1>
+    <p id="summary" class="label"></p>
+    <p class="label">蓝框：固定参考区域；黄框：最佳匹配区域；灰框：搜索范围。图片按同一个周期连续回放。</p>
+    <div class="toolbar" aria-label="逐帧浏览">
+      <button id="previous" type="button">上一张</button>
+      <span id="position"></span>
+      <button id="next" type="button">下一张</button>
+      <select id="frame-picker" aria-label="选择图片"></select>
+    </div>
+    <p id="current-name" class="frame-name"></p>
+    <p id="roi-description" class="label"></p>
+    <div class="metrics" aria-live="polite">
+      <div><div class="label" id="shift-label">水平位移</div><strong id="shift"></strong></div>
+      <div><div class="label">匹配分数</div><strong id="score"></strong></div>
+      <div><div class="label">处理结果</div><strong id="decision"></strong></div>
+    </div>
+    <p id="reason"></p>
+    <div class="baseline"><span class="label">本次使用基准：</span><code id="baseline-before"></code></div>
+    <div class="baseline"><span class="label">下一张使用基准：</span><code id="baseline-after"></code></div>
+    <div class="baseline"><span class="label">当前固定参考区：</span><code id="reference-position"></code></div>
+    <div class="baseline"><span class="label">最佳匹配区域：</span><code id="match-position"></code></div>
+    <p class="label" id="base-filters"></p>
+    <p><a id="full-image" target="_blank" rel="noopener">查看原尺寸对照图</a></p>
+    <img id="comparison" alt="当前帧与基准帧的参考区域、搜索范围、最佳匹配位置和位移箭头">
+    <details>
+      <summary>实际计算坐标与完整初筛数据</summary>
+      <p class="label">debug 中区域为下采样图的 [left, top, right, bottom)，图上框线按 ROI 尺寸还原。displacement.landmark_box 是直接按原图比例取整的区域，实际匹配使用 debug 坐标；水平位移单位为原始 ROI 像素。</p>
+      <pre id="details"></pre>
+    </details>
+  </main>
+  <script id="report-data" type="application/json">__REPORT_DATA__</script>
+  <script>
+    const report = JSON.parse(document.getElementById('report-data').textContent);
+    const getField = id => document.getElementById(id);
+    const picker = getField('frame-picker');
+    let frameIndex = 0;
+
+    // 按回放顺序建立逐帧选择项。
+    report.frames.forEach((frame, index) => {
+      const option = document.createElement('option');
+      option.value = index;
+      option.textContent = `${frame.index} · ${frame.retained ? '保留' : '过滤'} · ${frame.image_name}`;
+      picker.append(option);
+    });
+    getField('summary').textContent = `共 ${report.summary.image_count} 张，保留 ${report.summary.retained_count} 张。`;
+
+    // 将本次计算区域还原为当前 ROI 中的坐标。
+    function formatRoiBox(box, frame) {
+      if (box == null) return '未执行匹配或尚未建立参考区';
+      const size = frame.debug.downsampled_size;
+      const coordinates = box.map((coordinate, index) =>
+        Number((coordinate * frame.roi_size[index % 2] / size[index % 2]).toFixed(2))
+      );
+      return `左上角 (${coordinates[0]}, ${coordinates[1]}) px；右下边界 (${coordinates[2]}, ${coordinates[3]}) px`;
+    }
+
+    // 展示本帧的真实计算指标及处理前后的基准。
+    function render() {
+      const frame = report.frames[frameIndex];
+      const displacement = frame.displacement;
+      const shift = displacement && displacement.shift_x;
+      const score = displacement && displacement.match_score;
+      getField('position').textContent = `${frameIndex + 1} / ${report.frames.length}`;
+      getField('previous').disabled = frameIndex === 0;
+      getField('next').disabled = frameIndex === report.frames.length - 1;
+      picker.value = frameIndex;
+      getField('current-name').textContent = frame.image_name;
+      getField('roi-description').textContent = `下图为 ROI：原图起点 (${frame.roi_offset[0]}, ${frame.roi_offset[1]}) px，尺寸 ${frame.roi_size[0]} × ${frame.roi_size[1]} px`;
+
+      // 区分有效位移、低分候选值和未执行匹配。
+      getField('shift-label').textContent = frame.decision === 'keep_low_score' ? '候选水平位移（匹配不可靠）' : '水平位移';
+      getField('shift').textContent = shift == null ? '未计算' : `${shift > 0 ? '+' : ''}${shift.toFixed(1)} px`;
+      getField('score').textContent = score == null ? '未计算' : score.toFixed(4);
+      getField('decision').textContent = frame.retained ? '保留' : '过滤';
+      getField('reason').textContent = frame.reason;
+
+      // 显示处理前后的基准和实际计算区域。
+      getField('baseline-before').textContent = frame.baseline_before || '尚未建立';
+      getField('baseline-after').textContent = `${frame.baseline_after || '尚未建立'}（${frame.baseline_updated ? '已更新，取当前帧蓝框区域' : '保持不变'}）`;
+      getField('reference-position').textContent = formatRoiBox(frame.debug.reference_box, frame);
+      getField('match-position').textContent = formatRoiBox(frame.debug.match_box, frame);
+
+      // 同步前置初筛状态、对照图和完整调试数据。
+      const edge = frame.edge === null ? '未执行' : frame.edge.excluded ? '过滤' : '通过';
+      getField('base-filters').textContent = `无字过滤：${frame.no_text.excluded ? '过滤' : '通过'}；边缘过滤：${edge}；位移阈值：${report.displacement_config.min_shift_px} px；匹配阈值：${report.displacement_config.min_match_score}`;
+      getField('comparison').src = frame.comparison_image;
+      getField('full-image').href = frame.comparison_image;
+      getField('details').textContent = JSON.stringify(frame, null, 2);
+    }
+
+    // 通过按钮、下拉框及左右方向键切换图片。
+    getField('previous').addEventListener('click', () => { frameIndex -= 1; render(); });
+    getField('next').addEventListener('click', () => { frameIndex += 1; render(); });
+    picker.addEventListener('change', () => { frameIndex = Number(picker.value); render(); });
+    document.addEventListener('keydown', event => {
+      if (event.target.tagName === 'SELECT') return;
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      event.preventDefault();
+      frameIndex = Math.max(0, Math.min(report.frames.length - 1, frameIndex + (event.key === 'ArrowRight' ? 1 : -1)));
+      render();
+    });
+    render();
+  </script>
+</body>
+</html>
