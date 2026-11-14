@@ -78,10 +78,26 @@ def simulated_frame_source(monkeypatch):
         MV_CC_GetImageBuffer=Mock(side_effect=receive_image_buffer),
         MV_CC_FreeImageBuffer=Mock(return_value=errors.MV_OK),
         MV_CC_StopGrabbing=Mock(return_value=errors.MV_OK),
+        MV_CC_SetBoolValue=Mock(return_value=errors.MV_OK),
     )
+    source.frame_rate_fps = 100.0
+
+    # 保留真实帧率封装，模拟设备参数读写和范围。
+    def read_frame_rate(name, parameter):
+        parameter.fCurValue = source.frame_rate_fps
+        parameter.fMin = 1.0
+        parameter.fMax = 1000.0
+        return errors.MV_OK
+
+    def write_frame_rate(name, value):
+        source.frame_rate_fps = value
+        return errors.MV_OK
+
+    source.handle.MV_CC_GetFloatValue = Mock(side_effect=read_frame_rate)
+    source.handle.MV_CC_SetFloatValue = Mock(side_effect=write_frame_rate)
     binding = SimpleNamespace(
         errors=errors,
-        parameters=SimpleNamespace(MV_FRAME_OUT=SimpleNamespace),
+        parameters=SimpleNamespace(MV_FRAME_OUT=SimpleNamespace, MVCC_FLOATVALUE=SimpleNamespace),
     )
     source.camera = MvsCamera(binding, source.handle, "CAM1")
     return source

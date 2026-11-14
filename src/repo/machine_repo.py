@@ -1,5 +1,6 @@
 """封装 machine 表的数据库操作。"""
 
+import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -211,6 +212,52 @@ class MachineRepo:
             # 返回受影响行数。
             return cursor.rowcount
 
+    def get_frame_rate_schedule(self, machine_id: int) -> dict | None:
+        """读取指定机器的时间表，尚未配置时返回空列表。
+
+        Args:
+            machine_id: 未删除的机器编号。
+
+        Returns:
+            包含 machine_id、machine_name、schedule 的字典；机器不存在时返回 None。
+        """
+        # 一次读取机器身份和独立保存的时间表。
+        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
+            row = connection.execute(
+                "SELECT machine.id, machine.machine_name, schedule.steps_json FROM machine "
+                "LEFT JOIN machine_frame_rate_schedule AS schedule ON schedule.machine_id = machine.id "
+                "WHERE machine.id = ? AND machine.is_deleted = 0",
+                (machine_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "machine_id": row[0],
+            "machine_name": row[1],
+            "schedule": json.loads(row[2]) if row[2] is not None else [],
+        }
+
+    def save_frame_rate_schedule(self, machine_id: int, schedule: list[dict]) -> int:
+        """在单个事务中保存整张时间表，不修改其他机器字段。
+
+        Args:
+            machine_id: 未删除的机器编号。
+            schedule: 已通过业务校验的完整时间表。
+
+        Returns:
+            写入行数；机器不存在时返回零。
+        """
+        # 以机器编号为键替换整张时间表。
+        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection, connection:
+            cursor = connection.execute(
+                "INSERT INTO machine_frame_rate_schedule (machine_id, steps_json) "
+                "SELECT id, ? FROM machine WHERE id = ? AND is_deleted = 0 "
+                "ON CONFLICT(machine_id) DO UPDATE SET steps_json = excluded.steps_json, "
+                "updated_at = CURRENT_TIMESTAMP",
+                (json.dumps(schedule, ensure_ascii=False, allow_nan=False), machine_id),
+            )
+            return cursor.rowcount
+
     @staticmethod
     def create_table(connection: sqlite3.Connection) -> None:
         """创建机器表和只约束未删除记录的唯一索引，保留已有记录。
@@ -235,6 +282,15 @@ class MachineRepo:
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, -- 修改时间，UTC，保存修改时由写入方更新
                 remark TEXT -- 机器备注，可为空
             );
+        """)
+
+        # 独立保存每台机器的时间表，已有机器保持未配置状态。
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS machine_frame_rate_schedule (
+                machine_id INTEGER PRIMARY KEY REFERENCES machine(id), -- 所属机器编号
+                steps_json TEXT NOT NULL, -- 完整时间表
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP -- UTC 修改时间
+            )
         """)
 
         # 机器名称、相机和频率仪序列号只在未删除记录中保持唯一。

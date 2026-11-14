@@ -54,11 +54,15 @@ async def delayed_runtime(tmp_path, monkeypatch):
 
     # 登记三台机器，建立本次监测共用的采集线程池。
     for machine_number in range(1, 4):
-        runtime.database.machine_repo.insert(
+        machine_id = runtime.database.machine_repo.insert(
             f"测试机器{machine_number}",
             f"CAM{machine_number}",
             f"FREQ{machine_number}",
         )
+        runtime.database.machine_repo.save_frame_rate_schedule(machine_id, [{
+            "after_ms": 0,
+            "fps": 100,
+        }])
     runtime.initialize_machines()
 
     # 延迟结束前调用 SDK 启动取流即使测试失败。
@@ -72,6 +76,8 @@ async def delayed_runtime(tmp_path, monkeypatch):
             abnormal_image_count=0,
             start_grabbing=Mock(side_effect=AssertionError("不应启动取流")),
             stop_grabbing=Mock(),
+            prepare_frame_rate_schedule=Mock(return_value=100.0),
+            set_frame_rate=Mock(side_effect=lambda target_fps: target_fps),
         )
         machine.initialized = True
 

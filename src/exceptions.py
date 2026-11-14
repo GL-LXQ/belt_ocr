@@ -6,6 +6,30 @@ class MvsError(RuntimeError):
     """记录 SDK 操作失败。"""
 
 
+class FrameRateControlError(MvsError):
+    """记录帧率控制失败的阶段、目标值和 SDK 错误码。"""
+
+    def __init__(self, message: str, phase: str, target_fps: float | None = None, error_code: int | None = None):
+        """保存本次帧率控制错误。
+
+        Args:
+            message: 具体失败说明。
+            phase: 失败的控制阶段。
+            target_fps: 当前操作的目标帧率。
+            error_code: SDK 返回码，配置校验失败时为空。
+
+        Returns:
+            无返回值，异常文本包含控制阶段和原始错误。
+        """
+        self.phase = phase
+        self.target_fps = target_fps
+        self.error_code = error_code
+        error_message = f"帧率控制失败，阶段：{phase}，目标：{target_fps} FPS，{message}"
+        if error_code is not None:
+            error_message += f"，SDK 错误码：0x{error_code:08X}"
+        super().__init__(error_message)
+
+
 class OcrProcessError(RuntimeError):
     """携带共享 OCR 故障及所属请求。"""
 

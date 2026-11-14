@@ -482,6 +482,9 @@ onActivated(() => {
               /></ElIcon>
               <h2>{{ card.group.name }}</h2>
             </div>
+            <p v-if="card.group.name === '相机采集'" class="configuration-rate-note">
+              公共帧率仅用于连接初始化。每轮拍摄使用机器页面中为各台机器设置的“帧率时间表”。
+            </p>
             <!-- 按卡片布局展示参数字段。 -->
             <template v-if="card.type === 'parameters'">
               <div
@@ -790,6 +793,11 @@ onActivated(() => {
 .configuration-heading h2 {
   font-size: 14px;
   font-weight: 600;
+}
+.configuration-rate-note {
+  margin: 0 0 18px;
+  color: var(--text-secondary);
+  line-height: 1.7;
 }
 .config-icon {
   width: 32px;

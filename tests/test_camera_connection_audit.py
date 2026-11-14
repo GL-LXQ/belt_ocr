@@ -15,7 +15,7 @@ from src.api.abnormal_event_routes import create_abnormal_event_router
 from src.config_util import AppConfig
 from src.database import initialize_database_schema
 from src.enums import AbnormalHandlingStatus
-from src.exceptions import MvsError, OcrProcessError
+from src.exceptions import MachineServiceError, MvsError, OcrProcessError
 from src.modbus_client import ModbusClient
 from src.repo.machine_repo import MachineRepo
 from src.runtime import system_runtime as system_runtime_module
@@ -265,7 +265,11 @@ def camera_environment(tmp_path, monkeypatch):
     # 在机器表登记四台已启用机器。
     repository = MachineRepo(configuration.database_path)
     for number in range(1, 5):
-        repository.insert(f"测试机器{number}", f"CAM{number}", f"FREQ{number}")
+        machine_id = repository.insert(f"测试机器{number}", f"CAM{number}", f"FREQ{number}")
+        repository.save_frame_rate_schedule(machine_id, [{
+            "after_ms": 0,
+            "fps": 100,
+        }])
 
     # 替换外部设备依赖，保留真实机器和数据库流程。
     camera_sdk = FakeCameraSdk()
@@ -275,6 +279,22 @@ def camera_environment(tmp_path, monkeypatch):
         system_runtime_module, "load_mvs_sdk", lambda *arguments: camera_sdk
     )
     return configuration, camera_sdk
+
+
+@pytest.mark.asyncio
+async def test_missing_machine_schedule_rejects_monitoring_before_opening_devices(camera_environment):
+    """任一启用机器缺少时间表时，指出机器并拒绝整个监测启动。"""
+    configuration, camera_sdk = camera_environment
+    repository = MachineRepo(configuration.database_path)
+    repository.save_frame_rate_schedule(2, [])
+    runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
+    try:
+        with pytest.raises(MachineServiceError, match="测试机器2.*帧率时间表"):
+            await runtime.start()
+        assert not runtime.accepting_signals
+        assert camera_sdk.opened_serials == []
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio

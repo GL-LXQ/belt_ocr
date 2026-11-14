@@ -3,6 +3,7 @@
 import ctypes
 import importlib
 import logging
+import math
 import os
 import sys
 import threading
@@ -13,12 +14,39 @@ from types import SimpleNamespace
 
 import numpy as np
 from numpy.typing import NDArray
-from src.exceptions import MvsError
+from src.exceptions import FrameRateControlError, MvsError
+from src.frame_rate_schedule import FrameRateStep
 
 
 PIXEL_TYPE_MONO8 = 0x01080001
 MVS_BINDING_RELATIVE_PATH = Path("Samples/Python/MvImport/MvCameraControl_class.py")
 logger = logging.getLogger(__name__)
+
+# 将参数访问失败与设备、传输故障分开处理。
+FRAME_RATE_PARAMETER_ERROR_CODES = frozenset({
+    0x80000001,  # 不支持的功能
+    0x80000003,  # 当前调用顺序不支持
+    0x80000004,  # 参数错误
+    0x80000041,  # 设备未实现命令
+    0x80000042,  # 设备参数无效或超范围
+    0x80000043,  # 设备参数地址不存在
+    0x80000044,  # 设备寄存器只读
+    0x80000045,  # 设备寄存器地址未对齐
+    0x80000046,  # 设备寄存器访问被拒绝
+    0x80000047,  # 设备当前正忙
+    0x8000004B,  # 设备拒绝参数
+    0x8000004C,  # 当前配置不允许操作
+    0x80000101,  # GenICam 参数非法
+    0x80000102,  # GenICam 参数超范围
+    0x80000103,  # GenICam 属性错误
+    0x80000106,  # GenICam 节点访问条件不满足
+    0x80000109,  # GenICam 节点不存在
+    0x8000010A,  # GenICam 节点校验失败
+    0x80000200,  # 设备不支持命令
+    0x80000201,  # 设备参数地址不存在
+    0x80000202,  # 设备参数地址不可写
+    0x80000203,  # 设备参数访问被拒绝
+})
 
 
 @dataclass(frozen=True)
@@ -147,6 +175,74 @@ class MvsCamera:
             width,
             height,
         )
+
+    def _check_frame_rate_result(self, return_code: int, phase: str, target_fps: float | None = None) -> None:
+        """检查帧率操作返回码，并标记设备故障。"""
+        if return_code == self.binding.errors.MV_OK:
+            return
+
+        # 将设备或通信错误标记为相机故障。
+        if return_code not in FRAME_RATE_PARAMETER_ERROR_CODES:
+            self.faulted = True
+        raise FrameRateControlError("相机未接受操作", phase, target_fps, return_code)
+
+    def prepare_frame_rate_schedule(self, schedule: tuple[FrameRateStep, ...]) -> float:
+        """读取设备范围、校验全部档位，并在取流前恢复首档帧率。
+
+        Args:
+            schedule: 本轮独立、已通过保存校验的非空时间表。
+
+        Returns:
+            相机读回的首档帧率；越界或 SDK 失败时不启动本轮取流。
+        """
+        # 读取相机允许设置的帧率范围。
+        frame_rate_limits = self.binding.parameters.MVCC_FLOATVALUE()
+        return_code = self.handle.MV_CC_GetFloatValue("AcquisitionFrameRate", frame_rate_limits)
+        self._check_frame_rate_result(return_code, "读取允许范围", schedule[0].fps)
+
+        # 检查所有档位是否在允许范围内。
+        for step_number, step in enumerate(schedule, start=1):
+            if not frame_rate_limits.fMin <= step.fps <= frame_rate_limits.fMax:
+                raise FrameRateControlError(
+                    f"第 {step_number} 档超出允许范围 [{frame_rate_limits.fMin:g}, {frame_rate_limits.fMax:g}] FPS",
+                    "校验全部档位",
+                    step.fps,
+                )
+
+        # 开启相机的帧率控制。
+        return_code = self.handle.MV_CC_SetBoolValue("AcquisitionFrameRateEnable", True)
+        self._check_frame_rate_result(return_code, "开启帧率控制", schedule[0].fps)
+
+        # 设置本轮的第一档帧率。
+        return self.set_frame_rate(schedule[0].fps, phase="恢复首档")
+
+    def set_frame_rate(self, target_fps: float, *, phase: str = "切换档位") -> float:
+        """写入目标帧率并核对设备读回值，不停止或重新启动取流。
+
+        Args:
+            target_fps: 已通过本轮设备范围检查的目标帧率。
+            phase: 记录到错误信息中的控制阶段。
+
+        Returns:
+            设备接受的帧率，允许正常浮点精度差异。
+        """
+        # 写入本轮当前档位的目标值。
+        return_code = self.handle.MV_CC_SetFloatValue("AcquisitionFrameRate", target_fps)
+        self._check_frame_rate_result(return_code, phase, target_fps)
+
+        # 读回相机接受的帧率设置值。
+        frame_rate_parameter = self.binding.parameters.MVCC_FLOATVALUE()
+        return_code = self.handle.MV_CC_GetFloatValue("AcquisitionFrameRate", frame_rate_parameter)
+        self._check_frame_rate_result(return_code, f"{phase}后读回", target_fps)
+        accepted_fps = float(frame_rate_parameter.fCurValue)
+
+        # 检查读回值是否与目标帧率一致。
+        if not math.isclose(accepted_fps, target_fps, rel_tol=1e-6, abs_tol=1e-6):
+            raise FrameRateControlError(f"读回值不一致，设备读回 {accepted_fps:g} FPS", phase, target_fps)
+
+        # 记录确认后的帧率设置值。
+        logger.info("相机帧率已确认，序列号：%s，目标：%g FPS，读回：%g FPS", self.serial, target_fps, accepted_fps)
+        return accepted_fps
 
     def start_grabbing(self) -> None:
         """启动本轮连续取流并清理历史缓存。

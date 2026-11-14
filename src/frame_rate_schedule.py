@@ -1,0 +1,57 @@
+"""定义每台机器的分段帧率时间表和保存校验。"""
+
+import math
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class FrameRateStep:
+    """保存从本轮相机就绪开始计算的生效时间和目标帧率。"""
+
+    after_ms: int
+    fps: float
+
+
+def parse_frame_rate_schedule(schedule: list[dict]) -> tuple[FrameRateStep, ...]:
+    """校验时间表并生成不可修改的本轮配置。
+
+    Args:
+        schedule: 按生效顺序填写的 after_ms、fps 列表。
+
+    Returns:
+        时间严格递增、帧率不下降的档位元组；非法输入抛出 ValueError。
+    """
+    # 检查时间表是否为空。
+    if not isinstance(schedule, list) or not schedule:
+        raise ValueError("请至少配置一档拍摄帧率，第一档从 0 毫秒开始。")
+    frame_rate_steps = []
+    for step_number, step_data in enumerate(schedule, start=1):
+        # 检查当前档位的字段。
+        if not isinstance(step_data, dict) or set(step_data) != {"after_ms", "fps"}:
+            raise ValueError(f"第 {step_number} 档必须包含生效时间 after_ms 和帧率 fps。")
+
+        # 生效时间使用非负整数毫秒，首档必须从零开始。
+        after_ms = step_data["after_ms"]
+        fps = step_data["fps"]
+        if type(after_ms) is not int or after_ms < 0:
+            raise ValueError(f"第 {step_number} 档生效时间必须是非负整数毫秒。")
+        if step_number == 1 and after_ms != 0:
+            raise ValueError("第一档生效时间必须是 0 毫秒。")
+
+        # 帧率只接受大于零的有限数值。
+        if isinstance(fps, bool) or not isinstance(fps, (int, float)):
+            raise ValueError(f"第 {step_number} 档帧率必须是大于零的有限数值。")
+        try:
+            fps = float(fps)
+        except OverflowError as error:
+            raise ValueError(f"第 {step_number} 档帧率必须是大于零的有限数值。") from error
+        if not math.isfinite(fps) or fps <= 0:
+            raise ValueError(f"第 {step_number} 档帧率必须是大于零的有限数值。")
+
+        # 检查后续档位的排列顺序。
+        if frame_rate_steps and after_ms <= frame_rate_steps[-1].after_ms:
+            raise ValueError(f"第 {step_number} 档生效时间必须晚于上一档。")
+        if frame_rate_steps and fps < frame_rate_steps[-1].fps:
+            raise ValueError(f"第 {step_number} 档帧率不能低于上一档。")
+        frame_rate_steps.append(FrameRateStep(after_ms=after_ms, fps=fps))
+    return tuple(frame_rate_steps)

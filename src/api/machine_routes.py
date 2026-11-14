@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Path as ApiPath, Request
 from pydantic import JsonValue
 
-from src.api.models import ApiResult, MachineInput
+from src.api.models import ApiResult, FrameRateScheduleInput, MachineInput
 from src.api.responses import make_response
 from src.result import Result
 from src.service.machine_service import MachineService
@@ -71,6 +71,49 @@ def create_machine_router() -> APIRouter:
         APIRouter()  # 已登记机器查询和配置写入接口
     """
     router = APIRouter()
+
+    @router.get("/machines/{machine_id}/frame-rate-schedule", response_model=ApiResult[JsonValue])
+    async def get_frame_rate_schedule(machine_id: Annotated[int, ApiPath(ge=1, le=2**63 - 1)], request: Request):
+        """读取单台机器的帧率时间表。
+
+        Args:
+            machine_id: 机器编号。
+            request: 当前已认证请求。
+
+        Returns:
+            机器身份和时间表，未配置时 schedule 为空。
+        """
+        try:
+            data = await asyncio.to_thread(request.app.state.machine_service.get_frame_rate_schedule, machine_id)
+            return make_response(Result.ok(data))
+        except MachineServiceError as error:
+            return make_response(Result.error(str(error)))
+
+    @router.put("/machines/{machine_id}/frame-rate-schedule", response_model=ApiResult[JsonValue])
+    async def save_frame_rate_schedule(
+        machine_id: Annotated[int, ApiPath(ge=1, le=2**63 - 1)],
+        schedule_input: FrameRateScheduleInput,
+        request: Request,
+    ):
+        """允许监测期间保存时间表，下一轮采集读取新配置。
+
+        Args:
+            machine_id: 机器编号。
+            schedule_input: 完整时间表。
+            request: 当前已认证请求。
+
+        Returns:
+            已保存的时间表；非法输入保留原配置。
+        """
+        try:
+            data = await asyncio.to_thread(
+                request.app.state.machine_service.save_frame_rate_schedule,
+                machine_id,
+                schedule_input.schedule,
+            )
+            return make_response(Result.ok(data))
+        except MachineServiceError as error:
+            return make_response(Result.error(str(error)))
 
     # 管理机器配置，写入统一交给运行宿主保护。
     @router.get("/machines", response_model=ApiResult[JsonValue])

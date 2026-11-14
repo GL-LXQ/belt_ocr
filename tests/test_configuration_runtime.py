@@ -7,7 +7,9 @@ import pytest
 import yaml
 
 from src.config_util import load_config, read_log_level
+from src.database import initialize_database_schema
 from src.exceptions import ConfigurationConflictError, ConfigurationServiceError
+from src.repo.machine_repo import MachineRepo
 from src.runtime import runtime_host as runtime_host_module
 from src.runtime import system_runtime as system_runtime_module
 from src.runtime.runtime_host import RuntimeHost
@@ -505,6 +507,17 @@ def test_system_runtime_passes_modbus_and_camera_roi_parameters(tmp_path: Path, 
     }
     configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
     configuration = load_config(tmp_path)
+
+    # 启动设备前使用本机已保存的合法时间表。
+    initialize_database_schema(configuration.database_path)
+    machine_repo = MachineRepo(configuration.database_path)
+    machine_id = machine_repo.insert("测试机器", "CAM1", "FREQ1")
+    machine_repo.save_frame_rate_schedule(machine_id, [
+        {
+            "after_ms": 0,
+            "fps": 100,
+        },
+    ])
     captured_client_arguments = {}
     captured_read_arguments = {}
 

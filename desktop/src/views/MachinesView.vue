@@ -8,6 +8,7 @@ import { formatDate } from '../lib/format'
 import { useRequest } from '../composables/useRequest'
 import { runtime } from '../composables/useRuntime'
 import StatePanel from '../components/StatePanel.vue'
+import FrameRateScheduleEditor from '../components/FrameRateScheduleEditor.vue'
 const request = useRequest<{ machines: Machine[] }>()
 const { data, loading, error } = request
 const editor = ref(false)
@@ -42,6 +43,7 @@ watch(enabledMenuId, (machineId) => {
 const enabledSavingId = ref<number | null>(null)
 const enabledError = ref('')
 const deleting = ref<Machine | null>(null)
+const scheduleMachine = ref<Machine | null>(null)
 type MachineDraft = Omit<Machine, 'id' | 'created_at' | 'updated_at'>
 const drafts = reactive<Record<string, MachineDraft>>({
   new: {
@@ -208,6 +210,7 @@ onDeactivated(() => {
   enabledMenuId.value = null
   editor.value = false
   deleting.value = null
+  scheduleMachine.value = null
 })
 watch(locked, (isLocked) => {
   if (isLocked) enabledMenuId.value = null
@@ -233,7 +236,7 @@ onActivated(() => {
       type="warning"
       :closable="false"
       show-icon
-      title="监测尚未完全停止。请先停止监测，并等待设备清理完成后再修改配置。"
+      title="监测尚未完全停止。帧率时间表可保存并于下一轮生效；其他机器配置需等待设备清理完成后修改。"
     />
     <ElAlert
       v-if="notice"
@@ -329,9 +332,17 @@ onActivated(() => {
             </ElDropdown>
           </template>
         </ElTableColumn>
-        <ElTableColumn label="操作" width="170" fixed="right" align="center">
+        <ElTableColumn label="操作" width="285" fixed="right" align="center">
           <template #default="{ row: machine }">
             <div class="inline-actions">
+              <ElButton
+                text
+                type="primary"
+                :disabled="saving"
+                :aria-label="`配置 ${machine.machine_name} 的帧率时间表`"
+                @click="scheduleMachine = machine"
+                >帧率时间表</ElButton
+              >
               <ElButton
                 text
                 type="primary"
@@ -360,6 +371,13 @@ onActivated(() => {
         </ElTableColumn>
       </ElTable>
     </section>
+    <FrameRateScheduleEditor
+      v-if="scheduleMachine"
+      :key="scheduleMachine.id"
+      :machine="scheduleMachine"
+      @close="scheduleMachine = null"
+      @saved="notice = $event"
+    />
     <ElDialog
       :model-value="editor"
       :title="editingId === null ? '添加机器' : '编辑机器'"

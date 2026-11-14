@@ -14,6 +14,7 @@ from src.logging_config import format_exception_traceback, summarize_log_reason
 from src.camera.camera import Camera, CaptureTask
 from src.config_util import MachineConfig, AppConfig
 from src.frequency_adapter import FrequencyAdapter
+from src.frame_rate_schedule import FrameRateStep
 from src.frame_screening import FrameScreeningContext, FrameScreeningWorker
 from src.evidence_storage import (
     EvidenceWriteError,
@@ -89,6 +90,7 @@ class MachineRuntime:
         notify_cycle_finished: Callable[[Cycle], None] | None = None,
         frame_screening_worker: FrameScreeningWorker | None = None,
         is_system_stopping: Callable[[], bool] | None = None,
+        frame_rate_schedule_provider: Callable[[], tuple[FrameRateStep, ...]] | None = None,
     ) -> None:
         """初始化单台机器运行时及其业务依赖。
 
@@ -112,6 +114,7 @@ class MachineRuntime:
                 online、offline 或 fault。
             frame_screening_worker: 本机独立的后台初筛工作线程。
             is_system_stopping: 可选系统停止状态查询，用于取消未完成的周期耗时统计。
+            frame_rate_schedule_provider: 每轮创建前读取最新时间表，返回不可修改的快照。
 
         Returns:
             返回示例：
@@ -130,6 +133,9 @@ class MachineRuntime:
         self.frame_screening_worker = frame_screening_worker
         self.database = database
         self.publish_event = publish_event
+
+        # 保存本机每轮读取帧率时间表的入口。
+        self.frame_rate_schedule_provider = frame_rate_schedule_provider
 
         # 保存界面通知回调。
         self.notify_camera_state = notify_camera_state
@@ -550,6 +556,11 @@ class MachineRuntime:
         if not can_start:
             return
 
+        # 读取本轮使用的帧率时间表。
+        frame_rate_schedule = ()
+        if self.frame_rate_schedule_provider is not None:
+            frame_rate_schedule = await run_blocking_operation(self.frame_rate_schedule_provider)
+
         # 创建新周期前完成上一周期尚未输出的就绪统计。
         self.log_cycle_ready_duration()
 
@@ -596,7 +607,7 @@ class MachineRuntime:
 
         # 登记相机采集流程，由采集器异步等待配置延迟。
         cycle_context.capture_result_pending = True
-        capture_callbacks = {}
+        capture_arguments = {}
         if self.frame_screening_worker is not None:
             # 初筛异常只停止所属采集，不修改相机硬件故障状态。
             def stop_failed_frame_processing(error: OCRProcessingError) -> None:
@@ -622,12 +633,16 @@ class MachineRuntime:
             screening.completion.add_done_callback(
                 lambda future: self.handle_frame_screening_finished(cycle.cycle_id)
             )
-            capture_callbacks = {
+            capture_arguments = {
                 "on_frame_received": partial(
                     self.frame_screening_worker.submit_frame, screening
                 ),
                 "on_capture_finished": screening.finish_capture,
             }
+
+        # 为采集任务传入本轮独立的时间表。
+        if frame_rate_schedule:
+            capture_arguments["frame_rate_schedule"] = frame_rate_schedule
 
         # 启动失败时关闭本轮图片入口并取消尚未执行的初筛。
         try:
@@ -635,7 +650,7 @@ class MachineRuntime:
                 self.camera.start_capture(
                     cycle.cycle_id,
                     cycle.capture_start_time,
-                    **capture_callbacks,
+                    **capture_arguments,
                 )
             )
         except Exception:
@@ -937,7 +952,7 @@ class MachineRuntime:
             return
         cycle = cycle_context.cycle
 
-        if event.event_type == EventType.CAPTURE_FAILED:
+        if event.event_type in {EventType.CAPTURE_FAILED, EventType.FRAME_RATE_CONTROL_FAILED}:
             await self.handle_capture_failed(cycle, event)
             return
 
@@ -1110,17 +1125,17 @@ class MachineRuntime:
         )
 
     async def handle_capture_failed(self, cycle: Cycle, event: RuntimeEvent) -> None:
-        """处理相机采集失败事件并登记机器故障。
+        """处理本轮参数拒绝或相机采集故障。
 
         Args:
             cycle: 事件所属的周期档案。
             event: 包含相机错误信息的业务事件。
 
         Returns:
-            None，相机故障和周期失败已处理。
+            None，本轮失败已处理，设备故障已单独登记。
         """
         # 通知界面当前机器的相机故障。
-        if self.notify_camera_state is not None:
+        if event.event_type == EventType.CAPTURE_FAILED and self.notify_camera_state is not None:
             self.notify_camera_state(
                 self.machine_config.machine_id, "相机故障", event.payload
             )
@@ -1137,6 +1152,11 @@ class MachineRuntime:
 
             # 保存相机返回的具体错误。
             cycle.errors.append(event.payload)
+
+        # 帧率参数设置失败时只结束本轮。
+        if event.event_type == EventType.FRAME_RATE_CONTROL_FAILED:
+            await self.handle_cycle_failure(cycle, event.payload, traceback_text=event.traceback_text)
+            return
 
         # 标记机器故障，并结束仍在运行的当前周期。
         await self.handle_machine_failure(
@@ -1559,7 +1579,11 @@ class MachineRuntime:
             return
 
         # 清除已消费或丢弃的相机帧及识别帧标志。
-        if event.event_type in {EventType.CAPTURE_COMPLETED, EventType.CAPTURE_FAILED}:
+        if event.event_type in {
+            EventType.CAPTURE_COMPLETED,
+            EventType.CAPTURE_FAILED,
+            EventType.FRAME_RATE_CONTROL_FAILED,
+        }:
             cycle_context.capture_result_pending = False
         if event.event_type == EventType.OCR_COMPLETED:
             cycle_context.ocr_result_pending = False

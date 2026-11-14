@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from src.runtime.hardware_lock import HardwareOwnershipLock
 from datetime import datetime, timezone
@@ -17,6 +18,7 @@ from src.camera.hikrobot_sdk import load_mvs_sdk
 from src.exceptions import MvsError, OcrAbortedError, OcrProcessError
 from src.config_util import AppConfig, MachineConfig, validate_io_configuration
 from src.repo.machine_repo import MachineRepo
+from src.service.machine_service import MachineService
 from src.frequency_adapter import FrequencyAdapter
 from src.frame_screening import FrameMemoryBudget, FrameScreeningWorker
 from src.runtime.machine_runtime import MachineRuntime
@@ -61,6 +63,9 @@ class SystemRuntime:
 
         # 创建周期数据库。
         self.database = Database(config)
+
+        # 创建机器配置服务。
+        self.machine_service = MachineService(MachineRepo(config.database_path))
 
         # 从同一配置目录读取相机区域和 OCR 参数。
         configuration_directory = (configuration_directory or Path(__file__).resolve().parents[2] / "config").resolve()
@@ -298,6 +303,7 @@ class SystemRuntime:
                 notify_machine_status=notify_machine_status,
                 notify_machine_warning=notify_machine_warning,
                 notify_cycle_finished=notify_cycle_finished,
+                frame_rate_schedule_provider=partial(self.machine_service.load_frame_rate_schedule, machine_row["id"]),
                 frame_screening_worker=FrameScreeningWorker(
                     self.text_recognizer,
                     machine_config.machine_id,
@@ -367,6 +373,9 @@ class SystemRuntime:
             # 数据库初始化完成后再通知宿主发布运行对象。
             if notify_runtime_ready is not None:
                 notify_runtime_ready(self)
+
+            # 启动设备前检查所有启用机器的帧率时间表。
+            await run_blocking_operation(self.machine_service.validate_enabled_frame_rate_schedules)
 
             # 读取启用机器并逐台建立机器运行对象。
             self.initialize_machines(

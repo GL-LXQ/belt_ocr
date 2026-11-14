@@ -9,7 +9,8 @@ import pytest
 
 from src.camera.hikrobot_sdk import MvsSdk
 from src.camera import hikrobot_sdk as sdk_module
-from src.exceptions import MvsError
+from src.exceptions import FrameRateControlError, MvsError
+from src.frame_rate_schedule import FrameRateStep
 
 
 @pytest.fixture
@@ -82,6 +83,117 @@ def simulated_sdk(monkeypatch):
         yield sdk, handle
     finally:
         sdk.close()
+
+
+@pytest.mark.parametrize("frame_rate_fps", [0.5, 100, 2500.5])
+def test_schedule_checks_all_device_bounds_before_enabling_capture(simulated_sdk, frame_rate_fps):
+    """首档合法但后档越界时，取流前报告对应档位，不自动限幅。"""
+    sdk, handle = simulated_sdk
+    camera = sdk.open_camera("CAM001", image_region=(0, 0, 1280, 1024))
+    sdk.binding.parameters.MVCC_FLOATVALUE = SimpleNamespace
+
+    def read_frame_rate(name, parameter):
+        parameter.fCurValue = 5.0
+        parameter.fMin = 1.0
+        parameter.fMax = 20.0
+        return 0
+
+    handle.MV_CC_GetFloatValue.side_effect = read_frame_rate
+    handle.reset_mock()
+    target_fps = max(21.0, frame_rate_fps)
+    with pytest.raises(FrameRateControlError, match="第 2 档.*允许范围") as raised:
+        camera.prepare_frame_rate_schedule((FrameRateStep(0, 5), FrameRateStep(6000, target_fps)))
+    assert raised.value.target_fps == target_fps
+    handle.MV_CC_SetFloatValue.assert_not_called()
+    handle.MV_CC_StartGrabbing.assert_not_called()
+    assert not camera.faulted
+
+
+@pytest.mark.parametrize(
+    "error_code, camera_fault",
+    [
+        (0x80000106, False),
+        (0x80000044, False),
+        (0x80000042, False),
+        (0x80000000, True),
+        (0x80000048, True),
+        (0x80000107, True),
+    ],
+)
+def test_live_frame_rate_failure_distinguishes_parameter_and_device_errors(simulated_sdk, error_code, camera_fault):
+    """参数拒绝不禁用相机，句柄或通信故障继续触发硬件保护。"""
+    sdk, handle = simulated_sdk
+    camera = sdk.open_camera("CAM001", image_region=(0, 0, 1280, 1024))
+    camera.grabbing = True
+    handle.MV_CC_SetFloatValue.return_value = error_code
+
+    with pytest.raises(FrameRateControlError) as raised:
+        camera.set_frame_rate(10)
+    assert raised.value.phase == "切换档位"
+    assert raised.value.target_fps == 10
+    assert raised.value.error_code == error_code
+    assert f"0x{error_code:08X}" in str(raised.value)
+    assert camera.faulted is camera_fault
+    handle.MV_CC_StopGrabbing.assert_not_called()
+
+
+@pytest.mark.parametrize("readback, accepted", [(10.0000001, True), (12.0, False)])
+def test_live_frame_rate_readback_and_streaming_state(simulated_sdk, readback, accepted):
+    """读回校验允许浮点误差，设置过程中保持取流状态。"""
+    sdk, handle = simulated_sdk
+    camera = sdk.open_camera("CAM001", image_region=(0, 0, 1280, 1024))
+    sdk.binding.parameters.MVCC_FLOATVALUE = SimpleNamespace
+
+    def read_frame_rate(name, parameter):
+        parameter.fCurValue = readback
+        return 0
+
+    camera.grabbing = True
+    handle.MV_CC_GetFloatValue.side_effect = read_frame_rate
+    if accepted:
+        assert camera.set_frame_rate(10) == readback
+    else:
+        with pytest.raises(FrameRateControlError, match="读回值不一致"):
+            camera.set_frame_rate(10)
+    assert camera.grabbing
+    assert not camera.faulted
+    handle.MV_CC_StartGrabbing.assert_not_called()
+    handle.MV_CC_StopGrabbing.assert_not_called()
+
+
+def test_prepare_schedule_restores_initial_rate_each_cycle(simulated_sdk):
+    """每轮先读取范围、开启控制并恢复首档，上一轮的末档不会沿用。"""
+    sdk, handle = simulated_sdk
+    camera = sdk.open_camera("CAM001", image_region=(0, 0, 1280, 1024))
+    sdk.binding.parameters.MVCC_FLOATVALUE = SimpleNamespace
+    state = SimpleNamespace(fps=99.0)
+
+    def read_frame_rate(name, parameter):
+        parameter.fCurValue = state.fps
+        parameter.fMin = 1.0
+        parameter.fMax = 100.0
+        return 0
+
+    def write_frame_rate(name, value):
+        state.fps = value
+        return 0
+
+    handle.MV_CC_GetFloatValue.side_effect = read_frame_rate
+    handle.MV_CC_SetFloatValue.side_effect = write_frame_rate
+    handle.reset_mock()
+    schedule = (FrameRateStep(0, 5), FrameRateStep(2000, 20))
+    assert camera.prepare_frame_rate_schedule(schedule) == 5
+    assert camera.set_frame_rate(20) == 20
+    assert camera.prepare_frame_rate_schedule(schedule) == 5
+    assert handle.MV_CC_SetFloatValue.call_args_list == [
+        call("AcquisitionFrameRate", 5),
+        call("AcquisitionFrameRate", 20),
+        call("AcquisitionFrameRate", 5),
+    ]
+    assert handle.MV_CC_SetBoolValue.call_args_list == [
+        call("AcquisitionFrameRateEnable", True),
+        call("AcquisitionFrameRateEnable", True),
+    ]
 
 
 @pytest.mark.parametrize("frame_rate_fps", [0.5, 100, 2500.5])

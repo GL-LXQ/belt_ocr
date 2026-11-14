@@ -38,7 +38,11 @@ def ocr_environment(tmp_path, monkeypatch):
     initialize_database_schema(configuration.database_path)
     repository = MachineRepo(configuration.database_path)
     for number in range(1, 4):
-        repository.insert(f"测试机器{number}", f"CAM{number}", f"FREQ{number}")
+        machine_id = repository.insert(f"测试机器{number}", f"CAM{number}", f"FREQ{number}")
+        repository.save_frame_rate_schedule(machine_id, [{
+            "after_ms": 0,
+            "fps": 100,
+        }])
 
     # 为宿主线程准备同目录的相机识别区域配置。
     (tmp_path / "config.yaml").write_text("roi:\n  x: 0\n  y: 0\n  w: 1280\n  h: 1024\n", encoding="utf-8")

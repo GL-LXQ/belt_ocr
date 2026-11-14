@@ -14,7 +14,8 @@ from src.enums import EventType
 from src.config_util import DEFAULT_QUALIFIED_FRAME_COUNT
 from src.models import CaptureResult, RuntimeEvent, PublishEvent
 from src.camera.hikrobot_sdk import CameraFrame, MvsCamera
-from src.exceptions import MvsError, OCRProcessingError
+from src.exceptions import FrameRateControlError, MvsError, OCRProcessingError
+from src.frame_rate_schedule import FrameRateStep
 
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,7 @@ class CaptureTask:
     capture_timeout_ms: int = 3000  # 等待合格帧的采集安全超时毫秒数
     qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT  # 本轮目标合格帧数
     qualified_frame_limit_reached: threading.Event = field(default_factory=threading.Event)  # 合格帧满额通知
+    frame_rate_schedule: tuple[FrameRateStep, ...] = ()  # 本轮独立时间表快照
 
     # 保存本轮图片交接入口和交接失败结果。
     on_frame_received: Callable[[CameraFrame, int], None] | None = None
@@ -108,15 +110,34 @@ class CaptureTask:
         initial_frame_count = self.sdk_camera.received_frame_count
         initial_abnormal_image_count = self.sdk_camera.abnormal_image_count
 
-        # 准备本轮图片列表和采集截止时间空位。
+        # 准备本轮图片和停止状态。
         frames = []
         timeout_deadline = None
         stop_reason = None
         capture_error = None
+
+        # 初始化本轮帧率档位和切档记录。
+        frame_rate_updates = []
+        frame_rate_step_index = 0
+
         try:
-            # 未收到停止信号时启动取流。
+            # 将本轮帧率配置计入 SDK 准备耗时。
             if not self.stop_requested.is_set():
                 sdk_start_at = time.monotonic()
+
+            # 开始取流前准备本轮帧率设置。
+            if not self.stop_requested.is_set() and self.frame_rate_schedule:
+                accepted_fps = self.sdk_camera.prepare_frame_rate_schedule(self.frame_rate_schedule)
+
+                # 保存首档设置的读回结果。
+                frame_rate_updates.append({
+                    "elapsed_ms": 0.0,
+                    "target_fps": self.frame_rate_schedule[0].fps,
+                    "accepted_fps": accepted_fps,
+                })
+
+            # 未收到停止信号时启动取流。
+            if not self.stop_requested.is_set():
                 self.sdk_camera.start_grabbing()
                 sdk_ready_at = time.monotonic()
 
@@ -142,6 +163,47 @@ class CaptureTask:
                 if self.qualified_frame_limit_reached.is_set():
                     stop_reason = "qualified_frame_count"
                     break
+
+                # 找出当前拍摄时间对应的档位。
+                elapsed_ms = (capture_checked_at - sdk_ready_at) * 1000
+                previous_step_index = frame_rate_step_index
+                while frame_rate_step_index + 1 < len(self.frame_rate_schedule):
+                    step = self.frame_rate_schedule[frame_rate_step_index + 1]
+                    if (
+                        step.after_ms >= self.capture_timeout_ms
+                        or capture_checked_at < sdk_ready_at + step.after_ms / 1000
+                    ):
+                        break
+                    frame_rate_step_index += 1
+
+                # 只在目标帧率改变时设置相机。
+                if frame_rate_step_index != previous_step_index:
+                    previous_fps = self.frame_rate_schedule[previous_step_index].fps
+                    target_fps = self.frame_rate_schedule[frame_rate_step_index].fps
+                    if target_fps != previous_fps:
+                        accepted_fps = self.sdk_camera.set_frame_rate(target_fps)
+
+                        # 保存本次切档的时间和读回结果。
+                        frame_rate_updates.append({
+                            "elapsed_ms": elapsed_ms,
+                            "target_fps": target_fps,
+                            "accepted_fps": accepted_fps,
+                        })
+                        logger.info(
+                            "相机帧率切档，序列号：%s，拍摄时间：%.1fms，目标：%g FPS，读回：%g FPS",
+                            self.sdk_camera.serial,
+                            elapsed_ms,
+                            target_fps,
+                            accepted_fps,
+                        )
+
+                    # 切档后再次检查是否需要停止拍照。
+                    if (
+                        self.stop_requested.is_set()
+                        or self.qualified_frame_limit_reached.is_set()
+                        or time.monotonic() >= timeout_deadline
+                    ):
+                        continue
 
                 # 统计完整取帧调用耗时，包含等待、复制和缓存释放。
                 read_started_at = time.monotonic()
@@ -221,6 +283,11 @@ class CaptureTask:
                     stop_reason = "qualified_frame_count"
                     break
 
+        except FrameRateControlError as error:
+            # 记录本轮帧率设置失败。
+            capture_error = error
+            logger.error("相机帧率控制失败，相机序列号：%s，原因：%s", self.sdk_camera.serial, error)
+            raise
         except Exception as error:
             # 保存采集首因。
             capture_error = error
@@ -318,6 +385,7 @@ class CaptureTask:
                 "qualified_frame_count": self.qualified_frame_count,
                 "stop_reason": stop_reason,
                 "actual_frame_rate_fps": actual_frame_rate_fps,
+                "frame_rate_updates": frame_rate_updates,
                 "capture_start_delay_ms": self.capture_start_delay_ms,
                 "delay_wait_ms": self.delay_wait_ms,
                 "capture_thread_wait_ms": capture_thread_wait_ms,
@@ -453,6 +521,7 @@ class Camera:
         *,
         on_frame_received: Callable[[CameraFrame, int], None] | None = None,
         on_capture_finished: Callable[[], None] | None = None,
+        frame_rate_schedule: tuple[FrameRateStep, ...] = (),
     ) -> tuple[CaptureTask, asyncio.Task]:
         """启动本轮采集任务，采集结束后一次性发送结果。
 
@@ -461,6 +530,7 @@ class Camera:
             capture_start_time: START 事件记录的单调时间。
             on_frame_received: 非阻塞交接已复制帧及本轮帧序号的回调。
             on_capture_finished: 停流且释放采集锁后执行的非阻塞完成回调。
+            frame_rate_schedule: 当前周期独立的帧率时间表快照。
 
         Returns:
             返回示例：
@@ -490,6 +560,7 @@ class Camera:
                 qualified_frame_count=self.qualified_frame_count,
                 on_frame_received=on_frame_received,
                 on_capture_finished=on_capture_finished,
+                frame_rate_schedule=frame_rate_schedule,
             )
 
         except Exception:
@@ -623,7 +694,7 @@ class Camera:
                 + capture_task.capture_start_delay_ms / 1000
             )
             remaining_delay_seconds = delay_deadline - delay_wait_started_at
-            if (
+            while (
                 remaining_delay_seconds > 0
                 and not capture_task.stop_requested.is_set()
             ):
@@ -633,6 +704,7 @@ class Camera:
                     )
                 except TimeoutError:
                     pass
+                remaining_delay_seconds = delay_deadline - time.monotonic()
             capture_task.delay_wait_ms = (
                 time.monotonic() - delay_wait_started_at
             ) * 1000
@@ -683,9 +755,12 @@ class Camera:
                 summarize_log_reason(capture_error),
             )
 
-            # 向机器流程发送采集失败事件。
+            # 根据相机故障状态选择本轮失败事件。
+            event_type = EventType.CAPTURE_FAILED
+            if isinstance(capture_error, FrameRateControlError) and not capture_task.sdk_camera.faulted:
+                event_type = EventType.FRAME_RATE_CONTROL_FAILED
             await self.publish_event(RuntimeEvent(
-                EventType.CAPTURE_FAILED,
+                event_type,
                 self.machine_id,
                 cycle_id,
                 str(capture_error),
