@@ -47,21 +47,14 @@ const groups: {
     icon: Camera,
     tone: 'blue',
     fields: [
-      { key: 'camera_frame_rate_enabled', label: '限制相机帧率', type: 'switch' },
       {
         key: 'camera_exposure_time_us',
-        label: '曝光时间',
+        label: '连接初始曝光',
         unit: 'μs',
         nullable: true,
         type: 'number',
       },
       { key: 'camera_gain', label: '增益', nullable: true, type: 'number' },
-      {
-        key: 'camera_frame_rate_fps',
-        label: '帧率',
-        unit: 'FPS',
-        type: 'number',
-      },
       {
         key: 'capture_start_delay_ms',
         label: '启动拍照延迟',
@@ -482,9 +475,6 @@ onActivated(() => {
               /></ElIcon>
               <h2>{{ card.group.name }}</h2>
             </div>
-            <p v-if="card.group.name === '相机采集'" class="configuration-rate-note">
-              公共帧率仅用于连接初始化。每轮拍摄使用机器页面中为各台机器设置的“帧率时间表”。
-            </p>
             <!-- 按卡片布局展示参数字段。 -->
             <template v-if="card.type === 'parameters'">
               <div
@@ -539,18 +529,13 @@ onActivated(() => {
                         }
                       "
                     />
-                    <!-- 关闭帧率限制时划掉保留的数值，并显示最大帧率。 -->
+                    <!-- 显示数值或文本输入。 -->
                     <ElInput
                       v-else
                       :key="
                         invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
                       "
                       :id="field.key"
-                      :class="{
-                        'frame-rate-unlimited':
-                          field.key === 'camera_frame_rate_fps' &&
-                          draft.camera_frame_rate_enabled !== true,
-                      }"
                       :model-value="String(draft[field.key] ?? '')"
                       :type="
                         invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
@@ -559,11 +544,7 @@ onActivated(() => {
                       :required="field.key === 'capture_qualified_frame_count'"
                       :min="field.minimum"
                       :max="field.maximum"
-                      :disabled="
-                        saving ||
-                        (field.key === 'camera_frame_rate_fps' &&
-                          draft.camera_frame_rate_enabled !== true)
-                      "
+                      :disabled="saving"
                       :placeholder="field.nullable ? '沿用设备设置' : ''"
                       :aria-invalid="
                         fieldError === field.key ||
@@ -571,20 +552,6 @@ onActivated(() => {
                       "
                       @update:model-value="updateField(field, $event)"
                     >
-                      <template
-                        v-if="
-                          field.key === 'camera_frame_rate_fps' &&
-                          draft.camera_frame_rate_enabled !== true
-                        "
-                        #prefix
-                      >
-                        <span class="frame-rate-unlimited-display">
-                          <span class="frame-rate-unlimited-value" aria-hidden="true">{{
-                            draft[field.key]
-                          }}</span>
-                          <span class="frame-rate-unlimited-label">最大帧率</span>
-                        </span>
-                      </template>
                       <template v-if="field.unit" #suffix>{{ field.unit }}</template>
                     </ElInput>
                   </ElFormItem>
@@ -794,11 +761,6 @@ onActivated(() => {
   font-size: 14px;
   font-weight: 600;
 }
-.configuration-rate-note {
-  margin: 0 0 18px;
-  color: var(--text-secondary);
-  line-height: 1.7;
-}
 .config-icon {
   width: 32px;
   height: 32px;
@@ -860,29 +822,6 @@ onActivated(() => {
 .configuration-controls :deep(.el-form-item),
 .configuration-fields :deep(.el-form-item) {
   margin-bottom: 0;
-}
-/* 关闭限制时让提示紧跟划线数值，单位保持在输入框右侧。 */
-.frame-rate-unlimited :deep(.el-input__inner) {
-  flex: none;
-  width: 0;
-  min-width: 0;
-  opacity: 0;
-}
-.frame-rate-unlimited :deep(.el-input__suffix) {
-  margin-left: auto;
-}
-.frame-rate-unlimited-display {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-.frame-rate-unlimited-value {
-  color: var(--el-disabled-text-color);
-  text-decoration: line-through;
-}
-.frame-rate-unlimited-label {
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
 }
 .configuration-environment :deep(textarea) {
   overflow-wrap: anywhere;

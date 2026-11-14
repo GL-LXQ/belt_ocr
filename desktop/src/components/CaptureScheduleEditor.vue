@@ -40,14 +40,20 @@ async function loadSchedule() {
 
   // 将读取结果填入编辑表格。
   if (loadedSchedule) {
-    draftSteps.value = loadedSchedule.schedule.map((step) => ({ ...step }))
+    draftSteps.value = loadedSchedule.schedule.map((step) => ({
+      after_ms: step.after_ms,
+      fps: step.fps,
+    }))
     captureTimeoutMs.value = loadedSchedule.captureTimeoutMs
   }
 }
 
 /** 添加待填写档位，第一档从零开始。 */
 function addScheduleStep() {
-  draftSteps.value.push({ after_ms: draftSteps.value.length ? '' : 0, fps: '' })
+  draftSteps.value.push({
+    after_ms: draftSteps.value.length ? '' : 0,
+    fps: '',
+  })
   saveError.value = ''
 }
 
@@ -61,7 +67,7 @@ async function saveSchedule() {
       method: 'PUT',
       body: JSON.stringify({ schedule: draftSteps.value }),
     })
-    emit('saved', `${props.machine.machine_name}的帧率时间表已保存，下一轮拍摄生效。`)
+    emit('saved', `${props.machine.machine_name}的拍摄时间表已保存。`)
     emit('close')
   } catch (failure) {
     saveError.value = errorText(failure)
@@ -76,8 +82,8 @@ onMounted(loadSchedule)
 <template>
   <ElDialog
     :model-value="true"
-    :title="`${machine.machine_name} · 帧率时间表`"
-    width="620"
+    :title="`${machine.machine_name} · 拍摄时间表`"
+    width="560"
     append-to-body
     align-center
     :show-close="!saving"
@@ -85,9 +91,6 @@ onMounted(loadSchedule)
     :close-on-press-escape="!saving"
     @update:model-value="!saving && $emit('close')"
   >
-    <p class="schedule-description">
-      从本轮相机就绪后计时，每段保持固定帧率。保存后下一轮生效，当前轮继续使用原时间表。
-    </p>
     <p v-if="scheduleRequest.loading.value" role="status">正在读取时间表…</p>
     <ElAlert
       v-if="scheduleRequest.error.value"
@@ -101,24 +104,18 @@ onMounted(loadSchedule)
       :aria-busy="saving"
       @submit.prevent="saveSchedule"
     >
-      <ElAlert
-        v-if="!draftSteps.length"
-        type="warning"
-        :closable="false"
-        title="尚未配置，启用的机器必须有时间表才能启动监测。"
-      />
-      <table v-else class="schedule-table" aria-label="分段帧率时间表">
+      <table class="schedule-table" aria-label="分段拍摄时间表">
         <thead>
           <tr>
-            <th>档位</th>
+            <th class="schedule-order" aria-label="档位"></th>
             <th>生效时间（ms）</th>
             <th>帧率（FPS）</th>
-            <th>操作</th>
+            <th aria-label="操作"></th>
           </tr>
         </thead>
         <tbody>
           <tr v-for="(step, index) in draftSteps" :key="index">
-            <td>{{ index + 1 }}</td>
+            <td class="schedule-order">{{ index + 1 }}</td>
             <td>
               <input
                 v-model.number="step.after_ms"
@@ -149,30 +146,25 @@ onMounted(loadSchedule)
           </tr>
         </tbody>
       </table>
-      <ElButton :disabled="saving" @click="addScheduleStep">添加档位</ElButton>
-      <p class="schedule-description">
-        1000 ms = 1 秒。第一档从 0 开始，时间严格递增，帧率必须大于零且不能下降。
-      </p>
       <ElAlert
         v-if="hasUnreachableSteps && draftSteps.length"
         type="warning"
         :closable="false"
-        :title="`部分档位不早于采集安全时限（${captureTimeoutMs} ms），将不会执行，仍可保存。`"
+        :title="`部分档位达到或超过 ${captureTimeoutMs} ms 采集时限，不会执行。`"
       />
       <ElAlert v-if="saveError" role="alert" type="error" :closable="false" :title="saveError" />
-      <div class="schedule-actions">
-        <ElButton :disabled="saving" @click="$emit('close')">取消</ElButton>
-        <ElButton type="primary" native-type="submit" :loading="saving">保存时间表</ElButton>
+      <div class="schedule-footer">
+        <ElButton :disabled="saving" @click="addScheduleStep">添加档位</ElButton>
+        <div class="schedule-actions">
+          <ElButton :disabled="saving" @click="$emit('close')">取消</ElButton>
+          <ElButton type="primary" native-type="submit" :loading="saving">保存，下轮生效</ElButton>
+        </div>
       </div>
     </form>
   </ElDialog>
 </template>
 
 <style scoped>
-.schedule-description {
-  color: var(--text-secondary);
-  line-height: 1.7;
-}
 .schedule-form {
   display: grid;
   gap: 16px;
@@ -186,6 +178,11 @@ onMounted(loadSchedule)
 .schedule-table td {
   padding: 8px;
 }
+.schedule-order {
+  width: 28px;
+  color: var(--text-secondary);
+  text-align: center;
+}
 .schedule-table input {
   width: 100%;
   min-width: 80px;
@@ -197,9 +194,16 @@ onMounted(loadSchedule)
   color: var(--el-text-color-primary);
   font: inherit;
 }
+.schedule-footer,
 .schedule-actions {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
   gap: 8px;
+}
+.schedule-footer {
+  justify-content: space-between;
+}
+.schedule-actions {
+  justify-content: flex-end;
 }
 </style>

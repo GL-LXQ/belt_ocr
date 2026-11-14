@@ -9,9 +9,9 @@ from src.ocr_pipeline.config import ROIConfig, load_config
 from test_camera_frame_rate import simulated_sdk
 
 
-def test_roi_is_written_before_frame_rate_and_grabbing(simulated_sdk):
+def test_roi_is_written_at_connection_before_grabbing(simulated_sdk):
     sdk, handle = simulated_sdk
-    sdk.open_camera("CAM001", image_region=(0, 448, 1280, 228), frame_rate_enabled=True)
+    camera = sdk.open_camera("CAM001", image_region=(0, 448, 1280, 228))
 
     # 旧偏移先归零，尺寸设置完成后再写入新偏移。
     assert handle.MV_CC_SetIntValueEx.call_args_list == [
@@ -28,10 +28,14 @@ def test_roi_is_written_before_frame_rate_and_grabbing(simulated_sdk):
         "OffsetX": 0,
         "OffsetY": 448,
     }
-    assert handle.mock_calls.index(call.MV_CC_SetIntValueEx("OffsetY", 448)) < handle.mock_calls.index(
-        call.MV_CC_SetBoolValue("AcquisitionFrameRateEnable", True)
-    )
+    handle.MV_CC_SetBoolValue.assert_not_called()
     handle.MV_CC_StartGrabbing.assert_not_called()
+
+    # 启动取流前已经完成区域设置。
+    camera.start_grabbing()
+    assert handle.mock_calls.index(call.MV_CC_SetIntValueEx("OffsetY", 448)) < handle.mock_calls.index(
+        call.MV_CC_StartGrabbing()
+    )
 
 
 def test_reopen_applies_each_explicit_region_including_full_frame(simulated_sdk):

@@ -212,7 +212,7 @@ class MachineRepo:
             # 返回受影响行数。
             return cursor.rowcount
 
-    def get_frame_rate_schedule(self, machine_id: int) -> dict | None:
+    def get_capture_schedule(self, machine_id: int) -> dict | None:
         """读取指定机器的时间表，尚未配置时返回空列表。
 
         Args:
@@ -237,7 +237,7 @@ class MachineRepo:
             "schedule": json.loads(row[2]) if row[2] is not None else [],
         }
 
-    def save_frame_rate_schedule(self, machine_id: int, schedule: list[dict]) -> int:
+    def save_capture_schedule(self, machine_id: int, schedule: list[dict]) -> int:
         """在单个事务中保存整张时间表，不修改其他机器字段。
 
         Args:

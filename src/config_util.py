@@ -26,8 +26,6 @@ class MachineConfig:
     camera_line_mode: str | None = None  # 相机线路模式
     camera_line_source: str | None = None  # 相机线路信号源
     camera_strobe_enabled: bool | None = None  # 是否启用相机频闪输出
-    camera_frame_rate_enabled: bool = False  # 是否启用相机帧率控制
-    camera_frame_rate_fps: float = 100.0  # 相机目标帧率，单位 FPS
 
 
 @dataclass(frozen=True)
@@ -50,8 +48,6 @@ class AppConfig:
     camera_line_mode: str | None = None  # 公共相机线路模式
     camera_line_source: str | None = None  # 公共相机线路信号源
     camera_strobe_enabled: bool | None = None  # 是否启用公共相机频闪输出
-    camera_frame_rate_enabled: bool = False  # 是否启用公共相机帧率控制
-    camera_frame_rate_fps: float = 100.0  # 公共相机目标帧率，单位 FPS
     frequency_interval_ms: int = 100  # 频率读取间隔配置
     minimum_frequency_hz: float = 0.01  # 有效频率下限
     maximum_frequency_hz: float = 10000.0  # 有效频率上限
@@ -118,10 +114,9 @@ class AppConfig:
         if type(self.capture_qualified_frame_count) is not int or self.capture_qualified_frame_count <= 0:
             raise ValueError("capture_qualified_frame_count 必须是正整数。")
 
-        # 列出必须为正数的帧率、期限、间隔和容量参数名。
+        # 列出必须为正数的取帧超时、期限、间隔和容量参数名。
         positive_parameters = (
             "camera_timeout_ms",
-            "camera_frame_rate_fps",
             "frequency_interval_ms",
             "ocr_result_timeout_ms",
             "max_cycle_open_ms", "event_queue_capacity",
@@ -171,10 +166,6 @@ class AppConfig:
         if self.camera_gain is not None and self.camera_gain < 0:
             raise ValueError("camera_gain 不能小于零。")
 
-        # 帧率控制开关只接受布尔值。
-        if type(self.camera_frame_rate_enabled) is not bool:
-            raise ValueError("camera_frame_rate_enabled 必须是布尔值。")
-
         # 已配置的线路模式必须是非空字符串。
         line_mode = self.camera_line_mode
         if line_mode is not None:
@@ -222,8 +213,6 @@ def read_configuration_settings(configuration_directory: Path) -> dict:
                 "camera_pixel_format": "Mono8",  # 相机像素格式
                 "camera_exposure_time_us": 80.0,  # 相机曝光时间，微秒
                 "camera_gain": 0.0,  # 相机增益
-                "camera_frame_rate_enabled": False,  # 相机帧率控制开关
-                "camera_frame_rate_fps": 100.0,  # 相机目标帧率，单位 FPS
                 "camera_line_selector": None,  # 相机输出线路待现场填写
                 "camera_line_mode": "Strobe",  # 相机线路模式
                 "camera_line_source": None,  # 相机线路信号源待现场填写
@@ -278,6 +267,10 @@ def prepare_configuration_settings(section_settings: dict, configuration_directo
     source_sections: dict[str, str] = {}
     for section_name in ("application", "camera", "ocr", "frequency", "machine", "io"):
         for name, value in (section_settings.get(section_name) or {}).items():
+            # 忽略已经移除的公共帧率参数。
+            if name in ("camera_frame_rate_enabled", "camera_frame_rate_fps"):
+                continue
+
             # 忽略旧相机配置中已经移除的正常停止参数。
             if section_name == "camera" and name in (
                 "capture_stop_mode",
@@ -355,8 +348,6 @@ def load_config(configuration_directory: Path) -> AppConfig:
                 camera_pixel_format="Mono8",  # 相机像素格式
                 camera_exposure_time_us=80.0,  # 相机曝光时间，微秒
                 camera_gain=0.0,  # 相机增益
-                camera_frame_rate_enabled=False,  # 相机帧率控制开关
-                camera_frame_rate_fps=100.0,  # 相机目标帧率，单位 FPS
                 camera_line_selector="现场线路值",  # 相机输出线路
                 camera_line_mode="Strobe",  # 相机线路模式
                 camera_line_source="现场信号源值",  # 相机线路信号源

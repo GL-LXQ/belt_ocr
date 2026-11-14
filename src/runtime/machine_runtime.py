@@ -14,7 +14,7 @@ from src.logging_config import format_exception_traceback, summarize_log_reason
 from src.camera.camera import Camera, CaptureTask
 from src.config_util import MachineConfig, AppConfig
 from src.frequency_adapter import FrequencyAdapter
-from src.frame_rate_schedule import FrameRateStep
+from src.capture_schedule import CaptureScheduleStep
 from src.frame_screening import FrameScreeningContext, FrameScreeningWorker
 from src.evidence_storage import (
     EvidenceWriteError,
@@ -90,7 +90,7 @@ class MachineRuntime:
         notify_cycle_finished: Callable[[Cycle], None] | None = None,
         frame_screening_worker: FrameScreeningWorker | None = None,
         is_system_stopping: Callable[[], bool] | None = None,
-        frame_rate_schedule_provider: Callable[[], tuple[FrameRateStep, ...]] | None = None,
+        capture_schedule_provider: Callable[[], tuple[CaptureScheduleStep, ...]] | None = None,
     ) -> None:
         """初始化单台机器运行时及其业务依赖。
 
@@ -114,7 +114,7 @@ class MachineRuntime:
                 online、offline 或 fault。
             frame_screening_worker: 本机独立的后台初筛工作线程。
             is_system_stopping: 可选系统停止状态查询，用于取消未完成的周期耗时统计。
-            frame_rate_schedule_provider: 每轮创建前读取最新时间表，返回不可修改的快照。
+            capture_schedule_provider: 每轮创建前读取最新时间表，返回不可修改的快照。
 
         Returns:
             返回示例：
@@ -134,8 +134,8 @@ class MachineRuntime:
         self.database = database
         self.publish_event = publish_event
 
-        # 保存本机每轮读取帧率时间表的入口。
-        self.frame_rate_schedule_provider = frame_rate_schedule_provider
+        # 保存本机每轮读取拍摄时间表的入口。
+        self.capture_schedule_provider = capture_schedule_provider
 
         # 保存界面通知回调。
         self.notify_camera_state = notify_camera_state
@@ -556,10 +556,10 @@ class MachineRuntime:
         if not can_start:
             return
 
-        # 读取本轮使用的帧率时间表。
-        frame_rate_schedule = ()
-        if self.frame_rate_schedule_provider is not None:
-            frame_rate_schedule = await run_blocking_operation(self.frame_rate_schedule_provider)
+        # 读取本轮使用的拍摄时间表。
+        capture_schedule = ()
+        if self.capture_schedule_provider is not None:
+            capture_schedule = await run_blocking_operation(self.capture_schedule_provider)
 
         # 创建新周期前完成上一周期尚未输出的就绪统计。
         self.log_cycle_ready_duration()
@@ -641,8 +641,8 @@ class MachineRuntime:
             }
 
         # 为采集任务传入本轮独立的时间表。
-        if frame_rate_schedule:
-            capture_arguments["frame_rate_schedule"] = frame_rate_schedule
+        if capture_schedule:
+            capture_arguments["capture_schedule"] = capture_schedule
 
         # 启动失败时关闭本轮图片入口并取消尚未执行的初筛。
         try:
@@ -952,7 +952,7 @@ class MachineRuntime:
             return
         cycle = cycle_context.cycle
 
-        if event.event_type in {EventType.CAPTURE_FAILED, EventType.FRAME_RATE_CONTROL_FAILED}:
+        if event.event_type in {EventType.CAPTURE_FAILED, EventType.CAPTURE_SETTINGS_FAILED}:
             await self.handle_capture_failed(cycle, event)
             return
 
@@ -1153,8 +1153,8 @@ class MachineRuntime:
             # 保存相机返回的具体错误。
             cycle.errors.append(event.payload)
 
-        # 帧率参数设置失败时只结束本轮。
-        if event.event_type == EventType.FRAME_RATE_CONTROL_FAILED:
+        # 拍摄参数设置失败时只结束本轮。
+        if event.event_type == EventType.CAPTURE_SETTINGS_FAILED:
             await self.handle_cycle_failure(cycle, event.payload, traceback_text=event.traceback_text)
             return
 
@@ -1582,7 +1582,7 @@ class MachineRuntime:
         if event.event_type in {
             EventType.CAPTURE_COMPLETED,
             EventType.CAPTURE_FAILED,
-            EventType.FRAME_RATE_CONTROL_FAILED,
+            EventType.CAPTURE_SETTINGS_FAILED,
         }:
             cycle_context.capture_result_pending = False
         if event.event_type == EventType.OCR_COMPLETED:

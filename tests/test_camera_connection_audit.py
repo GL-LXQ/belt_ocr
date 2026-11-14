@@ -266,9 +266,10 @@ def camera_environment(tmp_path, monkeypatch):
     repository = MachineRepo(configuration.database_path)
     for number in range(1, 5):
         machine_id = repository.insert(f"测试机器{number}", f"CAM{number}", f"FREQ{number}")
-        repository.save_frame_rate_schedule(machine_id, [{
+        repository.save_capture_schedule(machine_id, [{
             "after_ms": 0,
             "fps": 100,
+            "exposure_time_us": 80,
         }])
 
     # 替换外部设备依赖，保留真实机器和数据库流程。
@@ -286,10 +287,10 @@ async def test_missing_machine_schedule_rejects_monitoring_before_opening_device
     """任一启用机器缺少时间表时，指出机器并拒绝整个监测启动。"""
     configuration, camera_sdk = camera_environment
     repository = MachineRepo(configuration.database_path)
-    repository.save_frame_rate_schedule(2, [])
+    repository.save_capture_schedule(2, [])
     runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
     try:
-        with pytest.raises(MachineServiceError, match="测试机器2.*帧率时间表"):
+        with pytest.raises(MachineServiceError, match="测试机器2.*拍摄时间表"):
             await runtime.start()
         assert not runtime.accepting_signals
         assert camera_sdk.opened_serials == []
@@ -298,10 +299,9 @@ async def test_missing_machine_schedule_rejects_monitoring_before_opening_device
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("frame_rate_enabled", [False, True])
-async def test_three_machines_apply_common_frame_rate_configuration(camera_environment, frame_rate_enabled, caplog):
-    """验证公共相机参数实际生效，日志只记录当前启用的采集控制。"""
-    # 配置公共帧率，并保留三台启用机器。
+async def test_three_machines_use_capture_schedules_for_frame_rate(camera_environment, caplog):
+    """连接阶段不传入公共帧率，日志明确帧率来自本机时间表。"""
+    # 保留三台启用机器和其他公共相机参数。
     caplog.set_level(logging.DEBUG)
     configuration, camera_sdk = camera_environment
     configuration = replace(
@@ -309,8 +309,6 @@ async def test_three_machines_apply_common_frame_rate_configuration(camera_envir
         camera_pixel_format="Mono8",
         camera_exposure_time_us=86.5,
         camera_gain=2.5,
-        camera_frame_rate_enabled=frame_rate_enabled,
-        camera_frame_rate_fps=125.5,
         capture_qualified_frame_count=32,
         capture_timeout_ms=5300,
         capture_start_delay_ms=1700,
@@ -323,15 +321,15 @@ async def test_three_machines_apply_common_frame_rate_configuration(camera_envir
         await runtime.start()
         assert camera_sdk.opened_serials == ["CAM1", "CAM2", "CAM3"]
         for parameters in camera_sdk.opened_parameters.values():
-            assert parameters["frame_rate_enabled"] is frame_rate_enabled
-            assert parameters["frame_rate_fps"] == 125.5
+            assert "frame_rate_enabled" not in parameters
+            assert "frame_rate_fps" not in parameters
 
-        # 检查机器配置保留公共帧率，监测启动后等待现有业务信号。
+        # 机器配置不再保留公共帧率字段。
         assert runtime.has_started and runtime.accepting_signals
         for machine in runtime.machines.values():
             machine_configuration = machine.machine_config
-            assert machine_configuration.camera_frame_rate_enabled is frame_rate_enabled
-            assert machine_configuration.camera_frame_rate_fps == 125.5
+            assert not hasattr(machine_configuration, "camera_frame_rate_enabled")
+            assert not hasattr(machine_configuration, "camera_frame_rate_fps")
             assert machine.camera.qualified_frame_count == 32
 
         # 公共相机配置只输出一条，并保留实际生效的公共值。
@@ -352,12 +350,9 @@ async def test_three_machines_apply_common_frame_rate_configuration(camera_envir
         assert "时间模式" not in configuration_message
         assert "帧数模式" not in configuration_message
 
-        # 关闭帧率限制时隐藏保存的目标帧率。
-        if frame_rate_enabled:
-            assert "帧率限制125.5FPS" in configuration_message
-        else:
-            assert "帧率限制关闭" in configuration_message
-            assert "125.5" not in configuration_message
+        # 帧率日志不再引用连接阶段的旧设置。
+        assert "帧率按本机拍摄时间表" in configuration_message
+        assert "帧率限制关闭" not in configuration_message
     finally:
         await runtime.stop()
 

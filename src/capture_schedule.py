@@ -1,34 +1,37 @@
-"""定义每台机器的分段帧率时间表和保存校验。"""
+"""定义每台机器的分段拍摄时间表和保存校验。"""
 
 import math
 from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
-class FrameRateStep:
-    """保存从本轮相机就绪开始计算的生效时间和目标帧率。"""
+class CaptureScheduleStep:
+    """保存从本轮相机就绪开始计算的生效时间和帧率。"""
 
     after_ms: int
     fps: float
 
 
-def parse_frame_rate_schedule(schedule: list[dict]) -> tuple[FrameRateStep, ...]:
+def parse_capture_schedule(schedule: list[dict]) -> tuple[CaptureScheduleStep, ...]:
     """校验时间表并生成不可修改的本轮配置。
 
     Args:
-        schedule: 按生效顺序填写的 after_ms、fps 列表。
+        schedule: 按生效顺序填写的 after_ms、fps 列表；忽略旧曝光字段。
 
     Returns:
-        时间严格递增、帧率不下降的档位元组；非法输入抛出 ValueError。
+        时间有序、帧率不下降的档位元组；非法输入抛出 ValueError。
     """
     # 检查时间表是否为空。
     if not isinstance(schedule, list) or not schedule:
-        raise ValueError("请至少配置一档拍摄帧率，第一档从 0 毫秒开始。")
-    frame_rate_steps = []
+        raise ValueError("请至少配置一档拍摄参数，第一档从 0 毫秒开始。")
+    capture_steps = []
     for step_number, step_data in enumerate(schedule, start=1):
         # 检查当前档位的字段。
-        if not isinstance(step_data, dict) or set(step_data) != {"after_ms", "fps"}:
-            raise ValueError(f"第 {step_number} 档必须包含生效时间 after_ms 和帧率 fps。")
+        if not isinstance(step_data, dict) or set(step_data) not in (
+            {"after_ms", "fps"},
+            {"after_ms", "fps", "exposure_time_us"},
+        ):
+            raise ValueError(f"第 {step_number} 档必须包含生效时间和帧率。")
 
         # 生效时间使用非负整数毫秒，首档必须从零开始。
         after_ms = step_data["after_ms"]
@@ -49,9 +52,9 @@ def parse_frame_rate_schedule(schedule: list[dict]) -> tuple[FrameRateStep, ...]
             raise ValueError(f"第 {step_number} 档帧率必须是大于零的有限数值。")
 
         # 检查后续档位的排列顺序。
-        if frame_rate_steps and after_ms <= frame_rate_steps[-1].after_ms:
+        if capture_steps and after_ms <= capture_steps[-1].after_ms:
             raise ValueError(f"第 {step_number} 档生效时间必须晚于上一档。")
-        if frame_rate_steps and fps < frame_rate_steps[-1].fps:
+        if capture_steps and fps < capture_steps[-1].fps:
             raise ValueError(f"第 {step_number} 档帧率不能低于上一档。")
-        frame_rate_steps.append(FrameRateStep(after_ms=after_ms, fps=fps))
-    return tuple(frame_rate_steps)
+        capture_steps.append(CaptureScheduleStep(after_ms=after_ms, fps=fps))
+    return tuple(capture_steps)

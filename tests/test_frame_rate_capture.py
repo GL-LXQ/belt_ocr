@@ -7,8 +7,8 @@ import pytest
 
 from src.camera import camera as camera_module
 from src.camera.camera import CaptureTask
-from src.exceptions import FrameRateControlError, OCRProcessingError
-from src.frame_rate_schedule import FrameRateStep
+from src.exceptions import CameraParameterError, OCRProcessingError
+from src.capture_schedule import CaptureScheduleStep
 
 
 class ControlledCamera:
@@ -27,18 +27,24 @@ class ControlledCamera:
         self.write_error = None
         self.prepare_error = None
 
-    def prepare_frame_rate_schedule(self, schedule):
+    def prepare_capture_schedule(self, schedule):
         self.events.append(("prepare", schedule[0].fps, threading.get_ident()))
         self.clock.now_ms += 400
         if self.prepare_error is not None:
             raise self.prepare_error
-        return schedule[0].fps
+        return {
+            "fps": schedule[0].fps,
+        }
 
-    def set_frame_rate(self, target_fps):
-        self.events.append(("set", target_fps, threading.get_ident()))
+    def apply_capture_step(self, step, previous_step, *, step_number):
+        if step.fps == previous_step.fps:
+            return {}
+        self.events.append(("set", step.fps, threading.get_ident()))
         if self.write_error is not None:
             raise self.write_error
-        return target_fps
+        return {
+            "fps": step.fps,
+        }
 
     def start_grabbing(self):
         self.clock.now_ms += 300
@@ -74,7 +80,7 @@ def create_capture(camera, schedule, *, frame_count=5, timeout_ms=8000):
         capture_start_time=0,
         timeout_ms=50,
         capture_timeout_ms=timeout_ms,
-        frame_rate_schedule=tuple(schedule),
+        capture_schedule=tuple(schedule),
     )
 
     def complete_capture(frame, frame_index):
@@ -88,11 +94,14 @@ def create_capture(camera, schedule, *, frame_count=5, timeout_ms=8000):
 def test_schedule_clock_starts_after_preparation_and_holds_last_step(capture_clock):
     """排队和启动耗时不消耗档位，边界到达时切换，末档不重复写入。"""
     camera = ControlledCamera(capture_clock, [1000] * 5)
-    task = create_capture(camera, [FrameRateStep(0, 5), FrameRateStep(2000, 10), FrameRateStep(4000, 20)])
+    task = create_capture(
+        camera,
+        [CaptureScheduleStep(0, 5), CaptureScheduleStep(2000, 10), CaptureScheduleStep(4000, 20)],
+    )
     result = task.run_capture()
 
     # 首档在取流前设置，其余档位在同一线程按实际拍摄时长切换。
-    updates = result.statistics["frame_rate_updates"]
+    updates = result.statistics["capture_settings_updates"]
     assert [update["target_fps"] for update in updates] == [5, 10, 20]
     assert [round(update["elapsed_ms"]) for update in updates] == [0, 2000, 4000]
     assert [event[0] for event in camera.events[:2]] == ["prepare", "start"]
@@ -106,11 +115,11 @@ def test_slow_read_skips_expired_steps_without_replaying(capture_clock):
     camera = ControlledCamera(capture_clock, [2300, 100, 100])
     task = create_capture(
         camera,
-        [FrameRateStep(0, 5), FrameRateStep(2000, 10), FrameRateStep(2200, 20)],
+        [CaptureScheduleStep(0, 5), CaptureScheduleStep(2000, 10), CaptureScheduleStep(2200, 20)],
         frame_count=3,
     )
     result = task.run_capture()
-    assert [update["target_fps"] for update in result.statistics["frame_rate_updates"]] == [5, 20]
+    assert [update["target_fps"] for update in result.statistics["capture_settings_updates"]] == [5, 20]
     assert [event[1] for event in camera.events if event[0] == "set"] == [20]
 
 
@@ -118,7 +127,7 @@ def test_slow_read_skips_expired_steps_without_replaying(capture_clock):
 def test_stop_conditions_prevent_due_rate_change(capture_clock, stop_kind):
     """停拍条件与切档时间同时到达时，不再执行切档。"""
     camera = ControlledCamera(capture_clock, [2000])
-    task = create_capture(camera, [FrameRateStep(0, 5), FrameRateStep(2000, 10)], frame_count=1)
+    task = create_capture(camera, [CaptureScheduleStep(0, 5), CaptureScheduleStep(2000, 10)], frame_count=1)
     if stop_kind == "timeout":
         task.capture_timeout_ms = 2000
         task.on_frame_received = None
@@ -145,10 +154,14 @@ def test_stop_conditions_prevent_due_rate_change(capture_clock, stop_kind):
 def test_future_steps_do_not_extend_safety_timeout(capture_clock, future_after_ms):
     """晚于安全时限的档位保留在配置中，但不会延长拍摄或执行。"""
     camera = ControlledCamera(capture_clock, [1000] * 3)
-    task = create_capture(camera, [FrameRateStep(0, 5), FrameRateStep(future_after_ms, 10)], timeout_ms=3000)
+    task = create_capture(
+        camera,
+        [CaptureScheduleStep(0, 5), CaptureScheduleStep(future_after_ms, 10)],
+        timeout_ms=3000,
+    )
     result = task.run_capture()
     assert result.statistics["stop_reason"] == "capture_timeout"
-    assert [update["target_fps"] for update in result.statistics["frame_rate_updates"]] == [5]
+    assert [update["target_fps"] for update in result.statistics["capture_settings_updates"]] == [5]
     assert len(result.frames) == 3
 
 
@@ -156,13 +169,13 @@ def test_future_steps_do_not_extend_safety_timeout(capture_clock, future_after_m
 def test_parameter_failure_ends_capture_without_disabling_camera(capture_clock, failure_phase):
     """首档或后续切档失败时结束本轮，不自动重试或退回固定帧率。"""
     camera = ControlledCamera(capture_clock, [2000, 1000])
-    failure = FrameRateControlError("参数不可写", failure_phase, 10, 0x80000106)
+    failure = CameraParameterError("参数不可写", failure_phase, "AcquisitionFrameRate", 10, 0x80000106)
     if failure_phase == "prepare":
         camera.prepare_error = failure
     else:
         camera.write_error = failure
-    task = create_capture(camera, [FrameRateStep(0, 5), FrameRateStep(2000, 10)])
-    with pytest.raises(FrameRateControlError) as raised:
+    task = create_capture(camera, [CaptureScheduleStep(0, 5), CaptureScheduleStep(2000, 10)])
+    with pytest.raises(CameraParameterError) as raised:
         task.run_capture()
     assert raised.value is failure
     assert not camera.faulted
@@ -173,8 +186,26 @@ def test_parameter_failure_ends_capture_without_disabling_camera(capture_clock, 
 def test_each_new_capture_restores_first_step(capture_clock):
     """上一轮到达高帧率后，下一轮重新设置首档并从零计时。"""
     camera = ControlledCamera(capture_clock, [2000, 1000])
-    schedule = [FrameRateStep(0, 5), FrameRateStep(2000, 10)]
+    schedule = [CaptureScheduleStep(0, 5), CaptureScheduleStep(2000, 10)]
     for capture_number in range(2):
         task = create_capture(camera, schedule, frame_count=2)
         task.run_capture()
     assert [event[1] for event in camera.events if event[0] in ("prepare", "set")] == [5, 10, 5, 10]
+
+
+def test_identical_frame_rate_stages_are_skipped(capture_clock):
+    """帧率保持不变的档位不重复设置，切档记录只包含帧率。"""
+    camera = ControlledCamera(capture_clock, [1000] * 5)
+    schedule = [
+        CaptureScheduleStep(0, 5),
+        CaptureScheduleStep(1000, 5),
+        CaptureScheduleStep(2000, 10),
+        CaptureScheduleStep(3000, 10),
+        CaptureScheduleStep(4000, 20),
+    ]
+    result = create_capture(camera, schedule).run_capture()
+    updates = result.statistics["capture_settings_updates"]
+    assert [round(update["elapsed_ms"]) for update in updates] == [0, 2000, 4000]
+    assert [update["accepted_fps"] for update in updates] == [5, 10, 20]
+    assert [update["step_number"] for update in updates] == [1, 3, 5]
+    assert all(set(update) == {"elapsed_ms", "step_number", "target_fps", "accepted_fps"} for update in updates)

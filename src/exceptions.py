@@ -6,25 +6,42 @@ class MvsError(RuntimeError):
     """记录 SDK 操作失败。"""
 
 
-class FrameRateControlError(MvsError):
-    """记录帧率控制失败的阶段、目标值和 SDK 错误码。"""
+class CameraParameterError(MvsError):
+    """记录拍摄参数设置失败的档位、参数、目标和 SDK 错误码。"""
 
-    def __init__(self, message: str, phase: str, target_fps: float | None = None, error_code: int | None = None):
-        """保存本次帧率控制错误。
+    def __init__(
+        self,
+        message: str,
+        phase: str,
+        parameter_name: str,
+        target_value: float | int | str,
+        error_code: int | None = None,
+        step_number: int = 1,
+    ):
+        """保存本次拍摄参数错误。
 
         Args:
             message: 具体失败说明。
             phase: 失败的控制阶段。
-            target_fps: 当前操作的目标帧率。
+            parameter_name: SDK 参数名称。
+            target_value: 当前参数的目标值。
             error_code: SDK 返回码，配置校验失败时为空。
+            step_number: 从一开始的档位编号。
 
         Returns:
             无返回值，异常文本包含控制阶段和原始错误。
         """
         self.phase = phase
-        self.target_fps = target_fps
+        self.parameter_name = parameter_name
+        self.target_value = target_value
         self.error_code = error_code
-        error_message = f"帧率控制失败，阶段：{phase}，目标：{target_fps} FPS，{message}"
+        self.step_number = step_number
+
+        # 整理现场可定位到档位和参数的错误文本。
+        error_message = (
+            f"拍摄参数设置失败，第 {step_number} 档，阶段：{phase}，"
+            f"参数：{parameter_name}，目标：{target_value}，{message}"
+        )
         if error_code is not None:
             error_message += f"，SDK 错误码：0x{error_code:08X}"
         super().__init__(error_message)

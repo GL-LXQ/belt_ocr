@@ -39,7 +39,7 @@ def ocr_environment(tmp_path, monkeypatch):
     repository = MachineRepo(configuration.database_path)
     for number in range(1, 4):
         machine_id = repository.insert(f"测试机器{number}", f"CAM{number}", f"FREQ{number}")
-        repository.save_frame_rate_schedule(machine_id, [{
+        repository.save_capture_schedule(machine_id, [{
             "after_ms": 0,
             "fps": 100,
         }])

@@ -59,7 +59,7 @@ async def delayed_runtime(tmp_path, monkeypatch):
             f"CAM{machine_number}",
             f"FREQ{machine_number}",
         )
-        runtime.database.machine_repo.save_frame_rate_schedule(machine_id, [{
+        runtime.database.machine_repo.save_capture_schedule(machine_id, [{
             "after_ms": 0,
             "fps": 100,
         }])
@@ -76,8 +76,10 @@ async def delayed_runtime(tmp_path, monkeypatch):
             abnormal_image_count=0,
             start_grabbing=Mock(side_effect=AssertionError("不应启动取流")),
             stop_grabbing=Mock(),
-            prepare_frame_rate_schedule=Mock(return_value=100.0),
-            set_frame_rate=Mock(side_effect=lambda target_fps: target_fps),
+            prepare_capture_schedule=Mock(return_value={
+                "fps": 100.0,
+            }),
+            apply_capture_step=Mock(),
         )
         machine.initialized = True
 

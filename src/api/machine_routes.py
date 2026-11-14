@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Path as ApiPath, Request
 from pydantic import JsonValue
 
-from src.api.models import ApiResult, FrameRateScheduleInput, MachineInput
+from src.api.models import ApiResult, CaptureScheduleInput, MachineInput
 from src.api.responses import make_response
 from src.result import Result
 from src.service.machine_service import MachineService
@@ -73,8 +73,8 @@ def create_machine_router() -> APIRouter:
     router = APIRouter()
 
     @router.get("/machines/{machine_id}/frame-rate-schedule", response_model=ApiResult[JsonValue])
-    async def get_frame_rate_schedule(machine_id: Annotated[int, ApiPath(ge=1, le=2**63 - 1)], request: Request):
-        """读取单台机器的帧率时间表。
+    async def get_capture_schedule(machine_id: Annotated[int, ApiPath(ge=1, le=2**63 - 1)], request: Request):
+        """读取单台机器的拍摄时间表。
 
         Args:
             machine_id: 机器编号。
@@ -84,15 +84,15 @@ def create_machine_router() -> APIRouter:
             机器身份和时间表，未配置时 schedule 为空。
         """
         try:
-            data = await asyncio.to_thread(request.app.state.machine_service.get_frame_rate_schedule, machine_id)
+            data = await asyncio.to_thread(request.app.state.machine_service.get_capture_schedule, machine_id)
             return make_response(Result.ok(data))
         except MachineServiceError as error:
             return make_response(Result.error(str(error)))
 
     @router.put("/machines/{machine_id}/frame-rate-schedule", response_model=ApiResult[JsonValue])
-    async def save_frame_rate_schedule(
+    async def save_capture_schedule(
         machine_id: Annotated[int, ApiPath(ge=1, le=2**63 - 1)],
-        schedule_input: FrameRateScheduleInput,
+        schedule_input: CaptureScheduleInput,
         request: Request,
     ):
         """允许监测期间保存时间表，下一轮采集读取新配置。
@@ -107,7 +107,7 @@ def create_machine_router() -> APIRouter:
         """
         try:
             data = await asyncio.to_thread(
-                request.app.state.machine_service.save_frame_rate_schedule,
+                request.app.state.machine_service.save_capture_schedule,
                 machine_id,
                 schedule_input.schedule,
             )

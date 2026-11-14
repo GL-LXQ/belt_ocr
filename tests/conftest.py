@@ -79,18 +79,22 @@ def simulated_frame_source(monkeypatch):
         MV_CC_FreeImageBuffer=Mock(return_value=errors.MV_OK),
         MV_CC_StopGrabbing=Mock(return_value=errors.MV_OK),
         MV_CC_SetBoolValue=Mock(return_value=errors.MV_OK),
+        MV_CC_SetEnumValueByString=Mock(return_value=errors.MV_OK),
     )
-    source.frame_rate_fps = 100.0
+    source.parameter_values = {
+        "AcquisitionFrameRate": 100.0,
+        "ExposureTime": 80.0,
+    }
 
     # 保留真实帧率封装，模拟设备参数读写和范围。
     def read_frame_rate(name, parameter):
-        parameter.fCurValue = source.frame_rate_fps
+        parameter.fCurValue = source.parameter_values[name]
         parameter.fMin = 1.0
         parameter.fMax = 1000.0
         return errors.MV_OK
 
     def write_frame_rate(name, value):
-        source.frame_rate_fps = value
+        source.parameter_values[name] = value
         return errors.MV_OK
 
     source.handle.MV_CC_GetFloatValue = Mock(side_effect=read_frame_rate)

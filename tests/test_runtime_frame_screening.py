@@ -14,8 +14,8 @@ import pytest
 
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
 from src.config_util import AppConfig
-from src.exceptions import FrameRateControlError
-from src.frame_rate_schedule import FrameRateStep
+from src.exceptions import CameraParameterError
+from src.capture_schedule import CaptureScheduleStep
 from src.enums import CycleState, EventType, FrequencyState, OCRState
 from src.logging_config import RuntimeLogFormatter
 from src.models import FrequencyMeasurement, OCRResult, RuntimeEvent
@@ -49,13 +49,15 @@ class SimulatedStreamingCamera:
         self.allow_frame_return = threading.Event()
         self.requested_frame_rates = []
 
-    def prepare_frame_rate_schedule(self, schedule):
-        self.requested_frame_rates.append(schedule[0].fps)
-        return schedule[0].fps
+    def prepare_capture_schedule(self, schedule):
+        return self.apply_capture_step(schedule[0], step_number=1)
 
-    def set_frame_rate(self, target_fps):
-        self.requested_frame_rates.append(target_fps)
-        return target_fps
+    def apply_capture_step(self, step, previous_step=None, *, step_number):
+        settings = {}
+        if previous_step is None or step.fps != previous_step.fps:
+            self.requested_frame_rates.append(step.fps)
+            settings["fps"] = step.fps
+        return settings
 
     def start_grabbing(self):
         # 初始化新一轮帧序号和停流状态。
@@ -196,7 +198,7 @@ async def create_runtime(
             f"CAM{machine_number}",
             f"FREQ{machine_number}",
         )
-        runtime.database.machine_repo.save_frame_rate_schedule(machine_id, [{
+        runtime.database.machine_repo.save_capture_schedule(machine_id, [{
             "after_ms": 0,
             "fps": 100,
         }])
@@ -287,7 +289,7 @@ async def test_live_schedule_update_only_changes_next_cycle_and_keeps_other_mach
         frame_interval_seconds=0.01,
     ) as runtime:
         service = runtime.machine_service
-        service.save_frame_rate_schedule(1, [
+        service.save_capture_schedule(1, [
             {
                 "after_ms": 0,
                 "fps": 5,
@@ -297,7 +299,7 @@ async def test_live_schedule_update_only_changes_next_cycle_and_keeps_other_mach
                 "fps": 10,
             },
         ])
-        service.save_frame_rate_schedule(2, [{
+        service.save_capture_schedule(2, [{
             "after_ms": 0,
             "fps": 7,
         }])
@@ -309,7 +311,7 @@ async def test_live_schedule_update_only_changes_next_cycle_and_keeps_other_mach
         peer_context = await start_cycle(runtime, "2")
 
         # 在旧轮取帧期间保存新表，旧快照不被修改。
-        service.save_frame_rate_schedule(1, [
+        service.save_capture_schedule(1, [
             {
                 "after_ms": 0,
                 "fps": 8,
@@ -319,7 +321,10 @@ async def test_live_schedule_update_only_changes_next_cycle_and_keeps_other_mach
                 "fps": 16,
             },
         ])
-        assert old_context.capture_task.frame_rate_schedule == (FrameRateStep(0, 5), FrameRateStep(30, 10))
+        assert old_context.capture_task.capture_schedule == (
+            CaptureScheduleStep(0, 5),
+            CaptureScheduleStep(30, 10),
+        )
         first_camera.allow_frame_return.set()
         await wait_until(lambda: old_context.cycle.ocr_state == OCRState.COMPLETED)
         await wait_until(lambda: peer_context.cycle.ocr_state == OCRState.COMPLETED)
@@ -332,19 +337,25 @@ async def test_live_schedule_update_only_changes_next_cycle_and_keeps_other_mach
         first_camera.blocked_read_sequence = None
         new_context = await start_cycle(runtime, "1")
         await wait_until(lambda: new_context.cycle.ocr_state == OCRState.COMPLETED)
-        assert new_context.capture_task.frame_rate_schedule == (FrameRateStep(0, 8), FrameRateStep(30, 16))
+        assert new_context.capture_task.capture_schedule == (
+            CaptureScheduleStep(0, 8),
+            CaptureScheduleStep(30, 16),
+        )
         assert first_camera.requested_frame_rates == [5, 10, 8, 16]
         assert runtime.machines["2"].camera.sdk_camera.requested_frame_rates == [7]
         assert runtime.failure is None
 
 
 @pytest.mark.asyncio
-async def test_rejected_rate_change_fails_only_cycle_and_allows_retry_after_config_change(tmp_path, monkeypatch):
+async def test_rejected_rate_change_fails_only_cycle_and_allows_retry_after_config_change(
+    tmp_path,
+    monkeypatch,
+):
     """真实事件流程保留参数失败原因，相机可在修正配置并复位后接受新轮。"""
     async with create_runtime(tmp_path, monkeypatch, frame_count=8, frame_interval_seconds=0.01) as runtime:
         machine = runtime.machines["1"]
         camera = machine.camera.sdk_camera
-        runtime.machine_service.save_frame_rate_schedule(1, [
+        runtime.machine_service.save_capture_schedule(1, [
             {
                 "after_ms": 0,
                 "fps": 5,
@@ -354,24 +365,34 @@ async def test_rejected_rate_change_fails_only_cycle_and_allows_retry_after_conf
                 "fps": 10,
             },
         ])
-        original_set_frame_rate = camera.set_frame_rate
+        original_apply_capture_step = camera.apply_capture_step
 
-        def reject_old_target(target_fps):
-            if target_fps == 10:
-                raise FrameRateControlError("参数不可写", "切换档位", target_fps, 0x80000106)
-            return original_set_frame_rate(target_fps)
+        def reject_old_target(step, previous_step=None, *, step_number):
+            if step.fps == 10:
+                raise CameraParameterError(
+                    "参数不可写",
+                    "切换档位",
+                    "AcquisitionFrameRate",
+                    step.fps,
+                    0x80000106,
+                    step_number,
+                )
+            return original_apply_capture_step(step, previous_step, step_number=step_number)
 
-        camera.set_frame_rate = reject_old_target
+        camera.apply_capture_step = reject_old_target
         failed_context = await start_cycle(runtime)
         await wait_until(lambda: failed_context.cycle.state == CycleState.FAILED)
         assert not camera.faulted
         assert machine.camera.available
         assert machine.machine_failure_reason is None
-        assert any("0x80000106" in reason and "目标：10" in reason for reason in failed_context.cycle.errors)
+        assert any(
+            "0x80000106" in reason and "AcquisitionFrameRate" in reason
+            for reason in failed_context.cycle.errors
+        )
         assert failed_context.cycle.cycle_id not in runtime.recognized_inputs
 
         # 保存修正配置并收到真实复位后，只重试新的现场周期。
-        runtime.machine_service.save_frame_rate_schedule(1, [{
+        runtime.machine_service.save_capture_schedule(1, [{
             "after_ms": 0,
             "fps": 8,
         }])
@@ -380,7 +401,7 @@ async def test_rejected_rate_change_fails_only_cycle_and_allows_retry_after_conf
         new_context = await start_cycle(runtime)
         await wait_until(lambda: new_context.cycle.ocr_state == OCRState.COMPLETED)
         assert new_context.cycle.cycle_id != failed_context.cycle.cycle_id
-        assert new_context.capture_task.frame_rate_schedule == (FrameRateStep(0, 8),)
+        assert new_context.capture_task.capture_schedule == (CaptureScheduleStep(0, 8),)
         assert failed_context.cycle.state == CycleState.FAILED
         assert runtime.failure is None
 

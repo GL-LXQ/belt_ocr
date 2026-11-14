@@ -8,7 +8,7 @@ import { formatDate } from '../lib/format'
 import { useRequest } from '../composables/useRequest'
 import { runtime } from '../composables/useRuntime'
 import StatePanel from '../components/StatePanel.vue'
-import FrameRateScheduleEditor from '../components/FrameRateScheduleEditor.vue'
+import CaptureScheduleEditor from '../components/CaptureScheduleEditor.vue'
 const request = useRequest<{ machines: Machine[] }>()
 const { data, loading, error } = request
 const editor = ref(false)
@@ -236,7 +236,7 @@ onActivated(() => {
       type="warning"
       :closable="false"
       show-icon
-      title="监测尚未完全停止。帧率时间表可保存并于下一轮生效；其他机器配置需等待设备清理完成后修改。"
+      title="监测尚未完全停止，机器信息暂不可修改。"
     />
     <ElAlert
       v-if="notice"
@@ -339,9 +339,9 @@ onActivated(() => {
                 text
                 type="primary"
                 :disabled="saving"
-                :aria-label="`配置 ${machine.machine_name} 的帧率时间表`"
+                :aria-label="`配置 ${machine.machine_name} 的拍摄时间表`"
                 @click="scheduleMachine = machine"
-                >帧率时间表</ElButton
+                >拍摄时间表</ElButton
               >
               <ElButton
                 text
@@ -371,7 +371,7 @@ onActivated(() => {
         </ElTableColumn>
       </ElTable>
     </section>
-    <FrameRateScheduleEditor
+    <CaptureScheduleEditor
       v-if="scheduleMachine"
       :key="scheduleMachine.id"
       :machine="scheduleMachine"

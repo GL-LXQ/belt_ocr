@@ -260,8 +260,6 @@ class SystemRuntime:
                 camera_line_mode=self.config.camera_line_mode,
                 camera_line_source=self.config.camera_line_source,
                 camera_strobe_enabled=self.config.camera_strobe_enabled,
-                camera_frame_rate_enabled=self.config.camera_frame_rate_enabled,
-                camera_frame_rate_fps=self.config.camera_frame_rate_fps,
             )
 
             # 建立本机采集器，接入事件入口与系统故障回调。
@@ -303,7 +301,7 @@ class SystemRuntime:
                 notify_machine_status=notify_machine_status,
                 notify_machine_warning=notify_machine_warning,
                 notify_cycle_finished=notify_cycle_finished,
-                frame_rate_schedule_provider=partial(self.machine_service.load_frame_rate_schedule, machine_row["id"]),
+                capture_schedule_provider=partial(self.machine_service.load_capture_schedule, machine_row["id"]),
                 frame_screening_worker=FrameScreeningWorker(
                     self.text_recognizer,
                     machine_config.machine_id,
@@ -374,8 +372,8 @@ class SystemRuntime:
             if notify_runtime_ready is not None:
                 notify_runtime_ready(self)
 
-            # 启动设备前检查所有启用机器的帧率时间表。
-            await run_blocking_operation(self.machine_service.validate_enabled_frame_rate_schedules)
+            # 启动设备前检查所有启用机器的拍摄时间表。
+            await run_blocking_operation(self.machine_service.validate_enabled_capture_schedules)
 
             # 读取启用机器并逐台建立机器运行对象。
             self.initialize_machines(
@@ -409,12 +407,10 @@ class SystemRuntime:
                 else f"增益{self.config.camera_gain:g}",
             ]
 
-            # 只记录参与本次采集控制的帧率和停止参数。
-            camera_configuration_details.append(
-                f"帧率限制{self.config.camera_frame_rate_fps:g}FPS"
-                if self.config.camera_frame_rate_enabled
-                else "帧率限制关闭"
-            )
+            # 帧率由每台机器的拍摄时间表控制。
+            camera_configuration_details.append("帧率按本机拍摄时间表")
+
+            # 记录本次采集的合格帧目标。
             camera_configuration_details.append(f"满{self.config.capture_qualified_frame_count}张合格帧停止")
 
             # 补充采集超时、启动延迟和单次取帧超时。
@@ -475,8 +471,6 @@ class SystemRuntime:
                         line_mode=machine_config.camera_line_mode,
                         line_source=machine_config.camera_line_source,
                         strobe_enabled=machine_config.camera_strobe_enabled,
-                        frame_rate_enabled=machine_config.camera_frame_rate_enabled,
-                        frame_rate_fps=machine_config.camera_frame_rate_fps,
                         image_region=self.camera_region,
                     )
                 # 记录单台相机设备连接失败。

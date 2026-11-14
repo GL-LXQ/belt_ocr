@@ -4,7 +4,7 @@ import logging
 import sqlite3
 from dataclasses import asdict
 
-from src.frame_rate_schedule import FrameRateStep, parse_frame_rate_schedule
+from src.capture_schedule import CaptureScheduleStep, parse_capture_schedule
 from src.logging_config import summarize_log_reason
 from src.repo.machine_repo import MachineRepo
 from src.exceptions import MachineDuplicateFieldError, MachineRequiredFieldError, MachineServiceError
@@ -203,7 +203,7 @@ class MachineService:
             # 抛出可直接展示的业务提示。
             raise MachineServiceError("机器删除失败。") from error
 
-    def get_frame_rate_schedule(self, machine_id: int) -> dict:
+    def get_capture_schedule(self, machine_id: int) -> dict:
         """读取指定机器的拍摄时间表。
 
         Args:
@@ -213,14 +213,18 @@ class MachineService:
             机器身份和时间表；不存在或数据库失败时抛出业务异常。
         """
         try:
-            schedule_record = self.machine_repo.get_frame_rate_schedule(machine_id)
+            schedule_record = self.machine_repo.get_capture_schedule(machine_id)
         except sqlite3.Error as error:
-            raise MachineServiceError("帧率时间表读取失败。") from error
+            raise MachineServiceError("拍摄时间表读取失败。") from error
         if schedule_record is None:
             raise MachineServiceError("机器不存在或已删除。")
+
+        # 从旧时间表中移除已经停用的曝光字段。
+        for step in schedule_record["schedule"]:
+            step.pop("exposure_time_us", None)
         return schedule_record
 
-    def save_frame_rate_schedule(self, machine_id: int, schedule: list[dict]) -> dict:
+    def save_capture_schedule(self, machine_id: int, schedule: list[dict]) -> dict:
         """校验并保存整张时间表，监测中的当前周期不受影响。
 
         Args:
@@ -232,7 +236,7 @@ class MachineService:
         """
         # 检查页面提交的完整时间表。
         try:
-            steps = parse_frame_rate_schedule(schedule)
+            steps = parse_capture_schedule(schedule)
         except ValueError as error:
             raise MachineServiceError(str(error)) from error
 
@@ -241,9 +245,9 @@ class MachineService:
 
         # 保存完整时间表。
         try:
-            changed_rows = self.machine_repo.save_frame_rate_schedule(machine_id, normalized_schedule)
+            changed_rows = self.machine_repo.save_capture_schedule(machine_id, normalized_schedule)
         except sqlite3.Error as error:
-            raise MachineServiceError("帧率时间表保存失败。") from error
+            raise MachineServiceError("拍摄时间表保存失败。") from error
         if not changed_rows:
             raise MachineServiceError("机器不存在或已删除。")
         return {
@@ -251,7 +255,7 @@ class MachineService:
             "schedule": normalized_schedule,
         }
 
-    def load_frame_rate_schedule(self, machine_id: int) -> tuple[FrameRateStep, ...]:
+    def load_capture_schedule(self, machine_id: int) -> tuple[CaptureScheduleStep, ...]:
         """读取并校验监测使用的独立时间表快照。
 
         Args:
@@ -260,15 +264,15 @@ class MachineService:
         Returns:
             不可修改的档位元组；缺少或非法配置时提示具体机器。
         """
-        schedule_record = self.get_frame_rate_schedule(machine_id)
+        schedule_record = self.get_capture_schedule(machine_id)
         try:
-            return parse_frame_rate_schedule(schedule_record["schedule"])
+            return parse_capture_schedule(schedule_record["schedule"])
         except ValueError as error:
             machine_name = schedule_record["machine_name"]
-            raise MachineServiceError(f"机器 {machine_name}（{machine_id}）的帧率时间表无效：{error}") from error
+            raise MachineServiceError(f"机器 {machine_name}（{machine_id}）的拍摄时间表无效：{error}") from error
 
-    def validate_enabled_frame_rate_schedules(self) -> None:
-        """检查所有启用机器是否有合法的帧率时间表。
+    def validate_enabled_capture_schedules(self) -> None:
+        """检查所有启用机器是否有合法的拍摄时间表。
 
         Args:
             无外部参数。
@@ -284,7 +288,7 @@ class MachineService:
 
         # 逐台检查启用机器的时间表。
         for machine in enabled_machines:
-            self.load_frame_rate_schedule(machine["id"])
+            self.load_capture_schedule(machine["id"])
 
     def list_machines(self) -> dict[str, list[dict]]:
         """按编号读取全部机器信息。

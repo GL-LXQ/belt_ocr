@@ -50,8 +50,8 @@ class MachineInput(BaseModel):
     remark: str | None = Field(default=None, max_length=2000)
 
 
-class FrameRateScheduleInput(BaseModel):
-    """保存指定机器的完整帧率时间表，业务层执行档位校验。"""
+class CaptureScheduleInput(BaseModel):
+    """保存指定机器的完整拍摄时间表，业务层执行档位校验。"""
 
     model_config = ConfigDict(extra="forbid")
     schedule: list[dict[str, JsonValue]]

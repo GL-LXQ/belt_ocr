@@ -11,7 +11,7 @@ import pytest
 from src.api.machine_routes import create_machine_router
 from src.database import initialize_database_schema
 from src.exceptions import MachineServiceError
-from src.frame_rate_schedule import FrameRateStep, parse_frame_rate_schedule
+from src.capture_schedule import CaptureScheduleStep, parse_capture_schedule
 from src.repo.machine_repo import MachineRepo
 from src.service.machine_service import MachineService
 
@@ -98,13 +98,13 @@ def test_invalid_schedule_does_not_replace_saved_configuration(machine_service, 
         "after_ms": 0,
         "fps": 5,
     }]
-    machine_service.save_frame_rate_schedule(1, baseline)
+    machine_service.save_capture_schedule(1, baseline)
     with pytest.raises(MachineServiceError, match=reason):
-        machine_service.save_frame_rate_schedule(1, schedule)
+        machine_service.save_capture_schedule(1, schedule)
 
     # 保存失败后，数据库中的基线保持完整。
-    assert machine_service.get_frame_rate_schedule(1)["schedule"] == baseline
-    assert machine_service.get_frame_rate_schedule(2)["schedule"] == []
+    assert machine_service.get_capture_schedule(1)["schedule"] == baseline
+    assert machine_service.get_capture_schedule(2)["schedule"] == []
 
 
 def test_machine_schedules_are_independent_and_snapshots_do_not_change(machine_service):
@@ -119,32 +119,32 @@ def test_machine_schedules_are_independent_and_snapshots_do_not_change(machine_s
             "fps": 5,
         },
     ]
-    machine_service.save_frame_rate_schedule(1, first_schedule)
-    machine_service.save_frame_rate_schedule(2, [{
+    machine_service.save_capture_schedule(1, first_schedule)
+    machine_service.save_capture_schedule(2, [{
         "after_ms": 0,
         "fps": 7,
     }])
-    first_snapshot = machine_service.load_frame_rate_schedule(1)
+    first_snapshot = machine_service.load_capture_schedule(1)
 
     # 修改机器一后，旧快照和机器二均保持原值。
-    machine_service.save_frame_rate_schedule(1, [{
+    machine_service.save_capture_schedule(1, [{
         "after_ms": 0,
         "fps": 9,
     }])
-    assert first_snapshot == (FrameRateStep(0, 5), FrameRateStep(6000, 5))
-    assert machine_service.load_frame_rate_schedule(1) == (FrameRateStep(0, 9),)
-    assert machine_service.load_frame_rate_schedule(2) == (FrameRateStep(0, 7),)
+    assert first_snapshot == (CaptureScheduleStep(0, 5), CaptureScheduleStep(6000, 5))
+    assert machine_service.load_capture_schedule(1) == (CaptureScheduleStep(0, 9),)
+    assert machine_service.load_capture_schedule(2) == (CaptureScheduleStep(0, 7),)
     reread = MachineService(MachineRepo(machine_service.machine_repo.database_path))
-    assert reread.load_frame_rate_schedule(1) == (FrameRateStep(0, 9),)
+    assert reread.load_capture_schedule(1) == (CaptureScheduleStep(0, 9),)
 
 
 def test_missing_and_deleted_machines_report_clear_errors(machine_service):
     # 旧机器不自动生成默认帧率，读取运行配置时提示对应机器。
-    with pytest.raises(MachineServiceError, match="机器一.*帧率时间表"):
-        machine_service.load_frame_rate_schedule(1)
+    with pytest.raises(MachineServiceError, match="机器一.*拍摄时间表"):
+        machine_service.load_capture_schedule(1)
     machine_service.machine_repo.soft_delete(1)
     with pytest.raises(MachineServiceError, match="不存在"):
-        machine_service.save_frame_rate_schedule(1, [{
+        machine_service.save_capture_schedule(1, [{
             "after_ms": 0,
             "fps": 5,
         }])
@@ -153,19 +153,19 @@ def test_missing_and_deleted_machines_report_clear_errors(machine_service):
 def test_startup_requires_schedules_only_for_enabled_machines(machine_service):
     """停用机器不阻止启动，重新启用时必须补齐该机时间表。"""
     # 只给启用的机器配置时间表。
-    machine_service.save_frame_rate_schedule(1, [
+    machine_service.save_capture_schedule(1, [
         {
             "after_ms": 0,
             "fps": 5,
         },
     ])
     machine_service.update_machine(2, "机器二", "CAM2", "FREQ2", enabled=False)
-    machine_service.validate_enabled_frame_rate_schedules()
+    machine_service.validate_enabled_capture_schedules()
 
     # 启用未配置的机器时，提示该机缺少时间表。
     machine_service.update_machine(2, "机器二", "CAM2", "FREQ2", enabled=True)
-    with pytest.raises(MachineServiceError, match="机器二.*帧率时间表"):
-        machine_service.validate_enabled_frame_rate_schedules()
+    with pytest.raises(MachineServiceError, match="机器二.*拍摄时间表"):
+        machine_service.validate_enabled_capture_schedules()
 
 
 def test_monitoring_allows_schedule_save_without_unlocking_machine_identity(machine_service):
@@ -208,6 +208,64 @@ def test_schedule_parser_returns_immutable_steps():
             "fps": 10,
         },
     ]
-    steps = parse_frame_rate_schedule(schedule)
+    steps = parse_capture_schedule(schedule)
     schedule[0]["fps"] = 99
-    assert steps == (FrameRateStep(0, 5), FrameRateStep(2000, 10))
+    assert steps == (CaptureScheduleStep(0, 5), CaptureScheduleStep(2000, 10))
+
+
+@pytest.mark.parametrize("legacy_exposure", [None, True, -1, 80, 500_000, "invalid"])
+def test_legacy_exposure_is_ignored_when_loading_and_saving(machine_service, legacy_exposure):
+    """旧曝光字段不参与校验、接口返回和新保存内容。"""
+    legacy_schedule = [
+        {
+            "after_ms": 0,
+            "fps": 5,
+            "exposure_time_us": legacy_exposure,
+        },
+        {
+            "after_ms": 2000,
+            "fps": 20,
+            "exposure_time_us": 100_000,
+        },
+    ]
+    machine_service.machine_repo.save_capture_schedule(1, legacy_schedule)
+    expected_schedule = [
+        {
+            "after_ms": 0,
+            "fps": 5,
+        },
+        {
+            "after_ms": 2000,
+            "fps": 20,
+        },
+    ]
+    assert machine_service.get_capture_schedule(1)["schedule"] == expected_schedule
+    assert machine_service.load_capture_schedule(1) == (CaptureScheduleStep(0, 5), CaptureScheduleStep(2000, 20))
+
+    # 保存后数据库也只保留生效时间和帧率。
+    result = machine_service.save_capture_schedule(1, legacy_schedule)
+    assert result["schedule"] == expected_schedule
+    assert machine_service.machine_repo.get_capture_schedule(1)["schedule"] == expected_schedule
+    machine_service.save_capture_schedule(2, expected_schedule)
+    machine_service.validate_enabled_capture_schedules()
+
+
+def test_two_field_schedule_can_be_used_without_exposure(machine_service):
+    """仅有时间和帧率的时间表可以直接启动监测。"""
+    schedule = [
+        {
+            "after_ms": 0,
+            "fps": 5,
+        },
+    ]
+    for machine_id in (1, 2):
+        machine_service.machine_repo.save_capture_schedule(machine_id, schedule)
+    machine_service.validate_enabled_capture_schedules()
+    assert machine_service.load_capture_schedule(1) == (CaptureScheduleStep(0, 5),)
+
+
+@pytest.mark.parametrize("step_data", [None, [0, 5], {"after_ms": 0, "fps": 5, "gain": 1}])
+def test_invalid_schedule_fields_are_rejected(step_data):
+    """只兼容已移除的曝光字段，其他非法字段仍然拒绝。"""
+    with pytest.raises(ValueError, match="必须包含生效时间和帧率"):
+        parse_capture_schedule([step_data])

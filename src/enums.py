@@ -73,7 +73,7 @@ class EventType(str, Enum):
     IO_BASELINE_RECEIVED = "IOBaselineReceived"  # IO 恢复后的首份电平
     CAPTURE_COMPLETED = "CaptureCompleted"  # 整轮采集结果
     CAPTURE_FAILED = "CaptureFailed"  # 相机采集设备故障
-    FRAME_RATE_CONTROL_FAILED = "FrameRateControlFailed"  # 本轮帧率参数被拒绝
+    CAPTURE_SETTINGS_FAILED = "CaptureSettingsFailed"  # 本轮拍摄参数被拒绝
     OCR_COMPLETED = "OCRCompleted"  # 整轮识别结果
     OCR_FAILED = "OCRFailed"  # 整轮文字识别失败
     OCR_TIMEOUT = "OCRTimeout"  # 文字识别超时

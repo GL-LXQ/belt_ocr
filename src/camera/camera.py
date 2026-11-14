@@ -14,8 +14,8 @@ from src.enums import EventType
 from src.config_util import DEFAULT_QUALIFIED_FRAME_COUNT
 from src.models import CaptureResult, RuntimeEvent, PublishEvent
 from src.camera.hikrobot_sdk import CameraFrame, MvsCamera
-from src.exceptions import FrameRateControlError, MvsError, OCRProcessingError
-from src.frame_rate_schedule import FrameRateStep
+from src.exceptions import CameraParameterError, MvsError, OCRProcessingError
+from src.capture_schedule import CaptureScheduleStep
 
 
 logger = logging.getLogger(__name__)
@@ -38,7 +38,7 @@ class CaptureTask:
     capture_timeout_ms: int = 3000  # 等待合格帧的采集安全超时毫秒数
     qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT  # 本轮目标合格帧数
     qualified_frame_limit_reached: threading.Event = field(default_factory=threading.Event)  # 合格帧满额通知
-    frame_rate_schedule: tuple[FrameRateStep, ...] = ()  # 本轮独立时间表快照
+    capture_schedule: tuple[CaptureScheduleStep, ...] = ()  # 本轮独立时间表快照
 
     # 保存本轮图片交接入口和交接失败结果。
     on_frame_received: Callable[[CameraFrame, int], None] | None = None
@@ -116,24 +116,25 @@ class CaptureTask:
         stop_reason = None
         capture_error = None
 
-        # 初始化本轮帧率档位和切档记录。
-        frame_rate_updates = []
-        frame_rate_step_index = 0
+        # 初始化本轮拍摄档位和切档记录。
+        capture_settings_updates = []
+        capture_step_index = 0
 
         try:
-            # 将本轮帧率配置计入 SDK 准备耗时。
+            # 将本轮参数配置计入 SDK 准备耗时。
             if not self.stop_requested.is_set():
                 sdk_start_at = time.monotonic()
 
-            # 开始取流前准备本轮帧率设置。
-            if not self.stop_requested.is_set() and self.frame_rate_schedule:
-                accepted_fps = self.sdk_camera.prepare_frame_rate_schedule(self.frame_rate_schedule)
+            # 开始取流前准备本轮拍摄参数。
+            if not self.stop_requested.is_set() and self.capture_schedule:
+                accepted_settings = self.sdk_camera.prepare_capture_schedule(self.capture_schedule)
 
                 # 保存首档设置的读回结果。
-                frame_rate_updates.append({
+                capture_settings_updates.append({
                     "elapsed_ms": 0.0,
-                    "target_fps": self.frame_rate_schedule[0].fps,
-                    "accepted_fps": accepted_fps,
+                    "step_number": 1,
+                    "target_fps": self.capture_schedule[0].fps,
+                    "accepted_fps": accepted_settings["fps"],
                 })
 
             # 未收到停止信号时启动取流。
@@ -166,35 +167,40 @@ class CaptureTask:
 
                 # 找出当前拍摄时间对应的档位。
                 elapsed_ms = (capture_checked_at - sdk_ready_at) * 1000
-                previous_step_index = frame_rate_step_index
-                while frame_rate_step_index + 1 < len(self.frame_rate_schedule):
-                    step = self.frame_rate_schedule[frame_rate_step_index + 1]
+                previous_step_index = capture_step_index
+                while capture_step_index + 1 < len(self.capture_schedule):
+                    step = self.capture_schedule[capture_step_index + 1]
                     if (
                         step.after_ms >= self.capture_timeout_ms
                         or capture_checked_at < sdk_ready_at + step.after_ms / 1000
                     ):
                         break
-                    frame_rate_step_index += 1
+                    capture_step_index += 1
 
-                # 只在目标帧率改变时设置相机。
-                if frame_rate_step_index != previous_step_index:
-                    previous_fps = self.frame_rate_schedule[previous_step_index].fps
-                    target_fps = self.frame_rate_schedule[frame_rate_step_index].fps
-                    if target_fps != previous_fps:
-                        accepted_fps = self.sdk_camera.set_frame_rate(target_fps)
+                # 应用本档变化的帧率。
+                if capture_step_index != previous_step_index:
+                    target_step = self.capture_schedule[capture_step_index]
+                    changed_settings = self.sdk_camera.apply_capture_step(
+                        target_step,
+                        self.capture_schedule[previous_step_index],
+                        step_number=capture_step_index + 1,
+                    )
 
-                        # 保存本次切档的时间和读回结果。
-                        frame_rate_updates.append({
+                    # 保存本次切档的时间和设备读回值。
+                    if changed_settings:
+                        accepted_settings.update(changed_settings)
+                        capture_settings_updates.append({
                             "elapsed_ms": elapsed_ms,
-                            "target_fps": target_fps,
-                            "accepted_fps": accepted_fps,
+                            "step_number": capture_step_index + 1,
+                            "target_fps": target_step.fps,
+                            "accepted_fps": accepted_settings["fps"],
                         })
                         logger.info(
-                            "相机帧率切档，序列号：%s，拍摄时间：%.1fms，目标：%g FPS，读回：%g FPS",
+                            "相机拍摄切档，序列号：%s，第%s档，拍摄时间：%.1fms，帧率：%g FPS",
                             self.sdk_camera.serial,
+                            capture_step_index + 1,
                             elapsed_ms,
-                            target_fps,
-                            accepted_fps,
+                            accepted_settings["fps"],
                         )
 
                     # 切档后再次检查是否需要停止拍照。
@@ -283,10 +289,10 @@ class CaptureTask:
                     stop_reason = "qualified_frame_count"
                     break
 
-        except FrameRateControlError as error:
-            # 记录本轮帧率设置失败。
+        except CameraParameterError as error:
+            # 记录本轮拍摄参数设置失败。
             capture_error = error
-            logger.error("相机帧率控制失败，相机序列号：%s，原因：%s", self.sdk_camera.serial, error)
+            logger.error("相机拍摄参数设置失败，相机序列号：%s，原因：%s", self.sdk_camera.serial, error)
             raise
         except Exception as error:
             # 保存采集首因。
@@ -385,7 +391,7 @@ class CaptureTask:
                 "qualified_frame_count": self.qualified_frame_count,
                 "stop_reason": stop_reason,
                 "actual_frame_rate_fps": actual_frame_rate_fps,
-                "frame_rate_updates": frame_rate_updates,
+                "capture_settings_updates": capture_settings_updates,
                 "capture_start_delay_ms": self.capture_start_delay_ms,
                 "delay_wait_ms": self.delay_wait_ms,
                 "capture_thread_wait_ms": capture_thread_wait_ms,
@@ -521,7 +527,7 @@ class Camera:
         *,
         on_frame_received: Callable[[CameraFrame, int], None] | None = None,
         on_capture_finished: Callable[[], None] | None = None,
-        frame_rate_schedule: tuple[FrameRateStep, ...] = (),
+        capture_schedule: tuple[CaptureScheduleStep, ...] = (),
     ) -> tuple[CaptureTask, asyncio.Task]:
         """启动本轮采集任务，采集结束后一次性发送结果。
 
@@ -530,7 +536,7 @@ class Camera:
             capture_start_time: START 事件记录的单调时间。
             on_frame_received: 非阻塞交接已复制帧及本轮帧序号的回调。
             on_capture_finished: 停流且释放采集锁后执行的非阻塞完成回调。
-            frame_rate_schedule: 当前周期独立的帧率时间表快照。
+            capture_schedule: 当前周期独立的拍摄时间表快照。
 
         Returns:
             返回示例：
@@ -560,7 +566,7 @@ class Camera:
                 qualified_frame_count=self.qualified_frame_count,
                 on_frame_received=on_frame_received,
                 on_capture_finished=on_capture_finished,
-                frame_rate_schedule=frame_rate_schedule,
+                capture_schedule=capture_schedule,
             )
 
         except Exception:
@@ -757,8 +763,8 @@ class Camera:
 
             # 根据相机故障状态选择本轮失败事件。
             event_type = EventType.CAPTURE_FAILED
-            if isinstance(capture_error, FrameRateControlError) and not capture_task.sdk_camera.faulted:
-                event_type = EventType.FRAME_RATE_CONTROL_FAILED
+            if isinstance(capture_error, CameraParameterError) and not capture_task.sdk_camera.faulted:
+                event_type = EventType.CAPTURE_SETTINGS_FAILED
             await self.publish_event(RuntimeEvent(
                 event_type,
                 self.machine_id,
