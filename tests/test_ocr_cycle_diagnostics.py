@@ -82,10 +82,12 @@ def test_orientation_is_reported_before_second_detection_and_recognition(
         call_count[0] += 1
         if call_count[0] == 2:
             assert any(event["stage"] == "orientation" for event in events)
+
+        # 第二次检测框使用上下补边后的图片坐标。
         polygons = (
             create_direction_polygons()
             if call_count[0] == 1
-            else [create_polygon(10, 40)]
+            else [create_polygon(10, 40, 203, 243)]
         )
         return [{"dt_polys": polygons}]
 

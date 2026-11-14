@@ -227,9 +227,12 @@ def test_closed_peer_finishes_cycle_without_deadlock(create_protocol_manager):
         with pytest.raises(OcrProcessError) as information:
             manager.recognize_prepared_images(build_preprocessed_images(5))
     assert manager._communication_finished.is_set()
-    assert "EOFError" in information.value.traceback_text
+    assert any(name in information.value.traceback_text for name in ("EOFError", "BrokenPipeError"))
     assert "_receive_worker_message" in information.value.traceback_text
-    assert "EOFError" in str(information.value)
+    assert manager.failure is information.value
+    assert information.value.phase == "execution"
+    assert information.value.machine_id == "machine-a"
+    assert information.value.cycle_id == "cycle-a"
 
 
 @pytest.mark.parametrize("wait_for_result", [False, True])

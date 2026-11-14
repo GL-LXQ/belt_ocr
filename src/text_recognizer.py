@@ -15,6 +15,7 @@ from pathlib import Path
 import cv2
 
 from src.models import CycleFrame, OCRResult
+from src.config_util import DEFAULT_QUALIFIED_FRAME_COUNT
 from src.exceptions import OCRProcessingError
 from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
 from src.logging_config import configure_ocr_frame_debug
@@ -31,7 +32,6 @@ from src.ocr_pipeline.ocr_worker_pool import OcrWorkerPool
 
 
 logger = logging.getLogger(__name__)
-MAX_OCR_FRAME_COUNT = 24
 
 
 def normalize_text(text: str) -> str:
@@ -44,28 +44,6 @@ def normalize_text(text: str) -> str:
         清洗后的大写文字，可能为空字符串。
     """
     return re.sub(r"[^A-Za-z0-9]", "", text).upper()
-
-
-def select_frame_indices(
-    frame_count: int,
-    max_frames: int = MAX_OCR_FRAME_COUNT,
-) -> list[int]:
-    """按合格帧顺序均匀选择索引。
-
-    Args:
-        frame_count: 初筛合格帧数量。
-        max_frames: 最多保留的帧数。
-
-    Returns:
-        按升序排列的合格帧序列索引。
-    """
-    if frame_count <= max_frames:
-        return list(range(frame_count))
-
-    return [
-        (2 * index + 1) * frame_count // (2 * max_frames)
-        for index in range(max_frames)
-    ]
 
 
 @dataclass
@@ -85,7 +63,7 @@ class FrameProcessingStats:
 
 
 class PreparedFrameSelection(tuple):
-    """保存抽帧后的原始帧和按相同顺序准备好的增强帧。"""
+    """保存选中的合格原始帧和按相同顺序准备好的增强帧。"""
 
     def __new__(
         cls,
@@ -96,8 +74,8 @@ class PreparedFrameSelection(tuple):
         """创建同时保存原始帧和增强帧的选择结果。
 
         Args:
-            frames: 按采集顺序排列的抽帧结果原始帧。
-            prepared_frames: 与抽帧结果原始帧一一对应的增强帧。
+            frames: 按采集顺序保留的合格原始帧。
+            prepared_frames: 与合格原始帧一一对应的增强帧。
             stats: 当前周期的图片准备统计，可选。
 
         Returns:
@@ -336,6 +314,7 @@ class TextRecognizer:
         capture_id: str,
         camera_serial: str,
         frames: tuple[CameraFrame, ...],
+        qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT,
     ) -> tuple[tuple[CycleFrame, ...], PreparedFrameSelection]:
         """为本轮相机帧补充周期信息，并筛选需要进入 OCR 的帧。
 
@@ -344,6 +323,7 @@ class TextRecognizer:
             capture_id: 本轮采集 ID。
             camera_serial: 相机序列号。
             frames: 本轮相机原始帧，按接收顺序排列。
+            qualified_frame_count: 本轮最多送入 OCR 的合格帧数。
 
         Returns:
             tuple[tuple[CycleFrame, ...], PreparedFrameSelection]：
@@ -360,8 +340,8 @@ class TextRecognizer:
             for frame in frames
         )
 
-        # 转换并初筛相机图片，抽帧后增强选中的图片。
-        qualified_frames = self.select_qualified_frames(cycle_frames)
+        # 转换并初筛相机图片，按目标数量增强合格图片。
+        qualified_frames = self.select_qualified_frames(cycle_frames, qualified_frame_count)
         if qualified_frames.stats is not None:
             qualified_frames.stats.preparation_elapsed_ms = (
                 time.perf_counter() - preparation_started_at
@@ -412,7 +392,7 @@ class TextRecognizer:
             OCRResult：包含最终文字、证据帧和必要的人工复核信息。
         """
 
-        # 只接受已经完成抽帧、ROI 准备和图像增强的 OCR 输入。
+        # 只接受已经完成数量限制、ROI 准备和图像增强的 OCR 输入。
         if not isinstance(qualified_frames, PreparedFrameSelection):
             raise OCRProcessingError("合格帧缺少已准备的增强数据")
         prepared_frames = qualified_frames.prepared_frames
@@ -618,7 +598,7 @@ class TextRecognizer:
                 f"边缘文字过滤：通过，左侧命中 {edge_result.left_hits} 处，右侧命中 "
                 f"{edge_result.right_hits} 处，检测宽度 {edge_result.edge_width} 像素，耗时 {edge_elapsed_ms:.2f} ms"
             )
-            debug_lines.append("初筛通过：等待均匀抽帧")
+            debug_lines.append("初筛通过：等待按采集顺序保留")
             logger.debug(
                 "\n".join(debug_lines),
                 extra={"frame_debug": True, "cycle_id": frame.cycle_id},
@@ -642,10 +622,10 @@ class TextRecognizer:
         frame_index: int,
         stats: FrameProcessingStats,
     ) -> PreparedOCRFrame:
-        """增强抽中的 ROI，保留原始帧和坐标还原信息。
+        """增强选中的合格 ROI，保留原始帧和坐标还原信息。
 
         Args:
-            prepared_roi_frame: 通过初筛并被抽中的 ROI 和原始帧。
+            prepared_roi_frame: 通过初筛并被选中的 ROI 和原始帧。
             frame_index: 本轮原始图片顺序编号。
             stats: 当前周期的数量和耗时统计。
 
@@ -670,10 +650,10 @@ class TextRecognizer:
         enhancement_elapsed_ms = (time.perf_counter() - enhancement_started_at) * 1000
         stats.enhanced_count += 1
         stats.enhancement_elapsed_ms += enhancement_elapsed_ms
-        # 记录抽中帧的增强结果。
+        # 记录选中帧的增强结果。
         if getattr(self, "frame_debug_enabled", False):
             logger.debug(
-                "第%03d张图片 frame_id=%s\n均匀抽帧：选中\n图像增强：完成，耗时 %.2f ms\n处理结果：进入OCR",
+                "第%03d张图片 frame_id=%s\n合格帧保留：选中\n图像增强：完成，耗时 %.2f ms\n处理结果：进入OCR",
                 frame_index,
                 frame.frame_id,
                 enhancement_elapsed_ms,
@@ -695,17 +675,20 @@ class TextRecognizer:
         )
 
     def select_qualified_frames(
-        self, frames: tuple[CycleFrame, ...]
+        self,
+        frames: tuple[CycleFrame, ...],
+        qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT,
     ) -> PreparedFrameSelection:
-        """按顺序完成 ROI 准备、两项初筛、均匀抽帧和图像增强。
+        """按顺序完成 ROI 准备、两项初筛，并按目标数量增强合格帧。
 
         Args:
             frames: 按采集顺序排列的原始周期帧。
+            qualified_frame_count: 本轮最多送入 OCR 的合格帧数。
 
         Returns:
             PreparedFrameSelection(
-                frames=(cycle_frame,),  # 按原始顺序排列的抽帧结果
-                prepared_frames=(prepared_frame,),  # 与抽帧结果对应的增强帧
+                frames=(cycle_frame,),  # 按原始顺序排列的合格帧
+                prepared_frames=(prepared_frame,),  # 与合格帧对应的增强帧
             )
         """
         # 初始化本轮统计并收集全部初筛合格帧。
@@ -723,8 +706,8 @@ class TextRecognizer:
                 continue
             qualified_roi_frames.append((frame_index, prepared_roi_frame))
 
-        # 完成均匀抽帧和增强，并记录整个图片准备阶段的耗时。
-        selection = self.select_and_enhance_frames(qualified_roi_frames, stats)
+        # 按目标数量增强合格图片，并记录整个图片准备阶段的耗时。
+        selection = self.select_and_enhance_frames(qualified_roi_frames, stats, qualified_frame_count)
         stats.preparation_elapsed_ms = (
             time.perf_counter() - preparation_started_at
         ) * 1000
@@ -734,35 +717,35 @@ class TextRecognizer:
         self,
         qualified_roi_frames: list[tuple[int, PreparedROIFrame]],
         stats: FrameProcessingStats,
+        qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT,
     ) -> PreparedFrameSelection:
-        """从按采集顺序汇总的初筛结果中均匀抽帧并增强。
+        """按目标数量增强采集顺序最靠前的初筛合格帧。
 
         Args:
             qualified_roi_frames: 原始采集序号和合格 ROI，按采集顺序排列。
             stats: 本轮初筛统计，继续累计增强数量和耗时。
+            qualified_frame_count: 本轮最多送入 OCR 的合格帧数。
 
         Returns:
-            按原始顺序保存的最多 24 张原始帧、增强帧和本轮统计。
+            按原始顺序保存的选中原始帧、增强帧和本轮统计。
         """
-        # 按初筛合格帧的顺序抽取最多 24 张图片。
-        selected_indices = select_frame_indices(len(qualified_roi_frames))
-        selected_roi_frames = [qualified_roi_frames[index] for index in selected_indices]
+        # 按采集顺序和目标数量保留合格图片。
+        selected_roi_frames = qualified_roi_frames[:qualified_frame_count]
 
-        # 记录未被抽中的原始图片编号。
+        # 记录超出 OCR 数量上限的原始图片编号。
         if getattr(self, "frame_debug_enabled", False):
-            for qualified_index, frame_entry in enumerate(qualified_roi_frames):
-                if qualified_index in selected_indices:
-                    continue
+            for frame_entry in qualified_roi_frames[qualified_frame_count:]:
                 original_frame_index, prepared_roi_frame = frame_entry
                 frame = prepared_roi_frame.original_frame
                 logger.debug(
-                    "第%03d张图片 frame_id=%s\n均匀抽帧：未选中\n处理结果：不进入OCR",
+                    "第%03d张图片 frame_id=%s\n合格帧保留：超过%s张上限\n处理结果：不进入OCR",
                     original_frame_index,
                     frame.frame_id,
+                    qualified_frame_count,
                     extra={"frame_debug": True, "cycle_id": frame.cycle_id},
                 )
 
-        # 只对抽中的 ROI 执行图像增强。
+        # 只对选中的合格 ROI 执行图像增强。
         prepared_frames: list[PreparedOCRFrame] = []
         for frame_index, prepared_roi_frame in selected_roi_frames:
             try:
@@ -775,7 +758,7 @@ class TextRecognizer:
                     f"图片准备失败 frame_id={frame.frame_id}：{error}"
                 ) from error
 
-        # 按相同顺序返回抽中的原始帧、增强帧和本轮统计。
+        # 按相同顺序返回选中的原始帧、增强帧和本轮统计。
         qualified_frames = tuple(
             prepared_roi_frame.original_frame
             for _, prepared_roi_frame in selected_roi_frames

@@ -194,7 +194,6 @@ async def run_cycle_simulation(scenario: str) -> dict:
     config = load_config(PROJECT_DIRECTORY / "config")
     config = replace(
         config,
-        capture_window_ms=500,
         ocr_result_timeout_ms=600000,
         max_cycle_open_ms=600000,
     )
@@ -304,13 +303,15 @@ async def run_cycle_simulation(scenario: str) -> dict:
 
         # 创建模拟相机、频率适配器和共用同一事件队列的周期处理器。
         camera = Camera(
-            machine_config.machine_id,
-            machine_config.machine_name,
-            config.capture_window_ms,
-            config.camera_timeout_ms,
-            publish_event,
-            report_fatal_error,
-            capture_executor,
+            machine_id=machine_config.machine_id,
+            machine_name=machine_config.machine_name,
+            capture_start_delay_ms=config.capture_start_delay_ms,
+            camera_timeout_ms=config.camera_timeout_ms,
+            publish_event=publish_event,
+            on_system_failure=report_fatal_error,
+            capture_executor=capture_executor,
+            capture_timeout_ms=config.capture_timeout_ms,
+            qualified_frame_count=config.capture_qualified_frame_count,
         )
         camera.sdk_camera = SimulatedCameraSdk(machine_config.camera_serial, frames)
         frequency_adapter = FrequencyAdapter(machine_config, config, publish_event)

@@ -76,6 +76,115 @@ def create_worker(filter_frame, *, workers=1, capacity=16, budget=None):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("worker_count", [1, 4])
+@pytest.mark.parametrize("qualified_frame_count", [1, 7, 24, 32])
+async def test_qualified_limit_counts_only_passed_frames_and_notifies_once(worker_count, qualified_frame_count):
+    """过滤帧不占名额，多个线程和满额后的尾帧只触发一次停止通知。"""
+    notifications = []
+    failures = []
+
+    def filter_frame(frame, frame_index, stats):
+        if frame_index % 2:
+            return None
+        return prepare_roi_frame(frame, stats)
+
+    worker = create_worker(filter_frame, workers=worker_count, capacity=96)
+    context = worker.begin_cycle(
+        create_cycle(),
+        failures.append,
+        lambda: notifications.append(context.cycle_id),
+        qualified_frame_count,
+    )
+    try:
+        # 交接八十张原图，其中四十张通过初筛。
+        for frame_index in range(1, 81):
+            worker.submit_frame(context, create_frame(frame_index), frame_index)
+        context.finish_capture()
+        frames, qualified, stats = await asyncio.wait_for(context.wait_finished(), 2)
+
+        # 收尾保留全部原图，满额只通知一次所属周期。
+        assert len(frames) == stats.raw_frame_count == 80
+        assert [frame_index for frame_index, _ in qualified] == list(range(2, 81, 2))
+        assert notifications == [context.cycle_id]
+        assert failures == []
+    finally:
+        await asyncio.to_thread(worker.close)
+    assert worker.memory_budget.used_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_out_of_order_qualified_limit_keeps_earliest_capture_frames():
+    """后续图片先满额时，仍等待早期在途图片并按采集顺序保留前 24 张。"""
+    first_started = threading.Event()
+    allow_first = threading.Event()
+    limit_reached = threading.Event()
+
+    def filter_frame(frame, frame_index, stats):
+        if frame_index == 1:
+            first_started.set()
+            assert allow_first.wait(2)
+        return prepare_roi_frame(frame, stats)
+
+    worker = create_worker(filter_frame, workers=2, capacity=32)
+    context = worker.begin_cycle(create_cycle(), lambda error: None, limit_reached.set)
+    try:
+        # 挂起首张，允许另一线程完成其余二十四张。
+        worker.submit_frame(context, create_frame(1), 1)
+        assert await asyncio.to_thread(first_started.wait, 1)
+        for frame_index in range(2, 26):
+            worker.submit_frame(context, create_frame(frame_index), frame_index)
+        context.finish_capture()
+        assert await asyncio.to_thread(limit_reached.wait, 1)
+        assert not context.completion.done()
+
+        # 首张收尾后使用真实增强入口，核对输入包含最早采集的图片。
+        allow_first.set()
+        _, qualified, stats = await asyncio.wait_for(context.wait_finished(), 1)
+        worker.recognizer.preprocessor = SimpleNamespace(
+            process=lambda image: SimpleNamespace(image=image, scale_x=1.0, scale_y=1.0),
+        )
+        selection = worker.recognizer.select_and_enhance_frames(qualified, stats)
+        assert [frame.camera_frame.frame_number for frame in selection] == list(range(1, 25))
+        assert len(qualified) == 25
+    finally:
+        allow_first.set()
+        await asyncio.to_thread(worker.close)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_cycle_does_not_notify_late_qualified_limit():
+    """第 24 张处理期间取消周期，完成后的图片不再触发满额通知。"""
+    last_started = threading.Event()
+    allow_last = threading.Event()
+    notifications = []
+
+    def filter_frame(frame, frame_index, stats):
+        if frame_index == 24:
+            last_started.set()
+            assert allow_last.wait(2)
+        return prepare_roi_frame(frame, stats)
+
+    worker = create_worker(filter_frame, capacity=32)
+    context = worker.begin_cycle(create_cycle(), lambda error: None, lambda: notifications.append(True))
+    try:
+        # 前二十三张通过后，阻塞最后一张的初筛。
+        for frame_index in range(1, 25):
+            worker.submit_frame(context, create_frame(frame_index), frame_index)
+        assert await asyncio.to_thread(last_started.wait, 1)
+        context.cancel()
+
+        # 放行在途图片后完成回收，不再执行停止回调。
+        allow_last.set()
+        with pytest.raises(OcrAbortedError):
+            await asyncio.wait_for(context.wait_finished(), 1)
+        assert notifications == []
+    finally:
+        allow_last.set()
+        await asyncio.to_thread(worker.close)
+    assert worker.memory_budget.used_bytes == 0
+
+
+@pytest.mark.asyncio
 async def test_slow_screening_does_not_block_frame_submission():
     """初筛被阻塞时，采集线程仍能立即交接本轮后续图片。"""
     screening_started = threading.Event()

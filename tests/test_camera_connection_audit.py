@@ -279,10 +279,7 @@ def camera_environment(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("frame_rate_enabled", [False, True])
-@pytest.mark.parametrize("capture_stop_mode", ["duration", "frames"])
-async def test_three_machines_apply_common_frame_rate_configuration(
-    camera_environment, frame_rate_enabled, capture_stop_mode, caplog
-):
+async def test_three_machines_apply_common_frame_rate_configuration(camera_environment, frame_rate_enabled, caplog):
     """验证公共相机参数实际生效，日志只记录当前启用的采集控制。"""
     # 配置公共帧率，并保留三台启用机器。
     caplog.set_level(logging.DEBUG)
@@ -294,9 +291,7 @@ async def test_three_machines_apply_common_frame_rate_configuration(
         camera_gain=2.5,
         camera_frame_rate_enabled=frame_rate_enabled,
         camera_frame_rate_fps=125.5,
-        capture_stop_mode=capture_stop_mode,
-        capture_window_ms=2300,
-        capture_target_frame_count=247,
+        capture_qualified_frame_count=32,
         capture_timeout_ms=5300,
         capture_start_delay_ms=1700,
         camera_timeout_ms=75,
@@ -317,6 +312,7 @@ async def test_three_machines_apply_common_frame_rate_configuration(
             machine_configuration = machine.machine_config
             assert machine_configuration.camera_frame_rate_enabled is frame_rate_enabled
             assert machine_configuration.camera_frame_rate_fps == 125.5
+            assert machine.camera.qualified_frame_count == 32
 
         # 公共相机配置只输出一条，并保留实际生效的公共值。
         configuration_messages = [
@@ -332,12 +328,9 @@ async def test_three_machines_apply_common_frame_rate_configuration(
             assert expected_value in configuration_message
 
         # 停止模式只显示参与本次停止判断的控制参数。
-        if capture_stop_mode == "duration":
-            assert "时间模式2300ms" in configuration_message
-            assert "247" not in configuration_message
-        else:
-            assert "帧数模式目标247帧" in configuration_message
-            assert "2300" not in configuration_message
+        assert "满32张合格帧停止" in configuration_message
+        assert "时间模式" not in configuration_message
+        assert "帧数模式" not in configuration_message
 
         # 关闭帧率限制时隐藏保存的目标帧率。
         if frame_rate_enabled:

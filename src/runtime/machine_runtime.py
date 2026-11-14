@@ -605,9 +605,18 @@ class MachineRuntime:
                     capture_task.frame_processing_error = error
                     capture_task.stop_requested.set()
 
+            # 合格帧满额只通知所属采集，不停止频率接收。
+            def stop_qualified_frame_capture() -> None:
+                capture_task = cycle_context.capture_task
+                if capture_task is not None and not capture_task.lock_released:
+                    capture_task.qualified_frame_limit_reached.set()
+
             # 为本轮建立独立初筛上下文和逐帧交接入口。
             screening = self.frame_screening_worker.begin_cycle(
-                cycle, stop_failed_frame_processing
+                cycle,
+                stop_failed_frame_processing,
+                stop_qualified_frame_capture,
+                self.config.capture_qualified_frame_count,
             )
             cycle_context.frame_screening = screening
             screening.completion.add_done_callback(
@@ -1870,12 +1879,13 @@ class MachineRuntime:
                     screening.screening_elapsed_ms,
                 )
 
-                # 复用原有均匀抽帧和增强流程，只处理抽中的最多24张。
+                # 按采集顺序和配置数量增强合格图片。
                 enhancement_started_at = time.perf_counter()
                 qualified_frames = await run_blocking_operation(
                     self.text_recognizer.select_and_enhance_frames,
                     qualified_roi_frames,
                     processing_stats,
+                    self.config.capture_qualified_frame_count,
                 )
                 processing_stats.preparation_elapsed_ms = (
                     screening.screening_elapsed_ms
@@ -1890,6 +1900,7 @@ class MachineRuntime:
                     cycle.capture_id,
                     cycle.camera_serial,
                     frames,
+                    self.config.capture_qualified_frame_count,
                 )
 
             # 图片准备完成后清空原始 frames 引用。
@@ -1906,6 +1917,32 @@ class MachineRuntime:
                 cycle.machine_id,
                 cycle.cycle_id,
             )
+
+            # 计算实际 OCR 首末帧的接收时间跨度。
+            if qualified_frames:
+                first_frame = qualified_frames[0]
+                last_frame = qualified_frames[-1]
+                frame_span_ms = (last_frame.captured_monotonic - first_frame.captured_monotonic) * 1000
+
+                # 保存 OCR 图片数量和首末帧范围。
+                cycle.capture_summary.update({
+                    "ocr_frame_count": len(qualified_frames),
+                    "first_ocr_frame_id": first_frame.frame_id,
+                    "last_ocr_frame_id": last_frame.frame_id,
+                    "ocr_frame_span_ms": frame_span_ms,
+                })
+
+                # 输出首末帧身份、接收时间和时间跨度。
+                logger.debug(
+                    "OCR输入范围，首帧：%s/%s，末帧：%s/%s，跨度：%.0fms machine_id=%s cycle_id=%s",
+                    first_frame.frame_id,
+                    first_frame.captured_at,
+                    last_frame.frame_id,
+                    last_frame.captured_at,
+                    frame_span_ms,
+                    cycle.machine_id,
+                    cycle.cycle_id,
+                )
 
             # 保留各图片处理阶段的数量和耗时。
             logger.debug(

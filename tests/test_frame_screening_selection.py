@@ -1,4 +1,4 @@
-"""验证逐帧初筛与统一抽帧增强共用现有图片规则。"""
+"""验证逐帧初筛与前 24 张合格帧增强共用现有图片规则。"""
 
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -85,12 +85,12 @@ def test_incremental_screening_keeps_serial_selection_pixels_and_metadata(monkey
     recognizer = create_recognizer()
     camera_frames = tuple(create_camera_frame(number) for number in range(1, 91))
 
-    # 原有批量入口完成身份补充、初筛、均匀抽帧和增强。
+    # 批量入口完成身份补充、初筛和前 24 张合格帧增强。
     serial_frames, serial_selection = recognizer.prepare_frames_for_ocr(
         "cycle-1", "capture-1", "camera-1", camera_frames
     )
 
-    # 按采集顺序逐帧初筛，再使用共用入口完成抽帧和增强。
+    # 按采集顺序逐帧初筛，再使用共用入口增强前 24 张合格帧。
     stats = text_recognizer_module.FrameProcessingStats(len(camera_frames))
     qualified_roi_frames = []
     for frame_index, frame in enumerate(serial_frames, start=1):

@@ -8,6 +8,9 @@ import yaml
 from src.exceptions import ConfigurationValidationError
 
 
+DEFAULT_QUALIFIED_FRAME_COUNT = 24
+
+
 @dataclass(frozen=True)
 class MachineConfig:
     """一台机器的身份与采集参数。"""
@@ -37,10 +40,8 @@ class AppConfig:
     evidence_image_format: str = "jpg"  # 证据图片保存格式：jpg 或 bmp
     frame_screening_memory_limit_mib: int = 2048  # 全部机器图片初筛内存预算，单位 MiB
     capture_start_delay_ms: int = 0  # START 到启动拍照的等待时间，毫秒
-    capture_stop_mode: str = "duration"  # 自动停止方式：duration 按时长，frames 按帧数
-    capture_window_ms: int = 2000  # 时间模式的正常采集时长，毫秒
-    capture_target_frame_count: int = 120  # 按帧数停止时的目标有效帧数
-    capture_timeout_ms: int = 3000  # 两种采集模式共用的安全超时时间，毫秒
+    capture_qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT  # 停拍和 OCR 共用的目标合格帧数
+    capture_timeout_ms: int = 3000  # 等待合格帧的采集安全超时时间，毫秒
     camera_timeout_ms: int = 50  # 单次取帧超时，毫秒
     camera_pixel_format: str | None = None  # 公共相机像素格式
     camera_exposure_time_us: float | None = None  # 公共相机曝光时间，微秒
@@ -105,39 +106,17 @@ class AppConfig:
             if type(parameter_value) is not int or parameter_value <= 0:
                 raise ValueError(f"{parameter_name} 必须是正整数。")
 
-        # 自动停止方式只接受按时长或按帧数。
-        if self.capture_stop_mode not in ("duration", "frames"):
-            raise ValueError("capture_stop_mode 必须是 duration 或 frames。")
-
-        # 目标有效帧数只接受正整数。
-        if (
-            type(self.capture_target_frame_count) is not int
-            or self.capture_target_frame_count <= 0
-        ):
-            raise ValueError("capture_target_frame_count 必须是正整数。")
-
-        # 拍照延迟和采集时长只接受规定范围内的整数。
-        for parameter, minimum, maximum in (
-            ("capture_start_delay_ms", 0, 10000),
-            ("capture_window_ms", 1, 5000),
-        ):
-            value = getattr(self, parameter)
-            if type(value) is not int or not minimum <= value <= maximum:
-                raise ValueError(f"{parameter} 必须是 {minimum}～{maximum} 范围内的整数。")
+        # 拍照延迟只接受规定范围内的整数。
+        if type(self.capture_start_delay_ms) is not int or not 0 <= self.capture_start_delay_ms <= 10000:
+            raise ValueError("capture_start_delay_ms 必须是 0～10000 范围内的整数。")
 
         # 采集超时时间只接受正整数。
         if type(self.capture_timeout_ms) is not int or self.capture_timeout_ms <= 0:
             raise ValueError("capture_timeout_ms 必须是正整数。")
 
-        # 时间模式的安全超时必须晚于正常采集结束。
-        if (
-            self.capture_stop_mode == "duration"
-            and self.capture_timeout_ms <= self.capture_window_ms
-        ):
-            raise ConfigurationValidationError(
-                "capture_timeout_ms 必须大于 capture_window_ms。",
-                "capture_timeout_ms",
-            )
+        # 目标合格帧数只接受正整数。
+        if type(self.capture_qualified_frame_count) is not int or self.capture_qualified_frame_count <= 0:
+            raise ValueError("capture_qualified_frame_count 必须是正整数。")
 
         # 列出必须为正数的帧率、期限、间隔和容量参数名。
         positive_parameters = (
@@ -237,10 +216,8 @@ def read_configuration_settings(configuration_directory: Path) -> dict:
                 "mvs_development_directory": Path("D:/app/HIK/MVS/Development"),  # SDK 目录
                 "mvs_dll_directory": None,  # 使用默认动态库目录
                 "capture_start_delay_ms": 1800,  # START 到拍照的延迟，毫秒
-                "capture_stop_mode": "duration",  # 按时长自动停止
-                "capture_window_ms": 2000,  # 取流准备完成后的采集时间，毫秒
-                "capture_target_frame_count": 120,  # 按帧数停止时的目标有效帧数
-                "capture_timeout_ms": 3000,  # 两种模式共用的采集超时，毫秒
+                "capture_qualified_frame_count": 24,  # 停拍和 OCR 共用的目标合格帧数
+                "capture_timeout_ms": 3000,  # 采集安全超时，毫秒
                 "camera_timeout_ms": 50,  # 取帧超时，毫秒
                 "camera_pixel_format": "Mono8",  # 相机像素格式
                 "camera_exposure_time_us": 80.0,  # 相机曝光时间，微秒
@@ -301,6 +278,14 @@ def prepare_configuration_settings(section_settings: dict, configuration_directo
     source_sections: dict[str, str] = {}
     for section_name in ("application", "camera", "ocr", "frequency", "machine", "io"):
         for name, value in (section_settings.get(section_name) or {}).items():
+            # 忽略旧相机配置中已经移除的正常停止参数。
+            if section_name == "camera" and name in (
+                "capture_stop_mode",
+                "capture_window_ms",
+                "capture_target_frame_count",
+            ):
+                continue
+
             # 公共配置只读取 OCR 超时，不展开模型和图像处理参数。
             if section_name == "ocr" and name != "ocr_result_timeout_ms":
                 continue
@@ -364,10 +349,8 @@ def load_config(configuration_directory: Path) -> AppConfig:
                 evidence_directory=Path("evidence"),  # 图片目录绝对路径
                 mvs_development_directory=Path("D:/app/HIK/MVS/Development"),  # SDK 路径
                 capture_start_delay_ms=1800,  # START 到拍照的延迟
-                capture_stop_mode="duration",  # 按时长自动停止
-                capture_window_ms=2000,  # 取流准备完成后的采集时间
-                capture_target_frame_count=120,  # 按帧数停止时的目标有效帧数
-                capture_timeout_ms=3000,  # 两种模式共用的采集超时，毫秒
+                capture_qualified_frame_count=24,  # 停拍和 OCR 共用的目标合格帧数
+                capture_timeout_ms=3000,  # 采集安全超时，毫秒
                 camera_timeout_ms=50,  # 单次取帧超时
                 camera_pixel_format="Mono8",  # 相机像素格式
                 camera_exposure_time_us=80.0,  # 相机曝光时间，微秒

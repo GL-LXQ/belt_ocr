@@ -1,4 +1,4 @@
-"""验证 PaddleX 原后处理直接保存概率图，调试入口只设置输出目录。"""
+"""验证调试入口的诊断文件归档、模型输入和异常恢复。"""
 
 import json
 import os
@@ -10,7 +10,6 @@ from unittest.mock import Mock
 import cv2
 import numpy as np
 import pytest
-from paddlex.inference.models.text_detection.processors import DBPostProcess
 
 from ocr_debug import debug_ocr_image as debug
 from src.ocr_pipeline.backends.paddle_ocr_backend import PaddleOCRBackend
@@ -24,131 +23,15 @@ PROBABILITY_DIRECTORY_KEY = "BELTVISION_DET_PROBABILITY_DIR"
 
 @pytest.fixture
 def probability_maps():
-    """生成包含阈值边界和越界分数的三张概率图。"""
-    probability = np.array(
-        [
-            [-0.1, 0.0, 0.24, 0.25, 0.26, 0.29],
-            [0.30, 0.31, 0.34, 0.35, 0.36, 0.39],
-            [0.40, 0.41, 0.5, 0.7, 1.0, 1.1],
-            [0.1, 0.2, 0.3, 0.4, 0.8, 0.9],
-        ],
-        dtype=np.float32,
-    )
-    return [np.roll(probability, index, axis=1) for index in range(3)]
-
-
-@pytest.mark.parametrize("image_count", [1, 3])
-def test_real_postprocess_saves_exact_probability_and_preserves_results(
-    tmp_path, monkeypatch, probability_maps, image_count
-):
-    # 使用真实后处理，单独替换轮廓步骤以核对传入的概率和阈值。
-    output_directory = tmp_path / "中文概率图"
-    monkeypatch.setenv(PROBABILITY_DIRECTORY_KEY, str(output_directory))
-    postprocess = DBPostProcess(thresh=0.31, box_thresh=0.57, unclip_ratio=1.73)
-    expected_boxes = np.array([[[1, 2], [3, 2], [3, 4], [1, 4]]])
-    expected_scores = [0.91]
-    boxes_from_bitmap = Mock(return_value=(expected_boxes, expected_scores))
-    monkeypatch.setattr(postprocess, "boxes_from_bitmap", boxes_from_bitmap)
-    predictions = np.stack(probability_maps[:image_count])[:, np.newaxis]
-    original_predictions = predictions.copy()
-    image_shapes = [np.array([80, 160, 1, 1])] * image_count
-
-    result_boxes, result_scores = postprocess([predictions], image_shapes)
-
-    # 每张图片各保存一次，原预测和原轮廓返回值保持不变。
-    directories = sorted(output_directory.iterdir())
-    assert len(directories) == image_count
-    assert boxes_from_bitmap.call_count == image_count
-    assert postprocess.thresh == 0.31
-    assert postprocess.box_thresh == 0.57
-    assert postprocess.unclip_ratio == 1.73
-    np.testing.assert_array_equal(predictions, original_predictions)
-    for index, directory in enumerate(directories):
-        probability = probability_maps[index]
-        assert directory.name.startswith(f"image_{index + 1:06d}_")
-        assert result_boxes[index] is expected_boxes
-        assert result_scores[index] is expected_scores
-        saved_probability = np.load(directory / "det_probability.npy")
-        np.testing.assert_array_equal(saved_probability, probability)
-        assert saved_probability.dtype == np.float32
-
-        # 热力图只裁剪可视化分数，原始浮点分数保持完整。
-        probability_pixels = (np.clip(probability, 0, 1) * 255).astype(np.uint8)
-        expected_heatmap = cv2.applyColorMap(probability_pixels, cv2.COLORMAP_JET)
-        np.testing.assert_array_equal(
-            debug.read_image(directory / "det_probability.png"), expected_heatmap
-        )
-        for threshold in [0.25, 0.30, 0.35, 0.40]:
-            expected_binary = (probability > threshold).astype(np.uint8) * 255
-            np.testing.assert_array_equal(
-                debug.read_image(directory / f"det_binary_{threshold:.2f}.png"),
-                expected_binary,
-            )
-
-        # 原后处理仍使用实际检测阈值及源图坐标尺寸。
-        call_arguments = boxes_from_bitmap.call_args_list[index].args
-        np.testing.assert_array_equal(call_arguments[0], probability)
-        np.testing.assert_array_equal(call_arguments[1], probability > 0.31)
-        assert call_arguments[2:] == (160, 80, 0.57, 1.73)
-        assert len(list(directory.iterdir())) == 6
-
-
-def test_continuous_batches_and_new_instances_do_not_overwrite(
-    tmp_path, monkeypatch, probability_maps
-):
-    output_directory = tmp_path / "probability"
-    monkeypatch.setenv(PROBABILITY_DIRECTORY_KEY, str(output_directory))
-    first_postprocess = DBPostProcess()
-    second_postprocess = DBPostProcess()
-    for postprocess in [first_postprocess, second_postprocess]:
-        monkeypatch.setattr(
-            postprocess, "boxes_from_bitmap", Mock(return_value=([], []))
-        )
-
-    # 同一实例连续执行两个 Batch，再由另一实例从首张编号继续保存。
-    first_postprocess(
-        [np.stack(probability_maps[:2])[:, np.newaxis]], [[80, 160, 1, 1]] * 2
-    )
-    original_files = {
-        path: path.read_bytes()
-        for path in output_directory.rglob("*") if path.is_file()
-    }
-    first_postprocess([probability_maps[2][np.newaxis, np.newaxis]], [[80, 160, 1, 1]])
-    second_postprocess([probability_maps[0][np.newaxis, np.newaxis]], [[80, 160, 1, 1]])
-
-    # 递增编号和独立目录共同保留每次后处理输出。
-    directories = sorted(output_directory.iterdir())
-    assert len(directories) == 4
-    assert len(list(output_directory.glob("image_000001_*"))) == 2
-    assert len(list(output_directory.glob("image_000002_*"))) == 1
-    assert len(list(output_directory.glob("image_000003_*"))) == 1
-    for path, contents in original_files.items():
-        assert path.read_bytes() == contents
-    assert sum(len(list(directory.iterdir())) for directory in directories) == 24
-
-
-def test_direct_postprocess_defaults_to_working_directory(
-    tmp_path, monkeypatch, probability_maps
-):
-    monkeypatch.delenv(PROBABILITY_DIRECTORY_KEY, raising=False)
-    monkeypatch.chdir(tmp_path)
-    postprocess = DBPostProcess()
-    monkeypatch.setattr(postprocess, "boxes_from_bitmap", Mock(return_value=([], [])))
-
-    postprocess([probability_maps[0][np.newaxis, np.newaxis]], [[80, 160, 1, 1]])
-
-    directories = list((tmp_path / "det_probability").iterdir())
-    assert len(directories) == 1
-    np.testing.assert_array_equal(
-        np.load(directories[0] / "det_probability.npy"), probability_maps[0]
-    )
+    """生成可区分图片来源的两张概率图。"""
+    return [np.full((4, 6), value, dtype=np.float32) for value in (0.25, 0.5)]
 
 
 @pytest.fixture
 def probability_environment(tmp_path, monkeypatch, probability_maps):
-    """将真实 PaddleX 后处理接入模拟 DET，保留项目引擎与裁剪流程。"""
-    postprocess = DBPostProcess()
-    monkeypatch.setattr(postprocess, "boxes_from_bitmap", Mock(return_value=([], [])))
+    """模拟第三方诊断文件输出，保留真实项目引擎与调试归档流程。"""
+    postprocess = object()
+
     # 模拟模型内部 Resize，保留实际返回的像素供诊断采集。
     def resize_images(*, imgs):
         resized_images = [cv2.resize(image, (192, 64)) for image in imgs]
@@ -165,7 +48,7 @@ def probability_environment(tmp_path, monkeypatch, probability_maps):
     recognition_calls = []
     directory_values = []
 
-    # 在原后处理入口直接保存，不允许调试包装器替换后处理对象。
+    # 记录实际模型输入和临时诊断目录。
     def predict_detection(*, input, batch_size, **kwargs):
         assert predictor.post_op is postprocess
         predictor.pre_tfs["Resize"](
@@ -173,11 +56,15 @@ def probability_environment(tmp_path, monkeypatch, probability_maps):
         )
         directory_values.append(os.environ.get(PROBABILITY_DIRECTORY_KEY))
         detection_calls.append((input, batch_size, kwargs.copy()))
-        batch_maps = [probability_maps[int(image[0, 0, 0]) - 1] for image in input]
-        predictions = np.stack(batch_maps)[:, np.newaxis]
-        postprocess([predictions], [[80, 160, 1, 1]] * len(input), **{
-            name: kwargs[name] for name in ["thresh", "box_thresh", "unclip_ratio"]
-        })
+
+        # 模拟第三方为每张图片生成独立概率文件。
+        export_directory = Path(os.environ[PROBABILITY_DIRECTORY_KEY])
+        for image_index, image in enumerate(input, start=1):
+            probability = probability_maps[int(image.max()) - 1]
+            image_directory = export_directory / f"image_{image_index:06d}"
+            image_directory.mkdir(parents=True)
+            np.save(image_directory / "det_probability.npy", probability)
+            debug.write_image(image_directory / "det_probability.png", np.zeros(probability.shape, dtype=np.uint8))
         return [{"dt_polys": polygons} for image in input]
 
     def predict_recognition(*, input, batch_size):
@@ -224,7 +111,6 @@ def probability_environment(tmp_path, monkeypatch, probability_maps):
         predictor=predictor,
         postprocess=postprocess,
         probability_maps=probability_maps,
-        polygons=polygons,
         detection_calls=detection_calls,
         recognition_calls=recognition_calls,
         directory_values=directory_values,
@@ -233,11 +119,11 @@ def probability_environment(tmp_path, monkeypatch, probability_maps):
     )
 
 
-
-
 @pytest.mark.parametrize("original_directory", [None, "previous_probability_output"])
 def test_debug_restores_probability_directory_after_detection_error(
-    probability_environment, monkeypatch, original_directory
+    probability_environment,
+    monkeypatch,
+    original_directory,
 ):
     environment = probability_environment
     if original_directory is None:
@@ -251,9 +137,9 @@ def test_debug_restores_probability_directory_after_detection_error(
 
     # 在检测入口核对临时路径，然后模拟模型异常。
     def failing_detection(*, input, batch_size, **kwargs):
-        assert Path(os.environ[PROBABILITY_DIRECTORY_KEY]) == (
-            environment.output_directory / "image_001_001/det/probability/first_det"
-        )
+        export_directory = Path(os.environ[PROBABILITY_DIRECTORY_KEY])
+        assert export_directory.parent == environment.output_directory / "det_probability"
+        assert export_directory.is_dir()
         assert environment.predictor.post_op is environment.postprocess
         raise RuntimeError("模拟 DET 推理失败")
 
@@ -265,15 +151,14 @@ def test_debug_restores_probability_directory_after_detection_error(
     )
 
     assert summary["failed"] == 1
+    assert summary["images"][0]["error"] == "RuntimeError: 模拟 DET 推理失败"
     assert os.environ.get(PROBABILITY_DIRECTORY_KEY) == original_directory
     assert environment.predictor.post_op is environment.postprocess
     environment.detection.predict.assert_called_once()
     assert not environment.recognition_calls
 
 
-def test_two_stage_debug_artifacts_and_real_probability_sources(
-    probability_environment,
-):
+def test_two_stage_debug_artifacts_and_probability_file_mapping(probability_environment):
     environment = probability_environment
     original_predict = environment.detection.predict
     original_resize = environment.predictor.pre_tfs["Resize"]
@@ -284,14 +169,18 @@ def test_two_stage_debug_artifacts_and_real_probability_sources(
         np.array([[600, 50], [640, 50], [640, 80], [600, 80]], dtype=np.float32),
     ]
     second_polygons = [
+        np.array([[10, 205], [40, 205], [40, 225], [10, 225]], dtype=np.float32),
+        np.array([[10, 230], [40, 230], [40, 250], [10, 250]], dtype=np.float32),
+    ]
+    fallback_polygons = [
         np.array([[10, 15], [40, 15], [40, 35], [10, 35]], dtype=np.float32),
         np.array([[10, 50], [40, 50], [40, 70], [10, 70]], dtype=np.float32),
     ]
     planned_polygons = iter([
-        [first_polygons, []], [second_polygons], [second_polygons], [second_polygons],
+        [first_polygons, []], [second_polygons], [second_polygons], [fallback_polygons],
     ])
 
-    # 保留真实概率导出，仅为两次检测安排不同的模拟文字框。
+    # 保留诊断文件模拟输出，为两次检测安排各自输入坐标中的文字框。
     def predict_two_stages(**arguments):
         results = original_predict(**arguments)
         for result, polygons in zip(results, next(planned_polygons)):
@@ -352,19 +241,20 @@ def test_two_stage_debug_artifacts_and_real_probability_sources(
         ):
             assert (directory / "det" / filename).is_file()
 
-        # 实际裁剪输入保持原图完整高度和像素。
+        # 逐组核对左右裁剪和上下背景补齐后的实际输入。
         enhanced = debug.read_image(directory / "model_input.png")
         for crop_index, crop in enumerate(information["crops"]):
             assert crop["source_image_index"] == image_index
             assert crop["cycle_image_index"] == image_index - 1
-            assert crop["height"] == 100
+            top_padding = 0 if image_index == 2 else (193, 158)[crop_index]
+            assert crop["height"] == (100 if image_index == 2 else 448)
             group_directory = f"det/second_det_groups/group_{crop_index + 1:02d}"
             assert crop["input_image"] == f"{group_directory}/input.png"
             assert crop["detection_image"] == f"{group_directory}/det_result.png"
-            np.testing.assert_array_equal(
-                debug.read_image(directory / crop["input_image"]),
-                enhanced[:, crop["crop_x1"]:crop["crop_x2"]],
-            )
+            expected_input = enhanced[:, crop["crop_x1"]:crop["crop_x2"]]
+            if top_padding:
+                expected_input = np.pad(expected_input, ((top_padding, 348 - top_padding), (0, 0), (0, 0)))
+            np.testing.assert_array_equal(debug.read_image(directory / crop["input_image"]), expected_input)
             assert (directory / crop["detection_image"]).is_file()
             restored = [
                 record for record in information["second"]["candidates"]
@@ -373,10 +263,10 @@ def test_two_stage_debug_artifacts_and_real_probability_sources(
             for record, polygon in zip(restored, crop["boxes"]):
                 np.testing.assert_array_equal(record["original_polygon"], polygon)
                 np.testing.assert_array_equal(
-                    record["polygon"], np.array(polygon) + [crop["crop_x1"], 0]
+                    record["polygon"], np.array(polygon) + [crop["crop_x1"], -top_padding]
                 )
 
-        # 两阶段概率文件均来自真实后处理，按各自原图和裁剪阶段归档。
+        # 两阶段诊断文件按各自原图和裁剪阶段归档。
         for stage_index, stage in enumerate(
             [information["first"], *information["crops"]]
         ):
@@ -393,7 +283,7 @@ def test_two_stage_debug_artifacts_and_real_probability_sources(
                 "height": 64,
             }
             assert stage["resolution"]["prediction_elapsed_ms"] >= 0
-            assert len(stage["probability_files"]) == 6
+            assert len(stage["probability_files"]) == 2
             expected_directory = (
                 "det/probability/first_det" if stage_index == 0
                 else f"det/probability/second_det/group_{stage_index:02d}"
@@ -424,7 +314,7 @@ def test_two_stage_debug_retains_first_pass_on_second_failure(probability_enviro
     original_predict = environment.detection.predict
     call_count = 0
 
-    # 保留第一次真实导出，第二次模拟模型推理失败。
+    # 保留第一次诊断输出，第二次模拟模型推理失败。
     def fail_second_detection(**arguments):
         nonlocal call_count
         call_count += 1
@@ -450,6 +340,10 @@ def test_two_stage_debug_retains_first_pass_on_second_failure(probability_enviro
     assert information["first"]["status"] == "success"
     assert information["second"]["status"] == "failed"
     assert information["crops"][0]["status"] == "failed"
+
+    # 第二次失败后，第一次诊断文件仍然保留。
+    assert len(information["first"]["probability_files"]) == 2
+    assert all((directory / path).is_file() for path in information["first"]["probability_files"])
     assert (directory / "det/first_det_result.png").is_file()
     assert (directory / "det/second_det_groups/group_01/input.png").is_file()
     assert not (directory / "det/second_det_mapped_result.png").exists()

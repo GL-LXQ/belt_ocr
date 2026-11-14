@@ -47,15 +47,6 @@ const groups: {
     icon: Camera,
     tone: 'blue',
     fields: [
-      {
-        key: 'capture_stop_mode',
-        label: '采集停止模式',
-        type: 'radio',
-        options: [
-          { value: 'duration', label: '按时间采集' },
-          { value: 'frames', label: '按帧数采集' },
-        ],
-      },
       { key: 'camera_frame_rate_enabled', label: '限制相机帧率', type: 'switch' },
       {
         key: 'camera_exposure_time_us',
@@ -81,20 +72,11 @@ const groups: {
         type: 'number',
       },
       {
-        key: 'capture_target_frame_count',
-        label: '目标帧数',
+        key: 'capture_qualified_frame_count',
+        label: '目标合格帧数',
         unit: '张',
         step: 1,
         minimum: 1,
-        type: 'number',
-      },
-      {
-        key: 'capture_window_ms',
-        label: '采集时长',
-        unit: 'ms',
-        step: 1,
-        minimum: 1,
-        maximum: 5000,
         type: 'number',
       },
       {
@@ -509,14 +491,9 @@ onActivated(() => {
                   fieldRow.type === 'controls' ? 'configuration-controls' : 'configuration-fields'
                 "
               >
-                <!-- 按停止方式显示采集参数，隐藏字段继续保留在草稿中。 -->
+                <!-- 显示当前行的配置字段。 -->
                 <template v-for="field in fieldRow.fields" :key="field.key">
                   <ElFormItem
-                    v-if="
-                      (field.key !== 'capture_target_frame_count' ||
-                        draft.capture_stop_mode === 'frames') &&
-                      (field.key !== 'capture_window_ms' || draft.capture_stop_mode === 'duration')
-                    "
                     :label="field.label"
                     :for="field.key"
                     :error="
@@ -576,6 +553,7 @@ onActivated(() => {
                         invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
                       "
                       :step="field.step ?? (field.type === 'number' ? 'any' : undefined)"
+                      :required="field.key === 'capture_qualified_frame_count'"
                       :min="field.minimum"
                       :max="field.maximum"
                       :disabled="

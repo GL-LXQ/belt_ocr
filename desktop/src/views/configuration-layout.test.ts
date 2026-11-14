@@ -17,9 +17,7 @@ const settings: Configuration = {
   camera_gain: null,
   camera_frame_rate_enabled: false,
   camera_frame_rate_fps: 100,
-  capture_stop_mode: 'duration',
-  capture_window_ms: 2000,
-  capture_target_frame_count: 120,
+  capture_qualified_frame_count: 24,
   capture_timeout_ms: 3000,
   camera_line_selector: null,
   camera_line_mode: null,
@@ -224,10 +222,10 @@ describe('系统配置分区布局', () => {
     const cameraFields = cameraCard.get('.configuration-fields')
     expect(
       cameraControls.findAll('.el-form-item__label').map((field) => field.attributes('for')),
-    ).toEqual(['capture_stop_mode', 'camera_frame_rate_enabled'])
+    ).toEqual(['camera_frame_rate_enabled'])
     expect(cameraControls.element.nextElementSibling).toBe(cameraFields.element)
     expect(cameraFields.findAll('.el-form-item')).toHaveLength(6)
-    expect(cameraCard.findAll('.el-form-item')).toHaveLength(8)
+    expect(cameraCard.findAll('.el-form-item')).toHaveLength(7)
     expect(cameraFields.get('[for="capture_timeout_ms"]').text()).toBe('采集超时时间')
 
     // 普通参数卡片直接排列字段，不增加空的控制行。

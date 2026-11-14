@@ -17,8 +17,8 @@ from src.runtime import system_runtime as system_runtime_module
 from src import text_recognizer as text_recognizer_module
 
 
-@pytest_asyncio.fixture(params=["duration", "frames"])
-async def delayed_runtime(tmp_path, monkeypatch, request):
+@pytest_asyncio.fixture
+async def delayed_runtime(tmp_path, monkeypatch):
     """准备真实机器运行时、采集器和独立数据库。"""
     # 替换 OCR 处理器，保留真实运行时和数据库。
     recognizer = text_recognizer_module.TextRecognizer.__new__(
@@ -48,8 +48,6 @@ async def delayed_runtime(tmp_path, monkeypatch, request):
         evidence_directory=tmp_path / "evidence",
         mvs_development_directory=tmp_path,
         capture_start_delay_ms=1800,
-        capture_stop_mode=request.param,
-        capture_target_frame_count=240,
     )
     runtime = system_runtime_module.SystemRuntime(configuration, Mock())
     runtime.database.initialize()
@@ -166,8 +164,6 @@ async def test_start_delay_uses_received_event_time(delayed_runtime):
     assert machine.active_cycle.capture_start_time == received_monotonic
     assert machine.camera.current_capture.capture_start_time == received_monotonic
     assert machine.camera.capture_start_delay_ms == 1800
-    assert machine.camera.capture_stop_mode == delayed_runtime.config.capture_stop_mode
-    assert machine.camera.capture_target_frame_count == 240
     machine.camera.sdk_camera.start_grabbing.assert_not_called()
 
 
@@ -402,7 +398,7 @@ async def test_shutdown_ignores_start_queued_before_stopping(
 async def test_capture_timeout_continues_ocr_or_fails_without_images(
     delayed_runtime, monkeypatch, has_images
 ):
-    """验证两种模式超时后保留图片进入 OCR，无图片时沿用周期失败。"""
+    """安全超时后保留图片进入 OCR，无图片时沿用周期失败。"""
     # 准备实际灰度图像帧。
     machine = delayed_runtime.machines["1"]
     sdk_camera = machine.camera.sdk_camera
@@ -419,7 +415,6 @@ async def test_capture_timeout_continues_ocr_or_fails_without_images(
         image_bytes=b"\x00\x40\x80\xff",
     )
     machine.camera.capture_start_delay_ms = 0
-    machine.camera.capture_window_ms = 5
     machine.camera.capture_timeout_ms = 8
     sdk_camera.start_grabbing = Mock()
 
@@ -487,9 +482,7 @@ async def test_sdk_abnormal_images_allow_next_cycle_after_close(
     machine = delayed_runtime.machines["1"]
     machine.camera.sdk_camera = source.camera
     machine.camera.capture_start_delay_ms = 0
-    machine.camera.capture_window_ms = 35
     machine.camera.capture_timeout_ms = 55
-    machine.camera.capture_target_frame_count = 2
     recognize_frames = AsyncMock()
     monkeypatch.setattr(machine, "run_ocr_pipeline", recognize_frames)
 
@@ -510,13 +503,10 @@ async def test_sdk_abnormal_images_allow_next_cycle_after_close(
     else:
         await asyncio.wait_for(context.failure_audit_task, 1)
 
-    # 两种模式均按原有期限退出，零图片只导致当前周期失败。
-    expected_read_count = 4 if machine.camera.capture_stop_mode == "duration" else 6
+    # 安全超时结束本轮采集，零图片只导致当前周期失败。
+    expected_read_count = 6
     expected_bad_count = expected_read_count - int(has_images)
-    expected_stop_reason = (
-        "duration" if machine.camera.capture_stop_mode == "duration"
-        else "capture_timeout"
-    )
+    expected_stop_reason = "capture_timeout"
     assert source.handle.MV_CC_GetImageBuffer.call_count == expected_read_count
     assert first_cycle.capture_summary["stop_reason"] == expected_stop_reason
     assert first_cycle.capture_summary["abnormal_image_count"] == expected_bad_count

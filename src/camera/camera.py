@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from src.logging_config import format_exception_traceback, summarize_log_reason
 from src.async_utils import run_in_thread_pool
 from src.enums import EventType
+from src.config_util import DEFAULT_QUALIFIED_FRAME_COUNT
 from src.models import CaptureResult, RuntimeEvent, PublishEvent
 from src.camera.hikrobot_sdk import CameraFrame, MvsCamera
 from src.exceptions import MvsError, OCRProcessingError
@@ -25,18 +26,17 @@ class CaptureTask:
 
     sdk_camera: MvsCamera  # 本轮使用的 SDK 相机对象
     capture_start_time: float  # START 事件记录的单调时间
-    duration_seconds: float  # 时间模式的正常采集秒数
     timeout_ms: int  # 单次取帧超时毫秒数
     capture_start_delay_ms: int = 0  # START 到启动取流的配置延迟
-    capture_stop_mode: str = "duration"  # 按时间或目标帧数停止采集
-    target_frame_count: int = 120  # 帧数模式需要保存的有效帧数
     delay_wait_ms: float = 0.0  # 异步延迟等待的实际毫秒数
     capture_submitted_at: float | None = None  # 提交采集线程池的单调时间
     stop_requested: threading.Event = field(default_factory=threading.Event)  # 停止采集通知
     stop_notified: asyncio.Event = field(default_factory=asyncio.Event)  # 唤醒延迟等待
     capture_finished: asyncio.Event = field(default_factory=asyncio.Event)  # 采集与停流结束通知
     lock_released: bool = False  # 所属采集锁是否已归还
-    capture_timeout_ms: int = 3000  # 两种模式共用的采集超时毫秒数
+    capture_timeout_ms: int = 3000  # 等待合格帧的采集安全超时毫秒数
+    qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT  # 本轮目标合格帧数
+    qualified_frame_limit_reached: threading.Event = field(default_factory=threading.Event)  # 合格帧满额通知
 
     # 保存本轮图片交接入口和交接失败结果。
     on_frame_received: Callable[[CameraFrame, int], None] | None = None
@@ -57,10 +57,9 @@ class CaptureTask:
                         "capture_duration_seconds": 2.005,  # 实际拍照耗时秒数
                         "received_frame_count": 0,  # SDK 接收帧数
                         "retained_frame_count": 0,  # 保存帧数
-                        "capture_stop_mode": "duration",  # 本轮采集停止模式
-                        "target_frame_count": 120,  # 帧数模式的目标有效帧数
-                        "capture_timeout_ms": 3000,  # 两种模式的采集超时上限
-                        "stop_reason": "duration",  # 停止原因
+                        "capture_timeout_ms": 3000,  # 采集安全超时上限
+                        "qualified_frame_count": 24,  # 本轮目标合格帧数
+                        "stop_reason": "qualified_frame_count",  # 停止原因
                         "actual_frame_rate_fps": 0.0,  # 本轮实际接收并保留的平均 FPS
                         "capture_start_delay_ms": 1800,  # 配置的启动延迟
                         "delay_wait_ms": 1800.0,  # 实际异步等待毫秒数
@@ -68,9 +67,7 @@ class CaptureTask:
                         "sdk_prepare_ms": 30.0,  # 启动取流并清空缓存的毫秒数，未启动时为 None
                         "first_frame_wait_ms": None,  # SDK 就绪到首帧返回的毫秒数，无首帧时为 None
                         "start_to_first_frame_ms": None,  # START 到首帧返回的毫秒数，无首帧时为 None
-                        "remaining_capture_window_ms": 2000.0,  # 时间模式的配置采集时长
                         "read_loop_finished_ms": 3855.0,  # START 到取帧循环结束的毫秒数
-                        "read_loop_overrun_ms": 5.0,  # 取帧循环超过截止时间的毫秒数
                         "capture_timeout_overrun_ms": 0.0,  # 超出采集超时的毫秒数
                         "stop_grabbing_ms": 16.0,  # 停止取流调用的毫秒数
                         "read_call_count": 0,  # 正常返回的取帧调用次数
@@ -113,7 +110,6 @@ class CaptureTask:
 
         # 准备本轮图片列表和采集截止时间空位。
         frames = []
-        duration_deadline = None
         timeout_deadline = None
         stop_reason = None
         capture_error = None
@@ -124,8 +120,7 @@ class CaptureTask:
                 self.sdk_camera.start_grabbing()
                 sdk_ready_at = time.monotonic()
 
-                # SDK 就绪后同时计算正常时长和采集超时截止时间。
-                duration_deadline = sdk_ready_at + self.duration_seconds
+                # SDK 就绪后计算采集安全超时截止时间。
                 timeout_deadline = sdk_ready_at + self.capture_timeout_ms / 1000
 
             # 每次取帧前先处理外部停止，再检查采集期限。
@@ -143,12 +138,9 @@ class CaptureTask:
                     stop_reason = "capture_timeout"
                     break
 
-                # 时间模式仅按正常采集时长结束。
-                if (
-                    self.capture_stop_mode == "duration"
-                    and capture_checked_at >= duration_deadline
-                ):
-                    stop_reason = "duration"
+                # 初筛满额时停止拍照。
+                if self.qualified_frame_limit_reached.is_set():
+                    stop_reason = "qualified_frame_count"
                     break
 
                 # 统计完整取帧调用耗时，包含等待、复制和缓存释放。
@@ -219,28 +211,14 @@ class CaptureTask:
                     )
                     break
 
-                # 帧数模式按目标帧返回时间区分正常完成和采集超时。
-                if (
-                    self.capture_stop_mode == "frames"
-                    and len(frames) >= self.target_frame_count
-                ):
-                    stop_reason = (
-                        "frame_count"
-                        if read_finished_at <= timeout_deadline else "capture_timeout"
-                    )
-                    break
-
                 # SDK 返回时已超时则结束采集，保留本次返回的图片。
                 if read_finished_at >= timeout_deadline:
                     stop_reason = "capture_timeout"
                     break
 
-                # SDK 返回时达到正常时长，记录时间模式正常停止。
-                if (
-                    self.capture_stop_mode == "duration"
-                    and read_finished_at >= duration_deadline
-                ):
-                    stop_reason = "duration"
+                # 保留正在读取的尾帧后响应初筛满额通知。
+                if self.qualified_frame_limit_reached.is_set():
+                    stop_reason = "qualified_frame_count"
                     break
 
         except Exception as error:
@@ -291,9 +269,6 @@ class CaptureTask:
             (first_frame_at - self.capture_start_time) * 1000
             if first_frame_at is not None else None
         )
-        remaining_capture_window_ms = (
-            self.duration_seconds * 1000 if sdk_ready_at is not None else None
-        )
 
         # 单独统计线程池排队时间，不包含异步延迟等待。
         capture_thread_wait_ms = (
@@ -301,18 +276,10 @@ class CaptureTask:
             if self.capture_submitted_at is not None else 0.0
         )
 
-        # 按当前模式选择原有取帧截止时间诊断。
-        capture_deadline = (
-            duration_deadline
-            if self.capture_stop_mode == "duration" else timeout_deadline
-        )
+        # 计算取帧循环结束时间。
         read_loop_finished_ms = (
             read_loop_finished_at - self.capture_start_time
         ) * 1000
-        read_loop_overrun_ms = (
-            max(0.0, (read_loop_finished_at - capture_deadline) * 1000)
-            if capture_deadline is not None else 0.0
-        )
 
         # 统计取帧循环超过安全超时和停止取流的耗时。
         capture_timeout_overrun_ms = (
@@ -347,9 +314,8 @@ class CaptureTask:
                 "received_frame_count": received_frame_count,
                 "abnormal_image_count": abnormal_image_count,
                 "retained_frame_count": len(frames),
-                "capture_stop_mode": self.capture_stop_mode,
-                "target_frame_count": self.target_frame_count,
                 "capture_timeout_ms": self.capture_timeout_ms,
+                "qualified_frame_count": self.qualified_frame_count,
                 "stop_reason": stop_reason,
                 "actual_frame_rate_fps": actual_frame_rate_fps,
                 "capture_start_delay_ms": self.capture_start_delay_ms,
@@ -358,9 +324,7 @@ class CaptureTask:
                 "sdk_prepare_ms": sdk_prepare_ms,
                 "first_frame_wait_ms": first_frame_wait_ms,
                 "start_to_first_frame_ms": start_to_first_frame_ms,
-                "remaining_capture_window_ms": remaining_capture_window_ms,
                 "read_loop_finished_ms": read_loop_finished_ms,
-                "read_loop_overrun_ms": read_loop_overrun_ms,
                 "capture_timeout_overrun_ms": capture_timeout_overrun_ms,
                 "stop_grabbing_ms": stop_grabbing_ms,
                 "read_call_count": read_call_count,
@@ -384,30 +348,26 @@ class Camera:
         self,
         machine_id: str,
         machine_name: str,
-        capture_window_ms: int,
         capture_start_delay_ms: int,
         camera_timeout_ms: int,
         publish_event: PublishEvent,
         on_system_failure: Callable[[Exception], None],
         capture_executor: ThreadPoolExecutor,
-        capture_stop_mode: str = "duration",
-        capture_target_frame_count: int = 120,
         capture_timeout_ms: int = 3000,
+        qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT,
     ) -> None:
         """登记机器身份、采集任务与业务事件入口。
 
         Args:
             machine_id: 本机编号。
             machine_name: 本机名称。
-            capture_window_ms: 时间模式的正常采集时长毫秒数。
             capture_start_delay_ms: START 到启动取流的延迟毫秒数。
             camera_timeout_ms: 单帧读取超时毫秒数。
             publish_event: 整轮采集结果的事件发送入口。
             on_system_failure: 系统故障回调，把采集异常交给运行时处理。
             capture_executor: 本次监测共用的采集专用线程池。
-            capture_stop_mode: duration 按时间，frames 按帧数停止。
-            capture_target_frame_count: 帧数模式的目标有效帧数。
-            capture_timeout_ms: 两种模式共用的采集超时毫秒数。
+            capture_timeout_ms: 等待合格帧的采集安全超时毫秒数。
+            qualified_frame_count: 本轮停拍和 OCR 共用的目标合格帧数。
 
         Returns:
             返回示例：
@@ -416,14 +376,12 @@ class Camera:
         # 登记机器身份与采集参数。
         self.machine_id = machine_id
         self.machine_name = machine_name
-        self.capture_window_ms = capture_window_ms
         self.capture_start_delay_ms = capture_start_delay_ms
         self.camera_timeout_ms = camera_timeout_ms
 
-        # 登记采集停止模式和目标帧数。
-        self.capture_stop_mode = capture_stop_mode
-        self.capture_target_frame_count = capture_target_frame_count
+        # 登记本轮采集目标参数。
         self.capture_timeout_ms = capture_timeout_ms
+        self.qualified_frame_count = qualified_frame_count
 
         # 登记事件入口与系统故障回调。
         self.publish_event = publish_event
@@ -522,16 +480,14 @@ class Camera:
             if sdk_camera.closed or sdk_camera.faulted:
                 raise MvsError(f"相机不可用：{sdk_camera.serial}")
 
-            # 创建本轮任务，登记延迟、停止模式和取帧参数。
+            # 创建本轮任务，登记延迟和取帧参数。
             capture_task = CaptureTask(
                 sdk_camera=sdk_camera,
                 capture_start_time=capture_start_time,
-                duration_seconds=self.capture_window_ms / 1000,
                 timeout_ms=self.camera_timeout_ms,
                 capture_start_delay_ms=self.capture_start_delay_ms,
-                capture_stop_mode=self.capture_stop_mode,
-                target_frame_count=self.capture_target_frame_count,
                 capture_timeout_ms=self.capture_timeout_ms,
+                qualified_frame_count=self.qualified_frame_count,
                 on_frame_received=on_frame_received,
                 on_capture_finished=on_capture_finished,
             )
@@ -686,9 +642,8 @@ class Camera:
                 result = CaptureResult(
                     frames=(),
                     statistics={
-                        "capture_stop_mode": capture_task.capture_stop_mode,
-                        "target_frame_count": capture_task.target_frame_count,
                         "capture_timeout_ms": capture_task.capture_timeout_ms,
+                        "qualified_frame_count": capture_task.qualified_frame_count,
                         "capture_start_delay_ms": capture_task.capture_start_delay_ms,
                         "delay_wait_ms": capture_task.delay_wait_ms,
                         "capture_duration_seconds": 0.0,
@@ -753,7 +708,6 @@ class Camera:
             "capture_thread_wait_ms",
             "sdk_prepare_ms",
             "first_frame_wait_ms",
-            "remaining_capture_window_ms",
             "start_to_first_frame_ms",
         ):
             value = result.statistics.get(name)
@@ -762,8 +716,7 @@ class Camera:
         # 将本轮原始停止原因转换为中文说明。
         stop_reason = result.statistics["stop_reason"]
         stop_reason_text = {
-            "duration": "达到采集时长",
-            "frame_count": "达到目标帧数",
+            "qualified_frame_count": f"达到{capture_task.qualified_frame_count}张合格帧",
             "capture_timeout": "采集超时",
             "external_close": "现场关闭",
             "frame_processing_failed": "图片处理失败",
@@ -782,13 +735,12 @@ class Camera:
         # 将采集准备阶段和首帧诊断写入详细日志。
         logger.debug(
             "相机准备耗时，配置延迟：%sms，延迟等待：%s，线程排队：%s，"
-            "SDK准备：%s，首帧等待：%s，时间模式采集时长：%s，START到首帧：%s",
+            "SDK准备：%s，首帧等待：%s，START到首帧：%s",
             capture_task.capture_start_delay_ms,
             startup_timings["delay_wait_ms"],
             startup_timings["capture_thread_wait_ms"],
             startup_timings["sdk_prepare_ms"],
             startup_timings["first_frame_wait_ms"],
-            startup_timings["remaining_capture_window_ms"],
             startup_timings["start_to_first_frame_ms"],
             extra={"machine_id": self.machine_id, "cycle_id": cycle_id},
         )
@@ -816,7 +768,6 @@ class Camera:
         diagnostic_timings = {}
         for name in (
             "read_loop_finished_ms",
-            "read_loop_overrun_ms",
             "capture_timeout_overrun_ms",
             "stop_grabbing_ms",
             "max_read_frame_ms",
@@ -828,12 +779,11 @@ class Camera:
 
         # 汇总取帧停顿、疑似编号缺口和停止取流耗时。
         logger.debug(
-            "相机取帧检查，取帧循环结束：%s，超出采集截止：%s，超出采集超时：%s，"
+            "相机取帧检查，取帧循环结束：%s，超出采集超时：%s，"
             "停止取流：%s，取帧调用：%s次，空返回：%s次，单次最长：%s，"
             "最大帧间隔：%s，末帧返回：%s，帧编号：%s→%s，"
             "疑似跳号：%s次，疑似缺帧：%s张，编号异常：%s次",
             diagnostic_timings["read_loop_finished_ms"],
-            diagnostic_timings["read_loop_overrun_ms"],
             diagnostic_timings["capture_timeout_overrun_ms"],
             diagnostic_timings["stop_grabbing_ms"],
             result.statistics.get("read_call_count"),

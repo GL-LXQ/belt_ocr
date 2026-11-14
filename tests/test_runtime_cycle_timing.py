@@ -96,7 +96,6 @@ async def timing_runtime(tmp_path, monkeypatch, caplog):
         database_path=tmp_path / "runtime.db",
         evidence_directory=tmp_path / "evidence",
         mvs_development_directory=tmp_path,
-        capture_window_ms=60000,
         capture_timeout_ms=60000,
         max_inflight_cycles=3,
     )
@@ -114,7 +113,6 @@ async def timing_runtime(tmp_path, monkeypatch, caplog):
         camera = Camera(
             machine_id=machine_id,
             machine_name=machine_configuration.machine_name,
-            capture_window_ms=configuration.capture_window_ms,
             capture_start_delay_ms=0,
             camera_timeout_ms=1,
             publish_event=publish_event,

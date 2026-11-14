@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 
 from src.camera.hikrobot_sdk import CameraFrame
+from src.config_util import DEFAULT_QUALIFIED_FRAME_COUNT
 from src.exceptions import OCRProcessingError, OcrAbortedError
 from src.models import Cycle, CycleFrame
 from src.ocr_pipeline.types import PreparedROIFrame
@@ -51,13 +52,22 @@ class FrameMemoryBudget:
 class FrameScreeningContext:
     """保存一轮采集的图片、初筛状态和线程完成通知。"""
 
-    def __init__(self, cycle: Cycle, on_failure: Callable) -> None:
+    def __init__(
+        self,
+        cycle: Cycle,
+        on_failure: Callable,
+        on_qualified_limit: Callable | None = None,
+        qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT,
+    ) -> None:
         # 固定本轮身份和所属事件循环。
         self.cycle_id = cycle.cycle_id
         self.capture_id = cycle.capture_id
         self.camera_serial = cycle.camera_serial
         self._loop = asyncio.get_running_loop()
         self.completion = self._loop.create_future()
+
+        # 固定本轮用于停拍的目标合格帧数。
+        self.qualified_frame_count = qualified_frame_count
 
         # 保存本轮统计、错误和采集结束时的积压数量。
         self.stats = FrameProcessingStats(raw_frame_count=0)
@@ -80,6 +90,7 @@ class FrameScreeningContext:
         self._input_closed = False
         self._completion_scheduled = False
         self._on_failure: Callable | None = on_failure
+        self._on_qualified_limit = on_qualified_limit
 
     def finish_capture(self) -> None:
         """关闭本轮输入，记录采集结束时尚未完成初筛的图片数量。"""
@@ -172,18 +183,24 @@ class FrameScreeningWorker:
         self._closed = False
 
     def begin_cycle(
-        self, cycle: Cycle, on_failure: Callable
+        self,
+        cycle: Cycle,
+        on_failure: Callable,
+        on_qualified_limit: Callable | None = None,
+        qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT,
     ) -> FrameScreeningContext:
         """登记本轮上下文，首轮启动时建立固定初筛线程。
 
         Args:
             cycle: 本轮业务身份和相机信息。
             on_failure: 首次失败时停止所属采集的线程安全回调。
+            on_qualified_limit: 合格图片达到目标数量时停止所属采集的线程安全回调。
+            qualified_frame_count: 本轮目标合格帧数。
 
         Returns:
             本轮独立的初筛上下文。
         """
-        context = FrameScreeningContext(cycle, on_failure)
+        context = FrameScreeningContext(cycle, on_failure, on_qualified_limit, qualified_frame_count)
         with self._lock:
             if self._closed:
                 raise OCRProcessingError("图片初筛服务已经停止")
@@ -343,11 +360,18 @@ class FrameScreeningWorker:
             elapsed_ms = (time.perf_counter() - screening_started_at) * 1000
 
             # 按序保存初筛结果，合格 ROI 共用已登记的原始像素。
+            limit_callback = None
             with context._lock:
                 if not context.cancelled and context.error is None:
                     if prepared_roi_frame is not None:
                         context._qualified_roi_frames[frame_index] = prepared_roi_frame
+                        if len(context._qualified_roi_frames) == context.qualified_frame_count:
+                            limit_callback = context._on_qualified_limit
                     context._cycle_frames[frame_index] = cycle_frame
+
+            # 合格帧满额后只通知所属采集，继续完成已经交接的图片。
+            if limit_callback is not None:
+                limit_callback()
         except Exception as error:
             elapsed_ms = (time.perf_counter() - screening_started_at) * 1000
             self._record_failure(
@@ -389,6 +413,7 @@ class FrameScreeningWorker:
                 context._qualified_roi_frames = {}
                 context.error = None
                 context._on_failure = None
+                context._on_qualified_limit = None
                 context._reserved_bytes = 0
             self._contexts.pop(context.cycle_id, None)
 

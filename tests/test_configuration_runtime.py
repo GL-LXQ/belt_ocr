@@ -25,9 +25,6 @@ def create_configuration_file(configuration_directory: Path) -> None:
             "mvs_development_directory": "mvs",
             "camera_exposure_time_us": 80.0,
             "camera_gain": 0.0,
-            "capture_stop_mode": "duration",
-            "capture_window_ms": 2000,
-            "capture_target_frame_count": 120,
             "capture_timeout_ms": 3000,
         },
         "roi": {
@@ -159,9 +156,6 @@ camera:
   mvs_development_directory: "mvs" # 相机 SDK 路径
   camera_exposure_time_us: 80.0
   camera_gain: 0.0 # 相机增益
-  capture_stop_mode: duration
-  capture_window_ms: 2000
-  capture_target_frame_count: 120
   # 两种采集模式共用的超时时间，单位毫秒。
   capture_timeout_ms: 3000 # 现场采集保护
 
@@ -249,7 +243,7 @@ def test_unchanged_or_rejected_saves_preserve_commented_file(tmp_path: Path) -> 
     source = "# 现场配置说明\n\n" + configuration_path.read_text(encoding="utf-8")
     source = source.replace(
         "capture_timeout_ms: 3000",
-        "capture_timeout_ms: 3000 # 两种模式共用的采集超时",
+        "capture_timeout_ms: 3000 # 采集安全超时",
     )
     configuration_path.write_text(source, encoding="utf-8")
     service = ConfigurationService(tmp_path)
@@ -392,9 +386,6 @@ def test_runtime_host_uses_latest_configuration_on_each_start(tmp_path: Path, mo
         modbus_baudrate=115200,
         ocr_result_timeout_ms=5000,
         capture_start_delay_ms=1800,
-        capture_stop_mode="frames",
-        capture_window_ms=2500,
-        capture_target_frame_count=240,
         capture_timeout_ms=4500,
     )
     service.save_configuration(draft, machine_reader, expected_revision=snapshot["revision"])
@@ -407,12 +398,10 @@ def test_runtime_host_uses_latest_configuration_on_each_start(tmp_path: Path, mo
     assert loaded_configurations[0].camera_gain == 0.0
     assert loaded_configurations[0].camera_frame_rate_enabled is False
     assert loaded_configurations[0].camera_frame_rate_fps == 100.0
+    assert loaded_configurations[0].capture_qualified_frame_count == 24
     assert loaded_configurations[0].modbus_baudrate == 9600
     assert loaded_configurations[0].ocr_result_timeout_ms == 30000
     assert loaded_configurations[0].capture_start_delay_ms == 0
-    assert loaded_configurations[0].capture_stop_mode == "duration"
-    assert loaded_configurations[0].capture_window_ms == 2000
-    assert loaded_configurations[0].capture_target_frame_count == 120
     assert loaded_configurations[0].capture_timeout_ms == 3000
     assert loaded_configurations[1].camera_gain == 2.5
     assert loaded_configurations[1].camera_frame_rate_enabled is True
@@ -420,9 +409,6 @@ def test_runtime_host_uses_latest_configuration_on_each_start(tmp_path: Path, mo
     assert loaded_configurations[1].modbus_baudrate == 115200
     assert loaded_configurations[1].ocr_result_timeout_ms == 5000
     assert loaded_configurations[1].capture_start_delay_ms == 1800
-    assert loaded_configurations[1].capture_stop_mode == "frames"
-    assert loaded_configurations[1].capture_window_ms == 2500
-    assert loaded_configurations[1].capture_target_frame_count == 240
     assert loaded_configurations[1].capture_timeout_ms == 4500
 
 
@@ -433,8 +419,6 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(
     create_configuration_file(tmp_path)
     configuration = replace(
         load_config(tmp_path),
-        capture_stop_mode="frames",
-        capture_target_frame_count=240,
         capture_timeout_ms=4500,
         camera_frame_rate_enabled=True,
         camera_frame_rate_fps=125.5,
@@ -501,8 +485,7 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(
 
     # 三个采集对象都接收公共停止模式、目标帧数和超时上限。
     expected_camera_parameters = {
-        "capture_stop_mode": "frames",
-        "capture_target_frame_count": 240,
+        "qualified_frame_count": configuration.capture_qualified_frame_count,
         "capture_timeout_ms": 4500,
     }
     assert captured_camera_parameters == [expected_camera_parameters] * 3
@@ -680,7 +663,7 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
     }
     draft.update({
         "capture_start_delay_ms": 1800,
-        "capture_window_ms": 2500,
+        "capture_timeout_ms": 2500,
         "roi.x": 30,
         "diagnostics.enabled": False,
     })
@@ -692,7 +675,7 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
     expected = yaml.safe_load(yaml.safe_dump(document))
     expected["camera"].update({
         "capture_start_delay_ms": 1800,
-        "capture_window_ms": 2500,
+        "capture_timeout_ms": 2500,
     })
     expected["roi"]["x"] = 30
     expected["diagnostics"]["enabled"] = False
@@ -705,7 +688,7 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
     configuration = load_config(tmp_path)
     recognition = load_ocr_configuration(configuration_path)
     assert configuration.capture_start_delay_ms == 1800
-    assert configuration.capture_window_ms == 2500
+    assert configuration.capture_timeout_ms == 2500
     assert recognition.roi.x == 30
     assert recognition.roi.w == 640
     assert recognition.diagnostics.enabled is False
@@ -738,8 +721,8 @@ def test_extended_configuration_rejects_invalid_values_without_writing(tmp_path)
     snapshot = service.read_configuration()
     original_bytes = service.configuration_path.read_bytes()
     invalid_drafts = [
-        {"capture_window_ms": 0},
-        {"capture_window_ms": True},
+        {"capture_timeout_ms": 0},
+        {"capture_timeout_ms": True},
         {"capture_start_delay_ms": 1.5},
         {"capture_start_delay_ms": -1},
         {"roi.x": "12"},
@@ -821,9 +804,7 @@ def test_configuration_response_includes_independent_section_fields(tmp_path):
     assert settings["roi.w"] == 1280
     assert settings["diagnostics.enabled"] is False
     assert settings["capture_start_delay_ms"] == 0
-    assert settings["capture_stop_mode"] == "duration"
-    assert settings["capture_window_ms"] == 2000
-    assert settings["capture_target_frame_count"] == 120
+    assert settings["capture_timeout_ms"] == 3000
     assert settings["capture_timeout_ms"] == 3000
     assert settings["evidence_image_format"] == "jpg"
     assert settings["mvs_development_directory"] == "mvs"
@@ -900,12 +881,12 @@ def test_sdk_path_validation_preserves_file_and_allows_unchanged_path(tmp_path):
 
     # 原 SDK 路径不存在但未修改时，允许保存普通参数。
     saved = service.save_configuration(
-        {"mvs_development_directory": "mvs", "capture_window_ms": 1500},
+        {"mvs_development_directory": "mvs", "capture_timeout_ms": 1500},
         machine_reader,
         expected_revision=snapshot["revision"],
     )
     assert saved["restart_required"] is False
-    assert load_config(tmp_path).capture_window_ms == 1500
+    assert load_config(tmp_path).capture_timeout_ms == 1500
 
     # 无变化保存不要求重启，也不改写文件。
     saved_bytes = service.configuration_path.read_bytes()
@@ -1015,142 +996,39 @@ def test_read_log_level_rejects_malformed_configuration(tmp_path):
         read_log_level(tmp_path)
 
 
-@pytest.mark.parametrize("existing_target_frame_count", [None, 240])
-def test_legacy_capture_configuration_uses_duration_mode(
-    tmp_path,
-    existing_target_frame_count,
-):
-    """旧配置缺少停止方式时按时长采集，保留已有目标帧数。"""
-    create_configuration_file(tmp_path)
-    configuration_path = tmp_path / "config.yaml"
-    document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
-    document["camera"].pop("capture_stop_mode")
-    document["camera"].pop("capture_target_frame_count")
-    document["camera"]["capture_window_ms"] = 1000
-    if existing_target_frame_count is not None:
-        document["camera"]["capture_target_frame_count"] = existing_target_frame_count
-    configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
-
-    # 运行配置和页面补充缺省停止方式及缺省目标帧数。
-    configuration = load_config(tmp_path)
-    service = ConfigurationService(tmp_path)
-    snapshot = service.read_configuration()
-    expected_target_frame_count = existing_target_frame_count or 120
-    assert configuration.capture_start_delay_ms == 0
-    assert configuration.capture_stop_mode == "duration"
-    assert configuration.capture_window_ms == 1000
-    assert configuration.capture_target_frame_count == expected_target_frame_count
-    assert snapshot["settings"]["capture_start_delay_ms"] == 0
-    assert snapshot["settings"]["capture_stop_mode"] == "duration"
-    assert (
-        snapshot["settings"]["capture_target_frame_count"]
-        == expected_target_frame_count
-    )
-
-    # 保存其他配置时保留原有目标帧数。
-    saved = service.save_configuration(
-        {"capture_start_delay_ms": 1800},
-        lambda: {"machines": [{"id": 1, "enabled": True}]},
-        expected_revision=snapshot["revision"],
-    )
-    saved_document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
-    assert (
-        saved_document["camera"].get("capture_target_frame_count")
-        == existing_target_frame_count
-    )
-    assert load_config(tmp_path).capture_start_delay_ms == 1800
-    assert (
-        saved["settings"]["capture_target_frame_count"] == expected_target_frame_count
-    )
-
-    # 切换为按帧数停止，并保存新的目标帧数。
-    switched = service.save_configuration(
-        {
-            "capture_stop_mode": "frames",
-            "capture_target_frame_count": 360,
-        },
-        lambda: {"machines": [{"id": 1, "enabled": True}]},
-        expected_revision=saved["revision"],
-    )
-    configuration = load_config(tmp_path)
-    assert configuration.capture_stop_mode == "frames"
-    assert configuration.capture_target_frame_count == 360
-    assert switched["settings"]["capture_target_frame_count"] == 360
-
-
-@pytest.mark.parametrize("target_frame_count", [1, 120, 1000000])
-def test_capture_stop_mode_round_trip_preserves_inactive_parameters(
-    tmp_path,
-    target_frame_count,
-):
-    """双向切换停止方式，保留未启用方式对应的参数。"""
-    create_configuration_file(tmp_path)
-    service = ConfigurationService(tmp_path)
-    snapshot = service.read_configuration()
-    machine_reader = lambda: {"machines": [{"id": 1, "enabled": True}]}
-
-    # 配置按帧数停止，同时保留采集时长。
-    saved = service.save_configuration(
-        {
-            "capture_stop_mode": "frames",
-            "capture_window_ms": 2500,
-            "capture_target_frame_count": target_frame_count,
-        },
-        machine_reader,
-        expected_revision=snapshot["revision"],
-    )
-    configuration = load_config(tmp_path)
-    assert configuration.capture_stop_mode == "frames"
-    assert configuration.capture_target_frame_count == target_frame_count
-    assert configuration.capture_window_ms == 2500
-    assert saved["settings"]["capture_stop_mode"] == "frames"
-    assert saved["settings"]["capture_target_frame_count"] == target_frame_count
-
-    # 只切换回按时长停止，原目标帧数保持不变。
-    switched = service.save_configuration(
-        {"capture_stop_mode": "duration"},
-        machine_reader,
-        expected_revision=saved["revision"],
-    )
-    configuration = load_config(tmp_path)
-    assert configuration.capture_stop_mode == "duration"
-    assert configuration.capture_target_frame_count == target_frame_count
-    assert configuration.capture_window_ms == 2500
-    assert switched["settings"]["capture_stop_mode"] == "duration"
-    assert switched["settings"]["capture_target_frame_count"] == target_frame_count
-    assert service.read_configuration()["settings"] == switched["settings"]
-
-
 @pytest.mark.parametrize(
-    ("capture_start_delay_ms", "capture_window_ms"),
+    ("capture_start_delay_ms", "capture_timeout_ms"),
     [(0, 1), (1800, 2000), (75, 3125), (10000, 5000)],
 )
-def test_capture_timing_configuration_round_trip(
-    tmp_path, capture_start_delay_ms, capture_window_ms
-):
-    """验证合法延迟和采集时长经过保存后供下次运行加载。"""
+def test_capture_timing_configuration_round_trip(tmp_path, capture_start_delay_ms, capture_timeout_ms):
+    """启动延迟和安全超时保存后供下一轮监测读取。"""
     create_configuration_file(tmp_path)
     service = ConfigurationService(tmp_path)
     snapshot = service.read_configuration()
-    draft = {
-        "capture_start_delay_ms": capture_start_delay_ms,
-        "capture_window_ms": capture_window_ms,
-        "capture_timeout_ms": capture_window_ms + 1000,
-    }
 
-    # 保存页面草稿并重新读取运行参数。
+    # 保存两个独立的采集时间参数。
     saved = service.save_configuration(
-        draft,
-        lambda: {"machines": [{"id": 1, "enabled": True}]},
+        {
+            "capture_start_delay_ms": capture_start_delay_ms,
+            "capture_timeout_ms": capture_timeout_ms,
+        },
+        lambda: {
+            "machines": [
+                {
+                    "id": 1,
+                    "enabled": True,
+                },
+            ],
+        },
         expected_revision=snapshot["revision"],
     )
+
+    # 运行参数与页面回读保持一致。
     configuration = load_config(tmp_path)
     assert configuration.capture_start_delay_ms == capture_start_delay_ms
-    assert configuration.capture_window_ms == capture_window_ms
-    assert configuration.capture_timeout_ms == capture_window_ms + 1000
+    assert configuration.capture_timeout_ms == capture_timeout_ms
     assert saved["settings"]["capture_start_delay_ms"] == capture_start_delay_ms
-    assert saved["settings"]["capture_window_ms"] == capture_window_ms
-    assert saved["settings"]["capture_timeout_ms"] == capture_window_ms + 1000
+    assert saved["settings"]["capture_timeout_ms"] == capture_timeout_ms
     assert saved["restart_required"] is False
 
 
@@ -1321,29 +1199,6 @@ def test_frame_rate_configuration_rejects_non_boolean_switch(
         ("capture_start_delay_ms", 1.5),
         ("capture_start_delay_ms", "1800"),
         ("capture_start_delay_ms", None),
-        ("capture_stop_mode", "both"),
-        ("capture_stop_mode", "frames "),
-        ("capture_stop_mode", "DURATION"),
-        ("capture_stop_mode", ""),
-        ("capture_stop_mode", True),
-        ("capture_stop_mode", 1),
-        ("capture_stop_mode", None),
-        ("capture_stop_mode", []),
-        ("capture_stop_mode", {}),
-        ("capture_target_frame_count", 0),
-        ("capture_target_frame_count", -1),
-        ("capture_target_frame_count", True),
-        ("capture_target_frame_count", 120.0),
-        ("capture_target_frame_count", "120"),
-        ("capture_target_frame_count", None),
-        ("capture_target_frame_count", []),
-        ("capture_window_ms", 0),
-        ("capture_window_ms", -1),
-        ("capture_window_ms", 5001),
-        ("capture_window_ms", False),
-        ("capture_window_ms", 2000.0),
-        ("capture_window_ms", "2000"),
-        ("capture_window_ms", None),
     ],
 )
 def test_capture_configuration_rejects_invalid_page_and_file_values(
@@ -1374,101 +1229,37 @@ def test_capture_configuration_rejects_invalid_page_and_file_values(
         load_config(tmp_path)
 
 
-@pytest.mark.parametrize(
-    ("capture_stop_mode", "capture_timeout_ms"),
-    [
-        ("duration", 2001),
-        ("duration", 4500),
-        ("frames", 1),
-        ("frames", 1500),
-        ("frames", 1000000),
-    ],
-)
-def test_capture_timeout_configuration_round_trip(
-    tmp_path, capture_stop_mode, capture_timeout_ms
-):
-    """验证两种停止模式都能保存并重新读取独立采集超时。"""
-    # 读取页面基线，准备可编辑的采集参数。
+@pytest.mark.parametrize("capture_timeout_ms", [1, 1500, 2001, 4500, 1000000])
+def test_capture_timeout_configuration_round_trip(tmp_path, capture_timeout_ms):
+    """安全超时独立保存，不再与正常采集时长或原始张数关联。"""
     create_configuration_file(tmp_path)
     service = ConfigurationService(tmp_path)
     snapshot = service.read_configuration()
-    draft = {
-        "capture_stop_mode": capture_stop_mode,
-        "capture_window_ms": 2000,
-        "capture_target_frame_count": 240,
-        "capture_timeout_ms": capture_timeout_ms,
-    }
 
-    # 保存超时时间，按帧数模式允许超时小于未启用的采集时长。
+    # 保存独立安全超时。
     saved = service.save_configuration(
-        draft,
-        lambda: {"machines": [{"id": 1, "enabled": True}]},
+        {"capture_timeout_ms": capture_timeout_ms},
+        lambda: {
+            "machines": [
+                {
+                    "id": 1,
+                    "enabled": True,
+                },
+            ],
+        },
         expected_revision=snapshot["revision"],
     )
     configuration = load_config(tmp_path)
     document = yaml.safe_load(service.configuration_path.read_text(encoding="utf-8"))
-    assert configuration.capture_stop_mode == capture_stop_mode
     assert configuration.capture_timeout_ms == capture_timeout_ms
     assert document["camera"]["capture_timeout_ms"] == capture_timeout_ms
     assert saved["settings"]["capture_timeout_ms"] == capture_timeout_ms
-    assert saved["restart_required"] is False
 
-    # 新建配置服务与运行配置读取到相同的保存结果。
-    restarted_service = ConfigurationService(tmp_path)
-    reread = restarted_service.read_configuration()
+    # 新建页面服务后仍读取到已保存值。
+    reread = ConfigurationService(tmp_path).read_configuration()
     assert reread["settings"]["capture_timeout_ms"] == capture_timeout_ms
-    assert reread["settings"]["capture_window_ms"] == 2000
-    assert reread["settings"]["capture_target_frame_count"] == 240
 
 
-def test_capture_mode_switch_preserves_timeout_and_inactive_parameters(tmp_path):
-    """验证双向切换停止模式时保留采集超时和两种正常停止参数。"""
-    # 准备页面基线和机器绑定。
-    create_configuration_file(tmp_path)
-    service = ConfigurationService(tmp_path)
-    snapshot = service.read_configuration()
-    machine_reader = lambda: {"machines": [{"id": 1, "enabled": True}]}
-
-    # 先按帧数保存，设置独立的采集时长与超时。
-    snapshot = service.save_configuration(
-        {
-            "capture_stop_mode": "frames",
-            "capture_window_ms": 2500,
-            "capture_target_frame_count": 360,
-            "capture_timeout_ms": 3500,
-        },
-        machine_reader,
-        expected_revision=snapshot["revision"],
-    )
-
-    # 只提交模式切换，超时与两种停止参数始终保持原值。
-    for capture_stop_mode in ("duration", "frames"):
-        snapshot = service.save_configuration(
-            {"capture_stop_mode": capture_stop_mode},
-            machine_reader,
-            expected_revision=snapshot["revision"],
-        )
-        configuration = load_config(tmp_path)
-        assert configuration.capture_stop_mode == capture_stop_mode
-        assert configuration.capture_window_ms == 2500
-        assert configuration.capture_target_frame_count == 360
-        assert configuration.capture_timeout_ms == 3500
-        assert snapshot["settings"]["capture_timeout_ms"] == 3500
-
-    # 单独修改采集时长后，独立超时和目标帧数保持原值。
-    snapshot = service.save_configuration(
-        {"capture_window_ms": 1500},
-        machine_reader,
-        expected_revision=snapshot["revision"],
-    )
-    configuration = load_config(tmp_path)
-    assert configuration.capture_window_ms == 1500
-    assert configuration.capture_target_frame_count == 360
-    assert configuration.capture_timeout_ms == 3500
-    assert snapshot["settings"]["capture_timeout_ms"] == 3500
-
-
-@pytest.mark.parametrize("capture_stop_mode", ["duration", "frames"])
 @pytest.mark.parametrize(
     "capture_timeout_ms",
     [
@@ -1485,9 +1276,7 @@ def test_capture_mode_switch_preserves_timeout_and_inactive_parameters(tmp_path)
         [],
     ],
 )
-def test_capture_timeout_rejects_invalid_values_without_writing(
-    tmp_path, capture_stop_mode, capture_timeout_ms
-):
+def test_capture_timeout_rejects_invalid_values_without_writing(tmp_path, capture_timeout_ms):
     """验证采集超时只接受正整数，非法页面值和文件值均被拒绝。"""
     # 保存运行配置和文件基线。
     create_configuration_file(tmp_path)
@@ -1499,7 +1288,6 @@ def test_capture_timeout_rejects_invalid_values_without_writing(
     # 直接校验运行配置，拒绝布尔值、小数、文本和非正数。
     invalid_configuration = replace(
         configuration,
-        capture_stop_mode=capture_stop_mode,
         capture_timeout_ms=capture_timeout_ms,
     )
     with pytest.raises(ValueError, match="capture_timeout_ms"):
@@ -1509,7 +1297,6 @@ def test_capture_timeout_rejects_invalid_values_without_writing(
     with pytest.raises(ConfigurationServiceError) as failure:
         service.save_configuration(
             {
-                "capture_stop_mode": capture_stop_mode,
                 "capture_timeout_ms": capture_timeout_ms,
             },
             lambda: {"machines": [{"id": 1, "enabled": True}]},
@@ -1521,74 +1308,133 @@ def test_capture_timeout_rejects_invalid_values_without_writing(
 
     # 手工写入非法超时后，下次监测读取同样拒绝该配置。
     document = yaml.safe_load(original_bytes.decode("utf-8"))
-    document["camera"]["capture_stop_mode"] = capture_stop_mode
     document["camera"]["capture_timeout_ms"] = capture_timeout_ms
     service.configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
     with pytest.raises(ValueError, match="capture_timeout_ms"):
         load_config(tmp_path)
 
 
-@pytest.mark.parametrize("capture_timeout_ms", [1, 1999, 2000])
-def test_duration_timeout_must_exceed_capture_window_without_writing(
-    tmp_path, capture_timeout_ms
-):
-    """验证时间模式的超时必须大于采集时长，失败时定位超时字段。"""
-    # 准备默认时间模式和原始文件基线。
+@pytest.mark.parametrize("legacy_mode", ["duration", "frames", "qualified_frames"])
+def test_removed_capture_settings_are_ignored_when_reading_legacy_files(tmp_path, legacy_mode):
+    """旧配置中的废弃停止参数不再进入运行对象或配置页面。"""
     create_configuration_file(tmp_path)
-    service = ConfigurationService(tmp_path)
-    snapshot = service.read_configuration()
-    original_bytes = service.configuration_path.read_bytes()
+    configuration_path = tmp_path / "config.yaml"
+    document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
+
+    # 写入旧停止方式及已经失效的时长和张数参数。
+    document["camera"].update({
+        "capture_stop_mode": legacy_mode,
+        "capture_window_ms": 0,
+        "capture_target_frame_count": None,
+        "camera_frame_rate_enabled": True,
+        "camera_frame_rate_fps": 12.5,
+    })
+    configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
+
+    # 保留帧率和独立安全超时，移除废弃字段的页面及运行入口。
     configuration = load_config(tmp_path)
-
-    # 运行配置拒绝小于或等于采集时长的超时。
-    invalid_configuration = replace(configuration, capture_timeout_ms=capture_timeout_ms)
-    with pytest.raises(ValueError, match="capture_timeout_ms"):
-        invalid_configuration.validate()
-
-    # 保存同样的非法组合时保留文件和服务读取基线。
-    with pytest.raises(ConfigurationServiceError) as failure:
-        service.save_configuration(
-            {"capture_timeout_ms": capture_timeout_ms},
-            lambda: {"machines": [{"id": 1, "enabled": True}]},
-            expected_revision=snapshot["revision"],
-        )
-    assert failure.value.field == "capture_timeout_ms"
-    assert service.configuration_path.read_bytes() == original_bytes
-    assert service.read_configuration() == snapshot
+    snapshot = ConfigurationService(tmp_path).read_configuration()
+    for field in ("capture_stop_mode", "capture_window_ms", "capture_target_frame_count"):
+        assert field not in vars(configuration)
+        assert field not in snapshot["settings"]
+    assert configuration.camera_frame_rate_enabled
+    assert configuration.camera_frame_rate_fps == 12.5
+    assert configuration.capture_timeout_ms == 3000
 
 
-@pytest.mark.parametrize(
-    ("capture_stop_mode", "parameter_name", "parameter_value"),
-    [
-        ("frames", "capture_window_ms", 0),
-        ("frames", "capture_window_ms", 5001),
-        ("frames", "capture_window_ms", 2000.0),
-        ("duration", "capture_target_frame_count", 0),
-        ("duration", "capture_target_frame_count", True),
-    ],
-)
-def test_capture_timeout_keeps_inactive_parameter_validation(
-    tmp_path, capture_stop_mode, parameter_name, parameter_value
-):
-    """验证增加独立超时后，隐藏的正常停止参数仍沿用原有校验。"""
-    # 准备有效超时和原始文件基线。
+@pytest.mark.parametrize("field", ["capture_stop_mode", "capture_window_ms", "capture_target_frame_count"])
+def test_configuration_rejects_updates_to_removed_capture_settings(tmp_path, field):
+    """旧页面提交废弃字段时拒绝保存，不重新引入旧停止逻辑。"""
     create_configuration_file(tmp_path)
     service = ConfigurationService(tmp_path)
     snapshot = service.read_configuration()
     original_bytes = service.configuration_path.read_bytes()
-    draft = {
-        "capture_stop_mode": capture_stop_mode,
-        "capture_timeout_ms": 6000,
-        parameter_name: parameter_value,
-    }
 
-    # 提交未启用模式的非法参数时，仍定位原字段并保留原文件。
+    # 废弃字段已经离开可编辑配置集合。
     with pytest.raises(ConfigurationServiceError) as failure:
         service.save_configuration(
-            draft,
-            lambda: {"machines": [{"id": 1, "enabled": True}]},
+            {field: 1},
+            lambda: {
+                "machines": [
+                    {
+                        "id": 1,
+                        "enabled": True,
+                    },
+                ],
+            },
             expected_revision=snapshot["revision"],
         )
-    assert failure.value.field == parameter_name
+    assert failure.value.field == field
     assert service.configuration_path.read_bytes() == original_bytes
-    assert service.read_configuration() == snapshot
+
+
+@pytest.mark.parametrize("qualified_frame_count", [None, 1, 7, 32])
+def test_qualified_frame_count_defaults_and_configuration_round_trip(tmp_path, qualified_frame_count):
+    """目标合格帧数默认二十四张，并可独立保存为任意正整数。"""
+    create_configuration_file(tmp_path)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    assert snapshot["settings"]["capture_qualified_frame_count"] == 24
+    assert load_config(tmp_path).capture_qualified_frame_count == 24
+    if qualified_frame_count is None:
+        return
+
+    # 保存目标数量并保留独立超时和帧率设置。
+    saved = service.save_configuration(
+        {"capture_qualified_frame_count": qualified_frame_count},
+        lambda: {
+            "machines": [
+                {
+                    "id": 1,
+                    "enabled": True,
+                },
+            ],
+        },
+        expected_revision=snapshot["revision"],
+    )
+
+    # 新建配置服务和运行配置均使用保存后的数量。
+    configuration = load_config(tmp_path)
+    reread = ConfigurationService(tmp_path).read_configuration()
+    document = yaml.safe_load(service.configuration_path.read_text(encoding="utf-8"))
+    assert configuration.capture_qualified_frame_count == qualified_frame_count
+    assert configuration.capture_timeout_ms == 3000
+    assert saved["settings"]["capture_qualified_frame_count"] == qualified_frame_count
+    assert reread["settings"]["capture_qualified_frame_count"] == qualified_frame_count
+    assert document["camera"]["capture_qualified_frame_count"] == qualified_frame_count
+
+
+@pytest.mark.parametrize("invalid_count", [0, -1, True, False, 1.0, 1.5, "32", None, [], {}])
+def test_qualified_frame_count_rejects_invalid_configuration_and_drafts(tmp_path, invalid_count):
+    """运行配置、页面草稿和配置文件均拒绝非正整数目标数量。"""
+    create_configuration_file(tmp_path)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    original_bytes = service.configuration_path.read_bytes()
+
+    # 非法目标数量不进入运行配置，也不能覆盖已有配置文件。
+    configuration = replace(load_config(tmp_path), capture_qualified_frame_count=invalid_count)
+    with pytest.raises(ValueError, match="capture_qualified_frame_count"):
+        configuration.validate()
+    with pytest.raises(ConfigurationServiceError) as failure:
+        service.save_configuration(
+            {"capture_qualified_frame_count": invalid_count},
+            lambda: {
+                "machines": [
+                    {
+                        "id": 1,
+                        "enabled": True,
+                    },
+                ],
+            },
+            expected_revision=snapshot["revision"],
+        )
+    assert failure.value.field == "capture_qualified_frame_count"
+    assert service.configuration_path.read_bytes() == original_bytes
+
+    # 直接写入 YAML 的非法目标数量同样无法用于启动监测。
+    document = yaml.safe_load(original_bytes.decode("utf-8"))
+    document["camera"]["capture_qualified_frame_count"] = invalid_count
+    service.configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    with pytest.raises(ValueError, match="capture_qualified_frame_count"):
+        load_config(tmp_path)

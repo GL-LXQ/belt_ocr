@@ -40,6 +40,9 @@ def ocr_environment(tmp_path, monkeypatch):
     for number in range(1, 4):
         repository.insert(f"测试机器{number}", f"CAM{number}", f"FREQ{number}")
 
+    # 为宿主线程准备同目录的相机识别区域配置。
+    (tmp_path / "config.yaml").write_text("roi:\n  x: 0\n  y: 0\n  w: 1280\n  h: 1024\n", encoding="utf-8")
+
     # 每次启动创建新进程池，跳过模型和原生进程启动。
     def create_recognizer(configuration_directory):
         pool = OcrWorkerPool(configuration_directory / "config.yaml", 3)

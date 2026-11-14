@@ -78,7 +78,7 @@ def test_processing_stats_count_each_stage_once(monkeypatch):
     assert recognizer.preprocessor.call_count == 3
 
 
-def test_only_uniformly_selected_frames_are_enhanced(monkeypatch):
+def test_only_first_24_qualified_frames_are_enhanced(monkeypatch):
     no_text_result = NoTextFilterResult(False, 8, 8, [], (0, 0, 2, 2))
     edge_result = EdgeFilterResult(False, (0, 2), 2, 2, 0.03, 4, 2.0, 10, 20, 10, 40, 0, 0, [])
     recognizer = _create_recognizer(monkeypatch, no_text_result, edge_result)
@@ -87,9 +87,7 @@ def test_only_uniformly_selected_frames_are_enhanced(monkeypatch):
         tuple(_create_frame(index) for index in range(1, 31))
     )
 
-    expected_indices = [0, 1, 3, 4, 5, 6, 8, 9, 10, 11, 13, 14,
-                       15, 16, 18, 19, 20, 21, 23, 24, 25, 26, 28, 29]
-    expected_frame_ids = [f"capture-1-{index + 1}" for index in expected_indices]
+    expected_frame_ids = [f"capture-1-{frame_number}" for frame_number in range(1, 25)]
     assert [frame.frame_id for frame in selection] == expected_frame_ids
     assert [frame.frame_id for frame in selection.prepared_frames] == expected_frame_ids
     assert selection.stats.edge_remaining_count == 30
@@ -225,14 +223,14 @@ def test_debug_log_distinguishes_filtering_and_selected_enhancement(monkeypatch,
 
     frame_logs = [record.message for record in caplog.records if record.name == "src.text_recognizer"]
     assert len(frame_logs) == 2
-    assert any("初筛通过：等待均匀抽帧" in message for message in frame_logs)
-    selected_log = next(message for message in frame_logs if "均匀抽帧：选中" in message)
+    assert any("初筛通过：等待按采集顺序保留" in message for message in frame_logs)
+    selected_log = next(message for message in frame_logs if "合格帧保留：选中" in message)
     assert "第001张图片 frame_id=capture-1-1" in selected_log
     assert "图像增强：完成" in selected_log
     assert "处理结果：进入OCR" in selected_log
 
 
-def test_sampling_uses_qualified_order_and_keeps_pixels_and_evidence(monkeypatch, caplog):
+def test_selection_uses_first_qualified_frames_and_keeps_pixels_and_evidence(monkeypatch, caplog):
     # 用不同像素值标记图片，相机帧号使用不连续编号。
     passed_filter = NoTextFilterResult(False, 2, 2, [], None)
     passed_edge = EdgeFilterResult(False, (0, 2), 2, 2, .03, 4, 2., 10, 20, 10, 40, 0, 0, [])
@@ -261,17 +259,14 @@ def test_sampling_uses_qualified_order_and_keeps_pixels_and_evidence(monkeypatch
     with caplog.at_level("DEBUG", logger="src.text_recognizer"):
         selection = recognizer.select_qualified_frames(tuple(frames))
 
-    # 核对三十张合格图片中的二十四个中点采样位置。
-    expected_identifiers = [
-        2, 4, 8, 10, 12, 14, 18, 20, 22, 24, 28, 30,
-        32, 34, 38, 40, 42, 44, 48, 50, 52, 54, 58, 60,
-    ]
+    # 核对三十张合格图片中最先采集的二十四张。
+    expected_identifiers = list(range(2, 49, 2))
     assert enhanced_identifiers == expected_identifiers
     assert selection.stats.raw_frame_count == 60
     assert selection.stats.no_text_remaining_count == 30
     assert selection.stats.edge_remaining_count == 30
     assert selection.stats.enhanced_count == 24
-    assert "第006张图片 frame_id=capture-1-60\n均匀抽帧：未选中" in caplog.text
+    assert "第050张图片 frame_id=capture-1-500\n合格帧保留：超过24张上限" in caplog.text
 
     # 核对提交像素、身份和缩放元数据，返回完整类别的文字。
     def recognize_images(images):
@@ -293,9 +288,9 @@ def test_sampling_uses_qualified_order_and_keeps_pixels_and_evidence(monkeypatch
     worker = SimpleNamespace(recognize_prepared_images=recognize_images)
     result = recognizer.recognize_qualified_frames(worker, "cycle-1", tuple(frames), selection)
     assert result.review_reason is None
-    assert result.selected_frames == (frames[13],)
-    assert result.line_frame_ids == (("capture-1-140",),) * 4
-    assert result.selected_frames[0].camera_frame.image_bytes == bytes([14]) * 4
+    assert result.selected_frames == (frames[11],)
+    assert result.line_frame_ids == (("capture-1-120",),) * 4
+    assert result.selected_frames[0].camera_frame.image_bytes == bytes([12]) * 4
 
 
 def test_stage_timings_count_only_executed_operations(monkeypatch):
@@ -366,7 +361,7 @@ async def test_runtime_logs_counts_and_preserves_review_frames(
 
     runtime = MachineRuntime.__new__(MachineRuntime)
     runtime.text_recognizer = recognizer
-    runtime.config = SimpleNamespace(ocr_result_timeout_ms=30000)
+    runtime.config = SimpleNamespace(ocr_result_timeout_ms=30000, capture_qualified_frame_count=24)
     runtime.cycle_contexts = {"cycle-1": SimpleNamespace(ocr_result_pending=False)}
     runtime.publish_event = publish_event
     cycle = SimpleNamespace(
@@ -469,7 +464,7 @@ async def test_ocr_logs_start_only_after_valid_worker_access(
         machine_runtime_module.MachineRuntime
     )
     runtime.text_recognizer = recognizer
-    runtime.config = SimpleNamespace(ocr_result_timeout_ms=30000)
+    runtime.config = SimpleNamespace(ocr_result_timeout_ms=30000, capture_qualified_frame_count=24)
     runtime.cycle_contexts = {
         cycle_identifier: SimpleNamespace(ocr_result_pending=False),
     }

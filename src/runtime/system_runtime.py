@@ -263,15 +263,13 @@ class SystemRuntime:
             camera = Camera(
                 machine_config.machine_id,
                 machine_config.machine_name,
-                self.config.capture_window_ms,
                 self.config.capture_start_delay_ms,
                 self.config.camera_timeout_ms,
                 self.publish_event,
                 self.handle_system_failure,
                 self.capture_executor,
-                capture_stop_mode=self.config.capture_stop_mode,
-                capture_target_frame_count=self.config.capture_target_frame_count,
                 capture_timeout_ms=self.config.capture_timeout_ms,
+                qualified_frame_count=self.config.capture_qualified_frame_count,
             )
 
             # 建立本机频率接收适配器。
@@ -408,11 +406,7 @@ class SystemRuntime:
                 if self.config.camera_frame_rate_enabled
                 else "帧率限制关闭"
             )
-            camera_configuration_details.append(
-                f"时间模式{self.config.capture_window_ms}ms"
-                if self.config.capture_stop_mode == "duration"
-                else f"帧数模式目标{self.config.capture_target_frame_count}帧"
-            )
+            camera_configuration_details.append(f"满{self.config.capture_qualified_frame_count}张合格帧停止")
 
             # 补充采集超时、启动延迟和单次取帧超时。
             camera_configuration_details.extend([
