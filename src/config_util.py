@@ -12,6 +12,132 @@ DEFAULT_QUALIFIED_FRAME_COUNT = 24
 
 
 @dataclass(frozen=True)
+class DisplacementFilterConfig:
+    """后台图片初筛的横向位移过滤参数。"""
+
+    enabled: bool = True  # 是否启用横向位移过滤
+    min_shift_px: float = 100.0  # 最小有效向右位移，原始 ROI 像素
+    min_match_score: float = 0.55  # 模板匹配最低相似度
+    min_landmark_std: float = 8.0  # 路标区域最低灰度标准差
+    downsample_factor: int = 4  # 模板匹配下采样倍数
+    landmark_left_ratio: float = 0.06  # 路标左侧留白比例
+    landmark_right_margin_ratio: float = 0.25  # 路标右侧跑道留白比例
+    landmark_vertical_margin_ratio: float = 0.08  # 路标上下抖动缓冲比例
+
+    def validate(self) -> None:
+        """校验横向位移过滤参数的类型与取值范围。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None  # 参数满足位移过滤要求，非法值抛出 ValueError
+        """
+        # 位移过滤开关只接受布尔值。
+        if type(self.enabled) is not bool:
+            raise ValueError("displacement_filter.enabled 必须是布尔值。")
+
+        # 下采样倍数只接受正整数。
+        if type(self.downsample_factor) is not int or self.downsample_factor <= 0:
+            raise ValueError("displacement_filter.downsample_factor 必须是正整数。")
+
+        # 逐项检查数值型阈值和比例参数是有限数值。
+        numeric_fields = (
+            "min_shift_px",
+            "min_match_score",
+            "min_landmark_std",
+            "landmark_left_ratio",
+            "landmark_right_margin_ratio",
+            "landmark_vertical_margin_ratio",
+        )
+        for field_name in numeric_fields:
+            field_value = getattr(self, field_name)
+            if (
+                isinstance(field_value, bool)
+                or not isinstance(field_value, (int, float))
+                or not math.isfinite(float(field_value))
+            ):
+                raise ValueError(f"displacement_filter.{field_name} 必须是有限数值。")
+
+        # 检查最小有效位移大于零。
+        if self.min_shift_px <= 0:
+            raise ValueError("displacement_filter.min_shift_px 必须大于零。")
+
+        # 检查模板匹配相似度阈值位于 (0, 1] 范围内。
+        if not 0 < self.min_match_score <= 1.0:
+            raise ValueError("displacement_filter.min_match_score 必须在 (0, 1] 范围内。")
+
+        # 检查路标最低灰度标准差不小于零。
+        if self.min_landmark_std < 0:
+            raise ValueError("displacement_filter.min_landmark_std 不能小于零。")
+
+        # 检查左右留白比例非负且总和小于 1。
+        if self.landmark_left_ratio < 0 or self.landmark_right_margin_ratio < 0:
+            raise ValueError("displacement_filter 左右留白比例不能小于零。")
+        if self.landmark_left_ratio + self.landmark_right_margin_ratio >= 1.0:
+            raise ValueError("displacement_filter 左右留白比例之和必须小于 1。")
+
+        # 检查上下缓冲比例位于 [0, 0.5) 范围内。
+        if not 0 <= self.landmark_vertical_margin_ratio < 0.5:
+            raise ValueError("displacement_filter.landmark_vertical_margin_ratio 必须在 [0, 0.5) 范围内。")
+
+
+def parse_displacement_filter_config(raw_value: object) -> DisplacementFilterConfig:
+    """将配置字典或配置对象转换为校验后的位移过滤配置。
+
+    Args:
+        raw_value: YAML 解析得到的字典、缺省值或已构造的配置实例。
+
+    Returns:
+        DisplacementFilterConfig(...)  # 完成结构与范围校验的位移过滤配置
+    """
+    # 未配置时使用默认位移过滤参数。
+    if raw_value is None:
+        config = DisplacementFilterConfig()
+        config.validate()
+        return config
+
+    # 已是配置实例时直接执行参数校验并返回。
+    if isinstance(raw_value, DisplacementFilterConfig):
+        raw_value.validate()
+        return raw_value
+
+    # 拒绝非字典结构或包含未知字段的位移过滤配置。
+    if not isinstance(raw_value, dict):
+        raise ValueError("displacement_filter 必须是配置字典。")
+    known_fields = set(DisplacementFilterConfig.__dataclass_fields__)
+    unknown_fields = [str(key) for key in raw_value if key not in known_fields]
+    if unknown_fields:
+        names = "、".join(unknown_fields)
+        raise ValueError(f"displacement_filter 包含未识别字段：{names}。")
+
+    # 构造配置对象并执行参数校验。
+    config = DisplacementFilterConfig(**raw_value)
+    config.validate()
+    return config
+
+
+def load_displacement_filter_config(configuration_path: Path) -> DisplacementFilterConfig:
+    """从配置文件的 camera 段落读取并校验位移过滤配置。
+
+    Args:
+        configuration_path: config.yaml 配置文件路径。
+
+    Returns:
+        DisplacementFilterConfig(...)  # 当前配置文件生效的位移过滤参数
+    """
+    # 配置文件不存在时返回默认位移过滤参数。
+    if not configuration_path.is_file():
+        return DisplacementFilterConfig()
+
+    # 读取 camera.displacement_filter 并执行校验。
+    with configuration_path.open(encoding="utf-8") as config_file:
+        section_settings = yaml.safe_load(config_file) or {}
+    camera_section = section_settings.get("camera") or {}
+    return parse_displacement_filter_config(camera_section.get("displacement_filter"))
+
+
+@dataclass(frozen=True)
 class MachineConfig:
     """一台机器的身份与采集参数。"""
 
@@ -73,6 +199,25 @@ class AppConfig:
     modbus_reconnect_interval_ms: int = 1000  # 确认 IO 中断后的重连等待间隔
     io_failure_confirm_ms: int = 1000  # 连续未读到有效 DI 的中断确认期限
     io_machine_channels: dict[str, int] = field(default_factory=dict)  # 机器编号到 DI 索引的映射
+    displacement_filter: DisplacementFilterConfig = field(
+        default_factory=DisplacementFilterConfig
+    )  # 图片初筛横向位移过滤配置
+
+    def __post_init__(self) -> None:
+        """将缺省或合法字典形式的位移过滤配置转换为数据类实例。"""
+        # 缺省值转换为默认位移过滤配置。
+        if self.displacement_filter is None:
+            object.__setattr__(self, "displacement_filter", DisplacementFilterConfig())
+            return
+
+        # 键名合法的字典直接转换为配置对象，非法键留给 validate 统一报错。
+        known_fields = set(DisplacementFilterConfig.__dataclass_fields__)
+        if isinstance(self.displacement_filter, dict) and set(self.displacement_filter).issubset(known_fields):
+            object.__setattr__(
+                self,
+                "displacement_filter",
+                DisplacementFilterConfig(**self.displacement_filter),
+            )
 
     def validate(self) -> None:
         """检查运行参数。
@@ -190,6 +335,13 @@ class AppConfig:
             raise ValueError("modbus_baudrate 必须大于零。")
         if self.modbus_input_address < 0:
             raise ValueError("modbus_input_address 不能小于零。")
+
+        # 转换并校验图片初筛横向位移过滤配置。
+        object.__setattr__(
+            self,
+            "displacement_filter",
+            parse_displacement_filter_config(self.displacement_filter),
+        )
 
 
 def read_configuration_settings(configuration_directory: Path) -> dict:

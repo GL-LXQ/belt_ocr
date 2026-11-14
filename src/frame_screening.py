@@ -205,6 +205,13 @@ class FrameScreeningWorker:
             if self._closed:
                 raise OCRProcessingError("图片初筛服务已经停止")
             self._contexts[context.cycle_id] = context
+            reset_displacement_filter = getattr(self.recognizer, "reset_displacement_filter", None)
+            if callable(reset_displacement_filter):
+                reset_displacement_filter(
+                    context.cycle_id,
+                    context.camera_serial,
+                    mark_active=True,
+                )
 
             # 在周期启动线程建立固定工作线程。
             if not self._threads:
@@ -384,6 +391,7 @@ class FrameScreeningWorker:
                 context.stats.roi_frame_count += stats.roi_frame_count
                 context.stats.no_text_remaining_count += stats.no_text_remaining_count
                 context.stats.edge_remaining_count += stats.edge_remaining_count
+                context.stats.displacement_remaining_count += stats.displacement_remaining_count
                 context.stats.roi_elapsed_ms += stats.roi_elapsed_ms
                 context.stats.no_text_elapsed_ms += stats.no_text_elapsed_ms
                 context.stats.edge_elapsed_ms += stats.edge_elapsed_ms
@@ -416,6 +424,9 @@ class FrameScreeningWorker:
                 context._on_qualified_limit = None
                 context._reserved_bytes = 0
             self._contexts.pop(context.cycle_id, None)
+            release_displacement_filter = getattr(self.recognizer, "release_displacement_filter", None)
+            if callable(release_displacement_filter):
+                release_displacement_filter(context.cycle_id, context.camera_serial)
 
         # 在锁外清空图片和异常栈帧，再归还本轮预算。
         raw_frames.clear()

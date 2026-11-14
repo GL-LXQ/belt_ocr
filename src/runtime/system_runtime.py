@@ -71,6 +71,7 @@ class SystemRuntime:
         configuration_directory = (configuration_directory or Path(__file__).resolve().parents[2] / "config").resolve()
         self.camera_region = load_ocr_config(configuration_directory / "config.yaml").roi.get_camera_region()
         self.text_recognizer = TextRecognizer(configuration_directory)
+        self.text_recognizer.displacement_filter_config = config.displacement_filter
 
         # 为所有机器和未回收周期共用相机图片内存预算。
         self.frame_screening_memory_budget = FrameMemoryBudget(
