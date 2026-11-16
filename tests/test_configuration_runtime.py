@@ -385,7 +385,6 @@ def test_runtime_host_uses_latest_configuration_on_each_start(tmp_path: Path, mo
         camera_gain=2.5,
         modbus_baudrate=115200,
         ocr_result_timeout_ms=5000,
-        capture_start_delay_ms=1800,
         capture_timeout_ms=4500,
     )
     service.save_configuration(draft, machine_reader, expected_revision=snapshot["revision"])
@@ -399,12 +398,10 @@ def test_runtime_host_uses_latest_configuration_on_each_start(tmp_path: Path, mo
     assert loaded_configurations[0].capture_qualified_frame_count == 24
     assert loaded_configurations[0].modbus_baudrate == 9600
     assert loaded_configurations[0].ocr_result_timeout_ms == 30000
-    assert loaded_configurations[0].capture_start_delay_ms == 0
     assert loaded_configurations[0].capture_timeout_ms == 3000
     assert loaded_configurations[1].camera_gain == 2.5
     assert loaded_configurations[1].modbus_baudrate == 115200
     assert loaded_configurations[1].ocr_result_timeout_ms == 5000
-    assert loaded_configurations[1].capture_start_delay_ms == 1800
     assert loaded_configurations[1].capture_timeout_ms == 4500
 
 
@@ -700,7 +697,6 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
         if name in EDITABLE_SECTIONS
     }
     draft.update({
-        "capture_start_delay_ms": 1800,
         "capture_timeout_ms": 2500,
         "roi.x": 30,
         "diagnostics.enabled": False,
@@ -712,7 +708,6 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
     )
     expected = yaml.safe_load(yaml.safe_dump(document))
     expected["camera"].update({
-        "capture_start_delay_ms": 1800,
         "capture_timeout_ms": 2500,
     })
     expected["roi"]["x"] = 30
@@ -725,7 +720,6 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
     # 运行模块重新加载采集参数、ROI 和诊断开关。
     configuration = load_config(tmp_path)
     recognition = load_ocr_configuration(configuration_path)
-    assert configuration.capture_start_delay_ms == 1800
     assert configuration.capture_timeout_ms == 2500
     assert recognition.roi.x == 30
     assert recognition.roi.w == 640
@@ -761,8 +755,6 @@ def test_extended_configuration_rejects_invalid_values_without_writing(tmp_path)
     invalid_drafts = [
         {"capture_timeout_ms": 0},
         {"capture_timeout_ms": True},
-        {"capture_start_delay_ms": 1.5},
-        {"capture_start_delay_ms": -1},
         {"roi.x": "12"},
         {"roi.y": False},
         {"roi.w": None},
@@ -841,7 +833,7 @@ def test_configuration_response_includes_independent_section_fields(tmp_path):
     assert "roi.enabled" not in settings
     assert settings["roi.w"] == 1280
     assert settings["diagnostics.enabled"] is False
-    assert settings["capture_start_delay_ms"] == 0
+    assert "capture_start_delay_ms" not in settings
     assert settings["capture_timeout_ms"] == 3000
     assert settings["capture_timeout_ms"] == 3000
     assert settings["evidence_image_format"] == "jpg"
@@ -863,7 +855,7 @@ def test_runtime_guard_blocks_extended_configuration_save(tmp_path, monkeypatch)
     def save_draft():
         return Result.ok(service.save_configuration(
             {
-                "capture_start_delay_ms": 1800,
+                "capture_timeout_ms": 4500,
                 "diagnostics.enabled": True,
                 "evidence_image_format": "bmp",
             },
@@ -889,7 +881,7 @@ def test_runtime_guard_blocks_extended_configuration_save(tmp_path, monkeypatch)
         assert result.success is True
 
     asyncio.run(check_monitoring_guard())
-    assert load_config(tmp_path).capture_start_delay_ms == 1800
+    assert load_config(tmp_path).capture_timeout_ms == 4500
     assert load_config(tmp_path).evidence_image_format == "bmp"
 
 
@@ -987,7 +979,7 @@ def test_saved_sdk_change_reports_restart_and_keeps_loader_guard(tmp_path, monke
 
         # 保存普通参数后继续保留 SDK 的重启要求。
         response = client.put("/configuration", json={
-            "settings": {"capture_start_delay_ms": 1800},
+            "settings": {"capture_timeout_ms": 4500},
             "revision": result["data"]["revision"],
         })
         assert response.status_code == 200
@@ -1032,81 +1024,6 @@ def test_read_log_level_rejects_malformed_configuration(tmp_path):
     (tmp_path / "config.yaml").write_text("logging: [", encoding="utf-8")
     with pytest.raises(ValueError, match="配置文件解析失败"):
         read_log_level(tmp_path)
-
-
-@pytest.mark.parametrize(
-    ("capture_start_delay_ms", "capture_timeout_ms"),
-    [(0, 1), (1800, 2000), (75, 3125), (10000, 5000)],
-)
-def test_capture_timing_configuration_round_trip(tmp_path, capture_start_delay_ms, capture_timeout_ms):
-    """启动延迟和安全超时保存后供下一轮监测读取。"""
-    create_configuration_file(tmp_path)
-    service = ConfigurationService(tmp_path)
-    snapshot = service.read_configuration()
-
-    # 保存两个独立的采集时间参数。
-    saved = service.save_configuration(
-        {
-            "capture_start_delay_ms": capture_start_delay_ms,
-            "capture_timeout_ms": capture_timeout_ms,
-        },
-        lambda: {
-            "machines": [
-                {
-                    "id": 1,
-                    "enabled": True,
-                },
-            ],
-        },
-        expected_revision=snapshot["revision"],
-    )
-
-    # 运行参数与页面回读保持一致。
-    configuration = load_config(tmp_path)
-    assert configuration.capture_start_delay_ms == capture_start_delay_ms
-    assert configuration.capture_timeout_ms == capture_timeout_ms
-    assert saved["settings"]["capture_start_delay_ms"] == capture_start_delay_ms
-    assert saved["settings"]["capture_timeout_ms"] == capture_timeout_ms
-    assert saved["restart_required"] is False
-
-
-@pytest.mark.parametrize(
-    ("parameter_name", "parameter_value"),
-    [
-        ("capture_start_delay_ms", -1),
-        ("capture_start_delay_ms", 10001),
-        ("capture_start_delay_ms", True),
-        ("capture_start_delay_ms", 1.5),
-        ("capture_start_delay_ms", "1800"),
-        ("capture_start_delay_ms", None),
-    ],
-)
-def test_capture_configuration_rejects_invalid_page_and_file_values(
-    tmp_path, parameter_name, parameter_value
-):
-    """验证页面保存和直接修改 YAML 均执行相同的采集参数校验。"""
-    create_configuration_file(tmp_path)
-    service = ConfigurationService(tmp_path)
-    snapshot = service.read_configuration()
-    original_bytes = service.configuration_path.read_bytes()
-
-    # 页面提交非法值时保留原文件和读取基线。
-    with pytest.raises(ConfigurationServiceError) as failure:
-        service.save_configuration(
-            {parameter_name: parameter_value},
-            lambda: {"machines": [{"id": 1, "enabled": True}]},
-            expected_revision=snapshot["revision"],
-        )
-    assert failure.value.field == parameter_name
-    assert service.configuration_path.read_bytes() == original_bytes
-    assert service.read_configuration() == snapshot
-
-    # 直接修改 YAML 后，运行配置加载同样拒绝非法值。
-    document = yaml.safe_load(original_bytes.decode("utf-8"))
-    document["camera"][parameter_name] = parameter_value
-    service.configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
-    with pytest.raises(ValueError, match=parameter_name):
-        load_config(tmp_path)
 
 
 @pytest.mark.parametrize("capture_timeout_ms", [1, 1500, 2001, 4500, 1000000])
@@ -1196,13 +1113,14 @@ def test_capture_timeout_rejects_invalid_values_without_writing(tmp_path, captur
 
 @pytest.mark.parametrize("legacy_mode", ["duration", "frames", "qualified_frames"])
 def test_removed_capture_settings_are_ignored_when_reading_legacy_files(tmp_path, legacy_mode):
-    """旧配置中的废弃停止参数不再进入运行对象或配置页面。"""
+    """旧配置中的废弃采集参数不再进入运行对象或配置页面。"""
     create_configuration_file(tmp_path)
     configuration_path = tmp_path / "config.yaml"
     document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
 
-    # 写入旧停止方式及已经失效的时长和张数参数。
+    # 写入已经失效的延迟、停止方式、时长和张数参数。
     document["camera"].update({
+        "capture_start_delay_ms": 1800,
         "capture_stop_mode": legacy_mode,
         "capture_window_ms": 0,
         "capture_target_frame_count": None,
@@ -1215,6 +1133,7 @@ def test_removed_capture_settings_are_ignored_when_reading_legacy_files(tmp_path
     configuration = load_config(tmp_path)
     snapshot = ConfigurationService(tmp_path).read_configuration()
     for field in (
+        "capture_start_delay_ms",
         "capture_stop_mode",
         "capture_window_ms",
         "capture_target_frame_count",
@@ -1225,10 +1144,23 @@ def test_removed_capture_settings_are_ignored_when_reading_legacy_files(tmp_path
         assert field not in snapshot["settings"]
     assert configuration.capture_timeout_ms == 3000
 
+    # 修改仍有效的配置后，废弃字段继续保持隐藏。
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    saved = service.save_configuration(
+        {"capture_timeout_ms": 4500},
+        lambda: {"machines": [{"id": 1, "enabled": True}]},
+        expected_revision=snapshot["revision"],
+    )
+    assert "capture_start_delay_ms" not in saved["settings"]
+    assert "capture_start_delay_ms" not in vars(load_config(tmp_path))
+    assert load_config(tmp_path).capture_timeout_ms == 4500
+
 
 @pytest.mark.parametrize(
     "field",
     [
+        "capture_start_delay_ms",
         "capture_stop_mode",
         "capture_window_ms",
         "capture_target_frame_count",

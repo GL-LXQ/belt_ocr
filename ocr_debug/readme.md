@@ -54,6 +54,8 @@ uv run python ocr_debug/debug_ocr_image.py
 
 需要回归两个完整测试目录及固定验收输入时，运行 `uv run python ocr_debug/verify_second_detection_box_merge.py --output ocr_debug/output/second_det_merge_regression`。输出目录必须尚不存在。该脚本复用正式流程，单独补测裁剪去重跳过的组，并生成全部合并对的核查图及 `regression.json`；核查状态初始为 `pending`，需逐对检查后记录结果。补测结果独立保存，不加入正式投票。
 
+需要直观看三阶段效果时，运行 `uv run python ocr_debug/compare_detection_stages.py --output ocr_debug/output/det_comparison`，然后打开输出根目录的 `index.html`。该入口回放 `test_cls` 和 `test_cls_rotated_180`，并单独补测去重跳过的组。每张图片按裁剪组保存 `first_det.png`、`second_det.png`、`merged.png`、三栏并排的 `compare.png` 和实际 `rec_input_*.png`；本图 `result.json` 保留各阶段框及坐标变换。三栏共用实际第二次 DET 输入，第一次框映射到该输入后展示；显示范围统一裁到文字附近，不改变检测及识别输入。总览支持目录、文件名和是否发生合并筛选，合并样本优先排列。
+
 首次零框的图片仅在其他图片已可靠判向时才用完整增强图重检。整个周期无法判向时保留首次检测与分组信息，跳过第二次 DET 和 REC。首次完全漏掉远处文字组时，安全边距不能保证找回，排查时结合裁剪边界和实际输入图查看。
 
 ## 概率图：`det/probability/`

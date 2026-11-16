@@ -163,7 +163,6 @@ class AppConfig:
     mvs_development_directory: Path  # MVS SDK 开发目录
     evidence_image_format: str = "jpg"  # 证据图片保存格式：jpg 或 bmp
     frame_screening_memory_limit_mib: int = 2048  # 全部机器图片初筛内存预算，单位 MiB
-    capture_start_delay_ms: int = 0  # START 到启动拍照的等待时间，毫秒
     capture_qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT  # 停拍和 OCR 共用的目标合格帧数
     capture_timeout_ms: int = 3000  # 等待合格帧的采集安全超时时间，毫秒
     camera_timeout_ms: int = 50  # 单次取帧超时，毫秒
@@ -246,10 +245,6 @@ class AppConfig:
             parameter_value = getattr(self, parameter_name)
             if type(parameter_value) is not int or parameter_value <= 0:
                 raise ValueError(f"{parameter_name} 必须是正整数。")
-
-        # 拍照延迟只接受规定范围内的整数。
-        if type(self.capture_start_delay_ms) is not int or not 0 <= self.capture_start_delay_ms <= 10000:
-            raise ValueError("capture_start_delay_ms 必须是 0～10000 范围内的整数。")
 
         # 采集超时时间只接受正整数。
         if type(self.capture_timeout_ms) is not int or self.capture_timeout_ms <= 0:
@@ -358,7 +353,6 @@ def read_configuration_settings(configuration_directory: Path) -> dict:
                 "shutdown_timeout_ms": 30000,  # 正常停止等待期限，毫秒
                 "mvs_development_directory": Path("D:/app/HIK/MVS/Development"),  # SDK 目录
                 "mvs_dll_directory": None,  # 使用默认动态库目录
-                "capture_start_delay_ms": 1800,  # START 到拍照的延迟，毫秒
                 "capture_qualified_frame_count": 24,  # 停拍和 OCR 共用的目标合格帧数
                 "capture_timeout_ms": 3000,  # 采集安全超时，毫秒
                 "camera_timeout_ms": 50,  # 取帧超时，毫秒
@@ -419,8 +413,8 @@ def prepare_configuration_settings(section_settings: dict, configuration_directo
     source_sections: dict[str, str] = {}
     for section_name in ("application", "camera", "ocr", "frequency", "machine", "io"):
         for name, value in (section_settings.get(section_name) or {}).items():
-            # 忽略已经移除的公共帧率参数。
-            if name in ("camera_frame_rate_enabled", "camera_frame_rate_fps"):
+            # 忽略已经移除的拍照延迟和公共帧率参数。
+            if name in ("capture_start_delay_ms", "camera_frame_rate_enabled", "camera_frame_rate_fps"):
                 continue
 
             # 忽略旧相机配置中已经移除的正常停止参数。
@@ -493,7 +487,6 @@ def load_config(configuration_directory: Path) -> AppConfig:
                 database_path=Path("runtime/measurements.sqlite3"),  # 业务库绝对路径
                 evidence_directory=Path("evidence"),  # 图片目录绝对路径
                 mvs_development_directory=Path("D:/app/HIK/MVS/Development"),  # SDK 路径
-                capture_start_delay_ms=1800,  # START 到拍照的延迟
                 capture_qualified_frame_count=24,  # 停拍和 OCR 共用的目标合格帧数
                 capture_timeout_ms=3000,  # 采集安全超时，毫秒
                 camera_timeout_ms=50,  # 单次取帧超时

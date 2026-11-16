@@ -28,11 +28,8 @@ class CaptureTask:
     sdk_camera: MvsCamera  # 本轮使用的 SDK 相机对象
     capture_start_time: float  # START 事件记录的单调时间
     timeout_ms: int  # 单次取帧超时毫秒数
-    capture_start_delay_ms: int = 0  # START 到启动取流的配置延迟
-    delay_wait_ms: float = 0.0  # 异步延迟等待的实际毫秒数
     capture_submitted_at: float | None = None  # 提交采集线程池的单调时间
     stop_requested: threading.Event = field(default_factory=threading.Event)  # 停止采集通知
-    stop_notified: asyncio.Event = field(default_factory=asyncio.Event)  # 唤醒延迟等待
     capture_finished: asyncio.Event = field(default_factory=asyncio.Event)  # 采集与停流结束通知
     lock_released: bool = False  # 所属采集锁是否已归还
     capture_timeout_ms: int = 3000  # 等待合格帧的采集安全超时毫秒数
@@ -63,8 +60,6 @@ class CaptureTask:
                         "qualified_frame_count": 24,  # 本轮目标合格帧数
                         "stop_reason": "qualified_frame_count",  # 停止原因
                         "actual_frame_rate_fps": 0.0,  # 本轮实际接收并保留的平均 FPS
-                        "capture_start_delay_ms": 1800,  # 配置的启动延迟
-                        "delay_wait_ms": 1800.0,  # 实际异步等待毫秒数
                         "capture_thread_wait_ms": 20.0,  # 提交到采集线程执行的毫秒数
                         "sdk_prepare_ms": 30.0,  # 启动取流并清空缓存的毫秒数，未启动时为 None
                         "first_frame_wait_ms": None,  # SDK 就绪到首帧返回的毫秒数，无首帧时为 None
@@ -343,7 +338,7 @@ class CaptureTask:
             if first_frame_at is not None else None
         )
 
-        # 单独统计线程池排队时间，不包含异步延迟等待。
+        # 统计提交到采集线程执行的排队时间。
         capture_thread_wait_ms = (
             (thread_started_at - self.capture_submitted_at) * 1000
             if self.capture_submitted_at is not None else 0.0
@@ -392,8 +387,6 @@ class CaptureTask:
                 "stop_reason": stop_reason,
                 "actual_frame_rate_fps": actual_frame_rate_fps,
                 "capture_settings_updates": capture_settings_updates,
-                "capture_start_delay_ms": self.capture_start_delay_ms,
-                "delay_wait_ms": self.delay_wait_ms,
                 "capture_thread_wait_ms": capture_thread_wait_ms,
                 "sdk_prepare_ms": sdk_prepare_ms,
                 "first_frame_wait_ms": first_frame_wait_ms,
@@ -422,7 +415,6 @@ class Camera:
         self,
         machine_id: str,
         machine_name: str,
-        capture_start_delay_ms: int,
         camera_timeout_ms: int,
         publish_event: PublishEvent,
         on_system_failure: Callable[[Exception], None],
@@ -435,7 +427,6 @@ class Camera:
         Args:
             machine_id: 本机编号。
             machine_name: 本机名称。
-            capture_start_delay_ms: START 到启动取流的延迟毫秒数。
             camera_timeout_ms: 单帧读取超时毫秒数。
             publish_event: 整轮采集结果的事件发送入口。
             on_system_failure: 系统故障回调，把采集异常交给运行时处理。
@@ -450,7 +441,6 @@ class Camera:
         # 登记机器身份与采集参数。
         self.machine_id = machine_id
         self.machine_name = machine_name
-        self.capture_start_delay_ms = capture_start_delay_ms
         self.camera_timeout_ms = camera_timeout_ms
 
         # 登记本轮采集目标参数。
@@ -556,12 +546,11 @@ class Camera:
             if sdk_camera.closed or sdk_camera.faulted:
                 raise MvsError(f"相机不可用：{sdk_camera.serial}")
 
-            # 创建本轮任务，登记延迟和取帧参数。
+            # 创建本轮任务，登记取帧参数。
             capture_task = CaptureTask(
                 sdk_camera=sdk_camera,
                 capture_start_time=capture_start_time,
                 timeout_ms=self.camera_timeout_ms,
-                capture_start_delay_ms=self.capture_start_delay_ms,
                 capture_timeout_ms=self.capture_timeout_ms,
                 qualified_frame_count=self.qualified_frame_count,
                 on_frame_received=on_frame_received,
@@ -593,10 +582,9 @@ class Camera:
             lambda task: self.handle_capture_task_finished(task, capture_task)
         )
 
-        # 记录本轮采集任务的启动延迟。
+        # 记录本轮采集任务已安排。
         logger.debug(
-            "相机采集已安排，启动延迟：%sms",
-            self.capture_start_delay_ms,
+            "相机采集已安排",
             extra={"machine_id": self.machine_id, "cycle_id": cycle_id},
         )
 
@@ -673,15 +661,10 @@ class Camera:
         """
         if capture_task is not None:
             capture_task.stop_requested.set()
-            capture_task.stop_notified.set()
             await capture_task.capture_finished.wait()
 
-    async def capture_and_deliver_result(
-        self,
-        cycle_id: str,
-        capture_task: CaptureTask,
-    ) -> None:
-        """等待启动延迟，在线程中完成采集，再发布本轮结果。
+    async def capture_and_deliver_result(self, cycle_id: str, capture_task: CaptureTask) -> None:
+        """直接在线程中完成采集，再发布本轮结果。
 
         Args:
             cycle_id: 帧集合所属周期。
@@ -693,37 +676,13 @@ class Camera:
         """
         capture_error: MvsError | None = None
         try:
-            # 按 START 事件时间计算剩余延迟，停止通知可立即结束等待。
-            delay_wait_started_at = time.monotonic()
-            delay_deadline = (
-                capture_task.capture_start_time
-                + capture_task.capture_start_delay_ms / 1000
-            )
-            remaining_delay_seconds = delay_deadline - delay_wait_started_at
-            while (
-                remaining_delay_seconds > 0
-                and not capture_task.stop_requested.is_set()
-            ):
-                try:
-                    await asyncio.wait_for(
-                        capture_task.stop_notified.wait(), remaining_delay_seconds
-                    )
-                except TimeoutError:
-                    pass
-                remaining_delay_seconds = delay_deadline - time.monotonic()
-            capture_task.delay_wait_ms = (
-                time.monotonic() - delay_wait_started_at
-            ) * 1000
-
-            # 等待期间已经关闭时交付空结果，不提交相机采集线程。
+            # 提交前已经停止时交付空结果，不启动相机采集线程。
             if capture_task.stop_requested.is_set():
                 result = CaptureResult(
                     frames=(),
                     statistics={
                         "capture_timeout_ms": capture_task.capture_timeout_ms,
                         "qualified_frame_count": capture_task.qualified_frame_count,
-                        "capture_start_delay_ms": capture_task.capture_start_delay_ms,
-                        "delay_wait_ms": capture_task.delay_wait_ms,
                         "capture_duration_seconds": 0.0,
                         "received_frame_count": 0,
                         "abnormal_image_count": 0,
@@ -733,11 +692,9 @@ class Camera:
                     },
                 )
             else:
-                # 延迟结束后提交采集，线程执行前再次检查所属停止信号。
+                # 直接提交采集，线程执行前再次检查所属停止信号。
                 capture_task.capture_submitted_at = time.monotonic()
-                result = await run_in_thread_pool(
-                    self.capture_executor, capture_task.run_capture
-                )
+                result = await run_in_thread_pool(self.capture_executor, capture_task.run_capture)
         except MvsError as error:
             # 登记本轮明确的相机采集故障。
             capture_error = error
@@ -785,7 +742,6 @@ class Camera:
         # 格式化启动统计，未发生的阶段保留说明。
         startup_timings = {}
         for name in (
-            "delay_wait_ms",
             "capture_thread_wait_ms",
             "sdk_prepare_ms",
             "first_frame_wait_ms",
@@ -815,10 +771,8 @@ class Camera:
 
         # 将采集准备阶段和首帧诊断写入详细日志。
         logger.debug(
-            "相机准备耗时，配置延迟：%sms，延迟等待：%s，线程排队：%s，"
+            "相机准备耗时，线程排队：%s，"
             "SDK准备：%s，首帧等待：%s，START到首帧：%s",
-            capture_task.capture_start_delay_ms,
-            startup_timings["delay_wait_ms"],
             startup_timings["capture_thread_wait_ms"],
             startup_timings["sdk_prepare_ms"],
             startup_timings["first_frame_wait_ms"],
@@ -826,19 +780,14 @@ class Camera:
             extra={"machine_id": self.machine_id, "cycle_id": cycle_id},
         )
 
-        # START 到首帧超出配置延迟和 400ms 容差时记录告警。
+        # START 到首帧超出 400ms 时记录告警。
         start_to_first_frame_ms = result.statistics.get("start_to_first_frame_ms")
-        if (
-            start_to_first_frame_ms is not None
-            and start_to_first_frame_ms > capture_task.capture_start_delay_ms + 400
-        ):
+        if start_to_first_frame_ms is not None and start_to_first_frame_ms > 400:
             logger.warning(
-                "相机首帧延迟超限，配置延迟：%sms，START到首帧：%.1fms，"
-                "允许额外延迟：400ms，延迟等待：%s，线程排队：%s，"
+                "相机首帧延迟超限，START到首帧：%.1fms，"
+                "允许延迟：400ms，线程排队：%s，"
                 "SDK准备：%s，首帧等待：%s",
-                capture_task.capture_start_delay_ms,
                 start_to_first_frame_ms,
-                startup_timings["delay_wait_ms"],
                 startup_timings["capture_thread_wait_ms"],
                 startup_timings["sdk_prepare_ms"],
                 startup_timings["first_frame_wait_ms"],
@@ -912,7 +861,6 @@ class Camera:
         # 有采集任务时发出停止通知。
         if self.current_capture is not None:
             self.current_capture.stop_requested.set()
-            self.current_capture.stop_notified.set()
 
         # 等待全部采集流程任务，包括上一轮仍在排队的任务。
         tasks = tuple(self.unfinished_capture_workflow_tasks)

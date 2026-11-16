@@ -1,4 +1,4 @@
-"""验证相机延迟、正常停止、采集超时、取消和时序诊断。"""
+"""验证相机直接启动、正常停止、采集超时、取消和时序诊断。"""
 
 import asyncio
 import logging
@@ -118,29 +118,6 @@ def capture_clock(monkeypatch):
 
 
 @pytest.fixture
-def simulated_delay(monkeypatch, capture_clock):
-    """记录异步等待期限，并直接推进相机时钟。"""
-    wait_durations = []
-
-    async def advance_delay(waiter, timeout):
-        # 关闭未执行的等待协程，推进本次延迟。
-        waiter.close()
-        wait_durations.append(timeout)
-        capture_clock.advance(round(timeout * 1000))
-        await asyncio.sleep(0)
-        raise TimeoutError
-
-    # 只替换相机模块使用的异步入口。
-    asynchronous_operations = SimpleNamespace(
-        create_task=asyncio.create_task,
-        wait_for=advance_delay,
-        gather=asyncio.gather,
-    )
-    monkeypatch.setattr(camera_module, "asyncio", asynchronous_operations)
-    return wait_durations
-
-
-@pytest.fixture
 def camera_resources():
     """创建相机适配器、独立线程池和事件记录。"""
     published_events = []
@@ -154,7 +131,6 @@ def camera_resources():
         camera = Camera(
             machine_id="1",
             machine_name="测试机器",
-            capture_start_delay_ms=0,
             camera_timeout_ms=1,
             publish_event=publish_event,
             on_system_failure=system_failures.append,
@@ -340,21 +316,19 @@ def test_close_and_screening_failure_take_priority_over_qualified_limit(capture_
 
 
 def test_capture_has_no_raw_frame_limit_and_timeout_starts_after_sdk_ready(capture_clock):
-    """原始帧数不限制采集，延迟、排队和 SDK 准备不占安全超时。"""
+    """原始帧数不限制采集，排队和 SDK 准备不占安全超时。"""
     sdk_camera = FakeSdkCamera()
     sdk_camera.clock = capture_clock
     sdk_camera.startup_duration_ms = 300
     sdk_camera.stop_duration_ms = 200
-    capture_clock.advance(2100)
+    capture_clock.advance(300)
 
-    # 模拟延迟结束后排队 300ms，使用独立的 2000ms 采集安全超时。
+    # 模拟排队 300ms，使用独立的 2000ms 采集安全超时。
     capture_task = CaptureTask(
         sdk_camera=sdk_camera,
         capture_start_time=0,
         timeout_ms=1,
-        capture_start_delay_ms=1800,
-        delay_wait_ms=1800,
-        capture_submitted_at=1.8,
+        capture_submitted_at=0,
         capture_timeout_ms=2000,
     )
     result = capture_task.run_capture()
@@ -365,13 +339,11 @@ def test_capture_has_no_raw_frame_limit_and_timeout_starts_after_sdk_ready(captu
     assert statistics["stop_reason"] == "capture_timeout"
     assert statistics["capture_timeout_ms"] == 2000
     assert statistics["capture_duration_seconds"] == pytest.approx(2)
-    assert statistics["capture_start_delay_ms"] == 1800
-    assert statistics["delay_wait_ms"] == 1800
     assert statistics["capture_thread_wait_ms"] == pytest.approx(300)
     assert statistics["sdk_prepare_ms"] == pytest.approx(300)
     assert statistics["first_frame_wait_ms"] == pytest.approx(10)
-    assert statistics["start_to_first_frame_ms"] == pytest.approx(2410)
-    assert statistics["read_loop_finished_ms"] == pytest.approx(4400)
+    assert statistics["start_to_first_frame_ms"] == pytest.approx(610)
+    assert statistics["read_loop_finished_ms"] == pytest.approx(2600)
     assert statistics["capture_timeout_overrun_ms"] == pytest.approx(0)
     assert statistics["stop_grabbing_ms"] == pytest.approx(200)
     assert statistics["actual_frame_rate_fps"] == pytest.approx(100)
@@ -418,16 +390,14 @@ def test_capture_timeout_keeps_actual_frames_and_starts_after_sdk_ready(
     sdk_camera.startup_duration_ms = 300
     sdk_camera.frame_interval_ms = frame_interval_ms
     sdk_camera.frame_numbers = [first_frame_number, None, None, None, None]
-    capture_clock.advance(2100)
+    capture_clock.advance(300)
 
-    # 启动延迟、排队和 SDK 准备结束后才计算安全期限。
+    # 排队和 SDK 准备结束后才计算安全期限。
     capture_task = CaptureTask(
         sdk_camera=sdk_camera,
         capture_start_time=0,
         timeout_ms=1,
-        capture_start_delay_ms=1800,
-        delay_wait_ms=1800,
-        capture_submitted_at=1.8,
+        capture_submitted_at=0,
         capture_timeout_ms=50,
     )
     result = capture_task.run_capture()
@@ -512,10 +482,10 @@ def test_capture_preserves_read_and_frame_number_diagnostics(
     assert statistics["possible_missing_frame_count"] == 2
     assert statistics["nonincreasing_frame_number_count"] == 2
 
-    # 准备日志保留配置延迟、各阶段耗时和 START 到首帧时间。
+    # 准备日志保留各阶段耗时和 START 到首帧时间。
     messages = [record.getMessage() for record in caplog.records]
     assert (
-        "相机准备耗时，配置延迟：0ms，延迟等待：0.0ms，线程排队：0.0ms，"
+        "相机准备耗时，线程排队：0.0ms，"
         "SDK准备：20.0ms，首帧等待：10.0ms，"
         "START到首帧：30.0ms"
     ) in messages
@@ -599,7 +569,7 @@ def test_capture_logs_real_results_and_chinese_stop_reason(
     debug_records = [record for record in records if record.levelno == logging.DEBUG]
     if log_level == logging.DEBUG:
         assert len(debug_records) == 3
-        assert debug_records[0].getMessage() == "相机采集已安排，启动延迟：0ms"
+        assert debug_records[0].getMessage() == "相机采集已安排"
         assert debug_records[1].getMessage().startswith("相机准备耗时，")
         assert debug_records[2].getMessage().startswith("相机取帧检查，")
     else:
@@ -669,106 +639,58 @@ def test_unknown_stop_reason_preserves_capture_delivery(
         assert record.machine_id == "1" and record.cycle_id == cycle_id
 
 
-@pytest.mark.parametrize(
-    ("configured_delay_ms", "elapsed_before_workflow_ms", "remaining_delay_ms"),
-    [(0, 0, 0), (1800, 0, 1800), (750, 0, 750), (1800, 700, 1100), (1800, 2000, 0)],
-)
-def test_capture_delay_uses_original_start_time(
-    camera_resources,
-    capture_clock,
-    simulated_delay,
-    configured_delay_ms,
-    elapsed_before_workflow_ms,
-    remaining_delay_ms,
-):
-    """按 START 的原始时间等待剩余延迟，不从流程实际执行时重新计时。"""
+@pytest.mark.parametrize("elapsed_before_workflow_ms", [0, 700, 2000])
+def test_start_submits_capture_immediately(camera_resources, capture_clock, monkeypatch, elapsed_before_workflow_ms):
+    """收到 START 后直接启动取流，事件排队时间仅用于时序统计。"""
     camera = camera_resources.camera
-    camera.capture_start_delay_ms = configured_delay_ms
     camera_resources.sdk_camera.clock = capture_clock
     capture_clock.advance(elapsed_before_workflow_ms)
+
+    # 相机流程不得在提交采集前等待拍照期限。
+    async def reject_delay(waiter, timeout):
+        waiter.close()
+        pytest.fail("启动采集前不应等待拍照延迟")
+
+    monkeypatch.setattr(
+        camera_module,
+        "asyncio",
+        SimpleNamespace(create_task=asyncio.create_task, wait_for=reject_delay),
+    )
 
     async def run_capture():
         capture_task, workflow = camera.start_capture("cycle", 0)
         await asyncio.wait_for(workflow, 1)
         return capture_task
 
-    # 执行采集并核对等待和取流启动时间。
+    # 核对取流启动时间和首帧统计。
     capture_task = asyncio.run(run_capture())
-    expected_waits = [remaining_delay_ms / 1000] if remaining_delay_ms else []
-    assert simulated_delay == pytest.approx(expected_waits)
-    assert capture_task.delay_wait_ms == pytest.approx(remaining_delay_ms)
-    assert camera_resources.sdk_camera.started_at == pytest.approx(
-        max(configured_delay_ms, elapsed_before_workflow_ms) / 1000
-    )
+    assert camera_resources.sdk_camera.started_at == pytest.approx(elapsed_before_workflow_ms / 1000)
+    assert capture_task.capture_start_time == 0
+
+    # 核对本轮结果不再包含拍照延迟统计。
     completed_event = camera_resources.published_events[0]
     assert completed_event.event_type == EventType.CAPTURE_COMPLETED
+    statistics = completed_event.payload.statistics
+    assert statistics["start_to_first_frame_ms"] == pytest.approx(elapsed_before_workflow_ms + 10)
+    assert "capture_start_delay_ms" not in statistics
+    assert "delay_wait_ms" not in statistics
     assert camera_resources.sdk_camera.capture_lock.locked() is False
 
 
-def test_capture_delay_leaves_single_capture_worker_available(camera_resources):
-    """等待延迟期间，唯一的采集线程仍可以立即执行其他任务。"""
+@pytest.mark.parametrize("stop_mode", ["close", "stop", "cancel"])
+def test_capture_stop_before_submission_releases_lock_without_starting(camera_resources, stop_mode):
+    """首次调度前关闭、停止及取消均归还采集锁，且不启动 SDK。"""
     camera = camera_resources.camera
-    camera.capture_start_delay_ms = 1800
-
-    async def check_worker():
-        capture_task, workflow = camera.start_capture("cycle", time.monotonic())
-        await asyncio.sleep(0)
-        try:
-            # 在同一个采集线程池执行独立任务。
-            loop = asyncio.get_running_loop()
-            worker = loop.run_in_executor(
-                camera_resources.executor,
-                threading.get_ident,
-            )
-            worker_thread_id = await asyncio.wait_for(worker, 0.5)
-            assert worker_thread_id != threading.get_ident()
-            assert camera_resources.sdk_camera.started is False
-        finally:
-            # 现场关闭唤醒延迟等待并归还采集锁。
-            await asyncio.wait_for(camera.inform_capture_workflow_stop(capture_task), 1)
-            await asyncio.wait_for(workflow, 1)
-
-    asyncio.run(check_worker())
-    assert camera_resources.sdk_camera.capture_lock.locked() is False
-
-
-def test_capture_delay_expires_without_starting_early(camera_resources):
-    """真实事件循环中的短延迟自然到期后才启动取流。"""
-    camera = camera_resources.camera
-    camera.capture_start_delay_ms = 25
-    camera_resources.sdk_camera.stop_after_read_count = 1
-
-    async def run_capture():
-        # 记录 START 时间并等待延迟和采集正常完成。
-        capture_start_time = time.monotonic()
-        capture_task, workflow = camera.start_capture("cycle", capture_start_time)
-        await asyncio.wait_for(workflow, 1)
-        return capture_start_time
-
-    capture_start_time = asyncio.run(run_capture())
-    assert camera_resources.sdk_camera.started_at >= capture_start_time + 0.025
-    assert camera_resources.sdk_camera.stopped is True
-    assert camera_resources.sdk_camera.capture_lock.locked() is False
-    assert len(camera_resources.published_events[0].payload.frames) == 1
-
-
-@pytest.mark.parametrize("stop_mode", ["close", "stop", "cancel", "cancel_before_run"])
-def test_delayed_capture_stop_releases_lock_without_starting(camera_resources, stop_mode):
-    """延迟中的关闭、停止及取消均归还采集锁，且不启动 SDK。"""
-    camera = camera_resources.camera
-    camera.capture_start_delay_ms = 1800
 
     async def stop_capture():
         capture_task, workflow = camera.start_capture("cycle", time.monotonic())
-        if stop_mode != "cancel_before_run":
-            await asyncio.sleep(0)
 
-        # 分别停止延迟中的任务或首次调度前的任务。
+        # 在采集流程首次调度前停止或取消任务。
         if stop_mode == "close":
-            await asyncio.wait_for(camera.inform_capture_workflow_stop(capture_task), 1)
+            await camera.inform_capture_workflow_stop(capture_task)
             await asyncio.wait_for(workflow, 1)
         elif stop_mode == "stop":
-            await asyncio.wait_for(camera.stop(), 1)
+            await camera.stop()
         else:
             workflow.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -811,7 +733,6 @@ def test_three_cameras_capture_concurrently():
             camera = Camera(
                 machine_id=str(machine_number),
                 machine_name=f"机器{machine_number}",
-                capture_start_delay_ms=0,
                 camera_timeout_ms=1,
                 publish_event=publish_event,
                 on_system_failure=system_failures.append,
@@ -842,21 +763,12 @@ def test_three_cameras_capture_concurrently():
     assert system_failures == []
 
 
-@pytest.mark.parametrize("configured_delay_ms", [0, 1800])
-@pytest.mark.parametrize("additional_first_frame_ms", [400, 401])
-def test_first_frame_warning_respects_delay_and_400ms_threshold(
-    camera_resources,
-    capture_clock,
-    simulated_delay,
-    caplog,
-    configured_delay_ms,
-    additional_first_frame_ms,
-):
+@pytest.mark.parametrize("first_frame_ms", [400, 401])
+def test_first_frame_warning_respects_400ms_threshold(camera_resources, capture_clock, caplog, first_frame_ms):
     """首帧等于容差时保持 DEBUG 诊断，超出容差时记录 WARNING。"""
     camera = camera_resources.camera
-    camera.capture_start_delay_ms = configured_delay_ms
     camera_resources.sdk_camera.clock = capture_clock
-    camera_resources.sdk_camera.startup_duration_ms = additional_first_frame_ms - 10
+    camera_resources.sdk_camera.startup_duration_ms = first_frame_ms - 10
     caplog.set_level(logging.DEBUG, logger=camera_module.__name__)
 
     async def run_capture():
@@ -869,7 +781,7 @@ def test_first_frame_warning_respects_delay_and_400ms_threshold(
         record for record in caplog.records if record.name == camera_module.__name__
     ]
     warnings = [record for record in records if record.levelno == logging.WARNING]
-    assert len(warnings) == int(additional_first_frame_ms > 400)
+    assert len(warnings) == int(first_frame_ms > 400)
     assert any(
         record.levelno == logging.DEBUG and "相机准备" in record.getMessage()
         for record in records
@@ -879,9 +791,7 @@ def test_first_frame_warning_respects_delay_and_400ms_threshold(
         for record in records
     )
     statistics = camera_resources.published_events[0].payload.statistics
-    assert statistics["start_to_first_frame_ms"] == pytest.approx(
-        configured_delay_ms + additional_first_frame_ms
-    )
+    assert statistics["start_to_first_frame_ms"] == pytest.approx(first_frame_ms)
 
 
 @pytest.mark.parametrize("failure_phase", ["start", "read", "stop"])
@@ -1041,14 +951,10 @@ def test_frame_handoff_failure_stops_cycle_without_camera_fault(
     assert completion_messages[0].endswith("停止原因：图片处理失败")
 
 
-@pytest.mark.parametrize("capture_delay_ms", [0, 1800])
-def test_close_completion_hook_runs_after_lock_release_once(
-    camera_resources,
-    capture_delay_ms,
-):
+@pytest.mark.parametrize("close_before_submission", [False, True])
+def test_close_completion_hook_runs_after_lock_release_once(camera_resources, close_before_submission):
     """现场 CLOSE 后完成回调观察到锁已释放，重复结束不会再次回调。"""
     camera = camera_resources.camera
-    camera.capture_start_delay_ms = capture_delay_ms
     frame_received = threading.Event()
     completion_observations = []
     capture_task = None
@@ -1071,16 +977,16 @@ def test_close_completion_hook_runs_after_lock_release_once(
             on_capture_finished=record_capture_finished,
         )
 
-        # 无延迟时等到相机取得有效帧，再关闭现场采集。
-        if capture_delay_ms == 0:
+        # 分别在首次调度前或取得有效帧后关闭采集。
+        if not close_before_submission:
             assert await asyncio.to_thread(frame_received.wait, 1)
-        await asyncio.wait_for(camera.inform_capture_workflow_stop(capture_task), 1)
+        await camera.inform_capture_workflow_stop(capture_task)
         await asyncio.wait_for(workflow, 1)
         camera.finish_capture(capture_task)
 
     asyncio.run(close_capture())
     assert completion_observations == [(False, True)]
-    assert camera.sdk_camera.stopped is (capture_delay_ms == 0)
+    assert camera.sdk_camera.stopped is (not close_before_submission)
     assert camera.current_capture is None
     assert camera_resources.system_failures == []
 

@@ -267,7 +267,6 @@ class SystemRuntime:
             camera = Camera(
                 machine_config.machine_id,
                 machine_config.machine_name,
-                self.config.capture_start_delay_ms,
                 self.config.camera_timeout_ms,
                 self.publish_event,
                 self.handle_system_failure,
@@ -414,10 +413,9 @@ class SystemRuntime:
             # 记录本次采集的合格帧目标。
             camera_configuration_details.append(f"满{self.config.capture_qualified_frame_count}张合格帧停止")
 
-            # 补充采集超时、启动延迟和单次取帧超时。
+            # 补充采集超时和单次取帧超时。
             camera_configuration_details.extend([
                 f"采集超时{self.config.capture_timeout_ms}ms",
-                f"启动延迟{self.config.capture_start_delay_ms}ms",
                 f"取帧超时{self.config.camera_timeout_ms}ms",
             ])
 
@@ -1416,12 +1414,11 @@ class SystemRuntime:
         for machine in self.machines.values():
             machine.accepting_starts = False
 
-        # 立即取消延迟拍照或通知在途采集停止。
+        # 立即通知尚未执行或正在进行的采集停止。
         for machine in self.machines.values():
             capture_task = machine.camera.current_capture
             if capture_task is not None:
                 capture_task.stop_requested.set()
-                capture_task.stop_notified.set()
 
         # 无故障且已启动后台任务时，在退出期限内完成周期收尾。
         try:

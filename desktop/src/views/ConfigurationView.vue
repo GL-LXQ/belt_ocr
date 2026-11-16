@@ -56,15 +56,6 @@ const groups: {
       },
       { key: 'camera_gain', label: '增益', nullable: true, type: 'number' },
       {
-        key: 'capture_start_delay_ms',
-        label: '启动拍照延迟',
-        unit: 'ms',
-        step: 1,
-        minimum: 0,
-        maximum: 10000,
-        type: 'number',
-      },
-      {
         key: 'capture_qualified_frame_count',
         label: '目标合格帧数',
         unit: '张',

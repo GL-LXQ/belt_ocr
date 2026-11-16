@@ -218,7 +218,7 @@ describe('系统配置分区布局', () => {
     const cameraCard = wrapper.get('[aria-label="相机采集"]')
     const cameraFields = cameraCard.get('.configuration-fields')
     expect(cameraCard.find('.configuration-controls').exists()).toBe(false)
-    expect(cameraFields.findAll('.el-form-item')).toHaveLength(5)
+    expect(cameraFields.findAll('.el-form-item')).toHaveLength(4)
     expect(cameraFields.get('[for="capture_timeout_ms"]').text()).toBe('采集超时时间')
 
     // 普通参数卡片直接排列字段，不增加空的控制行。

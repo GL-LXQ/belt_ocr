@@ -183,7 +183,6 @@ async def create_runtime(
         database_path=temporary_directory / "runtime.db",
         evidence_directory=temporary_directory / "evidence",
         mvs_development_directory=temporary_directory,
-        capture_start_delay_ms=0,
         capture_timeout_ms=capture_timeout_ms,
         capture_qualified_frame_count=qualified_frame_count,
         frame_screening_worker_count=worker_count,
@@ -769,7 +768,7 @@ async def test_normal_cycle_logs_capture_processing_storage_and_release(
 
         # DEBUG 节点各出现一次，INFO 模式不输出这些执行明细。
         debug_events = (
-            "相机采集已安排，启动延迟：0ms",
+            "相机采集已安排",
             "相机准备耗时，",
             "相机取帧检查，",
             "图片初筛完成，"

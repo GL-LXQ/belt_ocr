@@ -38,7 +38,6 @@ logger = logging.getLogger(__name__)
 # 保存范围与系统配置页面的可编辑字段一致。
 EDITABLE_SECTIONS = {
     "evidence_image_format": "application",
-    "capture_start_delay_ms": "camera",
     "capture_qualified_frame_count": "camera",
     "capture_timeout_ms": "camera",
     "mvs_development_directory": "camera",
@@ -63,7 +62,6 @@ EDITABLE_SECTIONS = {
     "io_machine_channels": "io",
 }
 INTEGER_FIELDS = {
-    "capture_start_delay_ms",
     "capture_qualified_frame_count",
     "capture_timeout_ms",
     "roi.x", "roi.y", "roi.w", "roi.h",
@@ -126,7 +124,6 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
     # 缺省字段使用运行模块的默认值，已配置的值保持原样。
     for name in (
         "evidence_image_format",
-        "capture_start_delay_ms",
         "capture_qualified_frame_count",
         "capture_timeout_ms",
     ):

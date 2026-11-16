@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>皮带OCR · 三阶段框对比</title>
+  <style>
+    :root { color-scheme: dark; font-family: "Microsoft YaHei", system-ui, sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #0b1018; color: #e8edf6; }
+    main { max-width: 1900px; margin: auto; padding: 28px 24px 60px; }
+    h1 { margin: 0 0 12px; font-size: 28px; }
+    .intro { color: #a8b6c9; line-height: 1.8; margin: 0; }
+    .stats { display: flex; gap: 32px; margin: 20px 0; }
+    .stats strong { display: block; font-size: 28px; color: #c8dbff; }
+    .stats span { color: #a8b6c9; font-size: 14px; }
+    .toolbar { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 12px;
+      align-items: center; padding: 16px 0; background: #0b1018f5; border-bottom: 1px solid #263247; }
+    select, input[type="search"] { color: #e8edf6; background: #151e2c; border: 1px solid #35445c;
+      padding: 10px 12px; border-radius: 6px; font: inherit; font-size: 14px; }
+    input[type="search"] { width: 260px; }
+    label { color: #b8c7db; font-size: 14px; cursor: pointer; }
+    #visible-count { margin-left: auto; color: #9caec6; font-size: 14px; }
+    .legend { display: flex; gap: 24px; margin: 18px 0; color: #a8b6c9; font-size: 14px; }
+    .red { color: #ff626b; } .green { color: #36e58c; }
+    .sample { margin: 22px 0; border: 1px solid #2a374c; border-radius: 10px;
+      background: #111a27; overflow: hidden; }
+    .sample > header { padding: 18px 20px; display: flex; justify-content: space-between;
+      gap: 18px; align-items: center; border-bottom: 1px solid #27364b; }
+    .dataset { color: #96acd0; font-size: 13px; }
+    h2 { margin: 7px 0 0; font-size: 18px; overflow-wrap: anywhere; }
+    .badge { flex-shrink: 0; color: #afbed1; background: #233047; padding: 7px 12px; border-radius: 5px;
+      font-size: 13px; }
+    .badge.changed { color: #68f3ab; background: #153b2a; }
+    .group { margin: 16px; padding: 14px; background: #0c131f; border-radius: 7px; }
+    .group-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+    .group-meta strong { font-size: 15px; } .group-meta span { color: #a0b2ca; font-size: 13px; }
+    a { color: #91bbff; text-decoration: none; } a:hover { text-decoration: underline; }
+    .comparison { display: block; width: 100%; height: auto; border: 1px solid #25334a; }
+    .pair-text { margin: 12px 0; font-size: 14px; color: #b0d7c0; }
+    .links { display: flex; flex-wrap: wrap; gap: 20px; font-size: 13px; }
+    details { margin-top: 16px; padding-top: 12px; border-top: 1px solid #25334a; }
+    summary { cursor: pointer; color: #b6c9e7; font-size: 14px; }
+    figure { margin: 16px 0; } figcaption { margin-bottom: 6px; color: #b0bfd3; font-size: 13px; }
+    figure img { display: block; max-width: 100%; height: auto; border: 1px solid #35455e; }
+    .json { display: inline-block; margin: 0 20px 18px; font-size: 13px; }
+    .warning { margin: 16px; padding: 12px; color: #ffc175; }
+    #empty { padding: 60px 20px; text-align: center; color: #a8b6c9; }
+    [hidden] { display: none !important; }
+    @media (max-width: 700px) {
+      main { padding: 20px 10px; } h1 { font-size: 22px; }
+      .sample > header { align-items: flex-start; flex-direction: column; }
+      .group { margin: 8px; padding: 8px; } #visible-count { margin-left: 0; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <h1>第一次 DET → 第二次 DET → 碎框合并</h1>
+  <p class="intro">三栏使用相同底图、方向和显示范围。第一次框已换算到当前正向裁剪图；图片只裁到文字附近方便观察。</p>
+  <p class="intro">发生合并的样本排在前面。点击对比图查看原尺寸，展开下方切图可核对 REC 实际输入。</p>
+  <div class="stats">
+    <div><strong>__IMAGE_COUNT__</strong><span>原始图片</span></div>
+    <div><strong>__GROUP_COUNT__</strong><span>已覆盖裁剪组</span></div>
+    <div><strong>__PAIR_COUNT__</strong><span>实际合并对</span></div>
+  </div>
+  <div class="toolbar">
+    <select id="folder" aria-label="筛选图片目录">
+      <option value="all">两个目录全部</option>
+      <option value="test_cls">test_cls（0°）</option>
+      <option value="test_cls_rotated_180">test_cls_rotated_180（180°）</option>
+    </select>
+    <input id="search" type="search" placeholder="输入文件名，例如 04191" aria-label="搜索文件名">
+    <label><input id="changed" type="checkbox"> 只看发生合并</label>
+    <span id="visible-count"></span>
+  </div>
+  <div class="legend"><span class="red">■ 红框：普通检测框</span><span class="green">■ 绿框：新合并框</span></div>
+  <section id="samples">__CARDS__</section>
+  <p id="empty" hidden>没有符合当前筛选条件的图片。</p>
+</main>
+<script>
+  const folder = document.getElementById('folder');
+  const search = document.getElementById('search');
+  const changed = document.getElementById('changed');
+  const samples = [...document.querySelectorAll('.sample')];
+  function filterSamples() {
+    const query = search.value.trim().toLowerCase();
+    let count = 0;
+    for (const sample of samples) {
+      const matchesFolder = folder.value === 'all' || sample.dataset.folder === folder.value;
+      const matchesSearch = sample.dataset.name.includes(query);
+      const matchesMerge = !changed.checked || Number(sample.dataset.merged) > 0;
+      sample.hidden = !(matchesFolder && matchesSearch && matchesMerge);
+      if (!sample.hidden) count += 1;
+    }
+    document.getElementById('visible-count').textContent = `显示 ${count} / ${samples.length} 张`;
+    document.getElementById('empty').hidden = count > 0;
+  }
+  folder.addEventListener('change', filterSamples);
+  search.addEventListener('input', filterSamples);
+  changed.addEventListener('change', filterSamples);
+  filterSamples();
+</script>
+</body>
+</html>

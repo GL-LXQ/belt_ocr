@@ -113,7 +113,6 @@ async def timing_runtime(tmp_path, monkeypatch, caplog):
         camera = Camera(
             machine_id=machine_id,
             machine_name=machine_configuration.machine_name,
-            capture_start_delay_ms=0,
             camera_timeout_ms=1,
             publish_event=publish_event,
             on_system_failure=failures.append,

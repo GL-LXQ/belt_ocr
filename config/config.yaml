@@ -11,7 +11,6 @@ camera:
   mvs_development_directory: D:\develop\other\MVS_Win_STD_5.1.1_261015\MVS\Development    # Windows 海康 MVS SDK 的 Development 目录，保留供工控机使用。
   # mvs_development_directory: /Library/Frameworks/MvCameraControl.framework/Versions/A    # Mac 原生 SDK 目录，本次通过临时桥接实测。
   mvs_dll_directory: null   # SDK 动态库的单独目录；null 表示按 SDK 默认位置查找。
-  capture_start_delay_ms: 0   # 收到 START 信号后，延迟启动拍照的时间，单位毫秒
   capture_qualified_frame_count: 24   # 累计到该数量的初筛合格帧后停拍，OCR 最多处理同样数量。
   capture_timeout_ms: 5000   # 等待合格帧的采集安全超时时间，单位毫秒
   camera_timeout_ms: 50    # 每次等待相机返回一帧的超时时间，单位毫秒

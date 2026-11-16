@@ -305,7 +305,6 @@ async def run_cycle_simulation(scenario: str) -> dict:
         camera = Camera(
             machine_id=machine_config.machine_id,
             machine_name=machine_config.machine_name,
-            capture_start_delay_ms=config.capture_start_delay_ms,
             camera_timeout_ms=config.camera_timeout_ms,
             publish_event=publish_event,
             on_system_failure=report_fatal_error,

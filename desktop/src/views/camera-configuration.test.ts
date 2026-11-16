@@ -39,7 +39,6 @@ beforeEach(() => {
     evidence_image_format: 'jpg',
     camera_exposure_time_us: 80,
     camera_gain: 0,
-    capture_start_delay_ms: 1800,
     capture_qualified_frame_count: 24,
     capture_timeout_ms: 3000,
     'roi.x': 12,
@@ -137,29 +136,25 @@ describe('相机采集配置', () => {
     expect(vi.mocked(api).mock.calls.some(([, options]) => options?.method === 'PUT')).toBe(false)
   })
 
-  it('相机采集保留连接图像参数、延迟和安全超时', async () => {
+  it('相机采集保留连接图像参数、合格帧数和安全超时', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
     const camera = wrapper.get('[aria-label="相机采集"]')
     expect(camera.findAll('.el-form-item__label').map((field) => field.text())).toEqual([
       '连接初始曝光',
       '增益',
-      '启动拍照延迟',
       '目标合格帧数',
       '采集超时时间',
     ])
-    expect(camera.findAll('.el-input input')).toHaveLength(5)
+    expect(camera.findAll('.el-input input')).toHaveLength(4)
     expect(camera.find('#camera_frame_rate_enabled').exists()).toBe(false)
     expect(camera.find('#camera_frame_rate_fps').exists()).toBe(false)
     expect(camera.find('select').exists()).toBe(false)
-    expect(camera.text()).not.toContain(
-      '启动拍照延迟从 START 信号开始计算；采集时长不包含等待时间。',
-    )
+    expect(wrapper.text()).not.toContain('启动拍照延迟')
+    expect(wrapper.find('#capture_start_delay_ms').exists()).toBe(false)
+    expect(wrapper.get('.readonly-section').text()).not.toContain('capture_start_delay_ms')
     expect(wrapper.find('#capture_target_frame_count').exists()).toBe(false)
     expect(wrapper.get('.readonly-section').text()).not.toContain('capture_target_frame_count')
-    expect(wrapper.get('#capture_start_delay_ms').attributes('step')).toBe('1')
-    expect(wrapper.get('#capture_start_delay_ms').attributes('min')).toBe('0')
-    expect(wrapper.get('#capture_start_delay_ms').attributes('max')).toBe('10000')
 
     // 采集超时使用独立正整数输入，不限制固定最大值。
     const captureTimeoutInput = wrapper.get<HTMLInputElement>('#capture_timeout_ms')
@@ -272,7 +267,6 @@ describe('相机采集配置', () => {
   it('ROI 始终可编辑，保存并重新读取四个必填参数', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
-    expect(wrapper.get<HTMLInputElement>('#capture_start_delay_ms').element.value).toBe('1800')
     expect(wrapper.get<HTMLInputElement>('#capture_timeout_ms').element.value).toBe('3000')
     expect(wrapper.get('[aria-label="OCR 诊断模式"]').attributes('aria-checked')).toBe('true')
 
@@ -286,14 +280,12 @@ describe('相机采集配置', () => {
     await wrapper.get('[aria-label="OCR 诊断模式"]').trigger('click')
     expect(wrapper.get('[id="roi.x"]').attributes('disabled')).toBeUndefined()
     expect(wrapper.get<HTMLInputElement>('[id="roi.x"]').element.value).toBe('12')
-    await wrapper.get('#capture_start_delay_ms').setValue('2500')
     await wrapper.get('#capture_timeout_ms').setValue('4000')
     await wrapper.get('#capture_timeout_ms').setValue('4000')
     await wrapper.get('#mvs_development_directory').setValue('D:/相机 SDK/MVS/Development')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(settings).toMatchObject({
-      capture_start_delay_ms: 2500,
       capture_timeout_ms: 4000,
       'roi.x': 12,
       'roi.w': 800,
@@ -308,7 +300,6 @@ describe('相机采集配置', () => {
     // 重新读取后显示已保存值，坐标仍可编辑。
     await getButton('重新读取').trigger('click')
     await flushPromises()
-    expect(wrapper.get<HTMLInputElement>('#capture_start_delay_ms').element.value).toBe('2500')
     expect(wrapper.get<HTMLInputElement>('#capture_timeout_ms').element.value).toBe('4000')
     expect(wrapper.get<HTMLTextAreaElement>('#mvs_development_directory').element.value).toBe(
       'D:/相机 SDK/MVS/Development',
@@ -316,33 +307,26 @@ describe('相机采集配置', () => {
     expect(wrapper.get('[id="roi.x"]').attributes('disabled')).toBeUndefined()
   })
 
-  it.each([0, 1800, 3200, 10000])(
-    '启动拍照延迟 %s 毫秒按整数提交且保留隐藏的目标帧数',
-    async (startDelay) => {
-      wrapper = mount(ConfigurationView)
-      await flushPromises()
+  it('保存相机参数不再提交拍照延迟字段', async () => {
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
 
-      // 提交当前延迟和采集时长，保留原有配置保存协议。
-      await wrapper.get('#capture_start_delay_ms').setValue(String(startDelay))
-      await wrapper.get('#capture_timeout_ms').setValue('2500')
-      await wrapper.get('form').trigger('submit')
-      await flushPromises()
-      const saveRequest = vi
-        .mocked(api)
-        .mock.calls.find(([, options]) => options?.method === 'PUT')!
-      const savedConfiguration = JSON.parse(saveRequest[1]!.body as string)
-      expect(savedConfiguration.settings).toMatchObject({
-        capture_start_delay_ms: startDelay,
-        capture_timeout_ms: 2500,
-      })
-      expect(savedConfiguration.revision).toBe('revision-1')
-      expect(wrapper.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
-    },
-  )
+    // 修改独立安全超时，并检查实际提交的配置。
+    await wrapper.get('#capture_timeout_ms').setValue('2500')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const saveRequest = vi.mocked(api).mock.calls.find(([, options]) => options?.method === 'PUT')!
+    const savedConfiguration = JSON.parse(saveRequest[1]!.body as string)
+    expect(savedConfiguration.settings).toMatchObject({
+      capture_qualified_frame_count: 24,
+      capture_timeout_ms: 2500,
+    })
+    expect(savedConfiguration.settings).not.toHaveProperty('capture_start_delay_ms')
+    expect(savedConfiguration.revision).toBe('revision-1')
+    expect(wrapper.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
+  })
 
   it.each([
-    ['capture_start_delay_ms', '-1', '启动拍照延迟必须为非负整数。'],
-    ['capture_start_delay_ms', '1.5', '启动拍照延迟必须为非负整数。'],
     ['capture_timeout_ms', '0', '采集超时时间必须为正整数。'],
     ['capture_timeout_ms', '1.5', '采集超时时间必须为正整数。'],
     ['capture_timeout_ms', '2000', '采集超时时间必须大于采集时长。'],

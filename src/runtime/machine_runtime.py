@@ -605,7 +605,7 @@ class MachineRuntime:
             cycle.start_time,
         )
 
-        # 登记相机采集流程，由采集器异步等待配置延迟。
+        # 登记相机采集流程，由采集器直接提交采集。
         cycle_context.capture_result_pending = True
         capture_arguments = {}
         if self.frame_screening_worker is not None:
