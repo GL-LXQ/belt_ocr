@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from unittest.mock import Mock
 
 import cv2
@@ -70,6 +71,10 @@ def test_replay_preserves_baseline_until_shift_reaches_threshold(tmp_path, confi
     assert [frame["baseline_before"] for frame in frames] == [None, "01.png", "01.png", "03.png"]
     assert [frame["baseline_after"] for frame in frames] == ["01.png", "01.png", "03.png", "03.png"]
     assert [frame["displacement"]["shift_x"] for frame in frames] == [None, 68, 100, 36]
+    assert frames[2]["previous_measurement"]["reference_name"] == "02.png"
+    assert frames[2]["previous_measurement"]["result"]["shift_x"] == 32
+    assert frames[2]["baseline_measurement"]["reference_name"] == "01.png"
+    assert frames[2]["baseline_measurement"]["result"]["shift_x"] == 100
 
     # 验证保存的区域来自下采样模板和实际匹配点。
     assert frames[2]["debug"]["reference_box"] == [19, 5, 240, 52]
@@ -80,8 +85,8 @@ def test_replay_preserves_baseline_until_shift_reaches_threshold(tmp_path, confi
     assert comparison.getpixel((196, 334)) == (255, 178, 45)
 
 
-def test_prefilters_skip_matching_and_leave_baseline_unchanged(tmp_path, configuration_path, monkeypatch):
-    """验证无字和边缘淘汰帧不进入位移匹配，也不推进基准。"""
+def test_prefilters_leave_production_baseline_unchanged(tmp_path, configuration_path, monkeypatch):
+    """验证前置淘汰帧只补充观测，不推进生产基准。"""
     # 在两张合格文字图之间插入无字图及触边文字图。
     input_paths = [
         create_belt_image(tmp_path, "01.png", 200),
@@ -101,8 +106,61 @@ def test_prefilters_skip_matching_and_leave_baseline_unchanged(tmp_path, configu
     assert edge_frame["decision"] == "discard_edge"
     assert no_text_frame["displacement"] is edge_frame["displacement"] is None
     assert no_text_frame["debug"] == edge_frame["debug"] == {}
+    assert no_text_frame["baseline_measurement"]["quality"] == "low_contrast"
+    assert no_text_frame["baseline_measurement"]["result"]["shift_x"] is not None
+    assert no_text_frame["baseline_measurement"]["result"]["match_score"] is not None
+    assert edge_frame["baseline_measurement"]["result"] is not None
     assert last_frame["baseline_before"] == first_frame["image_name"]
     assert last_frame["displacement"]["shift_x"] == 100
+
+
+def test_filtered_frame_has_two_measurements_without_advancing_production_baseline(tmp_path, configuration_path):
+    """验证触边帧继续观测，两种位移采用各自参考图且不改变实际基准。"""
+    # 在正常平移序列的第二张图片左侧额外添加触边文字。
+    input_paths = [
+        create_belt_image(tmp_path, "01.png", 200),
+        create_belt_image(tmp_path, "02.png", 228),
+        create_belt_image(tmp_path, "03.png", 268),
+        create_belt_image(tmp_path, "04.png", 300),
+    ]
+    edge_image = np.array(Image.open(input_paths[1]))
+    cv2.putText(edge_image, "86", (0, 115), cv2.FONT_HERSHEY_SIMPLEX, 1.4, 215, 3, cv2.LINE_AA)
+    Image.fromarray(edge_image).save(input_paths[1])
+
+    # 执行完整初筛并检查触边帧的两种独立观测。
+    output_directory = tmp_path / "output"
+    report = debug.run_displacement_debug(input_paths, output_directory, configuration_path=configuration_path)
+    first_frame, edge_frame, third_frame, last_frame = report["frames"]
+    assert edge_frame["decision"] == "discard_edge"
+    assert edge_frame["displacement"] is None
+    assert edge_frame["baseline_after"] == first_frame["image_name"]
+    assert edge_frame["previous_measurement"]["result"]["shift_x"] == 28
+    assert edge_frame["baseline_measurement"]["result"]["shift_x"] == 28
+
+    # 触边帧仍成为相邻观测的参考图，生产基准继续保持第一张。
+    assert third_frame["previous_measurement"]["reference_name"] == "02.png"
+    assert third_frame["previous_measurement"]["result"]["shift_x"] == 40
+    assert third_frame["baseline_measurement"]["reference_name"] == "01.png"
+    assert third_frame["baseline_measurement"]["result"]["shift_x"] == 68
+    assert last_frame["previous_measurement"]["result"]["shift_x"] == 32
+    assert last_frame["baseline_measurement"]["result"]["shift_x"] == 100
+    assert last_frame["baseline_after"] == "04.png"
+    assert (output_directory / edge_frame["previous_comparison_image"]).is_file()
+
+
+def test_low_contrast_observation_still_computes_shift_and_similarity():
+    """验证低对比度原始图也计算候选位移和相似度，并标为不可靠。"""
+    reference_image = np.full((228, 1280), 15, dtype=np.uint8)
+    current_image = np.full((228, 1280), 25, dtype=np.uint8)
+    config = DisplacementFilterConfig()
+
+    # 使用独立观测取得数值，同时保留生产对比度阈值。
+    measurement = debug.measure_frame_displacement(reference_image, current_image, "reference.png", config)
+    assert measurement["quality"] == "low_contrast"
+    assert measurement["result"]["shift_x"] is not None
+    assert measurement["result"]["match_score"] is not None
+    assert measurement["debug"]["search_box"] == [0, 0, 320, 57]
+    assert config.min_landmark_std == 8
 
 
 def test_debug_captures_existing_match_without_another_search(monkeypatch):
@@ -189,14 +247,51 @@ def test_disabled_displacement_filter_does_not_establish_baseline(tmp_path, conf
     assert all(frame["debug"] == {} for frame in report["frames"])
 
 
+def test_main_without_arguments_uses_paths_defined_in_script(tmp_path, configuration_path, monkeypatch):
+    """验证无参数启动时使用脚本顶部路径，且不受当前工作目录影响。"""
+    # 在默认输入目录中按相反创建顺序保存两张图片。
+    input_directory = tmp_path / "默认图片"
+    input_directory.mkdir()
+    create_belt_image(input_directory, "02.png", 300)
+    create_belt_image(input_directory, "01.png", 200)
+
+    # 设置文件内默认路径，并从其他目录无参数启动。
+    output_directory = tmp_path / "默认输出"
+    monkeypatch.setattr(debug, "DEFAULT_INPUT_PATH", input_directory)
+    monkeypatch.setattr(debug, "DEFAULT_CONFIGURATION_PATH", configuration_path)
+    monkeypatch.setattr(debug, "DEFAULT_OUTPUT_DIRECTORY", output_directory)
+    monkeypatch.setattr(sys, "argv", ["debug_displacement_filter.py"])
+    monkeypatch.chdir(tmp_path)
+    assert debug.main() == 0
+
+    # 核对实际处理顺序、配置文件和默认输出页面。
+    report_path = next(output_directory.glob("displacement-*/report.json"))
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["configuration_path"] == str(configuration_path.resolve())
+    assert [frame["image_name"] for frame in report["frames"]] == ["01.png", "02.png"]
+    assert report["summary"]["retained_count"] == 2
+    assert report_path.with_name("index.html").is_file()
+
+
 def test_report_navigation_updates_metrics_and_images(tmp_path, configuration_path):
     """验证浏览页面的按钮和选择框同步切换图像、指标及基准。"""
     node_path = shutil.which("node")
     if node_path is None:
         pytest.skip("浏览页面交互测试需要 Node.js")
 
-    # 为页面交互测试生成两张位移达标的实算记录。
-    paths = [create_belt_image(tmp_path, "01.png"), create_belt_image(tmp_path, "02.png", 300)]
+    # 创建触边、位移不足、位移达标和无字帧的完整浏览序列。
+    paths = [
+        create_belt_image(tmp_path, "01.png", 200),
+        create_belt_image(tmp_path, "02.png", 228),
+        create_belt_image(tmp_path, "03.png", 268),
+        create_belt_image(tmp_path, "04.png", 300),
+        create_belt_image(tmp_path, "05.png", None),
+    ]
+    edge_image = np.array(Image.open(paths[1]))
+    cv2.putText(edge_image, "86", (0, 115), cv2.FONT_HERSHEY_SIMPLEX, 1.4, 215, 3, cv2.LINE_AA)
+    Image.fromarray(edge_image).save(paths[1])
+
+    # 将实际计算生成的页面交给 Node.js 验证切帧和两种对照方式。
     output_directory = tmp_path / "output"
     debug.run_displacement_debug(paths, output_directory, configuration_path=configuration_path)
     runner_path = Path(__file__).with_name("verify_displacement_report.cjs")

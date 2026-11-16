@@ -2,7 +2,7 @@
 
 import argparse
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 import json
 import os
@@ -16,6 +16,15 @@ from PIL import Image, ImageDraw, ImageFont
 # 将项目目录加入脚本的模块搜索路径。
 PROJECT_DIRECTORY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIRECTORY))
+
+# 修改这里的图片或目录路径，不带 --input 参数时读取此路径。
+DEFAULT_INPUT_PATH = Path(r"D:\develop\my_projects\belt_ocr\images\clean")
+
+# 不带 --config 参数时读取此配置文件。
+DEFAULT_CONFIGURATION_PATH = PROJECT_DIRECTORY / "config/config.yaml"
+
+# 每次运行在此目录下创建独立的调试结果目录。
+DEFAULT_OUTPUT_DIRECTORY = PROJECT_DIRECTORY / "ocr_debug/output"
 
 from src.config_util import load_displacement_filter_config
 from src.ocr_pipeline.config import load_config
@@ -36,36 +45,89 @@ DECISION_REASONS = {
 IMAGE_SUFFIXES = {".bmp", ".jpg", ".jpeg", ".png", ".tif", ".tiff"}
 
 
-def render_frame_comparison(baseline_image, current_image, frame, font, displacement_config) -> Image.Image:
-    """绘制本帧使用的基准、实际参考框、搜索框、匹配框和位移箭头。
+def measure_frame_displacement(reference_image, current_image, reference_name, displacement_config) -> dict:
+    """独立测算两张 ROI 的位移，不更新生产初筛基准。
 
     Args:
-        baseline_image: 处理本帧之前的基准 ROI，尚未建立时为 None。
+        reference_image: 用于观测的参考 ROI，尚无参考帧时为 None。
+        current_image: 当前帧灰度 ROI。
+        reference_name: 参考图片名称。
+        displacement_config: 当前位移过滤参数。
+
+    Returns:
+        reference_name 为参考图片，result 为位移和分数，debug 为计算坐标，quality 标记匹配质量。
+    """
+    # 尚无参考图时保存空观测结果。
+    measurement = {
+        "reference_name": reference_name,
+        "result": None,
+        "debug": {},
+        "quality": "no_reference",
+    }
+    if reference_image is None:
+        return measurement
+
+    # 独立观测时保留低对比度图的候选匹配数值。
+    observation_config = replace(displacement_config, min_landmark_std=0)
+    observation_filter = CycleDisplacementFilter(observation_config)
+    observation_filter.evaluate_frame(reference_image)
+    result = observation_filter.evaluate_frame(current_image, debug_details=measurement["debug"])
+    measurement["result"] = result.to_dict()
+
+    # 按生产阈值标记候选匹配的对比度和分数。
+    details = measurement["debug"]
+    if result.shift_x is None:
+        measurement["quality"] = "size_changed"
+    elif min(details["baseline_std"], details["current_std"]) < displacement_config.min_landmark_std:
+        measurement["quality"] = "low_contrast"
+    elif result.match_score < displacement_config.min_match_score:
+        measurement["quality"] = "low_score"
+    else:
+        measurement["quality"] = "matched"
+    return measurement
+
+
+def render_frame_comparison(
+    reference_image,
+    current_image,
+    frame,
+    font,
+    displacement_config,
+    *,
+    comparison_kind: str = "baseline",
+) -> Image.Image:
+    """绘制本帧与指定参考图的参考框、搜索框、匹配框和位移箭头。
+
+    Args:
+        reference_image: 保留基准或上一张原始 ROI，尚无参考图时为 None。
         current_image: 当前帧的灰度 ROI。
         frame: 本帧初筛结果和下采样坐标。
         font: 中文标注字体。
         displacement_config: 当前位移阈值配置。
+        comparison_kind: baseline 表示保留基准，previous 表示上一张原始图。
 
     Returns:
         含两张 ROI、实际计算区域和保留原因的 RGB 对照图。
     """
     # 按两张原图的尺寸分配对照图和文字区域。
-    baseline_height = baseline_image.shape[0] if baseline_image is not None else current_image.shape[0]
-    baseline_width = baseline_image.shape[1] if baseline_image is not None else current_image.shape[1]
-    canvas_width = max(1280, baseline_width, current_image.shape[1]) + 40
-    current_top = baseline_height + 86
+    reference_height = reference_image.shape[0] if reference_image is not None else current_image.shape[0]
+    reference_width = reference_image.shape[1] if reference_image is not None else current_image.shape[1]
+    canvas_width = max(1280, reference_width, current_image.shape[1]) + 40
+    current_top = reference_height + 86
     footer_top = current_top + current_image.shape[0] + 16
-    canvas = Image.new("RGB", (canvas_width, footer_top + 160), (245, 247, 250))
+    canvas = Image.new("RGB", (canvas_width, footer_top + 190), (245, 247, 250))
     draw = ImageDraw.Draw(canvas)
-    debug = frame["debug"]
+    measurement = frame[f"{comparison_kind}_measurement"]
+    debug = measurement["debug"] or frame["debug"]
+    reference_title = "当前保留基准" if comparison_kind == "baseline" else "上一张原始图"
 
     # 分别绘制基准图及当前图，并将实际下采样坐标映射回对应 ROI。
     panels = [
-        (baseline_image, 42, frame["baseline_before"], debug.get("baseline_box"), debug.get("baseline_size")),
+        (reference_image, 42, measurement["reference_name"], debug.get("baseline_box"), debug.get("baseline_size")),
         (current_image, current_top, frame["image_name"], debug.get("reference_box"), debug.get("downsampled_size")),
     ]
     for panel_index, (image, panel_top, image_name, reference_box, sampled_size) in enumerate(panels):
-        panel_title = "本次使用的基准" if panel_index == 0 else "当前帧"
+        panel_title = reference_title if panel_index == 0 else "当前帧"
         draw.text((20, panel_top - 30), f"{panel_title}：{image_name or '尚未建立'}", fill=(25, 35, 45), font=font)
         if image is None:
             continue
@@ -96,7 +158,7 @@ def render_frame_comparison(baseline_image, current_image, frame, font, displace
             )
 
     # 用两个框的左边界绘制水平位移箭头。
-    displacement = frame["displacement"]
+    displacement = measurement["result"]
     if debug.get("match_box") is not None:
         scale_x = current_image.shape[1] / debug["downsampled_size"][0]
         reference_left = 20 + debug["baseline_box"][0] * scale_x
@@ -113,17 +175,17 @@ def render_frame_comparison(baseline_image, current_image, frame, font, displace
             ],
             fill=(255, 178, 45),
         )
-        shift_label = "候选位移" if frame["decision"] == "keep_low_score" else "水平位移"
+        shift_label = "候选位移" if measurement["quality"] in {"low_score", "low_contrast"} else "估计位移"
         shift_text = f"{displacement['shift_x']:+.1f} px"
         score_text = f"{displacement['match_score']:.4f}"
     else:
-        shift_label, shift_text, score_text = "水平位移", "未计算", "未计算"
+        shift_label, shift_text, score_text = "估计位移", "未计算", "未计算"
 
     # 标明阈值、保留原因和处理后的基准。
     draw.text(
         (20, footer_top + 30),
-        f"{shift_label}：{shift_text} / 阈值 {displacement_config.min_shift_px:g} px；"
-        f"匹配分数：{score_text} / 阈值 {displacement_config.min_match_score:g}",
+        f"相对{reference_title}的{shift_label}：{shift_text}；"
+        f"相似度：{score_text} / 阈值 {displacement_config.min_match_score:g}",
         fill=(25, 35, 45),
         font=font,
     )
@@ -136,7 +198,16 @@ def render_frame_comparison(baseline_image, current_image, frame, font, displace
         fill=(25, 35, 45),
         font=font,
     )
-    draw.text((20, footer_top + 120), "蓝框：固定参考区域；黄框：最佳匹配区域；灰框：搜索范围", fill=(65, 75, 85), font=font)
+    # 显示前置过滤状态，并保留框线说明。
+    no_text_status = "是" if frame["no_text"]["excluded"] else "否"
+    edge_status = "未执行" if frame["edge"] is None else "是" if frame["edge"]["excluded"] else "否"
+    draw.text(
+        (20, footer_top + 120),
+        f"是否无字过滤：{no_text_status}；是否边缘过滤：{edge_status}；保留基准位移阈值：{displacement_config.min_shift_px:g} px",
+        fill=(25, 35, 45),
+        font=font,
+    )
+    draw.text((20, footer_top + 150), "蓝框：固定参考区域；黄框：最佳匹配区域；灰框：搜索范围", fill=(65, 75, 85), font=font)
     return canvas
 
 
@@ -144,7 +215,7 @@ def run_displacement_debug(
     input_paths: list[Path],
     output_directory: Path,
     *,
-    configuration_path: Path = PROJECT_DIRECTORY / "config/config.yaml",
+    configuration_path: Path = DEFAULT_CONFIGURATION_PATH,
     input_is_roi: bool = False,
     limit: int | None = None,
 ) -> dict:
@@ -158,7 +229,7 @@ def run_displacement_debug(
         limit: 只回放前若干张图片；None 表示回放全部。
 
     Returns:
-        summary 为各类决策计数，frames 为逐帧初筛、匹配坐标及基准变化。
+        summary 为决策计数，frames 包含生产初筛及相对上一张、相对保留基准的独立位移观测。
     """
     # 收集外部输入图片，并检查回放数量。
     image_paths = []
@@ -183,6 +254,8 @@ def run_displacement_debug(
         (output_directory / directory_name).mkdir(parents=True, exist_ok=True)
     baseline_image = None
     baseline_name = None
+    previous_image = None
+    previous_name = None
     frames = []
 
     # 选择中文字体供静态对照图使用。
@@ -219,6 +292,7 @@ def run_displacement_debug(
             "debug": {},
             "roi_image": f"roi/{image_stem}.png",
             "comparison_image": f"frames/{image_stem}.png",
+            "previous_comparison_image": f"frames/{image_stem}_previous.png",
         }
 
         # 只有通过无字初筛，才执行边缘初筛和位移初筛。
@@ -237,6 +311,31 @@ def run_displacement_debug(
                     frame["displacement"] = result.to_dict()
                     decision = result.decision
 
+        # 每张图都相对上一张原始图独立观测，不推进生产基准。
+        frame["previous_measurement"] = measure_frame_displacement(
+            previous_image,
+            roi_image,
+            previous_name,
+            displacement_config,
+        )
+
+        # 复用生产匹配结果，并为前置淘汰帧补充相对保留基准的观测。
+        displacement = frame["displacement"]
+        if baseline_image is not None and displacement is not None and displacement["shift_x"] is not None:
+            frame["baseline_measurement"] = {
+                "reference_name": baseline_name,
+                "result": displacement,
+                "debug": frame["debug"],
+                "quality": "low_score" if displacement["decision"] == "keep_low_score" else "matched",
+            }
+        else:
+            frame["baseline_measurement"] = measure_frame_displacement(
+                baseline_image,
+                roi_image,
+                baseline_name,
+                displacement_config,
+            )
+
         # 记录保留原因，并标记下一张将使用的基准。
         frame["decision"] = decision
         frame["reason"] = DECISION_REASONS[decision]
@@ -245,9 +344,18 @@ def run_displacement_debug(
         if frame["baseline_updated"]:
             frame["baseline_after"] = image_path.name
 
-        # 使用本次实际计算坐标生成对照图，并保存原始 ROI。
+        # 使用两种观测的实际坐标生成对照图，并保存原始 ROI。
         comparison = render_frame_comparison(baseline_image, roi_image, frame, font, displacement_config)
         comparison.save(output_directory / frame["comparison_image"])
+        previous_comparison = render_frame_comparison(
+            previous_image,
+            roi_image,
+            frame,
+            font,
+            displacement_config,
+            comparison_kind="previous",
+        )
+        previous_comparison.save(output_directory / frame["previous_comparison_image"])
         Image.fromarray(roi_image).save(output_directory / frame["roi_image"])
         frames.append(frame)
 
@@ -255,13 +363,27 @@ def run_displacement_debug(
         if frame["baseline_updated"]:
             baseline_image = roi_image
             baseline_name = image_path.name
-        displacement = frame["displacement"]
-        shift_text = "未计算"
-        if displacement is not None and displacement["shift_x"] is not None:
-            shift_text = f"{displacement['shift_x']:+.1f}px"
-        shift_label = "候选位移" if decision == "keep_low_score" else "位移"
+        previous_image = roi_image
+        previous_name = image_path.name
+
+        # 在终端同步输出两种观测的水平位移和相似度。
+        observations = []
+        for measurement_kind in ("previous", "baseline"):
+            measurement = frame[f"{measurement_kind}_measurement"]
+            displacement = measurement["result"]
+            label = "相对上一张" if measurement_kind == "previous" else "相对保留基准"
+            values = "无参考帧"
+            if displacement is not None and displacement["shift_x"] is not None:
+                quality_label = "（候选）" if measurement["quality"] != "matched" else ""
+                values = f"{displacement['shift_x']:+.1f}px，相似度={displacement['match_score']:.4f}{quality_label}"
+            elif displacement is not None:
+                values = "尺寸变化，未计算"
+            observations.append(f"{label}={values}")
+
+        # 输出本帧决策和下一张将使用的生产基准。
+        measurement_text = "；".join(observations)
         baseline_text = baseline_name or "无"
-        print(f"[{frame_index:04d}] {image_path.name} {decision} {shift_label}={shift_text} 下一张基准={baseline_text}")
+        print(f"[{frame_index:04d}] {image_path.name} {decision}；{measurement_text}；基准={baseline_text}")
 
     # 汇总全部决策，并生成无需服务器的逐帧浏览页面。
     report = {
@@ -271,6 +393,7 @@ def run_displacement_debug(
         "displacement_config": asdict(displacement_config),
         "coordinate_format": "debug 中区域为下采样图的 [left, top, right, bottom)，位移为原始 ROI 像素",
         "replay_scope": "所有输入按一个周期连续回放，不在 24 张合格帧处提前停止",
+        "measurement_scope": "两种位移观测均包含前置过滤淘汰帧，独立观测不参与生产保留与基准更新",
         "summary": {
             "image_count": len(frames),
             "retained_count": sum(frame["retained"] for frame in frames),
@@ -289,8 +412,8 @@ def main() -> int:
     """解析回放参数并输出结果浏览入口。"""
     # 定义图片输入、配置、输出目录和回放范围。
     parser = argparse.ArgumentParser(description="回放完整初筛并展示位移过滤中间过程")
-    parser.add_argument("--input", type=Path, nargs="+", default=[PROJECT_DIRECTORY / "images/clean"], help="图片或目录")
-    parser.add_argument("--config", type=Path, default=PROJECT_DIRECTORY / "config/config.yaml", help="生产配置文件")
+    parser.add_argument("--input", type=Path, nargs="+", default=[DEFAULT_INPUT_PATH], help="图片或目录")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIGURATION_PATH, help="生产配置文件")
     parser.add_argument("--output", type=Path, help="调试结果目录")
     parser.add_argument("--input-is-roi", action="store_true", help="输入已经是相机 ROI，跳过软件裁剪")
     parser.add_argument("--limit", type=int, help="只处理前若干张图片")
@@ -298,7 +421,7 @@ def main() -> int:
 
     # 使用独立目录执行完整回放，并报告输入或读图错误。
     output_name = datetime.now().strftime("displacement-%Y%m%d-%H%M%S-%f")
-    output_directory = arguments.output or PROJECT_DIRECTORY / "ocr_debug/output" / output_name
+    output_directory = arguments.output or DEFAULT_OUTPUT_DIRECTORY / output_name
     try:
         report = run_displacement_debug(
             arguments.input,

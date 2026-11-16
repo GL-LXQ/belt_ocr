@@ -53,6 +53,8 @@ def run_two_stage_detection(backend, detection, first_results, *, callback=True)
     """执行真实两阶段入口，返回最终文字区域和诊断事件。"""
     # 首次提供指定框，后续各裁剪检测返回两个未排序的文字框。
     second_result = create_detection_result([(50, 70), (10, 30)])
+    # 两个模拟框分属上下两行，不触发左右碎框合并。
+    second_result["dt_polys"][0][:, 1] += 45
     detection.predict.side_effect = chain([first_results], repeat([second_result]))
     images = [np.zeros((60, 1200, 3), dtype=np.uint8) for result in first_results]
     events = []

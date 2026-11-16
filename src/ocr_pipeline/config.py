@@ -7,6 +7,15 @@ import yaml
 from pydantic import BaseModel, Field, StrictBool, field_validator, model_validator
 
 
+class SecondDetectionBoxMergeConfig(BaseModel):
+    """配置第二次 DET 碎框的三个几何门槛。"""
+
+    enabled: StrictBool = True
+    min_vertical_overlap_ratio: float = Field(default=0.45, ge=0, le=1, strict=True, allow_inf_nan=False)
+    max_horizontal_gap_ratio: float = Field(default=1.5, ge=0, strict=True, allow_inf_nan=False)
+    max_horizontal_overlap_ratio: float = Field(default=0.20, ge=0, le=1, strict=True, allow_inf_nan=False)
+
+
 class OCRConfig(BaseModel):
     worker_count: int = Field(default=1, ge=1)
     device: str = "cpu"
@@ -33,6 +42,8 @@ class OCRConfig(BaseModel):
         default=0.05, ge=0, le=1, strict=True, allow_inf_nan=False
     )
     det_crop_dedup_keep_count: int = Field(default=1, ge=1, strict=True)
+    # 第二次 DET 只合并互为唯一候选的两个碎框。
+    second_det_box_merge: SecondDetectionBoxMergeConfig = Field(default_factory=SecondDetectionBoxMergeConfig)
     text_det_limit_side_len: Optional[int] = 2560
     text_det_limit_type: Optional[str] = "max"
     text_det_thresh: Optional[float] = 0.25

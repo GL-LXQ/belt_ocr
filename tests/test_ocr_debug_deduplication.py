@@ -59,7 +59,9 @@ def test_debug_records_skipped_crops_and_actual_detection_calls(debug_cycle, cap
         if identifier == 1:
             assert crop["status"] == "success"
             assert crop["deduplication"]["retained"]
-            assert information["second"]["box_count"] == 2
+            assert information["second"]["box_count"] == 1
+            assert information["second"]["second_det_raw_box_count"] == 2
+            assert crop["source_box_indices"] == [[0, 1]]
         else:
             assert result["ocr"]["deduplication_skipped"]
             assert not result["ocr"]["has_text_result"]
@@ -167,7 +169,7 @@ def test_full_folder_summary_separates_completed_text_and_skipped(
     ) in console
     assert console.index("边缘淘汰图片：") < console.index("准备失败：")
     assert "输入3张：015、016、020" in console
-    assert "图片001（camera_001.bmp）｜2条" in console
+    assert "图片001（camera_001.bmp）｜1条" in console
     assert "图片004（camera_004.bmp）｜去重跳过" in console
     assert (
         "参照：001（camera_001.bmp） → 去重跳过："

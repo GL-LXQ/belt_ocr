@@ -106,6 +106,45 @@ def read_result(output_directory, identifier):
     return json.loads((directory / "result.json").read_text(encoding="utf-8"))
 
 
+def test_debug_saves_raw_and_merged_boxes_and_actual_rec_image(debug_cycle):
+    write_inputs(debug_cycle.input_directory, 1)
+    first_polygons = [create_polygon(10, 80), create_polygon(120, 150), create_polygon(180, 210)]
+    second_polygons = [create_polygon(10, 50, 210, 230), create_polygon(65, 200, 210, 230)]
+
+    def detect(*, input, batch_size, **kwargs):
+        debug_cycle.models.detection_calls.append((input, batch_size))
+        polygons = first_polygons if len(debug_cycle.models.detection_calls) == 1 else second_polygons
+        return [{"dt_polys": polygons}]
+
+    # 只模拟模型输出，合并和诊断均走正式入口。
+    debug_cycle.engine.backend._detection.predict = detect
+    debug.run_debug(debug_cycle.input_directory, debug_cycle.output_directory, engine=debug_cycle.engine)
+    result = read_result(debug_cycle.output_directory, 1)
+    information = result["ocr"]["two_stage_det"]
+    directory = debug_cycle.output_directory / "image_001_001"
+    crop = information["crops"][0]
+
+    # JSON 保留原始两个框及唯一合并框的对应关系。
+    assert crop["source_box_indices"] == [[0, 1]]
+    assert crop["raw_boxes"] == [polygon.tolist() for polygon in second_polygons]
+    assert information["second"]["second_det_raw_box_count"] == 2
+    assert information["second"]["second_det_merged_box_count"] == 1
+
+    # 两种框图分别展示原框和实际送入裁剪的最终框。
+    input_image = debug.read_image(directory / crop["input_image"])
+    for key, polygons in (("raw_detection_image", second_polygons), ("detection_image", crop["boxes"])):
+        expected = input_image.copy()
+        for polygon in polygons:
+            cv2.polylines(expected, [np.asarray(polygon, dtype=np.int32)], True, (0, 0, 255), 1)
+        np.testing.assert_array_equal(debug.read_image(directory / crop[key]), expected)
+
+    # 保存的 REC 图片与模型实际接收的整行逐像素一致。
+    recognized = debug_cycle.models.recognition_calls[0][0]
+    assert len(recognized) == 1
+    saved = debug.read_image(directory / "det/second_det_crops/crop_01.png")
+    np.testing.assert_array_equal(saved, recognized[0])
+
+
 @pytest.mark.parametrize("direction", [0, 180])
 def test_debug_saves_corrected_crops_and_original_coordinate_results(debug_cycle, direction):
     write_inputs(debug_cycle.input_directory, 3)

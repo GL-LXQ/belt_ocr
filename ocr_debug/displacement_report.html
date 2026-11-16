@@ -8,55 +8,135 @@
     :root { color-scheme: light dark; font-family: "Microsoft YaHei", system-ui, sans-serif; }
     body { margin: 0; background: light-dark(#f4f6f8, #16191d); color: light-dark(#202a35, #e5eaf0); }
     main { max-width: 1320px; margin: auto; padding: 24px; }
-    h1 { margin: 0 0 12px; font-size: 24px; }
-    p { margin: 8px 0; }
-    .toolbar, .metrics { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 16px 0; }
-    button, select { padding: 10px 12px; font: inherit; }
-    select { max-width: 100%; min-width: 0; }
-    .metrics > div { padding: 12px 16px; background: light-dark(#ffffff, #222830); border-radius: 8px; }
-    .label { color: light-dark(#536171, #b3bdca); font-size: 14px; }
+    h1 { margin: 0; font-size: 22px; font-weight: 600; }
+    .page-header, .toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+    .page-header { justify-content: space-between; margin-bottom: 20px; }
+    .toolbar { margin-bottom: 20px; }
+    button, select { padding: 9px 12px; font: inherit; }
+    select { flex: 1; max-width: 100%; min-width: 0; }
+    #position { font-variant-numeric: tabular-nums; }
+    .metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .measurement { display: grid; min-width: 0; gap: 10px; padding: 16px; text-align: left; color: inherit; background: light-dark(#ffffff, #222830); border: 1px solid light-dark(#d9e0e7, #39424e); border-radius: 8px; cursor: pointer; }
+    .measurement[aria-pressed="true"] { border-color: light-dark(#527ba3, #8db4dc); box-shadow: inset 0 0 0 1px light-dark(#527ba3, #8db4dc); }
+    .measurement-heading { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+    .measurement-title { font-weight: 600; }
+    .measurement-values { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .measurement-value { display: grid; gap: 4px; }
+    .measurement-value strong { font-size: 22px; font-weight: 600; }
+    .label, .frame-name, .limit { color: light-dark(#536171, #b3bdca); font-size: 13px; }
+    .quality { color: light-dark(#946000, #efc16b); font-size: 13px; }
+    .filter-statuses { display: grid; grid-template-columns: 1fr 1fr 1fr 3fr; gap: 16px; margin: 20px 0; }
+    .filter-statuses > div { min-width: 0; }
+    dt { margin-bottom: 5px; color: light-dark(#536171, #b3bdca); font-size: 13px; }
+    dd { margin: 0; }
     strong, code { font-variant-numeric: tabular-nums; }
-    img { display: block; max-width: 100%; height: auto; }
+    figure { margin: 0 0 16px; }
+    figcaption { display: flex; flex-wrap: wrap; gap: 12px; align-items: baseline; margin-bottom: 8px; }
+    .roi-image { display: block; width: 100%; height: auto; }
+    .reference-box { fill: none; stroke: #289bff; stroke-width: 2; vector-effect: non-scaling-stroke; }
+    .fixed-box { stroke-dasharray: 6 4; }
+    .match-box { fill: none; stroke: #ffb22d; stroke-width: 2; vector-effect: non-scaling-stroke; }
+    .search-box { fill: none; stroke: #b4b9c3; stroke-width: 1; vector-effect: non-scaling-stroke; }
+    #movement-line { stroke: #ffb22d; stroke-width: 2; vector-effect: non-scaling-stroke; }
     .frame-name, .baseline, pre { overflow-wrap: anywhere; }
-    .baseline { line-height: 1.8; }
-    details { margin-top: 20px; }
-    summary { cursor: pointer; padding: 8px 0; }
+    .report-footer { display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-start; margin-top: 20px; }
+    details { flex: 1; min-width: 0; }
+    summary { cursor: pointer; }
+    .detail-fields { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px 18px; margin-top: 16px; }
+    .detail-fields dt { margin: 0; }
+    .detail-fields dd { overflow-wrap: anywhere; }
     pre { white-space: pre-wrap; font-size: 13px; }
     a { color: light-dark(#145fa3, #8ac3ff); }
-    @media (max-width: 600px) { main { padding: 14px; } select { width: 100%; } }
+    [hidden] { display: none !important; }
+    @media (max-width: 700px) {
+      main { padding: 16px; }
+      .measurement { padding: 12px; }
+      .measurement-value strong { font-size: 18px; }
+      .filter-statuses { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .filter-statuses > div:last-child { grid-column: 1 / -1; }
+    }
+    @media (max-width: 480px) {
+      .metrics { grid-template-columns: 1fr; }
+      .toolbar select { flex-basis: 100%; }
+      .detail-fields { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body>
   <main>
-    <h1>位移过滤逐帧调试</h1>
-    <p id="summary" class="label"></p>
-    <p class="label">蓝框：固定参考区域；黄框：最佳匹配区域；灰框：搜索范围。图片按同一个周期连续回放。</p>
+    <header class="page-header">
+      <h1>位移过滤</h1>
+      <span id="summary" class="label"></span>
+    </header>
     <div class="toolbar" aria-label="逐帧浏览">
       <button id="previous" type="button">上一张</button>
       <span id="position"></span>
       <button id="next" type="button">下一张</button>
       <select id="frame-picker" aria-label="选择图片"></select>
     </div>
-    <p id="current-name" class="frame-name"></p>
-    <p id="roi-description" class="label"></p>
     <div class="metrics" aria-live="polite">
-      <div><div class="label" id="shift-label">水平位移</div><strong id="shift"></strong></div>
-      <div><div class="label">匹配分数</div><strong id="score"></strong></div>
-      <div><div class="label">处理结果</div><strong id="decision"></strong></div>
+      <button id="previous-view" class="measurement" type="button" aria-pressed="false" aria-label="与上一张原始图对照">
+        <span class="measurement-heading"><span class="measurement-title">上一张</span></span>
+        <span id="previous-reference" class="frame-name"></span>
+        <span class="measurement-values">
+          <span class="measurement-value"><span class="label">位移</span><strong id="previous-shift"></strong></span>
+          <span class="measurement-value"><span class="label">相似度</span><strong id="previous-score"></strong></span>
+        </span>
+        <span id="previous-note" class="quality" hidden></span>
+      </button>
+      <button id="baseline-view" class="measurement" type="button" aria-pressed="true" aria-label="与当前保留基准对照">
+        <span class="measurement-heading"><span class="measurement-title">保留基准</span><span id="shift-limit" class="limit"></span></span>
+        <span id="baseline-reference" class="frame-name"></span>
+        <span class="measurement-values">
+          <span class="measurement-value"><span class="label">位移</span><strong id="shift"></strong></span>
+          <span class="measurement-value"><span class="label">相似度</span><strong id="score"></strong></span>
+        </span>
+        <span id="baseline-note" class="quality" hidden></span>
+      </button>
     </div>
-    <p id="reason"></p>
-    <div class="baseline"><span class="label">本次使用基准：</span><code id="baseline-before"></code></div>
-    <div class="baseline"><span class="label">下一张使用基准：</span><code id="baseline-after"></code></div>
-    <div class="baseline"><span class="label">当前固定参考区：</span><code id="reference-position"></code></div>
-    <div class="baseline"><span class="label">最佳匹配区域：</span><code id="match-position"></code></div>
-    <p class="label" id="base-filters"></p>
-    <p><a id="full-image" target="_blank" rel="noopener">查看原尺寸对照图</a></p>
-    <img id="comparison" alt="当前帧与基准帧的参考区域、搜索范围、最佳匹配位置和位移箭头">
-    <details>
-      <summary>实际计算坐标与完整初筛数据</summary>
-      <p class="label">debug 中区域为下采样图的 [left, top, right, bottom)，图上框线按 ROI 尺寸还原。displacement.landmark_box 是直接按原图比例取整的区域，实际匹配使用 debug 坐标；水平位移单位为原始 ROI 像素。</p>
-      <pre id="details"></pre>
-    </details>
+    <dl class="filter-statuses" aria-live="polite">
+      <div><dt>无字过滤</dt><dd><strong id="no-text-filter"></strong></dd></div>
+      <div><dt>边缘过滤</dt><dd><strong id="edge-filter"></strong></dd></div>
+      <div><dt>结果</dt><dd><strong id="decision"></strong></dd></div>
+      <div><dt>下一基准</dt><dd id="baseline-after" class="frame-name"></dd></div>
+    </dl>
+    <figure id="reference-panel">
+      <figcaption><strong id="reference-role"></strong><span id="reference-name" class="frame-name"></span></figcaption>
+      <svg id="reference-frame" class="roi-image" viewBox="0 0 1280 228" role="img" aria-label="参考图与参考区域">
+        <image id="reference-image" x="0" y="0" width="1280" height="228" />
+        <rect id="reference-box" class="reference-box"><title>参考区域</title></rect>
+      </svg>
+    </figure>
+    <figure>
+      <figcaption><strong>当前帧</strong><span id="current-name" class="frame-name"></span></figcaption>
+      <svg id="comparison" class="roi-image" viewBox="0 0 1280 228" role="img" aria-label="当前图与匹配位置">
+        <defs>
+          <marker id="movement-head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0 0L10 5L0 10Z" fill="#ffb22d" />
+          </marker>
+        </defs>
+        <image id="current-image" x="0" y="0" width="1280" height="228" />
+        <rect id="search-box" class="search-box"><title>搜索范围</title></rect>
+        <rect id="current-reference-box" class="reference-box fixed-box"><title>固定参考区域</title></rect>
+        <rect id="match-box" class="match-box"><title>匹配位置</title></rect>
+        <line id="movement-line" marker-end="url(#movement-head)" />
+      </svg>
+    </figure>
+    <footer class="report-footer">
+      <details>
+        <summary>明细</summary>
+        <dl class="detail-fields">
+          <dt>ROI</dt><dd id="roi-description"></dd>
+          <dt>判定</dt><dd id="reason"></dd>
+          <dt>本次基准</dt><dd id="baseline-before"></dd>
+          <dt>参考区域</dt><dd id="reference-position"></dd>
+          <dt>匹配区域</dt><dd id="match-position"></dd>
+          <dt>初筛</dt><dd id="base-filters"></dd>
+        </dl>
+        <pre id="details"></pre>
+      </details>
+      <a id="full-image" target="_blank" rel="noopener">对照图</a>
+    </footer>
   </main>
   <script id="report-data" type="application/json">__REPORT_DATA__</script>
   <script>
@@ -64,6 +144,7 @@
     const getField = id => document.getElementById(id);
     const picker = getField('frame-picker');
     let frameIndex = 0;
+    let comparisonKind = 'baseline';
 
     // 按回放顺序建立逐帧选择项。
     report.frames.forEach((frame, index) => {
@@ -72,49 +153,146 @@
       option.textContent = `${frame.index} · ${frame.retained ? '保留' : '过滤'} · ${frame.image_name}`;
       picker.append(option);
     });
-    getField('summary').textContent = `共 ${report.summary.image_count} 张，保留 ${report.summary.retained_count} 张。`;
+    getField('summary').textContent = `${report.summary.image_count} 张 · 保留 ${report.summary.retained_count} 张`;
+    getField('shift-limit').textContent = `≥ ${report.displacement_config.min_shift_px} px`;
+
+    // 记录每帧处理前的保留基准索引。
+    let baselineFrameIndex = null;
+    const baselineReferences = report.frames.map((frame, index) => {
+      const referenceIndex = baselineFrameIndex;
+      if (frame.baseline_updated) baselineFrameIndex = index;
+      return referenceIndex;
+    });
 
     // 将本次计算区域还原为当前 ROI 中的坐标。
-    function formatRoiBox(box, frame) {
-      if (box == null) return '未执行匹配或尚未建立参考区';
-      const size = frame.debug.downsampled_size;
+    function formatRoiBox(box, frame, debug) {
+      if (box == null) return '—';
+      const size = debug.downsampled_size;
       const coordinates = box.map((coordinate, index) =>
         Number((coordinate * frame.roi_size[index % 2] / size[index % 2]).toFixed(2))
       );
-      return `左上角 (${coordinates[0]}, ${coordinates[1]}) px；右下边界 (${coordinates[2]}, ${coordinates[3]}) px`;
+      return `(${coordinates[0]}, ${coordinates[1]}) – (${coordinates[2]}, ${coordinates[3]}) px`;
+    }
+
+    // 将实际计算框缩放到对应原始 ROI 的坐标。
+    function renderBox(element, box, sampledSize, roiSize) {
+      element.style.display = box == null ? 'none' : '';
+      if (box == null) return;
+      const scaleX = roiSize[0] / sampledSize[0];
+      const scaleY = roiSize[1] / sampledSize[1];
+      element.setAttribute('x', box[0] * scaleX);
+      element.setAttribute('y', box[1] * scaleY);
+      element.setAttribute('width', (box[2] - box[0]) * scaleX);
+      element.setAttribute('height', (box[3] - box[1]) * scaleY);
+    }
+
+    // 标记无参考帧、无法匹配和低分候选，保留可用的估计数值。
+    function formatMeasurement(measurement) {
+      const result = measurement.result;
+      let shift = '未计算';
+      let score = '未计算';
+      let note = '';
+      if (result !== null) {
+        if (result.shift_x !== null) {
+          shift = `${result.shift_x > 0 ? '+' : ''}${result.shift_x.toFixed(1)} px`;
+          score = result.match_score.toFixed(4);
+          if (measurement.quality === 'low_contrast') note = '对比度不足';
+          if (measurement.quality === 'low_score') note = '相似度不足';
+          if (measurement.quality !== 'matched') shift = `候选 ${shift}`;
+        } else {
+          note = '图像尺寸不一致';
+        }
+      }
+      return {
+        shift,
+        score,
+        note
+      };
     }
 
     // 展示本帧的真实计算指标及处理前后的基准。
     function render() {
       const frame = report.frames[frameIndex];
-      const displacement = frame.displacement;
-      const shift = displacement && displacement.shift_x;
-      const score = displacement && displacement.match_score;
+      const previous = formatMeasurement(frame.previous_measurement);
+      const baseline = formatMeasurement(frame.baseline_measurement);
       getField('position').textContent = `${frameIndex + 1} / ${report.frames.length}`;
       getField('previous').disabled = frameIndex === 0;
       getField('next').disabled = frameIndex === report.frames.length - 1;
       picker.value = frameIndex;
       getField('current-name').textContent = frame.image_name;
-      getField('roi-description').textContent = `下图为 ROI：原图起点 (${frame.roi_offset[0]}, ${frame.roi_offset[1]}) px，尺寸 ${frame.roi_size[0]} × ${frame.roi_size[1]} px`;
+      getField('roi-description').textContent = `(${frame.roi_offset[0]}, ${frame.roi_offset[1]}) · ${frame.roi_size[0]} × ${frame.roi_size[1]} px`;
 
-      // 区分有效位移、低分候选值和未执行匹配。
-      getField('shift-label').textContent = frame.decision === 'keep_low_score' ? '候选水平位移（匹配不可靠）' : '水平位移';
-      getField('shift').textContent = shift == null ? '未计算' : `${shift > 0 ? '+' : ''}${shift.toFixed(1)} px`;
-      getField('score').textContent = score == null ? '未计算' : score.toFixed(4);
+      // 同时显示相邻原始图位移和相对保留基准的位移。
+      getField('previous-shift').textContent = previous.shift;
+      getField('previous-score').textContent = previous.score;
+      getField('previous-note').textContent = previous.note;
+      getField('previous-note').hidden = !previous.note;
+      getField('previous-reference').textContent = frame.previous_measurement.reference_name || '无参考帧';
+      getField('shift').textContent = baseline.shift;
+      getField('score').textContent = baseline.score;
+      getField('baseline-note').textContent = baseline.note;
+      getField('baseline-note').hidden = !baseline.note;
+      getField('baseline-reference').textContent = frame.baseline_measurement.reference_name || '无参考帧';
+
+      // 将两道前置过滤是否淘汰及最终结果分别展示。
+      getField('no-text-filter').textContent = frame.no_text.excluded ? '是' : '否';
+      getField('edge-filter').textContent = frame.edge === null ? '未执行' : frame.edge.excluded ? '是' : '否';
       getField('decision').textContent = frame.retained ? '保留' : '过滤';
       getField('reason').textContent = frame.reason;
 
-      // 显示处理前后的基准和实际计算区域。
+      // 保留生产基准变化，并按当前对照方式显示实际计算区域。
+      const measurement = frame[`${comparisonKind}_measurement`];
+      const debug = measurement.result === null ? frame.debug : measurement.debug;
       getField('baseline-before').textContent = frame.baseline_before || '尚未建立';
-      getField('baseline-after').textContent = `${frame.baseline_after || '尚未建立'}（${frame.baseline_updated ? '已更新，取当前帧蓝框区域' : '保持不变'}）`;
-      getField('reference-position').textContent = formatRoiBox(frame.debug.reference_box, frame);
-      getField('match-position').textContent = formatRoiBox(frame.debug.match_box, frame);
+      getField('baseline-after').textContent = frame.baseline_after || '尚未建立';
+      getField('reference-position').textContent = formatRoiBox(debug.reference_box, frame, debug);
+      getField('match-position').textContent = formatRoiBox(debug.match_box, frame, debug);
 
-      // 同步前置初筛状态、对照图和完整调试数据。
-      const edge = frame.edge === null ? '未执行' : frame.edge.excluded ? '过滤' : '通过';
-      getField('base-filters').textContent = `无字过滤：${frame.no_text.excluded ? '过滤' : '通过'}；边缘过滤：${edge}；位移阈值：${report.displacement_config.min_shift_px} px；匹配阈值：${report.displacement_config.min_match_score}`;
-      getField('comparison').src = frame.comparison_image;
-      getField('full-image').href = frame.comparison_image;
+      // 使用相同尺寸的原始 ROI 展示参考图和当前图。
+      const referenceIndex = comparisonKind === 'baseline' ? baselineReferences[frameIndex] : frameIndex - 1;
+      const referenceFrame = referenceIndex === null || referenceIndex < 0 ? null : report.frames[referenceIndex];
+      getField('reference-panel').hidden = referenceFrame === null;
+      getField('reference-role').textContent = comparisonKind === 'baseline' ? '保留基准' : '上一张';
+      getField('reference-name').textContent = referenceFrame ? referenceFrame.image_name : '';
+      const imageTargets = [
+        ['current-image', 'comparison', frame],
+        ['reference-image', 'reference-frame', referenceFrame]
+      ];
+      for (const [imageId, viewportId, imageFrame] of imageTargets) {
+        if (imageFrame === null) continue;
+        const image = getField(imageId);
+        image.setAttribute('href', imageFrame.roi_image);
+        image.setAttribute('width', imageFrame.roi_size[0]);
+        image.setAttribute('height', imageFrame.roi_size[1]);
+        getField(viewportId).setAttribute('viewBox', `0 0 ${imageFrame.roi_size[0]} ${imageFrame.roi_size[1]}`);
+      }
+
+      // 在对应图片中绘制参考区、搜索区和匹配区。
+      if (referenceFrame !== null) {
+        renderBox(getField('reference-box'), debug.baseline_box, debug.baseline_size, referenceFrame.roi_size);
+      }
+      renderBox(getField('current-reference-box'), debug.reference_box, debug.downsampled_size, frame.roi_size);
+      renderBox(getField('search-box'), debug.search_box, debug.downsampled_size, frame.roi_size);
+      renderBox(getField('match-box'), debug.match_box, debug.downsampled_size, frame.roi_size);
+
+      // 用参考框和匹配框的左边界绘制位移箭头。
+      const movement = getField('movement-line');
+      movement.style.display = debug.match_box == null ? 'none' : '';
+      if (debug.match_box != null) {
+        const scaleX = frame.roi_size[0] / debug.downsampled_size[0];
+        movement.setAttribute('x1', debug.baseline_box[0] * scaleX);
+        movement.setAttribute('x2', debug.match_box[0] * scaleX);
+        movement.setAttribute('y1', frame.roi_size[1] - 10);
+        movement.setAttribute('y2', frame.roi_size[1] - 10);
+      }
+
+      // 将阈值、原始计算数据和导出入口收在明细区域。
+      const edge = frame.edge === null ? '未执行' : `左 ${frame.edge.left_hits} 处，右 ${frame.edge.right_hits} 处`;
+      getField('base-filters').textContent = `疑似文字最大聚集 ${frame.no_text.max_cluster_count} 个；边缘命中：${edge}；基准位移阈值：${report.displacement_config.min_shift_px} px；匹配阈值：${report.displacement_config.min_match_score}`;
+      const comparisonImage = comparisonKind === 'baseline' ? frame.comparison_image : frame.previous_comparison_image;
+      getField('full-image').href = comparisonImage;
+      getField('baseline-view').setAttribute('aria-pressed', String(comparisonKind === 'baseline'));
+      getField('previous-view').setAttribute('aria-pressed', String(comparisonKind === 'previous'));
       getField('details').textContent = JSON.stringify(frame, null, 2);
     }
 
@@ -122,6 +300,8 @@
     getField('previous').addEventListener('click', () => { frameIndex -= 1; render(); });
     getField('next').addEventListener('click', () => { frameIndex += 1; render(); });
     picker.addEventListener('change', () => { frameIndex = Number(picker.value); render(); });
+    getField('baseline-view').addEventListener('click', () => { comparisonKind = 'baseline'; render(); });
+    getField('previous-view').addEventListener('click', () => { comparisonKind = 'previous'; render(); });
     document.addEventListener('keydown', event => {
       if (event.target.tagName === 'SELECT') return;
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;

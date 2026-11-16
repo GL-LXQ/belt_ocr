@@ -56,6 +56,11 @@ ocr:
   det_crop_dedup_enabled: true    # 对当前图片批次的完整裁剪组轻去重。
   det_crop_dedup_width_ratio: 0.08    # 原始总宽度和各初步组宽度的最大相对差异。
   det_crop_dedup_keep_count: 1    # 每类相似文字组保留数量。
+  second_det_box_merge:
+    enabled: true    # 合并第二次 DET 中互为唯一候选的两个碎框。
+    min_vertical_overlap_ratio: 0.45    # 上下重叠占较矮投影框高度的最低比例。
+    max_horizontal_gap_ratio: 1.5    # 左右间距最多为较高投影框高度的倍数。
+    max_horizontal_overlap_ratio: 0.20    # 左右重叠占较窄投影框宽度的最高比例。
   text_det_limit_side_len: 1280    # 文字检测前的图片尺寸限制；配合下方 max，长边最多按 1280 像素处理。
   text_det_limit_type: max    # 图片尺寸限制方式；max 表示限制最长边。
   text_det_thresh: 0.4    # det模型判定文字像素的阈值；降低后更容易保留较弱的文字区域。 初始0.25

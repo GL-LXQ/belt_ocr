@@ -1345,6 +1345,32 @@ def save_two_stage_diagnostics(
                 )
         return
 
+    # 保存第二次 DET 合并前后框及原框对应关系。
+    if event["stage"] == "second_detection_box_merge":
+        image_index = event["image_index"]
+        directory = output_directory / items[image_index]["result_directory"]
+        information = diagnostics[image_index]["two_stage_det"]
+        record = information["crops"][event["crop_index"]]
+        record["raw_boxes"] = [polygon.tolist() for polygon in event["raw_polygons"]]
+        record["boxes"] = [polygon.tolist() for polygon in event["polygons"]]
+        record["source_box_indices"] = event["source_box_indices"]
+        record["second_det_raw_box_count"] = len(event["raw_polygons"])
+        record["second_det_merged_box_count"] = len(event["polygons"])
+        record["box_count"] = len(event["polygons"])
+
+        # 分别绘制原始框和实际送入裁剪的框。
+        raw_image_path = str(Path(record["detection_image"]).with_name("raw_det_result.png"))
+        record["raw_detection_image"] = raw_image_path.replace("\\", "/")
+        for polygons, image_path in (
+            (event["raw_polygons"], record["raw_detection_image"]),
+            (event["polygons"], record["detection_image"]),
+        ):
+            canvas = read_image(directory / record["input_image"])
+            for polygon in polygons:
+                cv2.polylines(canvas, [polygon.astype(np.int32)], True, (0, 0, 255), 1)
+            write_image(directory / image_path, canvas)
+        return
+
     # 将批内去重汇总和各候选的选择依据保存到对应原图。
     if event["stage"] == "detection_crop_deduplication":
         summary = {
@@ -1536,6 +1562,7 @@ def execute_debug_cycle(
             "detection_pass_input", "detection_pass",
             "detection_crop_plan", "detection_final",
             "detection_crop_deduplication",
+            "second_detection_box_merge",
         }:
             save_two_stage_diagnostics(
                 event, items, diagnostics, engine.backend._detection, output_directory

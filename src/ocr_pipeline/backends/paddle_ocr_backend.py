@@ -14,6 +14,7 @@ import numpy as np
 
 from ..config import OCRConfig
 from ..group_orientation import determine_group_orientation
+from ..second_detection_box_merge import merge_second_detection_boxes
 from ..second_detection_image import prepare_second_detection_image
 from ..types import OCRLine, TextOrientationUnknownError
 
@@ -114,6 +115,7 @@ class PaddleOCRBackend:
         self._det_crop_dedup_enabled = configuration.det_crop_dedup_enabled
         self._det_crop_dedup_width_ratio = configuration.det_crop_dedup_width_ratio
         self._det_crop_dedup_keep_count = configuration.det_crop_dedup_keep_count
+        self._second_det_box_merge = configuration.second_det_box_merge
 
     @staticmethod
     def _payload_from_result(result: Any) -> dict:
@@ -766,6 +768,7 @@ class PaddleOCRBackend:
 
             # 按保留的横向裁剪组独立准备第二次 DET 输入。
             candidates = []
+            raw_box_count = 0
             for crop in plan["crops"]:
                 if retained is not None and (
                     cycle_image_index, crop["crop_index"]
@@ -794,6 +797,23 @@ class PaddleOCRBackend:
                     },
                 )[0]
 
+                # 只在当前第二次 DET 输入内合并左右碎框。
+                raw_polygons = crop_polygons
+                raw_box_count += len(raw_polygons)
+                source_indices = []
+                crop_polygons = merge_second_detection_boxes(raw_polygons, self._second_det_box_merge, source_indices)
+
+                # 交付合并前后坐标及原框来源。
+                if diagnostic_callback is not None:
+                    diagnostic_callback({
+                        "stage": "second_detection_box_merge",
+                        "image_index": cycle_image_index,
+                        "crop_index": crop["crop_index"],
+                        "raw_polygons": raw_polygons,
+                        "polygons": crop_polygons,
+                        "source_box_indices": source_indices,
+                    })
+
                 # 将第二次四边形还原到当前原始增强图坐标。
                 for box_index, polygon in enumerate(crop_polygons):
                     restored_polygon = cv2.transform(polygon[None], inverse_transform)[0]
@@ -805,6 +825,7 @@ class PaddleOCRBackend:
                     candidates.append({
                         "crop_index": crop["crop_index"],
                         "box_index": box_index,
+                        "source_box_indices": source_indices[box_index],
                         "original_polygon": polygon,
                         "text_image": text_image,
                         "polygon": restored_polygon,
@@ -831,6 +852,7 @@ class PaddleOCRBackend:
                             "polygon": polygon.tolist(),
                             "crop_index": candidate["crop_index"],
                             "box_index": candidate["box_index"],
+                            "source_box_indices": candidate["source_box_indices"],
                         })
 
             # 在本图最终文字裁剪完成后、诊断保存前记录边界。
@@ -844,7 +866,9 @@ class PaddleOCRBackend:
                     "image_index": cycle_image_index,
                     "summary": {
                         "status": "success",
-                        "raw_box_count": len(candidates),
+                        "raw_box_count": raw_box_count,
+                        "second_det_raw_box_count": raw_box_count,
+                        "second_det_merged_box_count": len(candidates),
                         "box_count": len(final_boxes),
                         "deduplication_applied": False,
                         "deduplication_note": "第二次 DET 框按原规则汇总，不做框级去重",

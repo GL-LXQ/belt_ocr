@@ -301,3 +301,47 @@ def test_zero_frame_fallback_uses_direction_from_other_frame(create_backend):
     )
     assert len(results) == 2
     assert all(len(lines) == 1 for lines in results)
+
+
+@pytest.mark.parametrize("direction", [0, 180])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_second_pass_merging_preserves_rec_inputs_coordinates_and_sources(create_backend, direction, enabled):
+    merge_configuration = {
+        "enabled": enabled,
+    }
+    backend, detection, recognition, _ = create_backend(second_det_box_merge=merge_configuration)
+    polygons = [create_polygon(10, 110, 210, 230), create_polygon(135, 300, 210, 230)]
+    detection.predict.side_effect = [
+        [{"dt_polys": create_direction_polygons(direction)}],
+        [{"dt_polys": polygons}],
+    ]
+    image = np.arange(80 * 600 * 3, dtype=np.uint8).reshape(80, 600, 3)
+    events = []
+    results = backend.predict_cycle([image], diagnostic_callback=events.append)
+
+    # 实际 REC 输入只包含最终框裁出的图片。
+    expected_polygons = [create_polygon(10, 300, 210, 230)] if enabled else polygons
+    if not enabled and direction == 180:
+        expected_polygons = list(reversed(expected_polygons))
+    crop_input = detection.predict.call_args_list[1].kwargs["input"][0]
+    rec_inputs = recognition.predict.call_args.kwargs["input"]
+    assert len(rec_inputs) == len(expected_polygons)
+    assert len(results[0]) == len(expected_polygons)
+    for actual, polygon in zip(rec_inputs, expected_polygons):
+        np.testing.assert_array_equal(actual, backend._crop_polygon(crop_input, polygon))
+
+    # 原图坐标使用原有逆变换，诊断保留两个碎框的来源。
+    merge_event = next(event for event in events if event["stage"] == "second_detection_box_merge")
+    assert merge_event["source_box_indices"] == ([[0, 1]] if enabled else [[0], [1]])
+    final_event = next(event for event in events if event["stage"] == "detection_final")
+    assert final_event["summary"]["second_det_raw_box_count"] == 2
+    assert final_event["summary"]["second_det_merged_box_count"] == len(expected_polygons)
+    input_event = next(event for event in events if event["stage"] == "detection_pass_input"
+                       and event["pass_name"] == "second")
+    inverse = np.asarray(input_event["preprocessing"]["inverse_transform"])
+    for actual, polygon in zip(final_event["summary"]["final_boxes"], expected_polygons):
+        restored = cv2.transform(polygon[None], inverse)[0]
+        if direction == 180:
+            restored = restored[[2, 3, 0, 1]]
+        np.testing.assert_array_equal(actual["polygon"], restored)
+        assert actual["source_box_indices"] == ([0, 1] if enabled else [actual["box_index"]])
