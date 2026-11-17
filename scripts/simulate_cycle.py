@@ -30,18 +30,26 @@ from src.models import FrequencyMeasurement, RuntimeEvent
 from src.repo.machine_repo import MachineRepo
 from src.repo.cycle_record_repo import CycleRecordRepo
 from src.service.cycle_record_service import CycleRecordService
+from src.service.machine_service import MachineService
 from src.text_recognizer import TextRecognizer
 from src.async_utils import run_blocking_operation
+from src.capture_schedule import CaptureScheduleStep
 
 
 def load_camera_frames(
-    image_directory: Path, camera_serial: str
+    image_directory: Path,
+    camera_serial: str,
+    camera_region: tuple[int, int, int, int],
+    *,
+    input_is_roi: bool = False,
 ) -> tuple[CameraFrame, ...]:
     """将测试图片解码为连续编号的 Mono8 相机帧。
 
     Args:
         image_directory: 当前场景的 BMP 或 JPG 图片目录。
         camera_serial: 所选机器绑定的相机序列号。
+        camera_region: 所选机器数据库中的 X、Y、宽、高。
+        input_is_roi: 输入已由相机裁剪时直接使用原像素。
 
     Returns:
         返回示例：
@@ -61,6 +69,15 @@ def load_camera_frames(
         image_numpy = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
         if image_numpy is None:
             raise ValueError(f"测试图片无法读取：{image_path}")
+
+        # 全幅输入按该机器区域裁剪，已裁剪输入保持原样。
+        if not input_is_roi:
+            offset_x, offset_y, region_width, region_height = camera_region
+            if offset_x + region_width > image_numpy.shape[1] or offset_y + region_height > image_numpy.shape[0]:
+                raise ValueError(f"测试图片尺寸不足以覆盖该机器 ROI：{image_path}")
+            image_numpy = image_numpy[offset_y:offset_y + region_height, offset_x:offset_x + region_width]
+
+        # 使用实际区域尺寸封装 Mono8 像素。
         height, width = image_numpy.shape
         frames.append(CameraFrame(
             camera_serial=camera_serial,
@@ -110,6 +127,40 @@ class SimulatedCameraSdk:
                 None  # 开始取流调用已完成
         """
         pass
+
+    def prepare_capture_schedule(self, schedule: tuple[CaptureScheduleStep, ...]) -> dict[str, float]:
+        """接收首档配置，模拟送帧不按该帧率计时。
+
+        Args:
+            schedule: 本次监测的不可变时间表。
+
+        Returns:
+            首档目标帧率。
+        """
+        return {
+            "fps": schedule[0].fps,
+        }
+
+    def apply_capture_step(
+        self,
+        step: CaptureScheduleStep,
+        previous_step: CaptureScheduleStep | None = None,
+        *,
+        step_number: int,
+    ) -> dict[str, float]:
+        """回传切档目标值，模拟送帧速度保持不变。
+
+        Args:
+            step: 本档目标参数。
+            previous_step: 上一档参数。
+            step_number: 本档编号。
+
+        Returns:
+            本档目标帧率。
+        """
+        return {
+            "fps": step.fps,
+        }
 
     def read_frame(
         self, stop_requested: threading.Event, timeout_ms: int
@@ -170,11 +221,12 @@ class SimulatedCameraSdk:
         return image_data.tobytes()
 
 
-async def run_cycle_simulation(scenario: str) -> dict:
+async def run_cycle_simulation(scenario: str, *, input_is_roi: bool = False) -> dict:
     """按正式事件顺序识别测试图片并保存一轮周期结果。
 
     Args:
         scenario: normal 或 review 测试场景。
+        input_is_roi: 输入已裁剪时跳过按数据库 ROI 裁剪。
 
     Returns:
         返回示例：
@@ -219,8 +271,20 @@ async def run_cycle_simulation(scenario: str) -> dict:
             machine_name=machine_row["machine_name"],
             camera_serial=machine_row["camera_serial"],
             frequency_meter_serial=machine_row["frequency_meter_serial"],
+            camera_region=(
+                machine_row["roi_x"],
+                machine_row["roi_y"],
+                machine_row["roi_width"],
+                machine_row["roi_height"],
+            ),
+            capture_schedule=MachineService.parse_machine_capture_schedule(machine_row),
         )
-        frames = load_camera_frames(image_directory, machine_config.camera_serial)
+        frames = load_camera_frames(
+            image_directory,
+            machine_config.camera_serial,
+            machine_config.camera_region,
+            input_is_roi=input_is_roi,
+        )
 
         # 待复核场景只使用首张会产生复核原因的测试图。
         if scenario == "review":
@@ -301,7 +365,7 @@ async def run_cycle_simulation(scenario: str) -> dict:
         # 为本次单机模拟创建采集专用线程池。
         capture_executor = ThreadPoolExecutor(max_workers=1)
 
-        # 创建模拟相机、频率适配器和共用同一事件队列的周期处理器。
+        # 模拟相机按图片顺序送帧，不按时间表改变送帧速度。
         camera = Camera(
             machine_id=machine_config.machine_id,
             machine_name=machine_config.machine_name,
@@ -319,7 +383,7 @@ async def run_cycle_simulation(scenario: str) -> dict:
             config,
             camera,
             frequency_adapter,
-            TextRecognizer(),
+            TextRecognizer(PROJECT_DIRECTORY / "config"),
             database,
             publish_event,
             notify_progress,
@@ -472,8 +536,9 @@ def run_simulation_cli() -> None:
     """
     argument_parser = argparse.ArgumentParser(description="使用真实 OCR 模拟一轮周期")
     argument_parser.add_argument("scenario", choices=("normal", "review"))
+    argument_parser.add_argument("--input-is-roi", action="store_true", help="输入已裁剪，跳过数据库单机 ROI 裁剪")
     arguments = argument_parser.parse_args()
-    result = asyncio.run(run_cycle_simulation(arguments.scenario))
+    result = asyncio.run(run_cycle_simulation(arguments.scenario, input_is_roi=arguments.input_is_roi))
     print(f"周期编号：{result['cycle_id']}")
     print(f"机器编号：{result['machine_id']}")
     print(f"OCR 结果：{result['recognized_lines']}")

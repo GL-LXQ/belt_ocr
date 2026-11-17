@@ -37,7 +37,9 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
     },
   })
   // 解析统一 JSON 响应，格式错误时提示后端异常。
-  let result: Envelope<T> & { data: T & { field?: string } }
+  let result: Envelope<T> & {
+    data: T & { field?: string; errors?: { field: string; message: string }[] }
+  }
   try {
     result = await response.json()
   } catch {
@@ -47,12 +49,12 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
     )
   }
   // 将 HTTP 或业务失败转换为保留字段位置的接口错误。
-  if (!response.ok || !result.success)
-    throw new ApiError(
-      result.message || `请求失败（${response.status}）`,
-      response.status,
-      result.data?.field,
-    )
+  if (!response.ok || !result.success) {
+    // 兼容业务字段错误和请求模型的字段错误列表。
+    const issue = result.data?.errors?.[0]
+    const field = (result.data?.field || issue?.field)?.replace(/^body\./, '')
+    throw new ApiError(result.message || `请求失败（${response.status}）`, response.status, field)
+  }
   return result.data
 }
 /** 使用鉴权读取图片，调用方负责释放对象地址。Args: 路径、取消信号。Returns: 图片 Blob。 */

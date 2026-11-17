@@ -120,7 +120,10 @@ def create_app(
                 database_path = machine_service.machine_repo.database_path
 
             # 发布数据库服务，注入的服务保持原实例。
-            application.state.machine_service = machine_service or MachineService(MachineRepo(database_path))
+            application.state.machine_service = machine_service or MachineService(
+                MachineRepo(database_path),
+                configuration_directory,
+            )
             application.state.cycle_record_service = cycle_record_service or CycleRecordService(
                 CycleRecordRepo(database_path)
             )

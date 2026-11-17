@@ -17,7 +17,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError as RoundTripYamlError
 from ruamel.yaml.representer import SafeRepresenter
 
-from src.ocr_pipeline.config import DiagnosticsConfig, ROIConfig
+from src.ocr_pipeline.config import DiagnosticsConfig
 from src.camera.hikrobot_sdk import MVS_BINDING_RELATIVE_PATH
 
 from src.config_util import (
@@ -41,10 +41,6 @@ EDITABLE_SECTIONS = {
     "capture_qualified_frame_count": "camera",
     "capture_timeout_ms": "camera",
     "mvs_development_directory": "camera",
-    "roi.x": "roi",
-    "roi.y": "roi",
-    "roi.w": "roi",
-    "roi.h": "roi",
     "diagnostics.enabled": "diagnostics",
     "camera_exposure_time_us": "camera",
     "camera_gain": "camera",
@@ -64,7 +60,6 @@ EDITABLE_SECTIONS = {
 INTEGER_FIELDS = {
     "capture_qualified_frame_count",
     "capture_timeout_ms",
-    "roi.x", "roi.y", "roi.w", "roi.h",
     "modbus_baudrate", "modbus_unit_id", "ocr_result_timeout_ms", "max_cycle_open_ms",
 }
 TEXT_FIELDS = {"camera_line_selector", "camera_line_mode", "camera_line_source", "modbus_serial_port"}
@@ -112,7 +107,7 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
         settings: 公共运行参数。
 
     Returns:
-        页面配置副本，独立段落字段使用 roi.x 等带段落名的键。
+        页面配置副本，诊断字段使用 diagnostics.enabled 键。
     """
     # 从原始段落取出 SDK 路径。
     settings = deepcopy(settings)
@@ -128,7 +123,7 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
         "capture_timeout_ms",
     ):
         settings.setdefault(name, AppConfig.__dataclass_fields__[name].default)
-    for section_name, model in (("roi", ROIConfig), ("diagnostics", DiagnosticsConfig)):
+    for section_name, model in (("diagnostics", DiagnosticsConfig),):
         section = document.get(section_name) or {}
         for name, definition in model.model_fields.items():
             key = f"{section_name}.{name}"
@@ -278,7 +273,7 @@ class ConfigurationService:
                     )
 
             # 将独立段落的字段写回对应 YAML 段落。
-            if section_name in ("roi", "diagnostics"):
+            if section_name == "diagnostics":
                 document[section_name] = deepcopy(document.get(section_name) or {})
                 document[section_name][name.split(".")[1]] = deepcopy(value)
                 continue
@@ -296,13 +291,11 @@ class ConfigurationService:
         if "io_machine_channels" in draft:
             self.merge_channel_mapping(document, draft["io_machine_channels"], machines)
 
-        # 校验独立段落，并检查必填 ROI 可以直接作为相机区域。
-        section_models = (("roi", ROIConfig), ("diagnostics", DiagnosticsConfig))
+        # 校验系统页面允许编辑的诊断段落。
+        section_models = (("diagnostics", DiagnosticsConfig),)
         for section_name, model in section_models:
             try:
-                validated_section = model.model_validate(document.get(section_name) or {})
-                if section_name == "roi":
-                    validated_section.get_camera_region()
+                model.model_validate(document.get(section_name) or {})
             except ValidationError as error:
                 detail = error.errors()[0]
                 field_name = str(detail["loc"][0]) if detail["loc"] else "w"
@@ -312,7 +305,7 @@ class ConfigurationService:
                 ) from error
 
             except ValueError as error:
-                raise ConfigurationServiceError(str(error), f"{section_name}.w") from error
+                raise ConfigurationServiceError(str(error), f"{section_name}.enabled") from error
 
         # 校验合并后的完整运行配置。
         try:

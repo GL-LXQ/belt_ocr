@@ -14,7 +14,6 @@ from src.logging_config import format_exception_traceback, summarize_log_reason
 from src.camera.camera import Camera, CaptureTask
 from src.config_util import MachineConfig, AppConfig
 from src.frequency_adapter import FrequencyAdapter
-from src.capture_schedule import CaptureScheduleStep
 from src.frame_screening import FrameScreeningContext, FrameScreeningWorker
 from src.evidence_storage import (
     EvidenceWriteError,
@@ -90,7 +89,6 @@ class MachineRuntime:
         notify_cycle_finished: Callable[[Cycle], None] | None = None,
         frame_screening_worker: FrameScreeningWorker | None = None,
         is_system_stopping: Callable[[], bool] | None = None,
-        capture_schedule_provider: Callable[[], tuple[CaptureScheduleStep, ...]] | None = None,
     ) -> None:
         """初始化单台机器运行时及其业务依赖。
 
@@ -114,7 +112,6 @@ class MachineRuntime:
                 online、offline 或 fault。
             frame_screening_worker: 本机独立的后台初筛工作线程。
             is_system_stopping: 可选系统停止状态查询，用于取消未完成的周期耗时统计。
-            capture_schedule_provider: 每轮创建前读取最新时间表，返回不可修改的快照。
 
         Returns:
             返回示例：
@@ -133,9 +130,6 @@ class MachineRuntime:
         self.frame_screening_worker = frame_screening_worker
         self.database = database
         self.publish_event = publish_event
-
-        # 保存本机每轮读取拍摄时间表的入口。
-        self.capture_schedule_provider = capture_schedule_provider
 
         # 保存界面通知回调。
         self.notify_camera_state = notify_camera_state
@@ -556,10 +550,8 @@ class MachineRuntime:
         if not can_start:
             return
 
-        # 读取本轮使用的拍摄时间表。
-        capture_schedule = ()
-        if self.capture_schedule_provider is not None:
-            capture_schedule = await run_blocking_operation(self.capture_schedule_provider)
+        # 复用本次监测启动时加载的拍摄时间表。
+        capture_schedule = self.machine_config.capture_schedule
 
         # 创建新周期前完成上一周期尚未输出的就绪统计。
         self.log_cycle_ready_duration()

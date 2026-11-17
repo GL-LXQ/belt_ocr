@@ -24,10 +24,15 @@ const wrappers: VueWrapper[] = []
 const requests: URL[] = []
 const writeText = vi.fn()
 const machine: Machine = {
+  schedule: [{ after_ms: 0, fps: 10 }],
   id: 1,
   machine_name: '一号皮带机',
   camera_serial: 'CAM-1',
   frequency_meter_serial: 'FM-1',
+  roi_x: 0,
+  roi_y: 436,
+  roi_width: 1280,
+  roi_height: 192,
   enabled: true,
   remark: '',
 }

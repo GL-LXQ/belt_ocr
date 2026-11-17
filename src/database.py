@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 
 def initialize_database_schema(database_path, machine_repo=None) -> None:
-    """创建统一数据库的全部表、索引和触发器。
+    """在同一事务中创建或升级统一数据库的表、索引和触发器。
 
     Args:
         database_path: 统一 SQLite 数据库路径。
@@ -31,14 +31,28 @@ def initialize_database_schema(database_path, machine_repo=None) -> None:
     database_path.parent.mkdir(parents=True, exist_ok=True)
     machine_repository = machine_repo or MachineRepo(database_path)
     abnormal_event_repository = AbnormalEventRepo(database_path)
-    with closing(sqlite3.connect(database_path, timeout=3)) as connection:
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("PRAGMA synchronous=FULL")
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            machine_repository.create_table(connection)
-            CycleRecordRepo.initialize_schema(connection)
-            abnormal_event_repository.initialize_schema(connection)
+    # 首次并发切换 WAL 时，仅在三秒内重试真实锁冲突。
+    retry_deadline = time.monotonic() + 3
+    while True:
+        try:
+            with closing(sqlite3.connect(database_path, timeout=3)) as connection:
+                connection.execute("PRAGMA journal_mode=WAL")
+                connection.execute("PRAGMA synchronous=FULL")
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    # 在当前事务中创建或幂等升级机器配置表。
+                    machine_repository.create_table(connection)
+
+                    # 初始化周期记录与异常事件结构。
+                    CycleRecordRepo.initialize_schema(connection)
+                    abnormal_event_repository.initialize_schema(connection)
+            return
+        except sqlite3.OperationalError as error:
+            if not is_sqlite_busy_error(error) or time.monotonic() >= retry_deadline:
+                raise
+
+            # 关闭本次连接后等待另一初始化事务完成。
+            time.sleep(0.05)
 
 
 class Database:

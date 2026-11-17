@@ -1,5 +1,7 @@
 """验证 OCR Worker 故障入库、通知和整体停止，不加载模型或连接硬件。"""
 
+from tests.machine_schedule_helpers import save_machine_schedule
+
 import asyncio
 import sqlite3
 import time
@@ -39,7 +41,7 @@ def ocr_environment(tmp_path, monkeypatch):
     repository = MachineRepo(configuration.database_path)
     for number in range(1, 4):
         machine_id = repository.insert(f"测试机器{number}", f"CAM{number}", f"FREQ{number}")
-        repository.save_capture_schedule(machine_id, [{
+        save_machine_schedule(repository, machine_id, [{
             "after_ms": 0,
             "fps": 100,
         }])

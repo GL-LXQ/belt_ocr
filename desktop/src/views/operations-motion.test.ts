@@ -31,10 +31,15 @@ const DialogHarness = defineComponent({
 })
 const mountedPages: VueWrapper[] = []
 const machine: Machine = {
+  schedule: [{ after_ms: 0, fps: 10 }],
   id: 1,
   machine_name: '一号机',
   camera_serial: 'CAM-1',
   frequency_meter_serial: 'FREQ-1',
+  roi_x: 0,
+  roi_y: 436,
+  roi_width: 1280,
+  roi_height: 192,
   enabled: true,
   remark: '',
 }
@@ -320,6 +325,7 @@ describe('真实操作状态与轻量动效', () => {
     const wrapper = mountPage(MachinesView)
     await flushPromises()
     await getButton(wrapper, '编辑').trigger('click')
+    await flushPromises()
     const save = createDeferred<unknown>()
     vi.mocked(api).mockImplementationOnce(() => save.promise)
     await wrapper.get('.machine-editor-form').trigger('submit')
@@ -329,7 +335,7 @@ describe('真实操作状态与轻量动效', () => {
     save.resolve({ machine_id: 1 })
     await flushPromises()
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
-    expect(wrapper.get('.el-alert--success').text()).toBe('机器配置已保存。')
+    expect(wrapper.get('.el-alert--success').text()).toBe('机器配置已保存，下次启动监测时生效。')
 
     // 删除请求不复用上次保存成功的提示，失败仍保留确认窗口。
     await getButton(wrapper, '移除').trigger('click')
@@ -364,12 +370,16 @@ describe('保存后的读取生命周期', () => {
     const save = createDeferred<unknown>()
     vi.mocked(api).mockImplementation(async (path, options) => {
       if (options?.method === 'POST') return save.promise
+      if (path === '/machines/defaults')
+        return { roi_x: 0, roi_y: 436, roi_width: 1280, roi_height: 192 }
       if (path === '/machines') return { machines: [{ ...machine }] }
       return { settings: structuredClone(settings), revision: 'revision-1' }
     })
     const wrapper = mountPage(MachinesView)
     await flushPromises()
     await getButton(wrapper, '添加机器').trigger('click')
+    await flushPromises()
+    await wrapper.get('[aria-label="第1档帧率"]').setValue('10')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(vi.mocked(api).mock.calls.some(([, options]) => options?.method === 'POST')).toBe(true)

@@ -48,13 +48,19 @@ class MachineInput(BaseModel):
     frequency_meter_serial: str = Field(min_length=1, max_length=200)
     enabled: StrictBool = True
     remark: str | None = Field(default=None, max_length=2000)
+    roi_x: int | None = Field(default=None, strict=True)
+    roi_y: int | None = Field(default=None, strict=True)
+    roi_width: int | None = Field(default=None, strict=True)
+    roi_height: int | None = Field(default=None, strict=True)
+    schedule: list[dict[str, JsonValue]] | None = None
 
-
-class CaptureScheduleInput(BaseModel):
-    """保存指定机器的完整拍摄时间表，业务层执行档位校验。"""
-
-    model_config = ConfigDict(extra="forbid")
-    schedule: list[dict[str, JsonValue]]
+    @field_validator("schedule")
+    @classmethod
+    def validate_schedule_presence(cls, value: list[dict[str, JsonValue]] | None) -> list[dict[str, JsonValue]]:
+        """拒绝显式提交空值，省略时间表时保留原配置。"""
+        if value is None:
+            raise ValueError("拍摄时间表不能为 null。")
+        return value
 
 
 class ReviewItem(BaseModel):
@@ -117,6 +123,11 @@ class RuntimeMachine(BaseModel):
     camera_serial: str
     frequency_meter_serial: str
     enabled: bool
+    roi_x: int = 0
+    roi_y: int = 436
+    roi_width: int = 1280
+    roi_height: int = 192
+    schedule: list[dict[str, JsonValue]] = Field(default_factory=list)
     remark: str = ""
     created_at: str | None = None
     updated_at: str | None = None

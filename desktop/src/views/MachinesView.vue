@@ -1,9 +1,24 @@
 <script setup lang="ts">
-import { computed, onActivated, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
+import {
+  computed,
+  nextTick,
+  onActivated,
+  onDeactivated,
+  onMounted,
+  reactive,
+  ref,
+  watch,
+} from 'vue'
 import type { DropdownInstance } from 'element-plus'
 import { Plus, EditPen, Delete, ArrowDown } from '@element-plus/icons-vue'
 import { api, ApiError, errorText } from '../lib/api'
-import type { Machine } from '../lib/types'
+import type {
+  CaptureScheduleDraft,
+  CaptureScheduleStep,
+  Configuration,
+  Machine,
+  MachineRegion,
+} from '../lib/types'
 import { formatDate } from '../lib/format'
 import { useRequest } from '../composables/useRequest'
 import { runtime } from '../composables/useRuntime'
@@ -43,8 +58,25 @@ watch(enabledMenuId, (machineId) => {
 const enabledSavingId = ref<number | null>(null)
 const enabledError = ref('')
 const deleting = ref<Machine | null>(null)
-const scheduleMachine = ref<Machine | null>(null)
-type MachineDraft = Omit<Machine, 'id' | 'created_at' | 'updated_at'>
+const defaultsLoading = ref(false)
+const defaultsError = ref('')
+const defaultsRequest = useRequest<MachineRegion>()
+const captureSettingsRequest = useRequest<{ settings: Configuration }>()
+const captureTimeoutMs = ref<number | null>(null)
+const regionFields = [
+  { key: 'roi_x', label: 'X', minimum: 0 },
+  { key: 'roi_y', label: 'Y', minimum: 0 },
+  { key: 'roi_width', label: '宽度', minimum: 1 },
+  { key: 'roi_height', label: '高度', minimum: 1 },
+] as const
+type MachineDraft = Omit<
+  Machine,
+  'id' | 'created_at' | 'updated_at' | 'schedule' | keyof MachineRegion
+> & {
+  [Key in keyof MachineRegion]: number | null
+} & {
+  schedule: CaptureScheduleDraft[]
+}
 const drafts = reactive<Record<string, MachineDraft>>({
   new: {
     machine_name: '',
@@ -52,6 +84,11 @@ const drafts = reactive<Record<string, MachineDraft>>({
     frequency_meter_serial: '',
     enabled: true,
     remark: '',
+    roi_x: null,
+    roi_y: null,
+    roi_width: null,
+    roi_height: null,
+    schedule: [{ after_ms: 0, fps: '' }],
   },
 })
 const draft = computed(() => drafts[String(editingId.value ?? 'new')])
@@ -66,6 +103,13 @@ const editingMachine = computed(() =>
  */
 function formatMachineDate(value: string | undefined) {
   return formatDate(value ? `${value.replace(' ', 'T')}Z` : undefined)
+}
+
+/** 将各档时间和帧率整理为机器列表摘要。 */
+function formatCaptureSchedule(schedule: CaptureScheduleStep[]) {
+  return schedule.length
+    ? `${schedule.map((step) => `${step.after_ms}ms: ${step.fps}`).join(' → ')} FPS`
+    : '未配置'
 }
 /**
  * 刷新机器列表并保留编辑草稿。
@@ -120,9 +164,9 @@ async function toggleMachineEnabled(machine: Machine) {
  * Args: machine: 已选机器，省略表示新建。
  * Returns: 无；editor 打开并保留该机器的草稿。
  */
-function editMachine(machine?: Machine) {
+async function editMachine(machine?: Machine) {
   // 选择已有草稿，首次编辑时从已保存记录复制。
-  if (saving.value) return
+  if (saving.value || locked.value || defaultsLoading.value) return
   editingId.value = machine?.id ?? null
   const key = String(editingId.value ?? 'new')
   if (machine && !drafts[key])
@@ -132,20 +176,120 @@ function editMachine(machine?: Machine) {
       frequency_meter_serial: machine.frequency_meter_serial,
       enabled: machine.enabled,
       remark: machine.remark,
+      roi_x: machine.roi_x,
+      roi_y: machine.roi_y,
+      roi_width: machine.roi_width,
+      roi_height: machine.roi_height,
+      schedule: machine.schedule.length
+        ? machine.schedule.map((step) => ({ after_ms: step.after_ms, fps: step.fps }))
+        : [{ after_ms: 0, fps: '' }],
     }
   // 清除上次错误并打开编辑表单。
   formError.value = ''
   errorField.value = ''
+  defaultsError.value = ''
   editor.value = true
+
+  // 读取本机时间表，新建草稿同时读取尚未填写的默认区域。
+  await Promise.all([
+    loadCaptureSettings(),
+    !machine && regionFields.some((field) => drafts.new![field.key] === null)
+      ? loadMachineDefaults()
+      : Promise.resolve(),
+  ])
 }
+
+/** 读取采集时限，时间表直接使用机器列表中的独立草稿。 */
+async function loadCaptureSettings() {
+  const configuration = await captureSettingsRequest.run(
+    (signal) => api<{ settings: Configuration }>('/configuration', { signal }),
+    true,
+  )
+  if (configuration) captureTimeoutMs.value = Number(configuration.settings.capture_timeout_ms)
+}
+
+/** 读取新建默认区域，失败时保留草稿并允许重试。 */
+async function loadMachineDefaults() {
+  if (defaultsLoading.value || locked.value) return
+  defaultsLoading.value = true
+  defaultsError.value = ''
+  try {
+    const region = await defaultsRequest.run((signal) =>
+      api<MachineRegion>('/machines/defaults', { signal }),
+    )
+    if (region) {
+      for (const field of regionFields) {
+        if (drafts.new![field.key] === null) drafts.new![field.key] = region[field.key]
+      }
+    } else defaultsError.value = defaultsRequest.error.value || '无法读取默认识别区域。'
+  } finally {
+    defaultsLoading.value = false
+  }
+}
+/** 校验完整拍摄时间表，失败时定位首个错误输入。 */
+function validateMachineSchedule() {
+  // 检查时间表的首档、时间顺序和帧率，并定位具体输入。
+  const schedule = draft.value!.schedule
+  let scheduleError = schedule.length ? '' : '请至少配置一档拍摄参数。'
+  let scheduleField = 'schedule'
+  for (const [index, step] of schedule.entries()) {
+    const previous = schedule[index - 1]
+    if (step.after_ms === '' || !Number.isSafeInteger(step.after_ms) || step.after_ms < 0)
+      scheduleError = `第 ${index + 1} 档生效时间必须是非负整数毫秒。`
+    else if (index === 0 && step.after_ms !== 0) scheduleError = '第一档生效时间必须是 0 毫秒。'
+    else if (previous && step.after_ms <= Number(previous.after_ms))
+      scheduleError = `第 ${index + 1} 档生效时间必须晚于上一档。`
+    if (scheduleError) {
+      scheduleField = `schedule.${index}.after_ms`
+      break
+    }
+    if (step.fps === '' || !Number.isFinite(step.fps) || step.fps <= 0)
+      scheduleError = `第 ${index + 1} 档帧率必须是大于零的有限数值。`
+    else if (previous && step.fps < Number(previous.fps))
+      scheduleError = `第 ${index + 1} 档帧率不能低于上一档。`
+    if (scheduleError) {
+      scheduleField = `schedule.${index}.fps`
+      break
+    }
+  }
+  if (scheduleError) {
+    errorField.value = scheduleField
+    formError.value = scheduleError
+    document.getElementById(`machine-${scheduleField}`)?.focus()
+    return false
+  }
+  return true
+}
+
 /**
  * 提交当前机器草稿并刷新列表。
  * Args: 无。
  * Returns: Promise<void>；成功关闭表单，失败保留草稿。
  */
 async function saveMachine() {
+  // 保存前检查完整的整数区域，并定位首个错误字段。
+  if (
+    saving.value ||
+    locked.value ||
+    defaultsLoading.value ||
+    captureSettingsRequest.loading.value ||
+    captureSettingsRequest.error.value
+  )
+    return
+  for (const field of regionFields) {
+    const value = draft.value![field.key]
+    if (value === null || !Number.isSafeInteger(value) || value < field.minimum) {
+      errorField.value = field.key
+      formError.value = `${field.label}必须是${field.minimum === 0 ? '非负' : '正'}整数。`
+      document.getElementById(`machine-${field.key}`)?.focus()
+      return
+    }
+  }
+
+  // 时间表校验通过后再提交整份配置。
+  if (!validateMachineSchedule()) return
+
   // 记录本次编辑对象并禁用重复提交。
-  if (saving.value) return
   const id = editingId.value
   saving.value = true
   notice.value = ''
@@ -166,15 +310,25 @@ async function saveMachine() {
         frequency_meter_serial: '',
         enabled: true,
         remark: '',
+        roi_x: null,
+        roi_y: null,
+        roi_width: null,
+        roi_height: null,
+        schedule: [{ after_ms: 0, fps: '' }],
       }
     // 关闭编辑器，显示保存结果并刷新列表。
     editor.value = false
-    notice.value = id === null ? '机器已添加，请在系统配置中检查 DI 通道绑定。' : '机器配置已保存。'
+    notice.value =
+      id === null
+        ? '机器已添加，请在系统配置中检查 DI 通道绑定。'
+        : '机器配置已保存，下次启动监测时生效。'
     await load()
   } catch (failure) {
     // 保留未保存的草稿，并定位服务端返回的错误字段。
     formError.value = errorText(failure)
     errorField.value = failure instanceof ApiError ? failure.field || '' : ''
+    await nextTick()
+    document.getElementById(`machine-${errorField.value}`)?.focus()
   } finally {
     saving.value = false
   }
@@ -210,7 +364,6 @@ onDeactivated(() => {
   enabledMenuId.value = null
   editor.value = false
   deleting.value = null
-  scheduleMachine.value = null
 })
 watch(locked, (isLocked) => {
   if (isLocked) enabledMenuId.value = null
@@ -278,6 +431,17 @@ onActivated(() => {
           min-width="160"
           show-overflow-tooltip
         />
+        <ElTableColumn label="识别区域" min-width="230">
+          <template #default="{ row: machine }">
+            ({{ machine.roi_x }}, {{ machine.roi_y }}) · {{ machine.roi_width }} ×
+            {{ machine.roi_height }} px
+          </template>
+        </ElTableColumn>
+        <ElTableColumn label="拍摄时间表" min-width="250" show-overflow-tooltip>
+          <template #default="{ row: machine }">{{
+            formatCaptureSchedule(machine.schedule)
+          }}</template>
+        </ElTableColumn>
         <ElTableColumn label="更新时间" min-width="180" class-name="machine-updated">
           <template #default="{ row: machine }">{{
             formatMachineDate(machine.updated_at)
@@ -332,17 +496,9 @@ onActivated(() => {
             </ElDropdown>
           </template>
         </ElTableColumn>
-        <ElTableColumn label="操作" width="285" fixed="right" align="center">
+        <ElTableColumn label="操作" width="170" fixed="right" align="center">
           <template #default="{ row: machine }">
             <div class="inline-actions">
-              <ElButton
-                text
-                type="primary"
-                :disabled="saving"
-                :aria-label="`配置 ${machine.machine_name} 的拍摄时间表`"
-                @click="scheduleMachine = machine"
-                >拍摄时间表</ElButton
-              >
               <ElButton
                 text
                 type="primary"
@@ -371,16 +527,9 @@ onActivated(() => {
         </ElTableColumn>
       </ElTable>
     </section>
-    <CaptureScheduleEditor
-      v-if="scheduleMachine"
-      :key="scheduleMachine.id"
-      :machine="scheduleMachine"
-      @close="scheduleMachine = null"
-      @saved="notice = $event"
-    />
     <ElDialog
       :model-value="editor"
-      :title="editingId === null ? '添加机器' : '编辑机器'"
+      :title="editingMachine ? `编辑 ${editingMachine.machine_name}` : '添加机器'"
       class="machine-editor-dialog"
       width="560"
       append-to-body
@@ -396,13 +545,12 @@ onActivated(() => {
       :show-close="!saving"
       @update:model-value="!saving && (editor = $event)"
     >
-      <p class="dialog-description">填写机器与设备的绑定信息。关闭后，未保存的草稿仍会保留。</p>
       <ElForm
         v-if="draft"
         class="machine-editor-form"
         :model="draft"
         label-position="top"
-        :disabled="saving"
+        :disabled="saving || locked || defaultsLoading"
         :aria-busy="saving"
         @submit.prevent="saveMachine"
       >
@@ -434,6 +582,65 @@ onActivated(() => {
             :aria-invalid="errorField === 'camera_serial'"
           />
         </ElFormItem>
+        <fieldset class="machine-region" aria-label="相机识别区域">
+          <legend>相机识别区域</legend>
+          <div class="machine-region-fields">
+            <ElFormItem
+              v-for="field in regionFields"
+              :key="field.key"
+              :label="field.label"
+              :for="`machine-${field.key}`"
+              required
+              :error="errorField === field.key ? formError : ''"
+            >
+              <ElInput
+                :id="`machine-${field.key}`"
+                :model-value="String(draft[field.key] ?? '')"
+                type="number"
+                step="1"
+                :min="field.minimum"
+                required
+                :aria-label="field.label"
+                :aria-invalid="errorField === field.key"
+                @update:model-value="draft[field.key] = $event === '' ? null : Number($event)"
+              >
+                <template #suffix>px</template>
+              </ElInput>
+            </ElFormItem>
+          </div>
+          <ElAlert v-if="defaultsError" type="error" :closable="false" :title="defaultsError" />
+          <ElButton v-if="defaultsError" :loading="defaultsLoading" @click="loadMachineDefaults">
+            重新读取默认区域
+          </ElButton>
+        </fieldset>
+        <fieldset class="machine-schedule" aria-label="拍摄时间表">
+          <legend>拍摄时间表</legend>
+          <p v-if="captureSettingsRequest.loading.value" role="status">正在读取采集时限…</p>
+          <ElAlert
+            v-if="captureSettingsRequest.error.value"
+            type="error"
+            :closable="false"
+            :title="captureSettingsRequest.error.value"
+          />
+          <ElButton
+            v-if="captureSettingsRequest.error.value"
+            :disabled="saving || locked"
+            @click="loadCaptureSettings"
+            >重新读取采集时限</ElButton
+          >
+          <CaptureScheduleEditor
+            v-if="draft.schedule"
+            v-model="draft.schedule"
+            :disabled="
+              saving ||
+              locked ||
+              captureSettingsRequest.loading.value ||
+              Boolean(captureSettingsRequest.error.value)
+            "
+            :capture-timeout-ms="captureTimeoutMs"
+            :error-field="errorField"
+          />
+        </fieldset>
         <ElFormItem
           label="频率仪序列号"
           required
@@ -488,7 +695,13 @@ onActivated(() => {
             type="primary"
             :loading="saving"
             :aria-busy="saving"
-            :disabled="saving || locked"
+            :disabled="
+              saving ||
+              locked ||
+              defaultsLoading ||
+              captureSettingsRequest.loading.value ||
+              Boolean(captureSettingsRequest.error.value)
+            "
             >{{ saving ? '正在保存' : '保存机器' }}</ElButton
           >
         </div>
@@ -529,3 +742,18 @@ onActivated(() => {
     </ElDialog>
   </div>
 </template>
+
+<style scoped>
+.machine-region,
+.machine-schedule {
+  margin: 0 0 18px;
+  padding: 14px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 8px;
+}
+.machine-region-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 14px;
+}
+</style>

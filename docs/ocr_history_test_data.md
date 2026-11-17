@@ -29,7 +29,7 @@ uv run python scripts/generate_ocr_history_data.py --production --mode basic
 
 ## 生成和清理独立测试数据库
 
-不带 `--production` 时，脚本在 `runtime/ocr-history-test/` 下创建独立配置、SQLite 数据库、空证据目录和 `expected_results.json`。
+不带 `--production` 时，脚本在 `runtime/ocr-history-test/` 下创建独立配置、SQLite 数据库、空证据目录和 `expected_results.json`。新增测试机器显式保存生成配置中 `roi` 的默认值；已有机器的独立 ROI 不覆盖。旧库初始化仅补缺失区域列，迁移默认值为 `(0,436,1280,192)`，重复初始化保留已有值。`--production` 新增的机器使用项目当前 YAML 默认 ROI，测试配置中的 ROI 仅用于新建默认值和离线调试。
 
 ```powershell
 # 基础模式：400 条生产记录 + 10 条固定记录，共 410 条

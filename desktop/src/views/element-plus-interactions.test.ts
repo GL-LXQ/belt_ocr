@@ -14,10 +14,15 @@ vi.mock('../lib/api', async (importOriginal) => ({
 }))
 
 const machines: Machine[] = [1, 2].map((machineId) => ({
+  schedule: [{ after_ms: 0, fps: 10 }],
   id: machineId,
   machine_name: `${machineId} 号机器`,
   camera_serial: `CAM-${machineId}`,
   frequency_meter_serial: `FREQ-${machineId}`,
+  roi_x: 0,
+  roi_y: 436,
+  roi_width: 1280,
+  roi_height: 192,
   enabled: true,
   remark: '',
 }))
@@ -25,7 +30,12 @@ let wrapper: VueWrapper
 
 beforeEach(() => {
   runtime.value = null
-  vi.mocked(api).mockReset().mockResolvedValue({ machines })
+  vi.mocked(api)
+    .mockReset()
+    .mockImplementation(async (path) => {
+      if (path === '/configuration') return { settings: { capture_timeout_ms: 5000 } }
+      return { machines }
+    })
 })
 afterEach(() => {
   wrapper.unmount()

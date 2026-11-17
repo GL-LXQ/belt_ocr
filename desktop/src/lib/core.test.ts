@@ -86,6 +86,22 @@ describe('API 边界', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('unavailable', { status: 503 })))
     await expect(api('/state')).rejects.toBeInstanceOf(ApiError)
   })
+  it('请求模型错误列表去掉 body 前缀并定位到单机区域字段', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            success: false,
+            message: '请求参数无效。',
+            data: { errors: [{ field: 'body.roi_height', message: '必须是整数' }] },
+          }),
+          { status: 422 },
+        ),
+      ),
+    )
+    await expect(api('/machines/1')).rejects.toMatchObject({ field: 'roi_height', status: 422 })
+  })
   it('图片鉴权保留在请求头且可取消', async () => {
     const fetch = vi.fn().mockResolvedValue(new Response(new Blob(['image'])))
     vi.stubGlobal('fetch', fetch)
@@ -149,7 +165,9 @@ describe('周期展示隔离', () => {
     },
   )
   it('找不到新周期时不退回旧结果', () => {
-    expect(getCurrentOrLatestCycle(snapshot(), { ...machine, active_cycle_id: 'missing' })).toBeUndefined()
+    expect(
+      getCurrentOrLatestCycle(snapshot(), { ...machine, active_cycle_id: 'missing' }),
+    ).toBeUndefined()
   })
 })
 describe('请求竞态', () => {

@@ -3,11 +3,22 @@
 import logging
 import sqlite3
 from dataclasses import asdict
+from pathlib import Path
+
+import yaml
+from pydantic import ValidationError
 
 from src.capture_schedule import CaptureScheduleStep, parse_capture_schedule
+from src.config_util import load_default_camera_region
+from src.ocr_pipeline.config import ROIConfig
 from src.logging_config import summarize_log_reason
 from src.repo.machine_repo import MachineRepo
-from src.exceptions import MachineDuplicateFieldError, MachineRequiredFieldError, MachineServiceError
+from src.exceptions import (
+    MachineDuplicateFieldError,
+    MachineRequiredFieldError,
+    MachineServiceError,
+    MachineValidationError,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -16,17 +27,70 @@ logger = logging.getLogger(__name__)
 class MachineService:
     """处理机器新增、修改、删除与列表读取。"""
 
-    def __init__(self, machine_repo: MachineRepo):
+    def __init__(self, machine_repo: MachineRepo, configuration_directory: Path | None = None):
         """保存机器数据访问对象。
 
         Args:
             machine_repo: 负责机器表读写的 Repo。
+            configuration_directory: 新建机器默认区域所在的当前配置目录。
 
         Returns:
             返回示例：
                 None  # 完成机器业务服务初始化
         """
         self.machine_repo = machine_repo
+        self.configuration_directory = (
+            configuration_directory or Path(__file__).resolve().parents[2] / "config"
+        ).resolve()
+
+    def get_machine_defaults(self) -> dict[str, int]:
+        """读取当前 YAML 中的新建机器默认区域。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            包含 roi_x、roi_y、roi_width、roi_height 的默认值。
+        """
+        # 每次读取当前文件，不覆盖任何已有机器。
+        try:
+            camera_region = load_default_camera_region(self.configuration_directory)
+        except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError) as error:
+            raise MachineServiceError(f"无法读取新建机器默认 ROI：{error}") from error
+        return {
+            "roi_x": camera_region[0],
+            "roi_y": camera_region[1],
+            "roi_width": camera_region[2],
+            "roi_height": camera_region[3],
+        }
+
+    @staticmethod
+    def prepare_machine_roi(roi_settings: dict) -> tuple[int, int, int, int]:
+        """校验完整的单机区域，不连接现场相机。
+
+        Args:
+            roi_settings: 本次提交的四个机器区域字段。
+
+        Returns:
+            可写入数据库的 X、Y、宽、高；非法输入携带错误字段。
+        """
+        # 缺少任一项或提交空值时拒绝保存。
+        field_names = {
+            "x": "roi_x",
+            "y": "roi_y",
+            "w": "roi_width",
+            "h": "roi_height",
+        }
+        settings = {name: roi_settings.get(field) for name, field in field_names.items()}
+        try:
+            region = ROIConfig.model_validate(settings)
+        except ValidationError as error:
+            detail = error.errors()[0]
+            field = field_names[str(detail["loc"][0])]
+            raise MachineValidationError(field, f"相机识别区域无效：{detail['msg']}") from error
+
+        # 返回原始整数坐标，硬件限制在相机连接时校验。
+        return region.get_camera_region()
 
     @staticmethod
     def prepare_machine_fields(
@@ -75,6 +139,9 @@ class MachineService:
         frequency_meter_serial: str,
         enabled: bool = True,
         remark: str | None = None,
+        *,
+        roi_settings: dict | None = None,
+        schedule: list[dict] | None = None,
     ) -> dict[str, int]:
         """新增机器并返回业务数据，重复字段或数据库故障抛出异常。
 
@@ -84,6 +151,8 @@ class MachineService:
             frequency_meter_serial: 提交的必填频率仪序列号。
             enabled: 是否启用，默认启用。
             remark: 机器备注，无备注时为 None。
+            roi_settings: 完整区域；省略时读取当前 YAML 默认值。
+            schedule: 完整时间表；省略时保持未配置状态。
 
         Returns:
             返回示例：
@@ -98,6 +167,12 @@ class MachineService:
             frequency_meter_serial,
         )
 
+        # 新建机器显式保存当前默认值或完整提交的区域。
+        camera_region = self.prepare_machine_roi(self.get_machine_defaults() if roi_settings is None else roi_settings)
+
+        # 在写入机器前校验并整理时间表。
+        normalized_schedule = None if schedule is None else self.prepare_capture_schedule(schedule)
+
         try:
             # 查询表单中的重复字段，新增时不需要排除任何记录。
             duplicate_field = self.machine_repo.find_duplicate_field(
@@ -111,7 +186,15 @@ class MachineService:
                 raise MachineDuplicateFieldError(duplicate_field)
 
             # 无重复字段时保存机器并取得编号。
-            machine_id = self.machine_repo.insert(machine_name, camera_serial, frequency_meter_serial, enabled, remark)
+            machine_id = self.machine_repo.insert(
+                machine_name,
+                camera_serial,
+                frequency_meter_serial,
+                enabled,
+                remark,
+                camera_region=camera_region,
+                schedule=normalized_schedule,
+            )
         except sqlite3.Error as error:
             # 记录数据库故障详情。
             logger.exception("机器保存失败，原因：%s", summarize_log_reason(error))
@@ -132,6 +215,9 @@ class MachineService:
         frequency_meter_serial: str,
         enabled: bool = True,
         remark: str | None = None,
+        *,
+        roi_settings: dict | None = None,
+        schedule: list[dict] | None = None,
     ) -> dict[str, int]:
         """修改机器并返回业务数据，重复字段或数据库故障抛出异常。
 
@@ -142,6 +228,8 @@ class MachineService:
             frequency_meter_serial: 提交的必填频率仪序列号。
             enabled: 是否启用。
             remark: 机器备注，无备注时为 None。
+            roi_settings: 完整区域；省略时保留该机器已有值。
+            schedule: 完整时间表；省略时保留该机器已有时间表。
 
         Returns:
             返回示例：
@@ -155,6 +243,12 @@ class MachineService:
             camera_serial,
             frequency_meter_serial,
         )
+
+        # 修改其他字段时不从 YAML 回填已有机器区域。
+        camera_region = None if roi_settings is None else self.prepare_machine_roi(roi_settings)
+
+        # 在更新任何机器字段前校验完整时间表。
+        normalized_schedule = None if schedule is None else self.prepare_capture_schedule(schedule)
 
         try:
             # 查重时排除正在编辑的机器，原样保留自身字段不算重复。
@@ -170,7 +264,18 @@ class MachineService:
                 raise MachineDuplicateFieldError(duplicate_field)
 
             # 无重复字段时更新机器记录。
-            self.machine_repo.update(machine_id, machine_name, camera_serial, frequency_meter_serial, enabled, remark)
+            changed_rows = self.machine_repo.update(
+                machine_id,
+                machine_name,
+                camera_serial,
+                frequency_meter_serial,
+                enabled,
+                remark,
+                camera_region=camera_region,
+                schedule=normalized_schedule,
+            )
+            if not changed_rows:
+                raise MachineServiceError("机器不存在或已删除。")
         except sqlite3.Error as error:
             # 记录数据库故障详情。
             logger.exception("机器保存失败 machine_id=%s，原因：%s", machine_id, summarize_log_reason(error))
@@ -203,92 +308,38 @@ class MachineService:
             # 抛出可直接展示的业务提示。
             raise MachineServiceError("机器删除失败。") from error
 
-    def get_capture_schedule(self, machine_id: int) -> dict:
-        """读取指定机器的拍摄时间表。
+    @staticmethod
+    def parse_machine_capture_schedule(machine: dict) -> tuple[CaptureScheduleStep, ...]:
+        """校验机器记录中的时间表并生成本次监测快照。
 
         Args:
-            machine_id: 未删除的机器编号。
+            machine: 包含 id、machine_name、schedule 的机器记录。
 
         Returns:
-            机器身份和时间表；不存在或数据库失败时抛出业务异常。
+            不可变的档位元组；配置非法时提示具体机器。
         """
         try:
-            schedule_record = self.machine_repo.get_capture_schedule(machine_id)
-        except sqlite3.Error as error:
-            raise MachineServiceError("拍摄时间表读取失败。") from error
-        if schedule_record is None:
-            raise MachineServiceError("机器不存在或已删除。")
+            return parse_capture_schedule(machine["schedule"])
+        except ValueError as error:
+            raise MachineServiceError(
+                f"机器 {machine['machine_name']}（{machine['id']}）的拍摄时间表无效：{error}"
+            ) from error
 
-        # 从旧时间表中移除已经停用的曝光字段。
-        for step in schedule_record["schedule"]:
-            step.pop("exposure_time_us", None)
-        return schedule_record
-
-    def save_capture_schedule(self, machine_id: int, schedule: list[dict]) -> dict:
-        """校验并保存整张时间表，监测中的当前周期不受影响。
+    @staticmethod
+    def prepare_capture_schedule(schedule: list[dict]) -> list[dict]:
+        """校验时间表并移除已停用的曝光字段。
 
         Args:
-            machine_id: 未删除的机器编号。
-            schedule: 页面提交的生效时间和帧率列表。
+            schedule: 页面提交的完整时间表。
 
         Returns:
-            已保存的 machine_id 和规范化 schedule；非法输入不写入数据库。
+            只含生效时间和帧率的档位列表；非法输入携带 schedule 字段名。
         """
-        # 检查页面提交的完整时间表。
         try:
             steps = parse_capture_schedule(schedule)
         except ValueError as error:
-            raise MachineServiceError(str(error)) from error
-
-        # 将档位整理为可保存的字段。
-        normalized_schedule = [asdict(step) for step in steps]
-
-        # 保存完整时间表。
-        try:
-            changed_rows = self.machine_repo.save_capture_schedule(machine_id, normalized_schedule)
-        except sqlite3.Error as error:
-            raise MachineServiceError("拍摄时间表保存失败。") from error
-        if not changed_rows:
-            raise MachineServiceError("机器不存在或已删除。")
-        return {
-            "machine_id": machine_id,
-            "schedule": normalized_schedule,
-        }
-
-    def load_capture_schedule(self, machine_id: int) -> tuple[CaptureScheduleStep, ...]:
-        """读取并校验监测使用的独立时间表快照。
-
-        Args:
-            machine_id: 已启用或准备采集的机器编号。
-
-        Returns:
-            不可修改的档位元组；缺少或非法配置时提示具体机器。
-        """
-        schedule_record = self.get_capture_schedule(machine_id)
-        try:
-            return parse_capture_schedule(schedule_record["schedule"])
-        except ValueError as error:
-            machine_name = schedule_record["machine_name"]
-            raise MachineServiceError(f"机器 {machine_name}（{machine_id}）的拍摄时间表无效：{error}") from error
-
-    def validate_enabled_capture_schedules(self) -> None:
-        """检查所有启用机器是否有合法的拍摄时间表。
-
-        Args:
-            无外部参数。
-
-        Returns:
-            无返回值；时间表缺失、非法或数据库读取失败时抛出业务异常。
-        """
-        # 读取需要启动监测的机器。
-        try:
-            enabled_machines = self.machine_repo.list_enabled()
-        except sqlite3.Error as error:
-            raise MachineServiceError("启用机器配置读取失败。") from error
-
-        # 逐台检查启用机器的时间表。
-        for machine in enabled_machines:
-            self.load_capture_schedule(machine["id"])
+            raise MachineValidationError("schedule", str(error)) from error
+        return [asdict(step) for step in steps]
 
     def list_machines(self) -> dict[str, list[dict]]:
         """按编号读取全部机器信息。

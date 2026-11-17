@@ -152,6 +152,14 @@ async def test_simulation_counts_evidence_using_loaded_scenario_format(
         "machine_name": "机器1",
         "camera_serial": "camera-1",
         "frequency_meter_serial": "frequency-1",
+        "roi_x": 0,
+        "roi_y": 436,
+        "roi_width": 1280,
+        "roi_height": 192,
+        "schedule": [{
+            "after_ms": 0,
+            "fps": 20,
+        }],
     }]
     monkeypatch.setattr(
         simulation_module, "MachineRepo", Mock(return_value=machine_repository)
@@ -175,6 +183,10 @@ async def test_simulation_counts_evidence_using_loaded_scenario_format(
     assert result["evidence_image_format"] == image_format
     assert result["evidence_count"] == 1
     assert machine_factory.call_args.args[1].evidence_image_format == image_format
+    snapshot = machine_factory.call_args.args[0].capture_schedule
+    assert len(snapshot) == 1
+    assert snapshot[0].after_ms == 0
+    assert snapshot[0].fps == 20
     load_configuration.assert_called_once()
 
 
@@ -204,4 +216,4 @@ def test_simulation_cli_displays_saved_format_and_evidence_count(
     output = capsys.readouterr().out
     assert f"证据格式：{image_format.upper()}" in output
     assert "证据数量：2" in output
-    run_simulation.assert_awaited_once_with("normal")
+    run_simulation.assert_awaited_once_with("normal", input_is_roi=False)

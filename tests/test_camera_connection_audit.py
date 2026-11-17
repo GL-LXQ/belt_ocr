@@ -1,3 +1,4 @@
+from tests.machine_schedule_helpers import save_machine_schedule
 import asyncio
 import logging
 import sqlite3
@@ -266,7 +267,7 @@ def camera_environment(tmp_path, monkeypatch):
     repository = MachineRepo(configuration.database_path)
     for number in range(1, 5):
         machine_id = repository.insert(f"测试机器{number}", f"CAM{number}", f"FREQ{number}")
-        repository.save_capture_schedule(machine_id, [{
+        save_machine_schedule(repository, machine_id, [{
             "after_ms": 0,
             "fps": 100,
             "exposure_time_us": 80,
@@ -287,7 +288,7 @@ async def test_missing_machine_schedule_rejects_monitoring_before_opening_device
     """任一启用机器缺少时间表时，指出机器并拒绝整个监测启动。"""
     configuration, camera_sdk = camera_environment
     repository = MachineRepo(configuration.database_path)
-    repository.save_capture_schedule(2, [])
+    save_machine_schedule(repository, 2, [])
     runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
     try:
         with pytest.raises(MachineServiceError, match="测试机器2.*拍摄时间表"):
@@ -313,12 +314,25 @@ async def test_three_machines_use_capture_schedules_for_frame_rate(camera_enviro
         capture_timeout_ms=5300,
         camera_timeout_ms=75,
     )
-    MachineRepo(configuration.database_path).soft_delete(4)
+    repository = MachineRepo(configuration.database_path)
+    repository.soft_delete(4)
+    regions = ((0, 436, 1280, 192), (160, 200, 640, 400), (0, 0, 1280, 1024))
+    for machine_id, region in enumerate(regions, start=1):
+        repository.update(
+            machine_id,
+            f"测试机器{machine_id}",
+            f"CAM{machine_id}",
+            f"FREQ{machine_id}",
+            True,
+            None,
+            camera_region=region,
+        )
     runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
     try:
         # 启动真实运行流程，检查每台相机的 SDK 入参。
         await runtime.start()
         assert camera_sdk.opened_serials == ["CAM1", "CAM2", "CAM3"]
+        assert [camera_sdk.opened_parameters[f"CAM{number}"]["image_region"] for number in (1, 2, 3)] == list(regions)
         for parameters in camera_sdk.opened_parameters.values():
             assert "frame_rate_enabled" not in parameters
             assert "frame_rate_fps" not in parameters
@@ -537,7 +551,10 @@ async def test_camera_history_and_state_survive_handling_snapshots_and_restart(
         ) as client:
             response = await client.get(
                 "/abnormal-events",
-                params={"machine_id": "2", "handling_status": "pending"},
+                params={
+                    "machine_id": "2",
+                    "handling_status": "pending",
+                },
             )
             event_page = response.json()["data"]
             assert response.status_code == 200 and event_page["total"] == 1

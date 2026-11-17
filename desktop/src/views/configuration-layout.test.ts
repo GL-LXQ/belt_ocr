@@ -34,18 +34,28 @@ const settings: Configuration = {
 }
 const machines: Machine[] = [
   {
+    schedule: [{ after_ms: 0, fps: 10 }],
     id: 1,
     machine_name: '一号机 · 连续生产线采集位置',
     camera_serial: 'CAM-1',
     frequency_meter_serial: 'FREQ-1',
+    roi_x: 0,
+    roi_y: 436,
+    roi_width: 1280,
+    roi_height: 192,
     enabled: true,
     remark: '',
   },
   {
+    schedule: [{ after_ms: 0, fps: 10 }],
     id: 2,
     machine_name: '二号机',
     camera_serial: 'CAM-2',
     frequency_meter_serial: 'FREQ-2',
+    roi_x: 0,
+    roi_y: 436,
+    roi_width: 1280,
+    roi_height: 192,
     enabled: true,
     remark: '',
   },
@@ -87,13 +97,12 @@ describe('系统配置分区布局', () => {
 
     // 参数按通栏卡片分组，所有卡片共用一个保存表单。
     const sections = wrapper.findAll('section.configuration-section')
-    expect(wrapper.findAll('.panel')).toHaveLength(10)
+    expect(wrapper.findAll('.panel')).toHaveLength(9)
     expect(wrapper.findAll('form')).toHaveLength(1)
     expect(wrapper.find('.parameter-card, .configuration-card-content').exists()).toBe(false)
     expect(wrapper.get('.configuration-channels h2').text()).toBe('机器与 DI 通道')
-    expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(8)
+    expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(7)
     expect(sections.map((section) => section.get('h2').text())).toEqual([
-      '图像识别区域',
       'IO 通信',
       '频率采集',
       '识别与周期',
@@ -103,7 +112,7 @@ describe('系统配置分区布局', () => {
       '设备环境',
     ])
     expect(sections.slice(0, 4).map((section) => section.findAll('.el-form-item').length)).toEqual([
-      4, 3, 2, 4,
+      3, 2, 4, 5,
     ])
     for (const section of sections) {
       expect(section.element.firstElementChild?.classList.contains('configuration-heading')).toBe(
@@ -116,12 +125,12 @@ describe('系统配置分区布局', () => {
       expect(label.text()).not.toBe('')
       expect(wrapper.find('[id="' + label.attributes('for') + '"]').exists()).toBe(true)
     }
-    expect(wrapper.findAll('.config-icon')).toHaveLength(8)
+    expect(wrapper.findAll('.config-icon')).toHaveLength(7)
     expect(wrapper.find('.config-icon button').exists()).toBe(false)
     expect(wrapper.get('[aria-label="设备环境"] h2').text()).toBe('设备环境')
 
     // 频率上下限相邻且保留各自的输入标签，增益不添加未经确认的单位。
-    expect(sections[2]!.findAll('input').map((input) => input.attributes('id'))).toEqual([
+    expect(sections[1]!.findAll('input').map((input) => input.attributes('id'))).toEqual([
       'minimum_frequency_hz',
       'maximum_frequency_hz',
     ])
@@ -193,14 +202,8 @@ describe('系统配置分区布局', () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
 
-    // 识别区域仅保留四个必填参数。
-    const regionCard = wrapper.get('[aria-label="图像识别区域"]')
-    expect(regionCard.element.firstElementChild?.className).toBe('configuration-heading')
-    expect(regionCard.find('.configuration-controls').exists()).toBe(false)
-    const regionFields = regionCard.get('.configuration-fields')
-    expect(
-      regionFields.findAll('.el-form-item__label').map((field) => field.attributes('for')),
-    ).toEqual(['roi.x', 'roi.y', 'roi.w', 'roi.h'])
+    // 系统页不再包含单机识别区域卡片。
+    expect(wrapper.find('[aria-label="图像识别区域"]').exists()).toBe(false)
 
     // 证据格式和诊断模式放在首行，处理期限保留在下方。
     const recognitionCard = wrapper.get('[aria-label="识别与周期"]')

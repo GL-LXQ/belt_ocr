@@ -3,15 +3,30 @@ export interface Envelope<T> {
   data: T
   message: string
 }
-export interface Machine {
+export interface MachineRegion {
+  roi_x: number
+  roi_y: number
+  roi_width: number
+  roi_height: number
+}
+export interface Machine extends MachineRegion {
   id: number
   machine_name: string
   camera_serial: string
   frequency_meter_serial: string
   enabled: boolean
   remark: string
+  schedule: CaptureScheduleStep[]
   created_at?: string
   updated_at?: string
+}
+export interface CaptureScheduleStep {
+  after_ms: number
+  fps: number
+}
+export interface CaptureScheduleDraft {
+  after_ms: number | ''
+  fps: number | ''
 }
 export interface RuntimeMachine {
   id: string

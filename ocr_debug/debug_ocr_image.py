@@ -309,7 +309,7 @@ def create_engine(
     """加载现有 OCR 配置并创建可复用的 OCR 引擎。
 
     Args:
-        config_path: 可选统一配置文件路径，默认使用 config/config.yaml。
+        config_path: 可选 YAML 路径，ROI 为默认调试区域，不自动读取数据库单机配置。
         backend: 可选 OCR 后端替身，测试时用于避免加载真实模型。
 
     Returns:
@@ -612,7 +612,7 @@ def prepare_debug_image(
             "elapsed_ms": read_elapsed_ms,
         })
 
-        # 已裁剪图片直接使用，旧全幅图片继续按配置裁剪。
+        # 已裁剪图片直接使用，旧全幅图片按 YAML 默认调试区域裁剪。
         failure_stage = "ROI裁剪"
         prepare_started_at = perf_counter()
         prepared_roi = prepare_roi(image, engine.config.roi, input_is_roi=input_is_roi)

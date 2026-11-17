@@ -36,10 +36,15 @@ const RoutedHarness = defineComponent({
 const wrappers: VueWrapper[] = []
 const requests: { url: URL; options: RequestInit }[] = []
 const machine: Machine = {
+  schedule: [{ after_ms: 0, fps: 10 }],
   id: 1,
   machine_name: '一号皮带机',
   camera_serial: 'CAM-1',
   frequency_meter_serial: 'FM-1',
+  roi_x: 0,
+  roi_y: 436,
+  roi_width: 1280,
+  roi_height: 192,
   enabled: true,
   remark: '',
 }
@@ -285,8 +290,8 @@ describe('异常事件人工处理', () => {
     // 新目标读取未完成时离页，迟到结果不能重新打开详情。
     const delayed = createDeferredResponse()
     const defaultRespond = respond
-    respond = (url, options) => url.pathname === '/api/v1/abnormal-events/32'
-      ? delayed.promise : defaultRespond(url, options)
+    respond = (url, options) =>
+      url.pathname === '/api/v1/abnormal-events/32' ? delayed.promise : defaultRespond(url, options)
     await router.push('/abnormal?event_id=32')
     await flushPromises()
     await router.push('/other')
@@ -481,13 +486,9 @@ describe('异常事件人工处理', () => {
       .trigger('click')
     await flushPromises()
     expect(listRequests().at(-1)!.url.searchParams.has('handling_status')).toBe(false)
-    expect(findSelect(wrapper, 'select[aria-label="处理状态"]').props('modelValue')).toBe(
-      '__all__',
-    )
+    expect(findSelect(wrapper, 'select[aria-label="处理状态"]').props('modelValue')).toBe('__all__')
     expect(
-      findSelect(wrapper, 'select[aria-label="处理状态"]')
-        .get('.el-select__placeholder')
-        .text(),
+      findSelect(wrapper, 'select[aria-label="处理状态"]').get('.el-select__placeholder').text(),
     ).toBe('全部状态')
     expect(wrapper.findAll('tbody tr')).toHaveLength(2)
   })

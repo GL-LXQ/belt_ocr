@@ -149,15 +149,7 @@ const configurationCards = [
   ...previewGroups.map((group) => ({ type: 'preview' as const, group })),
   parameterCards[0]!,
 ]
-// ROI 坐标共用数字输入与异常值处理。
-const regionFields: ConfigField[] = [
-  { key: 'roi.x', label: '起始 X 坐标', type: 'number' },
-  { key: 'roi.y', label: '起始 Y 坐标', type: 'number' },
-  { key: 'roi.w', label: '区域宽度', type: 'number' },
-  { key: 'roi.h', label: '区域高度', type: 'number' },
-]
 const editable = new Set([
-  ...regionFields.map((field) => field.key),
   'mvs_development_directory',
   ...groups.flatMap((group) => group.fields.map((field) => field.key)),
   'io_machine_channels',
@@ -414,45 +406,6 @@ onActivated(() => {
         @submit.prevent="submit()"
       >
         <div class="configuration-sections">
-          <section
-            class="panel configuration-section configuration-region"
-            aria-label="图像识别区域"
-          >
-            <div class="configuration-heading">
-              <ElIcon class="config-icon config-icon-purple" :size="19"><Camera /></ElIcon>
-              <h2>图像识别区域</h2>
-            </div>
-            <!-- 四个区域参数始终可编辑。 -->
-            <div class="configuration-fields">
-              <ElFormItem
-                v-for="field in regionFields"
-                :key="field.key"
-                :label="field.label"
-                :for="field.key"
-                :error="
-                  fieldError === field.key
-                    ? error
-                    : invalidFields.find((item) => item.field === field.key)?.message
-                "
-              >
-                <ElInput
-                  :id="field.key"
-                  :model-value="String(draft[field.key] ?? '')"
-                  :type="invalidFields.some((item) => item.field === field.key) ? 'text' : 'number'"
-                  step="1"
-                  required
-                  :min="field.key === 'roi.w' || field.key === 'roi.h' ? 1 : 0"
-                  :aria-invalid="
-                    fieldError === field.key ||
-                    invalidFields.some((item) => item.field === field.key)
-                  "
-                  @update:model-value="updateField(field, $event)"
-                >
-                  <template #suffix>px</template>
-                </ElInput>
-              </ElFormItem>
-            </div>
-          </section>
           <section
             v-for="card in configurationCards"
             :key="card.group.name"

@@ -7,11 +7,17 @@ from typing import Annotated
 from fastapi import APIRouter, Path as ApiPath, Request
 from pydantic import JsonValue
 
-from src.api.models import ApiResult, CaptureScheduleInput, MachineInput
+from src.api.models import ApiResult, MachineInput
 from src.api.responses import make_response
 from src.result import Result
 from src.service.machine_service import MachineService
-from src.exceptions import MachineDuplicateFieldError, MachineRequiredFieldError, MachineServiceError
+from src.config_util import MACHINE_ROI_FIELDS
+from src.exceptions import (
+    MachineDuplicateFieldError,
+    MachineRequiredFieldError,
+    MachineServiceError,
+    MachineValidationError,
+)
 
 
 def save_machine_configuration(
@@ -35,7 +41,12 @@ def save_machine_configuration(
             message="",  # 操作提示
         )
     """
-    # 将完整机器字段传给对应的保存入口。
+    # 保留未提交与显式空值的区别。
+    roi_settings = {
+        name: getattr(machine_input, name) for name in MACHINE_ROI_FIELDS if name in machine_input.model_fields_set
+    }
+
+    # 将机器身份与本次区域修改交给服务校验。
     try:
         if machine_id is None:
             machine_data = machine_service.create_machine(
@@ -44,6 +55,8 @@ def save_machine_configuration(
                 machine_input.frequency_meter_serial,
                 machine_input.enabled,
                 machine_input.remark,
+                roi_settings=roi_settings or None,
+                schedule=machine_input.schedule,
             )
         else:
             machine_data = machine_service.update_machine(
@@ -53,9 +66,11 @@ def save_machine_configuration(
                 machine_input.frequency_meter_serial,
                 machine_input.enabled,
                 machine_input.remark,
+                roi_settings=roi_settings or None,
+                schedule=machine_input.schedule,
             )
         return Result.ok(machine_data)
-    except (MachineRequiredFieldError, MachineDuplicateFieldError) as error:
+    except (MachineRequiredFieldError, MachineDuplicateFieldError, MachineValidationError) as error:
         return Result.error(str(error), data={"field": error.field})
     except MachineServiceError as error:
         return Result.error(str(error))
@@ -72,45 +87,18 @@ def create_machine_router() -> APIRouter:
     """
     router = APIRouter()
 
-    @router.get("/machines/{machine_id}/frame-rate-schedule", response_model=ApiResult[JsonValue])
-    async def get_capture_schedule(machine_id: Annotated[int, ApiPath(ge=1, le=2**63 - 1)], request: Request):
-        """读取单台机器的拍摄时间表。
+    @router.get("/machines/defaults", response_model=ApiResult[JsonValue])
+    async def get_machine_defaults(request: Request):
+        """读取新建机器默认区域。
 
         Args:
-            machine_id: 机器编号。
             request: 当前已认证请求。
 
         Returns:
-            机器身份和时间表，未配置时 schedule 为空。
+            当前 YAML 默认区域，不修改已有机器。
         """
         try:
-            data = await asyncio.to_thread(request.app.state.machine_service.get_capture_schedule, machine_id)
-            return make_response(Result.ok(data))
-        except MachineServiceError as error:
-            return make_response(Result.error(str(error)))
-
-    @router.put("/machines/{machine_id}/frame-rate-schedule", response_model=ApiResult[JsonValue])
-    async def save_capture_schedule(
-        machine_id: Annotated[int, ApiPath(ge=1, le=2**63 - 1)],
-        schedule_input: CaptureScheduleInput,
-        request: Request,
-    ):
-        """允许监测期间保存时间表，下一轮采集读取新配置。
-
-        Args:
-            machine_id: 机器编号。
-            schedule_input: 完整时间表。
-            request: 当前已认证请求。
-
-        Returns:
-            已保存的时间表；非法输入保留原配置。
-        """
-        try:
-            data = await asyncio.to_thread(
-                request.app.state.machine_service.save_capture_schedule,
-                machine_id,
-                schedule_input.schedule,
-            )
+            data = await asyncio.to_thread(request.app.state.machine_service.get_machine_defaults)
             return make_response(Result.ok(data))
         except MachineServiceError as error:
             return make_response(Result.error(str(error)))

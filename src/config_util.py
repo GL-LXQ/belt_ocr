@@ -6,9 +6,29 @@ from pathlib import Path
 
 import yaml
 from src.exceptions import ConfigurationValidationError
+from src.capture_schedule import CaptureScheduleStep
 
 
 DEFAULT_QUALIFIED_FRAME_COUNT = 24
+DEFAULT_CAMERA_REGION = (0, 436, 1280, 192)
+MACHINE_ROI_FIELDS = ("roi_x", "roi_y", "roi_width", "roi_height")
+
+
+def load_default_camera_region(configuration_directory: Path) -> tuple[int, int, int, int]:
+    """读取新建机器和离线调试使用的默认相机区域。
+
+    Args:
+        configuration_directory: 当前应用使用的配置目录。
+
+    Returns:
+        通过基本范围校验的 X、Y、宽、高。
+    """
+    from src.ocr_pipeline.config import ROIConfig
+
+    # 只读取当前配置目录中的默认区域。
+    with (configuration_directory / "config.yaml").open(encoding="utf-8") as config_file:
+        document = yaml.safe_load(config_file) or {}
+    return ROIConfig.model_validate(document.get("roi") or {}).get_camera_region()
 
 
 @dataclass(frozen=True)
@@ -152,6 +172,8 @@ class MachineConfig:
     camera_line_mode: str | None = None  # 相机线路模式
     camera_line_source: str | None = None  # 相机线路信号源
     camera_strobe_enabled: bool | None = None  # 是否启用相机频闪输出
+    camera_region: tuple[int, int, int, int] = DEFAULT_CAMERA_REGION  # 本机数据库区域的运行快照
+    capture_schedule: tuple[CaptureScheduleStep, ...] = ()  # 本次监测共用的不可变拍摄时间表
 
 
 @dataclass(frozen=True)

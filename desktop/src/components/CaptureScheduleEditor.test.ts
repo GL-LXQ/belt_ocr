@@ -1,165 +1,88 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
-import { api, ApiError } from '../lib/api'
-import type { Machine } from '../lib/types'
+import { afterEach, describe, expect, it } from 'vitest'
+import { mount, type VueWrapper } from '@vue/test-utils'
+import type { CaptureScheduleDraft } from '../lib/types'
 import CaptureScheduleEditor from './CaptureScheduleEditor.vue'
 
-vi.mock('../lib/api', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../lib/api')>()),
-  api: vi.fn(),
-}))
-
-const machine: Machine = {
-  id: 1,
-  machine_name: '机器一',
-  camera_serial: 'CAM1',
-  frequency_meter_serial: 'FREQ1',
-  enabled: true,
-  remark: '',
-}
 let wrapper: VueWrapper | undefined
-let savedSchedule: { after_ms: number; fps: number; exposure_time_us?: number }[]
-let saveFailure = ''
 
-beforeEach(() => {
-  savedSchedule = [
-    { after_ms: 0, fps: 5 },
-    { after_ms: 2000, fps: 10 },
-  ]
-  saveFailure = ''
-  vi.mocked(api).mockReset()
-  vi.mocked(api).mockImplementation(async (path, options) => {
-    if (path === '/configuration') return { settings: { capture_timeout_ms: 5000 } }
-    if (options?.method === 'PUT') {
-      if (saveFailure) throw new ApiError(saveFailure, 400)
-      savedSchedule = JSON.parse(options.body as string).schedule
-    }
-    return { machine_id: 1, schedule: structuredClone(savedSchedule) }
+/** 挂载跟随父表单保存的时间表。 */
+function openEditor(steps: CaptureScheduleDraft[] = [{ after_ms: 0, fps: 5 }]) {
+  wrapper = mount(CaptureScheduleEditor, {
+    props: {
+      modelValue: steps,
+      disabled: false,
+      captureTimeoutMs: 5000,
+      errorField: '',
+      'onUpdate:modelValue': (value) => wrapper!.setProps({ modelValue: value }),
+    },
   })
-})
+  return wrapper
+}
 
 afterEach(() => wrapper?.unmount())
 
-describe('每机拍摄时间表', () => {
-  it('独立读取本机配置，保存完整时间表并提示下一轮生效', async () => {
-    wrapper = mount(CaptureScheduleEditor, {
-      props: { machine },
-      global: { stubs: { teleport: true } },
-    })
-    await flushPromises()
-    expect(wrapper.get('button[type="submit"]').text()).toBe('保存，下轮生效')
-    expect(
-      wrapper.get<HTMLInputElement>('[aria-label="第2档生效时间（毫秒）"]').element.value,
-    ).toBe('2000')
-
-    // 修改某一档后，仍提交包含首档的完整时间表。
-    await wrapper.get('[aria-label="第2档帧率"]').setValue('15')
-    await wrapper.get('form').trigger('submit')
-    await flushPromises()
-    expect(savedSchedule).toEqual([
+describe('每机拍摄时间表表单', () => {
+  it('显示已保存的档位，编辑数据交给机器表单统一提交', async () => {
+    const steps = [
       { after_ms: 0, fps: 5 },
-      { after_ms: 2000, fps: 15 },
+      { after_ms: 2000, fps: 10 },
+    ]
+    const view = openEditor(steps)
+    expect(view.get<HTMLInputElement>('[aria-label="第2档生效时间（毫秒）"]').element.value).toBe(
+      '2000',
+    )
+    await view.get('[aria-label="第2档帧率"]').setValue('15')
+    expect(steps[1]!.fps).toBe(15)
+    expect(view.find('form').exists()).toBe(false)
+    expect(view.find('button[type="submit"]').exists()).toBe(false)
+    expect(view.text()).not.toContain('曝光')
+  })
+
+  it('空表保留列名和添加入口，首档从零开始且不猜测帧率', async () => {
+    const view = openEditor([])
+    expect(view.get('table').text()).toContain('生效时间（ms）')
+    expect(view.get('table').text()).toContain('帧率（FPS）')
+    await view.get('#machine-schedule').trigger('click')
+    expect(view.get<HTMLInputElement>('[aria-label="第1档生效时间（毫秒）"]').element.value).toBe(
+      '0',
+    )
+    expect(view.get<HTMLInputElement>('[aria-label="第1档帧率"]').element.value).toBe('')
+  })
+
+  it('添加和移除档位后，父表单取得完整时间表', async () => {
+    const view = openEditor()
+    await view.get('#machine-schedule').trigger('click')
+    await view.get('[aria-label="第2档生效时间（毫秒）"]').setValue('2000')
+    await view.get('[aria-label="第2档帧率"]').setValue('10')
+    await view.get('[aria-label="移除第1档"]').trigger('click')
+    expect(view.emitted('update:modelValue')?.at(-1)?.[0]).toEqual([{ after_ms: 2000, fps: 10 }])
+  })
+
+  it('超过采集时限时显示提示，不改变所填参数', () => {
+    const view = openEditor([
+      { after_ms: 0, fps: 5 },
+      { after_ms: 6000, fps: 10 },
     ])
-    expect(wrapper.emitted('saved')?.[0]).toEqual(['机器一的拍摄时间表已保存。'])
-    expect(wrapper.emitted('close')).toHaveLength(1)
+    expect(view.text()).toContain('5000 ms 采集时限，不会执行')
+    expect(view.get<HTMLInputElement>('[aria-label="第2档生效时间（毫秒）"]').element.value).toBe(
+      '6000',
+    )
+  })
+
+  it('运行锁和保存状态统一禁用时间表输入及增删按钮', async () => {
+    const view = openEditor()
+    await view.setProps({ disabled: true })
     expect(
-      vi
-        .mocked(api)
-        .mock.calls.some(
-          ([path, options]) =>
-            path === '/machines/1/frame-rate-schedule' && options?.method === 'PUT',
-        ),
+      view.findAll('input, button').every((input) => input.attributes('disabled') !== undefined),
     ).toBe(true)
   })
 
-  it('空表保留列名和添加入口，首档不猜测现场参数', async () => {
-    savedSchedule = []
-    wrapper = mount(CaptureScheduleEditor, {
-      props: { machine },
-      global: { stubs: { teleport: true } },
-    })
-    await flushPromises()
-    expect(wrapper.get('table').text()).toContain('生效时间（ms）')
-    expect(wrapper.get('table').text()).toContain('帧率（FPS）')
-    expect(wrapper.get('table').text()).not.toContain('曝光')
-    const addButton = wrapper.findAll('button').find((button) => button.text() === '添加档位')!
-    await addButton.trigger('click')
-    expect(
-      wrapper.get<HTMLInputElement>('[aria-label="第1档生效时间（毫秒）"]').element.value,
-    ).toBe('0')
-    expect(wrapper.get<HTMLInputElement>('[aria-label="第1档帧率"]').element.value).toBe('')
-    expect(wrapper.findAll('input')).toHaveLength(2)
-  })
-
-  it('晚于安全时限的档位给出提示，允许原样保存', async () => {
-    savedSchedule[1].after_ms = 6000
-    wrapper = mount(CaptureScheduleEditor, {
-      props: { machine },
-      global: { stubs: { teleport: true } },
-    })
-    await flushPromises()
-    expect(wrapper.text()).toContain('5000 ms 采集时限，不会执行')
-    await wrapper.get('form').trigger('submit')
-    await flushPromises()
-    expect(savedSchedule[1].after_ms).toBe(6000)
-    expect(wrapper.emitted('saved')).toHaveLength(1)
-  })
-
-  it('服务端拒绝非法时间表时保留草稿和原配置', async () => {
-    wrapper = mount(CaptureScheduleEditor, {
-      props: { machine },
-      global: { stubs: { teleport: true } },
-    })
-    await flushPromises()
-    saveFailure = '第 2 档帧率不能低于上一档。'
-    await wrapper.get('[aria-label="第2档帧率"]').setValue('4')
-    await wrapper.get('form').trigger('submit')
-    await flushPromises()
-    expect(wrapper.text()).toContain(saveFailure)
-    expect(wrapper.get<HTMLInputElement>('[aria-label="第2档帧率"]').element.value).toBe('4')
-    expect(savedSchedule[1].fps).toBe(10)
-    expect(wrapper.emitted('close')).toBeUndefined()
-  })
-
-  it('读取含旧曝光字段的时间表时，仅编辑和保存时间及帧率', async () => {
-    savedSchedule = [
-      { after_ms: 0, fps: 5, exposure_time_us: 160 },
-      { after_ms: 2000, fps: 10, exposure_time_us: 80 },
-    ]
-    wrapper = mount(CaptureScheduleEditor, {
-      props: { machine },
-      global: { stubs: { teleport: true } },
-    })
-    await flushPromises()
-    expect(
-      wrapper.get<HTMLInputElement>('[aria-label="第2档生效时间（毫秒）"]').element.value,
-    ).toBe('2000')
-    expect(wrapper.get<HTMLInputElement>('[aria-label="第2档帧率"]').element.value).toBe('10')
-    expect(wrapper.findAll('input')).toHaveLength(4)
-    expect(wrapper.get('table').text()).not.toContain('曝光')
-
-    // 不要求补齐曝光，提交时移除旧曝光字段。
-    await wrapper.get('form').trigger('submit')
-    await flushPromises()
-    expect(savedSchedule).toEqual([
-      { after_ms: 0, fps: 5 },
-      { after_ms: 2000, fps: 10 },
-    ])
-  })
-
-  it('新添加的档位只包含生效时间和帧率', async () => {
-    wrapper = mount(CaptureScheduleEditor, {
-      props: { machine },
-      global: { stubs: { teleport: true } },
-    })
-    await flushPromises()
-    const addButton = wrapper.findAll('button').find((button) => button.text() === '添加档位')!
-    await addButton.trigger('click')
-    await wrapper.get('[aria-label="第3档生效时间（毫秒）"]').setValue('3000')
-    await wrapper.get('[aria-label="第3档帧率"]').setValue('20')
-    await wrapper.get('form').trigger('submit')
-    await flushPromises()
-    expect(savedSchedule[2]).toEqual({ after_ms: 3000, fps: 20 })
-    expect(wrapper.emitted('saved')).toHaveLength(1)
+  it('将字段错误标记在对应档位输入上', async () => {
+    const view = openEditor()
+    await view.setProps({ errorField: 'schedule.0.fps' })
+    expect(view.get('[aria-label="第1档帧率"]').attributes('aria-invalid')).toBe('true')
+    expect(view.get('[aria-label="第1档生效时间（毫秒）"]').attributes('aria-invalid')).toBe(
+      'false',
+    )
   })
 })

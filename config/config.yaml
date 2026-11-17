@@ -105,7 +105,7 @@ logging:
   log_level: DEBUG    # INFO（正式生产推荐）、DEBUG（开发排查）、WARNING、ERROR、CRITICAL
 
 roi:
-  # 相机采集区域必填，修改后下次启动监测生效。
+  # 新建机器默认值与离线调试裁剪区域，已有机器不随此处变化。
   x: 0
   y: 436
   w: 1280

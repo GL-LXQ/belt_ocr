@@ -20,7 +20,7 @@ PROJECT_DIRECTORY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIRECTORY))
 
 from src.database import initialize_database_schema
-from src.config_util import load_config
+from src.config_util import load_config, load_default_camera_region
 
 
 DEFAULT_OUTPUT_ROOT = PROJECT_DIRECTORY / "runtime" / "ocr-history-test"
@@ -340,11 +340,12 @@ def insert_records(connection: sqlite3.Connection, records: Iterable[FixtureReco
     )
 
 
-def write_machines(connection: sqlite3.Connection) -> tuple[str, ...]:
+def write_machines(connection: sqlite3.Connection, camera_region: tuple[int, int, int, int]) -> tuple[str, ...]:
     """补齐供历史页面筛选使用的四台模拟皮带机。
 
     Args:
         connection: 主流程已开启事务的数据库连接。
+        camera_region: 当前测试配置中的默认相机区域。
 
     Returns:
         tuple[str, ...]: 可用于周期记录的机器编号。
@@ -375,13 +376,14 @@ def write_machines(connection: sqlite3.Connection) -> tuple[str, ...]:
 
         cursor = connection.execute(
             "INSERT INTO machine "
-            "(machine_name, camera_serial, frequency_meter_serial, enabled, remark) "
-            "VALUES (?, ?, ?, 1, ?)",
+            "(machine_name, camera_serial, frequency_meter_serial, enabled, remark, "
+            "roi_x, roi_y, roi_width, roi_height, capture_schedule_json) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, '[]')",
             (
                 machine_name,
                 camera_serial,
                 frequency_meter_serial,
                 "历史筛选模拟数据",
+                *camera_region,
             ),
         )
         machine_ids.append(str(cursor.lastrowid))
@@ -582,6 +584,9 @@ def generate_history_fixture(
     if not use_business_database:
         write_test_config(output_root)
 
+    # 新增测试机器显式使用同一份 YAML 中的默认区域。
+    camera_region = load_default_camera_region(config_path.parent)
+
     random_record_count = 400 if mode == "basic" else 3400
     random_generator = random.Random(RANDOM_SEED)
 
@@ -592,7 +597,7 @@ def generate_history_fixture(
     with closing(sqlite3.connect(database_path, timeout=3)) as connection, connection:
         connection.execute("PRAGMA temp_store=MEMORY")
         connection.execute("BEGIN IMMEDIATE")
-        machine_ids = write_machines(connection)
+        machine_ids = write_machines(connection, camera_region)
         records = build_production_records(
             random_record_count,
             evidence_root,

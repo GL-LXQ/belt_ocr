@@ -26,7 +26,6 @@ from src.enums import EventType, ProgressStage, ProgressStatus
 from src.models import Cycle, RuntimeEvent
 from src.async_utils import run_blocking_operation
 from src.text_recognizer import TextRecognizer
-from src.ocr_pipeline.config import load_config as load_ocr_config
 from src.database import Database
 from src.modbus_client import ModbusClient
 
@@ -65,11 +64,10 @@ class SystemRuntime:
         self.database = Database(config)
 
         # 创建机器配置服务。
-        self.machine_service = MachineService(MachineRepo(config.database_path))
-
-        # 从同一配置目录读取相机区域和 OCR 参数。
         configuration_directory = (configuration_directory or Path(__file__).resolve().parents[2] / "config").resolve()
-        self.camera_region = load_ocr_config(configuration_directory / "config.yaml").roi.get_camera_region()
+        self.machine_service = MachineService(MachineRepo(config.database_path), configuration_directory)
+
+        # 从同一配置目录读取公共 OCR 参数。
         self.text_recognizer = TextRecognizer(configuration_directory)
         self.text_recognizer.displacement_filter_config = config.displacement_filter
 
@@ -240,13 +238,8 @@ class SystemRuntime:
         if not enabled_machines:
             raise ValueError("没有启用的机器，请先在机器管理页添加并启用机器。")
 
-        # 按启用机器数量创建本次监测共用的采集线程池。
-        self.capture_executor = ThreadPoolExecutor(
-            max_workers=len(enabled_machines),
-            thread_name_prefix="camera-capture",
-        )
-
-        # 为每台启用机器创建周期所需的对象。
+        # 在创建采集资源前，组装并校验全部单机快照。
+        machine_configs = []
         for machine_row in enabled_machines:
             # 组装机器身份与公共相机运行参数。
             machine_config = MachineConfig(
@@ -254,6 +247,13 @@ class SystemRuntime:
                 machine_name=machine_row["machine_name"],
                 camera_serial=machine_row["camera_serial"],
                 frequency_meter_serial=machine_row["frequency_meter_serial"],
+                camera_region=(
+                    machine_row["roi_x"],
+                    machine_row["roi_y"],
+                    machine_row["roi_width"],
+                    machine_row["roi_height"],
+                ),
+                capture_schedule=self.machine_service.parse_machine_capture_schedule(machine_row),
                 camera_pixel_format=self.config.camera_pixel_format,
                 camera_exposure_time_us=self.config.camera_exposure_time_us,
                 camera_gain=self.config.camera_gain,
@@ -262,7 +262,16 @@ class SystemRuntime:
                 camera_line_source=self.config.camera_line_source,
                 camera_strobe_enabled=self.config.camera_strobe_enabled,
             )
+            machine_configs.append(machine_config)
 
+        # 按启用机器数量创建本次监测共用的采集线程池。
+        self.capture_executor = ThreadPoolExecutor(
+            max_workers=len(machine_configs),
+            thread_name_prefix="camera-capture",
+        )
+
+        # 为已经校验的单机快照建立采集和事件处理对象。
+        for machine_config in machine_configs:
             # 建立本机采集器，接入事件入口与系统故障回调。
             camera = Camera(
                 machine_config.machine_id,
@@ -301,7 +310,6 @@ class SystemRuntime:
                 notify_machine_status=notify_machine_status,
                 notify_machine_warning=notify_machine_warning,
                 notify_cycle_finished=notify_cycle_finished,
-                capture_schedule_provider=partial(self.machine_service.load_capture_schedule, machine_row["id"]),
                 frame_screening_worker=FrameScreeningWorker(
                     self.text_recognizer,
                     machine_config.machine_id,
@@ -371,9 +379,6 @@ class SystemRuntime:
             # 数据库初始化完成后再通知宿主发布运行对象。
             if notify_runtime_ready is not None:
                 notify_runtime_ready(self)
-
-            # 启动设备前检查所有启用机器的拍摄时间表。
-            await run_blocking_operation(self.machine_service.validate_enabled_capture_schedules)
 
             # 读取启用机器并逐台建立机器运行对象。
             self.initialize_machines(
@@ -470,7 +475,7 @@ class SystemRuntime:
                         line_mode=machine_config.camera_line_mode,
                         line_source=machine_config.camera_line_source,
                         strobe_enabled=machine_config.camera_strobe_enabled,
-                        image_region=self.camera_region,
+                        image_region=machine_config.camera_region,
                     )
                 # 记录单台相机设备连接失败。
                 except MvsError as error:

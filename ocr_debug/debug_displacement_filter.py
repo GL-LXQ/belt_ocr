@@ -224,7 +224,7 @@ def run_displacement_debug(
     Args:
         input_paths: 图片或目录；目录内按文件名排序，显式图片按传入顺序处理。
         output_directory: 保存逐帧对照图、ROI、JSON 和浏览页面的目录。
-        configuration_path: 当前生产配置文件。
+        configuration_path: 含 YAML 默认调试 ROI 的配置文件，不自动读取数据库单机区域。
         input_is_roi: 输入已经是相机 ROI 时跳过软件裁剪。
         limit: 只回放前若干张图片；None 表示回放全部。
 
@@ -268,7 +268,7 @@ def run_displacement_debug(
     font = ImageFont.truetype(str(font_path), 20) if font_path else ImageFont.load_default(size=20)
 
     for frame_index, image_path in enumerate(image_paths, start=1):
-        # 解码原图，并按生产配置取得未经增强的灰度 ROI。
+        # 解码原图，并按 YAML 默认调试区域取得未经增强的灰度 ROI。
         image = cv2.imdecode(np.fromfile(image_path, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
         if image is None:
             raise ValueError(f"图片无法解码：{image_path}")
@@ -413,7 +413,7 @@ def main() -> int:
     # 定义图片输入、配置、输出目录和回放范围。
     parser = argparse.ArgumentParser(description="回放完整初筛并展示位移过滤中间过程")
     parser.add_argument("--input", type=Path, nargs="+", default=[DEFAULT_INPUT_PATH], help="图片或目录")
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIGURATION_PATH, help="生产配置文件")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIGURATION_PATH, help="含默认调试 ROI 的 YAML 配置")
     parser.add_argument("--output", type=Path, help="调试结果目录")
     parser.add_argument("--input-is-roi", action="store_true", help="输入已经是相机 ROI，跳过软件裁剪")
     parser.add_argument("--limit", type=int, help="只处理前若干张图片")

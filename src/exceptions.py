@@ -122,6 +122,14 @@ class MachineServiceError(Exception):
     """表示机器业务操作失败。"""
 
 
+class MachineValidationError(MachineServiceError):
+    """保存单机参数校验失败的字段。"""
+
+    def __init__(self, field: str, message: str) -> None:
+        self.field = field
+        super().__init__(message)
+
+
 class MachineRequiredFieldError(MachineServiceError):
     """表示机器必填字段为空。"""
 

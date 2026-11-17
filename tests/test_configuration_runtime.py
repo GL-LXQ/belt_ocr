@@ -1,3 +1,4 @@
+from tests.machine_schedule_helpers import save_machine_schedule
 import asyncio
 from dataclasses import replace
 from pathlib import Path
@@ -36,7 +37,10 @@ def create_configuration_file(configuration_directory: Path) -> None:
             "h": 224,
         },
         "ocr": {"ocr_result_timeout_ms": 30000},
-        "frequency": {"minimum_frequency_hz": 0.01, "maximum_frequency_hz": 10000.0},
+        "frequency": {
+            "minimum_frequency_hz": 0.01,
+            "maximum_frequency_hz": 10000.0,
+        },
         "machine": {"max_cycle_open_ms": 60000},
         "io": {
             "modbus_serial_port": "COM3",
@@ -98,7 +102,10 @@ def test_evidence_image_format_saves_to_application_section(
     # 保存单个格式字段并重新读取页面和运行配置。
     saved_snapshot = service.save_configuration(
         {"evidence_image_format": image_format},
-        lambda: {"machines": [{"id": 1, "enabled": True}]},
+        lambda: {"machines": [{
+            "id": 1,
+            "enabled": True,
+        }]},
         expected_revision=snapshot["revision"],
     )
     saved_document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
@@ -126,7 +133,10 @@ def test_evidence_image_format_rejects_invalid_configuration_and_drafts(
     with pytest.raises(ConfigurationServiceError) as error_information:
         service.save_configuration(
             {"evidence_image_format": image_format},
-            lambda: {"machines": [{"id": 1, "enabled": True}]},
+            lambda: {"machines": [{
+                "id": 1,
+                "enabled": True,
+            }]},
             expected_revision=snapshot["revision"],
         )
     assert error_information.value.field == "evidence_image_format"
@@ -190,18 +200,20 @@ roi:
     original_document = yaml.safe_load(source)
     service = ConfigurationService(tmp_path)
     snapshot = service.read_configuration()
-    machine_reader = lambda: {"machines": [{"id": 1, "enabled": True}]}
+    machine_reader = lambda: {"machines": [{
+        "id": 1,
+        "enabled": True,
+    }]}
 
-    # 同一服务连续保存采集参数、识别区域和机器通道。
-    for timeout_ms, camera_gain, region_left, channel in (
-        (4500, 2.5, 30, 3),
-        (5000, 3.5, 40, 4),
+    # 同一服务连续保存采集参数和机器通道。
+    for timeout_ms, camera_gain, channel in (
+        (4500, 2.5, 3),
+        (5000, 3.5, 4),
     ):
         snapshot = service.save_configuration(
             {
                 "capture_timeout_ms": timeout_ms,
                 "camera_gain": camera_gain,
-                "roi.x": region_left,
                 "io_machine_channels": {"1": channel},
             },
             machine_reader,
@@ -223,15 +235,21 @@ roi:
         assert "\n\ncamera:\n" in saved_source
         saved_document = yaml.safe_load(saved_source)
         assert saved_document["ocr"] == original_document["ocr"]
-        assert saved_document["roi"]["x"] == region_left
-        assert saved_document["io"]["io_machine_channels"] == {"1": channel, 2: 1}
+        assert saved_document["roi"] == original_document["roi"]
+        assert saved_document["io"]["io_machine_channels"] == {
+            "1": channel,
+            2: 1,
+        }
 
         # 运行配置重新读取修改后的超时、增益和机器通道。
         configuration = load_config(tmp_path)
         assert configuration.capture_timeout_ms == timeout_ms
         assert configuration.camera_gain == camera_gain
-        assert configuration.io_machine_channels == {"1": channel, "2": 1}
-        assert snapshot["settings"]["roi.x"] == region_left
+        assert configuration.io_machine_channels == {
+            "1": channel,
+            "2": 1,
+        }
+        assert "roi.x" not in snapshot["settings"]
 
     # 新建服务读取与连续保存后的页面配置保持一致。
     assert ConfigurationService(tmp_path).read_configuration() == snapshot
@@ -251,7 +269,10 @@ def test_unchanged_or_rejected_saves_preserve_commented_file(tmp_path: Path) -> 
     service = ConfigurationService(tmp_path)
     snapshot = service.read_configuration()
     original_bytes = configuration_path.read_bytes()
-    machine_reader = lambda: {"machines": [{"id": 1, "enabled": True}]}
+    machine_reader = lambda: {"machines": [{
+        "id": 1,
+        "enabled": True,
+    }]}
 
     # 提交页面完整未修改草稿时，文件字节和版本保持不变。
     draft = {
@@ -311,7 +332,10 @@ def test_saved_configuration_is_loaded_by_next_runtime(tmp_path: Path) -> None:
 
     service.save_configuration(
         draft,
-        lambda: {"machines": [{"id": 1, "enabled": True}]},
+        lambda: {"machines": [{
+            "id": 1,
+            "enabled": True,
+        }]},
         expected_revision=snapshot["revision"],
     )
 
@@ -330,7 +354,10 @@ def test_runtime_host_uses_latest_configuration_on_each_start(tmp_path: Path, mo
     """验证停止后再次启动会重新加载最新配置并传给运行时。"""
     create_configuration_file(tmp_path)
     service = ConfigurationService(tmp_path)
-    machine_reader = lambda: {"machines": [{"id": 1, "enabled": True}]}
+    machine_reader = lambda: {"machines": [{
+        "id": 1,
+        "enabled": True,
+    }]}
     loaded_configurations = []
     created_runtimes = []
 
@@ -436,6 +463,14 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(
                     "machine_name": f"测试机器{machine_number}",
                     "camera_serial": f"CAM{machine_number}",
                     "frequency_meter_serial": f"FREQ{machine_number}",
+                    "roi_x": machine_number * 4,
+                    "roi_y": 100,
+                    "roi_width": 640,
+                    "roi_height": 400,
+                    "schedule": [{
+                        "after_ms": 0,
+                        "fps": 10,
+                    }],
                 }
                 for machine_number in (1, 2, 3)
             ]
@@ -471,6 +506,9 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(
         assert machine_config.machine_id == str(machine_number)
         assert machine_config.camera_exposure_time_us == 80.0
         assert machine_config.camera_gain == 0.0
+        assert machine_config.camera_region == (machine_number * 4, 100, 640, 400)
+        assert machine_config.capture_schedule[0].after_ms == 0
+        assert machine_config.capture_schedule[0].fps == 10
 
     # 三个采集对象都接收公共停止模式、目标帧数和超时上限。
     expected_camera_parameters = {
@@ -499,7 +537,7 @@ def test_system_runtime_passes_modbus_and_camera_roi_parameters(tmp_path: Path, 
     initialize_database_schema(configuration.database_path)
     machine_repo = MachineRepo(configuration.database_path)
     machine_id = machine_repo.insert("测试机器", "CAM1", "FREQ1")
-    machine_repo.save_capture_schedule(machine_id, [
+    save_machine_schedule(machine_repo, machine_id, [
         {
             "after_ms": 0,
             "fps": 100,
@@ -550,6 +588,7 @@ def test_system_runtime_passes_modbus_and_camera_roi_parameters(tmp_path: Path, 
             camera_line_mode=None,
             camera_line_source=None,
             camera_strobe_enabled=None,
+            camera_region=(0, 0, 1280, region_height),
         )
         camera = SimpleNamespace(sdk_camera=None)
         frequency_adapter = SimpleNamespace(listen_measurements=lambda: None)
@@ -588,7 +627,10 @@ def test_system_runtime_passes_modbus_and_camera_roi_parameters(tmp_path: Path, 
         "unit_id": 1,
         "timeout": 0.5,
     }
-    assert captured_read_arguments == {"address": 0, "count": 1}
+    assert captured_read_arguments == {
+        "address": 0,
+        "count": 1,
+    }
     assert runtime.machines["1"].camera.sdk_camera.parameters["image_region"] == (
         (0, 0, 1280, region_height)
     )
@@ -681,12 +723,18 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
         "reference_height": 1080,
         "scale_if_size_changes": False,
     }
-    document["diagnostics"] = {"enabled": True, "future_option": "保留"}
-    document["custom_section"] = {"path": "../original", "value": 42}
+    document["diagnostics"] = {
+        "enabled": True,
+        "future_option": "保留",
+    }
+    document["custom_section"] = {
+        "path": "../original",
+        "value": 42,
+    }
     configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
     service = ConfigurationService(tmp_path)
     snapshot = service.read_configuration()
-    assert snapshot["settings"]["roi.x"] == 10
+    assert "roi.x" not in snapshot["settings"]
     assert snapshot["settings"]["diagnostics.enabled"] is True
     assert snapshot["settings"]["mvs_development_directory"] == "mvs"
 
@@ -698,19 +746,20 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
     }
     draft.update({
         "capture_timeout_ms": 2500,
-        "roi.x": 30,
         "diagnostics.enabled": False,
     })
     saved = service.save_configuration(
         draft,
-        lambda: {"machines": [{"id": 1, "enabled": True}]},
+        lambda: {"machines": [{
+            "id": 1,
+            "enabled": True,
+        }]},
         expected_revision=snapshot["revision"],
     )
     expected = yaml.safe_load(yaml.safe_dump(document))
     expected["camera"].update({
         "capture_timeout_ms": 2500,
     })
-    expected["roi"]["x"] = 30
     expected["diagnostics"]["enabled"] = False
     assert yaml.safe_load(configuration_path.read_text(encoding="utf-8")) == expected
     assert service.read_configuration()["settings"] == saved["settings"]
@@ -721,7 +770,7 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
     configuration = load_config(tmp_path)
     recognition = load_ocr_configuration(configuration_path)
     assert configuration.capture_timeout_ms == 2500
-    assert recognition.roi.x == 30
+    assert recognition.roi.x == 10
     assert recognition.roi.w == 640
     assert recognition.diagnostics.enabled is False
 
@@ -733,7 +782,10 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
     # 修改 SDK 路径后按现有规则解析，其他路径仍保持原值。
     saved = service.save_configuration(
         {"mvs_development_directory": "../新 SDK/Development"},
-        lambda: {"machines": [{"id": 1, "enabled": True}]},
+        lambda: {"machines": [{
+            "id": 1,
+            "enabled": True,
+        }]},
         expected_revision=saved["revision"],
     )
     configuration = load_config(tmp_path)
@@ -760,7 +812,10 @@ def test_extended_configuration_rejects_invalid_values_without_writing(tmp_path)
         {"roi.w": None},
         {"roi.h": 1.5},
         {"roi.enabled": 1},
-        {"roi.w": 0, "roi.h": 100},
+        {
+            "roi.w": 0,
+            "roi.h": 100,
+        },
         {
             "roi.x": -1,
             "roi.w": 1280,
@@ -783,15 +838,18 @@ def test_extended_configuration_rejects_invalid_values_without_writing(tmp_path)
         with pytest.raises(ConfigurationServiceError):
             service.save_configuration(
                 draft,
-                lambda: {"machines": [{"id": 1, "enabled": True}]},
+                lambda: {"machines": [{
+                    "id": 1,
+                    "enabled": True,
+                }]},
                 expected_revision=snapshot["revision"],
             )
         assert service.configuration_path.read_bytes() == original_bytes
         assert service.read_configuration() == snapshot
 
 
-def test_missing_roi_is_displayed_empty_and_cannot_be_saved_until_complete(tmp_path):
-    """缺失 ROI 时显示空字段，填写完整后才能保存。"""
+def test_default_roi_is_not_edited_through_global_configuration(tmp_path):
+    """系统配置不展示或写入新建机器默认区域。"""
     create_configuration_file(tmp_path)
     configuration_path = tmp_path / "config.yaml"
     document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
@@ -800,27 +858,22 @@ def test_missing_roi_is_displayed_empty_and_cannot_be_saved_until_complete(tmp_p
     service = ConfigurationService(tmp_path)
     snapshot = service.read_configuration()
 
-    # 缺失值不补默认尺寸，读取结果保持可由页面填写。
-    assert "roi.enabled" not in snapshot["settings"]
-    for field_name in ("x", "y", "w", "h"):
-        assert snapshot["settings"][f"roi.{field_name}"] is None
-    with pytest.raises(ConfigurationServiceError, match="roi"):
-        service.save_configuration({}, lambda: {"machines": []}, expected_revision=snapshot["revision"])
-
-    # 填写完整区域后按同一配置保存流程生效。
-    draft = {
-        "roi.x": 0,
-        "roi.y": 0,
-        "roi.w": 1280,
-        "roi.h": 1024,
-    }
-    saved = service.save_configuration(draft, lambda: {"machines": []}, expected_revision=snapshot["revision"])
-    assert all(saved["settings"][name] == value for name, value in draft.items())
-    assert "enabled" not in yaml.safe_load(configuration_path.read_text(encoding="utf-8"))["roi"]
+    # 其他系统配置可以保存，不从页面补写默认区域。
+    assert not any(name.startswith("roi.") for name in snapshot["settings"])
+    saved = service.save_configuration(
+        {"diagnostics.enabled": True}, lambda: {"machines": []}, expected_revision=snapshot["revision"]
+    )
+    original_bytes = configuration_path.read_bytes()
+    with pytest.raises(ConfigurationServiceError, match="roi.x"):
+        service.save_configuration(
+            {"roi.x": 0}, lambda: {"machines": []}, expected_revision=saved["revision"]
+        )
+    assert configuration_path.read_bytes() == original_bytes
+    assert "roi" not in yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
 
 
 def test_configuration_response_includes_independent_section_fields(tmp_path):
-    """验证接口保留 ROI 和诊断字段以及原始 SDK 相对路径。"""
+    """验证接口仅保留诊断字段与 SDK 路径，不返回单机区域编辑项。"""
     import json
 
     from src.api.configuration_routes import make_configuration_response
@@ -831,7 +884,7 @@ def test_configuration_response_includes_independent_section_fields(tmp_path):
     response = make_configuration_response(Result.ok(snapshot))
     settings = json.loads(response.body)["data"]["settings"]
     assert "roi.enabled" not in settings
-    assert settings["roi.w"] == 1280
+    assert "roi.w" not in settings
     assert settings["diagnostics.enabled"] is False
     assert settings["capture_timeout_ms"] == 3000
     assert settings["capture_timeout_ms"] == 3000
@@ -847,7 +900,10 @@ def test_runtime_guard_blocks_extended_configuration_save(tmp_path, monkeypatch)
     service = ConfigurationService(tmp_path)
     snapshot = service.read_configuration()
     original_bytes = service.configuration_path.read_bytes()
-    machine_reader = lambda: {"machines": [{"id": 1, "enabled": True}]}
+    machine_reader = lambda: {"machines": [{
+        "id": 1,
+        "enabled": True,
+    }]}
     host = RuntimeHost(tmp_path, machine_reader)
 
     # 复用真实配置保存，只替换硬件锁和快照刷新。
@@ -892,7 +948,10 @@ def test_sdk_path_validation_preserves_file_and_allows_unchanged_path(tmp_path):
     service = ConfigurationService(tmp_path)
     snapshot = service.read_configuration()
     original_bytes = service.configuration_path.read_bytes()
-    machine_reader = lambda: {"machines": [{"id": 1, "enabled": True}]}
+    machine_reader = lambda: {"machines": [{
+        "id": 1,
+        "enabled": True,
+    }]}
 
     # 不存在的目录和缺少官方绑定的目录均不能保存。
     (tmp_path / "empty-sdk").mkdir()
@@ -910,7 +969,10 @@ def test_sdk_path_validation_preserves_file_and_allows_unchanged_path(tmp_path):
 
     # 原 SDK 路径不存在但未修改时，允许保存普通参数。
     saved = service.save_configuration(
-        {"mvs_development_directory": "mvs", "capture_timeout_ms": 1500},
+        {
+            "mvs_development_directory": "mvs",
+            "capture_timeout_ms": 1500,
+        },
         machine_reader,
         expected_revision=snapshot["revision"],
     )
@@ -960,7 +1022,10 @@ def test_saved_sdk_change_reports_restart_and_keeps_loader_guard(tmp_path, monke
     application = FastAPI()
     application.state.configuration_service = service
     application.state.machine_service = SimpleNamespace(
-        list_machines=lambda: {"machines": [{"id": 1, "enabled": True}]},
+        list_machines=lambda: {"machines": [{
+            "id": 1,
+            "enabled": True,
+        }]},
     )
     application.state.runtime_host = SimpleNamespace(run_mutation=run_mutation)
     application.include_router(create_configuration_router())
@@ -1095,7 +1160,10 @@ def test_capture_timeout_rejects_invalid_values_without_writing(tmp_path, captur
             {
                 "capture_timeout_ms": capture_timeout_ms,
             },
-            lambda: {"machines": [{"id": 1, "enabled": True}]},
+            lambda: {"machines": [{
+                "id": 1,
+                "enabled": True,
+            }]},
             expected_revision=snapshot["revision"],
         )
     assert failure.value.field == "capture_timeout_ms"

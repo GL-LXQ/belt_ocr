@@ -8,6 +8,8 @@ uv run python ocr_debug/debug_ocr_image.py
 
 默认读取脚本顶部的 `DEFAULT_INPUT_PATH`，固定使用文字组判向的两阶段 DET，输出到 `ocr_debug/output/`。可用 `--input` 指定图片或同一条皮带的图片文件夹，用 `--output` 指定输出目录。DET 尺寸沿用现有 OCR 配置。再次运行只清理所选输出目录中本工具管理的旧调试结果，不迁移或删除历史 `scale_*` 实验目录。
 
+正式相机 ROI 保存在各机器的数据库记录中；这些离线工具不自动读取单机配置。全幅输入按 YAML 的默认／调试 ROI 裁剪，复现某台机器时应提供对应区域的调试配置。相机已经裁剪的证据图片加 `--input-is-roi`，保持图片实际尺寸和局部坐标，不重复裁剪。位移调试工具的 `--config` 指定含默认调试 ROI 的 YAML，OCR 调试默认读取 `BELTVISION_CONFIG_DIR` 或项目配置目录。
+
 ## 输出根目录
 
 | 文件或目录 | 用途 |
@@ -22,7 +24,7 @@ uv run python ocr_debug/debug_ocr_image.py
 | 文件或目录 | 用途 |
 |---|---|
 | `00_original.png` | 原始图片。 |
-| `01_roi.png` | ROI 裁剪后的图片。 |
+| `01_roi.png` | 默认调试 ROI 处理后的图片；已裁剪输入保持原区域。 |
 | `02_no_text_filter.png` | 无字帧初筛标注。 |
 | `03_edge_filter.png` | 边缘文字初筛标注。 |
 | `04_*.png`、`05_*.png` 等 | 各项已启用的增强步骤，按执行顺序编号。 |

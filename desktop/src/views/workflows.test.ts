@@ -37,6 +37,7 @@ const DialogHarness = defineComponent({
 const mountedPages: VueWrapper[] = []
 const requests: { url: URL; options: RequestInit }[] = []
 let respond: (url: URL, options: RequestInit) => Response | Promise<Response>
+let machineEditorRequests = false
 const observeCallbacks: (() => void)[] = []
 
 /**
@@ -175,10 +176,15 @@ function createDeferredResponse() {
 }
 
 const machine: Machine = {
+  schedule: [{ after_ms: 0, fps: 10 }],
   id: 1,
   machine_name: '一号机',
   camera_serial: 'CAM-1',
   frequency_meter_serial: 'FREQ-1',
+  roi_x: 0,
+  roi_y: 436,
+  roi_width: 1280,
+  roi_height: 192,
   enabled: true,
   remark: '生产线 A',
 }
@@ -208,6 +214,7 @@ beforeEach(() => {
   runtimeError.value = ''
   connection.value = 'connected'
   requests.length = 0
+  machineEditorRequests = false
   observeCallbacks.length = 0
 
   // 为机器列表和证据查询提供默认响应，并记录实际请求。
@@ -238,6 +245,12 @@ beforeEach(() => {
     vi.fn((input: string, options: RequestInit = {}) => {
       const url = new URL(input)
       requests.push({ url, options })
+      if (url.pathname === '/api/v1/machines/defaults')
+        return Promise.resolve(
+          createResponse({ roi_x: 0, roi_y: 436, roi_width: 1280, roi_height: 192 }),
+        )
+      if (machineEditorRequests && url.pathname === '/api/v1/configuration')
+        return Promise.resolve(createResponse({ settings }))
       return Promise.resolve(respond(url, options))
     }),
   )
@@ -754,6 +767,9 @@ describe('历史页面延迟读取与缓存', () => {
 })
 
 describe('机器页面工作流', () => {
+  beforeEach(() => {
+    machineEditorRequests = true
+  })
   it('快捷切换启用状态仅提交已保存配置，并同步草稿中的启用字段', async () => {
     let savedMachine = { ...machine }
     respond = (url, options) => {
@@ -820,9 +836,11 @@ describe('机器页面工作流', () => {
     await flushPromises()
     expect(wrapper.get('.machine-enabled-trigger').text()).toBe('已启用')
     expect(requests.filter((request) => request.options.method === 'PUT')).toHaveLength(2)
-    expect(requests.every((request) => request.url.pathname.startsWith('/api/v1/machines'))).toBe(
-      true,
-    )
+    expect(
+      requests
+        .filter((request) => request.options.method)
+        .every((request) => request.url.pathname.startsWith('/api/v1/machines')),
+    ).toBe(true)
   })
 
   it('启用状态保存期间禁止重复操作，失败保留原状态并可重试', async () => {
@@ -887,6 +905,8 @@ describe('机器页面工作流', () => {
       '机器名称',
       '相机序列号',
       '频率仪序列号',
+      '识别区域',
+      '拍摄时间表',
       '更新时间',
       '启用状态',
       '操作',
@@ -906,7 +926,7 @@ describe('机器页面工作流', () => {
     expect(dialog.get('.machine-metadata').text()).toContain(formatDate('2026-10-01T08:00:00Z'))
     expect(
       dialog
-        .findAll('input:not([type="checkbox"])')
+        .findAll('input[maxlength="200"]')
         .every(
           (input) =>
             input.attributes('maxlength') === '200' && input.attributes('required') !== undefined,
@@ -922,7 +942,7 @@ describe('机器页面工作流', () => {
     ).toEqual(['稍后继续', '保存机器'])
   })
 
-  it('缺失时间显示占位，监测占用时禁止新增、编辑和移除', async () => {
+  it('监测占用时统一禁止编辑机器信息、时间表、新增和移除', async () => {
     respond = () => createResponse({ machines: [machine] })
     const wrapper = mountPage(MachinesView)
     await flushPromises()
@@ -962,6 +982,7 @@ describe('机器页面工作流', () => {
     runtime.value = { ...runtime.value!, status: 'stopped', running: false }
     await nextTick()
     await getButton(wrapper, '编辑').trigger('click')
+    await flushPromises()
     expect((wrapper.get('input:not([type="checkbox"])').element as HTMLInputElement).value).toBe(
       '保留中的修改',
     )
@@ -981,13 +1002,16 @@ describe('机器页面工作流', () => {
     const wrapper = mountPage(MachinesView)
     await flushPromises()
     await getButton(wrapper, '添加机器').trigger('click')
-    const fields = wrapper.findAll('[role="dialog"] input:not([type="checkbox"])')
+    await flushPromises()
+    const fields = wrapper.findAll('[role="dialog"] input[maxlength="200"]')
     await fields[0].setValue('二号机')
     await fields[1].setValue('CAM-2')
     await fields[2].setValue('FREQ-2')
     await wrapper.get('textarea').setValue('新生产线')
+    await wrapper.get('[aria-label="第1档帧率"]').setValue('10')
     await getButton(wrapper, '稍后继续').trigger('click')
     await getButton(wrapper, '添加机器').trigger('click')
+    await flushPromises()
     expect((wrapper.get('[role="dialog"] input').element as HTMLInputElement).value).toBe('二号机')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
@@ -998,6 +1022,11 @@ describe('机器页面工作流', () => {
       frequency_meter_serial: 'FREQ-2',
       enabled: true,
       remark: '新生产线',
+      roi_x: 0,
+      roi_y: 436,
+      roi_width: 1280,
+      roi_height: 192,
+      schedule: [{ after_ms: 0, fps: 10 }],
     })
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('机器已添加')
@@ -1076,6 +1105,7 @@ describe('机器页面工作流', () => {
     const wrapper = mountPage(MachinesView)
     await flushPromises()
     await getButton(wrapper, '编辑').trigger('click')
+    await flushPromises()
     await wrapper.findAll('[role="dialog"] input')[1].setValue('DUPLICATE')
     await wrapper.get('form').trigger('submit')
     await flushPromises()

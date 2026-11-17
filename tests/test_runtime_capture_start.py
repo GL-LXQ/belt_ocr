@@ -1,5 +1,7 @@
 """验证 START 直接采集、事件并发处理和停止时的资源回收。"""
 
+from tests.machine_schedule_helpers import save_machine_schedule
+
 import asyncio
 import logging
 import threading
@@ -60,7 +62,7 @@ async def capture_runtime(tmp_path, monkeypatch):
             f"CAM{machine_number}",
             f"FREQ{machine_number}",
         )
-        runtime.database.machine_repo.save_capture_schedule(machine_id, [{
+        save_machine_schedule(runtime.database.machine_repo, machine_id, [{
             "after_ms": 0,
             "fps": 100,
         }])
