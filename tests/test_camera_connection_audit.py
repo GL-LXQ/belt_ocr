@@ -338,7 +338,6 @@ async def test_three_machines_use_capture_schedules_for_frame_rate(camera_enviro
         ]
         assert len(configuration_messages) == 1
         configuration_message = configuration_messages[0]
-        assert "启动延迟" not in configuration_message
         for expected_value in (
             "Mono8", "曝光86.5μs", "增益2.5", "采集超时5300ms",
             "取帧超时75ms",

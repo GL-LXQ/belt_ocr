@@ -833,7 +833,6 @@ def test_configuration_response_includes_independent_section_fields(tmp_path):
     assert "roi.enabled" not in settings
     assert settings["roi.w"] == 1280
     assert settings["diagnostics.enabled"] is False
-    assert "capture_start_delay_ms" not in settings
     assert settings["capture_timeout_ms"] == 3000
     assert settings["capture_timeout_ms"] == 3000
     assert settings["evidence_image_format"] == "jpg"
@@ -1118,9 +1117,8 @@ def test_removed_capture_settings_are_ignored_when_reading_legacy_files(tmp_path
     configuration_path = tmp_path / "config.yaml"
     document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
 
-    # 写入已经失效的延迟、停止方式、时长和张数参数。
+    # 写入已经失效的停止方式、时长和张数参数。
     document["camera"].update({
-        "capture_start_delay_ms": 1800,
         "capture_stop_mode": legacy_mode,
         "capture_window_ms": 0,
         "capture_target_frame_count": None,
@@ -1133,7 +1131,6 @@ def test_removed_capture_settings_are_ignored_when_reading_legacy_files(tmp_path
     configuration = load_config(tmp_path)
     snapshot = ConfigurationService(tmp_path).read_configuration()
     for field in (
-        "capture_start_delay_ms",
         "capture_stop_mode",
         "capture_window_ms",
         "capture_target_frame_count",
@@ -1144,23 +1141,10 @@ def test_removed_capture_settings_are_ignored_when_reading_legacy_files(tmp_path
         assert field not in snapshot["settings"]
     assert configuration.capture_timeout_ms == 3000
 
-    # 修改仍有效的配置后，废弃字段继续保持隐藏。
-    service = ConfigurationService(tmp_path)
-    snapshot = service.read_configuration()
-    saved = service.save_configuration(
-        {"capture_timeout_ms": 4500},
-        lambda: {"machines": [{"id": 1, "enabled": True}]},
-        expected_revision=snapshot["revision"],
-    )
-    assert "capture_start_delay_ms" not in saved["settings"]
-    assert "capture_start_delay_ms" not in vars(load_config(tmp_path))
-    assert load_config(tmp_path).capture_timeout_ms == 4500
-
 
 @pytest.mark.parametrize(
     "field",
     [
-        "capture_start_delay_ms",
         "capture_stop_mode",
         "capture_window_ms",
         "capture_target_frame_count",

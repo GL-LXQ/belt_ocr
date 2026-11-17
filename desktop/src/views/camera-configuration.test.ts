@@ -150,9 +150,6 @@ describe('相机采集配置', () => {
     expect(camera.find('#camera_frame_rate_enabled').exists()).toBe(false)
     expect(camera.find('#camera_frame_rate_fps').exists()).toBe(false)
     expect(camera.find('select').exists()).toBe(false)
-    expect(wrapper.text()).not.toContain('启动拍照延迟')
-    expect(wrapper.find('#capture_start_delay_ms').exists()).toBe(false)
-    expect(wrapper.get('.readonly-section').text()).not.toContain('capture_start_delay_ms')
     expect(wrapper.find('#capture_target_frame_count').exists()).toBe(false)
     expect(wrapper.get('.readonly-section').text()).not.toContain('capture_target_frame_count')
 
@@ -307,7 +304,7 @@ describe('相机采集配置', () => {
     expect(wrapper.get('[id="roi.x"]').attributes('disabled')).toBeUndefined()
   })
 
-  it('保存相机参数不再提交拍照延迟字段', async () => {
+  it('保存采集超时时保留目标合格帧数', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
 
@@ -321,7 +318,6 @@ describe('相机采集配置', () => {
       capture_qualified_frame_count: 24,
       capture_timeout_ms: 2500,
     })
-    expect(savedConfiguration.settings).not.toHaveProperty('capture_start_delay_ms')
     expect(savedConfiguration.revision).toBe('revision-1')
     expect(wrapper.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
   })

@@ -413,8 +413,8 @@ def prepare_configuration_settings(section_settings: dict, configuration_directo
     source_sections: dict[str, str] = {}
     for section_name in ("application", "camera", "ocr", "frequency", "machine", "io"):
         for name, value in (section_settings.get(section_name) or {}).items():
-            # 忽略已经移除的拍照延迟和公共帧率参数。
-            if name in ("capture_start_delay_ms", "camera_frame_rate_enabled", "camera_frame_rate_fps"):
+            # 忽略已经移除的公共帧率参数。
+            if name in ("camera_frame_rate_enabled", "camera_frame_rate_fps"):
                 continue
 
             # 忽略旧相机配置中已经移除的正常停止参数。

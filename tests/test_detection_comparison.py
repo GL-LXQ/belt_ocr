@@ -137,4 +137,22 @@ def test_index_orders_merged_samples_first_and_has_local_filters(tmp_path):
     assert page.index('<h2>Image_merged.bmp</h2>') < page.index('<h2>Image_unchanged.bmp</h2>')
     assert 'id="folder"' in page and 'id="changed"' in page and 'id="search"' in page
     assert '__CARDS__' not in page and '__IMAGE_COUNT__' not in page
+    assert '__FOLDER_OPTIONS__' not in page
     assert 'src="http' not in page
+
+
+def test_index_supports_clean_directory_without_fixed_test_options(tmp_path):
+    records = [{
+        "dataset": "clean",
+        "name": "Image_clean",
+        "filename": "Image_clean.bmp",
+        "merged_pair_count": 0,
+        "groups": [],
+        "unavailable_groups": [],
+        "excluded_by_screening": False,
+        "result_file": "clean/Image_clean/result.json",
+    }]
+    page = write_comparison_index(records, tmp_path).read_text(encoding="utf-8")
+    assert '<option value="clean">clean</option>' in page
+    assert '<option value="test_cls">' not in page
+    assert '__FOLDER_OPTIONS__' not in page

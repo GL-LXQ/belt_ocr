@@ -267,6 +267,12 @@ def write_comparison_index(images, output_directory):
 
     # 模板不加载外部资源，直接打开本地文件即可查看。
     template = Path(__file__).with_name("detection_comparison.html").read_text(encoding="utf-8")
+    dataset_names = sorted({record["dataset"] for record in images})
+    folder_options = [
+        f'<option value="{html.escape(dataset, quote=True)}">{html.escape(dataset)}</option>'
+        for dataset in dataset_names
+    ]
+    template = template.replace("__FOLDER_OPTIONS__", "\n".join(folder_options))
     template = template.replace("__CARDS__", "\n".join(cards))
     template = template.replace("__IMAGE_COUNT__", str(len(images)))
     template = template.replace("__GROUP_COUNT__", str(sum(len(record["groups"]) for record in images)))
@@ -276,11 +282,12 @@ def write_comparison_index(images, output_directory):
     return index_path
 
 
-def run_detection_comparison(output_directory):
+def run_detection_comparison(output_directory, input_directory=None):
     """完成 GPU 回放、去重补测、三栏图导出和总览生成。
 
     Args:
         output_directory: 尚不存在的本轮独立输出目录。
+        input_directory: 可选图片目录；未填写时回放两个固定测试目录。
 
     Returns:
         可直接打开的总览页面路径。
@@ -294,11 +301,17 @@ def run_detection_comparison(output_directory):
         "images": [],
         "uncovered": [],
     }
+    # 指定目录时只回放该目录，保留原有默认入口。
+    if input_directory is None:
+        input_directories = [PROJECT_ROOT / "images/test_cls", PROJECT_ROOT / "images/test_cls_rotated_180"]
+    else:
+        input_directories = [input_directory.resolve()]
     try:
-        for dataset in ("test_cls", "test_cls_rotated_180"):
+        for source_directory in input_directories:
             # 正式回放保留原有去重，跳过组单独补测。
+            dataset = source_directory.name
             raw_directory = output_directory / "raw" / dataset
-            summary = debug.run_debug(PROJECT_ROOT / "images" / dataset, raw_directory, engine=engine)
+            summary = debug.run_debug(source_directory, raw_directory, engine=engine)
             cases, uncovered = collect_directory_cases(
                 engine.backend,
                 raw_directory,
@@ -331,7 +344,8 @@ def run_detection_comparison(output_directory):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="输出两个测试目录的三阶段 DET 同图对比")
+    parser = argparse.ArgumentParser(description="输出指定图片目录的三阶段 DET 同图对比")
+    parser.add_argument("--input", type=Path, help="指定图片目录；未填写时回放两个固定测试目录")
     parser.add_argument("--output", type=Path, required=True, help="本轮独立输出目录，必须尚不存在")
     arguments = parser.parse_args()
-    print(run_detection_comparison(arguments.output.resolve()), flush=True)
+    print(run_detection_comparison(arguments.output.resolve(), arguments.input), flush=True)

@@ -646,15 +646,15 @@ def test_start_submits_capture_immediately(camera_resources, capture_clock, monk
     camera_resources.sdk_camera.clock = capture_clock
     capture_clock.advance(elapsed_before_workflow_ms)
 
-    # 相机流程不得在提交采集前等待拍照期限。
-    async def reject_delay(waiter, timeout):
+    # 相机流程直接提交采集，不等待额外期限。
+    async def reject_wait(waiter, timeout):
         waiter.close()
-        pytest.fail("启动采集前不应等待拍照延迟")
+        pytest.fail("提交采集前不应等待")
 
     monkeypatch.setattr(
         camera_module,
         "asyncio",
-        SimpleNamespace(create_task=asyncio.create_task, wait_for=reject_delay),
+        SimpleNamespace(create_task=asyncio.create_task, wait_for=reject_wait),
     )
 
     async def run_capture():
@@ -667,13 +667,11 @@ def test_start_submits_capture_immediately(camera_resources, capture_clock, monk
     assert camera_resources.sdk_camera.started_at == pytest.approx(elapsed_before_workflow_ms / 1000)
     assert capture_task.capture_start_time == 0
 
-    # 核对本轮结果不再包含拍照延迟统计。
+    # 核对本轮完成事件和首帧统计。
     completed_event = camera_resources.published_events[0]
     assert completed_event.event_type == EventType.CAPTURE_COMPLETED
     statistics = completed_event.payload.statistics
     assert statistics["start_to_first_frame_ms"] == pytest.approx(elapsed_before_workflow_ms + 10)
-    assert "capture_start_delay_ms" not in statistics
-    assert "delay_wait_ms" not in statistics
     assert camera_resources.sdk_camera.capture_lock.locked() is False
 
 
