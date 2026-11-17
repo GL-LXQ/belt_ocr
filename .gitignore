@@ -27,6 +27,9 @@ pytest-of-meiwe/
 # OCR 调试工具生成的图片和 JSON
 /ocr_debug/output/
 
+# 离线回放临时脚本、标注图和报告
+/tmp_replay_review/
+
 # Vue 与 Tauri 构建输出
 node_modules/
 /desktop/src-tauri/target/
