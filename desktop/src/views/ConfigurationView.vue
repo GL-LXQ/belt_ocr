@@ -19,7 +19,6 @@ import {
   DataLine,
   Timer,
   Collection,
-  Download,
 } from '@element-plus/icons-vue'
 import { api, ApiError, errorText } from '../lib/api'
 import type { Configuration, Machine } from '../lib/types'
@@ -112,24 +111,8 @@ const groups: {
     ],
   },
 ]
-// 数据管理卡片只展示固定示例，不加入可编辑配置。
-const previewGroups = [
-  {
-    name: '数据备份',
-    icon: Download,
-    tone: 'green',
-    fields: [
-      { id: 'preview-backup-directory', label: '备份目录', value: 'D:\\BeltVision\\backups' },
-      { id: 'preview-backup-auto', label: '自动备份', value: '已开启' },
-      { id: 'preview-backup-time', label: '最近备份时间', value: '2026-10-01 00:05' },
-      { id: 'preview-backup-result', label: '最近备份结果', value: '成功' },
-    ],
-    action: '立即备份',
-  },
-]
 // 每张参数卡片先排列模式和开关，再排列具体参数。
 const parameterCards = groups.map((group) => ({
-  type: 'parameters' as const,
   group,
   fieldRows: [
     {
@@ -143,12 +126,8 @@ const parameterCards = groups.map((group) => ({
   ].filter((fieldRow) => fieldRow.fields.length > 0),
 }))
 
-// 普通参数和数据预览排在相机采集卡片之前。
-const configurationCards = [
-  ...parameterCards.slice(1),
-  ...previewGroups.map((group) => ({ type: 'preview' as const, group })),
-  parameterCards[0]!,
-]
+// 普通参数排在相机采集卡片之前。
+const configurationCards = [...parameterCards.slice(1), parameterCards[0]!]
 const editable = new Set([
   'mvs_development_directory',
   ...groups.flatMap((group) => group.fields.map((field) => field.key)),
@@ -410,7 +389,6 @@ onActivated(() => {
             v-for="card in configurationCards"
             :key="card.group.name"
             class="panel configuration-section"
-            :class="{ 'configuration-preview': card.type === 'preview' }"
             :aria-label="card.group.name"
           >
             <div class="configuration-heading">
@@ -420,100 +398,85 @@ onActivated(() => {
               <h2>{{ card.group.name }}</h2>
             </div>
             <!-- 按卡片布局展示参数字段。 -->
-            <template v-if="card.type === 'parameters'">
-              <div
-                v-for="fieldRow in card.fieldRows"
-                :key="fieldRow.type"
-                :class="
-                  fieldRow.type === 'controls' ? 'configuration-controls' : 'configuration-fields'
-                "
-              >
-                <!-- 显示当前行的配置字段。 -->
-                <template v-for="field in fieldRow.fields" :key="field.key">
-                  <ElFormItem
-                    :label="field.label"
-                    :for="field.key"
-                    :error="
-                      fieldError === field.key
-                        ? error
-                        : invalidFields.find((item) => item.field === field.key)?.message
+            <div
+              v-for="fieldRow in card.fieldRows"
+              :key="fieldRow.type"
+              :class="
+                fieldRow.type === 'controls' ? 'configuration-controls' : 'configuration-fields'
+              "
+            >
+              <!-- 显示当前行的配置字段。 -->
+              <template v-for="field in fieldRow.fields" :key="field.key">
+                <ElFormItem
+                  :label="field.label"
+                  :for="field.key"
+                  :error="
+                    fieldError === field.key
+                      ? error
+                      : invalidFields.find((item) => item.field === field.key)?.message
+                  "
+                >
+                  <!-- 显示字段对应的单选控件。 -->
+                  <ElRadioGroup
+                    v-if="field.type === 'radio'"
+                    :id="field.key"
+                    :model-value="draft[field.key] ?? field.options?.[0]?.value"
+                    :disabled="field.key === 'evidence_image_format' && locked"
+                    :aria-label="field.label"
+                    :aria-invalid="
+                      fieldError === field.key ||
+                      invalidFields.some((item) => item.field === field.key)
                     "
+                    @update:model-value="updateField(field, String($event))"
                   >
-                    <!-- 显示字段对应的单选控件。 -->
-                    <ElRadioGroup
-                      v-if="field.type === 'radio'"
-                      :id="field.key"
-                      :model-value="draft[field.key] ?? field.options?.[0]?.value"
-                      :disabled="field.key === 'evidence_image_format' && locked"
-                      :aria-label="field.label"
-                      :aria-invalid="
-                        fieldError === field.key ||
-                        invalidFields.some((item) => item.field === field.key)
-                      "
-                      @update:model-value="updateField(field, String($event))"
+                    <ElRadio
+                      v-for="option in field.options"
+                      :key="option.value"
+                      :value="option.value"
                     >
-                      <ElRadio
-                        v-for="option in field.options"
-                        :key="option.value"
-                        :value="option.value"
-                      >
-                        {{ option.label }}
-                      </ElRadio>
-                    </ElRadioGroup>
-                    <ElSwitch
-                      v-else-if="field.type === 'switch'"
-                      :id="field.key"
-                      :model-value="draft[field.key] === true"
-                      :aria-label="field.label"
-                      :aria-invalid="fieldError === field.key"
-                      @update:model-value="
-                        (value: string | number | boolean) => {
-                          draft[field.key] = value
-                          message = ''
-                        }
-                      "
-                    />
-                    <!-- 显示数值或文本输入。 -->
-                    <ElInput
-                      v-else
-                      :key="
-                        invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
-                      "
-                      :id="field.key"
-                      :model-value="String(draft[field.key] ?? '')"
-                      :type="
-                        invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
-                      "
-                      :step="field.step ?? (field.type === 'number' ? 'any' : undefined)"
-                      :required="field.key === 'capture_qualified_frame_count'"
-                      :min="field.minimum"
-                      :max="field.maximum"
-                      :disabled="saving"
-                      :placeholder="field.nullable ? '沿用设备设置' : ''"
-                      :aria-invalid="
-                        fieldError === field.key ||
-                        invalidFields.some((item) => item.field === field.key)
-                      "
-                      @update:model-value="updateField(field, $event)"
-                    >
-                      <template v-if="field.unit" #suffix>{{ field.unit }}</template>
-                    </ElInput>
-                  </ElFormItem>
-                </template>
-              </div>
-            </template>
-            <div v-else class="configuration-fields">
-              <ElFormItem
-                v-for="field in card.group.fields"
-                :key="field.id"
-                :label="field.label"
-                :for="field.id"
-              >
-                <ElInput :id="field.id" :model-value="field.value" readonly />
-              </ElFormItem>
-              <ElFormItem v-if="card.group.action" class="preview-actions"
-                ><ElButton>{{ card.group.action }}</ElButton></ElFormItem
-              >
+                      {{ option.label }}
+                    </ElRadio>
+                  </ElRadioGroup>
+                  <ElSwitch
+                    v-else-if="field.type === 'switch'"
+                    :id="field.key"
+                    :model-value="draft[field.key] === true"
+                    :aria-label="field.label"
+                    :aria-invalid="fieldError === field.key"
+                    @update:model-value="
+                      (value: string | number | boolean) => {
+                        draft[field.key] = value
+                        message = ''
+                      }
+                    "
+                  />
+                  <!-- 显示数值或文本输入。 -->
+                  <ElInput
+                    v-else
+                    :key="
+                      invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
+                    "
+                    :id="field.key"
+                    :model-value="String(draft[field.key] ?? '')"
+                    :type="
+                      invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
+                    "
+                    :step="field.step ?? (field.type === 'number' ? 'any' : undefined)"
+                    :required="field.key === 'capture_qualified_frame_count'"
+                    :min="field.minimum"
+                    :max="field.maximum"
+                    :disabled="saving"
+                    :placeholder="field.nullable ? '沿用设备设置' : ''"
+                    :aria-invalid="
+                      fieldError === field.key ||
+                      invalidFields.some((item) => item.field === field.key)
+                    "
+                    @update:model-value="updateField(field, $event)"
+                  >
+                    <template v-if="field.unit" #suffix>{{ field.unit }}</template>
+                  </ElInput>
+                </ElFormItem>
+              </template>
             </div>
           </section>
           <section

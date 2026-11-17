@@ -97,22 +97,21 @@ describe('系统配置分区布局', () => {
 
     // 参数按通栏卡片分组，所有卡片共用一个保存表单。
     const sections = wrapper.findAll('section.configuration-section')
-    expect(wrapper.findAll('.panel')).toHaveLength(9)
+    expect(wrapper.findAll('.panel')).toHaveLength(8)
     expect(wrapper.findAll('form')).toHaveLength(1)
     expect(wrapper.find('.parameter-card, .configuration-card-content').exists()).toBe(false)
     expect(wrapper.get('.configuration-channels h2').text()).toBe('机器与 DI 通道')
-    expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(7)
+    expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(6)
     expect(sections.map((section) => section.get('h2').text())).toEqual([
       'IO 通信',
       '频率采集',
       '识别与周期',
-      '数据备份',
       '相机采集',
       '机器与 DI 通道',
       '设备环境',
     ])
     expect(sections.slice(0, 4).map((section) => section.findAll('.el-form-item').length)).toEqual([
-      3, 2, 4, 5,
+      3, 2, 4, 4,
     ])
     for (const section of sections) {
       expect(section.element.firstElementChild?.classList.contains('configuration-heading')).toBe(
@@ -125,7 +124,7 @@ describe('系统配置分区布局', () => {
       expect(label.text()).not.toBe('')
       expect(wrapper.find('[id="' + label.attributes('for') + '"]').exists()).toBe(true)
     }
-    expect(wrapper.findAll('.config-icon')).toHaveLength(7)
+    expect(wrapper.findAll('.config-icon')).toHaveLength(6)
     expect(wrapper.find('.config-icon button').exists()).toBe(false)
     expect(wrapper.get('[aria-label="设备环境"] h2').text()).toBe('设备环境')
 
@@ -160,26 +159,14 @@ describe('系统配置分区布局', () => {
     )
   })
 
-  it('数据备份卡片只显示固定值，点击不请求接口或改变草稿', async () => {
+  it('移除备份示例后只展示真实配置，并正常保存可编辑字段', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
-    const cards = wrapper.findAll('.configuration-preview')
-    expect(cards).toHaveLength(1)
-    expect(
-      cards[0]!.findAll<HTMLInputElement>('input').map((input) => input.element.value),
-    ).toEqual(['D:\\BeltVision\\backups', '已开启', '2026-10-01 00:05', '成功'])
-
-    // 示例控件不接受修改，操作按钮不触发表单提交或额外请求。
-    vi.mocked(api).mockClear()
-    for (const input of wrapper.findAll('.configuration-preview input')) {
-      expect(input.attributes('readonly')).toBeDefined()
-      await input.trigger('click')
-    }
-    expect(getButton('立即备份').attributes('type')).toBe('button')
-    await getButton('立即备份').trigger('click')
-    await getButton('立即备份').trigger('click')
-    await flushPromises()
-    expect(api).not.toHaveBeenCalled()
+    expect(wrapper.find('[aria-label="数据备份"]').exists()).toBe(false)
+    expect(wrapper.find('.configuration-preview, [id^="preview-backup-"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('立即备份')
+    expect(wrapper.text()).not.toContain('最近备份')
+    expect(wrapper.text()).not.toContain('自动备份')
     expect(wrapper.get('.configuration-messages').text()).toBe('已保存')
     expect(getButton('保存配置').attributes('disabled')).toBeDefined()
     expect(wrapper.find('[role="status"]').exists()).toBe(false)
@@ -225,7 +212,7 @@ describe('系统配置分区布局', () => {
     expect(cameraFields.get('[for="capture_timeout_ms"]').text()).toBe('采集超时时间')
 
     // 普通参数卡片直接排列字段，不增加空的控制行。
-    for (const sectionName of ['IO 通信', '频率采集', '数据备份']) {
+    for (const sectionName of ['IO 通信', '频率采集']) {
       const section = wrapper.get(`[aria-label="${sectionName}"]`)
       expect(section.find('.configuration-controls').exists()).toBe(false)
       expect(section.get('.configuration-fields').findAll('.el-form-item').length).toBeGreaterThan(
