@@ -294,6 +294,45 @@ async def test_unknown_orientation_preserves_all_evidence_and_commits_review(
     assert review_runtime.failures == []
 
 
+def create_ocr_line(text, confidence, left, top=0):
+    """构造有原图坐标的模拟识别行。"""
+    return {
+        "text": text,
+        "confidence": confidence,
+        "bbox": [left, top, left + 40, top + 20],
+    }
+
+
+def test_worker_direction_filters_one_frame_and_leaves_existing_missing_category_review(recognizer):
+    # 180° 时第一张图符合顺序，第二张图的两个弱列逆序。
+    frames = create_cycle_frames("1", "cycle-1")
+    worker = SimpleNamespace(recognize_prepared_images=Mock(return_value=[
+        {
+            "direction": 180,
+            "blocks": [{"lines": [
+                create_ocr_line("ABCDEFGHI", 0.95, 160),
+                create_ocr_line("1234567A", 0.9, 80),
+                create_ocr_line("001", 0.95, 0),
+            ]}],
+        },
+        {
+            "direction": 180,
+            "blocks": [{"lines": [
+                create_ocr_line("14", 0.99, 80),
+                create_ocr_line("1234568B", 0.99, 0),
+            ]}],
+        },
+    ]))
+
+    result = recognizer.recognize_qualified_frames(worker, "cycle-1", frames, prepare_selection(frames))
+
+    # 第一张图的文字正常入选，缺少 2 位候选时沿用既有复核原因。
+    assert result.recognized_lines == ("ABCDEFGHI", "1234567A", "001")
+    assert result.selected_frames == (frames[1],)
+    assert result.review_reason == "没有可靠的 2 位文字"
+    assert result.review_frames is frames
+
+
 @pytest.mark.asyncio
 async def test_tied_text_votes_preserve_partial_results_and_all_original_evidence(recognizer, review_runtime):
     # 两张抽选图中的 3 位文字票数并列，其余类别各有可靠结果。
@@ -302,14 +341,14 @@ async def test_tied_text_votes_preserve_partial_results_and_all_original_evidenc
     worker = SimpleNamespace(recognize_prepared_images=Mock(return_value=[
         {
             "blocks": [{"lines": [
-                {"text": "ABCDEFGHI", "confidence": 0.95},
-                {"text": "1234567A", "confidence": 0.9},
-                {"text": "001", "confidence": 0.95},
-                {"text": "14", "confidence": 0.95},
+                create_ocr_line("ABCDEFGHI", 0.95, 0),
+                create_ocr_line("1234567A", 0.9, 60),
+                create_ocr_line("001", 0.95, 120),
+                create_ocr_line("14", 0.95, 180),
             ]}],
         },
         {
-            "blocks": [{"lines": [{"text": "007", "confidence": 0.99}]}],
+            "blocks": [{"lines": [create_ocr_line("007", 0.99, 120)]}],
         },
     ]))
 
@@ -367,12 +406,17 @@ async def test_eight_character_sources_survive_result_and_evidence_storage(
     ])
 
     # 模拟一次 Worker 返回，保留真实终选和结果整理流程。
+    left_by_length = {
+        8: 60,
+        3: 120,
+        2: 180,
+    }
     image_results = []
     for lines in (first_lines, second_lines):
         image_results.append({
             "blocks": [{"lines": [
-                {"text": text, "confidence": confidence}
-                for text, confidence in lines
+                create_ocr_line(text, confidence, left_by_length.get(len(text), 0), index * 24)
+                for index, (text, confidence) in enumerate(lines)
             ]}],
         })
     worker = SimpleNamespace(recognize_prepared_images=Mock(return_value=image_results))

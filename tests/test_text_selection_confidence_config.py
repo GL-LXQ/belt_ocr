@@ -30,15 +30,17 @@ def test_yaml_threshold_controls_all_four_categories(tmp_path, minimum_confidenc
         {
             "text": text,
             "confidence": minimum_confidence,
+            "bbox": [index * 60, 0, index * 60 + 40, 20],
         }
-        for text in qualified_texts
+        for index, text in enumerate(qualified_texts)
     ]
     rejected_lines = [
         {
             "text": text,
             "confidence": minimum_confidence - 0.00001,
+            "bbox": [index * 60, 30, index * 60 + 40, 50],
         }
-        for text in rejected_texts
+        for index, text in enumerate(rejected_texts)
     ] * 3
     frame_results = [{
         "frame_id": frame.frame_id,

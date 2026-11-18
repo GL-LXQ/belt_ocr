@@ -6,11 +6,12 @@ import numpy as np
 import re
 import threading
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import combinations
 from pathlib import Path
 
 import cv2
@@ -38,6 +39,13 @@ from src.ocr_pipeline.ocr_worker_pool import OcrWorkerPool
 
 
 logger = logging.getLogger(__name__)
+
+TEXT_CATEGORY_ORDER = {
+    ">8 位": 1,
+    "8 位": 2,
+    "3 位": 3,
+    "2 位": 4,
+}
 
 
 def normalize_text(text: str) -> str:
@@ -558,11 +566,12 @@ class TextRecognizer:
                 review_reason=direction_review_reason,
             )
 
-        # 按输入顺序将 OCR 结果与对应的 frame_id 组合。
+        # 为每张图保留 OCR 结果、周期方向和来源帧。
         frame_results = [
             {
                 "frame_id": frame.frame_id,
                 "blocks": image_result["blocks"],
+                "direction": image_result.get("direction"),
             }
             for frame, image_result in zip(result_frames, image_results)
         ]
@@ -1025,7 +1034,8 @@ class TextRecognizer:
     ]:
         """按长文本、8、3、2 字符类别选出最终文字、原始置信度及证据图片。
 
-        处理规则：先清洗文字，只保留英文字母和数字并统一转成大写。
+        处理规则：先在单图内按位置归列，再筛选框宽、类别和列的阅读顺序。
+        文字只保留英文字母和数字并统一转成大写。
         长文本长度必须大于 8 位；3、2 字符必须全部是数字。
         四类文字统一使用配置中的最低置信度，等于门槛时保留。
         长文本、3、2 字符按合格的完整文字计票，最高票数并列时人工复核；
@@ -1036,7 +1046,7 @@ class TextRecognizer:
         某类没有候选、格式不符合要求或置信度不足时，记录人工复核原因。
 
         Args:
-            frame_results: 每张图片的 frame_id 和 OCR blocks。
+            frame_results: 每张图片的 frame_id、含文字框的 OCR blocks 和可选周期方向。
             frames: 本轮经过筛选的 CycleFrame，保持原有采集顺序。
 
         Returns:
@@ -1078,7 +1088,7 @@ class TextRecognizer:
         cycle_id = frames[0].cycle_id if frames else None
 
         # 按原有复核顺序准备四类候选及格式规则。
-        candidates_by_category: dict[str, list[dict]] = {
+        reliable_candidates_by_category: dict[str, list[dict]] = {
             ">8 位": [],
             "3 位": [],
             "2 位": [],
@@ -1090,67 +1100,72 @@ class TextRecognizer:
             "8 位": r"[0-9]{7}[A-Z]",
         }
 
-        # 清洗文字，按字符数收集候选并保留每条文字行的来源。
+        # 记录各类文字通过长度、格式和置信度检查的情况。
+        categories_by_length = set()
+        categories_with_valid_format = set()
+        categories_with_qualified_lines = set()
+
         for frame_result in frame_results:
-            for block in frame_result["blocks"]:
-                for line in block["lines"]:
+            # 用同图所有文字框归列并去掉偏窄的行。
+            frame_lines = [line for block in frame_result["blocks"] for line in block["lines"]]
+            qualified_columns = []
+            for column in self._group_text_columns(frame_lines):
+                qualified_lines = []
+                for line in column:
+                    # 清洗文字并检查类别格式。
                     recognized_text = normalize_text(line["text"])
                     character_length = len(recognized_text)
                     if character_length <= 8 and character_length not in (8, 3, 2):
                         continue
-
                     category = ">8 位" if character_length > 8 else f"{character_length} 位"
-                    candidates_by_category[category].append({
+                    categories_by_length.add(category)
+                    if category in text_patterns and not re.fullmatch(text_patterns[category], recognized_text):
+                        continue
+                    categories_with_valid_format.add(category)
+
+                    # 通过格式检查的行统一使用配置中的置信度门槛。
+                    confidence = line.get("confidence")
+                    confidence_is_usable = (
+                        not isinstance(confidence, bool)
+                        and isinstance(confidence, (int, float))
+                        and math.isfinite(confidence)
+                    )
+                    if not confidence_is_usable:
+                        error_category = "长文本" if category == ">8 位" else f"{category}文字"
+                        raise OCRProcessingError(f"{error_category}置信度不是有限数值")
+                    if confidence < minimum_confidence:
+                        continue
+                    categories_with_qualified_lines.add(category)
+                    qualified_lines.append({
                         "recognized_text": recognized_text,
-                        "confidence": line.get("confidence"),
+                        "confidence": confidence,
                         "frame_id": frame_result["frame_id"],
+                        "bbox": line["bbox"],
+                        "category": category,
                     })
 
-        # 四类统一检查格式和置信度，保留原有缺少可靠候选的复核原因。
-        reliable_candidates_by_category: dict[str, list[dict]] = {}
+                # 只将有合格行的列交给单图类别筛选。
+                if qualified_lines:
+                    qualified_columns.append(qualified_lines)
+
+            # 将通过单图筛选的行加入全周期候选。
+            for candidate in self._select_frame_text_lines(qualified_columns, frame_result.get("direction")):
+                reliable_candidates_by_category[candidate["category"]].append(candidate)
+
+        # 沿用原有复核文案，单图筛选后缺失的类别按没有可靠候选处理。
         review_reasons_by_category: dict[str, str] = {}
-        for category, candidates in candidates_by_category.items():
+        for category, candidates in reliable_candidates_by_category.items():
+            if candidates:
+                continue
+
             category_description = "长文本" if category == ">8 位" else f" {category}文字"
-            missing_reason = f"没有可靠的{category_description}"
-            if not candidates:
-                review_reasons_by_category[category] = missing_reason
-                continue
-
-            # 3、2 位只保留纯数字，8 位只保留前七位数字加一位字母。
-            if category in text_patterns:
-                candidates = [
-                    candidate for candidate in candidates
-                    if re.fullmatch(text_patterns[category], candidate["recognized_text"])
-                ]
-            if not candidates:
-                review_reasons_by_category[category] = (
-                    f"没有格式正确的 {category}文字" if category in ("3 位", "2 位") else missing_reason
-                )
-                continue
-
-            # 检查全部格式正确的候选，非法置信度继续抛出处理异常。
-            reliable_candidates = []
-            for candidate in candidates:
-                confidence = candidate["confidence"]
-                confidence_is_usable = (
-                    not isinstance(confidence, bool)
-                    and isinstance(confidence, (int, float))
-                    and math.isfinite(confidence)
-                )
-                if not confidence_is_usable:
-                    error_category = "长文本" if category == ">8 位" else f"{category}文字"
-                    raise OCRProcessingError(f"{error_category}置信度不是有限数值")
-
-                # 四类使用同一门槛，保留合格行的原始顺序和重复内容。
-                if confidence >= minimum_confidence:
-                    reliable_candidates.append(candidate)
-
-            # 记录过滤后的候选，或沿用全部低于门槛的复核原因。
-            reliable_candidates_by_category[category] = reliable_candidates
-            if not reliable_candidates:
-                review_reasons_by_category[category] = (
-                    f"{category}文字最高置信度不足" if category in ("3 位", "2 位") else missing_reason
-                )
+            reason = f"没有可靠的{category_description}"
+            if category in ("3 位", "2 位") and category in categories_by_length:
+                if category not in categories_with_valid_format:
+                    reason = f"没有格式正确的 {category}文字"
+                elif category not in categories_with_qualified_lines:
+                    reason = f"{category}文字最高置信度不足"
+            review_reasons_by_category[category] = reason
 
         # 长文本、3 位、2 位分别按完整内容投票，并列类别不生成结果。
         selected_candidates: list[dict] = []
@@ -1177,16 +1192,7 @@ class TextRecognizer:
             selected_candidates.extend(eight_winners)
 
         # 将最终结果按长文本、8、3、2 字符类别排序。
-        category_order = {
-            8: 1,
-            3: 2,
-            2: 3,
-        }
-        selected_candidates.sort(
-            key=lambda candidate: (
-                0 if len(candidate["recognized_text"]) > 8 else category_order[len(candidate["recognized_text"])],
-            )
-        )
+        selected_candidates.sort(key=lambda candidate: TEXT_CATEGORY_ORDER[candidate["category"]])
 
         # 按已排序候选生成正式识别文字。
         recognized_lines = tuple(
@@ -1212,7 +1218,7 @@ class TextRecognizer:
         # 按原有类别顺序合并复核原因并记录日志。
         review_reasons = [
             review_reasons_by_category[category]
-            for category in candidates_by_category
+            for category in reliable_candidates_by_category
             if category in review_reasons_by_category
         ]
         review_reason = "；".join(review_reasons) or None
@@ -1227,6 +1233,137 @@ class TextRecognizer:
             review_reason,
             recognized_confidences,
         )
+
+    @staticmethod
+    def _group_text_columns(lines: list[dict]) -> list[list[dict]]:
+        """按横向重叠归列，再用整列宽度过滤偏窄的文字行。
+
+        Args:
+            lines: 单张图内所有 REC 文字行，包含原始 ROI 的 bbox。
+
+        Returns:
+            按列首次出现顺序排列的文字行，已移除退化框和偏窄行。
+        """
+        # 先剔除没有有效宽度的文字框。
+        valid_lines = []
+        horizontal_bounds = []
+        for line in lines:
+            left, right = line["bbox"][::2]
+            if right > left:
+                valid_lines.append(line)
+                horizontal_bounds.append((left, right))
+
+        # 给每行分配初始列索引。
+        column_roots = list(range(len(valid_lines)))
+
+        def find_column_root(line_index: int) -> int:
+            """查找该行所属列并缩短查找路径。"""
+            while column_roots[line_index] != line_index:
+                column_roots[line_index] = column_roots[column_roots[line_index]]
+                line_index = column_roots[line_index]
+            return line_index
+
+        # 两两比较横向重叠，达到较窄框半宽时连成同一列。
+        for first_index, second_index in combinations(range(len(horizontal_bounds)), 2):
+            first_left, first_right = horizontal_bounds[first_index]
+            second_left, second_right = horizontal_bounds[second_index]
+            overlap = min(first_right, second_right) - max(first_left, second_left)
+            narrower_width = min(first_right - first_left, second_right - second_left)
+            if overlap >= narrower_width * 0.50:
+                column_roots[find_column_root(second_index)] = find_column_root(first_index)
+
+        # 按最终列索引收集文字行。
+        lines_by_column = defaultdict(list)
+        for line_index, line in enumerate(valid_lines):
+            lines_by_column[find_column_root(line_index)].append(line)
+
+        # 用列内所有框算外接宽度，过滤不足列宽四分之三的行。
+        columns = []
+        for column in lines_by_column.values():
+            column_width = max(line["bbox"][2] for line in column) - min(line["bbox"][0] for line in column)
+            columns.append([line for line in column if line["bbox"][2] - line["bbox"][0] >= column_width * 0.75])
+        return columns
+
+    def _select_frame_text_lines(self, qualified_columns: list[list[dict]], direction: int | None) -> list[dict]:
+        """筛选单图的列内类别和列间顺序。
+
+        Args:
+            qualified_columns: 归列后通过框宽、格式和置信度检查的文字行。
+            direction: 周期方向，None 时跳过列间顺序检查。
+
+        Returns:
+            单张图保留的合格文字行。
+        """
+        # 每列只留行数最多的类别，最高行数并列时丢掉整列。
+        retained_columns = []
+        for column in qualified_columns:
+            category_counts = Counter(line["category"] for line in column).most_common(2)
+            winning_category, winning_count = category_counts[0]
+            if len(category_counts) == 2 and category_counts[1][1] == winning_count:
+                continue
+            retained_columns.append([line for line in column if line["category"] == winning_category])
+
+        # 已判向的图片按阅读顺序检查列间冲突。
+        if direction is not None:
+            retained_columns = self._filter_columns_by_reading_order(retained_columns, direction)
+
+        return [line for column in retained_columns for line in column]
+
+    @staticmethod
+    def _filter_columns_by_reading_order(columns: list[list[dict]], direction: int) -> list[list[dict]]:
+        """按阅读顺序剔除互相冲突的文字列。
+
+        Args:
+            columns: 每列只含同一类别的合格行。
+            direction: 本轮文字方向，值为 0 或 180。
+
+        Returns:
+            保留的文字列，整图淘汰时返回空列表。
+        """
+        # 只用保留行计算列中心，同中心时保留原列顺序。
+        ordered_columns = sorted(
+            columns,
+            key=lambda column: (min(line["bbox"][0] for line in column) + max(line["bbox"][2] for line in column)) / 2,
+            reverse=direction == 180,
+        )
+
+        # 统计强列并整理每列的类别序号。
+        strong_indices = {index for index, column in enumerate(ordered_columns) if len(column) >= 2}
+        category_orders = [TEXT_CATEGORY_ORDER[column[0]["category"]] for column in ordered_columns]
+
+        # 逐对找出逆序、同号和首尾共现的列。
+        rejected_by_strong = set()
+        weak_conflicts = []
+        for left_index, right_index in combinations(range(len(ordered_columns)), 2):
+            left_order, right_order = category_orders[left_index], category_orders[right_index]
+            if left_order < right_order and (left_order, right_order) != (1, 4):
+                continue
+
+            # 强列互相冲突或全是弱列时，淘汰整图。
+            left_is_strong = left_index in strong_indices
+            right_is_strong = right_index in strong_indices
+            if not strong_indices or (left_is_strong and right_is_strong):
+                return []
+
+            # 优先淘汰与强列冲突的弱列。
+            if left_is_strong:
+                rejected_by_strong.add(right_index)
+            elif right_is_strong:
+                rejected_by_strong.add(left_index)
+            else:
+                weak_conflicts.append((left_index, right_index))
+
+        # 剩余弱列之间有冲突时，同时淘汰双方。
+        rejected_by_weak = {
+            index
+            for left_index, right_index in weak_conflicts
+            if left_index not in rejected_by_strong and right_index not in rejected_by_strong
+            for index in (left_index, right_index)
+        }
+
+        # 返回没有冲突的文字列。
+        rejected_indices = rejected_by_strong | rejected_by_weak
+        return [column for index, column in enumerate(ordered_columns) if index not in rejected_indices]
 
     def _select_text_by_votes(self, candidates: list[dict], category: str) -> tuple[dict | None, str | None]:
         """按完整内容计票，选出唯一获胜文字及其实际证据来源。

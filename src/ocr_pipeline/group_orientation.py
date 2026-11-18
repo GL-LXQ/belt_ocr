@@ -1,14 +1,16 @@
-"""根据同一张图片中最宽文字组的位置判断周期方向。"""
+"""根据每张有效图片中最宽文字组的位置投票判向。"""
+
+from collections import Counter
 
 
 def determine_group_orientation(plans: list[dict]) -> dict:
-    """优先从三组图片判向，没有可用三组图片时使用两组图片。
+    """优先让三组图片投票，没有可用三组图片时让宽度比合格的两组图片投票。
 
     Args:
         plans: 按周期图片顺序保存的裁剪计划，包含筛选后的 initial_groups。
 
     Returns:
-        direction 为 0、180 或 None，image_index 为所选图片索引，candidates 保存各图片的判向依据。
+        direction 为 0、180 或 None，image_index 为代表图片索引，candidates 保存各图片的判向依据。
     """
     # 按原始图片顺序整理初步文字组的位置和尺寸。
     candidates = []
@@ -40,6 +42,8 @@ def determine_group_orientation(plans: list[dict]) -> dict:
             reason = "有效文字组数量不是两个或三个"
         elif widths.count(max(widths)) != 1:
             reason = "无法确定唯一最宽文字组"
+        elif group_count == 2 and max(widths) < min(widths) * 1.5:
+            reason = "较宽组不足较窄组的 1.5 倍"
         else:
             widest_group_index = widths.index(max(widths))
             if widest_group_index == 0:
@@ -68,7 +72,19 @@ def determine_group_orientation(plans: list[dict]) -> dict:
         -candidate["width_difference"] if candidate["group_count"] == 2 else 0,
         candidate["image_index"],
     ))
-    selected = next((candidate for candidate in candidates if candidate["reason"] is None), None)
+
+    # 只让优先级最高的一档有效图片投票。
+    valid_candidates = [candidate for candidate in candidates if candidate["direction"] is not None]
+    selected = None
+    if valid_candidates:
+        voting_group_count = valid_candidates[0]["group_count"]
+        voting_candidates = [
+            candidate for candidate in valid_candidates if candidate["group_count"] == voting_group_count
+        ]
+
+        # 取获胜方向排序最靠前的图片，票数相同时也沿用原排序。
+        vote_counts = Counter(candidate["direction"] for candidate in voting_candidates)
+        selected = max(voting_candidates, key=lambda candidate: vote_counts[candidate["direction"]])
 
     # 返回完整候选记录，方向未知时保留各图片的拒绝原因。
     return {
@@ -76,7 +92,7 @@ def determine_group_orientation(plans: list[dict]) -> dict:
         "status": "reliable" if selected is not None else "unknown",
         "image_index": selected["image_index"] if selected is not None else None,
         "selected": selected,
-        "selection_rule": "三组优先按整组高度差、原始顺序；两组兜底按整组高度差、宽度差、原始顺序",
+        "selection_rule": "三组优先投票，两组宽度比至少 1.5 才能兜底投票。平票沿用组高差、两组宽差及原始顺序。",
         "candidates": candidates,
         "reason": None if selected is not None else "所有图片均不满足文字组判向条件",
     }

@@ -240,7 +240,8 @@ def test_debug_saves_corrected_crops_and_original_coordinate_results(debug_cycle
     "widths_by_image, selected_identifier, direction",
     [
         ([[35, 70], [70, 35], [70, 30, 35]], 3, 0),
-        ([[35, 70, 30], [70, 70, 30], [40, 45]], 3, 180),
+        ([[35, 70, 30], [70, 70, 30], [40, 60]], 3, 180),
+        ([[70, 30, 35], [70, 30, 35], [35, 30, 70], [35, 30, 70], [35, 30, 70]], 3, 180),
         ([[35, 70, 30], [35, 30, 70]], 2, 180),
     ],
 )
@@ -313,7 +314,7 @@ def test_model_failure_is_not_orientation_review(debug_cycle, failed_call):
     assert not debug_cycle.models.recognition_calls
 
 
-def test_debug_and_production_return_same_blocks(debug_cycle):
+def test_debug_and_production_return_same_blocks_and_direction(debug_cycle):
     images = write_inputs(debug_cycle.input_directory, 2)
     summary = debug.run_debug(
         debug_cycle.input_directory, debug_cycle.output_directory,
@@ -334,7 +335,6 @@ def test_debug_and_production_return_same_blocks(debug_cycle):
     )
     assert summary["success"] == 2
     for identifier, result in enumerate(results, 1):
-        assert (
-            result["blocks"]
-            == read_result(debug_cycle.output_directory, identifier)["ocr"]["blocks"]
-        )
+        debug_result = read_result(debug_cycle.output_directory, identifier)["ocr"]
+        assert result["blocks"] == debug_result["blocks"]
+        assert result["direction"] == debug_result["direction"]

@@ -945,7 +945,7 @@ class PaddleOCRBackend:
         images: list[np.ndarray],
         *,
         diagnostic_callback: Callable[[dict], None] | None = None,
-    ) -> list[list[OCRLine]]:
+    ) -> tuple[list[list[OCRLine]], int | None]:
         """完成全周期首次检测、文字组判向、裁剪重检和分批识别。
 
         Args:
@@ -953,11 +953,14 @@ class PaddleOCRBackend:
             diagnostic_callback: 接收 DET、判向、REC 和周期耗时的诊断回调。
 
         Returns:
-            与输入图片一一对应的原图坐标文字行；方向未知时抛出
-            TextOrientationUnknownError，不执行第二次 DET 和 REC。
+            与输入图片一一对应的原图坐标文字行，以及本轮方向。空输入时方向为 None。
+            有输入且方向未知时抛出 TextOrientationUnknownError，不执行第二次 DET 和 REC。
         """
         if not images:
-            return []
+            return (
+                [],
+                None,
+            )
 
         # 本周期的检测计划、方向结果和计时仅保存在当前调用内。
         prepared_batches = []
@@ -1073,7 +1076,10 @@ class PaddleOCRBackend:
                         "elapsed_ms": (perf_counter() - started_at) * 1000,
                         "raw_lines": output[batch_start:batch_end],
                     })
-            return output
+            return (
+                output,
+                direction,
+            )
         except TextOrientationUnknownError:
             raise
         except Exception as exception:

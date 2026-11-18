@@ -85,7 +85,7 @@ def test_different_sized_camera_frames_keep_local_origin_without_yaml_recrop(tmp
 
     # 共用 OCR 引擎按逐图元数据处理，不调用全幅裁剪入口。
     backend = Mock()
-    backend.predict_cycle.return_value = [[], []]
+    backend.predict_cycle.return_value = ([[], []], 0)
     engine = BeltOCREngine(load_config(path), backend=backend)
     engine._prepare_image = Mock(side_effect=AssertionError("不能重复裁剪相机区域"))
     inputs = [(frame.enhanced_image, {

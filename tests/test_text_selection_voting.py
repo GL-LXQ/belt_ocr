@@ -5,10 +5,10 @@ from types import SimpleNamespace
 import pytest
 
 from src.exceptions import OCRProcessingError
-from src.text_recognizer import TextRecognizer
+from src.text_recognizer import TextRecognizer, normalize_text
 
 
-def select_text(frame_lines):
+def select_text(frame_lines, *, direction=None, frame_bounds=None):
     """将分帧的模拟 REC 行交给正式文字终选，返回结果及原始帧。"""
     # 按输入顺序创建带周期身份的来源帧。
     frames = tuple(
@@ -16,19 +16,33 @@ def select_text(frame_lines):
         for number in range(1, len(frame_lines) + 1)
     )
 
-    # 保留每条 REC 行及其所在图片，不合并相同内容。
+    # 默认给四类文字各自一列，指定坐标时使用传入的横向范围。
+    left_by_length = {
+        8: 80,
+        3: 160,
+        2: 240,
+    }
     frame_results = []
-    for frame, lines in zip(frames, frame_lines):
-        recognized_lines = [
-            {
+    for frame_index, (frame, lines) in enumerate(zip(frames, frame_lines)):
+        recognized_lines = []
+        for line_index, (text, confidence) in enumerate(lines):
+            left = left_by_length.get(len(normalize_text(text)), 0)
+            right = left + 40
+            if frame_bounds is not None:
+                left, right = frame_bounds[frame_index][line_index]
+
+            # 每条模拟行放入独立的 OCR block。
+            top = line_index * 100
+            recognized_lines.append({
                 "text": text,
                 "confidence": confidence,
-            }
-            for text, confidence in lines
-        ]
+                "bbox": [left, top, right, top + 20],
+            })
+
         frame_results.append({
             "frame_id": frame.frame_id,
-            "blocks": [{"lines": recognized_lines}],
+            "blocks": [{"lines": [line]} for line in recognized_lines],
+            "direction": direction,
         })
 
     # 跳过模型初始化，执行生产代码中的完整终选。
@@ -339,3 +353,108 @@ def test_review_reasons_keep_category_order_after_shared_filtering():
         "没有格式正确的 2 位文字",
         "没有可靠的 8 位文字",
     ]
+
+
+@pytest.mark.parametrize("bridge", [("001", 0.89), ("AB", 0.99)])
+def test_columns_use_transitive_half_width_overlap_even_with_unqualified_bridge(bridge):
+    # 中间框恰好以半宽搭接两端，三框的全列宽使两端合格行都偏窄。
+    result, frames = select_text(
+        [[("ABCDEFGHI", 0.99), bridge, ("14", 0.99), ("1234567A", 0.95)]],
+        frame_bounds=[[(0, 100), (80, 120), (100, 160), (220, 260)]],
+    )
+    assert result[0] == ("1234567A",)
+    assert result[1] == frames
+
+
+def test_column_width_cutoff_includes_exactly_three_quarters():
+    # 列宽 80，宽 60 的行保留，宽 59 的异类行在类别计数前淘汰。
+    result, _ = select_text(
+        [[("AB", 0.99), ("1234567A", 0.9), ("007", 0.99)]],
+        frame_bounds=[[(0, 40), (20, 80), (21, 80)]],
+    )
+    assert result[0] == ("1234567A",)
+    assert result[4] == (0.9,)
+
+
+def test_zero_and_negative_width_boxes_are_discarded():
+    result, _ = select_text(
+        [[("ABCDEFGHI", 0.95), ("1234567A", 0.99), ("007", 0.99)]],
+        frame_bounds=[[(0, 40), (40, 40), (80, 70)]],
+    )
+    assert result[0] == ("ABCDEFGHI",)
+
+
+@pytest.mark.parametrize(
+    "lines, expected",
+    [
+        ([("001", 0.9), ("001", 0.91), ("14", 0.99), ("1234567A", 0.99)], ("001",)),
+        ([("001", 0.9), ("14", 0.99)], ()),
+        ([("001", 0.9)] * 2 + [("14", 0.99)] * 2 + [("1234567A", 0.99)], ()),
+    ],
+    ids=["unique-highest-count", "two-way-tie", "tie-with-lower-count"],
+)
+def test_column_keeps_only_unique_highest_category_even_without_direction(lines, expected):
+    result, _ = select_text([lines], frame_bounds=[[(0, 40)] * len(lines)])
+    assert result[0] == expected
+
+
+@pytest.mark.parametrize(
+    "direction, expected",
+    [(0, ()), (180, ("ABCDEFGHI", "1234567A", "001")), (None, ("ABCDEFGHI", "1234567A", "001"))],
+)
+def test_reading_order_uses_direction_with_unrotated_coordinates(direction, expected):
+    result, _ = select_text(
+        [[("1234567A", 0.95), ("001", 0.95), ("ABCDEFGHI", 0.95)]],
+        direction=direction,
+        frame_bounds=[[(80, 120), (0, 40), (160, 200)]],
+    )
+    assert result[0] == expected
+
+
+@pytest.mark.parametrize(
+    "columns, expected",
+    [
+        ([["001"] * 2, ["1234567A"] * 2, ["14"]], ()),
+        ([["001"] * 2, ["001"] * 2], ()),
+        ([["ABCDEFGHI"] * 2, ["1234567A"], ["14"] * 2], ()),
+        ([["001"], ["001"]], ()),
+        ([["ABCDEFGHI"], ["1234567A"], ["14"]], ()),
+        ([["001"], ["1234567A"] * 2, ["1234568A"], ["007"], ["14"]], ("1234567A", "007", "14")),
+        ([["ABCDEFGHI"] * 2, ["1234567A"], ["001"], ["14"]], ("ABCDEFGHI", "1234567A", "001")),
+        ([["001"], ["1234567A"], ["14"] * 2], ("14",)),
+        ([["001"], ["007"], ["14"] * 2], ("14",)),
+        ([["ABCDEFGHI"], ["1234567A"] * 2, ["14"]], ("1234567A",)),
+    ],
+    ids=[
+        "strong-inversion",
+        "strong-duplicate-category",
+        "strong-first-and-last",
+        "weak-only-duplicate-category",
+        "weak-only-first-and-last",
+        "reject-weak-against-strong-first",
+        "reject-last-against-strong-first",
+        "remaining-weak-inversion",
+        "remaining-weak-duplicate-category",
+        "remaining-weak-first-and-last",
+    ],
+)
+def test_reading_order_resolves_strong_and_weak_conflicts(columns, expected):
+    lines = [(text, 0.95) for column in columns for text in column]
+    bounds = [(index * 60, index * 60 + 40) for index, column in enumerate(columns) for text in column]
+    result, _ = select_text([lines], direction=0, frame_bounds=[bounds])
+    assert result[0] == expected
+
+
+@pytest.mark.parametrize("direction", [0, 180])
+def test_reading_order_keeps_column_order_when_centers_match(direction):
+    columns = [
+        [{
+            "category": "8 位",
+            "bbox": [0, 0, 80, 10],
+        }],
+        [{
+            "category": "3 位",
+            "bbox": [20, 20, 60, 30],
+        }],
+    ]
+    assert TextRecognizer._filter_columns_by_reading_order(columns, direction) == columns

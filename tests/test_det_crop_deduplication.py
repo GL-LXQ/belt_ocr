@@ -1,12 +1,13 @@
 """验证正式两阶段 DET 的批内裁剪去重和诊断归属。"""
 
 from itertools import chain, repeat
+from pathlib import Path
 
 import numpy as np
 import pytest
 from pydantic import ValidationError
 
-from src.ocr_pipeline.config import OCRConfig
+from src.ocr_pipeline.config import OCRConfig, load_config
 from test_two_stage_detection import create_backend, create_polygon
 
 
@@ -31,12 +32,13 @@ def test_cycle_deduplication_stays_within_original_batches(create_backend):
         [second_result],
     ]
     events = []
-    results = backend.predict_cycle(
+    results, direction = backend.predict_cycle(
         [np.zeros((60, 600, 3), dtype=np.uint8)] * 4,
         diagnostic_callback=events.append,
     )
 
     # 相同裁剪只在原批次内去重，两个批次分别保留自己的首张图片。
+    assert direction == 0
     assert [len(lines) for lines in results] == [1, 0, 1, 0]
     assert [
         len(call.kwargs["input"]) for call in detection.predict.call_args_list
@@ -321,3 +323,9 @@ def test_deduplication_configuration_defaults_and_supported_keep_count():
     assert configuration.det_crop_dedup_width_ratio == 0.05
     assert configuration.det_crop_dedup_keep_count == 1
     assert OCRConfig(det_crop_dedup_keep_count=2).det_crop_dedup_keep_count == 2
+
+
+def test_production_configuration_keeps_two_similar_crops():
+    configuration_path = Path(__file__).resolve().parents[1] / "config" / "config.yaml"
+    configuration = load_config(configuration_path)
+    assert configuration.ocr.det_crop_dedup_keep_count == 2

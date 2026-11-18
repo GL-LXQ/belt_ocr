@@ -5,6 +5,15 @@ import pytest
 import src.text_recognizer as text_recognizer_module
 
 
+def create_recognized_line(text, confidence, bbox=None):
+    """构造带坐标的模拟识别行。"""
+    return {
+        "text": text,
+        "confidence": confidence,
+        "bbox": bbox if bbox is not None else [0, 0, 80, 20],
+    }
+
+
 def test_normalize_text_removes_non_ascii_alphanumeric_and_uppercases_letters():
     assert text_recognizer_module.normalize_text("a.b_12") == "AB12"
     assert text_recognizer_module.normalize_text("ab-12") == "AB12"
@@ -23,8 +32,8 @@ def test_normalized_candidates_share_the_same_candidate_statistics():
         "frame_id": "frame-1",
         "blocks": [{
             "lines": [
-                {"text": "1234-567 A", "confidence": 0.90},
-                {"text": "1234567A", "confidence": 0.95},
+                create_recognized_line("1234-567 A", 0.90),
+                create_recognized_line("1234567A", 0.95, [0, 30, 80, 50]),
             ],
         }],
     }]
@@ -41,7 +50,7 @@ def test_empty_normalized_text_does_not_enter_candidate_statistics():
     frame = SimpleNamespace(cycle_id="cycle-1", frame_id="frame-1")
     frame_results = [{
         "frame_id": "frame-1",
-        "blocks": [{"lines": [{"text": "- _ .", "confidence": 0.99}]}],
+        "blocks": [{"lines": [create_recognized_line("- _ .", 0.99)]}],
     }]
 
     result = recognizer.generate_final_text_and_images(frame_results, (frame,))
@@ -58,7 +67,7 @@ def test_text_longer_than_eight_characters_is_long_text(character_length):
     recognized_text = "A" * character_length
     frame_results = [{
         "frame_id": "frame-1",
-        "blocks": [{"lines": [{"text": recognized_text, "confidence": 0.9}]}],
+        "blocks": [{"lines": [create_recognized_line(recognized_text, 0.9)]}],
     }]
 
     result = recognizer.generate_final_text_and_images(frame_results, (frame,))
@@ -74,7 +83,7 @@ def test_eight_characters_are_not_long_text():
     frame = SimpleNamespace(cycle_id="cycle-1", frame_id="frame-1")
     frame_results = [{
         "frame_id": "frame-1",
-        "blocks": [{"lines": [{"text": "1234567A", "confidence": 0.9}]}],
+        "blocks": [{"lines": [create_recognized_line("1234567A", 0.9)]}],
     }]
 
     result = recognizer.generate_final_text_and_images(frame_results, (frame,))
@@ -91,11 +100,11 @@ def test_long_text_filters_low_confidence_before_voting():
     frame_results = [
         {
             "frame_id": "frame-1",
-            "blocks": [{"lines": [{"text": "A" * 22, "confidence": 0.89999}]}],
+            "blocks": [{"lines": [create_recognized_line("A" * 22, 0.89999)]}],
         },
         {
             "frame_id": "frame-2",
-            "blocks": [{"lines": [{"text": "B" * 16, "confidence": 0.9}]}],
+            "blocks": [{"lines": [create_recognized_line("B" * 16, 0.9)]}],
         },
     ]
 
@@ -118,13 +127,13 @@ def test_long_text_prefers_more_votes_over_length_and_confidence():
         {
             "frame_id": "frame-1",
             "blocks": [{"lines": [
-                {"text": "A" * 16, "confidence": 0.9},
-                {"text": "A" * 16, "confidence": 0.95},
+                create_recognized_line("A" * 16, 0.9),
+                create_recognized_line("A" * 16, 0.95, [0, 30, 80, 50]),
             ]}],
         },
         {
             "frame_id": "frame-2",
-            "blocks": [{"lines": [{"text": "B" * 22, "confidence": 0.99}]}],
+            "blocks": [{"lines": [create_recognized_line("B" * 22, 0.99)]}],
         },
     ]
 
@@ -145,11 +154,11 @@ def test_long_text_filters_unqualified_content_and_keeps_other_categories_order(
     frame_results = [{
         "frame_id": "frame-1",
         "blocks": [{"lines": [
-            {"text": "A" * 16, "confidence": 0.81},
-            {"text": "B" * 16, "confidence": 0.91},
-            {"text": "1234567A", "confidence": 0.9},
-            {"text": "123", "confidence": 0.9},
-            {"text": "12", "confidence": 0.9},
+            create_recognized_line("A" * 16, 0.81),
+            create_recognized_line("B" * 16, 0.91, [0, 30, 80, 50]),
+            create_recognized_line("1234567A", 0.9, [100, 0, 150, 20]),
+            create_recognized_line("123", 0.9, [170, 0, 200, 20]),
+            create_recognized_line("12", 0.9, [220, 0, 240, 20]),
         ]}],
     }]
 
@@ -166,7 +175,7 @@ def test_no_reliable_long_text_requests_manual_review():
     frame = SimpleNamespace(cycle_id="cycle-1", frame_id="frame-1")
     frame_results = [{
         "frame_id": "frame-1",
-        "blocks": [{"lines": [{"text": "A" * 9, "confidence": 0.79}]}],
+        "blocks": [{"lines": [create_recognized_line("A" * 9, 0.79)]}],
     }]
 
     result = recognizer.generate_final_text_and_images(frame_results, (frame,))

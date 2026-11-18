@@ -280,8 +280,12 @@ def test_selection_uses_first_qualified_frames_and_keeps_pixels_and_evidence(mon
             assert metadata["scale_y"] == 3.0
         results = [{"blocks": []} for image in images]
         results[5] = {"blocks": [{"lines": [
-            {"text": text, "confidence": .95}
-            for text in ("12345678901234567890", "1234567A", "123", "12")
+            {
+                "text": text,
+                "confidence": .95,
+                "bbox": [index * 60, 0, index * 60 + 40, 20],
+            }
+            for index, text in enumerate(("12345678901234567890", "1234567A", "123", "12"))
         ]}]}
         return results
 

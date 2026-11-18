@@ -277,7 +277,7 @@ class BeltOCREngine:
             diagnostic_callback: 可选只读回调，接收已完成批次及周期方向统计。
 
         Returns:
-            每张图片对应一个含 blocks 的结果；方向未知时附带 review_reason。
+            每张图片对应一个含 blocks 和周期方向的结果，方向未知时附带 review_reason。
         """
         if not preprocessed_images:
             return []
@@ -287,10 +287,11 @@ class BeltOCREngine:
         try:
             with self._lock:
                 if diagnostic_callback is None:
-                    raw_lines_list = self.backend.predict_cycle(images)
+                    raw_lines_list, direction = self.backend.predict_cycle(images)
                 else:
-                    raw_lines_list = self.backend.predict_cycle(
-                        images, diagnostic_callback=diagnostic_callback
+                    raw_lines_list, direction = self.backend.predict_cycle(
+                        images,
+                        diagnostic_callback=diagnostic_callback,
                     )
         except TextOrientationUnknownError:
             return [
@@ -308,8 +309,12 @@ class BeltOCREngine:
                 f"OCR 返回图片数量不一致：输入 {len(preprocessed_images)} 张，"
                 f"输出 {len(raw_lines_list)} 张"
             )
+        # 将本轮方向附在每张图的 OCR 结果中。
         return [
-            self._build_result(raw_lines, {**metadata, "source_path": None})
+            {
+                **self._build_result(raw_lines, {**metadata, "source_path": None}),
+                "direction": direction,
+            }
             for raw_lines, (image, metadata) in zip(raw_lines_list, preprocessed_images)
         ]
 

@@ -78,11 +78,12 @@ def test_no_images_leave_direction_unknown():
     assert report["candidates"] == []
 
 
-def test_three_group_selection_uses_overall_height_difference():
+def test_three_group_tie_uses_overall_height_difference():
     plans = [
         create_plan([120, 50, 45], [80, 85, 84]),
         create_plan([45, 50, 120], [80, 81, 80]),
         create_plan([120, 50, 45], [80, 82, 80]),
+        create_plan([45, 50, 120], [80, 83, 80]),
     ]
     report = determine_group_orientation(plans)
     assert report["image_index"] == 1
@@ -125,28 +126,52 @@ def test_usable_three_group_image_precedes_better_two_group_image():
 
 @pytest.mark.parametrize(
     "widths, direction",
-    [([40, 30], 0), ([30, 40], 180), ([30.5, 30], 0), ([30, 30.5], 180)],
+    [([45, 30], 0), ([30, 45], 180), ([46, 30], 0), ([30, 46], 180)],
 )
-def test_two_groups_use_wider_position_without_minimum_difference(widths, direction):
+def test_two_groups_use_wider_position_at_or_above_width_ratio(widths, direction):
     report = determine_group_orientation([create_plan(widths)])
     assert report["direction"] == direction
     assert report["selected"]["group_count"] == 2
     assert report["selected"]["width_difference"] == abs(widths[0] - widths[1])
 
 
-def test_two_group_selection_prefers_height_difference_before_width_difference():
+@pytest.mark.parametrize("widths", [[44.9, 30], [30, 44.9], [50, 45]])
+def test_two_groups_below_width_ratio_cannot_vote(widths):
+    report = determine_group_orientation([create_plan(widths)])
+    assert report["direction"] is None
+    assert report["candidates"][0]["reason"] == "较宽组不足较窄组的 1.5 倍"
+
+
+@pytest.mark.parametrize("group_widths", [[120, 45, 50], [120, 50]])
+@pytest.mark.parametrize("winning_direction", [0, 180])
+def test_majority_overrules_earliest_ranked_image(group_widths, winning_direction):
+    # 第一张图的组高差最小，后两张投相反方向。
+    winning_widths = group_widths if winning_direction == 0 else group_widths[::-1]
+    opposite_widths = winning_widths[::-1]
+    plans = [
+        create_plan(opposite_widths),
+        create_plan(winning_widths, [85] + [80] * (len(group_widths) - 1)),
+        create_plan(winning_widths, [83] + [80] * (len(group_widths) - 1)),
+    ]
+
+    report = determine_group_orientation(plans)
+    assert report["direction"] == winning_direction
+    assert report["selected"]["image_index"] == 2
+
+
+def test_two_group_tie_prefers_height_difference_before_width_difference():
     plans = [
         create_plan([200, 30], [80, 85]),
-        create_plan([30, 31], [80, 81]),
+        create_plan([30, 45], [80, 81]),
     ]
     report = determine_group_orientation(plans)
     assert report["image_index"] == 1
     assert report["direction"] == 180
 
 
-def test_two_group_height_tie_prefers_larger_width_difference():
+def test_two_group_tie_at_equal_heights_prefers_larger_width_difference():
     plans = [
-        create_plan([120, 110], [80, 82]),
+        create_plan([120, 75], [80, 82]),
         create_plan([45, 120], [82, 80]),
     ]
     report = determine_group_orientation(plans)
@@ -167,7 +192,7 @@ def test_two_group_height_and_width_tie_use_original_order():
 def test_equal_two_group_widths_skip_to_next_candidate():
     plans = [
         create_plan([120, 120]),
-        create_plan([45, 50], [80, 81]),
+        create_plan([45, 68], [80, 81]),
     ]
     report = determine_group_orientation(plans)
     assert report["image_index"] == 1
