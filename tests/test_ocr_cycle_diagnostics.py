@@ -33,7 +33,7 @@ def prepare_cycle(count):
 
 
 def test_default_cycle_does_not_request_backend_diagnostics():
-    backend = SimpleNamespace(predict_cycle=Mock(return_value=([[], []], 0)))
+    backend = SimpleNamespace(predict_cycle=Mock(return_value=[[], []]))
     engine = BeltOCREngine(AppConfig(roi=ROIConfig(x=0, y=0, w=600, h=100)), backend=backend)
     prepared = prepare_cycle(2)
     assert len(engine.process_preprocessed_cycle(prepared)) == 2

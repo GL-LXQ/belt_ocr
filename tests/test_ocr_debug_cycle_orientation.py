@@ -314,7 +314,7 @@ def test_model_failure_is_not_orientation_review(debug_cycle, failed_call):
     assert not debug_cycle.models.recognition_calls
 
 
-def test_debug_and_production_return_same_blocks_and_direction(debug_cycle):
+def test_debug_and_production_return_same_blocks(debug_cycle):
     images = write_inputs(debug_cycle.input_directory, 2)
     summary = debug.run_debug(
         debug_cycle.input_directory, debug_cycle.output_directory,
@@ -337,4 +337,4 @@ def test_debug_and_production_return_same_blocks_and_direction(debug_cycle):
     for identifier, result in enumerate(results, 1):
         debug_result = read_result(debug_cycle.output_directory, identifier)["ocr"]
         assert result["blocks"] == debug_result["blocks"]
-        assert result["direction"] == debug_result["direction"]
+        assert "direction" not in result

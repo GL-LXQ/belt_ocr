@@ -14,17 +14,24 @@ def create_recognized_line(text, confidence, bbox=None):
     }
 
 
-def test_normalize_text_removes_non_ascii_alphanumeric_and_uppercases_letters():
-    assert text_recognizer_module.normalize_text("a.b_12") == "AB12"
-    assert text_recognizer_module.normalize_text("ab-12") == "AB12"
-    assert text_recognizer_module.normalize_text("AB 12") == "AB12"
+@pytest.mark.parametrize(
+    "text",
+    ["ab-12", "a.b12", "ab_12", "ab|12", "ab中12", "ab１２", "é12", "2449/8/ VEGA X 6EPJ1152"],
+)
+def test_normalize_text_rejects_entire_line_with_non_whitelisted_characters(text):
+    assert text_recognizer_module.normalize_text(text) == ""
+
+
+@pytest.mark.parametrize("text", ["ab 12", "\taB\n1\u00a02 ", "AB12"])
+def test_normalize_text_removes_whitespace_and_uppercases_letters(text):
+    assert text_recognizer_module.normalize_text(text) == "AB12"
 
 
 def test_normalize_text_returns_empty_for_text_without_ascii_alphanumeric():
     assert text_recognizer_module.normalize_text(" -_。 ") == ""
 
 
-def test_normalized_candidates_share_the_same_candidate_statistics():
+def test_damaged_line_cannot_supply_confidence_for_valid_line_in_same_block():
     recognizer = text_recognizer_module.TextRecognizer.__new__(text_recognizer_module.TextRecognizer)
     recognizer.final_text_min_confidence = 0.9
     frame = SimpleNamespace(cycle_id="cycle-1", frame_id="frame-1")
@@ -32,8 +39,8 @@ def test_normalized_candidates_share_the_same_candidate_statistics():
         "frame_id": "frame-1",
         "blocks": [{
             "lines": [
-                create_recognized_line("1234-567 A", 0.90),
-                create_recognized_line("1234567A", 0.95, [0, 30, 80, 50]),
+                create_recognized_line("1234-567 A", 0.99),
+                create_recognized_line("1234567 a", 0.95, [0, 30, 80, 50]),
             ],
         }],
     }]

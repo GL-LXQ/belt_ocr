@@ -485,7 +485,7 @@ def test_actual_worker_reuses_engine_across_three_isolated_cycle_requests(monkey
             logging.getLogger(logger_name).debug(
                 "文字组判向 direction=%s cycle=%s", direction, cycle_number
             )
-            lines_by_image = [
+            return [
                 [
                     OCRLine(
                         f"cycle-{cycle_number}:{direction}:{pixel_value}",
@@ -495,10 +495,6 @@ def test_actual_worker_reuses_engine_across_three_isolated_cycle_requests(monkey
                 ]
                 for pixel_value in pixel_values
             ]
-            return (
-                lines_by_image,
-                direction,
-            )
 
     # 保留真实 Engine，仅替换模型后端、配置读取和进程握手。
     monkeypatch.setattr(backend_module, "PaddleOCRBackend", RecordingCycleBackend)
@@ -564,7 +560,6 @@ def test_actual_worker_reuses_engine_across_three_isolated_cycle_requests(monkey
                     f"cycle-{cycle_number}:{direction}:{direction + identifier}"
                 )
                 assert result["image_path"] is None
-                assert result["direction"] == direction
             assert parent_connection.recv() == ("complete", cycle_number, image_count)
             assert len(initializations) == 1
 
@@ -591,18 +586,11 @@ def test_engine_cycle_preserves_coordinates_and_business_failure_boundary(failur
             if failure == "model":
                 raise RuntimeError("DET 执行失败")
             if failure == "count":
-                return (
-                    [],
-                    0,
-                )
-            lines_by_image = [
+                return []
+            return [
                 [OCRLine("ABC", [4, 6, 24, 18], 0.98)],
                 [OCRLine("DEF", [4, 6, 24, 18], 0.97)],
             ]
-            return (
-                lines_by_image,
-                180,
-            )
 
     configuration = AppConfig(roi=ROIConfig(x=0, y=0, w=40, h=20))
     configuration.filters.discard_edge_lines = False
@@ -634,5 +622,4 @@ def test_engine_cycle_preserves_coordinates_and_business_failure_boundary(failur
                 "confidence": 0.98,
             }
             assert results[1]["blocks"][0]["lines"][0]["text"] == "DEF"
-            assert [result["direction"] for result in results] == [180, 180]
     assert len(calls) == 1

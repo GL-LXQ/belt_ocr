@@ -303,12 +303,11 @@ def create_ocr_line(text, confidence, left, top=0):
     }
 
 
-def test_worker_direction_filters_one_frame_and_leaves_existing_missing_category_review(recognizer):
-    # 180° 时第一张图符合顺序，第二张图的两个弱列逆序。
+def test_column_tie_preserves_other_columns_and_existing_missing_category_review(recognizer):
+    # 第二张图的两种文字在同一列打平，另一列的编号正常入选。
     frames = create_cycle_frames("1", "cycle-1")
     worker = SimpleNamespace(recognize_prepared_images=Mock(return_value=[
         {
-            "direction": 180,
             "blocks": [{"lines": [
                 create_ocr_line("ABCDEFGHI", 0.95, 160),
                 create_ocr_line("1234567A", 0.9, 80),
@@ -316,9 +315,9 @@ def test_worker_direction_filters_one_frame_and_leaves_existing_missing_category
             ]}],
         },
         {
-            "direction": 180,
             "blocks": [{"lines": [
                 create_ocr_line("14", 0.99, 80),
+                create_ocr_line("007", 0.99, 80, 40),
                 create_ocr_line("1234568B", 0.99, 0),
             ]}],
         },
@@ -326,9 +325,9 @@ def test_worker_direction_filters_one_frame_and_leaves_existing_missing_category
 
     result = recognizer.recognize_qualified_frames(worker, "cycle-1", frames, prepare_selection(frames))
 
-    # 第一张图的文字正常入选，缺少 2 位候选时沿用既有复核原因。
-    assert result.recognized_lines == ("ABCDEFGHI", "1234567A", "001")
-    assert result.selected_frames == (frames[1],)
+    # 两张图均提供有效证据，仅缺少 2 位候选。
+    assert result.recognized_lines == ("ABCDEFGHI", "1234567A", "1234568B", "001")
+    assert result.selected_frames == (frames[1], frames[2])
     assert result.review_reason == "没有可靠的 2 位文字"
     assert result.review_frames is frames
 

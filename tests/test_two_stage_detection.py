@@ -103,8 +103,7 @@ def test_all_first_passes_precede_rotated_second_pass_and_recognition(create_bac
     ]
     originals = [image.copy() for image in images]
     events = []
-    output, cycle_direction = backend.predict_cycle(images, diagnostic_callback=events.append)
-    assert cycle_direction == direction
+    output = backend.predict_cycle(images, diagnostic_callback=events.append)
 
     # 所有首次批次先完成，第二次 DET 逐张接收已矫正方向的实际裁剪。
     calls = detection.predict.call_args_list
@@ -194,14 +193,13 @@ def test_cycle_prefers_three_groups_before_two_group_fallback(create_backend, ar
 
     # 周期判向结果来自选中的初步文字组，并保留所有来源图片的输出。
     events = []
-    results, cycle_direction = backend.predict_cycle(
+    results = backend.predict_cycle(
         [np.full((80, 600, 3), image_index, dtype=np.uint8) for image_index in range(len(arrangements))],
         diagnostic_callback=events.append,
     )
     orientation = next(event for event in events if event["stage"] == "orientation")
     assert orientation["image_index"] == selected_index
     assert orientation["direction"] == direction
-    assert cycle_direction == direction
     assert len(results) == len(arrangements)
     assert all(len(lines) == 1 for lines in results)
     assert recognition.predict.called
@@ -302,8 +300,7 @@ def test_zero_frame_fallback_uses_direction_from_other_frame(create_backend):
         [{"dt_polys": [create_polygon(10, 40)]}],
     ]
     images = [np.zeros((80, 600, 3), dtype=np.uint8)] * 2
-    results, direction = backend.predict_cycle(images)
-    assert direction == 0
+    results = backend.predict_cycle(images)
     assert (
         detection.predict.call_args_list[1].kwargs["input"][0].shape == images[0].shape
     )
@@ -325,8 +322,7 @@ def test_second_pass_merging_preserves_rec_inputs_coordinates_and_sources(create
     ]
     image = np.arange(80 * 600 * 3, dtype=np.uint8).reshape(80, 600, 3)
     events = []
-    results, cycle_direction = backend.predict_cycle([image], diagnostic_callback=events.append)
-    assert cycle_direction == direction
+    results = backend.predict_cycle([image], diagnostic_callback=events.append)
 
     # 实际 REC 输入只包含最终框裁出的图片。
     expected_polygons = [create_polygon(10, 300, 210, 230)] if enabled else polygons

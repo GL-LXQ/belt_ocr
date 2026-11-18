@@ -32,13 +32,12 @@ def test_cycle_deduplication_stays_within_original_batches(create_backend):
         [second_result],
     ]
     events = []
-    results, direction = backend.predict_cycle(
+    results = backend.predict_cycle(
         [np.zeros((60, 600, 3), dtype=np.uint8)] * 4,
         diagnostic_callback=events.append,
     )
 
     # 相同裁剪只在原批次内去重，两个批次分别保留自己的首张图片。
-    assert direction == 0
     assert [len(lines) for lines in results] == [1, 0, 1, 0]
     assert [
         len(call.kwargs["input"]) for call in detection.predict.call_args_list
