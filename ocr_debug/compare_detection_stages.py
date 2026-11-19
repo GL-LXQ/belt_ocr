@@ -95,7 +95,7 @@ def export_image_comparison(result_path, cases_by_name, output_directory):
 
     Args:
         result_path: 本轮正式调试结果的 JSON 路径。
-        cases_by_name: 正式与去重补测的裁剪组记录。
+        cases_by_name: 正式回放的裁剪组记录。
         output_directory: 当前原图的独立输出目录。
 
     Returns:
@@ -129,8 +129,7 @@ def export_image_comparison(result_path, cases_by_name, output_directory):
             unavailable_groups.append(crop["crop_index"])
             continue
         case = cases_by_name[case_name]
-        supplemental = case["origin"] == "supplemental_skipped_duplicate"
-        preprocessing = case["preprocessing"] if supplemental else crop["preprocessing"]
+        preprocessing = crop["preprocessing"]
         inverse_transform = np.asarray(preprocessing["inverse_transform"], dtype=np.float64)
         forward_transform = cv2.invertAffineTransform(inverse_transform)
         first_original = [
@@ -155,9 +154,8 @@ def export_image_comparison(result_path, cases_by_name, output_directory):
         )
 
         # 直接复制实际 REC 文件，不重新裁剪或识别。
-        recognition = case["recognition"] if supplemental else rec_records.get(crop["crop_index"], [])
         copied_recognition = []
-        for line in recognition:
+        for line in rec_records.get(crop["crop_index"], []):
             target = group_directory / f'rec_input_{line["box_index"]:02d}.png'
             shutil.copyfile(line["rec_input"], target)
             copied_recognition.append({
@@ -170,7 +168,6 @@ def export_image_comparison(result_path, cases_by_name, output_directory):
         # 保存原始坐标、显示坐标和原框来源。
         groups.append({
             "crop_index": crop["crop_index"],
-            "origin": case["origin"],
             "first_box_indices": crop["first_box_indices"],
             "first_original_boxes": [polygon.tolist() for polygon in first_original],
             "first_boxes": [polygon.tolist() for polygon in first_boxes],
@@ -221,7 +218,6 @@ def write_comparison_index(images, output_directory):
         for group in record["groups"]:
             directory = html.escape(group["directory"], quote=True)
             counts = f'{len(group["first_boxes"])} → {len(group["second_boxes"])} → {len(group["merged_boxes"])} 框'
-            origin = "去重跳过组的独立补测" if group["origin"] != "formal" else "本轮常规回放"
             pairs = [
                 f'原框 {" + ".join(map(str, indices))} → 结果框 {index}'
                 for index, indices in enumerate(group["source_box_indices"]) if len(indices) == 2
@@ -240,7 +236,7 @@ def write_comparison_index(images, output_directory):
                 )
             groups.append(
                 f'<div class="group"><div class="group-meta"><strong>区域 {group["crop_index"] + 1} · {counts}</strong>'
-                f'<span>{origin}</span></div><a href="{directory}/compare.png" target="_blank">'
+                f'</div><a href="{directory}/compare.png" target="_blank">'
                 f'<img class="comparison" src="{directory}/compare.png" loading="lazy" alt="三阶段并排对比"></a>'
                 f'<p class="pair-text">{pair_text}</p><div class="links">'
                 f'<a href="{directory}/first_det.png" target="_blank">第一次DET</a>'
@@ -283,7 +279,7 @@ def write_comparison_index(images, output_directory):
 
 
 def run_detection_comparison(output_directory, input_directory=None):
-    """完成 GPU 回放、去重补测、三栏图导出和总览生成。
+    """完成 GPU 回放、三栏图导出和总览生成。
 
     Args:
         output_directory: 尚不存在的本轮独立输出目录。
@@ -308,15 +304,11 @@ def run_detection_comparison(output_directory, input_directory=None):
         input_directories = [input_directory.resolve()]
     try:
         for source_directory in input_directories:
-            # 正式回放保留原有去重，跳过组单独补测。
+            # 正式回放后收集裁剪结果。
             dataset = source_directory.name
             raw_directory = output_directory / "raw" / dataset
             summary = debug.run_debug(source_directory, raw_directory, engine=engine)
-            cases, uncovered = collect_directory_cases(
-                engine.backend,
-                raw_directory,
-                output_directory / "raw/supplemental",
-            )
+            cases, uncovered = collect_directory_cases(raw_directory)
             cases_by_name = {case["name"]: case for case in cases}
             report["uncovered"].extend(uncovered)
 
@@ -330,8 +322,7 @@ def run_detection_comparison(output_directory, input_directory=None):
                 "name": dataset,
                 "image_count": summary["total"],
                 "failed_count": summary["failed"],
-                "main_group_count": sum(case["origin"] == "formal" for case in cases),
-                "supplemental_group_count": sum(case["origin"] != "formal" for case in cases),
+                "main_group_count": len(cases),
             })
             print(json.dumps(report["datasets"][-1], ensure_ascii=False), flush=True)
     finally:

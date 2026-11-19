@@ -20,8 +20,8 @@ def test_console_reports_orientation_before_second_detection_and_recognition(
         engine=debug_cycle.engine, verbose=verbose,
     )
     console = capsys.readouterr().err
-    assert console.index("【文字组判向】") < console.index("裁剪2→2")
-    assert console.index("裁剪2→2") < console.index("【REC】")
+    assert console.index("【文字组判向】") < console.index("裁剪2个")
+    assert console.index("裁剪2个") < console.index("【REC】")
     assert "图片001｜2组" in console
     assert "CLS" not in console
     log = (debug_cycle.output_directory / "debug.log").read_text(encoding="utf-8")
@@ -41,7 +41,7 @@ def test_console_explains_rejected_groups_and_skipped_models(debug_cycle, capsys
     assert "第二次DET和REC已跳过" in console
     assert "【REC】" not in console
     assert "第一次：1张，1次调用，1框" in console
-    assert "第二次：1个候选 → 0次调用" in console
+    assert "第二次：1个裁剪，0次调用" in console
 
 
 @pytest.mark.parametrize("failed_count", [0, 1])

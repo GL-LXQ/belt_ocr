@@ -83,7 +83,7 @@ def test_group_boundaries_and_continuous_merging(
 @pytest.mark.parametrize("direction", [0, 180])
 @pytest.mark.parametrize("small_group_widths", [(50, 45), (45, 45), (45, 50)])
 def test_all_first_passes_precede_rotated_second_pass_and_recognition(create_backend, direction, small_group_widths):
-    backend, detection, recognition, constructors = create_backend(image_batch_size=2)
+    backend, detection, recognition, constructors = create_backend(image_batch_size=3)
     widths = [120, *small_group_widths]
     if direction == 180:
         widths.reverse()
@@ -93,22 +93,22 @@ def test_all_first_passes_precede_rotated_second_pass_and_recognition(create_bac
     ]
     second_polygons = [create_polygon(10, 45, 210, 225), create_polygon(60, 90, 225, 240)]
     detection.predict.side_effect = [
-        [{"dt_polys": first_polygons}] * 2,
+        [{"dt_polys": first_polygons}] * 3,
         [{"dt_polys": first_polygons}],
-        *[[{"dt_polys": second_polygons}] for image_index in range(3)],
+        *[[{"dt_polys": second_polygons}] for image_index in range(4)],
     ]
     images = [
         np.arange(height * 600 * 3, dtype=np.uint8).reshape(height, 600, 3)
-        for height in (80, 90, 100)
+        for height in (80, 90, 100, 110)
     ]
     originals = [image.copy() for image in images]
     events = []
     output = backend.predict_cycle(images, diagnostic_callback=events.append)
 
-    # 所有首次批次先完成，第二次 DET 逐张接收已矫正方向的实际裁剪。
+    # 两批一检先完成，再逐张二检，包括首批三张同结构的裁剪。
     calls = detection.predict.call_args_list
-    assert [len(call.kwargs["input"]) for call in calls] == [2, 1, 1, 1, 1]
-    assert [image.shape for image in calls[0].kwargs["input"]] == [(90, 600, 3)] * 2
+    assert [len(call.kwargs["input"]) for call in calls] == [3, 1, 1, 1, 1, 1]
+    assert [image.shape for image in calls[0].kwargs["input"]] == [(100, 600, 3)] * 3
     crops = []
     for image, call in zip(images, calls[2:]):
         plan = backend._plan_detection_crops(first_polygons, image.shape[1])
@@ -151,7 +151,7 @@ def test_all_first_passes_precede_rotated_second_pass_and_recognition(create_bac
         )
     for actual, expected in zip(recognized_images, expected_recognition):
         np.testing.assert_array_equal(actual, expected)
-    assert len(recognized_images) == 6
+    assert len(recognized_images) == 8
     assert recognition.predict.call_count == 2
     constructors.TextDetection.assert_called_once()
     constructors.TextRecognition.assert_called_once()

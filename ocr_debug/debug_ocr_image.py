@@ -913,82 +913,8 @@ def format_image_numbers(image_numbers):
     return "、".join(labels) or "无"
 
 
-def format_crop_selections(items, diagnostics):
-    """按原图顺序显示保留及去重跳过的裁剪区域。
-
-    Args:
-        items: 当前批次的原图记录。
-        diagnostics: 与原图对应的已完成检测诊断。
-
-    Returns:
-        list[str]: 保留区域和跳过区域的编号说明。
-    """
-    # 分别收集保留及跳过区域，单区域图片使用原图编号。
-    selections = []
-    for skipped in (False, True):
-        labels = []
-        single_numbers = []
-        for item, diagnostic in zip(items, diagnostics):
-            crops = diagnostic["two_stage_det"]["crops"]
-            for crop_index, crop in enumerate(crops, start=1):
-                if (crop["status"] == "skipped_duplicate") != skipped:
-                    continue
-                if len(crops) == 1:
-                    single_numbers.append(item["image_index"])
-                    continue
-
-                # 多区域图片保留裁剪编号，并结束前面的连续图片区间。
-                if single_numbers:
-                    labels.append(format_image_numbers(single_numbers))
-                    single_numbers = []
-                labels.append(f'{item["image_index"]:03d}/区域{crop_index}')
-        if single_numbers:
-            labels.append(format_image_numbers(single_numbers))
-        selections.append("、".join(labels) or "无")
-    return selections
-
-
-def report_crop_deduplication(summary, items, diagnostics):
-    """显示被去重区域的原文件名及同类最终保留区域。
-
-    Args:
-        summary: 当前批次的去重诊断。
-        items: 当前周期按原始顺序排列的图片记录。
-        diagnostics: 当前周期逐图检测诊断。
-
-    Returns:
-        None: 去重对应关系已写入控制台及日志。
-    """
-    # 仅输出存在淘汰候选的类别，保留项沿用实际选优结果。
-    for similar_class in summary["classes"]:
-        candidates = similar_class["candidates"]
-        if all(candidate["retained"] for candidate in candidates):
-            continue
-        retained_labels = []
-        skipped_labels = []
-        for candidate in candidates:
-            item = items[candidate["image_index"]]
-            filename = Path(item["_result_data"]["input"]["path"]).name
-            label = f'{item["image_index"]:03d}（{filename}）'
-
-            # 多裁剪图片附加原始区域编号。
-            crops = diagnostics[candidate["image_index"]]["two_stage_det"]["crops"]
-            if len(crops) > 1:
-                label += f'/区域{candidate["crop_index"] + 1}'
-            if candidate["retained"]:
-                retained_labels.append(label)
-            else:
-                skipped_labels.append(label)
-
-        # 每类合并为一行，先列出保留参照，再列出去重跳过区域。
-        logger.info(
-            "  参照：%s → 去重跳过：%s",
-            "、".join(retained_labels), "、".join(skipped_labels),
-        )
-
-
 def report_detection_summary(cycle, diagnostics):
-    """汇总当前周期已执行的检测调用和候选裁剪数量。
+    """汇总当前周期已执行的检测调用和计划裁剪数量。
 
     Args:
         cycle: 当前周期的分组和检测调用记录。
@@ -1005,14 +931,9 @@ def report_detection_summary(cycle, diagnostics):
     # 第一次检测按实际调用累计，第二次按完整候选计划统计。
     first_calls = [call for call in calls if call["pass_name"] == "first"]
     second_calls = [call for call in calls if call["pass_name"] == "second"]
-    candidate_count = sum(
+    crop_count = sum(
         len(diagnostic.get("two_stage_det", {}).get("crops", []))
         for diagnostic in diagnostics
-    )
-    discarded_count = sum(
-        crop["status"] == "skipped_duplicate"
-        for diagnostic in diagnostics
-        for crop in diagnostic.get("two_stage_det", {}).get("crops", [])
     )
     if formal:
         logger.info(
@@ -1022,8 +943,8 @@ def report_detection_summary(cycle, diagnostics):
             sum(call["elapsed_ms"] for call in first_calls),
         )
         logger.info(
-            "第二次：%d个候选 → %d次调用，%d框，%.0fms",
-            candidate_count, len(second_calls),
+            "第二次：%d个裁剪，%d次调用，%d框，%.0fms",
+            crop_count, len(second_calls),
             sum(call.get("box_count", 0) for call in second_calls),
             sum(call["elapsed_ms"] for call in second_calls),
         )
@@ -1034,8 +955,8 @@ def report_detection_summary(cycle, diagnostics):
             sum(call["elapsed_ms"] for call in first_calls),
         )
         logger.info(
-            "裁剪%d→%d（去重%d），第二次DET：%d框，%.0fms",
-            candidate_count, candidate_count - discarded_count, discarded_count,
+            "裁剪%d个，第二次DET：%d次调用，%d框，%.0fms",
+            crop_count, len(second_calls),
             sum(call.get("box_count", 0) for call in second_calls),
             sum(call["elapsed_ms"] for call in second_calls),
         )
@@ -1075,16 +996,12 @@ def save_cycle_results(items, results, diagnostics, cycle, output_directory):
         review_reason = cycle.get("review_reason")
         item["review_reason"] = result["review_reason"] = review_reason
 
-        # 区分整图去重、第二次检测零框和识别后无有效文字。
+        # 区分第二次检测零框和识别后无有效文字。
         crops = diagnostic.get("two_stage_det", {}).get("crops", [])
-        skipped_count = sum(crop["status"] == "skipped_duplicate" for crop in crops)
-        item["deduplication_skipped"] = bool(crops) and skipped_count == len(crops)
         item["has_text_result"] = bool(lines)
         filename = Path(result["input"]["path"]).name
         description = ""
-        if item["deduplication_skipped"]:
-            description = "去重跳过"
-        elif lines:
+        if lines:
             description = (
                 f'{len(lines)}条｜{len(blocks)}组｜'
                 + "、".join(line["text"] for line in lines)
@@ -1092,8 +1009,7 @@ def save_cycle_results(items, results, diagnostics, cycle, output_directory):
         elif diagnostic["batch_number"] is not None:
             if crops and not diagnostic["detection_regions"]:
                 if all(
-                    crop["status"] == "skipped_duplicate"
-                    or (crop["status"] == "success" and crop["box_count"] == 0)
+                    crop["status"] == "success" and crop["box_count"] == 0
                     for crop in crops
                 ):
                     description = "第二次 DET 未检测到文字"
@@ -1104,9 +1020,7 @@ def save_cycle_results(items, results, diagnostics, cycle, output_directory):
             elif diagnostic["recognition_completed"]:
                 description = "识别后无有效文字"
 
-        # 在逐图结果中补充部分去重及周期复核、执行失败状态。
-        if skipped_count and not item["deduplication_skipped"]:
-            description += f"｜部分去重：跳过{skipped_count}/{len(crops)}个区域"
+        # 在逐图结果中补充周期复核或执行失败状态。
         if cycle["status"] == "failed":
             description += f'｜执行失败：{cycle["error"]}'
         elif review_reason:
@@ -1138,7 +1052,6 @@ def save_cycle_results(items, results, diagnostics, cycle, output_directory):
         # 保留逐图原始识别行、周期状态和共享批次耗时。
         result["ocr"] = {
             "executed": True,
-            "deduplication_skipped": item["deduplication_skipped"],
             "has_text_result": item["has_text_result"],
             "recognition_executed": diagnostic["recognition_completed"],
             "status": cycle["status"],
@@ -1371,26 +1284,6 @@ def save_two_stage_diagnostics(
             write_image(directory / image_path, canvas)
         return
 
-    # 将批内去重汇总和各候选的选择依据保存到对应原图。
-    if event["stage"] == "detection_crop_deduplication":
-        summary = {
-            name: value for name, value in event.items() if name != "stage"
-        }
-        for similar_class in event["classes"]:
-            for candidate in similar_class["candidates"]:
-                information = diagnostics[candidate["image_index"]]["two_stage_det"]
-                information["crop_deduplication"] = summary
-                crop = information["crops"][candidate["crop_index"]]
-                crop["deduplication"] = candidate
-                if not candidate["retained"]:
-                    crop["status"] = "skipped_duplicate"
-        logger.debug(
-            "DET第%d批裁剪去重：候选%d个，保留%d个，淘汰%d个；详情：%s",
-            event["batch_number"], event["candidate_count"],
-            event["retained_count"], event["discarded_count"], event["classes"],
-        )
-        return
-
     # 接收生产核心生成的裁剪计划及最终检测结果。
     image_index = event["image_index"]
     item = items[image_index]
@@ -1450,10 +1343,7 @@ def save_two_stage_diagnostics(
         }
         for record in event["summary"]["final_boxes"]
     ]
-    information["second"]["elapsed_ms"] = sum(
-        crop["elapsed_ms"] for crop in information["crops"]
-        if crop["status"] != "skipped_duplicate"
-    )
+    information["second"]["elapsed_ms"] = sum(crop["elapsed_ms"] for crop in information["crops"])
     information["second"]["timing_scope"] = "image_crop_calls"
     information["final_boxes_file"] = "det/second_det_mapped_boxes.json"
     (directory / information["final_boxes_file"]).write_text(
@@ -1561,7 +1451,6 @@ def execute_debug_cycle(
         if event["stage"] in {
             "detection_pass_input", "detection_pass",
             "detection_crop_plan", "detection_final",
-            "detection_crop_deduplication",
             "second_detection_box_merge",
         }:
             save_two_stage_diagnostics(
@@ -1644,19 +1533,11 @@ def execute_debug_cycle(
                 for crop in diagnostic["two_stage_det"]["crops"]
             ]
             crop_count = len(crops)
-            retained_count = sum(
-                crop["status"] != "skipped_duplicate" for crop in crops
-            )
             record.update({
                 "first_box_count": first_box_count,
                 "crop_count": crop_count,
-                "second_detection_call_count": retained_count,
+                "second_detection_call_count": crop_count,
             })
-            deduplication = batch_diagnostics[0]["two_stage_det"].get(
-                "crop_deduplication"
-            )
-            if deduplication is not None:
-                record["crop_deduplication"] = deduplication
 
             # 按来源图片保存原图检测框和已经矫正方向的 REC 输入。
             for diagnostic in batch_diagnostics:
@@ -1677,21 +1558,17 @@ def execute_debug_cycle(
                 write_image(directory / crop_path, region.image)
                 diagnostic["det_crops"].append(crop_path)
 
-            # 显示本批裁剪去重结果和两次检测的实际耗时。
+            # 显示本批裁剪数量和两次检测的实际耗时。
             logger.log(
                 logging.INFO if cycle_kind == "正式" else logging.DEBUG,
                 "第%d/%d批｜%d张｜首次%d框 %.0fms｜"
-                "裁剪%d→%d（去重%d）｜二次%d框 %.0fms",
+                "裁剪%d个｜二次%d框 %.0fms",
                 event["batch_number"], batch_count, len(batch_items),
                 first_box_count, record["first_detection_elapsed_ms"],
-                crop_count, retained_count, crop_count - retained_count,
+                crop_count,
                 sum(crop.get("box_count", 0) for crop in crops),
                 record.get("second_detection_elapsed_ms", 0.0),
             )
-            retained, skipped = format_crop_selections(batch_items, batch_diagnostics)
-            logger.info("  保留：%s｜跳过：%s", retained, skipped)
-            if deduplication is not None:
-                report_crop_deduplication(deduplication, items, diagnostics)
             logger.debug(
                 "本批实际中间处理耗时：%.3fms，不含等待其他批次的间隔",
                 record["intermediate_elapsed_ms"],
@@ -1838,20 +1715,9 @@ def execute_debug_cycle(
         logger.info("\n【正常OCR · 结果】")
     logger.debug("\n【%s后处理与结果】", group_prefix)
     save_cycle_results(items, results, diagnostics, cycle, output_directory)
-    skipped_numbers = [
-        item["image_index"] for item in items if item["deduplication_skipped"]
-    ]
     if cycle_kind == "正式":
         logger.info("\n【正常周期汇总】")
-        logger.info(
-            "处理%d张｜去重跳过%d张｜OCR耗时%.0fms",
-            len(items), len(skipped_numbers), cycle["elapsed_ms"],
-        )
-    else:
-        logger.info(
-            "去重跳过：%s｜OCR耗时%.0fms",
-            format_image_numbers(skipped_numbers), cycle["elapsed_ms"],
-        )
+    logger.info("处理%d张｜OCR耗时%.0fms", len(items), cycle["elapsed_ms"])
     logger.debug(
         "Block分组、文字终选：%s",
         "完成" if cycle["status"] == "success" else "未取得完整结果",
@@ -1958,25 +1824,16 @@ def run_debug(
             )
             engine = copy(engine)
             engine.backend = debug_backend
-        # 启动摘要读取本次引擎实际使用的检测模式和去重参数。
-        deduplication_enabled = getattr(
-            engine.backend, "_det_crop_dedup_enabled", False,
-        )
-        deduplication_description = "关闭"
-        if deduplication_enabled:
-            width_ratio = engine.backend._det_crop_dedup_width_ratio
-            keep_count = engine.backend._det_crop_dedup_keep_count
-            deduplication_description = f"{width_ratio * 100:g}%，每类留{keep_count}组"
+        # 显示本次引擎实际使用的设备及批量设置。
         logger.info(
             "图片：%d张｜%s｜设备：%s", len(paths),
             "两阶段DET",
             engine.config.ocr.device.upper(),
         )
         logger.info(
-            "DET batch：%d｜REC batch：%d｜文字组去重宽度差异上限：%s",
+            "DET batch：%d｜REC batch：%d",
             engine.config.ocr.image_batch_size,
             engine.config.ocr.recognition_batch_size,
-            deduplication_description,
         )
         logger.debug(
             "  检测模式：%s，DET batch：%d，REC batch：%d",
@@ -2105,9 +1962,6 @@ def run_debug(
         "text_result_count": sum(
             item.get("has_text_result", False) for item in image_results
         ),
-        "deduplication_skipped_count": sum(
-            item.get("deduplication_skipped", False) for item in image_results
-        ),
         "excluded": sum(item["excluded"] for item in image_results),
         "no_text_excluded_count": sum(item["no_text_excluded"] for item in image_results),
         "edge_excluded_count": sum(item["edge_excluded"] and not item["no_text_excluded"] for item in image_results),
@@ -2161,7 +2015,6 @@ def run_debug(
     logger.info("\n【调试完成】")
     logger.info("处理完成：%d张", summary["completed_count"])
     logger.info("产生文字结果：%d张", summary["text_result_count"])
-    logger.info("去重跳过：%d张", summary["deduplication_skipped_count"])
     logger.info(
         "待复核：%d张｜执行失败：%d张", summary["review_required"], summary["failed"],
     )

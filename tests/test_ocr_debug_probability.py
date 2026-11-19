@@ -226,7 +226,6 @@ def test_two_stage_debug_artifacts_and_probability_file_mapping(probability_envi
         assert information["full_image_fallback"] == (image_index == 2)
         assert len(information["crops"]) == crop_count
         assert information["first"]["box_count"] == (2 if image_index == 1 else 0)
-        assert not information["second"]["deduplication_applied"]
         assert not (directory / "det/det_result.png").exists()
         assert result["ocr"]["det_crops"] == [
             f"det/second_det_crops/crop_{number:02d}.png"

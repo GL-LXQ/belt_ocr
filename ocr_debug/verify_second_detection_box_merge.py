@@ -1,4 +1,4 @@
-"""回归固定输入和完整目录，并单独补测裁剪去重跳过的输入。"""
+"""回归固定输入和完整目录的第二次 DET 碎框合并。"""
 
 import argparse
 import json
@@ -15,7 +15,6 @@ if str(PROJECT_ROOT) not in sys.path:
 from ocr_debug import debug_ocr_image as debug
 from src.ocr_pipeline.backends.paddle_ocr_backend import TextRegion
 from src.ocr_pipeline.second_detection_box_merge import merge_second_detection_boxes
-from src.ocr_pipeline.second_detection_image import prepare_second_detection_image
 from src.text_recognizer import normalize_text
 
 
@@ -83,7 +82,7 @@ def save_regression_case(backend, image, polygons, directory, name, compare_raw=
             cv2.putText(canvas, str(index), position, cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 255), 1)
         debug.write_image(directory / filename, canvas)
 
-    # 固定样本同时识别原碎框，其他补测只识别最终框。
+    # 识别最终框，并按需识别原碎框。
     recognition = recognize_case_polygons(backend, image, merged, directory, "rec_input")
     raw_recognition = []
     if compare_raw:
@@ -104,13 +103,11 @@ def save_regression_case(backend, image, polygons, directory, name, compare_raw=
     return record
 
 
-def collect_directory_cases(backend, directory, output_directory):
-    """收集正式输出，并补测每个被裁剪去重跳过的组。
+def collect_directory_cases(directory):
+    """收集正式输出的第二次 DET 裁剪组。
 
     Args:
-        backend: 已初始化的正式 OCR 后端。
         directory: 完整目录正式回归的结果目录。
-        output_directory: 去重跳过组的独立补测目录。
 
     Returns:
         已覆盖的裁剪组记录，以及未完成检查的输入或裁剪组清单。
@@ -127,42 +124,22 @@ def collect_directory_cases(backend, directory, output_directory):
             uncovered.append(str(result_path))
             continue
 
-        # 区分已执行组和去重跳过组，补测结果单独保存。
+        # 收集已完成第二次检测的裁剪组。
         for crop in information["crops"]:
-            case_name = f'{directory.name}_{name}_group_{crop["crop_index"]:02d}'
-            if crop["status"] == "skipped_duplicate":
-                enhanced = debug.read_image(result_path.parent / "model_input.png")
-                first_polygons = [
-                    np.asarray(information["first"]["boxes"][index], dtype=np.float32)
-                    for index in crop["first_box_indices"]
-                ]
-                image, inverse, preprocessing = prepare_second_detection_image(
-                    enhanced,
-                    first_polygons,
-                    crop["crop_x1"],
-                    crop["crop_x2"],
-                    direction,
-                )
-                polygons = backend._detect_polygons([image])[0]
-                record = save_regression_case(backend, image, polygons, output_directory / case_name, case_name)
-                record["origin"] = "supplemental_skipped_duplicate"
-                record["preprocessing"] = preprocessing
-            elif crop["status"] == "success":
-                record = {
-                    "name": case_name,
-                    "origin": "formal",
-                    "directory": str(result_path.parent),
-                    "input_image": str(result_path.parent / crop["input_image"]),
-                    "second_det_raw_box_count": crop["second_det_raw_box_count"],
-                    "second_det_merged_box_count": crop["second_det_merged_box_count"],
-                    "raw_polygons": crop["raw_boxes"],
-                    "polygons": crop["boxes"],
-                    "source_box_indices": crop["source_box_indices"],
-                }
-            else:
+            if crop["status"] != "success":
                 uncovered.append(f'{result_path}:group_{crop["crop_index"]}:{crop["status"]}')
                 continue
-            cases.append(record)
+            cases.append({
+                "name": f'{directory.name}_{name}_group_{crop["crop_index"]:02d}',
+                "origin": "formal",
+                "directory": str(result_path.parent),
+                "input_image": str(result_path.parent / crop["input_image"]),
+                "second_det_raw_box_count": crop["second_det_raw_box_count"],
+                "second_det_merged_box_count": crop["second_det_merged_box_count"],
+                "raw_polygons": crop["raw_boxes"],
+                "polygons": crop["boxes"],
+                "source_box_indices": crop["source_box_indices"],
+            })
     return (
         cases,
         uncovered,
@@ -173,7 +150,7 @@ def save_review_sheets(cases, output_directory):
     """为全部合并对生成带上下文的核查图，并列出待核查项。
 
     Args:
-        cases: 正式、补测和固定样本的合并记录。
+        cases: 正式回归和固定样本的合并记录。
         output_directory: 核查图保存目录。
 
     Returns:
@@ -225,7 +202,7 @@ def save_review_sheets(cases, output_directory):
 
 
 def run_gpu_regression(output_directory):
-    """串联正式目录回归、去重补测、固定输入和核查资料保存。
+    """串联正式目录回归、固定输入和核查资料保存。
 
     Args:
         output_directory: 尚不存在的独立回归输出目录。
@@ -244,17 +221,16 @@ def run_gpu_regression(output_directory):
         "uncovered": [],
     }
     try:
-        # 正式目录保留原有去重，补测结果单独归档。
+        # 回放测试目录并收集全部已完成的裁剪组。
         for folder_name in ("test_cls", "test_cls_rotated_180"):
             directory = output_directory / folder_name
             summary = debug.run_debug(PROJECT_ROOT / "images" / folder_name, directory, engine=engine)
-            cases, uncovered = collect_directory_cases(backend, directory, output_directory / "supplemental")
+            cases, uncovered = collect_directory_cases(directory)
             report["folders"].append({
                 "name": folder_name,
                 "total": summary["total"],
                 "failed": summary["failed"],
-                "formal_crop_count": sum(case["origin"] == "formal" for case in cases),
-                "supplemental_crop_count": sum(case["origin"] != "formal" for case in cases),
+                "formal_crop_count": len(cases),
             })
             report["cases"].extend(cases)
             report["uncovered"].extend(uncovered)
@@ -290,7 +266,7 @@ def run_gpu_regression(output_directory):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="回归第二次 DET 碎框合并并补测去重跳过组")
+    parser = argparse.ArgumentParser(description="回归第二次 DET 碎框合并")
     parser.add_argument("--output", type=Path, required=True, help="不存在的独立输出目录")
     arguments = parser.parse_args()
     print(run_gpu_regression(arguments.output.resolve()), flush=True)

@@ -66,14 +66,10 @@ def test_group_size_uses_combined_bounds_before_crop_merging(create_backend):
     ]
 
 
-@pytest.mark.parametrize("deduplication_enabled", [False, True])
-def test_all_groups_filtered_skip_second_detection_and_require_review(
-    create_backend, deduplication_enabled
-):
+def test_all_groups_filtered_skip_second_detection_and_require_review(create_backend):
     backend, detection, recognition, _ = create_backend(
         det_initial_group_min_width_px=20,
         det_initial_group_min_height_px=30,
-        det_crop_dedup_enabled=deduplication_enabled,
     )
     detection.predict.return_value = [{"dt_polys": [create_polygon(100, 150, 5, 20)]}]
     events = []

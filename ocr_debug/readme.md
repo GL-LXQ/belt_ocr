@@ -54,9 +54,9 @@ uv run python ocr_debug/debug_ocr_image.py
 
 `result.json` 的 `ocr.two_stage_det` 保存各裁剪组的 `raw_boxes`、最终 `boxes` 和 `source_box_indices`，并在 `second` 中汇总 `second_det_raw_box_count` 与 `second_det_merged_box_count`。原碎框由合并框替代，REC 切图只对应最终框。
 
-需要回归两个完整测试目录及固定验收输入时，运行 `uv run python ocr_debug/verify_second_detection_box_merge.py --output ocr_debug/output/second_det_merge_regression`。输出目录必须尚不存在。该脚本复用正式流程，单独补测裁剪去重跳过的组，并生成全部合并对的核查图及 `regression.json`；核查状态初始为 `pending`，需逐对检查后记录结果。补测结果独立保存，不加入正式投票。
+需要回归两个完整测试目录及固定验收输入时，运行 `uv run python ocr_debug/verify_second_detection_box_merge.py --output ocr_debug/output/second_det_merge_regression`。输出目录必须尚不存在。该脚本复用正式流程，生成全部合并对的核查图和 `regression.json`。核查状态初始为 `pending`，需逐对检查后记录结果。
 
-需要直观看三阶段效果时，运行 `uv run python ocr_debug/compare_detection_stages.py --output ocr_debug/output/det_comparison`，然后打开输出根目录的 `index.html`。该入口回放 `test_cls` 和 `test_cls_rotated_180`，并单独补测去重跳过的组。每张图片按裁剪组保存 `first_det.png`、`second_det.png`、`merged.png`、三栏并排的 `compare.png` 和实际 `rec_input_*.png`；本图 `result.json` 保留各阶段框及坐标变换。三栏共用实际第二次 DET 输入，第一次框映射到该输入后展示；显示范围统一裁到文字附近，不改变检测及识别输入。总览支持目录、文件名和是否发生合并筛选，合并样本优先排列。
+需要直观看三阶段效果时，运行 `uv run python ocr_debug/compare_detection_stages.py --output ocr_debug/output/det_comparison`，然后打开输出根目录的 `index.html`。该入口回放 `test_cls` 和 `test_cls_rotated_180`。每张图片按裁剪组保存 `first_det.png`、`second_det.png`、`merged.png`、三栏并排的 `compare.png` 和实际 `rec_input_*.png`。本图 `result.json` 保留各阶段框及坐标变换。三栏共用实际第二次 DET 输入，第一次框映射到该输入后展示，显示范围统一裁到文字附近。总览支持目录、文件名和是否发生合并筛选，合并样本优先排列。
 
 回放其他目录时添加 `--input`，例如 `uv run python ocr_debug/compare_detection_stages.py --input images/clean --output ocr_debug/output/clean_comparison`。总览的目录筛选项会根据本轮输入生成。
 

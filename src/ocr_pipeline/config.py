@@ -36,12 +36,6 @@ class OCRConfig(BaseModel):
     det_initial_group_min_height_px: int = Field(default=30, ge=0)
     det_crop_group_gap_px: int = Field(default=300, ge=0)
     det_crop_margin_px: int = Field(default=40, ge=0)
-    # 批内第二层裁剪去重及每类保留数量。
-    det_crop_dedup_enabled: StrictBool = False
-    det_crop_dedup_width_ratio: float = Field(
-        default=0.05, ge=0, le=1, strict=True, allow_inf_nan=False
-    )
-    det_crop_dedup_keep_count: int = Field(default=1, ge=1, strict=True)
     # 第二次 DET 只合并互为唯一候选的两个碎框。
     second_det_box_merge: SecondDetectionBoxMergeConfig = Field(default_factory=SecondDetectionBoxMergeConfig)
     text_det_limit_side_len: Optional[int] = 2560

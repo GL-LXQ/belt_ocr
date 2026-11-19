@@ -10,13 +10,13 @@ from PIL import Image
 
 from ocr_debug.compare_detection_stages import export_image_comparison, write_comparison_index
 from ocr_debug.debug_ocr_image import write_image
+from ocr_debug.verify_second_detection_box_merge import collect_directory_cases
 from src.ocr_pipeline.backends.paddle_ocr_backend import PaddleOCRBackend
 from src.ocr_pipeline.second_detection_image import prepare_second_detection_image
 
 
 @pytest.mark.parametrize("direction", [0, 180])
-@pytest.mark.parametrize("supplemental", [False, True])
-def test_comparison_aligns_first_detection_and_copies_actual_rec(tmp_path, direction, supplemental):
+def test_comparison_aligns_first_detection_and_copies_actual_rec(tmp_path, direction):
     # 用真实图片准备函数生成两种方向的第二次 DET 输入。
     original_image = np.arange(100 * 400 * 3, dtype=np.uint8).reshape(100, 400, 3)
     original_box = np.array([[50, 30], [170, 30], [170, 50], [50, 50]], dtype=np.float32)
@@ -46,6 +46,13 @@ def test_comparison_aligns_first_detection_and_copies_actual_rec(tmp_path, direc
         "crop_index": 0,
         "first_box_indices": [0],
         "preprocessing": preprocessing,
+        "status": "success",
+        "input_image": "input.png",
+        "second_det_raw_box_count": 2,
+        "second_det_merged_box_count": 1,
+        "raw_boxes": [first_fragment.tolist(), second_fragment.tolist()],
+        "boxes": [merged.tolist()],
+        "source_box_indices": [[0, 1]],
     }
     result = {
         "input": {
@@ -77,32 +84,17 @@ def test_comparison_aligns_first_detection_and_copies_actual_rec(tmp_path, direc
     }
     result_path = source_directory / "result.json"
     result_path.write_text(json.dumps(result), encoding="utf-8")
-    case = {
-        "origin": "supplemental_skipped_duplicate" if supplemental else "formal",
-        "input_image": str(source_directory / "input.png"),
-        "raw_polygons": [first_fragment.tolist(), second_fragment.tolist()],
-        "polygons": [merged.tolist()],
-        "source_box_indices": [[0, 1]],
-        "preprocessing": preprocessing,
-        "recognition": [{
-            "box_index": 0,
-            "rec_input": str(source_directory / "rec.png"),
-            "text": "2449787 VEGA X 6EPJ1152",
-            "confidence": 0.95,
-        }],
-    }
+    cases, uncovered = collect_directory_cases(source_directory.parent)
+    assert not uncovered
+    assert len(cases) == 1
 
     # 第一次框按方向和补边映射，未修改原框。
     output = tmp_path / "report/test_cls/Image_test"
-    cases = {
-        "test_cls_Image_test_group_00": case,
-    }
-    record = export_image_comparison(result_path, cases, output)
+    record = export_image_comparison(result_path, {case["name"]: case for case in cases}, output)
     group = record["groups"][0]
     np.testing.assert_array_equal(group["first_boxes"][0], expected)
     np.testing.assert_array_equal(group["first_original_boxes"][0], original_box)
     np.testing.assert_array_equal(cv2.transform(np.asarray(group["first_boxes"]), inverse)[0], original_box)
-    assert group["origin"] == case["origin"]
     assert group["source_box_indices"] == [[0, 1]]
 
     # 三栏尺寸一致，REC 文件保持实际保存字节。
