@@ -1,22 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElOverlay } from 'element-plus'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import {
-  DataLine,
-  Histogram,
-  Clock,
-  Warning,
-  Cpu,
-  Operation,
-  TopRight,
-  Loading,
-  Menu,
-  Link,
-  RefreshRight,
-} from '@element-plus/icons-vue'
+import { TopRight, Loading, Link, RefreshRight } from '@element-plus/icons-vue'
 import { api, configureApi, errorText } from './lib/api'
 import {
   connectRuntime,
@@ -40,7 +27,6 @@ const gpuMemoryEnabled = computed(
 )
 const loading = ref(true)
 const startupError = ref('')
-const mobileMenu = ref(false)
 const browserToken = ref('')
 const backendStatus = ref<BackendStatus>({ phase: 'starting', message: '正在连接本地检测服务' })
 const native = isTauri()
@@ -67,12 +53,12 @@ let diskStatusController: AbortController | null = null
 let diskStatusGeneration = 0
 let diskStatusRequestPending = false
 const navigation = [
-  { path: '/overview', label: '数据总览', icon: Histogram },
-  { path: '/realtime', label: '实时监测', icon: DataLine },
-  { path: '/history', label: '历史记录', icon: Clock },
-  { path: '/abnormal', label: '异常事件', icon: Warning },
-  { path: '/machines', label: '机器管理', icon: Cpu },
-  { path: '/configuration', label: '系统配置', icon: Operation },
+  { path: '/overview', label: '数据总览' },
+  { path: '/realtime', label: '实时监测' },
+  { path: '/history', label: '历史记录' },
+  { path: '/abnormal', label: '异常事件' },
+  { path: '/machines', label: '机器管理' },
+  { path: '/configuration', label: '系统配置' },
 ]
 const statusLabel = computed(() =>
   connection.value === 'connected'
@@ -315,53 +301,51 @@ onBeforeUnmount(() => {
 })
 </script>
 <template>
-  <ElContainer class="app-shell">
-    <ElAside
-      id="sidebar-navigation"
-      width="220px"
-      class="sidebar"
-      :class="{ 'mobile-open': mobileMenu }"
-    >
-      <RouterLink to="/" class="brand" @click="mobileMenu = false"
-        ><span class="brand-mark"><span></span><span></span></span
-        ><span>Belt<span class="brand-light">Vision</span></span
-      ></RouterLink
-      >
-      <ElMenu
-        class="app-navigation"
-        :default-active="route.path"
-        aria-label="主导航"
-        @select="
-          (path: string) => {
-            router.push(path)
-            mobileMenu = false
-          }
-        "
-      >
-        <ElMenuItem
-          v-for="item in navigation"
-          :key="item.path"
-          :index="item.path"
-          :data-navigation-path="item.path"
-        >
-          <ElIcon :size="19"><component :is="item.icon" /></ElIcon><span>{{ item.label }}</span>
-        </ElMenuItem>
-      </ElMenu>
-      <div class="sidebar-bottom">
-        <div class="version-line"><span>BELT VISION</span><span>v0.2</span></div>
+  <ElContainer direction="vertical" class="app-shell">
+    <!-- 全站 48px 浅色单顶栏：左侧品牌与 6 页横向导航，右侧原样保留硬件与运行状态。 -->
+    <header class="app-topbar">
+      <div class="topbar-left">
+        <RouterLink to="/" class="topbar-brand">
+          <span class="topbar-brand-mark" aria-hidden="true"><span></span><span></span></span>
+          <span class="topbar-brand-text">BELTVISION</span>
+        </RouterLink>
+        <nav class="topbar-nav" aria-label="主导航">
+          <button
+            v-for="item in navigation"
+            :key="item.path"
+            type="button"
+            class="topbar-nav-btn"
+            :class="{ active: route.path === item.path }"
+            :data-navigation-path="item.path"
+            :aria-current="route.path === item.path ? 'page' : undefined"
+            @click="router.push(item.path)"
+          >
+            {{ item.label }}
+          </button>
+        </nav>
       </div>
-    </ElAside>
-    <ElOverlay
-      v-if="mobileMenu"
-      class="sidebar-scrim"
-      :z-index="19"
-      role="button"
-      tabindex="0"
-      aria-label="关闭导航"
-      @click="mobileMenu = false"
-      @keydown.enter="mobileMenu = false"
-      @keydown.space.prevent="mobileMenu = false"
-    />
+
+      <div class="page-heading-status topbar-status">
+        <GpuMemoryStatus
+          :used-gb="gpuMemory.usedGb"
+          :total-gb="gpuMemory.totalGb"
+          :peak-gb="gpuMemory.peakGb"
+        />
+        <DiskStatus :status="diskStatus" />
+        <span class="monitoring-status" :class="`is-${monitoringState}`"
+          ><span class="status-dot" aria-hidden="true" />{{
+            monitoringLabels[runtime?.status ?? 'stopped']
+          }}</span
+        >
+        <AbnormalNotifications />
+        <span class="connection-status" :class="`is-${connectionState}`"
+          ><span class="status-dot" aria-hidden="true" />{{
+            ready ? statusLabel : '等待本地服务'
+          }}</span
+        >
+      </div>
+    </header>
+
     <ElContainer
       direction="vertical"
       class="workspace"
@@ -371,39 +355,12 @@ onBeforeUnmount(() => {
       }"
     >
       <ElMain id="main-content" class="main-content" :class="{ 'table-page-main': tablePageLayout }">
-        <header class="page-heading">
+        <header v-if="!realtimeLayout" class="page-heading">
           <div class="page-heading-title">
-            <ElButton
-              class="mobile-toggle"
-              :icon="Menu"
-              circle
-              aria-label="打开导航"
-              aria-controls="sidebar-navigation"
-              :aria-expanded="mobileMenu"
-              @click="mobileMenu = !mobileMenu"
-            />
             <h1>{{ route.meta.title }}</h1>
           </div>
-          <div class="page-heading-status">
-            <GpuMemoryStatus
-              :used-gb="gpuMemory.usedGb"
-              :total-gb="gpuMemory.totalGb"
-              :peak-gb="gpuMemory.peakGb"
-            />
-            <DiskStatus :status="diskStatus" />
-            <span class="monitoring-status" :class="`is-${monitoringState}`"
-              ><span class="status-dot" aria-hidden="true" />{{
-                monitoringLabels[runtime?.status ?? 'stopped']
-              }}</span
-            >
-            <AbnormalNotifications />
-            <span class="connection-status" :class="`is-${connectionState}`"
-              ><span class="status-dot" aria-hidden="true" />{{
-                ready ? statusLabel : '等待本地服务'
-              }}</span
-            >
-          </div>
         </header>
+        <h1 v-else class="sr-only">{{ route.meta.title }}</h1>
         <ElAlert
           v-if="runtime?.cleanup_failed"
           type="error"
@@ -470,21 +427,26 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-/* 实时页将窗口剩余高度交给内部滚动区。 */
+/* 实时页占满顶栏下方全宽雾灰实验室视口。 */
 .realtime-workspace {
-  height: 100dvh;
+  height: calc(100dvh - 48px);
   min-height: 0;
+  background:
+    radial-gradient(ellipse 72% 40% at 50% 0%, rgb(45 92 175 / 7%), transparent 65%),
+    #e2e8f1;
 }
 .realtime-workspace .main-content {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  padding: 12px 16px 14px;
   overflow: hidden;
+  background: transparent;
 }
 @media (max-width: 1050px) {
   .realtime-workspace {
     height: auto;
-    min-height: 100dvh;
+    min-height: calc(100dvh - 48px);
   }
   .realtime-workspace .main-content {
     overflow: visible;

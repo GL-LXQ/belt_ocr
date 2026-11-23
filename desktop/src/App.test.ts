@@ -205,11 +205,13 @@ afterEach(() => {
 })
 
 describe('共享页面标题和导航', () => {
-  it('公共内容区保留统一间距，实时页将剩余高度交给内部滚动', () => {
+  it('公共内容区保留统一间距，浅色单顶栏固定 48px，实时页将剩余高度交给内部滚动', () => {
     const stylesheet = readFileSync(resolve(process.cwd(), 'src/style.css'), 'utf8')
     const appSource = readFileSync(resolve(process.cwd(), 'src/App.vue'), 'utf8')
     expect(stylesheet).toContain('padding: 18px 24px 24px')
     expect(stylesheet).toContain('@media (max-width: 680px)')
+    expect(stylesheet).toContain('.app-topbar')
+    expect(stylesheet).toContain('height: 48px')
     expect(stylesheet).toContain('.page-heading')
     expect(appSource).toContain('<ElMain id="main-content"')
     expect(appSource).toContain('.realtime-workspace .main-content')
@@ -218,23 +220,24 @@ describe('共享页面标题和导航', () => {
   it.each(routes)('$path 只显示一个页面主标题，不渲染路由中的 eyebrow 文字', async (route) => {
     const { wrapper } = await mountApp(route.path)
 
-    // 验证真实页面已挂载，标题和必要状态集中在一个标题行。
+    // 验证真实页面已挂载，顶栏原样承载显存、磁盘、监测与连接状态。
     expect(wrapper.findComponent(route.component).exists()).toBe(true)
     expect(wrapper.findAll('h1')).toHaveLength(1)
-    expect(wrapper.get('main > header h1').text()).toBe(route.meta.title)
-    expect(wrapper.get('.page-heading .monitoring-status').text()).toBe('监测未运行')
-    expect(wrapper.get('.page-heading .connection-status').text()).toBe('实时连接')
+    expect(wrapper.get('h1').text()).toBe(route.meta.title)
+    expect(wrapper.get('.app-topbar .monitoring-status').text()).toBe('监测未运行')
+    expect(wrapper.get('.app-topbar .connection-status').text()).toBe('实时连接')
     const gpuMemory = wrapper.find('.gpu-memory-status')
     expect(gpuMemory.exists()).toBe(true)
     expect(wrapper.find('.disk-status').exists()).toBe(true)
     if (route.path === '/realtime') {
       expect(gpuMemory.text()).toContain('4.8 / 8 GB')
-      expect(gpuMemory.text()).toContain('4.8 / 8 GB')
       expect(wrapper.find('.gpu-memory-demo').exists()).toBe(false)
       expect(
         fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
       ).toHaveLength(1)
-      expect(wrapper.get('.page-heading-status').element.firstElementChild).toBe(gpuMemory.element)
+      expect(wrapper.get('.app-topbar .page-heading-status').element.firstElementChild).toBe(
+        gpuMemory.element,
+      )
     }
 
     // 路由 meta 中遗留的 eyebrow 英文文字不再渲染。
@@ -262,28 +265,28 @@ describe('共享页面标题和导航', () => {
     expect(wrapper.find('.connection-status').exists()).toBe(true)
   })
 
-  it('通过侧栏切换所有页面，返回和前进同步主标题与选中项', async () => {
+  it('通过顶栏切换所有页面，返回和前进同步主标题与选中项', async () => {
     const { wrapper, router } = await mountApp()
     expect(router.currentRoute.value.path).toBe('/overview')
     expect(wrapper.findComponent(OverviewView).exists()).toBe(true)
-    expect(wrapper.get('.el-menu-item.is-active').text()).toBe('数据总览')
-    expect(wrapper.get('.el-menu').findAll('.el-menu-item')).toHaveLength(routes.length)
+    expect(wrapper.get('.topbar-nav-btn.active').text()).toBe('数据总览')
+    expect(wrapper.findAll('.topbar-nav-btn')).toHaveLength(routes.length)
 
-    // 逐个点击真实导航链接，不直接修改路由状态。
+    // 逐个点击真实顶栏导航按钮，不直接修改路由状态。
     for (const route of routes) {
-      await wrapper.get(`.el-menu-item[data-navigation-path="${route.path}"]`).trigger('click')
+      await wrapper.get(`.topbar-nav-btn[data-navigation-path="${route.path}"]`).trigger('click')
       await flushPromises()
       expect(router.currentRoute.value.path).toBe(route.path)
       expect(wrapper.get('h1').text()).toBe(route.meta.title)
-      expect(wrapper.findAll('.el-menu-item.is-active')).toHaveLength(1)
-      expect(wrapper.get('.el-menu-item.is-active').text()).toBe(route.meta.title)
+      expect(wrapper.findAll('.topbar-nav-btn.active')).toHaveLength(1)
+      expect(wrapper.get('.topbar-nav-btn.active').text()).toBe(route.meta.title)
     }
 
     // 返回与前进不重复创建标题或重启实时连接。
     router.back()
     await flushPromises()
     expect(wrapper.get('h1').text()).toBe('机器管理')
-    expect(wrapper.get('.el-menu-item.is-active').text()).toBe('机器管理')
+    expect(wrapper.get('.topbar-nav-btn.active').text()).toBe('机器管理')
     router.forward()
     await flushPromises()
     expect(wrapper.get('h1').text()).toBe('系统配置')
@@ -291,44 +294,14 @@ describe('共享页面标题和导航', () => {
     expect(connectRuntime).toHaveBeenCalledTimes(1)
   })
 
-  it('移动导航可反复开关，并在遮罩、页面链接和品牌点击后收起', async () => {
-    const { wrapper, router } = await mountApp()
-    const toggle = wrapper.get('button[aria-label="打开导航"]')
-    const sidebar = wrapper.get('#sidebar-navigation')
-    expect(toggle.attributes('aria-controls')).toBe(sidebar.attributes('id'))
-    expect(toggle.attributes('aria-expanded')).toBe('false')
-
-    // 同一按钮重复点击可以展开和收起菜单。
-    await toggle.trigger('click')
-    expect(sidebar.classes()).toContain('mobile-open')
-    expect(toggle.attributes('aria-expanded')).toBe('true')
-    await toggle.trigger('click')
-    expect(sidebar.classes()).not.toContain('mobile-open')
-    expect(wrapper.find('.sidebar-scrim').exists()).toBe(false)
-
-    // 遮罩关闭后仍可重新打开并完成页面导航。
-    await toggle.trigger('click')
-    const overlay = wrapper.get('[aria-label="关闭导航"]')
-    await overlay.trigger('mousedown')
-    await overlay.trigger('mouseup')
-    await overlay.trigger('click')
-    expect(toggle.attributes('aria-expanded')).toBe('false')
-    await toggle.trigger('click')
-    await wrapper.get('.el-menu-item[data-navigation-path="/machines"]').trigger('click')
-    await flushPromises()
-    expect(router.currentRoute.value.path).toBe('/machines')
-    expect(sidebar.classes()).not.toContain('mobile-open')
-    expect(toggle.attributes('aria-expanded')).toBe('false')
-
-    // 品牌入口保留首页链接，并在点击时收起菜单。
-    await toggle.trigger('click')
-    const brand = wrapper.get('a.brand')
+  it('顶栏品牌入口可返回数据总览页', async () => {
+    const { wrapper, router } = await mountApp('/machines')
+    const brand = wrapper.get('a.topbar-brand')
     expect(brand.attributes('href')).toBe('/')
     await brand.trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/overview')
-    expect(sidebar.classes()).not.toContain('mobile-open')
-    expect(wrapper.find('.sidebar-scrim').exists()).toBe(false)
+    expect(wrapper.get('.topbar-nav-btn.active').text()).toBe('数据总览')
   })
 
   it('快速来回导航立即切换页面并保留筛选草稿，不等待退场', async () => {
@@ -398,9 +371,9 @@ describe('共享页面标题和导航', () => {
     expect(scrollTo).toHaveBeenLastCalledWith({ left: 0, top: 120, behavior: 'instant' })
   })
 
-  it('标题行保留监测启停与连接重连状态', async () => {
+  it('顶栏保留监测启停与连接重连状态', async () => {
     const { wrapper } = await mountApp('/machines')
-    const status = wrapper.get('.page-heading')
+    const status = wrapper.get('.app-topbar')
     expect(status.get('.monitoring-status').text()).toBe('监测未运行')
 
     // 运行快照更新后，监测状态与指示点同步变化。
@@ -618,29 +591,30 @@ describe('共享外壳连接生命周期', () => {
     expect(connectRuntime).not.toHaveBeenCalled()
   })
 
-  it('实时页连接前后保留同一标题与公共内容容器', async () => {
+  it('实时页连接前后保留同一顶栏与公共内容容器', async () => {
     backendStatus = { phase: 'failed', message: '本地服务尚未启动', retryAllowed: true }
     const { wrapper } = await mountApp('/realtime')
-    const heading = wrapper.get('.page-heading').element
+    const topbar = wrapper.get('.app-topbar').element
     const content = wrapper.get('main.main-content').element
     expect(wrapper.get('h1').text()).toBe('实时监测')
     expect(wrapper.find('.realtime-workspace').exists()).toBe(false)
 
-    // 连接成功只开启实时高度布局，保留标题节点和公共内容容器。
+    // 连接成功开启实时全宽高度布局，保留单顶栏和公共内容容器。
     await wrapper.get('.startup-panel button').trigger('click')
     await flushPromises()
     expect(wrapper.findComponent(RealtimeView).exists()).toBe(true)
     expect(wrapper.find('.realtime-workspace').exists()).toBe(true)
-    expect(wrapper.get('.page-heading').element).toBe(heading)
+    expect(wrapper.get('.app-topbar').element).toBe(topbar)
     expect(wrapper.get('main.main-content').element).toBe(content)
+    expect(wrapper.get('h1').text()).toBe('实时监测')
 
-    // 后端退出时恢复连接面板，标题仍使用原有公共结构。
+    // 后端退出时恢复连接面板，顶栏和内容容器仍使用原有公共结构。
     publishBackendStatus({
       payload: { phase: 'failed', message: '后端已退出', retryAllowed: true },
     })
     await flushPromises()
     expect(wrapper.find('.realtime-workspace').exists()).toBe(false)
-    expect(wrapper.get('.page-heading').element).toBe(heading)
+    expect(wrapper.get('.app-topbar').element).toBe(topbar)
     expect(wrapper.get('main.main-content').element).toBe(content)
     expect(wrapper.findAll('h1')).toHaveLength(1)
   })

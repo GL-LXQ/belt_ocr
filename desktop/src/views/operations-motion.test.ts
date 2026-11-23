@@ -167,6 +167,7 @@ beforeEach(() => {
   vi.mocked(api).mockImplementation(async (path) => {
     if (path === '/machines') return { machines: [{ ...machine }] }
     if (path === '/records/summary') return { recognition_count: 1, pending_review_count: 0 }
+    if (path.startsWith('/records?')) return { records: [], page: 1, page_size: 18, total: 0, total_pages: 1 }
     return { settings: structuredClone(settings), revision: 'revision-1' }
   })
 })
@@ -227,15 +228,19 @@ describe('真实操作状态与轻量动效', () => {
     expect(getButton(wrapper, '停止监测').attributes('aria-busy')).toBe('false')
   })
 
-  it('后端过渡状态按明确状态显示，故障、恢复与处理节点立即更新', async () => {
+  it('后端过渡状态按明确状态显示，故障、恢复与五段导光条节点立即更新', async () => {
     runtime.value = createSnapshot({ status: 'stopping', running: false })
     const wrapper = mountPage(RealtimeView)
     await flushPromises()
     expect(getButton(wrapper, '正在停止').attributes('aria-busy')).toBe('true')
     expect(getButton(wrapper, '启动监测').attributes('aria-busy')).toBe('false')
-    expect(wrapper.get('.cycle-steps .el-step[aria-busy="true"] .el-step__title').text()).toBe(
-      '图像采集',
-    )
+    expect(wrapper.findAll('.pipe-housing .pipe').map((pipe) => pipe.classes())).toEqual([
+      ['pipe', 'done'],
+      ['pipe', 'live'],
+      ['pipe', 'idle'],
+      ['pipe', 'idle'],
+      ['pipe', 'idle'],
+    ])
 
     // 运行字段和告警直接跟随本次快照，视觉过渡不延后故障遮罩。
     const failed = createSnapshot({ sequence: 2 })
@@ -243,14 +248,11 @@ describe('真实操作状态与轻量动效', () => {
     failed.cycles[0]!.stages = { cycle_start: 'success', image_capture: 'failed' }
     runtime.value = failed
     await nextTick()
-    expect(wrapper.get('.machine-card').classes()).toContain('has-failure')
-    expect(wrapper.get('.machine-failure-overlay strong').text()).toBe('故障')
-    expect(wrapper.get('.cycle-steps .el-step:has(.is-error)').attributes('aria-label')).toBe(
-      '图像采集：失败',
-    )
-    expect(wrapper.find('.cycle-steps .el-step[aria-busy="true"]').exists()).toBe(false)
+    expect(wrapper.get('.pod-shell').attributes('data-state')).toBe('fault')
+    expect(wrapper.get('.fault-mask .fault-tag').text()).toBe('设备故障')
+    expect(wrapper.findAll('.pipe-housing .pipe')[0]!.classes()).toContain('fault')
 
-    // 恢复后不残留故障遮罩，频率数值与当前步骤没有滚动或延迟。
+    // 恢复后不残留故障遮罩，导光段与频率数据同步更新。
     const recovered = createSnapshot({ sequence: 3 })
     recovered.cycles[0]!.stages = {
       cycle_start: 'success',
@@ -261,14 +263,15 @@ describe('真实操作状态与轻量动效', () => {
     recovered.cycles[0]!.final_frequency_hz = 61.25
     runtime.value = recovered
     await nextTick()
-    expect(wrapper.get('.machine-card').classes()).not.toContain('has-failure')
-    expect(wrapper.find('.machine-failure-overlay').exists()).toBe(false)
-    expect(wrapper.get('.cycle-steps .el-step[aria-busy="true"] .el-step__title').text()).toBe(
-      '频率采集',
-    )
-    expect(wrapper.findAll('.cycle-steps .el-step[aria-busy="true"]')).toHaveLength(2)
-    expect(wrapper.find('.cycle-steps [aria-current]').exists()).toBe(false)
-    expect(wrapper.get('.frequency-value').text()).toContain('61.25')
+    expect(wrapper.find('.fault-mask').exists()).toBe(false)
+    expect(wrapper.findAll('.pipe-housing .pipe').map((pipe) => pipe.classes())).toEqual([
+      ['pipe', 'done'],
+      ['pipe', 'done'],
+      ['pipe', 'live'],
+      ['pipe', 'live'],
+      ['pipe', 'idle'],
+    ])
+    expect(wrapper.get('.timer').attributes('title')).toContain('61.25')
   })
 
   it('保存显示真实待处理状态，成功消息只在接口完成后出现', async () => {

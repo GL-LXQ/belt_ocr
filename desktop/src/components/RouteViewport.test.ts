@@ -167,6 +167,6 @@ describe('路由位移接续', () => {
     expect(source).toContain('minHeight: `${previousHeight}px`')
     expect(source).not.toContain('setTimeout')
     expect(stylesheet).toContain('transition: none !important')
-    expect(stylesheet).toContain('.el-menu-item.is-active')
+    expect(stylesheet).toContain('.topbar-nav-btn.active')
   })
 })

@@ -742,7 +742,9 @@ describe('历史页布局还原', () => {
     expect(rowHeightSource).not.toContain('Math.max(32, availableHeight / 20)')
     expect(viewSource).toContain('ref="resultsContainer"')
     expect(styleSource).toMatch(/\.table-results \.results-body\s*\{[^}]*overflow: auto/)
-    expect(styleSource).toMatch(/\.table-page-workspace\s*\{[^}]*height: 100dvh[^}]*min-height: 0/)
+    expect(styleSource).toMatch(
+      /\.table-page-workspace\s*\{[^}]*height: calc\(100dvh - 48px\)[^}]*min-height: 0/,
+    )
     expect(styleSource).toMatch(/\.table-page-main\s*\{[^}]*overflow-y: auto/)
   })
 
