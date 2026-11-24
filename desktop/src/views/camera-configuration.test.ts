@@ -6,6 +6,12 @@ import { runtime } from '../composables/useRuntime'
 import type { Configuration, Snapshot } from '../lib/types'
 import ConfigurationView from './ConfigurationView.vue'
 
+const desktop = vi.hoisted(() => ({ native: false, invoke: vi.fn() }))
+vi.mock('@tauri-apps/api/core', () => ({
+  isTauri: () => desktop.native,
+  invoke: desktop.invoke,
+}))
+
 vi.mock('../lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../lib/api')>()),
   api: vi.fn(),
@@ -35,6 +41,8 @@ function getButton(label: string) {
 
 beforeEach(() => {
   runtime.value = null
+  desktop.native = false
+  desktop.invoke.mockReset()
   settings = {
     evidence_image_format: 'jpg',
     camera_exposure_time_us: 80,
@@ -253,11 +261,11 @@ describe('相机采集配置', () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
     expect(wrapper.get<HTMLInputElement>('#capture_timeout_ms').element.value).toBe('3000')
-    expect(wrapper.get('[aria-label="OCR 诊断模式"]').attributes('aria-checked')).toBe('true')
+    expect(wrapper.get('[aria-label="周期调试报告"]').attributes('aria-checked')).toBe('true')
 
     // 系统页保留诊断和采集参数，区域改由机器页维护。
     expect(wrapper.find('[aria-label="启用识别区域"]').exists()).toBe(false)
-    await wrapper.get('[aria-label="OCR 诊断模式"]').trigger('click')
+    await wrapper.get('[aria-label="周期调试报告"]').trigger('click')
     await wrapper.get('#capture_timeout_ms').setValue('4000')
     await wrapper.get('#capture_timeout_ms').setValue('4000')
     await wrapper.get('#mvs_development_directory').setValue('D:/相机 SDK/MVS/Development')
@@ -387,7 +395,7 @@ describe('相机采集配置', () => {
 
     // 修改数值和开关后保留重启提醒，不提交草稿。
     await wrapper.get('#camera_exposure_time_us').setValue('160')
-    await wrapper.get('[aria-label="OCR 诊断模式"]').trigger('click')
+    await wrapper.get('[aria-label="周期调试报告"]').trigger('click')
     expect(wrapper.find('.configuration-restart-reminder').exists()).toBe(true)
     vi.mocked(api).mockClear()
     showConfiguration.value = false
@@ -530,5 +538,48 @@ describe('相机采集配置', () => {
     expect(wrapper.get<HTMLInputElement>('#camera_gain').element.value).toBe('2')
     expect(wrapper.text()).toContain('有未保存的修改')
     expect(wrapper.find('#camera_line_source').exists()).toBe(false)
+  })
+
+  it('打开报告按钮在监测运行期间也可用，桌面端调用系统命令且失败时展示错误', async () => {
+    desktop.native = true
+    runtime.value = {
+      status: 'running',
+      running: true,
+      failure: '',
+      failure_summary: '',
+      cleanup_failed: false,
+      started_at: '2026-11-24T00:00:00Z',
+      io_status: 'connected',
+      sequence: 1,
+      abnormal_events_revision: 0,
+      abnormal_events_latest_id: 0,
+      machines: [],
+      cycles: [],
+    } as Snapshot
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+
+    // 桌面端点击打开报告触发 Tauri 命令。
+    const openButton = wrapper.get('.debug-report-link')
+    await openButton.trigger('click')
+    await flushPromises()
+    expect(desktop.invoke).toHaveBeenCalledWith('open_cycle_debug_report')
+
+    // 命令失败时在调试开关处展示错误。
+    desktop.invoke.mockRejectedValueOnce('无法打开调试报告')
+    await openButton.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('无法打开调试报告')
+
+    // 浏览器开发模式下通过后端接口返回总入口路径。
+    desktop.native = false
+    vi.mocked(api).mockResolvedValueOnce({
+      report_path: '/project/debug_cycles/index.html',
+      directory: '/project/debug_cycles',
+    })
+    await openButton.trigger('click')
+    await flushPromises()
+    expect(api).toHaveBeenCalledWith('/configuration/debug-report-path')
+    expect(wrapper.text()).toContain('/project/debug_cycles/index.html')
   })
 })

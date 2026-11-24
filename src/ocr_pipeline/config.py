@@ -341,6 +341,8 @@ class PreprocessConfig(BaseModel):
 
 class DiagnosticsConfig(BaseModel):
     enabled: StrictBool = False
+    output_dir: str = "../debug_cycles"
+    max_cycles: int = Field(default=20, ge=1, strict=True)
 
 
 class GroupingConfig(BaseModel):

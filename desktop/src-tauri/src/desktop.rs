@@ -44,6 +44,18 @@ struct EvidenceResponse {
     data: Option<EvidenceDirectory>,
 }
 
+#[derive(Deserialize)]
+struct DebugReportLocation {
+    report_path: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct DebugReportResponse {
+    success: bool,
+    data: Option<DebugReportLocation>,
+    message: Option<String>,
+}
+
 /// 通过 Windows Shell 打开已核验的文件或目录。
 ///
 /// Args:
@@ -298,6 +310,88 @@ async fn open_abnormal_event_log(
             if !status.success() {
                 return Err("无法打开日志，请检查系统默认打开程序。".into());
             }
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// 查询周期调试报告总入口并交给系统默认浏览器打开。
+///
+/// Args:
+///     state: 保存鉴权后端连接的桌面状态。
+///
+/// Returns:
+///     Ok(())  // 已提交系统默认浏览器打开请求
+///     Err("...")  // 查询路径或系统打开失败的具体提示
+#[tauri::command]
+async fn open_cycle_debug_report(state: State<'_, DesktopState>) -> Result<(), String> {
+    // 读取当前后端连接。
+    let connection = state.supervisor.connection()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        // 路径由鉴权后端按配置文件解析并确保总入口存在。
+        let endpoint = reqwest::Url::parse(&format!(
+            "{}/configuration/debug-report-path",
+            connection.base_url
+        ))
+        .map_err(|_| "本机接口地址无效。")?;
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = client
+            .get(endpoint)
+            .bearer_auth(&connection.token)
+            .send()
+            .map_err(|_| "无法读取调试报告路径，请确认后端仍在运行。")?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "周期调试报告不可用（HTTP {}）。",
+                response.status()
+            ));
+        }
+
+        // 检查返回的绝对 HTML 文件路径有效并规范化。
+        let payload: DebugReportResponse = response.json().map_err(|_| "调试报告响应无效。")?;
+        if !payload.success {
+            return Err(
+                payload
+                    .message
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| "周期调试报告不可用。".into()),
+            );
+        }
+        let report_path = payload.data.ok_or("周期调试报告不可用。")?.report_path;
+        let is_html = report_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(|extension| extension.eq_ignore_ascii_case("html"))
+            .unwrap_or(false);
+        if !report_path.is_absolute() || !report_path.is_file() || !is_html {
+            return Err("后端返回的周期调试报告文件不存在或格式无效。".into());
+        }
+        let report_path =
+            dunce::canonicalize(report_path).map_err(|_| "无法访问周期调试报告文件。")?;
+
+        // 通过系统默认程序打开 HTML 报告。
+        #[cfg(target_os = "windows")]
+        return open_windows_path(&report_path);
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            #[cfg(target_os = "macos")]
+            let mut opener = Command::new("/usr/bin/open");
+            #[cfg(target_os = "linux")]
+            let mut opener = Command::new("xdg-open");
+            let mut child = opener
+                .arg(report_path)
+                .spawn()
+                .map_err(|error| format!("无法打开调试报告：{error}"))?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
             Ok(())
         }
     })
@@ -566,7 +660,8 @@ pub fn run() {
             retry_backend,
             request_shutdown,
             open_evidence_folder,
-            open_abnormal_event_log
+            open_abnormal_event_log,
+            open_cycle_debug_report
         ])
         .on_window_event(|window, event| {
             // 用户关闭窗口时先请求后端清理，清理结束前保留窗口。

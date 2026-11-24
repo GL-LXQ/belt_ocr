@@ -33,7 +33,6 @@ async def capture_runtime(tmp_path, monkeypatch):
     recognizer.has_pending_operation = Mock(return_value=False)
     recognizer.roi_config = SimpleNamespace(enabled=False)
     recognizer.preprocessor = ImagePreprocessor(SimpleNamespace(enabled=False))
-    recognizer.frame_debug_enabled = False
     monkeypatch.setattr(
         text_recognizer_module,
         "analyze_no_text_frame",

@@ -34,10 +34,9 @@ def _create_recognizer(monkeypatch, no_text_result, edge_result):
     recognizer.final_text_min_confidence = 0.9
     recognizer.roi_config = SimpleNamespace(enabled=False)
     recognizer.preprocessor = _Preprocessor()
-    recognizer.frame_debug_enabled = False
     recognizer.displacement_filter_config = DisplacementFilterConfig(enabled=False)
     monkeypatch.setattr(text_recognizer_module, "analyze_no_text_frame", lambda image: no_text_result)
-    monkeypatch.setattr(text_recognizer_module, "analyze_edge_text", lambda image: edge_result)
+    monkeypatch.setattr(text_recognizer_module, "analyze_edge_text", lambda image, **kwargs: edge_result)
     return recognizer
 
 
@@ -214,30 +213,28 @@ def test_filtered_frame_skips_later_stages(monkeypatch):
     assert recognizer.preprocessor.call_count == 0
 
 
-def test_debug_log_distinguishes_filtering_and_selected_enhancement(monkeypatch, caplog):
+def test_frame_screening_and_enhancement_do_not_emit_per_frame_debug_logs(monkeypatch, caplog):
     no_text_result = NoTextFilterResult(False, 8, 8, [], (0, 0, 2, 2))
     edge_result = EdgeFilterResult(False, (0, 2), 2, 2, 0.03, 4, 2.0, 10, 20, 10, 40, 0, 0, [])
     recognizer = _create_recognizer(monkeypatch, no_text_result, edge_result)
-    recognizer.frame_debug_enabled = True
+    frame_debug_records = {}
 
     with caplog.at_level("DEBUG", logger="src.text_recognizer"):
-        recognizer.select_qualified_frames((_create_frame(1),))
+        recognizer.select_qualified_frames(
+            (_create_frame(1),),
+            frame_debug_records=frame_debug_records,
+        )
 
     frame_logs = [record.message for record in caplog.records if record.name == "src.text_recognizer"]
-    assert len(frame_logs) == 2
-    assert any("初筛通过：等待按采集顺序保留" in message for message in frame_logs)
-    selected_log = next(message for message in frame_logs if "合格帧保留：选中" in message)
-    assert "第001张图片 frame_id=capture-1-1" in selected_log
-    assert "图像增强：完成" in selected_log
-    assert "处理结果：进入OCR" in selected_log
+    assert frame_logs == []
+    assert frame_debug_records[1]["stage_outcome"] == "ocr"
 
 
-def test_selection_uses_first_qualified_frames_and_keeps_pixels_and_evidence(monkeypatch, caplog):
+def test_selection_uses_first_qualified_frames_and_keeps_pixels_and_evidence(monkeypatch):
     # 用不同像素值标记图片，相机帧号使用不连续编号。
     passed_filter = NoTextFilterResult(False, 2, 2, [], None)
     passed_edge = EdgeFilterResult(False, (0, 2), 2, 2, .03, 4, 2., 10, 20, 10, 40, 0, 0, [])
     recognizer = _create_recognizer(monkeypatch, passed_filter, passed_edge)
-    recognizer.frame_debug_enabled = True
     frames = []
     for identifier in range(1, 61):
         frame = _create_frame(identifier * 10)
@@ -258,8 +255,11 @@ def test_selection_uses_first_qualified_frames_and_keeps_pixels_and_evidence(mon
         return SimpleNamespace(image=image + 100, scale_x=2.0, scale_y=3.0)
 
     monkeypatch.setattr(recognizer.preprocessor, "process", enhance_image)
-    with caplog.at_level("DEBUG", logger="src.text_recognizer"):
-        selection = recognizer.select_qualified_frames(tuple(frames))
+    frame_debug_records = {}
+    selection = recognizer.select_qualified_frames(
+        tuple(frames),
+        frame_debug_records=frame_debug_records,
+    )
 
     # 核对三十张合格图片中最先采集的二十四张。
     expected_identifiers = list(range(2, 49, 2))
@@ -268,7 +268,7 @@ def test_selection_uses_first_qualified_frames_and_keeps_pixels_and_evidence(mon
     assert selection.stats.no_text_remaining_count == 30
     assert selection.stats.edge_remaining_count == 30
     assert selection.stats.enhanced_count == 24
-    assert "第050张图片 frame_id=capture-1-500\n合格帧保留：超过24张上限" in caplog.text
+    assert frame_debug_records[50]["stage_outcome"] == "truncated"
 
     # 核对提交像素、身份和缩放元数据，返回完整类别的文字。
     def recognize_images(images):

@@ -20,7 +20,6 @@ def test_select_first_qualified_frames_preserves_capture_order_and_pixels(
     # 保留真实图片转换和增强入口，让全部图片通过初筛。
     recognizer = text_recognizer_module.TextRecognizer.__new__(text_recognizer_module.TextRecognizer)
     recognizer.preprocessor = ImagePreprocessor(SimpleNamespace(enabled=False))
-    recognizer.frame_debug_enabled = False
     recognizer.displacement_filter_config = DisplacementFilterConfig(enabled=False)
     monkeypatch.setattr(text_recognizer_module, "analyze_no_text_frame", lambda image: SimpleNamespace(excluded=False))
     monkeypatch.setattr(text_recognizer_module, "analyze_edge_text", lambda image: SimpleNamespace(excluded=False))

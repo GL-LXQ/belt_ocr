@@ -171,6 +171,8 @@ filters:
   - bottom
   strip_text: true    # 是否去掉每行识别文字开头和结尾的空白字符。
 
-# 正常监测过程的 OCR 逐帧诊断
+# 现场周期调试报告（开启后异步保存全周期原图、初筛明细和离线 HTML 报告）
 diagnostics:
-  enabled: false     # true 开启详细逐帧诊断日志；false 关闭，正常生产建议关闭。
+  enabled: false              # true 开启周期调试报告落盘；false 关闭，正常生产建议关闭。
+  output_dir: ../debug_cycles # 周期调试报告根目录；相对路径以 config.yaml 所在目录为基准。
+  max_cycles: 20              # 滚动保留的最近周期调试报告数量上限。

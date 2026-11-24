@@ -11,6 +11,7 @@
     "allow-retry-backend",
     "allow-request-shutdown",
     "allow-open-evidence-folder",
-    "allow-open-abnormal-event-log"
+    "allow-open-abnormal-event-log",
+    "allow-open-cycle-debug-report"
   ]
 }

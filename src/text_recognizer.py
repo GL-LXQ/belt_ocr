@@ -25,9 +25,9 @@ from src.config_util import (
 )
 from src.exceptions import OCRProcessingError
 from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
-from src.logging_config import configure_ocr_frame_debug
 from src.ocr_pipeline.displacement_filter import CycleDisplacementFilter, DisplacementFilterResult
 from src.ocr_pipeline.image_filters import (
+    EDGE_RATIO,
     MIN_CLUSTER_COMPONENT_COUNT,
     analyze_edge_text,
     analyze_no_text_frame,
@@ -120,15 +120,17 @@ class TextRecognizer:
                 None  # OCR 访问控制和进程引用已初始化
         """
         # 从当前配置目录读取统一配置文件。
-        self.configuration_path = configuration_directory.resolve() / "config.yaml"
+        resolved_configuration_directory = configuration_directory.resolve()
+        self.configuration_path = resolved_configuration_directory / "config.yaml"
         config = load_config(self.configuration_path)
         self.final_text_min_confidence = config.ocr.final_text_min_confidence
-        self.frame_debug_enabled = config.diagnostics.enabled
+        self.cycle_debug_enabled = config.diagnostics.enabled
+        self.cycle_debug_output_dir = (resolved_configuration_directory / config.diagnostics.output_dir).resolve()
+        self.cycle_debug_max_cycles = config.diagnostics.max_cycles
         self.displacement_filter_config = load_displacement_filter_config(self.configuration_path)
         self._displacement_filters: dict[tuple[str, str], CycleDisplacementFilter] = {}
         self._active_screening_cycles: set[tuple[str, str]] = set()
         self._displacement_filter_lock = threading.Lock()
-        configure_ocr_frame_debug(self.frame_debug_enabled)
 
         # 复用图像增强器，不在本进程加载 OCR 模型。
         self.preprocessor = ImagePreprocessor(config.preprocess)
@@ -187,6 +189,8 @@ class TextRecognizer:
         cycle_id: str,
         cycle_frames: tuple[CycleFrame, ...],
         qualified_frames: PreparedFrameSelection,
+        *,
+        ocr_debug: dict | None = None,
     ) -> OCRResult:
         """在 OCR 专属线程中识别并整理本轮文字和证据。
 
@@ -195,6 +199,7 @@ class TextRecognizer:
             cycle_id: 所属周期编号。
             cycle_frames: 本轮全部帧。
             qualified_frames: 按原始顺序抽取并完成增强的 OCR 输入帧。
+            ocr_debug: 可选周期调试容器，开启调试报告时记录逐帧识别行和投票汇总。
 
         Returns:
             OCRResult(
@@ -205,12 +210,21 @@ class TextRecognizer:
                 review_reason=None,  # 待复核原因
             )
         """
+        if ocr_debug is None:
+            return await ocr_process.run_operation(
+                self.recognize_qualified_frames,
+                ocr_process,
+                cycle_id,
+                cycle_frames,
+                qualified_frames,
+            )
         return await ocr_process.run_operation(
             self.recognize_qualified_frames,
             ocr_process,
             cycle_id,
             cycle_frames,
             qualified_frames,
+            ocr_debug=ocr_debug,
         )
 
     def has_pending_operation(self, machine_id, cycle_id):
@@ -441,6 +455,22 @@ class TextRecognizer:
             sensor_roi_y=sensor_roi_y,
         )
 
+    def get_debug_thresholds(self) -> dict:
+        """返回当前生效的初筛、相位位移和终选阈值，供周期调试报告展示。"""
+        # 确保位移配置存在，兼容绕过 __init__ 构造的测试实例。
+        self._ensure_displacement_state()
+        displacement_config = self.displacement_filter_config
+        return {
+            "min_cluster_count": MIN_CLUSTER_COMPONENT_COUNT,
+            "edge_ratio": EDGE_RATIO,
+            "displacement_enabled": displacement_config.enabled,
+            "min_shift_px": displacement_config.min_shift_px,
+            "min_response": displacement_config.min_response,
+            "motion_roi_top": displacement_config.motion_roi_top,
+            "motion_roi_bottom": displacement_config.motion_roi_bottom,
+            "final_text_min_confidence": self.final_text_min_confidence,
+        }
+
     def prepare_frames_for_ocr(
         self,
         cycle_id: str,
@@ -450,6 +480,7 @@ class TextRecognizer:
         qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT,
         *,
         sensor_roi_y: int = DEFAULT_CAMERA_REGION[1],
+        frame_debug_records: dict[int, dict] | None = None,
     ) -> tuple[tuple[CycleFrame, ...], PreparedFrameSelection]:
         """为本轮相机帧补充周期信息，并筛选需要进入 OCR 的帧。
 
@@ -460,6 +491,7 @@ class TextRecognizer:
             frames: 本轮相机原始帧，按接收顺序排列。
             qualified_frame_count: 本轮最多送入 OCR 的合格帧数。
             sensor_roi_y: 相机 ROI 的传感器起始行。
+            frame_debug_records: 可选逐帧调试容器，按 1 起始序号写入初筛明细。
 
         Returns:
             tuple[tuple[CycleFrame, ...], PreparedFrameSelection]：
@@ -477,7 +509,14 @@ class TextRecognizer:
         )
 
         # 转换并初筛相机图片，按目标数量增强合格图片。
-        qualified_frames = self.select_qualified_frames(cycle_frames, qualified_frame_count)
+        if frame_debug_records is None:
+            qualified_frames = self.select_qualified_frames(cycle_frames, qualified_frame_count)
+        else:
+            qualified_frames = self.select_qualified_frames(
+                cycle_frames,
+                qualified_frame_count,
+                frame_debug_records=frame_debug_records,
+            )
         if qualified_frames.stats is not None:
             qualified_frames.stats.preparation_elapsed_ms = (
                 time.perf_counter() - preparation_started_at
@@ -515,6 +554,8 @@ class TextRecognizer:
         cycle_id: str,
         cycle_frames: tuple[CycleFrame, ...],
         qualified_frames: PreparedFrameSelection,
+        *,
+        ocr_debug: dict | None = None,
     ) -> OCRResult:
         """识别合格帧，并生成最终文字、原始置信度和证据图片。
 
@@ -523,6 +564,7 @@ class TextRecognizer:
             cycle_id: 当前周期的周期编号。
             cycle_frames: 本轮整理后的全部周期帧。
             qualified_frames: 按原始顺序抽取并完成增强的 OCR 输入帧。
+            ocr_debug: 可选周期调试容器，记录逐帧 OCR 行和各类投票结果。
 
         Returns:
             OCRResult：包含最终文字、证据帧和必要的人工复核信息。
@@ -569,6 +611,12 @@ class TextRecognizer:
             for image_result in image_results
         ):
             logger.debug("本轮文字方向未知，人工复核 cycle_id=%s", cycle_id)
+            if ocr_debug is not None:
+                ocr_debug.update({
+                    "orientation_unknown": True,
+                    "per_frame_lines": {frame.frame_id: [] for frame in result_frames},
+                    "votes_by_category": {},
+                })
             return OCRResult(
                 recognized_lines=(),
                 selected_frames=(),
@@ -587,13 +635,26 @@ class TextRecognizer:
         ]
 
         # 根据全部 OCR 结果选出最终文字、置信度及证据关联。
-        (
-            recognized_lines,
-            selected_frames,
-            line_frame_ids,
-            review_reason,
-            recognized_confidences,
-        ) = self.generate_final_text_and_images(frame_results, result_frames)
+        if ocr_debug is None:
+            (
+                recognized_lines,
+                selected_frames,
+                line_frame_ids,
+                review_reason,
+                recognized_confidences,
+            ) = self.generate_final_text_and_images(frame_results, result_frames)
+        else:
+            (
+                recognized_lines,
+                selected_frames,
+                line_frame_ids,
+                review_reason,
+                recognized_confidences,
+            ) = self.generate_final_text_and_images(
+                frame_results,
+                result_frames,
+                ocr_debug=ocr_debug,
+            )
 
         # 没有选出最终文字时，将本轮全部周期帧留给人工复核。
         if not recognized_lines:
@@ -620,27 +681,48 @@ class TextRecognizer:
             recognized_confidences=recognized_confidences,
         )
 
+    @staticmethod
+    def _build_displacement_debug(
+        displacement_result: DisplacementFilterResult | None,
+        frame_index: int,
+        elapsed_ms: float,
+    ) -> dict:
+        """整理单帧相邻相位测量的调试字段。"""
+        if displacement_result is None:
+            return {
+                "enabled": False,
+                "excluded": False,
+                "decision": "keep_disabled",
+            }
+        return {
+            "enabled": True,
+            **displacement_result.to_dict(),
+            "previous_frame_index": frame_index - 1 if frame_index > 1 else None,
+            "elapsed_ms": round(elapsed_ms, 2),
+        }
+
     def _filter_frame_for_ocr(
         self,
         frame: CycleFrame,
         frame_index: int = 1,
         stats: FrameProcessingStats | None = None,
+        *,
+        debug_record: dict | None = None,
     ) -> PreparedROIFrame | None:
-        """转换相机输出帧并完成基础初筛及位移选帧。
+        """转换相机输出帧并完成基础初筛及相邻帧相位位移选帧。
 
         Args:
             frame: 待处理的原始周期帧。
             frame_index: 本轮原始图片顺序编号。
             stats: 当前周期的图片处理统计对象。
+            debug_record: 可选单帧调试明细字典，未开启周期调试报告时为 None。
 
         Returns:
             通过所有筛选的 ROI 及坐标信息，淘汰时返回 None。
         """
         stats = stats or FrameProcessingStats(raw_frame_count=1)
-        debug_enabled = getattr(self, "frame_debug_enabled", False)
-        debug_lines = [f"第{frame_index:03d}张图片 frame_id={frame.frame_id}"] if debug_enabled else None
 
-        # 直接调用单帧初筛且处于首帧时，重置未托管周期的位移基准。
+        # 直接调用单帧初筛且处于首帧时，重置未托管周期的位移状态。
         if frame_index == 1:
             self._get_displacement_filter(
                 frame.cycle_id,
@@ -664,10 +746,8 @@ class TextRecognizer:
         roi_elapsed_ms = (time.perf_counter() - roi_started_at) * 1000
         stats.roi_frame_count += 1
         stats.roi_elapsed_ms += roi_elapsed_ms
-        if debug_enabled:
-            debug_lines.append(
-                f"相机图像转换：完成，{roi_image.shape[1]}×{roi_image.shape[0]}，耗时 {roi_elapsed_ms:.2f} ms"
-            )
+        if debug_record is not None:
+            debug_record["roi_size"] = [int(roi_image.shape[1]), int(roi_image.shape[0])]
 
         # 在未经增强的 ROI 上执行无字帧过滤。
         no_text_started_at = time.perf_counter()
@@ -684,36 +764,35 @@ class TextRecognizer:
             raise
         no_text_elapsed_ms = (time.perf_counter() - no_text_started_at) * 1000
         stats.no_text_elapsed_ms += no_text_elapsed_ms
+        if debug_record is not None:
+            debug_record["no_text"] = {
+                **no_text_result.to_dict(),
+                "min_cluster_count": MIN_CLUSTER_COMPONENT_COUNT,
+                "elapsed_ms": round(no_text_elapsed_ms, 2),
+            }
 
         if no_text_result.excluded:
-            # 无字帧参与相邻测量，保持淘汰结果。
-            self._evaluate_frame_displacement(frame, frame_index, roi_image, eligible=False)
-
-            if debug_enabled:
-                debug_lines.extend([
-                    f"无字帧过滤：淘汰，耗时 {no_text_elapsed_ms:.2f} ms",
-                    (
-                        f"原因：合格连通域 {no_text_result.component_count} 个，最大聚集区域内疑似字符 "
-                        f"{no_text_result.max_cluster_count} 个，要求至少 {MIN_CLUSTER_COMPONENT_COUNT} 个"
-                    ),
-                    "处理结果：已过滤，不进入OCR",
-                ])
-                logger.debug(
-                    "\n".join(debug_lines),
-                    extra={"frame_debug": True, "cycle_id": frame.cycle_id},
+            # 无字帧仍参与相邻相位位移测量，保持无字淘汰结论。
+            displacement_started_at = time.perf_counter() if debug_record is not None else 0.0
+            displacement_result = self._evaluate_frame_displacement(frame, frame_index, roi_image, eligible=False)
+            if debug_record is not None:
+                displacement_elapsed_ms = (time.perf_counter() - displacement_started_at) * 1000
+                debug_record["displacement"] = self._build_displacement_debug(
+                    displacement_result,
+                    frame_index,
+                    displacement_elapsed_ms,
                 )
+                debug_record["stage_outcome"] = "discard_no_text"
             return None
         stats.no_text_remaining_count += 1
-        if debug_enabled:
-            debug_lines.append(
-                f"无字帧过滤：通过，合格连通域 {no_text_result.component_count} 个，"
-                f"疑似字符聚集 {no_text_result.max_cluster_count} 个，耗时 {no_text_elapsed_ms:.2f} ms"
-            )
 
         # 只有通过无字帧过滤，才继续执行边缘文字过滤。
         edge_started_at = time.perf_counter()
         try:
-            edge_result = analyze_edge_text(roi_image)
+            edge_result = (
+                analyze_edge_text(roi_image, collect_all_boxes=True)
+                if debug_record is not None else analyze_edge_text(roi_image)
+            )
         except (ValueError, cv2.error) as error:
             logger.error(
                 "图片准备失败 cycle_id=%s 图片：第%03d张 frame_id=%s 失败阶段：边缘文字过滤 原因：%s",
@@ -725,59 +804,46 @@ class TextRecognizer:
             raise
         edge_elapsed_ms = (time.perf_counter() - edge_started_at) * 1000
         stats.edge_elapsed_ms += edge_elapsed_ms
+        if debug_record is not None:
+            debug_record["edge"] = {
+                **edge_result.to_dict(),
+                "elapsed_ms": round(edge_elapsed_ms, 2),
+            }
 
         if edge_result.excluded:
-            # 贴边帧参与相邻测量，保持淘汰结果。
-            self._evaluate_frame_displacement(frame, frame_index, roi_image, eligible=False)
-
-            if debug_enabled:
-                side = "左侧" if edge_result.left_hits else "右侧"
-                hit_count = edge_result.left_hits or edge_result.right_hits
-                debug_lines.extend([
-                    f"边缘文字过滤：淘汰，耗时 {edge_elapsed_ms:.2f} ms",
-                    f"原因：{side}边缘发现 {hit_count} 处疑似文字，检测宽度 {edge_result.edge_width} 像素",
-                    "处理结果：已过滤，不进入OCR",
-                ])
-                logger.debug(
-                    "\n".join(debug_lines),
-                    extra={"frame_debug": True, "cycle_id": frame.cycle_id},
+            # 贴边帧仍参与相邻相位位移测量，保持边缘淘汰结论。
+            displacement_started_at = time.perf_counter() if debug_record is not None else 0.0
+            displacement_result = self._evaluate_frame_displacement(frame, frame_index, roi_image, eligible=False)
+            if debug_record is not None:
+                displacement_elapsed_ms = (time.perf_counter() - displacement_started_at) * 1000
+                debug_record["displacement"] = self._build_displacement_debug(
+                    displacement_result,
+                    frame_index,
+                    displacement_elapsed_ms,
                 )
+                debug_record["stage_outcome"] = "discard_edge"
             return None
         stats.edge_remaining_count += 1
-        if debug_enabled:
-            debug_lines.append(
-                f"边缘文字过滤：通过，左侧命中 {edge_result.left_hits} 处，右侧命中 "
-                f"{edge_result.right_hits} 处，检测宽度 {edge_result.edge_width} 像素，耗时 {edge_elapsed_ms:.2f} ms"
-            )
 
         # 基础初筛合格的帧按可信累计位移决定是否保留。
+        displacement_started_at = time.perf_counter() if debug_record is not None else 0.0
         displacement_result = self._evaluate_frame_displacement(frame, frame_index, roi_image, eligible=True)
-        if displacement_result is not None:
-            if debug_enabled:
-                debug_lines.append(
-                    f"横向位移过滤：{'淘汰' if displacement_result.excluded else '通过'}，"
-                    f"decision={displacement_result.decision}，"
-                    f"相位响应={displacement_result.response}，累计右移={displacement_result.accumulated_shift_px:.2f}px"
-                )
-
-            # 记录位移淘汰原因并结束该帧处理。
-            if displacement_result.excluded:
-                if debug_enabled:
-                    debug_lines.append("处理结果：已过滤，不进入OCR")
-                    logger.debug(
-                        "\n".join(debug_lines),
-                        extra={"frame_debug": True, "cycle_id": frame.cycle_id},
-                    )
-                return None
-
-        # 统计通过全部初筛的图片数量并输出调试结论。
-        stats.displacement_remaining_count += 1
-        if debug_enabled:
-            debug_lines.append("初筛通过：等待按采集顺序保留")
-            logger.debug(
-                "\n".join(debug_lines),
-                extra={"frame_debug": True, "cycle_id": frame.cycle_id},
+        if debug_record is not None:
+            displacement_elapsed_ms = (time.perf_counter() - displacement_started_at) * 1000
+            debug_record["displacement"] = self._build_displacement_debug(
+                displacement_result,
+                frame_index,
+                displacement_elapsed_ms,
             )
+        if displacement_result is not None and displacement_result.excluded:
+            if debug_record is not None:
+                debug_record["stage_outcome"] = "discard_displacement"
+            return None
+
+        # 统计通过全部初筛的图片数量并标记通过初筛。
+        stats.displacement_remaining_count += 1
+        if debug_record is not None:
+            debug_record["stage_outcome"] = "passed_screening"
 
         # 保存 ROI 图片、原始帧和坐标还原信息。
         return PreparedROIFrame(
@@ -857,15 +923,6 @@ class TextRecognizer:
         enhancement_elapsed_ms = (time.perf_counter() - enhancement_started_at) * 1000
         stats.enhanced_count += 1
         stats.enhancement_elapsed_ms += enhancement_elapsed_ms
-        # 记录选中帧的增强结果。
-        if getattr(self, "frame_debug_enabled", False):
-            logger.debug(
-                "第%03d张图片 frame_id=%s\n合格帧保留：选中\n图像增强：完成，耗时 %.2f ms\n处理结果：进入OCR",
-                frame_index,
-                frame.frame_id,
-                enhancement_elapsed_ms,
-                extra={"frame_debug": True, "cycle_id": frame.cycle_id},
-            )
 
         # 保存增强图片、原始帧和完整坐标还原信息。
         return PreparedOCRFrame(
@@ -885,12 +942,15 @@ class TextRecognizer:
         self,
         frames: tuple[CycleFrame, ...],
         qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT,
+        *,
+        frame_debug_records: dict[int, dict] | None = None,
     ) -> PreparedFrameSelection:
-        """按顺序完成 ROI 准备、两项初筛，并按目标数量增强合格帧。
+        """按顺序完成 ROI 准备、三项初筛，并按目标数量增强合格帧。
 
         Args:
             frames: 按采集顺序排列的原始周期帧。
             qualified_frame_count: 本轮最多送入 OCR 的合格帧数。
+            frame_debug_records: 可选逐帧调试容器，按 1 起始序号写入初筛明细。
 
         Returns:
             PreparedFrameSelection(
@@ -898,7 +958,7 @@ class TextRecognizer:
                 prepared_frames=(prepared_frame,),  # 与合格帧对应的增强帧
             )
         """
-        # 初始化本轮统计，重置所涉周期的位移基准并收集全部初筛合格帧。
+        # 初始化本轮统计，重置所涉周期的位移状态并收集全部初筛合格帧。
         stats = FrameProcessingStats(raw_frame_count=len(frames))
         for camera_serial, cycle_id in {(frame.camera_serial, frame.cycle_id) for frame in frames}:
             self.reset_displacement_filter(cycle_id, camera_serial)
@@ -906,12 +966,23 @@ class TextRecognizer:
         qualified_roi_frames: list[tuple[int, PreparedROIFrame]] = []
         try:
             for frame_index, frame in enumerate(frames, start=1):
+                debug_record = {} if frame_debug_records is not None else None
                 try:
-                    prepared_roi_frame = self._filter_frame_for_ocr(frame, frame_index, stats)
+                    if debug_record is None:
+                        prepared_roi_frame = self._filter_frame_for_ocr(frame, frame_index, stats)
+                    else:
+                        prepared_roi_frame = self._filter_frame_for_ocr(
+                            frame,
+                            frame_index,
+                            stats,
+                            debug_record=debug_record,
+                        )
                 except (ValueError, cv2.error) as error:
                     raise OCRProcessingError(
                         f"图片准备失败 frame_id={frame.frame_id}：{error}"
                     ) from error
+                if frame_debug_records is not None:
+                    frame_debug_records[frame_index] = debug_record
                 if prepared_roi_frame is None:
                     continue
                 qualified_roi_frames.append((frame_index, prepared_roi_frame))
@@ -920,7 +991,19 @@ class TextRecognizer:
                 self.release_displacement_filter(cycle_id, camera_serial)
 
         # 按目标数量增强合格图片，并记录整个图片准备阶段的耗时。
-        selection = self.select_and_enhance_frames(qualified_roi_frames, stats, qualified_frame_count)
+        if frame_debug_records is None:
+            selection = self.select_and_enhance_frames(
+                qualified_roi_frames,
+                stats,
+                qualified_frame_count,
+            )
+        else:
+            selection = self.select_and_enhance_frames(
+                qualified_roi_frames,
+                stats,
+                qualified_frame_count,
+                frame_debug_records=frame_debug_records,
+            )
         stats.preparation_elapsed_ms = (
             time.perf_counter() - preparation_started_at
         ) * 1000
@@ -931,6 +1014,8 @@ class TextRecognizer:
         qualified_roi_frames: list[tuple[int, PreparedROIFrame]],
         stats: FrameProcessingStats,
         qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT,
+        *,
+        frame_debug_records: dict[int, dict] | None = None,
     ) -> PreparedFrameSelection:
         """按目标数量增强采集顺序最靠前的初筛合格帧。
 
@@ -938,6 +1023,7 @@ class TextRecognizer:
             qualified_roi_frames: 原始采集序号和合格 ROI，按采集顺序排列。
             stats: 本轮初筛统计，继续累计增强数量和耗时。
             qualified_frame_count: 本轮最多送入 OCR 的合格帧数。
+            frame_debug_records: 可选逐帧调试容器，标记进入 OCR 和超上限截断的帧。
 
         Returns:
             按原始顺序保存的选中原始帧、增强帧和本轮统计。
@@ -945,18 +1031,14 @@ class TextRecognizer:
         # 按采集顺序和目标数量保留合格图片。
         selected_roi_frames = qualified_roi_frames[:qualified_frame_count]
 
-        # 记录超出 OCR 数量上限的原始图片编号。
-        if getattr(self, "frame_debug_enabled", False):
-            for frame_entry in qualified_roi_frames[qualified_frame_count:]:
-                original_frame_index, prepared_roi_frame = frame_entry
-                frame = prepared_roi_frame.original_frame
-                logger.debug(
-                    "第%03d张图片 frame_id=%s\n合格帧保留：超过%s张上限\n处理结果：不进入OCR",
-                    original_frame_index,
-                    frame.frame_id,
-                    qualified_frame_count,
-                    extra={"frame_debug": True, "cycle_id": frame.cycle_id},
-                )
+        # 在调试明细中区分进入 OCR 与超出上限截断的合格帧。
+        if frame_debug_records is not None:
+            for frame_index, _ in selected_roi_frames:
+                if frame_index in frame_debug_records:
+                    frame_debug_records[frame_index]["stage_outcome"] = "ocr"
+            for frame_index, _ in qualified_roi_frames[qualified_frame_count:]:
+                if frame_index in frame_debug_records:
+                    frame_debug_records[frame_index]["stage_outcome"] = "truncated"
 
         # 只对选中的合格 ROI 执行图像增强。
         prepared_frames: list[PreparedOCRFrame] = []
@@ -1038,6 +1120,8 @@ class TextRecognizer:
         self,
         frame_results: list[dict],
         frames: tuple[CycleFrame, ...],
+        *,
+        ocr_debug: dict | None = None,
     ) -> tuple[
         tuple[str, ...],
         tuple[CycleFrame, ...],
@@ -1061,6 +1145,7 @@ class TextRecognizer:
         Args:
             frame_results: 每张图片的 frame_id 和含文字框的 OCR blocks。
             frames: 本轮经过筛选的 CycleFrame，保持原有采集顺序。
+            ocr_debug: 可选周期调试容器，记录每帧识别行状态和各类投票汇总。
 
         Returns:
             返回示例：
@@ -1117,29 +1202,66 @@ class TextRecognizer:
         categories_by_length = set()
         categories_with_valid_format = set()
         categories_with_qualified_lines = set()
+        per_frame_debug_lines: dict[str, list[dict]] | None = {} if ocr_debug is not None else None
+        debug_entry_by_candidate: dict[int, dict] = {}
 
         for frame_result in frame_results:
             # 取出同一张图内所有文字块的识别行。
             frame_lines = (line for block in frame_result["blocks"] for line in block["lines"])
             qualified_lines = []
+            frame_debug_entries = [] if per_frame_debug_lines is not None else None
+            if per_frame_debug_lines is not None:
+                per_frame_debug_lines[frame_result["frame_id"]] = frame_debug_entries
+
             for line in frame_lines:
+                raw_text = line["text"]
+                raw_confidence = line.get("confidence")
+                safe_confidence = (
+                    float(raw_confidence)
+                    if (
+                        not isinstance(raw_confidence, bool)
+                        and isinstance(raw_confidence, (int, float))
+                        and math.isfinite(raw_confidence)
+                    )
+                    else 0.0
+                )
+                debug_entry = None
+                if frame_debug_entries is not None:
+                    debug_entry = {
+                        "raw_text": raw_text,
+                        "normalized_text": "",
+                        "confidence": round(safe_confidence, 4),
+                        "bbox": list(line["bbox"]),
+                        "category": None,
+                        "status": "invalid_bbox",
+                    }
+                    frame_debug_entries.append(debug_entry)
+
                 # 剔除宽度为零或负数的框。
                 if line["bbox"][2] <= line["bbox"][0]:
                     continue
 
                 # 清洗文字并检查类别格式。
-                recognized_text = normalize_text(line["text"])
+                recognized_text = normalize_text(raw_text)
+                if debug_entry is not None:
+                    debug_entry["normalized_text"] = recognized_text
                 character_length = len(recognized_text)
                 if character_length <= 8 and character_length not in (8, 3, 2):
+                    if debug_entry is not None:
+                        debug_entry["status"] = "invalid_length"
                     continue
                 category = ">8 位" if character_length > 8 else f"{character_length} 位"
+                if debug_entry is not None:
+                    debug_entry["category"] = category
                 categories_by_length.add(category)
                 if category in text_patterns and not re.fullmatch(text_patterns[category], recognized_text):
+                    if debug_entry is not None:
+                        debug_entry["status"] = "invalid_format"
                     continue
                 categories_with_valid_format.add(category)
 
                 # 检查识别置信度并应用配置门槛。
-                confidence = line.get("confidence")
+                confidence = raw_confidence
                 confidence_is_usable = (
                     not isinstance(confidence, bool)
                     and isinstance(confidence, (int, float))
@@ -1149,21 +1271,31 @@ class TextRecognizer:
                     error_category = "长文本" if category == ">8 位" else f"{category}文字"
                     raise OCRProcessingError(f"{error_category}置信度不是有限数值")
                 if confidence < minimum_confidence:
+                    if debug_entry is not None:
+                        debug_entry["status"] = "low_confidence"
                     continue
 
                 # 保存可参与归列的合格行和来源帧。
                 categories_with_qualified_lines.add(category)
-                qualified_lines.append({
+                candidate = {
                     "recognized_text": recognized_text,
                     "confidence": confidence,
                     "frame_id": frame_result["frame_id"],
                     "bbox": line["bbox"],
                     "category": category,
-                })
+                }
+                qualified_lines.append(candidate)
+                if debug_entry is not None:
+                    debug_entry["status"] = "column_filtered"
+                    debug_entry_by_candidate[id(candidate)] = debug_entry
 
-            # 将各列保留的行加入全周期候选。
-            for candidate in self._select_frame_text_lines(qualified_lines):
+            # 将各列保留的行加入全周期候选，并同步调试状态。
+            retained_candidates = self._select_frame_text_lines(qualified_lines)
+            for candidate in retained_candidates:
                 reliable_candidates_by_category[candidate["category"]].append(candidate)
+                debug_entry = debug_entry_by_candidate.get(id(candidate))
+                if debug_entry is not None:
+                    debug_entry["status"] = "adopted"
 
         # 沿用原有复核文案，单图筛选后缺失的类别按没有可靠候选处理。
         review_reasons_by_category: dict[str, str] = {}
@@ -1206,6 +1338,43 @@ class TextRecognizer:
 
         # 将最终结果按长文本、8、3、2 字符类别排序。
         selected_candidates.sort(key=lambda candidate: TEXT_CATEGORY_ORDER[candidate["category"]])
+
+        # 在开启调试报告时回填最终证据状态和各类投票汇总。
+        if ocr_debug is not None:
+            winning_keys = {
+                (candidate["category"], candidate["recognized_text"])
+                for candidate in selected_candidates
+            }
+            for candidate in selected_candidates:
+                debug_entry = debug_entry_by_candidate.get(id(candidate))
+                if debug_entry is not None:
+                    debug_entry["status"] = "evidence"
+
+            # 按类别统计各候选文字的得票数、最高置信度和去重来源帧。
+            votes_by_category: dict[str, list[dict]] = {}
+            for category in (">8 位", "8 位", "3 位", "2 位"):
+                grouped: dict[str, list[dict]] = defaultdict(list)
+                for candidate in reliable_candidates_by_category.get(category, []):
+                    grouped[candidate["recognized_text"]].append(candidate)
+                category_rows = []
+                for text, supporters in grouped.items():
+                    max_confidence = max(float(item["confidence"]) for item in supporters)
+                    source_frame_ids = list(dict.fromkeys(item["frame_id"] for item in supporters))
+                    category_rows.append({
+                        "text": text,
+                        "votes": len(supporters),
+                        "max_confidence": round(max_confidence, 4),
+                        "winner": (category, text) in winning_keys,
+                        "frame_ids": source_frame_ids,
+                    })
+                category_rows.sort(key=lambda row: (-row["votes"], -row["max_confidence"], row["text"]))
+                votes_by_category[category] = category_rows
+
+            ocr_debug.update({
+                "orientation_unknown": False,
+                "per_frame_lines": per_frame_debug_lines,
+                "votes_by_category": votes_by_category,
+            })
 
         # 按已排序候选生成正式识别文字。
         recognized_lines = tuple(

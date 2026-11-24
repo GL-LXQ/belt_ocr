@@ -144,6 +144,7 @@ def analyze_edge_text(
     edge_ratio: float = EDGE_RATIO,
     belt_y: tuple[int, int] | None = None,
     debug_path: str | Path | None = None,
+    collect_all_boxes: bool = False,
 ) -> EdgeFilterResult:
     """执行边缘文字检测并返回详细结果。
 
@@ -231,7 +232,7 @@ def analyze_edge_text(
             for component_x, component_y, component_width, component_height
             in find_qualified_components(side)
         ]
-        if debug_path is None and side_boxes:
+        if debug_path is None and not collect_all_boxes and side_boxes:
             return EdgeFilterResult(
                 excluded=True,
                 belt_y=(top, bottom),

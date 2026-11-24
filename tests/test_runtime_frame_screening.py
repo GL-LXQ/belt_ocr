@@ -134,7 +134,6 @@ async def create_runtime(
     )
     recognizer.roi_config = SimpleNamespace(enabled=False)
     recognizer.preprocessor = ImagePreprocessor(SimpleNamespace(enabled=False))
-    recognizer.frame_debug_enabled = False
     original_filter = recognizer._filter_frame_for_ocr
     recognized_inputs = {}
 

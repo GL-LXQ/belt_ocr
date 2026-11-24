@@ -60,6 +60,8 @@ class FrameScreeningContext:
         on_qualified_limit: Callable | None = None,
         qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT,
         sensor_roi_y: int = DEFAULT_CAMERA_REGION[1],
+        *,
+        collect_debug: bool = False,
     ) -> None:
         # 固定本轮身份和所属事件循环。
         self.cycle_id = cycle.cycle_id
@@ -68,9 +70,10 @@ class FrameScreeningContext:
         self._loop = asyncio.get_running_loop()
         self.completion = self._loop.create_future()
 
-        # 固定本轮用于停拍的目标合格帧数。
+        # 固定本轮用于停拍的目标合格帧数、传感器行偏移和调试采集开关。
         self.qualified_frame_count = qualified_frame_count
         self.sensor_roi_y = sensor_roi_y
+        self.collect_debug = collect_debug
         self._displacement_filter: CycleDisplacementFilter | None = None
 
         # 保存本轮统计、错误和采集结束时的积压数量。
@@ -82,10 +85,11 @@ class FrameScreeningContext:
         self.capture_finished_at: float | None = None
         self.screening_finished_at: float | None = None
 
-        # 按采集序号保留图片和初筛结果。
+        # 按采集序号保留图片、初筛结果和可选调试明细。
         self._raw_frames: dict[int, CameraFrame] = {}
         self._cycle_frames: dict[int, CycleFrame] = {}
         self._qualified_roi_frames: dict[int, PreparedROIFrame] = {}
+        self._frame_debug_records: dict[int, dict] = {}
         self._reserved_bytes = 0
 
         # 保存线程间交接状态和首次失败回调。
@@ -165,6 +169,21 @@ class FrameScreeningContext:
                 self.stats,
             )
 
+    def get_debug_records(self) -> dict[int, dict]:
+        """按采集序号返回本轮已记录的逐帧初筛调试明细。"""
+        with self._lock:
+            return {
+                index: self._frame_debug_records[index]
+                for index in sorted(self._frame_debug_records)
+            }
+
+    def get_captured_cycle_frames(self) -> tuple[CycleFrame, ...]:
+        """按采集序号返回本轮已完成整理的周期帧，供异常兜底报告使用。"""
+        with self._lock:
+            return tuple(
+                self._cycle_frames[index] for index in sorted(self._cycle_frames)
+            )
+
 
 class FrameScreeningWorker:
     """使用独立固定线程和有界图片队列执行单台机器的初筛。"""
@@ -199,6 +218,7 @@ class FrameScreeningWorker:
         qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT,
         *,
         sensor_roi_y: int = DEFAULT_CAMERA_REGION[1],
+        collect_debug: bool = False,
     ) -> FrameScreeningContext:
         """登记本轮上下文，首轮启动时建立固定初筛线程。
 
@@ -208,6 +228,7 @@ class FrameScreeningWorker:
             on_qualified_limit: 合格图片达到目标数量时停止所属采集的线程安全回调。
             qualified_frame_count: 本轮目标合格帧数。
             sensor_roi_y: 本机采集 ROI 在传感器上的起始行。
+            collect_debug: 是否在初筛期间收集逐帧调试明细。
 
         Returns:
             本轮独立的初筛上下文。
@@ -218,6 +239,7 @@ class FrameScreeningWorker:
             on_qualified_limit,
             qualified_frame_count,
             sensor_roi_y=sensor_roi_y,
+            collect_debug=collect_debug,
         )
         with self._lock:
             if self._closed:
@@ -375,6 +397,7 @@ class FrameScreeningWorker:
         screening_started_at = time.perf_counter()
 
         # 在线程锁外整理周期帧并复用原有初筛规则。
+        debug_record = {} if context.collect_debug else None
         try:
             cycle_frame = self.recognizer.create_cycle_frame(
                 context.cycle_id,
@@ -383,7 +406,19 @@ class FrameScreeningWorker:
                 frame,
                 sensor_roi_y=context.sensor_roi_y,
             )
-            prepared_roi_frame = self.recognizer._filter_frame_for_ocr(cycle_frame, frame_index, stats)
+            if debug_record is None:
+                prepared_roi_frame = self.recognizer._filter_frame_for_ocr(
+                    cycle_frame,
+                    frame_index,
+                    stats,
+                )
+            else:
+                prepared_roi_frame = self.recognizer._filter_frame_for_ocr(
+                    cycle_frame,
+                    frame_index,
+                    stats,
+                    debug_record=debug_record,
+                )
             elapsed_ms = (time.perf_counter() - screening_started_at) * 1000
 
             # 按序保存初筛结果，合格 ROI 共用已登记的原始像素。
@@ -395,6 +430,8 @@ class FrameScreeningWorker:
                         if len(context._qualified_roi_frames) == context.qualified_frame_count:
                             limit_callback = context._on_qualified_limit
                     context._cycle_frames[frame_index] = cycle_frame
+                    if debug_record is not None:
+                        context._frame_debug_records[frame_index] = debug_record
 
             # 合格帧满额后只通知所属采集，继续完成已经交接的图片。
             if limit_callback is not None:
@@ -437,11 +474,13 @@ class FrameScreeningWorker:
                 raw_frames = context._raw_frames
                 cycle_frames = context._cycle_frames
                 qualified_roi_frames = context._qualified_roi_frames
+                frame_debug_records = context._frame_debug_records
                 error = context.error
                 reserved_bytes = context._reserved_bytes
                 context._raw_frames = {}
                 context._cycle_frames = {}
                 context._qualified_roi_frames = {}
+                context._frame_debug_records = {}
                 context.error = None
                 context._on_failure = None
                 context._on_qualified_limit = None
@@ -456,6 +495,7 @@ class FrameScreeningWorker:
         raw_frames.clear()
         cycle_frames.clear()
         qualified_roi_frames.clear()
+        frame_debug_records.clear()
         pending_errors = [error] if error is not None else []
         seen_error_identifiers = set()
         while pending_errors:

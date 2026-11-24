@@ -15,7 +15,6 @@ from src.logging_config import (
     RuntimeLogFormatter,
     close_runtime_logging,
     format_log_prefix,
-    configure_ocr_frame_debug,
     configure_runtime_logging,
 )
 from src.enums import EventType
@@ -212,13 +211,6 @@ def test_debug_file_is_separate_from_formal_file(isolated_root_logger, tmp_path,
     assert handler.log_directory == tmp_path.resolve()
 
 
-def test_ocr_frame_debug_does_not_change_formal_handler_level(isolated_root_logger, tmp_path):
-    handler = configure_runtime_logging(tmp_path)
-    configure_ocr_frame_debug(True)
-    assert handler.level == logging.INFO
-    handler.close()
-
-
 def test_ordinary_debug_writes_only_to_detail_file(
     isolated_root_logger, tmp_path, monkeypatch
 ):
@@ -295,28 +287,6 @@ def test_startup_stage_debug_separators_follow_log_level_and_file_filter(
         assert console_output.count(expected_message) == int(log_level == "DEBUG")
     assert "监测系统启动完成" in formal_text
     assert console_output.count("监测系统启动完成") == 1
-
-
-def test_frame_debug_is_independent_from_ordinary_debug(
-    isolated_root_logger, tmp_path, monkeypatch
-):
-    monkeypatch.delenv("BELTVISION_LOG_DEBUG", raising=False)
-    configure_runtime_logging(tmp_path)
-    configure_ocr_frame_debug(True)
-    logging.getLogger("src.text_recognizer").debug(
-        "第001张图片 frame_id=frame-1",
-        extra={"frame_debug": True, "cycle_id": "cycle-frame"},
-    )
-    configure_ocr_frame_debug(False)
-    close_runtime_logging(tmp_path)
-
-    log_date = datetime.now().strftime("%Y-%m-%d")
-    formal_text = (tmp_path / f"{log_date}.log").read_text(encoding="utf-8")
-    detail_text = (tmp_path / "debug" / f"{log_date}.log").read_text(encoding="utf-8")
-
-    assert "第001张图片" not in formal_text
-    assert "第001张图片" in detail_text
-    assert "【周期cycle-fr】" in detail_text
 
 
 @pytest.mark.asyncio
@@ -584,24 +554,6 @@ def test_formatter_level_date_rollover_and_file_names_are_preserved(isolated_roo
     assert "DEBUG format 【系统】debug" in second_log
 
 
-def test_ocr_debug_level_updates_queue_handler(isolated_root_logger, tmp_path):
-    runtime_handler = configure_runtime_logging(tmp_path)
-    queue_handler = next(
-        handler for handler in isolated_root_logger.handlers if isinstance(handler, RuntimeQueueHandler)
-    )
-    ocr_logger = logging.getLogger("src.text_recognizer")
-    previous_level = ocr_logger.level
-    try:
-        configure_ocr_frame_debug(True)
-        assert runtime_handler.level == logging.INFO
-        assert queue_handler.level == logging.DEBUG
-        configure_ocr_frame_debug(False)
-        assert queue_handler.level == logging.INFO
-    finally:
-        ocr_logger.setLevel(previous_level)
-        runtime_handler.close()
-
-
 @pytest.mark.parametrize(
     "command_level, environment_level, configuration_level, expected_level",
     [
@@ -663,36 +615,6 @@ def test_configuration_log_level_enables_business_debug(isolated_root_logger, tm
     assert "配置信息" in formal_text
     assert "配置调试" in detail_text
     assert "配置信息" in detail_text
-
-
-def test_ocr_frame_debug_off_keeps_configuration_debug(isolated_root_logger, tmp_path, monkeypatch):
-    """验证启动监测关闭逐帧调试后，配置文件开启的业务 DEBUG 仍然生效。"""
-    monkeypatch.delenv("BELTVISION_LOG_LEVEL", raising=False)
-    monkeypatch.delenv("BELTVISION_LOG_DEBUG", raising=False)
-    src_logger = logging.getLogger("src")
-    ocr_logger = logging.getLogger("src.text_recognizer")
-    original_src_level = src_logger.level
-    original_ocr_level = ocr_logger.level
-    logger = logging.getLogger("src.runtime.machine_runtime")
-    try:
-        configure_runtime_logging(tmp_path, configuration_log_level="DEBUG")
-        # 模拟启动监测时 TextRecognizer 关闭逐帧调试。
-        configure_ocr_frame_debug(False)
-        queue_handler = next(
-            handler for handler in isolated_root_logger.handlers if isinstance(handler, RuntimeQueueHandler)
-        )
-        assert queue_handler.level == logging.DEBUG
-        logger.debug("监测中调试 machine_id=%s", 1)
-    finally:
-        close_runtime_logging(tmp_path)
-        src_logger.setLevel(original_src_level)
-        ocr_logger.setLevel(original_ocr_level)
-
-    log_date = datetime.now().strftime("%Y-%m-%d")
-    formal_text = (tmp_path / f"{log_date}.log").read_text(encoding="utf-8")
-    detail_text = (tmp_path / "debug" / f"{log_date}.log").read_text(encoding="utf-8")
-    assert "监测中调试" not in formal_text
-    assert "监测中调试" in detail_text
 
 
 @pytest.mark.parametrize("invalid_level", ["VERBOSE", "NOTSET", "WARN", "FATAL", "", False, 0])

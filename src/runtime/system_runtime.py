@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from src.logging_config import format_exception_traceback, summarize_log_reason
 from src.camera.camera import Camera
 from src.camera.hikrobot_sdk import load_mvs_sdk
+from src.cycle_debug_report import CycleDebugReportWriter
 from src.exceptions import MvsError, OcrAbortedError, OcrProcessError
 from src.config_util import AppConfig, MachineConfig, validate_io_configuration
 from src.repo.machine_repo import MachineRepo
@@ -67,9 +68,16 @@ class SystemRuntime:
         configuration_directory = (configuration_directory or Path(__file__).resolve().parents[2] / "config").resolve()
         self.machine_service = MachineService(MachineRepo(config.database_path), configuration_directory)
 
-        # 从同一配置目录读取公共 OCR 参数。
+        # 从同一配置目录读取公共 OCR 参数，开启调试模式时创建后台报告写入器。
         self.text_recognizer = TextRecognizer(configuration_directory)
         self.text_recognizer.displacement_filter_config = config.displacement_filter
+        self.cycle_debug_writer = (
+            CycleDebugReportWriter(
+                self.text_recognizer.cycle_debug_output_dir,
+                max_cycles=self.text_recognizer.cycle_debug_max_cycles,
+            )
+            if getattr(self.text_recognizer, "cycle_debug_enabled", False) else None
+        )
 
         # 为所有机器和未回收周期共用相机图片内存预算。
         self.frame_screening_memory_budget = FrameMemoryBudget(
@@ -317,6 +325,7 @@ class SystemRuntime:
                     self.config.frame_screening_queue_capacity,
                     self.frame_screening_memory_budget,
                 ),
+                cycle_debug_writer=self.cycle_debug_writer,
             )
 
     async def start(
@@ -1491,6 +1500,14 @@ class SystemRuntime:
         if self.capture_executor is not None:
             await run_blocking_operation(self.capture_executor.shutdown, wait=True)
             self.capture_executor = None
+
+        # 关闭周期调试报告写入器，收尾异常不标记清理失败。
+        if self.cycle_debug_writer is not None:
+            try:
+                await run_blocking_operation(self.cycle_debug_writer.close)
+            except Exception as error:
+                logger.warning("关闭周期调试报告写入器失败：%s", error)
+            self.cycle_debug_writer = None
 
         # 等待监听任务退出，包括其中尚未完成的异常记录写入。
         await asyncio.gather(*self.worker_tasks, return_exceptions=True)

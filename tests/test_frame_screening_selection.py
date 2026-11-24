@@ -20,7 +20,6 @@ def create_recognizer():
     )
     recognizer.roi_config = SimpleNamespace(enabled=False)
     recognizer.preprocessor = ImagePreprocessor(SimpleNamespace(enabled=False))
-    recognizer.frame_debug_enabled = False
     recognizer.displacement_filter_config = DisplacementFilterConfig(enabled=False)
     return recognizer
 

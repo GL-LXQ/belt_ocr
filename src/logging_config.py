@@ -129,7 +129,7 @@ class RuntimeLogFormatter(logging.Formatter):
 
 
 class DetailedLogFilter(logging.Filter):
-    """筛选业务调试、逐帧调试和始终保存的故障现场。"""
+    """筛选业务调试和始终保存的故障现场。"""
 
     def __init__(self, debug_enabled: bool):
         """保存普通调试开关。
@@ -144,7 +144,7 @@ class DetailedLogFilter(logging.Filter):
         self.debug_enabled = debug_enabled
 
     def filter(self, record: logging.LogRecord) -> bool:
-        """独立检查普通调试、逐帧调试和故障记录。
+        """检查普通业务调试和故障记录。
 
         Args:
             record: 待写入详细文件的日志记录。
@@ -157,10 +157,6 @@ class DetailedLogFilter(logging.Filter):
         if record.levelno >= logging.ERROR or record.exc_info:
             return True
         if getattr(record, "traceback_text", None):
-            return True
-
-        # 逐帧日志独立开启，普通调试不放行逐帧明细。
-        if getattr(record, "frame_debug", False):
             return True
 
         # 调试文件接收业务 DEBUG 及运行上下文，排除第三方 DEBUG。
@@ -724,30 +720,6 @@ def configure_runtime_logging(
 
     logging.getLogger(__name__).info("已启用正式运行日志，目录：%s", log_directory)
     return runtime_handler
-
-
-def configure_ocr_frame_debug(enabled: bool) -> None:
-    """独立切换 OCR 逐帧日志，不降低业务日志已确定的接收级别。
-
-    Args:
-        enabled: 是否开启 OCR 逐帧调试日志。
-
-    Returns:
-        None  # 逐帧日志器已按开关设置级别
-    """
-    ordinary_debug_enabled = os.environ.get("BELTVISION_LOG_DEBUG", "").lower() in {
-        "1", "true", "yes",
-    }
-    # 业务级别由正式日志初始化确定，逐帧开关关闭时只恢复到该级别。
-    business_level = logging.getLogger().level
-    debug_active = enabled or ordinary_debug_enabled or business_level <= logging.DEBUG
-    logger = logging.getLogger("src.text_recognizer")
-    logger.setLevel(logging.DEBUG if debug_active else business_level)
-    queue_level = logging.DEBUG if debug_active else business_level
-    for root_handler in logging.getLogger().handlers:
-        runtime_handler = getattr(root_handler, "runtime_log_handler", None)
-        if isinstance(runtime_handler, DailyLogHandler):
-            root_handler.setLevel(queue_level)
 
 
 def close_runtime_logging(log_directory: Path) -> None:

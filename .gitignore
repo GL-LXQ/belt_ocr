@@ -21,6 +21,9 @@ pytest-of-meiwe/
 # 现场证据图片
 /evidence/
 
+# 现场周期调试报告输出
+/debug_cycles/
+
 # 正式运行日志
 /log/
 

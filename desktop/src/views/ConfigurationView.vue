@@ -9,6 +9,7 @@ import {
   onMounted,
   ref,
 } from 'vue'
+import { invoke, isTauri } from '@tauri-apps/api/core'
 import {
   DocumentChecked,
   Check,
@@ -19,6 +20,7 @@ import {
   DataLine,
   Timer,
   Collection,
+  TopRight,
 } from '@element-plus/icons-vue'
 import { api, ApiError, errorText } from '../lib/api'
 import type { Configuration, Machine } from '../lib/types'
@@ -105,7 +107,7 @@ const groups: {
           { value: 'bmp', label: 'BMP（调试）' },
         ],
       },
-      { key: 'diagnostics.enabled', label: 'OCR 诊断模式', type: 'switch' },
+      { key: 'diagnostics.enabled', label: '周期调试报告', type: 'switch' },
       { key: 'ocr_result_timeout_ms', label: 'OCR 处理期限', type: 'number', unit: 'ms' },
       { key: 'max_cycle_open_ms', label: '周期期限', type: 'number', unit: 'ms' },
     ],
@@ -150,6 +152,8 @@ const saving = computed(() => pendingOperation.value !== null)
 const error = ref('')
 const fieldError = ref('')
 const message = ref('')
+const openingDebugReport = ref(false)
+const debugReportError = ref('')
 const restartRequired = ref(false)
 const conflict = ref(false)
 const reloadDialog = ref(false)
@@ -181,6 +185,7 @@ async function load() {
   error.value = ''
   fieldError.value = ''
   message.value = ''
+  debugReportError.value = ''
   try {
     // 同时读取配置和机器列表，过期请求不更新页面。
     const [configuration, list] = await Promise.all([
@@ -290,6 +295,7 @@ async function submit() {
   error.value = ''
   fieldError.value = ''
   message.value = ''
+  debugReportError.value = ''
   try {
     // 保存时提交草稿和读取到的版本，由后端完成完整校验。
     const result = await api<{
@@ -320,6 +326,28 @@ async function submit() {
     conflict.value = failure instanceof ApiError && failure.status === 409
   } finally {
     pendingOperation.value = null
+  }
+}
+/**
+ * 通过桌面端或本机接口打开周期调试报告总入口。
+ * Args: 无。
+ * Returns: Promise<void>；失败时在调试开关处显示具体提示。
+ */
+async function openDebugReport() {
+  if (openingDebugReport.value) return
+  openingDebugReport.value = true
+  debugReportError.value = ''
+  try {
+    if (isTauri()) {
+      await invoke('open_cycle_debug_report')
+    } else {
+      const result = await api<{ report_path: string }>('/configuration/debug-report-path')
+      message.value = `周期调试报告：${result.report_path}`
+    }
+  } catch (failure) {
+    debugReportError.value = errorText(failure)
+  } finally {
+    openingDebugReport.value = false
   }
 }
 /**
@@ -437,19 +465,38 @@ onActivated(() => {
                       {{ option.label }}
                     </ElRadio>
                   </ElRadioGroup>
-                  <ElSwitch
-                    v-else-if="field.type === 'switch'"
-                    :id="field.key"
-                    :model-value="draft[field.key] === true"
-                    :aria-label="field.label"
-                    :aria-invalid="fieldError === field.key"
-                    @update:model-value="
-                      (value: string | number | boolean) => {
-                        draft[field.key] = value
-                        message = ''
-                      }
-                    "
-                  />
+                  <div v-else-if="field.type === 'switch'" class="switch-control-row">
+                    <ElSwitch
+                      :id="field.key"
+                      :model-value="draft[field.key] === true"
+                      :aria-label="field.label"
+                      :aria-invalid="fieldError === field.key"
+                      @update:model-value="
+                        (value: string | number | boolean) => {
+                          draft[field.key] = value
+                          message = ''
+                        }
+                      "
+                    />
+                    <ElButton
+                      v-if="field.key === 'diagnostics.enabled'"
+                      class="debug-report-link"
+                      link
+                      type="primary"
+                      size="small"
+                      :loading="openingDebugReport"
+                      @click="openDebugReport"
+                    >
+                      打开报告<ElIcon class="debug-report-icon"><TopRight /></ElIcon>
+                    </ElButton>
+                    <span
+                      v-if="field.key === 'diagnostics.enabled' && debugReportError"
+                      class="debug-report-error"
+                      role="alert"
+                    >
+                      {{ debugReportError }}
+                    </span>
+                  </div>
                   <!-- 显示数值或文本输入。 -->
                   <ElInput
                     v-else
@@ -707,6 +754,24 @@ onActivated(() => {
 .configuration-controls :deep(.el-radio),
 .configuration-controls :deep(.el-switch) {
   height: var(--el-component-size);
+}
+.switch-control-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  min-height: var(--el-component-size);
+}
+.debug-report-link {
+  padding: 0 2px;
+  font-weight: 500;
+}
+.debug-report-icon {
+  margin-left: 2px;
+}
+.debug-report-error {
+  color: var(--el-color-danger);
+  font-size: 12px;
+  line-height: 1.4;
 }
 /* 首行单选项统一使用紧凑间距，空间不足时自动换行。 */
 .configuration-controls :deep(.el-radio-group) {

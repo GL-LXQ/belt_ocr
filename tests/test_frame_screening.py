@@ -379,7 +379,6 @@ async def test_camera_roi_counts_shared_pixels_once_and_reuses_budget(budget_mul
 
     # 使用正式识别器的初筛方法，不启动 OCR 模型。
     recognizer = TextRecognizer.__new__(TextRecognizer)
-    recognizer.frame_debug_enabled = False
     budget = FrameMemoryBudget(int(pixel_bytes * budget_multiplier))
     worker = FrameScreeningWorker(recognizer, "machine-1", 1, 16, budget)
     failures = []

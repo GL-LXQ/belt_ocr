@@ -9,6 +9,7 @@ from pydantic import JsonValue
 from starlette.responses import JSONResponse
 
 from src.config_util import AppConfig
+from src.cycle_debug_report import ensure_debug_report_index, resolve_debug_report_settings
 from src.api.models import ApiResult, ConfigurationSaveInput
 from src.api.responses import make_response
 from src.result import Result
@@ -174,5 +175,39 @@ def create_configuration_router() -> APIRouter:
         # 由宿主检查监测是否已停止，再执行配置保存和机器快照刷新。
         configuration_result = await request.app.state.runtime_host.run_mutation(save_configuration_draft)
         return make_configuration_response(configuration_result, 409 if conflict_detected else 400)
+
+    @router.get("/configuration/debug-report-path", response_model=ApiResult[JsonValue])
+    async def read_debug_report_path(request: Request):
+        """解析并确保周期调试报告总入口存在，返回可供桌面端打开的绝对路径。
+
+        Args:
+            request: 当前已认证请求。
+
+        Returns:
+            JSONResponse({
+                "success": True,  # 总入口已就绪
+                "data": {
+                    "report_path": "/project/debug_cycles/index.html",  # 总入口文件绝对路径
+                    "directory": "/project/debug_cycles",  # 调试报告根目录
+                },
+                "message": "",
+            })
+        """
+        configuration_directory = request.app.state.configuration_service.configuration_directory
+
+        def prepare_report_index() -> Result:
+            """解析调试目录并确保总入口文件存在。"""
+            try:
+                _, output_directory, _ = resolve_debug_report_settings(configuration_directory)
+                report_path = ensure_debug_report_index(output_directory)
+                return Result.ok({
+                    "report_path": str(report_path),
+                    "directory": str(output_directory),
+                })
+            except Exception as error:
+                return Result.error(f"无法准备周期调试报告：{error}")
+
+        result = await asyncio.to_thread(prepare_report_index)
+        return make_response(result, 400)
 
     return router

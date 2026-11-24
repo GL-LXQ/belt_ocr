@@ -1,0 +1,684 @@
+"""验证现场周期调试报告的数据收集、离线 HTML 生成、滚动清理与接口路径。"""
+
+import asyncio
+from contextlib import asynccontextmanager, nullcontext
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import cv2
+import numpy as np
+import pytest
+from starlette.testclient import TestClient
+
+from src.api.app import create_app
+from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
+from src.config_util import AppConfig, DisplacementFilterConfig, MachineConfig
+from src.cycle_debug_report import (
+    CycleDebugReportWriter,
+    ensure_debug_report_index,
+    resolve_debug_report_settings,
+)
+from src.enums import CycleState, EventType
+from src.exceptions import OCRProcessingError
+from src.frame_screening import FrameMemoryBudget, FrameScreeningWorker
+from src.models import Cycle
+from src.ocr_pipeline.config import DiagnosticsConfig
+from src.ocr_pipeline.image_preprocess import ImagePreprocessor
+from src.runtime.machine_runtime import CycleContext, MachineRuntime
+from src.text_recognizer import TextRecognizer
+
+
+def _create_blank_roi(width: int = 1280, height: int = 192) -> np.ndarray:
+    """生成无疑似文字的深色皮带背景图。"""
+    return np.full((height, width), 25, dtype=np.uint8)
+
+
+def _create_text_roi(text: str, *, text_x: int = 220, width: int = 1280, height: int = 192) -> np.ndarray:
+    """在深色背景上绘制清晰亮文字，构造稳定的皮带 ROI 样本。"""
+    image = _create_blank_roi(width, height)
+    cv2.putText(image, text, (text_x, 90), cv2.FONT_HERSHEY_SIMPLEX, 1.3, 235, 3)
+    cv2.putText(image, "001 14", (text_x + 40, 145), cv2.FONT_HERSHEY_SIMPLEX, 1.1, 225, 2)
+    return image
+
+
+def _create_edge_hit_roi(
+    text_x: int = 260,
+    width: int = 1280,
+    height: int = 192,
+) -> np.ndarray:
+    """构造左右边缘均命中疑似字符的 ROI 样本。"""
+    image = _create_text_roi("BELT20260414A", text_x=text_x, width=width, height=height)
+    cv2.rectangle(image, (4, 60), (14, 95), 240, -1)
+    cv2.rectangle(image, (width - 15, 60), (width - 5, 95), 240, -1)
+    return image
+
+
+def _to_camera_frame(image: np.ndarray, *, frame_number: int, received_monotonic: float) -> CameraFrame:
+    """将灰度数组封装为 Mono8 相机帧。"""
+    contiguous = np.ascontiguousarray(image, dtype=np.uint8)
+    return CameraFrame(
+        camera_serial="CAM-DEBUG",
+        frame_number=frame_number,
+        device_timestamp=frame_number * 1000,
+        host_timestamp=frame_number * 1000,
+        received_monotonic=received_monotonic,
+        width=int(contiguous.shape[1]),
+        height=int(contiguous.shape[0]),
+        pixel_type=PIXEL_TYPE_MONO8,
+        lost_packet_count=0,
+        image_bytes=contiguous.tobytes(),
+    )
+
+
+def _parse_js_assignment(path: Path, variable_name: str):
+    """解析 data.js 或 manifest.js 中的 JSON 载荷。"""
+    content = path.read_text(encoding="utf-8").strip()
+    prefix = f"window.{variable_name} = "
+    assert content.startswith(prefix)
+    assert content.endswith(";")
+    return json.loads(content[len(prefix):-1])
+
+
+def _create_recognizer(displacement_config: DisplacementFilterConfig | None = None) -> TextRecognizer:
+    """构造保留完整初筛、相邻帧相位位移过滤与终选逻辑的无子进程识别器。"""
+    recognizer = TextRecognizer.__new__(TextRecognizer)
+    recognizer.final_text_min_confidence = 0.9
+    recognizer.preprocessor = ImagePreprocessor(SimpleNamespace(enabled=False))
+    recognizer.displacement_filter_config = displacement_config or DisplacementFilterConfig(
+        enabled=True,
+        min_shift_px=80.0,
+        min_response=0.45,
+        motion_roi_top=465,
+        motion_roi_bottom=580,
+    )
+    recognizer._ensure_displacement_state()
+    return recognizer
+
+
+def _create_machine_runtime(
+    tmp_path: Path,
+    recognizer: TextRecognizer,
+    debug_writer: CycleDebugReportWriter | None,
+    published_events: list,
+    *,
+    qualified_frame_count: int = 2,
+) -> tuple[MachineRuntime, FrameScreeningWorker]:
+    """构造单机运行时和后台初筛工作器，用于验证完整周期调试落盘。"""
+    machine_config = MachineConfig(
+        machine_id="1",
+        machine_name="一号皮带机",
+        camera_serial="CAM-DEBUG",
+        frequency_meter_serial="FREQ-1",
+    )
+    app_config = AppConfig(
+        database_path=tmp_path / "beltvision.sqlite3",
+        evidence_directory=tmp_path / "evidence",
+        mvs_development_directory=tmp_path,
+        capture_qualified_frame_count=qualified_frame_count,
+    )
+    worker = FrameScreeningWorker(
+        recognizer,
+        machine_config.machine_id,
+        worker_count=1,
+        queue_capacity=32,
+        memory_budget=FrameMemoryBudget(64 * 1024 * 1024),
+    )
+
+    async def publish_event(event):
+        published_events.append(event)
+
+    runtime = MachineRuntime(
+        machine_config=machine_config,
+        config=app_config,
+        camera=Mock(),
+        frequency_adapter=Mock(),
+        text_recognizer=recognizer,
+        database=Mock(),
+        publish_event=publish_event,
+        notify_cycle_progress=None,
+        on_system_failure=Mock(),
+        state_changed=asyncio.Event(),
+        frame_screening_worker=worker,
+        cycle_debug_writer=debug_writer,
+    )
+    return (
+        runtime,
+        worker,
+    )
+
+
+@pytest.mark.asyncio
+async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
+    """验证开启调试报告后完整记录无字、边缘、位移、截断、OCR 明细和离线页面。"""
+    # 准备包含全部淘汰与放行路径的 6 帧序列。
+    recognizer = _create_recognizer()
+    ocr_process = Mock()
+    ocr_process.process_id = 1001
+
+    @asynccontextmanager
+    async def acquire_ocr_access():
+        yield ocr_process
+
+    async def run_operation(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    ocr_process.run_operation = run_operation
+    ocr_process.recognize_prepared_images = Mock(return_value=[
+        {
+            "image_path": None,
+            "blocks": [{
+                "bbox": [100, 40, 500, 160],
+                "lines": [
+                    {"text": "BELT20260414A", "bbox": [100, 40, 380, 75], "confidence": 0.94},
+                    {"text": "001", "bbox": [410, 40, 470, 75], "confidence": 0.98},
+                    {"text": "12A", "bbox": [520, 40, 570, 75], "confidence": 0.96},
+                    {"text": "14", "bbox": [600, 40, 640, 75], "confidence": 0.72},
+                ],
+            }],
+        },
+        {
+            "image_path": None,
+            "blocks": [{
+                "bbox": [100, 40, 500, 160],
+                "lines": [
+                    {"text": "BELT20260414A", "bbox": [120, 40, 400, 75], "confidence": 0.99},
+                    {"text": "BELT20260414A", "bbox": [120, 78, 400, 110], "confidence": 0.93},
+                    {"text": "14", "bbox": [120, 114, 400, 145], "confidence": 0.97},
+                    {"text": "001", "bbox": [420, 40, 480, 75], "confidence": 0.95},
+                    {"text": "26", "bbox": [610, 40, 650, 75], "confidence": 0.96},
+                ],
+            }],
+        },
+    ])
+    recognizer.acquire_ocr_access = acquire_ocr_access
+    recognizer.request_ocr = lambda *args, **kwargs: nullcontext()
+
+    # 创建调试写入器与单机运行时。
+    debug_directory = tmp_path / "debug_cycles"
+    writer = CycleDebugReportWriter(debug_directory, max_cycles=5)
+    published_events = []
+    runtime, worker = _create_machine_runtime(
+        tmp_path,
+        recognizer,
+        writer,
+        published_events,
+        qualified_frame_count=2,
+    )
+
+    try:
+        # 构造周期并按真实后台初筛路径提交 6 帧图片。
+        cycle = Cycle(
+            cycle_id="cycledebug001",
+            machine_id="1",
+            camera_serial="CAM-DEBUG",
+            frequency_meter_serial="FREQ-1",
+            capture_id="cap-1",
+            start_time=datetime(2026, 11, 24, 3, 12, 8, tzinfo=timezone.utc).isoformat(),
+            capture_start_time=100.0,
+            capture_summary={
+                "capture_duration_seconds": 1.25,
+                "stop_reason": "qualified_frame_count",
+                "actual_frame_rate_fps": 20.0,
+                "capture_timeout_ms": 5000,
+                "frame_number_gap_count": 1,
+                "possible_missing_frame_count": 2,
+                "capture_settings_updates": [
+                    {"elapsed_ms": 0.0, "step_number": 1, "target_fps": 30.0, "accepted_fps": 30.0},
+                    {"elapsed_ms": 800.0, "step_number": 2, "target_fps": 15.0, "accepted_fps": 15.0},
+                ],
+            },
+        )
+        cycle_context = CycleContext(cycle)
+        screening = worker.begin_cycle(
+            cycle,
+            lambda error: None,
+            None,
+            2,
+            sensor_roi_y=400,
+            collect_debug=True,
+        )
+        cycle_context.frame_screening = screening
+        runtime.cycle_contexts[cycle.cycle_id] = cycle_context
+
+        raw_images = [
+            _create_blank_roi(),
+            _create_edge_hit_roi(),
+            _create_text_roi("BELT20260414A", text_x=200),
+            _create_text_roi("BELT20260414A", text_x=216),
+            _create_text_roi("BELT20260414A", text_x=316),
+            _create_text_roi("BELT20260414A", text_x=436),
+        ]
+        raw_frames = tuple(
+            _to_camera_frame(image, frame_number=index * 10, received_monotonic=100.0 + index * 0.08)
+            for index, image in enumerate(raw_images, start=1)
+        )
+        for index, raw_frame in enumerate(raw_frames, start=1):
+            worker.submit_frame(screening, raw_frame, index)
+        screening.finish_capture()
+
+        # 执行正式 OCR 流水线并等待后台报告写入结束。
+        await runtime.run_ocr_pipeline(cycle, raw_frames)
+        writer.close()
+
+        # 验证正式周期产出未受影响。
+        assert len(published_events) == 1
+        assert published_events[0].event_type == EventType.OCR_COMPLETED
+
+        # 验证总入口索引和单轮报告文件均已生成且零外部资源引用。
+        root_index = debug_directory / "index.html"
+        assert root_index.is_file()
+        root_html = root_index.read_text(encoding="utf-8")
+        assert 'data-mode="index"' in root_html
+        sanitized_html = root_html.replace("http://www.w3.org/2000/svg", "")
+        assert "http://" not in sanitized_html and "https://" not in sanitized_html
+
+        manifest = _parse_js_assignment(debug_directory / "manifest.js", "__CYCLE_DEBUG_MANIFEST__")
+        assert len(manifest) == 1
+        cycle_folder = debug_directory / manifest[0]["folder"]
+        assert (cycle_folder / "index.html").is_file()
+        assert 'data-mode="single"' in (cycle_folder / "index.html").read_text(encoding="utf-8")
+
+        report = json.loads((cycle_folder / "report.json").read_text(encoding="utf-8"))
+        data_js = _parse_js_assignment(cycle_folder / "data.js", "__CYCLE_DEBUG_DATA__")
+        assert data_js == report
+
+        # 验证 6 张原始 ROI 图均已保存并可正常解码。
+        for index in range(1, 7):
+            image_path = cycle_folder / "frames" / f"{index:03d}.jpg"
+            assert image_path.is_file()
+            decoded = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
+            assert decoded is not None and decoded.shape == (192, 1280)
+
+        # 验证漏斗计数、切档记录和各帧淘汰路径。
+        assert report["funnel"] == {
+            "captured": 6,
+            "passed_no_text": 5,
+            "discarded_no_text": 1,
+            "passed_edge": 4,
+            "discarded_edge": 1,
+            "passed_displacement": 3,
+            "discarded_displacement": 1,
+            "truncated": 1,
+            "entered_ocr": 2,
+            "evidence": 2,
+        }
+        assert len(report["capture"]["capture_settings_updates"]) == 2
+        assert report["capture"]["frame_number_gap_count"] == 1
+
+        # 验证相位位移阈值配置已写入报告。
+        assert report["thresholds"]["min_shift_px"] == 80.0
+        assert report["thresholds"]["min_response"] == 0.45
+        assert report["thresholds"]["motion_roi_top"] == 465
+        assert report["thresholds"]["motion_roi_bottom"] == 580
+
+        frames_by_index = {item["frame_index"]: item for item in report["frames"]}
+        assert frames_by_index[1]["stage_outcome"] == "discard_no_text"
+        assert frames_by_index[1]["edge"] is None
+        assert frames_by_index[1]["displacement"]["decision"] == "discard_ineligible"
+        assert frames_by_index[1]["displacement"]["previous_frame_index"] is None
+        assert frames_by_index[1]["displacement"]["measurement_valid"] is False
+
+        # 验证边缘淘汰帧同时记录左右两侧命中框，并执行相邻相位测量。
+        assert frames_by_index[2]["stage_outcome"] == "discard_edge"
+        assert frames_by_index[2]["edge"]["left_hits"] >= 1
+        assert frames_by_index[2]["edge"]["right_hits"] >= 1
+        assert frames_by_index[2]["displacement"]["decision"] == "discard_ineligible"
+        assert frames_by_index[2]["displacement"]["previous_frame_index"] == 1
+        assert frames_by_index[2]["displacement"]["motion_box"] == [0, 65, 1280, 180]
+
+        # 验证首帧入选、累计位移不足淘汰、累计达标入选与超上限截断。
+        assert frames_by_index[3]["displacement"]["decision"] == "keep_first"
+        assert frames_by_index[3]["displacement"]["previous_frame_index"] == 2
+        assert frames_by_index[3]["stage_outcome"] == "evidence"
+
+        assert frames_by_index[4]["stage_outcome"] == "discard_displacement"
+        assert frames_by_index[4]["displacement"]["decision"] == "discard_insufficient_shift"
+        assert frames_by_index[4]["displacement"]["previous_frame_index"] == 3
+        assert frames_by_index[4]["displacement"]["measurement_valid"] is True
+        assert frames_by_index[4]["displacement"]["shift_x"] == pytest.approx(16.0, abs=6.0)
+        assert frames_by_index[4]["displacement"]["accumulated_shift_px"] == pytest.approx(16.0, abs=6.0)
+        assert frames_by_index[4]["displacement"]["response"] >= 0.45
+
+        assert frames_by_index[5]["displacement"]["decision"] == "keep_shifted"
+        assert frames_by_index[5]["displacement"]["previous_frame_index"] == 4
+        assert frames_by_index[5]["displacement"]["measurement_valid"] is True
+        assert frames_by_index[5]["displacement"]["shift_x"] == pytest.approx(100.0, abs=8.0)
+        assert frames_by_index[5]["displacement"]["accumulated_shift_px"] == pytest.approx(116.0, abs=10.0)
+        assert frames_by_index[5]["stage_outcome"] == "evidence"
+
+        assert frames_by_index[6]["stage_outcome"] == "truncated"
+        assert frames_by_index[6]["displacement"]["decision"] == "keep_shifted"
+        assert frames_by_index[6]["displacement"]["previous_frame_index"] == 5
+        assert frames_by_index[6]["displacement"]["accumulated_shift_px"] == pytest.approx(120.0, abs=8.0)
+        assert frames_by_index[6]["ocr"] is None
+
+        # 验证单帧 OCR 行状态和跨帧投票汇总。
+        frame_3_statuses = {
+            (line["raw_text"], line["status"]) for line in frames_by_index[3]["ocr"]["lines"]
+        }
+        assert ("001", "evidence") in frame_3_statuses
+        assert ("BELT20260414A", "adopted") in frame_3_statuses
+        assert ("12A", "invalid_format") in frame_3_statuses
+        assert ("14", "low_confidence") in frame_3_statuses
+
+        frame_5_statuses = {
+            (line["raw_text"], line["status"]) for line in frames_by_index[5]["ocr"]["lines"]
+        }
+        assert ("BELT20260414A", "evidence") in frame_5_statuses
+        assert ("26", "evidence") in frame_5_statuses
+        # 帧 5 左侧同列中 >8 位与 2 位各 1 行并列，该列 2 位行被归列剔除或并列跳过。
+        assert ("14", "column_filtered") in frame_5_statuses
+        assert report["ocr_final"]["votes_by_category"]["3 位"][0]["votes"] == 2
+        assert report["ocr_final"]["votes_by_category"]["3 位"][0]["winner"] is True
+    finally:
+        worker.close()
+        writer.close()
+
+
+@pytest.mark.asyncio
+async def test_cycle_debug_report_written_when_all_frames_filtered(tmp_path):
+    """验证初筛后没有合格帧时仍完整落盘原始帧和淘汰明细。"""
+    recognizer = _create_recognizer()
+    debug_directory = tmp_path / "debug_cycles"
+    writer = CycleDebugReportWriter(debug_directory, max_cycles=5)
+    published_events = []
+    runtime, worker = _create_machine_runtime(tmp_path, recognizer, writer, published_events)
+
+    try:
+        cycle = Cycle(
+            cycle_id="cycleempty01",
+            machine_id="1",
+            camera_serial="CAM-DEBUG",
+            frequency_meter_serial="FREQ-1",
+            capture_id="cap-empty",
+            start_time=datetime(2026, 11, 24, 4, 0, 0, tzinfo=timezone.utc).isoformat(),
+            capture_start_time=50.0,
+            capture_summary={"stop_reason": "capture_timeout"},
+        )
+        cycle_context = CycleContext(cycle)
+        screening = worker.begin_cycle(cycle, lambda error: None, None, 2, collect_debug=True)
+        cycle_context.frame_screening = screening
+        runtime.cycle_contexts[cycle.cycle_id] = cycle_context
+
+        raw_frames = (
+            _to_camera_frame(_create_blank_roi(), frame_number=1, received_monotonic=50.1),
+            _to_camera_frame(_create_blank_roi(), frame_number=2, received_monotonic=50.2),
+        )
+        for index, raw_frame in enumerate(raw_frames, start=1):
+            worker.submit_frame(screening, raw_frame, index)
+        screening.finish_capture()
+
+        await runtime.run_ocr_pipeline(cycle, raw_frames)
+        writer.close()
+
+        manifest = _parse_js_assignment(debug_directory / "manifest.js", "__CYCLE_DEBUG_MANIFEST__")
+        report = json.loads((debug_directory / manifest[0]["folder"] / "report.json").read_text(encoding="utf-8"))
+        assert report["status"] == "no_qualified"
+        assert report["funnel"]["captured"] == 2
+        assert report["funnel"]["discarded_no_text"] == 2
+        assert report["funnel"]["entered_ocr"] == 0
+        assert report["ocr_final"]["review_reason"] == "初筛后没有合格图片"
+    finally:
+        worker.close()
+        writer.close()
+
+
+@pytest.mark.asyncio
+async def test_cycle_debug_report_written_on_ocr_failure_and_write_error_never_breaks_cycle(tmp_path):
+    """验证 OCR 失败会补写报告，且调试写盘异常不会影响正常周期提交。"""
+    recognizer = _create_recognizer()
+    ocr_process = Mock()
+    ocr_process.process_id = 2002
+
+    @asynccontextmanager
+    async def acquire_ocr_access():
+        yield ocr_process
+
+    async def fail_ocr(*args, **kwargs):
+        raise OCRProcessingError("模型推理超时")
+
+    ocr_process.run_operation = fail_ocr
+    recognizer.acquire_ocr_access = acquire_ocr_access
+    recognizer.request_ocr = lambda *args, **kwargs: nullcontext()
+
+    debug_directory = tmp_path / "debug_cycles"
+    writer = CycleDebugReportWriter(debug_directory, max_cycles=5)
+    published_events = []
+    runtime, worker = _create_machine_runtime(tmp_path, recognizer, writer, published_events)
+
+    try:
+        cycle = Cycle(
+            cycle_id="cycleocrfail",
+            machine_id="1",
+            camera_serial="CAM-DEBUG",
+            frequency_meter_serial="FREQ-1",
+            capture_id="cap-fail",
+            start_time=datetime(2026, 11, 24, 4, 5, 0, tzinfo=timezone.utc).isoformat(),
+            capture_start_time=60.0,
+        )
+        cycle_context = CycleContext(cycle)
+        screening = worker.begin_cycle(cycle, lambda error: None, None, 2, collect_debug=True)
+        cycle_context.frame_screening = screening
+        runtime.cycle_contexts[cycle.cycle_id] = cycle_context
+
+        raw_frame = _to_camera_frame(_create_text_roi("BELT20260414A"), frame_number=1, received_monotonic=60.1)
+        worker.submit_frame(screening, raw_frame, 1)
+        screening.finish_capture()
+
+        await runtime.run_ocr_pipeline(cycle, (raw_frame,))
+        writer.close()
+
+        assert published_events[0].event_type == EventType.OCR_FAILED
+        manifest = _parse_js_assignment(debug_directory / "manifest.js", "__CYCLE_DEBUG_MANIFEST__")
+        report = json.loads((debug_directory / manifest[0]["folder"] / "report.json").read_text(encoding="utf-8"))
+        assert report["status"] == "ocr_failed"
+        assert "模型推理超时" in report["ocr_final"]["error"]
+    finally:
+        worker.close()
+        writer.close()
+
+    # 模拟调试写盘抛出磁盘错误，验证正常周期依然完成。
+    broken_writer = CycleDebugReportWriter(tmp_path / "broken_debug", max_cycles=5)
+    broken_writer.write_cycle_report = Mock(side_effect=OSError("磁盘不可写"))
+    published_ok = []
+    runtime_ok, worker_ok = _create_machine_runtime(tmp_path, recognizer, broken_writer, published_ok)
+    try:
+        cycle_ok = Cycle(
+            cycle_id="cyclewriteerr",
+            machine_id="1",
+            camera_serial="CAM-DEBUG",
+            frequency_meter_serial="FREQ-1",
+            capture_id="cap-ok",
+            start_time=datetime(2026, 11, 24, 4, 10, 0, tzinfo=timezone.utc).isoformat(),
+            capture_start_time=70.0,
+        )
+        cycle_context_ok = CycleContext(cycle_ok)
+        screening_ok = worker_ok.begin_cycle(cycle_ok, lambda error: None, None, 2, collect_debug=True)
+        cycle_context_ok.frame_screening = screening_ok
+        runtime_ok.cycle_contexts[cycle_ok.cycle_id] = cycle_context_ok
+
+        blank_frame = _to_camera_frame(_create_blank_roi(), frame_number=1, received_monotonic=70.1)
+        worker_ok.submit_frame(screening_ok, blank_frame, 1)
+        screening_ok.finish_capture()
+
+        await runtime_ok.run_ocr_pipeline(cycle_ok, (blank_frame,))
+        broken_writer.close()
+
+        assert len(published_ok) == 1
+        assert published_ok[0].event_type == EventType.OCR_COMPLETED
+        assert cycle_ok.state == CycleState.RUNNING
+    finally:
+        worker_ok.close()
+        broken_writer.close()
+
+
+def test_cycle_debug_report_prunes_oldest_cycles_and_keeps_unrelated_files(tmp_path):
+    """验证滚动保留上限只删除最旧周期目录，保留无关文件和用户目录。"""
+    debug_directory = tmp_path / "debug_cycles"
+    debug_directory.mkdir()
+    user_directory = debug_directory / "manual_notes"
+    user_directory.mkdir()
+    (user_directory / "keep.txt").write_text("保留", encoding="utf-8")
+    (debug_directory / "readme.txt").write_text("保留", encoding="utf-8")
+
+    writer = CycleDebugReportWriter(debug_directory, max_cycles=3)
+    sample_frame = _to_camera_frame(_create_blank_roi(64, 32), frame_number=1, received_monotonic=1.0)
+    try:
+        for index in range(1, 6):
+            report = {
+                "schema_version": 1,
+                "cycle_id": f"cycle-{index:04d}",
+                "machine_id": "1",
+                "machine_name": "机1",
+                "start_time": f"2026-11-24T0{index}:00:00+00:00",
+                "local_time_text": f"2026-11-24 1{index}:00:00",
+                "status": "completed",
+                "stop_reason": "qualified_frame_count",
+                "funnel": {"captured": 1, "passed_displacement": 1, "entered_ocr": 1, "evidence": 1},
+                "ocr_final": {"review_reason": None, "error": None},
+                "frames": [],
+            }
+            writer.write_cycle_report(report, [(1, sample_frame)])
+    finally:
+        writer.close()
+
+    # 仅保留最新 3 轮，且按倒序写入总清单。
+    manifest = _parse_js_assignment(debug_directory / "manifest.js", "__CYCLE_DEBUG_MANIFEST__")
+    assert [item["cycle_id"] for item in manifest] == ["cycle-0005", "cycle-0004", "cycle-0003"]
+    assert user_directory.is_dir()
+    assert (user_directory / "keep.txt").is_file()
+    assert (debug_directory / "readme.txt").is_file()
+
+
+def test_debug_report_path_endpoint_creates_empty_index_and_validates_config(tmp_path):
+    """验证打开报告接口按配置解析路径、按需生成空总入口，并校验配置参数。"""
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "config.yaml").write_text(
+        "\n".join([
+            "application:",
+            "  database_path: ../database/test.sqlite3",
+            "  evidence_directory: ../evidence",
+            "camera:",
+            "  mvs_development_directory: ../mvs",
+            "roi:",
+            "  x: 0",
+            "  y: 0",
+            "  w: 1280",
+            "  h: 192",
+            "diagnostics:",
+            "  enabled: false",
+            "  output_dir: ../custom_debug_cycles",
+            "  max_cycles: 15",
+        ]),
+        encoding="utf-8",
+    )
+
+    enabled, output_directory, max_cycles = resolve_debug_report_settings(config_dir)
+    assert enabled is False
+    assert output_directory == (tmp_path / "custom_debug_cycles").resolve()
+    assert max_cycles == 15
+
+    # 非法 max_cycles 应明确报错。
+    with pytest.raises(ValueError):
+        DiagnosticsConfig.model_validate({"enabled": True, "max_cycles": 0})
+    with pytest.raises(ValueError):
+        DiagnosticsConfig.model_validate({"enabled": True, "max_cycles": True})
+
+    # 通过真实 FastAPI 接口获取报告路径，空目录会自动创建总入口。
+    token = "test-session-token-with-enough-length-123456"
+    app = create_app(config_dir, token=token)
+    with TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)) as client:
+        response = client.get(
+            "/api/v1/configuration/debug-report-path",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["success"] is True
+    report_path = Path(payload["data"]["report_path"])
+    assert report_path == (tmp_path / "custom_debug_cycles" / "index.html").resolve()
+    assert report_path.is_file()
+    assert _parse_js_assignment(report_path.parent / "manifest.js", "__CYCLE_DEBUG_MANIFEST__") == []
+    assert ensure_debug_report_index(output_directory) == report_path
+
+
+def test_disabled_diagnostics_creates_no_debug_writer_or_output(tmp_path):
+    """验证关闭周期调试报告时不创建写入器和任何调试目录。"""
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "config.yaml").write_text(
+        "\n".join([
+            "application:",
+            "  database_path: ../database/test.sqlite3",
+            "  evidence_directory: ../evidence",
+            "camera:",
+            "  mvs_development_directory: ../mvs",
+            "roi:",
+            "  x: 0",
+            "  y: 0",
+            "  w: 1280",
+            "  h: 192",
+            "diagnostics:",
+            "  enabled: false",
+            "  output_dir: ../disabled_debug_cycles",
+        ]),
+        encoding="utf-8",
+    )
+
+    recognizer = TextRecognizer(config_dir, ocr_pool=Mock())
+    assert recognizer.cycle_debug_enabled is False
+    assert not (tmp_path / "disabled_debug_cycles").exists()
+
+
+def test_cycle_debug_report_tracks_phase_accumulation_across_ineligible_frames():
+    """验证前置淘汰帧参与相邻相位累计，并能追踪跨越淘汰帧后的位移达标。"""
+    # 配置 60px 累计门槛，使用连续右移图像跨越贴边淘汰帧。
+    recognizer = _create_recognizer(
+        DisplacementFilterConfig(
+            enabled=True,
+            min_shift_px=60.0,
+            min_response=0.45,
+            motion_roi_top=465,
+            motion_roi_bottom=580,
+        )
+    )
+    raw_images = [
+        _create_text_roi("BELT20260414A", text_x=200),
+        _create_edge_hit_roi(text_x=236),
+        _create_text_roi("BELT20260414A", text_x=272),
+    ]
+    raw_frames = tuple(
+        _to_camera_frame(image, frame_number=index, received_monotonic=10.0 + index * 0.05)
+        for index, image in enumerate(raw_images, start=1)
+    )
+
+    frame_debug_records: dict[int, dict] = {}
+    _, selection = recognizer.prepare_frames_for_ocr(
+        "cycle-accum",
+        "cap-accum",
+        "CAM-DEBUG",
+        raw_frames,
+        qualified_frame_count=4,
+        sensor_roi_y=400,
+        frame_debug_records=frame_debug_records,
+    )
+
+    # 帧 1 首帧入选，帧 2 贴边淘汰但仍累计约 +36px，帧 3 再右移约 +36px 后累计达标入选。
+    assert len(selection) == 2
+    assert frame_debug_records[1]["stage_outcome"] == "ocr"
+    assert frame_debug_records[1]["displacement"]["decision"] == "keep_first"
+
+    assert frame_debug_records[2]["stage_outcome"] == "discard_edge"
+    assert frame_debug_records[2]["displacement"]["decision"] == "discard_ineligible"
+    assert frame_debug_records[2]["displacement"]["measurement_valid"] is True
+    assert frame_debug_records[2]["displacement"]["shift_x"] == pytest.approx(36.0, abs=8.0)
+    assert frame_debug_records[2]["displacement"]["accumulated_shift_px"] == pytest.approx(36.0, abs=8.0)
+
+    assert frame_debug_records[3]["stage_outcome"] == "ocr"
+    assert frame_debug_records[3]["displacement"]["decision"] == "keep_shifted"
+    assert frame_debug_records[3]["displacement"]["shift_x"] == pytest.approx(36.0, abs=8.0)
+    assert frame_debug_records[3]["displacement"]["accumulated_shift_px"] == pytest.approx(72.0, abs=10.0)
