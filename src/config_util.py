@@ -41,10 +41,10 @@ def load_default_camera_region(configuration_directory: Path) -> tuple[int, int,
 
 @dataclass(frozen=True)
 class DisplacementFilterConfig:
-    """按相邻帧累计横向位移的过滤参数。"""
+    """按相对基准帧的相位位移去重参数。"""
 
     enabled: bool = True  # 是否启用横向位移过滤
-    min_shift_px: float = 50.0  # 最小累计右移量，单位为原始 ROI 像素
+    min_shift_px: float = 100.0  # 相对基准帧的最小横向净位移，单位为原始 ROI 像素
     min_response: float = 0.45  # 相位相关最低响应
     motion_roi_top: int = 465  # 位移计算条带在传感器上的起始行
     motion_roi_bottom: int = 580  # 位移计算条带在传感器上的结束行，不包含此行

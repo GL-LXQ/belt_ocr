@@ -83,13 +83,13 @@ def _parse_js_assignment(path: Path, variable_name: str):
 
 
 def _create_recognizer(displacement_config: DisplacementFilterConfig | None = None) -> TextRecognizer:
-    """构造保留完整初筛、相邻帧相位位移过滤与终选逻辑的无子进程识别器。"""
+    """构造保留完整初筛、基准帧相位去重与终选逻辑的无子进程识别器。"""
     recognizer = TextRecognizer.__new__(TextRecognizer)
     recognizer.final_text_min_confidence = 0.9
     recognizer.preprocessor = ImagePreprocessor(SimpleNamespace(enabled=False))
     recognizer.displacement_filter_config = displacement_config or DisplacementFilterConfig(
         enabled=True,
-        min_shift_px=80.0,
+        min_shift_px=100.0,
         min_response=0.45,
         motion_roi_top=465,
         motion_roi_bottom=580,
@@ -247,9 +247,9 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
             _create_blank_roi(),
             _create_edge_hit_roi(),
             _create_text_roi("BELT20260414A", text_x=200),
-            _create_text_roi("BELT20260414A", text_x=216),
-            _create_text_roi("BELT20260414A", text_x=316),
-            _create_text_roi("BELT20260414A", text_x=436),
+            _create_text_roi("BELT20260414A", text_x=240),
+            _create_text_roi("BELT20260414A", text_x=320),
+            _create_text_roi("BELT20260414A", text_x=440),
         ]
         raw_frames = tuple(
             _to_camera_frame(image, frame_number=index * 10, received_monotonic=100.0 + index * 0.08)
@@ -309,50 +309,52 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
         assert report["capture"]["frame_number_gap_count"] == 1
 
         # 验证相位位移阈值配置已写入报告。
-        assert report["thresholds"]["min_shift_px"] == 80.0
+        assert report["thresholds"]["min_shift_px"] == 100.0
         assert report["thresholds"]["min_response"] == 0.45
         assert report["thresholds"]["motion_roi_top"] == 465
         assert report["thresholds"]["motion_roi_bottom"] == 580
 
+        # 前置淘汰帧不进入位移过滤，displacement 为空。
         frames_by_index = {item["frame_index"]: item for item in report["frames"]}
         assert frames_by_index[1]["stage_outcome"] == "discard_no_text"
         assert frames_by_index[1]["edge"] is None
-        assert frames_by_index[1]["displacement"]["decision"] == "discard_ineligible"
-        assert frames_by_index[1]["displacement"]["previous_frame_index"] is None
-        assert frames_by_index[1]["displacement"]["measurement_valid"] is False
+        assert frames_by_index[1]["displacement"] is None
 
-        # 验证边缘淘汰帧同时记录左右两侧命中框，并执行相邻相位测量。
+        # 边缘淘汰帧同时记录左右两侧命中框，不进入位移过滤。
         assert frames_by_index[2]["stage_outcome"] == "discard_edge"
         assert frames_by_index[2]["edge"]["left_hits"] >= 1
         assert frames_by_index[2]["edge"]["right_hits"] >= 1
-        assert frames_by_index[2]["displacement"]["decision"] == "discard_ineligible"
-        assert frames_by_index[2]["displacement"]["previous_frame_index"] == 1
-        assert frames_by_index[2]["displacement"]["motion_box"] == [0, 65, 1280, 180]
+        assert frames_by_index[2]["displacement"] is None
 
-        # 验证首帧入选、累计位移不足淘汰、累计达标入选与超上限截断。
+        # 验证首帧建基准、高相似位移不足筛除、位移达标更新基准与超上限截断。
         assert frames_by_index[3]["displacement"]["decision"] == "keep_first"
-        assert frames_by_index[3]["displacement"]["previous_frame_index"] == 2
+        assert frames_by_index[3]["displacement"]["baseline_frame_index"] is None
+        assert frames_by_index[3]["displacement"]["baseline_updated"] is True
+        assert frames_by_index[3]["displacement"]["baseline_after_frame_index"] == 3
+        assert frames_by_index[3]["displacement"]["motion_box"] == [0, 65, 1280, 180]
         assert frames_by_index[3]["stage_outcome"] == "evidence"
 
         assert frames_by_index[4]["stage_outcome"] == "discard_displacement"
         assert frames_by_index[4]["displacement"]["decision"] == "discard_insufficient_shift"
-        assert frames_by_index[4]["displacement"]["previous_frame_index"] == 3
-        assert frames_by_index[4]["displacement"]["measurement_valid"] is True
-        assert frames_by_index[4]["displacement"]["shift_x"] == pytest.approx(16.0, abs=6.0)
-        assert frames_by_index[4]["displacement"]["accumulated_shift_px"] == pytest.approx(16.0, abs=6.0)
+        assert frames_by_index[4]["displacement"]["baseline_frame_index"] == 3
+        assert frames_by_index[4]["displacement"]["baseline_updated"] is False
+        assert frames_by_index[4]["displacement"]["baseline_after_frame_index"] == 3
+        assert frames_by_index[4]["displacement"]["shift_x"] == pytest.approx(40.0, abs=8.0)
         assert frames_by_index[4]["displacement"]["response"] >= 0.45
 
         assert frames_by_index[5]["displacement"]["decision"] == "keep_shifted"
-        assert frames_by_index[5]["displacement"]["previous_frame_index"] == 4
-        assert frames_by_index[5]["displacement"]["measurement_valid"] is True
-        assert frames_by_index[5]["displacement"]["shift_x"] == pytest.approx(100.0, abs=8.0)
-        assert frames_by_index[5]["displacement"]["accumulated_shift_px"] == pytest.approx(116.0, abs=10.0)
+        assert frames_by_index[5]["displacement"]["baseline_frame_index"] == 3
+        assert frames_by_index[5]["displacement"]["baseline_updated"] is True
+        assert frames_by_index[5]["displacement"]["baseline_after_frame_index"] == 5
+        assert frames_by_index[5]["displacement"]["shift_x"] == pytest.approx(120.0, abs=10.0)
         assert frames_by_index[5]["stage_outcome"] == "evidence"
 
         assert frames_by_index[6]["stage_outcome"] == "truncated"
         assert frames_by_index[6]["displacement"]["decision"] == "keep_shifted"
-        assert frames_by_index[6]["displacement"]["previous_frame_index"] == 5
-        assert frames_by_index[6]["displacement"]["accumulated_shift_px"] == pytest.approx(120.0, abs=8.0)
+        assert frames_by_index[6]["displacement"]["baseline_frame_index"] == 5
+        assert frames_by_index[6]["displacement"]["baseline_updated"] is True
+        assert frames_by_index[6]["displacement"]["baseline_after_frame_index"] == 6
+        assert frames_by_index[6]["displacement"]["shift_x"] == pytest.approx(120.0, abs=10.0)
         assert frames_by_index[6]["ocr"] is None
 
         # 验证单帧 OCR 行状态和跨帧投票汇总。
@@ -634,22 +636,30 @@ def test_disabled_diagnostics_creates_no_debug_writer_or_output(tmp_path):
     assert not (tmp_path / "disabled_debug_cycles").exists()
 
 
-def test_cycle_debug_report_tracks_phase_accumulation_across_ineligible_frames():
-    """验证前置淘汰帧参与相邻相位累计，并能追踪跨越淘汰帧后的位移达标。"""
-    # 配置 60px 累计门槛，使用连续右移图像跨越贴边淘汰帧。
+def test_cycle_debug_report_wide_admission_and_bidirectional_shift():
+    """验证贴边帧不占基准、低响应宽进更新基准，以及双向绝对位移去重。"""
     recognizer = _create_recognizer(
         DisplacementFilterConfig(
             enabled=True,
-            min_shift_px=60.0,
+            min_shift_px=100.0,
             min_response=0.45,
             motion_roi_top=465,
             motion_roi_bottom=580,
         )
     )
+    # 帧 5 构造与帧 4 结构完全不同的有字图像（不同字号与斜排字符），触发低相位响应宽进放行。
+    unrelated_image = _create_blank_roi()
+    cv2.putText(unrelated_image, "M8", (780, 165), cv2.FONT_HERSHEY_DUPLEX, 0.7, 235, 2)
+    cv2.putText(unrelated_image, "Q7", (830, 120), cv2.FONT_HERSHEY_DUPLEX, 0.7, 235, 2)
+    cv2.putText(unrelated_image, "W9", (880, 75), cv2.FONT_HERSHEY_DUPLEX, 0.7, 235, 2)
+
+    # 帧 1 贴边被扔不占基准；帧 2 首帧建基准；帧 3 左移 -30px 被筛除；帧 4 左移 -120px 保留；帧 5 低响应放行。
     raw_images = [
-        _create_text_roi("BELT20260414A", text_x=200),
-        _create_edge_hit_roi(text_x=236),
-        _create_text_roi("BELT20260414A", text_x=272),
+        _create_edge_hit_roi(text_x=360),
+        _create_text_roi("BELT20260414A", text_x=380),
+        _create_text_roi("BELT20260414A", text_x=350),
+        _create_text_roi("BELT20260414A", text_x=260),
+        unrelated_image,
     ]
     raw_frames = tuple(
         _to_camera_frame(image, frame_number=index, received_monotonic=10.0 + index * 0.05)
@@ -658,27 +668,36 @@ def test_cycle_debug_report_tracks_phase_accumulation_across_ineligible_frames()
 
     frame_debug_records: dict[int, dict] = {}
     _, selection = recognizer.prepare_frames_for_ocr(
-        "cycle-accum",
-        "cap-accum",
+        "cycle-wide",
+        "cap-wide",
         "CAM-DEBUG",
         raw_frames,
-        qualified_frame_count=4,
+        qualified_frame_count=5,
         sensor_roi_y=400,
         frame_debug_records=frame_debug_records,
     )
 
-    # 帧 1 首帧入选，帧 2 贴边淘汰但仍累计约 +36px，帧 3 再右移约 +36px 后累计达标入选。
-    assert len(selection) == 2
-    assert frame_debug_records[1]["stage_outcome"] == "ocr"
-    assert frame_debug_records[1]["displacement"]["decision"] == "keep_first"
+    assert len(selection) == 3
+    assert frame_debug_records[1]["stage_outcome"] == "discard_edge"
+    assert frame_debug_records[1].get("displacement") is None
 
-    assert frame_debug_records[2]["stage_outcome"] == "discard_edge"
-    assert frame_debug_records[2]["displacement"]["decision"] == "discard_ineligible"
-    assert frame_debug_records[2]["displacement"]["measurement_valid"] is True
-    assert frame_debug_records[2]["displacement"]["shift_x"] == pytest.approx(36.0, abs=8.0)
-    assert frame_debug_records[2]["displacement"]["accumulated_shift_px"] == pytest.approx(36.0, abs=8.0)
+    assert frame_debug_records[2]["stage_outcome"] == "ocr"
+    assert frame_debug_records[2]["displacement"]["decision"] == "keep_first"
+    assert frame_debug_records[2]["displacement"]["baseline_after_frame_index"] == 2
 
-    assert frame_debug_records[3]["stage_outcome"] == "ocr"
-    assert frame_debug_records[3]["displacement"]["decision"] == "keep_shifted"
-    assert frame_debug_records[3]["displacement"]["shift_x"] == pytest.approx(36.0, abs=8.0)
-    assert frame_debug_records[3]["displacement"]["accumulated_shift_px"] == pytest.approx(72.0, abs=10.0)
+    assert frame_debug_records[3]["stage_outcome"] == "discard_displacement"
+    assert frame_debug_records[3]["displacement"]["decision"] == "discard_insufficient_shift"
+    assert frame_debug_records[3]["displacement"]["baseline_frame_index"] == 2
+    assert frame_debug_records[3]["displacement"]["shift_x"] == pytest.approx(-30.0, abs=8.0)
+
+    assert frame_debug_records[4]["stage_outcome"] == "ocr"
+    assert frame_debug_records[4]["displacement"]["decision"] == "keep_shifted"
+    assert frame_debug_records[4]["displacement"]["baseline_frame_index"] == 2
+    assert frame_debug_records[4]["displacement"]["baseline_after_frame_index"] == 4
+    assert frame_debug_records[4]["displacement"]["shift_x"] == pytest.approx(-120.0, abs=10.0)
+
+    assert frame_debug_records[5]["stage_outcome"] == "ocr"
+    assert frame_debug_records[5]["displacement"]["decision"] == "keep_low_response"
+    assert frame_debug_records[5]["displacement"]["baseline_frame_index"] == 4
+    assert frame_debug_records[5]["displacement"]["baseline_updated"] is True
+    assert frame_debug_records[5]["displacement"]["baseline_after_frame_index"] == 5

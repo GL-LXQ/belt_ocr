@@ -13,7 +13,7 @@
     .page-header { justify-content: space-between; }
     button, select { padding: 8px 12px; font: inherit; }
     select { flex: 1; min-width: 10rem; }
-    .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 0; }
+    .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 0; }
     .metrics > div { padding: 12px; border: 1px solid #d9e0e7; border-radius: 8px; background: #fff; }
     dt, figcaption, .subtle { color: #536171; font-size: 13px; }
     dd { margin: 5px 0 0; font-variant-numeric: tabular-nums; }
@@ -40,19 +40,19 @@
       <select id="frame-picker" aria-label="选择图片"></select>
     </div>
     <dl class="metrics" aria-live="polite">
-      <div><dt>单步右移</dt><dd id="shift"></dd></div>
-      <div><dt>计算图单步纵移</dt><dd id="vertical-shift"></dd></div>
+      <div><dt>相对基准位移 / 门槛</dt><dd id="shift"></dd></div>
+      <div><dt>计算图纵移 / 上限</dt><dd id="vertical-shift"></dd></div>
       <div><dt>相位响应 / 门槛</dt><dd id="response"></dd></div>
-      <div><dt>累计右移 / 门槛</dt><dd id="accumulated"></dd></div>
-      <div><dt>单步位移</dt><dd id="measurement"></dd></div>
+      <div><dt>基准帧变化</dt><dd id="baseline"></dd></div>
+      <div><dt>位移阶段</dt><dd id="measurement"></dd></div>
     </dl>
     <div class="result">
       <strong id="decision"></strong> <span id="reason"></span>
       <p class="subtle">无字淘汰 <span id="no-text-filter"></span> · 边缘淘汰 <span id="edge-filter"></span></p>
     </div>
     <figure id="reference-panel">
-      <figcaption>上一张 · <span id="reference-name"></span></figcaption>
-      <div class="roi-image"><img id="reference-image" alt="上一张相机 ROI"><span class="motion-box" id="reference-box"></span></div>
+      <figcaption>基准帧 · <span id="reference-name"></span></figcaption>
+      <div class="roi-image"><img id="reference-image" alt="基准帧相机 ROI"><span class="motion-box" id="reference-box"></span></div>
     </figure>
     <figure>
       <figcaption>当前帧 · <span id="current-name"></span></figcaption>
@@ -67,6 +67,7 @@
     const field = id => document.getElementById(id);
     const report = JSON.parse(field('report-data').textContent);
     const picker = field('frame-picker');
+    const framesByIndex = new Map(report.frames.map(frame => [frame.index, frame]));
     let frameIndex = 0;
     field('summary').textContent = `采集 ${report.summary.image_count} 张 · 保留 ${report.summary.retained_count} 张`;
     report.frames.forEach((frame, index) => {
@@ -77,11 +78,11 @@
     });
 
     // 在相机 ROI 中标出这一帧实际使用的计算条带。
-    function showImage(image, box, frame) {
+    function showImage(image, box, frame, motionBox) {
       image.setAttribute('src', frame.roi_image);
-      box.hidden = frame.displacement === null;
+      box.hidden = !motionBox;
       if (box.hidden) return;
-      const [left, top, right, bottom] = frame.displacement.motion_box;
+      const [left, top, right, bottom] = motionBox;
       const [width, height] = frame.roi_size;
       box.style.left = `${100 * left / width}%`;
       box.style.top = `${100 * top / height}%`;
@@ -92,34 +93,50 @@
     const formatShift = value => value == null ? '—' : `${value >= 0 ? '+' : ''}${value.toFixed(2)} px`;
     function render() {
       const frame = report.frames[frameIndex];
-      const previous = report.frames[frameIndex - 1];
       const motion = frame.displacement;
       const config = report.displacement_config;
+      const baseline = motion && motion.baseline_frame_index != null
+        ? framesByIndex.get(motion.baseline_frame_index)
+        : null;
 
-      // 同步相邻帧实测值、累计量与最终筛选结果。
+      // 同步相对基准帧实测值、基准变化与最终去重结果。
       field('position').textContent = `${frameIndex + 1} / ${report.frames.length}`;
       picker.value = String(frameIndex);
       field('previous').disabled = frameIndex === 0;
       field('next').disabled = frameIndex === report.frames.length - 1;
-      field('shift').textContent = formatShift(motion?.shift_x);
-      field('vertical-shift').textContent = formatShift(motion?.shift_y);
-      field('response').textContent = motion ? `${motion.response?.toFixed(3) ?? '—'} / ${config.min_response}` : '—';
-      field('accumulated').textContent = motion ? `${motion.accumulated_shift_px.toFixed(2)} / ${config.min_shift_px} px` : '—';
-      field('measurement').textContent = motion === null ? '已关闭'
-        : motion.shift_x === null ? '未测量' : motion.measurement_valid ? '已计入' : '未计入';
+      field('shift').textContent = motion
+        ? `${formatShift(motion.shift_x)} / ${config.min_shift_px} px`
+        : '—';
+      field('vertical-shift').textContent = motion
+        ? `${formatShift(motion.shift_y)} / ≤2.5`
+        : '—';
+      field('response').textContent = motion
+        ? `${motion.response?.toFixed(3) ?? '—'} / ${config.min_response}`
+        : '—';
+      if (!motion) {
+        field('baseline').textContent = '—';
+      } else {
+        const beforeText = motion.baseline_frame_index == null ? '无' : `#${motion.baseline_frame_index}`;
+        const afterText = motion.baseline_after_frame_index == null ? '无' : `#${motion.baseline_after_frame_index}`;
+        field('baseline').textContent = motion.baseline_updated ? `${beforeText} → ${afterText}` : `保持 ${beforeText}`;
+      }
+      field('measurement').textContent = !config.enabled ? '已关闭'
+        : motion === null ? '未进入'
+        : motion.decision === 'keep_first' ? '建立基准'
+        : motion.excluded ? '筛除' : '保留';
       field('decision').textContent = frame.retained ? '保留' : '淘汰';
       field('reason').textContent = frame.reason;
       field('no-text-filter').textContent = frame.no_text.excluded ? '是' : '否';
       field('edge-filter').textContent = frame.edge === null ? '未执行' : frame.edge.excluded ? '是' : '否';
 
-      // 显示当前帧及其实际比较的上一张采集图。
-      field('reference-panel').hidden = !previous;
-      if (previous) {
-        field('reference-name').textContent = previous.image_name;
-        showImage(field('reference-image'), field('reference-box'), previous);
+      // 显示当前帧及其实际对比的基准帧。
+      field('reference-panel').hidden = !baseline;
+      if (baseline) {
+        field('reference-name').textContent = `#${baseline.index} ${baseline.image_name}`;
+        showImage(field('reference-image'), field('reference-box'), baseline, motion.motion_box);
       }
       field('current-name').textContent = frame.image_name;
-      showImage(field('current-image'), field('current-box'), frame);
+      showImage(field('current-image'), field('current-box'), frame, motion ? motion.motion_box : null);
       field('full-image').href = frame.comparison_image;
       field('details').textContent = JSON.stringify(frame, null, 2);
     }

@@ -1,4 +1,4 @@
-"""验证相邻帧相位相关、累计选帧和后台采集顺序。"""
+"""验证基准帧相位去重、宽进规则、默认配置和后台采集排序。"""
 
 import asyncio
 from dataclasses import replace
@@ -19,81 +19,101 @@ from src.ocr_pipeline.displacement_filter import CycleDisplacementFilter, MOTION
 from src import text_recognizer as recognizer_module
 
 
-def test_phase_correlation_measures_shift_in_original_pixels():
-    """实际相位相关按图像宽度换算位移，并在累计达到 50 px 后入选。"""
-    # 构造连续右移的纹理图和两种相机宽度。
+def test_phase_correlation_measures_net_shift_against_baseline_in_original_pixels():
+    """真实相位相关直接与基准帧比较，净位移达 100 px 后保留并更新基准。"""
+    # 构造连续右移纹理图并覆盖两种相机宽度。
     generator = np.random.default_rng(23)
     for width in (640, 1280):
         original = generator.integers(0, 256, (192, width), dtype=np.uint8)
         displacement_filter = CycleDisplacementFilter()
         results = []
-        for shift in (0, 28, 56, 84):
+        for frame_index, shift in enumerate((0, 48, 92, 108, 148), start=1):
             translation = np.float32([[1, 0, shift], [0, 1, 0]])
             image = cv2.warpAffine(original, translation, (width, 192))
-            results.append(displacement_filter.evaluate_frame(image, sensor_roi_y=436))
+            results.append(
+                displacement_filter.evaluate_frame(image, sensor_roi_y=436, frame_index=frame_index)
+            )
 
-        # 相邻帧始终约 28 px，第三帧达标后重新累计。
+        # 帧 2、3 相对基准帧 1 位移不足被筛除，帧 4 达 108 px 更新基准，帧 5 相对帧 4 仅移 40 px 被筛除。
         assert [result.decision for result in results] == [
-            "keep_first", "discard_insufficient_shift", "keep_shifted", "discard_insufficient_shift",
+            "keep_first",
+            "discard_insufficient_shift",
+            "discard_insufficient_shift",
+            "keep_shifted",
+            "discard_insufficient_shift",
         ]
-        assert [result.shift_x for result in results[1:]] == pytest.approx([28, 28, 28], abs=2)
-        assert [result.accumulated_shift_px for result in results] == pytest.approx([0, 28, 56, 28], abs=3)
+        assert [result.baseline_frame_index for result in results] == [None, 1, 1, 1, 4]
+        assert [result.baseline_updated for result in results] == [True, False, False, True, False]
+        assert [result.baseline_after_frame_index for result in results] == [1, 1, 1, 4, 4]
+        assert [result.shift_x for result in results[1:]] == pytest.approx([48, 92, 108, 40], abs=4)
         assert results[0].motion_box == (0, 29, width, 144)
 
 
-def test_frame_rejections_still_advance_reference_without_resetting_distance(monkeypatch):
-    """基础淘汰的帧仍参与累计，低响应帧仍更新相邻比较图。"""
-    # 固定响应和有符号位移，覆盖可信阈值等号和清零时机。
-    measurements = Mock(side_effect=[((8, 0), .9), ((10, 0), .1), ((4.5, 2.5), .45), ((-1.25, 0), .9)])
+def test_discard_keeps_baseline_and_wide_admission_updates_baseline(monkeypatch):
+    """筛除帧不改动基准图，低响应与达标帧均保留并更新基准图。"""
+    # 依次模拟：位移不足筛除、低响应放行更新基准、相对新基准双向达标保留。
+    measurements = Mock(side_effect=[((10.0, 0.0), 0.9), ((5.0, 0.0), 0.2), ((-25.0, 0.0), 0.85)])
     monkeypatch.setattr(cv2, "phaseCorrelate", measurements)
     displacement_filter = CycleDisplacementFilter()
-    frames = [np.full((192, 1280), level, dtype=np.uint8) for level in range(1, 6)]
+    frames = [np.full((192, 1280), level, dtype=np.uint8) for level in range(1, 5)]
     results = [
-        displacement_filter.evaluate_frame(frame, eligible=eligible)
-        for frame, eligible in zip(frames, (True, False, True, True, True), strict=True)
+        displacement_filter.evaluate_frame(frame, frame_index=index)
+        for index, frame in enumerate(frames, start=1)
     ]
 
-    # 32 + 18 恰好选中，低响应的 40 不计入累计。
+    # 校验判定结果、基准帧索引链和传给 phaseCorrelate 的基准图引用。
     assert [result.decision for result in results] == [
-        "keep_first", "discard_ineligible", "discard_low_response", "keep_shifted", "discard_insufficient_shift",
+        "keep_first",
+        "discard_insufficient_shift",
+        "keep_low_response",
+        "keep_shifted",
     ]
-    assert [result.accumulated_shift_px for result in results] == [0, 32, 32, 50, -5]
-    assert not results[2].measurement_valid
-    assert results[3].measurement_valid
+    assert [result.excluded for result in results] == [False, True, False, False]
+    assert [result.baseline_frame_index for result in results] == [None, 1, 1, 3]
+    assert [result.baseline_after_frame_index for result in results] == [1, 1, 3, 4]
 
-    # 每次计算直接使用上一张的汉宁窗图像。
-    for prior_call, next_call in zip(measurements.call_args_list, measurements.call_args_list[1:]):
-        assert next_call.args[0] is prior_call.args[1]
-    expected = np.full((32, 320), 2, dtype=np.float32) * cv2.createHanningWindow(MOTION_SIZE, cv2.CV_32F)
-    np.testing.assert_array_equal(measurements.call_args_list[0].args[1], expected)
+    # 帧 2 被筛除后，帧 3 依然与帧 1 的加窗图比对；帧 3 保留后，帧 4 与帧 3 的加窗图比对。
+    window = cv2.createHanningWindow(MOTION_SIZE, cv2.CV_32F)
+    expected_frame_1 = np.full((32, 320), 1, dtype=np.float32) * window
+    expected_frame_3 = np.full((32, 320), 3, dtype=np.float32) * window
+    np.testing.assert_array_equal(measurements.call_args_list[0].args[0], expected_frame_1)
+    np.testing.assert_array_equal(measurements.call_args_list[1].args[0], expected_frame_1)
+    np.testing.assert_array_equal(measurements.call_args_list[2].args[0], expected_frame_3)
 
 
 @pytest.mark.parametrize(
-    "shift_x, shift_y, response, decision",
+    "shift_x, shift_y, response, decision, excluded",
     [
-        (190, -2.5, .45, "keep_shifted"),
-        (190.1, 0, .9, "discard_step_out_of_range"),
-        (-5.1, 0, .9, "discard_step_out_of_range"),
-        (100, 2.51, .9, "discard_step_out_of_range"),
-        (100, 0, .449, "discard_low_response"),
-        (100, 0, float("nan"), "discard_low_response"),
+        (99.9, 0.0, 0.45, "discard_insufficient_shift", True),
+        (-99.9, -2.5, 0.45, "discard_insufficient_shift", True),
+        (0.0, 2.5, 0.9, "discard_insufficient_shift", True),
+        (100.0, 0.0, 0.45, "keep_shifted", False),
+        (-100.0, 2.5, 0.8, "keep_shifted", False),
+        (240.0, 0.0, 0.9, "keep_shifted", False),
+        (10.0, 2.51, 0.9, "keep_vertical_mismatch", False),
+        (10.0, -2.51, 0.9, "keep_vertical_mismatch", False),
+        (10.0, 0.0, 0.449, "keep_low_response", False),
+        (10.0, 0.0, float("nan"), "keep_low_response", False),
+        (float("inf"), 0.0, 0.9, "keep_low_response", False),
     ],
 )
-def test_measurement_bounds(shift_x, shift_y, response, decision, monkeypatch):
-    """只累计响应与横纵偏移均达标的单步测量。"""
-    # 用确定的计算图位移验证源图像素的门槛。
+def test_wide_admission_decision_boundaries(shift_x, shift_y, response, decision, excluded, monkeypatch):
+    """仅当高响应、纵移正常且双向净位移小于门槛时筛除，其余一律保留并更新基准。"""
     monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_: ((shift_x / 4, shift_y), response))
     image = np.zeros((192, 1280), dtype=np.uint8)
     displacement_filter = CycleDisplacementFilter()
-    assert displacement_filter.evaluate_frame(image).decision == "keep_first"
-    result = displacement_filter.evaluate_frame(image)
+    assert displacement_filter.evaluate_frame(image, frame_index=1).decision == "keep_first"
+    result = displacement_filter.evaluate_frame(image, frame_index=2)
 
-    # 超限和无效响应不改变累计值。
     assert result.decision == decision
-    assert result.accumulated_shift_px == (shift_x if decision == "keep_shifted" else 0)
-    if not np.isfinite(response):
+    assert result.excluded is excluded
+    assert result.baseline_frame_index == 1
+    assert result.baseline_updated is (not excluded)
+    assert result.baseline_after_frame_index == (1 if excluded else 2)
+    if not (np.isfinite(shift_x) and np.isfinite(shift_y) and np.isfinite(response)):
         assert result.response is None
         assert result.shift_x is None
+        assert result.shift_y is None
 
 
 @pytest.mark.parametrize(
@@ -107,70 +127,67 @@ def test_motion_strip_respects_camera_roi(sensor_roi_y, height, bounds):
     assert result.motion_box == bounds
 
 
-def test_first_eligible_frame_starts_new_distance(monkeypatch):
-    """首张可选帧清除其之前的位移积累。"""
-    # 首张图不合格，下一张入选时清除已经累计的 32 px。
-    monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_: ((8, 0), .9))
-    image = np.zeros((192, 1280), dtype=np.uint8)
+def test_geometry_change_resets_baseline_within_cycle():
+    """同周期内图像或条带几何变化时重置基准并保留当前帧。"""
     displacement_filter = CycleDisplacementFilter()
-    first = displacement_filter.evaluate_frame(image, eligible=False)
-    second = displacement_filter.evaluate_frame(image)
-    third = displacement_filter.evaluate_frame(image)
-    assert first.decision == "discard_ineligible"
+    first = displacement_filter.evaluate_frame(np.zeros((192, 1280), dtype=np.uint8), frame_index=1)
+    second = displacement_filter.evaluate_frame(np.zeros((160, 1280), dtype=np.uint8), frame_index=2)
+
+    assert first.decision == "keep_first"
     assert second.decision == "keep_first"
-    assert second.accumulated_shift_px == third.accumulated_shift_px == 32
-    assert third.excluded
+    assert second.baseline_frame_index is None
+    assert second.baseline_after_frame_index == 2
 
 
 def test_displacement_state_isolated_by_camera_and_cycle(monkeypatch):
-    """相机和周期各自累计，重置只作用于指定状态。"""
-    # 同时给两台相机及下一轮保留独立的相邻图。
-    monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_: ((7.5, 0), .9))
+    """相机和周期各自维护基准帧，重置只作用于指定状态。"""
+    monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_: ((10.0, 0.0), 0.9))
     image = np.zeros((192, 1280), dtype=np.uint8)
     recognizer = recognizer_module.TextRecognizer.__new__(recognizer_module.TextRecognizer)
     first_camera = recognizer._get_displacement_filter("cycle-1", "camera-1")
     second_camera = recognizer._get_displacement_filter("cycle-1", "camera-2")
     next_cycle = recognizer._get_displacement_filter("cycle-2", "camera-1")
     for displacement_filter in (first_camera, second_camera, next_cycle):
-        assert displacement_filter.evaluate_frame(image).decision == "keep_first"
-        assert displacement_filter.evaluate_frame(image).accumulated_shift_px == 30
+        assert displacement_filter.evaluate_frame(image, frame_index=1).decision == "keep_first"
+        assert displacement_filter.evaluate_frame(image, frame_index=2).decision == "discard_insufficient_shift"
 
-    # 重置指定状态只清除自己的累计量。
+    # 重置指定相机周期只清空其自身基准。
     restarted = recognizer.reset_displacement_filter("cycle-1", "camera-1")
-    assert restarted.evaluate_frame(image).accumulated_shift_px == 0
-    assert second_camera.evaluate_frame(image).accumulated_shift_px == 60
-    assert next_cycle.evaluate_frame(image).accumulated_shift_px == 60
+    assert restarted.evaluate_frame(image, frame_index=1).decision == "keep_first"
+    assert second_camera.evaluate_frame(image, frame_index=3).decision == "discard_insufficient_shift"
+    assert next_cycle.evaluate_frame(image, frame_index=3).decision == "discard_insufficient_shift"
 
 
 @pytest.mark.parametrize("finish", ["complete", "cancel", "fail"])
 @pytest.mark.asyncio
-async def test_parallel_screening_orders_phase_measurements_and_releases_waiters(monkeypatch, finish):
-    """让后一线程先到达位移阶段，校验提交、取消和失败。"""
-    # 创建真实筛选器和可以挂起的首帧基础检查。
+async def test_parallel_screening_skips_prefiltered_frames_and_orders_baseline_comparisons(monkeypatch, finish):
+    """多线程初筛中前置淘汰帧不调用相位相关，合格帧严格按采集顺序与基准比对。"""
+    # 创建真实筛选器：帧 1 先挂起，帧 2 被无字淘汰，帧 3 通过无字和边缘等待帧 1。
     recognizer = recognizer_module.TextRecognizer.__new__(recognizer_module.TextRecognizer)
-    first_started, unblock_first, later_waiting = Event(), Event(), Event()
+    first_started, unblock_first, third_waiting = Event(), Event(), Event()
 
     def analyze_no_text(image):
-        if int(image[0, 0]) == 1:
+        marker = int(image[0, 0])
+        if marker == 1:
             first_started.set()
             assert unblock_first.wait(2)
             if finish == "fail":
                 raise ValueError("首帧测试失败")
-        return SimpleNamespace(excluded=int(image[0, 0]) == 2, component_count=5, max_cluster_count=5)
+        return SimpleNamespace(excluded=marker == 2, component_count=5, max_cluster_count=5)
 
-    # 标记后到达的帧，并按相邻帧来源记录真实计算顺序。
+    # 记录真正进入位移过滤的帧与调用参数。
     original_evaluate = recognizer._evaluate_frame_displacement
     measurements = {}
 
-    def evaluate_displacement(frame, frame_index, image, eligible):
-        if frame_index == 2:
-            later_waiting.set()
-        measurement = original_evaluate(frame, frame_index, image, eligible)
+    def evaluate_displacement(frame, frame_index, image):
+        if frame_index == 3:
+            third_waiting.set()
+        measurement = original_evaluate(frame, frame_index, image)
         measurements[frame_index] = measurement
         return measurement
 
     recognizer._evaluate_frame_displacement = evaluate_displacement
-    phase = Mock(return_value=((7.5, 0), .9))
+    phase = Mock(return_value=((30.0, 0.0), 0.9))
     monkeypatch.setattr(cv2, "phaseCorrelate", phase)
     monkeypatch.setattr(recognizer_module, "analyze_no_text_frame", analyze_no_text)
     monkeypatch.setattr(
@@ -179,8 +196,8 @@ async def test_parallel_screening_orders_phase_measurements_and_releases_waiters
         lambda image: SimpleNamespace(excluded=False, left_hits=0, right_hits=0, edge_width=10),
     )
 
-    # 用采集顺序送入三张独立图片，第二张先到状态更新点。
-    worker = FrameScreeningWorker(recognizer, "machine-1", 2, 4, FrameMemoryBudget(2_000_000))
+    # 用 3 个工作线程并发提交 3 帧：帧 2 提前跳过，帧 3 等待帧 1 完成。
+    worker = FrameScreeningWorker(recognizer, "machine-1", 3, 8, FrameMemoryBudget(4_000_000))
     cycle = SimpleNamespace(cycle_id="cycle", camera_serial="camera", capture_id="capture")
     failures = []
     context = worker.begin_cycle(cycle, failures.append, sensor_roi_y=480)
@@ -201,10 +218,10 @@ async def test_parallel_screening_orders_phase_measurements_and_releases_waiters
             worker.submit_frame(context, frame, frame_index)
         context.finish_capture()
         assert await asyncio.to_thread(first_started.wait, 1)
-        assert await asyncio.to_thread(later_waiting.wait, 1)
+        assert await asyncio.to_thread(third_waiting.wait, 1)
         phase.assert_not_called()
 
-        # 无论首帧成功、失败还是周期取消，后台等待都能结束。
+        # 无论首帧完成、周期取消还是初筛异常，等待线程都能及时退出。
         if finish == "cancel":
             context.cancel()
         unblock_first.set()
@@ -217,38 +234,42 @@ async def test_parallel_screening_orders_phase_measurements_and_releases_waiters
             frames, qualified, _ = await asyncio.wait_for(context.wait_finished(), 1)
             assert [frame.sensor_roi_y for frame in frames] == [480, 480, 480]
             assert [index for index, _ in qualified] == [1, 3]
-            assert measurements[2].decision == "discard_ineligible"
-            assert measurements[2].accumulated_shift_px == 30
-            assert measurements[3].accumulated_shift_px == 60
+            assert set(measurements) == {1, 3}
+            assert measurements[1].decision == "keep_first"
+            assert measurements[3].decision == "keep_shifted"
+            assert measurements[3].baseline_frame_index == 1
             assert measurements[3].motion_box == (0, 0, 1280, 100)
-            assert phase.call_args_list[0].args[1] is phase.call_args_list[1].args[0]
+            assert phase.call_count == 1
             assert not failures
     finally:
         unblock_first.set()
         await asyncio.to_thread(worker.close)
 
 
-def test_config_loads_phase_parameters_and_accepts_legacy_keys(tmp_path):
-    """运行时和离线入口读取同一组参数，旧模板字段可留在部署配置。"""
-    # 创建保留旧模板设置的最小 YAML。
+def test_config_loads_phase_parameters_with_100px_default_and_accepts_legacy_keys(tmp_path):
+    """默认位移门槛为 100 px，运行时与离线入口共用参数并兼容旧模板字段。"""
+    assert DisplacementFilterConfig().min_shift_px == 100.0
+    assert DisplacementFilterConfig().min_response == 0.45
+
     configuration_path = tmp_path / "config.yaml"
     configuration_path.write_text(
         "application: {database_path: phase.db, evidence_directory: evidence}\n"
         "camera:\n"
         "  mvs_development_directory: mvs\n"
         "  displacement_filter:\n"
-        "    min_shift_px: 75\n"
+        "    min_shift_px: 120\n"
         "    min_response: 0.6\n"
         "    motion_roi_top: 470\n"
         "    motion_roi_bottom: 590\n"
         "    min_match_score: 0.9\n",
         encoding="utf-8",
     )
-    expected = DisplacementFilterConfig(min_shift_px=75, min_response=.6, motion_roi_top=470, motion_roi_bottom=590)
+    expected = DisplacementFilterConfig(min_shift_px=120, min_response=0.6, motion_roi_top=470, motion_roi_bottom=590)
     assert load_displacement_filter_config(configuration_path) == expected
     assert load_config(tmp_path).displacement_filter == expected
-    legacy_config = replace(load_config(tmp_path), displacement_filter={"min_match_score": .9})
-    assert legacy_config.displacement_filter.min_response == .45
+    legacy_config = replace(load_config(tmp_path), displacement_filter={"min_match_score": 0.9})
+    assert legacy_config.displacement_filter.min_shift_px == 100.0
+    assert legacy_config.displacement_filter.min_response == 0.45
 
 
 @pytest.mark.parametrize(

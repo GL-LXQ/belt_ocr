@@ -1,4 +1,4 @@
-"""回放生产初筛，逐帧查看相位相关与累计位移。"""
+"""回放生产初筛，逐帧查看相对基准帧的相位位移去重。"""
 
 import argparse
 from collections import Counter
@@ -32,27 +32,33 @@ DECISION_REASONS = {
     "discard_no_text": "疑似文字聚集数量不足",
     "discard_edge": "左右边缘存在疑似文字",
     "keep_disabled": "位移过滤未启用",
-    "keep_first": "首张合格帧入选，累计清零",
-    "keep_shifted": "累计右移达标，入选后清零",
-    "discard_insufficient_shift": "累计右移不足",
-    "discard_low_response": "相位响应不足，单步位移未计入累计",
-    "discard_step_out_of_range": "单步偏移超出范围，未计入累计",
+    "keep_first": "首张合格帧入选，建立位移基准",
+    "keep_shifted": "相对基准位移达标，保留并更新基准",
+    "keep_low_response": "相位响应不足，按宽进保留并更新基准",
+    "keep_vertical_mismatch": "纵向偏移超限，按宽进保留并更新基准",
+    "discard_insufficient_shift": "相对基准高度相似且位移不足",
 }
 IMAGE_SUFFIXES = {".bmp", ".jpg", ".jpeg", ".png", ".tif", ".tiff"}
 
 
-def render_frame_comparison(previous: dict | None, previous_image, current: dict, current_image, font) -> Image.Image:
-    """绘制相邻两帧的计算条带和当前帧选帧结果。"""
-    # 根据两帧的实际尺寸安排对照图。
+def render_frame_comparison(
+    baseline: dict | None,
+    baseline_image,
+    current: dict,
+    current_image,
+    font,
+) -> Image.Image:
+    """绘制基准帧与当前帧的相位计算条带及去重结果。"""
+    # 根据是否存在对比基准帧安排对照画布。
     panels = [("当前帧", current, current_image)]
-    if previous is not None:
-        panels.insert(0, ("上一张", previous, previous_image))
+    if baseline is not None and baseline_image is not None:
+        panels.insert(0, ("基准帧", baseline, baseline_image))
     width = max(1000, *(image.shape[1] for _, _, image in panels)) + 32
     height = sum(image.shape[0] + 45 for _, _, image in panels) + 78
     canvas = Image.new("RGB", (width, height), (245, 247, 250))
     draw = ImageDraw.Draw(canvas)
 
-    # 按图像原尺寸画出实际计算条带。
+    # 按图像原尺寸画出实际相位计算条带。
     panel_top = 0
     for label, frame, image in panels:
         draw.text((16, panel_top + 6), f"{label} · {frame['image_name']}", fill=(25, 35, 45), font=font)
@@ -63,16 +69,21 @@ def render_frame_comparison(previous: dict | None, previous_image, current: dict
             draw.rectangle((16 + left, image_top + top, 15 + right, image_top + bottom - 1), outline="#289bff", width=2)
         panel_top += image.shape[0] + 45
 
-    # 标明本帧相位响应、累计距离和保留原因。
+    # 标明本帧相对基准位移、相位响应和基准变更结果。
     measurement = current["displacement"]
     if measurement is not None:
         shift = measurement["shift_x"]
         response = measurement["response"]
         shift_text = "—" if shift is None else f"{shift:+.2f} px"
         response_text = "—" if response is None else f"{response:.3f}"
+        base_before = measurement["baseline_frame_index"]
+        base_after = measurement["baseline_after_frame_index"]
+        before_text = "无" if base_before is None else f"#{base_before}"
+        after_text = "无" if base_after is None else f"#{base_after}"
+        baseline_text = f"{before_text}→{after_text}" if measurement["baseline_updated"] else f"保持 {before_text}"
         draw.text(
             (16, panel_top + 4),
-            f"单步右移 {shift_text}  ·  相位响应 {response_text}  ·  累计 {measurement['accumulated_shift_px']:.2f} px",
+            f"相对基准位移 {shift_text}  ·  相位响应 {response_text}  ·  基准 {baseline_text}",
             fill=(25, 35, 45),
             font=font,
         )
@@ -98,7 +109,7 @@ def run_displacement_debug(
         limit: 回放帧数上限，未指定时回放全部。
 
     Returns:
-        各帧基础筛选、相邻帧测量和选帧去向。
+        各帧基础筛选、相对基准帧相位测量和去重去向。
     """
     # 收集图片并检查回放范围。
     image_paths = []
@@ -131,7 +142,8 @@ def run_displacement_debug(
     font = ImageFont.truetype(str(font_path), 20) if font_path else ImageFont.load_default(size=20)
 
     frames = []
-    previous_image = None
+    frames_by_index: dict[int, dict] = {}
+    images_by_index: dict[int, np.ndarray] = {}
     for frame_index, image_path in enumerate(image_paths[:limit], start=1):
         # 读出与相机采集对应的灰度 ROI。
         image = cv2.imdecode(np.fromfile(image_path, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
@@ -141,15 +153,18 @@ def run_displacement_debug(
         roi_image = prepared_roi.image
         sensor_roi_y = configuration.roi.y if input_is_roi else prepared_roi.off_y
 
-        # 依次保留无字和边缘筛选的正式结果。
+        # 依次执行无字过滤和边缘过滤，前置淘汰帧不进入位移过滤。
         no_text = analyze_no_text_frame(roi_image)
         edge = None if no_text.excluded else analyze_edge_text(roi_image)
         eligible = edge is not None and not edge.excluded
 
-        # 每帧推进相邻比较，基础初筛合格后才允许入选。
         displacement = None
-        if displacement_config.enabled:
-            displacement = displacement_filter.evaluate_frame(roi_image, sensor_roi_y=sensor_roi_y, eligible=eligible)
+        if eligible and displacement_config.enabled:
+            displacement = displacement_filter.evaluate_frame(
+                roi_image,
+                sensor_roi_y=sensor_roi_y,
+                frame_index=frame_index,
+            )
         if no_text.excluded:
             decision = "discard_no_text"
         elif edge.excluded:
@@ -157,7 +172,7 @@ def run_displacement_debug(
         else:
             decision = "keep_disabled" if displacement is None else displacement.decision
 
-        # 保存实际测量及选帧结果。
+        # 保存实际测量及去重结果。
         image_stem = f"{frame_index:04d}_{image_path.stem}"
         frame = {
             "index": frame_index,
@@ -175,13 +190,17 @@ def run_displacement_debug(
             "comparison_image": f"frames/{image_stem}.png",
         }
 
-        # 输出相邻帧条带对照和原始 ROI。
-        previous = frames[-1] if frames else None
-        comparison = render_frame_comparison(previous, previous_image, frame, roi_image, font)
+        # 输出基准帧与当前帧条带对照及原始 ROI。
+        baseline_index = None if displacement is None else displacement.baseline_frame_index
+        baseline_frame = frames_by_index.get(baseline_index) if baseline_index is not None else None
+        baseline_image = images_by_index.get(baseline_index) if baseline_index is not None else None
+        comparison = render_frame_comparison(baseline_frame, baseline_image, frame, roi_image, font)
         comparison.save(output_directory / frame["comparison_image"])
         Image.fromarray(roi_image).save(output_directory / frame["roi_image"])
         frames.append(frame)
-        previous_image = roi_image
+        frames_by_index[frame_index] = frame
+        if displacement is not None and displacement.baseline_updated:
+            images_by_index = {frame_index: roi_image}
         print(f"[{frame_index:04d}] {image_path.name} {frame['reason']}")
 
     # 汇总各帧并生成可离线打开的报告。
@@ -207,7 +226,7 @@ def run_displacement_debug(
 def main() -> int:
     """读取命令行参数并执行位移回放。"""
     # 读取输入、配置和回放范围。
-    parser = argparse.ArgumentParser(description="回放完整初筛并显示相邻帧位移")
+    parser = argparse.ArgumentParser(description="回放完整初筛并显示相对基准帧的相位位移")
     parser.add_argument("--input", type=Path, nargs="+", default=[DEFAULT_INPUT_PATH], help="图片或目录")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIGURATION_PATH, help="含默认调试 ROI 的 YAML 配置")
     parser.add_argument("--output", type=Path, help="调试结果目录")

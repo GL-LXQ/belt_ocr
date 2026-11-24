@@ -684,10 +684,9 @@ class TextRecognizer:
     @staticmethod
     def _build_displacement_debug(
         displacement_result: DisplacementFilterResult | None,
-        frame_index: int,
         elapsed_ms: float,
     ) -> dict:
-        """整理单帧相邻相位测量的调试字段。"""
+        """整理单帧锚点相位去重的调试字段。"""
         if displacement_result is None:
             return {
                 "enabled": False,
@@ -697,7 +696,6 @@ class TextRecognizer:
         return {
             "enabled": True,
             **displacement_result.to_dict(),
-            "previous_frame_index": frame_index - 1 if frame_index > 1 else None,
             "elapsed_ms": round(elapsed_ms, 2),
         }
 
@@ -709,7 +707,7 @@ class TextRecognizer:
         *,
         debug_record: dict | None = None,
     ) -> PreparedROIFrame | None:
-        """转换相机输出帧并完成基础初筛及相邻帧相位位移选帧。
+        """转换相机输出帧并依次执行无字、边缘和锚点相位位移去重。
 
         Args:
             frame: 待处理的原始周期帧。
@@ -772,16 +770,9 @@ class TextRecognizer:
             }
 
         if no_text_result.excluded:
-            # 无字帧仍参与相邻相位位移测量，保持无字淘汰结论。
-            displacement_started_at = time.perf_counter() if debug_record is not None else 0.0
-            displacement_result = self._evaluate_frame_displacement(frame, frame_index, roi_image, eligible=False)
+            # 无字帧直接淘汰，不计算相位位移，仅通知多线程排序跳过本帧。
+            self._skip_frame_displacement(frame, frame_index)
             if debug_record is not None:
-                displacement_elapsed_ms = (time.perf_counter() - displacement_started_at) * 1000
-                debug_record["displacement"] = self._build_displacement_debug(
-                    displacement_result,
-                    frame_index,
-                    displacement_elapsed_ms,
-                )
                 debug_record["stage_outcome"] = "discard_no_text"
             return None
         stats.no_text_remaining_count += 1
@@ -811,28 +802,20 @@ class TextRecognizer:
             }
 
         if edge_result.excluded:
-            # 贴边帧仍参与相邻相位位移测量，保持边缘淘汰结论。
-            displacement_started_at = time.perf_counter() if debug_record is not None else 0.0
-            displacement_result = self._evaluate_frame_displacement(frame, frame_index, roi_image, eligible=False)
+            # 贴边帧直接淘汰，不计算相位位移，仅通知多线程排序跳过本帧。
+            self._skip_frame_displacement(frame, frame_index)
             if debug_record is not None:
-                displacement_elapsed_ms = (time.perf_counter() - displacement_started_at) * 1000
-                debug_record["displacement"] = self._build_displacement_debug(
-                    displacement_result,
-                    frame_index,
-                    displacement_elapsed_ms,
-                )
                 debug_record["stage_outcome"] = "discard_edge"
             return None
         stats.edge_remaining_count += 1
 
-        # 基础初筛合格的帧按可信累计位移决定是否保留。
+        # 仅对通过无字和边缘初筛的合格帧执行相对基准帧的相位位移去重。
         displacement_started_at = time.perf_counter() if debug_record is not None else 0.0
-        displacement_result = self._evaluate_frame_displacement(frame, frame_index, roi_image, eligible=True)
+        displacement_result = self._evaluate_frame_displacement(frame, frame_index, roi_image)
         if debug_record is not None:
             displacement_elapsed_ms = (time.perf_counter() - displacement_started_at) * 1000
             debug_record["displacement"] = self._build_displacement_debug(
                 displacement_result,
-                frame_index,
                 displacement_elapsed_ms,
             )
         if displacement_result is not None and displacement_result.excluded:
@@ -857,14 +840,21 @@ class TextRecognizer:
             output_scale_y=1.0,
         )
 
+    def _skip_frame_displacement(self, frame: CycleFrame, frame_index: int) -> None:
+        """通知多线程位移排序跳过已由前置初筛淘汰的采集帧。"""
+        self._ensure_displacement_state()
+        if not self.displacement_filter_config.enabled:
+            return
+        displacement_filter = self._get_displacement_filter(frame.cycle_id, frame.camera_serial)
+        displacement_filter.skip_frame(frame_index)
+
     def _evaluate_frame_displacement(
         self,
         frame: CycleFrame,
         frame_index: int,
         roi_image: np.ndarray,
-        eligible: bool,
     ) -> DisplacementFilterResult | None:
-        """按采集顺序测量相邻帧位移并判定是否入选。"""
+        """按采集顺序将合格帧与基准帧做相位对比并判定去留。"""
         # 跳过已停用的位移阶段。
         self._ensure_displacement_state()
         config = self.displacement_filter_config
@@ -877,15 +867,17 @@ class TextRecognizer:
             return displacement_filter.evaluate_frame(
                 roi_image,
                 sensor_roi_y=frame.sensor_roi_y,
-                eligible=eligible,
                 frame_index=frame_index,
                 cycle_id=frame.cycle_id,
                 frame_id=frame.frame_id,
             )
         except (ValueError, cv2.error) as error:
             logger.error(
-                "图片准备失败 cycle_id=%s 图片：第%03d张 frame_id=%s 失败阶段：相邻帧相位相关 原因：%s",
-                frame.cycle_id, frame_index, frame.frame_id, error,
+                "图片准备失败 cycle_id=%s 图片：第%03d张 frame_id=%s 失败阶段：基准帧相位相关 原因：%s",
+                frame.cycle_id,
+                frame_index,
+                frame.frame_id,
+                error,
             )
             raise
 

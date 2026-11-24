@@ -806,7 +806,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = """<!doctype html>
               <th class="col-ms">+ms</th>
               <th class="col-gate" title="无字初筛">无</th>
               <th class="col-gate" title="边缘初筛">边</th>
-              <th class="col-disp">累计 / 响应</th>
+              <th class="col-disp">位移 / 响应</th>
               <th class="col-dest">去向</th>
             </tr>
           </thead>
@@ -829,17 +829,17 @@ CYCLE_DEBUG_HTML_TEMPLATE = """<!doctype html>
 
         <div id="frame-panel" class="stage-body">
           <div class="canvas-card">
-            <figure id="prev-figure" class="frame-figure" hidden>
+            <figure id="baseline-figure" class="frame-figure" hidden>
               <figcaption class="frame-caption">
                 <span class="caption-left">
-                  <span class="caption-title">上一帧</span>
-                  <button id="prev-jump" class="jump-link tnum" type="button"></button>
+                  <span class="caption-title">基准</span>
+                  <button id="baseline-jump" class="jump-link tnum" type="button"></button>
                 </span>
-                <span id="prev-meta" class="tnum" style="color: var(--ink-muted)"></span>
+                <span id="baseline-meta" class="tnum" style="color: var(--ink-muted)"></span>
               </figcaption>
-              <svg id="prev-svg" class="roi-svg" viewBox="0 0 1280 192" role="img" aria-label="上一帧">
-                <image id="prev-image" x="0" y="0" width="1280" height="192" />
-                <g id="prev-overlay"></g>
+              <svg id="baseline-svg" class="roi-svg" viewBox="0 0 1280 192" role="img" aria-label="基准帧">
+                <image id="baseline-image" x="0" y="0" width="1280" height="192" />
+                <g id="baseline-overlay"></g>
               </svg>
             </figure>
 
@@ -879,12 +879,11 @@ CYCLE_DEBUG_HTML_TEMPLATE = """<!doctype html>
       };
 
       const DECISION_LABELS = {
-        keep_first: '首帧入选',
-        keep_shifted: '累计达标',
-        discard_insufficient_shift: '累计不足',
-        discard_low_response: '响应不足',
-        discard_step_out_of_range: '单步越界',
-        discard_ineligible: '前置淘汰',
+        keep_first: '首帧基准',
+        keep_shifted: '位移达标',
+        keep_low_response: '低响应放行',
+        keep_vertical_mismatch: '纵移放行',
+        discard_insufficient_shift: '位移不足',
         keep_disabled: '位移过滤关闭',
       };
 
@@ -1077,15 +1076,6 @@ CYCLE_DEBUG_HTML_TEMPLATE = """<!doctype html>
           td.textContent = '关闭';
           return;
         }
-        if (d.decision === 'discard_ineligible') {
-          if (d.measurement_valid && d.shift_x != null) {
-            const span = document.createElement('span');
-            span.className = 'disp-faint';
-            span.textContent = `${formatCompactSigned(d.shift_x)} → ${Math.round(d.accumulated_shift_px)}`;
-            td.append(span);
-          }
-          return;
-        }
         const span = document.createElement('span');
         const respPart = d.response == null ? '—' : d.response.toFixed(2);
         if (d.decision === 'keep_first') {
@@ -1093,24 +1083,23 @@ CYCLE_DEBUG_HTML_TEMPLATE = """<!doctype html>
           span.textContent = '首帧';
         } else if (d.decision === 'keep_shifted') {
           span.className = 'disp-pass';
-          span.textContent = `+${Math.round(d.accumulated_shift_px)} · ${respPart}`;
-        } else if (d.decision === 'discard_low_response') {
-          span.className = 'disp-fail';
+          span.textContent = `${formatCompactSigned(d.shift_x)} · ${respPart}`;
+        } else if (d.decision === 'keep_low_response') {
+          span.className = 'disp-warn';
           span.textContent = `低响应 ${respPart}`;
-        } else if (d.decision === 'discard_step_out_of_range') {
-          span.className = 'disp-fail';
-          span.textContent = `越界 ${formatCompactSigned(d.shift_x)}`;
+        } else if (d.decision === 'keep_vertical_mismatch') {
+          span.className = 'disp-warn';
+          span.textContent = `纵移 ${formatCompactSigned(d.shift_x)}`;
         } else {
           span.className = 'disp-fail';
-          const accPart = formatCompactSigned(d.accumulated_shift_px);
-          span.textContent = `${accPart} · ${respPart}`;
+          span.textContent = `${formatCompactSigned(d.shift_x)} · ${respPart}`;
         }
         td.append(span);
-        if (!d.excluded) {
+        if (d.baseline_updated) {
           const anchor = document.createElement('span');
           anchor.className = 'anchor-mark';
           anchor.textContent = '◆';
-          anchor.title = '入选并清零累计';
+          anchor.title = '更新位移基准';
           td.append(anchor);
         }
       }
@@ -1230,9 +1219,9 @@ CYCLE_DEBUG_HTML_TEMPLATE = """<!doctype html>
 
         const [width, height] = frame.roi_size || [1280, 192];
         const disp = frame.displacement;
-        const hasPrev = Boolean(
-          disp && disp.enabled !== false && disp.previous_frame_index != null
-          && state.framesByIndex.has(disp.previous_frame_index)
+        const hasBaseline = Boolean(
+          disp && disp.enabled !== false && disp.baseline_frame_index != null
+          && state.framesByIndex.has(disp.baseline_frame_index)
         );
 
         // 更新图层按钮状态。
@@ -1245,30 +1234,30 @@ CYCLE_DEBUG_HTML_TEMPLATE = """<!doctype html>
         btnOcr.disabled = !hasOcr;
         btnOcr.classList.toggle('active', hasOcr && state.showOcrOverlay);
 
-        // 相邻上一帧对照图：仅在启用相位位移且存在上一帧时显示。
-        const prevFigure = el('prev-figure');
-        const prevOverlay = el('prev-overlay');
-        clearNode(prevOverlay);
-        if (hasPrev) {
-          const prevFrame = state.framesByIndex.get(disp.previous_frame_index);
-          const [prevWidth, prevHeight] = prevFrame.roi_size || [width, height];
-          prevFigure.hidden = false;
-          el('prev-jump').textContent = `#${String(prevFrame.frame_index).padStart(2, '0')}`;
-          el('prev-jump').onclick = () => selectFrame(prevFrame.frame_index, { ensureVisible: true });
-          el('prev-meta').textContent = disp.motion_box
+        // 基准帧对照图：仅在执行位移过滤且已有前置基准帧时显示。
+        const baselineFigure = el('baseline-figure');
+        const baselineOverlay = el('baseline-overlay');
+        clearNode(baselineOverlay);
+        if (hasBaseline) {
+          const baseFrame = state.framesByIndex.get(disp.baseline_frame_index);
+          const [baseWidth, baseHeight] = baseFrame.roi_size || [width, height];
+          baselineFigure.hidden = false;
+          el('baseline-jump').textContent = `#${String(baseFrame.frame_index).padStart(2, '0')}`;
+          el('baseline-jump').onclick = () => selectFrame(baseFrame.frame_index, { ensureVisible: true });
+          el('baseline-meta').textContent = disp.motion_box
             ? `条带 y=${disp.motion_box[1]}–${disp.motion_box[3]}`
             : '';
-          const prevSvg = el('prev-svg');
-          prevSvg.setAttribute('viewBox', `0 0 ${prevWidth} ${prevHeight}`);
-          const prevImg = el('prev-image');
-          prevImg.setAttribute('width', String(prevWidth));
-          prevImg.setAttribute('height', String(prevHeight));
-          prevImg.setAttribute('href', state.assetPrefix + prevFrame.image_path);
+          const baseSvg = el('baseline-svg');
+          baseSvg.setAttribute('viewBox', `0 0 ${baseWidth} ${baseHeight}`);
+          const baseImg = el('baseline-image');
+          baseImg.setAttribute('width', String(baseWidth));
+          baseImg.setAttribute('height', String(baseHeight));
+          baseImg.setAttribute('href', state.assetPrefix + baseFrame.image_path);
           if (state.showScreeningOverlay && disp.motion_box) {
-            addMotionBand(prevOverlay, disp.motion_box);
+            addMotionBand(baselineOverlay, disp.motion_box);
           }
         } else {
-          prevFigure.hidden = true;
+          baselineFigure.hidden = true;
         }
 
         // 当前帧主图与叠层。
@@ -1283,12 +1272,14 @@ CYCLE_DEBUG_HTML_TEMPLATE = """<!doctype html>
           summaryEl.textContent = `边缘淘汰 · 左${frame.edge.left_hits} 右${frame.edge.right_hits}`;
         } else if (disp && disp.enabled !== false) {
           const decisionLabel = DECISION_LABELS[disp.decision] || disp.decision;
-          summaryEl.classList.add(disp.excluded ? 'fact-drop' : 'fact-strong');
-          const parts = [];
-          if (disp.shift_x != null) parts.push(`单步 ${formatSignedPx(disp.shift_x)}`);
-          if (disp.decision !== 'keep_first' && disp.accumulated_shift_px != null) {
-            parts.push(`累计 ${disp.accumulated_shift_px.toFixed(1)}px`);
+          if (disp.excluded) summaryEl.classList.add('fact-drop');
+          else if (disp.decision === 'keep_low_response' || disp.decision === 'keep_vertical_mismatch') {
+            summaryEl.classList.add('fact-warn');
+          } else {
+            summaryEl.classList.add('fact-strong');
           }
+          const parts = [];
+          if (disp.shift_x != null) parts.push(formatSignedPx(disp.shift_x));
           if (disp.response != null) parts.push(`响应 ${formatScore(disp.response)}`);
           parts.push(decisionLabel);
           summaryEl.textContent = parts.join(' · ');
@@ -1306,9 +1297,6 @@ CYCLE_DEBUG_HTML_TEMPLATE = """<!doctype html>
         const curOverlay = el('current-overlay');
         clearNode(curOverlay);
         if (state.showScreeningOverlay) {
-          if (disp && disp.enabled !== false && disp.motion_box) {
-            addMotionBand(curOverlay, disp.motion_box);
-          }
           if (frame.stage_outcome === 'discard_no_text' && frame.no_text) {
             (frame.no_text.boxes || []).forEach(([bx, by, bw, bh]) => {
               curOverlay.append(createSvg('rect', { x: bx, y: by, width: bw, height: bh, class: 'svg-comp-box' }));
@@ -1324,6 +1312,8 @@ CYCLE_DEBUG_HTML_TEMPLATE = """<!doctype html>
             (frame.edge.boxes || []).forEach(([bx, by, bw, bh]) => {
               curOverlay.append(createSvg('rect', { x: bx, y: by, width: bw, height: bh, class: 'svg-edge-hit' }));
             });
+          } else if (disp && disp.enabled !== false && disp.motion_box) {
+            addMotionBand(curOverlay, disp.motion_box);
           }
         }
         renderOcrOverlay(curOverlay, frame);
@@ -1381,35 +1371,39 @@ CYCLE_DEBUG_HTML_TEMPLATE = """<!doctype html>
         }
         card.append(line1);
 
-        // 第二行：相邻帧相位位移判定明细。
+        // 第二行：相对基准帧相位位移判定明细。
         const disp = frame.displacement;
         if (disp && disp.enabled !== false) {
           const line2 = document.createElement('div');
           line2.className = 'metric-line';
+          addMetricGroup(
+            line2,
+            '位移',
+            formatSignedPx(disp.shift_x),
+            thresholds.min_shift_px != null ? `/ ≥${thresholds.min_shift_px}px` : '',
+          );
           const shiftYText = disp.shift_y == null
-            ? ''
-            : `纵 ${disp.shift_y >= 0 ? '+' : ''}${disp.shift_y.toFixed(2)}`;
-          addMetricGroup(line2, '单步', formatSignedPx(disp.shift_x), shiftYText);
+            ? '—'
+            : `${disp.shift_y >= 0 ? '+' : ''}${disp.shift_y.toFixed(2)}`;
+          addMetricGroup(line2, '纵移', shiftYText, '/ ≤2.5');
           addMetricGroup(
             line2,
             '响应',
             formatScore(disp.response),
             thresholds.min_response != null ? `/ ≥${thresholds.min_response}` : '',
           );
-          const accText = disp.accumulated_shift_px == null
-            ? '—'
-            : `${disp.accumulated_shift_px.toFixed(1)}px${!disp.excluded ? ' → 清零' : ''}`;
+          const baseBefore = disp.baseline_frame_index == null
+            ? '无'
+            : `#${String(disp.baseline_frame_index).padStart(2, '0')}`;
+          const baseAfter = disp.baseline_after_frame_index == null
+            ? '无'
+            : `#${String(disp.baseline_after_frame_index).padStart(2, '0')}`;
           addMetricGroup(
             line2,
-            '累计',
-            accText,
-            thresholds.min_shift_px != null ? `/ ≥${thresholds.min_shift_px}px` : '',
+            '基准',
+            disp.baseline_updated ? `${baseBefore} → ${baseAfter}` : `保持 ${baseBefore}`,
           );
-          const decisionBase = DECISION_LABELS[disp.decision] || disp.decision;
-          const decisionText = disp.decision === 'discard_ineligible'
-            ? `${decisionBase} · ${disp.measurement_valid ? '已计入' : '未计入'}`
-            : decisionBase;
-          addMetricGroup(line2, '判定', decisionText);
+          addMetricGroup(line2, '判定', DECISION_LABELS[disp.decision] || disp.decision);
           card.append(line2);
         }
 
