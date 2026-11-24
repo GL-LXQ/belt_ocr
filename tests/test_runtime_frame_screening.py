@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
-from src.config_util import AppConfig
+from src.config_util import AppConfig, DisplacementFilterConfig
 from src.exceptions import CameraParameterError
 from src.capture_schedule import CaptureScheduleStep
 from src.enums import CycleState, EventType, FrequencyState, OCRState
@@ -192,6 +192,7 @@ async def create_runtime(
         capture_qualified_frame_count=qualified_frame_count,
         frame_screening_worker_count=worker_count,
         frame_screening_queue_capacity=queue_capacity,
+        displacement_filter=DisplacementFilterConfig(enabled=False),
     )
     runtime = system_runtime_module.SystemRuntime(configuration, Mock())
     runtime.runtime_loop = asyncio.get_running_loop()

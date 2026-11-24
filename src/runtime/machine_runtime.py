@@ -620,6 +620,7 @@ class MachineRuntime:
                 stop_failed_frame_processing,
                 stop_qualified_frame_capture,
                 self.config.capture_qualified_frame_count,
+                sensor_roi_y=self.machine_config.camera_region[1],
             )
             cycle_context.frame_screening = screening
             screening.completion.add_done_callback(
@@ -1917,6 +1918,7 @@ class MachineRuntime:
                     cycle.camera_serial,
                     frames,
                     self.config.capture_qualified_frame_count,
+                    sensor_roi_y=self.machine_config.camera_region[1],
                 )
 
             # 图片准备完成后清空原始 frames 引用。

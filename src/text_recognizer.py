@@ -18,6 +18,7 @@ import cv2
 
 from src.models import CycleFrame, OCRResult
 from src.config_util import (
+    DEFAULT_CAMERA_REGION,
     DEFAULT_QUALIFIED_FRAME_COUNT,
     DisplacementFilterConfig,
     load_displacement_filter_config,
@@ -25,8 +26,8 @@ from src.config_util import (
 from src.exceptions import OCRProcessingError
 from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
 from src.logging_config import configure_ocr_frame_debug
+from src.ocr_pipeline.displacement_filter import CycleDisplacementFilter, DisplacementFilterResult
 from src.ocr_pipeline.image_filters import (
-    CycleDisplacementFilter,
     MIN_CLUSTER_COMPONENT_COUNT,
     analyze_edge_text,
     analyze_no_text_frame,
@@ -313,8 +314,8 @@ class TextRecognizer:
         camera_serial: str | None = None,
         *,
         mark_active: bool = False,
-    ) -> None:
-        """在新周期启动时重置对应机器与周期的横向位移基准。
+    ) -> CycleDisplacementFilter | None:
+        """在新周期启动时重置对应机器与周期的横向位移状态。
 
         Args:
             cycle_id: 待重置的周期编号。
@@ -322,7 +323,7 @@ class TextRecognizer:
             mark_active: 是否标记为后台初筛活动周期。
 
         Returns:
-            None  # 对应周期的位移过滤基准已重置
+            指定相机时返回本轮过滤器，未指定时清除对应周期的状态。
         """
         # 确保位移过滤状态容器已初始化。
         self._ensure_displacement_state()
@@ -330,10 +331,11 @@ class TextRecognizer:
             # 指定相机序列号时重建对应机器周期的过滤器。
             if camera_serial is not None:
                 key = (camera_serial, cycle_id)
-                self._displacement_filters[key] = CycleDisplacementFilter(self.displacement_filter_config)
+                displacement_filter = CycleDisplacementFilter(self.displacement_filter_config, ordered=mark_active)
+                self._displacement_filters[key] = displacement_filter
                 if mark_active:
                     self._active_screening_cycles.add(key)
-                return
+                return displacement_filter
 
             # 未指定相机序列号时移除匹配该周期编号的全部缓存项。
             matched_keys = [
@@ -407,6 +409,8 @@ class TextRecognizer:
         capture_id: str,
         camera_serial: str,
         frame: CameraFrame,
+        *,
+        sensor_roi_y: int = DEFAULT_CAMERA_REGION[1],
     ) -> CycleFrame:
         """为一张相机帧补充所属周期、采集编号和接收时间。
 
@@ -415,6 +419,7 @@ class TextRecognizer:
             capture_id: 本轮采集编号。
             camera_serial: 相机序列号。
             frame: 已复制为独立像素字节的相机帧。
+            sensor_roi_y: 相机 ROI 的传感器起始行。
 
         Returns:
             包含原始相机帧和本轮身份信息的周期帧。
@@ -433,6 +438,7 @@ class TextRecognizer:
             captured_at=captured_at.isoformat(),
             captured_monotonic=frame.received_monotonic,
             camera_frame=frame,
+            sensor_roi_y=sensor_roi_y,
         )
 
     def prepare_frames_for_ocr(
@@ -442,6 +448,8 @@ class TextRecognizer:
         camera_serial: str,
         frames: tuple[CameraFrame, ...],
         qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT,
+        *,
+        sensor_roi_y: int = DEFAULT_CAMERA_REGION[1],
     ) -> tuple[tuple[CycleFrame, ...], PreparedFrameSelection]:
         """为本轮相机帧补充周期信息，并筛选需要进入 OCR 的帧。
 
@@ -451,6 +459,7 @@ class TextRecognizer:
             camera_serial: 相机序列号。
             frames: 本轮相机原始帧，按接收顺序排列。
             qualified_frame_count: 本轮最多送入 OCR 的合格帧数。
+            sensor_roi_y: 相机 ROI 的传感器起始行。
 
         Returns:
             tuple[tuple[CycleFrame, ...], PreparedFrameSelection]：
@@ -463,7 +472,7 @@ class TextRecognizer:
 
         # 逐帧补充周期、采集 ID 和时间信息。
         cycle_frames = tuple(
-            self.create_cycle_frame(cycle_id, capture_id, camera_serial, frame)
+            self.create_cycle_frame(cycle_id, capture_id, camera_serial, frame, sensor_roi_y=sensor_roi_y)
             for frame in frames
         )
 
@@ -617,7 +626,7 @@ class TextRecognizer:
         frame_index: int = 1,
         stats: FrameProcessingStats | None = None,
     ) -> PreparedROIFrame | None:
-        """转换相机输出帧并完成两项初筛。
+        """转换相机输出帧并完成基础初筛及位移选帧。
 
         Args:
             frame: 待处理的原始周期帧。
@@ -625,8 +634,7 @@ class TextRecognizer:
             stats: 当前周期的图片处理统计对象。
 
         Returns:
-            PreparedROIFrame：通过两项初筛且保存 ROI 坐标信息的图片。
-            None：图片被无字帧或边缘文字规则淘汰。
+            通过所有筛选的 ROI 及坐标信息，淘汰时返回 None。
         """
         stats = stats or FrameProcessingStats(raw_frame_count=1)
         debug_enabled = getattr(self, "frame_debug_enabled", False)
@@ -676,7 +684,11 @@ class TextRecognizer:
             raise
         no_text_elapsed_ms = (time.perf_counter() - no_text_started_at) * 1000
         stats.no_text_elapsed_ms += no_text_elapsed_ms
+
         if no_text_result.excluded:
+            # 无字帧参与相邻测量，保持淘汰结果。
+            self._evaluate_frame_displacement(frame, frame_index, roi_image, eligible=False)
+
             if debug_enabled:
                 debug_lines.extend([
                     f"无字帧过滤：淘汰，耗时 {no_text_elapsed_ms:.2f} ms",
@@ -713,7 +725,11 @@ class TextRecognizer:
             raise
         edge_elapsed_ms = (time.perf_counter() - edge_started_at) * 1000
         stats.edge_elapsed_ms += edge_elapsed_ms
+
         if edge_result.excluded:
+            # 贴边帧参与相邻测量，保持淘汰结果。
+            self._evaluate_frame_displacement(frame, frame_index, roi_image, eligible=False)
+
             if debug_enabled:
                 side = "左侧" if edge_result.left_hits else "右侧"
                 hit_count = edge_result.left_hits or edge_result.right_hits
@@ -734,61 +750,25 @@ class TextRecognizer:
                 f"{edge_result.right_hits} 处，检测宽度 {edge_result.edge_width} 像素，耗时 {edge_elapsed_ms:.2f} ms"
             )
 
-        # 在基础初筛通过后执行皮带横向位移过滤。
-        self._ensure_displacement_state()
-        if self.displacement_filter_config.enabled:
-            displacement_filter = self._get_displacement_filter(frame.cycle_id, frame.camera_serial)
-            try:
-                displacement_result = displacement_filter.evaluate_frame(
-                    roi_image,
-                    cycle_id=frame.cycle_id,
-                    frame_id=frame.frame_id,
+        # 基础初筛合格的帧按可信累计位移决定是否保留。
+        displacement_result = self._evaluate_frame_displacement(frame, frame_index, roi_image, eligible=True)
+        if displacement_result is not None:
+            if debug_enabled:
+                debug_lines.append(
+                    f"横向位移过滤：{'淘汰' if displacement_result.excluded else '通过'}，"
+                    f"decision={displacement_result.decision}，"
+                    f"相位响应={displacement_result.response}，累计右移={displacement_result.accumulated_shift_px:.2f}px"
                 )
-            except (ValueError, cv2.error) as error:
-                logger.error(
-                    "图片准备失败 cycle_id=%s 图片：第%03d张 frame_id=%s 失败阶段：横向位移过滤 原因：%s",
-                    frame.cycle_id,
-                    frame_index,
-                    frame.frame_id,
-                    error,
-                )
-                raise
 
-            # 位移未达阈值时记录淘汰日志并丢弃当前帧。
+            # 记录位移淘汰原因并结束该帧处理。
             if displacement_result.excluded:
                 if debug_enabled:
-                    debug_lines.extend([
-                        (
-                            f"横向位移过滤：淘汰，decision={displacement_result.decision}，"
-                            f"shift_x={displacement_result.shift_x:.1f}px，"
-                            f"match_score={displacement_result.match_score:.4f}，"
-                            f"landmark_std={displacement_result.landmark_std:.2f}"
-                        ),
-                        "处理结果：已过滤，不进入OCR",
-                    ])
+                    debug_lines.append("处理结果：已过滤，不进入OCR")
                     logger.debug(
                         "\n".join(debug_lines),
                         extra={"frame_debug": True, "cycle_id": frame.cycle_id},
                     )
                 return None
-
-            # 位移过滤放行时补充逐帧诊断明细。
-            if debug_enabled:
-                shift_text = (
-                    "null"
-                    if displacement_result.shift_x is None
-                    else f"{displacement_result.shift_x:.1f}px"
-                )
-                score_text = (
-                    "null"
-                    if displacement_result.match_score is None
-                    else f"{displacement_result.match_score:.4f}"
-                )
-                debug_lines.append(
-                    f"横向位移过滤：通过，decision={displacement_result.decision}，"
-                    f"shift_x={shift_text}，match_score={score_text}，"
-                    f"landmark_std={displacement_result.landmark_std:.2f}"
-                )
 
         # 统计通过全部初筛的图片数量并输出调试结论。
         stats.displacement_remaining_count += 1
@@ -810,6 +790,38 @@ class TextRecognizer:
             output_scale_x=1.0,
             output_scale_y=1.0,
         )
+
+    def _evaluate_frame_displacement(
+        self,
+        frame: CycleFrame,
+        frame_index: int,
+        roi_image: np.ndarray,
+        eligible: bool,
+    ) -> DisplacementFilterResult | None:
+        """按采集顺序测量相邻帧位移并判定是否入选。"""
+        # 跳过已停用的位移阶段。
+        self._ensure_displacement_state()
+        config = self.displacement_filter_config
+        if not config.enabled:
+            return None
+
+        # 送入真实采集顺序和传感器行偏移。
+        displacement_filter = self._get_displacement_filter(frame.cycle_id, frame.camera_serial)
+        try:
+            return displacement_filter.evaluate_frame(
+                roi_image,
+                sensor_roi_y=frame.sensor_roi_y,
+                eligible=eligible,
+                frame_index=frame_index,
+                cycle_id=frame.cycle_id,
+                frame_id=frame.frame_id,
+            )
+        except (ValueError, cv2.error) as error:
+            logger.error(
+                "图片准备失败 cycle_id=%s 图片：第%03d张 frame_id=%s 失败阶段：相邻帧相位相关 原因：%s",
+                frame.cycle_id, frame_index, frame.frame_id, error,
+            )
+            raise
 
     def _enhance_frame_for_ocr(
         self,

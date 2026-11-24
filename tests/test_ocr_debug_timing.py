@@ -27,7 +27,7 @@ def test_timing_counts_active_batch_work_without_interleaved_first_passes(
         first_pass = detection_count[0] <= 2
         current_time[0] += 10 if first_pass else 5
         polygons = (
-            create_direction_polygons() if first_pass else [create_polygon(10, 40)]
+            create_direction_polygons() if first_pass else [create_polygon(10, 50)]
         )
         return [{"dt_polys": polygons} for image in arguments["input"]]
 

@@ -23,13 +23,10 @@ camera:
   camera_strobe_enabled: true     # 是否启用相机的 StrobeEnable 频闪输出功能
   displacement_filter:
     enabled: true
-    min_shift_px: 40                    # 最小有效向右位移（原始 ROI 像素）
-    min_match_score: 0.85                # 模板匹配相似度阈值（兼容 1%~3% 弹性形变）
-    min_landmark_std: 8.0                # 路标区域最低灰度标准差（低于此值视为纯黑背景直接放行）
-    downsample_factor: 4                 # 匹配计算下采样倍数
-    landmark_left_ratio: 0.06            # 路标左侧留白比例
-    landmark_right_margin_ratio: 0.25    # 路标右侧跑道留白比例
-    landmark_vertical_margin_ratio: 0.08 # 路标上下抖动缓冲比例
+    min_shift_px: 50       # 相邻帧的累计右移门槛，单位为原始 ROI 像素。
+    min_response: 0.45    # 相位相关响应门槛。
+    motion_roi_top: 465    # 位移计算条带的传感器起始行。
+    motion_roi_bottom: 580 # 位移计算条带的传感器结束行，不包含此行。
 
 # OCR 模型、进程和文字检测
 ocr:

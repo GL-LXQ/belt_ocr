@@ -8,9 +8,10 @@ import time
 from collections.abc import Callable
 
 from src.camera.hikrobot_sdk import CameraFrame
-from src.config_util import DEFAULT_QUALIFIED_FRAME_COUNT
+from src.config_util import DEFAULT_CAMERA_REGION, DEFAULT_QUALIFIED_FRAME_COUNT
 from src.exceptions import OCRProcessingError, OcrAbortedError
 from src.models import Cycle, CycleFrame
+from src.ocr_pipeline.displacement_filter import CycleDisplacementFilter
 from src.ocr_pipeline.types import PreparedROIFrame
 from src.text_recognizer import FrameProcessingStats, TextRecognizer
 
@@ -58,6 +59,7 @@ class FrameScreeningContext:
         on_failure: Callable,
         on_qualified_limit: Callable | None = None,
         qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT,
+        sensor_roi_y: int = DEFAULT_CAMERA_REGION[1],
     ) -> None:
         # 固定本轮身份和所属事件循环。
         self.cycle_id = cycle.cycle_id
@@ -68,6 +70,8 @@ class FrameScreeningContext:
 
         # 固定本轮用于停拍的目标合格帧数。
         self.qualified_frame_count = qualified_frame_count
+        self.sensor_roi_y = sensor_roi_y
+        self._displacement_filter: CycleDisplacementFilter | None = None
 
         # 保存本轮统计、错误和采集结束时的积压数量。
         self.stats = FrameProcessingStats(raw_frame_count=0)
@@ -107,6 +111,11 @@ class FrameScreeningContext:
             self.cancelled = True
             self._input_closed = True
             self._schedule_completion_locked()
+            displacement_filter = self._displacement_filter
+
+        # 唤醒相邻帧排序中的等待线程。
+        if displacement_filter is not None:
+            displacement_filter.cancel()
 
     def _schedule_completion_locked(self) -> None:
         """在输入关闭且全部任务回收后通知所属事件循环。"""
@@ -188,6 +197,8 @@ class FrameScreeningWorker:
         on_failure: Callable,
         on_qualified_limit: Callable | None = None,
         qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT,
+        *,
+        sensor_roi_y: int = DEFAULT_CAMERA_REGION[1],
     ) -> FrameScreeningContext:
         """登记本轮上下文，首轮启动时建立固定初筛线程。
 
@@ -196,18 +207,25 @@ class FrameScreeningWorker:
             on_failure: 首次失败时停止所属采集的线程安全回调。
             on_qualified_limit: 合格图片达到目标数量时停止所属采集的线程安全回调。
             qualified_frame_count: 本轮目标合格帧数。
+            sensor_roi_y: 本机采集 ROI 在传感器上的起始行。
 
         Returns:
             本轮独立的初筛上下文。
         """
-        context = FrameScreeningContext(cycle, on_failure, on_qualified_limit, qualified_frame_count)
+        context = FrameScreeningContext(
+            cycle,
+            on_failure,
+            on_qualified_limit,
+            qualified_frame_count,
+            sensor_roi_y=sensor_roi_y,
+        )
         with self._lock:
             if self._closed:
                 raise OCRProcessingError("图片初筛服务已经停止")
             self._contexts[context.cycle_id] = context
             reset_displacement_filter = getattr(self.recognizer, "reset_displacement_filter", None)
             if callable(reset_displacement_filter):
-                reset_displacement_filter(
+                context._displacement_filter = reset_displacement_filter(
                     context.cycle_id,
                     context.camera_serial,
                     mark_active=True,
@@ -298,10 +316,13 @@ class FrameScreeningWorker:
                 context._input_closed = True
             processing_error = context.error
             callback = context._on_failure if first_failure else None
+            displacement_filter = context._displacement_filter if first_failure else None
             context._schedule_completion_locked()
 
         # 失败回调只操作源周期，不占用上下文锁。
         if first_failure:
+            if displacement_filter is not None:
+                displacement_filter.cancel()
             logger.error(
                 "图片初筛失败 machine_id=%s cycle_id=%s，原因：%s",
                 self.machine_id,
@@ -360,10 +381,9 @@ class FrameScreeningWorker:
                 context.capture_id,
                 context.camera_serial,
                 frame,
+                sensor_roi_y=context.sensor_roi_y,
             )
-            prepared_roi_frame = self.recognizer._filter_frame_for_ocr(
-                cycle_frame, frame_index, stats
-            )
+            prepared_roi_frame = self.recognizer._filter_frame_for_ocr(cycle_frame, frame_index, stats)
             elapsed_ms = (time.perf_counter() - screening_started_at) * 1000
 
             # 按序保存初筛结果，合格 ROI 共用已登记的原始像素。
@@ -379,6 +399,9 @@ class FrameScreeningWorker:
             # 合格帧满额后只通知所属采集，继续完成已经交接的图片。
             if limit_callback is not None:
                 limit_callback()
+        except OcrAbortedError:
+            # 周期取消或已有首因时结束等待中的初筛。
+            elapsed_ms = (time.perf_counter() - screening_started_at) * 1000
         except Exception as error:
             elapsed_ms = (time.perf_counter() - screening_started_at) * 1000
             self._record_failure(
@@ -422,6 +445,7 @@ class FrameScreeningWorker:
                 context.error = None
                 context._on_failure = None
                 context._on_qualified_limit = None
+                context._displacement_filter = None
                 context._reserved_bytes = 0
             self._contexts.pop(context.cycle_id, None)
             release_displacement_filter = getattr(self.recognizer, "release_displacement_filter", None)

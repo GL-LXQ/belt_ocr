@@ -148,7 +148,7 @@ def test_debug_saves_raw_and_merged_boxes_and_actual_rec_image(debug_cycle):
 @pytest.mark.parametrize("direction", [0, 180])
 def test_debug_saves_corrected_crops_and_original_coordinate_results(debug_cycle, direction):
     write_inputs(debug_cycle.input_directory, 3)
-    widths = [70, 30, 35] if direction == 0 else [35, 30, 70]
+    widths = [70, 32, 35] if direction == 0 else [35, 32, 70]
     positions = [10, 110, 180] if direction == 0 else [10, 90, 160]
     polygons = [create_polygon(left, left + width) for left, width in zip(positions, widths)]
     debug_cycle.models.polygons = {identifier: polygons for identifier in range(1, 4)}
