@@ -188,7 +188,7 @@ def test_cycle_prefers_three_groups_before_two_group_fallback(create_backend, ar
     ]
     detection.predict.side_effect = [
         *[first_results[start:start + 2] for start in range(0, len(first_results), 2)],
-        *[[{"dt_polys": [create_polygon(10, 40)]}] for image_index in range(len(first_results))],
+        *[[{"dt_polys": [create_polygon(10, 50)]}] for image_index in range(len(first_results))],
     ]
 
     # 周期判向结果来自选中的初步文字组，并保留所有来源图片的输出。
@@ -247,7 +247,7 @@ def test_cycle_direction_is_not_reused(create_backend):
     for direction in (0, 180):
         detection.predict.side_effect = [
             [{"dt_polys": create_direction_polygons(direction)}],
-            [{"dt_polys": [create_polygon(10, 40)]}],
+            [{"dt_polys": [create_polygon(10, 50)]}],
         ]
         backend.predict_cycle(
             [np.zeros((80, 600, 3), dtype=np.uint8)], diagnostic_callback=events.append
@@ -278,7 +278,7 @@ def test_worker_backends_keep_independent_cycle_directions(create_backend):
     ]:
         detection.predict.side_effect = [
             [{"dt_polys": create_direction_polygons(expected)}],
-            [{"dt_polys": [create_polygon(10, 40)]}],
+            [{"dt_polys": [create_polygon(10, 50)]}],
         ]
         events = []
         backend.predict_cycle(images, diagnostic_callback=events.append)
@@ -296,8 +296,8 @@ def test_zero_frame_fallback_uses_direction_from_other_frame(create_backend):
     backend, detection, recognition, _ = create_backend()
     detection.predict.side_effect = [
         [{"dt_polys": []}, {"dt_polys": create_direction_polygons()}],
-        [{"dt_polys": [create_polygon(10, 40)]}],
-        [{"dt_polys": [create_polygon(10, 40)]}],
+        [{"dt_polys": [create_polygon(10, 50)]}],
+        [{"dt_polys": [create_polygon(10, 50)]}],
     ]
     images = [np.zeros((80, 600, 3), dtype=np.uint8)] * 2
     results = backend.predict_cycle(images)
@@ -350,3 +350,90 @@ def test_second_pass_merging_preserves_rec_inputs_coordinates_and_sources(create
             restored = restored[[2, 3, 0, 1]]
         np.testing.assert_array_equal(actual["polygon"], restored)
         assert actual["source_box_indices"] == ([0, 1] if enabled else [actual["box_index"]])
+
+
+def test_second_pass_filters_by_local_axis_aligned_ratio_before_cropping(create_backend, monkeypatch):
+    # 保留边界框和外接框合格的斜框，跳过超限框和无宽度框。
+    backend, detection, recognition, _ = create_backend(second_det_box_merge={"enabled": False})
+    tall = create_polygon(55, 75, 201, 228)
+    boundary = create_polygon(10, 30, 205, 231)
+    below_threshold = create_polygon(155, 175, 233, 256)
+    zero_width = create_polygon(82, 82, 201, 228)
+    tilted = np.array([[130, 206], [142, 218], [102, 258], [90, 246]], dtype=np.float32)
+    detection.predict.side_effect = [
+        [{"dt_polys": create_direction_polygons()}],
+        [{"dt_polys": [tall, boundary, zero_width, tilted, below_threshold]}],
+    ]
+    crop_polygon = Mock(wraps=backend._crop_polygon)
+    monkeypatch.setattr(backend, "_crop_polygon", crop_polygon)
+    events = []
+    results = backend.predict_cycle([np.zeros((80, 600, 3), dtype=np.uint8)], diagnostic_callback=events.append)
+
+    # 只有高宽比合格的框进入裁剪和 REC。
+    assert crop_polygon.call_count == 3
+    np.testing.assert_array_equal(crop_polygon.call_args_list[0].args[1], boundary)
+    np.testing.assert_array_equal(crop_polygon.call_args_list[1].args[1], tilted)
+    np.testing.assert_array_equal(crop_polygon.call_args_list[2].args[1], below_threshold)
+    assert len(recognition.predict.call_args.kwargs["input"]) == len(results[0]) == 3
+
+    # 比较合并后总框数、超限框记录和实际识别行号。
+    final = next(event["summary"] for event in events if event["stage"] == "detection_final")
+    assert final["second_det_merged_box_count"] == 5
+    assert final["skipped_boxes"] == [{"crop_index": 0, "polygon": tall.tolist(), "ratio": 1.35}]
+    assert [box["line_index"] for box in final["final_boxes"]] == [0, 1, 2]
+
+
+@pytest.mark.parametrize("merge_enabled", [True, False])
+def test_second_pass_ratio_filter_runs_after_fragment_merge(create_backend, merge_enabled):
+    # 两个碎片单独超限，合并后宽度足够。
+    backend, detection, recognition, _ = create_backend(second_det_box_merge={"enabled": merge_enabled})
+    fragments = [create_polygon(10, 22, 210, 232), create_polygon(24, 36, 210, 232)]
+    detection.predict.side_effect = [
+        [{"dt_polys": create_direction_polygons()}],
+        [{"dt_polys": fragments}],
+    ]
+    events = []
+    results = backend.predict_cycle([np.zeros((80, 600, 3), dtype=np.uint8)], diagnostic_callback=events.append)
+
+    # 合并开启时只识别整行，关闭时两框均不进入 REC。
+    final = next(event["summary"] for event in events if event["stage"] == "detection_final")
+    if merge_enabled:
+        assert len(results[0]) == 1
+        assert final["second_det_merged_box_count"] == 1
+        assert final["final_boxes"][0]["source_box_indices"] == [0, 1]
+        assert final["skipped_boxes"] == []
+        recognition.predict.assert_called_once()
+    else:
+        assert results == [[]]
+        assert final["second_det_merged_box_count"] == 2
+        assert final["final_boxes"] == []
+        assert len(final["skipped_boxes"]) == 2
+        recognition.predict.assert_not_called()
+
+
+def test_second_pass_ratio_filter_marks_merged_box_that_remains_tall(create_backend):
+    # 两个窄框真实合并，但合并后的高宽比仍超限。
+    backend, detection, recognition, _ = create_backend(second_det_box_merge={"enabled": True})
+    fragments = [create_polygon(10, 16, 210, 240), create_polygon(18, 24, 210, 240)]
+    detection.predict.side_effect = [
+        [{"dt_polys": create_direction_polygons()}],
+        [{"dt_polys": fragments}],
+    ]
+    events = []
+    results = backend.predict_cycle([np.zeros((80, 600, 3), dtype=np.uint8)], diagnostic_callback=events.append)
+
+    # 记录合并前的两个碎片及合并后跳过的外接框。
+    merge = next(event for event in events if event["stage"] == "second_detection_box_merge")
+    assert merge["source_box_indices"] == [[0, 1]]
+    final = next(event["summary"] for event in events if event["stage"] == "detection_final")
+    assert final["second_det_merged_box_count"] == 1
+    assert final["skipped_boxes"] == [{
+        "crop_index": 0,
+        "polygon": create_polygon(10, 24, 210, 240).tolist(),
+        "ratio": 30 / 14,
+    }]
+    assert final["final_boxes"] == []
+
+    # 超限框没有正式 REC 行号，也未调用 REC 模型。
+    assert results == [[]]
+    recognition.predict.assert_not_called()

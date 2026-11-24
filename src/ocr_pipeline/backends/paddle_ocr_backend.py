@@ -19,6 +19,7 @@ from ..second_detection_image import prepare_second_detection_image
 from ..types import OCRLine, TextOrientationUnknownError
 
 logger = logging.getLogger(__name__)
+SECOND_DETECTION_MAX_HEIGHT_WIDTH_RATIO = 1.3
 
 
 @dataclass(frozen=True)
@@ -529,6 +530,8 @@ class PaddleOCRBackend:
             # 逐组准备第二次 DET 输入。
             candidates = []
             raw_box_count = 0
+            merged_box_count = 0
+            skipped_boxes = [] if diagnostic_callback is not None else None
             for crop in plan["crops"]:
                 first_polygons = [
                     prepared_batch["polygons_by_image"][image_index][box_index]
@@ -558,6 +561,7 @@ class PaddleOCRBackend:
                 raw_box_count += len(raw_polygons)
                 source_indices = []
                 crop_polygons = merge_second_detection_boxes(raw_polygons, self._second_det_box_merge, source_indices)
+                merged_box_count += len(crop_polygons)
 
                 # 交付合并前后坐标及原框来源。
                 if diagnostic_callback is not None:
@@ -570,8 +574,26 @@ class PaddleOCRBackend:
                         "source_box_indices": source_indices,
                     })
 
-                # 将第二次四边形还原到当前原始增强图坐标。
                 for box_index, polygon in enumerate(crop_polygons):
+                    # 在二检局部坐标中跳过无宽度的框。
+                    left, top = map(float, polygon.min(axis=0))
+                    right, bottom = map(float, polygon.max(axis=0))
+                    width = right - left
+                    if width <= 0:
+                        continue
+
+                    # 将超过高宽比门槛的框记为跳过。
+                    ratio = (bottom - top) / width
+                    if ratio > SECOND_DETECTION_MAX_HEIGHT_WIDTH_RATIO:
+                        if skipped_boxes is not None:
+                            skipped_boxes.append({
+                                "crop_index": crop["crop_index"],
+                                "polygon": polygon.tolist(),
+                                "ratio": ratio,
+                            })
+                        continue
+
+                    # 将第二次四边形还原到当前原始增强图坐标。
                     restored_polygon = cv2.transform(polygon[None], inverse_transform)[0]
                     if direction == 180:
                         restored_polygon = restored_polygon[[2, 3, 0, 1]]
@@ -624,8 +646,9 @@ class PaddleOCRBackend:
                         "status": "success",
                         "raw_box_count": raw_box_count,
                         "second_det_raw_box_count": raw_box_count,
-                        "second_det_merged_box_count": len(candidates),
+                        "second_det_merged_box_count": merged_box_count,
                         "box_count": len(final_boxes),
+                        "skipped_boxes": skipped_boxes,
                         "candidates": [
                             {
                                 **candidate,

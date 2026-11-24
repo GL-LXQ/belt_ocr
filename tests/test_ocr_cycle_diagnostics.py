@@ -46,7 +46,7 @@ def test_model_failures_keep_prior_diagnostics_and_raise(create_backend, failed_
     backend, detection, recognition, _ = create_backend()
     detection.predict.side_effect = [
         [{"dt_polys": create_direction_polygons()}],
-        [{"dt_polys": [create_polygon(10, 40)]}],
+        [{"dt_polys": [create_polygon(10, 50)]}],
     ]
     if failed_stage == "first":
         detection.predict.side_effect = RuntimeError("模型失败")
@@ -87,7 +87,7 @@ def test_orientation_is_reported_before_second_detection_and_recognition(
         polygons = (
             create_direction_polygons()
             if call_count[0] == 1
-            else [create_polygon(10, 40, 203, 243)]
+            else [create_polygon(10, 50, 203, 243)]
         )
         return [{"dt_polys": polygons}]
 
@@ -96,7 +96,7 @@ def test_orientation_is_reported_before_second_detection_and_recognition(
     results = engine.process_preprocessed_cycle(
         prepare_cycle(1), diagnostic_callback=events.append
     )
-    assert results[0]["blocks"][0]["lines"][0]["bbox"] == [40, 25, 70, 65]
+    assert results[0]["blocks"][0]["lines"][0]["bbox"] == [40, 25, 80, 65]
     assert sum(event["stage"] == "orientation" for event in events) == 1
     assert [event["stage"] for event in events][-2:] == ["recognition", "cycle_timing"]
     assert recognition.predict.call_count == 1

@@ -8,6 +8,7 @@ from uuid import uuid4
 from datetime import datetime, timezone
 
 from src.camera.hikrobot_sdk import CameraFrame
+from src.config_util import DEFAULT_CAMERA_REGION
 
 from src.enums import OCRState, FrequencyState, CycleState, EventType
 
@@ -47,6 +48,7 @@ class CycleFrame:
     captured_at: str  # 本帧接收时刻换算出的 UTC 时间
     captured_monotonic: float  # 本帧接收时的单调时间
     camera_frame: CameraFrame = field(repr=False)  # 本帧的原始图像及像素格式
+    sensor_roi_y: int = DEFAULT_CAMERA_REGION[1]  # 相机 ROI 在传感器上的起始行
 
 
 @dataclass(frozen=True)
