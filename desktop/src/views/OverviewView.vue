@@ -1,813 +1,1956 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { Calendar, CircleCheckFilled, Coin, PieChart, WarningFilled } from '@element-plus/icons-vue'
-import type { EChartsOption } from 'echarts'
-import OverviewChart from '../components/OverviewChart.vue'
 import {
+  computed,
+  onActivated,
+  onBeforeUnmount,
+  onDeactivated,
+  onMounted,
+  reactive,
+  ref,
+  watch,
+} from 'vue'
+import OverviewUpperDeck, { type UpperDeckPulseEvent } from '../components/OverviewUpperDeck.vue'
+import {
+  OVERVIEW_DEMO_MACHINES,
+  createEmptyOverviewLiveDelta,
   createOverviewDemoSamples,
+  formatOverviewDateRange,
+  hzToFrequencyBinIndex,
   summarizeOverviewDemo,
   type OverviewPeriod,
+  type OverviewScope,
 } from '../lib/overviewDemo'
+import {
+  createOverviewTwinEngine,
+  type CycleLockedEvent,
+  type MachineStageKey,
+  type OverviewTwinEngine,
+  type TwinFrameOverlay,
+} from '../lib/overviewTwinEngine'
 
-// 固定本次演示快照，三个时间范围共用同一份记录。
+// 固定本次演示快照，今日/本周/本月共用同一份三台机演示数据。
 const referenceTime = new Date()
 const samples = createOverviewDemoSamples(referenceTime)
-const selectedPeriod = ref<OverviewPeriod>('today')
-const periodOptions = [
-  { label: '今日', value: 'today' },
-  { label: '本周', value: 'week' },
-  { label: '本月', value: 'month' },
-]
-const summary = computed(() => summarizeOverviewDemo(samples, selectedPeriod.value, referenceTime))
 const numberFormatter = new Intl.NumberFormat('zh-CN')
 
-// 展示当前范围的自然日期和统计粒度。
-const dateRangeLabel = computed(() => {
-  const startDate = summary.value.startDate
-  const endDate = summary.value.endDate
-  const startLabel = `${startDate.getMonth() + 1}月${startDate.getDate()}日`
-  const endLabel = `${endDate.getMonth() + 1}月${endDate.getDate()}日`
-  if (selectedPeriod.value === 'today') return `${endDate.getFullYear()}年${endLabel}`
-  if (startDate.getFullYear() !== endDate.getFullYear())
-    return `${startDate.getFullYear()}年${startLabel} — ${endDate.getFullYear()}年${endLabel}`
-  return `${endDate.getFullYear()}年 ${startLabel} — ${endLabel}`
+const periodOptions: { value: OverviewPeriod; label: string }[] = [
+  { value: 'today', label: '今日' },
+  { value: 'week', label: '本周' },
+  { value: 'month', label: '本月' },
+]
+
+const periodCardLabels: Record<OverviewPeriod, string> = {
+  today: '今日',
+  week: '本周',
+  month: '本月',
+}
+
+// 页面筛选与控制状态（始终保持暗棚、开启机台始终实时运行，仅保留巡屏与大屏控制）。
+const selectedPeriod = ref<OverviewPeriod>('today')
+const selectedMachineId = ref<OverviewScope>(null)
+const hoveredMachineId = ref<number | null>(null)
+const touring = ref(false)
+const warRoom = ref(false)
+const isPagePaused = ref(false)
+const engineReady = ref(false)
+const webglUnavailable = ref(false)
+const latestFailText = ref('3号机 · 61.8 Hz 偏低')
+const pulseEvent = ref<UpperDeckPulseEvent | null>(null)
+let pulseSequence = 0
+
+// 实时运行增量、每台机启停态及实时频率读数。
+const liveDelta = reactive(createEmptyOverviewLiveDelta())
+const liveDeltaVersion = ref(0)
+const machineEnabled = reactive<Record<number, boolean>>({ 1: true, 2: true, 3: true })
+const machineLiveHz = reactive<Record<number, number>>({
+  1: OVERVIEW_DEMO_MACHINES[0].baseHz,
+  2: OVERVIEW_DEMO_MACHINES[1].baseHz,
+  3: OVERVIEW_DEMO_MACHINES[2].baseHz,
 })
-const aggregationLabel = computed(() =>
-  selectedPeriod.value === 'today' ? '按小时统计' : '按天统计',
+const machineStageKeys = reactive<Record<number, MachineStageKey>>({
+  1: 'scanning',
+  2: 'scanning',
+  3: 'scanning',
+})
+const machineStageLabels = reactive<Record<number, string>>({
+  1: '采图',
+  2: '采图',
+  3: '采图',
+})
+
+// 汇总当前周期与筛选范围下的统计结果。
+const summary = computed(() => {
+  void liveDeltaVersion.value
+  return summarizeOverviewDemo(
+    samples,
+    selectedPeriod.value,
+    referenceTime,
+    selectedMachineId.value,
+    liveDelta,
+  )
+})
+
+const dateRangeLabel = computed(() =>
+  formatOverviewDateRange(summary.value.startDate, summary.value.endDate, selectedPeriod.value),
 )
-const statusItems = computed(() => [
-  { name: '频率合格', count: summary.value.passedBeltCount, color: '#35b889' },
-  { name: '频率不合格', count: summary.value.failedBeltCount, color: '#fb9c46' },
-])
 
-/**
- * 将数量占比格式化为一位小数的百分数。
- * Args:
- *   count: 当前分类的皮带条数。
- *   total: 对应分布的皮带总条数。
- * Returns:
- *   '82.0%' // 当前分类占比，无数据时显示 '—'
- */
-function formatShare(count: number, total: number) {
-  return total === 0 ? '—' : `${((count / total) * 100).toFixed(1)}%`
+const periodThumbIndex = computed(() =>
+  Math.max(
+    0,
+    periodOptions.findIndex((item) => item.value === selectedPeriod.value),
+  ),
+)
+
+// 计算三台机的告警态、聚焦态与侧卡展示文案。
+const machineOverlayModels = computed(() => {
+  const validRates = summary.value.machines
+    .map((item) => item.passRate)
+    .filter((rate): rate is number => rate !== null)
+  const minRate = validRates.length > 0 ? Math.min(...validRates) : 100
+
+  return summary.value.machines.map((machine) => {
+    const enabled = machineEnabled[machine.machineId] !== false
+    const rate = machine.passRate
+    const isWarn = enabled && rate !== null && rate <= minRate + 1.5 && rate < 85
+    const isSelected = selectedMachineId.value === machine.machineId
+    const isDimmed = selectedMachineId.value !== null && !isSelected
+    const isHovered = hoveredMachineId.value === machine.machineId
+    const stageKey = enabled ? machineStageKeys[machine.machineId] : 'standby'
+    const stageClass =
+      stageKey === 'standby'
+        ? 'stage-standby'
+        : stageKey === 'scanning'
+          ? 'stage-scanning'
+          : stageKey === 'locked_pass'
+            ? 'stage-pass'
+            : stageKey === 'locked_fail'
+              ? 'stage-fail'
+              : 'stage-idle'
+
+    return {
+      machineId: machine.machineId,
+      code: `0${machine.machineId}`,
+      name: machine.name,
+      enabled,
+      isWarn,
+      isSelected,
+      isDimmed,
+      isHovered,
+      stageClass,
+      stageLabel: enabled ? machineStageLabels[machine.machineId] : '停机',
+      periodLabel: periodCardLabels[selectedPeriod.value],
+      liveHzText: enabled
+        ? `${(machineLiveHz[machine.machineId] ?? machine.baseHz).toFixed(1)}Hz`
+        : '停机',
+      yieldText: rate === null ? '—' : `${rate.toFixed(1)}%`,
+      barWidthPct: rate === null ? 0 : Math.max(12, Math.min(100, rate)),
+      totalText: numberFormatter.format(machine.cycleCount),
+      passText: numberFormatter.format(machine.passedBeltCount),
+      failText: numberFormatter.format(machine.failedBeltCount),
+    }
+  })
+})
+
+// DOM 引用集合，供 60fps 投影直接更新定位避免 Vue 响应式高频重绘。
+const stageRootRef = ref<HTMLElement | null>(null)
+const webglContainerRef = ref<HTMLDivElement | null>(null)
+const tourBarRef = ref<HTMLDivElement | null>(null)
+
+const badgeElements = new Map<number, HTMLButtonElement>()
+const progFillElements = new Map<number, HTMLSpanElement>()
+const sideCardElements = new Map<number, HTMLButtonElement>()
+const sidePinElements = new Map<number, HTMLSpanElement>()
+const sideCardMetrics = new Map<number, { pinX: number; height: number }>()
+const gleamTimers = new Map<number, ReturnType<typeof setTimeout>>()
+const sidePulseTimers = new Map<number, ReturnType<typeof setTimeout>>()
+
+function bindBadgeEl(machineId: number, el: unknown) {
+  if (el instanceof HTMLButtonElement) badgeElements.set(machineId, el)
+  else badgeElements.delete(machineId)
 }
 
-// 统一图表文字、交互提示和更新动画。
-const chartDefaults: EChartsOption = {
-  textStyle: { fontFamily: 'Microsoft YaHei, sans-serif', color: '#64748b', fontSize: 11 },
-  animationDuration: 450,
-  animationDurationUpdate: 350,
-  animationEasing: 'cubicOut',
-  tooltip: {
-    confine: true,
-    backgroundColor: 'rgba(255, 255, 255, 0.97)',
-    borderColor: '#e5edf8',
-    padding: [10, 14],
-    textStyle: { color: '#31445f', fontSize: 12 },
-    extraCssText: 'border-radius:10px;box-shadow:0 8px 28px rgba(37,72,125,.12)',
-  },
+function bindProgFillEl(machineId: number, el: unknown) {
+  if (el instanceof HTMLSpanElement) progFillElements.set(machineId, el)
+  else progFillElements.delete(machineId)
 }
 
-// 将小时或每日检测数量绘制为蓝色平滑面积图。
-const trendOption = computed<EChartsOption>(() => ({
-  ...chartDefaults,
-  aria: { enabled: true, description: `检测量趋势，检测总数 ${summary.value.cycleCount}。` },
-  grid: { left: 44, right: 14, top: 27, bottom: 30 },
-  tooltip: { ...chartDefaults.tooltip, trigger: 'axis' },
-  xAxis: {
-    type: 'category',
-    boundaryGap: false,
-    data: summary.value.trend.map((bucket) => bucket.label),
-    axisTick: { show: false },
-    axisLine: { lineStyle: { color: '#dfe8f3' } },
-    axisLabel: { color: '#71829a', hideOverlap: true, margin: 13 },
-  },
-  yAxis: {
-    type: 'value',
-    minInterval: 1,
-    splitNumber: 4,
-    axisLabel: { color: '#71829a' },
-    splitLine: { lineStyle: { color: '#edf2f8', type: 'dashed' } },
-  },
-  series: [
-    {
-      name: '检测总数',
-      type: 'line',
-      smooth: 0.3,
-      symbol: 'circle',
-      symbolSize: 6,
-      showSymbol: selectedPeriod.value !== 'month',
-      data: summary.value.trend.map((bucket) => bucket.cycleCount),
-      lineStyle: { color: '#3283f5', width: 3 },
-      itemStyle: { color: '#3283f5', borderColor: '#fff', borderWidth: 1.5 },
-      areaStyle: {
-        color: {
-          type: 'linear',
-          x: 0,
-          y: 0,
-          x2: 0,
-          y2: 1,
-          colorStops: [
-            { offset: 0, color: 'rgba(50,131,245,.26)' },
-            { offset: 1, color: 'rgba(50,131,245,.015)' },
-          ],
-        },
-      },
-      emphasis: { scale: 1.6 },
-    },
-  ],
-}))
+function bindSideCardEl(machineId: number, el: unknown) {
+  if (el instanceof HTMLButtonElement) sideCardElements.set(machineId, el)
+  else sideCardElements.delete(machineId)
+}
 
-// 用横向柱状图展示各机器的检测总数。
-const machineVolumeOption = computed<EChartsOption>(() => ({
-  ...chartDefaults,
-  aria: { enabled: true, description: '各机器检测数量。' },
-  grid: { left: 50, right: 48, top: 6, bottom: 29 },
-  tooltip: {
-    ...chartDefaults.tooltip,
-    trigger: 'axis',
-    axisPointer: { type: 'shadow' },
-  },
-  xAxis: {
-    type: 'value',
-    minInterval: 1,
-    splitNumber: 4,
-    axisLabel: { color: '#71829a' },
-    splitLine: { lineStyle: { color: '#edf2f8', type: 'dashed' } },
-  },
-  yAxis: {
-    type: 'category',
-    inverse: true,
-    data: summary.value.machines.map((machine) => machine.name),
-    axisLine: { show: false },
-    axisTick: { show: false },
-    axisLabel: { color: '#536782', margin: 13 },
-  },
-  series: [
-    {
-      name: '检测总数',
-      type: 'bar',
-      barWidth: 16,
-      showBackground: true,
-      backgroundStyle: { color: '#f5f8fc', borderRadius: 4 },
-      label: { show: true, position: 'right', color: '#31445f', fontWeight: 600, distance: 9 },
-      data: summary.value.machines.map((machine) => ({
-        value: machine.cycleCount,
-        itemStyle: {
-          borderRadius: [0, 4, 4, 0],
-          color: {
-            type: 'linear',
-            x: 0,
-            y: 0,
-            x2: 1,
-            y2: 0,
-            colorStops: [
-              { offset: 0, color: `${machine.color}99` },
-              { offset: 1, color: machine.color },
-            ],
-          },
-        },
-      })),
-    },
-  ],
-}))
+function bindSidePinEl(machineId: number, el: unknown) {
+  if (el instanceof HTMLSpanElement) sidePinElements.set(machineId, el)
+  else sidePinElements.delete(machineId)
+}
 
-/**
- * 创建频率状态的环形图配置。
- * Args:
- *   items: 需要绘制的分类、数量和颜色。
- * Returns:
- *   {
- *     ...chartDefaults, // 共用文字、动画和交互提示
- *     tooltip: {
- *       ...chartDefaults.tooltip, // 共用提示样式
- *       trigger: 'item', // 鼠标悬停在分类上时显示
- *       valueFormatter: (value) => '6 · 85.7%', // 展示数量和同一口径的占比
- *     },
- *     series: [
- *       {
- *         type: 'pie', // 环形图
- *         percentPrecision: 1, // 百分数显示一位小数
- *         radius: ['65%', '86%'], // 内外半径
- *         center: ['50%', '50%'], // 环形图中心
- *         label: {
- *           show: false, // 分类数据在图外列表展示
- *         },
- *         emphasis: {
- *           scaleSize: 4, // 悬停时扇区放大尺寸
- *         },
- *         data: [
- *           {
- *             name: '频率合格', // 分类名称
- *             value: 6, // 分类皮带条数
- *             itemStyle: {
- *               color: '#35b889', // 分类颜色
- *               borderColor: '#fff', // 扇区分隔线颜色
- *               borderWidth: 2, // 扇区分隔线宽度
- *             },
- *           },
- *         ],
- *       },
- *     ],
- *   }
- */
-function createDistributionOption(
-  items: { name: string; count: number; color: string }[],
-): EChartsOption {
-  // 用分类总数计算悬停占比。
-  const total = items.reduce((count, item) => count + item.count, 0)
+function invalidateSideCardMetrics() {
+  sideCardMetrics.clear()
+}
 
-  // 配置环形图和与图例一致的数量显示。
-  return {
-    ...chartDefaults,
-    tooltip: {
-      ...chartDefaults.tooltip,
-      trigger: 'item',
-      valueFormatter: (value) =>
-        `${numberFormatter.format(Number(value))} · ${formatShare(Number(value), total)}`,
-    },
-    series: [
-      {
-        type: 'pie',
-        percentPrecision: 1,
-        radius: ['65%', '86%'],
-        center: ['50%', '50%'],
-        label: { show: false },
-        emphasis: { scaleSize: 4 },
-        data: items.map((item) => ({
-          name: item.name,
-          value: item.count,
-          itemStyle: { color: item.color, borderColor: '#fff', borderWidth: 2 },
-        })),
-      },
-    ],
+// 触发机台吊牌斜角流光与右侧工位数据区分隔线脉冲。
+function triggerMachineLockVisuals(machineId: number, isFail: boolean) {
+  const badgeEl = badgeElements.get(machineId)
+  if (badgeEl) {
+    badgeEl.style.setProperty(
+      '--gleam-col',
+      isFail ? 'rgba(244, 161, 60, 0.48)' : 'rgba(34, 224, 160, 0.44)',
+    )
+    badgeEl.classList.remove('is-gleam')
+    void badgeEl.offsetWidth
+    badgeEl.classList.add('is-gleam')
+    const prevTimer = gleamTimers.get(machineId)
+    if (prevTimer) clearTimeout(prevTimer)
+    gleamTimers.set(
+      machineId,
+      setTimeout(() => badgeEl.classList.remove('is-gleam'), 660),
+    )
+  }
+
+  const sideEl = sideCardElements.get(machineId)
+  if (sideEl) {
+    const cls = isFail ? 'pulse-fail' : 'pulse-pass'
+    sideEl.classList.remove('pulse-pass', 'pulse-fail')
+    void sideEl.offsetWidth
+    sideEl.classList.add(cls)
+    const prevTimer = sidePulseTimers.get(machineId)
+    if (prevTimer) clearTimeout(prevTimer)
+    sidePulseTimers.set(
+      machineId,
+      setTimeout(() => sideEl.classList.remove(cls), 560),
+    )
   }
 }
-const statusOption = computed(() => createDistributionOption(statusItems.value))
 
-// 用橙色柱状图展示各机器的频率不合格数量。
-const machineFailureOption = computed<EChartsOption>(() => ({
-  ...chartDefaults,
-  aria: { enabled: true, description: '各机器频率不合格数量。' },
-  grid: { left: 38, right: 14, top: 22, bottom: 29 },
-  tooltip: { ...chartDefaults.tooltip, trigger: 'axis', axisPointer: { type: 'shadow' } },
-  xAxis: {
-    type: 'category',
-    data: summary.value.machines.map((machine) => machine.name),
-    axisTick: { show: false },
-    axisLine: { lineStyle: { color: '#dfe8f3' } },
-    axisLabel: { color: '#71829a', interval: 0, margin: 12 },
+let twinEngine: OverviewTwinEngine | null = null
+let resizeObserver: ResizeObserver | null = null
+let warRoomResizeTimer: ReturnType<typeof setTimeout> | undefined
+
+function selectMachine(machineId: OverviewScope) {
+  selectedMachineId.value = machineId
+  twinEngine?.setSelectedMachine(machineId)
+}
+
+function handleScopeClick(target: OverviewScope) {
+  if (touring.value) setTouring(false)
+  selectMachine(target)
+}
+
+function handleHoverMachine(machineId: number | null) {
+  hoveredMachineId.value = machineId
+  twinEngine?.setHoveredMachine(machineId)
+}
+
+function handlePeriodChange(period: OverviewPeriod) {
+  if (selectedPeriod.value === period) return
+  selectedPeriod.value = period
+}
+
+function setTouring(active: boolean) {
+  touring.value = active
+  twinEngine?.setTouring(active)
+  if (!active && tourBarRef.value) {
+    tourBarRef.value.style.transform = 'scaleX(0)'
+  }
+}
+
+function toggleTouring() {
+  setTouring(!touring.value)
+}
+
+// 切换大屏展示态（同步兼容原生 Fullscreen API 与容器内全屏覆盖）。
+async function setWarRoom(active: boolean) {
+  warRoom.value = active
+  try {
+    if (active && stageRootRef.value?.requestFullscreen && !document.fullscreenElement) {
+      await stageRootRef.value.requestFullscreen()
+    } else if (!active && document.fullscreenElement && document.exitFullscreen) {
+      await document.exitFullscreen()
+    }
+  } catch {
+    // 桌面 WebView 禁止原生全屏时保留固定定位大屏覆盖态。
+  }
+
+  invalidateSideCardMetrics()
+  twinEngine?.resize()
+  if (warRoomResizeTimer) clearTimeout(warRoomResizeTimer)
+  warRoomResizeTimer = setTimeout(() => {
+    invalidateSideCardMetrics()
+    twinEngine?.resize()
+  }, 360)
+}
+
+function toggleWarRoom() {
+  void setWarRoom(!warRoom.value)
+}
+
+// 接收 3D 引擎单次锁频结果并同步累加演示统计、频率分布与异常播报。
+function handleCycleLocked(event: CycleLockedEvent) {
+  machineLiveHz[event.machineId] = event.frequencyHz
+  triggerMachineLockVisuals(event.machineId, event.isFail)
+
+  const delta = liveDelta[event.machineId]
+  if (delta) {
+    delta.cycle += 1
+    if (event.isFail) {
+      delta.fail += 1
+      const machineName =
+        OVERVIEW_DEMO_MACHINES.find((item) => item.machineId === event.machineId)?.name ??
+        `${event.machineId}号机`
+      const sideText = event.frequencyHz < 64 ? '偏低' : '偏高'
+      latestFailText.value = `${machineName} · ${event.frequencyHz.toFixed(1)} Hz ${sideText}`
+    } else {
+      delta.pass += 1
+    }
+    const hitBin = hzToFrequencyBinIndex(event.frequencyHz)
+    delta.extraBins[hitBin] += 1
+    liveDeltaVersion.value += 1
+    pulseEvent.value = { seq: ++pulseSequence, isFail: event.isFail, hitBinIndex: hitBin }
+  }
+}
+
+function handlePhotonArrived(isFail: boolean) {
+  pulseEvent.value = { seq: ++pulseSequence, isFail, hitBinIndex: null }
+}
+
+// 接收 3D 引擎逐帧锚点投影，使用整像素坐标更新吊牌与侧卡位置避免亚像素模糊。
+function handleFrameOverlay(overlay: TwinFrameOverlay) {
+  if (tourBarRef.value) {
+    tourBarRef.value.style.transform = `scaleX(${overlay.tourProgress.toFixed(4)})`
+  }
+
+  for (const machineFrame of overlay.machines) {
+    const id = machineFrame.machineId
+    if (machineStageKeys[id] !== machineFrame.stageKey) {
+      machineStageKeys[id] = machineFrame.stageKey
+      machineStageLabels[id] = machineFrame.stageLabel
+    }
+
+    const progEl = progFillElements.get(id)
+    if (progEl) {
+      progEl.style.transform = `scaleX(${machineFrame.progress.toFixed(4)})`
+    }
+
+    const badgeEl = badgeElements.get(id)
+    if (badgeEl) {
+      if (machineFrame.badgeVisible) {
+        badgeEl.style.display = 'inline-flex'
+        badgeEl.style.left = `${Math.round(machineFrame.badgeX)}px`
+        badgeEl.style.top = `${Math.round(machineFrame.badgeY)}px`
+      } else {
+        badgeEl.style.display = 'none'
+      }
+    }
+
+    const sideEl = sideCardElements.get(id)
+    const pinEl = sidePinElements.get(id)
+    if (sideEl && pinEl) {
+      if (machineFrame.sideVisible) {
+        sideEl.style.display = 'inline-flex'
+        let metrics = sideCardMetrics.get(id)
+        if (!metrics || metrics.height <= 0) {
+          metrics = {
+            pinX: pinEl.offsetLeft + Math.round(pinEl.offsetWidth * 0.5),
+            height: sideEl.offsetHeight,
+          }
+          sideCardMetrics.set(id, metrics)
+        }
+        sideEl.style.left = `${Math.round(machineFrame.sideX) - metrics.pinX}px`
+        sideEl.style.top = `${Math.round(machineFrame.sideY) - metrics.height}px`
+      } else {
+        sideEl.style.display = 'none'
+      }
+    }
+  }
+}
+
+// 快捷键支持：Space 巡屏、F 大屏、1/2/3/0 选机、Esc 退出聚焦或大屏。
+function handleKeydown(event: KeyboardEvent) {
+  if (isPagePaused.value) return
+  const target = event.target as HTMLElement | null
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return
+  const lowerKey = event.key.toLowerCase()
+  if (event.key === ' ' && target?.tagName !== 'BUTTON') {
+    event.preventDefault()
+    toggleTouring()
+  } else if (lowerKey === 'f') {
+    toggleWarRoom()
+  } else if (event.key === 'Escape') {
+    if (selectedMachineId.value !== null) {
+      if (touring.value) setTouring(false)
+      selectMachine(null)
+    } else if (warRoom.value) {
+      void setWarRoom(false)
+    }
+  } else if (event.key === '1' || event.key === '2' || event.key === '3') {
+    if (touring.value) setTouring(false)
+    selectMachine(Number(event.key))
+  } else if (event.key === '0') {
+    if (touring.value) setTouring(false)
+    selectMachine(null)
+  }
+}
+
+function handleFullscreenChange() {
+  if (!document.fullscreenElement && warRoom.value) {
+    warRoom.value = false
+    invalidateSideCardMetrics()
+    twinEngine?.resize()
+  }
+}
+
+watch(summary, (nextSummary) => {
+  twinEngine?.updateSummary(nextSummary)
+})
+
+watch(
+  () => [machineEnabled[1], machineEnabled[2], machineEnabled[3]] as const,
+  ([m1, m2, m3]) => {
+    twinEngine?.setMachineEnabled(1, m1)
+    twinEngine?.setMachineEnabled(2, m2)
+    twinEngine?.setMachineEnabled(3, m3)
   },
-  yAxis: {
-    type: 'value',
-    minInterval: 1,
-    splitNumber: 4,
-    axisLabel: { color: '#71829a' },
-    splitLine: { lineStyle: { color: '#edf2f8', type: 'dashed' } },
-  },
-  series: [
-    {
-      name: '频率不合格',
-      type: 'bar',
-      barMaxWidth: 28,
-      label: { show: true, position: 'top', color: '#31445f', fontWeight: 600 },
-      itemStyle: {
-        borderRadius: [4, 4, 0, 0],
-        color: {
-          type: 'linear',
-          x: 0,
-          y: 0,
-          x2: 0,
-          y2: 1,
-          colorStops: [
-            { offset: 0, color: '#fb9c46' },
-            { offset: 1, color: '#ffd3a3' },
-          ],
-        },
+)
+
+onMounted(() => {
+  window.addEventListener('keydown', handleKeydown)
+  document.addEventListener('fullscreenchange', handleFullscreenChange)
+
+  const container = webglContainerRef.value
+  if (container) {
+    twinEngine = createOverviewTwinEngine(container, summary.value, {
+      onSelectMachine: (machineId) => selectMachine(machineId),
+      onHoverMachine: (machineId) => {
+        hoveredMachineId.value = machineId
       },
-      data: summary.value.machines.map((machine) => machine.failedBeltCount),
-    },
-  ],
-}))
+      onTourChange: (active) => {
+        touring.value = active
+      },
+      onCycleLocked: handleCycleLocked,
+      onPhotonArrived: handlePhotonArrived,
+      onFrameOverlay: handleFrameOverlay,
+    })
+
+    if (twinEngine) {
+      engineReady.value = true
+      if (typeof ResizeObserver !== 'undefined') {
+        resizeObserver = new ResizeObserver(() => {
+          invalidateSideCardMetrics()
+          twinEngine?.resize()
+        })
+        resizeObserver.observe(container)
+      }
+    } else {
+      webglUnavailable.value = true
+      engineReady.value = true
+    }
+  }
+})
+
+// 离开总览页（KeepAlive 缓存）时立即暂停 3D 与 2D 动画循环，释放 GPU 算力。
+onDeactivated(() => {
+  isPagePaused.value = true
+  if (warRoom.value) warRoom.value = false
+  twinEngine?.pause()
+})
+
+onActivated(() => {
+  isPagePaused.value = false
+  invalidateSideCardMetrics()
+  twinEngine?.resume()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleKeydown)
+  document.removeEventListener('fullscreenchange', handleFullscreenChange)
+  resizeObserver?.disconnect()
+  resizeObserver = null
+  if (warRoomResizeTimer) clearTimeout(warRoomResizeTimer)
+  gleamTimers.forEach((timer) => clearTimeout(timer))
+  sidePulseTimers.forEach((timer) => clearTimeout(timer))
+  twinEngine?.dispose()
+  twinEngine = null
+})
 </script>
 
 <template>
-  <section class="overview-page" aria-label="检测数据总览">
-    <div class="overview-toolbar">
-      <div class="overview-description">
-        <ElTag class="demo-tag" size="small" effect="light" disable-transitions>演示数据</ElTag>
-      </div>
-      <div class="overview-period-controls">
-        <ElSegmented v-model="selectedPeriod" :options="periodOptions" aria-label="统计时间范围" />
-        <span class="overview-date"
-          ><ElIcon><Calendar /></ElIcon>{{ dateRangeLabel }}</span
+  <section
+    ref="stageRootRef"
+    class="overview-stage"
+    :class="{ 'is-war-room': warRoom, 'is-touring': touring }"
+    aria-label="检测数据总览"
+  >
+    <div ref="tourBarRef" class="tour-bar" aria-hidden="true" />
+
+    <!-- Three.js 全视口暗棚 3D 舞台。 -->
+    <div ref="webglContainerRef" class="webgl-container" />
+
+    <div v-if="!engineReady" class="engine-loading">
+      <div class="loader-ring" />
+      <span>正在加载 3D 空间数据总览…</span>
+    </div>
+
+    <!-- 跟随 3 台 3D 机台相机正上方的状态吊牌与右上角宽矩阵数据区。 -->
+    <div v-if="!webglUnavailable" class="world-badges">
+      <template v-for="machine in machineOverlayModels" :key="machine.machineId">
+        <button
+          :ref="(el) => bindBadgeEl(machine.machineId, el)"
+          type="button"
+          class="m-badge"
+          :class="[
+            machine.stageClass,
+            {
+              'is-warn': machine.isWarn,
+              'is-selected': machine.isSelected,
+              'is-dimmed': machine.isDimmed,
+              'is-hovered': machine.isHovered,
+            },
+          ]"
+          :data-badge-id="machine.machineId"
+          @click.stop="
+            handleScopeClick(selectedMachineId === machine.machineId ? null : machine.machineId)
+          "
+          @pointerenter="handleHoverMachine(machine.machineId)"
+          @pointerleave="handleHoverMachine(null)"
         >
-      </div>
+          <span class="m-card">
+            <span class="m-card-row">
+              <span class="m-led-wrap">
+                <i class="m-badge-led" aria-hidden="true" />
+                <i class="m-led-radar" aria-hidden="true" />
+              </span>
+              <span class="m-code">{{ machine.code }}</span>
+              <span class="m-badge-name">{{ machine.name }}</span>
+              <span class="m-stage-pill">{{ machine.stageLabel }}</span>
+              <span class="m-eq" aria-hidden="true"><i /><i /><i /></span>
+            </span>
+            <span class="m-prog-track">
+              <span :ref="(el) => bindProgFillEl(machine.machineId, el)" class="m-prog-fill" />
+            </span>
+          </span>
+          <span class="m-stem" aria-hidden="true">
+            <i class="m-stem-line" />
+            <i class="m-stem-bead" />
+            <i class="m-stem-anchor" />
+          </span>
+        </button>
+
+        <button
+          :ref="(el) => bindSideCardEl(machine.machineId, el)"
+          type="button"
+          class="m-side-card"
+          :class="{
+            'is-warn': machine.isWarn,
+            'is-standby': !machine.enabled,
+            'is-selected': machine.isSelected,
+            'is-dimmed': machine.isDimmed,
+            'is-hovered': machine.isHovered,
+          }"
+          :data-side-id="machine.machineId"
+          @click.stop="
+            handleScopeClick(selectedMachineId === machine.machineId ? null : machine.machineId)
+          "
+          @pointerenter="handleHoverMachine(machine.machineId)"
+          @pointerleave="handleHoverMachine(null)"
+        >
+          <span class="ms-body">
+            <span class="ms-head">
+              <span class="ms-head-left">
+                <i class="ms-dot" aria-hidden="true" />
+                <span class="ms-period-txt">{{ machine.periodLabel }}</span>
+                <span class="ms-hz-val">{{ machine.liveHzText }}</span>
+              </span>
+              <span class="ms-head-right">
+                <span class="ms-bar-track">
+                  <span
+                    class="ms-bar-fill"
+                    :style="{ width: `${machine.barWidthPct.toFixed(1)}%` }"
+                  />
+                </span>
+                <strong class="ms-yield-val">{{ machine.yieldText }}</strong>
+              </span>
+            </span>
+            <span class="ms-divider" aria-hidden="true" />
+            <span class="ms-matrix">
+              <span class="ms-cell">
+                <span>检测</span>
+                <strong class="ms-total-val">{{ machine.totalText }}</strong>
+              </span>
+              <span class="ms-cell is-pass">
+                <span>合格</span>
+                <strong class="ms-pass-val">{{ machine.passText }}</strong>
+              </span>
+              <span class="ms-cell is-fail">
+                <span>不合格</span>
+                <strong class="ms-fail-val">{{ machine.failText }}</strong>
+              </span>
+            </span>
+          </span>
+          <span
+            :ref="(el) => bindSidePinEl(machine.machineId, el)"
+            class="ms-pin"
+            aria-hidden="true"
+          >
+            <i class="ms-pin-line" />
+            <i class="ms-pin-dot" />
+          </span>
+        </button>
+      </template>
     </div>
 
-    <!-- 四项指标展示检测总数、频率判定数量和合格率。 -->
-    <div class="overview-metrics" aria-live="polite" aria-atomic="true">
-      <article class="overview-metric metric-cycles" data-metric="cycles">
-        <div class="metric-main">
-          <span class="metric-icon"
-            ><ElIcon><Coin /></ElIcon
-          ></span>
-          <div>
-            <h2>检测总数</h2>
-            <p class="metric-number">
-              {{ numberFormatter.format(summary.cycleCount) }}
-            </p>
-          </div>
+    <!-- 上半区：轻磨砂悬浮控制条 + 无边框三联精密光学数据总览屏。 -->
+    <section class="upper-deck-layer" aria-label="数据总览面板">
+      <div class="control-row">
+        <div class="glass-capsule top-left-hud">
+          <span class="demo-tag">演示数据</span>
+          <span class="hud-divider" aria-hidden="true" />
+          <button
+            type="button"
+            class="scope-btn"
+            :class="{ active: selectedMachineId === null }"
+            data-focus="all"
+            @click="handleScopeClick(null)"
+          >
+            全产线
+          </button>
+          <button
+            v-for="machine in machineOverlayModels"
+            :key="machine.machineId"
+            type="button"
+            class="scope-btn"
+            :class="{
+              active: selectedMachineId === machine.machineId,
+              'is-warn': machine.isWarn,
+              'is-standby': !machine.enabled,
+            }"
+            :data-focus="machine.machineId"
+            @click="handleScopeClick(machine.machineId)"
+          >
+            <i class="scope-dot" aria-hidden="true" />{{ machine.name }}
+          </button>
+          <span class="hud-divider" aria-hidden="true" />
+          <span class="hud-date">{{ dateRangeLabel }}</span>
         </div>
-        <svg class="metric-wave" viewBox="0 0 160 64" aria-hidden="true">
-          <path d="M0 55 C24 57 24 33 50 36 S87 50 108 26 S138 9 160 12 V64 H0Z" />
-        </svg>
-      </article>
-      <article class="overview-metric metric-passed" data-metric="passed">
-        <div class="metric-main">
-          <span class="metric-icon"
-            ><ElIcon><CircleCheckFilled /></ElIcon
-          ></span>
-          <div>
-            <h2>频率合格</h2>
-            <p class="metric-number">
-              {{ numberFormatter.format(summary.passedBeltCount) }}
-            </p>
-          </div>
-        </div>
-        <svg class="metric-wave" viewBox="0 0 160 64" aria-hidden="true">
-          <path d="M0 55 C24 57 24 33 50 36 S87 50 108 26 S138 9 160 12 V64 H0Z" />
-        </svg>
-      </article>
-      <article class="overview-metric metric-failed" data-metric="failed">
-        <div class="metric-main">
-          <span class="metric-icon"
-            ><ElIcon><WarningFilled /></ElIcon
-          ></span>
-          <div>
-            <h2>频率不合格</h2>
-            <p class="metric-number">
-              {{ numberFormatter.format(summary.failedBeltCount) }}
-            </p>
-          </div>
-        </div>
-        <svg class="metric-wave" viewBox="0 0 160 64" aria-hidden="true">
-          <path d="M0 55 C24 57 24 33 50 36 S87 50 108 26 S138 9 160 12 V64 H0Z" />
-        </svg>
-      </article>
-      <article class="overview-metric metric-rate" data-metric="rate">
-        <div class="metric-main">
-          <span class="metric-icon"
-            ><ElIcon><PieChart /></ElIcon
-          ></span>
-          <div>
-            <h2>频率合格率</h2>
-            <p class="metric-number">
-              {{ summary.passRate === null ? '—' : summary.passRate.toFixed(1)
-              }}<span v-if="summary.passRate !== null">%</span>
-            </p>
-          </div>
-        </div>
-        <svg class="metric-wave" viewBox="0 0 160 64" aria-hidden="true">
-          <path d="M0 55 C24 57 24 33 50 36 S87 50 108 26 S138 9 160 12 V64 H0Z" />
-        </svg>
-      </article>
-    </div>
 
-    <!-- 趋势和状态分布共用当前时间范围的汇总结果。 -->
-    <div class="overview-charts">
-      <article class="overview-panel">
-        <header class="overview-panel-heading">
-          <div>
-            <h2>检测量趋势</h2>
-          </div>
-          <span class="chart-badge">{{ aggregationLabel }}</span>
-        </header>
-        <OverviewChart
-          :option="trendOption"
-          :label="`检测量趋势，检测总数 ${summary.cycleCount}，${aggregationLabel}`"
-        />
-      </article>
-      <article class="overview-panel">
-        <header class="overview-panel-heading">
-          <div>
-            <h2>频率状态分布</h2>
-          </div>
-        </header>
-        <div class="distribution-layout">
-          <div class="distribution-donut">
-            <OverviewChart
-              v-if="summary.judgedBeltCount"
-              :option="statusOption"
-              label="频率合格与不合格皮带数量及占比"
+        <div class="glass-capsule top-right-hud">
+          <div class="period-switch" role="tablist" aria-label="统计周期">
+            <span
+              class="period-thumb"
+              :style="{ transform: `translateX(${periodThumbIndex * 100}%)` }"
+              aria-hidden="true"
             />
-            <div v-else class="empty-donut" />
-            <div class="donut-center">
-              <strong>{{ numberFormatter.format(summary.judgedBeltCount) }}</strong
-              ><span>已判定</span>
-            </div>
+            <button
+              v-for="option in periodOptions"
+              :key="option.value"
+              type="button"
+              role="tab"
+              class="period-btn"
+              :class="{ active: selectedPeriod === option.value }"
+              :aria-selected="selectedPeriod === option.value"
+              :data-period="option.value"
+              @click="handlePeriodChange(option.value)"
+            >
+              {{ option.label }}
+            </button>
           </div>
-          <ul class="distribution-legend" aria-label="频率状态数量和占比">
-            <li v-for="item in statusItems" :key="item.name">
-              <span class="legend-label"
-                ><i :style="{ background: item.color }" />{{ item.name }}</span
-              ><strong>{{ numberFormatter.format(item.count) }}</strong
-              ><span>{{ formatShare(item.count, summary.judgedBeltCount) }}</span>
-            </li>
-          </ul>
-        </div>
-        <p class="distribution-note">
-          未判定
-          <strong>{{ numberFormatter.format(summary.unjudgedBeltCount) }}</strong>
-        </p>
-      </article>
 
-      <!-- 机器图表分别展示检测总数和频率不合格数量。 -->
-      <article class="overview-panel overview-machine-panel">
-        <header class="overview-panel-heading">
-          <div>
-            <h2>各机器检测量对比</h2>
-          </div>
-        </header>
-        <OverviewChart :option="machineVolumeOption" label="各机器检测数量对比" />
-      </article>
-      <article class="overview-panel overview-machine-panel">
-        <header class="overview-panel-heading">
-          <div>
-            <h2>各机器频率不合格分布</h2>
-          </div>
-        </header>
-        <OverviewChart :option="machineFailureOption" label="各机器频率不合格数量" />
-      </article>
-    </div>
+          <button
+            type="button"
+            class="ctrl-btn"
+            :class="{ active: touring }"
+            data-control="tour"
+            :aria-pressed="touring"
+            @click="toggleTouring"
+          >
+            <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+              <path
+                :d="
+                  touring
+                    ? 'M4.5 3.2h2.6v9.6H4.5V3.2Zm4.4 0h2.6v9.6H8.9V3.2Z'
+                    : 'M4.2 3.1a.7.7 0 0 1 1.05-.6l7.5 4.9a.7.7 0 0 1 0 1.2l-7.5 4.9A.7.7 0 0 1 4.2 12.9V3.1Z'
+                "
+              />
+            </svg>
+            <span>{{ touring ? '巡屏中' : '巡屏' }}</span>
+          </button>
+
+          <button
+            type="button"
+            class="ctrl-btn"
+            :class="{ active: warRoom }"
+            data-control="warroom"
+            :aria-pressed="warRoom"
+            @click="toggleWarRoom"
+          >
+            <svg
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              aria-hidden="true"
+            >
+              <path
+                d="M2.5 6V3.5a1 1 0 0 1 1-1H6M10 2.5h2.5a1 1 0 0 1 1 1V6M13.5 10v2.5a1 1 0 0 1-1 1H10M6 13.5H3.5a1 1 0 0 1-1-1V10"
+              />
+            </svg>
+            <span>{{ warRoom ? '退出大屏' : '大屏' }}</span>
+          </button>
+        </div>
+      </div>
+
+      <OverviewUpperDeck
+        :summary="summary"
+        :period="selectedPeriod"
+        :selected-machine-id="selectedMachineId"
+        :machine-live-hz="machineLiveHz"
+        :machine-enabled="machineEnabled"
+        :latest-fail-text="latestFailText"
+        :pulse-event="pulseEvent"
+        :paused="isPagePaused"
+        @select-machine="handleScopeClick"
+        @hover-machine="handleHoverMachine"
+      />
+    </section>
   </section>
 </template>
 
 <style scoped>
-/* 总览沿用工作站浅色主题，使用蓝色光晕衔接卡片区域。 */
-.overview-page {
-  --overview-blue: #3283f5;
-  --overview-ink: #203555;
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-  min-width: 0;
-  background: radial-gradient(ellipse at 60% 0, #e8f1ff80, transparent 60%);
-}
-.overview-toolbar,
-.overview-description,
-.overview-period-controls {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-.overview-toolbar {
-  justify-content: space-between;
-  flex-wrap: wrap;
-  margin-bottom: 2px;
-}
-.overview-description {
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.demo-tag {
-  --el-tag-text-color: #5479b2;
-  --el-tag-bg-color: #edf4ff;
-  --el-tag-border-color: #dbe8fc;
-  font-size: 10px;
-}
-.overview-period-controls {
-  flex-wrap: wrap;
-  gap: 10px;
-}
-.overview-period-controls :deep(.el-segmented) {
-  --el-segmented-bg-color: #fff;
-  --el-segmented-item-selected-bg-color: var(--overview-blue);
-  --el-segmented-padding: 4px;
-  border: 1px solid #e5edf8;
-  border-radius: 10px;
-  box-shadow: 0 3px 10px #2a59800a;
-}
-.overview-period-controls :deep(.el-segmented__item) {
-  min-width: 64px;
-  min-height: 30px;
-  font-size: 12px;
-}
-.overview-date {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 11px 14px;
-  border: 1px solid #e5edf8;
-  border-radius: 10px;
-  background: #fff;
-  font-size: 12px;
-  color: #496185;
-  white-space: nowrap;
-}
-.overview-date .el-icon {
-  font-size: 16px;
-  color: #7290bc;
-}
+/* 暗棚空间数字孪生专属局部配色令牌（中文正文字体服从 Vue 全局 --el-font-family）。 */
+.overview-stage {
+  --ov-font-mono:
+    'JetBrains Mono', 'SFMono-Regular', 'SF Mono', Consolas, 'Liberation Mono', monospace;
+  --ov-studio-bg: #070b13;
+  --ov-glass-bg-strong: #19263c;
+  --ov-badge-bg: #121d30;
+  --ov-glass-border: #253754;
+  --ov-glass-outer-ring: #253754;
+  --ov-ink-1: #f2f8ff;
+  --ov-ink-2: #b8cce6;
+  --ov-ink-3: #7e95b2;
+  --ov-ink-4: #526782;
+  --ov-accent: #62c6f7;
+  --ov-cyan: #8aeaff;
+  --ov-emerald: #30e0a4;
+  --ov-emerald-ink: #64f4c4;
+  --ov-amber: #f4a13c;
+  --ov-amber-ink: #ffc470;
+  --ov-pill-bg: #182438;
+  --ov-pill-hover: #21314b;
+  --ov-pill-active-bg: #1b3656;
+  --ov-pill-active-border: #4384bc;
+  --ov-pill-active-ink: #eefaff;
+  --ov-ease-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ov-ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
 
-/* 指标使用统一数字比例、语义颜色和低对比度装饰曲线。 */
-.overview-metrics {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 14px;
-}
-.overview-metric {
-  --metric-color: #3283f5;
-  --metric-background: #edf4ff;
   position: relative;
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
   overflow: hidden;
-  min-width: 0;
-  padding: 25px 20px 21px;
-  border: 1px solid #e6edf7;
-  border-radius: 13px;
-  background: linear-gradient(135deg, #fff 65%, var(--metric-background));
-  box-shadow: 0 5px 20px #335b9210;
-  transition:
-    transform 180ms ease,
-    box-shadow 180ms ease;
-}
-.overview-metric:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 8px 24px #335b9218;
-}
-.metric-passed {
-  --metric-color: #35b889;
-  --metric-background: #edfaf4;
-}
-.metric-failed {
-  --metric-color: #f5a13f;
-  --metric-background: #fff6eb;
-}
-.metric-rate {
-  --metric-color: #9475ee;
-  --metric-background: #f3efff;
-}
-.metric-main {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  gap: 15px;
-}
-.metric-icon {
-  display: grid;
-  flex: none;
-  width: 56px;
-  height: 56px;
-  place-items: center;
-  border-radius: 50%;
-  background: var(--metric-background);
-  color: var(--metric-color);
-  font-size: 30px;
-  box-shadow: inset 0 0 0 5px #ffffff55;
-}
-.metric-main h2 {
-  color: #506580;
-  font-size: 12px;
-  font-weight: 500;
-  margin-bottom: 8px;
-}
-.metric-number {
-  font-family: 'Segoe UI', 'Microsoft YaHei', sans-serif;
-  font-size: clamp(25px, 2.45vw, 38px);
-  font-weight: 650;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: -1px;
-  color: var(--overview-ink);
-  line-height: 1.1;
-  white-space: nowrap;
-}
-.metric-number span {
-  margin-left: 7px;
-  font-size: 13px;
-  font-weight: 400;
-  letter-spacing: 0;
-}
-.metric-rate .metric-number span {
-  font-size: 23px;
-  font-weight: 600;
-  margin-left: 3px;
-}
-.metric-wave {
-  position: absolute;
-  width: 140px;
-  height: 56px;
-  right: -1px;
-  bottom: 0;
-  color: var(--metric-color);
-  opacity: 0.075;
-  pointer-events: none;
-}
-.metric-wave path {
-  fill: currentColor;
-  stroke: currentColor;
-  stroke-width: 1.5px;
+  background: var(--ov-studio-bg);
+  color: var(--ov-ink-1);
+  font-family: var(--el-font-family);
+  -webkit-font-smoothing: antialiased;
 }
 
-/* 四个图表按检测规模和结果分布形成两列布局。 */
-.overview-charts {
-  display: grid;
-  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
-  gap: 16px;
-}
-.overview-panel {
-  min-width: 0;
-  padding: 20px 21px 14px;
-  border: 1px solid #e6edf7;
-  border-radius: 13px;
-  background: #fff;
-  box-shadow: 0 5px 20px #335b920a;
-}
-.overview-panel-heading {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 12px;
-}
-.overview-panel-heading h2 {
-  font-size: 16px;
-  font-weight: 650;
-  color: var(--overview-ink);
-  line-height: 1.4;
-}
-.chart-badge {
-  padding: 5px 9px;
-  border-radius: 6px;
-  background: #edf4ff;
-  color: #5685c9;
-  font-size: 10px;
-  white-space: nowrap;
+.overview-stage.is-war-room {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  height: 100dvh;
 }
 
-/* 环形图中心与分类列表直接展示数量和占比。 */
-.distribution-layout {
-  display: grid;
-  grid-template-columns: minmax(135px, 1fr) minmax(150px, 1fr);
-  align-items: center;
-  gap: 14px;
-  min-height: 213px;
-}
-.distribution-donut {
-  position: relative;
-  min-width: 0;
-}
-.distribution-donut :deep(.overview-chart) {
-  height: 200px;
-}
-.donut-center {
+.webgl-container {
   position: absolute;
   inset: 0;
+  cursor: grab;
+}
+
+.webgl-container:active {
+  cursor: grabbing;
+}
+
+.webgl-container :deep(canvas) {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.engine-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 12px;
+  background: var(--ov-studio-bg);
+  color: var(--ov-ink-2);
+  font-size: 13px;
+}
+
+.loader-ring {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 2.5px solid rgba(98, 198, 247, 0.18);
+  border-top-color: var(--ov-accent);
+  animation: ovSpin 0.9s linear infinite;
+}
+
+@keyframes ovSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* 巡屏顶部进度光丝。 */
+.tour-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 2px;
+  z-index: 35;
+  transform-origin: left center;
+  transform: scaleX(0);
+  background: linear-gradient(90deg, rgba(55, 109, 202, 0.3), var(--ov-accent) 75%, var(--ov-cyan));
+  box-shadow: 0 0 12px rgba(98, 198, 247, 0.65);
+  opacity: 0;
   pointer-events: none;
+  transition: opacity 200ms ease;
 }
-.donut-center strong {
-  font-size: clamp(21px, 2vw, 29px);
-  font-weight: 650;
-  font-variant-numeric: tabular-nums;
-  color: var(--overview-ink);
+
+.overview-stage.is-touring .tour-bar {
+  opacity: 1;
 }
-.donut-center span {
-  font-size: 10px;
-  color: #8694aa;
-}
-.distribution-legend {
+
+/* 上半区：无边界渐隐天幕 + 轻磨砂控制条 + 三联无框光学面板。 */
+.upper-deck-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 12;
+  pointer-events: none;
+  padding: 12px 20px 0;
   display: flex;
   flex-direction: column;
-  gap: 24px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
+  gap: 10px;
 }
-.distribution-legend li {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto 48px;
-  align-items: center;
-  gap: 8px;
-  font-size: 11px;
-  color: #647898;
-  font-variant-numeric: tabular-nums;
+
+.upper-deck-layer::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: -44px;
+  z-index: -1;
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    rgba(7, 11, 19, 0.86) 0%,
+    rgba(7, 11, 19, 0.62) 68%,
+    rgba(7, 11, 19, 0) 100%
+  );
 }
-.distribution-legend li > span:last-child {
-  text-align: right;
-}
-.distribution-legend strong {
-  color: #31445f;
-  font-weight: 600;
-}
-.legend-label {
+
+.control-row {
   display: flex;
   align-items: center;
-  gap: 7px;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.glass-capsule {
+  position: relative;
+  pointer-events: auto;
+  border-radius: 11px;
+  background: rgba(15, 24, 40, 0.56);
+  backdrop-filter: blur(14px) saturate(1.2);
+  -webkit-backdrop-filter: blur(14px) saturate(1.2);
+  border: 1px solid rgba(130, 202, 255, 0.14);
+  box-shadow: 0 8px 24px -8px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+}
+
+.top-left-hud,
+.top-right-hud {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+}
+
+.demo-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: rgba(98, 198, 247, 0.14);
+  border: 1px solid rgba(114, 214, 255, 0.28);
+  color: #a9e3ff;
+  font-size: 11px;
+  font-weight: 600;
   white-space: nowrap;
 }
-.legend-label i {
+
+.scope-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ov-ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 160ms ease,
+    color 160ms ease,
+    border-color 160ms ease;
+}
+
+.scope-btn:hover {
+  background: var(--ov-pill-hover);
+  color: var(--ov-ink-1);
+}
+
+.scope-btn.active {
+  background: var(--ov-pill-active-bg);
+  border-color: var(--ov-pill-active-border);
+  color: var(--ov-pill-active-ink);
+  font-weight: 650;
+}
+
+.scope-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ov-emerald);
+}
+
+.scope-btn.is-warn .scope-dot {
+  background: var(--ov-amber);
+}
+
+.scope-btn.is-standby .scope-dot {
+  background: #6f85a3;
+}
+
+.hud-divider {
+  width: 1px;
+  height: 14px;
+  background: var(--ov-glass-outer-ring);
+}
+
+.hud-date {
+  font-family: var(--ov-font-mono);
+  font-size: 11.5px;
+  color: var(--ov-ink-3);
+  padding: 0 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.period-switch {
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: repeat(3, 1fr);
+  padding: 2px;
+  border-radius: 7px;
+  background: rgba(132, 204, 255, 0.09);
+}
+
+.period-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: calc((100% - 4px) / 3);
+  height: calc(100% - 4px);
+  border-radius: 5px;
+  background: var(--ov-glass-bg-strong);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  transition: transform 260ms var(--ov-ease-spring);
+  pointer-events: none;
+}
+
+.period-btn {
+  position: relative;
+  z-index: 1;
+  min-width: 44px;
+  height: 22px;
+  border: 0;
+  background: transparent;
+  color: var(--ov-ink-3);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.period-btn.active {
+  color: #ffffff;
+  font-weight: 650;
+}
+
+.ctrl-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: rgba(132, 204, 255, 0.09);
+  color: var(--ov-ink-2);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease;
+}
+
+.ctrl-btn:hover {
+  background: var(--ov-pill-hover);
+  color: var(--ov-ink-1);
+}
+
+.ctrl-btn.active {
+  background: var(--ov-pill-active-bg);
+  border-color: var(--ov-pill-active-border);
+  color: var(--ov-pill-active-ink);
+  font-weight: 600;
+}
+
+.ctrl-btn svg {
+  width: 12.5px;
+  height: 12.5px;
   flex: none;
+}
+
+/* ==================== 3D 空间投影吊牌与机台右上角无边框数据区 ==================== */
+.world-badges {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.m-badge {
+  --stem-col: rgba(98, 220, 255, 0.86);
+  --gleam-col: rgba(34, 224, 160, 0.42);
+  --stem-rise: -22px;
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform: translate(-50%, -100%);
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  pointer-events: none;
+  user-select: none;
+  white-space: nowrap;
+  transition: opacity 240ms ease;
+}
+
+.m-badge.stage-idle {
+  --stem-col: rgba(124, 170, 214, 0.48);
+}
+
+.m-badge.stage-standby {
+  --stem-col: rgba(110, 134, 164, 0.36);
+}
+
+.m-badge.stage-scanning {
+  --stem-col: rgba(98, 220, 255, 0.86);
+}
+
+.m-badge.stage-pass {
+  --stem-col: rgba(48, 224, 164, 0.88);
+  --gleam-col: rgba(34, 224, 160, 0.42);
+}
+
+.m-badge.stage-fail,
+.m-badge.is-warn {
+  --stem-col: rgba(255, 174, 68, 0.9);
+  --gleam-col: rgba(244, 161, 60, 0.46);
+}
+
+.m-card {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  padding: 5px 10px 6px 8px;
+  border-radius: 10px;
+  background: var(--ov-badge-bg);
+  border: 1px solid var(--ov-glass-border);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.44);
+  overflow: hidden;
+  pointer-events: auto;
+  transition:
+    border-color 180ms ease,
+    box-shadow 200ms ease,
+    transform 200ms var(--ov-ease-expo);
+}
+
+.m-card::after {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  background: linear-gradient(112deg, transparent 20%, var(--gleam-col) 50%, transparent 80%);
+  transform: translateX(-135%);
+  pointer-events: none;
+  opacity: 0;
+}
+
+.m-badge.is-gleam .m-card::after {
+  opacity: 1;
+  animation: badgeGleamSweep 620ms var(--ov-ease-expo) forwards;
+}
+
+@keyframes badgeGleamSweep {
+  0% {
+    transform: translateX(-135%);
+    opacity: 0.95;
+  }
+  100% {
+    transform: translateX(135%);
+    opacity: 0;
+  }
+}
+
+.m-badge:hover .m-card,
+.m-badge.is-hovered .m-card {
+  transform: translateY(-1.5px);
+  border-color: var(--ov-accent);
+  box-shadow:
+    0 0 0 1px var(--ov-accent),
+    0 10px 24px rgba(0, 0, 0, 0.5);
+}
+
+.m-badge.is-selected .m-card {
+  border-color: var(--ov-accent);
+  box-shadow:
+    0 0 0 1.5px var(--ov-accent),
+    0 12px 26px rgba(24, 96, 178, 0.35);
+}
+
+.m-badge.is-dimmed {
+  opacity: 0.28;
+}
+
+.m-badge.is-dimmed:hover {
+  opacity: 0.92;
+}
+
+.m-card-row {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.m-led-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 10px;
+  height: 10px;
+  flex: none;
+}
+
+.m-badge-led {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: var(--ov-emerald);
+  box-shadow: 0 0 7px rgba(48, 224, 164, 0.72);
+}
+
+.m-badge.stage-idle .m-badge-led,
+.m-badge.stage-standby .m-badge-led {
+  background: #6f85a3;
+  box-shadow: none;
+}
+
+.m-badge.stage-scanning .m-badge-led {
+  background: var(--ov-cyan);
+  box-shadow: 0 0 8px rgba(138, 234, 255, 0.82);
+}
+
+.m-badge.is-warn .m-badge-led,
+.m-badge.stage-fail .m-badge-led {
+  background: var(--ov-amber);
+  box-shadow: 0 0 9px rgba(244, 161, 60, 0.88);
+  animation: ovBreathe 1.8s ease-in-out infinite;
+}
+
+.m-led-radar {
+  position: absolute;
+  inset: 1.5px;
+  border-radius: 50%;
+  border: 1.2px solid var(--ov-amber);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.m-badge.is-warn .m-led-radar,
+.m-badge.stage-fail .m-led-radar {
+  animation: ledRadar 2.1s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@keyframes ledRadar {
+  0% {
+    transform: scale(1);
+    opacity: 0.78;
+  }
+  75%,
+  100% {
+    transform: scale(2.85);
+    opacity: 0;
+  }
+}
+
+@keyframes ovBreathe {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.84);
+  }
+}
+
+.m-code {
+  padding: 0.5px 4px;
+  border-radius: 4px;
+  background: var(--ov-pill-bg);
+  border: 1px solid var(--ov-glass-outer-ring);
+  font-family: var(--ov-font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 14px;
+  color: var(--ov-ink-2);
+}
+
+.m-badge-name {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--ov-ink-1);
+}
+
+.m-stage-pill {
+  padding: 0.5px 5.5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 14px;
+  border: 1px solid transparent;
+}
+
+.m-badge.stage-idle .m-stage-pill,
+.m-badge.stage-standby .m-stage-pill {
+  background: rgba(100, 128, 166, 0.16);
+  border-color: rgba(100, 128, 166, 0.28);
+  color: var(--ov-ink-2);
+}
+
+.m-badge.stage-scanning .m-stage-pill {
+  background: rgba(21, 148, 212, 0.18);
+  border-color: rgba(98, 220, 255, 0.32);
+  color: #84ecff;
+}
+
+.m-badge.stage-pass .m-stage-pill {
+  background: rgba(48, 224, 164, 0.15);
+  border-color: rgba(48, 224, 164, 0.32);
+  color: var(--ov-emerald-ink);
+}
+
+.m-badge.stage-fail .m-stage-pill {
+  background: rgba(244, 161, 60, 0.18);
+  border-color: rgba(244, 161, 60, 0.36);
+  color: var(--ov-amber-ink);
+}
+
+.m-eq {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 1.5px;
+  width: 9px;
+  height: 10px;
+  flex: none;
+}
+
+.m-eq i {
+  display: block;
+  width: 2px;
+  height: 10px;
+  border-radius: 1.5px;
+  background: var(--ov-cyan);
+  transform-origin: bottom center;
+  transform: scaleY(0.24);
+  opacity: 0.46;
+  transition:
+    transform 220ms ease,
+    background-color 200ms ease,
+    opacity 200ms ease;
+}
+
+.m-badge.stage-standby .m-eq i {
+  background: #6f85a3;
+  opacity: 0.32;
+}
+
+.m-badge.stage-scanning .m-eq i {
+  opacity: 0.92;
+  background: var(--ov-cyan);
+}
+
+.m-badge.stage-scanning.is-warn .m-eq i {
+  background: var(--ov-amber);
+}
+
+.m-badge.stage-scanning .m-eq i:nth-child(1) {
+  animation: eqWaveA 0.72s ease-in-out infinite;
+}
+
+.m-badge.stage-scanning .m-eq i:nth-child(2) {
+  animation: eqWaveB 0.58s ease-in-out infinite;
+}
+
+.m-badge.stage-scanning .m-eq i:nth-child(3) {
+  animation: eqWaveC 0.84s ease-in-out infinite;
+}
+
+.m-badge.stage-pass .m-eq i {
+  opacity: 0.88;
+  background: var(--ov-emerald);
+}
+
+.m-badge.stage-fail .m-eq i {
+  opacity: 0.92;
+  background: var(--ov-amber);
+}
+
+.m-badge.stage-pass .m-eq i:nth-child(1),
+.m-badge.stage-fail .m-eq i:nth-child(1) {
+  transform: scaleY(0.56);
+}
+
+.m-badge.stage-pass .m-eq i:nth-child(2),
+.m-badge.stage-fail .m-eq i:nth-child(2) {
+  transform: scaleY(0.9);
+}
+
+.m-badge.stage-pass .m-eq i:nth-child(3),
+.m-badge.stage-fail .m-eq i:nth-child(3) {
+  transform: scaleY(0.46);
+}
+
+@keyframes eqWaveA {
+  0%,
+  100% {
+    transform: scaleY(0.32);
+  }
+  50% {
+    transform: scaleY(0.95);
+  }
+}
+
+@keyframes eqWaveB {
+  0%,
+  100% {
+    transform: scaleY(0.86);
+  }
+  50% {
+    transform: scaleY(0.28);
+  }
+}
+
+@keyframes eqWaveC {
+  0%,
+  100% {
+    transform: scaleY(0.45);
+  }
+  45% {
+    transform: scaleY(1);
+  }
+  75% {
+    transform: scaleY(0.3);
+  }
+}
+
+.m-prog-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: rgba(154, 214, 255, 0.12);
+  overflow: hidden;
+}
+
+.m-prog-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  transform-origin: left center;
+  transform: scaleX(0);
+  background: linear-gradient(90deg, var(--ov-accent), var(--ov-cyan));
+}
+
+.m-badge.stage-idle .m-prog-fill,
+.m-badge.stage-standby .m-prog-fill {
+  background: rgba(112, 140, 176, 0.55);
+}
+
+.m-badge.stage-pass .m-prog-fill {
+  background: linear-gradient(90deg, var(--ov-cyan), var(--ov-emerald));
+}
+
+.m-badge.stage-fail .m-prog-fill {
+  background: linear-gradient(90deg, #f2b44c, var(--ov-amber));
+}
+
+.m-stem {
+  position: relative;
+  display: block;
+  width: 12px;
+  height: 26px;
+  pointer-events: none;
+}
+
+.m-stem-line {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 1px;
+  width: 1px;
+  transform: translateX(-50%);
+  background: linear-gradient(180deg, var(--stem-col) 0%, rgba(98, 198, 247, 0.18) 100%);
+}
+
+.m-stem-bead {
+  position: absolute;
+  left: 50%;
+  bottom: 1px;
+  width: 3.5px;
+  height: 5.5px;
+  border-radius: 99px;
+  background: var(--ov-cyan);
+  box-shadow: 0 0 7px var(--ov-cyan);
+  transform: translate(-50%, 0);
+  opacity: 0;
+}
+
+.m-badge.stage-scanning .m-stem-bead {
+  animation: stemBeadRise 1.15s cubic-bezier(0.24, 0.82, 0.36, 1) infinite;
+}
+
+.m-badge.stage-scanning.is-warn .m-stem-bead {
+  background: var(--ov-amber);
+  box-shadow: 0 0 7px var(--ov-amber);
+}
+
+@keyframes stemBeadRise {
+  0% {
+    transform: translate(-50%, 0);
+    opacity: 0;
+  }
+  18% {
+    opacity: 1;
+  }
+  82% {
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate(-50%, var(--stem-rise));
+    opacity: 0;
+  }
+}
+
+.m-stem-anchor {
+  position: absolute;
+  left: 50%;
+  bottom: -2px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  transform: translateX(-50%);
+  background: var(--stem-col);
+  box-shadow: 0 0 8px var(--stem-col);
+}
+
+@media (max-height: 740px) {
+  .m-badge {
+    --stem-rise: -13px;
+  }
+  .m-stem {
+    height: 16px;
+  }
+}
+
+/* 每台皮带机右上角无边框悬浮宽矩阵文字（整像素档位防模糊）。 */
+.m-side-card {
+  --pin-col: rgba(98, 216, 255, 0.82);
+  --line-col: rgba(110, 214, 255, 0.5);
+  --sep-col: rgba(136, 214, 255, 0.26);
+  --pulse-col: #44f2b8;
+  --ms-halo: 0 1px 2px rgba(4, 8, 16, 0.58);
+  --ms-label-ink: #dceaff;
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: none;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  pointer-events: none;
+  user-select: none;
+  white-space: nowrap;
+  text-align: left;
+  transition: opacity 240ms ease;
+}
+
+.m-side-card.is-warn {
+  --pin-col: rgba(255, 174, 68, 0.9);
+  --line-col: rgba(255, 174, 68, 0.66);
+  --sep-col: rgba(255, 174, 68, 0.3);
+  --pulse-col: #ffc062;
+}
+
+.m-side-card.is-standby {
+  --pin-col: rgba(118, 142, 174, 0.52);
+  --line-col: rgba(118, 142, 174, 0.32);
+}
+
+.ms-body {
+  position: relative;
+  width: 264px;
+  padding: 4px 0 6px;
+  background: transparent;
+  border: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: auto;
+  text-shadow: var(--ms-halo);
+  transition: transform 200ms var(--ov-ease-expo);
+}
+
+.m-side-card:hover .ms-body,
+.m-side-card.is-hovered .ms-body {
+  transform: translateY(-2px);
+}
+
+.m-side-card.is-dimmed {
+  opacity: 0.26;
+}
+
+.m-side-card.is-dimmed:hover {
+  opacity: 0.92;
+}
+
+.ms-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 4px;
+}
+
+.ms-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ms-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
+  background: var(--ov-emerald);
+  box-shadow: 0 0 8px rgba(48, 224, 164, 0.72);
+  flex: none;
 }
-.distribution-note {
-  text-align: center;
-  color: #667a96;
-  font-size: 11px;
-  line-height: 1.8;
+
+.m-side-card.is-warn .ms-dot {
+  background: var(--ov-amber);
+  box-shadow: 0 0 9px rgba(244, 161, 60, 0.88);
 }
-.distribution-note strong {
-  color: #536782;
-  font-weight: 500;
+
+.m-side-card.is-standby .ms-dot {
+  background: #6f85a3;
+  box-shadow: none;
 }
-.empty-donut {
-  width: 145px;
-  max-width: 100%;
-  aspect-ratio: 1;
-  margin: 27px auto;
-  border: 20px solid #edf2f8;
+
+.ms-period-txt {
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 700;
+  color: var(--ov-ink-1);
+  transition: color 180ms ease;
+}
+
+.m-side-card:hover .ms-period-txt,
+.m-side-card.is-hovered .ms-period-txt,
+.m-side-card.is-selected .ms-period-txt {
+  color: var(--ov-accent);
+}
+
+.ms-hz-val {
+  font-family: var(--ov-font-mono);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--ov-ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.ms-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+}
+
+.ms-bar-track {
+  width: 44px;
+  height: 4px;
+  border-radius: 99px;
+  background: rgba(146, 214, 255, 0.2);
+  overflow: hidden;
+}
+
+.ms-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, var(--ov-accent), var(--ov-emerald));
+  transition: width 460ms var(--ov-ease-expo);
+}
+
+.m-side-card.is-warn .ms-bar-fill {
+  background: linear-gradient(90deg, #e89b2d, var(--ov-amber));
+}
+
+.m-side-card.is-standby .ms-bar-fill {
+  background: #5b708b;
+}
+
+.ms-yield-val {
+  font-family: var(--ov-font-mono);
+  font-size: 21px;
+  font-weight: 800;
+  line-height: 22px;
+  letter-spacing: -0.02em;
+  color: var(--ov-ink-1);
+  font-variant-numeric: tabular-nums;
+}
+
+.m-side-card.is-warn .ms-yield-val {
+  color: var(--ov-amber-ink);
+}
+
+.ms-divider {
+  position: relative;
+  width: 100%;
+  height: 1px;
+  background: linear-gradient(90deg, var(--line-col) 0%, var(--sep-col) 86%, transparent 100%);
+  overflow: hidden;
+  transition: height 180ms ease;
+}
+
+.m-side-card:hover .ms-divider,
+.m-side-card.is-hovered .ms-divider,
+.m-side-card.is-selected .ms-divider {
+  height: 2px;
+  background: linear-gradient(90deg, var(--ov-accent) 0%, var(--line-col) 86%, transparent 100%);
+}
+
+.ms-divider::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 48%;
+  background: linear-gradient(90deg, transparent, var(--pulse-col) 55%, #ffffff 78%, transparent);
+  transform: translateX(-120%);
+  opacity: 0;
+}
+
+.m-side-card.pulse-pass .ms-divider::after {
+  --pulse-col: #18d496;
+  animation: msDividerSweep 560ms var(--ov-ease-expo) forwards;
+}
+
+.m-side-card.pulse-fail .ms-divider::after {
+  --pulse-col: #f4a13c;
+  animation: msDividerSweep 560ms var(--ov-ease-expo) forwards;
+}
+
+@keyframes msDividerSweep {
+  0% {
+    transform: translateX(-110%);
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(240%);
+    opacity: 0;
+  }
+}
+
+.ms-matrix {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding-top: 2px;
+}
+
+.ms-cell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 2px 4px;
+}
+
+.ms-cell + .ms-cell::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 14%;
+  bottom: 14%;
+  width: 1px;
+  background: linear-gradient(180deg, transparent, var(--sep-col), transparent);
+}
+
+.ms-cell span {
+  font-size: 14px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--ms-label-ink);
+  letter-spacing: 0.02em;
+}
+
+.ms-cell strong {
+  font-family: var(--ov-font-mono);
+  font-size: 25px;
+  font-weight: 800;
+  line-height: 28px;
+  letter-spacing: -0.025em;
+  color: var(--ov-ink-1);
+  font-variant-numeric: tabular-nums;
+  transform-origin: center center;
+}
+
+.ms-cell.is-pass strong {
+  color: var(--ov-emerald-ink);
+}
+
+.ms-cell.is-fail strong {
+  color: var(--ov-amber-ink);
+}
+
+.m-side-card.pulse-pass .ms-total-val,
+.m-side-card.pulse-pass .ms-pass-val,
+.m-side-card.pulse-fail .ms-total-val,
+.m-side-card.pulse-fail .ms-fail-val {
+  animation: msTickPop 400ms var(--ov-ease-spring);
+}
+
+@keyframes msTickPop {
+  0% {
+    transform: scale(1);
+  }
+  38% {
+    transform: scale(1.14);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.ms-pin {
+  position: relative;
+  display: block;
+  width: 12px;
+  height: 11px;
+  margin-left: 52px;
+  pointer-events: none;
+}
+
+.ms-pin-line {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 1px;
+  width: 1px;
+  transform: translateX(-50%);
+  background: linear-gradient(180deg, var(--pin-col) 0%, rgba(98, 216, 255, 0.16) 100%);
+}
+
+.ms-pin-dot {
+  position: absolute;
+  left: 50%;
+  bottom: -2px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
+  transform: translateX(-50%);
+  background: var(--pin-col);
+  box-shadow: 0 0 8px var(--pin-col);
 }
 
-/* 双列桌面布局随窗口高度同步扩展两张机器图表。 */
-@media (min-width: 1181px) {
-  .overview-machine-panel :deep(.overview-chart) {
-    height: clamp(232px, calc(25dvh + 32px), 296px);
+/* 整像素多档响应式缩放，避免小数像素字号与亚像素列宽发糊。 */
+@media (min-width: 1800px) {
+  .ms-body {
+    width: 312px;
+    gap: 9px;
+  }
+  .ms-period-txt {
+    font-size: 17px;
+    line-height: 22px;
+  }
+  .ms-hz-val {
+    font-size: 15px;
+    line-height: 20px;
+  }
+  .ms-bar-track {
+    width: 52px;
+  }
+  .ms-yield-val {
+    font-size: 24px;
+    line-height: 24px;
+  }
+  .ms-cell {
+    gap: 5px;
+    padding: 2px 6px;
+  }
+  .ms-cell span {
+    font-size: 15px;
+    line-height: 20px;
+  }
+  .ms-cell strong {
+    font-size: 27px;
+    line-height: 30px;
+  }
+  .ms-pin {
+    height: 12px;
+    margin-left: 63px;
   }
 }
 
-/* 常用小屏桌面缩小卡片间距，并保持图表标签完整。 */
-@media (max-width: 1380px) {
-  .overview-metric {
-    padding: 21px 16px 18px;
-  }
-  .metric-main {
-    gap: 10px;
-  }
-  .metric-icon {
-    width: 43px;
-    height: 43px;
-    font-size: 25px;
-  }
-  .overview-panel {
-    padding: 18px 16px 12px;
-  }
-  .distribution-layout {
-    gap: 8px;
-  }
-}
-@media (max-width: 1180px) {
-  .overview-metrics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .overview-charts {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .distribution-layout {
-    grid-template-columns: minmax(150px, 0.8fr) minmax(180px, 1fr);
-    max-width: 580px;
-    margin: 0 auto;
-  }
-}
-@media (max-width: 520px) {
-  .overview-metrics {
-    gap: 10px;
-  }
-  .overview-metric {
-    padding: 18px 12px;
-  }
-  .metric-main {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-  .distribution-layout {
-    grid-template-columns: minmax(120px, 1fr) minmax(130px, 1fr);
+@media (max-width: 1559px) {
+  .ms-body {
+    width: 240px;
     gap: 7px;
   }
-  .distribution-legend li {
-    font-size: 10px;
-    gap: 4px;
-    grid-template-columns: minmax(0, 1fr) auto 39px;
+  .ms-period-txt {
+    font-size: 14px;
+    line-height: 18px;
   }
-  .legend-label {
-    gap: 4px;
+  .ms-hz-val {
+    font-size: 13px;
+    line-height: 18px;
   }
-  .overview-panel {
-    padding: 18px 12px 12px;
+  .ms-bar-track {
+    width: 38px;
+  }
+  .ms-yield-val {
+    font-size: 19px;
+    line-height: 20px;
+  }
+  .ms-cell {
+    gap: 4px;
+    padding: 2px 4px;
+  }
+  .ms-cell span {
+    font-size: 13px;
+    line-height: 17px;
+  }
+  .ms-cell strong {
+    font-size: 22px;
+    line-height: 25px;
+  }
+  .ms-pin {
+    height: 10px;
+    margin-left: 47px;
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .overview-metric {
-    transition: none;
+
+@media (max-width: 1360px) {
+  .ms-body {
+    width: 222px;
+    gap: 6px;
   }
-  .overview-metric:hover {
-    transform: none;
+  .ms-period-txt {
+    font-size: 14px;
+    line-height: 18px;
+  }
+  .ms-hz-val {
+    font-size: 12px;
+    line-height: 16px;
+  }
+  .ms-bar-track {
+    width: 32px;
+  }
+  .ms-yield-val {
+    font-size: 18px;
+    line-height: 19px;
+  }
+  .ms-cell {
+    gap: 3px;
+    padding: 2px 2px;
+  }
+  .ms-cell span {
+    font-size: 13px;
+    line-height: 17px;
+  }
+  .ms-cell strong {
+    font-size: 20px;
+    line-height: 23px;
+  }
+  .ms-pin {
+    height: 9px;
+    margin-left: 43px;
+  }
+}
+
+@media (max-height: 760px) {
+  .ms-body {
+    padding: 2px 0 4px;
+    gap: 5px;
+  }
+  .ms-cell {
+    gap: 2px;
+    padding: 1px 2px;
+  }
+  .ms-pin {
+    height: 8px;
   }
 }
 </style>

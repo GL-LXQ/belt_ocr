@@ -1,4 +1,35 @@
 export type OverviewPeriod = 'today' | 'week' | 'month'
+export type OverviewScope = number | null
+
+export interface OverviewBeltBatch {
+  longText: string
+  serial: string
+  brand: string
+  code2: string
+}
+
+export interface OverviewMachineConfig {
+  machineId: number
+  name: string
+  color: string
+  posX: number
+  posZ: number
+  rotY: number
+  baseHz: number
+  beltSpeed: number
+  phaseOffset: number
+  enabled: boolean
+}
+
+export interface OverviewFrequencyBin {
+  index: number
+  lowHz: number
+  highHz: number
+  midHz: number
+  label: string
+  isPass: boolean
+  side: 'low' | 'pass' | 'high'
+}
 
 export interface OverviewSample {
   recordedAt: Date
@@ -9,14 +40,34 @@ export interface OverviewSample {
   unjudgedBeltCount: number
 }
 
-export interface OverviewMachine {
-  machineId: number
-  name: string
-  color: string
+export interface OverviewMachineSummary extends OverviewMachineConfig {
   cycleCount: number
   passedBeltCount: number
   failedBeltCount: number
   unjudgedBeltCount: number
+  judgedBeltCount: number
+  passRate: number | null
+}
+
+export interface OverviewTrendBucket {
+  label: string
+  cycleCount: number | null
+  passedCount: number | null
+  failedCount: number | null
+}
+
+export interface OverviewFrequencyDistribution {
+  counts: number[]
+  lowCount: number
+  highCount: number
+  meanHz: number
+}
+
+export interface OverviewLiveDelta {
+  cycle: number
+  pass: number
+  fail: number
+  extraBins: number[]
 }
 
 export interface OverviewSummary {
@@ -28,35 +79,123 @@ export interface OverviewSummary {
   unjudgedBeltCount: number
   judgedBeltCount: number
   passRate: number | null
-  trend: { label: string; cycleCount: number | null }[]
-  machines: OverviewMachine[]
+  trend: OverviewTrendBucket[]
+  latestBucketIndex: number
+  machines: OverviewMachineSummary[]
+  frequencyDistribution: OverviewFrequencyDistribution
 }
 
-// 固定六台演示机器的名称和图表颜色。
-const demoMachines = [
-  { machineId: 1, name: '1号机', color: '#3283f5' },
-  { machineId: 2, name: '2号机', color: '#38b9db' },
-  { machineId: 3, name: '3号机', color: '#35b889' },
-  { machineId: 4, name: '4号机', color: '#f8b544' },
-  { machineId: 5, name: '5号机', color: '#ff8b58' },
-  { machineId: 6, name: '6号机', color: '#9475ee' },
+// 固定 3 台环形皮带检测机布局参数与演示基准频率（默认全部开启运行）。
+export const OVERVIEW_DEMO_MACHINES: readonly OverviewMachineConfig[] = [
+  {
+    machineId: 1,
+    name: '1号机',
+    color: '#376dca',
+    posX: -4.12,
+    posZ: 0.0,
+    rotY: 0.0,
+    baseHz: 66.6,
+    beltSpeed: 1.08,
+    phaseOffset: 3.2,
+    enabled: true,
+  },
+  {
+    machineId: 2,
+    name: '2号机',
+    color: '#298266',
+    posX: 0.0,
+    posZ: 0.0,
+    rotY: 0.0,
+    baseHz: 67.4,
+    beltSpeed: 1.03,
+    phaseOffset: 0.35,
+    enabled: true,
+  },
+  {
+    machineId: 3,
+    name: '3号机',
+    color: '#ae7927',
+    posX: 4.12,
+    posZ: 0.0,
+    rotY: 0.0,
+    baseHz: 62.2,
+    beltSpeed: 0.96,
+    phaseOffset: 5.9,
+    enabled: true,
+  },
 ]
 
+// 3D 皮带表面轮换喷码批次列表。
+export const OVERVIEW_BELT_CODE_BATCHES: readonly OverviewBeltBatch[] = [
+  { longText: '5EPJ1152', serial: '2378244', brand: 'VEGA X', code2: '04' },
+  { longText: '6PK1840', serial: '2409188', brand: 'VEGA X', code2: '12' },
+  { longText: '4PJ915', serial: '2385610', brand: 'VEGA X', code2: '07' },
+  { longText: '8EPJ1320', serial: '2411502', brand: 'VEGA X', code2: '19' },
+  { longText: '5PJ1092', serial: '2390421', brand: 'VEGA X', code2: '08' },
+  { longText: '7PK1655', serial: '2403877', brand: 'VEGA X', code2: '15' },
+]
+
+// 频率分布 12 分桶定义：58~76 Hz，每 1.5 Hz 一档，64~70 Hz 为达标区间。
+export const OVERVIEW_FREQ_MIN_HZ = 58
+export const OVERVIEW_FREQ_STEP_HZ = 1.5
+export const OVERVIEW_FREQ_BINS: readonly OverviewFrequencyBin[] = Array.from(
+  { length: 12 },
+  (_, binIndex) => {
+    const lowHz = OVERVIEW_FREQ_MIN_HZ + binIndex * OVERVIEW_FREQ_STEP_HZ
+    const highHz = lowHz + OVERVIEW_FREQ_STEP_HZ
+    const isPass = lowHz >= 64 && highHz <= 70
+    const side: 'low' | 'pass' | 'high' = lowHz < 64 ? 'low' : highHz > 70 ? 'high' : 'pass'
+    return {
+      index: binIndex,
+      lowHz,
+      highHz,
+      midHz: (lowHz + highHz) * 0.5,
+      label: `${lowHz.toFixed(1)}–${highHz.toFixed(1)} Hz`,
+      isPass,
+      side,
+    }
+  },
+)
+
 /**
- * 生成当前周和当前月共用的逐小时演示记录。
+ * 将频率读数映射到 12 档频率分布桶索引。
+ * Args:
+ *   frequencyHz: 检测得到的频率值（Hz）。
+ * Returns:
+ *   0~11 之间的有效桶索引。
+ */
+export function hzToFrequencyBinIndex(frequencyHz: number): number {
+  return Math.max(
+    0,
+    Math.min(11, Math.floor((frequencyHz - OVERVIEW_FREQ_MIN_HZ) / OVERVIEW_FREQ_STEP_HZ)),
+  )
+}
+
+/**
+ * 创建三台机台实时增量统计初始容器。
+ * Args: 无。
+ * Returns:
+ *   按 machineId 索引的实时检测增量字典。
+ */
+export function createEmptyOverviewLiveDelta(): Record<number, OverviewLiveDelta> {
+  const deltaMap: Record<number, OverviewLiveDelta> = {}
+  for (const machine of OVERVIEW_DEMO_MACHINES) {
+    deltaMap[machine.machineId] = {
+      cycle: 0,
+      pass: 0,
+      fail: 0,
+      extraBins: new Array(12).fill(0),
+    }
+  }
+  return deltaMap
+}
+
+/**
+ * 生成当前周和当前月共用的三台机逐小时演示记录。
  * Args:
  *   referenceTime: 本次演示的本地时间快照。
  * Returns:
- *   [
- *     {
- *       recordedAt: new Date('2026-10-08T08:00:00'), // 模拟记录所属小时
- *       machineId: 1, // 演示机器编号
- *       cycleCount: 8, // 已保存的检测总数
- *       passedBeltCount: 6, // 频率合格皮带条数
- *       failedBeltCount: 1, // 频率不合格皮带条数
- *       unjudgedBeltCount: 1, // 未取得频率判定的皮带条数
- *     },
- *   ]
+ *   按小时与机台展开的稳定演示样本列表。
  */
 export function createOverviewDemoSamples(referenceTime: Date): OverviewSample[] {
   // 从月初和本周一中较早的日期开始生成记录。
@@ -67,26 +206,28 @@ export function createOverviewDemoSamples(referenceTime: Date): OverviewSample[]
   const sampleTime = new Date(Math.min(monthStart.getTime(), weekStart.getTime()))
   const samples: OverviewSample[] = []
 
-  // 按小时设置白天较高、夜间较低的演示工作量。
+  // 按小时设置白天较高、夜间较低的演示工作量权重。
   const hourlyWeights = [
-    0.2, 0.15, 0.12, 0.1, 0.15, 0.22, 0.38, 0.65, 1.05, 1.2, 1.05, 1.4, 1.55, 1.6, 1.9, 1.65, 1.35,
-    1.1, 0.95, 0.8, 0.75, 0.8, 0.65, 0.35,
+    0.22, 0.16, 0.14, 0.12, 0.18, 0.28, 0.45, 0.72, 1.12, 1.32, 1.18, 1.48, 1.62, 1.7, 1.95, 1.72,
+    1.44, 1.18, 1.02, 0.86, 0.78, 0.82, 0.65, 0.36,
   ]
+
   while (sampleTime < referenceTime) {
     const elapsedHour = Math.min(1, (referenceTime.getTime() - sampleTime.getTime()) / 3_600_000)
-    for (const machine of demoMachines) {
-      // 按一次检测对应一条皮带计算当前小时的检测总数。
-      const variation = 0.88 + ((sampleTime.getDate() * 7 + machine.machineId * 3) % 9) * 0.04
-      const workload = (7.8 - machine.machineId * 0.65) * hourlyWeights[sampleTime.getHours()]
+    for (const machine of OVERVIEW_DEMO_MACHINES) {
+      // 按机台节奏和时段权重生成当前小时检测总数。
+      const variation = 0.88 + ((sampleTime.getDate() * 7 + machine.machineId * 5) % 9) * 0.04
+      const workload = (11.8 - machine.machineId * 1.1) * hourlyWeights[sampleTime.getHours()]
       const cycleCount = Math.floor(workload * variation * elapsedHour)
 
-      // 将模拟皮带分为合格、不合格和未判定三类。
-      const unjudgedBeltCount = Math.floor(cycleCount * 0.08)
+      // 将单小时皮带数拆分为合格、不合格与未判定三类。
+      const unjudgedBeltCount = Math.floor(cycleCount * 0.05)
       const judgedBeltCount = cycleCount - unjudgedBeltCount
-      const failureRatio = 0.12 + ((sampleTime.getDate() + machine.machineId) % 5) * 0.025
+      const machineBias = machine.machineId === 3 ? 0.088 : machine.machineId === 2 ? 0.015 : 0
+      const failureRatio =
+        0.08 + ((sampleTime.getDate() + machine.machineId * 2) % 4) * 0.018 + machineBias
       const failedBeltCount = Math.round(judgedBeltCount * failureRatio)
 
-      // 保存当前小时的模拟检测结果。
       samples.push({
         recordedAt: new Date(sampleTime),
         machineId: machine.machineId,
@@ -98,92 +239,138 @@ export function createOverviewDemoSamples(referenceTime: Date): OverviewSample[]
     }
     sampleTime.setHours(sampleTime.getHours() + 1)
   }
+
   return samples
 }
 
+// 将各机台合格与不合格数量映射到 12 档钟形频率分布与偏低/偏高异常桶。
+function computeFrequencyDistribution(
+  machines: OverviewMachineSummary[],
+  selectedMachineId: OverviewScope,
+  liveDelta?: Record<number, OverviewLiveDelta>,
+): OverviewFrequencyDistribution {
+  const counts = new Array(12).fill(0)
+  const passWeights = [0.16, 0.34, 0.33, 0.17]
+  const lowWeightsByMachine: Record<number, number[]> = {
+    1: [0.08, 0.18, 0.34, 0.4],
+    2: [0.06, 0.16, 0.36, 0.42],
+    3: [0.1, 0.24, 0.4, 0.26],
+  }
+  const highWeights = [0.46, 0.3, 0.16, 0.08]
+
+  for (const machine of machines) {
+    if (selectedMachineId !== null && machine.machineId !== selectedMachineId) continue
+
+    const lowRatio = machine.machineId === 3 ? 0.78 : machine.machineId === 2 ? 0.56 : 0.64
+    const lowFail = Math.round(machine.failedBeltCount * lowRatio)
+    const highFail = Math.max(0, machine.failedBeltCount - lowFail)
+    const lowWeights = lowWeightsByMachine[machine.machineId] ?? lowWeightsByMachine[1]
+
+    for (let offset = 0; offset < 4; offset++) {
+      counts[4 + offset] += Math.round(machine.passedBeltCount * passWeights[offset])
+      counts[offset] += Math.round(lowFail * lowWeights[offset])
+      counts[8 + offset] += Math.round(highFail * highWeights[offset])
+    }
+
+    const extraBins = liveDelta?.[machine.machineId]?.extraBins
+    if (extraBins) {
+      for (let binIndex = 0; binIndex < 12; binIndex++) {
+        counts[binIndex] += extraBins[binIndex] ?? 0
+      }
+    }
+  }
+
+  // 统计偏低、偏高总数与加权均值频率。
+  let lowCount = 0
+  let highCount = 0
+  let weightedSum = 0
+  let totalCount = 0
+  for (let binIndex = 0; binIndex < 12; binIndex++) {
+    const binCount = counts[binIndex]
+    if (binIndex < 4) lowCount += binCount
+    else if (binIndex >= 8) highCount += binCount
+    weightedSum += binCount * OVERVIEW_FREQ_BINS[binIndex].midHz
+    totalCount += binCount
+  }
+
+  return {
+    counts,
+    lowCount,
+    highCount,
+    meanHz: totalCount > 0 ? weightedSum / totalCount : 66.4,
+  }
+}
+
 /**
- * 汇总指定时间范围的演示指标、趋势和机器工作量。
+ * 汇总指定时间范围与机台范围的演示指标、趋势、各机台统计和频率分布。
  * Args:
  *   samples: 共用的逐小时演示记录。
- *   period: today 按小时统计，week 和 month 按天统计。
+ *   period: today 按小时统计，week 和 month 按自然日统计。
  *   referenceTime: 本次演示的本地时间快照。
+ *   selectedMachineId: 选中的机台编号，null 表示汇总全部 3 台机。
+ *   liveDelta: 可选的运行期实时检测增量字典。
  * Returns:
- *   {
- *     startDate: new Date('2026-10-08T00:00:00'), // 所选范围起点
- *     endDate: new Date('2026-10-08T18:00:00'), // 统计截至时间
- *     cycleCount: 8, // 已保存的检测总数
- *     passedBeltCount: 6, // 频率合格皮带条数
- *     failedBeltCount: 1, // 频率不合格皮带条数
- *     unjudgedBeltCount: 1, // 未取得频率判定的皮带条数
- *     judgedBeltCount: 7, // 已取得频率判定的皮带条数
- *     passRate: 85.71428571428571, // 合格率百分数，无判定结果时为 null
- *     trend: [
- *       {
- *         label: '08:00', // 小时或日期标签
- *         cycleCount: 8, // 该时段检测数量，未来时段为 null
- *       },
- *     ],
- *     machines: [
- *       {
- *         machineId: 1, // 演示机器编号
- *         name: '1号机', // 演示机器名称
- *         color: '#3283f5', // 机器图表颜色
- *         cycleCount: 8, // 机器检测数量
- *         passedBeltCount: 6, // 机器合格皮带条数
- *         failedBeltCount: 1, // 机器不合格皮带条数
- *         unjudgedBeltCount: 1, // 机器未判定皮带条数
- *       },
- *     ],
- *   }
+ *   包含总览指标、趋势桶、分机台指标和 12 档频率分布的完整汇总对象。
  */
 export function summarizeOverviewDemo(
   samples: OverviewSample[],
   period: OverviewPeriod,
   referenceTime: Date,
+  selectedMachineId: OverviewScope = null,
+  liveDelta?: Record<number, OverviewLiveDelta>,
 ): OverviewSummary {
-  // 设置今日、本周一或本月初的统计起点。
+  // 计算今日、本周一或本月初的统计起点。
   const startDate = new Date(referenceTime)
   startDate.setHours(0, 0, 0, 0)
   if (period === 'week') startDate.setDate(startDate.getDate() - ((startDate.getDay() + 6) % 7))
   if (period === 'month') startDate.setDate(1)
 
-  // 生成完整时间轴，未来时段保留空值。
+  // 构建完整时间轴，未来时段保持 null。
   const bucketCount =
     period === 'today'
       ? 24
       : period === 'week'
         ? 7
         : new Date(startDate.getFullYear(), startDate.getMonth() + 1, 0).getDate()
-  const trend = Array.from({ length: bucketCount }, (unusedValue, bucketIndex) => {
+
+  const trend: OverviewTrendBucket[] = Array.from({ length: bucketCount }, (_, bucketIndex) => {
     const bucketDate = new Date(startDate)
     if (period === 'today') bucketDate.setHours(bucketIndex)
     else bucketDate.setDate(startDate.getDate() + bucketIndex)
+    const isFuture = bucketDate > referenceTime
     return {
       label:
         period === 'today'
           ? `${String(bucketIndex).padStart(2, '0')}:00`
           : `${bucketDate.getMonth() + 1}/${bucketDate.getDate()}`,
-      cycleCount: bucketDate > referenceTime ? null : 0,
+      cycleCount: isFuture ? null : 0,
+      passedCount: isFuture ? null : 0,
+      failedCount: isFuture ? null : 0,
     }
   })
 
-  // 从同一份记录累计各机器工作量、频率结果和时间段检测数量。
-  const machines = demoMachines.map((machine) => ({
+  // 初始化三台固定机台的汇总桶。
+  const machines: OverviewMachineSummary[] = OVERVIEW_DEMO_MACHINES.map((machine) => ({
     ...machine,
     cycleCount: 0,
     passedBeltCount: 0,
     failedBeltCount: 0,
     unjudgedBeltCount: 0,
+    judgedBeltCount: 0,
+    passRate: null,
   }))
+
+  let latestBucketIndex = 0
   for (const sample of samples) {
     if (sample.recordedAt < startDate || sample.recordedAt > referenceTime) continue
-    const machine = machines.find((candidate) => candidate.machineId === sample.machineId)!
+    const machine = machines.find((candidate) => candidate.machineId === sample.machineId)
+    if (!machine) continue
+
     machine.cycleCount += sample.cycleCount
     machine.passedBeltCount += sample.passedBeltCount
     machine.failedBeltCount += sample.failedBeltCount
     machine.unjudgedBeltCount += sample.unjudgedBeltCount
 
-    // 将记录放入对应小时或自然日。
     const bucketIndex =
       period === 'today'
         ? sample.recordedAt.getHours()
@@ -196,18 +383,60 @@ export function summarizeOverviewDemo(
               startDate.getTime()) /
               86_400_000,
           )
-    trend[bucketIndex].cycleCount! += sample.cycleCount
+    if (bucketIndex > latestBucketIndex) latestBucketIndex = bucketIndex
+
+    if (selectedMachineId !== null && sample.machineId !== selectedMachineId) continue
+    const bucket = trend[bucketIndex]
+    if (bucket && bucket.cycleCount !== null) {
+      bucket.cycleCount += sample.cycleCount
+      bucket.passedCount = (bucket.passedCount ?? 0) + sample.passedBeltCount
+      bucket.failedCount = (bucket.failedCount ?? 0) + sample.failedBeltCount
+    }
   }
 
-  // 合并机器统计，并仅用已判定皮带计算合格率。
-  const cycleCount = machines.reduce((total, machine) => total + machine.cycleCount, 0)
-  const passedBeltCount = machines.reduce((total, machine) => total + machine.passedBeltCount, 0)
-  const failedBeltCount = machines.reduce((total, machine) => total + machine.failedBeltCount, 0)
-  const unjudgedBeltCount = machines.reduce(
+  // 叠加实时演示增量到各机台及当前最新时段。
+  for (const machine of machines) {
+    const delta = liveDelta?.[machine.machineId]
+    if (delta) {
+      machine.cycleCount += delta.cycle
+      machine.passedBeltCount += delta.pass
+      machine.failedBeltCount += delta.fail
+      if (selectedMachineId === null || selectedMachineId === machine.machineId) {
+        const latestBucket = trend[latestBucketIndex]
+        if (latestBucket && latestBucket.cycleCount !== null) {
+          latestBucket.cycleCount += delta.cycle
+          latestBucket.passedCount = (latestBucket.passedCount ?? 0) + delta.pass
+          latestBucket.failedCount = (latestBucket.failedCount ?? 0) + delta.fail
+        }
+      }
+    }
+    machine.judgedBeltCount = machine.passedBeltCount + machine.failedBeltCount
+    machine.passRate =
+      machine.judgedBeltCount === 0
+        ? null
+        : (machine.passedBeltCount / machine.judgedBeltCount) * 100
+  }
+
+  // 按当前筛选范围汇总总指标与频率分布。
+  const scopedMachines =
+    selectedMachineId === null
+      ? machines
+      : machines.filter((machine) => machine.machineId === selectedMachineId)
+  const cycleCount = scopedMachines.reduce((total, machine) => total + machine.cycleCount, 0)
+  const passedBeltCount = scopedMachines.reduce(
+    (total, machine) => total + machine.passedBeltCount,
+    0,
+  )
+  const failedBeltCount = scopedMachines.reduce(
+    (total, machine) => total + machine.failedBeltCount,
+    0,
+  )
+  const unjudgedBeltCount = scopedMachines.reduce(
     (total, machine) => total + machine.unjudgedBeltCount,
     0,
   )
   const judgedBeltCount = passedBeltCount + failedBeltCount
+
   return {
     startDate,
     endDate: new Date(referenceTime),
@@ -218,6 +447,31 @@ export function summarizeOverviewDemo(
     judgedBeltCount,
     passRate: judgedBeltCount === 0 ? null : (passedBeltCount / judgedBeltCount) * 100,
     trend,
+    latestBucketIndex,
     machines,
+    frequencyDistribution: computeFrequencyDistribution(machines, selectedMachineId, liveDelta),
   }
+}
+
+/**
+ * 格式化当前统计周期的自然日期展示文案。
+ * Args:
+ *   startDate: 周期起始日期。
+ *   endDate: 周期截至日期。
+ *   period: 统计周期类型。
+ * Returns:
+ *   形如 '2026年11月24日' 或 '2026年12月28日 — 2027年1月1日' 的日期文本。
+ */
+export function formatOverviewDateRange(
+  startDate: Date,
+  endDate: Date,
+  period: OverviewPeriod,
+): string {
+  const startLabel = `${startDate.getMonth() + 1}月${startDate.getDate()}日`
+  const endLabel = `${endDate.getMonth() + 1}月${endDate.getDate()}日`
+  if (period === 'today') return `${endDate.getFullYear()}年${endLabel}`
+  if (startDate.getFullYear() !== endDate.getFullYear()) {
+    return `${startDate.getFullYear()}年${startLabel} — ${endDate.getFullYear()}年${endLabel}`
+  }
+  return `${endDate.getFullYear()}年 ${startLabel} — ${endLabel}`
 }

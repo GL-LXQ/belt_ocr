@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
+  OVERVIEW_DEMO_MACHINES,
+  createEmptyOverviewLiveDelta,
   createOverviewDemoSamples,
+  formatOverviewDateRange,
+  hzToFrequencyBinIndex,
   summarizeOverviewDemo,
   type OverviewPeriod,
   type OverviewSample,
@@ -10,7 +14,17 @@ const referenceTime = new Date(2026, 9, 8, 18, 30)
 const periods: OverviewPeriod[] = ['today', 'week', 'month']
 
 describe('数据总览演示统计', () => {
-  it.each(periods)('%s 的指标、趋势与机器汇总保持一致', (period) => {
+  it('固定三台演示机且默认全部启用', () => {
+    expect(OVERVIEW_DEMO_MACHINES).toHaveLength(3)
+    expect(OVERVIEW_DEMO_MACHINES.map((machine) => machine.name)).toEqual([
+      '1号机',
+      '2号机',
+      '3号机',
+    ])
+    expect(OVERVIEW_DEMO_MACHINES.every((machine) => machine.enabled)).toBe(true)
+  })
+
+  it.each(periods)('%s 的指标、趋势与三台机汇总保持一致', (period) => {
     const samples = createOverviewDemoSamples(referenceTime)
     const summary = summarizeOverviewDemo(samples, period, referenceTime)
     const selectedSamples = samples.filter((sample) => sample.recordedAt >= summary.startDate)
@@ -22,11 +36,12 @@ describe('数据总览演示统计', () => {
     expect(summary.trend.reduce((total, bucket) => total + (bucket.cycleCount ?? 0), 0)).toBe(
       expectedCycles,
     )
+    expect(summary.machines).toHaveLength(3)
     expect(summary.machines.reduce((total, machine) => total + machine.cycleCount, 0)).toBe(
       expectedCycles,
     )
 
-    // 分别核对三类皮带数量。
+    // 分别核对三类皮带数量与频率分布 12 分桶。
     for (const field of ['passedBeltCount', 'failedBeltCount', 'unjudgedBeltCount'] as const) {
       const expectedCount = selectedSamples.reduce((total, sample) => total + sample[field], 0)
       expect(summary[field]).toBe(expectedCount)
@@ -36,6 +51,10 @@ describe('数据总览演示统计', () => {
     }
     expect(summary.unjudgedBeltCount).toBeGreaterThan(0)
     expect(summary.cycleCount).toBe(summary.judgedBeltCount + summary.unjudgedBeltCount)
+    expect(summary.frequencyDistribution.counts).toHaveLength(12)
+    expect(
+      summary.frequencyDistribution.lowCount + summary.frequencyDistribution.highCount,
+    ).toBeGreaterThan(0)
 
     // 每份记录和每台机器均满足三类判定数量之和等于检测总数。
     for (const record of [...selectedSamples, ...summary.machines]) {
@@ -43,6 +62,41 @@ describe('数据总览演示统计', () => {
         record.passedBeltCount + record.failedBeltCount + record.unjudgedBeltCount,
       )
     }
+  })
+
+  it('按单机筛选时仅汇总选中机台的指标和趋势，但保留全部三台机列表', () => {
+    const samples = createOverviewDemoSamples(referenceTime)
+    const allSummary = summarizeOverviewDemo(samples, 'today', referenceTime)
+    const machine1Summary = summarizeOverviewDemo(samples, 'today', referenceTime, 1)
+    const machine1Row = allSummary.machines.find((machine) => machine.machineId === 1)!
+
+    expect(machine1Summary.machines).toHaveLength(3)
+    expect(machine1Summary.cycleCount).toBe(machine1Row.cycleCount)
+    expect(machine1Summary.passedBeltCount).toBe(machine1Row.passedBeltCount)
+    expect(machine1Summary.failedBeltCount).toBe(machine1Row.failedBeltCount)
+    expect(
+      machine1Summary.trend.reduce((total, bucket) => total + (bucket.cycleCount ?? 0), 0),
+    ).toBe(machine1Row.cycleCount)
+  })
+
+  it('实时增量正确累加到对应机台、总指标、最新时段和频率分桶', () => {
+    const samples = createOverviewDemoSamples(referenceTime)
+    const base = summarizeOverviewDemo(samples, 'today', referenceTime)
+    const liveDelta = createEmptyOverviewLiveDelta()
+    const hitBin = hzToFrequencyBinIndex(61.8)
+    liveDelta[3].cycle += 1
+    liveDelta[3].fail += 1
+    liveDelta[3].extraBins[hitBin] += 1
+
+    const updated = summarizeOverviewDemo(samples, 'today', referenceTime, null, liveDelta)
+    expect(updated.cycleCount).toBe(base.cycleCount + 1)
+    expect(updated.failedBeltCount).toBe(base.failedBeltCount + 1)
+    expect(updated.trend[updated.latestBucketIndex].cycleCount).toBe(
+      (base.trend[base.latestBucketIndex].cycleCount ?? 0) + 1,
+    )
+    expect(updated.frequencyDistribution.counts[hitBin]).toBe(
+      base.frequencyDistribution.counts[hitBin] + 1,
+    )
   })
 
   it('同一快照生成稳定数据，切换范围不重造检测结果', () => {
@@ -66,7 +120,6 @@ describe('数据总览演示统计', () => {
     const week = summarizeOverviewDemo(samples, 'week', referenceTime)
     const month = summarizeOverviewDemo(samples, 'month', referenceTime)
 
-    // 今日保留二十四小时，本周从周一开始，本月从一日开始。
     expect(today.trend).toHaveLength(24)
     expect(today.trend[0].label).toBe('00:00')
     expect(week.trend).toHaveLength(7)
@@ -74,7 +127,6 @@ describe('数据总览演示统计', () => {
     expect(month.trend).toHaveLength(31)
     expect(month.trend[0].label).toBe('10/1')
 
-    // 尚未到达的小时和日期使用空值，不展示模拟检测量。
     expect(today.trend.slice(19).every((bucket) => bucket.cycleCount === null)).toBe(true)
     expect(week.trend.slice(4).every((bucket) => bucket.cycleCount === null)).toBe(true)
     expect(month.trend.slice(8).every((bucket) => bucket.cycleCount === null)).toBe(true)
@@ -93,6 +145,15 @@ describe('数据总览演示统计', () => {
       expect(week.trend[0].cycleCount).toBeGreaterThan(0)
     },
   )
+
+  it('跨年本周日期格式化分别展示起止年份', () => {
+    expect(formatOverviewDateRange(new Date(2026, 11, 28), new Date(2027, 0, 1), 'week')).toBe(
+      '2026年12月28日 — 2027年1月1日',
+    )
+    expect(formatOverviewDateRange(new Date(2026, 9, 8), new Date(2026, 9, 8), 'today')).toBe(
+      '2026年10月8日',
+    )
+  })
 
   it('闰年二月保留二十九天，零点合格率显示无判定结果', () => {
     const midnight = new Date(2028, 1, 29)

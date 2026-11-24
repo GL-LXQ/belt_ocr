@@ -12,7 +12,12 @@ import {
   runtime,
   applySnapshot,
 } from './composables/useRuntime'
-import type { BackendStatus, DiskStatus as DiskStatusData, GpuMemoryUsage, Snapshot } from './lib/types'
+import type {
+  BackendStatus,
+  DiskStatus as DiskStatusData,
+  GpuMemoryUsage,
+  Snapshot,
+} from './lib/types'
 import GpuMemoryStatus from './components/GpuMemoryStatus.vue'
 import DiskStatus from './components/DiskStatus.vue'
 import AbnormalNotifications from './components/AbnormalNotifications.vue'
@@ -22,9 +27,9 @@ const router = useRouter()
 const tablePageLayout = computed(() => ['/history', '/abnormal', '/machines'].includes(route.path))
 const ready = ref(false)
 const realtimeLayout = computed(() => ready.value && route.path === '/realtime')
-const gpuMemoryEnabled = computed(
-  () => ready.value && connection.value === 'connected',
-)
+const overviewLayout = computed(() => ready.value && route.path === '/overview')
+const fullViewportLayout = computed(() => realtimeLayout.value || overviewLayout.value)
+const gpuMemoryEnabled = computed(() => ready.value && connection.value === 'connected')
 const loading = ref(true)
 const startupError = ref('')
 const browserToken = ref('')
@@ -45,9 +50,7 @@ let gpuMemoryController: AbortController | null = null
 let gpuMemoryGeneration = 0
 let gpuMemoryRequestPending = false
 const diskStatus = ref<DiskStatusData | null>(null)
-const diskStatusEnabled = computed(
-  () => ready.value && connection.value === 'connected',
-)
+const diskStatusEnabled = computed(() => ready.value && connection.value === 'connected')
 let diskStatusTimer: ReturnType<typeof setTimeout> | undefined
 let diskStatusController: AbortController | null = null
 let diskStatusGeneration = 0
@@ -84,11 +87,7 @@ const monitoringState = computed(() =>
 )
 // 连接圆点沿用现有连接阶段：已连接绿色、连接或重连中橙色、已断开红色。
 const connectionState = computed(() =>
-  connection.value === 'connected'
-    ? 'active'
-    : connection.value === 'closed'
-      ? 'fault'
-      : 'pending',
+  connection.value === 'connected' ? 'active' : connection.value === 'closed' ? 'fault' : 'pending',
 )
 /** 清空 GPU 显存显示数据。Args: 无。Returns: 无；显存卡片显示无数据状态。 */
 function clearGpuMemory() {
@@ -161,13 +160,18 @@ function stopDiskStatusPolling() {
   clearDiskStatus()
 }
 async function requestDiskStatus(generation: number) {
-  if (!diskStatusEnabled.value || generation !== diskStatusGeneration || diskStatusRequestPending) return
+  if (!diskStatusEnabled.value || generation !== diskStatusGeneration || diskStatusRequestPending)
+    return
   diskStatusRequestPending = true
   const controller = new AbortController()
   diskStatusController = controller
   try {
     const result = await api<DiskStatusData>('/system/disk-status', { signal: controller.signal })
-    if (!controller.signal.aborted && generation === diskStatusGeneration && diskStatusEnabled.value) {
+    if (
+      !controller.signal.aborted &&
+      generation === diskStatusGeneration &&
+      diskStatusEnabled.value
+    ) {
       diskStatus.value = result
     }
   } catch {
@@ -351,11 +355,12 @@ onBeforeUnmount(() => {
       class="workspace"
       :class="{
         'realtime-workspace': realtimeLayout,
+        'overview-workspace': overviewLayout,
         'table-page-workspace': tablePageLayout,
       }"
     >
       <ElMain id="main-content" class="main-content" :class="{ 'table-page-main': tablePageLayout }">
-        <header v-if="!realtimeLayout" class="page-heading">
+        <header v-if="!fullViewportLayout" class="page-heading">
           <div class="page-heading-title">
             <h1>{{ route.meta.title }}</h1>
           </div>
@@ -427,13 +432,33 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/* 数据总览页占满全站浅色顶栏下方整个暗棚 3D 视口。 */
+.overview-workspace {
+  height: calc(100dvh - 48px);
+  min-height: 0;
+  background: #070b13;
+}
+.overview-workspace .main-content {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  background: transparent;
+}
+.overview-workspace :deep(.route-viewport) {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
 /* 实时页占满顶栏下方全宽雾灰实验室视口。 */
 .realtime-workspace {
   height: calc(100dvh - 48px);
   min-height: 0;
   background:
-    radial-gradient(ellipse 72% 40% at 50% 0%, rgb(45 92 175 / 7%), transparent 65%),
-    #e2e8f1;
+    radial-gradient(ellipse 72% 40% at 50% 0%, rgb(45 92 175 / 7%), transparent 65%), #e2e8f1;
 }
 .realtime-workspace .main-content {
   display: flex;
