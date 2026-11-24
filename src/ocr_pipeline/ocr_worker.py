@@ -69,7 +69,7 @@ def run_ocr_worker(connection, config_path):
         # 收到父进程启动通知后导入推理依赖。
         connection.send(("initializing", "导入推理依赖"))
         import numpy as np
-        from .config import load_config
+        from .config import load_ocr_pipeline_config
         from .ocr_engine import BeltOCREngine
 
         # 将 OCR 调试日志交给父进程现有日志处理器。
@@ -79,7 +79,7 @@ def run_ocr_worker(connection, config_path):
         pipeline_logger.propagate = False
 
         # 读取配置并初始化 OCR 模型。
-        configuration = load_config(config_path)
+        configuration = load_ocr_pipeline_config(config_path)
         connection.send(("initializing", "初始化推理模型"))
         engine = BeltOCREngine(configuration)
         connection.send(("ready",))

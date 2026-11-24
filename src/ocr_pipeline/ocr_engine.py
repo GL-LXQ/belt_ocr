@@ -7,14 +7,14 @@ from time import perf_counter
 import cv2
 import numpy as np
 
-from .config import AppConfig
+from .config import OcrPipelineConfig
 from .image_preprocess import ImagePreprocessor, prepare_roi
 from .text_block_grouper import group_lines_into_blocks
 from .types import OCRLine, TextOrientationUnknownError
 
 
 class BeltOCREngine:
-    def __init__(self, config: AppConfig, backend=None):
+    def __init__(self, config: OcrPipelineConfig, backend=None):
         """创建识别后端、图片预处理器和推理锁。
 
         Args:

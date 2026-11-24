@@ -22,7 +22,7 @@ DEFAULT_CONFIGURATION_PATH = PROJECT_DIRECTORY / "config/config.yaml"
 DEFAULT_OUTPUT_DIRECTORY = PROJECT_DIRECTORY / "ocr_debug/output"
 
 from src.config_util import load_displacement_filter_config
-from src.ocr_pipeline.config import load_config
+from src.ocr_pipeline.config import load_ocr_pipeline_config
 from src.ocr_pipeline.displacement_filter import CycleDisplacementFilter
 from src.ocr_pipeline.image_filters import analyze_edge_text, analyze_no_text_frame
 from src.ocr_pipeline.image_preprocess import prepare_roi
@@ -126,7 +126,7 @@ def run_displacement_debug(
         raise ValueError("limit 必须大于零")
 
     # 加载生产位移参数并准备调试产物的目录。
-    configuration = load_config(configuration_path)
+    configuration = load_ocr_pipeline_config(configuration_path)
     displacement_config = load_displacement_filter_config(configuration_path)
     displacement_filter = CycleDisplacementFilter(displacement_config)
     for directory_name in ("frames", "roi"):

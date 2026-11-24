@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from src.exceptions import OcrAbortedError, OcrProcessError
-from src.ocr_pipeline.config import ROIConfig, AppConfig
+from src.ocr_pipeline.config import OcrPipelineConfig, ROIConfig
 from src.ocr_pipeline.ocr_engine import BeltOCREngine
 from src.ocr_pipeline.ocr_subprocess import OcrProcess
 import src.ocr_pipeline.ocr_worker as worker_module
@@ -312,9 +312,7 @@ def create_worker_connection(monkeypatch):
 
     def create_connection(configuration, engine_type):
         """替换模型初始化并返回已完成握手的 Worker 通信连接。"""
-        monkeypatch.setattr(
-            configuration_module, "load_config", lambda path: configuration
-        )
+        monkeypatch.setattr(configuration_module, "load_ocr_pipeline_config", lambda path: configuration)
         monkeypatch.setattr(engine_module, "BeltOCREngine", engine_type)
 
         # 建立双向管道并在线程中运行真实 Worker。
@@ -353,7 +351,7 @@ def test_actual_worker_calls_engine_once_for_entire_cycle(
     create_worker_connection, image_count, channel_count
 ):
     engine_calls = []
-    configuration = AppConfig(roi=ROIConfig(x=0, y=0, w=40, h=20))
+    configuration = OcrPipelineConfig(roi=ROIConfig(x=0, y=0, w=40, h=20))
     configuration.ocr.image_batch_size = 2
 
     class SimulatedEngine:
@@ -432,7 +430,7 @@ def test_actual_worker_calls_engine_once_for_entire_cycle(
 def test_actual_worker_rejects_old_headers_and_invalid_preprocessed_payloads(
     create_worker_connection, header, pixel_count, message_fragment
 ):
-    configuration = AppConfig(roi=ROIConfig(x=0, y=0, w=40, h=20))
+    configuration = OcrPipelineConfig(roi=ROIConfig(x=0, y=0, w=40, h=20))
 
     class SimulatedEngine:
         process_preprocessed_cycle = Mock()
@@ -461,7 +459,7 @@ def test_actual_worker_reuses_engine_across_three_isolated_cycle_requests(monkey
     import src.ocr_pipeline.backends as backend_module
     import src.ocr_pipeline.config as configuration_module
 
-    configuration = AppConfig(roi=ROIConfig(x=0, y=0, w=40, h=20))
+    configuration = OcrPipelineConfig(roi=ROIConfig(x=0, y=0, w=40, h=20))
     configuration.ocr.image_batch_size = 2
     configuration.filters.discard_edge_lines = False
     initializations = []
@@ -498,7 +496,7 @@ def test_actual_worker_reuses_engine_across_three_isolated_cycle_requests(monkey
 
     # 保留真实 Engine，仅替换模型后端、配置读取和进程握手。
     monkeypatch.setattr(backend_module, "PaddleOCRBackend", RecordingCycleBackend)
-    monkeypatch.setattr(configuration_module, "load_config", lambda path: configuration)
+    monkeypatch.setattr(configuration_module, "load_ocr_pipeline_config", lambda path: configuration)
     monkeypatch.setattr(
         worker_module, "wait_for_parent_release", lambda connection: True
     )
@@ -592,7 +590,7 @@ def test_engine_cycle_preserves_coordinates_and_business_failure_boundary(failur
                 [OCRLine("DEF", [4, 6, 24, 18], 0.97)],
             ]
 
-    configuration = AppConfig(roi=ROIConfig(x=0, y=0, w=40, h=20))
+    configuration = OcrPipelineConfig(roi=ROIConfig(x=0, y=0, w=40, h=20))
     configuration.filters.discard_edge_lines = False
     engine = BeltOCREngine(configuration, backend=SimulatedBackend())
     images = build_preprocessed_images(2)

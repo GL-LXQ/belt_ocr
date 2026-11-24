@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from pydantic import ValidationError
 
-from src.ocr_pipeline.config import OCRConfig, SecondDetectionBoxMergeConfig, load_config
+from src.ocr_pipeline.config import OCRConfig, SecondDetectionBoxMergeConfig, load_ocr_pipeline_config
 from src.ocr_pipeline.second_detection_box_merge import merge_second_detection_boxes
 
 
@@ -136,7 +136,7 @@ def test_default_and_yaml_configuration_use_confirmed_parameters():
         "max_horizontal_overlap_ratio": 0.20,
     }
     assert OCRConfig().second_det_box_merge.model_dump() == expected
-    assert load_config(configuration_path).ocr.second_det_box_merge.model_dump() == expected
+    assert load_ocr_pipeline_config(configuration_path).ocr.second_det_box_merge.model_dump() == expected
 
 
 @pytest.mark.parametrize(

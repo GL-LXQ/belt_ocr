@@ -23,7 +23,7 @@ npm.cmd --prefix desktop ci
 ```
 
 - 桌面程序会启动本机后端。开发版默认使用 [config/config.yaml](config/config.yaml)，安装版的应用配置目录需要已有 `config.yaml`。可通过环境变量 `BELTVISION_CONFIG_DIR` 指定含该文件的绝对目录。业务库和证据目录的相对路径以 YAML 所在目录为准，仓库配置分别为 `../database/beltvision.sqlite3` 和 `../evidence`。开发版日志在 `log/`，周期时序日志在 `runtime/cycle-timing.log`。
-- 现场先在 YAML 中核对海康 MVS SDK 路径、Modbus 串口和机器 ID 对应的 DI 通道，再在“机器管理”配置并启用机器，填写实际相机序列号、单机 ROI 和固定帧率。完成后在“实时监测”点击“启动监测”。
+- 现场先在 YAML 中核对海康 MVS SDK 路径、Modbus 串口和机器 ID 对应的 DI 通道，再在“机器管理”配置并启用机器，填写实际相机序列号、单机 ROI 和固定帧率。未配置 `modbus_baudrate` 时使用 `115200`，仍使用 `9600` 的 IO 模块需在 YAML 中明确填写。完成后在“实时监测”点击“启动监测”。
 - 接手代码从 [桌面界面](desktop/src)、[本机 API](src/api) 和 [监测周期](src/runtime) 看起。[相机采集](src/camera) 负责硬件和取流，[文字处理](src/text_recognizer.py) 负责初筛、增强交接和终选，[OCR 流水线](src/ocr_pipeline) 负责两次 DET、判向和 REC。本机 API 的业务错误返回 `400`、`403`、`404` 或 `409`，请求模型校验失败和证据图无法识别返回 `422`。数据库故障返回 `500`，原始故障详情写入本机日志。
 
 ## 皮带 OCR 的现场条件

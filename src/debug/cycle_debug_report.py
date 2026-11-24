@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 import shutil
 import threading
-import yaml
 
 import cv2
 
@@ -17,6 +16,7 @@ from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
 from src.debug.cycle_debug_report_template import render_cycle_debug_html
 from src.models import Cycle, CycleFrame, OCRResult
 from src.ocr_pipeline.config import DiagnosticsConfig
+from src.yaml_document import load_yaml_document
 
 
 logger = logging.getLogger(__name__)
@@ -44,7 +44,7 @@ def resolve_debug_report_settings(configuration_directory: Path) -> tuple[bool, 
     configuration_path = resolved_directory / "config.yaml"
     section = {}
     if configuration_path.is_file():
-        document = yaml.safe_load(configuration_path.read_text(encoding="utf-8")) or {}
+        document = load_yaml_document(configuration_path)
         section = document.get("diagnostics") or {}
 
     # 校验配置并将相对输出目录解析为绝对路径。

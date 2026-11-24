@@ -556,6 +556,40 @@ def test_cycle_debug_report_prunes_oldest_cycles_and_keeps_unrelated_files(tmp_p
     assert (debug_directory / "readme.txt").is_file()
 
 
+def test_debug_report_settings_use_defaults_without_configuration_file(tmp_path):
+    """验证配置文件缺失或同名路径是目录时使用默认值。"""
+    configuration_directory = tmp_path / "config"
+    configuration_directory.mkdir()
+    defaults = (False, (tmp_path / "debug_cycles").resolve(), 20)
+    assert resolve_debug_report_settings(configuration_directory) == defaults
+
+    # 目录不作为配置文件读取。
+    (configuration_directory / "config.yaml").mkdir()
+    assert resolve_debug_report_settings(configuration_directory) == defaults
+
+
+@pytest.mark.parametrize("content", ["", "# 现场配置\n", "diagnostics: null\n"])
+def test_debug_report_settings_use_defaults_without_diagnostics(tmp_path, content):
+    """验证空配置和未填写的诊断段落沿用默认设置。"""
+    configuration_directory = tmp_path / "config"
+    configuration_directory.mkdir()
+    (configuration_directory / "config.yaml").write_text(content, encoding="utf-8")
+    assert resolve_debug_report_settings(configuration_directory) == (False, (tmp_path / "debug_cycles").resolve(), 20)
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [("diagnostics: [", "配置文件解析失败"), ("[]", "配置文件根节点必须是字典")],
+)
+def test_debug_report_settings_report_yaml_document_errors(tmp_path, content, message):
+    """验证文件语法错误或根节点类型错误会报告文件路径。"""
+    configuration_path = tmp_path / "config.yaml"
+    configuration_path.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match=message) as failure:
+        resolve_debug_report_settings(tmp_path)
+    assert str(configuration_path.resolve()) in str(failure.value)
+
+
 def test_debug_report_path_endpoint_creates_empty_index_and_validates_config(tmp_path):
     """验证打开报告接口按配置解析路径、按需生成空总入口，并校验配置参数。"""
     config_dir = tmp_path / "config"

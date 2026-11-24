@@ -7,7 +7,8 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from src.ocr_pipeline.config import OCRConfig, load_config
+from src.ocr_pipeline import load_ocr_pipeline_config
+from src.ocr_pipeline.config import OCRConfig
 from src.text_recognizer import TextRecognizer
 
 
@@ -67,7 +68,7 @@ def test_default_and_production_yaml_use_point_nine():
     configuration_path = Path(__file__).resolve().parents[1] / "config" / "config.yaml"
 
     assert OCRConfig().final_text_min_confidence == 0.9
-    assert load_config(configuration_path).ocr.final_text_min_confidence == 0.9
+    assert load_ocr_pipeline_config(configuration_path).ocr.final_text_min_confidence == 0.9
 
 
 @pytest.mark.parametrize("invalid_value", [-0.1, 1.1, True, None, "0.9", float("nan"), float("inf")])
@@ -80,4 +81,4 @@ def test_yaml_rejects_invalid_final_text_confidence(tmp_path, invalid_value):
     )
 
     with pytest.raises(ValidationError, match="final_text_min_confidence"):
-        load_config(configuration_path)
+        load_ocr_pipeline_config(configuration_path)

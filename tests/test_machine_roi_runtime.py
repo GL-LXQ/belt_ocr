@@ -11,7 +11,7 @@ import pytest
 from scripts import generate_ocr_history_data as history_module
 from scripts.simulate_cycle import load_camera_frames
 from src.camera.hikrobot_sdk import CameraFrame, MvsError, PIXEL_TYPE_MONO8
-from src.ocr_pipeline.config import load_config
+from src.ocr_pipeline.config import load_ocr_pipeline_config
 from src.ocr_pipeline.ocr_engine import BeltOCREngine
 from src.repo.machine_repo import MachineRepo
 from src.runtime.system_runtime import SystemRuntime
@@ -86,7 +86,7 @@ def test_different_sized_camera_frames_keep_local_origin_without_yaml_recrop(tmp
     # 共用 OCR 引擎按逐图元数据处理，不调用全幅裁剪入口。
     backend = Mock()
     backend.predict_cycle.return_value = [[], []]
-    engine = BeltOCREngine(load_config(path), backend=backend)
+    engine = BeltOCREngine(load_ocr_pipeline_config(path), backend=backend)
     engine._prepare_image = Mock(side_effect=AssertionError("不能重复裁剪相机区域"))
     inputs = [(frame.enhanced_image, {
         "roi_width": frame.roi_width,
@@ -132,4 +132,5 @@ def test_generated_machine_roi_matches_generated_yaml_defaults(tmp_path, monkeyp
     rows = MachineRepo(history_module.Path(result["database_path"])).list_all()
     saved_regions = [(row["roi_x"], row["roi_y"], row["roi_width"], row["roi_height"]) for row in rows]
     assert saved_regions == [(32, 64, 320, 160)] * 4
-    assert load_config(history_module.Path(result["config_path"])).roi.get_camera_region() == (32, 64, 320, 160)
+    configuration = load_ocr_pipeline_config(result["config_path"])
+    assert configuration.roi.get_camera_region() == (32, 64, 320, 160)

@@ -2,6 +2,7 @@ import asyncio
 import errno
 from contextlib import nullcontext
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ from src.api.app import create_app, handle_app_error
 from src.config_util import load_config, read_log_level
 from src.database import initialize_database_schema
 from src.exceptions import AppError, ConflictError, ValidationError
+from src.ocr_pipeline.config import load_ocr_pipeline_config
 from src.repo.machine_repo import MachineRepo
 from src.runtime import runtime_host as runtime_host_module
 from src.runtime import system_runtime as system_runtime_module
@@ -56,6 +58,41 @@ def create_configuration_file(configuration_directory: Path) -> None:
     (configuration_directory / "config.yaml").write_text(
         yaml.safe_dump(document, allow_unicode=True, sort_keys=False), encoding="utf-8"
     )
+
+
+@pytest.mark.parametrize("use_explicit_values", [False, True])
+def test_runtime_defaults_and_explicit_values(tmp_path: Path, use_explicit_values: bool) -> None:
+    # 准备含显式旧值或缺省字段的配置文档。
+    create_configuration_file(tmp_path)
+    configuration_path = tmp_path / "config.yaml"
+    document = yaml.safe_load(configuration_path.read_bytes())
+    if use_explicit_values:
+        document["application"]["frame_screening_memory_limit_mib"] = 2048
+        document["machine"]["max_inflight_cycles"] = 2
+        document["machine"]["frame_screening_queue_capacity"] = 256
+    else:
+        del document["camera"]["capture_timeout_ms"]
+        del document["io"]["modbus_baudrate"]
+    source_bytes = yaml.safe_dump(document, allow_unicode=True).encode("utf-8")
+    configuration_path.write_bytes(source_bytes)
+
+    # 核对运行配置生效的五项数值。
+    configuration = load_config(tmp_path)
+    values = (
+        configuration.frame_screening_memory_limit_mib,
+        configuration.capture_timeout_ms,
+        configuration.max_inflight_cycles,
+        configuration.frame_screening_queue_capacity,
+        configuration.modbus_baudrate,
+    )
+    expected_values = (2048, 3000, 2, 256, 9600) if use_explicit_values else (4096, 5000, 8, 512, 115200)
+    assert values == expected_values
+
+    # 核对配置页保持现有回填范围。
+    settings = ConfigurationService(tmp_path).read_configuration()["settings"]
+    assert settings["capture_timeout_ms"] == configuration.capture_timeout_ms
+    assert ("modbus_baudrate" in settings) is use_explicit_values
+    assert configuration_path.read_bytes() == source_bytes
 
 
 @pytest.mark.parametrize("image_format", [None, "jpg", "bmp"])
@@ -157,9 +194,8 @@ def test_evidence_image_format_rejects_invalid_configuration_and_drafts(
         load_config(tmp_path)
 
 
-def test_configuration_saves_preserve_comments_and_unedited_settings(
-    tmp_path: Path,
-) -> None:
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"])
+def test_configuration_saves_preserve_comments_and_unedited_settings(tmp_path: Path, line_ending: str) -> None:
     """验证连续保存保留中文注释、引号和未编辑的 OCR 参数。"""
     # 写入包含头注释、行尾注释和独立段落的完整配置。
     source = """# 现场系统配置，请保留参数说明。
@@ -200,14 +236,21 @@ roi:
   h: 240
 """
     configuration_path = tmp_path / "config.yaml"
-    configuration_path.write_text(source, encoding="utf-8")
+    source_bytes = source.replace("\n", line_ending).encode("utf-8")
+    configuration_path.write_bytes(source_bytes)
     original_document = yaml.safe_load(source)
     service = ConfigurationService(tmp_path)
     snapshot = service.read_configuration()
+    assert snapshot["revision"] == sha256(source_bytes).hexdigest()
     machine_reader = lambda: {"machines": [{
         "id": 1,
         "enabled": True,
     }]}
+
+    # 没有配置变化时保留文件的原始字节和版本。
+    saved = service.save_configuration({}, machine_reader, expected_revision=snapshot["revision"])
+    assert saved["revision"] == snapshot["revision"]
+    assert configuration_path.read_bytes() == source_bytes
 
     # 同一服务连续保存采集参数和机器通道。
     for timeout_ms, camera_gain, channel in (
@@ -225,7 +268,10 @@ roi:
         )
 
         # 核对全部原注释以及未编辑字段的引号、列表和空行。
-        saved_source = configuration_path.read_text(encoding="utf-8")
+        saved_bytes = configuration_path.read_bytes()
+        assert snapshot["revision"] == sha256(saved_bytes).hexdigest()
+        assert saved_bytes.count(b"\r\n") == (saved_bytes.count(b"\n") if line_ending == "\r\n" else 0)
+        saved_source = saved_bytes.decode("utf-8").replace("\r\n", "\n")
         for source_line in source.splitlines():
             if "#" in source_line:
                 assert source_line[source_line.index("#"):] in saved_source
@@ -695,8 +741,6 @@ def test_configuration_validation_error_is_not_conflict_error(tmp_path: Path) ->
 
 def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
     """验证新增字段写回所属段落，并传入运行模块的配置读取器。"""
-    from src.ocr_pipeline.config import load_config as load_ocr_configuration
-
     create_configuration_file(tmp_path)
     configuration_path = tmp_path / "config.yaml"
     document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
@@ -754,7 +798,7 @@ def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
 
     # 运行模块重新加载采集参数、ROI 和诊断开关。
     configuration = load_config(tmp_path)
-    recognition = load_ocr_configuration(configuration_path)
+    recognition = load_ocr_pipeline_config(configuration_path)
     assert configuration.capture_timeout_ms == 2500
     assert recognition.roi.x == 10
     assert recognition.roi.w == 640

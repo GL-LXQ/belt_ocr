@@ -6,7 +6,8 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from src.ocr_pipeline.config import ROIConfig, AppConfig
+from src.ocr_pipeline import OcrPipelineConfig
+from src.ocr_pipeline.config import ROIConfig
 from src.ocr_pipeline.ocr_engine import BeltOCREngine
 from test_two_stage_detection import (
     create_backend,
@@ -34,7 +35,7 @@ def prepare_cycle(count):
 
 def test_default_cycle_does_not_request_backend_diagnostics():
     backend = SimpleNamespace(predict_cycle=Mock(return_value=[[], []]))
-    engine = BeltOCREngine(AppConfig(roi=ROIConfig(x=0, y=0, w=600, h=100)), backend=backend)
+    engine = BeltOCREngine(OcrPipelineConfig(roi=ROIConfig(x=0, y=0, w=600, h=100)), backend=backend)
     prepared = prepare_cycle(2)
     assert len(engine.process_preprocessed_cycle(prepared)) == 2
     backend.predict_cycle.assert_called_once()
@@ -56,7 +57,7 @@ def test_model_failures_keep_prior_diagnostics_and_raise(create_backend, failed_
         ]
     else:
         recognition.predict.side_effect = RuntimeError("模型失败")
-    engine = BeltOCREngine(AppConfig(roi=ROIConfig(x=0, y=0, w=600, h=100)), backend=backend)
+    engine = BeltOCREngine(OcrPipelineConfig(roi=ROIConfig(x=0, y=0, w=600, h=100)), backend=backend)
     events = []
     with pytest.raises(RuntimeError, match="模型失败"):
         engine.process_preprocessed_cycle(
@@ -92,7 +93,7 @@ def test_orientation_is_reported_before_second_detection_and_recognition(
         return [{"dt_polys": polygons}]
 
     detection.predict.side_effect = detect
-    engine = BeltOCREngine(AppConfig(roi=ROIConfig(x=0, y=0, w=600, h=100)), backend=backend)
+    engine = BeltOCREngine(OcrPipelineConfig(roi=ROIConfig(x=0, y=0, w=600, h=100)), backend=backend)
     results = engine.process_preprocessed_cycle(
         prepare_cycle(1), diagnostic_callback=events.append
     )

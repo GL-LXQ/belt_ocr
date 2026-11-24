@@ -3,8 +3,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated, List, Literal, Optional, Union
 
-import yaml
 from pydantic import BaseModel, Field, StrictBool, field_validator, model_validator
+
+from src.yaml_document import load_yaml_document
 
 
 class SecondDetectionBoxMergeConfig(BaseModel):
@@ -360,7 +361,9 @@ class FilterConfig(BaseModel):
     strip_text: bool = True
 
 
-class AppConfig(BaseModel):
+class OcrPipelineConfig(BaseModel):
+    """定义 OCR 流程的识别、区域、预处理和调试配置。"""
+
     ocr: OCRConfig = Field(default_factory=OCRConfig)
     roi: ROIConfig
     preprocess: PreprocessConfig = Field(default_factory=PreprocessConfig)
@@ -369,7 +372,14 @@ class AppConfig(BaseModel):
     filters: FilterConfig = Field(default_factory=FilterConfig)
 
 
-def load_config(path: str | Path) -> AppConfig:
-    path = Path(path)
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    return AppConfig.model_validate(data)
+def load_ocr_pipeline_config(path: str | Path) -> OcrPipelineConfig:
+    """从 YAML 文件读取并校验 OCR 流程配置。
+
+    Args:
+        path: OCR 配置文件路径。
+
+    Returns:
+        校验后的 OCR 流程配置。
+    """
+    document = load_yaml_document(Path(path))
+    return OcrPipelineConfig.model_validate(document)

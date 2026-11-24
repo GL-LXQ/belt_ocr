@@ -2,7 +2,6 @@
 
 from pathlib import Path
 
-import yaml
 from pydantic import ValidationError as PydanticValidationError
 
 from src.capture_fps import validate_capture_fps
@@ -52,7 +51,7 @@ class MachineService:
             camera_region = load_default_camera_region(self.configuration_directory)
         except OSError as error:
             raise ValidationError("无法读取新建机器默认 ROI，请检查配置文件及访问权限。") from error
-        except (ValueError, TypeError, AttributeError, yaml.YAMLError) as error:
+        except (ValueError, TypeError, AttributeError) as error:
             raise ValidationError(f"新建机器默认 ROI 配置无效：{error}") from error
 
         # 返回新建机器表单使用的四个区域字段。

@@ -13,7 +13,7 @@ import pytest
 
 from ocr_debug import debug_ocr_image as debug
 from src.ocr_pipeline.backends.paddle_ocr_backend import PaddleOCRBackend
-from src.ocr_pipeline.config import ROIConfig, AppConfig, GrayscaleStep, PreprocessConfig
+from src.ocr_pipeline.config import GrayscaleStep, OcrPipelineConfig, PreprocessConfig, ROIConfig
 from src.ocr_pipeline.image_filters import EdgeFilterResult, NoTextFilterResult
 from src.ocr_pipeline.ocr_engine import BeltOCREngine
 
@@ -80,7 +80,7 @@ def probability_environment(tmp_path, monkeypatch, probability_maps):
         ),
     )
     monkeypatch.setitem(sys.modules, "paddleocr", constructors)
-    configuration = AppConfig(
+    configuration = OcrPipelineConfig(
         roi=ROIConfig(x=0, y=0, w=1000, h=100),
         preprocess=PreprocessConfig(steps=[GrayscaleStep()]),
     )

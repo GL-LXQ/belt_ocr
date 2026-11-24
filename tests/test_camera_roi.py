@@ -5,7 +5,7 @@ from unittest.mock import call
 import pytest
 
 from src.exceptions import MvsError
-from src.ocr_pipeline.config import ROIConfig, load_config
+from src.ocr_pipeline.config import ROIConfig, load_ocr_pipeline_config
 from test_camera_frame_rate import simulated_sdk
 
 
@@ -159,4 +159,4 @@ def test_configuration_requires_roi_section(tmp_path):
     configuration_path = tmp_path / "config.yaml"
     configuration_path.write_text("ocr: {}\n", encoding="utf-8")
     with pytest.raises(ValueError, match="roi"):
-        load_config(configuration_path)
+        load_ocr_pipeline_config(configuration_path)

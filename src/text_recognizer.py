@@ -32,7 +32,7 @@ from src.ocr_pipeline.image_filters import (
     analyze_edge_text,
     analyze_no_text_frame,
 )
-from src.ocr_pipeline.config import load_config
+from src.ocr_pipeline.config import load_ocr_pipeline_config
 from src.ocr_pipeline.ocr_subprocess import OcrProcess
 from src.ocr_pipeline.image_preprocess import ImagePreprocessor
 from src.ocr_pipeline.types import PreparedOCRFrame, PreparedROIFrame
@@ -122,7 +122,7 @@ class TextRecognizer:
         # 从当前配置目录读取统一配置文件。
         resolved_configuration_directory = configuration_directory.resolve()
         self.configuration_path = resolved_configuration_directory / "config.yaml"
-        config = load_config(self.configuration_path)
+        config = load_ocr_pipeline_config(self.configuration_path)
         self.final_text_min_confidence = config.ocr.final_text_min_confidence
         self.cycle_debug_enabled = config.diagnostics.enabled
         self.cycle_debug_output_dir = (resolved_configuration_directory / config.diagnostics.output_dir).resolve()

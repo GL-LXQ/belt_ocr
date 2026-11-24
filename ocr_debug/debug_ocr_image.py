@@ -49,7 +49,7 @@ from src.ocr_pipeline.image_filters import (
     analyze_edge_text,
     analyze_no_text_frame,
 )
-from src.ocr_pipeline.config import load_config
+from src.ocr_pipeline.config import load_ocr_pipeline_config
 from src.ocr_pipeline.backends.paddle_ocr_backend import PaddleOCRBackend
 from src.ocr_pipeline.ocr_engine import BeltOCREngine
 from src.ocr_pipeline.image_preprocess import prepare_roi
@@ -319,7 +319,7 @@ def create_engine(
     # 配置路径固定从项目根目录解析，避免受到当前工作目录影响。
     configured_directory = Path(os.environ.get("BELTVISION_CONFIG_DIR", PROJECT_ROOT / "config"))
     path = config_path or configured_directory / "config.yaml"
-    config = load_config(path)
+    config = load_ocr_pipeline_config(path)
     return BeltOCREngine(config, backend=backend)
 
 

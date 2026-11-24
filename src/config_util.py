@@ -4,8 +4,8 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 
-import yaml
 from src.exceptions import ConfigurationValidationError
+from src.yaml_document import load_yaml_document
 
 
 DEFAULT_QUALIFIED_FRAME_COUNT = 24
@@ -33,8 +33,7 @@ def load_default_camera_region(configuration_directory: Path) -> tuple[int, int,
     from src.ocr_pipeline.config import ROIConfig
 
     # 只读取当前配置目录中的默认区域。
-    with (configuration_directory / "config.yaml").open(encoding="utf-8") as config_file:
-        document = yaml.safe_load(config_file) or {}
+    document = load_yaml_document(configuration_directory / "config.yaml")
     return ROIConfig.model_validate(document.get("roi") or {}).get_camera_region()
 
 
@@ -133,8 +132,7 @@ def load_displacement_filter_config(configuration_path: Path) -> DisplacementFil
         return DisplacementFilterConfig()
 
     # 读取 camera.displacement_filter 并执行校验。
-    with configuration_path.open(encoding="utf-8") as config_file:
-        section_settings = yaml.safe_load(config_file) or {}
+    section_settings = load_yaml_document(configuration_path)
     camera_section = section_settings.get("camera") or {}
     return parse_displacement_filter_config(camera_section.get("displacement_filter"))
 
@@ -166,9 +164,9 @@ class AppConfig:
     evidence_directory: Path  # 证据图片根目录
     mvs_development_directory: Path  # MVS SDK 开发目录
     evidence_image_format: str = "jpg"  # 证据图片保存格式：jpg 或 bmp
-    frame_screening_memory_limit_mib: int = 2048  # 全部机器图片初筛内存预算，单位 MiB
+    frame_screening_memory_limit_mib: int = 4096  # 全部机器图片初筛内存预算，单位 MiB
     capture_qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT  # 停拍和 OCR 共用的目标合格帧数
-    capture_timeout_ms: int = 3000  # 等待合格帧的采集安全超时时间，毫秒
+    capture_timeout_ms: int = 5000  # 等待合格帧的采集安全超时时间，毫秒
     camera_timeout_ms: int = 50  # 单次取帧超时，毫秒
     camera_pixel_format: str | None = None  # 公共相机像素格式
     camera_exposure_time_us: float | None = None  # 公共相机曝光时间，微秒
@@ -182,15 +180,15 @@ class AppConfig:
     maximum_frequency_hz: float = 10000.0  # 有效频率上限
     ocr_result_timeout_ms: int = 30000  # OCR 处理期限，毫秒
     max_cycle_open_ms: int = 60000  # 周期关闭期限，毫秒
-    max_inflight_cycles: int = 2  # 单机未完整回收周期容量
+    max_inflight_cycles: int = 8  # 单机未完整回收周期容量
     event_queue_capacity: int = 128  # 单机事件队列容量
     frame_screening_worker_count: int = 1  # 单机图片初筛工作线程数
-    frame_screening_queue_capacity: int = 256  # 单机图片交接队列容量
+    frame_screening_queue_capacity: int = 512  # 单机图片交接队列容量
     shutdown_timeout_ms: int = 30000  # 正常停止等待后台周期的总期限，毫秒
     log_level: str = "INFO"  # 正式运行日志级别
     mvs_dll_directory: Path | None = None  # SDK 动态库搜索目录
     modbus_serial_port: str | None = None  # Modbus RTU 串口名称
-    modbus_baudrate: int = 9600  # Modbus RTU 波特率
+    modbus_baudrate: int = 115200  # Modbus RTU 波特率
     modbus_parity: str = "N"  # Modbus RTU 校验方式
     modbus_stopbits: int = 1  # Modbus RTU 停止位数量
     modbus_bytesize: int = 8  # Modbus RTU 数据位数量
@@ -362,7 +360,7 @@ def read_configuration_settings(configuration_directory: Path) -> dict:
                 "mvs_development_directory": Path("D:/app/HIK/MVS/Development"),  # SDK 目录
                 "mvs_dll_directory": None,  # 使用默认动态库目录
                 "capture_qualified_frame_count": 24,  # 停拍和 OCR 共用的目标合格帧数
-                "capture_timeout_ms": 3000,  # 采集安全超时，毫秒
+                "capture_timeout_ms": 5000,  # 采集安全超时，毫秒
                 "camera_timeout_ms": 50,  # 取帧超时，毫秒
                 "camera_pixel_format": "Mono8",  # 相机像素格式
                 "camera_exposure_time_us": 80.0,  # 相机曝光时间，微秒
@@ -378,7 +376,7 @@ def read_configuration_settings(configuration_directory: Path) -> dict:
                 "max_cycle_open_ms": 60000,  # 周期关闭期限，毫秒
                 "event_queue_capacity": 128,  # 单机事件队列容量
                 "modbus_serial_port": None,  # Modbus RTU 串口名称
-                "modbus_baudrate": 9600,  # Modbus RTU 波特率
+                "modbus_baudrate": 115200,  # Modbus RTU 波特率
                 "modbus_parity": "N",  # Modbus RTU 校验方式
                 "modbus_stopbits": 1,  # Modbus RTU 停止位数量
                 "modbus_bytesize": 8,  # Modbus RTU 数据位数量
@@ -394,8 +392,7 @@ def read_configuration_settings(configuration_directory: Path) -> dict:
     """
     # 解析配置目录并读取单一 YAML 文件。
     configuration_directory = configuration_directory.resolve()
-    with (configuration_directory / "config.yaml").open(encoding="utf-8") as config_file:
-        section_settings = yaml.safe_load(config_file)
+    section_settings = load_yaml_document(configuration_directory / "config.yaml")
 
     return prepare_configuration_settings(section_settings, configuration_directory)
 
@@ -475,11 +472,7 @@ def read_log_level(configuration_directory: Path) -> str | None:
         return None
 
     # 解析 YAML 文件并提取日志级别，格式错误直接终止启动。
-    try:
-        with configuration_path.open(encoding="utf-8") as config_file:
-            section_settings = yaml.safe_load(config_file) or {}
-    except yaml.YAMLError as error:
-        raise ValueError(f"配置文件解析失败：{configuration_path}") from error
+    section_settings = load_yaml_document(configuration_path)
     return (section_settings.get("logging") or {}).get("log_level")
 
 
@@ -496,7 +489,7 @@ def load_config(configuration_directory: Path) -> AppConfig:
                 evidence_directory=Path("evidence"),  # 图片目录绝对路径
                 mvs_development_directory=Path("D:/app/HIK/MVS/Development"),  # SDK 路径
                 capture_qualified_frame_count=24,  # 停拍和 OCR 共用的目标合格帧数
-                capture_timeout_ms=3000,  # 采集安全超时，毫秒
+                capture_timeout_ms=5000,  # 采集安全超时，毫秒
                 camera_timeout_ms=50,  # 单次取帧超时
                 camera_pixel_format="Mono8",  # 相机像素格式
                 camera_exposure_time_us=80.0,  # 相机曝光时间，微秒
@@ -514,7 +507,7 @@ def load_config(configuration_directory: Path) -> AppConfig:
                 shutdown_timeout_ms=30000,  # 正常停止等待期限，毫秒
                 mvs_dll_directory=None,  # SDK 动态库搜索目录
                 modbus_serial_port=None,  # Modbus RTU 串口名称
-                modbus_baudrate=9600,  # Modbus RTU 波特率
+                modbus_baudrate=115200,  # Modbus RTU 波特率
                 modbus_parity="N",  # Modbus RTU 校验方式
                 modbus_stopbits=1,  # Modbus RTU 停止位数量
                 modbus_bytesize=8,  # Modbus RTU 数据位数量

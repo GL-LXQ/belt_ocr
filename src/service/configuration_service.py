@@ -26,6 +26,7 @@ from src.config_util import (
     validate_io_configuration,
 )
 from src.exceptions import ConfigurationValidationError, ConflictError, ValidationError
+from src.yaml_document import parse_yaml_document
 
 
 logger = logging.getLogger(__name__)
@@ -172,14 +173,14 @@ class ConfigurationService:
             # 读取并解析配置文件，失败时保留上次成功读取的内容。
             try:
                 source_bytes = self.configuration_path.read_bytes()
-                document = yaml.safe_load(source_bytes.decode("utf-8"))
+                document = parse_yaml_document(source_bytes, self.configuration_path)
                 settings = prepare_configuration_settings(document, self.configuration_directory)
                 settings = prepare_editable_settings(document, settings)
             except FileNotFoundError as error:
                 raise ValidationError("未找到配置文件，请检查配置目录后重新读取。") from error
             except (OSError, UnicodeError) as error:
                 raise ValidationError(f"无法读取配置文件，请检查文件和访问权限。\n{error}") from error
-            except (yaml.YAMLError, ValueError, TypeError, KeyError, AttributeError) as error:
+            except (ValueError, TypeError, KeyError, AttributeError) as error:
                 raise ValidationError(f"配置文件格式或字段结构异常，请检查后重新读取。\n{error}") from error
 
             # 保存原始配置，并返回独立的页面数据副本。
@@ -433,7 +434,8 @@ class ConfigurationService:
 
                 # 按原换行格式更新配置树中的数值，保留注释和空行。
                 source_text = self.source_bytes.decode("utf-8")
-                yaml_formatter.line_break = "\r\n" if "\r\n" in source_text else "\n"
+                line_ending = "\r\n" if "\r\n" in source_text else "\n"
+                yaml_formatter.line_break = line_ending
                 commented_document = yaml_formatter.load(
                     source_text.replace("\r\n", "\n")
                 )
@@ -444,7 +446,10 @@ class ConfigurationService:
                 # 将带注释的配置树输出为待保存内容。
                 content_buffer = StringIO()
                 yaml_formatter.dump(commented_document, content_buffer)
-                content = content_buffer.getvalue().encode("utf-8")
+
+                # 统一输出文本和注释中的换行格式。
+                output_text = content_buffer.getvalue().replace("\r\n", "\n")
+                content = output_text.replace("\n", line_ending).encode("utf-8")
 
                 # 在同目录写完临时文件并关闭句柄，兼容 Windows 替换。
                 with tempfile.NamedTemporaryFile(
