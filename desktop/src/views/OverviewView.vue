@@ -2137,6 +2137,13 @@ onBeforeUnmount(() => {
   }
 }
 
+@media (max-height: 820px) {
+  .upper-deck-layer {
+    padding: 8px 18px 0;
+    gap: 6px;
+  }
+}
+
 @media (max-height: 760px) {
   .ms-body {
     padding: 2px 0 4px;

@@ -716,7 +716,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .overview-deck {
   display: grid;
-  grid-template-columns: minmax(340px, 1.08fr) minmax(390px, 1.36fr) minmax(310px, 1.02fr);
+  grid-template-columns: minmax(360px, 1.16fr) minmax(380px, 1.3fr) minmax(310px, 1fr);
   gap: 0;
   padding: 2px 2px 0;
   pointer-events: none;
@@ -724,8 +724,8 @@ onBeforeUnmount(() => {
 
 .deck-panel {
   position: relative;
-  height: clamp(198px, 27.2vh, 240px);
-  padding: 4px 20px 6px;
+  height: clamp(220px, 31vh, 304px);
+  padding: 6px 22px 8px;
   display: flex;
   flex-direction: column;
   background: transparent;
@@ -766,15 +766,15 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-bottom: 6px;
+  padding-bottom: 8px;
   flex: none;
 }
 
 .panel-title {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  font-size: 13px;
+  gap: 8px;
+  font-size: 14px;
   font-weight: 700;
   color: var(--ov-ink-1);
   letter-spacing: 0.015em;
@@ -782,8 +782,8 @@ onBeforeUnmount(() => {
 }
 
 .panel-title i {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: var(--ov-accent);
   box-shadow: 0 0 8px rgba(98, 198, 247, 0.65);
@@ -805,7 +805,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 10px;
   font-family: var(--ov-font-mono);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--ov-ink-3);
   font-variant-numeric: tabular-nums;
@@ -813,19 +813,19 @@ onBeforeUnmount(() => {
 }
 
 .meta-pill {
-  padding: 1px 7px;
+  padding: 1.5px 8px;
   border-radius: 999px;
   background: rgba(98, 198, 247, 0.12);
   border: 1px solid rgba(114, 214, 255, 0.24);
   color: var(--ov-ink-2);
   font-family: var(--ov-font-mono);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 650;
 }
 
 .meta-inline {
   color: var(--ov-ink-3);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
 }
 
@@ -837,7 +837,7 @@ onBeforeUnmount(() => {
 .delta-pill {
   color: var(--ov-emerald-ink);
   font-family: var(--ov-font-mono);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
 }
 
@@ -854,7 +854,7 @@ onBeforeUnmount(() => {
   position: relative;
   width: 100%;
   height: 1px;
-  margin-bottom: 8px;
+  margin-bottom: 10px;
   background: linear-gradient(
     90deg,
     rgba(110, 214, 255, 0.42) 0%,
@@ -921,8 +921,8 @@ onBeforeUnmount(() => {
 
 .mini-dial-box {
   position: relative;
-  width: 140px;
-  height: 140px;
+  width: 156px;
+  height: 156px;
   flex: none;
 }
 
@@ -938,12 +938,12 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 11px;
+  gap: 14px;
 }
 
 .odo-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1.04fr) minmax(0, 1.08fr) minmax(0, 0.88fr);
 }
 
 .odo-tile {
@@ -951,11 +951,11 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: 0 10px 0 0;
+  padding: 0 9px 0 0;
 }
 
 .odo-tile + .odo-tile {
-  padding-left: 12px;
+  padding-left: 11px;
 }
 
 .odo-tile + .odo-tile::before {
@@ -970,11 +970,11 @@ onBeforeUnmount(() => {
 
 .odo-accent-bar {
   display: block;
-  width: 16px;
-  height: 2px;
+  width: 20px;
+  height: 2.5px;
   border-radius: 99px;
   background: var(--ov-accent);
-  margin-bottom: 1px;
+  margin-bottom: 2px;
   opacity: 0.88;
 }
 
@@ -994,7 +994,7 @@ onBeforeUnmount(() => {
 }
 
 .odo-label {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--ov-ink-2);
   white-space: nowrap;
@@ -1019,11 +1019,11 @@ onBeforeUnmount(() => {
 .odometer {
   display: inline-flex;
   align-items: baseline;
-  height: 32px;
+  height: 38px;
   font-family: var(--ov-font-mono);
-  font-size: 25px;
+  font-size: 30px;
   font-weight: 800;
-  line-height: 32px;
+  line-height: 38px;
   letter-spacing: -0.025em;
   color: var(--ov-ink-1);
   font-variant-numeric: tabular-nums;
@@ -1042,7 +1042,7 @@ onBeforeUnmount(() => {
 
 .odo-slot {
   display: inline-block;
-  height: 32px;
+  height: 38px;
   overflow: hidden;
 }
 
@@ -1055,8 +1055,8 @@ onBeforeUnmount(() => {
 
 .odo-drum span {
   display: block;
-  height: 32px;
-  line-height: 32px;
+  height: 38px;
+  line-height: 38px;
   text-align: center;
 }
 
@@ -1069,16 +1069,16 @@ onBeforeUnmount(() => {
 .machine-bars {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 7px;
 }
 
 .m-bar-btn {
   display: grid;
-  grid-template-columns: minmax(56px, 76px) 1fr 44px 46px;
+  grid-template-columns: minmax(60px, 82px) 1fr 48px 52px;
   align-items: center;
   gap: 8px;
-  padding: 3px 6px;
-  margin: 0 -6px;
+  padding: 4px 7px;
+  margin: 0 -7px;
   border-radius: 6px;
   border: 0;
   background: transparent;
@@ -1108,9 +1108,9 @@ onBeforeUnmount(() => {
 .m-bar-name {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 650;
   color: var(--ov-ink-1);
   white-space: nowrap;
@@ -1127,8 +1127,8 @@ onBeforeUnmount(() => {
 }
 
 .m-bar-dot {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--ov-emerald);
   flex: none;
@@ -1204,7 +1204,7 @@ onBeforeUnmount(() => {
 
 .m-bar-rate {
   font-family: var(--ov-font-mono);
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 700;
   color: var(--ov-ink-1);
   text-align: right;
@@ -1217,7 +1217,7 @@ onBeforeUnmount(() => {
 
 .m-bar-hz {
   font-family: var(--ov-font-mono);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--ov-ink-3);
   text-align: right;
@@ -1241,8 +1241,8 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding-top: 6px;
-  font-size: 11px;
+  padding-top: 8px;
+  font-size: 12px;
   color: var(--ov-ink-3);
   flex: none;
 }
@@ -1265,7 +1265,7 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  font-size: 10.5px;
+  font-size: 11.5px;
 }
 
 .trend-legend span {
@@ -1387,7 +1387,7 @@ onBeforeUnmount(() => {
   gap: 5px;
   color: var(--ov-amber-ink);
   font-family: var(--ov-font-mono);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 650;
   white-space: nowrap;
   overflow: hidden;
@@ -1403,23 +1403,54 @@ onBeforeUnmount(() => {
   flex: none;
 }
 
-@media (max-width: 1440px) {
+@media (max-width: 1440px), (max-height: 820px) {
   .mini-dial-box {
-    width: 124px;
-    height: 124px;
+    width: 132px;
+    height: 132px;
+  }
+  .kpi-body {
+    gap: 12px;
+  }
+  .kpi-right {
+    gap: 10px;
+  }
+  .odo-tile {
+    padding-right: 7px;
+  }
+  .odo-tile + .odo-tile {
+    padding-left: 9px;
   }
   .odometer {
-    font-size: 22px;
-    height: 28px;
-    line-height: 28px;
+    font-size: 25px;
+    height: 32px;
+    line-height: 32px;
   }
   .odo-slot,
   .odo-drum span {
-    height: 28px;
-    line-height: 28px;
+    height: 32px;
+    line-height: 32px;
+  }
+  .odo-label {
+    font-size: 11px;
+  }
+  .odo-pct {
+    font-size: 10px;
+  }
+  .machine-bars {
+    gap: 5px;
+  }
+  .m-bar-btn {
+    padding: 3px 6px;
+  }
+  .m-bar-name,
+  .m-bar-rate {
+    font-size: 11.5px;
+  }
+  .m-bar-hz {
+    font-size: 10.5px;
   }
   .deck-panel {
-    padding: 4px 14px 6px;
+    padding: 5px 15px 6px;
   }
 }
 

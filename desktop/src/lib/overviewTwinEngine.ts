@@ -2674,8 +2674,8 @@ export function createOverviewTwinEngine(
     } else {
       const targetCfg = OVERVIEW_DEFAULT_SLOTS.find((item) => item.slotIndex === machineId)
       if (!targetCfg) return
-      camCtrl.targetLook.set(targetCfg.posX + 0.36, 2.22, 0.0)
-      camCtrl.targetRadius = 6.18
+      camCtrl.targetLook.set(targetCfg.posX + 0.36, 2.38, 0.0)
+      camCtrl.targetRadius = 6.42
       camCtrl.targetTheta = 0.14
       camCtrl.targetPhi = 1.24
     }

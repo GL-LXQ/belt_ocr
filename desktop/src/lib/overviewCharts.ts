@@ -434,10 +434,10 @@ export function drawOpticalTrendChart(
   const bucketCount = trend.length
   if (bucketCount === 0) return
 
-  const padLeft = 30
+  const padLeft = 32
   const padRight = 10
-  const padTop = 16
-  const padBottom = 20
+  const padTop = 18
+  const padBottom = 22
   const plotW = width - padLeft - padRight
   const plotH = Math.max(38, height - padTop - padBottom)
   const baseY = Math.round(padTop + plotH) + 0.5
@@ -452,7 +452,7 @@ export function drawOpticalTrendChart(
   const hasHover = trendState.hoverIndex !== null && trendState.hoverIndex >= 0
 
   // 绘制极淡水平参考虚线与 Y 轴刻度。
-  ctx.font = `600 10px ${OVERVIEW_MONO_FONT}`
+  ctx.font = `600 11px ${OVERVIEW_MONO_FONT}`
   ctx.textAlign = 'right'
   ctx.textBaseline = 'middle'
   const yTicks: [number, string][] = [
@@ -647,7 +647,7 @@ export function drawOpticalTrendChart(
       ctx.lineTo(peakX - 2.8, peakY)
       ctx.closePath()
       ctx.fill()
-      ctx.font = `700 9.5px ${OVERVIEW_MONO_FONT}`
+      ctx.font = `700 10.5px ${OVERVIEW_MONO_FONT}`
       ctx.textAlign = 'left'
       ctx.textBaseline = 'middle'
       ctx.fillStyle = 'rgba(180, 242, 255, 0.88)'
@@ -703,7 +703,7 @@ export function drawOpticalTrendChart(
   }
 
   // 绘制首尾及当前时段 X 轴时间标签。
-  ctx.font = `600 10px ${OVERVIEW_MONO_FONT}`
+  ctx.font = `600 11px ${OVERVIEW_MONO_FONT}`
   ctx.textBaseline = 'top'
   ctx.fillStyle = 'rgba(146, 178, 214, 0.72)'
   ctx.textAlign = 'left'
@@ -752,8 +752,8 @@ export function drawOpticalSpectrumChart(
 
   const padLeft = 8
   const padRight = 8
-  const padTop = 18
-  const padBottom = 20
+  const padTop = 20
+  const padBottom = 22
   const plotW = width - padLeft - padRight
   const plotH = Math.max(34, height - padTop - padBottom)
   const baseY = Math.round(padTop + plotH) + 0.5
@@ -799,7 +799,7 @@ export function drawOpticalSpectrumChart(
   ctx.stroke()
 
   // 绘制顶部三区微标。
-  ctx.font = `600 10px ${OVERVIEW_SANS_FONT}`
+  ctx.font = `600 11px ${OVERVIEW_SANS_FONT}`
   ctx.textBaseline = 'top'
   ctx.textAlign = 'center'
   ctx.fillStyle = 'rgba(255, 198, 116, 0.78)'
@@ -964,7 +964,7 @@ export function drawOpticalSpectrumChart(
   }
 
   // 绘制底部频率标尺刻度。
-  ctx.font = `600 10px ${OVERVIEW_MONO_FONT}`
+  ctx.font = `600 11px ${OVERVIEW_MONO_FONT}`
   ctx.textBaseline = 'top'
   ctx.fillStyle = 'rgba(146, 178, 214, 0.72)'
   ctx.textAlign = 'left'
