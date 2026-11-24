@@ -13,7 +13,7 @@ from uuid import uuid4
 from src.logging_config import format_exception_traceback, summarize_log_reason
 from src.camera.camera import Camera, CaptureTask
 from src.config_util import MachineConfig, AppConfig
-from src.cycle_debug_report import CycleDebugReportWriter, build_cycle_debug_report
+from src.debug.cycle_debug_report import CycleDebugReportWriter, build_cycle_debug_report
 from src.frequency_adapter import FrequencyAdapter
 from src.frame_screening import FrameScreeningContext, FrameScreeningWorker
 from src.evidence_storage import (

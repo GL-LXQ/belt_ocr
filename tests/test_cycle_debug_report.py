@@ -16,7 +16,7 @@ from starlette.testclient import TestClient
 from src.api.app import create_app
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
 from src.config_util import AppConfig, DisplacementFilterConfig, MachineConfig
-from src.cycle_debug_report import (
+from src.debug.cycle_debug_report import (
     CycleDebugReportWriter,
     ensure_debug_report_index,
     resolve_debug_report_settings,

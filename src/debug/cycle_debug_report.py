@@ -14,7 +14,7 @@ import yaml
 import cv2
 
 from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
-from src.cycle_debug_report_template import render_cycle_debug_html
+from src.debug.cycle_debug_report_template import render_cycle_debug_html
 from src.models import Cycle, CycleFrame, OCRResult
 from src.ocr_pipeline.config import DiagnosticsConfig
 

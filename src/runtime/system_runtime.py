@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from src.logging_config import format_exception_traceback, summarize_log_reason
 from src.camera.camera import Camera
 from src.camera.hikrobot_sdk import load_mvs_sdk
-from src.cycle_debug_report import CycleDebugReportWriter
+from src.debug.cycle_debug_report import CycleDebugReportWriter
 from src.exceptions import MvsError, OcrAbortedError, OcrProcessError
 from src.config_util import AppConfig, MachineConfig, validate_io_configuration
 from src.repo.machine_repo import MachineRepo

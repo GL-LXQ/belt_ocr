@@ -9,7 +9,7 @@ from pydantic import JsonValue
 from starlette.responses import JSONResponse
 
 from src.config_util import AppConfig
-from src.cycle_debug_report import ensure_debug_report_index, resolve_debug_report_settings
+from src.debug.cycle_debug_report import ensure_debug_report_index, resolve_debug_report_settings
 from src.api.models import ApiResult, ConfigurationSaveInput
 from src.api.responses import make_response
 from src.result import Result
