@@ -8,9 +8,10 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from src.api.app import handle_app_error
 from src.api.machine_routes import create_machine_router
 from src.database import initialize_database_schema
-from src.exceptions import MachineServiceError, MachineValidationError
+from src.exceptions import AppError, MachineServiceError, ValidationError
 from src.repo.machine_repo import MachineRepo
 from src.runtime import runtime_host as host_module
 from src.runtime.runtime_host import RuntimeHost
@@ -34,6 +35,7 @@ def machine_api(machine_service, monkeypatch, tmp_path):
     """使用真实命令锁和机器服务。"""
     monkeypatch.setattr(host_module, "HardwareOwnershipLock", nullcontext)
     application = FastAPI()
+    application.add_exception_handler(AppError, handle_app_error)
     application.state.machine_service = machine_service
     host = RuntimeHost(tmp_path, machine_service.list_machines)
     application.state.runtime_host = host
@@ -72,7 +74,7 @@ def test_fps_update_preserves_other_machine_and_refreshes_modified_time(machine_
 @pytest.mark.parametrize("capture_fps", [0, -1, True, "5", math.inf, math.nan, 10**400])
 def test_invalid_fps_does_not_replace_saved_configuration(machine_service, capture_fps):
     save_machine_fps(machine_service, 1, 5)
-    with pytest.raises(MachineValidationError, match="固定帧率") as raised:
+    with pytest.raises(ValidationError, match="固定帧率") as raised:
         save_machine_fps(machine_service, 1, capture_fps)
     assert raised.value.field == "capture_fps"
     assert read_machine(machine_service, 1)["capture_fps"] == 5
@@ -166,8 +168,11 @@ def test_invalid_fps_preserves_machine_and_roi(machine_api, machine_service, met
     with TestClient(application) as client:
         result = getattr(client, method)("/machines" if method == "post" else "/machines/1", json=payload)
     assert not result.is_success
-    if capture_fps in (0, -1):
+    if type(capture_fps) is int:
+        assert result.status_code == 400
         assert result.json()["data"]["field"] == "capture_fps"
+    else:
+        assert result.status_code == 422
     assert machine_service.list_machines() == original
 
 
@@ -206,7 +211,7 @@ def test_fps_database_failure_rolls_back_machine_fields_and_roi(machine_service,
         },
         "capture_fps": 25,
     }
-    with pytest.raises(MachineServiceError, match="机器保存失败"):
+    with pytest.raises(sqlite3.IntegrityError, match="fps write failed"):
         if create:
             machine_service.create_machine("新机器名", "NEWCAM", "NEWFREQ", **arguments)
         else:

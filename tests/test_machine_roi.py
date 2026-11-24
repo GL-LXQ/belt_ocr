@@ -5,6 +5,7 @@ import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import httpx
@@ -16,7 +17,7 @@ from src.api.app import create_app
 from src.config_util import DEFAULT_CAMERA_REGION, MACHINE_ROI_FIELDS
 from src.database import initialize_database_schema
 from src import database as database_module
-from src.exceptions import MachineServiceError, MachineValidationError
+from src.exceptions import ValidationError
 from src.repo.machine_repo import MachineRepo
 from src.runtime import runtime_host as host_module
 from src.runtime.runtime_host import RuntimeHost
@@ -382,11 +383,11 @@ def test_service_rejects_invalid_roi_without_changing_machine(roi_service, field
     original = roi_service.list_machines()
     settings = roi_service.get_machine_defaults()
     settings[field] = value
-    with pytest.raises(MachineValidationError) as error:
+    with pytest.raises(ValidationError) as error:
         roi_service.update_machine(1, "甲", "CAM1", "FREQ1", roi_settings=settings)
     assert error.value.field == field
     assert roi_service.list_machines() == original
-    with pytest.raises(MachineValidationError):
+    with pytest.raises(ValidationError):
         roi_service.create_machine("乙", "CAM2", "FREQ2", roi_settings=settings)
     assert roi_service.list_machines() == original
 
@@ -395,7 +396,7 @@ def test_service_rejects_invalid_roi_without_changing_machine(roi_service, field
 def test_partial_roi_is_rejected(roi_service, field):
     settings = roi_service.get_machine_defaults()
     del settings[field]
-    with pytest.raises(MachineValidationError) as error:
+    with pytest.raises(ValidationError) as error:
         roi_service.create_machine("甲", "CAM1", "FREQ1", roi_settings=settings)
     assert error.value.field == field
     assert roi_service.list_machines()["machines"] == []
@@ -405,7 +406,7 @@ def test_missing_yaml_defaults_does_not_break_editing_existing_machine(roi_servi
     roi_service.create_machine("甲", "CAM1", "FREQ1")
     (roi_service.configuration_directory / "config.yaml").unlink()
     roi_service.update_machine(1, "甲", "CAM1", "FREQ1", enabled=False)
-    with pytest.raises(MachineServiceError, match="默认 ROI"):
+    with pytest.raises(ValidationError, match="默认 ROI"):
         roi_service.create_machine("乙", "CAM2", "FREQ2")
     assert len(roi_service.list_machines()["machines"]) == 1
 
@@ -445,8 +446,59 @@ async def test_defaults_and_machine_api_use_current_configuration_directory(roi_
 
         # 基本范围错误保留业务字段名且不替换旧值。
         response = await client.put("/api/v1/machines/1", json={**payload, "roi_width": 0})
+        assert response.status_code == 400
         assert response.json()["data"]["field"] == "roi_width"
         assert roi_service.list_machines()["machines"][0]["roi_width"] == defaults["roi_width"]
+
+
+@pytest.mark.asyncio
+async def test_machine_api_reports_conflict_missing_machine_and_database_failure(roi_api, roi_service, caplog):
+    application, _ = roi_api
+    roi_service.create_machine("甲", "CAM1", "FREQ1")
+    transport = httpx.ASGITransport(app=application, client=("127.0.0.1", 1), raise_app_exceptions=False)
+    headers = {"Authorization": "Bearer " + "r" * 32}
+    payload = {
+        "machine_name": "乙",
+        "camera_serial": "CAM2",
+        "frequency_meter_serial": "FREQ2",
+    }
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1", headers=headers) as client:
+        # 重复字段返回可定位的冲突响应。
+        duplicate = await client.post("/api/v1/machines", json={**payload, "camera_serial": "CAM1"})
+        assert duplicate.status_code == 409
+        assert duplicate.json()["data"] == {"field": "camera_serial"}
+
+        # 修改不存在的机器返回 404，删除仍可重复执行。
+        assert (await client.put("/api/v1/machines/99", json=payload)).status_code == 404
+        assert (await client.delete("/api/v1/machines/99")).status_code == 200
+
+        # 数据库拒绝写入后返回通用提示，日志记录原始原因。
+        with sqlite3.connect(roi_service.machine_repo.database_path) as connection:
+            connection.execute("CREATE TRIGGER fail_machine BEFORE INSERT ON machine "
+                               "BEGIN SELECT RAISE(ABORT, 'machine insert failure'); END")
+        failure = await client.post("/api/v1/machines", json=payload)
+        assert failure.status_code == 500
+        assert failure.json()["message"] == "服务处理失败，请查看本机日志后重试。"
+        assert "machine insert failure" in caplog.text
+        assert len(roi_service.list_machines()["machines"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_monitoring_machine_read_failure_preserves_operator_message(tmp_path, monkeypatch, caplog):
+    def read_machines():
+        raise sqlite3.OperationalError("internal machine database failure")
+
+    ownership_lock = SimpleNamespace(acquire=lambda: None, release=lambda: None)
+    memory_monitor = SimpleNamespace(start_sampling=lambda: None, stop_sampling=lambda: None)
+    monkeypatch.setattr(host_module, "HardwareOwnershipLock", lambda: ownership_lock)
+    host = RuntimeHost(tmp_path, read_machines, gpu_memory_monitor=memory_monitor)
+
+    # 启动失败保留面向操作员的提示，并记录数据库原始错误。
+    assert (await host.start()).success
+    await host.task
+    assert host.status == "failed"
+    assert host.failure_summary == "机器列表读取失败。"
+    assert "internal machine database failure" in caplog.text
 
 
 @pytest.mark.asyncio

@@ -14,25 +14,19 @@ from src.api.models import ApiResult, ConfigurationSaveInput
 from src.api.responses import make_response
 from src.result import Result
 from src.service.configuration_service import EDITABLE_SECTIONS
-from src.exceptions import (
-    ConfigurationConflictError,
-    ConfigurationServiceError,
-    MachineServiceError,
-)
 
 
-def make_configuration_response(result: Result, failure_status: int = 400) -> JSONResponse:
+def make_configuration_response(result: Result) -> JSONResponse:
     """将可修正的非法数值保留为可见文本，并过滤敏感配置字段。
 
     Args:
         result: 配置读取或保存结果。
-        failure_status: 业务拒绝时使用的 HTTP 状态码。
 
     Returns:
         JSONResponse(...)  # settings 保留可修正值，invalid_fields 列出原始错误字段
     """
     if not result.success:
-        return make_response(result, failure_status)
+        return make_response(result)
     known_fields = {field.name for field in fields(AppConfig)}
     known_fields.update(EDITABLE_SECTIONS)
     invalid_fields = []
@@ -70,7 +64,7 @@ def make_configuration_response(result: Result, failure_status: int = 400) -> JS
     }
     # 随配置返回需要修正的字段列表。
     result.data["invalid_fields"] = invalid_fields
-    return make_response(result, failure_status)
+    return make_response(result)
 
 
 def create_configuration_router() -> APIRouter:
@@ -102,13 +96,9 @@ def create_configuration_router() -> APIRouter:
                 "message": "",  # 操作提示
             })
         """
-        # 在线程中读取配置快照，并转换预期配置错误。
-        try:
-            snapshot = await asyncio.to_thread(request.app.state.configuration_service.read_configuration)
-            configuration_result = Result.ok(snapshot)
-        except ConfigurationServiceError as error:
-            configuration_result = Result.error(str(error), data={"field": error.field})
-        return make_configuration_response(configuration_result)
+        # 在线程中读取配置快照。
+        snapshot = await asyncio.to_thread(request.app.state.configuration_service.read_configuration)
+        return make_configuration_response(Result.ok(snapshot))
 
     @router.put("/configuration", response_model=ApiResult[JsonValue])
     async def save_configuration(configuration_input: ConfigurationSaveInput, request: Request):
@@ -129,10 +119,8 @@ def create_configuration_router() -> APIRouter:
                 "message": "配置已保存，下次开始监测时生效。",  # 生效提示
             })
         """
-        conflict_detected = False
-
         def save_configuration_draft() -> Result:
-            """调用配置服务保存草稿并转换预期服务错误。
+            """调用配置服务保存草稿并生成成功提示。
 
             Args:
                 无外部参数，使用请求草稿、版本及共享服务。
@@ -147,34 +135,24 @@ def create_configuration_router() -> APIRouter:
                     message="配置已保存，下次开始监测时生效。",  # 生效提示
                 )
             """
-            nonlocal conflict_detected
+            # 将配置草稿和版本交给共享服务保存。
+            snapshot = request.app.state.configuration_service.save_configuration(
+                configuration_input.settings,
+                request.app.state.machine_service.list_machines,
+                expected_revision=configuration_input.revision,
+            )
 
-            # 使用共享服务查询机器、核对版本并原子保存。
-            try:
-                snapshot = request.app.state.configuration_service.save_configuration(
-                    configuration_input.settings,
-                    request.app.state.machine_service.list_machines,
-                    expected_revision=configuration_input.revision,
-                )
+            # 按当前重启要求生成保存提示。
+            message = (
+                "SDK 路径已保存，请完全退出并重新打开软件后再启动监测。"
+                if snapshot["restart_required"]
+                else "配置已保存，下次启动监测时生效。"
+            )
+            return Result.ok(snapshot, message)
 
-                # 当前服务仍要求重启时，继续提示完全重启软件。
-                message = (
-                    "SDK 路径已保存，请完全退出并重新打开软件后再启动监测。"
-                    if snapshot["restart_required"]
-                    else "配置已保存，下次启动监测时生效。"
-                )
-                return Result.ok(snapshot, message)
-            except ConfigurationConflictError as error:
-                conflict_detected = True
-                return Result.error(str(error), data={"field": error.field})
-            except ConfigurationServiceError as error:
-                return Result.error(str(error), data={"field": error.field})
-            except MachineServiceError as error:
-                return Result.error(f"无法校验机器与 DI 绑定：{error}")
-
-        # 由宿主检查监测是否已停止，再执行配置保存和机器快照刷新。
+        # 将配置保存交给运行宿主保护。
         configuration_result = await request.app.state.runtime_host.run_mutation(save_configuration_draft)
-        return make_configuration_response(configuration_result, 409 if conflict_detected else 400)
+        return make_configuration_response(configuration_result)
 
     @router.get("/configuration/debug-report-path", response_model=ApiResult[JsonValue])
     async def read_debug_report_path(request: Request):

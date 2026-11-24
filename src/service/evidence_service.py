@@ -5,13 +5,15 @@ import logging
 import os
 import sqlite3
 import stat
+from contextlib import ExitStack
 from dataclasses import dataclass
+from errno import ELOOP
 from pathlib import Path
 from typing import BinaryIO
 
 from src.evidence_order import build_evidence_image_sort_key
+from src.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from src.service.cycle_record_service import CycleRecordService
-from src.exceptions import EvidenceAccessError
 
 
 logger = logging.getLogger(__name__)
@@ -54,21 +56,22 @@ class EvidenceService:
         Returns:
             Path("D:/evidence/session")  # 记录保存的绝对路径
         """
+        # 按周期编号读取记录。
         record = self.cycle_record_service.get_record(cycle_id)["record"]
         if record is None:
-            raise EvidenceAccessError("周期记录不存在。")
+            raise NotFoundError("周期记录不存在。")
 
         # 只使用记录保存的路径，配置迁移后仍可查看旧证据。
         saved_directory = record["evidence_directory"]
         if not saved_directory:
-            raise EvidenceAccessError("该记录未保存证据目录。")
+            raise NotFoundError("该记录未保存证据目录。")
         directory = Path(saved_directory)
         if not directory.is_absolute():
-            raise EvidenceAccessError("证据目录不是绝对路径，请核对原始记录。", 409)
+            raise ConflictError("证据目录不是绝对路径，请核对原始记录。")
         return directory
 
     def resolve_directory(self, cycle_id: str) -> Path:
-        """核对数据库目录存在且不经符号链接跳转。
+        """核对周期证据目录存在、可访问且不经链接跳转。
 
         Args:
             cycle_id: 请求查看的周期编号。
@@ -76,8 +79,19 @@ class EvidenceService:
         Returns:
             Path("D:/evidence/session")  # 已验证的实际证据目录
         """
-        directory = self.read_saved_directory(cycle_id)
-        return self.validate_directory(directory)
+        # 核对周期记录授权的目录路径。
+        directory = self.validate_directory(self.read_saved_directory(cycle_id))
+
+        # 确认证据目录可以打开。
+        try:
+            with os.scandir(directory):
+                return directory
+        except PermissionError as error:
+            raise ForbiddenError("没有证据目录访问权限。") from error
+        except (FileNotFoundError, NotADirectoryError) as error:
+            raise NotFoundError("证据目录不存在。") from error
+        except OSError as error:
+            raise ConflictError("证据目录读取失败。") from error
 
     @staticmethod
     def validate_directory(directory: Path) -> Path:
@@ -93,17 +107,17 @@ class EvidenceService:
             # 拒绝目录本身及父目录中的链接或 Windows 目录联接。
             for ancestor in (directory, *directory.parents):
                 if ancestor.is_symlink() or ancestor.is_junction():
-                    raise EvidenceAccessError("证据目录包含链接，无法安全打开。", 403)
+                    raise ForbiddenError("证据目录包含链接，无法安全打开。")
             resolved = directory.resolve(strict=True)
             if not resolved.is_dir():
-                raise EvidenceAccessError("证据目录不存在或已不是文件夹。")
+                raise NotFoundError("证据目录不存在或已不是文件夹。")
             return resolved
         except PermissionError as error:
-            raise EvidenceAccessError("没有证据目录访问权限。", 403) from error
+            raise ForbiddenError("没有证据目录访问权限。") from error
         except (FileNotFoundError, NotADirectoryError) as error:
-            raise EvidenceAccessError("证据目录不存在。") from error
+            raise NotFoundError("证据目录不存在。") from error
         except OSError as error:
-            raise EvidenceAccessError("证据目录读取失败。", 409) from error
+            raise ConflictError("证据目录读取失败。") from error
 
     def list_files(self, cycle_id: str) -> tuple[list[EvidenceFile], str]:
         """仅枚举一条记录目录当前层的 JPG、JPEG 和 BMP 文件。
@@ -134,14 +148,16 @@ class EvidenceService:
         """枚举证据文件并按需要应用已保存的留存清单。"""
         # 先确认周期记录和证据目录字段存在。
         self.read_saved_directory(cycle_id)
+
+        # 读取已保存的留存清单。
         record_data = self.cycle_record_service.get_record(cycle_id)["record"]
         retained_names = None
         if apply_retained and record_data is not None:
             retained_names = record_data.get("retained_evidence_filenames")
-        try:
-            directory = self.resolve_directory(cycle_id)
 
-            # 只列出当前目录中的普通证据图片。
+        # 只列出当前目录中的普通证据图片。
+        try:
+            directory = self.validate_directory(self.read_saved_directory(cycle_id))
             files = []
             with os.scandir(directory) as entries:
                 for entry in entries:
@@ -155,23 +171,30 @@ class EvidenceService:
                     # 根据当前周期和文件名生成图片编号。
                     image_id = self.build_image_id(cycle_id, entry.name)
                     files.append(EvidenceFile(image_id, Path(entry.path)))
-        except EvidenceAccessError as error:
-            states = {404: "missing_directory", 403: "access_denied"}
-            return [], states.get(error.status_code, "read_error")
-        except PermissionError:
-            return [], "access_denied"
-        except OSError:
-            return [], "read_error"
+        except (NotFoundError, FileNotFoundError, NotADirectoryError):
+            return (
+                [],
+                "missing_directory",
+            )
+        except (ForbiddenError, PermissionError):
+            return (
+                [],
+                "access_denied",
+            )
+        except (ConflictError, OSError):
+            return (
+                [],
+                "read_error",
+            )
 
         # 按图片中的数值帧号排序。
         files.sort(key=lambda image: build_evidence_image_sort_key(image.path))
-        return files, "available" if files else "no_images"
+        return (
+            files,
+            "available" if files else "no_images",
+        )
 
-    def validate_selected_images(
-        self,
-        cycle_id: str,
-        selected_image_ids: list[str],
-    ) -> list[str]:
+    def validate_selected_images(self, cycle_id: str, selected_image_ids: list[str]) -> list[str]:
         """核对人工选择的图片属于当前周期且仍可读取。
 
         Args:
@@ -179,26 +202,30 @@ class EvidenceService:
             selected_image_ids: 前端提交的证据图片编号。
 
         Returns:
-            list[str]  # 去重后、按目录顺序排列的留存图片文件名
+            list[str]  # 去重后、按选择顺序排列的留存图片文件名
         """
+        # 合并重复图片编号并要求至少选择一张。
         unique_ids = list(dict.fromkeys(selected_image_ids))
         if not unique_ids:
-            raise EvidenceAccessError("请至少选择一张留存证据图片。", 422)
+            raise ValidationError("请至少选择一张留存证据图片。")
 
+        # 根据目录状态返回当前无法复核的原因。
         files, state = self.list_all_files(cycle_id)
-        if state != "available":
-            messages = {
-                "no_images": "证据目录中没有可选择的 JPG / JPEG / BMP 图片。",
-                "missing_directory": "证据目录不存在，无法完成复核。",
-                "access_denied": "没有读取证据目录的权限，无法完成复核。",
-                "read_error": "证据目录读取失败，无法完成复核。",
-            }
-            raise EvidenceAccessError(messages.get(state, "证据目录不可读取，无法完成复核。"), 422)
+        if state == "no_images":
+            raise ValidationError("证据目录中没有可选择的 JPG / JPEG / BMP 图片。")
+        if state == "missing_directory":
+            raise NotFoundError("证据目录不存在，无法完成复核。")
+        if state == "access_denied":
+            raise ForbiddenError("没有读取证据目录的权限，无法完成复核。")
+        if state == "read_error":
+            raise ConflictError("证据目录读取失败，无法完成复核。")
 
+        # 核对图片编号属于当前周期的目录。
         files_by_id = {image.image_id: image for image in files}
         if any(image_id not in files_by_id for image_id in unique_ids):
-            raise EvidenceAccessError("选中的证据图片不属于当前周期或已不存在。", 422)
+            raise ValidationError("选中的证据图片不属于当前周期或已不存在。")
 
+        # 逐张核对选中的图片仍可打开和读取。
         retained_names = []
         for image_id in unique_ids:
             image_path = files_by_id[image_id].path
@@ -206,8 +233,12 @@ class EvidenceService:
                 with image_path.open("rb") as image_file:
                     os.fstat(image_file.fileno())
                     image_file.read(1)
-            except (OSError, PermissionError) as error:
-                raise EvidenceAccessError("选中的证据图片不可读取，无法完成复核。", 422) from error
+            except PermissionError as error:
+                raise ForbiddenError("没有读取选中证据图片的权限，无法完成复核。") from error
+            except (FileNotFoundError, NotADirectoryError) as error:
+                raise NotFoundError("选中的证据图片已不存在，无法完成复核。") from error
+            except OSError as error:
+                raise ConflictError("选中的证据图片不可读取，无法完成复核。") from error
             retained_names.append(image_path.name)
         return retained_names
 
@@ -222,40 +253,52 @@ class EvidenceService:
         """
         record = self.cycle_record_service.get_record(cycle_id)["record"]
         if record is None:
-            raise EvidenceAccessError("周期记录不存在。", 404)
+            raise NotFoundError("周期记录不存在。")
+
+        # 核对复核记录中已有留存清单。
         retained_names = record.get("retained_evidence_filenames")
         if not record.get("reviewed_at") or not isinstance(retained_names, list) or not retained_names:
-            raise EvidenceAccessError("该记录没有有效的留存证据清单。", 409)
+            raise ConflictError("该记录没有有效的留存证据清单。")
 
+        # 读取待清理文件和目录状态。
         files, state = self.list_all_files(cycle_id)
-        if state == "missing_directory":
-            failed_count = 1
-            self._save_cleanup_status(cycle_id, True, failed_count)
-            return {"deleted_count": 0, "failed_count": failed_count, "cleanup_pending": True}
-        if state in ("access_denied", "read_error"):
-            failed_count = max(1, len(files))
-            self._save_cleanup_status(cycle_id, True, failed_count)
-            return {"deleted_count": 0, "failed_count": failed_count, "cleanup_pending": True}
-
         deleted_count = 0
         failed_count = 0
-        retained_set = set(retained_names)
-        for image in files:
-            if image.path.name in retained_set:
-                continue
-            try:
-                if image.path.is_symlink():
-                    continue
-                image.path.unlink()
-                deleted_count += 1
-            except FileNotFoundError:
-                deleted_count += 1
-            except OSError:
-                failed_count += 1
-                logger.exception("证据图片清理失败，文件：%s", image.path)
 
+        # 目录不可用时记为待清理。
+        if state in ("missing_directory", "access_denied", "read_error"):
+            failed_count = max(1, len(files))
+        else:
+            # 逐张删除留存清单外的普通图片。
+            retained_set = set(retained_names)
+            for image in files:
+                if image.path.name in retained_set:
+                    continue
+                try:
+                    if image.path.is_symlink():
+                        continue
+                    image.path.unlink()
+                    deleted_count += 1
+                except FileNotFoundError:
+                    deleted_count += 1
+                except OSError:
+                    failed_count += 1
+                    logger.exception("证据图片清理失败，文件：%s", image.path)
+
+        # 保存本次清理状态。
         cleanup_pending = failed_count > 0
-        if not self._save_cleanup_status(cycle_id, cleanup_pending, failed_count):
+        try:
+            status_saved = self.cycle_record_service.cycle_record_repo.update_evidence_cleanup_status(
+                cycle_id,
+                cleanup_pending,
+                failed_count,
+            )
+        except sqlite3.Error:
+            logger.exception("证据清理状态保存失败 cycle_id=%s", cycle_id)
+            status_saved = False
+
+        # 回写失败时返回待清理状态。
+        if not status_saved:
             cleanup_pending = True
             failed_count = max(1, failed_count)
         return {
@@ -263,16 +306,6 @@ class EvidenceService:
             "failed_count": failed_count,
             "cleanup_pending": cleanup_pending,
         }
-
-    def _save_cleanup_status(self, cycle_id: str, cleanup_pending: bool, failed_count: int) -> bool:
-        """保存清理状态，数据库暂时繁忙时保留待重试状态。"""
-        try:
-            return self.cycle_record_service.cycle_record_repo.update_evidence_cleanup_status(
-                cycle_id, cleanup_pending, failed_count
-            )
-        except sqlite3.Error:
-            logger.exception("证据清理状态保存失败 cycle_id=%s", cycle_id)
-            return False
 
     def open_image(self, cycle_id: str, image_id: str) -> tuple[BinaryIO, str, int]:
         """按图片列表中的编号打开对应证据文件。
@@ -288,15 +321,15 @@ class EvidenceService:
                 1024,  # 文件字节数
             )
         """
-        # 先按原记录核对目录授权，再直接查找请求编号。
+        # 按原记录核对目录授权并读取留存清单。
         saved_directory = self.read_saved_directory(cycle_id)
         record = self.cycle_record_service.get_record(cycle_id)["record"]
         retained_names = record.get("retained_evidence_filenames") if record else None
+        directory = self.validate_directory(saved_directory)
+
+        # 逐项匹配图片编号，不保存其他文件条目。
         image_path = None
         try:
-            directory = self.validate_directory(saved_directory)
-
-            # 逐项匹配图片编号，不保存其他文件条目。
             with os.scandir(directory) as entries:
                 for entry in entries:
                     if Path(entry.name).suffix.lower() not in EVIDENCE_IMAGE_SUFFIXES:
@@ -306,38 +339,57 @@ class EvidenceService:
                     if self.build_image_id(cycle_id, entry.name) != image_id:
                         continue
 
-                    # 命中编号后只接受普通图片文件。
-                    if not entry.is_symlink() and entry.is_file(follow_symlinks=False):
+                    # 拒绝与请求编号匹配的链接。
+                    if entry.is_symlink():
+                        raise ForbiddenError("证据图片包含链接，无法安全打开。")
+
+                    # 只打开普通图片文件。
+                    if entry.is_file(follow_symlinks=False):
                         image_path = Path(entry.path)
                     break
-        except (EvidenceAccessError, OSError) as error:
-            raise EvidenceAccessError("证据目录不可读取，请刷新后重试。") from error
+        except PermissionError as error:
+            raise ForbiddenError("没有证据目录访问权限。") from error
+        except OSError as error:
+            raise NotFoundError("证据目录不可读取，请刷新后重试。") from error
+
+        # 缺少与请求编号匹配的普通图片时返回未找到。
         if image_path is None:
-            raise EvidenceAccessError("图片已不存在，请刷新图片列表。")
+            raise NotFoundError("图片已不存在，请刷新图片列表。")
 
         # 打开时再次拒绝链接，文件句柄固定本次响应读取的对象。
-        image_file = None
         try:
-            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-            descriptor = os.open(image_path, flags)
-            image_file = os.fdopen(descriptor, "rb")
+            no_follow_flag = getattr(os, "O_NOFOLLOW", 0)
+            with ExitStack() as file_resources:
+                image_file = file_resources.enter_context(
+                    open(image_path, "rb", opener=lambda path, flags: os.open(path, flags | no_follow_flag))
+                )
 
-            # 核对打开的文件仍对应原目录和图片，拒绝读取期间被替换的路径。
-            opened = os.fstat(image_file.fileno())
-            directory = self.resolve_directory(cycle_id)
-            current = image_path.lstat()
-            if image_path.resolve(strict=True).parent != directory or image_path.is_symlink():
-                raise EvidenceAccessError("图片路径已改变，请刷新后重试。", 409)
-            if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
-                raise EvidenceAccessError("图片已改变，请刷新后重试。", 409)
-            return image_file, image_path.name, opened.st_size
-        except (OSError, EvidenceAccessError) as error:
-            # 读取失败时关闭已打开的文件。
-            if image_file is not None:
-                image_file.close()
+                # 核对图片路径仍在原证据目录中。
+                opened = os.fstat(image_file.fileno())
+                directory = self.validate_directory(self.read_saved_directory(cycle_id))
+                current = image_path.lstat()
+                resolved_path = image_path.resolve(strict=True)
+                if image_path.is_symlink():
+                    raise ForbiddenError("证据图片包含链接，无法安全打开。")
+                if resolved_path.parent != directory:
+                    raise ConflictError("图片路径已改变，请刷新后重试。")
 
-            # 将文件错误转换为页面可展示的访问提示。
-            if isinstance(error, EvidenceAccessError):
-                raise
-            status_code = 403 if isinstance(error, PermissionError) else 404
-            raise EvidenceAccessError("图片不可读取，请刷新后重试。", status_code) from error
+                # 核对打开的文件与当前路径指向同一张普通图片。
+                opened_identity = (opened.st_dev, opened.st_ino)
+                current_identity = (current.st_dev, current.st_ino)
+                if not stat.S_ISREG(opened.st_mode) or opened_identity != current_identity:
+                    raise ConflictError("图片已改变，请刷新后重试。")
+
+                # 验证完成后由响应持有并关闭文件句柄。
+                file_resources.pop_all()
+                return (
+                    image_file,
+                    image_path.name,
+                    opened.st_size,
+                )
+        except PermissionError as error:
+            raise ForbiddenError("没有证据图片访问权限。") from error
+        except OSError as error:
+            if error.errno == ELOOP:
+                raise ForbiddenError("证据图片包含链接，无法安全打开。") from error
+            raise NotFoundError("图片不可读取，请刷新后重试。") from error

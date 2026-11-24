@@ -7,15 +7,15 @@ from urllib.parse import quote
 import warnings
 
 from fastapi import APIRouter, Query, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import Response
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
 
-from src.api.responses import ResourceStreamingResponse
+from src.api.responses import ResourceStreamingResponse, make_response
 from src.async_utils import run_blocking_operation
-from src.service.evidence_service import EvidenceService
+from src.result import Result
 from src.service.cycle_record_service import CycleRecordService
-from src.exceptions import CycleRecordServiceError, EvidenceAccessError
+from src.service.evidence_service import EvidenceService
 
 
 THUMBNAIL_SLOTS = BoundedSemaphore(2)
@@ -108,10 +108,8 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
         Returns:
             EvidencePageResponse(...)  # 图片身份、状态、数量与分页字段
         """
-        try:
-            files, state = resolve_service(request).list_files(cycle_id)
-        except (EvidenceAccessError, CycleRecordServiceError) as error:
-            return evidence_error_response(error)
+        # 读取当前周期的证据文件和目录状态。
+        files, state = resolve_service(request).list_files(cycle_id)
 
         # 目录异常时不伪造图片数量，成功枚举后才显示现存数量。
         count = len(files) if state in ("available", "no_images") else None
@@ -147,11 +145,8 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
         Returns:
             EvidenceDirectoryResponse(data=EvidenceDirectoryData(directory="D:/evidence"))  # 已授权目录
         """
-        try:
-            directory = resolve_service(request).resolve_directory(cycle_id)
-            return EvidenceDirectoryResponse(data=EvidenceDirectoryData(directory=str(directory)))
-        except (EvidenceAccessError, CycleRecordServiceError) as error:
-            return evidence_error_response(error)
+        directory = resolve_service(request).resolve_directory(cycle_id)
+        return EvidenceDirectoryResponse(data=EvidenceDirectoryData(directory=str(directory)))
 
     @router.get("/records/{cycle_id}/images/{image_id}")
     def read_evidence_image(cycle_id: str, image_id: str, request: Request, thumbnail: bool = False):
@@ -166,12 +161,16 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
         Returns:
             Response(...)  # 原图、JPEG 缩略图或统一中文错误响应
         """
-        try:
-            image_file, filename, size = resolve_service(request).open_image(cycle_id, image_id)
-        except (EvidenceAccessError, CycleRecordServiceError) as error:
-            return evidence_error_response(error)
+        # 打开当前周期中经过授权的图片文件。
+        image_file, filename, size = resolve_service(request).open_image(cycle_id, image_id)
 
-        headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+        # 设置原图和缩略图共用的响应头。
+        headers = {
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        }
+
+        # 按需解码并生成缩略图。
         if thumbnail:
             try:
                 # 限制同时解码的图片数量，并保留 Pillow 解压大小检查。
@@ -187,7 +186,7 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
                         source.convert("RGB").save(buffer, format="JPEG", quality=82)
                 return Response(buffer.getvalue(), media_type="image/jpeg", headers=headers)
             except (OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning):
-                return evidence_error_response(EvidenceAccessError("图片无法解码，原始文件仍保留。", 422))
+                return make_response(Result.error("图片无法解码，原始文件仍保留。"), 422)
 
         # 根据原图文件头确定响应格式。
         try:
@@ -200,9 +199,7 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
                 raise UnidentifiedImageError("证据不是 JPEG 或 BMP 图片。")
         except (OSError, ValueError):
             image_file.close()
-            return evidence_error_response(
-                EvidenceAccessError("图片无法识别，原始文件仍保留。", 422)
-            )
+            return make_response(Result.error("图片无法识别，原始文件仍保留。"), 422)
 
         # 原图分块读取，不在服务端缓存完整图片。
         def iterate_image():
@@ -227,23 +224,3 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
         )
 
     return router
-
-
-def evidence_error_response(error: Exception) -> JSONResponse:
-    """按现有接口语义封装证据故障。
-
-    Args:
-        error: 文件访问或周期服务故障。
-
-    Returns:
-        JSONResponse(...)  # success=False、data=None、message=中文提示
-    """
-    status_code = error.status_code if isinstance(error, EvidenceAccessError) else 500
-    return JSONResponse(
-        status_code=status_code,
-        content={
-            "success": False,
-            "data": None,
-            "message": str(error),
-        },
-    )

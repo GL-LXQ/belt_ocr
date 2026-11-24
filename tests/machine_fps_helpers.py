@@ -1,6 +1,6 @@
 """通过机器增改流程准备和读取固定帧率测试数据。"""
 
-from src.exceptions import MachineServiceError
+from src.exceptions import NotFoundError
 from src.repo.machine_repo import MachineRepo
 from src.service.machine_service import MachineService
 
@@ -11,7 +11,7 @@ def read_machine(store: MachineService | MachineRepo, machine_id: int) -> dict:
     for machine in repository.list_all():
         if machine["id"] == machine_id:
             return machine
-    raise MachineServiceError("机器不存在或已删除。")
+    raise NotFoundError("机器不存在或已删除。")
 
 
 def save_machine_fps(store: MachineService | MachineRepo, machine_id: int, capture_fps: float) -> dict:

@@ -4,14 +4,13 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
+from src.api.app import create_app
 from src.database import initialize_database_schema
+from src.exceptions import ConflictError, NotFoundError, ValidationError
 from src.repo.cycle_record_repo import CycleRecordRepo
-from src.service.cycle_record_service import (
-    CycleRecordService,
-    CycleRecordServiceError,
-    CycleReviewAlreadyCompletedError,
-)
+from src.service.cycle_record_service import CycleRecordService
 from src.service.evidence_service import EvidenceService
 
 
@@ -53,6 +52,20 @@ def add_images(directory: Path, *filenames: str) -> None:
 
 def get_image_id(service: CycleRecordService, filename: str) -> str:
     return EvidenceService.build_image_id("cycle-1", filename)
+
+
+def create_review_client(service: CycleRecordService, *, raise_server_exceptions: bool = True) -> TestClient:
+    """使用正式应用处理复核请求。"""
+    token = "r" * 32
+    application = create_app(service.cycle_record_repo.database_path.parent, token=token)
+    application.state.cycle_record_service = service
+    return TestClient(
+        application,
+        base_url="http://127.0.0.1",
+        client=("127.0.0.1", 50000),
+        headers={"Authorization": f"Bearer {token}"},
+        raise_server_exceptions=raise_server_exceptions,
+    )
 
 
 @pytest.mark.parametrize("date_directory", [Path("20261011"), Path("2026/10/11")])
@@ -109,9 +122,9 @@ def test_review_rejects_empty_or_invalid_selection_without_changes(
     service, directory = create_review_service(tmp_path)
     add_images(directory, "1.jpg", "2.jpg")
 
-    with pytest.raises(CycleRecordServiceError, match="至少选择"):
+    with pytest.raises(ValidationError, match="至少选择"):
         service.complete_review("cycle-1", None, [])
-    with pytest.raises(CycleRecordServiceError, match="不属于当前周期"):
+    with pytest.raises(ValidationError, match="不属于当前周期"):
         service.complete_review("cycle-1", None, ["other-cycle-image"])
 
     assert {path.name for path in directory.iterdir()} == {"1.jpg", "2.jpg"}
@@ -122,7 +135,7 @@ def test_review_rejects_other_cycle_image_id(tmp_path: Path) -> None:
     service, directory = create_review_service(tmp_path)
     add_images(directory, "1.jpg")
 
-    with pytest.raises(CycleRecordServiceError, match="不属于当前周期"):
+    with pytest.raises(ValidationError, match="不属于当前周期"):
         service.complete_review(
             "cycle-1", None, [EvidenceService.build_image_id("cycle-2", "1.jpg")]
         )
@@ -132,12 +145,16 @@ def test_review_rejects_missing_directory(tmp_path: Path) -> None:
     service, directory = create_review_service(tmp_path)
     directory.rmdir()
 
-    with pytest.raises(CycleRecordServiceError, match="证据目录"):
+    with pytest.raises(NotFoundError, match="证据目录"):
         service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")])
 
 
-def test_database_failure_does_not_delete_images(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("failure_method", ["complete_review", "update_evidence_cleanup_status"])
+def test_database_failure_preserves_review_and_evidence_consistency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure_method: str,
 ) -> None:
     service, directory = create_review_service(tmp_path)
     add_images(directory, "1.jpg", "2.jpg")
@@ -145,11 +162,54 @@ def test_database_failure_does_not_delete_images(
     def fail_database(*args, **kwargs):
         raise sqlite3.OperationalError("database locked")
 
-    monkeypatch.setattr(service.cycle_record_repo, "complete_review", fail_database)
-    with pytest.raises(CycleRecordServiceError, match="保存失败"):
-        service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")])
+    # 通过正式应用检查写入故障的响应。
+    client = create_review_client(service, raise_server_exceptions=False)
+    review_url = "/api/v1/records/cycle-1/review"
+    payload = {"selected_image_ids": [get_image_id(service, "1.jpg")]}
+    with monkeypatch.context() as database_fault:
+        database_fault.setattr(service.cycle_record_repo, failure_method, fail_database)
+        response = client.post(review_url, json=payload)
 
-    assert {path.name for path in directory.iterdir()} == {"1.jpg", "2.jpg"}
+    # 复核写入失败时保留原图片。
+    record = service.get_record("cycle-1")["record"]
+    if failure_method == "complete_review":
+        assert response.status_code == 500
+        assert response.json()["message"] == "服务处理失败，请查看本机日志后重试。"
+        assert record["reviewed_at"] is None
+        assert {path.name for path in directory.iterdir()} == {"1.jpg", "2.jpg"}
+        return
+
+    # 清理状态写入失败时返回成功和待清理标记。
+    assert response.status_code == 200
+    assert response.json()["success"] is True
+    assert response.json()["data"]["cleanup_pending"] is True
+
+    # 本机日志记录原始数据库异常。
+    assert any(
+        entry.name == "src.service.evidence_service"
+        and entry.exc_info is not None
+        and isinstance(entry.exc_info[1], sqlite3.OperationalError)
+        and str(entry.exc_info[1]) == "database locked"
+        for entry in caplog.records
+    )
+
+    # 清理状态写入失败时保留已提交的复核和留存清单。
+    assert record["reviewed_at"] is not None
+    assert record["retained_evidence_filenames"] == ["1.jpg"]
+    assert record["evidence_cleanup_pending"] is True
+    assert {path.name for path in directory.iterdir()} == {"1.jpg"}
+
+    # 重提同一周期返回重复复核标记。
+    response = client.post(review_url, json=payload)
+    assert response.status_code == 409
+    assert response.json()["data"] is True
+
+    # 数据库恢复后重试清理并写入完成状态。
+    response = client.post(f"{review_url}/cleanup")
+    assert response.status_code == 200
+    assert response.json()["data"]["cleanup_pending"] is False
+    assert service.get_record("cycle-1")["record"]["evidence_cleanup_pending"] is False
+    assert {path.name for path in directory.iterdir()} == {"1.jpg"}
 
 
 @pytest.mark.parametrize("date_directory", [Path("20261011"), Path("2026/10/11")])
@@ -199,21 +259,54 @@ def test_completed_review_cannot_be_submitted_again_and_old_record_is_not_cleane
     add_images(directory, "1.jpg", "2.jpg")
     service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")])
 
-    with pytest.raises(CycleReviewAlreadyCompletedError):
+    with pytest.raises(ConflictError) as raised:
         service.complete_review(
             "cycle-1",
             "BATCH20261016G\n1234567A\n003\n45",
             [get_image_id(service, "2.jpg")],
         )
+    assert raised.value.data is True
 
     old_service, old_directory = create_review_service(tmp_path / "old")
     add_images(old_directory, "1.jpg", "2.jpg")
     old_service.cycle_record_repo.complete_review(
         "cycle-1", "2026-10-11T00:00:00+00:00", None, None
     )
-    with pytest.raises(CycleRecordServiceError, match="留存证据清单"):
+    with pytest.raises(ConflictError, match="留存证据清单"):
         old_service.retry_evidence_cleanup("cycle-1")
     assert {path.name for path in old_directory.iterdir()} == {"1.jpg", "2.jpg"}
+
+
+def test_review_reports_conflict_when_another_review_removes_selected_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 为两个复核请求各准备一张证据图片。
+    service, directory = create_review_service(tmp_path)
+    add_images(directory, "1.jpg", "2.jpg")
+    retained_image_id = get_image_id(service, "1.jpg")
+    removed_image_id = get_image_id(service, "2.jpg")
+    validate_selected_images = EvidenceService.validate_selected_images
+
+    def finish_other_review(evidence_service: EvidenceService, cycle_id: str, selected_ids: list[str]) -> list[str]:
+        """在当前请求校验证据前完成另一份复核。"""
+        if selected_ids == [removed_image_id]:
+            service.complete_review(cycle_id, None, [retained_image_id])
+        return validate_selected_images(evidence_service, cycle_id, selected_ids)
+
+    # 请求复核的图片在第一次读取记录后被另一个请求清理。
+    monkeypatch.setattr(EvidenceService, "validate_selected_images", finish_other_review)
+    client = create_review_client(service)
+    response = client.post("/api/v1/records/cycle-1/review", json={"selected_image_ids": [removed_image_id]})
+
+    # 保留先完成的复核结果并返回重复复核标记。
+    assert response.status_code == 409
+    assert response.json() == {
+        "success": False,
+        "data": True,
+        "message": "该记录已完成复核。",
+    }
+    assert service.get_record("cycle-1")["record"]["retained_evidence_filenames"] == ["1.jpg"]
+    assert {path.name for path in directory.iterdir()} == {"1.jpg"}
 
 
 def test_new_and_old_directories_coexist_without_cross_cycle_cleanup(

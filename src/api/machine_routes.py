@@ -12,12 +12,6 @@ from src.api.responses import make_response
 from src.result import Result
 from src.service.machine_service import MachineService
 from src.config_util import MACHINE_ROI_FIELDS
-from src.exceptions import (
-    MachineDuplicateFieldError,
-    MachineRequiredFieldError,
-    MachineServiceError,
-    MachineValidationError,
-)
 
 
 def save_machine_configuration(
@@ -25,7 +19,7 @@ def save_machine_configuration(
     machine_input: MachineInput,
     machine_id: int | None = None,
 ) -> Result:
-    """在受保护的同步操作中调用机器保存服务并转换业务结果。
+    """在受保护的同步操作中调用机器保存服务。
 
     Args:
         machine_service: 应用共享的机器服务。
@@ -47,33 +41,29 @@ def save_machine_configuration(
     }
 
     # 将机器身份、区域和帧率交给服务校验。
-    try:
-        if machine_id is None:
-            machine_data = machine_service.create_machine(
-                machine_input.machine_name,
-                machine_input.camera_serial,
-                machine_input.frequency_meter_serial,
-                machine_input.enabled,
-                machine_input.remark,
-                roi_settings=roi_settings or None,
-                capture_fps=machine_input.capture_fps,
-            )
-        else:
-            machine_data = machine_service.update_machine(
-                machine_id,
-                machine_input.machine_name,
-                machine_input.camera_serial,
-                machine_input.frequency_meter_serial,
-                machine_input.enabled,
-                machine_input.remark,
-                roi_settings=roi_settings or None,
-                capture_fps=machine_input.capture_fps,
-            )
-        return Result.ok(machine_data)
-    except (MachineRequiredFieldError, MachineDuplicateFieldError, MachineValidationError) as error:
-        return Result.error(str(error), data={"field": error.field})
-    except MachineServiceError as error:
-        return Result.error(str(error))
+    if machine_id is None:
+        machine_data = machine_service.create_machine(
+            machine_input.machine_name,
+            machine_input.camera_serial,
+            machine_input.frequency_meter_serial,
+            machine_input.enabled,
+            machine_input.remark,
+            roi_settings=roi_settings or None,
+            capture_fps=machine_input.capture_fps,
+        )
+    else:
+        machine_data = machine_service.update_machine(
+            machine_id,
+            machine_input.machine_name,
+            machine_input.camera_serial,
+            machine_input.frequency_meter_serial,
+            machine_input.enabled,
+            machine_input.remark,
+            roi_settings=roi_settings or None,
+            capture_fps=machine_input.capture_fps,
+        )
+
+    return Result.ok(machine_data)
 
 
 def create_machine_router() -> APIRouter:
@@ -97,11 +87,8 @@ def create_machine_router() -> APIRouter:
         Returns:
             当前 YAML 默认区域，不修改已有机器。
         """
-        try:
-            data = await asyncio.to_thread(request.app.state.machine_service.get_machine_defaults)
-            return make_response(Result.ok(data))
-        except MachineServiceError as error:
-            return make_response(Result.error(str(error)))
+        defaults = await asyncio.to_thread(request.app.state.machine_service.get_machine_defaults)
+        return make_response(Result.ok(defaults))
 
     # 管理机器配置，写入统一交给运行宿主保护。
     @router.get("/machines", response_model=ApiResult[JsonValue])
@@ -114,12 +101,9 @@ def create_machine_router() -> APIRouter:
         Returns:
             ApiResult(...)  # data.machines 为机器配置列表
         """
-        # 在线程中查询业务数据，并转换预期服务错误。
-        try:
-            machine_data = await asyncio.to_thread(request.app.state.machine_service.list_machines)
-            return make_response(Result.ok(machine_data))
-        except MachineServiceError as error:
-            return make_response(Result.error(str(error)))
+        # 在线程中读取机器列表。
+        machine_data = await asyncio.to_thread(request.app.state.machine_service.list_machines)
+        return make_response(Result.ok(machine_data))
 
     @router.post("/machines", response_model=ApiResult[JsonValue])
     async def create_machine(machine_input: MachineInput, request: Request):
@@ -173,7 +157,7 @@ def create_machine_router() -> APIRouter:
             ApiResult(...)  # 成功时 data=None
         """
         def delete_machine_record() -> Result:
-            """在宿主保护内删除机器并转换业务错误。
+            """在宿主保护内删除机器。
 
             Args:
                 无外部参数，使用请求中的机器编号和共享服务。
@@ -185,11 +169,8 @@ def create_machine_router() -> APIRouter:
                     message="",  # 操作提示
                 )
             """
-            try:
-                request.app.state.machine_service.delete_machine(machine_id)
-                return Result.ok()
-            except MachineServiceError as error:
-                return Result.error(str(error))
+            request.app.state.machine_service.delete_machine(machine_id)
+            return Result.ok()
 
         return make_response(await request.app.state.runtime_host.run_mutation(delete_machine_record), 409)
 

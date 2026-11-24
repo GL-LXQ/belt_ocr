@@ -1,19 +1,13 @@
 """向异常事件页面提供结构化查询结果和处理状态。"""
 
-import logging
-import sqlite3
 import time as system_time
-from datetime import date, datetime, time, timedelta, timezone
 from collections.abc import Callable
-from src.enums import AbnormalHandlingStatus
+from datetime import date, datetime, time, timedelta, timezone
 
-from src.logging_config import summarize_log_reason
-from src.repo.abnormal_event_repo import AbnormalEventRepo
 from src.database import Database
-from src.exceptions import AbnormalEventServiceError
-
-
-logger = logging.getLogger(__name__)
+from src.enums import AbnormalHandlingStatus
+from src.exceptions import NotFoundError, ValidationError
+from src.repo.abnormal_event_repo import AbnormalEventRepo
 
 
 class AbnormalEventService:
@@ -49,17 +43,9 @@ class AbnormalEventService:
                     "machine_ids": ["1", "2"],  # 有异常事件的机器编号
                 }
         """
-        # 读取机器选项并转换数据库读取错误。
-        try:
-            return {
-                "machine_ids": self.abnormal_event_repo.list_machine_ids(),
-            }
-        except sqlite3.Error as error:
-            # 记录数据库读取故障。
-            logger.exception("异常机器读取失败，原因：%s", summarize_log_reason(error))
-
-            # 抛出可直接展示的业务提示。
-            raise AbnormalEventServiceError("异常机器读取失败。") from error
+        return {
+            "machine_ids": self.abnormal_event_repo.list_machine_ids(),
+        }
 
     def list_events(
         self,
@@ -116,72 +102,64 @@ class AbnormalEventService:
         if cycle_id is not None:
             cycle_id = cycle_id.strip() or None
 
-        # 将本地开始日零点转换为 UTC 时间戳下界。
-        start_create_time = None
-        if start_date is not None:
-            start_create_time = (
-                datetime.combine(start_date, time.min)
-                .astimezone(timezone.utc)
-                .timestamp()
-            )
+        # 拒绝同时筛选系统级异常和指定机器。
+        if system_only and machine_id:
+            raise ValidationError("系统级异常不能同时指定机器编号。")
 
-        # 将本地结束日的次日零点转换为 UTC 时间戳上界。
-        end_create_time = None
-        if end_date is not None:
-            end_create_time = (
-                datetime.combine(end_date + timedelta(days=1), time.min)
-                .astimezone(timezone.utc)
-                .timestamp()
-            )
+        # 检查结束日期能否计算次日上界。
+        if end_date == date.max:
+            raise ValidationError("结束日期不能晚于 9999-12-30。")
 
-        # 读取符合机器、周期和记录时间条件的异常事件。
         try:
-            if page is None:
-                events = self.abnormal_event_repo.list_events(
-                    machine_id,
-                    cycle_id,
-                    start_create_time=start_create_time,
-                    end_create_time=end_create_time,
-                    handling_status=handling_status,
-                    system_only=system_only,
-                )
-                result = {
-                    "events": events,
-                }
-            else:
-                result = self.abnormal_event_repo.get_event_page(
-                    machine_id,
-                    cycle_id,
-                    start_create_time=start_create_time,
-                    end_create_time=end_create_time,
-                    handling_status=handling_status,
-                    system_only=system_only,
-                    limit=page_size,
-                    offset=(page - 1) * page_size,
-                    after_event_id=after_event_id,
-                )
+            # 将本地开始日零点转换为 UTC 时间戳下界。
+            start_create_time = None
+            if start_date is not None:
+                start_create_time = datetime.combine(start_date, time.min).astimezone(timezone.utc).timestamp()
 
-                # 补齐分页信息。
-                result.update(
-                    page=page,
-                    page_size=page_size,
-                    total_pages=max(1, (result["total"] + page_size - 1) // page_size),
-                )
-        except sqlite3.Error as error:
-            # 记录数据库读取故障。
-            logger.exception(
-                "异常事件读取失败 machine_id=%s cycle_id=%s，原因：%s",
+            # 将本地结束日的次日零点转换为 UTC 时间戳上界。
+            end_create_time = None
+            if end_date is not None:
+                end_boundary = datetime.combine(end_date + timedelta(days=1), time.min)
+                end_create_time = end_boundary.astimezone(timezone.utc).timestamp()
+        except (OverflowError, ValueError) as error:
+            raise ValidationError("查询日期超出可用范围。") from error
+
+        # 未指定页码时读取全部匹配记录。
+        if page is None:
+            events = self.abnormal_event_repo.list_events(
                 machine_id,
                 cycle_id,
-                summarize_log_reason(error),
+                start_create_time=start_create_time,
+                end_create_time=end_create_time,
+                handling_status=handling_status,
+                system_only=system_only,
             )
+            return {
+                "events": events,
+            }
 
-            # 抛出可直接展示的业务提示。
-            raise AbnormalEventServiceError("异常事件读取失败。") from error
+        # 读取当前页的记录和异常提醒信息。
+        result = self.abnormal_event_repo.get_event_page(
+            machine_id,
+            cycle_id,
+            start_create_time=start_create_time,
+            end_create_time=end_create_time,
+            handling_status=handling_status,
+            system_only=system_only,
+            limit=page_size,
+            offset=(page - 1) * page_size,
+            after_event_id=after_event_id,
+        )
 
+        # 补齐当前页的分页信息。
+        result.update(
+            page=page,
+            page_size=page_size,
+            total_pages=max(1, (result["total"] + page_size - 1) // page_size),
+        )
         return result
 
-    def get_event(self, abnormal_event_id: int) -> dict[str, dict | None]:
+    def get_event(self, abnormal_event_id: int) -> dict[str, dict]:
         """按主键读取一条完整异常事件。
 
         Args:
@@ -208,23 +186,10 @@ class AbnormalEventService:
                         "traceback_text": None,  # 真实异常堆栈，没有时为空
                     },
                 }
-                {
-                    "event": None,  # 主键没有对应事件
-                }
         """
-        # 按主键读取记录并转换数据库读取错误。
-        try:
-            event = self.abnormal_event_repo.get_event(abnormal_event_id)
-        except sqlite3.Error as error:
-            # 记录数据库读取故障。
-            logger.exception(
-                "异常详情读取失败 abnormal_event_id=%s，原因：%s",
-                abnormal_event_id,
-                summarize_log_reason(error),
-            )
-
-            # 抛出可直接展示的业务提示。
-            raise AbnormalEventServiceError("异常详情读取失败。") from error
+        event = self.abnormal_event_repo.get_event(abnormal_event_id)
+        if event is None:
+            raise NotFoundError("未找到异常事件。")
 
         return {
             "event": event,
@@ -234,7 +199,7 @@ class AbnormalEventService:
         self,
         abnormal_event_id: int,
         handling_status: AbnormalHandlingStatus,
-    ) -> dict[str, dict | None]:
+    ) -> dict[str, dict]:
         """保存异常事件的人工处理标记并返回完整事件。
 
         Args:
@@ -243,7 +208,7 @@ class AbnormalEventService:
 
         Returns:
             {
-                "event": {  # 更新后的异常事件，不存在时为空
+                "event": {  # 更新后的异常事件
                     "abnormal_event_id": 5,  # 异常事件主键
                     "create_time": 1790496570.9,  # 业务确认异常的时间
                     "update_time": 1790496670.9,  # 最后修改时间
@@ -262,28 +227,17 @@ class AbnormalEventService:
                 },
             }
         """
-        # 使用服务端时间保存人工处理标记。
-        try:
-            database = self.database_provider() if self.database_provider is not None else None
-            if database is None:
-                event = self.abnormal_event_repo.set_handling_status(
-                    abnormal_event_id,
-                    handling_status,
-                    system_time.time(),
-                )
-            else:
-                event = database.set_abnormal_event_handling(
-                    abnormal_event_id,
-                    handling_status,
-                    system_time.time(),
-                )
-        except sqlite3.Error as error:
-            logger.exception(
-                "异常处理状态保存失败 abnormal_event_id=%s，原因：%s",
-                abnormal_event_id,
-                summarize_log_reason(error),
-            )
-            raise AbnormalEventServiceError("异常处理状态保存失败。") from error
+        # 监测运行时通过运行数据库保存人工处理标记。
+        database = self.database_provider() if self.database_provider is not None else None
+        update_time = system_time.time()
+        if database is None:
+            event = self.abnormal_event_repo.set_handling_status(abnormal_event_id, handling_status, update_time)
+        else:
+            event = database.set_abnormal_event_handling(abnormal_event_id, handling_status, update_time)
+
+        # 确认待修改的记录存在。
+        if event is None:
+            raise NotFoundError("未找到异常事件。")
 
         return {
             "event": event,

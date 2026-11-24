@@ -12,7 +12,7 @@ import tempfile
 from threading import RLock
 
 import yaml
-from pydantic import ValidationError
+from pydantic import ValidationError as PydanticValidationError
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError as RoundTripYamlError
 from ruamel.yaml.representer import SafeRepresenter
@@ -25,11 +25,7 @@ from src.config_util import (
     prepare_configuration_settings,
     validate_io_configuration,
 )
-from src.exceptions import (
-    ConfigurationConflictError,
-    ConfigurationServiceError,
-    ConfigurationValidationError,
-)
+from src.exceptions import ConfigurationValidationError, ConflictError, ValidationError
 
 
 logger = logging.getLogger(__name__)
@@ -180,11 +176,11 @@ class ConfigurationService:
                 settings = prepare_configuration_settings(document, self.configuration_directory)
                 settings = prepare_editable_settings(document, settings)
             except FileNotFoundError as error:
-                raise ConfigurationServiceError("未找到配置文件，请检查配置目录后重新读取。") from error
+                raise ValidationError("未找到配置文件，请检查配置目录后重新读取。") from error
             except (OSError, UnicodeError) as error:
-                raise ConfigurationServiceError(f"无法读取配置文件，请检查文件和访问权限。\n{error}") from error
+                raise ValidationError(f"无法读取配置文件，请检查文件和访问权限。\n{error}") from error
             except (yaml.YAMLError, ValueError, TypeError, KeyError, AttributeError) as error:
-                raise ConfigurationServiceError(f"配置文件格式或字段结构异常，请检查后重新读取。\n{error}") from error
+                raise ValidationError(f"配置文件格式或字段结构异常，请检查后重新读取。\n{error}") from error
 
             # 保存原始配置，并返回独立的页面数据副本。
             self.source_bytes = source_bytes
@@ -218,9 +214,9 @@ class ConfigurationService:
         """
         # 只有读取成功后才允许提交草稿。
         if self.source_bytes is None:
-            raise ConfigurationServiceError("请先读取配置后再保存。")
+            raise ValidationError("请先读取配置后再保存。")
         if not isinstance(draft, dict):
-            raise ConfigurationServiceError("配置草稿必须是字段字典。")
+            raise ValidationError("配置草稿必须是字段字典。")
         document = deepcopy(self.document)
 
         # 拒绝伪造的只读或未知字段修改，不将展示用绝对路径写回。
@@ -232,7 +228,7 @@ class ConfigurationService:
                 or type(value) is not type(self.settings[name])
                 or value != self.settings[name]
             ):
-                raise ConfigurationServiceError(f"{name} 为只读配置，不能在本页修改。", name)
+                raise ValidationError(f"{name} 为只读配置，不能在本页修改。", field=name)
 
         # 逐项检查输入类型，整数参数不接受布尔值或小数。
         for name, section_name in EDITABLE_SECTIONS.items():
@@ -240,22 +236,22 @@ class ConfigurationService:
                 continue
             value = draft[name]
             if name in INTEGER_FIELDS and type(value) is not int:
-                raise ConfigurationServiceError(f"{name} 必须是整数。", name)
+                raise ValidationError(f"{name} 必须是整数。", field=name)
             if name in TEXT_FIELDS and value is not None and not isinstance(value, str):
-                raise ConfigurationServiceError(f"{name} 必须是文本或 null。", name)
+                raise ValidationError(f"{name} 必须是文本或 null。", field=name)
             if name == "camera_strobe_enabled" and value is not None and type(value) is not bool:
-                raise ConfigurationServiceError("频闪输出必须是开启、关闭或沿用设备。", name)
+                raise ValidationError("频闪输出必须是开启、关闭或沿用设备。", field=name)
 
             # 诊断开关只接受布尔值。
             if name == "diagnostics.enabled" and type(value) is not bool:
-                raise ConfigurationServiceError(f"{name} 必须是布尔值。", name)
+                raise ValidationError(f"{name} 必须是布尔值。", field=name)
 
             # 检查 SDK 路径文本。
             if name == "mvs_development_directory":
                 if not isinstance(value, str) or not value.strip():
-                    raise ConfigurationServiceError("相机 SDK 路径必须是非空文本。", name)
+                    raise ValidationError("相机 SDK 路径必须是非空文本。", field=name)
                 if any(ord(character) < 32 for character in value):
-                    raise ConfigurationServiceError("相机 SDK 路径不能包含控制字符。", name)
+                    raise ValidationError("相机 SDK 路径不能包含控制字符。", field=name)
 
             # 未修改的字段不写回，保留缺省配置和原有路径。
             baseline_value = self.settings.get(name)
@@ -267,10 +263,7 @@ class ConfigurationService:
                 development_directory = (self.configuration_directory / value).resolve()
                 binding_path = development_directory / MVS_BINDING_RELATIVE_PATH
                 if not binding_path.is_file():
-                    raise ConfigurationServiceError(
-                        f"未找到官方 Python 绑定文件：{binding_path}",
-                        name,
-                    )
+                    raise ValidationError(f"未找到官方 Python 绑定文件：{binding_path}", field=name)
 
             # 将独立段落的字段写回对应 YAML 段落。
             if section_name == "diagnostics":
@@ -296,16 +289,16 @@ class ConfigurationService:
         for section_name, model in section_models:
             try:
                 model.model_validate(document.get(section_name) or {})
-            except ValidationError as error:
+            except PydanticValidationError as error:
                 detail = error.errors()[0]
                 field_name = str(detail["loc"][0]) if detail["loc"] else "w"
-                raise ConfigurationServiceError(
+                raise ValidationError(
                     f"{section_name} 配置校验失败：{detail['msg']}",
-                    f"{section_name}.{field_name}",
+                    field=f"{section_name}.{field_name}",
                 ) from error
 
             except ValueError as error:
-                raise ConfigurationServiceError(str(error), f"{section_name}.enabled") from error
+                raise ValidationError(str(error), field=f"{section_name}.enabled") from error
 
         # 校验合并后的完整运行配置。
         try:
@@ -314,7 +307,7 @@ class ConfigurationService:
             unknown_fields = [name for name in settings if name not in known_fields]
             if unknown_fields:
                 names = "、".join(str(name) for name in unknown_fields)
-                raise ConfigurationServiceError(f"配置文件包含未识别字段：{names}。请检查配置文件。", str(unknown_fields[0]))
+                raise ValidationError(f"配置文件包含未识别字段：{names}。请检查配置文件。", field=str(unknown_fields[0]))
             configuration = AppConfig(**settings)
             configuration.validate()
 
@@ -322,13 +315,13 @@ class ConfigurationService:
             enabled_ids = {str(machine["id"]) for machine in machines if machine["enabled"]}
             validate_io_configuration(configuration, enabled_ids)
         except ConfigurationValidationError as error:
-            raise ConfigurationServiceError(str(error), error.field) from error
+            raise ValidationError(str(error), field=error.field) from error
         except (ValueError, TypeError, KeyError, AttributeError) as error:
             message = str(error)
             field = next((field.name for field in fields(AppConfig) if field.name in message), None)
             if "频率范围" in message:
                 field = "minimum_frequency_hz"
-            raise ConfigurationServiceError(f"配置校验失败：{message}", field) from error
+            raise ValidationError(f"配置校验失败：{message}", field=field) from error
         return (
             document,
             prepare_editable_settings(document, settings),
@@ -348,7 +341,7 @@ class ConfigurationService:
         """
         # 检查 DI 通道输入是否为映射。
         if not isinstance(mapping, dict):
-            raise ConfigurationServiceError("机器与 DI 绑定必须是映射。", "io_machine_channels")
+            raise ValidationError("机器与 DI 绑定必须是映射。", field="io_machine_channels")
 
         # 读取原通道配置，保留 YAML 中机器编号的数字或字符串类型。
         section = next(
@@ -365,9 +358,9 @@ class ConfigurationService:
         for machine_id, channel in mapping.items():
             field = f"io_machine_channels.{machine_id}"
             if not isinstance(machine_id, str) or machine_id not in original_keys.keys() | machine_ids:
-                raise ConfigurationServiceError(f"DI 绑定中的机器 {machine_id} 不存在。", field)
+                raise ValidationError(f"DI 绑定中的机器 {machine_id} 不存在。", field=field)
             if type(channel) is not int or channel < 0:
-                raise ConfigurationServiceError("DI 通道必须是大于等于零的整数。", field)
+                raise ValidationError("DI 通道必须是大于等于零的整数。", field=field)
             updated[original_keys.get(machine_id, machine_id)] = channel
 
         # 非空映射写入校验后的整数，空映射保留原来的 null 或缺省状态。
@@ -402,9 +395,9 @@ class ConfigurationService:
             try:
                 current_bytes = self.configuration_path.read_bytes()
             except OSError as error:
-                raise ConfigurationServiceError("无法读取配置版本，请重新读取配置。", "revision") from error
+                raise ValidationError("无法读取配置版本，请检查配置文件和访问权限后重新读取。", field="revision") from error
             if sha256(current_bytes).hexdigest() != expected_revision:
-                raise ConfigurationConflictError("配置已被其他窗口修改，请重新读取后再保存。", "revision")
+                raise ConflictError("配置已被其他窗口修改，请重新读取后再保存。", field="revision")
 
             # 先完成校验，保留未知段落、未展示字段和原始相对路径。
             document, settings = self.prepare_configuration(draft, machines)
@@ -417,7 +410,7 @@ class ConfigurationService:
             temporary_path = None
             try:
                 if self.configuration_path.read_bytes() != self.source_bytes:
-                    raise ConfigurationConflictError(
+                    raise ConflictError(
                         "配置文件已被外部修改，草稿已保留；请重新读取并核对后再保存。"
                     )
 
@@ -468,13 +461,13 @@ class ConfigurationService:
 
                 # 替换前再次检查外部修改，失败时原文件保持不变。
                 if self.configuration_path.read_bytes() != self.source_bytes:
-                    raise ConfigurationConflictError(
+                    raise ConflictError(
                         "配置文件已被外部修改，草稿已保留；请重新读取并核对后再保存。"
                     )
                 os.replace(temporary_path, self.configuration_path)
                 temporary_path = None
             except (OSError, UnicodeError, yaml.YAMLError, RoundTripYamlError) as error:
-                raise ConfigurationServiceError(f"配置保存失败，草稿已保留。请检查磁盘空间和文件权限。\n{error}") from error
+                raise ValidationError(f"配置保存失败，草稿已保留。请检查磁盘空间和文件权限。\n{error}") from error
             finally:
                 # 清理保存失败后留下的临时文件。
                 if temporary_path is not None:

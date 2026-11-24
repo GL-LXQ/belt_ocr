@@ -9,14 +9,12 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from src.api.app import handle_app_error
 from src.api.cycle_record_routes import create_cycle_record_router
 from src.database import initialize_database_schema
+from src.exceptions import AppError, ValidationError
 from src.repo.cycle_record_repo import CycleRecordRepo
-from src.service.cycle_record_service import (
-    CycleRecordService,
-    CycleRecordServiceError,
-    validate_reviewed_line_lengths,
-)
+from src.service.cycle_record_service import CycleRecordService, validate_reviewed_line_lengths
 from src.service.evidence_service import EvidenceService
 
 
@@ -111,7 +109,7 @@ def test_length_check_rejects_over_maximum(category: str, text: str) -> None:
         "category": category,
         "text": text,
     }
-    with pytest.raises(CycleRecordServiceError, match=f"{category}位文字最多允许{category}个字符"):
+    with pytest.raises(ValidationError, match=f"{category}位文字最多允许{category}个字符"):
         validate_reviewed_line_lengths([item])
 
 
@@ -174,7 +172,7 @@ def test_submit_can_have_fewer_items_than_ocr(tmp_path: Path, eight_count: int) 
 def test_submit_limits_eight_category_to_ten(tmp_path: Path, eight_count: int) -> None:
     service, _ = create_pending_review_service(tmp_path)
     if eight_count == 11:
-        with pytest.raises(CycleRecordServiceError, match="8位文字最多允许10条"):
+        with pytest.raises(ValidationError, match="8位文字最多允许10条"):
             service.complete_review(
                 "cycle-1",
                 None,
@@ -198,7 +196,7 @@ def test_single_item_categories_reject_duplicates(tmp_path: Path, category: str)
     items.append(next(item.copy() for item in items if item["category"] == category))
 
     # 单项类别出现第二条时拒绝保存。
-    with pytest.raises(CycleRecordServiceError, match=f"{category}位文字最多允许1条"):
+    with pytest.raises(ValidationError, match=f"{category}位文字最多允许1条"):
         service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")], reviewed_items=items)
 
 
@@ -218,7 +216,7 @@ def test_long_category_has_no_maximum_length(tmp_path: Path) -> None:
     assert service.get_record("cycle-1")["record"]["reviewed_lines"][0] == items[0]["text"]
 
 
-@pytest.mark.parametrize(("request_kind", "expected_status"), [("eleven", 409), ("both", 422), ("unknown", 422)])
+@pytest.mark.parametrize(("request_kind", "expected_status"), [("eleven", 400), ("both", 422), ("unknown", 422)])
 def test_http_rejects_extra_items_and_ambiguous_formats(
     tmp_path: Path,
     request_kind: str,
@@ -237,6 +235,7 @@ def test_http_rejects_extra_items_and_ambiguous_formats(
 
     # 请求必须在写入和图片清理之前被拒绝。
     application = FastAPI()
+    application.add_exception_handler(AppError, handle_app_error)
     application.state.cycle_record_service = service
     application.include_router(create_cycle_record_router())
     with TestClient(application) as client:
@@ -257,6 +256,7 @@ def test_http_rejects_invalid_lengths_without_frontend(tmp_path: Path, category:
     )
     # 直接调用真实复核路由。
     application = FastAPI()
+    application.add_exception_handler(AppError, handle_app_error)
     application.state.cycle_record_service = service
     application.include_router(create_cycle_record_router())
     with TestClient(application) as client:
@@ -268,7 +268,7 @@ def test_http_rejects_invalid_lengths_without_frontend(tmp_path: Path, category:
             },
         )
     # 拒绝请求后不写入复核结果，也不清理图片。
-    assert response.status_code == 409
+    assert response.status_code == 400
     assert service.get_record("cycle-1")["record"]["reviewed_at"] is None
     assert {path.name for path in evidence_directory.iterdir()} == {"1.jpg", "2.jpg"}
 
@@ -287,6 +287,7 @@ def test_http_accepts_both_formats(tmp_path: Path, structured: bool) -> None:
 
     # 使用真实路由提交复核请求。
     application = FastAPI()
+    application.add_exception_handler(AppError, handle_app_error)
     application.state.cycle_record_service = service
     application.include_router(create_cycle_record_router())
     with TestClient(application) as client:

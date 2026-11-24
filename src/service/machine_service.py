@@ -1,26 +1,22 @@
-"""组织机器新增、修改、删除、查询和业务错误转换。"""
+"""处理机器查询、配置校验及保存。"""
 
-import logging
-import sqlite3
 from pathlib import Path
 
 import yaml
-from pydantic import ValidationError
+from pydantic import ValidationError as PydanticValidationError
 
 from src.capture_fps import validate_capture_fps
 from src.config_util import load_default_camera_region
+from src.exceptions import ConflictError, MachineServiceError, NotFoundError, ValidationError
 from src.ocr_pipeline.config import ROIConfig
-from src.logging_config import summarize_log_reason
 from src.repo.machine_repo import MachineRepo
-from src.exceptions import (
-    MachineDuplicateFieldError,
-    MachineRequiredFieldError,
-    MachineServiceError,
-    MachineValidationError,
-)
 
 
-logger = logging.getLogger(__name__)
+_DUPLICATE_FIELD_MESSAGES = {
+    "machine_name": "机器名称已存在，请修改。",
+    "camera_serial": "相机序列号已被其他机器使用。",
+    "frequency_meter_serial": "频率仪序列号已被其他机器使用。",
+}
 
 
 class MachineService:
@@ -54,8 +50,12 @@ class MachineService:
         # 每次读取当前文件，不覆盖任何已有机器。
         try:
             camera_region = load_default_camera_region(self.configuration_directory)
-        except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError) as error:
-            raise MachineServiceError(f"无法读取新建机器默认 ROI：{error}") from error
+        except OSError as error:
+            raise ValidationError("无法读取新建机器默认 ROI，请检查配置文件及访问权限。") from error
+        except (ValueError, TypeError, AttributeError, yaml.YAMLError) as error:
+            raise ValidationError(f"新建机器默认 ROI 配置无效：{error}") from error
+
+        # 返回新建机器表单使用的四个区域字段。
         return {
             "roi_x": camera_region[0],
             "roi_y": camera_region[1],
@@ -83,10 +83,10 @@ class MachineService:
         settings = {name: roi_settings.get(field) for name, field in field_names.items()}
         try:
             region = ROIConfig.model_validate(settings)
-        except ValidationError as error:
+        except PydanticValidationError as error:
             detail = error.errors()[0]
             field = field_names[str(detail["loc"][0])]
-            raise MachineValidationError(field, f"相机识别区域无效：{detail['msg']}") from error
+            raise ValidationError(f"相机识别区域无效：{detail['msg']}", field=field) from error
 
         # 返回原始整数坐标，硬件限制在相机连接时校验。
         return region.get_camera_region()
@@ -123,7 +123,7 @@ class MachineService:
             ("frequency_meter_serial", frequency_meter_serial, "频率仪序列号"),
         ):
             if not field_value:
-                raise MachineRequiredFieldError(field_name, f"请填写{field_title}。")
+                raise ValidationError(f"请填写{field_title}。", field=field_name)
 
         return (
             machine_name,
@@ -172,34 +172,21 @@ class MachineService:
         # 在写入机器前校验固定帧率。
         normalized_fps = None if capture_fps is None else self.prepare_capture_fps(capture_fps)
 
-        try:
-            # 查询表单中的重复字段，新增时不需要排除任何记录。
-            duplicate_field = self.machine_repo.find_duplicate_field(
-                machine_name,
-                camera_serial,
-                frequency_meter_serial,
-            )
+        # 检查表单中的重复字段。
+        duplicate_field = self.machine_repo.find_duplicate_field(machine_name, camera_serial, frequency_meter_serial)
+        if duplicate_field:
+            raise ConflictError(_DUPLICATE_FIELD_MESSAGES[duplicate_field], field=duplicate_field)
 
-            # 重复字段时抛出包含字段名的业务异常。
-            if duplicate_field:
-                raise MachineDuplicateFieldError(duplicate_field)
-
-            # 无重复字段时保存机器并取得编号。
-            machine_id = self.machine_repo.insert(
-                machine_name,
-                camera_serial,
-                frequency_meter_serial,
-                enabled,
-                remark,
-                camera_region=camera_region,
-                capture_fps=normalized_fps,
-            )
-        except sqlite3.Error as error:
-            # 记录数据库故障详情。
-            logger.exception("机器保存失败，原因：%s", summarize_log_reason(error))
-
-            # 抛出可直接展示的业务提示。
-            raise MachineServiceError("机器保存失败。") from error
+        # 写入机器配置并取得编号。
+        machine_id = self.machine_repo.insert(
+            machine_name,
+            camera_serial,
+            frequency_meter_serial,
+            enabled,
+            remark,
+            camera_region=camera_region,
+            capture_fps=normalized_fps,
+        )
 
         # 返回已创建机器的业务数据。
         return {
@@ -249,38 +236,31 @@ class MachineService:
         # 在更新任何机器字段前校验固定帧率。
         normalized_fps = None if capture_fps is None else self.prepare_capture_fps(capture_fps)
 
-        try:
-            # 查重时排除正在编辑的机器，原样保留自身字段不算重复。
-            duplicate_field = self.machine_repo.find_duplicate_field(
-                machine_name,
-                camera_serial,
-                frequency_meter_serial,
-                exclude_id=machine_id,
-            )
+        # 检查其他机器是否使用相同字段值。
+        duplicate_field = self.machine_repo.find_duplicate_field(
+            machine_name,
+            camera_serial,
+            frequency_meter_serial,
+            exclude_id=machine_id,
+        )
+        if duplicate_field:
+            raise ConflictError(_DUPLICATE_FIELD_MESSAGES[duplicate_field], field=duplicate_field)
 
-            # 与其他未删除机器重复时抛出业务异常。
-            if duplicate_field:
-                raise MachineDuplicateFieldError(duplicate_field)
+        # 更新现有机器配置。
+        changed_rows = self.machine_repo.update(
+            machine_id,
+            machine_name,
+            camera_serial,
+            frequency_meter_serial,
+            enabled,
+            remark,
+            camera_region=camera_region,
+            capture_fps=normalized_fps,
+        )
 
-            # 无重复字段时更新机器记录。
-            changed_rows = self.machine_repo.update(
-                machine_id,
-                machine_name,
-                camera_serial,
-                frequency_meter_serial,
-                enabled,
-                remark,
-                camera_region=camera_region,
-                capture_fps=normalized_fps,
-            )
-            if not changed_rows:
-                raise MachineServiceError("机器不存在或已删除。")
-        except sqlite3.Error as error:
-            # 记录数据库故障详情。
-            logger.exception("机器保存失败 machine_id=%s，原因：%s", machine_id, summarize_log_reason(error))
-
-            # 抛出可直接展示的业务提示。
-            raise MachineServiceError("机器保存失败。") from error
+        # 确认已写入对应的机器。
+        if not changed_rows:
+            raise NotFoundError("机器不存在或已删除。")
 
         # 返回已更新机器的业务数据。
         return {
@@ -288,7 +268,7 @@ class MachineService:
         }
 
     def delete_machine(self, machine_id: int) -> None:
-        """软删除机器并转换数据库故障。
+        """软删除指定机器。
 
         Args:
             machine_id: 要删除的机器编号。
@@ -297,15 +277,7 @@ class MachineService:
             返回示例：
                 None  # 机器已标记删除，列表不再读取该记录
         """
-        # 标记删除机器。
-        try:
-            self.machine_repo.soft_delete(machine_id)
-        except sqlite3.Error as error:
-            # 记录数据库故障详情。
-            logger.exception("机器删除失败 machine_id=%s，原因：%s", machine_id, summarize_log_reason(error))
-
-            # 抛出可直接展示的业务提示。
-            raise MachineServiceError("机器删除失败。") from error
+        self.machine_repo.soft_delete(machine_id)
 
     @staticmethod
     def get_machine_capture_fps(machine: dict) -> float:
@@ -334,7 +306,7 @@ class MachineService:
         try:
             return validate_capture_fps(capture_fps)
         except ValueError as error:
-            raise MachineValidationError("capture_fps", str(error)) from error
+            raise ValidationError(str(error), field="capture_fps") from error
 
     def list_machines(self) -> dict[str, list[dict]]:
         """按编号读取全部机器信息。
@@ -360,13 +332,6 @@ class MachineService:
                 }
         """
         # 读取全部机器列表。
-        try:
-            return {
-                "machines": self.machine_repo.list_all(),
-            }
-        except sqlite3.Error as error:
-            # 记录数据库故障详情。
-            logger.exception("机器列表读取失败，原因：%s", summarize_log_reason(error))
-
-            # 抛出可直接展示的业务提示。
-            raise MachineServiceError("机器列表读取失败。") from error
+        return {
+            "machines": self.machine_repo.list_all(),
+        }

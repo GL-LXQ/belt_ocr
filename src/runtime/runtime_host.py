@@ -7,6 +7,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
+import sqlite3
 import threading
 
 from src.logging_config import summarize_log_reason
@@ -550,8 +551,13 @@ class RuntimeHost:
             # 标记本次监测开始读取系统配置。
             logger.debug("──────── 系统初始化 ────────")
 
-            # 读取机器配置并发布初始展示状态。
-            rows = self.machine_reader()["machines"]
+            # 读取机器配置并提供启动失败提示。
+            try:
+                rows = self.machine_reader()["machines"]
+            except sqlite3.Error as error:
+                raise RuntimeError("机器列表读取失败。") from error
+
+            # 发布机器初始展示状态。
             machine_states = {machine["id"]: machine for machine in self.prepare_machine_states(rows)}
             self.loop.call_soon_threadsafe(self.receive_runtime_snapshot, deepcopy(list(machine_states.values())), [])
 

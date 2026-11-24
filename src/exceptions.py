@@ -98,74 +98,42 @@ class ConfigurationValidationError(ValueError):
         self.field = field
 
 
-class ConfigurationServiceError(Exception):
-    """表示可以在配置页面展示的读取、校验或保存错误。"""
-
-    def __init__(self, message: str, field: str | None = None) -> None:
-        """记录错误说明和可选的表单字段。"""
-        super().__init__(message)
-        self.field = field
-
-
-class ConfigurationConflictError(ConfigurationServiceError):
-    """表示保存前读取的配置版本已失效。"""
-
-
-# 机器、历史记录和异常事件服务异常。
 class MachineServiceError(Exception):
-    """表示机器业务操作失败。"""
+    """表示监测读取机器参数失败。"""
 
 
-class MachineValidationError(MachineServiceError):
-    """保存单机参数校验失败的字段。"""
+# 接口业务异常。
+class AppError(Exception):
+    """保存可返回给页面的业务错误。"""
 
-    def __init__(self, field: str, message: str) -> None:
-        self.field = field
+    status_code = 400
+
+    def __init__(self, message: str, *, field: str | None = None, data: object | None = None) -> None:
+        """保存错误提示、表单字段和附加数据。"""
         super().__init__(message)
-
-
-class MachineRequiredFieldError(MachineServiceError):
-    """表示机器必填字段为空。"""
-
-    def __init__(self, field: str, message: str) -> None:
-        """保存缺失字段和对应提示。"""
         self.field = field
-        super().__init__(message)
+        self.data = data
 
 
-class MachineDuplicateFieldError(MachineServiceError):
-    """表示机器字段与现有记录重复。"""
+class ValidationError(AppError):
+    """表示业务数据未通过校验。"""
 
-    def __init__(self, field: str) -> None:
-        """保存重复字段和对应提示。"""
-        self.field = field
-        super().__init__(_DUPLICATE_FIELD_MESSAGES[field])
+    status_code = 400
 
 
-_DUPLICATE_FIELD_MESSAGES = {
-    "machine_name": "机器名称已存在，请修改。",
-    "camera_serial": "相机序列号已被其他机器使用。",
-    "frequency_meter_serial": "频率仪序列号已被其他机器使用。",
-}
+class NotFoundError(AppError):
+    """表示请求的资源不存在。"""
+
+    status_code = 404
 
 
-class CycleRecordServiceError(Exception):
-    """表示周期记录读取、复核写入或文字解析失败。"""
+class ConflictError(AppError):
+    """表示操作与现有数据或当前状态冲突。"""
+
+    status_code = 409
 
 
-class CycleReviewAlreadyCompletedError(CycleRecordServiceError):
-    """表示这条记录已经完成复核或不属于待复核记录。"""
+class ForbiddenError(AppError):
+    """表示权限不足或访问被拒绝。"""
 
-
-class AbnormalEventServiceError(Exception):
-    """表示异常事件查询或处理标记失败。"""
-
-
-# 证据访问异常。
-class EvidenceAccessError(Exception):
-    """保存可展示的证据访问故障及 HTTP 状态。"""
-
-    def __init__(self, message: str, status_code: int = 404) -> None:
-        """保存本次证据访问失败。"""
-        super().__init__(message)
-        self.status_code = status_code
+    status_code = 403

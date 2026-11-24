@@ -1,18 +1,23 @@
 import asyncio
+import errno
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import yaml
+from fastapi.testclient import TestClient
 
+from src.api.app import create_app, handle_app_error
 from src.config_util import load_config, read_log_level
 from src.database import initialize_database_schema
-from src.exceptions import ConfigurationConflictError, ConfigurationServiceError
+from src.exceptions import AppError, ConflictError, ValidationError
 from src.repo.machine_repo import MachineRepo
 from src.runtime import runtime_host as runtime_host_module
 from src.runtime import system_runtime as system_runtime_module
 from src.runtime.runtime_host import RuntimeHost
+from src.service import configuration_service as configuration_service_module
 from src.service.configuration_service import ConfigurationService, EDITABLE_SECTIONS
 
 
@@ -129,7 +134,7 @@ def test_evidence_image_format_rejects_invalid_configuration_and_drafts(
     snapshot = service.read_configuration()
     configuration_path = tmp_path / "config.yaml"
     original_bytes = configuration_path.read_bytes()
-    with pytest.raises(ConfigurationServiceError) as error_information:
+    with pytest.raises(ValidationError) as error_information:
         service.save_configuration(
             {"evidence_image_format": image_format},
             lambda: {"machines": [{
@@ -288,7 +293,7 @@ def test_unchanged_or_rejected_saves_preserve_commented_file(tmp_path: Path) -> 
     assert configuration_path.read_bytes() == original_bytes
 
     # 非法超时被拒绝后，原注释和读取基线保持不变。
-    with pytest.raises(ConfigurationServiceError):
+    with pytest.raises(ValidationError):
         service.save_configuration(
             {"capture_timeout_ms": 0},
             machine_reader,
@@ -300,7 +305,7 @@ def test_unchanged_or_rejected_saves_preserve_commented_file(tmp_path: Path) -> 
     # 外部新增注释后，过期页面保存被拒绝并保留外部文件。
     external_bytes = original_bytes + "\n# 外部补充说明\n".encode("utf-8")
     configuration_path.write_bytes(external_bytes)
-    with pytest.raises(ConfigurationConflictError):
+    with pytest.raises(ConflictError):
         service.save_configuration(
             {"camera_gain": 2.5},
             machine_reader,
@@ -630,12 +635,9 @@ def test_configuration_revision_mismatch_uses_conflict_error(tmp_path: Path) -> 
     service = ConfigurationService(tmp_path)
     service.read_configuration()
 
-    try:
+    with pytest.raises(ConflictError) as error:
         service.save_configuration({}, lambda: {"machines": []}, expected_revision="0" * 64)
-    except ConfigurationConflictError as error:
-        assert error.field == "revision"
-    else:
-        raise AssertionError("配置版本不匹配时应抛出 ConfigurationConflictError")
+    assert error.value.field == "revision"
 
 
 @pytest.mark.parametrize(
@@ -682,17 +684,13 @@ def test_configuration_validation_error_is_not_conflict_error(tmp_path: Path) ->
     draft = {key: value for key, value in snapshot["settings"].items() if key in EDITABLE_SECTIONS}
     draft["camera_gain"] = "invalid"
 
-    try:
+    with pytest.raises(ValidationError) as error:
         service.save_configuration(
             draft,
             lambda: {"machines": []},
             expected_revision=snapshot["revision"],
         )
-    except ConfigurationServiceError as error:
-        assert not isinstance(error, ConfigurationConflictError)
-        assert error.field == "camera_gain"
-    else:
-        raise AssertionError("非法配置值应抛出 ConfigurationServiceError")
+    assert error.value.field == "camera_gain"
 
 
 def test_extended_configuration_round_trip_preserves_hidden_settings(tmp_path):
@@ -823,7 +821,7 @@ def test_extended_configuration_rejects_invalid_values_without_writing(tmp_path)
 
     # 逐项提交非法草稿，核对原文件和服务基线。
     for draft in invalid_drafts:
-        with pytest.raises(ConfigurationServiceError):
+        with pytest.raises(ValidationError):
             service.save_configuration(
                 draft,
                 lambda: {"machines": [{
@@ -852,7 +850,7 @@ def test_default_roi_is_not_edited_through_global_configuration(tmp_path):
         {"diagnostics.enabled": True}, lambda: {"machines": []}, expected_revision=snapshot["revision"]
     )
     original_bytes = configuration_path.read_bytes()
-    with pytest.raises(ConfigurationServiceError, match="roi.x"):
+    with pytest.raises(ValidationError, match="roi.x"):
         service.save_configuration(
             {"roi.x": 0}, lambda: {"machines": []}, expected_revision=saved["revision"]
         )
@@ -928,6 +926,81 @@ def test_runtime_guard_blocks_extended_configuration_save(tmp_path, monkeypatch)
     assert load_config(tmp_path).evidence_image_format == "bmp"
 
 
+@pytest.fixture
+def configuration_api(tmp_path, monkeypatch):
+    """使用真实配置接口和命令锁。"""
+    create_configuration_file(tmp_path)
+    service = ConfigurationService(tmp_path)
+    machine_service = SimpleNamespace(list_machines=lambda: {"machines": []})
+    host = RuntimeHost(tmp_path, machine_service.list_machines)
+    application = create_app(tmp_path, token="c" * 32)
+    application.state.configuration_service = service
+    application.state.machine_service = machine_service
+    application.state.runtime_host = host
+    monkeypatch.setattr(runtime_host_module, "HardwareOwnershipLock", nullcontext)
+    client = TestClient(
+        application,
+        base_url="http://127.0.0.1",
+        client=("127.0.0.1", 1),
+        headers={"Authorization": "Bearer " + "c" * 32},
+    )
+    yield (
+        client,
+        host,
+        service,
+    )
+    client.close()
+
+
+def test_configuration_api_distinguishes_validation_conflict_and_monitoring_guard(configuration_api):
+    client, host, service = configuration_api
+    route = "/api/v1/configuration"
+    revision = client.get(route).json()["data"]["revision"]
+    original_bytes = service.configuration_path.read_bytes()
+
+    # 配置版本过期时提示重新读取。
+    conflict = client.put(route, json={"settings": {}, "revision": "0" * 64})
+    assert conflict.status_code == 409
+    assert conflict.json()["data"] == {"field": "revision"}
+
+    # 配置业务错误需定位表单字段。
+    invalid = client.put(route, json={"settings": {"capture_timeout_ms": 0}, "revision": revision})
+    assert invalid.status_code == 400
+    assert invalid.json()["data"] == {"field": "capture_timeout_ms"}
+
+    # 监测运行时拒绝修改，不标记为版本冲突。
+    host.status = "running"
+    blocked = client.put(route, json={"settings": {}, "revision": revision})
+    assert blocked.status_code == 400
+    assert "监测" in blocked.json()["message"]
+    assert blocked.json()["data"] is None
+    assert service.configuration_path.read_bytes() == original_bytes
+
+
+def test_configuration_api_reports_unavailable_file_and_preserves_failed_save(configuration_api, monkeypatch):
+    client, _, service = configuration_api
+    route = "/api/v1/configuration"
+    revision = client.get(route).json()["data"]["revision"]
+    original_bytes = service.configuration_path.read_bytes()
+
+    def fail_to_sync_configuration(file_descriptor):
+        raise OSError(errno.ENOSPC, "磁盘空间不足")
+
+    # 模拟临时文件写入失败，检查提示和清理结果。
+    monkeypatch.setattr(configuration_service_module, "os", SimpleNamespace(fsync=fail_to_sync_configuration))
+    failed = client.put(route, json={"settings": {"capture_timeout_ms": 1500}, "revision": revision})
+    assert failed.status_code == 400
+    assert "请检查磁盘空间和文件权限" in failed.json()["message"]
+    assert service.configuration_path.read_bytes() == original_bytes
+    assert list(service.configuration_directory.glob(".config-*.tmp")) == []
+
+    # 文件缺失时提示检查配置目录。
+    service.configuration_path.unlink()
+    missing = client.get(route)
+    assert missing.status_code == 400
+    assert "未找到配置文件" in missing.json()["message"]
+
+
 def test_sdk_path_validation_preserves_file_and_allows_unchanged_path(tmp_path):
     """验证 SDK 路径变更检查绑定文件，原路径不变时可保存其他参数。"""
     import pytest
@@ -944,7 +1017,7 @@ def test_sdk_path_validation_preserves_file_and_allows_unchanged_path(tmp_path):
     # 不存在的目录和缺少官方绑定的目录均不能保存。
     (tmp_path / "empty-sdk").mkdir()
     for directory in ("missing-sdk", "empty-sdk"):
-        with pytest.raises(ConfigurationServiceError) as failure:
+        with pytest.raises(ValidationError) as failure:
             service.save_configuration(
                 {"mvs_development_directory": directory},
                 machine_reader,
@@ -982,7 +1055,6 @@ def test_saved_sdk_change_reports_restart_and_keeps_loader_guard(tmp_path, monke
     """验证接口提示与已加载 SDK 后的路径切换保护一致。"""
     import pytest
     from fastapi import FastAPI
-    from fastapi.testclient import TestClient
 
     from src.api.configuration_routes import create_configuration_router
     from src.camera import hikrobot_sdk
@@ -1008,6 +1080,7 @@ def test_saved_sdk_change_reports_restart_and_keeps_loader_guard(tmp_path, monke
         return operation()
 
     application = FastAPI()
+    application.add_exception_handler(AppError, handle_app_error)
     application.state.configuration_service = service
     application.state.machine_service = SimpleNamespace(
         list_machines=lambda: {"machines": [{
@@ -1143,7 +1216,7 @@ def test_capture_timeout_rejects_invalid_values_without_writing(tmp_path, captur
         invalid_configuration.validate()
 
     # 页面保存失败时定位超时字段，不修改文件和读取基线。
-    with pytest.raises(ConfigurationServiceError) as failure:
+    with pytest.raises(ValidationError) as failure:
         service.save_configuration(
             {
                 "capture_timeout_ms": capture_timeout_ms,
@@ -1216,7 +1289,7 @@ def test_configuration_rejects_updates_to_removed_capture_settings(tmp_path, fie
     original_bytes = service.configuration_path.read_bytes()
 
     # 废弃字段已经离开可编辑配置集合。
-    with pytest.raises(ConfigurationServiceError) as failure:
+    with pytest.raises(ValidationError) as failure:
         service.save_configuration(
             {field: 1},
             lambda: {
@@ -1281,7 +1354,7 @@ def test_qualified_frame_count_rejects_invalid_configuration_and_drafts(tmp_path
     configuration = replace(load_config(tmp_path), capture_qualified_frame_count=invalid_count)
     with pytest.raises(ValueError, match="capture_qualified_frame_count"):
         configuration.validate()
-    with pytest.raises(ConfigurationServiceError) as failure:
+    with pytest.raises(ValidationError) as failure:
         service.save_configuration(
             {"capture_qualified_frame_count": invalid_count},
             lambda: {

@@ -2,16 +2,20 @@
 
 from datetime import date, datetime
 from pathlib import Path
+import sqlite3
 
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from src.api.abnormal_event_routes import create_abnormal_event_router
+from src.api.app import create_app
 from src.database import initialize_database_schema
 from src.enums import AbnormalHandlingStatus
 from src.repo.abnormal_event_repo import AbnormalEventRepo
+from src.repo.cycle_record_repo import CycleRecordRepo
+from src.repo.machine_repo import MachineRepo
 from src.service.abnormal_event_service import AbnormalEventService
+from src.service.cycle_record_service import CycleRecordService
+from src.service.machine_service import MachineService
 
 
 @pytest.fixture
@@ -85,34 +89,83 @@ def test_source_queries_share_filter(event_service, filters, expected_ids):
     assert page_events == events
 
 
-def test_source_api_conflicts_and_global_notifications(event_service):
-    # 使用真实服务检查查询参数和 HTTP 错误响应。
-    application = FastAPI()
-    application.state.abnormal_event_service = event_service
-    application.include_router(create_abnormal_event_router())
-    with TestClient(application) as client:
-        endpoint = "/abnormal-events"
-        response = client.get(endpoint + "?system_only=true&machine_id=1")
-        assert response.status_code == 422
-        assert client.get(endpoint + "?system_only=invalid").status_code == 422
+@pytest.fixture
+def event_client(tmp_path: Path, event_service: AbnormalEventService):
+    """启动使用临时数据库和正式异常处理器的接口。"""
+    database_path = event_service.abnormal_event_repo.database_path
+    token = "a" * 32
+    application = create_app(
+        tmp_path,
+        token=token,
+        machine_service=MachineService(MachineRepo(database_path)),
+        cycle_record_service=CycleRecordService(CycleRecordRepo(database_path)),
+        abnormal_event_service=event_service,
+    )
+    with TestClient(
+        application,
+        base_url="http://127.0.0.1/api/v1/",
+        client=("127.0.0.1", 50000),
+        headers={"Authorization": f"Bearer {token}"},
+        raise_server_exceptions=False,
+    ) as client:
+        yield client
 
-        # 空白机器条件沿用原有归一化规则，系统级筛选命中两种空归属。
-        for machine_id in ["", "   "]:
-            response = client.get(
-                endpoint, params={"system_only": "true", "machine_id": machine_id}
-            )
-            assert response.status_code == 200
-            assert response.json()["data"]["total"] == 4
 
-        # 系统级列表的提醒元数据仍能发现筛选范围之外的机器新增异常。
-        result = client.get(
-            endpoint + "?system_only=true&after_event_id=4&page_size=1"
-        ).json()["data"]
-        assert result["total"] == 4
-        assert result["latest_event_id"] == 6
-        assert result["has_new_pending_events"] is True
+def test_source_api_conflicts_and_global_notifications(event_client):
+    # 业务查询条件错误和请求类型错误使用各自的状态码。
+    endpoint = "abnormal-events"
+    response = event_client.get(endpoint + "?system_only=true&machine_id=1")
+    assert response.status_code == 400
+    assert response.json() == {
+        "success": False,
+        "message": "系统级异常不能同时指定机器编号。",
+        "data": None,
+    }
+    response = event_client.get(endpoint + "?system_only=invalid")
+    assert response.status_code == 422
+    assert response.json()["data"]["errors"][0]["field"] == "query.system_only"
+    assert event_client.get(endpoint + "?end_date=9999-12-31").status_code == 400
 
-        # 默认查询保留全部归属，明确关闭系统筛选时仍可指定机器。
-        assert client.get(endpoint).json()["data"]["total"] == 6
-        result = client.get(endpoint + "?system_only=false&machine_id=1").json()["data"]
-        assert [event["machine_id"] for event in result["events"]] == ["1"]
+    # 空白机器条件沿用原有归一化规则，系统级筛选命中两种空归属。
+    for machine_id in ["", "   "]:
+        response = event_client.get(endpoint, params={"system_only": "true", "machine_id": machine_id})
+        assert response.status_code == 200
+        assert response.json()["data"]["total"] == 4
+
+    # 系统级列表的提醒元数据仍能发现筛选范围之外的机器新增异常。
+    result = event_client.get(endpoint + "?system_only=true&after_event_id=4&page_size=1").json()["data"]
+    assert result["total"] == 4
+    assert result["latest_event_id"] == 6
+    assert result["has_new_pending_events"] is True
+
+    # 默认查询保留全部归属，明确关闭系统筛选时仍可指定机器。
+    assert event_client.get(endpoint).json()["data"]["total"] == 6
+    result = event_client.get(endpoint + "?system_only=false&machine_id=1").json()["data"]
+    assert [event["machine_id"] for event in result["events"]] == ["1"]
+
+
+def test_missing_event_returns_not_found(event_client):
+    response = event_client.get("abnormal-events/99")
+    assert response.status_code == 404
+    assert response.json()["message"] == "未找到异常事件。"
+
+    response = event_client.put("abnormal-events/99/handling", json={"handling_status": "handled"})
+    assert response.status_code == 404
+    assert response.json()["message"] == "未找到异常事件。"
+
+
+def test_event_database_failure_uses_global_response(event_client, event_service, monkeypatch, caplog):
+    def fail_query(*args, **kwargs):
+        raise sqlite3.OperationalError("测试数据库读取故障")
+
+    # 在仓储边界模拟故障，检查 HTTP 响应与日志内容。
+    monkeypatch.setattr(event_service.abnormal_event_repo, "get_event_page", fail_query)
+    response = event_client.get("abnormal-events", headers={"Origin": "http://localhost:1421"})
+    assert response.status_code == 500
+    assert response.headers["access-control-allow-origin"] == "http://localhost:1421"
+    assert response.json() == {
+        "success": False,
+        "message": "服务处理失败，请查看本机日志后重试。",
+        "data": None,
+    }
+    assert "sqlite3.OperationalError: 测试数据库读取故障" in caplog.text

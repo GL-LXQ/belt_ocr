@@ -11,7 +11,6 @@ from src.enums import AbnormalHandlingStatus
 from src.api.models import AbnormalHandlingInput, ApiResult
 from src.api.responses import make_response
 from src.result import Result
-from src.exceptions import AbnormalEventServiceError
 
 
 def create_abnormal_event_router() -> APIRouter:
@@ -57,31 +56,20 @@ def create_abnormal_event_router() -> APIRouter:
         Returns:
             ApiResult(...)  # data.events 为异常事件列表
         """
-        # 拒绝同时指定系统级异常和有效机器编号。
-        if system_only and machine_id and machine_id.strip():
-            return make_response(Result.error("系统级异常不能同时指定机器编号。"), 422)
-
-        # 拒绝无法再增加一天作为查询上界的结束日期。
-        if end_date == date.max:
-            return make_response(Result.error("结束日期不能晚于 9999-12-30。"), 422)
-
-        # 在线程中查询异常事件并转换业务错误。
-        try:
-            event_page = await asyncio.to_thread(
-                request.app.state.abnormal_event_service.list_events,
-                machine_id,
-                cycle_id,
-                start_date=start_date,
-                end_date=end_date,
-                handling_status=handling_status,
-                system_only=system_only,
-                page=page,
-                page_size=page_size,
-                after_event_id=after_event_id,
-            )
-            return make_response(Result.ok(event_page))
-        except AbnormalEventServiceError as error:
-            return make_response(Result.error(str(error)))
+        # 在线程中查询符合筛选条件的异常事件。
+        event_page = await asyncio.to_thread(
+            request.app.state.abnormal_event_service.list_events,
+            machine_id,
+            cycle_id,
+            start_date=start_date,
+            end_date=end_date,
+            handling_status=handling_status,
+            system_only=system_only,
+            page=page,
+            page_size=page_size,
+            after_event_id=after_event_id,
+        )
+        return make_response(Result.ok(event_page))
 
     @router.get(
         "/abnormal-events/machines",
@@ -97,14 +85,8 @@ def create_abnormal_event_router() -> APIRouter:
         Returns:
             ApiResult(...)  # data.machine_ids 为机器编号列表
         """
-        # 在线程中查询业务数据，并转换预期服务错误。
-        try:
-            machine_options = await asyncio.to_thread(
-                request.app.state.abnormal_event_service.list_machine_ids
-            )
-            return make_response(Result.ok(machine_options))
-        except AbnormalEventServiceError as error:
-            return make_response(Result.error(str(error)))
+        machine_options = await asyncio.to_thread(request.app.state.abnormal_event_service.list_machine_ids)
+        return make_response(Result.ok(machine_options))
 
     @router.get(
         "/abnormal-events/{event_id}",
@@ -123,16 +105,7 @@ def create_abnormal_event_router() -> APIRouter:
         Returns:
             ApiResult(...)  # data.event 为原始异常详情
         """
-        # 在线程中读取异常详情。
-        try:
-            event_details = await asyncio.to_thread(
-                request.app.state.abnormal_event_service.get_event, event_id
-            )
-        except AbnormalEventServiceError as error:
-            return make_response(Result.error(str(error)))
-        # 查询不到记录时返回 HTTP 404。
-        if event_details["event"] is None:
-            return make_response(Result.error("未找到异常事件。"), 404)
+        event_details = await asyncio.to_thread(request.app.state.abnormal_event_service.get_event, event_id)
         return make_response(Result.ok(event_details))
 
     @router.put(
@@ -156,17 +129,11 @@ def create_abnormal_event_router() -> APIRouter:
             ApiResult(...)  # data.event 为保存后的异常事件，不存在时返回 HTTP 404
         """
         # 在线程中保存异常的人工处理标记。
-        try:
-            updated_event = await asyncio.to_thread(
-                request.app.state.abnormal_event_service.set_handling_status,
-                event_id,
-                handling_input.handling_status,
-            )
-        except AbnormalEventServiceError as error:
-            return make_response(Result.error(str(error)))
-        # 保存时记录已不存在则返回 HTTP 404。
-        if updated_event["event"] is None:
-            return make_response(Result.error("未找到异常事件。"), 404)
+        updated_event = await asyncio.to_thread(
+            request.app.state.abnormal_event_service.set_handling_status,
+            event_id,
+            handling_input.handling_status,
+        )
         return make_response(Result.ok(updated_event))
 
     return router

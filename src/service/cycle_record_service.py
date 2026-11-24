@@ -1,16 +1,10 @@
 """读取周期记录并处理人工复核。"""
 
 import json
-import logging
-import sqlite3
 from datetime import date, datetime, time, timedelta, timezone
 
-from src.logging_config import summarize_log_reason
+from src.exceptions import ConflictError, NotFoundError, ValidationError
 from src.repo.cycle_record_repo import CycleRecordRepo
-from src.exceptions import CycleRecordServiceError, CycleReviewAlreadyCompletedError, EvidenceAccessError
-
-
-logger = logging.getLogger(__name__)
 
 
 def validate_reviewed_line_lengths(reviewed_items: list[dict[str, str]]) -> None:
@@ -34,7 +28,7 @@ def validate_reviewed_line_lengths(reviewed_items: list[dict[str, str]]) -> None
 
     # 一次返回所有超出长度要求的文字。
     if problems:
-        raise CycleRecordServiceError("；".join(problems))
+        raise ValidationError("；".join(problems))
 
 
 def prepare_reviewed_items(reviewed_items: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -67,7 +61,7 @@ def prepare_reviewed_items(reviewed_items: list[dict[str, str]]) -> list[dict[st
             label = ">8" if category == "long" else category
             problems.append(f"{label}位文字最多允许{maximum_count}条，当前{count}条")
     if problems:
-        raise CycleRecordServiceError("；".join(problems))
+        raise ValidationError("；".join(problems))
 
     # 检查原输入和标准化文字的长度。
     validate_reviewed_line_lengths(filled_items)
@@ -107,17 +101,9 @@ class CycleRecordService:
                     ],
                 }
         """
-        # 读取机器选项并将数据库错误转换为页面错误。
-        try:
-            return {
-                "machines": self.cycle_record_repo.list_record_machines(),
-            }
-        except sqlite3.Error as error:
-            # 记录数据库读取故障。
-            logger.exception("历史机器读取失败，原因：%s", summarize_log_reason(error))
-
-            # 抛出可直接展示的业务提示。
-            raise CycleRecordServiceError("历史机器读取失败。") from error
+        return {
+            "machines": self.cycle_record_repo.list_record_machines(),
+        }
 
     def list_records(
         self,
@@ -172,7 +158,11 @@ class CycleRecordService:
         """
         # 检查查询日期的先后顺序。
         if start_date is not None and end_date is not None and start_date > end_date:
-            raise CycleRecordServiceError("开始日期不能晚于结束日期。")
+            raise ValidationError("开始日期不能晚于结束日期。")
+
+        # 拒绝无法计算次日查询上界的结束日期。
+        if end_date == date.max:
+            raise ValidationError("结束日期不能晚于 9999-12-30。")
 
         # 将前端传入的精确长度转换为整数。
         if text_length in ("8", "3", "2"):
@@ -180,66 +170,56 @@ class CycleRecordService:
 
         # 检查文字类别选项。
         if text_length not in (None, "long", 8, 3, 2):
-            raise CycleRecordServiceError("文字位数无效，请选择全部、>8 位、8 位、3 位或 2 位。")
+            raise ValidationError("文字位数无效，请选择全部、>8 位、8 位、3 位或 2 位。")
 
         # 将查询词统一为大写且无空白的文字。
         text_query = "".join((text_query or "").split()).upper() or None
-        additional_conditions = self.normalize_additional_text_conditions(
-            additional_text_conditions,
-            text_length,
-        )
+        additional_conditions = self.normalize_additional_text_conditions(additional_text_conditions, text_length)
 
         try:
             # 将本地开始日期转换为 UTC 下界。
             start_finish_time = None
             if start_date is not None:
-                start_finish_time = datetime.combine(
-                    start_date, time.min
-                ).astimezone(timezone.utc).isoformat()
+                start_finish_time = datetime.combine(start_date, time.min).astimezone(timezone.utc).isoformat()
 
             # 将本地结束日期的次日零点转换为 UTC 上界。
             end_finish_time = None
             if end_date is not None:
-                end_finish_time = datetime.combine(
-                    end_date + timedelta(days=1), time.min
-                ).astimezone(timezone.utc).isoformat()
+                end_boundary = datetime.combine(end_date + timedelta(days=1), time.min)
+                end_finish_time = end_boundary.astimezone(timezone.utc).isoformat()
+        except (OverflowError, ValueError) as error:
+            raise ValidationError("查询日期超出可用范围。") from error
 
-            # 计算当前位置并从同一快照读取当前页和总数。
-            offset = (page - 1) * page_size
-            record_page = self.cycle_record_repo.get_record_page(
-                review_status,
-                machine_id,
-                limit=page_size,
-                offset=offset,
-                start_finish_time=start_finish_time,
-                end_finish_time=end_finish_time,
-                text_query=text_query,
-                text_match_mode=text_match_mode,
-                text_length=text_length,
-                additional_text_conditions=additional_conditions,
-            )
-            records = record_page["records"]
-            total = record_page["total"]
+        # 计算当前位置并从同一快照读取当前页和总数。
+        offset = (page - 1) * page_size
+        record_page = self.cycle_record_repo.get_record_page(
+            review_status,
+            machine_id,
+            limit=page_size,
+            offset=offset,
+            start_finish_time=start_finish_time,
+            end_finish_time=end_finish_time,
+            text_query=text_query,
+            text_match_mode=text_match_mode,
+            text_length=text_length,
+            additional_text_conditions=additional_conditions,
+        )
+        records = record_page["records"]
+        total = record_page["total"]
 
-            # 转换当前页的存储字段。
-            for record in records:
-                self.decode_record_fields(record)
+        # 转换当前页的存储字段。
+        for record in records:
+            self.decode_record_fields(record)
 
-            # 整理分页业务结果。
-            total_pages = max(1, (total + page_size - 1) // page_size)
-            return {
-                "records": records,
-                "page": page,
-                "page_size": page_size,
-                "total": total,
-                "total_pages": total_pages,
-            }
-        except (sqlite3.Error, json.JSONDecodeError) as error:
-            # 记录数据库或 JSON 读取故障。
-            logger.exception("历史记录读取失败 machine_id=%s，原因：%s", machine_id, summarize_log_reason(error))
-
-            # 抛出可直接展示的业务提示。
-            raise CycleRecordServiceError("历史记录读取失败。") from error
+        # 整理分页业务结果。
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        return {
+            "records": records,
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+            "total_pages": total_pages,
+        }
 
     @staticmethod
     def normalize_additional_text_conditions(
@@ -255,33 +235,37 @@ class CycleRecordService:
         Returns:
             list[tuple[str, str]]  # 有效条件的位数和值，空文字已移除
         """
+        # 解析附加文字筛选条件。
         if raw_conditions is None or raw_conditions == "":
             return []
         if isinstance(raw_conditions, str):
             try:
                 parsed_conditions = json.loads(raw_conditions)
             except json.JSONDecodeError as error:
-                raise CycleRecordServiceError("附加文字条件格式无效。") from error
+                raise ValidationError("附加文字条件格式无效。") from error
         else:
             parsed_conditions = raw_conditions
         if not isinstance(parsed_conditions, list):
-            raise CycleRecordServiceError("附加文字条件必须是数组。")
+            raise ValidationError("附加文字条件必须是数组。")
 
+        # 检查附加条件的字段和位数。
         allowed_lengths = {"long", "8", "3", "2"}
         normalized_main_length = str(main_text_length) if main_text_length is not None else None
         seen_lengths: set[str] = set()
         normalized_conditions: list[tuple[str, str]] = []
         for condition in parsed_conditions:
             if not isinstance(condition, dict) or set(condition) != {"length", "text"}:
-                raise CycleRecordServiceError("附加文字条件必须包含 length 和 text 字段。")
+                raise ValidationError("附加文字条件必须包含 length 和 text 字段。")
             length = condition["length"]
             text = condition["text"]
             if not isinstance(length, str) or length not in allowed_lengths:
-                raise CycleRecordServiceError("附加文字条件的文字位数无效。")
+                raise ValidationError("附加文字条件的文字位数无效。")
             if not isinstance(text, str):
-                raise CycleRecordServiceError("附加文字条件的文字必须是文本。")
+                raise ValidationError("附加文字条件的文字必须是文本。")
             if length in seen_lengths or length == normalized_main_length:
-                raise CycleRecordServiceError("附加文字条件不能重复使用同一文字位数。")
+                raise ValidationError("附加文字条件不能重复使用同一文字位数。")
+
+            # 保留去除空白并转为大写后的文字。
             seen_lengths.add(length)
             normalized_text = "".join(text.split()).upper()
             if normalized_text:
@@ -301,30 +285,15 @@ class CycleRecordService:
                     "pending_review_count": 6,  # 当天尚未完成人工复核的记录数
                 }
         """
-        try:
-            # 将本地日期零点转换为 UTC 下界。
-            start_finish_time = datetime.combine(
-                target_date,
-                time.min,
-            ).astimezone(timezone.utc).isoformat()
+        # 将本地日期零点转换为 UTC 下界。
+        start_finish_time = datetime.combine(target_date, time.min).astimezone(timezone.utc).isoformat()
 
-            # 将次日本地零点转换为 UTC 排他上界。
-            end_finish_time = datetime.combine(
-                target_date + timedelta(days=1),
-                time.min,
-            ).astimezone(timezone.utc).isoformat()
+        # 将次日本地零点转换为 UTC 排他上界。
+        end_boundary = datetime.combine(target_date + timedelta(days=1), time.min)
+        end_finish_time = end_boundary.astimezone(timezone.utc).isoformat()
 
-            # 一次读取并返回当天全部已入库记录数和待复核记录数。
-            return self.cycle_record_repo.count_daily_summary(
-                start_finish_time,
-                end_finish_time,
-            )
-        except sqlite3.Error as error:
-            # 记录数据库统计读取故障。
-            logger.exception("今日检测统计读取失败，原因：%s", summarize_log_reason(error))
-
-            # 转换为现有周期记录服务错误。
-            raise CycleRecordServiceError("今日检测统计读取失败。") from error
+        # 一次读取当天全部已入库记录数和待复核记录数。
+        return self.cycle_record_repo.count_daily_summary(start_finish_time, end_finish_time)
 
     @staticmethod
     def normalize_cycle_id(cycle_id: str) -> str:
@@ -338,10 +307,10 @@ class CycleRecordService:
         """
         cycle_id = cycle_id.strip()
         if not cycle_id:
-            raise CycleRecordServiceError("周期编号 不能为空。")
+            raise ValidationError("周期编号 不能为空。")
         return cycle_id
 
-    def get_record_details(self, cycle_id: str) -> dict[str, dict | None]:
+    def get_record_details(self, cycle_id: str) -> dict[str, dict]:
         """整理周期编号并读取周期记录详情。
 
         Args:
@@ -367,12 +336,15 @@ class CycleRecordService:
                     "evidence_cleanup_failed_count": 0,  # 清理失败数量
                 },
             }
-            {
-                "record": None,  # 周期编号没有对应记录
-            }
         """
+        # 整理周期编号后查询详情。
         cycle_id = self.normalize_cycle_id(cycle_id)
-        return self.get_record(cycle_id)
+        record = self.get_record(cycle_id)["record"]
+        if record is None:
+            raise NotFoundError("未找到周期记录。")
+        return {
+            "record": record,
+        }
 
     def get_record(self, cycle_id: str) -> dict[str, dict | None]:
         """按原始周期编号精确读取周期记录并转换详情字段。
@@ -406,19 +378,12 @@ class CycleRecordService:
                 }
         """
         # 查询详情并转换存储格式。
-        try:
-            record = self.cycle_record_repo.get_record(cycle_id)
-            if record is not None:
-                self.decode_record_fields(record)
-            return {
-                "record": record,
-            }
-        except (sqlite3.Error, json.JSONDecodeError) as error:
-            # 记录数据库或 JSON 读取故障。
-            logger.exception("历史详情读取失败 cycle_id=%s，原因：%s", cycle_id, summarize_log_reason(error))
-
-            # 抛出可直接展示的业务提示。
-            raise CycleRecordServiceError("历史详情读取失败。") from error
+        record = self.cycle_record_repo.get_record(cycle_id)
+        if record is not None:
+            self.decode_record_fields(record)
+        return {
+            "record": record,
+        }
 
     def complete_review(
         self,
@@ -445,9 +410,9 @@ class CycleRecordService:
         # 读取周期记录并检查复核状态。
         record = self.get_record(cycle_id)["record"]
         if record is None:
-            raise CycleRecordServiceError("周期记录不存在。")
+            raise NotFoundError("周期记录不存在。")
         if not record["needs_review"] or record["reviewed_at"] is not None:
-            raise CycleReviewAlreadyCompletedError("该记录已完成复核。")
+            raise ConflictError("该记录已完成复核。", data=True)
 
         # 未提交人工文字时保持复核文字为空。
         reviewed_lines = None
@@ -466,41 +431,35 @@ class CycleRecordService:
 
             # 拒绝没有有效文字的人工结果。
             if not normalized_lines:
-                raise CycleRecordServiceError("人工复核结果至少需要一条有效文字。")
+                raise ValidationError("人工复核结果至少需要一条有效文字。")
 
             # 旧版纯文本直接保存，不推断类别。
             reviewed_lines = json.dumps(normalized_lines, ensure_ascii=False)
 
-        # 验证当前记录和人工选择的证据图片。
         from src.service.evidence_service import EvidenceService
 
+        # 验证人工选择的证据图片。
+        evidence_service = EvidenceService(self)
         try:
-            retained_names = EvidenceService(self).validate_selected_images(
-                cycle_id, selected_image_ids
-            )
-        except EvidenceAccessError as error:
-            raise CycleRecordServiceError(str(error)) from error
+            retained_names = evidence_service.validate_selected_images(cycle_id, selected_image_ids)
+        except (NotFoundError, ValidationError):
+            # 证据缺失或选择无效时检查是否已有另一个请求完成复核。
+            current_record = self.get_record(cycle_id)["record"]
+            if current_record is not None and current_record["reviewed_at"] is not None:
+                raise ConflictError("该记录已完成复核。", data=True) from None
+            raise
 
         # 使用当前 UTC 时间保存人工复核结果。
         reviewed_at = datetime.now(timezone.utc).isoformat()
         retained_json = json.dumps(retained_names, ensure_ascii=False)
-        try:
-            updated = self.cycle_record_repo.complete_review(
-                cycle_id, reviewed_at, reviewed_lines, retained_json
-            )
-        except sqlite3.Error as error:
-            # 记录复核写入的数据库故障。
-            logger.exception("人工复核保存失败 cycle_id=%s，原因：%s", cycle_id, summarize_log_reason(error))
-
-            # 抛出可直接展示的业务提示。
-            raise CycleRecordServiceError("人工复核保存失败。") from error
+        updated = self.cycle_record_repo.complete_review(cycle_id, reviewed_at, reviewed_lines, retained_json)
 
         # 未更新记录时提示复核已完成。
         if not updated:
-            raise CycleReviewAlreadyCompletedError("该记录已完成复核。")
+            raise ConflictError("该记录已完成复核。", data=True)
 
         # 数据库提交后才清理未选择的图片。
-        cleanup_result = EvidenceService(self).cleanup_unretained_images(cycle_id)
+        cleanup_result = evidence_service.cleanup_unretained_images(cycle_id)
         return {
             "retained_count": len(retained_names),
             "deleted_count": int(cleanup_result["deleted_count"]),
@@ -520,10 +479,7 @@ class CycleRecordService:
         cycle_id = self.normalize_cycle_id(cycle_id)
         from src.service.evidence_service import EvidenceService
 
-        try:
-            return EvidenceService(self).cleanup_unretained_images(cycle_id)
-        except EvidenceAccessError as error:
-            raise CycleRecordServiceError(str(error)) from error
+        return EvidenceService(self).cleanup_unretained_images(cycle_id)
 
     def decode_record_fields(self, record: dict) -> None:
         """将一条记录中的 JSON 文字和复核标志转成页面字段。

@@ -3,8 +3,13 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+import pytest
+from fastapi.testclient import TestClient
+
+from src.api.app import create_app
 from src.database import initialize_database_schema
 from src.repo.cycle_record_repo import CycleRecordRepo
+from src.service.cycle_record_service import CycleRecordService
 
 
 def create_query_boundary_repository(tmp_path: Path) -> CycleRecordRepo:
@@ -112,4 +117,58 @@ def test_reviewed_lines_replace_original_lines_in_text_index(tmp_path: Path) -> 
         text_query="WRONG",
         text_match_mode="exact",
     ) == ["date-before"]
+
+
+def test_cycle_routes_distinguish_validation_and_missing_records(tmp_path: Path) -> None:
+    # 配置正式应用并使用临时周期数据库。
+    token = "c" * 32
+    application = create_app(tmp_path, token=token)
+    application.state.cycle_record_service = CycleRecordService(create_query_boundary_repository(tmp_path))
+    client = TestClient(
+        application,
+        base_url="http://127.0.0.1",
+        client=("127.0.0.1", 50000),
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    # 检查业务日期校验和请求模型校验的响应。
+    response = client.get("/api/v1/records", params={"start_date": "2026-10-17", "end_date": "2026-10-16"})
+    assert response.status_code == 400
+    assert response.json()["message"] == "开始日期不能晚于结束日期。"
+    assert client.get("/api/v1/records", params={"end_date": "9999-12-31"}).status_code == 400
+    response = client.get("/api/v1/records", params={"end_date": "invalid"})
+    assert response.status_code == 422
+    assert response.json()["data"]["errors"][0]["field"] == "query.end_date"
+
+    # 确认读取和复核不存在的周期都返回 404。
+    assert client.get("/api/v1/records/not-found").status_code == 404
+    response = client.post("/api/v1/records/not-found/review", json={"selected_image_ids": ["missing"]})
+    assert response.status_code == 404
+
+
+def test_invalid_stored_cycle_json_returns_global_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 模拟仓储读取到损坏的识别文字 JSON。
+    repository = create_query_boundary_repository(tmp_path)
+    record = repository.get_record("date-start")
+    record["recognized_lines"] = "[invalid"
+    monkeypatch.setattr(repository, "get_record", lambda cycle_id: record)
+
+    # 让正式应用处理读取故障并返回通用消息。
+    token = "c" * 32
+    application = create_app(tmp_path, token=token)
+    application.state.cycle_record_service = CycleRecordService(repository)
+    client = TestClient(
+        application,
+        base_url="http://127.0.0.1",
+        client=("127.0.0.1", 50000),
+        headers={"Authorization": f"Bearer {token}"},
+        raise_server_exceptions=False,
+    )
+    response = client.get("/api/v1/records/date-start")
+    assert response.status_code == 500
+    assert response.json() == {
+        "success": False,
+        "data": None,
+        "message": "服务处理失败，请查看本机日志后重试。",
+    }
 

@@ -1,5 +1,8 @@
-"""验证历史证据的格式识别、分页、缩略图和空目录状态。"""
+"""验证历史证据的格式识别、分页、缩略图和访问状态。"""
 
+import os
+import sqlite3
+from errno import ELOOP
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,8 +13,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from src.api.app import handle_app_error
 from src.api.evidence_routes import create_evidence_router
-from src.exceptions import EvidenceAccessError
+from src.exceptions import AppError, ValidationError
 from src.service.evidence_service import EvidenceService
 
 
@@ -26,12 +30,14 @@ def create_evidence_history(tmp_path: Path):
     service = SimpleNamespace(get_record=Mock(return_value={"record": record}))
     evidence_service = EvidenceService(service)
 
-    # 将现有证据路由挂载到测试应用。
+    # 使用正式的业务异常处理器测试证据路由。
     application = FastAPI()
+    application.add_exception_handler(AppError, handle_app_error)
     application.include_router(create_evidence_router(service), prefix="/api/v1")
     with TestClient(application) as client:
         yield SimpleNamespace(
             directory=tmp_path,
+            record=record,
             service=evidence_service,
             client=client,
         )
@@ -129,7 +135,7 @@ def test_empty_directory_uses_format_neutral_state(evidence_history) -> None:
     assert result["count"] == 0
     assert result["images"] == []
 
-    with pytest.raises(EvidenceAccessError, match="JPG / JPEG / BMP"):
+    with pytest.raises(ValidationError, match="JPG / JPEG / BMP"):
         evidence_history.service.validate_selected_images("cycle-1", ["missing"])
 
 
@@ -157,3 +163,130 @@ def test_invalid_image_is_rejected_without_modifying_file(
     assert response.status_code == 422
     assert "原始文件仍保留" in response.json()["message"]
     assert image_path.read_bytes() == b"invalid image"
+
+
+@pytest.mark.parametrize(
+    "directory_kind, directory_state, error_status, error_message",
+    [
+        ("missing", "missing_directory", 404, "证据目录不存在。"),
+        ("symlink", "access_denied", 403, "证据目录包含链接，无法安全打开。"),
+        ("junction", "access_denied", 403, "证据目录包含链接，无法安全打开。"),
+        ("unreadable", "access_denied", 403, "没有证据目录访问权限。"),
+        ("read_error", "read_error", None, None),
+    ],
+)
+def test_unavailable_directory_keeps_list_state_and_direct_access_error(
+    evidence_history,
+    monkeypatch: pytest.MonkeyPatch,
+    directory_kind: str,
+    directory_state: str,
+    error_status: int | None,
+    error_message: str | None,
+) -> None:
+    # 将周期证据目录指向不可用的路径。
+    directory = evidence_history.directory / "unavailable"
+    evidence_history.record["evidence_directory"] = str(directory)
+    if directory_kind in ("symlink", "junction"):
+        check_name = "is_symlink" if directory_kind == "symlink" else "is_junction"
+        link_check = getattr(Path, check_name)
+        monkeypatch.setattr(Path, check_name, lambda path: path == directory or link_check(path))
+    elif directory_kind in ("unreadable", "read_error"):
+        directory.mkdir()
+        directory_scanner = os.scandir
+        scan_error = PermissionError("目录访问被拒绝") if directory_kind == "unreadable" else OSError("目录读取失败")
+
+        def scan_unavailable_directory(path):
+            """打开目标目录时抛出指定的故障。"""
+            if path == directory:
+                raise scan_error
+            return directory_scanner(path)
+
+        monkeypatch.setattr(os, "scandir", scan_unavailable_directory)
+
+    # 列表以目录状态返回，并保留未知图片总数。
+    records_url = "/api/v1/records/cycle-1"
+    list_response = evidence_history.client.get(f"{records_url}/evidence")
+    assert list_response.status_code == 200
+    result = list_response.json()["data"]
+    assert (result["state"], result["count"], result["images"]) == (directory_state, None, [])
+
+    # 直接查看目录或图片时返回相应的业务错误。
+    if error_status is None:
+        return
+    for resource in ("evidence-directory", "images/image-id"):
+        response = evidence_history.client.get(f"{records_url}/{resource}")
+        assert response.status_code == error_status
+        assert response.json() == {
+            "success": False,
+            "data": None,
+            "message": error_message,
+        }
+
+
+def test_direct_image_link_is_forbidden(evidence_history) -> None:
+    # 创建指向普通图片的证据链接。
+    image_path = evidence_history.directory / "frame.bmp"
+    Image.new("RGB", (12, 9)).save(image_path)
+    linked_image = evidence_history.directory / "linked.bmp"
+    try:
+        linked_image.symlink_to(image_path)
+    except OSError:
+        pytest.skip("当前环境无法创建符号链接。")
+
+    # 直接请求链接返回 403，证据列表只展示普通图片。
+    record_url = "/api/v1/records/cycle-1"
+    image_id = evidence_history.service.build_image_id("cycle-1", linked_image.name)
+    response = evidence_history.client.get(f"{record_url}/images/{image_id}")
+    assert response.status_code == 403
+    response = evidence_history.client.get(f"{record_url}/evidence")
+    assert [image["filename"] for image in response.json()["data"]["images"]] == [image_path.name]
+
+
+def test_image_link_swap_is_forbidden(evidence_history, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 准备一张能够在目录中找到的普通图片。
+    image_path = evidence_history.directory / "frame.bmp"
+    Image.new("RGB", (12, 9)).save(image_path)
+    image_id = evidence_history.service.build_image_id("cycle-1", image_path.name)
+
+    # 模拟文件打开时发现图片路径被换成链接。
+    file_opener = os.open
+
+    def open_with_link_error(path, *args, **kwargs):
+        """打开目标图片时抛出链接错误。"""
+        if Path(path) == image_path:
+            raise OSError(ELOOP, "图片路径已替换")
+        return file_opener(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_with_link_error)
+
+    # 原图接口返回禁止访问并使用固定提示。
+    response = evidence_history.client.get(f"/api/v1/records/cycle-1/images/{image_id}")
+    assert response.status_code == 403
+    assert response.json()["message"] == "证据图片包含链接，无法安全打开。"
+
+
+def test_cleanup_status_database_failure_keeps_cleanup_pending(
+    evidence_history,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # 准备一条已复核并需要保存清理状态的记录。
+    evidence_history.record.update(
+        {
+            "reviewed_at": "2026-10-11T00:00:01+00:00",
+            "retained_evidence_filenames": ["retained.bmp"],
+        }
+    )
+    failure = sqlite3.OperationalError("database unavailable")
+    repository = SimpleNamespace(update_evidence_cleanup_status=Mock(side_effect=failure))
+    evidence_history.service.cycle_record_service.cycle_record_repo = repository
+
+    # 回写失败时保留待清理状态，并记录原始异常。
+    result = evidence_history.service.cleanup_unretained_images("cycle-1")
+    assert result == {
+        "deleted_count": 0,
+        "failed_count": 1,
+        "cleanup_pending": True,
+    }
+    repository.update_evidence_cleanup_status.assert_called_once_with("cycle-1", False, 0)
+    assert "证据清理状态保存失败 cycle_id=cycle-1" in caplog.text
+    assert "sqlite3.OperationalError: database unavailable" in caplog.text

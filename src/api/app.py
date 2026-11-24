@@ -17,6 +17,7 @@ from starlette.responses import JSONResponse
 
 from src.config_util import AppConfig, read_configuration_settings
 from src.database import initialize_database_schema
+from src.exceptions import AppError
 from src.repo.abnormal_event_repo import AbnormalEventRepo
 from src.repo.machine_repo import MachineRepo
 from src.repo.cycle_record_repo import CycleRecordRepo
@@ -40,6 +41,22 @@ from src.api.security import DEFAULT_ORIGINS, LocalSessionMiddleware
 
 
 logger = logging.getLogger(__name__)
+
+
+async def handle_app_error(request: Request, error: AppError) -> JSONResponse:
+    """将业务异常转换为统一错误响应。
+
+    Args:
+        request: 当前请求。
+        error: 可返回给页面的业务错误。
+
+    Returns:
+        带有业务状态码和错误数据的 JSON 响应。
+    """
+    data = error.data
+    if data is None and error.field is not None:
+        data = {"field": error.field}
+    return make_response(Result.error(str(error), data=data), error.status_code)
 
 
 def make_runtime_response(result: Result, failure_status: int = 400) -> JSONResponse:
@@ -169,6 +186,9 @@ def create_app(
     application = FastAPI(title="BeltVision 本机接口", version="1.0.0", lifespan=lifespan)
     application.state.session_token = session_token
     application.add_middleware(LocalSessionMiddleware, token=session_token, allowed_origins=allowed_origins)
+
+    # 统一转换接口业务异常。
+    application.add_exception_handler(AppError, handle_app_error)
 
     @application.exception_handler(RequestValidationError)
     async def validation_error(request: Request, error: RequestValidationError):

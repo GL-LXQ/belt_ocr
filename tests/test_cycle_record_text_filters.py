@@ -8,9 +8,10 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from src.api.app import handle_app_error
 from src.api.cycle_record_routes import create_cycle_record_router
 from src.database import initialize_database_schema
-from src.exceptions import CycleRecordServiceError
+from src.exceptions import AppError, ValidationError
 from src.repo.cycle_record_repo import CycleRecordRepo
 from src.service.cycle_record_service import CycleRecordService
 
@@ -195,6 +196,7 @@ def test_records_route_passes_json_conditions_to_service(tmp_path: Path) -> None
     # 为记录接口配置真实的服务和数据库。
     service = CycleRecordService(create_combination_repository(tmp_path))
     application = FastAPI()
+    application.add_exception_handler(AppError, handle_app_error)
     application.state.cycle_record_service = service
     application.include_router(create_cycle_record_router())
     conditions_json = json.dumps([
@@ -343,14 +345,14 @@ def test_service_normalizes_conditions_and_ignores_blank_text(tmp_path: Path) ->
 def test_service_rejects_invalid_additional_conditions(tmp_path: Path, conditions: object) -> None:
     service = CycleRecordService(create_combination_repository(tmp_path))
 
-    with pytest.raises(CycleRecordServiceError):
+    with pytest.raises(ValidationError):
         service.list_records(additional_text_conditions=json.dumps(conditions))
 
 
 def test_service_rejects_additional_condition_matching_main_length(tmp_path: Path) -> None:
     service = CycleRecordService(create_combination_repository(tmp_path))
 
-    with pytest.raises(CycleRecordServiceError):
+    with pytest.raises(ValidationError):
         service.list_records(
             text_length="8",
             additional_text_conditions=json.dumps([{"length": "8", "text": "2926"}]),
