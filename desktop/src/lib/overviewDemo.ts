@@ -1,5 +1,8 @@
+import type { Machine } from './types'
+
 export type OverviewPeriod = 'today' | 'week' | 'month'
 export type OverviewScope = number | null
+export type OverviewSlotState = 'running' | 'disabled' | 'unconfigured'
 
 export interface OverviewBeltBatch {
   longText: string
@@ -9,6 +12,7 @@ export interface OverviewBeltBatch {
 }
 
 export interface OverviewMachineConfig {
+  slotIndex: number
   machineId: number
   name: string
   color: string
@@ -19,6 +23,25 @@ export interface OverviewMachineConfig {
   beltSpeed: number
   phaseOffset: number
   enabled: boolean
+}
+
+export interface OverviewSlotMachine {
+  slotIndex: number
+  slotCode: string
+  machineId: number | null
+  name: string
+  cameraSerial: string
+  frequencyMeterSerial: string
+  configured: boolean
+  enabled: boolean
+  slotState: OverviewSlotState
+  color: string
+  posX: number
+  posZ: number
+  rotY: number
+  baseHz: number
+  beltSpeed: number
+  phaseOffset: number
 }
 
 export interface OverviewFrequencyBin {
@@ -40,7 +63,7 @@ export interface OverviewSample {
   unjudgedBeltCount: number
 }
 
-export interface OverviewMachineSummary extends OverviewMachineConfig {
+export interface OverviewMachineSummary extends OverviewSlotMachine {
   cycleCount: number
   passedBeltCount: number
   failedBeltCount: number
@@ -60,7 +83,7 @@ export interface OverviewFrequencyDistribution {
   counts: number[]
   lowCount: number
   highCount: number
-  meanHz: number
+  meanHz: number | null
 }
 
 export interface OverviewLiveDelta {
@@ -85,13 +108,14 @@ export interface OverviewSummary {
   frequencyDistribution: OverviewFrequencyDistribution
 }
 
-// 固定 3 台环形皮带检测机布局参数与演示基准频率（默认全部开启运行）。
+// 固定 3 个物理工位的 3D 舞台坐标与演示默认参数。
 export const OVERVIEW_DEMO_MACHINES: readonly OverviewMachineConfig[] = [
   {
+    slotIndex: 1,
     machineId: 1,
     name: '1号机',
     color: '#376dca',
-    posX: -4.12,
+    posX: -3.76,
     posZ: 0.0,
     rotY: 0.0,
     baseHz: 66.6,
@@ -100,6 +124,7 @@ export const OVERVIEW_DEMO_MACHINES: readonly OverviewMachineConfig[] = [
     enabled: true,
   },
   {
+    slotIndex: 2,
     machineId: 2,
     name: '2号机',
     color: '#298266',
@@ -112,10 +137,11 @@ export const OVERVIEW_DEMO_MACHINES: readonly OverviewMachineConfig[] = [
     enabled: true,
   },
   {
+    slotIndex: 3,
     machineId: 3,
     name: '3号机',
     color: '#ae7927',
-    posX: 4.12,
+    posX: 3.76,
     posZ: 0.0,
     rotY: 0.0,
     baseHz: 62.2,
@@ -124,6 +150,28 @@ export const OVERVIEW_DEMO_MACHINES: readonly OverviewMachineConfig[] = [
     enabled: true,
   },
 ]
+
+// 默认三工位演示配置（在尚未加载机器表时作为初始结构）。
+export const OVERVIEW_DEFAULT_SLOTS: readonly OverviewSlotMachine[] = OVERVIEW_DEMO_MACHINES.map(
+  (item) => ({
+    slotIndex: item.slotIndex,
+    slotCode: String(item.slotIndex).padStart(2, '0'),
+    machineId: item.machineId,
+    name: item.name,
+    cameraSerial: '',
+    frequencyMeterSerial: '',
+    configured: true,
+    enabled: item.enabled,
+    slotState: item.enabled ? 'running' : 'disabled',
+    color: item.color,
+    posX: item.posX,
+    posZ: item.posZ,
+    rotY: item.rotY,
+    baseHz: item.baseHz,
+    beltSpeed: item.beltSpeed,
+    phaseOffset: item.phaseOffset,
+  }),
+)
 
 // 3D 皮带表面轮换喷码批次列表。
 export const OVERVIEW_BELT_CODE_BATCHES: readonly OverviewBeltBatch[] = [
@@ -158,6 +206,61 @@ export const OVERVIEW_FREQ_BINS: readonly OverviewFrequencyBin[] = Array.from(
 )
 
 /**
+ * 将数据库 machine 表记录映射到固定 3 个物理工位，不足 3 台时补足为未配置工位。
+ * Args:
+ *   machines: 来自 GET /api/v1/machines 的未删除机器配置列表。
+ * Returns:
+ *   长度恒为 3 的工位配置数组，按机器 id 升序填入前 3 个工位。
+ */
+export function buildOverviewMachineSlots(machines: readonly Machine[]): OverviewSlotMachine[] {
+  const orderedMachines = [...machines].sort((left, right) => left.id - right.id).slice(0, 3)
+
+  return OVERVIEW_DEMO_MACHINES.map((template, idx) => {
+    const record = orderedMachines[idx]
+    if (!record) {
+      return {
+        slotIndex: template.slotIndex,
+        slotCode: String(template.slotIndex).padStart(2, '0'),
+        machineId: null,
+        name: '未配置工位',
+        cameraSerial: '',
+        frequencyMeterSerial: '',
+        configured: false,
+        enabled: false,
+        slotState: 'unconfigured',
+        color: template.color,
+        posX: template.posX,
+        posZ: template.posZ,
+        rotY: template.rotY,
+        baseHz: template.baseHz,
+        beltSpeed: template.beltSpeed,
+        phaseOffset: template.phaseOffset,
+      }
+    }
+
+    const isEnabled = Boolean(record.enabled)
+    return {
+      slotIndex: template.slotIndex,
+      slotCode: String(template.slotIndex).padStart(2, '0'),
+      machineId: record.id,
+      name: record.machine_name.trim() || `${template.slotIndex}号机`,
+      cameraSerial: record.camera_serial,
+      frequencyMeterSerial: record.frequency_meter_serial,
+      configured: true,
+      enabled: isEnabled,
+      slotState: isEnabled ? 'running' : 'disabled',
+      color: template.color,
+      posX: template.posX,
+      posZ: template.posZ,
+      rotY: template.rotY,
+      baseHz: template.baseHz,
+      beltSpeed: template.beltSpeed,
+      phaseOffset: template.phaseOffset,
+    }
+  })
+}
+
+/**
  * 将频率读数映射到 12 档频率分布桶索引。
  * Args:
  *   frequencyHz: 检测得到的频率值（Hz）。
@@ -172,15 +275,15 @@ export function hzToFrequencyBinIndex(frequencyHz: number): number {
 }
 
 /**
- * 创建三台机台实时增量统计初始容器。
+ * 创建三工位实时增量统计初始容器（按 slotIndex 1..3 索引）。
  * Args: 无。
  * Returns:
- *   按 machineId 索引的实时检测增量字典。
+ *   按工位号索引的实时检测增量字典。
  */
 export function createEmptyOverviewLiveDelta(): Record<number, OverviewLiveDelta> {
   const deltaMap: Record<number, OverviewLiveDelta> = {}
   for (const machine of OVERVIEW_DEMO_MACHINES) {
-    deltaMap[machine.machineId] = {
+    deltaMap[machine.slotIndex] = {
       cycle: 0,
       pass: 0,
       fail: 0,
@@ -191,11 +294,11 @@ export function createEmptyOverviewLiveDelta(): Record<number, OverviewLiveDelta
 }
 
 /**
- * 生成当前周和当前月共用的三台机逐小时演示记录。
+ * 生成当前周和当前月共用的三工位逐小时演示记录。
  * Args:
  *   referenceTime: 本次演示的本地时间快照。
  * Returns:
- *   按小时与机台展开的稳定演示样本列表。
+ *   按小时与工位展开的稳定演示样本列表。
  */
 export function createOverviewDemoSamples(referenceTime: Date): OverviewSample[] {
   // 从月初和本周一中较早的日期开始生成记录。
@@ -215,22 +318,22 @@ export function createOverviewDemoSamples(referenceTime: Date): OverviewSample[]
   while (sampleTime < referenceTime) {
     const elapsedHour = Math.min(1, (referenceTime.getTime() - sampleTime.getTime()) / 3_600_000)
     for (const machine of OVERVIEW_DEMO_MACHINES) {
-      // 按机台节奏和时段权重生成当前小时检测总数。
-      const variation = 0.88 + ((sampleTime.getDate() * 7 + machine.machineId * 5) % 9) * 0.04
-      const workload = (11.8 - machine.machineId * 1.1) * hourlyWeights[sampleTime.getHours()]
+      // 按工位节奏和时段权重生成当前小时检测总数。
+      const variation = 0.88 + ((sampleTime.getDate() * 7 + machine.slotIndex * 5) % 9) * 0.04
+      const workload = (11.8 - machine.slotIndex * 1.1) * hourlyWeights[sampleTime.getHours()]
       const cycleCount = Math.floor(workload * variation * elapsedHour)
 
       // 将单小时皮带数拆分为合格、不合格与未判定三类。
       const unjudgedBeltCount = Math.floor(cycleCount * 0.05)
       const judgedBeltCount = cycleCount - unjudgedBeltCount
-      const machineBias = machine.machineId === 3 ? 0.088 : machine.machineId === 2 ? 0.015 : 0
+      const machineBias = machine.slotIndex === 3 ? 0.088 : machine.slotIndex === 2 ? 0.015 : 0
       const failureRatio =
-        0.08 + ((sampleTime.getDate() + machine.machineId * 2) % 4) * 0.018 + machineBias
+        0.08 + ((sampleTime.getDate() + machine.slotIndex * 2) % 4) * 0.018 + machineBias
       const failedBeltCount = Math.round(judgedBeltCount * failureRatio)
 
       samples.push({
         recordedAt: new Date(sampleTime),
-        machineId: machine.machineId,
+        machineId: machine.slotIndex,
         cycleCount,
         passedBeltCount: judgedBeltCount - failedBeltCount,
         failedBeltCount,
@@ -243,15 +346,15 @@ export function createOverviewDemoSamples(referenceTime: Date): OverviewSample[]
   return samples
 }
 
-// 将各机台合格与不合格数量映射到 12 档钟形频率分布与偏低/偏高异常桶。
+// 将已配置工位的合格与不合格数量映射到 12 档钟形频率分布与偏低/偏高异常桶。
 function computeFrequencyDistribution(
   machines: OverviewMachineSummary[],
-  selectedMachineId: OverviewScope,
+  selectedSlotIndex: OverviewScope,
   liveDelta?: Record<number, OverviewLiveDelta>,
 ): OverviewFrequencyDistribution {
   const counts = new Array(12).fill(0)
   const passWeights = [0.16, 0.34, 0.33, 0.17]
-  const lowWeightsByMachine: Record<number, number[]> = {
+  const lowWeightsBySlot: Record<number, number[]> = {
     1: [0.08, 0.18, 0.34, 0.4],
     2: [0.06, 0.16, 0.36, 0.42],
     3: [0.1, 0.24, 0.4, 0.26],
@@ -259,12 +362,13 @@ function computeFrequencyDistribution(
   const highWeights = [0.46, 0.3, 0.16, 0.08]
 
   for (const machine of machines) {
-    if (selectedMachineId !== null && machine.machineId !== selectedMachineId) continue
+    if (!machine.configured) continue
+    if (selectedSlotIndex !== null && machine.slotIndex !== selectedSlotIndex) continue
 
-    const lowRatio = machine.machineId === 3 ? 0.78 : machine.machineId === 2 ? 0.56 : 0.64
+    const lowRatio = machine.slotIndex === 3 ? 0.78 : machine.slotIndex === 2 ? 0.56 : 0.64
     const lowFail = Math.round(machine.failedBeltCount * lowRatio)
     const highFail = Math.max(0, machine.failedBeltCount - lowFail)
-    const lowWeights = lowWeightsByMachine[machine.machineId] ?? lowWeightsByMachine[1]
+    const lowWeights = lowWeightsBySlot[machine.slotIndex] ?? lowWeightsBySlot[1]
 
     for (let offset = 0; offset < 4; offset++) {
       counts[4 + offset] += Math.round(machine.passedBeltCount * passWeights[offset])
@@ -272,7 +376,7 @@ function computeFrequencyDistribution(
       counts[8 + offset] += Math.round(highFail * highWeights[offset])
     }
 
-    const extraBins = liveDelta?.[machine.machineId]?.extraBins
+    const extraBins = liveDelta?.[machine.slotIndex]?.extraBins
     if (extraBins) {
       for (let binIndex = 0; binIndex < 12; binIndex++) {
         counts[binIndex] += extraBins[binIndex] ?? 0
@@ -297,27 +401,30 @@ function computeFrequencyDistribution(
     counts,
     lowCount,
     highCount,
-    meanHz: totalCount > 0 ? weightedSum / totalCount : 66.4,
+    meanHz: totalCount > 0 ? weightedSum / totalCount : null,
   }
 }
 
 /**
- * 汇总指定时间范围与机台范围的演示指标、趋势、各机台统计和频率分布。
+ * 汇总指定时间范围、工位范围与真实机器表配置下的演示指标、趋势和频率分布。
+ * 未配置空工位固定保留在 machines 列表中，但不计入任何产线检测总数、趋势与频谱。
  * Args:
  *   samples: 共用的逐小时演示记录。
  *   period: today 按小时统计，week 和 month 按自然日统计。
  *   referenceTime: 本次演示的本地时间快照。
- *   selectedMachineId: 选中的机台编号，null 表示汇总全部 3 台机。
- *   liveDelta: 可选的运行期实时检测增量字典。
+ *   selectedSlotIndex: 选中的工位号（1..3），null 表示汇总所有已配置工位。
+ *   liveDelta: 可选的运行期实时检测增量字典（按 slotIndex 索引）。
+ *   slots: 可选的 3 工位真实机器映射，默认使用内置 3 工位演示配置。
  * Returns:
- *   包含总览指标、趋势桶、分机台指标和 12 档频率分布的完整汇总对象。
+ *   包含总览指标、趋势桶、三工位指标和 12 档频率分布的完整汇总对象。
  */
 export function summarizeOverviewDemo(
   samples: OverviewSample[],
   period: OverviewPeriod,
   referenceTime: Date,
-  selectedMachineId: OverviewScope = null,
+  selectedSlotIndex: OverviewScope = null,
   liveDelta?: Record<number, OverviewLiveDelta>,
+  slots: readonly OverviewSlotMachine[] = OVERVIEW_DEFAULT_SLOTS,
 ): OverviewSummary {
   // 计算今日、本周一或本月初的统计起点。
   const startDate = new Date(referenceTime)
@@ -349,9 +456,9 @@ export function summarizeOverviewDemo(
     }
   })
 
-  // 初始化三台固定机台的汇总桶。
-  const machines: OverviewMachineSummary[] = OVERVIEW_DEMO_MACHINES.map((machine) => ({
-    ...machine,
+  // 初始化固定三个物理工位的汇总桶。
+  const machines: OverviewMachineSummary[] = slots.map((slot) => ({
+    ...slot,
     cycleCount: 0,
     passedBeltCount: 0,
     failedBeltCount: 0,
@@ -363,8 +470,8 @@ export function summarizeOverviewDemo(
   let latestBucketIndex = 0
   for (const sample of samples) {
     if (sample.recordedAt < startDate || sample.recordedAt > referenceTime) continue
-    const machine = machines.find((candidate) => candidate.machineId === sample.machineId)
-    if (!machine) continue
+    const machine = machines.find((candidate) => candidate.slotIndex === sample.machineId)
+    if (!machine || !machine.configured) continue
 
     machine.cycleCount += sample.cycleCount
     machine.passedBeltCount += sample.passedBeltCount
@@ -385,7 +492,7 @@ export function summarizeOverviewDemo(
           )
     if (bucketIndex > latestBucketIndex) latestBucketIndex = bucketIndex
 
-    if (selectedMachineId !== null && sample.machineId !== selectedMachineId) continue
+    if (selectedSlotIndex !== null && machine.slotIndex !== selectedSlotIndex) continue
     const bucket = trend[bucketIndex]
     if (bucket && bucket.cycleCount !== null) {
       bucket.cycleCount += sample.cycleCount
@@ -394,19 +501,21 @@ export function summarizeOverviewDemo(
     }
   }
 
-  // 叠加实时演示增量到各机台及当前最新时段。
+  // 叠加实时演示增量到已配置工位及当前最新时段。
   for (const machine of machines) {
-    const delta = liveDelta?.[machine.machineId]
-    if (delta) {
-      machine.cycleCount += delta.cycle
-      machine.passedBeltCount += delta.pass
-      machine.failedBeltCount += delta.fail
-      if (selectedMachineId === null || selectedMachineId === machine.machineId) {
-        const latestBucket = trend[latestBucketIndex]
-        if (latestBucket && latestBucket.cycleCount !== null) {
-          latestBucket.cycleCount += delta.cycle
-          latestBucket.passedCount = (latestBucket.passedCount ?? 0) + delta.pass
-          latestBucket.failedCount = (latestBucket.failedCount ?? 0) + delta.fail
+    if (machine.configured) {
+      const delta = liveDelta?.[machine.slotIndex]
+      if (delta) {
+        machine.cycleCount += delta.cycle
+        machine.passedBeltCount += delta.pass
+        machine.failedBeltCount += delta.fail
+        if (selectedSlotIndex === null || selectedSlotIndex === machine.slotIndex) {
+          const latestBucket = trend[latestBucketIndex]
+          if (latestBucket && latestBucket.cycleCount !== null) {
+            latestBucket.cycleCount += delta.cycle
+            latestBucket.passedCount = (latestBucket.passedCount ?? 0) + delta.pass
+            latestBucket.failedCount = (latestBucket.failedCount ?? 0) + delta.fail
+          }
         }
       }
     }
@@ -417,11 +526,11 @@ export function summarizeOverviewDemo(
         : (machine.passedBeltCount / machine.judgedBeltCount) * 100
   }
 
-  // 按当前筛选范围汇总总指标与频率分布。
+  // 仅对已配置工位按筛选范围汇总总指标与频率分布。
   const scopedMachines =
-    selectedMachineId === null
-      ? machines
-      : machines.filter((machine) => machine.machineId === selectedMachineId)
+    selectedSlotIndex === null
+      ? machines.filter((machine) => machine.configured)
+      : machines.filter((machine) => machine.configured && machine.slotIndex === selectedSlotIndex)
   const cycleCount = scopedMachines.reduce((total, machine) => total + machine.cycleCount, 0)
   const passedBeltCount = scopedMachines.reduce(
     (total, machine) => total + machine.passedBeltCount,
@@ -449,7 +558,7 @@ export function summarizeOverviewDemo(
     trend,
     latestBucketIndex,
     machines,
-    frequencyDistribution: computeFrequencyDistribution(machines, selectedMachineId, liveDelta),
+    frequencyDistribution: computeFrequencyDistribution(machines, selectedSlotIndex, liveDelta),
   }
 }
 

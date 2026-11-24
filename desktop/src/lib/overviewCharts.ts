@@ -56,7 +56,7 @@ export interface SpectrumAnimState {
   peakHold: number[]
   surgeBin: number
   surgeAmount: number
-  meanHz: number
+  meanHz: number | null
   smoothMeanHz: number
   progress: number
   hoverIndex: number | null
@@ -744,8 +744,10 @@ export function drawOpticalSpectrumChart(
   // 更新频谱过渡进度、峰值冲击衰减和平滑均值准线。
   spectrumState.progress = Math.min(1, spectrumState.progress + deltaSec * 3.4)
   spectrumState.surgeAmount *= Math.exp(-deltaSec * 4.0)
-  spectrumState.smoothMeanHz +=
-    (spectrumState.meanHz - spectrumState.smoothMeanHz) * Math.min(1, deltaSec * 8.5)
+  if (spectrumState.meanHz !== null) {
+    spectrumState.smoothMeanHz +=
+      (spectrumState.meanHz - spectrumState.smoothMeanHz) * Math.min(1, deltaSec * 8.5)
+  }
   const ease = 1 - Math.pow(1 - spectrumState.progress, 3)
 
   const padLeft = 8
@@ -932,29 +934,34 @@ export function drawOpticalSpectrumChart(
     ctx.restore()
   }
 
-  // 绘制平滑阻尼垂直均值激光基准丝与菱形游标。
-  const meanFrac = Math.max(
-    0,
-    Math.min(1, (spectrumState.smoothMeanHz - OVERVIEW_FREQ_MIN_HZ) / (12 * OVERVIEW_FREQ_STEP_HZ)),
-  )
-  const meanX = Math.round(padLeft + meanFrac * plotW) + 0.5
-  ctx.strokeStyle = 'rgba(134, 240, 255, 0.74)'
-  ctx.lineWidth = 1
-  ctx.setLineDash([2, 3])
-  ctx.beginPath()
-  ctx.moveTo(meanX, padTop + 1)
-  ctx.lineTo(meanX, baseY)
-  ctx.stroke()
-  ctx.setLineDash([])
+  // 有有效频率数据时绘制平滑阻尼垂直均值激光基准丝与菱形游标。
+  if (spectrumState.meanHz !== null) {
+    const meanFrac = Math.max(
+      0,
+      Math.min(
+        1,
+        (spectrumState.smoothMeanHz - OVERVIEW_FREQ_MIN_HZ) / (12 * OVERVIEW_FREQ_STEP_HZ),
+      ),
+    )
+    const meanX = Math.round(padLeft + meanFrac * plotW) + 0.5
+    ctx.strokeStyle = 'rgba(134, 240, 255, 0.74)'
+    ctx.lineWidth = 1
+    ctx.setLineDash([2, 3])
+    ctx.beginPath()
+    ctx.moveTo(meanX, padTop + 1)
+    ctx.lineTo(meanX, baseY)
+    ctx.stroke()
+    ctx.setLineDash([])
 
-  ctx.fillStyle = '#aef4ff'
-  ctx.beginPath()
-  ctx.moveTo(meanX, padTop - 1)
-  ctx.lineTo(meanX + 3.2, padTop + 3)
-  ctx.lineTo(meanX, padTop + 7)
-  ctx.lineTo(meanX - 3.2, padTop + 3)
-  ctx.closePath()
-  ctx.fill()
+    ctx.fillStyle = '#aef4ff'
+    ctx.beginPath()
+    ctx.moveTo(meanX, padTop - 1)
+    ctx.lineTo(meanX + 3.2, padTop + 3)
+    ctx.lineTo(meanX, padTop + 7)
+    ctx.lineTo(meanX - 3.2, padTop + 3)
+    ctx.closePath()
+    ctx.fill()
+  }
 
   // 绘制底部频率标尺刻度。
   ctx.font = `600 10px ${OVERVIEW_MONO_FONT}`

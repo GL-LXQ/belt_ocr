@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   computed,
+  nextTick,
   onActivated,
   onBeforeUnmount,
   onDeactivated,
@@ -10,8 +11,11 @@ import {
   watch,
 } from 'vue'
 import OverviewUpperDeck, { type UpperDeckPulseEvent } from '../components/OverviewUpperDeck.vue'
+import { api } from '../lib/api'
 import {
+  OVERVIEW_DEFAULT_SLOTS,
   OVERVIEW_DEMO_MACHINES,
+  buildOverviewMachineSlots,
   createEmptyOverviewLiveDelta,
   createOverviewDemoSamples,
   formatOverviewDateRange,
@@ -19,7 +23,9 @@ import {
   summarizeOverviewDemo,
   type OverviewPeriod,
   type OverviewScope,
+  type OverviewSlotMachine,
 } from '../lib/overviewDemo'
+import type { Machine } from '../lib/types'
 import {
   createOverviewTwinEngine,
   type CycleLockedEvent,
@@ -54,14 +60,24 @@ const warRoom = ref(false)
 const isPagePaused = ref(false)
 const engineReady = ref(false)
 const webglUnavailable = ref(false)
-const latestFailText = ref('3号机 · 61.8 Hz 偏低')
+const latestFailText = ref('暂无偏频记录')
 const pulseEvent = ref<UpperDeckPulseEvent | null>(null)
+let hasLiveFailEvent = false
 let pulseSequence = 0
 
-// 实时运行增量、每台机启停态及实时频率读数。
+// 来自数据库 machine 表的已配置机器列表（加载前保持默认三工位结构，加载后按 id 映射至固定 3 工位）。
+const configuredMachines = ref<Machine[] | null>(null)
+let machineLoadController: AbortController | null = null
+
+const machineSlots = computed<readonly OverviewSlotMachine[]>(() =>
+  configuredMachines.value === null
+    ? OVERVIEW_DEFAULT_SLOTS
+    : buildOverviewMachineSlots(configuredMachines.value),
+)
+
+// 实时运行增量、每工位当前频率与周期阶段。
 const liveDelta = reactive(createEmptyOverviewLiveDelta())
 const liveDeltaVersion = ref(0)
-const machineEnabled = reactive<Record<number, boolean>>({ 1: true, 2: true, 3: true })
 const machineLiveHz = reactive<Record<number, number>>({
   1: OVERVIEW_DEMO_MACHINES[0].baseHz,
   2: OVERVIEW_DEMO_MACHINES[1].baseHz,
@@ -78,7 +94,7 @@ const machineStageLabels = reactive<Record<number, string>>({
   3: '采图',
 })
 
-// 汇总当前周期与筛选范围下的统计结果。
+// 汇总当前周期、筛选范围与真实三工位配置下的演示统计结果。
 const summary = computed(() => {
   void liveDeltaVersion.value
   return summarizeOverviewDemo(
@@ -87,6 +103,7 @@ const summary = computed(() => {
     referenceTime,
     selectedMachineId.value,
     liveDelta,
+    machineSlots.value,
   )
 })
 
@@ -101,55 +118,97 @@ const periodThumbIndex = computed(() =>
   ),
 )
 
-// 计算三台机的告警态、聚焦态与侧卡展示文案。
+// 计算三工位的运行/停用/未配置展示模型与吊牌、侧卡文案。
 const machineOverlayModels = computed(() => {
   const validRates = summary.value.machines
+    .filter((item) => item.configured)
     .map((item) => item.passRate)
     .filter((rate): rate is number => rate !== null)
   const minRate = validRates.length > 0 ? Math.min(...validRates) : 100
 
   return summary.value.machines.map((machine) => {
-    const enabled = machineEnabled[machine.machineId] !== false
+    const isUnconfigured = machine.slotState === 'unconfigured'
+    const isDisabled = machine.slotState === 'disabled'
+    const isRunning = machine.slotState === 'running'
     const rate = machine.passRate
-    const isWarn = enabled && rate !== null && rate <= minRate + 1.5 && rate < 85
-    const isSelected = selectedMachineId.value === machine.machineId
+    const isWarn = isRunning && rate !== null && rate <= minRate + 1.5 && rate < 85
+    const isSelected = selectedMachineId.value === machine.slotIndex
     const isDimmed = selectedMachineId.value !== null && !isSelected
-    const isHovered = hoveredMachineId.value === machine.machineId
-    const stageKey = enabled ? machineStageKeys[machine.machineId] : 'standby'
+    const isHovered = hoveredMachineId.value === machine.slotIndex
+    const stageKey: MachineStageKey = isUnconfigured
+      ? 'unconfigured'
+      : isDisabled
+        ? 'standby'
+        : machineStageKeys[machine.slotIndex]
     const stageClass =
-      stageKey === 'standby'
-        ? 'stage-standby'
-        : stageKey === 'scanning'
-          ? 'stage-scanning'
-          : stageKey === 'locked_pass'
-            ? 'stage-pass'
-            : stageKey === 'locked_fail'
-              ? 'stage-fail'
-              : 'stage-idle'
+      stageKey === 'unconfigured'
+        ? 'stage-unconfigured'
+        : stageKey === 'standby'
+          ? 'stage-standby'
+          : stageKey === 'scanning'
+            ? 'stage-scanning'
+            : stageKey === 'locked_pass'
+              ? 'stage-pass'
+              : stageKey === 'locked_fail'
+                ? 'stage-fail'
+                : 'stage-idle'
 
     return {
-      machineId: machine.machineId,
-      code: `0${machine.machineId}`,
+      slotIndex: machine.slotIndex,
+      code: machine.slotCode,
       name: machine.name,
-      enabled,
+      scopeLabel: isUnconfigured ? `${machine.slotCode} 未配置` : machine.name,
+      slotState: machine.slotState,
+      configured: machine.configured,
+      enabled: machine.enabled,
+      isUnconfigured,
+      isDisabled,
       isWarn,
       isSelected,
       isDimmed,
       isHovered,
       stageClass,
-      stageLabel: enabled ? machineStageLabels[machine.machineId] : '停机',
-      periodLabel: periodCardLabels[selectedPeriod.value],
-      liveHzText: enabled
-        ? `${(machineLiveHz[machine.machineId] ?? machine.baseHz).toFixed(1)}Hz`
-        : '停机',
-      yieldText: rate === null ? '—' : `${rate.toFixed(1)}%`,
-      barWidthPct: rate === null ? 0 : Math.max(12, Math.min(100, rate)),
-      totalText: numberFormatter.format(machine.cycleCount),
-      passText: numberFormatter.format(machine.passedBeltCount),
-      failText: numberFormatter.format(machine.failedBeltCount),
+      stageLabel: isUnconfigured
+        ? '未配置'
+        : isDisabled
+          ? '已停用'
+          : machineStageLabels[machine.slotIndex],
+      periodLabel: isUnconfigured ? '空工位' : periodCardLabels[selectedPeriod.value],
+      liveHzText: isUnconfigured
+        ? '待接入'
+        : isDisabled
+          ? '已停用'
+          : `${(machineLiveHz[machine.slotIndex] ?? machine.baseHz).toFixed(1)}Hz`,
+      yieldText: isUnconfigured || rate === null ? '—' : `${rate.toFixed(1)}%`,
+      barWidthPct: isUnconfigured || rate === null ? 0 : Math.max(12, Math.min(100, rate)),
+      totalText: isUnconfigured ? '—' : numberFormatter.format(machine.cycleCount),
+      passText: isUnconfigured ? '—' : numberFormatter.format(machine.passedBeltCount),
+      failText: isUnconfigured ? '—' : numberFormatter.format(machine.failedBeltCount),
     }
   })
 })
+
+/**
+ * 从后端 machine 表读取最新未删除机器配置并刷新固定三工位状态。
+ * Args: 无。
+ * Returns: Promise<void>；取消或失败时保留现有展示不抛未捕获异常。
+ */
+async function loadMachineTable() {
+  machineLoadController?.abort()
+  const controller = new AbortController()
+  machineLoadController = controller
+  try {
+    const response = await api<{ machines: Machine[] }>('/machines', { signal: controller.signal })
+    if (controller.signal.aborted) return
+    configuredMachines.value = Array.isArray(response.machines) ? response.machines : []
+  } catch {
+    if (controller.signal.aborted) return
+  } finally {
+    if (machineLoadController === controller) {
+      machineLoadController = null
+    }
+  }
+}
 
 // DOM 引用集合，供 60fps 投影直接更新定位避免 Vue 响应式高频重绘。
 const stageRootRef = ref<HTMLElement | null>(null)
@@ -294,9 +353,9 @@ function handleCycleLocked(event: CycleLockedEvent) {
     delta.cycle += 1
     if (event.isFail) {
       delta.fail += 1
-      const machineName =
-        OVERVIEW_DEMO_MACHINES.find((item) => item.machineId === event.machineId)?.name ??
-        `${event.machineId}号机`
+      hasLiveFailEvent = true
+      const slotItem = machineSlots.value.find((item) => item.slotIndex === event.machineId)
+      const machineName = slotItem?.name ?? `${event.machineId}号工位`
       const sideText = event.frequencyHz < 64 ? '偏低' : '偏高'
       latestFailText.value = `${machineName} · ${event.frequencyHz.toFixed(1)} Hz ${sideText}`
     } else {
@@ -404,17 +463,25 @@ watch(summary, (nextSummary) => {
 })
 
 watch(
-  () => [machineEnabled[1], machineEnabled[2], machineEnabled[3]] as const,
-  ([m1, m2, m3]) => {
-    twinEngine?.setMachineEnabled(1, m1)
-    twinEngine?.setMachineEnabled(2, m2)
-    twinEngine?.setMachineEnabled(3, m3)
+  machineSlots,
+  (nextSlots) => {
+    twinEngine?.syncSlots(nextSlots)
+    void nextTick(() => invalidateSideCardMetrics())
+    const activeConfigured = nextSlots.filter((item) => item.configured)
+    if (activeConfigured.length === 0) {
+      latestFailText.value = '待接入机台'
+    } else if (!hasLiveFailEvent) {
+      const sampleMachine = activeConfigured[activeConfigured.length - 1]
+      latestFailText.value = `${sampleMachine.name} · 61.8 Hz 偏低`
+    }
   },
+  { immediate: true },
 )
 
 onMounted(() => {
   window.addEventListener('keydown', handleKeydown)
   document.addEventListener('fullscreenchange', handleFullscreenChange)
+  void loadMachineTable()
 
   const container = webglContainerRef.value
   if (container) {
@@ -432,6 +499,7 @@ onMounted(() => {
     })
 
     if (twinEngine) {
+      twinEngine.syncSlots(machineSlots.value)
       engineReady.value = true
       if (typeof ResizeObserver !== 'undefined') {
         resizeObserver = new ResizeObserver(() => {
@@ -450,6 +518,8 @@ onMounted(() => {
 // 离开总览页（KeepAlive 缓存）时立即暂停 3D 与 2D 动画循环，释放 GPU 算力。
 onDeactivated(() => {
   isPagePaused.value = true
+  machineLoadController?.abort()
+  machineLoadController = null
   if (warRoom.value) warRoom.value = false
   twinEngine?.pause()
 })
@@ -458,9 +528,12 @@ onActivated(() => {
   isPagePaused.value = false
   invalidateSideCardMetrics()
   twinEngine?.resume()
+  void loadMachineTable()
 })
 
 onBeforeUnmount(() => {
+  machineLoadController?.abort()
+  machineLoadController = null
   window.removeEventListener('keydown', handleKeydown)
   document.removeEventListener('fullscreenchange', handleFullscreenChange)
   resizeObserver?.disconnect()
@@ -492,9 +565,9 @@ onBeforeUnmount(() => {
 
     <!-- 跟随 3 台 3D 机台相机正上方的状态吊牌与右上角宽矩阵数据区。 -->
     <div v-if="!webglUnavailable" class="world-badges">
-      <template v-for="machine in machineOverlayModels" :key="machine.machineId">
+      <template v-for="machine in machineOverlayModels" :key="machine.slotIndex">
         <button
-          :ref="(el) => bindBadgeEl(machine.machineId, el)"
+          :ref="(el) => bindBadgeEl(machine.slotIndex, el)"
           type="button"
           class="m-badge"
           :class="[
@@ -506,11 +579,12 @@ onBeforeUnmount(() => {
               'is-hovered': machine.isHovered,
             },
           ]"
-          :data-badge-id="machine.machineId"
+          :data-badge-id="machine.slotIndex"
+          :data-slot-state="machine.slotState"
           @click.stop="
-            handleScopeClick(selectedMachineId === machine.machineId ? null : machine.machineId)
+            handleScopeClick(selectedMachineId === machine.slotIndex ? null : machine.slotIndex)
           "
-          @pointerenter="handleHoverMachine(machine.machineId)"
+          @pointerenter="handleHoverMachine(machine.slotIndex)"
           @pointerleave="handleHoverMachine(null)"
         >
           <span class="m-card">
@@ -522,10 +596,12 @@ onBeforeUnmount(() => {
               <span class="m-code">{{ machine.code }}</span>
               <span class="m-badge-name">{{ machine.name }}</span>
               <span class="m-stage-pill">{{ machine.stageLabel }}</span>
-              <span class="m-eq" aria-hidden="true"><i /><i /><i /></span>
+              <span v-if="!machine.isUnconfigured" class="m-eq" aria-hidden="true"
+                ><i /><i /><i
+              /></span>
             </span>
-            <span class="m-prog-track">
-              <span :ref="(el) => bindProgFillEl(machine.machineId, el)" class="m-prog-fill" />
+            <span v-if="!machine.isUnconfigured" class="m-prog-track">
+              <span :ref="(el) => bindProgFillEl(machine.slotIndex, el)" class="m-prog-fill" />
             </span>
           </span>
           <span class="m-stem" aria-hidden="true">
@@ -536,21 +612,23 @@ onBeforeUnmount(() => {
         </button>
 
         <button
-          :ref="(el) => bindSideCardEl(machine.machineId, el)"
+          :ref="(el) => bindSideCardEl(machine.slotIndex, el)"
           type="button"
           class="m-side-card"
           :class="{
             'is-warn': machine.isWarn,
-            'is-standby': !machine.enabled,
+            'is-standby': machine.isDisabled,
+            'is-unconfigured': machine.isUnconfigured,
             'is-selected': machine.isSelected,
             'is-dimmed': machine.isDimmed,
             'is-hovered': machine.isHovered,
           }"
-          :data-side-id="machine.machineId"
+          :data-side-id="machine.slotIndex"
+          :data-slot-state="machine.slotState"
           @click.stop="
-            handleScopeClick(selectedMachineId === machine.machineId ? null : machine.machineId)
+            handleScopeClick(selectedMachineId === machine.slotIndex ? null : machine.slotIndex)
           "
-          @pointerenter="handleHoverMachine(machine.machineId)"
+          @pointerenter="handleHoverMachine(machine.slotIndex)"
           @pointerleave="handleHoverMachine(null)"
         >
           <span class="ms-body">
@@ -563,6 +641,7 @@ onBeforeUnmount(() => {
               <span class="ms-head-right">
                 <span class="ms-bar-track">
                   <span
+                    v-if="!machine.isUnconfigured"
                     class="ms-bar-fill"
                     :style="{ width: `${machine.barWidthPct.toFixed(1)}%` }"
                   />
@@ -587,7 +666,7 @@ onBeforeUnmount(() => {
             </span>
           </span>
           <span
-            :ref="(el) => bindSidePinEl(machine.machineId, el)"
+            :ref="(el) => bindSidePinEl(machine.slotIndex, el)"
             class="ms-pin"
             aria-hidden="true"
           >
@@ -615,18 +694,20 @@ onBeforeUnmount(() => {
           </button>
           <button
             v-for="machine in machineOverlayModels"
-            :key="machine.machineId"
+            :key="machine.slotIndex"
             type="button"
             class="scope-btn"
             :class="{
-              active: selectedMachineId === machine.machineId,
+              active: selectedMachineId === machine.slotIndex,
               'is-warn': machine.isWarn,
-              'is-standby': !machine.enabled,
+              'is-standby': machine.isDisabled,
+              'is-unconfigured': machine.isUnconfigured,
             }"
-            :data-focus="machine.machineId"
-            @click="handleScopeClick(machine.machineId)"
+            :data-focus="machine.slotIndex"
+            :data-slot-state="machine.slotState"
+            @click="handleScopeClick(machine.slotIndex)"
           >
-            <i class="scope-dot" aria-hidden="true" />{{ machine.name }}
+            <i class="scope-dot" aria-hidden="true" />{{ machine.scopeLabel }}
           </button>
           <span class="hud-divider" aria-hidden="true" />
           <span class="hud-date">{{ dateRangeLabel }}</span>
@@ -704,7 +785,6 @@ onBeforeUnmount(() => {
         :period="selectedPeriod"
         :selected-machine-id="selectedMachineId"
         :machine-live-hz="machineLiveHz"
-        :machine-enabled="machineEnabled"
         :latest-fail-text="latestFailText"
         :pulse-event="pulseEvent"
         :paused="isPagePaused"
@@ -735,6 +815,8 @@ onBeforeUnmount(() => {
   --ov-emerald-ink: #64f4c4;
   --ov-amber: #f4a13c;
   --ov-amber-ink: #ffc470;
+  --ov-danger: #ff4d5e;
+  --ov-danger-ink: #ff6e7c;
   --ov-pill-bg: #182438;
   --ov-pill-hover: #21314b;
   --ov-pill-active-bg: #1b3656;
@@ -943,7 +1025,18 @@ onBeforeUnmount(() => {
 }
 
 .scope-btn.is-standby .scope-dot {
-  background: #6f85a3;
+  background: var(--ov-danger);
+  box-shadow: 0 0 6px rgba(255, 77, 94, 0.72);
+}
+
+.scope-btn.is-unconfigured {
+  border: 1px dashed rgba(108, 198, 255, 0.34);
+  color: rgba(146, 204, 248, 0.78);
+}
+
+.scope-btn.is-unconfigured .scope-dot {
+  background: transparent;
+  border: 1.2px dashed rgba(108, 198, 255, 0.8);
 }
 
 .hud-divider {
@@ -1072,7 +1165,50 @@ onBeforeUnmount(() => {
 }
 
 .m-badge.stage-standby {
-  --stem-col: rgba(110, 134, 164, 0.36);
+  --stem-col: rgba(255, 94, 110, 0.48);
+}
+
+.m-badge.stage-standby .m-card {
+  border-color: rgba(255, 94, 110, 0.4);
+}
+
+.m-badge.stage-unconfigured {
+  --stem-col: rgba(104, 196, 255, 0.56);
+}
+
+.m-badge.stage-unconfigured .m-card {
+  background: rgba(10, 22, 40, 0.74);
+  border: 1px dashed rgba(108, 198, 255, 0.48);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.36);
+}
+
+.m-badge.stage-unconfigured .m-badge-led {
+  background: transparent;
+  border: 1.4px dashed #74caff;
+  box-shadow: none;
+}
+
+.m-badge.stage-unconfigured .m-code {
+  background: rgba(78, 164, 235, 0.14);
+  border-color: rgba(108, 198, 255, 0.34);
+  color: #88d0ff;
+}
+
+.m-badge.stage-unconfigured .m-badge-name {
+  color: rgba(196, 226, 255, 0.86);
+  font-weight: 500;
+}
+
+.m-badge.stage-unconfigured .m-stage-pill {
+  background: rgba(78, 164, 235, 0.14);
+  border: 1px dashed rgba(108, 198, 255, 0.42);
+  color: #8ad2ff;
+}
+
+.m-badge.stage-unconfigured .m-stem-line {
+  width: 0;
+  background: transparent;
+  border-left: 1px dashed rgba(108, 198, 255, 0.56);
 }
 
 .m-badge.stage-scanning {
@@ -1183,10 +1319,14 @@ onBeforeUnmount(() => {
   box-shadow: 0 0 7px rgba(48, 224, 164, 0.72);
 }
 
-.m-badge.stage-idle .m-badge-led,
-.m-badge.stage-standby .m-badge-led {
+.m-badge.stage-idle .m-badge-led {
   background: #6f85a3;
   box-shadow: none;
+}
+
+.m-badge.stage-standby .m-badge-led {
+  background: var(--ov-danger);
+  box-shadow: 0 0 8px rgba(255, 77, 94, 0.82);
 }
 
 .m-badge.stage-scanning .m-badge-led {
@@ -1266,11 +1406,17 @@ onBeforeUnmount(() => {
   border: 1px solid transparent;
 }
 
-.m-badge.stage-idle .m-stage-pill,
-.m-badge.stage-standby .m-stage-pill {
+.m-badge.stage-idle .m-stage-pill {
   background: rgba(100, 128, 166, 0.16);
   border-color: rgba(100, 128, 166, 0.28);
   color: var(--ov-ink-2);
+}
+
+.m-badge.stage-standby .m-stage-pill {
+  background: rgba(255, 77, 94, 0.2);
+  border-color: rgba(255, 94, 110, 0.56);
+  color: var(--ov-danger-ink);
+  font-weight: 700;
 }
 
 .m-badge.stage-scanning .m-stage-pill {
@@ -1542,8 +1688,54 @@ onBeforeUnmount(() => {
 }
 
 .m-side-card.is-standby {
-  --pin-col: rgba(118, 142, 174, 0.52);
+  --pin-col: rgba(255, 94, 110, 0.62);
   --line-col: rgba(118, 142, 174, 0.32);
+}
+
+.m-side-card.is-unconfigured {
+  --pin-col: rgba(114, 206, 255, 0.72);
+  --line-col: rgba(114, 206, 255, 0.52);
+  --sep-col: rgba(114, 206, 255, 0.3);
+  --ms-label-ink: rgba(182, 222, 252, 0.88);
+}
+
+.m-side-card.is-unconfigured .ms-dot {
+  background: transparent;
+  border: 1.5px dashed #7ed0ff;
+  box-shadow: none;
+}
+
+.m-side-card.is-unconfigured .ms-period-txt {
+  color: rgba(210, 236, 255, 0.94);
+  font-weight: 600;
+}
+
+.m-side-card.is-unconfigured .ms-hz-val {
+  color: rgba(154, 210, 252, 0.88);
+}
+
+.m-side-card.is-unconfigured .ms-bar-track {
+  height: 0;
+  background: transparent;
+  border-top: 1px dashed rgba(122, 208, 255, 0.5);
+  overflow: visible;
+}
+
+.m-side-card.is-unconfigured .ms-divider {
+  height: 0;
+  background: transparent;
+  border-top: 1px dashed rgba(122, 208, 255, 0.54);
+}
+
+.m-side-card.is-unconfigured .ms-yield-val,
+.m-side-card.is-unconfigured .ms-cell strong {
+  color: rgba(176, 218, 252, 0.82);
+}
+
+.m-side-card.is-unconfigured .ms-pin-line {
+  width: 0;
+  background: transparent;
+  border-left: 1px dashed rgba(108, 198, 255, 0.56);
 }
 
 .ms-body {
@@ -1603,8 +1795,13 @@ onBeforeUnmount(() => {
 }
 
 .m-side-card.is-standby .ms-dot {
-  background: #6f85a3;
-  box-shadow: none;
+  background: var(--ov-danger);
+  box-shadow: 0 0 8px rgba(255, 77, 94, 0.78);
+}
+
+.m-side-card.is-standby .ms-hz-val {
+  color: var(--ov-danger-ink);
+  font-weight: 700;
 }
 
 .ms-period-txt {

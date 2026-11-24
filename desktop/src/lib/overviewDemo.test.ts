@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   OVERVIEW_DEMO_MACHINES,
+  buildOverviewMachineSlots,
   createEmptyOverviewLiveDelta,
   createOverviewDemoSamples,
   formatOverviewDateRange,
@@ -9,6 +10,24 @@ import {
   type OverviewPeriod,
   type OverviewSample,
 } from './overviewDemo'
+import type { Machine } from './types'
+
+function createMachineFixture(
+  overrides: Partial<Machine> & Pick<Machine, 'id' | 'machine_name'>,
+): Machine {
+  return {
+    camera_serial: `CAM-${overrides.id}`,
+    frequency_meter_serial: `FREQ-${overrides.id}`,
+    enabled: true,
+    remark: '',
+    roi_x: 0,
+    roi_y: 0,
+    roi_width: 640,
+    roi_height: 480,
+    capture_fps: 30,
+    ...overrides,
+  }
+}
 
 const referenceTime = new Date(2026, 9, 8, 18, 30)
 const periods: OverviewPeriod[] = ['today', 'week', 'month']
@@ -205,5 +224,118 @@ describe('数据总览演示统计', () => {
     expect(summary.cycleCount).toBe(cycleCount)
     expect(summary.passRate).toBe(counts.passRate)
     expect(summary.judgedBeltCount + summary.unjudgedBeltCount).toBe(cycleCount)
+  })
+
+  it('将数据库机器表映射到固定三个物理工位并补齐未配置工位', () => {
+    // 完整三台启用机器按 id 升序填入 01/02/03 工位。
+    const fullSlots = buildOverviewMachineSlots([
+      createMachineFixture({ id: 3, machine_name: '机器三', enabled: true }),
+      createMachineFixture({ id: 1, machine_name: '机器一', enabled: true }),
+      createMachineFixture({ id: 2, machine_name: '机器二', enabled: true }),
+    ])
+    expect(fullSlots).toHaveLength(3)
+    expect(fullSlots.map((slot) => slot.name)).toEqual(['机器一', '机器二', '机器三'])
+    expect(fullSlots.map((slot) => slot.slotCode)).toEqual(['01', '02', '03'])
+    expect(fullSlots.map((slot) => slot.slotState)).toEqual(['running', 'running', 'running'])
+
+    // 仅配置两台机器（1 启用 + 1 停用）时，第 3 工位补齐为未配置空工位。
+    const partialSlots = buildOverviewMachineSlots([
+      createMachineFixture({ id: 1, machine_name: '机器一', enabled: true }),
+      createMachineFixture({ id: 2, machine_name: '机器二', enabled: false }),
+    ])
+    expect(partialSlots.map((slot) => slot.slotState)).toEqual([
+      'running',
+      'disabled',
+      'unconfigured',
+    ])
+    expect(partialSlots[2]).toMatchObject({
+      slotIndex: 3,
+      slotCode: '03',
+      machineId: null,
+      name: '未配置工位',
+      configured: false,
+      enabled: false,
+    })
+
+    // 空机器表时全部三个工位均标记为未配置。
+    const emptySlots = buildOverviewMachineSlots([])
+    expect(emptySlots).toHaveLength(3)
+    expect(emptySlots.every((slot) => slot.slotState === 'unconfigured' && !slot.configured)).toBe(
+      true,
+    )
+
+    // 超过三台机器时按 id 升序截取前 3 台，空白名称回退为默认工位名，物理工位号保持 01/02/03。
+    const overflowSlots = buildOverviewMachineSlots([
+      createMachineFixture({ id: 9, machine_name: '九号机' }),
+      createMachineFixture({ id: 5, machine_name: '   ' }),
+      createMachineFixture({ id: 2, machine_name: '二号产线' }),
+      createMachineFixture({ id: 1, machine_name: '一号产线' }),
+    ])
+    expect(overflowSlots.map((slot) => slot.machineId)).toEqual([1, 2, 5])
+    expect(overflowSlots.map((slot) => slot.name)).toEqual(['一号产线', '二号产线', '3号机'])
+    expect(overflowSlots.map((slot) => slot.slotCode)).toEqual(['01', '02', '03'])
+  })
+
+  it('未配置空工位保留在三工位列表中但不计入全产线汇总、趋势和频率分布', () => {
+    const samples = createOverviewDemoSamples(referenceTime)
+    const partialSlots = buildOverviewMachineSlots([
+      createMachineFixture({ id: 1, machine_name: '机器一', enabled: true }),
+      createMachineFixture({ id: 2, machine_name: '机器二', enabled: false }),
+    ])
+    const liveDelta = createEmptyOverviewLiveDelta()
+    liveDelta[3].cycle += 10
+    liveDelta[3].fail += 10
+    liveDelta[3].extraBins[0] += 10
+
+    // 全产线汇总仅累计前两个已配置工位，忽略第 3 工位样本与实时增量。
+    const partialSummary = summarizeOverviewDemo(
+      samples,
+      'today',
+      referenceTime,
+      null,
+      liveDelta,
+      partialSlots,
+    )
+    expect(partialSummary.machines).toHaveLength(3)
+    expect(partialSummary.machines[2]).toMatchObject({
+      configured: false,
+      cycleCount: 0,
+      passedBeltCount: 0,
+      failedBeltCount: 0,
+      passRate: null,
+    })
+    const expectedConfiguredCycles =
+      partialSummary.machines[0].cycleCount + partialSummary.machines[1].cycleCount
+    expect(partialSummary.cycleCount).toBe(expectedConfiguredCycles)
+    expect(
+      partialSummary.trend.reduce((total, bucket) => total + (bucket.cycleCount ?? 0), 0),
+    ).toBe(expectedConfiguredCycles)
+
+    // 单选未配置工位返回全零与空合格率。
+    const unconfiguredFocus = summarizeOverviewDemo(
+      samples,
+      'today',
+      referenceTime,
+      3,
+      liveDelta,
+      partialSlots,
+    )
+    expect(unconfiguredFocus.cycleCount).toBe(0)
+    expect(unconfiguredFocus.passRate).toBeNull()
+    expect(unconfiguredFocus.frequencyDistribution.lowCount).toBe(0)
+    expect(unconfiguredFocus.frequencyDistribution.highCount).toBe(0)
+    expect(unconfiguredFocus.frequencyDistribution.meanHz).toBeNull()
+
+    // 零台已配置机器时全产线返回全零与空合格率。
+    const emptySummary = summarizeOverviewDemo(
+      samples,
+      'today',
+      referenceTime,
+      null,
+      liveDelta,
+      buildOverviewMachineSlots([]),
+    )
+    expect(emptySummary.cycleCount).toBe(0)
+    expect(emptySummary.passRate).toBeNull()
   })
 })

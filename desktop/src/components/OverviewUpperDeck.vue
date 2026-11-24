@@ -21,7 +21,6 @@ const props = defineProps<{
   period: OverviewPeriod
   selectedMachineId: OverviewScope
   machineLiveHz: Record<number, number>
-  machineEnabled: Record<number, boolean>
   latestFailText: string
   pulseEvent: UpperDeckPulseEvent | null
   paused: boolean
@@ -115,9 +114,13 @@ const formattedFailRate = computed(() =>
     : `${Math.max(0, 100 - props.summary.passRate).toFixed(1)}%`,
 )
 
-const scopeBadgeLabel = computed(() =>
-  props.selectedMachineId === null ? '全产线' : `${props.selectedMachineId}号机`,
-)
+const scopeBadgeLabel = computed(() => {
+  if (props.selectedMachineId === null) return '全产线'
+  const selectedSlot = props.summary.machines.find(
+    (item) => item.slotIndex === props.selectedMachineId,
+  )
+  return selectedSlot ? selectedSlot.name : `${props.selectedMachineId}号工位`
+})
 
 const periodTrendTitle = computed(() => {
   const titleMap: Record<OverviewPeriod, string> = {
@@ -129,15 +132,17 @@ const periodTrendTitle = computed(() => {
 })
 
 const kpiDeltaValue = computed(() => {
+  if (props.summary.passRate === null) return null
   if (props.selectedMachineId === 3) return -1.8
   if (props.period === 'week') return 0.9
   if (props.period === 'month') return 1.6
   return 1.4
 })
 
-const kpiDeltaLabel = computed(
-  () => `较上期 ${kpiDeltaValue.value >= 0 ? '+' : ''}${kpiDeltaValue.value.toFixed(1)}%`,
-)
+const kpiDeltaLabel = computed(() => {
+  if (kpiDeltaValue.value === null) return '暂无环比'
+  return `较上期 ${kpiDeltaValue.value >= 0 ? '+' : ''}${kpiDeltaValue.value.toFixed(1)}%`
+})
 
 // 计算趋势区峰值、均值、当前时段和开启机台节拍。
 const trendStats = computed(() => {
@@ -161,9 +166,10 @@ const trendStats = computed(() => {
   const nowBucket = props.summary.trend[props.summary.latestBucketIndex]
   const activeMachines =
     props.selectedMachineId === null
-      ? props.summary.machines.filter((item) => props.machineEnabled[item.machineId] !== false)
-          .length
-      : props.machineEnabled[props.selectedMachineId] !== false
+      ? props.summary.machines.filter((item) => item.slotState === 'running').length
+      : props.summary.machines.some(
+            (item) => item.slotIndex === props.selectedMachineId && item.slotState === 'running',
+          )
         ? 1
         : 0
 
@@ -178,30 +184,34 @@ const trendStats = computed(() => {
   }
 })
 
-// 计算各机台良率光轨展示模型。
+// 计算三工位良率光轨展示模型（区分运行、已停用与未配置空工位）。
 const machineTrackRows = computed(() => {
   const validRates = props.summary.machines
+    .filter((item) => item.configured)
     .map((item) => item.passRate)
     .filter((rate): rate is number => rate !== null)
   const minRate = validRates.length > 0 ? Math.min(...validRates) : 100
 
   return props.summary.machines.map((machine) => {
+    const isUnconfigured = machine.slotState === 'unconfigured'
+    const isDisabled = machine.slotState === 'disabled'
     const rate = machine.passRate
-    const isEnabled = props.machineEnabled[machine.machineId] !== false
-    const isWarn = isEnabled && rate !== null && rate <= minRate + 1.5 && rate < 85
-    const isSelected = props.selectedMachineId === machine.machineId
+    const isWarn =
+      machine.slotState === 'running' && rate !== null && rate <= minRate + 1.5 && rate < 85
+    const isSelected = props.selectedMachineId === machine.slotIndex
     const isDimmed = props.selectedMachineId !== null && !isSelected
-    const liveHz = props.machineLiveHz[machine.machineId] ?? machine.baseHz
+    const liveHz = props.machineLiveHz[machine.slotIndex] ?? machine.baseHz
     return {
-      machineId: machine.machineId,
-      name: machine.name,
-      isEnabled,
+      slotIndex: machine.slotIndex,
+      name: isUnconfigured ? `${machine.slotCode} 未配置` : machine.name,
+      isUnconfigured,
+      isDisabled,
       isWarn,
       isSelected,
       isDimmed,
-      widthPct: rate === null ? 0 : Math.max(12, Math.min(100, rate)),
-      rateText: rate === null ? '—' : `${rate.toFixed(1)}%`,
-      hzText: isEnabled ? `${liveHz.toFixed(1)}Hz` : '停机',
+      widthPct: isUnconfigured || rate === null ? 0 : Math.max(12, Math.min(100, rate)),
+      rateText: isUnconfigured || rate === null ? '—' : `${rate.toFixed(1)}%`,
+      hzText: isUnconfigured ? '待接入' : isDisabled ? '已停用' : `${liveHz.toFixed(1)}Hz`,
     }
   })
 })
@@ -210,7 +220,7 @@ const freqStats = computed(() => {
   const dist = props.summary.frequencyDistribution
   const failTotal = Math.max(1, dist.lowCount + dist.highCount)
   return {
-    meanText: `${dist.meanHz.toFixed(1)} Hz`,
+    meanText: dist.meanHz === null ? '—' : `${dist.meanHz.toFixed(1)} Hz`,
     lowText: numberFormatter.format(dist.lowCount),
     highText: numberFormatter.format(dist.highCount),
     lowPct: Math.round((dist.lowCount / failTotal) * 100),
@@ -451,9 +461,14 @@ onBeforeUnmount(() => {
       <div class="panel-head">
         <span class="panel-title"><i aria-hidden="true" />产线良率总览</span>
         <div class="panel-meta">
-          <span class="delta-pill" :class="{ 'is-warn': kpiDeltaValue < 0 }">{{
-            kpiDeltaLabel
-          }}</span>
+          <span
+            class="delta-pill"
+            :class="{
+              'is-warn': kpiDeltaValue !== null && kpiDeltaValue < 0,
+              'is-muted': kpiDeltaValue === null,
+            }"
+            >{{ kpiDeltaLabel }}</span
+          >
           <span class="meta-pill">{{ scopeBadgeLabel }}</span>
         </div>
       </div>
@@ -546,25 +561,32 @@ onBeforeUnmount(() => {
           <div class="machine-bars">
             <button
               v-for="row in machineTrackRows"
-              :key="row.machineId"
+              :key="row.slotIndex"
               type="button"
               class="m-bar-btn"
               :class="{
                 'is-warn': row.isWarn,
-                'is-standby': !row.isEnabled,
+                'is-standby': row.isDisabled,
+                'is-unconfigured': row.isUnconfigured,
                 active: row.isSelected,
                 'is-dimmed': row.isDimmed,
               }"
-              :data-machine-bar="row.machineId"
-              @click="handleMachineBarClick(row.machineId)"
-              @pointerenter="emit('hoverMachine', row.machineId)"
+              :data-machine-bar="row.slotIndex"
+              @click="handleMachineBarClick(row.slotIndex)"
+              @pointerenter="emit('hoverMachine', row.slotIndex)"
               @pointerleave="emit('hoverMachine', null)"
             >
-              <span class="m-bar-name"
-                ><i class="m-bar-dot" aria-hidden="true" />{{ row.name }}</span
+              <span class="m-bar-name" :title="row.name"
+                ><i class="m-bar-dot" aria-hidden="true" /><span class="m-bar-label">{{
+                  row.name
+                }}</span></span
               >
               <span class="m-bar-track">
-                <span class="m-bar-fill" :style="{ width: `${row.widthPct.toFixed(1)}%` }" />
+                <span
+                  v-if="!row.isUnconfigured"
+                  class="m-bar-fill"
+                  :style="{ width: `${row.widthPct.toFixed(1)}%` }"
+                />
               </span>
               <span class="m-bar-rate">{{ row.rateText }}</span>
               <span class="m-bar-hz">{{ row.hzText }}</span>
@@ -823,6 +845,10 @@ onBeforeUnmount(() => {
   color: var(--ov-amber-ink);
 }
 
+.delta-pill.is-muted {
+  color: var(--ov-ink-3);
+}
+
 /* 标题下方 1px 渐隐光学细丝，锁频时划过流光脉冲。 */
 .zone-rule {
   position: relative;
@@ -1048,7 +1074,7 @@ onBeforeUnmount(() => {
 
 .m-bar-btn {
   display: grid;
-  grid-template-columns: 50px 1fr 46px 46px;
+  grid-template-columns: minmax(56px, 76px) 1fr 44px 46px;
   align-items: center;
   gap: 8px;
   padding: 3px 6px;
@@ -1083,10 +1109,21 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
   font-size: 11.5px;
   font-weight: 650;
   color: var(--ov-ink-1);
   white-space: nowrap;
+}
+
+.m-bar-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.m-bar-btn.is-unconfigured .m-bar-name {
+  color: rgba(132, 198, 245, 0.72);
+  font-weight: 500;
 }
 
 .m-bar-dot {
@@ -1102,7 +1139,13 @@ onBeforeUnmount(() => {
 }
 
 .m-bar-btn.is-standby .m-bar-dot {
-  background: #6f85a3;
+  background: var(--ov-danger);
+  box-shadow: 0 0 6px rgba(255, 77, 94, 0.76);
+}
+
+.m-bar-btn.is-unconfigured .m-bar-dot {
+  background: transparent;
+  border: 1px dashed rgba(108, 198, 255, 0.72);
 }
 
 .m-bar-track {
@@ -1111,6 +1154,12 @@ onBeforeUnmount(() => {
   border-radius: 99px;
   background: rgba(132, 204, 255, 0.14);
   overflow: visible;
+}
+
+.m-bar-btn.is-unconfigured .m-bar-track {
+  height: 0;
+  background: transparent;
+  border-top: 1px dashed rgba(108, 198, 255, 0.34);
 }
 
 .m-bar-fill {
@@ -1173,6 +1222,11 @@ onBeforeUnmount(() => {
   color: var(--ov-ink-3);
   text-align: right;
   font-variant-numeric: tabular-nums;
+}
+
+.m-bar-btn.is-standby .m-bar-hz {
+  color: var(--ov-danger-ink);
+  font-weight: 700;
 }
 
 .chart-well {
@@ -1403,7 +1457,7 @@ onBeforeUnmount(() => {
     line-height: 25px;
   }
   .m-bar-btn {
-    grid-template-columns: 46px 1fr 42px 42px;
+    grid-template-columns: minmax(52px, 66px) 1fr 40px 42px;
     gap: 6px;
   }
 }
