@@ -22,7 +22,10 @@ import { abnormalEventsHandlingChange } from '../composables/useAbnormalNotifica
 import StatePanel from '../components/StatePanel.vue'
 import DateRangeFilter from '../components/DateRangeFilter.vue'
 import ResultsRegion from '../components/ResultsRegion.vue'
-import { usePagedTableRowHeight } from '../composables/usePagedTableRowHeight'
+import {
+  resolveAdjustedPage,
+  usePagedTableRowHeight,
+} from '../composables/usePagedTableRowHeight'
 const empty = () => ({
   machine_id: '',
   system_only: '',
@@ -119,7 +122,30 @@ const requestedQuery = ref('')
 const revision = ref(0)
 const stale = computed(() => Boolean(data.value && loadedQuery.value !== requestedQuery.value))
 const abnormalRowCount = computed(() => data.value?.events.length ?? 0)
-const { resultsContainer } = usePagedTableRowHeight(abnormalRowCount, revision, '.abnormal-events-table')
+const tablePageSize = ref(20)
+const { resultsContainer, syncTableLayout } = usePagedTableRowHeight(
+  abnormalRowCount,
+  revision,
+  '.abnormal-events-table',
+  {
+    pageSize: tablePageSize,
+    onPageSizeChange(nextPageSize, previousPageSize) {
+      const current = data.value
+      const allAlreadyVisible =
+        Boolean(current) &&
+        current!.page === 1 &&
+        current!.total <= Math.min(previousPageSize, nextPageSize) &&
+        abnormalRowCount.value === current!.total
+      if (allAlreadyVisible) return
+      const targetPage = resolveAdjustedPage(
+        current?.page ?? page.value,
+        previousPageSize,
+        nextPageSize,
+      )
+      void load(targetPage)
+    },
+  },
+)
 /**
  * 读取异常事件的服务端分页。
  * Args: target: 要读取的页码。
@@ -131,9 +157,10 @@ async function load(target = page.value) {
   handlingMenuId.value = null
   handlingError.value = ''
   handlingMessage.value = ''
-  // 固定本次筛选条件，记录请求的页码和查询标识。
+  // 固定本次筛选条件和动态页大小，记录请求的页码和查询标识。
   const currentFilters = { ...applied.value }
-  const nextQuery = query({ ...currentFilters, page: target, page_size: 20 })
+  const currentPageSize = tablePageSize.value
+  const nextQuery = query({ ...currentFilters, page: target, page_size: currentPageSize })
   page.value = target
   requestedQuery.value = nextQuery
 
@@ -141,7 +168,11 @@ async function load(target = page.value) {
   await request.run(async (signal) => {
     let currentPage = target
     while (true) {
-      const currentQuery = query({ ...currentFilters, page: currentPage, page_size: 20 })
+      const currentQuery = query({
+        ...currentFilters,
+        page: currentPage,
+        page_size: currentPageSize,
+      })
       const result = await api<NonNullable<typeof data.value>>(`/abnormal-events${currentQuery}`, {
         signal,
       })
@@ -157,7 +188,11 @@ watch(
   (result) => {
     if (!result) return
     page.value = result.page
-    loadedQuery.value = query({ ...applied.value, page: result.page, page_size: 20 })
+    loadedQuery.value = query({
+      ...applied.value,
+      page: result.page,
+      page_size: result.page_size ?? tablePageSize.value,
+    })
     requestedQuery.value = loadedQuery.value
     revision.value += 1
   },
@@ -381,6 +416,7 @@ onDeactivated(() => {
 })
 onMounted(async () => {
   active = true
+  syncTableLayout()
   loadRouteSelection()
   // 使用现有机器名称，读取失败时继续显示异常记录中的原始编号。
   void machineRequest.run((signal) => api('/machines', { signal }), true)
@@ -390,11 +426,16 @@ onMounted(async () => {
     /* 页面错误由列表请求展示。 */
   }
 })
-// 返回缓存页面时恢复菜单入口和当前查询。
+// 返回缓存页面时先同步窗口页大小，再恢复菜单入口和当前查询。
 onActivated(() => {
   menusActive.value = true
   active = true
   if (activated) {
+    const previousSize = tablePageSize.value
+    const nextSize = syncTableLayout()
+    if (nextSize !== previousSize && page.value > 1) {
+      page.value = resolveAdjustedPage(page.value, previousSize, nextSize)
+    }
     loadRouteSelection()
     void machineRequest.run((signal) => api('/machines', { signal }), true)
   }
@@ -533,7 +574,7 @@ watch(
           <!-- 序号 72px、异常原因 340px 固定，其余列用最小宽度均分剩余空间。 -->
           <ElTableColumn label="序号" width="72" class-name="abnormal-row-number">
             <template #default="{ $index }">{{
-              ((data?.page ?? 1) - 1) * (data?.page_size ?? 20) + $index + 1
+              ((data?.page ?? 1) - 1) * (data?.page_size ?? tablePageSize) + $index + 1
             }}</template>
           </ElTableColumn>
           <ElTableColumn label="异常来源" min-width="120" show-overflow-tooltip>

@@ -796,21 +796,20 @@ describe('历史页布局还原', () => {
     expect(source).toContain('<RecordFilters')
   })
 
-  it('历史列表按结果区剩余高度分配行高并保留不足空间时的滚动', () => {
+  it('历史列表按结果区剩余高度自适应每页条数与行高并保留表头吸顶', () => {
     const rowHeightSource = readFileSync(
       resolve(process.cwd(), 'src/composables/usePagedTableRowHeight.ts'),
       'utf8',
     )
     const styleSource = readFileSync(resolve(process.cwd(), 'src/style.css'), 'utf8')
     const viewSource = readFileSync(resolve(process.cwd(), 'src/views/HistoryView.vue'), 'utf8')
-    expect(rowHeightSource).toContain(
-      'const availableHeight = resultsMain.clientHeight - header.offsetHeight',
-    )
-    expect(rowHeightSource).toContain('availableHeight / 20')
-    expect(rowHeightSource).toContain('Math.floor(availableHeight / 20)')
-    expect(rowHeightSource).toContain('const minimumTableRowHeight = 42')
-    expect(rowHeightSource).not.toContain('Math.max(32, availableHeight / 20)')
+    const abnormalSource = readFileSync(resolve(process.cwd(), 'src/views/AbnormalView.vue'), 'utf8')
+    expect(rowHeightSource).toContain('const DEFAULT_MINIMUM_ROW_HEIGHT = 42')
+    expect(rowHeightSource).toContain('Math.floor(availableHeight / minimumRowHeight)')
+    expect(rowHeightSource).toContain('resolveAdjustedPage')
     expect(viewSource).toContain('ref="resultsContainer"')
+    expect(viewSource).toContain('onPageSizeChange')
+    expect(abnormalSource).toContain('onPageSizeChange')
     expect(styleSource).toMatch(/\.table-results \.results-body\s*\{[^}]*overflow: auto/)
     expect(styleSource).toMatch(/\.history-table \.el-table__header-wrapper,\s*\.abnormal-events-table \.el-table__header-wrapper\s*\{[^}]*position: sticky/)
     expect(styleSource).toMatch(

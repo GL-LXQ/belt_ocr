@@ -30,17 +30,24 @@ import {
 } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import { useRecords } from '../composables/useRecords'
-import { usePagedTableRowHeight } from '../composables/usePagedTableRowHeight'
+import {
+  resolveAdjustedPage,
+  usePagedTableRowHeight,
+} from '../composables/usePagedTableRowHeight'
 import RecordFilters from '../components/RecordFilters.vue'
 import StatePanel from '../components/StatePanel.vue'
 import ResultsRegion from '../components/ResultsRegion.vue'
 import EvidenceViewer from '../components/EvidenceViewer.vue'
+
+const tablePageSize = ref(20)
+let syncTableLayout: (() => number) | null = null
 
 const {
   filters,
   applied,
   machines,
   data,
+  page,
   loading,
   error,
   stale,
@@ -50,7 +57,15 @@ const {
   search,
   selectReviewStatus,
   reset,
-} = useRecords()
+} = useRecords(tablePageSize, {
+  beforeAutoLoad() {
+    const previousSize = tablePageSize.value
+    const nextSize = syncTableLayout?.() ?? previousSize
+    if (nextSize !== previousSize && page.value > 1) {
+      page.value = resolveAdjustedPage(page.value, previousSize, nextSize)
+    }
+  },
+})
 
 const selectedId = ref('')
 const detail = useRequest<{ record: CycleRecord | null }>()
@@ -123,7 +138,26 @@ const evidenceReady = computed(
 
 const pageRecords = computed(() => data.value?.records ?? [])
 const historyRowCount = computed(() => pageRecords.value.length)
-const { resultsContainer } = usePagedTableRowHeight(historyRowCount, revision, '.history-table')
+const pagedTableLayout = usePagedTableRowHeight(historyRowCount, revision, '.history-table', {
+  pageSize: tablePageSize,
+  onPageSizeChange(nextPageSize, previousPageSize) {
+    const current = data.value
+    const allAlreadyVisible =
+      Boolean(current) &&
+      current!.page === 1 &&
+      current!.total <= Math.min(previousPageSize, nextPageSize) &&
+      historyRowCount.value === current!.total
+    if (allAlreadyVisible) return
+    const targetPage = resolveAdjustedPage(
+      current?.page ?? page.value,
+      previousPageSize,
+      nextPageSize,
+    )
+    void load(targetPage)
+  },
+})
+const { resultsContainer } = pagedTableLayout
+syncTableLayout = pagedTableLayout.syncTableLayout
 
 // 详情弹窗内计算当前页相邻记录与下一条待复核记录。
 const selectedRecordIndex = computed(() =>
@@ -746,7 +780,7 @@ async function copyOcrText() {
           >
             <ElTableColumn label="序号" width="68" class-name="history-row-number">
               <template #default="{ $index }">{{
-                ((data?.page ?? 1) - 1) * (data?.page_size ?? 20) + $index + 1
+                ((data?.page ?? 1) - 1) * (data?.page_size ?? tablePageSize) + $index + 1
               }}</template>
             </ElTableColumn>
 

@@ -6,7 +6,9 @@ import {
   onMounted,
   onScopeDispose,
   ref,
+  toValue,
   watch,
+  type MaybeRefOrGetter,
 } from 'vue'
 import { routeLocationKey, routerKey } from 'vue-router'
 import { api, query } from '../lib/api'
@@ -42,8 +44,22 @@ function toRequestFilters(filters: RecordFilters) {
   }
 }
 
-/** 管理筛选草稿、路由联动、分页及页面激活时的刷新。Args: 每页数量。Returns: 筛选、分页、读取状态。 */
-export function useRecords(pageSize = 20) {
+export interface UseRecordsOptions {
+  /** 挂载或缓存重新激活触发自动读取前的布局准备钩子。 */
+  beforeAutoLoad?: () => void
+}
+
+/**
+ * 管理筛选草稿、路由联动、动态分页及页面激活时的刷新。
+ * Args:
+ *   pageSize: 每页条数，支持静态数字或随容器高度变化的响应式引用。
+ *   options: 自动读取前的可选准备回调。
+ * Returns: 筛选、分页、读取状态与操作函数。
+ */
+export function useRecords(
+  pageSize: MaybeRefOrGetter<number> = 20,
+  options: UseRecordsOptions = {},
+) {
   const route = inject(routeLocationKey, null)
   const router = inject(routerKey, null)
   const filters = ref(emptyFilters())
@@ -89,9 +105,10 @@ export function useRecords(pageSize = 20) {
    * Returns: Promise<void> // 更新当前查询结果，过期响应不能覆盖新查询
    */
   async function load(target = page.value) {
-    // 保存本次查询使用的筛选条件和目标页码。
+    // 保存本次查询使用的筛选条件、动态页大小和目标页码。
     const currentFilters = toRequestFilters(applied.value)
-    const nextQuery = query({ ...currentFilters, page: target, page_size: pageSize })
+    const currentPageSize = toValue(pageSize)
+    const nextQuery = query({ ...currentFilters, page: target, page_size: currentPageSize })
     page.value = target
     requestedQuery.value = nextQuery
 
@@ -99,7 +116,11 @@ export function useRecords(pageSize = 20) {
     await request.run(async (signal) => {
       let currentPage = target
       while (true) {
-        const currentQuery = query({ ...currentFilters, page: currentPage, page_size: pageSize })
+        const currentQuery = query({
+          ...currentFilters,
+          page: currentPage,
+          page_size: currentPageSize,
+        })
         const result = await api<RecordPage>(`/records${currentQuery}`, { signal })
         const lastPage = Math.max(1, result.total_pages)
         if (currentPage <= lastPage) return result
@@ -132,7 +153,7 @@ export function useRecords(pageSize = 20) {
       loadedQuery.value = query({
         ...toRequestFilters(applied.value),
         page: result.page,
-        page_size: pageSize,
+        page_size: result.page_size ?? toValue(pageSize),
       })
       requestedQuery.value = loadedQuery.value
       revision.value += 1
@@ -220,10 +241,11 @@ export function useRecords(pageSize = 20) {
     active = false
   })
 
-  // 返回已打开过的页面时同步路由参数或刷新当前查询与机器选项。
+  // 返回已打开过的页面时先同步窗口页大小，再刷新当前查询与机器选项。
   onActivated(() => {
     active = true
     if (activated) {
+      options.beforeAutoLoad?.()
       if (!applyRouteSelection()) {
         void load()
       }
@@ -233,8 +255,9 @@ export function useRecords(pageSize = 20) {
   })
 
   onMounted(() => {
-    // 首次打开时优先应用路由跳转筛选，否则读取默认列表。
+    // 首次打开时先测量窗口可用高度确定页大小，再读取列表。
     active = true
+    options.beforeAutoLoad?.()
     if (!applyRouteSelection()) {
       void load()
     }
