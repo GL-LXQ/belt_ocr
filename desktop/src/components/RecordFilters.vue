@@ -124,8 +124,11 @@ function getTextLengthLabel(length: AdditionalTextLength) {
 </script>
 
 <template>
-  <ElForm class="filter-panel record-filters history-filters-shell" @submit.prevent="emit('search')">
-    <div class="history-filter-primary">
+  <ElForm
+    class="filter-panel record-filters mist-filters-shell history-filters-shell"
+    @submit.prevent="emit('search')"
+  >
+    <div class="mist-filter-primary history-filter-primary">
       <!-- 左侧快捷状态分段，点击一键按复核状态筛选。 -->
       <div class="status-segment" role="group" aria-label="复核状态">
         <button
@@ -144,9 +147,9 @@ function getTextLengthLabel(length: AdditionalTextLength) {
       </div>
 
       <!-- 中部高频核心筛选：机器、日期范围与识别文字搜索。 -->
-      <div class="history-core-filters">
+      <div class="mist-core-filters history-core-filters">
         <ElFormItem
-          class="history-inline-item history-machine-filter"
+          class="mist-inline-item history-inline-item history-machine-filter"
           :class="{ 'filter-active': Boolean(modelValue.machine_id) }"
         >
           <template #label>
@@ -175,7 +178,7 @@ function getTextLengthLabel(length: AdditionalTextLength) {
         </ElFormItem>
 
         <ElFormItem
-          class="history-inline-item filter-date"
+          class="mist-inline-item history-inline-item filter-date"
           :class="{ 'filter-active': Boolean(modelValue.start_date || modelValue.end_date) }"
         >
           <template #label>
@@ -203,7 +206,7 @@ function getTextLengthLabel(length: AdditionalTextLength) {
       </div>
 
       <!-- 右侧高级筛选开关、重置与主查询按钮。 -->
-      <div class="filter-actions history-filter-actions">
+      <div class="filter-actions mist-filter-actions history-filter-actions">
         <button
           type="button"
           class="advanced-filter-toggle"
@@ -222,7 +225,7 @@ function getTextLengthLabel(length: AdditionalTextLength) {
           </ElIcon>
         </button>
 
-        <ElButton class="history-reset-btn" @click="emit('reset')">
+        <ElButton class="mist-reset-btn history-reset-btn" @click="emit('reset')">
           <ElIcon aria-hidden="true"><Refresh /></ElIcon>
           重置
         </ElButton>
@@ -230,7 +233,7 @@ function getTextLengthLabel(length: AdditionalTextLength) {
         <ElButton
           type="primary"
           native-type="submit"
-          class="history-search-btn"
+          class="mist-search-btn history-search-btn"
           :icon="Search"
           :loading="loading"
           :aria-busy="Boolean(loading)"
@@ -250,7 +253,7 @@ function getTextLengthLabel(length: AdditionalTextLength) {
     >
       <div class="history-advanced-controls">
         <ElFormItem
-          class="history-inline-item filter-match"
+          class="mist-inline-item history-inline-item filter-match"
           :class="{ 'filter-active': modelValue.text_match_mode !== 'contains' }"
         >
           <template #label>
@@ -265,13 +268,13 @@ function getTextLengthLabel(length: AdditionalTextLength) {
               emit('update:modelValue', { ...modelValue, text_match_mode: $event })
             "
           >
-            <ElOption value="contains" label="包含文字" />
-            <ElOption value="exact" label="整行相等" />
+            <ElOption value="contains" label="模糊" />
+            <ElOption value="exact" label="精确" />
           </ElSelect>
         </ElFormItem>
 
         <ElFormItem
-          class="history-inline-item filter-length"
+          class="mist-inline-item history-inline-item filter-length"
           :class="{ 'filter-active': Boolean(modelValue.text_length) }"
         >
           <template #label>
@@ -365,200 +368,7 @@ function getTextLengthLabel(length: AdditionalTextLength) {
 </template>
 
 <style scoped>
-/* 雾灰实验室单行紧凑控制栏，窄窗口自动流式折行。 */
-.history-filters-shell {
-  --el-component-size: 32px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 10px 14px;
-  background: var(--mist-surface);
-  border: 1px solid var(--mist-border);
-  border-radius: 10px;
-  box-shadow: 0 1px 4px rgb(31 52 84 / 4%);
-}
-
-.history-filter-primary {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-/* 顶部快捷状态分段胶囊。 */
-.status-segment {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-  padding: 3px;
-  border-radius: 8px;
-  background: var(--mist-surface-muted);
-  border: 1px solid var(--mist-border-soft);
-}
-
-.status-segment-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  height: 26px;
-  padding: 0 10px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    color var(--motion-state) ease,
-    background-color var(--motion-state) ease,
-    border-color var(--motion-state) ease;
-}
-
-.status-segment-btn:hover:not(:disabled) {
-  color: var(--el-text-color-primary);
-  background: rgb(255 255 255 / 60%);
-}
-
-.status-segment-btn.active {
-  color: var(--el-text-color-primary);
-  font-weight: 600;
-  background: var(--mist-surface);
-  border-color: var(--mist-border);
-  box-shadow: 0 1px 2px rgb(31 52 84 / 6%);
-}
-
-.status-segment-btn.tone-pending.active {
-  color: var(--el-color-warning-dark-2);
-  border-color: var(--el-color-warning-light-7);
-}
-
-.status-segment-btn.tone-reviewed.active {
-  color: var(--el-color-primary-dark-2);
-  border-color: var(--el-color-primary-light-7);
-}
-
-.status-segment-btn.tone-normal.active {
-  color: var(--el-color-success-dark-2);
-  border-color: var(--el-color-success-light-7);
-}
-
-.status-segment-btn:disabled {
-  cursor: not-allowed;
-  opacity: 0.65;
-}
-
-.status-segment-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  flex: none;
-}
-
-.tone-pending .status-segment-dot {
-  background: var(--el-color-warning);
-}
-
-.tone-reviewed .status-segment-dot {
-  background: var(--el-color-primary);
-}
-
-.tone-normal .status-segment-dot {
-  background: var(--el-color-success);
-}
-
-/* 中部核心筛选控件组。 */
-.history-core-filters {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1 1 360px;
-  min-width: 0;
-  flex-wrap: wrap;
-}
-
-.history-inline-item {
-  margin-bottom: 0;
-  display: inline-flex;
-  align-items: center;
-  padding: 0 8px;
-  height: 32px;
-  border-radius: 7px;
-  border: 1px solid var(--mist-border-soft);
-  background: var(--mist-surface-subtle);
-  transition:
-    background-color var(--motion-state) ease,
-    border-color var(--motion-state) ease;
-}
-
-.history-inline-item:hover {
-  border-color: var(--mist-border);
-  background: var(--mist-surface);
-}
-
-.history-inline-item.filter-active {
-  background: var(--el-color-primary-light-9);
-  border-color: var(--el-color-primary-light-7);
-}
-
-.history-inline-item :deep(.el-form-item__label) {
-  width: auto;
-  height: 30px;
-  line-height: 30px;
-  padding: 0 6px 0 0;
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-  white-space: nowrap;
-}
-
-.history-inline-item.filter-active :deep(.el-form-item__label) {
-  color: var(--el-color-primary);
-}
-
-.history-inline-item :deep(.el-form-item__content) {
-  line-height: 30px;
-}
-
-.history-inline-item :deep(.el-select) {
-  width: fit-content;
-  min-width: 92px;
-  max-width: 148px;
-}
-
-.history-inline-item :deep(.el-select__wrapper) {
-  min-height: 30px;
-  height: 30px;
-  padding: 0 2px;
-  background: transparent;
-  box-shadow: none;
-}
-
-.history-inline-item :deep(.el-select__wrapper:hover),
-.history-inline-item :deep(.el-select__wrapper.is-focused) {
-  background: transparent;
-  box-shadow: none;
-}
-
-.history-inline-item :deep(.date-range-trigger) {
-  width: auto;
-  min-width: 92px;
-  height: 30px;
-  min-height: 30px;
-  padding: 0 2px;
-  background: transparent;
-  border: 0;
-  color: var(--el-text-color-primary);
-  font-size: 13px;
-}
-
-.history-inline-item :deep(.date-range-trigger:hover) {
-  background: transparent;
-}
-
+/* 历史记录页专属的文字搜索框与可展开高级筛选抽屉样式（通用栏体由 style.css 共享）。 */
 .history-search-item {
   margin-bottom: 0;
   flex: 1 1 190px;
@@ -590,15 +400,6 @@ function getTextLengthLabel(length: AdditionalTextLength) {
   background: var(--mist-surface);
   border-color: var(--el-color-primary-light-5);
   box-shadow: 0 0 0 2px var(--el-color-primary-light-9);
-}
-
-/* 右侧工具与主查询按钮。 */
-.history-filter-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-  margin-left: auto;
 }
 
 .advanced-filter-toggle {
@@ -658,39 +459,6 @@ function getTextLengthLabel(length: AdditionalTextLength) {
   transform: rotate(180deg);
 }
 
-.history-filter-actions > .history-reset-btn {
-  height: 32px;
-  padding: 0 10px;
-  border-radius: 7px;
-  color: var(--el-text-color-regular);
-  border: 1px solid var(--mist-border);
-  background: var(--mist-surface);
-}
-
-.history-filter-actions > .history-reset-btn:hover,
-.history-filter-actions > .history-reset-btn:focus-visible {
-  color: var(--el-text-color-primary);
-  border: 1px solid var(--mist-border);
-  background: var(--mist-surface-subtle);
-}
-
-.history-filter-actions > .history-search-btn {
-  height: 32px;
-  padding: 0 14px;
-  border-radius: 7px;
-  border: 1px solid var(--el-color-primary);
-  background: var(--el-color-primary);
-  color: var(--el-color-white);
-  font-weight: 500;
-}
-
-.history-filter-actions > .history-search-btn:hover,
-.history-filter-actions > .history-search-btn:focus-visible {
-  border: 1px solid var(--el-color-primary-dark-2);
-  background: var(--el-color-primary-dark-2);
-  color: var(--el-color-white);
-}
-
 /* 可展开的高级筛选抽屉区。 */
 .history-filter-advanced {
   padding: 10px 12px;
@@ -734,14 +502,5 @@ function getTextLengthLabel(length: AdditionalTextLength) {
 
 .history-additional-inline .additional-text-toolbar {
   min-height: 32px;
-}
-
-@container (min-width: 1120px) {
-  .history-filter-primary {
-    flex-wrap: nowrap;
-  }
-  .history-core-filters {
-    flex-wrap: nowrap;
-  }
 }
 </style>

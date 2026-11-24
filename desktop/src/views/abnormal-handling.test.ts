@@ -1,5 +1,4 @@
 import { findSelect, updateFilter } from '../testControls'
-import { ElOption } from 'element-plus'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, nextTick } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
@@ -273,6 +272,14 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 
+/** 点击异常筛选栏顶部的处理状态分段按钮。 */
+async function clickStatusSegment(wrapper: VueWrapper, label: string) {
+  await wrapper
+    .findAll('.abnormal-filters .status-segment-btn')
+    .find((button) => button.text() === label)!
+    .trigger('click')
+}
+
 describe('异常事件人工处理', () => {
   it('路由编号直接打开不在筛选结果中的详情，关闭后可再次打开，离页后不接收旧详情', async () => {
     serverEvents = [{ ...pendingEvent }, { ...otherEvent }]
@@ -396,16 +403,10 @@ describe('异常事件人工处理', () => {
       },
     ]
     const { wrapper } = await mountPage()
-    const status = findSelect(wrapper, 'select[aria-label="处理状态"]')
     expect(
-      status
-        .findAllComponents(ElOption)
-        .map((option) => [option.props('value'), option.props('label')]),
-    ).toEqual([
-      ['__all__', '全部状态'],
-      ['pending', '待处理'],
-      ['handled', '已处理'],
-    ])
+      wrapper.findAll('.abnormal-filters .status-segment-btn').map((button) => button.text()),
+    ).toEqual(['全部', '待处理', '已处理'])
+    expect(wrapper.get('.abnormal-filters .status-segment-btn.active').text()).toBe('全部')
     expect(listRequests().at(-1)!.url.searchParams.has('handling_status')).toBe(false)
     expect(
       wrapper.findAll('tbody .abnormal-handling-trigger').map((badge) => badge.text()),
@@ -454,7 +455,7 @@ describe('异常事件人工处理', () => {
     expect(wrapper.get('[role="dialog"] .el-tag').text()).toBe('待处理')
   })
 
-  it('仅提交时应用处理筛选，重置后省略 handling_status 参数', async () => {
+  it('快捷点击状态分段立即筛选，重置后恢复全部并省略 handling_status 参数', async () => {
     serverEvents = [
       pendingEvent,
       {
@@ -465,16 +466,18 @@ describe('异常事件人工处理', () => {
     ]
     const { wrapper } = await mountPage()
     const initialReads = listRequests().length
-    await updateFilter(wrapper, 'select[aria-label="处理状态"]', 'pending')
+    // 切换异常来源仅更新草稿，不主动提交请求。
+    await updateFilter(wrapper, 'select[aria-label="异常来源"]', '1')
     expect(listRequests()).toHaveLength(initialReads)
-    await wrapper.get('form').trigger('submit')
+    await updateFilter(wrapper, 'select[aria-label="异常来源"]', '__all__')
+
+    await clickStatusSegment(wrapper, '待处理')
     await flushPromises()
     expect(listRequests().at(-1)!.url.searchParams.get('handling_status')).toBe('pending')
     expect(
       wrapper.findAll('tbody .abnormal-handling-trigger').map((badge) => badge.text()),
     ).toEqual(['待处理'])
-    await updateFilter(wrapper, 'select[aria-label="处理状态"]', 'handled')
-    await wrapper.get('form').trigger('submit')
+    await clickStatusSegment(wrapper, '已处理')
     await flushPromises()
     expect(listRequests().at(-1)!.url.searchParams.get('handling_status')).toBe('handled')
     expect(
@@ -486,10 +489,7 @@ describe('异常事件人工处理', () => {
       .trigger('click')
     await flushPromises()
     expect(listRequests().at(-1)!.url.searchParams.has('handling_status')).toBe(false)
-    expect(findSelect(wrapper, 'select[aria-label="处理状态"]').props('modelValue')).toBe('__all__')
-    expect(
-      findSelect(wrapper, 'select[aria-label="处理状态"]').get('.el-select__placeholder').text(),
-    ).toBe('全部状态')
+    expect(wrapper.get('.abnormal-filters .status-segment-btn.active').text()).toBe('全部')
     expect(wrapper.findAll('tbody tr')).toHaveLength(2)
   })
 
@@ -640,14 +640,12 @@ describe('异常事件人工处理', () => {
       abnormal_event_id: index === 20 ? 31 : index + 100,
     }))
     const { wrapper } = await mountPage()
-    await updateFilter(wrapper, 'select[aria-label="处理状态"]', 'pending')
     await updateFilter(wrapper, 'select[aria-label="异常来源"]', '1')
-    await wrapper.get('form').trigger('submit')
+    await clickStatusSegment(wrapper, '待处理')
     await flushPromises()
     await wrapper.get('[aria-label="下一页"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('.pagination').text()).toContain('第 2 / 2 页')
-    await updateFilter(wrapper, 'select[aria-label="处理状态"]', 'handled')
     await updateFilter(wrapper, 'select[aria-label="异常来源"]', '2')
     const readsBeforeWrite = listRequests().length
     await selectHandling(wrapper)
@@ -663,15 +661,13 @@ describe('异常事件人工处理', () => {
     ).toBe(true)
     expect(wrapper.get('.pagination').text()).toContain('共 20 条 · 第 1 / 1 页')
     expect(wrapper.find('[aria-label="查看异常事件 31"]').exists()).toBe(false)
-    expect(findSelect(wrapper, 'select[aria-label="处理状态"]').props('modelValue')).toBe('handled')
     expect(findSelect(wrapper, 'select[aria-label="异常来源"]').props('modelValue')).toBe('2')
   })
 
   it('已处理筛选将最后一条设为待处理时刷新为空结果', async () => {
     serverEvents = [handledEvent]
     const { wrapper } = await mountPage()
-    await updateFilter(wrapper, 'select[aria-label="处理状态"]', 'handled')
-    await wrapper.get('form').trigger('submit')
+    await clickStatusSegment(wrapper, '已处理')
     await flushPromises()
     await selectHandling(wrapper)
     await flushPromises()
@@ -689,10 +685,9 @@ describe('异常事件人工处理', () => {
       options.method === 'PUT' ? pending.promise : defaultRespond(url, options)
     await selectHandling(wrapper)
     await updateFilter(wrapper, 'select[aria-label="异常来源"]', '2')
-    await updateFilter(wrapper, 'select[aria-label="处理状态"]', 'pending')
-    await wrapper.get('form').trigger('submit')
+    await clickStatusSegment(wrapper, '待处理')
     await flushPromises()
-    await updateFilter(wrapper, 'select[aria-label="处理状态"]', 'handled')
+    await updateFilter(wrapper, 'select[aria-label="异常来源"]', '1')
     serverEvents = [handledEvent, otherEvent]
     pending.resolve(createResponse({ event: handledEvent }))
     await flushPromises()
@@ -701,7 +696,7 @@ describe('异常事件人工处理', () => {
     expect(latest.get('handling_status')).toBe('pending')
     expect(wrapper.get('tbody').text()).toContain(otherEvent.reason)
     expect(wrapper.get('tbody').text()).not.toContain(pendingEvent.reason)
-    expect(findSelect(wrapper, 'select[aria-label="处理状态"]').props('modelValue')).toBe('handled')
+    expect(findSelect(wrapper, 'select[aria-label="异常来源"]').props('modelValue')).toBe('1')
   })
 
   it('成功写入取消同事件旧详情读取，迟到 GET 不会覆盖处理结果', async () => {

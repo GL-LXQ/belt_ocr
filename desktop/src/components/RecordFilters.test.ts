@@ -42,7 +42,7 @@ describe('Element Plus 记录筛选', () => {
     expect(wrapper.emitted('quickStatus')).toEqual([['pending']])
   })
 
-  it('首次进入直接显示全部机器、包含文字和不限位数，而不是请选择', async () => {
+  it('首次进入直接显示全部机器、模糊和不限位数，而不是请选择', async () => {
     await flushPromises()
     const selects = wrapper.findAllComponents(ElSelect)
     expect(selects.map((select) => select.props('modelValue'))).toEqual([
@@ -51,7 +51,7 @@ describe('Element Plus 记录筛选', () => {
       '__all__',
     ])
     expect(selects[0]!.get('.el-select__placeholder').text()).toBe('全部机器')
-    expect(selects[1]!.get('.el-select__placeholder').text()).toBe('包含文字')
+    expect(selects[1]!.get('.el-select__placeholder').text()).toBe('模糊')
     expect(selects[2]!.get('.el-select__placeholder').text()).toBe('不限位数')
     expect(wrapper.emitted('search')).toBeUndefined()
   })

@@ -178,7 +178,7 @@ export function useRecords(
       if (!textLength || !condition.length) continue
       if (condition.length === 'long') {
         if (!exactMatch || textLength > 8) continue
-        filterNotice.value = '>8 位文字整行相等时，去除空白后的文字长度必须大于 8 位。'
+        filterNotice.value = '>8 位文字精确匹配时，去除空白后的文字长度必须大于 8 位。'
       } else {
         const requiredLength = Number(condition.length)
         if (textLength <= requiredLength) continue

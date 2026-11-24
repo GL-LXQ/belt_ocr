@@ -159,6 +159,14 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 
+/** 点击异常筛选栏顶部状态分段按钮。 */
+async function clickStatusSegment(wrapper: VueWrapper, label: string) {
+  await wrapper
+    .findAll('.abnormal-filters .status-segment-btn')
+    .find((button) => button.text() === label)!
+    .trigger('click')
+}
+
 describe('异常页布局还原', () => {
   it('系统来源与日期状态共同查询，切换机器和重置时清除系统条件', async () => {
     const wrapper = mountPage()
@@ -166,12 +174,11 @@ describe('异常页布局还原', () => {
 
     // 系统选项只转换为查询条件，不作为机器编号发送。
     await updateFilter(wrapper, 'select[aria-label="异常来源"]', '__system__')
-    await updateFilter(wrapper, 'select[aria-label="处理状态"]', 'pending')
     wrapper.getComponent(DateRangeFilter).vm.$emit('update:range', {
       start_date: '2026-10-16',
       end_date: '2026-10-16',
     })
-    await wrapper.get('form').trigger('submit')
+    await clickStatusSegment(wrapper, '待处理')
     await flushPromises()
     let parameters = requests
       .filter((request) => request.pathname === '/api/v1/abnormal-events')
@@ -181,6 +188,8 @@ describe('异常页布局还原', () => {
     expect(parameters.get('handling_status')).toBe('pending')
     expect(parameters.get('start_date')).toBe('2026-10-16')
     expect(parameters.get('end_date')).toBe('2026-10-16')
+    expect(wrapper.get('.abnormal-applied-tags').text()).toContain('来源：系统级异常')
+    expect(wrapper.get('.abnormal-applied-tags').text()).toContain('状态：待处理')
 
     // 选择具体机器后只提交真实机器编号。
     await updateFilter(wrapper, 'select[aria-label="异常来源"]', '1')
@@ -214,6 +223,7 @@ describe('异常页布局还原', () => {
     expect(
       findSelect(wrapper, 'select[aria-label="异常来源"]').get('.el-select__placeholder').text(),
     ).toBe('全部异常')
+    expect(wrapper.get('.abnormal-filters .status-segment-btn.active').text()).toBe('全部')
   })
 
   it.each([null, ''])('空归属 %s 在列表和详情均显示系统级并保留原始机器 ID', async (machineId) => {
@@ -235,20 +245,20 @@ describe('异常页布局还原', () => {
     expect(getDescription(wrapper.get('[role="dialog"]'), '机器 ID').text()).toBe('--')
   })
 
-  it('异常事件三个查询条件均有可见标签', async () => {
+  it('异常事件顶部展示快捷状态分段与核心筛选标签', async () => {
     const wrapper = mountPage()
     await flushPromises()
+    expect(
+      wrapper.findAll('.abnormal-filters .status-segment-btn').map((button) => button.text()),
+    ).toEqual(['全部', '待处理', '已处理'])
+    expect(wrapper.get('.abnormal-filters .status-segment-btn.active').text()).toBe('全部')
     const labels = wrapper
       .findAll('.abnormal-filters .el-form-item__label')
       .map((label) => label.text())
-    expect(labels).toEqual(['异常来源', '日期', '状态'])
+    expect(labels).toEqual(['异常来源', '日期'])
     const machineSelect = findSelect(wrapper, 'select[aria-label="异常来源"]')
-    const statusSelect = findSelect(wrapper, 'select[aria-label="处理状态"]')
-    // 不只检查选项存在，还确认下拉框实际显示的文字。
     expect(machineSelect.props('modelValue')).toBe('__all__')
-    expect(statusSelect.props('modelValue')).toBe('__all__')
     expect(machineSelect.get('.el-select__placeholder').text()).toBe('全部异常')
-    expect(statusSelect.get('.el-select__placeholder').text()).toBe('全部状态')
     const listRequest = requests.find((request) => request.pathname === '/api/v1/abnormal-events')!
     expect(listRequest.searchParams.has('machine_id')).toBe(false)
     expect(listRequest.searchParams.has('handling_status')).toBe(false)
@@ -258,10 +268,10 @@ describe('异常页布局还原', () => {
     const wrapper = mountPage()
     await flushPromises()
     await updateFilter(wrapper, 'select[aria-label="异常来源"]', '1')
-    await updateFilter(wrapper, 'select[aria-label="处理状态"]', 'pending')
+    await clickStatusSegment(wrapper, '待处理')
+    await flushPromises()
     await updateFilter(wrapper, 'select[aria-label="异常来源"]', '__all__')
-    await updateFilter(wrapper, 'select[aria-label="处理状态"]', '__all__')
-    await wrapper.get('form').trigger('submit')
+    await clickStatusSegment(wrapper, '全部')
     await flushPromises()
 
     const listRequest = requests
@@ -272,9 +282,7 @@ describe('异常页布局还原', () => {
     expect(
       findSelect(wrapper, 'select[aria-label="异常来源"]').get('.el-select__placeholder').text(),
     ).toBe('全部异常')
-    expect(
-      findSelect(wrapper, 'select[aria-label="处理状态"]').get('.el-select__placeholder').text(),
-    ).toBe('全部状态')
+    expect(wrapper.get('.abnormal-filters .status-segment-btn.active').text()).toBe('全部')
   })
 
   it('翻页后序号连续，加载期间保留当前事件的序号', async () => {
@@ -431,8 +439,7 @@ describe('异常页布局还原', () => {
       url.pathname === '/api/v1/abnormal-events'
         ? new Response(JSON.stringify({ success: false, message: '查询失败' }), { status: 503 })
         : defaultRespond(url)
-    await updateFilter(wrapper, 'select[aria-label="处理状态"]', 'pending')
-    await wrapper.get('form').trigger('submit')
+    await clickStatusSegment(wrapper, '待处理')
     await flushPromises()
     expect(wrapper.findAll('th')).toHaveLength(6)
     expect(wrapper.find('.el-table__empty-block').exists()).toBe(true)

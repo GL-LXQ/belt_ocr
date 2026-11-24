@@ -5,7 +5,6 @@ import type { DropdownInstance } from 'element-plus'
 import {
   ArrowDown,
   Calendar,
-  CircleCheck,
   CopyDocument,
   Cpu,
   Document,
@@ -48,12 +47,12 @@ const sourceSelectValue = computed({
       value === ALL_FILTER_OPTION || value === SYSTEM_FILTER_OPTION ? '' : value
   },
 })
-const handlingSelectValue = computed({
-  get: () => filters.value.handling_status || ALL_FILTER_OPTION,
-  set: (value: AbnormalHandlingStatus | typeof ALL_FILTER_OPTION) => {
-    filters.value.handling_status = value === ALL_FILTER_OPTION ? '' : value
-  },
-})
+const handlingSegments = [
+  { value: '', label: '全部', tone: 'all' },
+  { value: AbnormalHandlingStatus.PENDING, label: '待处理', tone: 'pending' },
+  { value: AbnormalHandlingStatus.HANDLED, label: '已处理', tone: 'handled' },
+] as const
+
 const applied = ref(empty())
 const machines = ref<string[]>([])
 const page = ref(1)
@@ -209,6 +208,57 @@ function search() {
   page.value = 1
   void load()
 }
+/**
+ * 快捷切换处理状态并立即按当前筛选重新查询。
+ * Args: status: 目标处理状态（空字符串代表全部）。
+ * Returns: 无；更新状态筛选并发起第一页查询。
+ */
+function selectHandlingStatus(status: AbnormalHandlingStatus | '') {
+  filters.value = {
+    ...filters.value,
+    handling_status: status,
+  }
+  search()
+}
+
+// 整理已生效的来源、状态与日期条件标签，支持单条快速清除。
+const appliedFilterTags = computed(() => {
+  const tags: { key: string; label: string }[] = []
+  if (applied.value.system_only) {
+    tags.push({ key: 'source', label: '来源：系统级异常' })
+  } else if (applied.value.machine_id) {
+    tags.push({ key: 'source', label: `来源：${formatEventSource(applied.value.machine_id)}` })
+  }
+  if (applied.value.handling_status) {
+    const label =
+      applied.value.handling_status === AbnormalHandlingStatus.PENDING ? '待处理' : '已处理'
+    tags.push({ key: 'handling', label: `状态：${label}` })
+  }
+  if (applied.value.start_date || applied.value.end_date) {
+    tags.push({
+      key: 'date',
+      label: `日期：${applied.value.start_date || '开始'} 至 ${applied.value.end_date || '结束'}`,
+    })
+  }
+  return tags
+})
+
+// 移除单条已生效筛选条件并立即重新查询。
+function removeAppliedFilter(key: string) {
+  const nextFilters = { ...applied.value }
+  if (key === 'source') {
+    nextFilters.machine_id = ''
+    nextFilters.system_only = ''
+  } else if (key === 'handling') {
+    nextFilters.handling_status = ''
+  } else if (key === 'date') {
+    nextFilters.start_date = ''
+    nextFilters.end_date = ''
+  }
+  filters.value = nextFilters
+  search()
+}
+
 /**
  * 清空异常筛选并重新查询。
  * Args: 无。
@@ -465,64 +515,106 @@ watch(
 <template>
   <div class="page-stack table-page abnormal-page">
     <section class="table-page-shell">
-      <ElForm class="filter-panel record-filters abnormal-filters" @submit.prevent="search">
-      <div class="filter-primary">
-        <div class="filter-conditions">
-          <ElFormItem :class="{ 'filter-active': Boolean(filters.machine_id || filters.system_only) }">
-            <template #label><span class="filter-label"><ElIcon><Cpu /></ElIcon>异常来源</span></template>
-            <ElSelect v-model="sourceSelectValue" aria-label="异常来源">
-              <ElOption :value="ALL_FILTER_OPTION" label="全部异常" />
-              <ElOption :value="SYSTEM_FILTER_OPTION" label="系统级异常" />
-              <ElOption
-                v-for="machine in machineOptions"
-                :key="machine"
-                :value="machine"
-                :label="machineNames[machine] || machine"
+      <ElForm
+        class="filter-panel record-filters mist-filters-shell abnormal-filters"
+        @submit.prevent="search"
+      >
+        <div class="mist-filter-primary">
+          <!-- 左侧快捷状态分段，点击一键按处理状态筛选。 -->
+          <div class="status-segment" role="group" aria-label="处理状态">
+            <button
+              v-for="item in handlingSegments"
+              :key="item.value || 'all'"
+              type="button"
+              class="status-segment-btn"
+              :class="[`tone-${item.tone}`, { active: filters.handling_status === item.value }]"
+              :aria-pressed="filters.handling_status === item.value"
+              :disabled="loading"
+              @click="selectHandlingStatus(item.value)"
+            >
+              <span v-if="item.value" class="status-segment-dot" aria-hidden="true" />
+              <span>{{ item.label }}</span>
+            </button>
+          </div>
+
+          <!-- 中部核心筛选：异常来源与日期范围。 -->
+          <div class="mist-core-filters">
+            <ElFormItem
+              class="mist-inline-item"
+              :class="{ 'filter-active': Boolean(filters.machine_id || filters.system_only) }"
+            >
+              <template #label>
+                <span class="filter-label">
+                  <ElIcon><Cpu /></ElIcon>异常来源
+                </span>
+              </template>
+              <ElSelect v-model="sourceSelectValue" aria-label="异常来源">
+                <ElOption :value="ALL_FILTER_OPTION" label="全部异常" />
+                <ElOption :value="SYSTEM_FILTER_OPTION" label="系统级异常" />
+                <ElOption
+                  v-for="machine in machineOptions"
+                  :key="machine"
+                  :value="machine"
+                  :label="machineNames[machine] || machine"
+                />
+              </ElSelect>
+            </ElFormItem>
+
+            <ElFormItem
+              class="mist-inline-item filter-date"
+              :class="{ 'filter-active': Boolean(filters.start_date || filters.end_date) }"
+            >
+              <template #label>
+                <span class="filter-label">
+                  <ElIcon><Calendar /></ElIcon>日期
+                </span>
+              </template>
+              <DateRangeFilter
+                :start-date="filters.start_date"
+                :end-date="filters.end_date"
+                @update:range="filters = { ...filters, ...$event }"
               />
-            </ElSelect>
-          </ElFormItem>
-          <ElFormItem
-            class="filter-date"
-            :class="{ 'filter-active': Boolean(filters.start_date || filters.end_date) }"
-          >
-            <template #label
-              ><span class="filter-label"><ElIcon><Calendar /></ElIcon>日期</span></template
+            </ElFormItem>
+          </div>
+
+          <!-- 右侧重置与主查询按钮。 -->
+          <div class="filter-actions mist-filter-actions">
+            <ElButton class="mist-reset-btn" @click="reset">
+              <ElIcon aria-hidden="true"><Refresh /></ElIcon>
+              重置
+            </ElButton>
+            <ElButton
+              type="primary"
+              native-type="submit"
+              class="mist-search-btn"
+              :icon="Search"
+              :loading="loading"
+              :aria-busy="loading"
+              :aria-label="loading ? '正在查询' : '查询'"
             >
-            <DateRangeFilter
-              :start-date="filters.start_date"
-              :end-date="filters.end_date"
-              @update:range="filters = { ...filters, ...$event }"
-            />
-          </ElFormItem>
-          <ElFormItem
-            :class="{ 'filter-active': Boolean(filters.handling_status) }"
-          >
-            <template #label
-              ><span class="filter-label"><ElIcon><CircleCheck /></ElIcon>状态</span></template
-            >
-            <ElSelect v-model="handlingSelectValue" aria-label="处理状态">
-              <ElOption :value="ALL_FILTER_OPTION" label="全部状态" />
-              <ElOption :value="AbnormalHandlingStatus.PENDING" label="待处理" />
-              <ElOption :value="AbnormalHandlingStatus.HANDLED" label="已处理" />
-            </ElSelect>
-          </ElFormItem>
+              查询
+            </ElButton>
+          </div>
         </div>
-        <div class="filter-actions">
-          <ElButton @click="reset">
-            <ElIcon aria-hidden="true"><Refresh /></ElIcon>
-            重置
-          </ElButton>
-          <ElButton
-            native-type="submit"
-            :icon="Search"
-            :loading="loading"
-            :aria-busy="loading"
-            :aria-label="loading ? '正在查询' : '查询'"
-            >查询</ElButton
+
+        <div
+          v-if="appliedFilterTags.length"
+          class="applied-filter-tags abnormal-applied-tags"
+          aria-label="已应用筛选条件"
+        >
+          <span class="applied-filter-title">已应用</span>
+          <ElTag
+            v-for="tag in appliedFilterTags"
+            :key="tag.key"
+            size="small"
+            closable
+            effect="plain"
+            @close="removeAppliedFilter(tag.key)"
           >
+            {{ tag.label }}
+          </ElTag>
         </div>
-      </div>
-    </ElForm>
+      </ElForm>
     <ElAlert
       v-if="handlingError"
       class="abnormal-handling-error"
@@ -874,6 +966,11 @@ watch(
 </template>
 
 <style scoped>
+/* 与历史记录页统一的雾灰实验室卡片边框与圆角。 */
+.abnormal-events-panel {
+  border-color: var(--mist-border);
+  border-radius: 10px;
+}
 /* 详情正文保留长标识和原始堆栈。 */
 .abnormal-detail-reason {
   margin-bottom: 18px;

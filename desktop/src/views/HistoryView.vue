@@ -449,7 +449,7 @@ const appliedFilterTags = computed(() => {
     })
   }
   if (applied.value.text_match_mode !== 'contains') {
-    tags.push({ key: 'match-mode', label: '匹配：整行相等' })
+    tags.push({ key: 'match-mode', label: '匹配：精确' })
   }
   return tags
 })

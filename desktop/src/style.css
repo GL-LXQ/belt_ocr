@@ -758,6 +758,221 @@ code,
   background: #f6f8fb;
   border: 0;
 }
+/* 雾灰实验室单行紧凑筛选栏，供历史记录与异常事件页共享。 */
+.table-page-shell > .filter-panel.mist-filters-shell,
+.mist-filters-shell {
+  --el-component-size: 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--mist-surface);
+  border: 1px solid var(--mist-border);
+  border-radius: 10px;
+  box-shadow: 0 1px 4px rgb(31 52 84 / 4%);
+}
+.mist-filter-primary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.mist-filters-shell .status-segment {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--mist-surface-muted);
+  border: 1px solid var(--mist-border-soft);
+}
+.mist-filters-shell .status-segment-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color var(--motion-state) ease,
+    background-color var(--motion-state) ease,
+    border-color var(--motion-state) ease;
+}
+.mist-filters-shell .status-segment-btn:hover:not(:disabled) {
+  color: var(--el-text-color-primary);
+  background: rgb(255 255 255 / 60%);
+}
+.mist-filters-shell .status-segment-btn.active {
+  color: var(--el-text-color-primary);
+  font-weight: 600;
+  background: var(--mist-surface);
+  border-color: var(--mist-border);
+  box-shadow: 0 1px 2px rgb(31 52 84 / 6%);
+}
+.mist-filters-shell .status-segment-btn.tone-pending.active {
+  color: var(--el-color-warning-dark-2);
+  border-color: var(--el-color-warning-light-7);
+}
+.mist-filters-shell .status-segment-btn.tone-reviewed.active,
+.mist-filters-shell .status-segment-btn.tone-handled.active {
+  color: var(--el-color-primary-dark-2);
+  border-color: var(--el-color-primary-light-7);
+}
+.mist-filters-shell .status-segment-btn.tone-normal.active {
+  color: var(--el-color-success-dark-2);
+  border-color: var(--el-color-success-light-7);
+}
+.mist-filters-shell .status-segment-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+.mist-filters-shell .status-segment-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+}
+.mist-filters-shell .tone-pending .status-segment-dot {
+  background: var(--el-color-warning);
+}
+.mist-filters-shell .tone-reviewed .status-segment-dot,
+.mist-filters-shell .tone-handled .status-segment-dot {
+  background: var(--el-color-primary);
+}
+.mist-filters-shell .tone-normal .status-segment-dot {
+  background: var(--el-color-success);
+}
+.mist-core-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 320px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.mist-inline-item {
+  margin-bottom: 0;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 8px;
+  height: 32px;
+  border-radius: 7px;
+  border: 1px solid var(--mist-border-soft);
+  background: var(--mist-surface-subtle);
+  transition:
+    background-color var(--motion-state) ease,
+    border-color var(--motion-state) ease;
+}
+.mist-inline-item:hover {
+  border-color: var(--mist-border);
+  background: var(--mist-surface);
+}
+.mist-inline-item.filter-active {
+  background: var(--el-color-primary-light-9);
+  border-color: var(--el-color-primary-light-7);
+}
+.mist-inline-item .el-form-item__label {
+  width: auto;
+  height: 30px;
+  line-height: 30px;
+  padding: 0 6px 0 0;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.mist-inline-item.filter-active .el-form-item__label {
+  color: var(--el-color-primary);
+}
+.mist-inline-item .el-form-item__content {
+  line-height: 30px;
+}
+.mist-inline-item .el-select {
+  width: fit-content;
+  min-width: 92px;
+  max-width: 148px;
+}
+.mist-inline-item .el-select__wrapper {
+  min-height: 30px;
+  height: 30px;
+  padding: 0 2px;
+  background: transparent;
+  box-shadow: none;
+}
+.mist-inline-item .el-select__wrapper:hover,
+.mist-inline-item .el-select__wrapper.is-focused {
+  background: transparent;
+  box-shadow: none;
+}
+.mist-inline-item .date-range-trigger {
+  width: auto;
+  min-width: 92px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 2px;
+  background: transparent;
+  border: 0;
+  color: var(--el-text-color-primary);
+  font-size: 13px;
+}
+.mist-inline-item .date-range-trigger:hover {
+  background: transparent;
+}
+.mist-filter-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin-left: auto;
+}
+.mist-filter-actions > .el-button.mist-reset-btn {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 7px;
+  color: var(--el-text-color-regular);
+  border: 1px solid var(--mist-border);
+  background: var(--mist-surface);
+}
+.mist-filter-actions > .el-button.mist-reset-btn:hover,
+.mist-filter-actions > .el-button.mist-reset-btn:focus-visible {
+  color: var(--el-text-color-primary);
+  border: 1px solid var(--mist-border);
+  background: var(--mist-surface-subtle);
+}
+.mist-filter-actions > .el-button.mist-search-btn {
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 7px;
+  border: 1px solid var(--el-color-primary);
+  background: var(--el-color-primary);
+  color: var(--el-color-white);
+  font-weight: 500;
+}
+.mist-filter-actions > .el-button.mist-search-btn:hover,
+.mist-filter-actions > .el-button.mist-search-btn:focus-visible {
+  border: 1px solid var(--el-color-primary-dark-2);
+  background: var(--el-color-primary-dark-2);
+  color: var(--el-color-white);
+}
+.mist-filters-shell .applied-filter-tags {
+  padding: 6px 0 0;
+  border-top: 1px solid var(--mist-border-soft);
+}
+@container (min-width: 1120px) {
+  .mist-filter-primary,
+  .mist-core-filters {
+    flex-wrap: nowrap;
+  }
+}
 .additional-text-toolbar {
   display: flex;
   align-items: center;
