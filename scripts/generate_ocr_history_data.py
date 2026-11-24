@@ -377,7 +377,7 @@ def write_machines(connection: sqlite3.Connection, camera_region: tuple[int, int
         cursor = connection.execute(
             "INSERT INTO machine "
             "(machine_name, camera_serial, frequency_meter_serial, enabled, remark, "
-            "roi_x, roi_y, roi_width, roi_height, capture_schedule_json) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, '[]')",
+            "roi_x, roi_y, roi_width, roi_height) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)",
             (
                 machine_name,
                 camera_serial,

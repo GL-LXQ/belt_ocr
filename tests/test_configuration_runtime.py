@@ -1,4 +1,3 @@
-from tests.machine_schedule_helpers import save_machine_schedule
 import asyncio
 from dataclasses import replace
 from pathlib import Path
@@ -467,10 +466,7 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(
                     "roi_y": 100,
                     "roi_width": 640,
                     "roi_height": 400,
-                    "schedule": [{
-                        "after_ms": 0,
-                        "fps": 10,
-                    }],
+                    "capture_fps": 10.0,
                 }
                 for machine_number in (1, 2, 3)
             ]
@@ -507,8 +503,7 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(
         assert machine_config.camera_exposure_time_us == 80.0
         assert machine_config.camera_gain == 0.0
         assert machine_config.camera_region == (machine_number * 4, 100, 640, 400)
-        assert machine_config.capture_schedule[0].after_ms == 0
-        assert machine_config.capture_schedule[0].fps == 10
+        assert machine_config.capture_fps == 10
 
     # 三个采集对象都接收公共停止模式、目标帧数和超时上限。
     expected_camera_parameters = {
@@ -533,17 +528,10 @@ def test_system_runtime_passes_modbus_and_camera_roi_parameters(tmp_path: Path, 
     configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
     configuration = load_config(tmp_path)
 
-    # 启动设备前使用本机已保存的合法时间表。
+    # 启动设备前保存本机固定帧率。
     initialize_database_schema(configuration.database_path)
     machine_repo = MachineRepo(configuration.database_path)
-    machine_id = machine_repo.insert("测试机器", "CAM1", "FREQ1")
-    save_machine_schedule(machine_repo, machine_id, [
-        {
-            "after_ms": 0,
-            "fps": 100,
-            "exposure_time_us": 80,
-        },
-    ])
+    machine_repo.insert("测试机器", "CAM1", "FREQ1", capture_fps=100)
     captured_client_arguments = {}
     captured_read_arguments = {}
 

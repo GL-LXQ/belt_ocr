@@ -39,7 +39,6 @@ const DialogHarness = defineComponent({
 const mountedPages: VueWrapper[] = []
 const requests: { url: URL; options: RequestInit }[] = []
 let respond: (url: URL, options: RequestInit) => Response | Promise<Response>
-let machineEditorRequests = false
 const observeCallbacks: (() => void)[] = []
 
 /**
@@ -178,7 +177,7 @@ function createDeferredResponse() {
 }
 
 const machine: Machine = {
-  schedule: [{ after_ms: 0, fps: 10 }],
+  capture_fps: 10,
   id: 1,
   machine_name: '一号机',
   camera_serial: 'CAM-1',
@@ -216,7 +215,6 @@ beforeEach(() => {
   runtimeError.value = ''
   connection.value = 'connected'
   requests.length = 0
-  machineEditorRequests = false
   observeCallbacks.length = 0
 
   // 为机器列表和证据查询提供默认响应，并记录实际请求。
@@ -251,8 +249,6 @@ beforeEach(() => {
         return Promise.resolve(
           createResponse({ roi_x: 0, roi_y: 436, roi_width: 1280, roi_height: 192 }),
         )
-      if (machineEditorRequests && url.pathname === '/api/v1/configuration')
-        return Promise.resolve(createResponse({ settings }))
       return Promise.resolve(respond(url, options))
     }),
   )
@@ -784,9 +780,6 @@ describe('历史页面延迟读取与缓存', () => {
 })
 
 describe('机器页面工作流', () => {
-  beforeEach(() => {
-    machineEditorRequests = true
-  })
   it('快捷切换启用状态仅提交已保存配置，并同步草稿中的启用字段', async () => {
     let savedMachine = { ...machine }
     respond = (url, options) => {
@@ -923,7 +916,7 @@ describe('机器页面工作流', () => {
       '相机序列号',
       '频率仪序列号',
       '识别区域',
-      '拍摄时间表',
+      '固定帧率',
       '更新时间',
       '启用状态',
       '操作',
@@ -959,7 +952,7 @@ describe('机器页面工作流', () => {
     ).toEqual(['稍后继续', '保存机器'])
   })
 
-  it('监测占用时统一禁止编辑机器信息、时间表、新增和移除', async () => {
+  it('监测占用时统一禁止编辑机器信息、固定帧率、新增和移除', async () => {
     respond = () => createResponse({ machines: [machine] })
     const wrapper = mountPage(MachinesView)
     await flushPromises()
@@ -1025,7 +1018,7 @@ describe('机器页面工作流', () => {
     await fields[1].setValue('CAM-2')
     await fields[2].setValue('FREQ-2')
     await wrapper.get('textarea').setValue('新生产线')
-    await wrapper.get('[aria-label="第1档帧率"]').setValue('10')
+    await wrapper.get('[aria-label="固定帧率"]').setValue('10')
     await getButton(wrapper, '稍后继续').trigger('click')
     await getButton(wrapper, '添加机器').trigger('click')
     await flushPromises()
@@ -1043,7 +1036,7 @@ describe('机器页面工作流', () => {
       roi_y: 436,
       roi_width: 1280,
       roi_height: 192,
-      schedule: [{ after_ms: 0, fps: 10 }],
+      capture_fps: 10,
     })
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('机器已添加')

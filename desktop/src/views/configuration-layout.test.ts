@@ -34,7 +34,7 @@ const settings: Configuration = {
 }
 const machines: Machine[] = [
   {
-    schedule: [{ after_ms: 0, fps: 10 }],
+    capture_fps: 10,
     id: 1,
     machine_name: '一号机 · 连续生产线采集位置',
     camera_serial: 'CAM-1',
@@ -47,7 +47,7 @@ const machines: Machine[] = [
     remark: '',
   },
   {
-    schedule: [{ after_ms: 0, fps: 10 }],
+    capture_fps: 10,
     id: 2,
     machine_name: '二号机',
     camera_serial: 'CAM-2',

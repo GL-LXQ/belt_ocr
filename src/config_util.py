@@ -6,7 +6,6 @@ from pathlib import Path
 
 import yaml
 from src.exceptions import ConfigurationValidationError
-from src.capture_schedule import CaptureScheduleStep
 
 
 DEFAULT_QUALIFIED_FRAME_COUNT = 24
@@ -156,7 +155,7 @@ class MachineConfig:
     camera_line_source: str | None = None  # 相机线路信号源
     camera_strobe_enabled: bool | None = None  # 是否启用相机频闪输出
     camera_region: tuple[int, int, int, int] = DEFAULT_CAMERA_REGION  # 本机数据库区域的运行快照
-    capture_schedule: tuple[CaptureScheduleStep, ...] = ()  # 本次监测共用的不可变拍摄时间表
+    capture_fps: float | None = None  # 本机本次监测使用的固定帧率
 
 
 @dataclass(frozen=True)

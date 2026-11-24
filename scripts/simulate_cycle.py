@@ -33,7 +33,6 @@ from src.service.cycle_record_service import CycleRecordService
 from src.service.machine_service import MachineService
 from src.text_recognizer import TextRecognizer
 from src.async_utils import run_blocking_operation
-from src.capture_schedule import CaptureScheduleStep
 
 
 def load_camera_frames(
@@ -128,39 +127,16 @@ class SimulatedCameraSdk:
         """
         pass
 
-    def prepare_capture_schedule(self, schedule: tuple[CaptureScheduleStep, ...]) -> dict[str, float]:
-        """接收首档配置，模拟送帧不按该帧率计时。
+    def prepare_capture_fps(self, target_fps: float) -> float:
+        """接收固定帧率配置，模拟送帧不按该帧率计时。
 
         Args:
-            schedule: 本次监测的不可变时间表。
+            target_fps: 本轮的固定目标帧率。
 
         Returns:
-            首档目标帧率。
+            本轮目标帧率。
         """
-        return {
-            "fps": schedule[0].fps,
-        }
-
-    def apply_capture_step(
-        self,
-        step: CaptureScheduleStep,
-        previous_step: CaptureScheduleStep | None = None,
-        *,
-        step_number: int,
-    ) -> dict[str, float]:
-        """回传切档目标值，模拟送帧速度保持不变。
-
-        Args:
-            step: 本档目标参数。
-            previous_step: 上一档参数。
-            step_number: 本档编号。
-
-        Returns:
-            本档目标帧率。
-        """
-        return {
-            "fps": step.fps,
-        }
+        return target_fps
 
     def read_frame(
         self, stop_requested: threading.Event, timeout_ms: int
@@ -277,7 +253,7 @@ async def run_cycle_simulation(scenario: str, *, input_is_roi: bool = False) -> 
                 machine_row["roi_width"],
                 machine_row["roi_height"],
             ),
-            capture_schedule=MachineService.parse_machine_capture_schedule(machine_row),
+            capture_fps=MachineService.get_machine_capture_fps(machine_row),
         )
         frames = load_camera_frames(
             image_directory,
@@ -365,7 +341,7 @@ async def run_cycle_simulation(scenario: str, *, input_is_roi: bool = False) -> 
         # 为本次单机模拟创建采集专用线程池。
         capture_executor = ThreadPoolExecutor(max_workers=1)
 
-        # 模拟相机按图片顺序送帧，不按时间表改变送帧速度。
+        # 模拟相机按图片顺序送帧。
         camera = Camera(
             machine_id=machine_config.machine_id,
             machine_name=machine_config.machine_name,

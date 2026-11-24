@@ -5,8 +5,8 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from src.capture_fps import validate_capture_fps
 from src.config_util import DEFAULT_CAMERA_REGION
-from src.capture_schedule import clean_capture_schedule_json
 
 
 MACHINE_CONFIGURATION_COLUMNS = {
@@ -14,8 +14,32 @@ MACHINE_CONFIGURATION_COLUMNS = {
     "roi_y": "INTEGER NOT NULL DEFAULT 436 CHECK (roi_y >= 0)",
     "roi_width": "INTEGER NOT NULL DEFAULT 1280 CHECK (roi_width > 0)",
     "roi_height": "INTEGER NOT NULL DEFAULT 192 CHECK (roi_height > 0)",
-    "capture_schedule_json": "TEXT NOT NULL DEFAULT '[]'",
+    "capture_fps": "REAL CHECK (capture_fps > 0)",
 }
+
+
+def read_legacy_capture_fps(schedule_json: str | None) -> float | None:
+    """从旧时间表的首档读取有效的零毫秒帧率。"""
+    if schedule_json is None:
+        return None
+
+    # 读取旧数组并定位首档。
+    try:
+        schedule = json.loads(schedule_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(schedule, list) or not schedule or not isinstance(schedule[0], dict):
+        return None
+
+    # 校验首档时间和帧率。
+    first_step = schedule[0]
+    start_time = first_step.get("after_ms")
+    if type(start_time) is not int or start_time != 0:
+        return None
+    try:
+        return validate_capture_fps(first_step.get("fps"))
+    except ValueError:
+        return None
 
 
 class MachineRepo:
@@ -42,7 +66,7 @@ class MachineRepo:
         remark: str | None = None,
         *,
         camera_region: tuple[int, int, int, int] = DEFAULT_CAMERA_REGION,
-        schedule: list[dict] | None = None,
+        capture_fps: float | None = None,
     ) -> int:
         """插入一台机器的信息并返回自增主键。
 
@@ -53,22 +77,19 @@ class MachineRepo:
             enabled: 是否启用，默认启用。
             remark: 机器备注，默认无备注。
             camera_region: 已校验的本机 X、Y、宽、高。
-            schedule: 已校验的时间表；省略时保存空数组。
+            capture_fps: 已校验的固定帧率；省略时保存为空。
 
         Returns:
             返回示例：
                 1  # 新增机器记录的数据库自增主键
         """
-        # 将时间表编码为 JSON，缺省时保持未配置状态。
-        schedule_json = json.dumps(schedule if schedule is not None else [], ensure_ascii=False, allow_nan=False)
-
-        # 在一条语句中插入机器信息、区域和时间表。
+        # 在一条语句中插入机器信息、区域和帧率。
         with closing(sqlite3.connect(self.database_path, timeout=1)) as connection, connection:
             cursor = connection.execute(
                 "INSERT INTO machine "
                 "(machine_name, camera_serial, frequency_meter_serial, enabled, remark, "
-                "roi_x, roi_y, roi_width, roi_height, capture_schedule_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (machine_name, camera_serial, frequency_meter_serial, enabled, remark, *camera_region, schedule_json),
+                "roi_x, roi_y, roi_width, roi_height, capture_fps) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (machine_name, camera_serial, frequency_meter_serial, enabled, remark, *camera_region, capture_fps),
             )
 
             # 返回新增机器的编号。
@@ -143,7 +164,7 @@ class MachineRepo:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
                 "SELECT id, machine_name, camera_serial, frequency_meter_serial, "
-                "enabled, created_at, updated_at, remark, roi_x, roi_y, roi_width, roi_height, capture_schedule_json "
+                "enabled, created_at, updated_at, remark, roi_x, roi_y, roi_width, roi_height, capture_fps "
                 "FROM machine "
                 "WHERE is_deleted = 0 ORDER BY id"
             ).fetchall()
@@ -154,7 +175,6 @@ class MachineRepo:
             machine = dict(row)
             machine["enabled"] = bool(machine["enabled"])
             machine["remark"] = machine["remark"] or ""
-            machine["schedule"] = json.loads(clean_capture_schedule_json(machine.pop("capture_schedule_json")))
             machines.append(machine)
         return machines
 
@@ -190,7 +210,7 @@ class MachineRepo:
         remark: str | None,
         *,
         camera_region: tuple[int, int, int, int] | None = None,
-        schedule: list[dict] | None = None,
+        capture_fps: float | None = None,
     ) -> int:
         """按编号更新机器信息并返回受影响行数。
 
@@ -202,7 +222,7 @@ class MachineRepo:
             enabled: 修改后的启用状态。
             remark: 修改后的备注，无备注时为 None。
             camera_region: 本机区域；未提交时保留数据库中的区域。
-            schedule: 完整时间表；未提交时保留该机器已有时间表。
+            capture_fps: 单机固定帧率；未提交时保留该机器已有值。
 
         Returns:
             返回示例：
@@ -215,10 +235,10 @@ class MachineRepo:
             assignments += ", roi_x = ?, roi_y = ?, roi_width = ?, roi_height = ?"
             values += camera_region
 
-        # 只在提交时间表时替换该机器已有的档位。
-        if schedule is not None:
-            assignments += ", capture_schedule_json = ?"
-            values += (json.dumps(schedule, ensure_ascii=False, allow_nan=False),)
+        # 只在提交帧率时替换该机器已有的帧率。
+        if capture_fps is not None:
+            assignments += ", capture_fps = ?"
+            values += (capture_fps,)
 
         # 一次更新本机字段并显式刷新修改时间。
         with closing(sqlite3.connect(self.database_path, timeout=1)) as connection, connection:
@@ -251,51 +271,41 @@ class MachineRepo:
             return cursor.rowcount
 
     @staticmethod
-    def migrate_capture_schedules(connection: sqlite3.Connection) -> None:
-        """在初始化事务中迁移旧时间表，核对完成后删除旧表。
+    def migrate_capture_fps(connection: sqlite3.Connection, existing_columns: set[str]) -> None:
+        """将两种旧时间表的首档迁移到固定帧率字段。
 
         Args:
             connection: 已持有写锁的初始化事务连接。
+            existing_columns: 初始化前机器表已有的配置字段。
 
         Returns:
-            无返回值；存在孤立记录或新旧配置冲突时抛出错误并回滚。
+            无返回值；保留原时间表和已配置的固定帧率。
         """
-        # 已移除旧表的数据库无需再次迁移。
+        # 检查该数据库曾使用的两种时间表存储结构。
+        has_schedule_column = "capture_schedule_json" in existing_columns
         legacy_table = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'machine_frame_rate_schedule'"
         ).fetchone()
-        if legacy_table is None:
+        if not has_schedule_column and legacy_table is None:
             return
 
-        # 读取旧时间表及对应机器的现有配置。
-        legacy_rows = connection.execute(
-            "SELECT legacy.machine_id, legacy.steps_json, machine.capture_schedule_json "
-            "FROM machine_frame_rate_schedule AS legacy LEFT JOIN machine ON machine.id = legacy.machine_id"
+        # 同时读取未配置帧率机器的旧列和旧表记录。
+        schedule_column = "machine.capture_schedule_json" if has_schedule_column else "NULL"
+        legacy_column = "legacy.steps_json" if legacy_table is not None else "NULL"
+        legacy_join = (
+            "LEFT JOIN machine_frame_rate_schedule AS legacy ON machine.id = legacy.machine_id"
+            if legacy_table is not None else ""
+        )
+        machine_rows = connection.execute(
+            f"SELECT machine.id, {schedule_column}, {legacy_column} "
+            f"FROM machine {legacy_join} WHERE machine.capture_fps IS NULL"
         ).fetchall()
-        for machine_id, legacy_json, current_json in legacy_rows:
-            # 清洗合法旧档位中的历史曝光字段。
-            cleaned_json = clean_capture_schedule_json(legacy_json)
-            current_cleaned_json = None if current_json is None else clean_capture_schedule_json(current_json)
 
-            # 检查旧记录是否孤立，以及新旧时间表是否冲突。
-            if current_cleaned_json not in ("[]", cleaned_json):
-                raise RuntimeError(f"机器 {machine_id} 的新旧拍摄时间表无法合并，数据库迁移已回滚。")
-
-            # 保存清洗结果，保留原机器字段和修改时间。
-            connection.execute(
-                "UPDATE machine SET capture_schedule_json = ? WHERE id = ?",
-                (cleaned_json, machine_id),
-            )
-
-            # 核对该机器实际保存的 JSON 文本。
-            saved_json = connection.execute(
-                "SELECT capture_schedule_json FROM machine WHERE id = ?", (machine_id,)
-            ).fetchone()[0]
-            if saved_json != cleaned_json:
-                raise RuntimeError(f"机器 {machine_id} 的拍摄时间表迁移核对失败，数据库迁移已回滚。")
-
-        # 删除已经完整迁移的旧时间表。
-        connection.execute("DROP TABLE machine_frame_rate_schedule")
+        # 依次尝试机器表和旧独立表中的首档，保留机器原修改时间。
+        for machine_id, schedule_json, legacy_json in machine_rows:
+            capture_fps = read_legacy_capture_fps(schedule_json) or read_legacy_capture_fps(legacy_json)
+            if capture_fps is not None:
+                connection.execute("UPDATE machine SET capture_fps = ? WHERE id = ?", (capture_fps, machine_id))
 
     @staticmethod
     def create_table(connection: sqlite3.Connection) -> None:
@@ -333,8 +343,8 @@ class MachineRepo:
             if name not in existing_columns:
                 connection.execute(f"ALTER TABLE machine ADD COLUMN {name} {definition}")
 
-        # 将旧时间表合入机器记录，未配置的机器保留空数组。
-        MachineRepo.migrate_capture_schedules(connection)
+        # 为有旧配置的机器迁移首档帧率。
+        MachineRepo.migrate_capture_fps(connection, existing_columns)
 
         # 机器名称、相机和频率仪序列号只在未删除记录中保持唯一。
         connection.execute(

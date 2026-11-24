@@ -52,14 +52,14 @@ class MachineInput(BaseModel):
     roi_y: int | None = Field(default=None, strict=True)
     roi_width: int | None = Field(default=None, strict=True)
     roi_height: int | None = Field(default=None, strict=True)
-    schedule: list[dict[str, JsonValue]] | None = None
+    capture_fps: float | None = Field(default=None, strict=True)
 
-    @field_validator("schedule")
+    @field_validator("capture_fps")
     @classmethod
-    def validate_schedule_presence(cls, value: list[dict[str, JsonValue]] | None) -> list[dict[str, JsonValue]]:
-        """拒绝显式提交空值，省略时间表时保留原配置。"""
+    def validate_capture_fps_presence(cls, value: float | None) -> float:
+        """拒绝显式提交空值，省略帧率时保留原配置。"""
         if value is None:
-            raise ValueError("拍摄时间表不能为 null。")
+            raise ValueError("固定帧率不能为 null。")
         return value
 
 
@@ -127,7 +127,7 @@ class RuntimeMachine(BaseModel):
     roi_y: int = 436
     roi_width: int = 1280
     roi_height: int = 192
-    schedule: list[dict[str, JsonValue]] = Field(default_factory=list)
+    capture_fps: float | None = None
     remark: str = ""
     created_at: str | None = None
     updated_at: str | None = None

@@ -1,7 +1,5 @@
 """验证 START 直接采集、事件并发处理和停止时的资源回收。"""
 
-from tests.machine_schedule_helpers import save_machine_schedule
-
 import asyncio
 import logging
 import threading
@@ -56,15 +54,12 @@ async def capture_runtime(tmp_path, monkeypatch):
 
     # 登记三台机器，建立本次监测共用的采集线程池。
     for machine_number in range(1, 4):
-        machine_id = runtime.database.machine_repo.insert(
+        runtime.database.machine_repo.insert(
             f"测试机器{machine_number}",
             f"CAM{machine_number}",
             f"FREQ{machine_number}",
+            capture_fps=100,
         )
-        save_machine_schedule(runtime.database.machine_repo, machine_id, [{
-            "after_ms": 0,
-            "fps": 100,
-        }])
     runtime.initialize_machines()
 
     # 相机持续读取空帧，收到停止信号后退出。
@@ -85,10 +80,7 @@ async def capture_runtime(tmp_path, monkeypatch):
             start_grabbing=Mock(side_effect=capture_started.set),
             read_frame=Mock(side_effect=read_frame),
             stop_grabbing=Mock(),
-            prepare_capture_schedule=Mock(return_value={
-                "fps": 100.0,
-            }),
-            apply_capture_step=Mock(),
+            prepare_capture_fps=Mock(return_value=100.0),
         )
         machine.initialized = True
 

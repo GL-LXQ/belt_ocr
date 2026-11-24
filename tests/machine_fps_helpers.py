@@ -1,4 +1,4 @@
-"""通过机器增改流程准备和读取时间表测试数据。"""
+"""通过机器增改流程准备和读取固定帧率测试数据。"""
 
 from src.exceptions import MachineServiceError
 from src.repo.machine_repo import MachineRepo
@@ -14,8 +14,8 @@ def read_machine(store: MachineService | MachineRepo, machine_id: int) -> dict:
     raise MachineServiceError("机器不存在或已删除。")
 
 
-def save_machine_schedule(store: MachineService | MachineRepo, machine_id: int, schedule: list[dict]) -> dict:
-    """使用完整机器更新准备时间表，仓储输入保留原始测试数据。"""
+def save_machine_fps(store: MachineService | MachineRepo, machine_id: int, capture_fps: float) -> dict:
+    """保存指定测试机器的固定帧率。"""
     machine = read_machine(store, machine_id)
     update_machine = store.update_machine if isinstance(store, MachineService) else store.update
     update_machine(
@@ -25,6 +25,6 @@ def save_machine_schedule(store: MachineService | MachineRepo, machine_id: int, 
         machine["frequency_meter_serial"],
         machine["enabled"],
         machine["remark"],
-        schedule=schedule,
+        capture_fps=capture_fps,
     )
     return read_machine(store, machine_id)

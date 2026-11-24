@@ -31,7 +31,7 @@ const DialogHarness = defineComponent({
 })
 const mountedPages: VueWrapper[] = []
 const machine: Machine = {
-  schedule: [{ after_ms: 0, fps: 10 }],
+  capture_fps: 10,
   id: 1,
   machine_name: '一号机',
   camera_serial: 'CAM-1',
@@ -382,7 +382,7 @@ describe('保存后的读取生命周期', () => {
     await flushPromises()
     await getButton(wrapper, '添加机器').trigger('click')
     await flushPromises()
-    await wrapper.get('[aria-label="第1档帧率"]').setValue('10')
+    await wrapper.get('[aria-label="固定帧率"]').setValue('10')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(vi.mocked(api).mock.calls.some(([, options]) => options?.method === 'POST')).toBe(true)

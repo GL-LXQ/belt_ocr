@@ -35,7 +35,7 @@ const RoutedHarness = defineComponent({
 const wrappers: VueWrapper[] = []
 const requests: { url: URL; options: RequestInit }[] = []
 const machine: Machine = {
-  schedule: [{ after_ms: 0, fps: 10 }],
+  capture_fps: 10,
   id: 1,
   machine_name: '一号皮带机',
   camera_serial: 'CAM-1',

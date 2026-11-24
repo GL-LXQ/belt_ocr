@@ -261,7 +261,7 @@ class SystemRuntime:
                     machine_row["roi_width"],
                     machine_row["roi_height"],
                 ),
-                capture_schedule=self.machine_service.parse_machine_capture_schedule(machine_row),
+                capture_fps=self.machine_service.get_machine_capture_fps(machine_row),
                 camera_pixel_format=self.config.camera_pixel_format,
                 camera_exposure_time_us=self.config.camera_exposure_time_us,
                 camera_gain=self.config.camera_gain,
@@ -421,8 +421,8 @@ class SystemRuntime:
                 else f"增益{self.config.camera_gain:g}",
             ]
 
-            # 帧率由每台机器的拍摄时间表控制。
-            camera_configuration_details.append("帧率按本机拍摄时间表")
+            # 标记本次监测使用各机器的固定帧率。
+            camera_configuration_details.append("帧率按机器固定配置")
 
             # 记录本次采集的合格帧目标。
             camera_configuration_details.append(f"满{self.config.capture_qualified_frame_count}张合格帧停止")

@@ -16,17 +16,9 @@ export interface Machine extends MachineRegion {
   frequency_meter_serial: string
   enabled: boolean
   remark: string
-  schedule: CaptureScheduleStep[]
+  capture_fps: number | null
   created_at?: string
   updated_at?: string
-}
-export interface CaptureScheduleStep {
-  after_ms: number
-  fps: number
-}
-export interface CaptureScheduleDraft {
-  after_ms: number | ''
-  fps: number | ''
 }
 export interface RuntimeMachine {
   id: string

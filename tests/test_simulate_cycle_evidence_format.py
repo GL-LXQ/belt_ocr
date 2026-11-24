@@ -156,10 +156,7 @@ async def test_simulation_counts_evidence_using_loaded_scenario_format(
         "roi_y": 436,
         "roi_width": 1280,
         "roi_height": 192,
-        "schedule": [{
-            "after_ms": 0,
-            "fps": 20,
-        }],
+        "capture_fps": 20.0,
     }]
     monkeypatch.setattr(
         simulation_module, "MachineRepo", Mock(return_value=machine_repository)
@@ -183,10 +180,7 @@ async def test_simulation_counts_evidence_using_loaded_scenario_format(
     assert result["evidence_image_format"] == image_format
     assert result["evidence_count"] == 1
     assert machine_factory.call_args.args[1].evidence_image_format == image_format
-    snapshot = machine_factory.call_args.args[0].capture_schedule
-    assert len(snapshot) == 1
-    assert snapshot[0].after_ms == 0
-    assert snapshot[0].fps == 20
+    assert machine_factory.call_args.args[0].capture_fps == 20
     load_configuration.assert_called_once()
 
 

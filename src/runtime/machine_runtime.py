@@ -554,9 +554,6 @@ class MachineRuntime:
         if not can_start:
             return
 
-        # 复用本次监测启动时加载的拍摄时间表。
-        capture_schedule = self.machine_config.capture_schedule
-
         # 创建新周期前完成上一周期尚未输出的就绪统计。
         self.log_cycle_ready_duration()
 
@@ -638,9 +635,9 @@ class MachineRuntime:
                 "on_capture_finished": screening.finish_capture,
             }
 
-        # 为采集任务传入本轮独立的时间表。
-        if capture_schedule:
-            capture_arguments["capture_schedule"] = capture_schedule
+        # 为采集任务传入本次监测的固定帧率。
+        if self.machine_config.capture_fps is not None:
+            capture_arguments["capture_fps"] = self.machine_config.capture_fps
 
         # 启动失败时关闭本轮图片入口并取消尚未执行的初筛。
         try:

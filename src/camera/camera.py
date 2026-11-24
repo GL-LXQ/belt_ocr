@@ -15,7 +15,6 @@ from src.config_util import DEFAULT_QUALIFIED_FRAME_COUNT
 from src.models import CaptureResult, RuntimeEvent, PublishEvent
 from src.camera.hikrobot_sdk import CameraFrame, MvsCamera
 from src.exceptions import CameraParameterError, MvsError, OCRProcessingError
-from src.capture_schedule import CaptureScheduleStep
 
 
 logger = logging.getLogger(__name__)
@@ -35,7 +34,7 @@ class CaptureTask:
     capture_timeout_ms: int = 3000  # 等待合格帧的采集安全超时毫秒数
     qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT  # 本轮目标合格帧数
     qualified_frame_limit_reached: threading.Event = field(default_factory=threading.Event)  # 合格帧满额通知
-    capture_schedule: tuple[CaptureScheduleStep, ...] = ()  # 本轮独立时间表快照
+    capture_fps: float | None = None  # 本轮固定帧率
 
     # 保存本轮图片交接入口和交接失败结果。
     on_frame_received: Callable[[CameraFrame, int], None] | None = None
@@ -60,6 +59,8 @@ class CaptureTask:
                         "qualified_frame_count": 24,  # 本轮目标合格帧数
                         "stop_reason": "qualified_frame_count",  # 停止原因
                         "actual_frame_rate_fps": 0.0,  # 本轮实际接收并保留的平均 FPS
+                        "target_capture_fps": 80.0,  # 本轮固定帧率目标
+                        "accepted_capture_fps": 80.0,  # 相机读回的帧率，未设置时为 None
                         "capture_thread_wait_ms": 20.0,  # 提交到采集线程执行的毫秒数
                         "sdk_prepare_ms": 30.0,  # 启动取流并清空缓存的毫秒数，未启动时为 None
                         "first_frame_wait_ms": None,  # SDK 就绪到首帧返回的毫秒数，无首帧时为 None
@@ -110,27 +111,16 @@ class CaptureTask:
         timeout_deadline = None
         stop_reason = None
         capture_error = None
-
-        # 初始化本轮拍摄档位和切档记录。
-        capture_settings_updates = []
-        capture_step_index = 0
+        accepted_capture_fps = None
 
         try:
             # 将本轮参数配置计入 SDK 准备耗时。
             if not self.stop_requested.is_set():
                 sdk_start_at = time.monotonic()
 
-            # 开始取流前准备本轮拍摄参数。
-            if not self.stop_requested.is_set() and self.capture_schedule:
-                accepted_settings = self.sdk_camera.prepare_capture_schedule(self.capture_schedule)
-
-                # 保存首档设置的读回结果。
-                capture_settings_updates.append({
-                    "elapsed_ms": 0.0,
-                    "step_number": 1,
-                    "target_fps": self.capture_schedule[0].fps,
-                    "accepted_fps": accepted_settings["fps"],
-                })
+            # 开始取流前设置本轮固定帧率。
+            if not self.stop_requested.is_set() and self.capture_fps is not None:
+                accepted_capture_fps = self.sdk_camera.prepare_capture_fps(self.capture_fps)
 
             # 未收到停止信号时启动取流。
             if not self.stop_requested.is_set():
@@ -159,52 +149,6 @@ class CaptureTask:
                 if self.qualified_frame_limit_reached.is_set():
                     stop_reason = "qualified_frame_count"
                     break
-
-                # 找出当前拍摄时间对应的档位。
-                elapsed_ms = (capture_checked_at - sdk_ready_at) * 1000
-                previous_step_index = capture_step_index
-                while capture_step_index + 1 < len(self.capture_schedule):
-                    step = self.capture_schedule[capture_step_index + 1]
-                    if (
-                        step.after_ms >= self.capture_timeout_ms
-                        or capture_checked_at < sdk_ready_at + step.after_ms / 1000
-                    ):
-                        break
-                    capture_step_index += 1
-
-                # 应用本档变化的帧率。
-                if capture_step_index != previous_step_index:
-                    target_step = self.capture_schedule[capture_step_index]
-                    changed_settings = self.sdk_camera.apply_capture_step(
-                        target_step,
-                        self.capture_schedule[previous_step_index],
-                        step_number=capture_step_index + 1,
-                    )
-
-                    # 保存本次切档的时间和设备读回值。
-                    if changed_settings:
-                        accepted_settings.update(changed_settings)
-                        capture_settings_updates.append({
-                            "elapsed_ms": elapsed_ms,
-                            "step_number": capture_step_index + 1,
-                            "target_fps": target_step.fps,
-                            "accepted_fps": accepted_settings["fps"],
-                        })
-                        logger.info(
-                            "相机拍摄切档，序列号：%s，第%s档，拍摄时间：%.1fms，帧率：%g FPS",
-                            self.sdk_camera.serial,
-                            capture_step_index + 1,
-                            elapsed_ms,
-                            accepted_settings["fps"],
-                        )
-
-                    # 切档后再次检查是否需要停止拍照。
-                    if (
-                        self.stop_requested.is_set()
-                        or self.qualified_frame_limit_reached.is_set()
-                        or time.monotonic() >= timeout_deadline
-                    ):
-                        continue
 
                 # 统计完整取帧调用耗时，包含等待、复制和缓存释放。
                 read_started_at = time.monotonic()
@@ -386,7 +330,8 @@ class CaptureTask:
                 "qualified_frame_count": self.qualified_frame_count,
                 "stop_reason": stop_reason,
                 "actual_frame_rate_fps": actual_frame_rate_fps,
-                "capture_settings_updates": capture_settings_updates,
+                "target_capture_fps": self.capture_fps,
+                "accepted_capture_fps": accepted_capture_fps,
                 "capture_thread_wait_ms": capture_thread_wait_ms,
                 "sdk_prepare_ms": sdk_prepare_ms,
                 "first_frame_wait_ms": first_frame_wait_ms,
@@ -517,7 +462,7 @@ class Camera:
         *,
         on_frame_received: Callable[[CameraFrame, int], None] | None = None,
         on_capture_finished: Callable[[], None] | None = None,
-        capture_schedule: tuple[CaptureScheduleStep, ...] = (),
+        capture_fps: float | None = None,
     ) -> tuple[CaptureTask, asyncio.Task]:
         """启动本轮采集任务，采集结束后一次性发送结果。
 
@@ -526,7 +471,7 @@ class Camera:
             capture_start_time: START 事件记录的单调时间。
             on_frame_received: 非阻塞交接已复制帧及本轮帧序号的回调。
             on_capture_finished: 停流且释放采集锁后执行的非阻塞完成回调。
-            capture_schedule: 当前周期独立的拍摄时间表快照。
+            capture_fps: 本轮开始取流前设置的固定帧率。
 
         Returns:
             返回示例：
@@ -555,7 +500,7 @@ class Camera:
                 qualified_frame_count=self.qualified_frame_count,
                 on_frame_received=on_frame_received,
                 on_capture_finished=on_capture_finished,
-                capture_schedule=capture_schedule,
+                capture_fps=capture_fps,
             )
 
         except Exception:
@@ -688,6 +633,8 @@ class Camera:
                         "abnormal_image_count": 0,
                         "retained_frame_count": 0,
                         "actual_frame_rate_fps": 0.0,
+                        "target_capture_fps": capture_task.capture_fps,
+                        "accepted_capture_fps": None,
                         "stop_reason": "external_close",
                     },
                 )

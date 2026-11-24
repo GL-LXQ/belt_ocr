@@ -982,12 +982,11 @@ CYCLE_DEBUG_HTML_TEMPLATE = """<!doctype html>
         if (timings.ocr_ms != null) timingItems.push(`OCR ${formatMs(timings.ocr_ms)}`);
         if (timingItems.length) parts.push({ text: timingItems.join(' / '), cls: '' });
 
-        const updates = (report.capture && report.capture.capture_settings_updates) || [];
-        if (updates.length) {
-          const scheduleText = updates
-            .map((step) => `${Math.round(step.elapsed_ms)}ms:${Number(step.accepted_fps).toFixed(0)}FPS`)
-            .join(' → ');
-          parts.push({ text: `切档 ${scheduleText}`, cls: '' });
+        const capture = report.capture || {};
+        const configuredFps = capture.accepted_capture_fps ?? capture.target_capture_fps;
+        if (configuredFps != null) parts.push({ text: `设定 ${configuredFps} FPS`, cls: '' });
+        if (capture.actual_frame_rate_fps != null) {
+          parts.push({ text: `实收 ${Number(capture.actual_frame_rate_fps).toFixed(1)} FPS`, cls: '' });
         }
 
         if (report.capture && report.capture.frame_number_gap_count > 0) {

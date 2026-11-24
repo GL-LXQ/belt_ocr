@@ -17,7 +17,7 @@ const DialogHarness = defineComponent({
 })
 const machines: Machine[] = [
   {
-    schedule: [{ after_ms: 0, fps: 10 }],
+    capture_fps: 10,
     id: 1,
     machine_name: '甲机',
     camera_serial: 'CAM1',
@@ -30,7 +30,7 @@ const machines: Machine[] = [
     roi_height: 192,
   },
   {
-    schedule: [{ after_ms: 0, fps: 10 }],
+    capture_fps: 10,
     id: 2,
     machine_name: '乙机',
     camera_serial: 'CAM2',
@@ -68,7 +68,6 @@ beforeEach(() => {
   vi.mocked(api).mockImplementation(async (path, options) => {
     if (path === '/machines/defaults') return { ...defaults }
     if (options?.method) return { machine_id: 1 }
-    if (path === '/configuration') return { settings: { capture_timeout_ms: 5000 } }
     return { machines: structuredClone(machines) }
   })
 })
@@ -109,7 +108,7 @@ describe('单机识别区域', () => {
     await wrapper!.get('[aria-label="机器名称"]').setValue('丙机')
     await wrapper!.get('[aria-label="相机序列号"]').setValue('CAM3')
     await wrapper!.get('[aria-label="频率仪序列号"]').setValue('FREQ3')
-    await wrapper!.get('[aria-label="第1档帧率"]').setValue('10')
+    await wrapper!.get('[aria-label="固定帧率"]').setValue('10')
     await wrapper!.get('form').trigger('submit')
     await flushPromises()
     const save = vi.mocked(api).mock.calls.find(([, options]) => options?.method === 'POST')!
@@ -154,7 +153,6 @@ describe('单机识别区域', () => {
   it('默认值读取失败可重试，不使用硬编码区域', async () => {
     let failed = true
     vi.mocked(api).mockImplementation(async (path) => {
-      if (path === '/configuration') return { settings: { capture_timeout_ms: 5000 } }
       if (path === '/machines/defaults') {
         if (failed) throw new ApiError('默认配置不可读', 400)
         return { ...defaults }

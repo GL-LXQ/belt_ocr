@@ -15,7 +15,6 @@ from types import SimpleNamespace
 import numpy as np
 from numpy.typing import NDArray
 from src.exceptions import CameraParameterError, MvsError
-from src.capture_schedule import CaptureScheduleStep
 
 
 PIXEL_TYPE_MONO8 = 0x01080001
@@ -182,7 +181,6 @@ class MvsCamera:
         phase: str,
         parameter_name: str,
         target_value: float | int | str,
-        step_number: int,
     ) -> None:
         """检查参数操作返回码，并标记设备故障。"""
         if return_code == self.binding.errors.MV_OK:
@@ -191,101 +189,63 @@ class MvsCamera:
         # 将设备或通信错误标记为相机故障。
         if return_code not in CAPTURE_PARAMETER_ERROR_CODES:
             self.faulted = True
-        raise CameraParameterError("相机未接受操作", phase, parameter_name, target_value, return_code, step_number)
+        raise CameraParameterError("相机未接受操作", phase, parameter_name, target_value, return_code)
 
-    def prepare_capture_schedule(self, schedule: tuple[CaptureScheduleStep, ...]) -> dict[str, float]:
-        """检查全部档位，并在取流前恢复首档帧率。
+    def prepare_capture_fps(self, target_fps: float) -> float:
+        """检查设备范围，并在取流前设置固定帧率。
 
         Args:
-            schedule: 本轮独立、已通过保存校验的非空时间表。
+            target_fps: 本轮采集的固定帧率。
 
         Returns:
             相机接受的 fps；越界或 SDK 失败时不启动取流。
         """
         # 读取帧率允许设置的范围。
+        parameter_name = "AcquisitionFrameRate"
         limits = self.binding.parameters.MVCC_FLOATVALUE()
-        return_code = self.handle.MV_CC_GetFloatValue("AcquisitionFrameRate", limits)
-        self._check_capture_parameter_result(return_code, "读取允许范围", "AcquisitionFrameRate", schedule[0].fps, 1)
+        return_code = self.handle.MV_CC_GetFloatValue(parameter_name, limits)
+        self._check_capture_parameter_result(return_code, "读取允许范围", parameter_name, target_fps)
 
-        # 检查所有档位，包括本轮可能执行不到的档位。
-        for step_number, step in enumerate(schedule, start=1):
-            if not limits.fMin <= step.fps <= limits.fMax:
-                raise CameraParameterError(
-                    f"超出允许范围 [{limits.fMin:g}, {limits.fMax:g}]",
-                    "校验全部档位",
-                    "AcquisitionFrameRate",
-                    step.fps,
-                    step_number=step_number,
-                )
+        # 检查目标帧率是否在设备允许范围内。
+        if not limits.fMin <= target_fps <= limits.fMax:
+            raise CameraParameterError(
+                f"超出允许范围 [{limits.fMin:g}, {limits.fMax:g}]",
+                "校验帧率",
+                parameter_name,
+                target_fps,
+            )
 
         # 开启相机的帧率控制。
         return_code = self.handle.MV_CC_SetBoolValue("AcquisitionFrameRateEnable", True)
-        self._check_capture_parameter_result(return_code, "开启帧率控制", "AcquisitionFrameRateEnable", True, 1)
+        self._check_capture_parameter_result(return_code, "开启帧率控制", "AcquisitionFrameRateEnable", True)
 
-        # 每轮重新设置首档帧率。
-        return self.apply_capture_step(schedule[0], step_number=1, phase="恢复首档")
-
-    def apply_capture_step(
-        self,
-        step: CaptureScheduleStep,
-        previous_step: CaptureScheduleStep | None = None,
-        *,
-        step_number: int,
-        phase: str = "切换档位",
-    ) -> dict[str, float]:
-        """在采集线程中写入本档变化的帧率。
-
-        Args:
-            step: 当前需要应用的档位。
-            previous_step: 上一档配置；为空时重新写入帧率。
-            step_number: 从一开始的档位编号。
-            phase: 记录到错误信息中的控制阶段。
-
-        Returns:
-            本次写入并读回的 fps；帧率不变时返回空字典。
-        """
-        # 跳过本档没有变化的帧率。
-        if previous_step is not None and step.fps == previous_step.fps:
-            return {}
-
-        # 写入并确认本档帧率。
-        accepted_fps = self._write_capture_parameter("AcquisitionFrameRate", step.fps, step_number, phase)
-        return {
-            "fps": accepted_fps,
-        }
-
-    def _write_capture_parameter(self, parameter_name: str, target_value: float, step_number: int, phase: str) -> float:
-        """写入一项拍摄参数并检查设备读回值。"""
-        # 写入本档参数值。
-        return_code = self.handle.MV_CC_SetFloatValue(parameter_name, target_value)
-        self._check_capture_parameter_result(return_code, phase, parameter_name, target_value, step_number)
+        # 写入本轮固定帧率。
+        return_code = self.handle.MV_CC_SetFloatValue(parameter_name, target_fps)
+        self._check_capture_parameter_result(return_code, "写入帧率", parameter_name, target_fps)
 
         # 读回相机接受的参数值。
         parameter = self.binding.parameters.MVCC_FLOATVALUE()
         return_code = self.handle.MV_CC_GetFloatValue(parameter_name, parameter)
-        self._check_capture_parameter_result(return_code, f"{phase}后读回", parameter_name, target_value, step_number)
-        accepted_value = float(parameter.fCurValue)
+        self._check_capture_parameter_result(return_code, "读回帧率", parameter_name, target_fps)
+        accepted_fps = float(parameter.fCurValue)
 
         # 检查读回值是否与目标值一致。
-        if not math.isclose(accepted_value, target_value, rel_tol=1e-6, abs_tol=1e-6):
+        if not math.isclose(accepted_fps, target_fps, rel_tol=1e-6, abs_tol=1e-6):
             raise CameraParameterError(
-                f"读回值不一致，设备读回 {accepted_value:g}",
-                phase,
+                f"读回值不一致，设备读回 {accepted_fps:g}",
+                "校验读回帧率",
                 parameter_name,
-                target_value,
-                step_number=step_number,
+                target_fps,
             )
 
-        # 记录确认后的拍摄参数。
+        # 记录确认后的帧率。
         logger.info(
-            "相机拍摄参数已确认，序列号：%s，第%s档，参数：%s，目标：%g，读回：%g",
+            "相机拍摄帧率已确认，序列号：%s，目标：%g FPS，读回：%g FPS",
             self.serial,
-            step_number,
-            parameter_name,
-            target_value,
-            accepted_value,
+            target_fps,
+            accepted_fps,
         )
-        return accepted_value
+        return accepted_fps
 
     def start_grabbing(self) -> None:
         """启动本轮连续取流并清理历史缓存。

@@ -1,4 +1,3 @@
-from tests.machine_schedule_helpers import save_machine_schedule
 import asyncio
 import logging
 import sqlite3
@@ -266,12 +265,7 @@ def camera_environment(tmp_path, monkeypatch):
     # 在机器表登记四台已启用机器。
     repository = MachineRepo(configuration.database_path)
     for number in range(1, 5):
-        machine_id = repository.insert(f"测试机器{number}", f"CAM{number}", f"FREQ{number}")
-        save_machine_schedule(repository, machine_id, [{
-            "after_ms": 0,
-            "fps": 100,
-            "exposure_time_us": 80,
-        }])
+        repository.insert(f"测试机器{number}", f"CAM{number}", f"FREQ{number}", capture_fps=100)
 
     # 替换外部设备依赖，保留真实机器和数据库流程。
     camera_sdk = FakeCameraSdk()
@@ -284,14 +278,14 @@ def camera_environment(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_missing_machine_schedule_rejects_monitoring_before_opening_devices(camera_environment):
-    """任一启用机器缺少时间表时，指出机器并拒绝整个监测启动。"""
+async def test_missing_machine_fps_rejects_monitoring_before_opening_devices(camera_environment):
+    """任一启用机器缺少固定帧率时，指出机器并拒绝整个监测启动。"""
     configuration, camera_sdk = camera_environment
-    repository = MachineRepo(configuration.database_path)
-    save_machine_schedule(repository, 2, [])
+    with sqlite3.connect(configuration.database_path) as connection:
+        connection.execute("UPDATE machine SET capture_fps = NULL WHERE id = 2")
     runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
     try:
-        with pytest.raises(MachineServiceError, match="测试机器2.*拍摄时间表"):
+        with pytest.raises(MachineServiceError, match="测试机器2.*固定帧率"):
             await runtime.start()
         assert not runtime.accepting_signals
         assert camera_sdk.opened_serials == []
@@ -300,8 +294,8 @@ async def test_missing_machine_schedule_rejects_monitoring_before_opening_device
 
 
 @pytest.mark.asyncio
-async def test_three_machines_use_capture_schedules_for_frame_rate(camera_environment, caplog):
-    """连接阶段不传入公共帧率，日志明确帧率来自本机时间表。"""
+async def test_three_machines_use_individual_fixed_frame_rates(camera_environment, caplog):
+    """监测启动独立载入各机的固定帧率和识别区域。"""
     # 保留三台启用机器和其他公共相机参数。
     caplog.set_level(logging.DEBUG)
     configuration, camera_sdk = camera_environment
@@ -326,6 +320,7 @@ async def test_three_machines_use_capture_schedules_for_frame_rate(camera_enviro
             True,
             None,
             camera_region=region,
+            capture_fps=machine_id * 10,
         )
     runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
     try:
@@ -337,12 +332,11 @@ async def test_three_machines_use_capture_schedules_for_frame_rate(camera_enviro
             assert "frame_rate_enabled" not in parameters
             assert "frame_rate_fps" not in parameters
 
-        # 机器配置不再保留公共帧率字段。
+        # 核对各台机器的固定帧率和采集目标。
         assert runtime.has_started and runtime.accepting_signals
-        for machine in runtime.machines.values():
+        for machine_number, machine in enumerate(runtime.machines.values(), start=1):
             machine_configuration = machine.machine_config
-            assert not hasattr(machine_configuration, "camera_frame_rate_enabled")
-            assert not hasattr(machine_configuration, "camera_frame_rate_fps")
+            assert machine_configuration.capture_fps == machine_number * 10
             assert machine.camera.qualified_frame_count == 32
 
         # 公共相机配置只输出一条，并保留实际生效的公共值。
@@ -363,8 +357,8 @@ async def test_three_machines_use_capture_schedules_for_frame_rate(camera_enviro
         assert "时间模式" not in configuration_message
         assert "帧数模式" not in configuration_message
 
-        # 帧率日志不再引用连接阶段的旧设置。
-        assert "帧率按本机拍摄时间表" in configuration_message
+        # 核对固定帧率的日志。
+        assert "帧率按机器固定配置" in configuration_message
         assert "帧率限制关闭" not in configuration_message
     finally:
         await runtime.stop()

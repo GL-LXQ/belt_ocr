@@ -218,7 +218,7 @@ def build_cycle_debug_report(
         ocr_error: 本轮 OCR 或准备失败原因，正常时为 None。
 
     Returns:
-        包含周期头、耗时、切档记录、漏斗计数、OCR 终选和逐帧明细的字典。
+        包含周期头、耗时、采集帧率、漏斗计数、OCR 终选和逐帧明细的字典。
     """
     # 计算本地展示时间，供目录命名和页面标题使用。
     local_start_time = datetime.fromisoformat(cycle.start_time).astimezone()
@@ -291,7 +291,7 @@ def build_cycle_debug_report(
     passed_displacement = truncated_count + entered_ocr
     evidence_count = sum(1 for item in frames_payload if item["stage_outcome"] == "evidence")
 
-    # 整理采集摘要、切档记录和各阶段耗时。
+    # 整理采集摘要和各阶段耗时。
     capture_summary = cycle.capture_summary or {}
     capture_duration_seconds = capture_summary.get("capture_duration_seconds")
     capture_ms = round(capture_duration_seconds * 1000, 1) if capture_duration_seconds is not None else None
@@ -351,11 +351,12 @@ def build_cycle_debug_report(
             "ocr_ms": round(ocr_elapsed_ms, 1) if ocr_elapsed_ms is not None else None,
         },
         "capture": {
+            "target_capture_fps": capture_summary.get("target_capture_fps"),
+            "accepted_capture_fps": capture_summary.get("accepted_capture_fps"),
             "actual_frame_rate_fps": capture_summary.get("actual_frame_rate_fps"),
             "capture_timeout_ms": capture_summary.get("capture_timeout_ms"),
             "frame_number_gap_count": int(capture_summary.get("frame_number_gap_count", 0)),
             "possible_missing_frame_count": int(capture_summary.get("possible_missing_frame_count", 0)),
-            "capture_settings_updates": list(capture_summary.get("capture_settings_updates") or ()),
         },
         "thresholds": dict(thresholds),
         "funnel": {

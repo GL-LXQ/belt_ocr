@@ -46,7 +46,7 @@ def save_machine_configuration(
         name: getattr(machine_input, name) for name in MACHINE_ROI_FIELDS if name in machine_input.model_fields_set
     }
 
-    # 将机器身份与本次区域修改交给服务校验。
+    # 将机器身份、区域和帧率交给服务校验。
     try:
         if machine_id is None:
             machine_data = machine_service.create_machine(
@@ -56,7 +56,7 @@ def save_machine_configuration(
                 machine_input.enabled,
                 machine_input.remark,
                 roi_settings=roi_settings or None,
-                schedule=machine_input.schedule,
+                capture_fps=machine_input.capture_fps,
             )
         else:
             machine_data = machine_service.update_machine(
@@ -67,7 +67,7 @@ def save_machine_configuration(
                 machine_input.enabled,
                 machine_input.remark,
                 roi_settings=roi_settings or None,
-                schedule=machine_input.schedule,
+                capture_fps=machine_input.capture_fps,
             )
         return Result.ok(machine_data)
     except (MachineRequiredFieldError, MachineDuplicateFieldError, MachineValidationError) as error:

@@ -2,13 +2,12 @@
 
 import logging
 import sqlite3
-from dataclasses import asdict
 from pathlib import Path
 
 import yaml
 from pydantic import ValidationError
 
-from src.capture_schedule import CaptureScheduleStep, parse_capture_schedule
+from src.capture_fps import validate_capture_fps
 from src.config_util import load_default_camera_region
 from src.ocr_pipeline.config import ROIConfig
 from src.logging_config import summarize_log_reason
@@ -141,7 +140,7 @@ class MachineService:
         remark: str | None = None,
         *,
         roi_settings: dict | None = None,
-        schedule: list[dict] | None = None,
+        capture_fps: float | None = None,
     ) -> dict[str, int]:
         """新增机器并返回业务数据，重复字段或数据库故障抛出异常。
 
@@ -152,7 +151,7 @@ class MachineService:
             enabled: 是否启用，默认启用。
             remark: 机器备注，无备注时为 None。
             roi_settings: 完整区域；省略时读取当前 YAML 默认值。
-            schedule: 完整时间表；省略时保持未配置状态。
+            capture_fps: 单机固定帧率；省略时保持未配置状态。
 
         Returns:
             返回示例：
@@ -170,8 +169,8 @@ class MachineService:
         # 新建机器显式保存当前默认值或完整提交的区域。
         camera_region = self.prepare_machine_roi(self.get_machine_defaults() if roi_settings is None else roi_settings)
 
-        # 在写入机器前校验并整理时间表。
-        normalized_schedule = None if schedule is None else self.prepare_capture_schedule(schedule)
+        # 在写入机器前校验固定帧率。
+        normalized_fps = None if capture_fps is None else self.prepare_capture_fps(capture_fps)
 
         try:
             # 查询表单中的重复字段，新增时不需要排除任何记录。
@@ -193,7 +192,7 @@ class MachineService:
                 enabled,
                 remark,
                 camera_region=camera_region,
-                schedule=normalized_schedule,
+                capture_fps=normalized_fps,
             )
         except sqlite3.Error as error:
             # 记录数据库故障详情。
@@ -217,7 +216,7 @@ class MachineService:
         remark: str | None = None,
         *,
         roi_settings: dict | None = None,
-        schedule: list[dict] | None = None,
+        capture_fps: float | None = None,
     ) -> dict[str, int]:
         """修改机器并返回业务数据，重复字段或数据库故障抛出异常。
 
@@ -229,7 +228,7 @@ class MachineService:
             enabled: 是否启用。
             remark: 机器备注，无备注时为 None。
             roi_settings: 完整区域；省略时保留该机器已有值。
-            schedule: 完整时间表；省略时保留该机器已有时间表。
+            capture_fps: 单机固定帧率；省略时保留该机器已有值。
 
         Returns:
             返回示例：
@@ -247,8 +246,8 @@ class MachineService:
         # 修改其他字段时不从 YAML 回填已有机器区域。
         camera_region = None if roi_settings is None else self.prepare_machine_roi(roi_settings)
 
-        # 在更新任何机器字段前校验完整时间表。
-        normalized_schedule = None if schedule is None else self.prepare_capture_schedule(schedule)
+        # 在更新任何机器字段前校验固定帧率。
+        normalized_fps = None if capture_fps is None else self.prepare_capture_fps(capture_fps)
 
         try:
             # 查重时排除正在编辑的机器，原样保留自身字段不算重复。
@@ -272,7 +271,7 @@ class MachineService:
                 enabled,
                 remark,
                 camera_region=camera_region,
-                schedule=normalized_schedule,
+                capture_fps=normalized_fps,
             )
             if not changed_rows:
                 raise MachineServiceError("机器不存在或已删除。")
@@ -309,37 +308,33 @@ class MachineService:
             raise MachineServiceError("机器删除失败。") from error
 
     @staticmethod
-    def parse_machine_capture_schedule(machine: dict) -> tuple[CaptureScheduleStep, ...]:
-        """校验机器记录中的时间表并生成本次监测快照。
+    def get_machine_capture_fps(machine: dict) -> float:
+        """读取本次监测使用的单机固定帧率。
 
         Args:
-            machine: 包含 id、machine_name、schedule 的机器记录。
+            machine: 包含 id、machine_name、capture_fps 的机器记录。
 
         Returns:
-            不可变的档位元组；配置非法时提示具体机器。
+            已配置的固定帧率；缺少帧率或配置非法时提示具体机器。
         """
+        # 校验启用机器已有的帧率配置。
         try:
-            return parse_capture_schedule(machine["schedule"])
+            capture_fps = machine["capture_fps"]
+            if capture_fps is None:
+                raise ValueError("请填写固定帧率。")
+            return validate_capture_fps(capture_fps)
         except ValueError as error:
             raise MachineServiceError(
-                f"机器 {machine['machine_name']}（{machine['id']}）的拍摄时间表无效：{error}"
+                f"机器 {machine['machine_name']}（{machine['id']}）的固定帧率无效：{error}"
             ) from error
 
     @staticmethod
-    def prepare_capture_schedule(schedule: list[dict]) -> list[dict]:
-        """校验时间表并移除已停用的曝光字段。
-
-        Args:
-            schedule: 页面提交的完整时间表。
-
-        Returns:
-            只含生效时间和帧率的档位列表；非法输入携带 schedule 字段名。
-        """
+    def prepare_capture_fps(capture_fps: float) -> float:
+        """校验保存时提交的固定帧率，并标记错误字段。"""
         try:
-            steps = parse_capture_schedule(schedule)
+            return validate_capture_fps(capture_fps)
         except ValueError as error:
-            raise MachineValidationError("schedule", str(error)) from error
-        return [asdict(step) for step in steps]
+            raise MachineValidationError("capture_fps", str(error)) from error
 
     def list_machines(self) -> dict[str, list[dict]]:
         """按编号读取全部机器信息。

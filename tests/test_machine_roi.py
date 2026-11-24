@@ -1,9 +1,6 @@
 """验证单机区域迁移、默认值、接口保护及备份恢复。"""
 
-from tests.machine_schedule_helpers import read_machine, save_machine_schedule
-
 import asyncio
-import json
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -24,7 +21,7 @@ from src.repo.machine_repo import MachineRepo
 from src.runtime import runtime_host as host_module
 from src.runtime.runtime_host import RuntimeHost
 from src.service.machine_service import MachineService
-from src.capture_schedule import clean_capture_schedule_json
+from tests.machine_fps_helpers import read_machine, save_machine_fps
 
 
 @pytest.fixture
@@ -85,20 +82,15 @@ def test_migration_preserves_old_fields_schedules_indexes_and_is_idempotent(lega
         schedules = connection.execute("SELECT * FROM machine_frame_rate_schedule").fetchall()
         indexes = connection.execute("SELECT name, sql FROM sqlite_master WHERE type='index'").fetchall()
 
-    # 重复初始化后，全部旧机器获得固定迁移默认值。
+    # 重复初始化后，旧机器获得初始区域和已有的首档帧率。
     for _ in range(3):
         initialize_database_schema(legacy_database)
     with closing(sqlite3.connect(legacy_database)) as connection:
         rows = connection.execute("SELECT * FROM machine ORDER BY id").fetchall()
         assert [row[:9] for row in rows] == original_rows
         assert [row[9:13] for row in rows] == [DEFAULT_CAMERA_REGION] * 3
-        assert [json.loads(row[13]) for row in rows] == [[{
-            "after_ms": 0,
-            "fps": 20.0,
-        }], [], []]
-        assert connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE name = 'machine_frame_rate_schedule'"
-        ).fetchone() is None
+        assert [row[13] for row in rows] == [20.0, None, None]
+        assert connection.execute("SELECT * FROM machine_frame_rate_schedule").fetchall() == schedules
         for index in indexes:
             preserved_index = connection.execute(
                 "SELECT name, sql FROM sqlite_master WHERE name=?", (index[0],)
@@ -107,35 +99,36 @@ def test_migration_preserves_old_fields_schedules_indexes_and_is_idempotent(lega
         columns = {row[1]: row for row in connection.execute("PRAGMA table_info(machine)")}
         assert [columns[name][4] for name in MACHINE_ROI_FIELDS] == ["0", "436", "1280", "192"]
         assert all(columns[name][2:4] == ("INTEGER", 1) for name in MACHINE_ROI_FIELDS)
-        assert columns["capture_schedule_json"][2:5] == ("TEXT", 1, "'[]'")
+        assert columns["capture_fps"][2:5] == ("REAL", 0, None)
 
 
-@pytest.mark.parametrize("legacy_json", ["not json", "{}", "null", '[{"after_ms":1,"fps":5,"exposure_time_us":1000}]'])
-def test_migration_retains_invalid_legacy_schedule_for_validation(legacy_database, legacy_json):
+@pytest.mark.parametrize("legacy_json", [
+    "not json",
+    "{}",
+    "null",
+    '[{"after_ms":1,"fps":5,"exposure_time_us":1000}]',
+    '[{"after_ms":0,"fps":0}]',
+    '[{"after_ms":0,"fps":true}]',
+    '[{"after_ms":0,"fps":1e400}]',
+])
+def test_migration_preserves_invalid_source_and_leaves_fixed_fps_unset(legacy_database, legacy_json):
     with closing(sqlite3.connect(legacy_database)) as connection, connection:
         connection.execute("UPDATE machine_frame_rate_schedule SET steps_json = ? WHERE machine_id = 1", (legacy_json,))
     initialize_database_schema(legacy_database)
     with closing(sqlite3.connect(legacy_database)) as connection:
-        assert connection.execute("SELECT capture_schedule_json FROM machine WHERE id = 1").fetchone()[0] == legacy_json
+        assert connection.execute("SELECT capture_fps FROM machine WHERE id = 1").fetchone() == (None,)
+        assert connection.execute("SELECT steps_json FROM machine_frame_rate_schedule").fetchone() == (legacy_json,)
 
 
-def test_migration_cleans_exposure_without_modifying_legacy_source_text(legacy_database):
+def test_migration_uses_only_the_first_step_and_preserves_legacy_text(legacy_database):
     legacy_json = '[{"after_ms":0,"fps":5,"exposure_time_us":1000},{"after_ms":1000,"fps":30,"exposure_time_us":80}]'
     with closing(sqlite3.connect(legacy_database)) as connection, connection:
         connection.execute("UPDATE machine_frame_rate_schedule SET steps_json = ? WHERE machine_id = 1", (legacy_json,))
     initialize_database_schema(legacy_database)
     initialize_database_schema(legacy_database)
     with closing(sqlite3.connect(legacy_database)) as connection:
-        migrated_json = connection.execute("SELECT capture_schedule_json FROM machine WHERE id = 1").fetchone()[0]
-    assert json.loads(migrated_json) == [{
-        "after_ms": 0,
-        "fps": 5,
-    }, {
-        "after_ms": 1000,
-        "fps": 30,
-    }]
-    assert "exposure_time_us" not in migrated_json
-    assert clean_capture_schedule_json(migrated_json) == migrated_json
+        assert connection.execute("SELECT capture_fps FROM machine WHERE id = 1").fetchone() == (5.0,)
+        assert connection.execute("SELECT steps_json FROM machine_frame_rate_schedule").fetchone() == (legacy_json,)
 
 
 def test_migration_preserves_existing_partial_columns_and_custom_machine_roi(legacy_database):
@@ -151,14 +144,14 @@ def test_migration_preserves_existing_partial_columns_and_custom_machine_roi(leg
     assert tuple(rows[1][name] for name in MACHINE_ROI_FIELDS) == (12, 436, 1280, 192)
 
 
-def test_migration_preserves_existing_rois_and_all_machine_schedules(legacy_database):
+def test_migration_preserves_existing_rois_and_converts_all_machine_fps(legacy_database):
     # 模拟已经完成单机 ROI 改造的旧库。
     with closing(sqlite3.connect(legacy_database)) as connection, connection:
         for name, default in zip(MACHINE_ROI_FIELDS, DEFAULT_CAMERA_REGION):
             connection.execute(f"ALTER TABLE machine ADD COLUMN {name} INTEGER NOT NULL DEFAULT {default}")
         connection.execute("UPDATE machine SET roi_x = 16, roi_y = 200, roi_width = 640, roi_height = 400 WHERE id = 1")
 
-        # 软删除机器和停用机器的时间表也原样迁移。
+        # 为停用和软删除的机器写入旧时间表。
         schedules = {
             2: "[]",
             3: '[{"after_ms":0,"fps":5},{"after_ms":2000,"fps":20}]',
@@ -177,18 +170,18 @@ def test_migration_preserves_existing_rois_and_all_machine_schedules(legacy_data
     with closing(sqlite3.connect(legacy_database)) as connection:
         migrated_rows = connection.execute("SELECT * FROM machine ORDER BY id").fetchall()
         assert [row[:13] for row in migrated_rows] == original_rows
-        migrated_schedules = connection.execute("SELECT id, capture_schedule_json FROM machine ORDER BY id").fetchall()
-        expected = [
-            (machine_id, [{key: value for key, value in step.items() if key != "exposure_time_us"}
-                          for step in json.loads(schedule_json)])
-            for machine_id, schedule_json in expected_schedules
-        ]
-        assert [(machine_id, json.loads(schedule_json)) for machine_id, schedule_json in migrated_schedules] == expected
+        assert [row[13] for row in migrated_rows] == [20.0, None, 5.0]
+        assert connection.execute(
+            "SELECT machine_id, steps_json FROM machine_frame_rate_schedule ORDER BY machine_id"
+        ).fetchall() == expected_schedules
 
 
-@pytest.mark.parametrize("existing_schedule", ["[]", '[{"after_ms": 0, "fps": 20.0, "exposure_time_us": 1000}]'])
-def test_migration_accepts_empty_or_identical_existing_schedule_column(legacy_database, existing_schedule):
-    # 保留已有的新列及没有旧时间表的机器配置。
+@pytest.mark.parametrize("existing_schedule,expected_fps", [
+    ("[]", 20.0),
+    ('[{"after_ms": 0, "fps": 15.5}, {"after_ms": 1000, "fps": 40}]', 15.5),
+])
+def test_migration_prefers_valid_machine_schedule_column(legacy_database, existing_schedule, expected_fps):
+    # 两种存储结构并存时记录有值的机器列和空机器列。
     second_schedule = '[{"after_ms":0,"fps":7}]'
     with closing(sqlite3.connect(legacy_database)) as connection, connection:
         connection.execute("ALTER TABLE machine ADD COLUMN capture_schedule_json TEXT NOT NULL DEFAULT '[]'")
@@ -197,34 +190,35 @@ def test_migration_accepts_empty_or_identical_existing_schedule_column(legacy_da
 
     initialize_database_schema(legacy_database)
     with closing(sqlite3.connect(legacy_database)) as connection:
-        first_json = connection.execute("SELECT capture_schedule_json FROM machine WHERE id = 1").fetchone()[0]
-        second_json = connection.execute("SELECT capture_schedule_json FROM machine WHERE id = 2").fetchone()[0]
-        assert json.loads(first_json) == [{
-            "after_ms": 0,
-            "fps": 20.0,
-        }]
-        assert json.loads(second_json) == json.loads(second_schedule)
+        assert connection.execute(
+            "SELECT capture_schedule_json, capture_fps FROM machine WHERE id IN (1, 2) ORDER BY id"
+        ).fetchall() == [(existing_schedule, expected_fps), (second_schedule, 7.0)]
 
 
-@pytest.mark.parametrize("failure", ["orphan", "conflict", "mismatch"])
-def test_schedule_migration_failure_preserves_old_table_and_rolls_back_columns(legacy_database, failure):
-    # 构造孤立旧记录、新旧冲突或复制后校验失败。
+def test_migration_reads_schedule_column_without_older_table(legacy_database):
+    # 模拟时间表已经存入机器表的业务库。
+    schedule_json = '[{"after_ms":0,"fps":12.5},{"after_ms":500,"fps":80}]'
     with closing(sqlite3.connect(legacy_database)) as connection, connection:
-        if failure == "orphan":
-            connection.execute(
-                "INSERT INTO machine_frame_rate_schedule (machine_id, steps_json) VALUES (99, '[]')"
-            )
-        else:
-            connection.execute("ALTER TABLE machine ADD COLUMN capture_schedule_json TEXT NOT NULL DEFAULT '[]'")
-            if failure == "conflict":
-                connection.execute(
-                    "UPDATE machine SET capture_schedule_json = '[{\"after_ms\":0,\"fps\":7}]' WHERE id = 1"
-                )
-            else:
-                connection.execute(
-                    "CREATE TRIGGER alter_schedule AFTER UPDATE OF capture_schedule_json ON machine "
-                    "BEGIN UPDATE machine SET capture_schedule_json = '[]' WHERE id = NEW.id; END"
-                )
+        connection.execute("DROP TABLE machine_frame_rate_schedule")
+        connection.execute("ALTER TABLE machine ADD COLUMN capture_schedule_json TEXT NOT NULL DEFAULT '[]'")
+        connection.execute("UPDATE machine SET capture_schedule_json = ? WHERE id = 1", (schedule_json,))
+
+    # 确认可读取小数首档并保留旧配置内容。
+    initialize_database_schema(legacy_database)
+    with closing(sqlite3.connect(legacy_database)) as connection:
+        assert connection.execute(
+            "SELECT capture_schedule_json, capture_fps FROM machine ORDER BY id"
+        ).fetchall() == [(schedule_json, 12.5), ("[]", None), ("[]", None)]
+
+
+def test_fps_migration_failure_preserves_old_table_and_rolls_back_columns(legacy_database):
+    # 模拟固定帧率写入失败。
+    with closing(sqlite3.connect(legacy_database)) as connection, connection:
+        connection.execute("ALTER TABLE machine ADD COLUMN capture_fps REAL")
+        connection.execute(
+            "CREATE TRIGGER refuse_capture_fps AFTER UPDATE OF capture_fps ON machine "
+            "BEGIN SELECT RAISE(ABORT, 'fps migration failed'); END"
+        )
         original_columns = connection.execute("PRAGMA table_info(machine)").fetchall()
         original_machines = connection.execute("SELECT * FROM machine ORDER BY id").fetchall()
         original_schedules = connection.execute(
@@ -232,7 +226,7 @@ def test_schedule_migration_failure_preserves_old_table_and_rolls_back_columns(l
         ).fetchall()
 
     # 初始化失败时，旧表和机器记录均留在原事务状态。
-    with pytest.raises(RuntimeError, match="拍摄时间表.*迁移已回滚"):
+    with pytest.raises(sqlite3.IntegrityError, match="fps migration failed"):
         initialize_database_schema(legacy_database)
     with closing(sqlite3.connect(legacy_database)) as connection:
         assert connection.execute("PRAGMA table_info(machine)").fetchall() == original_columns
@@ -242,30 +236,22 @@ def test_schedule_migration_failure_preserves_old_table_and_rolls_back_columns(l
         )
 
 
-def test_empty_legacy_schedule_table_is_removed_without_inventing_defaults(legacy_database):
+def test_empty_legacy_schedule_table_leaves_machine_fps_unset(legacy_database):
     with closing(sqlite3.connect(legacy_database)) as connection, connection:
         connection.execute("DELETE FROM machine_frame_rate_schedule")
     initialize_database_schema(legacy_database)
     with closing(sqlite3.connect(legacy_database)) as connection:
-        assert connection.execute("SELECT capture_schedule_json FROM machine").fetchall() == [("[]",)] * 3
-        assert connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE name = 'machine_frame_rate_schedule'"
-        ).fetchone() is None
+        assert connection.execute("SELECT capture_fps FROM machine").fetchall() == [(None,)] * 3
+        assert connection.execute("SELECT * FROM machine_frame_rate_schedule").fetchall() == []
 
 
-def test_reinitialization_preserves_machine_schedule_edits(legacy_database):
+def test_reinitialization_preserves_machine_fps_edits(legacy_database):
     initialize_database_schema(legacy_database)
     repository = MachineRepo(legacy_database)
-    save_machine_schedule(repository, 1, [{
-        "after_ms": 0,
-        "fps": 35,
-    }])
+    save_machine_fps(repository, 1, 35)
     for _ in range(3):
         initialize_database_schema(legacy_database)
-    assert read_machine(repository, 1)["schedule"] == [{
-        "after_ms": 0,
-        "fps": 35,
-    }]
+    assert read_machine(repository, 1)["capture_fps"] == 35
 
 
 def test_migration_failure_rolls_back_added_columns(legacy_database, monkeypatch):
@@ -522,10 +508,7 @@ async def test_combined_save_winning_lock_commits_before_monitoring_start(roi_ap
             "CAM1",
             "FREQ1",
             roi_settings=settings,
-            schedule=[{
-                "after_ms": 0,
-                "fps": 25,
-            }],
+            capture_fps=25,
         )
         from src.result import Result
         return Result.ok()
@@ -533,7 +516,7 @@ async def test_combined_save_winning_lock_commits_before_monitoring_start(roi_ap
     async def observe_monitoring():
         observed.append((
             roi_service.list_machines()["machines"][0]["roi_height"],
-            read_machine(roi_service, 1)["schedule"][0]["fps"],
+            read_machine(roi_service, 1)["capture_fps"],
         ))
 
     monkeypatch.setattr(host, "run_monitoring", observe_monitoring)
@@ -553,14 +536,8 @@ def test_backup_and_restore_preserve_distinct_machine_rois(roi_service, tmp_path
     # 使用空周期库验证整库快照保留两台机器的不同区域。
     roi_service.create_machine("甲", "CAM1", "FREQ1")
     roi_service.create_machine("乙", "CAM2", "FREQ2", roi_settings=dict(zip(MACHINE_ROI_FIELDS, (0, 100, 800, 200))))
-    save_machine_schedule(roi_service, 1, [{
-        "after_ms": 0,
-        "fps": 5,
-    }])
-    save_machine_schedule(roi_service, 2, [{
-        "after_ms": 0,
-        "fps": 20,
-    }])
+    save_machine_fps(roi_service, 1, 5)
+    save_machine_fps(roi_service, 2, 20)
     evidence_root = tmp_path / "evidence"
     evidence_root.mkdir()
     backup = create_backup(roi_service.machine_repo.database_path, evidence_root, tmp_path / "backup")
@@ -574,7 +551,7 @@ def test_backup_and_restore_preserve_distinct_machine_rois(roi_service, tmp_path
         )
 
 
-def test_restored_legacy_backup_migrates_machine_schedule_and_preserves_roi(tmp_path):
+def test_restored_legacy_backup_migrates_machine_fps_and_preserves_roi(tmp_path):
     # 构造具有独立时间表的旧版完整业务库。
     database_path = tmp_path / "legacy.sqlite3"
     initialize_database_schema(database_path)
@@ -590,9 +567,9 @@ def test_restored_legacy_backup_migrates_machine_schedule_and_preserves_roi(tmp_
             "INSERT INTO machine_frame_rate_schedule (machine_id, steps_json) VALUES (1, ?)",
             (schedule_json,),
         )
-        connection.execute("ALTER TABLE machine DROP COLUMN capture_schedule_json")
+        connection.execute("ALTER TABLE machine DROP COLUMN capture_fps")
 
-    # 旧格式备份恢复后，在首次初始化时执行同样的合表迁移。
+    # 旧格式备份恢复后，在首次初始化时迁移固定帧率。
     evidence_root = tmp_path / "evidence"
     evidence_root.mkdir()
     backup = create_backup(database_path, evidence_root, tmp_path / "backup")
@@ -601,8 +578,6 @@ def test_restored_legacy_backup_migrates_machine_schedule_and_preserves_roi(tmp_
     initialize_database_schema(restored_database)
     with closing(sqlite3.connect(restored_database)) as connection:
         assert connection.execute(
-            "SELECT roi_x, roi_y, roi_width, roi_height, capture_schedule_json FROM machine WHERE id = 1"
-        ).fetchone() == (16, 200, 640, 400, '[{"after_ms": 0, "fps": 5.0}]')
-        assert connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE name = 'machine_frame_rate_schedule'"
-        ).fetchone() is None
+            "SELECT roi_x, roi_y, roi_width, roi_height, capture_fps FROM machine WHERE id = 1"
+        ).fetchone() == (16, 200, 640, 400, 5.0)
+        assert connection.execute("SELECT steps_json FROM machine_frame_rate_schedule").fetchone() == (schedule_json,)

@@ -225,10 +225,8 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
                 "capture_timeout_ms": 5000,
                 "frame_number_gap_count": 1,
                 "possible_missing_frame_count": 2,
-                "capture_settings_updates": [
-                    {"elapsed_ms": 0.0, "step_number": 1, "target_fps": 30.0, "accepted_fps": 30.0},
-                    {"elapsed_ms": 800.0, "step_number": 2, "target_fps": 15.0, "accepted_fps": 15.0},
-                ],
+                "target_capture_fps": 30.0,
+                "accepted_capture_fps": 30.0,
             },
         )
         cycle_context = CycleContext(cycle)
@@ -292,7 +290,7 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
             decoded = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
             assert decoded is not None and decoded.shape == (192, 1280)
 
-        # 验证漏斗计数、切档记录和各帧淘汰路径。
+        # 验证漏斗计数和各帧淘汰路径。
         assert report["funnel"] == {
             "captured": 6,
             "passed_no_text": 5,
@@ -305,7 +303,10 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
             "entered_ocr": 2,
             "evidence": 2,
         }
-        assert len(report["capture"]["capture_settings_updates"]) == 2
+        # 验证固定帧率和实际接收帧率。
+        assert report["capture"]["target_capture_fps"] == 30.0
+        assert report["capture"]["accepted_capture_fps"] == 30.0
+        assert report["capture"]["actual_frame_rate_fps"] == 20.0
         assert report["capture"]["frame_number_gap_count"] == 1
 
         # 验证相位位移阈值配置已写入报告。

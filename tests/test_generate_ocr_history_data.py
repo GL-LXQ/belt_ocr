@@ -100,7 +100,7 @@ def test_generate_fixture_writes_queryable_database(tmp_path: Path) -> None:
 
     with closing(sqlite3.connect(database_path)) as connection, connection:
         assert connection.execute("SELECT COUNT(*) FROM cycle_records").fetchone()[0] == 410
-        assert connection.execute("SELECT capture_schedule_json FROM machine").fetchall() == [("[]",)] * 4
+        assert connection.execute("SELECT capture_fps FROM machine").fetchall() == [(None,)] * 4
         assert connection.execute(
             "SELECT 1 FROM sqlite_master WHERE name = 'machine_frame_rate_schedule'"
         ).fetchone() is None
