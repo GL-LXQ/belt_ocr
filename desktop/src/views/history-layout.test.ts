@@ -257,7 +257,7 @@ describe('历史页布局还原', () => {
     expect(wrapper.get('tbody .history-record-summary').text()).toBe('--')
   })
 
-  it('待复核详情左栏展示证据、右栏展示 OCR 与复核输入', async () => {
+  it('待复核详情采用顶部暗房、通栏抬头、醒目警告条与左三右二复核矩阵', async () => {
     const wrapper = mountPage()
     await flushPromises()
     await openRecord(wrapper)
@@ -274,25 +274,33 @@ describe('历史页布局还原', () => {
               (name) => !name.startsWith('el-') && !name.startsWith('is-'),
             ) || element.className,
         ),
-    ).toEqual(['history-detail-summary', 'history-detail-columns'])
+    ).toEqual([
+      'evidence-preview',
+      'history-detail-summary',
+      'history-alert-strip',
+      'history-review-card',
+      'history-detail-more-wrap',
+    ])
     expect(body.findAll('.history-detail-metric')).toHaveLength(4)
     expect(getMetric(body, '机器编号').text()).toBe(record.machine_name)
     expect(getMetric(body, '完成时间').text()).toBe(formatDate(record.finish_time))
     expect(getMetric(body, '开始时间').text()).toBe(formatDate(record.start_time))
     expect(getMetric(body, '最终频率').text()).toBe('52.125 Hz')
-    expect(
-      body.findAll('.history-original-result .history-slot-value').map((item) => item.text()),
-    ).toEqual(record.recognized_lines)
     expect(body.get('.history-detail-duration').text()).toBe('5.0s')
-    // 复核原因与状态标签同在标题行内，概况区不再单独占一行。
+    // 状态标签在仪器抬头条内，复核原因在通栏醒目警告条中独立强调。
     expect(dialog.get('.history-detail-status').text()).toBe('待复核')
-    expect(dialog.get('.history-detail-reason').text()).toBe(`复核原因：${record.review_reason}`)
-    expect(body.find('.history-detail-reason').exists()).toBe(false)
-    // 正式识别文字按位数填入对应输入框，合格状态不显示提示。
+    expect(body.get('.history-alert-strip').classes()).not.toContain('is-archived')
+    expect(body.get('.history-detail-reason').text()).toBe(record.review_reason)
+    // 正式识别文字按左三右二填入对应输入框，缺失项与改动项即时提供行内提示。
     expect(getReviewField(body, '>8位文字')).toBe('BATCH20261016G')
     expect(getReviewField(body, '8位文字')).toBe('1234567A')
     expect(getReviewField(body, '3位文字')).toBe('003')
     expect(getReviewField(body, '2位文字')).toBe('45')
+    await setReviewField(wrapper, '2位文字', '')
+    expect(body.findAll('.history-inline-warn-badge').map((badge) => badge.text())).toEqual(['缺失'])
+    await setReviewField(wrapper, '2位文字', '46')
+    expect(body.get('.history-inline-old').text()).toBe('45')
+    await setReviewField(wrapper, '2位文字', '45')
     expect(body.findAll('.history-review-error')).toHaveLength(0)
     expect(body.find('.history-review-summary').exists()).toBe(false)
     expect(body.find('.evidence-select-checkbox input').exists()).toBe(true)
@@ -304,39 +312,47 @@ describe('历史页布局还原', () => {
     const metaLabels = body.findAll('.el-descriptions__label').map((item) => item.text())
     expect(metaLabels).not.toContain('复核时间')
     expect(dialog.get('.history-detail-actions').element.parentElement).toBe(dialog.element)
+    expect(dialog.get('.history-detail-actions').text()).not.toContain(record.cycle_id)
     expect(requests.some((request) => request.url.pathname === `${recordPath}/evidence`)).toBe(true)
   })
 
   it.each([null, ['人工结果'], []])(
-    '已复核详情保留原文与人工结果，禁止再次编辑：%s',
+    '已复核详情展示只读最终结果并禁止再次编辑：%s',
     async (reviewedLines) => {
       record = { ...record, reviewed_at: '2026-10-03T11:00:00Z', reviewed_lines: reviewedLines }
       const wrapper = mountPage()
       await flushPromises()
       await openRecord(wrapper)
-      expect(wrapper.findAll('.history-result-panel')).toHaveLength(2)
-      expect(
-        wrapper.findAll('.history-original-result .history-slot-value').map((item) => item.text()),
-      ).toEqual(record.recognized_lines)
-      const expectedFinal = reviewedLines ?? record.recognized_lines
-      if (expectedFinal.length) {
+      expect(wrapper.find('.history-final-result').exists()).toBe(true)
+      if (reviewedLines === null) {
+        expect(wrapper.get('.history-final-result .history-read-main').text()).toBe(
+          'BATCH20261016G',
+        )
+        expect(
+          wrapper.findAll('.history-final-result .history-read-code').map((item) => item.text()),
+        ).toEqual(['003', '45'])
         expect(
           wrapper
-            .findAll('.history-final-result .history-slot-value')
-            .map((item) => item.text().replace(/\s*已改$/, '')),
-        ).toEqual(expectedFinal)
+            .findAll('.history-final-result .history-read-serial-cell')
+            .map((item) => item.text()),
+        ).toEqual(['1234567A'])
+        expect(wrapper.findAll('.history-final-result .is-changed')).toHaveLength(0)
+      } else if (reviewedLines.length) {
+        expect(wrapper.get('.history-final-result .history-readonly-plain').text()).toContain(
+          '人工结果',
+        )
       } else {
-        expect(wrapper.get('.history-final-result .history-result-text').text()).toBe('--')
+        expect(wrapper.get('.history-final-result .history-readonly-empty').text()).toBe('--')
       }
-      expect(wrapper.get('.history-final-result').text()).toContain('已确认')
-      expect(wrapper.get('.history-detail-reason').text()).toBe(`复核原因：${record.review_reason}`)
+      expect(wrapper.get('.history-alert-strip').classes()).toContain('is-archived')
+      expect(wrapper.get('.history-detail-reason').text()).toBe(record.review_reason)
       expect(wrapper.find('.history-review-card').exists()).toBe(false)
       expect(wrapper.find('.history-review-actions').exists()).toBe(false)
       expect(getDescription(wrapper, '复核时间').text()).toBe(formatDate(record.reviewed_at))
     },
   )
 
-  it('OCR 原始结果和人工最终结果分别按分槽显示并高亮人工改动项', async () => {
+  it('已复核详情按左三右二展示最终结果，并内联高亮改动与原 OCR 删除线', async () => {
     record = {
       ...record,
       recognized_items: [
@@ -357,29 +373,23 @@ describe('历史页布局还原', () => {
     const wrapper = mountPage()
     await flushPromises()
     await openRecord(wrapper)
+    const leftLines = wrapper.findAll('.history-final-result .history-codes-left .history-slot-line')
     expect(
-      wrapper
-        .findAll('.history-original-result .history-slot-row')
-        .map((row) => [row.get('.history-slot-badge').text(), row.get('.history-slot-value').text()]),
-    ).toEqual([
-      ['>8', 'BATCH20261016G'],
-      ['8位', '1234567A'],
-      ['3位', '003'],
-      ['2位', '45'],
-    ])
-    const finalRows = wrapper.findAll('.history-final-result .history-slot-row')
-    expect(
-      finalRows.map((row) => [
-        row.get('.history-slot-badge').text(),
-        row.get('.history-slot-value').text().replace(/\s*已改$/, ''),
-        row.get('.history-slot-value').classes().includes('is-changed'),
+      leftLines.map((line) => [
+        line.get('.history-slot-key').text(),
+        line.get('.history-read-main, .history-read-code').text(),
+        line.get('.history-read-main, .history-read-code').classes().includes('is-changed'),
+        line.find('.history-inline-old').exists() ? line.get('.history-inline-old').text() : '',
       ]),
     ).toEqual([
-      ['>8', 'BATCH20261016G', false],
-      ['8位', '292621', true],
-      ['3位', '12', true],
-      ['2位', '0', true],
+      ['>8', 'BATCH20261016G', false, ''],
+      ['3位', '12', true, '003'],
+      ['2位', '0', true, '45'],
     ])
+    const serialCell = wrapper.get('.history-final-result .history-read-serial-cell')
+    expect(serialCell.get('span').text()).toBe('292621')
+    expect(serialCell.get('span').classes()).toContain('is-changed')
+    expect(serialCell.get('.history-inline-old').text()).toBe('1234567A')
   })
 
   it('只确认原 OCR 时，人工最终结果沿用 OCR 类别且不标记改动', async () => {
@@ -393,13 +403,13 @@ describe('历史页布局还原', () => {
     const wrapper = mountPage()
     await flushPromises()
     await openRecord(wrapper)
-    const row = wrapper.get('.history-final-result .history-slot-row')
-    expect(row.get('.history-slot-badge').text()).toBe('8位')
-    expect(row.get('.history-slot-value').text()).toBe('1234567A')
-    expect(row.get('.history-slot-value').classes()).not.toContain('is-changed')
+    const serialCell = wrapper.get('.history-final-result .history-read-serial-cell')
+    expect(serialCell.get('span').text()).toBe('1234567A')
+    expect(serialCell.get('span').classes()).not.toContain('is-changed')
+    expect(serialCell.find('.history-inline-old').exists()).toBe(false)
   })
 
-  it('OCR 缺少 2 位时显示缺失槽位，人工最终结果只显示保存的文字', async () => {
+  it('OCR 缺少 2 位且人工仅保留 8 位时，只读矩阵准确标记改动与未改动的缺失位', async () => {
     record = {
       ...record,
       recognized_lines: ['BATCH20261016G', '1234567A', '003'],
@@ -415,23 +425,23 @@ describe('历史页布局还原', () => {
     const wrapper = mountPage()
     await flushPromises()
     await openRecord(wrapper)
+    const leftLines = wrapper.findAll('.history-final-result .history-codes-left .history-slot-line')
     expect(
-      wrapper
-        .findAll('.history-original-result .history-slot-row')
-        .map((row) => [
-          row.get('.history-slot-badge').text(),
-          row.get('.history-slot-value').text(),
-          row.get('.history-slot-value').classes().includes('is-missing'),
-        ]),
+      leftLines.map((line) => [
+        line.get('.history-slot-key').text(),
+        line.get('.history-read-main, .history-read-code').text(),
+        line.get('.history-read-main, .history-read-code').classes().includes('is-changed'),
+        line.find('.history-inline-old').exists() ? line.get('.history-inline-old').text() : '',
+      ]),
     ).toEqual([
-      ['>8', 'BATCH20261016G', false],
-      ['8位', '1234567A', false],
-      ['3位', '003', false],
-      ['2位', '缺失', true],
+      ['>8', '—', true, 'BATCH20261016G'],
+      ['3位', '—', true, '003'],
+      ['2位', '—', false, ''],
     ])
-    const finalRow = wrapper.get('.history-final-result .history-slot-row')
-    expect(finalRow.get('.history-slot-badge').text()).toBe('8位')
-    expect(finalRow.get('.history-slot-value').text()).toContain('292621')
+    const serialCell = wrapper.get('.history-final-result .history-read-serial-cell')
+    expect(serialCell.get('span').text()).toBe('292621')
+    expect(serialCell.get('span').classes()).toContain('is-changed')
+    expect(serialCell.get('.history-inline-old').text()).toBe('1234567A')
   })
 
   it('正常记录只有原始结果，隐藏复核原因、最终结果和编辑操作', async () => {
@@ -440,18 +450,25 @@ describe('历史页布局还原', () => {
     await flushPromises()
     await openRecord(wrapper)
     expect(wrapper.get('.history-detail-status').text()).toBe('正常')
+    const leftLines = wrapper.findAll(
+      '.history-original-result .history-codes-left .history-slot-line',
+    )
     expect(
-      wrapper
-        .findAll('.history-original-result .history-slot-row')
-        .map((row) => [row.get('.history-slot-badge').text(), row.get('.history-slot-value').text()]),
+      leftLines.map((line) => [
+        line.get('.history-slot-key').text(),
+        line.get('.history-read-main, .history-read-code').text(),
+      ]),
     ).toEqual([
-      ['>8', '缺失'],
-      ['8位', '缺失'],
-      ['3位', '缺失'],
-      ['2位', '缺失'],
+      ['>8', '—'],
+      ['3位', '—'],
+      ['2位', '—'],
     ])
+    expect(wrapper.get('.history-original-result .history-codes-right .history-read-code').text()).toBe(
+      '—',
+    )
     expect(getMetric(wrapper, '最终频率').text()).toBe('—')
     expect(wrapper.find('.history-final-result').exists()).toBe(false)
+    expect(wrapper.find('.history-alert-strip').exists()).toBe(false)
     expect(wrapper.find('.history-detail-reason').exists()).toBe(false)
     expect(wrapper.find('.history-review-card').exists()).toBe(false)
   })
@@ -491,12 +508,11 @@ describe('历史页布局还原', () => {
       selected_image_ids: ['evidence-1'],
     })
     expect(wrapper.find('.history-review-card').exists()).toBe(false)
-    expect(wrapper.get('.history-final-result .history-slot-value').text()).toContain(
-      'SERVER-NORMALIZED',
-    )
-    expect(wrapper.get('.history-final-result .history-slot-value').classes()).toContain(
+    expect(wrapper.get('.history-final-result .history-read-main').text()).toBe('SERVER-NORMALIZED')
+    expect(wrapper.get('.history-final-result .history-read-main').classes()).toContain(
       'is-changed',
     )
+    expect(wrapper.get('.history-final-result .history-inline-old').text()).toBe('BATCH20261016G')
 
     // 重新读取另一条待复核状态，完成复核按钮继续提交当前草稿。
     record = { ...initialRecord }

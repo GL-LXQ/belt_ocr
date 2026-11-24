@@ -782,27 +782,85 @@ describe('周期详情左栏证据复核面板', () => {
     expect(wrapper.get('[aria-label="放大查看原图"]').attributes('disabled')).toBeUndefined()
   })
 
-  it('详情面板提供一键保留当前图片按钮和画布缩放控制', async () => {
+  it('详情面板提供一键保留此图、精密光学放大镜与 180 度翻转控制', async () => {
     const { wrapper, imageIds } = mountDetail(3)
     await flushPromises()
 
+    // 验证底部胶片带一键保留开关与复选框双向同步。
     const keepButton = wrapper.get('.evidence-detail-keep-btn')
-    expect(keepButton.text()).toContain('保留当前图片')
+    expect(keepButton.text()).toContain('保留此图')
     expect(keepButton.attributes('aria-pressed')).toBe('false')
 
     await keepButton.trigger('click')
     expect(imageIds.value).toEqual(['1'])
-    expect(wrapper.get('.evidence-detail-keep-btn').text()).toContain('已保留当前图片')
+    expect(wrapper.get('.evidence-detail-keep-btn').text()).toContain('已保留')
     expect(wrapper.get('.evidence-detail-keep-btn').attributes('aria-pressed')).toBe('true')
     expect(
       (wrapper.findAll('.evidence-select-checkbox input')[0]!.element as HTMLInputElement).checked,
     ).toBe(true)
 
-    await wrapper.get('[aria-label="放大预览图"]').trigger('click')
-    expect(wrapper.get('.evidence-canvas-zoom-label').text()).toBe('150%')
-    expect(wrapper.get('.evidence-detail-canvas').classes()).toContain('is-zoomed')
-    await wrapper.get('[aria-label="重置预览缩放"]').trigger('click')
-    expect(wrapper.get('.evidence-canvas-zoom-label').text()).toBe('100%')
+    // 开启精密光学放大镜，验证倍率滚轮调节与快捷键 Z（忽略组合键）。
+    const loupeButton = wrapper.get('[aria-label="精密光学放大镜"]')
+    expect(loupeButton.attributes('aria-pressed')).toBe('false')
+    expect(document.body.querySelector('.evidence-optical-loupe')).toBeNull()
+
+    await loupeButton.trigger('click')
+    expect(loupeButton.attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('.evidence-detail-canvas').classes()).toContain('loupe-ready')
+    expect(wrapper.get('.evidence-loupe-hint').text()).toContain('3.0×')
+    expect(document.body.querySelector('.evidence-optical-loupe')).not.toBeNull()
+
+    // 模拟已解码原图与 object-fit: contain 留黑区域，验证镜片仅在图像区内显示。
+    const imgElement = wrapper.get('.evidence-detail-image img').element as HTMLImageElement
+    Object.defineProperty(imgElement, 'naturalWidth', { value: 1280, configurable: true })
+    Object.defineProperty(imgElement, 'naturalHeight', { value: 1024, configurable: true })
+    vi.spyOn(imgElement, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 800,
+      bottom: 256,
+      width: 800,
+      height: 256,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    })
+    await wrapper.get('.evidence-detail-canvas').trigger('mousemove', { clientX: 400, clientY: 128 })
+    expect(
+      document.body.querySelector('.evidence-optical-loupe')?.classList.contains('visible'),
+    ).toBe(true)
+    await wrapper.get('.evidence-detail-canvas').trigger('mousemove', { clientX: 20, clientY: 128 })
+    expect(
+      document.body.querySelector('.evidence-optical-loupe')?.classList.contains('visible'),
+    ).toBe(false)
+
+    await wrapper.get('.evidence-detail-canvas').trigger('wheel', { deltaY: -100 })
+    expect(wrapper.get('.evidence-loupe-hint').text()).toContain('3.5×')
+    await wrapper.get('.evidence-detail-canvas').trigger('wheel', { deltaY: 100 })
+    expect(wrapper.get('.evidence-loupe-hint').text()).toContain('3.0×')
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true }))
+    await flushPromises()
+    expect(loupeButton.attributes('aria-pressed')).toBe('true')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z' }))
+    await flushPromises()
+    expect(loupeButton.attributes('aria-pressed')).toBe('false')
+    expect(document.body.querySelector('.evidence-optical-loupe')).toBeNull()
+
+    // 切换 180 度翻转并验证快捷键 R 与组合键隔离。
+    const rotateButton = wrapper.get('[aria-label="翻转 180 度"]')
+    expect(rotateButton.attributes('aria-pressed')).toBe('false')
+    await rotateButton.trigger('click')
+    expect(rotateButton.attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('.evidence-detail-stage').classes()).toContain('is-rotated')
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', metaKey: true }))
+    await flushPromises()
+    expect(rotateButton.attributes('aria-pressed')).toBe('true')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r' }))
+    await flushPromises()
+    expect(rotateButton.attributes('aria-pressed')).toBe('false')
+    expect(wrapper.get('.evidence-detail-stage').classes()).not.toContain('is-rotated')
   })
 
   it('详情面板空状态保留原有提示，不渲染缩略图与分页', async () => {

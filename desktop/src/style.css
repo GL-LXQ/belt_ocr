@@ -63,6 +63,14 @@
   --mist-border-soft: #e7ecf3;
   --mist-optical-bg: #1e2734;
   --mist-optical-border: #2c384a;
+  --mist-darkroom-bg: #07090d;
+  --mist-darkroom-strip: #0d1017;
+  --mist-darkroom-border: rgb(255 255 255 / 10%);
+  --mist-amber-alert-bg: #fff7e6;
+  --mist-amber-alert-border: #f2c46d;
+  --mist-amber-strong: #b45309;
+  --mist-amber-solid: #d97706;
+  --mist-amber-muted-bg: #fdfbf5;
   --mist-row-pending-bg: #fffcf5;
   --mist-row-pending-hover: #fdf5e6;
   --mist-machine-tone-0: #376dca;

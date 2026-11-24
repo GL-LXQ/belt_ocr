@@ -724,7 +724,9 @@ describe('历史页面延迟读取与缓存', () => {
     expect(requests.some((request) => request.url.pathname.endsWith('/evidence'))).toBe(false)
     await wrapper.get('[aria-label="查看周期 tab-evidence"]').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('OCR 识别结果')
+    expect(wrapper.get('[role="dialog"]').text()).toContain('周期详情')
+    expect(wrapper.find('.history-review-editor').exists()).toBe(true)
+    expect(getReviewField(wrapper, '>8位文字')).toBe('BATCH20261016G')
 
     const evidenceRequest = requests.find((request) => request.url.pathname.endsWith('/evidence'))!
     expect(evidenceRequest.url.searchParams.get('page_size')).toBe('6')
