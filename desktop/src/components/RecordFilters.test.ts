@@ -14,38 +14,52 @@ beforeEach(() => {
 afterEach(() => wrapper.unmount())
 
 describe('Element Plus 记录筛选', () => {
-  it('查询条件保留简短标签，搜索框使用自身的可访问名称', () => {
+  it('顶部展示快捷状态分段与核心筛选标签，搜索框使用自身的可访问名称', () => {
+    const statusLabels = wrapper
+      .findAll('.status-segment-btn')
+      .map((button) => button.text())
+    expect(statusLabels).toEqual(['全部', '待复核', '已复核', '正常'])
+    expect(wrapper.get('.status-segment-btn.active').text()).toBe('全部')
+
     const labels = wrapper
       .findAll('.filter-panel .el-form-item__label')
       .map((label) => label.text())
-    expect(labels).toEqual(['机器', '状态', '日期', '匹配', '位数'])
+    expect(labels).toEqual(['机器', '日期', '匹配', '位数'])
     expect(wrapper.find('.search-field .el-form-item__label').exists()).toBe(false)
     expect(wrapper.get('input[aria-label="搜索识别文字"]').attributes('placeholder')).toBe(
       '搜索识别文字',
     )
   })
 
-  it('首次进入直接显示全部机器和全部状态，而不是请选择', async () => {
+  it('点击状态分段按钮更新筛选草稿并发出快捷切换事件', async () => {
+    const pendingButton = wrapper
+      .findAll('.status-segment-btn')
+      .find((button) => button.text() === '待复核')!
+    await pendingButton.trigger('click')
+    expect(wrapper.emitted('update:modelValue')!.at(-1)).toEqual([
+      { ...emptyFilters(), review_status: 'pending' },
+    ])
+    expect(wrapper.emitted('quickStatus')).toEqual([['pending']])
+  })
+
+  it('首次进入直接显示全部机器、包含文字和不限位数，而不是请选择', async () => {
     await flushPromises()
     const selects = wrapper.findAllComponents(ElSelect)
     expect(selects.map((select) => select.props('modelValue'))).toEqual([
-      '__all__',
       '__all__',
       'contains',
       '__all__',
     ])
     expect(selects[0]!.get('.el-select__placeholder').text()).toBe('全部机器')
-    expect(selects[1]!.get('.el-select__placeholder').text()).toBe('全部状态')
-    expect(selects[2]!.get('.el-select__placeholder').text()).toBe('包含文字')
-    expect(selects[3]!.get('.el-select__placeholder').text()).toBe('不限位数')
+    expect(selects[1]!.get('.el-select__placeholder').text()).toBe('包含文字')
+    expect(selects[2]!.get('.el-select__placeholder').text()).toBe('不限位数')
     expect(wrapper.emitted('search')).toBeUndefined()
   })
 
   it('选择全部选项后业务条件仍然使用空字符串', async () => {
     const cases = [
       { index: 0, field: 'machine_id' },
-      { index: 1, field: 'review_status' },
-      { index: 3, field: 'text_length' },
+      { index: 2, field: 'text_length' },
     ] as const
     for (const { index, field } of cases) {
       await wrapper.setProps({ modelValue: { ...emptyFilters(), [field]: '1' } })
@@ -55,12 +69,28 @@ describe('Element Plus 记录筛选', () => {
     }
   })
 
-  it('直接显示原更多筛选中的条件，不再提供折叠入口', () => {
-    expect(wrapper.find('button').text()).not.toContain('更多筛选')
-    expect(wrapper.find('.filter-expanded').exists()).toBe(false)
-    expect(wrapper.findAllComponents(ElSelect)).toHaveLength(4)
+  it('默认收起高级筛选，点击展开并统计已生效的高级条件数量', async () => {
+    const toggle = wrapper.get('.advanced-filter-toggle')
+    const panel = wrapper.get('#history-advanced-filters').element as HTMLElement
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find('.advanced-count-badge').exists()).toBe(false)
+    expect(panel.style.display).toBe('none')
+
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    expect(panel.style.display).toBe('')
     expect(wrapper.find('[aria-label="文字匹配"]').exists()).toBe(true)
     expect(wrapper.find('[aria-label="完整行位数"]').exists()).toBe(true)
+
+    await wrapper.setProps({
+      modelValue: {
+        ...emptyFilters(),
+        text_match_mode: 'exact',
+        text_length: '8',
+        additional_text_conditions: [{ length: '3', text: '731' }],
+      },
+    })
+    expect(wrapper.get('.advanced-count-badge').text()).toBe('3')
   })
 
   it('选择和输入只更新草稿，提交才触发查询', async () => {
@@ -68,7 +98,7 @@ describe('Element Plus 记录筛选', () => {
     expect(wrapper.emitted('update:modelValue')!.at(-1)).toEqual([
       { ...emptyFilters(), text_query: 'ABC' },
     ])
-    wrapper.findAllComponents(ElSelect)[0].vm.$emit('update:modelValue', '1')
+    wrapper.findAllComponents(ElSelect)[0]!.vm.$emit('update:modelValue', '1')
     await flushPromises()
     expect(wrapper.emitted('update:modelValue')!.at(-1)).toEqual([
       { ...emptyFilters(), machine_id: '1' },
@@ -79,9 +109,10 @@ describe('Element Plus 记录筛选', () => {
   })
 
   it('文字匹配和完整行位数只更新草稿', async () => {
-    wrapper.findAllComponents(ElSelect)[2].vm.$emit('update:modelValue', 'exact')
+    await wrapper.get('.advanced-filter-toggle').trigger('click')
+    wrapper.findAllComponents(ElSelect)[1]!.vm.$emit('update:modelValue', 'exact')
     await wrapper.setProps({ modelValue: { ...emptyFilters(), text_match_mode: 'exact' } })
-    wrapper.findAllComponents(ElSelect)[3].vm.$emit('update:modelValue', 'long')
+    wrapper.findAllComponents(ElSelect)[2]!.vm.$emit('update:modelValue', 'long')
     await flushPromises()
     expect(wrapper.emitted('update:modelValue')!.at(-1)).toEqual([
       { ...emptyFilters(), text_match_mode: 'exact', text_length: 'long' },
@@ -91,6 +122,7 @@ describe('Element Plus 记录筛选', () => {
 
   it('按需添加和移除唯一的附加文字条件', async () => {
     const body = new DOMWrapper(document.body)
+    await wrapper.get('.advanced-filter-toggle').trigger('click')
     await wrapper.get('.add-text-condition-button').trigger('click')
     await flushPromises()
     await body
@@ -140,7 +172,7 @@ describe('Element Plus 记录筛选', () => {
         additional_text_conditions: [{ length: '3', text: 'ABC' }],
       },
     })
-    const textLengthSelect = wrapper.findAllComponents(ElSelect)[3]!
+    const textLengthSelect = wrapper.findAllComponents(ElSelect)[2]!
     const emittedCount = wrapper.emitted('update:modelValue')?.length ?? 0
     textLengthSelect.vm.$emit('update:modelValue', '3')
     await flushPromises()

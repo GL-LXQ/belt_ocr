@@ -28,8 +28,8 @@ export function usePagedTableRowHeight(
     }
     const availableHeight = resultsMain.clientHeight - header.offsetHeight
     if (availableHeight <= 0) return
-    // 按结果区剩余高度分配 20 行，行高取整数避免累计误差撑出滚动条。
-    const minimumTableRowHeight = 24
+    // 大屏上按 20 行平分剩余高度，小屏保底 42px 舒适行高并在表体内滚动。
+    const minimumTableRowHeight = 42
     table.style.setProperty(
       '--table-row-height',
       `${Math.max(minimumTableRowHeight, Math.floor(availableHeight / 20))}px`,

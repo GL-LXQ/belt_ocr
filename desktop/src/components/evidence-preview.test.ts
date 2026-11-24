@@ -782,6 +782,29 @@ describe('周期详情左栏证据复核面板', () => {
     expect(wrapper.get('[aria-label="放大查看原图"]').attributes('disabled')).toBeUndefined()
   })
 
+  it('详情面板提供一键保留当前图片按钮和画布缩放控制', async () => {
+    const { wrapper, imageIds } = mountDetail(3)
+    await flushPromises()
+
+    const keepButton = wrapper.get('.evidence-detail-keep-btn')
+    expect(keepButton.text()).toContain('保留当前图片')
+    expect(keepButton.attributes('aria-pressed')).toBe('false')
+
+    await keepButton.trigger('click')
+    expect(imageIds.value).toEqual(['1'])
+    expect(wrapper.get('.evidence-detail-keep-btn').text()).toContain('已保留当前图片')
+    expect(wrapper.get('.evidence-detail-keep-btn').attributes('aria-pressed')).toBe('true')
+    expect(
+      (wrapper.findAll('.evidence-select-checkbox input')[0]!.element as HTMLInputElement).checked,
+    ).toBe(true)
+
+    await wrapper.get('[aria-label="放大预览图"]').trigger('click')
+    expect(wrapper.get('.evidence-canvas-zoom-label').text()).toBe('150%')
+    expect(wrapper.get('.evidence-detail-canvas').classes()).toContain('is-zoomed')
+    await wrapper.get('[aria-label="重置预览缩放"]').trigger('click')
+    expect(wrapper.get('.evidence-canvas-zoom-label').text()).toBe('100%')
+  })
+
   it('详情面板空状态保留原有提示，不渲染缩略图与分页', async () => {
     const { wrapper } = mountDetail(0)
     await flushPromises()

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, ref } from 'vue'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { configureApi } from '../lib/api'
 import { useRecords } from './useRecords'
@@ -195,5 +196,39 @@ describe('历史组合查询参数', () => {
     expect(records.applied.value.additional_text_conditions).toEqual([])
     expect(records.applied.value.text_query).toBe('')
     expect(records.filters.value.additional_text_conditions).toHaveLength(1)
+  })
+
+  it('读取路由携带的 review_status 与 machine_id 参数自动筛选，切换状态时清理旧参数', async () => {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/history', component: { template: '<div />' } }],
+    })
+    await router.push({ path: '/history', query: { review_status: 'pending', machine_id: '2' } })
+    await router.isReady()
+
+    let routedRecords!: ReturnType<typeof useRecords>
+    const RoutedHost = defineComponent({
+      setup() {
+        routedRecords = useRecords()
+        return () => null
+      },
+    })
+    const routedWrapper = mount(RoutedHost, {
+      global: { plugins: [router] },
+    })
+    await flushPromises()
+
+    const latest = requests.filter((url) => url.pathname.endsWith('/records')).at(-1)!
+    expect(latest.searchParams.get('review_status')).toBe('pending')
+    expect(latest.searchParams.get('machine_id')).toBe('2')
+    expect(routedRecords.applied.value.review_status).toBe('pending')
+
+    await routedRecords.selectReviewStatus('')
+    await flushPromises()
+    const afterQuickSwitch = requests.filter((url) => url.pathname.endsWith('/records')).at(-1)!
+    expect(afterQuickSwitch.searchParams.has('review_status')).toBe(false)
+    expect(router.currentRoute.value.query.review_status).toBeUndefined()
+
+    routedWrapper.unmount()
   })
 })

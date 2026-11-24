@@ -1,7 +1,20 @@
-import { computed, onActivated, onMounted, ref, watch } from 'vue'
+import {
+  computed,
+  inject,
+  onActivated,
+  onDeactivated,
+  onMounted,
+  onScopeDispose,
+  ref,
+  watch,
+} from 'vue'
+import { routeLocationKey, routerKey } from 'vue-router'
 import { api, query } from '../lib/api'
 import { useRequest } from './useRequest'
 import type { RecordFilters, RecordMachine, RecordPage } from '../lib/types'
+
+const VALID_REVIEW_STATUSES = new Set(['normal', 'pending', 'reviewed'])
+
 export const emptyFilters = (): RecordFilters => ({
   review_status: '',
   machine_id: '',
@@ -12,10 +25,12 @@ export const emptyFilters = (): RecordFilters => ({
   text_length: '',
   additional_text_conditions: [],
 })
+
 // 按后端规则去除空白并转大写，用于检查有效文字及位数。
 function normalizeQueryText(text: string) {
   return text.replace(/[\p{White_Space}\u001c-\u001f]/gu, '').toUpperCase()
 }
+
 // 将追加条件序列化为 GET 查询参数。
 function toRequestFilters(filters: RecordFilters) {
   const { additional_text_conditions, ...requestFilters } = filters
@@ -26,8 +41,11 @@ function toRequestFilters(filters: RecordFilters) {
       : undefined,
   }
 }
-/** 管理筛选草稿、分页及页面激活时的刷新。Args: 每页数量。Returns: 筛选、分页、读取状态。 */
+
+/** 管理筛选草稿、路由联动、分页及页面激活时的刷新。Args: 每页数量。Returns: 筛选、分页、读取状态。 */
 export function useRecords(pageSize = 20) {
+  const route = inject(routeLocationKey, null)
+  const router = inject(routerKey, null)
   const filters = ref(emptyFilters())
   const applied = ref(emptyFilters())
   const machines = ref<RecordMachine[]>([])
@@ -41,6 +59,30 @@ export function useRecords(pageSize = 20) {
   const stale = computed(() =>
     Boolean(request.data.value && loadedQuery.value !== requestedQuery.value),
   )
+
+  // 读取当前路由携带的历史筛选参数。
+  function readRouteFilterParams() {
+    if (!route) return null
+    const rawStatus = route.query.review_status
+    const rawMachineId = route.query.machine_id
+    const reviewStatus =
+      typeof rawStatus === 'string' && VALID_REVIEW_STATUSES.has(rawStatus) ? rawStatus : ''
+    const machineId = typeof rawMachineId === 'string' && rawMachineId.trim() ? rawMachineId.trim() : ''
+    if (!reviewStatus && !machineId) return null
+    return {
+      review_status: reviewStatus,
+      machine_id: machineId,
+    }
+  }
+
+  // 用户手动重置或切换状态后清理地址栏残留的跳转筛选参数。
+  function clearRouteFilterQuery() {
+    if (!route || !router || route.path !== '/history') return
+    if (!route.query.review_status && !route.query.machine_id) return
+    const { review_status: _status, machine_id: _machine, ...remainingQuery } = route.query
+    void router.replace({ query: remainingQuery })
+  }
+
   /**
    * 读取目标页，保留只读的已确认结果直到新查询完成。
    * Args: target: 要读取的页码。
@@ -52,6 +94,7 @@ export function useRecords(pageSize = 20) {
     const nextQuery = query({ ...currentFilters, page: target, page_size: pageSize })
     page.value = target
     requestedQuery.value = nextQuery
+
     // 读取目标页；记录减少导致越过末页时，改读新的末页。
     await request.run(async (signal) => {
       let currentPage = target
@@ -64,6 +107,7 @@ export function useRecords(pageSize = 20) {
       }
     })
   }
+
   /**
    * 读取历史记录中的机器筛选选项。
    * Returns: Promise<void> // 读取成功后更新机器列表，失败时保留已有列表
@@ -78,6 +122,7 @@ export function useRecords(pageSize = 20) {
       // 读取失败时保留已有机器列表。
     }
   }
+
   // 同步提交显示页码、查询标识和过渡版本，避免先渲染新行再测量旧高度。
   watch(
     request.data,
@@ -94,6 +139,7 @@ export function useRecords(pageSize = 20) {
     },
     { flush: 'sync' },
   )
+
   async function search() {
     // 过滤空白追加条件，并复制当前草稿。
     const filledAdditionalConditions = filters.value.additional_text_conditions
@@ -129,23 +175,83 @@ export function useRecords(pageSize = 20) {
     }
     await load(1)
   }
+
+  /**
+   * 通过顶部状态分段快捷切换复核状态并立即查询。
+   * Args: status: 目标复核状态（空字符串代表全部）。
+   * Returns: Promise<void>
+   */
+  async function selectReviewStatus(status: string) {
+    filters.value = {
+      ...filters.value,
+      review_status: status,
+    }
+    clearRouteFilterQuery()
+    await search()
+  }
+
   function reset() {
     filterNotice.value = ''
     filters.value = emptyFilters()
+    clearRouteFilterQuery()
     void search()
   }
+
+  // 路由携带显式筛选参数时覆盖当前草稿并立刻查询。
+  function applyRouteSelection() {
+    const routeParams = readRouteFilterParams()
+    if (!routeParams) return false
+    filters.value = {
+      ...emptyFilters(),
+      ...routeParams,
+    }
+    void search()
+    return true
+  }
+
+  let active = false
   let activated = false
-  // 返回已打开过的页面时刷新记录和机器筛选选项。
+
+  onScopeDispose(() => {
+    active = false
+  })
+
+  onDeactivated(() => {
+    active = false
+  })
+
+  // 返回已打开过的页面时同步路由参数或刷新当前查询与机器选项。
   onActivated(() => {
+    active = true
     if (activated) {
-      void Promise.all([load(), loadRecordMachines()])
+      if (!applyRouteSelection()) {
+        void load()
+      }
+      void loadRecordMachines()
     }
     activated = true
   })
+
   onMounted(() => {
-    // 首次打开时读取记录和机器筛选选项。
-    void Promise.all([load(), loadRecordMachines()])
+    // 首次打开时优先应用路由跳转筛选，否则读取默认列表。
+    active = true
+    if (!applyRouteSelection()) {
+      void load()
+    }
+    void loadRecordMachines()
   })
+
+  if (route) {
+    watch(
+      () => [route.query.review_status, route.query.machine_id],
+      () => {
+        if (active && route.path === '/history') {
+          applyRouteSelection()
+        }
+      },
+    )
+  }
+
   return {
     ...request,
     filters,
@@ -157,6 +263,7 @@ export function useRecords(pageSize = 20) {
     revision,
     load,
     search,
+    selectReviewStatus,
     reset,
   }
 }

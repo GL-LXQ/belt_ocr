@@ -449,12 +449,25 @@ describe('历史页面工作流', () => {
     // 编辑筛选不立即请求服务器。
     const initialCount = requests.length
     await wrapper.get('[aria-label="搜索识别文字"]').setValue(' ab + c ')
-    await updateFilter(wrapper, '[aria-label="复核状态"]', 'pending')
     await updateFilter(wrapper, '[aria-label="机器"]', '1')
     expect(requests).toHaveLength(initialCount)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     let latest = requests.filter((request) => request.url.pathname === '/api/v1/records').at(-1)!
+    expect(Object.fromEntries(latest.url.searchParams)).toMatchObject({
+      text_query: ' ab + c ',
+      machine_id: '1',
+      page: '1',
+      page_size: '20',
+    })
+
+    // 点击快捷状态分段立即按对应复核状态查询。
+    await wrapper
+      .findAll('.status-segment-btn')
+      .find((button) => button.text() === '待复核')!
+      .trigger('click')
+    await flushPromises()
+    latest = requests.filter((request) => request.url.pathname === '/api/v1/records').at(-1)!
     expect(Object.fromEntries(latest.url.searchParams)).toMatchObject({
       text_query: ' ab + c ',
       review_status: 'pending',

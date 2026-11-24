@@ -38,11 +38,15 @@ const { data, loading, error } = request
 const page = ref(1)
 const selected = ref(0)
 const zoom = ref(1)
+const detailZoom = ref(1)
 const folderError = ref('')
 const expanded = ref(false)
 const viewActive = ref(true)
 let folderSequence = 0
 const currentImage = computed(() => data.value?.images[selected.value])
+const currentImageSelected = computed(() =>
+  Boolean(currentImage.value && isImageSelected(currentImage.value.image_id)),
+)
 // 详情面板只展示当前页缩略图，每页数量小于完整查看器。
 const pageSize = computed(() => (props.detail ? 6 : 24))
 const currentNumber = computed(
@@ -67,6 +71,7 @@ async function load(target = page.value, index = 0) {
   page.value = target
   selected.value = index
   zoom.value = 1
+  detailZoom.value = 1
   emit('status', { count: null, state: '' })
   // 清空旧列表后读取新页，过期请求不会更新当前预览。
   const result = await request.run(
@@ -111,7 +116,13 @@ async function move(direction: number) {
   else if (next >= 0 && next < data.value.images.length) {
     selected.value = next
     zoom.value = 1
+    detailZoom.value = 1
   }
+}
+
+// 调整详情预览画布的局部缩放比例。
+function stepDetailZoom(delta: number) {
+  detailZoom.value = Math.min(2.5, Math.max(1, Number((detailZoom.value + delta).toFixed(2))))
 }
 /**
  * 请求桌面按周期标识打开证据目录。
@@ -167,6 +178,8 @@ watch(
     emit('status', { count: null, state: '' })
     page.value = 1
     selected.value = 0
+    zoom.value = 1
+    detailZoom.value = 1
     folderError.value = ''
     if (props.active !== false && props.cycleId) void load(1)
   },
@@ -467,6 +480,7 @@ onBeforeUnmount(() => {
     <div
       v-if="loading || currentImage"
       class="evidence-canvas evidence-detail-canvas"
+      :class="{ 'is-zoomed': detailZoom > 1 }"
       tabindex="0"
       aria-label="证据图片；使用左右方向键切换"
       :aria-busy="loading"
@@ -474,13 +488,22 @@ onBeforeUnmount(() => {
       @keydown.right.prevent="move(1)"
     >
       <StatePanel :loading="loading" />
-      <AuthenticatedImage
+      <div
         v-if="currentImage && !loading && !error"
-        class="evidence-detail-image"
-        :path="currentImage.url"
-        :alt="currentImage.filename"
-        :active="active && viewActive"
-      />
+        class="evidence-detail-stage"
+        :style="
+          detailZoom > 1
+            ? { width: `${detailZoom * 100}%`, height: `${detailZoom * 100}%` }
+            : undefined
+        "
+      >
+        <AuthenticatedImage
+          class="evidence-detail-image"
+          :path="currentImage.url"
+          :alt="currentImage.filename"
+          :active="active && viewActive"
+        />
+      </div>
       <ElButton
         circle
         class="evidence-detail-previous"
@@ -499,23 +522,71 @@ onBeforeUnmount(() => {
       >
         <ElIcon :size="19"><ArrowRight /></ElIcon>
       </ElButton>
-      <ElButton
-        circle
-        class="evidence-detail-expand"
-        aria-label="放大查看原图"
-        title="放大查看原图"
-        @click="expandImage(selected)"
+      <div v-if="currentImage && !loading && !error" class="evidence-detail-canvas-tools">
+        <button
+          type="button"
+          class="evidence-canvas-tool-btn"
+          aria-label="缩小预览图"
+          :disabled="detailZoom <= 1"
+          @click="stepDetailZoom(-0.5)"
+        >
+          <ElIcon :size="14"><ZoomOut /></ElIcon>
+        </button>
+        <button
+          type="button"
+          class="evidence-canvas-tool-btn evidence-canvas-zoom-label mono"
+          aria-label="重置预览缩放"
+          @click="detailZoom = 1"
+        >
+          {{ Math.round(detailZoom * 100) }}%
+        </button>
+        <button
+          type="button"
+          class="evidence-canvas-tool-btn"
+          aria-label="放大预览图"
+          :disabled="detailZoom >= 2.5"
+          @click="stepDetailZoom(0.5)"
+        >
+          <ElIcon :size="14"><ZoomIn /></ElIcon>
+        </button>
+        <ElButton
+          circle
+          class="evidence-detail-expand"
+          aria-label="放大查看原图"
+          title="放大查看原图"
+          @click="expandImage(selected)"
+        >
+          <ElIcon :size="15"><FullScreen /></ElIcon>
+        </ElButton>
+      </div>
+      <span class="evidence-detail-number mono">{{ currentNumber }} / {{ data?.count }}</span>
+    </div>
+    <div v-if="currentImage && !loading && !error" class="evidence-detail-stage-bar">
+      <span class="evidence-detail-filename mono" :title="currentImage.filename">
+        {{ currentImage.filename }}
+      </span>
+      <button
+        v-if="selectable"
+        type="button"
+        class="evidence-detail-keep-btn"
+        :class="{ retained: currentImageSelected }"
+        :aria-pressed="currentImageSelected"
+        :aria-label="`保留当前图片 ${currentImage.filename}`"
+        @click="toggleImage(currentImage.image_id)"
       >
-        <ElIcon :size="16"><FullScreen /></ElIcon>
-      </ElButton>
-      <span class="evidence-detail-number">{{ currentNumber }} / {{ data?.count }}</span>
+        <ElIcon :size="14"><Select /></ElIcon>
+        <span>{{ currentImageSelected ? '已保留当前图片' : '保留当前图片' }}</span>
+      </button>
     </div>
     <div v-if="data?.images.length" class="evidence-detail-thumbnails" aria-label="证据图片缩略图">
       <div
         v-for="(image, index) in data.images"
         :key="image.image_id"
         class="evidence-detail-thumbnail"
-        :class="{ active: selected === index }"
+        :class="{
+          active: selected === index,
+          retained: selectable && isImageSelected(image.image_id),
+        }"
       >
         <ElButton
           class="evidence-detail-preview"
@@ -525,6 +596,7 @@ onBeforeUnmount(() => {
             () => {
               selected = index
               zoom = 1
+              detailZoom = 1
             }
           "
         >
@@ -534,7 +606,7 @@ onBeforeUnmount(() => {
             :active="active && viewActive"
             :retryable="false"
           />
-          <span class="evidence-detail-sequence">#{{ (page - 1) * pageSize + index + 1 }}</span>
+          <span class="evidence-detail-sequence mono">#{{ (page - 1) * pageSize + index + 1 }}</span>
         </ElButton>
         <ElCheckbox
           v-if="selectable"
@@ -689,15 +761,25 @@ onBeforeUnmount(() => {
   font-weight: 400;
   font-size: 12px;
 }
-/* 大图使用深色画布，切换、放大和序号控件悬浮在图片之上。 */
+/* 大图使用雾灰光学深炭画布，放大后允许滚动查看皮带细小字符。 */
 .evidence-detail-viewer .evidence-detail-canvas {
   position: relative;
-  height: 330px;
+  height: 372px;
   padding: 0;
   overflow: hidden;
-  border: none;
+  border: 1px solid var(--mist-optical-border);
   border-radius: 10px;
-  background: var(--el-fill-color-darker);
+  background: var(--mist-optical-bg);
+}
+.evidence-detail-viewer .evidence-detail-canvas.is-zoomed {
+  overflow: auto;
+}
+.evidence-detail-stage {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 .evidence-detail-image {
   height: 100%;
@@ -709,8 +791,8 @@ onBeforeUnmount(() => {
   top: 50%;
   transform: translateY(-50%);
   color: var(--el-color-white);
-  border: none;
-  background: rgba(0, 0, 0, 0.45);
+  border: 1px solid rgb(255 255 255 / 16%);
+  background: rgb(15 23 36 / 58%);
 }
 .evidence-detail-previous {
   left: 12px;
@@ -718,30 +800,120 @@ onBeforeUnmount(() => {
 .evidence-detail-next {
   right: 12px;
 }
-.evidence-detail-expand {
+.evidence-detail-canvas-tools {
   position: absolute;
-  top: 12px;
-  right: 12px;
+  top: 10px;
+  right: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgb(15 23 36 / 68%);
+  border: 1px solid rgb(255 255 255 / 14%);
+}
+.evidence-canvas-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  min-width: 26px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
   color: var(--el-color-white);
-  border: none;
-  background: rgba(0, 0, 0, 0.45);
+  font-size: 11px;
+  cursor: pointer;
+}
+.evidence-canvas-tool-btn:hover:not(:disabled) {
+  background: rgb(255 255 255 / 16%);
+}
+.evidence-canvas-tool-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.evidence-canvas-zoom-label {
+  min-width: 40px;
+}
+.evidence-detail-expand {
+  width: 26px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0;
+  color: var(--el-color-white);
+  border: 0;
+  background: transparent;
+}
+.evidence-detail-expand:hover {
+  color: var(--el-color-white);
+  background: rgb(255 255 255 / 16%);
 }
 .evidence-detail-number {
   position: absolute;
-  bottom: 12px;
+  bottom: 10px;
   left: 50%;
   transform: translateX(-50%);
   padding: 3px 10px;
   border-radius: 999px;
   color: var(--el-color-white);
-  background: rgba(0, 0, 0, 0.55);
+  background: rgb(15 23 36 / 68%);
+  border: 1px solid rgb(255 255 255 / 14%);
   font-size: 12px;
+}
+/* 大图下方操作条：文件名与一键留存按钮并排显示。 */
+.evidence-detail-stage-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--mist-surface-subtle);
+  border: 1px solid var(--mist-border-soft);
+}
+.evidence-detail-filename {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+}
+.evidence-detail-keep-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 6px;
+  border: 1px solid var(--mist-border);
+  background: var(--mist-surface);
+  color: var(--el-text-color-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-state) ease,
+    border-color var(--motion-state) ease,
+    color var(--motion-state) ease;
+}
+.evidence-detail-keep-btn:hover {
+  border-color: var(--el-color-success-light-5);
+  color: var(--el-color-success-dark-2);
+  background: var(--el-color-success-light-9);
+}
+.evidence-detail-keep-btn.retained {
+  border-color: var(--el-color-success);
+  background: var(--el-color-success);
+  color: var(--el-color-white);
 }
 /* 缩略图每页六张，复选框与图片选择按钮并列。 */
 .evidence-detail-thumbnails {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 10px;
+  gap: 8px;
 }
 .evidence-detail-thumbnail {
   position: relative;
@@ -749,15 +921,23 @@ onBeforeUnmount(() => {
 }
 .evidence-detail-preview {
   width: 100%;
-  height: 78px;
+  height: 74px;
   padding: 0;
   overflow: hidden;
   border: 2px solid transparent;
   border-radius: 8px;
-  background: var(--el-fill-color-light);
+  background: var(--mist-surface-muted);
+}
+.evidence-detail-thumbnail.retained .evidence-detail-preview {
+  border-color: var(--el-color-success-light-3);
 }
 .evidence-detail-thumbnail.active .evidence-detail-preview {
   border-color: var(--el-color-primary);
+  box-shadow: 0 0 0 2px var(--el-color-primary-light-8);
+}
+.evidence-detail-thumbnail.active.retained .evidence-detail-preview {
+  border-color: var(--el-color-success);
+  box-shadow: 0 0 0 2px var(--el-color-success-light-8);
 }
 .evidence-detail-preview :deep(.authenticated-image) {
   min-height: 0;
