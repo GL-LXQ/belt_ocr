@@ -11,6 +11,7 @@ import {
   watch,
 } from 'vue'
 import OverviewUpperDeck, { type UpperDeckPulseEvent } from '../components/OverviewUpperDeck.vue'
+import { runtime } from '../composables/useRuntime'
 import { api } from '../lib/api'
 import {
   OVERVIEW_DEFAULT_SLOTS,
@@ -72,7 +73,7 @@ let machineLoadController: AbortController | null = null
 const machineSlots = computed<readonly OverviewSlotMachine[]>(() =>
   configuredMachines.value === null
     ? OVERVIEW_DEFAULT_SLOTS
-    : buildOverviewMachineSlots(configuredMachines.value),
+    : buildOverviewMachineSlots(configuredMachines.value, runtime.value?.machines ?? []),
 )
 
 // 实时运行增量、每工位当前频率与周期阶段。
@@ -118,7 +119,7 @@ const periodThumbIndex = computed(() =>
   ),
 )
 
-// 计算三工位的运行/停用/未配置展示模型与吊牌、侧卡文案。
+// 计算三工位的运行/未连接/停用/未配置展示模型与吊牌、侧卡文案。
 const machineOverlayModels = computed(() => {
   const validRates = summary.value.machines
     .filter((item) => item.configured)
@@ -129,6 +130,7 @@ const machineOverlayModels = computed(() => {
   return summary.value.machines.map((machine) => {
     const isUnconfigured = machine.slotState === 'unconfigured'
     const isDisabled = machine.slotState === 'disabled'
+    const isDisconnected = machine.slotState === 'disconnected'
     const isRunning = machine.slotState === 'running'
     const rate = machine.passRate
     const isWarn = isRunning && rate !== null && rate <= minRate + 1.5 && rate < 85
@@ -139,19 +141,23 @@ const machineOverlayModels = computed(() => {
       ? 'unconfigured'
       : isDisabled
         ? 'standby'
-        : machineStageKeys[machine.slotIndex]
+        : isDisconnected
+          ? 'disconnected'
+          : machineStageKeys[machine.slotIndex]
     const stageClass =
       stageKey === 'unconfigured'
         ? 'stage-unconfigured'
         : stageKey === 'standby'
           ? 'stage-standby'
-          : stageKey === 'scanning'
-            ? 'stage-scanning'
-            : stageKey === 'locked_pass'
-              ? 'stage-pass'
-              : stageKey === 'locked_fail'
-                ? 'stage-fail'
-                : 'stage-idle'
+          : stageKey === 'disconnected'
+            ? 'stage-disconnected'
+            : stageKey === 'scanning'
+              ? 'stage-scanning'
+              : stageKey === 'locked_pass'
+                ? 'stage-pass'
+                : stageKey === 'locked_fail'
+                  ? 'stage-fail'
+                  : 'stage-idle'
 
     return {
       slotIndex: machine.slotIndex,
@@ -163,6 +169,7 @@ const machineOverlayModels = computed(() => {
       enabled: machine.enabled,
       isUnconfigured,
       isDisabled,
+      isDisconnected,
       isWarn,
       isSelected,
       isDimmed,
@@ -172,13 +179,17 @@ const machineOverlayModels = computed(() => {
         ? '未配置'
         : isDisabled
           ? '已停用'
-          : machineStageLabels[machine.slotIndex],
+          : isDisconnected
+            ? '未连接'
+            : machineStageLabels[machine.slotIndex],
       periodLabel: isUnconfigured ? '空工位' : periodCardLabels[selectedPeriod.value],
       liveHzText: isUnconfigured
         ? '待接入'
         : isDisabled
           ? '已停用'
-          : `${(machineLiveHz[machine.slotIndex] ?? machine.baseHz).toFixed(1)}Hz`,
+          : isDisconnected
+            ? '未连接'
+            : `${(machineLiveHz[machine.slotIndex] ?? machine.baseHz).toFixed(1)}Hz`,
       yieldText: isUnconfigured || rate === null ? '—' : `${rate.toFixed(1)}%`,
       barWidthPct: isUnconfigured || rate === null ? 0 : Math.max(12, Math.min(100, rate)),
       totalText: isUnconfigured ? '—' : numberFormatter.format(machine.cycleCount),
@@ -617,6 +628,7 @@ onBeforeUnmount(() => {
           class="m-side-card"
           :class="{
             'is-warn': machine.isWarn,
+            'is-disconnected': machine.isDisconnected,
             'is-standby': machine.isDisabled,
             'is-unconfigured': machine.isUnconfigured,
             'is-selected': machine.isSelected,
@@ -700,6 +712,7 @@ onBeforeUnmount(() => {
             :class="{
               active: selectedMachineId === machine.slotIndex,
               'is-warn': machine.isWarn,
+              'is-disconnected': machine.isDisconnected,
               'is-standby': machine.isDisabled,
               'is-unconfigured': machine.isUnconfigured,
             }"
@@ -1024,6 +1037,11 @@ onBeforeUnmount(() => {
   background: var(--ov-amber);
 }
 
+.scope-btn.is-disconnected .scope-dot {
+  background: var(--ov-amber);
+  box-shadow: 0 0 6px rgba(244, 161, 60, 0.72);
+}
+
 .scope-btn.is-standby .scope-dot {
   background: var(--ov-danger);
   box-shadow: 0 0 6px rgba(255, 77, 94, 0.72);
@@ -1162,6 +1180,14 @@ onBeforeUnmount(() => {
 
 .m-badge.stage-idle {
   --stem-col: rgba(124, 170, 214, 0.48);
+}
+
+.m-badge.stage-disconnected {
+  --stem-col: rgba(244, 161, 60, 0.56);
+}
+
+.m-badge.stage-disconnected .m-card {
+  border-color: rgba(244, 161, 60, 0.44);
 }
 
 .m-badge.stage-standby {
@@ -1324,6 +1350,11 @@ onBeforeUnmount(() => {
   box-shadow: none;
 }
 
+.m-badge.stage-disconnected .m-badge-led {
+  background: var(--ov-amber);
+  box-shadow: 0 0 8px rgba(244, 161, 60, 0.8);
+}
+
 .m-badge.stage-standby .m-badge-led {
   background: var(--ov-danger);
   box-shadow: 0 0 8px rgba(255, 77, 94, 0.82);
@@ -1412,6 +1443,13 @@ onBeforeUnmount(() => {
   color: var(--ov-ink-2);
 }
 
+.m-badge.stage-disconnected .m-stage-pill {
+  background: rgba(244, 161, 60, 0.18);
+  border-color: rgba(244, 161, 60, 0.52);
+  color: var(--ov-amber-ink);
+  font-weight: 700;
+}
+
 .m-badge.stage-standby .m-stage-pill {
   background: rgba(255, 77, 94, 0.2);
   border-color: rgba(255, 94, 110, 0.56);
@@ -1461,6 +1499,7 @@ onBeforeUnmount(() => {
     opacity 200ms ease;
 }
 
+.m-badge.stage-disconnected .m-eq i,
 .m-badge.stage-standby .m-eq i {
   background: #6f85a3;
   opacity: 0.32;
@@ -1687,6 +1726,11 @@ onBeforeUnmount(() => {
   --pulse-col: #ffc062;
 }
 
+.m-side-card.is-disconnected {
+  --pin-col: rgba(244, 161, 60, 0.68);
+  --line-col: rgba(118, 142, 174, 0.34);
+}
+
 .m-side-card.is-standby {
   --pin-col: rgba(255, 94, 110, 0.62);
   --line-col: rgba(118, 142, 174, 0.32);
@@ -1794,6 +1838,16 @@ onBeforeUnmount(() => {
   box-shadow: 0 0 9px rgba(244, 161, 60, 0.88);
 }
 
+.m-side-card.is-disconnected .ms-dot {
+  background: var(--ov-amber);
+  box-shadow: 0 0 8px rgba(244, 161, 60, 0.78);
+}
+
+.m-side-card.is-disconnected .ms-hz-val {
+  color: var(--ov-amber-ink);
+  font-weight: 700;
+}
+
 .m-side-card.is-standby .ms-dot {
   background: var(--ov-danger);
   box-shadow: 0 0 8px rgba(255, 77, 94, 0.78);
@@ -1854,6 +1908,7 @@ onBeforeUnmount(() => {
   background: linear-gradient(90deg, #e89b2d, var(--ov-amber));
 }
 
+.m-side-card.is-disconnected .ms-bar-fill,
 .m-side-card.is-standby .ms-bar-fill {
   background: #5b708b;
 }

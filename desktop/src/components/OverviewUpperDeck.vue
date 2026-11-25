@@ -184,7 +184,7 @@ const trendStats = computed(() => {
   }
 })
 
-// 计算三工位良率光轨展示模型（区分运行、已停用与未配置空工位）。
+// 计算三工位良率光轨展示模型（区分运行、未连接、已停用与未配置空工位）。
 const machineTrackRows = computed(() => {
   const validRates = props.summary.machines
     .filter((item) => item.configured)
@@ -195,6 +195,7 @@ const machineTrackRows = computed(() => {
   return props.summary.machines.map((machine) => {
     const isUnconfigured = machine.slotState === 'unconfigured'
     const isDisabled = machine.slotState === 'disabled'
+    const isDisconnected = machine.slotState === 'disconnected'
     const rate = machine.passRate
     const isWarn =
       machine.slotState === 'running' && rate !== null && rate <= minRate + 1.5 && rate < 85
@@ -206,12 +207,19 @@ const machineTrackRows = computed(() => {
       name: isUnconfigured ? `${machine.slotCode} 未配置` : machine.name,
       isUnconfigured,
       isDisabled,
+      isDisconnected,
       isWarn,
       isSelected,
       isDimmed,
       widthPct: isUnconfigured || rate === null ? 0 : Math.max(12, Math.min(100, rate)),
       rateText: isUnconfigured || rate === null ? '—' : `${rate.toFixed(1)}%`,
-      hzText: isUnconfigured ? '待接入' : isDisabled ? '已停用' : `${liveHz.toFixed(1)}Hz`,
+      hzText: isUnconfigured
+        ? '待接入'
+        : isDisabled
+          ? '已停用'
+          : isDisconnected
+            ? '未连接'
+            : `${liveHz.toFixed(1)}Hz`,
     }
   })
 })
@@ -566,6 +574,7 @@ onBeforeUnmount(() => {
               class="m-bar-btn"
               :class="{
                 'is-warn': row.isWarn,
+                'is-disconnected': row.isDisconnected,
                 'is-standby': row.isDisabled,
                 'is-unconfigured': row.isUnconfigured,
                 active: row.isSelected,
@@ -1138,6 +1147,11 @@ onBeforeUnmount(() => {
   background: var(--ov-amber);
 }
 
+.m-bar-btn.is-disconnected .m-bar-dot {
+  background: var(--ov-amber);
+  box-shadow: 0 0 6px rgba(244, 161, 60, 0.72);
+}
+
 .m-bar-btn.is-standby .m-bar-dot {
   background: var(--ov-danger);
   box-shadow: 0 0 6px rgba(255, 77, 94, 0.76);
@@ -1193,10 +1207,12 @@ onBeforeUnmount(() => {
   box-shadow: 0 0 6px rgba(244, 161, 60, 0.88);
 }
 
+.m-bar-btn.is-disconnected .m-bar-fill,
 .m-bar-btn.is-standby .m-bar-fill {
   background: #5b708b;
 }
 
+.m-bar-btn.is-disconnected .m-bar-fill::after,
 .m-bar-btn.is-standby .m-bar-fill::after {
   background: #7c93b2;
   box-shadow: none;
@@ -1222,6 +1238,11 @@ onBeforeUnmount(() => {
   color: var(--ov-ink-3);
   text-align: right;
   font-variant-numeric: tabular-nums;
+}
+
+.m-bar-btn.is-disconnected .m-bar-hz {
+  color: var(--ov-amber-ink);
+  font-weight: 700;
 }
 
 .m-bar-btn.is-standby .m-bar-hz {

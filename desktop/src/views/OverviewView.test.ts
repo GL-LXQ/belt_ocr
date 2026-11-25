@@ -1,14 +1,15 @@
-import { defineComponent, h, KeepAlive, ref } from 'vue'
+import { defineComponent, h, KeepAlive, nextTick, ref } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import OverviewView from './OverviewView.vue'
+import { runtime } from '../composables/useRuntime'
 import {
   buildOverviewMachineSlots,
   createOverviewDemoSamples,
   summarizeOverviewDemo,
   type OverviewPeriod,
 } from '../lib/overviewDemo'
-import type { Machine } from '../lib/types'
+import type { Machine, RuntimeMachine, Snapshot } from '../lib/types'
 
 const referenceTime = new Date(2026, 9, 8, 18, 30)
 let wrapper: VueWrapper | undefined
@@ -30,10 +31,51 @@ function createMachineFixture(
   }
 }
 
+function createRuntimeMachineFixture(
+  overrides: Partial<RuntimeMachine> & Pick<RuntimeMachine, 'id'>,
+): RuntimeMachine {
+  return {
+    machine_name: `机器${overrides.id}`,
+    camera_serial: `CAM-${overrides.id}`,
+    frequency_meter_serial: `FREQ-${overrides.id}`,
+    enabled: true,
+    camera_state: '相机已连接',
+    camera_error: '',
+    failure_reason: '',
+    status: 'online',
+    warning: '',
+    warning_version: 0,
+    active_cycle_id: null,
+    waiting_cycle_reset: false,
+    inflight_count: 0,
+    ...overrides,
+  }
+}
+
+function createRuntimeSnapshotFixture(machines: RuntimeMachine[]): Snapshot {
+  return {
+    status: 'running',
+    running: true,
+    failure: '',
+    failure_summary: '',
+    cleanup_failed: false,
+    started_at: '2026-10-08T08:00:00',
+    sequence: 1,
+    machines,
+    cycles: [],
+  }
+}
+
 const fullDbMachines: Machine[] = [
   createMachineFixture({ id: 1, machine_name: '机器一', enabled: true }),
   createMachineFixture({ id: 2, machine_name: '机器二', enabled: true }),
   createMachineFixture({ id: 3, machine_name: '机器三', enabled: true }),
+]
+
+const fullConnectedRuntimeMachines: RuntimeMachine[] = [
+  createRuntimeMachineFixture({ id: '1', machine_name: '机器一' }),
+  createRuntimeMachineFixture({ id: '2', machine_name: '机器二' }),
+  createRuntimeMachineFixture({ id: '3', machine_name: '机器三' }),
 ]
 
 // 拦截机器表接口返回指定配置，并记录请求路径供断言仅访问 /api/v1/machines。
@@ -61,11 +103,13 @@ function mockMachineTableApi(machinesProvider: Machine[] | (() => Machine[])) {
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(referenceTime)
+  runtime.value = null
 })
 
 afterEach(() => {
   wrapper?.unmount()
   wrapper = undefined
+  runtime.value = null
   vi.restoreAllMocks()
   vi.useRealTimers()
 })
@@ -142,6 +186,16 @@ describe('暗棚 3D 空间数据总览页面交互', () => {
       createMachineFixture({ id: 1, machine_name: '机器一', enabled: true }),
       createMachineFixture({ id: 2, machine_name: '机器二', enabled: false }),
     ]
+    runtime.value = createRuntimeSnapshotFixture([
+      createRuntimeMachineFixture({ id: '1', machine_name: '机器一' }),
+      createRuntimeMachineFixture({
+        id: '2',
+        machine_name: '机器二',
+        enabled: false,
+        status: 'offline',
+        camera_state: '未检测',
+      }),
+    ])
     mockMachineTableApi(partialMachines)
     wrapper = mount(OverviewView)
     await flushPromises()
@@ -165,7 +219,7 @@ describe('暗棚 3D 空间数据总览页面交互', () => {
 
     // 核对全产线汇总仅计算前两个已配置工位，未配置工位 03 不计入总数。
     const samples = createOverviewDemoSamples(referenceTime)
-    const partialSlots = buildOverviewMachineSlots(partialMachines)
+    const partialSlots = buildOverviewMachineSlots(partialMachines, runtime.value.machines)
     const expectedSummary = summarizeOverviewDemo(
       samples,
       'today',
@@ -186,6 +240,52 @@ describe('暗棚 3D 空间数据总览页面交互', () => {
     expect(wrapper.get('[data-metric="rate"] .metric-value').text()).toBe('—')
     expect(wrapper.get('.delta-pill').text()).toBe('暂无环比')
     expect(wrapper.text()).not.toContain('NaN')
+  })
+
+  it('根据实时快照区分相机未连接与已连接状态，并在快照变化时自动刷新工位标记', async () => {
+    const machines = [
+      createMachineFixture({ id: 1, machine_name: '机器一', enabled: true }),
+      createMachineFixture({ id: 2, machine_name: '机器二', enabled: true }),
+      createMachineFixture({ id: 3, machine_name: '机器三', enabled: false }),
+    ]
+    runtime.value = createRuntimeSnapshotFixture([
+      createRuntimeMachineFixture({ id: '1', status: 'online', camera_state: '相机已连接' }),
+      createRuntimeMachineFixture({ id: '2', status: 'offline', camera_state: '连接失败' }),
+      createRuntimeMachineFixture({
+        id: '3',
+        enabled: false,
+        status: 'offline',
+        camera_state: '未检测',
+      }),
+    ])
+    mockMachineTableApi(machines)
+    wrapper = mount(OverviewView)
+    await flushPromises()
+
+    // 工位 1 运行中、工位 2 相机未连接、工位 3 已停用。
+    expect(wrapper.get('[data-focus="1"]').attributes('data-slot-state')).toBe('running')
+    expect(wrapper.get('[data-focus="2"]').attributes('data-slot-state')).toBe('disconnected')
+    expect(wrapper.get('[data-focus="2"]').classes()).toContain('is-disconnected')
+    expect(wrapper.get('[data-focus="3"]').attributes('data-slot-state')).toBe('disabled')
+    expect(wrapper.get('[data-machine-bar="2"]').classes()).toContain('is-disconnected')
+    expect(wrapper.get('[data-machine-bar="2"] .m-bar-hz').text()).toBe('未连接')
+    expect(wrapper.get('[data-machine-bar="3"] .m-bar-hz').text()).toBe('已停用')
+
+    // 实时快照中工位 2 相机恢复连接后，自动切换为 running 状态。
+    runtime.value = createRuntimeSnapshotFixture([
+      ...fullConnectedRuntimeMachines.slice(0, 2),
+      createRuntimeMachineFixture({
+        id: '3',
+        enabled: false,
+        status: 'offline',
+        camera_state: '未检测',
+      }),
+    ])
+    await nextTick()
+
+    expect(wrapper.get('[data-focus="2"]').attributes('data-slot-state')).toBe('running')
+    expect(wrapper.get('[data-focus="2"]').classes()).not.toContain('is-disconnected')
+    expect(wrapper.get('[data-machine-bar="2"] .m-bar-hz').text()).toContain('Hz')
   })
 
   it('机器表为空时三个工位全部标记为未配置，总指标归零且不出现 NaN', async () => {

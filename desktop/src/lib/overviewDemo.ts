@@ -1,8 +1,8 @@
-import type { Machine } from './types'
+import type { Machine, RuntimeMachine } from './types'
 
 export type OverviewPeriod = 'today' | 'week' | 'month'
 export type OverviewScope = number | null
-export type OverviewSlotState = 'running' | 'disabled' | 'unconfigured'
+export type OverviewSlotState = 'running' | 'disconnected' | 'disabled' | 'unconfigured'
 
 export interface OverviewBeltBatch {
   longText: string
@@ -206,14 +206,19 @@ export const OVERVIEW_FREQ_BINS: readonly OverviewFrequencyBin[] = Array.from(
 )
 
 /**
- * 将数据库 machine 表记录映射到固定 3 个物理工位，不足 3 台时补足为未配置工位。
+ * 将数据库 machine 表记录与实时快照中的相机连接态映射到固定 3 个物理工位，不足 3 台时补足为未配置工位。
  * Args:
  *   machines: 来自 GET /api/v1/machines 的未删除机器配置列表。
+ *   runtimeMachines: 来自全局运行快照的机器实时状态列表，用于判断启用机器的相机是否已连接。
  * Returns:
  *   长度恒为 3 的工位配置数组，按机器 id 升序填入前 3 个工位。
  */
-export function buildOverviewMachineSlots(machines: readonly Machine[]): OverviewSlotMachine[] {
+export function buildOverviewMachineSlots(
+  machines: readonly Machine[],
+  runtimeMachines: readonly RuntimeMachine[] = [],
+): OverviewSlotMachine[] {
   const orderedMachines = [...machines].sort((left, right) => left.id - right.id).slice(0, 3)
+  const runtimeById = new Map(runtimeMachines.map((item) => [String(item.id), item]))
 
   return OVERVIEW_DEMO_MACHINES.map((template, idx) => {
     const record = orderedMachines[idx]
@@ -238,7 +243,20 @@ export function buildOverviewMachineSlots(machines: readonly Machine[]): Overvie
       }
     }
 
+    // 停用优先于连接态；启用机台仅在实时快照在线、相机已连接且无故障时标记为运行中。
     const isEnabled = Boolean(record.enabled)
+    const runtimeMachine = runtimeById.get(String(record.id))
+    const isConnected =
+      runtimeMachine !== undefined &&
+      runtimeMachine.status === 'online' &&
+      runtimeMachine.camera_state === '相机已连接' &&
+      !runtimeMachine.failure_reason
+    const slotState: OverviewSlotState = !isEnabled
+      ? 'disabled'
+      : isConnected
+        ? 'running'
+        : 'disconnected'
+
     return {
       slotIndex: template.slotIndex,
       slotCode: String(template.slotIndex).padStart(2, '0'),
@@ -248,7 +266,7 @@ export function buildOverviewMachineSlots(machines: readonly Machine[]): Overvie
       frequencyMeterSerial: record.frequency_meter_serial,
       configured: true,
       enabled: isEnabled,
-      slotState: isEnabled ? 'running' : 'disabled',
+      slotState,
       color: template.color,
       posX: template.posX,
       posZ: template.posZ,

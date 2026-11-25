@@ -11,6 +11,7 @@ import {
 
 export type MachineStageKey =
   | 'unconfigured'
+  | 'disconnected'
   | 'standby'
   | 'retract'
   | 'swap'
@@ -89,6 +90,7 @@ const TOUR_DURATION_MS = 6500
 
 const STAGE_LABEL_MAP: Record<MachineStageKey, string> = {
   unconfigured: '未配置',
+  disconnected: '未连接',
   standby: '已停用',
   retract: '松带',
   swap: '换带',
@@ -853,7 +855,7 @@ function createLeadScrewTexture(): THREE.CanvasTexture {
   return texture
 }
 
-// 底座正面曜石黑玻璃 OLED 精工状态微屏（支持运行态、已停用待机态与未配置空工位蓝图态）。
+// 底座正面曜石黑玻璃 OLED 精工状态微屏（支持运行态、未连接态、已停用待机态与未配置空工位蓝图态）。
 function createFrontOledPanel(initialCode: string) {
   const canvas = document.createElement('canvas')
   canvas.width = 512
@@ -872,8 +874,8 @@ function createFrontOledPanel(initialCode: string) {
 
   function render(stage: string, isFail: boolean, hzVal: number | null) {
     const isUnconfigured = stage === 'unconfigured'
-    const hzText =
-      isUnconfigured || stage === 'standby' || hzVal === null ? '--.-Hz' : `${hzVal.toFixed(1)}Hz`
+    const isOfflineStage = isUnconfigured || stage === 'standby' || stage === 'disconnected'
+    const hzText = isOfflineStage || hzVal === null ? '--.-Hz' : `${hzVal.toFixed(1)}Hz`
     const sig = `${machineCode}-${stage}-${isFail ? 1 : 0}-${hzText}`
     if (sig === lastSig) return
     lastSig = sig
@@ -909,6 +911,9 @@ function createFrontOledPanel(initialCode: string) {
     if (isUnconfigured) {
       accentCol = '#66bfff'
       statusLabel = 'UNCONFIGURED'
+    } else if (stage === 'disconnected') {
+      accentCol = '#f4a13c'
+      statusLabel = 'CAM · OFFLINE'
     } else if (stage === 'standby') {
       accentCol = '#ff5e6e'
       statusLabel = 'STANDBY · OFF'
@@ -926,15 +931,17 @@ function createFrontOledPanel(initialCode: string) {
     ctx.save()
     ctx.strokeStyle = isUnconfigured
       ? 'rgba(104, 198, 255, 0.44)'
-      : stage === 'standby'
-        ? 'rgba(255, 94, 110, 0.44)'
-        : 'rgba(132, 206, 255, 0.22)'
+      : stage === 'disconnected'
+        ? 'rgba(244, 161, 60, 0.44)'
+        : stage === 'standby'
+          ? 'rgba(255, 94, 110, 0.44)'
+          : 'rgba(132, 206, 255, 0.22)'
     ctx.lineWidth = 2
     if (isUnconfigured) ctx.setLineDash([8, 6])
     ctx.strokeRect(4, 4, width - 8, height - 8)
     ctx.restore()
 
-    ctx.fillStyle = isUnconfigured ? '#7dcaff' : stage === 'standby' ? '#d5e2f2' : '#f2f8ff'
+    ctx.fillStyle = isUnconfigured ? '#7dcaff' : isOfflineStage ? '#d5e2f2' : '#f2f8ff'
     ctx.font = `800 54px ${OVERVIEW_MONO_FONT}`
     ctx.textAlign = 'left'
     ctx.textBaseline = 'middle'
@@ -967,19 +974,16 @@ function createFrontOledPanel(initialCode: string) {
       : `BELTVISION · ${hzText}`
     ctx.fillText(subtitleText, 134, 78)
 
-    const barHeights =
-      isUnconfigured || stage === 'standby'
-        ? [6, 6, 6, 6]
-        : stage === 'scanning'
-          ? [18, 34, 26, 42]
-          : stage === 'locked'
-            ? [26, 38, 32, 22]
-            : [12, 14, 12, 10]
+    const barHeights = isOfflineStage
+      ? [6, 6, 6, 6]
+      : stage === 'scanning'
+        ? [18, 34, 26, 42]
+        : stage === 'locked'
+          ? [26, 38, 32, 22]
+          : [12, 14, 12, 10]
     for (let barIdx = 0; barIdx < 4; barIdx++) {
       ctx.fillStyle =
-        barIdx < 3 && !isUnconfigured && stage !== 'standby'
-          ? accentCol
-          : 'rgba(154, 194, 236, 0.28)'
+        barIdx < 3 && !isOfflineStage ? accentCol : 'rgba(154, 194, 236, 0.28)'
       ctx.fillRect(
         width - 62 + barIdx * 11,
         height - 26 - barHeights[barIdx],
@@ -1726,7 +1730,15 @@ export function createOverviewTwinEngine(
     exitSnapDone: boolean
     batchIdx: number
     currentBatch: OverviewBeltBatch
-    stage: 'unconfigured' | 'standby' | 'retract' | 'swap' | 'tension' | 'scanning' | 'locked'
+    stage:
+      | 'unconfigured'
+      | 'disconnected'
+      | 'standby'
+      | 'retract'
+      | 'swap'
+      | 'tension'
+      | 'scanning'
+      | 'locked'
     extension: number
     travel: number
     flash: number
@@ -2528,9 +2540,11 @@ export function createOverviewTwinEngine(
       stage:
         cfg.slotState === 'unconfigured'
           ? 'unconfigured'
-          : cfg.slotState === 'disabled'
-            ? 'standby'
-            : 'scanning',
+          : cfg.slotState === 'disconnected'
+            ? 'disconnected'
+            : cfg.slotState === 'disabled'
+              ? 'standby'
+              : 'scanning',
       extension: 1,
       travel: 0,
       flash: 0,
@@ -2924,9 +2938,15 @@ export function createOverviewTwinEngine(
       const isHov = hoveredMachineId === rig.cfg.slotIndex
 
       if (rig.slotState !== 'running') {
-        // 非运行态：区分为「未配置空工位全息蓝图虚影态」与「已配置但已停用的实体待机态」。
+        // 非运行态：区分为「未配置空工位全息虚影」、「相机未连接静止态」与「已停用待机态」。
         const isUnconfigured = rig.slotState === 'unconfigured'
-        rig.stage = isUnconfigured ? 'unconfigured' : 'standby'
+        const isDisconnected = rig.slotState === 'disconnected'
+        const inactiveStage = isUnconfigured
+          ? 'unconfigured'
+          : isDisconnected
+            ? 'disconnected'
+            : 'standby'
+        rig.stage = inactiveStage
         rig.extension += (1.0 - rig.extension) * Math.min(1, deltaSec * 6)
         rig.ringBelt.group.position.set(0, 0, 0)
         rig.ringBelt.group.rotation.set(0, 0, 0)
@@ -2947,7 +2967,7 @@ export function createOverviewTwinEngine(
 
         const mutedHex = isUnconfigured ? 0x52a8eb : 0x4e637d
         const holoPulse = 0.78 + 0.22 * Math.sin(elapsedSec * 1.7 + idx)
-        rig.frontOled.render(isUnconfigured ? 'unconfigured' : 'standby', false, null)
+        rig.frontOled.render(inactiveStage, false, null)
         rig.encoderGlowMat.color.setHex(mutedHex)
         rig.encoderGlowMat.opacity = isUnconfigured ? 0.24 * holoPulse : 0.16
         rig.tensionGaugeMat.color.setHex(mutedHex)
@@ -2962,7 +2982,9 @@ export function createOverviewTwinEngine(
         rig.scanLineMat.opacity = 0
         rig.ocrHoloMat.opacity += (0 - rig.ocrHoloMat.opacity) * Math.min(1, deltaSec * 8)
         rig.ringLightMat.color.setHex(mutedHex)
-        rig.camLedMat.color.setHex(isUnconfigured ? 0x5ba8e6 : 0x5d718c)
+        rig.camLedMat.color.setHex(
+          isUnconfigured ? 0x5ba8e6 : isDisconnected ? 0xe09634 : 0x5d718c,
+        )
         rig.barLightDiffMat.color.setHex(isUnconfigured ? 0x3b6d9e : 0x52657c)
         rig.ledMat.color.setHex(mutedHex)
         rig.ledMat.emissive.setHex(isUnconfigured ? 0x2064a6 : 0x28364a)
@@ -2986,13 +3008,13 @@ export function createOverviewTwinEngine(
         rig.freqDisplay.waveMatMain.opacity = 0
         rig.freqDisplay.waveMatEcho.opacity = 0
 
-        const stageKey: MachineStageKey = isUnconfigured ? 'unconfigured' : 'standby'
+        const stageKey: MachineStageKey = inactiveStage
         const badgePos = projectLocalToScreen(rig, rig.badgeLocalAnchor, rect)
         const sidePos = projectLocalToScreen(rig, rig.sideCardLocalAnchor, rect)
         overlayMachines.push({
           machineId: rig.cfg.slotIndex,
           slotState: rig.slotState,
-          enabled: false,
+          enabled: rig.enabled,
           stageKey,
           stageLabel: STAGE_LABEL_MAP[stageKey],
           progress: 0,

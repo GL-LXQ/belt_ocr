@@ -10,7 +10,7 @@ import {
   type OverviewPeriod,
   type OverviewSample,
 } from './overviewDemo'
-import type { Machine } from './types'
+import type { Machine, RuntimeMachine } from './types'
 
 function createMachineFixture(
   overrides: Partial<Machine> & Pick<Machine, 'id' | 'machine_name'>,
@@ -25,6 +25,27 @@ function createMachineFixture(
     roi_width: 640,
     roi_height: 480,
     capture_fps: 30,
+    ...overrides,
+  }
+}
+
+function createRuntimeMachineFixture(
+  overrides: Partial<RuntimeMachine> & Pick<RuntimeMachine, 'id'>,
+): RuntimeMachine {
+  return {
+    machine_name: `机器${overrides.id}`,
+    camera_serial: `CAM-${overrides.id}`,
+    frequency_meter_serial: `FREQ-${overrides.id}`,
+    enabled: true,
+    camera_state: '相机已连接',
+    camera_error: '',
+    failure_reason: '',
+    status: 'online',
+    warning: '',
+    warning_version: 0,
+    active_cycle_id: null,
+    waiting_cycle_reset: false,
+    inflight_count: 0,
     ...overrides,
   }
 }
@@ -226,25 +247,71 @@ describe('数据总览演示统计', () => {
     expect(summary.judgedBeltCount + summary.unjudgedBeltCount).toBe(cycleCount)
   })
 
-  it('将数据库机器表映射到固定三个物理工位并补齐未配置工位', () => {
-    // 完整三台启用机器按 id 升序填入 01/02/03 工位。
-    const fullSlots = buildOverviewMachineSlots([
-      createMachineFixture({ id: 3, machine_name: '机器三', enabled: true }),
-      createMachineFixture({ id: 1, machine_name: '机器一', enabled: true }),
-      createMachineFixture({ id: 2, machine_name: '机器二', enabled: true }),
-    ])
+  it('将数据库机器表与相机实时连接状态映射到固定三个物理工位并补齐未配置工位', () => {
+    // 完整三台启用机器且相机均在线时，按 id 升序填入 01/02/03 工位并标记为 running。
+    const fullSlots = buildOverviewMachineSlots(
+      [
+        createMachineFixture({ id: 3, machine_name: '机器三', enabled: true }),
+        createMachineFixture({ id: 1, machine_name: '机器一', enabled: true }),
+        createMachineFixture({ id: 2, machine_name: '机器二', enabled: true }),
+      ],
+      [
+        createRuntimeMachineFixture({ id: '1' }),
+        createRuntimeMachineFixture({ id: '2' }),
+        createRuntimeMachineFixture({ id: '3' }),
+      ],
+    )
     expect(fullSlots).toHaveLength(3)
     expect(fullSlots.map((slot) => slot.name)).toEqual(['机器一', '机器二', '机器三'])
     expect(fullSlots.map((slot) => slot.slotCode)).toEqual(['01', '02', '03'])
     expect(fullSlots.map((slot) => slot.slotState)).toEqual(['running', 'running', 'running'])
 
-    // 仅配置两台机器（1 启用 + 1 停用）时，第 3 工位补齐为未配置空工位。
+    // 区分相机已连接、相机未连接/故障、已停用与未配置四种状态。
+    const mixedSlots = buildOverviewMachineSlots(
+      [
+        createMachineFixture({ id: 1, machine_name: '机器一', enabled: true }),
+        createMachineFixture({ id: 2, machine_name: '机器二', enabled: true }),
+        createMachineFixture({ id: 3, machine_name: '机器三', enabled: false }),
+      ],
+      [
+        createRuntimeMachineFixture({ id: '1', status: 'online', camera_state: '相机已连接' }),
+        createRuntimeMachineFixture({ id: '2', status: 'offline', camera_state: '连接失败' }),
+        createRuntimeMachineFixture({ id: '3', enabled: false, status: 'offline', camera_state: '未检测' }),
+      ],
+    )
+    expect(mixedSlots.map((slot) => slot.slotState)).toEqual(['running', 'disconnected', 'disabled'])
+
+    // 未启动监测（未检测）、连接中、相机故障、存在故障原因或无实时快照均归为 disconnected。
+    const offlineSlots = buildOverviewMachineSlots(
+      [
+        createMachineFixture({ id: 1, machine_name: '机器一', enabled: true }),
+        createMachineFixture({ id: 2, machine_name: '机器二', enabled: true }),
+        createMachineFixture({ id: 3, machine_name: '机器三', enabled: true }),
+      ],
+      [
+        createRuntimeMachineFixture({ id: '1', status: 'offline', camera_state: '未检测' }),
+        createRuntimeMachineFixture({ id: '2', status: 'online', camera_state: '相机故障' }),
+        createRuntimeMachineFixture({
+          id: '3',
+          status: 'online',
+          camera_state: '相机已连接',
+          failure_reason: '机器事件队列已满',
+        }),
+      ],
+    )
+    expect(offlineSlots.map((slot) => slot.slotState)).toEqual([
+      'disconnected',
+      'disconnected',
+      'disconnected',
+    ])
+
+    // 仅配置两台机器（1 启用无快照 + 1 停用）时，第 1 工位未连接，第 3 工位补齐为未配置空工位。
     const partialSlots = buildOverviewMachineSlots([
       createMachineFixture({ id: 1, machine_name: '机器一', enabled: true }),
       createMachineFixture({ id: 2, machine_name: '机器二', enabled: false }),
     ])
     expect(partialSlots.map((slot) => slot.slotState)).toEqual([
-      'running',
+      'disconnected',
       'disabled',
       'unconfigured',
     ])
