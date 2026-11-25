@@ -28,6 +28,11 @@ class CycleRecordRepo:
     """管理周期结果表结构、正式记录写入、历史读取和人工复核。"""
 
     TEXT_INDEX_SCHEMA_VERSION = 2
+    FIXED_CATEGORY_MAX_LENGTHS = {
+        "2": 2,
+        "3": 3,
+        "8": 8,
+    }
 
     def __init__(self, database_path: Path) -> None:
         """保存周期结果所在的业务数据库路径。
@@ -727,7 +732,17 @@ class CycleRecordRepo:
         """
         parameters: list[str | int] = []
         if text_query:
-            use_exact_index = text_match_mode == "exact"
+            # 固定上限类别输满对应位数时，模糊包含与精确相等结果一致，直接走精确索引。
+            category_max_length = (
+                CycleRecordRepo.FIXED_CATEGORY_MAX_LENGTHS.get(str(text_length))
+                if text_length is not None
+                else None
+            )
+            use_exact_index = text_match_mode == "exact" or (
+                text_match_mode == "contains"
+                and category_max_length is not None
+                and len(text_query) == category_max_length
+            )
             if use_exact_index:
                 text_condition = "text_index.text_value = ?"
                 parameters.append(text_query)

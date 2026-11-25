@@ -446,11 +446,120 @@ def test_category_and_fts_indexes_follow_review_update_and_delete(tmp_path: Path
     assert get_cycle_ids(repository, text_query="ABC", text_length=3) == ["cycle-one"]
 
 
-def test_contains_query_does_not_infer_exact_match_from_category_length() -> None:
-    condition, parameters = CycleRecordRepo._build_text_condition("12345678", "contains", 8)
-    assert "cycle_text_fts MATCH" in condition
-    assert "text_index.text_value =" not in condition
-    assert parameters[-1] == "8"
+@pytest.mark.parametrize(
+    "text_query, text_length, expected_category",
+    [
+        ("14", 2, "2"),
+        ("14", "2", "2"),
+        ("001", 3, "3"),
+        ("001", "3", "3"),
+        ("12345678", 8, "8"),
+        ("12345678", "8", "8"),
+    ],
+)
+def test_full_length_contains_query_uses_exact_covering_index(
+    tmp_path: Path,
+    text_query: str,
+    text_length: str | int,
+    expected_category: str,
+) -> None:
+    # 核对固定上限类别输满对应位数时，模糊模式直接生成精确等值条件。
+    condition, parameters = CycleRecordRepo._build_text_condition(text_query, "contains", text_length)
+    assert "text_index.text_value = ?" in condition
+    assert "cycle_text_fts MATCH" not in condition
+    assert "EXISTS" not in condition
+    assert parameters == [text_query, expected_category]
+
+    # 核对真实 SQLite 执行计划使用精确覆盖索引，不触发全表扫描。
+    repository = create_combination_repository(tmp_path)
+    where_clause, query_parameters = repository._build_record_filters(
+        review_status=None,
+        machine_id=None,
+        start_finish_time=None,
+        end_finish_time=None,
+        text_query=text_query,
+        text_match_mode="contains",
+        text_length=text_length,
+        additional_text_conditions=None,
+    )
+    with closing(sqlite3.connect(repository.database_path)) as connection:
+        plan_details = [
+            row[3]
+            for row in connection.execute(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM cycle_records AS record" + where_clause,
+                query_parameters,
+            ).fetchall()
+        ]
+    assert any("idx_cycle_text_index_text_value" in detail for detail in plan_details)
+    assert not any("SCAN record" in detail for detail in plan_details)
+
+
+@pytest.mark.parametrize(
+    "text_query, text_length, expected_fragment",
+    [
+        ("1", 2, "instr(text_index.text_value, ?) > 0"),
+        ("00", 3, "instr(text_index.text_value, ?) > 0"),
+        ("1234", 8, "cycle_text_fts MATCH"),
+        ("ABCDEFGHI", "long", "cycle_text_fts MATCH"),
+        ("14", None, "instr(text_index.text_value, ?) > 0"),
+    ],
+)
+def test_partial_long_and_uncategorized_contains_queries_keep_substring_matching(
+    text_query: str,
+    text_length: str | int | None,
+    expected_fragment: str,
+) -> None:
+    # 未输满固定位数、长文本或不限类别的模糊查询继续保留子串包含匹配。
+    condition, _ = CycleRecordRepo._build_text_condition(text_query, "contains", text_length)
+    assert expected_fragment in condition
+    assert "text_index.text_value = ?" not in condition
+
+
+def test_full_length_contains_returns_accurate_results_with_two_digit_and_short_reviewed_entries(
+    tmp_path: Path,
+) -> None:
+    repository = create_combination_repository(tmp_path)
+    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+        # 为两条记录补入 2 位文字及一条较短的人工复核 8 位文字。
+        connection.execute(
+            "UPDATE cycle_records SET recognized_lines = ? WHERE cycle_id = ?",
+            (json.dumps(["2926214C", "832", "14", "BATCH20261016"]), "cycle-combination-one"),
+        )
+        connection.execute(
+            "UPDATE cycle_records SET needs_review = 1, reviewed_at = ?, reviewed_lines = ? "
+            "WHERE cycle_id = ?",
+            (
+                "2026-10-16T01:00:00+00:00",
+                json.dumps([
+                    {"category": "8", "text": "292621"},
+                    {"category": "2", "text": "41"},
+                ]),
+                "cycle-combination-three",
+            ),
+        )
+
+    # 满位模糊在主条件和追加条件下均能精确命中，不误中顺序颠倒或更短的同类文字。
+    assert get_cycle_ids(repository, text_query="14", text_match_mode="contains", text_length=2) == [
+        "cycle-combination-one"
+    ]
+    assert get_cycle_ids(
+        repository,
+        text_query="2926214C",
+        text_match_mode="contains",
+        text_length=8,
+        additional_text_conditions=[("2", "14"), ("3", "832")],
+    ) == ["cycle-combination-one"]
+
+    # 未输满位数时仍按子串包含命中较短的人工复核记录和同类数字。
+    assert set(get_cycle_ids(repository, text_query="4", text_match_mode="contains", text_length=2)) == {
+        "cycle-combination-one",
+        "cycle-combination-three",
+    }
+    assert set(get_cycle_ids(repository, text_query="292621", text_match_mode="contains", text_length=8)) == {
+        "cycle-combination-one",
+        "cycle-combination-two",
+        "cycle-combination-three",
+    }
 
 
 def test_legacy_review_with_same_text_removes_ocr_category(tmp_path: Path) -> None:
