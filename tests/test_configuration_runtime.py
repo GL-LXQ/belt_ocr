@@ -1420,3 +1420,224 @@ def test_qualified_frame_count_rejects_invalid_configuration_and_drafts(tmp_path
     service.configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
     with pytest.raises(ValueError, match="capture_qualified_frame_count"):
         load_config(tmp_path)
+
+
+def test_new_configuration_fields_defaults_round_trip_and_apply_log_level(tmp_path):
+    """验证新增十项配置的默认值、接口暴露、保存落盘和日志级别即时生效。"""
+    import json
+    import logging
+
+    from src.api.configuration_routes import make_configuration_response
+    from src.result import Result
+
+    # 读取未显式配置新字段的最小 YAML，核对默认值且不暴露原始嵌套位移字典。
+    create_configuration_file(tmp_path)
+    configuration_path = tmp_path / "config.yaml"
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    response_settings = json.loads(make_configuration_response(Result.ok(snapshot)).body)["data"]["settings"]
+    assert "displacement_filter" not in response_settings
+    assert response_settings["di_debounce_ms"] == 150
+    assert response_settings["diagnostics.max_cycles"] == 20
+    assert response_settings["ocr.final_text_min_confidence"] == 0.9
+    assert response_settings["ocr.worker_count"] == 1
+    assert response_settings["logging.log_level"] == "INFO"
+    assert response_settings["displacement_filter.enabled"] is True
+    assert response_settings["displacement_filter.min_shift_px"] == 100
+    assert response_settings["displacement_filter.min_response"] == 0.45
+    assert response_settings["displacement_filter.motion_roi_top"] == 465
+    assert response_settings["displacement_filter.motion_roi_bottom"] == 580
+
+    # 记录当前全局日志级别，保存后核对新级别即时生效并在结束时恢复。
+    root_logger = logging.getLogger()
+    src_logger = logging.getLogger("src")
+    previous_root_level = root_logger.level
+    previous_src_level = src_logger.level
+    try:
+        saved = service.save_configuration(
+            {
+                "di_debounce_ms": 220,
+                "diagnostics.enabled": True,
+                "diagnostics.max_cycles": 50,
+                "ocr.final_text_min_confidence": 0.85,
+                "ocr.worker_count": 2,
+                "logging.log_level": "debug",
+                "displacement_filter.enabled": False,
+                "displacement_filter.min_shift_px": 120.5,
+                "displacement_filter.min_response": 0.6,
+                "displacement_filter.motion_roi_top": 450,
+                "displacement_filter.motion_roi_bottom": 590,
+            },
+            lambda: {
+                "machines": [
+                    {
+                        "id": 1,
+                        "enabled": True,
+                    },
+                ],
+            },
+            expected_revision=snapshot["revision"],
+        )
+
+        # 核对返回值、YAML 段落、各运行加载器和即时生效的日志级别。
+        assert saved["restart_required"] is False
+        assert saved["settings"]["logging.log_level"] == "DEBUG"
+        assert root_logger.level == logging.DEBUG
+        assert src_logger.level == logging.DEBUG
+        document = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
+        assert document["io"]["di_debounce_ms"] == 220
+        assert document["diagnostics"]["max_cycles"] == 50
+        assert document["ocr"]["final_text_min_confidence"] == 0.85
+        assert document["ocr"]["worker_count"] == 2
+        assert document["logging"]["log_level"] == "DEBUG"
+        assert document["camera"]["displacement_filter"] == {
+            "enabled": False,
+            "min_shift_px": 120.5,
+            "min_response": 0.6,
+            "motion_roi_top": 450,
+            "motion_roi_bottom": 590,
+        }
+        runtime_config = load_config(tmp_path)
+        pipeline_config = load_ocr_pipeline_config(configuration_path)
+        assert runtime_config.di_debounce_ms == 220
+        assert runtime_config.displacement_filter.enabled is False
+        assert runtime_config.displacement_filter.min_shift_px == 120.5
+        assert runtime_config.displacement_filter.min_response == 0.6
+        assert runtime_config.displacement_filter.motion_roi_top == 450
+        assert runtime_config.displacement_filter.motion_roi_bottom == 590
+        assert pipeline_config.diagnostics.max_cycles == 50
+        assert pipeline_config.ocr.final_text_min_confidence == 0.85
+        assert pipeline_config.ocr.worker_count == 2
+        assert read_log_level(tmp_path) == "DEBUG"
+    finally:
+        root_logger.setLevel(previous_root_level)
+        src_logger.setLevel(previous_src_level)
+
+
+def test_new_configuration_fields_preserve_existing_comments(tmp_path):
+    """验证更新新增配置项时保留所属段落中的原有中文注释。"""
+    source = """application:
+  database_path: database.sqlite3
+  evidence_directory: evidence
+camera:
+  mvs_development_directory: mvs
+  displacement_filter:
+    enabled: true # 位移去重总开关
+    min_shift_px: 100 # 最小横向位移
+    min_response: 0.45 # 相位响应门槛
+    motion_roi_top: 465 # 条带上沿
+    motion_roi_bottom: 580 # 条带下沿
+ocr:
+  ocr_result_timeout_ms: 30000
+  worker_count: 3 # OCR 进程数
+  final_text_min_confidence: 0.9 # 终选最低置信度
+frequency:
+  minimum_frequency_hz: 0.01
+  maximum_frequency_hz: 10000.0
+machine:
+  max_cycle_open_ms: 60000
+io:
+  modbus_serial_port: COM3
+  modbus_baudrate: 115200
+  modbus_unit_id: 1
+  di_debounce_ms: 150 # 去抖时间
+  io_machine_channels:
+    "1": 0
+logging:
+  log_level: INFO # 日志级别
+diagnostics:
+  enabled: false
+  max_cycles: 20 # 调试报告保留上限
+roi:
+  x: 0
+  y: 436
+  w: 1280
+  h: 192
+"""
+    configuration_path = tmp_path / "config.yaml"
+    configuration_path.write_text(source, encoding="utf-8")
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+
+    # 仅修改部分新字段，确认未修改项及全部行尾注释保持不变。
+    service.save_configuration(
+        {
+            "di_debounce_ms": 180,
+            "diagnostics.max_cycles": 30,
+            "ocr.final_text_min_confidence": 0.92,
+            "displacement_filter.min_shift_px": 140,
+        },
+        lambda: {
+            "machines": [
+                {
+                    "id": 1,
+                    "enabled": True,
+                },
+            ],
+        },
+        expected_revision=snapshot["revision"],
+    )
+    saved_source = configuration_path.read_text(encoding="utf-8")
+    for comment in (
+        "# 位移去重总开关",
+        "# 最小横向位移",
+        "# 相位响应门槛",
+        "# 条带上沿",
+        "# 条带下沿",
+        "# OCR 进程数",
+        "# 终选最低置信度",
+        "# 去抖时间",
+        "# 日志级别",
+        "# 调试报告保留上限",
+    ):
+        assert comment in saved_source
+
+
+@pytest.mark.parametrize(
+    "draft, expected_field",
+    [
+        ({"di_debounce_ms": 0}, "di_debounce_ms"),
+        ({"di_debounce_ms": True}, "di_debounce_ms"),
+        ({"di_debounce_ms": 1.5}, "di_debounce_ms"),
+        ({"diagnostics.max_cycles": 0}, "diagnostics.max_cycles"),
+        ({"diagnostics.max_cycles": False}, "diagnostics.max_cycles"),
+        ({"ocr.worker_count": 0}, "ocr.worker_count"),
+        ({"ocr.worker_count": 1.5}, "ocr.worker_count"),
+        ({"ocr.final_text_min_confidence": -0.1}, "ocr.final_text_min_confidence"),
+        ({"ocr.final_text_min_confidence": 1.1}, "ocr.final_text_min_confidence"),
+        ({"ocr.final_text_min_confidence": True}, "ocr.final_text_min_confidence"),
+        ({"ocr.final_text_min_confidence": float("nan")}, "ocr.final_text_min_confidence"),
+        ({"logging.log_level": "TRACE"}, "logging.log_level"),
+        ({"logging.log_level": None}, "logging.log_level"),
+        ({"displacement_filter.enabled": "true"}, "displacement_filter.enabled"),
+        ({"displacement_filter.min_shift_px": 0}, "displacement_filter.min_shift_px"),
+        ({"displacement_filter.min_shift_px": float("inf")}, "displacement_filter.min_shift_px"),
+        ({"displacement_filter.min_response": 0}, "displacement_filter.min_response"),
+        ({"displacement_filter.min_response": 1.2}, "displacement_filter.min_response"),
+        ({"displacement_filter.motion_roi_top": -1}, "displacement_filter.motion_roi_top"),
+        ({"displacement_filter.motion_roi_top": 600}, "displacement_filter.motion_roi_top"),
+        ({"displacement_filter.motion_roi_bottom": 1.5}, "displacement_filter.motion_roi_bottom"),
+    ],
+)
+def test_new_configuration_fields_reject_invalid_drafts_with_exact_field(tmp_path, draft, expected_field):
+    """验证新增十项配置的非法草稿均被拒绝、返回准确字段名且不改写配置文件。"""
+    create_configuration_file(tmp_path)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    original_bytes = service.configuration_path.read_bytes()
+
+    with pytest.raises(ValidationError) as failure:
+        service.save_configuration(
+            draft,
+            lambda: {
+                "machines": [
+                    {
+                        "id": 1,
+                        "enabled": True,
+                    },
+                ],
+            },
+            expected_revision=snapshot["revision"],
+        )
+    assert failure.value.field == expected_field
+    assert service.configuration_path.read_bytes() == original_bytes

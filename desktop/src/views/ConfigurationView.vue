@@ -34,15 +34,30 @@ interface ConfigField {
   step?: number
   minimum?: number
   maximum?: number
+  enabledBy?: string
   type: 'number' | 'text' | 'switch' | 'radio'
   options?: { value: string; label: string }[]
 }
-const groups: {
+interface ConfigGroup {
   name: string
   icon: Component
   tone: string
   fields: ConfigField[]
-}[] = [
+  subsection?: ConfigField[]
+}
+const logLevelField: ConfigField = {
+  key: 'logging.log_level',
+  label: '日志级别',
+  type: 'radio',
+  options: [
+    { value: 'INFO', label: 'INFO（生产）' },
+    { value: 'DEBUG', label: 'DEBUG（排查）' },
+    { value: 'WARNING', label: 'WARNING' },
+    { value: 'ERROR', label: 'ERROR' },
+    { value: 'CRITICAL', label: 'CRITICAL' },
+  ],
+}
+const groups: ConfigGroup[] = [
   {
     name: '相机采集',
     icon: Camera,
@@ -73,6 +88,47 @@ const groups: {
         type: 'number',
       },
     ],
+    subsection: [
+      {
+        key: 'displacement_filter.enabled',
+        label: '横向位移去重',
+        type: 'switch',
+      },
+      {
+        key: 'displacement_filter.min_shift_px',
+        label: '最小横向位移',
+        unit: 'px',
+        minimum: 0,
+        enabledBy: 'displacement_filter.enabled',
+        type: 'number',
+      },
+      {
+        key: 'displacement_filter.min_response',
+        label: '相位响应门槛',
+        minimum: 0,
+        maximum: 1,
+        enabledBy: 'displacement_filter.enabled',
+        type: 'number',
+      },
+      {
+        key: 'displacement_filter.motion_roi_top',
+        label: '位移条带上沿',
+        unit: 'px',
+        step: 1,
+        minimum: 0,
+        enabledBy: 'displacement_filter.enabled',
+        type: 'number',
+      },
+      {
+        key: 'displacement_filter.motion_roi_bottom',
+        label: '位移条带下沿',
+        unit: 'px',
+        step: 1,
+        minimum: 1,
+        enabledBy: 'displacement_filter.enabled',
+        type: 'number',
+      },
+    ],
   },
   {
     name: 'IO 通信',
@@ -82,6 +138,14 @@ const groups: {
       { key: 'modbus_serial_port', label: '串口', type: 'text' },
       { key: 'modbus_baudrate', label: '波特率', type: 'number', unit: 'bps' },
       { key: 'modbus_unit_id', label: '设备地址', type: 'number' },
+      {
+        key: 'di_debounce_ms',
+        label: '信号去抖时间',
+        type: 'number',
+        unit: 'ms',
+        step: 1,
+        minimum: 1,
+      },
     ],
   },
   {
@@ -110,29 +174,61 @@ const groups: {
       { key: 'diagnostics.enabled', label: '周期调试报告', type: 'switch' },
       { key: 'ocr_result_timeout_ms', label: 'OCR 处理期限', type: 'number', unit: 'ms' },
       { key: 'max_cycle_open_ms', label: '周期期限', type: 'number', unit: 'ms' },
+      {
+        key: 'ocr.final_text_min_confidence',
+        label: '终选最低置信度',
+        type: 'number',
+        minimum: 0,
+        maximum: 1,
+      },
+      {
+        key: 'ocr.worker_count',
+        label: 'OCR 进程数',
+        type: 'number',
+        unit: '个',
+        step: 1,
+        minimum: 1,
+      },
+      {
+        key: 'diagnostics.max_cycles',
+        label: '报告保留轮数',
+        type: 'number',
+        unit: '轮',
+        step: 1,
+        minimum: 1,
+        enabledBy: 'diagnostics.enabled',
+      },
     ],
   },
 ]
-// 每张参数卡片先排列模式和开关，再排列具体参数。
-const parameterCards = groups.map((group) => ({
-  group,
-  fieldRows: [
+function buildFieldRows(fields: ConfigField[]) {
+  return [
     {
       type: 'controls',
-      fields: group.fields.filter((field) => field.type === 'radio' || field.type === 'switch'),
+      fields: fields.filter((field) => field.type === 'radio' || field.type === 'switch'),
     },
     {
       type: 'parameters',
-      fields: group.fields.filter((field) => field.type !== 'radio' && field.type !== 'switch'),
+      fields: fields.filter((field) => field.type !== 'radio' && field.type !== 'switch'),
     },
-  ].filter((fieldRow) => fieldRow.fields.length > 0),
+  ].filter((fieldRow) => fieldRow.fields.length > 0)
+}
+// 每张参数卡片先排列模式和开关，再排列具体参数。
+const parameterCards = groups.map((group) => ({
+  group,
+  fieldRows: buildFieldRows(group.fields),
+  subsectionRows: group.subsection ? buildFieldRows(group.subsection) : [],
 }))
 
 // 普通参数排在相机采集卡片之前。
 const configurationCards = [...parameterCards.slice(1), parameterCards[0]!]
 const editable = new Set([
   'mvs_development_directory',
-  ...groups.flatMap((group) => group.fields.map((field) => field.key)),
+  logLevelField.key,
+  ...groups.flatMap((group) => [
+    ...group.fields.map((field) => field.key),
+    ...(group.subsection ?? []).map((field) => field.key),
+  ]),
   'io_machine_channels',
   // 隐藏的相机字段继续随草稿原样保留。
   'camera_line_selector',
@@ -174,6 +270,19 @@ const channelIds = computed(() => [
     ...machines.value.map((machine) => String(machine.id)),
   ]),
 ])
+/** 判断参数输入是否处于禁用状态，非有限待修字段保持可编辑。 */
+function isFieldDisabled(field: ConfigField): boolean {
+  if (saving.value) return true
+  if (field.key === 'evidence_image_format' && locked.value) return true
+  if (
+    field.enabledBy &&
+    draft.value[field.enabledBy] === false &&
+    !invalidFields.value.some((item) => item.field === field.key)
+  ) {
+    return true
+  }
+  return false
+}
 /** 读取配置及机器列表，初始化可编辑草稿。Args: 无。Returns: 无。 */
 async function load() {
   // 取消旧读取，并准备本次加载状态。
@@ -512,7 +621,7 @@ onActivated(() => {
                     :required="field.key === 'capture_qualified_frame_count'"
                     :min="field.minimum"
                     :max="field.maximum"
-                    :disabled="saving"
+                    :disabled="isFieldDisabled(field)"
                     :placeholder="field.nullable ? '沿用设备设置' : ''"
                     :aria-invalid="
                       fieldError === field.key ||
@@ -524,6 +633,65 @@ onActivated(() => {
                   </ElInput>
                 </ElFormItem>
               </template>
+            </div>
+            <!-- 展示卡片内由开关引导的二级参数区块。 -->
+            <div v-if="card.subsectionRows.length" class="configuration-subsection">
+              <div
+                v-for="fieldRow in card.subsectionRows"
+                :key="fieldRow.type"
+                :class="
+                  fieldRow.type === 'controls' ? 'configuration-controls' : 'configuration-fields'
+                "
+              >
+                <template v-for="field in fieldRow.fields" :key="field.key">
+                  <ElFormItem
+                    :label="field.label"
+                    :for="field.key"
+                    :error="
+                      fieldError === field.key
+                        ? error
+                        : invalidFields.find((item) => item.field === field.key)?.message
+                    "
+                  >
+                    <div v-if="field.type === 'switch'" class="switch-control-row">
+                      <ElSwitch
+                        :id="field.key"
+                        :model-value="draft[field.key] === true"
+                        :aria-label="field.label"
+                        :aria-invalid="fieldError === field.key"
+                        @update:model-value="
+                          (value: string | number | boolean) => {
+                            draft[field.key] = value
+                            message = ''
+                          }
+                        "
+                      />
+                    </div>
+                    <ElInput
+                      v-else
+                      :key="
+                        invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
+                      "
+                      :id="field.key"
+                      :model-value="String(draft[field.key] ?? '')"
+                      :type="
+                        invalidFields.some((item) => item.field === field.key) ? 'text' : field.type
+                      "
+                      :step="field.step ?? (field.type === 'number' ? 'any' : undefined)"
+                      :min="field.minimum"
+                      :max="field.maximum"
+                      :disabled="isFieldDisabled(field)"
+                      :aria-invalid="
+                        fieldError === field.key ||
+                        invalidFields.some((item) => item.field === field.key)
+                      "
+                      @update:model-value="updateField(field, $event)"
+                    >
+                      <template v-if="field.unit" #suffix>{{ field.unit }}</template>
+                    </ElInput>
+                  </ElFormItem>
+                </template>
+              </div>
             </div>
           </section>
           <section
@@ -590,6 +758,28 @@ onActivated(() => {
               <ElIcon class="config-icon config-icon-green" :size="19"><Connection /></ElIcon>
               <h2>设备环境</h2>
             </div>
+            <ElFormItem
+              :label="logLevelField.label"
+              :for="logLevelField.key"
+              :error="fieldError === logLevelField.key ? error : ''"
+            >
+              <ElRadioGroup
+                :id="logLevelField.key"
+                class="environment-radio-group"
+                :model-value="String(draft[logLevelField.key] ?? 'INFO')"
+                :aria-label="logLevelField.label"
+                :aria-invalid="fieldError === logLevelField.key"
+                @update:model-value="updateField(logLevelField, String($event))"
+              >
+                <ElRadio
+                  v-for="option in logLevelField.options"
+                  :key="option.value"
+                  :value="option.value"
+                >
+                  {{ option.label }}
+                </ElRadio>
+              </ElRadioGroup>
+            </ElFormItem>
             <ElFormItem
               label="相机 SDK 路径"
               for="mvs_development_directory"
@@ -794,6 +984,18 @@ onActivated(() => {
 .configuration-controls :deep(.el-form-item),
 .configuration-fields :deep(.el-form-item) {
   margin-bottom: 0;
+}
+.configuration-subsection {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+.environment-radio-group {
+  gap: 0 12px;
+}
+.environment-radio-group :deep(.el-radio) {
+  height: var(--el-component-size);
+  margin-right: 0;
 }
 .configuration-environment :deep(textarea) {
   overflow-wrap: anywhere;

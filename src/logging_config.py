@@ -588,6 +588,46 @@ class _MarkDiagnosticTimingFilter(logging.Filter):
         return True
 
 
+def apply_runtime_log_level(level_name: str) -> int:
+    """将已挂载的正式日志、详细日志和控制台切换到指定级别。
+
+    Args:
+        level_name: 日志级别名称，支持 DEBUG、INFO、WARNING、ERROR、CRITICAL。
+
+    Returns:
+        int：切换后的 logging 数值级别。
+    """
+    # 校验并转换日志级别名称。
+    normalized_level = SUPPORTED_LOG_LEVELS.get(str(level_name).upper())
+    if normalized_level is None:
+        raise ValueError(f"不支持的日志级别：{level_name}，可选值：DEBUG、INFO、WARNING、ERROR、CRITICAL。")
+    debug_enabled = normalized_level <= logging.DEBUG or os.environ.get("BELTVISION_LOG_DEBUG", "").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+    # 更新业务日志器和根日志器级别。
+    logging.getLogger("src").setLevel(logging.DEBUG if debug_enabled else normalized_level)
+    root_logger = logging.getLogger()
+    root_logger.setLevel(normalized_level)
+
+    # 同步刷新已挂载的运行时文件队列和控制台处理器级别。
+    queue_level = logging.DEBUG if debug_enabled else normalized_level
+    for root_handler in root_logger.handlers:
+        runtime_handler = getattr(root_handler, "runtime_log_handler", None)
+        if isinstance(runtime_handler, DailyLogHandler) and not runtime_handler._stopped:
+            runtime_handler.setLevel(max(logging.INFO, normalized_level))
+            runtime_handler._queue_handler.setLevel(queue_level)
+            for detail_handler in runtime_handler._managed_file_handlers[1:]:
+                for log_filter in detail_handler.filters:
+                    if isinstance(log_filter, DetailedLogFilter):
+                        log_filter.debug_enabled = debug_enabled
+        elif type(root_handler) is logging.StreamHandler:
+            root_handler.setLevel(normalized_level)
+    return normalized_level
+
+
 def configure_runtime_logging(
     log_directory: Path,
     additional_handlers: Iterable[logging.Handler] = (),

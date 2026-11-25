@@ -6,6 +6,7 @@ from dataclasses import fields
 from hashlib import sha256
 from io import StringIO
 import logging
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -17,15 +18,17 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError as RoundTripYamlError
 from ruamel.yaml.representer import SafeRepresenter
 
-from src.ocr_pipeline.config import DiagnosticsConfig
+from src.ocr_pipeline.config import DiagnosticsConfig, OCRConfig
 from src.camera.hikrobot_sdk import MVS_BINDING_RELATIVE_PATH
 
 from src.config_util import (
     AppConfig,
+    DisplacementFilterConfig,
     prepare_configuration_settings,
     validate_io_configuration,
 )
 from src.exceptions import ConfigurationValidationError, ConflictError, ValidationError
+from src.logging_config import SUPPORTED_LOG_LEVELS, apply_runtime_log_level
 from src.yaml_document import parse_yaml_document
 
 
@@ -39,25 +42,52 @@ EDITABLE_SECTIONS = {
     "capture_timeout_ms": "camera",
     "mvs_development_directory": "camera",
     "diagnostics.enabled": "diagnostics",
+    "diagnostics.max_cycles": "diagnostics",
     "camera_exposure_time_us": "camera",
     "camera_gain": "camera",
     "camera_line_selector": "camera",
     "camera_line_mode": "camera",
     "camera_line_source": "camera",
     "camera_strobe_enabled": "camera",
+    "displacement_filter.enabled": "camera",
+    "displacement_filter.min_shift_px": "camera",
+    "displacement_filter.min_response": "camera",
+    "displacement_filter.motion_roi_top": "camera",
+    "displacement_filter.motion_roi_bottom": "camera",
     "modbus_serial_port": "io",
     "modbus_baudrate": "io",
     "modbus_unit_id": "io",
+    "di_debounce_ms": "io",
     "minimum_frequency_hz": "frequency",
     "maximum_frequency_hz": "frequency",
     "ocr_result_timeout_ms": "ocr",
+    "ocr.final_text_min_confidence": "ocr",
+    "ocr.worker_count": "ocr",
     "max_cycle_open_ms": "machine",
+    "logging.log_level": "logging",
     "io_machine_channels": "io",
 }
 INTEGER_FIELDS = {
     "capture_qualified_frame_count",
     "capture_timeout_ms",
-    "modbus_baudrate", "modbus_unit_id", "ocr_result_timeout_ms", "max_cycle_open_ms",
+    "diagnostics.max_cycles",
+    "displacement_filter.motion_roi_top",
+    "displacement_filter.motion_roi_bottom",
+    "modbus_baudrate",
+    "modbus_unit_id",
+    "di_debounce_ms",
+    "ocr_result_timeout_ms",
+    "ocr.worker_count",
+    "max_cycle_open_ms",
+}
+BOOLEAN_FIELDS = {
+    "diagnostics.enabled",
+    "displacement_filter.enabled",
+}
+FINITE_NUMBER_FIELDS = {
+    "ocr.final_text_min_confidence",
+    "displacement_filter.min_shift_px",
+    "displacement_filter.min_response",
 }
 TEXT_FIELDS = {"camera_line_selector", "camera_line_mode", "camera_line_source", "modbus_serial_port"}
 
@@ -118,14 +148,40 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
         "evidence_image_format",
         "capture_qualified_frame_count",
         "capture_timeout_ms",
+        "di_debounce_ms",
     ):
         settings.setdefault(name, AppConfig.__dataclass_fields__[name].default)
-    for section_name, model in (("diagnostics", DiagnosticsConfig),):
+
+    # 展开相机位移去重参数，避免原始嵌套对象继续出现在只读区。
+    settings.pop("displacement_filter", None)
+    raw_displacement = (document.get("camera") or {}).get("displacement_filter")
+    for field_definition in fields(DisplacementFilterConfig):
+        key = f"displacement_filter.{field_definition.name}"
+        default_value = (
+            int(field_definition.default)
+            if isinstance(field_definition.default, float) and field_definition.default.is_integer()
+            else field_definition.default
+        )
+        if isinstance(raw_displacement, dict):
+            settings[key] = raw_displacement.get(field_definition.name, default_value)
+        else:
+            settings[key] = default_value
+
+    # 读取诊断和 OCR 段落中允许页面编辑的字段。
+    for section_name, model in (("diagnostics", DiagnosticsConfig), ("ocr", OCRConfig)):
         section = document.get(section_name) or {}
         for name, definition in model.model_fields.items():
             key = f"{section_name}.{name}"
             if key in EDITABLE_SECTIONS:
                 settings[key] = section.get(name, None if definition.is_required() else definition.default)
+
+    # 读取日志级别，并将合法级别名统一为大写展示。
+    logging_section = document.get("logging") or {}
+    raw_log_level = logging_section.get("log_level", "INFO")
+    if isinstance(raw_log_level, str) and raw_log_level.strip().upper() in SUPPORTED_LOG_LEVELS:
+        settings["logging.log_level"] = raw_log_level.strip().upper()
+    else:
+        settings["logging.log_level"] = raw_log_level
     return settings
 
 
@@ -242,10 +298,20 @@ class ConfigurationService:
                 raise ValidationError(f"{name} 必须是文本或 null。", field=name)
             if name == "camera_strobe_enabled" and value is not None and type(value) is not bool:
                 raise ValidationError("频闪输出必须是开启、关闭或沿用设备。", field=name)
-
-            # 诊断开关只接受布尔值。
-            if name == "diagnostics.enabled" and type(value) is not bool:
+            if name in BOOLEAN_FIELDS and type(value) is not bool:
                 raise ValidationError(f"{name} 必须是布尔值。", field=name)
+            if name in FINITE_NUMBER_FIELDS and (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+            ):
+                raise ValidationError(f"{name} 必须是有限数值。", field=name)
+
+            # 校验日志级别并统一转换为大写。
+            if name == "logging.log_level":
+                if not isinstance(value, str) or value.strip().upper() not in SUPPORTED_LOG_LEVELS:
+                    raise ValidationError("日志级别必须是 DEBUG、INFO、WARNING、ERROR 或 CRITICAL。", field=name)
+                value = value.strip().upper()
 
             # 检查 SDK 路径文本。
             if name == "mvs_development_directory":
@@ -266,10 +332,20 @@ class ConfigurationService:
                 if not binding_path.is_file():
                     raise ValidationError(f"未找到官方 Python 绑定文件：{binding_path}", field=name)
 
+            # 将相机位移去重参数写回 camera.displacement_filter 子映射。
+            if name.startswith("displacement_filter."):
+                camera_section = deepcopy(document.get("camera") or {})
+                raw_displacement = camera_section.get("displacement_filter")
+                displacement_section = deepcopy(raw_displacement) if isinstance(raw_displacement, dict) else {}
+                displacement_section[name.split(".", 1)[1]] = deepcopy(value)
+                camera_section["displacement_filter"] = displacement_section
+                document["camera"] = camera_section
+                continue
+
             # 将独立段落的字段写回对应 YAML 段落。
-            if section_name == "diagnostics":
+            if "." in name:
                 document[section_name] = deepcopy(document.get(section_name) or {})
-                document[section_name][name.split(".")[1]] = deepcopy(value)
+                document[section_name][name.split(".", 1)[1]] = deepcopy(value)
                 continue
 
             # 保留原字段所属段落，未配置的新字段才使用固定业务段落。
@@ -285,8 +361,8 @@ class ConfigurationService:
         if "io_machine_channels" in draft:
             self.merge_channel_mapping(document, draft["io_machine_channels"], machines)
 
-        # 校验系统页面允许编辑的诊断段落。
-        section_models = (("diagnostics", DiagnosticsConfig),)
+        # 校验系统页面允许编辑的诊断和 OCR 段落。
+        section_models = (("diagnostics", DiagnosticsConfig), ("ocr", OCRConfig))
         for section_name, model in section_models:
             try:
                 model.model_validate(document.get(section_name) or {})
@@ -300,6 +376,16 @@ class ConfigurationService:
 
             except ValueError as error:
                 raise ValidationError(str(error), field=f"{section_name}.enabled") from error
+
+        # 校验日志段落中已配置的日志级别。
+        logging_section = document.get("logging") or {}
+        if "log_level" in logging_section:
+            configured_level = logging_section["log_level"]
+            if not isinstance(configured_level, str) or configured_level.strip().upper() not in SUPPORTED_LOG_LEVELS:
+                raise ValidationError(
+                    "日志级别必须是 DEBUG、INFO、WARNING、ERROR 或 CRITICAL。",
+                    field="logging.log_level",
+                )
 
         # 校验合并后的完整运行配置。
         try:
@@ -322,6 +408,17 @@ class ConfigurationService:
             field = next((field.name for field in fields(AppConfig) if field.name in message), None)
             if "频率范围" in message:
                 field = "minimum_frequency_hz"
+            elif "displacement_filter." in message:
+                field = next(
+                    (
+                        key
+                        for key in EDITABLE_SECTIONS
+                        if key.startswith("displacement_filter.") and key in message
+                    ),
+                    "displacement_filter.enabled",
+                )
+            elif "motion_roi_top" in message or "条带行号" in message:
+                field = "displacement_filter.motion_roi_top"
             raise ValidationError(f"配置校验失败：{message}", field=field) from error
         return (
             document,
@@ -403,10 +500,14 @@ class ConfigurationService:
             # 先完成校验，保留未知段落、未展示字段和原始相对路径。
             document, settings = self.prepare_configuration(draft, machines)
 
-            # 检查本次保存是否修改 SDK 路径。
+            # 检查本次保存是否修改 SDK 路径或日志级别。
             sdk_path_changed = (
                 settings["mvs_development_directory"]
                 != self.settings["mvs_development_directory"]
+            )
+            log_level_changed = (
+                settings["logging.log_level"]
+                != self.settings.get("logging.log_level")
             )
             temporary_path = None
             try:
@@ -486,6 +587,8 @@ class ConfigurationService:
             self.document = document
             self.settings = settings
             self.restart_required = self.restart_required or sdk_path_changed
+            if log_level_changed:
+                apply_runtime_log_level(settings["logging.log_level"])
             return {
                 "settings": deepcopy(settings),
                 "revision": sha256(content).hexdigest(),

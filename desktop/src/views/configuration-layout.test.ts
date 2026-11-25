@@ -21,13 +21,24 @@ const settings: Configuration = {
   camera_line_mode: null,
   camera_line_source: null,
   camera_strobe_enabled: null,
+  'displacement_filter.enabled': true,
+  'displacement_filter.min_shift_px': 100,
+  'displacement_filter.min_response': 0.45,
+  'displacement_filter.motion_roi_top': 465,
+  'displacement_filter.motion_roi_bottom': 580,
   modbus_serial_port: 'COM3',
   modbus_baudrate: 9600,
   modbus_unit_id: 1,
+  di_debounce_ms: 150,
   minimum_frequency_hz: 10,
   maximum_frequency_hz: 100,
+  'diagnostics.enabled': false,
+  'diagnostics.max_cycles': 20,
   ocr_result_timeout_ms: 5000,
+  'ocr.final_text_min_confidence': 0.9,
+  'ocr.worker_count': 3,
   max_cycle_open_ms: 15000,
+  'logging.log_level': 'INFO',
   io_machine_channels: { '1': 0, '88': 7 },
   database_path: '/private/measurements.db',
   deployment_option: '由部署环境管理',
@@ -111,7 +122,7 @@ describe('系统配置分区布局', () => {
       '设备环境',
     ])
     expect(sections.slice(0, 4).map((section) => section.findAll('.el-form-item').length)).toEqual([
-      3, 2, 4, 4,
+      4, 2, 7, 9,
     ])
     for (const section of sections) {
       expect(section.element.firstElementChild?.classList.contains('configuration-heading')).toBe(
@@ -202,14 +213,38 @@ describe('系统配置分区布局', () => {
     expect(recognitionControls.element.nextElementSibling).toBe(recognitionFields.element)
     expect(
       recognitionFields.findAll('.el-form-item__label').map((field) => field.attributes('for')),
-    ).toEqual(['ocr_result_timeout_ms', 'max_cycle_open_ms'])
+    ).toEqual([
+      'ocr_result_timeout_ms',
+      'max_cycle_open_ms',
+      'ocr.final_text_min_confidence',
+      'ocr.worker_count',
+      'diagnostics.max_cycles',
+    ])
 
-    // 相机参数直接排列，不增加空的控制行。
+    // 相机基础参数直接排列，位移去重开关及参数放在独立二级区块内。
     const cameraCard = wrapper.get('[aria-label="相机采集"]')
     const cameraFields = cameraCard.get('.configuration-fields')
-    expect(cameraCard.find('.configuration-controls').exists()).toBe(false)
+    expect(cameraCard.element.children[1]?.classList.contains('configuration-fields')).toBe(true)
     expect(cameraFields.findAll('.el-form-item')).toHaveLength(4)
     expect(cameraFields.get('[for="capture_timeout_ms"]').text()).toBe('采集超时时间')
+    const displacementSubsection = cameraCard.get('.configuration-subsection')
+    expect(
+      displacementSubsection
+        .get('.configuration-controls')
+        .findAll('.el-form-item__label')
+        .map((field) => field.attributes('for')),
+    ).toEqual(['displacement_filter.enabled'])
+    expect(
+      displacementSubsection
+        .get('.configuration-fields')
+        .findAll('.el-form-item__label')
+        .map((field) => field.attributes('for')),
+    ).toEqual([
+      'displacement_filter.min_shift_px',
+      'displacement_filter.min_response',
+      'displacement_filter.motion_roi_top',
+      'displacement_filter.motion_roi_bottom',
+    ])
 
     // 普通参数卡片直接排列字段，不增加空的控制行。
     for (const sectionName of ['IO 通信', '频率采集']) {
