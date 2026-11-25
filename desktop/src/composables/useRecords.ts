@@ -17,6 +17,26 @@ import type { RecordFilters, RecordMachine, RecordPage } from '../lib/types'
 
 const VALID_REVIEW_STATUSES = new Set(['normal', 'pending', 'reviewed'])
 const ALPHANUMERIC_PATTERN = /^[A-Za-z0-9]+$/
+export const DEFAULT_HISTORY_RANGE_DAYS = 7
+
+/**
+ * 按本地自然日生成包含今天在内的近期日期范围。
+ * Args: days: 包含今天的天数，默认为近 7 天。
+ * Returns: { start_date: string; end_date: string } // YYYY-MM-DD 格式的起止日期
+ */
+export function createRecentDateRange(days = DEFAULT_HISTORY_RANGE_DAYS): {
+  start_date: string
+  end_date: string
+} {
+  const end = new Date()
+  const start = new Date(end)
+  start.setDate(start.getDate() - Math.max(0, days - 1))
+  const dateFormat = new Intl.DateTimeFormat('sv-SE')
+  return {
+    start_date: dateFormat.format(start),
+    end_date: dateFormat.format(end),
+  }
+}
 
 export const emptyFilters = (): RecordFilters => ({
   review_status: '',
@@ -27,6 +47,12 @@ export const emptyFilters = (): RecordFilters => ({
   text_match_mode: 'contains',
   text_length: '',
   additional_text_conditions: [],
+})
+
+/** 生成历史记录页默认筛选条件，默认查询近 7 天。 */
+export const defaultFilters = (): RecordFilters => ({
+  ...emptyFilters(),
+  ...createRecentDateRange(DEFAULT_HISTORY_RANGE_DAYS),
 })
 
 // 将追加条件序列化为 GET 查询参数。
@@ -58,8 +84,8 @@ export function useRecords(
 ) {
   const route = inject(routeLocationKey, null)
   const router = inject(routerKey, null)
-  const filters = ref(emptyFilters())
-  const applied = ref(emptyFilters())
+  const filters = ref(defaultFilters())
+  const applied = ref(defaultFilters())
   const machines = ref<RecordMachine[]>([])
   const page = ref(1)
   const request = useRequest<RecordPage>()
@@ -223,7 +249,7 @@ export function useRecords(
 
   function reset() {
     filterNotice.value = ''
-    filters.value = emptyFilters()
+    filters.value = defaultFilters()
     clearRouteFilterQuery()
     void search()
   }

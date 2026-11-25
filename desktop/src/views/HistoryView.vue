@@ -144,6 +144,7 @@ const pagedTableLayout = usePagedTableRowHeight(historyRowCount, revision, '.his
     const current = data.value
     const allAlreadyVisible =
       Boolean(current) &&
+      !current!.total_capped &&
       current!.page === 1 &&
       current!.total <= Math.min(previousPageSize, nextPageSize) &&
       historyRowCount.value === current!.total
@@ -955,8 +956,10 @@ async function copyOcrText() {
           <template #footer>
             <div v-if="data" class="pagination" :aria-busy="loading">
               <span aria-live="polite"
-                >共 {{ data.total }} 条 · 第 {{ data.page }} /
-                {{ Math.max(1, data.total_pages) }} 页</span
+                >共 {{ data.total_capped ? `${data.total}+` : data.total }} 条 · 第 {{ data.page }} /
+                {{ Math.max(1, data.total_pages) }} 页<template v-if="data.total_capped"
+                  >（最多展示前 {{ data.total }} 条，请缩小筛选范围）</template
+                ></span
               >
               <ElPagination
                 :current-page="data.page"

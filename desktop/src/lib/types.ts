@@ -90,6 +90,7 @@ export interface RecordPage {
   page: number
   page_size: number
   total: number
+  total_capped?: boolean
   total_pages: number
 }
 export interface RecordMachine {

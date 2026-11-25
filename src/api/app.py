@@ -167,6 +167,10 @@ def create_app(
         application.state.abnormal_event_service.abnormal_event_repo.notify_change = (
             shared_runtime_host.post_abnormal_events_change
         )
+        if cycle_record_service is None:
+            application.state.cycle_record_service.database_provider = (
+                shared_runtime_host.get_runtime_database
+            )
         if abnormal_event_service is None:
             application.state.abnormal_event_service.database_provider = (
                 shared_runtime_host.get_runtime_database

@@ -240,6 +240,26 @@ describe('历史页布局还原', () => {
     expect(wrapper.get('table').text()).not.toContain('机器 1')
   })
 
+  it('总数超过一万条封顶时显示 10000+ 与缩小筛选范围提示', async () => {
+    const defaultRespond = respond
+    respond = (url, options) => {
+      if (url.pathname !== '/api/v1/records') return defaultRespond(url, options)
+      return success({
+        records: [record],
+        page: 1,
+        page_size: 20,
+        total: 10000,
+        total_capped: true,
+        total_pages: 500,
+      })
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+    const paginationText = wrapper.get('.pagination').text()
+    expect(paginationText).toContain('共 10000+ 条 · 第 1 / 500 页')
+    expect(paginationText).toContain('最多展示前 10000 条，请缩小筛选范围')
+  })
+
   it('已复核摘要采用最终文字，保留空结果与缺失频率提示', async () => {
     record = {
       ...record,

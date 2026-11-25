@@ -7,6 +7,7 @@ from pathlib import Path
 
 from src.capture_fps import validate_capture_fps
 from src.config_util import DEFAULT_CAMERA_REGION
+from src.repo.sqlite_config import SQLITE_BUSY_TIMEOUT_SECONDS, configure_sqlite_connection
 
 
 MACHINE_CONFIGURATION_COLUMNS = {
@@ -84,7 +85,10 @@ class MachineRepo:
                 1  # 新增机器记录的数据库自增主键
         """
         # 在一条语句中插入机器信息、区域和帧率。
-        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection, connection:
+        with closing(
+            sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+        ) as connection, connection:
+            configure_sqlite_connection(connection)
             cursor = connection.execute(
                 "INSERT INTO machine "
                 "(machine_name, camera_serial, frequency_meter_serial, enabled, remark, "
@@ -118,7 +122,10 @@ class MachineRepo:
                 None  # 三个字段均未重复
         """
         # 一次查询三个字段在未删除记录中是否已有对应记录，并排除正在编辑的机器。
-        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
+        with closing(
+            sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+        ) as connection:
+            configure_sqlite_connection(connection)
             duplicates = connection.execute(
                 "SELECT "
                 "EXISTS(SELECT 1 FROM machine WHERE machine_name = ? AND is_deleted = 0 AND id IS NOT ?), "
@@ -160,7 +167,10 @@ class MachineRepo:
                 }]
         """
         # 查询未删除机器字段并关闭读取连接。
-        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
+        with closing(
+            sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+        ) as connection:
+            configure_sqlite_connection(connection)
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
                 "SELECT id, machine_name, camera_serial, frequency_meter_serial, "
@@ -241,7 +251,10 @@ class MachineRepo:
             values += (capture_fps,)
 
         # 一次更新本机字段并显式刷新修改时间。
-        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection, connection:
+        with closing(
+            sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+        ) as connection, connection:
+            configure_sqlite_connection(connection)
             cursor = connection.execute(
                 f"UPDATE machine SET {assignments}, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND is_deleted = 0",
                 (*values, machine_id),
@@ -261,7 +274,10 @@ class MachineRepo:
                 1  # 受影响行数，0 表示没有对应记录
         """
         # 置删除标记并显式刷新修改时间，保留原记录。
-        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection, connection:
+        with closing(
+            sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+        ) as connection, connection:
+            configure_sqlite_connection(connection)
             cursor = connection.execute(
                 "UPDATE machine SET is_deleted = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
                 (machine_id,),

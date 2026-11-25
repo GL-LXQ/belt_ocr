@@ -2,8 +2,10 @@
 
 import json
 import re
+from collections.abc import Callable
 from datetime import date, datetime, time, timedelta, timezone
 
+from src.database import Database
 from src.exceptions import ConflictError, NotFoundError, ValidationError
 from src.repo.cycle_record_repo import CycleRecordRepo
 
@@ -99,17 +101,27 @@ def prepare_reviewed_items(reviewed_items: list[dict[str, str]]) -> list[dict[st
 class CycleRecordService:
     """提供周期记录查询、统计和人工复核操作。"""
 
-    def __init__(self, cycle_record_repo: CycleRecordRepo) -> None:
-        """保存周期结果表访问对象。
+    def __init__(
+        self,
+        cycle_record_repo: CycleRecordRepo,
+        database_provider: Callable[[], Database | None] | None = None,
+        *,
+        max_total_count: int = CycleRecordRepo.MAX_RECORD_TOTAL_COUNT,
+    ) -> None:
+        """保存周期结果表访问对象、运行库写入入口和分页统计上限。
 
         Args:
             cycle_record_repo: 负责周期结果表结构和读取的 Repo。
+            database_provider: 返回当前运行数据库对象的可选函数。
+            max_total_count: 单次列表查询允许统计和翻页的记录上限。
 
         Returns:
             返回示例：
                 None  # 周期记录服务已初始化
         """
         self.cycle_record_repo = cycle_record_repo
+        self.database_provider = database_provider
+        self.max_total_count = max_total_count
 
     def list_record_machines(self) -> dict[str, list[dict]]:
         """读取历史记录中出现过的机器。
@@ -233,21 +245,24 @@ class CycleRecordService:
             text_match_mode=text_match_mode,
             text_length=text_length,
             additional_text_conditions=additional_conditions,
+            max_total_count=self.max_total_count,
         )
         records = record_page["records"]
         total = record_page["total"]
+        total_capped = bool(record_page.get("total_capped", False))
 
         # 转换当前页的存储字段。
         for record in records:
             self.decode_record_fields(record)
 
-        # 整理分页业务结果。
+        # 整理分页业务结果，总数超过上限时按上限计算总页数。
         total_pages = max(1, (total + page_size - 1) // page_size)
         return {
             "records": records,
             "page": page,
             "page_size": page_size,
             "total": total,
+            "total_capped": total_capped,
             "total_pages": total_pages,
         }
 
@@ -479,10 +494,14 @@ class CycleRecordService:
                 raise ConflictError("该记录已完成复核。", data=True) from None
             raise
 
-        # 使用当前 UTC 时间保存人工复核结果。
+        # 使用当前 UTC 时间保存人工复核结果，监测运行时走统一数据库写锁。
         reviewed_at = datetime.now(timezone.utc).isoformat()
         retained_json = json.dumps(retained_names, ensure_ascii=False)
-        updated = self.cycle_record_repo.complete_review(cycle_id, reviewed_at, reviewed_lines, retained_json)
+        database = self.database_provider() if self.database_provider is not None else None
+        if database is None:
+            updated = self.cycle_record_repo.complete_review(cycle_id, reviewed_at, reviewed_lines, retained_json)
+        else:
+            updated = database.complete_cycle_review(cycle_id, reviewed_at, reviewed_lines, retained_json)
 
         # 未更新记录时提示复核已完成。
         if not updated:
@@ -496,6 +515,28 @@ class CycleRecordService:
             "cleanup_failed_count": int(cleanup_result["failed_count"]),
             "cleanup_pending": bool(cleanup_result["cleanup_pending"]),
         }
+
+    def update_evidence_cleanup_status(
+        self,
+        cycle_id: str,
+        cleanup_pending: bool,
+        failed_count: int,
+    ) -> bool:
+        """保存证据清理状态，监测运行时通过统一数据库写锁串行写入。
+
+        Args:
+            cycle_id: 已完成复核的周期编号。
+            cleanup_pending: 是否仍有图片等待清理。
+            failed_count: 本次清理失败的文件数量。
+
+        Returns:
+            True  # 已更新对应记录
+            False  # 记录不存在或没有留存清单
+        """
+        database = self.database_provider() if self.database_provider is not None else None
+        if database is None:
+            return self.cycle_record_repo.update_evidence_cleanup_status(cycle_id, cleanup_pending, failed_count)
+        return database.update_evidence_cleanup_status(cycle_id, cleanup_pending, failed_count)
 
     def retry_evidence_cleanup(self, cycle_id: str) -> dict[str, int | bool]:
         """按数据库中已保存的留存清单重试证据清理。

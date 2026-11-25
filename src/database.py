@@ -12,7 +12,12 @@ from src.logging_config import summarize_log_reason
 from src.config_util import AppConfig
 from src.repo.machine_repo import MachineRepo
 from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo
-from src.repo.abnormal_event_repo import AbnormalEventRepo, is_sqlite_busy_error
+from src.repo.abnormal_event_repo import AbnormalEventRepo
+from src.repo.sqlite_config import (
+    SQLITE_BUSY_TIMEOUT_SECONDS,
+    configure_sqlite_connection,
+    is_sqlite_busy_error,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -35,9 +40,11 @@ def initialize_database_schema(database_path, machine_repo=None) -> None:
     retry_deadline = time.monotonic() + 3
     while True:
         try:
-            with closing(sqlite3.connect(database_path, timeout=3)) as connection:
+            with closing(
+                sqlite3.connect(database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+            ) as connection:
                 connection.execute("PRAGMA journal_mode=WAL")
-                connection.execute("PRAGMA synchronous=FULL")
+                configure_sqlite_connection(connection)
                 with connection:
                     connection.execute("BEGIN IMMEDIATE")
                     # 在当前事务中创建或幂等升级机器配置表。
@@ -69,8 +76,9 @@ class Database:
         # 保存数据库配置。
         self.config = config
 
-        # 创建机器与异常事件表的访问对象。
+        # 创建机器、周期记录与异常事件表的访问对象。
         self.machine_repo = MachineRepo(config.database_path)
+        self.cycle_record_repo = CycleRecordRepo(config.database_path)
         self.abnormal_event_repo = AbnormalEventRepo(config.database_path)
 
         # 串行执行所有数据库写入事务。
@@ -148,9 +156,13 @@ class Database:
             raise RuntimeError("该监测系统已经在运行。") from None
 
         # 保持本次运行的统一数据库连接。
-        self.anchor_connection = sqlite3.connect(runtime_database_path, check_same_thread=False)
+        self.anchor_connection = sqlite3.connect(
+            runtime_database_path,
+            timeout=SQLITE_BUSY_TIMEOUT_SECONDS,
+            check_same_thread=False,
+        )
         self.anchor_connection.execute("PRAGMA journal_mode=WAL")
-        self.anchor_connection.execute("PRAGMA synchronous=FULL")
+        configure_sqlite_connection(self.anchor_connection)
 
     def write_cycle_record(self, record: CycleRecord) -> None:
         """在事务中幂等写入本轮周期记录，并重试一次写锁竞争。
@@ -171,8 +183,9 @@ class Database:
                 try:
                     # 每次尝试都重新连接并执行完整事务。
                     with closing(
-                        sqlite3.connect(self.config.database_path, timeout=3)
+                        sqlite3.connect(self.config.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
                     ) as connection:
+                        configure_sqlite_connection(connection)
                         with connection:
                             connection.execute("BEGIN IMMEDIATE")
 
@@ -356,4 +369,57 @@ class Database:
                 abnormal_event_id,
                 handling_status,
                 update_time,
+            )
+
+    def complete_cycle_review(
+        self,
+        cycle_id: str,
+        reviewed_at: str,
+        reviewed_lines: str | None,
+        retained_evidence_filenames: str,
+    ) -> bool:
+        """在统一数据库写锁内保存周期记录的人工复核结论。
+
+        Args:
+            cycle_id: 待复核的周期编号。
+            reviewed_at: UTC ISO 格式的复核时间。
+            reviewed_lines: 人工文字 JSON；确认原结果时为 None。
+            retained_evidence_filenames: 已验证留存图片文件名 JSON。
+
+        Returns:
+            True  # 本次完成了人工复核
+            False  # 记录已复核或不属于待复核记录
+        """
+        # 在统一数据库写锁内完成人工复核写入，避免与产线落库争锁。
+        with self._database_write_lock:
+            return self.cycle_record_repo.complete_review(
+                cycle_id,
+                reviewed_at,
+                reviewed_lines,
+                retained_evidence_filenames,
+            )
+
+    def update_evidence_cleanup_status(
+        self,
+        cycle_id: str,
+        cleanup_pending: bool,
+        failed_count: int,
+    ) -> bool:
+        """在统一数据库写锁内回写证据图片清理状态。
+
+        Args:
+            cycle_id: 已完成复核的周期编号。
+            cleanup_pending: 是否仍有图片等待清理。
+            failed_count: 本次清理失败的文件数量。
+
+        Returns:
+            True  # 已更新对应记录
+            False  # 记录不存在或没有留存清单
+        """
+        # 在统一数据库写锁内完成清理状态回写。
+        with self._database_write_lock:
+            return self.cycle_record_repo.update_evidence_cleanup_status(
+                cycle_id,
+                cleanup_pending,
+                failed_count,
             )

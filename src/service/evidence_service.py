@@ -285,14 +285,26 @@ class EvidenceService:
                     failed_count += 1
                     logger.exception("证据图片清理失败，文件：%s", image.path)
 
-        # 保存本次清理状态。
+        # 保存本次清理状态，优先经由周期服务走统一写锁。
         cleanup_pending = failed_count > 0
         try:
-            status_saved = self.cycle_record_service.cycle_record_repo.update_evidence_cleanup_status(
-                cycle_id,
-                cleanup_pending,
-                failed_count,
+            update_cleanup_status = getattr(
+                self.cycle_record_service,
+                "update_evidence_cleanup_status",
+                None,
             )
+            if update_cleanup_status is not None:
+                status_saved = update_cleanup_status(
+                    cycle_id,
+                    cleanup_pending,
+                    failed_count,
+                )
+            else:
+                status_saved = self.cycle_record_service.cycle_record_repo.update_evidence_cleanup_status(
+                    cycle_id,
+                    cleanup_pending,
+                    failed_count,
+                )
         except sqlite3.Error:
             logger.exception("证据清理状态保存失败 cycle_id=%s", cycle_id)
             status_saved = False

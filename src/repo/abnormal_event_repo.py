@@ -7,22 +7,11 @@ from contextlib import closing
 from collections.abc import Callable
 from pathlib import Path
 from src.enums import AbnormalHandlingStatus, EventType
-
-
-def is_sqlite_busy_error(error: sqlite3.Error) -> bool:
-    """判断数据库异常是否属于 SQLite 写锁竞争。
-
-    Args:
-        error: SQLite 抛出的数据库异常。
-
-    Returns:
-        True  # 属于 SQLITE_BUSY 或 database is locked
-        False  # 不属于写锁竞争
-    """
-    error_name = getattr(error, "sqlite_errorname", None)
-    if isinstance(error_name, str):
-        return error_name.startswith("SQLITE_BUSY")
-    return str(error).lower() == "database is locked"
+from src.repo.sqlite_config import (
+    SQLITE_BUSY_TIMEOUT_SECONDS,
+    configure_sqlite_connection,
+    is_sqlite_busy_error,
+)
 
 
 # 列表和分页共用结构化业务字段，技术堆栈单独在详情中读取。
@@ -256,7 +245,10 @@ class AbnormalEventRepo:
         for attempt_number in range(2):
             try:
                 # 每次尝试都使用新连接完成完整事务。
-                with closing(sqlite3.connect(self.database_path, timeout=3)) as connection:
+                with closing(
+                    sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+                ) as connection:
+                    configure_sqlite_connection(connection)
                     with connection:
                         cursor = connection.execute(
                             "INSERT INTO abnormal_events "
@@ -306,7 +298,10 @@ class AbnormalEventRepo:
                 ["1", "2"]  # 有异常事件的机器编号
         """
         # 从异常事件表读取可用于筛选的机器编号。
-        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
+        with closing(
+            sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+        ) as connection:
+            configure_sqlite_connection(connection)
             rows = connection.execute(
                 "SELECT DISTINCT machine_id FROM abnormal_events "
                 "WHERE machine_id IS NOT NULL AND machine_id != '' "
@@ -373,7 +368,10 @@ class AbnormalEventRepo:
         )
 
         # 执行查询并将结果转换为字段字典。
-        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
+        with closing(
+            sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+        ) as connection:
+            configure_sqlite_connection(connection)
             connection.row_factory = sqlite3.Row
             rows = connection.execute(query, parameters).fetchall()
             return [dict(row) for row in rows]
@@ -431,7 +429,10 @@ class AbnormalEventRepo:
         )
 
         # 开启读事务，避免并发写入导致总数与当前页不一致。
-        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
+        with closing(
+            sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+        ) as connection:
+            configure_sqlite_connection(connection)
             connection.row_factory = sqlite3.Row
             connection.execute("BEGIN")
 
@@ -485,7 +486,10 @@ class AbnormalEventRepo:
                 None  # 记录不存在
         """
         # 按主键读取一条异常记录。
-        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
+        with closing(
+            sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+        ) as connection:
+            configure_sqlite_connection(connection)
             connection.row_factory = sqlite3.Row
             row = connection.execute(
                 "SELECT * FROM abnormal_events WHERE abnormal_event_id = ?",
@@ -529,7 +533,10 @@ class AbnormalEventRepo:
         for attempt_number in range(2):
             try:
                 # 每次尝试都使用新连接完成完整事务。
-                with closing(sqlite3.connect(self.database_path, timeout=3)) as connection:
+                with closing(
+                    sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+                ) as connection:
+                    configure_sqlite_connection(connection)
                     with connection:
                         connection.row_factory = sqlite3.Row
                         connection.execute(

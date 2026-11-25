@@ -2,10 +2,16 @@
 
 import json
 import sqlite3
+import time
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from src.exceptions import CommitIntegrityConflictError
+from src.repo.sqlite_config import (
+    SQLITE_BUSY_TIMEOUT_SECONDS,
+    configure_sqlite_connection,
+    is_sqlite_busy_error,
+)
 
 
 @dataclass(frozen=True)
@@ -28,6 +34,7 @@ class CycleRecordRepo:
     """管理周期结果表结构、正式记录写入、历史读取和人工复核。"""
 
     TEXT_INDEX_SCHEMA_VERSION = 2
+    MAX_RECORD_TOTAL_COUNT = 10_000
     FIXED_CATEGORY_MAX_LENGTHS = {
         "2": 2,
         "3": 3,
@@ -141,6 +148,20 @@ class CycleRecordRepo:
         connection.execute("""
             CREATE INDEX IF NOT EXISTS idx_cycle_records_machine_finish_cycle
             ON cycle_records (machine_id, finish_time DESC, cycle_id DESC)
+        """)
+
+        # 创建待复核记录局部索引，加速全库或时间范围内的待复核筛选与统计。
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_cycle_records_pending_finish_cycle
+            ON cycle_records (finish_time DESC, cycle_id DESC)
+            WHERE needs_review = 1 AND reviewed_at IS NULL
+        """)
+
+        # 创建已复核记录局部索引，加速历史已复核记录筛选与统计。
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_cycle_records_reviewed_finish_cycle
+            ON cycle_records (finish_time DESC, cycle_id DESC)
+            WHERE needs_review = 1 AND reviewed_at IS NOT NULL
         """)
 
         # 创建类别索引和自动同步触发器。
@@ -502,7 +523,10 @@ class CycleRecordRepo:
         )
 
         # 读取周期结果和对应机器名称。
-        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
+        with closing(
+            sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+        ) as connection:
+            configure_sqlite_connection(connection)
             connection.row_factory = sqlite3.Row
             return self._read_record_rows(connection, where_clause, parameters, limit, offset)
 
@@ -519,6 +543,7 @@ class CycleRecordRepo:
         text_match_mode: str = "contains",
         text_length: str | int | None = None,
         additional_text_conditions: list[tuple[str, str]] | None = None,
+        max_total_count: int = MAX_RECORD_TOTAL_COUNT,
     ) -> dict:
         """在同一只读快照中统计并读取当前页周期记录。
 
@@ -533,6 +558,7 @@ class CycleRecordRepo:
             text_match_mode: contains 表示字面包含，exact 表示整行相等。
             text_length: long、8、3、2 表示业务类别，None 表示不限类别。
             additional_text_conditions: 已标准化的附加文字条件。
+            max_total_count: 总数统计与可翻页记录上限，超过时截断并标记 total_capped。
 
         Returns:
             返回示例：
@@ -551,7 +577,8 @@ class CycleRecordRepo:
                             "reviewed_lines": None,  # 人工修改文字 JSON
                         },
                     ],
-                    "total": 1,  # 同一快照中符合筛选条件的记录总数
+                    "total": 1,  # 同一快照中统计到的记录数，超过上限时封顶为 max_total_count
+                    "total_capped": False,  # 命中记录是否超过上限
                 }
         """
         # 为统计和当前页生成同一组筛选条件。
@@ -567,21 +594,39 @@ class CycleRecordRepo:
         )
 
         # 显式开启读事务，保持两次查询使用同一快照。
-        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection, connection:
+        with closing(
+            sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+        ) as connection, connection:
+            configure_sqlite_connection(connection)
             connection.row_factory = sqlite3.Row
             connection.execute("BEGIN")
 
-            # 统计符合当前筛选条件的记录总数。
-            total = connection.execute(
-                "SELECT COUNT(*) FROM cycle_records AS record" + where_clause,
-                parameters,
+            # 最多统计到上限加一条，避免大范围查询扫描全部历史记录。
+            counted_rows = connection.execute(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM cycle_records AS record"
+                + where_clause
+                + " LIMIT ?)",
+                (*parameters, max_total_count + 1),
             ).fetchone()[0]
+            total_capped = counted_rows > max_total_count
+            total = max_total_count if total_capped else counted_rows
 
-            # 在同一快照中读取当前页，退出上下文后释放事务和连接。
-            records = self._read_record_rows(connection, where_clause, parameters, limit, offset)
+            # 仅允许读取上限以内的记录，防止深分页偏移扫描。
+            if offset >= max_total_count:
+                records: list[dict] = []
+            else:
+                effective_limit = min(limit, max_total_count - offset)
+                records = self._read_record_rows(
+                    connection,
+                    where_clause,
+                    parameters,
+                    effective_limit,
+                    offset,
+                )
         return {
             "records": records,
             "total": total,
+            "total_capped": total_capped,
         }
 
     def _read_record_rows(
@@ -831,7 +876,10 @@ class CycleRecordRepo:
                 }
         """
         # 使用同一连接和一条 SQL 读取两项检测统计。
-        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
+        with closing(
+            sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+        ) as connection:
+            configure_sqlite_connection(connection)
             row = connection.execute(
                 """
                 SELECT
@@ -871,16 +919,26 @@ class CycleRecordRepo:
                     "machine_name": "皮带机 1",  # 机器名称或编号
                 }]
         """
-        # 从全部历史记录中读取机器，包括停用和软删除机器。
-        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
+        # 通过机器索引跳跃定位每台出现过的机器，避免扫描全部周期记录。
+        with closing(
+            sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+        ) as connection:
+            configure_sqlite_connection(connection)
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
-                "WITH historical_machines AS ("
-                "SELECT DISTINCT machine_id FROM cycle_records"
+                "WITH RECURSIVE historical_machines(machine_id) AS ("
+                "SELECT MIN(machine_id) FROM cycle_records "
+                "UNION ALL "
+                "SELECT ("
+                "SELECT MIN(machine_id) FROM cycle_records "
+                "WHERE machine_id > historical_machines.machine_id"
+                ") FROM historical_machines "
+                "WHERE historical_machines.machine_id IS NOT NULL"
                 ") SELECT history.machine_id, "
                 "COALESCE(machine.machine_name, history.machine_id) AS machine_name "
                 "FROM historical_machines AS history "
                 "LEFT JOIN machine ON CAST(machine.id AS TEXT) = history.machine_id "
+                "WHERE history.machine_id IS NOT NULL "
                 "ORDER BY machine_name, history.machine_id"
             ).fetchall()
         return [dict(row) for row in rows]
@@ -910,7 +968,10 @@ class CycleRecordRepo:
                 None  # 周期编号没有对应记录
         """
         # 按周期编号读取周期详情及对应机器名称。
-        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
+        with closing(
+            sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+        ) as connection:
+            configure_sqlite_connection(connection)
             connection.row_factory = sqlite3.Row
             row = connection.execute(
                 "SELECT record.cycle_id, record.machine_id, "
@@ -948,19 +1009,29 @@ class CycleRecordRepo:
                 True  # 本次完成了人工复核
                 False  # 记录已复核或不属于待复核记录
         """
-        # 在一次条件更新中写入复核时间和人工文字。
-        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
-            with connection:
-                cursor = connection.execute(
-                    "UPDATE cycle_records "
-                    "SET reviewed_at = ?, reviewed_lines = ?, "
-                    "retained_evidence_filenames = ?, evidence_cleanup_pending = 1, "
-                    "evidence_cleanup_failed_count = 0 "
-                    "WHERE cycle_id = ? AND needs_review = 1 "
-                    "AND reviewed_at IS NULL",
-                    (reviewed_at, reviewed_lines, retained_evidence_filenames, cycle_id),
-                )
-                return cursor.rowcount == 1
+        # 在一次条件更新中写入复核时间和人工文字，遇写锁竞争重试一次。
+        for attempt_number in range(2):
+            try:
+                with closing(
+                    sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+                ) as connection:
+                    configure_sqlite_connection(connection)
+                    with connection:
+                        connection.execute("BEGIN IMMEDIATE")
+                        cursor = connection.execute(
+                            "UPDATE cycle_records "
+                            "SET reviewed_at = ?, reviewed_lines = ?, "
+                            "retained_evidence_filenames = ?, evidence_cleanup_pending = 1, "
+                            "evidence_cleanup_failed_count = 0 "
+                            "WHERE cycle_id = ? AND needs_review = 1 "
+                            "AND reviewed_at IS NULL",
+                            (reviewed_at, reviewed_lines, retained_evidence_filenames, cycle_id),
+                        )
+                        return cursor.rowcount == 1
+            except sqlite3.OperationalError as error:
+                if not is_sqlite_busy_error(error) or attempt_number == 1:
+                    raise
+                time.sleep(0.1)
 
     def update_evidence_cleanup_status(
         self,
@@ -979,13 +1050,24 @@ class CycleRecordRepo:
             True  # 已更新对应记录
             False  # 记录不存在或没有留存清单
         """
-        with closing(sqlite3.connect(self.database_path, timeout=1)) as connection:
-            with connection:
-                cursor = connection.execute(
-                    "UPDATE cycle_records SET evidence_cleanup_pending = ?, "
-                    "evidence_cleanup_failed_count = ? "
-                    "WHERE cycle_id = ? AND reviewed_at IS NOT NULL "
-                    "AND retained_evidence_filenames IS NOT NULL",
-                    (int(cleanup_pending), failed_count, cycle_id),
-                )
-                return cursor.rowcount == 1
+        # 在写事务中回写清理状态，遇写锁竞争重试一次。
+        for attempt_number in range(2):
+            try:
+                with closing(
+                    sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+                ) as connection:
+                    configure_sqlite_connection(connection)
+                    with connection:
+                        connection.execute("BEGIN IMMEDIATE")
+                        cursor = connection.execute(
+                            "UPDATE cycle_records SET evidence_cleanup_pending = ?, "
+                            "evidence_cleanup_failed_count = ? "
+                            "WHERE cycle_id = ? AND reviewed_at IS NOT NULL "
+                            "AND retained_evidence_filenames IS NOT NULL",
+                            (int(cleanup_pending), failed_count, cycle_id),
+                        )
+                        return cursor.rowcount == 1
+            except sqlite3.OperationalError as error:
+                if not is_sqlite_busy_error(error) or attempt_number == 1:
+                    raise
+                time.sleep(0.1)

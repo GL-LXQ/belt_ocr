@@ -3,7 +3,7 @@ import { defineComponent, ref } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { configureApi } from '../lib/api'
-import { useRecords } from './useRecords'
+import { createRecentDateRange, useRecords } from './useRecords'
 
 let records: ReturnType<typeof useRecords>
 let wrapper: VueWrapper
@@ -113,10 +113,11 @@ describe('历史组合查询参数', () => {
         page: '2',
       })
 
-      // 重置清空条件并回到第一页。
+      // 重置恢复默认近 7 天日期范围并回到第一页。
       records.reset()
       await flushPromises()
       expect(Object.fromEntries(requests.at(-1)!.searchParams)).toEqual({
+        ...createRecentDateRange(7),
         text_match_mode: 'contains',
         page: '1',
         page_size: '20',
@@ -204,12 +205,22 @@ describe('历史组合查询参数', () => {
     },
   )
 
+  it('首次挂载默认查询近 7 天记录', () => {
+    const initialRequest = requests.find((url) => url.pathname.endsWith('/records'))!
+    const expectedRange = createRecentDateRange(7)
+    expect(initialRequest.searchParams.get('start_date')).toBe(expectedRange.start_date)
+    expect(initialRequest.searchParams.get('end_date')).toBe(expectedRange.end_date)
+    expect(records.filters.value.start_date).toBe(expectedRange.start_date)
+    expect(records.filters.value.end_date).toBe(expectedRange.end_date)
+  })
+
   it('忽略空字符串追加条件，主位数仍可单独提交', async () => {
     records.filters.value.text_query = ''
     records.filters.value.text_length = '8'
     records.filters.value.additional_text_conditions = [{ length: '3', text: '' }]
     await records.search()
     expect(Object.fromEntries(requests.at(-1)!.searchParams)).toEqual({
+      ...createRecentDateRange(7),
       text_match_mode: 'contains',
       text_length: '8',
       page: '1',
@@ -243,6 +254,8 @@ describe('历史组合查询参数', () => {
     const latest = requests.filter((url) => url.pathname.endsWith('/records')).at(-1)!
     expect(latest.searchParams.get('review_status')).toBe('pending')
     expect(latest.searchParams.get('machine_id')).toBe('2')
+    expect(latest.searchParams.has('start_date')).toBe(false)
+    expect(latest.searchParams.has('end_date')).toBe(false)
     expect(routedRecords.applied.value.review_status).toBe('pending')
 
     await routedRecords.selectReviewStatus('')

@@ -289,11 +289,49 @@ afterEach(() => {
 
 describe('日期范围接入', () => {
   it.each([
-    ['历史记录', HistoryView, '/api/v1/records', '20'],
-    ['异常事件', AbnormalView, '/api/v1/abnormal-events', '20'],
+    [
+      '历史记录',
+      HistoryView,
+      '/api/v1/records',
+      '20',
+      '近 30 天',
+      '2026-09-05',
+      '2026-10-04',
+      '2026.09.05 至 10.04',
+      {
+        startDate: '2026-09-28',
+        endDate: '2026-10-04',
+        label: '2026.09.28 至 10.04',
+      },
+    ],
+    [
+      '异常事件',
+      AbnormalView,
+      '/api/v1/abnormal-events',
+      '20',
+      '近 7 天',
+      '2026-09-28',
+      '2026-10-04',
+      '2026.09.28 至 10.04',
+      {
+        startDate: null,
+        endDate: null,
+        label: '不限时间',
+      },
+    ],
   ] as const)(
-    '%s 确定不查询，查询与翻页保留日期参数，重置清空日期',
-    async (_label, component, endpoint, pageSize) => {
+    '%s 确定不查询，查询与翻页保留日期参数，重置恢复默认日期',
+    async (
+      _label,
+      component,
+      endpoint,
+      pageSize,
+      shortcutLabel,
+      expectedStart,
+      expectedEnd,
+      expectedRangeLabel,
+      resetExpectation,
+    ) => {
       // 固定本地日期，并保留真实日历与浮层组件。
       vi.useFakeTimers({ toFake: ['Date'] })
       vi.setSystemTime(new Date(2026, 9, 4, 0, 30))
@@ -313,6 +351,7 @@ describe('日期范围接入', () => {
       const body = new DOMWrapper(document.body)
       await flushPromises()
       const initialCount = requests.length
+      expect(wrapper.get('.date-range-trigger').text()).toBe(resetExpectation.label)
       expect(
         wrapper
           .get('.filter-actions')
@@ -327,7 +366,7 @@ describe('日期范围接入', () => {
       await flushPromises()
       await body
         .findAll('button')
-        .find((button) => button.text() === '近 7 天')!
+        .find((button) => button.text() === shortcutLabel)!
         .trigger('click')
       expect(requests).toHaveLength(initialCount)
       expect(body.find('.date-range-draft').exists()).toBe(true)
@@ -337,13 +376,13 @@ describe('日期范围接入', () => {
         .trigger('click')
       await flushPromises()
       expect(requests).toHaveLength(initialCount)
-      expect(wrapper.get('.date-range-trigger').text()).toBe('2026.09.28 至 10.04')
+      expect(wrapper.get('.date-range-trigger').text()).toBe(expectedRangeLabel)
       await getButton(wrapper, '查询').trigger('click')
       await flushPromises()
       let latest = requests.filter((request) => request.url.pathname === endpoint).at(-1)!
       expect(Object.fromEntries(latest.url.searchParams)).toMatchObject({
-        start_date: '2026-09-28',
-        end_date: '2026-10-04',
+        start_date: expectedStart,
+        end_date: expectedEnd,
         page: '1',
         page_size: pageSize,
       })
@@ -363,19 +402,24 @@ describe('日期范围接入', () => {
       await flushPromises()
       latest = requests.filter((request) => request.url.pathname === endpoint).at(-1)!
       expect(Object.fromEntries(latest.url.searchParams)).toMatchObject({
-        start_date: '2026-09-28',
-        end_date: '2026-10-04',
+        start_date: expectedStart,
+        end_date: expectedEnd,
         page: '2',
       })
 
-      // 重置回到第一页并清除日期参数。
+      // 重置回到第一页并恢复页面默认日期范围。
       await getButton(wrapper, '重置').trigger('click')
       await flushPromises()
       latest = requests.filter((request) => request.url.pathname === endpoint).at(-1)!
-      expect(latest.url.searchParams.has('start_date')).toBe(false)
-      expect(latest.url.searchParams.has('end_date')).toBe(false)
+      if (resetExpectation.startDate) {
+        expect(latest.url.searchParams.get('start_date')).toBe(resetExpectation.startDate)
+        expect(latest.url.searchParams.get('end_date')).toBe(resetExpectation.endDate)
+      } else {
+        expect(latest.url.searchParams.has('start_date')).toBe(false)
+        expect(latest.url.searchParams.has('end_date')).toBe(false)
+      }
       expect(latest.url.searchParams.get('page')).toBe('1')
-      expect(wrapper.get('.date-range-trigger').text()).toBe('不限时间')
+      expect(wrapper.get('.date-range-trigger').text()).toBe(resetExpectation.label)
     },
   )
 })
@@ -444,14 +488,14 @@ describe('历史页面工作流', () => {
 
     // 编辑筛选不立即请求服务器。
     const initialCount = requests.length
-    await wrapper.get('[aria-label="搜索识别文字"]').setValue(' ab + c ')
+    await wrapper.get('[aria-label="搜索识别文字"]').setValue('ABC123')
     await updateFilter(wrapper, '[aria-label="机器"]', '1')
     expect(requests).toHaveLength(initialCount)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     let latest = requests.filter((request) => request.url.pathname === '/api/v1/records').at(-1)!
     expect(Object.fromEntries(latest.url.searchParams)).toMatchObject({
-      text_query: ' ab + c ',
+      text_query: 'ABC123',
       machine_id: '1',
       page: '1',
       page_size: '20',
@@ -465,7 +509,7 @@ describe('历史页面工作流', () => {
     await flushPromises()
     latest = requests.filter((request) => request.url.pathname === '/api/v1/records').at(-1)!
     expect(Object.fromEntries(latest.url.searchParams)).toMatchObject({
-      text_query: ' ab + c ',
+      text_query: 'ABC123',
       review_status: 'pending',
       machine_id: '1',
       page: '1',
@@ -477,7 +521,7 @@ describe('历史页面工作流', () => {
     await wrapper.get('[aria-label="下一页"]').trigger('click')
     await flushPromises()
     latest = requests.filter((request) => request.url.pathname === '/api/v1/records').at(-1)!
-    expect(latest.url.searchParams.get('text_query')).toBe(' ab + c ')
+    expect(latest.url.searchParams.get('text_query')).toBe('ABC123')
     expect(latest.url.searchParams.get('page')).toBe('2')
     expect(wrapper.text()).toContain('第 2 / 3 页')
 
