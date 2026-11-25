@@ -296,7 +296,7 @@ OCR 完成       = 本轮文字处理已有结果，也可能是需要人工复�
 
 ## 离线调试和回归
 
-- 现场调试设备周期时，可在“系统配置”开启“周期调试报告”（对应 `config.yaml` 中的 `diagnostics.enabled`）。开启后，后台在每轮周期结束时异步将本轮全部原始 ROI 图片、设定和实际接收帧率、无字／边缘／基准帧相位去重明细、每帧 OCR 识别行及终选投票写入 `diagnostics.output_dir`（默认 `../debug_cycles`，按 `diagnostics.max_cycles` 默认滚动保留最近 20 轮），并生成离线可双击的 `index.html` 总入口与单轮自包含目录；在系统配置开关旁可直接点击“打开报告”。关闭时不采集或落盘调试数据。
+- 现场调试设备周期时，可在“系统配置”开启“周期调试报告”（对应 `config.yaml` 中的 `diagnostics.enabled`）。开启后，后台在每轮周期结束时异步将本轮全部原始 ROI 图片、进入 OCR 帧的增强图、设定和实际接收帧率、相机 ROI／曝光与频率快照、无字／边缘／基准帧相位去重明细、两次 DET 与文字组判向、分阶段耗时、每帧 OCR 识别行及终选投票写入 `diagnostics.output_dir`（默认 `../debug_cycles`，按 `diagnostics.max_cycles` 默认滚动保留最近 20 轮），并生成离线可双击的 `index.html` 总入口与单轮自包含目录；在系统配置开关旁可直接点击“打开报告”。关闭时不采集或落盘调试数据。
 - 排查图片初筛、两次 DET、判向、碎框合并或 REC 时，运行 [OCR 调试脚本](ocr_debug/debug_ocr_image.py)。在项目根目录可执行 `uv run --locked python ocr_debug/debug_ocr_image.py --input "证据图片目录" --input-is-roi`，将目录改成实际证据路径。查看输出的 `summary.json` 和逐图 `result.json`。该脚本输出逐图结果，周期终选和入库由正式周期流程执行。
 - 验证完整周期可用 [周期模拟脚本](scripts/simulate_cycle.py)。它读取首台已启用机器的 ROI 和固定帧率，以文件顺序供图，并写入配置指定的业务库和证据目录。它适合验证终选、复核和落盘，不用于验证现场取流节奏。
 - 代码回归在项目根目录执行 `uv run --locked pytest`。

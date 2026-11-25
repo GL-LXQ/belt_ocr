@@ -24,7 +24,7 @@ from src.debug.cycle_debug_report import (
 from src.enums import CycleState, EventType
 from src.exceptions import OCRProcessingError
 from src.frame_screening import FrameMemoryBudget, FrameScreeningWorker
-from src.models import Cycle
+from src.models import Cycle, FrequencyMeasurement
 from src.ocr_pipeline.config import DiagnosticsConfig
 from src.ocr_pipeline.image_preprocess import ImagePreprocessor
 from src.runtime.machine_runtime import CycleContext, MachineRuntime
@@ -272,6 +272,8 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
         assert 'data-mode="index"' in root_html
         sanitized_html = root_html.replace("http://www.w3.org/2000/svg", "")
         assert "http://" not in sanitized_html and "https://" not in sanitized_html
+        for token in ("source-enhanced", "layer-det1", "layer-det2", "layer-rec", "方向判定"):
+            assert token in root_html
 
         manifest = _parse_js_assignment(debug_directory / "manifest.js", "__CYCLE_DEBUG_MANIFEST__")
         assert len(manifest) == 1
@@ -289,6 +291,18 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
             assert image_path.is_file()
             decoded = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
             assert decoded is not None and decoded.shape == (192, 1280)
+
+        # 验证仅进入 OCR 的第 3、5 帧落盘增强图，其余帧不额外写盘。
+        for index in (3, 5):
+            enhanced_path = cycle_folder / "frames_enhanced" / f"{index:03d}.jpg"
+            assert enhanced_path.is_file()
+            decoded_enhanced = cv2.imread(str(enhanced_path))
+            assert decoded_enhanced is not None and decoded_enhanced.shape[:2] == (192, 1280)
+        for index in (1, 2, 4, 6):
+            assert not (cycle_folder / "frames_enhanced" / f"{index:03d}.jpg").exists()
+
+        # 验证硬件上下文快照已记录在报告顶层。
+        assert report["hardware"]["camera_region"] == list(runtime.machine_config.camera_region)
 
         # 验证漏斗计数和各帧淘汰路径。
         assert report["funnel"] == {
@@ -372,8 +386,19 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
         }
         assert ("BELT20260414A", "evidence") in frame_5_statuses
         assert ("26", "evidence") in frame_5_statuses
-        # 帧 5 左侧同列中 >8 位与 2 位各 1 行并列，该列 2 位行被归列剔除或并列跳过。
+        # 帧 5 左侧同列中 >8 位占 2 行、2 位占 1 行，归列剔除的 2 位行应保留列号和胜出类别。
         assert ("14", "column_filtered") in frame_5_statuses
+        frame_5_filtered_14 = next(
+            line for line in frames_by_index[5]["ocr"]["lines"]
+            if line["raw_text"] == "14"
+        )
+        assert frame_5_filtered_14["column_id"] == 1
+        assert frame_5_filtered_14["column_winner"] == ">8 位"
+        assert frame_5_filtered_14["column_tied"] is False
+        assert frames_by_index[3]["enhanced_image_path"] == "frames_enhanced/003.jpg"
+        assert frames_by_index[5]["enhanced_image_path"] == "frames_enhanced/005.jpg"
+        assert frames_by_index[1]["enhanced_image_path"] is None
+        assert frames_by_index[6]["enhanced_image_path"] is None
         assert report["ocr_final"]["votes_by_category"]["3 位"][0]["votes"] == 2
         assert report["ocr_final"]["votes_by_category"]["3 位"][0]["winner"] is True
     finally:
@@ -736,3 +761,154 @@ def test_cycle_debug_report_wide_admission_and_bidirectional_shift():
     assert frame_debug_records[5]["displacement"]["baseline_frame_index"] == 4
     assert frame_debug_records[5]["displacement"]["baseline_updated"] is True
     assert frame_debug_records[5]["displacement"]["baseline_after_frame_index"] == 5
+
+
+@pytest.mark.asyncio
+async def test_cycle_debug_report_preserves_orientation_unknown_detection_and_frequency(tmp_path):
+    """验证方向未明周期仍完整保留一检、聚组、判向弃权明细、增强图、耗时与频率快照。"""
+    recognizer = _create_recognizer()
+    ocr_process = Mock()
+    ocr_process.process_id = 2002
+
+    @asynccontextmanager
+    async def acquire_ocr_access():
+        yield ocr_process
+
+    async def run_operation(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    # 模拟支持 diagnostics_sink 的 OCR 进程返回方向未知与完整一检/判向诊断。
+    def recognize_with_unknown_orientation(images, *, diagnostics_sink=None):
+        frame_ids = [item[0] for item in images]
+        if diagnostics_sink is not None:
+            diagnostics_sink.update({
+                "orientation": {
+                    "direction": None,
+                    "status": "unknown",
+                    "selected_frame_id": None,
+                    "voting_group_count": None,
+                    "votes": {"0": 0, "180": 0},
+                    "reason": "所有图片均不满足文字组判向条件",
+                    "candidates": [
+                        {
+                            "frame_id": frame_ids[0],
+                            "group_count": 2,
+                            "widths": [105, 95],
+                            "height_difference": 1.2,
+                            "width_difference": 10.0,
+                            "direction": None,
+                            "voted": False,
+                            "is_selected": False,
+                            "reason": "较宽组不足较窄组的 1.5 倍",
+                        },
+                    ],
+                },
+                "per_frame_detection": {
+                    frame_ids[0]: {
+                        "first_polygons": [[[200, 50], [320, 50], [320, 95], [200, 95]]],
+                        "initial_groups": [
+                            {
+                                "bbox": [200, 50, 320, 95],
+                                "width": 120,
+                                "height": 45,
+                                "box_count": 1,
+                            },
+                        ],
+                        "filtered_initial_groups": [
+                            {
+                                "bbox": [10, 10, 22, 26],
+                                "width": 12,
+                                "height": 16,
+                                "box_count": 1,
+                            },
+                        ],
+                        "crops": [
+                            {
+                                "x1": 180,
+                                "x2": 340,
+                                "width": 160,
+                            },
+                        ],
+                        "full_image_fallback": False,
+                        "second_boxes": [],
+                        "second_merge_sources": [],
+                        "second_skipped_boxes": [],
+                    },
+                },
+                "timing": {
+                    "first_det_ms": 16.5,
+                    "orientation_ms": 0.8,
+                    "second_det_ms": None,
+                    "rec_ms": None,
+                },
+            })
+        return [
+            {
+                "image_path": None,
+                "blocks": [],
+                "review_reason": "无法确定文字方向。",
+            }
+            for _ in images
+        ]
+
+    ocr_process.run_operation = run_operation
+    ocr_process.recognize_prepared_images = recognize_with_unknown_orientation
+    recognizer.acquire_ocr_access = acquire_ocr_access
+    recognizer.request_ocr = lambda *args, **kwargs: nullcontext()
+
+    debug_directory = tmp_path / "debug_cycles_unknown"
+    writer = CycleDebugReportWriter(debug_directory, max_cycles=5)
+    published_events = []
+    runtime, worker = _create_machine_runtime(
+        tmp_path,
+        recognizer,
+        writer,
+        published_events,
+        qualified_frame_count=2,
+    )
+
+    try:
+        cycle = Cycle(
+            cycle_id="cycleunknown1",
+            machine_id="1",
+            camera_serial="CAM-DEBUG",
+            frequency_meter_serial="FREQ-1",
+            capture_id="cap-unknown",
+            start_time=datetime(2026, 11, 24, 5, 0, 0, tzinfo=timezone.utc).isoformat(),
+            capture_start_time=200.0,
+            capture_summary={"stop_reason": "capture_timeout"},
+            measurement_frequencies=[
+                FrequencyMeasurement("cycleunknown1", "FREQ-1", 49.85),
+                FrequencyMeasurement("cycleunknown1", "FREQ-1", 50.12),
+            ],
+        )
+        runtime.cycle_contexts[cycle.cycle_id] = CycleContext(cycle)
+        raw_frames = (
+            _to_camera_frame(_create_text_roi("BELT20260414A", text_x=220), frame_number=1, received_monotonic=200.1),
+        )
+        await runtime.run_ocr_pipeline(cycle, raw_frames)
+        writer.close()
+
+        manifest = _parse_js_assignment(debug_directory / "manifest.js", "__CYCLE_DEBUG_MANIFEST__")
+        report = json.loads((debug_directory / manifest[0]["folder"] / "report.json").read_text(encoding="utf-8"))
+
+        # 验证方向未明时仍完整保留一检检测框、判向弃权明细、阶段耗时和频率快照。
+        assert report["status"] == "review"
+        assert report["ocr_final"]["orientation_unknown"] is True
+        assert report["ocr_final"]["orientation"]["direction"] is None
+        assert report["ocr_final"]["orientation"]["candidates"][0]["frame_index"] == 1
+        assert report["ocr_final"]["orientation"]["candidates"][0]["reason"] == "较宽组不足较窄组的 1.5 倍"
+        assert report["timings"]["ocr_stages"]["first_det_ms"] == 16.5
+        assert report["frequency"] == {
+            "latest_hz": 50.12,
+            "count": 2,
+            "values_hz": [49.85, 50.12],
+        }
+        frame_1 = report["frames"][0]
+        assert frame_1["enhanced_image_path"] == "frames_enhanced/001.jpg"
+        assert len(frame_1["ocr"]["detection"]["first_polygons"]) == 1
+        assert len(frame_1["ocr"]["detection"]["filtered_initial_groups"]) == 1
+        assert frame_1["ocr"]["orientation"]["reason"] == "较宽组不足较窄组的 1.5 倍"
+    finally:
+        worker.close()
+        writer.close()

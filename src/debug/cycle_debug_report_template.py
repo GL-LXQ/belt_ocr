@@ -1012,6 +1012,12 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.44);
     }
 
+    .glass-btn.is-det2-toggle.active {
+      background: rgba(139, 92, 246, 0.26);
+      color: #ddd6fe;
+      box-shadow: inset 0 0 0 1px rgba(167, 139, 250, 0.45);
+    }
+
     .glass-btn.is-ocr-toggle.active {
       background: rgba(16, 185, 129, 0.24);
       color: #a7f3d0;
@@ -1231,6 +1237,68 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       fill: rgba(251, 191, 36, 0.26);
     }
 
+    .svg-crop-band {
+      fill: rgba(56, 189, 248, 0.045);
+      stroke: rgba(56, 189, 248, 0.34);
+      stroke-width: 1;
+      stroke-dasharray: 4 4;
+      vector-effect: non-scaling-stroke;
+      pointer-events: none;
+    }
+
+    .svg-det1-box {
+      fill: rgba(56, 189, 248, 0.09);
+      stroke: #38bdf8;
+      stroke-width: 1.3;
+      vector-effect: non-scaling-stroke;
+    }
+
+    .svg-group-box {
+      fill: rgba(245, 158, 11, 0.06);
+      stroke: #f59e0b;
+      stroke-width: 1.8;
+      stroke-dasharray: 5 3;
+      vector-effect: non-scaling-stroke;
+    }
+
+    .svg-group-filtered {
+      fill: rgba(148, 163, 184, 0.06);
+      stroke: #94a3b8;
+      stroke-width: 1.3;
+      stroke-dasharray: 3 3;
+      vector-effect: non-scaling-stroke;
+    }
+
+    .svg-det2-source {
+      fill: rgba(148, 163, 184, 0.06);
+      stroke: #94a3b8;
+      stroke-width: 1.2;
+      stroke-dasharray: 3 3;
+      vector-effect: non-scaling-stroke;
+    }
+
+    .svg-det2-box {
+      fill: rgba(56, 189, 248, 0.13);
+      stroke: #38bdf8;
+      stroke-width: 1.6;
+      vector-effect: non-scaling-stroke;
+    }
+
+    .svg-det2-merged {
+      fill: rgba(167, 139, 250, 0.18);
+      stroke: #a78bfa;
+      stroke-width: 2;
+      vector-effect: non-scaling-stroke;
+    }
+
+    .svg-det2-skipped {
+      fill: rgba(248, 113, 113, 0.15);
+      stroke: #f87171;
+      stroke-width: 1.6;
+      stroke-dasharray: 4 3;
+      vector-effect: non-scaling-stroke;
+    }
+
     /* 暗房底部图例与快捷翻帧条。 */
     .darkroom-footer {
       min-height: 30px;
@@ -1308,6 +1376,41 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
     .legend-swatch.is-ocr-filtered {
       border: 1.5px dashed #94a3b8;
       background: rgba(148, 163, 184, 0.16);
+    }
+
+    .legend-swatch.is-det1 {
+      border: 1.5px solid #38bdf8;
+      background: rgba(56, 189, 248, 0.16);
+    }
+
+    .legend-swatch.is-group {
+      border: 1.5px dashed #f59e0b;
+      background: rgba(245, 158, 11, 0.14);
+    }
+
+    .legend-swatch.is-group-filtered {
+      border: 1.5px dashed #94a3b8;
+      background: rgba(148, 163, 184, 0.12);
+    }
+
+    .legend-swatch.is-crop {
+      border: 1.5px dashed rgba(56, 189, 248, 0.65);
+      background: rgba(56, 189, 248, 0.09);
+    }
+
+    .legend-swatch.is-det2-merged {
+      border: 1.5px solid #a78bfa;
+      background: rgba(167, 139, 250, 0.24);
+    }
+
+    .legend-swatch.is-det2-source {
+      border: 1.5px dashed #94a3b8;
+      background: rgba(148, 163, 184, 0.14);
+    }
+
+    .legend-swatch.is-det2-skipped {
+      border: 1.5px dashed #f87171;
+      background: rgba(248, 113, 113, 0.2);
     }
 
     .darkroom-footer-right {
@@ -1943,6 +2046,46 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       background: rgba(233, 244, 240, 0.45);
     }
 
+    .vote-table tbody tr.is-muted-row {
+      color: var(--ink-muted);
+      background: rgba(247, 249, 252, 0.55);
+    }
+
+    .vote-table tbody tr.orient-toggle-row td {
+      padding: 0;
+      background: var(--surface-subtle);
+    }
+
+    .orient-toggle-btn {
+      width: 100%;
+      border: 0;
+      background: transparent;
+      padding: 7px 16px;
+      color: var(--ink-muted);
+      font: inherit;
+      font-size: 11.5px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      transition: background-color 120ms var(--ease), color 120ms var(--ease);
+    }
+
+    .orient-toggle-btn:hover {
+      background: var(--surface-muted);
+      color: var(--ink);
+    }
+
+    .orient-width-max {
+      color: var(--ink);
+      font-weight: 700;
+    }
+
+    .orient-reason {
+      color: var(--ink-muted);
+      font-size: 12px;
+    }
+
     .vote-table tbody tr.is-cat-start td {
       border-top: 1px solid var(--border);
     }
@@ -2173,14 +2316,16 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
                 <span id="current-meta" class="darkroom-meta mono"></span>
               </div>
               <div class="darkroom-tools">
-                <div id="layer-controls" class="glass-bar" aria-label="叠层切换">
-                  <button id="layer-raw" class="glass-btn" type="button">原图</button>
-                  <button id="layer-screen" class="glass-btn active" type="button">
-                    <span class="toggle-dot" aria-hidden="true"></span><span>初筛框</span>
-                  </button>
-                  <button id="layer-ocr" class="glass-btn is-ocr-toggle" type="button">
-                    <span class="toggle-dot" aria-hidden="true"></span><span>OCR框</span>
-                  </button>
+                <div id="source-controls" class="glass-bar" aria-label="图像源切换">
+                  <button id="source-raw" class="glass-btn active" type="button" title="相机原始 ROI（快捷键 E）">原图</button>
+                  <button id="source-enhanced" class="glass-btn" type="button" title="送入 OCR 的增强图（快捷键 E）">增强</button>
+                </div>
+                <div id="layer-controls" class="glass-bar" aria-label="阶段叠层切换">
+                  <button id="layer-none" class="glass-btn" type="button" title="隐藏叠层（快捷键 1）">无</button>
+                  <button id="layer-screen" class="glass-btn active" type="button" title="初筛与位移标注（快捷键 2）">初筛</button>
+                  <button id="layer-det1" class="glass-btn" type="button" title="第一次检测与文字组（快捷键 3）">一检</button>
+                  <button id="layer-det2" class="glass-btn is-det2-toggle" type="button" title="第二次检测与合并框（快捷键 4）">二检</button>
+                  <button id="layer-rec" class="glass-btn is-ocr-toggle" type="button" title="文字识别与终选框（快捷键 5）">REC</button>
                 </div>
                 <div class="glass-bar" aria-label="光学辅助工具">
                   <button id="tool-loupe" class="glass-btn" type="button" title="精密光学放大镜（快捷键 Z，滚轮调倍）">
@@ -2329,8 +2474,8 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         filteredFrames: [],
         selectedFrameIndex: null,
         activeTab: 'frame',
-        showScreeningOverlay: true,
-        showOcrOverlay: false,
+        imageSource: 'raw',
+        activeLayer: 'screen',
         pinnedOcrIndex: null,
         hoveredOcrIndex: null,
         loupeEnabled: false,
@@ -2539,6 +2684,44 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           gapPill.className = 'fact-pill is-warn';
           gapPill.textContent = `跳号 ${capture.frame_number_gap_count}(+${capture.possible_missing_frame_count})`;
           container.append(gapPill);
+        }
+
+        const hardware = report.hardware || null;
+        if (hardware && (Array.isArray(hardware.camera_region) || hardware.camera_exposure_time_us != null)) {
+          appendFactDivider(container);
+          const group = document.createElement('span');
+          group.className = 'fact-group';
+          let added = false;
+          if (Array.isArray(hardware.camera_region) && hardware.camera_region.length >= 4) {
+            const [rx, ry, rw, rh] = hardware.camera_region;
+            appendFactPair(group, 'ROI', `${rx},${ry}·${rw}×${rh}`);
+            added = true;
+          }
+          if (hardware.camera_exposure_time_us != null) {
+            if (added) {
+              const slash = document.createElement('span');
+              slash.className = 'fact-slash';
+              slash.textContent = '/';
+              group.append(slash);
+            }
+            const gain = hardware.camera_gain != null && Number(hardware.camera_gain) > 0
+              ? `·G${Number(hardware.camera_gain)}`
+              : '';
+            appendFactPair(group, '曝光', `${Number(hardware.camera_exposure_time_us)}μs${gain}`);
+          }
+          container.append(group);
+        }
+
+        const frequency = report.frequency || null;
+        if (frequency && frequency.latest_hz != null) {
+          appendFactDivider(container);
+          const group = document.createElement('span');
+          group.className = 'fact-group';
+          if (Array.isArray(frequency.values_hz) && frequency.values_hz.length > 1) {
+            group.title = `本轮读数：${frequency.values_hz.join(' / ')} Hz`;
+          }
+          appendFactPair(group, '频率', `${Number(frequency.latest_hz).toFixed(1)}Hz`);
+          container.append(group);
         }
 
         const ocrFinal = report.ocr_final || {};
@@ -2756,14 +2939,47 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         group.append(rect);
       }
 
+      function hasDet1Layer(frame) {
+        return Boolean(frame && frame.ocr && frame.ocr.detection);
+      }
+
+      function hasDet2Layer(frame) {
+        const det = frame && frame.ocr && frame.ocr.detection;
+        if (!det) return false;
+        const orientationUnknown = Boolean(state.report && state.report.ocr_final && state.report.ocr_final.orientation_unknown);
+        if (!orientationUnknown) return true;
+        return Boolean(
+          (det.second_boxes && det.second_boxes.length)
+          || (det.second_skipped_boxes && det.second_skipped_boxes.length)
+          || (det.second_merge_sources && det.second_merge_sources.length)
+        );
+      }
+
+      function hasRecLayer(frame) {
+        return Boolean(frame && frame.ocr && frame.ocr.lines && frame.ocr.lines.length > 0);
+      }
+
+      function resolveEffectiveLayer(frame) {
+        if (state.activeLayer === 'none') return 'none';
+        if (state.activeLayer === 'det1') return hasDet1Layer(frame) ? 'det1' : 'screen';
+        if (state.activeLayer === 'det2') return hasDet2Layer(frame) ? 'det2' : 'screen';
+        if (state.activeLayer === 'rec') return hasRecLayer(frame) ? 'rec' : 'screen';
+        return 'screen';
+      }
+
+      function pointsToSvgAttr(polygon) {
+        return (polygon || []).map(([px, py]) => `${px},${py}`).join(' ');
+      }
+
       function getActiveOcrIndex() {
         return state.hoveredOcrIndex != null ? state.hoveredOcrIndex : state.pinnedOcrIndex;
       }
 
-      // 仅同步 OCR 图框与识别条高亮状态，避免悬停时重建 DOM 导致闪烁。
+      // 仅同步 REC 图框与识别条高亮状态，避免悬停时重建 DOM 导致闪烁。
       function syncOcrHighlight() {
         const activeIdx = getActiveOcrIndex();
         const frame = state.framesByIndex.get(state.selectedFrameIndex);
+        const isRecActive = resolveEffectiveLayer(frame) === 'rec';
 
         el('current-overlay').querySelectorAll('.svg-ocr-box').forEach((rect) => {
           const idx = Number(rect.dataset.ocrIndex);
@@ -2777,7 +2993,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
 
         const labelLayer = el('current-ocr-label-layer');
         clearNode(labelLayer);
-        if (activeIdx == null || !state.showOcrOverlay || !frame || !frame.ocr || !frame.ocr.lines) return;
+        if (activeIdx == null || !isRecActive || !frame || !frame.ocr || !frame.ocr.lines) return;
         const line = frame.ocr.lines[activeIdx];
         if (!line || !line.bbox || line.bbox.length < 4) return;
 
@@ -2829,8 +3045,150 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         labelLayer.append(group);
       }
 
+      function renderDet1Overlay(group, frame, width, height) {
+        const det = frame.ocr && frame.ocr.detection;
+        if (!det) return;
+
+        // 绘制二检裁剪横向范围。
+        (det.crops || []).forEach((crop) => {
+          const cw = Math.max(0, crop.x2 - crop.x1);
+          if (cw <= 0) return;
+          const band = createSvg('rect', {
+            x: crop.x1,
+            y: 0,
+            width: cw,
+            height,
+            class: 'svg-crop-band',
+          });
+          group.append(band);
+        });
+
+        // 绘制因尺寸过小被滤除的初步文字组。
+        (det.filtered_initial_groups || []).forEach((item) => {
+          const [x1, y1, x2, y2] = item.bbox || [0, 0, 0, 0];
+          if (x2 <= x1 || y2 <= y1) return;
+          const rect = createSvg('rect', {
+            x: x1,
+            y: y1,
+            width: x2 - x1,
+            height: y2 - y1,
+            class: 'svg-group-filtered',
+          });
+          const title = createSvg('title');
+          title.textContent = `尺寸滤除 ${item.width}×${item.height}px（${item.box_count} 框）`;
+          rect.append(title);
+          group.append(rect);
+        });
+
+        // 绘制第一次 DET 原始多边形。
+        (det.first_polygons || []).forEach((polygon) => {
+          if (!Array.isArray(polygon) || polygon.length < 3) return;
+          group.append(createSvg('polygon', {
+            points: pointsToSvgAttr(polygon),
+            class: 'svg-det1-box',
+          }));
+        });
+
+        // 绘制保留的有效文字组及其宽×高标注。
+        const fontSize = Math.max(10, Math.round(height * 0.062));
+        const pillHeight = Math.round(fontSize * 1.48);
+        (det.initial_groups || []).forEach((item, index) => {
+          const [x1, y1, x2, y2] = item.bbox || [0, 0, 0, 0];
+          if (x2 <= x1 || y2 <= y1) return;
+          const rect = createSvg('rect', {
+            x: x1,
+            y: y1,
+            width: x2 - x1,
+            height: y2 - y1,
+            class: 'svg-group-box',
+          });
+          const title = createSvg('title');
+          title.textContent = `有效文字组 #${index + 1}：${item.width}×${item.height}px（${item.box_count} 框）`;
+          rect.append(title);
+          group.append(rect);
+
+          const labelText = `${item.width}×${item.height}`;
+          const estWidth = Math.max(46, Math.round(labelText.length * fontSize * 0.6 + 10));
+          const pillX = Math.max(2, Math.min(width - estWidth - 2, x1));
+          const aboveY = y1 - pillHeight - 3;
+          const pillY = aboveY >= 2 ? aboveY : Math.min(height - pillHeight - 2, y1 + 2);
+          const tagGroup = createSvg('g', { 'pointer-events': 'none' });
+          if (state.rotated) {
+            const cx = pillX + estWidth / 2;
+            const cy = pillY + pillHeight / 2;
+            tagGroup.setAttribute('transform', `rotate(180 ${cx} ${cy})`);
+          }
+          tagGroup.append(createSvg('rect', {
+            x: pillX,
+            y: pillY,
+            width: estWidth,
+            height: pillHeight,
+            rx: 3,
+            fill: 'rgba(12, 17, 26, 0.88)',
+            stroke: 'rgba(245, 158, 11, 0.72)',
+            'stroke-width': 1,
+            'vector-effect': 'non-scaling-stroke',
+          }));
+          const textNode = createSvg('text', {
+            x: pillX + 5,
+            y: pillY + pillHeight * 0.73,
+            fill: '#fde68a',
+            'font-size': fontSize,
+            'font-family': 'JetBrains Mono, SFMono-Regular, Menlo, Consolas, monospace',
+            'font-weight': '600',
+          });
+          textNode.textContent = labelText;
+          tagGroup.append(textNode);
+          group.append(tagGroup);
+        });
+      }
+
+      function renderDet2Overlay(group, frame) {
+        const det = frame.ocr && frame.ocr.detection;
+        if (!det) return;
+
+        // 先绘制被合并的原始碎片框，便于与合并后外框对照。
+        (det.second_merge_sources || []).forEach((polygon) => {
+          if (!Array.isArray(polygon) || polygon.length < 3) return;
+          const poly = createSvg('polygon', {
+            points: pointsToSvgAttr(polygon),
+            class: 'svg-det2-source',
+          });
+          const title = createSvg('title');
+          title.textContent = '合并前碎片框';
+          poly.append(title);
+          group.append(poly);
+        });
+
+        // 绘制因高宽比超限被跳过未送入 REC 的二检框。
+        (det.second_skipped_boxes || []).forEach((item) => {
+          if (!Array.isArray(item.polygon) || item.polygon.length < 3) return;
+          const poly = createSvg('polygon', {
+            points: pointsToSvgAttr(item.polygon),
+            class: 'svg-det2-skipped',
+          });
+          const title = createSvg('title');
+          title.textContent = `高宽比跳过 ratio=${Number(item.ratio).toFixed(2)}`;
+          poly.append(title);
+          group.append(poly);
+        });
+
+        // 绘制最终二检框，区分普通框与合并框。
+        (det.second_boxes || []).forEach((item) => {
+          if (!Array.isArray(item.polygon) || item.polygon.length < 3) return;
+          const poly = createSvg('polygon', {
+            points: pointsToSvgAttr(item.polygon),
+            class: item.merged ? 'svg-det2-merged' : 'svg-det2-box',
+          });
+          const title = createSvg('title');
+          title.textContent = item.merged ? `合并二检框（${item.source_count} 碎片）` : '二检框';
+          poly.append(title);
+          group.append(poly);
+        });
+      }
+
       function renderOcrOverlay(group, frame) {
-        if (!state.showOcrOverlay || !frame.ocr || !frame.ocr.lines) return;
+        if (!frame.ocr || !frame.ocr.lines) return;
         const activeIdx = getActiveOcrIndex();
         frame.ocr.lines.forEach((line, index) => {
           const [x1, y1, x2, y2] = line.bbox || [0, 0, 0, 0];
@@ -2867,13 +3225,14 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         });
       }
 
-      function renderDarkroomLegend(frame, hasOcr) {
+      function renderDarkroomLegend(frame, effectiveLayer, effectiveSource) {
         const container = el('darkroom-legend');
         clearNode(container);
         const items = [];
         const disp = frame.displacement;
+        const det = frame.ocr && frame.ocr.detection;
 
-        if (state.showScreeningOverlay) {
+        if (effectiveLayer === 'screen') {
           if (frame.stage_outcome === 'discard_no_text' && frame.no_text) {
             items.push({ swatch: 'is-comp', label: '合格连通域' });
             items.push({ swatch: 'is-cluster', label: '最大聚集窗口' });
@@ -2883,9 +3242,32 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           } else if (disp && disp.enabled !== false && disp.motion_box) {
             items.push({ swatch: 'is-motion', label: `相位条带 y=${disp.motion_box[1]}–${disp.motion_box[3]}` });
           }
-        }
-
-        if (state.showOcrOverlay && hasOcr) {
+        } else if (effectiveLayer === 'det1' && det) {
+          items.push({ swatch: 'is-det1', label: `一检框 (${(det.first_polygons || []).length})` });
+          items.push({ swatch: 'is-group', label: `有效组 (${(det.initial_groups || []).length})` });
+          if ((det.filtered_initial_groups || []).length) {
+            items.push({ swatch: 'is-group-filtered', label: `尺寸滤除 (${det.filtered_initial_groups.length})` });
+          }
+          if ((det.crops || []).length) {
+            items.push({ swatch: 'is-crop', label: `裁剪带 (${det.crops.length})` });
+          }
+          if (det.full_image_fallback) {
+            items.push({ swatch: 'is-group-filtered', label: '整图兜底' });
+          }
+        } else if (effectiveLayer === 'det2' && det) {
+          const secondBoxes = det.second_boxes || [];
+          const mergedCount = secondBoxes.filter((item) => item.merged).length;
+          items.push({ swatch: 'is-det1', label: `二检框 (${secondBoxes.length - mergedCount})` });
+          if (mergedCount) {
+            items.push({ swatch: 'is-det2-merged', label: `合并框 (${mergedCount})` });
+          }
+          if ((det.second_merge_sources || []).length) {
+            items.push({ swatch: 'is-det2-source', label: `合并前碎片 (${det.second_merge_sources.length})` });
+          }
+          if ((det.second_skipped_boxes || []).length) {
+            items.push({ swatch: 'is-det2-skipped', label: `比例跳过 (${det.second_skipped_boxes.length})` });
+          }
+        } else if (effectiveLayer === 'rec') {
           items.push({ swatch: 'is-ocr-evidence', label: '证据框' });
           items.push({ swatch: 'is-ocr-adopted', label: '采纳框' });
           items.push({ swatch: 'is-ocr-filtered', label: '过滤框' });
@@ -2893,8 +3275,8 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
 
         if (!items.length) {
           const rawHint = document.createElement('span');
-          rawHint.textContent = (!state.showScreeningOverlay && !state.showOcrOverlay)
-            ? '纯净原图视图'
+          rawHint.textContent = effectiveLayer === 'none'
+            ? (effectiveSource === 'enhanced' ? '增强图 · 无叠层' : '原图 · 无叠层')
             : '当前帧无对应叠层标注';
           container.append(rawHint);
           return;
@@ -3257,6 +3639,8 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           const strip = document.createElement('div');
           strip.className = 'ocr-strip';
           const lines = frame.ocr.lines || [];
+          const det = frame.ocr.detection || null;
+          const orient = frame.ocr.orientation || null;
           const evidenceLines = lines.filter((item) => item.status === 'evidence').length;
           const adoptedLines = lines.filter((item) => item.status === 'adopted').length;
           const filteredLines = lines.length - evidenceLines - adoptedLines;
@@ -3267,19 +3651,43 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           left.className = 'ocr-strip-left';
           const title = document.createElement('span');
           title.className = 'ocr-strip-title';
-          title.textContent = '本帧 OCR 识别';
+          title.textContent = '本帧 OCR';
 
           const summary = document.createElement('span');
           summary.className = 'ocr-strip-summary tnum';
-          if (lines.length) {
-            const parts = [`共 ${lines.length} 行`];
-            if (evidenceLines) parts.push(`证据 ${evidenceLines}`);
-            if (adoptedLines) parts.push(`采纳 ${adoptedLines}`);
-            if (filteredLines) parts.push(`过滤 ${filteredLines}`);
-            summary.textContent = parts.join(' · ');
-          } else {
-            summary.textContent = '无检出文字';
+          const summaryParts = [];
+          if (det) {
+            const firstCount = (det.first_polygons || []).length;
+            const groupCount = (det.initial_groups || []).length;
+            const secondCount = (det.second_boxes || []).length;
+            summaryParts.push(`一检 ${firstCount}`);
+            summaryParts.push(`${groupCount}组`);
+            if (det.full_image_fallback) summaryParts.push('整图兜底');
+            if (secondCount || (det.second_skipped_boxes || []).length) {
+              summaryParts.push(`二检 ${secondCount}`);
+            }
+            if ((det.second_skipped_boxes || []).length) {
+              summaryParts.push(`跳过 ${det.second_skipped_boxes.length}`);
+            }
           }
+          if (orient) {
+            if (orient.voted && orient.direction != null) {
+              summaryParts.push(`判向 ${orient.direction}°${orient.is_selected ? '(代表)' : ''}`);
+            } else if (orient.direction != null) {
+              summaryParts.push(`判向 ${orient.direction}°(未入档)`);
+            } else if (orient.reason) {
+              summaryParts.push(`判向弃权 · ${orient.reason}`);
+            }
+          }
+          if (lines.length) {
+            summaryParts.push(`REC ${lines.length}`);
+            if (evidenceLines) summaryParts.push(`证据 ${evidenceLines}`);
+            if (adoptedLines) summaryParts.push(`采纳 ${adoptedLines}`);
+            if (filteredLines) summaryParts.push(`过滤 ${filteredLines}`);
+          } else {
+            summaryParts.push('REC 无检出');
+          }
+          summary.textContent = summaryParts.join(' · ');
           left.append(title, summary);
           header.append(left);
           strip.append(header);
@@ -3295,6 +3703,9 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
               const isEvidence = item.status === 'evidence';
               const isFiltered = !isEvidence && item.status !== 'adopted';
               chip.className = `ocr-item ${isEvidence ? 'is-evidence' : ''} ${isFiltered ? 'is-filtered' : ''} ${activeIdx === index ? 'is-active' : ''}`.trim();
+              if (item.raw_text && item.normalized_text && item.raw_text !== item.normalized_text) {
+                chip.title = `原文：${item.raw_text}`;
+              }
 
               const txt = document.createElement('span');
               txt.className = 'ocr-text';
@@ -3306,14 +3717,20 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
 
               const st = document.createElement('span');
               st.className = 'ocr-status';
-              st.textContent = OCR_STATUS_LABELS[item.status] || item.status;
+              if (item.status === 'column_filtered' && item.column_id != null) {
+                st.textContent = item.column_tied
+                  ? `列${item.column_id}·平票`
+                  : (item.column_winner ? `列${item.column_id}·${item.column_winner}胜` : `列${item.column_id}`);
+              } else {
+                st.textContent = OCR_STATUS_LABELS[item.status] || item.status;
+              }
 
               chip.append(txt, conf, st);
               chip.addEventListener('click', () => {
-                const needEnableOverlay = !state.showOcrOverlay;
-                state.showOcrOverlay = true;
+                const needSwitchLayer = resolveEffectiveLayer(frame) !== 'rec';
+                state.activeLayer = 'rec';
                 state.pinnedOcrIndex = state.pinnedOcrIndex === index ? null : index;
-                if (needEnableOverlay) {
+                if (needSwitchLayer) {
                   renderFrameInspector();
                 } else {
                   syncOcrHighlight();
@@ -3321,14 +3738,14 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
               });
               chip.addEventListener('mouseenter', () => {
                 state.hoveredOcrIndex = index;
-                if (state.showOcrOverlay) {
+                if (resolveEffectiveLayer(frame) === 'rec') {
                   syncOcrHighlight();
                 }
               });
               chip.addEventListener('mouseleave', () => {
                 if (state.hoveredOcrIndex === index) {
                   state.hoveredOcrIndex = null;
-                  if (state.showOcrOverlay) {
+                  if (resolveEffectiveLayer(frame) === 'rec') {
                     syncOcrHighlight();
                   }
                 }
@@ -3473,21 +3890,35 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           metaEl.append(span);
         });
 
-        // 更新叠层开关状态。
-        const hasOcr = Boolean(frame.ocr && frame.ocr.lines && frame.ocr.lines.length > 0);
-        el('layer-raw').classList.toggle('active', !state.showScreeningOverlay && (!hasOcr || !state.showOcrOverlay));
-        el('layer-screen').classList.toggle('active', state.showScreeningOverlay);
-        el('layer-ocr').disabled = !hasOcr;
-        el('layer-ocr').classList.toggle('active', hasOcr && state.showOcrOverlay);
+        // 更新图像源和阶段叠层开关状态。
+        const hasEnhanced = Boolean(frame.enhanced_image_path);
+        const effectiveSource = (state.imageSource === 'enhanced' && hasEnhanced) ? 'enhanced' : 'raw';
+        el('source-raw').classList.toggle('active', effectiveSource === 'raw');
+        el('source-enhanced').disabled = !hasEnhanced;
+        el('source-enhanced').classList.toggle('active', effectiveSource === 'enhanced');
 
-        // 基准帧对照图。
+        const det1Ready = hasDet1Layer(frame);
+        const det2Ready = hasDet2Layer(frame);
+        const recReady = hasRecLayer(frame);
+        const effectiveLayer = resolveEffectiveLayer(frame);
+        el('layer-none').classList.toggle('active', effectiveLayer === 'none');
+        el('layer-screen').classList.toggle('active', effectiveLayer === 'screen');
+        el('layer-det1').disabled = !det1Ready;
+        el('layer-det1').classList.toggle('active', effectiveLayer === 'det1');
+        el('layer-det2').disabled = !det2Ready;
+        el('layer-det2').classList.toggle('active', effectiveLayer === 'det2');
+        el('layer-rec').disabled = !recReady;
+        el('layer-rec').classList.toggle('active', effectiveLayer === 'rec');
+
+        // 仅在初筛或无叠层模式下展示位移基准帧对照图，让检测与 REC 模式拥有更大画幅。
+        const showBaseline = Boolean(baseFrame && (effectiveLayer === 'screen' || effectiveLayer === 'none'));
         const darkroomCanvas = el('darkroom-canvas');
-        darkroomCanvas.classList.toggle('has-baseline', Boolean(baseFrame));
+        darkroomCanvas.classList.toggle('has-baseline', showBaseline);
         darkroomCanvas.classList.toggle('has-ocr', Boolean(frame.ocr));
         const baselineFigure = el('baseline-figure');
         const baselineOverlay = el('baseline-overlay');
         clearNode(baselineOverlay);
-        if (baseFrame) {
+        if (showBaseline) {
           const [baseWidth, baseHeight] = baseFrame.roi_size || [width, height];
           baselineFigure.hidden = false;
           el('baseline-jump').textContent = `#${padFrame(baseFrame.frame_index)} ↗`;
@@ -3499,7 +3930,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           baseImg.setAttribute('width', String(baseWidth));
           baseImg.setAttribute('height', String(baseHeight));
           baseImg.setAttribute('href', state.assetPrefix + baseFrame.image_path);
-          if (state.showScreeningOverlay && disp.motion_box) {
+          if (effectiveLayer === 'screen' && disp.motion_box) {
             addMotionBand(baselineOverlay, disp.motion_box);
           }
         } else {
@@ -3521,11 +3952,12 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         const curImg = el('current-image');
         curImg.setAttribute('width', String(width));
         curImg.setAttribute('height', String(height));
-        curImg.setAttribute('href', state.assetPrefix + frame.image_path);
+        const activeImagePath = effectiveSource === 'enhanced' ? frame.enhanced_image_path : frame.image_path;
+        curImg.setAttribute('href', state.assetPrefix + activeImagePath);
 
         const curOverlay = el('current-overlay');
         clearNode(curOverlay);
-        if (state.showScreeningOverlay) {
+        if (effectiveLayer === 'screen') {
           if (frame.stage_outcome === 'discard_no_text' && frame.no_text) {
             (frame.no_text.boxes || []).forEach(([bx, by, bw, bh]) => {
               curOverlay.append(createSvg('rect', { x: bx, y: by, width: bw, height: bh, class: 'svg-comp-box' }));
@@ -3544,25 +3976,36 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           } else if (disp && disp.enabled !== false && disp.motion_box) {
             addMotionBand(curOverlay, disp.motion_box);
           }
+        } else if (effectiveLayer === 'det1') {
+          renderDet1Overlay(curOverlay, frame, width, height);
+        } else if (effectiveLayer === 'det2') {
+          renderDet2Overlay(curOverlay, frame);
+        } else if (effectiveLayer === 'rec') {
+          renderOcrOverlay(curOverlay, frame);
         }
-        renderOcrOverlay(curOverlay, frame);
-        renderDarkroomLegend(frame, hasOcr);
+
+        renderDarkroomLegend(frame, effectiveLayer, effectiveSource);
         updateFrameStepper();
         renderReadoutCard(frame);
         syncOcrHighlight();
       }
 
-      function createFrameJumpPill(frameId, enableOcrOverlay = true) {
+      function createFrameJumpPill(frameId, targetLayer = 'rec') {
         const frame = state.framesById.get(frameId);
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'jump-pill';
         btn.textContent = frame ? `#${padFrame(frame.frame_index)} ↗` : frameId;
         if (frame) {
-          btn.title = `跳转到第 ${padFrame(frame.frame_index)} 帧并查看识别框`;
+          const layerHint = targetLayer === 'det1' ? '一检文字组' : '识别框';
+          btn.title = `跳转到第 ${padFrame(frame.frame_index)} 帧并查看${layerHint}`;
           btn.addEventListener('click', () => {
-            if (enableOcrOverlay && frame.ocr && frame.ocr.lines && frame.ocr.lines.length) {
-              state.showOcrOverlay = true;
+            if (targetLayer === 'det1' && hasDet1Layer(frame)) {
+              state.activeLayer = 'det1';
+            } else if (targetLayer === 'det2' && hasDet2Layer(frame)) {
+              state.activeLayer = 'det2';
+            } else if (targetLayer === 'rec' && hasRecLayer(frame)) {
+              state.activeLayer = 'rec';
             }
             setActiveTab('frame');
             selectFrame(frame.frame_index, { ensureVisible: true });
@@ -3573,12 +4016,158 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         return btn;
       }
 
+      function buildOrientationCard(orientation) {
+        const candidates = orientation.candidates || [];
+        const votingRows = candidates.filter((item) => item.voted);
+        const nonVotingRows = candidates.filter((item) => !item.voted);
+        const votes = orientation.votes || {};
+        const zeroVotes = Number(votes['0'] || 0);
+        const flipVotes = Number(votes['180'] || 0);
+
+        const card = document.createElement('div');
+        card.className = 'final-card';
+        const header = document.createElement('div');
+        header.className = 'final-card-header';
+        const title = document.createElement('span');
+        title.className = 'final-card-title';
+        title.textContent = '方向判定';
+        const meta = document.createElement('span');
+        meta.className = 'final-card-meta tnum';
+        if (orientation.direction != null && orientation.voting_group_count != null) {
+          meta.textContent = `${orientation.direction}° 胜出 · ${orientation.voting_group_count}组档 ${zeroVotes}:${flipVotes}`;
+        } else {
+          meta.textContent = `方向未明 · 共 ${candidates.length} 帧参与`;
+        }
+        header.append(title, meta);
+        card.append(header);
+
+        const table = document.createElement('table');
+        table.className = 'vote-table';
+        const thead = document.createElement('thead');
+        const headRow = document.createElement('tr');
+        ['帧', '组数', '组宽 (px)', '高差', '判定'].forEach((col) => {
+          const th = document.createElement('th');
+          th.textContent = col;
+          headRow.append(th);
+        });
+        thead.append(headRow);
+        table.append(thead);
+
+        const tbody = document.createElement('tbody');
+        const createOrientRow = (item, isMuted) => {
+          const tr = document.createElement('tr');
+          if (item.is_selected) tr.classList.add('is-winner-row');
+          if (isMuted) tr.classList.add('is-muted-row');
+
+          const tdFrame = document.createElement('td');
+          tdFrame.append(createFrameJumpPill(item.frame_id, 'det1'));
+
+          const tdGroups = document.createElement('td');
+          tdGroups.className = 'tnum';
+          tdGroups.textContent = `${item.group_count} 组`;
+
+          const tdWidths = document.createElement('td');
+          tdWidths.className = 'mono';
+          const widths = Array.isArray(item.widths) ? item.widths : [];
+          if (!widths.length) {
+            tdWidths.textContent = '—';
+          } else {
+            const maxWidth = Math.max(...widths);
+            const hasUniqueMax = widths.filter((value) => value === maxWidth).length === 1;
+            widths.forEach((value, idx) => {
+              if (idx > 0) tdWidths.append(' · ');
+              const span = document.createElement('span');
+              if (hasUniqueMax && value === maxWidth && !isMuted) {
+                span.className = 'orient-width-max';
+              }
+              span.textContent = String(value);
+              tdWidths.append(span);
+            });
+          }
+
+          const tdHeightDiff = document.createElement('td');
+          tdHeightDiff.className = 'mono';
+          tdHeightDiff.textContent = item.height_difference != null ? Number(item.height_difference).toFixed(1) : '—';
+
+          const tdDecision = document.createElement('td');
+          if (item.voted && item.direction != null) {
+            const wrap = document.createElement('span');
+            wrap.className = 'vote-cand';
+            const dirSpan = document.createElement('span');
+            dirSpan.className = `mono ${item.is_selected ? 'vote-winner-text' : ''}`.trim();
+            dirSpan.textContent = `${item.direction}°`;
+            wrap.append(dirSpan);
+            if (item.is_selected) {
+              const pill = document.createElement('span');
+              pill.className = 'winner-pill';
+              pill.textContent = '代表';
+              wrap.append(pill);
+            }
+            tdDecision.append(wrap);
+          } else {
+            const reasonSpan = document.createElement('span');
+            reasonSpan.className = 'orient-reason';
+            if (item.direction != null) {
+              reasonSpan.textContent = `${item.direction}° · 未入投票档`;
+            } else {
+              reasonSpan.textContent = item.reason || '未投票';
+            }
+            tdDecision.append(reasonSpan);
+          }
+
+          tr.append(tdFrame, tdGroups, tdWidths, tdHeightDiff, tdDecision);
+          return tr;
+        };
+
+        votingRows.forEach((item) => tbody.append(createOrientRow(item, false)));
+
+        if (nonVotingRows.length) {
+          const defaultExpanded = orientation.direction == null;
+          const hiddenRows = nonVotingRows.map((item) => {
+            const tr = createOrientRow(item, true);
+            tr.hidden = !defaultExpanded;
+            return tr;
+          });
+
+          if (!defaultExpanded) {
+            const toggleRow = document.createElement('tr');
+            toggleRow.className = 'orient-toggle-row';
+            const td = document.createElement('td');
+            td.colSpan = 5;
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'orient-toggle-btn';
+            let expanded = false;
+            const updateLabel = () => {
+              btn.textContent = expanded
+                ? `收起未投票帧（${nonVotingRows.length}）`
+                : `展开未投票帧（${nonVotingRows.length}）`;
+            };
+            updateLabel();
+            btn.addEventListener('click', () => {
+              expanded = !expanded;
+              hiddenRows.forEach((row) => { row.hidden = !expanded; });
+              updateLabel();
+            });
+            td.append(btn);
+            toggleRow.append(td);
+            tbody.append(toggleRow);
+          }
+          hiddenRows.forEach((row) => tbody.append(row));
+        }
+
+        table.append(tbody);
+        card.append(table);
+        return card;
+      }
+
       function renderOcrFinalPanel(report) {
         const panel = el('ocr-panel');
         clearNode(panel);
         const ocr = report.ocr_final || {};
         const funnel = report.funnel || {};
         const timings = report.timings || {};
+        const orientation = ocr.orientation || null;
         el('ocr-review-dot').hidden = !ocr.review_reason && !ocr.error;
 
         const stack = document.createElement('div');
@@ -3617,6 +4206,41 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         lineCountUnit.textContent = '行';
         lineCountNode.append(lineCountNum, lineCountUnit);
 
+        let orientValue = ocr.executed ? (ocr.orientation_unknown ? '未明' : '已确认') : '未执行';
+        let orientLimit = '';
+        let orientSub = '';
+        let orientTone = !ocr.executed ? '' : (ocr.orientation_unknown ? 'is-warn' : 'is-ok');
+        let orientMono = false;
+        if (orientation) {
+          const votes = orientation.votes || {};
+          if (orientation.direction != null) {
+            orientValue = `${orientation.direction}°`;
+            orientTone = 'is-ok';
+            orientMono = true;
+            if (orientation.voting_group_count != null) {
+              orientLimit = `${orientation.voting_group_count}组档 · ${votes['0'] || 0}:${votes['180'] || 0}`;
+            }
+            if (orientation.selected_frame_index != null) {
+              orientSub = `代表 #${padFrame(orientation.selected_frame_index)}`;
+            }
+          } else {
+            orientValue = '未明';
+            orientTone = 'is-warn';
+            orientSub = orientation.reason || '';
+          }
+        }
+
+        const stageTimingParts = [];
+        const stages = timings.ocr_stages || null;
+        if (stages) {
+          if (stages.first_det_ms != null) stageTimingParts.push(`一检 ${formatMs(stages.first_det_ms)}`);
+          if (stages.orientation_ms != null && stages.orientation_ms >= 1) {
+            stageTimingParts.push(`判向 ${formatMs(stages.orientation_ms)}`);
+          }
+          if (stages.second_det_ms != null) stageTimingParts.push(`二检 ${formatMs(stages.second_det_ms)}`);
+          if (stages.rec_ms != null) stageTimingParts.push(`REC ${formatMs(stages.rec_ms)}`);
+        }
+
         kpiGrid.append(
           createKpiCell({
             label: '最终识别行数',
@@ -3633,18 +4257,26 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           }),
           createKpiCell({
             label: '字符方向',
-            value: ocr.executed ? (ocr.orientation_unknown ? '方向未明' : '已确认') : '未执行',
-            valueTone: !ocr.executed ? '' : (ocr.orientation_unknown ? 'is-warn' : 'is-ok'),
-            isMonoValue: false,
+            value: orientValue,
+            limit: orientLimit,
+            sub: orientSub,
+            valueTone: orientTone,
+            isMonoValue: orientMono,
           }),
           createKpiCell({
             label: 'OCR 耗时',
             value: formatMs(timings.ocr_ms),
             limit: timings.enhancement_ms != null ? `增强 ${formatMs(timings.enhancement_ms)}` : '',
+            sub: stageTimingParts.join(' · '),
           }),
         );
         summaryCard.append(kpiGrid);
         stack.append(summaryCard);
+
+        // 方向判定卡片。
+        if (orientation && Array.isArray(orientation.candidates) && orientation.candidates.length) {
+          stack.append(buildOrientationCard(orientation));
+        }
 
         // 最终识别输出卡片。
         const outputCard = document.createElement('div');
@@ -3693,7 +4325,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
             foot.className = 'result-tile-foot';
             const links = document.createElement('span');
             links.className = 'frame-links';
-            (finalFrameIds[idx] || []).forEach((fid) => links.append(createFrameJumpPill(fid, true)));
+            (finalFrameIds[idx] || []).forEach((fid) => links.append(createFrameJumpPill(fid, 'rec')));
             foot.append(links);
 
             tile.append(top, confBar, foot);
@@ -3806,7 +4438,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
               const tdFrames = document.createElement('td');
               const links = document.createElement('span');
               links.className = 'frame-links';
-              (item.frame_ids || []).forEach((fid) => links.append(createFrameJumpPill(fid, true)));
+              (item.frame_ids || []).forEach((fid) => links.append(createFrameJumpPill(fid, 'rec')));
               tdFrames.append(links);
 
               tr.append(tdCat, tdText, tdVotes, tdConf, tdFrames);
@@ -3985,30 +4617,36 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         }, { passive: false });
       }
 
+      function setActiveLayer(layer) {
+        state.activeLayer = layer;
+        if (layer !== 'rec') {
+          state.pinnedOcrIndex = null;
+          state.hoveredOcrIndex = null;
+        }
+        renderFrameInspector();
+      }
+
+      function setImageSource(source) {
+        state.imageSource = source;
+        renderFrameInspector();
+        if (state.loupeEnabled && state.activeViewport && state.lastPointer) {
+          updateLoupeAt(state.activeViewport, state.lastPointer.x, state.lastPointer.y);
+        }
+      }
+
       function bindEvents() {
         el('tab-frame').addEventListener('click', () => setActiveTab('frame'));
         el('tab-ocr').addEventListener('click', () => setActiveTab('ocr'));
         el('rail-reset').addEventListener('click', () => setFilter('all'));
 
-        el('layer-raw').addEventListener('click', () => {
-          state.showScreeningOverlay = false;
-          state.showOcrOverlay = false;
-          state.pinnedOcrIndex = null;
-          state.hoveredOcrIndex = null;
-          renderFrameInspector();
-        });
-        el('layer-screen').addEventListener('click', () => {
-          state.showScreeningOverlay = !state.showScreeningOverlay;
-          renderFrameInspector();
-        });
-        el('layer-ocr').addEventListener('click', () => {
-          state.showOcrOverlay = !state.showOcrOverlay;
-          if (!state.showOcrOverlay) {
-            state.pinnedOcrIndex = null;
-            state.hoveredOcrIndex = null;
-          }
-          renderFrameInspector();
-        });
+        el('source-raw').addEventListener('click', () => setImageSource('raw'));
+        el('source-enhanced').addEventListener('click', () => setImageSource('enhanced'));
+
+        el('layer-none').addEventListener('click', () => setActiveLayer('none'));
+        el('layer-screen').addEventListener('click', () => setActiveLayer('screen'));
+        el('layer-det1').addEventListener('click', () => setActiveLayer('det1'));
+        el('layer-det2').addEventListener('click', () => setActiveLayer('det2'));
+        el('layer-rec').addEventListener('click', () => setActiveLayer('rec'));
 
         el('tool-loupe').addEventListener('click', () => {
           state.loupeEnabled = !state.loupeEnabled;
@@ -4018,6 +4656,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         el('tool-rotate').addEventListener('click', () => {
           state.rotated = !state.rotated;
           updateOpticalToolStates();
+          renderFrameInspector();
           if (state.loupeEnabled && state.activeViewport && state.lastPointer) {
             updateLoupeAt(state.activeViewport, state.lastPointer.x, state.lastPointer.y);
           }
@@ -4042,12 +4681,25 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           if (event.target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(event.target.tagName)) return;
           if (state.activeTab !== 'frame' || !state.filteredFrames.length) return;
 
+          const currentFrame = state.framesByIndex.get(state.selectedFrameIndex);
           if (event.key === 'ArrowDown') {
             event.preventDefault();
             stepSelectedFrame(1);
           } else if (event.key === 'ArrowUp') {
             event.preventDefault();
             stepSelectedFrame(-1);
+          } else if (event.key === '1') {
+            setActiveLayer('none');
+          } else if (event.key === '2') {
+            setActiveLayer('screen');
+          } else if (event.key === '3' && hasDet1Layer(currentFrame)) {
+            setActiveLayer('det1');
+          } else if (event.key === '4' && hasDet2Layer(currentFrame)) {
+            setActiveLayer('det2');
+          } else if (event.key === '5' && hasRecLayer(currentFrame)) {
+            setActiveLayer('rec');
+          } else if ((event.key === 'e' || event.key === 'E') && currentFrame && currentFrame.enhanced_image_path) {
+            setImageSource(state.imageSource === 'enhanced' ? 'raw' : 'enhanced');
           } else if (event.key === 'z' || event.key === 'Z') {
             state.loupeEnabled = !state.loupeEnabled;
             updateOpticalToolStates();
@@ -4055,6 +4707,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           } else if (event.key === 'r' || event.key === 'R') {
             state.rotated = !state.rotated;
             updateOpticalToolStates();
+            renderFrameInspector();
           }
         });
       }

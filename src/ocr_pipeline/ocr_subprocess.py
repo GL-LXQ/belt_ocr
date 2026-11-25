@@ -380,11 +380,12 @@ class OcrProcess:
                     self._machine_id = None
                     self._cycle_id = None
 
-    def recognize_prepared_images(self, images):
+    def recognize_prepared_images(self, images, *, diagnostics_sink: dict | None = None):
         """发送已完成 ROI 裁剪和图像增强的图片及坐标信息并读取整轮结果。
 
         Args:
             images: 按顺序排列的六元组：帧编号、宽、高、通道数、像素字节和坐标元数据。
+            diagnostics_sink: 可选调试字典，开启时请求并接收轻量检测、判向和耗时信息。
 
         Returns:
             [{"blocks": []}]  # 每个输入帧对应一个 Engine 结果
@@ -396,9 +397,13 @@ class OcrProcess:
             request_id = self._request_id
             self._communication_finished.clear()
         try:
-            # 通知子进程本轮请求编号和图片数量。
+            # 通知子进程本轮请求编号、图片数量和可选调试开关。
             results = []
-            self._connection.send(("recognize", request_id, self._cycle_id, len(images)))
+            if diagnostics_sink is None:
+                request_payload = ("recognize", request_id, self._cycle_id, len(images))
+            else:
+                request_payload = ("recognize", request_id, self._cycle_id, len(images), True)
+            self._connection.send(request_payload)
 
             # 按配置分批发送图片，每批收齐后继续发送下一批。
             for batch_start in range(0, len(images), self.image_batch_size):
@@ -440,9 +445,20 @@ class OcrProcess:
                     raise OcrProcessError(f"OCR 返回请求或帧身份不匹配：{message}")
                 results.append(result)
 
-            # 等待整轮完成响应。
+            # 读取可选周期诊断消息和整轮完成响应。
             message = self._receive_worker_message(request_id=request_id)
             self._raise_worker_failure(message, request_id=request_id, phase="execution")
+            if (
+                diagnostics_sink is not None
+                and isinstance(message, tuple)
+                and len(message) == 3
+                and message[0] == "diagnostics"
+            ):
+                if message[1] != request_id or not isinstance(message[2], dict):
+                    raise OcrProcessError(f"OCR 诊断返回身份或格式不匹配：{message}")
+                diagnostics_sink.update(message[2])
+                message = self._receive_worker_message(request_id=request_id)
+                self._raise_worker_failure(message, request_id=request_id, phase="execution")
 
             # 核对整轮结果和原始截止时间，再恢复空闲状态。
             with self._lock:

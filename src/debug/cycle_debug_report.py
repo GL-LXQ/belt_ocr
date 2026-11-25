@@ -11,6 +11,7 @@ import shutil
 import threading
 
 import cv2
+import numpy as np
 
 from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
 from src.debug.cycle_debug_report_template import render_cycle_debug_html
@@ -201,6 +202,8 @@ def build_cycle_debug_report(
     ocr_result: OCRResult | None = None,
     ocr_elapsed_ms: float | None = None,
     ocr_error: str | None = None,
+    enhanced_frame_ids: set[str] | None = None,
+    machine_context: dict | None = None,
 ) -> dict:
     """将单轮采集、初筛、位移和 OCR 明细整理为统一报告字典。
 
@@ -212,10 +215,12 @@ def build_cycle_debug_report(
         qualified_frame_limit: 本轮允许进入 OCR 的合格帧数量上限。
         thresholds: 本轮实际生效的初筛、位移和终选阈值字典。
         processing_stats: 本轮图片准备阶段统计对象，可选。
-        ocr_debug: OCR 终选阶段收集的逐帧识别行和类别投票明细，可选。
+        ocr_debug: OCR 终选阶段收集的逐帧识别行、检测、判向和投票明细，可选。
         ocr_result: 本轮 OCR 结果对象，失败时为 None。
         ocr_elapsed_ms: 本轮 OCR 推理耗时毫秒数，未执行时为 None。
         ocr_error: 本轮 OCR 或准备失败原因，正常时为 None。
+        enhanced_frame_ids: 已生成增强调试图的帧编号集合，可选。
+        machine_context: 本轮生效的相机 ROI、曝光和增益参数，可选。
 
     Returns:
         包含周期头、耗时、采集帧率、漏斗计数、OCR 终选和逐帧明细的字典。
@@ -234,6 +239,38 @@ def build_cycle_debug_report(
     if ocr_result is not None:
         selected_evidence_ids.update(frame.frame_id for frame in ocr_result.selected_frames)
     per_frame_ocr_lines = (ocr_debug or {}).get("per_frame_lines") or {}
+    per_frame_detection = (ocr_debug or {}).get("per_frame_detection") or {}
+
+    # 建立帧编号到 1 起始序号的映射，并整理判向候选。
+    frame_index_by_id = {
+        cycle_frame.frame_id: frame_index
+        for frame_index, cycle_frame in enumerate(cycle_frames, start=1)
+    }
+    raw_orientation = (ocr_debug or {}).get("orientation")
+    orientation_by_frame: dict[str, dict] = {}
+    orientation_payload = None
+    if isinstance(raw_orientation, dict):
+        candidates = []
+        for candidate in raw_orientation.get("candidates") or ():
+            frame_id = candidate.get("frame_id")
+            enriched = {
+                **candidate,
+                "frame_index": frame_index_by_id.get(frame_id),
+            }
+            candidates.append(enriched)
+            if frame_id is not None:
+                orientation_by_frame[frame_id] = enriched
+        selected_frame_id = raw_orientation.get("selected_frame_id")
+        orientation_payload = {
+            "direction": raw_orientation.get("direction"),
+            "status": raw_orientation.get("status"),
+            "selected_frame_id": selected_frame_id,
+            "selected_frame_index": frame_index_by_id.get(selected_frame_id),
+            "voting_group_count": raw_orientation.get("voting_group_count"),
+            "votes": dict(raw_orientation.get("votes") or {"0": 0, "180": 0}),
+            "reason": raw_orientation.get("reason"),
+            "candidates": candidates,
+        }
 
     # 按采集顺序合并每帧的采集、初筛和 OCR 明细。
     frames_payload: list[dict] = []
@@ -244,18 +281,25 @@ def build_cycle_debug_report(
         if cycle_frame.frame_id in selected_evidence_ids:
             stage_outcome = "evidence"
 
-        # 整理进入 OCR 帧的逐行识别状态和证据归属。
+        # 整理进入 OCR 帧的逐行识别状态、检测框和判向归属。
         ocr_payload = None
-        if cycle_frame.frame_id in per_frame_ocr_lines or stage_outcome in ("ocr", "evidence"):
+        if (
+            cycle_frame.frame_id in per_frame_ocr_lines
+            or cycle_frame.frame_id in per_frame_detection
+            or stage_outcome in ("ocr", "evidence")
+        ):
             frame_lines = per_frame_ocr_lines.get(cycle_frame.frame_id) or []
             ocr_payload = {
                 "lines": frame_lines,
                 "is_evidence": cycle_frame.frame_id in selected_evidence_ids,
                 "evidence_texts": evidence_texts_by_frame.get(cycle_frame.frame_id, []),
+                "detection": per_frame_detection.get(cycle_frame.frame_id),
+                "orientation": orientation_by_frame.get(cycle_frame.frame_id),
             }
 
         # 写入单帧完整追踪记录。
         camera_frame = cycle_frame.camera_frame
+        has_enhanced = bool(enhanced_frame_ids and cycle_frame.frame_id in enhanced_frame_ids)
         frames_payload.append({
             "frame_index": frame_index,
             "frame_id": cycle_frame.frame_id,
@@ -268,6 +312,7 @@ def build_cycle_debug_report(
                 getattr(camera_frame, "height", 0),
             ],
             "image_path": f"frames/{frame_index:03d}.jpg",
+            "enhanced_image_path": f"frames_enhanced/{frame_index:03d}.jpg" if has_enhanced else None,
             "stage_outcome": stage_outcome,
             "no_text": source_record.get("no_text"),
             "edge": source_record.get("edge"),
@@ -304,12 +349,13 @@ def build_cycle_debug_report(
         )
     enhancement_ms = getattr(processing_stats, "enhancement_elapsed_ms", None) if processing_stats is not None else None
 
-    # 整理整轮 OCR 终选状态和候选投票。
+    # 整理整轮 OCR 终选状态、判向和候选投票。
     ocr_final = {
         "executed": entered_ocr > 0 and ocr_error is None,
         "error": ocr_error,
         "min_confidence": thresholds.get("final_text_min_confidence"),
         "orientation_unknown": bool((ocr_debug or {}).get("orientation_unknown", False)),
+        "orientation": orientation_payload,
         "recognized_lines": list(ocr_result.recognized_lines) if ocr_result is not None else [],
         "recognized_confidences": (
             [float(value) for value in getattr(ocr_result, "recognized_confidences", ())]
@@ -322,6 +368,17 @@ def build_cycle_debug_report(
         "review_reason": ocr_result.review_reason if ocr_result is not None else None,
         "votes_by_category": (ocr_debug or {}).get("votes_by_category") or {},
     }
+
+    # 整理本轮频率读数摘要。
+    frequency_readings = list(getattr(cycle, "measurement_frequencies", ()) or ())
+    frequency_payload = None
+    if frequency_readings:
+        values_hz = [round(float(reading.value_hz), 2) for reading in frequency_readings]
+        frequency_payload = {
+            "latest_hz": values_hz[-1],
+            "count": len(values_hz),
+            "values_hz": values_hz,
+        }
 
     # 根据执行结果确定本轮状态标识。
     if ocr_error:
@@ -349,6 +406,7 @@ def build_cycle_debug_report(
             "screening_ms": round(screening_ms, 1) if screening_ms is not None else None,
             "enhancement_ms": round(enhancement_ms, 1) if enhancement_ms is not None else None,
             "ocr_ms": round(ocr_elapsed_ms, 1) if ocr_elapsed_ms is not None else None,
+            "ocr_stages": (ocr_debug or {}).get("timing"),
         },
         "capture": {
             "target_capture_fps": capture_summary.get("target_capture_fps"),
@@ -358,6 +416,8 @@ def build_cycle_debug_report(
             "frame_number_gap_count": int(capture_summary.get("frame_number_gap_count", 0)),
             "possible_missing_frame_count": int(capture_summary.get("possible_missing_frame_count", 0)),
         },
+        "hardware": dict(machine_context) if machine_context else None,
+        "frequency": frequency_payload,
         "thresholds": dict(thresholds),
         "funnel": {
             "captured": captured_count,
@@ -374,6 +434,109 @@ def build_cycle_debug_report(
         "ocr_final": ocr_final,
         "frames": frames_payload,
     }
+
+
+def submit_machine_cycle_debug_report(
+    debug_writer: "CycleDebugReportWriter | None",
+    cycle: Cycle,
+    machine_config: object,
+    app_config: object,
+    text_recognizer: object,
+    cycle_frames: tuple[CycleFrame, ...],
+    frame_debug_records: dict[int, dict],
+    *,
+    processing_stats: object | None = None,
+    ocr_debug: dict | None = None,
+    ocr_result: OCRResult | None = None,
+    ocr_elapsed_ms: float | None = None,
+    ocr_error: str | None = None,
+    prepared_frames: tuple | None = None,
+) -> None:
+    """整理单机周期调试上下文并异步提交写盘，异常仅记日志不影响生产流程。
+
+    Args:
+        debug_writer: 周期调试报告写入器，未开启调试时为 None。
+        cycle: 当前周期业务对象。
+        machine_config: 本机运行配置快照，用于提取名称、ROI、曝光和增益。
+        app_config: 公共运行配置，用于提取合格帧上限及默认相机参数。
+        text_recognizer: 文本识别器，用于读取本轮生效的调试阈值。
+        cycle_frames: 本轮采集的全部原始周期帧。
+        frame_debug_records: 按 1 起始序号索引的逐帧初筛明细。
+        processing_stats: 本轮图片准备统计，可选。
+        ocr_debug: OCR 终选阶段收集的调试明细，可选。
+        ocr_result: 本轮 OCR 结果对象，失败时为 None。
+        ocr_elapsed_ms: 本轮 OCR 推理耗时毫秒数，可选。
+        ocr_error: 本轮 OCR 或准备失败原因，可选。
+        prepared_frames: 进入 OCR 的增强帧元组，可选。
+
+    Returns:
+        None  # 已提交后台写入或因未开启/异常跳过
+    """
+    if debug_writer is None or not cycle_frames:
+        return
+    try:
+        # 收集本轮进入 OCR 帧对应的增强图映射。
+        enhanced_frame_ids: set[str] = set()
+        enhanced_images: dict[int, np.ndarray] = {}
+        if prepared_frames:
+            frame_index_by_id = {
+                cycle_frame.frame_id: frame_index
+                for frame_index, cycle_frame in enumerate(cycle_frames, start=1)
+            }
+            for prepared_frame in prepared_frames:
+                frame_index = frame_index_by_id.get(prepared_frame.frame_id)
+                enhanced_image = getattr(prepared_frame, "enhanced_image", None)
+                if frame_index is not None and enhanced_image is not None:
+                    enhanced_frame_ids.add(prepared_frame.frame_id)
+                    enhanced_images[frame_index] = enhanced_image
+
+        # 汇总本轮生效的相机硬件上下文与初筛/终选阈值。
+        exposure_time_us = (
+            machine_config.camera_exposure_time_us
+            if machine_config.camera_exposure_time_us is not None
+            else getattr(app_config, "camera_exposure_time_us", None)
+        )
+        camera_gain = (
+            machine_config.camera_gain
+            if machine_config.camera_gain is not None
+            else getattr(app_config, "camera_gain", None)
+        )
+        machine_context = {
+            "camera_region": list(machine_config.camera_region),
+            "camera_exposure_time_us": exposure_time_us,
+            "camera_gain": camera_gain,
+        }
+        get_thresholds = getattr(text_recognizer, "get_debug_thresholds", None)
+        thresholds = get_thresholds() if callable(get_thresholds) else {}
+
+        # 组装周期调试报告并提交后台写盘。
+        report = build_cycle_debug_report(
+            cycle,
+            machine_config.machine_name,
+            cycle_frames,
+            frame_debug_records,
+            app_config.capture_qualified_frame_count,
+            thresholds,
+            processing_stats=processing_stats,
+            ocr_debug=ocr_debug,
+            ocr_result=ocr_result,
+            ocr_elapsed_ms=ocr_elapsed_ms,
+            ocr_error=ocr_error,
+            enhanced_frame_ids=enhanced_frame_ids,
+            machine_context=machine_context,
+        )
+        debug_writer.submit_cycle_report(
+            report,
+            cycle_frames,
+            enhanced_images=enhanced_images or None,
+        )
+    except Exception as error:
+        logger.warning(
+            "周期调试报告组装失败 machine_id=%s cycle_id=%s，原因：%s",
+            cycle.machine_id,
+            cycle.cycle_id,
+            error,
+        )
 
 
 class CycleDebugReportWriter:
@@ -404,12 +567,15 @@ class CycleDebugReportWriter:
         self,
         report: dict,
         cycle_frames: tuple[CycleFrame, ...],
+        *,
+        enhanced_images: dict[int, np.ndarray] | None = None,
     ) -> Future | None:
         """非阻塞提交一轮调试报告，排队过满或已关闭时跳过。
 
         Args:
             report: build_cycle_debug_report 生成的结构化报告字典。
             cycle_frames: 本轮采集的全部原始周期帧。
+            enhanced_images: 可选的按 1 起始序号索引的增强图字典，仅包含进入 OCR 的帧。
 
         Returns:
             Future  # 后台写盘任务句柄；跳过或关闭时返回 None
@@ -426,21 +592,32 @@ class CycleDebugReportWriter:
                 return None
             self._pending_count += 1
 
-        # 仅保留各帧原始相机帧引用，不持有业务周期对象。
+        # 仅保留各帧原始相机帧和可选增强图引用，不持有业务周期对象。
         frame_entries = [
             (frame_index, cycle_frame.camera_frame)
             for frame_index, cycle_frame in enumerate(cycle_frames, start=1)
         ]
-        return self._executor.submit(self._write_cycle_report_safe, report, frame_entries)
+        enhanced_entries = sorted(enhanced_images.items()) if enhanced_images else []
+        return self._executor.submit(
+            self._write_cycle_report_safe,
+            report,
+            frame_entries,
+            enhanced_entries,
+        )
 
     def _write_cycle_report_safe(
         self,
         report: dict,
         frame_entries: list[tuple[int, CameraFrame]],
+        enhanced_entries: list[tuple[int, np.ndarray]] | None = None,
     ) -> Path | None:
         """执行落盘并吞掉异常，确保调试写盘不影响生产周期。"""
         try:
-            return self.write_cycle_report(report, frame_entries)
+            return self.write_cycle_report(
+                report,
+                frame_entries,
+                enhanced_entries=enhanced_entries,
+            )
         except Exception as error:
             logger.warning(
                 "周期调试报告写入失败 cycle_id=%s，原因：%s",
@@ -456,12 +633,15 @@ class CycleDebugReportWriter:
         self,
         report: dict,
         frame_entries: list[tuple[int, CameraFrame]],
+        *,
+        enhanced_entries: list[tuple[int, np.ndarray]] | None = None,
     ) -> Path:
         """同步完成单轮调试图片编码、报告落盘、滚动清理和总入口更新。
 
         Args:
             report: 结构化周期调试报告字典。
             frame_entries: 按 1 起始序号排列的相机帧列表。
+            enhanced_entries: 可选的按 1 起始序号排列的增强图列表。
 
         Returns:
             Path("/project/debug_cycles/20261124_111208_M1_a1b2c3d4")  # 本轮调试目录
@@ -480,6 +660,21 @@ class CycleDebugReportWriter:
             if not encoded_ok:
                 raise ValueError(f"调试图片编码失败 frame_index={frame_index}")
             (frames_directory / f"{frame_index:03d}.jpg").write_bytes(encoded_bytes.tobytes())
+
+        # 将进入 OCR 的增强图写入独立目录，供单帧切换对比。
+        if enhanced_entries:
+            enhanced_directory = cycle_directory / "frames_enhanced"
+            enhanced_directory.mkdir(parents=True, exist_ok=True)
+            for frame_index, enhanced_image in enhanced_entries:
+                image_to_encode = (
+                    cv2.cvtColor(enhanced_image, cv2.COLOR_BGRA2BGR)
+                    if enhanced_image.ndim == 3 and enhanced_image.shape[2] == 4
+                    else enhanced_image
+                )
+                encoded_ok, encoded_bytes = cv2.imencode(".jpg", image_to_encode, encode_params)
+                if not encoded_ok:
+                    raise ValueError(f"增强调试图片编码失败 frame_index={frame_index}")
+                (enhanced_directory / f"{frame_index:03d}.jpg").write_bytes(encoded_bytes.tobytes())
 
         # 写入单轮纯 JSON、无跨域 data.js 和自包含离线查看页。
         _write_text_atomically(

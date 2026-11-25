@@ -621,3 +621,290 @@ def test_engine_cycle_preserves_coordinates_and_business_failure_boundary(failur
             }
             assert results[1]["blocks"][0]["lines"][0]["text"] == "DEF"
     assert len(calls) == 1
+
+
+def test_cycle_ipc_transmits_diagnostics_when_sink_provided(create_protocol_manager):
+    """验证传入 diagnostics_sink 时发送 5 元组并接收诊断载荷，身份不匹配时报错。"""
+    observed_request = []
+    expected_payload = {
+        "orientation": {
+            "direction": 0,
+            "status": "reliable",
+        },
+        "per_frame_detection": {
+            "frame-0": {
+                "first_polygons": [],
+            },
+        },
+        "timing": {
+            "first_det_ms": 12.5,
+        },
+    }
+
+    # 正常对端接收 5 元组并在 complete 之前回传 diagnostics 消息。
+    def serve_with_diagnostics(connection):
+        request = connection.recv()
+        observed_request.append(request)
+        kind, request_id, cycle_id, image_count, collect_diagnostics = request
+        assert kind == "recognize"
+        assert collect_diagnostics is True
+        header = connection.recv()
+        connection.recv_bytes()
+        connection.send(("received", request_id, image_count))
+        connection.send(("image", request_id, header[1], {"blocks": []}))
+        connection.send(("diagnostics", request_id, expected_payload))
+        connection.send(("complete", request_id, image_count))
+
+    manager, errors = create_protocol_manager(serve_with_diagnostics)
+    sink = {}
+    with manager.request("machine-a", "cycle-diag", 3):
+        results = manager.recognize_prepared_images(build_preprocessed_images(1), diagnostics_sink=sink)
+
+    assert results == [{"blocks": []}]
+    assert observed_request == [("recognize", 1, "cycle-diag", 1, True)]
+    assert sink == expected_payload
+    assert errors == []
+
+    # 诊断消息请求编号不匹配时必须拒绝。
+    def serve_mismatched_diagnostics(connection):
+        _, request_id, _, image_count, _ = connection.recv()
+        header = connection.recv()
+        connection.recv_bytes()
+        connection.send(("received", request_id, image_count))
+        connection.send(("image", request_id, header[1], {"blocks": []}))
+        connection.send(("diagnostics", request_id + 1, expected_payload))
+        connection.send(("complete", request_id, image_count))
+
+    bad_manager, _ = create_protocol_manager(serve_mismatched_diagnostics)
+    with bad_manager.request("machine-a", "cycle-diag-bad", 3):
+        with pytest.raises(OcrProcessError, match="诊断返回身份或格式不匹配"):
+            bad_manager.recognize_prepared_images(build_preprocessed_images(1), diagnostics_sink={})
+
+
+def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_connection):
+    """验证真实 Worker 在开启诊断时还原一检、聚组、判向、二检合并与跳过框坐标。"""
+    configuration = OcrPipelineConfig(roi=ROIConfig(x=0, y=0, w=40, h=20))
+    configuration.ocr.image_batch_size = 4
+
+    class DiagnosticEngine:
+        def __init__(self, config):
+            self.config = config
+
+        def process_preprocessed_cycle(self, images, *, diagnostic_callback=None):
+            assert diagnostic_callback is not None
+            # 发送第一检原始框和裁剪计划（含有效组、滤除组和裁剪带）。
+            diagnostic_callback({
+                "stage": "detection_pass",
+                "pass_name": "first",
+                "status": "success",
+                "elapsed_ms": 18.4,
+                "image_indices": [0, 1],
+                "polygons_by_image": [
+                    [[[4, 4], [20, 4], [20, 12], [4, 12]]],
+                    [[[6, 4], [14, 4], [14, 10], [6, 10]]],
+                ],
+            })
+            diagnostic_callback({
+                "stage": "detection_crop_plan",
+                "image_index": 0,
+                "plan": {
+                    "initial_groups": [
+                        {
+                            "x_min": 4.0,
+                            "y_min": 4.0,
+                            "x_max": 20.0,
+                            "y_max": 12.0,
+                            "first_box_indices": [0],
+                        },
+                    ],
+                    "filtered_initial_groups": [
+                        {
+                            "x_min": 30.0,
+                            "y_min": 6.0,
+                            "x_max": 36.0,
+                            "y_max": 10.0,
+                            "first_box_indices": [1],
+                        },
+                    ],
+                    "crops": [
+                        {
+                            "crop_index": 0,
+                            "crop_x1": 2,
+                            "crop_x2": 24,
+                        },
+                    ],
+                    "full_image_fallback": False,
+                },
+            })
+            diagnostic_callback({
+                "stage": "detection_crop_plan",
+                "image_index": 1,
+                "plan": {
+                    "initial_groups": [],
+                    "filtered_initial_groups": [],
+                    "crops": [],
+                    "full_image_fallback": True,
+                },
+            })
+
+            # 发送文字组判向结果，帧 0 参与 3 组档投票并被选为代表，帧 1 弃权。
+            diagnostic_callback({
+                "stage": "orientation",
+                "status": "reliable",
+                "direction": 0,
+                "image_index": 0,
+                "elapsed_ms": 1.6,
+                "reason": None,
+                "candidates": [
+                    {
+                        "image_index": 0,
+                        "group_count": 3,
+                        "groups": [
+                            {"width": 120.0},
+                            {"width": 60.0},
+                            {"width": 50.0},
+                        ],
+                        "height_difference": 2.5,
+                        "width_difference": None,
+                        "direction": 0,
+                        "reason": None,
+                    },
+                    {
+                        "image_index": 1,
+                        "group_count": 0,
+                        "groups": [],
+                        "height_difference": 0.0,
+                        "width_difference": None,
+                        "direction": None,
+                        "reason": "有效文字组不足两个",
+                    },
+                ],
+            })
+
+            # 发送第二检逆变换、碎片合并及最终检测与比例跳过框。
+            diagnostic_callback({
+                "stage": "detection_pass",
+                "pass_name": "second",
+                "status": "success",
+                "elapsed_ms": 22.6,
+                "image_indices": [0],
+                "crop_index": 0,
+                "preprocessing": {
+                    "inverse_transform": [
+                        [1.0, 0.0, 2.0],
+                        [0.0, 1.0, 4.0],
+                    ],
+                },
+                "polygons_by_image": [],
+            })
+            diagnostic_callback({
+                "stage": "second_detection_box_merge",
+                "image_index": 0,
+                "crop_index": 0,
+                "raw_polygons": [
+                    [[2, 0], [8, 0], [8, 8], [2, 8]],
+                    [[10, 0], [18, 0], [18, 8], [10, 8]],
+                ],
+                "polygons": [
+                    [[2, 0], [18, 0], [18, 8], [2, 8]],
+                ],
+                "source_box_indices": [[0, 1]],
+            })
+            diagnostic_callback({
+                "stage": "detection_final",
+                "image_index": 0,
+                "summary": {
+                    "candidates": [
+                        {
+                            "polygon": [[4, 4], [20, 4], [20, 12], [4, 12]],
+                            "source_box_indices": [0, 1],
+                        },
+                    ],
+                    "skipped_boxes": [
+                        {
+                            "crop_index": 0,
+                            "polygon": [[4, 0], [8, 0], [8, 8], [4, 8]],
+                            "ratio": 1.65,
+                        },
+                    ],
+                },
+            })
+            diagnostic_callback({
+                "stage": "cycle_timing",
+                "recognition_started": True,
+                "recognition_elapsed_ms": 31.2,
+            })
+            return [{"blocks": []} for _ in images]
+
+    connection = create_worker_connection(configuration, DiagnosticEngine)
+    images = build_preprocessed_images(2)
+    connection.send(("recognize", 1, "cycle-diag-worker", 2, True))
+    for frame_id, width, height, channels, pixels, metadata in images:
+        connection.send(("preprocessed", frame_id, width, height, channels, metadata))
+        connection.send_bytes(pixels)
+    assert connection.recv() == ("received", 1, 2)
+    assert connection.recv() == ("image", 1, "frame-0", {"blocks": []})
+    assert connection.recv() == ("image", 1, "frame-1", {"blocks": []})
+
+    kind, request_id, payload = connection.recv()
+    assert (kind, request_id) == ("diagnostics", 1)
+    assert connection.recv() == ("complete", 1, 2)
+
+    # 核对元数据 (scale=2, off_x=0/1, off_y=7, output_scale=(1.5, 2.0)) 还原后的坐标。
+    frame0_det = payload["per_frame_detection"]["frame-0"]
+    assert frame0_det["first_polygons"] == [[[3, 18], [15, 18], [15, 26], [3, 26]]]
+    assert frame0_det["initial_groups"] == [
+        {
+            "bbox": [3, 18, 15, 26],
+            "width": 12,
+            "height": 8,
+            "box_count": 1,
+        },
+    ]
+    assert frame0_det["filtered_initial_groups"] == [
+        {
+            "bbox": [22, 20, 27, 24],
+            "width": 5,
+            "height": 4,
+            "box_count": 1,
+        },
+    ]
+    assert frame0_det["crops"] == [
+        {
+            "x1": 2,
+            "x2": 18,
+            "width": 16,
+        },
+    ]
+    assert frame0_det["second_boxes"] == [
+        {
+            "polygon": [[3, 18], [15, 18], [15, 26], [3, 26]],
+            "merged": True,
+            "source_count": 2,
+        },
+    ]
+    assert len(frame0_det["second_merge_sources"]) == 2
+    assert frame0_det["second_merge_sources"][0] == [[3, 18], [8, 18], [8, 26], [3, 26]]
+    assert frame0_det["second_skipped_boxes"] == [
+        {
+            "polygon": [[4, 18], [8, 18], [8, 26], [4, 26]],
+            "ratio": 1.65,
+        },
+    ]
+    assert payload["per_frame_detection"]["frame-1"]["full_image_fallback"] is True
+
+    # 核对判向摘要和阶段耗时。
+    assert payload["orientation"]["direction"] == 0
+    assert payload["orientation"]["selected_frame_id"] == "frame-0"
+    assert payload["orientation"]["voting_group_count"] == 3
+    assert payload["orientation"]["votes"] == {"0": 1, "180": 0}
+    assert payload["orientation"]["candidates"][0]["voted"] is True
+    assert payload["orientation"]["candidates"][0]["is_selected"] is True
+    assert payload["orientation"]["candidates"][1]["voted"] is False
+    assert payload["orientation"]["candidates"][1]["reason"] == "有效文字组不足两个"
+    assert payload["timing"] == {
+        "first_det_ms": 18.4,
+        "orientation_ms": 1.6,
+        "second_det_ms": 22.6,
+        "rec_ms": 31.2,
+    }

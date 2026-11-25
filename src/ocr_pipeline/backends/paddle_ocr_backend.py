@@ -12,6 +12,10 @@ from typing import Any
 import cv2
 import numpy as np
 
+from src.debug.cycle_debug_collectors import (
+    build_cycle_timing_diagnostic_event,
+    build_detection_final_diagnostic_event,
+)
 from ..config import OCRConfig
 from ..group_orientation import determine_group_orientation
 from ..second_detection_box_merge import merge_second_detection_boxes
@@ -383,6 +387,7 @@ class PaddleOCRBackend:
 
         # 按组内全部检测框的整体包围范围筛选宽高。
         retained_groups = []
+        filtered_groups = []
         for group in initial_groups:
             group_points = np.concatenate([
                 polygons[box_index] for box_index in group["first_box_indices"]
@@ -396,6 +401,8 @@ class PaddleOCRBackend:
                 and group_height >= self._det_initial_group_min_height_px
             ):
                 retained_groups.append(group)
+            else:
+                filtered_groups.append(group)
 
         # 将保留的初步文字组合并为最终裁剪组。
         crop_groups = self._merge_horizontal_intervals(
@@ -426,6 +433,7 @@ class PaddleOCRBackend:
             })
         return {
             "initial_groups": retained_groups,
+            "filtered_initial_groups": filtered_groups,
             "crop_groups": crop_groups,
             "crops": crops,
             "full_image_fallback": fallback_reason is not None,
@@ -639,29 +647,16 @@ class PaddleOCRBackend:
 
             # 仅在启用诊断时整理可序列化的原始框及还原框。
             if diagnostic_callback is not None:
-                diagnostic_callback({
-                    "stage": "detection_final",
-                    "image_index": cycle_image_index,
-                    "summary": {
-                        "status": "success",
-                        "raw_box_count": raw_box_count,
-                        "second_det_raw_box_count": raw_box_count,
-                        "second_det_merged_box_count": merged_box_count,
-                        "box_count": len(final_boxes),
-                        "skipped_boxes": skipped_boxes,
-                        "candidates": [
-                            {
-                                **candidate,
-                                "original_polygon": (
-                                    candidate["original_polygon"].tolist()
-                                ),
-                                "polygon": candidate["polygon"].tolist(),
-                            }
-                            for candidate in candidates
-                        ],
-                        "final_boxes": final_boxes,
-                    },
-                })
+                diagnostic_callback(
+                    build_detection_final_diagnostic_event(
+                        cycle_image_index,
+                        raw_box_count,
+                        merged_box_count,
+                        final_boxes,
+                        skipped_boxes,
+                        candidates,
+                    )
+                )
         return regions
 
     def _recognize_regions(
@@ -871,28 +866,11 @@ class PaddleOCRBackend:
         finally:
             # 仅累计已完成批次的实际中间处理时间，保留周期连续时间。
             if diagnostic_callback is not None:
-                recognition_started_at = cycle_timing.get(
-                    "first_recognition_started_at"
+                diagnostic_callback(
+                    build_cycle_timing_diagnostic_event(
+                        cycle_timing,
+                        prepared_batches,
+                        failure_stage,
+                        cycle_failed,
+                    )
                 )
-                first_returned_at = cycle_timing.get("first_detection_returned_at")
-                all_ready_at = cycle_timing.get("all_detection_ready_at")
-                diagnostic_callback({
-                    "stage": "cycle_timing",
-                    "recognition_elapsed_ms": cycle_timing["recognition_elapsed_ms"],
-                    "recognition_started": recognition_started_at is not None,
-                    "failure_stage": failure_stage if cycle_failed else None,
-                    "intermediate_elapsed_ms": sum(
-                        batch["timing"].get("intermediate_elapsed_ms", 0.0)
-                        for batch in prepared_batches
-                    ),
-                    "detection_to_recognition_elapsed_ms": (
-                        (recognition_started_at - all_ready_at) * 1000
-                        if recognition_started_at is not None else None
-                    ),
-                    "first_detection_to_recognition_elapsed_ms": (
-                        (recognition_started_at - first_returned_at) * 1000
-                        if recognition_started_at is not None else None
-                    ),
-                    "elapsed_scope": "实际执行时间含诊断保存；中间时间不含批次间等待",
-                    "detection_model_scope": "模型调用含包装器及内部概率图导出",
-                })

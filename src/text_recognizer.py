@@ -1,5 +1,6 @@
 """处理一轮 OCR，包括帧整理、帧筛选、文字识别和最终结果生成。"""
 
+import inspect
 import logging
 import math
 import numpy as np
@@ -24,6 +25,14 @@ from src.config_util import (
     load_displacement_filter_config,
 )
 from src.exceptions import OCRProcessingError
+from src.debug.cycle_debug_collectors import (
+    build_displacement_debug,
+    create_line_debug_entry,
+    record_column_selection_debug,
+    record_final_selection_debug,
+    record_orientation_unknown_debug,
+    record_selection_outcomes,
+)
 from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
 from src.ocr_pipeline.displacement_filter import CycleDisplacementFilter, DisplacementFilterResult
 from src.ocr_pipeline.image_filters import (
@@ -578,7 +587,17 @@ class TextRecognizer:
             raise OCRProcessingError("合格帧与增强图片数量不一致")
 
         # 将已准备好的增强图发送给 OCR Worker，避免重复裁剪或增强。
-        image_results = self.recognize_prepared_images(ocr_process, prepared_frames)
+        worker_diagnostics = {} if ocr_debug is not None else None
+        if worker_diagnostics is None:
+            image_results = self.recognize_prepared_images(ocr_process, prepared_frames)
+        else:
+            image_results = self.recognize_prepared_images(
+                ocr_process,
+                prepared_frames,
+                diagnostics_sink=worker_diagnostics,
+            )
+            if worker_diagnostics:
+                ocr_debug.update(worker_diagnostics)
         result_frames = tuple(qualified_frames)
 
         # 检查 OCR 返回结果的类型和数量。
@@ -612,11 +631,7 @@ class TextRecognizer:
         ):
             logger.debug("本轮文字方向未知，人工复核 cycle_id=%s", cycle_id)
             if ocr_debug is not None:
-                ocr_debug.update({
-                    "orientation_unknown": True,
-                    "per_frame_lines": {frame.frame_id: [] for frame in result_frames},
-                    "votes_by_category": {},
-                })
+                record_orientation_unknown_debug(ocr_debug, result_frames)
             return OCRResult(
                 recognized_lines=(),
                 selected_frames=(),
@@ -680,24 +695,6 @@ class TextRecognizer:
             review_reason=review_reason,
             recognized_confidences=recognized_confidences,
         )
-
-    @staticmethod
-    def _build_displacement_debug(
-        displacement_result: DisplacementFilterResult | None,
-        elapsed_ms: float,
-    ) -> dict:
-        """整理单帧锚点相位去重的调试字段。"""
-        if displacement_result is None:
-            return {
-                "enabled": False,
-                "excluded": False,
-                "decision": "keep_disabled",
-            }
-        return {
-            "enabled": True,
-            **displacement_result.to_dict(),
-            "elapsed_ms": round(elapsed_ms, 2),
-        }
 
     def _filter_frame_for_ocr(
         self,
@@ -814,7 +811,7 @@ class TextRecognizer:
         displacement_result = self._evaluate_frame_displacement(frame, frame_index, roi_image)
         if debug_record is not None:
             displacement_elapsed_ms = (time.perf_counter() - displacement_started_at) * 1000
-            debug_record["displacement"] = self._build_displacement_debug(
+            debug_record["displacement"] = build_displacement_debug(
                 displacement_result,
                 displacement_elapsed_ms,
             )
@@ -1025,12 +1022,11 @@ class TextRecognizer:
 
         # 在调试明细中区分进入 OCR 与超出上限截断的合格帧。
         if frame_debug_records is not None:
-            for frame_index, _ in selected_roi_frames:
-                if frame_index in frame_debug_records:
-                    frame_debug_records[frame_index]["stage_outcome"] = "ocr"
-            for frame_index, _ in qualified_roi_frames[qualified_frame_count:]:
-                if frame_index in frame_debug_records:
-                    frame_debug_records[frame_index]["stage_outcome"] = "truncated"
+            record_selection_outcomes(
+                frame_debug_records,
+                selected_roi_frames,
+                qualified_roi_frames[qualified_frame_count:],
+            )
 
         # 只对选中的合格 ROI 执行图像增强。
         prepared_frames: list[PreparedOCRFrame] = []
@@ -1056,12 +1052,15 @@ class TextRecognizer:
         self,
         ocr_process: OcrProcess,
         prepared_frames: tuple[PreparedOCRFrame, ...],
+        *,
+        diagnostics_sink: dict | None = None,
     ) -> list[dict]:
         """将合格的增强图像和坐标信息提交给 OCR Worker。
 
         Args:
             ocr_process: 本轮独占的 OCR Worker。
             prepared_frames: 按采集顺序排列的合格增强帧。
+            diagnostics_sink: 可选调试字典，开启时接收 Worker 轻量化诊断。
 
         Returns:
             [
@@ -1104,7 +1103,16 @@ class TextRecognizer:
                     metadata,
                 )
             )
-        return ocr_process.recognize_prepared_images(images)
+        # 仅在调用目标支持诊断参数时传入轻量诊断容器。
+        recognize_method = ocr_process.recognize_prepared_images
+        if diagnostics_sink is not None:
+            try:
+                parameters = inspect.signature(recognize_method).parameters
+            except (TypeError, ValueError):
+                parameters = {}
+            if "diagnostics_sink" in parameters:
+                return recognize_method(images, diagnostics_sink=diagnostics_sink)
+        return recognize_method(images)
 
     # 最终文字、置信度和证据帧整理。
 
@@ -1208,25 +1216,9 @@ class TextRecognizer:
             for line in frame_lines:
                 raw_text = line["text"]
                 raw_confidence = line.get("confidence")
-                safe_confidence = (
-                    float(raw_confidence)
-                    if (
-                        not isinstance(raw_confidence, bool)
-                        and isinstance(raw_confidence, (int, float))
-                        and math.isfinite(raw_confidence)
-                    )
-                    else 0.0
-                )
                 debug_entry = None
                 if frame_debug_entries is not None:
-                    debug_entry = {
-                        "raw_text": raw_text,
-                        "normalized_text": "",
-                        "confidence": round(safe_confidence, 4),
-                        "bbox": list(line["bbox"]),
-                        "category": None,
-                        "status": "invalid_bbox",
-                    }
+                    debug_entry = create_line_debug_entry(raw_text, raw_confidence, line["bbox"])
                     frame_debug_entries.append(debug_entry)
 
                 # 剔除宽度为零或负数的框。
@@ -1282,7 +1274,10 @@ class TextRecognizer:
                     debug_entry_by_candidate[id(candidate)] = debug_entry
 
             # 将各列保留的行加入全周期候选，并同步调试状态。
-            retained_candidates = self._select_frame_text_lines(qualified_lines)
+            retained_candidates = self._select_frame_text_lines(
+                qualified_lines,
+                debug_entry_by_candidate=debug_entry_by_candidate if ocr_debug is not None else None,
+            )
             for candidate in retained_candidates:
                 reliable_candidates_by_category[candidate["category"]].append(candidate)
                 debug_entry = debug_entry_by_candidate.get(id(candidate))
@@ -1333,40 +1328,13 @@ class TextRecognizer:
 
         # 在开启调试报告时回填最终证据状态和各类投票汇总。
         if ocr_debug is not None:
-            winning_keys = {
-                (candidate["category"], candidate["recognized_text"])
-                for candidate in selected_candidates
-            }
-            for candidate in selected_candidates:
-                debug_entry = debug_entry_by_candidate.get(id(candidate))
-                if debug_entry is not None:
-                    debug_entry["status"] = "evidence"
-
-            # 按类别统计各候选文字的得票数、最高置信度和去重来源帧。
-            votes_by_category: dict[str, list[dict]] = {}
-            for category in (">8 位", "8 位", "3 位", "2 位"):
-                grouped: dict[str, list[dict]] = defaultdict(list)
-                for candidate in reliable_candidates_by_category.get(category, []):
-                    grouped[candidate["recognized_text"]].append(candidate)
-                category_rows = []
-                for text, supporters in grouped.items():
-                    max_confidence = max(float(item["confidence"]) for item in supporters)
-                    source_frame_ids = list(dict.fromkeys(item["frame_id"] for item in supporters))
-                    category_rows.append({
-                        "text": text,
-                        "votes": len(supporters),
-                        "max_confidence": round(max_confidence, 4),
-                        "winner": (category, text) in winning_keys,
-                        "frame_ids": source_frame_ids,
-                    })
-                category_rows.sort(key=lambda row: (-row["votes"], -row["max_confidence"], row["text"]))
-                votes_by_category[category] = category_rows
-
-            ocr_debug.update({
-                "orientation_unknown": False,
-                "per_frame_lines": per_frame_debug_lines,
-                "votes_by_category": votes_by_category,
-            })
+            record_final_selection_debug(
+                ocr_debug,
+                per_frame_debug_lines,
+                reliable_candidates_by_category,
+                selected_candidates,
+                debug_entry_by_candidate,
+            )
 
         # 按已排序候选生成正式识别文字。
         recognized_lines = tuple(
@@ -1409,11 +1377,16 @@ class TextRecognizer:
         )
 
     @staticmethod
-    def _select_frame_text_lines(qualified_lines: list[dict]) -> list[dict]:
+    def _select_frame_text_lines(
+        qualified_lines: list[dict],
+        *,
+        debug_entry_by_candidate: dict[int, dict] | None = None,
+    ) -> list[dict]:
         """将单图合格行按横向重叠归列，每列只保留行数唯一最多的类别。
 
         Args:
             qualified_lines: 已通过框宽、文字格式和置信度检查的同图识别行。
+            debug_entry_by_candidate: 可选调试条目映射，用于记录列号和胜出类别。
 
         Returns:
             可参与周期投票的识别行，最高行数并列的列不出票。
@@ -1438,17 +1411,30 @@ class TextRecognizer:
             if overlap >= narrower_width * 0.50:
                 column_roots[find_column_root(second_index)] = find_column_root(first_index)
 
-        # 按最终列索引收集文字行。
+        # 按最终列索引收集文字行，并按左边界从左到右编号。
         lines_by_column = defaultdict(list)
         for line_index, line in enumerate(qualified_lines):
             lines_by_column[find_column_root(line_index)].append(line)
+        ordered_columns = sorted(
+            lines_by_column.values(),
+            key=lambda column: min(line["bbox"][0] for line in column),
+        )
 
         # 每列只保留唯一最高类别的行，票数并列时跳过该列。
         retained_lines = []
-        for column in lines_by_column.values():
+        for column_id, column in enumerate(ordered_columns, start=1):
             category_counts = Counter(line["category"] for line in column).most_common(2)
             winning_category, winning_count = category_counts[0]
-            if len(category_counts) == 2 and category_counts[1][1] == winning_count:
+            is_tied = len(category_counts) == 2 and category_counts[1][1] == winning_count
+            if debug_entry_by_candidate is not None:
+                record_column_selection_debug(
+                    debug_entry_by_candidate,
+                    column_id,
+                    column,
+                    winning_category,
+                    is_tied,
+                )
+            if is_tied:
                 continue
             retained_lines.extend(line for line in column if line["category"] == winning_category)
         return retained_lines

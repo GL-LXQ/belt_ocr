@@ -13,7 +13,7 @@ from uuid import uuid4
 from src.logging_config import format_exception_traceback, summarize_log_reason
 from src.camera.camera import Camera, CaptureTask
 from src.config_util import MachineConfig, AppConfig
-from src.debug.cycle_debug_report import CycleDebugReportWriter, build_cycle_debug_report
+from src.debug.cycle_debug_report import CycleDebugReportWriter, submit_machine_cycle_debug_report
 from src.frequency_adapter import FrequencyAdapter
 from src.frame_screening import FrameScreeningContext, FrameScreeningWorker
 from src.evidence_storage import (
@@ -1865,35 +1865,24 @@ class MachineRuntime:
         ocr_result: object | None = None,
         ocr_elapsed_ms: float | None = None,
         ocr_error: str | None = None,
+        prepared_frames: tuple | None = None,
     ) -> None:
         """在开启调试报告时异步提交本轮报告，失败不影响生产周期。"""
-        debug_writer = getattr(self, "cycle_debug_writer", None)
-        if debug_writer is None or not cycle_frames:
-            return
-        try:
-            get_thresholds = getattr(self.text_recognizer, "get_debug_thresholds", None)
-            thresholds = get_thresholds() if callable(get_thresholds) else {}
-            report = build_cycle_debug_report(
-                cycle,
-                self.machine_config.machine_name,
-                cycle_frames,
-                frame_debug_records,
-                self.config.capture_qualified_frame_count,
-                thresholds,
-                processing_stats=processing_stats,
-                ocr_debug=ocr_debug,
-                ocr_result=ocr_result,
-                ocr_elapsed_ms=ocr_elapsed_ms,
-                ocr_error=ocr_error,
-            )
-            debug_writer.submit_cycle_report(report, cycle_frames)
-        except Exception as error:
-            logger.warning(
-                "周期调试报告组装失败 machine_id=%s cycle_id=%s，原因：%s",
-                cycle.machine_id,
-                cycle.cycle_id,
-                error,
-            )
+        submit_machine_cycle_debug_report(
+            getattr(self, "cycle_debug_writer", None),
+            cycle,
+            self.machine_config,
+            self.config,
+            self.text_recognizer,
+            cycle_frames,
+            frame_debug_records,
+            processing_stats=processing_stats,
+            ocr_debug=ocr_debug,
+            ocr_result=ocr_result,
+            ocr_elapsed_ms=ocr_elapsed_ms,
+            ocr_error=ocr_error,
+            prepared_frames=prepared_frames,
+        )
 
     async def run_ocr_pipeline(
         self, cycle: Cycle, frames: tuple[CameraFrame, ...]
@@ -1913,6 +1902,7 @@ class MachineRuntime:
         screening = getattr(cycle_context, "frame_screening", None)
         debug_writer = getattr(self, "cycle_debug_writer", None)
         cycle_frames: tuple[CycleFrame, ...] = ()
+        qualified_frames = None
         frame_debug_records: dict[int, dict] = {}
         processing_stats = None
         ocr_debug: dict | None = {} if debug_writer is not None else None
@@ -2185,6 +2175,7 @@ class MachineRuntime:
                         ocr_debug=ocr_debug,
                         ocr_result=result,
                         ocr_elapsed_ms=ocr_elapsed_ms,
+                        prepared_frames=getattr(qualified_frames, "prepared_frames", None),
                     )
                     event_type, payload = EventType.OCR_COMPLETED, result
         except asyncio.CancelledError:
@@ -2209,6 +2200,7 @@ class MachineRuntime:
                     ocr_debug=ocr_debug,
                     ocr_elapsed_ms=ocr_elapsed_ms,
                     ocr_error=str(error),
+                    prepared_frames=getattr(qualified_frames, "prepared_frames", None),
                 )
             logger.exception(
                 "OCR识别失败 machine_id=%s cycle_id=%s，原因：%s",

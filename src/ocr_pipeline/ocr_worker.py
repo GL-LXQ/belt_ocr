@@ -86,7 +86,11 @@ def run_ocr_worker(connection, config_path):
 
         # 持续接收整轮识别请求。
         while True:
-            kind, request_id, cycle_id, image_count = connection.recv()
+            request_message = connection.recv()
+            if not isinstance(request_message, tuple) or len(request_message) not in (4, 5):
+                raise ValueError("未知 OCR 请求")
+            kind, request_id, cycle_id, image_count = request_message[:4]
+            collect_diagnostics = bool(request_message[4]) if len(request_message) == 5 else False
             if kind != "recognize":
                 raise ValueError("未知 OCR 请求")
             log_handler.request_id = request_id
@@ -136,17 +140,36 @@ def run_ocr_worker(connection, config_path):
                 connection.send(("received", request_id, batch_end))
 
             # 收齐当前周期图片后统一判断方向并执行批量识别。
-            cycle_results = engine.process_preprocessed_cycle(cycle_images)
+            if collect_diagnostics:
+                diagnostic_events = []
+                cycle_results = engine.process_preprocessed_cycle(
+                    cycle_images,
+                    diagnostic_callback=diagnostic_events.append,
+                )
+            else:
+                diagnostic_events = None
+                cycle_results = engine.process_preprocessed_cycle(cycle_images)
             if len(cycle_results) != len(cycle_frames):
                 raise RuntimeError("OCR 周期结果数量与图片数量不一致")
             for frame_id, result in zip(cycle_frames, cycle_results):
                 connection.send(("image", request_id, frame_id, result))
 
+            # 开启周期调试时按需组装并回传轻量检测、判向和耗时诊断。
+            if diagnostic_events is not None:
+                from src.debug.cycle_debug_collectors import build_worker_cycle_diagnostics
+
+                worker_diagnostics = build_worker_cycle_diagnostics(
+                    cycle_frames,
+                    cycle_images,
+                    diagnostic_events,
+                )
+                connection.send(("diagnostics", request_id, worker_diagnostics))
+
             # 通知父进程本轮全部图片已识别完成。
             connection.send(("complete", request_id, image_count))
 
             # 清除已完成周期的图片、元数据和结果引用。
-            del cycle_frames, cycle_images, cycle_results
+            del cycle_frames, cycle_images, cycle_results, diagnostic_events
     except (EOFError, BrokenPipeError):
         pass
     except Exception:
