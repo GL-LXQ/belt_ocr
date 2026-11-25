@@ -953,6 +953,23 @@ describe('人工复核位数输入', () => {
     expect(wrapper.findAll('[role="dialog"]')).toHaveLength(1)
   })
 
+  it('人工复核输入空格、符号或中文时立即标红提示并阻止提交', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    await setReviewField(wrapper, '>8位文字', 'BATCH 2026')
+    await setReviewField(wrapper, '8位文字', '4226152-')
+    await setReviewField(wrapper, '2位文字', '字')
+    await flushPromises()
+    expect(wrapper.text()).toContain('>8位文字仅支持英文字母和数字')
+    expect(wrapper.text()).toContain('8位文字仅支持英文字母和数字')
+    expect(wrapper.text()).toContain('2位文字仅支持英文字母和数字')
+    await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
+    await flushPromises()
+    expect(requests.filter((request) => request.url.pathname.endsWith('/review'))).toHaveLength(0)
+    expect(wrapper.findAll('[role="dialog"]')).toHaveLength(1)
+  })
+
   it('8 位新增空行在提交时忽略，填写后可再次提交', async () => {
     const wrapper = mountPage()
     await flushPromises()

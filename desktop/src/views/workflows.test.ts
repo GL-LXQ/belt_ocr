@@ -399,7 +399,7 @@ describe('历史页面工作流', () => {
       additional_text_conditions: [
         { length: '3', text: '832' },
         { length: 'long', text: 'BATCH2026' },
-        { length: '2', text: ' \t' },
+        { length: '2', text: '' },
       ],
     })
     await nextTick()

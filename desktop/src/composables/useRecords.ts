@@ -16,6 +16,7 @@ import { useRequest } from './useRequest'
 import type { RecordFilters, RecordMachine, RecordPage } from '../lib/types'
 
 const VALID_REVIEW_STATUSES = new Set(['normal', 'pending', 'reviewed'])
+const ALPHANUMERIC_PATTERN = /^[A-Za-z0-9]+$/
 
 export const emptyFilters = (): RecordFilters => ({
   review_status: '',
@@ -27,11 +28,6 @@ export const emptyFilters = (): RecordFilters => ({
   text_length: '',
   additional_text_conditions: [],
 })
-
-// 按后端规则去除空白并转大写，用于检查有效文字及位数。
-function normalizeQueryText(text: string) {
-  return text.replace(/[\p{White_Space}\u001c-\u001f]/gu, '').toUpperCase()
-}
 
 // 将追加条件序列化为 GET 查询参数。
 function toRequestFilters(filters: RecordFilters) {
@@ -162,10 +158,24 @@ export function useRecords(
   )
 
   async function search() {
-    // 过滤空白追加条件，并复制当前草稿。
+    // 忽略完全为空的追加条件，含空格或符号的条目交由字符校验拦截。
     const filledAdditionalConditions = filters.value.additional_text_conditions
-      .filter((condition) => normalizeQueryText(condition.text))
+      .filter((condition) => condition.text !== '')
       .map((condition) => ({ ...condition }))
+
+    // 校验主查询文字和追加文字仅包含英文字母和数字。
+    if (filters.value.text_query !== '' && !ALPHANUMERIC_PATTERN.test(filters.value.text_query)) {
+      filterNotice.value = '搜索文字仅支持英文字母和数字。'
+      return
+    }
+    for (const condition of filledAdditionalConditions) {
+      if (!ALPHANUMERIC_PATTERN.test(condition.text)) {
+        const label = condition.length === 'long' ? '>8 位' : `${condition.length} 位`
+        filterNotice.value = `${label}文字仅支持英文字母和数字。`
+        return
+      }
+    }
+
     const textConditions = [
       { length: filters.value.text_length, text: filters.value.text_query },
       ...filledAdditionalConditions,
@@ -174,11 +184,11 @@ export function useRecords(
     // 检查主条件和追加条件的文字位数。
     const exactMatch = filters.value.text_match_mode === 'exact'
     for (const condition of textConditions) {
-      const textLength = Array.from(normalizeQueryText(condition.text)).length
+      const textLength = condition.text.length
       if (!textLength || !condition.length) continue
       if (condition.length === 'long') {
         if (!exactMatch || textLength > 8) continue
-        filterNotice.value = '>8 位文字精确匹配时，去除空白后的文字长度必须大于 8 位。'
+        filterNotice.value = '>8 位文字精确匹配时，文字长度必须大于 8 位。'
       } else {
         const requiredLength = Number(condition.length)
         if (textLength <= requiredLength) continue
@@ -191,7 +201,7 @@ export function useRecords(
     filterNotice.value = ''
     applied.value = {
       ...filters.value,
-      text_query: normalizeQueryText(filters.value.text_query) ? filters.value.text_query : '',
+      text_query: filters.value.text_query,
       additional_text_conditions: filledAdditionalConditions,
     }
     await load(1)

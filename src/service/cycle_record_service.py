@@ -1,10 +1,29 @@
 """读取周期记录并处理人工复核。"""
 
 import json
+import re
 from datetime import date, datetime, time, timedelta, timezone
 
 from src.exceptions import ConflictError, NotFoundError, ValidationError
 from src.repo.cycle_record_repo import CycleRecordRepo
+
+
+ALPHANUMERIC_PATTERN = re.compile(r"^[A-Za-z0-9]+$")
+
+
+def validate_alphanumeric_text(text: str, label: str) -> str:
+    """检查非空文字仅包含英文字母和数字并转为大写。
+
+    Args:
+        text: 待校验的非空文字。
+        label: 报错提示使用的业务名称。
+
+    Returns:
+        str：转为大写的英文字母和数字文本。
+    """
+    if not ALPHANUMERIC_PATTERN.fullmatch(text):
+        raise ValidationError(f"{label}仅支持英文字母和数字。")
+    return text.upper()
 
 
 def validate_reviewed_line_lengths(reviewed_items: list[dict[str, str]]) -> None:
@@ -32,7 +51,7 @@ def validate_reviewed_line_lengths(reviewed_items: list[dict[str, str]]) -> None
 
 
 def prepare_reviewed_items(reviewed_items: list[dict[str, str]]) -> list[dict[str, str]]:
-    """移除空项，标准化分类文字并检查条数和长度。
+    """移除空项，校验仅含英文字母和数字，并检查条数和长度。
 
     Args:
         reviewed_items: 已由接口模型确认类别和字段类型的人工文字。
@@ -40,14 +59,23 @@ def prepare_reviewed_items(reviewed_items: list[dict[str, str]]) -> list[dict[st
     Returns:
         list[dict]：按原输入顺序保留 category 和标准化后的 text。
     """
-    # 忽略空白输入项。
-    filled_items = [item for item in reviewed_items if item["text"].strip()]
+    # 忽略完全为空的输入项，含空格等字符交由下方字符校验拦截。
+    filled_items = [item for item in reviewed_items if item["text"] != ""]
 
-    # 去掉空白并转为大写，将长文本类别统一为 long。
+    # 检查非空文字仅包含英文字母和数字，不含空格和其他符号。
+    character_problems: list[str] = []
+    for item in filled_items:
+        if not ALPHANUMERIC_PATTERN.fullmatch(item["text"]):
+            label = ">8" if item["category"] in (">8", "long") else item["category"]
+            character_problems.append(f"{label}位文字仅支持英文字母和数字：{item['text']}")
+    if character_problems:
+        raise ValidationError("；".join(character_problems))
+
+    # 转为大写，并将长文本类别统一为 long。
     normalized_items = [
         {
             "category": "long" if item["category"] == ">8" else item["category"],
-            "text": "".join(item["text"].split()).upper(),
+            "text": item["text"].upper(),
         }
         for item in filled_items
     ]
@@ -63,8 +91,7 @@ def prepare_reviewed_items(reviewed_items: list[dict[str, str]]) -> list[dict[st
     if problems:
         raise ValidationError("；".join(problems))
 
-    # 检查原输入和标准化文字的长度。
-    validate_reviewed_line_lengths(filled_items)
+    # 检查标准化文字的长度。
     validate_reviewed_line_lengths(normalized_items)
     return normalized_items
 
@@ -172,8 +199,11 @@ class CycleRecordService:
         if text_length not in (None, "long", 8, 3, 2):
             raise ValidationError("文字位数无效，请选择全部、>8 位、8 位、3 位或 2 位。")
 
-        # 将查询词统一为大写且无空白的文字。
-        text_query = "".join((text_query or "").split()).upper() or None
+        # 校验查询文字仅包含英文字母和数字并转为大写。
+        if text_query is not None and text_query != "":
+            text_query = validate_alphanumeric_text(text_query, "搜索文字")
+        else:
+            text_query = None
         additional_conditions = self.normalize_additional_text_conditions(additional_text_conditions, text_length)
 
         try:
@@ -265,10 +295,11 @@ class CycleRecordService:
             if length in seen_lengths or length == normalized_main_length:
                 raise ValidationError("附加文字条件不能重复使用同一文字位数。")
 
-            # 保留去除空白并转为大写后的文字。
+            # 校验非空附加文字仅含英文字母和数字并转为大写。
             seen_lengths.add(length)
-            normalized_text = "".join(text.split()).upper()
-            if normalized_text:
+            if text != "":
+                label = ">8位" if length == "long" else f"{length}位"
+                normalized_text = validate_alphanumeric_text(text, f"{label}文字")
                 normalized_conditions.append((length, normalized_text))
         return normalized_conditions
 
@@ -422,12 +453,11 @@ class CycleRecordService:
             normalized_items = prepare_reviewed_items(reviewed_items)
             reviewed_lines = json.dumps(normalized_items, ensure_ascii=False)
         elif edited_text is not None:
-            # 按行去除所有空白并转为大写。
+            # 逐行校验纯文本仅包含英文字母和数字并转为大写。
             normalized_lines = []
             for edited_line in edited_text.splitlines():
-                normalized_line = "".join(edited_line.split()).upper()
-                if normalized_line:
-                    normalized_lines.append(normalized_line)
+                if edited_line != "":
+                    normalized_lines.append(validate_alphanumeric_text(edited_line, "人工复核文字"))
 
             # 拒绝没有有效文字的人工结果。
             if not normalized_lines:

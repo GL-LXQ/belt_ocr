@@ -113,14 +113,14 @@ def test_length_check_rejects_over_maximum(category: str, text: str) -> None:
         validate_reviewed_line_lengths([item])
 
 
-@pytest.mark.parametrize("text", ["123456", "a-字!?", "02", "123", "12345678"])
+@pytest.mark.parametrize("text", ["123456", "aBc12", "02", "123", "12345678"])
 def test_short_text_validates_by_input_category_and_saves(tmp_path: Path, text: str) -> None:
-    # 准备短文字和非数字字母字符。
+    # 准备合法的短字母数字组合。
     service, evidence_directory = create_pending_review_service(tmp_path)
     items = create_review_items()
     items[1]["text"] = text
-    items[2]["text"] = "字!"
-    items[3]["text"] = "?"
+    items[2]["text"] = "ab"
+    items[3]["text"] = "9"
 
     # 提交分类复核并保存留存证据。
     service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")], reviewed_items=items)
@@ -128,7 +128,7 @@ def test_short_text_validates_by_input_category_and_saves(tmp_path: Path, text: 
     # 重新创建服务并读取持久化的类别和兼容文字列表。
     reloaded_service = CycleRecordService(CycleRecordRepo(service.cycle_record_repo.database_path))
     record = reloaded_service.get_record("cycle-1")["record"]
-    assert record["reviewed_lines"] == (LONG_TEXT, text.upper(), "字!", "?")
+    assert record["reviewed_lines"] == (LONG_TEXT, text.upper(), "AB", "9")
     assert [item["category"] for item in record["reviewed_items"]] == ["long", "8", "3", "2"]
     assert record["reviewed_items"][1]["text"] == text.upper()
     assert [path.name for path in evidence_directory.iterdir()] == ["1.jpg"]
@@ -140,12 +140,11 @@ def test_short_text_validates_by_input_category_and_saves(tmp_path: Path, text: 
 
 
 @pytest.mark.parametrize("category", [">8", "8", "3", "2"])
-@pytest.mark.parametrize("blank", ["", " \t "])
-def test_submit_ignores_blank_items(tmp_path: Path, category: str, blank: str) -> None:
+def test_submit_ignores_empty_items(tmp_path: Path, category: str) -> None:
     # 将指定类别清空。
     service, evidence_directory = create_pending_review_service(tmp_path)
     items = create_review_items()
-    next(item for item in items if item["category"] == category)["text"] = blank
+    next(item for item in items if item["category"] == category)["text"] = ""
 
     # 空输入项被移除，其余内容仍正常保存。
     service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")], reviewed_items=items)
@@ -154,6 +153,20 @@ def test_submit_ignores_blank_items(tmp_path: Path, category: str, blank: str) -
     assert len(record["reviewed_items"]) == 3
     assert all(item["text"] for item in record["reviewed_items"])
     assert {path.name for path in evidence_directory.iterdir()} == {"1.jpg"}
+
+
+@pytest.mark.parametrize("invalid_text", [" ", " \t ", "12 34", "4226152-E", "2449/8/", "字!", "a-字!?"])
+def test_submit_rejects_non_alphanumeric_review_text(tmp_path: Path, invalid_text: str) -> None:
+    # 分类复核和旧版纯文本复核均拒绝空格、符号和中文，且不修改数据库和图片。
+    service, evidence_directory = create_pending_review_service(tmp_path)
+    items = create_review_items()
+    items[1]["text"] = invalid_text
+    with pytest.raises(ValidationError, match="8位文字仅支持英文字母和数字"):
+        service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")], reviewed_items=items)
+    with pytest.raises(ValidationError, match="人工复核文字仅支持英文字母和数字"):
+        service.complete_review("cycle-1", f"{LONG_TEXT}\n{invalid_text}\n", [get_image_id(service, "1.jpg")])
+    assert service.get_record("cycle-1")["record"]["reviewed_at"] is None
+    assert {path.name for path in evidence_directory.iterdir()} == {"1.jpg", "2.jpg"}
 
 
 @pytest.mark.parametrize("eight_count", [1, 2])
@@ -211,7 +224,7 @@ def test_submit_accepts_absent_category(tmp_path: Path, category: str) -> None:
 def test_long_category_has_no_maximum_length(tmp_path: Path) -> None:
     service, _ = create_pending_review_service(tmp_path)
     items = create_review_items()
-    items[0]["text"] = "字!?" * 10000
+    items[0]["text"] = "AB1" * 10000
     service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")], reviewed_items=items)
     assert service.get_record("cycle-1")["record"]["reviewed_lines"][0] == items[0]["text"]
 
@@ -283,7 +296,7 @@ def test_http_accepts_both_formats(tmp_path: Path, structured: bool) -> None:
     if structured:
         payload["reviewed_items"] = create_review_items()
     else:
-        payload["edited_text"] = " batch 2026 1016g \n292621\n12\n0\n"
+        payload["edited_text"] = "batch20261016g\n292621\n12\n0\n"
 
     # 使用真实路由提交复核请求。
     application = FastAPI()
@@ -323,7 +336,7 @@ def test_empty_review_replaces_ocr_and_clears_index(tmp_path: Path) -> None:
     service, _ = create_pending_review_service(tmp_path, eight_count=3)
     items = create_review_items()
     for item in items:
-        item["text"] = " "
+        item["text"] = ""
     service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")], reviewed_items=items)
 
     # 全部留空表示人工最终结果为空，不回退到原 OCR。
@@ -340,7 +353,7 @@ def test_blank_items_do_not_count_towards_category_limit(tmp_path: Path) -> None
     for category in (">8", "8", "3", "2"):
         items.append({
             "category": category,
-            "text": " ",
+            "text": "",
         })
     service.complete_review("cycle-1", None, [get_image_id(service, "1.jpg")], reviewed_items=items)
     assert len(service.get_record("cycle-1")["record"]["reviewed_items"]) == 13

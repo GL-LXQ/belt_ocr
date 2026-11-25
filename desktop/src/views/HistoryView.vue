@@ -104,10 +104,10 @@ const reviewAttempted = ref(false)
 const pending = computed(() => record.value && reviewStatus(record.value) === 'pending')
 const retainedCount = computed(() => selectedEvidenceImageIds.value.length)
 
-// 点击完成复核后再显示各输入项的错误。
+// 非法字符即时标红提示，位数要求在点击完成复核后统一校验。
 const reviewErrors = computed(() =>
-  draft.value && reviewAttempted.value
-    ? getReviewFieldErrors(draft.value)
+  draft.value
+    ? getReviewFieldErrors(draft.value, reviewAttempted.value)
     : { longText: '', eightTexts: [] as string[], threeText: '', twoText: '' },
 )
 
@@ -127,7 +127,7 @@ const reviewIsValid = computed(() => {
 const reviewSummary = computed(() => {
   const current = draft.value
   if (!current || !reviewAttempted.value) return ''
-  const filledCount = current.eightTexts.filter((text) => text.trim()).length
+  const filledCount = current.eightTexts.filter((text) => text !== '').length
   return filledCount > 10 ? '8位文字最多允许10条' : ''
 })
 
@@ -315,13 +315,15 @@ function handleRowClick(row: CycleRecord) {
   openRecordDetail(row.cycle_id)
 }
 
+const ALPHANUMERIC_PATTERN = /^[A-Za-z0-9]+$/
+
 /**
- * 检查一条复核文字的位数。
+ * 检查一条复核文字的字符范围与位数。
  * Args:
  *   value: 输入内容；label: 位数标签；lengthHint: 位数要求说明；isCorrectLength: 位数是否合格。
  * Returns:
- *   '' // 内容合格，不需要提示
- *   '' // 空输入项不提交
+ *   '' // 内容合格或空输入项，不需要提示
+ *   '2位文字仅支持英文字母和数字' // 含空格、符号或中文
  *   '2位文字需要最多 2 个字符' // 超过最大长度
  */
 function getReviewTextError(
@@ -329,33 +331,52 @@ function getReviewTextError(
   label: string,
   lengthHint: string,
   isCorrectLength: (length: number) => boolean,
+  includeLengthError: boolean,
 ) {
-  const text = value.replace(/\s/g, '').toUpperCase()
-  if (!text) return ''
-  return isCorrectLength(value.length) && isCorrectLength(text.length)
-    ? ''
-    : `${label}需要${lengthHint}`
+  if (value === '') return ''
+  if (!ALPHANUMERIC_PATTERN.test(value)) return `${label}仅支持英文字母和数字`
+  if (!includeLengthError) return ''
+  return isCorrectLength(value.length) ? '' : `${label}需要${lengthHint}`
 }
 
 /**
- * 按位数规则检查复核草稿的每个输入框。
- * Args: value: 当前周期的复核草稿。
+ * 按字符范围和位数规则检查复核草稿的每个输入框。
+ * Args: value: 当前周期的复核草稿；includeLengthError: 是否检查位数错误。
  * Returns:
  *   { longText: '', eightTexts: ['', ''], threeText: '', twoText: '' } // 全部合格，没有提示
  */
-function getReviewFieldErrors(value: ReviewDraft) {
+function getReviewFieldErrors(value: ReviewDraft, includeLengthError: boolean) {
   return {
-    longText: getReviewTextError(value.longText, '>8位文字', '超过 8 位', (length) => length > 8),
+    longText: getReviewTextError(
+      value.longText,
+      '>8位文字',
+      '超过 8 位',
+      (length) => length > 8,
+      includeLengthError,
+    ),
     eightTexts: value.eightTexts.map((text) =>
-      getReviewTextError(text, '8位文字', '最多 8 个字符', (length) => length <= 8),
+      getReviewTextError(
+        text,
+        '8位文字',
+        '最多 8 个字符',
+        (length) => length <= 8,
+        includeLengthError,
+      ),
     ),
     threeText: getReviewTextError(
       value.threeText,
       '3位文字',
       '最多 3 个字符',
       (length) => length <= 3,
+      includeLengthError,
     ),
-    twoText: getReviewTextError(value.twoText, '2位文字', '最多 2 个字符', (length) => length <= 2),
+    twoText: getReviewTextError(
+      value.twoText,
+      '2位文字',
+      '最多 2 个字符',
+      (length) => length <= 2,
+      includeLengthError,
+    ),
   }
 }
 
@@ -406,7 +427,7 @@ function buildReviewItems(value: ReviewDraft): ReviewItem[] {
     { category: '3', text: value.threeText },
     { category: '2', text: value.twoText },
   ]
-  return items.filter((item) => item.text.trim())
+  return items.filter((item) => item.text !== '')
 }
 
 // 整理已提交的文字、机器、复核、日期和匹配条件标签。
@@ -716,9 +737,9 @@ async function copyOcrText() {
           <ElAlert
             v-if="filterNotice"
             class="record-filter-notice"
-            type="info"
+            type="error"
             :closable="false"
-            role="status"
+            role="alert"
           >
             {{ filterNotice }}
           </ElAlert>

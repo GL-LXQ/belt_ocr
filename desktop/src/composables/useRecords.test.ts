@@ -158,12 +158,11 @@ describe('历史组合查询参数', () => {
     ['8', '292621', 'exact'],
     ['3', '12', 'exact'],
     ['2', '0', 'exact'],
-    ['8', '1234 5678', 'exact'],
-    ['3', '8\t3\n2', 'exact'],
-    ['2', 'A\u0085B', 'exact'],
-    ['long', 'BATCH 2026', 'exact'],
+    ['8', '12345678', 'exact'],
+    ['3', '832', 'exact'],
+    ['2', 'aB', 'exact'],
+    ['long', 'BATCH2026', 'exact'],
     ['long', 'AB', 'contains'],
-    ['3', '😀AB', 'exact'],
   ] as const)('接受 %s 位的 %s 使用 %s 查询', async (length, text, mode) => {
     records.filters.value.text_match_mode = mode
     records.filters.value.additional_text_conditions = [{ length, text }]
@@ -182,10 +181,33 @@ describe('历史组合查询参数', () => {
     expect(requests.at(-1)!.searchParams.get('text_query')).toBe(text)
   })
 
-  it('忽略所有空白追加条件，主位数仍可单独提交', async () => {
-    records.filters.value.text_query = '\t\u0085 '
+  it.each([' ', '1234 5678', '8\t3', '4226152-E', '2449/8/', '中文', '😀AB'])(
+    '拒绝包含空格或非字母数字的查询文字 %s，保留草稿并不发请求',
+    async (invalidText) => {
+      const requestCount = requests.length
+
+      // 主搜索框拒绝非法字符。
+      records.filters.value.text_query = invalidText
+      records.filters.value.additional_text_conditions = []
+      await records.search()
+      expect(requests).toHaveLength(requestCount)
+      expect(records.filterNotice.value).toBe('搜索文字仅支持英文字母和数字。')
+      expect(records.filters.value.text_query).toBe(invalidText)
+
+      // 追加文字条件同样拒绝非法字符。
+      records.filters.value.text_query = ''
+      records.filters.value.additional_text_conditions = [{ length: '8', text: invalidText }]
+      await records.search()
+      expect(requests).toHaveLength(requestCount)
+      expect(records.filterNotice.value).toBe('8 位文字仅支持英文字母和数字。')
+      expect(records.filters.value.additional_text_conditions[0]!.text).toBe(invalidText)
+    },
+  )
+
+  it('忽略空字符串追加条件，主位数仍可单独提交', async () => {
+    records.filters.value.text_query = ''
     records.filters.value.text_length = '8'
-    records.filters.value.additional_text_conditions = [{ length: '3', text: '\n \u001c\u3000' }]
+    records.filters.value.additional_text_conditions = [{ length: '3', text: '' }]
     await records.search()
     expect(Object.fromEntries(requests.at(-1)!.searchParams)).toEqual({
       text_match_mode: 'contains',

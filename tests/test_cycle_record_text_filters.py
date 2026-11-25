@@ -200,8 +200,8 @@ def test_records_route_passes_json_conditions_to_service(tmp_path: Path) -> None
     application.state.cycle_record_service = service
     application.include_router(create_cycle_record_router())
     conditions_json = json.dumps([
-        {"length": "3", "text": " 83 2 "},
-        {"length": "long", "text": " batch "},
+        {"length": "3", "text": "832"},
+        {"length": "long", "text": "batch"},
     ])
 
     # 通过 HTTP 查询参数传入 JSON，并保留真实的服务处理过程。
@@ -317,20 +317,33 @@ def test_multiple_text_conditions_use_reviewed_lines(tmp_path: Path) -> None:
     assert [record["cycle_id"] for record in exact_page["records"]] == ["cycle-combination-three"]
 
 
-def test_service_normalizes_conditions_and_ignores_blank_text(tmp_path: Path) -> None:
+def test_service_normalizes_conditions_and_ignores_empty_text(tmp_path: Path) -> None:
     repository = create_combination_repository(tmp_path)
     service = CycleRecordService(repository)
 
     result = service.list_records(
         text_length="8",
         additional_text_conditions=json.dumps([
-            {"length": "3", "text": " 83 2 "},
-            {"length": "long", "text": "  batch  "},
-            {"length": "2", "text": "   "},
+            {"length": "3", "text": "832"},
+            {"length": "long", "text": "batch"},
+            {"length": "2", "text": ""},
         ]),
     )
 
     assert [record["cycle_id"] for record in result["records"]] == ["cycle-combination-one"]
+
+
+@pytest.mark.parametrize("invalid_text", [" ", " 832", "83 2", "4226152-E", "2449/8/", "中文", "A!B"])
+def test_service_rejects_non_alphanumeric_search_queries(tmp_path: Path, invalid_text: str) -> None:
+    service = CycleRecordService(create_combination_repository(tmp_path))
+
+    # 主查询框和附加文字条件均拒绝空格、符号和中文。
+    with pytest.raises(ValidationError, match="搜索文字仅支持英文字母和数字"):
+        service.list_records(text_query=invalid_text)
+    with pytest.raises(ValidationError, match="3位文字仅支持英文字母和数字"):
+        service.list_records(
+            additional_text_conditions=json.dumps([{"length": "3", "text": invalid_text}]),
+        )
 
 
 @pytest.mark.parametrize(

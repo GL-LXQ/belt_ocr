@@ -36,6 +36,11 @@ const emit = defineEmits<{
 // 下拉框使用明确的“全部”选项，提交查询时仍传递空字符串。
 const ALL_FILTER_OPTION = '__all__'
 const additionalLengthOptions = textLengthOptions
+const ALPHANUMERIC_PATTERN = /^[A-Za-z0-9]+$/
+
+function isInvalidSearchText(text: string): boolean {
+  return text !== '' && !ALPHANUMERIC_PATTERN.test(text)
+}
 
 const statusSegments = [
   { value: '', label: '全部', tone: 'all' },
@@ -196,6 +201,8 @@ function getTextLengthLabel(length: AdditionalTextLength) {
         <ElFormItem class="history-search-item search-field">
           <ElInput
             :model-value="modelValue.text_query"
+            :class="{ 'search-input-invalid': isInvalidSearchText(modelValue.text_query) }"
+            :aria-invalid="isInvalidSearchText(modelValue.text_query)"
             :prefix-icon="Search"
             clearable
             placeholder="搜索识别文字"
@@ -320,6 +327,8 @@ function getTextLengthLabel(length: AdditionalTextLength) {
             >
             <ElInput
               :model-value="condition.text"
+              :class="{ 'search-input-invalid': isInvalidSearchText(condition.text) }"
+              :aria-invalid="isInvalidSearchText(condition.text)"
               :aria-label="`${getTextLengthLabel(condition.length)}文字`"
               :placeholder="`输入 ${getTextLengthLabel(condition.length)}文字`"
               @update:model-value="updateAdditionalText(index, $event)"
@@ -502,5 +511,13 @@ function getTextLengthLabel(length: AdditionalTextLength) {
 
 .history-additional-inline .additional-text-toolbar {
   min-height: 32px;
+}
+
+.history-search-item :deep(.search-input-invalid .el-input__wrapper),
+.history-additional-inline
+  .additional-text-condition
+  :deep(.search-input-invalid .el-input__wrapper) {
+  border-color: var(--el-color-danger);
+  box-shadow: 0 0 0 2px var(--el-color-danger-light-8);
 }
 </style>

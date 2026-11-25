@@ -221,4 +221,28 @@ describe('Element Plus 记录筛选', () => {
     await wrapper.setProps({ loading: false })
     expect(wrapper.get('button[type="submit"]').attributes('disabled')).toBeUndefined()
   })
+
+  it('搜索框与追加输入框含空格或非字母数字时标红，恢复合法字符后清除标记', async () => {
+    await wrapper.setProps({
+      modelValue: {
+        ...emptyFilters(),
+        text_query: '4226152-E',
+        additional_text_conditions: [{ length: '3', text: '0 1' }],
+      },
+    })
+    expect(wrapper.get('input[aria-label="搜索识别文字"]').attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get('input[aria-label="3 位文字"]').attributes('aria-invalid')).toBe('true')
+    expect(wrapper.findAll('.search-input-invalid')).toHaveLength(2)
+
+    await wrapper.setProps({
+      modelValue: {
+        ...emptyFilters(),
+        text_query: '4226152E',
+        additional_text_conditions: [{ length: '3', text: '001' }],
+      },
+    })
+    expect(wrapper.get('input[aria-label="搜索识别文字"]').attributes('aria-invalid')).toBe('false')
+    expect(wrapper.get('input[aria-label="3 位文字"]').attributes('aria-invalid')).toBe('false')
+    expect(wrapper.findAll('.search-input-invalid')).toHaveLength(0)
+  })
 })
