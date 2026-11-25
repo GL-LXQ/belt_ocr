@@ -2340,7 +2340,7 @@ class MachineRuntime:
         if ocr_result.review_reason is not None:
             review_reasons.append(ocr_result.review_reason)
         if final_frequency is None:
-            review_reasons.append("没有找到最终频率，请人工复核。")
+            review_reasons.append("缺少频率")
         needs_review = bool(review_reasons)
         review_reason = "；".join(review_reasons) if review_reasons else None
 

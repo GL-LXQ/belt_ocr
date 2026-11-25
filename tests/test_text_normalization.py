@@ -63,7 +63,7 @@ def test_empty_normalized_text_does_not_enter_candidate_statistics():
     result = recognizer.generate_final_text_and_images(frame_results, (frame,))
 
     assert result[0] == ()
-    assert result[3] == "没有可靠的长文本；没有可靠的 3 位文字；没有可靠的 2 位文字；没有可靠的 8 位文字"
+    assert result[3] == "未识别出有效文字"
 
 
 @pytest.mark.parametrize("character_length", [9, 16, 18, 20, 22])
@@ -96,7 +96,7 @@ def test_eight_characters_are_not_long_text():
     result = recognizer.generate_final_text_and_images(frame_results, (frame,))
 
     assert result[0] == ("1234567A",)
-    assert result[3] == "没有可靠的长文本；没有可靠的 3 位文字；没有可靠的 2 位文字"
+    assert result[3] == "缺少 >8位、3位、2位"
 
 
 def test_long_text_filters_low_confidence_before_voting():
@@ -188,4 +188,4 @@ def test_no_reliable_long_text_requests_manual_review():
     result = recognizer.generate_final_text_and_images(frame_results, (frame,))
 
     assert result[0] == ()
-    assert result[3] == "没有可靠的长文本；没有可靠的 3 位文字；没有可靠的 2 位文字；没有可靠的 8 位文字"
+    assert result[3] == "未识别出有效文字"

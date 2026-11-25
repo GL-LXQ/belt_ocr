@@ -181,7 +181,7 @@ def recognize_unknown_orientation(recognizer, frames, synchronize=None):
             {
                 "image_path": None,
                 "blocks": [],
-                "review_reason": "无法确定文字方向。",
+                "review_reason": "无法确定文字方向",
             }
             for image in images
         ]
@@ -208,7 +208,7 @@ def test_unknown_orientation_skips_text_selection_and_keeps_all_frames(
     assert result.recognized_confidences == ()
     assert result.selected_frames == ()
     assert result.line_frame_ids == ()
-    assert result.review_reason == "无法确定文字方向。"
+    assert result.review_reason == "无法确定文字方向"
     assert result.review_frames is frames
     select_text.assert_not_called()
 
@@ -219,19 +219,19 @@ def test_unknown_orientation_skips_text_selection_and_keeps_all_frames(
     "invalid_results, expected_error",
     [
         (
-            [{"blocks": [], "review_reason": "无法确定文字方向。"}],
+            [{"blocks": [], "review_reason": "无法确定文字方向"}],
             "模型识别结果数量与图片数量不一致",
         ),
         (
             [
-                {"review_reason": "无法确定文字方向。"},
+                {"review_reason": "无法确定文字方向"},
                 {"blocks": []},
             ],
             "模型单图结果缺少 blocks 列表",
         ),
         (
             [
-                {"blocks": [], "review_reason": "无法确定文字方向。"},
+                {"blocks": [], "review_reason": "无法确定文字方向"},
                 {"blocks": [{"lines": [{"confidence": 0.9}]}]},
             ],
             "模型文字行缺少 text 字符串",
@@ -274,7 +274,7 @@ async def test_unknown_orientation_preserves_all_evidence_and_commits_review(
     # 数据库保留空文字、准确复核原因和正常频率。
     assert json.loads(record["recognized_lines"]) == []
     assert record["needs_review"] == 1
-    assert record["review_reason"] == "无法确定文字方向。"
+    assert record["review_reason"] == "无法确定文字方向"
     assert record["final_frequency_hz"] == 50.0
     assert context.cycle.state == CycleState.COMMITTED
 
@@ -328,7 +328,7 @@ def test_column_tie_preserves_other_columns_and_existing_missing_category_review
     # 两张图均提供有效证据，仅缺少 2 位候选。
     assert result.recognized_lines == ("ABCDEFGHI", "1234567A", "1234568B", "001")
     assert result.selected_frames == (frames[1], frames[2])
-    assert result.review_reason == "没有可靠的 2 位文字"
+    assert result.review_reason == "缺少 2位"
     assert result.review_frames is frames
 
 
@@ -370,7 +370,7 @@ async def test_tied_text_votes_preserve_partial_results_and_all_original_evidenc
     # 复核记录保留已选文字及稳定的并列原因。
     assert json.loads(record["recognized_lines"]) == ["ABCDEFGHI", "1234567A", "14"]
     assert record["needs_review"] == 1
-    assert record["review_reason"] == "3 位文字存在冲突，最高票数并列：001（1 票）、007（1 票），无法确定最终结果。"
+    assert record["review_reason"] == "3位冲突（001/007，各1票）"
     assert context.cycle.state == CycleState.COMMITTED
     assert review_runtime.failures == []
 
@@ -445,7 +445,7 @@ async def test_eight_character_sources_survive_result_and_evidence_storage(
     assert result.selected_frames == (frames[2], frames[1])
     assert result.review_frames == (frames if has_tied_votes else ())
     expected_reason = (
-        "3 位文字存在冲突，最高票数并列：001（1 票）、007（1 票），无法确定最终结果。"
+        "3位冲突（001/007，各1票）"
         if has_tied_votes else None
     )
     assert result.review_reason == expected_reason
@@ -520,7 +520,7 @@ async def test_parallel_machine_cycles_keep_review_results_and_evidence_isolated
         record = repository.get_record(cycle_id)
         assert record["machine_id"] == machine.machine_config.machine_id
         assert json.loads(record["recognized_lines"]) == []
-        assert record["review_reason"] == "无法确定文字方向。"
+        assert record["review_reason"] == "无法确定文字方向"
         directory = Path(record["evidence_directory"])
         assert directory.parts[-2:] == (machine.machine_config.machine_id, cycle_id)
         for frame in frames:
@@ -580,7 +580,108 @@ async def test_model_failure_and_no_qualified_images_keep_existing_behavior(
         assert context.ocr_result_pending is False
     else:
         assert event.event_type == EventType.OCR_COMPLETED
-        assert event.payload.review_reason == "初筛后没有合格图片"
+        assert event.payload.review_reason == "初筛无合格图片"
         assert event.payload.review_frames is frames
         worker.recognize_prepared_images.assert_not_called()
+    assert review_runtime.failures == []
+
+
+@pytest.mark.parametrize(
+    "image_results, expected_reason",
+    [
+        (
+            [
+                {"blocks": []},
+                {"blocks": []},
+            ],
+            "未识别出有效文字",
+        ),
+        (
+            [
+                {"blocks": [{"lines": [create_ocr_line("ABCDEFGHI", 0.95, 0)]}]},
+                {"blocks": [{"lines": [create_ocr_line("BCDEFGHIJ", 0.95, 0)]}]},
+            ],
+            "缺少 8位、3位、2位；>8位冲突（ABCDEFGHI/BCDEFGHIJ，各1票）",
+        ),
+    ],
+    ids=["all_missing", "missing_and_conflict_without_final_text"],
+)
+def test_empty_final_text_review_reason_does_not_append_redundant_text(
+    recognizer,
+    image_results,
+    expected_reason,
+):
+    # 通过正式识别入口处理最终文字为空的全缺与混合冲突场景。
+    frames = create_cycle_frames("1", "cycle-empty-final")
+    worker = SimpleNamespace(recognize_prepared_images=Mock(return_value=image_results))
+    result = recognizer.recognize_qualified_frames(
+        worker,
+        "cycle-empty-final",
+        frames,
+        prepare_selection(frames),
+    )
+
+    # 保持所有原始帧复核，且复核原因不再拼接冗余的“没有最终文字”。
+    assert result.recognized_lines == ()
+    assert result.review_frames is frames
+    assert result.review_reason == expected_reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "image_results, expected_reason",
+    [
+        (
+            [
+                {"blocks": []},
+                {"blocks": []},
+            ],
+            "未识别出有效文字；缺少频率",
+        ),
+        (
+            [
+                {
+                    "blocks": [{"lines": [
+                        create_ocr_line("ABCDEFGHI", 0.95, 0),
+                        create_ocr_line("1234567A", 0.95, 60),
+                        create_ocr_line("001", 0.95, 120),
+                    ]}],
+                },
+                {
+                    "blocks": [{"lines": [create_ocr_line("007", 0.95, 120)]}],
+                },
+            ],
+            "缺少 2位；3位冲突（001/007，各1票）；缺少频率",
+        ),
+    ],
+    ids=["all_missing_and_no_freq", "partial_missing_conflict_and_no_freq"],
+)
+async def test_runtime_combines_ocr_and_missing_frequency_review_reasons(
+    recognizer,
+    review_runtime,
+    image_results,
+    expected_reason,
+):
+    # 构造带真实 OCR 复核结果且缺少最终频率的已关闭周期。
+    machine = review_runtime.create_machine("1")
+    frames = create_cycle_frames("1", "cycle-combined")
+    worker = SimpleNamespace(recognize_prepared_images=Mock(return_value=image_results))
+    result = recognizer.recognize_qualified_frames(
+        worker,
+        "cycle-combined",
+        frames,
+        prepare_selection(frames),
+    )
+    context = create_closed_cycle(machine, "cycle-combined", result)
+    context.cycle.final_frequency = None
+    context.cycle.measurement_frequencies.clear()
+    context.cycle.frequency_state = FrequencyState.FAILED
+
+    # 保存周期记录并核对合并后的复核原因顺序与格式。
+    await machine.try_finalize_cycle_result(context.cycle)
+    await context.result_storage_task
+    await asyncio.sleep(0)
+    record = CycleRecordRepo(review_runtime.configuration.database_path).get_record("cycle-combined")
+    assert record["needs_review"] == 1
+    assert record["review_reason"] == expected_reason
     assert review_runtime.failures == []

@@ -448,7 +448,7 @@ async def test_cycle_debug_report_written_when_all_frames_filtered(tmp_path):
         assert report["funnel"]["captured"] == 2
         assert report["funnel"]["discarded_no_text"] == 2
         assert report["funnel"]["entered_ocr"] == 0
-        assert report["ocr_final"]["review_reason"] == "初筛后没有合格图片"
+        assert report["ocr_final"]["review_reason"] == "初筛无合格图片"
     finally:
         worker.close()
         writer.close()
@@ -846,7 +846,7 @@ async def test_cycle_debug_report_preserves_orientation_unknown_detection_and_fr
             {
                 "image_path": None,
                 "blocks": [],
-                "review_reason": "无法确定文字方向。",
+                "review_reason": "无法确定文字方向",
             }
             for _ in images
         ]

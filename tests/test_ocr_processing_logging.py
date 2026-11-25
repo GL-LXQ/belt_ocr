@@ -165,7 +165,7 @@ def test_no_qualified_frames_keep_all_original_frames_for_review(monkeypatch):
     result = recognizer.create_no_qualified_frames_result(frames)
 
     assert result.review_frames == frames
-    assert result.review_reason == "初筛后没有合格图片"
+    assert result.review_reason == "初筛无合格图片"
 
 
 def test_ocr_submission_keeps_selected_frame_order_and_identity(monkeypatch):

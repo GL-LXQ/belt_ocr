@@ -460,7 +460,7 @@ async def run_cycle_simulation(scenario: str, *, input_is_roi: bool = False) -> 
         if expected_review:
             if record["review_reason"] != ocr_review_reason:
                 raise RuntimeError("历史复核原因与真实 OCR 结果不一致")
-            if "没有找到最终频率" in record["review_reason"]:
+            if "缺少频率" in record["review_reason"]:
                 raise RuntimeError("历史复核原因错误地包含缺少频率")
         elif not record["recognized_lines"]:
             raise RuntimeError("正常记录缺少最终 OCR 文字")

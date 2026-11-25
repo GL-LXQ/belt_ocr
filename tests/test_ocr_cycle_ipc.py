@@ -610,7 +610,7 @@ def test_engine_cycle_preserves_coordinates_and_business_failure_boundary(failur
                 {
                     "image_path": None,
                     "blocks": [],
-                    "review_reason": "无法确定文字方向。",
+                    "review_reason": "无法确定文字方向",
                 }
             ] * 2
         else:

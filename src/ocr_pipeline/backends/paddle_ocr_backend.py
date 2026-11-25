@@ -774,7 +774,7 @@ class PaddleOCRBackend:
             if diagnostic_callback is not None:
                 diagnostic_callback({"stage": "orientation", **orientation_report})
             if direction is None:
-                raise TextOrientationUnknownError("无法确定文字方向。")
+                raise TextOrientationUnknownError("无法确定文字方向")
 
             # 按各批裁剪计划矫正方向，再执行第二次 DET。
             failure_stage = "第二次 DET"

@@ -297,7 +297,7 @@ class BeltOCREngine:
                 {
                     "image_path": None,
                     "blocks": [],
-                    "review_reason": "无法确定文字方向。",
+                    "review_reason": "无法确定文字方向",
                 }
                 for image, metadata in preprocessed_images
             ]

@@ -293,7 +293,7 @@ def test_unknown_direction_saves_first_pass_only(debug_cycle):
     assert len(debug_cycle.models.detection_calls) == 1
     assert not debug_cycle.models.recognition_calls
     result = read_result(debug_cycle.output_directory, 1)
-    assert result["ocr"]["review_reason"] == "无法确定文字方向。"
+    assert result["ocr"]["review_reason"] == "无法确定文字方向"
     assert result["ocr"]["two_stage_det"]["second"]["status"] == "not_started"
     assert result["ocr"]["orientation"]["candidates"][0]["reason"] == "有效文字组不足两个"
     directory = debug_cycle.output_directory / "image_001_001"

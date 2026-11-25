@@ -76,20 +76,17 @@ def test_single_qualified_vote_is_selected(text):
 
 
 @pytest.mark.parametrize(
-    "category, first_text, second_text",
-    [(">8 位", "ABCDEFGHI", "BCDEFGHIJ"), ("3 位", "001", "007"), ("2 位", "14", "19")],
+    "category_label, first_text, second_text",
+    [(">8位", "ABCDEFGHI", "BCDEFGHIJ"), ("3位", "001", "007"), ("2位", "14", "19")],
 )
-def test_tied_votes_require_review_regardless_of_confidence(category, first_text, second_text):
+def test_tied_votes_require_review_regardless_of_confidence(category_label, first_text, second_text):
     result, frames = select_text([[(second_text, 0.99), (first_text, 0.95)]])
 
     assert result[0] == ()
     assert result[1] == ()
     assert result[2] == ()
     assert result[4] == ()
-    assert (
-        f"{category}文字存在冲突，最高票数并列："
-        f"{first_text}（1 票）、{second_text}（1 票），无法确定最终结果。"
-    ) in result[3]
+    assert f"{category_label}冲突（{first_text}/{second_text}，各1票）" in result[3]
 
 
 @pytest.mark.parametrize("reverse_order", [False, True])
@@ -99,10 +96,7 @@ def test_review_lists_only_highest_ties_in_stable_order(reverse_order):
     result, frames = select_text([list(reversed(lines)) if reverse_order else lines])
 
     assert result[0] == ()
-    assert (
-        "3 位文字存在冲突，最高票数并列："
-        "001（2 票）、007（2 票）、011（2 票），无法确定最终结果。"
-    ) in result[3]
+    assert result[3] == "缺少 >8位、8位、2位；3位冲突（001/007/011，各2票）"
     assert "099" not in result[3]
 
 
@@ -117,16 +111,13 @@ def test_confidence_threshold_includes_exactly_point_nine(accepted, rejected):
     assert result[4] == (0.9,)
 
 
-@pytest.mark.parametrize(
-    "text, reason",
-    [("ABCDEFGHI", "没有可靠的长文本"), ("001", "3 位文字最高置信度不足"), ("14", "2 位文字最高置信度不足")],
-)
-def test_no_qualified_votes_keeps_existing_review_reason(text, reason):
+@pytest.mark.parametrize("text", ["ABCDEFGHI", "001", "14"])
+def test_no_qualified_votes_summarizes_all_missing_categories(text):
     result, frames = select_text([[(text, 0.89999), (text, 0.8)]])
 
     assert result[0] == ()
     assert result[1] == ()
-    assert reason in result[3]
+    assert result[3] == "未识别出有效文字"
 
 
 def test_damaged_lines_cannot_break_full_text_vote_ties():
@@ -138,8 +129,12 @@ def test_damaged_lines_cannot_break_full_text_vote_ties():
     ]])
 
     assert result[0] == ()
-    for candidates in ("ABCDEFGHI（1 票）、ABCDXXXXX（1 票）", "001（1 票）、007（1 票）", "14（1 票）、19（1 票）"):
-        assert candidates in result[3]
+    assert result[3] == (
+        "缺少 8位；"
+        ">8位冲突（ABCDEFGHI/ABCDXXXXX，各1票）；"
+        "3位冲突（001/007，各1票）；"
+        "2位冲突（14/19，各1票）"
+    )
 
 
 def test_winner_confidence_and_actual_source_stay_aligned_and_images_are_deduplicated():
@@ -167,10 +162,10 @@ def test_tied_category_preserves_other_categories_and_their_evidence():
     assert result[4] == (0.95, 0.9, 0.9)
     assert result[2] == (("frame-1",), ("frame-1",), ("frame-2",))
     assert result[1] == frames
-    assert result[3] == "3 位文字存在冲突，最高票数并列：001（1 票）、007（1 票），无法确定最终结果。"
+    assert result[3] == "3位冲突（001/007，各1票）"
 
 
-def test_multiple_conflicts_follow_existing_reason_merge_order():
+def test_multiple_conflicts_follow_display_order():
     result, frames = select_text([[
         ("BCDEFGHIJ", 0.95), ("ABCDEFGHI", 0.96), ("007", 0.95), ("001", 0.96),
         ("19", 0.95), ("14", 0.96), ("1234567A", 0.9),
@@ -178,9 +173,9 @@ def test_multiple_conflicts_follow_existing_reason_merge_order():
 
     assert result[0] == ("1234567A",)
     assert result[3].split("；") == [
-        ">8 位文字存在冲突，最高票数并列：ABCDEFGHI（1 票）、BCDEFGHIJ（1 票），无法确定最终结果。",
-        "3 位文字存在冲突，最高票数并列：001（1 票）、007（1 票），无法确定最终结果。",
-        "2 位文字存在冲突，最高票数并列：14（1 票）、19（1 票），无法确定最终结果。",
+        ">8位冲突（ABCDEFGHI/BCDEFGHIJ，各1票）",
+        "3位冲突（001/007，各1票）",
+        "2位冲突（14/19，各1票）",
     ]
 
 
@@ -198,9 +193,7 @@ def test_invalid_lengths_and_non_numeric_short_text_are_excluded():
     ]])
 
     assert result[0] == ()
-    assert "没有格式正确的 3 位文字" in result[3]
-    assert "没有格式正确的 2 位文字" in result[3]
-    assert "没有可靠的 8 位文字" in result[3]
+    assert result[3] == "未识别出有效文字"
 
 
 def test_eight_character_winners_keep_nonconsecutive_numbers_and_actual_evidence():
@@ -285,7 +278,7 @@ def test_eight_character_ranking_at_six_result_limit(
     )
     assert result[2] == (("frame-1",),) * 6
     assert result[1] == frames
-    assert "8 位" not in result[3]
+    assert result[3] == "缺少 >8位、3位、2位"
 
 
 @pytest.mark.parametrize("candidate_count", [0, 1, 5, 6, 7])
@@ -302,7 +295,7 @@ def test_eight_character_count_limit_preserves_review_behavior(candidate_count):
     assert result[4] == (0.96, *((0.95,) * selected_count), 0.97, 0.98)
     assert result[2] == (("frame-1",),) * (selected_count + 3)
     assert result[1] == frames
-    assert result[3] == ("没有可靠的 8 位文字" if candidate_count == 0 else None)
+    assert result[3] == ("缺少 8位" if candidate_count == 0 else None)
 
 
 @pytest.mark.parametrize(
@@ -338,7 +331,7 @@ def test_eight_character_evidence_ties_keep_first_source_and_frame_order():
     assert result[1] == (frames[1], frames[0])
 
 
-def test_review_reasons_keep_category_order_after_shared_filtering():
+def test_review_reasons_keep_missing_first_then_conflict_in_display_order():
     # 长文字进入投票后并列，其他类别在统一过滤阶段即缺少可靠候选。
     result, frames = select_text([[
         ("ABCDEFGHI", 0.95), ("BCDEFGHIJ", 0.95), ("001", 0.89999),
@@ -346,12 +339,7 @@ def test_review_reasons_keep_category_order_after_shared_filtering():
     ]])
 
     assert result[0] == ()
-    assert result[3].split("；") == [
-        ">8 位文字存在冲突，最高票数并列：ABCDEFGHI（1 票）、BCDEFGHIJ（1 票），无法确定最终结果。",
-        "3 位文字最高置信度不足",
-        "没有格式正确的 2 位文字",
-        "没有可靠的 8 位文字",
-    ]
+    assert result[3] == "缺少 8位、3位、2位；>8位冲突（ABCDEFGHI/BCDEFGHIJ，各1票）"
 
 
 @pytest.mark.parametrize("bridge", [("001", 0.89), ("AB", 0.99), ("0/01", 0.99)])

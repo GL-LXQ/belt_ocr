@@ -330,7 +330,7 @@ async def test_image_format_keeps_original_evidence_selection(
     captured_frames = selected_frames + additional_frames
 
     # 只在 OCR 待复核时选择全部采集帧。
-    review_reason = "无法确定文字方向。" if business_case == "ocr_review" else None
+    review_reason = "无法确定文字方向" if business_case == "ocr_review" else None
     context.cycle.ocr_result = replace(
         context.cycle.ocr_result,
         review_frames=captured_frames,
@@ -376,8 +376,8 @@ async def test_image_format_keeps_original_evidence_selection(
     # 成功保存的复核状态与数据库一致，结束日志位于资源释放节点。
     review_messages = {
         "normal": "人工复核：否",
-        "ocr_review": "人工复核：是，原因：无法确定文字方向。",
-        "frequency_missing": "人工复核：是，原因：没有找到最终频率，请人工复核。",
+        "ocr_review": "人工复核：是，原因：无法确定文字方向",
+        "frequency_missing": "人工复核：是，原因：缺少频率",
     }
     expected_events = (
         (logging.DEBUG, f"准备保存周期结果，证据：{len(saved_frames)}张"),

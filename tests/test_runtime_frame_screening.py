@@ -553,7 +553,7 @@ async def test_qualified_capture_timeout_handles_partial_filtered_and_empty_fram
                 assert runtime.recognized_inputs[context.cycle.cycle_id] == expected
             else:
                 assert context.cycle.cycle_id not in runtime.recognized_inputs
-                assert context.cycle.ocr_result.review_reason == "初筛后没有合格图片"
+                assert context.cycle.ocr_result.review_reason == "初筛无合格图片"
                 assert tuple(frame.camera_frame for frame in context.cycle.ocr_result.review_frames) == tuple(
                     original_frames
                 )
@@ -1207,7 +1207,7 @@ async def test_all_frames_filtered_keeps_original_review_order_without_ocr(
         assert runtime.recognized_inputs == {}
         assert result.recognized_lines == ()
         assert result.selected_frames == ()
-        assert result.review_reason == "初筛后没有合格图片"
+        assert result.review_reason == "初筛无合格图片"
         assert tuple(frame.camera_frame for frame in result.review_frames) == tuple(
             original_frames
         )

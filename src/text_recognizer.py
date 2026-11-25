@@ -57,6 +57,13 @@ TEXT_CATEGORY_ORDER = {
     "2 位": 4,
 }
 
+REVIEW_CATEGORY_LABELS = {
+    ">8 位": ">8位",
+    "8 位": "8位",
+    "3 位": "3位",
+    "2 位": "2位",
+}
+
 
 def normalize_text(text: str) -> str:
     """检查单行 REC 原文，合格后去除空白并转为大写。
@@ -544,7 +551,7 @@ class TextRecognizer:
             cycle_frames: 本轮整理后的全部周期帧。
 
         Returns:
-            OCRResult：全部原始周期帧进入人工复核，结果原因标记为“初筛后没有合格图片”。
+            OCRResult：全部原始周期帧进入人工复核，结果原因标记为“初筛无合格图片”。
         """
         # 将本轮全部周期帧留给人工复核。
         return OCRResult(
@@ -552,7 +559,7 @@ class TextRecognizer:
             selected_frames=(),
             line_frame_ids=(),
             review_frames=cycle_frames,
-            review_reason="初筛后没有合格图片",
+            review_reason="初筛无合格图片",
         )
 
     # OCR 识别和结果整理。
@@ -624,7 +631,7 @@ class TextRecognizer:
                         raise OCRProcessingError("模型文字行缺少 text 字符串")
 
         # 方向无法确定时，跳过文字终选并保留本周期全部原始图片。
-        direction_review_reason = "无法确定文字方向。"
+        direction_review_reason = "无法确定文字方向"
         if any(
             image_result.get("review_reason") == direction_review_reason
             for image_result in image_results
@@ -674,16 +681,12 @@ class TextRecognizer:
         # 没有选出最终文字时，将本轮全部周期帧留给人工复核。
         if not recognized_lines:
             logger.debug("本轮没有最终文字，人工复核 cycle_id=%s", cycle_id)
-            review_reason = (
-                f"{review_reason}；没有最终文字"
-                if review_reason else "没有最终文字"
-            )
             return OCRResult(
                 recognized_lines=(),
                 selected_frames=(),
                 line_frame_ids=(),
                 review_frames=cycle_frames,
-                review_reason=review_reason,
+                review_reason=review_reason or "未识别出有效文字",
             )
 
         # 返回最终文字及其证据，需要复核时保留全部原图。
@@ -1174,7 +1177,7 @@ class TextRecognizer:
                         ),
                     ),
                     (("capture-1",),),  # 与文字逐项对应的证据帧 ID
-                    "没有可靠的 3 位文字；没有可靠的 2 位文字；没有可靠的 8 位文字",  # 合并后的复核原因
+                    "缺少 8位、3位、2位",  # 合并后的复核原因
                     (0.95,),  # 与最终文字逐项对应的原始置信度
                 )
         """
@@ -1185,12 +1188,12 @@ class TextRecognizer:
         frames_by_id = {frame.frame_id: frame for frame in frames}
         cycle_id = frames[0].cycle_id if frames else None
 
-        # 按原有复核顺序准备四类候选及格式规则。
+        # 按展示顺序准备四类候选及格式规则。
         reliable_candidates_by_category: dict[str, list[dict]] = {
             ">8 位": [],
+            "8 位": [],
             "3 位": [],
             "2 位": [],
-            "8 位": [],
         }
         text_patterns = {
             "3 位": r"[0-9]{3}",
@@ -1198,10 +1201,7 @@ class TextRecognizer:
             "8 位": r"[0-9]{7}[A-Z]",
         }
 
-        # 记录各类文字通过长度、格式和置信度检查的情况。
-        categories_by_length = set()
-        categories_with_valid_format = set()
-        categories_with_qualified_lines = set()
+        # 准备周期调试容器，记录每帧文字行的筛选结果。
         per_frame_debug_lines: dict[str, list[dict]] | None = {} if ocr_debug is not None else None
         debug_entry_by_candidate: dict[int, dict] = {}
 
@@ -1237,12 +1237,10 @@ class TextRecognizer:
                 category = ">8 位" if character_length > 8 else f"{character_length} 位"
                 if debug_entry is not None:
                     debug_entry["category"] = category
-                categories_by_length.add(category)
                 if category in text_patterns and not re.fullmatch(text_patterns[category], recognized_text):
                     if debug_entry is not None:
                         debug_entry["status"] = "invalid_format"
                     continue
-                categories_with_valid_format.add(category)
 
                 # 检查识别置信度并应用配置门槛。
                 confidence = raw_confidence
@@ -1260,7 +1258,6 @@ class TextRecognizer:
                     continue
 
                 # 保存可参与归列的合格行和来源帧。
-                categories_with_qualified_lines.add(category)
                 candidate = {
                     "recognized_text": recognized_text,
                     "confidence": confidence,
@@ -1284,35 +1281,28 @@ class TextRecognizer:
                 if debug_entry is not None:
                     debug_entry["status"] = "adopted"
 
-        # 沿用原有复核文案，单图筛选后缺失的类别按没有可靠候选处理。
-        review_reasons_by_category: dict[str, str] = {}
-        for category, candidates in reliable_candidates_by_category.items():
-            if candidates:
-                continue
+        # 按固定展示顺序汇总缺失的文字类别。
+        missing_categories = [
+            REVIEW_CATEGORY_LABELS[category]
+            for category in TEXT_CATEGORY_ORDER
+            if not reliable_candidates_by_category[category]
+        ]
 
-            category_description = "长文本" if category == ">8 位" else f" {category}文字"
-            reason = f"没有可靠的{category_description}"
-            if category in ("3 位", "2 位") and category in categories_by_length:
-                if category not in categories_with_valid_format:
-                    reason = f"没有格式正确的 {category}文字"
-                elif category not in categories_with_qualified_lines:
-                    reason = f"{category}文字最高置信度不足"
-            review_reasons_by_category[category] = reason
-
-        # 长文本、3 位、2 位分别按完整内容投票，并列类别不生成结果。
+        # 长文本、3 位、2 位分别按完整内容投票，并列类别记录冲突原因。
         selected_candidates: list[dict] = []
+        conflict_reasons: list[str] = []
         for category in (">8 位", "3 位", "2 位"):
-            reliable_candidates = reliable_candidates_by_category.get(category, [])
+            reliable_candidates = reliable_candidates_by_category[category]
             if not reliable_candidates:
                 continue
             best_candidate, conflict_reason = self._select_text_by_votes(reliable_candidates, category)
             if conflict_reason is not None:
-                review_reasons_by_category[category] = conflict_reason
+                conflict_reasons.append(conflict_reason)
             else:
                 selected_candidates.append(best_candidate)
 
         # 8 位按完整编号计数，选取排名前 6 条并按编号升序排列。
-        reliable_eight_candidates = reliable_candidates_by_category.get("8 位", [])
+        reliable_eight_candidates = reliable_candidates_by_category["8 位"]
         if reliable_eight_candidates:
             eight_winners = self._select_eight_character_winners(
                 reliable_eight_candidates,
@@ -1357,12 +1347,13 @@ class TextRecognizer:
             frames_by_id[frame_id] for frame_id in selected_frame_ids
         )
 
-        # 按原有类别顺序合并复核原因并记录日志。
-        review_reasons = [
-            review_reasons_by_category[category]
-            for category in reliable_candidates_by_category
-            if category in review_reasons_by_category
-        ]
+        # 按缺失优先、冲突在后的顺序合并复核原因并记录日志。
+        review_reasons: list[str] = []
+        if len(missing_categories) == len(TEXT_CATEGORY_ORDER):
+            review_reasons.append("未识别出有效文字")
+        elif missing_categories:
+            review_reasons.append(f"缺少 {'、'.join(missing_categories)}")
+        review_reasons.extend(conflict_reasons)
         review_reason = "；".join(review_reasons) or None
         if review_reason:
             logger.debug("文字终选需要人工复核：%s", review_reason, extra={"cycle_id": cycle_id})
@@ -1463,10 +1454,11 @@ class TextRecognizer:
 
         # 最高票数并列时只列出并列内容，返回人工复核原因。
         if len(winning_texts) > 1:
-            tied_candidates = "、".join(f"{text}（{highest_vote_count} 票）" for text in winning_texts)
+            category_label = REVIEW_CATEGORY_LABELS[category]
+            tied_candidates = "/".join(winning_texts)
             return (
                 None,
-                f"{category}文字存在冲突，最高票数并列：{tied_candidates}，无法确定最终结果。",
+                f"{category_label}冲突（{tied_candidates}，各{highest_vote_count}票）",
             )
 
         # 获胜内容选择最高置信度的实际来源，同分时保留先出现的一行。

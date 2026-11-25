@@ -61,7 +61,7 @@ def test_yaml_threshold_controls_all_four_categories(tmp_path, minimum_confidenc
     result = recognizer.generate_final_text_and_images(frame_results, (frame,))
     assert result[0] == ()
     assert result[1] == ()
-    assert result[3] == "没有可靠的长文本；3 位文字最高置信度不足；2 位文字最高置信度不足；没有可靠的 8 位文字"
+    assert result[3] == "未识别出有效文字"
 
 
 def test_default_and_production_yaml_use_point_nine():
