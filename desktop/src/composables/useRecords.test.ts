@@ -182,8 +182,45 @@ describe('历史组合查询参数', () => {
     expect(requests.at(-1)!.searchParams.get('text_query')).toBe(text)
   })
 
-  it.each([' ', '1234 5678', '8\t3', '4226152-E', '2449/8/', '中文', '😀AB'])(
-    '拒绝包含空格或非字母数字的查询文字 %s，保留草稿并不发请求',
+  it('自动去除主搜索框和追加条件中的全部空白并按清洗后文字校验位数', async () => {
+    // 含首尾和中间空白的合法文字按清洗后长度校验并提交。
+    records.filters.value.text_length = '3'
+    records.filters.value.text_query = ' 8\t3 2 '
+    records.filters.value.additional_text_conditions = [
+      { length: 'long', text: ' VEGA X 6EPJ1152 ' },
+      { length: '2', text: '   ' },
+    ]
+    await records.search()
+    expect(records.filterNotice.value).toBe('')
+    expect(requests.at(-1)!.searchParams.get('text_query')).toBe('832')
+    expect(requests.at(-1)!.searchParams.get('additional_text_conditions')).toBe(
+      JSON.stringify([{ length: 'long', text: 'VEGAX6EPJ1152' }]),
+    )
+
+    // 纯空白视作未填文字条件，不触发跨月无字重查按钮。
+    records.filters.value.text_length = ''
+    records.filters.value.text_query = ' \t '
+    records.filters.value.additional_text_conditions = [{ length: '8', text: '  ' }]
+    await records.search()
+    expect(records.filterNotice.value).toBe('')
+    expect(requests.at(-1)!.searchParams.get('text_query')).toBeNull()
+    expect(requests.at(-1)!.searchParams.get('additional_text_conditions')).toBeNull()
+    records.data.value = { records: [], total: 0, total_pages: 1, page: 1, page_size: 20 }
+    expect(records.canSearchAllDates.value).toBe(false)
+
+    // 精确匹配 >8 位按去空白后的实际字符数拦截。
+    const requestCount = requests.length
+    records.filters.value.text_match_mode = 'exact'
+    records.filters.value.text_length = 'long'
+    records.filters.value.text_query = 'A B C D E'
+    records.filters.value.additional_text_conditions = []
+    await records.search()
+    expect(requests).toHaveLength(requestCount)
+    expect(records.filterNotice.value).toBe('>8 位文字精确匹配时，文字长度必须大于 8 位。')
+  })
+
+  it.each(['4226152-E', ' 4226152-E ', '2449/8/', '中文', '😀AB'])(
+    '拒绝包含非字母数字的查询文字 %s，保留草稿并不发请求',
     async (invalidText) => {
       const requestCount = requests.length
 

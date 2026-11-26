@@ -335,11 +335,58 @@ def test_service_normalizes_conditions_and_ignores_empty_text(tmp_path: Path) ->
     assert [record["cycle_id"] for record in result["records"]] == ["cycle-combination-one"]
 
 
-@pytest.mark.parametrize("invalid_text", [" ", " 832", "83 2", "4226152-E", "2449/8/", "中文", "A!B"])
+def test_service_strips_all_whitespace_in_search_queries(tmp_path: Path) -> None:
+    service = CycleRecordService(create_combination_repository(tmp_path))
+
+    # 主查询文字去除首尾和中间空白后匹配大小写无关结果。
+    main_result = service.list_records(text_query=" batch \t 2026 1016 ", text_length="long")
+    assert set(record["cycle_id"] for record in main_result["records"]) == {
+        "cycle-combination-one",
+        "cycle-combination-two",
+        "cycle-combination-four",
+    }
+
+    # 附加文字条件去除全部空白后生效，纯空白附加条件视为未填写。
+    combined_result = service.list_records(
+        text_query=" \t\n ",
+        additional_text_conditions=json.dumps([
+            {
+                "length": "8",
+                "text": " 2926 214c ",
+            },
+            {
+                "length": "3",
+                "text": " 8\t3 2 ",
+            },
+            {
+                "length": "2",
+                "text": "   ",
+            },
+        ]),
+    )
+    assert set(record["cycle_id"] for record in combined_result["records"]) == {
+        "cycle-combination-one",
+        "cycle-combination-three",
+    }
+
+    # 主查询和附加条件全为空白时视为不筛选文字。
+    unfiltered_result = service.list_records(
+        text_query=" \u3000 ",
+        additional_text_conditions=json.dumps([
+            {
+                "length": "3",
+                "text": "\t ",
+            },
+        ]),
+    )
+    assert len(unfiltered_result["records"]) == 4
+
+
+@pytest.mark.parametrize("invalid_text", ["4226152-E", " 4226152-E ", "2449/8/", "中文", "A!B"])
 def test_service_rejects_non_alphanumeric_search_queries(tmp_path: Path, invalid_text: str) -> None:
     service = CycleRecordService(create_combination_repository(tmp_path))
 
-    # 主查询框和附加文字条件均拒绝空格、符号和中文。
+    # 主查询框和附加文字条件去除空白后仍拒绝符号和中文。
     with pytest.raises(ValidationError, match="搜索文字仅支持英文字母和数字"):
         service.list_records(text_query=invalid_text)
     with pytest.raises(ValidationError, match="3位文字仅支持英文字母和数字"):

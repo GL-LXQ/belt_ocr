@@ -38,8 +38,10 @@ const ALL_FILTER_OPTION = '__all__'
 const additionalLengthOptions = textLengthOptions
 const ALPHANUMERIC_PATTERN = /^[A-Za-z0-9]+$/
 
+// 忽略全部空白后校验搜索文字仅包含英文字母和数字。
 function isInvalidSearchText(text: string): boolean {
-  return text !== '' && !ALPHANUMERIC_PATTERN.test(text)
+  const normalized = text.replace(/\s+/g, '')
+  return normalized !== '' && !ALPHANUMERIC_PATTERN.test(normalized)
 }
 
 const statusSegments = [

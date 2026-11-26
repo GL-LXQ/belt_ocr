@@ -15,6 +15,7 @@ from src.repo.sqlite_config import DATABASE_WRITE_LOCK
 
 
 ALPHANUMERIC_PATTERN = re.compile(r"^[A-Za-z0-9]+$")
+WHITESPACE_PATTERN = re.compile(r"\s+")
 
 
 def validate_alphanumeric_text(text: str, label: str) -> str:
@@ -30,6 +31,23 @@ def validate_alphanumeric_text(text: str, label: str) -> str:
     if not ALPHANUMERIC_PATTERN.fullmatch(text):
         raise ValidationError(f"{label}仅支持英文字母和数字。")
     return text.upper()
+
+
+def normalize_search_text(text: str, label: str) -> str | None:
+    """去除搜索文字中的全部空白，非空时校验仅含英文字母和数字并转为大写。
+
+    Args:
+        text: 原始搜索文字。
+        label: 报错提示使用的业务名称。
+
+    Returns:
+        标准化后的大写文字，去除空白后为空时返回 None。
+    """
+    # 移除首尾及中间的所有空白字符。
+    cleaned_text = WHITESPACE_PATTERN.sub("", text)
+    if cleaned_text == "":
+        return None
+    return validate_alphanumeric_text(cleaned_text, label)
 
 
 def validate_reviewed_line_lengths(reviewed_items: list[dict[str, str]]) -> None:
@@ -266,11 +284,8 @@ class CycleRecordService:
         if text_length not in (None, "long", 8, 3, 2):
             raise ValidationError("文字位数无效，请选择全部、>8 位、8 位、3 位或 2 位。")
 
-        # 校验查询文字仅包含英文字母和数字并转为大写。
-        if text_query is not None and text_query != "":
-            text_query = validate_alphanumeric_text(text_query, "搜索文字")
-        else:
-            text_query = None
+        # 去除查询文字中的全部空白，校验仅含英文字母和数字并转为大写。
+        text_query = normalize_search_text(text_query, "搜索文字") if text_query is not None else None
         additional_conditions = self.normalize_additional_text_conditions(additional_text_conditions, text_length)
 
         try:
@@ -365,11 +380,11 @@ class CycleRecordService:
             if length in seen_lengths or length == normalized_main_length:
                 raise ValidationError("附加文字条件不能重复使用同一文字位数。")
 
-            # 校验非空附加文字仅含英文字母和数字并转为大写。
+            # 去除附加文字中的全部空白，非空时校验仅含英文字母和数字并转为大写。
             seen_lengths.add(length)
-            if text != "":
-                label = ">8位" if length == "long" else f"{length}位"
-                normalized_text = validate_alphanumeric_text(text, f"{label}文字")
+            label = ">8位" if length == "long" else f"{length}位"
+            normalized_text = normalize_search_text(text, f"{label}文字")
+            if normalized_text is not None:
                 normalized_conditions.append((length, normalized_text))
         return normalized_conditions
 

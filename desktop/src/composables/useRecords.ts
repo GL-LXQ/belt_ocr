@@ -185,13 +185,17 @@ export function useRecords(
   )
 
   async function search() {
-    // 忽略完全为空的追加条件，含空格或符号的条目交由字符校验拦截。
+    // 去除主搜索框和附加条件中的全部空白，纯空白视作未填条件。
+    const normalizedTextQuery = filters.value.text_query.replace(/\s+/g, '')
     const filledAdditionalConditions = filters.value.additional_text_conditions
+      .map((condition) => ({
+        ...condition,
+        text: condition.text.replace(/\s+/g, ''),
+      }))
       .filter((condition) => condition.text !== '')
-      .map((condition) => ({ ...condition }))
 
     // 校验主查询文字和追加文字仅包含英文字母和数字。
-    if (filters.value.text_query !== '' && !ALPHANUMERIC_PATTERN.test(filters.value.text_query)) {
+    if (normalizedTextQuery !== '' && !ALPHANUMERIC_PATTERN.test(normalizedTextQuery)) {
       filterNotice.value = '搜索文字仅支持英文字母和数字。'
       return
     }
@@ -204,7 +208,7 @@ export function useRecords(
     }
 
     const textConditions = [
-      { length: filters.value.text_length, text: filters.value.text_query },
+      { length: filters.value.text_length, text: normalizedTextQuery },
       ...filledAdditionalConditions,
     ]
 
@@ -228,7 +232,7 @@ export function useRecords(
     filterNotice.value = ''
     applied.value = {
       ...filters.value,
-      text_query: filters.value.text_query,
+      text_query: normalizedTextQuery,
       additional_text_conditions: filledAdditionalConditions,
     }
     await load(1)

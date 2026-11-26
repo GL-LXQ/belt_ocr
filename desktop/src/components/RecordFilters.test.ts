@@ -222,12 +222,12 @@ describe('Element Plus 记录筛选', () => {
     expect(wrapper.get('button[type="submit"]').attributes('disabled')).toBeUndefined()
   })
 
-  it('搜索框与追加输入框含空格或非字母数字时标红，恢复合法字符后清除标记', async () => {
+  it('搜索框与追加输入框含非字母数字时标红，空格和纯空白不标红', async () => {
     await wrapper.setProps({
       modelValue: {
         ...emptyFilters(),
         text_query: '4226152-E',
-        additional_text_conditions: [{ length: '3', text: '0 1' }],
+        additional_text_conditions: [{ length: '3', text: '中1' }],
       },
     })
     expect(wrapper.get('input[aria-label="搜索识别文字"]').attributes('aria-invalid')).toBe('true')
@@ -237,12 +237,16 @@ describe('Element Plus 记录筛选', () => {
     await wrapper.setProps({
       modelValue: {
         ...emptyFilters(),
-        text_query: '4226152E',
-        additional_text_conditions: [{ length: '3', text: '001' }],
+        text_query: ' VEGA X 6EPJ 1152 ',
+        additional_text_conditions: [
+          { length: '3', text: ' 0 0 1 ' },
+          { length: '2', text: '   ' },
+        ],
       },
     })
     expect(wrapper.get('input[aria-label="搜索识别文字"]').attributes('aria-invalid')).toBe('false')
     expect(wrapper.get('input[aria-label="3 位文字"]').attributes('aria-invalid')).toBe('false')
+    expect(wrapper.get('input[aria-label="2 位文字"]').attributes('aria-invalid')).toBe('false')
     expect(wrapper.findAll('.search-input-invalid')).toHaveLength(0)
   })
 })
