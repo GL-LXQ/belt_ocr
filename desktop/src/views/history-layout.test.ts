@@ -325,7 +325,7 @@ describe('历史页布局还原', () => {
     expect(body.get('.history-detail-duration').text()).toBe('5.0s')
     // 状态标签在仪器抬头条内，复核原因在通栏醒目警告条中独立强调。
     expect(dialog.get('.history-detail-status').text()).toBe('待复核')
-    expect(body.get('.history-alert-strip').classes()).not.toContain('is-archived')
+    expect(body.get('.history-alert-strip').classes()).not.toContain('is-readonly')
     expect(body.get('.history-detail-reason').text()).toBe(record.review_reason)
     // 正式识别文字按左三右二填入对应输入框，缺失项与改动项即时提供行内提示。
     expect(getReviewField(body, '>8位文字')).toBe('BATCH20261016G')
@@ -447,7 +447,7 @@ describe('历史页布局还原', () => {
           wrapper.findAll('.history-final-result .history-inline-old').map((item) => item.text()),
         ).toEqual(['BATCH20261016G', '003', '45', '1234567A'])
       }
-      expect(wrapper.get('.history-alert-strip').classes()).toContain('is-archived')
+      expect(wrapper.get('.history-alert-strip').classes()).toContain('is-readonly')
       expect(wrapper.get('.history-detail-reason').text()).toBe(record.review_reason)
       expect(wrapper.find('.history-review-card').exists()).toBe(false)
       expect(wrapper.find('.history-review-actions').exists()).toBe(false)
@@ -773,6 +773,32 @@ describe('历史页布局还原', () => {
     expect(wrapper.get('.history-detail-status').text()).toBe('已复核')
     expect(wrapper.get('.history-final-result').text()).toContain('已保存文字')
     expect(wrapper.find('.history-review-editor').exists()).toBe(false)
+  })
+
+  it('限定日期的文字查询落空后可用原文字重查全部月份', async () => {
+    const defaultRespond = respond
+    respond = (url, options) =>
+      url.pathname === '/api/v1/records' ? recordPage([]) : defaultRespond(url, options)
+    const wrapper = mountPage()
+    await flushPromises()
+    const retryButton = () => wrapper.findAll('button').find((button) => button.text() === '不限时间重新查询')
+    expect(retryButton()).toBeUndefined()
+
+    // 提交有效文字，只在返回零条后显示不限时间按钮。
+    await wrapper.get('input[aria-label="搜索识别文字"]').setValue('BELT1')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(retryButton()).toBeDefined()
+    await retryButton()!.trigger('click')
+    await flushPromises()
+
+    // 确认立即重查第一页，并同步日期按钮摘要。
+    const retried = requests.filter(({ url }) => url.pathname === '/api/v1/records').at(-1)!.url.searchParams
+    expect(retried.get('text_query')).toBe('BELT1')
+    expect(retried.get('page')).toBe('1')
+    expect(retried.has('start_date') || retried.has('end_date')).toBe(false)
+    expect(wrapper.get('.date-range-trigger').text()).toBe('不限时间')
+    expect(retryButton()).toBeUndefined()
   })
 
   it('变更查询保留只读旧行和总数，空结果与失败均保留七列表头', async () => {

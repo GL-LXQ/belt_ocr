@@ -229,27 +229,11 @@ class RuntimeCycle(BaseModel):
     errors: list[str]
 
 
-class ArchiveSummary(BaseModel):
-    """描述上一次归档的实际执行结果。"""
-
-    executed_at: str
-    trigger: Literal["manual", "auto"]
-    archived_count: int
-    moved_count: int
-    skipped_count: int
-    status: Literal["success", "partial", "empty", "failed"]
-    archive_directory: str = ""
-    archived_months: list[str] = Field(default_factory=list)
-    message: str
-
-
 class RuntimeSnapshot(BaseModel):
     """定义 HTTP 和每次 SSE 事件共用的完整恢复快照。"""
 
     status: Literal["stopped", "starting", "running", "stopping", "failed"]
     running: bool
-    archiving: bool = False
-    last_archive: ArchiveSummary | None = None
     failure: str
     failure_summary: str = ""
     cleanup_failed: bool = False

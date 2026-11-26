@@ -28,7 +28,10 @@ def create_evidence_history(tmp_path: Path):
         "evidence_directory": str(tmp_path),
         "retained_evidence_filenames": None,
     }
-    service = SimpleNamespace(get_record=Mock(return_value={"record": record}))
+    service = SimpleNamespace(
+        get_record=Mock(return_value={"record": record}),
+        database_provider=lambda: SimpleNamespace(config=SimpleNamespace(evidence_directory=tmp_path)),
+    )
     evidence_service = EvidenceService(service)
 
     # 使用正式的业务异常处理器测试证据路由。
@@ -301,6 +304,61 @@ def test_unavailable_directory_keeps_list_state_and_direct_access_error(
             "data": None,
             "message": error_message,
         }
+
+
+@pytest.mark.parametrize("config_text", [None, "application: [", "camera: [bad]", "application: {}"])
+def test_missing_evidence_with_unreadable_config(evidence_history, config_text) -> None:
+    # 停机时分别模拟配置丢失、语法错误、段落类型错误和缺少必填项。
+    service = evidence_history.service.cycle_record_service
+    service.database_provider = None
+    service.configuration_directory = evidence_history.directory
+    if config_text is not None:
+        (service.configuration_directory / "config.yaml").write_text(config_text, encoding="utf-8")
+
+    # 缺图列表正常返回，省略无法计算的相对路径。
+    evidence_history.record["evidence_directory"] = str(evidence_history.directory / "missing")
+    response = evidence_history.client.get("/api/v1/records/cycle-1/evidence")
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["state"] == "missing_directory" and data["images"] == []
+    assert data["relative_directory"] is None
+
+
+@pytest.mark.parametrize("root_kind", ["parent", "alias"])
+def test_missing_evidence_normalizes_configured_root(evidence_history, root_kind) -> None:
+    # 用含上级目录或符号别名的绝对路径配置同一个证据根目录。
+    root = evidence_history.directory / "photos"
+    root.mkdir()
+    configured_root = root / ".." / root.name
+    if root_kind == "alias":
+        configured_root = evidence_history.directory / "photo-alias"
+        try:
+            configured_root.symlink_to(root, target_is_directory=True)
+        except OSError:
+            pytest.skip("当前环境无法创建符号链接。")
+    service = evidence_history.service.cycle_record_service
+    config = SimpleNamespace(evidence_directory=configured_root)
+    service.database_provider = lambda: SimpleNamespace(config=config)
+
+    # 使用记录中保存的真实路径计算显示值。
+    relative = "2026/04/18/1/cycle-1"
+    evidence_history.record["evidence_directory"] = str(root / relative)
+    response = evidence_history.client.get("/api/v1/records/cycle-1/evidence")
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["state"] == "missing_directory"
+    assert data["relative_directory"] == relative
+
+    # 根外的缺图记录仍省略路径。
+    evidence_history.record["evidence_directory"] = str(evidence_history.directory / "outside" / relative)
+    outside = evidence_history.client.get("/api/v1/records/cycle-1/evidence").json()["data"]
+    assert outside["state"] == "missing_directory" and outside["relative_directory"] is None
+
+    # 记录自身经过链接时仍拒绝访问。
+    if root_kind == "alias":
+        evidence_history.record["evidence_directory"] = str(configured_root / relative)
+        linked = evidence_history.client.get("/api/v1/records/cycle-1/evidence").json()["data"]
+        assert linked["state"] == "access_denied" and linked["relative_directory"] is None
 
 
 def test_direct_image_link_is_forbidden(evidence_history) -> None:

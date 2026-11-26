@@ -29,6 +29,7 @@ defineEmits<{ retry: [] }>()
     </template>
     <ElEmpty v-else :image-size="64" :description="title || '暂无记录'">
       <p>{{ description || '尝试调整筛选条件，或等待新的周期完成。' }}</p>
+      <slot />
     </ElEmpty>
   </div>
 </template>

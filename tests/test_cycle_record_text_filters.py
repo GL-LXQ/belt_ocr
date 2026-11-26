@@ -19,6 +19,7 @@ from src.service.cycle_record_service import CycleRecordService
 def create_text_filter_repository(tmp_path: Path) -> CycleRecordRepo:
     database_path = tmp_path / "database.sqlite3"
     initialize_database_schema(database_path)
+    month_path = CycleRecordRepo(database_path).ensure_month_database("2026-10-16T12:00:00+00:00")
     records = {
         "cycle-one": [
             "ABC",
@@ -33,7 +34,7 @@ def create_text_filter_repository(tmp_path: Path) -> CycleRecordRepo:
         "cycle-two": ["ABCDEFGH"],
         "cycle-three": [],
     }
-    with closing(sqlite3.connect(database_path)) as connection, connection:
+    with closing(sqlite3.connect(month_path)) as connection, connection:
         for cycle_id, recognized_lines in records.items():
             connection.execute(
                 "INSERT INTO cycle_records ("
@@ -43,8 +44,8 @@ def create_text_filter_repository(tmp_path: Path) -> CycleRecordRepo:
                 (
                     cycle_id,
                     "machine-1",
-                    cycle_id,
-                    cycle_id,
+                    "2026-10-16T12:00:00+00:00",
+                    "2026-10-16T12:00:00+00:00",
                     json.dumps(recognized_lines),
                     50.0,
                     str(tmp_path / cycle_id),
@@ -64,13 +65,14 @@ def create_combination_repository(tmp_path: Path) -> CycleRecordRepo:
     """创建用于验证周期级多条件筛选的记录。"""
     database_path = tmp_path / "combination.sqlite3"
     initialize_database_schema(database_path)
+    month_path = CycleRecordRepo(database_path).ensure_month_database("2026-10-16T12:00:00+00:00")
     records = {
         "cycle-combination-one": ["2926214C", "832", "BATCH20261016"],
         "cycle-combination-two": ["2926214C", "456", "BATCH20261016"],
         "cycle-combination-three": ["2926214C", "832"],
         "cycle-combination-four": ["832", "BATCH20261016"],
     }
-    with closing(sqlite3.connect(database_path)) as connection, connection:
+    with closing(sqlite3.connect(month_path)) as connection, connection:
         for index, (cycle_id, recognized_lines) in enumerate(records.items()):
             connection.execute(
                 "INSERT INTO cycle_records ("
@@ -128,7 +130,7 @@ def test_text_and_length_must_match_the_same_line(tmp_path: Path) -> None:
 
 def test_legacy_reviewed_lines_are_searchable_without_category(tmp_path: Path) -> None:
     repository = create_text_filter_repository(tmp_path)
-    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+    with closing(sqlite3.connect(repository.list_month_databases()[0])) as connection, connection:
         connection.execute(
             "UPDATE cycle_records SET reviewed_lines = ? WHERE cycle_id = ?",
             (json.dumps(["ABCDEFGHIJKLMNOPQRST"]), "cycle-three"),
@@ -160,7 +162,7 @@ def test_multiple_text_conditions_support_exact_matching_and_pagination(tmp_path
     repository = create_combination_repository(tmp_path)
 
     # 将第二个周期补齐为同时满足三个文字条件的记录。
-    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+    with closing(sqlite3.connect(repository.list_month_databases()[0])) as connection, connection:
         connection.execute(
             "UPDATE cycle_records SET recognized_lines = ? WHERE cycle_id = ?",
             (
@@ -253,7 +255,7 @@ def test_fts_conditions_use_non_correlated_query_plan(tmp_path: Path) -> None:
     )
 
     # 读取 SQLite 对组合文字查询生成的执行计划。
-    with closing(sqlite3.connect(repository.database_path)) as connection:
+    with closing(sqlite3.connect(repository.list_month_databases()[0])) as connection:
         query_plan = connection.execute(
             "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM cycle_records AS record"
             + where_clause,
@@ -283,7 +285,7 @@ def test_multiple_text_conditions_use_reviewed_lines(tmp_path: Path) -> None:
             "text": "BATCH20261016",
         },
     ]
-    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+    with closing(sqlite3.connect(repository.list_month_databases()[0])) as connection, connection:
         connection.execute(
             "UPDATE cycle_records SET needs_review = 1, reviewed_at = ?, reviewed_lines = ? "
             "WHERE cycle_id = ?",
@@ -374,7 +376,7 @@ def test_service_rejects_additional_condition_matching_main_length(tmp_path: Pat
 
 def test_category_index_schema_and_normal_ocr_sync(tmp_path: Path) -> None:
     repository = create_text_filter_repository(tmp_path)
-    with closing(sqlite3.connect(repository.database_path)) as connection:
+    with closing(sqlite3.connect(repository.list_month_databases()[0])) as connection:
         columns = [column[1] for column in connection.execute("PRAGMA table_info(cycle_text_index)")]
         rows = connection.execute(
             "SELECT text_category, text_value FROM cycle_text_index WHERE cycle_id = ?",
@@ -386,7 +388,8 @@ def test_category_index_schema_and_normal_ocr_sync(tmp_path: Path) -> None:
     assert ("long", "ABC123456789012345") in rows
 
     # 再次初始化不重复写入索引。
-    initialize_database_schema(repository.database_path)
+    with closing(sqlite3.connect(repository.list_month_databases()[0])) as connection, connection:
+        repository.initialize_schema(connection)
     assert get_cycle_ids(repository, text_query="ABC", text_length=3) == ["cycle-one"]
 
 
@@ -401,7 +404,7 @@ def test_same_text_in_different_categories_and_null_category_deduplication(tmp_p
     ]
 
     # 同类别重复文字去重，不同类别的相同文字各保留一条。
-    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+    with closing(sqlite3.connect(repository.list_month_databases()[0])) as connection, connection:
         connection.execute(
             "UPDATE cycle_records SET reviewed_lines = ? WHERE cycle_id = ?",
             (json.dumps(reviewed_items), "cycle-three"),
@@ -416,7 +419,7 @@ def test_same_text_in_different_categories_and_null_category_deduplication(tmp_p
         assert cycle_ids == ["cycle-three"]
 
     # 旧版纯文本重复项也去重，不推断类别。
-    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+    with closing(sqlite3.connect(repository.list_month_databases()[0])) as connection, connection:
         connection.execute(
             "UPDATE cycle_records SET reviewed_lines = ? WHERE cycle_id = ?",
             (json.dumps(["12", "12"]), "cycle-three"),
@@ -436,7 +439,7 @@ def test_category_and_fts_indexes_follow_review_update_and_delete(tmp_path: Path
         "category": "8",
         "text": "ABC",
     }]
-    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+    with closing(sqlite3.connect(repository.list_month_databases()[0])) as connection, connection:
         connection.execute(
             "UPDATE cycle_records SET reviewed_lines = ? WHERE cycle_id = ?",
             (json.dumps(reviewed_items), "cycle-three"),
@@ -445,7 +448,7 @@ def test_category_and_fts_indexes_follow_review_update_and_delete(tmp_path: Path
 
     # 只改类别也会刷新索引，文字本身不变。
     reviewed_items[0]["category"] = "3"
-    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+    with closing(sqlite3.connect(repository.list_month_databases()[0])) as connection, connection:
         connection.execute(
             "UPDATE cycle_records SET reviewed_lines = ? WHERE cycle_id = ?",
             (json.dumps(reviewed_items), "cycle-three"),
@@ -454,7 +457,7 @@ def test_category_and_fts_indexes_follow_review_update_and_delete(tmp_path: Path
     assert get_cycle_ids(repository, text_query="ABC", text_match_mode="exact", text_length=8) == []
 
     # 删除周期时清理普通索引和 FTS5 条目。
-    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+    with closing(sqlite3.connect(repository.list_month_databases()[0])) as connection, connection:
         connection.execute("DELETE FROM cycle_records WHERE cycle_id = ?", ("cycle-three",))
     assert get_cycle_ids(repository, text_query="ABC", text_length=3) == ["cycle-one"]
 
@@ -495,7 +498,7 @@ def test_full_length_contains_query_uses_exact_covering_index(
         text_length=text_length,
         additional_text_conditions=None,
     )
-    with closing(sqlite3.connect(repository.database_path)) as connection:
+    with closing(sqlite3.connect(repository.list_month_databases()[0])) as connection:
         plan_details = [
             row[3]
             for row in connection.execute(
@@ -532,7 +535,7 @@ def test_full_length_contains_returns_accurate_results_with_two_digit_and_short_
     tmp_path: Path,
 ) -> None:
     repository = create_combination_repository(tmp_path)
-    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+    with closing(sqlite3.connect(repository.list_month_databases()[0])) as connection, connection:
         # 为两条记录补入 2 位文字及一条较短的人工复核 8 位文字。
         connection.execute(
             "UPDATE cycle_records SET recognized_lines = ? WHERE cycle_id = ?",
@@ -580,7 +583,7 @@ def test_legacy_review_with_same_text_removes_ocr_category(tmp_path: Path) -> No
     assert get_cycle_ids(repository, text_query="ABCDEFGH", text_length=8) == ["cycle-two"]
 
     # 旧版复核文字与 OCR 相同时，类别仍切换为空。
-    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+    with closing(sqlite3.connect(repository.list_month_databases()[0])) as connection, connection:
         connection.execute(
             "UPDATE cycle_records SET reviewed_lines = recognized_lines WHERE cycle_id = ?",
             ("cycle-two",),
@@ -589,7 +592,7 @@ def test_legacy_review_with_same_text_removes_ocr_category(tmp_path: Path) -> No
     assert get_cycle_ids(repository, text_query="ABCDEFGH") == ["cycle-two"]
 
     # 清除复核结果后恢复原 OCR 类别。
-    with closing(sqlite3.connect(repository.database_path)) as connection, connection:
+    with closing(sqlite3.connect(repository.list_month_databases()[0])) as connection, connection:
         connection.execute("UPDATE cycle_records SET reviewed_lines = NULL WHERE cycle_id = ?", ("cycle-two",))
     assert get_cycle_ids(repository, text_query="ABCDEFGH", text_length=8) == ["cycle-two"]
 
@@ -607,7 +610,8 @@ def test_old_index_is_rejected_without_deleting_database_or_evidence(tmp_path: P
 
     # 结构不兼容时明确提示，不重建或迁移旧索引。
     with pytest.raises(ValueError, match="请确认后使用新开发数据库"):
-        initialize_database_schema(database_path)
+        with closing(sqlite3.connect(database_path)) as connection, connection:
+            CycleRecordRepo.initialize_schema(connection)
     with closing(sqlite3.connect(database_path)) as connection:
         assert connection.execute("SELECT * FROM cycle_text_index").fetchall() == [(1, "old-cycle", 6, "123456")]
     assert evidence_path.read_bytes() == b"keep"

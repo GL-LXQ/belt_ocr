@@ -126,17 +126,16 @@ describe('系统配置分区布局', () => {
 
     // 页面采用左侧目录加右侧限宽卡片流，所有配置卡片共用一个保存表单。
     const sections = wrapper.findAll('section.configuration-section')
-    expect(wrapper.findAll('.panel')).toHaveLength(7)
+    expect(wrapper.findAll('.panel')).toHaveLength(6)
     expect(wrapper.findAll('form')).toHaveLength(1)
     expect(wrapper.find('.parameter-card, .configuration-card-content').exists()).toBe(false)
     expect(wrapper.get('.configuration-channels h3').text()).toBe('机器与 DI 通道')
-    expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(7)
+    expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(6)
     expect(sections.map((section) => section.get('h2').text())).toEqual([
       '相机采集',
       '识别与周期',
       'IO 通信与通道',
       '频率采集',
-      '月度归档',
       '设备环境',
       '只读运行参数',
     ])
@@ -145,7 +144,6 @@ describe('系统配置分区布局', () => {
       '识别与周期',
       'IO 通信与通道',
       '频率采集',
-      '月度归档',
       '设备环境',
       '只读运行参数',
     ])
@@ -161,7 +159,7 @@ describe('系统配置分区布局', () => {
       expect(label.text()).not.toBe('')
       expect(wrapper.find('[id="' + label.attributes('for') + '"]').exists()).toBe(true)
     }
-    expect(wrapper.findAll('.config-icon')).toHaveLength(7)
+    expect(wrapper.findAll('.config-icon')).toHaveLength(6)
     expect(wrapper.find('.config-icon button').exists()).toBe(false)
     expect(wrapper.get('[aria-label="设备环境"] h2').text()).toBe('设备环境')
 

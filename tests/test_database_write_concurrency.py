@@ -87,7 +87,7 @@ def test_concurrent_same_cycle_writes_are_idempotent(tmp_path: Path) -> None:
         worker.join(2)
 
     assert errors == []
-    with sqlite3.connect(database.config.database_path) as connection:
+    with sqlite3.connect(database.cycle_record_repo.find_record_month("cycle-1")) as connection:
         count = connection.execute(
             "SELECT COUNT(*) FROM cycle_records WHERE cycle_id = ?",
             ("cycle-1",),

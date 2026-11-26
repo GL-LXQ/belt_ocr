@@ -25,6 +25,7 @@ import { api, errorText } from '../lib/api'
 import type { EvidenceImage, EvidencePage } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import AuthenticatedImage from './AuthenticatedImage.vue'
+import EvidenceEmptyState from './EvidenceEmptyState.vue'
 import StatePanel from './StatePanel.vue'
 const props = withDefaults(
   defineProps<{
@@ -71,12 +72,6 @@ const currentNumber = computed(
 )
 const selectedCount = computed(() => props.selectedImageIds?.length ?? 0)
 const native = isTauri()
-const stateMessages: Record<string, string> = {
-  no_images: '证据目录中没有 JPG / JPEG / BMP 图片',
-  missing_directory: '证据目录不存在',
-  access_denied: '没有读取证据目录的权限',
-  read_error: '证据目录读取失败',
-}
 /**
  * 分页读取当前周期的证据文件名。
  * Args: target: 页码；index: 页内位置，-1 表示最后一张。
@@ -415,14 +410,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="evidence-preview-row">
         <div class="evidence-preview-content">
-          <StatePanel
-            :loading="loading"
-            :error="error"
-            :empty="Boolean(data && !data.images.length)"
-            :title="data ? stateMessages[data.state] || '当前没有证据图片' : ''"
-            description="周期记录仍然保留，可刷新列表或检查证据目录。"
-            @retry="load(1)"
-          />
+          <EvidenceEmptyState :data="data" :loading="loading" :error="error" @retry="load(1)" />
           <div v-if="data?.images.length && !loading && !error" class="evidence-preview-grid">
             <ElButton
               v-for="(image, index) in data.images.slice(0, 4)"
@@ -507,12 +495,10 @@ onBeforeUnmount(() => {
       <ElAlert type="error" :closable="false" v-if="folderError" role="alert">{{
         folderError
       }}</ElAlert>
-      <StatePanel
+      <EvidenceEmptyState
         v-if="!loading && !currentImage"
+        :data="data"
         :error="error"
-        :empty="Boolean(data && !data.images.length)"
-        :title="data ? stateMessages[data.state] || '当前没有证据图片' : ''"
-        description="周期记录仍然保留，可刷新列表或检查证据目录。"
         @retry="load(1)"
       />
       <div
@@ -714,13 +700,7 @@ onBeforeUnmount(() => {
       </ElAlert>
 
       <div v-if="!loading && !currentImage" class="evidence-darkroom-empty">
-        <StatePanel
-          :error="error"
-          :empty="Boolean(data && !data.images.length)"
-          :title="data ? stateMessages[data.state] || '当前没有证据图片' : ''"
-          description="周期记录仍然保留，可刷新列表或检查证据目录。"
-          @retry="load(1)"
-        />
+        <EvidenceEmptyState :data="data" :error="error" @retry="load(1)" />
       </div>
 
       <div

@@ -493,6 +493,31 @@ describe('历史记录紧凑证据预览', () => {
   })
 
   it.each([
+    { compact: true, detail: true },
+    { compact: true, detail: false },
+    { compact: false, detail: false },
+  ])('缺图时展示并复制相对路径 %o', async (options) => {
+    const path = '2026/04/18/1/session-one'
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    respond = () => success({ ...evidencePage(0), state: 'missing_directory', count: null, relative_directory: path })
+    const wrapper = mountViewer(options)
+    await flushPromises()
+    const empty = wrapper.get('[role="status"]')
+    expect(empty.text()).toContain('证据目录不存在')
+    expect(empty.get('code').text()).toBe(path)
+    await empty.get('button').trigger('click')
+    expect(writeText).toHaveBeenCalledWith(path)
+
+    // 根外旧目录没有可用的相对路径时仍显示缺图状态。
+    respond = () => success({ ...evidencePage(0), state: 'missing_directory', count: null, relative_directory: null })
+    await wrapper.setProps({ cycleId: 'another-cycle' })
+    await flushPromises()
+    expect(wrapper.get('[role="status"]').text()).toContain('证据目录不存在')
+    expect(wrapper.find('.missing-evidence-path').exists()).toBe(false)
+  })
+
+  it.each([
     ['no_images', '证据目录中没有 JPG / JPEG / BMP 图片', 0],
     ['missing_directory', '证据目录不存在', null],
     ['access_denied', '没有读取证据目录的权限', null],

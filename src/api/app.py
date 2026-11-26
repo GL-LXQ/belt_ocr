@@ -2,7 +2,6 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime
 import json
 import logging
 from pathlib import Path
@@ -24,14 +23,11 @@ from src.config_util import (
     read_configuration_settings,
 )
 from src.database import initialize_database_schema
-from src.exceptions import AppError, ConfigurationValidationError, ValidationError
+from src.exceptions import AppError, ConfigurationValidationError
 from src.repo.abnormal_event_repo import AbnormalEventRepo
-from src.repo.archive_repo import ArchiveRepo
 from src.repo.machine_repo import MachineRepo
 from src.repo.cycle_record_repo import CycleRecordRepo
 from src.runtime.runtime_host import RuntimeHost
-from src.runtime.archive_coordinator import ArchiveCoordinator
-from src.service.archive_service import ArchiveService
 from src.service.gpu_memory_service import GpuMemoryPeakMonitor
 from src.result import Result
 from src.service.abnormal_event_service import AbnormalEventService
@@ -124,14 +120,14 @@ def create_app(
         Returns:
             None  # 上下文结束后监测资源已释放
         """
-        def initialize_services() -> tuple[ArchiveService, dict | None] | None:
+        def initialize_services() -> None:
             """初始化缺省仓储，并发布应用共享的业务服务。
 
             Args:
                 无外部参数，使用应用创建时注入的服务和配置目录。
 
             Returns:
-                归档服务和上次结果。未提供配置文件的注入宿主返回 None。
+                共享服务已写入应用状态。
             """
             # 默认服务读取配置，注入服务沿用其业务库。
             needs_database = machine_service is None or cycle_record_service is None or abnormal_event_service is None
@@ -142,7 +138,6 @@ def create_app(
                 database_path = machine_service.machine_repo.database_path
 
             # 初始化统一数据库，配置不合法时仍可启动配置页面。
-            archive_settings = None
             if needs_database or (configuration_directory / "config.yaml").is_file():
                 try:
                     _, frequency_region, frequency_exposure = load_frequency_camera_defaults(configuration_directory)
@@ -155,10 +150,6 @@ def create_app(
                     default_frequency_region=frequency_region,
                     default_frequency_exposure=frequency_exposure,
                 )
-
-                # 从统一数据库恢复上次归档摘要。
-                archive_repo = ArchiveRepo(database_path)
-                archive_settings = (ArchiveService(archive_repo), archive_repo.read_last_run())
 
             # 发布数据库服务，注入的服务保持原实例。
             application.state.machine_service = machine_service or MachineService(
@@ -177,10 +168,9 @@ def create_app(
             application.state.configuration_service = configuration_service or ConfigurationService(
                 configuration_directory,
             )
-            return archive_settings
 
         # 在线程中初始化文件、数据库及共享业务服务。
-        archive_settings = await asyncio.to_thread(initialize_services)
+        await asyncio.to_thread(initialize_services)
 
         # 建立当前应用共用的运行宿主。
         shared_runtime_host = runtime_host or RuntimeHost(
@@ -203,10 +193,6 @@ def create_app(
             )
         application.state.runtime_host = shared_runtime_host
         application.state.shutdown_requested = asyncio.Event()
-        if archive_settings is not None:
-            archive = ArchiveCoordinator(shared_runtime_host, *archive_settings)
-            shared_runtime_host.archive = archive
-            archive.scheduler = asyncio.create_task(archive.run_daily_checks())
 
         try:
             # 发布初始机器状态。
@@ -350,33 +336,16 @@ def create_app(
         )
 
     @application.post("/api/v1/monitoring/start", response_model=ApiResult[RuntimeSnapshot])
-    async def start_monitoring(request: Request, skip_archive: bool = False):
+    async def start_monitoring(request: Request):
         """请求唯一宿主启动监测。
 
         Args:
             request: 当前已认证请求。
-            skip_archive: 仅当操作员本次选择跳过时为真。
 
         Returns:
             ApiResult(...)  # data 为启动后的完整快照
         """
-        return make_runtime_response(await request.app.state.runtime_host.start(skip_archive), 409)
-
-    @application.post("/api/v1/archive/start", response_model=ApiResult[RuntimeSnapshot])
-    async def start_archive(request: Request):
-        """受理手动归档并返回当前快照。
-
-        Args:
-            request: 当前已认证请求。
-
-        Returns:
-            包含归档运行状态和上次结果的宿主快照。
-        """
-        host = request.app.state.runtime_host
-        if host.archive is None:
-            raise ValidationError("未加载归档配置，请检查 config.yaml。")
-        await host.archive.start_archive("manual", datetime.now())
-        return make_runtime_response(Result.ok(host.snapshot()))
+        return make_runtime_response(await request.app.state.runtime_host.start(), 409)
 
     @application.post("/api/v1/monitoring/stop", response_model=ApiResult[RuntimeSnapshot])
     async def stop_monitoring(request: Request):

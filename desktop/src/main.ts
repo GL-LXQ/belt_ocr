@@ -27,7 +27,7 @@ const router = createRouter({
     {
       path: '/history',
       component: HistoryView,
-      meta: { title: '历史记录', eyebrow: 'CYCLE ARCHIVE' },
+      meta: { title: '历史记录', eyebrow: 'CYCLE HISTORY' },
     },
     {
       path: '/abnormal',
@@ -42,7 +42,6 @@ const router = createRouter({
     {
       path: '/configuration',
       component: ConfigurationView,
-      props: (route) => ({ focusArchive: route.hash === '#archive' }),
       meta: { title: '系统配置', eyebrow: 'SYSTEM PREFERENCES' },
     },
   ],

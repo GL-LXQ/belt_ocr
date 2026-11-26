@@ -8,7 +8,6 @@ import {
   onDeactivated,
   onMounted,
   ref,
-  watch,
 } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import {
@@ -18,7 +17,6 @@ import {
   Cpu,
   DataLine,
   DocumentChecked,
-  FolderOpened,
   InfoFilled,
   Lock,
   RefreshLeft,
@@ -27,16 +25,9 @@ import {
 } from '@element-plus/icons-vue'
 import { api, ApiError, errorText } from '../lib/api'
 import type { Configuration, Machine } from '../lib/types'
-import {
-  archiveError,
-  archiveRequestPending,
-  runtime,
-  startArchive,
-} from '../composables/useRuntime'
-import { formatDate } from '../lib/format'
+import { runtime } from '../composables/useRuntime'
 import StatePanel from '../components/StatePanel.vue'
 
-const props = defineProps<{ focusArchive?: boolean }>()
 
 interface ConfigField {
   key: string
@@ -288,7 +279,6 @@ const frequencySection: ConfigSectionDefinition = {
 }
 
 const standardSections = [cameraSection, recognitionSection]
-const archiveKeys = ['auto_archive_enabled', 'archive_time', 'archive_retention_months']
 
 // 提取分区定义中的所有配置键，供目录修改指示与草稿白名单复用。
 function collectSectionKeys(section: ConfigSectionDefinition): string[] {
@@ -333,7 +323,6 @@ const navGroups: NavGroupDefinition[] = [
   {
     title: '存储与系统',
     items: [
-      { id: 'archive', label: '月度归档', icon: FolderOpened, keys: archiveKeys },
       {
         id: 'section-environment',
         label: '设备环境',
@@ -348,7 +337,6 @@ const navGroups: NavGroupDefinition[] = [
 const allNavItems = navGroups.flatMap((group) => group.items)
 
 const editable = new Set([
-  ...archiveKeys,
   'mvs_development_directory',
   logLevelField.key,
   ...collectSectionKeys(cameraSection),
@@ -377,17 +365,12 @@ const fieldError = ref('')
 const message = ref('')
 const openingDebugReport = ref(false)
 const debugReportError = ref('')
-const openingArchiveDirectory = ref(false)
-const archiveDirectoryError = ref('')
 const restartRequired = ref(false)
 const conflict = ref(false)
 const reloadDialog = ref(false)
 const initialized = ref(false)
 const pageActive = ref(true)
 const activeSectionId = ref(cameraSection.id)
-const archiveSection = ref<HTMLElement>()
-const archiving = computed(() => Boolean(runtime.value?.archiving || archiveRequestPending.value))
-const lastArchive = computed(() => runtime.value?.last_archive)
 
 let loadGeneration = 0
 let loadController: AbortController | null = null
@@ -464,7 +447,7 @@ const readonlyFieldCatalog: Record<string, ReadonlyFieldMeta> = {
 const readonlyFields = computed(() => {
   // 过滤只读运行参数并补充中文名、单位及通栏布局信息。
   const items = Object.entries(settings.value)
-    .filter(([key]) => !editable.has(key) && key !== 'archive_directory')
+    .filter(([key]) => !editable.has(key))
     .map(([key, value]) => {
       const meta = readonlyFieldCatalog[key]
       const displayValue = formatReadonlyValue(value)
@@ -510,21 +493,6 @@ const channelIds = computed(() => [
     ...machines.value.map((machine) => String(machine.id)),
   ]),
 ])
-
-// 归档区挂载、切换锚点或返回缓存页时重新定位并同步目录高亮。
-watch(
-  [archiveSection, () => props.focusArchive, pageActive],
-  ([section, focus, active], _, onCleanup) => {
-    if (!section || !focus || !active) return
-
-    activeSectionId.value = 'archive'
-
-    // 在页面恢复滚动位置后的下一帧定位归档区。
-    const frame = requestAnimationFrame(() => section.scrollIntoView?.({ block: 'center' }))
-    onCleanup(() => cancelAnimationFrame(frame))
-  },
-  { flush: 'post' },
-)
 
 /** 判断左侧目录对应分区是否存在未保存修改。 */
 function isSectionDirty(keys: string[]): boolean {
@@ -617,7 +585,6 @@ async function load() {
   fieldError.value = ''
   message.value = ''
   debugReportError.value = ''
-  archiveDirectoryError.value = ''
 
   try {
     // 同时读取配置和机器列表，过期请求不更新页面。
@@ -761,22 +728,8 @@ async function submit() {
   fieldError.value = ''
   message.value = ''
   debugReportError.value = ''
-  archiveDirectoryError.value = ''
 
   try {
-    // 先在页面指出归档时间和保留月数的错误。
-    const months = draft.value.archive_retention_months
-    if (
-      months !== undefined &&
-      (typeof months !== 'number' || !Number.isInteger(months) || months < 1)
-    ) {
-      throw new ApiError('保留整月数必须是至少为 1 的整数。', 400, 'archive_retention_months')
-    }
-    const dailyTime = draft.value.archive_time
-    if (dailyTime !== undefined && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(String(dailyTime))) {
-      throw new ApiError('每日归档时间必须是 24 小时制 HH:MM。', 400, 'archive_time')
-    }
-
     // 默认 ROI 坐标逐项校验，画面边界由后端按合并后的尺寸检查。
     if (frequencyRoiKey in draft.value) {
       const invalidCoordinate = frequencyRoiInputs.value.find(
@@ -805,13 +758,6 @@ async function submit() {
       }),
     })
 
-    // 比较实际保存的字段值，通道映射按内容比较。
-    const changedKeys = Object.keys(draft.value).filter(
-      (key) => JSON.stringify(result.settings[key]) !== JSON.stringify(settings.value[key]),
-    )
-    const onlyArchiveChanged =
-      changedKeys.length > 0 && changedKeys.every((key) => archiveKeys.includes(key))
-
     // 用已保存配置重新建立草稿和修改比较内容。
     settings.value = result.settings
     revision.value = result.revision || revision.value
@@ -823,9 +769,7 @@ async function submit() {
     // 顶部重启提醒优先，其余保存结果显示在操作栏反馈区。
     restartRequired.value = result.restart_required
     if (!result.restart_required) {
-      message.value = onlyArchiveChanged
-        ? '归档设置已保存，下次归档检查时生效。'
-        : '配置已保存，下次启动监测时生效。'
+      message.value = '配置已保存，下次启动监测时生效。'
     }
   } catch (failure) {
     // 显示字段错误或版本冲突，保留当前草稿。
@@ -870,29 +814,6 @@ async function openDebugReport() {
     debugReportError.value = errorText(failure)
   } finally {
     openingDebugReport.value = false
-  }
-}
-
-/**
- * 通过桌面端或本机接口打开归档根目录。
- * Args: 无。
- * Returns: Promise<void>；失败时在归档区域显示具体提示。
- */
-async function openArchiveDirectory() {
-  if (openingArchiveDirectory.value) return
-  openingArchiveDirectory.value = true
-  archiveDirectoryError.value = ''
-  try {
-    if (isTauri()) {
-      await invoke('open_archive_directory')
-    } else {
-      const result = await api<{ directory: string }>('/configuration/archive-directory')
-      message.value = `归档目录：${result.directory}`
-    }
-  } catch (failure) {
-    archiveDirectoryError.value = errorText(failure)
-  } finally {
-    openingArchiveDirectory.value = false
   }
 }
 
@@ -1388,166 +1309,7 @@ onActivated(() => {
             </div>
           </section>
 
-          <!-- 5. 月度归档 -->
-          <section
-            id="archive"
-            ref="archiveSection"
-            class="panel configuration-section"
-            aria-label="月度归档"
-          >
-            <div class="configuration-heading">
-              <ElIcon class="config-icon" :size="15"><FolderOpened /></ElIcon>
-              <h2>月度归档</h2>
-            </div>
-
-            <div class="configuration-card-body">
-              <!-- 只读归档目录与打开目录按钮放在同一行。 -->
-              <ElFormItem label="归档目录" for="archive_directory">
-                <div class="archive-directory-row">
-                  <ElInput
-                    id="archive_directory"
-                    class="is-readonly-input"
-                    :model-value="String(settings.archive_directory ?? '')"
-                    readonly
-                  />
-                  <ElButton
-                    plain
-                    :loading="openingArchiveDirectory"
-                    :disabled="openingArchiveDirectory"
-                    @click="openArchiveDirectory"
-                  >
-                    打开目录<ElIcon class="debug-report-icon"><TopRight /></ElIcon>
-                  </ElButton>
-                </div>
-              </ElFormItem>
-
-              <!-- 自动归档子面板：开关与时间、保留月数聚合展示。 -->
-              <div
-                class="configuration-subsection"
-                :class="{ 'is-dimmed': draft.auto_archive_enabled !== true }"
-              >
-                <div class="configuration-subsection-head">
-                  <ElFormItem
-                    class="subpanel-switch-item"
-                    label="启用自动归档"
-                    for="auto_archive_enabled"
-                  >
-                    <ElSwitch
-                      id="auto_archive_enabled"
-                      aria-label="启用自动归档"
-                      :model-value="draft.auto_archive_enabled === true"
-                      @update:model-value="updateSwitch('auto_archive_enabled', $event)"
-                    />
-                  </ElFormItem>
-                </div>
-
-                <div class="configuration-subsection-body">
-                  <div class="configuration-fields">
-                    <ElFormItem
-                      label="每日归档时间"
-                      for="archive_time"
-                      :error="fieldError === 'archive_time' ? error : ''"
-                    >
-                      <ElInput
-                        id="archive_time"
-                        :class="{ 'is-field-dirty': dirtyFieldKeys.has('archive_time') }"
-                        placeholder="HH:MM"
-                        :model-value="String(draft.archive_time ?? '')"
-                        :aria-invalid="fieldError === 'archive_time'"
-                        @update:model-value="
-                          updateField(
-                            { key: 'archive_time', label: '每日归档时间', type: 'text' },
-                            $event,
-                          )
-                        "
-                      />
-                    </ElFormItem>
-                    <ElFormItem
-                      label="保留整月数"
-                      for="archive_retention_months"
-                      :error="fieldError === 'archive_retention_months' ? error : ''"
-                    >
-                      <ElInput
-                        id="archive_retention_months"
-                        :class="{
-                          'is-field-dirty': dirtyFieldKeys.has('archive_retention_months'),
-                        }"
-                        type="number"
-                        min="1"
-                        step="1"
-                        :model-value="String(draft.archive_retention_months ?? '')"
-                        :aria-invalid="fieldError === 'archive_retention_months'"
-                        @update:model-value="
-                          updateField(
-                            {
-                              key: 'archive_retention_months',
-                              label: '保留整月数',
-                              type: 'number',
-                            },
-                            $event,
-                          )
-                        "
-                      >
-                        <template #suffix>个月</template>
-                      </ElInput>
-                    </ElFormItem>
-                  </div>
-                </div>
-              </div>
-
-              <!-- 归档状态摘要与手动归档操作条。 -->
-              <div class="archive-exec-bar">
-                <div class="archive-exec-info">
-                  <div v-if="lastArchive" class="archive-result" aria-live="polite">
-                    <p class="archive-result-meta">
-                      <span
-                        class="archive-trigger-badge"
-                        :class="lastArchive.trigger === 'auto' ? 'is-auto' : 'is-manual'"
-                        >{{ lastArchive.trigger === 'auto' ? '自动' : '手动' }}</span
-                      >
-                      <span>上次归档 · {{ formatDate(lastArchive.executed_at) }}</span>
-                    </p>
-                    <ElAlert
-                      :closable="false"
-                      :title="lastArchive.message"
-                      :type="
-                        lastArchive.status === 'failed'
-                          ? 'error'
-                          : lastArchive.status === 'partial'
-                            ? 'warning'
-                            : 'info'
-                      "
-                    />
-                  </div>
-                  <p v-else class="muted">暂无归档记录。</p>
-                  <span class="archive-policy-note">{{
-                    locked
-                      ? '请先停止监测后再归档。'
-                      : `按已保存设置，保留当前月及之前 ${settings.archive_retention_months ?? 3} 个完整自然月。`
-                  }}</span>
-                </div>
-                <ElButton
-                  type="primary"
-                  plain
-                  :loading="archiving"
-                  :aria-busy="archiving"
-                  :disabled="archiving || locked"
-                  @click="startArchive"
-                  >{{ archiving ? '正在归档' : '立即归档' }}</ElButton
-                >
-              </div>
-
-              <ElAlert v-if="archiveError" type="error" :closable="false" :title="archiveError" />
-              <ElAlert
-                v-if="archiveDirectoryError"
-                type="error"
-                :closable="false"
-                :title="archiveDirectoryError"
-              />
-            </div>
-          </section>
-
-          <!-- 6. 设备环境 -->
+          <!-- 5. 设备环境 -->
           <section
             id="section-environment"
             class="panel configuration-section configuration-environment"
@@ -1609,7 +1371,7 @@ onActivated(() => {
             </div>
           </section>
 
-          <!-- 7. 只读运行参数（常驻展开，使用中文名与英文键配灰底只读框展示）。 -->
+          <!-- 6. 只读运行参数（常驻展开，使用中文名与英文键配灰底只读框展示）。 -->
           <section
             id="section-readonly"
             class="panel configuration-section readonly-section"
@@ -2345,79 +2107,6 @@ onActivated(() => {
   font-size: 11px;
   line-height: 1.5;
   flex: none;
-}
-
-/* 月度归档目录行与执行状态条。 */
-.archive-directory-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-}
-
-.archive-directory-row .el-input {
-  flex: 1;
-  min-width: 0;
-}
-
-.archive-exec-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 14px 18px;
-  padding: 14px 16px;
-  border-radius: 10px;
-  border: 1px solid var(--mist-border-soft);
-  background: var(--mist-surface-subtle);
-}
-
-.archive-exec-info {
-  display: flex;
-  flex: 1 1 280px;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-
-.archive-result {
-  display: grid;
-  gap: 8px;
-}
-
-.archive-result-meta {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  font-size: var(--el-font-size-base);
-  font-variant-numeric: tabular-nums;
-  color: var(--el-text-color-primary);
-}
-
-.archive-trigger-badge {
-  display: inline-flex;
-  align-items: center;
-  height: 20px;
-  padding: 0 7px;
-  border-radius: 5px;
-  font-size: 11px;
-  font-weight: 500;
-}
-
-.archive-trigger-badge.is-auto {
-  background: var(--el-color-success-light-9);
-  color: var(--el-color-success);
-}
-
-.archive-trigger-badge.is-manual {
-  background: var(--el-color-primary-light-9);
-  color: var(--el-color-primary);
-}
-
-.archive-policy-note {
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
 }
 
 .configuration-environment :deep(textarea) {

@@ -11,19 +11,32 @@ from pathlib import Path
 PROJECT_DIRECTORY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIRECTORY))
 
-from scripts.generate_ocr_history_data import build_fixed_records, insert_records
+from scripts.generate_ocr_history_data import backup_history_databases, build_fixed_records, insert_records
 from src.config_util import load_config
+from src.database import Database
 from src.repo.cycle_record_repo import CycleRecordRepo
 from src.service.cycle_record_service import CycleRecordService
 
 
+def read_categorized_lines(record: dict) -> list[tuple[str | None, str]]:
+    """读取实际参与查询的文字及其类别。"""
+    # 人工结果以保存的类别为准，旧纯文字没有类别。
+    if record["reviewed_lines"] is not None:
+        items = json.loads(record["reviewed_lines"])
+        return [(item["category"], item["text"]) if isinstance(item, dict) else (None, item) for item in items]
+
+    # OCR 原值按终选位数对应到各栏。
+    lines = []
+    for text in json.loads(record["recognized_lines"]):
+        length = len(text)
+        category = "long" if length > 8 else str(length) if length in (8, 3, 2) else None
+        lines.append((category, text))
+    return lines
+
+
 def matches_record(record: dict, parameters: dict) -> bool:
     """从原始文字和业务字段独立计算周期是否符合查询条件。"""
-    # 按人工最终文字选择参与匹配的完整文字行。
-    stored_lines = record["reviewed_lines"]
-    if stored_lines is None:
-        stored_lines = record["recognized_lines"]
-    lines = ["".join(line.split()).upper() for line in json.loads(stored_lines)]
+    lines = read_categorized_lines(record)
 
     # 将主条件和附加条件逐项匹配到同一周期的完整文字行。
     conditions = [(parameters["text_length"], parameters["text_query"])]
@@ -32,10 +45,7 @@ def matches_record(record: dict, parameters: dict) -> bool:
         for condition in parameters.get("additional_text_conditions", [])
     )
     for length, query in conditions:
-        candidates = [
-            line for line in lines
-            if (len(line) > 8 if length == "long" else len(line) == int(length))
-        ]
+        candidates = [text for category, text in lines if category == str(length)]
         if parameters["text_match_mode"] == "exact":
             matched = query in candidates
         else:
@@ -60,6 +70,23 @@ def matches_record(record: dict, parameters: dict) -> bool:
     return finish_date <= parameters.get("end_date", date.max)
 
 
+def read_history_snapshot(repository: CycleRecordRepo) -> tuple[list[dict], dict]:
+    """读取各月的记录与结构，供筛选结果逐项对照。"""
+    records = []
+    schemas = {}
+    for month_path in repository.list_month_databases():
+        with closing(sqlite3.connect(month_path)) as connection:
+            connection.row_factory = sqlite3.Row
+            records.extend(dict(row) for row in connection.execute("SELECT * FROM cycle_records ORDER BY cycle_id"))
+            schema_query = "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+            schemas[month_path] = connection.execute(schema_query).fetchall()
+            assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    return (
+        records,
+        schemas,
+    )
+
+
 def verify_history_filters() -> None:
     """串联数据检查、最小补充、实际服务查询和报告输出。"""
     # 读取正式配置并建立本次验证的输出目录。
@@ -70,71 +97,53 @@ def verify_history_filters() -> None:
     service = CycleRecordService(repository)
 
     # 保存原始周期和数据库结构快照。
-    with closing(sqlite3.connect(config.database_path)) as connection:
-        connection.row_factory = sqlite3.Row
-        original_records = [dict(row) for row in connection.execute(
-            "SELECT * FROM cycle_records ORDER BY cycle_id"
-        )]
-        original_schema = connection.execute(
-            "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
-        ).fetchall()
+    original_records, original_schema = read_history_snapshot(repository)
 
     # 查找同时具备多个八位和三位文字的现有周期。
     multiple_records = []
     for record in original_records:
-        lines = json.loads(record["reviewed_lines"] or record["recognized_lines"])
-        if sum(len(line) == 8 for line in lines) > 1:
-            if sum(len(line) == 3 for line in lines) > 1:
-                multiple_records.append(record["cycle_id"])
+        categories = [category for category, text in read_categorized_lines(record)]
+        if categories.count("8") > 1 and categories.count("3") > 1:
+            multiple_records.append(record["cycle_id"])
     added_cycles = []
     backup_path = None
     if not multiple_records:
-        import msvcrt
+        # 使用监测进程的实例锁，备份主库和已有月库。
+        database = Database(config)
+        try:
+            database.initialize_runtime_database()
+            timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            backup_path = backup_history_databases(config.database_path, output_directory / f"before-{timestamp}")
 
-        # 持有监测使用的独占锁，确认监测停止并阻止写入期间启动。
-        with config.database_path.with_suffix(".lock").open("r+b") as lock_file:
-            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
-            try:
-                # 使用 SQLite 在线备份接口保存整个原业务库。
-                timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-                backup_path = output_directory / f"before-{timestamp}.sqlite3"
-                with closing(sqlite3.connect(config.database_path)) as source:
-                    with closing(sqlite3.connect(backup_path)) as destination:
-                        source.backup(destination)
-                        assert destination.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            # 从固定记录生成同一机台的多行文字对照。
+            template = build_fixed_records(config.evidence_directory)[0]
+            original = next(record for record in original_records if record["cycle_id"] == template.cycle_id)
+            cycle_id = "SIM_FILTER_MULTI_20261016"
+            supplement = replace(
+                template,
+                cycle_id=cycle_id,
+                machine_id=original["machine_id"],
+                recognized_lines=template.recognized_lines + ("2926214D", "834"),
+                measurement_frequencies=(),
+                evidence_directory=str(Path(original["evidence_directory"]).with_name(cycle_id)),
+            )
 
-                # 复用固定数据模板，仅增加多行命中这一项对照。
-                template = build_fixed_records(config.evidence_directory)[0]
-                cycle_id = "SIM_FILTER_MULTI_20261016"
-                supplement = replace(
-                    template,
-                    cycle_id=cycle_id,
-                    recognized_lines=template.recognized_lines + ("2926214D", "834"),
-                    measurement_frequencies=(),
-                    evidence_directory=str(config.evidence_directory / cycle_id),
-                )
-                with closing(sqlite3.connect(config.database_path)) as connection:
-                    # 将本次连接的 SQLite 临时处理保存在内存中。
-                    connection.execute("PRAGMA temp_store=MEMORY")
-                    with connection:
-                        connection.execute("BEGIN IMMEDIATE")
-                        insert_records(connection, [supplement])
-                added_cycles.append(cycle_id)
-            finally:
-                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+            # 只向补充记录所属的月份写入。
+            month_path = repository.ensure_month_database(supplement.finish_time)
+            with closing(sqlite3.connect(config.database_path)) as connection, connection:
+                connection.execute("ATTACH DATABASE ? AS target_month", (str(month_path),))
+                connection.execute("PRAGMA temp_store=MEMORY")
+                connection.execute("BEGIN IMMEDIATE")
+                insert_records(connection, [supplement], "target_month")
+            added_cycles.append(cycle_id)
+        finally:
+            database.close()
 
     # 重新读取周期并核对原始记录和数据库结构未发生变化。
-    with closing(sqlite3.connect(config.database_path)) as connection:
-        connection.row_factory = sqlite3.Row
-        records = [dict(row) for row in connection.execute(
-            "SELECT * FROM cycle_records ORDER BY cycle_id"
-        )]
-        current_records = {record["cycle_id"]: record for record in records}
-        assert all(current_records[record["cycle_id"]] == record for record in original_records)
-        assert original_schema == connection.execute(
-            "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
-        ).fetchall()
-        assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    records, schemas = read_history_snapshot(repository)
+    current_records = {record["cycle_id"]: record for record in records}
+    assert all(current_records[record["cycle_id"]] == record for record in original_records)
+    assert all(schemas[path] == schema for path, schema in original_schema.items())
 
     # 定义生产场景的查询条件，附加条件沿用现有接口字段。
     scenarios = [
@@ -171,7 +180,7 @@ def verify_history_filters() -> None:
                 current_records["T07"]["finish_time"]
             ).astimezone().date()
             parameters.update(
-                machine_id="3", review_status="reviewed",
+                machine_id=current_records["T07"]["machine_id"], review_status="reviewed",
                 start_date=target_date, end_date=target_date,
             )
 
@@ -180,14 +189,15 @@ def verify_history_filters() -> None:
         expected_records.sort(
             key=lambda record: (record["finish_time"], record["cycle_id"]), reverse=True
         )
-        expected_cycles = [record["cycle_id"] for record in expected_records]
+        expected_capped = len(expected_records) >= service.max_total_count
+        expected_cycles = [record["cycle_id"] for record in expected_records[:service.max_total_count]]
         excluded_cycles = sorted(set(current_records) - set(expected_cycles))
 
         # 调用真实服务并逐页检查顺序、总数、重复和越界空页。
         page_size = 1 if name == "分页每页一条" else 100
+        page_count = max(1, (len(expected_cycles) + page_size - 1) // page_size)
         actual_cycles = []
         pages = []
-        page_count = max(1, (len(expected_cycles) + page_size - 1) // page_size)
         for page_number in range(1, page_count + 2):
             response = service.list_records(
                 **parameters, page=page_number, page_size=page_size
@@ -200,6 +210,7 @@ def verify_history_filters() -> None:
                 "total": response["total"],
                 "passed": page_cycles == expected_cycles[offset:offset + page_size]
                 and response["total"] == len(expected_cycles)
+                and response["total_capped"] == expected_capped
                 and response["total_pages"] == page_count,
             })
             actual_cycles.extend(page_cycles)

@@ -1,0 +1,307 @@
+"""验证月库边界、跨月历史查询和已移走照片的现场操作。"""
+
+import shutil
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import date, datetime, timedelta, timezone
+from unittest.mock import Mock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from src.api.app import create_app
+from src.config_util import AppConfig, read_configuration_settings
+from src.database import Database, initialize_database_schema
+from src.repo import cycle_record_repo
+from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo
+from src.service import cycle_record_service
+from src.service.cycle_record_service import CycleRecordService
+from src.service.evidence_service import EvidenceService
+
+
+@pytest.fixture
+def installation(tmp_path):
+    """建立配置、主库和照片根目录分离的安装目录。"""
+    config_dir = tmp_path / "settings"
+    config_dir.mkdir()
+    (config_dir / "config.yaml").write_text(
+        "application:\n  database_path: ../database/beltvision.sqlite3\n  evidence_directory: ../photos\n"
+        "camera:\n  mvs_development_directory: ../sdk\n",
+        encoding="utf-8",
+    )
+    database = Database(AppConfig(**read_configuration_settings(config_dir)))
+    initialize_database_schema(database.config.database_path)
+    return (
+        database,
+        config_dir,
+    )
+
+
+def write_cycle(database, cycle_id, finish_time, *, pending=False, machine_id="1"):
+    """按完成日创建记录与两张临时证据图。"""
+    day = datetime.fromisoformat(finish_time).astimezone().strftime("%Y/%m/%d")
+    directory = database.config.evidence_directory / day / machine_id / cycle_id
+    directory.mkdir(parents=True)
+    for filename in ("1.jpg", "2.jpg"):
+        (directory / filename).write_bytes(b"photo")
+
+    record = CycleRecord(
+        machine_id=machine_id,
+        cycle_id=cycle_id,
+        start_time=finish_time,
+        finish_time=finish_time,
+        recognized_lines=("BATCHBELT2025", "1234567A", "832", "14"),
+        final_frequency_hz=123.0,
+        measurement_frequencies=(),
+        evidence_directory=directory,
+        needs_review=pending,
+        review_reason="请复核" if pending else None,
+    )
+    database.write_cycle_record(record)
+    return record
+
+
+def read_table_names(database_path):
+    """读取数据库中实际存在的表。"""
+    with closing(sqlite3.connect(database_path)) as connection:
+        return {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+
+def test_empty_installation_exposes_only_global_tables_and_empty_history(installation):
+    database, config_dir = installation
+    assert {"machine", "abnormal_events"} <= read_table_names(database.config.database_path)
+    assert not any(name.startswith("cycle_") for name in read_table_names(database.config.database_path))
+    service = CycleRecordService(database.cycle_record_repo)
+    assert service.list_record_machines() == {"machines": []}
+    assert service.list_records()["total"] == 0
+    assert service.list_records()["records"] == []
+    assert service.get_daily_summary(date.today()) == {"recognition_count": 0, "pending_review_count": 0}
+    assert not database.cycle_record_repo.month_directory.exists()
+
+    # 正式接口和快照均已移除旧任务。
+    token = "m" * 32
+    with TestClient(
+        create_app(config_dir, token=token),
+        base_url="http://127.0.0.1/api/v1/",
+        client=("127.0.0.1", 50001),
+        headers={"Authorization": f"Bearer {token}"},
+    ) as client:
+        state = client.get("state").json()["data"]
+        assert "archiving" not in state and "last_archive" not in state
+        assert client.post("archive/start").status_code == 404
+        assert client.get("configuration/archive-directory").status_code == 404
+        paths = client.app.openapi()["paths"]
+        assert not paths["/api/v1/monitoring/start"]["post"].get("parameters")
+
+
+@pytest.mark.parametrize("old_table", ["cycle_records", "measurement_records"])
+def test_old_main_database_stops_startup_and_preserves_original_file(tmp_path, old_table):
+    database_path = tmp_path / "beltvision.sqlite3"
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.execute(f"CREATE TABLE {old_table} (original TEXT)")
+        connection.execute(f"INSERT INTO {old_table} VALUES ('保留旧记录')")
+    original = database_path.read_bytes()
+
+    # 接口启动和监测初始化都拒绝旧库，原库文件逐字节保留。
+    with pytest.raises(ValueError, match=rf"{old_table}.*重建新库"):
+        initialize_database_schema(database_path)
+    database = Database(AppConfig(database_path, tmp_path / "photos", tmp_path / "sdk"))
+    with pytest.raises(ValueError, match="重建新库"):
+        database.initialize()
+    assert not database.lock_acquired
+    assert database_path.read_bytes() == original
+    assert not (tmp_path / "cycles").exists()
+
+
+def test_old_uncheckpointed_database_keeps_main_and_wal(tmp_path):
+    # 复制旧软件意外退出时尚未合并的主库和 WAL。
+    running_path = tmp_path / "beltvision.sqlite3"
+    installation_dir = tmp_path / "installation"
+    installation_dir.mkdir()
+    with closing(sqlite3.connect(running_path)) as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("CREATE TABLE cycle_records (original TEXT)")
+        connection.execute("INSERT INTO cycle_records VALUES ('未合并的记录')")
+        connection.commit()
+        for path in tmp_path.glob("beltvision.sqlite3*"):
+            shutil.copyfile(path, installation_dir / path.name)
+
+    # 两种启动入口均应识别仅写在 WAL 中的旧周期表。
+    main_path = installation_dir / running_path.name
+    wal_path = installation_dir / "beltvision.sqlite3-wal"
+    original_main = main_path.read_bytes()
+    original_wal = wal_path.read_bytes()
+    with pytest.raises(ValueError, match="cycle_records.*重建新库"):
+        initialize_database_schema(main_path)
+    database = Database(AppConfig(main_path, tmp_path / "photos", tmp_path / "sdk"))
+    with pytest.raises(ValueError, match="cycle_records.*重建新库"):
+        database.initialize()
+
+    # 旧主库和已提交的 WAL 内容逐字节保留。
+    assert main_path.read_bytes() == original_main
+    assert wal_path.read_bytes() == original_wal
+    assert (installation_dir / "beltvision.sqlite3-shm").is_file()
+
+
+@pytest.mark.parametrize("offset_hours", [8, -5])
+def test_local_month_clipping_and_daily_summary(installation, monkeypatch, offset_hours):
+    database, _ = installation
+    local_zone = timezone(timedelta(hours=offset_hours))
+
+    class LocalDateTime(datetime):
+        def astimezone(self, target=None):
+            local_time = self if self.tzinfo else self.replace(tzinfo=local_zone)
+            return datetime.astimezone(local_time, target or local_zone)
+
+    # 固定现场时区，在本地午夜的前后各写入一条记录。
+    monkeypatch.setattr(cycle_record_repo, "datetime", LocalDateTime)
+    monkeypatch.setattr(cycle_record_service, "datetime", LocalDateTime)
+    midnight = datetime(2026, 1, 1, tzinfo=local_zone)
+    before = (midnight - timedelta(microseconds=1)).astimezone(timezone.utc)
+    write_cycle(database, "prior-year", before.isoformat())
+    write_cycle(database, "new-year", midnight.astimezone(timezone.utc).isoformat(), pending=True)
+    repo = database.cycle_record_repo
+    assert repo.find_record_month("prior-year").name == "2025-12.sqlite3"
+    assert repo.find_record_month("new-year").name == "2026-01.sqlite3"
+
+    # 记录实际打开的文件，检查单月、单年和今日统计只访问命中的月库。
+    service = CycleRecordService(repo)
+    connect = Mock(wraps=sqlite3.connect)
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    for start, end in [(date(2025, 12, 1), date(2025, 12, 31)), (None, date(2025, 12, 31))]:
+        connect.reset_mock()
+        rows = service.list_records(start_date=start, end_date=end)["records"]
+        assert [row["cycle_id"] for row in rows] == ["prior-year"]
+        assert repo.month_directory / "2026-01.sqlite3" not in [call.args[0] for call in connect.call_args_list]
+
+    connect.reset_mock()
+    page = service.list_records(start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
+    assert [record["cycle_id"] for record in page["records"]] == ["new-year"]
+    assert repo.month_directory / "2025-12.sqlite3" not in [call.args[0] for call in connect.call_args_list]
+    connect.reset_mock()
+    assert service.get_daily_summary(midnight.date()) == {"recognition_count": 1, "pending_review_count": 1}
+    assert [call.args[0] for call in connect.call_args_list] == [repo.month_directory / "2026-01.sqlite3"]
+
+
+def test_month_page_order_cap_and_short_circuit(installation, monkeypatch):
+    database, _ = installation
+    for cycle_id, month in [("old", 1), ("middle-a", 4), ("middle-b", 4), ("recent", 8)]:
+        write_cycle(database, cycle_id, f"2025-{month:02}-15T12:00:00+00:00")
+
+    # 四类文字组合跨月分页，同一时刻按周期编号倒序。
+    service = CycleRecordService(database.cycle_record_repo)
+    filters = {
+        "text_query": "BELT",
+        "text_length": "long",
+        "additional_text_conditions": [
+            {"length": "8", "text": "1234"},
+            {"length": "3", "text": "832"},
+            {"length": "2", "text": "14"},
+        ],
+    }
+    pages = [service.list_records(page=index, page_size=2, **filters) for index in (1, 2)]
+    assert [row["cycle_id"] for page in pages for row in page["records"]] == ["recent", "middle-b", "middle-a", "old"]
+    assert all(page["total"] == 4 and page["total_pages"] == 2 and not page["total_capped"] for page in pages)
+
+    # 总数达到封顶就停止访问更老月库，并截断末页。
+    service = CycleRecordService(database.cycle_record_repo, max_total_count=3)
+    connect = Mock(wraps=sqlite3.connect)
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    second = service.list_records(page=2, page_size=2, **filters)
+    assert second["total"] == 3 and second["total_capped"]
+    assert [record["cycle_id"] for record in second["records"]] == ["middle-a"]
+    assert service.list_records(page=3, page_size=2, **filters)["records"] == []
+    january = database.cycle_record_repo.month_directory / "2025-01.sqlite3"
+    assert january not in [call.args[0] for call in connect.call_args_list]
+
+
+def test_simultaneous_first_cycles_publish_one_complete_month(installation, monkeypatch):
+    database, _ = installation
+    repo = database.cycle_record_repo
+    finish_time = "2026-05-01T12:00:00+00:00"
+    initialize = Mock(wraps=CycleRecordRepo.initialize_schema)
+    monkeypatch.setattr(CycleRecordRepo, "initialize_schema", staticmethod(initialize))
+    barrier = threading.Barrier(6)
+
+    def save_first_cycle(index):
+        barrier.wait(timeout=5)
+        month_path = CycleRecordRepo(database.config.database_path).ensure_month_database(finish_time)
+        write_cycle(database, f"session-{index}", finish_time, machine_id=str(index))
+        return month_path
+
+    with ThreadPoolExecutor(max_workers=6) as workers:
+        paths = set(workers.map(save_first_cycle, range(6)))
+    assert paths == {repo.month_directory / "2026-05.sqlite3"}
+    assert initialize.call_count == 1
+    assert repo.get_record_page(text_query="BELT")["total"] == 6
+
+    # 月库独立持有周期、索引和 WAL 配置。
+    month_path = paths.pop()
+    assert {"cycle_records", "cycle_text_index", "cycle_text_fts"} <= read_table_names(month_path)
+    assert not {"machine", "abnormal_events", "cycle_archive_state"} & read_table_names(month_path)
+    with closing(sqlite3.connect(month_path)) as connection:
+        assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+
+def test_old_month_review_edit_and_missing_evidence(installation):
+    database, config_dir = installation
+    machine_id = str(database.machine_repo.insert("一号机", "CAM1", "METER1"))
+    old = write_cycle(database, "session-1", "2025-04-18T12:00:00+00:00", pending=True, machine_id=machine_id)
+    pending = write_cycle(database, "session-2", old.finish_time, pending=True, machine_id=machine_id)
+    retained_id = EvidenceService.build_image_id(old.cycle_id, "1.jpg")
+
+    # 改名后写入新月记录，旧月仍展示在册机台的最新名称。
+    with closing(sqlite3.connect(database.config.database_path)) as connection, connection:
+        connection.execute("UPDATE machine SET machine_name = '检测机' WHERE id = ?", (machine_id,))
+    write_cycle(database, "newer", "2026-08-05T12:00:00+00:00", machine_id=machine_id)
+    repo = database.cycle_record_repo
+    assert repo.get_record(old.cycle_id)["machine_name"] == "检测机"
+    assert {row["machine_name"] for row in repo.get_record_page()["records"]} == {"检测机"}
+    assert repo.list_record_machines() == [{"machine_id": machine_id, "machine_name": "检测机"}]
+
+    # 删除机台后，各月详情回退到各自快照，下拉显示最近记录的快照。
+    database.machine_repo.soft_delete(int(machine_id))
+    assert repo.get_record(old.cycle_id)["machine_name"] == "一号机"
+    assert repo.get_record("newer")["machine_name"] == "检测机"
+    assert repo.list_record_machines() == [{"machine_id": machine_id, "machine_name": "检测机"}]
+
+    token = "m" * 32
+    with TestClient(
+        create_app(config_dir, token=token),
+        base_url="http://127.0.0.1/api/v1/",
+        client=("127.0.0.1", 50001),
+        headers={"Authorization": f"Bearer {token}"},
+    ) as client:
+        # 旧月复核和重试清理都只作用于该周期。
+        assert client.post("records/session-1/review", json={"selected_image_ids": [retained_id]}).status_code == 200
+        assert [file.name for file in old.evidence_directory.iterdir()] == ["1.jpg"]
+        (old.evidence_directory / "2.jpg").write_bytes(b"retry")
+        assert client.post("records/session-1/review/cleanup").status_code == 200
+        assert not (old.evidence_directory / "2.jpg").exists()
+        assert (pending.evidence_directory / "2.jpg").is_file()
+
+        # 移走旧月照片后仍可编辑、查询原值和生效值。
+        month_directory = old.evidence_directory.parents[2]
+        shutil.rmtree(month_directory)
+        edited = client.put("records/session-1", json={"reviewed_items": [{"category": "3", "text": "777"}]})
+        assert edited.status_code == 200
+        assert client.put("records/session-1/frequency", json={"reviewed_frequency_hz": "124.25"}).status_code == 200
+        detail = client.get("records/session-1").json()["data"]["record"]
+        assert detail["recognized_lines"] == list(old.recognized_lines) and detail["reviewed_lines"] == ["777"]
+        assert detail["original_frequency_hz"] == 123.0 and detail["final_frequency_hz"] == 124.25
+        matches = client.get("records", params={"text_query": "777", "text_match_mode": "exact"}).json()["data"]
+        assert [row["cycle_id"] for row in matches["records"]] == ["session-1"]
+
+        # 路径按配置目录解析，待复核记录仍受缺图拦截。
+        evidence = client.get("records/session-1/evidence").json()["data"]
+        assert evidence["state"] == "missing_directory"
+        relative_directory = old.evidence_directory.relative_to(database.config.evidence_directory)
+        assert evidence["relative_directory"] == relative_directory.as_posix()
+        blocked = client.post("records/session-2/review", json={
+            "selected_image_ids": [EvidenceService.build_image_id(pending.cycle_id, "1.jpg")],
+        })
+        assert blocked.status_code == 404
+        assert "证据目录不存在" in blocked.json()["message"]
+        assert repo.get_record(pending.cycle_id)["reviewed_at"] is None

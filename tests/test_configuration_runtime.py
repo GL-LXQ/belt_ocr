@@ -61,6 +61,27 @@ def create_configuration_file(configuration_directory: Path) -> None:
     )
 
 
+def test_obsolete_archive_section_is_ignored_on_start_and_save(tmp_path):
+    create_configuration_file(tmp_path)
+    config_file = tmp_path / "config.yaml"
+    with config_file.open("a", encoding="utf-8") as output:
+        output.write("\narchive:\n  archive_directory: evidence\n  archive_time: 25:75\n")
+        output.write("  auto_archive_enabled: obsolete\n")
+
+    # 旧段内的无效时间和重叠路径也不参与启动或保存校验。
+    assert load_config(tmp_path).evidence_directory == tmp_path / "evidence"
+    service = ConfigurationService(tmp_path)
+    original = service.read_configuration()
+    assert not any("archive" in key for key in original["settings"])
+    saved = service.save_configuration(
+        {"evidence_image_format": "bmp"},
+        lambda: {"machines": []},
+        expected_revision=original["revision"],
+    )
+    assert saved["settings"]["evidence_image_format"] == "bmp"
+    assert load_config(tmp_path).evidence_image_format == "bmp"
+
+
 @pytest.mark.parametrize("use_explicit_values", [False, True])
 def test_runtime_defaults_and_explicit_values(tmp_path: Path, use_explicit_values: bool) -> None:
     # 准备含显式旧值或缺省字段的配置文档。

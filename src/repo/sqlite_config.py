@@ -3,7 +3,7 @@
 import sqlite3
 import threading
 
-# 运行库写入和月度归档共用业务库写锁。
+# 串行执行监测和人工处理的写入事务。
 DATABASE_WRITE_LOCK = threading.Lock()
 
 # 统一数据库锁等待上限（秒），避免并发写入或慢查询短暂竞争时立即失败。

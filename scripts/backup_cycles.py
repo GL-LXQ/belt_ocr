@@ -69,7 +69,7 @@ def read_snapshot_records(database_path: Path, format_version: int = 2) -> tuple
 
     Args:
         database_path: 要以只读方式检查的数据库快照。
-        format_version: 清单格式版本，1 读取历史表，2 读取周期表。
+        format_version: 清单格式版本，1 和 2 读取旧单库，3 读取月库。
 
     Returns:
         返回示例：
@@ -78,19 +78,32 @@ def read_snapshot_records(database_path: Path, format_version: int = 2) -> tuple
                 1,  # 机器记录总数，含已停用或软删除机器
             )
     """
-    # 以只读方式检查 SQLite 文件完整性。
-    with closing(sqlite3.connect(database_path.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
+    # 从主库读取机台数，按清单版本选择记录所在的数据库。
+    uri = database_path.as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as connection:
         if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("业务库完整性检查失败。")
-        # 读取周期记录的证据目录和机器总数。
-        record_query = (
-            "SELECT session_id, evidence_directory FROM measurement_records ORDER BY session_id"
-            if format_version == 1 else
-            "SELECT cycle_id, evidence_directory FROM cycle_records ORDER BY cycle_id"
-        )
-        records = connection.execute(record_query).fetchall()
         machine_count = connection.execute("SELECT COUNT(*) FROM machine").fetchone()[0]
-    return records, machine_count
+        if format_version < 3:
+            table = "measurement_records" if format_version == 1 else "cycle_records"
+            identity = "session_id" if format_version == 1 else "cycle_id"
+            records = connection.execute(f"SELECT {identity}, evidence_directory FROM {table} ORDER BY 1").fetchall()
+            return (
+                records,
+                machine_count,
+            )
+
+    # 分别检查每个月的快照并收集对应的证据路径。
+    records = []
+    for month_path in CycleRecordRepo(database_path).list_month_databases():
+        with closing(sqlite3.connect(month_path.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
+            if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise ValueError(f"月库完整性检查失败：{month_path.name}")
+            records.extend(connection.execute("SELECT cycle_id, evidence_directory FROM cycle_records"))
+    return (
+        sorted(records),
+        machine_count,
+    )
 
 
 def resolve_backup_path(backup_directory: Path, relative_path: str) -> Path:
@@ -140,7 +153,7 @@ def validate_backup_manifest(manifest: dict) -> None:
     # 检查版本、来源和汇总字段。
     if not isinstance(manifest, dict) or type(manifest.get("format_version")) is not int:
         raise ValueError("备份清单格式不合法。")
-    if manifest["format_version"] not in {1, 2}:
+    if manifest["format_version"] not in {1, 2, 3}:
         raise ValueError("不支持的备份清单版本。")
     for name in ("created_at_utc", "source_database", "source_evidence_root"):
         if not isinstance(manifest.get(name), str) or not manifest[name]:
@@ -259,7 +272,11 @@ def verify_backup(backup_directory: Path, *, manifest: dict | None = None) -> di
         if not images:
             raise ValueError(f"记录缺少 JPG / JPEG / BMP 证据：{item[identity_key]}")
         image_paths.update(path.relative_to(backup_directory).as_posix() for path in images)
-    if expected_paths != image_paths | {"measurements.sqlite3"}:
+    database_files = {"measurements.sqlite3"}
+    if manifest["format_version"] == 3:
+        months = CycleRecordRepo(backup_directory / "measurements.sqlite3").list_month_databases()
+        database_files.update(path.relative_to(backup_directory).as_posix() for path in months)
+    if expected_paths != image_paths | database_files:
         raise ValueError("备份图片与记录目录不一致。")
 
     # 核对清单中的总数并返回检查结果。
@@ -325,33 +342,33 @@ def restore_backup(backup_directory: Path, destination: Path) -> Path:
 
     # 仅在复制库内按周期重映射路径，其他业务字段保持原值。
     database_path = destination / "measurements.sqlite3"
-    with closing(sqlite3.connect(database_path.as_uri() + "?mode=rw", uri=True)) as connection:
-        connection.execute("PRAGMA journal_mode=DELETE")
-        with connection:
-            # 只迁移已校验的恢复副本，并转换其清单身份字段。
-            CycleRecordRepo.initialize_schema(connection)
-            if manifest["format_version"] == 1:
-                for item in manifest["records"]:
-                    item["cycle_id"] = item.pop("session_id")
-                manifest["cycle_count"] = manifest.pop("measurement_count")
-                manifest["format_version"] = 2
+    # 按原备份结构选择周期表，旧备份保留其原始格式。
+    mappings = {item.get("cycle_id", item.get("session_id")): item for item in manifest["records"]}
+    version = manifest["format_version"]
+    table = "measurement_records" if version == 1 else "cycle_records"
+    identity = "session_id" if version == 1 else "cycle_id"
+    record_paths = CycleRecordRepo(database_path).list_month_databases() if version == 3 else [database_path]
 
-            # 按周期编号重映射恢复副本的证据目录。
-            for item in manifest["records"]:
-                evidence_directory = str(destination / item["backup_directory"])
+    # 每个月只连接一次，在同一事务中更新其证据目录。
+    for record_path in record_paths:
+        with closing(sqlite3.connect(record_path)) as connection, connection:
+            connection.execute("PRAGMA journal_mode=WAL" if version == 3 else "PRAGMA journal_mode=DELETE")
+            for (cycle_id,) in connection.execute(f"SELECT {identity} FROM {table}"):
+                item = mappings[cycle_id]
+                item["source_directory"] = str(destination / item["backup_directory"])
                 connection.execute(
-                    "UPDATE cycle_records SET evidence_directory=? WHERE cycle_id=?",
-                    (evidence_directory, item["cycle_id"]),
+                    f"UPDATE {table} SET evidence_directory = ? WHERE {identity} = ?",
+                    (item["source_directory"], cycle_id),
                 )
-                item["source_directory"] = evidence_directory
 
     # 更新恢复副本的清单并再次核对全部内容。
     manifest["created_at_utc"] = datetime.now(timezone.utc).isoformat()
     manifest["source_database"] = str(database_path)
     manifest["source_evidence_root"] = str(destination / "evidence")
+    changed_files = {path.relative_to(destination).as_posix() for path in record_paths}
     for item in manifest["files"]:
-        if item["path"] == "measurements.sqlite3":
-            item.update(describe_file(database_path, destination))
+        if item["path"] in changed_files:
+            item.update(describe_file(destination / item["path"], destination))
     verify_backup(destination, manifest=manifest)
 
     # 所有内容通过校验后才排他写入正式清单，不覆盖已有文件。
@@ -414,21 +431,31 @@ def create_backup(
         if time.monotonic() > deadline:
             raise TimeoutError("业务库快照超时，请避开写入繁忙时段重试。")
 
-    snapshot_path = staging_directory / "measurements.sqlite3"
-    with closing(sqlite3.connect(database_path.as_uri() + "?mode=ro", uri=True, timeout=0.05)) as source:
-        source.execute("PRAGMA query_only=ON")
-        with closing(sqlite3.connect(snapshot_path)) as snapshot:
-            source.backup(snapshot, pages=128, progress=check_progress, sleep=0.05)
+    def copy_snapshot(source_path: Path, target: Path) -> dict:
+        """生成独立 SQLite 快照并记录摘要。"""
+        target.parent.mkdir(parents=True, exist_ok=True)
+        uri = source_path.as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as source, closing(sqlite3.connect(target)) as copy:
+            source.backup(copy, pages=128, progress=check_progress, sleep=0.05)
+            copy.execute("PRAGMA journal_mode=DELETE")
+        return describe_file(target, staging_directory)
 
-            # 仅将备份副本转换为独立文件，避免携带 WAL 旁文件。
-            snapshot.execute("PRAGMA journal_mode=DELETE")
-            # 将旧库快照迁移为新格式，不修改源业务库。
-            with snapshot:
-                CycleRecordRepo.initialize_schema(snapshot)
-    records, machine_count = read_snapshot_records(snapshot_path.resolve())
+    # 从主库快照识别备份格式。
+    snapshot_path = staging_directory / "measurements.sqlite3"
+    files = [copy_snapshot(database_path, snapshot_path)]
+    with closing(sqlite3.connect(snapshot_path)) as snapshot:
+        tables = {row[0] for row in snapshot.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    version = 1 if "measurement_records" in tables else 2 if "cycle_records" in tables else 3
+
+    # 分月安装额外收录全部已有月库。
+    if version == 3:
+        for month_path in CycleRecordRepo(database_path).list_month_databases():
+            files.append(copy_snapshot(month_path, staging_directory / "cycles" / month_path.name))
+    database_count = len(files)
+    records, machine_count = read_snapshot_records(snapshot_path.resolve(), version)
+    identity = "session_id" if version == 1 else "cycle_id"
 
     # 为快照引用的每个证据目录记录备份路径，同一目录只复制一次。
-    files = [describe_file(snapshot_path, staging_directory)]
     mappings = []
     copied_directories = set()
     for cycle_id, source_directory in records:
@@ -439,7 +466,7 @@ def create_backup(
             raise ValueError(f"证据目录超出配置根目录：{cycle_id}")
         relative_directory = Path("evidence") / evidence_directory.relative_to(evidence_root)
         mappings.append({
-            "cycle_id": cycle_id,
+            identity: cycle_id,
             "source_directory": source_directory,
             "backup_directory": relative_directory.as_posix(),
         })
@@ -485,13 +512,13 @@ def create_backup(
 
     # 保存快照来源、文件清单和恢复时需要的每条记录路径映射。
     manifest = {
-        "format_version": 2,
+        "format_version": version,
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "source_database": str(database_path),
         "source_evidence_root": str(evidence_root),
-        "cycle_count": len(records),
+        ("measurement_count" if version == 1 else "cycle_count"): len(records),
         "machine_count": machine_count,
-        "image_count": len(files) - 1,
+        "image_count": len(files) - database_count,
         "records": mappings,
         "files": files,
     }

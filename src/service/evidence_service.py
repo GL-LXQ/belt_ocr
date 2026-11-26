@@ -11,6 +11,7 @@ from errno import ELOOP
 from pathlib import Path
 from typing import BinaryIO
 
+from src.config_util import read_configuration_settings
 from src.evidence_order import build_evidence_image_sort_key
 from src.evidence_storage import FREQUENCY_IMAGE_PATH
 from src.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
@@ -73,6 +74,43 @@ class EvidenceService:
             raise ConflictError("证据目录不是绝对路径，请核对原始记录。")
         return directory
 
+    def get_relative_directory(self, cycle_id: str, record: dict) -> str | None:
+        """返回缺失目录在当前证据根下的路径，根外目录不提供相对路径。
+
+        Args:
+            cycle_id: 请求查看的周期编号。
+            record: 已定位的周期记录。
+
+        Returns:
+            用正斜线分隔的相对路径，无法对应当前根目录时为空。
+        """
+        # 获取当前运行配置。
+        service = self.cycle_record_service
+        database = service.database_provider() if service.database_provider else None
+
+        try:
+            if database is None:
+                # 停机时从 YAML 读取已解析的证据根目录。
+                if service.configuration_directory is None:
+                    return None
+                root = read_configuration_settings(service.configuration_directory)["evidence_directory"]
+            else:
+                # 统一运行配置中的相对路径、上级目录和目录别名。
+                root = database.config.evidence_directory
+                if not root.is_absolute():
+                    if service.configuration_directory is None:
+                        return None
+                    root = service.configuration_directory / root
+                root = root.resolve()
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+            return None
+
+        # 只展示已登记目录在证据根下的部分。
+        directory = self.read_saved_directory(cycle_id, record)
+        if ".." in directory.parts or not directory.is_relative_to(root):
+            return None
+        return directory.relative_to(root).as_posix()
+
     def resolve_directory(self, cycle_id: str) -> Path:
         """核对周期证据目录存在、可访问且不经链接跳转。
 
@@ -122,11 +160,12 @@ class EvidenceService:
         except OSError as error:
             raise ConflictError("证据目录读取失败。") from error
 
-    def list_files(self, cycle_id: str) -> tuple[list[EvidenceFile], str]:
+    def list_files(self, cycle_id: str, record: dict | None = None) -> tuple[list[EvidenceFile], str]:
         """仅枚举一条记录目录当前层的 JPG、JPEG 和 BMP 文件。
 
         Args:
             cycle_id: 请求查看的周期编号。
+            record: 同一请求中已读取的周期记录。
 
         Returns:
             (
@@ -134,7 +173,7 @@ class EvidenceService:
                 "available",  # 目录读取状态
             )
         """
-        return self._list_files(cycle_id, apply_retained=True)
+        return self._list_files(cycle_id, apply_retained=True, record=record)
 
     def list_all_files(self, cycle_id: str) -> tuple[list[EvidenceFile], str]:
         """枚举当前周期目录内的全部普通 JPG、JPEG 和 BMP 文件。
@@ -147,17 +186,19 @@ class EvidenceService:
         """
         return self._list_files(cycle_id, apply_retained=False)
 
-    def find_frequency_image(self, cycle_id: str) -> EvidenceFile | None:
+    def find_frequency_image(self, cycle_id: str, record: dict | None = None) -> EvidenceFile | None:
         """查找当前周期单独保存的表屏截图。
 
         Args:
             cycle_id: 请求查看的周期编号。
+            record: 同一请求中已读取的周期记录。
 
         Returns:
             表屏截图的编号与路径，不可用时为空。
         """
         # 只接受周期记录中登记的固定截图路径。
-        record = self.cycle_record_service.get_record(cycle_id)["record"]
+        if record is None:
+            record = self.cycle_record_service.get_record(cycle_id)["record"]
         if not record or record.get("frequency_image_path") != FREQUENCY_IMAGE_PATH:
             return None
 
@@ -168,10 +209,16 @@ class EvidenceService:
             return None
         return EvidenceFile(self.build_image_id(cycle_id, FREQUENCY_IMAGE_PATH), image_path)
 
-    def _list_files(self, cycle_id: str, apply_retained: bool) -> tuple[list[EvidenceFile], str]:
+    def _list_files(
+        self,
+        cycle_id: str,
+        apply_retained: bool,
+        record: dict | None = None,
+    ) -> tuple[list[EvidenceFile], str]:
         """枚举证据文件并按需要应用已保存的留存清单。"""
         # 先确认周期记录和证据目录字段存在。
-        record = self.cycle_record_service.get_record(cycle_id)["record"]
+        if record is None:
+            record = self.cycle_record_service.get_record(cycle_id)["record"]
         saved_directory = self.read_saved_directory(cycle_id, record)
 
         # 读取已保存的留存清单。

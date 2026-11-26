@@ -3,7 +3,6 @@
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
-import re
 
 from src.exceptions import ConfigurationValidationError
 from src.yaml_document import load_yaml_document
@@ -329,10 +328,6 @@ class AppConfig:
     displacement_filter: DisplacementFilterConfig = field(
         default_factory=DisplacementFilterConfig
     )  # 图片初筛横向位移过滤配置
-    archive_directory: Path = Path("../archive")
-    auto_archive_enabled: bool = True
-    archive_time: str = "03:00"
-    archive_retention_months: int = 3
 
     def get_frequency_range(self) -> tuple[float, float]:
         """读取并校验有效频率的闭区间。
@@ -356,23 +351,6 @@ class AppConfig:
             self.minimum_frequency_hz,
             self.maximum_frequency_hz,
         )
-
-    def validate_archive(self) -> None:
-        """检查归档时间、保留月数及目录边界。"""
-        # 检查页面和 YAML 共用的三个调度参数。
-        if type(self.auto_archive_enabled) is not bool:
-            raise ConfigurationValidationError("启用自动归档必须是布尔值。", "auto_archive_enabled")
-        if type(self.archive_retention_months) is not int or self.archive_retention_months < 1:
-            raise ConfigurationValidationError("保留整月数必须是至少为 1 的整数。", "archive_retention_months")
-        time_pattern = r"(?:[01][0-9]|2[0-3]):[0-5][0-9]"
-        if not isinstance(self.archive_time, str) or not re.fullmatch(time_pattern, self.archive_time):
-            raise ConfigurationValidationError("每日归档时间必须是 24 小时制 HH:MM。", "archive_time")
-
-        # 比较实际目录，同时拦截相同路径和双向嵌套。
-        archive = self.archive_directory.resolve()
-        evidence = self.evidence_directory.resolve()
-        if archive.is_relative_to(evidence) or evidence.is_relative_to(archive):
-            raise ConfigurationValidationError("归档目录和证据目录不能相同或互相包含。", "archive_directory")
 
     def __post_init__(self) -> None:
         """将缺省或合法字典形式的位移过滤配置转换为数据类实例。"""
@@ -404,7 +382,6 @@ class AppConfig:
             返回示例：
                 None  # 配置符合运行要求，非法配置抛出 ValueError
         """
-        self.validate_archive()
 
         # 证据图片保存格式只接受 JPG 或 BMP。
         if self.evidence_image_format not in ("jpg", "bmp"):
@@ -597,7 +574,7 @@ def prepare_configuration_settings(section_settings: dict, configuration_directo
     # 按固定段落顺序合并公共参数，并记录每个键的来源段落。
     settings = {}
     source_sections: dict[str, str] = {}
-    for section_name in ("application", "camera", "ocr", "frequency", "machine", "io", "archive"):
+    for section_name in ("application", "camera", "ocr", "frequency", "machine", "io"):
         for name, value in (section_settings.get(section_name) or {}).items():
             # 忽略已经移除的公共帧率参数。
             if name in ("camera_frame_rate_enabled", "camera_frame_rate_fps"):
@@ -626,8 +603,7 @@ def prepare_configuration_settings(section_settings: dict, configuration_directo
             settings[name] = value
 
     # 将必填路径转换为相对配置目录的绝对路径。
-    settings.setdefault("archive_directory", AppConfig.__dataclass_fields__["archive_directory"].default)
-    for path_name in ("database_path", "evidence_directory", "mvs_development_directory", "archive_directory"):
+    for path_name in ("database_path", "evidence_directory", "mvs_development_directory"):
         settings[path_name] = (configuration_directory / settings[path_name]).resolve()
 
     # 模板目录以配置文件所在目录为基准。

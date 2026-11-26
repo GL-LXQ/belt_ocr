@@ -45,7 +45,7 @@ from src.models import Cycle, CycleFrame, FrequencyMeasurement, RuntimeEvent, Pu
 from src.async_utils import run_blocking_operation
 from src.text_recognizer import FrameProcessingStats, TextRecognizer
 from src.database import Database
-from src.repo.cycle_record_repo import CycleRecord
+from src.repo.cycle_record_repo import CycleRecord, get_local_finish_date
 
 
 logger = logging.getLogger(__name__)
@@ -2565,22 +2565,15 @@ class MachineRuntime:
         else:
             evidence_frames = ocr_result.selected_frames
 
-        # 根据周期开始时间确定证据图片的日期目录。
-        local_start_time = datetime.fromisoformat(cycle.start_time).astimezone()
-
-        # 按年、月、日、机器和周期生成本轮证据图片目录。
-        evidence_directory = (
-            self.config.evidence_directory
-            / f"{local_start_time.year:04d}"
-            / f"{local_start_time.month:02d}"
-            / f"{local_start_time.day:02d}"
-            / cycle.machine_id
-            / cycle.cycle_id
-        )
+        # 按月库使用的完成日生成本轮证据目录。
+        finish_date = get_local_finish_date(cycle.finish_time)
+        evidence_directory = self.config.evidence_directory / finish_date.strftime("%Y/%m/%d")
+        evidence_directory = evidence_directory / cycle.machine_id / cycle.cycle_id
 
         # 生成本轮要写入数据库的周期记录。
         record = CycleRecord(
             machine_id=cycle.machine_id,
+            machine_name=self.machine_config.machine_name,
             cycle_id=cycle.cycle_id,
             start_time=cycle.start_time,
             finish_time=cycle.finish_time,

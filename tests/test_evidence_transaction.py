@@ -112,7 +112,8 @@ def test_save_failure_cleans_only_new_images_and_empty_directories(
         expected_error = EvidenceWriteError
         expected_message = "证据图片写入失败"
     else:
-        with closing(sqlite3.connect(database_path)) as connection, connection:
+        month_path = runtime.database.cycle_record_repo.ensure_month_database("2026-10-11T00:00:01+00:00")
+        with closing(sqlite3.connect(month_path)) as connection, connection:
             connection.execute(
                 "CREATE TRIGGER reject_cycle_record BEFORE INSERT ON cycle_records "
                 "BEGIN SELECT RAISE(ABORT, 'database rejected'); END"
@@ -153,9 +154,7 @@ def test_save_failure_cleans_only_new_images_and_empty_directories(
         assert encode_call.kwargs == {"image_format": evidence_image_format}
 
     # 失败周期不写入数据库记录。
-    with closing(sqlite3.connect(database_path)) as connection:
-        record_count = connection.execute("SELECT COUNT(*) FROM cycle_records")
-        assert record_count.fetchone() == (0,)
+    assert runtime.database.cycle_record_repo.get_record_page()["total"] == 0
 
 
 @pytest.mark.parametrize("evidence_image_format", [None, "jpg", "bmp"])
@@ -239,7 +238,8 @@ def test_runtime_commits_frequency_evidence_with_record(tmp_path: Path, database
 
     # 数据库拒写时回滚本次新图，保留原有证据文件。
     if database_rejects:
-        with closing(sqlite3.connect(database_path)) as connection, connection:
+        month_path = runtime.database.cycle_record_repo.ensure_month_database("2026-10-11T00:00:01+00:00")
+        with closing(sqlite3.connect(month_path)) as connection, connection:
             connection.execute(
                 "CREATE TRIGGER reject_cycle_record BEFORE INSERT ON cycle_records "
                 "BEGIN SELECT RAISE(ABORT, 'database rejected'); END"
@@ -260,21 +260,13 @@ def test_runtime_commits_frequency_evidence_with_record(tmp_path: Path, database
         assert decoded.size == (20, 12)
 
 
-def test_cycle_record_migration_preserves_legacy_record_and_adds_frequency_image_path(tmp_path: Path) -> None:
-    # 在临时数据库中恢复旧版周期表结构。
+def test_new_month_keeps_optional_frequency_image_path_and_idempotent_writes(tmp_path: Path) -> None:
     database_path = tmp_path / "database.sqlite3"
     initialize_database_schema(database_path)
     database = Database(SimpleNamespace(database_path=database_path))
     record = create_cycle_record(tmp_path / "cycle-1")
     database.write_cycle_record(record)
-    with closing(sqlite3.connect(database_path)) as connection, connection:
-        connection.execute("ALTER TABLE cycle_records DROP COLUMN frequency_image_path")
-
-    # 初始化旧库后保留已有证据字段，新增截图路径为空。
-    initialize_database_schema(database_path)
-    legacy = database.cycle_record_repo.get_record(record.cycle_id)
-    assert legacy["evidence_directory"] == str(record.evidence_directory)
-    assert legacy["frequency_image_path"] is None
+    assert database.cycle_record_repo.get_record(record.cycle_id)["frequency_image_path"] is None
 
     # 新周期保存相对路径并支持幂等写入。
     new_record = replace(record, cycle_id="cycle-2", frequency_image_path=FREQUENCY_IMAGE_PATH)

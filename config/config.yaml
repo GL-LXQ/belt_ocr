@@ -6,13 +6,6 @@ application:
   shutdown_timeout_ms: 30000    # 停止监测时，等待未完成后台任务结束的时间，单位毫秒
   frame_screening_memory_limit_mib: 4096    # 全部机器图片初筛内存预算，单位 MiB
 
-# 周期台账和皮带图片按完成月份封存
-archive:
-  archive_directory: ../archive   # 相对配置目录的归档路径
-  auto_archive_enabled: true   # 每天在监测停止时检查到期记录
-  archive_time: "03:00"   # 本地每日归档时间
-  archive_retention_months: 3   # 除当前月外保留的完整自然月数
-
 # 工业相机连接与采集
 camera:
   mvs_development_directory: D:\develop\other\MVS_Win_STD_5.1.1_261015\MVS\Development    # Windows 海康 MVS SDK 的 Development 目录，保留供工控机使用。

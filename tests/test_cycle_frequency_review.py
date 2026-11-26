@@ -192,46 +192,19 @@ def test_frequency_reads_current_range_and_checks_target_status(frequency_api, t
     # 独立接口必须显式提供频率，且只能作用于正常或已复核记录。
     assert client.put("records/cycle/frequency", json={}).status_code == 422
     assert client.put("records/missing/frequency", json=payload).status_code == 404
-    with closing(sqlite3.connect(database.config.database_path)) as connection, connection:
+    with closing(sqlite3.connect(database.cycle_record_repo.find_record_month("cycle"))) as connection, connection:
         connection.execute("UPDATE cycle_records SET needs_review = 1")
     assert client.put("records/cycle/frequency", json={"reviewed_frequency_hz": None}).status_code == 409
     assert database.cycle_record_repo.get_record("cycle")["final_frequency_hz"] == 125
 
 
-def test_upgrade_copies_original_frequency_only_once(tmp_path: Path):
-    database_path = tmp_path / "legacy.db"
-    with closing(sqlite3.connect(database_path)) as connection, connection:
-        # 用旧周期表和原有文字索引写入两种历史读数。
-        connection.execute("""
-            CREATE TABLE cycle_records (
-                cycle_id TEXT PRIMARY KEY, machine_id TEXT, start_time TEXT, finish_time TEXT,
-                recognized_lines TEXT, final_frequency_hz REAL, measurement_frequencies TEXT DEFAULT '[]',
-                evidence_directory TEXT, needs_review INTEGER DEFAULT 0, review_reason TEXT,
-                reviewed_at TEXT, reviewed_lines TEXT
-            )
-        """)
-        CycleRecordRepo.initialize_text_index_schema(connection)
-        connection.executemany(
-            "INSERT INTO cycle_records (cycle_id, recognized_lines, final_frequency_hz) VALUES (?, '[]', ?)",
-            [("measured", 133.0), ("missing", None)],
-        )
+def test_reopening_month_keeps_original_frequency_after_edits(frequency_api):
+    client, database = frequency_api
+    insert_frequency_cycle(database, 133.0, False)
+    assert client.put("records/cycle/frequency", json={"reviewed_frequency_hz": None}).status_code == 200
 
-    # 升级后，仅已有读数的周期有原始值。
-    initialize_database_schema(database_path)
-    repository = CycleRecordRepo(database_path)
-    for cycle_id, original in (("measured", 133.0), ("missing", None)):
-        record = repository.get_record(cycle_id)
-        assert record["original_frequency_hz"] == record["final_frequency_hz"] == original
-        assert record["reviewed_frequency_hz"] is None and not record["frequency_reviewed"]
-
-    # 重复启动不回填原缺失记录，也不撤销已清空记录。
-    with closing(sqlite3.connect(database_path)) as connection, connection:
-        connection.executemany(
-            "UPDATE cycle_records SET final_frequency_hz = ?, frequency_reviewed = 1 WHERE cycle_id = ?",
-            [(None, "measured"), (120.5, "missing")],
-        )
-    initialize_database_schema(database_path)
-    cleared = repository.get_record("measured")
-    filled = repository.get_record("missing")
-    assert cleared["original_frequency_hz"] == 133.0 and cleared["final_frequency_hz"] is None
-    assert filled["original_frequency_hz"] is None and filled["reviewed_frequency_hz"] == 120.5
+    # 重开主库和月库后仍保留采集读数及人工清空标志。
+    initialize_database_schema(database.config.database_path)
+    record = CycleRecordRepo(database.config.database_path).get_record("cycle")
+    assert record["original_frequency_hz"] == 133.0
+    assert record["final_frequency_hz"] is None and record["frequency_reviewed"]

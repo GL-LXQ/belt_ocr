@@ -105,7 +105,8 @@ export function useRecords(
     const rawMachineId = route.query.machine_id
     const reviewStatus =
       typeof rawStatus === 'string' && VALID_REVIEW_STATUSES.has(rawStatus) ? rawStatus : ''
-    const machineId = typeof rawMachineId === 'string' && rawMachineId.trim() ? rawMachineId.trim() : ''
+    const machineId =
+      typeof rawMachineId === 'string' && rawMachineId.trim() ? rawMachineId.trim() : ''
     if (!reviewStatus && !machineId) return null
     return {
       review_status: reviewStatus,
@@ -233,6 +234,31 @@ export function useRecords(
     await load(1)
   }
 
+  // 仅对已经完成且确实零命中的文字查询开放跨月重查。
+  const canSearchAllDates = computed(() => {
+    const current = applied.value
+    return (
+      !request.loading.value &&
+      !request.error.value &&
+      !stale.value &&
+      request.data.value?.total === 0 &&
+      Boolean(current.start_date || current.end_date) &&
+      Boolean(
+        current.text_query ||
+        current.additional_text_conditions.some((condition) => condition.text),
+      )
+    )
+  })
+
+  async function searchAllDates() {
+    // 用产生空结果的原文字、机台与状态重新查询。
+    const dates = { start_date: '', end_date: '' }
+    filters.value = { ...filters.value, ...dates }
+    applied.value = { ...applied.value, ...dates }
+    filterNotice.value = ''
+    await load(1)
+  }
+
   /**
    * 通过顶部状态分段快捷切换复核状态并立即查询。
    * Args: status: 目标复核状态（空字符串代表全部）。
@@ -322,6 +348,8 @@ export function useRecords(
     revision,
     load,
     search,
+    canSearchAllDates,
+    searchAllDates,
     selectReviewStatus,
     reset,
   }

@@ -31,8 +31,8 @@ def create_review_service(
     # 将证据目录原样写入待复核记录。
     values = (
         "machine-1",
-        "start",
-        "finish",
+        "2026-10-16T00:00:00+00:00",
+        "2026-10-16T00:00:01+00:00",
         json.dumps(["OCR"]),
         50.0,
         str(evidence_directory),
@@ -41,7 +41,8 @@ def create_review_service(
         "需要复核",
         None,
     )
-    with closing(sqlite3.connect(database_path)) as connection, connection:
+    month_path = CycleRecordRepo(database_path).ensure_month_database(values[2])
+    with closing(sqlite3.connect(month_path)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         CycleRecordRepo.insert_or_verify_record(connection, cycle_id, values)
     return CycleRecordService(CycleRecordRepo(database_path)), evidence_directory

@@ -10,6 +10,7 @@ import pytest
 
 from scripts.backup_cycles import create_backup, restore_backup, verify_backup
 from src.database import initialize_database_schema
+from src.repo.cycle_record_repo import CycleRecordRepo
 from src.evidence_storage import FREQUENCY_IMAGE_PATH
 
 
@@ -24,7 +25,8 @@ def create_backup_source(tmp_path: Path):
     initialize_database_schema(database_path)
 
     # 写入记录中授权的绝对证据目录。
-    with closing(sqlite3.connect(database_path)) as connection, connection:
+    month_path = CycleRecordRepo(database_path).ensure_month_database("2026-10-20T00:00:01+00:00")
+    with closing(sqlite3.connect(month_path)) as connection, connection:
         connection.execute(
             "INSERT INTO cycle_records "
             "(cycle_id, machine_id, start_time, finish_time, recognized_lines, "
@@ -40,6 +42,7 @@ def create_backup_source(tmp_path: Path):
         )
     return SimpleNamespace(
         database_path=database_path,
+        month_path=month_path,
         evidence_root=evidence_root,
         evidence_directory=evidence_directory,
     )
@@ -78,7 +81,7 @@ def test_backup_and_restore_preserve_all_evidence_formats(
     assert {
         Path(item["path"]).name
         for item in manifest["files"]
-        if item["path"] != "measurements.sqlite3"
+        if item["path"].startswith("evidence/")
     } == set(filenames)
     assert verify_backup(backup_directory)["image_count"] == len(filenames)
     for filename, content in original_contents.items():
@@ -93,7 +96,7 @@ def test_backup_and_restore_preserve_all_evidence_formats(
         assert (restored_images / filename).read_bytes() == content
         assert (backup_source.evidence_directory / filename).read_bytes() == content
 
-    restored_database_path = restored_directory / "measurements.sqlite3"
+    restored_database_path = restored_directory / "cycles" / backup_source.month_path.name
     with closing(sqlite3.connect(restored_database_path)) as connection:
         restored_path = connection.execute(
             "SELECT evidence_directory FROM cycle_records WHERE cycle_id='cycle-1'"
@@ -113,6 +116,42 @@ def test_backup_reports_supported_formats_when_evidence_is_missing(
         )
 
 
+def test_restore_preserves_all_months_and_their_evidence(tmp_path: Path, backup_source) -> None:
+    # 为两个不同月份准备实际图片。
+    (backup_source.evidence_directory / "october.jpg").write_bytes(b"october")
+    previous_directory = backup_source.evidence_root / "2025" / "08" / "16" / "1" / "previous-cycle"
+    previous_directory.mkdir(parents=True)
+    (previous_directory / "august.jpg").write_bytes(b"august")
+
+    # 为旧月份写入一条可通过文字查询的周期。
+    finish_time = "2025-08-16T12:00:00+00:00"
+    repo = CycleRecordRepo(backup_source.database_path)
+    previous_month = repo.ensure_month_database(finish_time)
+    with closing(sqlite3.connect(previous_month)) as connection, connection:
+        connection.execute(
+            "INSERT INTO cycle_records (cycle_id, machine_id, start_time, finish_time, recognized_lines, "
+            "evidence_directory) VALUES (?, ?, ?, ?, ?, ?)",
+            ("previous-cycle", "1", finish_time, finish_time, '["OCRTEXT"]', str(previous_directory)),
+        )
+
+    # 从已校验的备份恢复全部月份。
+    backup = create_backup(backup_source.database_path, backup_source.evidence_root, tmp_path / "backup")
+    restored = restore_backup(backup, tmp_path / "restored")
+    assert verify_backup(restored)["cycle_count"] == 2
+
+    # 从恢复库跨月查找原文字，打开各自的恢复图片目录。
+    restored_repo = CycleRecordRepo(restored / "measurements.sqlite3")
+    rows = restored_repo.get_record_page(text_query="OCRTEXT")["records"]
+    assert [row["cycle_id"] for row in rows] == ["cycle-1", "previous-cycle"]
+    for row, name in zip(rows, ("october", "august"), strict=True):
+        directory = Path(row["evidence_directory"])
+        assert directory.is_relative_to(restored / "evidence")
+        assert (directory / f"{name}.jpg").read_bytes() == name.encode()
+    for month_path in restored_repo.list_month_databases():
+        with closing(sqlite3.connect(month_path)) as connection:
+            assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+
 def test_backup_and_restore_preserve_frequency_evidence(tmp_path: Path, backup_source) -> None:
     # 准备皮带图、表屏截图和相应的记录字段。
     evidence_directory = backup_source.evidence_directory
@@ -120,7 +159,7 @@ def test_backup_and_restore_preserve_frequency_evidence(tmp_path: Path, backup_s
     frequency_path = evidence_directory / FREQUENCY_IMAGE_PATH
     frequency_path.parent.mkdir()
     frequency_path.write_bytes(b"frequency")
-    with closing(sqlite3.connect(backup_source.database_path)) as connection, connection:
+    with closing(sqlite3.connect(backup_source.month_path)) as connection, connection:
         connection.execute("UPDATE cycle_records SET frequency_image_path = ?", (FREQUENCY_IMAGE_PATH,))
 
     # 备份与恢复均保留截图及记录中的相对路径。
@@ -131,7 +170,7 @@ def test_backup_and_restore_preserve_frequency_evidence(tmp_path: Path, backup_s
         manifest = json.loads((directory / "manifest.json").read_text("utf-8"))
         restored_evidence = directory / manifest["records"][0]["backup_directory"]
         assert (restored_evidence / FREQUENCY_IMAGE_PATH).read_bytes() == b"frequency"
-        with closing(sqlite3.connect(directory / "measurements.sqlite3")) as connection:
+        with closing(sqlite3.connect(directory / "cycles" / backup_source.month_path.name)) as connection:
             assert connection.execute("SELECT frequency_image_path FROM cycle_records").fetchone() == (
                 FREQUENCY_IMAGE_PATH,
             )

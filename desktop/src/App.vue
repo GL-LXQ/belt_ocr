@@ -10,7 +10,6 @@ import {
   disconnectRuntime,
   connection,
   runtime,
-  archiveRequestPending,
   applySnapshot,
 } from './composables/useRuntime'
 import type {
@@ -32,9 +31,6 @@ const overviewLayout = computed(() => ready.value && route.path === '/overview')
 const configurationLayout = computed(() => ready.value && route.path === '/configuration')
 const fullViewportLayout = computed(() => realtimeLayout.value || overviewLayout.value)
 const gpuMemoryEnabled = computed(() => ready.value && connection.value === 'connected')
-const archiving = computed(
-  () => ready.value && Boolean(archiveRequestPending.value || runtime.value?.archiving),
-)
 const loading = ref(true)
 const startupError = ref('')
 const browserToken = ref('')
@@ -312,7 +308,7 @@ onBeforeUnmount(() => {
 <template>
   <ElContainer direction="vertical" class="app-shell">
     <!-- 全站 48px 浅色单顶栏：左侧品牌与 6 页横向导航，右侧原样保留硬件与运行状态。 -->
-    <header class="app-topbar" :inert="archiving || undefined">
+    <header class="app-topbar">
       <div class="topbar-left">
         <RouterLink to="/" class="topbar-brand">
           <span class="topbar-brand-mark" aria-hidden="true"><span></span><span></span></span>
@@ -358,7 +354,7 @@ onBeforeUnmount(() => {
     <ElContainer
       direction="vertical"
       class="workspace"
-      :inert="archiving || undefined"
+
       :class="{
         'realtime-workspace': realtimeLayout,
         'overview-workspace': overviewLayout,
@@ -434,22 +430,6 @@ onBeforeUnmount(() => {
     >
       正在完成周期处理与设备清理，请保持窗口开启。{{ backendStatus.message }}
     </ElAlert>
-    <div
-      v-if="archiving"
-      class="archive-blocking-overlay"
-      role="alertdialog"
-      aria-modal="true"
-      aria-live="assertive"
-      aria-label="正在归档历史数据"
-    >
-      <div class="archive-blocking-card">
-        <ElIcon class="archive-blocking-spinner" :size="36">
-          <Loading class="is-loading" />
-        </ElIcon>
-        <h2>正在归档历史记录与证据图片</h2>
-        <p>归档完成后自动解除锁定，请稍候并保持软件开启。</p>
-      </div>
-    </div>
   </ElContainer>
 </template>
 
@@ -498,43 +478,5 @@ onBeforeUnmount(() => {
   .realtime-workspace .main-content {
     overflow: visible;
   }
-}
-/* 归档期间全屏遮罩，阻止点击与键盘操作，完成后自动解除。 */
-.archive-blocking-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 3000;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background: rgb(15 23 42 / 48%);
-  backdrop-filter: blur(3px);
-}
-.archive-blocking-card {
-  display: grid;
-  justify-items: center;
-  gap: 12px;
-  width: min(400px, 100%);
-  padding: 28px 32px;
-  border-radius: 14px;
-  background: #fff;
-  box-shadow: 0 20px 50px rgb(15 23 42 / 24%);
-  text-align: center;
-}
-.archive-blocking-spinner {
-  color: var(--el-color-primary, #2563eb);
-}
-.archive-blocking-card h2 {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 600;
-  color: #0f172a;
-}
-.archive-blocking-card p {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.5;
-  color: #475569;
 }
 </style>

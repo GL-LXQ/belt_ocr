@@ -10,7 +10,7 @@ import shutil
 import sqlite3
 import sys
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
@@ -20,6 +20,7 @@ PROJECT_DIRECTORY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIRECTORY))
 
 from src.database import initialize_database_schema
+from src.repo.cycle_record_repo import CycleRecordRepo, get_local_finish_date
 from src.config_util import load_config, load_default_camera_region, load_frequency_camera_defaults
 
 
@@ -191,6 +192,9 @@ def build_production_records(
         if review_status == "pending":
             review_reason = "OCR 文字识别失败" if not recognized_lines else "OCR 文字或频率缺失"
 
+        # 按完成日计算模拟证据的目录。
+        day_directory = evidence_root / finish_time.astimezone().strftime("%Y/%m/%d")
+
         # 整理一条周期记录的完整字段。
         records.append(FixtureRecord(
             cycle_id=cycle_id,
@@ -200,7 +204,7 @@ def build_production_records(
             recognized_lines=recognized_lines,
             final_frequency_hz=final_frequency_hz,
             measurement_frequencies=measurement_frequencies,
-            evidence_directory=str(evidence_root / cycle_id),
+            evidence_directory=str(day_directory / machine_id / cycle_id),
             needs_review=review_status in {"pending", "reviewed"},
             review_reason=review_reason,
             reviewed_at=reviewed_at,
@@ -266,6 +270,7 @@ def build_fixed_records(
             "OCR 文字缺失" if needs_review and reviewed_at is None else "OCR 文字人工修正" if reviewed_lines else None
         )
         finish_datetime = datetime.fromisoformat(finish_time)
+        day_directory = evidence_root / get_local_finish_date(finish_time).strftime("%Y/%m/%d")
         records.append(FixtureRecord(
             cycle_id=cycle_id,
             machine_id=machine_id,
@@ -274,7 +279,7 @@ def build_fixed_records(
             recognized_lines=lines,
             final_frequency_hz=frequency,
             measurement_frequencies=measurement_frequencies,
-            evidence_directory=str(evidence_root / cycle_id),
+            evidence_directory=str(day_directory / machine_id / cycle_id),
             needs_review=needs_review,
             review_reason=review_reason,
             reviewed_at=reviewed_at,
@@ -283,25 +288,43 @@ def build_fixed_records(
     return records
 
 
-def serialize_optional_lines(lines: tuple[str, ...] | None) -> str | None:
-    """将可选文字列表转换为数据库 JSON。"""
-    return None if lines is None else json.dumps(lines, ensure_ascii=False)
+def serialize_reviewed_lines(lines: tuple[str, ...] | None) -> str | None:
+    """按模拟文字所属类别保存人工结果。"""
+    if lines is None:
+        return None
+
+    # 模拟数据中的七位和一位残字分别来自八位和两位栏。
+    items = []
+    for line in lines:
+        length = len(line)
+        if length > 8:
+            category = "long"
+        elif length in (7, 8):
+            category = "8"
+        else:
+            category = "3" if length == 3 else "2"
+        items.append({
+            "category": category,
+            "text": line,
+        })
+    return json.dumps(items, ensure_ascii=False)
 
 
-def insert_records(connection: sqlite3.Connection, records: Iterable[FixtureRecord]) -> None:
+def insert_records(connection: sqlite3.Connection, records: Iterable[FixtureRecord], month_alias: str) -> None:
     """批量写入周期记录，让数据库触发器维护文字索引。
 
     Args:
         connection: 主流程已开启事务的数据库连接。
         records: 待写入的周期记录。
+        month_alias: 调用方分配给本批月库的连接别名。
 
     Returns:
         None: 周期记录已写入，事务由主流程提交。
     """
     # 读取机器实际绑定的频率仪序列号。
-    frequency_meter_serials = dict(connection.execute(
-        "SELECT CAST(id AS TEXT), frequency_meter_serial FROM machine"
-    ))
+    machines = {str(machine_id): (name, serial) for machine_id, name, serial in connection.execute(
+        "SELECT id, machine_name, frequency_meter_serial FROM machine"
+    )}
 
     record_values = []
 
@@ -310,7 +333,7 @@ def insert_records(connection: sqlite3.Connection, records: Iterable[FixtureReco
         measurement_frequencies = [
             {
                 **measurement,
-                "frequency_meter_serial": frequency_meter_serials[record.machine_id],
+                "frequency_meter_serial": machines[record.machine_id][1],
             }
             for measurement in record.measurement_frequencies
         ]
@@ -326,16 +349,17 @@ def insert_records(connection: sqlite3.Connection, records: Iterable[FixtureReco
             int(record.needs_review),
             record.review_reason,
             record.reviewed_at,
-            serialize_optional_lines(record.reviewed_lines),
+            serialize_reviewed_lines(record.reviewed_lines),
+            machines[record.machine_id][0],
         ))
 
     # 批量插入周期记录，并由触发器同步文字索引。
     connection.executemany(
-        "INSERT INTO cycle_records ("
+        f"INSERT INTO {month_alias}.cycle_records ("
         "cycle_id, machine_id, start_time, finish_time, recognized_lines, "
         "final_frequency_hz, measurement_frequencies, evidence_directory, "
-        "needs_review, review_reason, reviewed_at, reviewed_lines"
-        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "needs_review, review_reason, reviewed_at, reviewed_lines, machine_name"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         record_values,
     )
 
@@ -533,6 +557,18 @@ def build_manifest(
     }
 
 
+def backup_history_databases(database_path: Path, backup_directory: Path) -> Path:
+    """备份导入前的主库和已有月库，返回备份内的主库路径。"""
+    backup_directory.mkdir(parents=True, exist_ok=False)
+    for source_path in [database_path, *CycleRecordRepo(database_path).list_month_databases()]:
+        # 保留主库和月库的相对位置。
+        backup_path = backup_directory / source_path.relative_to(database_path.parent)
+        backup_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(source_path)) as source, closing(sqlite3.connect(backup_path)) as destination:
+            source.backup(destination)
+    return backup_directory / database_path.name
+
+
 def generate_history_fixture(
     output_root: Path,
     mode: str = "basic",
@@ -555,6 +591,7 @@ def generate_history_fixture(
     output_root = output_root.resolve()
     use_business_database = database_path is not None
     database_path = (database_path or output_root / "data" / "history.sqlite3").resolve()
+    repository = CycleRecordRepo(database_path)
     manifest_path = output_root / "expected_results.json"
     if use_business_database:
         config_path = PROJECT_DIRECTORY / "config" / "config.yaml"
@@ -573,6 +610,7 @@ def generate_history_fixture(
             Path(f"{database_path}-shm"),
         ):
             database_file.unlink(missing_ok=True)
+        shutil.rmtree(repository.month_directory, ignore_errors=True)
         manifest_path.unlink(missing_ok=True)
         config_path.unlink(missing_ok=True)
         shutil.rmtree(output_root / "evidence", ignore_errors=True)
@@ -586,10 +624,7 @@ def generate_history_fixture(
     backup_path = None
     if use_business_database and database_path.exists():
         backup_time = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        backup_path = output_root / f"before-import-{backup_time}.sqlite3"
-        with closing(sqlite3.connect(database_path)) as source_connection:
-            with closing(sqlite3.connect(backup_path)) as backup_connection:
-                source_connection.backup(backup_connection)
+        backup_path = backup_history_databases(database_path, output_root / f"before-import-{backup_time}")
 
     # 准备独立配置或使用现有业务配置。
     if not use_business_database:
@@ -609,24 +644,45 @@ def generate_history_fixture(
         default_frequency_exposure=frequency_exposure,
     )
 
-    # 在同一事务中补齐机器并写入模拟周期，退出后关闭连接。
+    # 先按各周期的本地完成时间分组，准备本批写入的月库。
+    templates = build_production_records(random_record_count, evidence_root, random_generator)
+    templates.extend(build_fixed_records(evidence_root))
+    month_batches = {}
+    for record in templates:
+        month_path = repository.ensure_month_database(record.finish_time)
+        month_batches.setdefault(month_path, []).append(record)
+
+    # 在同一事务中补齐机台并写入各月记录，重复导入时整批回滚。
+    records = []
     with closing(sqlite3.connect(database_path, timeout=3)) as connection, connection:
-        connection.execute("PRAGMA temp_store=MEMORY")
         connection.execute("BEGIN IMMEDIATE")
         machine_ids = write_machines(connection, camera_region, frequency_region, frequency_exposure)
-        records = build_production_records(
-            random_record_count,
-            evidence_root,
-            random_generator,
-            machine_ids,
-        )
-        records.extend(build_fixed_records(evidence_root, machine_ids))
-        insert_records(connection, records)
-        total_record_count = connection.execute("SELECT COUNT(*) FROM cycle_records").fetchone()[0]
+        for index, (month_path, batch) in enumerate(month_batches.items()):
+            month_alias = f"month_{index}"
+            connection.execute("ATTACH DATABASE ? AS " + month_alias, (str(month_path),))
+
+            # 使用实际机台编号生成该月的记录和证据目录。
+            month_records = []
+            for record in batch:
+                machine_id = machine_ids[int(record.machine_id) - 1]
+                day_directory = Path(record.evidence_directory).parent.parent
+                evidence_directory = str(day_directory / machine_id / record.cycle_id)
+                month_records.append(replace(record, machine_id=machine_id, evidence_directory=evidence_directory))
+
+            # 批量插入本月模拟数据。
+            insert_records(connection, month_records, month_alias)
+            records.extend(month_records)
+
+    # 汇总所有月份的记录数量。
+    total_record_count = 0
+    for month_path in repository.list_month_databases():
+        with closing(sqlite3.connect(month_path)) as connection:
+            total_record_count += connection.execute("SELECT COUNT(*) FROM cycle_records").fetchone()[0]
 
     # 创建固定记录的空证据目录。
-    for record in records[-10:]:
-        (evidence_root / record.cycle_id).mkdir(parents=True, exist_ok=True)
+    for record in records:
+        if record.cycle_id.startswith("T"):
+            Path(record.evidence_directory).mkdir(parents=True, exist_ok=True)
 
     # 保存机器可读取的预期查询结果。
     manifest = build_manifest(

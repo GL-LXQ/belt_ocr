@@ -14,8 +14,7 @@ from src.logging_config import summarize_log_reason
 from src.async_utils import run_blocking_operation
 from src.config_util import load_config
 from src.database import Database
-from src.exceptions import ConflictError, HardwareOwnershipError, OcrProcessError
-from src.runtime.archive_coordinator import ArchiveCoordinator
+from src.exceptions import HardwareOwnershipError, OcrProcessError
 from src.runtime.hardware_lock import HardwareOwnershipLock
 from src.runtime.system_runtime import SystemRuntime
 from src.result import Result
@@ -81,7 +80,6 @@ class RuntimeHost:
 
         # 创建启停命令锁和跨线程停止标志。
         self.command_lock = asyncio.Lock()
-        self.archive: ArchiveCoordinator | None = None
         self.stop_requested = threading.Event()
         self.application_exit_requested = threading.Event()
         self.runtime_lock = threading.Lock()
@@ -202,8 +200,6 @@ class RuntimeHost:
         return deepcopy({
             "status": self.status,
             "running": self.is_active,
-            "archiving": self.archive is not None and self.archive.task is not None,
-            "last_archive": self.archive.last_run if self.archive else None,
             "failure": self.failure,
             "failure_summary": self.failure_summary,
             "cleanup_failed": self.cleanup_failed,
@@ -320,11 +316,11 @@ class RuntimeHost:
             inflight_count=0,
         ) for row in rows]
 
-    async def start(self, skip_archive: bool = False) -> Result:
+    async def start(self) -> Result:
         """在命令锁内启动监测，重复请求返回已有监测状态。
 
         Args:
-            skip_archive: 操作员本次是否已选择跳过归档提醒。
+            无外部参数。
 
         Returns:
             Result(
@@ -342,13 +338,6 @@ class RuntimeHost:
                 )
             if self.status in {"starting", "running"}:
                 return Result.ok(self.snapshot())
-
-            # 在设置启动状态前检查归档互斥和本次启动提醒。
-            if self.archive is not None:
-                if self.archive.task is not None:
-                    return Result.error("正在归档，请稍候。", self.snapshot())
-                if not skip_archive and await self.archive.should_prompt(datetime.now()):
-                    raise ConflictError("存在待归档的历史整月数据。", field="archive_due")
 
             # 设置启动状态，准备期间禁止修改机器和配置。
             self.status = "starting"
@@ -431,11 +420,7 @@ class RuntimeHost:
                 )
 
             # 请求断开也要等写入结束后才释放命令锁。
-            if self.archive is not None and self.archive.task is not None:
-                # 归档持有设备锁，直到当前命令释放后才可归还。
-                result = await run_blocking_operation(operation)
-            else:
-                result = await run_blocking_operation(self.perform_locked_mutation, operation)
+            result = await run_blocking_operation(self.perform_locked_mutation, operation)
 
             # 写入成功后刷新机器列表。
             if result.success:
@@ -1005,8 +990,6 @@ class RuntimeHost:
         self.closing = True
         self.application_exit_requested.set()
         await self.stop()
-        if self.archive is not None:
-            await self.archive.shutdown()
 
         # 等待后台清理完成，取消请求不提前结束等待。
         task = self.task

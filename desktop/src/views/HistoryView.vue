@@ -59,6 +59,8 @@ const {
   filterNotice,
   load,
   search,
+  canSearchAllDates,
+  searchAllDates,
   selectReviewStatus,
   reset,
 } = useRecords(tablePageSize, {
@@ -1185,7 +1187,11 @@ async function copyOcrText() {
                 :empty="Boolean(data && !data.records.length)"
                 :title="stale ? '上次查询没有历史记录' : '当前条件下没有历史记录'"
                 @retry="load()"
-              />
+              >
+                <ElButton v-if="canSearchAllDates" type="primary" plain @click="searchAllDates">
+                  不限时间重新查询
+                </ElButton>
+              </StatePanel>
             </template>
           </ElTable>
 
@@ -1456,7 +1462,7 @@ async function copyOcrText() {
           <section
             v-if="record.needs_review"
             class="history-alert-strip"
-            :class="{ 'is-archived': !pending }"
+            :class="{ 'is-readonly': !pending }"
           >
             <span class="history-alert-badge" aria-hidden="true">!</span>
             <p
@@ -2676,7 +2682,7 @@ async function copyOcrText() {
   box-shadow: inset 4px 0 0 var(--mist-amber-solid);
 }
 
-.history-alert-strip.is-archived {
+.history-alert-strip.is-readonly {
   background: var(--mist-amber-muted-bg);
   border-bottom-color: var(--mist-border-soft);
   box-shadow: inset 3px 0 0 var(--mist-amber-alert-border);
@@ -2696,7 +2702,7 @@ async function copyOcrText() {
   justify-content: center;
 }
 
-.history-alert-strip.is-archived .history-alert-badge {
+.history-alert-strip.is-readonly .history-alert-badge {
   width: 16px;
   height: 16px;
   background: var(--mist-amber-alert-border);
@@ -2712,7 +2718,7 @@ async function copyOcrText() {
   line-height: 1.45;
 }
 
-.history-alert-strip.is-archived .history-detail-reason {
+.history-alert-strip.is-readonly .history-detail-reason {
   color: var(--el-text-color-regular);
   font-size: 12px;
   font-weight: 500;

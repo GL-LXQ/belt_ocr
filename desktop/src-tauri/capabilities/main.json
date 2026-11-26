@@ -12,7 +12,6 @@
     "allow-request-shutdown",
     "allow-open-evidence-folder",
     "allow-open-abnormal-event-log",
-    "allow-open-cycle-debug-report",
-    "allow-open-archive-directory"
+    "allow-open-cycle-debug-report"
   ]
 }

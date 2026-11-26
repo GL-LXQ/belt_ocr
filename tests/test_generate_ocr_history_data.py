@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts import verify_history_production_filters
 from scripts.generate_ocr_history_data import (
     PAGE_BATCH_TEXT,
     PAGE_EIGHT_TEXT,
@@ -98,19 +99,28 @@ def test_generate_fixture_writes_queryable_database(tmp_path: Path) -> None:
     result = generate_history_fixture(output_root)
     database_path = Path(result["database_path"])
 
-    with closing(sqlite3.connect(database_path)) as connection, connection:
-        assert connection.execute("SELECT COUNT(*) FROM cycle_records").fetchone()[0] == 410
+    repository = CycleRecordRepo(database_path)
+    assert repository.get_record_page()["total"] == 410
+    with closing(sqlite3.connect(database_path)) as connection:
         assert connection.execute("SELECT capture_fps FROM machine").fetchall() == [(None,)] * 4
         assert connection.execute(
             "SELECT 1 FROM sqlite_master WHERE name = 'machine_frame_rate_schedule'"
         ).fetchone() is None
-        reviewed_lines = connection.execute(
-            "SELECT reviewed_lines FROM cycle_records WHERE cycle_id = ?",
-            ("T07",),
-        ).fetchone()[0]
-    assert json.loads(reviewed_lines)[0] == "2926214C"
+    reviewed_lines = repository.get_record("T07")["reviewed_lines"]
+    assert json.loads(reviewed_lines)[0] == {
+        "category": "8",
+        "text": "2926214C",
+    }
 
-    repository = CycleRecordRepo(database_path)
+    # 固定记录的人工文字按类别参与跨月组合查询。
+    fixed = repository.get_record_page(
+        text_query="2926214C",
+        text_match_mode="exact",
+        text_length="8",
+        additional_text_conditions=[("3", "832"), ("long", "BATCH20261016")],
+    )
+    assert [record["cycle_id"] for record in fixed["records"]] == ["T07", "T06", "T01"]
+
     page = repository.get_record_page(
         text_query="6868214C",
         text_match_mode="exact",
@@ -123,6 +133,23 @@ def test_generate_fixture_writes_queryable_database(tmp_path: Path) -> None:
 
     clean_history_fixture(output_root)
     assert not output_root.exists()
+
+
+def test_verify_history_filters_on_monthly_fixture(tmp_path: Path, monkeypatch) -> None:
+    # 用独立安装运行现场筛选校验脚本。
+    generate_history_fixture(tmp_path)
+    monkeypatch.setattr(verify_history_production_filters, "PROJECT_DIRECTORY", tmp_path)
+    verify_history_production_filters.verify_history_filters()
+    report_path = tmp_path / "runtime" / "history-filter-verification" / "results.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert len(report["results"]) == 17 and report["passed"]
+
+    # 补充前的备份仍可查询，重复校验不再增加周期。
+    before = CycleRecordRepo(Path(report["backup_path"]))
+    assert before.get_record_page()["total"] == 410
+    verify_history_production_filters.verify_history_filters()
+    repeated = json.loads(report_path.read_text(encoding="utf-8"))
+    assert repeated["added_cycles"] == [] and repeated["after_count"] == 411 and repeated["passed"]
 
 
 @pytest.fixture
@@ -139,7 +166,9 @@ def business_database_path(tmp_path: Path) -> Path:
             "VALUES (9, '皮带机 2', 'CAM-TEST-1', 'FREQ-3')"
         )
 
-        # 保留一条与模拟数据无关的已有业务记录。
+    # 保留一条与模拟数据无关的已有业务记录。
+    month_path = CycleRecordRepo(database_path).ensure_month_database("2026-10-12T00:01:00+00:00")
+    with closing(sqlite3.connect(month_path)) as connection, connection:
         connection.execute(
             "INSERT INTO cycle_records "
             "(cycle_id, machine_id, start_time, finish_time, recognized_lines, "
@@ -173,12 +202,14 @@ def test_business_import_preserves_existing_records_and_machine_bindings(
     assert result["total_record_count"] == 411
     assert repository.get_record("existing-cycle") == original_record
     with closing(sqlite3.connect(result["backup_path"])) as connection:
-        assert connection.execute("SELECT COUNT(*) FROM cycle_records").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM machine").fetchone()[0] == 1
+
+    assert CycleRecordRepo(Path(result["backup_path"])).get_record_page()["total"] == 1
 
     # 核对机器编号映射和频率仪序列号使用已有绑定。
     with closing(sqlite3.connect(business_database_path)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM machine").fetchone()[0] == 4
+    with closing(sqlite3.connect(repository.find_record_month("T01"))) as connection:
         machine_id, measurement_json = connection.execute(
             "SELECT machine_id, measurement_frequencies "
             "FROM cycle_records WHERE cycle_id = 'T01'"
@@ -192,7 +223,8 @@ def test_business_import_rolls_back_machine_and_cycle_changes_on_duplicate(
     business_database_path: Path,
 ) -> None:
     # 将已有周期改为固定验证编号，制造实际编号冲突。
-    with closing(sqlite3.connect(business_database_path)) as connection, connection:
+    month_path = CycleRecordRepo(business_database_path).find_record_month("existing-cycle")
+    with closing(sqlite3.connect(month_path)) as connection, connection:
         connection.execute(
             "UPDATE cycle_records SET cycle_id = 'T01' WHERE cycle_id = 'existing-cycle'"
         )
@@ -202,7 +234,7 @@ def test_business_import_rolls_back_machine_and_cycle_changes_on_duplicate(
 
     # 确认机器和周期记录都回滚，原始数据仍然保留。
     with closing(sqlite3.connect(business_database_path)) as connection:
-        assert connection.execute("SELECT COUNT(*) FROM cycle_records").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM machine").fetchone()[0] == 1
-        assert connection.execute("SELECT cycle_id FROM cycle_records").fetchone()[0] == "T01"
+    with closing(sqlite3.connect(month_path)) as connection:
+        assert connection.execute("SELECT cycle_id FROM cycle_records").fetchall() == [("T01",)]
 

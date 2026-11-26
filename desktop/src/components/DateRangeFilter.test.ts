@@ -104,13 +104,39 @@ describe('Element Plus 日期草稿', () => {
     ['今天', '2026-10-04', '2026-10-04'],
     ['近 7 天', '2026-09-28', '2026-10-04'],
     ['近 30 天', '2026-09-05', '2026-10-04'],
-    ['不限时间', '', ''],
   ])('快捷范围 %s 包含本地今天且只修改草稿', async (label, start, end) => {
     await openDraft()
     await clickDraftButton(label)
     expect(wrapper.emitted('update:range')).toBeUndefined()
     await clickDraftButton('确定')
     expect(wrapper.emitted('update:range')!.at(-1)).toEqual([{ start_date: start, end_date: end }])
+  })
+
+  it.each([
+    ['month', '2024-02', '2024-02-01', '2024-02-29', '2024.02'],
+    ['month', '2015-12', '2015-12-01', '2015-12-31', '2015.12'],
+    ['year', '2031', '2031-01-01', '2031-12-31', '2031 年'],
+  ])('确认 %s 后提交完整自然月或年，重开仍可一键清空', async (mode, value, start, end, label) => {
+    await openDraft()
+    await body.get(`input[type="radio"][value="${mode}"]`).setValue(true)
+    const picker = wrapper.getComponent(ElDatePicker)
+    expect(picker.props('type')).toBe(mode)
+    picker.vm.$emit('update:modelValue', value)
+    await flushPromises()
+    expect(wrapper.emitted('update:range')).toBeUndefined()
+    await clickDraftButton('确定')
+    expect(wrapper.emitted('update:range')?.at(-1)).toEqual([{ start_date: start, end_date: end }])
+
+    // 模拟父页面接收日期条件，检查摘要和再次打开的草稿。
+    await wrapper.setProps({ startDate: start, endDate: end })
+    expect(wrapper.get('.date-range-trigger').text()).toBe(label)
+    await openDraft()
+    expect(wrapper.getComponent(ElDatePicker).props('modelValue')).toBe(value)
+    await clickDraftButton('不限时间')
+    expect(wrapper.emitted('update:range')?.at(-1)).toEqual([{ start_date: '', end_date: '' }])
+    expect(wrapper.getComponent(ElPopover).props('visible')).toBe(false)
+    await wrapper.setProps({ startDate: '', endDate: '' })
+    expect(wrapper.get('.date-range-trigger').text()).toBe('不限时间')
   })
 
   it.each([

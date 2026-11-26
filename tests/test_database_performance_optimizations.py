@@ -65,14 +65,15 @@ def insert_cycle_record(
 
 def test_partial_indexes_exist_and_serve_review_status_queries(tmp_path: Path) -> None:
     database = create_database(tmp_path)
-    database_path = database.config.database_path
+    database_path = database.cycle_record_repo.ensure_month_database("2026-10-11T08:00:00+00:00")
 
     # 确认两个局部索引均已创建，且在旧库升级时也能幂等补齐。
     with closing(sqlite3.connect(database_path)) as connection:
         connection.execute("DROP INDEX idx_cycle_records_pending_finish_cycle")
         connection.execute("DROP INDEX idx_cycle_records_reviewed_finish_cycle")
         connection.commit()
-    initialize_database_schema(database_path)
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        CycleRecordRepo.initialize_schema(connection)
 
     with closing(sqlite3.connect(database_path)) as connection:
         index_names = {
@@ -131,12 +132,13 @@ def test_list_record_machines_uses_loose_index_scan_and_preserves_semantics(tmp_
     # 创建两台机器并软删除其中一台，再写入正常、软删除及无主机器的历史记录。
     first_id = str(machine_repo.insert("二号机", "CAM-1", "FREQ-1"))
     second_id = str(machine_repo.insert("一号机", "CAM-2", "FREQ-2"))
-    machine_repo.soft_delete(int(second_id))
 
     insert_cycle_record(database, "cycle-a", machine_id=first_id, finish_time="2026-10-11T08:00:01+00:00")
     insert_cycle_record(database, "cycle-b", machine_id=first_id, finish_time="2026-10-11T08:00:02+00:00")
     insert_cycle_record(database, "cycle-c", machine_id=second_id, finish_time="2026-10-11T08:00:03+00:00")
     insert_cycle_record(database, "cycle-d", machine_id="legacy-9", finish_time="2026-10-11T08:00:04+00:00")
+
+    machine_repo.soft_delete(int(second_id))
 
     # 返回所有出现过的机器并按名称与编号稳定排序。
     assert repo.list_record_machines() == [
@@ -155,7 +157,7 @@ def test_list_record_machines_uses_loose_index_scan_and_preserves_semantics(tmp_
     ]
 
     # 验证执行计划按机器索引跳跃查找，不扫描全表。
-    with closing(sqlite3.connect(database.config.database_path)) as connection:
+    with closing(sqlite3.connect(repo.find_record_month("cycle-a"))) as connection:
         plan = " ".join(
             row[-1]
             for row in connection.execute(
@@ -181,7 +183,7 @@ def test_record_page_caps_total_and_pagination_at_limit(tmp_path: Path) -> None:
     repo = CycleRecordRepo(database.config.database_path)
     service = CycleRecordService(repo, max_total_count=5)
 
-    # 先写入 5 条记录，恰好等于上限时不标记封顶。
+    # 先写入 5 条记录，达到上限时立即标记封顶。
     base_time = datetime(2026, 10, 11, 8, 0, tzinfo=timezone.utc)
     for index in range(5):
         finish_time = (base_time + timedelta(seconds=index)).isoformat()
@@ -189,7 +191,7 @@ def test_record_page_caps_total_and_pagination_at_limit(tmp_path: Path) -> None:
 
     exact_limit_page = service.list_records(page=1, page_size=3)
     assert exact_limit_page["total"] == 5
-    assert exact_limit_page["total_capped"] is False
+    assert exact_limit_page["total_capped"] is True
     assert exact_limit_page["total_pages"] == 2
     assert [row["cycle_id"] for row in exact_limit_page["records"]] == ["cycle-5", "cycle-4", "cycle-3"]
 
@@ -222,38 +224,35 @@ def test_default_ten_thousand_cap_on_large_dataset(tmp_path: Path) -> None:
     repo = CycleRecordRepo(database.config.database_path)
     service = CycleRecordService(repo)
 
-    # 批量写入 10005 条记录，验证默认 10000 条封顶与末页截断。
-    base_time = datetime(2026, 10, 1, 0, 0, tzinfo=timezone.utc)
-    rows = [
-        (
-            f"bulk-{index:05d}",
-            "1",
-            (base_time + timedelta(seconds=index)).isoformat(),
-            (base_time + timedelta(seconds=index)).isoformat(),
-            "[]",
-            50.0,
-            "[]",
-            f"evidence/bulk-{index:05d}",
-            0,
-            None,
-        )
-        for index in range(10_005)
-    ]
-    with closing(sqlite3.connect(database.config.database_path)) as connection, connection:
-        connection.executemany(
-            "INSERT INTO cycle_records ("
-            "cycle_id, machine_id, start_time, finish_time, recognized_lines, "
-            "final_frequency_hz, measurement_frequencies, evidence_directory, "
-            "needs_review, review_reason"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            rows,
-        )
+    # 在相邻两个月分别写入 5000 和 5005 条记录。
+    september = datetime(2026, 9, 15, 12, tzinfo=timezone.utc)
+    october = datetime(2026, 10, 15, 12, tzinfo=timezone.utc)
+    for base_time, indices in ((september, range(5000)), (october, range(5000, 10_005))):
+        month_path = repo.ensure_month_database(base_time.isoformat())
+        rows = []
+        for index in indices:
+            finish_time = (base_time + timedelta(seconds=index)).isoformat()
+            rows.append((f"bulk-{index:05d}", "1", finish_time, finish_time, "[]", f"evidence/bulk-{index:05d}"))
 
+        with closing(sqlite3.connect(month_path)) as connection, connection:
+            connection.executemany(
+                "INSERT INTO cycle_records "
+                "(cycle_id, machine_id, start_time, finish_time, recognized_lines, evidence_directory) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+
+    # 封顶后的第一页和跨月接缝按完成时间倒序。
     first_page = service.list_records(page=1, page_size=20)
     assert first_page["total"] == 10_000
     assert first_page["total_capped"] is True
     assert first_page["total_pages"] == 500
     assert len(first_page["records"]) == 20
+
+    boundary_page = service.list_records(page=251, page_size=20)
+    assert [row["cycle_id"] for row in boundary_page["records"]] == [
+        f"bulk-{index:05d}" for index in range(5004, 4984, -1)
+    ]
 
     # 每页 18 条时第 556 页应只返回剩余的 10 条记录（555 * 18 + 10 = 10000）。
     last_page_18 = service.list_records(page=556, page_size=18)
@@ -261,6 +260,7 @@ def test_default_ten_thousand_cap_on_large_dataset(tmp_path: Path) -> None:
     assert last_page_18["total_capped"] is True
     assert last_page_18["total_pages"] == 556
     assert len(last_page_18["records"]) == 10
+    assert last_page_18["records"][-1]["cycle_id"] == "bulk-00005"
 
     # 越过封顶页码直接返回空列表。
     overflow_page = service.list_records(page=501, page_size=20)
@@ -375,7 +375,8 @@ def test_cycle_record_writes_retry_once_on_sqlite_busy(
         updated = repo.update_evidence_cleanup_status("cycle-retry", False, 0)
 
     assert updated is True
-    assert connect_calls == 2
+    # 完成复核前首次定位月库，后续操作复用已定位的周期。
+    assert connect_calls == (3 if method_name == "complete_review" else 2)
 
 
 def test_records_api_exposes_total_capped_field(tmp_path: Path) -> None:

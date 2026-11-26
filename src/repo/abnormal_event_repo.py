@@ -655,7 +655,7 @@ class AbnormalEventRepo:
             where_clause += " AND abnormal_event_id IN (SELECT value FROM json_each(?))"
             parameters.append(json.dumps(event_ids))
 
-        # 一次提交全部状态变化，与归档和监测共用写锁。
+        # 一次提交全部状态变化，与监测共用写锁。
         with closing(sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
             configure_sqlite_connection(connection)
             with DATABASE_WRITE_LOCK, connection:

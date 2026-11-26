@@ -19,6 +19,7 @@ from src.exceptions import EvidenceWriteError
 from src.frequency_adapter import FrequencyAdapter
 from src.logging_config import RuntimeLogFormatter
 from src.models import Cycle, CycleFrame, FrequencyMeasurement, OCRResult
+from src.repo import cycle_record_repo
 from src.repo.cycle_record_repo import CycleRecordRepo
 from src.runtime import machine_runtime as machine_runtime_module
 from src.runtime.machine_runtime import CycleContext, MachineRuntime
@@ -45,6 +46,7 @@ def onsite_clock(monkeypatch):
             return super().astimezone(target_timezone)
 
     monkeypatch.setattr(machine_runtime_module, "datetime", OnsiteDateTime)
+    monkeypatch.setattr(cycle_record_repo, "datetime", OnsiteDateTime)
     return clock
 
 
@@ -161,19 +163,19 @@ def create_closed_cycle(machine, cycle_id, start_time):
             9,
             "2026-10-19T14:59:58+00:00",
             "2026-10-19T15:00:02+00:00",
-            ("2026", "10", "19"),
+            ("2026", "10", "20"),
         ),
         (
             9,
             "2026-10-31T14:59:58+00:00",
             "2026-10-31T15:00:02+00:00",
-            ("2026", "10", "31"),
+            ("2026", "11", "01"),
         ),
         (
             9,
             "2026-12-31T14:59:58+00:00",
             "2026-12-31T15:00:02+00:00",
-            ("2026", "12", "31"),
+            ("2027", "01", "01"),
         ),
         (
             9,
@@ -185,23 +187,23 @@ def create_closed_cycle(machine, cycle_id, start_time):
             -5,
             "2026-10-20T04:59:58+00:00",
             "2026-10-20T05:00:02+00:00",
-            ("2026", "10", "19"),
+            ("2026", "10", "20"),
         ),
         (
             -5,
             "2026-11-01T04:59:58+00:00",
             "2026-11-01T05:00:02+00:00",
-            ("2026", "10", "31"),
+            ("2026", "11", "01"),
         ),
         (
             -5,
             "2027-01-01T04:59:58+00:00",
             "2027-01-01T05:00:02+00:00",
-            ("2026", "12", "31"),
+            ("2027", "01", "01"),
         ),
     ],
 )
-async def test_saved_evidence_uses_local_start_date_and_matches_database(
+async def test_saved_evidence_uses_local_finish_date_and_matches_database(
     evidence_runtime,
     onsite_clock,
     local_offset_hours,
@@ -228,6 +230,8 @@ async def test_saved_evidence_uses_local_start_date_and_matches_database(
     # 数据库保存完整新路径，证据查看直接读取该目录。
     record = service.get_record("cycle-1")["record"]
     assert record["evidence_directory"] == str(expected_directory)
+    month_path = service.cycle_record_repo.find_record_month("cycle-1")
+    assert month_path.name == f"{expected_date[0]}-{expected_date[1]}.sqlite3"
     assert record["start_time"] == start_time
     assert record["finish_time"] == finish_time
     assert context.cycle.state == CycleState.COMMITTED

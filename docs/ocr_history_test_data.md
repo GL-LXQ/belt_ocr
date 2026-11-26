@@ -1,6 +1,6 @@
 # OCR 历史筛选模拟数据
 
-脚本使用固定随机种子，直接写入 `cycle_records`，由现有数据库触发器维护 `cycle_text_index` 和 FTS5。可将模拟记录追加到开发阶段正在使用的业务数据库，也可生成独立测试数据库。
+脚本使用固定随机种子，按本地完成时间写入 `cycles/YYYY-MM.sqlite3` 中的 `cycle_records`，由现有数据库触发器维护 `cycle_text_index` 和 FTS5。可将模拟记录追加到开发阶段正在使用的业务数据库，也可生成独立测试数据库。
 
 ## 直接导入开发阶段业务数据库
 
@@ -13,7 +13,7 @@ uv run python scripts/generate_ocr_history_data.py --production --mode basic
 
 数据库路径读取自 `config/config.yaml`，当前默认是 `database/beltvision.sqlite3`。已有记录保留，脚本复用现有机器，数量不足 4 台时补齐到 4 台。基础模式追加 410 条记录；压力模式将 `basic` 改为 `stress`，追加 3410 条记录。命令输出本次导入数量和数据库总记录数量。
 
-导入前通过 SQLite 备份已有数据库，备份保存为 `runtime/ocr-history-production/before-import-<时间>.sqlite3`，查询预期清单保存为 `runtime/ocr-history-production/expected_results.json`。这两个文件均是运行产物，无需提交 Git。
+导入前通过 SQLite 备份已有数据库，主库和各月库快照保存在 `runtime/ocr-history-production/before-import-<时间>/`，查询预期清单保存为 `runtime/ocr-history-production/expected_results.json`。备份和清单均是运行产物，无需提交 Git。
 
 导入后按平常方式启动桌面程序：
 
@@ -49,7 +49,7 @@ uv run python scripts/generate_ocr_history_data.py `
   --clean
 ```
 
-重复生成同一目录时使用 `--force`。测试数据库的位置是 `runtime/ocr-history-test/data/history.sqlite3`，预期结果清单是 `runtime/ocr-history-test/expected_results.json`。
+重复生成同一目录时使用 `--force`。测试主库的位置是 `runtime/ocr-history-test/data/history.sqlite3`，月库保存在其同目录的 `cycles/` 中，预期结果清单是 `runtime/ocr-history-test/expected_results.json`。
 
 ## 连接独立测试数据库
 

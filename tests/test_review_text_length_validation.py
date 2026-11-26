@@ -41,8 +41,8 @@ def create_pending_review_service(tmp_path: Path, eight_count: int = 1) -> tuple
     # 写入带指定数量 OCR 文字的待复核记录。
     values = (
         "machine-1",
-        "start",
-        "finish",
+        "2026-10-16T00:00:00+00:00",
+        "2026-10-16T00:00:01+00:00",
         json.dumps([LONG_TEXT, *[f"1234567{index}" for index in range(eight_count)], THREE_TEXT]),
         50.0,
         str(evidence_directory),
@@ -51,7 +51,8 @@ def create_pending_review_service(tmp_path: Path, eight_count: int = 1) -> tuple
         "没有可靠的 2 位文字",
         None,
     )
-    with closing(sqlite3.connect(database_path)) as connection, connection:
+    month_path = CycleRecordRepo(database_path).ensure_month_database(values[2])
+    with closing(sqlite3.connect(month_path)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         CycleRecordRepo.insert_or_verify_record(connection, "cycle-1", values)
 
@@ -320,14 +321,15 @@ def test_http_accepts_both_formats(tmp_path: Path, structured: bool) -> None:
 def test_initialize_database_keeps_historical_plain_text(tmp_path: Path) -> None:
     # 写入历史纯文本复核结果。
     service, _ = create_pending_review_service(tmp_path)
-    database_path = service.cycle_record_repo.database_path
-    with closing(sqlite3.connect(database_path)) as connection, connection:
+    month_path = service.cycle_record_repo.find_record_month("cycle-1")
+    with closing(sqlite3.connect(month_path)) as connection, connection:
         connection.execute(
             "UPDATE cycle_records SET reviewed_lines = ?, reviewed_at = ? WHERE cycle_id = ?",
             (json.dumps(["123456", "12", "0"]), "2026-10-16T00:00:00+00:00", "cycle-1"),
         )
     # 再次初始化仍读取原结果，不推断类别。
-    initialize_database_schema(database_path)
+    with closing(sqlite3.connect(month_path)) as connection, connection:
+        CycleRecordRepo.initialize_schema(connection)
     record = service.get_record("cycle-1")["record"]
     assert record["reviewed_lines"] == ("123456", "12", "0")
     assert record["reviewed_items"] is None
@@ -370,10 +372,10 @@ def test_confirm_original_result_skips_length_check(tmp_path: Path) -> None:
 
 def test_ocr_display_categories_match_index_and_survive_review(tmp_path: Path) -> None:
     service, _ = create_pending_review_service(tmp_path)
-    database_path = service.cycle_record_repo.database_path
+    month_path = service.cycle_record_repo.find_record_month("cycle-1")
 
     # 为原 OCR 准备四类文字和一条没有类别的旧文字。
-    with closing(sqlite3.connect(database_path)) as connection, connection:
+    with closing(sqlite3.connect(month_path)) as connection, connection:
         connection.execute(
             "UPDATE cycle_records SET recognized_lines = ? WHERE cycle_id = ?",
             (json.dumps([LONG_TEXT, "2926215C", "123", "02", "OTHER"]), "cycle-1"),

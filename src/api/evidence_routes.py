@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from src.api.responses import ResourceStreamingResponse, make_response
 from src.async_utils import run_blocking_operation
+from src.exceptions import NotFoundError
 from src.result import Result
 from src.service.cycle_record_service import CycleRecordService
 from src.service.evidence_service import EvidenceFile, EvidenceService
@@ -38,6 +39,7 @@ class EvidencePageData(BaseModel):
     state: Literal[
         "available", "no_images", "missing_directory", "access_denied", "read_error"
     ]
+    relative_directory: str | None
     count: int | None
     page: int
     page_size: int
@@ -111,10 +113,18 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
         """
         # 读取当前周期的皮带图列表。
         evidence_service = resolve_service(request)
-        files, state = evidence_service.list_files(cycle_id)
+        record = evidence_service.cycle_record_service.get_record(cycle_id)["record"]
+        if record is None:
+            raise NotFoundError("周期记录不存在。")
+        files, state = evidence_service.list_files(cycle_id, record)
 
         # 单独查找该周期的表屏截图。
-        frequency_file = evidence_service.find_frequency_image(cycle_id)
+        frequency_file = evidence_service.find_frequency_image(cycle_id, record)
+
+        # 缺图时返回可与离线照片对照的相对目录。
+        relative_directory = None
+        if state == "missing_directory":
+            relative_directory = evidence_service.get_relative_directory(cycle_id, record)
 
         # 目录异常时不伪造图片数量，成功枚举后才显示现存数量。
         count = len(files) if state in ("available", "no_images") else None
@@ -135,6 +145,7 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
             images=[build_image_data(image) for image in files[(page - 1) * page_size:page * page_size]],
             frequency_image=build_image_data(frequency_file) if frequency_file is not None else None,
             state=state,
+            relative_directory=relative_directory,
             count=count,
             page=page,
             page_size=page_size,

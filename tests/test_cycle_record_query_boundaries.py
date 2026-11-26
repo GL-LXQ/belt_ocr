@@ -53,7 +53,8 @@ def create_query_boundary_repository(tmp_path: Path) -> CycleRecordRepo:
             None,
         ),
     ]
-    with closing(sqlite3.connect(database_path)) as connection, connection:
+    month_path = CycleRecordRepo(database_path).ensure_month_database(records[0][2])
+    with closing(sqlite3.connect(month_path)) as connection, connection:
         for cycle_id, machine_id, finish_time, lines, needs_review, reviewed_at, reviewed_lines in records:
             connection.execute(
                 "INSERT INTO cycle_records ("

@@ -5,6 +5,7 @@ import os
 import sqlite3
 import time
 from contextlib import closing
+from pathlib import Path
 
 from src.enums import AbnormalHandlingStatus, EventType
 from src.logging_config import summarize_log_reason
@@ -12,7 +13,6 @@ from src.config_util import AppConfig, DEFAULT_FREQUENCY_EXPOSURE, DEFAULT_FREQU
 from src.repo.machine_repo import MachineRepo
 from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo, FrequencyRevision
 from src.repo.abnormal_event_repo import AbnormalEventRepo
-from src.repo.archive_repo import ArchiveRepo
 from src.repo.sqlite_config import (
     DATABASE_WRITE_LOCK,
     SQLITE_BUSY_TIMEOUT_SECONDS,
@@ -24,14 +24,30 @@ from src.repo.sqlite_config import (
 logger = logging.getLogger(__name__)
 
 
+def check_main_database(database_path: Path) -> None:
+    """只读检查已有主库中的旧版周期表，保留原库及未合并的 WAL。"""
+    if not database_path.is_file():
+        return
+
+    # 通过只读连接查询已提交到主库或 WAL 的表结构。
+    uri = database_path.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
+        legacy_table = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name IN ('cycle_records', 'measurement_records') LIMIT 1"
+        ).fetchone()
+    if legacy_table:
+        raise ValueError(f"检测到旧版周期表 {legacy_table[0]}，请备份并移开旧主库后重建新库：{database_path}")
+
+
 def initialize_database_schema(
-    database_path,
+    database_path: Path,
     machine_repo=None,
     *,
     default_frequency_region: tuple[int, int, int, int] = DEFAULT_FREQUENCY_REGION,
     default_frequency_exposure: float = DEFAULT_FREQUENCY_EXPOSURE,
 ) -> None:
-    """在同一事务中创建或升级统一数据库的表、索引和触发器。
+    """在主库中检查旧周期表并初始化全局表。
 
     Args:
         database_path: 统一 SQLite 数据库路径。
@@ -49,6 +65,7 @@ def initialize_database_schema(
     retry_deadline = time.monotonic() + 3
     while True:
         try:
+            check_main_database(database_path)
             with closing(
                 sqlite3.connect(database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
             ) as connection:
@@ -63,10 +80,8 @@ def initialize_database_schema(
                         default_frequency_exposure=default_frequency_exposure,
                     )
 
-                    # 初始化周期记录与异常事件结构。
-                    CycleRecordRepo.initialize_schema(connection)
+                    # 初始化主库的异常事件表。
                     abnormal_event_repository.initialize_schema(connection)
-                    ArchiveRepo.initialize_schema(connection)
             return
         except sqlite3.OperationalError as error:
             if not is_sqlite_busy_error(error) or time.monotonic() >= retry_deadline:
@@ -129,7 +144,7 @@ class Database:
             self.close()
             raise
 
-        logger.info("统一数据库初始化完成：%s", self.config.database_path)
+        logger.info("主数据库初始化完成：%s", self.config.database_path)
 
     def initialize_runtime_database(self) -> None:
         """锁定本地实例并创建本地运行表。
@@ -174,7 +189,8 @@ class Database:
             self.lock_file = None
             raise RuntimeError("该监测系统已经在运行。") from None
 
-        # 保持本次运行的统一数据库连接。
+        # 保持本次运行的主库连接。
+        check_main_database(runtime_database_path)
         self.anchor_connection = sqlite3.connect(
             runtime_database_path,
             timeout=SQLITE_BUSY_TIMEOUT_SECONDS,
@@ -200,9 +216,22 @@ class Database:
         with self._database_write_lock:
             for attempt_number in range(2):
                 try:
+                    # 按本地完成时间准备月库。
+                    month_path = self.cycle_record_repo.ensure_month_database(record.finish_time)
+
+                    # 补齐模拟或手工写入周期的机台快照。
+                    machine_name = record.machine_name
+                    if machine_name is None:
+                        with closing(sqlite3.connect(self.config.database_path)) as main:
+                            machine_row = main.execute(
+                                "SELECT machine_name FROM machine WHERE id = ?",
+                                (record.machine_id,),
+                            ).fetchone()
+                        machine_name = machine_row[0] if machine_row else None
+
                     # 每次尝试都重新连接并执行完整事务。
                     with closing(
-                        sqlite3.connect(self.config.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+                        sqlite3.connect(month_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
                     ) as connection:
                         configure_sqlite_connection(connection)
                         with connection:
@@ -213,6 +242,7 @@ class Database:
                                 connection,
                                 record.cycle_id,
                                 record_values,
+                                machine_name,
                             )
 
                             # 周期表触发器在当前事务中同步文字索引和 FTS5 数据。

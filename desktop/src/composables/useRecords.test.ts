@@ -214,6 +214,45 @@ describe('历史组合查询参数', () => {
     expect(records.filters.value.end_date).toBe(expectedRange.end_date)
   })
 
+  it('只带有效追加文字时也可跨月重查，保留原筛选和未提交草稿', async () => {
+    records.filters.value.text_length = '8'
+    records.filters.value.machine_id = '2'
+    records.filters.value.additional_text_conditions = [{ length: '3', text: '' }]
+    await records.search()
+    records.data.value = { records: [], total: 0, total_pages: 1, page: 1, page_size: 20 }
+    expect(records.canSearchAllDates.value).toBe(false)
+
+    records.filters.value.additional_text_conditions = [{ length: '3', text: '832' }]
+    await records.search()
+    records.data.value = { records: [], total: 0, total_pages: 1, page: 1, page_size: 20 }
+    expect(records.canSearchAllDates.value).toBe(true)
+    records.filters.value.text_query = 'DRAFT'
+    await records.searchAllDates()
+    expect(Object.fromEntries(requests.at(-1)!.searchParams)).toEqual({
+      text_match_mode: 'contains', text_length: '8', machine_id: '2',
+      additional_text_conditions: JSON.stringify([{ length: '3', text: '832' }]),
+      page: '1', page_size: '20',
+    })
+    expect(records.filters.value.text_query).toBe('DRAFT')
+    expect(records.canSearchAllDates.value).toBe(false)
+  })
+
+  it('记录减少跨过末页时立即用原筛选重读新的末页', async () => {
+    const pages: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      const params = new URL(input).searchParams
+      pages.push(params.get('page')!)
+      return new Response(JSON.stringify({ success: true, data: {
+        records: [], page: Number(params.get('page')), page_size: 20, total: 23, total_pages: 2,
+      } }))
+    }))
+    await records.load(3)
+    expect(pages).toEqual(['3', '2'])
+    expect(records.page.value).toBe(2)
+    expect(records.data.value?.total).toBe(23)
+    expect(records.stale.value).toBe(false)
+  })
+
   it('忽略空字符串追加条件，主位数仍可单独提交', async () => {
     records.filters.value.text_query = ''
     records.filters.value.text_length = '8'
