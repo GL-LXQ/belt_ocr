@@ -166,7 +166,8 @@ def create_app(
                 configuration_directory,
             )
             application.state.cycle_record_service = cycle_record_service or CycleRecordService(
-                CycleRecordRepo(database_path)
+                CycleRecordRepo(database_path),
+                configuration_directory=configuration_directory,
             )
             application.state.abnormal_event_service = abnormal_event_service or AbnormalEventService(
                 AbnormalEventRepo(database_path)

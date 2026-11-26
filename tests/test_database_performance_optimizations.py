@@ -15,7 +15,7 @@ from src.api.app import create_app
 from src.config_util import AppConfig
 from src.database import Database, initialize_database_schema
 from src.repo import cycle_record_repo as cycle_record_repo_module
-from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo
+from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo, FrequencyRevision
 from src.repo.machine_repo import MachineRepo
 from src.repo.sqlite_config import (
     SQLITE_BUSY_TIMEOUT_SECONDS,
@@ -269,7 +269,8 @@ def test_default_ten_thousand_cap_on_large_dataset(tmp_path: Path) -> None:
     assert overflow_page["total_capped"] is True
 
 
-def test_sqlite_connection_tuning_and_unified_write_lock_for_review(tmp_path: Path) -> None:
+@pytest.mark.parametrize("pending", [True, False])
+def test_sqlite_connection_tuning_and_unified_write_lock_for_review(tmp_path: Path, pending: bool) -> None:
     database = create_database(tmp_path)
 
     # 确认统一连接配置应用了 15 秒锁超时、NORMAL 同步、64MB 缓存和内存临时表。
@@ -290,7 +291,7 @@ def test_sqlite_connection_tuning_and_unified_write_lock_for_review(tmp_path: Pa
     insert_cycle_record(
         database,
         "cycle-lock",
-        needs_review=True,
+        needs_review=pending,
         evidence_directory=evidence_directory,
     )
 
@@ -300,34 +301,40 @@ def test_sqlite_connection_tuning_and_unified_write_lock_for_review(tmp_path: Pa
     )
     image_id = EvidenceService.build_image_id("cycle-lock", "1.jpg")
 
-    # 持有统一数据库写锁期间，人工复核提交必须排队等待，释放后顺利完成。
+    # 持有监测写锁期间，两类人工提交都要等待。
     started = threading.Event()
     finished = threading.Event()
     review_result: dict = {}
 
-    def submit_review() -> None:
+    def submit_frequency() -> None:
         started.set()
-        review_result.update(service.complete_review("cycle-lock", None, [image_id]))
+        if pending:
+            review_result.update(service.complete_review("cycle-lock", None, [image_id], frequency_text="133.25"))
+        else:
+            service.update_frequency("cycle-lock", "133.25")
         finished.set()
 
-    database._database_write_lock.acquire()
-    worker = threading.Thread(target=submit_review)
-    worker.start()
-    assert started.wait(1)
-    assert not finished.wait(0.05)
-    database._database_write_lock.release()
+    with database._database_write_lock:
+        worker = threading.Thread(target=submit_frequency)
+        worker.start()
+        assert started.wait(1)
+        assert not finished.wait(0.05)
     worker.join(2)
 
+    # 解除写锁后读数生效，只有完整复核会清理证据。
     assert finished.is_set()
-    assert review_result["retained_count"] == 1
-    assert review_result["deleted_count"] == 1
-    assert review_result["cleanup_pending"] is False
+    if pending:
+        assert review_result["retained_count"] == 1
+        assert review_result["deleted_count"] == 1
+        assert review_result["cleanup_pending"] is False
     saved_record = service.get_record("cycle-lock")["record"]
-    assert saved_record["reviewed_at"] is not None
+    assert saved_record["original_frequency_hz"] == 50.0
+    assert saved_record["final_frequency_hz"] == saved_record["reviewed_frequency_hz"] == 133.25
+    assert bool(saved_record["reviewed_at"]) is pending
     assert saved_record["evidence_cleanup_pending"] is False
 
 
-@pytest.mark.parametrize("method_name", ["complete_review", "update_evidence_cleanup_status"])
+@pytest.mark.parametrize("method_name", ["complete_review", "update_evidence_cleanup_status", "update_frequency"])
 def test_cycle_record_writes_retry_once_on_sqlite_busy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -336,7 +343,7 @@ def test_cycle_record_writes_retry_once_on_sqlite_busy(
     database = create_database(tmp_path)
     repo = CycleRecordRepo(database.config.database_path)
     insert_cycle_record(database, "cycle-retry", needs_review=True)
-    if method_name == "update_evidence_cleanup_status":
+    if method_name != "complete_review":
         assert repo.complete_review(
             "cycle-retry",
             "2026-10-11T08:05:00+00:00",
@@ -362,6 +369,8 @@ def test_cycle_record_writes_retry_once_on_sqlite_busy(
             None,
             json.dumps(["1.jpg"]),
         )
+    elif method_name == "update_frequency":
+        updated = repo.update_frequency("cycle-retry", FrequencyRevision(None))
     else:
         updated = repo.update_evidence_cleanup_status("cycle-retry", False, 0)
 

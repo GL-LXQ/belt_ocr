@@ -188,17 +188,22 @@ def test_database_failure_preserves_review_and_evidence_consistency(
     # 通过正式应用检查写入故障的响应。
     client = create_review_client(service, raise_server_exceptions=False)
     review_url = "/api/v1/records/cycle-1/review"
-    payload = {"selected_image_ids": [get_image_id(service, "1.jpg")]}
+    payload = {
+        "selected_image_ids": [get_image_id(service, "1.jpg")],
+        "reviewed_frequency_hz": None,
+    }
     with monkeypatch.context() as database_fault:
         database_fault.setattr(service.cycle_record_repo, failure_method, fail_database)
         response = client.post(review_url, json=payload)
 
     # 复核写入失败时保留原图片。
     record = service.get_record("cycle-1")["record"]
+    assert record["original_frequency_hz"] == 50.0
     if failure_method == "complete_review":
         assert response.status_code == 500
         assert response.json()["message"] == "服务处理失败，请查看本机日志后重试。"
         assert record["reviewed_at"] is None
+        assert not record["frequency_reviewed"] and record["final_frequency_hz"] == 50.0
         assert {path.name for path in directory.iterdir()} == {"1.jpg", "2.jpg"}
         return
 
@@ -218,6 +223,7 @@ def test_database_failure_preserves_review_and_evidence_consistency(
 
     # 清理状态写入失败时保留已提交的复核和留存清单。
     assert record["reviewed_at"] is not None
+    assert record["frequency_reviewed"] and record["final_frequency_hz"] is None
     assert record["retained_evidence_filenames"] == ["1.jpg"]
     assert record["evidence_cleanup_pending"] is True
     assert {path.name for path in directory.iterdir()} == {"1.jpg"}

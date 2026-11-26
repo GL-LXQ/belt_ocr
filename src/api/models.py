@@ -77,10 +77,26 @@ class ReviewItem(BaseModel):
     text: str
 
 
-class ReviewInput(BaseModel):
-    """保存本次人工复核文字和最终留存证据图片。"""
+class FrequencyInput(BaseModel):
+    """接收必填的频率修订字段，支持十进制文本、JSON 数字和空值。"""
 
     model_config = ConfigDict(extra="forbid")
+    reviewed_frequency_hz: str | int | float | None
+
+    @field_validator("reviewed_frequency_hz", mode="before")
+    @classmethod
+    def validate_frequency_type(cls, value):
+        """只接受空值、文本和数值。"""
+        if value is not None and type(value) not in (str, int, float):
+            raise ValueError("频率必须是十进制数或空值。")
+        return value
+
+
+class ReviewInput(FrequencyInput):
+    """保存本次人工复核文字、频率和最终留存证据图片。"""
+
+    model_config = ConfigDict(extra="forbid")
+    reviewed_frequency_hz: str | int | float | None = None
     edited_text: str | None = Field(default=None, max_length=20000)
     reviewed_items: list[ReviewItem] | None = None
     selected_image_ids: list[str]

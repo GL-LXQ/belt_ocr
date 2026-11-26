@@ -334,6 +334,29 @@ class AppConfig:
     archive_time: str = "03:00"
     archive_retention_months: int = 3
 
+    def get_frequency_range(self) -> tuple[float, float]:
+        """读取并校验有效频率的闭区间。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            当前配置的频率下限和上限，单位为 Hz。
+        """
+        # 两个边界只接受有限数值。
+        for field_name in ("minimum_frequency_hz", "maximum_frequency_hz"):
+            value = getattr(self, field_name)
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError(f"{field_name} 必须是有限数值。")
+
+        # 下限必须为正数，且小于上限。
+        if not 0 < self.minimum_frequency_hz < self.maximum_frequency_hz:
+            raise ValueError("频率范围必须是递增的正数范围。")
+        return (
+            self.minimum_frequency_hz,
+            self.maximum_frequency_hz,
+        )
+
     def validate_archive(self) -> None:
         """检查归档时间、保留月数及目录边界。"""
         # 检查页面和 YAML 共用的三个调度参数。
@@ -421,7 +444,6 @@ class AppConfig:
 
         # 数值配置只接受整数或有限小数，可选相机参数允许留空。
         numeric_parameters = positive_parameters + (
-            "minimum_frequency_hz", "maximum_frequency_hz",
             "camera_exposure_time_us", "camera_gain",
             "modbus_poll_interval_ms", "modbus_reconnect_interval_ms",
             "modbus_timeout_seconds", "modbus_baudrate", "modbus_input_address",
@@ -448,8 +470,7 @@ class AppConfig:
                 raise ValueError(f"{parameter} 必须大于零。")
 
         # 检查频率范围是递增的正数区间。
-        if not 0 < self.minimum_frequency_hz < self.maximum_frequency_hz:
-            raise ValueError("频率范围必须是递增的正数范围。")
+        self.get_frequency_range()
 
         # 校验频率相机的采集参数和机台默认值。
         camera_size = validate_frequency_camera_size(self.camera_width, self.camera_height)

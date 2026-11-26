@@ -31,6 +31,13 @@ class CycleRecord:
     frequency_image_path: str | None = None  # 表屏截图在证据目录内的相对路径
 
 
+@dataclass(frozen=True)
+class FrequencyRevision:
+    """保存已确认的人工频率，空值表示明确清空。"""
+
+    value_hz: float | None
+
+
 class CycleRecordRepo:
     """管理周期结果表结构、正式记录写入、历史读取和人工复核。"""
 
@@ -103,6 +110,11 @@ class CycleRecordRepo:
                 finish_time TEXT NOT NULL,
                 recognized_lines TEXT NOT NULL,
                 final_frequency_hz REAL,
+                original_frequency_hz REAL,
+                frequency_reviewed INTEGER NOT NULL DEFAULT 0,
+                reviewed_frequency_hz REAL GENERATED ALWAYS AS (
+                    CASE WHEN frequency_reviewed THEN final_frequency_hz END
+                ),
                 measurement_frequencies TEXT NOT NULL DEFAULT '[]',
                 evidence_directory TEXT NOT NULL,
                 frequency_image_path TEXT,
@@ -117,7 +129,7 @@ class CycleRecordRepo:
         """)
 
         # 为已有开发库补齐人工复核字段。
-        columns = connection.execute("PRAGMA table_info(cycle_records)")
+        columns = connection.execute("PRAGMA table_xinfo(cycle_records)")
         existing_columns = {column[1] for column in columns}
         if "reviewed_at" not in existing_columns:
             connection.execute(
@@ -143,6 +155,33 @@ class CycleRecordRepo:
         # 为历史周期保留可空的表屏截图路径。
         if "frequency_image_path" not in existing_columns:
             connection.execute("ALTER TABLE cycle_records ADD COLUMN frequency_image_path TEXT")
+
+        # 首次升级时将旧频率保存为原始采集值。
+        if "original_frequency_hz" not in existing_columns:
+            connection.execute("ALTER TABLE cycle_records ADD COLUMN original_frequency_hz REAL")
+            connection.execute(
+                "UPDATE cycle_records SET original_frequency_hz = final_frequency_hz "
+                "WHERE final_frequency_hz IS NOT NULL"
+            )
+
+        # 用独立标志区分人工清空和从未修改。
+        if "frequency_reviewed" not in existing_columns:
+            connection.execute("ALTER TABLE cycle_records ADD COLUMN frequency_reviewed INTEGER NOT NULL DEFAULT 0")
+        if "reviewed_frequency_hz" not in existing_columns:
+            connection.execute(
+                "ALTER TABLE cycle_records ADD COLUMN reviewed_frequency_hz REAL "
+                "GENERATED ALWAYS AS (CASE WHEN frequency_reviewed THEN final_frequency_hz END)"
+            )
+
+        # 采集和批量导入都在首次插入时保存原始读数。
+        connection.execute("""
+            CREATE TRIGGER IF NOT EXISTS cycle_records_capture_frequency
+            AFTER INSERT ON cycle_records
+            WHEN NEW.frequency_reviewed = 0 AND NEW.final_frequency_hz IS NOT NULL AND NEW.original_frequency_hz IS NULL
+            BEGIN
+                UPDATE cycle_records SET original_frequency_hz = NEW.final_frequency_hz WHERE cycle_id = NEW.cycle_id;
+            END
+        """)
 
         # 创建按结束时间和周期编号倒序查询的索引。
         connection.execute("""
@@ -447,10 +486,10 @@ class CycleRecordRepo:
                 True  # 本次已执行 INSERT，事务仍由调用方管理
                 False  # 已存在内容相同的记录，本次没有新增
         """
-        # 查询同一周期已保存的业务字段。
+        # 按原始采集值核对重复提交的周期。
         existing_record = connection.execute(
             "SELECT machine_id, start_time, finish_time, "
-            "recognized_lines, final_frequency_hz, "
+            "recognized_lines, original_frequency_hz, "
             "evidence_directory, measurement_frequencies, "
             "needs_review, review_reason, frequency_image_path "
             "FROM cycle_records WHERE cycle_id = ?",
@@ -674,7 +713,8 @@ class CycleRecordRepo:
             "SELECT record.cycle_id, record.machine_id, "
             "COALESCE(machine.machine_name, record.machine_id) AS machine_name, "
             "record.finish_time, record.recognized_lines, "
-            "record.final_frequency_hz, record.evidence_directory, record.needs_review, "
+            "record.final_frequency_hz, record.original_frequency_hz, record.reviewed_frequency_hz, "
+            "record.frequency_reviewed, record.evidence_directory, record.needs_review, "
             "record.reviewed_at, record.reviewed_lines, "
             "record.retained_evidence_filenames, record.evidence_cleanup_pending, "
             "record.evidence_cleanup_failed_count "
@@ -986,7 +1026,8 @@ class CycleRecordRepo:
                 "SELECT record.cycle_id, record.machine_id, "
                 "COALESCE(machine.machine_name, record.machine_id) AS machine_name, "
                 "record.start_time, record.finish_time, record.recognized_lines, "
-                "record.final_frequency_hz, record.evidence_directory, record.frequency_image_path, "
+                "record.final_frequency_hz, record.original_frequency_hz, record.reviewed_frequency_hz, "
+                "record.frequency_reviewed, record.evidence_directory, record.frequency_image_path, "
                 "record.needs_review, record.review_reason, "
                 "record.reviewed_at, record.reviewed_lines, "
                 "record.retained_evidence_filenames, record.evidence_cleanup_pending, "
@@ -1004,6 +1045,7 @@ class CycleRecordRepo:
         reviewed_at: str,
         reviewed_lines: str | None,
         retained_evidence_filenames: str,
+        frequency: FrequencyRevision | None = None,
     ) -> bool:
         """只对尚未复核的周期记录写入人工结论。
 
@@ -1012,35 +1054,42 @@ class CycleRecordRepo:
             reviewed_at: UTC ISO 格式的复核时间。
             reviewed_lines: 人工文字 JSON；确认原结果时为 None。
             retained_evidence_filenames: 已验证留存图片文件名 JSON。
+            frequency: 人工频率修订，省略时保持原频率。
 
         Returns:
             返回示例：
                 True  # 本次完成了人工复核
                 False  # 记录已复核或不属于待复核记录
         """
-        # 在一次条件更新中写入复核时间和人工文字，遇写锁竞争重试一次。
-        for attempt_number in range(2):
-            try:
-                with closing(
-                    sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
-                ) as connection:
-                    configure_sqlite_connection(connection)
-                    with connection:
-                        connection.execute("BEGIN IMMEDIATE")
-                        cursor = connection.execute(
-                            "UPDATE cycle_records "
-                            "SET reviewed_at = ?, reviewed_lines = ?, "
-                            "retained_evidence_filenames = ?, evidence_cleanup_pending = 1, "
-                            "evidence_cleanup_failed_count = 0 "
-                            "WHERE cycle_id = ? AND needs_review = 1 "
-                            "AND reviewed_at IS NULL",
-                            (reviewed_at, reviewed_lines, retained_evidence_filenames, cycle_id),
-                        )
-                        return cursor.rowcount == 1
-            except sqlite3.OperationalError as error:
-                if not is_sqlite_busy_error(error) or attempt_number == 1:
-                    raise
-                time.sleep(0.1)
+        # 只有本次提交了频率，才连同文字和留存清单一起更新。
+        assignments = "reviewed_at = ?, reviewed_lines = ?, retained_evidence_filenames = ?"
+        parameters = (reviewed_at, reviewed_lines, retained_evidence_filenames)
+        if frequency is not None:
+            assignments += ", frequency_reviewed = 1, final_frequency_hz = ?"
+            parameters += (frequency.value_hz,)
+
+        # 只受理首个待复核提交。
+        return self._update_record(
+            f"UPDATE cycle_records SET {assignments}, evidence_cleanup_pending = 1, evidence_cleanup_failed_count = 0 "
+            "WHERE cycle_id = ? AND needs_review = 1 AND reviewed_at IS NULL",
+            (*parameters, cycle_id),
+        )
+
+    def update_frequency(self, cycle_id: str, frequency: FrequencyRevision) -> bool:
+        """更新正常或已复核周期的频率。
+
+        Args:
+            cycle_id: 周期编号。
+            frequency: 已校验的人工频率或清空操作。
+
+        Returns:
+            是否更新了一条符合状态要求的记录。
+        """
+        return self._update_record(
+            "UPDATE cycle_records SET frequency_reviewed = 1, final_frequency_hz = ? "
+            "WHERE cycle_id = ? AND (needs_review = 0 OR reviewed_at IS NOT NULL)",
+            (frequency.value_hz, cycle_id),
+        )
 
     def update_evidence_cleanup_status(
         self,
@@ -1059,23 +1108,21 @@ class CycleRecordRepo:
             True  # 已更新对应记录
             False  # 记录不存在或没有留存清单
         """
-        # 在写事务中回写清理状态，遇写锁竞争重试一次。
+        return self._update_record(
+            "UPDATE cycle_records SET evidence_cleanup_pending = ?, evidence_cleanup_failed_count = ? "
+            "WHERE cycle_id = ? AND reviewed_at IS NOT NULL AND retained_evidence_filenames IS NOT NULL",
+            (int(cleanup_pending), failed_count, cycle_id),
+        )
+
+    def _update_record(self, statement: str, parameters: tuple) -> bool:
+        """执行单条周期条件更新，遇到 SQLite 写锁竞争时重新连接并重试一次。"""
         for attempt_number in range(2):
             try:
-                with closing(
-                    sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
-                ) as connection:
+                with closing(sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
                     configure_sqlite_connection(connection)
                     with connection:
                         connection.execute("BEGIN IMMEDIATE")
-                        cursor = connection.execute(
-                            "UPDATE cycle_records SET evidence_cleanup_pending = ?, "
-                            "evidence_cleanup_failed_count = ? "
-                            "WHERE cycle_id = ? AND reviewed_at IS NOT NULL "
-                            "AND retained_evidence_filenames IS NOT NULL",
-                            (int(cleanup_pending), failed_count, cycle_id),
-                        )
-                        return cursor.rowcount == 1
+                        return connection.execute(statement, parameters).rowcount == 1
             except sqlite3.OperationalError as error:
                 if not is_sqlite_busy_error(error) or attempt_number == 1:
                     raise

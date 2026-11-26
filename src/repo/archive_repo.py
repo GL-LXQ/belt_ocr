@@ -110,7 +110,8 @@ class ArchiveRepo:
             SELECT record.cycle_id, record.machine_id, record.start_time, record.finish_time,
                    COALESCE(machine.machine_name, record.machine_id) AS machine_name,
                    record.recognized_lines, record.reviewed_lines, record.frequency_image_path,
-                   record.final_frequency_hz, record.needs_review, record.review_reason, record.reviewed_at
+                   record.final_frequency_hz, record.original_frequency_hz, record.reviewed_frequency_hz,
+                   record.needs_review, record.review_reason, record.reviewed_at
             FROM cycle_records AS record LEFT JOIN machine ON CAST(machine.id AS TEXT) = record.machine_id
             WHERE record.cycle_id IN ({placeholders}) ORDER BY record.finish_time, record.cycle_id
         """, cycle_ids).fetchall()

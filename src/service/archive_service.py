@@ -22,8 +22,10 @@ from src.repo.sqlite_config import DATABASE_WRITE_LOCK
 logger = logging.getLogger(__name__)
 CSV_COLUMNS = (
     "周期编号", "机器编号", "机器名称", "开始时间", "完成时间", "最终文字", "原始识别文字",
-    "人工复核文字", "最终频率(Hz)", "状态", "复核原因", "复核时间", "皮带图片相对路径", "频率图片相对路径",
+    "人工复核文字", "最终频率(Hz)", "原始频率(Hz)", "人工复核频率(Hz)",
+    "状态", "复核原因", "复核时间", "皮带图片相对路径", "频率图片相对路径",
 )
+LEGACY_CSV_COLUMNS = tuple(column for column in CSV_COLUMNS if column not in ("原始频率(Hz)", "人工复核频率(Hz)"))
 
 
 def get_retention_start(today: date, months: int) -> date:
@@ -32,8 +34,8 @@ def get_retention_start(today: date, months: int) -> date:
     return date(year, month_index + 1, 1) if year >= 1 else date.min
 
 
-def build_csv_row(record: sqlite3.Row, image_path: str, frequency_image_path: str) -> tuple:
-    """将一条最新周期记录转换为固定顺序的台账行。
+def build_csv_row(record: sqlite3.Row, image_path: str, frequency_image_path: str) -> dict:
+    """按列名整理一条周期记录的归档内容。
 
     Args:
         record: 含机器名称及复核字段的数据库记录。
@@ -41,7 +43,7 @@ def build_csv_row(record: sqlite3.Row, image_path: str, frequency_image_path: st
         frequency_image_path: 月份目录内的表屏截图路径，没有截图时为空。
 
     Returns:
-        可直接写入 CSV 的十四列。
+        由台账表头选择输出的字段。
     """
     # 旧版复核存文字列表，新版存带类别的文字对象。
     original = "\n".join(json.loads(record["recognized_lines"]))
@@ -57,22 +59,24 @@ def build_csv_row(record: sqlite3.Row, image_path: str, frequency_image_path: st
     def format_time(value: str | None) -> str:
         return datetime.fromisoformat(value).astimezone().strftime("%Y-%m-%d %H:%M:%S") if value else ""
 
-    return (
-        record["cycle_id"],
-        record["machine_id"],
-        record["machine_name"],
-        format_time(record["start_time"]),
-        format_time(record["finish_time"]),
-        final_text,
-        original,
-        reviewed,
-        record["final_frequency_hz"],
-        status,
-        record["review_reason"],
-        format_time(reviewed_at),
-        image_path,
-        frequency_image_path,
-    )
+    return {
+        "周期编号": record["cycle_id"],
+        "机器编号": record["machine_id"],
+        "机器名称": record["machine_name"],
+        "开始时间": format_time(record["start_time"]),
+        "完成时间": format_time(record["finish_time"]),
+        "最终文字": final_text,
+        "原始识别文字": original,
+        "人工复核文字": reviewed,
+        "最终频率(Hz)": record["final_frequency_hz"],
+        "原始频率(Hz)": record["original_frequency_hz"],
+        "人工复核频率(Hz)": record["reviewed_frequency_hz"],
+        "状态": status,
+        "复核原因": record["review_reason"],
+        "复核时间": format_time(reviewed_at),
+        "皮带图片相对路径": image_path,
+        "频率图片相对路径": frequency_image_path,
+    }
 
 
 def sync_directory_entries(directories: Iterable[Path], archive_root: Path) -> None:
@@ -285,6 +289,16 @@ def commit_archive_batch(connection: sqlite3.Connection, month_directory: Path, 
     if csv_path.resolve() != csv_path:
         raise OSError("归档台账路径包含链接。")
     offset = csv_path.stat().st_size if csv_path.exists() else 0
+
+    # 追加时沿用该月台账已有的列名和顺序。
+    columns = CSV_COLUMNS
+    if offset:
+        with csv_path.open(encoding="utf-8-sig", newline="") as ledger:
+            columns = tuple(next(csv.reader(ledger), ()))
+        if columns not in (CSV_COLUMNS, LEGACY_CSV_COLUMNS):
+            raise ValueError(f"归档台账表头无法识别：{csv_path}")
+
+    # 保存本批开始前的位置。
     with DATABASE_WRITE_LOCK, connection:
         connection.execute("UPDATE cycle_archive_state SET pending_csv = ?, csv_offset = ?", (str(csv_path), offset))
 
@@ -293,9 +307,9 @@ def commit_archive_batch(connection: sqlite3.Connection, month_directory: Path, 
         connection.execute("BEGIN IMMEDIATE")
         records = ArchiveRepo.read_ledger_records(connection, list(image_paths))
         with csv_path.open("a", encoding="utf-8-sig", newline="") as ledger:
-            writer = csv.writer(ledger)
+            writer = csv.DictWriter(ledger, fieldnames=columns, extrasaction="ignore")
             if offset == 0:
-                writer.writerow(CSV_COLUMNS)
+                writer.writeheader()
 
             # 只记录已随目录归档的普通表屏截图。
             for record in records:

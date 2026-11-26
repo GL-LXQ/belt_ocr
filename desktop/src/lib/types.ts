@@ -86,6 +86,10 @@ export interface ReviewItem {
   category: 'long' | '>8' | '8' | '3' | '2'
   text: string
 }
+export interface FrequencyRange {
+  minimum_frequency_hz: string
+  maximum_frequency_hz: string
+}
 export interface CycleRecord {
   cycle_id: string
   machine_id: string
@@ -95,6 +99,9 @@ export interface CycleRecord {
   recognized_lines: string[]
   recognized_items?: { category: ReviewItem['category'] | null; text: string }[]
   final_frequency_hz: number | null
+  original_frequency_hz?: number | null
+  reviewed_frequency_hz?: number | null
+  frequency_reviewed?: boolean
   evidence_directory: string
   needs_review: boolean
   review_reason?: string | null

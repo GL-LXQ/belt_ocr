@@ -31,6 +31,7 @@ const initialRecord: CycleRecord = {
   finish_time: '2026-10-03T10:00:05Z',
   recognized_lines: ['BATCH20261016G', '1234567A', '003', '45'],
   final_frequency_hz: 52.125,
+  original_frequency_hz: 52.125,
   evidence_directory: '/test/evidence/<readonly>',
   needs_review: true,
   review_reason: '<请检查识别结果>',
@@ -128,6 +129,8 @@ beforeEach(() => {
   writeText.mockReset().mockResolvedValue(undefined)
   vi.stubGlobal('navigator', { clipboard: { writeText } })
   respond = (url) => {
+    if (url.pathname === '/api/v1/configuration/frequency-range')
+      return success({ minimum_frequency_hz: '0.01', maximum_frequency_hz: '200' })
     if (url.pathname === '/api/v1/records/machines')
       return success({ machines: [{ machine_id: '1', machine_name: record.machine_name }] })
     if (url.pathname === '/api/v1/records') return recordPage([record])
@@ -217,6 +220,7 @@ describe('历史页布局还原', () => {
   })
 
   it('展示序号及原有六列与结构化摘要，待复核行突出显示并仅在底部显示总数', async () => {
+    record = { ...record, final_frequency_hz: 52.1258, original_frequency_hz: 52.1258 }
     const wrapper = mountPage()
     await flushPromises()
     expect(wrapper.findAll('th').map((cell) => cell.text())).toEqual([
@@ -233,7 +237,7 @@ describe('历史页布局还原', () => {
       record.machine_name,
       formatDate(record.finish_time),
       'BATCH20261016G3位0032位451234567A',
-      '52.125 Hz',
+      '52.1258 Hz',
       '待复核',
       '去复核',
     ])
@@ -977,6 +981,323 @@ describe('历史页布局还原', () => {
     expect(source).toContain('<ElDescriptions')
     expect(source).toContain('<ElCollapse')
     expect(source).not.toMatch(/#[0-9a-fA-F]{6}\b/)
+  })
+})
+
+describe('人工频率', () => {
+  function getButton(wrapper: Pick<DOMWrapper<Element>, 'findAll'>, label: string) {
+    return wrapper.findAll('button').find((button) => button.text() === label)!
+  }
+
+  // 按提交内容更新模拟服务端的记录，后续详情和列表均从该记录读取。
+  function enableFrequencyWrites() {
+    const read = respond
+    respond = (url, options) => {
+      const reviewing = url.pathname === `${recordPath}/review`
+      if (!reviewing && url.pathname !== `${recordPath}/frequency`) return read(url, options)
+      const body = JSON.parse(options.body as string)
+      if ('reviewed_frequency_hz' in body) {
+        const value = body.reviewed_frequency_hz === null ? null : Number(body.reviewed_frequency_hz)
+        record = { ...record, final_frequency_hz: value, reviewed_frequency_hz: value, frequency_reviewed: true }
+      }
+      if (reviewing) {
+        record.reviewed_at = '2026-10-03T11:00:00Z'
+        record.reviewed_lines = body.reviewed_items.map((item: { text: string }) => item.text)
+      }
+      return success({ final_frequency_hz: record.final_frequency_hz, cleanup_pending: false })
+    }
+  }
+
+  it.each([
+    [133.125, '已读取'],
+    [52.12, '已读取'],
+    [133, '读取中'],
+    [133, '读取失败'],
+  ] as const)('原读数 %s、范围%s时可单独复核文字', async (original, rangeState) => {
+    record = { ...record, final_frequency_hz: original, original_frequency_hz: original }
+    const delayedRange = deferredResponse()
+    const limits = { minimum_frequency_hz: '120', maximum_frequency_hz: '150' }
+    const read = respond
+    respond = (url, options) =>
+      url.pathname.endsWith('/frequency-range') ? delayedRange.promise : read(url, options)
+    enableFrequencyWrites()
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+
+    // 模拟收窄后的范围、尚未完成的读取或读取失败。
+    if (rangeState === '已读取') delayedRange.resolve(success(limits))
+    if (rangeState === '读取失败') {
+      delayedRange.resolve(new Response(JSON.stringify({ success: false, message: '配置读取失败' }), { status: 400 }))
+    }
+    await flushPromises()
+    await setReviewField(wrapper, '3位文字', 'XYZ')
+    expect(wrapper.find('#history-frequency-error').exists()).toBe(false)
+    await getButton(wrapper, '完成复核').trigger('click')
+    expect(wrapper.get('.review-confirm-frequency').text()).toContain(`${original} Hz`)
+    await confirmReview(wrapper)
+    await flushPromises()
+
+    // 只提交文字和留存清单，保留原始采集读数。
+    const request = requests.find(({ options }) => options.method === 'POST')!
+    const payload = JSON.parse(request.options.body as string)
+    expect(payload).not.toHaveProperty('reviewed_frequency_hz')
+    expect(payload.reviewed_items).toContainEqual({ category: '3', text: 'XYZ' })
+    expect(payload.selected_image_ids).toEqual(['evidence-1'])
+    expect(getMetric(wrapper, '最终频率').text()).toBe(`${original} Hz`)
+    if (rangeState === '读取中') delayedRange.resolve(success(limits))
+  })
+
+  it.each([true, false])('范围读取中和失败时区分输入错误、清空及重试，待复核为 %s', async (pending) => {
+    record = { ...record, needs_review: pending, final_frequency_hz: 133, original_frequency_hz: 133 }
+    const delayedRange = deferredResponse()
+    const read = respond
+    let attempts = 0
+    respond = (url, options) => {
+      if (url.pathname.endsWith('/frequency-range') && ++attempts === 1) return delayedRange.promise
+      return read(url, options)
+    }
+    enableFrequencyWrites()
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    if (!pending) await getButton(wrapper, '修改频率').trigger('click')
+
+    // 加载提示使用普通状态，非空修订等待读数范围。
+    const editor = wrapper.get('.history-frequency-editor')
+    expect(editor.get('[role="status"]').text()).toContain('正在读取有效频率范围')
+    expect(editor.find('[role="alert"]').exists()).toBe(false)
+    expect(editor.get('input').attributes('aria-invalid')).not.toBe('true')
+    const save = getButton(wrapper, pending ? '完成复核' : '保存频率')
+    await setReviewField(wrapper, '人工复核频率', '140.125')
+    expect(editor.get('#history-frequency-error').text()).toContain('2 位小数')
+    await setReviewField(wrapper, '人工复核频率', '140.25')
+    await save.trigger('click')
+    expect(wrapper.find('[aria-label="确认完成复核？"]').exists()).toBe(false)
+    expect(editor.find('#history-frequency-error').exists()).toBe(false)
+
+    // 失败时显示原因，留空仍可进入对应的二次确认。
+    delayedRange.resolve(new Response(JSON.stringify({ success: false, message: '配置文件无法读取' }), { status: 400 }))
+    await flushPromises()
+    await setReviewField(wrapper, '人工复核频率', '')
+    expect(editor.get('[role="alert"]').text()).toContain('配置文件无法读取')
+    await save.trigger('click')
+    const confirmation = wrapper.get(pending ? '[aria-label="确认完成复核？"]' : '[aria-label="确认清空频率？"]')
+    await getButton(confirmation, '取消').trigger('click')
+
+    // 范围缺失时阻止非空修订，重试成功后才接受保存。
+    await setReviewField(wrapper, '人工复核频率', '140.25')
+    await save.trigger('click')
+    expect(wrapper.find('[aria-label="确认完成复核？"]').exists()).toBe(false)
+    expect(requests.some(({ options }) => ['PUT', 'POST'].includes(options.method ?? ''))).toBe(false)
+    await getButton(editor, '重新读取频率范围').trigger('click')
+    await flushPromises()
+    expect(editor.find('[role="alert"]').exists()).toBe(false)
+    await save.trigger('click')
+    if (pending) await confirmReview(wrapper)
+    await flushPromises()
+    expect(getMetric(wrapper, '最终频率').text()).toBe('140.25 Hz')
+  })
+
+  it.each([
+    [null, '133.25'],
+    [133, '144.5'],
+    [133, '133'],
+    [133, ''],
+    [null, ''],
+  ] as const)('待复核原值 %s，确认后保存 %s 并刷新两处读数', async (original, input) => {
+    record = { ...record, original_frequency_hz: original, final_frequency_hz: original, review_reason: '缺少频率' }
+    enableFrequencyWrites()
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get(`[aria-label="查看周期 ${record.cycle_id}"]`).trigger('click')
+    await flushPromises()
+
+    // 预填原值，所有待复核周期都须手工勾选皮带图。
+    expect(getReviewField(wrapper, '人工复核频率')).toBe(String(original ?? ''))
+    if (input === String(original)) await setReviewField(wrapper, '人工复核频率', '140')
+    await setReviewField(wrapper, '人工复核频率', input)
+    expect(getButton(wrapper, '完成复核').attributes('disabled')).toBeDefined()
+    await wrapper.get('.evidence-select-checkbox input').setValue(true)
+    await getButton(wrapper, '完成复核').trigger('click')
+    const confirmation = wrapper.get('[aria-label="确认完成复核？"]')
+    expect(confirmation.get('.review-confirm-frequency').text()).toContain(input ? `${input} Hz` : '频率为空')
+    expect(confirmation.text().includes('最终频率将留空')).toBe(input === '')
+    expect(confirmation.text()).toContain('保留图片1张')
+
+    // 取消保留草稿和选择，只有再次确认才写入。
+    await getButton(confirmation, '取消').trigger('click')
+    expect(requests.some(({ options }) => options.method === 'POST')).toBe(false)
+    expect(getReviewField(wrapper, '人工复核频率')).toBe(input)
+    await getButton(wrapper, '完成复核').trigger('click')
+    await confirmReview(wrapper)
+    await flushPromises()
+    const submitted = requests.filter(({ options }) => options.method === 'POST')
+    expect(submitted).toHaveLength(1)
+    expect(JSON.parse(submitted[0]!.options.body as string)).toMatchObject({
+      reviewed_frequency_hz: input || null,
+      selected_image_ids: ['evidence-1'],
+    })
+
+    // 详情、历史行和再次打开的详情展示同一个结果。
+    const displayed = input ? `${input} Hz` : '—'
+    expect(wrapper.get('.history-detail-status').text()).toBe('已复核')
+    expect(getMetric(wrapper, '最终频率').text()).toBe(displayed)
+    expect(wrapper.get('tbody .history-frequency').text()).toBe(displayed)
+    if (original !== record.final_frequency_hz) {
+      expect(wrapper.get('.history-original-frequency').text()).toContain(original === null ? '原缺失' : '133 Hz')
+    }
+    await wrapper.get('.history-footer-close').trigger('click')
+    await openRecord(wrapper)
+    expect(getMetric(wrapper, '最终频率').text()).toBe(displayed)
+  })
+
+  it.each(['正常', '已复核'])('%s记录多次改频率及清空，保持文字、状态和证据', async (status) => {
+    const reviewed = status === '已复核'
+    record = {
+      ...record, original_frequency_hz: 133, final_frequency_hz: 133,
+      needs_review: reviewed, reviewed_at: reviewed ? '2026-10-03T10:30:00Z' : null,
+      reviewed_lines: reviewed ? ['FINAL'] : null,
+    }
+    enableFrequencyWrites()
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    const text = wrapper.get('.history-codes-section').text()
+    const writes = () => requests.filter(({ options }) => options.method === 'PUT')
+    const edit = async (input: string) => {
+      await getButton(wrapper, '修改频率').trigger('click')
+      await flushPromises()
+      await setReviewField(wrapper, '人工复核频率', input)
+      await getButton(wrapper, '保存频率').trigger('click')
+      await flushPromises()
+    }
+
+    // 两次非空保存直接生效。
+    await edit('133.25')
+    await edit('125')
+    expect(writes()).toHaveLength(2)
+    expect(getMetric(wrapper, '最终频率').text()).toBe('125 Hz')
+    expect(wrapper.get('.history-original-frequency').text()).toContain('133 Hz')
+
+    // 清空必须二次确认，取消后恢复已保存的值。
+    await edit('')
+    const confirmation = wrapper.get('[aria-label="确认清空频率？"]')
+    expect(confirmation.text()).toContain('最终频率将为空')
+    expect(writes()).toHaveLength(2)
+    await getButton(confirmation, '取消').trigger('click')
+    expect(getReviewField(wrapper, '人工复核频率')).toBe('125')
+    await setReviewField(wrapper, '人工复核频率', '')
+    await getButton(wrapper, '保存频率').trigger('click')
+    await getButton(wrapper, '确认清空').trigger('click')
+    await flushPromises()
+
+    // 每次请求仅提交频率，页面不重新加载证据目录。
+    expect(writes().map(({ options }) => JSON.parse(options.body as string))).toEqual([
+      { reviewed_frequency_hz: '133.25' }, { reviewed_frequency_hz: '125' }, { reviewed_frequency_hz: null },
+    ])
+    expect(requests.filter(({ url }) => url.pathname.endsWith('/evidence'))).toHaveLength(1)
+    expect(requests.some(({ options }) => options.method === 'POST')).toBe(false)
+    expect(wrapper.get('.history-detail-status').text()).toBe(status)
+    expect(wrapper.get('.history-codes-section').text()).toBe(text)
+    expect(getMetric(wrapper, '最终频率').text()).toBe('—')
+    expect(wrapper.get('tbody .history-frequency').text()).toBe('—')
+    expect(wrapper.get('.history-original-frequency').text()).toContain('133 Hz')
+
+    // 再次打开后可补填，改回原始值时收起对照。
+    await wrapper.get('.history-footer-close').trigger('click')
+    await openRecord(wrapper)
+    expect(getMetric(wrapper, '最终频率').text()).toBe('—')
+    await edit('133')
+    expect(getMetric(wrapper, '最终频率').text()).toBe('133 Hz')
+    expect(wrapper.find('.history-original-frequency').exists()).toBe(false)
+  })
+
+  it.each([true, false])('按当前范围和原文精度阻止非法输入，待复核为 %s', async (pending) => {
+    record = { ...record, needs_review: pending }
+    const read = respond
+    respond = (url, options) => url.pathname.endsWith('/frequency-range')
+      ? success({ minimum_frequency_hz: '120.29', maximum_frequency_hz: '150.25' })
+      : read(url, options)
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    if (!pending) await getButton(wrapper, '修改频率').trigger('click')
+    await flushPromises()
+
+    // 非空输入必须完全符合十进制格式和闭区间。
+    for (const value of [' 133', '133 ', ' ', '12a', '+133', '1e2', '133.125', '133.250', '120.28', '150.26']) {
+      await setReviewField(wrapper, '人工复核频率', value)
+      await getButton(wrapper, pending ? '完成复核' : '保存频率').trigger('click')
+      expect(wrapper.get('#history-frequency-error').text()).toContain('频率')
+      expect(wrapper.find('[aria-label="确认完成复核？"]').exists()).toBe(false)
+    }
+    expect(requests.some(({ options }) => ['POST', 'PUT'].includes(options.method ?? ''))).toBe(false)
+    for (const value of ['120.29', '150.25', '130', '133.2', '']) {
+      await setReviewField(wrapper, '人工复核频率', value)
+      expect(wrapper.find('#history-frequency-error').exists()).toBe(false)
+    }
+  })
+
+  it('切换待复核周期时恢复各自的文字和频率草稿', async () => {
+    const other = { ...record, cycle_id: 'other', original_frequency_hz: null, final_frequency_hz: null }
+    const read = respond
+    respond = (url, options) => {
+      if (url.pathname === '/api/v1/records') return recordPage([record, other])
+      if (url.pathname === '/api/v1/records/other') return success({ record: other })
+      return read(url, options)
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    await setReviewField(wrapper, '人工复核频率', '141.5')
+    await setReviewField(wrapper, '3位文字', 'XYZ')
+    await wrapper.get('[aria-label="下一条记录"]').trigger('click')
+    await flushPromises()
+    expect(getReviewField(wrapper, '人工复核频率')).toBe('')
+    await setReviewField(wrapper, '人工复核频率', '128')
+    await wrapper.get('[aria-label="上一条记录"]').trigger('click')
+    await flushPromises()
+    expect(getReviewField(wrapper, '人工复核频率')).toBe('141.5')
+    expect(getReviewField(wrapper, '3位文字')).toBe('XYZ')
+  })
+
+  it('频率输入和清空确认期间保留键盘操作', async () => {
+    record = { ...record, needs_review: false }
+    const read = respond
+    respond = (url, options) => url.pathname.endsWith('/evidence')
+      ? success({
+          images: [{ image_id: 'belt', filename: 'belt.jpg', url: '/belt', thumbnail_url: '/belt-thumb' }],
+          state: 'available', count: 1, page: 1, page_size: 24, total_pages: 1,
+        })
+      : read(url, options)
+    const wrapper = mountPage(false)
+    await flushPromises()
+    await openRecord(wrapper)
+    const body = new DOMWrapper(document.body)
+    await getButton(body, '修改频率').trigger('click')
+    await flushPromises()
+
+    // 即使快捷键事件送到窗口，聚焦中的输入框仍保留翻图前的状态。
+    const input = body.get<HTMLInputElement>('input[aria-label="人工复核频率"]')
+    input.element.focus()
+    await flushPromises()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r' }))
+    await flushPromises()
+    expect(body.get('[aria-label="翻转 180 度"]').attributes('aria-pressed')).toBe('false')
+    await input.setValue('')
+    input.element.blur()
+    await getButton(body, '保存频率').trigger('click')
+    await flushPromises()
+    const confirmation = body.get('[role="dialog"][aria-label="确认清空频率？"]')
+    await confirmation.trigger('keydown', { key: 'r' })
+    expect(body.get('[aria-label="翻转 180 度"]').attributes('aria-pressed')).toBe('false')
+
+    // 取消确认后，证据查看器重新响应快捷键。
+    await getButton(confirmation, '取消').trigger('click')
+    await flushPromises()
+    await body.get('.evidence-detail-viewer').trigger('keydown', { key: 'r' })
+    expect(body.get('[aria-label="翻转 180 度"]').attributes('aria-pressed')).toBe('true')
   })
 })
 

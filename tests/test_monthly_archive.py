@@ -23,7 +23,7 @@ from src.evidence_storage import FREQUENCY_IMAGE_PATH
 from src.exceptions import ConfigurationValidationError, ValidationError
 from src.repo import archive_repo
 from src.repo.archive_repo import ArchiveRepo
-from src.repo.cycle_record_repo import CycleRecord
+from src.repo.cycle_record_repo import CycleRecord, FrequencyRevision
 from src.runtime.archive_coordinator import ArchiveCoordinator
 from src.runtime.runtime_host import RuntimeHost
 from src.service import archive_service
@@ -34,7 +34,8 @@ from src.service.configuration_service import ConfigurationService
 NOW = datetime(2026, 11, 2, 0, 5)
 HEADERS = [
     "周期编号", "机器编号", "机器名称", "开始时间", "完成时间", "最终文字", "原始识别文字",
-    "人工复核文字", "最终频率(Hz)", "状态", "复核原因", "复核时间", "皮带图片相对路径", "频率图片相对路径",
+    "人工复核文字", "最终频率(Hz)", "原始频率(Hz)", "人工复核频率(Hz)",
+    "状态", "复核原因", "复核时间", "皮带图片相对路径", "频率图片相对路径",
 ]
 
 
@@ -69,7 +70,16 @@ def installation(tmp_path):
     )
 
 
-def add_cycle(database, cycle_id, local_finish, *, image=True, pending=False, frequency_image_path=None):
+def add_cycle(
+    database,
+    cycle_id,
+    local_finish,
+    *,
+    image=True,
+    pending=False,
+    frequency_image_path=None,
+    frequency=51.25,
+):
     """按本地开始日保存原图，并将完成时间以 UTC 写入真实业务库。"""
     finish = datetime.fromisoformat(local_finish)
     start = finish - timedelta(minutes=1)
@@ -85,7 +95,7 @@ def add_cycle(database, cycle_id, local_finish, *, image=True, pending=False, fr
         start_time=start.astimezone(timezone.utc).isoformat(),
         finish_time=finish.astimezone(timezone.utc).isoformat(),
         recognized_lines=("ABC", "003"),
-        final_frequency_hz=51.25,
+        final_frequency_hz=frequency,
         measurement_frequencies=(),
         evidence_directory=directory,
         needs_review=pending,
@@ -213,7 +223,7 @@ def test_archive_with_relative_root(installation, monkeypatch, root_field):
     assert result["archived_months"] == ["2026-07"]
     assert f"归档位置：{config.archive_directory / '2026-07'}" in result["message"]
     month = config.archive_directory / "2026-07"
-    assert (month / read_csv(month)[1][12] / "图01.jpg").read_bytes() == b"relative"
+    assert (month / read_csv(month)[1][-2] / "图01.jpg").read_bytes() == b"relative"
 
 
 def test_archive_rejects_link_below_relative_root(installation, monkeypatch):
@@ -260,7 +270,7 @@ def test_local_month_ledger_indexes_and_append(installation, monkeypatch):
         events = connection.execute("SELECT * FROM abnormal_events").fetchall()
         assert connection.execute("SELECT count(*) FROM cycle_text_fts WHERE cycle_text_fts MATCH 'XYZ'").fetchone()[0]
 
-    # 核对实际产物、空目录边界以及全部十四列的值。
+    # 核对实际产物、空目录边界以及全部十六列的值。
     summary = service.archive_expired_months(config, NOW, "manual")
     assert (summary["archived_count"], summary["moved_count"], summary["skipped_count"]) == (4, 3, 0)
     assert summary["archive_directory"] == str(root)
@@ -278,12 +288,13 @@ def test_local_month_ledger_indexes_and_append(installation, monkeypatch):
     assert header == HEADERS
     assert normal == [
         "normal", "1", '一号机,"甲"', "2026-07-01 08:59:00", "2026-07-01 09:00:00", "ABC\n003", "ABC\n003",
-        "", "51.25", "正常", "", "", "evidence/01/1/normal", "",
+        "", "51.25", "51.25", "", "正常", "", "", "evidence/01/1/normal", "",
     ]
     assert reviewed[5:] == [
-        "XYZ", "ABC\n003", "XYZ", "51.25", "已复核", "请复核", "2026-07-22 12:00:00", "evidence/21/1/reviewed", "",
+        "XYZ", "ABC\n003", "XYZ", "51.25", "51.25", "", "已复核", "请复核",
+        "2026-07-22 12:00:00", "evidence/21/1/reviewed", "",
     ]
-    assert pending[9:] == ["待复核", "请复核", "", "", ""]
+    assert pending[8:] == ["51.25", "51.25", "", "待复核", "请复核", "", "", ""]
 
     # 删除触发器清理两种索引，异常事件的每个字段均原样保留。
     with closing(sqlite3.connect(config.database_path)) as connection:
@@ -302,6 +313,50 @@ def test_local_month_ledger_indexes_and_append(installation, monkeypatch):
     assert rows.count(HEADERS) == 1
     assert {row[0]: row[5] for row in rows[-3:]} == {"confirmed": "ABC\n003", "empty": "", "legacy": "EDIT"}
     assert (root / "2026-07/records.csv").read_bytes().count(codecs.BOM_UTF8) == 1
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_archive_exports_frequency_revisions_under_existing_header(installation, legacy):
+    _, database, service = installation
+    month = database.config.archive_directory / "2026-07"
+    ledger = month / "records.csv"
+    original_bytes = b""
+
+    # 模拟同月份已经交付的十四列台账，保存原文件字节。
+    if legacy:
+        month.mkdir(parents=True)
+        with ledger.open("w", encoding="utf-8-sig", newline="") as output:
+            writer = csv.writer(output)
+            writer.writerow(HEADERS[:9] + HEADERS[11:])
+            writer.writerow(["已有周期"] + [""] * 13)
+        original_bytes = ledger.read_bytes()
+
+    # 准备未动、补填、修改、清空以及采集缺失的读数。
+    examples = [
+        ("unchanged", 133.0, None, ["133.0", "133.0", ""]),
+        ("filled", None, FrequencyRevision(133.25), ["133.25", "", "133.25"]),
+        ("corrected", 133.0, FrequencyRevision(145.2), ["145.2", "133.0", "145.2"]),
+        ("cleared", 133.0, FrequencyRevision(None), ["", "133.0", ""]),
+        ("missing", None, None, ["", "", ""]),
+    ]
+    for cycle_id, original, revision, _ in examples:
+        add_cycle(database, cycle_id, "2026-07-10T01:00", frequency=original)
+        if revision:
+            database.update_cycle_frequency(cycle_id, revision)
+
+    # 核对每行宽度、生效频率和原有台账字节。
+    assert service.archive_expired_months(database.config, NOW, "manual")["archived_count"] == len(examples)
+    header, *rows = read_csv(month)
+    assert header == (HEADERS[:9] + HEADERS[11:] if legacy else HEADERS)
+    assert all(len(row) == len(header) for row in rows)
+    assert ledger.read_bytes().startswith(original_bytes)
+    records = {row[0]: row for row in rows}
+    for cycle_id, _, _, expected in examples:
+        row = records[cycle_id]
+        if legacy:
+            assert row[8:10] == [expected[0], "正常"]
+        else:
+            assert row[8:11] == expected
 
 
 def test_missing_and_failed_move_then_retry(installation, monkeypatch, caplog):
@@ -327,7 +382,7 @@ def test_missing_and_failed_move_then_retry(installation, monkeypatch, caplog):
     assert "locked" in caplog.text and "被占用" in caplog.text
     assert database.cycle_record_repo.get_record("locked") and locked.is_dir()
     month = config.archive_directory / "2026-07"
-    assert [(row[0], row[12]) for row in read_csv(month)[1:]] == [("missing", ""), ("ready", "evidence/12/1/ready")]
+    assert [(row[0], row[-2]) for row in read_csv(month)[1:]] == [("missing", ""), ("ready", "evidence/12/1/ready")]
 
     # 重新初始化仍可读上次结果，重试成功后只追加失败的记录。
     initialize_database_schema(config.database_path)
@@ -347,16 +402,16 @@ def test_archive_records_frequency_image_only_when_file_exists(installation):
     frequency_path.parent.mkdir()
     frequency_path.write_bytes(b"frequency")
 
-    # 归档整份证据目录并核对第十四列。
+    # 归档整份证据目录并核对截图路径列。
     summary = service.archive_expired_months(database.config, NOW, "manual")
     assert summary["archived_count"] == 3
     month = database.config.archive_directory / "2026-07"
     header, present, missing, legacy = read_csv(month)
-    assert header[13] == "频率图片相对路径"
-    assert present[12] == "evidence/12/1/present"
-    assert present[13] == f"{present[12]}/{FREQUENCY_IMAGE_PATH}"
-    assert missing[13] == legacy[13] == ""
-    assert (month / present[13]).read_bytes() == b"frequency"
+    assert header[-1] == "频率图片相对路径"
+    assert present[-2] == "evidence/12/1/present"
+    assert present[-1] == f"{present[-2]}/{FREQUENCY_IMAGE_PATH}"
+    assert missing[-1] == legacy[-1] == ""
+    assert (month / present[-1]).read_bytes() == b"frequency"
     assert not source.exists()
 
 
@@ -395,9 +450,9 @@ def test_cross_volume_archive_does_not_follow_frequency_links(installation, monk
     # 台账不登记表屏路径，外部文件未被复制或删除。
     month = config.archive_directory / "2026-07"
     _, record = read_csv(month)
-    assert record[13] == ""
-    assert (month / record[12]).is_dir()
-    assert not (month / record[12] / FREQUENCY_IMAGE_PATH).exists()
+    assert record[-1] == ""
+    assert (month / record[-2]).is_dir()
+    assert not (month / record[-2] / FREQUENCY_IMAGE_PATH).exists()
     assert external_file.read_bytes() == b"outside"
 
 
@@ -449,7 +504,7 @@ def test_interrupted_fsync_preserves_prior_rows_and_recovers_images(installation
     assert restarted.archive_expired_months(config, NOW, "manual")["archived_count"] == 1
     rows = read_csv(month)
     assert [row[0] for row in rows] == (["周期编号", "first", "second"] if prior_rows else ["周期编号", "second"])
-    assert (month / rows[-1][12] / "图01.jpg").read_bytes() == b"second"
+    assert (month / rows[-1][-2] / "图01.jpg").read_bytes() == b"second"
     assert database.cycle_record_repo.get_record("second") is None
 
 
@@ -480,7 +535,7 @@ def test_cross_device_retry_preserves_complete_copy(installation, monkeypatch):
 
     # 从上次完整副本继续发布，最终月份目录只保留图片与台账。
     assert service.archive_expired_months(config, NOW, "manual")["archived_count"] == 1
-    assert (month / read_csv(month)[1][12] / "图01.jpg").read_bytes() == b"crossdisk"
+    assert (month / read_csv(month)[1][-2] / "图01.jpg").read_bytes() == b"crossdisk"
     assert not list(month.rglob("*.moving"))
 
 
@@ -659,7 +714,7 @@ def test_failed_delete_rolls_back_csv_and_retries(installation):
     assert service.archive_expired_months(config, NOW, "manual")["archived_count"] == 1
     rows = read_csv(month)
     assert [row[0] for row in rows] == ["周期编号", "saved", "retry"]
-    assert (month / rows[-1][12] / "图01.jpg").read_bytes() == b"retry"
+    assert (month / rows[-1][-2] / "图01.jpg").read_bytes() == b"retry"
 
 
 @pytest.mark.asyncio

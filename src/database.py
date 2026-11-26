@@ -10,7 +10,7 @@ from src.enums import AbnormalHandlingStatus, EventType
 from src.logging_config import summarize_log_reason
 from src.config_util import AppConfig, DEFAULT_FREQUENCY_EXPOSURE, DEFAULT_FREQUENCY_REGION
 from src.repo.machine_repo import MachineRepo
-from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo
+from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo, FrequencyRevision
 from src.repo.abnormal_event_repo import AbnormalEventRepo
 from src.repo.archive_repo import ArchiveRepo
 from src.repo.sqlite_config import (
@@ -402,6 +402,7 @@ class Database:
         reviewed_at: str,
         reviewed_lines: str | None,
         retained_evidence_filenames: str,
+        frequency: FrequencyRevision | None = None,
     ) -> bool:
         """在统一数据库写锁内保存周期记录的人工复核结论。
 
@@ -410,6 +411,7 @@ class Database:
             reviewed_at: UTC ISO 格式的复核时间。
             reviewed_lines: 人工文字 JSON；确认原结果时为 None。
             retained_evidence_filenames: 已验证留存图片文件名 JSON。
+            frequency: 随本次复核提交的频率修订。
 
         Returns:
             True  # 本次完成了人工复核
@@ -422,7 +424,21 @@ class Database:
                 reviewed_at,
                 reviewed_lines,
                 retained_evidence_filenames,
+                frequency,
             )
+
+    def update_cycle_frequency(self, cycle_id: str, frequency: FrequencyRevision) -> bool:
+        """在监测写锁内单独更新周期频率。
+
+        Args:
+            cycle_id: 正常或已复核的周期编号。
+            frequency: 已校验的人工频率或清空操作。
+
+        Returns:
+            是否更新了对应记录。
+        """
+        with self._database_write_lock:
+            return self.cycle_record_repo.update_frequency(cycle_id, frequency)
 
     def update_evidence_cleanup_status(
         self,

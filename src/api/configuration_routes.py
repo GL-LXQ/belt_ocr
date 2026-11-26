@@ -78,6 +78,22 @@ def create_configuration_router() -> APIRouter:
     """
     router = APIRouter()
 
+    @router.get("/configuration/frequency-range", response_model=ApiResult[JsonValue])
+    async def read_frequency_range(request: Request):
+        """读取人工频率校验使用的当前范围。
+
+        Args:
+            request: 当前已认证请求。
+
+        Returns:
+            十进制文本表示的频率下限和上限。
+        """
+        minimum, maximum = await asyncio.to_thread(request.app.state.cycle_record_service.get_frequency_range)
+        return make_response(Result.ok({
+            "minimum_frequency_hz": str(minimum),
+            "maximum_frequency_hz": str(maximum),
+        }))
+
     @router.get("/configuration", response_model=ApiResult[JsonValue], name="configuration")
     async def read_configuration(request: Request):
         """读取允许展示的配置字段和内容版本。

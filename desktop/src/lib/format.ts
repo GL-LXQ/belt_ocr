@@ -1,4 +1,8 @@
 import { RuntimeEventType, type CycleRecord } from './types'
+
+// 保留原始读数的有效数字。
+const frequencyFormatter = new Intl.NumberFormat('zh-CN', { maximumSignificantDigits: 21 })
+
 /**
  * 将服务器时间转换为本地显示文字。
  * Args: value 为 ISO 时间、秒时间戳或空值，short 只显示月日和时分。
@@ -47,9 +51,7 @@ export function formatEventType(eventType: RuntimeEventType) {
  * Returns: "50.125"，空值返回 "—"。
  */
 export function formatFrequency(value: number | null | undefined) {
-  return value == null
-    ? '—'
-    : new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 3 }).format(value)
+  return value == null ? '—' : frequencyFormatter.format(value)
 }
 /**
  * 将已保存的复核字段映射为界面状态。

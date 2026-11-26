@@ -1,15 +1,37 @@
 """提供共享周期记录服务的查询、统计和人工复核接口。"""
 
 import asyncio
+import json
 from datetime import date
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Request
 from pydantic import JsonValue
 
-from src.api.models import ApiResult, ReviewInput
+from src.api.models import ApiResult, FrequencyInput, ReviewInput
 from src.api.responses import make_response
 from src.result import Result
+
+
+async def read_frequency_text(request: Request, frequency_input: FrequencyInput) -> str:
+    """读取提交的频率原文，保留 JSON 数字的小数位和指数写法。
+
+    Args:
+        request: 当前 HTTP 请求。
+        frequency_input: 含有频率字段的已校验请求。
+
+    Returns:
+        待校验的十进制文本，显式空值返回空字符串。
+    """
+    value = frequency_input.reviewed_frequency_hz
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+
+    # 数字按原始 JSON 字面量校验，保留末尾的零。
+    fields = json.loads(await request.body(), parse_int=str, parse_float=str, parse_constant=str)
+    return fields["reviewed_frequency_hz"]
 
 
 def create_cycle_record_router() -> APIRouter:
@@ -117,7 +139,7 @@ def create_cycle_record_router() -> APIRouter:
 
         Args:
             cycle_id: 待复核周期编号。
-            review_input: 人工修改文字和选择留存的图片编号。
+            review_input: 人工文字、可选频率修订和留存图片编号。
             request: 当前已认证请求。
 
         Returns:
@@ -128,6 +150,11 @@ def create_cycle_record_router() -> APIRouter:
         if review_input.reviewed_items is not None:
             reviewed_items = [item.model_dump() for item in review_input.reviewed_items]
 
+        # 旧版请求省略频率字段时保留原始读数。
+        frequency_text = None
+        if "reviewed_frequency_hz" in review_input.model_fields_set:
+            frequency_text = await read_frequency_text(request, review_input)
+
         # 在线程中保存复核。
         result = await asyncio.to_thread(
             request.app.state.cycle_record_service.complete_review,
@@ -135,7 +162,25 @@ def create_cycle_record_router() -> APIRouter:
             review_input.edited_text,
             review_input.selected_image_ids,
             reviewed_items=reviewed_items,
+            frequency_text=frequency_text,
         )
+        return make_response(Result.ok(result))
+
+    @router.put("/records/{cycle_id}/frequency", response_model=ApiResult[JsonValue])
+    async def update_cycle_frequency(cycle_id: str, frequency_input: FrequencyInput, request: Request):
+        """单独修改正常或已复核记录的频率。
+
+        Args:
+            cycle_id: 周期编号。
+            frequency_input: 本次保存的频率，空值表示清空。
+            request: 当前已认证请求。
+
+        Returns:
+            包含生效频率的统一响应。
+        """
+        frequency_text = await read_frequency_text(request, frequency_input)
+        service = request.app.state.cycle_record_service
+        result = await asyncio.to_thread(service.update_frequency, cycle_id, frequency_text)
         return make_response(Result.ok(result))
 
     @router.post("/records/{cycle_id}/review/cleanup", response_model=ApiResult[JsonValue], name="retry_review_cleanup")

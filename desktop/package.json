@@ -17,6 +17,7 @@
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.2",
     "@tauri-apps/api": "^2.8.0",
+    "decimal.js": "^10.6.0",
     "element-plus": "^2.14.7",
     "three": "^0.187.0",
     "vue": "^3.5.18",

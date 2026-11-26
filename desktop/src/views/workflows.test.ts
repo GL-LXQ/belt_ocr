@@ -224,6 +224,8 @@ beforeEach(() => {
 
   // 为机器列表和证据查询提供默认响应，并记录实际请求。
   respond = (url) => {
+    if (url.pathname === '/api/v1/configuration/frequency-range')
+      return createResponse({ minimum_frequency_hz: '0.01', maximum_frequency_hz: '200' })
     if (url.pathname === '/api/v1/records/machines') {
       return createResponse({ machines: [{ machine_id: '1', machine_name: '一号机' }] })
     }

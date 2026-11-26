@@ -4,10 +4,14 @@ import json
 import re
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
 
+from src.config_util import AppConfig, read_configuration_settings
 from src.database import Database
 from src.exceptions import ConflictError, NotFoundError, ValidationError
-from src.repo.cycle_record_repo import CycleRecordRepo
+from src.repo.cycle_record_repo import CycleRecordRepo, FrequencyRevision
+from src.repo.sqlite_config import DATABASE_WRITE_LOCK
 
 
 ALPHANUMERIC_PATTERN = re.compile(r"^[A-Za-z0-9]+$")
@@ -106,6 +110,7 @@ class CycleRecordService:
         cycle_record_repo: CycleRecordRepo,
         database_provider: Callable[[], Database | None] | None = None,
         *,
+        configuration_directory: Path | None = None,
         max_total_count: int = CycleRecordRepo.MAX_RECORD_TOTAL_COUNT,
     ) -> None:
         """保存周期结果表访问对象、运行库写入入口和分页统计上限。
@@ -113,6 +118,7 @@ class CycleRecordService:
         Args:
             cycle_record_repo: 负责周期结果表结构和读取的 Repo。
             database_provider: 返回当前运行数据库对象的可选函数。
+            configuration_directory: 停止监测时读取有效频率范围的配置目录。
             max_total_count: 单次列表查询允许统计和翻页的记录上限。
 
         Returns:
@@ -121,7 +127,53 @@ class CycleRecordService:
         """
         self.cycle_record_repo = cycle_record_repo
         self.database_provider = database_provider
+        self.configuration_directory = configuration_directory
         self.max_total_count = max_total_count
+
+    def get_frequency_range(self) -> tuple[float, float]:
+        """读取监测运行配置或停机后最近保存的频率范围。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            已校验的有效频率下限和上限。
+        """
+        # 运行期间使用本次监测的配置快照。
+        database = self.database_provider() if self.database_provider else None
+        if database is not None:
+            return database.config.get_frequency_range()
+
+        # 停机期间重新读取已保存的配置。
+        if self.configuration_directory is None:
+            raise ValidationError("无法读取有效频率范围，请检查系统配置。")
+        try:
+            config = AppConfig(**read_configuration_settings(self.configuration_directory))
+            return config.get_frequency_range()
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            raise ValidationError(f"无法读取有效频率范围，请检查系统配置：{error}") from error
+
+    def prepare_frequency_revision(self, frequency_text: str) -> FrequencyRevision:
+        """校验提交的十进制读数，保留明确清空的修订。
+
+        Args:
+            frequency_text: 人工输入的原文，空字符串表示清空。
+
+        Returns:
+            可随数据库事务保存的频率修订。
+        """
+        # 按原文检查格式和小数位数。
+        if frequency_text == "":
+            return FrequencyRevision(None)
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?", frequency_text):
+            raise ValidationError("频率只能填写整数或最多 2 位小数，不能包含空格或其他符号。")
+
+        # 使用十进制数比较配置边界，入库时再转换为 SQLite 实数。
+        minimum, maximum = self.get_frequency_range()
+        frequency = Decimal(frequency_text)
+        if not Decimal(str(minimum)) <= frequency <= Decimal(str(maximum)):
+            raise ValidationError(f"频率必须在 {minimum} 至 {maximum} Hz 之间（含边界）。")
+        return FrequencyRevision(float(frequency))
 
     def list_record_machines(self) -> dict[str, list[dict]]:
         """读取历史记录中出现过的机器。
@@ -183,6 +235,9 @@ class CycleRecordService:
                             "finish_time": "2026-09-27T08:00:00+00:00",  # 结束时间
                             "recognized_lines": ("ABC",),  # 正式识别文字
                             "final_frequency_hz": 50.0,  # 最终频率
+                            "original_frequency_hz": 48.0,  # 原始采集读数
+                            "reviewed_frequency_hz": 50.0,  # 人工保存的读数
+                            "frequency_reviewed": True,  # 已人工处理频率
                             "evidence_directory": "evidence/1",  # 已存证据目录
                             "needs_review": False,  # 是否需要人工复核
                             "reviewed_at": None,  # 人工复核时间
@@ -372,6 +427,9 @@ class CycleRecordService:
                     "finish_time": "2026-09-27T08:00:00+00:00",  # 结束时间
                     "recognized_lines": ("ABC",),  # 正式识别文字
                     "final_frequency_hz": 50.0,  # 最终频率
+                    "original_frequency_hz": 48.0,  # 原始采集读数
+                    "reviewed_frequency_hz": 50.0,  # 人工保存的读数
+                    "frequency_reviewed": True,  # 已人工处理频率
                     "evidence_directory": "evidence/1",  # 证据目录
                     "needs_review": False,  # 是否待复核
                     "review_reason": None,  # 复核原因
@@ -438,6 +496,7 @@ class CycleRecordService:
         selected_image_ids: list[str],
         *,
         reviewed_items: list[dict[str, str]] | None = None,
+        frequency_text: str | None = None,
     ) -> dict[str, int | bool]:
         """确认文字并保存留存图片，提交成功后清理未选图片。
 
@@ -446,6 +505,7 @@ class CycleRecordService:
             edited_text: 人工编辑的多行文字；None 表示确认正式识别文字。
             selected_image_ids: 前端选择保留的证据图片编号。
             reviewed_items: 新版逐条提交的类别和文字；None 表示使用旧版纯文本。
+            frequency_text: 人工频率原文，空字符串表示清空，省略时保持原值。
 
         Returns:
             dict  # 包含留存数量、删除数量和清理失败状态
@@ -459,6 +519,9 @@ class CycleRecordService:
             raise NotFoundError("周期记录不存在。")
         if not record["needs_review"] or record["reviewed_at"] is not None:
             raise ConflictError("该记录已完成复核。", data=True)
+
+        # 只有请求包含频率时才准备修订。
+        frequency = self.prepare_frequency_revision(frequency_text) if frequency_text is not None else None
 
         # 未提交人工文字时保持复核文字为空。
         reviewed_lines = None
@@ -499,9 +562,16 @@ class CycleRecordService:
         retained_json = json.dumps(retained_names, ensure_ascii=False)
         database = self.database_provider() if self.database_provider is not None else None
         if database is None:
-            updated = self.cycle_record_repo.complete_review(cycle_id, reviewed_at, reviewed_lines, retained_json)
+            with DATABASE_WRITE_LOCK:
+                updated = self.cycle_record_repo.complete_review(
+                    cycle_id,
+                    reviewed_at,
+                    reviewed_lines,
+                    retained_json,
+                    frequency,
+                )
         else:
-            updated = database.complete_cycle_review(cycle_id, reviewed_at, reviewed_lines, retained_json)
+            updated = database.complete_cycle_review(cycle_id, reviewed_at, reviewed_lines, retained_json, frequency)
 
         # 未更新记录时提示复核已完成。
         if not updated:
@@ -514,6 +584,37 @@ class CycleRecordService:
             "deleted_count": int(cleanup_result["deleted_count"]),
             "cleanup_failed_count": int(cleanup_result["failed_count"]),
             "cleanup_pending": bool(cleanup_result["cleanup_pending"]),
+        }
+
+    def update_frequency(self, cycle_id: str, frequency_text: str) -> dict[str, float | None]:
+        """单独保存正常或已复核周期的频率。
+
+        Args:
+            cycle_id: 要修改的周期编号。
+            frequency_text: 人工输入的原文，空字符串表示清空。
+
+        Returns:
+            本次提交生效的最终频率。
+        """
+        # 检查周期编号和人工频率。
+        cycle_id = self.normalize_cycle_id(cycle_id)
+        frequency = self.prepare_frequency_revision(frequency_text)
+
+        # 在统一写锁内更新频率。
+        database = self.database_provider() if self.database_provider else None
+        if database is None:
+            with DATABASE_WRITE_LOCK:
+                updated = self.cycle_record_repo.update_frequency(cycle_id, frequency)
+        else:
+            updated = database.update_cycle_frequency(cycle_id, frequency)
+
+        # 未更新时区分记录不存在和仍待复核。
+        if not updated:
+            if self.cycle_record_repo.get_record(cycle_id) is None:
+                raise NotFoundError("周期记录不存在。")
+            raise ConflictError("待复核记录请在完成复核时提交频率。")
+        return {
+            "final_frequency_hz": frequency.value_hz,
         }
 
     def update_evidence_cleanup_status(
@@ -596,6 +697,7 @@ class CycleRecordService:
 
         # 将复核标志转换为布尔值。
         record["needs_review"] = bool(record["needs_review"])
+        record["frequency_reviewed"] = bool(record["frequency_reviewed"])
         record["evidence_cleanup_pending"] = bool(record.get("evidence_cleanup_pending", 0))
         record["evidence_cleanup_failed_count"] = int(record.get("evidence_cleanup_failed_count", 0))
 
