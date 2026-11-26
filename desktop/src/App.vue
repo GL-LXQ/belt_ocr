@@ -29,6 +29,7 @@ const tablePageLayout = computed(() => ['/history', '/abnormal', '/machines'].in
 const ready = ref(false)
 const realtimeLayout = computed(() => ready.value && route.path === '/realtime')
 const overviewLayout = computed(() => ready.value && route.path === '/overview')
+const configurationLayout = computed(() => ready.value && route.path === '/configuration')
 const fullViewportLayout = computed(() => realtimeLayout.value || overviewLayout.value)
 const gpuMemoryEnabled = computed(() => ready.value && connection.value === 'connected')
 const archiving = computed(
@@ -365,12 +366,12 @@ onBeforeUnmount(() => {
       }"
     >
       <ElMain id="main-content" class="main-content" :class="{ 'table-page-main': tablePageLayout }">
-        <header v-if="!fullViewportLayout" class="page-heading">
+        <header v-if="!fullViewportLayout && !configurationLayout" class="page-heading">
           <div class="page-heading-title">
             <h1>{{ route.meta.title }}</h1>
           </div>
         </header>
-        <h1 v-else class="sr-only">{{ route.meta.title }}</h1>
+        <h1 v-else-if="fullViewportLayout" class="sr-only">{{ route.meta.title }}</h1>
         <ElAlert
           v-if="runtime?.cleanup_failed"
           type="error"

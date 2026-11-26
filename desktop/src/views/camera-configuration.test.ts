@@ -347,7 +347,7 @@ describe('相机采集配置', () => {
     await flushPromises()
     expect(wrapper.get(`#${field}`).attributes('aria-invalid')).toBe('true')
     expect(wrapper.get<HTMLInputElement>(`#${field}`).element.value).toBe(inputValue)
-    expect(wrapper.get('.configuration-footer [role="alert"]').text()).toContain(errorMessage)
+    expect(wrapper.get('.configuration-header [role="alert"]').text()).toContain(errorMessage)
     expect(wrapper.find('[role="status"]').exists()).toBe(false)
   })
 
@@ -363,7 +363,7 @@ describe('相机采集配置', () => {
     await flushPromises()
     expect(wrapper.get('#capture_timeout_ms').attributes('aria-invalid')).toBe('true')
     expect(wrapper.get<HTMLInputElement>('#capture_timeout_ms').element.value).toBe('0')
-    expect(wrapper.get('.configuration-footer [role="alert"]').text()).toContain(errorMessage)
+    expect(wrapper.get('.configuration-header [role="alert"]').text()).toContain(errorMessage)
   })
 
   it('SDK 路径保存后，保存普通参数、重新读取和重进页面仍提示重启', async () => {
@@ -432,7 +432,7 @@ describe('相机采集配置', () => {
     await wrapper.get('form').trigger('submit')
     expect(wrapper.find('.configuration-restart-reminder').exists()).toBe(true)
     await flushPromises()
-    expect(wrapper.get('.configuration-footer [role="alert"]').text()).toContain('曝光时间校验失败')
+    expect(wrapper.get('.configuration-header [role="alert"]').text()).toContain('曝光时间校验失败')
     expect(wrapper.find('.configuration-restart-reminder').exists()).toBe(true)
     expect(wrapper.get<HTMLInputElement>('#camera_exposure_time_us').element.value).toBe('160')
   })
@@ -480,7 +480,7 @@ describe('相机采集配置', () => {
       'D:/missing-sdk',
     )
     expect(wrapper.get('#mvs_development_directory').attributes('aria-invalid')).toBe('true')
-    expect(wrapper.get('.configuration-footer [role="alert"]').text()).toContain(
+    expect(wrapper.get('.configuration-header [role="alert"]').text()).toContain(
       '未找到官方 Python 绑定文件',
     )
     expect(wrapper.find('[role="status"]').exists()).toBe(false)
@@ -547,7 +547,7 @@ describe('相机采集配置', () => {
     )
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(wrapper.get('.configuration-footer [role="alert"]').text()).toContain(
+    expect(wrapper.get('.configuration-header [role="alert"]').text()).toContain(
       '启用相机频闪时必须配置 camera_line_source。',
     )
     expect(wrapper.get<HTMLInputElement>('#camera_gain').element.value).toBe('2')

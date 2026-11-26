@@ -191,7 +191,7 @@ describe('月度归档', () => {
     await wrapper.get(selector).setValue(value)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(wrapper.get('.configuration-footer [role="status"]').text()).toContain(
+    expect(wrapper.get('.configuration-header [role="status"]').text()).toContain(
       '下次启动监测时生效',
     )
   })
@@ -204,7 +204,7 @@ describe('月度归档', () => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(wrapper.get('.configuration-restart-reminder').text()).toContain('重新打开软件')
-    expect(wrapper.find('.configuration-footer [role="status"]').exists()).toBe(false)
+    expect(wrapper.find('.configuration-header [role="status"]').exists()).toBe(false)
   })
 
   it('启动前立即归档会跳到对应区域并自动执行，完成后留在配置页', async () => {

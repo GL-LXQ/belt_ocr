@@ -1239,7 +1239,7 @@ describe('配置页面工作流', () => {
     expect(JSON.parse(validSave.options.body as string).settings.camera_gain).toBe(2.5)
     expect(wrapper.get('#camera_gain').attributes('aria-invalid')).toBe('false')
     expect(wrapper.text()).toContain('配置已保存')
-    expect(wrapper.get('.configuration-footer .el-tag').text()).toBe('已保存')
+    expect(wrapper.get('.configuration-header .el-tag').text()).toBe('已保存')
     expect(getButton(wrapper, '保存配置').attributes('disabled')).toBeDefined()
   })
 
@@ -1279,7 +1279,7 @@ describe('配置页面工作流', () => {
     await getButton(wrapper, '放弃草稿并读取').trigger('click')
     await flushPromises()
     expect((wrapper.get('#modbus_serial_port').element as HTMLInputElement).value).toBe('COM4')
-    expect(wrapper.get('.configuration-footer .el-tag').text()).toBe('已保存')
+    expect(wrapper.get('.configuration-header .el-tag').text()).toBe('已保存')
 
     conflict = false
     await wrapper.get('#modbus_serial_port').setValue('COM7')

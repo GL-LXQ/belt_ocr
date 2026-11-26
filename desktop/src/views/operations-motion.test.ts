@@ -355,15 +355,13 @@ describe('真实操作状态与轻量动效', () => {
     expect(getButton(wrapper, '保留机器').attributes('disabled')).toBeUndefined()
   })
 
-  it('只读参数折叠可反复开合，不发送接口请求', async () => {
+  it('只读参数常驻以只读输入框展示，不发送额外接口请求', async () => {
     const wrapper = mountPage(ConfigurationView)
     await flushPromises()
-    const toggle = wrapper.get('.readonly-section .el-collapse-item__header')
-    for (const expanded of [true, false, true]) {
-      await toggle.trigger('click')
-      expect(toggle.attributes('aria-expanded')).toBe(String(expanded))
-    }
-    expect(wrapper.get('.readonly-list').text()).toContain('/private/measurements.db')
+    const databaseInput = wrapper.get<HTMLInputElement>('.readonly-list #readonly-database_path')
+    expect(databaseInput.element.readOnly).toBe(true)
+    expect(databaseInput.element.value).toBe('/private/measurements.db')
+    expect(wrapper.get('.readonly-section').text()).toContain('数据库路径')
     expect(vi.mocked(api).mock.calls).toHaveLength(2)
   })
 })

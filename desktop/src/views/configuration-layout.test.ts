@@ -102,37 +102,44 @@ afterEach(() => {
 })
 
 describe('系统配置分区布局', () => {
-  it('保留指定编辑项、原有分区与可访问标签，移除分区说明', async () => {
+  it('保留指定编辑项、分组目录与可访问标签，移除冗余分区说明', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
 
-    // 参数按通栏卡片分组，所有卡片共用一个保存表单。
+    // 页面采用左侧目录加右侧限宽卡片流，所有配置卡片共用一个保存表单。
     const sections = wrapper.findAll('section.configuration-section')
-    expect(wrapper.findAll('.panel')).toHaveLength(9)
+    expect(wrapper.findAll('.panel')).toHaveLength(7)
     expect(wrapper.findAll('form')).toHaveLength(1)
     expect(wrapper.find('.parameter-card, .configuration-card-content').exists()).toBe(false)
-    expect(wrapper.get('.configuration-channels h2').text()).toBe('机器与 DI 通道')
+    expect(wrapper.get('.configuration-channels h3').text()).toBe('机器与 DI 通道')
     expect(wrapper.get('form.configuration-panel').findAll('section')).toHaveLength(7)
     expect(sections.map((section) => section.get('h2').text())).toEqual([
-      'IO 通信',
-      '频率采集',
-      '识别与周期',
       '相机采集',
-      '机器与 DI 通道',
-      '设备环境',
+      '识别与周期',
+      'IO 通信与通道',
+      '频率采集',
       '月度归档',
+      '设备环境',
+      '只读运行参数',
+    ])
+    expect(wrapper.findAll('.configuration-nav-item').map((item) => item.text())).toEqual([
+      '相机采集',
+      '识别与周期',
+      'IO 通信与通道',
+      '频率采集',
+      '月度归档',
+      '设备环境',
+      '只读运行参数',
     ])
     expect(sections.slice(0, 4).map((section) => section.findAll('.el-form-item').length)).toEqual([
-      4, 2, 7, 9,
+      9, 7, 7, 2,
     ])
     for (const section of sections) {
       expect(section.element.firstElementChild?.classList.contains('configuration-heading')).toBe(
         true,
       )
     }
-    for (const label of wrapper.findAll(
-      '.configuration-controls .el-form-item__label, .configuration-fields .el-form-item__label',
-    )) {
+    for (const label of wrapper.findAll('.configuration-fields .el-form-item__label')) {
       expect(label.text()).not.toBe('')
       expect(wrapper.find('[id="' + label.attributes('for') + '"]').exists()).toBe(true)
     }
@@ -141,7 +148,7 @@ describe('系统配置分区布局', () => {
     expect(wrapper.get('[aria-label="设备环境"] h2').text()).toBe('设备环境')
 
     // 频率上下限相邻且保留各自的输入标签，增益不添加未经确认的单位。
-    expect(sections[1]!.findAll('input').map((input) => input.attributes('id'))).toEqual([
+    expect(sections[3]!.findAll('input').map((input) => input.attributes('id'))).toEqual([
       'minimum_frequency_hz',
       'maximum_frequency_hz',
     ])
@@ -153,20 +160,25 @@ describe('系统配置分区布局', () => {
 
     // 字段单位保留，分区和只读参数的小标题下不再显示说明。
     expect(wrapper.get('[aria-label="相机采集"] .el-input__suffix').text()).toBe('μs')
-    expect(wrapper.get('[aria-label="IO 通信"] .el-input__suffix').text()).toBe('bps')
+    expect(wrapper.get('[aria-label="IO 通信与通道"] .el-input__suffix').text()).toBe('bps')
     expect(wrapper.find('.configuration-heading p').exists()).toBe(false)
     expect(wrapper.find('.readonly-section > p').exists()).toBe(false)
     expect(wrapper.find('.page-description').exists()).toBe(false)
 
-    // 部署参数始终保留为只读，主要编辑项不放入折叠区域。
+    // 只读运行参数常驻展开为灰底只读输入框，显示中文名和英文键且不进入提交草稿。
+    const readonlySection = wrapper.get('.readonly-section')
     expect(wrapper.findAll('.readonly-section')).toHaveLength(1)
-    expect(
-      wrapper.get('.readonly-section .el-collapse-item__header').attributes('aria-expanded'),
-    ).toBe('false')
-    expect(wrapper.get('.readonly-section').find('input, select').exists()).toBe(false)
-    expect(wrapper.get('.readonly-section').text()).toContain('/private/measurements.db')
-    expect(wrapper.get('.readonly-section').text()).toContain('deployment_option')
-    expect(wrapper.get('form.configuration-panel').find('.configuration-footer').exists()).toBe(
+    expect(readonlySection.find('.el-collapse').exists()).toBe(false)
+    expect(readonlySection.text()).toContain('数据库路径')
+    expect(readonlySection.text()).toContain('database_path')
+    expect(readonlySection.text()).toContain('deployment_option')
+    const databaseInput = readonlySection.get<HTMLInputElement>('#readonly-database_path')
+    expect(databaseInput.element.readOnly).toBe(true)
+    expect(databaseInput.element.value).toBe('/private/measurements.db')
+    const deploymentInput = readonlySection.get<HTMLInputElement>('#readonly-deployment_option')
+    expect(deploymentInput.element.readOnly).toBe(true)
+    expect(deploymentInput.element.value).toBe('由部署环境管理')
+    expect(wrapper.get('form.configuration-panel').find('.configuration-header').exists()).toBe(
       true,
     )
   })
@@ -179,7 +191,7 @@ describe('系统配置分区布局', () => {
     expect(wrapper.text()).not.toContain('立即备份')
     expect(wrapper.text()).not.toContain('最近备份')
     expect(wrapper.text()).not.toContain('自动备份')
-    expect(wrapper.get('.configuration-messages').text()).toBe('已保存')
+    expect(wrapper.get('.configuration-header .el-tag').text()).toBe('已保存')
     expect(getButton('保存配置').attributes('disabled')).toBeDefined()
     expect(wrapper.find('[role="status"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('待接入')
@@ -197,47 +209,52 @@ describe('系统配置分区布局', () => {
     })
   })
 
-  it('配置卡片统一通栏，模式开关置于首行并与下方参数按列对齐', async () => {
+  it('方案 A 双栏布局：联动子面板聚合开关与从属参数，目录支持定位与修改标点', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
 
     // 系统页不再包含单机识别区域卡片。
     expect(wrapper.find('[aria-label="图像识别区域"]').exists()).toBe(false)
 
-    // 证据格式和诊断模式放在首行，处理期限保留在下方。
+    // 识别与周期将证据格式放在顶部双列跨行，周期调试报告和保留轮数聚合在同一子面板。
     const recognitionCard = wrapper.get('[aria-label="识别与周期"]')
-    const recognitionControls = recognitionCard.get('.configuration-controls')
     const recognitionFields = recognitionCard.get('.configuration-fields')
-    expect(
-      recognitionControls.findAll('.el-form-item__label').map((field) => field.attributes('for')),
-    ).toEqual(['evidence_image_format', 'diagnostics.enabled'])
-    expect(recognitionControls.element.nextElementSibling).toBe(recognitionFields.element)
     expect(
       recognitionFields.findAll('.el-form-item__label').map((field) => field.attributes('for')),
     ).toEqual([
+      'evidence_image_format',
       'ocr_result_timeout_ms',
       'max_cycle_open_ms',
       'ocr.final_text_min_confidence',
       'ocr.worker_count',
-      'diagnostics.max_cycles',
     ])
+    const diagnosticsSubsection = recognitionCard.get('.configuration-subsection')
+    expect(
+      diagnosticsSubsection
+        .get('.configuration-subsection-head .el-form-item__label')
+        .attributes('for'),
+    ).toBe('diagnostics.enabled')
+    expect(
+      diagnosticsSubsection
+        .get('.configuration-subsection-body .configuration-fields')
+        .findAll('.el-form-item__label')
+        .map((field) => field.attributes('for')),
+    ).toEqual(['diagnostics.max_cycles'])
 
-    // 相机基础参数直接排列，位移去重开关及参数放在独立二级区块内。
+    // 相机基础参数双列排列，位移去重开关及四个参数聚合在独立嵌入式子面板内。
     const cameraCard = wrapper.get('[aria-label="相机采集"]')
     const cameraFields = cameraCard.get('.configuration-fields')
-    expect(cameraCard.element.children[1]?.classList.contains('configuration-fields')).toBe(true)
     expect(cameraFields.findAll('.el-form-item')).toHaveLength(4)
     expect(cameraFields.get('[for="capture_timeout_ms"]').text()).toBe('采集超时时间')
     const displacementSubsection = cameraCard.get('.configuration-subsection')
     expect(
       displacementSubsection
-        .get('.configuration-controls')
-        .findAll('.el-form-item__label')
-        .map((field) => field.attributes('for')),
-    ).toEqual(['displacement_filter.enabled'])
+        .get('.configuration-subsection-head .el-form-item__label')
+        .attributes('for'),
+    ).toBe('displacement_filter.enabled')
     expect(
       displacementSubsection
-        .get('.configuration-fields')
+        .get('.configuration-subsection-body .configuration-fields')
         .findAll('.el-form-item__label')
         .map((field) => field.attributes('for')),
     ).toEqual([
@@ -247,66 +264,61 @@ describe('系统配置分区布局', () => {
       'displacement_filter.motion_roi_bottom',
     ])
 
-    // 普通参数卡片直接排列字段，不增加空的控制行。
-    for (const sectionName of ['IO 通信', '频率采集']) {
-      const section = wrapper.get(`[aria-label="${sectionName}"]`)
-      expect(section.find('.configuration-controls').exists()).toBe(false)
-      expect(section.get('.configuration-fields').findAll('.el-form-item').length).toBeGreaterThan(
-        0,
-      )
-    }
+    // 点击左侧目录切换选中项，修改对应分区字段后该目录项亮起修改标点。
+    const ioNavItem = wrapper
+      .findAll('.configuration-nav-item')
+      .find((item) => item.text() === 'IO 通信与通道')!
+    expect(ioNavItem.classes()).not.toContain('has-dirty')
+    await ioNavItem.trigger('click')
+    expect(ioNavItem.classes()).toContain('active')
+    await wrapper.get('#modbus_serial_port').setValue('COM8')
+    expect(ioNavItem.classes()).toContain('has-dirty')
 
-    // 卡片保持单列，控制项、参数和 DI 通道按宽度自动换列。
+    // 样式保持左侧粘性目录、右侧限宽、双列上置标签网格与只读灰底输入框。
     const styles = configurationSource.split('<style scoped>')[1]!
     expect(styles).toContain('container-type: inline-size')
     expect(styles).toMatch(
-      /\.configuration-sections \{[^}]*grid-template-columns: minmax\(0, 1fr\)/,
+      /\.configuration-workspace \{[^}]*grid-template-columns: 196px minmax\(0, 1fr\)/,
     )
-    expect(styles.match(/\.configuration-sections/g)).toHaveLength(1)
-    expect(styles).toMatch(
-      /\.configuration-controls,\s*\.configuration-fields \{[^}]*grid-template-columns: minmax\(0, 1fr\)/,
-    )
-    expect(styles).toMatch(
-      /@container \(min-width: 736px\)[\s\S]*?\.configuration-controls,[\s\S]*?\.configuration-fields,[\s\S]*?\.channel-list \{[^}]*repeat\(2, minmax\(0, 1fr\)\)/,
-    )
-    expect(styles).toMatch(
-      /@container \(min-width: 960px\)[\s\S]*?\.configuration-controls,[\s\S]*?\.configuration-fields,[\s\S]*?\.channel-list \{[^}]*repeat\(3, minmax\(0, 1fr\)\)/,
-    )
-    expect(styles).toContain('.el-form-item__label')
+    expect(styles).toMatch(/\.configuration-sections \{[^}]*max-width: 848px/)
+    expect(styles).toMatch(/\.configuration-fields \{[^}]*repeat\(2, minmax\(0, 1fr\)\)/)
+    expect(styles).toContain('.is-readonly-input')
+    expect(styles).toContain('.configuration-segment')
   })
 
-  it('保留键盘输入焦点与原生只读折叠入口，装饰图标不进入焦点顺序', async () => {
+  it('保留键盘输入焦点与只读输入框可选中复制，装饰图标不进入焦点顺序', async () => {
     wrapper = mount(ConfigurationView, { attachTo: document.body })
     await flushPromises()
     const input = wrapper.get<HTMLInputElement>('#camera_exposure_time_us')
     input.element.focus()
     expect(document.activeElement).toBe(input.element)
-    expect(wrapper.get('.readonly-section .el-collapse-item__header').attributes('tabindex')).toBe(
-      '0',
-    )
-    expect(wrapper.get('.readonly-section .el-collapse-item__header').text()).toBe('只读运行参数')
+    const readonlyInput = wrapper.get<HTMLInputElement>('#readonly-database_path')
+    expect(readonlyInput.element.readOnly).toBe(true)
+    readonlyInput.element.focus()
+    expect(document.activeElement).toBe(readonlyInput.element)
     expect(wrapper.find('.config-icon [tabindex], .config-icon button').exists()).toBe(false)
   })
 
-  it('同步、草稿和保存反馈只集中在底部操作区', async () => {
+  it('同步、草稿和保存反馈集中在吸顶页头操作栏', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
-    const footer = wrapper.get('.configuration-footer')
+    const header = wrapper.get('.configuration-header')
     expect(wrapper.find('.page-description').exists()).toBe(false)
     expect(wrapper.findAll('.el-tag')).toHaveLength(1)
-    expect(footer.get('.configuration-messages').text()).toBe('已保存')
-    expect(footer.findAll('button').map((button) => button.text())).toEqual([
+    expect(header.get('h1').text()).toBe('系统配置')
+    expect(header.get('.el-tag').text()).toBe('已保存')
+    expect(header.findAll('button').map((button) => button.text())).toEqual([
       '重新读取',
       '保存配置',
     ])
 
     // 保存时执行后端校验，成功后同步页面状态。
     await wrapper.get('#modbus_serial_port').setValue('COM8')
-    expect(footer.get('.configuration-messages').text()).toBe('有未保存的修改')
+    expect(header.get('.el-tag').text()).toBe('有未保存的修改（1）')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(footer.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
-    expect(footer.get('.el-tag').text()).toBe('已保存')
+    expect(header.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
+    expect(header.get('.el-tag').text()).toBe('已保存')
   })
 
   it('机器通道保留长名称、新机器空绑定与已移除机器的原绑定', async () => {
