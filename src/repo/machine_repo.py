@@ -87,7 +87,7 @@ class MachineRepo:
             remark: 机器备注，默认无备注。
             camera_region: 已校验的本机 X、Y、宽、高。
             capture_fps: 已校验的固定帧率；省略时保存为空。
-            frequency_region: 已校验的频率相机粗框。
+            frequency_region: 已校验的频率相机 ROI。
             frequency_exposure: 已校验的频率相机手动曝光值。
 
         Returns:
@@ -234,15 +234,15 @@ class MachineRepo:
         return [machine for machine in self.list_all() if machine["enabled"]]
 
     def get_frequency_region(self, machine_id: int) -> dict[str, int] | None:
-        """按编号读取现有的频率相机粗框。
+        """按编号读取现有的频率相机 ROI。
 
         Args:
             machine_id: 未删除机器的编号。
 
         Returns:
-            粗框的四个字段；没有对应机器时返回 None。
+            ROI 的四个字段；没有对应机器时返回 None。
         """
-        # 读取当前数据库中保存的四个粗框字段。
+        # 读取当前数据库中保存的四个 ROI 字段。
         columns = ", ".join(FREQUENCY_ROI_FIELDS)
         with closing(sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
             configure_sqlite_connection(connection)
@@ -385,7 +385,7 @@ class MachineRepo:
 
         Args:
             connection: 初始化流程提供的数据库连接。
-            default_frequency_region: 已校验的频率相机粗框默认值。
+            default_frequency_region: 已校验的频率相机 ROI 默认值。
             default_frequency_exposure: 已校验的频率相机手动曝光默认值。
 
         Returns:

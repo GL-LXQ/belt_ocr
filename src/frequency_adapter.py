@@ -144,7 +144,7 @@ class FrequencyAdapter:
         return self.read_image()
 
     def read_image(self) -> np.ndarray | None:
-        """读取并复制表屏粗框内的画面。"""
+        """读取并复制表屏 ROI 内的画面。"""
         success, frame = self.capture.read()
         if not success or frame is None or frame.size == 0:
             return None
@@ -283,7 +283,7 @@ class FrequencyAdapter:
         """更新全屏状态，并在波浪结束后确认连续一致的读数。
 
         Args:
-            image: 表屏粗框内的 BGR 图片。
+            image: 表屏 ROI 内的 BGR 图片。
             captured_at: 画面收到时的单调时间。
 
         Returns:

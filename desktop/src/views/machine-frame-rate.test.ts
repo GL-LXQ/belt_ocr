@@ -93,7 +93,7 @@ describe('机器固定帧率', () => {
     expect(wrapper!.text()).toContain('20.5 FPS')
     expect(wrapper!.text()).toContain('未配置')
     const columns = wrapper!.findAll('th').map((column) => column.text())
-    expect(columns[columns.indexOf('识别区域') + 1]).toBe('固定帧率')
+    expect(columns[columns.indexOf('皮带相机 ROI') + 1]).toBe('固定帧率')
     await wrapper!.get('[aria-label="编辑 1号机"]').trigger('click')
     await flushPromises()
     expect(wrapper!.get<HTMLInputElement>('[aria-label="固定帧率"]').element.value).toBe('20.5')

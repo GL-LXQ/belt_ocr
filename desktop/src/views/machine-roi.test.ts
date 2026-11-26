@@ -134,7 +134,7 @@ describe('单机识别区域', () => {
     expect(labels.lastIndexOf('X')).toBeGreaterThan(labels.indexOf('频率摄像头标识'))
     expect(labels.indexOf('频率手动曝光')).toBeGreaterThan(labels.lastIndexOf('高度'))
     expect(
-      wrapper!.get('fieldset[aria-label="频率表屏粗框"]').findAll('.el-input__suffix'),
+      wrapper!.get('fieldset[aria-label="频率相机 ROI"]').findAll('.el-input__suffix'),
     ).toHaveLength(4)
     await wrapper!.get('[aria-label="机器名称"]').setValue('丙机')
     await wrapper!.get('[aria-label="相机序列号"]').setValue('CAM3')

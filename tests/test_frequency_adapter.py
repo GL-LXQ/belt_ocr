@@ -167,7 +167,7 @@ async def test_camera_keeps_reading_while_idle_and_releases_on_disconnect(adapte
     camera = SimpleNamespace(read=read_frame, release=release_camera)
     adapter.capture_factory = open_camera
 
-    # 相机保持同一线程，初始截图裁出机台粗框。
+    # 相机保持同一线程，初始截图裁出机台 ROI。
     await adapter.open(adapter.vision)
     assert adapter.online
     assert adapter.latest_image.shape == (5, 6, 3)

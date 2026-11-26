@@ -350,7 +350,7 @@ describe('系统配置分区布局', () => {
     expect(header.get('.el-tag').text()).toBe('已保存')
   })
 
-  it('读取和保存全部频率字段，粗框按数组提交并保留模板相对路径', async () => {
+  it('读取和保存全部频率字段，ROI 按数组提交并保留模板相对路径', async () => {
     const nextFrequency = {
       minimum_frequency_hz: 12.5,
       maximum_frequency_hz: 180,
@@ -386,7 +386,7 @@ describe('系统配置分区布局', () => {
     expect(frequencySection.get<HTMLInputElement>('#template_directory').element.value).toBe(
       './frequency_templates',
     )
-    expect(frequencySection.get('fieldset legend').text()).toBe('新建机台默认粗框')
+    expect(frequencySection.get('fieldset legend').text()).toBe('新建机台默认 ROI')
 
     // 逐项修改并核对分区与坐标的草稿提示。
     for (const [key, value] of Object.entries(nextFrequency)) {
@@ -415,7 +415,7 @@ describe('系统配置分区布局', () => {
     expect(wrapper.get('.configuration-header .el-tag').text()).toBe('已保存')
   })
 
-  it('阻止非法粗框并聚焦坐标，服务端拒收时聚焦粗框且保留草稿', async () => {
+  it('阻止非法默认 ROI 并聚焦坐标，服务端拒收时聚焦 ROI 且保留草稿', async () => {
     wrapper = mount(ConfigurationView, { attachTo: document.body })
     await flushPromises()
     const frequencySection = wrapper.get('#section-frequency')
@@ -430,12 +430,12 @@ describe('系统配置分区布局', () => {
     expect(width.attributes('aria-invalid')).toBe('true')
     expect(vi.mocked(api).mock.calls.some(([, options]) => options?.method === 'PUT')).toBe(false)
 
-    // 后端检查全幅边界失败时显示粗框错误，并保留待修正的整数。
+    // 后端检查全幅边界失败时显示默认 ROI 错误，并保留待修正的整数。
     await width.setValue('641')
-    vi.mocked(api).mockRejectedValueOnce(new ApiError('默认粗框超出画面宽度。', 400, 'default_roi'))
+    vi.mocked(api).mockRejectedValueOnce(new ApiError('默认 ROI 超出画面宽度。', 400, 'default_roi'))
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(frequencySection.get('#frequency-roi-error').text()).toBe('默认粗框超出画面宽度。')
+    expect(frequencySection.get('#frequency-roi-error').text()).toBe('默认 ROI 超出画面宽度。')
     expect(document.activeElement).toBe(originX.element)
     expect(width.element.value).toBe('641')
     expect(wrapper.get('.configuration-header .el-tag').text()).toContain('有未保存的修改')

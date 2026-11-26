@@ -56,7 +56,7 @@ class MachineService:
             无外部参数。
 
         Returns:
-            海康相机区域、频率相机粗框和手动曝光的默认值。
+            海康相机区域、频率相机 ROI 和手动曝光的默认值。
         """
         # 读取两台相机的新建默认值。
         camera_region = self.read_default_camera_region()
@@ -113,7 +113,7 @@ class MachineService:
         except PydanticValidationError as error:
             detail = error.errors()[0]
             field = field_names[str(detail["loc"][0])]
-            raise ValidationError(f"相机识别区域无效：{detail['msg']}", field=field) from error
+            raise ValidationError(f"皮带相机 ROI 无效：{detail['msg']}", field=field) from error
 
         # 返回原始整数坐标，硬件限制在相机连接时校验。
         return region.get_camera_region()
@@ -180,7 +180,7 @@ class MachineService:
             remark: 机器备注，无备注时为 None。
             roi_settings: 完整区域；省略时读取当前 YAML 默认值。
             capture_fps: 单机固定帧率；省略时保持未配置状态。
-            frequency_settings: 频率相机粗框和曝光的提交值；缺省字段使用当前默认值。
+            frequency_settings: 频率相机 ROI 和曝光的提交值；缺省字段使用当前默认值。
 
         Returns:
             返回示例：
@@ -209,7 +209,7 @@ class MachineService:
         frequency_options["frequency_exposure"] = default_exposure
         frequency_options.update(frequency_settings or {})
 
-        # 校验将要保存的频率相机粗框与曝光。
+        # 校验将要保存的频率相机 ROI 与曝光。
         try:
             frequency_region = validate_frequency_region(frequency_options, camera_size, set(frequency_settings or {}))
             frequency_exposure = validate_frequency_exposure(frequency_options["frequency_exposure"])
@@ -284,7 +284,7 @@ class MachineService:
         # 在更新任何机器字段前校验固定帧率。
         normalized_fps = None if capture_fps is None else self.prepare_capture_fps(capture_fps)
 
-        # 使用已有粗框校验本次提交的频率相机字段。
+        # 使用已有 ROI 校验本次提交的频率相机字段。
         frequency_updates = self.prepare_frequency_updates(machine_id, frequency_settings or {})
 
         # 检查其他机器是否使用相同字段值。
@@ -333,7 +333,7 @@ class MachineService:
         Returns:
             可直接写入数据库的频率相机字段。
         """
-        # 仅为提交的粗框字段读取机台原值和配置尺寸。
+        # 仅为提交的 ROI 字段读取机台原值和配置尺寸。
         region_updates = {name: settings[name] for name in FREQUENCY_ROI_FIELDS if name in settings}
         if region_updates:
             current_region = self.machine_repo.get_frequency_region(machine_id)
@@ -341,7 +341,7 @@ class MachineService:
                 raise NotFoundError("机器不存在或已删除。")
             camera_size, *_ = self.read_frequency_camera_defaults()
 
-        # 校验合并后的粗框和本次提交的曝光。
+        # 校验合并后的 ROI 和本次提交的曝光。
         try:
             if region_updates:
                 validate_frequency_region(current_region | region_updates, camera_size, set(region_updates))

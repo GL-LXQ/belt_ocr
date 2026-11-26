@@ -143,7 +143,7 @@ def merge_commented_configuration_values(
         ):
             continue
 
-        # 更新频率粗框时保留原 YAML 序列的格式。
+        # 更新频率默认 ROI 时保留原 YAML 序列的格式。
         if name == "default_roi" and isinstance(original_value, list):
             sequence = commented_settings[name]
             for index, coordinate in enumerate(value[:len(sequence)]):
@@ -185,7 +185,7 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
     ):
         settings.setdefault(name, AppConfig.__dataclass_fields__[name].default)
 
-    # 补齐频率页的缺省字段，并统一粗框的列表表示。
+    # 补齐频率页的缺省字段，并统一默认 ROI 的列表表示。
     for name, section_name in EDITABLE_SECTIONS.items():
         if section_name == "frequency":
             settings.setdefault(name, AppConfig.__dataclass_fields__[name].default)
@@ -367,7 +367,7 @@ class ConfigurationService:
                 if any(ord(character) < 32 for character in value):
                     raise ValidationError("频率模板目录不能包含控制字符。", field=name)
 
-            # 先校验粗框元素的实际类型，再比较或保存四个坐标。
+            # 先校验默认 ROI 元素的实际类型，再比较或保存四个坐标。
             if name == "default_roi":
                 try:
                     value = list(validate_default_frequency_region(value))
@@ -456,19 +456,19 @@ class ConfigurationService:
             enabled_ids = {str(machine["id"]) for machine in machines if machine["enabled"]}
             validate_io_configuration(configuration, enabled_ids)
 
-            # 校验启用机器的频率粗框不超出新的画面尺寸。
+            # 校验启用机器的频率 ROI 不超出新的画面尺寸。
             for machine in machines:
                 if not machine["enabled"] or not all(field_name in machine for field_name in FREQUENCY_ROI_FIELDS):
                     continue
                 machine_label = machine.get("machine_name") or f"机器 {machine['id']}"
                 if machine["frequency_roi_x"] + machine["frequency_roi_width"] > configuration.camera_width:
                     raise ConfigurationValidationError(
-                        f"机器 {machine_label} 的频率粗框超出画面宽度，请先在机器管理调整粗框。",
+                        f"机器 {machine_label} 的频率 ROI 超出画面宽度，请先在机器管理调整 ROI。",
                         "camera_width",
                     )
                 if machine["frequency_roi_y"] + machine["frequency_roi_height"] > configuration.camera_height:
                     raise ConfigurationValidationError(
-                        f"机器 {machine_label} 的频率粗框超出画面高度，请先在机器管理调整粗框。",
+                        f"机器 {machine_label} 的频率 ROI 超出画面高度，请先在机器管理调整 ROI。",
                         "camera_height",
                     )
         except ConfigurationValidationError as error:

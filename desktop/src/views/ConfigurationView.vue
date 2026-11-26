@@ -282,7 +282,7 @@ const frequencySection: ConfigSectionDefinition = {
       minimum: 1,
     },
     { key: 'default_exposure', label: '新建机台默认手动曝光', type: 'number', step: 1 },
-    { key: frequencyRoiKey, label: '新建机台默认粗框', type: 'region' },
+    { key: frequencyRoiKey, label: '新建机台默认 ROI', type: 'region' },
     { key: 'template_directory', label: '数字模板目录', type: 'text', span: 2 },
   ],
 }
@@ -483,7 +483,7 @@ const readonlyFields = computed(() => {
   return [...items.filter((item) => item.span === 2), ...items.filter((item) => item.span === 1)]
 })
 
-// 粗框以一个四元素数组保存，各坐标独立显示修改状态。
+// 默认 ROI 以一个四元素数组保存，各坐标独立显示修改状态。
 const frequencyRoi = computed(() => {
   const value = draft.value[frequencyRoiKey]
   return Array.isArray(value) ? value : []
@@ -691,7 +691,7 @@ function updateField(field: ConfigField, value: string) {
   if (inputWasFocused) void nextTick(() => document.getElementById(field.key)?.focus())
 }
 
-/** 更新一个粗框坐标，草稿始终按 X、Y、宽、高保存。 */
+/** 更新一个默认 ROI 坐标，草稿始终按 X、Y、宽、高保存。 */
 function updateFrequencyRoi(index: number, value: string) {
   const inputId = frequencyRoiInputs.value[index]!.id
   const inputWasFocused = document.activeElement?.id === inputId
@@ -777,7 +777,7 @@ async function submit() {
       throw new ApiError('每日归档时间必须是 24 小时制 HH:MM。', 400, 'archive_time')
     }
 
-    // 粗框坐标逐项校验，画面边界由后端按合并后的尺寸检查。
+    // 默认 ROI 坐标逐项校验，画面边界由后端按合并后的尺寸检查。
     if (frequencyRoiKey in draft.value) {
       const invalidCoordinate = frequencyRoiInputs.value.find(
         ({ value, minimum }) =>
@@ -785,10 +785,10 @@ async function submit() {
       )
       if (invalidCoordinate) {
         const { label, minimum, id } = invalidCoordinate
-        throw new ApiError(`默认粗框${label}必须是至少为 ${minimum} 的整数。`, 400, id)
+        throw new ApiError(`默认 ROI ${label} 必须是至少为 ${minimum} 的整数。`, 400, id)
       }
       if (frequencyRoi.value.length !== frequencyRoiFields.length) {
-        throw new ApiError('默认粗框须包含 X、Y、宽、高四个坐标。', 400, frequencyRoiKey)
+        throw new ApiError('默认 ROI 须包含 X、Y、宽、高四个坐标。', 400, frequencyRoiKey)
       }
     }
 

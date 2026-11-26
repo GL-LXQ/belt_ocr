@@ -47,10 +47,10 @@ def validate_frequency_region(
     camera_size: tuple[int, int] | None = None,
     submitted_fields: set[str] | None = None,
 ) -> tuple[int, int, int, int]:
-    """校验频率相机粗框的像素坐标和边界。
+    """校验频率相机 ROI 的像素坐标和边界。
 
     Args:
-        settings: 粗框的 X、Y、宽、高字段。
+        settings: ROI 的 X、Y、宽、高字段。
         camera_size: 已配置的画面宽、高，缺省时只检查字段范围。
         submitted_fields: 编辑时实际提交的字段，用于定位越界项。
 
@@ -61,9 +61,9 @@ def validate_frequency_region(
     for name, minimum in zip(FREQUENCY_ROI_FIELDS, (0, 0, 1, 1)):
         value = settings[name]
         if type(value) is not int or not minimum <= value <= 2**31 - 1:
-            raise ConfigurationValidationError(f"频率相机粗框字段必须是至少为 {minimum} 的有效整数。", name)
+            raise ConfigurationValidationError(f"频率相机 ROI 字段必须是至少为 {minimum} 的有效整数。", name)
 
-    # 检查粗框是否落在配置的画面内。
+    # 检查 ROI 是否落在配置的画面内。
     origin_x, origin_y, width, height = (settings[name] for name in FREQUENCY_ROI_FIELDS)
     if camera_size is not None:
         camera_width, camera_height = camera_size
@@ -71,12 +71,12 @@ def validate_frequency_region(
             field_name = "frequency_roi_width"
             if submitted_fields is not None and field_name not in submitted_fields:
                 field_name = "frequency_roi_x"
-            raise ConfigurationValidationError("频率相机粗框超出画面宽度。", field_name)
+            raise ConfigurationValidationError("频率相机 ROI 超出画面宽度。", field_name)
         if origin_y + height > camera_height:
             field_name = "frequency_roi_height"
             if submitted_fields is not None and field_name not in submitted_fields:
                 field_name = "frequency_roi_y"
-            raise ConfigurationValidationError("频率相机粗框超出画面高度。", field_name)
+            raise ConfigurationValidationError("频率相机 ROI 超出画面高度。", field_name)
 
     return (
         origin_x,
@@ -113,7 +113,7 @@ def validate_default_frequency_region(
     region: object,
     camera_size: tuple[int, int] | None = None,
 ) -> tuple[int, int, int, int]:
-    """校验 YAML 中新建机器使用的频率相机默认粗框。"""
+    """校验 YAML 中新建机器使用的频率相机默认 ROI。"""
     if not isinstance(region, (list, tuple)) or len(region) != len(FREQUENCY_ROI_FIELDS):
         raise ConfigurationValidationError("default_roi 必须依次包含 X、Y、宽、高四个整数。", "default_roi")
     try:
@@ -131,7 +131,7 @@ def load_frequency_camera_defaults(
         configuration_directory: 包含 config.yaml 的当前配置目录。
 
     Returns:
-        频率相机画面尺寸、默认粗框和默认手动曝光。
+        频率相机画面尺寸、默认 ROI 和默认手动曝光。
     """
     # 从 frequency 段读取画面尺寸。
     document = load_yaml_document(configuration_directory / "config.yaml")
@@ -141,7 +141,7 @@ def load_frequency_camera_defaults(
         settings.get("camera_height", DEFAULT_FREQUENCY_REGION[3]),
     )
 
-    # 检查新建机台的粗框与手动曝光。
+    # 检查新建机台的 ROI 与手动曝光。
     region = validate_default_frequency_region(settings.get("default_roi", DEFAULT_FREQUENCY_REGION), camera_size)
     exposure = validate_frequency_exposure(
         settings.get("default_exposure", DEFAULT_FREQUENCY_EXPOSURE),
@@ -271,7 +271,7 @@ class MachineConfig:
     camera_strobe_enabled: bool | None = None  # 是否启用相机频闪输出
     camera_region: tuple[int, int, int, int] = DEFAULT_CAMERA_REGION  # 本机数据库区域的运行快照
     capture_fps: float | None = None  # 本机本次监测使用的固定帧率
-    frequency_region: tuple[int, int, int, int] = DEFAULT_FREQUENCY_REGION  # 本机的频率相机粗框
+    frequency_region: tuple[int, int, int, int] = DEFAULT_FREQUENCY_REGION  # 本机的频率相机 ROI
     frequency_exposure: float = DEFAULT_FREQUENCY_EXPOSURE  # 本机的频率相机手动曝光
 
 
@@ -302,7 +302,7 @@ class AppConfig:
     camera_width: int = DEFAULT_FREQUENCY_REGION[2]  # 频率相机画面宽度
     camera_height: int = DEFAULT_FREQUENCY_REGION[3]  # 频率相机画面高度
     camera_fps: int = 10  # 频率相机采集帧率
-    default_roi: tuple[int, int, int, int] = DEFAULT_FREQUENCY_REGION  # 新建机器默认粗框
+    default_roi: tuple[int, int, int, int] = DEFAULT_FREQUENCY_REGION  # 新建机器默认 ROI
     default_exposure: float = DEFAULT_FREQUENCY_EXPOSURE  # 新建机器默认手动曝光
     ocr_result_timeout_ms: int = 30000  # OCR 处理期限，毫秒
     max_cycle_open_ms: int = 60000  # 周期关闭期限，毫秒
@@ -621,7 +621,7 @@ def prepare_configuration_settings(section_settings: dict, configuration_directo
     ):
         settings["template_directory"] = (configuration_directory / template_directory).resolve()
 
-    # 将 YAML 的默认粗框坐标转换为运行配置的四元组。
+    # 将 YAML 的默认 ROI 坐标转换为运行配置的四元组。
     if isinstance(settings.get("default_roi"), list):
         settings["default_roi"] = tuple(settings["default_roi"])
 

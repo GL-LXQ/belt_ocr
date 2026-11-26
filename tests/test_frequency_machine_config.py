@@ -103,7 +103,7 @@ async def test_frequency_configuration_api_round_trips_settings(
     monkeypatch,
     roi_format,
 ):
-    # 准备缺省配置，或保留相对模板路径和粗框格式的显式配置。
+    # 准备缺省配置，或保留相对模板路径和默认 ROI 格式的显式配置。
     configuration_path = tmp_path / "config.yaml"
     del frequency_configuration["frequency"]
     source_text = yaml.safe_dump(frequency_configuration)
@@ -113,14 +113,14 @@ async def test_frequency_configuration_api_round_trips_settings(
             '  template_directory: "./screen/digits"  # 实拍模板\n'
         )
     if roi_format == "flow":
-        source_text += "  default_roi: [20, 40, 500, 300]  # 粗框坐标\n"
+        source_text += "  default_roi: [20, 40, 500, 300]  # 默认 ROI 坐标\n"
     elif roi_format == "block":
         source_text += (
             "  default_roi:\n"
             "  - 20  # 横坐标\n"
             "  - 40  # 纵坐标\n"
-            "  - 500  # 粗框宽度\n"
-            "  - 300  # 粗框高度\n"
+            "  - 500  # 默认 ROI 宽度\n"
+            "  - 300  # 默认 ROI 高度\n"
         )
     configuration_path.write_text(source_text, encoding="utf-8")
     monkeypatch.setattr(host_module, "HardwareOwnershipLock", nullcontext)
@@ -187,11 +187,11 @@ async def test_frequency_configuration_api_round_trips_settings(
         assert "# 实拍模板" in saved_text
     if roi_format == "flow":
         assert "default_roi: [0, 30, 700, 350]" in saved_text
-        assert "# 粗框坐标" in saved_text
+        assert "# 默认 ROI 坐标" in saved_text
     elif roi_format == "block":
         assert "default_roi:\n  - 0" in saved_text
         assert "# 横坐标" in saved_text
-        assert "# 粗框高度" in saved_text
+        assert "# 默认 ROI 高度" in saved_text
 
     # 运行时使用绝对模板目录、四元组和其他保存后的参数。
     config = load_config(tmp_path)
@@ -313,7 +313,7 @@ async def test_invalid_yaml_frequency_defaults_keep_api_available(
     field,
     invalid_value,
 ):
-    # 为待迁移的数据库配置非法的粗框或曝光默认值。
+    # 为待迁移的数据库配置非法的默认 ROI 或曝光默认值。
     valid_default = frequency_configuration["frequency"][field]
     frequency_configuration["frequency"][field] = invalid_value
     configuration_path = tmp_path / "config.yaml"

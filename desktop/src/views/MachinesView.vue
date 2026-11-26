@@ -242,7 +242,7 @@ async function saveMachine() {
     if (!currentDraft[field].trim()) return showFieldError(field, `请填写${label}。`)
   }
 
-  // 检查海康相机识别区域。
+  // 检查皮带相机 ROI。
   for (const field of regionFields) {
     const value = currentDraft[field.key]
     if (value === null || !Number.isSafeInteger(value) || value < field.minimum) {
@@ -259,7 +259,7 @@ async function saveMachine() {
     return showFieldError('capture_fps', '固定帧率必须是大于零的有限数值。')
   }
 
-  // 检查频率表屏粗框的整数范围。
+  // 检查频率相机 ROI 的整数范围。
   for (const field of frequencyRegionFields) {
     const value = currentDraft[field.key]
     if (
@@ -270,7 +270,7 @@ async function saveMachine() {
     ) {
       return showFieldError(
         field.key,
-        `频率表屏粗框${field.label}必须是 ${field.minimum} 到 ${maximumFrequencyInteger} 的整数。`,
+        `频率相机 ROI ${field.label}必须是 ${field.minimum} 到 ${maximumFrequencyInteger} 的整数。`,
       )
     }
   }
@@ -417,7 +417,7 @@ onActivated(() => {
           min-width="160"
           show-overflow-tooltip
         />
-        <ElTableColumn label="识别区域" min-width="230">
+        <ElTableColumn label="皮带相机 ROI" min-width="230">
           <template #default="{ row: machine }">
             ({{ machine.roi_x }}, {{ machine.roi_y }}) · {{ machine.roi_width }} ×
             {{ machine.roi_height }} px
@@ -573,8 +573,8 @@ onActivated(() => {
             :aria-invalid="errorField === 'camera_serial'"
           />
         </ElFormItem>
-        <fieldset class="machine-region" aria-label="相机识别区域">
-          <legend>相机识别区域</legend>
+        <fieldset class="machine-region" aria-label="皮带相机 ROI">
+          <legend>皮带相机 ROI</legend>
           <div class="machine-region-fields">
             <ElFormItem
               v-for="field in regionFields"
@@ -635,8 +635,8 @@ onActivated(() => {
             :aria-invalid="errorField === 'frequency_meter_serial'"
           />
         </ElFormItem>
-        <fieldset class="machine-region" aria-label="频率表屏粗框">
-          <legend>频率表屏粗框</legend>
+        <fieldset class="machine-region" aria-label="频率相机 ROI">
+          <legend>频率相机 ROI</legend>
           <div class="machine-region-fields">
             <ElFormItem
               v-for="field in frequencyRegionFields"
@@ -654,7 +654,7 @@ onActivated(() => {
                 :min="field.minimum"
                 :max="maximumFrequencyInteger"
                 required
-                :aria-label="`频率表屏粗框 ${field.label}`"
+                :aria-label="`频率相机 ROI ${field.label}`"
                 :aria-invalid="errorField === field.key"
                 @update:model-value="draft[field.key] = $event === '' ? null : Number($event)"
               >

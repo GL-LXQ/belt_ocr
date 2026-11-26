@@ -1707,7 +1707,7 @@ def test_frequency_camera_size_shrink_rejects_enabled_machine_roi_overflow(tmp_p
         assert failure.value.field == expected_field
         assert service.configuration_path.read_bytes() == original_bytes
 
-    # 仅停用机器粗框超出新尺寸时允许保存。
+    # 仅停用机器 ROI 超出新尺寸时允许保存。
     disabled_machine = {
         **enabled_machine,
         "enabled": False,

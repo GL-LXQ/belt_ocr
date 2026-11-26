@@ -77,7 +77,7 @@ frequency:
   camera_width: 640
   camera_height: 480
   camera_fps: 10
-  default_roi: [0, 0, 640, 480]    # 新建机台的屏幕粗框，顺序为左、上、宽、高。
+  default_roi: [0, 0, 640, 480]    # 新建机台的默认表屏 ROI，顺序为左、上、宽、高。
   default_exposure: -6    # 新建机台的手动曝光步进值。
 
 # 每台皮带机的周期和事件处理限制

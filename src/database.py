@@ -36,7 +36,7 @@ def initialize_database_schema(
     Args:
         database_path: 统一 SQLite 数据库路径。
         machine_repo: 可选机器仓储实例。
-        default_frequency_region: 旧库补列使用的频率相机粗框默认值。
+        default_frequency_region: 旧库补列使用的频率相机 ROI 默认值。
         default_frequency_exposure: 旧库补列使用的频率相机手动曝光默认值。
 
     Returns:
