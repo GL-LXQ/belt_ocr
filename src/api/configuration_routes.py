@@ -8,7 +8,7 @@ from fastapi import APIRouter, Request
 from pydantic import JsonValue
 from starlette.responses import JSONResponse
 
-from src.config_util import AppConfig
+from src.config_util import AppConfig, read_configuration_settings
 from src.debug.cycle_debug_report import ensure_debug_report_index, resolve_debug_report_settings
 from src.api.models import ApiResult, ConfigurationSaveInput
 from src.api.responses import make_response
@@ -136,18 +136,27 @@ def create_configuration_router() -> APIRouter:
                 )
             """
             # 将配置草稿和版本交给共享服务保存。
-            snapshot = request.app.state.configuration_service.save_configuration(
+            service = request.app.state.configuration_service
+            previous_settings = service.settings
+            snapshot = service.save_configuration(
                 configuration_input.settings,
                 request.app.state.machine_service.list_machines,
                 expected_revision=configuration_input.revision,
             )
 
-            # 按当前重启要求生成保存提示。
-            message = (
-                "SDK 路径已保存，请完全退出并重新打开软件后再启动监测。"
-                if snapshot["restart_required"]
-                else "配置已保存，下次启动监测时生效。"
-            )
+            # 对比保存前后的实际值，找出发生变化的配置分组。
+            changed_sections = {
+                section for key, section in EDITABLE_SECTIONS.items()
+                if previous_settings.get(key) != snapshot["settings"].get(key)
+            }
+
+            # 优先提示重启，单独修改归档时提示下次归档检查。
+            if snapshot["restart_required"]:
+                message = "SDK 路径已保存，请完全退出并重新打开软件后再启动监测。"
+            elif changed_sections == {"archive"}:
+                message = "归档设置已保存，下次归档检查时生效。"
+            else:
+                message = "配置已保存，下次启动监测时生效。"
             return Result.ok(snapshot, message)
 
         # 将配置保存交给运行宿主保护。
@@ -186,6 +195,41 @@ def create_configuration_router() -> APIRouter:
                 return Result.error(f"无法准备周期调试报告：{error}")
 
         result = await asyncio.to_thread(prepare_report_index)
+        return make_response(result, 400)
+
+    @router.get("/configuration/archive-directory", response_model=ApiResult[JsonValue])
+    async def read_archive_directory(request: Request):
+        """解析并确保归档根目录存在，返回可供桌面端打开的绝对路径。
+
+        Args:
+            request: 当前已认证请求。
+
+        Returns:
+            JSONResponse({
+                "success": True,  # 归档目录已就绪
+                "data": {
+                    "directory": "/project/archive",  # 归档根目录绝对路径
+                },
+                "message": "",
+            })
+        """
+        configuration_directory = request.app.state.configuration_service.configuration_directory
+
+        def prepare_archive_directory() -> Result:
+            """核对归档配置并确保归档根目录存在。"""
+            try:
+                settings = read_configuration_settings(configuration_directory)
+                configuration = AppConfig(**settings)
+                configuration.validate_archive()
+                archive_root = configuration.archive_directory.resolve()
+                archive_root.mkdir(parents=True, exist_ok=True)
+                return Result.ok({
+                    "directory": str(archive_root),
+                })
+            except Exception as error:
+                return Result.error(f"无法准备归档目录：{error}")
+
+        result = await asyncio.to_thread(prepare_archive_directory)
         return make_response(result, 400)
 
     return router

@@ -56,6 +56,18 @@ struct DebugReportResponse {
     message: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ArchiveDirectoryLocation {
+    directory: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct ArchiveDirectoryResponse {
+    success: bool,
+    data: Option<ArchiveDirectoryLocation>,
+    message: Option<String>,
+}
+
 /// 通过 Windows Shell 打开已核验的文件或目录。
 ///
 /// Args:
@@ -399,6 +411,83 @@ async fn open_cycle_debug_report(state: State<'_, DesktopState>) -> Result<(), S
     .map_err(|error| error.to_string())?
 }
 
+/// 查询归档根目录并交给系统文件管理器打开。
+///
+/// Args:
+///     state: 保存鉴权后端连接的桌面状态。
+///
+/// Returns:
+///     Ok(())  // 已提交系统文件管理器打开请求
+///     Err("...")  // 查询路径或系统打开失败的具体提示
+#[tauri::command]
+async fn open_archive_directory(state: State<'_, DesktopState>) -> Result<(), String> {
+    // 读取当前后端连接。
+    let connection = state.supervisor.connection()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        // 路径由鉴权后端按配置文件解析并确保目录存在。
+        let endpoint = reqwest::Url::parse(&format!(
+            "{}/configuration/archive-directory",
+            connection.base_url
+        ))
+        .map_err(|_| "本机接口地址无效。")?;
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = client
+            .get(endpoint)
+            .bearer_auth(&connection.token)
+            .send()
+            .map_err(|_| "无法读取归档目录，请确认后端仍在运行。")?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "归档目录不可用（HTTP {}）。",
+                response.status()
+            ));
+        }
+
+        // 检查返回的绝对目录路径有效并规范化。
+        let payload: ArchiveDirectoryResponse = response.json().map_err(|_| "归档目录响应无效。")?;
+        if !payload.success {
+            return Err(
+                payload
+                    .message
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| "归档目录不可用。".into()),
+            );
+        }
+        let archive_directory = payload.data.ok_or("归档目录不可用。")?.directory;
+        if !archive_directory.is_absolute() || !archive_directory.is_dir() {
+            return Err("后端返回的归档目录不存在或无效。".into());
+        }
+        let archive_directory =
+            dunce::canonicalize(archive_directory).map_err(|_| "无法访问归档目录。")?;
+
+        // 通过系统文件管理器打开归档根目录。
+        #[cfg(target_os = "windows")]
+        return open_windows_path(&archive_directory);
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            #[cfg(target_os = "macos")]
+            let mut opener = Command::new("/usr/bin/open");
+            #[cfg(target_os = "linux")]
+            let mut opener = Command::new("xdg-open");
+            let mut child = opener
+                .arg(archive_directory)
+                .spawn()
+                .map_err(|error| format!("无法打开归档目录：{error}"))?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[cfg(test)]
 mod abnormal_event_log_tests {
     use super::resolve_abnormal_event_log;
@@ -661,7 +750,8 @@ pub fn run() {
             request_shutdown,
             open_evidence_folder,
             open_abnormal_event_log,
-            open_cycle_debug_report
+            open_cycle_debug_report,
+            open_archive_directory
         ])
         .on_window_event(|window, event| {
             // 用户关闭窗口时先请求后端清理，清理结束前保留窗口。

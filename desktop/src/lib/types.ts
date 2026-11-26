@@ -48,7 +48,20 @@ export interface RuntimeCycle {
   finish_time: string | null
   errors: string[]
 }
+export interface ArchiveSummary {
+  executed_at: string
+  trigger: 'manual' | 'auto'
+  archived_count: number
+  moved_count: number
+  skipped_count: number
+  status: 'success' | 'partial' | 'empty' | 'failed'
+  archive_directory?: string
+  archived_months?: string[]
+  message: string
+}
 export interface Snapshot {
+  archiving?: boolean
+  last_archive?: ArchiveSummary | null
   abnormal_events_revision?: number
   abnormal_events_latest_id?: number
   io_status?: 'connected' | 'disconnected' | null

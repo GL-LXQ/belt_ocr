@@ -3,7 +3,6 @@
 import logging
 import os
 import sqlite3
-import threading
 import time
 from contextlib import closing
 
@@ -13,7 +12,9 @@ from src.config_util import AppConfig
 from src.repo.machine_repo import MachineRepo
 from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo
 from src.repo.abnormal_event_repo import AbnormalEventRepo
+from src.repo.archive_repo import ArchiveRepo
 from src.repo.sqlite_config import (
+    DATABASE_WRITE_LOCK,
     SQLITE_BUSY_TIMEOUT_SECONDS,
     configure_sqlite_connection,
     is_sqlite_busy_error,
@@ -53,6 +54,7 @@ def initialize_database_schema(database_path, machine_repo=None) -> None:
                     # 初始化周期记录与异常事件结构。
                     CycleRecordRepo.initialize_schema(connection)
                     abnormal_event_repository.initialize_schema(connection)
+                    ArchiveRepo.initialize_schema(connection)
             return
         except sqlite3.OperationalError as error:
             if not is_sqlite_busy_error(error) or time.monotonic() >= retry_deadline:
@@ -82,7 +84,7 @@ class Database:
         self.abnormal_event_repo = AbnormalEventRepo(config.database_path)
 
         # 串行执行所有数据库写入事务。
-        self._database_write_lock = threading.Lock()
+        self._database_write_lock = DATABASE_WRITE_LOCK
 
         # 初始化实例锁文件与运行库连接状态。
         self.lock_file = None

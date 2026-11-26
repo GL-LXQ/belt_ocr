@@ -1,6 +1,10 @@
 """统一配置 SQLite 连接的锁超时、同步模式、内存缓存和锁冲突判断。"""
 
 import sqlite3
+import threading
+
+# 运行库写入和月度归档共用业务库写锁。
+DATABASE_WRITE_LOCK = threading.Lock()
 
 # 统一数据库锁等待上限（秒），避免并发写入或慢查询短暂竞争时立即失败。
 SQLITE_BUSY_TIMEOUT_SECONDS = 15

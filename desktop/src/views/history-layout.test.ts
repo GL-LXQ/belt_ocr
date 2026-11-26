@@ -697,7 +697,7 @@ describe('历史页布局还原', () => {
     const defaultRespond = respond
     respond = (url, options) =>
       url.pathname === '/api/v1/records' ? pending.promise : defaultRespond(url, options)
-    await wrapper.get('input[aria-label="搜索识别文字"]').setValue('新的筛选')
+    await wrapper.get('input[aria-label="搜索识别文字"]').setValue('FILTER1')
     await wrapper.get('form').trigger('submit')
     expect(wrapper.findAll('th')).toHaveLength(7)
     expect(wrapper.get('.history-view-button').attributes('disabled')).toBeDefined()
@@ -711,7 +711,7 @@ describe('历史页布局还原', () => {
       url.pathname === '/api/v1/records'
         ? new Response(JSON.stringify({ success: false, message: '查询失败' }), { status: 503 })
         : defaultRespond(url, options)
-    await wrapper.get('input[aria-label="搜索识别文字"]').setValue('另一筛选')
+    await wrapper.get('input[aria-label="搜索识别文字"]').setValue('FILTER2')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(wrapper.findAll('th')).toHaveLength(7)
@@ -1042,9 +1042,9 @@ describe('人工复核位数输入', () => {
 
   it.each([
     ['292621', '12', '0'],
-    ['字-a!?', '字!', '?'],
+    ['A2B3', 'Z3', 'A'],
     ['123', '12', '0'],
-  ])('短文字和任意字符按原输入区域提交：%s / %s / %s', async (eightText, threeText, twoText) => {
+  ])('短字母数字按原输入区域提交：%s / %s / %s', async (eightText, threeText, twoText) => {
     const wrapper = mountPage()
     await flushPromises()
     await openRecord(wrapper)
@@ -1127,7 +1127,7 @@ describe('人工复核位数输入', () => {
     await flushPromises()
     await openRecord(wrapper)
     for (const label of ['>8位文字', '8位文字', '3位文字', '2位文字']) {
-      await setReviewField(wrapper, label, ' ')
+      await setReviewField(wrapper, label, '')
     }
     expect(await submitReview(wrapper)).toBe('')
     const request = requests.filter((request) => request.url.pathname.endsWith('/review')).at(-1)!

@@ -48,8 +48,8 @@ def save_stage_images(image, first_boxes, second_boxes, merged_boxes, source_ind
 
     # 三栏共用同一份文字区域和字号。
     panel_width = max(360, view.width)
-    title_font = ImageFont.truetype("C:/Windows/Fonts/msyh.ttc", 22)
-    label_font = ImageFont.truetype("C:/Windows/Fonts/msyh.ttc", 14)
+    title_font = debug.load_chinese_font(22) or ImageFont.load_default(size=22)
+    label_font = debug.load_chinese_font(14) or ImageFont.load_default(size=14)
     panels = []
     stages = (
         ("第一次 DET", "当前区域的原始框", first_boxes, "first_det.png"),

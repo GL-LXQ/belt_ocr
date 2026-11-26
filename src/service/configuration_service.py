@@ -17,6 +17,7 @@ from pydantic import ValidationError as PydanticValidationError
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError as RoundTripYamlError
 from ruamel.yaml.representer import SafeRepresenter
+from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
 from src.ocr_pipeline.config import DiagnosticsConfig, OCRConfig
 from src.camera.hikrobot_sdk import MVS_BINDING_RELATIVE_PATH
@@ -37,6 +38,9 @@ logger = logging.getLogger(__name__)
 
 # 保存范围与系统配置页面的可编辑字段一致。
 EDITABLE_SECTIONS = {
+    "auto_archive_enabled": "archive",
+    "archive_time": "archive",
+    "archive_retention_months": "archive",
     "evidence_image_format": "application",
     "capture_qualified_frame_count": "camera",
     "capture_timeout_ms": "camera",
@@ -145,6 +149,9 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
 
     # 缺省字段使用运行模块的默认值，已配置的值保持原样。
     for name in (
+        "auto_archive_enabled",
+        "archive_time",
+        "archive_retention_months",
         "evidence_image_format",
         "capture_qualified_frame_count",
         "capture_timeout_ms",
@@ -543,6 +550,10 @@ class ConfigurationService:
                 merge_commented_configuration_values(
                     self.document, document, commented_document
                 )
+                # 给新增或修改的 HH:MM 加上引号，保留 YAML 字符串类型。
+                archive_time = (document.get("archive") or {}).get("archive_time")
+                if archive_time != (self.document.get("archive") or {}).get("archive_time"):
+                    commented_document["archive"]["archive_time"] = DoubleQuotedScalarString(archive_time)
 
                 # 将带注释的配置树输出为待保存内容。
                 content_buffer = StringIO()

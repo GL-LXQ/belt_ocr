@@ -21,6 +21,9 @@ pytest-of-meiwe/
 # 现场证据图片
 /evidence/
 
+# 本机封存的月份台账和证据图片
+/archive/
+
 # 现场周期调试报告输出
 /debug_cycles/
 

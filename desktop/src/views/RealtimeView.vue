@@ -16,6 +16,8 @@ import {
   connection,
   runtimeError,
   monitoringRequestPending,
+  archiveRequestPending,
+  startArchive,
   controlMonitoring,
   lastUpdate,
   applySnapshot,
@@ -23,6 +25,8 @@ import {
 
 const router = useRouter()
 const stopDialog = ref(false)
+const archiveDialog = ref(false)
+const archiving = computed(() => Boolean(runtime.value?.archiving || archiveRequestPending.value))
 const monitoringAction = ref<'start' | 'stop' | null>(null)
 const summaryRequest = useRequest<{ recognition_count: number; pending_review_count: number }>()
 const summary = summaryRequest.data
@@ -70,17 +74,28 @@ const committedCycleIdsKey = computed(() =>
  * 立即发送监测指令，并在请求结束前保留对应的操作提示。
  * Args:
  *   action: start 启动监测，stop 停止监测。
+ *   skipArchive: 仅本次跳过归档提示。
  * Returns:
  *   Promise<void> // 请求已结束，实际监测状态仍由运行快照决定
  */
-async function requestMonitoring(action: 'start' | 'stop') {
+async function requestMonitoring(action: 'start' | 'stop', skipArchive = false) {
   if (transition.value || connection.value !== 'connected') return
+  archiveDialog.value = false
   monitoringAction.value = action
   try {
-    await controlMonitoring(action)
+    await controlMonitoring(action, skipArchive, () => {
+      archiveDialog.value = true
+    })
   } finally {
     monitoringAction.value = null
   }
+}
+
+/** 进入系统配置的归档区域，直接提交本次归档。 */
+async function openArchive() {
+  archiveDialog.value = false
+  const failure = await router.push({ path: '/configuration', hash: '#archive' })
+  if (!failure) await startArchive()
 }
 
 /**
@@ -384,10 +399,11 @@ onBeforeUnmount(() => {
             size="small"
             :loading="starting"
             :aria-busy="starting"
-            :disabled="runtime?.running || transition || connection !== 'connected'"
+            :disabled="runtime?.running || archiving || transition || connection !== 'connected'"
             @click="requestMonitoring('start')"
           >
-            <ElIcon :size="14"><VideoPlay /></ElIcon>{{ starting ? '正在启动' : '启动监测' }}
+            <ElIcon :size="14"><VideoPlay /></ElIcon
+            >{{ archiving ? '正在归档，请稍候' : starting ? '正在启动' : '启动监测' }}
           </ElButton>
         </div>
       </div>
@@ -428,6 +444,19 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <ElDialog
+      v-model="archiveDialog"
+      title="检测到待归档的整月记录"
+      append-to-body
+      destroy-on-close
+      align-center
+    >
+      <p class="dialog-description">存在待归档的历史整月数据。归档完成后可自行启动监测。</p>
+      <div class="dialog-actions">
+        <ElButton :disabled="archiving" @click="requestMonitoring('start', true)">跳过</ElButton>
+        <ElButton type="primary" :disabled="archiving" @click="openArchive">立即归档</ElButton>
+      </div>
+    </ElDialog>
     <ElDialog
       append-to-body
       destroy-on-close

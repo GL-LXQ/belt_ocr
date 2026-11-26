@@ -59,7 +59,7 @@ const cases = [
     field: 'records',
     item: record,
     filter: '[aria-label="搜索识别文字"]',
-    value: '新的查询',
+    value: 'NEWQUERY',
     panel: '.history-results',
     row: 'tbody .history-record-summary',
     open: '[aria-label="查看周期 session-31"]',

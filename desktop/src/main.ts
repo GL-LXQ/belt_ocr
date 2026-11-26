@@ -42,6 +42,7 @@ const router = createRouter({
     {
       path: '/configuration',
       component: ConfigurationView,
+      props: (route) => ({ focusArchive: route.hash === '#archive' }),
       meta: { title: '系统配置', eyebrow: 'SYSTEM PREFERENCES' },
     },
   ],

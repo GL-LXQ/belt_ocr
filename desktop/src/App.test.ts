@@ -13,6 +13,7 @@ import ConfigurationView from './views/ConfigurationView.vue'
 import OverviewView from './views/OverviewView.vue'
 import {
   applySnapshot,
+  archiveRequestPending,
   connectRuntime,
   connection,
   disconnectRuntime,
@@ -130,6 +131,7 @@ beforeEach(() => {
   runtime.value = null
   connection.value = 'closed'
   monitoringRequestPending.value = false
+  archiveRequestPending.value = false
   runtimeError.value = ''
 
   // 记录原生状态订阅，并模拟已就绪服务的连接参数。
@@ -1074,4 +1076,29 @@ it('旧初始化尚未结束时允许重试，新连接不被旧错误覆盖', a
   expect(wrapper.find('.startup-panel').exists()).toBe(false)
   expect(wrapper.findComponent(MachinesView).exists()).toBe(true)
   expect(connectRuntime).toHaveBeenCalledTimes(1)
+})
+
+it('归档执行期间全屏显示遮罩并锁定底层界面，归档完成后自动解除', async () => {
+  const { wrapper } = await mountApp('/configuration')
+  expect(wrapper.find('.archive-blocking-overlay').exists()).toBe(false)
+
+  // 请求提交后立即显示全屏遮罩并锁定顶栏和工作区。
+  archiveRequestPending.value = true
+  await nextTick()
+  expect(wrapper.get('.archive-blocking-overlay').text()).toContain('正在归档历史记录与证据图片')
+  expect(wrapper.get('.app-topbar').attributes('inert')).toBeDefined()
+  expect(wrapper.get('.workspace').attributes('inert')).toBeDefined()
+
+  // 后端快照接管运行状态，请求返回后遮罩仍保持显示。
+  applySnapshot({ ...snapshot, sequence: 2, archiving: true })
+  archiveRequestPending.value = false
+  await nextTick()
+  expect(wrapper.find('.archive-blocking-overlay').exists()).toBe(true)
+
+  // 归档结束后自动隐藏遮罩并恢复界面交互。
+  applySnapshot({ ...snapshot, sequence: 3, archiving: false })
+  await nextTick()
+  expect(wrapper.find('.archive-blocking-overlay').exists()).toBe(false)
+  expect(wrapper.get('.app-topbar').attributes('inert')).toBeUndefined()
+  expect(wrapper.get('.workspace').attributes('inert')).toBeUndefined()
 })

@@ -430,6 +430,25 @@ def clear_previous_outputs(output_directory: Path) -> None:
         summary_path.unlink()
 
 
+def load_chinese_font(size: int) -> ImageFont.FreeTypeFont | None:
+    """按指定字号加载本机可用的中文字体。"""
+    # 查找 Windows 和 macOS 的中文字体。
+    windows_font_directory = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+    font_paths = (
+        windows_font_directory / "msyh.ttc",
+        windows_font_directory / "simsun.ttc",
+        Path("/System/Library/Fonts/PingFang.ttc"),
+        Path("/System/Library/Fonts/STHeiti Light.ttc"),
+        Path("/System/Library/Fonts/STHeiti Medium.ttc"),
+    )
+
+    # 加载首个存在的中文字体。
+    for font_path in font_paths:
+        if font_path.is_file():
+            return ImageFont.truetype(str(font_path), size)
+    return None
+
+
 def draw_ocr_result(image: np.ndarray, lines: list[dict], output_path: Path) -> None:
     """在原始图片上绘制 OCR 文字框、文字和置信度。
 
@@ -449,22 +468,7 @@ def draw_ocr_result(image: np.ndarray, lines: list[dict], output_path: Path) -> 
     else:
         canvas = image.copy()
 
-    # 查找 Windows 和 macOS 的中文字体。
-    windows_font_directory = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
-    font_paths = (
-        windows_font_directory / "msyh.ttc",
-        windows_font_directory / "simsun.ttc",
-        Path("/System/Library/Fonts/PingFang.ttc"),
-        Path("/System/Library/Fonts/STHeiti Light.ttc"),
-        Path("/System/Library/Fonts/STHeiti Medium.ttc"),
-    )
-
-    # 加载首个存在的中文字体。
-    font = None
-    for font_path in font_paths:
-        if font_path.is_file():
-            font = ImageFont.truetype(str(font_path), 18)
-            break
+    font = load_chinese_font(18)
 
     # 按原图坐标绘制每条识别文字，超出边界的框只在绘制时限制。
     height, width = canvas.shape[:2]
