@@ -312,7 +312,7 @@ onBeforeUnmount(() => {
 <template>
   <ElContainer direction="vertical" class="app-shell">
     <!-- 全站 48px 浅色单顶栏：左侧品牌与 6 页横向导航，右侧原样保留硬件与运行状态。 -->
-    <header class="app-topbar" :inert="archiving">
+    <header class="app-topbar" :inert="archiving || undefined">
       <div class="topbar-left">
         <RouterLink to="/" class="topbar-brand">
           <span class="topbar-brand-mark" aria-hidden="true"><span></span><span></span></span>
@@ -358,7 +358,7 @@ onBeforeUnmount(() => {
     <ElContainer
       direction="vertical"
       class="workspace"
-      :inert="archiving"
+      :inert="archiving || undefined"
       :class="{
         'realtime-workspace': realtimeLayout,
         'overview-workspace': overviewLayout,

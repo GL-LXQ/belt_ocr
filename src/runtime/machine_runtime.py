@@ -263,7 +263,7 @@ class MachineRuntime:
                 else:
                     try:
                         # 处理当前事件。
-                        await self.process_event(event)
+                        affected_cycle_id = await self.process_event(event)
                     finally:
                         # 清除当前事件的图片占用标志。
                         self.discard_event_payload(event)
@@ -271,7 +271,7 @@ class MachineRuntime:
                     # 通知等待方本次事件已处理完成。
                     if event.acknowledgement is not None:
                         if not event.acknowledgement.done():
-                            event.acknowledgement.set_result(None)
+                            event.acknowledgement.set_result(affected_cycle_id)
             except asyncio.CancelledError:
                 # 取消正在处理的事件回执。
                 if event.acknowledgement is not None and not event.acknowledgement.done():
@@ -501,7 +501,7 @@ class MachineRuntime:
                 if not self.camera.available
                 else "相机仍在采集，本次启动未采集"
             )
-            self.record_rejected_start(reason, event)
+            self.record_rejected_start(reason, event, detail=f"相机序列号：{self.machine_config.camera_serial}")
             return False
 
         # 达到周期容量时拒收本次启动并等待现场关闭复位。
@@ -693,6 +693,7 @@ class MachineRuntime:
         capture_stop_time: float | None = None,
         close_event: RuntimeEvent | None = None,
         failure_reason: str = "周期中断",
+        failure_event_required: bool = True,
     ) -> None:
         """结束本轮采集，确定最终频率，并检查本轮周期是否可以完成。
 
@@ -701,6 +702,7 @@ class MachineRuntime:
             capture_stop_time: 关闭信号接收时的单调时间，省略时取当前时间。
             close_event: 触发本次关闭的事件，省略时表示关闭没有事件来源。
             failure_reason: 中断关闭时记录的失败原因。
+            failure_event_required: 是否单独保存本机的异常事件。
 
         Returns:
             返回示例：
@@ -778,7 +780,12 @@ class MachineRuntime:
 
         # 按关闭原因处理本轮失败或检查结果是否可以保存。
         if interrupted:
-            await self.handle_cycle_failure(cycle, failure_reason)
+            await self.handle_cycle_failure(
+                cycle,
+                failure_reason,
+                failure_event_required=failure_event_required,
+                event=close_event,
+            )
         else:
             await self.try_finalize_cycle_result(cycle)
 
@@ -877,7 +884,7 @@ class MachineRuntime:
         if timeout_task is not None:
             timeout_task.cancel()
 
-    async def process_event(self, event: RuntimeEvent) -> None:
+    async def process_event(self, event: RuntimeEvent) -> str | None:
         """按事件类型处理机器信号和周期数据，并检查本轮是否完成。
 
         Args:
@@ -885,7 +892,7 @@ class MachineRuntime:
 
         Returns:
             返回示例：
-                None  # 完成业务处理，或忽略不属于当前周期的事件
+                IO 中断返回实际中止的周期编号，其余事件处理完成后返回空值。
         """
         # 处理启动、关闭与中断信号。
         match event.event_type:
@@ -912,8 +919,7 @@ class MachineRuntime:
 
             # IO 通信中断时，结束仍在采集的当前周期。
             case EventType.IO_INTERRUPTED:
-                await self.handle_io_interrupted(event)
-                return
+                return await self.handle_io_interrupted(event)
 
         # 没有周期编号的频率读数无法确定属于哪次周期，只记录异常。
         if event.event_type == EventType.FREQUENCY_MEASURED and not event.cycle_id:
@@ -960,6 +966,7 @@ class MachineRuntime:
                 await self.end_onsite_phase(
                     interrupted=True,
                     failure_reason="周期超时",
+                    close_event=event,
                 )
             return
 
@@ -1018,16 +1025,16 @@ class MachineRuntime:
                 return
 
         # 事件处理完成后，统一检查本轮是否失败或可以保存结果。
-        await self.try_finalize_cycle_result(cycle)
+        await self.try_finalize_cycle_result(cycle, event=event)
 
-    async def handle_io_interrupted(self, event: RuntimeEvent) -> None:
+    async def handle_io_interrupted(self, event: RuntimeEvent) -> str | None:
         """处理 IO 通信中断事件，结束仍在采集的当前周期。
 
         Args:
             event: 包含中断来源周期编号的业务事件。
 
         Returns:
-            None，中断已处理或事件不属于当前现场周期。
+            实际中止的周期编号，没有活动周期时为空值。
         """
         # 忽略不属于当前现场周期的中断事件。
         if event.cycle_id is not None and event.cycle_id != self.active_cycle_id:
@@ -1037,14 +1044,17 @@ class MachineRuntime:
         # IO 中断取消等待启动条件恢复的周期计时。
         self.pending_cycle_timing = None
 
-        # 只中断尚未收到关闭信号的周期。
+        # 只中断尚未收到关闭信号的周期，由系统统一记录受影响机台。
+        affected_cycle_id = None
         if cycle is not None and cycle.capture_stop_time is None:
-            await self.end_onsite_phase(interrupted=True, failure_reason="IO 通信中断")
+            affected_cycle_id = cycle.cycle_id
+            await self.end_onsite_phase(interrupted=True, failure_reason="IO 通信中断", failure_event_required=False)
 
         # 标记现场等待复位。
         self.waiting_cycle_reset = True
         if cycle is None:
             self.pending_reset_cycle_id = None
+        return affected_cycle_id
 
     async def handle_capture_completed(
         self,
@@ -1086,7 +1096,24 @@ class MachineRuntime:
                 )
 
             # 本轮没有采到图片时，按周期失败处理。
-            await self.handle_cycle_failure(cycle, "本轮未采集到图像")
+            capture_stats = capture_result.statistics
+            stop_reason_labels = {
+                "capture_timeout": "采集超时",
+                "external_close": "现场关闭",
+                "qualified_frame_count": "已达合格帧数",
+                "frame_processing_failed": "图片处理失败",
+            }
+            stop_reason = capture_stats.get("stop_reason")
+            capture_details = [f"接收帧数：{capture_stats.get('received_frame_count', 0)}"]
+            if "abnormal_image_count" in capture_stats:
+                capture_details.append(f"异常帧数：{capture_stats['abnormal_image_count']}")
+            if "capture_timeout_ms" in capture_stats:
+                capture_details.append(f"采集超时阈值：{capture_stats['capture_timeout_ms']} ms")
+            if "capture_duration_seconds" in capture_stats:
+                capture_details.append(f"采集耗时：{capture_stats['capture_duration_seconds']:.3f} 秒")
+            if stop_reason:
+                capture_details.append(f"停止原因：{stop_reason_labels.get(stop_reason, stop_reason)}")
+            await self.handle_cycle_failure(cycle, "本轮未采集到图像", event=event, detail="；".join(capture_details))
             return
 
         # 通知界面图像采集完成。
@@ -1150,12 +1177,15 @@ class MachineRuntime:
 
         # 拍摄参数设置失败时只结束本轮。
         if event.event_type == EventType.CAPTURE_SETTINGS_FAILED:
-            await self.handle_cycle_failure(cycle, event.payload, traceback_text=event.traceback_text)
+            await self.handle_cycle_failure(cycle, event.payload, event=event, traceback_text=event.traceback_text)
             return
 
         # 标记机器故障，并结束仍在运行的当前周期。
         await self.handle_machine_failure(
-            cycle, "相机采集失败", traceback_text=event.traceback_text
+            cycle,
+            f"相机采集失败：{summarize_log_reason(event.payload)}",
+            event=event,
+            traceback_text=event.traceback_text,
         )
 
     def handle_ocr_completed(self, cycle: Cycle, event: RuntimeEvent) -> bool:
@@ -1252,6 +1282,7 @@ class MachineRuntime:
         cycle: Cycle,
         failure_reason: str,
         *,
+        event: RuntimeEvent | None = None,
         traceback_text: str | None = None,
     ) -> None:
         """记录机器故障，并结束仍在运行的当前周期。
@@ -1259,6 +1290,7 @@ class MachineRuntime:
         Args:
             cycle: 发生设备故障的当前周期。
             failure_reason: 本机设备故障原因。
+            event: 载有底层故障原文的相机事件。
             traceback_text: 本机故障现场的真实异常堆栈。
 
         Returns:
@@ -1280,12 +1312,28 @@ class MachineRuntime:
             summarize_log_reason(failure_reason),
         )
 
-        # 当前周期已经结束时，不再重复处理失败。
+        # 已经收尾的周期只登记设备故障。
+        detail = f"相机序列号：{cycle.camera_serial}；失败原因：{event.payload}" if event else failure_reason
         if cycle.state != CycleState.RUNNING:
+            await run_blocking_operation(
+                self.database.save_abnormal_event,
+                failure_reason,
+                machine_id=cycle.machine_id,
+                event_type=event.event_type if event else None,
+                event_id=event.event_id if event else None,
+                detail=detail,
+                traceback_text=traceback_text,
+            )
             return
 
         # 当前周期仍在运行时，按周期失败流程清理。
-        await self.handle_cycle_failure(cycle, failure_reason, traceback_text=traceback_text)
+        await self.handle_cycle_failure(
+            cycle,
+            failure_reason,
+            event=event,
+            detail=detail,
+            traceback_text=traceback_text,
+        )
 
     def bind_ocr_failure(self, error: OcrProcessError) -> Cycle | None:
         """为仍在运行的原周期保存 OCR 进程故障。
@@ -1324,6 +1372,9 @@ class MachineRuntime:
         failure_reason: str,
         *,
         system_error: Exception | None = None,
+        failure_event_required: bool = True,
+        event: RuntimeEvent | None = None,
+        detail: str | None = None,
         traceback_text: str | None = None,
     ) -> None:
         """停止失败周期的后台处理并安排保存异常记录。
@@ -1332,6 +1383,9 @@ class MachineRuntime:
             cycle: 处理失败、中断或保存失败的当前周期。
             failure_reason: 本轮失败的原因描述。
             system_error: 已发生的系统级异常，失败记录保存结束后优先上报。
+            failure_event_required: 系统已统一记录中断时为 False。
+            event: 触发本次失败的原始事件。
+            detail: 可直接用于排查的现场参数。
             traceback_text: 本轮失败现场的真实异常堆栈，不参与故障升级。
 
         Returns:
@@ -1401,22 +1455,37 @@ class MachineRuntime:
 
         # 将与主要失败原因不同的周期错误整理为补充文本。
         additional_errors = [
-            error for error in dict.fromkeys(cycle.errors) if error != failure_reason
+            error for error in dict.fromkeys(cycle.errors)
+            if error != failure_reason and (not detail or error not in detail)
         ]
-        detail = "；".join(additional_errors) or None
+        if detail:
+            additional_errors.insert(0, detail)
 
-        # 在后台保存失败记录，保存结束前保留当前周期。
-        cycle_context.failure_audit_task = asyncio.create_task(
-            run_blocking_operation(
-                self.database.save_abnormal_event,
-                failure_reason,
-                create_time=create_time,
-                machine_id=cycle.machine_id,
-                cycle_id=cycle.cycle_id,
-                detail=detail,
-                traceback_text=traceback_text,
+        # 为超时附上配置阈值和本轮现场耗时。
+        if cycle.ocr_state == OCRState.TIMED_OUT or failure_reason == "周期超时":
+            is_ocr_timeout = cycle.ocr_state == OCRState.TIMED_OUT
+            timeout_ms = self.config.ocr_result_timeout_ms if is_ocr_timeout else self.config.max_cycle_open_ms
+            cycle_elapsed_ms = (time.monotonic() - cycle.capture_start_time) * 1000
+            timeout_stage = "OCR" if is_ocr_timeout else "周期"
+            additional_errors.append(f"{timeout_stage}超时阈值：{timeout_ms} ms；周期已耗时：{cycle_elapsed_ms:.0f} ms")
+            if "received_frame_count" in cycle.capture_summary:
+                additional_errors.append(f"已接收帧数：{cycle.capture_summary['received_frame_count']}")
+
+        # 普通失败登记到本机，IO 中断由系统统一登记。
+        if failure_event_required or cycle_context.ocr_failure is not None:
+            cycle_context.failure_audit_task = asyncio.create_task(
+                run_blocking_operation(
+                    self.database.save_abnormal_event,
+                    failure_reason,
+                    create_time=create_time,
+                    machine_id=cycle.machine_id,
+                    cycle_id=cycle.cycle_id,
+                    event_type=event.event_type if event else None,
+                    event_id=event.event_id if event else None,
+                    detail="；".join(additional_errors) or None,
+                    traceback_text=traceback_text,
+                )
             )
-        )
 
         # 停止本轮相机采集；停止异常或取消时仍回收失败记录任务。
         try:
@@ -1426,11 +1495,13 @@ class MachineRuntime:
                 )
         finally:
             # 相机停止流程返回后，再允许保存回调释放当前周期或上报故障。
-            cycle_context.failure_audit_task.add_done_callback(
-                lambda task: self.handle_failure_audit_finished(
-                    task, cycle, system_error
+            if cycle_context.failure_audit_task is not None:
+                cycle_context.failure_audit_task.add_done_callback(
+                    lambda task: self.handle_failure_audit_finished(task, cycle, system_error)
                 )
-            )
+            else:
+                self.release_finished_cycle(cycle.cycle_id)
+                self.state_changed.set()
 
     def handle_failure_audit_finished(
         self,
@@ -1689,6 +1760,7 @@ class MachineRuntime:
         reason: str,
         event: RuntimeEvent | None,
         *,
+        detail: str | None = None,
         capacity: int | None = None,
         occupied: int | None = None,
     ) -> None:
@@ -1697,6 +1769,7 @@ class MachineRuntime:
         Args:
             reason: 本次启动未采集的明确原因。
             event: 原始 START 事件，直接调用启动方法时可为空。
+            detail: 拒收时的设备信息。
             capacity: 容量拒收时的最大后台周期数量。
             occupied: 容量拒收时已占用的后台周期数量。
 
@@ -1716,6 +1789,7 @@ class MachineRuntime:
                 machine_id=self.machine_config.machine_id,
                 event_type=EventType.MACHINE_STARTED,
                 event_id=event.event_id if event is not None else None,
+                detail=detail,
                 capacity=capacity,
                 occupied=occupied,
             )
@@ -2291,11 +2365,12 @@ class MachineRuntime:
         # 按收到的顺序保存本轮频率读数。
         cycle.measurement_frequencies.append(event.payload)
 
-    async def try_finalize_cycle_result(self, cycle: Cycle) -> None:
+    async def try_finalize_cycle_result(self, cycle: Cycle, event: RuntimeEvent | None = None) -> None:
         """检查本轮周期是否完成，条件满足后启动结果保存任务。
 
         Args:
             cycle: 待检查完成条件的本轮周期档案。
+            event: 本次触发检查的现场事件。
 
         Returns:
             返回示例：
@@ -2321,7 +2396,12 @@ class MachineRuntime:
                 "OCR 识别超时" if cycle.ocr_state == OCRState.TIMED_OUT
                 else "OCR 识别执行失败"
             )
-            await self.handle_cycle_failure(cycle, failure_reason, traceback_text=cycle_context.failure_traceback_text)
+            await self.handle_cycle_failure(
+                cycle,
+                failure_reason,
+                event=event,
+                traceback_text=cycle_context.failure_traceback_text,
+            )
             return
 
         # 关闭信号和 OCR 结果没有同时到齐时，继续等待。

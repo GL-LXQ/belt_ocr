@@ -329,20 +329,26 @@ class Database:
             )
 
         # 使用业务确认异常的时间生成可搜索的定位日志。
-        if logger.isEnabledFor(logging.INFO):
-            record = logger.makeRecord(
-                logger.name,
-                logging.INFO,
-                __file__,
-                0,
-                "异常事件已记录 abnormal_event_id=%s machine_id=%s cycle_id=%s，原因：%s",
-                (abnormal_event_id, machine_id, cycle_id, summarize_log_reason(reason)),
-                None,
-                func="save_abnormal_event",
-            )
-            record.created = create_time
-            record.msecs = (create_time - int(create_time)) * 1000
-            logger.handle(record)
+        log_record = logger.makeRecord(
+            logger.name,
+            logging.INFO,
+            __file__,
+            0,
+            "异常事件已记录 abnormal_event_id=%s，原因：%s",
+            (abnormal_event_id, summarize_log_reason(reason)),
+            None,
+            func="save_abnormal_event",
+            extra={
+                "abnormal_event_id": abnormal_event_id,
+                "machine_id": machine_id or None,
+                "cycle_id": cycle_id,
+                "event_detail": detail,
+                "traceback_text": traceback_text,
+            },
+        )
+        log_record.created = create_time
+        log_record.msecs = (create_time - int(create_time)) * 1000
+        logger.handle(log_record)
         return abnormal_event_id
 
     def set_abnormal_event_handling(

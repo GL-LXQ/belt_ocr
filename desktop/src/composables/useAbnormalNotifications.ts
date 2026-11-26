@@ -34,7 +34,8 @@ export function useAbnormalNotifications() {
     if (!result) return
 
     // 首次成功查询建立全库历史基线，后续只提醒数据库确认的新待处理记录。
-    if (notifiedEventId !== null && result.has_new_pending_events) visible.value = true
+    if (result.total === 0) visible.value = false
+    else if (notifiedEventId !== null && result.has_new_pending_events) visible.value = true
     notifiedEventId = result.latest_event_id
   }
 

@@ -275,12 +275,17 @@ fn resolve_abnormal_event_log(
         return Err("日志日期无效。".into());
     }
 
-    // 按日期生成文件名并确认日志已存在。
-    let log_path = log_directory.join(format!("{log_date}.log"));
-    if !log_path.is_file() {
+    // 优先打开当日详细日志，缺失时打开摘要。
+    let log_filename = format!("{log_date}.log");
+    let debug_log_path = log_directory.join("debug").join(&log_filename);
+    if debug_log_path.is_file() {
+        return Ok(debug_log_path);
+    }
+    let summary_log_path = log_directory.join(log_filename);
+    if !summary_log_path.is_file() {
         return Err("该异常事件对应的日志文件不存在。".into());
     }
-    Ok(log_path)
+    Ok(summary_log_path)
 }
 
 /// 根据异常记录日期打开正式日志文件。
@@ -513,6 +518,15 @@ mod abnormal_event_log_tests {
                 expected_path
             );
         }
+
+        // 同时存在两种日志时打开详细文件。
+        let debug_log_path = directory.join("debug").join("2026-10-05.log");
+        std::fs::create_dir_all(debug_log_path.parent().unwrap()).unwrap();
+        std::fs::write(&debug_log_path, "完整堆栈").unwrap();
+        assert_eq!(
+            resolve_abnormal_event_log(&directory, "2026-10-05").unwrap(),
+            debug_log_path
+        );
 
         // 仅删除本次测试创建的临时目录。
         std::fs::remove_dir_all(directory).unwrap();

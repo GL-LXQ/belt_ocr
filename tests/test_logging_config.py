@@ -701,3 +701,33 @@ def test_pymodbus_warning_level_preserves_business_logs_and_handler_reuse(
         assert console_output.count(f"业务消息 {logger_name} DEBUG") == int(
             log_level == "DEBUG"
         )
+
+
+@pytest.mark.parametrize("level", ["INFO", "ERROR"])
+def test_event_diagnostic_logging(isolated_root_logger, tmp_path, monkeypatch, level):
+    from src.config_util import AppConfig
+    from src.database import Database, initialize_database_schema
+
+    monkeypatch.delenv("BELTVISION_LOG_DEBUG", raising=False)
+    database = Database(AppConfig(tmp_path / "test.db", tmp_path / "evidence", tmp_path / "sdk"))
+    initialize_database_schema(database.config.database_path)
+    directory = tmp_path / "log"
+    cycle_id = "abc12345-rest-of-cycle"
+    stack = "Traceback (most recent call last):\n  SDK 调用点\nOSError: 设备断开"
+    configure_runtime_logging(directory, log_level=level)
+    try:
+        system_id = database.save_abnormal_event("系统故障")
+        cycle_event = database.save_abnormal_event("取帧失败", machine_id="8", cycle_id=cycle_id, traceback_text=stack)
+    finally:
+        close_runtime_logging(directory)
+
+    # 详细日志即使未开启普通调试也保留两种定位标识及完整堆栈。
+    diagnostic = next((directory / "debug").glob("*.log")).read_text(encoding="utf-8")
+    assert f"abnormal_event_id={system_id}" in diagnostic and f"abnormal_event_id={cycle_event}" in diagnostic
+    assert f"cycle_id={cycle_id}" in diagnostic and stack in diagnostic
+    assert "周期None" not in diagnostic and "machine_id= " not in diagnostic
+    if level == "INFO":
+        summary = next(directory.glob("*.log")).read_text(encoding="utf-8")
+        assert f"cycle_id={cycle_id}" in summary
+        system_line = next(line for line in summary.splitlines() if f"abnormal_event_id={system_id}" in line)
+        assert "【系统】" in system_line and "machine_id=" not in system_line and "周期None" not in system_line

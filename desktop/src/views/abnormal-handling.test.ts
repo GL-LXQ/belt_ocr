@@ -1,9 +1,10 @@
 import { findSelect, updateFilter } from '../testControls'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { defineComponent, nextTick } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { configureApi } from '../lib/api'
+import { abnormalEventsHandlingChange } from '../composables/useAbnormalNotifications'
 import { formatDate } from '../lib/format'
 import {
   AbnormalHandlingStatus,
@@ -14,8 +15,8 @@ import {
 import AbnormalView from './AbnormalView.vue'
 
 // 使用可控制完成时机的桌面命令替身。
-const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }))
-vi.mock('@tauri-apps/api/core', () => ({ invoke }))
+const { invoke, isTauri } = vi.hoisted(() => ({ invoke: vi.fn(), isTauri: vi.fn() }))
+vi.mock('@tauri-apps/api/core', () => ({ invoke, isTauri }))
 
 // 保留详情内容与关闭事件，替换浮层挂载容器。
 const DialogHarness = defineComponent({
@@ -210,6 +211,7 @@ async function selectHandling(wrapper: VueWrapper, eventId = 31) {
 
 beforeEach(() => {
   invoke.mockReset().mockResolvedValue(undefined)
+  isTauri.mockReturnValue(true)
   configureApi('http://127.0.0.1:8765')
   requests.length = 0
   serverEvents = [{ ...pendingEvent }]
@@ -218,6 +220,8 @@ beforeEach(() => {
     if (url.pathname === '/api/v1/machines') return createResponse({ machines: [machine] })
     if (url.pathname === '/api/v1/abnormal-events/machines')
       return createResponse({ machine_ids: ['1', '2'] })
+
+    if (url.pathname.endsWith('/log-context')) return createResponse({ status: 'missing', message: '当日日志已过期或不存在。' })
 
     // 按服务端状态执行处理与取消处理。
     const handlingMatch = url.pathname.match(/\/abnormal-events\/(\d+)\/handling$/)
@@ -416,17 +420,18 @@ describe('异常事件人工处理', () => {
 
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
     await flushPromises()
-    let timeLabel = wrapper
+    const singleLabels = wrapper
       .get('[role="dialog"]')
       .findAll('.el-descriptions__label')
-      .find((label) => label.text() === '更新时间')!
-    expect(timeLabel.element.nextElementSibling?.textContent?.trim()).toBe(
-      formatDate(pendingEvent.update_time),
-    )
+      .map((label) => label.text())
+    expect(singleLabels).toContain('记录时间')
+    expect(singleLabels).not.toContain('更新时间')
+    expect(singleLabels).not.toContain('最近发生')
+    expect(wrapper.find('tbody .recent-occurrence').exists()).toBe(false)
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
     await wrapper.get('[aria-label="查看异常事件 32"]').trigger('click')
     await flushPromises()
-    timeLabel = wrapper
+    const timeLabel = wrapper
       .get('[role="dialog"]')
       .findAll('.el-descriptions__label')
       .find((label) => label.text() === '更新时间')!
@@ -620,13 +625,11 @@ describe('异常事件人工处理', () => {
     expect(
       wrapper.get('[role="dialog"] [aria-label="标记异常事件 31 为已处理"]').attributes('disabled'),
     ).toBeUndefined()
-    const timeLabel = wrapper
+    const labels = wrapper
       .get('[role="dialog"]')
       .findAll('.el-descriptions__label')
-      .find((label) => label.text() === '更新时间')!
-    expect(timeLabel.element.nextElementSibling?.textContent?.trim()).toBe(
-      formatDate(pendingEvent.update_time),
-    )
+      .map((label) => label.text())
+    expect(labels).not.toContain('更新时间')
     respond = defaultRespond
     await wrapper.get('[role="dialog"] [aria-label="标记异常事件 31 为已处理"]').trigger('click')
     await flushPromises()
@@ -900,4 +903,206 @@ describe('异常事件人工处理', () => {
       wrapper.get('[aria-label="更改异常事件 31 的处理状态"]').attributes('disabled'),
     ).toBeUndefined()
   })
+})
+
+describe('异常事件排查和清场', () => {
+  it('展示合并次数和零值，复制完整排查信息，桌面打开最近一次发生日期的日志', async () => {
+    const latestDate = new Date(2026, 10, 4, 9, 15)
+    serverEvents[0] = {
+      ...pendingEvent,
+      event_id: 'source-31',
+      occurrence_count: 3,
+      last_occurred_time: latestDate.toISOString(),
+      update_time: latestDate.getTime() / 1000,
+      frequency_meter_serial: 'FREQ-9',
+      frequency_value_hz: 0,
+      capacity: 8,
+      occupied: 0,
+    }
+    const logText = '2026-11-04 09:15:00 ERROR abnormal_event_id=31\n' + pendingEvent.traceback_text
+    const defaultResponder = respond
+    respond = (url, options) => url.pathname.endsWith('/log-context')
+      ? createResponse({ status: 'available', file: 'debug/2026-11-04.log', text: logText, matched_by: 'abnormal_event_id' })
+      : defaultResponder(url, options)
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    onTestFinished(() => {
+      if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard)
+      else Reflect.deleteProperty(navigator, 'clipboard')
+    })
+
+    const { wrapper } = await mountPage()
+    expect(wrapper.get('.occurrence-count').text()).toBe('3 次')
+    expect(wrapper.get('tbody .recent-occurrence').text()).toBe('最近 11/04 09:15')
+    await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.get('[role="dialog"]')
+    expect(dialog.text()).toContain('FREQ-9')
+    expect(dialog.text()).toContain('0 Hz')
+    expect(dialog.text()).toContain(formatDate(latestDate.toISOString()))
+    expect(dialog.text()).toContain('IO 通信中断 (IOInterrupted)')
+    expect(dialog.text()).not.toContain('更新时间')
+    expect(dialog.find('mark').exists()).toBe(false)
+    expect(dialog.get('pre[tabindex]').element.textContent).toBe(logText)
+
+    // 整份文本包含定位字段、现场读数和一份原始堆栈。
+    await dialog.findAll('button').find((button) => button.text() === '一键复制排查信息')!.trigger('click')
+    await flushPromises()
+    const copiedText = writeText.mock.calls[0][0]
+    for (const field of ['异常编号：31', 'session-31', 'source-31', '累计次数：3', '队列占用：0', '队列容量：8',
+      '频率值：0 Hz', 'FREQ-9', RuntimeEventType.IO_INTERRUPTED, logText.trimEnd()]) {
+      expect(copiedText).toContain(field)
+    }
+    expect(copiedText.match(/Traceback:/g)).toHaveLength(1)
+    expect(copiedText).toContain('事件类型：IO 通信中断 (IOInterrupted)')
+
+    // 浏览器保留片段和复制操作，桌面命令只在桌面环境执行。
+    const openLogButton = dialog.findAll('button').find((button) => button.text() === '打开相关日志')!
+    await openLogButton.trigger('click')
+    await flushPromises()
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('open_abnormal_event_log', { logDate: '2026-11-04' })
+    isTauri.mockReturnValue(false)
+    await openLogButton.trigger('click')
+    expect(invoke).toHaveBeenCalledTimes(1)
+    expect(dialog.text()).toContain('浏览器内可查看或复制关联日志')
+  })
+
+  it('日志加载后只高亮服务端命中的那一次，并在日志框内留出三行上文', async () => {
+    const previous = '07:59 设备离线 abnormal_event_id=31'
+    const anchor = '08:00 设备仍离线 abnormal_event_id=31'
+    const context = [previous, ...Array(39).fill('等待复位'), anchor, 'RuntimeError: <设备离线>', ''].join('\r\n')
+    const pending = createDeferredResponse()
+    const defaultResponder = respond
+    respond = (url, options) => url.pathname.endsWith('/log-context') ? pending.promise : defaultResponder(url, options)
+
+    // 为测试页面提供行高和命中行的纵向位置。
+    const style = document.createElement('style')
+    style.textContent = 'pre[aria-label="关联日志片段"] { line-height: 20px }'
+    document.head.appendChild(style)
+    const offset = vi.spyOn(HTMLElement.prototype, 'offsetTop', 'get').mockReturnValue(820)
+    onTestFinished(() => {
+      offset.mockRestore()
+      style.remove()
+    })
+
+    const { wrapper } = await mountPage('/abnormal?event_id=31')
+    const dialog = wrapper.get('[role="dialog"]')
+    expect(dialog.text()).toContain('正在读取日志片段')
+    pending.resolve(createResponse({ status: 'available', matched_by: 'abnormal_event_id', match_line: 41, text: context }))
+    await flushPromises()
+
+    const panel = dialog.get('pre[aria-label="关联日志片段"]')
+    expect(panel.get('mark').element.textContent).toBe(anchor + '\r\n')
+    expect(panel.element.textContent).toBe(context)
+    expect(panel.element.scrollTop).toBe(760)
+    expect(dialog.element.scrollTop).toBe(0)
+  })
+
+  it('日志读取失败可以重试，日志缺失时展示过期提示', async () => {
+    const defaultResponder = respond
+    let firstRequestFailed = false
+    respond = (url, options) => {
+      if (url.pathname.endsWith('/log-context') && !firstRequestFailed) {
+        firstRequestFailed = true
+        return createFailure('磁盘读取错误')
+      }
+      return defaultResponder(url, options)
+    }
+    const { wrapper } = await mountPage('/abnormal?event_id=31')
+    const dialog = wrapper.get('[role="dialog"]')
+    expect(dialog.text()).toContain('日志加载失败')
+    expect(dialog.text()).toContain('磁盘读取错误')
+    await dialog.findAll('button').find((button) => button.text() === '重试')!.trigger('click')
+    await flushPromises()
+    expect(dialog.text()).toContain('当日日志已过期或不存在')
+    expect(dialog.text()).not.toContain('日志加载失败')
+  })
+
+  it('勾选待处理记录并二次确认，按实际更新数反馈并刷新铃铛', async () => {
+    serverEvents.push({ ...otherEvent, handling_status: AbnormalHandlingStatus.HANDLED })
+    const defaultResponder = respond
+    respond = (url, options) => {
+      if (url.pathname.endsWith('/abnormal-events/handling')) {
+        serverEvents[0] = { ...handledEvent }
+        return createResponse({ updated_count: 1 })
+      }
+      return defaultResponder(url, options)
+    }
+    const originalRevision = abnormalEventsHandlingChange.value
+    const { wrapper } = await mountPage()
+    const checkboxes = wrapper.findAll('tbody input[type="checkbox"]')
+    expect(checkboxes[1].attributes('disabled')).toBeDefined()
+    await checkboxes[0].setValue(true)
+    const batchButton = wrapper.findAll('button').find((button) => button.text().startsWith('勾选项标为已处理'))!
+    await batchButton.trigger('click')
+    expect(wrapper.get('[role="dialog"]').text()).toContain('勾选的 1 条待处理事件')
+    await wrapper.get('[role="dialog"]').findAll('button').find((button) => button.text() === '取消')!.trigger('click')
+    expect(handlingRequests()).toHaveLength(0)
+
+    await batchButton.trigger('click')
+    await wrapper.get('[role="dialog"]').findAll('button').find((button) => button.text() === '确认标为已处理')!.trigger('click')
+    await flushPromises()
+    expect(JSON.parse(String(handlingRequests()[0].options.body))).toEqual({ abnormal_event_ids: [31] })
+    expect(wrapper.text()).toContain('已将 1 条异常标记为已处理')
+    expect(abnormalEventsHandlingChange.value).toBe(originalRevision + 1)
+    expect(wrapper.get('tbody input[type="checkbox"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('关键词查询后按已应用条件处理全部分页，未提交的输入不参与清场', async () => {
+    const defaultResponder = respond
+    respond = (url, options) => url.pathname.endsWith('/abnormal-events/handling')
+      ? createResponse({ updated_count: 25 })
+      : defaultResponder(url, options)
+    const { wrapper } = await mountPage()
+    const keywordInput = wrapper.get('input[aria-label="关键词 / 周期号"]')
+    await keywordInput.setValue(' session-31 ')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(listRequests().at(-1)!.url.searchParams.get('keyword')).toBe('session-31')
+    await keywordInput.setValue('未应用的机台')
+    await wrapper.findAll('button').find((button) => button.text() === '全部标为已处理')!.trigger('click')
+    const dialog = wrapper.get('[role="dialog"]')
+    expect(dialog.text()).toContain('范围包含全部分页')
+    expect(handlingRequests()).toHaveLength(0)
+    await dialog.findAll('button').find((button) => button.text() === '确认标为已处理')!.trigger('click')
+    await flushPromises()
+    expect(JSON.parse(String(handlingRequests()[0].options.body))).toEqual({ filters: { keyword: 'session-31' } })
+    expect(wrapper.text()).toContain('已将 25 条异常标记为已处理')
+    expect(listRequests().at(-1)!.url.searchParams.get('keyword')).toBe('session-31')
+  })
+})
+
+it.each(['刷新', '筛选', '翻页'])('%s失败且保留旧记录时，复选框和勾选数量同步清空', async (operation) => {
+  const pendingPage = createDeferredResponse()
+  const defaultResponder = respond
+  let delayQuery = false
+  respond = (url, options) => {
+    if (url.pathname !== '/api/v1/abnormal-events') return defaultResponder(url, options)
+    return delayQuery ? pendingPage.promise : createEventPage([pendingEvent], 1, 25)
+  }
+  const { wrapper } = await mountPage()
+  const rowCheckbox = wrapper.get<HTMLInputElement>('tbody input[type="checkbox"]')
+  const batchButton = wrapper.findAll('button').find((button) => button.text().startsWith('勾选项标为已处理'))!
+  await rowCheckbox.setValue(true)
+  expect(rowCheckbox.element.checked).toBe(true)
+  expect(batchButton.text()).toContain('（1）')
+
+  // 在新请求尚未返回时清除勾选，失败后仍显示原列表。
+  delayQuery = true
+  if (operation === '翻页') {
+    await wrapper.get('[aria-label="下一页"]').trigger('click')
+  } else {
+    if (operation === '筛选') await wrapper.get('input[aria-label="关键词 / 周期号"]').setValue('新条件')
+    await wrapper.get('form').trigger('submit')
+  }
+  expect(rowCheckbox.element.checked).toBe(false)
+  expect(batchButton.text()).toBe('勾选项标为已处理')
+  pendingPage.resolve(createFailure('列表读取失败'))
+  await flushPromises()
+  expect(wrapper.get('.record-update-error').text()).toContain('列表读取失败')
+  expect(wrapper.get('tbody').text()).toContain(pendingEvent.reason)
+  expect(wrapper.get<HTMLInputElement>('tbody input[type="checkbox"]').element.checked).toBe(false)
+  expect(wrapper.get<HTMLInputElement>('thead input[type="checkbox"]').element.checked).toBe(false)
+  expect(batchButton.attributes('disabled')).toBeDefined()
 })

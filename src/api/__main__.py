@@ -28,7 +28,7 @@ import uvicorn
 
 from src.api.app import create_app
 from src.config_util import read_log_level
-from src.logging_config import configure_runtime_logging, report_log_io_error
+from src.logging_config import configure_runtime_logging, get_runtime_log_directory, report_log_io_error
 
 
 class DesktopServer(uvicorn.Server):
@@ -248,7 +248,7 @@ def main() -> int:
     previous_timing_level = timing_logger.level
     previous_timing_propagation = timing_logger.propagate
     # 接入桌面指定目录或源码项目默认目录的正式运行日志。
-    log_directory = Path(os.environ.get("BELTVISION_LOG_DIRECTORY") or SOURCE_DIRECTORY.parent / "log")
+    log_directory = get_runtime_log_directory()
     try:
         # 读取桌面启动消息或开发启动参数，确定配置目录。
         if arguments.desktop:

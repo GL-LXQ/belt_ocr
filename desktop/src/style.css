@@ -901,12 +901,23 @@ code,
   min-width: 92px;
   max-width: 148px;
 }
-.mist-inline-item .el-select__wrapper {
+.mist-inline-item .el-select__wrapper,
+.abnormal-filters .mist-inline-item .el-input__wrapper {
   min-height: 30px;
   height: 30px;
   padding: 0 2px;
   background: transparent;
   box-shadow: none;
+}
+.abnormal-filters .mist-inline-item .el-input {
+  --el-input-height: 30px;
+}
+.abnormal-filters .mist-inline-item .el-input__wrapper {
+  border: 0;
+  border-radius: 0;
+}
+.abnormal-filters .mist-inline-item:has(.el-input__inner:focus-visible) {
+  border-color: var(--el-color-primary);
 }
 .mist-inline-item .el-select__wrapper:hover,
 .mist-inline-item .el-select__wrapper.is-focused {
@@ -1137,6 +1148,10 @@ code,
   line-height: 1.8;
   color: var(--muted);
   white-space: pre-line;
+}
+.abnormal-detail-identifiers .abnormal-detail-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .dialog-heading {
   display: flex;

@@ -407,7 +407,7 @@ async def test_camera_connections_save_one_pending_event_per_failed_machine(
             assert event["reason"] == "相机连接失败"
             assert event["cycle_id"] is None and event["event_type"] is None
             assert event["handling_status"] == "pending"
-            assert f"相机序列号：{camera_serial}" in event["detail"]
+            assert f"机台号：{event['machine_id']}；相机序列号：{camera_serial}" in event["detail"]
             assert f"未找到相机：{camera_serial}" in event["detail"]
 
         # 部分相机失败仍进入后续阶段，每台相机保留独立连接结果。
@@ -447,6 +447,8 @@ async def test_all_camera_failures_only_save_system_startup_event(
     events = runtime.database.abnormal_event_repo.list_events()
     assert len(events) == 1
     assert events[0]["reason"] == "所有启用机器的相机均连接失败"
+    for number in range(1, 5):
+        assert f"机台号：{number}；相机序列号：CAM{number}；失败原因：未找到相机：CAM{number}" in events[0]["detail"]
     assert events[0]["machine_id"] == "" and events[0]["cycle_id"] is None
     assert runtime.database.anchor_connection is None
 
@@ -568,10 +570,11 @@ async def test_camera_history_and_state_survive_handling_snapshots_and_restart(
         # 连接失败期间的 START 仍独立保存原有漏采记录。
         await runtime.handle_start("2")
         await asyncio.gather(*tuple(runtime.machines["2"].background_audit_tasks))
-        pending_events = service.list_events(
-            handling_status=AbnormalHandlingStatus.PENDING, page=1
-        )
-        assert pending_events["events"][0]["reason"] == "相机不可用，本次启动未采集"
+        pending_events = service.list_events(handling_status=AbnormalHandlingStatus.PENDING, keyword="CAM2", page=1)
+        assert pending_events["total"] == 1
+        rejected = pending_events["events"][0]
+        assert rejected["reason"] == "相机不可用，本次启动未采集"
+        assert rejected["detail"] == "相机序列号：CAM2" and rejected["cycle_id"] is None
         await runtime.stop()
 
         # 下一次启动恢复相机连接，已处理的历史异常继续保留。

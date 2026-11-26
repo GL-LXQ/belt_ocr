@@ -308,3 +308,33 @@ describe('待处理异常同步', () => {
     expect(notifications.total.value).toBe(1)
   })
 })
+
+it('累计同一编号只刷新次数，清场后铃铛收起，复发的新编号再次提醒', async () => {
+  const notifications = startNotifications()
+  await flushPromises()
+  vi.mocked(api).mockResolvedValue(createPage(6, true, [6]))
+  publishChange(10, 6)
+  await flushPromises()
+  expect(notifications.visible.value).toBe(true)
+
+  // 同一事件再次发生时，已收起的提醒不重新弹出。
+  notifications.visible.value = false
+  const repeated = { ...createPage(6, false, [6]), events: [{ ...createEvent(6), occurrence_count: 2 }] }
+  vi.mocked(api).mockResolvedValue(repeated)
+  publishChange(11, 6)
+  await flushPromises()
+  expect(notifications.events.value[0].occurrence_count).toBe(2)
+  expect(notifications.visible.value).toBe(false)
+
+  // 清场时收起已展开的面板，后续新故障重新触发提醒。
+  notifications.visible.value = true
+  vi.mocked(api).mockResolvedValue(createPage(6, false, []))
+  abnormalEventsHandlingChange.value++
+  await flushPromises()
+  expect(notifications.total.value).toBe(0)
+  expect(notifications.visible.value).toBe(false)
+  vi.mocked(api).mockResolvedValue(createPage(7, true, [7]))
+  publishChange(12, 7)
+  await flushPromises()
+  expect(notifications.visible.value).toBe(true)
+})

@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import { formatCategorizedLines, formatOcrDetailText, formatOcrResultText } from './format'
+import { formatCategorizedLines, formatEventType, formatOcrDetailText, formatOcrResultText } from './format'
+import { RuntimeEventType } from './types'
+
+describe('异常事件类型', () => {
+  it('已知类型显示中文和原始标识，旧设备的未知类型保留原文', () => {
+    expect(formatEventType(RuntimeEventType.CAPTURE_FAILED)).toBe('相机采集失败 (CaptureFailed)')
+    expect(formatEventType(RuntimeEventType.CAPTURE_SETTINGS_FAILED)).toBe('拍摄参数设置失败 (CaptureSettingsFailed)')
+    expect(formatEventType('LegacyEvent' as RuntimeEventType)).toBe('LegacyEvent')
+  })
+})
 
 describe('周期详情 OCR 缺失提示', () => {
   it('补齐缺失类别，同类多条保留顺序，不修改原数据', () => {

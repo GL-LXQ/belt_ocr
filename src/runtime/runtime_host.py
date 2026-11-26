@@ -157,7 +157,7 @@ class RuntimeHost:
         """将已提交的异常变更投递到 API 事件循环，不等待状态发布。
 
         Args:
-            abnormal_event_id: 新增记录编号；人工处理状态变化时为 None。
+            abnormal_event_id: 新增记录的编号，累计次数或变更处理状态时为 None。
 
         Returns:
             None  # 保存线程完成投递，不等待 SSE 客户端

@@ -3,11 +3,14 @@
 import time as system_time
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
 
 from src.database import Database
 from src.enums import AbnormalHandlingStatus
 from src.exceptions import NotFoundError, ValidationError
+from src.logging_config import get_runtime_log_directory
 from src.repo.abnormal_event_repo import AbnormalEventRepo
+from src.service.event_log_context import read_event_log_context
 
 
 class AbnormalEventService:
@@ -17,12 +20,14 @@ class AbnormalEventService:
         self,
         abnormal_event_repo: AbnormalEventRepo,
         database_provider: Callable[[], Database | None] | None = None,
+        log_directory: Path | None = None,
     ) -> None:
         """保存异常事件表访问对象。
 
         Args:
             abnormal_event_repo: 读取异常事件表的 Repo。
             database_provider: 返回当前运行数据库对象的可选函数。
+            log_directory: 日志根目录，省略时使用桌面后端的运行日志目录。
 
         Returns:
             返回示例：
@@ -30,6 +35,7 @@ class AbnormalEventService:
         """
         self.abnormal_event_repo = abnormal_event_repo
         self.database_provider = database_provider
+        self.log_directory = log_directory or get_runtime_log_directory()
 
     def list_machine_ids(self) -> dict[str, list[str]]:
         """读取异常事件关联的机器编号。
@@ -56,15 +62,17 @@ class AbnormalEventService:
         *,
         handling_status: AbnormalHandlingStatus | None = None,
         system_only: bool = False,
+        keyword: str | None = None,
         page: int | None = None,
         page_size: int = 20,
         after_event_id: int | None = None,
     ) -> dict:
-        """按机器、周期和本地日期查询结构化异常列表。
+        """按机器、周期和首次或最近发生的本地日期查询异常列表。
 
         Args:
             machine_id: 指定机器编号，None 表示全部机器。
             cycle_id: 完整周期编号，None 表示全部周期。
+            keyword: 原因、详情和现场编号的模糊检索词。
             start_date: 可选的本地记录开始日期。
             end_date: 可选的本地记录结束日期，包含整天。
             handling_status: pending 表示待处理，handled 表示已处理，None 表示全部。
@@ -94,58 +102,26 @@ class AbnormalEventService:
                     }],
                 }
         """
-        # 清理可选机器筛选，将空白转换为未指定。
-        if machine_id is not None:
-            machine_id = machine_id.strip() or None
-
-        # 清理可选周期筛选，将空白转换为未指定。
-        if cycle_id is not None:
-            cycle_id = cycle_id.strip() or None
-
-        # 拒绝同时筛选系统级异常和指定机器。
-        if system_only and machine_id:
-            raise ValidationError("系统级异常不能同时指定机器编号。")
-
-        # 检查结束日期能否计算次日上界。
-        if end_date == date.max:
-            raise ValidationError("结束日期不能晚于 9999-12-30。")
-
-        try:
-            # 将本地开始日零点转换为 UTC 时间戳下界。
-            start_create_time = None
-            if start_date is not None:
-                start_create_time = datetime.combine(start_date, time.min).astimezone(timezone.utc).timestamp()
-
-            # 将本地结束日的次日零点转换为 UTC 时间戳上界。
-            end_create_time = None
-            if end_date is not None:
-                end_boundary = datetime.combine(end_date + timedelta(days=1), time.min)
-                end_create_time = end_boundary.astimezone(timezone.utc).timestamp()
-        except (OverflowError, ValueError) as error:
-            raise ValidationError("查询日期超出可用范围。") from error
+        filters = prepare_event_filters(
+            machine_id,
+            cycle_id,
+            start_date,
+            end_date,
+            handling_status,
+            system_only,
+            keyword,
+        )
 
         # 未指定页码时读取全部匹配记录。
         if page is None:
-            events = self.abnormal_event_repo.list_events(
-                machine_id,
-                cycle_id,
-                start_create_time=start_create_time,
-                end_create_time=end_create_time,
-                handling_status=handling_status,
-                system_only=system_only,
-            )
+            events = self.abnormal_event_repo.list_events(**filters)
             return {
                 "events": events,
             }
 
         # 读取当前页的记录和异常提醒信息。
         result = self.abnormal_event_repo.get_event_page(
-            machine_id,
-            cycle_id,
-            start_create_time=start_create_time,
-            end_create_time=end_create_time,
-            handling_status=handling_status,
-            system_only=system_only,
+            **filters,
             limit=page_size,
             offset=(page - 1) * page_size,
             after_event_id=after_event_id,
@@ -242,3 +218,95 @@ class AbnormalEventService:
         return {
             "event": event,
         }
+
+    def get_log_context(self, abnormal_event_id: int) -> dict:
+        """读取异常最近发生当天的上下文日志。
+
+        Args:
+            abnormal_event_id: 异常记录主键。
+
+        Returns:
+            片段状态、来源、定位方式、片段内行号和日志原文。
+        """
+        event = self.get_event(abnormal_event_id)["event"]
+        return read_event_log_context(self.log_directory, event)
+
+    def mark_pending_events_handled(self, event_ids: list[int] | None, filters: dict) -> dict:
+        """按选定范围批量处理异常。
+
+        Args:
+            event_ids: 当前页勾选的编号，按筛选处理时为空值。
+            filters: 用户确认的列表筛选条件。
+
+        Returns:
+            updated_count 为实际处理的记录数。
+        """
+        query_filters = prepare_event_filters(**filters)
+        updated_count = self.abnormal_event_repo.mark_pending_events_handled(
+            event_ids,
+            system_time.time(),
+            query_filters,
+        )
+        return {
+            "updated_count": updated_count,
+        }
+
+
+def prepare_event_filters(
+    machine_id: str | None = None,
+    cycle_id: str | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    handling_status: AbnormalHandlingStatus | None = None,
+    system_only: bool = False,
+    keyword: str | None = None,
+) -> dict:
+    """统一解析列表和批量处理的查询范围。
+
+    Args:
+        machine_id, cycle_id, system_only, handling_status: 来源、周期和状态筛选。
+        start_date, end_date: 包含首尾两天的本地日期范围。
+        keyword: 需要匹配的原始文字。
+
+    Returns:
+        仓储查询使用的筛选字段和时间戳范围。
+    """
+    # 清理可选机器筛选，将空白转换为未指定。
+    if machine_id is not None:
+        machine_id = machine_id.strip() or None
+
+    # 清理可选周期筛选，将空白转换为未指定。
+    if cycle_id is not None:
+        cycle_id = cycle_id.strip() or None
+
+    # 拒绝同时筛选系统级异常和指定机器。
+    if system_only and machine_id:
+        raise ValidationError("系统级异常不能同时指定机器编号。")
+
+    # 检查结束日期能否计算次日上界。
+    if end_date == date.max:
+        raise ValidationError("结束日期不能晚于 9999-12-30。")
+
+    try:
+        # 将本地开始日零点转换为 UTC 时间戳下界。
+        start_create_time = None
+        if start_date is not None:
+            start_create_time = datetime.combine(start_date, time.min).astimezone(timezone.utc).timestamp()
+
+        # 将本地结束日的次日零点转换为 UTC 时间戳上界。
+        end_create_time = None
+        if end_date is not None:
+            end_boundary = datetime.combine(end_date + timedelta(days=1), time.min)
+            end_create_time = end_boundary.astimezone(timezone.utc).timestamp()
+    except (OverflowError, ValueError) as error:
+        raise ValidationError("查询日期超出可用范围。") from error
+
+    return {
+        "machine_id": machine_id,
+        "cycle_id": cycle_id,
+        "start_create_time": start_create_time,
+        "end_create_time": end_create_time,
+        "handling_status": handling_status,
+        "system_only": system_only,
+        "keyword": keyword.strip() if keyword else None,
+    }

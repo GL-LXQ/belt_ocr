@@ -468,6 +468,9 @@ async def test_capture_timeout_continues_ocr_or_fails_without_images(
         recognize_frames.assert_not_awaited()
         assert cycle.state == CycleState.FAILED
         assert cycle.errors == ["本轮未采集到图像"]
+        await machine.cycle_contexts[cycle.cycle_id].failure_audit_task
+        detail = capture_runtime.database.abnormal_event_repo.list_events(cycle_id=cycle.cycle_id)[0]["detail"]
+        assert "异常帧数：0" in detail and "采集耗时：" in detail and "停止原因：采集超时" in detail
     assert cycle.capture_summary["stop_reason"] == "capture_timeout"
     sdk_camera.start_grabbing.assert_called_once()
     sdk_camera.stop_grabbing.assert_called_once()
@@ -565,3 +568,98 @@ async def test_sdk_abnormal_images_allow_next_cycle_after_close(
     assert len(warnings) == 1
     assert warnings[0].cycle_id == first_cycle.cycle_id
     assert warnings[0].getMessage() == f"本轮采集丢弃异常图像：{expected_bad_count}张"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running", [True, False])
+async def test_capture_sdk_errors(capture_runtime, running):
+    machine = capture_runtime.machines["1"]
+    await machine.handle_machine_start()
+    cycle = machine.active_cycle
+    if not running:
+        cycle.state = CycleState.FAILED
+
+    # 设备故障仍从机器事件入口进入，保留 SDK 原文和真实堆栈。
+    cause = "GetImageBuffer 失败，SDK 错误码：0x80000007"
+    event = RuntimeEvent(EventType.CAPTURE_FAILED, "1", cycle.cycle_id, cause, traceback_text="SDK 调用堆栈")
+    await machine.process_event(event)
+    task = machine.cycle_contexts[cycle.cycle_id].failure_audit_task
+    if task:
+        await task
+    saved = capture_runtime.database.abnormal_event_repo.list_events()[0]
+    assert saved["cycle_id"] == (cycle.cycle_id if running else None)
+    assert cause in saved["reason"] and saved["detail"].count(cause) == 1 and "CAM1" in saved["detail"]
+    assert saved["event_type"] == "CaptureFailed" and saved["event_id"] == event.event_id
+    detail = capture_runtime.database.abnormal_event_repo.get_event(saved["abnormal_event_id"])
+    assert detail["traceback_text"] == "SDK 调用堆栈"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", [EventType.CYCLE_TIMEOUT, EventType.OCR_TIMEOUT])
+async def test_timeout_event_details(capture_runtime, event_type):
+    machine = capture_runtime.machines["1"]
+    await machine.handle_machine_start()
+    cycle = machine.active_cycle
+    cycle.capture_summary["received_frame_count"] = 13
+
+    # 模拟实际超时事件并等待原有失败审计完成。
+    event = RuntimeEvent(event_type, "1", cycle.cycle_id)
+    await machine.process_event(event)
+    task = machine.cycle_contexts[cycle.cycle_id].failure_audit_task
+    if task:
+        await task
+    saved = capture_runtime.database.abnormal_event_repo.list_events(cycle_id=cycle.cycle_id)[0]
+    assert saved["event_type"] == event_type.value and saved["event_id"] == event.event_id
+    threshold = (
+        machine.config.max_cycle_open_ms
+        if event_type == EventType.CYCLE_TIMEOUT else machine.config.ocr_result_timeout_ms
+    )
+    assert f"超时阈值：{threshold} ms" in saved["detail"]
+    assert "周期已耗时：" in saved["detail"] and "已接收帧数：13" in saved["detail"]
+
+
+@pytest.mark.asyncio
+async def test_io_disconnect_summary(capture_runtime):
+    from dataclasses import replace
+
+    runtime = capture_runtime
+    runtime.config = replace(
+        runtime.config,
+        io_machine_channels={"1": 0, "2": 1, "3": 2},
+        io_failure_confirm_ms=0,
+        modbus_reconnect_interval_ms=1,
+    )
+    runtime.accepting_signals = True
+    reads = 0
+
+    # START 先进入队列，断线时机器尚未生成周期号。
+    for machine_id in ("1", "2"):
+        await runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, machine_id))
+
+    async def read_inputs(**kwargs):
+        nonlocal reads
+        reads += 1
+        if reads > 1:
+            runtime.accepting_signals = False
+        return None
+
+    runtime.modbus_client = SimpleNamespace(read_discrete_inputs=read_inputs, disconnect=AsyncMock())
+    await asyncio.wait_for(runtime.listen_io(), 2)
+    assert runtime.io_status == "disconnected"
+
+    # 各机处理排在中断前的 START，再通过回执报告实际中止的周期。
+    finished = []
+    for machine in runtime.machines.values():
+        machine.notify_cycle_finished = finished.append
+        runtime.worker_tasks.append(asyncio.create_task(machine.listen_events()))
+    await asyncio.wait_for(asyncio.gather(*runtime.io_interruption_tasks), 3)
+    await asyncio.wait_for(asyncio.gather(*(machine.queue.join() for machine in runtime.machines.values())), 3)
+    events = runtime.database.abnormal_event_repo.list_events()
+    assert len(events) == 1
+    assert events[0]["reason"] == "IO 通信中断" and not events[0]["machine_id"] and events[0]["cycle_id"] is None
+    states = {(cycle.machine_id, cycle.state) for cycle in finished}
+    assert states == {("1", CycleState.FAILED), ("2", CycleState.FAILED)}
+    for cycle in finished:
+        assert f"机台 {cycle.machine_id}，周期 {cycle.cycle_id}" in events[0]["detail"]
+        assert runtime.machines[cycle.machine_id].waiting_cycle_reset
+    assert "机台 3" not in events[0]["detail"]

@@ -1,23 +1,45 @@
-import type { CycleRecord } from './types'
+import { RuntimeEventType, type CycleRecord } from './types'
 /**
  * 将服务器时间转换为本地显示文字。
- * Args: value: ISO 时间、秒时间戳或空值。
+ * Args: value 为 ISO 时间、秒时间戳或空值，short 只显示月日和时分。
  * Returns: "2026/10/03 12:00:00"，空值返回 "—"。
  */
-export function formatDate(value: string | number | null | undefined) {
+export function formatDate(value: string | number | null | undefined, style: 'full' | 'short' = 'full') {
   if (!value) return '—'
   const date = new Date(typeof value === 'number' ? value * 1000 : value)
   return Number.isNaN(date.getTime())
     ? String(value)
     : new Intl.DateTimeFormat('zh-CN', {
-        year: 'numeric',
+        year: style === 'full' ? 'numeric' : undefined,
         month: '2-digit',
         day: '2-digit',
         hour: '2-digit',
         minute: '2-digit',
-        second: '2-digit',
+        second: style === 'full' ? '2-digit' : undefined,
         hour12: false,
       }).format(date)
+}
+
+const eventTypeLabels: Record<RuntimeEventType, string> = {
+  [RuntimeEventType.MACHINE_STARTED]: '机器启动',
+  [RuntimeEventType.MACHINE_CLOSED]: '机器关闭',
+  [RuntimeEventType.SHUTDOWN]: '应用退出',
+  [RuntimeEventType.IO_INTERRUPTED]: 'IO 通信中断',
+  [RuntimeEventType.IO_BASELINE_RECEIVED]: 'IO 恢复后收到首组电平',
+  [RuntimeEventType.CAPTURE_COMPLETED]: '图像采集完成',
+  [RuntimeEventType.CAPTURE_FAILED]: '相机采集失败',
+  [RuntimeEventType.CAPTURE_SETTINGS_FAILED]: '拍摄参数设置失败',
+  [RuntimeEventType.OCR_COMPLETED]: 'OCR 识别完成',
+  [RuntimeEventType.OCR_FAILED]: 'OCR 识别失败',
+  [RuntimeEventType.OCR_TIMEOUT]: 'OCR 识别超时',
+  [RuntimeEventType.FREQUENCY_MEASURED]: '收到频率读数',
+  [RuntimeEventType.CYCLE_TIMEOUT]: '周期超时',
+}
+
+/** 展示事件中文含义和原始标识，未知类型直接显示原文。 */
+export function formatEventType(eventType: RuntimeEventType) {
+  const label = eventTypeLabels[eventType]
+  return label ? `${label} (${eventType})` : eventType
 }
 /**
  * 保留频率数值的显示精度。

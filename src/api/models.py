@@ -1,6 +1,7 @@
 """定义 HTTP 请求和可序列化的统一结果模型。"""
 
-from typing import Generic, Literal, TypeVar
+from datetime import date
+from typing import Annotated, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, field_validator, model_validator
 
@@ -100,6 +101,36 @@ class AbnormalHandlingInput(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     handling_status: AbnormalHandlingStatus
+
+
+class AbnormalEventFilters(BaseModel):
+    """与异常列表共用的批量处理范围。"""
+
+    model_config = ConfigDict(extra="forbid")
+    machine_id: str | None = None
+    system_only: bool = False
+    cycle_id: str | None = None
+    keyword: str | None = Field(default=None, max_length=500)
+    start_date: date | None = None
+    end_date: date | None = None
+    handling_status: AbnormalHandlingStatus | None = None
+
+
+class AbnormalBatchHandlingInput(BaseModel):
+    """明确选择勾选记录或已应用的筛选条件。"""
+
+    model_config = ConfigDict(extra="forbid")
+    abnormal_event_ids: list[Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]] | None = Field(
+        default=None, min_length=1,
+    )
+    filters: AbnormalEventFilters | None = None
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> "AbnormalBatchHandlingInput":
+        """仅接收一种明确指定的处理范围。"""
+        if (self.abnormal_event_ids is None) == (self.filters is None):
+            raise ValueError("请选择事件编号或当前筛选条件。")
+        return self
 
 
 class ConfigurationInput(BaseModel):

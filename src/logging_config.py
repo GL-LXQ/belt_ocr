@@ -25,6 +25,11 @@ SUPPORTED_LOG_LEVELS = {
 }
 
 
+def get_runtime_log_directory() -> Path:
+    """返回桌面传入的日志目录或开发环境的项目日志目录。"""
+    return Path(os.environ.get("BELTVISION_LOG_DIRECTORY") or Path(__file__).resolve().parents[1] / "log")
+
+
 def format_log_prefix(machine_id=None, cycle_id=None, scope="系统") -> str:
     """根据当前日志携带的身份生成短标识。
 
@@ -63,6 +68,12 @@ class RuntimeLogFormatter(logging.Formatter):
         super().__init__(f"%(asctime)s %(levelname)s {module_format} %(message)s",
                          datefmt="%Y-%m-%d %H:%M:%S")
 
+    def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
+        """异常定位行使用业务时间的微秒值。"""
+        if getattr(record, "abnormal_event_id", None):
+            return datetime.fromtimestamp(record.created).isoformat(sep=" ", timespec="microseconds")
+        return super().formatTime(record, datefmt)
+
     def format(self, record: logging.LogRecord) -> str:
         """复制日志记录，生成当前输出流需要的消息和异常内容。
 
@@ -82,13 +93,16 @@ class RuntimeLogFormatter(logging.Formatter):
         cycle_id = getattr(record, "cycle_id", None)
 
         # 从既有日志参数中提取身份，兼容空格和中英文逗号分隔。
-        identity_pattern = re.compile(r"(?:^|[\s,，])(?P<name>machine_id|cycle_id)=(?P<value>[^\s,，]+)")
+        identity_pattern = re.compile(r"(?:^|[\s,，])(?P<name>machine_id|cycle_id)=(?P<value>[^\s,，]*)")
         identity_matches = list(identity_pattern.finditer(message))
         for identity_match in identity_matches:
+            value = identity_match.group("value")
+            if value in {"", "None"}:
+                continue
             if identity_match.group("name") == "machine_id" and machine_id is None:
-                machine_id = identity_match.group("value")
+                machine_id = value
             if identity_match.group("name") == "cycle_id" and cycle_id is None:
-                cycle_id = identity_match.group("value")
+                cycle_id = value
         message = identity_pattern.sub("", message)
         if identity_matches and identity_matches[0].start() == 0:
             message = re.sub(r"^[ \t]*(?:[，,][ \t]*)?", "", message, count=1)
@@ -108,6 +122,8 @@ class RuntimeLogFormatter(logging.Formatter):
             if record.exc_info and "原因" not in message:
                 message += "，原因：" + summarize_log_reason(record.exc_info[1])
             message = "；".join(message.splitlines())
+            if cycle_id and getattr(record, "abnormal_event_id", None):
+                message += f" [cycle_id={cycle_id}]"
             formatted_record.exc_info = None
             formatted_record.stack_info = None
         else:
@@ -118,6 +134,8 @@ class RuntimeLogFormatter(logging.Formatter):
                 identity.append(f"cycle_id={cycle_id}")
             if identity:
                 message += " [" + " ".join(identity) + "]"
+            if getattr(record, "event_detail", None):
+                message += "\n" + record.event_detail
             traceback_text = getattr(record, "traceback_text", None)
             if traceback_text:
                 message += "\n" + traceback_text
@@ -154,7 +172,7 @@ class DetailedLogFilter(logging.Filter):
             False  # 忽略本条记录
         """
         # 无论调试开关如何设置，始终保存故障原文和堆栈。
-        if record.levelno >= logging.ERROR or record.exc_info:
+        if record.levelno >= logging.ERROR or record.exc_info or getattr(record, "abnormal_event_id", None):
             return True
         if getattr(record, "traceback_text", None):
             return True
@@ -613,7 +631,7 @@ def apply_runtime_log_level(level_name: str) -> int:
     root_logger.setLevel(normalized_level)
 
     # 同步刷新已挂载的运行时文件队列和控制台处理器级别。
-    queue_level = logging.DEBUG if debug_enabled else normalized_level
+    queue_level = logging.DEBUG if debug_enabled else min(logging.INFO, normalized_level)
     for root_handler in root_logger.handlers:
         runtime_handler = getattr(root_handler, "runtime_log_handler", None)
         if isinstance(runtime_handler, DailyLogHandler) and not runtime_handler._stopped:
@@ -680,7 +698,7 @@ def configure_runtime_logging(
             and runtime_handler.log_directory == log_directory
             and not runtime_handler._stopped
         ):
-            queue_level = logging.DEBUG if debug_enabled else normalized_level
+            queue_level = logging.DEBUG if debug_enabled else min(logging.INFO, normalized_level)
             # 正式文件保持 INFO 下限，详细文件单独接收 DEBUG。
             runtime_handler.setLevel(max(logging.INFO, normalized_level))
             runtime_handler._queue_handler.setLevel(queue_level)
@@ -749,7 +767,7 @@ def configure_runtime_logging(
     runtime_handler._managed_root_handlers = managed_root_handlers
     runtime_handler._managed_file_handlers = [runtime_handler, detail_handler]
     runtime_handler._timing_filters = timing_filters
-    queue_level = logging.DEBUG if debug_enabled else normalized_level
+    queue_level = logging.DEBUG if debug_enabled else min(logging.INFO, normalized_level)
     queue_handler.setLevel(queue_level)
     with runtime_handler._lifecycle_lock:
         runtime_handler._accepting_records = True

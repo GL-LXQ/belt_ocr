@@ -345,6 +345,10 @@ class ArchiveService:
                             moved += count
                         except OSError as error:
                             skipped += 1
+
+                            # 自动归档的异常详情保留首个失败周期和文件错误。
+                            if trigger == "auto" and skipped == 1:
+                                message = f"周期 {cycle_id} 图片移动失败：{error}。"
                             logger.warning("跳过归档周期 %s，图片移动失败：%s", cycle_id, error)
 
                     # 台账和删除均成功后计入本次归档条数，并记录已产出月份。

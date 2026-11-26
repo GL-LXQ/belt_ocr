@@ -529,7 +529,10 @@ class SystemRuntime:
 
             # 所有相机连接失败时结束本次启动。
             if all(machine.camera.sdk_camera is None for machine in self.machines.values()):
-                raise MvsError("所有启用机器的相机均连接失败")
+                error = MvsError("所有启用机器的相机均连接失败")
+                for _, machine_id, serial, reason, _ in camera_connection_failures:
+                    error.add_note(f"机台号：{machine_id}；相机序列号：{serial}；失败原因：{reason}")
+                raise error
 
             # 部分相机连接成功时，异步保存每台失败相机的机器级异常。
             for machine, machine_id, camera_serial, failure_reason, create_time in camera_connection_failures:
@@ -540,7 +543,7 @@ class SystemRuntime:
                         create_time=create_time,
                         machine_id=machine_id,
                         cycle_id=None,
-                        detail=f"相机序列号：{camera_serial}；失败原因：{failure_reason}",
+                        detail=f"机台号：{machine_id}；相机序列号：{camera_serial}；失败原因：{failure_reason}",
                     )
                 )
 
@@ -755,26 +758,21 @@ class SystemRuntime:
                     if self.notify_io_status is not None:
                         self.notify_io_status(self.io_status)
 
-                    # 按确认时间保存一次独立的 IO 中断异常。
-                    interruption_task = asyncio.create_task(
-                        self.save_io_interruption(create_time)
-                    )
-
-                    # 登记后台保存任务，完成后移除引用。
-                    self.io_interruption_tasks.add(interruption_task)
-                    interruption_task.add_done_callback(
-                        self.io_interruption_tasks.discard
-                    )
-
-                    # 清空旧 DI 状态，恢复后的首份有效数据重新建立基线。
+                    # 清空旧电平，恢复后用首份有效数据重新建立基线。
                     self.io_previous_states.clear()
 
-                    # 每次断线向各机投递一次中断，由 worker 按 FIFO 确定当前周期。
+                    # 各机按队列顺序确认实际中止的周期。
+                    cycle_id_futures = {}
                     for machine_id in self.machines:
-                        await self.publish_event(RuntimeEvent(
-                            EventType.IO_INTERRUPTED,
-                            machine_id,
-                        ))
+                        cycle_id_future = asyncio.get_running_loop().create_future()
+                        cycle_id_futures[machine_id] = cycle_id_future
+                        event = RuntimeEvent(EventType.IO_INTERRUPTED, machine_id, acknowledgement=cycle_id_future)
+                        await self.publish_event(event)
+
+                    # 在后台汇总回执，IO 监听继续重连。
+                    interruption_task = asyncio.create_task(self.save_io_interruption(create_time, cycle_id_futures))
+                    self.io_interruption_tasks.add(interruption_task)
+                    interruption_task.add_done_callback(self.io_interruption_tasks.discard)
 
                 # 确认中断后按重连间隔等待下一轮读取。
                 await asyncio.sleep(self.config.modbus_reconnect_interval_ms / 1000)
@@ -802,24 +800,39 @@ class SystemRuntime:
 
             await asyncio.sleep(self.config.modbus_poll_interval_ms / 1000)
 
-    async def save_io_interruption(self, create_time: float) -> None:
+    async def save_io_interruption(
+        self,
+        create_time: float,
+        cycle_id_futures: dict[str, asyncio.Future[str | None]],
+    ) -> None:
         """后台保存不关联机器或周期的 IO 通信中断异常。
 
         Args:
             create_time: 本次通信中断的确认时间，Unix 秒数。
+            cycle_id_futures: 各机台的处理回执，结果是实际中止的周期编号。
 
         Returns:
             返回示例：
                 None  # 独立异常已保存，保存失败已交给系统故障入口
         """
-        # 将独立 IO 中断写入现有异常事件表。
+        # 收集实际进入中断处理的机台和周期。
+        cycle_results = await asyncio.gather(*cycle_id_futures.values(), return_exceptions=True)
+        affected_cycle_labels = [
+            f"机台 {machine_id}，周期 {cycle_id}"
+            for machine_id, cycle_id in zip(cycle_id_futures, cycle_results)
+            if isinstance(cycle_id, str)
+        ]
+        detail = f"Modbus 串口：{self.config.modbus_serial_port}，正在重连"
+        detail += "；中止周期：" + ("；".join(affected_cycle_labels) if affected_cycle_labels else "无")
+
+        # 将本次中断作为一条系统异常保存。
         try:
             await run_blocking_operation(
                 self.database.save_abnormal_event,
                 "IO 通信中断",
                 create_time=create_time,
                 event_type=EventType.IO_INTERRUPTED,
-                detail=f"Modbus 串口：{self.config.modbus_serial_port}，正在重连",
+                detail=detail,
             )
         except Exception as error:
             # 将异常记录保存失败交给现有系统故障入口。
@@ -1138,6 +1151,8 @@ class SystemRuntime:
                     ),
                     event_id=event.event_id,
                     detail=f"事件队列容量：{machine.queue.maxsize}",
+                    capacity=machine.queue.maxsize,
+                    occupied=machine.queue.qsize(),
                     traceback_text=event.traceback_text,
                 )
             )
@@ -1165,7 +1180,7 @@ class SystemRuntime:
                 create_time=create_time,
                 machine_id="",
                 cycle_id=None,
-                detail=f"系统故障；error_type={type(error).__name__}",
+                detail="\n".join([f"系统故障；error_type={type(error).__name__}", *getattr(error, "__notes__", [])]),
                 traceback_text=format_exception_traceback(error),
             )
         except Exception as audit_error:

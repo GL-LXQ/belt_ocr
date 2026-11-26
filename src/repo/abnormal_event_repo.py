@@ -3,11 +3,14 @@
 import json
 import sqlite3
 import time
-from contextlib import closing
 from collections.abc import Callable
+from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
+
 from src.enums import AbnormalHandlingStatus, EventType
 from src.repo.sqlite_config import (
+    DATABASE_WRITE_LOCK,
     SQLITE_BUSY_TIMEOUT_SECONDS,
     configure_sqlite_connection,
     is_sqlite_busy_error,
@@ -18,8 +21,13 @@ from src.repo.sqlite_config import (
 EVENT_LIST_COLUMNS = (
     "abnormal_event_id, create_time, update_time, machine_id, cycle_id, "
     "event_type, event_id, reason, detail, frequency_meter_serial, "
-    "frequency_value_hz, capacity, occupied, handling_status"
+    "frequency_value_hz, capacity, occupied, handling_status, occurrence_count, last_occurred_time"
 )
+
+
+def format_utc_time(timestamp: float) -> str:
+    """将秒时间戳写成可按时间顺序比较的 UTC 微秒文本。"""
+    return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec="microseconds")
 
 
 class AbnormalEventRepo:
@@ -40,6 +48,56 @@ class AbnormalEventRepo:
         if not connection.in_transaction:
             connection.execute("BEGIN IMMEDIATE")
 
+        # 迁移旧版载荷并保留历史记录的主键。
+        AbnormalEventRepo.prepare_event_table(connection)
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(abnormal_events)")}
+
+        # 为存量记录补齐次数和最近发生时间列。
+        if "occurrence_count" not in columns:
+            connection.execute("ALTER TABLE abnormal_events ADD COLUMN occurrence_count INTEGER NOT NULL DEFAULT 1")
+        if "last_occurred_time" not in columns:
+            connection.execute("ALTER TABLE abnormal_events ADD COLUMN last_occurred_time TEXT")
+
+        # 为铃铛轮询、稳定分页与设备故障合并建立索引。
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_abnormal_status_id ON abnormal_events (handling_status, abnormal_event_id)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_abnormal_created "
+            "ON abnormal_events (create_time DESC, abnormal_event_id DESC)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_abnormal_status_created "
+            "ON abnormal_events (handling_status, create_time DESC, abnormal_event_id DESC)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_abnormal_pending_device "
+            "ON abnormal_events (COALESCE(machine_id, ''), event_type, reason, abnormal_event_id DESC) "
+            "WHERE cycle_id IS NULL AND handling_status = 'pending'"
+        )
+
+        # 全部事件和按状态筛选的事件都按最近发生时间翻页。
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_abnormal_recent "
+            "ON abnormal_events (last_occurred_time DESC, abnormal_event_id DESC)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_abnormal_status_recent "
+            "ON abnormal_events (handling_status, last_occurred_time DESC, abnormal_event_id DESC)"
+        )
+
+        # 旧记录按首次发生时间参与排序，分批写入与新记录相同的 UTC 格式。
+        while legacy_rows := connection.execute(
+            "SELECT abnormal_event_id, create_time FROM abnormal_events WHERE last_occurred_time IS NULL LIMIT 512"
+        ).fetchall():
+            connection.executemany(
+                "UPDATE abnormal_events SET last_occurred_time = ? WHERE abnormal_event_id = ?",
+                ((format_utc_time(created), event_id) for event_id, created in legacy_rows),
+            )
+
+    @staticmethod
+    def prepare_event_table(connection: sqlite3.Connection) -> None:
+        """创建异常表或将旧版事件载荷迁移到结构化字段。"""
         # 检查旧表和新表的周期身份列。
         columns = {
             row[1] for row in connection.execute("PRAGMA table_info(abnormal_events)")
@@ -240,41 +298,46 @@ class AbnormalEventRepo:
 
         Returns:
             返回示例：
-                1  # 新增异常记录的主键
+                1  # 新增或累计的异常记录主键
         """
+        # 准备本次上报的定位字段和现场数值。
+        event_fields = {
+            "create_time": create_time,
+            "machine_id": machine_id,
+            "cycle_id": cycle_id,
+            "event_type": event_type.value if event_type is not None else None,
+            "reason": reason,
+            "last_occurred_time": format_utc_time(create_time),
+            "event_id": event_id,
+            "detail": detail,
+            "frequency_meter_serial": frequency_meter_serial,
+            "frequency_value_hz": frequency_value_hz,
+            "capacity": capacity,
+            "occupied": occupied,
+            "traceback_text": traceback_text,
+        }
+
         for attempt_number in range(2):
             try:
-                # 每次尝试都使用新连接完成完整事务。
-                with closing(
-                    sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
-                ) as connection:
+                with closing(sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
                     configure_sqlite_connection(connection)
                     with connection:
-                        cursor = connection.execute(
-                            "INSERT INTO abnormal_events "
-                            "(create_time, update_time, machine_id, cycle_id, event_type, "
-                            "event_id, reason, detail, frequency_meter_serial, "
-                            "frequency_value_hz, capacity, "
-                            "occupied, handling_status, traceback_text) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                            (
-                                create_time,
-                                create_time,
-                                machine_id,
-                                cycle_id,
-                                event_type.value if event_type is not None else None,
-                                event_id,
-                                reason,
-                                detail,
-                                frequency_meter_serial,
-                                frequency_value_hz,
-                                capacity,
-                                occupied,
-                                AbnormalHandlingStatus.PENDING.value,
-                                traceback_text,
-                            ),
-                        )
-                        abnormal_event_id = cursor.lastrowid
+                        # 在同一写事务内累计无周期故障，避免并发重复建档。
+                        connection.execute("BEGIN IMMEDIATE")
+                        merged_event_id = merge_pending_event(connection, event_fields) if cycle_id is None else None
+                        abnormal_event_id = merged_event_id
+                        if merged_event_id is None:
+                            # 新故障和每条周期异常分别保留独立编号。
+                            cursor = connection.execute(
+                                "INSERT INTO abnormal_events (create_time, update_time, machine_id, cycle_id, "
+                                "event_type, reason, last_occurred_time, event_id, detail, frequency_meter_serial, "
+                                "frequency_value_hz, capacity, occupied, traceback_text, handling_status) VALUES "
+                                "(:create_time, :create_time, :machine_id, :cycle_id, :event_type, :reason, "
+                                ":last_occurred_time, :event_id, :detail, :frequency_meter_serial, "
+                                ":frequency_value_hz, :capacity, :occupied, :traceback_text, 'pending')",
+                                event_fields,
+                            )
+                            abnormal_event_id = cursor.lastrowid
             except sqlite3.OperationalError as error:
                 # 仅对 SQLite 写锁竞争进行一次有限重试。
                 if not is_sqlite_busy_error(error) or attempt_number == 1:
@@ -284,7 +347,7 @@ class AbnormalEventRepo:
 
             # 提交成功后通知异常变更，并携带新增记录编号。
             if self.notify_change is not None:
-                self.notify_change(abnormal_event_id)
+                self.notify_change(abnormal_event_id if merged_event_id is None else None)
             return abnormal_event_id
 
     def list_machine_ids(self) -> list[str]:
@@ -318,8 +381,9 @@ class AbnormalEventRepo:
         *,
         handling_status: AbnormalHandlingStatus | None = None,
         system_only: bool = False,
+        keyword: str | None = None,
     ) -> list[dict]:
-        """按机器、完整周期编号和记录时间查询异常事件。
+        """按机器、完整周期编号和首次或最近发生日期查询异常事件。
 
         Args:
             machine_id: 指定机器编号，None 表示全部机器。
@@ -328,6 +392,7 @@ class AbnormalEventRepo:
             end_create_time: 记录时间的 Unix 时间戳上界，不包含该时刻。
             handling_status: pending 表示待处理，handled 表示已处理，None 表示全部。
             system_only: 是否只查询没有所属机器的系统级异常。
+            keyword: 匹配原因、详情或现场标识的文字。
 
         Returns:
             返回示例：
@@ -356,15 +421,16 @@ class AbnormalEventRepo:
             end_create_time,
             handling_status,
             system_only=system_only,
+            keyword=keyword,
         )
 
-        # 生成按记录时间和主键倒序排列的查询。
+        # 最近复发的故障排在前面，同一时刻按编号倒序。
         query = (
             "SELECT "
             + EVENT_LIST_COLUMNS
             + " FROM abnormal_events"
             + where_clause
-            + " ORDER BY create_time DESC, abnormal_event_id DESC"
+            + " ORDER BY last_occurred_time DESC, abnormal_event_id DESC"
         )
 
         # 执行查询并将结果转换为字段字典。
@@ -374,7 +440,7 @@ class AbnormalEventRepo:
             configure_sqlite_connection(connection)
             connection.row_factory = sqlite3.Row
             rows = connection.execute(query, parameters).fetchall()
-            return [dict(row) for row in rows]
+            return [format_event_row(row) for row in rows]
 
     def get_event_page(
         self,
@@ -385,6 +451,7 @@ class AbnormalEventRepo:
         *,
         handling_status: AbnormalHandlingStatus | None = None,
         system_only: bool = False,
+        keyword: str | None = None,
         limit: int = 20,
         offset: int = 0,
         after_event_id: int | None = None,
@@ -398,6 +465,7 @@ class AbnormalEventRepo:
             end_create_time: 不包含的时间上界。
             handling_status: pending 表示待处理，handled 表示已处理，None 表示全部。
             system_only: 是否只查询没有所属机器的系统级异常。
+            keyword: 匹配原因、详情或现场标识的文字。
             limit: 当前页最多读取条数。
             offset: 跳过的匹配条数。
             after_event_id: 提醒已同步的编号，指定时查询后续待处理记录是否存在。
@@ -418,14 +486,15 @@ class AbnormalEventRepo:
             end_create_time,
             handling_status,
             system_only=system_only,
+            keyword=keyword,
         )
-        # 生成按时间和主键倒序的分页查询。
+        # 分页与完整列表使用相同的最近发生时间和编号顺序。
         query = (
             "SELECT "
             + EVENT_LIST_COLUMNS
             + " FROM abnormal_events"
             + where_clause
-            + " ORDER BY create_time DESC, abnormal_event_id DESC LIMIT ? OFFSET ?"
+            + " ORDER BY last_occurred_time DESC, abnormal_event_id DESC LIMIT ? OFFSET ?"
         )
 
         # 开启读事务，避免并发写入导致总数与当前页不一致。
@@ -442,7 +511,7 @@ class AbnormalEventRepo:
             ).fetchone()[0]
             events = connection.execute(query, [*parameters, limit, offset]).fetchall()
             result = {
-                "events": [dict(event) for event in events],
+                "events": [format_event_row(event) for event in events],
                 "total": total,
             }
 
@@ -492,10 +561,11 @@ class AbnormalEventRepo:
             configure_sqlite_connection(connection)
             connection.row_factory = sqlite3.Row
             row = connection.execute(
-                "SELECT * FROM abnormal_events WHERE abnormal_event_id = ?",
+                f"SELECT {EVENT_LIST_COLUMNS}, traceback_text FROM abnormal_events "
+                "WHERE abnormal_event_id = ?",
                 (abnormal_event_id,),
             ).fetchone()
-            return dict(row) if row is not None else None
+            return format_event_row(row) if row is not None else None
 
     def set_handling_status(
         self,
@@ -547,10 +617,11 @@ class AbnormalEventRepo:
 
                         # 从本次写入事务中返回事件，未找到时不创建记录。
                         row = connection.execute(
-                            "SELECT * FROM abnormal_events WHERE abnormal_event_id = ?",
+                            f"SELECT {EVENT_LIST_COLUMNS}, traceback_text FROM abnormal_events "
+                            "WHERE abnormal_event_id = ?",
                             (abnormal_event_id,),
                         ).fetchone()
-                        event = dict(row) if row is not None else None
+                        event = format_event_row(row) if row is not None else None
             except sqlite3.OperationalError as error:
                 # 仅对 SQLite 写锁竞争进行一次有限重试。
                 if not is_sqlite_busy_error(error) or attempt_number == 1:
@@ -562,6 +633,91 @@ class AbnormalEventRepo:
             if event is not None and self.notify_change is not None:
                 self.notify_change(None)
             return event
+
+
+    def mark_pending_events_handled(self, event_ids: list[int] | None, update_time: float, filters: dict) -> int:
+        """按编号或筛选条件将待处理记录一次标为已处理。
+
+        Args:
+            event_ids: 勾选的事件编号，为空值时使用筛选条件。
+            update_time: 本次人工处理的时间。
+            filters: 与列表共用的已解析筛选条件。
+
+        Returns:
+            实际从待处理变为已处理的记录数。
+        """
+        # 已处理筛选与待处理记录没有交集。
+        if filters.get("handling_status") == AbnormalHandlingStatus.HANDLED:
+            return 0
+        pending_filters = {**filters, "handling_status": AbnormalHandlingStatus.PENDING}
+        where_clause, parameters = build_event_filter(**pending_filters)
+        if event_ids is not None:
+            where_clause += " AND abnormal_event_id IN (SELECT value FROM json_each(?))"
+            parameters.append(json.dumps(event_ids))
+
+        # 一次提交全部状态变化，与归档和监测共用写锁。
+        with closing(sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
+            configure_sqlite_connection(connection)
+            with DATABASE_WRITE_LOCK, connection:
+                updated_count = connection.execute(
+                    "UPDATE abnormal_events SET handling_status = 'handled', update_time = ?" + where_clause,
+                    [update_time, *parameters],
+                ).rowcount
+
+        # 只为已提交的状态变化通知铃铛刷新。
+        if updated_count and self.notify_change is not None:
+            self.notify_change(None)
+        return updated_count
+
+
+def merge_pending_event(connection: sqlite3.Connection, event_fields: dict) -> int | None:
+    """在当前写事务内累计同一未处理的无周期故障。
+
+    Args:
+        connection: 已持有写锁的 SQLite 连接。
+        event_fields: 本次故障的定位字段、时间和现场数值。
+
+    Returns:
+        已累计的记录编号，未找到待处理记录时返回空值。
+    """
+    pending_row = connection.execute(
+        "SELECT abnormal_event_id, last_occurred_time, create_time FROM abnormal_events "
+        "WHERE cycle_id IS NULL AND handling_status = 'pending' "
+        "AND COALESCE(machine_id, '') = COALESCE(:machine_id, '') "
+        "AND event_type IS :event_type AND reason = :reason ORDER BY abnormal_event_id DESC LIMIT 1",
+        event_fields,
+    ).fetchone()
+    if pending_row is None:
+        return None
+
+    # 历史记录用首次发生时间比较，迟到的上报只累计次数。
+    abnormal_event_id, last_occurrence_iso, create_time = pending_row
+    last_timestamp = datetime.fromisoformat(last_occurrence_iso).timestamp() if last_occurrence_iso else create_time
+    if event_fields["create_time"] < last_timestamp:
+        connection.execute(
+            "UPDATE abnormal_events SET occurrence_count = occurrence_count + 1 WHERE abnormal_event_id = ?",
+            (abnormal_event_id,),
+        )
+        return abnormal_event_id
+
+    # 保存最近一次故障的发生时间、原始事件和现场数值。
+    connection.execute(
+        "UPDATE abnormal_events SET occurrence_count = occurrence_count + 1, "
+        "update_time = MAX(update_time, :create_time), last_occurred_time = :last_occurred_time, event_id = :event_id, "
+        "detail = :detail, frequency_meter_serial = :frequency_meter_serial, frequency_value_hz = :frequency_value_hz, "
+        "capacity = :capacity, occupied = :occupied, traceback_text = :traceback_text "
+        "WHERE abnormal_event_id = :abnormal_event_id",
+        {**event_fields, "abnormal_event_id": abnormal_event_id},
+    )
+    return abnormal_event_id
+
+
+def format_event_row(row: sqlite3.Row) -> dict:
+    """将结构化记录转为接口字段，并补齐历史记录的最近发生时间。"""
+    event = dict(row)
+    if event["last_occurred_time"] is None:
+        event["last_occurred_time"] = format_utc_time(event["create_time"])
+    return event
 
 
 def extract_legacy_event_fields(
@@ -696,6 +852,7 @@ def build_event_filter(
     handling_status: AbnormalHandlingStatus | None = None,
     *,
     system_only: bool = False,
+    keyword: str | None = None,
 ) -> tuple[str, list]:
     """为旧版查询与分页查询建立同一套异常筛选条件。
 
@@ -706,6 +863,7 @@ def build_event_filter(
         start_create_time: 包含的时间下界。
         end_create_time: 不包含的时间上界。
         handling_status: pending 表示待处理，handled 表示已处理，None 表示全部。
+        keyword: 按原因、详情和现场标识检索的原文。
 
     Returns:
         (
@@ -722,18 +880,34 @@ def build_event_filter(
         conditions.append("machine_id = ?")
         parameters.append(machine_id)
 
+    # 关键词按字面内容模糊匹配，参数中的百分号和下划线不作为通配符。
+    if keyword:
+        escaped_keyword = keyword.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        search_columns = (
+            "reason", "detail", "cycle_id", "machine_id", "frequency_meter_serial", "event_type", "event_id",
+        )
+        conditions.append("(" + " OR ".join(f"{column} LIKE ? ESCAPE '!'" for column in search_columns) + ")")
+        parameters.extend([f"%{escaped_keyword}%"] * len(search_columns))
+
     # 筛选完整周期编号。
     if cycle_id is not None:
         conditions.append("cycle_id = ?")
         parameters.append(cycle_id)
 
-    # 在排序前筛选包含下界、不包含上界的记录时间范围。
-    if start_create_time is not None:
-        conditions.append("create_time >= ?")
-        parameters.append(start_create_time)
-    if end_create_time is not None:
-        conditions.append("create_time < ?")
-        parameters.append(end_create_time)
+    # 首次或最近一次发生时间须独立落在所选日期范围内。
+    bounds = [
+        (operator, value)
+        for operator, value in ((">=", start_create_time), ("<", end_create_time))
+        if value is not None
+    ]
+    if bounds:
+        first_range = " AND ".join(f"create_time {operator} ?" for operator, _ in bounds)
+        last_range = " AND ".join(f"last_occurred_time {operator} ?" for operator, _ in bounds)
+        conditions.append(f"(({first_range}) OR ({last_range}))")
+
+        # 首次发生时间使用秒时间戳，最近发生时间使用 UTC 文本。
+        parameters.extend(value for _, value in bounds)
+        parameters.extend(format_utc_time(value) for _, value in bounds)
 
     # 使用明确状态列筛选待处理或已处理的异常。
     if handling_status is not None:

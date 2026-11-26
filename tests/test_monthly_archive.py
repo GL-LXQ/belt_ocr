@@ -631,3 +631,57 @@ async def test_external_yaml_change_and_offset_month_boundary(installation):
     assert [row[0] for row in read_csv(month)] == ["周期编号", "last"]
     assert database.cycle_record_repo.get_record("keep")
     assert not config.archive_directory.exists()
+
+
+@pytest.mark.asyncio
+async def test_recurring_archive_failures(installation, monkeypatch):
+    directory, database, service = installation
+    host = RuntimeHost(directory, lambda: [])
+    coordinator = ArchiveCoordinator(host, service, None)
+    host.archive = coordinator
+    add_cycle(database, "broken", "2026-07-10T12:00")
+
+    # 自动任务先返回失败摘要，次日工作线程直接抛错。
+    def fail_archive(config, now, trigger):
+        if now.day == 2:
+            return {"status": "failed", "message": "写入台账失败"}
+        raise PermissionError("原图目录不可写")
+
+    monkeypatch.setattr(service, "archive_expired_months", fail_archive)
+    for day in (2, 3):
+        coordinator.previous_check = datetime(2026, 11, day, 2, 59)
+        await coordinator.check_schedule(datetime(2026, 11, day, 3))
+        await coordinator.task
+
+    # 两次失败合并为同一条系统记录，最近原因和堆栈来自第二次。
+    events = database.abnormal_event_repo.list_events(system_only=True)
+    assert len(events) == 1 and events[0]["occurrence_count"] == 2
+    assert events[0]["reason"] == "定时自动归档失败" and events[0]["cycle_id"] is None
+    assert "原图目录不可写" in events[0]["detail"]
+    saved = database.abnormal_event_repo.get_event(events[0]["abnormal_event_id"])
+    assert "PermissionError" in saved["traceback_text"]
+
+
+@pytest.mark.asyncio
+async def test_partial_archive_cause(installation, monkeypatch):
+    directory, database, service = installation
+    coordinator = ArchiveCoordinator(RuntimeHost(directory, lambda: []), service, None)
+    locked = add_cycle(database, "belt-locked", "2026-07-12T12:00")
+    add_cycle(database, "belt-ready", "2026-07-13T12:00")
+    rename = Path.rename
+
+    # 模拟单卷原图移动失败，其他周期继续正常归档。
+    def reject_locked(source, destination):
+        if source == locked:
+            raise PermissionError("图片被占用")
+        return rename(source, destination)
+
+    monkeypatch.setattr(Path, "rename", reject_locked)
+    coordinator.previous_check = datetime(2026, 11, 2, 2, 59)
+    await coordinator.check_schedule(datetime(2026, 11, 2, 3))
+    await coordinator.task
+
+    # 归档摘要与系统异常都包含受影响的卷号和文件错误。
+    assert coordinator.last_run["status"] == "partial" and coordinator.last_run["archived_count"] == 1
+    saved = database.abnormal_event_repo.list_events(system_only=True)
+    assert len(saved) == 1 and "belt-locked" in saved[0]["detail"] and "图片被占用" in saved[0]["detail"]

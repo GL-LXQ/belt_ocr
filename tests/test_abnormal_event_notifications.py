@@ -214,3 +214,97 @@ def test_notification_baseline_includes_handled_history_and_checks_beyond_first_
     assert delayed_id not in [event["abnormal_event_id"] for event in result["events"]]
     assert result["latest_event_id"] == delayed_id
     assert result["has_new_pending_events"] is True
+
+
+def test_concurrent_fault_merging(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime
+    from src.enums import EventType
+
+    database = create_database(tmp_path)
+    repository = database.abnormal_event_repo
+    notified_ids = []
+    repository.notify_change = notified_ids.append
+
+    # 多个独立 SQLite 连接同时报告同一设备故障，晚到的旧现场不覆盖新现场。
+    def report_queue_fault(report_number):
+        return repository.insert(
+            100 + report_number, "1", None, "积压", event_type=EventType.MACHINE_STARTED,
+            detail=f"第 {report_number} 次", event_id=f"start-{report_number}", occupied=report_number, capacity=50,
+            frequency_value_hz=report_number / 2, frequency_meter_serial=f"FM-{report_number}",
+        )
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        reported_event_ids = list(workers.map(report_queue_fault, range(32)))
+    assert len(set(reported_event_ids)) == 1
+    event_id = reported_event_ids[0]
+    merged_event = repository.get_event(event_id)
+    assert merged_event["occurrence_count"] == 32 and merged_event["detail"] == "第 31 次"
+    assert datetime.fromisoformat(merged_event["last_occurred_time"]).timestamp() == 131
+    assert (merged_event["occupied"], merged_event["capacity"], merged_event["frequency_value_hz"]) == (31, 50, 15.5)
+    assert (merged_event["frequency_meter_serial"], merged_event["event_id"]) == ("FM-31", "start-31")
+    assert notified_ids.count(event_id) == 1 and notified_ids.count(None) == 31
+    assert not repository.get_event_page(after_event_id=event_id)["has_new_pending_events"]
+
+    # 处理后复发生成新编号并重新提醒，带周期的记录每次独立创建。
+    repository.set_handling_status(event_id, AbnormalHandlingStatus.HANDLED, 140)
+    recurrence_id = report_queue_fault(45)
+    assert recurrence_id > event_id and repository.get_event(recurrence_id)["occurrence_count"] == 1
+    assert repository.get_event_page(after_event_id=event_id)["has_new_pending_events"]
+    cycle_event_ids = [repository.insert(150, "1", cycle_id, "积压", occupied=index)
+                 for index, cycle_id in enumerate(["卷一", "卷二", "卷一"])]
+    assert len(set(cycle_event_ids)) == 3
+    assert [repository.get_event(cycle_event_id)["occupied"] for cycle_event_id in cycle_event_ids] == [0, 1, 2]
+
+
+def test_legacy_event_migration(tmp_path):
+    from contextlib import closing
+    from datetime import datetime
+
+    path = tmp_path / "old.db"
+    with closing(sqlite3.connect(path)) as connection, connection:
+        AbnormalEventRepo.prepare_event_table(connection)
+        connection.execute("INSERT INTO abnormal_events (abnormal_event_id, create_time, update_time, reason, "
+                           "handling_status) VALUES (34, 1234, 1456, '旧记录', 'handled')")
+
+    # 连续初始化两次保留主键、处理时间和原始状态。
+    initialize_database_schema(path)
+    initialize_database_schema(path)
+    event = AbnormalEventRepo(path).get_event(34)
+    assert event["handling_status"] == "handled" and event["update_time"] == 1456
+    assert event["occurrence_count"] == 1 and datetime.fromisoformat(event["last_occurred_time"]).timestamp() == 1234
+    with closing(sqlite3.connect(path)) as connection:
+        indexes = {row[1] for row in connection.execute("PRAGMA index_list(abnormal_events)")}
+        stored_time = connection.execute("SELECT last_occurred_time FROM abnormal_events").fetchone()[0]
+    assert datetime.fromisoformat(stored_time).timestamp() == 1234
+    assert {"idx_abnormal_status_id", "idx_abnormal_status_created"} <= indexes
+    assert {"idx_abnormal_created", "idx_abnormal_pending_device"} <= indexes
+    assert {"idx_abnormal_recent", "idx_abnormal_status_recent"} <= indexes
+
+
+def test_merged_event_pagination(tmp_path):
+    from src.enums import EventType
+
+    repository = create_database(tmp_path).abnormal_event_repo
+    first = repository.insert(100, "1", None, "超时", event_type=EventType.CAPTURE_FAILED)
+    different_machine = repository.insert(101, "2", None, "超时", event_type=EventType.CAPTURE_FAILED)
+    different_type = repository.insert(102, "1", None, "超时", event_type=EventType.OCR_FAILED)
+    different_reason = repository.insert(103, "1", None, "掉线", event_type=EventType.CAPTURE_FAILED)
+    assert len({first, different_machine, different_type, different_reason}) == 4
+
+    # 早期记录复发后回到第一页，铃铛仍以异常编号判断新增。
+    assert repository.insert(150, "1", None, "超时", event_type=EventType.CAPTURE_FAILED, detail="最新帧") == first
+    page = repository.get_event_page(
+        handling_status=AbnormalHandlingStatus.PENDING,
+        limit=2,
+        after_event_id=different_reason,
+    )
+    assert [row["abnormal_event_id"] for row in page["events"]] == [first, different_reason]
+    assert page["events"][0]["detail"] == "最新帧" and page["events"][0]["occurrence_count"] == 2
+    assert page["has_new_pending_events"] is False
+
+    # 相同的最近发生时间按编号倒序，人工处理不改变发生顺序。
+    tied = repository.insert(150, "3", None, "同一时刻")
+    repository.set_handling_status(different_machine, AbnormalHandlingStatus.HANDLED, 200)
+    expected = [tied, first, different_reason, different_type, different_machine]
+    assert [row["abnormal_event_id"] for row in repository.list_events()] == expected
+    assert [row["abnormal_event_id"] for row in repository.get_event_page(limit=2, offset=2)["events"]] == expected[2:4]

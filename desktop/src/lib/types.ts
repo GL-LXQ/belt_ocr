@@ -143,6 +143,7 @@ export enum RuntimeEventType {
   IO_BASELINE_RECEIVED = 'IOBaselineReceived',
   CAPTURE_COMPLETED = 'CaptureCompleted',
   CAPTURE_FAILED = 'CaptureFailed',
+  CAPTURE_SETTINGS_FAILED = 'CaptureSettingsFailed',
   OCR_COMPLETED = 'OCRCompleted',
   OCR_FAILED = 'OCRFailed',
   OCR_TIMEOUT = 'OCRTimeout',
@@ -150,6 +151,8 @@ export enum RuntimeEventType {
   CYCLE_TIMEOUT = 'CycleTimeout',
 }
 export interface AbnormalEvent {
+  occurrence_count?: number
+  last_occurred_time?: string | null
   abnormal_event_id: number
   create_time: number
   update_time: number

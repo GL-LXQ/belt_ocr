@@ -1,6 +1,8 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { ElOption } from 'element-plus'
 import { findSelect, getDescription, updateFilter } from '../testControls'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
@@ -139,6 +141,7 @@ beforeEach(() => {
     if (url.pathname === '/api/v1/machines') return success({ machines: [machine] })
     if (url.pathname === '/api/v1/abnormal-events/machines')
       return success({ machine_ids: ['1', 'retired-7'] })
+    if (url.pathname.endsWith('/log-context')) return success({ status: 'missing', message: '当日日志已过期或不存在。' })
     if (url.pathname === '/api/v1/abnormal-events/31') return success({ event })
     if (url.pathname === '/api/v1/abnormal-events') return eventPage([event])
     throw new Error(`未配置接口：${url.pathname}`)
@@ -236,7 +239,7 @@ describe('异常页布局还原', () => {
     }
     const wrapper = mountPage()
     await flushPromises()
-    expect(wrapper.get('tbody tr').findAll('td')[1]!.text()).toBe('系统级')
+    expect(wrapper.get('tbody tr').findAll('td')[2]!.text()).toBe('系统级')
 
     // 详情来源与列表一致，机器 ID 保留空值占位。
     await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
@@ -255,7 +258,7 @@ describe('异常页布局还原', () => {
     const labels = wrapper
       .findAll('.abnormal-filters .el-form-item__label')
       .map((label) => label.text())
-    expect(labels).toEqual(['异常来源', '日期'])
+    expect(labels).toEqual(['异常来源', '日期', '关键词 / 周期号'])
     const machineSelect = findSelect(wrapper, 'select[aria-label="异常来源"]')
     expect(machineSelect.props('modelValue')).toBe('__all__')
     expect(machineSelect.get('.el-select__placeholder').text()).toBe('全部异常')
@@ -356,6 +359,7 @@ describe('异常页布局还原', () => {
     await flushPromises()
 
     expect(wrapper.findAll('th').map((cell) => cell.text())).toEqual([
+      '',
       '序号',
       '异常来源',
       '记录时间',
@@ -363,10 +367,11 @@ describe('异常页布局还原', () => {
       '处理状态',
       '操作',
     ])
-    expect(wrapper.findAll('th')).toHaveLength(6)
+    expect(wrapper.findAll('th')).toHaveLength(7)
     const rows = wrapper.findAll('tbody tr')
-    expect(rows.map((row) => row.findAll('td').length)).toEqual([6, 6])
+    expect(rows.map((row) => row.findAll('td').length)).toEqual([7, 7])
     expect(rows[0]!.findAll('td').map((cell) => cell.text())).toEqual([
+      '',
       '1',
       '一号皮带机',
       formatDate(event.create_time),
@@ -374,7 +379,7 @@ describe('异常页布局还原', () => {
       '待处理',
       '查看',
     ])
-    expect(rows[1]!.findAll('td')[1]!.text()).toBe('retired-7')
+    expect(rows[1]!.findAll('td')[2]!.text()).toBe('retired-7')
     expect(
       findSelect(wrapper, 'select[aria-label="异常来源"]')
         .findAllComponents(ElOption)
@@ -403,7 +408,7 @@ describe('异常页布局还原', () => {
         : defaultRespond(url)
     const wrapper = mountPage()
     await flushPromises()
-    expect(wrapper.get('tbody td:nth-child(2)').text()).toBe('1')
+    expect(wrapper.get('tbody td:nth-child(3)').text()).toBe('1')
     expect(
       findSelect(wrapper, 'select[aria-label="异常来源"]')
         .findAllComponents(ElOption)
@@ -422,7 +427,7 @@ describe('异常页布局还原', () => {
       url.pathname === '/api/v1/abnormal-events' ? pending.promise : defaultRespond(url)
     await updateFilter(wrapper, 'select[aria-label="异常来源"]', '1')
     await wrapper.get('form').trigger('submit')
-    expect(wrapper.findAll('th')).toHaveLength(6)
+    expect(wrapper.findAll('th')).toHaveLength(7)
     expect(wrapper.get('[aria-label="查看异常事件 31"]').attributes('disabled')).toBeDefined()
     expect(wrapper.get('.results-content').attributes('inert')).toBeDefined()
     expect(wrapper.get('.pagination').text()).toContain('共 1 条')
@@ -430,7 +435,7 @@ describe('异常页布局还原', () => {
 
     pending.resolve(eventPage([]))
     await flushPromises()
-    expect(wrapper.findAll('th')).toHaveLength(6)
+    expect(wrapper.findAll('th')).toHaveLength(7)
     expect(wrapper.get('.el-table__empty-block').text()).toContain('当前条件下没有异常事件')
     expect(wrapper.get('[role="status"]').text()).toContain('当前条件下没有异常事件')
     expect(wrapper.get('.pagination').text()).toContain('共 0 条')
@@ -441,7 +446,7 @@ describe('异常页布局还原', () => {
         : defaultRespond(url)
     await clickStatusSegment(wrapper, '待处理')
     await flushPromises()
-    expect(wrapper.findAll('th')).toHaveLength(6)
+    expect(wrapper.findAll('th')).toHaveLength(7)
     expect(wrapper.find('.el-table__empty-block').exists()).toBe(true)
     expect(wrapper.get('[role="alert"]').text()).toContain('查询失败')
     expect(wrapper.get('.pagination').text()).toContain('共 0 条')
@@ -459,7 +464,7 @@ describe('异常页布局还原', () => {
       dialog
         .findAll('.abnormal-detail-summary .el-descriptions__label')
         .map((label) => label.text()),
-    ).toEqual(['异常来源', '记录时间', '处理状态', '更新时间'])
+    ).toEqual(['异常来源', '记录时间', '处理状态'])
     expect(
       dialog
         .findAll('.abnormal-detail-summary .el-descriptions__content')
@@ -468,7 +473,6 @@ describe('异常页布局还原', () => {
       '一号皮带机',
       formatDate(event.create_time),
       '待处理',
-      formatDate(event.update_time),
     ])
     expect(
       dialog
@@ -532,7 +536,7 @@ describe('异常页布局还原', () => {
       expect(labels).not.toContain('补充信息')
     }
     expect(labels).toContain('异常编号')
-    expect(labels).toContain('更新时间')
+    expect(labels).not.toContain('更新时间')
   })
 
   it('系统级事件保留空 RuntimeCycle 提示，复制失败仍可查看技术详情', async () => {
@@ -670,4 +674,79 @@ describe('异常页布局还原', () => {
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
   })
+})
+
+describe('异常页筛选与详情排版', () => {
+  const pageStyles = document.createElement('style')
+  beforeAll(() => {
+    pageStyles.textContent = readFileSync(resolve(process.cwd(), 'src/style.css'), 'utf8')
+    document.head.append(pageStyles)
+  })
+  afterAll(() => pageStyles.remove())
+
+  it('关键词控件保持 30px 透明内框并随有效输入高亮', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    const keywordInput = wrapper.get<HTMLInputElement>('input[aria-label="关键词 / 周期号"]')
+    const filterItem = keywordInput.element.closest('.mist-inline-item')!
+    const inputWrapper = filterItem.querySelector('.el-input__wrapper')!
+    expect(getComputedStyle(filterItem).height).toBe('32px')
+    expect(getComputedStyle(inputWrapper).height).toBe('30px')
+    expect(getComputedStyle(inputWrapper).minHeight).toBe('30px')
+    expect(getComputedStyle(inputWrapper).backgroundColor).toBe('rgba(0, 0, 0, 0)')
+    expect(filterItem.classList.contains('filter-active')).toBe(false)
+
+    // 获得焦点后仍然只有外框，空白输入和清空都不高亮。
+    keywordInput.element.focus()
+    await flushPromises()
+    expect(getComputedStyle(inputWrapper).boxShadow).toBe('none')
+    expect(parseFloat(getComputedStyle(inputWrapper).borderTopWidth) || 0).toBe(0)
+    await keywordInput.setValue('  ')
+    expect(filterItem.classList.contains('filter-active')).toBe(false)
+    await keywordInput.setValue('CAM-31')
+    expect(filterItem.classList.contains('filter-active')).toBe(true)
+    await keywordInput.setValue('')
+    expect(filterItem.classList.contains('filter-active')).toBe(false)
+  })
+
+  it('补充信息保留每台相机的换行，长错误可以折行', async () => {
+    const cameraDetails = '机台 1 · CAM-1：连接超时\n机台 2 · CAM-2：SDK 返回错误'
+    const defaultResponder = respond
+    respond = (url) => url.pathname.endsWith('/abnormal-events/31')
+      ? success({ event: { ...event, detail: cameraDetails } })
+      : defaultResponder(url)
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+    await flushPromises()
+    const detailCell = getDescription(wrapper.get('[role="dialog"]'), '补充信息')
+    const detailText = detailCell.get('.abnormal-detail-text').element
+    expect(detailText.textContent).toBe(cameraDetails)
+    expect(getComputedStyle(detailText).whiteSpace).toBe('pre-wrap')
+    expect(getComputedStyle(detailText).overflowWrap).toBe('anywhere')
+  })
+})
+
+it.each([
+  ['无正文也无提示', '', '暂无关联日志片段。'],
+  ['日志过期', '当日日志已过期或不存在。', '当日日志已过期或不存在。'],
+  ['请求失败', '磁盘读取失败', '日志加载失败：磁盘读取失败'],
+])('复制排查信息时区分%s', async (scenario, message, expectedText) => {
+  const defaultResponder = respond
+  respond = (url) => {
+    if (!url.pathname.endsWith('/log-context')) return defaultResponder(url)
+    if (scenario === '请求失败') {
+      return new Response(JSON.stringify({ success: false, message, data: null }), { status: 503 })
+    }
+    return success({ status: 'unmatched', text: '', message })
+  }
+  const wrapper = mountPage()
+  await flushPromises()
+  await wrapper.get('[aria-label="查看异常事件 31"]').trigger('click')
+  await flushPromises()
+  const copyButton = wrapper.get('[role="dialog"]').findAll('button').find((button) => button.text() === '一键复制排查信息')!
+  await copyButton.trigger('click')
+  await flushPromises()
+  expect(writeText).toHaveBeenCalledTimes(1)
+  expect(writeText.mock.calls[0][0].split('\n').at(-1)).toBe(expectedText)
 })

@@ -26,9 +26,9 @@ def event_service(tmp_path: Path) -> AbnormalEventService:
     repository = AbnormalEventRepo(database_path)
 
     # 写入当天两类系统异常和前后两天的系统异常。
-    for machine_id, day in [(None, 16), ("", 16), (None, 15), ("", 17)]:
+    for number, (machine_id, day) in enumerate([(None, 16), ("", 16), (None, 15), ("", 17)]):
         repository.insert(
-            datetime(2026, 10, day).timestamp(), machine_id, None, "系统异常"
+            datetime(2026, 10, day).timestamp(), machine_id, None, f"系统异常 {number}"
         )
     repository.set_handling_status(2, AbnormalHandlingStatus.HANDLED, 1)
 
@@ -169,3 +169,237 @@ def test_event_database_failure_uses_global_response(event_client, event_service
         "data": None,
     }
     assert "sqlite3.OperationalError: 测试数据库读取故障" in caplog.text
+
+
+def test_filtered_bulk_handling(event_client, event_service):
+    repository = event_service.abnormal_event_repo
+    occurred = datetime(2026, 10, 16, 12).timestamp()
+    first = repository.insert(occurred, "M-8", "belt-81", "测量失败", frequency_meter_serial="FM_%42")
+    second = repository.insert(occurred, "M-8", "belt-82", "读数异常", detail="轴承温度高")
+    third = repository.insert(occurred, "M-9", "belt-83", "读数异常", detail="轴承温度高")
+    endpoint = "abnormal-events/handling"
+
+    # 百分号和下划线按原文匹配，机器、周期、原因和详情也可检索。
+    for keyword, matches in [("_%", [first]), ("M-8", [second, first]), ("belt-82", [second]),
+                             ("测量失败", [first]), ("轴承温度", [third, second]), ("_%99", [])]:
+        data = event_client.get("abnormal-events", params={"keyword": keyword}).json()["data"]
+        assert [event["abnormal_event_id"] for event in data["events"]] == matches
+
+    # 以编号处理保持幂等，重复编号和不存在的编号不会增加条数。
+    payload = {"abnormal_event_ids": [first, first, 99999]}
+    assert event_client.put(endpoint, json=payload).json()["data"]["updated_count"] == 1
+    assert event_client.put(endpoint, json=payload).json()["data"]["updated_count"] == 0
+
+    # 按筛选处理使用与列表一致的日期、周期、来源和关键词。
+    filters = {
+        "start_date": "2026-10-16",
+        "end_date": "2026-10-16",
+        "keyword": "温度",
+        "machine_id": "M-8",
+        "cycle_id": "belt-82",
+        "handling_status": "pending",
+    }
+    assert event_client.put(endpoint, json={"filters": filters}).json()["data"]["updated_count"] == 1
+    assert event_client.put(endpoint, json={"filters": filters}).json()["data"]["updated_count"] == 0
+    assert repository.get_event(third)["handling_status"] == "pending"
+    handled = event_client.put(endpoint, json={"filters": {"handling_status": "handled"}})
+    assert handled.json()["data"]["updated_count"] == 0
+
+    # 空请求或冲突的范围均不能误操作全库，显式空筛选表示全部待处理。
+    for invalid in ({}, {"abnormal_event_ids": []}, {"filters": {}, "abnormal_event_ids": [third]}):
+        assert event_client.put(endpoint, json=invalid).status_code == 422
+    remaining = event_client.get("abnormal-events?handling_status=pending").json()["data"]["total"]
+    assert event_client.put(endpoint, json={"filters": {}}).json()["data"]["updated_count"] == remaining
+
+
+def test_cross_day_events(event_client, event_service):
+    repository = event_service.abnormal_event_repo
+    yesterday = datetime(2026, 11, 25, 23, 59, 59).timestamp()
+    today = datetime(2026, 11, 26).timestamp()
+    tomorrow = datetime(2026, 11, 27).timestamp()
+
+    # 分别构造最近落在当天、首次落在当天以及只有中间日期落在当天的记录。
+    recent = repository.insert(yesterday, "1", None, "跨日相机掉线")
+    repository.insert(today, "1", None, "跨日相机掉线")
+    first = repository.insert(today + 1, "2", None, "跨日队列积压")
+    repository.insert(tomorrow, "2", None, "跨日队列积压")
+    outside = repository.insert(yesterday, "", None, "跨日串口断线")
+    repository.insert(tomorrow, "", None, "跨日串口断线")
+
+    # 列表和批量处理使用相同的本地日期范围，次日零点不属于当天。
+    day = "2026-11-26"
+    filters = {
+        "keyword": "跨日",
+        "start_date": day,
+        "end_date": day,
+    }
+    page = event_client.get("abnormal-events", params=filters).json()["data"]
+    assert [row["abnormal_event_id"] for row in page["events"]] == [first, recent]
+    assert page["total"] == 2
+    result = event_client.put("abnormal-events/handling", json={"filters": filters}).json()["data"]
+    assert result["updated_count"] == 2
+    assert repository.get_event(outside)["handling_status"] == "pending"
+
+    # 只选开始日或结束日时，任一发生时间满足该侧条件即可。
+    for bound in ("start_date", "end_date"):
+        page = event_client.get("abnormal-events", params={bound: day, "keyword": "跨日"}).json()["data"]
+        assert page["total"] == 3
+
+
+def test_event_log_fallback(event_client, event_service, tmp_path):
+    repository = event_service.abnormal_event_repo
+    first = datetime(2026, 10, 15, 23, 59).timestamp()
+    latest = datetime(2026, 10, 16, 0, 1).timestamp()
+    event_id = repository.insert(first, "1", None, "掉线")
+    assert repository.insert(latest, "1", None, "掉线") == event_id
+    url = f"abnormal-events/{event_id}/log-context"
+    event_service.log_directory = tmp_path
+
+    # 当日文件已清理时返回明确状态，异常本身不存在时仍返回 404。
+    missing = event_client.get(url).json()["data"]
+    assert missing["status"] == "missing" and missing["match_line"] is None
+    assert event_client.get("abnormal-events/999999/log-context").status_code == 404
+
+    # 摘要兜底按时间定位，超过四十行的连续堆栈完整返回。
+    day = "2026-10-16"
+    stack = "Traceback (most recent call last):\n" + "  现场调用\n" * 65 + "OSError: 串口故障\n"
+    header = f"{day} 00:01:00 ERROR runtime "
+    (tmp_path / f"{day}.log").write_text(header + "设备故障\n" + stack, encoding="utf-8")
+    result = event_client.get(url).json()["data"]
+    assert result["matched_by"] == "timestamp" and result["file"] == f"{day}.log"
+    assert result["match_line"] == 1
+    assert stack in result["text"]
+
+    # 详细日志按完整编号定位，忽略前缀相同的编号和更近的无关时间行。
+    debug = tmp_path / "debug"
+    debug.mkdir()
+    filler = (header + "其他记录\n") * 90
+    content = header + f"abnormal_event_id={event_id} 根因现场\n" + stack + filler
+    content += header + f"abnormal_event_id={event_id}0 其他编号\n"
+    (debug / f"{day}.log").write_text(content, encoding="utf-8")
+    result = event_client.get(url).json()["data"]
+    assert result["file"] == f"debug/{day}.log" and result["matched_by"] == "abnormal_event_id"
+    assert stack in result["text"] and "其他编号" not in result["text"]
+
+
+def test_cycle_log_excerpt(event_client, event_service, tmp_path):
+    from src.service.event_log_context import MAX_CONTEXT_BYTES
+
+    event_service.log_directory = tmp_path
+    occurred = datetime(2026, 10, 16, 8).timestamp()
+    cycle_id = "abcd1234-production-26"
+    event_id = event_service.abnormal_event_repo.insert(occurred, "1", cycle_id, "超时")
+    url = f"abnormal-events/{event_id}/log-context"
+    path = tmp_path / "2026-10-16.log"
+
+    # 只有完整周期号命中，优先于创建时间完全一致的其他记录。
+    filler = "2026-10-16 08:00:00 INFO 旁路记录\n"
+    path.write_text(f"2026-10-16 06:00:00 ERROR cycle_id={cycle_id}\n" + filler * 100
+                    + f"2026-10-16 08:00:00 ERROR cycle_id={cycle_id}-extra\n", encoding="utf-8")
+    result = event_client.get(url).json()["data"]
+    assert result["matched_by"] == "cycle_id" and "-extra" not in result["text"]
+
+    # 摘要中的精确命中过大时返回提示，并清除详细日志的时间兜底片段。
+    (tmp_path / "debug").mkdir()
+    (tmp_path / "debug" / path.name).write_text(filler, encoding="utf-8")
+    path.write_text(filler.rstrip() + f" abnormal_event_id={event_id}\n" + "X" * MAX_CONTEXT_BYTES, encoding="utf-8")
+    result = event_client.get(url).json()["data"]
+    assert result["status"] == "too_large" and result["text"] == "" and result["match_line"] is None
+
+
+def test_nearest_log_timestamp(event_client, event_service, tmp_path):
+    event_service.log_directory = tmp_path
+    occurred = datetime(2026, 10, 16, 8, 0, 0, 200000).timestamp()
+    event_id = event_service.abnormal_event_repo.insert(occurred, "1", None, "读数失败")
+    path = tmp_path / "2026-10-16.log"
+
+    # 同一秒内的两组日志相隔超过四十行，最近的一组使用逗号毫秒格式。
+    text = "2026-10-16 08:00:00,199 ERROR 对应现场\n" + "2026-10-16 08:00:00.950 INFO 其他现场\n" * 90
+    path.write_text(text + "2026-10-16 08:00:00.990 ERROR 无关错误\n", encoding="utf-8")
+    result = event_client.get(f"abnormal-events/{event_id}/log-context").json()["data"]
+    assert result["matched_by"] == "timestamp" and "对应现场" in result["text"]
+    assert "无关错误" not in result["text"]
+
+
+@pytest.mark.parametrize(
+    ("debug_line", "summary_line", "matched_by", "source"),
+    [
+        ("", "12:15:00 abnormal_event_id={event_id}", "abnormal_event_id", "摘要"),
+        ("08:00:00 无关", "09:00:00 abnormal_event_id={event_id}", "abnormal_event_id", "摘要"),
+        ("12:00:01 近邻", "08:00:00 cycle_id=belt-71", "cycle_id", "摘要"),
+        ("12:00:00 cycle_id=belt-71", "08:00:00 abnormal_event_id={event_id}", "abnormal_event_id", "摘要"),
+        ("08:00:00 abnormal_event_id={event_id}", "12:00:00 abnormal_event_id={event_id}", "abnormal_event_id", "详细"),
+        ("08:00:00 cycle_id=belt-71", "12:00:00 cycle_id=belt-71", "cycle_id", "详细"),
+        ("12:04:30 近邻", "12:00:00 同秒", "timestamp", "详细"),
+        ("08:00:00 无关", "12:00:00 同秒", "timestamp", "摘要"),
+    ],
+)
+def test_log_source_priority(event_client, event_service, tmp_path, debug_line, summary_line, matched_by, source):
+    event_service.log_directory = tmp_path
+    day = "2026-10-16"
+    event_time = datetime(2026, 10, 16, 12).timestamp()
+    event_id = event_service.abnormal_event_repo.insert(event_time, "1", "belt-71", "读数失败")
+
+    # 为同一天写两份不同内容的日志，空的详细文件也保留。
+    debug_directory = tmp_path / "debug"
+    debug_directory.mkdir()
+    for directory, label, line in ((debug_directory, "详细", debug_line), (tmp_path, "摘要", summary_line)):
+        entry = f"{day} {line.format(event_id=event_id)} {label}现场\n" if line else ""
+        (directory / f"{day}.log").write_text(entry, encoding="utf-8")
+
+    # 同时核对命中方式、文件来源和返回原文。
+    context = event_client.get(f"abnormal-events/{event_id}/log-context").json()["data"]
+    expected_file = f"debug/{day}.log" if source == "详细" else f"{day}.log"
+    assert context["status"] == "available" and context["matched_by"] == matched_by
+    assert context["file"] == expected_file and f"{source}现场" in context["text"]
+    assert context["match_line"] == 1
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "expected_status"),
+    [("11:55:00", "available"), ("12:05:00", "available"), ("11:54:59.999", "unmatched"),
+     ("12:05:00.001", "unmatched"), ("08:00:00", "unmatched")],
+)
+def test_log_time_window(event_client, event_service, tmp_path, timestamp, expected_status):
+    event_service.log_directory = tmp_path
+    event_time = datetime(2026, 10, 16, 12).timestamp()
+    event_id = event_service.abnormal_event_repo.insert(event_time, "", None, "设备中断")
+    log_name = "2026-10-16.log"
+
+    # 两份文件都存在，摘要只保留数小时后的无关记录。
+    (tmp_path / "debug").mkdir()
+    (tmp_path / "debug" / log_name).write_text(f"2026-10-16 {timestamp} INFO 详细记录\n", encoding="utf-8")
+    (tmp_path / log_name).write_text("2026-10-16 16:00:00 WARN 其他机器\n", encoding="utf-8")
+    context = event_client.get(f"abnormal-events/{event_id}/log-context").json()["data"]
+    assert context["status"] == expected_status
+    if expected_status == "unmatched":
+        assert context["match_line"] is None and context["matched_by"] is None and context["text"] == ""
+    else:
+        assert context["matched_by"] == "timestamp" and "详细记录" in context["text"]
+
+
+@pytest.mark.parametrize("long_context, expected_line", [(False, 41), (True, 2)])
+def test_excerpt_match_line(event_client, event_service, tmp_path, long_context, expected_line):
+    from src.service.event_log_context import MAX_CONTEXT_BYTES
+
+    event_service.log_directory = tmp_path
+    latest = datetime(2026, 10, 16, 8).timestamp()
+    repository = event_service.abnormal_event_repo
+    event_id = repository.insert(latest - 1, "1", None, "掉线")
+    assert repository.insert(latest, "1", None, "掉线") == event_id
+
+    # 同一编号的两次发生都能出现在片段内，定位选最近的一次。
+    header = "2026-10-16 07:59:59 INFO "
+    context = (header + "上文\r\n") * 45
+    if long_context:
+        context = header + "X" * (MAX_CONTEXT_BYTES - 60) + "\r\n"
+    previous = f"{header}abnormal_event_id={event_id} 第一次\r\n"
+    anchor = f"2026-10-16 08:00:00 ERROR abnormal_event_id={event_id} 第二次"
+    stack = "\r\nTraceback (most recent call last):\r\n  值班现场\r\nRuntimeError: 相机掉线\r\n"
+    (tmp_path / "2026-10-16.log").write_bytes((context + previous + anchor + stack).encode())
+
+    # 行号在字节裁剪后计算，原文和堆栈中的换行符保持完整。
+    result = event_client.get(f"abnormal-events/{event_id}/log-context").json()["data"]
+    assert result["match_line"] == expected_line
+    assert result["text"].splitlines()[expected_line - 1] == anchor
+    assert previous in result["text"] and result["text"].endswith(anchor + stack)

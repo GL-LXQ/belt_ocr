@@ -22,7 +22,7 @@ class RuntimeEvent:
     cycle_id: str | None = None  # 事件所属的周期编号，机器级事件为空
     payload: Any = None  # 事件携带的业务数据
     event_id: str = field(default_factory=lambda: uuid4().hex)  # 本次事件的唯一编号
-    acknowledgement: asyncio.Future[None] | None = None  # 本次事件的处理回执
+    acknowledgement: asyncio.Future[str | None] | None = None  # 处理回执，中断时携带实际受影响的周期编号
 
     # 事件创建时的 UTC 时间。
     occurred_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())

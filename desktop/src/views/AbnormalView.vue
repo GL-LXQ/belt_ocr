@@ -1,23 +1,26 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import type { DropdownInstance } from 'element-plus'
+import type { DropdownInstance, TableInstance } from 'element-plus'
 import {
   ArrowDown,
   Calendar,
+  Check,
   CopyDocument,
   Cpu,
   Document,
+  Finished,
   Refresh,
   Search,
   View,
 } from '@element-plus/icons-vue'
-import { invoke } from '@tauri-apps/api/core'
+import { invoke, isTauri } from '@tauri-apps/api/core'
 import { api, query, errorText } from '../lib/api'
 import { formatDate } from '../lib/format'
 import { AbnormalHandlingStatus, type AbnormalEvent, type Machine } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import { abnormalEventsHandlingChange } from '../composables/useAbnormalNotifications'
+import AbnormalDiagnostics from '../components/AbnormalDiagnostics.vue'
 import StatePanel from '../components/StatePanel.vue'
 import DateRangeFilter from '../components/DateRangeFilter.vue'
 import ResultsRegion from '../components/ResultsRegion.vue'
@@ -25,7 +28,8 @@ import {
   resolveAdjustedPage,
   usePagedTableRowHeight,
 } from '../composables/usePagedTableRowHeight'
-const empty = () => ({
+const createEmptyFilters = () => ({
+  keyword: '',
   machine_id: '',
   system_only: '',
   start_date: '',
@@ -37,13 +41,13 @@ const router = useRouter()
 // 将全部、系统级和机器选项转换为对应查询条件。
 const ALL_FILTER_OPTION = '__all__'
 const SYSTEM_FILTER_OPTION = '__system__'
-const filters = ref(empty())
+const draftFilters = ref(createEmptyFilters())
 const sourceSelectValue = computed({
   get: () =>
-    filters.value.system_only ? SYSTEM_FILTER_OPTION : filters.value.machine_id || ALL_FILTER_OPTION,
+    draftFilters.value.system_only ? SYSTEM_FILTER_OPTION : draftFilters.value.machine_id || ALL_FILTER_OPTION,
   set: (value: string) => {
-    filters.value.system_only = value === SYSTEM_FILTER_OPTION ? 'true' : ''
-    filters.value.machine_id =
+    draftFilters.value.system_only = value === SYSTEM_FILTER_OPTION ? 'true' : ''
+    draftFilters.value.machine_id =
       value === ALL_FILTER_OPTION || value === SYSTEM_FILTER_OPTION ? '' : value
   },
 })
@@ -53,7 +57,7 @@ const handlingSegments = [
   { value: AbnormalHandlingStatus.HANDLED, label: '已处理', tone: 'handled' },
 ] as const
 
-const applied = ref(empty())
+const appliedFilters = ref(createEmptyFilters())
 const machines = ref<string[]>([])
 const page = ref(1)
 const request = useRequest<{
@@ -65,6 +69,13 @@ const request = useRequest<{
 }>()
 const { data, loading, error } = request
 const detail = useRequest<{ event: AbnormalEvent | null }>()
+// 更新时间与已展示的发生时间相同时省略。
+const showUpdateTime = computed(() => {
+  const event = detail.data.value?.event
+  if (!event) return false
+  const updated = formatDate(event.update_time)
+  return updated !== formatDate(event.create_time) && updated !== formatDate(event.last_occurred_time ?? event.create_time)
+})
 const machineRequest = useRequest<{ machines: Machine[] }>()
 const machineNames = computed(() =>
   Object.fromEntries(
@@ -85,12 +96,16 @@ const machineOptions = computed(() => {
     ...new Set([
       ...machines.value,
       ...(typeof targetMachine === 'string' && targetMachine ? [targetMachine] : []),
-      ...(filters.value.machine_id ? [filters.value.machine_id] : []),
+      ...(draftFilters.value.machine_id ? [draftFilters.value.machine_id] : []),
     ]),
   ]
 })
-const selected = ref<number | null>(null)
+const detailEventId = ref<number | null>(null)
 const events = computed(() => data.value?.events ?? [])
+const eventTable = ref<TableInstance>()
+const selectedEventIds = ref<number[]>([])
+const batchConfirmation = ref<{ text: string; payload: object } | null>(null)
+const batchSaving = ref(false)
 const tracebackExpanded = ref(false)
 const copyMessage = ref('')
 const copyError = ref('')
@@ -114,7 +129,7 @@ const detailHandlingError = ref('')
 const handlingMessage = ref('')
 const detailHandlingMessage = ref('')
 let copySequence = 0
-let listSequence = 0
+let listVersion = 0
 let detailSequence = 0
 const loadedQuery = ref('')
 const requestedQuery = ref('')
@@ -141,31 +156,35 @@ const { resultsContainer, syncTableLayout } = usePagedTableRowHeight(
         previousPageSize,
         nextPageSize,
       )
-      void load(targetPage)
+      void loadEventPage(targetPage)
     },
   },
 )
 /**
  * 读取异常事件的服务端分页。
- * Args: target: 要读取的页码。
+ * Args: targetPage: 要读取的页码。
  * Returns: Promise<void>；更新事件、总数和分页状态。
  */
-async function load(target = page.value) {
+async function loadEventPage(targetPage = page.value) {
+  // 清除表格勾选，selection-change 同步批量处理的编号。
+  eventTable.value?.clearSelection()
+
   // 关闭处理菜单并清除上次列表操作的反馈。
-  listSequence += 1
+  listVersion += 1
+  batchConfirmation.value = null
   handlingMenuId.value = null
   handlingError.value = ''
   handlingMessage.value = ''
   // 固定本次筛选条件和动态页大小，记录请求的页码和查询标识。
-  const currentFilters = { ...applied.value }
+  const currentFilters = { ...appliedFilters.value }
   const currentPageSize = tablePageSize.value
-  const nextQuery = query({ ...currentFilters, page: target, page_size: currentPageSize })
-  page.value = target
+  const nextQuery = query({ ...currentFilters, page: targetPage, page_size: currentPageSize })
+  page.value = targetPage
   requestedQuery.value = nextQuery
 
   // 保留旧结果等待新页；目标页超过末页时继续读取新的末页。
   await request.run(async (signal) => {
-    let currentPage = target
+    let currentPage = targetPage
     while (true) {
       const currentQuery = query({
         ...currentFilters,
@@ -188,7 +207,7 @@ watch(
     if (!result) return
     page.value = result.page
     loadedQuery.value = query({
-      ...applied.value,
+      ...appliedFilters.value,
       page: result.page,
       page_size: result.page_size ?? tablePageSize.value,
     })
@@ -203,10 +222,10 @@ watch(
  * Args: 无。
  * Returns: 无；发起第一页读取。
  */
-function search() {
-  applied.value = { ...filters.value }
+function applyFilters() {
+  appliedFilters.value = { ...draftFilters.value, keyword: draftFilters.value.keyword.trim() }
   page.value = 1
-  void load()
+  void loadEventPage()
 }
 /**
  * 快捷切换处理状态并立即按当前筛选重新查询。
@@ -214,30 +233,31 @@ function search() {
  * Returns: 无；更新状态筛选并发起第一页查询。
  */
 function selectHandlingStatus(status: AbnormalHandlingStatus | '') {
-  filters.value = {
-    ...filters.value,
+  draftFilters.value = {
+    ...draftFilters.value,
     handling_status: status,
   }
-  search()
+  applyFilters()
 }
 
 // 整理已生效的来源、状态与日期条件标签，支持单条快速清除。
 const appliedFilterTags = computed(() => {
   const tags: { key: string; label: string }[] = []
-  if (applied.value.system_only) {
+  if (appliedFilters.value.keyword) tags.push({ key: 'keyword', label: `关键词：${appliedFilters.value.keyword}` })
+  if (appliedFilters.value.system_only) {
     tags.push({ key: 'source', label: '来源：系统级异常' })
-  } else if (applied.value.machine_id) {
-    tags.push({ key: 'source', label: `来源：${formatEventSource(applied.value.machine_id)}` })
+  } else if (appliedFilters.value.machine_id) {
+    tags.push({ key: 'source', label: `来源：${formatEventSource(appliedFilters.value.machine_id)}` })
   }
-  if (applied.value.handling_status) {
+  if (appliedFilters.value.handling_status) {
     const label =
-      applied.value.handling_status === AbnormalHandlingStatus.PENDING ? '待处理' : '已处理'
+      appliedFilters.value.handling_status === AbnormalHandlingStatus.PENDING ? '待处理' : '已处理'
     tags.push({ key: 'handling', label: `状态：${label}` })
   }
-  if (applied.value.start_date || applied.value.end_date) {
+  if (appliedFilters.value.start_date || appliedFilters.value.end_date) {
     tags.push({
       key: 'date',
-      label: `日期：${applied.value.start_date || '开始'} 至 ${applied.value.end_date || '结束'}`,
+      label: `日期：${appliedFilters.value.start_date || '开始'} 至 ${appliedFilters.value.end_date || '结束'}`,
     })
   }
   return tags
@@ -245,8 +265,9 @@ const appliedFilterTags = computed(() => {
 
 // 移除单条已生效筛选条件并立即重新查询。
 function removeAppliedFilter(key: string) {
-  const nextFilters = { ...applied.value }
-  if (key === 'source') {
+  const nextFilters = { ...appliedFilters.value }
+  if (key === 'keyword') nextFilters.keyword = ''
+  else if (key === 'source') {
     nextFilters.machine_id = ''
     nextFilters.system_only = ''
   } else if (key === 'handling') {
@@ -255,8 +276,8 @@ function removeAppliedFilter(key: string) {
     nextFilters.start_date = ''
     nextFilters.end_date = ''
   }
-  filters.value = nextFilters
-  search()
+  draftFilters.value = nextFilters
+  applyFilters()
 }
 
 /**
@@ -264,9 +285,9 @@ function removeAppliedFilter(key: string) {
  * Args: 无。
  * Returns: 无；草稿与已应用条件重置。
  */
-function reset() {
-  filters.value = empty()
-  search()
+function resetFilters() {
+  draftFilters.value = createEmptyFilters()
+  applyFilters()
 }
 /**
  * 读取用户选中的完整异常事件。
@@ -279,7 +300,7 @@ async function showEvent(id: number) {
   logError.value = ''
   detailHandlingError.value = ''
   detailHandlingMessage.value = ''
-  selected.value = id
+  detailEventId.value = id
 
   // 重新折叠技术详情并清除上一条事件的复制状态。
   tracebackExpanded.value = false
@@ -302,7 +323,7 @@ function closeDetail() {
   logError.value = ''
   detailHandlingError.value = ''
   detailHandlingMessage.value = ''
-  selected.value = null
+  detailEventId.value = null
 
   // 清除技术详情展开状态和未完成的复制反馈。
   tracebackExpanded.value = false
@@ -329,12 +350,16 @@ function closeDetail() {
 async function openAbnormalEventLog() {
   const event = detail.data.value?.event
   if (!event || openingLog.value) return
+  if (!isTauri()) {
+    logError.value = '请在桌面应用中打开日志文件，浏览器内可查看或复制关联日志。'
+    return
+  }
   const currentDetail = detailSequence
   openingLog.value = true
   logError.value = ''
 
   // 将秒时间戳转换为本地年月日。
-  const recordedDate = new Date(event.create_time * 1000)
+  const recordedDate = new Date(event.last_occurred_time ?? event.create_time * 1000)
   const year = String(recordedDate.getFullYear()).padStart(4, '0')
   const month = String(recordedDate.getMonth() + 1).padStart(2, '0')
   const day = String(recordedDate.getDate()).padStart(2, '0')
@@ -357,10 +382,10 @@ async function openAbnormalEventLog() {
  *   Promise<void> // 成功后显示服务端状态，失败时保留原状态并提示错误
  */
 async function updateHandling(event: AbnormalEvent) {
-  if (savingEventId.value !== null || loading.value || stale.value) return
+  if (savingEventId.value !== null || batchSaving.value || loading.value || stale.value) return
   handlingMenuId.value = null
   const eventId = event.abnormal_event_id
-  const currentList = listSequence
+  const submittedListVersion = listVersion
   const currentDetail = detailSequence
 
   // 保存期间禁用重复操作，保留列表和详情中的已确认状态。
@@ -386,7 +411,7 @@ async function updateHandling(event: AbnormalEvent) {
     refreshingHandling.value = true
 
     // 取消同一事件的旧详情读取，再展示服务端确认的事件。
-    if (selected.value === eventId) {
+    if (detailEventId.value === eventId) {
       detail.cancel()
       detail.error.value = ''
       detail.data.value = result
@@ -394,22 +419,66 @@ async function updateHandling(event: AbnormalEvent) {
     }
 
     // 使用当前已应用条件和页码刷新，保留尚未提交的筛选草稿。
-    const sameList = currentList === listSequence
-    const refresh = load()
-    if (sameList)
+    const listVersionMatches = submittedListVersion === listVersion
+    const listReload = loadEventPage()
+    if (listVersionMatches)
       handlingMessage.value = `异常事件 ${eventId} 已设为${result.event.handling_status === AbnormalHandlingStatus.PENDING ? '待处理' : '已处理'}。`
-    await refresh
+    await listReload
   } catch (failure) {
     if (!active) return
     const message = `异常事件 ${eventId} 的处理状态未保存：${errorText(failure)}`
-    if (currentList === listSequence) handlingError.value = message
-    if (selected.value === eventId && currentDetail === detailSequence)
+    if (submittedListVersion === listVersion) handlingError.value = message
+    if (detailEventId.value === eventId && currentDetail === detailSequence)
       detailHandlingError.value = message
   } finally {
     savingEventId.value = null
     refreshingHandling.value = false
   }
 }
+/** 固定勾选编号或已应用条件，显示本次批量处理的确认范围。 */
+function openBatchConfirmation(batchScope: 'selected' | 'filtered') {
+  if (loading.value || stale.value || batchSaving.value || savingEventId.value !== null) return
+  if (batchScope === 'selected') {
+    batchConfirmation.value = {
+      text: `将勾选的 ${selectedEventIds.value.length} 条待处理事件标记为已处理？`,
+      payload: { abnormal_event_ids: [...selectedEventIds.value] },
+    }
+  } else {
+    const batchFilters = Object.fromEntries(Object.entries(appliedFilters.value).filter(([, value]) => value !== ''))
+    batchConfirmation.value = {
+      text: '将当前已应用筛选条件下所有待处理事件标记为已处理？范围包含全部分页。',
+      payload: { filters: batchFilters },
+    }
+  }
+}
+
+/** 提交已确认的处理范围，刷新当前页和共享异常提醒。 */
+async function markEventsHandled() {
+  const confirmation = batchConfirmation.value
+  if (!confirmation || batchSaving.value) return
+  batchSaving.value = true
+  batchConfirmation.value = null
+  const submittedListVersion = listVersion
+  try {
+    const { updated_count: updatedCount } = await api<{ updated_count: number }>('/abnormal-events/handling', {
+      method: 'PUT',
+      body: JSON.stringify(confirmation.payload),
+    })
+    abnormalEventsHandlingChange.value += 1
+    if (!active) return
+
+    // 刷新当前筛选和分页，再展示本次实际处理的条数。
+    const listVersionMatches = submittedListVersion === listVersion
+    const listReload = loadEventPage()
+    if (listVersionMatches) handlingMessage.value = `已将 ${updatedCount} 条异常标记为已处理。`
+    await listReload
+  } catch (failure) {
+    if (active && submittedListVersion === listVersion) handlingError.value = `批量处理失败：${errorText(failure)}`
+  } finally {
+    batchSaving.value = false
+  }
+}
+
 /**
  * 按用户点击复制原始字段并显示结果。
  * Args: value: 原始文本；label: 提示中的字段名称。
@@ -442,10 +511,10 @@ function loadRouteSelection() {
   const targetMachine = route.query.machine_id
   if (typeof targetMachine === 'string' && targetMachine) {
     // 显式机器入口重置日期、处理状态、已应用条件和页码。
-    filters.value = { ...empty(), machine_id: targetMachine }
-    search()
+    draftFilters.value = { ...createEmptyFilters(), machine_id: targetMachine }
+    applyFilters()
   } else {
-    void load()
+    void loadEventPage()
   }
 
   // 路由指定异常编号时直接打开详情，不依赖列表所在页。
@@ -460,6 +529,7 @@ onScopeDispose(() => {
 // 缓存离页时卸载菜单浮层并关闭异常详情。
 onDeactivated(() => {
   menusActive.value = false
+  batchConfirmation.value = null
   active = false
   handlingMenuId.value = null
   closeDetail()
@@ -517,7 +587,7 @@ watch(
     <section class="table-page-shell">
       <ElForm
         class="filter-panel record-filters mist-filters-shell abnormal-filters"
-        @submit.prevent="search"
+        @submit.prevent="applyFilters"
       >
         <div class="mist-filter-primary">
           <!-- 左侧快捷状态分段，点击一键按处理状态筛选。 -->
@@ -527,8 +597,8 @@ watch(
               :key="item.value || 'all'"
               type="button"
               class="status-segment-btn"
-              :class="[`tone-${item.tone}`, { active: filters.handling_status === item.value }]"
-              :aria-pressed="filters.handling_status === item.value"
+              :class="[`tone-${item.tone}`, { active: draftFilters.handling_status === item.value }]"
+              :aria-pressed="draftFilters.handling_status === item.value"
               :disabled="loading"
               @click="selectHandlingStatus(item.value)"
             >
@@ -541,7 +611,7 @@ watch(
           <div class="mist-core-filters">
             <ElFormItem
               class="mist-inline-item"
-              :class="{ 'filter-active': Boolean(filters.machine_id || filters.system_only) }"
+              :class="{ 'filter-active': Boolean(draftFilters.machine_id || draftFilters.system_only) }"
             >
               <template #label>
                 <span class="filter-label">
@@ -562,7 +632,7 @@ watch(
 
             <ElFormItem
               class="mist-inline-item filter-date"
-              :class="{ 'filter-active': Boolean(filters.start_date || filters.end_date) }"
+              :class="{ 'filter-active': Boolean(draftFilters.start_date || draftFilters.end_date) }"
             >
               <template #label>
                 <span class="filter-label">
@@ -570,16 +640,24 @@ watch(
                 </span>
               </template>
               <DateRangeFilter
-                :start-date="filters.start_date"
-                :end-date="filters.end_date"
-                @update:range="filters = { ...filters, ...$event }"
+                :start-date="draftFilters.start_date"
+                :end-date="draftFilters.end_date"
+                @update:range="draftFilters = { ...draftFilters, ...$event }"
               />
+            </ElFormItem>
+            <ElFormItem
+              class="mist-inline-item"
+              :class="{ 'filter-active': Boolean(draftFilters.keyword.trim()) }"
+              label="关键词 / 周期号"
+            >
+              <ElInput v-model="draftFilters.keyword" aria-label="关键词 / 周期号" clearable maxlength="500"
+                placeholder="原因、周期号、设备编号" />
             </ElFormItem>
           </div>
 
           <!-- 右侧重置与主查询按钮。 -->
           <div class="filter-actions mist-filter-actions">
-            <ElButton class="mist-reset-btn" @click="reset">
+            <ElButton class="mist-reset-btn" @click="resetFilters">
               <ElIcon aria-hidden="true"><Refresh /></ElIcon>
               重置
             </ElButton>
@@ -634,6 +712,45 @@ watch(
       class="panel table-panel table-results abnormal-events-panel"
       :aria-busy="loading"
     >
+      <div class="abnormal-batch-toolbar">
+        <div class="abnormal-batch-summary">
+          <template v-if="selectedEventIds.length">
+            <span class="batch-selection-dot" aria-hidden="true" />
+            <span class="batch-selection-text">
+              已勾选 <strong>{{ selectedEventIds.length }}</strong> 条待处理
+            </span>
+            <ElButton
+              link
+              type="primary"
+              class="batch-clear-link"
+              :disabled="batchSaving || loading || stale"
+              @click="eventTable?.clearSelection()"
+              >取消勾选</ElButton
+            >
+          </template>
+          <span v-else class="batch-selection-hint">勾选待处理异常可批量标记已处理</span>
+        </div>
+        <div class="abnormal-batch-actions">
+          <ElButton
+            :type="selectedEventIds.length ? 'primary' : 'default'"
+            :icon="Check"
+            class="batch-action-btn batch-selected-btn"
+            :disabled="!selectedEventIds.length || batchSaving || savingEventId !== null || loading || stale"
+            @click="openBatchConfirmation('selected')"
+            >勾选项标为已处理{{ selectedEventIds.length ? `（${selectedEventIds.length}）` : '' }}</ElButton
+          >
+          <span class="batch-action-divider" aria-hidden="true" />
+          <ElButton
+            text
+            :icon="Finished"
+            class="batch-action-btn batch-filtered-btn"
+            title="将当前筛选下所有分页的待处理异常标记为已处理"
+            :disabled="!data?.total || appliedFilters.handling_status === 'handled' || batchSaving || savingEventId !== null || loading || stale"
+            @click="openBatchConfirmation('filtered')"
+            >全部标为已处理</ElButton
+          >
+        </div>
+      </div>
       <ResultsRegion
         :busy="loading && Boolean(data)"
         :blocked="Boolean(data) && (loading || stale)"
@@ -654,15 +771,19 @@ watch(
             :closable="false"
           >
             更新失败，显示上次查询结果：{{ error
-            }}<ElButton text @click="load()">重新读取</ElButton>
+            }}<ElButton text @click="loadEventPage()">重新读取</ElButton>
           </ElAlert>
         </template>
         <ElTable
+          ref="eventTable"
           :data="events"
           row-key="abnormal_event_id"
           class="abnormal-events-table"
           aria-label="异常事件列表"
+          @selection-change="(rows: AbnormalEvent[]) => selectedEventIds = rows.map(row => row.abnormal_event_id)"
         >
+          <ElTableColumn type="selection" width="48"
+            :selectable="(event: AbnormalEvent) => event.handling_status === 'pending' && !batchSaving" />
           <!-- 序号 72px、异常原因 340px 固定，其余列用最小宽度均分剩余空间。 -->
           <ElTableColumn label="序号" width="72" class-name="abnormal-row-number">
             <template #default="{ $index }">{{
@@ -674,8 +795,13 @@ watch(
               formatEventSource(event.machine_id)
             }}</template>
           </ElTableColumn>
-          <ElTableColumn label="记录时间" min-width="120" show-overflow-tooltip>
-            <template #default="{ row: event }">{{ formatDate(event.create_time) }}</template>
+          <ElTableColumn label="记录时间" min-width="165">
+            <template #default="{ row: event }">
+              {{ formatDate(event.create_time) }}
+              <small v-if="event.occurrence_count > 1" class="recent-occurrence">
+                最近 {{ formatDate(event.last_occurred_time ?? event.create_time, 'short') }}
+              </small>
+            </template>
           </ElTableColumn>
           <ElTableColumn
             prop="reason"
@@ -683,7 +809,13 @@ watch(
             width="340"
             show-overflow-tooltip
             class-name="abnormal-reason-cell"
-          />
+          >
+            <template #default="{ row: event }">
+              <ElTag v-if="event.occurrence_count > 1" size="small" type="warning" class="occurrence-count">
+                {{ event.occurrence_count }} 次
+              </ElTag>{{ event.reason }}
+            </template>
+          </ElTableColumn>
           <ElTableColumn label="处理状态" min-width="120" align="center">
             <template #default="{ row: event }">
               <ElDropdown
@@ -691,7 +823,7 @@ watch(
                 trigger="click"
                 :show-timeout="0"
                 :hide-timeout="0"
-                :disabled="savingEventId !== null || loading || stale"
+                :disabled="savingEventId !== null || batchSaving || loading || stale"
                 :persistent="false"
                 :ref="
                   (instance: unknown) => {
@@ -715,7 +847,7 @@ watch(
                   :type="
                     event.handling_status === AbnormalHandlingStatus.PENDING ? 'warning' : 'primary'
                   "
-                  :disabled="savingEventId !== null || loading || stale"
+                  :disabled="savingEventId !== null || batchSaving || loading || stale"
                   :loading="savingEventId === event.abnormal_event_id"
                   :aria-busy="savingEventId === event.abnormal_event_id"
                   :aria-label="`更改异常事件 ${event.abnormal_event_id} 的处理状态`"
@@ -727,7 +859,7 @@ watch(
                   ><ElDropdownMenu>
                     <ElDropdownItem
                       command="toggle"
-                      :disabled="savingEventId !== null || loading || stale"
+                      :disabled="savingEventId !== null || batchSaving || loading || stale"
                       :aria-label="
                         event.handling_status === AbnormalHandlingStatus.PENDING
                           ? `标记异常事件 ${event.abnormal_event_id} 为已处理`
@@ -752,7 +884,7 @@ watch(
                 type="primary"
                 :icon="View"
                 class="abnormal-view-button"
-                :disabled="loading || stale"
+                :disabled="batchSaving || loading || stale"
                 :aria-label="`查看异常事件 ${event.abnormal_event_id}`"
                 @click="showEvent(event.abnormal_event_id)"
                 >查看</ElButton
@@ -765,8 +897,7 @@ watch(
               :error="data ? '' : error"
               :empty="Boolean(data && !events.length)"
               :title="stale ? '上次查询没有异常事件' : '当前条件下没有异常事件'"
-              description="所有异常均按原始记录展示。"
-              @retry="load()"
+              @retry="loadEventPage()"
           /></template>
         </ElTable>
         <template #footer>
@@ -780,7 +911,7 @@ watch(
               :page-count="Math.max(1, data.total_pages)"
               layout="prev, pager, next"
               :disabled="loading || stale"
-              @current-change="load"
+              @current-change="loadEventPage"
             />
           </div>
           <div v-else class="pagination">— 条事件</div>
@@ -788,8 +919,16 @@ watch(
       </ResultsRegion>
     </section>
     </section>
+    <ElDialog :model-value="batchConfirmation !== null" title="确认批量处理" width="440" align-center
+      @update:model-value="!$event && (batchConfirmation = null)">
+      <p>{{ batchConfirmation?.text }}</p>
+      <template #footer>
+        <ElButton @click="batchConfirmation = null">取消</ElButton>
+        <ElButton type="primary" @click="markEventsHandled">确认标为已处理</ElButton>
+      </template>
+    </ElDialog>
     <ElDialog
-      :model-value="selected !== null"
+      :model-value="detailEventId !== null"
       title="事件详情"
       class="abnormal-event-dialog"
       width="720"
@@ -804,7 +943,7 @@ watch(
         :empty="Boolean(detail.data.value && !detail.data.value.event)"
         title="该异常事件已不存在"
         description="关闭详情后重新查询异常列表。"
-        @retry="selected !== null && showEvent(selected)"
+        @retry="detailEventId !== null && showEvent(detailEventId)"
       />
       <template v-if="detail.data.value?.event">
         <h3 class="abnormal-detail-reason">{{ detail.data.value.event.reason }}</h3>
@@ -836,7 +975,7 @@ watch(
               }}</ElTag
             ></ElDescriptionsItem
           >
-          <ElDescriptionsItem label="更新时间">{{
+          <ElDescriptionsItem v-if="showUpdateTime" label="更新时间">{{
             formatDate(detail.data.value.event.update_time)
           }}</ElDescriptionsItem>
         </ElDescriptions>
@@ -884,11 +1023,13 @@ watch(
               >
             </div></ElDescriptionsItem
           >
-          <ElDescriptionsItem v-if="detail.data.value.event.detail" label="补充信息">{{
-            detail.data.value.event.detail
-          }}</ElDescriptionsItem>
+          <ElDescriptionsItem v-if="detail.data.value.event.detail" label="补充信息">
+            <span class="abnormal-detail-text">{{ detail.data.value.event.detail }}</span>
+          </ElDescriptionsItem>
         </ElDescriptions>
-        <ElAlert v-if="logError" type="error" :closable="false" :title="logError" />
+        <AbnormalDiagnostics :event="detail.data.value.event" :source-label="formatEventSource(detail.data.value.event.machine_id)"
+          :copying-label="copyingLabel" @copy="copyValue" />
+        <ElAlert v-if="logError" :type="isTauri() ? 'error' : 'info'" :closable="false" :title="logError" />
         <ElAlert
           v-if="copyMessage"
           type="success"
@@ -945,13 +1086,13 @@ watch(
               ? `标记异常事件 ${detail.data.value.event.abnormal_event_id} 为已处理`
               : `将异常事件 ${detail.data.value.event.abnormal_event_id} 设为待处理`
           "
-          :disabled="savingEventId !== null || loading || stale"
-          :loading="savingEventId !== null && savingEventId === selected"
-          :aria-busy="savingEventId !== null && savingEventId === selected"
+          :disabled="savingEventId !== null || batchSaving || loading || stale"
+          :loading="savingEventId !== null && savingEventId === detailEventId"
+          :aria-busy="savingEventId !== null && savingEventId === detailEventId"
           @click="updateHandling(detail.data.value.event)"
         >
           {{
-            savingEventId !== null && savingEventId === selected
+            savingEventId !== null && savingEventId === detailEventId
               ? refreshingHandling
                 ? '正在更新'
                 : '正在保存'
@@ -966,6 +1107,93 @@ watch(
 </template>
 
 <style scoped>
+/* 表格顶部批量处理工具栏，与上方雾灰筛选栏保持同一紧凑比例。 */
+.abnormal-batch-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  min-height: 44px;
+  padding: 6px 14px;
+  background: var(--mist-surface-subtle);
+  border-bottom: 1px solid var(--mist-border-soft);
+}
+.abnormal-batch-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.batch-selection-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--el-color-primary);
+  flex: none;
+}
+.batch-selection-text {
+  color: var(--el-text-color-primary);
+  font-variant-numeric: tabular-nums;
+}
+.batch-selection-text strong {
+  color: var(--el-color-primary);
+  font-weight: 600;
+}
+.batch-selection-hint {
+  color: var(--el-text-color-secondary);
+}
+.batch-clear-link {
+  height: auto;
+  padding: 0 2px;
+  font-size: 12px;
+}
+.abnormal-batch-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.abnormal-batch-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+.abnormal-batch-actions :deep(.batch-action-btn) {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+}
+.batch-action-divider {
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: var(--mist-border);
+  flex: none;
+}
+.abnormal-batch-actions :deep(.batch-filtered-btn) {
+  padding: 0 8px;
+  border-color: transparent;
+  background: transparent;
+}
+.abnormal-batch-actions :deep(.batch-filtered-btn:not(.is-disabled)) {
+  color: var(--el-text-color-secondary);
+}
+.abnormal-batch-actions :deep(.batch-filtered-btn:not(.is-disabled):hover),
+.abnormal-batch-actions :deep(.batch-filtered-btn:not(.is-disabled):focus-visible) {
+  color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+}
+.occurrence-count { margin-right: 6px; }
+.recent-occurrence {
+  display: block;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 /* 与历史记录页统一的雾灰实验室卡片边框与圆角。 */
 .abnormal-events-panel {
   border-color: var(--mist-border);
