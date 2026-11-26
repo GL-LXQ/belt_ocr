@@ -92,6 +92,23 @@ class FrequencyInput(BaseModel):
         return value
 
 
+class RecordEditInput(FrequencyInput):
+    """保存正常或已复核周期的事后文字与频率修改。"""
+
+    model_config = ConfigDict(extra="forbid")
+    reviewed_items: list[ReviewItem] | None = None
+    reviewed_frequency_hz: str | int | float | None = None
+
+    @model_validator(mode="after")
+    def validate_edit_fields(self) -> "RecordEditInput":
+        """要求至少提交文字或频率中的一项修订。"""
+        has_text = self.reviewed_items is not None
+        has_frequency = "reviewed_frequency_hz" in self.model_fields_set
+        if not has_text and not has_frequency:
+            raise ValueError("请至少提供文字或频率修订内容。")
+        return self
+
+
 class ReviewInput(FrequencyInput):
     """保存本次人工复核文字、频率和最终留存证据图片。"""
 

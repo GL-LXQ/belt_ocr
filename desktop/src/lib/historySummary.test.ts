@@ -77,6 +77,39 @@ describe('historySummary 历史摘要与详情分槽', () => {
     expect(empty.plainText).toBe('--')
   })
 
+  it('正常记录事后改字或全清空文字时，按最新人工结果展示摘要', () => {
+    const edited = buildRecordSummary(
+      createRecord({
+        needs_review: false,
+        reviewed_at: null,
+        reviewed_lines: ['UPDATEDLONG01', '777'],
+        reviewed_items: [
+          { category: 'long', text: 'UPDATEDLONG01' },
+          { category: '3', text: '777' },
+        ],
+      }),
+    )
+    expect(edited).toMatchObject({
+      mode: 'slots',
+      longText: 'UPDATEDLONG01',
+      code3: '777',
+      code2: '',
+      serials: [],
+      missingLabels: [],
+    })
+
+    const cleared = buildRecordSummary(
+      createRecord({
+        needs_review: false,
+        reviewed_at: null,
+        reviewed_lines: [],
+        reviewed_items: [],
+      }),
+    )
+    expect(cleared.mode).toBe('empty')
+    expect(cleared.plainText).toBe('--')
+  })
+
   it('详情分槽可补齐缺失类别并高亮人工修改的条目', () => {
     const original = buildDetailOcrGroups(
       ['BANDO6PK1180EPDM', '26112301', '731'],

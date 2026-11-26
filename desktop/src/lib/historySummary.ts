@@ -51,10 +51,10 @@ function isStandardSlotText(line: string): boolean {
   return trimmed.length > 8 || trimmed.length === 8 || trimmed.length === 3 || trimmed.length === 2
 }
 
-// 获取当前记录最终展示用的带类别条目。
+// 获取当前记录最终展示用的带类别条目，正常记录事后改字同样优先采用人工条目。
 function getEffectiveItems(record: CycleRecord): OcrCategoryItem[] | null | undefined {
-  if (record.reviewed_at) {
-    return record.reviewed_lines === null ? record.recognized_items : record.reviewed_items
+  if (record.reviewed_lines !== null) {
+    return record.reviewed_items
   }
   return record.recognized_items
 }

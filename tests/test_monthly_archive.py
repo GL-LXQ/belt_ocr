@@ -6,6 +6,7 @@ import csv
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 import errno
+import json
 import logging
 from pathlib import Path
 import sqlite3
@@ -357,6 +358,30 @@ def test_archive_exports_frequency_revisions_under_existing_header(installation,
             assert row[8:10] == [expected[0], "正常"]
         else:
             assert row[8:11] == expected
+
+
+def test_archive_exports_normal_record_post_hoc_text_edits(installation):
+    _, database, service = installation
+    add_cycle(database, "normal-edited", "2026-07-10T01:00", frequency=51.25)
+    add_cycle(database, "normal-cleared", "2026-07-10T01:01", frequency=51.25)
+
+    # 正常记录事后修改或清空文字，不改写状态与复核时间。
+    edited_items = [
+        {
+            "category": "3",
+            "text": "999",
+        },
+    ]
+    assert database.update_cycle_record("normal-edited", reviewed_lines=json.dumps(edited_items, ensure_ascii=False))
+    assert database.update_cycle_record("normal-cleared", reviewed_lines="[]")
+
+    assert service.archive_expired_months(database.config, NOW, "manual")["archived_count"] == 2
+    _, *rows = read_csv(database.config.archive_directory / "2026-07")
+    by_id = {row[0]: row for row in rows}
+    assert by_id["normal-edited"][5:8] == ["999", "ABC\n003", "999"]
+    assert by_id["normal-edited"][11] == "正常"
+    assert by_id["normal-cleared"][5:8] == ["", "ABC\n003", ""]
+    assert by_id["normal-cleared"][11] == "正常"
 
 
 def test_missing_and_failed_move_then_retry(installation, monkeypatch, caplog):

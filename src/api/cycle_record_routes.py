@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Query, Request
 from pydantic import JsonValue
 
-from src.api.models import ApiResult, FrequencyInput, ReviewInput
+from src.api.models import ApiResult, FrequencyInput, RecordEditInput, ReviewInput
 from src.api.responses import make_response
 from src.result import Result
 
@@ -161,6 +161,37 @@ def create_cycle_record_router() -> APIRouter:
             cycle_id,
             review_input.edited_text,
             review_input.selected_image_ids,
+            reviewed_items=reviewed_items,
+            frequency_text=frequency_text,
+        )
+        return make_response(Result.ok(result))
+
+    @router.put("/records/{cycle_id}", response_model=ApiResult[JsonValue], name="update_record")
+    async def update_cycle_record(cycle_id: str, edit_input: RecordEditInput, request: Request):
+        """事后修改正常或已复核记录的文字和频率，不改动状态和证据图片。
+
+        Args:
+            cycle_id: 周期编号。
+            edit_input: 人工分类文字或频率修订内容。
+            request: 当前已认证请求。
+
+        Returns:
+            ApiResult(...)  # data.record 为更新后的周期详情
+        """
+        # 转换人工分类文字，省略时保持原文字。
+        reviewed_items = None
+        if edit_input.reviewed_items is not None:
+            reviewed_items = [item.model_dump() for item in edit_input.reviewed_items]
+
+        # 省略频率字段时保留原有频率。
+        frequency_text = None
+        if "reviewed_frequency_hz" in edit_input.model_fields_set:
+            frequency_text = await read_frequency_text(request, edit_input)
+
+        # 在线程中执行统一写锁更新。
+        result = await asyncio.to_thread(
+            request.app.state.cycle_record_service.update_record,
+            cycle_id,
             reviewed_items=reviewed_items,
             frequency_text=frequency_text,
         )

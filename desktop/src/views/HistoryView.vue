@@ -75,7 +75,7 @@ const selectedId = ref('')
 const detail = useRequest<{ record: CycleRecord | null }>()
 const record = computed(() => detail.data.value?.record)
 
-/** 人工复核按位数分区保存的输入草稿。 */
+/** 人工复核与事后编辑共用的文字和频率草稿。 */
 interface ReviewDraft {
   longText: string
   eightTexts: string[]
@@ -83,6 +83,7 @@ interface ReviewDraft {
   twoText: string
   frequencyText: string
   frequencyEdited: boolean
+  textEdited: boolean
 }
 
 const drafts = reactive<Record<string, ReviewDraft>>({})
@@ -96,9 +97,13 @@ const confirmVisible = ref(false)
 const confirmItems = ref<ReviewItem[]>([])
 const confirmSelectedImageIds = ref<string[]>([])
 const confirmFrequencyText = ref('')
-const editingFrequency = ref(false)
+const editingRecord = ref(false)
 const frequencyFocused = ref(false)
-const clearFrequencyVisible = ref(false)
+const editConfirmVisible = ref(false)
+const editConfirmEmptyText = ref(false)
+const editConfirmEmptyFrequency = ref(false)
+const editConfirmItems = ref<ReviewItem[]>([])
+const editConfirmFrequencyText = ref('')
 const frequencyRange = useRequest<FrequencyRange>()
 const evidenceCount = ref<number | null>(null)
 const evidenceState = ref('')
@@ -120,13 +125,33 @@ const retainedCount = computed(() => selectedEvidenceImageIds.value.length)
 const originalFrequencyLabel = computed(() => {
   const original = record.value?.original_frequency_hz
   if (pending.value || original === undefined || original === record.value?.final_frequency_hz) return ''
-  return original === null ? '原缺失' : `${formatFrequency(original)} Hz`
+  return original === null ? '原缺失' : `原 ${formatFrequency(original)} Hz`
 })
 
-// 只有本次准备保存的人工非空读数需要校验范围。
+// 对比当前编辑草稿与原始采集频率，用于高亮已改动项并展示原值对照。
+const frequencyDraftChanged = computed(() => {
+  const current = draft.value
+  const item = record.value
+  if (!current || !item) return false
+  const baseline = item.original_frequency_hz
+  const text = current.frequencyText.trim()
+  if (baseline == null) return text !== ''
+  if (text === '') return true
+  if (text === String(baseline)) return false
+  if (!/^[0-9]+(?:\.[0-9]+)?$/.test(text)) return true
+  return !new Decimal(text).eq(baseline)
+})
+
+const editingOriginalFrequencyLabel = computed(() => {
+  if (!(pending.value || editingRecord.value) || !frequencyDraftChanged.value || !record.value) return ''
+  const original = record.value.original_frequency_hz
+  return original == null ? '原缺失' : `原 ${formatFrequency(original)} Hz`
+})
+
+// 只有本次准备保存的人工非空读数需要校验范围，未改动的原读数不阻断单独改字。
 const needsFrequencyRange = computed(() => {
   const current = draft.value
-  return Boolean(current?.frequencyText && (editingFrequency.value || (pending.value && current.frequencyEdited)))
+  return Boolean(current?.frequencyText && (pending.value || editingRecord.value) && current.frequencyEdited)
 })
 
 // 用输入原文检查位数，再按十进制比较已读取的边界。
@@ -148,6 +173,18 @@ const frequencyError = computed(() => {
 const frequencyIsValid = computed(
   () => !frequencyError.value && (!needsFrequencyRange.value || frequencyRange.data.value !== null),
 )
+
+// 仅在存在校验报错或范围读取状态时展开抬头底部提示条。
+const hasFrequencyFeedback = computed(() =>
+  Boolean(frequencyError.value || frequencyRange.loading.value || frequencyRange.error.value),
+)
+
+// 根据留空项生成事后编辑二次确认弹窗标题。
+const editConfirmTitle = computed(() => {
+  if (editConfirmEmptyText.value && editConfirmEmptyFrequency.value) return '确认保存留空内容？'
+  if (editConfirmEmptyText.value) return '确认清空全部文字？'
+  return '确认清空频率？'
+})
 
 // 非法字符即时标红提示，位数要求在点击完成复核后统一校验。
 const reviewErrors = computed(() =>
@@ -260,6 +297,7 @@ const detailReadonlyView = computed(() => {
       isReviewed: false,
       plainOnly: false,
       plainLines: [] as string[],
+      hasOriginalText: false,
       longText: '',
       longOld: '',
       longChanged: false,
@@ -270,16 +308,15 @@ const detailReadonlyView = computed(() => {
       code2Old: '',
       code2Changed: false,
       serials: [] as { text: string; oldText: string; changed: boolean }[],
+      clearedSerials: [] as string[],
     }
   }
 
-  const isReviewed = Boolean(record.value.reviewed_at)
+  // 正常记录事后修改文字后同样展示人工生效结果和原 OCR 对照。
+  const hasManualText = record.value.reviewed_lines !== null
+  const isReviewed = Boolean(record.value.reviewed_at) || hasManualText
   const activeLines = isReviewed ? effectiveLines(record.value) : record.value.recognized_lines
-  const activeItems = isReviewed
-    ? record.value.reviewed_lines === null
-      ? record.value.recognized_items
-      : record.value.reviewed_items
-    : record.value.recognized_items
+  const activeItems = hasManualText ? record.value.reviewed_items : record.value.recognized_items
 
   // 无结构化类别且存在非标准长度文本时，按原行顺序展示纯文本，不伪造槽位。
   const hasCategorizedItems = Boolean(
@@ -294,6 +331,7 @@ const detailReadonlyView = computed(() => {
       isReviewed,
       plainOnly: true,
       plainLines: activeLines,
+      hasOriginalText: record.value.recognized_lines.length > 0,
       longText: '',
       longOld: '',
       longChanged: false,
@@ -304,12 +342,14 @@ const detailReadonlyView = computed(() => {
       code2Old: '',
       code2Changed: false,
       serials: [],
+      clearedSerials: [],
     }
   }
 
   // 提取标准四段位与原始 OCR 对比，高亮人工改动项。
   const orig = detailOriginalSlots.value
   const curr = splitOcrSlots(activeLines, activeItems)
+  const hasOriginalText = Boolean(orig.longText || orig.code3 || orig.code2 || orig.serials.length)
   const serials = curr.serials.map((text, index) => {
     const oldText = orig.serials[index] ?? ''
     return {
@@ -323,6 +363,7 @@ const detailReadonlyView = computed(() => {
     isReviewed,
     plainOnly: false,
     plainLines: [],
+    hasOriginalText,
     longText: curr.longText,
     longOld: orig.longText,
     longChanged: isReviewed && curr.longText !== orig.longText,
@@ -333,6 +374,7 @@ const detailReadonlyView = computed(() => {
     code2Old: orig.code2,
     code2Changed: isReviewed && curr.code2 !== orig.code2,
     serials,
+    clearedSerials: isReviewed && !curr.serials.length ? orig.serials : [],
   }
 })
 
@@ -428,7 +470,7 @@ function getReviewFieldErrors(value: ReviewDraft, includeLengthError: boolean) {
 }
 
 /**
- * 用记录的文字和频率初始化编辑草稿。
+ * 用记录当前生效的文字和频率初始化编辑草稿。
  * Args: record: 当前周期的详情。
  * Returns:
  *   ReviewDraft // 每个位数区域已填充，8 位至少保留一条输入框
@@ -441,14 +483,31 @@ function createReviewDraft(record: CycleRecord): ReviewDraft {
     twoText: '',
     frequencyText: String(record.final_frequency_hz ?? ''),
     frequencyEdited: false,
+    textEdited: false,
   }
-  record.recognized_lines.forEach((line) => {
-    // 单条区域只接住第一条文字，其余文字落到 8 位区域等待人工修正。
-    if (line.length > 8 && !value.longText) value.longText = line
-    else if (line.length === 3 && !value.threeText) value.threeText = line
-    else if (line.length === 2 && !value.twoText) value.twoText = line
-    else if (value.eightTexts.length < 10) value.eightTexts.push(line)
-  })
+  const activeItems = record.reviewed_lines !== null ? record.reviewed_items : record.recognized_items
+  if (activeItems && activeItems.length > 0) {
+    // 优先按已保存的类别精准回填，避免短文本串槽。
+    for (const item of activeItems) {
+      const category = item.category === '>8' ? 'long' : item.category
+      if (category === 'long' && !value.longText) value.longText = item.text
+      else if (category === '3' && !value.threeText) value.threeText = item.text
+      else if (category === '2' && !value.twoText) value.twoText = item.text
+      else if (category === '8' && value.eightTexts.length < 10) value.eightTexts.push(item.text)
+      else if (item.text.length > 8 && !value.longText) value.longText = item.text
+      else if (item.text.length === 3 && !value.threeText) value.threeText = item.text
+      else if (item.text.length === 2 && !value.twoText) value.twoText = item.text
+      else if (value.eightTexts.length < 10) value.eightTexts.push(item.text)
+    }
+  } else {
+    effectiveLines(record).forEach((line) => {
+      // 单条区域只接住第一条文字，其余文字落到 8 位区域等待人工修正。
+      if (line.length > 8 && !value.longText) value.longText = line
+      else if (line.length === 3 && !value.threeText) value.threeText = line
+      else if (line.length === 2 && !value.twoText) value.twoText = line
+      else if (value.eightTexts.length < 10) value.eightTexts.push(line)
+    })
+  }
   if (!value.eightTexts.length) value.eightTexts.push('')
   return value
 }
@@ -584,8 +643,8 @@ watch(selectedId, (id) => {
   cleanupError.value = ''
   reviewAttempted.value = false
   confirmVisible.value = false
-  clearFrequencyVisible.value = false
-  editingFrequency.value = false
+  editConfirmVisible.value = false
+  editingRecord.value = false
   frequencyFocused.value = false
   frequencyRange.cancel()
   copyError.value = ''
@@ -617,60 +676,111 @@ function readFrequencyRange() {
   return frequencyRange.run((signal) => api('/configuration/frequency-range', { signal }), true)
 }
 
-/** 事后修改从当前生效值开始。 */
-function startFrequencyEdit() {
-  if (!record.value || !draft.value) return
-  draft.value.frequencyText = String(record.value.final_frequency_hz ?? '')
-  editingFrequency.value = true
+/** 正常或已复核记录切入统一编辑态，从当前生效文字和频率开始编辑。 */
+function startRecordEdit() {
+  if (!record.value || pending.value || saving.value) return
+  drafts[record.value.cycle_id] = createReviewDraft(record.value)
+  editingRecord.value = true
+  reviewAttempted.value = false
   saveError.value = ''
   saveMessage.value = ''
   void readFrequencyRange()
 }
 
-/** 取消清空时恢复当前记录已保存的频率。 */
-function cancelFrequencyClear() {
-  clearFrequencyVisible.value = false
-  if (draft.value) draft.value.frequencyText = String(record.value?.final_frequency_hz ?? '')
+/** 取消事后编辑，丢弃未保存草稿并回到只读态。 */
+function cancelRecordEdit() {
+  editingRecord.value = false
+  editConfirmVisible.value = false
+  frequencyFocused.value = false
+  reviewAttempted.value = false
+  saveError.value = ''
+  if (record.value) drafts[record.value.cycle_id] = createReviewDraft(record.value)
 }
 
-/**
- * 保存正常或已复核记录的频率，清空时先等待确认。
- * Args: 无，使用当前记录的频率草稿。
- * Returns: 保存后刷新当前详情和历史列表。
- */
-async function saveFrequency() {
-  if (!record.value || !draft.value || !editingFrequency.value || saving.value || !frequencyIsValid.value) return
-  const frequency = draft.value.frequencyText
-  if (frequency === '' && !clearFrequencyVisible.value) {
-    clearFrequencyVisible.value = true
+/** 校验并准备提交正常或已复核记录的事后修改，文字全空或频率为空时先弹窗确认。 */
+async function requestRecordEditSave() {
+  if (!record.value || !draft.value || !editingRecord.value || saving.value) return
+  reviewAttempted.value = true
+  if (!reviewIsValid.value) return
+
+  // 未改动任何字段时直接退出编辑态，不弹窗也不发起写入。
+  const submitText = draft.value.textEdited
+  const submitFrequency = draft.value.frequencyEdited
+  if (!submitText && !submitFrequency) {
+    editingRecord.value = false
+    frequencyFocused.value = false
+    reviewAttempted.value = false
     return
   }
 
-  // 固定提交的周期，关闭确认框后执行独立保存。
+  const nextItems = buildReviewItems(draft.value)
+  const nextFrequency = draft.value.frequencyText
+  const emptyText = submitText && nextItems.length === 0
+  const emptyFrequency = submitFrequency && nextFrequency === ''
+  if (emptyText || emptyFrequency) {
+    editConfirmItems.value = nextItems
+    editConfirmFrequencyText.value = nextFrequency
+    editConfirmEmptyText.value = emptyText
+    editConfirmEmptyFrequency.value = emptyFrequency
+    editConfirmVisible.value = true
+    return
+  }
+
+  await submitRecordEdit(nextItems, nextFrequency)
+}
+
+/** 在留空二次确认后执行事后修改提交。 */
+async function confirmRecordEditSave() {
+  if (!record.value || !draft.value || !editingRecord.value || saving.value || !editConfirmVisible.value) return
+  editConfirmVisible.value = false
+  await submitRecordEdit(editConfirmItems.value, editConfirmFrequencyText.value)
+}
+
+/**
+ * 一次提交正常或已复核记录的文字和频率修改，成功后刷新详情和列表。
+ * Args:
+ *   reviewedItems: 整理后的分类文字列表。
+ *   frequency: 频率输入原文，空字符串表示清空。
+ * Returns: Promise<void>
+ */
+async function submitRecordEdit(reviewedItems: ReviewItem[], frequency: string) {
+  if (!record.value || !draft.value || !editingRecord.value || saving.value) return
+
+  // 未改动任何字段时直接退出编辑态，不产生无意义写入。
+  const submitText = draft.value.textEdited
+  const submitFrequency = draft.value.frequencyEdited
+  if (!submitText && !submitFrequency) {
+    editingRecord.value = false
+    frequencyFocused.value = false
+    reviewAttempted.value = false
+    return
+  }
+
+  // 仅提交实际改动的文字或频率字段，保护未改动原值。
+  const payload: {
+    reviewed_items?: ReviewItem[]
+    reviewed_frequency_hz?: string | null
+  } = {}
+  if (submitText) payload.reviewed_items = reviewedItems
+  if (submitFrequency) payload.reviewed_frequency_hz = frequency || null
+
   const id = record.value.cycle_id
   const currentDetail = detailSequence
-  clearFrequencyVisible.value = false
   saving.value = true
   saveError.value = ''
   try {
-    const result = await api<{ final_frequency_hz: number | null }>(`/records/${encodeURIComponent(id)}/frequency`, {
+    const result = await api<{ record?: CycleRecord }>(`/records/${encodeURIComponent(id)}`, {
       method: 'PUT',
-      body: JSON.stringify({ reviewed_frequency_hz: frequency || null }),
+      body: JSON.stringify(payload),
     })
 
-    // 在当前详情立即显示服务端确认的读数。
-    if (currentDetail === detailSequence && record.value) {
-      detail.data.value = {
-        record: {
-          ...record.value,
-          final_frequency_hz: result.final_frequency_hz,
-          reviewed_frequency_hz: result.final_frequency_hz,
-          frequency_reviewed: true,
-        },
-      }
-      editingFrequency.value = false
+    // 立即应用服务端返回的最新记录，并退出编辑态。
+    if (currentDetail === detailSequence) {
+      if (result?.record) detail.data.value = { record: result.record }
+      editingRecord.value = false
       frequencyFocused.value = false
-      saveMessage.value = '频率已保存。'
+      reviewAttempted.value = false
+      saveMessage.value = '修改已保存。'
     }
 
     // 同时刷新当前详情和历史列表。
@@ -693,7 +803,9 @@ function addEightTextRow() {
  * Returns: 无
  */
 function removeEightTextRow(index: number) {
-  draft.value?.eightTexts.splice(index, 1)
+  if (!draft.value) return
+  const [removed] = draft.value.eightTexts.splice(index, 1)
+  if (removed !== '') draft.value.textEdited = true
 }
 
 /** 打开最终复核确认弹窗，并固定当前文字和图片选择。 */
@@ -1148,7 +1260,7 @@ async function copyOcrText() {
             :key="`${record.cycle_id}-${record.reviewed_at || 'pending'}-${record.evidence_cleanup_pending || false}-${record.evidence_cleanup_failed_count || 0}`"
             :cycle-id="record.cycle_id"
             :selectable="Boolean(pending) && !saving"
-            :shortcuts-active="!frequencyPreviewVisible && !frequencyFocused && !confirmVisible && !clearFrequencyVisible"
+            :shortcuts-active="!frequencyPreviewVisible && !frequencyFocused && !confirmVisible && !editConfirmVisible"
             v-model:selected-image-ids="selectedEvidenceImageIds"
             @status="updateEvidenceStatus"
             @frequency-image="updateFrequencyImage"
@@ -1168,125 +1280,175 @@ async function copyOcrText() {
             </template>
           </EvidenceViewer>
 
-          <!-- 2. 中段通栏仪器抬头：机台、状态、时间/耗时、复制原文与大号频率读数。 -->
-          <section class="history-detail-summary history-telemetry-strip" aria-label="周期概况">
-            <div class="history-telemetry-left">
-              <div class="history-detail-metric">
-                <span class="sr-only">机器编号</span>
-                <strong class="history-telemetry-machine">{{ record.machine_name }}</strong>
-              </div>
-              <ElTag
-                disable-transitions
-                class="history-detail-status"
-                :type="
-                  reviewStatus(record) === 'normal'
-                    ? 'success'
-                    : reviewStatus(record) === 'pending'
-                      ? 'warning'
-                      : 'primary'
-                "
-                effect="light"
-              >
-                {{ reviewLabels[reviewStatus(record)] }}
-              </ElTag>
-              <span class="history-strip-sep" aria-hidden="true" />
-              <div class="history-telemetry-times mono">
+          <!-- 2. 中段通栏仪器抬头：机台、状态、时间/耗时、复制原文与原位频率区。 -->
+          <section
+            class="history-detail-summary history-telemetry-strip"
+            :class="{ 'history-frequency-editor': Boolean(draft && (pending || editingRecord)) }"
+            aria-label="周期概况"
+          >
+            <div class="history-telemetry-row">
+              <div class="history-telemetry-left">
                 <div class="history-detail-metric">
-                  <span class="sr-only">开始时间</span>
-                  <time>{{ formatDate(record.start_time) }}</time>
+                  <span class="sr-only">机器编号</span>
+                  <strong class="history-telemetry-machine">{{ record.machine_name }}</strong>
                 </div>
-                <span class="history-time-dash" aria-hidden="true">—</span>
-                <div class="history-detail-metric">
-                  <span class="sr-only">完成时间</span>
-                  <time>{{ formatDate(record.finish_time) }}</time>
-                </div>
-                <template v-if="detailDurationText">
-                  <span class="history-time-dash" aria-hidden="true">·</span>
-                  <em class="history-detail-duration">{{ detailDurationText }}</em>
-                </template>
-              </div>
-            </div>
-
-            <div class="history-telemetry-right">
-              <button
-                type="button"
-                class="history-copy-ocr-btn"
-                :disabled="ocrCopying"
-                @click="copyOcrText"
-              >
-                {{ ocrCopyMessage ? '已复制原文' : '复制原文' }}
-              </button>
-              <span class="history-strip-sep" aria-hidden="true" />
-              <div class="history-detail-metric history-detail-metric-freq">
-                <span class="sr-only">最终频率</span>
-                <strong class="history-detail-frequency mono"
-                  >{{ formatFrequency(record.final_frequency_hz)
-                  }}<template v-if="record.final_frequency_hz != null"> Hz</template></strong
+                <ElTag
+                  disable-transitions
+                  class="history-detail-status"
+                  :type="
+                    reviewStatus(record) === 'normal'
+                      ? 'success'
+                      : reviewStatus(record) === 'pending'
+                        ? 'warning'
+                        : 'primary'
+                  "
+                  effect="light"
                 >
+                  {{ reviewLabels[reviewStatus(record)] }}
+                </ElTag>
+                <span class="history-strip-sep" aria-hidden="true" />
+                <div class="history-telemetry-times mono">
+                  <div class="history-detail-metric">
+                    <span class="sr-only">开始时间</span>
+                    <time>{{ formatDate(record.start_time) }}</time>
+                  </div>
+                  <span class="history-time-dash" aria-hidden="true">—</span>
+                  <div class="history-detail-metric">
+                    <span class="sr-only">完成时间</span>
+                    <time>{{ formatDate(record.finish_time) }}</time>
+                  </div>
+                  <template v-if="detailDurationText">
+                    <span class="history-time-dash" aria-hidden="true">·</span>
+                    <em class="history-detail-duration">{{ detailDurationText }}</em>
+                  </template>
+                </div>
+              </div>
+
+              <div class="history-telemetry-right">
                 <button
-                  v-if="frequencyImage"
                   type="button"
-                  class="history-frequency-thumbnail"
-                  aria-label="查看频率截图"
-                  aria-haspopup="dialog"
-                  title="查看频率截图"
-                  @click="frequencyPreviewVisible = true"
+                  class="history-copy-ocr-btn"
+                  :disabled="ocrCopying"
+                  @click="copyOcrText"
                 >
-                  <AuthenticatedImage
-                    :path="frequencyImage.thumbnail_url"
-                    alt="频率截图缩略图"
-                    :retryable="false"
-                  />
+                  {{ ocrCopyMessage ? '已复制原文' : '复制原文' }}
                 </button>
+                <span class="history-strip-sep" aria-hidden="true" />
+                <div class="history-detail-metric history-detail-metric-freq">
+                  <span class="sr-only">最终频率</span>
+
+                  <!-- 编辑态（待复核 / 事后编辑）：原位等宽输入框紧贴表屏缩略图。 -->
+                  <template v-if="draft && (pending || editingRecord)">
+                    <div class="history-frequency-inline">
+                      <label class="sr-only" for="history-frequency-input">人工复核频率</label>
+                      <ElInput
+                        id="history-frequency-input"
+                        v-model="draft.frequencyText"
+                        @update:model-value="draft.frequencyEdited = true"
+                        aria-label="人工复核频率"
+                        inputmode="decimal"
+                        :placeholder="pending ? '缺失' : '留空'"
+                        class="history-mono-input history-frequency-input"
+                        :class="{
+                          'history-review-invalid': Boolean(frequencyError),
+                          'is-missing': !draft.frequencyText.trim(),
+                          'is-edited': Boolean(draft.frequencyText.trim()) && frequencyDraftChanged,
+                        }"
+                        :aria-invalid="Boolean(frequencyError)"
+                        :aria-describedby="frequencyError ? 'history-frequency-error' : undefined"
+                        :disabled="saving || confirmVisible || editConfirmVisible"
+                        @focus="frequencyFocused = true"
+                        @blur="frequencyFocused = false"
+                      >
+                        <template #suffix>
+                          <span class="history-frequency-unit">Hz</span>
+                        </template>
+                      </ElInput>
+                      <button
+                        v-if="frequencyImage"
+                        type="button"
+                        class="history-frequency-thumbnail"
+                        aria-label="查看频率截图"
+                        aria-haspopup="dialog"
+                        title="查看频率截图"
+                        @click="frequencyPreviewVisible = true"
+                      >
+                        <AuthenticatedImage
+                          :path="frequencyImage.thumbnail_url"
+                          alt="频率截图缩略图"
+                          :retryable="false"
+                        />
+                      </button>
+                      <span
+                        v-if="editingOriginalFrequencyLabel"
+                        class="history-original-frequency mono"
+                      >
+                        {{ editingOriginalFrequencyLabel }}
+                      </span>
+                    </div>
+                  </template>
+
+                  <!-- 只读态（正常 / 已复核）：纯读数、表屏缩略图与原值对照胶囊。 -->
+                  <template v-else>
+                    <strong
+                      class="history-detail-frequency mono"
+                      :class="{ 'is-empty': record.final_frequency_hz == null }"
+                      >{{ formatFrequency(record.final_frequency_hz)
+                      }}<small
+                        v-if="record.final_frequency_hz != null"
+                        class="history-detail-frequency-unit"
+                        >{{ ' Hz' }}</small
+                      ></strong
+                    >
+                    <button
+                      v-if="frequencyImage"
+                      type="button"
+                      class="history-frequency-thumbnail"
+                      aria-label="查看频率截图"
+                      aria-haspopup="dialog"
+                      title="查看频率截图"
+                      @click="frequencyPreviewVisible = true"
+                    >
+                      <AuthenticatedImage
+                        :path="frequencyImage.thumbnail_url"
+                        alt="频率截图缩略图"
+                        :retryable="false"
+                      />
+                    </button>
+                    <span
+                      v-if="originalFrequencyLabel"
+                      class="history-original-frequency mono"
+                      :title="`原始采集频率：${originalFrequencyLabel}`"
+                    >
+                      {{ originalFrequencyLabel }}
+                    </span>
+                  </template>
+                </div>
               </div>
-              <span v-if="originalFrequencyLabel" class="history-original-frequency">
-                原始频率 {{ originalFrequencyLabel }}
-              </span>
-              <ElButton v-if="!pending && !editingFrequency" text :disabled="saving" @click="startFrequencyEdit">
-                修改频率
-              </ElButton>
             </div>
 
-            <!-- 两种保存流程共用频率输入和校验提示。 -->
-            <div v-if="draft && (pending || editingFrequency)" class="history-frequency-editor">
-              <label for="history-frequency-input">人工复核频率</label>
-              <ElInput
-                id="history-frequency-input"
-                v-model="draft.frequencyText"
-                @update:model-value="draft.frequencyEdited = true"
-                aria-label="人工复核频率"
-                inputmode="decimal"
-                placeholder="可留空"
-                :aria-invalid="Boolean(frequencyError)"
-                :aria-describedby="frequencyError ? 'history-frequency-error' : undefined"
-                :class="{ 'history-review-invalid': Boolean(frequencyError) }"
-                :disabled="saving || confirmVisible || clearFrequencyVisible"
-                @focus="frequencyFocused = true"
-                @blur="frequencyFocused = false"
-              >
-                <template #suffix>Hz</template>
-              </ElInput>
-              <template v-if="editingFrequency">
-                <ElButton
-                  type="primary"
-                  size="small"
-                  :loading="saving"
-                  :disabled="!frequencyIsValid"
-                  @click="saveFrequency"
-                >
-                  保存频率
-                </ElButton>
-                <ElButton size="small" :disabled="saving" @click="editingFrequency = false">取消修改</ElButton>
-              </template>
+            <!-- 仅在校验报错或范围读取状态变化时展开的极细状态行。 -->
+            <div
+              v-if="draft && (pending || editingRecord) && hasFrequencyFeedback"
+              class="history-frequency-feedback"
+            >
               <span v-if="frequencyError" id="history-frequency-error" class="history-review-error" role="alert">
-                {{ frequencyError }}
+                <ElIcon :size="13" aria-hidden="true"><WarningFilled /></ElIcon>
+                <span>{{ frequencyError }}</span>
               </span>
-              <span v-if="frequencyRange.loading.value" class="muted" role="status">正在读取有效频率范围。</span>
+              <span v-if="frequencyRange.loading.value" class="history-frequency-status" role="status">
+                <ElIcon class="is-loading" :size="12" aria-hidden="true"><Loading /></ElIcon>
+                <span>正在读取有效频率范围…</span>
+              </span>
               <template v-else-if="frequencyRange.error.value">
-                <span class="history-review-error" role="alert">频率范围读取失败：{{ frequencyRange.error.value }}</span>
-                <ElButton text size="small" @click="readFrequencyRange">重新读取频率范围</ElButton>
+                <span class="history-review-error" role="alert">
+                  <ElIcon :size="13" aria-hidden="true"><WarningFilled /></ElIcon>
+                  <span>频率范围读取失败：{{ frequencyRange.error.value }}</span>
+                </span>
+                <ElButton text type="primary" size="small" class="history-frequency-retry-btn" @click="readFrequencyRange">
+                  重新读取频率范围
+                </ElButton>
               </template>
-              <span v-if="editingFrequency && saveError" class="history-review-error" role="alert">{{ saveError }}</span>
             </div>
           </section>
 
@@ -1371,13 +1533,13 @@ async function copyOcrText() {
 
           <!-- 4. 下方对称「左三单值 · 右双列 8 位」字符矩阵。 -->
           <section
-            v-if="pending && draft"
+            v-if="(pending || editingRecord) && draft"
             class="history-review-card history-codes-section"
           >
             <div
               class="history-review-editor"
               role="group"
-              aria-label="人工复核"
+              :aria-label="pending ? '人工复核' : '编辑记录'"
               :aria-busy="saving"
             >
               <div class="history-codes-grid">
@@ -1394,6 +1556,7 @@ async function copyOcrText() {
                         <ElInput
                           id="history-review-long-text"
                           v-model="draft.longText"
+                          @update:model-value="draft.textEdited = true"
                           aria-label=">8位文字"
                           class="history-mono-input history-input-full"
                           :class="{
@@ -1438,7 +1601,9 @@ async function copyOcrText() {
                         <ElInput
                           id="history-review-three-text"
                           :model-value="draft.threeText"
-                          @update:model-value="draft.threeText = $event.slice(0, 3)"
+                          @update:model-value="
+                            ((draft.threeText = $event.slice(0, 3)), (draft.textEdited = true))
+                          "
                           aria-label="3位文字"
                           maxlength="3"
                           class="history-mono-input history-input-short"
@@ -1484,7 +1649,9 @@ async function copyOcrText() {
                         <ElInput
                           id="history-review-two-text"
                           :model-value="draft.twoText"
-                          @update:model-value="draft.twoText = $event.slice(0, 2)"
+                          @update:model-value="
+                            ((draft.twoText = $event.slice(0, 2)), (draft.textEdited = true))
+                          "
                           aria-label="2位文字"
                           maxlength="2"
                           class="history-mono-input history-input-short"
@@ -1535,7 +1702,10 @@ async function copyOcrText() {
                         <div class="history-serial-cell">
                           <ElInput
                             :model-value="draft.eightTexts[index]"
-                            @update:model-value="draft.eightTexts[index] = $event.slice(0, 8)"
+                            @update:model-value="
+                              ((draft.eightTexts[index] = $event.slice(0, 8)),
+                              (draft.textEdited = true))
+                            "
                             aria-label="8位文字"
                             maxlength="8"
                             class="history-mono-input"
@@ -1592,7 +1762,7 @@ async function copyOcrText() {
               </div>
 
               <div
-                v-if="reviewSummary || saveError || !evidenceReady"
+                v-if="reviewSummary || saveError || (pending && !evidenceReady)"
                 class="history-review-alerts"
               >
                 <ElAlert
@@ -1610,19 +1780,19 @@ async function copyOcrText() {
                   role="alert"
                   :title="saveError"
                 />
-                <p v-if="!evidenceReady" class="muted">
+                <p v-if="pending && !evidenceReady" class="muted">
                   证据图片列表尚未成功加载或没有可选择的图片，无法完成复核。
                 </p>
               </div>
             </div>
           </section>
 
-          <!-- 只读态（已复核 / 正常）：同款左三右二对称排版，已复核自动行内呈现修改前后差异。 -->
+          <!-- 只读态（已复核 / 正常）：同款左三右二对称排版，存在人工修订时行内呈现修改前后差异。 -->
           <section
             v-else
             class="history-codes-section"
-            :class="record.reviewed_at ? 'history-final-result' : 'history-original-result'"
-            :aria-label="record.reviewed_at ? '人工最终结果' : 'OCR 识别结果'"
+            :class="detailReadonlyView.isReviewed ? 'history-final-result' : 'history-original-result'"
+            :aria-label="detailReadonlyView.isReviewed ? '人工最终结果' : 'OCR 识别结果'"
           >
             <div v-if="detailReadonlyView.plainOnly" class="history-readonly-plain">
               <span
@@ -1637,7 +1807,8 @@ async function copyOcrText() {
 
             <div
               v-else-if="
-                record.reviewed_at &&
+                detailReadonlyView.isReviewed &&
+                !detailReadonlyView.hasOriginalText &&
                 !detailReadonlyView.longText &&
                 !detailReadonlyView.code3 &&
                 !detailReadonlyView.code2 &&
@@ -1725,6 +1896,13 @@ async function copyOcrText() {
                   </div>
                   <div v-else class="history-read-line">
                     <span class="history-read-code is-empty mono">—</span>
+                    <span
+                      v-for="(oldSerial, index) in detailReadonlyView.clearedSerials"
+                      :key="index"
+                      class="history-inline-old mono"
+                    >
+                      {{ oldSerial }}
+                    </span>
                   </div>
                 </div>
               </div>
@@ -1776,7 +1954,13 @@ async function copyOcrText() {
 
       <template #footer>
         <div class="dialog-actions history-detail-actions">
-          <ElButton class="history-footer-close" @click="selectedId = ''">关闭</ElButton>
+          <ElButton
+            v-if="!editingRecord"
+            class="history-footer-close"
+            @click="selectedId = ''"
+          >
+            关闭
+          </ElButton>
           <div v-if="record && pending && draft" class="history-review-actions">
             <ElButton
               type="primary"
@@ -1786,6 +1970,30 @@ async function copyOcrText() {
               @click="openReviewConfirmation"
             >
               {{ saving ? (refreshingReview ? '正在更新' : '正在保存') : '完成复核' }}
+            </ElButton>
+          </div>
+          <div v-else-if="record && !pending" class="history-edit-actions">
+            <template v-if="editingRecord">
+              <ElButton :disabled="saving" @click="cancelRecordEdit">取消</ElButton>
+              <ElButton
+                type="primary"
+                :loading="saving"
+                :aria-busy="saving"
+                :disabled="saving || !frequencyIsValid"
+                @click="requestRecordEditSave"
+              >
+                {{ saving ? '正在保存' : '保存修改' }}
+              </ElButton>
+            </template>
+            <ElButton
+              v-else
+              type="primary"
+              plain
+              :icon="EditPen"
+              :disabled="saving"
+              @click="startRecordEdit"
+            >
+              编辑
             </ElButton>
           </div>
 
@@ -1851,17 +2059,27 @@ async function copyOcrText() {
     </ElDialog>
 
     <ElDialog
-      :model-value="clearFrequencyVisible"
-      title="确认清空频率？"
-      width="min(420px, calc(100vw - 40px))"
+      :model-value="editConfirmVisible"
+      :title="editConfirmTitle"
+      width="min(460px, calc(100vw - 40px))"
       append-to-body
       align-center
-      @update:model-value="!$event && cancelFrequencyClear()"
+      class="history-review-confirmation"
+      @update:model-value="!$event && (editConfirmVisible = false)"
     >
-      <p>确认后，此记录的最终频率将为空。</p>
+      <div class="edit-confirm-warnings">
+        <div v-if="editConfirmEmptyText" class="review-confirm-warning">
+          <ElIcon :size="20"><WarningFilled /></ElIcon>
+          <span>全部文字为空，保存后将无法通过文字搜索此记录；原始识别文字仍会保留对照。</span>
+        </div>
+        <div v-if="editConfirmEmptyFrequency" class="review-confirm-warning">
+          <ElIcon :size="20"><WarningFilled /></ElIcon>
+          <span>确认后，此记录的最终频率将为空；原始采集频率仍会保留对照。</span>
+        </div>
+      </div>
       <template #footer>
-        <ElButton @click="cancelFrequencyClear">取消</ElButton>
-        <ElButton type="danger" @click="saveFrequency">确认清空</ElButton>
+        <ElButton @click="editConfirmVisible = false">取消</ElButton>
+        <ElButton type="danger" :disabled="saving" @click="confirmRecordEditSave">确认保存</ElButton>
       </template>
     </ElDialog>
 
@@ -1896,12 +2114,25 @@ async function copyOcrText() {
           >
         </div>
       </div>
-      <p class="review-confirm-frequency">
-        本次最终频率：<strong>{{ confirmFrequencyText ? `${confirmFrequencyText} Hz` : '频率为空' }}</strong>
-      </p>
-      <p v-if="confirmFrequencyText === ''" class="review-confirm-warning">
-        确认后，此记录的最终频率将留空。
-      </p>
+      <div
+        class="review-confirm-frequency"
+        :class="{ 'is-empty': confirmFrequencyText === '' }"
+      >
+        <div class="review-confirm-frequency-row">
+          <span class="review-confirm-frequency-label">本次最终频率</span>
+          <strong class="review-confirm-frequency-value mono">
+            {{ confirmFrequencyText ? `${confirmFrequencyText} Hz` : '频率为空' }}
+          </strong>
+        </div>
+        <p v-if="confirmFrequencyText === ''" class="review-confirm-frequency-hint">
+          <ElIcon :size="14" aria-hidden="true"><WarningFilled /></ElIcon>
+          <span>确认后，此记录的最终频率将留空。</span>
+        </p>
+      </div>
+      <div v-if="confirmItems.length === 0" class="review-confirm-warning review-confirm-empty-text">
+        <ElIcon :size="18"><WarningFilled /></ElIcon>
+        <span>全部文字为空，确认后将无法通过文字搜索此记录。</span>
+      </div>
       <p v-if="evidenceCount === confirmSelectedImageIds.length" class="review-confirm-note">
         <ElIcon :size="15"><CircleCheckFilled /></ElIcon>
         <span>本次将保留全部证据图片，不会删除图片。</span>
@@ -2226,13 +2457,18 @@ async function copyOcrText() {
 /* 中段通栏仪器抬头条。 */
 .history-telemetry-strip {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  min-height: 48px;
+  flex-direction: column;
   padding: 8px 24px;
   background: var(--mist-surface-subtle);
   border-bottom: 1px solid var(--mist-border-soft);
+}
+
+.history-telemetry-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  min-height: 36px;
   flex-wrap: wrap;
 }
 
@@ -2240,9 +2476,13 @@ async function copyOcrText() {
 .history-telemetry-right {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
   flex-wrap: wrap;
+}
+
+.history-telemetry-right {
+  margin-left: auto;
 }
 
 .history-telemetry-machine {
@@ -2303,31 +2543,93 @@ async function copyOcrText() {
   font-size: 19px;
   font-weight: 700;
   letter-spacing: -0.02em;
+  line-height: 1.1;
+}
+
+.history-detail-frequency.is-empty {
+  color: var(--el-text-color-placeholder);
+  font-weight: 500;
+}
+
+.history-detail-frequency-unit {
+  color: var(--el-text-color-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: 0;
 }
 
 .history-detail-metric-freq {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  white-space: nowrap;
+  flex-wrap: wrap;
+}
+
+.history-frequency-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.history-frequency-input {
+  width: 124px;
+  flex: none;
+}
+
+.history-frequency-unit {
+  color: var(--el-text-color-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
 }
 
 .history-original-frequency {
-  color: var(--el-text-color-secondary);
-  font-size: 13px;
-}
-
-.history-frequency-editor {
-  display: flex;
-  flex: 1 0 100%;
-  flex-wrap: wrap;
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
-  font-size: 13px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  background: var(--mist-surface-muted);
+  border: 1px solid var(--mist-border-soft);
+  color: var(--el-text-color-secondary);
+  font-size: 11.5px;
+  line-height: 1;
+  white-space: nowrap;
 }
 
-.history-frequency-editor .el-input {
-  width: 140px;
+/* 仅在有校验或范围加载反馈时展开的极细状态栏。 */
+.history-frequency-feedback {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--mist-border-soft);
+  font-size: 12px;
+}
+
+.history-frequency-feedback .history-review-error {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+}
+
+.history-frequency-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+}
+
+.history-frequency-retry-btn {
+  height: 22px;
+  min-height: 22px;
+  padding: 0 6px;
+  font-size: 12px;
 }
 
 /* 将频率缩略图紧贴读数，并保留键盘聚焦提示。 */
@@ -2542,6 +2844,19 @@ async function copyOcrText() {
   letter-spacing: 0.05em;
 }
 
+.history-mono-input.history-frequency-input :deep(.el-input__wrapper) {
+  min-height: 32px;
+  height: 32px;
+  padding: 0 9px;
+  background: var(--mist-surface);
+}
+
+.history-mono-input.history-frequency-input :deep(.el-input__inner) {
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
 .history-mono-input.is-edited :deep(.el-input__wrapper) {
   background: var(--mist-surface);
   box-shadow:
@@ -2556,6 +2871,7 @@ async function copyOcrText() {
     0 0 0 3px rgb(217 119 6 / 12%);
 }
 
+.history-mono-input.history-review-invalid :deep(.el-input__wrapper),
 .history-review-invalid :deep(.el-input__wrapper) {
   box-shadow: 0 0 0 1.5px var(--el-color-danger) inset;
 }
@@ -2884,7 +3200,8 @@ async function copyOcrText() {
   margin-left: auto;
 }
 
-.history-detail-actions .history-review-actions {
+.history-detail-actions .history-review-actions,
+.history-detail-actions .history-edit-actions {
   order: 5;
   display: flex;
   align-items: center;
@@ -2892,8 +3209,23 @@ async function copyOcrText() {
   flex-wrap: wrap;
 }
 
-.history-detail-actions .history-review-actions .el-button + .el-button {
+.history-detail-actions:not(:has(.history-footer-close)) .history-edit-actions {
+  margin-left: auto;
+}
+
+.history-detail-actions .history-review-actions .el-button + .el-button,
+.history-detail-actions .history-edit-actions .el-button + .el-button {
   margin-left: 0;
+}
+
+.edit-confirm-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.review-confirm-empty-text {
+  margin-top: 12px;
 }
 
 /* 二次确认弹窗用警告条和数量卡片说明删除范围。 */
@@ -2957,6 +3289,54 @@ async function copyOcrText() {
 
 .review-confirm-counter.drop strong {
   color: var(--el-color-danger);
+}
+
+.review-confirm-frequency {
+  margin-top: 12px;
+  padding: 11px 14px;
+  border-radius: 10px;
+  background: var(--el-fill-color-light);
+  border: 1px solid var(--mist-border-soft);
+}
+
+.review-confirm-frequency.is-empty {
+  background: var(--mist-amber-alert-bg);
+  border-color: var(--mist-amber-alert-border);
+}
+
+.review-confirm-frequency-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.review-confirm-frequency-label {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.review-confirm-frequency-value {
+  color: var(--el-text-color-primary);
+  font-size: 18px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.review-confirm-frequency.is-empty .review-confirm-frequency-value {
+  color: var(--mist-amber-strong);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.review-confirm-frequency-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 0;
+  color: var(--mist-amber-strong);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .review-confirm-note {

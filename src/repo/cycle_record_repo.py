@@ -1075,6 +1075,42 @@ class CycleRecordRepo:
             (*parameters, cycle_id),
         )
 
+    def update_record(
+        self,
+        cycle_id: str,
+        reviewed_lines: str | None = None,
+        frequency: FrequencyRevision | None = None,
+    ) -> bool:
+        """更新正常或已复核周期的人工文字和频率，不改动状态和证据清单。
+
+        Args:
+            cycle_id: 周期编号。
+            reviewed_lines: 人工分类文字 JSON；None 表示不修改文字。
+            frequency: 已校验的人工频率或清空操作；None 表示不修改频率。
+
+        Returns:
+            是否更新了一条符合状态要求的记录。
+        """
+        # 仅将本次提交的字段写入更新语句。
+        assignments: list[str] = []
+        parameters: list[object] = []
+        if reviewed_lines is not None:
+            assignments.append("reviewed_lines = ?")
+            parameters.append(reviewed_lines)
+        if frequency is not None:
+            assignments.append("frequency_reviewed = 1")
+            assignments.append("final_frequency_hz = ?")
+            parameters.append(frequency.value_hz)
+        if not assignments:
+            return False
+
+        # 仅允许修改正常或已复核记录，待复核记录仍走复核流程。
+        return self._update_record(
+            f"UPDATE cycle_records SET {', '.join(assignments)} "
+            "WHERE cycle_id = ? AND (needs_review = 0 OR reviewed_at IS NOT NULL)",
+            (*parameters, cycle_id),
+        )
+
     def update_frequency(self, cycle_id: str, frequency: FrequencyRevision) -> bool:
         """更新正常或已复核周期的频率。
 
@@ -1085,11 +1121,7 @@ class CycleRecordRepo:
         Returns:
             是否更新了一条符合状态要求的记录。
         """
-        return self._update_record(
-            "UPDATE cycle_records SET frequency_reviewed = 1, final_frequency_hz = ? "
-            "WHERE cycle_id = ? AND (needs_review = 0 OR reviewed_at IS NOT NULL)",
-            (frequency.value_hz, cycle_id),
-        )
+        return self.update_record(cycle_id, frequency=frequency)
 
     def update_evidence_cleanup_status(
         self,

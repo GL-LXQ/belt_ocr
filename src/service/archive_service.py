@@ -50,9 +50,9 @@ def build_csv_row(record: sqlite3.Row, image_path: str, frequency_image_path: st
     reviewed_items = json.loads(record["reviewed_lines"]) if record["reviewed_lines"] is not None else []
     reviewed = "\n".join(item["text"] if isinstance(item, dict) else item for item in reviewed_items)
 
-    # 复核确认原结果时沿用原始文字。
+    # 存在人工文字修订时按人工结果输出，未改动文字时沿用原始识别文字。
     reviewed_at = record["reviewed_at"]
-    final_text = reviewed if reviewed_at and record["reviewed_lines"] is not None else original
+    final_text = reviewed if record["reviewed_lines"] is not None else original
     status = "已复核" if reviewed_at else "待复核" if record["needs_review"] else "正常"
 
     # 时间按本机时区显示到秒。

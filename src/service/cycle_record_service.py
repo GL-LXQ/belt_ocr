@@ -586,6 +586,50 @@ class CycleRecordService:
             "cleanup_pending": bool(cleanup_result["cleanup_pending"]),
         }
 
+    def update_record(
+        self,
+        cycle_id: str,
+        *,
+        reviewed_items: list[dict[str, str]] | None = None,
+        frequency_text: str | None = None,
+    ) -> dict[str, dict]:
+        """在单次事务中保存正常或已复核周期的人工文字和频率修改。
+
+        Args:
+            cycle_id: 要修改的周期编号。
+            reviewed_items: 人工分类文字列表；None 表示不修改文字。
+            frequency_text: 人工频率原文，空字符串表示清空；None 表示不修改频率。
+
+        Returns:
+            包含最新周期记录详情的字典。
+        """
+        # 校验周期编号，并确认至少提供一项修订内容。
+        cycle_id = self.normalize_cycle_id(cycle_id)
+        if reviewed_items is None and frequency_text is None:
+            raise ValidationError("请至少提供文字或频率修订内容。")
+
+        # 按与人工复核相同的规则分别校验文字和频率。
+        reviewed_lines = None
+        if reviewed_items is not None:
+            normalized_items = prepare_reviewed_items(reviewed_items)
+            reviewed_lines = json.dumps(normalized_items, ensure_ascii=False)
+        frequency = self.prepare_frequency_revision(frequency_text) if frequency_text is not None else None
+
+        # 在统一写锁内一次写入文字和频率，不改动状态与证据清单。
+        database = self.database_provider() if self.database_provider else None
+        if database is None:
+            with DATABASE_WRITE_LOCK:
+                updated = self.cycle_record_repo.update_record(cycle_id, reviewed_lines, frequency)
+        else:
+            updated = database.update_cycle_record(cycle_id, reviewed_lines, frequency)
+
+        # 未更新时区分记录不存在和仍处于待复核状态。
+        if not updated:
+            if self.cycle_record_repo.get_record(cycle_id) is None:
+                raise NotFoundError("周期记录不存在。")
+            raise ConflictError("待复核记录请在完成复核时提交修改。")
+        return self.get_record_details(cycle_id)
+
     def update_frequency(self, cycle_id: str, frequency_text: str) -> dict[str, float | None]:
         """单独保存正常或已复核周期的频率。
 

@@ -427,6 +427,25 @@ class Database:
                 frequency,
             )
 
+    def update_cycle_record(
+        self,
+        cycle_id: str,
+        reviewed_lines: str | None = None,
+        frequency: FrequencyRevision | None = None,
+    ) -> bool:
+        """在监测写锁内更新正常或已复核周期的文字和频率。
+
+        Args:
+            cycle_id: 正常或已复核的周期编号。
+            reviewed_lines: 人工分类文字 JSON；None 表示不修改文字。
+            frequency: 已校验的人工频率或清空操作；None 表示不修改频率。
+
+        Returns:
+            是否更新了对应记录。
+        """
+        with self._database_write_lock:
+            return self.cycle_record_repo.update_record(cycle_id, reviewed_lines, frequency)
+
     def update_cycle_frequency(self, cycle_id: str, frequency: FrequencyRevision) -> bool:
         """在监测写锁内单独更新周期频率。
 
