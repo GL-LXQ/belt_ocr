@@ -16,9 +16,15 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 
-from src.config_util import AppConfig, read_configuration_settings
+from src.config_util import (
+    AppConfig,
+    DEFAULT_FREQUENCY_EXPOSURE,
+    DEFAULT_FREQUENCY_REGION,
+    load_frequency_camera_defaults,
+    read_configuration_settings,
+)
 from src.database import initialize_database_schema
-from src.exceptions import AppError, ValidationError
+from src.exceptions import AppError, ConfigurationValidationError, ValidationError
 from src.repo.abnormal_event_repo import AbnormalEventRepo
 from src.repo.archive_repo import ArchiveRepo
 from src.repo.machine_repo import MachineRepo
@@ -135,10 +141,22 @@ def create_app(
             else:
                 database_path = machine_service.machine_repo.database_path
 
-            # 从统一数据库恢复上次归档摘要。
+            # 初始化统一数据库，配置不合法时仍可启动配置页面。
             archive_settings = None
             if needs_database or (configuration_directory / "config.yaml").is_file():
-                initialize_database_schema(database_path)
+                try:
+                    _, frequency_region, frequency_exposure = load_frequency_camera_defaults(configuration_directory)
+                except ConfigurationValidationError as error:
+                    logger.warning("频率相机默认配置 %s 无效，旧库补列使用程序默认值。%s", error.field, error)
+                    frequency_region = DEFAULT_FREQUENCY_REGION
+                    frequency_exposure = DEFAULT_FREQUENCY_EXPOSURE
+                initialize_database_schema(
+                    database_path,
+                    default_frequency_region=frequency_region,
+                    default_frequency_exposure=frequency_exposure,
+                )
+
+                # 从统一数据库恢复上次归档摘要。
                 archive_repo = ArchiveRepo(database_path)
                 archive_settings = (ArchiveService(archive_repo), archive_repo.read_last_run())
 

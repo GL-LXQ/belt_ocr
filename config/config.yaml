@@ -67,11 +67,18 @@ ocr:
   text_det_box_thresh: 0.45    # det模型保留文字框的置信度阈值；降低后可能找出更多框，也可能增加误检
   text_det_unclip_ratio: 1.3    # 检测框向外扩展的比例；增大后裁出的文字区域通常更宽。
 
-# 频率读数：当前接的是模拟读数，不是真实频率仪
+# Gates 508C 屏幕采集
 frequency:
-  frequency_interval_ms: 100   # 模拟频率读数的生成间隔，单位毫秒；当前每轮最多生成 3 条。
+  template_directory: frequency_templates    # 实拍数字模板目录；相对路径以 config.yaml 所在目录为基准。
   minimum_frequency_hz: 0.01    # 可接受的最低频率，单位 Hz；低于该值的读数不发送。
   maximum_frequency_hz: 10000    # 可接受的最高频率，单位 Hz；高于该值的读数不发送。
+  start_ignore_ms: 0    # START 后跳过启动噪音的时长，单位毫秒。
+  close_tail_window_ms: 1200    # CLOSE 后等待当前测量读数的最长时长，单位毫秒。
+  camera_width: 640
+  camera_height: 480
+  camera_fps: 10
+  default_roi: [0, 0, 640, 480]    # 新建机台的屏幕粗框，顺序为左、上、宽、高。
+  default_exposure: -6    # 新建机台的手动曝光步进值。
 
 # 每台皮带机的周期和事件处理限制
 machine:

@@ -11,7 +11,7 @@ from src.api.models import ApiResult, MachineInput
 from src.api.responses import make_response
 from src.result import Result
 from src.service.machine_service import MachineService
-from src.config_util import MACHINE_ROI_FIELDS
+from src.config_util import FREQUENCY_MACHINE_FIELDS, MACHINE_ROI_FIELDS
 
 
 def save_machine_configuration(
@@ -40,7 +40,14 @@ def save_machine_configuration(
         name: getattr(machine_input, name) for name in MACHINE_ROI_FIELDS if name in machine_input.model_fields_set
     }
 
-    # 将机器身份、区域和帧率交给服务校验。
+    # 保留每个频率相机字段的提交状态。
+    frequency_settings = {
+        name: getattr(machine_input, name)
+        for name in FREQUENCY_MACHINE_FIELDS
+        if name in machine_input.model_fields_set
+    }
+
+    # 将机器身份和相机设置交给服务校验。
     if machine_id is None:
         machine_data = machine_service.create_machine(
             machine_input.machine_name,
@@ -50,6 +57,7 @@ def save_machine_configuration(
             machine_input.remark,
             roi_settings=roi_settings or None,
             capture_fps=machine_input.capture_fps,
+            frequency_settings=frequency_settings,
         )
     else:
         machine_data = machine_service.update_machine(
@@ -61,6 +69,7 @@ def save_machine_configuration(
             machine_input.remark,
             roi_settings=roi_settings or None,
             capture_fps=machine_input.capture_fps,
+            frequency_settings=frequency_settings,
         )
 
     return Result.ok(machine_data)
@@ -79,13 +88,13 @@ def create_machine_router() -> APIRouter:
 
     @router.get("/machines/defaults", response_model=ApiResult[JsonValue])
     async def get_machine_defaults(request: Request):
-        """读取新建机器默认区域。
+        """读取新建机器的默认相机设置。
 
         Args:
             request: 当前已认证请求。
 
         Returns:
-            当前 YAML 默认区域，不修改已有机器。
+            当前 YAML 中的默认区域和频率相机手动曝光。
         """
         defaults = await asyncio.to_thread(request.app.state.machine_service.get_machine_defaults)
         return make_response(Result.ok(defaults))

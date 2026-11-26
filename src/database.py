@@ -8,7 +8,7 @@ from contextlib import closing
 
 from src.enums import AbnormalHandlingStatus, EventType
 from src.logging_config import summarize_log_reason
-from src.config_util import AppConfig
+from src.config_util import AppConfig, DEFAULT_FREQUENCY_EXPOSURE, DEFAULT_FREQUENCY_REGION
 from src.repo.machine_repo import MachineRepo
 from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo
 from src.repo.abnormal_event_repo import AbnormalEventRepo
@@ -24,12 +24,20 @@ from src.repo.sqlite_config import (
 logger = logging.getLogger(__name__)
 
 
-def initialize_database_schema(database_path, machine_repo=None) -> None:
+def initialize_database_schema(
+    database_path,
+    machine_repo=None,
+    *,
+    default_frequency_region: tuple[int, int, int, int] = DEFAULT_FREQUENCY_REGION,
+    default_frequency_exposure: float = DEFAULT_FREQUENCY_EXPOSURE,
+) -> None:
     """在同一事务中创建或升级统一数据库的表、索引和触发器。
 
     Args:
         database_path: 统一 SQLite 数据库路径。
         machine_repo: 可选机器仓储实例。
+        default_frequency_region: 旧库补列使用的频率相机粗框默认值。
+        default_frequency_exposure: 旧库补列使用的频率相机手动曝光默认值。
 
     Returns:
         None  # 数据库结构初始化完成
@@ -49,7 +57,11 @@ def initialize_database_schema(database_path, machine_repo=None) -> None:
                 with connection:
                     connection.execute("BEGIN IMMEDIATE")
                     # 在当前事务中创建或幂等升级机器配置表。
-                    machine_repository.create_table(connection)
+                    machine_repository.create_table(
+                        connection,
+                        default_frequency_region=default_frequency_region,
+                        default_frequency_exposure=default_frequency_exposure,
+                    )
 
                     # 初始化周期记录与异常事件结构。
                     CycleRecordRepo.initialize_schema(connection)
@@ -106,7 +118,12 @@ class Database:
             if not self.lock_acquired:
                 self.initialize_runtime_database()
 
-            initialize_database_schema(self.config.database_path, self.machine_repo)
+            initialize_database_schema(
+                self.config.database_path,
+                self.machine_repo,
+                default_frequency_region=self.config.default_roi,
+                default_frequency_exposure=self.config.default_exposure,
+            )
         except Exception:
             # 初始化失败时释放连接和锁。
             self.close()

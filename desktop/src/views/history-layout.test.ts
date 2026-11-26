@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { configureApi } from '../lib/api'
 import { formatDate } from '../lib/format'
-import type { CycleRecord } from '../lib/types'
+import type { CycleRecord, EvidenceImage } from '../lib/types'
 import HistoryView from './HistoryView.vue'
 
 // 仅替换浮层挂载位置，保留标题槽、真实表单和证据组件。
@@ -38,6 +38,7 @@ const initialRecord: CycleRecord = {
   reviewed_lines: null,
 }
 let record: CycleRecord
+let frequencyImage: EvidenceImage | null
 let respond: (url: URL, options: RequestInit) => Response | Promise<Response>
 const recordPath = `/api/v1/records/${encodeURIComponent(initialRecord.cycle_id)}`
 
@@ -74,13 +75,13 @@ function deferredResponse() {
 }
 /**
  * 挂载页面并记录清理对象。
- * Args: 无。
+ * Args: useDialogHarness: 是否替换弹窗的挂载位置。
  * Returns: VueWrapper // 可操作 DOM 与真实页面逻辑的测试包装器
  */
-function mountPage() {
+function mountPage(useDialogHarness = true) {
   const wrapper = mount(HistoryView, {
     attachTo: document.body,
-    global: { stubs: { ElDialog: DialogHarness } },
+    global: { stubs: useDialogHarness ? { ElDialog: DialogHarness } : {} },
   })
   wrappers.push(wrapper)
   return wrapper
@@ -122,6 +123,7 @@ function getMetric(wrapper: { findAll(selector: string): DOMWrapper<Element>[] }
 beforeEach(() => {
   configureApi('http://127.0.0.1:8765', 'history-test-token')
   record = { ...initialRecord }
+  frequencyImage = null
   requests.length = 0
   writeText.mockReset().mockResolvedValue(undefined)
   vi.stubGlobal('navigator', { clipboard: { writeText } })
@@ -143,12 +145,19 @@ beforeEach(() => {
                 },
               ]
             : [],
+        frequency_image: frequencyImage,
         state: record.needs_review && !record.reviewed_at ? 'available' : 'no_images',
         count: record.needs_review && !record.reviewed_at ? 1 : 0,
         page: 1,
         page_size: 24,
         total_pages: 1,
       })
+    if (frequencyImage && `${url.pathname}${url.search}` === frequencyImage.thumbnail_url) {
+      return new Response(new Blob(['frequency-thumbnail'], { type: 'image/jpeg' }))
+    }
+    if (frequencyImage && url.pathname === frequencyImage.url) {
+      return new Response(new Blob(['frequency-original'], { type: 'image/jpeg' }))
+    }
     throw new Error(`未配置接口：${url.pathname}`)
   }
   vi.stubGlobal(
@@ -306,6 +315,7 @@ describe('历史页布局还原', () => {
     expect(getMetric(body, '完成时间').text()).toBe(formatDate(record.finish_time))
     expect(getMetric(body, '开始时间').text()).toBe(formatDate(record.start_time))
     expect(getMetric(body, '最终频率').text()).toBe('52.125 Hz')
+    expect(body.find('.history-frequency-thumbnail').exists()).toBe(false)
     expect(body.get('.history-detail-duration').text()).toBe('5.0s')
     // 状态标签在仪器抬头条内，复核原因在通栏醒目警告条中独立强调。
     expect(dialog.get('.history-detail-status').text()).toBe('待复核')
@@ -334,6 +344,69 @@ describe('历史页布局还原', () => {
     expect(dialog.get('.history-detail-actions').element.parentElement).toBe(dialog.element)
     expect(dialog.get('.history-detail-actions').text()).not.toContain(record.cycle_id)
     expect(requests.some((request) => request.url.pathname === `${recordPath}/evidence`)).toBe(true)
+  })
+
+  it('在最终频率旁显示缩略图，按需读取原图并独立关闭频率弹窗', async () => {
+    // 准备单独的频率截图地址，并使用真实弹窗测试键盘操作。
+    const original = `${recordPath}/images/frequency`
+    frequencyImage = {
+      image_id: 'frequency',
+      filename: 'frequency.jpg',
+      url: original,
+      thumbnail_url: `${original}?thumbnail=true`,
+    }
+    let imageCount = 0
+    vi.stubGlobal(
+      'URL',
+      class extends URL {
+        static createObjectURL = () => `blob:history-${++imageCount}`
+        static revokeObjectURL = vi.fn()
+      },
+    )
+    const wrapper = mountPage(false)
+    await flushPromises()
+    await openRecord(wrapper)
+    const body = new DOMWrapper(document.body)
+    const thumbnail = body.get('.history-telemetry-right .history-frequency-thumbnail')
+
+    // 缩略图请求复用鉴权，皮带数量和选择独立。
+    expect(thumbnail.get('img').attributes('alt')).toBe('频率截图缩略图')
+    expect(body.get('.history-detail-frequency').element.nextElementSibling).toBe(thumbnail.element)
+    expect(requests.filter(({ url }) => url.pathname === `${recordPath}/evidence`)).toHaveLength(1)
+    const screenshotRequests = () => requests.filter(({ url }) => url.pathname === original)
+    expect(screenshotRequests().map(({ url }) => url.search)).toEqual(['?thumbnail=true'])
+    expect(screenshotRequests()[0]!.options.headers).toEqual({
+      Authorization: 'Bearer history-test-token',
+    })
+    expect(body.findAll('.evidence-detail-thumbnail')).toHaveLength(1)
+    await body.get('.evidence-select-checkbox input').setValue(true)
+    expect(body.get('.history-retain-reminder').text()).toBe('留存 1 / 1 张')
+
+    // 点击才读取原图，关闭频率图后继续当前复核。
+    await thumbnail.trigger('click')
+    await flushPromises()
+    expect(body.get('.history-frequency-preview img').attributes('alt')).toBe('频率截图原图')
+    expect(screenshotRequests().map(({ url }) => url.search)).toEqual(['?thumbnail=true', ''])
+    expect(body.findAll('.el-dialog')).toHaveLength(2)
+    await body.get('.history-frequency-preview').trigger('keydown', { key: 'r' })
+    expect(body.get('.evidence-detail-stage').classes()).not.toContain('is-rotated')
+    await body.get('.history-frequency-preview').trigger('keydown', {
+      key: 'Escape',
+      code: 'Escape',
+    })
+    await flushPromises()
+    expect(body.find('.history-frequency-preview').exists()).toBe(false)
+    expect(body.find('.history-record-dialog').exists()).toBe(true)
+    expect(body.get('.history-retain-reminder').text()).toBe('留存 1 / 1 张')
+
+    // 关闭按钮走同一流程，不额外读取证据列表。
+    await thumbnail.trigger('click')
+    await flushPromises()
+    await body.findAll('.el-dialog__headerbtn').at(-1)!.trigger('click')
+    await flushPromises()
+    expect(body.find('.history-frequency-preview').exists()).toBe(false)
+    expect(body.find('.history-record-dialog').exists()).toBe(true)
+    expect(requests.filter(({ url }) => url.pathname === `${recordPath}/evidence`)).toHaveLength(1)
   })
 
   it.each([null, ['人工结果'], []])(

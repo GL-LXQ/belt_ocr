@@ -18,7 +18,23 @@ PROJECT_DIRECTORY = Path(__file__).resolve().parents[1]
 
 # 为所有命令分支加载同一份 src 模块。
 sys.path.insert(0, str(PROJECT_DIRECTORY))
+from src.evidence_storage import FREQUENCY_IMAGE_PATH
 from src.repo.cycle_record_repo import CycleRecordRepo
+
+
+def find_frequency_image(evidence_directory: Path) -> Path | None:
+    """在周期目录中查找普通表屏截图。"""
+    # 只接受固定子目录和文件名，拒绝链接。
+    image_path = evidence_directory / FREQUENCY_IMAGE_PATH
+    if image_path.parent.is_symlink() or image_path.parent.is_junction() or image_path.is_symlink():
+        raise ValueError(f"表屏截图路径使用链接：{image_path}")
+
+    # 缺图时允许继续备份，有图时必须是普通文件。
+    if not image_path.exists():
+        return None
+    if not image_path.is_file():
+        raise ValueError(f"表屏截图不是普通文件：{image_path}")
+    return image_path
 
 
 def describe_file(file_path: Path, backup_directory: Path) -> dict:
@@ -235,6 +251,11 @@ def verify_backup(backup_directory: Path, *, manifest: dict | None = None) -> di
             path for path in evidence_directory.iterdir()
             if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".bmp"}
         ]
+
+        # 单独核对表屏截图是否随周期备份。
+        frequency_image = find_frequency_image(evidence_directory)
+        if frequency_image is not None:
+            images.append(frequency_image)
         if not images:
             raise ValueError(f"记录缺少 JPG / JPEG / BMP 证据：{item[identity_key]}")
         image_paths.update(path.relative_to(backup_directory).as_posix() for path in images)
@@ -427,20 +448,31 @@ def create_backup(
 
         # 收集当前目录中的普通 JPG、JPEG 和 BMP 证据。
         image_paths = []
+        frequency_directory = (evidence_directory / FREQUENCY_IMAGE_PATH).parent
         for image_path in evidence_directory.iterdir():
-            if image_path.is_symlink() or image_path.is_dir():
+            if image_path.is_symlink() or image_path.is_junction():
+                raise ValueError(f"证据目录存在符号链接或嵌套目录：{image_path}")
+            if image_path.is_dir() and image_path != frequency_directory:
                 raise ValueError(f"证据目录存在符号链接或嵌套目录：{image_path}")
             if image_path.suffix.lower() in {".jpg", ".jpeg", ".bmp"}:
                 if not image_path.is_file():
                     raise ValueError(f"证据不是普通图片文件：{image_path}")
                 image_paths.append(image_path)
+
+        # 保留表屏截图在周期目录中的相对路径。
+        frequency_image = find_frequency_image(evidence_directory)
+        if frequency_image is not None:
+            image_paths.append(frequency_image)
         if not image_paths:
             raise ValueError(f"记录缺少 JPG / JPEG / BMP 证据：{cycle_id}")
+
         # 复制图片并同步写盘，再核对复制前后的摘要。
         target_directory = staging_directory / relative_directory
         target_directory.mkdir(parents=True)
         for image_path in sorted(image_paths):
-            target_path = target_directory / image_path.name
+            target_path = target_directory / image_path.relative_to(evidence_directory)
+            if target_path.parent != target_directory:
+                target_path.parent.mkdir()
             source_digest = describe_file(image_path, evidence_root)["sha256"]
             shutil.copyfile(image_path, target_path)
             with target_path.open("rb+") as copied_file:

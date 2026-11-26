@@ -20,6 +20,7 @@ from src.exceptions import CameraParameterError
 from src.enums import CycleState, EventType, FrequencyState, OCRState
 from src.logging_config import RuntimeLogFormatter
 from tests.machine_fps_helpers import save_machine_fps
+from src.frequency_adapter import FrequencyReading
 from src.models import FrequencyMeasurement, OCRResult, RuntimeEvent
 from src.ocr_pipeline.image_preprocess import ImagePreprocessor
 from src.repo.cycle_record_repo import CycleRecordRepo
@@ -442,7 +443,7 @@ async def test_qualified_capture_counts_passed_frames_and_keeps_frequency_runnin
         assert context.cycle.frequency_state == FrequencyState.RUNNING
         measurement = FrequencyMeasurement(context.cycle.cycle_id, context.cycle.frequency_meter_serial, 47.25)
         await runtime.publish_event(
-            RuntimeEvent(EventType.FREQUENCY_MEASURED, "1", context.cycle.cycle_id, measurement)
+            RuntimeEvent(EventType.FREQUENCY_MEASURED, "1", context.cycle.cycle_id, FrequencyReading(measurement))
         )
         await asyncio.wait_for(machine.queue.join(), 1)
         assert context.cycle.measurement_frequencies == [measurement]
@@ -691,7 +692,7 @@ async def test_normal_cycle_logs_capture_processing_storage_and_release(
                 EventType.FREQUENCY_MEASURED,
                 cycle.machine_id,
                 cycle.cycle_id,
-                measurement,
+                FrequencyReading(measurement),
             )
         )
         await asyncio.wait_for(machine.queue.join(), 1)

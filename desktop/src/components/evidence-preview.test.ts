@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, KeepAlive, ref } from 'vue'
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { configureApi } from '../lib/api'
-import type { EvidencePage } from '../lib/types'
+import type { EvidenceImage, EvidencePage } from '../lib/types'
 import EvidenceViewer from './EvidenceViewer.vue'
 import { ElDialog } from 'element-plus'
 
@@ -61,6 +61,7 @@ function evidencePage(count = 6, page = 1, cycleId = 'session-one', size = 24): 
         thumbnail_url: `${path}/thumbnail`,
       }
     }),
+    frequency_image: null,
     state: count ? 'available' : 'no_images',
     count,
     page,
@@ -115,6 +116,7 @@ function mountViewer(
     active?: boolean
     selectable?: boolean
     selectedImageIds?: string[]
+    onFrequencyImage?: (image: EvidenceImage | null) => void
   } = {},
 ) {
   const wrapper = mount(EvidenceViewer, {
@@ -161,6 +163,53 @@ afterEach(() => {
 })
 
 describe('历史记录紧凑证据预览', () => {
+  it('从同一次列表响应通知频率截图，刷新和切换周期时清空旧值', async () => {
+    // 让旧周期的刷新请求在新周期加载之后才返回。
+    const delayed = deferredResponse()
+    const screenshot = {
+      image_id: 'frequency',
+      filename: 'frequency.jpg',
+      url: '/api/v1/records/session-one/images/frequency',
+      thumbnail_url: '/api/v1/records/session-one/images/frequency?thumbnail=true',
+    }
+    const firstPage = { ...evidencePage(2), frequency_image: screenshot }
+    let oldCycleReads = 0
+    respond = (url) => {
+      if (!url.searchParams.has('page')) return new Response(new Blob(['belt']))
+      if (url.pathname.includes('session-two')) return success(evidencePage(1, 1, 'session-two'))
+      oldCycleReads++
+      return oldCycleReads === 1 ? success(firstPage) : delayed.promise
+    }
+
+    // 截图通过事件发送给父级，皮带缩略图数量保持不变。
+    const onFrequencyImage = vi.fn()
+    const wrapper = mountViewer({ compact: true, onFrequencyImage })
+    await flushPromises()
+    expect(wrapper.emitted('frequency-image')?.at(-1)).toEqual([screenshot])
+    expect(wrapper.findAll('.evidence-thumbnail')).toHaveLength(2)
+    expect(requests.filter(({ url }) => url.searchParams.has('page'))).toHaveLength(1)
+    expect(requests.some(({ url }) => url.pathname.endsWith('/images/frequency'))).toBe(false)
+
+    // 旧请求被取消且不会把频率截图写回后续周期。
+    await wrapper.get('[aria-label="刷新证据图片预览"]').trigger('click')
+    expect(wrapper.emitted('frequency-image')?.at(-1)).toEqual([null])
+    await wrapper.setProps({ cycleId: 'session-two' })
+    await flushPromises()
+    delayed.resolve(success(firstPage))
+    await flushPromises()
+    expect(wrapper.emitted('frequency-image')?.filter(([image]) => image != null)).toEqual([
+      [screenshot],
+    ])
+    expect(wrapper.emitted('frequency-image')?.at(-1)).toEqual([null])
+    expect(wrapper.findAll('.evidence-thumbnail')).toHaveLength(1)
+
+    // 卸载后通知父级清空频率截图。
+    onFrequencyImage.mockClear()
+    wrappers.pop()
+    wrapper.unmount()
+    expect(onFrequencyImage).toHaveBeenCalledExactlyOnceWith(null)
+  })
+
   it('JPG、JPEG、BMP 混合证据保持服务端顺序，并读取选中的原图', async () => {
     // 生成同一周期中三种后缀的混合证据列表。
     const images = evidencePage(3)

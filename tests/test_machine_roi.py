@@ -259,8 +259,8 @@ def test_migration_failure_rolls_back_added_columns(legacy_database, monkeypatch
     # 模拟机器表升级后出现的同事务初始化错误。
     create_table = MachineRepo.create_table
 
-    def fail_after_roi_upgrade(connection):
-        create_table(connection)
+    def fail_after_roi_upgrade(connection, **defaults):
+        create_table(connection, **defaults)
         raise RuntimeError("迁移中断")
 
     monkeypatch.setattr(MachineRepo, "create_table", staticmethod(fail_after_roi_upgrade))
@@ -279,7 +279,7 @@ def test_concurrent_initialization_adds_columns_once(legacy_database):
         for future in futures:
             future.result()
     with closing(sqlite3.connect(legacy_database)) as connection:
-        assert len(connection.execute("PRAGMA table_info(machine)").fetchall()) == 14
+        assert len(connection.execute("PRAGMA table_info(machine)").fetchall()) == 19
 
 
 def test_initialization_retries_wal_lock_with_a_new_connection(legacy_database, monkeypatch):
@@ -302,7 +302,7 @@ def test_initialization_retries_wal_lock_with_a_new_connection(legacy_database, 
     initialize_database_schema(legacy_database)
     assert len(connections) == 2
     with closing(original_connect(legacy_database)) as connection:
-        assert len(connection.execute("PRAGMA table_info(machine)").fetchall()) == 14
+        assert len(connection.execute("PRAGMA table_info(machine)").fetchall()) == 19
 
 
 def test_initialization_does_not_retry_non_lock_errors(legacy_database, monkeypatch):
@@ -348,7 +348,7 @@ def test_creation_reads_current_yaml_and_updates_preserve_independent_roi(roi_se
     first_id = roi_service.create_machine("甲", "CAM1", "FREQ1")["machine_id"]
     assert first_id == 1
     first_roi = roi_service.get_machine_defaults()
-    assert tuple(first_roi.values()) == (12, 24, 640, 400)
+    assert tuple(first_roi[name] for name in MACHINE_ROI_FIELDS) == (12, 24, 640, 400)
 
     # 修改默认值只影响以后创建的机器。
     path = roi_service.configuration_directory / "config.yaml"

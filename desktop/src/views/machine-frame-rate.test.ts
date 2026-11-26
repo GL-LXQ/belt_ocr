@@ -25,6 +25,11 @@ const machines: Machine[] = [1, 2].map((id) => ({
   machine_name: `${id}号机`,
   camera_serial: `CAM${id}`,
   frequency_meter_serial: `FREQ${id}`,
+  frequency_roi_x: 0,
+  frequency_roi_y: 0,
+  frequency_roi_width: 640,
+  frequency_roi_height: 480,
+  frequency_exposure: -6,
   enabled: true,
   remark: '',
   roi_x: 0,
@@ -50,7 +55,17 @@ beforeEach(() => {
     if (options?.method) return {}
     if (path === '/machines') return { machines: structuredClone(machines) }
     if (path === '/machines/defaults')
-      return { roi_x: 0, roi_y: 436, roi_width: 1280, roi_height: 192 }
+      return {
+        roi_x: 0,
+        roi_y: 436,
+        roi_width: 1280,
+        roi_height: 192,
+        frequency_roi_x: 0,
+        frequency_roi_y: 0,
+        frequency_roi_width: 640,
+        frequency_roi_height: 480,
+        frequency_exposure: -6,
+      }
     throw new Error(`未配置接口：${path}`)
   })
 })
@@ -150,7 +165,7 @@ describe('机器固定帧率', () => {
     expect(wrapper!.get<HTMLInputElement>('[aria-label="固定帧率"]').element.value).toBe('')
     await wrapper!.get('[aria-label="机器名称"]').setValue('新机器')
     await wrapper!.get('[aria-label="相机序列号"]').setValue('NEWCAM')
-    await wrapper!.get('[aria-label="频率仪序列号"]').setValue('NEWFREQ')
+    await wrapper!.get('[aria-label="频率摄像头标识"]').setValue('NEWFREQ')
     await wrapper!.get('[aria-label="固定帧率"]').setValue('10')
     await wrapper!.get('form').trigger('submit')
     await flushPromises()

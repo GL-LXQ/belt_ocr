@@ -6,7 +6,13 @@ from contextlib import closing
 from pathlib import Path
 
 from src.capture_fps import validate_capture_fps
-from src.config_util import DEFAULT_CAMERA_REGION
+from src.config_util import (
+    DEFAULT_CAMERA_REGION,
+    DEFAULT_FREQUENCY_EXPOSURE,
+    DEFAULT_FREQUENCY_REGION,
+    FREQUENCY_MACHINE_FIELDS,
+    FREQUENCY_ROI_FIELDS,
+)
 from src.repo.sqlite_config import SQLITE_BUSY_TIMEOUT_SECONDS, configure_sqlite_connection
 
 
@@ -68,23 +74,27 @@ class MachineRepo:
         *,
         camera_region: tuple[int, int, int, int] = DEFAULT_CAMERA_REGION,
         capture_fps: float | None = None,
+        frequency_region: tuple[int, int, int, int] = DEFAULT_FREQUENCY_REGION,
+        frequency_exposure: float = DEFAULT_FREQUENCY_EXPOSURE,
     ) -> int:
         """插入一台机器的信息并返回自增主键。
 
         Args:
             machine_name: 机器显示名称。
             camera_serial: 绑定的相机序列号。
-            frequency_meter_serial: 绑定的频率仪序列号。
+            frequency_meter_serial: 绑定的频率相机标识。
             enabled: 是否启用，默认启用。
             remark: 机器备注，默认无备注。
             camera_region: 已校验的本机 X、Y、宽、高。
             capture_fps: 已校验的固定帧率；省略时保存为空。
+            frequency_region: 已校验的频率相机粗框。
+            frequency_exposure: 已校验的频率相机手动曝光值。
 
         Returns:
             返回示例：
                 1  # 新增机器记录的数据库自增主键
         """
-        # 在一条语句中插入机器信息、区域和帧率。
+        # 在一条语句中插入机器信息和两台相机的采集设置。
         with closing(
             sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
         ) as connection, connection:
@@ -92,8 +102,20 @@ class MachineRepo:
             cursor = connection.execute(
                 "INSERT INTO machine "
                 "(machine_name, camera_serial, frequency_meter_serial, enabled, remark, "
-                "roi_x, roi_y, roi_width, roi_height, capture_fps) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (machine_name, camera_serial, frequency_meter_serial, enabled, remark, *camera_region, capture_fps),
+                "roi_x, roi_y, roi_width, roi_height, capture_fps, "
+                "frequency_roi_x, frequency_roi_y, frequency_roi_width, frequency_roi_height, frequency_exposure) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    machine_name,
+                    camera_serial,
+                    frequency_meter_serial,
+                    enabled,
+                    remark,
+                    *camera_region,
+                    capture_fps,
+                    *frequency_region,
+                    frequency_exposure,
+                ),
             )
 
             # 返回新增机器的编号。
@@ -106,19 +128,19 @@ class MachineRepo:
         frequency_meter_serial: str,
         exclude_id: int | None = None,
     ) -> str | None:
-        """查询机器名称、相机和频率仪序列号，返回首个重复字段。
+        """查询机器名称和两台相机的标识，返回首个重复字段。
 
         Args:
             machine_name: 待保存的机器名称。
             camera_serial: 待绑定的相机序列号。
-            frequency_meter_serial: 待绑定的频率仪序列号。
+            frequency_meter_serial: 待绑定的频率相机标识。
             exclude_id: 编辑时排除的机器编号，新增时为 None。
 
         Returns:
             返回示例：
                 "machine_name"  # 机器名称重复
                 "camera_serial"  # 相机序列号重复
-                "frequency_meter_serial"  # 频率仪序列号重复
+                "frequency_meter_serial"  # 频率相机标识重复
                 None  # 三个字段均未重复
         """
         # 一次查询三个字段在未删除记录中是否已有对应记录，并排除正在编辑的机器。
@@ -159,7 +181,7 @@ class MachineRepo:
                     "id": 1,  # 机器编号
                     "machine_name": "皮带机",  # 机器名称
                     "camera_serial": "CAM001",  # 相机序列号
-                    "frequency_meter_serial": "FREQ001",  # 频率仪序列号
+                    "frequency_meter_serial": "FREQ001",  # 频率相机标识
                     "enabled": True,  # 是否启用
                     "created_at": "2026-09-20 08:00:00",  # UTC 创建时间
                     "updated_at": "2026-09-20 08:00:00",  # UTC 修改时间
@@ -174,7 +196,8 @@ class MachineRepo:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
                 "SELECT id, machine_name, camera_serial, frequency_meter_serial, "
-                "enabled, created_at, updated_at, remark, roi_x, roi_y, roi_width, roi_height, capture_fps "
+                "enabled, created_at, updated_at, remark, roi_x, roi_y, roi_width, roi_height, capture_fps, "
+                "frequency_roi_x, frequency_roi_y, frequency_roi_width, frequency_roi_height, frequency_exposure "
                 "FROM machine "
                 "WHERE is_deleted = 0 ORDER BY id"
             ).fetchall()
@@ -200,7 +223,7 @@ class MachineRepo:
                     "id": 1,  # 机器编号
                     "machine_name": "皮带机",  # 机器名称
                     "camera_serial": "CAM001",  # 相机序列号
-                    "frequency_meter_serial": "FREQ001",  # 频率仪序列号
+                    "frequency_meter_serial": "FREQ001",  # 频率相机标识
                     "enabled": True,  # 是否启用
                     "created_at": "2026-09-20 08:00:00",  # UTC 创建时间
                     "updated_at": "2026-09-20 08:00:00",  # UTC 修改时间
@@ -209,6 +232,25 @@ class MachineRepo:
         """
         # 复用全部机器查询并过滤出已启用机器。
         return [machine for machine in self.list_all() if machine["enabled"]]
+
+    def get_frequency_region(self, machine_id: int) -> dict[str, int] | None:
+        """按编号读取现有的频率相机粗框。
+
+        Args:
+            machine_id: 未删除机器的编号。
+
+        Returns:
+            粗框的四个字段；没有对应机器时返回 None。
+        """
+        # 读取当前数据库中保存的四个粗框字段。
+        columns = ", ".join(FREQUENCY_ROI_FIELDS)
+        with closing(sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
+            configure_sqlite_connection(connection)
+            row = connection.execute(
+                f"SELECT {columns} FROM machine WHERE id = ? AND is_deleted = 0",
+                (machine_id,),
+            ).fetchone()
+        return dict(zip(FREQUENCY_ROI_FIELDS, row)) if row is not None else None
 
     def update(
         self,
@@ -221,6 +263,7 @@ class MachineRepo:
         *,
         camera_region: tuple[int, int, int, int] | None = None,
         capture_fps: float | None = None,
+        frequency_settings: dict[str, int | float] | None = None,
     ) -> int:
         """按编号更新机器信息并返回受影响行数。
 
@@ -228,11 +271,12 @@ class MachineRepo:
             machine_id: 要修改的机器编号。
             machine_name: 修改后的机器名称。
             camera_serial: 修改后的相机序列号。
-            frequency_meter_serial: 修改后的频率仪序列号。
+            frequency_meter_serial: 修改后的频率相机标识。
             enabled: 修改后的启用状态。
             remark: 修改后的备注，无备注时为 None。
             camera_region: 本机区域；未提交时保留数据库中的区域。
             capture_fps: 单机固定帧率；未提交时保留该机器已有值。
+            frequency_settings: 提交且已校验的频率相机字段。
 
         Returns:
             返回示例：
@@ -249,6 +293,13 @@ class MachineRepo:
         if capture_fps is not None:
             assignments += ", capture_fps = ?"
             values += (capture_fps,)
+
+        # 只更新本次提交的频率相机字段。
+        if frequency_settings:
+            for name in FREQUENCY_MACHINE_FIELDS:
+                if name in frequency_settings:
+                    assignments += f", {name} = ?"
+                    values += (frequency_settings[name],)
 
         # 一次更新本机字段并显式刷新修改时间。
         with closing(
@@ -324,26 +375,39 @@ class MachineRepo:
                 connection.execute("UPDATE machine SET capture_fps = ? WHERE id = ?", (capture_fps, machine_id))
 
     @staticmethod
-    def create_table(connection: sqlite3.Connection) -> None:
+    def create_table(
+        connection: sqlite3.Connection,
+        *,
+        default_frequency_region: tuple[int, int, int, int] = DEFAULT_FREQUENCY_REGION,
+        default_frequency_exposure: float = DEFAULT_FREQUENCY_EXPOSURE,
+    ) -> None:
         """创建机器表和只约束未删除记录的唯一索引，保留已有记录。
 
         Args:
             connection: 初始化流程提供的数据库连接。
+            default_frequency_region: 已校验的频率相机粗框默认值。
+            default_frequency_exposure: 已校验的频率相机手动曝光默认值。
 
         Returns:
             返回示例：
                 None  # 机器表已就绪
         """
+        # 将当前默认值写入频率相机列定义。
+        configuration_columns = MACHINE_CONFIGURATION_COLUMNS.copy()
+        for name, value, minimum in zip(FREQUENCY_ROI_FIELDS, default_frequency_region, (0, 0, 1, 1)):
+            configuration_columns[name] = f"INTEGER NOT NULL DEFAULT {value:d} CHECK ({name} >= {minimum})"
+        configuration_columns["frequency_exposure"] = f"REAL NOT NULL DEFAULT {int(default_frequency_exposure):d}"
+
         # 新库与旧库迁移共用相同的机器配置列定义。
         configuration_columns_sql = ",\n".join(
-            f"{name} {definition}" for name, definition in MACHINE_CONFIGURATION_COLUMNS.items()
+            f"{name} {definition}" for name, definition in configuration_columns.items()
         )
         connection.execute(f"""
             CREATE TABLE IF NOT EXISTS machine (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, -- 数据库内部自增主键
                 machine_name TEXT NOT NULL, -- 机器显示名称
                 camera_serial TEXT NOT NULL, -- 绑定的相机序列号
-                frequency_meter_serial TEXT NOT NULL, -- 绑定的频率仪序列号
+                frequency_meter_serial TEXT NOT NULL, -- 绑定的频率相机标识
                 enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)), -- 是否启用，1启用、0停用
                 is_deleted INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1)), -- 是否已删除，1已删除、0正常
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, -- 创建时间，UTC，格式为YYYY-MM-DD HH:MM:SS
@@ -355,14 +419,14 @@ class MachineRepo:
 
         # 在外层初始化事务中仅补齐缺失配置列。
         existing_columns = {row[1] for row in connection.execute("PRAGMA table_info(machine)")}
-        for name, definition in MACHINE_CONFIGURATION_COLUMNS.items():
+        for name, definition in configuration_columns.items():
             if name not in existing_columns:
                 connection.execute(f"ALTER TABLE machine ADD COLUMN {name} {definition}")
 
         # 为有旧配置的机器迁移首档帧率。
         MachineRepo.migrate_capture_fps(connection, existing_columns)
 
-        # 机器名称、相机和频率仪序列号只在未删除记录中保持唯一。
+        # 机器名称和两台相机的标识只在未删除记录中保持唯一。
         connection.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS machine_name_active ON machine(machine_name) WHERE is_deleted = 0"
         )

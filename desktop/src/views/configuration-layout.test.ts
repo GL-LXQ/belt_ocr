@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
-import { api } from '../lib/api'
+import { api, ApiError } from '../lib/api'
 import { runtime } from '../composables/useRuntime'
 import type { Configuration, Machine, Snapshot } from '../lib/types'
 import ConfigurationView from './ConfigurationView.vue'
@@ -32,6 +32,14 @@ const settings: Configuration = {
   di_debounce_ms: 150,
   minimum_frequency_hz: 10,
   maximum_frequency_hz: 100,
+  start_ignore_ms: 0,
+  close_tail_window_ms: 1200,
+  camera_width: 640,
+  camera_height: 480,
+  camera_fps: 10,
+  default_exposure: -6,
+  default_roi: [0, 0, 640, 480],
+  template_directory: './frequency_templates',
   'diagnostics.enabled': false,
   'diagnostics.max_cycles': 20,
   ocr_result_timeout_ms: 5000,
@@ -50,6 +58,11 @@ const machines: Machine[] = [
     machine_name: '一号机 · 连续生产线采集位置',
     camera_serial: 'CAM-1',
     frequency_meter_serial: 'FREQ-1',
+    frequency_roi_x: 0,
+    frequency_roi_y: 0,
+    frequency_roi_width: 640,
+    frequency_roi_height: 480,
+    frequency_exposure: -6,
     roi_x: 0,
     roi_y: 436,
     roi_width: 1280,
@@ -63,6 +76,11 @@ const machines: Machine[] = [
     machine_name: '二号机',
     camera_serial: 'CAM-2',
     frequency_meter_serial: 'FREQ-2',
+    frequency_roi_x: 0,
+    frequency_roi_y: 0,
+    frequency_roi_width: 640,
+    frequency_roi_height: 480,
+    frequency_exposure: -6,
     roi_x: 0,
     roi_y: 436,
     roi_width: 1280,
@@ -132,7 +150,7 @@ describe('系统配置分区布局', () => {
       '只读运行参数',
     ])
     expect(sections.slice(0, 4).map((section) => section.findAll('.el-form-item').length)).toEqual([
-      9, 7, 7, 2,
+      9, 7, 7, 13,
     ])
     for (const section of sections) {
       expect(section.element.firstElementChild?.classList.contains('configuration-heading')).toBe(
@@ -151,6 +169,17 @@ describe('系统配置分区布局', () => {
     expect(sections[3]!.findAll('input').map((input) => input.attributes('id'))).toEqual([
       'minimum_frequency_hz',
       'maximum_frequency_hz',
+      'start_ignore_ms',
+      'close_tail_window_ms',
+      'camera_width',
+      'camera_height',
+      'camera_fps',
+      'default_exposure',
+      'default_roi.0',
+      'default_roi.1',
+      'default_roi.2',
+      'default_roi.3',
+      'template_directory',
     ])
     expect(
       wrapper
@@ -319,6 +348,97 @@ describe('系统配置分区布局', () => {
     await flushPromises()
     expect(header.get('[role="status"]').text()).toBe('配置已保存，下次启动监测时生效。')
     expect(header.get('.el-tag').text()).toBe('已保存')
+  })
+
+  it('读取和保存全部频率字段，粗框按数组提交并保留模板相对路径', async () => {
+    const nextFrequency = {
+      minimum_frequency_hz: 12.5,
+      maximum_frequency_hz: 180,
+      start_ignore_ms: 80,
+      close_tail_window_ms: 950,
+      camera_width: 800,
+      camera_height: 600,
+      camera_fps: 12,
+      default_exposure: -8,
+      default_roi: [12, 16, 700, 500],
+      template_directory: '../样机/数字模板',
+    }
+    vi.mocked(api).mockImplementation(async (path, options) => {
+      if (path === '/machines') return { machines }
+      if (options?.method === 'PUT') {
+        const submitted = JSON.parse(options.body as string)
+        return { settings: { ...settings, ...submitted.settings }, revision: 'revision-2' }
+      }
+      return { settings: structuredClone(settings), revision: 'revision-1' }
+    })
+
+    // 用读到的设置填充频率分区，所有这些字段都退出只读分区。
+    wrapper = mount(ConfigurationView)
+    await flushPromises()
+    const frequencySection = wrapper.get('#section-frequency')
+    const readonlySection = wrapper.get('#section-readonly')
+    for (const key of Object.keys(nextFrequency)) {
+      expect(readonlySection.find(`[id="readonly-${key}"]`).exists()).toBe(false)
+    }
+    const roiInputs = frequencySection.findAll<HTMLInputElement>('fieldset input')
+    expect(roiInputs.map((input) => input.element.value)).toEqual(['0', '0', '640', '480'])
+    expect(frequencySection.get<HTMLInputElement>('#default_exposure').element.value).toBe('-6')
+    expect(frequencySection.get<HTMLInputElement>('#template_directory').element.value).toBe(
+      './frequency_templates',
+    )
+    expect(frequencySection.get('fieldset legend').text()).toBe('新建机台默认粗框')
+
+    // 逐项修改并核对分区与坐标的草稿提示。
+    for (const [key, value] of Object.entries(nextFrequency)) {
+      if (Array.isArray(value)) {
+        for (const [index, coordinate] of value.entries()) {
+          await roiInputs[index]!.setValue(String(coordinate))
+        }
+      } else {
+        await frequencySection.get(`[id="${key}"]`).setValue(String(value))
+      }
+    }
+    expect(roiInputs[0]!.element.closest('.is-field-dirty')).not.toBeNull()
+    expect(wrapper.get('.configuration-header .el-tag').text()).toBe('有未保存的修改（10）')
+    expect(wrapper.findAll('.configuration-nav-item.has-dirty').map((item) => item.text())).toEqual(
+      ['频率采集'],
+    )
+
+    // 提交完整草稿，保存成功后不再展示修改状态。
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const request = vi.mocked(api).mock.calls.find(([, options]) => options?.method === 'PUT')!
+    const submitted = JSON.parse(request[1]!.body as string)
+    expect(submitted.settings).toMatchObject(nextFrequency)
+    expect(Object.hasOwn(submitted.settings, 'default_roi.0')).toBe(false)
+    expect(submitted.revision).toBe('revision-1')
+    expect(wrapper.get('.configuration-header .el-tag').text()).toBe('已保存')
+  })
+
+  it('阻止非法粗框并聚焦坐标，服务端拒收时聚焦粗框且保留草稿', async () => {
+    wrapper = mount(ConfigurationView, { attachTo: document.body })
+    await flushPromises()
+    const frequencySection = wrapper.get('#section-frequency')
+    const originX = frequencySection.get<HTMLInputElement>('[id="default_roi.0"]')
+    const width = frequencySection.get<HTMLInputElement>('[id="default_roi.2"]')
+
+    // 非整数坐标不发送保存请求，错误定位到对应的框。
+    await width.setValue('12.5')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(document.activeElement).toBe(width.element)
+    expect(width.attributes('aria-invalid')).toBe('true')
+    expect(vi.mocked(api).mock.calls.some(([, options]) => options?.method === 'PUT')).toBe(false)
+
+    // 后端检查全幅边界失败时显示粗框错误，并保留待修正的整数。
+    await width.setValue('641')
+    vi.mocked(api).mockRejectedValueOnce(new ApiError('默认粗框超出画面宽度。', 400, 'default_roi'))
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(frequencySection.get('#frequency-roi-error').text()).toBe('默认粗框超出画面宽度。')
+    expect(document.activeElement).toBe(originX.element)
+    expect(width.element.value).toBe('641')
+    expect(wrapper.get('.configuration-header .el-tag').text()).toContain('有未保存的修改')
   })
 
   it('机器通道保留长名称、新机器空绑定与已移除机器的原绑定', async () => {

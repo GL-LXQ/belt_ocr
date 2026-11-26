@@ -7,12 +7,16 @@ import os
 from pathlib import Path
 import time
 
+import cv2
+import numpy as np
+
 from src.camera.hikrobot_sdk import CameraFrame
 from src.exceptions import EvidenceWriteError, ImageEncodingError, MvsError
 from src.models import CycleFrame
 
 
 logger = logging.getLogger(__name__)
+FREQUENCY_IMAGE_PATH = "frequency/frequency.jpg"
 
 
 @dataclass(frozen=True)
@@ -31,6 +35,7 @@ def save_evidence_images(
     *,
     machine_id: str | None = None,
     cycle_id: str | None = None,
+    frequency_image: np.ndarray | None = None,
 ) -> EvidenceWriteResult:
     """逐帧编码并保存证据图片，失败时清理本次新建的图片。
 
@@ -41,6 +46,7 @@ def save_evidence_images(
         evidence_image_format: 本轮监测确定的保存格式，接受 jpg 或 bmp。
         machine_id: 本轮证据所属的机器编号。
         cycle_id: 本轮证据所属的完整周期编号。
+        frequency_image: 本轮频率仪表屏截图，没有截图时为空。
 
     Returns:
         返回示例：
@@ -94,6 +100,29 @@ def save_evidence_images(
             finally:
                 writing_duration_seconds += time.perf_counter() - writing_started_at
             saved_image_count += 1
+
+        # 将表屏截图单独保存为 JPEG。
+        if frequency_image is not None:
+            frequency_path = evidence_directory / FREQUENCY_IMAGE_PATH
+            frequency_directory = frequency_path.parent
+            if frequency_directory.is_symlink() or frequency_directory.is_junction() or frequency_path.is_symlink():
+                raise EvidenceWriteError("频率证据路径包含链接")
+            if frequency_path.exists() and not frequency_path.is_file():
+                raise EvidenceWriteError("频率证据路径不是普通文件")
+            if not frequency_path.exists():
+                try:
+                    encoded, image_buffer = cv2.imencode(".jpg", frequency_image)
+                except cv2.error as error:
+                    raise ImageEncodingError("频率证据 JPEG 编码失败") from error
+                if not encoded:
+                    raise ImageEncodingError("频率证据 JPEG 编码失败")
+
+                # 登记本次新建的表屏文件和目录，再写入磁盘。
+                created_image_paths.append(frequency_path)
+                for directory_path in collect_missing_directories(frequency_directory):
+                    if directory_path not in created_directory_paths:
+                        created_directory_paths.append(directory_path)
+                save_evidence_image(image_buffer.tobytes(), frequency_path)
     except Exception as error:
         # 设置失败保存及清理尝试的统计文案。
         storage_result_format = "失败前写入：%s张，结果：保存失败，已尝试清理"

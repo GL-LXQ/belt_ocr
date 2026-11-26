@@ -1,95 +1,207 @@
-"""验证活动周期继续生成模拟频率读数且不输出正常读数日志。"""
+"""验证摄像头生命周期和频率测量状态。"""
 
 import asyncio
-import logging
+import time
+from dataclasses import replace
+from threading import get_ident
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import numpy as np
 import pytest
 
-from src import frequency_adapter as frequency_adapter_module
 from src.config_util import AppConfig, MachineConfig
 from src.enums import EventType
-from src.frequency_adapter import FrequencyAdapter
+from src.frequency_adapter import FrequencyAdapter, FrequencyCameraError, open_uvc_camera
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("log_level", [logging.INFO, logging.DEBUG])
-async def test_active_cycle_publishes_three_readings_and_keeps_listening(
-    tmp_path, monkeypatch, caplog, log_level
-):
-    """验证两种日志级别下连续发送三条读数，保持监听且无读数日志。"""
-    # 设置真实频率适配器的日志级别和固定有效读数。
-    caplog.set_level(log_level, logger=frequency_adapter_module.__name__)
-    monkeypatch.setattr(
-        frequency_adapter_module.random,
-        "uniform",
-        lambda minimum_value, maximum_value: 12.5,
-    )
+class FrameVision:
+    """以像素标记区分测试画面，保留裁剪、状态和截图流程。"""
 
-    # 创建活动周期和记录事件的异步入口。
+    def inspect(self, image):
+        marker = image[0, 0, 0]
+        return SimpleNamespace(
+            has_yellow=marker != 0,
+            is_wave=marker == 255,
+            value=marker / 10 if 0 < marker < 254 else None,
+        )
+
+    def recognize(self, analysis):
+        return analysis.value if not analysis.is_wave else None
+
+
+def make_image(marker):
+    """生成带标记的 BGR 测试图。"""
+    return np.full((8, 10, 3), marker, np.uint8)
+
+
+def make_configuration(tmp_path, **overrides):
+    """生成小图像的独立测试配置。"""
     configuration = AppConfig(
         database_path=tmp_path / "runtime.db",
         evidence_directory=tmp_path / "evidence",
         mvs_development_directory=tmp_path,
+        camera_width=10,
+        camera_height=8,
+        default_roi=(0, 0, 10, 8),
     )
-    machine = MachineConfig("machine-1", "测试机器", "camera-1", "meter-1")
-    publish_event = AsyncMock()
-    adapter = FrequencyAdapter(machine, configuration, publish_event)
-    adapter.active_cycle_id = "cycle-1"
+    return replace(configuration, **overrides)
 
-    # 前三次读取立即执行，第四次等待保留监听任务。
-    interval_count = 0
-    fourth_interval_started = asyncio.Event()
-    allow_next_interval = asyncio.Event()
 
-    async def wait_for_frequency_interval(delay_seconds):
-        nonlocal interval_count
-        interval_count += 1
-        if interval_count == 4:
-            fourth_interval_started.set()
-            await allow_next_interval.wait()
+@pytest.fixture
+def adapter(tmp_path):
+    """创建已注入测试视觉的频率适配器。"""
+    machine = MachineConfig("machine-1", "测试机台", "hik-1", "usb-1", frequency_region=(2, 1, 6, 5))
+    adapter = FrequencyAdapter(machine, make_configuration(tmp_path), AsyncMock())
+    adapter.vision = FrameVision()
+    adapter.online = True
+    return adapter
 
-    monkeypatch.setattr(
-        frequency_adapter_module,
-        "asyncio",
-        SimpleNamespace(sleep=wait_for_frequency_interval),
+
+def test_recognizes_only_after_consecutive_wave_and_stable_frames(adapter):
+    """波浪、无效帧或不同数字都会重置稳数计数。"""
+    def feed(marker):
+        return adapter.process_frame(make_image(marker), time.monotonic())
+
+    # 单帧波浪和无波浪数字均不会触发读数。
+    feed(120)
+    adapter.start_cycle("cycle-1", False)
+    for marker in (255, 120, 120, 255, 255, 120, 254, 121, 120):
+        assert feed(marker) is None
+
+    # 稳态确认使用第二帧截图，频率可以与期初相同。
+    confirmed_image = make_image(120)
+    event = adapter.process_frame(confirmed_image, time.monotonic())
+    assert event.event_type == EventType.FREQUENCY_MEASURED
+    assert event.cycle_id == "cycle-1"
+    assert event.payload.measurement.value_hz == 12
+    assert event.payload.image is confirmed_image
+    assert not adapter.measurement_pending
+    assert feed(120) is None
+
+
+def test_ignore_window_captures_the_scheduled_baseline(adapter):
+    """忽略窗内的读数不参与测量，基准取自到期画面。"""
+    # 忽略启动时的旧读数和随后出现的噪音。
+    adapter.process_frame(make_image(100), time.monotonic())
+    adapter.start_cycle("cycle-1", True)
+    for marker in (255, 255, 110, 120):
+        assert adapter.process_frame(make_image(marker), time.monotonic()) is None
+
+    # 排队期间画面变化也保留原本的基准。
+    baseline = adapter.snapshot()
+    adapter.process_frame(make_image(130), time.monotonic())
+    adapter.capture_baseline("cycle-1", baseline)
+    assert adapter.baseline_value == 12
+    assert adapter.detect_close_value("cycle-1") == 13
+    assert adapter.detect_close_value("cycle-1", baseline) is None
+
+
+def test_ignore_window_can_end_during_wave(adapter):
+    """期初画面正在闪波浪时立即跟踪随后出现的稳数。"""
+    adapter.start_cycle("cycle-1", True)
+    adapter.process_frame(make_image(255), time.monotonic())
+    adapter.capture_baseline("cycle-1")
+    assert adapter.measurement_pending
+    assert adapter.process_frame(make_image(125), time.monotonic()) is None
+    assert adapter.process_frame(make_image(125), time.monotonic()).payload.measurement.value_hz == 12.5
+
+
+def test_waits_for_old_wave_baseline_after_ignore_window(adapter):
+    """旧波浪基准也要等忽略窗结束，稳定后才能监听新波浪。"""
+    # 新周期在一段旧波浪中开始，忽略窗内不采纳数字。
+    adapter.process_frame(make_image(255), time.monotonic())
+    adapter.start_cycle("cycle-2", True, discard_previous=True)
+    for marker in (110, 110):
+        assert adapter.process_frame(make_image(marker), time.monotonic()) is None
+    assert adapter.baseline_value is None
+
+    # 忽略窗结束后用连续稳数建立基准。
+    adapter.capture_baseline("cycle-2")
+    for marker in (120, 120):
+        assert adapter.process_frame(make_image(marker), time.monotonic()) is None
+    assert adapter.baseline_value == 12
+
+    # 下一段波浪正常产生本轮读数。
+    for marker in (255, 255, 130):
+        assert adapter.process_frame(make_image(marker), time.monotonic()) is None
+    reading = adapter.process_frame(make_image(130), time.monotonic())
+    assert reading.payload.measurement.value_hz == 13
+
+
+def test_black_screen_requires_continuous_darkness_and_clears_immediately(adapter):
+    """短时间无黄色不判黑屏，恢复黄色时立即清除黑屏状态。"""
+    dark = make_image(0)
+    adapter.process_frame(dark, time.monotonic())
+    assert not adapter.is_black
+
+    # 连续黑屏达到阈值后阻断新周期条件。
+    adapter.process_frame(make_image(120), time.monotonic())
+    adapter.process_frame(dark, time.monotonic() - adapter.black_screen_seconds)
+    assert adapter.is_black
+    adapter.process_frame(make_image(120), time.monotonic())
+    assert not adapter.is_black
+
+
+@pytest.mark.asyncio
+async def test_camera_keeps_reading_while_idle_and_releases_on_disconnect(adapter):
+    """监测启动就取帧，偶发读帧失败恢复，连续失败只发一次机台故障。"""
+    # 返回首帧、偶发空帧和后续帧，再模拟摄像头断开。
+    calls = []
+    source_frame = make_image(17)
+    results = iter((source_frame, None, make_image(18), None, None, None))
+    adapter.config = replace(adapter.config, camera_fps=1000)
+
+    def open_camera(machine, config):
+        calls.append(("open", get_ident()))
+        return camera
+
+    def read_frame():
+        calls.append(("read", get_ident()))
+        image = next(results)
+        return image is not None, image
+
+    def release_camera():
+        calls.append(("release", get_ident()))
+
+    camera = SimpleNamespace(read=read_frame, release=release_camera)
+    adapter.capture_factory = open_camera
+
+    # 相机保持同一线程，初始截图裁出机台粗框。
+    await adapter.open(adapter.vision)
+    assert adapter.online
+    assert adapter.latest_image.shape == (5, 6, 3)
+    assert not np.shares_memory(adapter.latest_image, source_frame)
+
+    # 空闲也持续排空，失败后通知机台并释放设备。
+    await asyncio.wait_for(adapter.listen_measurements(), timeout=1)
+    assert [operation for operation, _ in calls] == ["open", *(["read"] * 6), "release"]
+    assert len({thread_id for _, thread_id in calls}) == 1
+    assert calls[0][1] != get_ident()
+    assert not adapter.online and adapter.capture_executor is None
+    adapter.publish_event.assert_awaited_once()
+    event = adapter.publish_event.await_args.args[0]
+    assert event.event_type == EventType.FREQUENCY_CAMERA_FAILED
+    assert event.machine_id == adapter.machine.machine_id
+
+
+@pytest.mark.asyncio
+async def test_missing_first_frame_releases_camera_and_reports_machine(adapter):
+    """首帧失败会释放设备并在异常中注明机台和 USB 摄像头。"""
+    release_calls = []
+    adapter.capture_factory = lambda machine, config: SimpleNamespace(
+        read=lambda: (False, None), release=lambda: release_calls.append("released")
     )
 
-    # 同时观察监听异常和第四次等待，提前失败时直接抛出原异常。
-    listener_task = asyncio.create_task(adapter.listen_measurements())
-    interval_wait_task = asyncio.create_task(fourth_interval_started.wait())
-    try:
-        completed_tasks, pending_tasks = await asyncio.wait(
-            (listener_task, interval_wait_task),
-            timeout=1,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if listener_task in completed_tasks:
-            listener_task.result()
-        assert interval_wait_task in completed_tasks
-        assert not listener_task.done()
-        assert interval_count == 4
+    with pytest.raises(FrequencyCameraError, match="测试机台.*检查该机台 USB 摄像头.*无法取得首帧"):
+        await adapter.open(adapter.vision)
+    assert release_calls == ["released"]
+    assert adapter.capture_executor is None
 
-        # 三条事件均携带正确的机器、周期、频率仪和值。
-        assert publish_event.await_count == 3
-        for arguments in publish_event.await_args_list:
-            event = arguments.args[0]
-            assert event.event_type == EventType.FREQUENCY_MEASURED
-            assert event.machine_id == "machine-1" and event.cycle_id == "cycle-1"
-            assert event.payload.cycle_id == "cycle-1"
-            assert event.payload.frequency_meter_serial == "meter-1"
-            assert event.payload.value_hz == 12.5
 
-        # INFO 和 DEBUG 均不输出模拟频率读数日志。
-        reading_records = [
-            record for record in caplog.records
-            if record.name == frequency_adapter_module.__name__
-            and record.getMessage().startswith("频率读数，第 ")
-        ]
-        assert not reading_records
-    finally:
-        # 取消受控等待并回收测试创建的两个任务。
-        listener_task.cancel()
-        interval_wait_task.cancel()
-        await asyncio.gather(listener_task, interval_wait_task, return_exceptions=True)
+def test_open_uvc_camera_reports_placeholder(adapter, caplog):
+    """缺少真实取流时提示样机接入状态并直接阻断启动。"""
+    with pytest.raises(FrequencyCameraError, match="待样机到货后接入"):
+        open_uvc_camera(adapter.machine, adapter.config)
+    assert adapter.machine.machine_name in caplog.text
+    assert "取流待样机到货后接入" in caplog.text

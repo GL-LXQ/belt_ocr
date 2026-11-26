@@ -17,7 +17,7 @@ from src.camera.camera import Camera
 from src.config_util import AppConfig, MachineConfig
 from src.enums import CycleState, EventType, OCRState
 from src.exceptions import MvsError
-from src.frequency_adapter import FrequencyAdapter
+from src.frequency_adapter import FrequencyAdapter, FrequencyReading
 from src.logging_config import RuntimeLogFormatter
 from src.models import FrequencyMeasurement, OCRResult, RuntimeEvent
 from src.runtime import machine_runtime as machine_runtime_module
@@ -265,7 +265,7 @@ async def test_normal_close_logs_received_start_duration_once(timing_runtime, ca
         EventType.FREQUENCY_MEASURED,
         "1",
         context.cycle.cycle_id,
-        measurement,
+        FrequencyReading(measurement),
     ))
 
     # 通过真实 CLOSE 停流，核对耗时与现有日志格式化结果。

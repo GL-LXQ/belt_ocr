@@ -49,6 +49,7 @@ def create_pending_review_service(tmp_path: Path, eight_count: int = 1) -> tuple
         "[]",
         1,
         "没有可靠的 2 位文字",
+        None,
     )
     with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")

@@ -15,7 +15,7 @@ from src.api.responses import ResourceStreamingResponse, make_response
 from src.async_utils import run_blocking_operation
 from src.result import Result
 from src.service.cycle_record_service import CycleRecordService
-from src.service.evidence_service import EvidenceService
+from src.service.evidence_service import EvidenceFile, EvidenceService
 
 
 THUMBNAIL_SLOTS = BoundedSemaphore(2)
@@ -34,6 +34,7 @@ class EvidencePageData(BaseModel):
     """说明一个证据目录的当前分页结果。"""
 
     images: list[EvidenceImageData]
+    frequency_image: EvidenceImageData | None
     state: Literal[
         "available", "no_images", "missing_directory", "access_denied", "read_error"
     ]
@@ -108,25 +109,31 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
         Returns:
             EvidencePageResponse(...)  # 图片身份、状态、数量与分页字段
         """
-        # 读取当前周期的证据文件和目录状态。
-        files, state = resolve_service(request).list_files(cycle_id)
+        # 读取当前周期的皮带图列表。
+        evidence_service = resolve_service(request)
+        files, state = evidence_service.list_files(cycle_id)
+
+        # 单独查找该周期的表屏截图。
+        frequency_file = evidence_service.find_frequency_image(cycle_id)
 
         # 目录异常时不伪造图片数量，成功枚举后才显示现存数量。
         count = len(files) if state in ("available", "no_images") else None
         total_pages = max(1, (len(files) + page_size - 1) // page_size)
 
-        # 生成当前页的原图和缩略图访问地址。
-        images = []
-        for image in files[(page - 1) * page_size:page * page_size]:
+        def build_image_data(image: EvidenceFile) -> EvidenceImageData:
+            """生成一张证据图的原图和缩略图地址。"""
             url = f"/api/v1/records/{quote(cycle_id, safe='')}/images/{image.image_id}"
-            images.append(EvidenceImageData(
+            return EvidenceImageData(
                 image_id=image.image_id,
                 filename=image.path.name,
                 url=url,
                 thumbnail_url=f"{url}?thumbnail=true",
-            ))
+            )
+
+        # 输出当前页皮带图和独立表屏图。
         return EvidencePageResponse(data=EvidencePageData(
-            images=images,
+            images=[build_image_data(image) for image in files[(page - 1) * page_size:page * page_size]],
+            frequency_image=build_image_data(frequency_file) if frequency_file is not None else None,
             state=state,
             count=count,
             page=page,

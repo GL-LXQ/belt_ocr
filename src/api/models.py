@@ -54,6 +54,11 @@ class MachineInput(BaseModel):
     roi_width: int | None = Field(default=None, strict=True)
     roi_height: int | None = Field(default=None, strict=True)
     capture_fps: float | None = Field(default=None, strict=True)
+    frequency_roi_x: int | None = Field(default=None, strict=True)
+    frequency_roi_y: int | None = Field(default=None, strict=True)
+    frequency_roi_width: int | None = Field(default=None, strict=True)
+    frequency_roi_height: int | None = Field(default=None, strict=True)
+    frequency_exposure: float | None = Field(default=None, strict=True)
 
     @field_validator("capture_fps")
     @classmethod

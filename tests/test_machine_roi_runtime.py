@@ -11,6 +11,7 @@ import pytest
 from scripts import generate_ocr_history_data as history_module
 from scripts.simulate_cycle import load_camera_frames
 from src.camera.hikrobot_sdk import CameraFrame, MvsError, PIXEL_TYPE_MONO8
+from src.config_util import FREQUENCY_ROI_FIELDS
 from src.ocr_pipeline.config import load_ocr_pipeline_config
 from src.ocr_pipeline.ocr_engine import BeltOCREngine
 from src.repo.machine_repo import MachineRepo
@@ -119,12 +120,13 @@ def test_simulation_rejects_full_image_smaller_than_machine_roi(tmp_path):
 
 
 def test_generated_machine_roi_matches_generated_yaml_defaults(tmp_path, monkeypatch):
-    # 独立项目配置使用与迁移常量不同的默认区域。
+    # 独立项目配置使用与迁移常量不同的相机默认设置。
     project_directory = tmp_path / "project"
     (project_directory / "config").mkdir(parents=True)
     (project_directory / "config/config.yaml").write_text(
         "application:\n  database_path: ../data/source.sqlite3\n  evidence_directory: ../evidence\n"
-        "roi: {x: 32, y: 64, w: 320, h: 160}\n",
+        "roi: {x: 32, y: 64, w: 320, h: 160}\n"
+        "frequency: {default_roi: [8, 16, 240, 120], default_exposure: -7}\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(history_module, "PROJECT_DIRECTORY", project_directory)
@@ -132,5 +134,7 @@ def test_generated_machine_roi_matches_generated_yaml_defaults(tmp_path, monkeyp
     rows = MachineRepo(history_module.Path(result["database_path"])).list_all()
     saved_regions = [(row["roi_x"], row["roi_y"], row["roi_width"], row["roi_height"]) for row in rows]
     assert saved_regions == [(32, 64, 320, 160)] * 4
+    assert [tuple(row[name] for name in FREQUENCY_ROI_FIELDS) for row in rows] == [(8, 16, 240, 120)] * 4
+    assert [row["frequency_exposure"] for row in rows] == [-7] * 4
     configuration = load_ocr_pipeline_config(result["config_path"])
     assert configuration.roi.get_camera_region() == (32, 64, 320, 160)

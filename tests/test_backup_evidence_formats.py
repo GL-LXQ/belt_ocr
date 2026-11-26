@@ -10,6 +10,7 @@ import pytest
 
 from scripts.backup_cycles import create_backup, restore_backup, verify_backup
 from src.database import initialize_database_schema
+from src.evidence_storage import FREQUENCY_IMAGE_PATH
 
 
 @pytest.fixture(name="backup_source")
@@ -110,3 +111,27 @@ def test_backup_reports_supported_formats_when_evidence_is_missing(
             backup_source.evidence_root,
             tmp_path / "backup",
         )
+
+
+def test_backup_and_restore_preserve_frequency_evidence(tmp_path: Path, backup_source) -> None:
+    # 准备皮带图、表屏截图和相应的记录字段。
+    evidence_directory = backup_source.evidence_directory
+    (evidence_directory / "frame.jpg").write_bytes(b"belt")
+    frequency_path = evidence_directory / FREQUENCY_IMAGE_PATH
+    frequency_path.parent.mkdir()
+    frequency_path.write_bytes(b"frequency")
+    with closing(sqlite3.connect(backup_source.database_path)) as connection, connection:
+        connection.execute("UPDATE cycle_records SET frequency_image_path = ?", (FREQUENCY_IMAGE_PATH,))
+
+    # 备份与恢复均保留截图及记录中的相对路径。
+    backup = create_backup(backup_source.database_path, backup_source.evidence_root, tmp_path / "backup")
+    restored = restore_backup(backup, tmp_path / "restored")
+    for directory in (backup, restored):
+        assert verify_backup(directory)["image_count"] == 2
+        manifest = json.loads((directory / "manifest.json").read_text("utf-8"))
+        restored_evidence = directory / manifest["records"][0]["backup_directory"]
+        assert (restored_evidence / FREQUENCY_IMAGE_PATH).read_bytes() == b"frequency"
+        with closing(sqlite3.connect(directory / "measurements.sqlite3")) as connection:
+            assert connection.execute("SELECT frequency_image_path FROM cycle_records").fetchone() == (
+                FREQUENCY_IMAGE_PATH,
+            )

@@ -5,8 +5,20 @@ from pathlib import Path
 from pydantic import ValidationError as PydanticValidationError
 
 from src.capture_fps import validate_capture_fps
-from src.config_util import load_default_camera_region
-from src.exceptions import ConflictError, MachineServiceError, NotFoundError, ValidationError
+from src.config_util import (
+    FREQUENCY_ROI_FIELDS,
+    load_default_camera_region,
+    load_frequency_camera_defaults,
+    validate_frequency_exposure,
+    validate_frequency_region,
+)
+from src.exceptions import (
+    ConfigurationValidationError,
+    ConflictError,
+    MachineServiceError,
+    NotFoundError,
+    ValidationError,
+)
 from src.ocr_pipeline.config import ROIConfig
 from src.repo.machine_repo import MachineRepo
 
@@ -14,7 +26,7 @@ from src.repo.machine_repo import MachineRepo
 _DUPLICATE_FIELD_MESSAGES = {
     "machine_name": "机器名称已存在，请修改。",
     "camera_serial": "相机序列号已被其他机器使用。",
-    "frequency_meter_serial": "频率仪序列号已被其他机器使用。",
+    "frequency_meter_serial": "频率相机标识已被其他机器使用。",
 }
 
 
@@ -37,30 +49,46 @@ class MachineService:
             configuration_directory or Path(__file__).resolve().parents[2] / "config"
         ).resolve()
 
-    def get_machine_defaults(self) -> dict[str, int]:
-        """读取当前 YAML 中的新建机器默认区域。
+    def get_machine_defaults(self) -> dict[str, int | float]:
+        """读取当前 YAML 中的新建机器相机设置。
 
         Args:
             无外部参数。
 
         Returns:
-            包含 roi_x、roi_y、roi_width、roi_height 的默认值。
+            海康相机区域、频率相机粗框和手动曝光的默认值。
         """
-        # 每次读取当前文件，不覆盖任何已有机器。
-        try:
-            camera_region = load_default_camera_region(self.configuration_directory)
-        except OSError as error:
-            raise ValidationError("无法读取新建机器默认 ROI，请检查配置文件及访问权限。") from error
-        except (ValueError, TypeError, AttributeError) as error:
-            raise ValidationError(f"新建机器默认 ROI 配置无效：{error}") from error
+        # 读取两台相机的新建默认值。
+        camera_region = self.read_default_camera_region()
+        _, frequency_region, frequency_exposure = self.read_frequency_camera_defaults()
 
-        # 返回新建机器表单使用的四个区域字段。
+        # 返回新建机器表单使用的相机字段。
         return {
             "roi_x": camera_region[0],
             "roi_y": camera_region[1],
             "roi_width": camera_region[2],
             "roi_height": camera_region[3],
+            **dict(zip(FREQUENCY_ROI_FIELDS, frequency_region)),
+            "frequency_exposure": frequency_exposure,
         }
+
+    def read_default_camera_region(self) -> tuple[int, int, int, int]:
+        """从当前配置读取海康相机的默认区域。"""
+        try:
+            return load_default_camera_region(self.configuration_directory)
+        except OSError as error:
+            raise ValidationError("无法读取新建机器默认 ROI，请检查配置文件及访问权限。") from error
+        except (ValueError, TypeError, AttributeError) as error:
+            raise ValidationError(f"新建机器默认 ROI 配置无效：{error}") from error
+
+    def read_frequency_camera_defaults(self) -> tuple[tuple[int, int], tuple[int, int, int, int], float]:
+        """从当前配置读取频率相机的画面尺寸和默认设置。"""
+        try:
+            return load_frequency_camera_defaults(self.configuration_directory)
+        except ConfigurationValidationError as error:
+            raise ValidationError(str(error), field=error.field) from error
+        except (OSError, ValueError, TypeError, AttributeError) as error:
+            raise ValidationError(f"无法读取频率相机默认配置：{error}") from error
 
     @staticmethod
     def prepare_machine_roi(roi_settings: dict) -> tuple[int, int, int, int]:
@@ -101,13 +129,13 @@ class MachineService:
         Args:
             machine_name: 提交的机器名称。
             camera_serial: 提交的相机序列号。
-            frequency_meter_serial: 提交的频率仪序列号。
+            frequency_meter_serial: 提交的频率相机标识。
 
         Returns:
             (
                 "皮带机",  # 清理后的机器名称
                 "CAM001",  # 清理后的相机序列号
-                "FREQ001",  # 清理后的频率仪序列号
+                "FREQ001",  # 清理后的频率相机标识
             )
         """
         # 清理三个必填字段的首尾空白。
@@ -115,11 +143,11 @@ class MachineService:
         camera_serial = camera_serial.strip()
         frequency_meter_serial = frequency_meter_serial.strip()
 
-        # 按名称、相机、频率仪顺序定位第一个空字段。
+        # 按名称、海康相机、频率相机顺序定位第一个空字段。
         for field_name, field_value, field_title in (
             ("machine_name", machine_name, "机器名称"),
             ("camera_serial", camera_serial, "相机序列号"),
-            ("frequency_meter_serial", frequency_meter_serial, "频率仪序列号"),
+            ("frequency_meter_serial", frequency_meter_serial, "频率相机标识"),
         ):
             if not field_value:
                 raise ValidationError(f"请填写{field_title}。", field=field_name)
@@ -140,17 +168,19 @@ class MachineService:
         *,
         roi_settings: dict | None = None,
         capture_fps: float | None = None,
+        frequency_settings: dict[str, int | float | None] | None = None,
     ) -> dict[str, int]:
         """新增机器并返回业务数据，重复字段或数据库故障抛出异常。
 
         Args:
             machine_name: 提交的必填机器名称。
             camera_serial: 提交的必填相机序列号。
-            frequency_meter_serial: 提交的必填频率仪序列号。
+            frequency_meter_serial: 提交的必填频率相机标识。
             enabled: 是否启用，默认启用。
             remark: 机器备注，无备注时为 None。
             roi_settings: 完整区域；省略时读取当前 YAML 默认值。
             capture_fps: 单机固定帧率；省略时保持未配置状态。
+            frequency_settings: 频率相机粗框和曝光的提交值；缺省字段使用当前默认值。
 
         Returns:
             返回示例：
@@ -166,10 +196,25 @@ class MachineService:
         )
 
         # 新建机器显式保存当前默认值或完整提交的区域。
-        camera_region = self.prepare_machine_roi(self.get_machine_defaults() if roi_settings is None else roi_settings)
+        camera_region = (
+            self.read_default_camera_region() if roi_settings is None else self.prepare_machine_roi(roi_settings)
+        )
 
         # 在写入机器前校验固定帧率。
         normalized_fps = None if capture_fps is None else self.prepare_capture_fps(capture_fps)
+
+        # 用当前 YAML 默认值补齐新机台未提交的频率相机字段。
+        camera_size, default_region, default_exposure = self.read_frequency_camera_defaults()
+        frequency_options = dict(zip(FREQUENCY_ROI_FIELDS, default_region))
+        frequency_options["frequency_exposure"] = default_exposure
+        frequency_options.update(frequency_settings or {})
+
+        # 校验将要保存的频率相机粗框与曝光。
+        try:
+            frequency_region = validate_frequency_region(frequency_options, camera_size, set(frequency_settings or {}))
+            frequency_exposure = validate_frequency_exposure(frequency_options["frequency_exposure"])
+        except ConfigurationValidationError as error:
+            raise ValidationError(str(error), field=error.field) from error
 
         # 检查表单中的重复字段。
         duplicate_field = self.machine_repo.find_duplicate_field(machine_name, camera_serial, frequency_meter_serial)
@@ -185,6 +230,8 @@ class MachineService:
             remark,
             camera_region=camera_region,
             capture_fps=normalized_fps,
+            frequency_region=frequency_region,
+            frequency_exposure=frequency_exposure,
         )
 
         # 返回已创建机器的业务数据。
@@ -203,6 +250,7 @@ class MachineService:
         *,
         roi_settings: dict | None = None,
         capture_fps: float | None = None,
+        frequency_settings: dict[str, int | float | None] | None = None,
     ) -> dict[str, int]:
         """修改机器并返回业务数据，重复字段或数据库故障抛出异常。
 
@@ -210,11 +258,12 @@ class MachineService:
             machine_id: 要修改的机器编号。
             machine_name: 提交的必填机器名称。
             camera_serial: 提交的必填相机序列号。
-            frequency_meter_serial: 提交的必填频率仪序列号。
+            frequency_meter_serial: 提交的必填频率相机标识。
             enabled: 是否启用。
             remark: 机器备注，无备注时为 None。
             roi_settings: 完整区域；省略时保留该机器已有值。
             capture_fps: 单机固定帧率；省略时保留该机器已有值。
+            frequency_settings: 要更新的频率相机字段；未提交的字段保持原值。
 
         Returns:
             返回示例：
@@ -234,6 +283,9 @@ class MachineService:
 
         # 在更新任何机器字段前校验固定帧率。
         normalized_fps = None if capture_fps is None else self.prepare_capture_fps(capture_fps)
+
+        # 使用已有粗框校验本次提交的频率相机字段。
+        frequency_updates = self.prepare_frequency_updates(machine_id, frequency_settings or {})
 
         # 检查其他机器是否使用相同字段值。
         duplicate_field = self.machine_repo.find_duplicate_field(
@@ -255,6 +307,7 @@ class MachineService:
             remark,
             camera_region=camera_region,
             capture_fps=normalized_fps,
+            frequency_settings=frequency_updates,
         )
 
         # 确认已写入对应的机器。
@@ -265,6 +318,38 @@ class MachineService:
         return {
             "machine_id": machine_id,
         }
+
+    def prepare_frequency_updates(
+        self,
+        machine_id: int,
+        settings: dict[str, int | float | None],
+    ) -> dict[str, int | float]:
+        """结合数据库值校验频率相机的部分更新。
+
+        Args:
+            machine_id: 要修改的机器编号。
+            settings: 这次请求提交的频率相机字段。
+
+        Returns:
+            可直接写入数据库的频率相机字段。
+        """
+        # 仅为提交的粗框字段读取机台原值和配置尺寸。
+        region_updates = {name: settings[name] for name in FREQUENCY_ROI_FIELDS if name in settings}
+        if region_updates:
+            current_region = self.machine_repo.get_frequency_region(machine_id)
+            if current_region is None:
+                raise NotFoundError("机器不存在或已删除。")
+            camera_size, *_ = self.read_frequency_camera_defaults()
+
+        # 校验合并后的粗框和本次提交的曝光。
+        try:
+            if region_updates:
+                validate_frequency_region(current_region | region_updates, camera_size, set(region_updates))
+            if "frequency_exposure" in settings:
+                region_updates["frequency_exposure"] = validate_frequency_exposure(settings["frequency_exposure"])
+        except ConfigurationValidationError as error:
+            raise ValidationError(str(error), field=error.field) from error
+        return region_updates
 
     def delete_machine(self, machine_id: int) -> None:
         """软删除指定机器。
@@ -321,7 +406,7 @@ class MachineService:
                             "id": 1,  # 机器编号
                             "machine_name": "皮带机",  # 机器名称
                             "camera_serial": "CAM001",  # 相机序列号
-                            "frequency_meter_serial": "FREQ001",  # 频率仪序列号
+                            "frequency_meter_serial": "FREQ001",  # 频率相机标识
                             "enabled": True,  # 是否启用
                             "created_at": "2026-09-20 08:00:00",  # UTC 创建时间
                             "updated_at": "2026-09-20 08:00:00",  # UTC 修改时间

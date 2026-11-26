@@ -17,10 +17,11 @@ from src.camera.camera import Camera
 from src.camera.hikrobot_sdk import load_mvs_sdk
 from src.debug.cycle_debug_report import CycleDebugReportWriter
 from src.exceptions import MvsError, OcrAbortedError, OcrProcessError
-from src.config_util import AppConfig, MachineConfig, validate_io_configuration
+from src.config_util import AppConfig, MachineConfig, validate_frequency_region, validate_io_configuration
 from src.repo.machine_repo import MachineRepo
 from src.service.machine_service import MachineService
 from src.frequency_adapter import FrequencyAdapter
+from src.frequency_vision import FrequencyVision
 from src.frame_screening import FrameMemoryBudget, FrameScreeningWorker
 from src.runtime.machine_runtime import MachineRuntime
 from src.enums import EventType, ProgressStage, ProgressStatus
@@ -87,6 +88,7 @@ class SystemRuntime:
         # 登记机器运行对象与后台任务列表。
         self.machines: dict[str, MachineRuntime] = {}
         self.worker_tasks: list[asyncio.Task[None]] = []
+        self.frequency_tasks: list[asyncio.Task[None]] = []
 
         # 登记本次监测共用的采集线程池空位。
         self.capture_executor: ThreadPoolExecutor | None = None
@@ -248,6 +250,7 @@ class SystemRuntime:
 
         # 在创建采集资源前，组装并校验全部单机快照。
         machine_configs = []
+        frequency_camera_size = (self.config.camera_width, self.config.camera_height)
         for machine_row in enabled_machines:
             # 组装机器身份与公共相机运行参数。
             machine_config = MachineConfig(
@@ -269,6 +272,8 @@ class SystemRuntime:
                 camera_line_mode=self.config.camera_line_mode,
                 camera_line_source=self.config.camera_line_source,
                 camera_strobe_enabled=self.config.camera_strobe_enabled,
+                frequency_region=validate_frequency_region(machine_row, frequency_camera_size),
+                frequency_exposure=machine_row["frequency_exposure"],
             )
             machine_configs.append(machine_config)
 
@@ -456,6 +461,16 @@ class SystemRuntime:
             if serial_port is None:
                 raise ValueError("未配置 Modbus RTU 串口。")
 
+            # 先校验数字模板，再逐台打开频率摄像头。
+            vision = await run_blocking_operation(
+                FrequencyVision,
+                self.config.template_directory,
+                self.config.minimum_frequency_hz,
+                self.config.maximum_frequency_hz,
+            )
+            for machine in self.machines.values():
+                await machine.frequency_adapter.open(vision)
+
             # 标记本次监测进入相机连接阶段。
             logger.debug("──────── 相机连接 ────────")
 
@@ -639,9 +654,10 @@ class SystemRuntime:
                 )))
 
                 # 启动本机频率监听任务。
-                self.worker_tasks.append(asyncio.create_task(self.run_worker(
+                self.frequency_tasks.append(asyncio.create_task(self.run_worker(
                     f"{machine_config.machine_name} 频率监听",
                     machine.frequency_adapter.listen_measurements,
+                    allow_completion=True,
                 )))
 
             # 完成启动并开始接收机器信号。
@@ -653,7 +669,7 @@ class SystemRuntime:
                 machine.notify_overall_status()
 
             # 统一记录本次监测的频率数据来源。
-            logger.info("频率来源：模拟读数，未接入真实频率仪")
+            logger.info("频率来源：Gates 508C 表屏和 USB 摄像头")
 
             # 记录 Runtime 已正式启动并开放现场信号入口。
             logger.info("监测系统启动完成，启用%s台机器，IO端口：%s", len(self.machines), serial_port)
@@ -1100,11 +1116,24 @@ class SystemRuntime:
                 event.acknowledgement.cancel()
             return
 
+        # 为现场信号和基准时刻保留当时的表屏画面。
+        payload = event.payload
+        if event.event_type in {
+            EventType.MACHINE_STARTED,
+            EventType.MACHINE_CLOSED,
+            EventType.FREQUENCY_BASELINE,
+            EventType.FREQUENCY_TAIL_TIMEOUT,
+            EventType.IO_INTERRUPTED,
+            EventType.SHUTDOWN,
+        }:
+            payload = machine.frequency_adapter.snapshot()
+
         # 更新本次路由接收时间。
         event = replace(
             event,
             received_at=datetime.now(timezone.utc).isoformat(),
             received_monotonic=time.monotonic(),
+            payload=payload,
         )
 
         # 立即追加到本机 FIFO 队列，不等待空位或业务执行。
@@ -1283,12 +1312,13 @@ class SystemRuntime:
         if self.shutdown_task is None:
             self.shutdown_task = asyncio.create_task(self._shutdown_system_and_release_resources())
 
-    async def run_worker(self, component: str, run_worker) -> None:
+    async def run_worker(self, component: str, run_worker, *, allow_completion: bool = False) -> None:
         """运行后台任务，异常或意外结束时通知应用退出。
 
         Args:
             component: 任务名称及机器身份。
             run_worker: 持续运行的异步任务入口。
+            allow_completion: 是否允许任务在本机设备故障后自行结束。
 
         Returns:
             返回示例：
@@ -1299,7 +1329,7 @@ class SystemRuntime:
             await run_worker()
 
             # 未停止且没有系统故障时，将后台任务自行结束记为故障。
-            if not self.stopping and self.failure is None:
+            if not allow_completion and not self.stopping and self.failure is None:
                 raise RuntimeError(f"后台任务意外结束：{component}")
         except asyncio.CancelledError:
             # 非停止流程中的取消按故障登记。
@@ -1481,8 +1511,12 @@ class SystemRuntime:
             self.handle_system_failure(error)
 
         # 取消事件处理、频率读取和 IO 监听任务。
-        for task in self.worker_tasks:
+        for task in (*self.worker_tasks, *self.frequency_tasks):
             task.cancel()
+
+        # 等待读帧任务退出，保留已有的收尾截图。
+        await asyncio.gather(*self.frequency_tasks, return_exceptions=True)
+        self.frequency_tasks.clear()
 
         # 断开 Modbus 串口，不等待周期和异常记录写入。
         if self.modbus_client is not None:
@@ -1507,6 +1541,16 @@ class SystemRuntime:
 
         # 逐条登记机器资源释放过程中的异常。
         for result in release_results:
+            if isinstance(result, Exception):
+                self.cleanup_failed = True
+                self.handle_system_failure(result)
+
+        # 关闭各台频率摄像头并回收采集线程。
+        frequency_results = await asyncio.gather(
+            *(machine.frequency_adapter.close() for machine in self.machines.values()),
+            return_exceptions=True,
+        )
+        for result in frequency_results:
             if isinstance(result, Exception):
                 self.cleanup_failed = True
                 self.handle_system_failure(result)

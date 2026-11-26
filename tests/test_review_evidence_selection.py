@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from src.api.app import create_app
 from src.database import initialize_database_schema
+from src.evidence_storage import FREQUENCY_IMAGE_PATH
 from src.exceptions import ConflictError, NotFoundError, ValidationError
 from src.repo.cycle_record_repo import CycleRecordRepo
 from src.service.cycle_record_service import CycleRecordService
@@ -38,6 +39,7 @@ def create_review_service(
         "[]",
         1,
         "需要复核",
+        None,
     )
     with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -101,6 +103,27 @@ def test_review_keeps_multiple_or_all_selected_images(tmp_path: Path) -> None:
 
     assert result["retained_count"] == 2
     assert {path.name for path in directory.iterdir()} == {"1.jpg", "2.jpg"}
+
+
+def test_review_cleanup_keeps_frequency_evidence(tmp_path: Path) -> None:
+    # 准备待复核皮带图及独立的表屏截图。
+    service, directory = create_review_service(tmp_path)
+    add_images(directory, "retained.jpg", "extra.jpg")
+    frequency_path = directory / FREQUENCY_IMAGE_PATH
+    frequency_path.parent.mkdir()
+    frequency_path.write_bytes(b"frequency")
+
+    # 频率截图编号不可用于选择留存皮带图。
+    frequency_id = EvidenceService.build_image_id("cycle-1", FREQUENCY_IMAGE_PATH)
+    with pytest.raises(ValidationError, match="不属于当前周期"):
+        service.complete_review("cycle-1", None, [frequency_id])
+
+    # 复核只清理周期目录当前层的皮带图。
+    result = service.complete_review("cycle-1", None, [get_image_id(service, "retained.jpg")])
+    assert result["deleted_count"] == 1
+    assert not (directory / "extra.jpg").exists()
+    assert (directory / "retained.jpg").read_bytes() == b"jpeg"
+    assert frequency_path.read_bytes() == b"frequency"
 
 
 def test_review_keeps_all_selected_images_without_deleting(tmp_path: Path) -> None:

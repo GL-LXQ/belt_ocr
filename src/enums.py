@@ -77,5 +77,8 @@ class EventType(str, Enum):
     OCR_COMPLETED = "OCRCompleted"  # 整轮识别结果
     OCR_FAILED = "OCRFailed"  # 整轮文字识别失败
     OCR_TIMEOUT = "OCRTimeout"  # 文字识别超时
+    FREQUENCY_CAMERA_FAILED = "FrequencyCameraFailed"  # 频率摄像头断线
+    FREQUENCY_BASELINE = "FrequencyBaseline"  # 忽略窗结束，记录期初基准
+    FREQUENCY_TAIL_TIMEOUT = "FrequencyTailTimeout"  # 频率短尾窗到期
     FREQUENCY_MEASURED = "FrequencyMeasured"  # 收到有效频率测量
     CYCLE_TIMEOUT = "CycleTimeout"  # 周期超时

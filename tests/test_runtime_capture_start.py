@@ -13,6 +13,7 @@ import pytest_asyncio
 from src.config_util import AppConfig
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
 from src.enums import CycleState, EventType
+from src.frequency_adapter import FrequencyReading
 from src.models import FrequencyMeasurement, RuntimeEvent
 from src.ocr_pipeline.image_preprocess import ImagePreprocessor
 from src.runtime import system_runtime as system_runtime_module
@@ -283,7 +284,7 @@ async def test_three_machine_starts_and_close_run_without_blocking(capture_runti
                 EventType.FREQUENCY_MEASURED,
                 "2",
                 measurement.cycle_id,
-                measurement,
+                FrequencyReading(measurement),
             )
         )
         await asyncio.wait_for(second_machine.queue.join(), 0.3)

@@ -250,7 +250,7 @@ async def test_io_error_during_audit_failure_cleanup_preserves_original_failure(
 
 
 @pytest.fixture
-def camera_environment(tmp_path, monkeypatch):
+def camera_environment(tmp_path, monkeypatch, idle_frequency_camera):
     """准备四台机器的真实数据库和不访问现场设备的运行依赖。"""
     # 创建独立配置和统一数据库。
     configuration = AppConfig(
@@ -669,7 +669,7 @@ async def test_monitoring_restart_logs_four_phases_and_one_frequency_source(
         # 机器名单、公共配置和频率来源按本次监测统一记录。
         assert "启用机器4台：测试机器1、测试机器2、测试机器3、测试机器4" in messages
         assert sum(message.startswith("相机配置：") for message in messages) == 1
-        frequency_source = "频率来源：模拟读数，未接入真实频率仪"
+        frequency_source = "频率来源：Gates 508C 表屏和 USB 摄像头"
         assert messages.count(frequency_source) == 1
         completion_index = next(
             index for index, message in enumerate(messages)

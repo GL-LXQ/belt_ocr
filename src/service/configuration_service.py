@@ -25,7 +25,9 @@ from src.camera.hikrobot_sdk import MVS_BINDING_RELATIVE_PATH
 from src.config_util import (
     AppConfig,
     DisplacementFilterConfig,
+    FREQUENCY_ROI_FIELDS,
     prepare_configuration_settings,
+    validate_default_frequency_region,
     validate_io_configuration,
 )
 from src.exceptions import ConfigurationValidationError, ConflictError, ValidationError
@@ -62,8 +64,16 @@ EDITABLE_SECTIONS = {
     "modbus_baudrate": "io",
     "modbus_unit_id": "io",
     "di_debounce_ms": "io",
+    "template_directory": "frequency",
     "minimum_frequency_hz": "frequency",
     "maximum_frequency_hz": "frequency",
+    "start_ignore_ms": "frequency",
+    "close_tail_window_ms": "frequency",
+    "camera_width": "frequency",
+    "camera_height": "frequency",
+    "camera_fps": "frequency",
+    "default_roi": "frequency",
+    "default_exposure": "frequency",
     "ocr_result_timeout_ms": "ocr",
     "ocr.final_text_min_confidence": "ocr",
     "ocr.worker_count": "ocr",
@@ -80,6 +90,11 @@ INTEGER_FIELDS = {
     "modbus_baudrate",
     "modbus_unit_id",
     "di_debounce_ms",
+    "start_ignore_ms",
+    "close_tail_window_ms",
+    "camera_width",
+    "camera_height",
+    "camera_fps",
     "ocr_result_timeout_ms",
     "ocr.worker_count",
     "max_cycle_open_ms",
@@ -127,11 +142,20 @@ def merge_commented_configuration_values(
             and value == original_value
         ):
             continue
+
+        # 更新频率粗框时保留原 YAML 序列的格式。
+        if name == "default_roi" and isinstance(original_value, list):
+            sequence = commented_settings[name]
+            for index, coordinate in enumerate(value[:len(sequence)]):
+                sequence[index] = coordinate
+            del sequence[len(value):]
+            sequence.extend(value[len(sequence):])
+            continue
         commented_settings[name] = deepcopy(value)
 
 
 def prepare_editable_settings(document: dict, settings: dict) -> dict:
-    """补充页面字段，保留 SDK 原始路径和独立段落的实际值。
+    """补充页面字段，保留原始路径和独立段落的实际值。
 
     Args:
         document: 原始 YAML 文档。
@@ -140,12 +164,14 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
     Returns:
         页面配置副本，诊断字段使用 diagnostics.enabled 键。
     """
-    # 从原始段落取出 SDK 路径。
+    # 从原始段落取出 SDK 和频率模板目录的文本。
     settings = deepcopy(settings)
+    settings["template_directory"] = str(AppConfig.__dataclass_fields__["template_directory"].default)
     for section_name in ("application", "camera", "ocr", "frequency", "machine", "io"):
         section = document.get(section_name) or {}
-        if "mvs_development_directory" in section:
-            settings["mvs_development_directory"] = section["mvs_development_directory"]
+        for path_name in ("mvs_development_directory", "template_directory"):
+            if path_name in section:
+                settings[path_name] = section[path_name]
 
     # 缺省字段使用运行模块的默认值，已配置的值保持原样。
     for name in (
@@ -158,6 +184,13 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
         "di_debounce_ms",
     ):
         settings.setdefault(name, AppConfig.__dataclass_fields__[name].default)
+
+    # 补齐频率页的缺省字段，并统一粗框的列表表示。
+    for name, section_name in EDITABLE_SECTIONS.items():
+        if section_name == "frequency":
+            settings.setdefault(name, AppConfig.__dataclass_fields__[name].default)
+    if isinstance(settings["default_roi"], tuple):
+        settings["default_roi"] = list(settings["default_roi"])
 
     # 展开相机位移去重参数，避免原始嵌套对象继续出现在只读区。
     settings.pop("displacement_filter", None)
@@ -327,6 +360,20 @@ class ConfigurationService:
                 if any(ord(character) < 32 for character in value):
                     raise ValidationError("相机 SDK 路径不能包含控制字符。", field=name)
 
+            # 校验频率模板目录文本，保留用户填写的相对路径。
+            if name == "template_directory":
+                if not isinstance(value, str) or not value.strip():
+                    raise ValidationError("频率模板目录必须是非空文本。", field=name)
+                if any(ord(character) < 32 for character in value):
+                    raise ValidationError("频率模板目录不能包含控制字符。", field=name)
+
+            # 先校验粗框元素的实际类型，再比较或保存四个坐标。
+            if name == "default_roi":
+                try:
+                    value = list(validate_default_frequency_region(value))
+                except ConfigurationValidationError as error:
+                    raise ValidationError(str(error), field=error.field) from error
+
             # 未修改的字段不写回，保留缺省配置和原有路径。
             baseline_value = self.settings.get(name)
             if type(value) is type(baseline_value) and value == baseline_value:
@@ -408,6 +455,22 @@ class ConfigurationService:
             # 校验启用机器的 DI 通道配置。
             enabled_ids = {str(machine["id"]) for machine in machines if machine["enabled"]}
             validate_io_configuration(configuration, enabled_ids)
+
+            # 校验启用机器的频率粗框不超出新的画面尺寸。
+            for machine in machines:
+                if not machine["enabled"] or not all(field_name in machine for field_name in FREQUENCY_ROI_FIELDS):
+                    continue
+                machine_label = machine.get("machine_name") or f"机器 {machine['id']}"
+                if machine["frequency_roi_x"] + machine["frequency_roi_width"] > configuration.camera_width:
+                    raise ConfigurationValidationError(
+                        f"机器 {machine_label} 的频率粗框超出画面宽度，请先在机器管理调整粗框。",
+                        "camera_width",
+                    )
+                if machine["frequency_roi_y"] + machine["frequency_roi_height"] > configuration.camera_height:
+                    raise ConfigurationValidationError(
+                        f"机器 {machine_label} 的频率粗框超出画面高度，请先在机器管理调整粗框。",
+                        "camera_height",
+                    )
         except ConfigurationValidationError as error:
             raise ValidationError(str(error), field=error.field) from error
         except (ValueError, TypeError, KeyError, AttributeError) as error:

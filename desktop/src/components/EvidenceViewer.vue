@@ -22,7 +22,7 @@ import {
   Picture,
 } from '@element-plus/icons-vue'
 import { api, errorText } from '../lib/api'
-import type { EvidencePage } from '../lib/types'
+import type { EvidenceImage, EvidencePage } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import AuthenticatedImage from './AuthenticatedImage.vue'
 import StatePanel from './StatePanel.vue'
@@ -32,14 +32,16 @@ const props = withDefaults(
     active?: boolean
     compact?: boolean
     detail?: boolean
+    shortcutsActive?: boolean
     selectable?: boolean
     selectedImageIds?: string[]
   }>(),
-  { active: true, compact: false, detail: false },
+  { active: true, compact: false, detail: false, shortcutsActive: true },
 )
 const emit = defineEmits<{
   'update:selectedImageIds': [imageIds: string[]]
   status: [status: { count: number | null; state: string }]
+  'frequency-image': [image: EvidenceImage | null]
 }>()
 const request = useRequest<EvidencePage>()
 const { data, loading, error } = request
@@ -82,24 +84,39 @@ const stateMessages: Record<string, string> = {
  */
 async function load(target = page.value, index = 0) {
   // 检查当前预览是否可用，并设置目标页和图片位置。
-  if (!props.active || !viewActive.value || !props.cycleId) return
+  const cycleId = props.cycleId
+  if (!props.active || !viewActive.value || !cycleId) return
   page.value = target
   selected.value = index
   zoom.value = 1
   hideLoupe()
   emit('status', { count: null, state: '' })
+  emit('frequency-image', null)
+
   // 清空旧列表后读取新页，过期请求不会更新当前预览。
   const result = await request.run(
     (signal) =>
       api<EvidencePage>(
-        `/records/${encodeURIComponent(props.cycleId)}/evidence?page=${target}&page_size=${pageSize.value}`,
+        `/records/${encodeURIComponent(cycleId)}/evidence?page=${target}&page_size=${pageSize.value}`,
         { signal },
       ),
     true,
   )
-  if (result) emit('status', { count: result.count, state: result.state })
+
+  // 只向仍在显示当前结果的详情发送证据状态和截图。
+  if (
+    !result ||
+    data.value !== result ||
+    cycleId !== props.cycleId ||
+    !props.active ||
+    !viewActive.value
+  )
+    return
+  emit('status', { count: result.count, state: result.state })
+  emit('frequency-image', result.frequency_image ?? null)
+
   // 向前跨页时选中上一页最后一张图片。
-  if (result && index < 0) selected.value = Math.max(0, result.images.length - 1)
+  if (index < 0) selected.value = Math.max(0, result.images.length - 1)
 }
 /**
  * 切换图片是否作为长期留存证据。
@@ -255,6 +272,7 @@ function handleDetailKeydown(event: KeyboardEvent) {
   if (
     !props.detail ||
     !props.active ||
+    !props.shortcutsActive ||
     !viewActive.value ||
     expanded.value ||
     event.metaKey ||
@@ -335,6 +353,7 @@ watch(
     hideLoupe()
     folderError.value = ''
     if (props.active !== false && props.cycleId) void load(1)
+    else emit('frequency-image', null)
   },
   { immediate: true },
 )
@@ -349,6 +368,7 @@ onDeactivated(() => {
   folderSequence++
   folderError.value = ''
   request.cancel()
+  emit('frequency-image', null)
 })
 // 返回缓存页面时重新读取第一页缩略图。
 onActivated(() => {
@@ -358,10 +378,12 @@ onActivated(() => {
   }
 })
 onBeforeUnmount(() => {
+  viewActive.value = false
   if (props.detail) window.removeEventListener('keydown', handleDetailKeydown)
   hideLoupe()
   folderSequence++
   request.cancel()
+  emit('frequency-image', null)
 })
 </script>
 <template>

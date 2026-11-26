@@ -182,6 +182,11 @@ const machine: Machine = {
   machine_name: '一号机',
   camera_serial: 'CAM-1',
   frequency_meter_serial: 'FREQ-1',
+  frequency_roi_x: 0,
+  frequency_roi_y: 0,
+  frequency_roi_width: 640,
+  frequency_roi_height: 480,
+  frequency_exposure: -6,
   roi_x: 0,
   roi_y: 436,
   roi_width: 1280,
@@ -247,7 +252,17 @@ beforeEach(() => {
       requests.push({ url, options })
       if (url.pathname === '/api/v1/machines/defaults')
         return Promise.resolve(
-          createResponse({ roi_x: 0, roi_y: 436, roi_width: 1280, roi_height: 192 }),
+          createResponse({
+            roi_x: 0,
+            roi_y: 436,
+            roi_width: 1280,
+            roi_height: 192,
+            frequency_roi_x: 0,
+            frequency_roi_y: 0,
+            frequency_roi_width: 640,
+            frequency_roi_height: 480,
+            frequency_exposure: -6,
+          }),
         )
       return Promise.resolve(respond(url, options))
     }),
@@ -839,6 +854,7 @@ describe('机器页面工作流', () => {
     // 保留尚未提交的机器名称草稿。
     await getButton(wrapper, '编辑').trigger('click')
     await wrapper.get('input:not([type="checkbox"])').setValue('尚未保存的名称')
+    await wrapper.get('#machine-frequency_exposure').setValue('-8')
     await getButton(wrapper, '稍后继续').trigger('click')
 
     // Esc 关闭菜单后恢复焦点，不发送保存请求。
@@ -881,6 +897,7 @@ describe('机器页面工作流', () => {
       '尚未保存的名称',
     )
     expect((wrapper.get('input[type="checkbox"]').element as HTMLInputElement).checked).toBe(false)
+    expect(wrapper.get<HTMLInputElement>('#machine-frequency_exposure').element.value).toBe('-8')
     await getButton(wrapper, '稍后继续').trigger('click')
     await wrapper.get('.machine-enabled-trigger').trigger('keydown', { key: 'ArrowDown' })
     await flushPromises()
@@ -958,7 +975,7 @@ describe('机器页面工作流', () => {
       'ID',
       '机器名称',
       '相机序列号',
-      '频率仪序列号',
+      '频率摄像头标识',
       '识别区域',
       '固定帧率',
       '更新时间',
@@ -1080,6 +1097,11 @@ describe('机器页面工作流', () => {
       roi_y: 436,
       roi_width: 1280,
       roi_height: 192,
+      frequency_roi_x: 0,
+      frequency_roi_y: 0,
+      frequency_roi_width: 640,
+      frequency_roi_height: 480,
+      frequency_exposure: -6,
       capture_fps: 10,
     })
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)

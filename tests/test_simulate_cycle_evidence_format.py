@@ -112,7 +112,7 @@ async def test_simulation_counts_evidence_using_loaded_scenario_format(
 
     async def accept_event(event):
         if event.event_type == EventType.FREQUENCY_MEASURED:
-            cycle.measurement_frequencies.append(event.payload)
+            cycle.measurement_frequencies.append(event.payload.measurement)
         event.acknowledgement.set_result(None)
 
     async def wait_for_ocr(tasks, **wait_options):
@@ -144,7 +144,6 @@ async def test_simulation_counts_evidence_using_loaded_scenario_format(
     monkeypatch.setattr(
         simulation_module, "Camera", Mock(return_value=SimpleNamespace())
     )
-    monkeypatch.setattr(simulation_module, "FrequencyAdapter", Mock())
     monkeypatch.setattr(simulation_module, "TextRecognizer", Mock())
     machine_repository = Mock()
     machine_repository.list_enabled.return_value = [{
@@ -157,6 +156,11 @@ async def test_simulation_counts_evidence_using_loaded_scenario_format(
         "roi_width": 1280,
         "roi_height": 192,
         "capture_fps": 20.0,
+        "frequency_roi_x": 20,
+        "frequency_roi_y": 40,
+        "frequency_roi_width": 320,
+        "frequency_roi_height": 240,
+        "frequency_exposure": -7,
     }]
     monkeypatch.setattr(
         simulation_module, "MachineRepo", Mock(return_value=machine_repository)
@@ -181,6 +185,9 @@ async def test_simulation_counts_evidence_using_loaded_scenario_format(
     assert result["evidence_count"] == 1
     assert machine_factory.call_args.args[1].evidence_image_format == image_format
     assert machine_factory.call_args.args[0].capture_fps == 20
+    assert machine_factory.call_args.args[0].frequency_region == (20, 40, 320, 240)
+    assert machine_factory.call_args.args[0].frequency_exposure == -7
+    assert isinstance(machine_factory.call_args.args[3], simulation_module.InjectedFrequencySource)
     load_configuration.assert_called_once()
 
 

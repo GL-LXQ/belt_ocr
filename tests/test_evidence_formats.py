@@ -15,6 +15,7 @@ from PIL import Image
 
 from src.api.app import handle_app_error
 from src.api.evidence_routes import create_evidence_router
+from src.evidence_storage import FREQUENCY_IMAGE_PATH
 from src.exceptions import AppError, ValidationError
 from src.service.evidence_service import EvidenceService
 
@@ -134,9 +135,88 @@ def test_empty_directory_uses_format_neutral_state(evidence_history) -> None:
     assert result["state"] == "no_images"
     assert result["count"] == 0
     assert result["images"] == []
+    assert result["frequency_image"] is None
 
     with pytest.raises(ValidationError, match="JPG / JPEG / BMP"):
         evidence_history.service.validate_selected_images("cycle-1", ["missing"])
+
+
+def test_frequency_image_uses_existing_original_and_thumbnail_routes(evidence_history) -> None:
+    # 创建同名皮带图和独立表屏图，只将皮带图加入复核留存清单。
+    directory = evidence_history.directory
+    image_path = directory / FREQUENCY_IMAGE_PATH
+    image_path.parent.mkdir()
+    Image.new("RGB", (960, 720), (235, 198, 12)).save(image_path)
+    Image.new("RGB", (12, 9), (37, 83, 151)).save(directory / image_path.name)
+    evidence_history.record.update({
+        "frequency_image_path": FREQUENCY_IMAGE_PATH,
+        "retained_evidence_filenames": [image_path.name],
+    })
+
+    # 皮带图继续独立分页，表屏图使用不同的图片编号。
+    records_url = "/api/v1/records/cycle-1"
+    page = evidence_history.client.get(f"{records_url}/evidence").json()["data"]
+    assert page["count"] == 1
+    belt_image, = page["images"]
+    frequency_image = page["frequency_image"]
+    assert frequency_image["filename"] == belt_image["filename"] == "frequency.jpg"
+    assert frequency_image["image_id"] != belt_image["image_id"]
+
+    # 表屏原图和缩略图都由已有接口返回。
+    original = evidence_history.client.get(frequency_image["url"])
+    assert original.status_code == 200
+    assert original.headers["content-type"] == "image/jpeg"
+    assert original.content == image_path.read_bytes()
+    thumbnail = evidence_history.client.get(frequency_image["thumbnail_url"])
+    assert thumbnail.status_code == 200
+    with Image.open(BytesIO(thumbnail.content)) as decoded:
+        assert decoded.format == "JPEG"
+        assert decoded.size == (640, 480)
+
+    # 其他周期的编号不能读取该表屏图。
+    other_id = EvidenceService.build_image_id("cycle-2", FREQUENCY_IMAGE_PATH)
+    assert evidence_history.client.get(f"{records_url}/images/{other_id}").status_code == 404
+
+
+@pytest.mark.parametrize("link_target", ["directory", "file"])
+def test_frequency_image_rejects_symbolic_links(evidence_history, link_target: str) -> None:
+    # 把表屏子目录或截图替换为指向其他位置的链接。
+    directory = evidence_history.directory
+    target_directory = directory / "other"
+    target_directory.mkdir()
+    image_path = directory / FREQUENCY_IMAGE_PATH
+    target_image = target_directory / image_path.name
+    Image.new("RGB", (12, 9)).save(target_image)
+    try:
+        if link_target == "directory":
+            image_path.parent.symlink_to(target_directory, target_is_directory=True)
+        else:
+            image_path.parent.mkdir()
+            image_path.symlink_to(target_image)
+    except OSError:
+        pytest.skip("当前环境无法创建符号链接。")
+    evidence_history.record["frequency_image_path"] = FREQUENCY_IMAGE_PATH
+
+    # 表屏图列表隐藏链接，直接访问也拒绝打开。
+    records_url = "/api/v1/records/cycle-1"
+    image_id = EvidenceService.build_image_id("cycle-1", FREQUENCY_IMAGE_PATH)
+    assert evidence_history.client.get(f"{records_url}/evidence").json()["data"]["frequency_image"] is None
+    assert evidence_history.client.get(f"{records_url}/images/{image_id}").status_code == 403
+
+
+@pytest.mark.parametrize("recorded_path", ["../other.jpg", "frequency/../other.jpg", FREQUENCY_IMAGE_PATH])
+def test_frequency_image_ignores_invalid_paths_and_missing_images(evidence_history, recorded_path: str) -> None:
+    # 留下其他证据图，表屏路径不可用时不影响正常证据列表。
+    Image.new("RGB", (12, 9)).save(evidence_history.directory / "other.jpg")
+    evidence_history.record["frequency_image_path"] = recorded_path
+    records_url = "/api/v1/records/cycle-1"
+    page = evidence_history.client.get(f"{records_url}/evidence").json()["data"]
+    assert page["frequency_image"] is None
+    assert [image["filename"] for image in page["images"]] == ["other.jpg"]
+
+    # 用无效路径生成的编号也无法读取图片。
+    image_id = EvidenceService.build_image_id("cycle-1", recorded_path)
+    assert evidence_history.client.get(f"{records_url}/images/{image_id}").status_code == 404
 
 
 def test_bmp_cannot_be_opened_with_another_cycle_image_id(evidence_history) -> None:

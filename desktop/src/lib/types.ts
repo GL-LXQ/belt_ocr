@@ -9,7 +9,14 @@ export interface MachineRegion {
   roi_width: number
   roi_height: number
 }
-export interface Machine extends MachineRegion {
+export interface MachineDefaults extends MachineRegion {
+  frequency_roi_x: number
+  frequency_roi_y: number
+  frequency_roi_width: number
+  frequency_roi_height: number
+  frequency_exposure: number
+}
+export interface Machine extends MachineDefaults {
   id: number
   machine_name: string
   camera_serial: string
@@ -177,6 +184,7 @@ export interface EvidenceImage {
 }
 export interface EvidencePage {
   images: EvidenceImage[]
+  frequency_image: EvidenceImage | null
   state: string
   count: number | null
   page: number
@@ -191,7 +199,12 @@ export interface ReviewResult {
 }
 export type Configuration = Record<
   string,
-  string | number | boolean | null | Record<string, number | string | null>
+  | string
+  | number
+  | boolean
+  | null
+  | Record<string, number | string | null>
+  | (number | string | boolean | null)[]
 >
 export interface BackendStatus {
   processRunning?: boolean

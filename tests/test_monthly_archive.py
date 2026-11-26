@@ -19,6 +19,7 @@ from src.api.app import create_app
 from src.camera.hikrobot_sdk import MVS_BINDING_RELATIVE_PATH
 from src.config_util import load_config
 from src.database import Database, initialize_database_schema
+from src.evidence_storage import FREQUENCY_IMAGE_PATH
 from src.exceptions import ConfigurationValidationError, ValidationError
 from src.repo import archive_repo
 from src.repo.archive_repo import ArchiveRepo
@@ -68,7 +69,7 @@ def installation(tmp_path):
     )
 
 
-def add_cycle(database, cycle_id, local_finish, *, image=True, pending=False):
+def add_cycle(database, cycle_id, local_finish, *, image=True, pending=False, frequency_image_path=None):
     """按本地开始日保存原图，并将完成时间以 UTC 写入真实业务库。"""
     finish = datetime.fromisoformat(local_finish)
     start = finish - timedelta(minutes=1)
@@ -89,6 +90,7 @@ def add_cycle(database, cycle_id, local_finish, *, image=True, pending=False):
         evidence_directory=directory,
         needs_review=pending,
         review_reason="请复核" if pending else None,
+        frequency_image_path=frequency_image_path,
     ))
     return directory
 
@@ -333,6 +335,70 @@ def test_missing_and_failed_move_then_retry(installation, monkeypatch, caplog):
     assert service.archive_expired_months(config, NOW, "manual")["archived_count"] == 1
     assert [row[0] for row in read_csv(month)[1:]] == ["missing", "ready", "locked"]
     assert list(config.evidence_directory.iterdir()) == []
+
+
+def test_archive_records_frequency_image_only_when_file_exists(installation):
+    # 准备有表屏图、表屏图已丢失以及历史记录三种情况。
+    _, database, service = installation
+    source = add_cycle(database, "present", "2026-07-12T12:00", frequency_image_path=FREQUENCY_IMAGE_PATH)
+    add_cycle(database, "missing", "2026-07-12T12:01", frequency_image_path=FREQUENCY_IMAGE_PATH)
+    add_cycle(database, "legacy", "2026-07-12T12:02")
+    frequency_path = source / FREQUENCY_IMAGE_PATH
+    frequency_path.parent.mkdir()
+    frequency_path.write_bytes(b"frequency")
+
+    # 归档整份证据目录并核对第十四列。
+    summary = service.archive_expired_months(database.config, NOW, "manual")
+    assert summary["archived_count"] == 3
+    month = database.config.archive_directory / "2026-07"
+    header, present, missing, legacy = read_csv(month)
+    assert header[13] == "频率图片相对路径"
+    assert present[12] == "evidence/12/1/present"
+    assert present[13] == f"{present[12]}/{FREQUENCY_IMAGE_PATH}"
+    assert missing[13] == legacy[13] == ""
+    assert (month / present[13]).read_bytes() == b"frequency"
+    assert not source.exists()
+
+
+@pytest.mark.parametrize("link_directory", [False, True])
+def test_cross_volume_archive_does_not_follow_frequency_links(installation, monkeypatch, tmp_path, link_directory):
+    """跨盘归档时不读取指向周期目录之外的表屏文件。"""
+    # 准备一个常规皮带图目录和指向外部的表屏截图链接。
+    _, database, service = installation
+    config = database.config
+    source = add_cycle(database, "linked", "2026-07-12T12:00", frequency_image_path=FREQUENCY_IMAGE_PATH)
+    external_directory = tmp_path / "outside"
+    external_directory.mkdir()
+    external_file = external_directory / "frequency.jpg"
+    external_file.write_bytes(b"outside")
+    frequency_path = source / FREQUENCY_IMAGE_PATH
+    try:
+        if link_directory:
+            frequency_path.parent.symlink_to(external_directory, target_is_directory=True)
+        else:
+            frequency_path.parent.mkdir()
+            frequency_path.symlink_to(external_file)
+    except OSError:
+        pytest.skip("当前环境无法创建符号链接。")
+
+    # 强制使用跨盘复制路径。
+    rename = Path.rename
+
+    def rename_across_volumes(original, destination):
+        if original == source:
+            raise OSError(errno.EXDEV, "跨盘")
+        return rename(original, destination)
+
+    monkeypatch.setattr(Path, "rename", rename_across_volumes)
+    assert service.archive_expired_months(config, NOW, "manual")["archived_count"] == 1
+
+    # 台账不登记表屏路径，外部文件未被复制或删除。
+    month = config.archive_directory / "2026-07"
+    _, record = read_csv(month)
+    assert record[13] == ""
+    assert (month / record[12]).is_dir()
+    assert not (month / record[12] / FREQUENCY_IMAGE_PATH).exists()
+    assert external_file.read_bytes() == b"outside"
 
 
 def test_empty_run_and_year_boundary(installation):

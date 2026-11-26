@@ -48,7 +48,7 @@ interface ConfigField {
   maximum?: number
   enabledBy?: string
   span?: number
-  type: 'number' | 'text' | 'switch' | 'radio'
+  type: 'number' | 'text' | 'switch' | 'radio' | 'region'
   options?: { value: string; label: string }[]
 }
 
@@ -226,6 +226,14 @@ const ioFields: ConfigField[] = [
   },
 ]
 
+const frequencyRoiKey = 'default_roi'
+const frequencyRoiFields = [
+  { label: 'X', minimum: 0 },
+  { label: 'Y', minimum: 0 },
+  { label: '宽', minimum: 1 },
+  { label: '高', minimum: 1 },
+]
+
 const frequencySection: ConfigSectionDefinition = {
   id: 'section-frequency',
   name: '频率采集',
@@ -233,6 +241,49 @@ const frequencySection: ConfigSectionDefinition = {
   fields: [
     { key: 'minimum_frequency_hz', label: '有效频率下限', type: 'number', unit: 'Hz' },
     { key: 'maximum_frequency_hz', label: '有效频率上限', type: 'number', unit: 'Hz' },
+    {
+      key: 'start_ignore_ms',
+      label: '启动噪音忽略时长',
+      type: 'number',
+      unit: 'ms',
+      step: 1,
+      minimum: 0,
+    },
+    {
+      key: 'close_tail_window_ms',
+      label: 'CLOSE 短尾窗时长',
+      type: 'number',
+      unit: 'ms',
+      step: 1,
+      minimum: 1,
+    },
+    {
+      key: 'camera_width',
+      label: '频率相机画面宽度',
+      type: 'number',
+      unit: 'px',
+      step: 1,
+      minimum: 1,
+    },
+    {
+      key: 'camera_height',
+      label: '频率相机画面高度',
+      type: 'number',
+      unit: 'px',
+      step: 1,
+      minimum: 1,
+    },
+    {
+      key: 'camera_fps',
+      label: '频率相机采集帧率',
+      type: 'number',
+      unit: 'FPS',
+      step: 1,
+      minimum: 1,
+    },
+    { key: 'default_exposure', label: '新建机台默认手动曝光', type: 'number', step: 1 },
+    { key: frequencyRoiKey, label: '新建机台默认粗框', type: 'region' },
+    { key: 'template_directory', label: '数字模板目录', type: 'text', span: 2 },
   ],
 }
 
@@ -394,7 +445,6 @@ const readonlyFieldCatalog: Record<string, ReadonlyFieldMeta> = {
   frame_screening_memory_limit_mib: { label: '初筛内存预算', unit: 'MiB' },
   camera_timeout_ms: { label: '单次取帧超时', unit: 'ms' },
   camera_pixel_format: { label: '相机像素格式' },
-  frequency_interval_ms: { label: '频率读取间隔', unit: 'ms' },
   max_inflight_cycles: { label: '并发周期容量' },
   event_queue_capacity: { label: '事件队列容量' },
   frame_screening_worker_count: { label: '初筛工作线程数' },
@@ -431,6 +481,23 @@ const readonlyFields = computed(() => {
 
   // 将路径等通栏项排在前面，下方保持整齐的双列参数网格。
   return [...items.filter((item) => item.span === 2), ...items.filter((item) => item.span === 1)]
+})
+
+// 粗框以一个四元素数组保存，各坐标独立显示修改状态。
+const frequencyRoi = computed(() => {
+  const value = draft.value[frequencyRoiKey]
+  return Array.isArray(value) ? value : []
+})
+const frequencyRoiInputs = computed(() => {
+  const saved = settings.value[frequencyRoiKey]
+  return frequencyRoiFields.map((field, index) => ({
+    ...field,
+    id: `${frequencyRoiKey}.${index}`,
+    value: frequencyRoi.value[index],
+    dirty:
+      (Array.isArray(saved) ? (saved[index] ?? null) : null) !==
+      (frequencyRoi.value[index] ?? null),
+  }))
 })
 
 const channels = computed(
@@ -624,6 +691,25 @@ function updateField(field: ConfigField, value: string) {
   if (inputWasFocused) void nextTick(() => document.getElementById(field.key)?.focus())
 }
 
+/** 更新一个粗框坐标，草稿始终按 X、Y、宽、高保存。 */
+function updateFrequencyRoi(index: number, value: string) {
+  const inputId = frequencyRoiInputs.value[index]!.id
+  const inputWasFocused = document.activeElement?.id === inputId
+  const coordinates = frequencyRoiFields.map((_, position) => frequencyRoi.value[position] ?? null)
+
+  // 保留清空和待修正的原值，提交时检查整数。
+  const numeric = Number(value)
+  coordinates[index] = value === '' ? null : Number.isFinite(numeric) ? numeric : value
+  draft.value[frequencyRoiKey] = coordinates
+
+  // 输入恢复为数字后移除待修标记，并保留当前焦点。
+  if (value !== '' && Number.isFinite(numeric)) {
+    invalidFields.value = invalidFields.value.filter((item) => item.field !== inputId)
+  }
+  message.value = ''
+  if (inputWasFocused) void nextTick(() => document.getElementById(inputId)?.focus())
+}
+
 /**
  * 更新布尔开关草稿并清除上次保存反馈。
  * Args: fieldKey: 配置键名；value: 开关最新状态。
@@ -691,6 +777,21 @@ async function submit() {
       throw new ApiError('每日归档时间必须是 24 小时制 HH:MM。', 400, 'archive_time')
     }
 
+    // 粗框坐标逐项校验，画面边界由后端按合并后的尺寸检查。
+    if (frequencyRoiKey in draft.value) {
+      const invalidCoordinate = frequencyRoiInputs.value.find(
+        ({ value, minimum }) =>
+          typeof value !== 'number' || !Number.isInteger(value) || value < minimum,
+      )
+      if (invalidCoordinate) {
+        const { label, minimum, id } = invalidCoordinate
+        throw new ApiError(`默认粗框${label}必须是至少为 ${minimum} 的整数。`, 400, id)
+      }
+      if (frequencyRoi.value.length !== frequencyRoiFields.length) {
+        throw new ApiError('默认粗框须包含 X、Y、宽、高四个坐标。', 400, frequencyRoiKey)
+      }
+    }
+
     // 保存时提交草稿和读取到的版本，由后端完成完整校验。
     const result = await api<{
       settings: Configuration
@@ -733,6 +834,19 @@ async function submit() {
     conflict.value = failure instanceof ApiError && failure.status === 409
   } finally {
     pendingOperation.value = null
+
+    // 表单恢复可编辑后，聚焦服务端或页面指出的字段。
+    if (fieldError.value) {
+      const field = fieldError.value
+      const inputId =
+        field === frequencyRoiKey
+          ? frequencyRoiInputs.value[0]!.id
+          : field.startsWith('io_machine_channels.')
+            ? `machine-channel-${field.slice('io_machine_channels.'.length)}`
+            : field
+      await nextTick()
+      document.getElementById(inputId)?.focus()
+    }
   }
 }
 
@@ -1206,29 +1320,70 @@ onActivated(() => {
 
             <div class="configuration-card-body">
               <div class="configuration-fields">
-                <ElFormItem
-                  v-for="field in frequencySection.fields"
-                  :key="field.key"
-                  :label="field.label"
-                  :for="field.key"
-                  :error="getFieldError(field.key)"
-                >
-                  <ElInput
-                    :key="isInvalidField(field.key) ? 'text' : field.type"
-                    :id="field.key"
-                    :class="{ 'is-field-dirty': dirtyFieldKeys.has(field.key) }"
-                    :model-value="String(draft[field.key] ?? '')"
-                    :type="isInvalidField(field.key) ? 'text' : field.type"
-                    :step="field.step ?? (field.type === 'number' ? 'any' : undefined)"
-                    :min="field.minimum"
-                    :max="field.maximum"
-                    :disabled="isFieldDisabled(field)"
-                    :aria-invalid="fieldError === field.key || isInvalidField(field.key)"
-                    @update:model-value="updateField(field, $event)"
+                <template v-for="field in frequencySection.fields" :key="field.key">
+                  <fieldset v-if="field.type === 'region'" class="frequency-roi is-span-2">
+                    <legend>{{ field.label }}</legend>
+                    <div class="frequency-roi-fields">
+                      <ElFormItem
+                        v-for="(coordinate, index) in frequencyRoiInputs"
+                        :key="coordinate.id"
+                        :label="coordinate.label"
+                        :for="coordinate.id"
+                        :class="{ 'is-error': Boolean(getFieldError(field.key)) }"
+                        :error="getFieldError(coordinate.id)"
+                      >
+                        <ElInput
+                          :id="coordinate.id"
+                          :class="{ 'is-field-dirty': coordinate.dirty }"
+                          :model-value="String(coordinate.value ?? '')"
+                          :type="typeof coordinate.value === 'string' ? 'text' : 'number'"
+                          step="1"
+                          :min="coordinate.minimum"
+                          :disabled="saving"
+                          :aria-invalid="
+                            Boolean(getFieldError(coordinate.id) || getFieldError(field.key))
+                          "
+                          :aria-describedby="
+                            getFieldError(field.key) ? 'frequency-roi-error' : undefined
+                          "
+                          @update:model-value="updateFrequencyRoi(index, $event)"
+                        >
+                          <template #suffix>px</template>
+                        </ElInput>
+                      </ElFormItem>
+                    </div>
+                    <p
+                      v-if="getFieldError(field.key)"
+                      id="frequency-roi-error"
+                      class="frequency-roi-error"
+                    >
+                      {{ getFieldError(field.key) }}
+                    </p>
+                  </fieldset>
+                  <ElFormItem
+                    v-else
+                    :class="{ 'is-span-2': field.span === 2 }"
+                    :label="field.label"
+                    :for="field.key"
+                    :error="getFieldError(field.key)"
                   >
-                    <template v-if="field.unit" #suffix>{{ field.unit }}</template>
-                  </ElInput>
-                </ElFormItem>
+                    <ElInput
+                      :key="isInvalidField(field.key) ? 'text' : field.type"
+                      :id="field.key"
+                      :class="{ 'is-field-dirty': dirtyFieldKeys.has(field.key) }"
+                      :model-value="String(draft[field.key] ?? '')"
+                      :type="isInvalidField(field.key) ? 'text' : field.type"
+                      :step="field.step ?? (field.type === 'number' ? 'any' : undefined)"
+                      :min="field.minimum"
+                      :max="field.maximum"
+                      :disabled="isFieldDisabled(field)"
+                      :aria-invalid="fieldError === field.key || isInvalidField(field.key)"
+                      @update:model-value="updateField(field, $event)"
+                    >
+                      <template v-if="field.unit" #suffix>{{ field.unit }}</template>
+                    </ElInput>
+                  </ElFormItem>
+                </template>
               </div>
             </div>
           </section>
@@ -1802,6 +1957,33 @@ onActivated(() => {
   grid-column: 1 / -1;
 }
 
+.frequency-roi {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.frequency-roi legend {
+  margin-bottom: 8px;
+  padding: 0;
+  font-size: var(--el-font-size-base);
+  font-weight: 500;
+  color: var(--el-text-color-regular);
+}
+
+.frequency-roi-fields {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.frequency-roi-error {
+  margin: 6px 0 0;
+  font-size: var(--el-font-size-small);
+  color: var(--el-color-danger);
+}
+
 .configuration-section :deep(.el-form-item) {
   margin-bottom: 0;
   min-width: 0;
@@ -2307,6 +2489,10 @@ onActivated(() => {
 }
 
 @container (max-width: 520px) {
+  .frequency-roi-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .configuration-header-bar .inline-actions {
     width: 100%;
     justify-content: flex-end;

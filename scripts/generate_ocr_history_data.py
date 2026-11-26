@@ -20,7 +20,7 @@ PROJECT_DIRECTORY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIRECTORY))
 
 from src.database import initialize_database_schema
-from src.config_util import load_config, load_default_camera_region
+from src.config_util import load_config, load_default_camera_region, load_frequency_camera_defaults
 
 
 DEFAULT_OUTPUT_ROOT = PROJECT_DIRECTORY / "runtime" / "ocr-history-test"
@@ -340,12 +340,19 @@ def insert_records(connection: sqlite3.Connection, records: Iterable[FixtureReco
     )
 
 
-def write_machines(connection: sqlite3.Connection, camera_region: tuple[int, int, int, int]) -> tuple[str, ...]:
+def write_machines(
+    connection: sqlite3.Connection,
+    camera_region: tuple[int, int, int, int],
+    frequency_region: tuple[int, int, int, int],
+    frequency_exposure: float,
+) -> tuple[str, ...]:
     """补齐供历史页面筛选使用的四台模拟皮带机。
 
     Args:
         connection: 主流程已开启事务的数据库连接。
-        camera_region: 当前测试配置中的默认相机区域。
+        camera_region: 当前测试配置中的海康相机默认区域。
+        frequency_region: 当前测试配置中的频率相机默认粗框。
+        frequency_exposure: 当前测试配置中的频率相机默认手动曝光。
 
     Returns:
         tuple[str, ...]: 可用于周期记录的机器编号。
@@ -377,13 +384,17 @@ def write_machines(connection: sqlite3.Connection, camera_region: tuple[int, int
         cursor = connection.execute(
             "INSERT INTO machine "
             "(machine_name, camera_serial, frequency_meter_serial, enabled, remark, "
-            "roi_x, roi_y, roi_width, roi_height) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)",
+            "roi_x, roi_y, roi_width, roi_height, "
+            "frequency_roi_x, frequency_roi_y, frequency_roi_width, frequency_roi_height, frequency_exposure) "
+            "VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 machine_name,
                 camera_serial,
                 frequency_meter_serial,
                 "历史筛选模拟数据",
                 *camera_region,
+                *frequency_region,
+                frequency_exposure,
             ),
         )
         machine_ids.append(str(cursor.lastrowid))
@@ -584,20 +595,25 @@ def generate_history_fixture(
     if not use_business_database:
         write_test_config(output_root)
 
-    # 新增测试机器显式使用同一份 YAML 中的默认区域。
+    # 新增测试机器显式使用同一份 YAML 中的两台相机设置。
     camera_region = load_default_camera_region(config_path.parent)
+    _, frequency_region, frequency_exposure = load_frequency_camera_defaults(config_path.parent)
 
     random_record_count = 400 if mode == "basic" else 3400
     random_generator = random.Random(RANDOM_SEED)
 
     # 复用现有方法初始化表结构和触发器。
-    initialize_database_schema(database_path)
+    initialize_database_schema(
+        database_path,
+        default_frequency_region=frequency_region,
+        default_frequency_exposure=frequency_exposure,
+    )
 
     # 在同一事务中补齐机器并写入模拟周期，退出后关闭连接。
     with closing(sqlite3.connect(database_path, timeout=3)) as connection, connection:
         connection.execute("PRAGMA temp_store=MEMORY")
         connection.execute("BEGIN IMMEDIATE")
-        machine_ids = write_machines(connection, camera_region)
+        machine_ids = write_machines(connection, camera_region, frequency_region, frequency_exposure)
         records = build_production_records(
             random_record_count,
             evidence_root,

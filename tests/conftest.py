@@ -1,5 +1,6 @@
 """提供底层相机取帧模拟，供采集和机器运行流程测试使用。"""
 
+import asyncio
 import ctypes
 import time
 from collections import deque
@@ -11,6 +12,7 @@ import pytest
 from src.camera import camera as camera_module
 from src.camera import hikrobot_sdk as sdk_module
 from src.camera.hikrobot_sdk import MvsCamera, PIXEL_TYPE_MONO8
+from src.runtime import system_runtime as runtime_module
 
 
 @pytest.fixture
@@ -105,3 +107,43 @@ def simulated_frame_source(monkeypatch):
     )
     source.camera = MvsCamera(binding, source.handle, "CAM1")
     return source
+
+
+@pytest.fixture
+def idle_frequency_camera(monkeypatch):
+    """启动测试中模拟在线的频率相机，等待正常停止。"""
+    class IdleFrequencyCamera:
+        is_black = False
+        latest_image = None
+        measurement_pending = False
+
+        def __init__(self, machine, config, publish_event):
+            pass
+
+        async def open(self, vision):
+            pass
+
+        async def listen_measurements(self):
+            await asyncio.Event().wait()
+
+        async def close(self):
+            pass
+
+        def snapshot(self):
+            return None
+
+        def start_cycle(self, cycle_id, ignore_start, snapshot=None, *, discard_previous=False):
+            pass
+
+        def capture_baseline(self, cycle_id, snapshot=None):
+            pass
+
+        def finish_cycle(self, cycle_id):
+            pass
+
+        def detect_close_value(self, cycle_id, snapshot=None):
+            return None
+
+    # 替换实拍模板和频率相机，保留实际监测启动顺序。
+    monkeypatch.setattr(runtime_module, "FrequencyVision", Mock())
+    monkeypatch.setattr(runtime_module, "FrequencyAdapter", IdleFrequencyCamera)

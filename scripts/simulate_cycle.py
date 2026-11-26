@@ -21,10 +21,10 @@ from src.camera.hikrobot_sdk import (
     CameraFrame,
     convert_mono8_frame_to_array,
 )
-from src.config_util import MachineConfig, load_config
+from src.config_util import MachineConfig, load_config, validate_frequency_region
 from src.database import Database
+from src.frequency_adapter import FrequencyReading
 from src.enums import EventType, ProgressStage, ProgressStatus
-from src.frequency_adapter import FrequencyAdapter
 from src.runtime.machine_runtime import MachineRuntime
 from src.models import FrequencyMeasurement, RuntimeEvent
 from src.repo.machine_repo import MachineRepo
@@ -197,6 +197,23 @@ class SimulatedCameraSdk:
         return image_data.tobytes()
 
 
+class InjectedFrequencySource:
+    """让离线周期通过手动注入的频率事件完成。"""
+
+    is_black = False
+    measurement_pending = False
+    latest_image = None
+
+    def start_cycle(self, cycle_id: str, ignore_start: bool, snapshot=None, *, discard_previous: bool = False) -> None:
+        """接受周期开始，等待脚本投递本轮读数。"""
+
+    def finish_cycle(self, cycle_id: str) -> None:
+        """接受周期结束。"""
+
+    def detect_close_value(self, cycle_id: str, snapshot=None) -> None:
+        """结束时没有可补读的表屏画面。"""
+
+
 async def run_cycle_simulation(scenario: str, *, input_is_roi: bool = False) -> dict:
     """按正式事件顺序识别测试图片并保存一轮周期结果。
 
@@ -218,12 +235,13 @@ async def run_cycle_simulation(scenario: str, *, input_is_roi: bool = False) -> 
                 "evidence_count": 1,  # 已保存证据图片数量
             }
     """
-    # 读取正式存储路径，并仅在模拟进程内调整期限。
+    # 读取正式存储路径，并设定离线周期的处理期限。
     config = load_config(PROJECT_DIRECTORY / "config")
     config = replace(
         config,
         ocr_result_timeout_ms=600000,
         max_cycle_open_ms=600000,
+        start_ignore_ms=0,
     )
     evidence_image_format = config.evidence_image_format
     scenario_directory_name = (
@@ -254,6 +272,8 @@ async def run_cycle_simulation(scenario: str, *, input_is_roi: bool = False) -> 
                 machine_row["roi_height"],
             ),
             capture_fps=MachineService.get_machine_capture_fps(machine_row),
+            frequency_region=validate_frequency_region(machine_row, (config.camera_width, config.camera_height)),
+            frequency_exposure=machine_row["frequency_exposure"],
         )
         frames = load_camera_frames(
             image_directory,
@@ -353,12 +373,13 @@ async def run_cycle_simulation(scenario: str, *, input_is_roi: bool = False) -> 
             qualified_frame_count=config.capture_qualified_frame_count,
         )
         camera.sdk_camera = SimulatedCameraSdk(machine_config.camera_serial, frames)
-        frequency_adapter = FrequencyAdapter(machine_config, config, publish_event)
+
+        # 将手动注入的读数接入现有周期队列。
         machine = MachineRuntime(
             machine_config,
             config,
             camera,
-            frequency_adapter,
+            InjectedFrequencySource(),
             TextRecognizer(PROJECT_DIRECTORY / "config"),
             database,
             publish_event,
@@ -422,7 +443,7 @@ async def run_cycle_simulation(scenario: str, *, input_is_roi: bool = False) -> 
             EventType.FREQUENCY_MEASURED,
             machine_config.machine_id,
             cycle_id,
-            measurement,
+            FrequencyReading(measurement),
         ))
         if cycle.measurement_frequencies[-1] != measurement:
             raise RuntimeError("模拟频率未进入本轮周期")

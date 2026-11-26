@@ -1,14 +1,17 @@
 import os
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
+from PIL import Image
 
 from src.database import Database, initialize_database_schema
-from src.evidence_storage import save_evidence_images
+from src.evidence_storage import FREQUENCY_IMAGE_PATH, cleanup_evidence_write, save_evidence_images
 from src.exceptions import EvidenceWriteError, MvsError
 from src.models import CycleFrame
 from src.repo.cycle_record_repo import CycleRecord
@@ -184,3 +187,98 @@ def test_existing_images_are_not_reported_as_new(
     assert result.created_directory_paths == ()
     assert existing_image.read_bytes() == b"existing"
     encode_image.assert_not_called()
+
+
+@pytest.mark.parametrize("frequency_exists", [False, True])
+def test_frequency_evidence_is_jpeg_and_rollback_preserves_existing_files(tmp_path: Path, frequency_exists: bool):
+    # 单独准备周期目录和表屏截图。
+    evidence_directory = tmp_path / "cycle-1"
+    frequency_path = evidence_directory / FREQUENCY_IMAGE_PATH
+    if frequency_exists:
+        frequency_path.parent.mkdir(parents=True)
+        Image.new("RGB", (8, 6)).save(frequency_path)
+        previous_content = frequency_path.read_bytes()
+    frequency_image = np.full((12, 20, 3), (0, 210, 240), dtype=np.uint8)
+
+    # 设置皮带图为 BMP，表屏图一律保存为 JPEG。
+    result = save_evidence_images(evidence_directory, (), Mock(), "bmp", frequency_image=frequency_image)
+    with Image.open(frequency_path) as decoded:
+        assert decoded.format == "JPEG"
+        assert decoded.size == ((8, 6) if frequency_exists else (20, 12))
+        if not frequency_exists:
+            red, green, blue = decoded.getpixel((0, 0))
+            assert red > green > blue
+
+    # 回滚只移除本次登记的新文件和目录。
+    cleanup_evidence_write(result)
+    if frequency_exists:
+        assert frequency_path.read_bytes() == previous_content
+    else:
+        assert not evidence_directory.exists()
+
+
+@pytest.mark.parametrize("database_rejects", [False, True])
+def test_runtime_commits_frequency_evidence_with_record(tmp_path: Path, database_rejects: bool) -> None:
+    # 准备一个已有皮带图的周期目录。
+    evidence_directory = tmp_path / "cycle-1"
+    evidence_directory.mkdir()
+    existing_image = evidence_directory / "existing.bmp"
+    existing_image.write_bytes(b"existing")
+    frequency_path = evidence_directory / FREQUENCY_IMAGE_PATH
+    record = replace(create_cycle_record(evidence_directory), frequency_image_path=FREQUENCY_IMAGE_PATH)
+
+    # 使用正式的周期证据保存流程和数据库。
+    database_path = tmp_path / "database.sqlite3"
+    initialize_database_schema(database_path)
+    runtime = MachineRuntime.__new__(MachineRuntime)
+    runtime.config = SimpleNamespace(evidence_image_format="bmp")
+    runtime.camera = SimpleNamespace(encode_image=Mock(return_value=b"belt"))
+    runtime.database = Database(SimpleNamespace(database_path=database_path))
+    frames = (create_cycle_frame("new-frame"),)
+    frequency_image = np.full((12, 20, 3), (0, 210, 240), dtype=np.uint8)
+
+    # 数据库拒写时回滚本次新图，保留原有证据文件。
+    if database_rejects:
+        with closing(sqlite3.connect(database_path)) as connection, connection:
+            connection.execute(
+                "CREATE TRIGGER reject_cycle_record BEFORE INSERT ON cycle_records "
+                "BEGIN SELECT RAISE(ABORT, 'database rejected'); END"
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="database rejected"):
+            runtime.save_evidence_images_and_cycle_record(record, frames, frequency_image=frequency_image)
+        assert list(evidence_directory.iterdir()) == [existing_image]
+        assert runtime.database.cycle_record_repo.get_record(record.cycle_id) is None
+        return
+
+    # 周期提交后可按已登记的相对路径读取表屏 JPEG。
+    runtime.save_evidence_images_and_cycle_record(record, frames, frequency_image=frequency_image)
+    saved = runtime.database.cycle_record_repo.get_record(record.cycle_id)
+    assert saved["frequency_image_path"] == FREQUENCY_IMAGE_PATH
+    assert (evidence_directory / "new-frame.bmp").read_bytes() == b"belt"
+    with Image.open(frequency_path) as decoded:
+        assert decoded.format == "JPEG"
+        assert decoded.size == (20, 12)
+
+
+def test_cycle_record_migration_preserves_legacy_record_and_adds_frequency_image_path(tmp_path: Path) -> None:
+    # 在临时数据库中恢复旧版周期表结构。
+    database_path = tmp_path / "database.sqlite3"
+    initialize_database_schema(database_path)
+    database = Database(SimpleNamespace(database_path=database_path))
+    record = create_cycle_record(tmp_path / "cycle-1")
+    database.write_cycle_record(record)
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.execute("ALTER TABLE cycle_records DROP COLUMN frequency_image_path")
+
+    # 初始化旧库后保留已有证据字段，新增截图路径为空。
+    initialize_database_schema(database_path)
+    legacy = database.cycle_record_repo.get_record(record.cycle_id)
+    assert legacy["evidence_directory"] == str(record.evidence_directory)
+    assert legacy["frequency_image_path"] is None
+
+    # 新周期保存相对路径并支持幂等写入。
+    new_record = replace(record, cycle_id="cycle-2", frequency_image_path=FREQUENCY_IMAGE_PATH)
+    database.write_cycle_record(new_record)
+    database.write_cycle_record(new_record)
+    saved = database.cycle_record_repo.get_record(new_record.cycle_id)
+    assert saved["frequency_image_path"] == FREQUENCY_IMAGE_PATH

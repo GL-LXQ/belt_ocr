@@ -32,6 +32,11 @@ const DialogHarness = defineComponent({
 const mountedPages: VueWrapper[] = []
 const machine: Machine = {
   capture_fps: 10,
+  frequency_roi_x: 0,
+  frequency_roi_y: 0,
+  frequency_roi_width: 640,
+  frequency_roi_height: 480,
+  frequency_exposure: -6,
   id: 1,
   machine_name: '一号机',
   camera_serial: 'CAM-1',
@@ -167,7 +172,8 @@ beforeEach(() => {
   vi.mocked(api).mockImplementation(async (path) => {
     if (path === '/machines') return { machines: [{ ...machine }] }
     if (path === '/records/summary') return { recognition_count: 1, pending_review_count: 0 }
-    if (path.startsWith('/records?')) return { records: [], page: 1, page_size: 18, total: 0, total_pages: 1 }
+    if (path.startsWith('/records?'))
+      return { records: [], page: 1, page_size: 18, total: 0, total_pages: 1 }
     return { settings: structuredClone(settings), revision: 'revision-1' }
   })
 })
@@ -372,7 +378,17 @@ describe('保存后的读取生命周期', () => {
     vi.mocked(api).mockImplementation(async (path, options) => {
       if (options?.method === 'POST') return save.promise
       if (path === '/machines/defaults')
-        return { roi_x: 0, roi_y: 436, roi_width: 1280, roi_height: 192 }
+        return {
+          roi_x: 0,
+          roi_y: 436,
+          roi_width: 1280,
+          roi_height: 192,
+          frequency_roi_x: 0,
+          frequency_roi_y: 0,
+          frequency_roi_width: 640,
+          frequency_roi_height: 480,
+          frequency_exposure: -6,
+        }
       if (path === '/machines') return { machines: [{ ...machine }] }
       return { settings: structuredClone(settings), revision: 'revision-1' }
     })
@@ -380,6 +396,9 @@ describe('保存后的读取生命周期', () => {
     await flushPromises()
     await getButton(wrapper, '添加机器').trigger('click')
     await flushPromises()
+    await wrapper.get('[aria-label="机器名称"]').setValue('新机器')
+    await wrapper.get('[aria-label="相机序列号"]').setValue('NEWCAM')
+    await wrapper.get('[aria-label="频率摄像头标识"]').setValue('NEWFREQ')
     await wrapper.get('[aria-label="固定帧率"]').setValue('10')
     await wrapper.get('form').trigger('submit')
     await flushPromises()

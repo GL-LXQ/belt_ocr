@@ -26,7 +26,7 @@ from src.service.abnormal_event_service import AbnormalEventService
 
 
 @pytest.fixture
-def ocr_environment(tmp_path, monkeypatch):
+def ocr_environment(tmp_path, monkeypatch, idle_frequency_camera):
     """使用三个真实 Worker 管理器和临时数据库，仅替换模型初始化与外部设备。"""
     configuration = AppConfig(
         database_path=tmp_path / "runtime.db",

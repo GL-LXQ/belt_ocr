@@ -28,6 +28,7 @@ class CycleRecord:
     evidence_directory: Path  # 本轮证据图片目录
     needs_review: bool  # 是否需要人工复核
     review_reason: str | None  # 人工复核原因
+    frequency_image_path: str | None = None  # 表屏截图在证据目录内的相对路径
 
 
 class CycleRecordRepo:
@@ -104,6 +105,7 @@ class CycleRecordRepo:
                 final_frequency_hz REAL,
                 measurement_frequencies TEXT NOT NULL DEFAULT '[]',
                 evidence_directory TEXT NOT NULL,
+                frequency_image_path TEXT,
                 needs_review INTEGER NOT NULL DEFAULT 0,
                 review_reason TEXT,
                 reviewed_at TEXT,
@@ -137,6 +139,10 @@ class CycleRecordRepo:
             connection.execute(
                 "ALTER TABLE cycle_records ADD COLUMN evidence_cleanup_failed_count INTEGER NOT NULL DEFAULT 0"
             )
+
+        # 为历史周期保留可空的表屏截图路径。
+        if "frequency_image_path" not in existing_columns:
+            connection.execute("ALTER TABLE cycle_records ADD COLUMN frequency_image_path TEXT")
 
         # 创建按结束时间和周期编号倒序查询的索引。
         connection.execute("""
@@ -406,6 +412,7 @@ class CycleRecordRepo:
                     "[]",  # 频率明细 JSON
                     0,  # 是否需要人工复核
                     None,  # 人工复核原因
+                    None,  # 表屏截图相对路径
                 )
         """
         # 按周期表的原始字段顺序转换列值。
@@ -419,6 +426,7 @@ class CycleRecordRepo:
             json.dumps(record.measurement_frequencies, ensure_ascii=False, sort_keys=True),
             int(record.needs_review),
             record.review_reason,
+            record.frequency_image_path,
         )
 
     @staticmethod
@@ -432,7 +440,7 @@ class CycleRecordRepo:
         Args:
             connection: 调用方已经开启事务的数据库连接。
             cycle_id: 本次提交的周期编号。
-            record_values: 按原始周期字段顺序转换的九项数据库列值。
+            record_values: 按周期字段顺序转换的数据库列值。
 
         Returns:
             返回示例：
@@ -444,7 +452,7 @@ class CycleRecordRepo:
             "SELECT machine_id, start_time, finish_time, "
             "recognized_lines, final_frequency_hz, "
             "evidence_directory, measurement_frequencies, "
-            "needs_review, review_reason "
+            "needs_review, review_reason, frequency_image_path "
             "FROM cycle_records WHERE cycle_id = ?",
             (cycle_id,),
         ).fetchone()
@@ -461,8 +469,8 @@ class CycleRecordRepo:
             "start_time, finish_time, recognized_lines, "
             "final_frequency_hz, evidence_directory, "
             "measurement_frequencies, needs_review, "
-            "review_reason) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "review_reason, frequency_image_path) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (cycle_id, *record_values),
         )
         return True
@@ -960,6 +968,7 @@ class CycleRecordRepo:
                     "recognized_lines": '["ABC"]',  # 正式识别文字 JSON
                     "final_frequency_hz": 50.0,  # 最终频率
                     "evidence_directory": "evidence/1",  # 证据目录
+                    "frequency_image_path": "frequency/frequency.jpg",  # 表屏截图相对路径
                     "needs_review": 0,  # 是否需要人工复核
                     "review_reason": None,  # 复核原因
                     "reviewed_at": None,  # 人工复核时间
@@ -977,7 +986,7 @@ class CycleRecordRepo:
                 "SELECT record.cycle_id, record.machine_id, "
                 "COALESCE(machine.machine_name, record.machine_id) AS machine_name, "
                 "record.start_time, record.finish_time, record.recognized_lines, "
-                "record.final_frequency_hz, record.evidence_directory, "
+                "record.final_frequency_hz, record.evidence_directory, record.frequency_image_path, "
                 "record.needs_review, record.review_reason, "
                 "record.reviewed_at, record.reviewed_lines, "
                 "record.retained_evidence_filenames, record.evidence_cleanup_pending, "

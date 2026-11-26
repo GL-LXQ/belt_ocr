@@ -5,6 +5,7 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import yaml
@@ -518,6 +519,11 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(
                     "roi_width": 640,
                     "roi_height": 400,
                     "capture_fps": 10.0,
+                    "frequency_roi_x": machine_number * 2,
+                    "frequency_roi_y": 40,
+                    "frequency_roi_width": 320,
+                    "frequency_roi_height": 240,
+                    "frequency_exposure": -machine_number - 5,
                 }
                 for machine_number in (1, 2, 3)
             ]
@@ -555,6 +561,8 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(
         assert machine_config.camera_gain == 0.0
         assert machine_config.camera_region == (machine_number * 4, 100, 640, 400)
         assert machine_config.capture_fps == 10
+        assert machine_config.frequency_region == (machine_number * 2, 40, 320, 240)
+        assert machine_config.frequency_exposure == -machine_number - 5
 
     # 三个采集对象都接收公共停止模式、目标帧数和超时上限。
     expected_camera_parameters = {
@@ -630,7 +638,11 @@ def test_system_runtime_passes_modbus_and_camera_roi_parameters(tmp_path: Path, 
             camera_region=(0, 0, 1280, region_height),
         )
         camera = SimpleNamespace(sdk_camera=None)
-        frequency_adapter = SimpleNamespace(listen_measurements=lambda: None)
+        frequency_adapter = SimpleNamespace(
+            open=AsyncMock(return_value=None),
+            listen_measurements=AsyncMock(),
+            snapshot=lambda: None,
+        )
         waiting_cycle_reset = False
         initialized = False
         audited_system_error = None
@@ -645,12 +657,14 @@ def test_system_runtime_passes_modbus_and_camera_roi_parameters(tmp_path: Path, 
     monkeypatch.setattr(system_runtime_module, "TextRecognizer", FakeTextRecognizer)
     monkeypatch.setattr(system_runtime_module, "ModbusClient", FakeModbusClient)
     monkeypatch.setattr(system_runtime_module, "load_mvs_sdk", lambda *args: FakeCameraSdk())
+    vision_factory = Mock()
+    monkeypatch.setattr(system_runtime_module, "FrequencyVision", vision_factory)
 
     runtime = system_runtime_module.SystemRuntime(configuration, configuration_directory=tmp_path)
     runtime.initialize_machines = lambda **kwargs: setattr(runtime, "machines", {"1": FakeMachine()})
     runtime.validate_io_configuration = lambda: None
     runtime.handle_io_states = lambda states: asyncio.sleep(0)
-    runtime.run_worker = lambda name, operation: asyncio.sleep(0)
+    runtime.run_worker = lambda name, operation, **options: asyncio.sleep(0)
 
     try:
         asyncio.run(runtime.start())
@@ -673,6 +687,12 @@ def test_system_runtime_passes_modbus_and_camera_roi_parameters(tmp_path: Path, 
     assert runtime.machines["1"].camera.sdk_camera.parameters["image_region"] == (
         (0, 0, 1280, region_height)
     )
+    vision_factory.assert_called_once_with(
+        configuration.template_directory,
+        configuration.minimum_frequency_hz,
+        configuration.maximum_frequency_hz,
+    )
+    runtime.machines["1"].frequency_adapter.open.assert_awaited_once_with(vision_factory.return_value)
 
 
 def test_configuration_revision_mismatch_uses_conflict_error(tmp_path: Path) -> None:
@@ -1641,3 +1661,67 @@ def test_new_configuration_fields_reject_invalid_drafts_with_exact_field(tmp_pat
         )
     assert failure.value.field == expected_field
     assert service.configuration_path.read_bytes() == original_bytes
+
+
+def test_frequency_camera_size_shrink_rejects_enabled_machine_roi_overflow(tmp_path):
+    """验证缩小频率相机画面尺寸时，会拦截越界的启用机器并忽略停用机器。"""
+    create_configuration_file(tmp_path)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    original_bytes = service.configuration_path.read_bytes()
+
+    # 准备一台宽 500、高 400 的启用机器，检查宽度和高度越界拦截。
+    enabled_machine = {
+        "id": 1,
+        "machine_name": "1号机",
+        "enabled": True,
+        "frequency_roi_x": 100,
+        "frequency_roi_y": 50,
+        "frequency_roi_width": 400,
+        "frequency_roi_height": 350,
+    }
+    for draft, expected_field in (
+        (
+            {
+                "camera_width": 480,
+                "default_roi": [0, 0, 480, 480],
+            },
+            "camera_width",
+        ),
+        (
+            {
+                "camera_height": 360,
+                "default_roi": [0, 0, 640, 360],
+            },
+            "camera_height",
+        ),
+    ):
+        with pytest.raises(ValidationError, match="1号机") as failure:
+            service.save_configuration(
+                draft,
+                lambda: {
+                    "machines": [enabled_machine],
+                },
+                expected_revision=snapshot["revision"],
+            )
+        assert failure.value.field == expected_field
+        assert service.configuration_path.read_bytes() == original_bytes
+
+    # 仅停用机器粗框超出新尺寸时允许保存。
+    disabled_machine = {
+        **enabled_machine,
+        "enabled": False,
+    }
+    saved = service.save_configuration(
+        {
+            "camera_width": 480,
+            "camera_height": 360,
+            "default_roi": [0, 0, 480, 360],
+        },
+        lambda: {
+            "machines": [disabled_machine],
+        },
+        expected_revision=snapshot["revision"],
+    )
+    assert saved["settings"]["camera_width"] == 480
+    assert saved["settings"]["camera_height"] == 360

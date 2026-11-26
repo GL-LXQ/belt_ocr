@@ -12,6 +12,10 @@ from src.yaml_document import load_yaml_document
 DEFAULT_QUALIFIED_FRAME_COUNT = 24
 DEFAULT_CAMERA_REGION = (0, 436, 1280, 192)
 MACHINE_ROI_FIELDS = ("roi_x", "roi_y", "roi_width", "roi_height")
+DEFAULT_FREQUENCY_REGION = (0, 0, 640, 480)
+DEFAULT_FREQUENCY_EXPOSURE = -6.0
+FREQUENCY_ROI_FIELDS = ("frequency_roi_x", "frequency_roi_y", "frequency_roi_width", "frequency_roi_height")
+FREQUENCY_MACHINE_FIELDS = (*FREQUENCY_ROI_FIELDS, "frequency_exposure")
 LEGACY_DISPLACEMENT_OPTIONS = frozenset({
     "min_match_score",
     "min_landmark_std",
@@ -36,6 +40,118 @@ def load_default_camera_region(configuration_directory: Path) -> tuple[int, int,
     # 只读取当前配置目录中的默认区域。
     document = load_yaml_document(configuration_directory / "config.yaml")
     return ROIConfig.model_validate(document.get("roi") or {}).get_camera_region()
+
+
+def validate_frequency_region(
+    settings: dict,
+    camera_size: tuple[int, int] | None = None,
+    submitted_fields: set[str] | None = None,
+) -> tuple[int, int, int, int]:
+    """校验频率相机粗框的像素坐标和边界。
+
+    Args:
+        settings: 粗框的 X、Y、宽、高字段。
+        camera_size: 已配置的画面宽、高，缺省时只检查字段范围。
+        submitted_fields: 编辑时实际提交的字段，用于定位越界项。
+
+    Returns:
+        合法的 X、Y、宽、高。错误携带对应字段。
+    """
+    # 检查起点和尺寸是否为有效整数。
+    for name, minimum in zip(FREQUENCY_ROI_FIELDS, (0, 0, 1, 1)):
+        value = settings[name]
+        if type(value) is not int or not minimum <= value <= 2**31 - 1:
+            raise ConfigurationValidationError(f"频率相机粗框字段必须是至少为 {minimum} 的有效整数。", name)
+
+    # 检查粗框是否落在配置的画面内。
+    origin_x, origin_y, width, height = (settings[name] for name in FREQUENCY_ROI_FIELDS)
+    if camera_size is not None:
+        camera_width, camera_height = camera_size
+        if origin_x + width > camera_width:
+            field_name = "frequency_roi_width"
+            if submitted_fields is not None and field_name not in submitted_fields:
+                field_name = "frequency_roi_x"
+            raise ConfigurationValidationError("频率相机粗框超出画面宽度。", field_name)
+        if origin_y + height > camera_height:
+            field_name = "frequency_roi_height"
+            if submitted_fields is not None and field_name not in submitted_fields:
+                field_name = "frequency_roi_y"
+            raise ConfigurationValidationError("频率相机粗框超出画面高度。", field_name)
+
+    return (
+        origin_x,
+        origin_y,
+        width,
+        height,
+    )
+
+
+def validate_frequency_exposure(value: object, field_name: str = "frequency_exposure") -> float:
+    """校验并返回可直接写入频率相机的手动曝光值。"""
+    # 手动曝光以整数步进值保存。
+    if (
+        type(value) not in (int, float)
+        or not -2**31 <= value <= 2**31 - 1
+        or (type(value) is float and not value.is_integer())
+    ):
+        raise ConfigurationValidationError("频率相机手动曝光必须是有效的整数步进值。", field_name)
+    return float(value)
+
+
+def validate_frequency_camera_size(camera_width: int, camera_height: int) -> tuple[int, int]:
+    """校验并返回频率相机的画面宽、高。"""
+    for field_name, value in (("camera_width", camera_width), ("camera_height", camera_height)):
+        if type(value) is not int or not 0 < value <= 2**31 - 1:
+            raise ConfigurationValidationError(f"{field_name} 必须是有效的正整数。", field_name)
+    return (
+        camera_width,
+        camera_height,
+    )
+
+
+def validate_default_frequency_region(
+    region: object,
+    camera_size: tuple[int, int] | None = None,
+) -> tuple[int, int, int, int]:
+    """校验 YAML 中新建机器使用的频率相机默认粗框。"""
+    if not isinstance(region, (list, tuple)) or len(region) != len(FREQUENCY_ROI_FIELDS):
+        raise ConfigurationValidationError("default_roi 必须依次包含 X、Y、宽、高四个整数。", "default_roi")
+    try:
+        return validate_frequency_region(dict(zip(FREQUENCY_ROI_FIELDS, region)), camera_size)
+    except ConfigurationValidationError as error:
+        raise ConfigurationValidationError(f"default_roi 无效：{error}", "default_roi") from error
+
+
+def load_frequency_camera_defaults(
+    configuration_directory: Path,
+) -> tuple[tuple[int, int], tuple[int, int, int, int], float]:
+    """读取机台管理和旧库迁移所需的频率相机默认设置。
+
+    Args:
+        configuration_directory: 包含 config.yaml 的当前配置目录。
+
+    Returns:
+        频率相机画面尺寸、默认粗框和默认手动曝光。
+    """
+    # 从 frequency 段读取画面尺寸。
+    document = load_yaml_document(configuration_directory / "config.yaml")
+    settings = document.get("frequency") or {}
+    camera_size = validate_frequency_camera_size(
+        settings.get("camera_width", DEFAULT_FREQUENCY_REGION[2]),
+        settings.get("camera_height", DEFAULT_FREQUENCY_REGION[3]),
+    )
+
+    # 检查新建机台的粗框与手动曝光。
+    region = validate_default_frequency_region(settings.get("default_roi", DEFAULT_FREQUENCY_REGION), camera_size)
+    exposure = validate_frequency_exposure(
+        settings.get("default_exposure", DEFAULT_FREQUENCY_EXPOSURE),
+        "default_exposure",
+    )
+    return (
+        camera_size,
+        region,
+        exposure,
+    )
 
 
 @dataclass(frozen=True)
@@ -145,7 +261,7 @@ class MachineConfig:
     machine_id: str  # 业务库机器表自增编号的字符串形式
     machine_name: str  # 业务库机器表中的机器名称
     camera_serial: str  # 绑定的相机序列号
-    frequency_meter_serial: str  # 绑定的频率仪序列号
+    frequency_meter_serial: str  # 绑定的频率相机标识
     camera_pixel_format: str | None = None  # 相机像素格式，未配置时由相机决定
     camera_exposure_time_us: float | None = None  # 相机曝光时间，单位微秒
     camera_gain: float | None = None  # 相机增益
@@ -155,6 +271,8 @@ class MachineConfig:
     camera_strobe_enabled: bool | None = None  # 是否启用相机频闪输出
     camera_region: tuple[int, int, int, int] = DEFAULT_CAMERA_REGION  # 本机数据库区域的运行快照
     capture_fps: float | None = None  # 本机本次监测使用的固定帧率
+    frequency_region: tuple[int, int, int, int] = DEFAULT_FREQUENCY_REGION  # 本机的频率相机粗框
+    frequency_exposure: float = DEFAULT_FREQUENCY_EXPOSURE  # 本机的频率相机手动曝光
 
 
 @dataclass(frozen=True)
@@ -176,9 +294,16 @@ class AppConfig:
     camera_line_mode: str | None = None  # 公共相机线路模式
     camera_line_source: str | None = None  # 公共相机线路信号源
     camera_strobe_enabled: bool | None = None  # 是否启用公共相机频闪输出
-    frequency_interval_ms: int = 100  # 频率读取间隔配置
+    template_directory: Path = Path("frequency_templates")  # 频率数字模板目录
     minimum_frequency_hz: float = 0.01  # 有效频率下限
     maximum_frequency_hz: float = 10000.0  # 有效频率上限
+    start_ignore_ms: int = 0  # 周期开始后的忽略时长，毫秒
+    close_tail_window_ms: int = 1200  # 频率短尾窗时长，毫秒
+    camera_width: int = DEFAULT_FREQUENCY_REGION[2]  # 频率相机画面宽度
+    camera_height: int = DEFAULT_FREQUENCY_REGION[3]  # 频率相机画面高度
+    camera_fps: int = 10  # 频率相机采集帧率
+    default_roi: tuple[int, int, int, int] = DEFAULT_FREQUENCY_REGION  # 新建机器默认粗框
+    default_exposure: float = DEFAULT_FREQUENCY_EXPOSURE  # 新建机器默认手动曝光
     ocr_result_timeout_ms: int = 30000  # OCR 处理期限，毫秒
     max_cycle_open_ms: int = 60000  # 周期关闭期限，毫秒
     max_inflight_cycles: int = 8  # 单机未完整回收周期容量
@@ -287,7 +412,6 @@ class AppConfig:
         # 列出必须为正数的取帧超时、期限、间隔和容量参数名。
         positive_parameters = (
             "camera_timeout_ms",
-            "frequency_interval_ms",
             "ocr_result_timeout_ms",
             "max_cycle_open_ms", "event_queue_capacity",
             "shutdown_timeout_ms",
@@ -326,6 +450,19 @@ class AppConfig:
         # 检查频率范围是递增的正数区间。
         if not 0 < self.minimum_frequency_hz < self.maximum_frequency_hz:
             raise ValueError("频率范围必须是递增的正数范围。")
+
+        # 校验频率相机的采集参数和机台默认值。
+        camera_size = validate_frequency_camera_size(self.camera_width, self.camera_height)
+        validate_default_frequency_region(self.default_roi, camera_size)
+        validate_frequency_exposure(self.default_exposure, "default_exposure")
+        if not isinstance(self.template_directory, Path):
+            raise ConfigurationValidationError("template_directory 必须是非空目录路径。", "template_directory")
+
+        # 检查周期忽略窗、尾窗与相机帧率的范围。
+        for field_name, minimum in (("start_ignore_ms", 0), ("close_tail_window_ms", 1), ("camera_fps", 1)):
+            value = getattr(self, field_name)
+            if type(value) is not int or value < minimum:
+                raise ConfigurationValidationError(f"{field_name} 必须是大于等于 {minimum} 的整数。", field_name)
 
         # 校验手动曝光时间和增益的数值范围。
         if (
@@ -394,7 +531,6 @@ def read_configuration_settings(configuration_directory: Path) -> dict:
                 "camera_line_source": None,  # 相机线路信号源待现场填写
                 "camera_strobe_enabled": True,  # 相机频闪输出使能
                 "ocr_result_timeout_ms": 30000,  # OCR 处理期限，毫秒
-                "frequency_interval_ms": 100,  # 频率读取间隔配置
                 "minimum_frequency_hz": 0.01,  # 最低有效频率
                 "maximum_frequency_hz": 10000.0,  # 最高有效频率
                 "max_cycle_open_ms": 60000,  # 周期关闭期限，毫秒
@@ -454,6 +590,10 @@ def prepare_configuration_settings(section_settings: dict, configuration_directo
             ):
                 continue
 
+            # 忽略旧频率配置中的模拟发数间隔。
+            if section_name == "frequency" and name == "frequency_interval_ms":
+                continue
+
             # 公共配置只读取 OCR 超时，不展开模型和图像处理参数。
             if section_name == "ocr" and name != "ocr_result_timeout_ms":
                 continue
@@ -468,6 +608,22 @@ def prepare_configuration_settings(section_settings: dict, configuration_directo
     settings.setdefault("archive_directory", AppConfig.__dataclass_fields__["archive_directory"].default)
     for path_name in ("database_path", "evidence_directory", "mvs_development_directory", "archive_directory"):
         settings[path_name] = (configuration_directory / settings[path_name]).resolve()
+
+    # 模板目录以配置文件所在目录为基准。
+    template_directory = settings.setdefault(
+        "template_directory",
+        AppConfig.__dataclass_fields__["template_directory"].default,
+    )
+    if isinstance(template_directory, Path) or (
+        isinstance(template_directory, str)
+        and template_directory.strip()
+        and all(ord(character) >= 32 for character in template_directory)
+    ):
+        settings["template_directory"] = (configuration_directory / template_directory).resolve()
+
+    # 将 YAML 的默认粗框坐标转换为运行配置的四元组。
+    if isinstance(settings.get("default_roi"), list):
+        settings["default_roi"] = tuple(settings["default_roi"])
 
     # 转换已配置的可选路径。
     for path_name in ("mvs_dll_directory",):
@@ -523,7 +679,6 @@ def load_config(configuration_directory: Path) -> AppConfig:
                 camera_line_mode="Strobe",  # 相机线路模式
                 camera_line_source="现场信号源值",  # 相机线路信号源
                 camera_strobe_enabled=True,  # 相机频闪输出使能
-                frequency_interval_ms=100,  # 频率读取间隔配置
                 minimum_frequency_hz=0.01,  # 最低有效频率
                 maximum_frequency_hz=10000.0,  # 最高有效频率
                 ocr_result_timeout_ms=30000,  # OCR 处理期限

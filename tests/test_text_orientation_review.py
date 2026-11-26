@@ -17,6 +17,7 @@ from src.config_util import AppConfig, MachineConfig
 from src.database import Database, initialize_database_schema
 from src.enums import CycleState, EventType, FrequencyState, OCRState
 from src.exceptions import OCRProcessingError
+from src.frequency_adapter import FrequencyAdapter
 from src.models import Cycle, CycleFrame, FrequencyMeasurement
 from src.ocr_pipeline.types import PreparedOCRFrame
 from src.repo.cycle_record_repo import CycleRecordRepo
@@ -63,14 +64,15 @@ def review_runtime(tmp_path, recognizer):
         machine_configuration = MachineConfig(
             machine_id, f"机器{machine_id}", f"CAMERA{machine_id}", "FREQUENCY"
         )
+        publish_event = AsyncMock()
         return MachineRuntime(
             machine_config=machine_configuration,
             config=configuration,
             camera=camera,
-            frequency_adapter=SimpleNamespace(active_cycle_id=None),
+            frequency_adapter=FrequencyAdapter(machine_configuration, configuration, publish_event),
             text_recognizer=recognizer,
             database=database,
-            publish_event=AsyncMock(),
+            publish_event=publish_event,
             notify_cycle_progress=None,
             on_system_failure=failures.append,
             state_changed=asyncio.Event(),

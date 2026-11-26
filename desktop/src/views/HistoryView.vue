@@ -25,6 +25,7 @@ import { computeCycleDurationSec, splitOcrSlots } from '../lib/ocrSlots'
 import {
   textLengthOptions,
   type CycleRecord,
+  type EvidenceImage,
   type ReviewItem,
   type ReviewResult,
 } from '../lib/types'
@@ -38,6 +39,7 @@ import RecordFilters from '../components/RecordFilters.vue'
 import StatePanel from '../components/StatePanel.vue'
 import ResultsRegion from '../components/ResultsRegion.vue'
 import EvidenceViewer from '../components/EvidenceViewer.vue'
+import AuthenticatedImage from '../components/AuthenticatedImage.vue'
 
 const tablePageSize = ref(20)
 let syncTableLayout: (() => number) | null = null
@@ -93,6 +95,8 @@ const confirmSelectedImageIds = ref<string[]>([])
 const evidenceCount = ref<number | null>(null)
 const evidenceState = ref('')
 const selectedEvidenceImageIds = ref<string[]>([])
+const frequencyImage = ref<EvidenceImage | null>(null)
+const frequencyPreviewVisible = ref(false)
 const copyError = ref('')
 const copyMessage = ref('')
 const copying = ref(false)
@@ -555,6 +559,7 @@ watch(selectedId, (id) => {
   ocrCopying.value = false
   detail.cancel()
   detail.data.value = null
+  updateFrequencyImage(null)
   if (id) {
     selectedEvidenceImageIds.value = []
     evidenceCount.value = null
@@ -683,6 +688,12 @@ async function retryCleanup() {
 function updateEvidenceStatus(status: { count: number | null; state: string }) {
   evidenceCount.value = status.count
   evidenceState.value = status.state
+}
+
+/** 更新当前周期的频率截图，截图清空时关闭原图弹窗。 */
+function updateFrequencyImage(image: EvidenceImage | null) {
+  frequencyImage.value = image
+  if (!image) frequencyPreviewVisible.value = false
 }
 
 /**
@@ -1024,8 +1035,10 @@ async function copyOcrText() {
             :key="`${record.cycle_id}-${record.reviewed_at || 'pending'}-${record.evidence_cleanup_pending || false}-${record.evidence_cleanup_failed_count || 0}`"
             :cycle-id="record.cycle_id"
             :selectable="Boolean(pending) && !saving"
+            :shortcuts-active="!frequencyPreviewVisible"
             v-model:selected-image-ids="selectedEvidenceImageIds"
             @status="updateEvidenceStatus"
+            @frequency-image="updateFrequencyImage"
             compact
             detail
           >
@@ -1097,6 +1110,21 @@ async function copyOcrText() {
                   >{{ formatFrequency(record.final_frequency_hz)
                   }}<template v-if="record.final_frequency_hz != null"> Hz</template></strong
                 >
+                <button
+                  v-if="frequencyImage"
+                  type="button"
+                  class="history-frequency-thumbnail"
+                  aria-label="查看频率截图"
+                  aria-haspopup="dialog"
+                  title="查看频率截图"
+                  @click="frequencyPreviewVisible = true"
+                >
+                  <AuthenticatedImage
+                    :path="frequencyImage.thumbnail_url"
+                    alt="频率截图缩略图"
+                    :retryable="false"
+                  />
+                </button>
               </div>
             </div>
           </section>
@@ -1649,6 +1677,19 @@ async function copyOcrText() {
     </ElDialog>
 
     <ElDialog
+      v-model="frequencyPreviewVisible"
+      title="频率截图"
+      width="min(1000px, calc(100vw - 40px))"
+      append-to-body
+      destroy-on-close
+      align-center
+    >
+      <div v-if="frequencyPreviewVisible && frequencyImage" class="history-frequency-preview">
+        <AuthenticatedImage :path="frequencyImage.url" alt="频率截图原图" />
+      </div>
+    </ElDialog>
+
+    <ElDialog
       v-model="confirmVisible"
       title="确认完成复核？"
       width="min(520px, calc(100vw - 40px))"
@@ -2080,6 +2121,46 @@ async function copyOcrText() {
   font-size: 19px;
   font-weight: 700;
   letter-spacing: -0.02em;
+}
+
+.history-detail-metric-freq {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+/* 将频率缩略图紧贴读数，并保留键盘聚焦提示。 */
+.history-frequency-thumbnail {
+  flex: none;
+  width: 56px;
+  height: 36px;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--mist-border);
+  border-radius: 6px;
+  background: var(--mist-darkroom-bg);
+  cursor: zoom-in;
+}
+
+.history-frequency-thumbnail:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: 2px;
+}
+
+.history-frequency-thumbnail :deep(.authenticated-image),
+.history-frequency-thumbnail :deep(.image-placeholder) {
+  min-height: 0;
+  padding: 0;
+}
+
+.history-frequency-thumbnail :deep(.image-placeholder span) {
+  display: none;
+}
+
+.history-frequency-preview {
+  height: min(70vh, 680px);
+  background: var(--mist-darkroom-bg);
 }
 
 /* 醒目警告通栏：待复核时高辨识度呈现复核原因。 */

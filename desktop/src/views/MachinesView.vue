@@ -12,7 +12,7 @@ import {
 import type { DropdownInstance } from 'element-plus'
 import { Plus, EditPen, Delete, ArrowDown } from '@element-plus/icons-vue'
 import { api, ApiError, errorText } from '../lib/api'
-import type { Machine, MachineRegion } from '../lib/types'
+import type { Machine, MachineDefaults } from '../lib/types'
 import { formatDate } from '../lib/format'
 import { useRequest } from '../composables/useRequest'
 import { runtime } from '../composables/useRuntime'
@@ -51,20 +51,38 @@ watch(enabledMenuId, (machineId) => {
 const enabledSavingId = ref<number | null>(null)
 const enabledError = ref('')
 const deleting = ref<Machine | null>(null)
-const defaultsLoading = ref(false)
-const defaultsError = ref('')
-const defaultsRequest = useRequest<MachineRegion>()
+const {
+  loading: defaultsLoading,
+  error: defaultsError,
+  run: requestDefaults,
+} = useRequest<MachineDefaults>()
+let newDefaultsLoaded = false
+const minimumExposure = -(2 ** 31)
+const maximumFrequencyInteger = 2 ** 31 - 1
 const regionFields = [
   { key: 'roi_x', label: 'X', minimum: 0 },
   { key: 'roi_y', label: 'Y', minimum: 0 },
   { key: 'roi_width', label: '宽度', minimum: 1 },
   { key: 'roi_height', label: '高度', minimum: 1 },
 ] as const
-type MachineDraft = Omit<Machine, 'id' | 'created_at' | 'updated_at' | keyof MachineRegion> & {
-  [Key in keyof MachineRegion]: number | null
+const frequencyRegionFields = [
+  { key: 'frequency_roi_x', label: 'X', minimum: 0 },
+  { key: 'frequency_roi_y', label: 'Y', minimum: 0 },
+  { key: 'frequency_roi_width', label: '宽度', minimum: 1 },
+  { key: 'frequency_roi_height', label: '高度', minimum: 1 },
+] as const
+const defaultFields = [
+  ...regionFields.map(({ key }) => key),
+  ...frequencyRegionFields.map(({ key }) => key),
+  'frequency_exposure',
+] as const
+type MachineDraft = Omit<Machine, 'id' | 'created_at' | 'updated_at' | keyof MachineDefaults> & {
+  [Key in keyof MachineDefaults]: number | null
 }
-const drafts = reactive<Record<string, MachineDraft>>({
-  new: {
+
+/** 创建未填写的机器草稿，等待读取相机默认配置。 */
+function createMachineDraft(): MachineDraft {
+  return {
     machine_name: '',
     camera_serial: '',
     frequency_meter_serial: '',
@@ -74,9 +92,15 @@ const drafts = reactive<Record<string, MachineDraft>>({
     roi_y: null,
     roi_width: null,
     roi_height: null,
+    frequency_roi_x: null,
+    frequency_roi_y: null,
+    frequency_roi_width: null,
+    frequency_roi_height: null,
+    frequency_exposure: null,
     capture_fps: null,
-  },
-})
+  }
+}
+const drafts = reactive<Record<string, MachineDraft>>({ new: createMachineDraft() })
 const draft = computed(() => drafts[String(editingId.value ?? 'new')])
 const locked = computed(() => Boolean(runtime.value?.running))
 const editingMachine = computed(() =>
@@ -160,6 +184,11 @@ async function editMachine(machine?: Machine) {
       roi_y: machine.roi_y,
       roi_width: machine.roi_width,
       roi_height: machine.roi_height,
+      frequency_roi_x: machine.frequency_roi_x,
+      frequency_roi_y: machine.frequency_roi_y,
+      frequency_roi_width: machine.frequency_roi_width,
+      frequency_roi_height: machine.frequency_roi_height,
+      frequency_exposure: machine.frequency_exposure,
       capture_fps: machine.capture_fps,
     }
   // 清除上次错误并打开编辑表单。
@@ -168,54 +197,93 @@ async function editMachine(machine?: Machine) {
   defaultsError.value = ''
   editor.value = true
 
-  // 新建时填充草稿中尚未填写的默认区域。
-  if (!machine && regionFields.some((field) => drafts.new![field.key] === null))
-    await loadMachineDefaults()
+  // 新草稿首次打开时读取相机默认配置。
+  if (!machine && !newDefaultsLoaded) await loadMachineDefaults()
 }
 
-/** 读取新建默认区域，失败时保留草稿并允许重试。 */
+/** 读取两台相机的默认配置，保留已填写的草稿字段。 */
 async function loadMachineDefaults() {
   if (defaultsLoading.value || locked.value) return
-  defaultsLoading.value = true
-  defaultsError.value = ''
-  try {
-    const region = await defaultsRequest.run((signal) =>
-      api<MachineRegion>('/machines/defaults', { signal }),
-    )
-    if (region) {
-      for (const field of regionFields) {
-        if (drafts.new![field.key] === null) drafts.new![field.key] = region[field.key]
-      }
-    } else defaultsError.value = defaultsRequest.error.value || '无法读取默认识别区域。'
-  } finally {
-    defaultsLoading.value = false
+  const defaults = await requestDefaults((signal) =>
+    api<MachineDefaults>('/machines/defaults', { signal }),
+  )
+  if (!defaults) return
+
+  // 只填入新草稿尚未填写的默认配置。
+  for (const field of defaultFields) {
+    if (drafts.new![field] === null) drafts.new![field] = defaults[field]
   }
+  newDefaultsLoaded = true
 }
+
+/** 在输入旁显示错误并定位对应输入。 */
+async function showFieldError(field: string, message: string) {
+  errorField.value = field
+  formError.value = message
+  await nextTick()
+  document.getElementById(`machine-${field}`)?.focus()
+}
+
 /**
  * 提交当前机器草稿并刷新列表。
  * Args: 无。
  * Returns: Promise<void>；成功关闭表单，失败保留草稿。
  */
 async function saveMachine() {
-  // 保存前检查完整的整数区域，并定位首个错误字段。
+  // 保存前检查必填身份字段。
   if (saving.value || locked.value || defaultsLoading.value) return
+  const currentDraft = draft.value!
+  const identityFields = [
+    ['machine_name', '机器名称'],
+    ['camera_serial', '相机序列号'],
+    ['frequency_meter_serial', '频率摄像头标识'],
+  ] as const
+  for (const [field, label] of identityFields) {
+    if (!currentDraft[field].trim()) return showFieldError(field, `请填写${label}。`)
+  }
+
+  // 检查海康相机识别区域。
   for (const field of regionFields) {
-    const value = draft.value![field.key]
+    const value = currentDraft[field.key]
     if (value === null || !Number.isSafeInteger(value) || value < field.minimum) {
-      errorField.value = field.key
-      formError.value = `${field.label}必须是${field.minimum === 0 ? '非负' : '正'}整数。`
-      document.getElementById(`machine-${field.key}`)?.focus()
-      return
+      return showFieldError(
+        field.key,
+        `${field.label}必须是${field.minimum === 0 ? '非负' : '正'}整数。`,
+      )
     }
   }
 
   // 检查固定帧率并定位错误输入。
-  const captureFps = draft.value!.capture_fps
+  const captureFps = currentDraft.capture_fps
   if (captureFps === null || !Number.isFinite(captureFps) || captureFps <= 0) {
-    errorField.value = 'capture_fps'
-    formError.value = '固定帧率必须是大于零的有限数值。'
-    document.getElementById('machine-capture_fps')?.focus()
-    return
+    return showFieldError('capture_fps', '固定帧率必须是大于零的有限数值。')
+  }
+
+  // 检查频率表屏粗框的整数范围。
+  for (const field of frequencyRegionFields) {
+    const value = currentDraft[field.key]
+    if (
+      value === null ||
+      !Number.isInteger(value) ||
+      value < field.minimum ||
+      value > maximumFrequencyInteger
+    ) {
+      return showFieldError(
+        field.key,
+        `频率表屏粗框${field.label}必须是 ${field.minimum} 到 ${maximumFrequencyInteger} 的整数。`,
+      )
+    }
+  }
+
+  // 检查频率手动曝光步进值。
+  const frequencyExposure = currentDraft.frequency_exposure
+  if (
+    frequencyExposure === null ||
+    !Number.isInteger(frequencyExposure) ||
+    frequencyExposure < minimumExposure ||
+    frequencyExposure > maximumFrequencyInteger
+  ) {
+    return showFieldError('frequency_exposure', '频率手动曝光必须是有效的有符号整数。')
   }
 
   // 记录本次编辑对象并禁用重复提交。
@@ -228,23 +296,14 @@ async function saveMachine() {
     // 根据是否已有机器编号，提交新增或修改请求。
     await api(id === null ? '/machines' : `/machines/${id}`, {
       method: id === null ? 'POST' : 'PUT',
-      body: JSON.stringify(draft.value),
+      body: JSON.stringify(currentDraft),
     })
     // 保存成功后删除旧草稿，新增表单恢复为空白。
     delete drafts[String(id ?? 'new')]
-    if (id === null)
-      drafts.new = {
-        machine_name: '',
-        camera_serial: '',
-        frequency_meter_serial: '',
-        enabled: true,
-        remark: '',
-        roi_x: null,
-        roi_y: null,
-        roi_width: null,
-        roi_height: null,
-        capture_fps: null,
-      }
+    if (id === null) {
+      drafts.new = createMachineDraft()
+      newDefaultsLoaded = false
+    }
     // 关闭编辑器，显示保存结果并刷新列表。
     editor.value = false
     notice.value =
@@ -253,11 +312,9 @@ async function saveMachine() {
         : '机器配置已保存，下次启动监测时生效。'
     await load()
   } catch (failure) {
-    // 保留未保存的草稿，并定位服务端返回的错误字段。
-    formError.value = errorText(failure)
-    errorField.value = failure instanceof ApiError ? failure.field || '' : ''
-    await nextTick()
-    document.getElementById(`machine-${errorField.value}`)?.focus()
+    // 恢复输入后定位服务端返回的错误字段。
+    saving.value = false
+    await showFieldError(failure instanceof ApiError ? failure.field || '' : '', errorText(failure))
   } finally {
     saving.value = false
   }
@@ -334,7 +391,7 @@ onActivated(() => {
       :error="error"
       :empty="Boolean(data && !data.machines.length)"
       title="开始连接你的设备"
-      description="添加机器名称、相机序列号与频率仪序列号。"
+      description="添加机器名称、相机序列号与频率摄像头标识。"
       @retry="load"
     />
     <section
@@ -356,7 +413,7 @@ onActivated(() => {
         />
         <ElTableColumn
           prop="frequency_meter_serial"
-          label="频率仪序列号"
+          label="频率摄像头标识"
           min-width="160"
           show-overflow-tooltip
         />
@@ -480,15 +537,18 @@ onActivated(() => {
         :model="draft"
         label-position="top"
         :disabled="saving || locked || defaultsLoading"
-        :aria-busy="saving"
+        :aria-busy="saving || defaultsLoading"
+        novalidate
         @submit.prevent="saveMachine"
       >
         <ElFormItem
           label="机器名称"
+          for="machine-machine_name"
           required
           :error="errorField === 'machine_name' ? formError : ''"
         >
           <ElInput
+            id="machine-machine_name"
             v-model="draft.machine_name"
             required
             maxlength="200"
@@ -499,10 +559,12 @@ onActivated(() => {
         </ElFormItem>
         <ElFormItem
           label="相机序列号"
+          for="machine-camera_serial"
           required
           :error="errorField === 'camera_serial' ? formError : ''"
         >
           <ElInput
+            id="machine-camera_serial"
             v-model="draft.camera_serial"
             required
             maxlength="200"
@@ -537,10 +599,6 @@ onActivated(() => {
               </ElInput>
             </ElFormItem>
           </div>
-          <ElAlert v-if="defaultsError" type="error" :closable="false" :title="defaultsError" />
-          <ElButton v-if="defaultsError" :loading="defaultsLoading" @click="loadMachineDefaults">
-            重新读取默认区域
-          </ElButton>
         </fieldset>
         <ElFormItem
           label="固定帧率"
@@ -562,22 +620,80 @@ onActivated(() => {
           </ElInput>
         </ElFormItem>
         <ElFormItem
-          label="频率仪序列号"
+          label="频率摄像头标识"
+          for="machine-frequency_meter_serial"
           required
           :error="errorField === 'frequency_meter_serial' ? formError : ''"
         >
           <ElInput
+            id="machine-frequency_meter_serial"
             v-model="draft.frequency_meter_serial"
             required
             maxlength="200"
             autocomplete="off"
-            aria-label="频率仪序列号"
+            aria-label="频率摄像头标识"
             :aria-invalid="errorField === 'frequency_meter_serial'"
           />
         </ElFormItem>
-        <ElFormItem><ElCheckbox v-model="draft.enabled">启用此机器</ElCheckbox></ElFormItem>
-        <ElFormItem label="备注" :error="errorField === 'remark' ? formError : ''">
+        <fieldset class="machine-region" aria-label="频率表屏粗框">
+          <legend>频率表屏粗框</legend>
+          <div class="machine-region-fields">
+            <ElFormItem
+              v-for="field in frequencyRegionFields"
+              :key="field.key"
+              :label="field.label"
+              :for="`machine-${field.key}`"
+              required
+              :error="errorField === field.key ? formError : ''"
+            >
+              <ElInput
+                :id="`machine-${field.key}`"
+                :model-value="String(draft[field.key] ?? '')"
+                type="number"
+                step="1"
+                :min="field.minimum"
+                :max="maximumFrequencyInteger"
+                required
+                :aria-label="`频率表屏粗框 ${field.label}`"
+                :aria-invalid="errorField === field.key"
+                @update:model-value="draft[field.key] = $event === '' ? null : Number($event)"
+              >
+                <template #suffix>px</template>
+              </ElInput>
+            </ElFormItem>
+          </div>
+        </fieldset>
+        <ElFormItem
+          label="频率手动曝光"
+          for="machine-frequency_exposure"
+          required
+          :error="errorField === 'frequency_exposure' ? formError : ''"
+        >
           <ElInput
+            id="machine-frequency_exposure"
+            :model-value="String(draft.frequency_exposure ?? '')"
+            type="number"
+            step="1"
+            :min="minimumExposure"
+            :max="maximumFrequencyInteger"
+            required
+            aria-label="频率手动曝光"
+            :aria-invalid="errorField === 'frequency_exposure'"
+            @update:model-value="draft.frequency_exposure = $event === '' ? null : Number($event)"
+          />
+        </ElFormItem>
+        <ElAlert v-if="defaultsError" type="error" :closable="false" :title="defaultsError" />
+        <ElButton v-if="defaultsError" :loading="defaultsLoading" @click="loadMachineDefaults">
+          重新读取默认配置
+        </ElButton>
+        <ElFormItem><ElCheckbox v-model="draft.enabled">启用此机器</ElCheckbox></ElFormItem>
+        <ElFormItem
+          label="备注"
+          for="machine-remark"
+          :error="errorField === 'remark' ? formError : ''"
+        >
+          <ElInput
+            id="machine-remark"
             v-model="draft.remark"
             type="textarea"
             :rows="3"

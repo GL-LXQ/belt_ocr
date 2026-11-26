@@ -26,6 +26,11 @@ function createMachineFixture(
     roi_y: 0,
     roi_width: 640,
     roi_height: 480,
+    frequency_roi_x: 0,
+    frequency_roi_y: 0,
+    frequency_roi_width: 640,
+    frequency_roi_height: 480,
+    frequency_exposure: -6,
     capture_fps: 30,
     ...overrides,
   }

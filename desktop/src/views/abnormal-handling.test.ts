@@ -37,6 +37,11 @@ const wrappers: VueWrapper[] = []
 const requests: { url: URL; options: RequestInit }[] = []
 const machine: Machine = {
   capture_fps: 10,
+  frequency_roi_x: 0,
+  frequency_roi_y: 0,
+  frequency_roi_width: 640,
+  frequency_roi_height: 480,
+  frequency_exposure: -6,
   id: 1,
   machine_name: '一号皮带机',
   camera_serial: 'CAM-1',

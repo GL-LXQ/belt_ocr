@@ -6,7 +6,7 @@ import pytest
 
 from src.config_util import AppConfig, MachineConfig
 from src.enums import CycleState, EventType, FrequencyState, OCRState
-from src.frequency_adapter import FrequencyAdapter
+from src.frequency_adapter import FrequencyAdapter, FrequencyReading
 from src.models import Cycle, FrequencyMeasurement, OCRResult, RuntimeEvent
 from src.runtime.machine_runtime import CycleContext, MachineRuntime
 from src.runtime.system_runtime import SystemRuntime
@@ -239,7 +239,7 @@ async def test_late_frequency_audit_can_timeout_only_while_database_save_is_slow
             EventType.FREQUENCY_MEASURED,
             "machine-1",
             cycle.cycle_id,
-            FrequencyMeasurement(cycle.cycle_id, "meter-1", 12.0),
+            FrequencyReading(FrequencyMeasurement(cycle.cycle_id, "meter-1", 12.0)),
         )
     )
     await database.save_event_started.wait()

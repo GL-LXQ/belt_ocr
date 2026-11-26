@@ -14,6 +14,7 @@ import sqlite3
 import stat
 
 from src.config_util import AppConfig
+from src.evidence_storage import FREQUENCY_IMAGE_PATH
 from src.repo.archive_repo import ArchiveRepo
 from src.repo.sqlite_config import DATABASE_WRITE_LOCK
 
@@ -31,12 +32,13 @@ def get_retention_start(today: date, months: int) -> date:
     return date(year, month_index + 1, 1) if year >= 1 else date.min
 
 
-def build_csv_row(record: sqlite3.Row, image_path: str) -> tuple:
+def build_csv_row(record: sqlite3.Row, image_path: str, frequency_image_path: str) -> tuple:
     """将一条最新周期记录转换为固定顺序的台账行。
 
     Args:
         record: 含机器名称及复核字段的数据库记录。
         image_path: 月份目录内的图片路径，原图缺失时为空。
+        frequency_image_path: 月份目录内的表屏截图路径，没有截图时为空。
 
     Returns:
         可直接写入 CSV 的十四列。
@@ -69,7 +71,7 @@ def build_csv_row(record: sqlite3.Row, image_path: str) -> tuple:
         record["review_reason"],
         format_time(reviewed_at),
         image_path,
-        "",
+        frequency_image_path,
     )
 
 
@@ -122,7 +124,17 @@ def copy_evidence_across_volumes(source: Path | None, destination: Path, staging
             shutil.copystat(source_file, target_file)
             return target_file
 
-        shutil.copytree(source, copying, copy_function=copy_image)
+        # 跳过表屏目录或文件的链接，避免跨盘复制时读到证据目录外。
+        frequency_path = source / FREQUENCY_IMAGE_PATH
+
+        def ignore_frequency_links(directory, names):
+            source_directory = Path(directory)
+            for path in (frequency_path.parent, frequency_path):
+                if path.parent == source_directory and path.name in names and (path.is_symlink() or path.is_junction()):
+                    return (path.name,)
+            return ()
+
+        shutil.copytree(source, copying, copy_function=copy_image, ignore=ignore_frequency_links)
         sync_directory_entries((Path(path) for path, _, _ in os.walk(copying)), archive_root)
         copying.rename(ready)
 
@@ -284,7 +296,22 @@ def commit_archive_batch(connection: sqlite3.Connection, month_directory: Path, 
             writer = csv.writer(ledger)
             if offset == 0:
                 writer.writerow(CSV_COLUMNS)
-            writer.writerows(build_csv_row(record, image_paths[record["cycle_id"]]) for record in records)
+
+            # 只记录已随目录归档的普通表屏截图。
+            for record in records:
+                image_path = image_paths[record["cycle_id"]]
+                frequency_image_path = ""
+                if image_path and record["frequency_image_path"] == FREQUENCY_IMAGE_PATH:
+                    relative_path = Path(image_path) / FREQUENCY_IMAGE_PATH
+                    frequency_file = month_directory / relative_path
+                    if (
+                        not frequency_file.parent.is_symlink()
+                        and not frequency_file.parent.is_junction()
+                        and not frequency_file.is_symlink()
+                        and frequency_file.is_file()
+                    ):
+                        frequency_image_path = relative_path.as_posix()
+                writer.writerow(build_csv_row(record, image_path, frequency_image_path))
             ledger.flush()
             os.fsync(ledger.fileno())
 
