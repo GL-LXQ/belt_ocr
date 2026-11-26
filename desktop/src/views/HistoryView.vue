@@ -21,6 +21,7 @@ import {
   reviewLabels,
   reviewStatus,
 } from '../lib/format'
+import { createHistorySearch } from '../lib/historySearch'
 import { buildRecordSummary, getMachineToneIndex } from '../lib/historySummary'
 import { computeCycleDurationSec, splitOcrSlots } from '../lib/ocrSlots'
 import {
@@ -42,6 +43,7 @@ import StatePanel from '../components/StatePanel.vue'
 import ResultsRegion from '../components/ResultsRegion.vue'
 import EvidenceViewer from '../components/EvidenceViewer.vue'
 import AuthenticatedImage from '../components/AuthenticatedImage.vue'
+import HistorySearchText from '../components/HistorySearchText.vue'
 
 const tablePageSize = ref(20)
 let syncTableLayout: (() => number) | null = null
@@ -72,6 +74,9 @@ const {
     }
   },
 })
+
+// 列表和只读详情共用已提交的文字条件。
+const textSearch = computed(() => createHistorySearch(applied.value))
 
 const selectedId = ref('')
 const detail = useRequest<{ record: CycleRecord | null }>()
@@ -1081,30 +1086,34 @@ async function copyOcrText() {
             >
               <template #default="{ row: item }">
                 <div
-                  v-for="summary in [buildRecordSummary(item)]"
+                  v-for="summary in [buildRecordSummary(item, textSearch)]"
                   :key="item.cycle_id"
                   class="history-ocr-summary"
                   :title="summary.tooltip"
                 >
                   <span v-if="summary.mode === 'empty'" class="history-ocr-empty">--</span>
-                  <span v-else-if="summary.mode === 'plain'" class="history-ocr-plain">{{
-                    summary.plainText
-                  }}</span>
+                  <HistorySearchText
+                    v-else-if="summary.mode === 'plain'"
+                    class="history-ocr-plain"
+                    :segments="summary.plainSegments"
+                  />
                   <template v-else>
-                    <span v-if="summary.longText" class="ocr-chip-main mono">{{
-                      summary.longText
-                    }}</span>
+                    <HistorySearchText
+                      v-if="summary.longText"
+                      class="ocr-chip-main mono"
+                      :segments="textSearch.splitText(summary.longText, 'long')"
+                    />
                     <span v-if="summary.code3" class="ocr-chip-meta mono">
-                      <small>3位</small>{{ summary.code3 }}
+                      <small>3位</small>
+                      <HistorySearchText :segments="textSearch.splitText(summary.code3, '3')" />
                     </span>
                     <span v-if="summary.code2" class="ocr-chip-meta mono">
-                      <small>2位</small>{{ summary.code2 }}
+                      <small>2位</small>
+                      <HistorySearchText :segments="textSearch.splitText(summary.code2, '2')" />
                     </span>
                     <span v-if="summary.serials.length" class="ocr-chip-serial mono">
-                      {{ summary.serials[0]
-                      }}<small v-if="summary.serials.length > 1"
-                        >×{{ summary.serials.length }}</small
-                      >
+                      <HistorySearchText :segments="textSearch.splitText(summary.displaySerial, '8')" />
+                      <small v-if="summary.serials.length > 1">×{{ summary.serials.length }}</small>
                     </span>
                     <span
                       v-for="missing in summary.missingLabels"
@@ -1801,14 +1810,13 @@ async function copyOcrText() {
             :aria-label="detailReadonlyView.isReviewed ? '人工最终结果' : 'OCR 识别结果'"
           >
             <div v-if="detailReadonlyView.plainOnly" class="history-readonly-plain">
-              <span
+              <HistorySearchText
                 v-for="(line, lineIndex) in detailReadonlyView.plainLines"
                 :key="lineIndex"
                 class="history-read-code mono"
                 :class="{ 'is-changed': detailReadonlyView.isReviewed }"
-              >
-                {{ line }}
-              </span>
+                :segments="textSearch.splitText(line, 'plain')"
+              />
             </div>
 
             <div
@@ -1830,15 +1838,14 @@ async function copyOcrText() {
                 <div class="history-slot-line">
                   <span class="history-slot-key mono">&gt;8</span>
                   <div class="history-read-line">
-                    <span
+                    <HistorySearchText
                       class="history-read-main mono"
                       :class="{
                         'is-changed': detailReadonlyView.longChanged,
                         'is-empty': !detailReadonlyView.longText,
                       }"
-                    >
-                      {{ detailReadonlyView.longText || '—' }}
-                    </span>
+                      :segments="textSearch.splitText(detailReadonlyView.longText || '—', 'long')"
+                    />
                     <span v-if="detailReadonlyView.longChanged" class="history-inline-old mono">
                       {{ detailReadonlyView.longOld || '原缺失' }}
                     </span>
@@ -1848,15 +1855,14 @@ async function copyOcrText() {
                 <div class="history-slot-line">
                   <span class="history-slot-key mono">3位</span>
                   <div class="history-read-line">
-                    <span
+                    <HistorySearchText
                       class="history-read-code mono"
                       :class="{
                         'is-changed': detailReadonlyView.code3Changed,
                         'is-empty': !detailReadonlyView.code3,
                       }"
-                    >
-                      {{ detailReadonlyView.code3 || '—' }}
-                    </span>
+                      :segments="textSearch.splitText(detailReadonlyView.code3 || '—', '3')"
+                    />
                     <span v-if="detailReadonlyView.code3Changed" class="history-inline-old mono">
                       {{ detailReadonlyView.code3Old || '原缺失' }}
                     </span>
@@ -1866,15 +1872,14 @@ async function copyOcrText() {
                 <div class="history-slot-line">
                   <span class="history-slot-key mono">2位</span>
                   <div class="history-read-line">
-                    <span
+                    <HistorySearchText
                       class="history-read-code mono"
                       :class="{
                         'is-changed': detailReadonlyView.code2Changed,
                         'is-empty': !detailReadonlyView.code2,
                       }"
-                    >
-                      {{ detailReadonlyView.code2 || '—' }}
-                    </span>
+                      :segments="textSearch.splitText(detailReadonlyView.code2 || '—', '2')"
+                    />
                     <span v-if="detailReadonlyView.code2Changed" class="history-inline-old mono">
                       {{ detailReadonlyView.code2Old || '原缺失' }}
                     </span>
@@ -1894,7 +1899,10 @@ async function copyOcrText() {
                       :key="index"
                       class="history-read-serial-cell mono"
                     >
-                      <span :class="{ 'is-changed': entry.changed }">{{ entry.text }}</span>
+                      <HistorySearchText
+                        :class="{ 'is-changed': entry.changed }"
+                        :segments="textSearch.splitText(entry.text, '8')"
+                      />
                       <span v-if="entry.changed" class="history-inline-old">{{
                         entry.oldText || '原缺失'
                       }}</span>

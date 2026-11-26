@@ -1,4 +1,5 @@
 import { effectiveLines, reviewStatus } from './format'
+import type { HistorySearch, TextSegment } from './historySearch'
 import { splitOcrSlots } from './ocrSlots'
 import type { CycleRecord, ReviewItem } from './types'
 
@@ -13,8 +14,10 @@ export interface RecordSummaryView {
   code3: string
   code2: string
   serials: string[]
+  displaySerial: string
   missingLabels: string[]
   plainText: string
+  plainSegments: TextSegment[]
   tooltip: string
 }
 
@@ -59,32 +62,62 @@ function getEffectiveItems(record: CycleRecord): OcrCategoryItem[] | null | unde
   return record.recognized_items
 }
 
+// 逐条匹配纯文本，再按列表摘要的两行、60 字符上限截取可见片段。
+function buildPlainPreview(lines: string[], search?: HistorySearch): TextSegment[] {
+  const previewLines = lines.slice(0, 2)
+  const truncated = lines.length > 2 || previewLines.join('；').length > 60
+  let remaining = truncated ? 59 : 60
+  const preview: TextSegment[] = []
+
+  for (const [index, line] of previewLines.entries()) {
+    // 两条文字之间的分隔符单独显示。
+    if (index && remaining > 0) {
+      preview.push({ text: '；', matched: false })
+      remaining -= 1
+    }
+
+    // 按完整条目匹配，只写入可见的原文。
+    const segments = search?.splitText(line, 'plain') ?? [{ text: line, matched: false }]
+    for (const segment of segments) {
+      if (!remaining) break
+      const text = segment.text.slice(0, remaining).replace(/\n/g, ' ')
+      preview.push({ text, matched: segment.matched })
+      remaining -= text.length
+    }
+  }
+
+  // 截短提示始终使用普通文字。
+  if (truncated) preview.push({ text: '…', matched: false })
+  return preview
+}
+
 /**
  * 将周期记录整理为历史表格单行结构化摘要。
  * Args:
  *   record: 当前周期记录。
+ *   search: 已提交的文字搜索条件。
  * Returns:
  *   RecordSummaryView // 空状态、分槽胶囊结构或纯文本回退摘要
  */
-export function buildRecordSummary(record: CycleRecord): RecordSummaryView {
+export function buildRecordSummary(record: CycleRecord, search?: HistorySearch): RecordSummaryView {
   const lines = effectiveLines(record)
-  const tooltip = lines.join('\n')
   const items = getEffectiveItems(record)
   const hasCategorizedItems = Boolean(items && items.some((item) => item.category && item.text.trim()))
 
-  // 没有最终文字时返回空摘要。
-  if (!lines.length && !hasCategorizedItems) {
-    return {
-      mode: 'empty',
-      longText: '',
-      code3: '',
-      code2: '',
-      serials: [],
-      missingLabels: [],
-      plainText: '--',
-      tooltip,
-    }
+  // 准备空摘要和悬停时显示的完整原文。
+  const summary: RecordSummaryView = {
+    mode: 'empty',
+    longText: '',
+    code3: '',
+    code2: '',
+    serials: [],
+    displaySerial: '',
+    missingLabels: [],
+    plainText: '--',
+    plainSegments: [],
+    tooltip: lines.join('\n'),
   }
+  if (!lines.length && !hasCategorizedItems) return summary
 
   // 存在结构化类别，或全部文本满足标准位数规则时使用分槽摘要。
   const canUseSlotView = hasCategorizedItems || lines.every((line) => isStandardSlotText(line))
@@ -98,32 +131,22 @@ export function buildRecordSummary(record: CycleRecord): RecordSummaryView {
       if (!slots.code2) missingLabels.push('缺2位')
     }
     return {
+      ...summary,
+      ...slots,
       mode: 'slots',
-      longText: slots.longText,
-      code3: slots.code3,
-      code2: slots.code2,
-      serials: slots.serials,
+      displaySerial: search?.selectSerial(slots.serials) ?? slots.serials[0] ?? '',
       missingLabels: missingLabels.slice(0, 2),
       plainText: '',
-      tooltip,
     }
   }
 
-  // 非标准纯文本沿用双行摘要拼接并控制最大宽度。
-  const joined = lines
-    .slice(0, 2)
-    .map((line) => line.replace(/\n/g, ' '))
-    .join('；')
-  const plainText = lines.length > 2 || joined.length > 60 ? `${joined.slice(0, 59)}…` : joined
+  // 用逐行匹配后的片段组成纯文本摘要。
+  const plainSegments = buildPlainPreview(lines, search)
   return {
+    ...summary,
     mode: 'plain',
-    longText: '',
-    code3: '',
-    code2: '',
-    serials: [],
-    missingLabels: [],
-    plainText,
-    tooltip,
+    plainText: plainSegments.map((segment) => segment.text).join(''),
+    plainSegments,
   }
 }
 

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { createHistorySearch } from './historySearch'
 import { buildDetailOcrGroups, buildRecordSummary, getMachineToneIndex } from './historySummary'
 import type { CycleRecord } from './types'
 
@@ -147,5 +148,168 @@ describe('historySummary 历史摘要与详情分槽', () => {
     expect(tone).toBeGreaterThanOrEqual(0)
     expect(tone).toBeLessThan(4)
     expect(getMachineToneIndex('1')).toBe(tone)
+  })
+})
+
+describe('历史文字搜索', () => {
+  const textFilters = {
+    text_query: '',
+    text_length: '',
+    text_match_mode: 'contains',
+    additional_text_conditions: [],
+  }
+  const serials = ['4226152E', '4226153E', '4226154e', '9926154E']
+
+  it.each([
+    [
+      '115211',
+      '11',
+      '',
+      [
+        ['11', true],
+        ['52', false],
+        ['11', true],
+      ],
+    ],
+    [
+      'A1111B',
+      '111',
+      '',
+      [
+        ['A', false],
+        ['1111', true],
+        ['B', false],
+      ],
+    ],
+    [
+      '4226154e',
+      '2615',
+      '154E',
+      [
+        ['42', false],
+        ['26154e', true],
+      ],
+    ],
+    [
+      'ßa1B2尾',
+      'b2',
+      'A1',
+      [
+        ['ß', false],
+        ['a1B2', true],
+        ['尾', false],
+      ],
+    ],
+  ] as const)('切分 %s 中的重复、重叠或相邻命中', (text, main, additional, expected) => {
+    const search = createHistorySearch({
+      ...textFilters,
+      text_query: main,
+      additional_text_conditions: [{ length: '8', text: additional }],
+    })
+    expect(search.splitText(text, '8').map((part) => [part.text, part.matched])).toEqual(expected)
+  })
+
+  it('不限位数的主条件作用于所有类别，限定位数的主条件和追加条件只作用于本类别', () => {
+    const global = createHistorySearch({ ...textFilters, text_query: 'a' })
+    const scoped = createHistorySearch({
+      ...textFilters,
+      text_length: '3',
+      text_query: 'a',
+      additional_text_conditions: [{ length: '2', text: 'b' }],
+    })
+    for (const category of ['long', '8', '3', '2', 'plain'] as const) {
+      expect(global.splitText('AB', category)).toEqual([
+        { text: 'A', matched: true },
+        { text: 'B', matched: false },
+      ])
+      const matches = scoped.splitText('AB', category).filter((part) => part.matched)
+      const expected = { long: [], '8': [], '3': ['A'], '2': ['B'], plain: [] }
+      expect(matches.map((part) => part.text)).toEqual(expected[category])
+    }
+  })
+
+  it('优先选择首个命中 8 位专属条件的编号，保留原序和完整提示', () => {
+    const record = createRecord({ recognized_lines: serials, recognized_items: undefined })
+    const main = { ...textFilters, text_query: '2615' }
+    const search = createHistorySearch({
+      ...main,
+      additional_text_conditions: [{ length: '8', text: '154E' }],
+    })
+    expect(buildRecordSummary(record, search)).toMatchObject({
+      displaySerial: '4226154e',
+      serials,
+      tooltip: serials.join('\n'),
+    })
+    expect(createHistorySearch({ ...main, text_query: '154e' }).selectSerial(serials)).toBe(
+      serials[2],
+    )
+    expect(
+      createHistorySearch({ ...main, text_length: '8', text_query: '154e' }).selectSerial(serials),
+    ).toBe(serials[2])
+  })
+
+  it('空条件、其他类别和未命中的 8 位专属条件都保留第一条编号', () => {
+    const lengthOnly = createHistorySearch({
+      ...textFilters,
+      text_length: '3',
+      additional_text_conditions: [{ length: '8', text: '' }],
+    })
+    expect(lengthOnly.splitText('123', '3')).toEqual([{ text: '123', matched: false }])
+    expect(lengthOnly.splitText('', '8')).toEqual([{ text: '', matched: false }])
+    expect(lengthOnly.selectSerial(serials)).toBe(serials[0])
+
+    const other = createHistorySearch({ ...textFilters, text_query: '154', text_length: 'long' })
+    expect(other.selectSerial(serials)).toBe(serials[0])
+    const noSerialHit = createHistorySearch({
+      ...textFilters,
+      text_query: '154',
+      additional_text_conditions: [{ length: '8', text: '999' }],
+    })
+    expect(noSerialHit.selectSerial(serials)).toBe(serials[0])
+  })
+
+  it('精确匹配按整条选编号和切片，保留生效文字的大小写', () => {
+    const search = createHistorySearch({
+      ...textFilters,
+      text_match_mode: 'exact',
+      text_query: '4226154E',
+    })
+    expect(search.selectSerial(serials)).toBe(serials[2])
+    expect(search.splitText(serials[2], '8')).toEqual([{ text: '4226154e', matched: true }])
+    expect(search.splitText('X4226154E', 'long')).toEqual([{ text: 'X4226154E', matched: false }])
+
+    const partial = createHistorySearch({
+      ...textFilters,
+      text_match_mode: 'exact',
+      text_query: '154E',
+    })
+    expect(partial.selectSerial(serials)).toBe(serials[0])
+    expect(partial.splitText(serials[2], '8')).toEqual([{ text: serials[2], matched: false }])
+
+    // 人工保存的短编号按所属类别进行整条匹配。
+    const scoped = createHistorySearch({
+      ...textFilters,
+      text_match_mode: 'exact',
+      additional_text_conditions: [{ length: '8', text: '154e' }],
+    })
+    expect(scoped.selectSerial([...serials, '154E'])).toBe('154E')
+    expect(scoped.splitText('154E', '8')).toEqual([{ text: '154E', matched: true }])
+  })
+
+  it('纯文本先匹配完整条目，再按摘要长度截取命中部分', () => {
+    const prefix = 'X'.repeat(55)
+    const lines = [`${prefix}aBcDeF`, '备注文字']
+    const record = createRecord({ recognized_items: undefined, recognized_lines: lines })
+    const search = createHistorySearch({ ...textFilters, text_query: 'abcdef' })
+    expect(buildRecordSummary(record, search)).toMatchObject({
+      mode: 'plain',
+      plainText: `${prefix}aBcD…`,
+      plainSegments: [
+        { text: prefix, matched: false },
+        { text: 'aBcD', matched: true },
+        { text: '…', matched: false },
+      ],
+      tooltip: lines.join('\n'),
+    })
   })
 })
