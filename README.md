@@ -24,7 +24,7 @@ npm.cmd --prefix desktop ci
 
 - 桌面程序会启动本机后端。开发版默认使用 [config/config.yaml](config/config.yaml)，安装版的应用配置目录需要已有 `config.yaml`。可通过环境变量 `BELTVISION_CONFIG_DIR` 指定含该文件的绝对目录。业务库和证据目录的相对路径以 YAML 所在目录为准，仓库配置分别为 `../database/beltvision.sqlite3` 和 `../evidence`。开发版日志在 `log/`，周期时序日志在 `runtime/cycle-timing.log`。
 - 现场先在 YAML 中核对海康 MVS SDK 路径、Modbus 串口和机器 ID 对应的 DI 通道，再在“机器管理”配置并启用机器，填写实际相机序列号、单机 ROI 和固定帧率。未配置 `modbus_baudrate` 时使用 `115200`，仍使用 `9600` 的 IO 模块需在 YAML 中明确填写。
-- 各机台的“频率摄像头标识”不可重复。频率相机画面默认配置为 640×480、10 FPS。可在机器管理的新增或编辑弹窗设置频率相机 ROI 和手动曝光，对应 API 字段为 `frequency_roi_x`、`frequency_roi_y`、`frequency_roi_width`、`frequency_roi_height` 和 `frequency_exposure`。新机台和旧库补列采用 YAML 中的 `frequency.default_roi` 和 `frequency.default_exposure`，默认 ROI 覆盖全幅。
+- 各机台的“频率相机”不可重复。频率相机画面默认配置为 640×480、10 FPS。可在机器管理的新增或编辑弹窗设置频率相机 ROI 和手动曝光，对应 API 字段为 `frequency_roi_x`、`frequency_roi_y`、`frequency_roi_width`、`frequency_roi_height` 和 `frequency_exposure`。新机台和旧库补列采用 YAML 中的 `frequency.default_roi` 和 `frequency.default_exposure`，默认 ROI 覆盖全幅。
 - `frequency.template_directory` 预留给张力仪实拍数字模板，每张只保留一个数字，按 `0.png` 至 `9.png` 命名，也支持 `.jpg`、`.jpeg`。目录相对路径以 YAML 所在目录为准，仓库配置为 `config/frequency_templates/`。监测启动会检查十个模板文件。模板齐全后，当前版本仍会在频率摄像头取流占位处拦截启动并提示等待硬件接入。在“系统配置 → 频率采集”可编辑有效频率范围、START 忽略时长、CLOSE 短尾窗、相机画面尺寸和帧率、默认 ROI 和曝光，以及数字模板目录。模板目录按填写的路径保存。
 - 在“系统配置 → 月度归档”设置自动归档开关、每日时间和保留整月数。默认启用，每天本地时间 `03:00` 检查，主库保留当前月及之前 3 个完整自然月。保存后下次检查即生效。归档目录在 `config.yaml` 的 `archive.archive_directory` 中设置，默认 `../archive`，相对配置目录解析，须与证据目录各自独立。
 - 监测停止时可点击“立即归档”。到点时监测正在运行会跳过当次检查，错过定时时间后开机，可在启动监测的提示框选择“立即归档”或“跳过”。选择归档会进入配置页显示执行结果，完成后由操作员启动监测。

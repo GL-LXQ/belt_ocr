@@ -25,8 +25,8 @@ from src.repo.machine_repo import MachineRepo
 
 _DUPLICATE_FIELD_MESSAGES = {
     "machine_name": "机器名称已存在，请修改。",
-    "camera_serial": "相机序列号已被其他机器使用。",
-    "frequency_meter_serial": "频率相机标识已被其他机器使用。",
+    "camera_serial": "皮带相机序列号已被其他机器使用。",
+    "frequency_meter_serial": "频率相机已被其他机器使用。",
 }
 
 
@@ -143,11 +143,11 @@ class MachineService:
         camera_serial = camera_serial.strip()
         frequency_meter_serial = frequency_meter_serial.strip()
 
-        # 按名称、海康相机、频率相机顺序定位第一个空字段。
+        # 按名称、皮带相机、频率相机顺序定位第一个空字段。
         for field_name, field_value, field_title in (
             ("machine_name", machine_name, "机器名称"),
-            ("camera_serial", camera_serial, "相机序列号"),
-            ("frequency_meter_serial", frequency_meter_serial, "频率相机标识"),
+            ("camera_serial", camera_serial, "皮带相机序列号"),
+            ("frequency_meter_serial", frequency_meter_serial, "频率相机"),
         ):
             if not field_value:
                 raise ValidationError(f"请填写{field_title}。", field=field_name)

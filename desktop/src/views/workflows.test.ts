@@ -974,8 +974,8 @@ describe('机器页面工作流', () => {
     expect(wrapper.findAll('th').map((column) => column.text())).toEqual([
       'ID',
       '机器名称',
-      '相机序列号',
-      '频率摄像头标识',
+      '皮带相机序列号',
+      '频率相机',
       '皮带相机 ROI',
       '固定帧率',
       '更新时间',

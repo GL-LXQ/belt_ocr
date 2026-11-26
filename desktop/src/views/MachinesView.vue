@@ -235,8 +235,8 @@ async function saveMachine() {
   const currentDraft = draft.value!
   const identityFields = [
     ['machine_name', '机器名称'],
-    ['camera_serial', '相机序列号'],
-    ['frequency_meter_serial', '频率摄像头标识'],
+    ['camera_serial', '皮带相机序列号'],
+    ['frequency_meter_serial', '频率相机'],
   ] as const
   for (const [field, label] of identityFields) {
     if (!currentDraft[field].trim()) return showFieldError(field, `请填写${label}。`)
@@ -391,7 +391,7 @@ onActivated(() => {
       :error="error"
       :empty="Boolean(data && !data.machines.length)"
       title="开始连接你的设备"
-      description="添加机器名称、相机序列号与频率摄像头标识。"
+      description="添加机器名称、皮带相机序列号与频率相机。"
       @retry="load"
     />
     <section
@@ -407,13 +407,13 @@ onActivated(() => {
         <ElTableColumn prop="machine_name" label="机器名称" min-width="150" show-overflow-tooltip />
         <ElTableColumn
           prop="camera_serial"
-          label="相机序列号"
+          label="皮带相机序列号"
           min-width="160"
           show-overflow-tooltip
         />
         <ElTableColumn
           prop="frequency_meter_serial"
-          label="频率摄像头标识"
+          label="频率相机"
           min-width="160"
           show-overflow-tooltip
         />
@@ -558,7 +558,7 @@ onActivated(() => {
           />
         </ElFormItem>
         <ElFormItem
-          label="相机序列号"
+          label="皮带相机序列号"
           for="machine-camera_serial"
           required
           :error="errorField === 'camera_serial' ? formError : ''"
@@ -569,7 +569,7 @@ onActivated(() => {
             required
             maxlength="200"
             autocomplete="off"
-            aria-label="相机序列号"
+            aria-label="皮带相机序列号"
             :aria-invalid="errorField === 'camera_serial'"
           />
         </ElFormItem>
@@ -620,7 +620,7 @@ onActivated(() => {
           </ElInput>
         </ElFormItem>
         <ElFormItem
-          label="频率摄像头标识"
+          label="频率相机"
           for="machine-frequency_meter_serial"
           required
           :error="errorField === 'frequency_meter_serial' ? formError : ''"
@@ -631,7 +631,7 @@ onActivated(() => {
             required
             maxlength="200"
             autocomplete="off"
-            aria-label="频率摄像头标识"
+            aria-label="频率相机"
             :aria-invalid="errorField === 'frequency_meter_serial'"
           />
         </ElFormItem>
