@@ -36,6 +36,8 @@ const machines: Machine[] = [1, 2].map((id) => ({
   roi_y: 436,
   roi_width: 1280,
   roi_height: 192,
+  motion_roi_top: 465,
+  motion_roi_bottom: 580,
 }))
 let wrapper: VueWrapper | undefined
 
@@ -60,6 +62,8 @@ beforeEach(() => {
         roi_y: 436,
         roi_width: 1280,
         roi_height: 192,
+        motion_roi_top: 465,
+        motion_roi_bottom: 580,
         frequency_roi_x: 0,
         frequency_roi_y: 0,
         frequency_roi_width: 640,

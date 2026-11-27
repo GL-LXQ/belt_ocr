@@ -100,6 +100,8 @@ def test_fps_save_uses_monitoring_guard(machine_api, machine_service, status):
         "roi_y": 20,
         "roi_width": 640,
         "roi_height": 400,
+        "motion_roi_top": 64,
+        "motion_roi_bottom": 120,
         "capture_fps": 15.5,
     }
     with TestClient(application) as client:
@@ -137,6 +139,8 @@ def test_machine_api_saves_identity_roi_and_fixed_fps_together(machine_api, meth
         "roi_y": 48,
         "roi_width": 640,
         "roi_height": 160,
+        "motion_roi_top": 64,
+        "motion_roi_bottom": 120,
         "capture_fps": 15.5,
     }
     with TestClient(application) as client:
@@ -163,6 +167,8 @@ def test_invalid_fps_preserves_machine_and_roi(machine_api, machine_service, met
         "roi_y": 48,
         "roi_width": 640,
         "roi_height": 160,
+        "motion_roi_top": 64,
+        "motion_roi_bottom": 120,
         "capture_fps": capture_fps,
     }
     with TestClient(application) as client:
@@ -208,6 +214,10 @@ def test_fps_database_failure_rolls_back_machine_fields_and_roi(machine_service,
             "roi_y": 16,
             "roi_width": 800,
             "roi_height": 200,
+        },
+        "motion_settings": {
+            "motion_roi_top": 20,
+            "motion_roi_bottom": 84,
         },
         "capture_fps": 25,
     }

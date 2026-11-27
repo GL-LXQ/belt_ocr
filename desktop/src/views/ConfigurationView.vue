@@ -28,7 +28,6 @@ import type { Configuration, Machine } from '../lib/types'
 import { runtime } from '../composables/useRuntime'
 import StatePanel from '../components/StatePanel.vue'
 
-
 interface ConfigField {
   key: string
   label: string
@@ -44,7 +43,8 @@ interface ConfigField {
 }
 
 interface ConfigSubsection {
-  switchField: ConfigField
+  title: string
+  switchKey?: string
   fields: ConfigField[]
 }
 
@@ -110,18 +110,13 @@ const cameraSection: ConfigSectionDefinition = {
     },
   ],
   subsection: {
-    switchField: {
-      key: 'displacement_filter.enabled',
-      label: '横向位移去重',
-      type: 'switch',
-    },
+    title: '横向位移去重',
     fields: [
       {
         key: 'displacement_filter.min_shift_px',
         label: '最小横向位移',
         unit: 'px',
         minimum: 0,
-        enabledBy: 'displacement_filter.enabled',
         type: 'number',
       },
       {
@@ -129,25 +124,6 @@ const cameraSection: ConfigSectionDefinition = {
         label: '相位响应门槛',
         minimum: 0,
         maximum: 1,
-        enabledBy: 'displacement_filter.enabled',
-        type: 'number',
-      },
-      {
-        key: 'displacement_filter.motion_roi_top',
-        label: '位移条带上沿',
-        unit: 'px',
-        step: 1,
-        minimum: 0,
-        enabledBy: 'displacement_filter.enabled',
-        type: 'number',
-      },
-      {
-        key: 'displacement_filter.motion_roi_bottom',
-        label: '位移条带下沿',
-        unit: 'px',
-        step: 1,
-        minimum: 1,
-        enabledBy: 'displacement_filter.enabled',
         type: 'number',
       },
     ],
@@ -188,7 +164,8 @@ const recognitionSection: ConfigSectionDefinition = {
     },
   ],
   subsection: {
-    switchField: { key: 'diagnostics.enabled', label: '周期调试报告', type: 'switch' },
+    title: '周期调试报告',
+    switchKey: 'diagnostics.enabled',
     fields: [
       {
         key: 'diagnostics.max_cycles',
@@ -282,12 +259,9 @@ const standardSections = [cameraSection, recognitionSection]
 
 // 提取分区定义中的所有配置键，供目录修改指示与草稿白名单复用。
 function collectSectionKeys(section: ConfigSectionDefinition): string[] {
-  return [
-    ...section.fields.map((field) => field.key),
-    ...(section.subsection
-      ? [section.subsection.switchField.key, ...section.subsection.fields.map((field) => field.key)]
-      : []),
-  ]
+  const keys = section.fields.map((field) => field.key)
+  if (section.subsection?.switchKey) keys.push(section.subsection.switchKey)
+  return keys.concat(section.subsection?.fields.map((field) => field.key) ?? [])
 }
 
 const navGroups: NavGroupDefinition[] = [
@@ -532,7 +506,7 @@ function isInvalidField(fieldKey: string): boolean {
 
 /** 判断子面板是否因主开关关闭而进入弱化显示。 */
 function isSubsectionInactive(subsection: ConfigSubsection): boolean {
-  if (draft.value[subsection.switchField.key] !== false) return false
+  if (!subsection.switchKey || draft.value[subsection.switchKey] !== false) return false
   return !subsection.fields.some((field) => isInvalidField(field.key))
 }
 
@@ -1057,7 +1031,7 @@ onActivated(() => {
                 </ElFormItem>
               </div>
 
-              <!-- 开关主导的嵌入式联动子面板。 -->
+              <!-- 显示分组标题及该组可用的配置项。 -->
               <div
                 v-if="section.subsection"
                 class="configuration-subsection"
@@ -1065,14 +1039,15 @@ onActivated(() => {
               >
                 <div class="configuration-subsection-head">
                   <ElFormItem
+                    v-if="section.subsection.switchKey"
                     class="subpanel-switch-item"
-                    :label="section.subsection.switchField.label"
-                    :for="section.subsection.switchField.key"
-                    :error="getFieldError(section.subsection.switchField.key)"
+                    :label="section.subsection.title"
+                    :for="section.subsection.switchKey"
+                    :error="getFieldError(section.subsection.switchKey)"
                   >
                     <div class="switch-control-row">
                       <ElButton
-                        v-if="section.subsection.switchField.key === 'diagnostics.enabled'"
+                        v-if="section.subsection.switchKey === 'diagnostics.enabled'"
                         class="debug-report-link"
                         link
                         type="primary"
@@ -1083,20 +1058,18 @@ onActivated(() => {
                         打开报告<ElIcon class="debug-report-icon"><TopRight /></ElIcon>
                       </ElButton>
                       <ElSwitch
-                        :id="section.subsection.switchField.key"
-                        :model-value="draft[section.subsection.switchField.key] === true"
-                        :aria-label="section.subsection.switchField.label"
-                        :aria-invalid="fieldError === section.subsection.switchField.key"
-                        @update:model-value="
-                          updateSwitch(section.subsection.switchField.key, $event)
-                        "
+                        :id="section.subsection.switchKey"
+                        :model-value="draft[section.subsection.switchKey] === true"
+                        :aria-label="section.subsection.title"
+                        :aria-invalid="fieldError === section.subsection.switchKey"
+                        @update:model-value="updateSwitch(section.subsection.switchKey, $event)"
                       />
                     </div>
                   </ElFormItem>
+                  <strong v-else>{{ section.subsection.title }}</strong>
                   <p
                     v-if="
-                      section.subsection.switchField.key === 'diagnostics.enabled' &&
-                      debugReportError
+                      section.subsection.switchKey === 'diagnostics.enabled' && debugReportError
                     "
                     class="debug-report-error"
                     role="alert"

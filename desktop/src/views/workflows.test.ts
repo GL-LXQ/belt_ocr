@@ -191,6 +191,8 @@ const machine: Machine = {
   roi_y: 436,
   roi_width: 1280,
   roi_height: 192,
+  motion_roi_top: 465,
+  motion_roi_bottom: 580,
   enabled: true,
   remark: '生产线 A',
 }
@@ -259,6 +261,8 @@ beforeEach(() => {
             roi_y: 436,
             roi_width: 1280,
             roi_height: 192,
+            motion_roi_top: 465,
+            motion_roi_bottom: 580,
             frequency_roi_x: 0,
             frequency_roi_y: 0,
             frequency_roi_width: 640,
@@ -856,6 +860,7 @@ describe('机器页面工作流', () => {
     // 保留尚未提交的机器名称草稿。
     await getButton(wrapper, '编辑').trigger('click')
     await wrapper.get('input:not([type="checkbox"])').setValue('尚未保存的名称')
+    await wrapper.get('#machine-motion_roi_top').setValue('510')
     await wrapper.get('#machine-frequency_exposure').setValue('-8')
     await getButton(wrapper, '稍后继续').trigger('click')
 
@@ -892,6 +897,7 @@ describe('机器页面工作流', () => {
       remark: machine.remark,
     })
     expect(wrapper.get('.machine-enabled-trigger').text()).toBe('未启用')
+    expect(savedMachine.motion_roi_top).toBe(machine.motion_roi_top)
 
     // 再次编辑保留其他草稿内容，启用字段跟随已保存状态。
     await getButton(wrapper, '编辑').trigger('click')
@@ -899,6 +905,7 @@ describe('机器页面工作流', () => {
       '尚未保存的名称',
     )
     expect((wrapper.get('input[type="checkbox"]').element as HTMLInputElement).checked).toBe(false)
+    expect(wrapper.get<HTMLInputElement>('#machine-motion_roi_top').element.value).toBe('510')
     expect(wrapper.get<HTMLInputElement>('#machine-frequency_exposure').element.value).toBe('-8')
     await getButton(wrapper, '稍后继续').trigger('click')
     await wrapper.get('.machine-enabled-trigger').trigger('keydown', { key: 'ArrowDown' })
@@ -1099,6 +1106,8 @@ describe('机器页面工作流', () => {
       roi_y: 436,
       roi_width: 1280,
       roi_height: 192,
+      motion_roi_top: 465,
+      motion_roi_bottom: 580,
       frequency_roi_x: 0,
       frequency_roi_y: 0,
       frequency_roi_width: 640,

@@ -1,16 +1,22 @@
 """处理机器查询、配置校验及保存。"""
 
+from dataclasses import replace
 from pathlib import Path
 
 from pydantic import ValidationError as PydanticValidationError
 
 from src.capture_fps import validate_capture_fps
 from src.config_util import (
+    AppConfig,
     FREQUENCY_ROI_FIELDS,
+    MOTION_BAND_FIELDS,
+    MachineConfig,
     load_default_camera_region,
+    load_default_motion_band,
     load_frequency_camera_defaults,
     validate_frequency_exposure,
     validate_frequency_region,
+    validate_motion_band,
 )
 from src.exceptions import (
     ConfigurationValidationError,
@@ -56,7 +62,7 @@ class MachineService:
             无外部参数。
 
         Returns:
-            海康相机区域、频率相机 ROI 和手动曝光的默认值。
+            皮带相机区域、位移条带、频率相机 ROI 和手动曝光的默认值。
         """
         # 读取两台相机的新建默认值。
         camera_region = self.read_default_camera_region()
@@ -68,6 +74,7 @@ class MachineService:
             "roi_y": camera_region[1],
             "roi_width": camera_region[2],
             "roi_height": camera_region[3],
+            **dict(zip(MOTION_BAND_FIELDS, self.read_default_motion_band())),
             **dict(zip(FREQUENCY_ROI_FIELDS, frequency_region)),
             "frequency_exposure": frequency_exposure,
         }
@@ -80,6 +87,13 @@ class MachineService:
             raise ValidationError("无法读取新建机器默认 ROI，请检查配置文件及访问权限。") from error
         except (ValueError, TypeError, AttributeError) as error:
             raise ValidationError(f"新建机器默认 ROI 配置无效：{error}") from error
+
+    def read_default_motion_band(self) -> tuple[int, int]:
+        """从当前配置读取新建机器的默认位移条带。"""
+        try:
+            return load_default_motion_band(self.configuration_directory)
+        except (OSError, ValueError) as error:
+            raise ValidationError(f"新建机器默认位移条带配置无效：{error}") from error
 
     def read_frequency_camera_defaults(self) -> tuple[tuple[int, int], tuple[int, int, int, int], float]:
         """从当前配置读取频率相机的画面尺寸和默认设置。"""
@@ -167,6 +181,7 @@ class MachineService:
         remark: str | None = None,
         *,
         roi_settings: dict | None = None,
+        motion_settings: dict | None = None,
         capture_fps: float | None = None,
         frequency_settings: dict[str, int | float | None] | None = None,
     ) -> dict[str, int]:
@@ -179,6 +194,7 @@ class MachineService:
             enabled: 是否启用，默认启用。
             remark: 机器备注，无备注时为 None。
             roi_settings: 完整区域；省略时读取当前 YAML 默认值。
+            motion_settings: 提交的条带行号，缺省行号取自当前 YAML。
             capture_fps: 单机固定帧率；省略时保持未配置状态。
             frequency_settings: 频率相机 ROI 和曝光的提交值；缺省字段使用当前默认值。
 
@@ -199,6 +215,22 @@ class MachineService:
         camera_region = (
             self.read_default_camera_region() if roi_settings is None else self.prepare_machine_roi(roi_settings)
         )
+
+        # 用当前 YAML 默认值补齐未提交的条带行号。
+        motion_options = motion_settings or {}
+        if any(name not in motion_options for name in MOTION_BAND_FIELDS):
+            motion_options = dict(zip(MOTION_BAND_FIELDS, self.read_default_motion_band())) | motion_options
+
+        # 按本机采集区域校验新条带。
+        try:
+            motion_band = validate_motion_band(
+                motion_options["motion_roi_top"],
+                motion_options["motion_roi_bottom"],
+                camera_region[1],
+                camera_region[3],
+            )
+        except ConfigurationValidationError as error:
+            raise ValidationError(str(error), field=error.field) from error
 
         # 在写入机器前校验固定帧率。
         normalized_fps = None if capture_fps is None else self.prepare_capture_fps(capture_fps)
@@ -229,6 +261,7 @@ class MachineService:
             enabled,
             remark,
             camera_region=camera_region,
+            motion_band=motion_band,
             capture_fps=normalized_fps,
             frequency_region=frequency_region,
             frequency_exposure=frequency_exposure,
@@ -249,6 +282,7 @@ class MachineService:
         remark: str | None = None,
         *,
         roi_settings: dict | None = None,
+        motion_settings: dict | None = None,
         capture_fps: float | None = None,
         frequency_settings: dict[str, int | float | None] | None = None,
     ) -> dict[str, int]:
@@ -262,6 +296,7 @@ class MachineService:
             enabled: 是否启用。
             remark: 机器备注，无备注时为 None。
             roi_settings: 完整区域；省略时保留该机器已有值。
+            motion_settings: 本次提交的条带行号；省略时保留数据库中的条带。
             capture_fps: 单机固定帧率；省略时保留该机器已有值。
             frequency_settings: 要更新的频率相机字段；未提交的字段保持原值。
 
@@ -284,8 +319,13 @@ class MachineService:
         # 在更新任何机器字段前校验固定帧率。
         normalized_fps = None if capture_fps is None else self.prepare_capture_fps(capture_fps)
 
-        # 使用已有 ROI 校验本次提交的频率相机字段。
-        frequency_updates = self.prepare_frequency_updates(machine_id, frequency_settings or {})
+        # 用同一份数据库原值校验两台相机的区域更新。
+        motion_band, frequency_updates = self.prepare_camera_updates(
+            machine_id,
+            camera_region,
+            motion_settings or {},
+            frequency_settings or {},
+        )
 
         # 检查其他机器是否使用相同字段值。
         duplicate_field = self.machine_repo.find_duplicate_field(
@@ -306,6 +346,7 @@ class MachineService:
             enabled,
             remark,
             camera_region=camera_region,
+            motion_band=motion_band,
             capture_fps=normalized_fps,
             frequency_settings=frequency_updates,
         )
@@ -319,37 +360,62 @@ class MachineService:
             "machine_id": machine_id,
         }
 
-    def prepare_frequency_updates(
+    def prepare_camera_updates(
         self,
         machine_id: int,
-        settings: dict[str, int | float | None],
-    ) -> dict[str, int | float]:
-        """结合数据库值校验频率相机的部分更新。
+        camera_region: tuple[int, int, int, int] | None,
+        motion_settings: dict,
+        frequency_settings: dict,
+    ) -> tuple[tuple[int, int] | None, dict]:
+        """结合本机已有区域，校验要更新的位移条带和频率相机设置。
 
         Args:
             machine_id: 要修改的机器编号。
-            settings: 这次请求提交的频率相机字段。
+            camera_region: 已校验的皮带相机 ROI，省略时保留原区域。
+            motion_settings: 本次提交的条带行号。
+            frequency_settings: 本次提交的频率相机字段。
 
         Returns:
-            可直接写入数据库的频率相机字段。
+            要写入的条带及频率相机字段。仅修改 ROI 时也校验现有条带。
         """
-        # 仅为提交的 ROI 字段读取机台原值和配置尺寸。
-        region_updates = {name: settings[name] for name in FREQUENCY_ROI_FIELDS if name in settings}
-        if region_updates:
-            current_region = self.machine_repo.get_frequency_region(machine_id)
-            if current_region is None:
+        # 只为涉及区域的编辑读取数据库原值。
+        frequency_updates = {
+            name: frequency_settings[name] for name in FREQUENCY_ROI_FIELDS if name in frequency_settings
+        }
+        if camera_region is not None or motion_settings or frequency_updates:
+            saved = self.machine_repo.get_camera_regions(machine_id)
+            if saved is None:
                 raise NotFoundError("机器不存在或已删除。")
-            camera_size, *_ = self.read_frequency_camera_defaults()
 
-        # 校验合并后的 ROI 和本次提交的曝光。
+        # 按新的采集范围校验条带，省略的行号沿用本机原值。
+        motion_band = None
         try:
-            if region_updates:
-                validate_frequency_region(current_region | region_updates, camera_size, set(region_updates))
-            if "frequency_exposure" in settings:
-                region_updates["frequency_exposure"] = validate_frequency_exposure(settings["frequency_exposure"])
+            if camera_region is not None or motion_settings:
+                region = saved | motion_settings
+                roi_y = camera_region[1] if camera_region is not None else saved["roi_y"]
+                roi_height = camera_region[3] if camera_region is not None else saved["roi_height"]
+                motion_band = validate_motion_band(
+                    region["motion_roi_top"],
+                    region["motion_roi_bottom"],
+                    roi_y,
+                    roi_height,
+                )
+
+            # 按配置的频率画面尺寸校验更新后的 ROI。
+            if frequency_updates:
+                camera_size, *_ = self.read_frequency_camera_defaults()
+                validate_frequency_region(saved | frequency_updates, camera_size, set(frequency_updates))
+
+            # 校验本次提交的手动曝光。
+            if "frequency_exposure" in frequency_settings:
+                exposure = frequency_settings["frequency_exposure"]
+                frequency_updates["frequency_exposure"] = validate_frequency_exposure(exposure)
         except ConfigurationValidationError as error:
             raise ValidationError(str(error), field=error.field) from error
-        return region_updates
+        return (
+            motion_band if motion_settings else None,
+            frequency_updates,
+        )
 
     def delete_machine(self, machine_id: int) -> None:
         """软删除指定机器。
@@ -362,6 +428,49 @@ class MachineService:
                 None  # 机器已标记删除，列表不再读取该记录
         """
         self.machine_repo.soft_delete(machine_id)
+
+    @staticmethod
+    def build_machine_config(machine: dict, config: AppConfig) -> MachineConfig:
+        """将已启用机器的数据库设置与公共相机参数合并为运行快照。
+
+        Args:
+            machine: 当前机器的完整数据库记录。
+            config: 本次监测或模拟使用的公共参数。
+
+        Returns:
+            含本机 ROI、位移条带与固定帧率的快照。
+        """
+        # 在创建采集资源前检查本机条带，错误中保留机器身份。
+        try:
+            top, bottom = validate_motion_band(
+                machine["motion_roi_top"],
+                machine["motion_roi_bottom"],
+                machine["roi_y"],
+                machine["roi_height"],
+            )
+        except ConfigurationValidationError as error:
+            raise MachineServiceError(f"机器 {machine['machine_name']}（{machine['id']}）的位移条带无效：{error}") from error
+
+        # 位移门槛取自公共配置，条带取自当前机器。
+        displacement_filter = replace(config.displacement_filter, motion_roi_top=top, motion_roi_bottom=bottom)
+        return MachineConfig(
+            machine_id=str(machine["id"]),
+            machine_name=machine["machine_name"],
+            camera_serial=machine["camera_serial"],
+            frequency_meter_serial=machine["frequency_meter_serial"],
+            camera_region=(machine["roi_x"], machine["roi_y"], machine["roi_width"], machine["roi_height"]),
+            displacement_filter=displacement_filter,
+            capture_fps=MachineService.get_machine_capture_fps(machine),
+            camera_pixel_format=config.camera_pixel_format,
+            camera_exposure_time_us=config.camera_exposure_time_us,
+            camera_gain=config.camera_gain,
+            camera_line_selector=config.camera_line_selector,
+            camera_line_mode=config.camera_line_mode,
+            camera_line_source=config.camera_line_source,
+            camera_strobe_enabled=config.camera_strobe_enabled,
+            frequency_region=validate_frequency_region(machine, (config.camera_width, config.camera_height)),
+            frequency_exposure=machine["frequency_exposure"],
+        )
 
     @staticmethod
     def get_machine_capture_fps(machine: dict) -> float:

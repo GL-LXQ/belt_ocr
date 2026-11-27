@@ -24,6 +24,8 @@ function createMachineFixture(
     roi_y: 0,
     roi_width: 640,
     roi_height: 480,
+    motion_roi_top: 100,
+    motion_roi_bottom: 230,
     frequency_roi_x: 0,
     frequency_roi_y: 0,
     frequency_roi_width: 640,

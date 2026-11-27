@@ -14,8 +14,8 @@ import yaml
 
 from scripts.backup_cycles import create_backup, restore_backup
 from src.api.app import create_app
-from src.config_util import DEFAULT_CAMERA_REGION, MACHINE_ROI_FIELDS
-from src.database import initialize_database_schema
+from src.config_util import DEFAULT_CAMERA_REGION, DEFAULT_MOTION_BAND, MACHINE_ROI_FIELDS, load_config
+from src.database import Database, initialize_database_schema
 from src import database as database_module
 from src.exceptions import ValidationError
 from src.repo.machine_repo import MachineRepo
@@ -101,6 +101,79 @@ def test_migration_preserves_old_fields_schedules_indexes_and_is_idempotent(lega
         assert [columns[name][4] for name in MACHINE_ROI_FIELDS] == ["0", "436", "1280", "192"]
         assert all(columns[name][2:4] == ("INTEGER", 1) for name in MACHINE_ROI_FIELDS)
         assert columns["capture_fps"][2:5] == ("REAL", 0, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["api", "runtime"])
+@pytest.mark.parametrize("yaml_band", [None, (140, 172), (140, 171)])
+async def test_upgrade_initializes_motion_band_per_machine(tmp_path, legacy_database, entry, yaml_band):
+    """验证旧机台完整包含、仅重叠两行以及完全分离时的条带迁移。"""
+    top, bottom = yaml_band or DEFAULT_MOTION_BAND
+    document = {
+        "application": {
+            "database_path": legacy_database.name,
+            "evidence_directory": "evidence",
+        },
+        "camera": {
+            "mvs_development_directory": "sdk",
+        },
+    }
+    if yaml_band:
+        document["camera"]["displacement_filter"] = {
+            "motion_roi_top": top,
+            "motion_roi_bottom": bottom,
+        }
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(document), encoding="utf-8")
+
+    # 给启用、停用和软删除的旧机台设置不同的采集区域。
+    regions = [(top - 10, bottom + 10), (bottom - 2, bottom + 64), (bottom + 100, bottom + 124)]
+    with closing(sqlite3.connect(legacy_database)) as connection, connection:
+        connection.execute("ALTER TABLE machine ADD COLUMN roi_y INTEGER")
+        connection.execute("ALTER TABLE machine ADD COLUMN roi_height INTEGER")
+        for machine_id, (start, end) in enumerate(regions, start=1):
+            connection.execute(
+                "UPDATE machine SET roi_y = ?, roi_height = ? WHERE id = ?",
+                (start, end - start, machine_id),
+            )
+
+    # 桌面启动与直接运行监测都必须传入这份 YAML 的默认值。
+    if entry == "api":
+        application = create_app(tmp_path, token="r" * 32)
+        async with application.router.lifespan_context(application):
+            assert len(application.state.machine_service.list_machines()["machines"]) == 2
+    else:
+        with closing(Database(load_config(tmp_path))) as database:
+            database.initialize()
+
+    # 重开数据库时不再回填，保留首次迁移的条带和原修改时间。
+    initialize_database_schema(legacy_database, default_motion_band=(10, 98))
+    with closing(sqlite3.connect(legacy_database)) as connection:
+        rows = connection.execute("SELECT motion_roi_top, motion_roi_bottom, updated_at FROM machine ORDER BY id")
+        first_band = (top, bottom) if bottom - top >= 32 else regions[0]
+        assert rows.fetchall() == [(*band, "2026-02-01 00:00:00") for band in (first_band, *regions[1:])]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bottom,shift,expected_band",
+    [(545, 0, (490, 545)), (480, 100, (436, 628))],
+)
+async def test_upgrade_checks_default_band_independently(tmp_path, legacy_database, bottom, shift, expected_band):
+    """旧库仅按默认条带补列，系统配置页仍可打开以处理错误配置。"""
+    configuration_path = tmp_path / "config.yaml"
+    configuration_path.write_text(
+        f"application: {{database_path: {legacy_database.name}, evidence_directory: evidence}}\n"
+        "camera:\n"
+        "  mvs_development_directory: sdk\n"
+        f"  displacement_filter: {{motion_roi_top: 490, motion_roi_bottom: {bottom}, min_shift_px: {shift}}}\n",
+        encoding="utf-8",
+    )
+    application = create_app(tmp_path, token="r" * 32)
+    async with application.router.lifespan_context(application):
+        machine = read_machine(application.state.machine_service, 1)
+        assert (machine["motion_roi_top"], machine["motion_roi_bottom"]) == expected_band
+    with pytest.raises(ValueError, match="displacement_filter"):
+        load_config(tmp_path)
 
 
 @pytest.mark.parametrize("legacy_json", [
@@ -279,7 +352,7 @@ def test_concurrent_initialization_adds_columns_once(legacy_database):
         for future in futures:
             future.result()
     with closing(sqlite3.connect(legacy_database)) as connection:
-        assert len(connection.execute("PRAGMA table_info(machine)").fetchall()) == 19
+        assert len(connection.execute("PRAGMA table_info(machine)").fetchall()) == 21
 
 
 def test_initialization_retries_wal_lock_with_a_new_connection(legacy_database, monkeypatch):
@@ -302,7 +375,7 @@ def test_initialization_retries_wal_lock_with_a_new_connection(legacy_database, 
     initialize_database_schema(legacy_database)
     assert len(connections) == 2
     with closing(original_connect(legacy_database)) as connection:
-        assert len(connection.execute("PRAGMA table_info(machine)").fetchall()) == 19
+        assert len(connection.execute("PRAGMA table_info(machine)").fetchall()) == 21
 
 
 def test_initialization_does_not_retry_non_lock_errors(legacy_database, monkeypatch):
@@ -337,7 +410,11 @@ def test_initialization_stops_retry_when_lock_deadline_expires(legacy_database, 
 @pytest.fixture
 def roi_service(tmp_path):
     """创建使用独立 YAML 默认值的机器服务。"""
-    (tmp_path / "config.yaml").write_text("roi:\n  x: 12\n  y: 24\n  w: 640\n  h: 400\n", encoding="utf-8")
+    (tmp_path / "config.yaml").write_text(
+        "roi: {x: 12, y: 24, w: 640, h: 400}\n"
+        "camera: {displacement_filter: {motion_roi_top: 220, motion_roi_bottom: 270}}\n",
+        encoding="utf-8",
+    )
     database_path = tmp_path / "machines.sqlite3"
     initialize_database_schema(database_path)
     return MachineService(MachineRepo(database_path), tmp_path)
@@ -352,7 +429,11 @@ def test_creation_reads_current_yaml_and_updates_preserve_independent_roi(roi_se
 
     # 修改默认值只影响以后创建的机器。
     path = roi_service.configuration_directory / "config.yaml"
-    path.write_text("roi:\n  x: 0\n  y: 100\n  w: 800\n  h: 200\n", encoding="utf-8")
+    path.write_text(
+        "roi: {x: 0, y: 100, w: 800, h: 200}\n"
+        "camera: {displacement_filter: {motion_roi_top: 140, motion_roi_bottom: 180}}\n",
+        encoding="utf-8",
+    )
     roi_service.create_machine("乙", "CAM2", "FREQ2")
     with closing(sqlite3.connect(roi_service.machine_repo.database_path)) as connection, connection:
         connection.execute("UPDATE machine SET updated_at='2000-01-01 00:00:00' WHERE id=1")
@@ -362,6 +443,7 @@ def test_creation_reads_current_yaml_and_updates_preserve_independent_roi(roi_se
     roi_service.update_machine(1, "甲", "CAM1", "FREQ1", roi_settings=changed_roi)
     rows = roi_service.list_machines()["machines"]
     assert rows[0]["updated_at"] != "2000-01-01 00:00:00"
+    assert [(row["motion_roi_top"], row["motion_roi_bottom"]) for row in rows] == [(220, 270), (140, 180)]
     assert tuple(rows[0][name] for name in MACHINE_ROI_FIELDS) == (16, 200, 640, 400)
     assert tuple(rows[1][name] for name in MACHINE_ROI_FIELDS) == (0, 100, 800, 200)
 
@@ -452,6 +534,109 @@ async def test_defaults_and_machine_api_use_current_configuration_directory(roi_
 
 
 @pytest.mark.asyncio
+async def test_machine_api_preserves_and_validates_motion_band(roi_api, roi_service):
+    """新增、部分编辑和启停共用单机条带，非法保存保留原记录。"""
+    application, _ = roi_api
+    transport = httpx.ASGITransport(app=application, client=("127.0.0.1", 1))
+    headers = {"Authorization": "Bearer " + "r" * 32}
+    identity = {
+        "machine_name": "甲",
+        "camera_serial": "CAM1",
+        "frequency_meter_serial": "FREQ1",
+    }
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1", headers=headers) as client:
+        # 新建接口按当前 YAML 返回并使用条带默认值。
+        defaults = (await client.get("/api/v1/machines/defaults")).json()["data"]
+        assert (defaults["motion_roi_top"], defaults["motion_roi_bottom"]) == (220, 270)
+        assert (await client.post("/api/v1/machines", json=identity)).is_success
+        saved = read_machine(roi_service, 1)
+        assert (saved["motion_roi_top"], saved["motion_roi_bottom"]) == (220, 270)
+
+        # 缩小 ROI 后上沿合法、下沿越界，不能用裁剪后的条带保存。
+        smaller_region = dict(zip(MACHINE_ROI_FIELDS, (12, 24, 640, 240)))
+        response = await client.put("/api/v1/machines/1", json=identity | smaller_region)
+        assert response.status_code == 400
+        assert response.json()["data"]["field"] == "motion_roi_bottom"
+        assert "252 到 264 px，条带高度至少 32 px" in response.json()["message"]
+        assert read_machine(roi_service, 1) == saved
+
+        # 整体修改 ROI 和条带，允许贴住两端的 32 行条带。
+        region = dict(zip(MACHINE_ROI_FIELDS, (0, 800, 640, 32)))
+        payload = {
+            **identity,
+            **region,
+            "motion_roi_top": 800,
+            "motion_roi_bottom": 832,
+        }
+        assert (await client.put("/api/v1/machines/1", json=payload)).is_success
+        original = read_machine(roi_service, 1)
+
+        # 单独移动 ROI 后原条带超界，接口返回具体输入框和合法范围。
+        for changes, field, hint in (
+            ({"roi_y": 801}, "motion_roi_top", "801 到 801 px"),
+            ({"roi_height": 31}, "roi_height", "至少为 32 px"),
+        ):
+            response = await client.put("/api/v1/machines/1", json=identity | region | changes)
+            assert response.status_code == 400
+            assert response.json()["data"]["field"] == field
+            assert hint in response.json()["message"]
+            assert read_machine(roi_service, 1) == original
+
+        # 只切换启停时不使用 YAML 默认条带。
+        assert (await client.put("/api/v1/machines/1", json=identity | {"enabled": False})).is_success
+        saved = read_machine(roi_service, 1)
+        assert saved["enabled"] is False
+        assert (saved["motion_roi_top"], saved["motion_roi_bottom"]) == (800, 832)
+
+
+@pytest.mark.parametrize("editing", [False, True])
+@pytest.mark.parametrize(
+    "field,value,status",
+    [
+        ("motion_roi_top", True, 422),
+        ("motion_roi_top", 25.0, 422),
+        ("motion_roi_top", "25", 422),
+        ("motion_roi_bottom", 280.5, 422),
+        ("motion_roi_bottom", None, 400),
+        ("motion_roi_top", 23, 400),
+        ("motion_roi_top", 424, 400),
+        ("motion_roi_bottom", 425, 400),
+        ("motion_roi_bottom", 219, 400),
+        ("motion_roi_bottom", 220, 400),
+        ("motion_roi_bottom", 251, 400),
+    ],
+)
+@pytest.mark.asyncio
+async def test_machine_motion_field_errors(roi_api, roi_service, editing, field, value, status):
+    """检查单个行号提交时的类型、ROI 边界及上下沿间距。"""
+    application, _ = roi_api
+    transport = httpx.ASGITransport(app=application, client=("127.0.0.1", 1))
+    headers = {"Authorization": "Bearer " + "r" * 32}
+    payload = {
+        "machine_name": "甲",
+        "camera_serial": "CAM1",
+        "frequency_meter_serial": "FREQ1",
+        field: value,
+    }
+
+    # 新增使用默认条带补齐另一端，编辑使用该机已保存的一端。
+    if editing:
+        roi_service.create_machine("甲", "CAM1", "FREQ1")
+    original = roi_service.list_machines()
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1", headers=headers) as client:
+        if editing:
+            response = await client.put("/api/v1/machines/1", json=payload)
+        else:
+            response = await client.post("/api/v1/machines", json=payload)
+
+    # 模型类型错误与业务范围错误均携带出错的行号字段。
+    assert response.status_code == status
+    details = response.json()["data"]
+    assert (details["errors"][0]["field"].removeprefix("body.") if status == 422 else details["field"]) == field
+    assert roi_service.list_machines() == original
+
+
+@pytest.mark.asyncio
 async def test_machine_api_reports_conflict_missing_machine_and_database_failure(roi_api, roi_service, caplog):
     application, _ = roi_api
     roi_service.create_machine("甲", "CAM1", "FREQ1")
@@ -525,6 +710,8 @@ async def test_monitoring_guard_rejects_roi_writes_without_changing_other_machin
             "camera_serial": "CAM1",
             "frequency_meter_serial": "FREQ1",
             **dict(zip(MACHINE_ROI_FIELDS, (0, 0, 1280, 1024))),
+            "motion_roi_top": 35,
+            "motion_roi_bottom": 95,
         })
     assert response.status_code == 409
     assert roi_service.list_machines() == original

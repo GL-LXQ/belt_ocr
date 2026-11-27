@@ -8,13 +8,13 @@ from threading import Condition
 import cv2
 import numpy as np
 
-from src.config_util import DEFAULT_CAMERA_REGION, DisplacementFilterConfig
+from src.config_util import DEFAULT_CAMERA_REGION, MIN_MOTION_HEIGHT, DisplacementFilterConfig
 from src.exceptions import OcrAbortedError
 
 
 logger = logging.getLogger(__name__)
 
-MOTION_SIZE = (320, 32)
+MOTION_SIZE = (320, MIN_MOTION_HEIGHT)
 MAX_SHIFT_Y_SAMPLED_PX = 2.5
 
 DECISION_KEEP_FIRST = "keep_first"

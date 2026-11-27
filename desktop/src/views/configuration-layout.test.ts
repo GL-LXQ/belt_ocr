@@ -21,11 +21,8 @@ const settings: Configuration = {
   camera_line_mode: null,
   camera_line_source: null,
   camera_strobe_enabled: null,
-  'displacement_filter.enabled': true,
   'displacement_filter.min_shift_px': 100,
   'displacement_filter.min_response': 0.45,
-  'displacement_filter.motion_roi_top': 465,
-  'displacement_filter.motion_roi_bottom': 580,
   modbus_serial_port: 'COM3',
   modbus_baudrate: 9600,
   modbus_unit_id: 1,
@@ -67,6 +64,8 @@ const machines: Machine[] = [
     roi_y: 436,
     roi_width: 1280,
     roi_height: 192,
+    motion_roi_top: 465,
+    motion_roi_bottom: 580,
     enabled: true,
     remark: '',
   },
@@ -85,6 +84,8 @@ const machines: Machine[] = [
     roi_y: 436,
     roi_width: 1280,
     roi_height: 192,
+    motion_roi_top: 465,
+    motion_roi_bottom: 580,
     enabled: true,
     remark: '',
   },
@@ -148,7 +149,7 @@ describe('系统配置分区布局', () => {
       '只读运行参数',
     ])
     expect(sections.slice(0, 4).map((section) => section.findAll('.el-form-item').length)).toEqual([
-      9, 7, 7, 13,
+      6, 7, 7, 13,
     ])
     for (const section of sections) {
       expect(section.element.firstElementChild?.classList.contains('configuration-heading')).toBe(
@@ -268,28 +269,20 @@ describe('系统配置分区布局', () => {
         .map((field) => field.attributes('for')),
     ).toEqual(['diagnostics.max_cycles'])
 
-    // 相机基础参数双列排列，位移去重开关及四个参数聚合在独立嵌入式子面板内。
+    // 相机基础参数双列排列，两个位移门槛显示在独立分组内。
     const cameraCard = wrapper.get('[aria-label="相机采集"]')
     const cameraFields = cameraCard.get('.configuration-fields')
     expect(cameraFields.findAll('.el-form-item')).toHaveLength(4)
     expect(cameraFields.get('[for="capture_timeout_ms"]').text()).toBe('采集超时时间')
     const displacementSubsection = cameraCard.get('.configuration-subsection')
-    expect(
-      displacementSubsection
-        .get('.configuration-subsection-head .el-form-item__label')
-        .attributes('for'),
-    ).toBe('displacement_filter.enabled')
+    expect(displacementSubsection.get('.configuration-subsection-head').text()).toBe('横向位移去重')
+    expect(displacementSubsection.find('[role="switch"]').exists()).toBe(false)
     expect(
       displacementSubsection
         .get('.configuration-subsection-body .configuration-fields')
         .findAll('.el-form-item__label')
         .map((field) => field.attributes('for')),
-    ).toEqual([
-      'displacement_filter.min_shift_px',
-      'displacement_filter.min_response',
-      'displacement_filter.motion_roi_top',
-      'displacement_filter.motion_roi_bottom',
-    ])
+    ).toEqual(['displacement_filter.min_shift_px', 'displacement_filter.min_response'])
 
     // 点击左侧目录切换选中项，修改对应分区字段后该目录项亮起修改标点。
     const ioNavItem = wrapper
@@ -430,7 +423,9 @@ describe('系统配置分区布局', () => {
 
     // 后端检查全幅边界失败时显示默认 ROI 错误，并保留待修正的整数。
     await width.setValue('641')
-    vi.mocked(api).mockRejectedValueOnce(new ApiError('默认 ROI 超出画面宽度。', 400, 'default_roi'))
+    vi.mocked(api).mockRejectedValueOnce(
+      new ApiError('默认 ROI 超出画面宽度。', 400, 'default_roi'),
+    )
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(frequencySection.get('#frequency-roi-error').text()).toBe('默认 ROI 超出画面宽度。')

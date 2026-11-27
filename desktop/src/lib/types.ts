@@ -10,6 +10,8 @@ export interface MachineRegion {
   roi_height: number
 }
 export interface MachineDefaults extends MachineRegion {
+  motion_roi_top: number
+  motion_roi_bottom: number
   frequency_roi_x: number
   frequency_roi_y: number
   frequency_roi_width: number

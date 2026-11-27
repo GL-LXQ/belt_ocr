@@ -82,18 +82,11 @@ def _parse_js_assignment(path: Path, variable_name: str):
     return json.loads(content[len(prefix):-1])
 
 
-def _create_recognizer(displacement_config: DisplacementFilterConfig | None = None) -> TextRecognizer:
+def _create_recognizer() -> TextRecognizer:
     """构造保留完整初筛、基准帧相位去重与终选逻辑的无子进程识别器。"""
     recognizer = TextRecognizer.__new__(TextRecognizer)
     recognizer.final_text_min_confidence = 0.9
     recognizer.preprocessor = ImagePreprocessor(SimpleNamespace(enabled=False))
-    recognizer.displacement_filter_config = displacement_config or DisplacementFilterConfig(
-        enabled=True,
-        min_shift_px=100.0,
-        min_response=0.45,
-        motion_roi_top=465,
-        motion_roi_bottom=580,
-    )
     recognizer._ensure_displacement_state()
     return recognizer
 
@@ -112,6 +105,7 @@ def _create_machine_runtime(
         machine_name="一号皮带机",
         camera_serial="CAM-DEBUG",
         frequency_meter_serial="FREQ-1",
+        displacement_filter=DisplacementFilterConfig(motion_roi_top=501, motion_roi_bottom=616),
     )
     app_config = AppConfig(
         database_path=tmp_path / "beltvision.sqlite3",
@@ -235,7 +229,8 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
             lambda error: None,
             None,
             2,
-            sensor_roi_y=400,
+            sensor_roi_y=runtime.machine_config.camera_region[1],
+            displacement_config=runtime.machine_config.displacement_filter,
             collect_debug=True,
         )
         cycle_context.frame_screening = screening
@@ -326,8 +321,8 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
         # 验证相位位移阈值配置已写入报告。
         assert report["thresholds"]["min_shift_px"] == 100.0
         assert report["thresholds"]["min_response"] == 0.45
-        assert report["thresholds"]["motion_roi_top"] == 465
-        assert report["thresholds"]["motion_roi_bottom"] == 580
+        assert report["thresholds"]["motion_roi_top"] == 501
+        assert report["thresholds"]["motion_roi_bottom"] == 616
 
         # 前置淘汰帧不进入位移过滤，displacement 为空。
         frames_by_index = {item["frame_index"]: item for item in report["frames"]}
@@ -698,15 +693,7 @@ def test_disabled_diagnostics_creates_no_debug_writer_or_output(tmp_path):
 
 def test_cycle_debug_report_wide_admission_and_bidirectional_shift():
     """验证贴边帧不占基准、低响应宽进更新基准，以及双向绝对位移去重。"""
-    recognizer = _create_recognizer(
-        DisplacementFilterConfig(
-            enabled=True,
-            min_shift_px=100.0,
-            min_response=0.45,
-            motion_roi_top=465,
-            motion_roi_bottom=580,
-        )
-    )
+    recognizer = _create_recognizer()
     # 帧 5 构造与帧 4 结构完全不同的有字图像（不同字号与斜排字符），触发低相位响应宽进放行。
     unrelated_image = _create_blank_roi()
     cv2.putText(unrelated_image, "M8", (780, 165), cv2.FONT_HERSHEY_DUPLEX, 0.7, 235, 2)

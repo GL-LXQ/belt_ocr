@@ -28,6 +28,8 @@ const machines: Machine[] = [1, 2].map((machineId) => ({
   roi_y: 436,
   roi_width: 1280,
   roi_height: 192,
+  motion_roi_top: 465,
+  motion_roi_bottom: 580,
   enabled: true,
   remark: '',
 }))

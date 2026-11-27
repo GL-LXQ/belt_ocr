@@ -11,7 +11,7 @@ from src.api.models import ApiResult, MachineInput
 from src.api.responses import make_response
 from src.result import Result
 from src.service.machine_service import MachineService
-from src.config_util import FREQUENCY_MACHINE_FIELDS, MACHINE_ROI_FIELDS
+from src.config_util import FREQUENCY_MACHINE_FIELDS, MACHINE_ROI_FIELDS, MOTION_BAND_FIELDS
 
 
 def save_machine_configuration(
@@ -40,6 +40,9 @@ def save_machine_configuration(
         name: getattr(machine_input, name) for name in MACHINE_ROI_FIELDS if name in machine_input.model_fields_set
     }
 
+    # 单独传递本次提交的位移条带行号。
+    motion_settings = machine_input.model_dump(include=set(MOTION_BAND_FIELDS), exclude_unset=True)
+
     # 保留每个频率相机字段的提交状态。
     frequency_settings = {
         name: getattr(machine_input, name)
@@ -56,6 +59,7 @@ def save_machine_configuration(
             machine_input.enabled,
             machine_input.remark,
             roi_settings=roi_settings or None,
+            motion_settings=motion_settings,
             capture_fps=machine_input.capture_fps,
             frequency_settings=frequency_settings,
         )
@@ -68,6 +72,7 @@ def save_machine_configuration(
             machine_input.enabled,
             machine_input.remark,
             roi_settings=roi_settings or None,
+            motion_settings=motion_settings,
             capture_fps=machine_input.capture_fps,
             frequency_settings=frequency_settings,
         )
@@ -94,7 +99,7 @@ def create_machine_router() -> APIRouter:
             request: 当前已认证请求。
 
         Returns:
-            当前 YAML 中的默认区域和频率相机手动曝光。
+            当前 YAML 中的默认区域、位移条带和频率相机手动曝光。
         """
         defaults = await asyncio.to_thread(request.app.state.machine_service.get_machine_defaults)
         return make_response(Result.ok(defaults))

@@ -21,7 +21,7 @@ from src.camera.hikrobot_sdk import (
     CameraFrame,
     convert_mono8_frame_to_array,
 )
-from src.config_util import MachineConfig, load_config, validate_frequency_region
+from src.config_util import load_config
 from src.database import Database
 from src.frequency_adapter import FrequencyReading
 from src.enums import EventType, ProgressStage, ProgressStatus
@@ -259,22 +259,7 @@ async def run_cycle_simulation(scenario: str, *, input_is_roi: bool = False) -> 
         machine_rows = MachineRepo(config.database_path).list_enabled()
         if not machine_rows:
             raise ValueError("没有启用的机器，请先在机器管理页添加并启用机器。")
-        machine_row = machine_rows[0]
-        machine_config = MachineConfig(
-            machine_id=str(machine_row["id"]),
-            machine_name=machine_row["machine_name"],
-            camera_serial=machine_row["camera_serial"],
-            frequency_meter_serial=machine_row["frequency_meter_serial"],
-            camera_region=(
-                machine_row["roi_x"],
-                machine_row["roi_y"],
-                machine_row["roi_width"],
-                machine_row["roi_height"],
-            ),
-            capture_fps=MachineService.get_machine_capture_fps(machine_row),
-            frequency_region=validate_frequency_region(machine_row, (config.camera_width, config.camera_height)),
-            frequency_exposure=machine_row["frequency_exposure"],
-        )
+        machine_config = MachineService.build_machine_config(machine_rows[0], config)
         frames = load_camera_frames(
             image_directory,
             machine_config.camera_serial,

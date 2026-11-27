@@ -111,16 +111,21 @@ def test_roi_input_preserves_dimensions_and_sensor_rows(tmp_path, configuration_
     assert frame["displacement"]["motion_box"] == [0, 29, 1280, 120]
 
 
-def test_disabled_displacement_never_measures_or_picks_a_reference(tmp_path, configuration_path, phase_sequence):
-    """关闭位移过滤时，前置筛选合格的帧直接保留。"""
+@pytest.mark.parametrize("legacy_enabled", [False, True])
+def test_replay_uses_yaml_band_and_ignores_legacy_switch(tmp_path, configuration_path, phase_sequence, legacy_enabled):
+    """旧开关两种取值都执行位移去重，并按 YAML 绝对行号截取条带。"""
     paths, phase, _ = phase_sequence
     settings = yaml.safe_load(configuration_path.read_text(encoding="utf-8"))
-    settings["camera"]["displacement_filter"]["enabled"] = False
+    settings["camera"]["displacement_filter"].update(enabled=legacy_enabled, motion_roi_top=490, motion_roi_bottom=540)
     configuration_path.write_text(yaml.safe_dump(settings), encoding="utf-8")
+
+    # 检查真实测量次数、重复帧判定及相对图片的条带坐标。
     report = debug.run_displacement_debug(paths[:3], tmp_path / "output", configuration_path=configuration_path)
-    assert [frame["decision"] for frame in report["frames"]] == ["keep_disabled", "discard_edge", "keep_disabled"]
-    assert all(frame["displacement"] is None for frame in report["frames"])
-    phase.assert_not_called()
+    decisions = [frame["decision"] for frame in report["frames"]]
+    assert decisions == ["keep_first", "discard_edge", "discard_insufficient_shift"]
+    assert report["frames"][2]["displacement"]["motion_box"] == [0, 54, 1280, 104]
+    assert "enabled" not in report["displacement_config"]
+    phase.assert_called_once()
 
 
 def test_explicit_order_and_limit(tmp_path, configuration_path, phase_sequence):

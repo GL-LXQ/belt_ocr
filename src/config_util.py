@@ -11,11 +11,15 @@ from src.yaml_document import load_yaml_document
 DEFAULT_QUALIFIED_FRAME_COUNT = 24
 DEFAULT_CAMERA_REGION = (0, 436, 1280, 192)
 MACHINE_ROI_FIELDS = ("roi_x", "roi_y", "roi_width", "roi_height")
+DEFAULT_MOTION_BAND = (465, 580)
+MOTION_BAND_FIELDS = ("motion_roi_top", "motion_roi_bottom")
+MIN_MOTION_HEIGHT = 32
 DEFAULT_FREQUENCY_REGION = (0, 0, 640, 480)
 DEFAULT_FREQUENCY_EXPOSURE = -6.0
 FREQUENCY_ROI_FIELDS = ("frequency_roi_x", "frequency_roi_y", "frequency_roi_width", "frequency_roi_height")
 FREQUENCY_MACHINE_FIELDS = (*FREQUENCY_ROI_FIELDS, "frequency_exposure")
 LEGACY_DISPLACEMENT_OPTIONS = frozenset({
+    "enabled",
     "min_match_score",
     "min_landmark_std",
     "downsample_factor",
@@ -39,6 +43,41 @@ def load_default_camera_region(configuration_directory: Path) -> tuple[int, int,
     # 只读取当前配置目录中的默认区域。
     document = load_yaml_document(configuration_directory / "config.yaml")
     return ROIConfig.model_validate(document.get("roi") or {}).get_camera_region()
+
+
+def validate_motion_band(top: int, bottom: int, roi_y: int, roi_height: int) -> tuple[int, int]:
+    """校验单机位移条带的绝对行号。
+
+    Args:
+        top: 位移条带上沿。
+        bottom: 位移条带下沿，不包含此行。
+        roi_y: 本机采集区域的起始行。
+        roi_height: 本机采集区域的高度。
+
+    Returns:
+        可用于相位计算的条带上沿和下沿。
+    """
+    # 检查采集区域能否容纳相位计算所需的行数。
+    if roi_height < MIN_MOTION_HEIGHT:
+        raise ConfigurationValidationError(f"皮带相机 ROI 高度至少为 {MIN_MOTION_HEIGHT} px。", "roi_height")
+    roi_end = roi_y + roi_height
+
+    # 检查上沿，并给下沿留出最小高度。
+    last_top = roi_end - MIN_MOTION_HEIGHT
+    if type(top) is not int or not roi_y <= top <= last_top:
+        raise ConfigurationValidationError(f"位移条带上沿必须是整数，范围为 {roi_y} 到 {last_top} px。", "motion_roi_top")
+
+    # 检查下沿与上沿的距离及采集区域的结束行。
+    first_bottom = top + MIN_MOTION_HEIGHT
+    if type(bottom) is not int or not first_bottom <= bottom <= roi_end:
+        raise ConfigurationValidationError(
+            f"位移条带下沿必须是整数，范围为 {first_bottom} 到 {roi_end} px，条带高度至少 {MIN_MOTION_HEIGHT} px。",
+            "motion_roi_bottom",
+        )
+    return (
+        top,
+        bottom,
+    )
 
 
 def validate_frequency_region(
@@ -157,11 +196,18 @@ def load_frequency_camera_defaults(
 class DisplacementFilterConfig:
     """按相对基准帧的相位位移去重参数。"""
 
-    enabled: bool = True  # 是否启用横向位移过滤
     min_shift_px: float = 100.0  # 相对基准帧的最小横向净位移，单位为原始 ROI 像素
     min_response: float = 0.45  # 相位相关最低响应
-    motion_roi_top: int = 465  # 位移计算条带在传感器上的起始行
-    motion_roi_bottom: int = 580  # 位移计算条带在传感器上的结束行，不包含此行
+    motion_roi_top: int = DEFAULT_MOTION_BAND[0]  # 位移条带的传感器起始行
+    motion_roi_bottom: int = DEFAULT_MOTION_BAND[1]  # 位移条带的传感器结束行，不包含此行
+
+    @property
+    def motion_band(self) -> tuple[int, int]:
+        """返回传感器上的位移条带范围。"""
+        return (
+            self.motion_roi_top,
+            self.motion_roi_bottom,
+        )
 
     def validate(self) -> None:
         """校验横向位移过滤参数的类型与取值范围。
@@ -172,10 +218,6 @@ class DisplacementFilterConfig:
         Returns:
             None  # 参数满足位移过滤要求，非法值抛出 ValueError
         """
-        # 位移过滤开关只接受布尔值。
-        if type(self.enabled) is not bool:
-            raise ValueError("displacement_filter.enabled 必须是布尔值。")
-
         # 检查两个数值门槛为有限数值。
         for field_name in ("min_shift_px", "min_response"):
             field_value = getattr(self, field_name)
@@ -194,9 +236,9 @@ class DisplacementFilterConfig:
 
         # 检查传感器条带的行号。
         if type(self.motion_roi_top) is not int or type(self.motion_roi_bottom) is not int:
-            raise ValueError("displacement_filter 的条带行号必须是整数。")
+            raise ValueError("displacement_filter 的条带上下沿（px）必须是整数。")
         if not 0 <= self.motion_roi_top < self.motion_roi_bottom:
-            raise ValueError("displacement_filter 的条带行号必须满足 0 <= motion_roi_top < motion_roi_bottom。")
+            raise ValueError("displacement_filter 的条带上下沿（px）必须满足 0 <= motion_roi_top < motion_roi_bottom。")
 
 
 def parse_displacement_filter_config(raw_value: object) -> DisplacementFilterConfig:
@@ -219,7 +261,7 @@ def parse_displacement_filter_config(raw_value: object) -> DisplacementFilterCon
         raw_value.validate()
         return raw_value
 
-    # 校验配置结构，识别已经停用的模板匹配配置项。
+    # 校验配置结构，忽略旧开关和模板匹配参数。
     if not isinstance(raw_value, dict):
         raise ValueError("displacement_filter 必须是配置字典。")
     known_fields = set(DisplacementFilterConfig.__dataclass_fields__)
@@ -253,6 +295,23 @@ def load_displacement_filter_config(configuration_path: Path) -> DisplacementFil
     return parse_displacement_filter_config(camera_section.get("displacement_filter"))
 
 
+def load_default_motion_band(configuration_directory: Path) -> tuple[int, int]:
+    """读取新建机器和旧库补列使用的默认条带。
+
+    Args:
+        configuration_directory: 包含 config.yaml 的当前配置目录。
+
+    Returns:
+        已校验顺序的传感器起始行和结束行。
+    """
+    # 只读取条带行号，公共位移门槛在监测启动时校验。
+    document = load_yaml_document(configuration_directory / "config.yaml")
+    settings = (document.get("camera") or {}).get("displacement_filter")
+    if isinstance(settings, dict):
+        settings = {name: settings[name] for name in MOTION_BAND_FIELDS if name in settings}
+    return parse_displacement_filter_config(settings).motion_band
+
+
 @dataclass(frozen=True)
 class MachineConfig:
     """一台机器的身份与采集参数。"""
@@ -272,6 +331,7 @@ class MachineConfig:
     capture_fps: float | None = None  # 本机本次监测使用的固定帧率
     frequency_region: tuple[int, int, int, int] = DEFAULT_FREQUENCY_REGION  # 本机的频率相机 ROI
     frequency_exposure: float = DEFAULT_FREQUENCY_EXPOSURE  # 本机的频率相机手动曝光
+    displacement_filter: DisplacementFilterConfig = field(default_factory=DisplacementFilterConfig)  # 本机位移过滤快照
 
 
 @dataclass(frozen=True)
@@ -359,7 +419,7 @@ class AppConfig:
             object.__setattr__(self, "displacement_filter", DisplacementFilterConfig())
             return
 
-        # 直接构建运行配置时也兼容已停用的模板字段。
+        # 直接构建运行配置时也忽略旧开关和模板匹配参数。
         known_fields = set(DisplacementFilterConfig.__dataclass_fields__)
         if isinstance(self.displacement_filter, dict) and set(self.displacement_filter) <= (
             known_fields | LEGACY_DISPLACEMENT_OPTIONS

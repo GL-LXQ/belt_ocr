@@ -1,6 +1,7 @@
 """保存现场周期调试原图、结构化判定数据并生成独立离线 HTML 报告。"""
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import asdict
 from datetime import datetime
 import json
 import logging
@@ -457,7 +458,7 @@ def submit_machine_cycle_debug_report(
     Args:
         debug_writer: 周期调试报告写入器，未开启调试时为 None。
         cycle: 当前周期业务对象。
-        machine_config: 本机运行配置快照，用于提取名称、ROI、曝光和增益。
+        machine_config: 本机运行快照，包括采集区域、位移条带和相机参数。
         app_config: 公共运行配置，用于提取合格帧上限及默认相机参数。
         text_recognizer: 文本识别器，用于读取本轮生效的调试阈值。
         cycle_frames: 本轮采集的全部原始周期帧。
@@ -490,7 +491,7 @@ def submit_machine_cycle_debug_report(
                     enhanced_frame_ids.add(prepared_frame.frame_id)
                     enhanced_images[frame_index] = enhanced_image
 
-        # 汇总本轮生效的相机硬件上下文与初筛/终选阈值。
+        # 汇总本轮相机硬件参数。
         exposure_time_us = (
             machine_config.camera_exposure_time_us
             if machine_config.camera_exposure_time_us is not None
@@ -506,8 +507,12 @@ def submit_machine_cycle_debug_report(
             "camera_exposure_time_us": exposure_time_us,
             "camera_gain": camera_gain,
         }
+        # 从本机快照读取相位阈值和条带绝对行号。
         get_thresholds = getattr(text_recognizer, "get_debug_thresholds", None)
-        thresholds = get_thresholds() if callable(get_thresholds) else {}
+        thresholds = {
+            **(get_thresholds() if callable(get_thresholds) else {}),
+            **asdict(machine_config.displacement_filter),
+        }
 
         # 组装周期调试报告并提交后台写盘。
         report = build_cycle_debug_report(

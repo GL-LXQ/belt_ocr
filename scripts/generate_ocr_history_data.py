@@ -21,7 +21,13 @@ sys.path.insert(0, str(PROJECT_DIRECTORY))
 
 from src.database import initialize_database_schema
 from src.repo.cycle_record_repo import CycleRecordRepo, get_local_finish_date
-from src.config_util import load_config, load_default_camera_region, load_frequency_camera_defaults
+from src.config_util import (
+    load_config,
+    load_default_camera_region,
+    load_default_motion_band,
+    load_frequency_camera_defaults,
+    validate_motion_band,
+)
 
 
 DEFAULT_OUTPUT_ROOT = PROJECT_DIRECTORY / "runtime" / "ocr-history-test"
@@ -367,6 +373,7 @@ def insert_records(connection: sqlite3.Connection, records: Iterable[FixtureReco
 def write_machines(
     connection: sqlite3.Connection,
     camera_region: tuple[int, int, int, int],
+    motion_band: tuple[int, int],
     frequency_region: tuple[int, int, int, int],
     frequency_exposure: float,
 ) -> tuple[str, ...]:
@@ -375,6 +382,7 @@ def write_machines(
     Args:
         connection: 主流程已开启事务的数据库连接。
         camera_region: 当前测试配置中的海康相机默认区域。
+        motion_band: 新建测试机器的默认位移条带。
         frequency_region: 当前测试配置中的频率相机默认粗框。
         frequency_exposure: 当前测试配置中的频率相机默认手动曝光。
 
@@ -387,6 +395,13 @@ def write_machines(
         "FROM machine WHERE is_deleted = 0 ORDER BY id"
     ).fetchall()
     machine_ids = [str(machine[0]) for machine in existing_machines[:4]]
+    if len(machine_ids) == 4:
+        return tuple(machine_ids)
+
+    # 按将要写入的 ROI 校验新机器的默认条带。
+    validate_motion_band(*motion_band, camera_region[1], camera_region[3])
+
+    # 收集已有机器占用的标识。
     machine_names = {machine[1] for machine in existing_machines}
     camera_serials = {machine[2] for machine in existing_machines}
     frequency_meter_serials = {machine[3] for machine in existing_machines}
@@ -408,15 +423,16 @@ def write_machines(
         cursor = connection.execute(
             "INSERT INTO machine "
             "(machine_name, camera_serial, frequency_meter_serial, enabled, remark, "
-            "roi_x, roi_y, roi_width, roi_height, "
+            "roi_x, roi_y, roi_width, roi_height, motion_roi_top, motion_roi_bottom, "
             "frequency_roi_x, frequency_roi_y, frequency_roi_width, frequency_roi_height, frequency_exposure) "
-            "VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 machine_name,
                 camera_serial,
                 frequency_meter_serial,
                 "历史筛选模拟数据",
                 *camera_region,
+                *motion_band,
                 *frequency_region,
                 frequency_exposure,
             ),
@@ -632,6 +648,7 @@ def generate_history_fixture(
 
     # 新增测试机器显式使用同一份 YAML 中的两台相机设置。
     camera_region = load_default_camera_region(config_path.parent)
+    motion_band = load_default_motion_band(config_path.parent)
     _, frequency_region, frequency_exposure = load_frequency_camera_defaults(config_path.parent)
 
     random_record_count = 400 if mode == "basic" else 3400
@@ -640,6 +657,7 @@ def generate_history_fixture(
     # 复用现有方法初始化表结构和触发器。
     initialize_database_schema(
         database_path,
+        default_motion_band=motion_band,
         default_frequency_region=frequency_region,
         default_frequency_exposure=frequency_exposure,
     )
@@ -656,7 +674,7 @@ def generate_history_fixture(
     records = []
     with closing(sqlite3.connect(database_path, timeout=3)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
-        machine_ids = write_machines(connection, camera_region, frequency_region, frequency_exposure)
+        machine_ids = write_machines(connection, camera_region, motion_band, frequency_region, frequency_exposure)
         for index, (month_path, batch) in enumerate(month_batches.items()):
             month_alias = f"month_{index}"
             connection.execute("ATTACH DATABASE ? AS " + month_alias, (str(month_path),))

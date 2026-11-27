@@ -120,8 +120,7 @@
         const afterText = motion.baseline_after_frame_index == null ? '无' : `#${motion.baseline_after_frame_index}`;
         field('baseline').textContent = motion.baseline_updated ? `${beforeText} → ${afterText}` : `保持 ${beforeText}`;
       }
-      field('measurement').textContent = !config.enabled ? '已关闭'
-        : motion === null ? '未进入'
+      field('measurement').textContent = motion === null ? '未进入'
         : motion.decision === 'keep_first' ? '建立基准'
         : motion.excluded ? '筛除' : '保留';
       field('decision').textContent = frame.retained ? '保留' : '淘汰';

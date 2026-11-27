@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 
 from src.camera.hikrobot_sdk import CameraFrame
-from src.config_util import DEFAULT_CAMERA_REGION, DEFAULT_QUALIFIED_FRAME_COUNT
+from src.config_util import DEFAULT_CAMERA_REGION, DEFAULT_QUALIFIED_FRAME_COUNT, DisplacementFilterConfig
 from src.exceptions import OCRProcessingError, OcrAbortedError
 from src.models import Cycle, CycleFrame
 from src.ocr_pipeline.displacement_filter import CycleDisplacementFilter
@@ -218,6 +218,7 @@ class FrameScreeningWorker:
         qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT,
         *,
         sensor_roi_y: int = DEFAULT_CAMERA_REGION[1],
+        displacement_config: DisplacementFilterConfig | None = None,
         collect_debug: bool = False,
     ) -> FrameScreeningContext:
         """登记本轮上下文，首轮启动时建立固定初筛线程。
@@ -228,6 +229,7 @@ class FrameScreeningWorker:
             on_qualified_limit: 合格图片达到目标数量时停止所属采集的线程安全回调。
             qualified_frame_count: 本轮目标合格帧数。
             sensor_roi_y: 本机采集 ROI 在传感器上的起始行。
+            displacement_config: 本机本次监测的位移参数。
             collect_debug: 是否在初筛期间收集逐帧调试明细。
 
         Returns:
@@ -250,7 +252,8 @@ class FrameScreeningWorker:
                 context._displacement_filter = reset_displacement_filter(
                     context.cycle_id,
                     context.camera_serial,
-                    mark_active=True,
+                    displacement_config=displacement_config,
+                    ordered=True,
                 )
 
             # 在周期启动线程建立固定工作线程。

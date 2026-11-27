@@ -22,11 +22,9 @@ from src.config_util import (
     DEFAULT_CAMERA_REGION,
     DEFAULT_QUALIFIED_FRAME_COUNT,
     DisplacementFilterConfig,
-    load_displacement_filter_config,
 )
 from src.exceptions import OCRProcessingError
 from src.debug.cycle_debug_collectors import (
-    build_displacement_debug,
     create_line_debug_entry,
     record_column_selection_debug,
     record_final_selection_debug,
@@ -143,9 +141,7 @@ class TextRecognizer:
         self.cycle_debug_enabled = config.diagnostics.enabled
         self.cycle_debug_output_dir = (resolved_configuration_directory / config.diagnostics.output_dir).resolve()
         self.cycle_debug_max_cycles = config.diagnostics.max_cycles
-        self.displacement_filter_config = load_displacement_filter_config(self.configuration_path)
         self._displacement_filters: dict[tuple[str, str], CycleDisplacementFilter] = {}
-        self._active_screening_cycles: set[tuple[str, str]] = set()
         self._displacement_filter_lock = threading.Lock()
 
         # 复用图像增强器，不在本进程加载 OCR 模型。
@@ -328,13 +324,9 @@ class TextRecognizer:
 
     def _ensure_displacement_state(self) -> None:
         """兼容未执行 __init__ 的测试实例，按需补齐位移过滤状态容器。"""
-        # 按需初始化位移过滤配置、周期字典、活动集合和线程锁。
-        if not hasattr(self, "displacement_filter_config") or self.displacement_filter_config is None:
-            self.displacement_filter_config = DisplacementFilterConfig()
+        # 补齐周期过滤器字典和共用锁。
         if not hasattr(self, "_displacement_filters"):
             self._displacement_filters = {}
-        if not hasattr(self, "_active_screening_cycles"):
-            self._active_screening_cycles = set()
         if not hasattr(self, "_displacement_filter_lock"):
             self._displacement_filter_lock = threading.Lock()
 
@@ -343,38 +335,31 @@ class TextRecognizer:
         cycle_id: str,
         camera_serial: str | None = None,
         *,
-        mark_active: bool = False,
+        displacement_config: DisplacementFilterConfig | None = None,
+        ordered: bool = False,
     ) -> CycleDisplacementFilter | None:
         """在新周期启动时重置对应机器与周期的横向位移状态。
 
         Args:
             cycle_id: 待重置的周期编号。
             camera_serial: 所属机器的相机序列号，未传时重置该周期编号的全部项。
-            mark_active: 是否标记为后台初筛活动周期。
+            displacement_config: 本机本次监测的位移参数。
+            ordered: 是否按采集序号等待前一帧完成。
 
         Returns:
             指定相机时返回本轮过滤器，未指定时清除对应周期的状态。
         """
-        # 确保位移过滤状态容器已初始化。
-        self._ensure_displacement_state()
-        with self._displacement_filter_lock:
-            # 指定相机序列号时重建对应机器周期的过滤器。
-            if camera_serial is not None:
-                key = (camera_serial, cycle_id)
-                displacement_filter = CycleDisplacementFilter(self.displacement_filter_config, ordered=mark_active)
-                self._displacement_filters[key] = displacement_filter
-                if mark_active:
-                    self._active_screening_cycles.add(key)
-                return displacement_filter
+        # 未指定相机时释放该周期编号的已有过滤器。
+        if camera_serial is None:
+            self.release_displacement_filter(cycle_id)
+            return None
 
-            # 未指定相机序列号时移除匹配该周期编号的全部缓存项。
-            matched_keys = [
-                existing_key
-                for existing_key in self._displacement_filters
-                if existing_key[1] == cycle_id
-            ]
-            for existing_key in matched_keys:
-                self._displacement_filters.pop(existing_key, None)
+        # 用本机快照创建过滤器，每个周期从空基准开始。
+        self._ensure_displacement_state()
+        displacement_filter = CycleDisplacementFilter(displacement_config, ordered=ordered)
+        with self._displacement_filter_lock:
+            self._displacement_filters[camera_serial, cycle_id] = displacement_filter
+        return displacement_filter
 
     def release_displacement_filter(self, cycle_id: str, camera_serial: str | None = None) -> None:
         """在周期回收时释放对应机器与周期的横向位移缓存。
@@ -389,11 +374,10 @@ class TextRecognizer:
         # 确保位移过滤状态容器已初始化。
         self._ensure_displacement_state()
         with self._displacement_filter_lock:
-            # 指定相机序列号时移除对应机器周期的缓存和活动标记。
+            # 指定相机序列号时移除对应机器周期的缓存。
             if camera_serial is not None:
                 key = (camera_serial, cycle_id)
                 self._displacement_filters.pop(key, None)
-                self._active_screening_cycles.discard(key)
                 return
 
             # 未指定相机序列号时清理匹配该周期编号的全部项。
@@ -404,34 +388,11 @@ class TextRecognizer:
             ]
             for existing_key in matched_keys:
                 self._displacement_filters.pop(existing_key, None)
-                self._active_screening_cycles.discard(existing_key)
 
-    def _get_displacement_filter(
-        self,
-        cycle_id: str,
-        camera_serial: str,
-        *,
-        reset_if_unmanaged: bool = False,
-    ) -> CycleDisplacementFilter:
-        """获取或创建指定相机与周期的横向位移过滤器。"""
-        # 确保位移过滤状态容器已初始化。
-        self._ensure_displacement_state()
-        key = (camera_serial, cycle_id)
+    def _get_displacement_filter(self, cycle_id: str, camera_serial: str) -> CycleDisplacementFilter:
+        """读取该相机在周期开始时登记的过滤器。"""
         with self._displacement_filter_lock:
-            # 未受后台工作器托管的首帧调用时重建过滤器。
-            if reset_if_unmanaged and key not in self._active_screening_cycles:
-                displacement_filter = CycleDisplacementFilter(self.displacement_filter_config)
-                self._displacement_filters[key] = displacement_filter
-                return displacement_filter
-
-            # 读取或创建当前周期过滤器，并同步最新配置。
-            displacement_filter = self._displacement_filters.get(key)
-            if displacement_filter is None:
-                displacement_filter = CycleDisplacementFilter(self.displacement_filter_config)
-                self._displacement_filters[key] = displacement_filter
-            elif displacement_filter.config != self.displacement_filter_config:
-                displacement_filter.config = self.displacement_filter_config
-            return displacement_filter
+            return self._displacement_filters[camera_serial, cycle_id]
 
     def create_cycle_frame(
         self,
@@ -472,18 +433,10 @@ class TextRecognizer:
         )
 
     def get_debug_thresholds(self) -> dict:
-        """返回当前生效的初筛、相位位移和终选阈值，供周期调试报告展示。"""
-        # 确保位移配置存在，兼容绕过 __init__ 构造的测试实例。
-        self._ensure_displacement_state()
-        displacement_config = self.displacement_filter_config
+        """返回初筛和文字终选的公共阈值。"""
         return {
             "min_cluster_count": MIN_CLUSTER_COMPONENT_COUNT,
             "edge_ratio": EDGE_RATIO,
-            "displacement_enabled": displacement_config.enabled,
-            "min_shift_px": displacement_config.min_shift_px,
-            "min_response": displacement_config.min_response,
-            "motion_roi_top": displacement_config.motion_roi_top,
-            "motion_roi_bottom": displacement_config.motion_roi_bottom,
             "final_text_min_confidence": self.final_text_min_confidence,
         }
 
@@ -496,6 +449,7 @@ class TextRecognizer:
         qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT,
         *,
         sensor_roi_y: int = DEFAULT_CAMERA_REGION[1],
+        displacement_config: DisplacementFilterConfig | None = None,
         frame_debug_records: dict[int, dict] | None = None,
     ) -> tuple[tuple[CycleFrame, ...], PreparedFrameSelection]:
         """为本轮相机帧补充周期信息，并筛选需要进入 OCR 的帧。
@@ -507,6 +461,7 @@ class TextRecognizer:
             frames: 本轮相机原始帧，按接收顺序排列。
             qualified_frame_count: 本轮最多送入 OCR 的合格帧数。
             sensor_roi_y: 相机 ROI 的传感器起始行。
+            displacement_config: 本机本次监测的位移参数。
             frame_debug_records: 可选逐帧调试容器，按 1 起始序号写入初筛明细。
 
         Returns:
@@ -525,14 +480,12 @@ class TextRecognizer:
         )
 
         # 转换并初筛相机图片，按目标数量增强合格图片。
-        if frame_debug_records is None:
-            qualified_frames = self.select_qualified_frames(cycle_frames, qualified_frame_count)
-        else:
-            qualified_frames = self.select_qualified_frames(
-                cycle_frames,
-                qualified_frame_count,
-                frame_debug_records=frame_debug_records,
-            )
+        qualified_frames = self.select_qualified_frames(
+            cycle_frames,
+            qualified_frame_count,
+            displacement_config=displacement_config,
+            frame_debug_records=frame_debug_records,
+        )
         if qualified_frames.stats is not None:
             qualified_frames.stats.preparation_elapsed_ms = (
                 time.perf_counter() - preparation_started_at
@@ -720,14 +673,6 @@ class TextRecognizer:
         """
         stats = stats or FrameProcessingStats(raw_frame_count=1)
 
-        # 直接调用单帧初筛且处于首帧时，重置未托管周期的位移状态。
-        if frame_index == 1:
-            self._get_displacement_filter(
-                frame.cycle_id,
-                frame.camera_serial,
-                reset_if_unmanaged=True,
-            )
-
         # 直接使用相机输出区域，坐标以采集到的证据图片为准。
         roi_started_at = time.perf_counter()
         try:
@@ -814,11 +759,11 @@ class TextRecognizer:
         displacement_result = self._evaluate_frame_displacement(frame, frame_index, roi_image)
         if debug_record is not None:
             displacement_elapsed_ms = (time.perf_counter() - displacement_started_at) * 1000
-            debug_record["displacement"] = build_displacement_debug(
-                displacement_result,
-                displacement_elapsed_ms,
-            )
-        if displacement_result is not None and displacement_result.excluded:
+            debug_record["displacement"] = {
+                **displacement_result.to_dict(),
+                "elapsed_ms": round(displacement_elapsed_ms, 2),
+            }
+        if displacement_result.excluded:
             if debug_record is not None:
                 debug_record["stage_outcome"] = "discard_displacement"
             return None
@@ -842,9 +787,6 @@ class TextRecognizer:
 
     def _skip_frame_displacement(self, frame: CycleFrame, frame_index: int) -> None:
         """通知多线程位移排序跳过已由前置初筛淘汰的采集帧。"""
-        self._ensure_displacement_state()
-        if not self.displacement_filter_config.enabled:
-            return
         displacement_filter = self._get_displacement_filter(frame.cycle_id, frame.camera_serial)
         displacement_filter.skip_frame(frame_index)
 
@@ -853,14 +795,8 @@ class TextRecognizer:
         frame: CycleFrame,
         frame_index: int,
         roi_image: np.ndarray,
-    ) -> DisplacementFilterResult | None:
+    ) -> DisplacementFilterResult:
         """按采集顺序将合格帧与基准帧做相位对比并判定去留。"""
-        # 跳过已停用的位移阶段。
-        self._ensure_displacement_state()
-        config = self.displacement_filter_config
-        if not config.enabled:
-            return None
-
         # 送入真实采集顺序和传感器行偏移。
         displacement_filter = self._get_displacement_filter(frame.cycle_id, frame.camera_serial)
         try:
@@ -935,6 +871,7 @@ class TextRecognizer:
         frames: tuple[CycleFrame, ...],
         qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT,
         *,
+        displacement_config: DisplacementFilterConfig | None = None,
         frame_debug_records: dict[int, dict] | None = None,
     ) -> PreparedFrameSelection:
         """按顺序完成 ROI 准备、三项初筛，并按目标数量增强合格帧。
@@ -942,6 +879,7 @@ class TextRecognizer:
         Args:
             frames: 按采集顺序排列的原始周期帧。
             qualified_frame_count: 本轮最多送入 OCR 的合格帧数。
+            displacement_config: 本机本次监测的位移参数。
             frame_debug_records: 可选逐帧调试容器，按 1 起始序号写入初筛明细。
 
         Returns:
@@ -953,7 +891,7 @@ class TextRecognizer:
         # 初始化本轮统计，重置所涉周期的位移状态并收集全部初筛合格帧。
         stats = FrameProcessingStats(raw_frame_count=len(frames))
         for camera_serial, cycle_id in {(frame.camera_serial, frame.cycle_id) for frame in frames}:
-            self.reset_displacement_filter(cycle_id, camera_serial)
+            self.reset_displacement_filter(cycle_id, camera_serial, displacement_config=displacement_config)
         preparation_started_at = time.perf_counter()
         qualified_roi_frames: list[tuple[int, PreparedROIFrame]] = []
         try:

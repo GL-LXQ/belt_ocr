@@ -49,11 +49,8 @@ beforeEach(() => {
     camera_gain: 0,
     capture_qualified_frame_count: 24,
     capture_timeout_ms: 3000,
-    'displacement_filter.enabled': true,
     'displacement_filter.min_shift_px': 100,
     'displacement_filter.min_response': 0.45,
-    'displacement_filter.motion_roi_top': 465,
-    'displacement_filter.motion_roi_bottom': 580,
     'diagnostics.enabled': true,
     'diagnostics.max_cycles': 20,
     'ocr.final_text_min_confidence': 0.9,
@@ -151,13 +148,10 @@ describe('相机采集配置', () => {
       '增益',
       '目标合格帧数',
       '采集超时时间',
-      '横向位移去重',
       '最小横向位移',
       '相位响应门槛',
-      '位移条带上沿',
-      '位移条带下沿',
     ])
-    expect(camera.findAll('.el-input input')).toHaveLength(8)
+    expect(camera.findAll('.el-input input')).toHaveLength(6)
     expect(camera.find('#camera_frame_rate_enabled').exists()).toBe(false)
     expect(camera.find('#camera_frame_rate_fps').exists()).toBe(false)
     expect(camera.find('select').exists()).toBe(false)
@@ -598,15 +592,19 @@ describe('相机采集配置', () => {
     expect(wrapper.text()).toContain('/project/debug_cycles/index.html')
   })
 
-  it('新增位移去重、OCR、IO 去抖与日志级别参数可联动禁用并提交保存', async () => {
+  it('位移门槛始终可编辑，随 OCR、IO 去抖和日志级别一并保存', async () => {
     wrapper = mount(ConfigurationView)
     await flushPromises()
 
-    // 关闭位移去重开关后禁用四个位移参数，开启后恢复编辑。
-    await wrapper.get('[aria-label="横向位移去重"]').trigger('click')
-    expect(wrapper.get('[id="displacement_filter.min_shift_px"]').attributes('disabled')).toBeDefined()
-    await wrapper.get('[aria-label="横向位移去重"]').trigger('click')
-    expect(wrapper.get('[id="displacement_filter.min_shift_px"]').attributes('disabled')).toBeUndefined()
+    // 位移分组只显示两个公共门槛。
+    for (const field of ['enabled', 'motion_roi_top', 'motion_roi_bottom']) {
+      expect(wrapper.find(`[id="displacement_filter.${field}"]`).exists()).toBe(false)
+    }
+    for (const field of ['min_shift_px', 'min_response']) {
+      expect(
+        wrapper.get(`[id="displacement_filter.${field}"]`).attributes('disabled'),
+      ).toBeUndefined()
+    }
 
     // 关闭周期调试报告开关后禁用保留轮数，重新打开后可修改。
     await wrapper.get('[aria-label="周期调试报告"]').trigger('click')
@@ -621,23 +619,22 @@ describe('相机采集配置', () => {
     await wrapper.get('[id="diagnostics.max_cycles"]').setValue('50')
     await wrapper.get('[id="displacement_filter.min_shift_px"]').setValue('120')
     await wrapper.get('[id="displacement_filter.min_response"]').setValue('0.5')
-    await wrapper.get('[id="displacement_filter.motion_roi_top"]').setValue('450')
-    await wrapper.get('[id="displacement_filter.motion_roi_bottom"]').setValue('590')
     await wrapper.get('[aria-label="日志级别"] input[value="DEBUG"]').setValue(true)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
 
     const saveRequest = vi.mocked(api).mock.calls.find(([, options]) => options?.method === 'PUT')!
-    expect(JSON.parse(saveRequest[1]!.body as string).settings).toMatchObject({
+    const savedSettings = JSON.parse(saveRequest[1]!.body as string).settings
+    for (const field of ['enabled', 'motion_roi_top', 'motion_roi_bottom']) {
+      expect(Object.keys(savedSettings)).not.toContain(`displacement_filter.${field}`)
+    }
+    expect(savedSettings).toMatchObject({
       di_debounce_ms: 200,
       'ocr.final_text_min_confidence': 0.85,
       'ocr.worker_count': 2,
       'diagnostics.max_cycles': 50,
-      'displacement_filter.enabled': true,
       'displacement_filter.min_shift_px': 120,
       'displacement_filter.min_response': 0.5,
-      'displacement_filter.motion_roi_top': 450,
-      'displacement_filter.motion_roi_bottom': 590,
       'logging.log_level': 'DEBUG',
     })
   })

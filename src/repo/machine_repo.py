@@ -10,8 +10,11 @@ from src.config_util import (
     DEFAULT_CAMERA_REGION,
     DEFAULT_FREQUENCY_EXPOSURE,
     DEFAULT_FREQUENCY_REGION,
+    DEFAULT_MOTION_BAND,
     FREQUENCY_MACHINE_FIELDS,
     FREQUENCY_ROI_FIELDS,
+    MIN_MOTION_HEIGHT,
+    MOTION_BAND_FIELDS,
 )
 from src.repo.sqlite_config import SQLITE_BUSY_TIMEOUT_SECONDS, configure_sqlite_connection
 
@@ -73,6 +76,7 @@ class MachineRepo:
         remark: str | None = None,
         *,
         camera_region: tuple[int, int, int, int] = DEFAULT_CAMERA_REGION,
+        motion_band: tuple[int, int] = DEFAULT_MOTION_BAND,
         capture_fps: float | None = None,
         frequency_region: tuple[int, int, int, int] = DEFAULT_FREQUENCY_REGION,
         frequency_exposure: float = DEFAULT_FREQUENCY_EXPOSURE,
@@ -86,6 +90,7 @@ class MachineRepo:
             enabled: 是否启用，默认启用。
             remark: 机器备注，默认无备注。
             camera_region: 已校验的本机 X、Y、宽、高。
+            motion_band: 本机位移条带的传感器起始行和结束行。
             capture_fps: 已校验的固定帧率；省略时保存为空。
             frequency_region: 已校验的频率相机 ROI。
             frequency_exposure: 已校验的频率相机手动曝光值。
@@ -102,9 +107,9 @@ class MachineRepo:
             cursor = connection.execute(
                 "INSERT INTO machine "
                 "(machine_name, camera_serial, frequency_meter_serial, enabled, remark, "
-                "roi_x, roi_y, roi_width, roi_height, capture_fps, "
+                "roi_x, roi_y, roi_width, roi_height, motion_roi_top, motion_roi_bottom, capture_fps, "
                 "frequency_roi_x, frequency_roi_y, frequency_roi_width, frequency_roi_height, frequency_exposure) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     machine_name,
                     camera_serial,
@@ -112,6 +117,7 @@ class MachineRepo:
                     enabled,
                     remark,
                     *camera_region,
+                    *motion_band,
                     capture_fps,
                     *frequency_region,
                     frequency_exposure,
@@ -197,6 +203,7 @@ class MachineRepo:
             rows = connection.execute(
                 "SELECT id, machine_name, camera_serial, frequency_meter_serial, "
                 "enabled, created_at, updated_at, remark, roi_x, roi_y, roi_width, roi_height, capture_fps, "
+                "motion_roi_top, motion_roi_bottom, "
                 "frequency_roi_x, frequency_roi_y, frequency_roi_width, frequency_roi_height, frequency_exposure "
                 "FROM machine "
                 "WHERE is_deleted = 0 ORDER BY id"
@@ -233,24 +240,25 @@ class MachineRepo:
         # 复用全部机器查询并过滤出已启用机器。
         return [machine for machine in self.list_all() if machine["enabled"]]
 
-    def get_frequency_region(self, machine_id: int) -> dict[str, int] | None:
-        """按编号读取现有的频率相机 ROI。
+    def get_camera_regions(self, machine_id: int) -> dict[str, int] | None:
+        """读取局部更新需要的两台相机区域和位移条带。
 
         Args:
             machine_id: 未删除机器的编号。
 
         Returns:
-            ROI 的四个字段；没有对应机器时返回 None。
+            皮带相机纵向范围、位移条带和频率相机 ROI。机器不存在时返回 None。
         """
-        # 读取当前数据库中保存的四个 ROI 字段。
-        columns = ", ".join(FREQUENCY_ROI_FIELDS)
+        # 读取校验区域边界所需的原值。
+        region_fields = ("roi_y", "roi_height", *MOTION_BAND_FIELDS, *FREQUENCY_ROI_FIELDS)
+        columns = ", ".join(region_fields)
         with closing(sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
             configure_sqlite_connection(connection)
             row = connection.execute(
                 f"SELECT {columns} FROM machine WHERE id = ? AND is_deleted = 0",
                 (machine_id,),
             ).fetchone()
-        return dict(zip(FREQUENCY_ROI_FIELDS, row)) if row is not None else None
+        return dict(zip(region_fields, row)) if row is not None else None
 
     def update(
         self,
@@ -262,6 +270,7 @@ class MachineRepo:
         remark: str | None,
         *,
         camera_region: tuple[int, int, int, int] | None = None,
+        motion_band: tuple[int, int] | None = None,
         capture_fps: float | None = None,
         frequency_settings: dict[str, int | float] | None = None,
     ) -> int:
@@ -275,6 +284,7 @@ class MachineRepo:
             enabled: 修改后的启用状态。
             remark: 修改后的备注，无备注时为 None。
             camera_region: 本机区域；未提交时保留数据库中的区域。
+            motion_band: 提交的本机位移条带。
             capture_fps: 单机固定帧率；未提交时保留该机器已有值。
             frequency_settings: 提交且已校验的频率相机字段。
 
@@ -288,6 +298,11 @@ class MachineRepo:
         if camera_region is not None:
             assignments += ", roi_x = ?, roi_y = ?, roi_width = ?, roi_height = ?"
             values += camera_region
+
+        # 只在编辑条带时更新两个传感器行号。
+        if motion_band is not None:
+            assignments += ", motion_roi_top = ?, motion_roi_bottom = ?"
+            values += motion_band
 
         # 只在提交帧率时替换该机器已有的帧率。
         if capture_fps is not None:
@@ -378,6 +393,7 @@ class MachineRepo:
     def create_table(
         connection: sqlite3.Connection,
         *,
+        default_motion_band: tuple[int, int] | None = DEFAULT_MOTION_BAND,
         default_frequency_region: tuple[int, int, int, int] = DEFAULT_FREQUENCY_REGION,
         default_frequency_exposure: float = DEFAULT_FREQUENCY_EXPOSURE,
     ) -> None:
@@ -385,6 +401,7 @@ class MachineRepo:
 
         Args:
             connection: 初始化流程提供的数据库连接。
+            default_motion_band: 旧库补列时使用的默认条带。为 None 时采用各机完整 ROI。
             default_frequency_region: 已校验的频率相机 ROI 默认值。
             default_frequency_exposure: 已校验的频率相机手动曝光默认值。
 
@@ -397,6 +414,10 @@ class MachineRepo:
         for name, value, minimum in zip(FREQUENCY_ROI_FIELDS, default_frequency_region, (0, 0, 1, 1)):
             configuration_columns[name] = f"INTEGER NOT NULL DEFAULT {value:d} CHECK ({name} >= {minimum})"
         configuration_columns["frequency_exposure"] = f"REAL NOT NULL DEFAULT {int(default_frequency_exposure):d}"
+
+        # 用 YAML 的条带默认值创建两列。
+        for name, value in zip(MOTION_BAND_FIELDS, default_motion_band or DEFAULT_MOTION_BAND):
+            configuration_columns[name] = f"INTEGER NOT NULL DEFAULT {value:d} CHECK ({name} >= 0)"
 
         # 新库与旧库迁移共用相同的机器配置列定义。
         configuration_columns_sql = ",\n".join(
@@ -422,6 +443,15 @@ class MachineRepo:
         for name, definition in configuration_columns.items():
             if name not in existing_columns:
                 connection.execute(f"ALTER TABLE machine ADD COLUMN {name} {definition}")
+
+        # 首次补条带列时，将装不下默认条带的旧机器设为完整 ROI。
+        if not existing_columns.issuperset(MOTION_BAND_FIELDS):
+            connection.execute(
+                "UPDATE machine SET motion_roi_top = roi_y, motion_roi_bottom = roi_y + roi_height "
+                "WHERE ? OR motion_roi_top < roi_y OR motion_roi_bottom > roi_y + roi_height "
+                "OR motion_roi_bottom - motion_roi_top < ?",
+                (default_motion_band is None, MIN_MOTION_HEIGHT),
+            )
 
         # 为有旧配置的机器迁移首档帧率。
         MachineRepo.migrate_capture_fps(connection, existing_columns)

@@ -19,6 +19,7 @@ from src.config_util import (
     AppConfig,
     DEFAULT_FREQUENCY_EXPOSURE,
     DEFAULT_FREQUENCY_REGION,
+    load_default_motion_band,
     load_frequency_camera_defaults,
     read_configuration_settings,
 )
@@ -145,8 +146,17 @@ def create_app(
                     logger.warning("频率相机默认配置 %s 无效，旧库补列使用程序默认值。%s", error.field, error)
                     frequency_region = DEFAULT_FREQUENCY_REGION
                     frequency_exposure = DEFAULT_FREQUENCY_EXPOSURE
+
+                # 读取旧机台补列用的位移条带。
+                try:
+                    motion_band = load_default_motion_band(configuration_directory)
+                except ValueError as error:
+                    logger.warning("默认位移条带无效，旧库补列使用各机完整 ROI。%s", error)
+                    motion_band = None
+
                 initialize_database_schema(
                     database_path,
+                    default_motion_band=motion_band,
                     default_frequency_region=frequency_region,
                     default_frequency_exposure=frequency_exposure,
                 )

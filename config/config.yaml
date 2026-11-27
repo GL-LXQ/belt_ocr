@@ -22,11 +22,10 @@ camera:
   camera_line_source: ExposureStartActive     # 线路输出的信号源；ExposureStartActive 为相机提供的曝光相关信号名称。
   camera_strobe_enabled: true     # 是否启用相机的 StrobeEnable 频闪输出功能
   displacement_filter:
-    enabled: true
     min_shift_px: 100      # 相对上一张基准帧的最小横向位移门槛，单位为原始 ROI 像素。
     min_response: 0.45    # 相位相关响应门槛；低于该值按拿不准保留并更新基准。
-    motion_roi_top: 465    # 位移计算条带的传感器起始行。
-    motion_roi_bottom: 580 # 位移计算条带的传感器结束行，不包含此行。
+    motion_roi_top: 465    # 新建机器和离线调试默认条带的传感器起始行。
+    motion_roi_bottom: 580 # 新建机器和离线调试默认条带的传感器结束行，不含此行。
 
 # OCR 模型、进程和文字检测
 ocr:

@@ -257,29 +257,6 @@ def build_worker_cycle_diagnostics(
     }
 
 
-def build_displacement_debug(displacement_result: object | None, elapsed_ms: float) -> dict:
-    """整理单帧锚点相位去重的调试字段。
-
-    Args:
-        displacement_result: 单帧相位位移判定结果，位移过滤关闭时为 None。
-        elapsed_ms: 单帧位移判定耗时毫秒数。
-
-    Returns:
-        包含开关状态、判定结果与耗时的字典。
-    """
-    if displacement_result is None:
-        return {
-            "enabled": False,
-            "excluded": False,
-            "decision": "keep_disabled",
-        }
-    return {
-        "enabled": True,
-        **displacement_result.to_dict(),
-        "elapsed_ms": round(elapsed_ms, 2),
-    }
-
-
 def record_selection_outcomes(
     frame_debug_records: dict[int, dict],
     selected_roi_frames: list[tuple[int, object]],

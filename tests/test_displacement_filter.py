@@ -144,15 +144,23 @@ def test_displacement_state_isolated_by_camera_and_cycle(monkeypatch):
     monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_: ((10.0, 0.0), 0.9))
     image = np.zeros((192, 1280), dtype=np.uint8)
     recognizer = recognizer_module.TextRecognizer.__new__(recognizer_module.TextRecognizer)
-    first_camera = recognizer._get_displacement_filter("cycle-1", "camera-1")
-    second_camera = recognizer._get_displacement_filter("cycle-1", "camera-2")
-    next_cycle = recognizer._get_displacement_filter("cycle-2", "camera-1")
+    # 为同名周期的两台相机和首台相机的下一轮分别登记条带。
+    first_config = DisplacementFilterConfig(motion_roi_top=450, motion_roi_bottom=500)
+    second_config = DisplacementFilterConfig(motion_roi_top=570, motion_roi_bottom=620)
+    first_camera = recognizer.reset_displacement_filter("cycle-1", "camera-1", displacement_config=first_config)
+    second_camera = recognizer.reset_displacement_filter("cycle-1", "camera-2", displacement_config=second_config)
+    next_cycle = recognizer.reset_displacement_filter("cycle-2", "camera-1", displacement_config=first_config)
+
+    # 检查相机和周期对应的过滤器，再逐帧建立各自的基准。
+    assert recognizer._get_displacement_filter("cycle-1", "camera-1").config == first_config
+    assert recognizer._get_displacement_filter("cycle-1", "camera-2").config == second_config
+    assert recognizer._get_displacement_filter("cycle-2", "camera-1").config == first_config
     for displacement_filter in (first_camera, second_camera, next_cycle):
         assert displacement_filter.evaluate_frame(image, frame_index=1).decision == "keep_first"
         assert displacement_filter.evaluate_frame(image, frame_index=2).decision == "discard_insufficient_shift"
 
     # 重置指定相机周期只清空其自身基准。
-    restarted = recognizer.reset_displacement_filter("cycle-1", "camera-1")
+    restarted = recognizer.reset_displacement_filter("cycle-1", "camera-1", displacement_config=first_config)
     assert restarted.evaluate_frame(image, frame_index=1).decision == "keep_first"
     assert second_camera.evaluate_frame(image, frame_index=3).decision == "discard_insufficient_shift"
     assert next_cycle.evaluate_frame(image, frame_index=3).decision == "discard_insufficient_shift"
@@ -275,12 +283,14 @@ def test_config_loads_phase_parameters_with_100px_default_and_accepts_legacy_key
 @pytest.mark.parametrize(
     "changes, message",
     [
-        ({"enabled": "yes"}, "enabled"),
+        ({"motion_roi_top": -1}, "条带上下沿（px）"),
+        ({"motion_roi_bottom": False}, "条带上下沿（px）"),
+        ({"motion_roi_bottom": -1}, "条带上下沿（px）"),
         ({"min_shift_px": 0}, "min_shift_px"),
         ({"min_response": 1.2}, "min_response"),
         ({"min_shift_px": float("inf")}, "min_shift_px"),
         ({"motion_roi_top": 580}, "motion_roi_top"),
-        ({"motion_roi_bottom": 580.5}, "条带行号必须是整数"),
+        ({"motion_roi_bottom": 580.5}, "条带上下沿（px）必须是整数"),
     ],
 )
 def test_phase_configuration_validation(changes, message, tmp_path):

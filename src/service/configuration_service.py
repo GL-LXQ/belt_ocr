@@ -51,11 +51,8 @@ EDITABLE_SECTIONS = {
     "camera_line_mode": "camera",
     "camera_line_source": "camera",
     "camera_strobe_enabled": "camera",
-    "displacement_filter.enabled": "camera",
     "displacement_filter.min_shift_px": "camera",
     "displacement_filter.min_response": "camera",
-    "displacement_filter.motion_roi_top": "camera",
-    "displacement_filter.motion_roi_bottom": "camera",
     "modbus_serial_port": "io",
     "modbus_baudrate": "io",
     "modbus_unit_id": "io",
@@ -81,8 +78,6 @@ INTEGER_FIELDS = {
     "capture_qualified_frame_count",
     "capture_timeout_ms",
     "diagnostics.max_cycles",
-    "displacement_filter.motion_roi_top",
-    "displacement_filter.motion_roi_bottom",
     "modbus_baudrate",
     "modbus_unit_id",
     "di_debounce_ms",
@@ -97,7 +92,6 @@ INTEGER_FIELDS = {
 }
 BOOLEAN_FIELDS = {
     "diagnostics.enabled",
-    "displacement_filter.enabled",
 }
 FINITE_NUMBER_FIELDS = {
     "ocr.final_text_min_confidence",
@@ -122,6 +116,10 @@ def merge_commented_configuration_values(
     Returns:
         None，变更值已写入配置树。
     """
+    # 同步删除已清理的旧配置键。
+    for name in original_settings.keys() - updated_settings.keys():
+        del commented_settings[name]
+
     # 逐层更新映射中的配置值。
     for name, value in updated_settings.items():
         original_value = original_settings.get(name)
@@ -185,11 +183,13 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
     if isinstance(settings["default_roi"], tuple):
         settings["default_roi"] = list(settings["default_roi"])
 
-    # 展开相机位移去重参数，避免原始嵌套对象继续出现在只读区。
+    # 系统配置页只展示两个公共位移门槛。
     settings.pop("displacement_filter", None)
     raw_displacement = (document.get("camera") or {}).get("displacement_filter")
     for field_definition in fields(DisplacementFilterConfig):
         key = f"displacement_filter.{field_definition.name}"
+        if key not in EDITABLE_SECTIONS:
+            continue
         default_value = (
             int(field_definition.default)
             if isinstance(field_definition.default, float) and field_definition.default.is_integer()
@@ -308,6 +308,11 @@ class ConfigurationService:
         if not isinstance(draft, dict):
             raise ValidationError("配置草稿必须是字段字典。")
         document = deepcopy(self.document)
+
+        # 保存时清理现场 YAML 中的旧位移开关。
+        displacement_section = (document.get("camera") or {}).get("displacement_filter")
+        if isinstance(displacement_section, dict):
+            displacement_section.pop("enabled", None)
 
         # 拒绝伪造的只读或未知字段修改，不将展示用绝对路径写回。
         for name, value in draft.items():
@@ -471,17 +476,17 @@ class ConfigurationService:
             field = next((field.name for field in fields(AppConfig) if field.name in message), None)
             if "频率范围" in message:
                 field = "minimum_frequency_hz"
-            elif "displacement_filter." in message:
+            elif "displacement_filter" in message:
                 field = next(
                     (
                         key
                         for key in EDITABLE_SECTIONS
                         if key.startswith("displacement_filter.") and key in message
                     ),
-                    "displacement_filter.enabled",
+                    None,
                 )
-            elif "motion_roi_top" in message or "条带行号" in message:
-                field = "displacement_filter.motion_roi_top"
+                if field is None:
+                    message = f"请检查 config.yaml 中的 camera.displacement_filter。{message}"
             raise ValidationError(f"配置校验失败：{message}", field=field) from error
         return (
             document,

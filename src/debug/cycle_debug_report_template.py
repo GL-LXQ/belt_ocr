@@ -2712,6 +2712,13 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           container.append(group);
         }
 
+        const thresholds = report.thresholds || {};
+        if (thresholds.motion_roi_top != null && thresholds.motion_roi_bottom != null) {
+          appendFactDivider(container);
+          const band = `[${thresholds.motion_roi_top}, ${thresholds.motion_roi_bottom})`;
+          appendFactPair(container, '位移条带（传感器行）', band);
+        }
+
         const frequency = report.frequency || null;
         if (frequency && frequency.latest_hz != null) {
           appendFactDivider(container);
@@ -2934,7 +2941,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           class: 'svg-motion-box',
         });
         const title = createSvg('title');
-        title.textContent = `相位计算条带 y=${y1}..${y2}`;
+        title.textContent = `相位计算区域（ROI 像素）X [${x1}, ${x2})，Y [${y1}, ${y2})`;
         rect.append(title);
         group.append(rect);
       }
@@ -3240,7 +3247,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
             items.push({ swatch: 'is-edge-line', label: `边缘禁区 ${frame.edge.edge_width}px` });
             items.push({ swatch: 'is-edge-hit', label: '边缘命中' });
           } else if (disp && disp.enabled !== false && disp.motion_box) {
-            items.push({ swatch: 'is-motion', label: `相位条带 y=${disp.motion_box[1]}–${disp.motion_box[3]}` });
+            items.push({ swatch: 'is-motion', label: `相位条带（ROI 行）[${disp.motion_box[1]}, ${disp.motion_box[3]})` });
           }
         } else if (effectiveLayer === 'det1' && det) {
           items.push({ swatch: 'is-det1', label: `一检框 (${(det.first_polygons || []).length})` });

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from src.enums import AbnormalHandlingStatus, EventType
 from src.logging_config import summarize_log_reason
-from src.config_util import AppConfig, DEFAULT_FREQUENCY_EXPOSURE, DEFAULT_FREQUENCY_REGION
+from src.config_util import AppConfig, DEFAULT_FREQUENCY_EXPOSURE, DEFAULT_FREQUENCY_REGION, DEFAULT_MOTION_BAND
 from src.repo.machine_repo import MachineRepo
 from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo, FrequencyRevision
 from src.repo.abnormal_event_repo import AbnormalEventRepo
@@ -44,6 +44,7 @@ def initialize_database_schema(
     database_path: Path,
     machine_repo=None,
     *,
+    default_motion_band: tuple[int, int] | None = DEFAULT_MOTION_BAND,
     default_frequency_region: tuple[int, int, int, int] = DEFAULT_FREQUENCY_REGION,
     default_frequency_exposure: float = DEFAULT_FREQUENCY_EXPOSURE,
 ) -> None:
@@ -52,6 +53,7 @@ def initialize_database_schema(
     Args:
         database_path: 统一 SQLite 数据库路径。
         machine_repo: 可选机器仓储实例。
+        default_motion_band: 旧库补列时使用的默认条带，值无效时传 None 并采用各机完整 ROI。
         default_frequency_region: 旧库补列使用的频率相机 ROI 默认值。
         default_frequency_exposure: 旧库补列使用的频率相机手动曝光默认值。
 
@@ -76,6 +78,7 @@ def initialize_database_schema(
                     # 在当前事务中创建或幂等升级机器配置表。
                     machine_repository.create_table(
                         connection,
+                        default_motion_band=default_motion_band,
                         default_frequency_region=default_frequency_region,
                         default_frequency_exposure=default_frequency_exposure,
                     )
@@ -136,6 +139,7 @@ class Database:
             initialize_database_schema(
                 self.config.database_path,
                 self.machine_repo,
+                default_motion_band=self.config.displacement_filter.motion_band,
                 default_frequency_region=self.config.default_roi,
                 default_frequency_exposure=self.config.default_exposure,
             )

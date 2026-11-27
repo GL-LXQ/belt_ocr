@@ -641,6 +641,7 @@ class MachineRuntime:
                 stop_qualified_frame_capture,
                 self.config.capture_qualified_frame_count,
                 sensor_roi_y=self.machine_config.camera_region[1],
+                displacement_config=self.machine_config.displacement_filter,
                 collect_debug=self.cycle_debug_writer is not None,
             )
             cycle_context.frame_screening = screening
@@ -2160,6 +2161,7 @@ class MachineRuntime:
                         frames,
                         self.config.capture_qualified_frame_count,
                         sensor_roi_y=self.machine_config.camera_region[1],
+                        displacement_config=self.machine_config.displacement_filter,
                     )
                 else:
                     cycle_frames, qualified_frames = await run_blocking_operation(
@@ -2170,6 +2172,7 @@ class MachineRuntime:
                         frames,
                         self.config.capture_qualified_frame_count,
                         sensor_roi_y=self.machine_config.camera_region[1],
+                        displacement_config=self.machine_config.displacement_filter,
                         frame_debug_records=frame_debug_records,
                     )
 

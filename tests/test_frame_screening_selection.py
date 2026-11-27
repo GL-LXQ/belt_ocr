@@ -4,11 +4,11 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import pytest
 
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
-from src.config_util import DisplacementFilterConfig
 from src.ocr_pipeline.image_preprocess import ImagePreprocessor
 import src.text_recognizer as text_recognizer_module
 
@@ -20,7 +20,6 @@ def create_recognizer():
     )
     recognizer.roi_config = SimpleNamespace(enabled=False)
     recognizer.preprocessor = ImagePreprocessor(SimpleNamespace(enabled=False))
-    recognizer.displacement_filter_config = DisplacementFilterConfig(enabled=False)
     return recognizer
 
 
@@ -72,6 +71,9 @@ def test_create_cycle_frame_preserves_identity_pixels_and_receiving_time(monkeyp
 
 
 def test_incremental_screening_keeps_serial_selection_pixels_and_metadata(monkeypatch):
+    # 低相位响应时保留合格帧。
+    monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_: ((0.0, 0.0), 0.1))
+
     # 分别通过无字帧和边缘规则淘汰不同图片，保留三十张合格图片。
     monkeypatch.setattr(
         text_recognizer_module,
@@ -92,6 +94,7 @@ def test_incremental_screening_keeps_serial_selection_pixels_and_metadata(monkey
     )
 
     # 按采集顺序逐帧初筛，再使用共用入口增强前 24 张合格帧。
+    recognizer.reset_displacement_filter("cycle-1", "camera-1")
     stats = text_recognizer_module.FrameProcessingStats(len(camera_frames))
     qualified_roi_frames = []
     for frame_index, frame in enumerate(serial_frames, start=1):

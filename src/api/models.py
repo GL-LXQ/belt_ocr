@@ -53,6 +53,8 @@ class MachineInput(BaseModel):
     roi_y: int | None = Field(default=None, strict=True)
     roi_width: int | None = Field(default=None, strict=True)
     roi_height: int | None = Field(default=None, strict=True)
+    motion_roi_top: int | None = Field(default=None, strict=True)
+    motion_roi_bottom: int | None = Field(default=None, strict=True)
     capture_fps: float | None = Field(default=None, strict=True)
     frequency_roi_x: int | None = Field(default=None, strict=True)
     frequency_roi_y: int | None = Field(default=None, strict=True)

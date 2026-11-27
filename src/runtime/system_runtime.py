@@ -16,8 +16,8 @@ from src.logging_config import format_exception_traceback, summarize_log_reason
 from src.camera.camera import Camera
 from src.camera.hikrobot_sdk import load_mvs_sdk
 from src.debug.cycle_debug_report import CycleDebugReportWriter
-from src.exceptions import MvsError, OcrAbortedError, OcrProcessError
-from src.config_util import AppConfig, MachineConfig, validate_frequency_region, validate_io_configuration
+from src.exceptions import MachineServiceError, MvsError, OcrAbortedError, OcrProcessError
+from src.config_util import AppConfig, validate_io_configuration
 from src.repo.machine_repo import MachineRepo
 from src.service.machine_service import MachineService
 from src.frequency_adapter import FrequencyAdapter
@@ -71,7 +71,6 @@ class SystemRuntime:
 
         # 从同一配置目录读取公共 OCR 参数，开启调试模式时创建后台报告写入器。
         self.text_recognizer = TextRecognizer(configuration_directory)
-        self.text_recognizer.displacement_filter_config = config.displacement_filter
         self.cycle_debug_writer = (
             CycleDebugReportWriter(
                 self.text_recognizer.cycle_debug_output_dir,
@@ -248,34 +247,18 @@ class SystemRuntime:
         if not enabled_machines:
             raise ValueError("没有启用的机器，请先在机器管理页添加并启用机器。")
 
-        # 在创建采集资源前，组装并校验全部单机快照。
+        # 逐台校验本次要启用的机器设置。
         machine_configs = []
-        frequency_camera_size = (self.config.camera_width, self.config.camera_height)
-        for machine_row in enabled_machines:
-            # 组装机器身份与公共相机运行参数。
-            machine_config = MachineConfig(
-                machine_id=str(machine_row["id"]),
-                machine_name=machine_row["machine_name"],
-                camera_serial=machine_row["camera_serial"],
-                frequency_meter_serial=machine_row["frequency_meter_serial"],
-                camera_region=(
-                    machine_row["roi_x"],
-                    machine_row["roi_y"],
-                    machine_row["roi_width"],
-                    machine_row["roi_height"],
-                ),
-                capture_fps=self.machine_service.get_machine_capture_fps(machine_row),
-                camera_pixel_format=self.config.camera_pixel_format,
-                camera_exposure_time_us=self.config.camera_exposure_time_us,
-                camera_gain=self.config.camera_gain,
-                camera_line_selector=self.config.camera_line_selector,
-                camera_line_mode=self.config.camera_line_mode,
-                camera_line_source=self.config.camera_line_source,
-                camera_strobe_enabled=self.config.camera_strobe_enabled,
-                frequency_region=validate_frequency_region(machine_row, frequency_camera_size),
-                frequency_exposure=machine_row["frequency_exposure"],
-            )
-            machine_configs.append(machine_config)
+        machine_errors = []
+        for machine in enabled_machines:
+            try:
+                machine_configs.append(self.machine_service.build_machine_config(machine, self.config))
+            except MachineServiceError as error:
+                machine_errors.append(str(error))
+
+        # 在分配采集资源前报告所有需要修改的机台。
+        if machine_errors:
+            raise MachineServiceError("\n".join(machine_errors))
 
         # 按启用机器数量创建本次监测共用的采集线程池。
         self.capture_executor = ThreadPoolExecutor(

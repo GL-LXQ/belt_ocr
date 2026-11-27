@@ -1,6 +1,7 @@
 """验证多机硬件区域隔离、局部坐标和模拟图片输入。"""
 
 from dataclasses import replace
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,7 +12,8 @@ import pytest
 from scripts import generate_ocr_history_data as history_module
 from scripts.simulate_cycle import load_camera_frames
 from src.camera.hikrobot_sdk import CameraFrame, MvsError, PIXEL_TYPE_MONO8
-from src.config_util import FREQUENCY_ROI_FIELDS
+from src.config_util import FREQUENCY_ROI_FIELDS, DisplacementFilterConfig
+from src.exceptions import MachineServiceError
 from src.ocr_pipeline.config import load_ocr_pipeline_config
 from src.ocr_pipeline.ocr_engine import BeltOCREngine
 from src.repo.machine_repo import MachineRepo
@@ -19,6 +21,51 @@ from src.runtime.system_runtime import SystemRuntime
 from src.text_recognizer import FrameProcessingStats, TextRecognizer
 from src import text_recognizer as recognizer_module
 from test_camera_connection_audit import camera_environment, FakeOwnershipLock
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "top,bottom,height",
+    [(435, 500, 192), (550, 629, 192), (550, 549, 192), (550, 581, 192), (465.5, 520, 192), (436, 460, 24)],
+)
+async def test_invalid_enabled_band_rejects_start_before_opening_devices(camera_environment, top, bottom, height):
+    """启动前列出条带无效的全部启用机台。"""
+    configuration, sdk = camera_environment
+    with sqlite3.connect(configuration.database_path) as connection:
+        connection.execute("UPDATE machine SET motion_roi_top = roi_y - 1 WHERE id = 1")
+        connection.execute(
+            "UPDATE machine SET motion_roi_top = ?, motion_roi_bottom = ?, roi_height = ? WHERE id = 3",
+            (top, bottom, height),
+        )
+
+    # 校验失败时还没有分配任何机器的采集资源。
+    runtime = SystemRuntime(configuration, FakeOwnershipLock())
+    try:
+        with pytest.raises(MachineServiceError, match="测试机器3（3）.*位移条带") as failure:
+            await runtime.start()
+        assert "测试机器1（1）的位移条带" in str(failure.value)
+        assert "测试机器2" not in str(failure.value)
+        assert not runtime.accepting_signals
+        assert not runtime.machines
+        assert sdk.opened_serials == []
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_disabled_machine_band_does_not_block_start(camera_environment):
+    """未启用机器的条带不参与本次启动校验。"""
+    configuration, sdk = camera_environment
+    with sqlite3.connect(configuration.database_path) as connection:
+        connection.execute("UPDATE machine SET motion_roi_bottom = motion_roi_top, enabled = 0 WHERE id = 3")
+    runtime = SystemRuntime(configuration, FakeOwnershipLock())
+    try:
+        await runtime.start()
+        assert runtime.accepting_signals
+        assert set(runtime.machines) == {"1", "2", "4"}
+        assert "CAM3" not in sdk.opened_serials
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio
@@ -78,6 +125,19 @@ def test_different_sized_camera_frames_keep_local_origin_without_yaml_recrop(tmp
             camera_frame.camera_serial,
             camera_frame,
         )
+
+        # 为当前相机登记这一轮的完整 ROI 条带。
+        displacement_config = DisplacementFilterConfig(
+            motion_roi_top=frame.sensor_roi_y,
+            motion_roi_bottom=frame.sensor_roi_y + shape[0],
+        )
+        recognizer.reset_displacement_filter(
+            frame.cycle_id,
+            frame.camera_serial,
+            displacement_config=displacement_config,
+        )
+
+        # 验证局部图像尺寸和增强结果。
         stats = FrameProcessingStats(raw_frame_count=1)
         prepared = recognizer._filter_frame_for_ocr(frame, 1, stats)
         assert (prepared.roi_width, prepared.roi_height) == (shape[1], shape[0])
@@ -126,6 +186,7 @@ def test_generated_machine_roi_matches_generated_yaml_defaults(tmp_path, monkeyp
     (project_directory / "config/config.yaml").write_text(
         "application:\n  database_path: ../data/source.sqlite3\n  evidence_directory: ../evidence\n"
         "roi: {x: 32, y: 64, w: 320, h: 160}\n"
+        "camera: {displacement_filter: {motion_roi_top: 80, motion_roi_bottom: 156}}\n"
         "frequency: {default_roi: [8, 16, 240, 120], default_exposure: -7}\n",
         encoding="utf-8",
     )
@@ -134,6 +195,7 @@ def test_generated_machine_roi_matches_generated_yaml_defaults(tmp_path, monkeyp
     rows = MachineRepo(history_module.Path(result["database_path"])).list_all()
     saved_regions = [(row["roi_x"], row["roi_y"], row["roi_width"], row["roi_height"]) for row in rows]
     assert saved_regions == [(32, 64, 320, 160)] * 4
+    assert [(row["motion_roi_top"], row["motion_roi_bottom"]) for row in rows] == [(80, 156)] * 4
     assert [tuple(row[name] for name in FREQUENCY_ROI_FIELDS) for row in rows] == [(8, 16, 240, 120)] * 4
     assert [row["frequency_exposure"] for row in rows] == [-7] * 4
     configuration = load_ocr_pipeline_config(result["config_path"])

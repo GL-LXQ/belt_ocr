@@ -512,6 +512,13 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(
     configuration = replace(
         load_config(tmp_path),
         capture_timeout_ms=4500,
+        displacement_filter={
+            "enabled": False,
+            "min_shift_px": 115,
+            "min_response": 0.62,
+            "motion_roi_top": 800,
+            "motion_roi_bottom": 850,
+        },
     )
     captured_machine_configs = []
     captured_camera_parameters = []
@@ -539,6 +546,8 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(
                     "roi_y": 100,
                     "roi_width": 640,
                     "roi_height": 400,
+                    "motion_roi_top": 100 * machine_number,
+                    "motion_roi_bottom": 100 * machine_number + 40,
                     "capture_fps": 10.0,
                     "frequency_roi_x": machine_number * 2,
                     "frequency_roi_y": 40,
@@ -581,6 +590,9 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(
         assert machine_config.camera_exposure_time_us == 80.0
         assert machine_config.camera_gain == 0.0
         assert machine_config.camera_region == (machine_number * 4, 100, 640, 400)
+        assert machine_config.displacement_filter.motion_band == (100 * machine_number, 100 * machine_number + 40)
+        assert machine_config.displacement_filter.min_shift_px == 115
+        assert machine_config.displacement_filter.min_response == 0.62
         assert machine_config.capture_fps == 10
         assert machine_config.frequency_region == (machine_number * 2, 40, 320, 240)
         assert machine_config.frequency_exposure == -machine_number - 5
@@ -1483,11 +1495,11 @@ def test_new_configuration_fields_defaults_round_trip_and_apply_log_level(tmp_pa
     assert response_settings["ocr.final_text_min_confidence"] == 0.9
     assert response_settings["ocr.worker_count"] == 1
     assert response_settings["logging.log_level"] == "INFO"
-    assert response_settings["displacement_filter.enabled"] is True
+    assert "displacement_filter.enabled" not in response_settings
     assert response_settings["displacement_filter.min_shift_px"] == 100
     assert response_settings["displacement_filter.min_response"] == 0.45
-    assert response_settings["displacement_filter.motion_roi_top"] == 465
-    assert response_settings["displacement_filter.motion_roi_bottom"] == 580
+    assert "displacement_filter.motion_roi_top" not in response_settings
+    assert "displacement_filter.motion_roi_bottom" not in response_settings
 
     # 记录当前全局日志级别，保存后核对新级别即时生效并在结束时恢复。
     root_logger = logging.getLogger()
@@ -1503,11 +1515,8 @@ def test_new_configuration_fields_defaults_round_trip_and_apply_log_level(tmp_pa
                 "ocr.final_text_min_confidence": 0.85,
                 "ocr.worker_count": 2,
                 "logging.log_level": "debug",
-                "displacement_filter.enabled": False,
                 "displacement_filter.min_shift_px": 120.5,
                 "displacement_filter.min_response": 0.6,
-                "displacement_filter.motion_roi_top": 450,
-                "displacement_filter.motion_roi_bottom": 590,
             },
             lambda: {
                 "machines": [
@@ -1532,20 +1541,16 @@ def test_new_configuration_fields_defaults_round_trip_and_apply_log_level(tmp_pa
         assert document["ocr"]["worker_count"] == 2
         assert document["logging"]["log_level"] == "DEBUG"
         assert document["camera"]["displacement_filter"] == {
-            "enabled": False,
             "min_shift_px": 120.5,
             "min_response": 0.6,
-            "motion_roi_top": 450,
-            "motion_roi_bottom": 590,
         }
         runtime_config = load_config(tmp_path)
         pipeline_config = load_ocr_pipeline_config(configuration_path)
         assert runtime_config.di_debounce_ms == 220
-        assert runtime_config.displacement_filter.enabled is False
         assert runtime_config.displacement_filter.min_shift_px == 120.5
         assert runtime_config.displacement_filter.min_response == 0.6
-        assert runtime_config.displacement_filter.motion_roi_top == 450
-        assert runtime_config.displacement_filter.motion_roi_bottom == 590
+        assert runtime_config.displacement_filter.motion_roi_top == 465
+        assert runtime_config.displacement_filter.motion_roi_bottom == 580
         assert pipeline_config.diagnostics.max_cycles == 50
         assert pipeline_config.ocr.final_text_min_confidence == 0.85
         assert pipeline_config.ocr.worker_count == 2
@@ -1553,6 +1558,57 @@ def test_new_configuration_fields_defaults_round_trip_and_apply_log_level(tmp_pa
     finally:
         root_logger.setLevel(previous_root_level)
         src_logger.setLevel(previous_src_level)
+
+
+@pytest.mark.parametrize("legacy_enabled", [True, False])
+def test_save_removes_legacy_switch_without_changing_yaml_band(tmp_path, legacy_enabled):
+    """只清理旧位移开关的保存也会落盘，并保留条带和其他开关。"""
+    create_configuration_file(tmp_path)
+    configuration_path = tmp_path / "config.yaml"
+    document = yaml.safe_load(configuration_path.read_bytes())
+    document["camera"]["displacement_filter"] = {
+        "enabled": legacy_enabled,
+        "motion_roi_top": 700,
+        "motion_roi_bottom": 725,
+    }
+    document["diagnostics"] = {"enabled": False}
+    configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
+
+    # 加载时只检查默认行号的顺序，机器保存时再检查单机范围。
+    assert load_config(tmp_path).displacement_filter.motion_band == (700, 725)
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    assert "displacement_filter.enabled" not in snapshot["settings"]
+
+    # 以原值保存，只有旧开关被清理。
+    result = service.save_configuration({}, lambda: {"machines": []}, expected_revision=snapshot["revision"])
+    del document["camera"]["displacement_filter"]["enabled"]
+    assert yaml.safe_load(configuration_path.read_bytes()) == document
+    assert result["revision"] != snapshot["revision"]
+
+
+def test_invalid_yaml_band_points_to_configuration_file(tmp_path):
+    """系统配置页保存遇到非法默认行号时提示修改 YAML。"""
+    create_configuration_file(tmp_path)
+    configuration_path = tmp_path / "config.yaml"
+    document = yaml.safe_load(configuration_path.read_bytes())
+    document["camera"]["displacement_filter"] = {
+        "motion_roi_top": 800,
+        "motion_roi_bottom": 800,
+    }
+    configuration_path.write_text(yaml.safe_dump(document), encoding="utf-8")
+
+    # 保存公共门槛时提示文件位置，保留原始配置。
+    service = ConfigurationService(tmp_path)
+    revision = service.read_configuration()["revision"]
+    with pytest.raises(ValidationError, match=r"config\.yaml") as failure:
+        service.save_configuration(
+            {"displacement_filter.min_response": 0.5},
+            lambda: {"machines": []},
+            expected_revision=revision,
+        )
+    assert failure.value.field is None
+    assert yaml.safe_load(configuration_path.read_bytes()) == document
 
 
 def test_new_configuration_fields_preserve_existing_comments(tmp_path):
@@ -1619,8 +1675,8 @@ roi:
         expected_revision=snapshot["revision"],
     )
     saved_source = configuration_path.read_text(encoding="utf-8")
+    assert "enabled" not in yaml.safe_load(saved_source)["camera"]["displacement_filter"]
     for comment in (
-        "# 位移去重总开关",
         "# 最小横向位移",
         "# 相位响应门槛",
         "# 条带上沿",

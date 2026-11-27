@@ -12,10 +12,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import cv2
 import pytest
 
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
-from src.config_util import AppConfig, DisplacementFilterConfig
+from src.config_util import AppConfig
+from src.database import initialize_database_schema
 from src.exceptions import CameraParameterError
 from src.enums import CycleState, EventType, FrequencyState, OCRState
 from src.logging_config import RuntimeLogFormatter
@@ -24,6 +26,7 @@ from src.frequency_adapter import FrequencyReading
 from src.models import FrequencyMeasurement, OCRResult, RuntimeEvent
 from src.ocr_pipeline.image_preprocess import ImagePreprocessor
 from src.repo.cycle_record_repo import CycleRecordRepo
+from src.repo.machine_repo import MachineRepo
 from src.runtime import system_runtime as system_runtime_module
 from src import text_recognizer as text_recognizer_module
 
@@ -44,6 +47,7 @@ class SimulatedStreamingCamera:
         self.capture_round = 0
         self.frame_sequence = 0
         self.captured_frames = {}
+        self.image_size = (2, 2)
         self.stopped = threading.Event()
 
         # 配置单次取帧的受控等待。
@@ -74,17 +78,18 @@ class SimulatedStreamingCamera:
 
         # 为每轮图片生成独立字节和连续 SDK 帧编号。
         image_value = self.capture_round * 40 + self.frame_sequence
+        width, height = self.image_size
         frame = CameraFrame(
             camera_serial=self.serial,
             frame_number=self.capture_round * 1000 + self.frame_sequence,
             device_timestamp=self.frame_sequence,
             host_timestamp=self.frame_sequence,
             received_monotonic=time.monotonic(),
-            width=2,
-            height=2,
+            width=width,
+            height=height,
             pixel_type=PIXEL_TYPE_MONO8,
             lost_packet_count=0,
-            image_bytes=bytes([image_value]) * 4,
+            image_bytes=bytes([image_value]) * (width * height),
         )
         self.received_frame_count += 1
         self.captured_frames[self.capture_round].append(frame)
@@ -161,6 +166,9 @@ async def create_runtime(
     recognizer.request_abort = Mock()
     recognizer.close_async = AsyncMock()
 
+    # 模拟低相位响应，保留通过前置初筛的各帧。
+    monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_: ((0.0, 0.0), 0.1))
+
     # 受控筛选器保留每帧处理顺序，避免图片内容影响并发测试。
     monkeypatch.setattr(
         text_recognizer_module,
@@ -185,7 +193,6 @@ async def create_runtime(
         capture_qualified_frame_count=qualified_frame_count,
         frame_screening_worker_count=worker_count,
         frame_screening_queue_capacity=queue_capacity,
-        displacement_filter=DisplacementFilterConfig(enabled=False),
     )
     runtime = system_runtime_module.SystemRuntime(configuration, Mock())
     runtime.runtime_loop = asyncio.get_running_loop()
@@ -233,6 +240,56 @@ async def start_cycle(runtime, machine_id="1"):
     await runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, machine_id))
     await asyncio.wait_for(machine.queue.join(), 1)
     return machine.cycle_contexts[machine.active_cycle_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel", [True, False], ids=["streaming", "batch"])
+async def test_overlapping_cycles_use_each_machines_band(tmp_path, monkeypatch, parallel):
+    """两机同时采集两轮，实时初筛和整轮初筛都从单机快照取得实际条带。"""
+    database_path = tmp_path / "runtime.db"
+    initialize_database_schema(database_path)
+    repository = MachineRepo(database_path)
+    for machine_id, origin, band in [(1, 100, (110, 142)), (2, 750, (770, 830))]:
+        repository.insert(
+            f"机台{machine_id}",
+            f"CAM{machine_id}",
+            f"FREQ{machine_id}",
+            camera_region=(0, origin, 64, 96),
+            motion_band=band,
+            capture_fps=100,
+        )
+
+    # 记录共享识别器对每帧的实际计算结果。
+    async with create_runtime(tmp_path, monkeypatch, machine_count=2, frame_count=3, parallel=parallel) as runtime:
+        for machine in runtime.machines.values():
+            machine.camera.sdk_camera.image_size = (64, 96)
+        evaluate_frame = runtime.text_recognizer._evaluate_frame_displacement
+        measurements = {}
+
+        def record_displacement(frame, frame_index, roi_image):
+            result = evaluate_frame(frame, frame_index, roi_image)
+            measurements[frame.cycle_id, frame_index] = result
+            return result
+
+        monkeypatch.setattr(runtime.text_recognizer, "_evaluate_frame_displacement", record_displacement)
+        monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_: ((0.0, 0.0), 0.95))
+
+        # 每轮从各自的第一张图建立基准，重复帧使用同一条带。
+        for _ in range(2):
+            contexts = await asyncio.gather(start_cycle(runtime, "1"), start_cycle(runtime, "2"))
+            await wait_until(lambda: all(context.cycle.ocr_state == OCRState.COMPLETED for context in contexts))
+            for context, bounds in zip(contexts, [(0, 10, 64, 42), (0, 20, 64, 80)]):
+                first = measurements[context.cycle.cycle_id, 1]
+                second = measurements[context.cycle.cycle_id, 2]
+                assert first.motion_box == second.motion_box == bounds
+                assert first.decision == "keep_first"
+                assert second.decision == "discard_insufficient_shift"
+                assert second.baseline_frame_index == 1
+
+            # 等待两台机台都收到现场结束事件。
+            for machine_id, machine in runtime.machines.items():
+                await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, machine_id))
+                await asyncio.wait_for(machine.queue.join(), 1)
 
 
 @pytest.mark.asyncio

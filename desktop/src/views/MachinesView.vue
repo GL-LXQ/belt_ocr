@@ -59,6 +59,7 @@ const {
 let newDefaultsLoaded = false
 const minimumExposure = -(2 ** 31)
 const maximumFrequencyInteger = 2 ** 31 - 1
+const minimumMotionHeight = 32
 const regionFields = [
   { key: 'roi_x', label: 'X', minimum: 0 },
   { key: 'roi_y', label: 'Y', minimum: 0 },
@@ -71,8 +72,13 @@ const frequencyRegionFields = [
   { key: 'frequency_roi_width', label: '宽度', minimum: 1 },
   { key: 'frequency_roi_height', label: '高度', minimum: 1 },
 ] as const
+const motionFields = [
+  { key: 'motion_roi_top', label: '位移条带上沿' },
+  { key: 'motion_roi_bottom', label: '位移条带下沿' },
+] as const
 const defaultFields = [
   ...regionFields.map(({ key }) => key),
+  ...motionFields.map(({ key }) => key),
   ...frequencyRegionFields.map(({ key }) => key),
   'frequency_exposure',
 ] as const
@@ -92,6 +98,8 @@ function createMachineDraft(): MachineDraft {
     roi_y: null,
     roi_width: null,
     roi_height: null,
+    motion_roi_top: null,
+    motion_roi_bottom: null,
     frequency_roi_x: null,
     frequency_roi_y: null,
     frequency_roi_width: null,
@@ -184,6 +192,8 @@ async function editMachine(machine?: Machine) {
       roi_y: machine.roi_y,
       roi_width: machine.roi_width,
       roi_height: machine.roi_height,
+      motion_roi_top: machine.motion_roi_top,
+      motion_roi_bottom: machine.motion_roi_bottom,
       frequency_roi_x: machine.frequency_roi_x,
       frequency_roi_y: machine.frequency_roi_y,
       frequency_roi_width: machine.frequency_roi_width,
@@ -251,6 +261,34 @@ async function saveMachine() {
         `${field.label}必须是${field.minimum === 0 ? '非负' : '正'}整数。`,
       )
     }
+  }
+
+  // 检查本机采集区域能否容纳位移条带。
+  const roiStart = currentDraft.roi_y!
+  const roiHeight = currentDraft.roi_height!
+  if (roiHeight < minimumMotionHeight) {
+    return showFieldError('roi_height', `皮带相机 ROI 高度至少为 ${minimumMotionHeight} px。`)
+  }
+
+  // 按传感器绝对行号检查上沿，给下沿留出最小高度。
+  const roiEnd = roiStart + roiHeight
+  const lastTop = roiEnd - minimumMotionHeight
+  const top = currentDraft.motion_roi_top
+  if (top === null || !Number.isSafeInteger(top) || top < roiStart || top > lastTop) {
+    return showFieldError(
+      'motion_roi_top',
+      `位移条带上沿必须是整数，范围为 ${roiStart} 到 ${lastTop} px。`,
+    )
+  }
+
+  // 下沿可以等于 ROI 的结束行。
+  const firstBottom = top + minimumMotionHeight
+  const bottom = currentDraft.motion_roi_bottom
+  if (bottom === null || !Number.isSafeInteger(bottom) || bottom < firstBottom || bottom > roiEnd) {
+    return showFieldError(
+      'motion_roi_bottom',
+      `位移条带下沿必须是整数，范围为 ${firstBottom} 到 ${roiEnd} px，条带高度至少 ${minimumMotionHeight} px。`,
+    )
   }
 
   // 检查固定帧率并定位错误输入。
@@ -590,6 +628,32 @@ onActivated(() => {
                 type="number"
                 step="1"
                 :min="field.minimum"
+                required
+                :aria-label="field.label"
+                :aria-invalid="errorField === field.key"
+                @update:model-value="draft[field.key] = $event === '' ? null : Number($event)"
+              >
+                <template #suffix>px</template>
+              </ElInput>
+            </ElFormItem>
+          </div>
+        </fieldset>
+        <fieldset class="machine-region" aria-label="位移条带">
+          <legend>位移条带</legend>
+          <div class="machine-region-fields">
+            <ElFormItem
+              v-for="field in motionFields"
+              :key="field.key"
+              :label="field.label"
+              :for="`machine-${field.key}`"
+              required
+              :error="errorField === field.key ? formError : ''"
+            >
+              <ElInput
+                :id="`machine-${field.key}`"
+                :model-value="String(draft[field.key] ?? '')"
+                type="number"
+                step="1"
                 required
                 :aria-label="field.label"
                 :aria-invalid="errorField === field.key"

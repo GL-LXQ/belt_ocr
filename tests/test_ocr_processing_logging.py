@@ -34,7 +34,7 @@ def _create_recognizer(monkeypatch, no_text_result, edge_result):
     recognizer.final_text_min_confidence = 0.9
     recognizer.roi_config = SimpleNamespace(enabled=False)
     recognizer.preprocessor = _Preprocessor()
-    recognizer.displacement_filter_config = DisplacementFilterConfig(enabled=False)
+    monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_: ((0.0, 0.0), 0.1))
     monkeypatch.setattr(text_recognizer_module, "analyze_no_text_frame", lambda image: no_text_result)
     monkeypatch.setattr(text_recognizer_module, "analyze_edge_text", lambda image, **kwargs: edge_result)
     return recognizer
@@ -368,7 +368,10 @@ async def test_runtime_logs_counts_and_preserves_review_frames(
     runtime = MachineRuntime.__new__(MachineRuntime)
     runtime.text_recognizer = recognizer
     runtime.config = SimpleNamespace(ocr_result_timeout_ms=30000, capture_qualified_frame_count=24)
-    runtime.machine_config = SimpleNamespace(camera_region=DEFAULT_CAMERA_REGION)
+    runtime.machine_config = SimpleNamespace(
+        camera_region=DEFAULT_CAMERA_REGION,
+        displacement_filter=DisplacementFilterConfig(),
+    )
     runtime.cycle_contexts = {"cycle-1": SimpleNamespace(ocr_result_pending=False)}
     runtime.publish_event = publish_event
     cycle = SimpleNamespace(
@@ -472,7 +475,10 @@ async def test_ocr_logs_start_only_after_valid_worker_access(
     )
     runtime.text_recognizer = recognizer
     runtime.config = SimpleNamespace(ocr_result_timeout_ms=30000, capture_qualified_frame_count=24)
-    runtime.machine_config = SimpleNamespace(camera_region=DEFAULT_CAMERA_REGION)
+    runtime.machine_config = SimpleNamespace(
+        camera_region=DEFAULT_CAMERA_REGION,
+        displacement_filter=DisplacementFilterConfig(),
+    )
     runtime.cycle_contexts = {
         cycle_identifier: SimpleNamespace(ocr_result_pending=False),
     }

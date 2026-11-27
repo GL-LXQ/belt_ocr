@@ -155,6 +155,8 @@ async def test_simulation_counts_evidence_using_loaded_scenario_format(
         "roi_y": 436,
         "roi_width": 1280,
         "roi_height": 192,
+        "motion_roi_top": 480,
+        "motion_roi_bottom": 528,
         "capture_fps": 20.0,
         "frequency_roi_x": 20,
         "frequency_roi_y": 40,
@@ -184,6 +186,7 @@ async def test_simulation_counts_evidence_using_loaded_scenario_format(
     assert result["evidence_image_format"] == image_format
     assert result["evidence_count"] == 1
     assert machine_factory.call_args.args[1].evidence_image_format == image_format
+    assert machine_factory.call_args.args[0].displacement_filter.motion_band == (480, 528)
     assert machine_factory.call_args.args[0].capture_fps == 20
     assert machine_factory.call_args.args[0].frequency_region == (20, 40, 320, 240)
     assert machine_factory.call_args.args[0].frequency_exposure == -7

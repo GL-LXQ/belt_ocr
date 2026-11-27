@@ -28,6 +28,8 @@ const machines: Machine[] = [
     roi_y: 436,
     roi_width: 1280,
     roi_height: 192,
+    motion_roi_top: 465,
+    motion_roi_bottom: 580,
     frequency_roi_x: 0,
     frequency_roi_y: 15,
     frequency_roi_width: 430,
@@ -46,6 +48,8 @@ const machines: Machine[] = [
     roi_y: 200,
     roi_width: 640,
     roi_height: 400,
+    motion_roi_top: 230,
+    motion_roi_bottom: 360,
     frequency_roi_x: 20,
     frequency_roi_y: 0,
     frequency_roi_width: 500,
@@ -59,6 +63,8 @@ const defaults: MachineDefaults = {
   roi_y: 24,
   roi_width: 800,
   roi_height: 300,
+  motion_roi_top: 42,
+  motion_roi_bottom: 200,
   frequency_roi_x: 6,
   frequency_roi_y: 8,
   frequency_roi_width: 320,
@@ -105,16 +111,19 @@ describe('单机识别区域', () => {
     expect(wrapper!.text()).toContain('640 × 400 px')
     await wrapper!.get('[aria-label="编辑 甲机"]').trigger('click')
     await wrapper!.get('#machine-roi_width').setValue('1000')
+    await wrapper!.get('#machine-motion_roi_top').setValue('500')
     await wrapper!.get('#machine-frequency_roi_width').setValue('400')
     await wrapper!.get('#machine-frequency_exposure').setValue('-5')
     await clickButton('稍后继续')
     await wrapper!.get('[aria-label="编辑 乙机"]').trigger('click')
     expect(wrapper!.get<HTMLInputElement>('#machine-roi_width').element.value).toBe('640')
+    expect(wrapper!.get<HTMLInputElement>('#machine-motion_roi_top').element.value).toBe('230')
     expect(wrapper!.get<HTMLInputElement>('#machine-frequency_roi_width').element.value).toBe('500')
     expect(wrapper!.get<HTMLInputElement>('#machine-frequency_exposure').element.value).toBe('-8')
     await clickButton('稍后继续')
     await wrapper!.get('[aria-label="编辑 甲机"]').trigger('click')
     expect(wrapper!.get<HTMLInputElement>('#machine-roi_width').element.value).toBe('1000')
+    expect(wrapper!.get<HTMLInputElement>('#machine-motion_roi_top').element.value).toBe('500')
     expect(wrapper!.get<HTMLInputElement>('#machine-frequency_roi_width').element.value).toBe('400')
     expect(wrapper!.get<HTMLInputElement>('#machine-frequency_exposure').element.value).toBe('-5')
     expect(vi.mocked(api).mock.calls.some(([path]) => path === '/machines/defaults')).toBe(false)
@@ -136,6 +145,12 @@ describe('单机识别区域', () => {
     expect(
       wrapper!.get('fieldset[aria-label="频率相机 ROI"]').findAll('.el-input__suffix'),
     ).toHaveLength(4)
+    const motionBand = wrapper!.get('fieldset[aria-label="位移条带"]')
+    expect(motionBand.get('legend').text()).toBe('位移条带')
+    expect(motionBand.findAll('.el-input__suffix').map((suffix) => suffix.text())).toEqual([
+      'px',
+      'px',
+    ])
     await wrapper!.get('[aria-label="机器名称"]').setValue('丙机')
     await wrapper!.get('[aria-label="皮带相机序列号"]').setValue('CAM3')
     await wrapper!.get('[aria-label="频率相机"]').setValue('FREQ3')
@@ -178,6 +193,58 @@ describe('单机识别区域', () => {
       roi_y: 0,
       roi_width: 640,
       roi_height: 400,
+      motion_roi_top: 230,
+      motion_roi_bottom: 360,
+    })
+  })
+
+  it.each([
+    ['roi_y', '466', 'motion_roi_top', '466 到 626 px'],
+    ['roi_height', '143', 'motion_roi_bottom', '497 到 579 px'],
+    ['roi_height', '31', 'roi_height', '至少为 32 px'],
+    ['motion_roi_top', '', 'motion_roi_top', '436 到 596 px'],
+    ['motion_roi_top', '480.5', 'motion_roi_top', '436 到 596 px'],
+    ['motion_roi_top', '435', 'motion_roi_top', '436 到 596 px'],
+    ['motion_roi_bottom', '629', 'motion_roi_bottom', '497 到 628 px'],
+    ['motion_roi_bottom', '550.5', 'motion_roi_bottom', '497 到 628 px'],
+    ['motion_roi_bottom', '465', 'motion_roi_bottom', '至少 32 px'],
+    ['motion_roi_bottom', '496', 'motion_roi_bottom', '至少 32 px'],
+  ])('编辑 %s 为 %s 时定位到 %s，保留原草稿', async (field, value, target, hint) => {
+    await openPage()
+    await wrapper!.get('[aria-label="编辑 甲机"]').trigger('click')
+    const input = wrapper!.get<HTMLInputElement>(`#machine-${field}`)
+    await input.setValue(value)
+    await wrapper!.get('form').trigger('submit')
+    await flushPromises()
+
+    expect(vi.mocked(api).mock.calls.some(([, options]) => options?.method)).toBe(false)
+    const invalidInput = wrapper!.get(`#machine-${target}`)
+    expect(invalidInput.attributes('aria-invalid')).toBe('true')
+    expect(document.activeElement).toBe(invalidInput.element)
+    expect(wrapper!.text()).toContain(hint)
+    expect(input.element.value).toBe(value)
+    expect(wrapper!.get<HTMLInputElement>('#machine-motion_roi_top').element.value).toBe(
+      field === 'motion_roi_top' ? value : '465',
+    )
+    expect(wrapper!.get<HTMLInputElement>('#machine-motion_roi_bottom').element.value).toBe(
+      field === 'motion_roi_bottom' ? value : '580',
+    )
+  })
+
+  it('允许恰好覆盖 32 px 高 ROI 的条带，一次提交新的 ROI 与条带', async () => {
+    await openPage()
+    await wrapper!.get('[aria-label="编辑 乙机"]').trigger('click')
+    await wrapper!.get('#machine-roi_height').setValue('32')
+    await wrapper!.get('#machine-motion_roi_top').setValue('200')
+    await wrapper!.get('#machine-motion_roi_bottom').setValue('232')
+    await wrapper!.get('form').trigger('submit')
+    await flushPromises()
+    const save = vi.mocked(api).mock.calls.find(([, options]) => options?.method === 'PUT')!
+    expect(save[0]).toBe('/machines/2')
+    expect(JSON.parse(save[1]!.body as string)).toMatchObject({
+      roi_height: 32,
+      motion_roi_top: 200,
+      motion_roi_bottom: 232,
     })
   })
 
@@ -221,6 +288,8 @@ describe('单机识别区域', () => {
     runtime.value = { status: 'running', running: true } as Snapshot
     await nextTick()
     expect(wrapper!.get<HTMLInputElement>('#machine-roi_width').element.disabled).toBe(true)
+    expect(wrapper!.get<HTMLInputElement>('#machine-motion_roi_top').element.disabled).toBe(true)
+    expect(wrapper!.get<HTMLInputElement>('#machine-motion_roi_bottom').element.disabled).toBe(true)
     expect(wrapper!.get<HTMLInputElement>('#machine-frequency_roi_width').element.disabled).toBe(
       true,
     )

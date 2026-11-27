@@ -31,7 +31,6 @@ from src.ocr_pipeline.image_preprocess import prepare_roi
 DECISION_REASONS = {
     "discard_no_text": "疑似文字聚集数量不足",
     "discard_edge": "左右边缘存在疑似文字",
-    "keep_disabled": "位移过滤未启用",
     "keep_first": "首张合格帧入选，建立位移基准",
     "keep_shifted": "相对基准位移达标，保留并更新基准",
     "keep_low_response": "相位响应不足，按宽进保留并更新基准",
@@ -156,21 +155,20 @@ def run_displacement_debug(
         # 依次执行无字过滤和边缘过滤，前置淘汰帧不进入位移过滤。
         no_text = analyze_no_text_frame(roi_image)
         edge = None if no_text.excluded else analyze_edge_text(roi_image)
-        eligible = edge is not None and not edge.excluded
 
+        # 对通过初筛的每张图执行位移过滤。
         displacement = None
-        if eligible and displacement_config.enabled:
-            displacement = displacement_filter.evaluate_frame(
-                roi_image,
-                sensor_roi_y=sensor_roi_y,
-                frame_index=frame_index,
-            )
         if no_text.excluded:
             decision = "discard_no_text"
         elif edge.excluded:
             decision = "discard_edge"
         else:
-            decision = "keep_disabled" if displacement is None else displacement.decision
+            displacement = displacement_filter.evaluate_frame(
+                roi_image,
+                sensor_roi_y=sensor_roi_y,
+                frame_index=frame_index,
+            )
+            decision = displacement.decision
 
         # 保存实际测量及去重结果。
         image_stem = f"{frame_index:04d}_{image_path.stem}"
