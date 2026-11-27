@@ -20,6 +20,12 @@ class ControlledCamera:
         self.faulted = False
         self.received_frame_count = 0
         self.abnormal_image_count = 0
+
+        # 模拟设备的坏帧分类和预计帧率。
+        self.packet_loss_frame_count = 0
+        self.lost_packet_count = 0
+        self.invalid_payload_frame_count = 0
+        self.resulting_frame_rate = None
         self.grabbing = False
         self.read_index = 0
         self.events = []
@@ -93,6 +99,7 @@ def test_capture_sets_fixed_fps_once_before_grabbing(capture_clock):
     assert "capture_settings_updates" not in result.statistics
     assert result.statistics["capture_duration_seconds"] == pytest.approx(5)
     assert result.statistics["sdk_prepare_ms"] == pytest.approx(700)
+    assert result.statistics["fps_prepare_ms"] == pytest.approx(400)
 
 
 @pytest.mark.parametrize(

@@ -18,6 +18,8 @@ from src.exceptions import CameraParameterError, MvsError
 
 
 PIXEL_TYPE_MONO8 = 0x01080001
+CAPTURE_FPS_RELATIVE_TOLERANCE = 0.0001  # 帧率读回允许偏离目标值的比例
+IMAGE_BUFFER_NODE_COUNT = 16  # 每台相机向 SDK 申请的图像缓存节点数
 MVS_BINDING_RELATIVE_PATH = Path("Samples/Python/MvImport/MvCameraControl_class.py")
 logger = logging.getLogger(__name__)
 
@@ -46,6 +48,13 @@ CAPTURE_PARAMETER_ERROR_CODES = frozenset({
     0x80000202,  # 设备参数地址不可写
     0x80000203,  # 设备参数访问被拒绝
 })
+
+# 允许设备缺少可选节点或限制其访问。
+OPTIONAL_NODE_ERROR_CODES = CAPTURE_PARAMETER_ERROR_CODES | {
+    0x80000008,  # 节点读取前置条件不满足
+    0x80000100,  # GenICam 通用节点错误
+    0x80000108,  # 节点类型转换失败
+}
 
 
 @dataclass(frozen=True)
@@ -108,14 +117,18 @@ class MvsCamera:
     faulted: bool = False  # 设备是否已出现故障
     grabbing: bool = False  # 设备是否处于取流状态
     received_frame_count: int = 0  # 已从 SDK 取得的帧数
-    abnormal_image_count: int = 0  # SDK 返回异常图像的累计次数
+    abnormal_image_count: int = 0  # 丢弃异常图像的累计张数
     capture_lock: object = field(default_factory=threading.Lock)  # 采集与关闭的独占锁
     encoding_lock: object = field(default_factory=threading.Lock)  # 同一设备编码的串行锁
+    packet_loss_frame_count: int = 0  # 其中 SDK 明确报告丢包的张数
+    lost_packet_count: int = 0  # 丢包帧报告的累计包数
+    invalid_payload_frame_count: int = 0  # 其中 Mono8 字节数与尺寸不符的张数
+    resulting_frame_rate: float | None = None  # 设备报告的预计输出帧率
 
     def _read_integer_parameter(self, name: str):
         """读取整数节点的当前值、范围和步进。"""
         parameter = self.binding.parameters.MVCC_INTVALUE_EX()
-        return_code = self.handle.MV_CC_GetIntValueEx(name, parameter)
+        return_code = self.handle.MV_CC_GetIntValueEx(name, parameter) & 0xFFFFFFFF
         if return_code != self.binding.errors.MV_OK:
             raise MvsError(f"读取相机参数 {name} 失败，错误码：0x{return_code:08X}")
         return parameter
@@ -124,6 +137,10 @@ class MvsCamera:
         """按设备当前范围和步进校验并写入整数节点。"""
         # 每次写入前读取该节点当前允许的范围。
         parameter = self._read_integer_parameter(name)
+        if parameter.nCurValue == value:
+            return
+
+        # 校验需要改动的节点值。
         if not parameter.nMin <= value <= parameter.nMax or (
             parameter.nInc > 0 and (value - parameter.nMin) % parameter.nInc != 0
         ):
@@ -133,7 +150,7 @@ class MvsCamera:
             )
 
         # 将通过校验的值写入设备。
-        return_code = self.handle.MV_CC_SetIntValueEx(name, value)
+        return_code = self.handle.MV_CC_SetIntValueEx(name, value) & 0xFFFFFFFF
         if return_code != self.binding.errors.MV_OK:
             raise MvsError(f"设置相机参数 {name} 失败，错误码：0x{return_code:08X}")
 
@@ -175,6 +192,39 @@ class MvsCamera:
             height,
         )
 
+    def configure_image_buffer(self) -> None:
+        """在设备打开后、首次取流前申请 SDK 内部图像节点。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            None，接口不受支持时使用 SDK 默认缓存。
+        """
+        # 旧绑定缺少缓存接口时保留驱动默认设置。
+        try:
+            return_code = self.handle.MV_CC_SetImageNodeNum(IMAGE_BUFFER_NODE_COUNT) & 0xFFFFFFFF
+        except AttributeError as error:
+            if error.name != "MV_CC_SetImageNodeNum":
+                raise
+            logger.warning("相机 %s 的绑定缺少 SetImageNodeNum，使用 SDK 默认图像缓存", self.serial)
+            return
+
+        # 设备不支持该接口时保留默认节点。
+        if return_code in (0x80000001, 0x80000041, 0x80000200):
+            logger.warning("相机 %s 不支持 SetImageNodeNum，使用 SDK 默认图像缓存，错误码：0x%08X", self.serial, return_code)
+            return
+
+        # 其他 SDK 错误终止本次连接。
+        if return_code != self.binding.errors.MV_OK:
+            raise MvsError(
+                f"相机 {self.serial} 申请 {IMAGE_BUFFER_NODE_COUNT} 个图像节点失败（SetImageNodeNum），"
+                f"错误码：0x{return_code:08X}"
+            )
+
+        # 记录本次连接请求的节点数。
+        logger.info("相机 %s 已请求 %d 个 SDK 图像缓存节点", self.serial, IMAGE_BUFFER_NODE_COUNT)
+
     def _check_capture_parameter_result(
         self,
         return_code: int,
@@ -183,6 +233,7 @@ class MvsCamera:
         target_value: float | int | str,
     ) -> None:
         """检查参数操作返回码，并标记设备故障。"""
+        return_code &= 0xFFFFFFFF
         if return_code == self.binding.errors.MV_OK:
             return
 
@@ -191,60 +242,87 @@ class MvsCamera:
             self.faulted = True
         raise CameraParameterError("相机未接受操作", phase, parameter_name, target_value, return_code)
 
+    def _enable_frame_rate_control(self) -> None:
+        """读取帧率开关，在关闭时启用并确认读回。"""
+        enable_name = "AcquisitionFrameRateEnable"
+        enabled = ctypes.c_bool()
+        return_code = self.handle.MV_CC_GetBoolValue(enable_name, enabled)
+        self._check_capture_parameter_result(return_code, "读取帧率开关", enable_name, True)
+        if enabled.value:
+            return
+
+        # 打开帧率控制。
+        return_code = self.handle.MV_CC_SetBoolValue(enable_name, True)
+        self._check_capture_parameter_result(return_code, "开启帧率控制", enable_name, True)
+
+        # 确认开关已经生效。
+        return_code = self.handle.MV_CC_GetBoolValue(enable_name, enabled)
+        self._check_capture_parameter_result(return_code, "读回帧率开关", enable_name, True)
+        if not enabled.value:
+            raise CameraParameterError("设备读回关闭", "校验帧率开关", enable_name, True)
+
     def prepare_capture_fps(self, target_fps: float) -> float:
-        """检查设备范围，并在取流前设置固定帧率。
+        """在已启用的帧率节点上确认本轮设定，记录设备预计输出帧率。
 
         Args:
-            target_fps: 本轮采集的固定帧率。
+            target_fps: 本机固定采集帧率。
 
         Returns:
-            相机接受的 fps；越界或 SDK 失败时不启动取流。
+            相机接受的设定值，单位 FPS。
         """
-        # 读取帧率允许设置的范围。
+        # 先确认设备处于帧率控制模式。
+        self._enable_frame_rate_control()
+
+        # 在当前曝光和区域下读取已启用节点的范围和设定值。
         parameter_name = "AcquisitionFrameRate"
-        limits = self.binding.parameters.MVCC_FLOATVALUE()
-        return_code = self.handle.MV_CC_GetFloatValue(parameter_name, limits)
+        parameter = self.binding.parameters.MVCC_FLOATVALUE()
+        return_code = self.handle.MV_CC_GetFloatValue(parameter_name, parameter)
         self._check_capture_parameter_result(return_code, "读取允许范围", parameter_name, target_fps)
 
-        # 检查目标帧率是否在设备允许范围内。
-        if not limits.fMin <= target_fps <= limits.fMax:
+        # 使用 SDK 接收的单精度值检查上下限。
+        sdk_target = ctypes.c_float(target_fps).value
+        if not (sdk_target > 0 and parameter.fMin <= sdk_target <= parameter.fMax):
             raise CameraParameterError(
-                f"超出允许范围 [{limits.fMin:g}, {limits.fMax:g}]",
+                f"超出允许范围 [{parameter.fMin:g}, {parameter.fMax:g}]",
                 "校验帧率",
                 parameter_name,
                 target_fps,
             )
 
-        # 开启相机的帧率控制。
-        return_code = self.handle.MV_CC_SetBoolValue("AcquisitionFrameRateEnable", True)
-        self._check_capture_parameter_result(return_code, "开启帧率控制", "AcquisitionFrameRateEnable", True)
+        # 设备现值偏离目标时写入，再读取实际接受的帧率。
+        allowed_error = target_fps * CAPTURE_FPS_RELATIVE_TOLERANCE
+        if not math.isclose(parameter.fCurValue, target_fps, rel_tol=0, abs_tol=allowed_error):
+            return_code = self.handle.MV_CC_SetFloatValue(parameter_name, sdk_target)
+            self._check_capture_parameter_result(return_code, "写入帧率", parameter_name, target_fps)
+            return_code = self.handle.MV_CC_GetFloatValue(parameter_name, parameter)
+            self._check_capture_parameter_result(return_code, "读回帧率", parameter_name, target_fps)
 
-        # 写入本轮固定帧率。
-        return_code = self.handle.MV_CC_SetFloatValue(parameter_name, target_fps)
-        self._check_capture_parameter_result(return_code, "写入帧率", parameter_name, target_fps)
-
-        # 读回相机接受的参数值。
-        parameter = self.binding.parameters.MVCC_FLOATVALUE()
-        return_code = self.handle.MV_CC_GetFloatValue(parameter_name, parameter)
-        self._check_capture_parameter_result(return_code, "读回帧率", parameter_name, target_fps)
+        # 拒绝超出量化容差的读回值。
         accepted_fps = float(parameter.fCurValue)
-
-        # 检查读回值是否与目标值一致。
-        if not math.isclose(accepted_fps, target_fps, rel_tol=1e-6, abs_tol=1e-6):
+        if not math.isclose(accepted_fps, target_fps, rel_tol=0, abs_tol=allowed_error):
             raise CameraParameterError(
-                f"读回值不一致，设备读回 {accepted_fps:g}",
+                f"读回值不一致，设备读回 {accepted_fps:g}，允许偏差 {allowed_error:g} FPS",
                 "校验读回帧率",
                 parameter_name,
                 target_fps,
             )
 
-        # 记录确认后的帧率。
-        logger.info(
-            "相机拍摄帧率已确认，序列号：%s，目标：%g FPS，读回：%g FPS",
-            self.serial,
-            target_fps,
-            accepted_fps,
-        )
+        # 单独记录设备预计输出帧率，可选节点不可用时留空。
+        self.resulting_frame_rate = None
+        resulting = self.binding.parameters.MVCC_FLOATVALUE()
+        return_code = self.handle.MV_CC_GetFloatValue("ResultingFrameRate", resulting) & 0xFFFFFFFF
+        if return_code == self.binding.errors.MV_OK:
+            if math.isfinite(resulting.fCurValue) and resulting.fCurValue > 0:
+                self.resulting_frame_rate = float(resulting.fCurValue)
+        elif return_code in OPTIONAL_NODE_ERROR_CODES:
+            logger.debug("相机 %s 未取得 ResultingFrameRate，错误码：0x%08X", self.serial, return_code)
+        else:
+            # 读取诊断节点遇到设备或通信故障时保留机器保护。
+            self._check_capture_parameter_result(return_code, "读取设备预计帧率", "ResultingFrameRate", target_fps)
+
+        # 将设定读回和设备预计帧率分别记入日志。
+        resulting_text = "不可用" if self.resulting_frame_rate is None else f"{self.resulting_frame_rate:g} FPS"
+        logger.info("相机 %s 帧率目标 %g FPS，读回 %g FPS，设备预计 %s", self.serial, target_fps, accepted_fps, resulting_text)
         return accepted_fps
 
     def start_grabbing(self) -> None:
@@ -263,7 +341,7 @@ class MvsCamera:
 
         # 启动连续取流，失败时标记设备故障。
         grabbing_started_at = time.monotonic()
-        return_code = self.handle.MV_CC_StartGrabbing()
+        return_code = self.handle.MV_CC_StartGrabbing() & 0xFFFFFFFF
         grabbing_finished_at = time.monotonic()
         if return_code != self.binding.errors.MV_OK:
             self.faulted = True
@@ -271,12 +349,21 @@ class MvsCamera:
 
         self.grabbing = True
 
-        # 清空取流缓存，后续读取本轮新收到的图像。
+        # 清除启动时积存在主机 SDK 队列的图像。
         clearing_started_at = time.monotonic()
-        return_code = self.handle.MV_CC_ClearImageBuffer()
+        try:
+            return_code = self.handle.MV_CC_ClearImageBuffer() & 0xFFFFFFFF
+            if return_code != self.binding.errors.MV_OK:
+                raise MvsError(f"清空相机图像缓存失败（ClearImageBuffer），错误码：0x{return_code:08X}")
+        except Exception:
+            # 清空失败时停止已启动的流。
+            self.faulted = True
+            try:
+                self.stop_grabbing()
+            except MvsError:
+                logger.exception("清空缓存失败后停止取流失败，相机序列号：%s", self.serial)
+            raise
         clearing_finished_at = time.monotonic()
-        if return_code != self.binding.errors.MV_OK:
-            raise MvsError(f"清空相机图像缓存失败（ClearImageBuffer），错误码：0x{return_code:08X}")
 
         # 两步成功后记录各自 SDK 调用耗时。
         logger.debug(
@@ -315,14 +402,14 @@ class MvsCamera:
 
         # 使用官方结构体获取 SDK 内部图像缓存。
         frame_buffer = self.binding.parameters.MV_FRAME_OUT()
-        return_code = self.handle.MV_CC_GetImageBuffer(frame_buffer, timeout_ms)
+        return_code = self.handle.MV_CC_GetImageBuffer(frame_buffer, timeout_ms) & 0xFFFFFFFF
 
         # 无图像时返回空结果。
-        if return_code == self.binding.errors.MV_E_NODATA:
+        if return_code == (self.binding.errors.MV_E_NODATA & 0xFFFFFFFF):
             return None
 
         # 累计异常图像次数，跳过本帧。
-        if return_code == self.binding.errors.MV_E_ABNORMAL_IMAGE:
+        if return_code == (self.binding.errors.MV_E_ABNORMAL_IMAGE & 0xFFFFFFFF):
             self.abnormal_image_count += 1
             return None
 
@@ -336,13 +423,31 @@ class MvsCamera:
         frame_error = None
 
         try:
-            # 取出帧信息并计算本帧字节数。
+            # 丢弃 SDK 已取得但报告丢包的帧。
             information = frame_buffer.stFrameInfo
-            frame_length = int(information.nFrameLenEx or information.nFrameLen)
+            lost_packets = int(information.nLostPacket)
+            if lost_packets > 0:
+                self.abnormal_image_count += 1
+                self.packet_loss_frame_count += 1
+                self.lost_packet_count += lost_packets
+                return None
+
+            # 从绑定提供的扩展或基础字段读取图像布局。
+            frame_length = int(getattr(information, "nFrameLenEx", 0) or information.nFrameLen)
+            width = int(getattr(information, "nExtendWidth", 0) or information.nWidth)
+            height = int(getattr(information, "nExtendHeight", 0) or information.nHeight)
+            pixel_type = int(information.enPixelType)
 
             # 字节数或缓存地址无效时按故障处理。
             if frame_length <= 0 or not frame_buffer.pBufAddr:
+                self.faulted = True
                 raise MvsError("SDK 返回空图像缓存")
+
+            # 丢弃无法按初筛所需尺寸解码的 Mono8 数据。
+            if pixel_type == PIXEL_TYPE_MONO8 and frame_length != width * height:
+                self.abnormal_image_count += 1
+                self.invalid_payload_frame_count += 1
+                return None
 
             # 复制帧元数据，并通过 string_at 将图像复制为独立 bytes。
             frame = CameraFrame(
@@ -351,10 +456,10 @@ class MvsCamera:
                 device_timestamp=(int(information.nDevTimeStampHigh) << 32) | int(information.nDevTimeStampLow),
                 host_timestamp=int(information.nHostTimeStamp),
                 received_monotonic=time.monotonic(),
-                width=int(information.nExtendWidth or information.nWidth),
-                height=int(information.nExtendHeight or information.nHeight),
-                pixel_type=int(information.enPixelType),
-                lost_packet_count=int(information.nLostPacket),
+                width=width,
+                height=height,
+                pixel_type=pixel_type,
+                lost_packet_count=lost_packets,
                 image_bytes=ctypes.string_at(frame_buffer.pBufAddr, frame_length),
             )
         except Exception as error:
@@ -364,7 +469,7 @@ class MvsCamera:
         finally:
             # 无论复制成功或失败，都归还本次取得的 SDK Buffer。
             try:
-                return_code = self.handle.MV_CC_FreeImageBuffer(frame_buffer)
+                return_code = self.handle.MV_CC_FreeImageBuffer(frame_buffer) & 0xFFFFFFFF
                 if return_code != self.binding.errors.MV_OK:
                     raise MvsError(f"释放相机图像缓存失败（FreeImageBuffer），错误码：0x{return_code:08X}")
             except Exception as cleanup_error:
@@ -422,7 +527,9 @@ class MvsCamera:
 
         # 串行执行同一设备的图片编码。
         with self.encoding_lock:
-            return_code = self.handle.MV_CC_SaveImageEx3(parameters)
+            if self.closed:
+                raise MvsError(f"相机已关闭，无法编码图片：{self.serial}")
+            return_code = self.handle.MV_CC_SaveImageEx3(parameters) & 0xFFFFFFFF
 
         # 编码失败时抛出异常。
         if return_code != self.binding.errors.MV_OK:
@@ -456,7 +563,7 @@ class MvsCamera:
             return
 
         # 停止取流，失败时标记设备故障。
-        return_code = self.handle.MV_CC_StopGrabbing()
+        return_code = self.handle.MV_CC_StopGrabbing() & 0xFFFFFFFF
         if return_code != self.binding.errors.MV_OK:
             self.faulted = True
             raise MvsError(f"停止相机采集失败（StopGrabbing），错误码：0x{return_code:08X}")
@@ -473,8 +580,8 @@ class MvsCamera:
             返回示例：
                 None  # 设备资源已释放，失败时抛出 MvsError
         """
-        # 独占相机采集锁后执行清理。
-        with self.capture_lock:
+        # 等待采集和证据编码释放句柄后再关闭。
+        with self.capture_lock, self.encoding_lock:
             # 已关闭的设备直接返回。
             if self.closed:
                 return
@@ -491,7 +598,7 @@ class MvsCamera:
             # 依次关闭设备与销毁句柄，收集失败原因。
             for operation in (self.handle.MV_CC_CloseDevice, self.handle.MV_CC_DestroyHandle):
                 try:
-                    return_code = operation()
+                    return_code = operation() & 0xFFFFFFFF
                     if return_code != self.binding.errors.MV_OK:
                         errors.append(f"关闭相机或释放连接句柄失败（{operation.__name__}），错误码：0x{return_code:08X}")
                 except Exception as error:
@@ -523,7 +630,7 @@ class MvsSdk:
         self.closed = False
 
         # 初始化相机驱动，失败时抛出异常。
-        return_code = binding.camera_class.MV_CC_Initialize()
+        return_code = binding.camera_class.MV_CC_Initialize() & 0xFFFFFFFF
         if return_code != binding.errors.MV_OK:
             raise MvsError(f"初始化相机驱动失败（Initialize），错误码：0x{return_code:08X}")
 
@@ -556,7 +663,7 @@ class MvsSdk:
         return_code = self.binding.camera_class.MV_CC_EnumDevices(
             parameters.MV_GIGE_DEVICE | parameters.MV_USB_DEVICE,
             device_list,
-        )
+        ) & 0xFFFFFFFF
 
         # 枚举失败时抛出异常。
         if return_code != self.binding.errors.MV_OK:
@@ -635,15 +742,16 @@ class MvsSdk:
             ctypes.POINTER(self.binding.parameters.MV_CC_DEVICE_INFO),
         ).contents
         handle = self.binding.camera_class()
-        return_code = handle.MV_CC_CreateHandle(information)
+        return_code = handle.MV_CC_CreateHandle(information) & 0xFFFFFFFF
         if return_code != self.binding.errors.MV_OK:
             raise MvsError(f"创建相机连接句柄失败（CreateHandle），错误码：0x{return_code:08X}")
-        camera = MvsCamera(self.binding, handle, serial)
+        camera = None
         try:
             # 使用 Control 权限打开设备。
-            return_code = handle.MV_CC_OpenDevice(3, 0)
+            return_code = handle.MV_CC_OpenDevice(3, 0) & 0xFFFFFFFF
             if return_code != self.binding.errors.MV_OK:
                 raise MvsError(f"打开相机 {serial} 失败（OpenDevice({serial})），错误码：0x{return_code:08X}")
+            camera = MvsCamera(self.binding, handle, serial)
 
             # 准备连续采集和关闭触发的参数。
             enum_parameters = [
@@ -655,20 +763,33 @@ class MvsSdk:
             if pixel_format is not None:
                 enum_parameters.append(("PixelFormat", pixel_format))
             if exposure_time_us is not None:
+                enum_parameters.append(("ExposureMode", "Timed"))
                 enum_parameters.append(("ExposureAuto", "Off"))
             if gain is not None:
                 enum_parameters.append(("GainAuto", "Off"))
 
             # 依次写入采集和图像枚举参数。
             for parameter_name, parameter_value in enum_parameters:
-                return_code = handle.MV_CC_SetEnumValueByString(
-                    parameter_name, parameter_value
-                )
+                return_code = handle.MV_CC_SetEnumValueByString(parameter_name, parameter_value) & 0xFFFFFFFF
+                # 设备没有可写的曝光模式时，继续使用必需的手动曝光节点。
+                if parameter_name == "ExposureMode" and return_code in OPTIONAL_NODE_ERROR_CODES:
+                    logger.debug("相机 %s 无法切换 ExposureMode=Timed，错误码：0x%08X", serial, return_code)
+                    continue
+
+                # 必需设置失败时终止连接。
                 if return_code != self.binding.errors.MV_OK:
                     raise MvsError(
                         f"设置相机参数 {parameter_name} 失败，"
                         f"错误码：0x{return_code:08X}"
                     )
+
+            # 在首次采集前确认设备实际输出初筛支持的像素格式。
+            pixel_format_value = self.binding.parameters.MVCC_ENUMVALUE()
+            return_code = handle.MV_CC_GetEnumValue("PixelFormat", pixel_format_value) & 0xFFFFFFFF
+            if return_code != self.binding.errors.MV_OK:
+                raise MvsError(f"读取相机参数 PixelFormat 失败，错误码：0x{return_code:08X}")
+            if pixel_format_value.nCurValue != PIXEL_TYPE_MONO8:
+                raise MvsError(f"图片初筛需要 Mono8，设备 PixelFormat 读回 0x{pixel_format_value.nCurValue:08X}")
 
             # 在取流前设置输出区域并核对设备读回值。
             camera.configure_image_region(image_region)
@@ -680,7 +801,7 @@ class MvsSdk:
                 if parameter_value is not None:
                     return_code = handle.MV_CC_SetFloatValue(
                         parameter_name, parameter_value
-                    )
+                    ) & 0xFFFFFFFF
                     if return_code != self.binding.errors.MV_OK:
                         raise MvsError(
                             f"设置相机参数 {parameter_name} 失败，"
@@ -697,30 +818,41 @@ class MvsSdk:
                 if parameter_value is not None:
                     return_code = handle.MV_CC_SetEnumValueByString(
                         parameter_name, parameter_value
-                    )
+                    ) & 0xFFFFFFFF
                     if return_code != self.binding.errors.MV_OK:
                         raise MvsError(
-                            f"设置相机参数 {parameter_name} 失败，"
+                            f"设置相机线路参数 {parameter_name}={parameter_value} 失败，"
+                            f"请核对 LineSelector（{line_selector}）和 LineMode，"
                             f"错误码：0x{return_code:08X}"
                         )
 
             # 按配置写入频闪输出使能值。
             if strobe_enabled is not None:
-                return_code = handle.MV_CC_SetBoolValue("StrobeEnable", strobe_enabled)
+                return_code = handle.MV_CC_SetBoolValue("StrobeEnable", strobe_enabled) & 0xFFFFFFFF
                 if return_code != self.binding.errors.MV_OK:
-                    raise MvsError(f"设置相机参数 StrobeEnable 失败，错误码：0x{return_code:08X}")
+                    raise MvsError(f"设置相机参数 StrobeEnable 失败，请核对所选线路和 LineMode，错误码：0x{return_code:08X}")
 
             # 为 GigE 相机设置 SDK 推荐的网络包大小。
             if device["transport_type"] == self.binding.parameters.MV_GIGE_DEVICE:
-                packet_size = handle.MV_CC_GetOptimalPacketSize()
+                packet_size = ctypes.c_int32(handle.MV_CC_GetOptimalPacketSize()).value
                 if packet_size > 0:
-                    return_code = handle.MV_CC_SetIntValue("GevSCPSPacketSize", packet_size)
+                    return_code = handle.MV_CC_SetIntValue("GevSCPSPacketSize", packet_size) & 0xFFFFFFFF
                     if return_code != self.binding.errors.MV_OK:
                         raise MvsError(f"设置相机网络包大小失败（GevSCPSPacketSize），错误码：0x{return_code:08X}")
+                else:
+                    logger.warning("相机 %s 未取得 GigE 推荐包长，保留设备包长，返回值：0x%08X", serial, packet_size & 0xFFFFFFFF)
+
+            # 在最终图像布局下申请本次连接的取流缓存。
+            camera.configure_image_buffer()
         except Exception:
-            # 打开失败时关闭已创建的资源，清理故障独立记录。
+            # 已打开的设备执行完整关闭，打开失败仅销毁句柄。
             try:
-                camera.close()
+                if camera is not None:
+                    camera.close()
+                else:
+                    return_code = handle.MV_CC_DestroyHandle() & 0xFFFFFFFF
+                    if return_code != self.binding.errors.MV_OK:
+                        raise MvsError(f"销毁未打开的相机句柄失败，错误码：0x{return_code:08X}")
             except Exception:
                 logger.exception("相机打开失败后的资源清理失败，相机序列号：%s", serial)
 
@@ -755,7 +887,7 @@ class MvsSdk:
                 errors.append(str(error))
 
         # 反初始化相机驱动并登记关闭状态。
-        return_code = self.binding.camera_class.MV_CC_Finalize()
+        return_code = self.binding.camera_class.MV_CC_Finalize() & 0xFFFFFFFF
         self.closed = True
         if return_code != self.binding.errors.MV_OK:
             errors.append(f"释放相机驱动资源失败（Finalize），错误码：0x{return_code:08X}")
@@ -772,7 +904,7 @@ _dll_directory_handles: dict[Path, object] = {}
 _dll_path_directories: set[Path] = set()
 
 # 保存本进程首次导入绑定时使用的开发目录和动态库目录。
-_binding_directories: tuple[Path, Path] | None = None
+_binding_directories: tuple[Path, Path | None] | None = None
 
 
 def load_mvs_sdk(development_directory: Path, dll_directory: Path | None = None) -> MvsSdk:
@@ -789,7 +921,7 @@ def load_mvs_sdk(development_directory: Path, dll_directory: Path | None = None)
     global _binding_directories
 
     # 未指定时按位数定位 Windows 公共 MVS Runtime 目录。
-    if dll_directory is None:
+    if sys.platform == "win32" and dll_directory is None:
         architecture = (
             "Win64_x64" if ctypes.sizeof(ctypes.c_void_p) == 8 else "Win32_i86"
         )
@@ -815,14 +947,15 @@ def load_mvs_sdk(development_directory: Path, dll_directory: Path | None = None)
     if str(import_directory) not in sys.path:
         sys.path.insert(0, str(import_directory))
 
-    # 为尚未登记的目录保留 DLL 搜索句柄。
-    if dll_directory not in _dll_directory_handles:
-        _dll_directory_handles[dll_directory] = os.add_dll_directory(str(dll_directory))
+    # 仅 Windows 需要注册 MVS Runtime 的 DLL 目录。
+    if sys.platform == "win32":
+        if dll_directory not in _dll_directory_handles:
+            _dll_directory_handles[dll_directory] = os.add_dll_directory(str(dll_directory))
 
-    # 仅补充尚未成功写入 PATH 的目录。
-    if dll_directory not in _dll_path_directories:
-        os.environ["PATH"] = str(dll_directory) + os.pathsep + os.environ.get("PATH", "")
-        _dll_path_directories.add(dll_directory)
+        # 为绑定加载的依赖库补充进程搜索路径。
+        if dll_directory not in _dll_path_directories:
+            os.environ["PATH"] = str(dll_directory) + os.pathsep + os.environ.get("PATH", "")
+            _dll_path_directories.add(dll_directory)
 
     # 延迟导入官方绑定并统一交给 SDK 封装。
     _binding_directories = requested_directories

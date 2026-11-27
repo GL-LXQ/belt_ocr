@@ -3,85 +3,12 @@
 import ctypes
 import logging
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import call
 
 import pytest
 
-from src.camera.hikrobot_sdk import MvsSdk
 from src.camera import hikrobot_sdk as sdk_module
 from src.exceptions import CameraParameterError
-
-
-@pytest.fixture
-def simulated_sdk(monkeypatch):
-    """创建记录参数写入和资源释放调用的模拟相机 SDK。"""
-    # 为相机句柄的初始化、取流和关闭操作设置成功返回码。
-    handle = Mock()
-    for operation_name in (
-        "MV_CC_CreateHandle",
-        "MV_CC_OpenDevice",
-        "MV_CC_SetEnumValueByString",
-        "MV_CC_SetBoolValue",
-        "MV_CC_SetFloatValue",
-        "MV_CC_StartGrabbing",
-        "MV_CC_ClearImageBuffer",
-        "MV_CC_StopGrabbing",
-        "MV_CC_CloseDevice",
-        "MV_CC_DestroyHandle",
-    ):
-        getattr(handle, operation_name).return_value = 0
-
-    # 提供 SDK 初始化入口和设备信息结构类型。
-    camera_class = Mock(return_value=handle)
-    camera_class.MV_CC_Initialize.return_value = 0
-    camera_class.MV_CC_Finalize.return_value = 0
-    binding = SimpleNamespace(
-        camera_class=camera_class,
-        parameters=SimpleNamespace(MV_CC_DEVICE_INFO=ctypes.c_int, MV_GIGE_DEVICE=1),
-        errors=SimpleNamespace(MV_OK=0),
-    )
-    sdk = MvsSdk(binding)
-
-    # 模拟设备保留上一轮的区域，并随尺寸更新偏移范围。
-    handle.image_parameters = {
-        "Width": 640,
-        "Height": 100,
-        "OffsetX": 320,
-        "OffsetY": 200,
-    }
-    binding.parameters.MVCC_INTVALUE_EX = SimpleNamespace
-
-    def read_integer(name, parameter):
-        limits = {
-            "Width": (32, 1280 - handle.image_parameters["OffsetX"], 4),
-            "Height": (32, 1024 - handle.image_parameters["OffsetY"], 4),
-            "OffsetX": (0, 1280 - handle.image_parameters["Width"], 4),
-            "OffsetY": (0, 1024 - handle.image_parameters["Height"], 4),
-        }
-        parameter.nMin, parameter.nMax, parameter.nInc = limits[name]
-        parameter.nCurValue = handle.image_parameters[name]
-        return 0
-
-    def write_integer(name, value):
-        handle.image_parameters[name] = value
-        return 0
-
-    handle.MV_CC_GetIntValueEx.side_effect = read_integer
-    handle.MV_CC_SetIntValueEx.side_effect = write_integer
-
-    # 返回一台 USB 设备，跳过与帧率无关的网络包配置。
-    information = ctypes.c_int(1)
-    device_list = SimpleNamespace(pDeviceInfo=[ctypes.pointer(information)])
-    devices = [{
-        "index": 0,
-        "serial": "CAM001",
-        "transport_type": 4,
-    }]
-    monkeypatch.setattr(sdk, "enumerate_devices", lambda: (device_list, devices))
-    try:
-        yield sdk, handle
-    finally:
-        sdk.close()
 
 
 @pytest.fixture
@@ -92,11 +19,30 @@ def capture_camera(simulated_sdk):
     sdk.binding.parameters.MVCC_FLOATVALUE = SimpleNamespace
     parameter_values = {
         "AcquisitionFrameRate": 99.0,
+        "ResultingFrameRate": 75.0,
         "ExposureTime": 5000.0,
     }
 
+    # 模拟帧率控制开关及其读回。
+    handle.rate_enabled = False
+
+    def read_switch(name, enabled):
+        assert name == "AcquisitionFrameRateEnable"
+        enabled.value = handle.rate_enabled
+        return 0
+
+    def write_switch(name, enabled):
+        assert name == "AcquisitionFrameRateEnable"
+        handle.rate_enabled = enabled
+        return 0
+
+    handle.MV_CC_GetBoolValue.side_effect = read_switch
+    handle.MV_CC_SetBoolValue.side_effect = write_switch
+
     # 按参数名称返回当前值和设备范围。
     def read_parameter(name, parameter):
+        if name == "AcquisitionFrameRate" and not handle.rate_enabled:
+            return 0x80000106
         parameter.fCurValue = parameter_values[name]
         parameter.fMin = 1.0 if name == "AcquisitionFrameRate" else 10.0
         parameter.fMax = 100.0 if name == "AcquisitionFrameRate" else 100_000.0
@@ -124,11 +70,11 @@ def test_prepare_capture_fps_checks_device_bounds(capture_camera, target_fps):
     with pytest.raises(CameraParameterError, match="超出允许范围") as raised:
         camera.prepare_capture_fps(target_fps)
 
-    # 核对越界目标，验证相机参数没有被写入。
+    # 启用开关后检查动态范围，越界时不写帧率。
     assert raised.value.target_value == target_fps
     assert parameter_values["AcquisitionFrameRate"] == 99.0
     assert not camera.faulted
-    handle.MV_CC_SetBoolValue.assert_not_called()
+    handle.MV_CC_SetBoolValue.assert_called_once_with("AcquisitionFrameRateEnable", True)
     handle.MV_CC_SetFloatValue.assert_not_called()
     handle.MV_CC_StartGrabbing.assert_not_called()
 
@@ -162,19 +108,20 @@ def test_fixed_fps_parameter_failure_distinguishes_device_errors(capture_camera,
     assert camera.faulted is camera_fault
 
 
-@pytest.mark.parametrize("readback, accepted", [(80.0000001, True), (70.0, False)])
+@pytest.mark.parametrize(
+    "readback, accepted",
+    [(79.998, True), (80.0079, True), (79.9919, False), (70.0, False), (0.0, False), (float("nan"), False)],
+)
 def test_fixed_fps_readback(capture_camera, readback, accepted):
     """帧率读回允许浮点误差，数值不一致时拒绝。"""
-    camera, handle, _ = capture_camera
+    camera, handle, parameter_values = capture_camera
 
-    def read_parameter(name, parameter):
-        parameter.fCurValue = readback
-        parameter.fMin = 1.0
-        parameter.fMax = 100.0
+    def quantize_setting(name, value):
+        parameter_values[name] = readback
         return 0
 
     # 分别验证读回浮点误差和读回不一致的情况。
-    handle.MV_CC_GetFloatValue.side_effect = read_parameter
+    handle.MV_CC_SetFloatValue.side_effect = quantize_setting
     if accepted:
         assert camera.prepare_capture_fps(80.0) == readback
     else:
@@ -191,22 +138,22 @@ def test_prepare_capture_fps_writes_only_frame_rate(capture_camera):
         assert parameter_values["AcquisitionFrameRate"] == capture_fps
         assert parameter_values["ExposureTime"] == 5000
 
-    # 核对帧率范围、开关、写入和读回的顺序。
-    assert [item[0] for item in handle.mock_calls] == [
-        "MV_CC_GetFloatValue",
-        "MV_CC_SetBoolValue",
-        "MV_CC_SetFloatValue",
-        "MV_CC_GetFloatValue",
-    ] * 2
-    assert handle.MV_CC_SetBoolValue.call_args_list == [
-        call("AcquisitionFrameRateEnable", True),
-        call("AcquisitionFrameRateEnable", True),
+    # 核对首次开启、读取范围、写入和读回的顺序。
+    assert [(item[0], item.args[0]) for item in handle.mock_calls[:7]] == [
+        ("MV_CC_GetBoolValue", "AcquisitionFrameRateEnable"),
+        ("MV_CC_SetBoolValue", "AcquisitionFrameRateEnable"),
+        ("MV_CC_GetBoolValue", "AcquisitionFrameRateEnable"),
+        ("MV_CC_GetFloatValue", "AcquisitionFrameRate"),
+        ("MV_CC_SetFloatValue", "AcquisitionFrameRate"),
+        ("MV_CC_GetFloatValue", "AcquisitionFrameRate"),
+        ("MV_CC_GetFloatValue", "ResultingFrameRate"),
     ]
+    handle.MV_CC_SetBoolValue.assert_called_once_with("AcquisitionFrameRateEnable", True)
     assert handle.MV_CC_SetFloatValue.call_args_list == [
         call("AcquisitionFrameRate", 50.0),
         call("AcquisitionFrameRate", 80.0),
     ]
-    assert all(item.args[0] == "AcquisitionFrameRate" for item in handle.MV_CC_GetFloatValue.call_args_list)
+    assert camera.resulting_frame_rate == 75.0
 
 
 def test_connect_leaves_frame_rate_control_to_capture(simulated_sdk):
@@ -225,6 +172,78 @@ def test_connect_leaves_frame_rate_control_to_capture(simulated_sdk):
     handle.MV_CC_SetBoolValue.assert_not_called()
     handle.MV_CC_StartGrabbing.assert_not_called()
     assert not camera.grabbing
+
+
+def test_repeated_capture_verifies_live_settings_and_repairs_drift(capture_camera):
+    """相同设定省去重复写入，设备参数或开关变化后重新生效。"""
+    camera, handle, values = capture_camera
+    camera.prepare_capture_fps(80)
+    handle.reset_mock()
+
+    # 第二轮确认开关和现值，保留量化读回。
+    values["AcquisitionFrameRate"] = 79.998
+    assert camera.prepare_capture_fps(80) == 79.998
+    handle.MV_CC_GetBoolValue.assert_called_once()
+    handle.MV_CC_SetBoolValue.assert_not_called()
+    handle.MV_CC_SetFloatValue.assert_not_called()
+
+    # 外部复位后恢复控制开关和目标值。
+    values["AcquisitionFrameRate"] = 60.0
+    handle.rate_enabled = False
+    assert camera.prepare_capture_fps(80) == 80
+    handle.MV_CC_SetBoolValue.assert_called_once_with("AcquisitionFrameRateEnable", True)
+    handle.MV_CC_SetFloatValue.assert_called_once_with("AcquisitionFrameRate", 80)
+
+
+def test_ineffective_enable_fails_cycle_before_reading_rate(capture_camera):
+    """设备忽略开启命令时拒绝以自由帧率启动。"""
+    camera, handle, _ = capture_camera
+    handle.MV_CC_SetBoolValue.side_effect = None
+    with pytest.raises(CameraParameterError, match="校验帧率开关"):
+        camera.prepare_capture_fps(80)
+    handle.MV_CC_GetFloatValue.assert_not_called()
+    handle.MV_CC_StartGrabbing.assert_not_called()
+    assert not camera.faulted
+
+
+def test_float32_maximum_and_optional_resulting_rate(capture_camera):
+    """单精度边界可写，缺少预计输出帧率时仍可使用固定帧率。"""
+    camera, handle, values = capture_camera
+    camera.resulting_frame_rate = 99.0
+    maximum = ctypes.c_float(201.4).value
+
+    def read_parameter(name, parameter):
+        if name == "ResultingFrameRate":
+            return 0x80000106
+        parameter.fMin = 1.0
+        parameter.fMax = maximum
+        parameter.fCurValue = values[name]
+        return 0
+
+    # 最大允许值按 SDK 单精度比较，仍拒绝真正越界的目标。
+    handle.MV_CC_GetFloatValue.side_effect = read_parameter
+    assert camera.prepare_capture_fps(201.4) == maximum
+    assert camera.resulting_frame_rate is None
+    with pytest.raises(CameraParameterError, match="超出允许范围"):
+        camera.prepare_capture_fps(201.401)
+
+
+@pytest.mark.parametrize("error_code", [0x80000000, 0x80000107, 0x80000300])
+def test_resulting_rate_transport_fault_prevents_start(capture_camera, error_code):
+    """读取可选节点时仍保留明确的设备或通信故障。"""
+    camera, handle, _ = capture_camera
+    read_float = handle.MV_CC_GetFloatValue.side_effect
+
+    def read_until_disconnect(name, parameter):
+        if name == "ResultingFrameRate":
+            return ctypes.c_int32(error_code).value
+        return read_float(name, parameter)
+
+    handle.MV_CC_GetFloatValue.side_effect = read_until_disconnect
+    with pytest.raises(CameraParameterError, match=f"ResultingFrameRate.*0x{error_code:08X}"):
+        camera.prepare_capture_fps(80)
+    assert camera.faulted
+    handle.MV_CC_StartGrabbing.assert_not_called()
 
 
 @pytest.mark.parametrize("log_level", [logging.INFO, logging.DEBUG])

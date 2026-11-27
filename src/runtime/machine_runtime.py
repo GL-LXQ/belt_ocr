@@ -1215,12 +1215,20 @@ class MachineRuntime:
             capture_details = [f"接收帧数：{capture_stats.get('received_frame_count', 0)}"]
             if "abnormal_image_count" in capture_stats:
                 capture_details.append(f"异常帧数：{capture_stats['abnormal_image_count']}")
+            if capture_stats.get("packet_loss_frame_count"):
+                packet_loss_frames = capture_stats["packet_loss_frame_count"]
+                capture_details.append(f"丢包帧：{packet_loss_frames}张，丢包：{capture_stats['lost_packet_count']}个")
+            if capture_stats.get("invalid_payload_frame_count"):
+                capture_details.append(f"Mono8 长度异常：{capture_stats['invalid_payload_frame_count']}张")
             if "capture_timeout_ms" in capture_stats:
                 capture_details.append(f"采集超时阈值：{capture_stats['capture_timeout_ms']} ms")
             if "capture_duration_seconds" in capture_stats:
                 capture_details.append(f"采集耗时：{capture_stats['capture_duration_seconds']:.3f} 秒")
             if stop_reason:
                 capture_details.append(f"停止原因：{stop_reason_labels.get(stop_reason, stop_reason)}")
+
+            # 保存零有效帧周期的采集诊断。
+            self._submit_cycle_debug_report(cycle, (), {})
             await self.handle_cycle_failure(cycle, "本轮未采集到图像", event=event, detail="；".join(capture_details))
             return
 

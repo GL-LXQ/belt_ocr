@@ -42,6 +42,12 @@ class SimulatedStreamingCamera:
         self.capture_lock = threading.Lock()
         self.received_frame_count = 0
         self.abnormal_image_count = 0
+
+        # 模拟设备的坏帧分类和预计帧率。
+        self.packet_loss_frame_count = 0
+        self.lost_packet_count = 0
+        self.invalid_payload_frame_count = 0
+        self.resulting_frame_rate = None
         self.frame_interval_seconds = frame_interval_seconds
         self.stop_after_frames = stop_after_frames
         self.capture_round = 0

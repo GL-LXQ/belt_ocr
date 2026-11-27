@@ -6,7 +6,6 @@ import pytest
 
 from src.exceptions import MvsError
 from src.ocr_pipeline.config import ROIConfig, load_ocr_pipeline_config
-from test_camera_frame_rate import simulated_sdk
 
 
 def test_roi_is_written_at_connection_before_grabbing(simulated_sdk):
@@ -19,7 +18,6 @@ def test_roi_is_written_at_connection_before_grabbing(simulated_sdk):
         call("OffsetY", 0),
         call("Width", 1280),
         call("Height", 228),
-        call("OffsetX", 0),
         call("OffsetY", 448),
     ]
     assert handle.image_parameters == {

@@ -2,8 +2,9 @@
 
 import asyncio
 import logging
-import time
+import math
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -35,6 +36,7 @@ class CaptureTask:
     qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT  # 本轮目标合格帧数
     qualified_frame_limit_reached: threading.Event = field(default_factory=threading.Event)  # 合格帧满额通知
     capture_fps: float | None = None  # 本轮固定帧率
+    frame_loss_statistics: dict[str, int] = field(default_factory=dict, init=False)  # 本轮停流时的坏帧和跳号统计
 
     # 保存本轮图片交接入口和交接失败结果。
     on_frame_received: Callable[[CameraFrame, int], None] | None = None
@@ -54,6 +56,10 @@ class CaptureTask:
                     statistics={
                         "capture_duration_seconds": 2.005,  # 实际拍照耗时秒数
                         "received_frame_count": 0,  # SDK 接收帧数
+                        "abnormal_image_count": 0,  # 丢弃的异常帧总数
+                        "packet_loss_frame_count": 0,  # 其中 SDK 报告丢包的帧数
+                        "lost_packet_count": 0,  # 丢包帧报告的包数
+                        "invalid_payload_frame_count": 0,  # 其中 Mono8 长度异常帧数
                         "retained_frame_count": 0,  # 保存帧数
                         "capture_timeout_ms": 3000,  # 采集安全超时上限
                         "qualified_frame_count": 24,  # 本轮目标合格帧数
@@ -61,8 +67,10 @@ class CaptureTask:
                         "actual_frame_rate_fps": 0.0,  # 本轮实际接收并保留的平均 FPS
                         "target_capture_fps": 80.0,  # 本轮固定帧率目标
                         "accepted_capture_fps": 80.0,  # 相机读回的帧率，未设置时为 None
+                        "resulting_frame_rate_fps": 80.0,  # 设备预计输出帧率，节点不可用时为 None
                         "capture_thread_wait_ms": 20.0,  # 提交到采集线程执行的毫秒数
-                        "sdk_prepare_ms": 30.0,  # 启动取流并清空缓存的毫秒数，未启动时为 None
+                        "sdk_prepare_ms": 30.0,  # 确认帧率到清空缓存的毫秒数，未启动时为 None
+                        "fps_prepare_ms": 5.0,  # 其中帧率节点读写耗时，单位毫秒
                         "first_frame_wait_ms": None,  # SDK 就绪到首帧返回的毫秒数，无首帧时为 None
                         "start_to_first_frame_ms": None,  # START 到首帧返回的毫秒数，无首帧时为 None
                         "read_loop_finished_ms": 3855.0,  # START 到取帧循环结束的毫秒数
@@ -105,6 +113,9 @@ class CaptureTask:
         # 记录本轮开始前的 SDK 累计帧数和异常图像次数。
         initial_frame_count = self.sdk_camera.received_frame_count
         initial_abnormal_image_count = self.sdk_camera.abnormal_image_count
+        initial_packet_loss_frames = self.sdk_camera.packet_loss_frame_count
+        initial_lost_packets = self.sdk_camera.lost_packet_count
+        initial_invalid_count = self.sdk_camera.invalid_payload_frame_count
 
         # 准备本轮图片和停止状态。
         frames = []
@@ -112,6 +123,8 @@ class CaptureTask:
         stop_reason = None
         capture_error = None
         accepted_capture_fps = None
+        resulting_frame_rate_fps = None
+        fps_prepare_ms = None
 
         try:
             # 将本轮参数配置计入 SDK 准备耗时。
@@ -121,6 +134,8 @@ class CaptureTask:
             # 开始取流前设置本轮固定帧率。
             if not self.stop_requested.is_set() and self.capture_fps is not None:
                 accepted_capture_fps = self.sdk_camera.prepare_capture_fps(self.capture_fps)
+                resulting_frame_rate_fps = self.sdk_camera.resulting_frame_rate
+                fps_prepare_ms = (time.monotonic() - sdk_start_at) * 1000
 
             # 未收到停止信号时启动取流。
             if not self.stop_requested.is_set():
@@ -150,12 +165,13 @@ class CaptureTask:
                     stop_reason = "qualified_frame_count"
                     break
 
+                # 单帧等待上限取配置值和本轮剩余毫秒数中的较小值。
+                remaining_ms = math.ceil((timeout_deadline - capture_checked_at) * 1000)
+                read_timeout_ms = min(self.timeout_ms, remaining_ms)
+
                 # 统计完整取帧调用耗时，包含等待、复制和缓存释放。
                 read_started_at = time.monotonic()
-                frame = self.sdk_camera.read_frame(
-                    self.stop_requested,
-                    self.timeout_ms,
-                )
+                frame = self.sdk_camera.read_frame(self.stop_requested, read_timeout_ms)
                 read_finished_at = time.monotonic()
                 read_frame_ms = (read_finished_at - read_started_at) * 1000
                 read_call_count += 1
@@ -261,6 +277,16 @@ class CaptureTask:
                 # 记录停止取流调用结束的时间。
                 stop_grabbing_finished_at = time.monotonic()
 
+                # 在释放采集锁前固定本轮丢帧统计，包含故障退出的周期。
+                self.frame_loss_statistics = {
+                    "abnormal_image_count": self.sdk_camera.abnormal_image_count - initial_abnormal_image_count,
+                    "packet_loss_frame_count": self.sdk_camera.packet_loss_frame_count - initial_packet_loss_frames,
+                    "lost_packet_count": self.sdk_camera.lost_packet_count - initial_lost_packets,
+                    "invalid_payload_frame_count": self.sdk_camera.invalid_payload_frame_count - initial_invalid_count,
+                    "frame_number_gap_count": frame_number_gap_count,
+                    "possible_missing_frame_count": possible_missing_frame_count,
+                }
+
         # 从 SDK 就绪到取帧结束计算实际拍照耗时和平均帧率。
         capture_duration_seconds = (
             read_loop_finished_at - sdk_ready_at if sdk_ready_at is not None else 0.0
@@ -313,18 +339,13 @@ class CaptureTask:
             self.sdk_camera.received_frame_count - initial_frame_count
         )
 
-        # 在归还采集锁前固定本轮异常图像次数。
-        abnormal_image_count = (
-            self.sdk_camera.abnormal_image_count - initial_abnormal_image_count
-        )
-
         # 返回本轮全部帧和统计。
         return CaptureResult(
             frames=tuple(frames),
             statistics={
                 "capture_duration_seconds": capture_duration_seconds,
                 "received_frame_count": received_frame_count,
-                "abnormal_image_count": abnormal_image_count,
+                **self.frame_loss_statistics,
                 "retained_frame_count": len(frames),
                 "capture_timeout_ms": self.capture_timeout_ms,
                 "qualified_frame_count": self.qualified_frame_count,
@@ -332,8 +353,10 @@ class CaptureTask:
                 "actual_frame_rate_fps": actual_frame_rate_fps,
                 "target_capture_fps": self.capture_fps,
                 "accepted_capture_fps": accepted_capture_fps,
+                "resulting_frame_rate_fps": resulting_frame_rate_fps,
                 "capture_thread_wait_ms": capture_thread_wait_ms,
                 "sdk_prepare_ms": sdk_prepare_ms,
+                "fps_prepare_ms": fps_prepare_ms,
                 "first_frame_wait_ms": first_frame_wait_ms,
                 "start_to_first_frame_ms": start_to_first_frame_ms,
                 "read_loop_finished_ms": read_loop_finished_ms,
@@ -346,8 +369,6 @@ class CaptureTask:
                 "last_frame_returned_ms": last_frame_returned_ms,
                 "first_frame_number": first_frame_number,
                 "last_frame_number": last_frame_number,
-                "frame_number_gap_count": frame_number_gap_count,
-                "possible_missing_frame_count": possible_missing_frame_count,
                 "nonincreasing_frame_number_count": nonincreasing_frame_number_count,
             },
         )
@@ -631,10 +652,17 @@ class Camera:
                         "capture_duration_seconds": 0.0,
                         "received_frame_count": 0,
                         "abnormal_image_count": 0,
+                        "packet_loss_frame_count": 0,
+                        "lost_packet_count": 0,
+                        "invalid_payload_frame_count": 0,
+                        "frame_number_gap_count": 0,
+                        "possible_missing_frame_count": 0,
                         "retained_frame_count": 0,
                         "actual_frame_rate_fps": 0.0,
                         "target_capture_fps": capture_task.capture_fps,
                         "accepted_capture_fps": None,
+                        "resulting_frame_rate_fps": None,
+                        "fps_prepare_ms": None,
                         "stop_reason": "external_close",
                     },
                 )
@@ -653,6 +681,23 @@ class Camera:
         finally:
             # 归还本轮锁并通知现场停流完成。
             self.finish_capture(capture_task)
+
+            # 每轮汇总一次坏帧和有效帧跳号，保留故障周期的告警。
+            losses = capture_task.frame_loss_statistics
+            if losses and (losses["abnormal_image_count"] or losses["frame_number_gap_count"]):
+                logger.warning(
+                    "本轮采集丢弃异常图像：%d张，其中丢包帧：%d张（%d包），长度异常：%d张；有效帧编号缺口：%d处/%d张",
+                    losses["abnormal_image_count"],
+                    losses["packet_loss_frame_count"],
+                    losses["lost_packet_count"],
+                    losses["invalid_payload_frame_count"],
+                    losses["frame_number_gap_count"],
+                    losses["possible_missing_frame_count"],
+                    extra={
+                        "machine_id": self.machine_id,
+                        "cycle_id": cycle_id,
+                    },
+                )
 
         # 相机采集故障交给所属机器处理。
         if capture_error is not None:
@@ -677,14 +722,6 @@ class Camera:
                 traceback_text=format_exception_traceback(capture_error),
             ))
             return
-
-        # 本轮丢弃过异常图像时，汇总记录一次警告。
-        if result.statistics["abnormal_image_count"]:
-            logger.warning(
-                "本轮采集丢弃异常图像：%s张",
-                result.statistics["abnormal_image_count"],
-                extra={"machine_id": self.machine_id, "cycle_id": cycle_id},
-            )
 
         # 格式化启动统计，未发生的阶段保留说明。
         startup_timings = {}

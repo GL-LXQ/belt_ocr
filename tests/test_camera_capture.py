@@ -1,12 +1,14 @@
 """验证相机直接启动、正常停止、采集超时、取消和时序诊断。"""
 
 import asyncio
+import ctypes
 import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from queue import Queue
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -40,6 +42,12 @@ class FakeSdkCamera:
         self.capture_lock = threading.Lock()
         self.received_frame_count = 0
         self.abnormal_image_count = 0
+
+        # 模拟设备的坏帧分类和预计帧率。
+        self.packet_loss_frame_count = 0
+        self.lost_packet_count = 0
+        self.invalid_payload_frame_count = 0
+        self.resulting_frame_rate = None
         self.read_call_count = 0
 
         # 配置各阶段耗时和测试帧序列。
@@ -202,7 +210,7 @@ def test_sdk_abnormal_images_are_skipped_and_counted(camera_resources, simulated
         if "本轮采集丢弃异常图像" in record.getMessage()
     ]
     assert len(warnings) == 1
-    assert warnings[0].getMessage() == "本轮采集丢弃异常图像：2张"
+    assert "本轮采集丢弃异常图像：2张，其中丢包帧：0张（0包）" in warnings[0].getMessage()
     assert warnings[0].levelno == logging.WARNING
     assert warnings[0].machine_id == "1"
     assert warnings[0].cycle_id == "bad-frame-cycle"
@@ -241,6 +249,134 @@ def test_other_sdk_read_error_still_faults_camera(
     assert capture_task.lock_released is True
     source.handle.MV_CC_FreeImageBuffer.assert_not_called()
     source.handle.MV_CC_StopGrabbing.assert_called_once()
+
+
+def test_packet_loss_and_invalid_payload_never_reach_frame_handoff(
+    camera_resources,
+    simulated_frame_source,
+    caplog,
+    monkeypatch,
+):
+    """验证混合坏帧不复制、不交接，且每个成功取得的 SDK 缓存只归还一次。"""
+    source = simulated_frame_source
+    source.frame_metadata = {
+        1: {"nLostPacket": 3},
+        4: {"nLostPacket": 2},
+        5: {"nFrameLenEx": 3},
+        7: {"nLostPacket": 4},
+    }
+    source.return_codes.extend([0, 0, ctypes.c_int32(source.errors.MV_E_ABNORMAL_IMAGE).value])
+    camera = camera_resources.camera
+    camera.sdk_camera = source.camera
+    camera.capture_timeout_ms = 65
+
+    # 记录复制和初筛交接，运行正常的异步采集入口。
+    copy_pixels = Mock(wraps=ctypes.string_at)
+    monkeypatch.setattr(ctypes, "string_at", copy_pixels)
+    handoff = Mock()
+
+    async def capture_images():
+        _, workflow = camera.start_capture("packet-loss", camera_module.time.monotonic(), on_frame_received=handoff)
+        await workflow
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(capture_images())
+    result = camera_resources.published_events[0].payload
+
+    # 证据和 OCR 接收同一组独立的有效帧。
+    assert [frame.frame_number for frame in result.frames] == [2, 6]
+    assert [item.args for item in handoff.call_args_list] == [(result.frames[0], 1), (result.frames[1], 2)]
+    assert copy_pixels.call_count == 2
+    assert source.handle.MV_CC_FreeImageBuffer.call_count == 6
+
+    # 汇总丢包数、异常帧和有效帧缺口。
+    assert result.statistics["received_frame_count"] == 6
+    assert result.statistics["abnormal_image_count"] == 5
+    assert result.statistics["packet_loss_frame_count"] == 3
+    assert result.statistics["lost_packet_count"] == 9
+    assert result.statistics["invalid_payload_frame_count"] == 1
+    assert result.statistics["possible_missing_frame_count"] == 3
+    assert "丢包帧：3张（9包）" in caplog.text
+    assert camera.available
+
+
+def test_free_failure_on_discard_faults_camera_and_preserves_loss_warning(
+    camera_resources,
+    simulated_frame_source,
+    caplog,
+):
+    """丢弃残帧仍需归还 SDK 缓存，归还失败触发机器级保护。"""
+    source = simulated_frame_source
+    source.frame_metadata[1] = {"nLostPacket": 2}
+    source.handle.MV_CC_FreeImageBuffer.return_value = 0x80000000
+    camera = camera_resources.camera
+    camera.sdk_camera = source.camera
+
+    async def capture_images():
+        _, workflow = camera.start_capture("free-failed", camera_module.time.monotonic())
+        await workflow
+
+    asyncio.run(capture_images())
+    assert camera_resources.published_events[0].event_type == EventType.CAPTURE_FAILED
+    assert "FreeImageBuffer" in camera_resources.published_events[0].payload
+    assert "丢包帧：1张（2包）" in caplog.text
+    source.handle.MV_CC_FreeImageBuffer.assert_called_once()
+    source.handle.MV_CC_StopGrabbing.assert_called_once()
+    assert not camera.available
+
+
+def test_legacy_sdk_frame_layout_and_buffer_ownership(simulated_frame_source):
+    """旧绑定只提供基础尺寸和长度字段，归还缓存后原始字节仍独立。"""
+    source = simulated_frame_source
+    receive_image = source.handle.MV_CC_GetImageBuffer.side_effect
+
+    def receive_legacy_frame(frame_buffer, timeout_ms):
+        result = receive_image(frame_buffer, timeout_ms)
+        for name in ("nFrameLenEx", "nExtendWidth", "nExtendHeight"):
+            delattr(frame_buffer.stFrameInfo, name)
+        return result
+
+    # 在 Free 时改写 SDK 缓存，再核对返回的图像。
+    source.handle.MV_CC_GetImageBuffer.side_effect = receive_legacy_frame
+    def overwrite_buffer(frame):
+        ctypes.memset(source.pixel_buffer, 0, 4)
+        return source.errors.MV_OK
+
+    source.handle.MV_CC_FreeImageBuffer.side_effect = overwrite_buffer
+    frame = source.camera.read_frame(threading.Event(), 10)
+    assert frame.image_bytes == bytes((0, 64, 128, 255))
+    assert (frame.width, frame.height) == (2, 2)
+    assert bytes(source.pixel_buffer) == bytes(4)
+
+
+def test_clear_failure_stops_before_handoff(camera_resources, simulated_frame_source):
+    """已启动取流后清缓存失败时立即停流，历史帧不会交接。"""
+    source = simulated_frame_source
+    source.handle.MV_CC_ClearImageBuffer.return_value = 0x80000000
+    camera = camera_resources.camera
+    camera.sdk_camera = source.camera
+
+    async def capture_images():
+        _, workflow = camera.start_capture("clear-failed", camera_module.time.monotonic())
+        await workflow
+
+    asyncio.run(capture_images())
+    assert not camera.available
+    assert not source.camera.grabbing
+    assert "ClearImageBuffer" in camera_resources.published_events[0].payload
+    source.handle.MV_CC_GetImageBuffer.assert_not_called()
+    source.handle.MV_CC_StopGrabbing.assert_called_once()
+
+
+def test_sdk_wait_is_limited_to_remaining_cycle_time(simulated_frame_source):
+    """本轮剩余时间较短时缩短最后一次 SDK 等待。"""
+    source = simulated_frame_source
+    source.default_return_code = source.errors.MV_E_NODATA
+    task = CaptureTask(source.camera, camera_module.time.monotonic(), 500, capture_timeout_ms=26)
+    result = task.run_capture()
+    waits = [item.args[1] for item in source.handle.MV_CC_GetImageBuffer.call_args_list]
+    assert waits == pytest.approx([26, 16, 6], abs=1)
+    assert result.statistics["stop_reason"] == "capture_timeout"
 
 
 def test_qualified_frames_stop_capture_on_notification(capture_clock):

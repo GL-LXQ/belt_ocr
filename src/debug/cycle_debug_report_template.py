@@ -2653,6 +2653,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           appendFactDivider(container);
           const group = document.createElement('span');
           group.className = 'fact-group';
+          group.title = '主机有效帧率 / 相机设定读回值';
           const label = document.createElement('span');
           label.className = 'fact-k';
           label.textContent = '帧率';
@@ -2679,10 +2680,23 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           container.append(group);
         }
 
+        if (capture.resulting_frame_rate_fps != null) {
+          appendFactPair(container, '设备预计', `${Number(capture.resulting_frame_rate_fps).toFixed(2)} FPS`);
+        }
+        if (capture.abnormal_image_count > 0) {
+          const lossPill = document.createElement('span');
+          lossPill.className = 'fact-pill is-warn';
+          lossPill.textContent = `弃帧 ${capture.abnormal_image_count} · 丢包帧 ${capture.packet_loss_frame_count}`;
+          lossPill.title = `SDK 报告丢包 ${capture.lost_packet_count} 个，`
+            + `Mono8 长度异常 ${capture.invalid_payload_frame_count} 张`;
+          container.append(lossPill);
+        }
+
         if (capture.frame_number_gap_count > 0) {
           const gapPill = document.createElement('span');
           gapPill.className = 'fact-pill is-warn';
           gapPill.textContent = `跳号 ${capture.frame_number_gap_count}(+${capture.possible_missing_frame_count})`;
+          gapPill.title = '相邻有效帧的编号缺口，可能包含已丢弃的异常帧';
           container.append(gapPill);
         }
 
@@ -4564,7 +4578,11 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         if (state.filteredFrames.length) {
           selectFrame(state.filteredFrames[0].frame_index);
         } else {
-          updateFrameStepper();
+          state.selectedFrameIndex = null;
+          hideLoupe();
+          el('workspace').hidden = true;
+          el('empty-state-text').textContent = '本轮未采集到有效图像，未进入初筛和 OCR。';
+          el('empty-state').hidden = false;
         }
       }
 

@@ -384,6 +384,8 @@ def build_cycle_debug_report(
     # 根据执行结果确定本轮状态标识。
     if ocr_error:
         status = "ocr_failed"
+    elif not captured_count:
+        status = "capture_failed"
     elif entered_ocr == 0:
         status = "no_qualified"
     elif ocr_final["review_reason"]:
@@ -404,6 +406,7 @@ def build_cycle_debug_report(
         "qualified_frame_limit": qualified_frame_limit,
         "timings": {
             "capture_ms": capture_ms,
+            "fps_prepare_ms": capture_summary.get("fps_prepare_ms"),
             "screening_ms": round(screening_ms, 1) if screening_ms is not None else None,
             "enhancement_ms": round(enhancement_ms, 1) if enhancement_ms is not None else None,
             "ocr_ms": round(ocr_elapsed_ms, 1) if ocr_elapsed_ms is not None else None,
@@ -412,7 +415,13 @@ def build_cycle_debug_report(
         "capture": {
             "target_capture_fps": capture_summary.get("target_capture_fps"),
             "accepted_capture_fps": capture_summary.get("accepted_capture_fps"),
+            "resulting_frame_rate_fps": capture_summary.get("resulting_frame_rate_fps"),
             "actual_frame_rate_fps": capture_summary.get("actual_frame_rate_fps"),
+            "received_frame_count": capture_summary.get("received_frame_count"),
+            "abnormal_image_count": int(capture_summary.get("abnormal_image_count", 0)),
+            "packet_loss_frame_count": int(capture_summary.get("packet_loss_frame_count", 0)),
+            "lost_packet_count": int(capture_summary.get("lost_packet_count", 0)),
+            "invalid_payload_frame_count": int(capture_summary.get("invalid_payload_frame_count", 0)),
             "capture_timeout_ms": capture_summary.get("capture_timeout_ms"),
             "frame_number_gap_count": int(capture_summary.get("frame_number_gap_count", 0)),
             "possible_missing_frame_count": int(capture_summary.get("possible_missing_frame_count", 0)),
@@ -473,7 +482,7 @@ def submit_machine_cycle_debug_report(
     Returns:
         None  # 已提交后台写入或因未开启/异常跳过
     """
-    if debug_writer is None or not cycle_frames:
+    if debug_writer is None or (not cycle_frames and cycle.capture_summary.get("retained_frame_count") != 0):
         return
     try:
         # 收集本轮进入 OCR 帧对应的增强图映射。

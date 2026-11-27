@@ -114,6 +114,13 @@ class SimulatedCameraSdk:
         self.faulted = False
         self.capture_lock = threading.Lock()
         self.received_frame_count = 0
+        self.abnormal_image_count = 0
+
+        # 模拟设备的坏帧分类和预计帧率。
+        self.packet_loss_frame_count = 0
+        self.lost_packet_count = 0
+        self.invalid_payload_frame_count = 0
+        self.resulting_frame_rate = None
 
     def start_grabbing(self) -> None:
         """接收测试相机的开始取流调用。

@@ -11,8 +11,91 @@ import pytest
 
 from src.camera import camera as camera_module
 from src.camera import hikrobot_sdk as sdk_module
-from src.camera.hikrobot_sdk import MvsCamera, PIXEL_TYPE_MONO8
+from src.camera.hikrobot_sdk import MvsCamera, MvsSdk, PIXEL_TYPE_MONO8
 from src.runtime import system_runtime as runtime_module
+
+
+@pytest.fixture
+def simulated_sdk(monkeypatch):
+    """创建记录参数写入和资源释放调用的模拟相机 SDK。"""
+    # 为相机句柄的初始化、取流和关闭操作设置成功返回码。
+    handle = Mock()
+    for operation_name in (
+        "MV_CC_CreateHandle",
+        "MV_CC_OpenDevice",
+        "MV_CC_SetImageNodeNum",
+        "MV_CC_SetEnumValueByString",
+        "MV_CC_SetBoolValue",
+        "MV_CC_SetFloatValue",
+        "MV_CC_StartGrabbing",
+        "MV_CC_ClearImageBuffer",
+        "MV_CC_StopGrabbing",
+        "MV_CC_CloseDevice",
+        "MV_CC_DestroyHandle",
+    ):
+        getattr(handle, operation_name).return_value = 0
+
+    # 提供 SDK 初始化入口和设备信息结构类型。
+    camera_class = Mock(return_value=handle)
+    camera_class.MV_CC_Initialize.return_value = 0
+    camera_class.MV_CC_Finalize.return_value = 0
+    binding = SimpleNamespace(
+        camera_class=camera_class,
+        parameters=SimpleNamespace(MV_CC_DEVICE_INFO=ctypes.c_int, MV_GIGE_DEVICE=1, MVCC_ENUMVALUE=SimpleNamespace),
+        errors=SimpleNamespace(MV_OK=0),
+    )
+    sdk = MvsSdk(binding)
+
+    # 模拟从设备读取当前实际像素格式。
+    handle.pixel_type = PIXEL_TYPE_MONO8
+
+    def read_pixel_format(name, parameter):
+        assert name == "PixelFormat"
+        parameter.nCurValue = handle.pixel_type
+        return 0
+
+    handle.MV_CC_GetEnumValue.side_effect = read_pixel_format
+
+    # 模拟设备保留上一轮的区域，并随尺寸更新偏移范围。
+    handle.image_parameters = {
+        "Width": 640,
+        "Height": 100,
+        "OffsetX": 320,
+        "OffsetY": 200,
+    }
+    binding.parameters.MVCC_INTVALUE_EX = SimpleNamespace
+
+    def read_integer(name, parameter):
+        limits = {
+            "Width": (32, 1280 - handle.image_parameters["OffsetX"], 4),
+            "Height": (32, 1024 - handle.image_parameters["OffsetY"], 4),
+            "OffsetX": (0, 1280 - handle.image_parameters["Width"], 4),
+            "OffsetY": (0, 1024 - handle.image_parameters["Height"], 4),
+        }
+        parameter.nMin, parameter.nMax, parameter.nInc = limits[name]
+        parameter.nCurValue = handle.image_parameters[name]
+        return 0
+
+    def write_integer(name, value):
+        handle.image_parameters[name] = value
+        return 0
+
+    handle.MV_CC_GetIntValueEx.side_effect = read_integer
+    handle.MV_CC_SetIntValueEx.side_effect = write_integer
+
+    # 返回一台 USB 设备，跳过与帧率无关的网络包配置。
+    information = ctypes.c_int(1)
+    device_list = SimpleNamespace(pDeviceInfo=[ctypes.pointer(information)])
+    devices = [{
+        "index": 0,
+        "serial": "CAM001",
+        "transport_type": 4,
+    }]
+    monkeypatch.setattr(sdk, "enumerate_devices", lambda: (device_list, devices))
+    try:
+        yield sdk, handle
+    finally:
+        sdk.close()
 
 
 @pytest.fixture
@@ -30,6 +113,8 @@ def simulated_frame_source(monkeypatch):
         default_return_code=errors.MV_OK,
         elapsed_ms=0,
         read_count=0,
+        frame_metadata={},
+        rate_enabled=True,
     )
 
     # 每次读取推进十毫秒，只替换采集模块使用的时钟。
@@ -71,6 +156,9 @@ def simulated_frame_source(monkeypatch):
             enPixelType=PIXEL_TYPE_MONO8,
             nLostPacket=0,
         )
+        # 将指定帧替换为丢包或异常长度的数据。
+        for name, value in source.frame_metadata.get(source.read_count, {}).items():
+            setattr(frame_buffer.stFrameInfo, name, value)
         return errors.MV_OK
 
     # 只替换 SDK 句柄入口，启动、读取和停流仍经过业务代码。
@@ -85,8 +173,16 @@ def simulated_frame_source(monkeypatch):
     )
     source.parameter_values = {
         "AcquisitionFrameRate": 100.0,
+        "ResultingFrameRate": 98.0,
         "ExposureTime": 80.0,
     }
+
+    # 返回当前设备的帧率开关状态。
+    def read_switch(name, enabled):
+        enabled.value = source.rate_enabled
+        return errors.MV_OK
+
+    source.handle.MV_CC_GetBoolValue = Mock(side_effect=read_switch)
 
     # 保留真实帧率封装，模拟设备参数读写和范围。
     def read_frame_rate(name, parameter):

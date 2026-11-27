@@ -1,6 +1,8 @@
 """验证证据编码的 SDK 参数、输出长度和 BMP 无损内容。"""
 
 import ctypes
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -169,3 +171,42 @@ def test_camera_adapter_forwards_frame_and_format(image_format):
     camera.sdk_camera.encode_image.assert_called_once_with(
         camera_frame, image_format=image_format
     )
+
+
+def test_close_waits_for_sdk_encoding_and_rejects_late_work(simulated_encoder):
+    """关闭等待在途编码，迟到的编码不会再调用已销毁的句柄。"""
+    camera = simulated_encoder.camera
+    frame = create_camera_frame()
+    encoding_started = threading.Event()
+    allow_encoding = threading.Event()
+    close_started = threading.Event()
+    save_image = camera.handle.MV_CC_SaveImageEx3.side_effect
+
+    # 在 SDK 编码中暂停，启动并发关闭。
+    def encode_while_open(parameters):
+        encoding_started.set()
+        assert allow_encoding.wait(2)
+        camera.handle.MV_CC_CloseDevice.assert_not_called()
+        return save_image(parameters)
+
+    def close_camera():
+        close_started.set()
+        camera.close()
+
+    camera.handle.MV_CC_SaveImageEx3.side_effect = encode_while_open
+    camera.handle.MV_CC_CloseDevice = Mock(return_value=0)
+    camera.handle.MV_CC_DestroyHandle = Mock(return_value=0)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        encoding = pool.submit(camera.encode_image, frame)
+        assert encoding_started.wait(2)
+        closing = pool.submit(close_camera)
+        assert close_started.wait(2)
+        allow_encoding.set()
+        assert encoding.result()
+        closing.result()
+
+    # 关闭后拒绝新的编码请求。
+    with pytest.raises(MvsError, match="相机已关闭"):
+        camera.encode_image(frame)
+    camera.handle.MV_CC_SaveImageEx3.assert_called_once()
+    camera.handle.MV_CC_DestroyHandle.assert_called_once()

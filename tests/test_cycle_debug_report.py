@@ -219,6 +219,11 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
                 "capture_timeout_ms": 5000,
                 "frame_number_gap_count": 1,
                 "possible_missing_frame_count": 2,
+                "abnormal_image_count": 2,
+                "packet_loss_frame_count": 1,
+                "lost_packet_count": 13,
+                "invalid_payload_frame_count": 1,
+                "resulting_frame_rate_fps": 24.5,
                 "target_capture_fps": 30.0,
                 "accepted_capture_fps": 30.0,
             },
@@ -317,6 +322,10 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
         assert report["capture"]["accepted_capture_fps"] == 30.0
         assert report["capture"]["actual_frame_rate_fps"] == 20.0
         assert report["capture"]["frame_number_gap_count"] == 1
+        assert report["capture"]["packet_loss_frame_count"] == 1
+        assert report["capture"]["lost_packet_count"] == 13
+        assert report["capture"]["invalid_payload_frame_count"] == 1
+        assert report["capture"]["resulting_frame_rate_fps"] == 24.5
 
         # 验证相位位移阈值配置已写入报告。
         assert report["thresholds"]["min_shift_px"] == 100.0

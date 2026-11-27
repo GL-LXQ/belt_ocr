@@ -36,6 +36,12 @@ class ControlledCamera:
         self.received_frame_count = 0
         self.abnormal_image_count = 0
 
+        # 模拟设备的坏帧分类和预计帧率。
+        self.packet_loss_frame_count = 0
+        self.lost_packet_count = 0
+        self.invalid_payload_frame_count = 0
+        self.resulting_frame_rate = None
+
         # 登记取帧和停流的线程同步点。
         self.frame_received = threading.Event()
         self.stop_entered = threading.Event()

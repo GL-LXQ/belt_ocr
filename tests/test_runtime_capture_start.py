@@ -1,6 +1,7 @@
 """验证 START 直接采集、事件并发处理和停止时的资源回收。"""
 
 import asyncio
+import json
 import logging
 import threading
 import time
@@ -12,6 +13,7 @@ import pytest_asyncio
 
 from src.config_util import AppConfig
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
+from src.debug.cycle_debug_report import CycleDebugReportWriter
 from src.enums import CycleState, EventType
 from src.frequency_adapter import FrequencyReading
 from src.models import FrequencyMeasurement, RuntimeEvent
@@ -77,6 +79,10 @@ async def capture_runtime(tmp_path, monkeypatch):
             serial=machine.machine_config.camera_serial,
             received_frame_count=0,
             abnormal_image_count=0,
+            packet_loss_frame_count=0,
+            lost_packet_count=0,
+            invalid_payload_frame_count=0,
+            resulting_frame_rate=None,
             capture_started=capture_started,
             start_grabbing=Mock(side_effect=capture_started.set),
             read_frame=Mock(side_effect=read_frame),
@@ -479,24 +485,38 @@ async def test_capture_timeout_continues_ocr_or_fails_without_images(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("has_images", [True, False])
+@pytest.mark.parametrize("bad_frame_kind", ["sdk_error", "packet_loss"])
 async def test_sdk_abnormal_images_allow_next_cycle_after_close(
     capture_runtime,
     simulated_frame_source,
     monkeypatch,
     has_images,
+    bad_frame_kind,
     caplog,
+    tmp_path,
+    request,
 ):
     """坏帧或全坏帧经过真实 SDK 判断后，关闭再启动仍能采集。"""
     # 使用真实 SDK 适配器，首轮持续返回异常图像或先返回一张有效图。
     source = simulated_frame_source
-    source.default_return_code = source.errors.MV_E_ABNORMAL_IMAGE
-    if has_images:
-        source.return_codes.append(source.errors.MV_OK)
+    if bad_frame_kind == "packet_loss":
+        source.frame_metadata = {number: {"nLostPacket": 3} for number in range(1 + int(has_images), 7)}
+    else:
+        source.default_return_code = source.errors.MV_E_ABNORMAL_IMAGE
+        if has_images:
+            source.return_codes.append(source.errors.MV_OK)
     machine = capture_runtime.machines["1"]
     machine.camera.sdk_camera = source.camera
     machine.camera.capture_timeout_ms = 55
     recognize_frames = AsyncMock()
     monkeypatch.setattr(machine, "run_ocr_pipeline", recognize_frames)
+
+    # 为零有效帧路径启用实际调试报告写入器。
+    if not has_images:
+        writer = CycleDebugReportWriter(tmp_path / "reports", max_cycles=2)
+        request.addfinalizer(writer.close)
+        machine.cycle_debug_writer = writer
+        monkeypatch.setattr(machine.text_recognizer, "get_debug_thresholds", lambda: {})
 
     # 首轮经过真实 START、采集完成事件和机器结果处理。
     with caplog.at_level(logging.WARNING):
@@ -522,6 +542,10 @@ async def test_sdk_abnormal_images_allow_next_cycle_after_close(
     assert source.handle.MV_CC_GetImageBuffer.call_count == expected_read_count
     assert first_cycle.capture_summary["stop_reason"] == expected_stop_reason
     assert first_cycle.capture_summary["abnormal_image_count"] == expected_bad_count
+    expected_packet_loss_frames = expected_bad_count if bad_frame_kind == "packet_loss" else 0
+    assert first_cycle.capture_summary["packet_loss_frame_count"] == expected_packet_loss_frames
+    assert first_cycle.capture_summary["lost_packet_count"] == expected_packet_loss_frames * 3
+    assert first_cycle.capture_summary["resulting_frame_rate_fps"] == 98
     assert first_cycle.capture_summary["retained_frame_count"] == int(has_images)
     assert source.camera.abnormal_image_count == expected_bad_count
     assert source.camera.faulted is False
@@ -532,6 +556,19 @@ async def test_sdk_abnormal_images_allow_next_cycle_after_close(
         assert first_cycle.state == CycleState.FAILED
         assert first_cycle.errors == ["本轮未采集到图像"]
         recognize_frames.assert_not_awaited()
+        if bad_frame_kind == "packet_loss":
+            audit = capture_runtime.database.abnormal_event_repo.list_events(cycle_id=first_cycle.cycle_id)[0]
+            assert "接收帧数：6" in audit["detail"] and "丢包帧：6张，丢包：18个" in audit["detail"]
+
+        # 零有效帧报告保留原因统计，图片目录为空。
+        writer.close()
+        report_path, = (tmp_path / "reports").glob("*/report.json")
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert report["status"] == "capture_failed"
+        assert report["capture"]["packet_loss_frame_count"] == expected_packet_loss_frames
+        assert report["capture"]["abnormal_image_count"] == expected_bad_count
+        assert report["frames"] == []
+        assert not list((report_path.parent / "frames").iterdir())
 
     # 真实 CLOSE 完成本轮现场复位，再让 SDK 持续返回正常图像。
     await machine.process_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
@@ -554,6 +591,8 @@ async def test_sdk_abnormal_images_allow_next_cycle_after_close(
     await asyncio.wait_for(second_context.recognition_task, 1)
     assert second_event.event_type == EventType.CAPTURE_COMPLETED
     assert second_cycle.capture_summary["abnormal_image_count"] == 0
+    assert second_cycle.capture_summary["packet_loss_frame_count"] == 0
+    assert second_cycle.capture_summary["lost_packet_count"] == 0
     assert second_cycle.capture_summary["retained_frame_count"] > 0
     assert source.camera.abnormal_image_count == expected_bad_count
     assert source.camera.faulted is False
@@ -568,7 +607,7 @@ async def test_sdk_abnormal_images_allow_next_cycle_after_close(
     ]
     assert len(warnings) == 1
     assert warnings[0].cycle_id == first_cycle.cycle_id
-    assert warnings[0].getMessage() == f"本轮采集丢弃异常图像：{expected_bad_count}张"
+    assert f"本轮采集丢弃异常图像：{expected_bad_count}张" in warnings[0].getMessage()
 
 
 @pytest.mark.asyncio
