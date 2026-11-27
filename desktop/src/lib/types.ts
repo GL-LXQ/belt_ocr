@@ -30,6 +30,7 @@ export interface Machine extends MachineDefaults {
   updated_at?: string
 }
 export interface RuntimeMachine {
+  updated_at?: string | null
   id: string
   machine_name: string
   camera_serial: string

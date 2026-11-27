@@ -2,20 +2,33 @@
 
 import json
 import re
+from calendar import monthrange
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 
 from src.config_util import AppConfig, read_configuration_settings
 from src.database import Database
 from src.exceptions import ConflictError, NotFoundError, ValidationError
 from src.repo.cycle_record_repo import CycleRecordRepo, FrequencyRevision
+from src.repo.machine_repo import MachineRepo
 from src.repo.sqlite_config import DATABASE_WRITE_LOCK
 
 
 ALPHANUMERIC_PATTERN = re.compile(r"^[A-Za-z0-9]+$")
 WHITESPACE_PATTERN = re.compile(r"\s+")
+
+OverviewPeriod = Literal["today", "week", "month"]
+
+
+def build_overview_buckets(start: date, period: OverviewPeriod) -> list[str]:
+    """生成完整自然周期的本地时间桶键，保留短月的实际天数。"""
+    if period == "today":
+        return [f"{start.isoformat()}T{hour:02d}" for hour in range(24)]
+    days = 7 if period == "week" else monthrange(start.year, start.month)[1]
+    return [(start + timedelta(days=offset)).isoformat() for offset in range(days)]
 
 
 def validate_alphanumeric_text(text: str, label: str) -> str:
@@ -427,6 +440,113 @@ class CycleRecordService:
             if normalized_text is not None:
                 normalized_conditions.append((length, normalized_text))
         return normalized_conditions
+
+    def get_overview_summary(self, period: OverviewPeriod, now: datetime | None = None) -> dict:
+        """从同一统计时刻生成三工位及全产线的检测总览。
+
+        Args:
+            period: 今日、本周或本月。
+            now: 指定快照时刻，默认取系统当前时间。
+
+        Returns:
+            两期完整时间轴、同进度累计量、滚动计数和最近入库摘要。
+        """
+        local_now = (now or datetime.now(timezone.utc)).astimezone()
+        today = local_now.date()
+        if period == "today":
+            start = today
+            previous = start - timedelta(days=1)
+        elif period == "week":
+            start = today - timedelta(days=today.weekday())
+            previous = start - timedelta(days=7)
+        else:
+            start = today.replace(day=1)
+            previous = (start - timedelta(days=1)).replace(day=1)
+
+        # 以本地日历对齐同星期或同月日，再转 UTC 比较原始入库时间。
+        day_offset = (today - start).days
+        previous_wall = datetime.combine(previous + timedelta(days=day_offset), local_now.time())
+        tick = timedelta(microseconds=1)
+        previous_end = min(
+            previous_wall.astimezone(timezone.utc) + tick,
+            datetime.combine(start, time.min).astimezone(timezone.utc),
+        )
+        instant = local_now.astimezone(timezone.utc)
+        machines = MachineRepo(self.cycle_record_repo.database_path).list_overview_machines()
+        rows, latest = self.cycle_record_repo.read_overview_records(
+            [str(machine["machine_id"]) for machine in machines],
+            datetime.combine(previous, time.min).astimezone(timezone.utc).isoformat(),
+            (instant + tick).isoformat(),
+            previous_end.isoformat(),
+            (instant - timedelta(minutes=10)).isoformat(),
+            (instant - timedelta(hours=1)).isoformat(),
+            hourly=period == "today",
+        )
+
+        # 所有工位共享时间轴。已历经的空桶为零，尚未到达的本期桶为空。
+        current_buckets = build_overview_buckets(start, period)
+        previous_buckets = build_overview_buckets(previous, period)
+        current_index = local_now.hour if period == "today" else day_offset
+        current_positions = {key: index for index, key in enumerate(current_buckets)}
+        previous_positions = {key: index for index, key in enumerate(previous_buckets)}
+
+        def create_empty_counts() -> dict:
+            return {
+                "current_counts": [0 if index <= current_index else None for index in range(len(current_buckets))],
+                "previous_counts": [0] * len(previous_buckets),
+                "total": 0,
+                "previous_total": 0,
+                "recent_ten": 0,
+                "recent_hour": 0,
+                "change_percent": None,
+                "latest_record": None,
+            }
+
+        slots = [{**machine, **create_empty_counts()} for machine in machines]
+        by_id = {str(slot["machine_id"]): slot for slot in slots}
+        for machine_id, slot in by_id.items():
+            record = latest.get(machine_id)
+            if record is not None:
+                slot["latest_record"] = {
+                    **record,
+                    "machine_id": slot["machine_id"],
+                    "machine_name": slot["machine_name"],
+                }
+        while len(slots) < 3:
+            slots.append({"machine_id": None, "machine_name": None, "enabled": False, **create_empty_counts()})
+
+        # 同一批分机结果同时累加到全线，数字与曲线共用口径。
+        line = create_empty_counts()
+        for row in rows:
+            bucket = row["bucket"]
+            for counts in (by_id[row["machine_id"]], line):
+                if bucket in current_positions:
+                    counts["current_counts"][current_positions[bucket]] += row["quantity"]
+                    counts["total"] += row["quantity"]
+                else:
+                    counts["previous_counts"][previous_positions[bucket]] += row["quantity"]
+                for field in ("previous_total", "recent_ten", "recent_hour"):
+                    counts[field] += row[field]
+
+        for counts in [*slots, line]:
+            baseline = counts["previous_total"]
+            if baseline:
+                counts["change_percent"] = (counts["total"] - baseline) * 100 / baseline
+        line["latest_record"] = max(
+            (slot["latest_record"] for slot in slots if slot["latest_record"] is not None),
+            key=lambda record: (record["finish_time"], record["cycle_id"]),
+            default=None,
+        )
+        return {
+            "period": period,
+            "as_of": local_now.isoformat(),
+            "elapsed_days": day_offset + 1,
+            "current_buckets": current_buckets,
+            "previous_buckets": previous_buckets,
+            "current_index": current_index,
+            "slots": slots,
+            "line": line,
+        }
 
     def get_daily_summary(self, target_date: date) -> dict[str, int]:
         """统计指定本地日期内已入库的识别记录和待复核记录。

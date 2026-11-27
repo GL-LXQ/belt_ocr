@@ -109,16 +109,22 @@ class CycleRecordRepo:
 
     @classmethod
     @contextmanager
-    def open_month_database(cls, month_path: Path) -> Iterator[sqlite3.Connection]:
+    def open_month_database(cls, month_path: Path, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
         """打开已有月库并校验结构版本。
 
         Args:
             month_path: 本次查询或写入的月库路径。
+            read_only: 仅打开已有月库，禁止创建或写入。
 
         Returns:
-            可用于读写当前版本月库的连接。
+            以指定访问模式打开的当前版本月库连接。
         """
-        with closing(sqlite3.connect(month_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
+        if read_only:
+            target = month_path.resolve().as_uri() + "?mode=ro"
+            connection = sqlite3.connect(target, uri=True, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+        else:
+            connection = sqlite3.connect(month_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+        with closing(connection):
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             if version != cls.TEXT_INDEX_SCHEMA_VERSION:
                 raise MonthSchemaError(f"月库 {month_path.name} 结构已变更，请确认后使用新开发数据库。")
@@ -889,6 +895,74 @@ class CycleRecordRepo:
             f"WHERE text_index.cycle_id = record.cycle_id AND text_index.text_category = ?{source_filter})",
             parameters,
         )
+
+    def read_overview_records(
+        self,
+        machine_ids: list[str],
+        start_time: str,
+        end_time: str,
+        previous_end: str,
+        ten_minutes_ago: str,
+        hour_ago: str,
+        *,
+        hourly: bool,
+    ) -> tuple[list[sqlite3.Row], dict[str, dict]]:
+        """按本地时段汇总在册工位，并读取各机台最近一条已入库记录。
+
+        Args:
+            machine_ids: 当前三工位中的机台编号。
+            start_time, end_time: 从完整上期起至快照时刻的 UTC 半开区间。
+            previous_end: 上期同期排他上界。
+            ten_minutes_ago, hour_ago: 两个滚动窗口的 UTC 起点。
+            hourly: 按小时分桶，否则按自然日分桶。
+
+        Returns:
+            分机分桶计数行、以机台编号为键的最新记录摘要。
+        """
+        buckets = []
+        latest = {}
+        if not machine_ids:
+            return buckets, latest
+
+        first_month = get_local_finish_date(start_time).isoformat()[:7]
+        bucket_format = "%Y-%m-%dT%H" if hourly else "%Y-%m-%d"
+        placeholders = ", ".join("?" for _ in machine_ids)
+        for month_path in self.list_month_databases(end_time=end_time):
+            in_window = month_path.stem >= first_month
+            missing_ids = [machine_id for machine_id in machine_ids if machine_id not in latest]
+            if not in_window and not missing_ids:
+                break
+
+            # 同一月的统计与末条记录共用一个 WAL 读快照。
+            with self.open_month_database(month_path, read_only=True) as connection:
+                connection.row_factory = sqlite3.Row
+                connection.execute("BEGIN")
+                if in_window:
+                    # 只用整秒转本地桶，避免 SQLite 将末尾微秒舍入到下一时段。
+                    rows = connection.execute(
+                        f"""
+                        SELECT machine_id, strftime(?, substr(finish_time, 1, 19), 'localtime') AS bucket,
+                               COUNT(*) AS quantity, SUM(finish_time < ?) AS previous_total,
+                               SUM(finish_time >= ?) AS recent_ten, SUM(finish_time >= ?) AS recent_hour
+                        FROM cycle_records
+                        WHERE machine_id IN ({placeholders}) AND finish_time >= ? AND finish_time < ?
+                        GROUP BY machine_id, bucket
+                        """,
+                        (bucket_format, previous_end, ten_minutes_ago, hour_ago, *machine_ids, start_time, end_time),
+                    )
+                    buckets.extend(rows)
+
+                # 按机台时间索引取首行，较早月库只需查询仍缺记录的工位。
+                for machine_id in missing_ids:
+                    row = connection.execute(
+                        "SELECT cycle_id, finish_time, final_frequency_hz, recognized_lines FROM cycle_records "
+                        "WHERE machine_id = ? AND finish_time < ? ORDER BY finish_time DESC, cycle_id DESC LIMIT 1",
+                        (machine_id, end_time),
+                    ).fetchone()
+                    if row:
+                        latest[machine_id] = {**row, "recognized_lines": json.loads(row["recognized_lines"])}
+
+        return buckets, latest
 
     def count_daily_summary(
         self,

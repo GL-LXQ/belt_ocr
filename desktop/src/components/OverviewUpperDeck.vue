@@ -1,722 +1,414 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { formatDate } from '../lib/format'
 import {
-  createDialAnimState,
-  createSpectrumAnimState,
-  createTrendAnimState,
-  drawOpticalSpectrumChart,
+  allocateShares,
+  buildComparison,
+  formatBucket,
+  formatChange,
+  formatFrequency,
+  quantityFormat,
+  slotStateLabels,
+  type OverviewScope,
+  type OverviewSlotMachine,
+  type OverviewSummary,
+} from '../lib/overview'
+import {
+  drawComparisonChart,
   drawOpticalTrendChart,
-  drawOpticalYieldDial,
+  drawQuantityDial,
+  hitChartBucket,
+  type ChartHover,
 } from '../lib/overviewCharts'
-import type { OverviewPeriod, OverviewScope, OverviewSummary } from '../lib/overviewDemo'
-
-export interface UpperDeckPulseEvent {
-  seq: number
-  isFail: boolean
-  hitBinIndex: number | null
-}
 
 const props = defineProps<{
   summary: OverviewSummary
-  period: OverviewPeriod
-  selectedMachineId: OverviewScope
-  machineLiveHz: Record<number, number>
-  latestFailText: string
-  pulseEvent: UpperDeckPulseEvent | null
+  slots: OverviewSlotMachine[]
+  focus: OverviewScope
+  pulse: number
   paused: boolean
 }>()
-
 const emit = defineEmits<{
-  selectMachine: [machineId: number | null]
-  hoverMachine: [machineId: number | null]
+  selectMachine: [slot: number | null]
+  hoverMachine: [slot: number | null]
 }>()
 
-const numberFormatter = new Intl.NumberFormat('zh-CN')
-const digitsList = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
-
-// 三个 Canvas 容器与元素引用。
-const dialCanvasRef = ref<HTMLCanvasElement | null>(null)
-const trendWrapRef = ref<HTMLDivElement | null>(null)
-const trendCanvasRef = ref<HTMLCanvasElement | null>(null)
-const freqWrapRef = ref<HTMLDivElement | null>(null)
-const freqCanvasRef = ref<HTMLCanvasElement | null>(null)
-
-// 锁频脉冲扫光状态（分别控制左、中、右区 1px 光学细丝扫光）。
-const kpiPulseClass = ref<'' | 'pulse-pass' | 'pulse-fail'>('')
-const trendPulseClass = ref<'' | 'pulse-pass' | 'pulse-fail'>('')
-const freqPulseClass = ref<'' | 'pulse-pass' | 'pulse-fail'>('')
-let pulseTimer: ReturnType<typeof setTimeout> | undefined
-
-// 悬停提示框状态。
-const trendTip = ref<{
-  visible: boolean
-  left: number
-  label: string
-  cycleText: string
-  passedText: string
-  failedText: string
-}>({
-  visible: false,
-  left: 0,
-  label: '',
-  cycleText: '',
-  passedText: '',
-  failedText: '',
+const focused = computed(() => (props.focus === null ? null : props.slots[props.focus - 1]))
+const counts = computed(() =>
+  props.focus === null ? props.summary.line : props.summary.slots[props.focus - 1],
+)
+const labels = computed(() =>
+  props.summary.current_buckets.map((key) => formatBucket(key, props.summary.period)),
+)
+const comparison = computed(() => buildComparison(props.summary, props.slots, props.focus))
+const periodLabel = computed(
+  () => ({ today: '今日', week: '本周', month: '本月' })[props.summary.period],
+)
+const scopeLabel = computed(() => focused.value?.name ?? '全产线')
+const shareText = computed(() =>
+  focused.value?.share == null ? '—' : focused.value.share.toFixed(1) + '%',
+)
+const digits = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+const metrics = computed(() => {
+  const values = counts.value
+  const hourly = props.summary.period === 'today'
+  return [
+    { key: 'cycles', label: '检测总量', value: values.total },
+    { key: 'previous', label: '上期同期', value: values.previous_total },
+    {
+      key: 'recent',
+      label: hourly ? '近 1 小时' : '日均检测',
+      value: hourly ? values.recent_hour : values.total / props.summary.elapsed_days,
+    },
+  ].map((item) => ({ ...item, text: quantityFormat.format(item.value) }))
 })
 
-const freqTip = ref<{
-  visible: boolean
-  left: number
-  label: string
-  tag: string
-  isPass: boolean
-  countText: string
-}>({
-  visible: false,
-  left: 0,
-  label: '',
-  tag: '',
-  isPass: true,
-  countText: '',
+// 峰值、节拍和均值分别取已发生时段、滚动十分钟和已历经的桶数。
+const peak = computed(() => {
+  const values = counts.value.current_counts
+  const highest = Math.max(0, ...values.map((value) => value ?? 0))
+  return highest
+    ? labels.value[values.indexOf(highest)] + ' · ' + quantityFormat.format(highest)
+    : '—'
+})
+const leader = computed(() => {
+  const slots = props.slots.filter((slot) => slot.configured && slot.counts!.total > 0)
+  const max = Math.max(0, ...slots.map((slot) => slot.counts!.total))
+  return (
+    slots
+      .filter((slot) => slot.counts!.total === max)
+      .map((slot) => slot.name)
+      .join('、') || '—'
+  )
+})
+const online = computed(() => props.slots.filter((slot) => slot.slotState === 'running').length)
+const configured = computed(() => props.slots.filter((slot) => slot.configured).length)
+const ticker = computed(() => {
+  const record = props.summary.line.latest_record
+  if (!record) return []
+  return [
+    record.machine_name,
+    formatDate(record.finish_time),
+    formatFrequency(record.final_frequency_hz),
+  ]
 })
 
-// 三个光学仪表盘的平滑动画状态。
-const dialState = createDialAnimState(props.summary.passRate)
-const trendState = createTrendAnimState()
-const spectrumState = createSpectrumAnimState()
+const dialCanvas = ref<HTMLCanvasElement | null>(null)
+const trendCanvas = ref<HTMLCanvasElement | null>(null)
+const comparisonCanvas = ref<HTMLCanvasElement | null>(null)
+const trendHover = reactive<ChartHover>({ index: null, x: 0, y: 0 })
+const compareHover = reactive<ChartHover>({ index: null, x: 0, y: 0 })
 
-// 将整数格式化为滚轮数字槽位列表（数字位走滚筒，逗号走分隔符）。
-function buildOdometerTokens(value: number) {
-  const formatted = numberFormatter.format(value)
-  let digitOrder = 0
-  return formatted.split('').map((char, index) => {
-    if (char === ',') {
-      return { key: `sep-${index}`, isSep: true, digit: 0, delayMs: 0 }
-    }
-    const order = digitOrder++
-    return { key: `dig-${index}`, isSep: false, digit: Number(char) || 0, delayMs: order * 22 }
-  })
+function updateHover(event: PointerEvent, hover: ChartHover, length: number) {
+  const rect = (event.currentTarget as HTMLCanvasElement).getBoundingClientRect()
+  const x = event.clientX - rect.left
+  hover.index = hitChartBucket(x, rect.width, length)
+  hover.x = Math.max(4, x + 165 > rect.width ? x - 160 : x + 8)
+  hover.y = event.clientY - rect.top
 }
 
-const cycleTokens = computed(() => buildOdometerTokens(props.summary.cycleCount))
-const passedTokens = computed(() => buildOdometerTokens(props.summary.passedBeltCount))
-const failedTokens = computed(() => buildOdometerTokens(props.summary.failedBeltCount))
-
-const formattedCycles = computed(() => numberFormatter.format(props.summary.cycleCount))
-const formattedPassed = computed(() => numberFormatter.format(props.summary.passedBeltCount))
-const formattedFailed = computed(() => numberFormatter.format(props.summary.failedBeltCount))
-const formattedPassRate = computed(() =>
-  props.summary.passRate === null ? '—' : `${props.summary.passRate.toFixed(1)}%`,
-)
-const formattedFailRate = computed(() =>
-  props.summary.passRate === null
-    ? '—'
-    : `${Math.max(0, 100 - props.summary.passRate).toFixed(1)}%`,
-)
-
-const scopeBadgeLabel = computed(() => {
-  if (props.selectedMachineId === null) return '全产线'
-  const selectedSlot = props.summary.machines.find(
-    (item) => item.slotIndex === props.selectedMachineId,
-  )
-  return selectedSlot ? selectedSlot.name : `${props.selectedMachineId}号工位`
-})
-
-const periodTrendTitle = computed(() => {
-  const titleMap: Record<OverviewPeriod, string> = {
-    today: '今日检测量趋势',
-    week: '本周检测量趋势',
-    month: '本月检测量趋势',
+const trendRows = computed(() => {
+  const index = trendHover.index
+  if (index === null || counts.value.current_counts[index] == null) return []
+  const count = counts.value.current_counts[index]!
+  const rows = [{ label: scopeLabel.value, value: quantityFormat.format(count) + ' 条' }]
+  if (focused.value) {
+    const shares = allocateShares(props.summary.slots.map((slot) => slot.current_counts[index]!))
+    const share = shares[focused.value.slotIndex - 1]
+    rows.push({ label: '占全线', value: share === null ? '—' : share.toFixed(1) + '%' })
+  } else {
+    for (const slot of props.slots)
+      rows.push({
+        label: slot.configured ? slot.name : slot.slotCode + ' 未配置',
+        value: quantityFormat.format(slot.counts!.current_counts[index]!) + ' 条',
+      })
   }
-  return titleMap[props.period]
+  return rows
 })
-
-const kpiDeltaValue = computed(() => {
-  if (props.summary.passRate === null) return null
-  if (props.selectedMachineId === 3) return -1.8
-  if (props.period === 'week') return 0.9
-  if (props.period === 'month') return 1.6
-  return 1.4
-})
-
-const kpiDeltaLabel = computed(() => {
-  if (kpiDeltaValue.value === null) return '暂无环比'
-  return `较上期 ${kpiDeltaValue.value >= 0 ? '+' : ''}${kpiDeltaValue.value.toFixed(1)}%`
-})
-
-// 计算趋势区峰值、均值、当前时段和开启机台节拍。
-const trendStats = computed(() => {
-  let peakLabel = ''
-  let peakCount = -1
-  let validSum = 0
-  let validBuckets = 0
-
-  for (const bucket of props.summary.trend) {
-    if (bucket.cycleCount === null) continue
-    validSum += bucket.cycleCount
-    validBuckets += 1
-    if (bucket.cycleCount > peakCount) {
-      peakCount = bucket.cycleCount
-      peakLabel = bucket.label
-    }
-  }
-
-  const avgVal = validBuckets > 0 ? Math.round(validSum / validBuckets) : 0
-  const unitSuffix = props.period === 'today' ? '/时' : '/日'
-  const nowBucket = props.summary.trend[props.summary.latestBucketIndex]
-  const activeMachines =
-    props.selectedMachineId === null
-      ? props.summary.machines.filter((item) => item.slotState === 'running').length
-      : props.summary.machines.some(
-            (item) => item.slotIndex === props.selectedMachineId && item.slotState === 'running',
-          )
-        ? 1
-        : 0
-
-  return {
-    peakText: peakCount >= 0 ? `${peakLabel} · ${numberFormatter.format(peakCount)}` : '—',
-    avgText: `${numberFormatter.format(avgVal)}${unitSuffix}`,
-    nowText:
-      nowBucket && nowBucket.cycleCount !== null
-        ? `${nowBucket.label} · ${numberFormatter.format(nowBucket.cycleCount)}`
-        : '—',
-    cadenceText: `${activeMachines > 0 ? activeMachines * 7 + 1 : 0}/分`,
-  }
-})
-
-// 计算三工位良率光轨展示模型（区分运行、未连接、已停用与未配置空工位）。
-const machineTrackRows = computed(() => {
-  const validRates = props.summary.machines
-    .filter((item) => item.configured)
-    .map((item) => item.passRate)
-    .filter((rate): rate is number => rate !== null)
-  const minRate = validRates.length > 0 ? Math.min(...validRates) : 100
-
-  return props.summary.machines.map((machine) => {
-    const isUnconfigured = machine.slotState === 'unconfigured'
-    const isDisabled = machine.slotState === 'disabled'
-    const isDisconnected = machine.slotState === 'disconnected'
-    const rate = machine.passRate
-    const isWarn =
-      machine.slotState === 'running' && rate !== null && rate <= minRate + 1.5 && rate < 85
-    const isSelected = props.selectedMachineId === machine.slotIndex
-    const isDimmed = props.selectedMachineId !== null && !isSelected
-    const liveHz = props.machineLiveHz[machine.slotIndex] ?? machine.baseHz
+const comparisonRows = computed(() => {
+  const index = compareHover.index
+  if (index === null) return []
+  return comparison.value.series.map((line) => {
+    const value = line.values[index]
+    const key = (line.dashed ? props.summary.previous_buckets : props.summary.current_buckets)[
+      index
+    ]
+    const label = focused.value && key ? line.label + ' · ' + key.slice(5, 10) : line.label
     return {
-      slotIndex: machine.slotIndex,
-      name: isUnconfigured ? `${machine.slotCode} 未配置` : machine.name,
-      isUnconfigured,
-      isDisabled,
-      isDisconnected,
-      isWarn,
-      isSelected,
-      isDimmed,
-      widthPct: isUnconfigured || rate === null ? 0 : Math.max(12, Math.min(100, rate)),
-      rateText: isUnconfigured || rate === null ? '—' : `${rate.toFixed(1)}%`,
-      hzText: isUnconfigured
-        ? '待接入'
-        : isDisabled
-          ? '已停用'
-          : isDisconnected
-            ? '未连接'
-            : `${liveHz.toFixed(1)}Hz`,
+      label,
+      value: value == null ? '—' : quantityFormat.format(value) + ' 条',
+      color: line.color,
     }
   })
 })
-
-const freqStats = computed(() => {
-  const dist = props.summary.frequencyDistribution
-  const failTotal = Math.max(1, dist.lowCount + dist.highCount)
-  return {
-    meanText: dist.meanHz === null ? '—' : `${dist.meanHz.toFixed(1)} Hz`,
-    lowText: numberFormatter.format(dist.lowCount),
-    highText: numberFormatter.format(dist.highCount),
-    lowPct: Math.round((dist.lowCount / failTotal) * 100),
-    highPct: Math.round((dist.highCount / failTotal) * 100),
-  }
-})
-
-// 同步统计汇总数据到三个 Canvas 动画状态。
-function syncChartTargets(summary: OverviewSummary, withImpulse: boolean) {
-  dialState.target = summary.passRate
-  if (withImpulse && summary.passRate !== null) {
-    const diff = summary.passRate - dialState.value
-    dialState.velocity += (diff >= 0 ? 1 : -1) * Math.max(14, Math.min(32, Math.abs(diff) * 2))
-    dialState.surge = 0.9
-  }
-
-  const nextTotal = summary.trend.map((bucket) =>
-    bucket.cycleCount === null ? null : (bucket.passedCount ?? 0) + (bucket.failedCount ?? 0),
-  )
-  const nextFail = summary.trend.map((bucket) => bucket.failedCount)
-
-  if (trendState.currTotal.length !== nextTotal.length) {
-    trendState.prevTotal = nextTotal.map((val) => (val === null ? null : 0))
-    trendState.prevFail = nextFail.map((val) => (val === null ? null : 0))
-    trendState.progress = 0
-  } else if (withImpulse) {
-    trendState.prevTotal = trendState.currTotal.slice()
-    trendState.prevFail = trendState.currFail.slice()
-    trendState.progress = 0
-  } else {
-    trendState.prevTotal = nextTotal.slice()
-    trendState.prevFail = nextFail.slice()
-    trendState.progress = 1
-  }
-  trendState.currTotal = nextTotal
-  trendState.currFail = nextFail
-
-  spectrumState.meanHz = summary.frequencyDistribution.meanHz
-  if (withImpulse) {
-    spectrumState.prevBins = spectrumState.currBins.slice()
-    spectrumState.progress = 0
-  } else {
-    spectrumState.prevBins = summary.frequencyDistribution.counts.slice()
-    spectrumState.progress = 1
-  }
-  spectrumState.currBins = summary.frequencyDistribution.counts.slice()
-}
-
-syncChartTargets(props.summary, true)
-
 watch(
-  () => [props.period, props.selectedMachineId] as const,
+  [() => props.focus, () => props.summary.period, () => props.summary.current_buckets[0]],
   () => {
-    syncChartTargets(props.summary, true)
+    trendHover.index = compareHover.index = null
   },
 )
 
+// 光子抵达时重播三联屏细丝，离开或隐藏页面立即取消帧循环。
+const deck = ref<HTMLElement | null>(null)
 watch(
-  () => props.summary,
-  (nextSummary) => {
-    syncChartTargets(nextSummary, false)
-  },
-)
-
-// 响应下方 3D 机台锁频脉冲，驱动细丝扫光与频谱峰值跳跃。
-watch(
-  () => props.pulseEvent?.seq,
+  () => props.pulse,
   () => {
-    const evt = props.pulseEvent
-    if (!evt) return
-    const pulseCls = evt.isFail ? 'pulse-fail' : 'pulse-pass'
-    dialState.surge = 0.95
-    if (evt.hitBinIndex !== null) {
-      spectrumState.surgeBin = evt.hitBinIndex
-      spectrumState.surgeAmount = 1.0
-    }
-
-    kpiPulseClass.value = ''
-    trendPulseClass.value = ''
-    freqPulseClass.value = ''
-    requestAnimationFrame(() => {
-      kpiPulseClass.value = pulseCls
-      if (evt.isFail) freqPulseClass.value = pulseCls
-      else trendPulseClass.value = pulseCls
-    })
-
-    if (pulseTimer) clearTimeout(pulseTimer)
-    pulseTimer = setTimeout(() => {
-      kpiPulseClass.value = ''
-      trendPulseClass.value = ''
-      freqPulseClass.value = ''
-    }, 660)
+    if (!deck.value || props.paused) return
+    deck.value.classList.remove('pulse-commit')
+    void deck.value.offsetWidth
+    deck.value.classList.add('pulse-commit')
   },
 )
-
-// 中区趋势图指针悬停命中与提示框定位。
-function handleTrendPointerMove(event: PointerEvent) {
-  const canvas = trendCanvasRef.value
-  const wrap = trendWrapRef.value
-  if (!canvas || !wrap) return
-  const rect = canvas.getBoundingClientRect()
-  const localX = event.clientX - rect.left
-  trendState.hoverX = localX
-  const hit = trendState.regions.find((region) => localX >= region.left && localX <= region.right)
-  if (!hit || hit.bucket.cycleCount === null) {
-    trendState.hoverIndex = null
-    trendTip.value.visible = false
-    return
-  }
-  trendState.hoverIndex = hit.index
-  const tipLeft = hit.centerX + 10 + 126 > wrap.clientWidth ? hit.centerX - 132 : hit.centerX + 10
-  trendTip.value = {
-    visible: true,
-    left: Math.max(4, tipLeft),
-    label: hit.bucket.label,
-    cycleText: numberFormatter.format(hit.bucket.cycleCount),
-    passedText: numberFormatter.format(hit.bucket.passedCount ?? 0),
-    failedText: numberFormatter.format(hit.bucket.failedCount ?? 0),
-  }
-}
-
-function handleTrendPointerLeave() {
-  trendState.hoverX = null
-  trendState.hoverIndex = null
-  trendTip.value.visible = false
-}
-
-// 右区频谱图指针悬停命中与提示框定位。
-function handleFreqPointerMove(event: PointerEvent) {
-  const canvas = freqCanvasRef.value
-  const wrap = freqWrapRef.value
-  if (!canvas || !wrap) return
-  const rect = canvas.getBoundingClientRect()
-  const localX = event.clientX - rect.left
-  const hit = spectrumState.regions.find(
-    (region) => localX >= region.left && localX <= region.right,
+let frame = 0
+function drawFrame(now: number) {
+  frame = 0
+  if (props.paused || document.hidden) return
+  drawQuantityDial(
+    dialCanvas.value!,
+    props.slots,
+    props.summary.line.total,
+    props.focus,
+    now / 1000,
   )
-  if (!hit) {
-    spectrumState.hoverIndex = null
-    freqTip.value.visible = false
-    return
-  }
-  spectrumState.hoverIndex = hit.index
-  const tag =
-    hit.bin.side === 'pass' ? '达标频段' : hit.bin.side === 'low' ? '频率偏低' : '频率偏高'
-  const tipLeft = hit.centerX + 10 + 126 > wrap.clientWidth ? hit.centerX - 132 : hit.centerX + 10
-  freqTip.value = {
-    visible: true,
-    left: Math.max(4, tipLeft),
-    label: hit.bin.label,
-    tag,
-    isPass: hit.bin.isPass,
-    countText: numberFormatter.format(hit.count),
-  }
+  drawOpticalTrendChart(
+    trendCanvas.value!,
+    counts.value.current_counts,
+    labels.value,
+    props.summary.current_index,
+    trendHover,
+    now / 1000,
+  )
+  drawComparisonChart(
+    comparisonCanvas.value!,
+    comparison.value.series,
+    comparison.value.labels,
+    compareHover,
+  )
+  frame = requestAnimationFrame(drawFrame)
 }
-
-function handleFreqPointerLeave() {
-  spectrumState.hoverIndex = null
-  freqTip.value.visible = false
+function syncLoop() {
+  cancelAnimationFrame(frame)
+  frame = props.paused || document.hidden ? 0 : requestAnimationFrame(drawFrame)
 }
-
-function handleMachineBarClick(machineId: number) {
-  emit('selectMachine', props.selectedMachineId === machineId ? null : machineId)
-}
-
-// 驱动 2D 光学 Canvas 60fps 渲染循环，并在页面失活或隐藏时暂停。
-let rafId = 0
-let lastMs = performance.now()
-
-function drawFrame(nowMs: number) {
-  if (props.paused || document.hidden) {
-    rafId = 0
-    return
-  }
-  const deltaSec = Math.min(0.05, Math.max(0.001, (nowMs - lastMs) / 1000))
-  lastMs = nowMs
-  const elapsedSec = nowMs / 1000
-
-  if (dialCanvasRef.value)
-    drawOpticalYieldDial(dialCanvasRef.value, dialState, elapsedSec, deltaSec)
-  if (trendCanvasRef.value) {
-    drawOpticalTrendChart(trendCanvasRef.value, trendState, props.summary, elapsedSec, deltaSec)
-  }
-  if (freqCanvasRef.value) {
-    drawOpticalSpectrumChart(
-      freqCanvasRef.value,
-      spectrumState,
-      props.summary,
-      elapsedSec,
-      deltaSec,
-    )
-  }
-
-  rafId = requestAnimationFrame(drawFrame)
-}
-
-function startLoop() {
-  if (props.paused || document.hidden || rafId) return
-  lastMs = performance.now()
-  rafId = requestAnimationFrame(drawFrame)
-}
-
-function stopLoop() {
-  if (!rafId) return
-  cancelAnimationFrame(rafId)
-  rafId = 0
-}
-
-const handleVisibilityChange = () => {
-  if (document.hidden) stopLoop()
-  else startLoop()
-}
-
-watch(
-  () => props.paused,
-  (isPaused) => {
-    if (isPaused) stopLoop()
-    else startLoop()
-  },
-)
-
-onMounted(() => {
-  document.addEventListener('visibilitychange', handleVisibilityChange)
-  startLoop()
-})
-
-onBeforeUnmount(() => {
-  document.removeEventListener('visibilitychange', handleVisibilityChange)
-  stopLoop()
-  if (pulseTimer) clearTimeout(pulseTimer)
-})
+watch(() => props.paused, syncLoop, { flush: 'sync' })
+onMounted(syncLoop)
+onBeforeUnmount(() => cancelAnimationFrame(frame))
 </script>
 
 <template>
-  <div class="overview-deck">
-    <!-- 左区：精密光学良率主仪 + 无边框大号滚轮指标 + 三机纤细悬浮光轨。 -->
-    <article class="deck-panel is-left" :class="kpiPulseClass">
+  <div ref="deck" class="overview-deck">
+    <article class="deck-panel is-left">
       <div class="panel-head">
-        <span class="panel-title"><i aria-hidden="true" />产线良率总览</span>
-        <div class="panel-meta">
-          <span
-            class="delta-pill"
-            :class="{
-              'is-warn': kpiDeltaValue !== null && kpiDeltaValue < 0,
-              'is-muted': kpiDeltaValue === null,
-            }"
-            >{{ kpiDeltaLabel }}</span
-          >
-          <span class="meta-pill">{{ scopeBadgeLabel }}</span>
-        </div>
+        <span class="panel-title"><i aria-hidden="true" />检测量与机台占比</span>
+        <span class="meta-pill">{{ scopeLabel }}</span>
       </div>
       <div class="zone-rule" aria-hidden="true" />
-
       <div class="kpi-body">
-        <div class="mini-dial-box" data-metric="rate">
-          <canvas ref="dialCanvasRef" class="hud-canvas" aria-label="综合合格率表盘" />
-          <span class="sr-only metric-value">{{ formattedPassRate }}</span>
+        <div class="mini-dial-box" data-metric="dial">
+          <canvas
+            ref="dialCanvas"
+            class="hud-canvas"
+            :aria-label="focus === null ? '全产线检测总量及三机占比' : '单机检测量占全线比例'"
+          />
+          <span class="sr-only metric-value">{{
+            focus === null ? quantityFormat.format(counts.total) : shareText
+          }}</span>
         </div>
-
         <div class="kpi-right">
           <div class="odo-grid">
-            <div class="odo-tile" data-metric="cycles">
+            <div
+              v-for="metric in metrics"
+              :key="metric.key"
+              class="odo-tile"
+              :data-metric="metric.key"
+            >
               <span class="odo-accent-bar" aria-hidden="true" />
-              <div class="odo-head">
-                <span class="odo-label">检测总数</span>
-                <span class="odo-pct">100%</span>
-              </div>
-              <div class="odometer">
-                <span class="sr-only metric-value">{{ formattedCycles }}</span>
-                <template v-for="token in cycleTokens" :key="token.key">
-                  <span v-if="token.isSep" class="odo-sep" aria-hidden="true">,</span>
-                  <span v-else class="odo-slot" aria-hidden="true">
-                    <span
+              <span class="odo-label">{{ metric.label }}</span>
+              <div
+                class="odometer"
+                :style="{
+                  fontSize: metric.text.length > 5 ? 'clamp(12px, 1.05vw, 18px)' : undefined,
+                }"
+              >
+                <span class="sr-only metric-value">{{ metric.text }}</span>
+                <template v-for="(char, index) in metric.text" :key="metric.text.length - index">
+                  <span v-if="char === ',' || char === '.'" class="odo-sep" aria-hidden="true">{{
+                    char
+                  }}</span>
+                  <span v-else class="odo-slot" aria-hidden="true"
+                    ><span
                       class="odo-drum"
                       :style="{
-                        transform: `translateY(${-token.digit * 10}%)`,
-                        transitionDelay: `${token.delayMs}ms`,
+                        transform: 'translateY(' + -Number(char) * 10 + '%)',
+                        transitionDelay: index * 20 + 'ms',
                       }"
                     >
-                      <span v-for="digit in digitsList" :key="digit">{{ digit }}</span>
-                    </span>
-                  </span>
+                      <span v-for="digit in digits" :key="digit">{{ digit }}</span>
+                    </span></span
+                  >
                 </template>
               </div>
-            </div>
-
-            <div class="odo-tile" data-metric="passed">
-              <span class="odo-accent-bar is-pass" aria-hidden="true" />
-              <div class="odo-head">
-                <span class="odo-label">频率合格</span>
-                <span class="odo-pct is-pass">{{ formattedPassRate }}</span>
-              </div>
-              <div class="odometer is-pass">
-                <span class="sr-only metric-value">{{ formattedPassed }}</span>
-                <template v-for="token in passedTokens" :key="token.key">
-                  <span v-if="token.isSep" class="odo-sep" aria-hidden="true">,</span>
-                  <span v-else class="odo-slot" aria-hidden="true">
-                    <span
-                      class="odo-drum"
-                      :style="{
-                        transform: `translateY(${-token.digit * 10}%)`,
-                        transitionDelay: `${token.delayMs}ms`,
-                      }"
-                    >
-                      <span v-for="digit in digitsList" :key="digit">{{ digit }}</span>
-                    </span>
-                  </span>
-                </template>
-              </div>
-            </div>
-
-            <div class="odo-tile" data-metric="failed">
-              <span class="odo-accent-bar is-fail" aria-hidden="true" />
-              <div class="odo-head">
-                <span class="odo-label">不合格</span>
-                <span class="odo-pct is-fail">{{ formattedFailRate }}</span>
-              </div>
-              <div class="odometer is-fail">
-                <span class="sr-only metric-value">{{ formattedFailed }}</span>
-                <template v-for="token in failedTokens" :key="token.key">
-                  <span v-if="token.isSep" class="odo-sep" aria-hidden="true">,</span>
-                  <span v-else class="odo-slot" aria-hidden="true">
-                    <span
-                      class="odo-drum"
-                      :style="{
-                        transform: `translateY(${-token.digit * 10}%)`,
-                        transitionDelay: `${token.delayMs}ms`,
-                      }"
-                    >
-                      <span v-for="digit in digitsList" :key="digit">{{ digit }}</span>
-                    </span>
-                  </span>
-                </template>
+              <div class="odo-caption" v-if="metric.key === 'previous'">
+                <span
+                  class="delta-pill"
+                  :class="{
+                    'is-down': (counts.change_percent ?? 0) < 0,
+                    'is-muted': counts.change_percent === null,
+                  }"
+                  >{{ formatChange(counts.change_percent) }}</span
+                >
               </div>
             </div>
           </div>
-
           <div class="machine-bars">
             <button
-              v-for="row in machineTrackRows"
-              :key="row.slotIndex"
+              v-for="slot in slots"
+              :key="slot.slotIndex"
               type="button"
               class="m-bar-btn"
-              :class="{
-                'is-warn': row.isWarn,
-                'is-disconnected': row.isDisconnected,
-                'is-standby': row.isDisabled,
-                'is-unconfigured': row.isUnconfigured,
-                active: row.isSelected,
-                'is-dimmed': row.isDimmed,
-              }"
-              :data-machine-bar="row.slotIndex"
-              @click="handleMachineBarClick(row.slotIndex)"
-              @pointerenter="emit('hoverMachine', row.slotIndex)"
+              :class="[
+                'is-' + (slot.slotState === 'disabled' ? 'standby' : slot.slotState),
+                {
+                  active: focus === slot.slotIndex,
+                  'is-dimmed': focus !== null && focus !== slot.slotIndex,
+                },
+              ]"
+              :data-machine-bar="slot.slotIndex"
+              :data-slot-state="slot.slotState"
+              :style="{ '--slot-color': slot.color }"
+              :title="slot.name + ' · ' + slotStateLabels[slot.slotState]"
+              @click="emit('selectMachine', focus === slot.slotIndex ? null : slot.slotIndex)"
+              @pointerenter="emit('hoverMachine', slot.slotIndex)"
               @pointerleave="emit('hoverMachine', null)"
             >
-              <span class="m-bar-name" :title="row.name"
+              <span class="m-bar-name"
                 ><i class="m-bar-dot" aria-hidden="true" /><span class="m-bar-label">{{
-                  row.name
+                  slot.configured ? slot.name : slot.slotCode + ' 未配置'
                 }}</span></span
               >
-              <span class="m-bar-track">
-                <span
-                  v-if="!row.isUnconfigured"
-                  class="m-bar-fill"
-                  :style="{ width: `${row.widthPct.toFixed(1)}%` }"
-                />
-              </span>
-              <span class="m-bar-rate">{{ row.rateText }}</span>
-              <span class="m-bar-hz">{{ row.hzText }}</span>
+              <span class="m-bar-track"
+                ><span v-if="slot.share" class="m-bar-fill" :style="{ width: slot.share + '%' }"
+              /></span>
+              <span class="m-bar-count">{{ quantityFormat.format(slot.counts!.total) }} 条</span>
+              <span class="m-bar-rate">{{
+                slot.share === null ? '—' : slot.share.toFixed(1) + '%'
+              }}</span>
             </button>
           </div>
         </div>
       </div>
     </article>
 
-    <!-- 中区：光学玻璃棱柱 + 流动光子趋势光带 + 示波器十字准星。 -->
-    <article class="deck-panel is-center" :class="trendPulseClass">
+    <article class="deck-panel is-center">
       <div class="panel-head">
-        <span class="panel-title">
-          <i class="is-cyan" aria-hidden="true" />
-          <span>{{ periodTrendTitle }}</span>
-        </span>
+        <span class="panel-title"
+          ><i class="is-cyan" aria-hidden="true" />{{ periodLabel }}检测量趋势</span
+        >
         <div class="panel-meta">
           <span class="meta-inline"
-            >峰值 <strong>{{ trendStats.peakText }}</strong></span
+            >峰值 <strong>{{ peak }}</strong></span
           >
           <span class="meta-inline"
-            >节拍 <strong>{{ trendStats.cadenceText }}</strong></span
+            >节拍 <strong>{{ quantityFormat.format(counts.recent_ten / 10) }}/分</strong></span
           >
         </div>
       </div>
       <div class="zone-rule" aria-hidden="true" />
-
-      <div ref="trendWrapRef" class="chart-well">
+      <div class="chart-well">
         <canvas
-          ref="trendCanvasRef"
+          ref="trendCanvas"
           class="hud-canvas"
           aria-label="检测量趋势图"
-          @pointermove="handleTrendPointerMove"
-          @pointerleave="handleTrendPointerLeave"
+          @pointermove="updateHover($event, trendHover, labels.length)"
+          @pointerleave="trendHover.index = null"
         />
         <div
-          class="chart-tip"
-          :class="{ visible: trendTip.visible }"
-          :style="{ left: `${trendTip.left}px` }"
+          v-if="trendRows.length"
+          class="chart-tip visible"
+          :style="{ left: trendHover.x + 'px' }"
         >
-          <div class="tt-time">{{ trendTip.label }}</div>
-          <div class="tt-row">
-            <span>检测</span><strong>{{ trendTip.cycleText }}</strong>
-          </div>
-          <div class="tt-row">
-            <span class="tt-pass">合格</span><strong>{{ trendTip.passedText }}</strong>
-          </div>
-          <div class="tt-row">
-            <span class="tt-fail">不合格</span><strong>{{ trendTip.failedText }}</strong>
+          <div class="tt-time">{{ labels[trendHover.index!] }}</div>
+          <div v-for="(row, index) in trendRows" :key="index" class="tt-row">
+            <span>{{ row.label }}</span
+            ><strong>{{ row.value }}</strong>
           </div>
         </div>
       </div>
-
       <div class="trend-foot">
         <div class="trend-chips">
           <span
-            >时段均值<strong>{{ trendStats.avgText }}</strong></span
+            >时段均值<strong
+              >{{ quantityFormat.format(counts.total / (summary.current_index + 1))
+              }}{{ summary.period === 'today' ? '/时' : '/日' }}</strong
+            ></span
           >
           <span
-            >当前时段<strong>{{ trendStats.nowText }}</strong></span
+            >当前时段<strong
+              >{{ labels[summary.current_index] }} ·
+              {{ quantityFormat.format(counts.current_counts[summary.current_index]!) }}</strong
+            ></span
           >
         </div>
-        <div class="trend-legend">
-          <span><i class="legend-bar" aria-hidden="true" />检测量</span>
-          <span><i class="legend-line" aria-hidden="true" />趋势光带</span>
-          <span><i class="legend-dot" aria-hidden="true" />不合格</span>
-        </div>
+        <span class="trend-legend"
+          ><span><i class="legend-bar" />检测量</span></span
+        >
       </div>
     </article>
 
-    <!-- 右区：精密光学频谱分析仪 + Peak Hold 光珠 + 阻尼均值准线。 -->
-    <article class="deck-panel is-right" :class="freqPulseClass">
+    <article class="deck-panel is-right">
       <div class="panel-head">
-        <span class="panel-title">
-          <i class="is-amber" aria-hidden="true" />
-          <span>频率分布与不合格</span>
-        </span>
-        <div class="panel-meta">
-          <span class="meta-inline"
-            >均值 <strong>{{ freqStats.meanText }}</strong></span
+        <span class="panel-title"
+          ><i class="is-amber" aria-hidden="true" />{{
+            focused ? '本期与上期对比' : '各机检测量对比'
+          }}</span
+        >
+        <div class="panel-meta" v-if="focus === null">
+          <span class="meta-inline lead-machine" :title="leader"
+            >主力 <strong>{{ leader }}</strong></span
           >
-          <span class="meta-inline">达标 <strong>64–70</strong></span>
+          <span class="meta-inline"
+            >在线 <strong>{{ online }}/{{ configured }}</strong></span
+          >
         </div>
+        <span v-else class="meta-inline">{{ formatChange(counts.change_percent) }}</span>
       </div>
       <div class="zone-rule" aria-hidden="true" />
-
-      <div ref="freqWrapRef" class="chart-well">
+      <div class="chart-well">
         <canvas
-          ref="freqCanvasRef"
+          ref="comparisonCanvas"
           class="hud-canvas"
-          aria-label="频率分布与不合格频谱图"
-          @pointermove="handleFreqPointerMove"
-          @pointerleave="handleFreqPointerLeave"
+          aria-label="各机及两期检测量对比图"
+          @pointermove="updateHover($event, compareHover, comparison.labels.length)"
+          @pointerleave="compareHover.index = null"
         />
-        <div
-          class="chart-tip"
-          :class="{ visible: freqTip.visible }"
-          :style="{ left: `${freqTip.left}px` }"
+        <span v-if="!configured || focused?.configured === false" class="chart-empty"
+          >暂无配置机台</span
         >
-          <div class="tt-time">{{ freqTip.label }}</div>
-          <div class="tt-row">
-            <span :class="freqTip.isPass ? 'tt-pass' : 'tt-fail'">{{ freqTip.tag }}</span>
-            <strong>{{ freqTip.countText }}</strong>
+        <div
+          v-if="comparisonRows.length"
+          class="chart-tip visible"
+          :style="{ left: compareHover.x + 'px' }"
+        >
+          <div class="tt-time">{{ comparison.labels[compareHover.index!] }}</div>
+          <div v-for="(row, index) in comparisonRows" :key="index" class="tt-row">
+            <span :style="{ color: row.color }">{{ row.label }}</span
+            ><strong>{{ row.value }}</strong>
           </div>
         </div>
       </div>
-
-      <div class="freq-foot">
-        <div class="freq-split-box">
-          <span
-            >偏低<strong>{{ freqStats.lowText }}</strong></span
-          >
-          <span class="split-bar" aria-hidden="true">
-            <span class="split-low" :style="{ width: `${freqStats.lowPct}%` }" />
-            <span class="split-high" :style="{ width: `${freqStats.highPct}%` }" />
-          </span>
-          <span
-            >偏高<strong>{{ freqStats.highText }}</strong></span
+      <div class="comparison-foot">
+        <div class="series-legend">
+          <span v-for="(line, index) in comparison.series" :key="index"
+            ><i :class="{ dashed: line.dashed }" :style="{ borderColor: line.color }" /><b>{{
+              line.label
+            }}</b></span
           >
         </div>
-        <span class="freq-alert-ticker"><i aria-hidden="true" />{{ latestFailText }}</span>
+        <span class="record-ticker" :title="ticker.join(' · ')">
+          <i aria-hidden="true" /><span>全线最新入库</span>
+          <span v-for="(part, index) in ticker" :key="index" class="ticker-detail">{{ part }}</span>
+          <span v-if="!ticker.length">暂无入库记录</span>
+        </span>
       </div>
     </article>
   </div>
@@ -850,10 +542,6 @@ onBeforeUnmount(() => {
   font-weight: 700;
 }
 
-.delta-pill.is-warn {
-  color: var(--ov-amber-ink);
-}
-
 .delta-pill.is-muted {
   color: var(--ov-ink-3);
 }
@@ -899,13 +587,8 @@ onBeforeUnmount(() => {
   opacity: 0;
 }
 
-.deck-panel.pulse-pass .zone-rule::after {
+.pulse-commit .zone-rule::after {
   --rule-pulse: #18d496;
-  animation: zoneRuleSweep 620ms var(--ov-ease-expo) forwards;
-}
-
-.deck-panel.pulse-fail .zone-rule::after {
-  --rule-pulse: #f4a13c;
   animation: zoneRuleSweep 620ms var(--ov-ease-expo) forwards;
 }
 
@@ -987,14 +670,6 @@ onBeforeUnmount(() => {
   opacity: 0.88;
 }
 
-.odo-accent-bar.is-pass {
-  background: var(--ov-emerald);
-}
-
-.odo-accent-bar.is-fail {
-  background: var(--ov-amber);
-}
-
 .odo-head {
   display: flex;
   align-items: baseline;
@@ -1017,14 +692,6 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
 }
 
-.odo-pct.is-pass {
-  color: var(--ov-emerald-ink);
-}
-
-.odo-pct.is-fail {
-  color: var(--ov-amber-ink);
-}
-
 .odometer {
   display: inline-flex;
   align-items: baseline;
@@ -1039,14 +706,6 @@ onBeforeUnmount(() => {
   overflow: hidden;
   mask-image: linear-gradient(180deg, transparent 0%, #000 12%, #000 88%, transparent 100%);
   -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 12%, #000 88%, transparent 100%);
-}
-
-.odometer.is-pass {
-  color: var(--ov-emerald-ink);
-}
-
-.odometer.is-fail {
-  color: var(--ov-amber-ink);
 }
 
 .odo-slot {
@@ -1143,10 +802,6 @@ onBeforeUnmount(() => {
   flex: none;
 }
 
-.m-bar-btn.is-warn .m-bar-dot {
-  background: var(--ov-amber);
-}
-
 .m-bar-btn.is-disconnected .m-bar-dot {
   background: var(--ov-amber);
   box-shadow: 0 0 6px rgba(244, 161, 60, 0.72);
@@ -1181,7 +836,7 @@ onBeforeUnmount(() => {
   display: block;
   height: 100%;
   border-radius: 99px;
-  background: linear-gradient(90deg, var(--ov-accent), var(--ov-emerald));
+  background: var(--slot-color);
   transition: width 460ms var(--ov-ease-expo);
 }
 
@@ -1194,28 +849,8 @@ onBeforeUnmount(() => {
   height: 5px;
   border-radius: 50%;
   transform: translateY(-50%);
-  background: var(--ov-emerald);
-  box-shadow: 0 0 6px rgba(48, 224, 164, 0.85);
-}
-
-.m-bar-btn.is-warn .m-bar-fill {
-  background: linear-gradient(90deg, #e89b2d, var(--ov-amber));
-}
-
-.m-bar-btn.is-warn .m-bar-fill::after {
-  background: var(--ov-amber);
-  box-shadow: 0 0 6px rgba(244, 161, 60, 0.88);
-}
-
-.m-bar-btn.is-disconnected .m-bar-fill,
-.m-bar-btn.is-standby .m-bar-fill {
-  background: #5b708b;
-}
-
-.m-bar-btn.is-disconnected .m-bar-fill::after,
-.m-bar-btn.is-standby .m-bar-fill::after {
-  background: #7c93b2;
-  box-shadow: none;
+  background: var(--slot-color);
+  box-shadow: 0 0 6px var(--slot-color);
 }
 
 .m-bar-rate {
@@ -1227,27 +862,13 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
 }
 
-.m-bar-btn.is-warn .m-bar-rate {
-  color: var(--ov-amber-ink);
-}
-
-.m-bar-hz {
+.m-bar-count {
   font-family: var(--ov-font-mono);
   font-size: 11.5px;
   font-weight: 600;
   color: var(--ov-ink-3);
   text-align: right;
   font-variant-numeric: tabular-nums;
-}
-
-.m-bar-btn.is-disconnected .m-bar-hz {
-  color: var(--ov-amber-ink);
-  font-weight: 700;
-}
-
-.m-bar-btn.is-standby .m-bar-hz {
-  color: var(--ov-danger-ink);
-  font-weight: 700;
 }
 
 .chart-well {
@@ -1257,7 +878,7 @@ onBeforeUnmount(() => {
 }
 
 .trend-foot,
-.freq-foot {
+.comparison-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1311,14 +932,6 @@ onBeforeUnmount(() => {
   display: inline-block;
 }
 
-.legend-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--ov-amber);
-  display: inline-block;
-}
-
 .chart-tip {
   position: absolute;
   top: 4px;
@@ -1357,70 +970,33 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
 }
 
-.tt-pass {
-  color: #64f4c4;
-}
-
-.tt-fail {
-  color: #ffc470;
-}
-
-.freq-split-box {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.freq-split-box strong {
-  font-family: var(--ov-font-mono);
-  font-weight: 700;
-  color: var(--ov-amber-ink);
-  margin-left: 2px;
-}
-
-.split-bar {
-  display: flex;
-  width: 50px;
-  height: 4px;
-  border-radius: 99px;
-  overflow: hidden;
-  background: rgba(132, 204, 255, 0.14);
-  gap: 2px;
-}
-
-.split-low {
-  background: #e88e20;
-  height: 100%;
-  transition: width 400ms var(--ov-ease-expo);
-}
-
-.split-high {
-  background: #f4ba54;
-  height: 100%;
-  transition: width 400ms var(--ov-ease-expo);
-}
-
-.freq-alert-ticker {
+.record-ticker {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  color: var(--ov-amber-ink);
+  flex-wrap: wrap;
+  gap: 1px 4px;
+  max-width: 100%;
+  color: var(--ov-ink-2);
   font-family: var(--ov-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 650;
+}
+.record-ticker span {
+  max-width: 100%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.ticker-detail::before {
+  content: '· ';
+}
 
-.freq-alert-ticker i {
+.record-ticker i {
   width: 5px;
   height: 5px;
   border-radius: 50%;
-  background: var(--ov-amber);
-  box-shadow: 0 0 6px rgba(244, 161, 60, 0.82);
+  background: var(--ov-cyan);
+  box-shadow: 0 0 6px var(--ov-cyan);
   flex: none;
 }
 
@@ -1467,7 +1043,7 @@ onBeforeUnmount(() => {
   .m-bar-rate {
     font-size: 11.5px;
   }
-  .m-bar-hz {
+  .m-bar-count {
     font-size: 10.5px;
   }
   .deck-panel {
@@ -1512,5 +1088,69 @@ onBeforeUnmount(() => {
     grid-template-columns: minmax(52px, 66px) 1fr 40px 42px;
     gap: 6px;
   }
+}
+
+.comparison-foot {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+.series-legend {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 15px;
+  max-width: 100%;
+}
+.series-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.series-legend b {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+.series-legend i {
+  width: 13px;
+  border-top: 2px solid;
+  flex: none;
+}
+.series-legend i.dashed {
+  border-top-style: dashed;
+}
+.delta-pill {
+  font-size: 10px;
+  white-space: nowrap;
+}
+.delta-pill.is-down {
+  color: var(--ov-amber-ink);
+}
+.odo-caption {
+  min-height: 13px;
+}
+.chart-tip {
+  max-width: 80%;
+}
+.tt-row span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chart-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--ov-ink-3);
+  pointer-events: none;
+}
+.lead-machine {
+  max-width: 12em;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 </style>

@@ -218,6 +218,25 @@ class MachineRepo:
             machines.append(machine)
         return machines
 
+    def list_overview_machines(self) -> list[dict]:
+        """读取按编号映射到三个物理工位的在册机台。
+
+        Args:
+            无。
+
+        Returns:
+            最多三台机的编号、现名和启用状态。
+        """
+        target = self.database_path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(target, uri=True, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
+            rows = connection.execute(
+                "SELECT id, machine_name, enabled FROM machine WHERE is_deleted = 0 ORDER BY id LIMIT 3"
+            )
+            return [
+                {"machine_id": machine_id, "machine_name": name, "enabled": bool(enabled)}
+                for machine_id, name, enabled in rows
+            ]
+
     def list_enabled(self) -> list[dict]:
         """按编号读取全部已启用机器信息。
 

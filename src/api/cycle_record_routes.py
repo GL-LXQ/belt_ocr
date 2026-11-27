@@ -11,6 +11,7 @@ from pydantic import JsonValue
 from src.api.models import ApiResult, FrequencyInput, RecordEditInput, ReviewInput
 from src.api.responses import make_response
 from src.result import Result
+from src.service.cycle_record_service import OverviewPeriod
 
 
 async def read_frequency_text(request: Request, frequency_input: FrequencyInput) -> str:
@@ -44,6 +45,20 @@ def create_cycle_record_router() -> APIRouter:
         APIRouter()  # 已登记周期记录查询、统计和人工复核接口
     """
     router = APIRouter()
+
+    @router.get("/overview", response_model=ApiResult[JsonValue], name="get_overview")
+    async def get_overview(request: Request, period: OverviewPeriod = "today"):
+        """查询当前三个物理工位的检测数量、趋势和末条记录。
+
+        Args:
+            request: 当前已认证请求。
+            period: today、week 或 month。
+
+        Returns:
+            同一统计时刻的分机与全线总览。
+        """
+        summary = await asyncio.to_thread(request.app.state.cycle_record_service.get_overview_summary, period)
+        return make_response(Result.ok(summary))
 
     @router.get("/records", response_model=ApiResult[JsonValue], name="list_records")
     async def list_cycle_records(

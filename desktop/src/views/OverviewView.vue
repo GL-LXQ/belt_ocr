@@ -1,44 +1,37 @@
 <script setup lang="ts">
 import {
   computed,
-  nextTick,
   onActivated,
   onBeforeUnmount,
   onDeactivated,
   onMounted,
   reactive,
   ref,
+  shallowRef,
   watch,
 } from 'vue'
-import OverviewUpperDeck, { type UpperDeckPulseEvent } from '../components/OverviewUpperDeck.vue'
+import OverviewUpperDeck from '../components/OverviewUpperDeck.vue'
 import { runtime } from '../composables/useRuntime'
-import { api } from '../lib/api'
+import { api, errorText } from '../lib/api'
 import {
-  OVERVIEW_DEFAULT_SLOTS,
-  OVERVIEW_DEMO_MACHINES,
-  buildOverviewMachineSlots,
-  createEmptyOverviewLiveDelta,
-  createOverviewDemoSamples,
-  formatOverviewDateRange,
-  hzToFrequencyBinIndex,
-  summarizeOverviewDemo,
+  buildOverviewSlots,
+  formatFrequency,
+  formatOverviewDate,
+  quantityFormat,
+  machineStageLabels,
+  nextTourSlot,
+  tourDurationMs,
+  type MachineStageKey,
   type OverviewPeriod,
   type OverviewScope,
-  type OverviewSlotMachine,
-} from '../lib/overviewDemo'
-import type { Machine } from '../lib/types'
+  type OverviewSummary,
+} from '../lib/overview'
+import type { Snapshot } from '../lib/types'
 import {
   createOverviewTwinEngine,
-  type CycleLockedEvent,
-  type MachineStageKey,
   type OverviewTwinEngine,
   type TwinFrameOverlay,
 } from '../lib/overviewTwinEngine'
-
-// 固定本次演示快照，今日/本周/本月共用同一份三台机演示数据。
-const referenceTime = new Date()
-const samples = createOverviewDemoSamples(referenceTime)
-const numberFormatter = new Intl.NumberFormat('zh-CN')
 
 const periodOptions: { value: OverviewPeriod; label: string }[] = [
   { value: 'today', label: '今日' },
@@ -52,172 +45,105 @@ const periodCardLabels: Record<OverviewPeriod, string> = {
   month: '本月',
 }
 
-// 页面筛选与控制状态（始终保持暗棚、开启机台始终实时运行，仅保留巡屏与大屏控制）。
+// 全线和单机视图共用服务端的同一份统计快照。
 const selectedPeriod = ref<OverviewPeriod>('today')
-const selectedMachineId = ref<OverviewScope>(null)
-const hoveredMachineId = ref<number | null>(null)
+const selectedSlot = ref<OverviewScope>(null)
+const hoveredSlot = ref<number | null>(null)
 const touring = ref(false)
 const warRoom = ref(false)
-const isPagePaused = ref(false)
+const isPagePaused = ref(true)
 const engineReady = ref(false)
 const webglUnavailable = ref(false)
-const latestFailText = ref('暂无偏频记录')
-const pulseEvent = ref<UpperDeckPulseEvent | null>(null)
-let hasLiveFailEvent = false
-let pulseSequence = 0
-
-// 来自数据库 machine 表的已配置机器列表（加载前保持默认三工位结构，加载后按 id 映射至固定 3 工位）。
-const configuredMachines = ref<Machine[] | null>(null)
-let machineLoadController: AbortController | null = null
-
-const machineSlots = computed<readonly OverviewSlotMachine[]>(() =>
-  configuredMachines.value === null
-    ? OVERVIEW_DEFAULT_SLOTS
-    : buildOverviewMachineSlots(configuredMachines.value, runtime.value?.machines ?? []),
-)
-
-// 实时运行增量、每工位当前频率与周期阶段。
-const liveDelta = reactive(createEmptyOverviewLiveDelta())
-const liveDeltaVersion = ref(0)
-const machineLiveHz = reactive<Record<number, number>>({
-  1: OVERVIEW_DEMO_MACHINES[0].baseHz,
-  2: OVERVIEW_DEMO_MACHINES[1].baseHz,
-  3: OVERVIEW_DEMO_MACHINES[2].baseHz,
-})
-const machineStageKeys = reactive<Record<number, MachineStageKey>>({
-  1: 'scanning',
-  2: 'scanning',
-  3: 'scanning',
-})
-const machineStageLabels = reactive<Record<number, string>>({
-  1: '采图',
-  2: '采图',
-  3: '采图',
-})
-
-// 汇总当前周期、筛选范围与真实三工位配置下的演示统计结果。
-const summary = computed(() => {
-  void liveDeltaVersion.value
-  return summarizeOverviewDemo(
-    samples,
-    selectedPeriod.value,
-    referenceTime,
-    selectedMachineId.value,
-    liveDelta,
-    machineSlots.value,
-  )
-})
-
-const dateRangeLabel = computed(() =>
-  formatOverviewDateRange(summary.value.startDate, summary.value.endDate, selectedPeriod.value),
-)
-
+const pulse = ref(0)
+const summary = shallowRef<OverviewSummary | null>(null)
+const loadError = ref('')
+const machineSlots = computed(() => buildOverviewSlots(summary.value, runtime.value))
+const machineStageKeys = reactive<Record<number, MachineStageKey>>({})
 const periodThumbIndex = computed(() =>
-  Math.max(
-    0,
-    periodOptions.findIndex((item) => item.value === selectedPeriod.value),
-  ),
+  periodOptions.findIndex((option) => option.value === selectedPeriod.value),
+)
+const displayedSummary = computed(() =>
+  summary.value?.period === selectedPeriod.value ? summary.value : null,
+)
+const dateRangeLabel = computed(() =>
+  displayedSummary.value ? formatOverviewDate(displayedSummary.value) : '',
 )
 
-// 计算三工位的运行/未连接/停用/未配置展示模型与吊牌、侧卡文案。
-const machineOverlayModels = computed(() => {
-  const validRates = summary.value.machines
-    .filter((item) => item.configured)
-    .map((item) => item.passRate)
-    .filter((rate): rate is number => rate !== null)
-  const minRate = validRates.length > 0 ? Math.min(...validRates) : 100
-
-  return summary.value.machines.map((machine) => {
-    const isUnconfigured = machine.slotState === 'unconfigured'
-    const isDisabled = machine.slotState === 'disabled'
-    const isDisconnected = machine.slotState === 'disconnected'
-    const isRunning = machine.slotState === 'running'
-    const rate = machine.passRate
-    const isWarn = isRunning && rate !== null && rate <= minRate + 1.5 && rate < 85
-    const isSelected = selectedMachineId.value === machine.slotIndex
-    const isDimmed = selectedMachineId.value !== null && !isSelected
-    const isHovered = hoveredMachineId.value === machine.slotIndex
-    const stageKey: MachineStageKey = isUnconfigured
-      ? 'unconfigured'
-      : isDisabled
-        ? 'standby'
-        : isDisconnected
-          ? 'disconnected'
-          : machineStageKeys[machine.slotIndex]
-    const stageClass =
-      stageKey === 'unconfigured'
-        ? 'stage-unconfigured'
-        : stageKey === 'standby'
-          ? 'stage-standby'
-          : stageKey === 'disconnected'
-            ? 'stage-disconnected'
-            : stageKey === 'scanning'
-              ? 'stage-scanning'
-              : stageKey === 'locked_pass'
-                ? 'stage-pass'
-                : stageKey === 'locked_fail'
-                  ? 'stage-fail'
-                  : 'stage-idle'
-
+const machineOverlayModels = computed(() =>
+  machineSlots.value.map((slot) => {
+    const isSelected = selectedSlot.value === slot.slotIndex
+    const isUnconfigured = !slot.configured
+    const state = slot.slotState
+    const stage =
+      slot.stage === 'idle' && machineStageKeys[slot.slotIndex] === 'locked' ? 'locked' : slot.stage
+    const count = displayedSummary.value?.slots[slot.slotIndex - 1]
+    const hourly = selectedPeriod.value === 'today'
     return {
-      slotIndex: machine.slotIndex,
-      code: machine.slotCode,
-      name: machine.name,
-      scopeLabel: isUnconfigured ? `${machine.slotCode} 未配置` : machine.name,
-      slotState: machine.slotState,
-      configured: machine.configured,
-      enabled: machine.enabled,
+      ...slot,
+      code: slot.slotCode,
       isUnconfigured,
-      isDisabled,
-      isDisconnected,
-      isWarn,
+      isDisabled: state === 'disabled',
+      isDisconnected: state === 'disconnected',
       isSelected,
-      isDimmed,
-      isHovered,
-      stageClass,
-      stageLabel: isUnconfigured
-        ? '未配置'
-        : isDisabled
-          ? '已停用'
-          : isDisconnected
-            ? '未连接'
-            : machineStageLabels[machine.slotIndex],
+      isDimmed: selectedSlot.value !== null && !isSelected,
+      isHovered: hoveredSlot.value === slot.slotIndex,
+      scopeLabel: isUnconfigured ? slot.slotCode + ' 未配置' : slot.name,
+      stageClass: 'stage-' + stage,
+      stageLabel: machineStageLabels[stage],
       periodLabel: isUnconfigured ? '空工位' : periodCardLabels[selectedPeriod.value],
-      liveHzText: isUnconfigured
-        ? '待接入'
-        : isDisabled
-          ? '已停用'
-          : isDisconnected
-            ? '未连接'
-            : `${(machineLiveHz[machine.slotIndex] ?? machine.baseHz).toFixed(1)}Hz`,
-      yieldText: isUnconfigured || rate === null ? '—' : `${rate.toFixed(1)}%`,
-      barWidthPct: isUnconfigured || rate === null ? 0 : Math.max(12, Math.min(100, rate)),
-      totalText: isUnconfigured ? '—' : numberFormatter.format(machine.cycleCount),
-      passText: isUnconfigured ? '—' : numberFormatter.format(machine.passedBeltCount),
-      failText: isUnconfigured ? '—' : numberFormatter.format(machine.failedBeltCount),
+      liveHzText: formatFrequency(slot.latest?.final_frequency_hz),
+      shareText: !count || slot.share === null ? '—' : slot.share.toFixed(1) + '%',
+      barWidthPct: count ? (slot.share ?? 0) : 0,
+      totalText: count ? quantityFormat.format(count.total) : '—',
+      recentLabel: hourly ? '近 1 小时' : '日均检测',
+      recentText: count
+        ? quantityFormat.format(
+            hourly ? count.recent_hour : count.total / displayedSummary.value!.elapsed_days,
+          )
+        : '—',
     }
-  })
-})
+  }),
+)
 
-/**
- * 从后端 machine 表读取最新未删除机器配置并刷新固定三工位状态。
- * Args: 无。
- * Returns: Promise<void>；取消或失败时保留现有展示不抛未捕获异常。
- */
-async function loadMachineTable() {
-  machineLoadController?.abort()
+let loadController: AbortController | null = null
+let queuedRefresh = false
+let routeActive = false
+let calibration: ReturnType<typeof setInterval> | undefined
+const pendingCommits: { machineId: string; duringLoad: boolean }[] = []
+
+/** 合并同周期的并发刷新，筛选切换和切离页面时立即中止旧请求。 */
+async function loadOverview() {
+  if (isPagePaused.value) return
+  if (loadController) {
+    queuedRefresh = true
+    return
+  }
   const controller = new AbortController()
-  machineLoadController = controller
+  loadController = controller
+  let result: OverviewSummary | undefined
   try {
-    const response = await api<{ machines: Machine[] }>('/machines', { signal: controller.signal })
-    if (controller.signal.aborted) return
-    configuredMachines.value = Array.isArray(response.machines) ? response.machines : []
-  } catch {
-    if (controller.signal.aborted) return
-  } finally {
-    if (machineLoadController === controller) {
-      machineLoadController = null
+    result = await api<OverviewSummary>('/overview?period=' + selectedPeriod.value, {
+      signal: controller.signal,
+    })
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      loadError.value = errorText(error)
+      pendingCommits.length = 0
     }
+  }
+  if (controller.signal.aborted) return
+  loadController = null
+  if (result) {
+    summary.value = result
+    loadError.value = ''
+    // 请求途中新到的提交等工位映射就绪后再处理。
+    for (const commit of pendingCommits.splice(0)) {
+      if (showMachineCommit(commit.machineId) && commit.duringLoad) queuedRefresh = true
+    }
+  }
+  if (queuedRefresh) {
+    queuedRefresh = false
+    void loadOverview()
   }
 }
 
@@ -231,8 +157,6 @@ const progFillElements = new Map<number, HTMLSpanElement>()
 const sideCardElements = new Map<number, HTMLButtonElement>()
 const sidePinElements = new Map<number, HTMLSpanElement>()
 const sideCardMetrics = new Map<number, { pinX: number; height: number }>()
-const gleamTimers = new Map<number, ReturnType<typeof setTimeout>>()
-const sidePulseTimers = new Map<number, ReturnType<typeof setTimeout>>()
 
 function bindBadgeEl(machineId: number, el: unknown) {
   if (el instanceof HTMLButtonElement) badgeElements.set(machineId, el)
@@ -259,36 +183,17 @@ function invalidateSideCardMetrics() {
 }
 
 // 触发机台吊牌斜角流光与右侧工位数据区分隔线脉冲。
-function triggerMachineLockVisuals(machineId: number, isFail: boolean) {
-  const badgeEl = badgeElements.get(machineId)
-  if (badgeEl) {
-    badgeEl.style.setProperty(
-      '--gleam-col',
-      isFail ? 'rgba(244, 161, 60, 0.48)' : 'rgba(34, 224, 160, 0.44)',
-    )
-    badgeEl.classList.remove('is-gleam')
-    void badgeEl.offsetWidth
-    badgeEl.classList.add('is-gleam')
-    const prevTimer = gleamTimers.get(machineId)
-    if (prevTimer) clearTimeout(prevTimer)
-    gleamTimers.set(
-      machineId,
-      setTimeout(() => badgeEl.classList.remove('is-gleam'), 660),
-    )
-  }
-
-  const sideEl = sideCardElements.get(machineId)
-  if (sideEl) {
-    const cls = isFail ? 'pulse-fail' : 'pulse-pass'
-    sideEl.classList.remove('pulse-pass', 'pulse-fail')
-    void sideEl.offsetWidth
-    sideEl.classList.add(cls)
-    const prevTimer = sidePulseTimers.get(machineId)
-    if (prevTimer) clearTimeout(prevTimer)
-    sidePulseTimers.set(
-      machineId,
-      setTimeout(() => sideEl.classList.remove(cls), 560),
-    )
+function triggerMachineLockVisuals(slotIndex: number) {
+  const badge = badgeElements.get(slotIndex)
+  const card = sideCardElements.get(slotIndex)
+  for (const [element, name] of [
+    [badge, 'is-gleam'],
+    [card, 'pulse-commit'],
+  ] as const) {
+    if (!element) continue
+    element.classList.remove(name)
+    void element.offsetWidth
+    element.classList.add(name)
   }
 }
 
@@ -297,7 +202,7 @@ let resizeObserver: ResizeObserver | null = null
 let warRoomResizeTimer: ReturnType<typeof setTimeout> | undefined
 
 function selectMachine(machineId: OverviewScope) {
-  selectedMachineId.value = machineId
+  selectedSlot.value = machineId
   twinEngine?.setSelectedMachine(machineId)
 }
 
@@ -307,7 +212,7 @@ function handleScopeClick(target: OverviewScope) {
 }
 
 function handleHoverMachine(machineId: number | null) {
-  hoveredMachineId.value = machineId
+  hoveredSlot.value = machineId
   twinEngine?.setHoveredMachine(machineId)
 }
 
@@ -327,6 +232,20 @@ function setTouring(active: boolean) {
 function toggleTouring() {
   setTouring(!touring.value)
 }
+
+// WebGL 降级时，静态工位卡和三联屏仍按相同次序巡屏。
+watch(
+  [touring, webglUnavailable, isPagePaused],
+  ([active, fallback, paused], _, onCleanup) => {
+    if (!active || !fallback || paused) return
+    const timer = setInterval(
+      () => selectMachine(nextTourSlot(machineSlots.value, selectedSlot.value)),
+      tourDurationMs,
+    )
+    onCleanup(() => clearInterval(timer))
+  },
+  { flush: 'sync' },
+)
 
 // 切换大屏展示态（同步兼容原生 Fullscreen API 与容器内全屏覆盖）。
 async function setWarRoom(active: boolean) {
@@ -354,34 +273,70 @@ function toggleWarRoom() {
   void setWarRoom(!warRoom.value)
 }
 
-// 接收 3D 引擎单次锁频结果并同步累加演示统计、频率分布与异常播报。
-function handleCycleLocked(event: CycleLockedEvent) {
-  machineLiveHz[event.machineId] = event.frequencyHz
-  triggerMachineLockVisuals(event.machineId, event.isFail)
-
-  const delta = liveDelta[event.machineId]
-  if (delta) {
-    delta.cycle += 1
-    if (event.isFail) {
-      delta.fail += 1
-      hasLiveFailEvent = true
-      const slotItem = machineSlots.value.find((item) => item.slotIndex === event.machineId)
-      const machineName = slotItem?.name ?? `${event.machineId}号工位`
-      const sideText = event.frequencyHz < 64 ? '偏低' : '偏高'
-      latestFailText.value = `${machineName} · ${event.frequencyHz.toFixed(1)} Hz ${sideText}`
-    } else {
-      delta.pass += 1
-    }
-    const hitBin = hzToFrequencyBinIndex(event.frequencyHz)
-    delta.extraBins[hitBin] += 1
-    liveDeltaVersion.value += 1
-    pulseEvent.value = { seq: ++pulseSequence, isFail: event.isFail, hitBinIndex: hitBin }
+// 去重覆盖 SSE 重发与断线重连；首次快照仅建立基线，避免重播历史动画。
+const seenCommits = new Set<string>()
+function showMachineCommit(machineId: string) {
+  const slot = machineSlots.value.find(
+    (item) => item.configured && String(item.machineId) === machineId,
+  )
+  if (!slot) return false
+  if (slot.slotState === 'running') {
+    triggerMachineLockVisuals(slot.slotIndex)
+    if (twinEngine) twinEngine.showCommit(slot.slotIndex)
+    else pulse.value++
   }
+  return true
 }
 
-function handlePhotonArrived(isFail: boolean) {
-  pulseEvent.value = { seq: ++pulseSequence, isFail, hitBinIndex: null }
+function machineConfiguration(snapshot: Snapshot | null) {
+  return JSON.stringify(
+    snapshot?.machines.map((machine) => [
+      machine.id,
+      machine.machine_name,
+      machine.enabled,
+      machine.camera_serial,
+      machine.frequency_meter_serial,
+      machine.updated_at,
+    ]),
+  )
 }
+
+watch(
+  machineSlots,
+  (slots) => {
+    twinEngine?.syncSlots(slots)
+  },
+  { flush: 'sync' },
+)
+
+watch(
+  runtime,
+  (next, previous) => {
+    if (!next) return
+    const configurationChanged = machineConfiguration(next) !== machineConfiguration(previous)
+    let refresh = configurationChanged
+    for (const cycle of next.cycles) {
+      if (cycle.state !== 'COMMITTED' || seenCommits.has(cycle.cycle_id)) continue
+      seenCommits.add(cycle.cycle_id)
+      if (isPagePaused.value || !previous) continue
+      if (!summary.value || configurationChanged) {
+        pendingCommits.push({ machineId: cycle.machine_id, duringLoad: loadController !== null })
+        if (!loadController) refresh = true
+      } else if (showMachineCommit(cycle.machine_id)) {
+        refresh = true
+      }
+    }
+    // 后端保留一百条已结束周期，此处另外保留最近一千次提交抵御短时重放。
+    if (seenCommits.size > 1024) {
+      for (const id of seenCommits) {
+        seenCommits.delete(id)
+        if (seenCommits.size <= 1024) break
+      }
+    }
+    if (refresh) void loadOverview()
+  },
+  { flush: 'sync' },
+)
 
 // 接收 3D 引擎逐帧锚点投影，使用整像素坐标更新吊牌与侧卡位置避免亚像素模糊。
 function handleFrameOverlay(overlay: TwinFrameOverlay) {
@@ -390,10 +345,9 @@ function handleFrameOverlay(overlay: TwinFrameOverlay) {
   }
 
   for (const machineFrame of overlay.machines) {
-    const id = machineFrame.machineId
+    const id = machineFrame.slotIndex
     if (machineStageKeys[id] !== machineFrame.stageKey) {
       machineStageKeys[id] = machineFrame.stageKey
-      machineStageLabels[id] = machineFrame.stageLabel
     }
 
     const progEl = progFillElements.get(id)
@@ -446,7 +400,7 @@ function handleKeydown(event: KeyboardEvent) {
   } else if (lowerKey === 'f') {
     toggleWarRoom()
   } else if (event.key === 'Escape') {
-    if (selectedMachineId.value !== null) {
+    if (selectedSlot.value !== null) {
       if (touring.value) setTouring(false)
       selectMachine(null)
     } else if (warRoom.value) {
@@ -469,48 +423,66 @@ function handleFullscreenChange() {
   }
 }
 
-watch(summary, (nextSummary) => {
-  twinEngine?.updateSummary(nextSummary)
-})
+function cancelLoad() {
+  loadController?.abort()
+  loadController = null
+  queuedRefresh = false
+}
 
 watch(
-  machineSlots,
-  (nextSlots) => {
-    twinEngine?.syncSlots(nextSlots)
-    void nextTick(() => invalidateSideCardMetrics())
-    const activeConfigured = nextSlots.filter((item) => item.configured)
-    if (activeConfigured.length === 0) {
-      latestFailText.value = '待接入机台'
-    } else if (!hasLiveFailEvent) {
-      const sampleMachine = activeConfigured[activeConfigured.length - 1]
-      latestFailText.value = `${sampleMachine.name} · 61.8 Hz 偏低`
-    }
+  selectedPeriod,
+  () => {
+    cancelLoad()
+    loadError.value = ''
+    void loadOverview()
   },
-  { immediate: true },
+  { flush: 'sync' },
 )
+
+// 同时考虑路由缓存与文档可见性，首次挂载和激活只启动一次。
+function syncActivity() {
+  const paused = !routeActive || document.hidden
+  if (isPagePaused.value === paused) return
+  isPagePaused.value = paused
+  if (paused) {
+    cancelLoad()
+    clearInterval(calibration)
+    pendingCommits.length = 0
+    twinEngine?.pause()
+    return
+  }
+  for (const cycle of runtime.value?.cycles ?? []) {
+    if (cycle.state === 'COMMITTED') seenCommits.add(cycle.cycle_id)
+  }
+  invalidateSideCardMetrics()
+  twinEngine?.resume()
+  void loadOverview()
+  calibration = setInterval(loadOverview, 45_000)
+}
 
 onMounted(() => {
   window.addEventListener('keydown', handleKeydown)
   document.addEventListener('fullscreenchange', handleFullscreenChange)
-  void loadMachineTable()
+  document.addEventListener('visibilitychange', syncActivity)
 
   const container = webglContainerRef.value
   if (container) {
-    twinEngine = createOverviewTwinEngine(container, summary.value, {
+    twinEngine = createOverviewTwinEngine(container, machineSlots.value, {
       onSelectMachine: (machineId) => selectMachine(machineId),
       onHoverMachine: (machineId) => {
-        hoveredMachineId.value = machineId
+        hoveredSlot.value = machineId
       },
       onTourChange: (active) => {
         touring.value = active
       },
-      onCycleLocked: handleCycleLocked,
-      onPhotonArrived: handlePhotonArrived,
+      onPhotonArrived: () => {
+        pulse.value++
+      },
       onFrameOverlay: handleFrameOverlay,
     })
 
     if (twinEngine) {
-      twinEngine.syncSlots(machineSlots.value)
+      if (document.hidden) twinEngine.pause()
       engineReady.value = true
       if (typeof ResizeObserver !== 'undefined') {
         resizeObserver = new ResizeObserver(() => {
@@ -524,34 +496,28 @@ onMounted(() => {
       engineReady.value = true
     }
   }
+  routeActive = true
+  syncActivity()
 })
 
-// 离开总览页（KeepAlive 缓存）时立即暂停 3D 与 2D 动画循环，释放 GPU 算力。
 onDeactivated(() => {
-  isPagePaused.value = true
-  machineLoadController?.abort()
-  machineLoadController = null
-  if (warRoom.value) warRoom.value = false
-  twinEngine?.pause()
+  routeActive = false
+  syncActivity()
+  warRoom.value = false
 })
-
 onActivated(() => {
-  isPagePaused.value = false
-  invalidateSideCardMetrics()
-  twinEngine?.resume()
-  void loadMachineTable()
+  routeActive = true
+  syncActivity()
 })
-
 onBeforeUnmount(() => {
-  machineLoadController?.abort()
-  machineLoadController = null
+  routeActive = false
+  syncActivity()
+  document.removeEventListener('visibilitychange', syncActivity)
   window.removeEventListener('keydown', handleKeydown)
   document.removeEventListener('fullscreenchange', handleFullscreenChange)
   resizeObserver?.disconnect()
   resizeObserver = null
   if (warRoomResizeTimer) clearTimeout(warRoomResizeTimer)
-  gleamTimers.forEach((timer) => clearTimeout(timer))
-  sidePulseTimers.forEach((timer) => clearTimeout(timer))
   twinEngine?.dispose()
   twinEngine = null
 })
@@ -584,16 +550,16 @@ onBeforeUnmount(() => {
           :class="[
             machine.stageClass,
             {
-              'is-warn': machine.isWarn,
               'is-selected': machine.isSelected,
               'is-dimmed': machine.isDimmed,
               'is-hovered': machine.isHovered,
             },
           ]"
+          :style="{ '--slot-color': machine.color }"
           :data-badge-id="machine.slotIndex"
           :data-slot-state="machine.slotState"
           @click.stop="
-            handleScopeClick(selectedMachineId === machine.slotIndex ? null : machine.slotIndex)
+            handleScopeClick(selectedSlot === machine.slotIndex ? null : machine.slotIndex)
           "
           @pointerenter="handleHoverMachine(machine.slotIndex)"
           @pointerleave="handleHoverMachine(null)"
@@ -627,7 +593,6 @@ onBeforeUnmount(() => {
           type="button"
           class="m-side-card"
           :class="{
-            'is-warn': machine.isWarn,
             'is-disconnected': machine.isDisconnected,
             'is-standby': machine.isDisabled,
             'is-unconfigured': machine.isUnconfigured,
@@ -635,10 +600,11 @@ onBeforeUnmount(() => {
             'is-dimmed': machine.isDimmed,
             'is-hovered': machine.isHovered,
           }"
+          :style="{ '--slot-color': machine.color }"
           :data-side-id="machine.slotIndex"
           :data-slot-state="machine.slotState"
           @click.stop="
-            handleScopeClick(selectedMachineId === machine.slotIndex ? null : machine.slotIndex)
+            handleScopeClick(selectedSlot === machine.slotIndex ? null : machine.slotIndex)
           "
           @pointerenter="handleHoverMachine(machine.slotIndex)"
           @pointerleave="handleHoverMachine(null)"
@@ -658,7 +624,7 @@ onBeforeUnmount(() => {
                     :style="{ width: `${machine.barWidthPct.toFixed(1)}%` }"
                   />
                 </span>
-                <strong class="ms-yield-val">{{ machine.yieldText }}</strong>
+                <strong class="ms-share-val">{{ machine.shareText }}</strong>
               </span>
             </span>
             <span class="ms-divider" aria-hidden="true" />
@@ -667,13 +633,9 @@ onBeforeUnmount(() => {
                 <span>检测</span>
                 <strong class="ms-total-val">{{ machine.totalText }}</strong>
               </span>
-              <span class="ms-cell is-pass">
-                <span>合格</span>
-                <strong class="ms-pass-val">{{ machine.passText }}</strong>
-              </span>
-              <span class="ms-cell is-fail">
-                <span>不合格</span>
-                <strong class="ms-fail-val">{{ machine.failText }}</strong>
+              <span class="ms-cell">
+                <span>{{ machine.recentLabel }}</span>
+                <strong>{{ machine.recentText }}</strong>
               </span>
             </span>
           </span>
@@ -689,16 +651,35 @@ onBeforeUnmount(() => {
       </template>
     </div>
 
+    <div v-if="webglUnavailable" class="fallback-stations" aria-label="工位状态">
+      <button
+        v-for="machine in machineOverlayModels"
+        :key="machine.slotIndex"
+        type="button"
+        :data-fallback-slot="machine.slotIndex"
+        :data-slot-state="machine.slotState"
+        :aria-pressed="machine.isSelected"
+        :style="{ '--slot-color': machine.color }"
+        @click="handleScopeClick(machine.isSelected ? null : machine.slotIndex)"
+      >
+        <strong>{{ machine.scopeLabel }}</strong
+        ><span>{{ machine.stageLabel }}</span>
+        <span>{{ machine.totalText }} 条 · {{ machine.shareText }}</span>
+        <span>{{ machine.recentLabel }} {{ machine.recentText }} · {{ machine.liveHzText }}</span>
+        <small v-if="machine.latest?.recognized_lines.length">{{
+          machine.latest.recognized_lines.join(' · ')
+        }}</small>
+      </button>
+    </div>
+
     <!-- 上半区：轻磨砂悬浮控制条 + 无边框三联精密光学数据总览屏。 -->
     <section class="upper-deck-layer" aria-label="数据总览面板">
       <div class="control-row">
         <div class="glass-capsule top-left-hud">
-          <span class="demo-tag">演示数据</span>
-          <span class="hud-divider" aria-hidden="true" />
           <button
             type="button"
             class="scope-btn"
-            :class="{ active: selectedMachineId === null }"
+            :class="{ active: selectedSlot === null }"
             data-focus="all"
             @click="handleScopeClick(null)"
           >
@@ -710,8 +691,7 @@ onBeforeUnmount(() => {
             type="button"
             class="scope-btn"
             :class="{
-              active: selectedMachineId === machine.slotIndex,
-              'is-warn': machine.isWarn,
+              active: selectedSlot === machine.slotIndex,
               'is-disconnected': machine.isDisconnected,
               'is-standby': machine.isDisabled,
               'is-unconfigured': machine.isUnconfigured,
@@ -793,17 +773,20 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <span v-if="loadError" class="overview-message" role="alert"
+        >总览读取失败 · {{ loadError }}</span
+      >
       <OverviewUpperDeck
-        :summary="summary"
-        :period="selectedPeriod"
-        :selected-machine-id="selectedMachineId"
-        :machine-live-hz="machineLiveHz"
-        :latest-fail-text="latestFailText"
-        :pulse-event="pulseEvent"
+        v-if="displayedSummary"
+        :summary="displayedSummary"
+        :slots="machineSlots"
+        :focus="selectedSlot"
+        :pulse="pulse"
         :paused="isPagePaused"
         @select-machine="handleScopeClick"
         @hover-machine="handleHoverMachine"
       />
+      <span v-else-if="!loadError" class="overview-message" role="status">正在读取检测数据…</span>
     </section>
   </section>
 </template>
@@ -981,20 +964,6 @@ onBeforeUnmount(() => {
   padding: 4px 8px;
 }
 
-.demo-tag {
-  display: inline-flex;
-  align-items: center;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 6px;
-  background: rgba(98, 198, 247, 0.14);
-  border: 1px solid rgba(114, 214, 255, 0.28);
-  color: #a9e3ff;
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
 .scope-btn {
   display: inline-flex;
   align-items: center;
@@ -1031,10 +1000,6 @@ onBeforeUnmount(() => {
   height: 6px;
   border-radius: 50%;
   background: var(--ov-emerald);
-}
-
-.scope-btn.is-warn .scope-dot {
-  background: var(--ov-amber);
 }
 
 .scope-btn.is-disconnected .scope-dot {
@@ -1241,15 +1206,9 @@ onBeforeUnmount(() => {
   --stem-col: rgba(98, 220, 255, 0.86);
 }
 
-.m-badge.stage-pass {
+.m-badge.stage-locked {
   --stem-col: rgba(48, 224, 164, 0.88);
   --gleam-col: rgba(34, 224, 160, 0.42);
-}
-
-.m-badge.stage-fail,
-.m-badge.is-warn {
-  --stem-col: rgba(255, 174, 68, 0.9);
-  --gleam-col: rgba(244, 161, 60, 0.46);
 }
 
 .m-card {
@@ -1365,13 +1324,6 @@ onBeforeUnmount(() => {
   box-shadow: 0 0 8px rgba(138, 234, 255, 0.82);
 }
 
-.m-badge.is-warn .m-badge-led,
-.m-badge.stage-fail .m-badge-led {
-  background: var(--ov-amber);
-  box-shadow: 0 0 9px rgba(244, 161, 60, 0.88);
-  animation: ovBreathe 1.8s ease-in-out infinite;
-}
-
 .m-led-radar {
   position: absolute;
   inset: 1.5px;
@@ -1379,11 +1331,6 @@ onBeforeUnmount(() => {
   border: 1.2px solid var(--ov-amber);
   opacity: 0;
   pointer-events: none;
-}
-
-.m-badge.is-warn .m-led-radar,
-.m-badge.stage-fail .m-led-radar {
-  animation: ledRadar 2.1s cubic-bezier(0.16, 1, 0.3, 1) infinite;
 }
 
 @keyframes ledRadar {
@@ -1419,7 +1366,7 @@ onBeforeUnmount(() => {
   font-size: 9.5px;
   font-weight: 700;
   line-height: 14px;
-  color: var(--ov-ink-2);
+  color: var(--slot-color);
 }
 
 .m-badge-name {
@@ -1463,16 +1410,10 @@ onBeforeUnmount(() => {
   color: #84ecff;
 }
 
-.m-badge.stage-pass .m-stage-pill {
+.m-badge.stage-locked .m-stage-pill {
   background: rgba(48, 224, 164, 0.15);
   border-color: rgba(48, 224, 164, 0.32);
   color: var(--ov-emerald-ink);
-}
-
-.m-badge.stage-fail .m-stage-pill {
-  background: rgba(244, 161, 60, 0.18);
-  border-color: rgba(244, 161, 60, 0.36);
-  color: var(--ov-amber-ink);
 }
 
 .m-eq {
@@ -1510,10 +1451,6 @@ onBeforeUnmount(() => {
   background: var(--ov-cyan);
 }
 
-.m-badge.stage-scanning.is-warn .m-eq i {
-  background: var(--ov-amber);
-}
-
 .m-badge.stage-scanning .m-eq i:nth-child(1) {
   animation: eqWaveA 0.72s ease-in-out infinite;
 }
@@ -1526,28 +1463,20 @@ onBeforeUnmount(() => {
   animation: eqWaveC 0.84s ease-in-out infinite;
 }
 
-.m-badge.stage-pass .m-eq i {
+.m-badge.stage-locked .m-eq i {
   opacity: 0.88;
   background: var(--ov-emerald);
 }
 
-.m-badge.stage-fail .m-eq i {
-  opacity: 0.92;
-  background: var(--ov-amber);
-}
-
-.m-badge.stage-pass .m-eq i:nth-child(1),
-.m-badge.stage-fail .m-eq i:nth-child(1) {
+.m-badge.stage-locked .m-eq i:nth-child(1) {
   transform: scaleY(0.56);
 }
 
-.m-badge.stage-pass .m-eq i:nth-child(2),
-.m-badge.stage-fail .m-eq i:nth-child(2) {
+.m-badge.stage-locked .m-eq i:nth-child(2) {
   transform: scaleY(0.9);
 }
 
-.m-badge.stage-pass .m-eq i:nth-child(3),
-.m-badge.stage-fail .m-eq i:nth-child(3) {
+.m-badge.stage-locked .m-eq i:nth-child(3) {
   transform: scaleY(0.46);
 }
 
@@ -1608,12 +1537,8 @@ onBeforeUnmount(() => {
   background: rgba(112, 140, 176, 0.55);
 }
 
-.m-badge.stage-pass .m-prog-fill {
+.m-badge.stage-locked .m-prog-fill {
   background: linear-gradient(90deg, var(--ov-cyan), var(--ov-emerald));
-}
-
-.m-badge.stage-fail .m-prog-fill {
-  background: linear-gradient(90deg, #f2b44c, var(--ov-amber));
 }
 
 .m-stem {
@@ -1649,11 +1574,6 @@ onBeforeUnmount(() => {
 
 .m-badge.stage-scanning .m-stem-bead {
   animation: stemBeadRise 1.15s cubic-bezier(0.24, 0.82, 0.36, 1) infinite;
-}
-
-.m-badge.stage-scanning.is-warn .m-stem-bead {
-  background: var(--ov-amber);
-  box-shadow: 0 0 7px var(--ov-amber);
 }
 
 @keyframes stemBeadRise {
@@ -1719,13 +1639,6 @@ onBeforeUnmount(() => {
   transition: opacity 240ms ease;
 }
 
-.m-side-card.is-warn {
-  --pin-col: rgba(255, 174, 68, 0.9);
-  --line-col: rgba(255, 174, 68, 0.66);
-  --sep-col: rgba(255, 174, 68, 0.3);
-  --pulse-col: #ffc062;
-}
-
 .m-side-card.is-disconnected {
   --pin-col: rgba(244, 161, 60, 0.68);
   --line-col: rgba(118, 142, 174, 0.34);
@@ -1771,7 +1684,7 @@ onBeforeUnmount(() => {
   border-top: 1px dashed rgba(122, 208, 255, 0.54);
 }
 
-.m-side-card.is-unconfigured .ms-yield-val,
+.m-side-card.is-unconfigured .ms-share-val,
 .m-side-card.is-unconfigured .ms-cell strong {
   color: rgba(176, 218, 252, 0.82);
 }
@@ -1831,11 +1744,6 @@ onBeforeUnmount(() => {
   background: var(--ov-emerald);
   box-shadow: 0 0 8px rgba(48, 224, 164, 0.72);
   flex: none;
-}
-
-.m-side-card.is-warn .ms-dot {
-  background: var(--ov-amber);
-  box-shadow: 0 0 9px rgba(244, 161, 60, 0.88);
 }
 
 .m-side-card.is-disconnected .ms-dot {
@@ -1900,20 +1808,11 @@ onBeforeUnmount(() => {
   display: block;
   height: 100%;
   border-radius: 99px;
-  background: linear-gradient(90deg, var(--ov-accent), var(--ov-emerald));
+  background: var(--slot-color);
   transition: width 460ms var(--ov-ease-expo);
 }
 
-.m-side-card.is-warn .ms-bar-fill {
-  background: linear-gradient(90deg, #e89b2d, var(--ov-amber));
-}
-
-.m-side-card.is-disconnected .ms-bar-fill,
-.m-side-card.is-standby .ms-bar-fill {
-  background: #5b708b;
-}
-
-.ms-yield-val {
+.ms-share-val {
   font-family: var(--ov-font-mono);
   font-size: 21px;
   font-weight: 800;
@@ -1921,10 +1820,6 @@ onBeforeUnmount(() => {
   letter-spacing: -0.02em;
   color: var(--ov-ink-1);
   font-variant-numeric: tabular-nums;
-}
-
-.m-side-card.is-warn .ms-yield-val {
-  color: var(--ov-amber-ink);
 }
 
 .ms-divider {
@@ -1953,13 +1848,8 @@ onBeforeUnmount(() => {
   opacity: 0;
 }
 
-.m-side-card.pulse-pass .ms-divider::after {
+.m-side-card.pulse-commit .ms-divider::after {
   --pulse-col: #18d496;
-  animation: msDividerSweep 560ms var(--ov-ease-expo) forwards;
-}
-
-.m-side-card.pulse-fail .ms-divider::after {
-  --pulse-col: #f4a13c;
   animation: msDividerSweep 560ms var(--ov-ease-expo) forwards;
 }
 
@@ -1976,7 +1866,7 @@ onBeforeUnmount(() => {
 
 .ms-matrix {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   padding-top: 2px;
 }
 
@@ -2019,18 +1909,7 @@ onBeforeUnmount(() => {
   transform-origin: center center;
 }
 
-.ms-cell.is-pass strong {
-  color: var(--ov-emerald-ink);
-}
-
-.ms-cell.is-fail strong {
-  color: var(--ov-amber-ink);
-}
-
-.m-side-card.pulse-pass .ms-total-val,
-.m-side-card.pulse-pass .ms-pass-val,
-.m-side-card.pulse-fail .ms-total-val,
-.m-side-card.pulse-fail .ms-fail-val {
+.m-side-card.pulse-commit .ms-total-val {
   animation: msTickPop 400ms var(--ov-ease-spring);
 }
 
@@ -2094,7 +1973,7 @@ onBeforeUnmount(() => {
   .ms-bar-track {
     width: 52px;
   }
-  .ms-yield-val {
+  .ms-share-val {
     font-size: 24px;
     line-height: 24px;
   }
@@ -2132,7 +2011,7 @@ onBeforeUnmount(() => {
   .ms-bar-track {
     width: 38px;
   }
-  .ms-yield-val {
+  .ms-share-val {
     font-size: 19px;
     line-height: 20px;
   }
@@ -2170,7 +2049,7 @@ onBeforeUnmount(() => {
   .ms-bar-track {
     width: 32px;
   }
-  .ms-yield-val {
+  .ms-share-val {
     font-size: 18px;
     line-height: 19px;
   }
@@ -2211,5 +2090,35 @@ onBeforeUnmount(() => {
   .ms-pin {
     height: 8px;
   }
+}
+
+.overview-message {
+  color: var(--ov-ink-2);
+  padding: 10px;
+}
+.fallback-stations {
+  position: absolute;
+  inset: 53% 5% 5%;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: center;
+  gap: 3%;
+}
+.fallback-stations button {
+  display: grid;
+  gap: 7px;
+  padding: 18px;
+  background: #111b2a;
+  color: var(--ov-ink-2);
+  border: 1px solid #314456;
+  border-top: 2px solid var(--slot-color);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.fallback-stations button[aria-pressed='true'] {
+  border-color: var(--slot-color);
+}
+.fallback-stations small {
+  overflow-wrap: anywhere;
 }
 </style>

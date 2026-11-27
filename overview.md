@@ -48,6 +48,11 @@
    - 采集/IO/OCR/周期超时故障写入主库异常表并按需触发设备保护（`MachineRuntime.handle_capture_failed` / `handle_cycle_failure` / `handle_machine_failure` -> `Database.save_abnormal_event` -> `src/repo/abnormal_event_repo.py`）。
    - 桌面端按日期/状态/关键词检索、定位当日日志并批量标记已处理（`src/api/abnormal_event_routes.py`、`desktop/src/views/AbnormalView.vue`）。
 
+7. **三工位检测总览**：
+   - `GET /api/v1/overview`（`CycleRecordService.get_overview_summary`）支持 `today`、`week` 和 `month`，按未删除机台编号取前三台，计入停用机台的历史产量。按本地完成时刻分桶，上期同期累计用于环比，完整上期序列用于单机对照。
+   - `CycleRecordRepo.read_overview_records` 在相交月库的同一只读事务中读取数量和工位最新记录，仅为仍缺记录的机台向旧月库按索引回查。全线播报复用三个工位的最新记录。
+   - `OverviewView.vue` 订阅全局运行快照并按周期编号识别入库，驱动三联屏与 `overviewTwinEngine.ts`。激活态每 45 秒校准，隐藏或切离即暂停校准与渲染。
+
 **核心目录分工**：
 - `src/runtime/`：监测总控与多机周期状态机编排（`system_runtime.py`、`runtime_host.py`、`machine_runtime.py`、`hardware_lock.py`），不写视觉算法或 SQL。
 - `src/camera/`：海康 MVS SDK 封装（`hikrobot_sdk.py`）、抓拍任务控制（`camera.py`）与频率 UVC 摄像头绑定（`uvc.py`），只管设备取流与坏帧拦截。

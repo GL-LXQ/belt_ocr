@@ -3,116 +3,40 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import OverviewView from './OverviewView.vue'
 import { runtime } from '../composables/useRuntime'
-import {
-  buildOverviewMachineSlots,
-  createOverviewDemoSamples,
-  summarizeOverviewDemo,
-  type OverviewPeriod,
-} from '../lib/overviewDemo'
-import type { Machine, RuntimeMachine, Snapshot } from '../lib/types'
+import * as engine from '../lib/overviewTwinEngine'
+import type { OverviewPeriod, OverviewSummary } from '../lib/overview'
+import { overviewFixture, overviewSnapshot, runtimeCycle, runtimeMachine } from '../testOverview'
 
-const referenceTime = new Date(2026, 9, 8, 18, 30)
 let wrapper: VueWrapper | undefined
-
-function createMachineFixture(
-  overrides: Partial<Machine> & Pick<Machine, 'id' | 'machine_name'>,
-): Machine {
-  return {
-    camera_serial: `CAM-${overrides.id}`,
-    frequency_meter_serial: `FREQ-${overrides.id}`,
-    enabled: true,
-    remark: '',
-    roi_x: 0,
-    roi_y: 0,
-    roi_width: 640,
-    roi_height: 480,
-    motion_roi_top: 100,
-    motion_roi_bottom: 230,
-    frequency_roi_x: 0,
-    frequency_roi_y: 0,
-    frequency_roi_width: 640,
-    frequency_roi_height: 480,
-    frequency_exposure: -6,
-    capture_fps: 30,
-    ...overrides,
-  }
+function response(data: OverviewSummary) {
+  return new Response(JSON.stringify({ success: true, data, message: '' }))
 }
-
-function createRuntimeMachineFixture(
-  overrides: Partial<RuntimeMachine> & Pick<RuntimeMachine, 'id'>,
-): RuntimeMachine {
-  return {
-    machine_name: `机器${overrides.id}`,
-    camera_serial: `CAM-${overrides.id}`,
-    frequency_meter_serial: `FREQ-${overrides.id}`,
-    enabled: true,
-    camera_state: '相机已连接',
-    camera_error: '',
-    failure_reason: '',
-    status: 'online',
-    warning: '',
-    warning_version: 0,
-    active_cycle_id: null,
-    waiting_cycle_reset: false,
-    inflight_count: 0,
-    ...overrides,
-  }
-}
-
-function createRuntimeSnapshotFixture(machines: RuntimeMachine[]): Snapshot {
-  return {
-    status: 'running',
-    running: true,
-    failure: '',
-    failure_summary: '',
-    cleanup_failed: false,
-    started_at: '2026-10-08T08:00:00',
-    sequence: 1,
-    machines,
-    cycles: [],
-  }
-}
-
-const fullDbMachines: Machine[] = [
-  createMachineFixture({ id: 1, machine_name: '机器一', enabled: true }),
-  createMachineFixture({ id: 2, machine_name: '机器二', enabled: true }),
-  createMachineFixture({ id: 3, machine_name: '机器三', enabled: true }),
-]
-
-const fullConnectedRuntimeMachines: RuntimeMachine[] = [
-  createRuntimeMachineFixture({ id: '1', machine_name: '机器一' }),
-  createRuntimeMachineFixture({ id: '2', machine_name: '机器二' }),
-  createRuntimeMachineFixture({ id: '3', machine_name: '机器三' }),
-]
-
-// 拦截机器表接口返回指定配置，并记录请求路径供断言仅访问 /api/v1/machines。
-function mockMachineTableApi(machinesProvider: Machine[] | (() => Machine[])) {
-  const requestedUrls: string[] = []
-  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-    requestedUrls.push(url)
-    const machines = typeof machinesProvider === 'function' ? machinesProvider() : machinesProvider
-    return new Response(
-      JSON.stringify({
-        success: true,
-        data: { machines },
-        message: '',
-      }),
-      {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      },
-    )
+function setupApi(getSummary: (period: OverviewPeriod) => OverviewSummary = overviewFixture) {
+  return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const url = new URL(String(input), 'http://localhost')
+    expect(url.pathname).toBe('/api/v1/overview')
+    return response(getSummary(url.searchParams.get('period') as OverviewPeriod))
   })
-  return requestedUrls
+}
+function stubEngine() {
+  const handle: engine.OverviewTwinEngine = {
+    syncSlots: vi.fn(),
+    showCommit: vi.fn(),
+    setTouring: vi.fn(),
+    setHoveredMachine: vi.fn(),
+    setSelectedMachine: vi.fn(),
+    pause: vi.fn(),
+    resume: vi.fn(),
+    resize: vi.fn(),
+    dispose: vi.fn(),
+  }
+  const create = vi.spyOn(engine, 'createOverviewTwinEngine').mockReturnValue(handle)
+  return { handle, create }
 }
 
 beforeEach(() => {
-  vi.useFakeTimers({ toFake: ['Date'] })
-  vi.setSystemTime(referenceTime)
-  runtime.value = null
+  runtime.value = overviewSnapshot()
 })
-
 afterEach(() => {
   wrapper?.unmount()
   wrapper = undefined
@@ -121,264 +45,271 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-describe('暗棚 3D 空间数据总览页面交互', () => {
-  it('接入机器表三台机名称，并通过周期和机台控件同步更新三联光学总览指标', async () => {
-    mockMachineTableApi(fullDbMachines)
+describe('真实数据总览', () => {
+  it('三联屏和降级工位呈现同一份产量、真实频率和状态，单机聚焦复用已有数据', async () => {
+    const fetch = setupApi()
     wrapper = mount(OverviewView)
     await flushPromises()
-
-    const samples = createOverviewDemoSamples(referenceTime)
-    const slots = buildOverviewMachineSlots(fullDbMachines)
-    const numberFormatter = new Intl.NumberFormat('zh-CN')
-
-    // 确认顶部固定三台机入口展示数据库真实机台名，且仅保留巡屏和大屏控制项。
-    expect(wrapper.findAll('.scope-btn').map((btn) => btn.text())).toEqual([
-      '全产线',
-      '机器一',
-      '机器二',
-      '机器三',
+    const metric = (key: string) => wrapper!.get('[data-metric="' + key + '"] .metric-value').text()
+    expect([metric('dial'), metric('cycles'), metric('previous'), metric('recent')]).toEqual([
+      '12',
+      '12',
+      '6',
+      '12',
     ])
-    expect(wrapper.findAll('.ctrl-btn').map((btn) => btn.text())).toEqual(['巡屏', '大屏'])
-    expect(wrapper.text()).not.toContain('日光棚')
-    expect(wrapper.text()).not.toContain('暗棚')
-    expect(wrapper.get('.freq-alert-ticker').text()).toContain('机器三')
+    expect(wrapper.get('.delta-pill').text()).toBe('较上期 +100.0%')
+    expect(wrapper.get('.is-center .panel-meta').text()).toContain('1.2/分')
+    expect(wrapper.get('.record-ticker').text()).toContain('43.25 Hz')
+    expect(wrapper.get('.record-ticker').text()).toContain('丙线')
+    expect(wrapper.get('[data-fallback-slot="3"]').text()).toContain('1234567A')
+    expect(wrapper.get('.is-right .panel-meta').text()).toContain('1/3')
+    expect(wrapper.get('[data-machine-bar="2"]').attributes('data-slot-state')).toBe('disconnected')
+    expect(wrapper.get('[data-machine-bar="3"]').attributes('data-slot-state')).toBe('disabled')
+    expect(wrapper.get('[data-machine-bar="3"] .m-bar-count').text()).toBe('6 条')
+    expect(wrapper.text()).not.toMatch(/演示数据|合格率|不合格|64–70/)
 
-    // 依次切换今日、本周、本月并核对核心汇总数值与日期范围。
-    for (const period of ['today', 'week', 'month', 'today'] as OverviewPeriod[]) {
-      await wrapper.get(`[data-period="${period}"]`).trigger('click')
-      const summary = summarizeOverviewDemo(samples, period, referenceTime, null, undefined, slots)
-      expect(wrapper.get('[data-metric="cycles"] .metric-value').text()).toBe(
-        numberFormatter.format(summary.cycleCount),
-      )
-      expect(wrapper.get('[data-metric="passed"] .metric-value').text()).toBe(
-        numberFormatter.format(summary.passedBeltCount),
-      )
-      expect(wrapper.get('[data-metric="failed"] .metric-value').text()).toBe(
-        numberFormatter.format(summary.failedBeltCount),
-      )
-      expect(wrapper.get('[data-metric="rate"] .metric-value').text()).toBe(
-        `${summary.passRate!.toFixed(1)}%`,
-      )
-    }
-    expect(wrapper.get('.hud-date').text()).toBe('2026年10月8日')
-
-    // 点击单台机台按钮切换聚焦范围，指标同步缩小到单机统计并展示真实名称。
-    await wrapper.get('[data-focus="2"]').trigger('click')
-    const machine2Summary = summarizeOverviewDemo(
-      samples,
-      'today',
-      referenceTime,
-      2,
-      undefined,
-      slots,
-    )
-    expect(wrapper.get('[data-metric="cycles"] .metric-value').text()).toBe(
-      numberFormatter.format(machine2Summary.cycleCount),
-    )
-    expect(wrapper.get('.meta-pill').text()).toBe('机器二')
-  })
-
-  it('仅请求机器表配置接口，检测统计仍明确标记演示数据且不请求检测记录', async () => {
-    const requestedUrls = mockMachineTableApi(fullDbMachines)
-    wrapper = mount(OverviewView)
-    await flushPromises()
-
-    expect(wrapper.get('.demo-tag').text()).toBe('演示数据')
-    expect(wrapper.text().match(/演示数据/g)).toHaveLength(1)
-    expect(requestedUrls).toEqual(['/api/v1/machines'])
-  })
-
-  it('机器表不足三台时仍固定展示三个工位，区分运行、已停用和未配置标记并排除空工位统计', async () => {
-    const partialMachines = [
-      createMachineFixture({ id: 1, machine_name: '机器一', enabled: true }),
-      createMachineFixture({ id: 2, machine_name: '机器二', enabled: false }),
-    ]
-    runtime.value = createRuntimeSnapshotFixture([
-      createRuntimeMachineFixture({ id: '1', machine_name: '机器一' }),
-      createRuntimeMachineFixture({
-        id: '2',
-        machine_name: '机器二',
-        enabled: false,
-        status: 'offline',
-        camera_state: '未检测',
-      }),
-    ])
-    mockMachineTableApi(partialMachines)
-    wrapper = mount(OverviewView)
-    await flushPromises()
-
-    // 确认顶部三个工位按钮分别标记 running / disabled / unconfigured。
-    expect(wrapper.findAll('.scope-btn').map((btn) => btn.text())).toEqual([
-      '全产线',
-      '机器一',
-      '机器二',
-      '03 未配置',
-    ])
-    expect(wrapper.get('[data-focus="1"]').attributes('data-slot-state')).toBe('running')
-    expect(wrapper.get('[data-focus="2"]').attributes('data-slot-state')).toBe('disabled')
-    expect(wrapper.get('[data-focus="3"]').attributes('data-slot-state')).toBe('unconfigured')
-
-    // 确认三工位光轨同时展示启用、已停用与未配置占位文案。
-    expect(wrapper.get('[data-machine-bar="2"] .m-bar-hz').text()).toBe('已停用')
-    expect(wrapper.get('[data-machine-bar="3"] .m-bar-label').text()).toBe('03 未配置')
-    expect(wrapper.get('[data-machine-bar="3"] .m-bar-rate').text()).toBe('—')
-    expect(wrapper.get('[data-machine-bar="3"] .m-bar-hz').text()).toBe('待接入')
-
-    // 核对全产线汇总仅计算前两个已配置工位，未配置工位 03 不计入总数。
-    const samples = createOverviewDemoSamples(referenceTime)
-    const partialSlots = buildOverviewMachineSlots(partialMachines, runtime.value.machines)
-    const expectedSummary = summarizeOverviewDemo(
-      samples,
-      'today',
-      referenceTime,
-      null,
-      undefined,
-      partialSlots,
-    )
-    const numberFormatter = new Intl.NumberFormat('zh-CN')
-    expect(wrapper.get('[data-metric="cycles"] .metric-value').text()).toBe(
-      numberFormatter.format(expectedSummary.cycleCount),
-    )
-
-    // 点击未配置工位 03 后，主指标展示 0 与短横线且不产生 NaN。
-    await wrapper.get('[data-focus="3"]').trigger('click')
-    expect(wrapper.get('.meta-pill').text()).toBe('未配置工位')
-    expect(wrapper.get('[data-metric="cycles"] .metric-value').text()).toBe('0')
-    expect(wrapper.get('[data-metric="rate"] .metric-value').text()).toBe('—')
+    await wrapper.get('[data-machine-bar="1"]').trigger('click')
+    expect([metric('dial'), metric('cycles'), metric('previous')]).toEqual(['16.7%', '2', '0'])
     expect(wrapper.get('.delta-pill').text()).toBe('暂无环比')
-    expect(wrapper.text()).not.toContain('NaN')
-  })
-
-  it('根据实时快照区分相机未连接与已连接状态，并在快照变化时自动刷新工位标记', async () => {
-    const machines = [
-      createMachineFixture({ id: 1, machine_name: '机器一', enabled: true }),
-      createMachineFixture({ id: 2, machine_name: '机器二', enabled: true }),
-      createMachineFixture({ id: 3, machine_name: '机器三', enabled: false }),
-    ]
-    runtime.value = createRuntimeSnapshotFixture([
-      createRuntimeMachineFixture({ id: '1', status: 'online', camera_state: '相机已连接' }),
-      createRuntimeMachineFixture({ id: '2', status: 'offline', camera_state: '连接失败' }),
-      createRuntimeMachineFixture({
-        id: '3',
-        enabled: false,
-        status: 'offline',
-        camera_state: '未检测',
-      }),
-    ])
-    mockMachineTableApi(machines)
-    wrapper = mount(OverviewView)
-    await flushPromises()
-
-    // 工位 1 运行中、工位 2 相机未连接、工位 3 已停用。
-    expect(wrapper.get('[data-focus="1"]').attributes('data-slot-state')).toBe('running')
-    expect(wrapper.get('[data-focus="2"]').attributes('data-slot-state')).toBe('disconnected')
-    expect(wrapper.get('[data-focus="2"]').classes()).toContain('is-disconnected')
-    expect(wrapper.get('[data-focus="3"]').attributes('data-slot-state')).toBe('disabled')
-    expect(wrapper.get('[data-machine-bar="2"]').classes()).toContain('is-disconnected')
-    expect(wrapper.get('[data-machine-bar="2"] .m-bar-hz').text()).toBe('未连接')
-    expect(wrapper.get('[data-machine-bar="3"] .m-bar-hz').text()).toBe('已停用')
-
-    // 实时快照中工位 2 相机恢复连接后，自动切换为 running 状态。
-    runtime.value = createRuntimeSnapshotFixture([
-      ...fullConnectedRuntimeMachines.slice(0, 2),
-      createRuntimeMachineFixture({
-        id: '3',
-        enabled: false,
-        status: 'offline',
-        camera_state: '未检测',
-      }),
-    ])
-    await nextTick()
-
-    expect(wrapper.get('[data-focus="2"]').attributes('data-slot-state')).toBe('running')
-    expect(wrapper.get('[data-focus="2"]').classes()).not.toContain('is-disconnected')
-    expect(wrapper.get('[data-machine-bar="2"] .m-bar-hz').text()).toContain('Hz')
-  })
-
-  it('机器表为空时三个工位全部标记为未配置，总指标归零且不出现 NaN', async () => {
-    mockMachineTableApi([])
-    wrapper = mount(OverviewView)
-    await flushPromises()
-
-    expect(
-      [1, 2, 3].map((slot) => wrapper!.get(`[data-focus="${slot}"]`).attributes('data-slot-state')),
-    ).toEqual(['unconfigured', 'unconfigured', 'unconfigured'])
-    expect(wrapper.get('[data-metric="cycles"] .metric-value').text()).toBe('0')
-    expect(wrapper.get('[data-metric="rate"] .metric-value').text()).toBe('—')
-    expect(wrapper.get('.freq-alert-ticker').text()).toContain('待接入机台')
-    expect(wrapper.text()).not.toContain('NaN')
-  })
-
-  it('巡屏与大屏控制按钮可正常切换状态，大屏模式下展开覆盖视口', async () => {
-    mockMachineTableApi(fullDbMachines)
-    wrapper = mount(OverviewView)
-    await flushPromises()
-
-    const tourBtn = wrapper.get('[data-control="tour"]')
-    const warRoomBtn = wrapper.get('[data-control="warroom"]')
-
-    expect(tourBtn.attributes('aria-pressed')).toBe('false')
-    await tourBtn.trigger('click')
-    expect(tourBtn.attributes('aria-pressed')).toBe('true')
-    expect(tourBtn.text()).toBe('巡屏中')
-    expect(wrapper.get('.overview-stage').classes()).toContain('is-touring')
-
-    await warRoomBtn.trigger('click')
-    expect(warRoomBtn.attributes('aria-pressed')).toBe('true')
-    expect(warRoomBtn.text()).toBe('退出大屏')
-    expect(wrapper.get('.overview-stage').classes()).toContain('is-war-room')
-  })
-
-  it('跨年本周日期分别展示起止年份', async () => {
-    vi.setSystemTime(new Date(2027, 0, 1, 18))
-    mockMachineTableApi(fullDbMachines)
-    wrapper = mount(OverviewView)
-    await flushPromises()
-
+    expect(wrapper.get('.series-legend').text()).toContain('完整上期')
+    expect(wrapper.get('.record-ticker').text()).toContain('丙线')
+    expect(fetch).toHaveBeenCalledTimes(1)
     await wrapper.get('[data-period="week"]').trigger('click')
-    expect(wrapper.get('.hud-date').text()).toBe('2026年12月28日 — 2027年1月1日')
+    await flushPromises()
+    expect(wrapper.get('[data-metric="recent"]').text()).toContain('日均检测')
+    expect(metric('recent')).toBe('0.3')
   })
 
-  it('当日尚无检测时合格率展示短横线，不伪造为零或 NaN', async () => {
-    vi.setSystemTime(new Date(2026, 9, 8, 0, 0, 0))
-    mockMachineTableApi(fullDbMachines)
+  it('十字准星能读取三机同桶数、单机占比和较长上月的尾部', async () => {
+    setupApi()
     wrapper = mount(OverviewView)
     await flushPromises()
+    const rect = { left: 0, top: 0, width: 342, height: 150 } as DOMRect
+    const trends = wrapper.findAll('.chart-well canvas')
+    trends.forEach((canvas) =>
+      vi.spyOn(canvas.element, 'getBoundingClientRect').mockReturnValue(rect),
+    )
+    await trends[0].trigger('pointermove', { clientX: 63, clientY: 30 })
+    expect(wrapper.findAll('.is-center .tt-row').map((row) => row.text())).toEqual([
+      '全产线12 条',
+      '甲线2 条',
+      '乙线4 条',
+      '丙线6 条',
+    ])
+    await trends[1].trigger('pointermove', { clientX: 63, clientY: 30 })
+    expect(wrapper.findAll('.is-right .tt-row').map((row) => row.text())).toEqual([
+      '甲线2 条',
+      '乙线4 条',
+      '丙线6 条',
+    ])
+    await wrapper.get('[data-focus="3"]').trigger('click')
+    await trends[0].trigger('pointermove', { clientX: 63, clientY: 30 })
+    expect(wrapper.get('.is-center .chart-tip').text()).toContain('占全线50.0%')
+    await wrapper.get('[data-period="month"]').trigger('click')
+    await flushPromises()
+    const canvas = wrapper.get('.is-right canvas')
+    vi.spyOn(canvas.element, 'getBoundingClientRect').mockReturnValue(rect)
+    await canvas.trigger('pointermove', { clientX: 328, clientY: 40 })
+    expect(wrapper.get('.is-right .chart-tip').text()).toContain('31日')
+    expect(wrapper.findAll('.is-right .tt-row strong').map((row) => row.text())).toEqual([
+      '—',
+      '4 条',
+    ])
+  })
 
-    expect(wrapper.get('[data-metric="cycles"] .metric-value').text()).toBe('0')
-    expect(wrapper.get('[data-metric="passed"] .metric-value').text()).toBe('0')
-    expect(wrapper.get('[data-metric="failed"] .metric-value').text()).toBe('0')
-    expect(wrapper.get('[data-metric="rate"] .metric-value').text()).toBe('—')
+  it('空库保持三个未配置工位，显示零节拍、空光环与清晰播报', async () => {
+    setupApi((period) => overviewFixture(period, true))
+    wrapper = mount(OverviewView)
+    await flushPromises()
+    expect(wrapper.findAll('[data-slot-state="unconfigured"].scope-btn')).toHaveLength(3)
+    expect(wrapper.get('[data-metric="dial"]').text()).toBe('0')
+    expect(wrapper.get('.is-center .panel-meta').text()).toContain('0/分')
+    expect(wrapper.get('.record-ticker').text()).toContain('暂无入库记录')
+    await wrapper.get('[data-focus="2"]').trigger('click')
+    expect(wrapper.get('[data-metric="dial"]').text()).toBe('—')
     expect(wrapper.text()).not.toContain('NaN')
   })
 
-  it('在 KeepAlive 缓存切走与切回时重新拉取机器表并更新工位状态', async () => {
-    let currentMachines = [createMachineFixture({ id: 1, machine_name: '机器一', enabled: true })]
-    const requestedUrls = mockMachineTableApi(() => currentMachines)
-
-    const visible = ref(true)
-    const Host = defineComponent({
-      setup() {
-        return () => h(KeepAlive, null, { default: () => (visible.value ? h(OverviewView) : null) })
-      },
+  it('快速切期取消旧请求，迟到响应不能覆盖当前月', async () => {
+    let finishWeek!: (value: Response) => void
+    let signal: AbortSignal | null | undefined
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, options) => {
+      const period = new URL(String(input), 'http://localhost').searchParams.get(
+        'period',
+      ) as OverviewPeriod
+      if (period === 'week') {
+        signal = options?.signal
+        return new Promise<Response>((resolve) => {
+          finishWeek = resolve
+        })
+      }
+      return response(overviewFixture(period))
     })
-    wrapper = mount(Host)
+    wrapper = mount(OverviewView)
     await flushPromises()
+    await wrapper.get('[data-period="week"]').trigger('click')
+    await wrapper.get('[data-period="month"]').trigger('click')
+    await flushPromises()
+    expect(signal?.aborted).toBe(true)
+    finishWeek(response(overviewFixture('week')))
+    await flushPromises()
+    expect(wrapper.get('.is-center .panel-title').text()).toBe('本月检测量趋势')
+  })
 
-    expect(wrapper.get('[data-focus="2"]').attributes('data-slot-state')).toBe('unconfigured')
+  it('SSE 入库逐周期闪光且同一快照合并刷新，初始历史、重放和其他机台不触发', async () => {
+    const { handle, create } = stubEngine()
+    const old = runtimeCycle('historical', 'COMMITTED')
+    runtime.value = overviewSnapshot([old])
+    const fetch = setupApi()
+    wrapper = mount(OverviewView)
+    await flushPromises()
+    expect(handle.showCommit).not.toHaveBeenCalled()
+    const cycles = [old, runtimeCycle('active', 'RUNNING')]
+    runtime.value = overviewSnapshot(cycles, [runtimeMachine('5', { active_cycle_id: 'active' })])
+    await nextTick()
+    expect(wrapper.get('[data-badge-id="1"] .m-stage-pill').text()).toBe('采图')
+    expect(fetch).toHaveBeenCalledTimes(1)
+    const batch = [
+      old,
+      runtimeCycle('active', 'COMMITTED'),
+      runtimeCycle('next', 'COMMITTED'),
+      runtimeCycle('other', 'COMMITTED', '99'),
+    ]
+    runtime.value = overviewSnapshot(batch)
+    await flushPromises()
+    runtime.value = overviewSnapshot([...batch])
+    await flushPromises()
+    expect(handle.showCommit).toHaveBeenCalledTimes(2)
+    expect(handle.showCommit).toHaveBeenCalledWith(1)
+    expect(fetch).toHaveBeenCalledTimes(2)
+    create.mock.calls[0][2].onPhotonArrived()
+    await nextTick()
+    expect(wrapper.get('.overview-deck').classes()).toContain('pulse-commit')
+    expect(wrapper.get('[data-metric="cycles"] .metric-value').text()).toBe('12')
+  })
 
-    // 切离总览页后在机器管理页新增 2 号机，再切回总览页自动刷新。
+  it('工位表由 SSE 配置变化触发重读，单纯相机断线只更新状态', async () => {
+    const fetch = setupApi()
+    wrapper = mount(OverviewView)
+    await flushPromises()
+    runtime.value = overviewSnapshot([], [runtimeMachine('5', { status: 'offline' })])
+    await nextTick()
+    expect(wrapper.get('[data-focus="1"]').attributes('data-slot-state')).toBe('disconnected')
+    expect(fetch).toHaveBeenCalledTimes(1)
+    runtime.value = overviewSnapshot([], [runtimeMachine('5', { machine_name: '设备改名' })])
+    await flushPromises()
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('激活时校准，KeepAlive 切离和文档隐藏暂停，再次可见只拉一次', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const { handle } = stubEngine()
+    const fetch = setupApi()
+    const visible = ref(true)
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    const host = defineComponent({
+      setup: () => () =>
+        h(KeepAlive, null, { default: () => (visible.value ? h(OverviewView) : null) }),
+    })
+    wrapper = mount(host)
+    await flushPromises()
+    expect(fetch).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(45000)
+    expect(fetch).toHaveBeenCalledTimes(2)
+    hidden.mockReturnValue(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(handle.pause).toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(90000)
+    expect(fetch).toHaveBeenCalledTimes(2)
     visible.value = false
     await flushPromises()
-    currentMachines = [
-      createMachineFixture({ id: 1, machine_name: '机器一', enabled: true }),
-      createMachineFixture({ id: 2, machine_name: '新二号机', enabled: false }),
-    ]
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(45000)
+    expect(fetch).toHaveBeenCalledTimes(2)
     visible.value = true
     await flushPromises()
+    expect(fetch).toHaveBeenCalledTimes(3)
+    expect(handle.resume).toHaveBeenCalledTimes(2)
+  })
 
-    expect(requestedUrls.length).toBeGreaterThanOrEqual(2)
-    expect(wrapper.get('[data-focus="2"]').text()).toBe('新二号机')
-    expect(wrapper.get('[data-focus="2"]').attributes('data-slot-state')).toBe('disabled')
+  it('快捷键、巡屏、大屏和 3D 拾取仍可切换同一个聚焦范围', async () => {
+    const { create } = stubEngine()
+    setupApi()
+    wrapper = mount(OverviewView)
+    await flushPromises()
+    const key = async (key: string) => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key }))
+      await nextTick()
+    }
+    for (const index of [1, 2, 3]) {
+      await key(String(index))
+      expect(wrapper.get('[data-focus="' + index + '"]').classes()).toContain('active')
+    }
+    await key('0')
+    await key(' ')
+    expect(wrapper.get('[data-control="tour"]').attributes('aria-pressed')).toBe('true')
+    await key('f')
+    expect(wrapper.get('.overview-stage').classes()).toContain('is-war-room')
+    create.mock.calls[0][2].onSelectMachine(2)
+    await nextTick()
+    expect(wrapper.get('.meta-pill').text()).toBe('乙线')
+    await key('Escape')
+    await key('Escape')
+    expect(wrapper.get('[data-control="warroom"]').attributes('aria-pressed')).toBe('false')
+    await wrapper.get('[data-badge-id="3"]').trigger('click')
+    expect(wrapper.get('.meta-pill').text()).toBe('丙线')
+  })
+
+  it('跨午夜校准重置今日时段，同时保留跨日的近一小时入库量', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    let data = overviewFixture()
+    setupApi(() => data)
+    wrapper = mount(OverviewView)
+    await flushPromises()
+    data = overviewFixture()
+    data.as_of = '2026-02-02T00:01:00+08:00'
+    data.current_buckets = data.current_buckets.map((key) => key.replace('02-01', '02-02'))
+    data.current_index = 0
+    for (const counts of [data.line, ...data.slots]) {
+      counts.current_counts = [0, ...Array(23).fill(null)]
+      counts.total = 0
+      counts.recent_ten = 0
+      counts.change_percent = counts.previous_total ? -100 : null
+    }
+    await vi.advanceTimersByTimeAsync(45000)
+    await flushPromises()
+    expect(wrapper.get('.hud-date').text()).toBe('2026年2月2日')
+    expect(wrapper.get('[data-metric="cycles"] .metric-value').text()).toBe('0')
+    expect(wrapper.get('[data-metric="recent"] .metric-value').text()).toBe('12')
+    expect(wrapper.get('.trend-chips').text()).toContain('00:00 · 0')
+  })
+
+  it('首次查询失败后由新提交恢复，工位映射就绪时仅触发一次完成效果', async () => {
+    const { handle } = stubEngine()
+    const fetch = setupApi()
+    fetch.mockRejectedValueOnce(new Error('连接中断'))
+    wrapper = mount(OverviewView)
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('连接中断')
+    expect(wrapper.find('[data-metric="cycles"]').exists()).toBe(false)
+    runtime.value = overviewSnapshot([runtimeCycle('recovered', 'COMMITTED')])
+    await flushPromises()
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(handle.showCommit).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  })
+
+  it('WebGL 不可用时巡屏也能切到已配置工位', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    setupApi()
+    wrapper = mount(OverviewView)
+    await flushPromises()
+    await wrapper.get('[data-control="tour"]').trigger('click')
+    await vi.advanceTimersByTimeAsync(6500)
+    expect(wrapper.get('.meta-pill').text()).toBe('甲线')
+    await wrapper.get('[data-control="tour"]').trigger('click')
+    await vi.advanceTimersByTimeAsync(6500)
+    expect(wrapper.get('.meta-pill').text()).toBe('甲线')
   })
 })

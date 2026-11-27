@@ -1,33 +1,16 @@
 import * as THREE from 'three'
 import { OVERVIEW_MONO_FONT, OVERVIEW_SANS_FONT } from './overviewCharts'
 import {
-  OVERVIEW_BELT_CODE_BATCHES,
-  OVERVIEW_DEFAULT_SLOTS,
-  type OverviewBeltBatch,
+  nextTourSlot,
+  tourDurationMs,
+  type MachineStageKey,
   type OverviewSlotMachine,
-  type OverviewSlotState,
-  type OverviewSummary,
-} from './overviewDemo'
-
-export type MachineStageKey =
-  | 'unconfigured'
-  | 'disconnected'
-  | 'standby'
-  | 'retract'
-  | 'swap'
-  | 'tension'
-  | 'scanning'
-  | 'locked_pass'
-  | 'locked_fail'
+} from './overview'
 
 export interface MachineOverlayFrame {
-  machineId: number
-  slotState: OverviewSlotState
-  enabled: boolean
+  slotIndex: number
   stageKey: MachineStageKey
-  stageLabel: string
   progress: number
-  liveHz: number
   badgeX: number
   badgeY: number
   badgeVisible: boolean
@@ -41,27 +24,20 @@ export interface TwinFrameOverlay {
   machines: MachineOverlayFrame[]
 }
 
-export interface CycleLockedEvent {
-  machineId: number
-  isFail: boolean
-  frequencyHz: number
-}
-
 export interface OverviewTwinCallbacks {
-  onSelectMachine: (machineId: number | null) => void
-  onHoverMachine: (machineId: number | null) => void
+  onSelectMachine: (slotIndex: number | null) => void
+  onHoverMachine: (slotIndex: number | null) => void
   onTourChange: (active: boolean) => void
-  onCycleLocked: (event: CycleLockedEvent) => void
-  onPhotonArrived: (isFail: boolean) => void
+  onPhotonArrived: () => void
   onFrameOverlay: (overlay: TwinFrameOverlay) => void
 }
 
 export interface OverviewTwinEngine {
-  setSelectedMachine: (machineId: number | null) => void
-  setHoveredMachine: (machineId: number | null) => void
+  setSelectedMachine: (slotIndex: number | null) => void
+  setHoveredMachine: (slotIndex: number | null) => void
   setTouring: (active: boolean) => void
   syncSlots: (slots: readonly OverviewSlotMachine[]) => void
-  updateSummary: (summary: OverviewSummary) => void
+  showCommit: (slotIndex: number) => void
   resize: () => void
   pause: () => void
   resume: () => void
@@ -86,19 +62,6 @@ const BELT_BOT_SEGS = 16
 const BELT_LEFT_SEGS = 18
 const BELT_STATION_COUNT = BELT_TOP_SEGS + BELT_RIGHT_SEGS + BELT_BOT_SEGS + BELT_LEFT_SEGS
 const PHOTON_TAIL_SEGS = 16
-const TOUR_DURATION_MS = 6500
-
-const STAGE_LABEL_MAP: Record<MachineStageKey, string> = {
-  unconfigured: '未配置',
-  disconnected: '未连接',
-  standby: '已停用',
-  retract: '松带',
-  swap: '换带',
-  tension: '张紧',
-  scanning: '采图',
-  locked_pass: '合格',
-  locked_fail: '复核',
-}
 
 function easeInOutCubic(progress: number): number {
   const clamped = Math.min(1, Math.max(0, progress))
@@ -110,12 +73,6 @@ function easeOutCubic(progress: number): number {
   return 1 - Math.pow(1 - clamped, 3)
 }
 
-function easeInQuad(progress: number): number {
-  const clamped = Math.min(1, Math.max(0, progress))
-  return clamped * clamped
-}
-
-// 构造带倒角圆角的工业精密块体几何体。
 function createBeveledBox(
   width: number,
   height: number,
@@ -344,11 +301,11 @@ function createCrownRingTexture(isInner: boolean): THREE.CanvasTexture {
   return new THREE.CanvasTexture(canvas)
 }
 
-// 绘制多楔带外表面哑光橡胶纹理与激光喷码批次字符。
+// 绘制多楔带外表面哑光橡胶纹理与激光喷码文字。
 function redrawBeltPrintTexture(
   canvas: HTMLCanvasElement,
   texture: THREE.CanvasTexture,
-  batch: OverviewBeltBatch,
+  lines: readonly string[],
 ) {
   const ctx = canvas.getContext('2d')!
   const width = canvas.width
@@ -384,18 +341,12 @@ function redrawBeltPrintTexture(
   ctx.textBaseline = 'middle'
   ctx.textAlign = 'left'
   for (const baseX of [48, 560]) {
-    ctx.fillStyle = 'rgba(244, 250, 255, 0.90)'
+    ctx.fillStyle = 'rgba(244, 250, 255, 0.9)'
     ctx.font = `700 32px ${OVERVIEW_MONO_FONT}`
-    ctx.fillText(batch.longText, baseX, height * 0.5)
-
+    ctx.fillText(lines.slice(0, 4).join('  '), baseX, height * 0.37, 440)
     ctx.fillStyle = 'rgba(218, 232, 248, 0.80)'
-    ctx.font = `600 22px ${OVERVIEW_MONO_FONT}`
-    ctx.fillText(batch.brand, baseX + 188, height * 0.36)
-    ctx.fillText(batch.serial, baseX + 188, height * 0.66)
-
-    ctx.fillStyle = 'rgba(234, 244, 255, 0.88)'
-    ctx.font = `700 28px ${OVERVIEW_MONO_FONT}`
-    ctx.fillText(batch.code2, baseX + 356, height * 0.5)
+    ctx.font = `600 27px ${OVERVIEW_MONO_FONT}`
+    ctx.fillText(lines.slice(4).join('  '), baseX, height * 0.67, 440)
 
     ctx.fillStyle = 'rgba(130, 206, 255, 0.34)'
     ctx.fillRect(baseX - 18, height * 0.28, 4, height * 0.44)
@@ -403,7 +354,7 @@ function redrawBeltPrintTexture(
   texture.needsUpdate = true
 }
 
-function createPrintedBeltCanvasTexture(batch: OverviewBeltBatch) {
+function createPrintedBeltCanvasTexture(lines: readonly string[]) {
   const canvas = document.createElement('canvas')
   canvas.width = 1024
   canvas.height = 192
@@ -412,7 +363,7 @@ function createPrintedBeltCanvasTexture(batch: OverviewBeltBatch) {
   texture.wrapT = THREE.ClampToEdgeWrapping
   texture.anisotropy = 4
   texture.colorSpace = THREE.SRGBColorSpace
-  redrawBeltPrintTexture(canvas, texture, batch)
+  redrawBeltPrintTexture(canvas, texture, lines)
   return { canvas, texture }
 }
 
@@ -441,8 +392,7 @@ function createBeltSideTexture(): THREE.CanvasTexture {
 function redrawOcrHoloTexture(
   canvas: HTMLCanvasElement,
   texture: THREE.CanvasTexture,
-  batch: OverviewBeltBatch,
-  isFail: boolean,
+  lines: readonly string[],
   isScanning: boolean,
 ) {
   const ctx = canvas.getContext('2d')!
@@ -450,12 +400,8 @@ function redrawOcrHoloTexture(
   const height = canvas.height
   ctx.clearRect(0, 0, width, height)
 
-  const mainColor = isFail ? '#ffb147' : isScanning ? '#5fd4ff' : '#3ee6a8'
-  const softBg = isFail
-    ? 'rgba(244, 161, 60, 0.14)'
-    : isScanning
-      ? 'rgba(72, 198, 255, 0.11)'
-      : 'rgba(46, 224, 164, 0.13)'
+  const mainColor = isScanning ? '#5fd4ff' : '#71ead3'
+  const softBg = isScanning ? 'rgba(72, 198, 255, 0.11)' : 'rgba(46, 224, 164, 0.13)'
 
   const drawCornerBox = (x: number, y: number, w: number, h: number, color: string, arm = 12) => {
     ctx.fillStyle = softBg
@@ -478,20 +424,19 @@ function redrawOcrHoloTexture(
     ctx.stroke()
   }
 
-  drawCornerBox(24, 62, 186, 62, mainColor, 14)
-  drawCornerBox(224, 62, 166, 62, mainColor, 14)
-  drawCornerBox(404, 62, 82, 62, isFail ? '#ffb147' : mainColor, 12)
-
-  ctx.font = `700 24px ${OVERVIEW_MONO_FONT}`
+  drawCornerBox(16, 18, width - 32, height - 36, mainColor, 14)
+  ctx.font = `700 26px ${OVERVIEW_MONO_FONT}`
   ctx.textBaseline = 'middle'
-  ctx.textAlign = 'left'
-  ctx.fillStyle = isFail ? '#ffe1ad' : '#d8fff0'
-  ctx.fillText(`${batch.longText}  ${batch.serial}`, 28, 34)
-
-  ctx.textAlign = 'right'
-  ctx.fillStyle = mainColor
-  ctx.font = `700 23px ${OVERVIEW_SANS_FONT}`
-  ctx.fillText(isFail ? `复核 · ${batch.code2}` : `${batch.code2} ✓`, width - 26, 34)
+  ctx.textAlign = 'center'
+  ctx.fillStyle = '#ddfff4'
+  const midpoint = Math.ceil(lines.length / 2)
+  ctx.fillText(
+    lines.length ? lines.slice(0, midpoint).join('  ') : '—',
+    width / 2,
+    height * 0.39,
+    width - 55,
+  )
+  ctx.fillText(lines.slice(midpoint).join('  '), width / 2, height * 0.68, width - 55)
   texture.needsUpdate = true
 }
 
@@ -593,12 +538,9 @@ function create3DFreqDisplay() {
 
   let lastSignature = ''
 
-  function renderDigits(
-    hzVal: number | null,
-    mode: 'scanning' | 'locked_pass' | 'locked_fail',
-    gleam: number,
-  ) {
-    const numText = hzVal === null ? '--.-' : hzVal.toFixed(1)
+  function renderDigits(hzVal: number | null, mode: 'scanning' | 'idle' | 'locked', gleam: number) {
+    const numText = hzVal === null ? '—' : String(hzVal)
+    const unitText = hzVal === null ? '' : 'Hz'
     const gleamBucket = Math.round(gleam * 12)
     const sig = `${numText}-${mode}-${gleamBucket}`
     if (sig === lastSignature) return
@@ -617,14 +559,7 @@ function create3DFreqDisplay() {
     let depthCol = '#16539e'
     let unitCol = '#88dcff'
     let glowCol = 'rgba(72, 186, 255, 0.48)'
-    if (mode === 'locked_fail') {
-      topCol = '#ffe3a8'
-      botCol = '#f49a2a'
-      strokeCol = 'rgba(255, 224, 160, 0.72)'
-      depthCol = '#8a4806'
-      unitCol = '#ffcb74'
-      glowCol = 'rgba(244, 161, 60, 0.55)'
-    } else if (mode === 'locked_pass') {
+    if (mode === 'locked') {
       topCol = '#b8ffea'
       botCol = '#24d99b'
       strokeCol = 'rgba(180, 255, 232, 0.75)'
@@ -655,10 +590,12 @@ function create3DFreqDisplay() {
     fCtx.globalAlpha = 1
 
     fCtx.font = `800 116px ${OVERVIEW_MONO_FONT}`
-    const numW = fCtx.measureText(numText).width
+    const measuredWidth = fCtx.measureText(numText).width
     fCtx.font = `700 44px ${OVERVIEW_MONO_FONT}`
-    const unitW = fCtx.measureText('Hz').width
-    const totalW = numW + 14 + unitW
+    const unitW = fCtx.measureText(unitText).width
+    const gap = unitText ? 14 : 0
+    const numW = Math.min(measuredWidth, width - padX * 2 - unitW - gap)
+    const totalW = numW + gap + unitW
     const startX = (width - totalW) * 0.5
     const baseY = 136
 
@@ -666,9 +603,9 @@ function create3DFreqDisplay() {
     dCtx.textBaseline = 'alphabetic'
     dCtx.fillStyle = depthCol
     dCtx.font = `800 116px ${OVERVIEW_MONO_FONT}`
-    dCtx.fillText(numText, startX, baseY)
+    dCtx.fillText(numText, startX, baseY, numW)
     dCtx.font = `700 44px ${OVERVIEW_MONO_FONT}`
-    dCtx.fillText('Hz', startX + numW + 14, baseY - 4)
+    dCtx.fillText(unitText, startX + numW + gap, baseY - 4)
 
     fCtx.textAlign = 'left'
     fCtx.textBaseline = 'alphabetic'
@@ -681,14 +618,14 @@ function create3DFreqDisplay() {
     fCtx.shadowBlur = 24
     fCtx.fillStyle = grad
     fCtx.font = `800 116px ${OVERVIEW_MONO_FONT}`
-    fCtx.fillText(numText, startX, baseY)
+    fCtx.fillText(numText, startX, baseY, numW)
     fCtx.lineWidth = 2.0
     fCtx.strokeStyle = strokeCol
-    fCtx.strokeText(numText, startX, baseY)
+    fCtx.strokeText(numText, startX, baseY, numW)
 
     fCtx.fillStyle = unitCol
     fCtx.font = `700 44px ${OVERVIEW_MONO_FONT}`
-    fCtx.fillText('Hz', startX + numW + 14, baseY - 4)
+    fCtx.fillText(unitText, startX + numW + gap, baseY - 4)
     fCtx.restore()
 
     if (gleam > 0.04) {
@@ -856,27 +793,20 @@ function createLeadScrewTexture(): THREE.CanvasTexture {
 }
 
 // 底座正面曜石黑玻璃 OLED 精工状态微屏（支持运行态、未连接态、已停用待机态与未配置空工位蓝图态）。
-function createFrontOledPanel(initialCode: string) {
+function createFrontOledPanel(machineCode: string) {
   const canvas = document.createElement('canvas')
   canvas.width = 512
   canvas.height = 112
   const texture = new THREE.CanvasTexture(canvas)
   texture.anisotropy = 4
   texture.colorSpace = THREE.SRGBColorSpace
-  let machineCode = initialCode
   let lastSig = ''
 
-  function setCode(nextCode: string) {
-    if (machineCode === nextCode) return
-    machineCode = nextCode
-    lastSig = ''
-  }
-
-  function render(stage: string, isFail: boolean, hzVal: number | null) {
+  function render(stage: MachineStageKey, hzVal: number | null) {
     const isUnconfigured = stage === 'unconfigured'
     const isOfflineStage = isUnconfigured || stage === 'standby' || stage === 'disconnected'
-    const hzText = isOfflineStage || hzVal === null ? '--.-Hz' : `${hzVal.toFixed(1)}Hz`
-    const sig = `${machineCode}-${stage}-${isFail ? 1 : 0}-${hzText}`
+    const hzText = hzVal === null ? '—' : `${hzVal} Hz`
+    const sig = `${machineCode}-${stage}-${hzText}`
     if (sig === lastSig) return
     lastSig = sig
 
@@ -918,14 +848,10 @@ function createFrontOledPanel(initialCode: string) {
       accentCol = '#ff5e6e'
       statusLabel = 'STANDBY · OFF'
     } else if (stage === 'locked') {
-      accentCol = isFail ? '#ffb24a' : '#30e6a8'
-      statusLabel = isFail ? 'REVIEW · WARN' : 'LOCK · PASS'
-    } else if (stage === 'tension') {
-      accentCol = '#72c8ff'
-      statusLabel = 'TENSIONING'
-    } else if (stage === 'retract' || stage === 'swap') {
-      accentCol = '#8ca6c6'
-      statusLabel = 'SWAP · BELT'
+      accentCol = '#30e6a8'
+      statusLabel = 'COMMITTED'
+    } else if (stage === 'idle') {
+      statusLabel = 'READY'
     }
 
     ctx.save()
@@ -982,8 +908,7 @@ function createFrontOledPanel(initialCode: string) {
           ? [26, 38, 32, 22]
           : [12, 14, 12, 10]
     for (let barIdx = 0; barIdx < 4; barIdx++) {
-      ctx.fillStyle =
-        barIdx < 3 && !isOfflineStage ? accentCol : 'rgba(154, 194, 236, 0.28)'
+      ctx.fillStyle = barIdx < 3 && !isOfflineStage ? accentCol : 'rgba(154, 194, 236, 0.28)'
       ctx.fillRect(
         width - 62 + barIdx * 11,
         height - 26 - barHeights[barIdx],
@@ -994,8 +919,8 @@ function createFrontOledPanel(initialCode: string) {
     texture.needsUpdate = true
   }
 
-  render('scanning', false, 66.6)
-  return { texture, render, setCode }
+  render('unconfigured', null)
+  return { texture, render }
 }
 
 function createCameraPlateTexture(): THREE.CanvasTexture {
@@ -1269,14 +1194,14 @@ function createDynamicRingBelt(outerMat: THREE.Material, sideMat: THREE.Material
  * 创建暗棚 3D 环形皮带机数字孪生引擎；在无 WebGL 的测试环境安全返回 null。
  * Args:
  *   container: 挂载 WebGL 画布的容器元素。
- *   initialSummary: 初始总览汇总数据。
+ *   initialSlots: 三个物理工位的初始配置和现场状态。
  *   callbacks: 交互、锁频与帧投影回调集合。
  * Returns:
  *   引擎控制句柄，或 WebGL 不可用时返回 null。
  */
 export function createOverviewTwinEngine(
   container: HTMLElement,
-  initialSummary: OverviewSummary,
+  initialSlots: readonly OverviewSlotMachine[],
   callbacks: OverviewTwinCallbacks,
 ): OverviewTwinEngine | null {
   // 无 WebGL 环境（如 jsdom 单测）直接降级返回 null，不触发不支持上下文警告。
@@ -1662,9 +1587,6 @@ export function createOverviewTwinEngine(
 
   interface MachineRig {
     cfg: OverviewSlotMachine
-    slotState: OverviewSlotState
-    enabled: boolean
-    index: number
     root: THREE.Group
     machineAo: THREE.Mesh
     camPlate: THREE.Mesh
@@ -1680,11 +1602,6 @@ export function createOverviewTwinEngine(
     smallRoller: THREE.Group
     largeRoller: THREE.Group
     ringBelt: ReturnType<typeof createDynamicRingBelt>
-    beltOuterMat: THREE.MeshStandardMaterial
-    beltSideMatLocal: THREE.MeshStandardMaterial
-    exitBelt: ReturnType<typeof createDynamicRingBelt>
-    exitOuterMat: THREE.MeshStandardMaterial
-    exitSideMat: THREE.MeshStandardMaterial
     beltPrint: ReturnType<typeof createPrintedBeltCanvasTexture>
     ocrHolo: ReturnType<typeof createOcrHoloTexture>
     ocrHoloMesh: THREE.Mesh
@@ -1721,32 +1638,11 @@ export function createOverviewTwinEngine(
     rippleMat: THREE.MeshBasicMaterial
     badgeLocalAnchor: THREE.Vector3
     sideCardLocalAnchor: THREE.Vector3
-    cycleTime: number
-    cycleDur: number
-    cycleCounted: boolean
-    cycleIsFail: boolean
-    firstLockPending: boolean
-    batchSwapped: boolean
-    exitSnapDone: boolean
-    batchIdx: number
-    currentBatch: OverviewBeltBatch
-    stage:
-      | 'unconfigured'
-      | 'disconnected'
-      | 'standby'
-      | 'retract'
-      | 'swap'
-      | 'tension'
-      | 'scanning'
-      | 'locked'
+    stage: MachineStageKey
     extension: number
-    travel: number
     flash: number
     rippleProg: number
     waveSurge: number
-    liveHz: number
-    displayHz: number | null
-    jumpAccum: number
     freqOp: number
     lockPop: number
     lockGleam: number
@@ -1756,7 +1652,7 @@ export function createOverviewTwinEngine(
   const machineRigs: MachineRig[] = []
 
   function applyRigVisualMode(rig: MachineRig) {
-    const isUnconfigured = rig.slotState === 'unconfigured'
+    const isUnconfigured = rig.cfg.slotState === 'unconfigured'
     rig.machineAo.visible = !isUnconfigured
     rig.camPlate.visible = !isUnconfigured
     rig.barLightDiff.visible = !isUnconfigured
@@ -1780,12 +1676,11 @@ export function createOverviewTwinEngine(
 
   function buildBeltInspectionMachine(cfg: OverviewSlotMachine, index: number) {
     const root = new THREE.Group()
-    root.position.set(cfg.posX, 0, cfg.posZ)
-    root.rotation.y = cfg.rotY
+    root.position.set(cfg.posX, 0, 0)
     scene.add(root)
 
     const tagClickable = <T extends THREE.Object3D>(mesh: T): T => {
-      mesh.userData.machineId = cfg.slotIndex
+      mesh.userData.slotIndex = cfg.slotIndex
       clickableMeshes.push(mesh)
       return mesh
     }
@@ -2071,9 +1966,8 @@ export function createOverviewTwinEngine(
     largeHit.position.set(0, ROLLER_CENTER_Y, 0)
     rightSlideGroup.add(largeHit)
 
-    // 主环形皮带与换带退场皮带。
-    const initBatch = OVERVIEW_BELT_CODE_BATCHES[index % OVERVIEW_BELT_CODE_BATCHES.length]
-    const beltPrint = createPrintedBeltCanvasTexture(initBatch)
+    // 将末条入库喷码绘制到真实工位的皮带表面。
+    const beltPrint = createPrintedBeltCanvasTexture(cfg.latest?.recognized_lines ?? [])
     const beltOuterMat = new THREE.MeshStandardMaterial({
       map: beltPrint.texture,
       roughness: 0.74,
@@ -2092,28 +1986,6 @@ export function createOverviewTwinEngine(
     const ringBelt = createDynamicRingBelt(beltOuterMat, beltSideMatLocal)
     tagClickable(ringBelt.outerMesh)
     root.add(ringBelt.group)
-
-    const exitOuterMat = new THREE.MeshStandardMaterial({
-      map: beltPrint.texture,
-      roughness: 0.74,
-      metalness: 0.1,
-      emissive: 0x14b882,
-      emissiveIntensity: 0.32,
-      transparent: true,
-      opacity: 0,
-    })
-    const exitSideMat = new THREE.MeshStandardMaterial({
-      color: 0x1d2635,
-      roughness: 0.72,
-      metalness: 0.14,
-      emissive: 0x14b882,
-      emissiveIntensity: 0.48,
-      transparent: true,
-      opacity: 0,
-    })
-    const exitBelt = createDynamicRingBelt(exitOuterMat, exitSideMat)
-    exitBelt.group.visible = false
-    root.add(exitBelt.group)
 
     // 光学相机模组：导光立柱、双拼机身、多环镜头、扫描光幕与顶部状态冠环。
     const camColumn = tagClickable(
@@ -2306,7 +2178,12 @@ export function createOverviewTwinEngine(
     root.add(scanLine)
 
     const ocrHolo = createOcrHoloTexture()
-    redrawOcrHoloTexture(ocrHolo.canvas, ocrHolo.texture, initBatch, false, true)
+    redrawOcrHoloTexture(
+      ocrHolo.canvas,
+      ocrHolo.texture,
+      cfg.latest?.recognized_lines ?? [],
+      cfg.scanning,
+    )
     const ocrHoloMat = new THREE.MeshBasicMaterial({
       map: ocrHolo.texture,
       transparent: true,
@@ -2391,7 +2268,7 @@ export function createOverviewTwinEngine(
     root.add(rippleMesh)
 
     ringBelt.update(RIGHT_ROLLER_EXTENDED_X, 1)
-    freqDisplay.renderDigits(cfg.baseHz, cfg.slotIndex === 3 ? 'locked_fail' : 'locked_pass', 0)
+    freqDisplay.renderDigits(cfg.latest?.final_frequency_hz ?? null, 'idle', 0)
 
     // 收集可切换为全息蓝图虚影态的实体网格，并为关键主体轮廓附加 CAD 工程线框。
     const skipGhostSet = new Set<THREE.Object3D>([
@@ -2413,12 +2290,7 @@ export function createOverviewTwinEngine(
     const isUnderSkippedGroup = (obj: THREE.Object3D): boolean => {
       let parent: THREE.Object3D | null = obj
       while (parent) {
-        if (
-          parent === exitBelt.group ||
-          parent === laserFan ||
-          parent === freqDisplay.group ||
-          skipGhostSet.has(parent)
-        ) {
+        if (parent === laserFan || parent === freqDisplay.group || skipGhostSet.has(parent)) {
           return true
         }
         parent = parent.parent
@@ -2469,9 +2341,6 @@ export function createOverviewTwinEngine(
 
     const rig: MachineRig = {
       cfg,
-      slotState: cfg.slotState,
-      enabled: cfg.enabled,
-      index,
       root,
       machineAo,
       camPlate,
@@ -2487,11 +2356,6 @@ export function createOverviewTwinEngine(
       smallRoller,
       largeRoller,
       ringBelt,
-      beltOuterMat,
-      beltSideMatLocal,
-      exitBelt,
-      exitOuterMat,
-      exitSideMat,
       beltPrint,
       ocrHolo,
       ocrHoloMesh,
@@ -2528,31 +2392,11 @@ export function createOverviewTwinEngine(
       rippleMat,
       badgeLocalAnchor: new THREE.Vector3(CAMERA_COLUMN_X, 2.47, 0.0),
       sideCardLocalAnchor: new THREE.Vector3(0.94, 1.48, 0.08),
-      cycleTime: cfg.phaseOffset,
-      cycleDur: 8.2 + index * 0.3,
-      cycleCounted: false,
-      cycleIsFail: cfg.slotIndex === 3,
-      firstLockPending: cfg.slotIndex === 1,
-      batchSwapped: false,
-      exitSnapDone: false,
-      batchIdx: index % OVERVIEW_BELT_CODE_BATCHES.length,
-      currentBatch: initBatch,
-      stage:
-        cfg.slotState === 'unconfigured'
-          ? 'unconfigured'
-          : cfg.slotState === 'disconnected'
-            ? 'disconnected'
-            : cfg.slotState === 'disabled'
-              ? 'standby'
-              : 'scanning',
+      stage: 'idle',
       extension: 1,
-      travel: 0,
       flash: 0,
       rippleProg: 1,
       waveSurge: 0,
-      liveHz: cfg.baseHz,
-      displayHz: cfg.baseHz,
-      jumpAccum: 0,
       freqOp: cfg.slotState === 'running' ? 1 : 0,
       lockPop: 0,
       lockGleam: 0,
@@ -2563,8 +2407,6 @@ export function createOverviewTwinEngine(
     machineRigs.push(rig)
   }
 
-  const initialSlots =
-    initialSummary.machines.length === 3 ? initialSummary.machines : OVERVIEW_DEFAULT_SLOTS
   initialSlots.forEach((slotCfg, idx) => buildBeltInspectionMachine(slotCfg, idx))
 
   // 锁频飞升数据光子池。
@@ -2578,24 +2420,21 @@ export function createOverviewTwinEngine(
     tailGeo: THREE.BufferGeometry
     tailMat: THREE.LineBasicMaterial
     progress: number
-    isFail: boolean
   }
   const activePhotons: ActivePhoton[] = []
 
-  function spawnDataPhoton(rig: MachineRig, isFail: boolean) {
+  function spawnDataPhoton(rig: MachineRig) {
     const start = new THREE.Vector3(CAMERA_COLUMN_X, 2.02, 0.05)
     rig.root.localToWorld(start)
 
-    const end = isFail
-      ? new THREE.Vector3(3.15 + (Math.random() - 0.5) * 0.8, 4.15, -1.5)
-      : new THREE.Vector3((Math.random() - 0.5) * 1.4, 4.15, -1.5)
+    const end = new THREE.Vector3(rig.cfg.posX * 0.42, 4.15, -1.5)
     const ctrl = new THREE.Vector3(
       (start.x + end.x) * 0.5,
       Math.max(start.y, end.y) + 0.45,
       (start.z + end.z) * 0.5 - 0.6,
     )
 
-    const colorHex = isFail ? 0xffaa3b : 0x24e6a4
+    const colorHex = 0x63f4ce
     const headMat = new THREE.MeshBasicMaterial({
       color: colorHex,
       transparent: true,
@@ -2627,7 +2466,6 @@ export function createOverviewTwinEngine(
       tailGeo,
       tailMat,
       progress: 0,
-      isFail,
     })
   }
 
@@ -2647,9 +2485,8 @@ export function createOverviewTwinEngine(
   }
 
   // 相机轨道状态与交互状态。
-  let currentSummary = initialSummary
-  let selectedMachineId: number | null = null
-  let hoveredMachineId: number | null = null
+  let selectedSlot: number | null = null
+  let hoveredSlot: number | null = null
   let touring = false
   let tourStartMs = performance.now()
   let horizonSurge = 0
@@ -2679,14 +2516,14 @@ export function createOverviewTwinEngine(
     lastY: 0,
   }
 
-  function applyCameraPreset(machineId: number | null) {
-    if (machineId === null) {
+  function applyCameraPreset(slotIndex: number | null) {
+    if (slotIndex === null) {
       camCtrl.targetLook.set(0.54, 2.54, 0.0)
       camCtrl.targetRadius = getOverviewRadius()
       camCtrl.targetTheta = 0.0
       camCtrl.targetPhi = 1.28
     } else {
-      const targetCfg = OVERVIEW_DEFAULT_SLOTS.find((item) => item.slotIndex === machineId)
+      const targetCfg = initialSlots.find((item) => item.slotIndex === slotIndex)
       if (!targetCfg) return
       camCtrl.targetLook.set(targetCfg.posX + 0.36, 2.38, 0.0)
       camCtrl.targetRadius = 6.42
@@ -2712,7 +2549,7 @@ export function createOverviewTwinEngine(
     pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1
     raycaster.setFromCamera(pointerNdc, camera)
     const hits = raycaster.intersectObjects(clickableMeshes, false)
-    return hits.length > 0 ? (hits[0].object.userData.machineId as number) : null
+    return hits.length > 0 ? (hits[0].object.userData.slotIndex as number) : null
   }
 
   const handlePointerDown = (event: PointerEvent) => {
@@ -2744,8 +2581,8 @@ export function createOverviewTwinEngine(
       event.clientY <= rect.bottom
     ) {
       const hitId = hitTestMachine(event.clientX, event.clientY)
-      if (hitId !== hoveredMachineId) {
-        hoveredMachineId = hitId
+      if (hitId !== hoveredSlot) {
+        hoveredSlot = hitId
         callbacks.onHoverMachine(hitId)
       }
       container.style.cursor = hitId ? 'pointer' : 'grab'
@@ -2766,8 +2603,8 @@ export function createOverviewTwinEngine(
       const hitId = hitTestMachine(event.clientX, event.clientY)
       stopTourIfManual()
       if (hitId !== null) {
-        callbacks.onSelectMachine(selectedMachineId === hitId ? null : hitId)
-      } else if (selectedMachineId !== null) {
+        callbacks.onSelectMachine(selectedSlot === hitId ? null : hitId)
+      } else if (selectedSlot !== null) {
         callbacks.onSelectMachine(null)
       }
     }
@@ -2786,20 +2623,11 @@ export function createOverviewTwinEngine(
     callbacks.onSelectMachine(null)
   }
 
-  const handleVisibilityChange = () => {
-    if (disposed || paused) return
-    if (!document.hidden && !rafId) {
-      lastMs = performance.now()
-      rafId = requestAnimationFrame(animate)
-    }
-  }
-
   container.addEventListener('pointerdown', handlePointerDown)
   container.addEventListener('wheel', handleWheel, { passive: false })
   container.addEventListener('dblclick', handleDoubleClick)
   window.addEventListener('pointermove', handlePointerMove)
   window.addEventListener('pointerup', handlePointerUp)
-  document.addEventListener('visibilitychange', handleVisibilityChange)
 
   // 逐帧步进相机、暗棚氛围、三台机台（区分运行态与停机待机态）及 2D 锚点投影。
   const tmpWorld = new THREE.Vector3()
@@ -2824,17 +2652,16 @@ export function createOverviewTwinEngine(
     let tourProgress = 0
     if (touring) {
       const elapsed = nowMs - tourStartMs
-      tourProgress = Math.min(1, elapsed / TOUR_DURATION_MS)
+      tourProgress = Math.min(1, elapsed / tourDurationMs)
       camCtrl.targetTheta += 0.0018
-      if (elapsed >= TOUR_DURATION_MS) {
+      if (elapsed >= tourDurationMs) {
         tourStartMs = nowMs
-        const configuredSlots = machineRigs
-          .filter((rig) => rig.slotState !== 'unconfigured')
-          .map((rig) => rig.cfg.slotIndex)
-        const order: (number | null)[] =
-          configuredSlots.length > 0 ? [null, ...configuredSlots] : [null]
-        const nextScope = order[(order.indexOf(selectedMachineId) + 1) % order.length]
-        callbacks.onSelectMachine(nextScope)
+        callbacks.onSelectMachine(
+          nextTourSlot(
+            machineRigs.map((rig) => rig.cfg),
+            selectedSlot,
+          ),
+        )
       }
     }
 
@@ -2898,7 +2725,7 @@ export function createOverviewTwinEngine(
       const photon = activePhotons[idx]
       photon.progress += deltaSec * 1.32
       if (photon.progress >= 1) {
-        callbacks.onPhotonArrived(photon.isFail)
+        callbacks.onPhotonArrived()
         scene.remove(photon.head)
         scene.remove(photon.tail)
         photon.head.geometry.dispose()
@@ -2930,17 +2757,14 @@ export function createOverviewTwinEngine(
     const overlayMachines: MachineOverlayFrame[] = []
 
     machineRigs.forEach((rig, idx) => {
-      const mStat = currentSummary.machines[idx]
-      const judged = mStat ? mStat.passedBeltCount + mStat.failedBeltCount : 100
-      const failProb = mStat && judged > 0 ? mStat.failedBeltCount / judged : 0.14
-      const isSel = selectedMachineId === rig.cfg.slotIndex
-      const isDim = selectedMachineId !== null && !isSel
-      const isHov = hoveredMachineId === rig.cfg.slotIndex
+      const isSel = selectedSlot === rig.cfg.slotIndex
+      const isDim = selectedSlot !== null && !isSel
+      const isHov = hoveredSlot === rig.cfg.slotIndex
 
-      if (rig.slotState !== 'running') {
+      if (rig.cfg.slotState !== 'running') {
         // 非运行态：区分为「未配置空工位全息虚影」、「相机未连接静止态」与「已停用待机态」。
-        const isUnconfigured = rig.slotState === 'unconfigured'
-        const isDisconnected = rig.slotState === 'disconnected'
+        const isUnconfigured = rig.cfg.slotState === 'unconfigured'
+        const isDisconnected = rig.cfg.slotState === 'disconnected'
         const inactiveStage = isUnconfigured
           ? 'unconfigured'
           : isDisconnected
@@ -2950,9 +2774,6 @@ export function createOverviewTwinEngine(
         rig.extension += (1.0 - rig.extension) * Math.min(1, deltaSec * 6)
         rig.ringBelt.group.position.set(0, 0, 0)
         rig.ringBelt.group.rotation.set(0, 0, 0)
-        rig.beltOuterMat.opacity = 1
-        rig.beltSideMatLocal.opacity = 1
-        rig.exitBelt.group.visible = false
 
         const rightX =
           RIGHT_ROLLER_RETRACTED_X +
@@ -2967,7 +2788,7 @@ export function createOverviewTwinEngine(
 
         const mutedHex = isUnconfigured ? 0x52a8eb : 0x4e637d
         const holoPulse = 0.78 + 0.22 * Math.sin(elapsedSec * 1.7 + idx)
-        rig.frontOled.render(inactiveStage, false, null)
+        rig.frontOled.render(inactiveStage, rig.cfg.latest?.final_frequency_hz ?? null)
         rig.encoderGlowMat.color.setHex(mutedHex)
         rig.encoderGlowMat.opacity = isUnconfigured ? 0.24 * holoPulse : 0.16
         rig.tensionGaugeMat.color.setHex(mutedHex)
@@ -2982,9 +2803,7 @@ export function createOverviewTwinEngine(
         rig.scanLineMat.opacity = 0
         rig.ocrHoloMat.opacity += (0 - rig.ocrHoloMat.opacity) * Math.min(1, deltaSec * 8)
         rig.ringLightMat.color.setHex(mutedHex)
-        rig.camLedMat.color.setHex(
-          isUnconfigured ? 0x5ba8e6 : isDisconnected ? 0xe09634 : 0x5d718c,
-        )
+        rig.camLedMat.color.setHex(isUnconfigured ? 0x5ba8e6 : isDisconnected ? 0xe09634 : 0x5d718c)
         rig.barLightDiffMat.color.setHex(isUnconfigured ? 0x3b6d9e : 0x52657c)
         rig.ledMat.color.setHex(mutedHex)
         rig.ledMat.emissive.setHex(isUnconfigured ? 0x2064a6 : 0x28364a)
@@ -3012,13 +2831,9 @@ export function createOverviewTwinEngine(
         const badgePos = projectLocalToScreen(rig, rig.badgeLocalAnchor, rect)
         const sidePos = projectLocalToScreen(rig, rig.sideCardLocalAnchor, rect)
         overlayMachines.push({
-          machineId: rig.cfg.slotIndex,
-          slotState: rig.slotState,
-          enabled: rig.enabled,
+          slotIndex: rig.cfg.slotIndex,
           stageKey,
-          stageLabel: STAGE_LABEL_MAP[stageKey],
           progress: 0,
-          liveHz: rig.liveHz,
           badgeX: badgePos.x,
           badgeY: badgePos.y,
           badgeVisible: badgePos.visible,
@@ -3029,162 +2844,24 @@ export function createOverviewTwinEngine(
         return
       }
 
-      // 运行态：推进五拍闭环（松带 -> 换带 -> 张紧 -> 采图 -> 锁频判定）。
-      rig.cycleTime += deltaSec
-      if (rig.cycleTime >= rig.cycleDur) {
-        rig.cycleTime -= rig.cycleDur
-        rig.cycleCounted = false
-        rig.batchSwapped = false
-        rig.exitSnapDone = false
-      }
-
-      const cycleProg = rig.cycleTime / rig.cycleDur
+      // 只有现场采图或测频时滚带扫描，入库闪光只响应页面传入的提交事件。
+      const isScanning = rig.cfg.scanning
       const prevStage = rig.stage
-      let beltVel = 0
-      let isScanning = false
-      let holoTargetOp = 0
-      let freqTargetOp = 0
-      let freqMode: 'scanning' | 'locked_pass' | 'locked_fail' = 'scanning'
-
-      rig.ringBelt.group.position.set(0, 0, 0)
-      rig.ringBelt.group.rotation.set(0, 0, 0)
-      rig.beltOuterMat.opacity = 1
-      rig.beltSideMatLocal.opacity = 1
-      rig.exitBelt.group.visible = false
-
-      if (cycleProg < 0.07) {
-        rig.stage = 'retract'
-        const u = cycleProg / 0.07
-        rig.extension = 1.0 - 0.92 * easeInOutCubic(u)
-        rig.leadScrew.rotation.x -= deltaSec * 15
-        freqTargetOp = Math.max(0, 1 - u * 1.8)
-        freqMode = rig.cycleIsFail ? 'locked_fail' : 'locked_pass'
-      } else if (cycleProg < 0.24) {
-        rig.stage = 'swap'
-        rig.extension = 0.08
-        const swapU = (cycleProg - 0.07) / 0.17
-
-        if (!rig.exitSnapDone) {
-          rig.exitSnapDone = true
-          const retractRightX =
-            RIGHT_ROLLER_RETRACTED_X + (RIGHT_ROLLER_EXTENDED_X - RIGHT_ROLLER_RETRACTED_X) * 0.08
-          rig.exitBelt.update(retractRightX, 0.08)
-          const exitGlowHex = rig.cycleIsFail ? 0xf4a13c : 0x1ee0a0
-          rig.exitOuterMat.emissive.setHex(exitGlowHex)
-          rig.exitSideMat.emissive.setHex(exitGlowHex)
-        }
-
-        if (swapU < 0.72) {
-          const outU = swapU / 0.72
-          const easeOut = easeOutCubic(outU)
-          const fadeOut = Math.max(0, 1 - easeInQuad(outU))
-          const dirX = rig.cycleIsFail ? 0.34 : -0.3
-          rig.exitBelt.group.visible = true
-          rig.exitBelt.group.position.set(dirX * easeOut, -0.34 * easeInQuad(outU), 0.74 * easeOut)
-          rig.exitBelt.group.rotation.x = 0.24 * easeOut
-          rig.exitBelt.group.rotation.z = (rig.cycleIsFail ? -0.14 : 0.14) * easeOut
-          rig.exitOuterMat.opacity = fadeOut
-          rig.exitSideMat.opacity = fadeOut
-        }
-
-        if (swapU >= 0.22) {
-          if (!rig.batchSwapped) {
-            rig.batchSwapped = true
-            rig.batchIdx = (rig.batchIdx + 1) % OVERVIEW_BELT_CODE_BATCHES.length
-            rig.currentBatch = OVERVIEW_BELT_CODE_BATCHES[rig.batchIdx]
-            redrawBeltPrintTexture(rig.beltPrint.canvas, rig.beltPrint.texture, rig.currentBatch)
-            rig.holoDirty = true
-          }
-          const inU = Math.min(1, (swapU - 0.22) / 0.78)
-          const land = 1 - easeOutCubic(inU)
-          rig.ringBelt.group.position.set(0, 0.28 * land, 0.68 * land)
-          rig.ringBelt.group.rotation.x = -0.16 * land
-          const inOp = Math.min(1, inU * 1.45)
-          rig.beltOuterMat.opacity = inOp
-          rig.beltSideMatLocal.opacity = inOp
-        } else {
-          rig.beltOuterMat.opacity = 0
-          rig.beltSideMatLocal.opacity = 0
-        }
-        freqTargetOp = 0
-      } else if (cycleProg < 0.32) {
-        rig.stage = 'tension'
-        const u = (cycleProg - 0.24) / 0.08
-        rig.extension = 0.08 + 0.92 * easeInOutCubic(u)
-        rig.leadScrew.rotation.x += deltaSec * 16
-        freqTargetOp = u > 0.55 ? ((u - 0.55) / 0.45) * 0.55 : 0
-        rig.displayHz = null
-        freqMode = 'scanning'
-      } else if (cycleProg < 0.8) {
-        rig.stage = 'scanning'
-        rig.extension = 1.0
-        const scanU = (cycleProg - 0.32) / 0.48
-        const ramp = Math.min(1, scanU * 5.5) * Math.min(1, (1 - scanU) * 6.5)
-        beltVel = rig.cfg.beltSpeed * 1.18 * (0.35 + 0.65 * ramp)
-        isScanning = true
-        holoTargetOp = scanU > 0.2 ? 0.74 : 0.16
-        freqTargetOp = 0.94
-        freqMode = 'scanning'
-
-        rig.jumpAccum += deltaSec
-        if (rig.jumpAccum >= 0.075 || rig.displayHz === null) {
-          rig.jumpAccum = 0
-          const spread = (1 - scanU * 0.78) * 5.6 + 0.45
-          const swing = (Math.random() * 2 - 1) * spread
-          rig.displayHz = Math.max(58.0, Math.min(76.0, rig.cfg.baseHz + swing))
-        }
-      } else {
-        rig.stage = 'locked'
-        rig.extension = 1.0
-        holoTargetOp = 0.96
-        freqTargetOp = 1.0
-
-        if (!rig.cycleCounted) {
-          rig.cycleCounted = true
-          if (rig.firstLockPending) {
-            rig.firstLockPending = false
-            rig.cycleIsFail = false
-            rig.liveHz = 66.6
-          } else {
-            rig.cycleIsFail = Math.random() < failProb
-            if (rig.cycleIsFail) {
-              const isHigh = Math.random() > 0.72
-              rig.liveHz = isHigh
-                ? Number((70.8 + Math.random() * 2.8).toFixed(1))
-                : Number((60.4 + Math.random() * 2.8).toFixed(1))
-            } else {
-              rig.liveHz = Number((rig.cfg.baseHz + (Math.random() - 0.5) * 1.2).toFixed(1))
-            }
-          }
-          rig.displayHz = rig.liveHz
-          rig.flash = 1.0
-          rig.rippleProg = 0
-          rig.crownBurstProg = 0
-          rig.waveSurge = 1.0
-          rig.lockPop = 1.0
-          rig.lockGleam = 1.0
-          rig.holoDirty = true
-          horizonSurge = 1.0
-
-          spawnDataPhoton(rig, rig.cycleIsFail)
-          callbacks.onCycleLocked({
-            machineId: rig.cfg.slotIndex,
-            isFail: rig.cycleIsFail,
-            frequencyHz: rig.liveHz,
-          })
-        }
-        freqMode = rig.cycleIsFail ? 'locked_fail' : 'locked_pass'
-      }
-
-      if (prevStage !== rig.stage) rig.holoDirty = true
-      if (rig.holoDirty) {
+      rig.stage = isScanning ? 'scanning' : rig.flash > 0.12 ? 'locked' : 'idle'
+      const targetExtension = rig.cfg.extended ? 1 : 0.4
+      const movement = (targetExtension - rig.extension) * Math.min(1, deltaSec * 7)
+      rig.extension += movement
+      rig.leadScrew.rotation.x += movement * 12
+      const beltVel = isScanning ? 1.18 : 0
+      const holoTargetOp = isScanning ? 0.76 : 0.92
+      const freqTargetOp = 0.96
+      if (rig.holoDirty || prevStage !== rig.stage) {
         rig.holoDirty = false
         redrawOcrHoloTexture(
           rig.ocrHolo.canvas,
           rig.ocrHolo.texture,
-          rig.currentBatch,
-          rig.stage === 'locked' && rig.cycleIsFail,
-          rig.stage === 'scanning',
+          rig.cfg.latest?.recognized_lines ?? [],
+          isScanning,
         )
       }
 
@@ -3194,7 +2871,6 @@ export function createOverviewTwinEngine(
       rig.rightSlideGroup.position.x = rightX
 
       const travelDelta = beltVel * deltaSec
-      rig.travel += travelDelta
       rig.smallRoller.rotation.z -= travelDelta / SMALL_ROLLER_RADIUS
       rig.largeRoller.rotation.z -= travelDelta / LARGE_ROLLER_RADIUS
       rig.beltPrint.texture.offset.x -= travelDelta / BELT_REPEAT_WORLD_LEN
@@ -3227,15 +2903,15 @@ export function createOverviewTwinEngine(
       rig.lockGleam = Math.max(0, rig.lockGleam - deltaSec * 2.1)
       if (rig.rippleProg < 1) rig.rippleProg = Math.min(1, rig.rippleProg + deltaSec * 1.35)
 
-      const lockedHex = rig.cycleIsFail ? 0xffa63d : 0x26e8a6
+      const lockedHex = 0x54efbd
       const activeHex = rig.stage === 'locked' || rig.flash > 0.12 ? lockedHex : 0x5ec6f8
 
-      rig.frontOled.render(rig.stage, rig.cycleIsFail, rig.displayHz)
+      rig.frontOled.render(rig.stage, rig.cfg.latest?.final_frequency_hz ?? null)
       rig.encoderGlowMat.color.setHex(activeHex)
       rig.encoderGlowMat.opacity =
         (isScanning ? 0.88 : rig.stage === 'locked' ? 0.82 : 0.34) + rig.flash * 0.18
-      rig.tensionGaugeMat.color.setHex(rig.stage === 'tension' ? 0x56d4ff : activeHex)
-      rig.tensionGaugeMat.opacity = rig.stage === 'tension' || isScanning ? 0.92 : 0.45
+      rig.tensionGaugeMat.color.setHex(activeHex)
+      rig.tensionGaugeMat.opacity = isScanning ? 0.92 : 0.45
       rig.limitLedMat.color.setHex(rig.extension > 0.94 ? 0x30e6a8 : 0x5a7392)
       rig.camSideLightMat.color.setHex(activeHex)
       rig.camSideLightMat.opacity =
@@ -3247,31 +2923,27 @@ export function createOverviewTwinEngine(
       rig.colPulseBead.position.y = 0.66 + beadProg * 1.44
       rig.colPulseBeadMat.opacity = (isScanning ? 0.95 : 0.22) * Math.sin(beadProg * Math.PI)
 
-      const fanTargetOp = isScanning
-        ? 0.42
-        : rig.stage === 'locked'
-          ? 0.34 + rig.flash * 0.32
-          : 0.02
+      const fanTargetOp = isScanning ? 0.42 : rig.stage === 'locked' ? 0.34 + rig.flash * 0.32 : 0
       rig.laserFanMat.color.setHex(activeHex)
       rig.laserFanMat.opacity += (fanTargetOp - rig.laserFanMat.opacity) * Math.min(1, deltaSec * 9)
       rig.scanLineMat.color.setHex(activeHex)
-      rig.scanLineMat.opacity = isScanning || rig.stage === 'locked' ? 0.92 : 0.08
+      rig.scanLineMat.opacity = isScanning ? 0.92 : 0
       rig.ringLightMat.color.setHex(activeHex)
       rig.camLedMat.color.setHex(
         isScanning ? 0x45e8a6 : rig.stage === 'locked' ? lockedHex : 0x7a92aa,
       )
       rig.barLightDiffMat.color.setHex(isScanning ? 0xe6f8ff : 0x8ea4ba)
 
-      rig.ledMat.color.setHex(activeHex)
-      rig.ledMat.emissive.setHex(activeHex)
+      rig.ledMat.color.set(rig.cfg.color)
+      rig.ledMat.emissive.set(rig.cfg.color)
       rig.ledMat.emissiveIntensity = (isScanning ? 1.25 : 0.72) + rig.flash * 1.45
 
       rig.pedOuter.rotation.z = elapsedSec * (0.1 + idx * 0.015)
       rig.pedInner.rotation.z = -elapsedSec * (0.16 + idx * 0.02)
       const pedBaseOp = isSel ? 0.78 : isHov ? 0.52 : 0.36
-      rig.pedOuterMat.color.setHex(rig.flash > 0.15 ? lockedHex : 0x62c6f7)
+      rig.pedOuterMat.color.set(rig.flash > 0.15 ? lockedHex : rig.cfg.color)
       rig.pedOuterMat.opacity = pedBaseOp + rig.flash * 0.35
-      rig.pedInnerMat.color.setHex(rig.flash > 0.15 ? lockedHex : 0x42e4b4)
+      rig.pedInnerMat.color.set(rig.flash > 0.15 ? lockedHex : rig.cfg.color)
       rig.pedInnerMat.opacity = pedBaseOp * 0.85 + rig.flash * 0.4
 
       rig.crownOuterAngle +=
@@ -3307,32 +2979,32 @@ export function createOverviewTwinEngine(
       }
 
       rig.freqOp += (freqTargetOp - rig.freqOp) * Math.min(1, deltaSec * 8.5)
-      rig.freqDisplay.renderDigits(rig.displayHz, freqMode, rig.lockGleam)
+      rig.freqDisplay.renderDigits(
+        rig.cfg.latest?.final_frequency_hz ?? null,
+        rig.stage,
+        rig.lockGleam,
+      )
       rig.freqDisplay.setOpacity(rig.freqOp * (isDim ? 0.36 : 1.0))
 
       const popScale = 1 + Math.sin(rig.lockPop * Math.PI) * 0.14
       rig.freqDisplay.group.scale.setScalar(popScale)
       rig.freqDisplay.group.position.y = 1.78 + Math.sin(elapsedSec * 1.6 + idx) * 0.012
 
-      const waveHex =
-        freqMode === 'locked_fail' ? 0xf4a13c : freqMode === 'locked_pass' ? 0x22dc9e : 0x62d6ff
+      const waveHex = activeHex
       const mainPos = rig.freqDisplay.waveGeoMain.attributes.position as THREE.BufferAttribute
       const echoPos = rig.freqDisplay.waveGeoEcho.attributes.position as THREE.BufferAttribute
       const waveAmp =
         (isScanning ? 0.072 : rig.stage === 'locked' ? 0.022 : 0.01) + rig.waveSurge * 0.055
-      const freqRate = freqMode === 'locked_fail' ? 8.8 : isScanning ? 9.5 : 4.2
+      const freqRate = isScanning ? 9.5 : 4.2
       for (let ptIdx = 0; ptIdx < mainPos.count; ptIdx++) {
         const u = ptIdx / (mainPos.count - 1)
         const env = Math.sin(u * Math.PI)
         const xLoc = (u - 0.5) * 1.06
-        const jitter =
-          freqMode === 'locked_fail' ? Math.sin(u * Math.PI * 15 + elapsedSec * 16) * 0.016 : 0
         const y1 =
           (Math.sin(u * Math.PI * 6 - elapsedSec * (freqRate + idx * 0.5)) +
             Math.sin(u * Math.PI * 11 + elapsedSec * 7.2) * 0.25) *
-            waveAmp *
-            env +
-          jitter * env
+          waveAmp *
+          env
         const y2 =
           Math.sin(u * Math.PI * 6 - elapsedSec * (freqRate + idx * 0.5) - 0.85) *
           waveAmp *
@@ -3355,24 +3027,19 @@ export function createOverviewTwinEngine(
         const easeR = 1 - Math.pow(1 - rig.rippleProg, 3)
         const sc = 0.72 + easeR * 0.78
         rig.rippleMesh.scale.set(1.16 * sc, 0.56 * sc, 1)
-        rig.rippleMat.color.setHex(rig.cycleIsFail ? 0xe88b1e : 0x16c88a)
+        rig.rippleMat.color.setHex(lockedHex)
         rig.rippleMat.opacity = Math.pow(1 - rig.rippleProg, 1.8) * 0.54
       } else {
         rig.rippleMat.opacity = 0
       }
 
-      const stageKey: MachineStageKey =
-        rig.stage === 'locked' ? (rig.cycleIsFail ? 'locked_fail' : 'locked_pass') : rig.stage
+      const stageKey = rig.stage
       const badgePos = projectLocalToScreen(rig, rig.badgeLocalAnchor, rect)
       const sidePos = projectLocalToScreen(rig, rig.sideCardLocalAnchor, rect)
       overlayMachines.push({
-        machineId: rig.cfg.slotIndex,
-        slotState: rig.slotState,
-        enabled: true,
+        slotIndex: rig.cfg.slotIndex,
         stageKey,
-        stageLabel: STAGE_LABEL_MAP[stageKey],
-        progress: Math.max(0.02, Math.min(1, cycleProg)),
-        liveHz: rig.liveHz,
+        progress: rig.stage === 'locked' ? 1 : isScanning ? rig.extension : 0,
         badgeX: badgePos.x,
         badgeY: badgePos.y,
         badgeVisible: badgePos.visible,
@@ -3405,7 +3072,7 @@ export function createOverviewTwinEngine(
     camera.aspect = width / height
     camera.updateProjectionMatrix()
     renderer.setSize(width, height)
-    if (selectedMachineId === null) {
+    if (selectedSlot === null) {
       camCtrl.targetRadius = getOverviewRadius()
     }
   }
@@ -3438,7 +3105,6 @@ export function createOverviewTwinEngine(
     container.removeEventListener('dblclick', handleDoubleClick)
     window.removeEventListener('pointermove', handlePointerMove)
     window.removeEventListener('pointerup', handlePointerUp)
-    document.removeEventListener('visibilitychange', handleVisibilityChange)
 
     const disposedGeos = new Set<THREE.BufferGeometry>()
     const disposedMats = new Set<THREE.Material>()
@@ -3495,30 +3161,46 @@ export function createOverviewTwinEngine(
   rafId = requestAnimationFrame(animate)
 
   return {
-    setSelectedMachine(machineId) {
-      selectedMachineId = machineId
-      applyCameraPreset(machineId)
+    setSelectedMachine(slotIndex) {
+      selectedSlot = slotIndex
+      applyCameraPreset(slotIndex)
     },
-    setHoveredMachine(machineId) {
-      hoveredMachineId = machineId
+    setHoveredMachine(slotIndex) {
+      hoveredSlot = slotIndex
     },
     setTouring(active) {
       touring = active
       tourStartMs = performance.now()
     },
     syncSlots(slots) {
-      slots.forEach((slot) => {
-        const rig = machineRigs.find((item) => item.cfg.slotIndex === slot.slotIndex)
-        if (!rig) return
+      for (const slot of slots) {
+        const rig = machineRigs[slot.slotIndex - 1]
+        const previous = rig.cfg
         rig.cfg = slot
-        rig.slotState = slot.slotState
-        rig.enabled = slot.enabled
-        rig.frontOled.setCode(slot.slotCode)
-        applyRigVisualMode(rig)
-      })
+        if (previous.slotState !== slot.slotState) applyRigVisualMode(rig)
+        if (previous.machineId !== slot.machineId || slot.slotState !== 'running') {
+          rig.flash = rig.lockGleam = rig.lockPop = rig.waveSurge = 0
+          rig.rippleProg = rig.crownBurstProg = 1
+        }
+        if (
+          previous.latest?.recognized_lines.join(' ') !== slot.latest?.recognized_lines.join(' ')
+        ) {
+          redrawBeltPrintTexture(
+            rig.beltPrint.canvas,
+            rig.beltPrint.texture,
+            slot.latest?.recognized_lines ?? [],
+          )
+          rig.holoDirty = true
+        }
+      }
     },
-    updateSummary(summary) {
-      currentSummary = summary
+    showCommit(slotIndex) {
+      const rig = machineRigs[slotIndex - 1]
+      if (paused || rig.cfg.slotState !== 'running') return
+      rig.flash = rig.waveSurge = rig.lockPop = rig.lockGleam = 1
+      rig.rippleProg = rig.crownBurstProg = 0
+      horizonSurge = 1
+      spawnDataPhoton(rig)
     },
     resize,
     pause,

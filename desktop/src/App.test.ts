@@ -12,6 +12,7 @@ import MachinesView from './views/MachinesView.vue'
 import CameraDebugView from './views/CameraDebugView.vue'
 import ConfigurationView from './views/ConfigurationView.vue'
 import OverviewView from './views/OverviewView.vue'
+import { overviewFixture } from './testOverview'
 import {
   applySnapshot,
   connectRuntime,
@@ -165,6 +166,7 @@ beforeEach(() => {
     }
     const responses: Record<string, unknown> = {
       '/api/v1/state': snapshot,
+      '/api/v1/overview': overviewFixture('today', true),
       '/api/v1/records/summary': { recognition_count: 0, pending_review_count: 0 },
       '/api/v1/records/machines': { machines: [] },
       '/api/v1/records': {
