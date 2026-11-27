@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import shutil
 import threading
 import time
 from pathlib import Path
@@ -15,6 +14,7 @@ import httpx
 import numpy as np
 import pytest
 import pytest_asyncio
+import yaml
 
 from src.api import camera_debug_routes
 from src.api.app import create_app
@@ -105,15 +105,18 @@ async def camera_api(tmp_path, monkeypatch):
     Returns:
         pytest 从 yield 处取得请求客户端、相机状态、预览地址和样本目录。
     """
-    # 在临时目录准备一份配置。
+    # 在临时配置中固定模拟相机的画面尺寸。
     configuration = tmp_path / "config"
     configuration.mkdir()
-    shutil.copy(Path(__file__).resolve().parents[1] / "config/config.yaml", configuration)
+    source_path = Path(__file__).resolve().parents[1] / "config/config.yaml"
+    document = yaml.safe_load(source_path.read_text(encoding="utf-8"))
+    document["frequency"].update(camera_width=1920, camera_height=1080)
+    (configuration / "config.yaml").write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
 
     # 用测试令牌启动本机 API。
     token = "t" * 32
     application = create_app(configuration, token)
-    source = SimpleNamespace(opened=0, released=0, frame=make_screen(640, 480), gate=None)
+    source = SimpleNamespace(opened=0, released=0, frame=make_screen(1920, 1080), gate=None)
 
     def open_camera(index, backend):
         # 需要测试同时打开相机的情况时，在这里等测试放行。
@@ -178,7 +181,7 @@ async def camera_api(tmp_path, monkeypatch):
             client=client,
             source=source,
             path=f"camera-debug/sessions/{uuid4()}",
-            settings={"binding": "usb:one", "size": [640, 480], "exposure": -6},
+            settings={"binding": "usb:one", "size": [1920, 1080], "exposure": -6},
             directory=tmp_path / "camera_debug/frequency_samples",
         )
 
@@ -194,7 +197,7 @@ async def test_camera_api_preview_metrics_and_lossless_capture(camera_api):
     # 读取页面首次打开时需要的相机列表和配置。
     catalog = (await client.get("camera-debug/devices")).json()["data"]
     assert [device["machine_name"] for device in catalog["devices"]] == ["一号机", None]
-    assert catalog["configured_size"] == [640, 480]
+    assert catalog["configured_size"] == [1920, 1080]
     assert (await client.get("camera-debug/directory")).json()["data"]["directory"] == str(camera_api.directory)
 
     # 不支持的分辨率应在打开相机前报错。
@@ -202,7 +205,7 @@ async def test_camera_api_preview_metrics_and_lossless_capture(camera_api):
     assert invalid.status_code == 400 and camera_api.source.opened == 0
 
     opened = await client.put(path, json=camera_api.settings)
-    assert opened.json()["data"] == {"width": 640, "height": 480, "binding": "usb:one"}
+    assert opened.json()["data"] == {"width": 1920, "height": 1080, "binding": "usb:one"}
 
     # 只在网址里放令牌不能读取图片。
     denied = await client.post(path + "/frame?token=" + "t" * 32, json={}, headers={"Authorization": ""})
@@ -215,7 +218,7 @@ async def test_camera_api_preview_metrics_and_lossless_capture(camera_api):
     assert response.headers["content-type"] == "image/jpeg"
     assert "X-Camera-State" in response.headers["Access-Control-Expose-Headers"]
     assert state["exposure"] == state["readback"] == -6
-    assert cv2.imdecode(np.frombuffer(response.content, np.uint8), cv2.IMREAD_COLOR).shape == (480, 640, 3)
+    assert cv2.imdecode(np.frombuffer(response.content, np.uint8), cv2.IMREAD_COLOR).shape == (1080, 1920, 3)
 
     # 对照原图逐个像素检查选区截图和全图截图。
     for region, expected in [(roi, camera_api.source.frame[20:25, 10:18]), (None, camera_api.source.frame)]:
@@ -225,7 +228,7 @@ async def test_camera_api_preview_metrics_and_lossless_capture(camera_api):
         assert np.array_equal(cv2.imread(str(filename)), expected)
 
     # 提交越界或空的选框，检查截图和连拍入口都会拒绝。
-    assert (await client.post(path + "/snapshot", json={"roi": [0, 0, 641, 1]})).status_code == 400
+    assert (await client.post(path + "/snapshot", json={"roi": [0, 0, 1921, 1]})).status_code == 400
     assert (await client.post(path + "/burst", json={"roi": [0, 0, 0, 1]})).status_code == 400
 
     # 只有整数曝光值可以传给相机。
@@ -277,10 +280,10 @@ async def test_debug_exposure_clamp_keeps_frames_on_adjustment_and_reopen(camera
 
 @pytest.mark.asyncio
 async def test_debug_rejects_fallback_resolution_before_showing_preview(camera_api):
-    """请求 720p 却只得到 480p 时，页面应看到两个尺寸。"""
+    """请求 720p 却只得到 1080p 时，页面应看到两个尺寸。"""
     client, path = camera_api.client, camera_api.path
     rejected = await client.put(path, json=camera_api.settings | {"size": [1280, 720]})
-    assert rejected.status_code == 409 and "1280×720，首帧实际为 640×480" in rejected.json()["message"]
+    assert rejected.status_code == 409 and "1280×720，首帧实际为 1920×1080" in rejected.json()["message"]
     assert camera_api.source.released == 1 and camera_api.host.camera_debug.preview is None
     assert (await client.put(path, json=camera_api.settings)).is_success
 
@@ -374,7 +377,7 @@ async def test_monitoring_takes_over_active_burst_and_refuses_debug(camera_api, 
 
     # 连拍期间，从新页面也不能更换相机或分辨率。
     other = f"camera-debug/sessions/{uuid4()}"
-    for change in [{"binding": "usb:two"}, {"size": [1920, 1080]}]:
+    for change in [{"binding": "usb:two"}, {"size": [1280, 720]}]:
         rejected = await client.put(other, json=camera_api.settings | change)
         assert rejected.status_code == 409 and "连拍" in rejected.json()["message"]
     assert (await client.put(path + "/exposure", json={"exposure": -8})).status_code == 409

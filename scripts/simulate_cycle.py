@@ -24,7 +24,7 @@ from src.camera.hikrobot_sdk import (
 from src.config_util import load_config
 from src.database import Database
 from src.frequency_adapter import FrequencyReading
-from src.enums import EventType, ProgressStage, ProgressStatus
+from src.enums import EventType, FrequencyMode, ProgressStage, ProgressStatus
 from src.runtime.machine_runtime import MachineRuntime
 from src.models import FrequencyMeasurement, RuntimeEvent
 from src.repo.machine_repo import MachineRepo
@@ -243,10 +243,11 @@ async def run_cycle_simulation(scenario: str, *, input_is_roi: bool = False) -> 
                 "evidence_count": 1,  # 已保存证据图片数量
             }
     """
-    # 读取正式存储路径，并设定离线周期的处理期限。
+    # 读取正式存储配置，离线场景始终接收脚本注入的频率读数。
     config = load_config(PROJECT_DIRECTORY / "config")
     config = replace(
         config,
+        frequency_mode=FrequencyMode.ENABLED,
         ocr_result_timeout_ms=600000,
         max_cycle_open_ms=600000,
         start_ignore_ms=0,

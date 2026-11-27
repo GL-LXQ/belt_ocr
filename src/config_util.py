@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 
+from src.enums import FrequencyMode
 from src.exceptions import ConfigurationValidationError
 from src.yaml_document import load_yaml_document
 
@@ -353,6 +354,7 @@ class AppConfig:
     camera_line_mode: str | None = None  # 公共相机线路模式
     camera_line_source: str | None = None  # 公共相机线路信号源
     camera_strobe_enabled: bool | None = None  # 是否启用公共相机频闪输出
+    frequency_mode: str = FrequencyMode.ENABLED  # 正式监测的频率采集模式
     template_directory: Path = Path("frequency_templates")  # 频率数字模板目录
     minimum_frequency_hz: float = 0.01  # 有效频率下限
     maximum_frequency_hz: float = 10000.0  # 有效频率上限
@@ -506,7 +508,12 @@ class AppConfig:
             if getattr(self, parameter) <= 0:
                 raise ValueError(f"{parameter} 必须大于零。")
 
-        # 检查频率范围是递增的正数区间。
+        # 校验频率模式和有效读数范围。
+        if self.frequency_mode not in tuple(FrequencyMode):
+            raise ConfigurationValidationError(
+                "frequency.mode 必须是 enabled、capture_only 或 disabled。",
+                "frequency_mode",
+            )
         self.get_frequency_range()
 
         # 校验频率相机的采集参数和机台默认值。
@@ -651,6 +658,10 @@ def prepare_configuration_settings(section_settings: dict, configuration_directo
             # 忽略旧频率配置中的模拟发数间隔。
             if section_name == "frequency" and name == "frequency_interval_ms":
                 continue
+
+            # 频率模式使用独立字段名，避免与其他段落的 mode 冲突。
+            if section_name == "frequency" and name == "mode":
+                name = "frequency_mode"
 
             # 公共配置只读取 OCR 超时，不展开模型和图像处理参数。
             if section_name == "ocr" and name != "ocr_result_timeout_ms":

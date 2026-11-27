@@ -24,7 +24,7 @@ from src.frequency_adapter import FrequencyAdapter
 from src.frequency_vision import FrequencyVision
 from src.frame_screening import FrameMemoryBudget, FrameScreeningWorker
 from src.runtime.machine_runtime import MachineRuntime
-from src.enums import EventType, ProgressStage, ProgressStatus
+from src.enums import EventType, FrequencyMode, ProgressStage, ProgressStatus
 from src.models import Cycle, RuntimeEvent
 from src.async_utils import run_blocking_operation
 from src.text_recognizer import TextRecognizer
@@ -444,15 +444,20 @@ class SystemRuntime:
             if serial_port is None:
                 raise ValueError("未配置 Modbus RTU 串口。")
 
-            # 先校验数字模板，再逐台打开频率摄像头。
-            vision = await run_blocking_operation(
-                FrequencyVision,
-                self.config.template_directory,
-                self.config.minimum_frequency_hz,
-                self.config.maximum_frequency_hz,
-            )
-            for machine in self.machines.values():
-                await machine.frequency_adapter.open(vision)
+            # 正式识别先校验数字模板，只拍模式直接打开频率摄像头。
+            frequency_mode = self.config.frequency_mode
+            capture_frequency = frequency_mode != FrequencyMode.DISABLED
+            vision = None
+            if frequency_mode == FrequencyMode.ENABLED:
+                vision = await run_blocking_operation(
+                    FrequencyVision,
+                    self.config.template_directory,
+                    self.config.minimum_frequency_hz,
+                    self.config.maximum_frequency_hz,
+                )
+            if capture_frequency:
+                for machine in self.machines.values():
+                    await machine.frequency_adapter.open(vision)
 
             # 标记本次监测进入相机连接阶段。
             logger.debug("──────── 相机连接 ────────")
@@ -636,12 +641,13 @@ class SystemRuntime:
                     machine.listen_events,
                 )))
 
-                # 启动本机频率监听任务。
-                self.frequency_tasks.append(asyncio.create_task(self.run_worker(
-                    f"{machine_config.machine_name} 频率监听",
-                    machine.frequency_adapter.listen_measurements,
-                    allow_completion=True,
-                )))
+                # 启动已打开的频率摄像头的后台取流。
+                if capture_frequency:
+                    self.frequency_tasks.append(asyncio.create_task(self.run_worker(
+                        f"{machine_config.machine_name} 频率监听",
+                        machine.frequency_adapter.listen_measurements,
+                        allow_completion=True,
+                    )))
 
             # 完成启动并开始接收机器信号。
             self.has_started = True
@@ -651,8 +657,9 @@ class SystemRuntime:
             for machine in self.machines.values():
                 machine.notify_overall_status()
 
-            # 统一记录本次监测的频率数据来源。
-            logger.info("频率来源：Gates 508C 表屏和 USB 摄像头")
+            # 记录本次监测的频率数据来源。
+            if capture_frequency:
+                logger.info("频率来源：Gates 508C 表屏和 USB 摄像头")
 
             # 记录 Runtime 已正式启动并开放现场信号入口。
             logger.info("监测系统启动完成，启用%s台机器，IO端口：%s", len(self.machines), serial_port)
@@ -1099,16 +1106,19 @@ class SystemRuntime:
                 event.acknowledgement.cancel()
             return
 
-        # 为现场信号和基准时刻保留当时的表屏画面。
+        # 正式识别保留各结算时刻的画面，只拍模式只保留 CLOSE 画面。
         payload = event.payload
-        if event.event_type in {
-            EventType.MACHINE_STARTED,
-            EventType.MACHINE_CLOSED,
-            EventType.FREQUENCY_BASELINE,
-            EventType.FREQUENCY_TAIL_TIMEOUT,
-            EventType.IO_INTERRUPTED,
-            EventType.SHUTDOWN,
-        }:
+        frequency_mode = self.config.frequency_mode
+        if (
+            frequency_mode == FrequencyMode.ENABLED and event.event_type in {
+                EventType.MACHINE_STARTED,
+                EventType.MACHINE_CLOSED,
+                EventType.FREQUENCY_BASELINE,
+                EventType.FREQUENCY_TAIL_TIMEOUT,
+                EventType.IO_INTERRUPTED,
+                EventType.SHUTDOWN,
+            }
+        ) or (frequency_mode == FrequencyMode.CAPTURE_ONLY and event.event_type == EventType.MACHINE_CLOSED):
             payload = machine.frequency_adapter.snapshot()
 
         # 更新本次路由接收时间。
@@ -1529,14 +1539,15 @@ class SystemRuntime:
                 self.handle_system_failure(result)
 
         # 关闭各台频率摄像头并回收采集线程。
-        frequency_results = await asyncio.gather(
-            *(machine.frequency_adapter.close() for machine in self.machines.values()),
-            return_exceptions=True,
-        )
-        for result in frequency_results:
-            if isinstance(result, Exception):
-                self.cleanup_failed = True
-                self.handle_system_failure(result)
+        if self.config.frequency_mode != FrequencyMode.DISABLED:
+            frequency_results = await asyncio.gather(
+                *(machine.frequency_adapter.close() for machine in self.machines.values()),
+                return_exceptions=True,
+            )
+            for result in frequency_results:
+                if isinstance(result, Exception):
+                    self.cleanup_failed = True
+                    self.handle_system_failure(result)
 
         # 等待采集线程全部退出并关闭专用线程池。
         if self.capture_executor is not None:

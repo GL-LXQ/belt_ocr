@@ -158,8 +158,11 @@ def prepare_editable_settings(document: dict, settings: dict) -> dict:
     Returns:
         页面配置副本，诊断字段使用 diagnostics.enabled 键。
     """
-    # 从原始段落取出 SDK 和频率模板目录的文本。
+    # 频率模式只在 YAML 中设置，不加入页面的只读参数。
     settings = deepcopy(settings)
+    settings.pop("frequency_mode", None)
+
+    # 从原始段落取出 SDK 和频率模板目录的文本。
     settings["template_directory"] = str(AppConfig.__dataclass_fields__["template_directory"].default)
     for section_name in ("application", "camera", "ocr", "frequency", "machine", "io"):
         section = document.get(section_name) or {}

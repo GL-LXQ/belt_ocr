@@ -25,6 +25,7 @@ from src.evidence_storage import (
 )
 from src.enums import (
     EventType,
+    FrequencyMode,
     FrequencyState,
     MachineOverallStatus,
     OCRState,
@@ -531,15 +532,18 @@ class MachineRuntime:
             return False
 
         # 黑屏的频率仪不能开始新周期，等现场关闭后再检查。
-        snapshot = event.payload if event is not None else None
-        is_black = self.frequency_adapter.is_black if snapshot is None else snapshot.is_black
-        if is_black:
-            self.waiting_cycle_reset = True
-            message = "频率仪已黑屏，请开启频率仪"
-            if self.notify_machine_warning is not None:
-                self.notify_machine_warning(self.machine_config.machine_id, message)
-            self.record_rejected_start(message, event, detail=f"频率摄像头：{self.machine_config.frequency_meter_serial}")
-            return False
+        if self.config.frequency_mode == FrequencyMode.ENABLED:
+            snapshot = event.payload if event is not None else None
+            is_black = self.frequency_adapter.is_black if snapshot is None else snapshot.is_black
+            if is_black:
+                self.waiting_cycle_reset = True
+                message = "频率仪已黑屏，请开启频率仪"
+                if self.notify_machine_warning is not None:
+                    self.notify_machine_warning(self.machine_config.machine_id, message)
+                self.record_rejected_start(
+                    message, event, detail=f"频率摄像头：{self.machine_config.frequency_meter_serial}"
+                )
+                return False
 
         return True
 
@@ -590,6 +594,11 @@ class MachineRuntime:
             capture_id=uuid4().hex,
             start_time=datetime.now(timezone.utc).isoformat(),
             capture_start_time=capture_start_time,
+            frequency_state=(
+                FrequencyState.SKIPPED
+                if self.config.frequency_mode == FrequencyMode.DISABLED
+                else FrequencyState.RUNNING
+            ),
         )
 
         # 先登记本轮上下文和现场占用。
@@ -679,11 +688,14 @@ class MachineRuntime:
         )
 
         # 让后续读数归到本轮，忽略窗到期时再认期初基准。
-        ignore_ms = self.config.start_ignore_ms
-        self.frequency_adapter.start_cycle(cycle.cycle_id, bool(ignore_ms), snapshot, discard_previous=discard_previous)
-        if ignore_ms:
-            remaining_ms = ignore_ms - (time.monotonic() - cycle.capture_start_time) * 1000
-            self.schedule_timeout(cycle, EventType.FREQUENCY_BASELINE, max(0, remaining_ms))
+        if self.config.frequency_mode == FrequencyMode.ENABLED:
+            ignore_ms = self.config.start_ignore_ms
+            self.frequency_adapter.start_cycle(
+                cycle.cycle_id, bool(ignore_ms), snapshot, discard_previous=discard_previous
+            )
+            if ignore_ms:
+                remaining_ms = ignore_ms - (time.monotonic() - cycle.capture_start_time) * 1000
+                self.schedule_timeout(cycle, EventType.FREQUENCY_BASELINE, max(0, remaining_ms))
 
         # 通知界面周期已经开始，相机采集和频率采集正在进行。
         if self.notify_cycle_progress is not None:
@@ -699,12 +711,13 @@ class MachineRuntime:
                 ProgressStage.IMAGE_CAPTURE,
                 ProgressStatus.RUNNING,
             )
-            self.notify_cycle_progress(
-                cycle.machine_id,
-                cycle.cycle_id,
-                ProgressStage.FREQUENCY_COLLECTION,
-                ProgressStatus.RUNNING,
-            )
+            if cycle.frequency_state == FrequencyState.RUNNING:
+                self.notify_cycle_progress(
+                    cycle.machine_id,
+                    cycle.cycle_id,
+                    ProgressStage.FREQUENCY_COLLECTION,
+                    ProgressStatus.RUNNING,
+                )
 
         # 启动本轮周期超时任务。
         self.schedule_timeout(
@@ -873,9 +886,9 @@ class MachineRuntime:
         if timeout_task is not None:
             timeout_task.cancel()
 
-        # 中断周期直接停止频率采集。
-        if interrupted:
-            self.freeze_frequency(cycle_context, interrupted=True)
+        # 中断或不认数时直接结算频率，正常只拍模式保留 CLOSE 快照。
+        if interrupted or self.config.frequency_mode != FrequencyMode.ENABLED:
+            self.freeze_frequency(cycle_context, interrupted=interrupted, snapshot=snapshot)
             return
 
         # 使用信号到达时的表屏状态决定是否开启短尾窗。
@@ -910,19 +923,23 @@ class MachineRuntime:
     ) -> None:
         """停止本轮认数，保留最后一条有效读数或缺频率快照。"""
         cycle = cycle_context.cycle
-        self.frequency_adapter.finish_cycle(cycle.cycle_id)
+        if cycle.frequency_state == FrequencyState.SKIPPED:
+            return
 
-        # 取消尚未到期的期初基准任务。
-        baseline_task = cycle_context.deadline_tasks.get(EventType.FREQUENCY_BASELINE)
-        if baseline_task is not None:
-            baseline_task.cancel()
+        if self.config.frequency_mode == FrequencyMode.ENABLED:
+            self.frequency_adapter.finish_cycle(cycle.cycle_id)
 
-        # 取消本轮短尾窗并清除归属。
-        if self.frequency_tail_cycle_id == cycle.cycle_id:
-            self.frequency_tail_cycle_id = None
-            timeout_task = cycle_context.deadline_tasks.get(EventType.FREQUENCY_TAIL_TIMEOUT)
-            if timeout_task is not None:
-                timeout_task.cancel()
+            # 取消尚未到期的期初基准任务。
+            baseline_task = cycle_context.deadline_tasks.get(EventType.FREQUENCY_BASELINE)
+            if baseline_task is not None:
+                baseline_task.cancel()
+
+            # 取消本轮短尾窗并清除归属。
+            if self.frequency_tail_cycle_id == cycle.cycle_id:
+                self.frequency_tail_cycle_id = None
+                timeout_task = cycle_context.deadline_tasks.get(EventType.FREQUENCY_TAIL_TIMEOUT)
+                if timeout_task is not None:
+                    timeout_task.cancel()
 
         # 已经结算的频率不再重复结算。
         if cycle.frequency_state != FrequencyState.RUNNING:
@@ -1016,7 +1033,9 @@ class MachineRuntime:
                 await self.handle_machine_failure(cycle, event.payload, event=event)
                 return
 
-        # 没有周期编号的频率读数无法确定属于哪次周期，只记录异常。
+        # 只在识别模式处理频率读数，没有周期编号时仅记录异常。
+        if event.event_type == EventType.FREQUENCY_MEASURED and self.config.frequency_mode != FrequencyMode.ENABLED:
+            return
         if event.event_type == EventType.FREQUENCY_MEASURED and not event.cycle_id:
             measurement = event.payload.measurement
             create_time = time.time()

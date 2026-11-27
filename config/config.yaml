@@ -8,7 +8,8 @@ application:
 
 # 工业相机连接与采集
 camera:
-  mvs_development_directory: D:\develop\other\MVS_Win_STD_5.1.1_261015\MVS\Development    # Windows 海康 MVS SDK 的 Development 目录，保留供工控机使用。
+  mvs_development_directory: 
+    D:\develop\other\MVS_Win_STD_5.1.1_261015\MVS\Development                             # Windows 海康 MVS SDK 的 Development 目录，保留供工控机使用。
   # 此路径需含 Samples/Python/MvImport 官方绑定。Mac 上的单机 ROI 实测使用了单独的 C SDK 桥接。
   mvs_dll_directory: null   # SDK 动态库的单独目录；null 表示按 SDK 默认位置查找。
   capture_qualified_frame_count: 24   # 累计到该数量的初筛合格帧后停拍，OCR 最多处理同样数量。
@@ -61,13 +62,17 @@ ocr:
 
 # Gates 508C 屏幕采集
 frequency:
+  # enabled：正式取流并识别频率，启动需有 0～9 模板。
+  # capture_only：正式取流并保存 CLOSE 截图，跳过频率识别和模板检查。
+  # disabled：监测不打开频率相机，无频率读数和表屏截图。
+  mode: enabled
   template_directory: frequency_templates    # 实拍数字模板目录；相对路径以 config.yaml 所在目录为基准。
   minimum_frequency_hz: 0.01    # 可接受的最低频率，单位 Hz；低于该值的读数不发送。
   maximum_frequency_hz: 10000    # 可接受的最高频率，单位 Hz；高于该值的读数不发送。
   start_ignore_ms: 0    # START 后跳过启动噪音的时长，单位毫秒。
   close_tail_window_ms: 1200    # CLOSE 后等待当前测量读数的最长时长，单位毫秒。
-  camera_width: 640    # 正式监测请求的画面宽度，单位是像素。
-  camera_height: 480    # 正式监测请求的画面高度，单位是像素。
+  camera_width: 1920   # 正式监测请求的画面宽度，单位是像素。
+  camera_height: 1080   # 正式监测请求的画面高度，单位是像素。
   camera_fps: 10    # 正式监测每秒取几张最新画面，相机仍按自己的帧率拍摄。
   default_roi: [0, 0, 640, 480]    # 新机台默认截取的表屏范围，依次是左、上、宽、高，单位是像素。
   default_exposure: -6    # 新机台默认使用的手动曝光档位。

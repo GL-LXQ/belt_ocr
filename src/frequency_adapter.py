@@ -120,18 +120,22 @@ class FrequencyAdapter:
 
     def snapshot(self) -> FrequencySnapshot:
         """记录当前表屏状态，供队列稍后处理现场信号。"""
+        image = self.latest_image if self.online else None
+        if self.vision is None:
+            return FrequencySnapshot(image=image, analysis=None, is_black=False, measurement_pending=False)
+
         return FrequencySnapshot(
-            self.latest_image if self.online else None,
+            image,
             self.latest_analysis if self.online else None,
             self.is_black,
             self.measurement_pending,
         )
 
-    async def open(self, vision: FrequencyVision) -> None:
+    async def open(self, vision: FrequencyVision | None) -> None:
         """打开本机摄像头并确认能读到首帧。
 
         Args:
-            vision: 已加载数字模板的视觉识别器。
+            vision: 已加载数字模板的视觉识别器，只拍模式传 None。
 
         Returns:
             无，首帧读取成功后设备在线。
@@ -216,16 +220,21 @@ class FrequencyAdapter:
         await self.publish_event(event)
         await self.close()
 
-    def inspect_frame(self, image: np.ndarray, captured_at: float) -> None:
-        """保存最新截图并更新连续无黄色的起点。"""
+    def inspect_frame(self, image: np.ndarray, captured_at: float) -> FrequencyFrameAnalysis | None:
+        """保存最新截图，启用识别时分析画面并更新黑屏起点。"""
         self.latest_image = image
-        self.latest_analysis = self.vision.inspect(image)
+        if self.vision is None:
+            return None
+
+        analysis = self.vision.inspect(image)
+        self.latest_analysis = analysis
 
         # 恢复黄色时立刻解除黑屏。
-        if self.latest_analysis.has_yellow:
+        if analysis.has_yellow:
             self.dark_since = None
         elif self.dark_since is None:
             self.dark_since = captured_at
+        return analysis
 
     def start_cycle(
         self,
@@ -303,9 +312,9 @@ class FrequencyAdapter:
         Returns:
             新读数事件，或尚无稳数时为空。
         """
-        self.inspect_frame(image, captured_at)
+        analysis = self.inspect_frame(image, captured_at)
         cycle_id = self.active_cycle_id
-        if cycle_id is None:
+        if analysis is None or cycle_id is None:
             return None
 
         # 持续黑屏清空尚未完成的帧计数。
@@ -318,7 +327,7 @@ class FrequencyAdapter:
             return None
 
         # 连续波浪达到门槛后开始等稳数。
-        if self.latest_analysis.is_wave:
+        if analysis.is_wave:
             if not self.waiting_for_old_wave:
                 self.wave_frames += 1
                 self.measuring = self.measuring or self.wave_frames >= self.wave_frame_count
@@ -330,7 +339,7 @@ class FrequencyAdapter:
         self.wave_frames = 0
         if not self.measuring and not self.waiting_for_old_wave:
             return None
-        value_hz = self.vision.recognize(self.latest_analysis)
+        value_hz = self.vision.recognize(analysis)
 
         # 无效帧或不同读数重新计算连续帧数。
         if value_hz is None:

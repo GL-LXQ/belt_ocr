@@ -9,6 +9,7 @@ import yaml
 
 from src.api.app import create_app
 from src.config_util import DEFAULT_FREQUENCY_EXPOSURE, DEFAULT_FREQUENCY_REGION, FREQUENCY_ROI_FIELDS, load_config
+from src.enums import FrequencyMode
 from src.exceptions import ConfigurationValidationError, ValidationError
 from src.runtime import runtime_host as host_module
 from src.service.configuration_service import ConfigurationService
@@ -53,6 +54,7 @@ def frequency_configuration(tmp_path):
 def test_load_frequency_configuration(tmp_path, frequency_configuration):
     # 加载自定义目录、周期窗口和相机默认值。
     config = load_config(tmp_path)
+    assert config.frequency_mode == FrequencyMode.ENABLED
     assert config.template_directory == tmp_path / "digits"
     assert (config.start_ignore_ms, config.close_tail_window_ms) == (300, 1100)
     assert (config.camera_width, config.camera_height, config.camera_fps) == (800, 600, 10)
@@ -95,21 +97,49 @@ def test_invalid_frequency_settings_identify_field(tmp_path, frequency_configura
     assert error.value.field == field
 
 
+@pytest.mark.parametrize("mode", ["unknown", "DISABLED", "", None, False, 1, ["disabled"]])
+def test_rejects_invalid_frequency_mode(tmp_path, frequency_configuration, mode):
+    # 手动写入非法模式，监测配置和页面保存都应拒绝。
+    configuration_path = tmp_path / "config.yaml"
+    frequency_configuration["frequency"]["mode"] = mode
+    configuration_path.write_text(yaml.safe_dump(frequency_configuration), encoding="utf-8")
+    original_bytes = configuration_path.read_bytes()
+    with pytest.raises(ConfigurationValidationError, match=r"frequency\.mode") as error:
+        load_config(tmp_path)
+    assert error.value.field == "frequency_mode"
+
+    service = ConfigurationService(tmp_path)
+    snapshot = service.read_configuration()
+    with pytest.raises(ValidationError, match=r"frequency\.mode") as error:
+        service.save_configuration(
+            {"capture_timeout_ms": 4000},
+            lambda: {"machines": []},
+            expected_revision=snapshot["revision"],
+        )
+    assert error.value.field == "frequency_mode"
+    assert configuration_path.read_bytes() == original_bytes
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("roi_format", [None, "flow", "block"])
+@pytest.mark.parametrize(
+    ("roi_format", "mode"),
+    [(None, None), ("flow", "enabled"), ("flow", "capture_only"), ("block", "disabled")],
+)
 async def test_frequency_configuration_api_round_trips_settings(
     tmp_path,
     frequency_configuration,
     monkeypatch,
     roi_format,
+    mode,
 ):
-    # 准备缺省配置，或保留相对模板路径和默认 ROI 格式的显式配置。
+    # 准备缺省配置，或手写模式、相对模板路径与默认 ROI。
     configuration_path = tmp_path / "config.yaml"
     del frequency_configuration["frequency"]
     source_text = yaml.safe_dump(frequency_configuration)
     if roi_format is not None:
         source_text += (
             "frequency:\n"
+            f'  mode: "{mode}"  # 现场频率模式\n'
             '  template_directory: "./screen/digits"  # 实拍模板\n'
         )
     if roi_format == "flow":
@@ -150,6 +180,7 @@ async def test_frequency_configuration_api_round_trips_settings(
         response = await client.get(request_path)
         assert response.status_code == 200
         snapshot = response.json()["data"]
+        assert "frequency_mode" not in snapshot["settings"]
         current_settings = {name: snapshot["settings"][name] for name in updates}
         assert current_settings == {
             "template_directory": "./screen/digits" if roi_format else "frequency_templates",
@@ -177,12 +208,14 @@ async def test_frequency_configuration_api_round_trips_settings(
         assert saved_snapshot == (await client.get(request_path)).json()["data"]
         assert {name: saved_snapshot["settings"][name] for name in updates} == updates
 
-    # 路径保持相对形式，海康区域保持原设置。
+    # 保留手写模式及注释、相对模板路径和海康区域。
     saved_text = configuration_path.read_text(encoding="utf-8")
     document = yaml.safe_load(saved_text)
-    assert document["frequency"] == updates
+    expected_frequency = updates if mode is None else updates | {"mode": mode}
+    assert document["frequency"] == expected_frequency
     assert document["roi"] == frequency_configuration["roi"]
     if roi_format is not None:
+        assert f'  mode: "{mode}"  # 现场频率模式' in saved_text
         assert 'template_directory: "../camera-templates/digits"' in saved_text
         assert "# 实拍模板" in saved_text
     if roi_format == "flow":
@@ -195,6 +228,7 @@ async def test_frequency_configuration_api_round_trips_settings(
 
     # 运行时使用绝对模板目录、四元组和其他保存后的参数。
     config = load_config(tmp_path)
+    assert config.frequency_mode == (mode or FrequencyMode.ENABLED)
     assert config.template_directory == (tmp_path / updates["template_directory"]).resolve()
     assert config.default_roi == tuple(updates["default_roi"])
     for name in updates.keys() - {"template_directory", "default_roi"}:

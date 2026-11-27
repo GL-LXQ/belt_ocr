@@ -37,12 +37,21 @@ class OCRState(str, Enum):
     TIMED_OUT = "TIMED_OUT"  # 本周期未在规定时间内完成 OCR
 
 
+class FrequencyMode(str, Enum):
+    """定义正式监测中频率相机的运行模式。"""
+
+    ENABLED = "enabled"  # 采集并识别频率
+    CAPTURE_ONLY = "capture_only"  # 采集并保留 CLOSE 表屏截图
+    DISABLED = "disabled"  # 停用频率相机
+
+
 class FrequencyState(str, Enum):
     """定义整个周期的频率采集状态，不表示单次频率测量的结果。"""
 
     RUNNING = "RUNNING"  # 本周期正在采集频率，尚未确定最终结果
     SUCCESS = "SUCCESS"  # 本周期已封闭频率列表并确定有效的最终频率
     FAILED = "FAILED"  # 本周期缺少有效频率、频率采集故障或周期中断
+    SKIPPED = "SKIPPED"  # 本周期跳过频率采集
 
 
 class ProgressStage(str, Enum):

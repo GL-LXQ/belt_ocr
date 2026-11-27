@@ -13,16 +13,18 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import cv2
+import numpy as np
 import pytest
 
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
 from src.config_util import AppConfig
 from src.database import initialize_database_schema
 from src.exceptions import CameraParameterError
-from src.enums import CycleState, EventType, FrequencyState, OCRState
+from src.enums import CycleState, EventType, FrequencyMode, FrequencyState, OCRState, ProgressStage, ProgressStatus
+from src.evidence_storage import FREQUENCY_IMAGE_PATH
 from src.logging_config import RuntimeLogFormatter
 from tests.machine_fps_helpers import save_machine_fps
-from src.frequency_adapter import FrequencyReading
+from src.frequency_adapter import FrequencyReading, FrequencySnapshot
 from src.models import FrequencyMeasurement, OCRResult, RuntimeEvent
 from src.ocr_pipeline.image_preprocess import ImagePreprocessor
 from src.repo.cycle_record_repo import CycleRecordRepo
@@ -131,6 +133,8 @@ async def create_runtime(
     capture_timeout_ms=2000,
     qualified_frame_count=24,
     machine_frame_rates=None,
+    frequency_mode=FrequencyMode.ENABLED,
+    start_ignore_ms=0,
 ):
     """建立真实系统、机器事件处理和图片初筛，替换实际 OCR。"""
     # 保留真实图片转换、ROI、筛选和前 24 张合格帧增强逻辑。
@@ -199,6 +203,8 @@ async def create_runtime(
         capture_qualified_frame_count=qualified_frame_count,
         frame_screening_worker_count=worker_count,
         frame_screening_queue_capacity=queue_capacity,
+        frequency_mode=frequency_mode,
+        start_ignore_ms=start_ignore_ms,
     )
     runtime = system_runtime_module.SystemRuntime(configuration, Mock())
     runtime.runtime_loop = asyncio.get_running_loop()
@@ -511,6 +517,86 @@ async def test_qualified_capture_counts_passed_frames_and_keeps_frequency_runnin
         await asyncio.wait_for(machine.queue.join(), 1)
         assert context.cycle.measurement_frequencies == [measurement]
         assert machine.active_cycle_id == context.cycle.cycle_id
+        assert runtime.failure is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frequency_mode", [FrequencyMode.CAPTURE_ONLY, FrequencyMode.DISABLED])
+async def test_frequency_bypass_commits_only_after_close_and_keeps_selected_evidence(
+    tmp_path, monkeypatch, frequency_mode,
+):
+    """实走采集、初筛、OCR 和月库检索，CLOSE 后立即结算缺频率记录。"""
+    capture_only = frequency_mode == FrequencyMode.CAPTURE_ONLY
+    async with create_runtime(
+        tmp_path, monkeypatch, frame_count=None, qualified_frame_count=2,
+        frequency_mode=frequency_mode, start_ignore_ms=1000,
+    ) as runtime:
+        machine = runtime.machines["1"]
+        machine.notify_cycle_progress = Mock()
+        machine.camera.encode_image = Mock(return_value=b"belt-evidence")
+        adapter = machine.frequency_adapter
+        close_image = np.zeros((8, 10, 3), dtype=np.uint8)
+        adapter.dark_since = time.monotonic() - 1
+        # 模拟 CLOSE 排队时的黑屏与待确认标记，未识别模式仍直接结算。
+        snapshot = FrequencySnapshot(close_image, None, True, True)
+        monkeypatch.setattr(adapter, "snapshot", Mock(return_value=snapshot))
+
+        async def recognize_one(process, cycle_id, cycle_frames, selected_frames):
+            return OCRResult(
+                recognized_lines=("1234567A",),
+                selected_frames=(cycle_frames[0],),
+                line_frame_ids=((cycle_frames[0].frame_id,),),
+                review_frames=tuple(cycle_frames),
+            )
+
+        monkeypatch.setattr(runtime.text_recognizer, "recognize_qualified_frames_async", recognize_one)
+
+        context = await start_cycle(runtime)
+        cycle = context.cycle
+        await wait_until(lambda: cycle.ocr_state == OCRState.COMPLETED)
+        assert cycle.capture_summary["stop_reason"] == "qualified_frame_count"
+        assert len(cycle.ocr_result.review_frames) >= 2
+        selected_frame = cycle.ocr_result.selected_frames[0]
+        assert EventType.FREQUENCY_BASELINE not in context.deadline_tasks
+        adapter.snapshot.assert_not_called()
+
+        repository = CycleRecordRepo(runtime.config.database_path)
+        assert machine.active_cycle is cycle
+        assert context.result_storage_task is None
+        assert repository.get_record(cycle.cycle_id) is None
+
+        await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
+        # 入队后换图，验证落盘使用 CLOSE 到达时的快照。
+        adapter.snapshot.return_value = FrequencySnapshot(np.full_like(close_image, 255), None, False, False)
+        await asyncio.wait_for(machine.queue.join(), 1)
+        assert EventType.FREQUENCY_TAIL_TIMEOUT not in context.deadline_tasks
+        assert machine.frequency_tail_cycle_id is None
+        await wait_until(lambda: cycle.state == CycleState.COMMITTED)
+
+        records = repository.get_record_page(text_query="34567", review_status="pending")["records"]
+        assert [record["cycle_id"] for record in records] == [cycle.cycle_id]
+        record = repository.get_record(cycle.cycle_id)
+        assert record["final_frequency_hz"] is None
+        assert record["needs_review"]
+        assert record["review_reason"] == "缺少频率"
+        evidence_directory = Path(record["evidence_directory"])
+        assert [path.stem for path in evidence_directory.glob("*.jpg")] == [selected_frame.frame_id]
+
+        frequency_progress = [
+            call.args[3] for call in machine.notify_cycle_progress.call_args_list
+            if call.args[2] == ProgressStage.FREQUENCY_COLLECTION
+        ]
+        image_path = evidence_directory / FREQUENCY_IMAGE_PATH
+        if capture_only:
+            assert record["frequency_image_path"] == FREQUENCY_IMAGE_PATH
+            np.testing.assert_array_equal(cv2.imread(str(image_path)), close_image)
+            assert frequency_progress == [ProgressStatus.RUNNING, ProgressStatus.FAILED]
+            adapter.snapshot.assert_called_once()
+        else:
+            assert record["frequency_image_path"] is None
+            assert not image_path.parent.exists()
+            assert frequency_progress == []
+            adapter.snapshot.assert_not_called()
         assert runtime.failure is None
 
 

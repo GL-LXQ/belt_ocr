@@ -18,7 +18,7 @@
 > 现场 Modbus DI 去抖上升沿触发 `START` 后，系统为本轮分配独立 `cycle_id`，并行启动“皮带拍照 + 实时初筛”和“频率表屏采集”两条分支。
 > 相机按单机 ROI 和固定帧率连续抓拍，后台初筛线程实时过滤无字帧、边缘踩线帧与低位移重复帧，满 24 张合格帧（或超 5 秒或收到 `CLOSE`）即停拍。
 > 合格帧经图像增强后送入独立 OCR 子进程池，执行“一检判向 → 裁剪摆正补边 → 二检碎框合并 → REC 识别 → 归列投票终选”，产出正式文字与备用检索文字。
-> 频率分支同步跟踪表屏波浪与连续稳数，收到 `CLOSE` 后经短尾窗结算最终频率及截图；停拍、OCR 和频率三方收尾后先落盘证据原图，再写入当月 SQLite 分库并由触发器同步 FTS5 索引。
+> 频率分支按 `frequency.mode` 识别读数、只留 `CLOSE` 表屏截图或跳过设备。收到 `CLOSE` 并完成停拍、OCR 和频率收尾后先落盘证据原图，再写入当月 SQLite 分库并由触发器同步 FTS5 索引。
 > 仅未识别出 8 位编号、全空、无合格图、判向失败或缺少频率的周期会标为待复核；操作员在桌面端按任意文字片段（含可选备用字）跨月检索记录、查原图或修订复核。
 > 相机、IO、OCR 或周期超时等执行故障会写入主库异常表，持续性设备故障在未处理前按同因累计次数供排查。
 
@@ -33,8 +33,8 @@
    - 推理后端执行一检 DET、文字组投票判向（`group_orientation.py:determine_group_orientation`）、横向裁剪/180° 旋转/上下补 200 px 齐 32 倍（`second_detection_image.py`）、二检 DET、同行碎框合并（`second_detection_box_merge.py`）与高宽比过滤及 REC（`src/ocr_pipeline/ocr_engine.py:process_preprocessed_cycle` -> `src/ocr_pipeline/backends/paddle_ocr_backend.py:PaddleOCRBackend.predict_cycle`）。
    - 终选完成单行字符白名单清洗、单图横向重叠归列、全周期计票生成正式字与备用字，并判定 OCR 复核原因（`TextRecognizer.generate_final_text_and_images`）。
 3. **频率采集与结算**：
-   - 周期启动后跟踪期初基准、测量波浪与连续一致读数（`src/frequency_adapter.py`、`src/frequency_vision.py`、`MachineRuntime.handle_frequency_measured`）。
-   - 收到 `CLOSE` 进入短尾窗，最多等 `close_tail_window_ms`（默认 1200 ms）后冻结最终频率与截图，无有效读数则记 `缺少频率`（`MachineRuntime.begin_onsite_close` / `finish_frequency_tail` / `freeze_frequency`）。
+   - `enabled` 为默认模式。启动校验 0～9 模板，周期内跟踪期初基准、测量波浪与连续一致读数，`CLOSE` 时按需进入短尾窗（默认最多 1200 ms），最终保留有效读数或收尾截图（`src/frequency_adapter.py`、`src/frequency_vision.py`、`MachineRuntime.begin_onsite_close` / `finish_frequency_tail`）。
+   - `capture_only` 共用正式 UVC 校验和设备故障处理，仅保留 `CLOSE` 到达时的表屏 ROI。`disabled` 跳过模板、频率设备、快照及频率进度。两档均跳过基准和短尾窗，沿用 `缺少频率` 复核规则。
 4. **证据保存与周期落库**：
    - 停拍、OCR 完成且频率收尾后，汇总复核原因并选择留存图片（`MachineRuntime.try_finalize_cycle_result`）。
    - 先落盘皮带原图与表屏截图 `frequency/frequency.jpg`（`MachineRuntime.store_cycle_result`、`src/evidence_storage.py`）。
@@ -91,7 +91,7 @@
   - 采集与位移：`capture_qualified_frame_count: 24`、`capture_timeout_ms: 5000`、`camera_pixel_format: Mono8`、`camera_exposure_time_us: 80`、`camera_line_selector: Line1`、`camera_line_mode: null`、`min_shift_px: 100`、`min_response: 0.45`、默认条带 `[465, 580)`。
   - OCR 与频率：`worker_count: 3`、`image_batch_size: 8`、`recognition_batch_size: 1`、`final_text_min_confidence: 0.9`、`det_initial_group_min_width_px: 10`、`det_initial_group_min_height_px: 30`、`det_crop_margin_px: 40`、`start_ignore_ms: 0`、`close_tail_window_ms: 1200`。
 - **核心枚举**（`src/enums.py`）：
-  - `CycleState`：`RUNNING | SAVING_RESULT | COMMITTED | FAILED`；`OCRState`：`WAITING | RUNNING | COMPLETED | FAILED | TIMED_OUT`；`FrequencyState`：`RUNNING | SUCCESS | FAILED`。
+  - `CycleState`：`RUNNING | SAVING_RESULT | COMMITTED | FAILED`；`OCRState`：`WAITING | RUNNING | COMPLETED | FAILED | TIMED_OUT`；`FrequencyState`：`RUNNING | SUCCESS | FAILED | SKIPPED`。
   - `MachineOverallStatus`：`offline | online | fault`；`AbnormalHandlingStatus`：`pending | handled`。
   - `ProgressStage`：`cycle_start | image_capture | frequency_collection | character_recognition | evidence_storage`；`ProgressStatus`：`running | success | failed`。
 - **易混术语与文字规格**：

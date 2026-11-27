@@ -12,7 +12,7 @@ from scripts import simulate_cycle as simulation_module
 from src.camera.camera import Camera
 from src.camera.hikrobot_sdk import PIXEL_TYPE_MONO8, CameraFrame
 from src.config_util import AppConfig
-from src.enums import EventType
+from src.enums import EventType, FrequencyMode
 
 
 @pytest.fixture
@@ -85,8 +85,9 @@ def test_simulated_bmp_encoding_failure_does_not_retry_as_jpg(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("image_format", ["jpg", "bmp"])
 @pytest.mark.parametrize("scenario", ["normal", "review"])
-async def test_simulation_counts_evidence_using_loaded_scenario_format(
-    tmp_path, monkeypatch, camera_frame, image_format, scenario
+@pytest.mark.parametrize("frequency_mode", list(FrequencyMode))
+async def test_simulation_preserves_evidence_format_and_injects_frequency(
+    tmp_path, monkeypatch, camera_frame, image_format, scenario, frequency_mode
 ):
     # 准备场景配置和同时包含两种后缀的证据目录。
     configuration = AppConfig(
@@ -94,6 +95,7 @@ async def test_simulation_counts_evidence_using_loaded_scenario_format(
         evidence_directory=tmp_path / "evidence",
         mvs_development_directory=tmp_path,
         evidence_image_format=image_format,
+        frequency_mode=frequency_mode,
     )
     evidence_directory = configuration.evidence_directory / "cycle-1"
     evidence_directory.mkdir(parents=True)
@@ -187,7 +189,9 @@ async def test_simulation_counts_evidence_using_loaded_scenario_format(
     assert result["evidence_image_format"] == image_format
     assert result["evidence_count"] == 1
     assert result["backup_lines"] == ("7654321B",)
+    assert result["final_frequency_hz"] == 50.0
     assert machine_factory.call_args.args[1].evidence_image_format == image_format
+    assert machine_factory.call_args.args[1].frequency_mode == FrequencyMode.ENABLED
     assert machine_factory.call_args.args[0].displacement_filter.motion_band == (480, 528)
     assert machine_factory.call_args.args[0].capture_fps == 20
     assert machine_factory.call_args.args[0].frequency_region == (20, 40, 320, 240)

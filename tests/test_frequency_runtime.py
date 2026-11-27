@@ -11,7 +11,15 @@ import numpy as np
 import pytest
 
 from src.config_util import MachineConfig
-from src.enums import CycleState, EventType, FrequencyState, MachineOverallStatus, OCRState
+from src.enums import (
+    CycleState,
+    EventType,
+    FrequencyMode,
+    FrequencyState,
+    MachineOverallStatus,
+    OCRState,
+    ProgressStage,
+)
 from src.evidence_storage import FREQUENCY_IMAGE_PATH
 from src.frequency_adapter import FrequencyAdapter
 from src.models import OCRResult, RuntimeEvent
@@ -276,6 +284,38 @@ async def test_black_screen_rejects_start_and_recovers_after_reset(tmp_path):
     assert record.needs_review and record.review_reason == "缺少频率"
     image = cv2.imread(str(record.evidence_directory / FREQUENCY_IMAGE_PATH))
     assert np.all(image == 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frequency_mode", [FrequencyMode.CAPTURE_ONLY, FrequencyMode.DISABLED])
+@pytest.mark.parametrize("event_type", [EventType.CYCLE_TIMEOUT, EventType.IO_INTERRUPTED, EventType.SHUTDOWN])
+async def test_frequency_bypass_interruption_cleans_up_without_recognition(tmp_path, frequency_mode, event_type):
+    """超时、IO 中断和停机取消本轮，跳过识别且不留正式证据。"""
+    machine, _ = make_machine(tmp_path, frequency_mode=frequency_mode, start_ignore_ms=1000)
+    machine.notify_cycle_progress = Mock()
+    adapter = machine.frequency_adapter
+    adapter.start_cycle = Mock()
+    adapter.finish_cycle = Mock()
+
+    await machine.process_event(RuntimeEvent(EventType.MACHINE_STARTED, machine.machine_config.machine_id))
+    cycle = machine.active_cycle
+    await machine.process_event(RuntimeEvent(event_type, cycle.machine_id, cycle.cycle_id))
+    await machine.release_resources("测试结束")
+
+    assert cycle.state == CycleState.FAILED
+    assert machine.active_cycle is None
+    assert machine.frequency_tail_cycle_id is None
+    assert not machine.cycle_contexts
+    adapter.start_cycle.assert_not_called()
+    adapter.finish_cycle.assert_not_called()
+    machine.database.write_cycle_record.assert_not_called()
+    machine.on_system_failure.assert_not_called()
+    if frequency_mode == FrequencyMode.DISABLED:
+        assert cycle.frequency_state == FrequencyState.SKIPPED
+        assert all(
+            call.args[2] != ProgressStage.FREQUENCY_COLLECTION
+            for call in machine.notify_cycle_progress.call_args_list
+        )
 
 
 @pytest.mark.asyncio
