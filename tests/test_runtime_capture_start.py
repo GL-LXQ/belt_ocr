@@ -37,12 +37,12 @@ async def capture_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(
         text_recognizer_module,
         "analyze_no_text_frame",
-        lambda image: SimpleNamespace(excluded=False),
+        lambda image, **options: SimpleNamespace(excluded=False),
     )
     monkeypatch.setattr(
         text_recognizer_module,
         "analyze_edge_text",
-        lambda image: SimpleNamespace(excluded=False),
+        lambda image, **options: SimpleNamespace(excluded=False),
     )
     monkeypatch.setattr(
         system_runtime_module, "TextRecognizer", lambda directory: recognizer

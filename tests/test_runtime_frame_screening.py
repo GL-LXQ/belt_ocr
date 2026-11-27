@@ -179,12 +179,12 @@ async def create_runtime(
     monkeypatch.setattr(
         text_recognizer_module,
         "analyze_no_text_frame",
-        lambda image: SimpleNamespace(excluded=False),
+        lambda image, **options: SimpleNamespace(excluded=False),
     )
     monkeypatch.setattr(
         text_recognizer_module,
         "analyze_edge_text",
-        lambda image: SimpleNamespace(excluded=False),
+        lambda image, **options: SimpleNamespace(excluded=False),
     )
     monkeypatch.setattr(
         system_runtime_module, "TextRecognizer", lambda directory: recognizer
@@ -476,12 +476,12 @@ async def test_qualified_capture_counts_passed_frames_and_keeps_frequency_runnin
         monkeypatch.setattr(
             text_recognizer_module,
             "analyze_no_text_frame",
-            lambda image: SimpleNamespace(excluded=(int(image[0, 0]) - 40) % 2 != 0),
+            lambda image, **options: SimpleNamespace(excluded=(int(image[0, 0]) - 40) % 2 != 0),
         )
         monkeypatch.setattr(
             text_recognizer_module,
             "analyze_edge_text",
-            lambda image: SimpleNamespace(excluded=(int(image[0, 0]) - 40) % 6 == 0),
+            lambda image, **options: SimpleNamespace(excluded=(int(image[0, 0]) - 40) % 6 == 0),
         )
         machine = runtime.machines["1"]
         context = await start_cycle(runtime)
@@ -581,11 +581,11 @@ async def test_qualified_capture_timeout_handles_partial_filtered_and_empty_fram
             monkeypatch.setattr(
                 text_recognizer_module,
                 "analyze_no_text_frame",
-                lambda image: SimpleNamespace(excluded=(int(image[0, 0]) - 40) % 2 != 0),
+                lambda image, **options: SimpleNamespace(excluded=(int(image[0, 0]) - 40) % 2 != 0),
             )
         elif frame_condition == "filtered":
             monkeypatch.setattr(
-                text_recognizer_module, "analyze_no_text_frame", lambda image: SimpleNamespace(excluded=True)
+                text_recognizer_module, "analyze_no_text_frame", lambda image, **options: SimpleNamespace(excluded=True)
             )
         else:
             def read_empty_frame(stop_requested, timeout_ms):
@@ -1248,7 +1248,7 @@ async def test_all_frames_filtered_keeps_original_review_order_without_ocr(
         monkeypatch.setattr(
             text_recognizer_module,
             "analyze_no_text_frame",
-            lambda image: SimpleNamespace(excluded=True),
+            lambda image, **options: SimpleNamespace(excluded=True),
         )
         analyze_edge_text = Mock(side_effect=AssertionError("不应执行边缘筛选"))
         enhance_image = Mock(side_effect=AssertionError("不应执行图像增强"))

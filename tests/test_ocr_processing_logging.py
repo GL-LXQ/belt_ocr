@@ -35,7 +35,7 @@ def _create_recognizer(monkeypatch, no_text_result, edge_result):
     recognizer.roi_config = SimpleNamespace(enabled=False)
     recognizer.preprocessor = _Preprocessor()
     monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_: ((0.0, 0.0), 0.1))
-    monkeypatch.setattr(text_recognizer_module, "analyze_no_text_frame", lambda image: no_text_result)
+    monkeypatch.setattr(text_recognizer_module, "analyze_no_text_frame", lambda image, **options: no_text_result)
     monkeypatch.setattr(text_recognizer_module, "analyze_edge_text", lambda image, **kwargs: edge_result)
     return recognizer
 
@@ -117,14 +117,21 @@ def test_camera_frame_is_converted_once_without_software_crop(monkeypatch):
 
 @pytest.mark.parametrize("error_type", [ValueError, cv2.error])
 @pytest.mark.parametrize(
-    "stage", ["convert_mono8_frame_to_array", "analyze_no_text_frame", "analyze_edge_text", "process"]
+    "stage",
+    [
+        "convert_mono8_frame_to_array",
+        "extract_text_components",
+        "analyze_no_text_frame",
+        "analyze_edge_text",
+        "process",
+    ],
 )
 def test_preparation_failure_keeps_exception_boundary(monkeypatch, caplog, stage, error_type):
     no_text_result = NoTextFilterResult(False, 8, 8, [], (0, 0, 2, 2))
     edge_result = EdgeFilterResult(False, (0, 2), 2, 2, 0.03, 4, 2.0, 10, 20, 10, 40, 0, 0, [])
     recognizer = _create_recognizer(monkeypatch, no_text_result, edge_result)
 
-    def fail_processing(*arguments):
+    def fail_processing(*arguments, **options):
         raise error_type("模拟处理失败")
 
     target = recognizer.preprocessor if stage == "process" else text_recognizer_module
@@ -245,7 +252,7 @@ def test_selection_uses_first_qualified_frames_and_keeps_pixels_and_evidence(mon
     monkeypatch.setattr(
         text_recognizer_module,
         "analyze_no_text_frame",
-        lambda image: replace(passed_filter, excluded=int(image[0, 0]) % 2 != 0),
+        lambda image, **options: replace(passed_filter, excluded=int(image[0, 0]) % 2 != 0),
     )
     enhanced_identifiers = []
 
@@ -307,8 +314,8 @@ def test_stage_timings_count_only_executed_operations(monkeypatch):
     # 第一帧无字淘汰，第二帧边缘淘汰，第三帧完成增强。
     no_text_results = iter([replace(passed_filter, excluded=True), passed_filter, passed_filter])
     edge_results = iter([replace(passed_edge, excluded=True), passed_edge])
-    monkeypatch.setattr(text_recognizer_module, "analyze_no_text_frame", lambda image: next(no_text_results))
-    monkeypatch.setattr(text_recognizer_module, "analyze_edge_text", lambda image: next(edge_results))
+    monkeypatch.setattr(text_recognizer_module, "analyze_no_text_frame", lambda image, **options: next(no_text_results))
+    monkeypatch.setattr(text_recognizer_module, "analyze_edge_text", lambda image, **options: next(edge_results))
     clock_ticks = count()
     monkeypatch.setattr(text_recognizer_module.time, "perf_counter", lambda: next(clock_ticks) / 1000)
     selection = recognizer.select_qualified_frames(tuple(_create_frame(index) for index in range(1, 4)))

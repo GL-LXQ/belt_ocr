@@ -2,7 +2,6 @@
 
 from bisect import bisect_left
 from dataclasses import dataclass
-from math import ceil
 from pathlib import Path
 
 import cv2
@@ -26,7 +25,6 @@ MAX_WIDTH_HEIGHT_RATIO = 1.3  # 连通域宽度最多是高度的 1.3 倍；横�
 # 背景模糊
 MIN_BLUR_SIGMA = 2.0  # 最小高斯模糊强度；主要影响窄图，通常不调整
 BLUR_WIDTH_DIVISOR = 160  # 模糊强度计算系数；调大减弱模糊，调小增强模糊
-HALO_SIGMA_MULTIPLIER = 5  # 模糊额外取样宽度倍数；取样不足时调大，通常不调整
 
 
 def get_bright_pixel_mask(gray: np.ndarray, sigma: float) -> np.ndarray:
@@ -53,27 +51,48 @@ def find_qualified_components(binary_image: np.ndarray) -> list[list[int]]:
     Returns:
         list[list[int]]  # 每项为 [x, y, width, height] 的合格连通域框
     """
+    # 跳过背景，读取完整连通域的宽、高和面积。
     _, _, stats, _ = cv2.connectedComponentsWithStats(binary_image)
-    boxes = []
-    for (
-        component_x,
-        component_y,
-        component_width,
-        component_height,
-        component_area,
-    ) in stats[1:]:
-        if (
-            component_area >= MIN_COMPONENT_AREA
-            and component_height >= MIN_COMPONENT_HEIGHT
-            and component_width <= MAX_WIDTH_HEIGHT_RATIO * component_height
-        ):
-            boxes.append([
-                int(component_x),
-                int(component_y),
-                int(component_width),
-                int(component_height),
-            ])
-    return boxes
+    components = stats[1:]
+    widths = components[:, cv2.CC_STAT_WIDTH]
+    heights = components[:, cv2.CC_STAT_HEIGHT]
+    areas = components[:, cv2.CC_STAT_AREA]
+
+    # 保留合格字块的原始外接框。
+    qualified = (areas >= MIN_COMPONENT_AREA) & (heights >= MIN_COMPONENT_HEIGHT)
+    qualified &= widths <= MAX_WIDTH_HEIGHT_RATIO * heights
+    return components[qualified, :cv2.CC_STAT_AREA].tolist()
+
+
+@dataclass
+class TextComponents:
+    """同一张原始 ROI 或完整行带的亮像素掩码和合格字块。"""
+
+    bright_mask: np.ndarray
+    boxes: list[list[int]]
+    sigma: float
+
+
+def extract_text_components(image: np.ndarray) -> TextComponents:
+    """在整幅输入图上提取亮像素和合格字块。
+
+    Args:
+        image: 原始 ROI 或指定行带的灰度图或 BGR 图。
+
+    Returns:
+        掩码、相对输入图的完整字块框和高斯模糊参数。
+    """
+    # 将原始图像转换为灰度。
+    if image.size == 0:
+        raise ValueError("字块检测不接受空图像")
+    if image.ndim not in (2, 3):
+        raise ValueError("字块检测只支持灰度或 BGR 图像")
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+
+    # 按输入的完整宽度提取亮像素，再筛选连通域。
+    sigma = max(MIN_BLUR_SIGMA, gray.shape[1] / BLUR_WIDTH_DIVISOR)
+    bright_mask = get_bright_pixel_mask(gray, sigma)
+    return TextComponents(bright_mask, find_qualified_components(bright_mask), sigma)
 
 
 @dataclass
@@ -111,10 +130,10 @@ class EdgeFilterResult:
                     "edge_ratio": 0.03,  # 边缘区域比例
                     "edge_width": 4,  # 单侧边缘宽度
                     "sigma": 2.0,  # 高斯模糊参数
-                    "min_height": 6,  # 最小字符高度
-                    "min_area": 6,  # 最小连通域面积
-                    "halo": 10,  # 边缘扩展宽度
-                    "contrast_threshold": 35,  # 亮度差阈值
+                    "min_height": 10,  # 最小字符高度
+                    "min_area": 20,  # 最小连通域面积
+                    "halo": 0,  # 使用完整行带
+                    "contrast_threshold": 30,  # 亮度差阈值
                     "left_hits": 0,  # 左侧命中数量
                     "right_hits": 0,  # 右侧命中数量
                     "boxes": [],  # 命中框列表
@@ -145,149 +164,100 @@ def analyze_edge_text(
     belt_y: tuple[int, int] | None = None,
     debug_path: str | Path | None = None,
     collect_all_boxes: bool = False,
+    components: TextComponents | None = None,
 ) -> EdgeFilterResult:
-    """执行边缘文字检测并返回详细结果。
+    """用完整字块框判断是否有文字进入左右边缘区。
 
     Args:
-        image: 待检测的灰度或 BGR 图像数组。
-        edge_ratio: 左右边缘检测区域占图像宽度的比例。
-        belt_y: 检测区域的上、下边界，不传时使用完整图像高度。
-        debug_path: 可选的调试图片输出路径。
+        image: 原始灰度图或 BGR 图。
+        edge_ratio: 单侧边缘宽度占图像宽度的比例。
+        belt_y: 检测行带的起始行和结束行，不含结束行，默认使用整图。
+        debug_path: 调试图片输出路径，图中标出边缘区亮像素和完整命中框。
+        collect_all_boxes: 保留全部命中框。默认只返回首个，输出调试图时保留全部。
+        components: 对同一行带完整宽度的提取结果，省略时从图中提取。
 
     Returns:
-        返回示例：
-            EdgeFilterResult(
-                excluded=False,  # 是否应淘汰图片
-                belt_y=(0, 100),  # 实际检测行范围
-                image_width=100,  # 图片宽度
-                image_height=100,  # 图片高度
-                edge_ratio=0.03,  # 边缘区域比例
-                edge_width=4,  # 单侧边缘宽度
-                sigma=2.0,  # 高斯模糊参数
-                min_height=6,  # 最小字符高度
-                min_area=6,  # 最小连通域面积
-                halo=10,  # 边缘扩展宽度
-                left_hits=0,  # 左侧命中数量
-                right_hits=0,  # 右侧命中数量
-                boxes=[],  # 命中框列表
-            )
+        左右各自的命中总数，以及原图坐标下不重复的命中框。
     """
-    # 将输入图像转换为灰度图，并检查检测参数。
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    # 检查边缘比例和检测行带。
     if not 0 < edge_ratio < 0.5:
         raise ValueError("edge_ratio 必须大于 0 且小于 0.5")
-    height, width = gray.shape
-    if belt_y is None:
-        belt_y = (0, height)
-    top, bottom = belt_y
+    height, width = image.shape[:2]
+    top, bottom = (0, height) if belt_y is None else belt_y
     if not 0 <= top < bottom <= height:
         raise ValueError("belt_y 必须是有效的 (上边, 下边) 像素行范围")
 
-    # 按图像尺寸计算边缘文字检测参数。
-    band = gray[top:bottom]
-    sigma = max(MIN_BLUR_SIGMA, width / BLUR_WIDTH_DIVISOR)
+    # 单独调用时在整段行带上提取字块。
+    if components is None:
+        components = extract_text_components(image[top:bottom])
     edge_width = max(MIN_EDGE_WIDTH, round(width * edge_ratio))
-    min_height = MIN_COMPONENT_HEIGHT
-    min_area = MIN_COMPONENT_AREA
 
-    halo = ceil(HALO_SIGMA_MULTIPLIER * sigma)
-    if height < min_height and debug_path is None:
-        return EdgeFilterResult(
-            excluded=False,
-            belt_y=(top, bottom),
-            image_width=width,
-            image_height=height,
-            edge_ratio=edge_ratio,
-            edge_width=edge_width,
-            sigma=sigma,
-            min_height=min_height,
-            min_area=min_area,
-            halo=halo,
-            contrast_threshold=CONTRAST_THRESHOLD,
-            left_hits=0,
-            right_hits=0,
-            boxes=[],
-        )
-    debug = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR) if debug_path is not None else None
-    boxes: list[list[int]] = []
-    left_hits = 0
-    right_hits = 0
+    # 按字块左右边界分别计数，每个命中框只记录一次。
+    left_hits = right_hits = 0
+    boxes = []
+    for box_x, box_y, box_width, box_height in components.boxes:
+        left_hit = box_x < edge_width
+        right_hit = box_x + box_width > width - edge_width
+        left_hits += left_hit
+        right_hits += right_hit
+        if (left_hit or right_hit) and (collect_all_boxes or debug_path is not None or not boxes):
+            boxes.append([box_x, top + box_y, box_width, box_height])
 
-    # 分别提取左右边缘的亮度差异，并通过连通域判断疑似字符。
-    for left in (True, False):
-        region = band[:, :edge_width + halo] if left else band[:, -edge_width - halo:]
-        bright_mask = get_bright_pixel_mask(region, sigma)
-        side = bright_mask[:, :edge_width] if left else bright_mask[:, -edge_width:]
-        offset = 0 if left else width - edge_width
-        if debug is not None:
-            debug_side = debug[top:bottom, offset:offset + edge_width]
-            debug_side[side != 0] = (255, 255, 0)
-        side_boxes = [
-            [
-                offset + component_x,
-                top + component_y,
-                component_width,
-                component_height,
-            ]
-            for component_x, component_y, component_width, component_height
-            in find_qualified_components(side)
-        ]
-        if debug_path is None and not collect_all_boxes and side_boxes:
-            return EdgeFilterResult(
-                excluded=True,
-                belt_y=(top, bottom),
-                image_width=width,
-                image_height=height,
-                edge_ratio=edge_ratio,
-                edge_width=edge_width,
-                sigma=sigma,
-                min_height=min_height,
-                min_area=min_area,
-                halo=halo,
-                contrast_threshold=CONTRAST_THRESHOLD,
-                left_hits=len(side_boxes) if left else 0,
-                right_hits=len(side_boxes) if not left else 0,
-                boxes=[side_boxes[0]],
-            )
-        if left:
-            left_hits = len(side_boxes)
-        else:
-            right_hits = len(side_boxes)
-        boxes.extend(side_boxes)
-
-    # 需要调试输出时保存标记后的图像。
-    if debug is not None:
-        green = (0, 255, 0)
-        for edge_line_x in (edge_width, width - edge_width):
-            cv2.line(debug, (edge_line_x, top), (edge_line_x, bottom - 1), green, 1)
-        for edge_line_y in (top, bottom - 1):
-            cv2.line(debug, (0, edge_line_y), (width - 1, edge_line_y), green, 1)
-        for hit_x, hit_y, box_width, box_height in boxes:
-            cv2.rectangle(
-                debug,
-                (hit_x, hit_y),
-                (hit_x + box_width - 1, hit_y + box_height - 1),
-                (0, 0, 255),
-                2,
-            )
-        _write_debug(debug_path, debug)
-
-    return EdgeFilterResult(
-        excluded=bool(boxes),
+    # 保留调试报告的字段，整幅行带检测的扩展宽度为零。
+    result = EdgeFilterResult(
+        excluded=left_hits > 0 or right_hits > 0,
         belt_y=(top, bottom),
         image_width=width,
         image_height=height,
         edge_ratio=edge_ratio,
         edge_width=edge_width,
-        sigma=sigma,
-        min_height=min_height,
-        min_area=min_area,
-        halo=halo,
+        sigma=components.sigma,
+        min_height=MIN_COMPONENT_HEIGHT,
+        min_area=MIN_COMPONENT_AREA,
+        halo=0,
         contrast_threshold=CONTRAST_THRESHOLD,
         left_hits=left_hits,
         right_hits=right_hits,
         boxes=boxes,
     )
+
+    # 按需写入标注图。
+    if debug_path is not None:
+        _write_debug(debug_path, draw_edge_hits(image, components.bright_mask, result))
+    return result
+
+
+def draw_edge_hits(image: np.ndarray, bright_mask: np.ndarray, result: EdgeFilterResult) -> np.ndarray:
+    """在原图上标出边缘区亮像素、检测边界及完整命中框。
+
+    Args:
+        image: 原始灰度图或 BGR 图。
+        bright_mask: 检测行带的亮像素掩码。
+        result: 该图的边缘判定结果。
+
+    Returns:
+        带标注的 BGR 图片。
+    """
+    # 在原图的灰度底图上标出两侧的亮像素。
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    marked = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    top, bottom = result.belt_y
+    for side in (slice(None, result.edge_width), slice(-result.edge_width, None)):
+        side_pixels = marked[top:bottom, side]
+        side_pixels[bright_mask[:, side] != 0] = (255, 255, 0)
+
+    # 绘制两条边缘线和行带的上下边界。
+    green = (0, 255, 0)
+    for edge_x in (result.edge_width, result.image_width - result.edge_width):
+        cv2.line(marked, (edge_x, top), (edge_x, bottom - 1), green, 1)
+    for edge_y in (top, bottom - 1):
+        cv2.line(marked, (0, edge_y), (result.image_width - 1, edge_y), green, 1)
+
+    # 用原图坐标绘制完整命中框。
+    for box_x, box_y, box_width, box_height in result.boxes:
+        bottom_right = (box_x + box_width - 1, box_y + box_height - 1)
+        cv2.rectangle(marked, (box_x, box_y), bottom_right, (0, 0, 255), 2)
+    return marked
 
 
 def _write_debug(path: str | Path, image: np.ndarray) -> None:
@@ -445,11 +415,12 @@ def find_largest_component_cluster(
     return maximum_count, best_window
 
 
-def analyze_no_text_frame(image: np.ndarray) -> NoTextFilterResult:
+def analyze_no_text_frame(image: np.ndarray, *, components: TextComponents | None = None) -> NoTextFilterResult:
     """分析 ROI 是否存在局部聚集的疑似文字连通域。
 
     Args:
         image: 已完成 ROI 裁剪的灰度或 BGR 图像数组。
+        components: 同一 ROI 已提取的全图字块，省略时从图中提取。
 
     Returns:
         NoTextFilterResult(
@@ -460,24 +431,14 @@ def analyze_no_text_frame(image: np.ndarray) -> NoTextFilterResult:
             cluster_window=None,  # 最佳聚集窗口
         )
     """
-    if image.size == 0:
-        raise ValueError("无字帧检测不接受空图像")
-    if image.ndim == 3:
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    elif image.ndim == 2:
-        gray = image
-    else:
-        raise ValueError("无字帧检测只支持灰度或 BGR 图像")
+    # 单独调用时提取本图的合格字块。
+    if components is None:
+        components = extract_text_components(image)
+    height, width = image.shape[:2]
 
-    width = gray.shape[1]
-    sigma = max(MIN_BLUR_SIGMA, width / BLUR_WIDTH_DIVISOR)
-    bright_mask = get_bright_pixel_mask(gray, sigma)
-    boxes = find_qualified_components(bright_mask)
-    max_cluster_count, cluster_window = find_largest_component_cluster(
-        boxes,
-        image_width=gray.shape[1],
-        image_height=gray.shape[0],
-    )
+    # 统计完整字块在聚集窗口内的最大数量。
+    boxes = components.boxes
+    max_cluster_count, cluster_window = find_largest_component_cluster(boxes, width, height)
     return NoTextFilterResult(
         excluded=max_cluster_count < MIN_CLUSTER_COMPONENT_COUNT,
         component_count=len(boxes),

@@ -174,7 +174,7 @@ async def test_parallel_screening_skips_prefiltered_frames_and_orders_baseline_c
     recognizer = recognizer_module.TextRecognizer.__new__(recognizer_module.TextRecognizer)
     first_started, unblock_first, third_waiting = Event(), Event(), Event()
 
-    def analyze_no_text(image):
+    def analyze_no_text(image, *, components):
         marker = int(image[0, 0])
         if marker == 1:
             first_started.set()
@@ -201,7 +201,7 @@ async def test_parallel_screening_skips_prefiltered_frames_and_orders_baseline_c
     monkeypatch.setattr(
         recognizer_module,
         "analyze_edge_text",
-        lambda image: SimpleNamespace(excluded=False, left_hits=0, right_hits=0, edge_width=10),
+        lambda image, **options: SimpleNamespace(excluded=False, left_hits=0, right_hits=0, edge_width=10),
     )
 
     # 用 3 个工作线程并发提交 3 帧：帧 2 提前跳过，帧 3 等待帧 1 完成。

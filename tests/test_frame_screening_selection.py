@@ -3,6 +3,7 @@
 from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import cv2
 import numpy as np
@@ -37,6 +38,53 @@ def create_camera_frame(identifier):
         lost_packet_count=0,
         image_bytes=bytes([identifier]) * 4,
     )
+
+
+@pytest.mark.parametrize("collect_debug", [False, True])
+def test_screening_extracts_components_once_and_skips_rejected_frames(monkeypatch, collect_debug):
+    """每帧只做一次模糊和连通域分析，两道初筛分别短路和计数。"""
+    blank = np.zeros((60, 200), dtype=np.uint8)
+    centered = blank.copy()
+    centered[14:28, 80:84] = 255
+    centered[14:28, 94:98] = 255
+
+    # 第二张另加左右各一个字块，第三张仅保留中间的聚集字块。
+    edged = centered.copy()
+    edged[18:32, 5:9] = 255
+    edged[18:32, 192:196] = 255
+    frames = tuple(
+        replace(create_camera_frame(index), height=60, width=200, image_bytes=image.tobytes())
+        for index, image in enumerate((blank, edged, centered), start=1)
+    )
+
+    # 在正式流水线上记录图像运算和位移排序的调用。
+    recognizer = create_recognizer()
+    blur = Mock(wraps=cv2.GaussianBlur)
+    components = Mock(wraps=cv2.connectedComponentsWithStats)
+    skip_frame = Mock(wraps=recognizer._skip_frame_displacement)
+    evaluate_frame = Mock(wraps=recognizer._evaluate_frame_displacement)
+    monkeypatch.setattr(cv2, "GaussianBlur", blur)
+    monkeypatch.setattr(cv2, "connectedComponentsWithStats", components)
+    monkeypatch.setattr(recognizer, "_skip_frame_displacement", skip_frame)
+    monkeypatch.setattr(recognizer, "_evaluate_frame_displacement", evaluate_frame)
+
+    # 检查每次提取都覆盖完整原图，以及每一关的通过数。
+    records = {} if collect_debug else None
+    _, selected = recognizer.prepare_frames_for_ocr("cycle", "capture", "camera", frames, frame_debug_records=records)
+    assert [call.args[0].shape for call in blur.call_args_list] == [(60, 200)] * 3
+    assert [call.args[0].shape for call in components.call_args_list] == [(60, 200)] * 3
+    assert selected.stats.no_text_remaining_count == 2
+    assert selected.stats.edge_remaining_count == selected.stats.displacement_remaining_count == len(selected) == 1
+
+    # 两种淘汰都推进位移排序，只有第三帧执行位移判定。
+    assert [call.args[1] for call in skip_frame.call_args_list] == [1, 2]
+    assert [call.args[1] for call in evaluate_frame.call_args_list] == [3]
+    if collect_debug:
+        assert records[1]["stage_outcome"] == "discard_no_text"
+        assert "edge" not in records[1] and "displacement" not in records[1]
+        assert records[2]["stage_outcome"] == "discard_edge" and "displacement" not in records[2]
+        assert (records[2]["edge"]["left_hits"], records[2]["edge"]["right_hits"]) == (1, 1)
+        assert records[2]["edge"]["boxes"] == [[5, 18, 4, 14], [192, 18, 4, 14]]
 
 
 def test_create_cycle_frame_preserves_identity_pixels_and_receiving_time(monkeypatch):
@@ -78,12 +126,12 @@ def test_incremental_screening_keeps_serial_selection_pixels_and_metadata(monkey
     monkeypatch.setattr(
         text_recognizer_module,
         "analyze_no_text_frame",
-        lambda image: SimpleNamespace(excluded=int(image[0, 0]) % 2 != 0),
+        lambda image, **options: SimpleNamespace(excluded=int(image[0, 0]) % 2 != 0),
     )
     monkeypatch.setattr(
         text_recognizer_module,
         "analyze_edge_text",
-        lambda image: SimpleNamespace(excluded=int(image[0, 0]) % 6 == 0),
+        lambda image, **options: SimpleNamespace(excluded=int(image[0, 0]) % 6 == 0),
     )
     recognizer = create_recognizer()
     camera_frames = tuple(create_camera_frame(number) for number in range(1, 91))

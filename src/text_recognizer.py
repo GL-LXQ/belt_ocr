@@ -38,6 +38,7 @@ from src.ocr_pipeline.image_filters import (
     MIN_CLUSTER_COMPONENT_COUNT,
     analyze_edge_text,
     analyze_no_text_frame,
+    extract_text_components,
 )
 from src.ocr_pipeline.config import load_ocr_pipeline_config
 from src.ocr_pipeline.ocr_subprocess import OcrProcess
@@ -692,10 +693,11 @@ class TextRecognizer:
         if debug_record is not None:
             debug_record["roi_size"] = [int(roi_image.shape[1]), int(roi_image.shape[0])]
 
-        # 在未经增强的 ROI 上执行无字帧过滤。
+        # 在原始 ROI 上提取全图字块，按聚集数量判断是否无字。
         no_text_started_at = time.perf_counter()
         try:
-            no_text_result = analyze_no_text_frame(roi_image)
+            components = extract_text_components(roi_image)
+            no_text_result = analyze_no_text_frame(roi_image, components=components)
         except (ValueError, cv2.error) as error:
             logger.error(
                 "图片准备失败 cycle_id=%s 图片：第%03d张 frame_id=%s 失败阶段：无字帧过滤 原因：%s",
@@ -722,12 +724,13 @@ class TextRecognizer:
             return None
         stats.no_text_remaining_count += 1
 
-        # 只有通过无字帧过滤，才继续执行边缘文字过滤。
+        # 复用同一组完整字块框，检查是否进入左右边缘区。
         edge_started_at = time.perf_counter()
         try:
-            edge_result = (
-                analyze_edge_text(roi_image, collect_all_boxes=True)
-                if debug_record is not None else analyze_edge_text(roi_image)
+            edge_result = analyze_edge_text(
+                roi_image,
+                collect_all_boxes=debug_record is not None,
+                components=components,
             )
         except (ValueError, cv2.error) as error:
             logger.error(

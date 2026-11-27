@@ -21,8 +21,9 @@ def test_select_first_qualified_frames_preserves_capture_order_and_pixels(
     recognizer = text_recognizer_module.TextRecognizer.__new__(text_recognizer_module.TextRecognizer)
     recognizer.preprocessor = ImagePreprocessor(SimpleNamespace(enabled=False))
     monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_: ((0.0, 0.0), 0.1))
-    monkeypatch.setattr(text_recognizer_module, "analyze_no_text_frame", lambda image: SimpleNamespace(excluded=False))
-    monkeypatch.setattr(text_recognizer_module, "analyze_edge_text", lambda image: SimpleNamespace(excluded=False))
+    passed = SimpleNamespace(excluded=False)
+    monkeypatch.setattr(text_recognizer_module, "analyze_no_text_frame", lambda image, **options: passed)
+    monkeypatch.setattr(text_recognizer_module, "analyze_edge_text", lambda image, **options: passed)
 
     # 使用递减的相机编号，保持输入顺序与编号排序不同。
     frames = []

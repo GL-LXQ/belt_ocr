@@ -24,7 +24,7 @@ DEFAULT_OUTPUT_DIRECTORY = PROJECT_DIRECTORY / "ocr_debug/output"
 from src.config_util import load_displacement_filter_config
 from src.ocr_pipeline.config import load_ocr_pipeline_config
 from src.ocr_pipeline.displacement_filter import CycleDisplacementFilter
-from src.ocr_pipeline.image_filters import analyze_edge_text, analyze_no_text_frame
+from src.ocr_pipeline.image_filters import analyze_edge_text, analyze_no_text_frame, extract_text_components
 from src.ocr_pipeline.image_preprocess import prepare_roi
 
 
@@ -152,9 +152,12 @@ def run_displacement_debug(
         roi_image = prepared_roi.image
         sensor_roi_y = configuration.roi.y if input_is_roi else prepared_roi.off_y
 
-        # 依次执行无字过滤和边缘过滤，前置淘汰帧不进入位移过滤。
-        no_text = analyze_no_text_frame(roi_image)
-        edge = None if no_text.excluded else analyze_edge_text(roi_image)
+        # 从原始 ROI 提取字块，先检查是否有文字聚集。
+        components = extract_text_components(roi_image)
+        no_text = analyze_no_text_frame(roi_image, components=components)
+
+        # 通过无字过滤的帧复用全图字块检查边缘。
+        edge = None if no_text.excluded else analyze_edge_text(roi_image, components=components, collect_all_boxes=True)
 
         # 对通过初筛的每张图执行位移过滤。
         displacement = None

@@ -72,12 +72,12 @@ def debug_cycle(tmp_path, monkeypatch):
     # 流程专项让图片通过初筛，筛选专项单独替换对应结果。
     monkeypatch.setattr(
         debug, "analyze_no_text_frame",
-        lambda image: NoTextFilterResult(False, 8, 5, [], None),
+        lambda image, **options: NoTextFilterResult(False, 8, 5, [], None),
     )
     monkeypatch.setattr(
         debug, "analyze_edge_text",
-        lambda image, debug_path: EdgeFilterResult(
-            False, (0, 100), 240, 100, .03, 7, 2., 10, 20, 10, 30, 0, 0, []
+        lambda image, **options: EdgeFilterResult(
+            False, (0, image.shape[0]), image.shape[1], image.shape[0], .03, 7, 2., 10, 20, 0, 30, 0, 0, []
         ),
     )
     input_directory = tmp_path / "input"

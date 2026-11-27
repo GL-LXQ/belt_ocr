@@ -95,12 +95,12 @@ def probability_environment(tmp_path, monkeypatch, probability_maps):
     # 让所有图片通过原有初筛，进入完整识别周期。
     monkeypatch.setattr(
         debug, "analyze_no_text_frame",
-        lambda image: NoTextFilterResult(False, 8, 5, [], None),
+        lambda image, **options: NoTextFilterResult(False, 8, 5, [], None),
     )
     monkeypatch.setattr(
         debug, "analyze_edge_text",
-        lambda image, debug_path: EdgeFilterResult(
-            False, (0, 100), 240, 100, .03, 7, 2., 10, 20, 10, 30, 0, 0, []
+        lambda image, **options: EdgeFilterResult(
+            False, (0, image.shape[0]), image.shape[1], image.shape[0], .03, 7, 2., 10, 20, 0, 30, 0, 0, []
         ),
     )
     input_directory = tmp_path / "input"

@@ -43,11 +43,11 @@ DEFAULT_INPUT_PATH = PROJECT_ROOT / "images" / "test"
 from src.ocr_pipeline.image_filters import (
     CLUSTER_WINDOW_HEIGHT,
     CLUSTER_WINDOW_WIDTH,
-    EdgeFilterResult,
     MIN_CLUSTER_COMPONENT_COUNT,
-    NoTextFilterResult,
     analyze_edge_text,
     analyze_no_text_frame,
+    draw_edge_hits,
+    extract_text_components,
 )
 from src.ocr_pipeline.config import load_ocr_pipeline_config
 from src.ocr_pipeline.backends.paddle_ocr_backend import PaddleOCRBackend
@@ -586,7 +586,7 @@ def prepare_debug_image(
         "steps": [],
         "ocr": {"executed": False, "lines": [], "blocks": []},
     }
-    excluded = False
+    edge_result = None
     error_message = None
     failure_stage = "读取图片"
     logger.debug("\n【图片%03d】%s", image_index, image_path.name)
@@ -661,7 +661,8 @@ def prepare_debug_image(
         # 分析原始 ROI 中的疑似文字连通域。
         failure_stage = "无字帧过滤"
         no_text_started_at = perf_counter()
-        no_text_result: NoTextFilterResult = analyze_no_text_frame(roi_image)
+        components = extract_text_components(roi_image)
+        no_text_result = analyze_no_text_frame(roi_image, components=components)
         no_text_elapsed_ms = (perf_counter() - no_text_started_at) * 1000
         logger.debug(
             "03 无字帧过滤：%s，疑似文字连通域%d个，最大聚集%d个，耗时%.3fms",
@@ -720,52 +721,52 @@ def prepare_debug_image(
             },
         )
 
-        # 分析原始 ROI 的左右边缘并生成调试图片。
-        failure_stage = "边缘文字过滤"
-        edge_started_at = perf_counter()
-        next_step_index += 1
+        # 为边缘图保留原有文件编号，无字淘汰帧跳过该步骤。
         stage_file_index += 1
-        edge_debug_path = output_directory / f"{stage_file_index:02d}_edge_filter.png"
-        edge_result: EdgeFilterResult = analyze_edge_text(
-            roi_image, debug_path=edge_debug_path
-        )
-        edge_elapsed_ms = (perf_counter() - edge_started_at) * 1000
-        excluded = no_text_result.excluded or edge_result.excluded
-        logger.debug(
-            "04 边缘文字过滤：%s，左侧%d个，右侧%d个，耗时%.3fms（含过滤标注保存）",
-            "淘汰" if edge_result.excluded else "通过",
-            edge_result.left_hits, edge_result.right_hits, edge_elapsed_ms,
-        )
+        excluded = no_text_result.excluded
+        if not excluded:
+            next_step_index += 1
+            failure_stage = "边缘文字过滤"
 
-        # 保存边缘过滤步骤及真实检测结果。
-        if edge_debug_path.is_file():
-            edge_image = cv2.imdecode(
-                np.fromfile(str(edge_debug_path), dtype=np.uint8),
-                cv2.IMREAD_UNCHANGED,
+            # 用完整字块框判断是否进入左右边缘区。
+            edge_started_at = perf_counter()
+            edge_result = analyze_edge_text(roi_image, components=components, collect_all_boxes=True)
+
+            # 在原图上标出边缘亮像素和命中框。
+            edge_image = draw_edge_hits(roi_image, components.bright_mask, edge_result)
+            edge_elapsed_ms = (perf_counter() - edge_started_at) * 1000
+
+            # 记录边缘阶段的计数与耗时。
+            excluded = edge_result.excluded
+            logger.debug(
+                "04 边缘文字过滤：%s，左侧%d个，右侧%d个，耗时%.3fms（含标注绘制）",
+                "淘汰" if edge_result.excluded else "通过",
+                edge_result.left_hits,
+                edge_result.right_hits,
+                edge_elapsed_ms,
             )
-        else:
-            edge_image = roi_image.copy()
-            write_image(edge_debug_path, edge_image)
-        save_step(
-            result["steps"],
-            edge_image,
-            output_directory,
-            index=next_step_index,
-            file_index=stage_file_index,
-            name="edge_filter",
-            parameters={
-                "edge_ratio": edge_result.edge_ratio,
-                "belt_y": list(edge_result.belt_y),
-                "edge_width": edge_result.edge_width,
-                "sigma": edge_result.sigma,
-                "min_height": edge_result.min_height,
-                "min_area": edge_result.min_area,
-                "halo": edge_result.halo,
-                "contrast_threshold": edge_result.contrast_threshold,
-            },
-            elapsed_ms=edge_elapsed_ms,
-            result=edge_result.to_dict(),
-        )
+
+            # 保存边缘过滤步骤及真实检测结果。
+            save_step(
+                result["steps"],
+                edge_image,
+                output_directory,
+                index=next_step_index,
+                file_index=stage_file_index,
+                name="edge_filter",
+                parameters={
+                    "edge_ratio": edge_result.edge_ratio,
+                    "belt_y": list(edge_result.belt_y),
+                    "edge_width": edge_result.edge_width,
+                    "sigma": edge_result.sigma,
+                    "min_height": edge_result.min_height,
+                    "min_area": edge_result.min_area,
+                    "halo": edge_result.halo,
+                    "contrast_threshold": edge_result.contrast_threshold,
+                },
+                elapsed_ms=edge_elapsed_ms,
+                result=edge_result.to_dict(),
+            )
 
         def save_preprocess(step_index, step, stage_image, elapsed_ms):
             """保存一个预处理阶段及其真实耗时。
@@ -868,7 +869,10 @@ def prepare_debug_image(
         if "no_text_result" in locals()
         else {"implemented": True, "excluded": False}
     )
-    result["edge_filter"] = {"excluded": edge_result.excluded if "edge_result" in locals() else False}
+    result["edge_filter"] = {
+        "executed": edge_result is not None,
+        "excluded": edge_result.excluded if edge_result is not None else False,
+    }
     excluded = result["no_text_filter"]["excluded"] or result["edge_filter"]["excluded"]
     result["excluded"] = excluded
     result["status"] = "failed" if error_message else "prepared"

@@ -40,10 +40,10 @@ def create_picture(directory: Path, filename: str, value: int, *, height: int = 
 def phase_sequence(tmp_path, monkeypatch):
     """提供含贴边、位移不足、位移达标、无字与低响应宽进的 6 帧序列。"""
     # 模拟无字和边缘规则：帧 5 无字淘汰，帧 2 贴边淘汰。
-    monkeypatch.setattr(debug, "analyze_no_text_frame", lambda image: NoTextFilterResult(
+    monkeypatch.setattr(debug, "analyze_no_text_frame", lambda image, **options: NoTextFilterResult(
         int(image[0, 0]) == 5, 5, 3, [], None,
     ))
-    edge_filter = Mock(side_effect=lambda image: EdgeFilterResult(
+    edge_filter = Mock(side_effect=lambda image, **options: EdgeFilterResult(
         int(image[0, 0]) == 2, (0, 192), 1280, 192, 0.03, 38, 8, 10, 20, 40, 30, 0, 0, [],
     ))
     monkeypatch.setattr(debug, "analyze_edge_text", edge_filter)
@@ -95,11 +95,12 @@ def test_replay_decouples_prefilters_and_compares_eligible_frames_to_baseline(
 
 def test_roi_input_preserves_dimensions_and_sensor_rows(tmp_path, configuration_path, monkeypatch):
     """相机已裁剪图使用实拍尺寸和配置的传感器行号。"""
-    monkeypatch.setattr(debug, "analyze_no_text_frame", lambda image: NoTextFilterResult(False, 5, 3, [], None))
+    passed = NoTextFilterResult(False, 5, 3, [], None)
+    monkeypatch.setattr(debug, "analyze_no_text_frame", lambda image, **options: passed)
     monkeypatch.setattr(
         debug,
         "analyze_edge_text",
-        lambda image: EdgeFilterResult(False, (0, 120), 1280, 120, 0.03, 38, 8, 10, 20, 40, 30, 0, 0, []),
+        lambda image, **options: EdgeFilterResult(False, (0, 120), 1280, 120, 0.03, 38, 8, 10, 20, 40, 30, 0, 0, []),
     )
     input_path = create_picture(tmp_path, "roi.png", 15, height=120)
     report = debug.run_displacement_debug(

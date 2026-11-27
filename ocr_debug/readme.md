@@ -26,7 +26,7 @@ uv run python ocr_debug/debug_ocr_image.py
 | `00_original.png` | 原始图片。 |
 | `01_roi.png` | 默认调试 ROI 处理后的图片；已裁剪输入保持原区域。 |
 | `02_no_text_filter.png` | 无字帧初筛标注。 |
-| `03_edge_filter.png` | 边缘文字初筛标注。 |
+| `03_edge_filter.png` | 通过无字过滤后生成。绿线标记边缘区，红框圈出进入边缘区的完整字块。 |
 | `04_*.png`、`05_*.png` 等 | 各项已启用的增强步骤，按执行顺序编号。 |
 | `model_input.png` | 预处理完成后交给 OCR 后端的完整增强图，也是第一次 DET 的接口输入。 |
 | `cls/input_XX.png` | 实际送入方向分类模型的文字裁剪图，补判继续编号；未执行时不生成。 |

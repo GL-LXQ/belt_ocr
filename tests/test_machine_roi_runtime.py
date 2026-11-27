@@ -100,8 +100,9 @@ def test_different_sized_camera_frames_keep_local_origin_without_yaml_recrop(tmp
         encoding="utf-8",
     )
     recognizer = TextRecognizer(tmp_path, ocr_pool=Mock())
-    monkeypatch.setattr(recognizer_module, "analyze_no_text_frame", lambda image: SimpleNamespace(excluded=False))
-    monkeypatch.setattr(recognizer_module, "analyze_edge_text", lambda image: SimpleNamespace(excluded=False))
+    passed = SimpleNamespace(excluded=False)
+    monkeypatch.setattr(recognizer_module, "analyze_no_text_frame", lambda image, **options: passed)
+    monkeypatch.setattr(recognizer_module, "analyze_edge_text", lambda image, **options: passed)
     enhanced_frames = []
 
     # 两台机器输入尺寸均与 YAML 默认值不同。
