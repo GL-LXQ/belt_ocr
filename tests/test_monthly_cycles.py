@@ -305,3 +305,64 @@ def test_old_month_review_edit_and_missing_evidence(installation):
         assert blocked.status_code == 404
         assert "证据目录不存在" in blocked.json()["message"]
         assert repo.get_record(pending.cycle_id)["reviewed_at"] is None
+
+
+def test_backup_matches_share_cross_month_pagination_and_counts(installation):
+    database, _ = installation
+    repo = database.cycle_record_repo
+    for cycle_id, month in [("old", 1), ("other", 1), ("new", 8)]:
+        record = write_cycle(database, cycle_id, f"2026-{month:02}-15T12:00:00+00:00", pending=cycle_id == "other")
+        with closing(sqlite3.connect(repo.find_record_month(cycle_id))) as connection, connection:
+            connection.execute(
+                "UPDATE cycle_records SET backup_lines = ? WHERE cycle_id = ?",
+                ('["BATCHKEY01"]', record.cycle_id),
+            )
+    service = CycleRecordService(repo)
+    filters = {
+        "review_status": "normal",
+        "machine_id": "1",
+        "start_date": date(2026, 1, 1),
+        "end_date": date(2026, 8, 31),
+        "text_length": "long",
+        "text_query": "key",
+        "additional_text_conditions": [{"length": "3", "text": "832"}],
+    }
+    assert service.list_records(**filters)["total"] == 0
+    pages = [service.list_records(page=page, page_size=1, include_backup_text=True, **filters) for page in (1, 2)]
+    rows = [page["records"][0] for page in pages]
+    assert [row["cycle_id"] for row in rows] == ["new", "old"]
+    assert all(row["matched_backup_lines"] == ["BATCHKEY01"] for row in rows)
+    assert all(page["total"] == page["total_pages"] == 2 for page in pages)
+
+
+def test_incompatible_month_is_rejected_before_query_or_write(installation):
+    database, config_dir = installation
+    repo = database.cycle_record_repo
+    repo.month_directory.mkdir()
+    month_path = repo.month_directory / "2026-10.sqlite3"
+
+    # 建立旧版月库，保存原数据和版本供事后核对。
+    with closing(sqlite3.connect(month_path)) as connection, connection:
+        connection.execute("PRAGMA user_version = 2")
+        connection.execute("CREATE TABLE cycle_records (cycle_id TEXT, recognized_lines TEXT)")
+        connection.execute("INSERT INTO cycle_records VALUES ('old', '[\"HISTORY\"]')")
+    original_data = month_path.read_bytes()
+    with pytest.raises(ValueError, match=r"2026-10.*请确认后使用新开发数据库"):
+        repo.ensure_month_database("2026-10-15T12:00:00+00:00")
+    with pytest.raises(ValueError, match="请确认后使用新开发数据库"):
+        with closing(sqlite3.connect(month_path)) as connection, connection:
+            repo.initialize_schema(connection)
+
+    # 正式历史 API 应把具体问题月份返回给桌面端。
+    token = "r" * 32
+    with TestClient(
+        create_app(config_dir, token=token),
+        base_url="http://127.0.0.1/api/v1/",
+        headers={"Authorization": f"Bearer {token}"},
+        client=("127.0.0.1", 50001),
+    ) as client:
+        for path in ("records", "records/old", "records/machines"):
+            response = client.get(path)
+            assert response.status_code == 409
+            assert "2026-10" in response.json()["message"]
+    assert month_path.read_bytes() == original_data

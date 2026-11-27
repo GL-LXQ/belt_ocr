@@ -10,7 +10,7 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from itertools import combinations
 from pathlib import Path
@@ -55,14 +55,6 @@ TEXT_CATEGORY_ORDER = {
     "3 位": 3,
     "2 位": 4,
 }
-
-REVIEW_CATEGORY_LABELS = {
-    ">8 位": ">8位",
-    "8 位": "8位",
-    "3 位": "3位",
-    "2 位": "2位",
-}
-
 
 def normalize_text(text: str) -> str:
     """检查单行 REC 原文，合格后去除空白并转为大写。
@@ -610,48 +602,14 @@ class TextRecognizer:
             for frame, image_result in zip(result_frames, image_results)
         ]
 
-        # 根据全部 OCR 结果选出最终文字、置信度及证据关联。
-        if ocr_debug is None:
-            (
-                recognized_lines,
-                selected_frames,
-                line_frame_ids,
-                review_reason,
-                recognized_confidences,
-            ) = self.generate_final_text_and_images(frame_results, result_frames)
-        else:
-            (
-                recognized_lines,
-                selected_frames,
-                line_frame_ids,
-                review_reason,
-                recognized_confidences,
-            ) = self.generate_final_text_and_images(
-                frame_results,
-                result_frames,
-                ocr_debug=ocr_debug,
-            )
+        # 终选只关联胜出文字的证据帧。
+        result = self.generate_final_text_and_images(frame_results, result_frames, ocr_debug=ocr_debug)
 
-        # 没有选出最终文字时，将本轮全部周期帧留给人工复核。
-        if not recognized_lines:
-            logger.debug("本轮没有最终文字，人工复核 cycle_id=%s", cycle_id)
-            return OCRResult(
-                recognized_lines=(),
-                selected_frames=(),
-                line_frame_ids=(),
-                review_frames=cycle_frames,
-                review_reason=review_reason or "未识别出有效文字",
-            )
-
-        # 返回最终文字及其证据，需要复核时保留全部原图。
-        return OCRResult(
-            recognized_lines=recognized_lines,
-            selected_frames=selected_frames,
-            line_frame_ids=line_frame_ids,
-            review_frames=cycle_frames if review_reason else (),
-            review_reason=review_reason,
-            recognized_confidences=recognized_confidences,
-        )
+        # OCR 需要复核时，按采集顺序保留本轮全部原图。
+        if result.review_reason:
+            logger.debug("文字终选需要人工复核：%s", result.review_reason, extra={"cycle_id": cycle_id})
+            return replace(result, review_frames=cycle_frames)
+        return result
 
     def _filter_frame_for_ocr(
         self,
@@ -1066,76 +1024,23 @@ class TextRecognizer:
         frames: tuple[CycleFrame, ...],
         *,
         ocr_debug: dict | None = None,
-    ) -> tuple[
-        tuple[str, ...],
-        tuple[CycleFrame, ...],
-        tuple[tuple[str, ...], ...],
-        str | None,
-        tuple[float, ...],
-    ]:
-        """按长文本、8、3、2 字符类别选出最终文字、原始置信度及证据图片。
-
-        处理规则：将同图合格行按横向重叠归列，每列只保留行数唯一最多的类别。
-        原文只允许 ASCII 英文字母、ASCII 数字和空白字符，合格行去除空白并转为大写。
-        长文本长度必须大于 8 位；3、2 字符必须全部是数字。
-        四类文字统一使用配置中的最低置信度，等于门槛时保留。
-        长文本、3、2 字符按合格的完整文字计票，最高票数并列时人工复核；
-        获胜文字使用最高置信度候选的实际来源作为证据，同分时保留先出现的一条。
-        8 字符必须是前 7 位数字加 1 位字母，通过统一过滤后按完整编号计数，
-        按次数降序、最高置信度降序、编号升序选取前 6 条，再按编号升序输出。
-        每个编号使用自身最高置信度候选的实际来源作为证据，同分时保留先出现的一条。
-        某类没有候选、格式不符合要求或置信度不足时，记录人工复核原因。
+    ) -> OCRResult:
+        """按单图归列和全周期得票选出正式文字、证据图片及备用检索文字。
 
         Args:
             frame_results: 每张图片的 frame_id 和含文字框的 OCR blocks。
-            frames: 本轮经过筛选的 CycleFrame，保持原有采集顺序。
-            ocr_debug: 可选周期调试容器，记录每帧识别行状态和各类投票汇总。
+            frames: 经过初筛的原始帧，保持采集顺序。
+            ocr_debug: 可选调试容器，记录每帧识别行和各类投票明细。
 
         Returns:
-            返回示例：
-                (
-                    ("LONGTEXT123",),  # 正式识别文字，按长文本、8、3、2 类别排列
-                    (  # 最终证据帧，同一帧只保留一次
-                        CycleFrame(
-                            cycle_id="session",  # 周期编号
-                            capture_id="capture",  # 采集编号
-                            camera_serial="CAM01",  # 相机序列号
-                            frame_id="capture-1",  # 帧 ID
-                            captured_at="2026-09-19T00:00:00+00:00",  # UTC 接收时间
-                            captured_monotonic=1.0,  # 单调接收时间
-                            camera_frame=CameraFrame(
-                                camera_serial="CAM01",  # 相机序列号
-                                frame_number=1,  # SDK 帧编号
-                                device_timestamp=100,  # 设备时间戳
-                                host_timestamp=200,  # 主机时间戳
-                                received_monotonic=1.0,  # 接收单调时间
-                                width=2,  # 图像宽度
-                                height=1,  # 图像高度
-                                pixel_type=17301505,  # 像素格式编号
-                                lost_packet_count=0,  # 丢包数
-                                image_bytes=b"\x01\x02",  # 原始图像字节
-                            ),
-                        ),
-                    ),
-                    (("capture-1",),),  # 与文字逐项对应的证据帧 ID
-                    "缺少 8位、3位、2位",  # 合并后的复核原因
-                    (0.95,),  # 与最终文字逐项对应的原始置信度
-                )
+            正式文字、逐条置信度与证据帧、备用检索文字和 OCR 复核原因。
         """
-        # 四类文字终选共用配置中的置信度门槛。
-        minimum_confidence = self.final_text_min_confidence
-
-        # 按 frame_id 建立 CycleFrame 索引。
+        # 按来源帧编号索引证据图片。
         frames_by_id = {frame.frame_id: frame for frame in frames}
-        cycle_id = frames[0].cycle_id if frames else None
+        votes_by_text: dict[str, list[dict]] = defaultdict(list)
 
-        # 按展示顺序准备四类候选及格式规则。
-        reliable_candidates_by_category: dict[str, list[dict]] = {
-            ">8 位": [],
-            "8 位": [],
-            "3 位": [],
-            "2 位": [],
-        }
+        # 使用统一置信度和各类别的格式门槛。
+        minimum_confidence = self.final_text_min_confidence
         text_patterns = {
             "3 位": r"[0-9]{3}",
             "2 位": r"[0-9]{2}",
@@ -1217,95 +1122,65 @@ class TextRecognizer:
                 debug_entry_by_candidate=debug_entry_by_candidate if ocr_debug is not None else None,
             )
             for candidate in retained_candidates:
-                reliable_candidates_by_category[candidate["category"]].append(candidate)
+                votes_by_text[candidate["recognized_text"]].append(candidate)
                 debug_entry = debug_entry_by_candidate.get(id(candidate))
                 if debug_entry is not None:
                     debug_entry["status"] = "adopted"
 
-        # 按固定展示顺序汇总缺失的文字类别。
-        missing_categories = [
-            REVIEW_CATEGORY_LABELS[category]
-            for category in TEXT_CATEGORY_ORDER
-            if not reliable_candidates_by_category[category]
-        ]
+        # 每种内容取置信度最高的实际来源，同分保留最早出现的一行。
+        ranked_candidates = [max(votes, key=lambda line: line["confidence"]) for votes in votes_by_text.values()]
 
-        # 长文本、3 位、2 位分别按完整内容投票，并列类别记录冲突原因。
-        selected_candidates: list[dict] = []
-        conflict_reasons: list[str] = []
-        for category in (">8 位", "3 位", "2 位"):
-            reliable_candidates = reliable_candidates_by_category[category]
-            if not reliable_candidates:
-                continue
-            best_candidate, conflict_reason = self._select_text_by_votes(reliable_candidates, category)
-            if conflict_reason is not None:
-                conflict_reasons.append(conflict_reason)
-            else:
-                selected_candidates.append(best_candidate)
+        # 先比票数，再比最高置信度，最后按完整文字升序。
+        ranked_candidates.sort(key=lambda line: (
+            -len(votes_by_text[line["recognized_text"]]),
+            -line["confidence"],
+            line["recognized_text"],
+        ))
 
-        # 8 位按完整编号计数，选取排名前 6 条并按编号升序排列。
-        reliable_eight_candidates = reliable_candidates_by_category["8 位"]
-        if reliable_eight_candidates:
-            eight_winners = self._select_eight_character_winners(
-                reliable_eight_candidates,
-            )
+        # 按票序保留各类正式文字，长文本和 8 位再各留最多三条备用。
+        selected_candidates = []
+        backup_lines = []
+        category_counts = Counter()
+        for candidate in ranked_candidates:
+            category = candidate["category"]
+            category_counts[category] += 1
+            rank = category_counts[category]
+            winner_limit = 6 if category == "8 位" else 1
+            if rank <= winner_limit:
+                selected_candidates.append(candidate)
+            elif category in (">8 位", "8 位") and rank <= winner_limit + 3:
+                backup_lines.append(candidate["recognized_text"])
 
-            # 每个编号关联自身最高置信度候选的实际来源图片。
-            for candidate in eight_winners:
-                candidate["evidence_frame_id"] = candidate["frame_id"]
-            selected_candidates.extend(eight_winners)
+        # 正式文字按类别展示，入选的 8 位编号按完整编号升序排列。
+        selected_candidates.sort(key=lambda line: (TEXT_CATEGORY_ORDER[line["category"]], line["recognized_text"]))
 
-        # 将最终结果按长文本、8、3、2 字符类别排序。
-        selected_candidates.sort(key=lambda candidate: TEXT_CATEGORY_ORDER[candidate["category"]])
+        # 全部落空或缺少 8 位编号时交给人工复核。
+        review_reason = None
+        if not selected_candidates:
+            review_reason = "未识别出有效文字"
+        elif not category_counts["8 位"]:
+            review_reason = "缺少 8位"
 
-        # 在开启调试报告时回填最终证据状态和各类投票汇总。
+        # 调试报告沿用本轮实际票序与证据来源。
         if ocr_debug is not None:
             record_final_selection_debug(
                 ocr_debug,
                 per_frame_debug_lines,
-                reliable_candidates_by_category,
+                votes_by_text,
+                ranked_candidates,
                 selected_candidates,
                 debug_entry_by_candidate,
             )
 
-        # 按已排序候选生成正式识别文字。
-        recognized_lines = tuple(
-            candidate["recognized_text"] for candidate in selected_candidates
-        )
-
-        # 按同一候选顺序保留每条文字的原始置信度。
-        recognized_confidences = tuple(float(candidate["confidence"]) for candidate in selected_candidates)
-
-        # 为每条最终文字记录对应的证据 frame_id。
-        line_frame_ids = tuple(
-            (candidate["evidence_frame_id"],) for candidate in selected_candidates
-        )
-
-        # 生成证据图片列表时，同一个 frame_id 只保留一次。
-        selected_frame_ids = dict.fromkeys(
-            candidate["evidence_frame_id"] for candidate in selected_candidates
-        )
-        selected_frames = tuple(
-            frames_by_id[frame_id] for frame_id in selected_frame_ids
-        )
-
-        # 按缺失优先、冲突在后的顺序合并复核原因并记录日志。
-        review_reasons: list[str] = []
-        if len(missing_categories) == len(TEXT_CATEGORY_ORDER):
-            review_reasons.append("未识别出有效文字")
-        elif missing_categories:
-            review_reasons.append(f"缺少 {'、'.join(missing_categories)}")
-        review_reasons.extend(conflict_reasons)
-        review_reason = "；".join(review_reasons) or None
-        if review_reason:
-            logger.debug("文字终选需要人工复核：%s", review_reason, extra={"cycle_id": cycle_id})
-
-        # 返回最终文字、证据关联、复核原因及逐条置信度。
-        return (
-            recognized_lines,
-            selected_frames,
-            line_frame_ids,
-            review_reason,
-            recognized_confidences,
+        # 仅正式文字关联证据帧。
+        evidence_ids = dict.fromkeys(line["frame_id"] for line in selected_candidates)
+        return OCRResult(
+            recognized_lines=tuple(line["recognized_text"] for line in selected_candidates),
+            selected_frames=tuple(frames_by_id[frame_id] for frame_id in evidence_ids),
+            line_frame_ids=tuple((line["frame_id"],) for line in selected_candidates),
+            recognized_confidences=tuple(float(line["confidence"]) for line in selected_candidates),
+            review_reason=review_reason,
+            backup_lines=tuple(backup_lines),
         )
 
     @staticmethod
@@ -1370,83 +1245,3 @@ class TextRecognizer:
                 continue
             retained_lines.extend(line for line in column if line["category"] == winning_category)
         return retained_lines
-
-    def _select_text_by_votes(self, candidates: list[dict], category: str) -> tuple[dict | None, str | None]:
-        """按完整内容计票，选出唯一获胜文字及其实际证据来源。
-
-        Args:
-            candidates: 已通过格式及置信度过滤的非空候选列表，每条代表一行。
-            category: 用于复核原因的类别名称，如 >8 位、3 位或 2 位。
-
-        Returns:
-            获胜候选和复核原因；最高票数并列时候选为空。
-        """
-        # 每条合格文字行计一票，按完整内容收集支持候选。
-        candidates_by_text: defaultdict[str, list[dict]] = defaultdict(list)
-        for candidate in candidates:
-            candidates_by_text[candidate["recognized_text"]].append(candidate)
-
-        # 找出最高票数对应的全部内容，并按文字顺序固定输出。
-        highest_vote_count = max(len(supporters) for supporters in candidates_by_text.values())
-        winning_texts = sorted(
-            text for text, supporters in candidates_by_text.items()
-            if len(supporters) == highest_vote_count
-        )
-
-        # 最高票数并列时只列出并列内容，返回人工复核原因。
-        if len(winning_texts) > 1:
-            category_label = REVIEW_CATEGORY_LABELS[category]
-            tied_candidates = "/".join(winning_texts)
-            return (
-                None,
-                f"{category_label}冲突（{tied_candidates}，各{highest_vote_count}票）",
-            )
-
-        # 获胜内容选择最高置信度的实际来源，同分时保留先出现的一行。
-        winner = max(candidates_by_text[winning_texts[0]], key=lambda candidate: candidate["confidence"])
-        winner["evidence_frame_id"] = winner["frame_id"]
-        return (
-            winner,
-            None,
-        )
-
-    def _select_eight_character_winners(self, candidates: list[dict]) -> list[dict]:
-        """按完整编号计数排名，选取最多 6 条并按编号升序返回。
-
-        Args:
-            candidates: 已通过格式和统一置信度过滤的全部 8 位候选，每条代表一行。
-
-        Returns:
-            按编号升序排列的获胜候选，保留各自最高置信度及实际来源 frame_id。
-        """
-        # 每条合格 REC 行计一次，按完整编号累计出现次数。
-        occurrence_counts: defaultdict[str, int] = defaultdict(int)
-        best_candidate_by_text: dict[str, dict] = {}
-        for candidate in candidates:
-            recognized_text = candidate["recognized_text"]
-            occurrence_counts[recognized_text] += 1
-
-            # 保存最高置信度候选，置信度相同时保留先出现的一行。
-            current_candidate = best_candidate_by_text.get(recognized_text)
-            if (
-                current_candidate is None
-                or candidate["confidence"] > current_candidate["confidence"]
-            ):
-                best_candidate_by_text[recognized_text] = candidate
-
-        # 按次数降序、最高置信度降序、完整编号升序排名。
-        ranked_candidates = sorted(
-            best_candidate_by_text.values(),
-            key=lambda candidate: (
-                -occurrence_counts[candidate["recognized_text"]],
-                -candidate["confidence"],
-                candidate["recognized_text"],
-            ),
-        )
-
-        # 选取前 6 条后按固定七位数字及末尾字母升序排列，保留前导零。
-        return sorted(
-            ranked_candidates[:6],
-            key=lambda candidate: candidate["recognized_text"],
-        )
-

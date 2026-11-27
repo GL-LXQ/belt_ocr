@@ -179,7 +179,7 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
                 "bbox": [100, 40, 500, 160],
                 "lines": [
                     {"text": "BELT20260414A", "bbox": [120, 40, 400, 75], "confidence": 0.99},
-                    {"text": "BELT20260414A", "bbox": [120, 78, 400, 110], "confidence": 0.93},
+                    {"text": "BELT20260414B", "bbox": [120, 78, 400, 110], "confidence": 0.93},
                     {"text": "14", "bbox": [120, 114, 400, 145], "confidence": 0.97},
                     {"text": "001", "bbox": [420, 40, 480, 75], "confidence": 0.95},
                     {"text": "26", "bbox": [610, 40, 650, 75], "confidence": 0.96},
@@ -403,6 +403,8 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
         assert frames_by_index[5]["enhanced_image_path"] == "frames_enhanced/005.jpg"
         assert frames_by_index[1]["enhanced_image_path"] is None
         assert frames_by_index[6]["enhanced_image_path"] is None
+        assert report["ocr_final"]["backup_lines"] == ["BELT20260414B"]
+        assert report["ocr_final"]["votes_by_category"][">8 位"][1]["winner"] is False
         assert report["ocr_final"]["votes_by_category"]["3 位"][0]["votes"] == 2
         assert report["ocr_final"]["votes_by_category"]["3 位"][0]["winner"] is True
     finally:

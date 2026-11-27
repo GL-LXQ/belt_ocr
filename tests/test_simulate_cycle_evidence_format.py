@@ -169,7 +169,8 @@ async def test_simulation_counts_evidence_using_loaded_scenario_format(
     )
     record = {
         "machine_id": "1",
-        "recognized_lines": ("12345678",),
+        "recognized_lines": ("1234567A",),
+        "backup_lines": ("7654321B",),
         "needs_review": scenario == "review",
         "review_reason": review_reason,
         "final_frequency_hz": 50.0,
@@ -185,6 +186,7 @@ async def test_simulation_counts_evidence_using_loaded_scenario_format(
     result = await simulation_module.run_cycle_simulation(scenario)
     assert result["evidence_image_format"] == image_format
     assert result["evidence_count"] == 1
+    assert result["backup_lines"] == ("7654321B",)
     assert machine_factory.call_args.args[1].evidence_image_format == image_format
     assert machine_factory.call_args.args[0].displacement_filter.motion_band == (480, 528)
     assert machine_factory.call_args.args[0].capture_fps == 20
@@ -203,7 +205,8 @@ def test_simulation_cli_displays_saved_format_and_evidence_count(
         return_value={
             "cycle_id": "cycle-1",
             "machine_id": "1",
-            "recognized_lines": ("12345678",),
+            "recognized_lines": ("1234567A",),
+            "backup_lines": ("7654321B",),
             "needs_review": False,
             "final_frequency_hz": 50.0,
             "review_reason": None,
@@ -220,4 +223,5 @@ def test_simulation_cli_displays_saved_format_and_evidence_count(
     output = capsys.readouterr().out
     assert f"证据格式：{image_format.upper()}" in output
     assert "证据数量：2" in output
+    assert "备用检索文字：" in output and "7654321B" in output
     run_simulation.assert_awaited_once_with("normal", input_is_roi=False)

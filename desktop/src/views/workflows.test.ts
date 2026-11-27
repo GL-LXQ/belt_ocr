@@ -711,17 +711,17 @@ describe('历史页面工作流', () => {
     expect(requests.some((request) => request.url.pathname.endsWith('/evidence'))).toBe(true)
     await wrapper.get('.evidence-select-checkbox input').setValue(true)
 
-    await setReviewField(wrapper, '8位文字', '1234567A')
+    await setReviewField(wrapper, '8位文字', '1234567B')
     await wrapper.get('[aria-label="关闭对话框"]').trigger('click')
     await wrapper.get('[aria-label="查看周期 review-1"]').trigger('click')
     await flushPromises()
-    expect(getReviewField(wrapper, '8位文字')).toBe('1234567A')
+    expect(getReviewField(wrapper, '8位文字')).toBe('1234567B')
     await wrapper.get('.evidence-select-checkbox input').setValue(true)
     await getButton(wrapper, '完成复核').trigger('click')
     await confirmReview(wrapper)
     await flushPromises()
     expect(wrapper.get('.history-review-editor .el-alert--error').text()).toContain('复核保存失败')
-    expect(getReviewField(wrapper, '8位文字')).toBe('1234567A')
+    expect(getReviewField(wrapper, '8位文字')).toBe('1234567B')
 
     // 提交时保留各输入区域的类别。
     failSave = false
@@ -733,7 +733,7 @@ describe('历史页面工作流', () => {
     expect(JSON.parse(reviewRequests[1].options.body as string)).toEqual({
       reviewed_items: [
         { category: '>8', text: 'BATCH20261016G' },
-        { category: '8', text: '1234567A' },
+        { category: '8', text: '1234567B' },
         { category: '3', text: '003' },
         { category: '2', text: '45' },
       ],

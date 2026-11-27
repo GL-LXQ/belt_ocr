@@ -50,6 +50,40 @@ def normalize_search_text(text: str, label: str) -> str | None:
     return validate_alphanumeric_text(cleaned_text, label)
 
 
+def find_backup_matches(record: dict, conditions: list[tuple[str | None, str]], match_mode: str) -> list[str]:
+    """找出满足本条记录剩余搜索条件的备用文字。
+
+    Args:
+        record: 已解析文字字段且有有效备用字的记录。
+        conditions: 已标准化的类别和非空搜索词，类别为 None 时不限位数。
+        match_mode: exact 表示整行相等，contains 表示包含。
+
+    Returns:
+        按保存顺序列出各个剩余条件匹配到的备用文字。
+    """
+    # 正式字和备用字按相同的类别和匹配方式核对。
+    def matches_term(line: str, category: str | None, condition: tuple[str | None, str]) -> bool:
+        term_category, term = condition
+        if term_category is not None and term_category != category:
+            return False
+        return line == term if match_mode == "exact" else term in line
+
+    # 有效备用字只需补足本条记录的 OCR 正式文字未满足的条件。
+    unmet_conditions = [
+        condition
+        for condition in conditions
+        if not any(matches_term(item["text"], item["category"], condition) for item in record["recognized_items"])
+    ]
+
+    # 每个备用字只列一次，即使同时满足多个剩余条件。
+    matched_lines = []
+    for line in record["backup_lines"]:
+        category = "long" if len(line) > 8 else "8"
+        if any(matches_term(line, category, condition) for condition in unmet_conditions):
+            matched_lines.append(line)
+    return matched_lines
+
+
 def validate_reviewed_line_lengths(reviewed_items: list[dict[str, str]]) -> None:
     """按输入类别检查文字长度，不检查必填数量。
 
@@ -227,6 +261,7 @@ class CycleRecordService:
         text_match_mode: str = "contains",
         text_length: str | int | None = None,
         additional_text_conditions: str | list[dict] | None = None,
+        include_backup_text: bool = False,
     ) -> dict:
         """分页读取筛选结果并转换文字与复核字段。
 
@@ -241,6 +276,7 @@ class CycleRecordService:
             text_match_mode: contains 表示包含，exact 表示整行相等。
             text_length: long、8、3、2 表示业务类别，None 表示不限类别。
             additional_text_conditions: JSON 格式的附加文字条件数组。
+            include_backup_text: 在检索范围中加入有效备用文字。
 
         Returns:
             返回示例：
@@ -315,15 +351,25 @@ class CycleRecordService:
             text_match_mode=text_match_mode,
             text_length=text_length,
             additional_text_conditions=additional_conditions,
+            include_backup_text=include_backup_text,
             max_total_count=self.max_total_count,
         )
         records = record_page["records"]
         total = record_page["total"]
         total_capped = bool(record_page.get("total_capped", False))
 
-        # 转换当前页的存储字段。
+        # 命中提示只使用已提交的非空搜索词和对应类别。
+        search_terms: list[tuple[str | None, str]] = list(additional_conditions)
+        if text_query:
+            main_length = str(text_length) if text_length is not None else None
+            search_terms.append((main_length, text_query))
+
+        # 逐条记录标出查询用到的备用文字。
         for record in records:
             self.decode_record_fields(record)
+            record["matched_backup_lines"] = []
+            if include_backup_text and search_terms and record["backup_lines"]:
+                record["matched_backup_lines"] = find_backup_matches(record, search_terms, text_match_mode)
 
         # 整理分页业务结果，总数超过上限时按上限计算总页数。
         total_pages = max(1, (total + page_size - 1) // page_size)
@@ -724,6 +770,9 @@ class CycleRecordService:
         """
         # 解析正式识别文字 JSON。
         record["recognized_lines"] = tuple(json.loads(record["recognized_lines"]))
+
+        # 人工保存过文字（含主动清空）时，详情和列表都隐藏 OCR 备用字。
+        record["backup_lines"] = tuple(json.loads(record["backup_lines"])) if record["reviewed_lines"] is None else ()
 
         # 按 OCR 终选和索引的类别规则提供原始文字标签。
         record["recognized_items"] = []

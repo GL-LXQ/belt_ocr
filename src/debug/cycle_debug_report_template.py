@@ -4427,10 +4427,10 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
               txtSpan.className = `mono ${item.winner ? 'vote-winner-text' : ''}`.trim();
               txtSpan.textContent = item.text;
               cand.append(txtSpan);
-              if (item.winner) {
+              if (item.winner || (ocr.backup_lines || []).includes(item.text)) {
                 const winPill = document.createElement('span');
                 winPill.className = 'winner-pill';
-                winPill.textContent = '胜出';
+                winPill.textContent = item.winner ? '胜出' : '备用检索文字';
                 cand.append(winPill);
               }
               tdText.append(cand);

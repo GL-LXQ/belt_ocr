@@ -355,9 +355,9 @@ def test_second_pass_merging_preserves_rec_inputs_coordinates_and_sources(create
 def test_second_pass_filters_by_local_axis_aligned_ratio_before_cropping(create_backend, monkeypatch):
     # 保留边界框和外接框合格的斜框，跳过超限框和无宽度框。
     backend, detection, recognition, _ = create_backend(second_det_box_merge={"enabled": False})
-    tall = create_polygon(55, 75, 201, 228)
-    boundary = create_polygon(10, 30, 205, 231)
-    below_threshold = create_polygon(155, 175, 233, 256)
+    tall = create_polygon(55, 75, 201, 232)
+    boundary = create_polygon(10, 30, 205, 235)
+    below_threshold = create_polygon(155, 175, 233, 261)
     zero_width = create_polygon(82, 82, 201, 228)
     tilted = np.array([[130, 206], [142, 218], [102, 258], [90, 246]], dtype=np.float32)
     detection.predict.side_effect = [
@@ -379,7 +379,7 @@ def test_second_pass_filters_by_local_axis_aligned_ratio_before_cropping(create_
     # 比较合并后总框数、超限框记录和实际识别行号。
     final = next(event["summary"] for event in events if event["stage"] == "detection_final")
     assert final["second_det_merged_box_count"] == 5
-    assert final["skipped_boxes"] == [{"crop_index": 0, "polygon": tall.tolist(), "ratio": 1.35}]
+    assert final["skipped_boxes"] == [{"crop_index": 0, "polygon": tall.tolist(), "ratio": 1.55}]
     assert [box["line_index"] for box in final["final_boxes"]] == [0, 1, 2]
 
 

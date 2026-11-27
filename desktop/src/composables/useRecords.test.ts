@@ -64,6 +64,7 @@ describe('历史组合查询参数', () => {
         text_query: '1234567A',
         text_length: '8',
         text_match_mode: mode,
+        include_backup_text: true,
         additional_text_conditions: [
           { length: '3', text: '832' },
           { length: 'long', text: 'BATCH2026A' },
@@ -79,6 +80,7 @@ describe('历史组合查询参数', () => {
         text_query: '1234567A',
         text_length: '8',
         text_match_mode: mode,
+        include_backup_text: 'true',
         additional_text_conditions: JSON.stringify([
           { length: '3', text: '832' },
           { length: 'long', text: 'BATCH2026A' },
@@ -92,11 +94,13 @@ describe('历史组合查询参数', () => {
       })
 
       // 直接修改追加对象，检查已应用条件与草稿隔离。
+      records.filters.value.include_backup_text = false
       records.filters.value.text_query = '未提交'
       records.filters.value.additional_text_conditions[0]!.text = '999'
       await records.load(2)
       await records.load()
       expect(requests.at(-1)!.searchParams.get('page')).toBe('2')
+      expect(requests.at(-1)!.searchParams.get('include_backup_text')).toBe('true')
       expect(requests.at(-1)!.searchParams.get('additional_text_conditions')).toBe(
         submitted.get('additional_text_conditions'),
       )

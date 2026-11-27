@@ -58,6 +58,7 @@ def create_cycle_record_router() -> APIRouter:
         text_match_mode: Literal["contains", "exact"] = "contains",
         text_length: Literal["long", "8", "3", "2"] | None = None,
         additional_text_conditions: Annotated[str | None, Query(max_length=10_000)] = None,
+        include_backup_text: bool = False,
     ):
         """按原有业务规则分页筛选历史和图片管理记录。
 
@@ -73,9 +74,10 @@ def create_cycle_record_router() -> APIRouter:
             text_match_mode: 包含或精确匹配。
             text_length: long、8、3、2 表示业务类别。
             additional_text_conditions: JSON 格式的附加文字条件数组。
+            include_backup_text: 同时匹配有效的 OCR 备用文字。
 
         Returns:
-            ApiResult(...)  # data 包含 records、page、page_size、total 和 total_pages
+            分页记录及总数。若某个条件只能由备用文字满足，matched_backup_lines 列出匹配该条件的备用文字。
         """
         # 在线程中查询记录。
         record_page = await asyncio.to_thread(
@@ -90,6 +92,7 @@ def create_cycle_record_router() -> APIRouter:
             text_match_mode=text_match_mode,
             text_length=text_length,
             additional_text_conditions=additional_text_conditions,
+            include_backup_text=include_backup_text,
         )
         return make_response(Result.ok(record_page))
 
@@ -128,7 +131,7 @@ def create_cycle_record_router() -> APIRouter:
             request: 当前已认证请求。
 
         Returns:
-            ApiResult(...)  # data.record 为业务记录详情
+            data.record 为业务记录详情，backup_lines 按票序列出仍然有效的备用文字。
         """
         record_details = await asyncio.to_thread(request.app.state.cycle_record_service.get_record_details, cycle_id)
         return make_response(Result.ok(record_details))

@@ -75,7 +75,7 @@ def read_history_snapshot(repository: CycleRecordRepo) -> tuple[list[dict], dict
     records = []
     schemas = {}
     for month_path in repository.list_month_databases():
-        with closing(sqlite3.connect(month_path)) as connection:
+        with repository.open_month_database(month_path) as connection:
             connection.row_factory = sqlite3.Row
             records.extend(dict(row) for row in connection.execute("SELECT * FROM cycle_records ORDER BY cycle_id"))
             schema_query = "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"

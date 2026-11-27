@@ -50,18 +50,18 @@ def test_yaml_threshold_controls_all_four_categories(tmp_path, minimum_confidenc
 
     # 低于门槛的行不参与计票，四类均保留阈值边界上的文字。
     result = recognizer.generate_final_text_and_images(frame_results, (frame,))
-    assert result[0] == qualified_texts
-    assert result[1] == (frame,)
-    assert result[2] == (("frame-1",),) * 4
-    assert result[3] is None
-    assert result[4] == (minimum_confidence,) * 4
+    assert result.recognized_lines == qualified_texts
+    assert result.selected_frames == (frame,)
+    assert result.line_frame_ids == (("frame-1",),) * 4
+    assert result.review_reason is None
+    assert result.recognized_confidences == (minimum_confidence,) * 4
 
     # 四类都只有低于门槛的行时，不产生最终文字并进入复核。
     frame_results[0]["blocks"][0]["lines"] = rejected_lines
     result = recognizer.generate_final_text_and_images(frame_results, (frame,))
-    assert result[0] == ()
-    assert result[1] == ()
-    assert result[3] == "未识别出有效文字"
+    assert result.recognized_lines == ()
+    assert result.selected_frames == ()
+    assert result.review_reason == "未识别出有效文字"
 
 
 def test_default_and_production_yaml_use_point_nine():

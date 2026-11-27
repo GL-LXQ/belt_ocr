@@ -1,6 +1,5 @@
 """封装周期调试数据的轻量采集、坐标还原与结果整理函数。"""
 
-from collections import defaultdict
 import math
 
 
@@ -362,7 +361,8 @@ def record_column_selection_debug(
 def record_final_selection_debug(
     ocr_debug: dict,
     per_frame_debug_lines: dict[str, list[dict]],
-    reliable_candidates_by_category: dict[str, list[dict]],
+    votes_by_text: dict[str, list[dict]],
+    ranked_candidates: list[dict],
     selected_candidates: list[dict],
     debug_entry_by_candidate: dict[int, dict],
 ) -> None:
@@ -371,7 +371,8 @@ def record_final_selection_debug(
     Args:
         ocr_debug: 当前周期 OCR 调试字典。
         per_frame_debug_lines: 按 frame_id 索引的逐帧识别行调试列表。
-        reliable_candidates_by_category: 按类别汇总的合格候选行字典。
+        votes_by_text: 每种内容的全部投票行。
+        ranked_candidates: 按实际票序排列的各内容最高置信度行。
         selected_candidates: 最终胜出的候选行列表。
         debug_entry_by_candidate: 候选对象 id 到调试条目的映射。
 
@@ -379,34 +380,23 @@ def record_final_selection_debug(
         None  # 原地更新 ocr_debug 中的 per_frame_lines 和 votes_by_category
     """
     # 标记最终选中的证据行状态。
-    winning_keys = {
-        (candidate["category"], candidate["recognized_text"])
-        for candidate in selected_candidates
-    }
+    winning_texts = {line["recognized_text"] for line in selected_candidates}
     for candidate in selected_candidates:
-        debug_entry = debug_entry_by_candidate.get(id(candidate))
-        if debug_entry is not None:
-            debug_entry["status"] = "evidence"
+        debug_entry = debug_entry_by_candidate[id(candidate)]
+        debug_entry["status"] = "evidence"
 
-    # 按类别统计各候选文字的得票数、最高置信度和去重来源帧。
-    votes_by_category: dict[str, list[dict]] = {}
-    for category in (">8 位", "8 位", "3 位", "2 位"):
-        grouped: dict[str, list[dict]] = defaultdict(list)
-        for candidate in reliable_candidates_by_category.get(category, []):
-            grouped[candidate["recognized_text"]].append(candidate)
-        category_rows = []
-        for text, supporters in grouped.items():
-            max_confidence = max(float(item["confidence"]) for item in supporters)
-            source_frame_ids = list(dict.fromkeys(item["frame_id"] for item in supporters))
-            category_rows.append({
-                "text": text,
-                "votes": len(supporters),
-                "max_confidence": round(max_confidence, 4),
-                "winner": (category, text) in winning_keys,
-                "frame_ids": source_frame_ids,
-            })
-        category_rows.sort(key=lambda row: (-row["votes"], -row["max_confidence"], row["text"]))
-        votes_by_category[category] = category_rows
+    # 按实际票序记录次数、最高置信度和去重来源帧。
+    votes_by_category = {category: [] for category in (">8 位", "8 位", "3 位", "2 位")}
+    for candidate in ranked_candidates:
+        text = candidate["recognized_text"]
+        supporters = votes_by_text[text]
+        votes_by_category[candidate["category"]].append({
+            "text": text,
+            "votes": len(supporters),
+            "max_confidence": round(candidate["confidence"], 4),
+            "winner": text in winning_texts,
+            "frame_ids": list(dict.fromkeys(line["frame_id"] for line in supporters)),
+        })
 
     # 将完整逐帧识别行和投票明细写入调试容器。
     ocr_debug.update({

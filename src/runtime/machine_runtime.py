@@ -2589,6 +2589,7 @@ class MachineRuntime:
             start_time=cycle.start_time,
             finish_time=cycle.finish_time,
             recognized_lines=tuple(ocr_result.recognized_lines),
+            backup_lines=ocr_result.backup_lines,
             final_frequency_hz=final_frequency.value_hz if final_frequency else None,
             measurement_frequencies=tuple(
                 asdict(measurement) for measurement in cycle.measurement_frequencies

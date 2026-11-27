@@ -86,6 +86,8 @@ export interface CycleRecord {
   start_time?: string
   finish_time: string
   recognized_lines: string[]
+  backup_lines?: string[]
+  matched_backup_lines?: string[]
   recognized_items?: { category: ReviewItem['category'] | null; text: string }[]
   final_frequency_hz: number | null
   original_frequency_hz?: number | null
@@ -131,6 +133,7 @@ export interface RecordFilters {
   end_date: string
   text_query: string
   text_match_mode: string
+  include_backup_text: boolean
   text_length: string
   additional_text_conditions: AdditionalTextCondition[]
 }

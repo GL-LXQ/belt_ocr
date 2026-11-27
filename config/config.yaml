@@ -44,7 +44,7 @@ ocr:
   recognition_batch_size: 1    # 进入rec模型的batch_size
   final_text_min_confidence: 0.9    # 四类文字终选共用的最低置信度，等于门槛时保留。
   det_initial_group_gap_px: 25    # 初步文字组允许的水平空白，单位像素。
-  det_initial_group_min_width_px: 20    # 初步文字组整体包围范围的最小宽度，单位像素。
+  det_initial_group_min_width_px: 10    # 初步文字组整体包围范围的最小宽度，单位像素。
   det_initial_group_min_height_px: 30    # 初步文字组整体包围范围的最小高度，单位像素。
   det_crop_group_gap_px: 300    # 最终裁剪组允许的水平空白，单位像素。
   det_crop_margin_px: 40    # 裁剪区域左右各扩充的像素数。

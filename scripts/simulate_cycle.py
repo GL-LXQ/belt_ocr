@@ -233,7 +233,8 @@ async def run_cycle_simulation(scenario: str, *, input_is_roi: bool = False) -> 
             {
                 "cycle_id": "abc123",  # 本轮唯一周期编号
                 "machine_id": "1",  # 所选机器编号
-                "recognized_lines": ("ABC",),  # 标准化后的正式识别文字
+                "recognized_lines": ("1234567A",),  # 标准化后的正式识别文字
+                "backup_lines": (),  # 本轮有效的备用检索文字
                 "needs_review": False,  # 历史记录复核状态
                 "final_frequency_hz": 50.0,  # 最终模拟频率
                 "review_reason": None,  # 实际 OCR 复核原因
@@ -483,6 +484,7 @@ async def run_cycle_simulation(scenario: str, *, input_is_roi: bool = False) -> 
             "cycle_id": cycle_id,
             "machine_id": record["machine_id"],
             "recognized_lines": record["recognized_lines"],
+            "backup_lines": record["backup_lines"],
             "needs_review": record["needs_review"],
             "final_frequency_hz": record["final_frequency_hz"],
             "review_reason": record["review_reason"],
@@ -531,6 +533,7 @@ def run_simulation_cli() -> None:
     print(f"周期编号：{result['cycle_id']}")
     print(f"机器编号：{result['machine_id']}")
     print(f"OCR 结果：{result['recognized_lines']}")
+    print(f"备用检索文字：{result['backup_lines']}")
     print(f"状态：{'待复核' if result['needs_review'] else '正常'}")
     print(f"最终频率：{result['final_frequency_hz']:.1f} Hz")
     print(f"复核原因：{result['review_reason'] or '--'}")

@@ -45,6 +45,7 @@ export const emptyFilters = (): RecordFilters => ({
   end_date: '',
   text_query: '',
   text_match_mode: 'contains',
+  include_backup_text: false,
   text_length: '',
   additional_text_conditions: [],
 })
@@ -57,9 +58,10 @@ export const defaultFilters = (): RecordFilters => ({
 
 // 将追加条件序列化为 GET 查询参数。
 function toRequestFilters(filters: RecordFilters) {
-  const { additional_text_conditions, ...requestFilters } = filters
+  const { additional_text_conditions, include_backup_text, ...requestFilters } = filters
   return {
     ...requestFilters,
+    include_backup_text: include_backup_text ? 'true' : undefined,
     additional_text_conditions: additional_text_conditions.length
       ? JSON.stringify(additional_text_conditions)
       : undefined,

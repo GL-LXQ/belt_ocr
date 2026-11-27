@@ -1727,7 +1727,7 @@ def execute_debug_cycle(
         logger.info("\n【正常周期汇总】")
     logger.info("处理%d张｜OCR耗时%.0fms", len(items), cycle["elapsed_ms"])
     logger.debug(
-        "Block分组、文字终选：%s",
+        "逐图 OCR 后处理：%s",
         "完成" if cycle["status"] == "success" else "未取得完整结果",
     )
     logger.debug(

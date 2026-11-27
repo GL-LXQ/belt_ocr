@@ -47,8 +47,8 @@ def test_damaged_line_cannot_supply_confidence_for_valid_line_in_same_block():
 
     result = recognizer.generate_final_text_and_images(frame_results, (frame,))
 
-    assert result[0] == ("1234567A",)
-    assert result[4] == (0.95,)
+    assert result.recognized_lines == ("1234567A",)
+    assert result.recognized_confidences == (0.95,)
 
 
 def test_empty_normalized_text_does_not_enter_candidate_statistics():
@@ -62,8 +62,8 @@ def test_empty_normalized_text_does_not_enter_candidate_statistics():
 
     result = recognizer.generate_final_text_and_images(frame_results, (frame,))
 
-    assert result[0] == ()
-    assert result[3] == "未识别出有效文字"
+    assert result.recognized_lines == ()
+    assert result.review_reason == "未识别出有效文字"
 
 
 @pytest.mark.parametrize("character_length", [9, 16, 18, 20, 22])
@@ -79,9 +79,9 @@ def test_text_longer_than_eight_characters_is_long_text(character_length):
 
     result = recognizer.generate_final_text_and_images(frame_results, (frame,))
 
-    assert result[0] == (recognized_text,)
-    assert result[4] == (0.9,)
-    assert result[2] == (("frame-1",),)
+    assert result.recognized_lines == (recognized_text,)
+    assert result.recognized_confidences == (0.9,)
+    assert result.line_frame_ids == (("frame-1",),)
 
 
 def test_eight_characters_are_not_long_text():
@@ -95,8 +95,8 @@ def test_eight_characters_are_not_long_text():
 
     result = recognizer.generate_final_text_and_images(frame_results, (frame,))
 
-    assert result[0] == ("1234567A",)
-    assert result[3] == "缺少 >8位、3位、2位"
+    assert result.recognized_lines == ("1234567A",)
+    assert result.review_reason is None
 
 
 def test_long_text_filters_low_confidence_before_voting():
@@ -120,9 +120,9 @@ def test_long_text_filters_low_confidence_before_voting():
         (first_frame, second_frame),
     )
 
-    assert result[0] == ("B" * 16,)
-    assert result[1] == (second_frame,)
-    assert result[4] == (0.9,)
+    assert result.recognized_lines == ("B" * 16,)
+    assert result.selected_frames == (second_frame,)
+    assert result.recognized_confidences == (0.9,)
 
 
 def test_long_text_prefers_more_votes_over_length_and_confidence():
@@ -149,9 +149,9 @@ def test_long_text_prefers_more_votes_over_length_and_confidence():
         (first_frame, second_frame),
     )
 
-    assert result[0] == ("A" * 16,)
-    assert result[1] == (first_frame,)
-    assert result[4] == (0.95,)
+    assert result.recognized_lines == ("A" * 16,)
+    assert result.selected_frames == (first_frame,)
+    assert result.recognized_confidences == (0.95,)
 
 
 def test_long_text_filters_unqualified_content_and_keeps_other_categories_order():
@@ -171,9 +171,9 @@ def test_long_text_filters_unqualified_content_and_keeps_other_categories_order(
 
     result = recognizer.generate_final_text_and_images(frame_results, (frame,))
 
-    assert result[0] == ("B" * 16, "1234567A", "123", "12")
-    assert result[4] == (0.91, 0.9, 0.9, 0.9)
-    assert result[2] == (("frame-1",),) * 4
+    assert result.recognized_lines == ("B" * 16, "1234567A", "123", "12")
+    assert result.recognized_confidences == (0.91, 0.9, 0.9, 0.9)
+    assert result.line_frame_ids == (("frame-1",),) * 4
 
 
 def test_no_reliable_long_text_requests_manual_review():
@@ -187,5 +187,5 @@ def test_no_reliable_long_text_requests_manual_review():
 
     result = recognizer.generate_final_text_and_images(frame_results, (frame,))
 
-    assert result[0] == ()
-    assert result[3] == "未识别出有效文字"
+    assert result.recognized_lines == ()
+    assert result.review_reason == "未识别出有效文字"

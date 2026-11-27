@@ -429,7 +429,7 @@ def test_category_index_schema_and_normal_ocr_sync(tmp_path: Path) -> None:
             "SELECT text_category, text_value FROM cycle_text_index WHERE cycle_id = ?",
             ("cycle-one",),
         ).fetchall()
-    assert columns == ["id", "cycle_id", "text_category", "text_value"]
+    assert columns == ["id", "cycle_id", "text_category", "text_value", "text_source"]
     assert ("8", "12345678") in rows
     assert ("3", "ABC") in rows
     assert ("long", "ABC123456789012345") in rows
@@ -662,3 +662,34 @@ def test_old_index_is_rejected_without_deleting_database_or_evidence(tmp_path: P
     with closing(sqlite3.connect(database_path)) as connection:
         assert connection.execute("SELECT * FROM cycle_text_index").fetchall() == [(1, "old-cycle", 6, "123456")]
     assert evidence_path.read_bytes() == b"keep"
+
+
+def test_backup_changes_and_deletion_sync_fts_for_only_one_cycle(tmp_path: Path) -> None:
+    repository = create_text_filter_repository(tmp_path)
+    month_path = repository.list_month_databases()[0]
+    count_hits = "SELECT COUNT(*) FROM cycle_text_fts WHERE cycle_text_fts MATCH ?"
+    with closing(sqlite3.connect(month_path)) as connection, connection:
+        # 两条记录共享相同的备用长文本。
+        connection.execute(
+            "UPDATE cycle_records SET backup_lines = ? WHERE cycle_id IN ('cycle-one', 'cycle-two')",
+            ('["SPAREBELT01"]',),
+        )
+        assert connection.execute(
+            "SELECT text_source, COUNT(*) FROM cycle_text_index WHERE text_value = ? GROUP BY text_source",
+            ("SPAREBELT01",),
+        ).fetchall() == [("backup", 2)]
+
+        # 更换其中一条的备用内容，另一周期的 FTS 命中仍在。
+        connection.execute(
+            "UPDATE cycle_records SET backup_lines = ? WHERE cycle_id = 'cycle-one'",
+            ('["NEWBELT01A"]',),
+        )
+        assert connection.execute(count_hits, ("SPARE",)).fetchone()[0] == 1
+        assert connection.execute(count_hits, ("NEWBELT",)).fetchone()[0] == 1
+
+        # 删除仍有备用索引的周期，核对外部内容表与 FTS5 索引。
+        connection.execute("DELETE FROM cycle_records WHERE cycle_id = 'cycle-one'")
+        connection.execute("INSERT INTO cycle_text_fts(cycle_text_fts, rank) VALUES ('integrity-check', 1)")
+        assert connection.execute(count_hits, ("NEWBELT",)).fetchone()[0] == 0
+    assert get_cycle_ids(repository, text_query="SPARE", include_backup_text=True) == ["cycle-two"]
+    assert get_cycle_ids(repository, text_query="SPARE") == []

@@ -1,6 +1,10 @@
 """验证正常和已复核周期的事后编辑、全文检索同步、校验和写锁串行。"""
 
+import json
+import sqlite3
 import threading
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -10,6 +14,7 @@ from src.api.app import create_app
 from src.config_util import AppConfig, read_configuration_settings
 from src.database import Database
 from src.evidence_storage import FREQUENCY_IMAGE_PATH
+from src.exceptions import CommitIntegrityConflictError
 from src.repo.cycle_record_repo import CycleRecord
 from src.service.cycle_record_service import CycleRecordService
 from src.service.evidence_service import EvidenceService
@@ -53,6 +58,7 @@ def insert_cycle(
     cycle_id: str,
     *,
     lines: tuple[str, ...] = ("BATCH20261016G", "1234567A", "003", "45"),
+    backup_lines: tuple[str, ...] = (),
     frequency: float | None = 133.0,
     pending: bool = False,
 ) -> CycleRecord:
@@ -68,6 +74,7 @@ def insert_cycle(
         start_time="2026-10-10T00:00:00+00:00",
         finish_time="2026-10-10T00:00:01+00:00",
         recognized_lines=lines,
+        backup_lines=backup_lines,
         final_frequency_hz=frequency,
         measurement_frequencies=(),
         evidence_directory=directory,
@@ -288,3 +295,191 @@ def test_post_hoc_edit_uses_unified_database_write_lock(tmp_path: Path):
         assert saved["original_frequency_hz"] == 50.0
     finally:
         database.close()
+
+
+@pytest.mark.parametrize("mode", ["exact", "contains"])
+def test_backup_search_matches_only_submitted_words_and_categories(edit_api, mode):
+    client, database = edit_api
+    backups = ("BATCH7654321B", "7654321B", "7654320A")
+    insert_cycle(database, "backup-search", backup_lines=backups)
+
+    # 默认范围只查正式文字，备用长文本和编号只能在开启后命中。
+    def search(term, *, category=None, include=True, additional=None):
+        params = {
+            "text_query": term,
+            "text_match_mode": mode,
+        }
+        if include:
+            params["include_backup_text"] = "true"
+        if category:
+            params["text_length"] = category
+        if additional:
+            params["additional_text_conditions"] = json.dumps(additional)
+        response = client.get("records", params=params)
+        assert response.status_code == 200
+        return response.json()["data"]["records"]
+
+    term = "7654 321b" if mode == "exact" else " 765 4"
+    assert search(term, include=False) == []
+    matched = search(term)
+    assert matched[0]["matched_backup_lines"] == ([backups[1]] if mode == "exact" else list(backups))
+
+    # 限定类别后避免标出另一类别中含有相同片段的备用文字。
+    serial_hits = [backups[1]] if mode == "exact" else list(backups[1:])
+    assert search(term, category="8")[0]["matched_backup_lines"] == serial_hits
+    assert search("003", category="3")[0]["matched_backup_lines"] == []
+    assert search("", category="8")[0]["matched_backup_lines"] == []
+    assert search("765", category="3") == []
+    if mode == "contains":
+        assert search("ba tch", include=False)[0]["matched_backup_lines"] == []
+        assert search("ba tch")[0]["matched_backup_lines"] == []
+
+    # 主条件和追加条件分别命中正式和备用文字，所有条件须在同一周期满足。
+    long_term = "batch 7654321b" if mode == "exact" else "atch765"
+    additional = [
+        {
+            "length": "long",
+            "text": long_term,
+        },
+        {
+            "length": "8",
+            "text": term,
+        },
+    ]
+    assert search("003", category="3", additional=additional)[0]["matched_backup_lines"] == [backups[0], *serial_hits]
+    assert search("003", category="3", additional=additional, include=False) == []
+    assert search("999", category="3", additional=additional) == []
+
+    # 同一备用字被不限类别的主条件和附加条件命中时，只提示一次。
+    overlap = search(term, additional=[{"length": "8", "text": term}])
+    assert overlap[0]["matched_backup_lines"] == matched[0]["matched_backup_lines"]
+    short_matches = search("7", category="8")
+    assert [row["matched_backup_lines"] for row in short_matches] == ([] if mode == "exact" else [[]])
+
+
+def test_backup_hints_cover_only_unmet_conditions_per_record(edit_api):
+    _, database = edit_api
+    long_backup, serial_backup = "3M5528102A", "7102000A"
+    backups = (long_backup, serial_backup)
+    insert_cycle(database, "shared-prefix", lines=("3M552B102A", "1234567A"), backup_lines=backups)
+    insert_cycle(database, "other-prefix", lines=("BATCH7102000A", "1234567A"), backup_lines=backups)
+    service = CycleRecordService(database.cycle_record_repo)
+
+    def search_hits(term, **filters):
+        page = service.list_records(text_query=term, include_backup_text=True, **filters)
+        return {row["cycle_id"]: row["matched_backup_lines"] for row in page["records"]}
+
+    # 同一前缀在一条记录由正式字满足，在另一条记录需要备用字。
+    assert search_hits("3m 552") == {
+        "shared-prefix": [],
+        "other-prefix": [long_backup],
+    }
+
+    # 两个条件各按自己的类别核对，正式长文本里的 102 不能满足 8 位条件。
+    expected_hits = {
+        "shared-prefix": [serial_backup],
+        "other-prefix": [long_backup, serial_backup],
+    }
+    serial_condition = {
+        "length": "8",
+        "text": "102",
+    }
+    long_condition = {
+        "length": "long",
+        "text": "3M552",
+    }
+    assert search_hits("3M552", text_length="long", additional_text_conditions=[serial_condition]) == expected_hits
+    assert search_hits("102", text_length="8", additional_text_conditions=[long_condition]) == expected_hits
+
+    # 正式长文本包含完整备用编号时，只有模糊查询能由该长文本满足。
+    assert search_hits(serial_backup) == {
+        "shared-prefix": [serial_backup],
+        "other-prefix": [],
+    }
+    assert search_hits(serial_backup, text_match_mode="exact") == {
+        "shared-prefix": [serial_backup],
+        "other-prefix": [serial_backup],
+    }
+
+
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("edit_text", [False, True])
+def test_backup_lifetime_on_review_edit_and_delete(edit_api, pending, edit_text):
+    client, database = edit_api
+    backups = ("BACKUPLONG01", "7654321B")
+    cycle = insert_cycle(database, "backup-lifetime", backup_lines=backups, pending=pending)
+    month_path = database.cycle_record_repo.find_record_month(cycle.cycle_id)
+    path = f"records/{cycle.cycle_id}"
+
+    # 直接读取 FTS5 命中行，检查复核和删除后不存在游离词条。
+    def indexed_words(term):
+        with closing(sqlite3.connect(month_path)) as connection:
+            return connection.execute(
+                "SELECT rowid FROM cycle_text_fts WHERE cycle_text_fts MATCH ? ORDER BY rowid",
+                (term,),
+            ).fetchall()
+
+    original_rows = indexed_words("ACKUP")
+    assert len(original_rows) == 1
+    payload = {"reviewed_frequency_hz": "144.5"}
+    manual_items = [make_item("8", "9999999C")]
+    if edit_text:
+        payload["reviewed_items"] = manual_items
+    if pending:
+        payload["selected_image_ids"] = [EvidenceService.build_image_id(cycle.cycle_id, "keep.jpg")]
+        response = client.post(f"{path}/review", json=payload)
+    else:
+        response = client.put(path, json=payload)
+    assert response.status_code == 200
+    record = client.get(path).json()["data"]["record"]
+    assert bool(record["reviewed_at"]) == pending
+    assert record["backup_lines"] == ([] if edit_text else list(backups))
+    assert record["reviewed_lines"] == (["9999999C"] if edit_text else None)
+    assert indexed_words("ACKUP") == ([] if edit_text else original_rows)
+
+    # 重复提交原始周期不重置人工结果，备用文字不同则属于提交冲突。
+    database.write_cycle_record(cycle)
+    with pytest.raises(CommitIntegrityConflictError):
+        database.write_cycle_record(replace(cycle, backup_lines=()))
+
+    # 首次或再次保存人工文字后，精确与模糊查询均无法找到 OCR 备用字。
+    assert client.put(path, json={"reviewed_items": [make_item("8", "8888888D")]}).status_code == 200
+    for match_mode, term in [("exact", backups[1]), ("contains", "ACKUP")]:
+        params = {
+            "text_query": term,
+            "text_match_mode": match_mode,
+            "include_backup_text": True,
+        }
+        assert client.get("records", params=params).json()["data"]["total"] == 0
+    assert indexed_words("8888")
+    assert indexed_words("9999") == []
+    assert client.get(path).json()["data"]["record"]["backup_lines"] == []
+
+    # 删除周期时同步清理其人工索引及 FTS5 内容。
+    with closing(sqlite3.connect(month_path)) as connection, connection:
+        connection.execute("DELETE FROM cycle_records WHERE cycle_id = ?", (cycle.cycle_id,))
+        connection.execute("INSERT INTO cycle_text_fts(cycle_text_fts, rank) VALUES ('integrity-check', 1)")
+    assert indexed_words("8888") == []
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_explicit_clear_disables_original_and_backup_text(edit_api, pending):
+    client, database = edit_api
+    cycle = insert_cycle(database, "clear-all", backup_lines=("BACKUPLONG01",), pending=pending)
+    path = f"records/{cycle.cycle_id}"
+    payload = {"reviewed_items": []}
+    if pending:
+        payload["selected_image_ids"] = [EvidenceService.build_image_id(cycle.cycle_id, "keep.jpg")]
+        response = client.post(f"{path}/review", json=payload)
+    else:
+        response = client.put(path, json=payload)
+    assert response.status_code == 200
+
+    # 后续只改频率也继续沿用人工清空的结果。
+    response = client.put(path, json={"reviewed_frequency_hz": "144"})
+    record = response.json()["data"]["record"]
+    assert record["reviewed_lines"] == []
+    assert record["backup_lines"] == []
+    for term in ("BACKUP", "BATCH", "1234567A"):
+        response = client.get("records", params={"text_query": term, "include_backup_text": True})
+        assert response.json()["data"]["total"] == 0

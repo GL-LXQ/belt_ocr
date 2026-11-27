@@ -305,7 +305,7 @@ def create_ocr_line(text, confidence, left, top=0):
     }
 
 
-def test_column_tie_preserves_other_columns_and_existing_missing_category_review(recognizer):
+def test_column_tie_preserves_serial_in_other_column_without_review(recognizer):
     # 第二张图的两种文字在同一列打平，另一列的编号正常入选。
     frames = create_cycle_frames("1", "cycle-1")
     worker = SimpleNamespace(recognize_prepared_images=Mock(return_value=[
@@ -330,12 +330,12 @@ def test_column_tie_preserves_other_columns_and_existing_missing_category_review
     # 两张图均提供有效证据，仅缺少 2 位候选。
     assert result.recognized_lines == ("ABCDEFGHI", "1234567A", "1234568B", "001")
     assert result.selected_frames == (frames[1], frames[2])
-    assert result.review_reason == "缺少 2位"
-    assert result.review_frames is frames
+    assert result.review_reason is None
+    assert result.review_frames == ()
 
 
 @pytest.mark.asyncio
-async def test_tied_text_votes_preserve_partial_results_and_all_original_evidence(recognizer, review_runtime):
+async def test_tied_votes_save_winner_and_only_official_evidence(recognizer, review_runtime):
     # 两张抽选图中的 3 位文字票数并列，其余类别各有可靠结果。
     machine = review_runtime.create_machine("1")
     frames = create_cycle_frames("1", "cycle-1")
@@ -356,30 +356,31 @@ async def test_tied_text_votes_preserve_partial_results_and_all_original_evidenc
     # 通过正式识别入口整理投票结果，不增加 Worker 推理调用。
     result = recognizer.recognize_qualified_frames(worker, "cycle-1", frames, prepare_selection(frames))
     assert worker.recognize_prepared_images.call_count == 1
-    assert result.recognized_lines == ("ABCDEFGHI", "1234567A", "14")
-    assert result.recognized_confidences == (0.95, 0.9, 0.95)
-    assert result.line_frame_ids == (("frame-2",),) * 3
-    assert result.selected_frames == (frames[1],)
-    assert result.review_frames is frames
+    assert result.recognized_lines == ("ABCDEFGHI", "1234567A", "007", "14")
+    assert result.recognized_confidences == (0.95, 0.9, 0.99, 0.95)
+    assert result.line_frame_ids == (("frame-2",), ("frame-2",), ("frame-3",), ("frame-2",))
+    assert result.selected_frames == (frames[1], frames[2])
+    assert result.review_frames == ()
 
-    # 使用真实 Runtime 将部分文字和全部原始证据保存到数据库及目录。
+    # 使用真实 Runtime 写入正式文字和对应证据。
     context = create_closed_cycle(machine, "cycle-1", result)
     await machine.try_finalize_cycle_result(context.cycle)
     await context.result_storage_task
     await asyncio.sleep(0)
     record = CycleRecordRepo(review_runtime.configuration.database_path).get_record("cycle-1")
 
-    # 复核记录保留已选文字及稳定的并列原因。
-    assert json.loads(record["recognized_lines"]) == ["ABCDEFGHI", "1234567A", "14"]
-    assert record["needs_review"] == 1
-    assert record["review_reason"] == "3位冲突（001/007，各1票）"
+    # 正常记录保存平票胜出文字。
+    assert json.loads(record["recognized_lines"]) == ["ABCDEFGHI", "1234567A", "007", "14"]
+    assert record["needs_review"] == 0
+    assert record["review_reason"] is None
     assert context.cycle.state == CycleState.COMMITTED
     assert review_runtime.failures == []
 
-    # 包括未送入 OCR 的三张图片在内，全部原始帧均保留。
+    # 仅保存两张提供正式文字的图片。
     directory = Path(record["evidence_directory"])
-    assert {image.name for image in directory.iterdir()} == {f"{frame.frame_id}.jpg" for frame in frames}
-    for frame in frames:
+    expected_names = {f"{frame.frame_id}.jpg" for frame in result.selected_frames}
+    assert {image.name for image in directory.iterdir()} == expected_names
+    for frame in result.selected_frames:
         assert (directory / f"{frame.frame_id}.jpg").read_bytes() == frame.camera_frame.image_bytes
 
 
@@ -430,7 +431,7 @@ async def test_eight_character_sources_survive_result_and_evidence_storage(
 
     # 核对六个编号升序输出，其他类别与逐行置信度保持对应。
     expected_numbers = tuple(f"{number:07d}A" for number in range(10, 70, 10))
-    expected_short_texts = ("14",) if has_tied_votes else ("001", "14")
+    expected_short_texts = (second_short_text, "14")
     expected_lines = ("ABCDEFGHI", *expected_numbers, *expected_short_texts)
     assert result.recognized_lines == expected_lines
     assert result.recognized_confidences == (
@@ -438,19 +439,16 @@ async def test_eight_character_sources_survive_result_and_evidence_storage(
     )
     assert worker.recognize_prepared_images.call_count == 1
 
-    # 按最终文字顺序去重证据，复核时另外保留全部原始帧。
+    # 按正式文字顺序去重证据，第七个编号仅用于检索。
     assert result.line_frame_ids == (
         (("frame-3",),)
         + (("frame-2",), ("frame-3",)) * 3
         + (("frame-3",),) * len(expected_short_texts)
     )
     assert result.selected_frames == (frames[2], frames[1])
-    assert result.review_frames == (frames if has_tied_votes else ())
-    expected_reason = (
-        "3位冲突（001/007，各1票）"
-        if has_tied_votes else None
-    )
-    assert result.review_reason == expected_reason
+    assert result.review_frames == ()
+    assert result.review_reason is None
+    assert result.backup_lines == ("0000070A",)
 
     # 执行真实后台证据写入及 SQLite 保存。
     context = create_closed_cycle(machine, "cycle-1", result)
@@ -462,13 +460,14 @@ async def test_eight_character_sources_survive_result_and_evidence_storage(
 
     # 核对数据库文字顺序和复核状态。
     assert json.loads(record["recognized_lines"]) == list(expected_lines)
-    assert record["needs_review"] == int(has_tied_votes)
-    assert record["review_reason"] == expected_reason
+    assert record["needs_review"] == 0
+    assert record["review_reason"] is None
+    assert json.loads(record["backup_lines"]) == ["0000070A"]
     assert context.cycle.state == CycleState.COMMITTED
     assert review_runtime.failures == []
 
     # 核对保存文件的原始像素、编码顺序及次数。
-    saved_frames = frames if has_tied_votes else result.selected_frames
+    saved_frames = result.selected_frames
     directory = Path(record["evidence_directory"])
     assert {image.name for image in directory.iterdir()} == {
         f"{frame.frame_id}.{image_format}" for frame in saved_frames
@@ -589,13 +588,14 @@ async def test_model_failure_and_no_qualified_images_keep_existing_behavior(
 
 
 @pytest.mark.parametrize(
-    "image_results, expected_reason",
+    "image_results, expected_lines, expected_reason",
     [
         (
             [
                 {"blocks": []},
                 {"blocks": []},
             ],
+            (),
             "未识别出有效文字",
         ),
         (
@@ -603,17 +603,19 @@ async def test_model_failure_and_no_qualified_images_keep_existing_behavior(
                 {"blocks": [{"lines": [create_ocr_line("ABCDEFGHI", 0.95, 0)]}]},
                 {"blocks": [{"lines": [create_ocr_line("BCDEFGHIJ", 0.95, 0)]}]},
             ],
-            "缺少 8位、3位、2位；>8位冲突（ABCDEFGHI/BCDEFGHIJ，各1票）",
+            ("ABCDEFGHI",),
+            "缺少 8位",
         ),
     ],
-    ids=["all_missing", "missing_and_conflict_without_final_text"],
+    ids=["all_missing", "only_long_text"],
 )
-def test_empty_final_text_review_reason_does_not_append_redundant_text(
+def test_final_review_without_serial_preserves_available_text(
     recognizer,
     image_results,
+    expected_lines,
     expected_reason,
 ):
-    # 通过正式识别入口处理最终文字为空的全缺与混合冲突场景。
+    # 通过正式识别入口区分全空和仅有长文本。
     frames = create_cycle_frames("1", "cycle-empty-final")
     worker = SimpleNamespace(recognize_prepared_images=Mock(return_value=image_results))
     result = recognizer.recognize_qualified_frames(
@@ -623,8 +625,8 @@ def test_empty_final_text_review_reason_does_not_append_redundant_text(
         prepare_selection(frames),
     )
 
-    # 保持所有原始帧复核，且复核原因不再拼接冗余的“没有最终文字”。
-    assert result.recognized_lines == ()
+    # 两种复核结果均保留全部原始帧。
+    assert result.recognized_lines == expected_lines
     assert result.review_frames is frames
     assert result.review_reason == expected_reason
 
@@ -653,10 +655,10 @@ def test_empty_final_text_review_reason_does_not_append_redundant_text(
                     "blocks": [{"lines": [create_ocr_line("007", 0.95, 120)]}],
                 },
             ],
-            "缺少 2位；3位冲突（001/007，各1票）；缺少频率",
+            "缺少频率",
         ),
     ],
-    ids=["all_missing_and_no_freq", "partial_missing_conflict_and_no_freq"],
+    ids=["all_missing_and_no_freq", "serial_present_and_no_freq"],
 )
 async def test_runtime_combines_ocr_and_missing_frequency_review_reasons(
     recognizer,
@@ -687,3 +689,33 @@ async def test_runtime_combines_ocr_and_missing_frequency_review_reasons(
     assert record["needs_review"] == 1
     assert record["review_reason"] == expected_reason
     assert review_runtime.failures == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_serial", [False, True])
+async def test_backup_only_frame_follows_existing_evidence_policy(recognizer, review_runtime, with_serial):
+    machine = review_runtime.create_machine("1")
+    frames = create_cycle_frames("1", "backup-evidence")
+    official_lines = [create_ocr_line("BELT0000A", 0.99, 0)]
+    if with_serial:
+        official_lines.append(create_ocr_line("1234567A", 0.95, 80))
+
+    # 第二张合格图只贡献落选长文本。
+    worker = SimpleNamespace(recognize_prepared_images=Mock(return_value=[
+        {"blocks": [{"lines": official_lines}]},
+        {"blocks": [{"lines": [create_ocr_line("BELT0000B", 0.97, 0)]}]},
+    ]))
+    result = recognizer.recognize_qualified_frames(worker, "backup-evidence", frames, prepare_selection(frames))
+    assert result.selected_frames == (frames[1],)
+    assert result.backup_lines == ("BELT0000B",)
+
+    # 保存周期并核对实际证据文件。
+    context = create_closed_cycle(machine, "backup-evidence", result)
+    await machine.try_finalize_cycle_result(context.cycle)
+    await context.result_storage_task
+    record = CycleRecordRepo(review_runtime.configuration.database_path).get_record("backup-evidence")
+    assert json.loads(record["backup_lines"]) == ["BELT0000B"]
+    assert bool(record["needs_review"]) == (not with_serial)
+    expected_frames = (frames[1],) if with_serial else frames
+    directory = Path(record["evidence_directory"])
+    assert {path.stem for path in directory.glob("*.jpg")} == {frame.frame_id for frame in expected_frames}

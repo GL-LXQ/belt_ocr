@@ -102,6 +102,7 @@ const cleanupError = ref('')
 const cleanupRetrying = ref(false)
 const confirmVisible = ref(false)
 const confirmItems = ref<ReviewItem[]>([])
+const confirmTextEdited = ref(false)
 const confirmSelectedImageIds = ref<string[]>([])
 const confirmFrequencyText = ref('')
 const editingRecord = ref(false)
@@ -573,6 +574,7 @@ const appliedFilterTags = computed(() => {
       label: `日期：${applied.value.start_date || '开始'} 至 ${applied.value.end_date || '结束'}`,
     })
   }
+  if (applied.value.include_backup_text) tags.push({ key: 'backup-text', label: '包含备用字' })
   if (applied.value.text_match_mode !== 'contains') {
     tags.push({ key: 'match-mode', label: '匹配：精确' })
   }
@@ -602,6 +604,8 @@ function removeAppliedFilter(key: string) {
   } else if (key === 'date') {
     nextFilters.start_date = ''
     nextFilters.end_date = ''
+  } else if (key === 'backup-text') {
+    nextFilters.include_backup_text = false
   } else if (key === 'match-mode') {
     nextFilters.text_match_mode = 'contains'
   }
@@ -830,6 +834,7 @@ function openReviewConfirmation() {
     return
   }
   confirmItems.value = buildReviewItems(draft.value)
+  confirmTextEdited.value = draft.value.textEdited
   confirmSelectedImageIds.value = [...selectedEvidenceImageIds.value]
   confirmFrequencyText.value = draft.value.frequencyText
   confirmVisible.value = true
@@ -867,7 +872,7 @@ async function completeReview() {
     const result = await api<ReviewResult>(`/records/${encodeURIComponent(id)}/review`, {
       method: 'POST',
       body: JSON.stringify({
-        reviewed_items: reviewedItems,
+        reviewed_items: confirmTextEdited.value ? reviewedItems : undefined,
         selected_image_ids: selectedImageIds,
         reviewed_frequency_hz: submitFrequency ? frequency || null : undefined,
       }),
@@ -1124,6 +1129,13 @@ async function copyOcrText() {
                     </span>
                   </template>
                 </div>
+                <div
+                  v-if="applied.include_backup_text && !stale && item.matched_backup_lines?.length"
+                  class="history-backup-hit"
+                  :title="item.matched_backup_lines.join('、')"
+                >
+                  备用字命中：{{ item.matched_backup_lines.join('、') }}
+                </div>
               </template>
             </ElTableColumn>
 
@@ -1195,6 +1207,12 @@ async function copyOcrText() {
                 :error="data ? '' : error"
                 :empty="Boolean(data && !data.records.length)"
                 :title="stale ? '上次查询没有历史记录' : '当前条件下没有历史记录'"
+                :description="
+                  !loading && !error && !stale && !applied.include_backup_text &&
+                    (applied.text_query || applied.additional_text_conditions.length)
+                    ? '可在高级筛选中勾选「包含备用字」后重试。'
+                    : undefined
+                "
                 @retry="load()"
               >
                 <ElButton v-if="canSearchAllDates" type="primary" plain @click="searchAllDates">
@@ -1921,6 +1939,11 @@ async function copyOcrText() {
                 </div>
               </div>
             </div>
+
+            <div v-if="record.reviewed_lines === null && record.backup_lines?.length" class="history-backup-lines">
+              <span>备用检索文字</span>
+              <span v-for="line in record.backup_lines" :key="line" class="mono">{{ line }}</span>
+            </div>
           </section>
 
           <!-- 底部低存在感折叠档案：完整周期编号、复核时间与证据目录。 -->
@@ -2254,6 +2277,25 @@ async function copyOcrText() {
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
+}
+
+.history-backup-hit {
+  overflow: hidden;
+  color: var(--el-color-primary);
+  font-size: 12px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-backup-lines {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 8px;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .history-ocr-empty {

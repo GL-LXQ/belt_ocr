@@ -56,6 +56,7 @@ const advancedActiveCount = computed(() => {
   let count = 0
   if (props.modelValue.text_match_mode !== 'contains') count += 1
   if (props.modelValue.text_length) count += 1
+  if (props.modelValue.include_backup_text) count += 1
   count += props.modelValue.additional_text_conditions.length
   return count
 })
@@ -261,6 +262,13 @@ function getTextLengthLabel(length: AdditionalTextLength) {
       aria-label="高级筛选条件"
     >
       <div class="history-advanced-controls">
+        <ElCheckbox
+          :model-value="modelValue.include_backup_text"
+          @update:model-value="emit('update:modelValue', { ...modelValue, include_backup_text: $event === true })"
+        >
+          包含备用字
+        </ElCheckbox>
+
         <ElFormItem
           class="mist-inline-item history-inline-item filter-match"
           :class="{ 'filter-active': modelValue.text_match_mode !== 'contains' }"

@@ -23,7 +23,7 @@ from ..second_detection_image import prepare_second_detection_image
 from ..types import OCRLine, TextOrientationUnknownError
 
 logger = logging.getLogger(__name__)
-SECOND_DETECTION_MAX_HEIGHT_WIDTH_RATIO = 1.3
+SECOND_DETECTION_MAX_HEIGHT_WIDTH_RATIO = 1.5
 
 
 @dataclass(frozen=True)

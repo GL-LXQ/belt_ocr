@@ -11,7 +11,7 @@ from test_two_stage_detection import create_backend, create_polygon
 
 def test_group_size_configuration_defaults():
     configuration = OCRConfig()
-    assert configuration.det_initial_group_min_width_px == 20
+    assert configuration.det_initial_group_min_width_px == 10
     assert configuration.det_initial_group_min_height_px == 30
 
 

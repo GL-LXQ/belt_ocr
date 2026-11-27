@@ -665,10 +665,15 @@ def generate_history_fixture(
     # 先按各周期的本地完成时间分组，准备本批写入的月库。
     templates = build_production_records(random_record_count, evidence_root, random_generator)
     templates.extend(build_fixed_records(evidence_root))
-    month_batches = {}
+    records_by_month = {}
     for record in templates:
-        month_path = repository.ensure_month_database(record.finish_time)
-        month_batches.setdefault(month_path, []).append(record)
+        month = get_local_finish_date(record.finish_time).strftime("%Y-%m")
+        records_by_month.setdefault(month, []).append(record)
+
+    # 在主库事务开始前，每个月只创建或校验一次。
+    month_batches = {
+        repository.ensure_month_database(batch[0].finish_time): batch for batch in records_by_month.values()
+    }
 
     # 在同一事务中补齐机台并写入各月记录，重复导入时整批回滚。
     records = []

@@ -104,6 +104,10 @@ async function submitTextQuery(wrapper: VueWrapper, text: string) {
   await flushPromises()
 }
 
+function getButton(wrapper: Pick<DOMWrapper<Element>, 'findAll'>, label: string) {
+  return wrapper.findAll('button').find((button) => button.text() === label)!
+}
+
 // 读取指定区域内依次标亮的原文。
 function getMarkedText(region: Pick<DOMWrapper<Element>, 'findAll'>) {
   return region.findAll('mark').map((mark) => mark.text())
@@ -589,7 +593,7 @@ describe('历史页布局还原', () => {
     expect(wrapper.get('.history-edit-actions button').text()).toBe('编辑')
   })
 
-  it('完成复核始终提交当前草稿，并在成功后切为只读', async () => {
+  it('完成复核提交编辑过的文字草稿，并在成功后切为只读', async () => {
     const defaultRespond = respond
     respond = (url, options) => {
       if (url.pathname === `${recordPath}/review`) {
@@ -605,6 +609,7 @@ describe('历史页布局还原', () => {
     const wrapper = mountPage()
     await flushPromises()
     await openRecord(wrapper)
+    await setReviewField(wrapper, '3位文字', '007')
     await setReviewField(wrapper, '3位文字', '003')
     await wrapper.findAll('.history-review-actions button')[0]!.trigger('click')
     await confirmReview(wrapper)
@@ -1033,6 +1038,101 @@ describe('历史页布局还原', () => {
   })
 })
 
+describe('历史备用文字检索', () => {
+  it('关闭已应用的包含备用字标签后，保留搜索词并重新查询', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('.advanced-filter-toggle').trigger('click')
+    const checkbox = wrapper.get('.history-advanced-controls .el-checkbox input')
+    await checkbox.setValue(true)
+    await submitTextQuery(wrapper, '432')
+
+    // 点击已应用标签上的关闭按钮。
+    const tags = wrapper.get('.history-applied-tags')
+    const backupTag = tags.findAll('.el-tag').find((tag) => tag.text() === '包含备用字')!
+    const previousCount = requests.length
+    await backupTag.get('.el-tag__close').trigger('click')
+    await flushPromises()
+
+    // 核对筛选栏和这次实际发出的列表请求。
+    expect((checkbox.element as HTMLInputElement).checked).toBe(false)
+    const refresh = requests.slice(previousCount).filter(({ url }) => url.pathname === '/api/v1/records')
+    expect(refresh).toHaveLength(1)
+    expect(refresh[0]!.url.searchParams.has('include_backup_text')).toBe(false)
+    expect(refresh[0]!.url.searchParams.get('text_query')).toBe('432')
+
+    // 等标签的退出动画结束后检查显示内容。
+    await vi.waitFor(() => expect(tags.text()).not.toContain('包含备用字'))
+  })
+
+  it('备用字命中使用上次提交的查询，并只列出实际命中的文字', async () => {
+    record = { ...record, backup_lines: ['BACKUPLONG01', '7654321B', '0000009C'] }
+    const baseRespond = respond
+    respond = (url, options) => {
+      if (url.pathname !== '/api/v1/records') return baseRespond(url, options)
+      const term = url.searchParams.get('text_query')
+      if (term === '432' && !url.searchParams.has('include_backup_text')) return recordPage([])
+      const matches = term === '432' ? ['7654321B'] : []
+      return recordPage([{ ...record, matched_backup_lines: matches }])
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+    await submitTextQuery(wrapper, '432')
+    expect(wrapper.text()).toContain('勾选「包含备用字」后重试')
+    expect(wrapper.find('.history-backup-hit').exists()).toBe(false)
+
+    // 勾选草稿后须提交才更新结果。
+    await wrapper.get('.advanced-filter-toggle').trigger('click')
+    const toggle = wrapper.get('.history-advanced-controls .el-checkbox input')
+    await toggle.setValue(true)
+    await submitTextQuery(wrapper, '432')
+    expect(wrapper.get('.history-backup-hit').text()).toBe('备用字命中：7654321B')
+    await toggle.setValue(false)
+    expect(wrapper.get('.history-backup-hit').text()).toContain('7654321B')
+
+    // 开启开关但只命中正式文字时，列表不显示提示。
+    await toggle.setValue(true)
+    await submitTextQuery(wrapper, '003')
+    expect(wrapper.find('.history-backup-hit').exists()).toBe(false)
+  })
+
+  it.each([
+    ['正常', false, null, true],
+    ['仅复核频率', true, null, true],
+    ['人工改字', true, ['MANUAL'], false],
+    ['人工清空', true, [], false],
+  ] as const)('%s记录只读详情按人工文字状态展示备用字', async (_, reviewed, lines, visible) => {
+    record = {
+      ...record,
+      needs_review: reviewed,
+      reviewed_at: reviewed ? '2026-10-03T11:00:00Z' : null,
+      reviewed_lines: lines ? [...lines] : null,
+      backup_lines: ['BACKUPLONG01', '7654321B'],
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    expect(wrapper.find('.history-backup-lines').exists()).toBe(visible)
+    if (visible) {
+      expect(wrapper.get('.history-backup-lines').text()).toContain('备用检索文字')
+      expect(wrapper.get('.history-backup-lines').text()).toContain('7654321B')
+    }
+    await getButton(wrapper, '编辑').trigger('click')
+    expect(wrapper.find('.history-backup-lines').exists()).toBe(false)
+    expect(wrapper.get('.history-review-editor').text()).not.toContain('BACKUPLONG01')
+  })
+
+  it('待复核表单和确认弹窗均不展示备用文字', async () => {
+    record = { ...record, backup_lines: ['BACKUPLONG01'] }
+    const wrapper = mountPage()
+    await flushPromises()
+    await openRecord(wrapper)
+    expect(wrapper.find('.history-backup-lines').exists()).toBe(false)
+    await getButton(wrapper, '完成复核').trigger('click')
+    expect(wrapper.get('[aria-label="确认完成复核？"]').text()).not.toContain('BACKUPLONG01')
+  })
+})
+
 describe('历史列表与只读详情的文字搜索', () => {
   const serials = ['4226152E', '4226153E', '4226154E', '6726154e']
 
@@ -1211,10 +1311,6 @@ describe('历史列表与只读详情的文字搜索', () => {
 })
 
 describe('人工频率', () => {
-  function getButton(wrapper: Pick<DOMWrapper<Element>, 'findAll'>, label: string) {
-    return wrapper.findAll('button').find((button) => button.text() === label)!
-  }
-
   // 按提交内容更新模拟服务端的记录，后续详情和列表均从该记录读取。
   function enableFrequencyWrites() {
     const read = respond
@@ -1372,7 +1468,7 @@ describe('人工频率', () => {
     await flushPromises()
     const submitted = requests.filter(({ options }) => options.method === 'POST')
     expect(submitted).toHaveLength(1)
-    expect(JSON.parse(submitted[0]!.options.body as string)).toMatchObject({
+    expect(JSON.parse(submitted[0]!.options.body as string)).toEqual({
       reviewed_frequency_hz: input || null,
       selected_image_ids: ['evidence-1'],
     })
@@ -1756,8 +1852,8 @@ describe('人工复核位数输入', () => {
       requests.filter((request) => request.url.pathname.endsWith('/review')).at(-1)!.options
         .body as string,
     )
-      .reviewed_items.map((item: { text: string }) => item.text)
-      .join('\n') as string
+      .reviewed_items?.map((item: { text: string }) => item.text)
+      .join('\n') as string | undefined
   }
 
   it('OCR 文字填入输入框作参考，缺失类别不阻止提交', async () => {
@@ -1773,7 +1869,7 @@ describe('人工复核位数输入', () => {
     expect(getReviewField(wrapper, '3位文字')).toBe('003')
     expect(getReviewField(wrapper, '2位文字')).toBe('')
     expect(wrapper.findAll('.history-review-error')).toHaveLength(0)
-    expect(await submitReview(wrapper)).toBe('BATCHPROD20261016G\n2926215C\n2926216C\n2926217C\n003')
+    expect(await submitReview(wrapper)).toBeUndefined()
   })
 
   it('>8 位非空内容不足 9 字符时拒绝提交', async () => {
@@ -1816,7 +1912,7 @@ describe('人工复核位数输入', () => {
     await wrapper.get('[aria-label="新增8位文字"]').trigger('click')
     expect(getReviewFields(wrapper, '8位文字')).toEqual(['1234567A', ''])
     expect(wrapper.findAll('.history-review-error')).toHaveLength(0)
-    expect(await submitReview(wrapper)).toBe('BATCH20261016G\n1234567A\n003\n45')
+    expect(await submitReview(wrapper)).toBeUndefined()
 
     await setReviewField(wrapper, '8位文字', '7654321B', 1)
     expect(wrapper.findAll('.history-review-error')).toHaveLength(0)
@@ -1833,7 +1929,7 @@ describe('人工复核位数输入', () => {
     await wrapper.findAll('[aria-label="删除该条8位文字"]')[1]!.trigger('click')
     expect(getReviewFields(wrapper, '8位文字')).toEqual(['1234567A'])
     expect(wrapper.findAll('[aria-label="删除该条8位文字"]')).toHaveLength(0)
-    expect(await submitReview(wrapper)).toBe('BATCH20261016G\n1234567A\n003\n45')
+    expect(await submitReview(wrapper)).toBeUndefined()
   })
 
   it('补齐 OCR 缺失的 2 位文字后可以完成复核', async () => {
@@ -1915,7 +2011,7 @@ describe('人工复核位数输入', () => {
     for (let index = 0; index < 10; index += 1) {
       await setReviewField(wrapper, '8位文字', String(index), index)
     }
-    expect((await submitReview(wrapper)).split('\n')).toHaveLength(13)
+    expect((await submitReview(wrapper))?.split('\n')).toHaveLength(13)
   })
 
   it.each(['>8位文字', '8位文字', '3位文字', '2位文字'])('%s 留空时忽略该项', async (label) => {
@@ -1924,7 +2020,7 @@ describe('人工复核位数输入', () => {
     await openRecord(wrapper)
     await setReviewField(wrapper, label, '')
     expect(wrapper.findAll('.history-review-error')).toHaveLength(0)
-    expect((await submitReview(wrapper)).split('\n')).toHaveLength(3)
+    expect((await submitReview(wrapper))?.split('\n')).toHaveLength(3)
     expect(wrapper.text()).not.toContain('未填写')
   })
 

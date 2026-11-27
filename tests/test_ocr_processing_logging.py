@@ -189,10 +189,10 @@ def test_ocr_submission_keeps_selected_frame_order_and_identity(monkeypatch):
             submitted_images.extend(images)
             return [{"blocks": []} for _ in images]
 
-    def generate_result(frame_results, frames):
+    def generate_result(frame_results, frames, *, ocr_debug=None):
         assert [item["frame_id"] for item in frame_results] == [frame.frame_id for frame in selection]
         assert frames == tuple(selection)
-        return (), (), (), None, ()
+        return OCRResult(recognized_lines=(), selected_frames=(), line_frame_ids=(), review_reason="未识别出有效文字")
 
     monkeypatch.setattr(recognizer, "generate_final_text_and_images", generate_result)
     result = recognizer.recognize_qualified_frames(

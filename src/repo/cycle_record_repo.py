@@ -4,13 +4,14 @@ import json
 import re
 import sqlite3
 import time
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from src.exceptions import CommitIntegrityConflictError
+from src.exceptions import CommitIntegrityConflictError, MonthSchemaError
 from src.repo.sqlite_config import (
     SQLITE_BUSY_TIMEOUT_SECONDS,
     configure_sqlite_connection,
@@ -39,6 +40,7 @@ class CycleRecord:
     review_reason: str | None  # 人工复核原因
     frequency_image_path: str | None = None  # 表屏截图在证据目录内的相对路径
     machine_name: str | None = None  # 采集时的机台名称
+    backup_lines: tuple[str, ...] = ()  # OCR 终选留下的备用检索文字
 
 
 @dataclass(frozen=True)
@@ -51,7 +53,7 @@ class FrequencyRevision:
 class CycleRecordRepo:
     """管理周期结果表结构、正式记录写入、历史读取和人工复核。"""
 
-    TEXT_INDEX_SCHEMA_VERSION = 2
+    TEXT_INDEX_SCHEMA_VERSION = 3
     MAX_RECORD_TOTAL_COUNT = 10_000
     FIXED_CATEGORY_MAX_LENGTHS = {
         "2": 2,
@@ -82,28 +84,46 @@ class CycleRecordRepo:
         Returns:
             已具备完整表、索引和触发器的本地月份数据库路径。
         """
-        # 已有月库直接写入。
         local_date = get_local_finish_date(finish_time)
         month_path = self.month_directory / f"{local_date.isoformat()[:7]}.sqlite3"
-        if month_path.is_file():
-            return month_path
 
         # 用主库事务锁串行处理不同机器或进程的首次建库。
-        self.month_directory.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as guard, guard:
-            guard.execute("BEGIN IMMEDIATE")
-            if month_path.is_file():
-                return month_path
+        if not month_path.is_file():
+            self.month_directory.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as guard, guard:
+                guard.execute("BEGIN IMMEDIATE")
+                if not month_path.is_file():
+                    # 临时库完成建表并关闭 WAL 连接后，再发布到月份目录。
+                    with TemporaryDirectory(dir=self.month_directory) as staging:
+                        staged_path = Path(staging) / month_path.name
+                        with closing(sqlite3.connect(staged_path)) as connection, connection:
+                            connection.execute("PRAGMA journal_mode=WAL")
+                            configure_sqlite_connection(connection)
+                            self.initialize_schema(connection)
+                        staged_path.replace(month_path)
+                    return month_path
 
-            # 在临时目录完成建表，关闭 WAL 连接后再发布月库。
-            with TemporaryDirectory(dir=self.month_directory) as staging:
-                staged_path = Path(staging) / month_path.name
-                with closing(sqlite3.connect(staged_path)) as connection, connection:
-                    connection.execute("PRAGMA journal_mode=WAL")
-                    configure_sqlite_connection(connection)
-                    self.initialize_schema(connection)
-                staged_path.replace(month_path)
-        return month_path
+        # 复用已有月库前检查版本，包括其他进程刚建好的月库。
+        with self.open_month_database(month_path):
+            return month_path
+
+    @classmethod
+    @contextmanager
+    def open_month_database(cls, month_path: Path) -> Iterator[sqlite3.Connection]:
+        """打开已有月库并校验结构版本。
+
+        Args:
+            month_path: 本次查询或写入的月库路径。
+
+        Returns:
+            可用于读写当前版本月库的连接。
+        """
+        with closing(sqlite3.connect(month_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if version != cls.TEXT_INDEX_SCHEMA_VERSION:
+                raise MonthSchemaError(f"月库 {month_path.name} 结构已变更，请确认后使用新开发数据库。")
+            configure_sqlite_connection(connection)
+            yield connection
 
     def list_month_databases(self, start_time: str | None = None, end_time: str | None = None) -> list[Path]:
         """按本地自然月倒序列出与查询时间相交的已有月库。
@@ -148,7 +168,7 @@ class CycleRecordRepo:
 
         # 遍历已有月库，只缓存成功定位的编号。
         for month_path in self.list_month_databases():
-            with closing(sqlite3.connect(month_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
+            with self.open_month_database(month_path) as connection:
                 if connection.execute("SELECT 1 FROM cycle_records WHERE cycle_id = ?", (cycle_id,)).fetchone():
                     self._last_location = (cycle_id, month_path)
                     return month_path
@@ -183,6 +203,13 @@ class CycleRecordRepo:
         if not connection.in_transaction:
             connection.execute("BEGIN IMMEDIATE")
 
+        # 已有周期表必须与当前月库版本一致。
+        record_columns = {row[1] for row in connection.execute("PRAGMA table_info(cycle_records)")}
+        if record_columns:
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if version != CycleRecordRepo.TEXT_INDEX_SCHEMA_VERSION or "backup_lines" not in record_columns:
+                raise MonthSchemaError("月库周期表结构已变更，请确认后使用新开发数据库。")
+
         # 创建周期记录表。
         connection.execute("""
             CREATE TABLE IF NOT EXISTS cycle_records (
@@ -192,6 +219,7 @@ class CycleRecordRepo:
                 start_time TEXT NOT NULL,
                 finish_time TEXT NOT NULL,
                 recognized_lines TEXT NOT NULL,
+                backup_lines TEXT NOT NULL DEFAULT '[]',
                 final_frequency_hz REAL,
                 original_frequency_hz REAL,
                 frequency_reviewed INTEGER NOT NULL DEFAULT 0,
@@ -263,10 +291,10 @@ class CycleRecordRepo:
         """
         # 旧索引保留原样，由开发人员确认后重建数据库。
         columns = {row[1] for row in connection.execute("PRAGMA table_info(cycle_text_index)")}
-        if columns and columns != {"id", "cycle_id", "text_category", "text_value"}:
-            raise ValueError("文字索引结构已变更，请确认后使用新开发数据库；现有数据库和证据图片未删除。")
+        if columns and columns != {"id", "cycle_id", "text_category", "text_value", "text_source"}:
+            raise MonthSchemaError("文字索引结构已变更，请确认后使用新开发数据库；现有数据库和证据图片未删除。")
         if not columns and connection.execute("SELECT 1 FROM cycle_records LIMIT 1").fetchone():
-            raise ValueError("现有周期记录没有类别索引，请确认后使用新开发数据库，不自动迁移历史索引。")
+            raise MonthSchemaError("现有周期记录没有类别索引，请确认后使用新开发数据库，不自动迁移历史索引。")
 
         # 在创建正式表前确认当前 SQLite 支持 FTS5 trigram。
         connection.execute("DROP TABLE IF EXISTS temp.cycle_text_fts_probe")
@@ -290,6 +318,7 @@ class CycleRecordRepo:
                 cycle_id TEXT NOT NULL,
                 text_category TEXT,
                 text_value TEXT NOT NULL,
+                text_source TEXT NOT NULL CHECK (text_source IN ('formal', 'backup')),
                 FOREIGN KEY (cycle_id) REFERENCES cycle_records (cycle_id)
             )
         """)
@@ -303,7 +332,7 @@ class CycleRecordRepo:
         # 创建完整文字匹配索引。
         connection.execute("""
             CREATE INDEX IF NOT EXISTS idx_cycle_text_index_text_value
-            ON cycle_text_index (text_value, text_category, cycle_id)
+            ON cycle_text_index (text_value, text_category, text_source, cycle_id)
         """)
 
         # 创建使用外部内容表的 FTS5 trigram 索引。
@@ -358,7 +387,8 @@ class CycleRecordRepo:
                     WHEN line.type = 'object' THEN json_extract(line.value, '$.category')
                     ELSE NULL
                 END,
-                CASE WHEN line.type = 'object' THEN json_extract(line.value, '$.text') ELSE line.value END
+                CASE WHEN line.type = 'object' THEN json_extract(line.value, '$.text') ELSE line.value END,
+                'formal'
             FROM json_each(
                 CASE
                     WHEN json_valid(COALESCE(NEW.reviewed_lines, NEW.recognized_lines))
@@ -373,12 +403,20 @@ class CycleRecordRepo:
             END
         """
 
+        # 备用文字按终选长度归类，使用独立来源标记。
+        select_effective_text += """
+            UNION ALL
+            SELECT NEW.cycle_id, CASE WHEN length(line.value) > 8 THEN 'long' ELSE '8' END, line.value, 'backup'
+            FROM json_each(NEW.backup_lines) AS line
+            WHERE NEW.reviewed_lines IS NULL
+        """
+
         # 新增周期时生成有效文字索引。
         connection.execute(f"""
             CREATE TRIGGER IF NOT EXISTS cycle_records_after_insert_text_index
             AFTER INSERT ON cycle_records
             BEGIN
-                INSERT OR IGNORE INTO cycle_text_index (cycle_id, text_category, text_value)
+                INSERT OR IGNORE INTO cycle_text_index (cycle_id, text_category, text_value, text_source)
                 {select_effective_text};
             END
         """)
@@ -386,13 +424,14 @@ class CycleRecordRepo:
         # 复核文字或类别变更时重建该周期的有效索引。
         connection.execute(f"""
             CREATE TRIGGER IF NOT EXISTS cycle_records_after_update_text_index
-            AFTER UPDATE OF cycle_id, recognized_lines, reviewed_lines ON cycle_records
+            AFTER UPDATE OF cycle_id, recognized_lines, reviewed_lines, backup_lines ON cycle_records
             WHEN OLD.cycle_id IS NOT NEW.cycle_id
                 OR OLD.reviewed_lines IS NOT NEW.reviewed_lines
-                OR (NEW.reviewed_lines IS NULL AND OLD.recognized_lines IS NOT NEW.recognized_lines)
+                OR (NEW.reviewed_lines IS NULL AND (OLD.recognized_lines IS NOT NEW.recognized_lines
+                    OR OLD.backup_lines IS NOT NEW.backup_lines))
             BEGIN
                 DELETE FROM cycle_text_index WHERE cycle_id = OLD.cycle_id;
-                INSERT OR IGNORE INTO cycle_text_index (cycle_id, text_category, text_value)
+                INSERT OR IGNORE INTO cycle_text_index (cycle_id, text_category, text_value, text_source)
                 {select_effective_text};
             END
         """)
@@ -426,6 +465,7 @@ class CycleRecordRepo:
                     0,  # 是否需要人工复核
                     None,  # 人工复核原因
                     None,  # 表屏截图相对路径
+                    "[]",  # 备用检索文字 JSON
                 )
         """
         # 按周期表的原始字段顺序转换列值。
@@ -440,6 +480,7 @@ class CycleRecordRepo:
             int(record.needs_review),
             record.review_reason,
             record.frequency_image_path,
+            json.dumps(record.backup_lines, ensure_ascii=False),
         )
 
     @staticmethod
@@ -467,7 +508,7 @@ class CycleRecordRepo:
             "SELECT machine_id, start_time, finish_time, "
             "recognized_lines, original_frequency_hz, "
             "evidence_directory, measurement_frequencies, "
-            "needs_review, review_reason, frequency_image_path "
+            "needs_review, review_reason, frequency_image_path, backup_lines "
             "FROM cycle_records WHERE cycle_id = ?",
             (cycle_id,),
         ).fetchone()
@@ -484,8 +525,8 @@ class CycleRecordRepo:
             "start_time, finish_time, recognized_lines, "
             "final_frequency_hz, evidence_directory, "
             "measurement_frequencies, needs_review, "
-            "review_reason, frequency_image_path, machine_name) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "review_reason, frequency_image_path, backup_lines, machine_name) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (cycle_id, *record_values, machine_name),
         )
         return True
@@ -503,6 +544,7 @@ class CycleRecordRepo:
         text_match_mode: str = "contains",
         text_length: str | int | None = None,
         additional_text_conditions: list[tuple[str, str]] | None = None,
+        include_backup_text: bool = False,
     ) -> list[dict]:
         """按复核状态、机器、结束时间和有效文字分页读取周期历史。
 
@@ -517,6 +559,7 @@ class CycleRecordRepo:
             text_match_mode: contains 表示字面包含，exact 表示整行相等。
             text_length: long、8、3、2 表示业务类别，None 表示不限类别。
             additional_text_conditions: 已标准化的附加文字条件。
+            include_backup_text: 同时检索仍然有效的备用文字。
 
         Returns:
             返回示例：
@@ -544,6 +587,7 @@ class CycleRecordRepo:
             text_match_mode=text_match_mode,
             text_length=text_length,
             additional_text_conditions=additional_text_conditions,
+            include_backup_text=include_backup_text,
         )["records"]
 
     def get_record_page(
@@ -559,6 +603,7 @@ class CycleRecordRepo:
         text_match_mode: str = "contains",
         text_length: str | int | None = None,
         additional_text_conditions: list[tuple[str, str]] | None = None,
+        include_backup_text: bool = False,
         max_total_count: int = MAX_RECORD_TOTAL_COUNT,
     ) -> dict:
         """按时间倒序跨月统计并读取当前页，每个月内使用同一读快照。
@@ -574,6 +619,7 @@ class CycleRecordRepo:
             text_match_mode: contains 表示字面包含，exact 表示整行相等。
             text_length: long、8、3、2 表示业务类别，None 表示不限类别。
             additional_text_conditions: 已标准化的附加文字条件。
+            include_backup_text: 同时检索仍然有效的备用文字。
             max_total_count: 总数统计与可翻页记录上限，达到时截断并标记 total_capped。
 
         Returns:
@@ -607,6 +653,7 @@ class CycleRecordRepo:
             text_match_mode,
             text_length,
             additional_text_conditions,
+            include_backup_text,
         )
 
         # 计算当前页在封顶范围内还能取多少行。
@@ -617,8 +664,7 @@ class CycleRecordRepo:
 
         # 每个月的统计与明细共用读快照。
         for month_path in self.list_month_databases(start_finish_time, end_finish_time):
-            with closing(sqlite3.connect(month_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection, connection:
-                configure_sqlite_connection(connection)
+            with self.open_month_database(month_path) as connection, connection:
                 connection.row_factory = sqlite3.Row
                 connection.execute("BEGIN")
 
@@ -690,7 +736,7 @@ class CycleRecordRepo:
         rows = connection.execute(
             "SELECT record.cycle_id, record.machine_id, "
             "record.machine_name, "
-            "record.finish_time, record.recognized_lines, "
+            "record.finish_time, record.recognized_lines, record.backup_lines, "
             "record.final_frequency_hz, record.original_frequency_hz, record.reviewed_frequency_hz, "
             "record.frequency_reviewed, record.evidence_directory, record.needs_review, "
             "record.reviewed_at, record.reviewed_lines, "
@@ -716,6 +762,7 @@ class CycleRecordRepo:
         text_match_mode: str,
         text_length: str | int | None,
         additional_text_conditions: list[tuple[str, str]] | None,
+        include_backup_text: bool = False,
     ) -> tuple[str, list[str | int]]:
         """整理周期记录列表和总数共用的 SQL 条件与绑定参数。
 
@@ -728,6 +775,7 @@ class CycleRecordRepo:
             text_match_mode: contains 表示字面包含，exact 表示整行相等。
             text_length: long、8、3、2 表示业务类别，None 表示不限类别。
             additional_text_conditions: 已标准化的附加文字条件。
+            include_backup_text: 同时检索仍然有效的备用文字。
 
         Returns:
             返回示例：
@@ -772,6 +820,7 @@ class CycleRecordRepo:
                 condition_text,
                 text_match_mode,
                 condition_length,
+                include_backup_text,
             )
             if text_condition:
                 conditions.append(text_condition)
@@ -789,6 +838,7 @@ class CycleRecordRepo:
         text_query: str | None,
         text_match_mode: str,
         text_length: str | int | None,
+        include_backup_text: bool = False,
     ) -> tuple[str | None, list[str | int]]:
         """构造一组文字条件对应的周期级筛选 SQL。
 
@@ -796,10 +846,12 @@ class CycleRecordRepo:
             text_query: 已标准化的查询文字。
             text_match_mode: contains 表示字面包含，exact 表示整行相等。
             text_length: long、8、3、2 表示业务类别，None 表示不限类别。
+            include_backup_text: 同时检索仍然有效的备用文字。
 
         Returns:
             tuple[str | None, list[str | int]]  # SQL 条件和绑定参数
         """
+        source_filter = "" if include_backup_text else " AND text_index.text_source = 'formal'"
         parameters: list[str | int] = []
         if text_query:
             # 固定上限类别输满对应位数时，模糊包含与精确相等结果一致，直接走精确索引。
@@ -833,6 +885,8 @@ class CycleRecordRepo:
             if text_length is not None:
                 text_condition += " AND text_index.text_category = ?"
                 parameters.append(str(text_length))
+
+            text_condition += source_filter
 
             # 将文字和类别条件绑定到同一索引行，再按周期筛选。
             text_source = "cycle_text_index AS text_index"
@@ -878,7 +932,7 @@ class CycleRecordRepo:
         parameters.append(str(text_length))
         return (
             "EXISTS (SELECT 1 FROM cycle_text_index AS text_index "
-            "WHERE text_index.cycle_id = record.cycle_id AND text_index.text_category = ?)",
+            f"WHERE text_index.cycle_id = record.cycle_id AND text_index.text_category = ?{source_filter})",
             parameters,
         )
 
@@ -910,8 +964,7 @@ class CycleRecordRepo:
             }
 
         # 同一查询返回当日全部记录和待复核记录数。
-        with closing(sqlite3.connect(month_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
-            configure_sqlite_connection(connection)
+        with self.open_month_database(month_path) as connection:
             row = connection.execute(
                 """
                 SELECT
@@ -954,7 +1007,7 @@ class CycleRecordRepo:
         # 按机器索引跳到每台机的最新周期，保留最近月份的快照。
         machines = {}
         for month_path in self.list_month_databases():
-            with closing(sqlite3.connect(month_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
+            with self.open_month_database(month_path) as connection:
                 rows = connection.execute("""
                     WITH RECURSIVE historical_machines(machine_id) AS (
                         SELECT MIN(machine_id) FROM cycle_records
@@ -1014,13 +1067,12 @@ class CycleRecordRepo:
             return None
 
         # 读取该月的识别、频率与证据字段。
-        with closing(sqlite3.connect(month_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
-            configure_sqlite_connection(connection)
+        with self.open_month_database(month_path) as connection:
             connection.row_factory = sqlite3.Row
             row = connection.execute(
                 "SELECT record.cycle_id, record.machine_id, "
                 "record.machine_name, "
-                "record.start_time, record.finish_time, record.recognized_lines, "
+                "record.start_time, record.finish_time, record.recognized_lines, record.backup_lines, "
                 "record.final_frequency_hz, record.original_frequency_hz, record.reviewed_frequency_hz, "
                 "record.frequency_reviewed, record.evidence_directory, record.frequency_image_path, "
                 "record.needs_review, record.review_reason, "
@@ -1059,9 +1111,14 @@ class CycleRecordRepo:
                 True  # 本次完成了人工复核
                 False  # 记录已复核或不属于待复核记录
         """
-        # 只有本次提交了频率，才连同文字和留存清单一起更新。
-        assignments = "reviewed_at = ?, reviewed_lines = ?, retained_evidence_filenames = ?"
-        parameters = (reviewed_at, reviewed_lines, retained_evidence_filenames)
+        # 完成复核时写入时间和留存清单。
+        assignments = "reviewed_at = ?, retained_evidence_filenames = ?"
+        parameters = (reviewed_at, retained_evidence_filenames)
+
+        # 只写入本次提交的文字和频率。
+        if reviewed_lines is not None:
+            assignments += ", reviewed_lines = ?"
+            parameters += (reviewed_lines,)
         if frequency is not None:
             assignments += ", frequency_reviewed = 1, final_frequency_hz = ?"
             parameters += (frequency.value_hz,)
@@ -1155,8 +1212,7 @@ class CycleRecordRepo:
                 month_path = self.find_record_month(cycle_id)
                 if month_path is None:
                     return False
-                with closing(sqlite3.connect(month_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
-                    configure_sqlite_connection(connection)
+                with self.open_month_database(month_path) as connection:
                     with connection:
                         connection.execute("BEGIN IMMEDIATE")
                         return connection.execute(statement, parameters).rowcount == 1

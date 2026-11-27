@@ -115,6 +115,12 @@ class AppError(Exception):
         self.data = data
 
 
+class MonthSchemaError(AppError, ValueError):
+    """月库版本不兼容，历史查询和写入均须换用新库。"""
+
+    status_code = 409
+
+
 class ValidationError(AppError):
     """表示业务数据未通过校验。"""
 

@@ -358,6 +358,7 @@ def build_cycle_debug_report(
         "orientation_unknown": bool((ocr_debug or {}).get("orientation_unknown", False)),
         "orientation": orientation_payload,
         "recognized_lines": list(ocr_result.recognized_lines) if ocr_result is not None else [],
+        "backup_lines": list(ocr_result.backup_lines) if ocr_result is not None else [],
         "recognized_confidences": (
             [float(value) for value in getattr(ocr_result, "recognized_confidences", ())]
             if ocr_result is not None else []

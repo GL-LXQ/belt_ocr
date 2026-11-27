@@ -13,7 +13,7 @@ from src.api.app import handle_app_error
 from src.api.cycle_record_routes import create_cycle_record_router
 from src.database import initialize_database_schema
 from src.exceptions import AppError, ValidationError
-from src.repo.cycle_record_repo import CycleRecordRepo
+from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo
 from src.service.cycle_record_service import CycleRecordService, validate_reviewed_line_lengths
 from src.service.evidence_service import EvidenceService
 
@@ -39,19 +39,20 @@ def create_pending_review_service(tmp_path: Path, eight_count: int = 1) -> tuple
     initialize_database_schema(database_path)
 
     # 写入带指定数量 OCR 文字的待复核记录。
-    values = (
-        "machine-1",
-        "2026-10-16T00:00:00+00:00",
-        "2026-10-16T00:00:01+00:00",
-        json.dumps([LONG_TEXT, *[f"1234567{index}" for index in range(eight_count)], THREE_TEXT]),
-        50.0,
-        str(evidence_directory),
-        "[]",
-        1,
-        "没有可靠的 2 位文字",
-        None,
+    record = CycleRecord(
+        machine_id="machine-1",
+        cycle_id="cycle-1",
+        start_time="2026-10-16T00:00:00+00:00",
+        finish_time="2026-10-16T00:00:01+00:00",
+        recognized_lines=(LONG_TEXT, *(f"1234567{index}" for index in range(eight_count)), THREE_TEXT),
+        final_frequency_hz=50.0,
+        evidence_directory=evidence_directory,
+        measurement_frequencies=(),
+        needs_review=True,
+        review_reason="需要复核",
     )
-    month_path = CycleRecordRepo(database_path).ensure_month_database(values[2])
+    values = CycleRecordRepo.serialize_record_values(record)
+    month_path = CycleRecordRepo(database_path).ensure_month_database(record.finish_time)
     with closing(sqlite3.connect(month_path)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         CycleRecordRepo.insert_or_verify_record(connection, "cycle-1", values)

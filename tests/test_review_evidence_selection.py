@@ -1,4 +1,3 @@
-import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -10,7 +9,7 @@ from src.api.app import create_app
 from src.database import initialize_database_schema
 from src.evidence_storage import FREQUENCY_IMAGE_PATH
 from src.exceptions import ConflictError, NotFoundError, ValidationError
-from src.repo.cycle_record_repo import CycleRecordRepo
+from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo
 from src.service.cycle_record_service import CycleRecordService
 from src.service.evidence_service import EvidenceService
 
@@ -29,19 +28,20 @@ def create_review_service(
     initialize_database_schema(database_path)
 
     # 将证据目录原样写入待复核记录。
-    values = (
-        "machine-1",
-        "2026-10-16T00:00:00+00:00",
-        "2026-10-16T00:00:01+00:00",
-        json.dumps(["OCR"]),
-        50.0,
-        str(evidence_directory),
-        "[]",
-        1,
-        "需要复核",
-        None,
+    record = CycleRecord(
+        machine_id="machine-1",
+        cycle_id=cycle_id,
+        start_time="2026-10-16T00:00:00+00:00",
+        finish_time="2026-10-16T00:00:01+00:00",
+        recognized_lines=("OCR",),
+        final_frequency_hz=50.0,
+        evidence_directory=evidence_directory,
+        measurement_frequencies=(),
+        needs_review=True,
+        review_reason="需要复核",
     )
-    month_path = CycleRecordRepo(database_path).ensure_month_database(values[2])
+    values = CycleRecordRepo.serialize_record_values(record)
+    month_path = CycleRecordRepo(database_path).ensure_month_database(record.finish_time)
     with closing(sqlite3.connect(month_path)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         CycleRecordRepo.insert_or_verify_record(connection, cycle_id, values)
