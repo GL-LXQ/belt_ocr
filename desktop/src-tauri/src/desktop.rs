@@ -548,6 +548,52 @@ mod abnormal_event_log_tests {
     }
 }
 
+/// 显式配置目录同时拥有独立日志，普通启动沿用当前运行模式的默认目录。
+fn resolve_launch_paths(
+    override_config: Option<PathBuf>,
+    default_config: PathBuf,
+    default_log: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<(PathBuf, PathBuf), String> {
+    let isolated = override_config.is_some();
+    let directory = override_config.unwrap_or(default_config);
+    if !directory.is_absolute() {
+        return Err("BELTVISION_CONFIG_DIR 必须使用绝对路径。".into());
+    }
+    let log = if isolated { directory.join("log") } else { default_log()? };
+    Ok((directory, log))
+}
+
+#[cfg(test)]
+mod launch_path_tests {
+    use super::resolve_launch_paths;
+    use std::path::PathBuf;
+
+    #[test]
+    fn explicit_config_owns_backend_and_event_logs() {
+        let config = std::env::temp_dir().join("BeltVision Demo");
+        let paths = resolve_launch_paths(Some(config.clone()), PathBuf::new(), || {
+            panic!("隔离配置不依赖系统日志目录")
+        })
+        .unwrap();
+        assert_eq!(paths, (config.clone(), config.join("log")));
+        let relative = resolve_launch_paths(Some("relative".into()), PathBuf::new(), || Ok(PathBuf::new()));
+        assert!(relative.is_err());
+    }
+
+    #[test]
+    fn ordinary_launch_preserves_development_and_installed_defaults() {
+        let root = std::env::temp_dir();
+        for (config, log) in [
+            ("project/config", "project/log"),
+            ("app/config", "system/logs"),
+        ] {
+            let expected = (root.join(config), root.join(log));
+            let actual = resolve_launch_paths(None, expected.0.clone(), || Ok(expected.1.clone())).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
 /// 解析当前运行模式下的后端程序和配置路径。
 ///
 /// Args:
@@ -606,22 +652,18 @@ fn resolve_launch(app: &tauri::AppHandle) -> Result<LaunchConfig, String> {
             )
         };
 
-    // 操作者可在启动应用前指定配置；相对环境路径一律拒绝。
-    let config_directory = std::env::var_os("BELTVISION_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or(default_config);
-    if !config_directory.is_absolute() {
-        return Err("BELTVISION_CONFIG_DIR 必须使用绝对路径。".into());
-    }
-
-    // 按运行模式确定正式日志根目录。
-    let log_directory = if cfg!(debug_assertions) {
-        working_directory.join("log")
-    } else {
-        app.path()
-            .app_log_dir()
-            .map_err(|error| error.to_string())?
-    };
+    // 同一个日志目录交给后端写入、异常详情定位和桌面打开文件。
+    let (config_directory, log_directory) = resolve_launch_paths(
+        std::env::var_os("BELTVISION_CONFIG_DIR").map(PathBuf::from),
+        default_config,
+        || {
+            if cfg!(debug_assertions) {
+                Ok(working_directory.join("log"))
+            } else {
+                app.path().app_log_dir().map_err(|error| error.to_string())
+            }
+        },
+    )?;
     Ok(LaunchConfig {
         executable,
         virtual_environment_executable,

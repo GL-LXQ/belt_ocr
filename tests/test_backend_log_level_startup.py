@@ -123,6 +123,7 @@ def test_backend_startup_failure_reason_enters_formal_log(tmp_path, monkeypatch)
     configuration_directory.mkdir()
     (configuration_directory / "config.yaml").write_text("logging: [", encoding="utf-8")
     log_directory = tmp_path / "log"
+    monkeypatch.setenv("BELTVISION_CONFIG_DIR", str(configuration_directory))
     monkeypatch.setenv("BELTVISION_LOG_DIRECTORY", str(log_directory))
     monkeypatch.delenv("BELTVISION_LOG_LEVEL", raising=False)
     monkeypatch.delenv("BELTVISION_LOG_DEBUG", raising=False)
@@ -138,3 +139,4 @@ def test_backend_startup_failure_reason_enters_formal_log(tmp_path, monkeypatch)
     log_text = (log_directory / f"{datetime.now().strftime('%Y-%m-%d')}.log").read_text(encoding="utf-8")
     assert "后端启动失败" in log_text
     assert "配置文件解析失败" in log_text
+    assert not (configuration_directory / "log").exists()

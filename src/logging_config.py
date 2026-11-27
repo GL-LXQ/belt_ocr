@@ -26,8 +26,18 @@ SUPPORTED_LOG_LEVELS = {
 
 
 def get_runtime_log_directory() -> Path:
-    """返回桌面传入的日志目录或开发环境的项目日志目录。"""
-    return Path(os.environ.get("BELTVISION_LOG_DIRECTORY") or Path(__file__).resolve().parents[1] / "log")
+    """优先使用启动方指定的日志目录，其次使用隔离配置目录，默认写入仓库 log。"""
+    log_directory = os.environ.get("BELTVISION_LOG_DIRECTORY")
+    if log_directory:
+        return Path(log_directory)
+
+    configuration = os.environ.get("BELTVISION_CONFIG_DIR")
+    if configuration is not None:
+        directory = Path(configuration)
+        if not directory.is_absolute():
+            raise ValueError("BELTVISION_CONFIG_DIR 必须使用绝对路径。")
+        return directory / "log"
+    return Path(__file__).resolve().parents[1] / "log"
 
 
 def format_log_prefix(machine_id=None, cycle_id=None, scope="系统") -> str:

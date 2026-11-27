@@ -22,7 +22,7 @@ npm.cmd --prefix desktop ci
 .\start-desktop.cmd
 ```
 
-- 桌面程序会启动本机后端。开发版默认使用 [config/config.yaml](config/config.yaml)，安装版的应用配置目录需要已有 `config.yaml`。可通过环境变量 `BELTVISION_CONFIG_DIR` 指定含该文件的绝对目录。业务库和证据目录的相对路径以 YAML 所在目录为准，仓库配置分别为 `../database/beltvision.sqlite3` 和 `../evidence`。开发版日志在 `log/`，周期时序日志在 `runtime/cycle-timing.log`。
+- 桌面程序会启动本机后端。开发版默认使用 [config/config.yaml](config/config.yaml)，安装版的应用配置目录需要已有 `config.yaml`。可通过环境变量 `BELTVISION_CONFIG_DIR` 指定含该文件的绝对目录。业务库和证据目录的相对路径以 YAML 所在目录为准，仓库配置分别为 `../database/beltvision.sqlite3` 和 `../evidence`。显式设置 `BELTVISION_CONFIG_DIR` 时，桌面与后端共用该目录下的 `log/`。普通开发版使用仓库 `log/`，安装版使用系统应用日志目录。独立启动后端时，可用 `BELTVISION_LOG_DIRECTORY` 优先指定日志目录。周期时序日志在 `runtime/cycle-timing.log`。
 - 现场先在 YAML 中核对海康 MVS SDK 路径、Modbus 串口和机器 ID 对应的 DI 通道，再在“机器管理”配置并启用机器，填写实际相机序列号、单机 ROI 和固定帧率。未配置 `modbus_baudrate` 时使用 `115200`，仍使用 `9600` 的 IO 模块需在 YAML 中明确填写。
 - 在“调试相机 → 频率相机”刷新设备，复制固定绑定标识，再填入对应机台的“频率相机”。Windows 按物理 USB 端口绑定并核验 MJPG，macOS 按 AVFoundation 设备唯一 ID 绑定。macOS 由系统协商相机传输格式，驱动未开放曝光控制时页面会提示并继续出图。换口后请重新认机。正式取流默认以 640×480 采集，按 10 FPS 的软件节拍交付最新帧。可在机器管理的新增或编辑弹窗设置频率相机 ROI 和手动曝光，对应 API 字段为 `frequency_roi_x`、`frequency_roi_y`、`frequency_roi_width`、`frequency_roi_height` 和 `frequency_exposure`。新机台和旧库补列采用 YAML 中的 `frequency.default_roi` 和 `frequency.default_exposure`，默认 ROI 覆盖全幅。
 - 停止监测后可打开预览，按画面网格摆正表屏，框选或输入 ROI 并调整手动曝光。对已绑定机台的摄像头，可弹窗确认将手动曝光或当前框选 ROI（需分辨率与系统配置一致）一键写入该机台配置，且不中断当前预览。调试和监测均核验首帧分辨率。Windows 驱动限幅或拒绝手动曝光时，预览继续显示画面、回读和提示，正式监测会拦截启动。单张截图和独立 20 FPS 连拍均按选区保存原始像素 PNG。清除 ROI 后保存全幅。样本位于配置目录的 `../camera_debug/frequency_samples/`。每次连拍单独建目录，最长 30 秒、最多 600 张，结束时写入 `parameters.json`。PNG 采用零压缩级别，1080p 全幅 600 张约占 3.5 GiB。离页、启动监测或保存机台与系统配置时，会自动停拍并释放相机。
@@ -37,6 +37,14 @@ npm.cmd --prefix desktop ci
 - 处理完故障后，可勾选记录，或确认将当前筛选下全部分页的待处理记录标为已处理。持续性设备或系统故障在处理前累计次数，处理后复发会生成新记录并重新提醒。每个生产周期的异常单独保留。
 - 正常停止监测时，系统在排空期限内等待在途周期收尾，随后中止剩余 OCR。停机期间到达的识别、落盘或审计异常仍可供排查。设备、OCR 进程和数据库回收成功后，可修改配置并重新开始监测。资源回收失败时继续保留设备锁。
 - 接手代码从 [桌面界面](desktop/src)、[本机 API](src/api) 和 [监测周期](src/runtime) 看起。[相机采集](src/camera) 负责硬件和取流，[文字处理](src/text_recognizer.py) 负责初筛、增强交接和终选，[OCR 流水线](src/ocr_pipeline) 负责两次 DET、判向和 REC。本机 API 的业务错误返回 `400`、`403`、`404` 或 `409`，请求模型校验失败和证据图无法识别返回 `422`。数据库故障返回 `500`，原始故障详情写入本机日志。
+
+## 一键导入演示数据
+
+关闭 BeltVision，在仓库根目录执行 `uv run --locked python scripts/import_demo_data.py`。导入器复用项目的锁定依赖和随仓实拍 JPG，完成 `uv sync --locked` 后即可断网导入，无需相机、串口、GPU 或 OCR 模型。装好桌面开发依赖后，Windows 运行 `.\start-desktop.cmd`，macOS 运行 `./start-desktop.command`。三台启用机在离线时显示未连接，可点选 3D 工位、对照今日／本周／本月统计。在历史记录中搜索 `VEGA`，或勾选「包含备用字」搜索 `4299991E`，可查看仅补频率后仍保留备用字的样例。
+
+要隔离演示数据，先在 PowerShell 执行 `$env:BELTVISION_CONFIG_DIR = "$HOME\BeltVision-demo"`，或在 macOS 终端执行 `export BELTVISION_CONFIG_DIR="$HOME/BeltVision-demo"`，再在同一终端导入并启动。导入器会在指定的空目录内生成配置、数据库、证据和日志。
+
+已有业务数据或证据时命令会停止。显式加 `--reset` 会替换当前配置的主库、月库和证据。隔离配置重置时会重建自己的 `log/`，默认仓库日志只追加演示行。可用 `--images "目录"` 改用自己的 BMP、JPG 或 PNG 全幅图或已裁好的 ROI 图。
 
 ## 数据总览
 

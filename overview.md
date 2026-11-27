@@ -6,6 +6,7 @@
   - 桌面端：Vue 3.5 / TypeScript 5.9 / Element Plus 2.14 / Vite 7.1 / Tauri 2.8 / Vitest 3.2
 - **常用命令**：
   - 安装与启动：`uv sync --locked` ｜ `npm.cmd --prefix desktop ci` ｜ `.\start-desktop.cmd`（`BELTVISION_CONFIG_DIR` 可指定含 `config.yaml` 的绝对目录）
+  - 离线演示导入：`uv run --locked python scripts/import_demo_data.py`，按导入时的本地日历生成跨月记录、证据和可定位的异常日志。
   - 后端测试：`uv run --locked pytest`（无 `uv` 沙箱用 `.venv/bin/python -m pytest`）
   - 海康真机并发验收：设 `$env:BELT_OCR_MVS_TEST = "1"` 后执行 `uv run --locked python -m pytest -q -s tests/test_mvs_hardware_capture.py`
   - 前端检查与构建（`desktop/` 下）：测试 `npm run test` ｜ 类型检查 `npm run typecheck` ｜ 构建 `npm run build` ｜ 打包 `npm run tauri:build`
@@ -74,7 +75,8 @@
 
 - **数据路径约定**（相对 `config.yaml` 目录）：
   - 主库：`../database/beltvision.sqlite3`；月库：`../database/cycles/YYYY-MM.sqlite3`（按本地完成月份自动建库）。
-  - 证据图：`../evidence/YYYY/MM/DD/<machine_id>/<cycle_id>/`（表屏截图存 `frequency/frequency.jpg`）；日志：`log/`、`runtime/cycle-timing.log`。
+  - 证据图：`../evidence/YYYY/MM/DD/<machine_id>/<cycle_id>/`（表屏截图存 `frequency/frequency.jpg`）。
+  - 运行日志：桌面把日志目录通过 `BELTVISION_LOG_DIRECTORY` 传给后端，后端优先使用该路径。显式指定 `BELTVISION_CONFIG_DIR` 时，桌面和导入器均使用 `<配置目录>/log/`。普通开发版使用仓库 `log/`，安装版使用系统应用日志目录。开发版周期时序日志为 `runtime/cycle-timing.log`。
 - **主库 `machine` 表**：
   - 身份与状态：`id`、`machine_name`、`camera_serial`、`frequency_meter_serial`、`enabled`（`0停用 | 1启用`）、`is_deleted`（`0正常 | 1已删除`）；未删除记录上名称与两相机标识唯一。
   - 单机参数：海康 ROI（`roi_x/y/width/height`）、位移条带（`motion_roi_top/bottom`）、`capture_fps`、频率 ROI 与曝光（`frequency_roi_x/y/width/height`、`frequency_exposure`）。
