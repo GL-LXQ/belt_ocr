@@ -1,6 +1,9 @@
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from threading import Event
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -10,6 +13,7 @@ from src.database import initialize_database_schema
 from src.evidence_storage import FREQUENCY_IMAGE_PATH
 from src.exceptions import ConflictError, NotFoundError, ValidationError
 from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo
+from src.repo.sqlite_config import DATABASE_WRITE_LOCK
 from src.service.cycle_record_service import CycleRecordService
 from src.service.evidence_service import EvidenceService
 
@@ -280,6 +284,143 @@ def test_failed_cleanup_keeps_result_and_retry_uses_saved_list(
     assert (directory / retained_filename).exists()
     assert not (directory / blocked_filename).exists()
     assert not (directory / removed_filename).exists()
+
+
+def test_stopped_monitoring_cleanup_status_uses_shared_write_lock(tmp_path, monkeypatch):
+    service, directory = create_review_service(tmp_path)
+    add_images(directory, "retained.jpg", "old.jpg")
+    save_status = service.cycle_record_repo.update_evidence_cleanup_status
+
+    def save_under_lock(*args, **kwargs):
+        assert DATABASE_WRITE_LOCK.locked()
+        return save_status(*args, **kwargs)
+
+    monkeypatch.setattr(service.cycle_record_repo, "update_evidence_cleanup_status", save_under_lock)
+    result = service.complete_review("cycle-1", None, [get_image_id(service, "retained.jpg")])
+
+    assert result["deleted_count"] == 1 and not result["cleanup_pending"]
+
+
+@pytest.mark.parametrize("operation", ["review", "retry"])
+def test_sweep_skips_cycle_during_manual_cleanup(tmp_path, monkeypatch, operation):
+    service, directory = create_review_service(tmp_path)
+    add_images(directory, "retained.jpg", "old.jpg")
+    if operation == "retry":
+        assert service.cycle_record_repo.complete_review("cycle-1", "2026-10-16", None, '["retained.jpg"]')
+    cleanup = EvidenceService.cleanup_unretained_images
+    manual_started = Event()
+    resume_manual = Event()
+
+    def pause_manual(evidence_service, cycle_id, **options):
+        if options.get("automatic"):
+            return cleanup(evidence_service, cycle_id, **options)
+        manual_started.set()
+        assert resume_manual.wait(3)
+        return cleanup(evidence_service, cycle_id, **options)
+
+    monkeypatch.setattr(EvidenceService, "cleanup_unretained_images", pause_manual)
+    with ThreadPoolExecutor() as executor:
+        if operation == "review":
+            manual = executor.submit(service.complete_review, "cycle-1", None, [get_image_id(service, "retained.jpg")])
+        else:
+            manual = executor.submit(service.retry_evidence_cleanup, "cycle-1")
+        try:
+            assert manual_started.wait(3)
+            assert service.get_record("cycle-1")["record"]["evidence_cleanup_pending"]
+            service.cleanup_pending_evidence(Event())
+            assert (directory / "old.jpg").is_file()
+        finally:
+            resume_manual.set()
+        assert not manual.result(timeout=3)["cleanup_pending"]
+
+    assert {path.name for path in directory.iterdir()} == {"retained.jpg"}
+
+
+def test_manual_retry_waits_for_automatic_cleanup_to_save_status(tmp_path, monkeypatch):
+    service, directory = create_review_service(tmp_path)
+    add_images(directory, "retained.jpg", "old.jpg")
+    assert service.cycle_record_repo.complete_review("cycle-1", "2026-10-16", None, '["retained.jpg"]')
+    save_status = service.update_evidence_cleanup_status
+    saving_status = Event()
+    resume_save = Event()
+    manual_started = Event()
+
+    def pause_automatic_write(cycle_id, pending, failed_count, **options):
+        if options.get("month_path") is not None:
+            saving_status.set()
+            assert resume_save.wait(3)
+        return save_status(cycle_id, pending, failed_count, **options)
+
+    def retry_manually():
+        manual_started.set()
+        return service.retry_evidence_cleanup("cycle-1")
+
+    monkeypatch.setattr(service, "update_evidence_cleanup_status", pause_automatic_write)
+    with ThreadPoolExecutor() as executor:
+        automatic = executor.submit(service.cleanup_pending_evidence, Event())
+        try:
+            assert saving_status.wait(3)
+            assert not (directory / "old.jpg").exists()
+            assert service.get_record("cycle-1")["record"]["evidence_cleanup_pending"]
+            manual = executor.submit(retry_manually)
+            assert manual_started.wait(3)
+            with pytest.raises(TimeoutError):
+                manual.result(timeout=0.05)
+        finally:
+            resume_save.set()
+        automatic.result(timeout=3)
+        assert manual.result(timeout=3) == {"deleted_count": 0, "failed_count": 0, "cleanup_pending": False}
+
+    assert not service.get_record("cycle-1")["record"]["evidence_cleanup_pending"]
+
+
+def test_sweep_preserves_pending_when_directory_is_moved(tmp_path, monkeypatch, caplog):
+    service, directory = create_review_service(tmp_path)
+    assert service.cycle_record_repo.complete_review("cycle-1", "2026-10-16", None, '["retained.jpg"]')
+    directory.rmdir()
+    save_status = Mock(wraps=service.cycle_record_repo.update_evidence_cleanup_status)
+    monkeypatch.setattr(service.cycle_record_repo, "update_evidence_cleanup_status", save_status)
+
+    # 反复巡检已移走的证据无需写库或产生日志。
+    for _ in range(2):
+        service.cleanup_pending_evidence(Event())
+    save_status.assert_not_called()
+    assert not caplog.records
+    assert service.get_record("cycle-1")["record"]["evidence_cleanup_pending"]
+
+    # 手动重试仍回写原有的失败状态。
+    assert service.retry_evidence_cleanup("cycle-1") == {
+        "deleted_count": 0, "failed_count": 1, "cleanup_pending": True,
+    }
+    save_status.assert_called_once()
+
+
+def test_sweep_isolates_incompatible_month_and_invalid_record(tmp_path, caplog):
+    service, valid_directory = create_review_service(tmp_path)
+    _, invalid_directory = create_review_service(tmp_path, cycle_id="cycle-invalid")
+    for directory in (valid_directory, invalid_directory):
+        add_images(directory, "retained.jpg", "old.jpg")
+
+    repo = service.cycle_record_repo
+    assert repo.complete_review("cycle-1", "2026-10-16", None, '["retained.jpg"]')
+    assert repo.complete_review("cycle-invalid", "2026-10-16", None, '["../retained.jpg"]')
+    valid_month = repo.find_record_month("cycle-1")
+    old_month = repo.month_directory / "2099-01.sqlite3"
+    with closing(sqlite3.connect(old_month)) as connection, connection:
+        connection.execute("CREATE TABLE legacy (cycle_id TEXT)")
+        connection.execute("PRAGMA user_version=2")
+    old_contents = old_month.read_bytes()
+
+    # 从空定位缓存启动巡检，更晚月份的旧库不能挡住有效月份。
+    service = CycleRecordService(CycleRecordRepo(repo.database_path))
+    service.cleanup_pending_evidence(Event())
+
+    assert old_month.read_bytes() == old_contents
+    assert "2099-01.sqlite3" in caplog.text and "cycle-invalid" in caplog.text
+    assert service.cycle_record_repo.get_record("cycle-invalid", month_path=valid_month)["evidence_cleanup_pending"]
+    assert not service.cycle_record_repo.get_record("cycle-1", month_path=valid_month)["evidence_cleanup_pending"]
+    assert {path.name for path in invalid_directory.iterdir()} == {"retained.jpg", "old.jpg"}
+    assert {path.name for path in valid_directory.iterdir()} == {"retained.jpg"}
 
 
 def test_completed_review_cannot_be_submitted_again_and_old_record_is_not_cleaned(

@@ -1,17 +1,22 @@
 """读取周期记录并处理人工复核。"""
 
 import json
+import logging
 import re
+import sqlite3
+from _thread import LockType
 from calendar import monthrange
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from threading import Event, Lock
 from typing import Literal
+from weakref import WeakValueDictionary
 
 from src.config_util import AppConfig, read_configuration_settings
 from src.database import Database
-from src.exceptions import ConflictError, NotFoundError, ValidationError
+from src.exceptions import ConflictError, MonthSchemaError, NotFoundError, ValidationError
 from src.repo.cycle_record_repo import CycleRecordRepo, FrequencyRevision
 from src.repo.machine_repo import MachineRepo
 from src.repo.sqlite_config import DATABASE_WRITE_LOCK
@@ -19,6 +24,7 @@ from src.repo.sqlite_config import DATABASE_WRITE_LOCK
 
 ALPHANUMERIC_PATTERN = re.compile(r"^[A-Za-z0-9]+$")
 WHITESPACE_PATTERN = re.compile(r"\s+")
+logger = logging.getLogger(__name__)
 
 OverviewPeriod = Literal["today", "week", "month"]
 
@@ -191,6 +197,8 @@ class CycleRecordService:
         self.database_provider = database_provider
         self.configuration_directory = configuration_directory
         self.max_total_count = max_total_count
+        self._cleanup_locks: WeakValueDictionary[str, LockType] = WeakValueDictionary()
+        self._cleanup_locks_guard = Lock()
 
     def get_frequency_range(self) -> tuple[float, float]:
         """读取监测运行配置或停机后最近保存的频率范围。
@@ -735,28 +743,29 @@ class CycleRecordService:
                 raise ConflictError("该记录已完成复核。", data=True) from None
             raise
 
-        # 使用当前 UTC 时间保存人工复核结果，监测运行时走统一数据库写锁。
-        reviewed_at = datetime.now(timezone.utc).isoformat()
-        retained_json = json.dumps(retained_names, ensure_ascii=False)
-        database = self.database_provider() if self.database_provider is not None else None
-        if database is None:
-            with DATABASE_WRITE_LOCK:
-                updated = self.cycle_record_repo.complete_review(
-                    cycle_id,
-                    reviewed_at,
-                    reviewed_lines,
-                    retained_json,
-                    frequency,
+        # 同一周期的复核提交、删图和状态回写与其他清理互斥。
+        with self._get_cleanup_lock(cycle_id):
+            reviewed_at = datetime.now(timezone.utc).isoformat()
+            retained_json = json.dumps(retained_names, ensure_ascii=False)
+            database = self.database_provider() if self.database_provider is not None else None
+            if database is None:
+                with DATABASE_WRITE_LOCK:
+                    updated = self.cycle_record_repo.complete_review(
+                        cycle_id,
+                        reviewed_at,
+                        reviewed_lines,
+                        retained_json,
+                        frequency,
+                    )
+            else:
+                updated = database.complete_cycle_review(
+                    cycle_id, reviewed_at, reviewed_lines, retained_json, frequency,
                 )
-        else:
-            updated = database.complete_cycle_review(cycle_id, reviewed_at, reviewed_lines, retained_json, frequency)
 
-        # 未更新记录时提示复核已完成。
-        if not updated:
-            raise ConflictError("该记录已完成复核。", data=True)
-
-        # 数据库提交后才清理未选择的图片。
-        cleanup_result = evidence_service.cleanup_unretained_images(cycle_id)
+            # 只有本次提交成功才清理未选择的图片。
+            if not updated:
+                raise ConflictError("该记录已完成复核。", data=True)
+            cleanup_result = evidence_service.cleanup_unretained_images(cycle_id)
         return {
             "retained_count": len(retained_names),
             "deleted_count": int(cleanup_result["deleted_count"]),
@@ -844,21 +853,27 @@ class CycleRecordService:
         cycle_id: str,
         cleanup_pending: bool,
         failed_count: int,
+        *,
+        month_path: Path | None = None,
     ) -> bool:
-        """保存证据清理状态，监测运行时通过统一数据库写锁串行写入。
+        """通过统一数据库写锁保存证据清理状态。
 
         Args:
             cycle_id: 已完成复核的周期编号。
             cleanup_pending: 是否仍有图片等待清理。
             failed_count: 本次清理失败的文件数量。
+            month_path: 后台巡检已定位的月库。
 
         Returns:
             True  # 已更新对应记录
             False  # 记录不存在或没有留存清单
         """
-        database = self.database_provider() if self.database_provider is not None else None
+        database = self.database_provider() if month_path is None and self.database_provider is not None else None
         if database is None:
-            return self.cycle_record_repo.update_evidence_cleanup_status(cycle_id, cleanup_pending, failed_count)
+            with DATABASE_WRITE_LOCK:
+                return self.cycle_record_repo.update_evidence_cleanup_status(
+                    cycle_id, cleanup_pending, failed_count, month_path=month_path,
+                )
         return database.update_evidence_cleanup_status(cycle_id, cleanup_pending, failed_count)
 
     def retry_evidence_cleanup(self, cycle_id: str) -> dict[str, int | bool]:
@@ -873,7 +888,62 @@ class CycleRecordService:
         cycle_id = self.normalize_cycle_id(cycle_id)
         from src.service.evidence_service import EvidenceService
 
-        return EvidenceService(self).cleanup_unretained_images(cycle_id)
+        with self._get_cleanup_lock(cycle_id):
+            return EvidenceService(self).cleanup_unretained_images(cycle_id)
+
+    def _get_cleanup_lock(self, cycle_id: str) -> LockType:
+        """取得周期专用锁，最后一个使用者离开后自动移除。"""
+        with self._cleanup_locks_guard:
+            lock = self._cleanup_locks.get(cycle_id)
+            if lock is None:
+                lock = Lock()
+                self._cleanup_locks[cycle_id] = lock
+            return lock
+
+    def cleanup_pending_evidence(self, stop_requested: Event) -> None:
+        """逐月补清已复核周期，隔离月库或单条记录故障。
+
+        Args:
+            stop_requested: 停止后退出巡检，已开始的清理继续完成。
+
+        Returns:
+            本轮待清理记录已处理或已响应停止请求。
+        """
+        from src.service.evidence_service import EvidenceService
+
+        if stop_requested.is_set():
+            return
+        evidence_service = EvidenceService(self)
+        for month_path in self.cycle_record_repo.list_month_databases():
+            if stop_requested.is_set():
+                return
+            try:
+                cycle_ids = self.cycle_record_repo.list_pending_evidence_cleanup(month_path)
+            except (MonthSchemaError, OSError, sqlite3.Error) as error:
+                logger.warning("跳过无法读取的证据清理月库 month=%s，原因：%s", month_path.name, error)
+                continue
+
+            for cycle_id in cycle_ids:
+                if stop_requested.is_set():
+                    return
+
+                # 交给正在处理的人工复核或重试，避免后台巡检等待同一周期。
+                lock = self._get_cleanup_lock(cycle_id)
+                if not lock.acquire(blocking=False):
+                    continue
+                try:
+                    # 重新读取待清理状态，避免巡检扫描后重复执行已完成的清理。
+                    record = self.cycle_record_repo.get_record(cycle_id, month_path=month_path)
+                    if not record or not record["evidence_cleanup_pending"] or stop_requested.is_set():
+                        continue
+                    self.decode_record_fields(record)
+                    evidence_service.cleanup_unretained_images(
+                        cycle_id, automatic=True, record=record, month_path=month_path,
+                    )
+                except Exception:
+                    logger.exception("自动补清证据失败 cycle_id=%s month=%s", cycle_id, month_path.name)
+                finally:
+                    lock.release()
 
     def decode_record_fields(self, record: dict) -> None:
         """将一条记录中的 JSON 文字和复核标志转成页面字段。

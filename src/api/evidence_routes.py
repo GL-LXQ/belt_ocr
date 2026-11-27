@@ -179,34 +179,39 @@ def create_evidence_router(service: CycleRecordService | None = None) -> APIRout
         Returns:
             Response(...)  # 原图、JPEG 缩略图或统一中文错误响应
         """
-        # 打开当前周期中经过授权的图片文件。
-        image_file, filename, size = resolve_service(request).open_image(cycle_id, image_id)
-
         # 设置原图和缩略图共用的响应头。
         headers = {
             "Cache-Control": "private, no-store",
             "X-Content-Type-Options": "nosniff",
         }
 
-        # 按需解码并生成缩略图。
+        # 先取得缩略图名额，避免等待解码时占用文件句柄。
+        evidence_service = resolve_service(request)
         if thumbnail:
-            try:
-                # 限制同时解码的图片数量，并保留 Pillow 解压大小检查。
-                with image_file, THUMBNAIL_SLOTS, warnings.catch_warnings():
-                    warnings.simplefilter("error", Image.DecompressionBombWarning)
-                    with Image.open(image_file) as source:
-                        if source.format not in ("JPEG", "BMP"):
-                            raise UnidentifiedImageError("证据不是 JPEG 或 BMP 图片。")
+            with THUMBNAIL_SLOTS:
+                image_file, _, _ = evidence_service.open_image(cycle_id, image_id)
+                try:
+                    # 限制解压大小，生成最大边长为 640 像素的 JPEG 缩略图。
+                    with image_file, warnings.catch_warnings():
+                        warnings.simplefilter("error", Image.DecompressionBombWarning)
+                        with Image.open(image_file) as source:
+                            if source.format not in ("JPEG", "BMP"):
+                                raise UnidentifiedImageError("证据不是 JPEG 或 BMP 图片。")
+                            source.thumbnail((640, 640))
+                            thumbnail_image = source.convert("RGB")
+                except (OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning):
+                    return make_response(Result.error("图片无法解码，原始文件仍保留。"), 422)
 
-                        # 生成最大边长为 640 像素的 JPEG 缩略图。
-                        source.thumbnail((640, 640))
-                        buffer = BytesIO()
-                        source.convert("RGB").save(buffer, format="JPEG", quality=82)
-                return Response(buffer.getvalue(), media_type="image/jpeg", headers=headers)
-            except (OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning):
+            # 使用已解码的缩略图编码响应，文件句柄和解码名额均已释放。
+            try:
+                with thumbnail_image, BytesIO() as buffer:
+                    thumbnail_image.save(buffer, format="JPEG", quality=82)
+                    return Response(buffer.getvalue(), media_type="image/jpeg", headers=headers)
+            except (OSError, ValueError):
                 return make_response(Result.error("图片无法解码，原始文件仍保留。"), 422)
 
         # 根据原图文件头确定响应格式。
+        image_file, filename, size = evidence_service.open_image(cycle_id, image_id)
         try:
             image_signature = image_file.read(2)
             image_file.seek(0)

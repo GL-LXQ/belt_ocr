@@ -1098,11 +1098,12 @@ class CycleRecordRepo:
         self.resolve_machine_names(options)
         return sorted(options, key=lambda option: (option["machine_name"], option["machine_id"]))
 
-    def get_record(self, cycle_id: str) -> dict | None:
+    def get_record(self, cycle_id: str, *, month_path: Path | None = None) -> dict | None:
         """按周期编号读取一条周期记录的完整查看字段。
 
         Args:
             cycle_id: 待查看的周期编号。
+            month_path: 已定位的月库路径，省略时按编号查找。
 
         Returns:
             返回示例：
@@ -1124,12 +1125,14 @@ class CycleRecordRepo:
                 None  # 周期编号没有对应记录
         """
         # 先按原始周期编号定位月库。
-        month_path = self.find_record_month(cycle_id)
+        month_is_known = month_path is not None
+        if month_path is None:
+            month_path = self.find_record_month(cycle_id)
         if month_path is None:
             return None
 
         # 读取该月的识别、频率与证据字段。
-        with self.open_month_database(month_path) as connection:
+        with self.open_month_database(month_path, read_only=month_is_known) as connection:
             connection.row_factory = sqlite3.Row
             row = connection.execute(
                 "SELECT record.cycle_id, record.machine_id, "
@@ -1242,11 +1245,32 @@ class CycleRecordRepo:
         """
         return self.update_record(cycle_id, frequency=frequency)
 
+    def list_pending_evidence_cleanup(self, month_path: Path) -> list[str]:
+        """列出指定月库中已复核且待清理证据的候选周期。
+
+        Args:
+            month_path: 已有月库路径。
+
+        Returns:
+            按周期完成时间倒序排列的候选周期编号。
+        """
+        # 复用已复核记录的局部索引，清理前再读取留存清单。
+        with self.open_month_database(month_path, read_only=True) as connection:
+            rows = connection.execute(
+                "SELECT cycle_id FROM cycle_records "
+                "WHERE needs_review = 1 AND reviewed_at IS NOT NULL AND evidence_cleanup_pending = 1 "
+                "AND retained_evidence_filenames NOT IN ('', '[]') "
+                "ORDER BY finish_time DESC, cycle_id DESC"
+            ).fetchall()
+        return [cycle_id for (cycle_id,) in rows]
+
     def update_evidence_cleanup_status(
         self,
         cycle_id: str,
         cleanup_pending: bool,
         failed_count: int,
+        *,
+        month_path: Path | None = None,
     ) -> bool:
         """保存证据图片清理状态。
 
@@ -1254,6 +1278,7 @@ class CycleRecordRepo:
             cycle_id: 已完成复核的周期编号。
             cleanup_pending: 是否仍有图片等待清理。
             failed_count: 本次清理失败的文件数量。
+            month_path: 已定位的月库路径，省略时按编号查找。
 
         Returns:
             True  # 已更新对应记录
@@ -1264,17 +1289,25 @@ class CycleRecordRepo:
             "UPDATE cycle_records SET evidence_cleanup_pending = ?, evidence_cleanup_failed_count = ? "
             "WHERE cycle_id = ? AND reviewed_at IS NOT NULL AND retained_evidence_filenames IS NOT NULL",
             (int(cleanup_pending), failed_count, cycle_id),
+            month_path=month_path,
         )
 
-    def _update_record(self, cycle_id: str, statement: str, parameters: tuple) -> bool:
+    def _update_record(
+        self,
+        cycle_id: str,
+        statement: str,
+        parameters: tuple,
+        *,
+        month_path: Path | None = None,
+    ) -> bool:
         """执行单条周期条件更新，遇到 SQLite 写锁竞争时重新连接并重试一次。"""
         for attempt_number in range(2):
             try:
                 # 定位该周期后，在所属月库执行条件更新。
-                month_path = self.find_record_month(cycle_id)
-                if month_path is None:
+                record_month = month_path if month_path is not None else self.find_record_month(cycle_id)
+                if record_month is None:
                     return False
-                with self.open_month_database(month_path) as connection:
+                with self.open_month_database(record_month) as connection:
                     with connection:
                         connection.execute("BEGIN IMMEDIATE")
                         return connection.execute(statement, parameters).rowcount == 1

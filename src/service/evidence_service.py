@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from errno import ELOOP
 from pathlib import Path
+from time import sleep
 from typing import BinaryIO
 
 from src.config_util import read_configuration_settings
@@ -20,6 +21,7 @@ from src.service.cycle_record_service import CycleRecordService
 
 logger = logging.getLogger(__name__)
 EVIDENCE_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".bmp")
+EVIDENCE_DELETE_RETRY_DELAYS = (0.05, 0.1)
 
 
 @dataclass(frozen=True)
@@ -311,82 +313,128 @@ class EvidenceService:
             retained_names.append(image_path.name)
         return retained_names
 
-    def cleanup_unretained_images(self, cycle_id: str) -> dict[str, int | bool]:
+    def cleanup_unretained_images(
+        self,
+        cycle_id: str,
+        *,
+        automatic: bool = False,
+        record: dict | None = None,
+        month_path: Path | None = None,
+    ) -> dict[str, int | bool]:
         """删除已复核周期中未列入留存清单的普通图片。
 
         Args:
             cycle_id: 已完成复核的周期编号。
+            automatic: 自动补偿时跳过不可用目录和未变化的状态。
+            record: 已定位并重新读取的周期记录。
+            month_path: 已定位的月库路径，省略时按周期编号定位。
 
         Returns:
             dict  # 包含 deleted_count、failed_count 和 cleanup_pending
         """
-        record = self.cycle_record_service.get_record(cycle_id)["record"]
+        if record is None:
+            record = self.cycle_record_service.get_record(cycle_id)["record"]
         if record is None:
             raise NotFoundError("周期记录不存在。")
 
-        # 核对复核记录中已有留存清单。
+        # 核对复核记录中的留存清单，自动补偿只接受当前层图片名。
         retained_names = record.get("retained_evidence_filenames")
         if not record.get("reviewed_at") or not isinstance(retained_names, list) or not retained_names:
             raise ConflictError("该记录没有有效的留存证据清单。")
+        if automatic and any(
+            not isinstance(filename, str) or not filename
+            or any(separator in filename for separator in ("/", "\\", "\0"))
+            or Path(filename).name != filename or Path(filename).suffix.lower() not in EVIDENCE_IMAGE_SUFFIXES
+            for filename in retained_names
+        ):
+            raise ConflictError("留存证据清单包含无效图片文件名。")
 
         # 读取待清理文件和目录状态。
-        files, state = self.list_all_files(cycle_id)
-        deleted_count = 0
-        failed_count = 0
-
-        # 目录不可用时记为待清理。
-        if state in ("missing_directory", "access_denied", "read_error"):
+        files, state = self._list_files(cycle_id, apply_retained=False, record=record)
+        directory_unavailable = state in ("missing_directory", "access_denied", "read_error")
+        failed_files = []
+        if directory_unavailable:
+            deleted_count = 0
             failed_count = max(1, len(files))
         else:
-            # 逐张删除留存清单外的普通图片。
             retained_set = set(retained_names)
-            for image in files:
-                if image.path.name in retained_set:
-                    continue
-                try:
-                    if image.path.is_symlink():
-                        continue
-                    image.path.unlink()
-                    deleted_count += 1
-                except FileNotFoundError:
-                    deleted_count += 1
-                except OSError:
-                    failed_count += 1
-                    logger.exception("证据图片清理失败，文件：%s", image.path)
+            paths = [image.path for image in files if image.path.name not in retained_set]
+            deleted_count, failed_files, directory_unavailable = self._delete_evidence_files(paths)
+            failed_count = len(failed_files)
 
-        # 保存本次清理状态，优先经由周期服务走统一写锁。
+        # 自动补偿遇到不可用目录或相同错误时保留原状态，避免重复日志和写入。
         cleanup_pending = failed_count > 0
+        result = {
+            "deleted_count": deleted_count,
+            "failed_count": failed_count,
+            "cleanup_pending": cleanup_pending,
+        }
+        if automatic and (directory_unavailable or (
+            cleanup_pending == record["evidence_cleanup_pending"]
+            and failed_count == record["evidence_cleanup_failed_count"]
+        )):
+            return result
+
+        # 仅记录最终删除失败，并保存本次清理状态。
+        for path, error in failed_files:
+            logger.error("证据图片清理失败，文件：%s", path, exc_info=error)
         try:
-            update_cleanup_status = getattr(
-                self.cycle_record_service,
-                "update_evidence_cleanup_status",
-                None,
-            )
-            if update_cleanup_status is not None:
-                status_saved = update_cleanup_status(
-                    cycle_id,
-                    cleanup_pending,
-                    failed_count,
-                )
-            else:
-                status_saved = self.cycle_record_service.cycle_record_repo.update_evidence_cleanup_status(
-                    cycle_id,
-                    cleanup_pending,
-                    failed_count,
-                )
+            update_cleanup_status = getattr(self.cycle_record_service, "update_evidence_cleanup_status", None)
+            if update_cleanup_status is None:
+                update_cleanup_status = self.cycle_record_service.cycle_record_repo.update_evidence_cleanup_status
+            location = {"month_path": month_path} if month_path is not None else {}
+            status_saved = update_cleanup_status(cycle_id, cleanup_pending, failed_count, **location)
         except sqlite3.Error:
             logger.exception("证据清理状态保存失败 cycle_id=%s", cycle_id)
             status_saved = False
 
         # 回写失败时返回待清理状态。
         if not status_saved:
-            cleanup_pending = True
-            failed_count = max(1, failed_count)
-        return {
-            "deleted_count": deleted_count,
-            "failed_count": failed_count,
-            "cleanup_pending": cleanup_pending,
-        }
+            result.update(cleanup_pending=True, failed_count=max(1, failed_count))
+        return result
+
+    def _delete_evidence_files(self, paths: list[Path]) -> tuple[int, list[tuple[Path, OSError]], bool]:
+        """先尝试删除所有文件，再分批重试权限错误。
+
+        Args:
+            paths: 同一已验证证据目录下需删除的图片路径。
+
+        Returns:
+            删除数量、最终失败的路径及异常、重试期间目录是否变得不可用。
+        """
+        deleted_count = 0
+        failed_files = []
+        blocked_files = []
+        directory_unavailable = False
+        for retry_delay in (0.0, *EVIDENCE_DELETE_RETRY_DELAYS):
+            if not paths:
+                break
+            if retry_delay:
+                # 整批共用等待时间，等待后重新核对目录未变为链接。
+                sleep(retry_delay)
+                try:
+                    self.validate_directory(paths[0].parent)
+                except (NotFoundError, ForbiddenError, ConflictError):
+                    directory_unavailable = True
+                    break
+
+            # 删除前再次核对目标仍是普通文件。
+            blocked_files = []
+            for path in paths:
+                try:
+                    if not stat.S_ISREG(path.lstat().st_mode):
+                        continue
+                    path.unlink()
+                    deleted_count += 1
+                except FileNotFoundError:
+                    deleted_count += 1
+                except PermissionError as error:
+                    blocked_files.append((path, error))
+                except OSError as error:
+                    failed_files.append((path, error))
+            paths = [path for path, _ in blocked_files]
+
+        return deleted_count, [*failed_files, *blocked_files], directory_unavailable
 
     def open_image(self, cycle_id: str, image_id: str) -> tuple[BinaryIO, str, int]:
         """按图片列表中的编号打开对应证据文件。

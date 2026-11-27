@@ -3,7 +3,7 @@
 import json
 import sqlite3
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock
@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from src.api.app import create_app
 from src.config_util import AppConfig
 from src.database import Database, initialize_database_schema
+from src.exceptions import MonthSchemaError
 from src.repo import cycle_record_repo as cycle_record_repo_module
 from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo, FrequencyRevision
 from src.repo.machine_repo import MachineRepo
@@ -119,6 +120,84 @@ def test_partial_indexes_exist_and_serve_review_status_queries(tmp_path: Path) -
     assert "idx_cycle_records_pending_finish_cycle" in pending_count_plan
     assert "idx_cycle_records_pending_finish_cycle" in pending_page_plan
     assert "idx_cycle_records_reviewed_finish_cycle" in reviewed_page_plan
+
+
+@pytest.mark.parametrize("has_reviewed_index", [True, False])
+def test_pending_evidence_cleanup_scans_reviewed_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_reviewed_index: bool
+) -> None:
+    database = create_database(tmp_path)
+    repository = database.cycle_record_repo
+    reviewed_at = "2026-10-11T08:05:00+00:00"
+    retained = '["1.jpg"]'
+    cases = [
+        ("candidate", True, reviewed_at, retained, 1),
+        ("normal", False, reviewed_at, retained, 1),
+        ("unreviewed", True, None, retained, 1),
+        ("cleaned", True, reviewed_at, retained, 0),
+        ("old-review", True, reviewed_at, None, 1),
+        ("empty-list", True, reviewed_at, "[]", 1),
+        ("empty-value", True, reviewed_at, "", 1),
+    ]
+    for cycle_id, needs_review, *_ in cases:
+        insert_cycle_record(database, cycle_id, needs_review=needs_review)
+    month_path = repository.list_month_databases()[0]
+    with repository.open_month_database(month_path) as connection, connection:
+        connection.executemany(
+            "UPDATE cycle_records SET reviewed_at = ?, retained_evidence_filenames = ?, "
+            "evidence_cleanup_pending = ? WHERE cycle_id = ?",
+            [
+                (reviewed_at, retained, pending, cycle_id)
+                for cycle_id, _, reviewed_at, retained, pending in cases
+            ],
+        )
+        if not has_reviewed_index:
+            connection.execute("DROP INDEX idx_cycle_records_reviewed_finish_cycle")
+
+    # 核对真实恢复查询从只读连接取数，并复用可用的已复核索引。
+    open_month = repository.open_month_database
+    query_plan = []
+
+    @contextmanager
+    def trace_month(path, *, read_only=False):
+        assert read_only
+        with open_month(path, read_only=read_only) as connection:
+            statements = []
+            connection.set_trace_callback(statements.append)
+            yield connection
+            connection.set_trace_callback(None)
+            for statement in statements:
+                query_plan.extend(row[-1] for row in connection.execute("EXPLAIN QUERY PLAN " + statement))
+
+    monkeypatch.setattr(repository, "open_month_database", trace_month)
+    assert repository.list_pending_evidence_cleanup(month_path) == ["candidate"]
+    if has_reviewed_index:
+        assert any("idx_cycle_records_reviewed_finish_cycle" in entry for entry in query_plan)
+
+
+def test_known_month_cleanup_bypasses_incompatible_month(tmp_path: Path) -> None:
+    database = create_database(tmp_path)
+    insert_cycle_record(database, "cycle-cleanup", needs_review=True)
+    repository = CycleRecordRepo(database.config.database_path)
+    month_path = repository.list_month_databases()[0]
+    assert repository.complete_review("cycle-cleanup", "2026-10-11T08:05:00+00:00", None, '["1.jpg"]')
+    repository = CycleRecordRepo(database.config.database_path)
+
+    # 独立创建较新的旧版月库，恢复可明确定位到兼容月份。
+    incompatible_path = repository.month_directory / "2026-11.sqlite3"
+    with closing(sqlite3.connect(incompatible_path)) as connection, connection:
+        connection.execute("PRAGMA user_version = 2")
+    original_bytes = incompatible_path.read_bytes()
+    with pytest.raises(MonthSchemaError, match="2026-11.sqlite3"):
+        repository.list_pending_evidence_cleanup(incompatible_path)
+    with pytest.raises(MonthSchemaError, match="2026-11.sqlite3"):
+        repository.get_record("cycle-cleanup")
+
+    assert repository.list_pending_evidence_cleanup(month_path) == ["cycle-cleanup"]
+    assert repository.get_record("cycle-cleanup", month_path=month_path)["evidence_cleanup_pending"] == 1
+    assert repository.update_evidence_cleanup_status("cycle-cleanup", False, 0, month_path=month_path)
+    assert repository.list_pending_evidence_cleanup(month_path) == []
+    assert incompatible_path.read_bytes() == original_bytes
 
 
 def test_list_record_machines_uses_loose_index_scan_and_preserves_semantics(tmp_path: Path) -> None:

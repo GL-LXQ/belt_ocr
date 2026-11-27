@@ -6,6 +6,7 @@ import json
 import logging
 from pathlib import Path
 import secrets
+from threading import Event
 
 from pydantic import JsonValue
 
@@ -15,6 +16,7 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 
+from src.async_utils import run_blocking_operation
 from src.config_util import (
     AppConfig,
     DEFAULT_FREQUENCY_EXPOSURE,
@@ -49,6 +51,26 @@ from src.api.security import DEFAULT_ORIGINS, LocalSessionMiddleware
 
 
 logger = logging.getLogger(__name__)
+EVIDENCE_CLEANUP_INTERVAL_SECONDS = 60 * 60
+
+
+async def run_evidence_cleanup(service: CycleRecordService, stop_requested: Event) -> None:
+    """启动即清理待处理证据，此后每小时再次检查。
+
+    Args:
+        service: 当前应用共用的周期记录服务。
+        stop_requested: 退出时通知工作线程完成当前记录后停止。
+
+    Returns:
+        无返回值，应用退出时取消等待。
+    """
+    while not stop_requested.is_set():
+        # 单次扫描失败只记录原因，下一次仍可重试。
+        try:
+            await run_blocking_operation(service.cleanup_pending_evidence, stop_requested)
+        except Exception:
+            logger.exception("后台证据清理扫描失败")
+        await asyncio.sleep(EVIDENCE_CLEANUP_INTERVAL_SECONDS)
 
 
 async def handle_app_error(request: Request, error: AppError) -> JSONResponse:
@@ -100,7 +122,7 @@ def create_app(
         runtime_host: 可选的运行宿主，供隔离测试注入。
         allowed_origins: 允许访问的准确浏览器来源。
         machine_service: 可选的机器服务，供隔离测试注入。
-        cycle_record_service: 可选的周期记录服务，供隔离测试注入。
+        cycle_record_service: 可选的周期记录服务，供隔离测试注入。定时清理使用默认服务。
         abnormal_event_service: 可选的异常事件服务，供隔离测试注入。
         configuration_service: 可选的配置服务，供隔离测试注入。
 
@@ -114,13 +136,13 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
-        """初始化共享服务，并在 API 退出前等待设备资源释放。
+        """初始化共享服务，并在 API 退出前等待证据清理和设备资源释放。
 
         Args:
             application: 当前 FastAPI 应用。
 
         Returns:
-            None  # 上下文结束后监测资源已释放
+            None  # 上下文结束后清理任务已结束、监测资源已释放
         """
         def initialize_services() -> None:
             """初始化缺省仓储，并发布应用共享的业务服务。
@@ -205,13 +227,29 @@ def create_app(
         application.state.runtime_host = shared_runtime_host
         application.state.shutdown_requested = asyncio.Event()
 
+        cleanup_task = None
+        stop_evidence_cleanup = Event()
         try:
             # 发布初始机器状态。
             await shared_runtime_host.refresh_machines()
+
+            # 仅为应用自行创建的服务启动定时清理，保持测试注入隔离。
+            if cycle_record_service is None:
+                cleanup_task = asyncio.create_task(
+                    run_evidence_cleanup(application.state.cycle_record_service, stop_evidence_cleanup),
+                    name="beltvision-evidence-cleanup",
+                )
             yield
         finally:
-            # 在应用退出时等待运行资源释放。
-            await shared_runtime_host.shutdown()
+            try:
+                # 打断间隔等待；有正在清理的记录时等工作线程结束。
+                if cleanup_task is not None:
+                    stop_evidence_cleanup.set()
+                    cleanup_task.cancel()
+                    await asyncio.gather(cleanup_task, return_exceptions=True)
+            finally:
+                # 在应用退出时等待运行资源释放。
+                await shared_runtime_host.shutdown()
 
     # 创建 API 应用并接入本机会话认证。
     application = FastAPI(title="BeltVision 本机接口", version="1.0.0", lifespan=lifespan)

@@ -2,9 +2,11 @@
 
 import os
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from errno import ELOOP
 from io import BytesIO
 from pathlib import Path
+from threading import BoundedSemaphore, Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -13,10 +15,11 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from src.api import evidence_routes
 from src.api.app import handle_app_error
-from src.api.evidence_routes import create_evidence_router
 from src.evidence_storage import FREQUENCY_IMAGE_PATH
-from src.exceptions import AppError, ValidationError
+from src.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError, ValidationError
+from src.service import evidence_service
 from src.service.evidence_service import EvidenceService
 
 
@@ -32,17 +35,17 @@ def create_evidence_history(tmp_path: Path):
         get_record=Mock(return_value={"record": record}),
         database_provider=lambda: SimpleNamespace(config=SimpleNamespace(evidence_directory=tmp_path)),
     )
-    evidence_service = EvidenceService(service)
+    evidence = EvidenceService(service)
 
     # 使用正式的业务异常处理器测试证据路由。
     application = FastAPI()
     application.add_exception_handler(AppError, handle_app_error)
-    application.include_router(create_evidence_router(service), prefix="/api/v1")
+    application.include_router(evidence_routes.create_evidence_router(service), prefix="/api/v1")
     with TestClient(application) as client:
         yield SimpleNamespace(
             directory=tmp_path,
             record=record,
-            service=evidence_service,
+            service=evidence,
             client=client,
         )
 
@@ -129,6 +132,66 @@ def test_bmp_thumbnail_does_not_change_original(evidence_history) -> None:
     # 缩略图请求不改写原图，也不创建额外文件。
     assert image_path.read_bytes() == original_content
     assert list(evidence_history.directory.iterdir()) == [image_path]
+
+
+def test_thumbnail_waits_for_slot_before_opening_image(evidence_history, monkeypatch) -> None:
+    # 占住唯一名额，观察另一个请求进入等待时是否已经打开图片。
+    waiting_for_slot = Event()
+    opened_files = []
+    closed_before_release = []
+
+    class ObservedSemaphore(BoundedSemaphore):
+        def __enter__(self):
+            waiting_for_slot.set()
+            return super().__enter__()
+
+        def __exit__(self, *arguments):
+            closed_before_release.append(opened_files[0].closed)
+            return super().__exit__(*arguments)
+
+    def open_image(service, cycle_id, image_id):
+        result = original_open(service, cycle_id, image_id)
+        opened_files.append(result[0])
+        return result
+
+    slots = ObservedSemaphore(1)
+    original_open = EvidenceService.open_image
+    monkeypatch.setattr(evidence_routes, "THUMBNAIL_SLOTS", slots)
+    monkeypatch.setattr(EvidenceService, "open_image", open_image)
+    path = evidence_history.directory / "frame.bmp"
+    Image.new("RGB", (12, 9)).save(path)
+    save_image = Image.Image.save
+
+    def save_after_release(image, *args, **kwargs):
+        assert closed_before_release == [True]
+        return save_image(image, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "save", save_after_release)
+    image_id = EvidenceService.build_image_id("cycle-1", path.name)
+    url = f"/api/v1/records/cycle-1/images/{image_id}?thumbnail=true"
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        slots.acquire()
+        try:
+            request = executor.submit(evidence_history.client.get, url)
+            assert waiting_for_slot.wait(timeout=5)
+            assert not opened_files
+        finally:
+            slots.release()
+        assert request.result(timeout=5).status_code == 200
+
+    assert closed_before_release == [True]
+
+
+@pytest.mark.parametrize("error_type", [NotFoundError, ForbiddenError, ConflictError])
+def test_thumbnail_preserves_open_image_error(evidence_history, monkeypatch, error_type) -> None:
+    failure = error_type("读取证据失败")
+    monkeypatch.setattr(EvidenceService, "open_image", Mock(side_effect=failure))
+
+    response = evidence_history.client.get("/api/v1/records/cycle-1/images/image-id?thumbnail=true")
+
+    assert response.status_code == failure.status_code
+    assert response.json()["message"] == str(failure)
 
 
 def test_empty_directory_uses_format_neutral_state(evidence_history) -> None:
@@ -428,3 +491,95 @@ def test_cleanup_status_database_failure_keeps_cleanup_pending(
     repository.update_evidence_cleanup_status.assert_called_once_with("cycle-1", False, 0)
     assert "证据清理状态保存失败 cycle_id=cycle-1" in caplog.text
     assert "sqlite3.OperationalError: database unavailable" in caplog.text
+
+
+def test_cleanup_retries_permission_errors_in_batches(evidence_history, monkeypatch, caplog) -> None:
+    # 同批准备可立即删除、暂时占用、持续占用和其他 I/O 错误的文件。
+    directory = evidence_history.directory
+    for index in range(1, 7):
+        (directory / f"{index}.jpg").touch()
+    evidence_history.record.update({
+        "reviewed_at": "2026-10-11T00:00:01+00:00",
+        "retained_evidence_filenames": ["1.jpg"],
+    })
+    save_status = Mock(return_value=True)
+    evidence_history.service.cycle_record_service.update_evidence_cleanup_status = save_status
+    attempts = []
+    original_unlink = Path.unlink
+    blocked_attempts = {"2.jpg": 1, "3.jpg": 2, "6.jpg": 3}
+
+    def unlink_image(path, *arguments, **options):
+        attempts.append(path.name)
+        if path.name == "4.jpg":
+            raise OSError("文件系统读取失败")
+        if attempts.count(path.name) <= blocked_attempts.get(path.name, 0):
+            raise PermissionError("文件被占用")
+        return original_unlink(path, *arguments, **options)
+
+    monkeypatch.setattr(Path, "unlink", unlink_image)
+    monkeypatch.setattr(evidence_service, "sleep", attempts.append)
+
+    result = evidence_history.service.cleanup_unretained_images("cycle-1")
+
+    assert attempts == [
+        "2.jpg", "3.jpg", "4.jpg", "5.jpg", "6.jpg",
+        0.05, "2.jpg", "3.jpg", "6.jpg",
+        0.1, "3.jpg", "6.jpg",
+    ]
+    assert result == {"deleted_count": 3, "failed_count": 2, "cleanup_pending": True}
+    assert {path.name for path in directory.iterdir()} == {"1.jpg", "4.jpg", "6.jpg"}
+    save_status.assert_called_once_with("cycle-1", True, 2)
+    assert [entry.args[0].name for entry in caplog.records if entry.name == evidence_service.__name__] == [
+        "4.jpg", "6.jpg",
+    ]
+
+
+def test_cleanup_does_not_follow_a_directory_link_added_during_retry(evidence_history, monkeypatch) -> None:
+    # 模拟首轮删除被占用后，原目录路径在等待期间被替换成链接。
+    directory = evidence_history.directory / "cycle"
+    directory.mkdir()
+    moved_directory = directory.with_name("moved")
+    outside_directory = directory.with_name("outside")
+    outside_directory.mkdir()
+    (directory / "extra.jpg").touch()
+    outside_image = outside_directory / "extra.jpg"
+    outside_image.touch()
+    evidence_history.record.update({
+        "evidence_directory": str(directory),
+        "reviewed_at": "2026-10-11T00:00:01+00:00",
+        "retained_evidence_filenames": ["kept.jpg"],
+    })
+    save_status = Mock(return_value=True)
+    evidence_history.service.cycle_record_service.update_evidence_cleanup_status = save_status
+    unlink_image = Mock(side_effect=PermissionError("文件被占用"))
+    monkeypatch.setattr(Path, "unlink", unlink_image)
+
+    def replace_directory(delay):
+        directory.rename(moved_directory)
+        try:
+            directory.symlink_to(outside_directory, target_is_directory=True)
+        except OSError:
+            pytest.skip("当前环境无法创建符号链接。")
+
+    monkeypatch.setattr(evidence_service, "sleep", replace_directory)
+
+    result = evidence_history.service.cleanup_unretained_images("cycle-1")
+
+    unlink_image.assert_called_once_with()
+    assert result == {"deleted_count": 0, "failed_count": 1, "cleanup_pending": True}
+    assert outside_image.exists()
+
+
+@pytest.mark.parametrize("filename", ["", "invalid\0.jpg", "folder/kept.jpg", "folder\\kept.jpg", "other.txt"])
+def test_automatic_cleanup_rejects_invalid_retained_names(evidence_history, filename) -> None:
+    original = evidence_history.directory / "kept.jpg"
+    original.touch()
+    evidence_history.record.update({
+        "reviewed_at": "2026-10-11T00:00:01+00:00",
+        "retained_evidence_filenames": [filename],
+    })
+
+    with pytest.raises(ConflictError, match="无效图片文件名"):
+        evidence_history.service.cleanup_unretained_images("cycle-1", automatic=True)
+
+    assert original.exists()
