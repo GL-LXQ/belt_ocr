@@ -637,8 +637,8 @@ describe('真实数据总览', () => {
     wrapper = mount(OverviewView, { global: { plugins: [router] } })
     await flushPromises()
 
-    // 1. 启用超过 3 台机时顶部给出轻提示。
-    expect(wrapper.get('.system-alert-stack').text()).toContain('总览仅展示前 3 台启用机台')
+    // 1. 在册机台超过 3 台时顶部给出与后端前 3 台在册机台一致的提示。
+    expect(wrapper.get('.system-alert-stack').text()).toContain('总览仅展示并统计前 3 台在册机台')
     expect(wrapper.get('.system-alert-stack').text()).toContain('IO 通信中断，正在重连')
     expect(wrapper.get('.system-alert-stack').text()).toContain('5：频率仪已黑屏，请开启频率仪')
 
@@ -678,5 +678,32 @@ describe('真实数据总览', () => {
     )
     expect(wrapper.get('.overview-stage.is-war-room').text()).not.toContain('启动监测')
     expect(wrapper.get('.overview-stage.is-war-room').text()).not.toContain('停止监测')
+  })
+
+  it('前 3 台含停用机台但总在册超过 3 台时仍给出超限提示，不超过 3 台时不显示', async () => {
+    setupApi(() => overviewFixture('today', true))
+    runtime.value = overviewSnapshot(
+      [],
+      [
+        runtimeMachine('5', { machine_name: '甲线', enabled: false }),
+        runtimeMachine('17', { machine_name: '乙线', enabled: true }),
+        runtimeMachine('31', { machine_name: '丙线', enabled: true }),
+        runtimeMachine('42', { machine_name: '丁线', enabled: true }),
+      ],
+    )
+    wrapper = mount(OverviewView)
+    await flushPromises()
+    expect(wrapper.get('.system-alert-stack').text()).toContain('总览仅展示并统计前 3 台在册机台')
+
+    runtime.value = overviewSnapshot(
+      [],
+      [
+        runtimeMachine('5', { machine_name: '甲线', enabled: false }),
+        runtimeMachine('17', { machine_name: '乙线', enabled: true }),
+        runtimeMachine('31', { machine_name: '丙线', enabled: true }),
+      ],
+    )
+    await nextTick()
+    expect(wrapper.find('.system-alert-stack').exists()).toBe(false)
   })
 })

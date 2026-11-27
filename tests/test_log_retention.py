@@ -358,27 +358,31 @@ def test_write_permission_error_recovers_on_later_record(
     assert "恢复写入" in (tmp_path / "2026-10-19.log").read_text("utf-8")
 
 
-def test_runtime_configuration_retains_debug_history_and_drains_queue(
+def test_runtime_configuration_applies_retention_to_debug_logs_and_drains_queue(
     tmp_path, local_clock, isolated_logging, monkeypatch
 ):
-    # 准备正式与 DEBUG 目录的同日过期日志。
+    # 准备正式与 DEBUG 目录的过期和保留边界日志。
     monkeypatch.delenv("BELTVISION_LOG_DEBUG", raising=False)
     expired_path = tmp_path / "2026-09-19.log"
     expired_path.write_text("正式历史", encoding="utf-8")
     debug_directory = tmp_path / "debug"
     debug_directory.mkdir()
-    debug_path = debug_directory / "2026-09-19.log"
-    debug_path.write_text("调试历史\n", encoding="utf-8")
+    expired_debug_path = debug_directory / "2026-09-19.log"
+    expired_debug_path.write_text("过期调试历史\n", encoding="utf-8")
+    retained_debug_path = debug_directory / "2026-09-20.log"
+    retained_debug_path.write_text("边界调试历史\n", encoding="utf-8")
 
-    # 正式处理器启用三十天保留，DEBUG 处理器沿用原有行为。
+    # 正式与 DEBUG 处理器均启用三十天保留，初始化时同步清理过期文件。
     handler = configure_runtime_logging(tmp_path, log_level="DEBUG")
     detail_handler = handler._managed_file_handlers[1]
     listener_thread = handler._listener._thread
     assert handler.retention_days == 30
-    assert detail_handler.retention_days is None
+    assert detail_handler.retention_days == 30
     assert not expired_path.exists()
+    assert not expired_debug_path.exists()
+    assert retained_debug_path.read_text(encoding="utf-8") == "边界调试历史\n"
 
-    # 超期记录经现有队列分发后分别写入正式当天文件和 DEBUG 原日文件。
+    # 超期记录经现有队列分发后统一写入当天正式文件和当天 DEBUG 文件。
     record = create_log_record(datetime(2026, 9, 19, 8, 30, 0), "队列延迟记录")
     handler.create_queue_handler().emit(record)
     handler.stop()
@@ -386,12 +390,13 @@ def test_runtime_configuration_retains_debug_history_and_drains_queue(
     assert handler.stream is None
     assert detail_handler.stream is None
 
-    # 队列退出前完成全部写入，保留原始格式和 DEBUG 历史内容。
+    # 队列退出前完成全部写入，保留原始时间且不重建已过期的 DEBUG 文件。
     formal_text = (tmp_path / "2026-10-19.log").read_text(encoding="utf-8")
-    debug_text = debug_path.read_text(encoding="utf-8")
+    debug_text = (debug_directory / "2026-10-19.log").read_text(encoding="utf-8")
+    assert not expired_debug_path.exists()
     assert "2026-09-19 08:30:00 INFO machine_runtime" in formal_text
     assert "【机1·a7b21c09】队列延迟记录" in formal_text
-    assert "调试历史" in debug_text
+    assert "2026-09-19 08:30:00 INFO src.runtime.machine_runtime:1" in debug_text
     assert "队列延迟记录" in debug_text
     assert record.created == datetime(2026, 9, 19, 8, 30, 0).timestamp()
 
@@ -447,6 +452,10 @@ def test_queued_records_cross_midnight_without_recreating_expired_formal_file(
     local_clock.current = datetime(2026, 10, 19, 23, 59, 59)
     expired_path = tmp_path / "2026-09-20.log"
     expired_path.write_text("午夜前历史", encoding="utf-8")
+    debug_directory = tmp_path / "debug"
+    debug_directory.mkdir()
+    expired_debug_path = debug_directory / "2026-09-20.log"
+    expired_debug_path.write_text("午夜前调试历史", encoding="utf-8")
     listener_paused = threading.Event()
     release_listener = threading.Event()
 
@@ -459,6 +468,7 @@ def test_queued_records_cross_midnight_without_recreating_expired_formal_file(
 
     paused_handler = PausedLogHandler()
     handler = configure_runtime_logging(tmp_path, [paused_handler], log_level="DEBUG")
+    detail_handler = handler._managed_file_handlers[1]
     queue_handler = handler.create_queue_handler()
     delayed_record = create_log_record(datetime(2026, 9, 20, 8, 30, 0), "积压旧记录")
     original_created = delayed_record.created
@@ -469,6 +479,7 @@ def test_queued_records_cross_midnight_without_recreating_expired_formal_file(
         assert listener_paused.wait(1)
         queue_handler.emit(delayed_record)
         assert expired_path.exists()
+        assert expired_debug_path.exists()
 
         # 午夜后恢复消费，并通过原有停止流程排空队列。
         local_clock.current = datetime(2026, 10, 20, 0, 0, 1)
@@ -478,14 +489,16 @@ def test_queued_records_cross_midnight_without_recreating_expired_formal_file(
         handler.stop()
         paused_handler.close()
 
-    # 正式旧文件不重建，延迟和当日日志均保存原始时间及内容。
+    # 正式与 DEBUG 旧文件均不重建，延迟和当日日志统一保存到当天文件并保留原始时间。
     assert not expired_path.exists()
+    assert not expired_debug_path.exists()
     current_text = (tmp_path / "2026-10-20.log").read_text(encoding="utf-8")
     assert "2026-09-20 08:30:00 INFO" in current_text
     assert "积压旧记录" in current_text and "午夜后记录" in current_text
     assert delayed_record.created == original_created
     assert handler.last_cleanup_date == date(2026, 10, 20)
+    assert detail_handler.last_cleanup_date == date(2026, 10, 20)
 
-    # DEBUG 文件继续按原始日期保存延迟记录。
-    debug_text = (tmp_path / "debug" / "2026-09-20.log").read_text(encoding="utf-8")
-    assert "积压旧记录" in debug_text
+    debug_text = (debug_directory / "2026-10-20.log").read_text(encoding="utf-8")
+    assert "2026-09-20 08:30:00 INFO" in debug_text
+    assert "积压旧记录" in debug_text and "午夜后记录" in debug_text

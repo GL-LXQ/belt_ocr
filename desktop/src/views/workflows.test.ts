@@ -1644,6 +1644,48 @@ describe('异常页面工作流', () => {
     })
   })
 
+  it('返回缓存页时刷新异常来源机台选项，刷新失败保留已有选项', async () => {
+    let availableMachineIds: string[] | null = ['1']
+    const defaultRespond = respond
+    respond = (url, options) => {
+      if (url.pathname === '/api/v1/abnormal-events/machines') {
+        return availableMachineIds === null
+          ? createFailure('异常来源读取失败', 503)
+          : createResponse({ machine_ids: availableMachineIds })
+      }
+      return defaultRespond(url, options)
+    }
+    const { wrapper, router } = await mountMonitoringRouter('/abnormal')
+    const optionValues = () =>
+      findSelect(wrapper, 'select[aria-label="异常来源"]')
+        .findAllComponents(ElOption)
+        .map((option) => option.props('value'))
+    expect(optionValues()).toContain('1')
+    expect(optionValues()).not.toContain('2')
+
+    // 切离后再切回异常页，新出现异常的二号机应进入来源下拉选项。
+    await router.push('/')
+    await flushPromises()
+    availableMachineIds = ['1', '2']
+    await router.push('/abnormal')
+    await flushPromises()
+    expect(optionValues()).toContain('2')
+    expect(
+      findSelect(wrapper, 'select[aria-label="异常来源"]')
+        .findAllComponents(ElOption)
+        .find((option) => option.props('value') === '2')!
+        .props('label'),
+    ).toBe('二号机')
+
+    // 再次切回时接口暂时失败，不清空已有的机台来源选项。
+    await router.push('/')
+    await flushPromises()
+    availableMachineIds = null
+    await router.push('/abnormal')
+    await flushPromises()
+    expect(optionValues()).toEqual(expect.arrayContaining(['1', '2']))
+  })
+
   it('仅按机器筛选并分页，不发送 周期编号，详情仍可复制技术堆栈', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal('navigator', { clipboard: { writeText } })

@@ -58,7 +58,6 @@ const handlingSegments = [
 ] as const
 
 const appliedFilters = ref(createEmptyFilters())
-const machines = ref<string[]>([])
 const page = ref(1)
 const request = useRequest<{
   events: AbnormalEvent[]
@@ -77,6 +76,8 @@ const showUpdateTime = computed(() => {
   return updated !== formatDate(event.create_time) && updated !== formatDate(event.last_occurred_time ?? event.create_time)
 })
 const machineRequest = useRequest<{ machines: Machine[] }>()
+const eventMachineRequest = useRequest<{ machine_ids: string[] }>()
+const machines = computed(() => eventMachineRequest.data.value?.machine_ids ?? [])
 const machineNames = computed(() =>
   Object.fromEntries(
     (machineRequest.data.value?.machines ?? []).map((machine) => [
@@ -534,19 +535,15 @@ onDeactivated(() => {
   handlingMenuId.value = null
   closeDetail()
 })
-onMounted(async () => {
+onMounted(() => {
   active = true
   syncTableLayout()
   loadRouteSelection()
-  // 使用现有机器名称，读取失败时继续显示异常记录中的原始编号。
+  // 读取机器名称和已有异常来源，失败时保留原选项并由列表请求展示页面错误。
   void machineRequest.run((signal) => api('/machines', { signal }), true)
-  try {
-    machines.value = (await api<{ machine_ids: string[] }>('/abnormal-events/machines')).machine_ids
-  } catch {
-    /* 页面错误由列表请求展示。 */
-  }
+  void eventMachineRequest.run((signal) => api('/abnormal-events/machines', { signal }))
 })
-// 返回缓存页面时先同步窗口页大小，再恢复菜单入口和当前查询。
+// 返回缓存页面时先同步窗口页大小，再恢复菜单入口、来源选项和当前查询。
 onActivated(() => {
   menusActive.value = true
   active = true
@@ -558,6 +555,7 @@ onActivated(() => {
     }
     loadRouteSelection()
     void machineRequest.run((signal) => api('/machines', { signal }), true)
+    void eventMachineRequest.run((signal) => api('/abnormal-events/machines', { signal }))
   }
   activated = true
 })

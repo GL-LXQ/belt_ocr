@@ -735,10 +735,10 @@ def configure_runtime_logging(
             handler.setLevel(normalized_level)
             handler.setFormatter(RuntimeLogFormatter())
 
-    # 创建新目录对应的正式和详细文件处理器。
+    # 创建新目录对应的正式和详细文件处理器，统一保留最近 30 个自然日日志。
     runtime_handler = DailyLogHandler(log_directory, retention_days=30)
     detail_directory = (log_directory / "debug").resolve()
-    detail_handler = DailyLogHandler(detail_directory)
+    detail_handler = DailyLogHandler(detail_directory, retention_days=30)
     detail_handler.setLevel(logging.DEBUG)
     detail_handler.setFormatter(RuntimeLogFormatter(detailed=True))
     if not any(isinstance(item, DetailedLogFilter) for item in detail_handler.filters):

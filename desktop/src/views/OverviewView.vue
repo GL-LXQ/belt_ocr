@@ -75,8 +75,8 @@ const dateRangeLabel = computed(() =>
 )
 const todayPendingReviewCount = computed(() => summary.value?.today_pending_review_count ?? 0)
 const overflowNotices = computed(() => {
-  const enabledCount = (runtime.value?.machines ?? []).filter((machine) => machine.enabled).length
-  return enabledCount > 3 ? ['总览仅展示前 3 台启用机台'] : []
+  const totalCount = runtime.value?.machines.length ?? 0
+  return totalCount > 3 ? ['总览仅展示并统计前 3 台在册机台'] : []
 })
 
 const machineOverlayModels = computed(() =>
