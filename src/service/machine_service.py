@@ -325,6 +325,7 @@ class MachineService:
             camera_region,
             motion_settings or {},
             frequency_settings or {},
+            enabled=enabled,
         )
 
         # 检查其他机器是否使用相同字段值。
@@ -423,6 +424,8 @@ class MachineService:
         camera_region: tuple[int, int, int, int] | None,
         motion_settings: dict,
         frequency_settings: dict,
+        *,
+        enabled: bool,
     ) -> tuple[tuple[int, int] | None, dict]:
         """结合本机已有区域，校验要更新的位移条带和频率相机设置。
 
@@ -431,15 +434,17 @@ class MachineService:
             camera_region: 已校验的皮带相机 ROI，省略时保留原区域。
             motion_settings: 本次提交的条带行号。
             frequency_settings: 本次提交的频率相机字段。
+            enabled: 保存后是否启用机台。
 
         Returns:
             要写入的条带及频率相机字段。仅修改 ROI 时也校验现有条带。
         """
-        # 只为涉及区域的编辑读取数据库原值。
+        # 启用机台时也要读取并校验未随请求提交的频率 ROI。
         frequency_updates = {
             name: frequency_settings[name] for name in FREQUENCY_ROI_FIELDS if name in frequency_settings
         }
-        if camera_region is not None or motion_settings or frequency_updates:
+        frequency_roi_check_required = enabled or bool(frequency_updates)
+        if camera_region is not None or motion_settings or frequency_roi_check_required:
             saved = self.machine_repo.get_camera_regions(machine_id)
             if saved is None:
                 raise NotFoundError("机器不存在或已删除。")
@@ -458,10 +463,11 @@ class MachineService:
                     roi_height,
                 )
 
-            # 按配置的频率画面尺寸校验更新后的 ROI。
-            if frequency_updates:
+            # 按当前频率画面尺寸校验将要生效的 ROI。
+            if frequency_roi_check_required:
                 camera_size, *_ = self.read_frequency_camera_defaults()
-                validate_frequency_region(saved | frequency_updates, camera_size, set(frequency_updates))
+                submitted_fields = set(frequency_updates) if frequency_updates else None
+                validate_frequency_region(saved | frequency_updates, camera_size, submitted_fields)
 
             # 校验本次提交的手动曝光。
             if "frequency_exposure" in frequency_settings:
@@ -508,6 +514,13 @@ class MachineService:
         except ConfigurationValidationError as error:
             raise MachineServiceError(f"机器 {machine['machine_name']}（{machine['id']}）的位移条带无效：{error}") from error
 
+        # 校验启用机台的固定帧率和频率 ROI，并保留失败机台的身份。
+        capture_fps = MachineService.get_machine_capture_fps(machine)
+        try:
+            frequency_region = validate_frequency_region(machine, (config.camera_width, config.camera_height))
+        except ConfigurationValidationError as error:
+            raise MachineServiceError(f"机器 {machine['machine_name']}（{machine['id']}）：{error}") from error
+
         # 位移门槛取自公共配置，条带取自当前机器。
         displacement_filter = replace(config.displacement_filter, motion_roi_top=top, motion_roi_bottom=bottom)
         return MachineConfig(
@@ -517,7 +530,7 @@ class MachineService:
             frequency_meter_serial=machine["frequency_meter_serial"],
             camera_region=(machine["roi_x"], machine["roi_y"], machine["roi_width"], machine["roi_height"]),
             displacement_filter=displacement_filter,
-            capture_fps=MachineService.get_machine_capture_fps(machine),
+            capture_fps=capture_fps,
             camera_pixel_format=config.camera_pixel_format,
             camera_exposure_time_us=config.camera_exposure_time_us,
             camera_gain=config.camera_gain,
@@ -525,7 +538,7 @@ class MachineService:
             camera_line_mode=config.camera_line_mode,
             camera_line_source=config.camera_line_source,
             camera_strobe_enabled=config.camera_strobe_enabled,
-            frequency_region=validate_frequency_region(machine, (config.camera_width, config.camera_height)),
+            frequency_region=frequency_region,
             frequency_exposure=machine["frequency_exposure"],
         )
 

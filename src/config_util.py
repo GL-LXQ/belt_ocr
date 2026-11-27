@@ -174,7 +174,11 @@ def load_frequency_camera_defaults(
     """
     # 从 frequency 段读取画面尺寸。
     document = load_yaml_document(configuration_directory / "config.yaml")
-    settings = document.get("frequency") or {}
+    settings = document.get("frequency")
+    if settings is None:
+        settings = {}
+    elif not isinstance(settings, dict):
+        raise ConfigurationValidationError("frequency 段必须是字典。", "frequency")
     camera_size = validate_frequency_camera_size(
         settings.get("camera_width", DEFAULT_FREQUENCY_REGION[2]),
         settings.get("camera_height", DEFAULT_FREQUENCY_REGION[3]),

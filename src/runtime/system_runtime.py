@@ -328,6 +328,7 @@ class SystemRuntime:
         notify_system_failure: Callable[[], None] | None = None,
         notify_io_status: Callable[[str], None] | None = None,
         notify_runtime_ready: Callable[["SystemRuntime"], None] | None = None,
+        is_host_stopping: Callable[[], bool] | None = None,
     ) -> None:
         """初始化本次运行的机器状态和存储，启动监听与处理任务。
 
@@ -342,6 +343,7 @@ class SystemRuntime:
             notify_system_failure: 可选系统故障通知，在首次故障或资源清理错误更新后调用。
             notify_io_status: 可选 IO 通信状态通知，接收 connected 或 disconnected。
             notify_runtime_ready: 可选运行对象就绪通知，接收已完成数据库初始化的 SystemRuntime。
+            is_host_stopping: 可选宿主停止状态，数据库就绪并发布运行对象前也可读取。
             notify_machine_status: 可选机器整体状态通知函数，接收机器编号和
                 online、offline 或 fault。
 
@@ -353,6 +355,16 @@ class SystemRuntime:
         # 拒绝重复启动同一个应用实例。
         if self.has_started or self.start_requested or self.shutdown_task is not None:
             raise RuntimeError("请为新一次运行创建新的周期应用实例。")
+
+        def is_stop_requested() -> bool:
+            return self.stop_requested.is_set() or (is_host_stopping is not None and is_host_stopping())
+
+        def check_startup_stop() -> None:
+            # 初始化步骤之间优先抛出已登记的系统首因。
+            if self.failure is not None:
+                raise self.failure
+            if is_stop_requested() or self.shutdown_task is not None:
+                raise OcrAbortedError("监测启动已取消")
 
         # 保存本次运行的事件循环和故障回调。
         self.notify_system_failure = notify_system_failure
@@ -367,10 +379,13 @@ class SystemRuntime:
         # 记录监测系统开始启动。
         logger.info("监测系统开始启动")
         try:
+            check_startup_stop()
+
             # 创建证据图片目录。
             self.config.evidence_directory.mkdir(parents=True, exist_ok=True)
 
             # 初始化运行数据库和周期结果数据库。
+            check_startup_stop()
             self.database.initialize()
 
             # 数据库初始化完成后再通知宿主发布运行对象。
@@ -378,6 +393,7 @@ class SystemRuntime:
                 notify_runtime_ready(self)
 
             # 读取启用机器并逐台建立机器运行对象。
+            check_startup_stop()
             self.initialize_machines(
                 notify_cycle_progress=notify_cycle_progress,
                 notify_camera_state=notify_camera_state,
@@ -387,6 +403,7 @@ class SystemRuntime:
                 notify_machine_warning=notify_machine_warning,
                 notify_cycle_finished=notify_cycle_finished,
             )
+            check_startup_stop()
 
             # 记录本次运行加载的启用机器。
             logger.debug(
@@ -449,6 +466,7 @@ class SystemRuntime:
             capture_frequency = frequency_mode != FrequencyMode.DISABLED
             vision = None
             if frequency_mode == FrequencyMode.ENABLED:
+                check_startup_stop()
                 vision = await run_blocking_operation(
                     FrequencyVision,
                     self.config.template_directory,
@@ -457,9 +475,11 @@ class SystemRuntime:
                 )
             if capture_frequency:
                 for machine in self.machines.values():
+                    check_startup_stop()
                     await machine.frequency_adapter.open(vision)
 
             # 标记本次监测进入相机连接阶段。
+            check_startup_stop()
             logger.debug("──────── 相机连接 ────────")
 
             # 加载相机驱动。
@@ -470,6 +490,7 @@ class SystemRuntime:
 
             # 逐台机器打开相机并绑定到本机采集器。
             for machine in self.machines.values():
+                check_startup_stop()
                 machine_config = machine.machine_config
 
                 # 通知界面本机正在连接。
@@ -490,15 +511,24 @@ class SystemRuntime:
                         strobe_enabled=machine_config.camera_strobe_enabled,
                         image_region=machine_config.camera_region,
                     )
+                    check_startup_stop()
                     sdk_camera.prepare_capture_fps(machine_config.capture_fps)
+                except OcrAbortedError:
+                    raise
                 # 记录单台相机设备连接失败。
                 except MvsError as error:
+                    # 取消后的连接异常交给启动收尾，已打开的句柄由 SDK 统一关闭。
+                    if is_stop_requested():
+                        raise
                     # 帧率预检未通过时先释放刚打开的设备。
                     if sdk_camera is not None:
                         try:
                             sdk_camera.close()
-                        except MvsError:
+                        except MvsError as cleanup_error:
                             logger.exception("帧率预检失败后关闭相机失败，相机序列号：%s", machine_config.camera_serial)
+                            if is_stop_requested():
+                                self.handle_system_failure(cleanup_error, cleanup_failure=True)
+                                raise
 
                     failure_reason = str(error)
                     logger.error(
@@ -524,7 +554,7 @@ class SystemRuntime:
 
                 # 未知错误仍交给系统启动失败流程。
                 except Exception as error:
-                    if notify_camera_state is not None:
+                    if not is_stop_requested() and notify_camera_state is not None:
                         notify_camera_state(machine_config.machine_id, "连接失败", str(error))
                     raise
 
@@ -541,6 +571,7 @@ class SystemRuntime:
                     notify_camera_state(machine_config.machine_id, "相机已连接", "")
 
             # 所有相机连接失败时结束本次启动。
+            check_startup_stop()
             if all(machine.camera.sdk_camera is None for machine in self.machines.values()):
                 error = MvsError("所有启用机器的相机均连接失败")
                 for _, machine_id, serial, reason, _ in camera_connection_failures:
@@ -565,17 +596,13 @@ class SystemRuntime:
                 audit_task.add_done_callback(machine.handle_background_audit_finished)
 
             # 等待全部 OCR Worker 完成模型初始化。
+            check_startup_stop()
             logger.debug("──────── OCR 模型初始化 ────────", extra={"log_scope": "OCR"})
             logger.debug("开始初始化OCR Worker进程池", extra={"log_scope": "OCR"})
             await self.text_recognizer.initialize_async()
 
-            # 初始化期间发生系统故障时抛出原始异常。
-            if self.failure is not None:
-                raise self.failure
-
             # 收到停止请求或已安排资源清理时结束启动。
-            if self.stop_requested.is_set() or self.shutdown_task is not None:
-                raise OcrAbortedError("监测启动已取消")
+            check_startup_stop()
 
             # 标记本次监测进入 IO 初始化阶段。
             logger.debug("──────── IO 初始化与监测就绪 ────────", extra={"log_scope": "IO"})
@@ -602,6 +629,9 @@ class SystemRuntime:
                     count=input_count,
                 )
             except Exception as error:
+                if self.failure is None and is_stop_requested():
+                    raise
+
                 # 记录底层读取异常。
                 logger.exception("启动时读取 IO/DI 状态失败")
 
@@ -612,13 +642,8 @@ class SystemRuntime:
                 # 向上层返回明确的启动失败原因。
                 raise RuntimeError("监测启动失败：无法读取 IO/DI 状态，请检查 Modbus 连接。") from error
 
-            # 首次读取期间发生系统故障时抛出原始异常。
-            if self.failure is not None:
-                raise self.failure
-
             # 收到停止请求或已安排资源清理时结束启动。
-            if self.stop_requested.is_set() or self.shutdown_task is not None:
-                raise OcrAbortedError("监测启动已取消")
+            check_startup_stop()
 
             # 未读到完整 DI 状态时拒绝本次启动。
             if initial_states is None or len(initial_states) < input_count:
@@ -631,6 +656,7 @@ class SystemRuntime:
 
             # 将首份 DI 保存为基线，不发送 START 或 CLOSE。
             await self.handle_io_states(initial_states)
+            check_startup_stop()
 
             # 完整启动基线建立后通知 IO 已连接。
             self.io_status = "connected"
@@ -675,8 +701,18 @@ class SystemRuntime:
             logger.info("监测系统启动完成，启用%s台机器，IO端口：%s", len(self.machines), serial_port)
         except OcrAbortedError:
             # 主动停止初始化不登记模型故障。
+            logger.info("监测启动已取消")
             await self.stop()
         except BaseException as error:
+            # 取消后才返回的初始化异常不覆盖已有的系统首因。
+            if (
+                isinstance(error, Exception) and not self.has_started
+                and self.failure is None and is_stop_requested()
+            ):
+                logger.info("监测启动已取消，初始化步骤结束：%s", summarize_log_reason(error))
+                await self.stop()
+                return
+
             # 记录启动失败异常。
             logger.error("监测系统初始化失败，原因：%s", summarize_log_reason(error))
 

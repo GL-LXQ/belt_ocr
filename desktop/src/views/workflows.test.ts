@@ -844,6 +844,125 @@ describe('历史页面延迟读取与缓存', () => {
 })
 
 describe('机器页面工作流', () => {
+  function mountCachedMachines() {
+    const showMachines = ref(true)
+    const navigation = defineComponent({
+      components: { MachinesView },
+      setup: () => ({ showMachines }),
+      template:
+        '<KeepAlive><MachinesView v-if="showMachines" /><div v-else>另一页</div></KeepAlive>',
+    })
+    return { wrapper: mountPage(navigation), showMachines }
+  }
+
+  it('只打开查看的机器在返回后使用调试页已保存的频率设置', async () => {
+    let savedMachine = { ...machine }
+    const refreshResponse = createDeferredResponse()
+    let delayRefresh = false
+    respond = (_url, options) => {
+      if (options.method === 'PUT') {
+        savedMachine = { ...savedMachine, ...JSON.parse(options.body as string) }
+        return createResponse({ machine_id: machine.id })
+      }
+      if (delayRefresh) {
+        delayRefresh = false
+        return refreshResponse.promise
+      }
+      return createResponse({ machines: [savedMachine] })
+    }
+    const { wrapper, showMachines } = mountCachedMachines()
+    await flushPromises()
+
+    // 仅查看表单后切离，模拟相机调试写入同一机台。
+    await getButton(wrapper, '编辑').trigger('click')
+    await getButton(wrapper, '稍后继续').trigger('click')
+    showMachines.value = false
+    await flushPromises()
+    const cameraSettings = {
+      frequency_roi_x: 40,
+      frequency_roi_y: 30,
+      frequency_roi_width: 320,
+      frequency_roi_height: 240,
+      frequency_exposure: -9,
+    }
+    savedMachine = { ...savedMachine, ...cameraSettings }
+
+    // 缓存页等待刷新时不提供旧行的编辑入口，读取完成后才可打开表单。
+    delayRefresh = true
+    showMachines.value = true
+    await flushPromises()
+    expect(wrapper.find('[aria-label="编辑 一号机"]').exists()).toBe(false)
+    refreshResponse.resolve(createResponse({ machines: [savedMachine] }))
+    await flushPromises()
+    await getButton(wrapper, '编辑').trigger('click')
+    for (const [field, value] of Object.entries(cameraSettings)) {
+      expect(wrapper.get<HTMLInputElement>(`#machine-${field}`).element.value).toBe(String(value))
+    }
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(requests.filter((request) => request.options.method === 'PUT')).toHaveLength(1)
+    expect(savedMachine).toMatchObject(cameraSettings)
+  })
+
+  it('返回时合并所有服务器变动字段，保留未受影响的编辑并推进基线', async () => {
+    let savedMachine = { ...machine, updated_at: '2026-10-04 02:00:00' }
+    respond = (_url, options) => {
+      if (options.method === 'PUT') {
+        savedMachine = { ...savedMachine, ...JSON.parse(options.body as string) }
+        return createResponse({ machine_id: machine.id })
+      }
+      return createResponse({ machines: [savedMachine] })
+    }
+    const { wrapper, showMachines } = mountCachedMachines()
+    await flushPromises()
+    await getButton(wrapper, '编辑').trigger('click')
+    await wrapper.get('#machine-machine_name').setValue('本地机台名')
+    await wrapper.get('#machine-remark').setValue('保留本地备注')
+    await wrapper.get('#machine-frequency_roi_width').setValue('355')
+    await wrapper.get('#machine-frequency_exposure').setValue('-8')
+
+    // 离页关闭编辑器。模拟服务器更新，更新时间仍处于同一秒。
+    showMachines.value = false
+    await flushPromises()
+    savedMachine = {
+      ...savedMachine,
+      machine_name: '服务器机台名',
+      capture_fps: 12,
+      frequency_roi_width: 320,
+      frequency_exposure: -9,
+    }
+    showMachines.value = true
+    await flushPromises()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    await getButton(wrapper, '编辑').trigger('click')
+    expect(wrapper.get<HTMLInputElement>('#machine-machine_name').element.value).toBe(
+      '服务器机台名',
+    )
+    expect(wrapper.get<HTMLInputElement>('#machine-capture_fps').element.value).toBe('12')
+    expect(wrapper.get<HTMLInputElement>('#machine-frequency_roi_width').element.value).toBe('320')
+    expect(wrapper.get<HTMLInputElement>('#machine-frequency_exposure').element.value).toBe('-9')
+    expect(wrapper.get<HTMLTextAreaElement>('#machine-remark').element.value).toBe('保留本地备注')
+
+    // 在新基线上所做的编辑，应在服务器保持原值时继续保留。
+    await wrapper.get('#machine-frequency_exposure').setValue('-11')
+    showMachines.value = false
+    await flushPromises()
+    showMachines.value = true
+    await flushPromises()
+    await getButton(wrapper, '编辑').trigger('click')
+    expect(wrapper.get<HTMLInputElement>('#machine-frequency_exposure').element.value).toBe('-11')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(requests.filter((request) => request.options.method === 'PUT')).toHaveLength(1)
+    expect(savedMachine).toMatchObject({
+      machine_name: '服务器机台名',
+      capture_fps: 12,
+      frequency_roi_width: 320,
+      frequency_exposure: -11,
+      remark: '保留本地备注',
+    })
+  })
+
   it('快捷切换启用状态仅提交已保存配置，并同步草稿中的启用字段', async () => {
     let savedMachine = { ...machine }
     respond = (url, options) => {

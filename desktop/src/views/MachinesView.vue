@@ -108,7 +108,10 @@ function createMachineDraft(): MachineDraft {
     capture_fps: null,
   }
 }
-const drafts = reactive<Record<string, MachineDraft>>({ new: createMachineDraft() })
+const newDraft = createMachineDraft()
+const draftFields = Object.keys(newDraft) as (keyof MachineDraft)[]
+const drafts = reactive<Record<string, MachineDraft>>({ new: newDraft })
+const machineBaselines = new Map<number, Machine>()
 const draft = computed(() => drafts[String(editingId.value ?? 'new')])
 const locked = computed(() => Boolean(runtime.value?.running))
 const editingMachine = computed(() =>
@@ -123,14 +126,52 @@ function formatMachineDate(value: string | undefined) {
   return formatDate(value ? `${value.replace(' ', 'T')}Z` : undefined)
 }
 
+/** 清除已关闭且内容与服务器一致的既有机台草稿。 */
+function discardCleanDraft(machineId: number) {
+  if (editor.value && editingId.value === machineId) return
+  const key = String(machineId)
+  const previous = machineBaselines.get(machineId)
+  const existingDraft = drafts[key]
+  if (
+    previous &&
+    existingDraft &&
+    draftFields.every((field) => existingDraft[field] === previous[field])
+  ) {
+    delete drafts[key]
+  }
+}
+
 /**
- * 刷新机器列表并保留编辑草稿。
+ * 逐字段同步服务器变动，保留服务器值未变的本地编辑。
+ * Args: machine: 最新读取的机台记录。
+ * Returns: 无；草稿与服务器基线均已更新。
+ */
+function reconcileMachineDraft(machine: Machine) {
+  const previous = machineBaselines.get(machine.id)
+  const existingDraft = drafts[String(machine.id)]
+  if (previous && existingDraft) {
+    for (const field of draftFields) {
+      if (machine[field] !== previous[field])
+        Object.assign(existingDraft, { [field]: machine[field] })
+    }
+  }
+
+  // 用本次读取的值作为下次比较的基线。
+  machineBaselines.set(machine.id, { ...machine })
+  discardCleanDraft(machine.id)
+}
+
+/**
+ * 刷新机器列表并同步既有机台的编辑草稿。
  * Args: 无。
  * Returns: Promise<void>；列表或错误写入请求状态。
  */
 async function load() {
   enabledMenuId.value = null
-  await request.run((signal) => api('/machines', { signal }))
+  const result = await request.run((signal) => api('/machines', { signal }))
+  if (result) {
+    for (const machine of result.machines) reconcileMachineDraft(machine)
+  }
 }
 /**
  * 切换已保存机器的启用状态并同步草稿和列表。
@@ -159,9 +200,20 @@ async function toggleMachineEnabled(machine: Machine) {
       }),
     })
 
-    // 同步草稿中的启用字段并刷新列表。
+    // 快捷操作已落库，同步列表、草稿和基线中的启用状态。
+    const currentList = data.value
+    if (currentList) {
+      data.value = {
+        machines: currentList.machines.map((row) =>
+          row.id === machine.id ? { ...row, enabled } : row,
+        ),
+      }
+    }
     const existingDraft = drafts[String(machine.id)]
     if (existingDraft) existingDraft.enabled = enabled
+    const previous = machineBaselines.get(machine.id)
+    if (previous) previous.enabled = enabled
+    discardCleanDraft(machine.id)
     notice.value = `${machine.machine_name}已${enabled ? '启用' : '停用'}，配置在下次启动监测时生效。`
     await load()
   } catch (failure) {
@@ -177,30 +229,15 @@ async function toggleMachineEnabled(machine: Machine) {
  * Returns: 无；editor 打开并保留该机器的草稿。
  */
 async function editMachine(machine?: Machine) {
-  // 选择已有草稿，首次编辑时从已保存记录复制。
+  // 用列表中的已保存值同步草稿，按需为既有机台初始化表单。
   if (saving.value || locked.value || defaultsLoading.value) return
   editingId.value = machine?.id ?? null
-  const key = String(editingId.value ?? 'new')
-  if (machine && !drafts[key])
-    drafts[key] = {
-      machine_name: machine.machine_name,
-      camera_serial: machine.camera_serial,
-      frequency_meter_serial: machine.frequency_meter_serial,
-      enabled: machine.enabled,
-      remark: machine.remark,
-      roi_x: machine.roi_x,
-      roi_y: machine.roi_y,
-      roi_width: machine.roi_width,
-      roi_height: machine.roi_height,
-      motion_roi_top: machine.motion_roi_top,
-      motion_roi_bottom: machine.motion_roi_bottom,
-      frequency_roi_x: machine.frequency_roi_x,
-      frequency_roi_y: machine.frequency_roi_y,
-      frequency_roi_width: machine.frequency_roi_width,
-      frequency_roi_height: machine.frequency_roi_height,
-      frequency_exposure: machine.frequency_exposure,
-      capture_fps: machine.capture_fps,
-    }
+  if (machine) {
+    reconcileMachineDraft(machine)
+    drafts[String(machine.id)] ??= Object.fromEntries(
+      draftFields.map((field) => [field, machine[field]]),
+    ) as MachineDraft
+  }
   // 清除上次错误并打开编辑表单。
   formError.value = ''
   errorField.value = ''
@@ -209,6 +246,12 @@ async function editMachine(machine?: Machine) {
 
   // 新草稿首次打开时读取相机默认配置。
   if (!machine && !newDefaultsLoaded) await loadMachineDefaults()
+}
+
+/** 关闭编辑器，只保留新建草稿和有改动的既有机台草稿。 */
+function closeEditor() {
+  editor.value = false
+  if (editingId.value !== null) discardCleanDraft(editingId.value)
 }
 
 /** 读取两台相机的默认配置，保留已填写的草稿字段。 */
@@ -372,6 +415,7 @@ async function deleteMachine() {
     // 请求删除机器，成功后移除对应草稿和确认框。
     await api(`/machines/${deletedId}`, { method: 'DELETE' })
     delete drafts[String(deletedId)]
+    machineBaselines.delete(deletedId)
     if (deleting.value?.id === deletedId) deleting.value = null
     // 显示删除结果并重新读取机器列表。
     notice.value = '机器已移除，已保存的周期记录仍可查询。'
@@ -386,7 +430,7 @@ async function deleteMachine() {
 onDeactivated(() => {
   menusActive.value = false
   enabledMenuId.value = null
-  editor.value = false
+  closeEditor()
   deleting.value = null
 })
 watch(locked, (isLocked) => {
@@ -567,7 +611,7 @@ onActivated(() => {
       :close-on-click-modal="!saving"
       :close-on-press-escape="!saving"
       :show-close="!saving"
-      @update:model-value="!saving && (editor = $event)"
+      @update:model-value="!saving && !$event && closeEditor()"
     >
       <ElForm
         v-if="draft"
@@ -844,7 +888,7 @@ onActivated(() => {
         <div class="machine-editor-footer">
           <ElCheckbox v-model="draft.enabled" class="editor-enable-check">启用此机器</ElCheckbox>
           <div class="dialog-actions">
-            <ElButton :disabled="saving" @click="editor = false">稍后继续</ElButton>
+            <ElButton :disabled="saving" @click="closeEditor">稍后继续</ElButton>
             <ElButton
               native-type="submit"
               type="primary"

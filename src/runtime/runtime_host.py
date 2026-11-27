@@ -15,7 +15,7 @@ from src.async_utils import run_blocking_operation
 from src.config_util import load_config
 from src.database import Database
 from src.debug.frequency_camera import FrequencyCameraDebug
-from src.exceptions import HardwareOwnershipError, OcrProcessError
+from src.exceptions import HardwareOwnershipError, OcrAbortedError, OcrProcessError
 from src.runtime.hardware_lock import HardwareOwnershipLock
 from src.runtime.system_runtime import SystemRuntime
 from src.result import Result
@@ -332,6 +332,10 @@ class RuntimeHost:
         """
         # 等手头的设备操作结束后，再检查能否启动。
         async with self.command_lock:
+            # 接管调试设备时可能收到应用退出请求，等待后再确认能否开始。
+            if not self.closing and not self.is_active and self.camera_debug.preview is not None:
+                await run_blocking_operation(self.camera_debug.close_preview)
+
             if self.closing or self.status == "stopping" or self.cleanup_failed:
                 return Result.error(
                     "监测仍在清理或服务正在退出，请等待完全停止。",
@@ -339,10 +343,6 @@ class RuntimeHost:
                 )
             if self.status in {"starting", "running"}:
                 return Result.ok(self.snapshot())
-
-            # 启动监测前，等调试页用完相机。
-            if self.camera_debug.preview is not None:
-                await run_blocking_operation(self.camera_debug.close_preview)
 
             # 设置启动状态，准备期间禁止修改机器和配置。
             self.status = "starting"
@@ -538,6 +538,14 @@ class RuntimeHost:
         """
         asyncio.run(self.run_runtime())
 
+    def _is_stop_requested(self) -> bool:
+        return self.stop_requested.is_set() or self.application_exit_requested.is_set()
+
+    def _check_startup_stop(self) -> None:
+        """在监测线程的准备阶段响应宿主停止请求。"""
+        if self._is_stop_requested():
+            raise OcrAbortedError("监测启动已取消")
+
     async def run_runtime(self) -> None:
         """运行设备监测主流程，并将运行状态发送到 API 线程。
 
@@ -547,12 +555,15 @@ class RuntimeHost:
         Returns:
             None  # 正常停止；启动或运行故障继续传给宿主
         """
-        # 获取跨进程设备锁。
         ownership = HardwareOwnershipLock()
-        ownership.acquire()
         runtime = None
         runtime_cycles: OrderedDict[str, dict] = OrderedDict()
         try:
+            # 确认仍需启动后获取跨进程设备锁。
+            self._check_startup_stop()
+            ownership.acquire()
+            self._check_startup_stop()
+
             # 标记本次监测开始读取系统配置。
             logger.debug("──────── 系统初始化 ────────")
 
@@ -562,12 +573,15 @@ class RuntimeHost:
             except sqlite3.Error as error:
                 raise RuntimeError("机器列表读取失败。") from error
 
+            self._check_startup_stop()
+
             # 发布机器初始展示状态。
             machine_states = {machine["id"]: machine for machine in self.prepare_machine_states(rows)}
             self.loop.call_soon_threadsafe(self.receive_runtime_snapshot, deepcopy(list(machine_states.values())), [])
 
             # 读取本次监测的运行配置。
             configuration = self.configuration_loader(self.configuration_directory)
+            self._check_startup_stop()
 
             # 记录配置来源、Modbus 连接参数和运行期限。
             logger.debug(
@@ -586,6 +600,7 @@ class RuntimeHost:
                 configuration_directory=self.configuration_directory,
                 hardware_lock=ownership,
             )
+            self._check_startup_stop()
 
             # 启动监测并接入机器、周期和故障通知。
             runtime_callbacks = self.create_runtime_callbacks(machine_states, runtime_cycles, runtime)
@@ -593,14 +608,23 @@ class RuntimeHost:
                 **runtime_callbacks,
                 notify_system_failure=lambda: self.post_runtime_failure(runtime),
                 notify_runtime_ready=self.publish_runtime,
+                is_host_stopping=self._is_stop_requested,
             )
-            self.loop.call_soon_threadsafe(self.mark_running)
+            if not self._is_stop_requested():
+                self.loop.call_soon_threadsafe(self.mark_running)
 
             # 周期状态由运行线程读取，避免跨线程读取活动周期容器。
-            while not self.stop_requested.is_set() and runtime.failure is None:
+            while not self._is_stop_requested() and runtime.failure is None:
                 self.collect_runtime_snapshot(runtime, machine_states, runtime_cycles)
                 await asyncio.sleep(0.1)
+        except OcrAbortedError:
+            logger.info("监测启动已取消")
         except Exception as error:
+            # 运行对象创建前，读取等准备操作返回的异常按已收到的停止请求处理。
+            if runtime is None and self._is_stop_requested():
+                logger.info("监测启动已取消，准备阶段结束：%s", summarize_log_reason(error))
+                return
+
             # 向 API 线程报告启动或运行异常。
             self.loop.call_soon_threadsafe(
                 self.receive_system_failure,
@@ -633,7 +657,12 @@ class RuntimeHost:
                         if not self.cleanup_failed:
                             self.runtime = None
             # 资源清理成功后释放设备锁。
-            ownership.release()
+            try:
+                ownership.release()
+            except OSError:
+                self.cleanup_failed = True
+                self.retained_lock = ownership
+                raise
 
         # 将监测期间的原始故障交给调用方。
         if runtime is not None and runtime.failure is not None:

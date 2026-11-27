@@ -13,7 +13,6 @@ from src.api.models import ApiResult
 from src.api.responses import make_response
 from src.async_utils import run_blocking_operation
 from src.camera.uvc import FrequencyCameraError, discover_uvc_devices
-from src.config_util import load_frequency_camera_defaults
 from src.debug.frequency_camera import DebugPreview
 from src.exceptions import ConflictError, ValidationError
 from src.result import Result
@@ -105,7 +104,7 @@ def create_camera_debug_router() -> APIRouter:
         bindings = {machine["frequency_meter_serial"]: machine for machine in machines}
 
         # 读取调试页首次打开时要显示的默认值。
-        size, _, exposure = load_frequency_camera_defaults(host.configuration_directory)
+        size, _, exposure = state.machine_service.read_frequency_camera_defaults()
 
         # 向系统查询现在接着哪些摄像头。
         try:

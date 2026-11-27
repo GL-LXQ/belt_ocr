@@ -1,6 +1,7 @@
 """验证运行数据库初始化完成后才向接口发布运行对象。"""
 
 import asyncio
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -84,6 +85,8 @@ def test_system_runtime_ready_callback_receives_runtime_object(tmp_path: Path) -
     runtime.has_started = False
     runtime.start_requested = False
     runtime.shutdown_task = None
+    runtime.failure = None
+    runtime.stop_requested = threading.Event()
     runtime.runtime_loop = None
     runtime.notify_system_failure = None
     runtime.notify_io_status = None

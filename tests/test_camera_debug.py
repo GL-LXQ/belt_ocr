@@ -191,6 +191,41 @@ async def camera_api(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("config_text", "field", "reason"), [
+    (None, None, "无法读取频率相机默认配置"),
+    ("frequency: [", None, "配置文件解析失败"),
+    ("[]", None, "配置文件根节点必须是字典"),
+    ("frequency: []", "frequency", "frequency 段必须是字典"),
+    ("frequency: {camera_width: 0}", "camera_width", "camera_width 必须是有效的正整数"),
+    (
+        "frequency: {camera_width: 640, default_roi: [0, 0, 641, 480]}",
+        "default_roi", "频率相机 ROI 超出画面宽度",
+    ),
+    (
+        "frequency: {default_exposure: -6.5}",
+        "default_exposure", "频率相机手动曝光必须是有效的整数步进值",
+    ),
+])
+async def test_device_list_returns_configuration_errors(camera_api, monkeypatch, config_text, field, reason):
+    # 模拟程序运行中外部改坏或移走配置，设备列表仍返回可读的业务错误。
+    configuration_path = camera_api.host.configuration_directory / "config.yaml"
+    if config_text is None:
+        configuration_path.unlink()
+    else:
+        configuration_path.write_text(config_text, encoding="utf-8")
+    discover = Mock()
+    monkeypatch.setattr(camera_debug_routes, "discover_uvc_devices", discover)
+
+    response = await camera_api.client.get("camera-debug/devices")
+
+    assert response.status_code == 400
+    data = response.json()
+    assert not data["success"] and reason in data["message"]
+    assert data["data"] == ({"field": field} if field else None)
+    discover.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_camera_api_preview_metrics_and_lossless_capture(camera_api):
     client, path = camera_api.client, camera_api.path
 

@@ -13,6 +13,7 @@ from scripts import generate_ocr_history_data as history_module
 from scripts.simulate_cycle import load_camera_frames
 from src.camera.hikrobot_sdk import CameraFrame, MvsError, PIXEL_TYPE_MONO8
 from src.config_util import FREQUENCY_ROI_FIELDS, DisplacementFilterConfig
+from src.enums import FrequencyMode
 from src.exceptions import MachineServiceError
 from src.ocr_pipeline.config import load_ocr_pipeline_config
 from src.ocr_pipeline.ocr_engine import BeltOCREngine
@@ -64,6 +65,31 @@ async def test_disabled_machine_band_does_not_block_start(camera_environment):
         assert runtime.accepting_signals
         assert set(runtime.machines) == {"1", "2", "4"}
         assert "CAM3" not in sdk.opened_serials
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", list(FrequencyMode))
+async def test_invalid_frequency_regions_report_all_enabled_machines(camera_environment, mode):
+    """在打开设备前汇总所有启用机台的频率 ROI 越界。"""
+    configuration, sdk = camera_environment
+    configuration = replace(configuration, frequency_mode=mode)
+    with sqlite3.connect(configuration.database_path) as connection:
+        connection.execute("UPDATE machine SET frequency_roi_x = 1 WHERE id = 1")
+        connection.execute("UPDATE machine SET frequency_roi_y = 1 WHERE id = 3")
+        connection.execute("UPDATE machine SET frequency_roi_x = 1, enabled = 0 WHERE id = 4")
+
+    runtime = SystemRuntime(configuration, FakeOwnershipLock())
+    try:
+        with pytest.raises(MachineServiceError) as failure:
+            await runtime.start()
+        assert str(failure.value).splitlines() == [
+            "机器 测试机器1（1）：频率相机 ROI 超出画面宽度。",
+            "机器 测试机器3（3）：频率相机 ROI 超出画面高度。",
+        ]
+        assert not runtime.machines and runtime.capture_executor is None
+        assert sdk.opened_serials == []
     finally:
         await runtime.stop()
 

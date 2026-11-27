@@ -464,3 +464,51 @@ async def test_machine_api_applies_defaults_and_validates_partial_updates(
         assert response.status_code == 409
         assert response.json()["data"]["field"] == "frequency_meter_serial"
         assert (await client.get("/api/v1/machines")).json()["data"]["machines"] == [machine]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", list(FrequencyMode))
+async def test_machine_enable_checks_saved_frequency_roi_after_resolution_shrink(
+    tmp_path, frequency_configuration, monkeypatch, mode,
+):
+    # 用实际接口建立一台停用机台，缩小画面时保留它原先的频率 ROI。
+    frequency_configuration["frequency"]["mode"] = mode.value
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(frequency_configuration), encoding="utf-8")
+    monkeypatch.setattr(host_module, "HardwareOwnershipLock", nullcontext)
+    application = create_app(tmp_path, token="f" * 32)
+    transport = httpx.ASGITransport(app=application, client=("127.0.0.1", 1))
+    identity = {"machine_name": "一号机", "camera_serial": "CAM1", "frequency_meter_serial": "UVC1"}
+
+    async with application.router.lifespan_context(application), httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1", headers={"Authorization": "Bearer " + "f" * 32},
+    ) as client:
+        assert (await client.post("/api/v1/machines", json={**identity, "enabled": False})).status_code == 200
+        snapshot = (await client.get("/api/v1/configuration")).json()["data"]
+        response = await client.put("/api/v1/configuration", json={
+            "revision": snapshot["revision"],
+            "settings": {"camera_width": 480, "default_roi": [0, 0, 480, 300]},
+        })
+        assert response.status_code == 200, response.text
+
+        # 快捷启用不提交 ROI，仍按已保存的坐标验证。
+        machine_path = "/api/v1/machines/1"
+        response = await client.put(machine_path, json={**identity, "enabled": True})
+        assert response.status_code == 400
+        assert response.json()["data"]["field"] == "frequency_roi_width"
+        machine = (await client.get("/api/v1/machines")).json()["data"]["machines"][0]
+        assert not machine["enabled"] and machine["frequency_roi_width"] == 500
+
+        # 同一次保存可以把 ROI 修好并成功启用机台。
+        response = await client.put(machine_path, json={**identity, "enabled": True, "frequency_roi_width": 450})
+        assert response.status_code == 200, response.text
+
+        # 模拟已有配置被外部改坏，保持启用的保存仍需拒绝，停用可恢复。
+        with closing(sqlite3.connect(tmp_path / "machines.sqlite3")) as connection, connection:
+            connection.execute("UPDATE machine SET frequency_roi_width = 500 WHERE id = 1")
+        response = await client.put(machine_path, json={**identity, "enabled": True, "remark": "修改备注"})
+        assert response.status_code == 400
+        assert response.json()["data"]["field"] == "frequency_roi_width"
+        response = await client.put(machine_path, json={**identity, "enabled": False})
+        assert response.status_code == 200, response.text
+        machine = (await client.get("/api/v1/machines")).json()["data"]["machines"][0]
+        assert not machine["enabled"] and machine["frequency_roi_width"] == 500
