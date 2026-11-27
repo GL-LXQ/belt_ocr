@@ -385,7 +385,7 @@ class OcrProcess:
 
         Args:
             images: 按顺序排列的六元组：帧编号、宽、高、通道数、像素字节和坐标元数据。
-            diagnostics_sink: 可选调试字典，开启时请求并接收轻量检测、判向和耗时信息。
+            diagnostics_sink: 可选调试字典，记录实际发送帧并请求子进程回传诊断。
 
         Returns:
             [{"blocks": []}]  # 每个输入帧对应一个 Engine 结果
@@ -399,9 +399,12 @@ class OcrProcess:
         try:
             # 通知子进程本轮请求编号、图片数量和可选调试开关。
             results = []
+            sent_frame_ids = None
             if diagnostics_sink is None:
                 request_payload = ("recognize", request_id, self._cycle_id, len(images))
             else:
+                sent_frame_ids = []
+                diagnostics_sink["sent_frame_ids"] = sent_frame_ids
                 request_payload = ("recognize", request_id, self._cycle_id, len(images), True)
             self._connection.send(request_payload)
 
@@ -420,6 +423,8 @@ class OcrProcess:
                     )
                     self._connection.send(header)
                     self._connection.send_bytes(pixels)
+                    if sent_frame_ids is not None:
+                        sent_frame_ids.append(frame_id)
 
                 # 核对当前请求的累计接收数量。
                 message = self._receive_worker_message(request_id=request_id)

@@ -177,13 +177,6 @@ class FrameScreeningContext:
                 for index in sorted(self._frame_debug_records)
             }
 
-    def get_captured_cycle_frames(self) -> tuple[CycleFrame, ...]:
-        """按采集序号返回本轮已完成整理的周期帧，供异常兜底报告使用。"""
-        with self._lock:
-            return tuple(
-                self._cycle_frames[index] for index in sorted(self._cycle_frames)
-            )
-
 
 class FrameScreeningWorker:
     """使用独立固定线程和有界图片队列执行单台机器的初筛。"""

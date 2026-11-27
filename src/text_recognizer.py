@@ -1,6 +1,5 @@
 """处理一轮 OCR，包括帧整理、帧筛选、文字识别和最终结果生成。"""
 
-import inspect
 import logging
 import math
 import numpy as np
@@ -12,6 +11,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from itertools import combinations
 from pathlib import Path
 
@@ -29,7 +29,6 @@ from src.debug.cycle_debug_collectors import (
     record_column_selection_debug,
     record_final_selection_debug,
     record_orientation_unknown_debug,
-    record_selection_outcomes,
 )
 from src.camera.hikrobot_sdk import CameraFrame, convert_mono8_frame_to_array
 from src.ocr_pipeline.displacement_filter import CycleDisplacementFilter, DisplacementFilterResult
@@ -215,21 +214,15 @@ class TextRecognizer:
                 review_reason=None,  # 待复核原因
             )
         """
-        if ocr_debug is None:
-            return await ocr_process.run_operation(
-                self.recognize_qualified_frames,
-                ocr_process,
-                cycle_id,
-                cycle_frames,
-                qualified_frames,
-            )
+        recognize_frames = self.recognize_qualified_frames
+        if ocr_debug is not None:
+            recognize_frames = partial(recognize_frames, ocr_debug=ocr_debug)
         return await ocr_process.run_operation(
-            self.recognize_qualified_frames,
+            recognize_frames,
             ocr_process,
             cycle_id,
             cycle_frames,
             qualified_frames,
-            ocr_debug=ocr_debug,
         )
 
     def has_pending_operation(self, machine_id, cycle_id):
@@ -540,17 +533,14 @@ class TextRecognizer:
             raise OCRProcessingError("合格帧与增强图片数量不一致")
 
         # 将已准备好的增强图发送给 OCR Worker，避免重复裁剪或增强。
-        worker_diagnostics = {} if ocr_debug is not None else None
-        if worker_diagnostics is None:
+        if ocr_debug is None:
             image_results = self.recognize_prepared_images(ocr_process, prepared_frames)
         else:
             image_results = self.recognize_prepared_images(
                 ocr_process,
                 prepared_frames,
-                diagnostics_sink=worker_diagnostics,
+                diagnostics_sink=ocr_debug,
             )
-            if worker_diagnostics:
-                ocr_debug.update(worker_diagnostics)
         result_frames = tuple(qualified_frames)
 
         # 检查 OCR 返回结果的类型和数量。
@@ -914,7 +904,7 @@ class TextRecognizer:
             qualified_roi_frames: 原始采集序号和合格 ROI，按采集顺序排列。
             stats: 本轮初筛统计，继续累计增强数量和耗时。
             qualified_frame_count: 本轮最多送入 OCR 的合格帧数。
-            frame_debug_records: 可选逐帧调试容器，标记进入 OCR 和超上限截断的帧。
+            frame_debug_records: 可选逐帧调试容器，标记超上限截断的帧。
 
         Returns:
             按原始顺序保存的选中原始帧、增强帧和本轮统计。
@@ -922,13 +912,10 @@ class TextRecognizer:
         # 按采集顺序和目标数量保留合格图片。
         selected_roi_frames = qualified_roi_frames[:qualified_frame_count]
 
-        # 在调试明细中区分进入 OCR 与超出上限截断的合格帧。
+        # 记录超限帧。其余合格帧要等 IPC 实际发送后才计入 OCR。
         if frame_debug_records is not None:
-            record_selection_outcomes(
-                frame_debug_records,
-                selected_roi_frames,
-                qualified_roi_frames[qualified_frame_count:],
-            )
+            for frame_index, _ in qualified_roi_frames[qualified_frame_count:]:
+                frame_debug_records[frame_index]["stage_outcome"] = "truncated"
 
         # 只对选中的合格 ROI 执行图像增强。
         prepared_frames: list[PreparedOCRFrame] = []
@@ -1005,16 +992,9 @@ class TextRecognizer:
                     metadata,
                 )
             )
-        # 仅在调用目标支持诊断参数时传入轻量诊断容器。
-        recognize_method = ocr_process.recognize_prepared_images
-        if diagnostics_sink is not None:
-            try:
-                parameters = inspect.signature(recognize_method).parameters
-            except (TypeError, ValueError):
-                parameters = {}
-            if "diagnostics_sink" in parameters:
-                return recognize_method(images, diagnostics_sink=diagnostics_sink)
-        return recognize_method(images)
+        if diagnostics_sink is None:
+            return ocr_process.recognize_prepared_images(images)
+        return ocr_process.recognize_prepared_images(images, diagnostics_sink=diagnostics_sink)
 
     # 最终文字、置信度和证据帧整理。
 

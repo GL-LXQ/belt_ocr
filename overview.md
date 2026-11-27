@@ -65,7 +65,7 @@
 - `src/api/`：本机 FastAPI 路由（前缀 `/api/v1`）与全局异常映射：
   - 路由分布：`machine_routes.py`、`configuration_routes.py`、`camera_debug_routes.py`、`cycle_record_routes.py`、`evidence_routes.py`、`abnormal_event_routes.py`、`disk_status_routes.py`、`gpu_memory_routes.py`。
   - 错误码约定：业务错误 `400/403/404/409`（含 `MonthSchemaError` 返回 `409`），模型校验/证据不可识别 `422`，DB 故障 `500`。
-- `src/debug/`：开启 `diagnostics.enabled` 时异步导出离线周期自包含 HTML 调试报告。
+- `src/debug/`：开启 `diagnostics.enabled` 时，在 OCR 结束处提交离线周期 HTML 报告。原图、增强图和页面齐备后发布 `report.json`，索引更新与滚动清理共用一次扫描。停止监测时仅等待在途写入。
 - `desktop/src/`：Tauri 前端页面（`views/` 含数据总览（承载 3D 产线统计与实时监测展示）、历史记录、异常事件、调试相机、机器管理、系统配置）、状态管理（`composables/`）、公共组件（`components/`）与高亮/分槽工具（`lib/historySearch.ts`、`lib/overview.ts`、`lib/ocrSlots.ts`）。
 - `config/config.yaml`：系统全局配置及新建机台/离线调试默认值（正式运行单机 ROI、位移条带、固定帧率与频率相机参数均以主库 `machine` 表为准）。
 - `tests/`：后端 pytest 回归集（`testpaths = ["tests"]`）；其中 `tests/test_mvs_hardware_capture.py` 为独立真机测试，默认跳过、设 `BELT_OCR_MVS_TEST=1` 启用。

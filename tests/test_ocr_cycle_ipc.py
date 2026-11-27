@@ -662,7 +662,7 @@ def test_cycle_ipc_transmits_diagnostics_when_sink_provided(create_protocol_mana
 
     assert results == [{"blocks": []}]
     assert observed_request == [("recognize", 1, "cycle-diag", 1, True)]
-    assert sink == expected_payload
+    assert sink == {**expected_payload, "sent_frame_ids": ["frame-0"]}
     assert errors == []
 
     # 诊断消息请求编号不匹配时必须拒绝。
@@ -679,6 +679,33 @@ def test_cycle_ipc_transmits_diagnostics_when_sink_provided(create_protocol_mana
     with bad_manager.request("machine-a", "cycle-diag-bad", 3):
         with pytest.raises(OcrProcessError, match="诊断返回身份或格式不匹配"):
             bad_manager.recognize_prepared_images(build_preprocessed_images(1), diagnostics_sink={})
+
+
+def test_diagnostics_capture_only_sent_frames(create_protocol_manager, monkeypatch):
+    """第二张在发送像素时断管，诊断只登记第一张。"""
+    def receive_first_frame(connection):
+        _, request_id, _, _, _ = connection.recv()
+        connection.recv()
+        connection.recv_bytes()
+        connection.send(("received", request_id, 1))
+        connection.recv()
+        connection.recv_bytes()
+
+    manager, _ = create_protocol_manager(receive_first_frame, image_batch_size=1)
+    images = build_preprocessed_images(2)
+    send_bytes = manager._connection.send_bytes
+
+    def send_first_frame(pixels):
+        if pixels == images[1][4]:
+            raise BrokenPipeError("图片发送中断")
+        send_bytes(pixels)
+
+    monkeypatch.setattr(manager._connection, "send_bytes", send_first_frame)
+    diagnostics = {}
+    with manager.request("machine-a", "cycle-a", 3):
+        with pytest.raises(OcrProcessError, match="图片发送中断"):
+            manager.recognize_prepared_images(images, diagnostics_sink=diagnostics)
+    assert diagnostics["sent_frame_ids"] == ["frame-0"]
 
 
 def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_connection):

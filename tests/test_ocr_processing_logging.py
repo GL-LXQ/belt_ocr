@@ -234,7 +234,7 @@ def test_frame_screening_and_enhancement_do_not_emit_per_frame_debug_logs(monkey
 
     frame_logs = [record.message for record in caplog.records if record.name == "src.text_recognizer"]
     assert frame_logs == []
-    assert frame_debug_records[1]["stage_outcome"] == "ocr"
+    assert frame_debug_records[1]["stage_outcome"] == "passed_screening"
 
 
 def test_selection_uses_first_qualified_frames_and_keeps_pixels_and_evidence(monkeypatch):

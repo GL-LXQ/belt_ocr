@@ -508,6 +508,8 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
     .funnel-seg.is-ocr { background: #467ed9; }
     .funnel-seg.is-warn { background: #d69838; }
     .funnel-seg.is-drop { background: #d89694; }
+    .funnel-seg.is-pending { background: #ab89ca; }
+    .funnel-seg.is-unscreened { background: #a4afbe; }
 
     .rail-header {
       flex: none;
@@ -2562,6 +2564,8 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           case 'dropped_edge': return frame.stage_outcome === 'discard_edge';
           case 'dropped_displacement': return frame.stage_outcome === 'discard_displacement';
           case 'truncated': return frame.stage_outcome === 'truncated';
+          case 'passed_screening': return frame.stage_outcome === 'passed_screening';
+          case 'unscreened': return frame.stage_outcome === 'unscreened';
           case 'ocr': return frame.stage_outcome === 'ocr' || frame.stage_outcome === 'evidence';
           case 'evidence': return frame.stage_outcome === 'evidence';
           default: return true;
@@ -2584,10 +2588,13 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         if (frame.stage_outcome === 'evidence') {
           return { shortLabel: '证据', badgeLabel: '最终证据', tagClass: 'is-evidence', badgeClass: 'is-evidence' };
         }
-        if (frame.stage_outcome === 'unscreened') {
-          return { shortLabel: '未筛', badgeLabel: '未完成初筛', tagClass: 'is-warn', badgeClass: 'is-warn' };
+        if (frame.stage_outcome === 'ocr') {
+          return { shortLabel: 'OCR', badgeLabel: '进入OCR', tagClass: 'is-ocr', badgeClass: 'is-ocr' };
         }
-        return { shortLabel: 'OCR', badgeLabel: '进入OCR', tagClass: 'is-ocr', badgeClass: 'is-ocr' };
+        if (frame.stage_outcome === 'passed_screening') {
+          return { shortLabel: '已筛', badgeLabel: '已过初筛，未送OCR', tagClass: 'is-warn', badgeClass: 'is-warn' };
+        }
+        return { shortLabel: '未筛', badgeLabel: '未完成初筛', tagClass: 'is-warn', badgeClass: 'is-warn' };
       }
 
       function appendFactPair(parent, keyText, valueText) {
@@ -2647,6 +2654,9 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         }
 
         const capture = report.capture || {};
+        if (capture.retained_frame_count > (report.funnel?.captured || 0)) {
+          appendFactPair(container, '采集保留', `${capture.retained_frame_count} 帧（部分无图可查）`);
+        }
         const configuredFps = capture.accepted_capture_fps ?? capture.target_capture_fps;
         const actualFps = capture.actual_frame_rate_fps;
         if (configuredFps != null || actualFps != null) {
@@ -2769,11 +2779,15 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         const evidenceCount = f.evidence || 0;
         const ocrOnlyCount = Math.max(0, (f.entered_ocr || 0) - evidenceCount);
         const truncatedCount = f.truncated || 0;
-        const droppedCount = Math.max(0, total - evidenceCount - ocrOnlyCount - truncatedCount);
+        const passedCount = f.passed_screening || 0;
+        const unscreenedCount = f.unscreened || 0;
+        const droppedCount = (f.discarded_no_text || 0) + (f.discarded_edge || 0) + (f.discarded_displacement || 0);
         const parts = [
           { count: evidenceCount, cls: 'is-evidence', label: `最终证据 ${evidenceCount}` },
           { count: ocrOnlyCount, cls: 'is-ocr', label: `进OCR ${ocrOnlyCount}` },
           { count: truncatedCount, cls: 'is-warn', label: `超限截断 ${truncatedCount}` },
+          { count: passedCount, cls: 'is-pending', label: `已过初筛，未送OCR ${passedCount}` },
+          { count: unscreenedCount, cls: 'is-unscreened', label: `未完成初筛 ${unscreenedCount}` },
           { count: droppedCount, cls: 'is-drop', label: `初筛淘汰 ${droppedCount}` },
         ];
         parts.forEach((part) => {
@@ -2803,6 +2817,8 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           { key: 'dropped_edge', label: '边缘', count: f.discarded_edge || 0, tone: 'tone-drop' },
           { key: 'dropped_displacement', label: '位移', count: f.discarded_displacement || 0, tone: 'tone-drop' },
           { key: 'truncated', label: '超限', count: f.truncated || 0, tone: 'tone-warn', hideZero: true },
+          { key: 'passed_screening', label: '已筛未送', count: f.passed_screening || 0, tone: 'tone-warn', hideZero: true },
+          { key: 'unscreened', label: '未筛完', count: f.unscreened || 0, tone: 'tone-warn', hideZero: true },
           { key: 'ocr', label: '进OCR', count: f.entered_ocr || 0, tone: 'tone-accent' },
           { key: 'evidence', label: '证据', count: f.evidence || 0, tone: 'tone-ok' },
         ];
@@ -3328,6 +3344,10 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         return step;
       }
 
+      function hasMissingOcrResult(frame) {
+        return frame.stage_outcome === 'ocr' && Boolean(state.report.ocr_final?.error) && !frame.ocr.lines?.length;
+      }
+
       function renderStageTrace(frame) {
         const trace = document.createElement('div');
         trace.className = 'stage-trace';
@@ -3385,7 +3405,10 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         } else if (frame.ocr) {
           const lines = frame.ocr.lines || [];
           const evCount = lines.filter((item) => item.status === 'evidence').length;
-          if (frame.stage_outcome === 'evidence') {
+          if (hasMissingOcrResult(frame)) {
+            ocrTone = 'is-fail';
+            ocrDetail = 'OCR失败，未取得结果';
+          } else if (frame.stage_outcome === 'evidence') {
             ocrTone = 'is-pass';
             ocrDetail = `✓ 证据 ${evCount}/${lines.length}`;
           } else {
@@ -3637,7 +3660,9 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           grid.append(
             createKpiCell({
               label: '位移过滤',
-              value: '已关闭',
+              value: disp?.enabled === false
+                ? '已关闭'
+                : frame.stage_outcome === 'unscreened' ? '未完成初筛' : '未进入位移',
               isMonoValue: false,
             }),
             createKpiCell({
@@ -3705,6 +3730,8 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
             if (evidenceLines) summaryParts.push(`证据 ${evidenceLines}`);
             if (adoptedLines) summaryParts.push(`采纳 ${adoptedLines}`);
             if (filteredLines) summaryParts.push(`过滤 ${filteredLines}`);
+          } else if (hasMissingOcrResult(frame)) {
+            summaryParts.push('OCR失败，未取得结果');
           } else {
             summaryParts.push('REC 无检出');
           }
@@ -4249,6 +4276,9 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
             orientTone = 'is-warn';
             orientSub = orientation.reason || '';
           }
+        } else if (ocr.executed && ocr.error && !ocr.orientation_unknown) {
+          orientValue = '未完成';
+          orientTone = '';
         }
 
         const stageTimingParts = [];
@@ -4315,7 +4345,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         if (!finalLines.length) {
           const empty = document.createElement('div');
           empty.style.color = 'var(--ink-muted)';
-          empty.textContent = ocr.executed ? '未选出最终文字' : '未执行 OCR';
+          empty.textContent = ocr.error ? 'OCR失败' : (ocr.executed ? '未选出最终文字' : '未执行 OCR');
           outputBody.append(empty);
         } else {
           const resultGrid = document.createElement('div');
@@ -4546,11 +4576,16 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         state.activeFilter = 'all';
         state.framesByIndex = new Map();
         state.framesById = new Map();
-        (report.frames || []).forEach((frame) => {
+        const frames = report.frames || [];
+        // 旧报告没有中间状态计数，仍按帧明细显示。
+        const funnel = report.funnel ||= {};
+        funnel.passed_screening ??= frames.filter((frame) => frame.stage_outcome === 'passed_screening').length;
+        funnel.unscreened ??= frames.filter((frame) => frame.stage_outcome === 'unscreened').length;
+        frames.forEach((frame) => {
           state.framesByIndex.set(frame.frame_index, frame);
           state.framesById.set(frame.frame_id, frame);
         });
-        state.filteredFrames = (report.frames || []).slice();
+        state.filteredFrames = frames.slice();
 
         el('empty-state').hidden = true;
         el('workspace').hidden = false;
@@ -4581,7 +4616,10 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           state.selectedFrameIndex = null;
           hideLoupe();
           el('workspace').hidden = true;
-          el('empty-state-text').textContent = '本轮未采集到有效图像，未进入初筛和 OCR。';
+          const error = report.ocr_final?.error;
+          el('empty-state-text').textContent = error
+            ? `本轮无图可查，故障原因：${error}`
+            : '本轮未采集到有效图像，未进入初筛和 OCR。';
           el('empty-state').hidden = false;
         }
       }

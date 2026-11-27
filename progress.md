@@ -2,8 +2,8 @@
 
 ## 当前任务：完成 Windows 工控机首次真机联调前的视觉与检索链路加固，收尾「停拍与覆盖」策略并输出真机验收清单
 
-- [x] `frequency.mode` 支持 `enabled`、`capture_only`、`disabled`。过渡模式可在无模板时跑 OCR 闭环，`capture_only` 保留 `CLOSE` 表屏 ROI 并执行正式 UVC 核验，`disabled` 隔离频率设备。全量后端测试 1727 项通过，真机采集测试默认跳过。
-- [x] 实时监测已合并到数据总览，顶部统一控制启停并呈现系统及单机告警。三联屏与 3D 机台共用月库统计和末条记录，支持 45 秒校准、切页休眠与 WebGL 降级。
+- [x] 周期调试报告覆盖真实 OCR 子进程诊断、进程故障和初筛交接失败，帧状态以实际发送为准。报告完整发布后才进入索引，停机取消待写任务。Modbus 无效读取重置去抖候选。全量后端测试 1752 项通过，真机采集测试默认跳过。
+- [x] `frequency.mode` 支持 `enabled`、`capture_only`、`disabled`。过渡模式可在无模板时跑 OCR 闭环，`capture_only` 保留 `CLOSE` 表屏 ROI 并执行正式 UVC 核验，`disabled` 隔离频率设备。
 - [ ] 确认工厂最长皮带的印字分布、有字总长、每圈耗时及从 START 到 CLOSE 的时长，再敲定停拍条件与 `camera.displacement_filter.min_shift_px`。
 - [ ] 输出 Windows 工控机首次真机联调验收清单，覆盖月库版本、海康并发、三机 5 秒 SLA（含常驻 3D 总览实测）与现场阈值。
 - [ ] 采集 Gates 508C 表屏 0～9 实拍样本并接入 `config/frequency_templates/`。

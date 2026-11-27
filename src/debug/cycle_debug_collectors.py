@@ -256,32 +256,6 @@ def build_worker_cycle_diagnostics(
     }
 
 
-def record_selection_outcomes(
-    frame_debug_records: dict[int, dict],
-    selected_roi_frames: list[tuple[int, object]],
-    truncated_roi_frames: list[tuple[int, object]],
-) -> None:
-    """在逐帧调试明细中标记进入 OCR 与超上限截断的帧。
-
-    Args:
-        frame_debug_records: 按 1 起始序号索引的逐帧调试字典。
-        selected_roi_frames: 被选中进入 OCR 的帧列表。
-        truncated_roi_frames: 超出配额被截断的合格帧列表。
-
-    Returns:
-        None  # 原地更新 frame_debug_records 中的 stage_outcome
-    """
-    # 标记进入 OCR 的合格帧。
-    for frame_index, _ in selected_roi_frames:
-        if frame_index in frame_debug_records:
-            frame_debug_records[frame_index]["stage_outcome"] = "ocr"
-
-    # 标记超出配额被截断的合格帧。
-    for frame_index, _ in truncated_roi_frames:
-        if frame_index in frame_debug_records:
-            frame_debug_records[frame_index]["stage_outcome"] = "truncated"
-
-
 def record_orientation_unknown_debug(ocr_debug: dict, frames: tuple) -> None:
     """在文字方向未明提前返回复核时回填周期 OCR 调试占位字段。
 

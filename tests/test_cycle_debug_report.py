@@ -5,6 +5,8 @@ from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import shutil
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -20,9 +22,11 @@ from src.debug.cycle_debug_report import (
     CycleDebugReportWriter,
     ensure_debug_report_index,
     resolve_debug_report_settings,
+    submit_machine_cycle_debug_report,
 )
+from src.debug.cycle_debug_report_template import render_cycle_debug_html
 from src.enums import CycleState, EventType
-from src.exceptions import OCRProcessingError
+from src.exceptions import OCRProcessingError, OcrAbortedError, OcrProcessError
 from src.frame_screening import FrameMemoryBudget, FrameScreeningWorker
 from src.models import Cycle, FrequencyMeasurement
 from src.ocr_pipeline.config import DiagnosticsConfig
@@ -80,6 +84,11 @@ def _parse_js_assignment(path: Path, variable_name: str):
     assert content.startswith(prefix)
     assert content.endswith(";")
     return json.loads(content[len(prefix):-1])
+
+
+def _wait_for_reports(writer):
+    """停机现在会取消排队报告，测试先等正常写入完成。"""
+    writer._executor.submit(lambda: None).result(timeout=3)
 
 
 def _create_recognizer() -> TextRecognizer:
@@ -144,6 +153,25 @@ def _create_machine_runtime(
     )
 
 
+def test_offline_report_distinguishes_failed_and_empty_ocr():
+    """用离线 HTML 实际渲染故障、部分诊断、零行和位移状态。"""
+    node = shutil.which("node")
+    repository = Path(__file__).resolve().parents[1]
+    if node is None or not (repository / "desktop/node_modules/jsdom/package.json").is_file():
+        pytest.skip("周期报告页面测试需要 Node.js 和桌面端已有的 jsdom")
+
+    script = Path(__file__).with_name("verify_cycle_report.cjs")
+    result = subprocess.run(
+        [node, str(script)],
+        cwd=repository,
+        input=render_cycle_debug_html(mode="single"),
+        encoding="utf-8",
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.asyncio
 async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
     """验证开启调试报告后完整记录无字、边缘、位移、截断、OCR 明细和离线页面。"""
@@ -156,8 +184,8 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
     async def acquire_ocr_access():
         yield ocr_process
 
-    async def run_operation(func, *args, **kwargs):
-        return func(*args, **kwargs)
+    async def run_operation(func, *args):
+        return func(*args)
 
     ocr_process.run_operation = run_operation
     ocr_process.recognize_prepared_images = Mock(return_value=[
@@ -187,6 +215,12 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
             }],
         },
     ])
+
+    def send_images(images, *, diagnostics_sink):
+        diagnostics_sink["sent_frame_ids"] = [image[0] for image in images]
+        return ocr_process.recognize_prepared_images.return_value
+
+    ocr_process.recognize_prepared_images.side_effect = send_images
     recognizer.acquire_ocr_access = acquire_ocr_access
     recognizer.request_ocr = lambda *args, **kwargs: nullcontext()
 
@@ -259,7 +293,7 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
 
         # 执行正式 OCR 流水线并等待后台报告写入结束。
         await runtime.run_ocr_pipeline(cycle, raw_frames)
-        writer.close()
+        _wait_for_reports(writer)
 
         # 验证正式周期产出未受影响。
         assert len(published_events) == 1
@@ -314,6 +348,8 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
             "passed_displacement": 3,
             "discarded_displacement": 1,
             "truncated": 1,
+            "passed_screening": 0,
+            "unscreened": 0,
             "entered_ocr": 2,
             "evidence": 2,
         }
@@ -446,7 +482,7 @@ async def test_cycle_debug_report_written_when_all_frames_filtered(tmp_path):
         screening.finish_capture()
 
         await runtime.run_ocr_pipeline(cycle, raw_frames)
-        writer.close()
+        _wait_for_reports(writer)
 
         manifest = _parse_js_assignment(debug_directory / "manifest.js", "__CYCLE_DEBUG_MANIFEST__")
         report = json.loads((debug_directory / manifest[0]["folder"] / "report.json").read_text(encoding="utf-8"))
@@ -471,7 +507,7 @@ async def test_cycle_debug_report_written_on_ocr_failure_and_write_error_never_b
     async def acquire_ocr_access():
         yield ocr_process
 
-    async def fail_ocr(*args, **kwargs):
+    async def fail_ocr(callback, *args):
         raise OCRProcessingError("模型推理超时")
 
     ocr_process.run_operation = fail_ocr
@@ -503,7 +539,7 @@ async def test_cycle_debug_report_written_on_ocr_failure_and_write_error_never_b
         screening.finish_capture()
 
         await runtime.run_ocr_pipeline(cycle, (raw_frame,))
-        writer.close()
+        _wait_for_reports(writer)
 
         assert published_events[0].event_type == EventType.OCR_FAILED
         manifest = _parse_js_assignment(debug_directory / "manifest.js", "__CYCLE_DEBUG_MANIFEST__")
@@ -539,7 +575,7 @@ async def test_cycle_debug_report_written_on_ocr_failure_and_write_error_never_b
         screening_ok.finish_capture()
 
         await runtime_ok.run_ocr_pipeline(cycle_ok, (blank_frame,))
-        broken_writer.close()
+        _wait_for_reports(broken_writer)
 
         assert len(published_ok) == 1
         assert published_ok[0].event_type == EventType.OCR_COMPLETED
@@ -547,6 +583,185 @@ async def test_cycle_debug_report_written_on_ocr_failure_and_write_error_never_b
     finally:
         worker_ok.close()
         broken_writer.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure_stage", "outcomes"),
+    [
+        ("交接", ["unscreened"]),
+        ("初筛", ["passed_screening", "unscreened"]),
+        ("增强", ["passed_screening", "passed_screening"]),
+    ],
+)
+async def test_preparation_failure_preserves_unsent_frames(tmp_path, monkeypatch, failure_stage, outcomes):
+    """交接、初筛和增强失败后仍输出报告，未送模帧按其真实阶段统计。"""
+    recognizer = _create_recognizer()
+    recognizer.acquire_ocr_access = Mock(side_effect=AssertionError("图片准备失败后不可启动 OCR"))
+    debug_directory = tmp_path / "debug_cycles"
+    writer = CycleDebugReportWriter(debug_directory)
+    published_events = []
+    runtime, worker = _create_machine_runtime(tmp_path, recognizer, writer, published_events)
+    source_frame_count = len(outcomes)
+    cycle = Cycle(
+        "preparation-failure", "1", "CAM-DEBUG", "FREQ-1", "capture-id",
+        datetime.now(timezone.utc).isoformat(), 20.0,
+        capture_summary={"received_frame_count": source_frame_count, "retained_frame_count": source_frame_count},
+    )
+    raw_frames = tuple(
+        _to_camera_frame(_create_text_roi("BELT20260414A", text_x=230 + index * 130),
+                         frame_number=index, received_monotonic=20 + index * 0.05)
+        for index in range(1, source_frame_count + 1)
+    )
+    screening = worker.begin_cycle(
+        cycle, lambda error: None, None, 2, sensor_roi_y=436,
+        displacement_config=runtime.machine_config.displacement_filter, collect_debug=True,
+    )
+    runtime.cycle_contexts[cycle.cycle_id] = CycleContext(cycle, frame_screening=screening)
+
+    try:
+        if failure_stage == "交接":
+            monkeypatch.setattr(worker.memory_budget, "reserve", Mock(side_effect=OCRProcessingError("交接失败")))
+            with pytest.raises(OCRProcessingError, match="交接失败"):
+                worker.submit_frame(screening, raw_frames[0], 1)
+        else:
+            if failure_stage == "初筛":
+                original_filter = recognizer._filter_frame_for_ocr
+
+                def filter_frame(frame, frame_index, stats, *, debug_record):
+                    if frame_index == 2:
+                        raise ValueError("初筛失败")
+                    return original_filter(frame, frame_index, stats, debug_record=debug_record)
+
+                monkeypatch.setattr(recognizer, "_filter_frame_for_ocr", filter_frame)
+            else:
+                # 第一张已增强，第二张失败后整批都未送入 OCR。
+                original_enhance = recognizer._enhance_frame_for_ocr
+
+                def enhance_frame(roi_frame, frame_index, stats):
+                    if frame_index == 2:
+                        raise ValueError("增强失败")
+                    return original_enhance(roi_frame, frame_index, stats)
+
+                monkeypatch.setattr(recognizer, "_enhance_frame_for_ocr", enhance_frame)
+            for frame_index, frame in enumerate(raw_frames, start=1):
+                worker.submit_frame(screening, frame, frame_index)
+
+        screening.finish_capture()
+        await runtime.run_ocr_pipeline(cycle, raw_frames)
+        _wait_for_reports(writer)
+
+        assert [event.event_type for event in published_events] == [EventType.OCR_FAILED]
+        report_path, = debug_directory.glob("*/report.json")
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert report["status"] == "ocr_failed"
+        assert f"{failure_stage}失败" in report["ocr_final"]["error"]
+        assert report["ocr_final"]["executed"] is False
+        assert report["capture"]["retained_frame_count"] == source_frame_count
+        assert report["funnel"]["captured"] == source_frame_count
+        assert report["funnel"]["passed_screening"] == outcomes.count("passed_screening")
+        assert report["funnel"]["unscreened"] == outcomes.count("unscreened")
+        assert report["funnel"]["passed_displacement"] == outcomes.count("passed_screening")
+        assert report["funnel"]["entered_ocr"] == 0
+        assert [frame["stage_outcome"] for frame in report["frames"]] == outcomes
+        html = (report_path.parent / "index.html").read_text(encoding="utf-8")
+        assert "已过初筛，未送OCR" in html and "未完成初筛" in html
+        recognizer.acquire_ocr_access.assert_not_called()
+        runtime.on_system_failure.assert_not_called()
+    finally:
+        worker.close()
+        writer.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation_aborted", [False, True])
+async def test_process_failure_cancellation_keeps_report(tmp_path, operation_aborted):
+    """系统先登记源周期故障再取消任务时，仍保留报告和原异常审计。"""
+    recognizer = _create_recognizer()
+    operation_started = asyncio.Event()
+
+    @asynccontextmanager
+    async def acquire_ocr_access():
+        yield SimpleNamespace(process_id=5000)
+
+    async def wait_for_worker(ocr_process, cycle_id, cycle_frames, selection, *, ocr_debug):
+        ocr_debug["sent_frame_ids"] = [frame.frame_id for frame in selection]
+        operation_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            if operation_aborted:
+                raise OcrAbortedError("OCR 线程回收失败，停止等待") from None
+            raise
+
+    recognizer.acquire_ocr_access = acquire_ocr_access
+    recognizer.request_ocr = lambda *args: nullcontext()
+    recognizer.recognize_qualified_frames_async = wait_for_worker
+    debug_directory = tmp_path / "debug_cycles"
+    writer = CycleDebugReportWriter(debug_directory)
+    published_events = []
+    runtime, worker = _create_machine_runtime(tmp_path, recognizer, writer, published_events)
+    cycle = Cycle("worker-fault", "1", "CAM-DEBUG", "FREQ-1", "cap", datetime.now(timezone.utc).isoformat(), 20.0)
+    context = CycleContext(cycle)
+    runtime.cycle_contexts[cycle.cycle_id] = context
+    raw_frame = _to_camera_frame(_create_text_roi("BELT20260414A"), frame_number=1, received_monotonic=20.1)
+    task = context.recognition_task = asyncio.create_task(runtime.run_ocr_pipeline(cycle, (raw_frame,)))
+
+    try:
+        await asyncio.wait_for(operation_started.wait(), 2)
+        error = OcrProcessError("OCR 超过硬执行期限", phase="execution", machine_id="1", cycle_id=cycle.cycle_id,
+                                timed_out=True, traceback_text="子进程原始堆栈")
+        assert runtime.bind_ocr_failure(error) is cycle
+        await runtime.handle_cycle_failure(cycle, str(error))
+        if operation_aborted:
+            await task
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        await context.failure_audit_task
+        _wait_for_reports(writer)
+
+        assert cycle.state == CycleState.FAILED
+        audit = runtime.database.save_abnormal_event.call_args
+        assert audit.args[0] == str(error)
+        assert audit.kwargs["traceback_text"] == "子进程原始堆栈"
+        assert not published_events
+        report_path, = debug_directory.glob("*/report.json")
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert report["ocr_final"]["error"] == str(error)
+        assert report["funnel"]["entered_ocr"] == 1
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        worker.close()
+        writer.close()
+
+
+def test_failure_without_available_images_keeps_capture_summary(tmp_path):
+    """原始图不可用时仍落盘采集计数和故障原因。"""
+    cycle = Cycle(
+        "no-usable-images", "1", "CAM-DEBUG", "FREQ-1", "cap",
+        datetime.now(timezone.utc).isoformat(), 20.0,
+        capture_summary={"received_frame_count": 1, "retained_frame_count": 1},
+    )
+    writer = CycleDebugReportWriter(tmp_path)
+    try:
+        submit_machine_cycle_debug_report(
+            writer, cycle, MachineConfig("1", "一号机", "CAM-DEBUG", "FREQ-1"),
+            SimpleNamespace(capture_qualified_frame_count=2), _create_recognizer(),
+            (), {}, ocr_error="初筛交接失败",
+        )
+        _wait_for_reports(writer)
+
+        report_path, = tmp_path.glob("*/report.json")
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert report["ocr_final"]["error"] == "初筛交接失败"
+        assert report["capture"]["retained_frame_count"] == 1
+        assert report["funnel"]["captured"] == 0 and report["frames"] == []
+        html = (report_path.parent / "index.html").read_text(encoding="utf-8")
+        assert "本轮无图可查，故障原因：${error}" in html
+    finally:
+        writer.close()
 
 
 def test_cycle_debug_report_prunes_oldest_cycles_and_keeps_unrelated_files(tmp_path):
@@ -739,7 +954,7 @@ def test_cycle_debug_report_wide_admission_and_bidirectional_shift():
     assert frame_debug_records[1]["stage_outcome"] == "discard_edge"
     assert frame_debug_records[1].get("displacement") is None
 
-    assert frame_debug_records[2]["stage_outcome"] == "ocr"
+    assert frame_debug_records[2]["stage_outcome"] == "passed_screening"
     assert frame_debug_records[2]["displacement"]["decision"] == "keep_first"
     assert frame_debug_records[2]["displacement"]["baseline_after_frame_index"] == 2
 
@@ -748,13 +963,13 @@ def test_cycle_debug_report_wide_admission_and_bidirectional_shift():
     assert frame_debug_records[3]["displacement"]["baseline_frame_index"] == 2
     assert frame_debug_records[3]["displacement"]["shift_x"] == pytest.approx(-30.0, abs=8.0)
 
-    assert frame_debug_records[4]["stage_outcome"] == "ocr"
+    assert frame_debug_records[4]["stage_outcome"] == "passed_screening"
     assert frame_debug_records[4]["displacement"]["decision"] == "keep_shifted"
     assert frame_debug_records[4]["displacement"]["baseline_frame_index"] == 2
     assert frame_debug_records[4]["displacement"]["baseline_after_frame_index"] == 4
     assert frame_debug_records[4]["displacement"]["shift_x"] == pytest.approx(-120.0, abs=10.0)
 
-    assert frame_debug_records[5]["stage_outcome"] == "ocr"
+    assert frame_debug_records[5]["stage_outcome"] == "passed_screening"
     assert frame_debug_records[5]["displacement"]["decision"] == "keep_low_response"
     assert frame_debug_records[5]["displacement"]["baseline_frame_index"] == 4
     assert frame_debug_records[5]["displacement"]["baseline_updated"] is True
@@ -772,14 +987,15 @@ async def test_cycle_debug_report_preserves_orientation_unknown_detection_and_fr
     async def acquire_ocr_access():
         yield ocr_process
 
-    async def run_operation(func, *args, **kwargs):
-        return func(*args, **kwargs)
+    async def run_operation(func, *args):
+        return func(*args)
 
     # 模拟支持 diagnostics_sink 的 OCR 进程返回方向未知与完整一检/判向诊断。
     def recognize_with_unknown_orientation(images, *, diagnostics_sink=None):
         frame_ids = [item[0] for item in images]
         if diagnostics_sink is not None:
             diagnostics_sink.update({
+                "sent_frame_ids": frame_ids,
                 "orientation": {
                     "direction": None,
                     "status": "unknown",
@@ -885,7 +1101,7 @@ async def test_cycle_debug_report_preserves_orientation_unknown_detection_and_fr
             _to_camera_frame(_create_text_roi("BELT20260414A", text_x=220), frame_number=1, received_monotonic=200.1),
         )
         await runtime.run_ocr_pipeline(cycle, raw_frames)
-        writer.close()
+        _wait_for_reports(writer)
 
         manifest = _parse_js_assignment(debug_directory / "manifest.js", "__CYCLE_DEBUG_MANIFEST__")
         report = json.loads((debug_directory / manifest[0]["folder"] / "report.json").read_text(encoding="utf-8"))

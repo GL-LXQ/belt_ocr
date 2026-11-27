@@ -337,7 +337,7 @@ OCR 完成       = 本轮文字处理已有结果，也可能是需要人工复�
 
 ## 离线调试和回归
 
-- 现场调试设备周期时，可在“系统配置”开启“周期调试报告”（对应 `config.yaml` 中的 `diagnostics.enabled`）。开启后，后台在每轮周期结束时异步将本轮全部原始 ROI 图片、进入 OCR 帧的增强图、设定和实际接收帧率、相机 ROI／曝光与频率快照、无字／边缘／基准帧相位去重明细、两次 DET 与文字组判向、分阶段耗时、每帧 OCR 识别行、终选投票及备用检索文字写入 `diagnostics.output_dir`（默认 `../debug_cycles`，按 `diagnostics.max_cycles` 默认滚动保留最近 20 轮），并生成离线可双击的 `index.html` 总入口与单轮自包含目录；在系统配置开关旁可直接点击“打开报告”。关闭时不采集或落盘调试数据。
+- 现场调试时，可在“系统配置”开启“周期调试报告”（`diagnostics.enabled`），保存后随下次监测启动生效。OCR 结束时尝试提交报告，记录原始 ROI 图片、增强图、采集帧率、相机 ROI／曝光、当时已收到的频率读数、初筛、两次 DET、判向、识别和终选明细。初筛或 OCR 进程故障时会尽力补写故障报告。报告写入 `diagnostics.output_dir`（默认 `../debug_cycles`），按 `diagnostics.max_cycles` 滚动保留（默认 20 轮）。在配置开关旁点击“打开报告”，或双击目录中的 `index.html` 离线查看。报告队列满时跳过本轮，停止监测时取消尚未开始写盘的报告并等待当前写入完成。
 - 排查图片初筛、两次 DET、判向、碎框合并或 REC 时，运行 [OCR 调试脚本](ocr_debug/debug_ocr_image.py)。在项目根目录可执行 `uv run --locked python ocr_debug/debug_ocr_image.py --input "证据图片目录" --input-is-roi`，将目录改成实际证据路径。查看输出的 `summary.json` 和逐图 `result.json`。该脚本输出逐图结果，周期终选和入库由正式周期流程执行。
 - 验证终选、复核和落盘可手动运行周期模拟脚本。它读取首台已启用机器的 ROI、位移条带和固定帧率，以文件顺序供图，固定注入 50 Hz 模拟读数，并写入配置指定的业务库和证据目录。 [周期模拟脚本](scripts/simulate_cycle.py)
 - 在 Windows 工控机验证海康采集时，先停止监测，核对机器管理中已启用的序列号、ROI、帧率和 YAML 中的曝光、频闪配置，再在项目根目录的 PowerShell 执行下列命令。测试会按这些现场参数打开所有启用的海康相机，各机并发采集两轮，每轮交接 32 张图并验证停流后的 JPG/BMP 编码。可分别在 80、160 FPS 下比对每机输出的帧率、帧率节点耗时、坏帧和跳号。该测试独立于 Modbus、频率摄像头和 OCR。 [真机采集测试](tests/test_mvs_hardware_capture.py)

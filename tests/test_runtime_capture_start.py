@@ -5,6 +5,7 @@ import json
 import logging
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -561,6 +562,7 @@ async def test_sdk_abnormal_images_allow_next_cycle_after_close(
             assert "接收帧数：6" in audit["detail"] and "丢包帧：6张，丢包：18个" in audit["detail"]
 
         # 零有效帧报告保留原因统计，图片目录为空。
+        writer._executor.submit(lambda: None).result(timeout=3)
         writer.close()
         report_path, = (tmp_path / "reports").glob("*/report.json")
         report = json.loads(report_path.read_text(encoding="utf-8"))
@@ -659,9 +661,55 @@ async def test_timeout_event_details(capture_runtime, event_type):
 
 
 @pytest.mark.asyncio
-async def test_io_disconnect_summary(capture_runtime):
-    from dataclasses import replace
+@pytest.mark.parametrize("invalid_states", [None, [True, False]], ids=["no_response", "short_response"])
+async def test_invalid_io_read_restarts_start_and_close_debounce(capture_runtime, monkeypatch, invalid_states):
+    # 用三路 DI 同时观察 START、CLOSE 和未变化通道。
+    runtime = capture_runtime
+    runtime.config = replace(
+        runtime.config,
+        io_machine_channels={"1": 0, "2": 1, "3": 2},
+        di_debounce_ms=150,
+        modbus_poll_interval_ms=1,
+    )
+    runtime.accepting_signals = True
+    runtime.notify_io_status = Mock()
+    observed_at = 0.0
+    monkeypatch.setattr(system_runtime_module, "time", SimpleNamespace(monotonic=lambda: observed_at))
+    samples = iter([
+        (0.00, [False, True, False]),
+        (0.01, [True, False, False]),
+        (0.04, invalid_states),
+        (0.20, [True, False, False]),
+        (0.29, [True, False, False]),
+        (0.36, [True, False, False]),
+    ])
 
+    async def read_inputs(**kwargs):
+        nonlocal observed_at
+        sample = next(samples, None)
+        if sample is None:
+            runtime.accepting_signals = False
+            return None
+        observed_at, states = sample
+        return states
+
+    runtime.modbus_client = SimpleNamespace(read_discrete_inputs=read_inputs, disconnect=AsyncMock())
+    await asyncio.wait_for(runtime.listen_io(), 2)
+
+    # 瞬断不触发断线，两个边沿从恢复首读起重新满足 150 ms 才入队。
+    runtime.notify_io_status.assert_not_called()
+    for machine_id, event_type in (("1", EventType.MACHINE_STARTED), ("2", EventType.MACHINE_CLOSED)):
+        queue = runtime.machines[machine_id].queue
+        event = queue.get_nowait()
+        queue.task_done()
+        assert event.event_type == event_type
+        assert event.received_monotonic == 0.36
+        assert queue.empty()
+    assert runtime.machines["3"].queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_io_disconnect_summary(capture_runtime):
     runtime = capture_runtime
     runtime.config = replace(
         runtime.config,

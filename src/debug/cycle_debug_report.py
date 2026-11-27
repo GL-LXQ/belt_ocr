@@ -1,5 +1,6 @@
 """保存现场周期调试原图、结构化判定数据并生成独立离线 HTML 报告。"""
 
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import datetime
@@ -26,6 +27,7 @@ logger = logging.getLogger(__name__)
 # 周期调试 JPEG 编码质量和后台排队上限。
 DEBUG_JPEG_QUALITY = 85
 MAX_PENDING_DEBUG_REPORTS = 8
+_REPORT_INDEX_LOCK = threading.Lock()
 
 
 def resolve_debug_report_settings(configuration_directory: Path) -> tuple[bool, Path, int]:
@@ -72,10 +74,8 @@ def _write_text_atomically(file_path: Path, content: str) -> None:
             temporary_path.unlink(missing_ok=True)
 
 
-def _format_js_assignment(variable_name: str, payload: object) -> str:
-    """将可序列化数据编码为适用于 file:// 的脚本赋值文本。"""
-    # 序列化为 JSON 并转义 JS 行分隔符。
-    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+def _format_js_assignment(variable_name: str, serialized: str) -> str:
+    """将已序列化的 JSON 转成适用于 file:// 的脚本赋值文本。"""
     serialized = serialized.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
     return f"window.{variable_name} = {serialized};\n"
 
@@ -133,8 +133,31 @@ def _scan_cycle_reports(output_directory: Path) -> list[tuple[Path, dict]]:
     return [(item[2], item[3]) for item in entries]
 
 
+def _write_debug_report_index(
+    output_directory: Path,
+    cycle_reports: list[tuple[Path, dict]],
+    *,
+    refresh_html: bool = False,
+) -> Path:
+    """用本次扫描结果更新总入口，调用方持有报告索引锁。"""
+    manifest = [_build_manifest_entry(folder.name, report) for folder, report in cycle_reports]
+    serialized_manifest = json.dumps(manifest, ensure_ascii=False, separators=(",", ":"))
+    index_path = output_directory / "index.html"
+    index_exists = index_path.is_file()
+    if index_exists and refresh_html:
+        _write_text_atomically(index_path, render_cycle_debug_html(mode="index"))
+    _write_text_atomically(
+        output_directory / "manifest.js",
+        _format_js_assignment("__CYCLE_DEBUG_MANIFEST__", serialized_manifest),
+    )
+    # 首次发布时先写清单，保证入口一旦可打开就能读取清单。
+    if not index_exists:
+        _write_text_atomically(index_path, render_cycle_debug_html(mode="index"))
+    return index_path
+
+
 def ensure_debug_report_index(output_directory: Path) -> Path:
-    """确保调试根目录的总入口 index.html 与 manifest.js 存在且同步。
+    """返回调试总入口路径，缺失时按现有周期报告建立入口。
 
     Args:
         output_directory: 周期调试报告根目录。
@@ -142,24 +165,17 @@ def ensure_debug_report_index(output_directory: Path) -> Path:
     Returns:
         Path("/project/debug_cycles/index.html")  # 已存在的总入口文件绝对路径
     """
-    # 创建目录并扫描现存有效周期，生成最新清单。
+    # 已存在的总入口由后台写入器更新，打开时直接返回路径。
     resolved_directory = output_directory.resolve()
-    resolved_directory.mkdir(parents=True, exist_ok=True)
-    cycle_reports = _scan_cycle_reports(resolved_directory)
-    manifest = [
-        _build_manifest_entry(folder.name, report)
-        for folder, report in cycle_reports
-    ]
-
-    # 原子写入总清单和总入口页面。
-    manifest_path = resolved_directory / "manifest.js"
     index_path = resolved_directory / "index.html"
-    _write_text_atomically(
-        manifest_path,
-        _format_js_assignment("__CYCLE_DEBUG_MANIFEST__", manifest),
-    )
-    _write_text_atomically(index_path, render_cycle_debug_html(mode="index"))
-    return index_path
+    if index_path.is_file():
+        return index_path
+
+    # 仅创建缺失的入口，和后台发布、裁剪使用同一把锁。
+    with _REPORT_INDEX_LOCK:
+        if index_path.is_file():
+            return index_path
+        return _write_debug_report_index(resolved_directory, _scan_cycle_reports(resolved_directory))
 
 
 def _sanitize_folder_token(text: str) -> str:
@@ -241,6 +257,7 @@ def build_cycle_debug_report(
         selected_evidence_ids.update(frame.frame_id for frame in ocr_result.selected_frames)
     per_frame_ocr_lines = (ocr_debug or {}).get("per_frame_lines") or {}
     per_frame_detection = (ocr_debug or {}).get("per_frame_detection") or {}
+    sent_frame_ids = set((ocr_debug or {}).get("sent_frame_ids", ()))
 
     # 建立帧编号到 1 起始序号的映射，并整理判向候选。
     frame_index_by_id = {
@@ -279,8 +296,8 @@ def build_cycle_debug_report(
         source_record = frame_debug_records.get(frame_index) or {}
         relative_ms = max(0.0, (cycle_frame.captured_monotonic - cycle.capture_start_time) * 1000)
         stage_outcome = source_record.get("stage_outcome") or "unscreened"
-        if cycle_frame.frame_id in selected_evidence_ids:
-            stage_outcome = "evidence"
+        if cycle_frame.frame_id in sent_frame_ids:
+            stage_outcome = "evidence" if cycle_frame.frame_id in selected_evidence_ids else "ocr"
 
         # 整理进入 OCR 帧的逐行识别状态、检测框和判向归属。
         ocr_payload = None
@@ -334,7 +351,9 @@ def build_cycle_debug_report(
     discarded_displacement = sum(1 for item in frames_payload if item["stage_outcome"] == "discard_displacement")
     truncated_count = sum(1 for item in frames_payload if item["stage_outcome"] == "truncated")
     entered_ocr = sum(1 for item in frames_payload if item["stage_outcome"] in ("ocr", "evidence"))
-    passed_displacement = truncated_count + entered_ocr
+    pending_ocr = sum(1 for item in frames_payload if item["stage_outcome"] == "passed_screening")
+    unscreened_count = sum(1 for item in frames_payload if item["stage_outcome"] == "unscreened")
+    passed_displacement = truncated_count + entered_ocr + pending_ocr
     evidence_count = sum(1 for item in frames_payload if item["stage_outcome"] == "evidence")
 
     # 整理采集摘要和各阶段耗时。
@@ -352,7 +371,7 @@ def build_cycle_debug_report(
 
     # 整理整轮 OCR 终选状态、判向和候选投票。
     ocr_final = {
-        "executed": entered_ocr > 0 and ocr_error is None,
+        "executed": entered_ocr > 0,
         "error": ocr_error,
         "min_confidence": thresholds.get("final_text_min_confidence"),
         "orientation_unknown": bool((ocr_debug or {}).get("orientation_unknown", False)),
@@ -419,6 +438,7 @@ def build_cycle_debug_report(
             "resulting_frame_rate_fps": capture_summary.get("resulting_frame_rate_fps"),
             "actual_frame_rate_fps": capture_summary.get("actual_frame_rate_fps"),
             "received_frame_count": capture_summary.get("received_frame_count"),
+            "retained_frame_count": capture_summary.get("retained_frame_count", captured_count),
             "abnormal_image_count": int(capture_summary.get("abnormal_image_count", 0)),
             "packet_loss_frame_count": int(capture_summary.get("packet_loss_frame_count", 0)),
             "lost_packet_count": int(capture_summary.get("lost_packet_count", 0)),
@@ -439,6 +459,8 @@ def build_cycle_debug_report(
             "passed_displacement": passed_displacement,
             "discarded_displacement": discarded_displacement,
             "truncated": truncated_count,
+            "passed_screening": pending_ocr,
+            "unscreened": unscreened_count,
             "entered_ocr": entered_ocr,
             "evidence": evidence_count,
         },
@@ -462,6 +484,7 @@ def submit_machine_cycle_debug_report(
     ocr_elapsed_ms: float | None = None,
     ocr_error: str | None = None,
     prepared_frames: tuple | None = None,
+    raw_frames: tuple[CameraFrame, ...] = (),
 ) -> None:
     """整理单机周期调试上下文并异步提交写盘，异常仅记日志不影响生产流程。
 
@@ -479,20 +502,41 @@ def submit_machine_cycle_debug_report(
         ocr_elapsed_ms: 本轮 OCR 推理耗时毫秒数，可选。
         ocr_error: 本轮 OCR 或准备失败原因，可选。
         prepared_frames: 进入 OCR 的增强帧元组，可选。
+        raw_frames: 尚未生成周期帧时可用于恢复诊断的原始相机帧。
 
     Returns:
         None  # 已提交后台写入或因未开启/异常跳过
     """
-    if debug_writer is None or (not cycle_frames and cycle.capture_summary.get("retained_frame_count") != 0):
+    if debug_writer is None:
         return
-    try:
+    if (
+        not cycle_frames and not raw_frames and ocr_error is None
+        and cycle.capture_summary.get("retained_frame_count") != 0
+    ):
+        return
+
+    def build_report() -> tuple[dict, tuple[CycleFrame, ...], dict[int, np.ndarray] | None]:
+        # 初筛未生成周期帧时，按采集顺序从原始帧恢复报告图片。
+        report_frames = cycle_frames
+        if not report_frames and raw_frames:
+            report_frames = tuple(
+                text_recognizer.create_cycle_frame(
+                    cycle.cycle_id,
+                    cycle.capture_id,
+                    cycle.camera_serial,
+                    raw_frame,
+                    sensor_roi_y=machine_config.camera_region[1],
+                )
+                for raw_frame in raw_frames
+            )
+
         # 收集本轮进入 OCR 帧对应的增强图映射。
         enhanced_frame_ids: set[str] = set()
         enhanced_images: dict[int, np.ndarray] = {}
         if prepared_frames:
             frame_index_by_id = {
                 cycle_frame.frame_id: frame_index
-                for frame_index, cycle_frame in enumerate(cycle_frames, start=1)
+                for frame_index, cycle_frame in enumerate(report_frames, start=1)
             }
             for prepared_frame in prepared_frames:
                 frame_index = frame_index_by_id.get(prepared_frame.frame_id)
@@ -524,11 +568,11 @@ def submit_machine_cycle_debug_report(
             **asdict(machine_config.displacement_filter),
         }
 
-        # 组装周期调试报告并提交后台写盘。
+        # 组装周期调试报告。
         report = build_cycle_debug_report(
             cycle,
             machine_config.machine_name,
-            cycle_frames,
+            report_frames,
             frame_debug_records,
             app_config.capture_qualified_frame_count,
             thresholds,
@@ -540,11 +584,10 @@ def submit_machine_cycle_debug_report(
             enhanced_frame_ids=enhanced_frame_ids,
             machine_context=machine_context,
         )
-        debug_writer.submit_cycle_report(
-            report,
-            cycle_frames,
-            enhanced_images=enhanced_images or None,
-        )
+        return report, report_frames, enhanced_images or None
+
+    try:
+        debug_writer.submit_report_factory(cycle.cycle_id, build_report)
     except Exception as error:
         logger.warning(
             "周期调试报告组装失败 machine_id=%s cycle_id=%s，原因：%s",
@@ -573,6 +616,7 @@ class CycleDebugReportWriter:
         self._lock = threading.Lock()
         self._pending_count = 0
         self._closed = False
+        self._index_refreshed = False
         self._executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="cycle-debug-report",
@@ -595,30 +639,65 @@ class CycleDebugReportWriter:
         Returns:
             Future  # 后台写盘任务句柄；跳过或关闭时返回 None
         """
-        # 检查写入器状态和排队数量，防止磁盘阻塞导致内存堆积。
+        return self.submit_report_factory(
+            report.get("cycle_id", ""),
+            lambda: (report, cycle_frames, enhanced_images),
+        )
+
+    def submit_report_factory(
+        self,
+        cycle_id: str,
+        build_report: Callable[[], tuple[dict, tuple[CycleFrame, ...], dict[int, np.ndarray] | None]],
+    ) -> Future | None:
+        """先预留一个写盘名额，再组装并提交报告。
+
+        Args:
+            cycle_id: 用于记录报告丢弃原因的周期编号。
+            build_report: 返回报告、原始周期帧和增强图，队列满时不调用。
+
+        Returns:
+            后台写盘任务句柄，队列满或写入器关闭时为空。
+        """
         with self._lock:
             if self._closed:
                 return None
             if self._pending_count >= MAX_PENDING_DEBUG_REPORTS:
                 logger.warning(
                     "周期调试报告写盘队列已满，跳过本轮落盘 cycle_id=%s",
-                    report.get("cycle_id"),
+                    cycle_id,
                 )
                 return None
             self._pending_count += 1
 
-        # 仅保留各帧原始相机帧和可选增强图引用，不持有业务周期对象。
-        frame_entries = [
-            (frame_index, cycle_frame.camera_frame)
-            for frame_index, cycle_frame in enumerate(cycle_frames, start=1)
-        ]
-        enhanced_entries = sorted(enhanced_images.items()) if enhanced_images else []
-        return self._executor.submit(
-            self._write_cycle_report_safe,
-            report,
-            frame_entries,
-            enhanced_entries,
-        )
+        future = None
+        try:
+            # 写盘任务仅保留原帧与增强图，不持有业务周期对象。
+            report, cycle_frames, enhanced_images = build_report()
+            frame_entries = [
+                (frame_index, cycle_frame.camera_frame)
+                for frame_index, cycle_frame in enumerate(cycle_frames, start=1)
+            ]
+            enhanced_entries = sorted(enhanced_images.items()) if enhanced_images else []
+            with self._lock:
+                if self._closed:
+                    return None
+                future = self._executor.submit(
+                    self._write_cycle_report_safe,
+                    report,
+                    frame_entries,
+                    enhanced_entries,
+                )
+        finally:
+            if future is None:
+                self._release_pending_report()
+
+        # 回调在锁外注册，处理已完成或未开写就被取消的任务。
+        future.add_done_callback(self._release_pending_report)
+        return future
+
+    def _release_pending_report(self, _future: Future | None = None) -> None:
+        with self._lock:
+            self._pending_count -= 1
 
     def _write_cycle_report_safe(
         self,
@@ -627,6 +706,10 @@ class CycleDebugReportWriter:
         enhanced_entries: list[tuple[int, np.ndarray]] | None = None,
     ) -> Path | None:
         """执行落盘并吞掉异常，确保调试写盘不影响生产周期。"""
+        # 关闭后，刚出队但尚未写盘的任务同样跳过。
+        with self._lock:
+            if self._closed:
+                return None
         try:
             return self.write_cycle_report(
                 report,
@@ -640,9 +723,6 @@ class CycleDebugReportWriter:
                 error,
             )
             return None
-        finally:
-            with self._lock:
-                self._pending_count = max(0, self._pending_count - 1)
 
     def write_cycle_report(
         self,
@@ -661,11 +741,52 @@ class CycleDebugReportWriter:
         Returns:
             Path("/project/debug_cycles/20261124_111208_M1_a1b2c3d4")  # 本轮调试目录
         """
-        # 创建本轮独立子目录和图片目录。
+        # 为本轮独占目录名称，图片写入期间尚无 report.json 可供索引读取。
         self.output_directory.mkdir(parents=True, exist_ok=True)
-        cycle_directory = _allocate_cycle_directory(self.output_directory, report)
+        with _REPORT_INDEX_LOCK:
+            cycle_directory = _allocate_cycle_directory(self.output_directory, report)
+            cycle_directory.mkdir()
+
+        try:
+            serialized_report = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
+            self._write_cycle_files(cycle_directory, serialized_report, frame_entries, enhanced_entries)
+        except Exception:
+            self._remove_incomplete_cycle(cycle_directory)
+            raise
+
+        # 最后发布 report.json。索引写成功后才裁剪旧报告，写失败只撤回本轮。
+        with _REPORT_INDEX_LOCK:
+            try:
+                _write_text_atomically(cycle_directory / "report.json", serialized_report)
+                cycle_reports = _scan_cycle_reports(self.output_directory)
+                _write_debug_report_index(
+                    self.output_directory,
+                    cycle_reports[:self.max_cycles],
+                    refresh_html=not self._index_refreshed,
+                )
+                self._index_refreshed = True
+            except Exception:
+                self._remove_incomplete_cycle(cycle_directory)
+                raise
+
+            for stale_directory, _ in cycle_reports[self.max_cycles:]:
+                try:
+                    shutil.rmtree(stale_directory)
+                except OSError as error:
+                    logger.warning("清理旧周期调试目录失败：%s，原因：%s", stale_directory, error)
+
+        return cycle_directory
+
+    def _write_cycle_files(
+        self,
+        cycle_directory: Path,
+        serialized_report: str,
+        frame_entries: list[tuple[int, CameraFrame]],
+        enhanced_entries: list[tuple[int, np.ndarray]] | None,
+    ) -> None:
+        """写入单轮查看所需图片、脚本和页面，留待调用方发布。"""
         frames_directory = cycle_directory / "frames"
-        frames_directory.mkdir(parents=True, exist_ok=True)
+        frames_directory.mkdir()
 
         # 将本轮全部原始 ROI 帧编码为轻量 JPG 写入子目录。
         encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), DEBUG_JPEG_QUALITY]
@@ -691,37 +812,25 @@ class CycleDebugReportWriter:
                     raise ValueError(f"增强调试图片编码失败 frame_index={frame_index}")
                 (enhanced_directory / f"{frame_index:03d}.jpg").write_bytes(encoded_bytes.tobytes())
 
-        # 写入单轮纯 JSON、无跨域 data.js 和自包含离线查看页。
-        _write_text_atomically(
-            cycle_directory / "report.json",
-            json.dumps(report, ensure_ascii=False, indent=2),
-        )
+        # 脚本复用报告序列化结果，供浏览器直接从文件打开。
         _write_text_atomically(
             cycle_directory / "data.js",
-            _format_js_assignment("__CYCLE_DEBUG_DATA__", report),
+            _format_js_assignment("__CYCLE_DEBUG_DATA__", serialized_report),
         )
         _write_text_atomically(
             cycle_directory / "index.html",
             render_cycle_debug_html(mode="single"),
         )
 
-        # 清理超出保留上限的最旧周期目录，再更新根目录总入口清单。
-        self._prune_old_cycles()
-        ensure_debug_report_index(self.output_directory)
-        return cycle_directory
-
-    def _prune_old_cycles(self) -> None:
-        """删除超出 max_cycles 上限的最旧周期目录。"""
-        # 仅清理扫描到的有效周期报告目录，不触碰无关文件。
-        existing_reports = _scan_cycle_reports(self.output_directory)
-        for stale_directory, _ in existing_reports[self.max_cycles:]:
-            try:
-                shutil.rmtree(stale_directory)
-            except OSError as error:
-                logger.warning("清理旧周期调试目录失败：%s，原因：%s", stale_directory, error)
+    def _remove_incomplete_cycle(self, cycle_directory: Path) -> None:
+        """清除本轮残留文件，并保留最初的写盘异常。"""
+        try:
+            shutil.rmtree(cycle_directory)
+        except OSError as error:
+            logger.warning("清理未完成周期调试目录失败：%s，原因：%s", cycle_directory, error)
 
     def close(self) -> None:
-        """停止接收新报告并等待当前在途写盘收尾。
+        """停止接收新报告，取消队列中未开写的任务并等待在途任务。
 
         Args:
             无外部参数。
@@ -733,4 +842,4 @@ class CycleDebugReportWriter:
             if self._closed:
                 return
             self._closed = True
-        self._executor.shutdown(wait=True)
+        self._executor.shutdown(wait=True, cancel_futures=True)

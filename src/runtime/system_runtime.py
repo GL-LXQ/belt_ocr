@@ -732,8 +732,10 @@ class SystemRuntime:
             if self.stopping or not self.accepting_signals:
                 break
 
-            # 未读到完整 DI 时开始或继续通信失败计时。
+            # 未读到完整 DI 时，清掉未确认的候选，再处理通信失败计时。
             if states is None or len(states) < input_count:
+                self.io_candidate_states.clear()
+                self.io_candidate_since.clear()
                 if not io_failure_reported:
                     current_monotonic = time.monotonic()
                     if failure_started_monotonic is None:

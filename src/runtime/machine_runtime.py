@@ -2084,6 +2084,7 @@ class MachineRuntime:
         ocr_elapsed_ms: float | None = None,
         ocr_error: str | None = None,
         prepared_frames: tuple | None = None,
+        raw_frames: tuple[CameraFrame, ...] = (),
     ) -> None:
         """在开启调试报告时异步提交本轮报告，失败不影响生产周期。"""
         submit_machine_cycle_debug_report(
@@ -2100,6 +2101,7 @@ class MachineRuntime:
             ocr_elapsed_ms=ocr_elapsed_ms,
             ocr_error=ocr_error,
             prepared_frames=prepared_frames,
+            raw_frames=raw_frames,
         )
 
     async def run_ocr_pipeline(
@@ -2125,6 +2127,7 @@ class MachineRuntime:
         processing_stats = None
         ocr_debug: dict | None = {} if debug_writer is not None else None
         ocr_elapsed_ms: float | None = None
+        report_error = None
         try:
             if screening is not None:
                 # 等待本轮尾帧初筛完成，按原始采集顺序取得结果。
@@ -2347,7 +2350,7 @@ class MachineRuntime:
                                         ocr_debug=ocr_debug,
                                     )
                                 )
-                    except OCRProcessingError:
+                    except (OCRProcessingError, OcrProcessError):
                         # OCR 执行失败时记录已经处理的时间。
                         ocr_elapsed_ms = (time.monotonic() - processing_started) * 1000
                         logger.debug(
@@ -2406,22 +2409,13 @@ class MachineRuntime:
         except OcrAbortedError:
             # 主动停止后由系统退出流程处理本轮周期。
             return
+        except OcrProcessError as error:
+            # 原始进程故障继续交给既有完成回调处理。
+            report_error = error
+            raise
         except OCRProcessingError as error:
-            # 图片准备或 OCR 出现已知错误时，补写已采集的调试报告并发送失败事件。
-            if debug_writer is not None:
-                if not cycle_frames and screening is not None:
-                    cycle_frames = screening.get_captured_cycle_frames()
-                    frame_debug_records = screening.get_debug_records()
-                self._submit_cycle_debug_report(
-                    cycle,
-                    cycle_frames,
-                    frame_debug_records,
-                    processing_stats=processing_stats,
-                    ocr_debug=ocr_debug,
-                    ocr_elapsed_ms=ocr_elapsed_ms,
-                    ocr_error=str(error),
-                    prepared_frames=getattr(qualified_frames, "prepared_frames", None),
-                )
+            # 图片准备或 OCR 出现已知错误时，发送本轮失败事件。
+            report_error = error
             logger.exception(
                 "OCR识别失败 machine_id=%s cycle_id=%s，原因：%s",
                 cycle.machine_id,
@@ -2431,6 +2425,25 @@ class MachineRuntime:
             await asyncio.sleep(0)
             event_type, payload = EventType.OCR_FAILED, str(error)
             traceback_text = format_exception_traceback(error)
+        finally:
+            if debug_writer is not None:
+                # 系统可能先登记进程故障再取消识别任务，仍用原周期首因补报。
+                if cycle_context is not None and cycle_context.ocr_failure is not None:
+                    report_error = cycle_context.ocr_failure
+                if report_error is not None:
+                    if not cycle_frames and screening is not None:
+                        frame_debug_records = screening.get_debug_records()
+                    self._submit_cycle_debug_report(
+                        cycle,
+                        cycle_frames,
+                        frame_debug_records,
+                        processing_stats=processing_stats,
+                        ocr_debug=ocr_debug,
+                        ocr_elapsed_ms=ocr_elapsed_ms,
+                        ocr_error=str(report_error),
+                        prepared_frames=getattr(qualified_frames, "prepared_frames", None),
+                        raw_frames=frames,
+                    )
 
         # 清空原始 frames 引用。
         frames = ()
