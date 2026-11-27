@@ -137,9 +137,9 @@ def test_short_text_validates_by_input_category_and_saves(tmp_path: Path, text: 
     assert [path.name for path in evidence_directory.iterdir()] == ["1.jpg"]
     assert reloaded_service.list_records()["records"][0]["reviewed_items"] == record["reviewed_items"]
 
-    # 保存后的短文字可按原 8 位类别精确查找。
-    assert reloaded_service.list_records(text_query=text, text_match_mode="exact", text_length=8)["total"] == 1
-    assert reloaded_service.list_records(text_query=text, text_match_mode="exact", text_length=3)["total"] == 0
+    # 保存后的短文字仍按人工指定的 8 位类别查询。
+    assert reloaded_service.list_records(text_query=text, text_length=8)["total"] == 1
+    assert reloaded_service.list_records(text_query=text, text_length=3)["total"] == 0
 
 
 @pytest.mark.parametrize("category", [">8", "8", "3", "2"])

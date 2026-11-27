@@ -108,12 +108,7 @@ def test_text_and_length_must_match_the_same_line(tmp_path: Path) -> None:
     assert get_cycle_ids(repository, text_query="ABC", text_length=8) == ["cycle-two"]
     assert get_cycle_ids(repository, text_query="ABC", text_length=3) == ["cycle-one"]
     assert get_cycle_ids(repository, text_query="ABC", text_length="long") == ["cycle-one"]
-    assert get_cycle_ids(
-        repository,
-        text_query="12345678",
-        text_match_mode="contains",
-        text_length="long",
-    ) == ["cycle-one"]
+    assert get_cycle_ids(repository, text_query="12345678", text_length="long") == ["cycle-one"]
     assert get_cycle_ids(repository, text_query="A" * 9, text_length="long") == ["cycle-one"]
     assert get_cycle_ids(repository, text_query="B" * 16, text_length="long") == ["cycle-one"]
     assert get_cycle_ids(repository, text_query="C" * 18, text_length="long") == ["cycle-one"]
@@ -121,7 +116,7 @@ def test_text_and_length_must_match_the_same_line(tmp_path: Path) -> None:
     assert get_cycle_ids(repository, text_query="E" * 22, text_length="long") == ["cycle-one"]
     assert get_cycle_ids(repository, text_query="ABC") == ["cycle-two", "cycle-one"]
     assert get_cycle_ids(repository, text_query="AB") == ["cycle-two", "cycle-one"]
-    assert get_cycle_ids(repository, text_query="ABCDEFGH", text_match_mode="exact") == ["cycle-two"]
+    assert get_cycle_ids(repository, text_query="ABCDEFGH") == ["cycle-two"]
 
     page = repository.get_record_page(text_length=8, limit=1, offset=1)
     assert page["total"] == 2
@@ -137,7 +132,7 @@ def test_legacy_reviewed_lines_are_searchable_without_category(tmp_path: Path) -
         )
 
     assert get_cycle_ids(repository, text_length="long") == ["cycle-one"]
-    assert get_cycle_ids(repository, text_query="ABCDEFGHIJKLMNOPQRST", text_match_mode="exact") == ["cycle-three"]
+    assert get_cycle_ids(repository, text_query="ABCDEFGHIJKLMNOPQRST") == ["cycle-three"]
     assert get_cycle_ids(repository, text_query="IJK") == ["cycle-three"]
 
 
@@ -158,7 +153,7 @@ def test_multiple_text_conditions_must_match_same_cycle_on_different_lines(tmp_p
     assert page["total"] == 1
 
 
-def test_multiple_text_conditions_support_exact_matching_and_pagination(tmp_path: Path) -> None:
+def test_full_numbers_and_batch_fragment_share_pagination(tmp_path: Path) -> None:
     repository = create_combination_repository(tmp_path)
 
     # 将第二个周期补齐为同时满足三个文字条件的记录。
@@ -174,11 +169,10 @@ def test_multiple_text_conditions_support_exact_matching_and_pagination(tmp_path
     # 分别读取第一页和第二页。
     filters = {
         "text_query": "2926214C",
-        "text_match_mode": "exact",
         "text_length": 8,
         "additional_text_conditions": [
             ("3", "832"),
-            ("long", "BATCH20261016"),
+            ("long", "26101"),
         ],
     }
     first_page = repository.get_record_page(limit=1, offset=0, **filters)
@@ -201,6 +195,16 @@ def test_records_route_passes_json_conditions_to_service(tmp_path: Path) -> None
     application.add_exception_handler(AppError, handle_app_error)
     application.state.cycle_record_service = service
     application.include_router(create_cycle_record_router())
+
+    # 核对接口对外公布的文字筛选参数。
+    parameters = application.openapi()["paths"]["/records"]["get"]["parameters"]
+    assert {item["name"] for item in parameters if "text" in item["name"]} == {
+        "text_query",
+        "text_length",
+        "additional_text_conditions",
+        "include_backup_text",
+    }
+
     conditions_json = json.dumps([
         {"length": "3", "text": "832"},
         {"length": "long", "text": "batch"},
@@ -249,7 +253,6 @@ def test_fts_conditions_use_non_correlated_query_plan(tmp_path: Path) -> None:
         start_finish_time=None,
         end_finish_time=None,
         text_query="2926",
-        text_match_mode="contains",
         text_length=8,
         additional_text_conditions=[("long", "BATCH")],
     )
@@ -309,14 +312,14 @@ def test_multiple_text_conditions_use_reviewed_lines(tmp_path: Path) -> None:
 
     assert [record["cycle_id"] for record in page["records"]] == ["cycle-combination-three"]
 
-    # 精确匹配同样按输入类别查询短文字。
-    exact_page = repository.get_record_page(
+    # 同一查询可命中完整的人工短编号，也可命中原始编号中的相同片段。
+    shared_cycles = get_cycle_ids(
+        repository,
         text_query="292621",
-        text_match_mode="exact",
         text_length=8,
         additional_text_conditions=[("3", "83"), ("long", "BATCH20261016")],
     )
-    assert [record["cycle_id"] for record in exact_page["records"]] == ["cycle-combination-three"]
+    assert shared_cycles == ["cycle-combination-three", "cycle-combination-one"]
 
 
 def test_service_normalizes_conditions_and_ignores_empty_text(tmp_path: Path) -> None:
@@ -461,8 +464,9 @@ def test_same_text_in_different_categories_and_null_category_deduplication(tmp_p
             ("cycle-three",),
         ).fetchall()
     assert categories == [("2",), ("3",), ("8",)]
-    for category in ("8", "3", "2"):
-        cycle_ids = get_cycle_ids(repository, text_query="12", text_match_mode="exact", text_length=category)
+    assert get_cycle_ids(repository, text_query="12", text_length="8") == ["cycle-three", "cycle-one"]
+    for category in ("3", "2"):
+        cycle_ids = get_cycle_ids(repository, text_query="12", text_length=category)
         assert cycle_ids == ["cycle-three"]
 
     # 旧版纯文本重复项也去重，不推断类别。
@@ -476,7 +480,7 @@ def test_same_text_in_different_categories_and_null_category_deduplication(tmp_p
             ("cycle-three",),
         ).fetchall()
     assert rows == [(None, "12")]
-    assert get_cycle_ids(repository, text_query="12", text_match_mode="exact") == ["cycle-three"]
+    assert get_cycle_ids(repository, text_query="12") == ["cycle-three", "cycle-one"]
     assert get_cycle_ids(repository, text_query="12", text_length=2) == []
 
 
@@ -491,7 +495,7 @@ def test_category_and_fts_indexes_follow_review_update_and_delete(tmp_path: Path
             "UPDATE cycle_records SET reviewed_lines = ? WHERE cycle_id = ?",
             (json.dumps(reviewed_items), "cycle-three"),
         )
-    assert get_cycle_ids(repository, text_query="ABC", text_match_mode="exact", text_length=8) == ["cycle-three"]
+    assert get_cycle_ids(repository, text_query="ABC", text_length=8) == ["cycle-two", "cycle-three"]
 
     # 只改类别也会刷新索引，文字本身不变。
     reviewed_items[0]["category"] = "3"
@@ -501,7 +505,7 @@ def test_category_and_fts_indexes_follow_review_update_and_delete(tmp_path: Path
             (json.dumps(reviewed_items), "cycle-three"),
         )
     assert get_cycle_ids(repository, text_query="ABC", text_length=3) == ["cycle-three", "cycle-one"]
-    assert get_cycle_ids(repository, text_query="ABC", text_match_mode="exact", text_length=8) == []
+    assert get_cycle_ids(repository, text_query="ABC", text_length=8) == ["cycle-two"]
 
     # 删除周期时清理普通索引和 FTS5 条目。
     with closing(sqlite3.connect(repository.list_month_databases()[0])) as connection, connection:
@@ -520,17 +524,20 @@ def test_category_and_fts_indexes_follow_review_update_and_delete(tmp_path: Path
         ("12345678", "8", "8"),
     ],
 )
-def test_full_length_contains_query_uses_exact_covering_index(
+@pytest.mark.parametrize("include_backup", [False, True])
+def test_full_length_contains_query_uses_covering_index(
     tmp_path: Path,
     text_query: str,
     text_length: str | int,
     expected_category: str,
+    include_backup: bool,
 ) -> None:
-    # 核对固定上限类别输满对应位数时，模糊模式直接生成精确等值条件。
-    condition, parameters = CycleRecordRepo._build_text_condition(text_query, "contains", text_length)
+    # 固定位数输满时生成等值条件，检索范围仍由备用字开关决定。
+    condition, parameters = CycleRecordRepo._build_text_condition(text_query, text_length, include_backup)
     assert "text_index.text_value = ?" in condition
     assert "cycle_text_fts MATCH" not in condition
     assert "EXISTS" not in condition
+    assert ("text_index.text_source = 'formal'" in condition) == (not include_backup)
     assert parameters == [text_query, expected_category]
 
     # 核对真实 SQLite 执行计划使用精确覆盖索引，不触发全表扫描。
@@ -541,9 +548,9 @@ def test_full_length_contains_query_uses_exact_covering_index(
         start_finish_time=None,
         end_finish_time=None,
         text_query=text_query,
-        text_match_mode="contains",
         text_length=text_length,
         additional_text_conditions=None,
+        include_backup_text=include_backup,
     )
     with closing(sqlite3.connect(repository.list_month_databases()[0])) as connection:
         plan_details = [
@@ -558,23 +565,27 @@ def test_full_length_contains_query_uses_exact_covering_index(
 
 
 @pytest.mark.parametrize(
-    "text_query, text_length, expected_fragment",
+    "text_query, text_length, uses_fts",
     [
-        ("1", 2, "instr(text_index.text_value, ?) > 0"),
-        ("00", 3, "instr(text_index.text_value, ?) > 0"),
-        ("1234", 8, "cycle_text_fts MATCH"),
-        ("ABCDEFGHI", "long", "cycle_text_fts MATCH"),
-        ("14", None, "instr(text_index.text_value, ?) > 0"),
+        ("1", 2, False),
+        ("00", 3, False),
+        ("123", 8, True),
+        ("AB", "long", False),
+        ("ABCDEFGHI", "long", True),
+        ("14", None, False),
+        ("832", None, True),
     ],
 )
 def test_partial_long_and_uncategorized_contains_queries_keep_substring_matching(
     text_query: str,
     text_length: str | int | None,
-    expected_fragment: str,
+    uses_fts: bool,
 ) -> None:
-    # 未输满固定位数、长文本或不限类别的模糊查询继续保留子串包含匹配。
-    condition, _ = CycleRecordRepo._build_text_condition(text_query, "contains", text_length)
-    assert expected_fragment in condition
+    # 普通片段都需核对字面包含，满三字符才使用 FTS5。
+    condition, _ = CycleRecordRepo._build_text_condition(text_query, text_length)
+    assert "instr(text_index.text_value, ?) > 0" in condition
+    assert ("cycle_text_fts MATCH ?" in condition) == uses_fts
+    assert ("EXISTS" in condition) == (not uses_fts)
     assert "text_index.text_value = ?" not in condition
 
 
@@ -601,24 +612,21 @@ def test_full_length_contains_returns_accurate_results_with_two_digit_and_short_
             ),
         )
 
-    # 满位模糊在主条件和追加条件下均能精确命中，不误中顺序颠倒或更短的同类文字。
-    assert get_cycle_ids(repository, text_query="14", text_match_mode="contains", text_length=2) == [
-        "cycle-combination-one"
-    ]
+    # 满位查询只命中顺序一致的同类文字，主条件和追加条件使用同一规则。
+    assert get_cycle_ids(repository, text_query="14", text_length=2) == ["cycle-combination-one"]
     assert get_cycle_ids(
         repository,
         text_query="2926214C",
-        text_match_mode="contains",
         text_length=8,
         additional_text_conditions=[("2", "14"), ("3", "832")],
     ) == ["cycle-combination-one"]
 
     # 未输满位数时仍按子串包含命中较短的人工复核记录和同类数字。
-    assert set(get_cycle_ids(repository, text_query="4", text_match_mode="contains", text_length=2)) == {
+    assert set(get_cycle_ids(repository, text_query="4", text_length=2)) == {
         "cycle-combination-one",
         "cycle-combination-three",
     }
-    assert set(get_cycle_ids(repository, text_query="292621", text_match_mode="contains", text_length=8)) == {
+    assert set(get_cycle_ids(repository, text_query="292621", text_length=8)) == {
         "cycle-combination-one",
         "cycle-combination-two",
         "cycle-combination-three",

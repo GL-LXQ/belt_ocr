@@ -508,10 +508,9 @@ def build_manifest(
         "cross_day_record_ids": cross_day_records,
         "query_cases": [
             {
-                "name": "fixed_exact_8_3_long",
+                "name": "fixed_8_3_long",
                 "conditions": {
                     "text_query": "2926214C",
-                    "text_match_mode": "exact",
                     "text_length": "8",
                     "additional_text_conditions": [
                         {"length": "3", "text": "832"},
@@ -521,10 +520,9 @@ def build_manifest(
                 "expected_cycle_ids": ["T07", "T06", "T01"],
             },
             {
-                "name": "fixed_exact_8_3_long_and_2",
+                "name": "fixed_8_3_long_and_2",
                 "conditions": {
                     "text_query": "2926214C",
-                    "text_match_mode": "exact",
                     "text_length": "8",
                     "additional_text_conditions": [
                         {"length": "3", "text": "832"},
@@ -538,7 +536,6 @@ def build_manifest(
                 "name": "fixed_contains_8_832_and_3_832",
                 "conditions": {
                     "text_query": "832",
-                    "text_match_mode": "contains",
                     "text_length": "8",
                     "additional_text_conditions": [{"length": "3", "text": "832"}],
                 },
@@ -548,17 +545,15 @@ def build_manifest(
                 "name": "fixed_batch_20261017_and_3_832",
                 "conditions": {
                     "text_query": "BATCH20261017",
-                    "text_match_mode": "exact",
                     "text_length": "long",
                     "additional_text_conditions": [{"length": "3", "text": "832"}],
                 },
                 "expected_cycle_ids": ["T05"],
             },
             {
-                "name": "page_exact_combination",
+                "name": "page_combination",
                 "conditions": {
                     "text_query": PAGE_EIGHT_TEXT,
-                    "text_match_mode": "exact",
                     "text_length": "8",
                     "additional_text_conditions": [
                         {"length": "3", "text": PAGE_THREE_TEXT},

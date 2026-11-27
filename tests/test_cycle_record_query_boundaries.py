@@ -108,16 +108,8 @@ def test_review_status_distinguishes_normal_pending_and_reviewed_records(tmp_pat
 def test_reviewed_lines_replace_original_lines_in_text_index(tmp_path: Path) -> None:
     repository = create_query_boundary_repository(tmp_path)
 
-    assert get_cycle_ids(
-        repository,
-        text_query="FINAL",
-        text_match_mode="exact",
-    ) == ["date-end"]
-    assert get_cycle_ids(
-        repository,
-        text_query="WRONG",
-        text_match_mode="exact",
-    ) == ["date-before"]
+    assert get_cycle_ids(repository, text_query="INA") == ["date-end"]
+    assert get_cycle_ids(repository, text_query="WRONG") == ["date-before"]
 
 
 def test_cycle_routes_distinguish_validation_and_missing_records(tmp_path: Path) -> None:

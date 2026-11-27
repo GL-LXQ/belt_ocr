@@ -45,12 +45,7 @@ def matches_record(record: dict, parameters: dict) -> bool:
         for condition in parameters.get("additional_text_conditions", [])
     )
     for length, query in conditions:
-        candidates = [text for category, text in lines if category == str(length)]
-        if parameters["text_match_mode"] == "exact":
-            matched = query in candidates
-        else:
-            matched = any(query in line for line in candidates)
-        if not matched:
+        if not any(query in text for category, text in lines if category == str(length)):
             return False
 
     # 独立检查机器和复核状态。
@@ -147,30 +142,29 @@ def verify_history_filters() -> None:
 
     # 定义生产场景的查询条件，附加条件沿用现有接口字段。
     scenarios = [
-        ("完整八位精确", "2926214C", 8, "exact", []),
-        ("部分八位包含", "2926", 8, "contains", []),
-        ("长批次跨机器", "BATCH20261016", "long", "exact", []),
-        ("八位三位长文本", "2926214C", 8, "exact", [("3", "832"), ("long", "BATCH20261016")]),
-        ("八位三位两位", "2926214C", 8, "exact", [("3", "832"), ("2", "14")]),
-        ("同周期多行命中", "292", 8, "contains", [("3", "83")]),
-        ("不同周期不可拼接", "2926214D", 8, "exact", [("long", "BATCH20261017")]),
-        ("两位必须独立成行", "2926214C", 8, "exact", [("2", "14")]),
-        ("缺少三位不能命中", "2926214C", 8, "exact", [("3", "832")]),
-        ("复核新八位", "2926214C", 8, "exact", []),
-        ("复核旧八位", "2926214D", 8, "exact", []),
-        ("复核新三位", "834", 3, "exact", []),
-        ("复核旧三位", "832", 3, "exact", []),
-        ("机器日期复核组合", "2926214C", 8, "exact", [("3", "832")]),
-        ("分页每页一条", "2926214C", 8, "exact", [("3", "832"), ("long", "BATCH20261016")]),
-        ("删除长文本条件", "2926214C", 8, "exact", [("3", "832")]),
-        ("整行相等不匹配部分", "2926", 8, "exact", []),
+        ("完整八位编号", "2926214C", 8, []),
+        ("部分八位包含", "2926", 8, []),
+        ("长批次跨机器", "BATCH20261016", "long", []),
+        ("八位三位长文本", "2926214C", 8, [("3", "832"), ("long", "BATCH20261016")]),
+        ("八位三位两位", "2926214C", 8, [("3", "832"), ("2", "14")]),
+        ("同周期多行命中", "292", 8, [("3", "83")]),
+        ("不同周期不可拼接", "2926214D", 8, [("long", "BATCH20261017")]),
+        ("两位必须独立成行", "2926214C", 8, [("2", "14")]),
+        ("缺少三位不能命中", "2926214C", 8, [("3", "832")]),
+        ("复核新八位", "2926214C", 8, []),
+        ("复核旧八位", "2926214D", 8, []),
+        ("复核新三位", "834", 3, []),
+        ("复核旧三位", "832", 3, []),
+        ("机器日期复核组合", "2926214C", 8, [("3", "832")]),
+        ("分页每页一条", "2926214C", 8, [("3", "832"), ("long", "BATCH20261016")]),
+        ("删除长文本条件", "2926214C", 8, [("3", "832")]),
+        ("长文本中间片段", "26101", "long", []),
     ]
     results = []
-    for name, query, length, mode, additional in scenarios:
+    for name, query, length, additional in scenarios:
         parameters = {
             "text_query": query,
             "text_length": length,
-            "text_match_mode": mode,
             "additional_text_conditions": [
                 {"length": category, "text": text} for category, text in additional
             ],

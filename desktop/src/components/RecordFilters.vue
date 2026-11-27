@@ -6,7 +6,6 @@ import {
   Close,
   Cpu,
   Filter,
-  Link,
   Plus,
   Refresh,
   Search,
@@ -54,7 +53,6 @@ const statusSegments = [
 // 统计已启用或已添加的高级检索条件数量。
 const advancedActiveCount = computed(() => {
   let count = 0
-  if (props.modelValue.text_match_mode !== 'contains') count += 1
   if (props.modelValue.text_length) count += 1
   if (props.modelValue.include_backup_text) count += 1
   count += props.modelValue.additional_text_conditions.length
@@ -254,7 +252,7 @@ function getTextLengthLabel(length: AdditionalTextLength) {
       </div>
     </div>
 
-    <!-- 进阶检索抽屉：匹配方式、完整行位数与多位数追加条件。 -->
+    <!-- 高级筛选可选择备用字、指定位数并追加其他类别的条件。 -->
     <div
       v-show="advancedExpanded"
       id="history-advanced-filters"
@@ -268,27 +266,6 @@ function getTextLengthLabel(length: AdditionalTextLength) {
         >
           包含备用字
         </ElCheckbox>
-
-        <ElFormItem
-          class="mist-inline-item history-inline-item filter-match"
-          :class="{ 'filter-active': modelValue.text_match_mode !== 'contains' }"
-        >
-          <template #label>
-            <span class="filter-label">
-              <ElIcon><Link /></ElIcon>匹配
-            </span>
-          </template>
-          <ElSelect
-            :model-value="modelValue.text_match_mode"
-            aria-label="文字匹配"
-            @update:model-value="
-              emit('update:modelValue', { ...modelValue, text_match_mode: $event })
-            "
-          >
-            <ElOption value="contains" label="模糊" />
-            <ElOption value="exact" label="精确" />
-          </ElSelect>
-        </ElFormItem>
 
         <ElFormItem
           class="mist-inline-item history-inline-item filter-length"

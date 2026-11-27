@@ -1253,36 +1253,34 @@ describe('历史列表与只读详情的文字搜索', () => {
     expect(wrapper.get('.history-read-code mark').text()).toBe('15')
   })
 
-  it('精确搜索按完整编号优选和高亮，长槽中的相同子串保持原样', async () => {
+  it('不限位数搜索完整编号时，列表与详情同时高亮长文本中的编号', async () => {
     record.recognized_lines[0] = 'BATCH4226154E'
     const wrapper = mountPage()
     await flushPromises()
-    await updateFilter(wrapper, '[aria-label="文字匹配"]', 'exact')
     await submitTextQuery(wrapper, '4226154e')
     const summary = wrapper.get('.history-ocr-summary')
     expect(summary.get('.ocr-chip-serial').text()).toBe('4226154E×4')
-    expect(getMarkedText(summary)).toEqual(['4226154E'])
+    expect(getMarkedText(summary)).toEqual(['4226154E', '4226154E'])
     await openRecord(wrapper)
-    expect(getMarkedText(wrapper.get('.history-original-result'))).toEqual(['4226154E'])
+    expect(getMarkedText(wrapper.get('.history-original-result'))).toEqual(['4226154E', '4226154E'])
   })
 
-  it('纯文本摘要按原行精确匹配，详情按行展示并原样显示标签字符', async () => {
+  it('纯文本摘要和详情按行高亮片段，并原样显示标签字符', async () => {
     record.recognized_lines = ['<b>Belt</b>', 'beLt', 'xxBELTxx']
     const wrapper = mountPage()
     await flushPromises()
-    await updateFilter(wrapper, '[aria-label="文字匹配"]', 'exact')
     await submitTextQuery(wrapper, 'belt')
 
-    // 列表保留两条可见文字，只有第二条整行相等。
+    // 列表高亮两条可见文字中各自的命中片段。
     const plain = wrapper.get('.history-ocr-plain')
     expect(plain.text()).toBe('<b>Belt</b>；beLt…')
-    expect(getMarkedText(plain)).toEqual(['beLt'])
+    expect(getMarkedText(plain)).toEqual(['Belt', 'beLt'])
     expect(plain.find('b').exists()).toBe(false)
 
     // 详情显示所有原行，部分命中和标签字符都按普通文字渲染。
     await openRecord(wrapper)
     const detail = wrapper.get('.history-readonly-plain')
-    expect(detail.findAll('.history-read-code').map(getMarkedText)).toEqual([[], ['beLt'], []])
+    expect(detail.findAll('.history-read-code').map(getMarkedText)).toEqual([['Belt'], ['beLt'], ['BELT']])
     expect(detail.find('b').exists()).toBe(false)
   })
 

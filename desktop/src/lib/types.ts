@@ -132,7 +132,6 @@ export interface RecordFilters {
   start_date: string
   end_date: string
   text_query: string
-  text_match_mode: string
   include_backup_text: boolean
   text_length: string
   additional_text_conditions: AdditionalTextCondition[]

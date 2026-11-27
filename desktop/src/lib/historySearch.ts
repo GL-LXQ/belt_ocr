@@ -1,20 +1,16 @@
 import type { AdditionalTextLength, RecordFilters } from './types'
 
 type TextCategory = AdditionalTextLength | 'plain'
-type TextFilters = Pick<
-  RecordFilters,
-  'text_query' | 'text_length' | 'text_match_mode' | 'additional_text_conditions'
->
+type TextFilters = Pick<RecordFilters, 'text_query' | 'text_length' | 'additional_text_conditions'>
 type TextRange = { start: number; end: number }
 export type TextSegment = { text: string; matched: boolean }
 
-// 按整条相等或字面包含查找命中区间。
-function findTextRanges(text: string, terms: string[], exactMatch: boolean): TextRange[] {
+// 查找原文中包含搜索词的所有区间。
+function findTextRanges(text: string, terms: string[]): TextRange[] {
   if (!terms.length) return []
 
   // 只转换可搜索的英文字母，保留纯文本中每个字符的位置。
   const normalizedText = text.replace(/[a-z]+/g, (letters) => letters.toUpperCase())
-  if (exactMatch) return terms.includes(normalizedText) ? [{ start: 0, end: text.length }] : []
 
   // 从命中起点的下一个字符继续找，保留同一词的重叠命中。
   const ranges: TextRange[] = []
@@ -30,11 +26,10 @@ function findTextRanges(text: string, terms: string[], exactMatch: boolean): Tex
 
 /**
  * 用已提交的文字条件计算列表和详情的搜索命中。
- * Args: filters: 已生效的主条件、追加条件和匹配方式。
+ * Args: filters: 已生效的主文字条件和追加条件。
  * Returns: splitText 按类别切分原文，selectSerial 选出列表展示的编号。
  */
 export function createHistorySearch(filters: TextFilters) {
-  const exactMatch = filters.text_match_mode === 'exact'
   const termsByLength = new Map<string, string>()
   const mainCondition = { length: filters.text_length, text: filters.text_query }
 
@@ -47,7 +42,7 @@ export function createHistorySearch(filters: TextFilters) {
   // 同一类别同时接受不限位数的主条件和本类别的条件。
   function splitText(text: string, category: TextCategory): TextSegment[] {
     const terms = [globalTerm, termsByLength.get(category)].filter((term) => term !== undefined)
-    const ranges = findTextRanges(text, terms, exactMatch)
+    const ranges = findTextRanges(text, terms)
     if (!ranges.length) return [{ text, matched: false }]
 
     // 按起点合并相邻或重叠的命中区间。
@@ -77,9 +72,7 @@ export function createHistorySearch(filters: TextFilters) {
   function selectSerial(serials: string[]): string {
     const term = termsByLength.get('8') ?? globalTerm
     if (!term || serials.length < 2) return serials[0] ?? ''
-    return (
-      serials.find((serial) => findTextRanges(serial, [term], exactMatch).length > 0) ?? serials[0]
-    )
+    return serials.find((serial) => findTextRanges(serial, [term]).length > 0) ?? serials[0]
   }
 
   return { splitText, selectSerial }

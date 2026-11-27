@@ -535,7 +535,7 @@ function buildReviewItems(value: ReviewDraft): ReviewItem[] {
   return items.filter((item) => item.text !== '')
 }
 
-// 整理已提交的文字、机器、复核、日期和匹配条件标签。
+// 整理已提交的文字、机器、复核和日期筛选标签。
 const appliedFilterTags = computed(() => {
   const tags: { key: string; label: string }[] = []
   if (applied.value.text_query.trim()) {
@@ -575,9 +575,6 @@ const appliedFilterTags = computed(() => {
     })
   }
   if (applied.value.include_backup_text) tags.push({ key: 'backup-text', label: '包含备用字' })
-  if (applied.value.text_match_mode !== 'contains') {
-    tags.push({ key: 'match-mode', label: '匹配：精确' })
-  }
   return tags
 })
 
@@ -606,8 +603,6 @@ function removeAppliedFilter(key: string) {
     nextFilters.end_date = ''
   } else if (key === 'backup-text') {
     nextFilters.include_backup_text = false
-  } else if (key === 'match-mode') {
-    nextFilters.text_match_mode = 'contains'
   }
   filters.value = nextFilters
   void search()

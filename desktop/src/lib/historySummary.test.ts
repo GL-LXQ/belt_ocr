@@ -155,7 +155,6 @@ describe('历史文字搜索', () => {
   const textFilters = {
     text_query: '',
     text_length: '',
-    text_match_mode: 'contains',
     additional_text_conditions: [],
   }
   const serials = ['4226152E', '4226153E', '4226154e', '9926154E']
@@ -268,31 +267,24 @@ describe('历史文字搜索', () => {
     expect(noSerialHit.selectSerial(serials)).toBe(serials[0])
   })
 
-  it('精确匹配按整条选编号和切片，保留生效文字的大小写', () => {
+  it('完整编号同时命中长文本中的相同片段，高亮保留原文大小写', () => {
     const search = createHistorySearch({
       ...textFilters,
-      text_match_mode: 'exact',
       text_query: '4226154E',
     })
     expect(search.selectSerial(serials)).toBe(serials[2])
     expect(search.splitText(serials[2], '8')).toEqual([{ text: '4226154e', matched: true }])
-    expect(search.splitText('X4226154E', 'long')).toEqual([{ text: 'X4226154E', matched: false }])
+    expect(search.splitText('X4226154E', 'long')).toEqual([
+      { text: 'X', matched: false },
+      { text: '4226154E', matched: true },
+    ])
 
-    const partial = createHistorySearch({
-      ...textFilters,
-      text_match_mode: 'exact',
-      text_query: '154E',
-    })
-    expect(partial.selectSerial(serials)).toBe(serials[0])
-    expect(partial.splitText(serials[2], '8')).toEqual([{ text: serials[2], matched: false }])
-
-    // 人工保存的短编号按所属类别进行整条匹配。
+    // 人工短编号和正常编号都可能命中，列表优先显示原序中的第一条。
     const scoped = createHistorySearch({
       ...textFilters,
-      text_match_mode: 'exact',
       additional_text_conditions: [{ length: '8', text: '154e' }],
     })
-    expect(scoped.selectSerial([...serials, '154E'])).toBe('154E')
+    expect(scoped.selectSerial([...serials, '154E'])).toBe(serials[2])
     expect(scoped.splitText('154E', '8')).toEqual([{ text: '154E', matched: true }])
   })
 

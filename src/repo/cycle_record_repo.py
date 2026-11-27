@@ -541,7 +541,6 @@ class CycleRecordRepo:
         end_finish_time: str | None = None,
         *,
         text_query: str | None = None,
-        text_match_mode: str = "contains",
         text_length: str | int | None = None,
         additional_text_conditions: list[tuple[str, str]] | None = None,
         include_backup_text: bool = False,
@@ -556,7 +555,6 @@ class CycleRecordRepo:
             start_finish_time: 可选的 UTC 结束时间下界。
             end_finish_time: 可选的 UTC 结束时间排他上界。
             text_query: 已标准化的查询文字，None 表示不筛选文字。
-            text_match_mode: contains 表示字面包含，exact 表示整行相等。
             text_length: long、8、3、2 表示业务类别，None 表示不限类别。
             additional_text_conditions: 已标准化的附加文字条件。
             include_backup_text: 同时检索仍然有效的备用文字。
@@ -584,7 +582,6 @@ class CycleRecordRepo:
             start_finish_time,
             end_finish_time,
             text_query=text_query,
-            text_match_mode=text_match_mode,
             text_length=text_length,
             additional_text_conditions=additional_text_conditions,
             include_backup_text=include_backup_text,
@@ -600,7 +597,6 @@ class CycleRecordRepo:
         end_finish_time: str | None = None,
         *,
         text_query: str | None = None,
-        text_match_mode: str = "contains",
         text_length: str | int | None = None,
         additional_text_conditions: list[tuple[str, str]] | None = None,
         include_backup_text: bool = False,
@@ -616,7 +612,6 @@ class CycleRecordRepo:
             start_finish_time: 可选的 UTC 结束时间下界。
             end_finish_time: 可选的 UTC 结束时间排他上界。
             text_query: 已标准化的查询文字，None 表示不筛选文字。
-            text_match_mode: contains 表示字面包含，exact 表示整行相等。
             text_length: long、8、3、2 表示业务类别，None 表示不限类别。
             additional_text_conditions: 已标准化的附加文字条件。
             include_backup_text: 同时检索仍然有效的备用文字。
@@ -650,7 +645,6 @@ class CycleRecordRepo:
             start_finish_time,
             end_finish_time,
             text_query,
-            text_match_mode,
             text_length,
             additional_text_conditions,
             include_backup_text,
@@ -759,7 +753,6 @@ class CycleRecordRepo:
         start_finish_time: str | None,
         end_finish_time: str | None,
         text_query: str | None,
-        text_match_mode: str,
         text_length: str | int | None,
         additional_text_conditions: list[tuple[str, str]] | None,
         include_backup_text: bool = False,
@@ -772,7 +765,6 @@ class CycleRecordRepo:
             start_finish_time: 可选的 UTC 结束时间下界。
             end_finish_time: 可选的 UTC 结束时间排他上界。
             text_query: 已标准化的查询文字，空值表示不筛选文字。
-            text_match_mode: contains 表示字面包含，exact 表示整行相等。
             text_length: long、8、3、2 表示业务类别，None 表示不限类别。
             additional_text_conditions: 已标准化的附加文字条件。
             include_backup_text: 同时检索仍然有效的备用文字。
@@ -818,7 +810,6 @@ class CycleRecordRepo:
         for condition_text, condition_length in text_conditions:
             text_condition, text_parameters = self._build_text_condition(
                 condition_text,
-                text_match_mode,
                 condition_length,
                 include_backup_text,
             )
@@ -836,7 +827,6 @@ class CycleRecordRepo:
     @staticmethod
     def _build_text_condition(
         text_query: str | None,
-        text_match_mode: str,
         text_length: str | int | None,
         include_backup_text: bool = False,
     ) -> tuple[str | None, list[str | int]]:
@@ -844,7 +834,6 @@ class CycleRecordRepo:
 
         Args:
             text_query: 已标准化的查询文字。
-            text_match_mode: contains 表示字面包含，exact 表示整行相等。
             text_length: long、8、3、2 表示业务类别，None 表示不限类别。
             include_backup_text: 同时检索仍然有效的备用文字。
 
@@ -854,32 +843,21 @@ class CycleRecordRepo:
         source_filter = "" if include_backup_text else " AND text_index.text_source = 'formal'"
         parameters: list[str | int] = []
         if text_query:
-            # 固定上限类别输满对应位数时，模糊包含与精确相等结果一致，直接走精确索引。
-            category_max_length = (
-                CycleRecordRepo.FIXED_CATEGORY_MAX_LENGTHS.get(str(text_length))
-                if text_length is not None
-                else None
-            )
-            use_exact_index = text_match_mode == "exact" or (
-                text_match_mode == "contains"
-                and category_max_length is not None
-                and len(text_query) == category_max_length
-            )
-            if use_exact_index:
+            # 固定类别输满位数时直接使用文字等值索引。
+            text_source = "cycle_text_index AS text_index"
+            full_length = len(text_query) == CycleRecordRepo.FIXED_CATEGORY_MAX_LENGTHS.get(str(text_length))
+            short_fragment = len(text_query) < 3 and not full_length
+            if full_length:
                 text_condition = "text_index.text_value = ?"
                 parameters.append(text_query)
-            elif text_match_mode == "contains" and len(text_query) >= 3:
-                # FTS5 先筛选三字符候选，再用字面包含确认结果。
-                text_condition = (
-                    "cycle_text_fts MATCH ? AND instr(text_index.text_value, ?) > 0"
-                )
-                parameters.extend([
-                    '"' + text_query.replace('"', '""') + '"',
-                    text_query,
-                ])
-            else:
+            elif short_fragment:
                 text_condition = "instr(text_index.text_value, ?) > 0"
                 parameters.append(text_query)
+            else:
+                # 三字符及以上的片段先查 FTS5，再核对字面包含。
+                text_source += " JOIN cycle_text_fts ON cycle_text_fts.rowid = text_index.id"
+                text_condition = "cycle_text_fts MATCH ? AND instr(text_index.text_value, ?) > 0"
+                parameters.extend(['"' + text_query.replace('"', '""') + '"', text_query])
 
             # 将业务类别限制加入同一条文字索引条件。
             if text_length is not None:
@@ -888,41 +866,17 @@ class CycleRecordRepo:
 
             text_condition += source_filter
 
-            # 将文字和类别条件绑定到同一索引行，再按周期筛选。
-            text_source = "cycle_text_index AS text_index"
-            use_correlated_text_filter = (
-                text_match_mode == "contains"
-                and not use_exact_index
-                and len(text_query) < 3
-            )
-            if (
-                text_match_mode == "contains"
-                and not use_exact_index
-                and len(text_query) >= 3
-            ):
-                text_source += (
-                    " JOIN cycle_text_fts AS text_search"
-                    " ON text_search.rowid = text_index.id"
-                )
-
             # 短关键词按周期检查是否存在符合条件的文字行。
-            if use_correlated_text_filter:
+            if short_fragment:
                 return (
-                    "EXISTS (SELECT 1 FROM "
-                    + text_source
-                    + " WHERE text_index.cycle_id = record.cycle_id AND "
-                    + text_condition
-                    + ")",
+                    f"EXISTS (SELECT 1 FROM {text_source} WHERE text_index.cycle_id = record.cycle_id "
+                    f"AND {text_condition})",
                     parameters,
                 )
 
-            # 精确匹配和 FTS5 查询先从文字索引取得符合条件的周期编号。
+            # 满位查询和 FTS5 查询先从索引取出符合条件的周期编号。
             return (
-                "record.cycle_id IN (SELECT text_index.cycle_id FROM "
-                + text_source
-                + " WHERE "
-                + text_condition
-                + ")",
+                f"record.cycle_id IN (SELECT text_index.cycle_id FROM {text_source} WHERE {text_condition})",
                 parameters,
             )
         if text_length is None:

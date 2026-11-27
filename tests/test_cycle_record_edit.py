@@ -297,8 +297,7 @@ def test_post_hoc_edit_uses_unified_database_write_lock(tmp_path: Path):
         database.close()
 
 
-@pytest.mark.parametrize("mode", ["exact", "contains"])
-def test_backup_search_matches_only_submitted_words_and_categories(edit_api, mode):
+def test_backup_search_matches_only_submitted_words_and_categories(edit_api):
     client, database = edit_api
     backups = ("BATCH7654321B", "7654321B", "7654320A")
     insert_cycle(database, "backup-search", backup_lines=backups)
@@ -307,7 +306,6 @@ def test_backup_search_matches_only_submitted_words_and_categories(edit_api, mod
     def search(term, *, category=None, include=True, additional=None):
         params = {
             "text_query": term,
-            "text_match_mode": mode,
         }
         if include:
             params["include_backup_text"] = "true"
@@ -319,27 +317,27 @@ def test_backup_search_matches_only_submitted_words_and_categories(edit_api, mod
         assert response.status_code == 200
         return response.json()["data"]["records"]
 
-    term = "7654 321b" if mode == "exact" else " 765 4"
+    term = " 765 4"
     assert search(term, include=False) == []
     matched = search(term)
-    assert matched[0]["matched_backup_lines"] == ([backups[1]] if mode == "exact" else list(backups))
+    assert matched[0]["matched_backup_lines"] == list(backups)
 
     # 限定类别后避免标出另一类别中含有相同片段的备用文字。
-    serial_hits = [backups[1]] if mode == "exact" else list(backups[1:])
+    serial_hits = list(backups[1:])
     assert search(term, category="8")[0]["matched_backup_lines"] == serial_hits
+    assert search("7654 321b", category="8")[0]["matched_backup_lines"] == [backups[1]]
+    assert search("7654 321b")[0]["matched_backup_lines"] == list(backups[:2])
     assert search("003", category="3")[0]["matched_backup_lines"] == []
     assert search("", category="8")[0]["matched_backup_lines"] == []
     assert search("765", category="3") == []
-    if mode == "contains":
-        assert search("ba tch", include=False)[0]["matched_backup_lines"] == []
-        assert search("ba tch")[0]["matched_backup_lines"] == []
+    assert search("ba tch", include=False)[0]["matched_backup_lines"] == []
+    assert search("ba tch")[0]["matched_backup_lines"] == []
 
     # 主条件和追加条件分别命中正式和备用文字，所有条件须在同一周期满足。
-    long_term = "batch 7654321b" if mode == "exact" else "atch765"
     additional = [
         {
             "length": "long",
-            "text": long_term,
+            "text": "atch765",
         },
         {
             "length": "8",
@@ -353,8 +351,7 @@ def test_backup_search_matches_only_submitted_words_and_categories(edit_api, mod
     # 同一备用字被不限类别的主条件和附加条件命中时，只提示一次。
     overlap = search(term, additional=[{"length": "8", "text": term}])
     assert overlap[0]["matched_backup_lines"] == matched[0]["matched_backup_lines"]
-    short_matches = search("7", category="8")
-    assert [row["matched_backup_lines"] for row in short_matches] == ([] if mode == "exact" else [[]])
+    assert search("7", category="8")[0]["matched_backup_lines"] == []
 
 
 def test_backup_hints_cover_only_unmet_conditions_per_record(edit_api):
@@ -391,12 +388,12 @@ def test_backup_hints_cover_only_unmet_conditions_per_record(edit_api):
     assert search_hits("3M552", text_length="long", additional_text_conditions=[serial_condition]) == expected_hits
     assert search_hits("102", text_length="8", additional_text_conditions=[long_condition]) == expected_hits
 
-    # 正式长文本包含完整备用编号时，只有模糊查询能由该长文本满足。
+    # 不限位数时正式长文本可以满足整个编号，限定 8 位时仍需备用编号。
     assert search_hits(serial_backup) == {
         "shared-prefix": [serial_backup],
         "other-prefix": [],
     }
-    assert search_hits(serial_backup, text_match_mode="exact") == {
+    assert search_hits(serial_backup, text_length="8") == {
         "shared-prefix": [serial_backup],
         "other-prefix": [serial_backup],
     }
@@ -442,12 +439,12 @@ def test_backup_lifetime_on_review_edit_and_delete(edit_api, pending, edit_text)
     with pytest.raises(CommitIntegrityConflictError):
         database.write_cycle_record(replace(cycle, backup_lines=()))
 
-    # 首次或再次保存人工文字后，精确与模糊查询均无法找到 OCR 备用字。
+    # 保存人工文字后，完整备用编号和备用长文本片段都退出检索。
     assert client.put(path, json={"reviewed_items": [make_item("8", "8888888D")]}).status_code == 200
-    for match_mode, term in [("exact", backups[1]), ("contains", "ACKUP")]:
+    for category, term in [("8", backups[1]), ("long", "ACKUP")]:
         params = {
             "text_query": term,
-            "text_match_mode": match_mode,
+            "text_length": category,
             "include_backup_text": True,
         }
         assert client.get("records", params=params).json()["data"]["total"] == 0

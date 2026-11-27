@@ -291,7 +291,7 @@ def test_old_month_review_edit_and_missing_evidence(installation):
         detail = client.get("records/session-1").json()["data"]["record"]
         assert detail["recognized_lines"] == list(old.recognized_lines) and detail["reviewed_lines"] == ["777"]
         assert detail["original_frequency_hz"] == 123.0 and detail["final_frequency_hz"] == 124.25
-        matches = client.get("records", params={"text_query": "777", "text_match_mode": "exact"}).json()["data"]
+        matches = client.get("records", params={"text_query": "777", "text_length": "3"}).json()["data"]
         assert [row["cycle_id"] for row in matches["records"]] == ["session-1"]
 
         # 路径按配置目录解析，待复核记录仍受缺图拦截。

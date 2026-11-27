@@ -55,7 +55,6 @@ def create_cycle_record_router() -> APIRouter:
         start_date: date | None = None,
         end_date: date | None = None,
         text_query: Annotated[str | None, Query(max_length=500)] = None,
-        text_match_mode: Literal["contains", "exact"] = "contains",
         text_length: Literal["long", "8", "3", "2"] | None = None,
         additional_text_conditions: Annotated[str | None, Query(max_length=10_000)] = None,
         include_backup_text: bool = False,
@@ -70,8 +69,7 @@ def create_cycle_record_router() -> APIRouter:
             page_size: 每页条数，上限 200。
             start_date: 本地开始日期。
             end_date: 本地结束日期。
-            text_query: 文字查询内容。
-            text_match_mode: 包含或精确匹配。
+            text_query: 在一行有效文字中查找的片段。
             text_length: long、8、3、2 表示业务类别。
             additional_text_conditions: JSON 格式的附加文字条件数组。
             include_backup_text: 同时匹配有效的 OCR 备用文字。
@@ -89,7 +87,6 @@ def create_cycle_record_router() -> APIRouter:
             start_date,
             end_date,
             text_query=text_query,
-            text_match_mode=text_match_mode,
             text_length=text_length,
             additional_text_conditions=additional_text_conditions,
             include_backup_text=include_backup_text,

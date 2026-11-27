@@ -50,23 +50,20 @@ def normalize_search_text(text: str, label: str) -> str | None:
     return validate_alphanumeric_text(cleaned_text, label)
 
 
-def find_backup_matches(record: dict, conditions: list[tuple[str | None, str]], match_mode: str) -> list[str]:
+def find_backup_matches(record: dict, conditions: list[tuple[str | None, str]]) -> list[str]:
     """找出满足本条记录剩余搜索条件的备用文字。
 
     Args:
         record: 已解析文字字段且有有效备用字的记录。
         conditions: 已标准化的类别和非空搜索词，类别为 None 时不限位数。
-        match_mode: exact 表示整行相等，contains 表示包含。
 
     Returns:
         按保存顺序列出各个剩余条件匹配到的备用文字。
     """
-    # 正式字和备用字按相同的类别和匹配方式核对。
+    # 在指定类别的正式字和备用字中查找相同片段。
     def matches_term(line: str, category: str | None, condition: tuple[str | None, str]) -> bool:
         term_category, term = condition
-        if term_category is not None and term_category != category:
-            return False
-        return line == term if match_mode == "exact" else term in line
+        return (term_category is None or term_category == category) and term in line
 
     # 有效备用字只需补足本条记录的 OCR 正式文字未满足的条件。
     unmet_conditions = [
@@ -258,7 +255,6 @@ class CycleRecordService:
         end_date: date | None = None,
         *,
         text_query: str | None = None,
-        text_match_mode: str = "contains",
         text_length: str | int | None = None,
         additional_text_conditions: str | list[dict] | None = None,
         include_backup_text: bool = False,
@@ -272,8 +268,7 @@ class CycleRecordService:
             page_size: 每页最多显示的记录数。
             start_date: 可选的本地开始日期。
             end_date: 可选的本地结束日期。
-            text_query: 查询文字，入口统一去除空白并转大写。
-            text_match_mode: contains 表示包含，exact 表示整行相等。
+            text_query: 要查找的文字片段，入口统一去除空白并转大写。
             text_length: long、8、3、2 表示业务类别，None 表示不限类别。
             additional_text_conditions: JSON 格式的附加文字条件数组。
             include_backup_text: 在检索范围中加入有效备用文字。
@@ -312,7 +307,7 @@ class CycleRecordService:
         if end_date == date.max:
             raise ValidationError("结束日期不能晚于 9999-12-30。")
 
-        # 将前端传入的精确长度转换为整数。
+        # 将固定位数类别转换为整数。
         if text_length in ("8", "3", "2"):
             text_length = int(text_length)
 
@@ -348,7 +343,6 @@ class CycleRecordService:
             start_finish_time=start_finish_time,
             end_finish_time=end_finish_time,
             text_query=text_query,
-            text_match_mode=text_match_mode,
             text_length=text_length,
             additional_text_conditions=additional_conditions,
             include_backup_text=include_backup_text,
@@ -369,7 +363,7 @@ class CycleRecordService:
             self.decode_record_fields(record)
             record["matched_backup_lines"] = []
             if include_backup_text and search_terms and record["backup_lines"]:
-                record["matched_backup_lines"] = find_backup_matches(record, search_terms, text_match_mode)
+                record["matched_backup_lines"] = find_backup_matches(record, search_terms)
 
         # 整理分页业务结果，总数超过上限时按上限计算总页数。
         total_pages = max(1, (total + page_size - 1) // page_size)

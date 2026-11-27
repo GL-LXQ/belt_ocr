@@ -44,7 +44,6 @@ export const emptyFilters = (): RecordFilters => ({
   start_date: '',
   end_date: '',
   text_query: '',
-  text_match_mode: 'contains',
   include_backup_text: false,
   text_length: '',
   additional_text_conditions: [],
@@ -214,20 +213,12 @@ export function useRecords(
       ...filledAdditionalConditions,
     ]
 
-    // 检查主条件和追加条件的文字位数。
-    const exactMatch = filters.value.text_match_mode === 'exact'
-    for (const condition of textConditions) {
-      const textLength = condition.text.length
-      if (!textLength || !condition.length) continue
-      if (condition.length === 'long') {
-        if (!exactMatch || textLength > 8) continue
-        filterNotice.value = '>8 位文字精确匹配时，文字长度必须大于 8 位。'
-      } else {
-        const requiredLength = Number(condition.length)
-        if (textLength <= requiredLength) continue
-        filterNotice.value = `${condition.length} 位类别的查询文字不能超过 ${condition.length} 个字符。`
+    // 检查固定位数的主条件和追加条件是否超过输入上限。
+    for (const { length, text } of textConditions) {
+      if (length && length !== 'long' && text.length > Number(length)) {
+        filterNotice.value = `${length} 位类别的查询文字不能超过 ${length} 个字符。`
+        return
       }
-      return
     }
 
     // 应用有效条件，并从第一页读取查询结果。

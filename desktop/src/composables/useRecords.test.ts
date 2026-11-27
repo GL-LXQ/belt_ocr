@@ -56,14 +56,13 @@ afterEach(() => {
 })
 
 describe('历史组合查询参数', () => {
-  it.each(['contains', 'exact'])(
-    '以 %s 提交全部条件，草稿编辑不影响翻页、刷新和重新激活',
-    async (mode) => {
+  it.each(['1234567A', '345'])(
+    '提交编号 %s 和追加条件，草稿编辑不影响翻页、刷新和重新激活',
+    async (textQuery) => {
       // 同时提交主文字、追加条件及原有筛选。
       records.filters.value = {
-        text_query: '1234567A',
+        text_query: textQuery,
         text_length: '8',
-        text_match_mode: mode,
         include_backup_text: true,
         additional_text_conditions: [
           { length: '3', text: '832' },
@@ -77,9 +76,8 @@ describe('历史组合查询参数', () => {
       await records.search()
       const submitted = requests.at(-1)!.searchParams
       expect(Object.fromEntries(submitted)).toEqual({
-        text_query: '1234567A',
+        text_query: textQuery,
         text_length: '8',
-        text_match_mode: mode,
         include_backup_text: 'true',
         additional_text_conditions: JSON.stringify([
           { length: '3', text: '832' },
@@ -122,7 +120,6 @@ describe('历史组合查询参数', () => {
       await flushPromises()
       expect(Object.fromEntries(requests.at(-1)!.searchParams)).toEqual({
         ...createRecentDateRange(7),
-        text_match_mode: 'contains',
         page: '1',
         page_size: '20',
       })
@@ -131,28 +128,23 @@ describe('历史组合查询参数', () => {
   )
 
   it.each([
-    ['8', '123456789', 'exact'],
-    ['8', '123456789', 'contains'],
-    ['3', '1234', 'exact'],
-    ['3', '1234', 'contains'],
-    ['2', '123', 'exact'],
-    ['2', '123', 'contains'],
-    ['long', '12345678', 'exact'],
-  ] as const)('阻止 %s 位的 %s 使用 %s 查询，保留草稿和结果', async (length, text, mode) => {
+    ['8', '123456789'],
+    ['3', '1234'],
+    ['2', '123'],
+  ] as const)('阻止 %s 位的超长查询 %s，保留草稿和结果', async (length, text) => {
     const previousData = records.data.value
     const previousApplied = records.applied.value
     const requestCount = requests.length
 
     // 主文字与追加文字执行相同的位数检查。
     for (const additional of [false, true]) {
-      records.filters.value.text_match_mode = mode
       records.filters.value.text_length = additional ? '' : length
       records.filters.value.text_query = additional ? '' : text
       records.filters.value.additional_text_conditions = additional ? [{ length, text }] : []
       const draft = JSON.stringify(records.filters.value)
       await records.search()
       expect(requests).toHaveLength(requestCount)
-      expect(records.filterNotice.value).not.toBe('')
+      expect(records.filterNotice.value).toBe(`${length} 位类别的查询文字不能超过 ${length} 个字符。`)
       expect(JSON.stringify(records.filters.value)).toBe(draft)
       expect(records.data.value).toBe(previousData)
       expect(records.applied.value).toBe(previousApplied)
@@ -160,16 +152,16 @@ describe('历史组合查询参数', () => {
   })
 
   it.each([
-    ['8', '292621', 'exact'],
-    ['3', '12', 'exact'],
-    ['2', '0', 'exact'],
-    ['8', '12345678', 'exact'],
-    ['3', '832', 'exact'],
-    ['2', 'aB', 'exact'],
-    ['long', 'BATCH2026', 'exact'],
-    ['long', 'AB', 'contains'],
-  ] as const)('接受 %s 位的 %s 使用 %s 查询', async (length, text, mode) => {
-    records.filters.value.text_match_mode = mode
+    ['8', '292621'],
+    ['3', '12'],
+    ['2', '0'],
+    ['8', '12345678'],
+    ['3', '832'],
+    ['2', 'aB'],
+    ['long', 'BATCH2026'],
+    ['long', '20261016'],
+    ['long', 'A'],
+  ] as const)('接受 %s 位类别的查询文字 %s', async (length, text) => {
     records.filters.value.additional_text_conditions = [{ length, text }]
     await records.search()
     expect(records.filterNotice.value).toBe('')
@@ -177,7 +169,7 @@ describe('历史组合查询参数', () => {
       { length, text },
     ])
 
-    // 主筛选同样允许按类别精确查找短文字。
+    // 主筛选同样允许按类别查询片段。
     records.filters.value.additional_text_conditions = []
     records.filters.value.text_length = length
     records.filters.value.text_query = text
@@ -212,15 +204,13 @@ describe('历史组合查询参数', () => {
     records.data.value = { records: [], total: 0, total_pages: 1, page: 1, page_size: 20 }
     expect(records.canSearchAllDates.value).toBe(false)
 
-    // 精确匹配 >8 位按去空白后的实际字符数拦截。
-    const requestCount = requests.length
-    records.filters.value.text_match_mode = 'exact'
+    // 长文本类别可提交去掉空白后的短片段。
     records.filters.value.text_length = 'long'
     records.filters.value.text_query = 'A B C D E'
     records.filters.value.additional_text_conditions = []
     await records.search()
-    expect(requests).toHaveLength(requestCount)
-    expect(records.filterNotice.value).toBe('>8 位文字精确匹配时，文字长度必须大于 8 位。')
+    expect(records.filterNotice.value).toBe('')
+    expect(requests.at(-1)!.searchParams.get('text_query')).toBe('ABCDE')
   })
 
   it.each(['4226152-E', ' 4226152-E ', '2449/8/', '中文', '😀AB'])(
@@ -270,7 +260,7 @@ describe('历史组合查询参数', () => {
     records.filters.value.text_query = 'DRAFT'
     await records.searchAllDates()
     expect(Object.fromEntries(requests.at(-1)!.searchParams)).toEqual({
-      text_match_mode: 'contains', text_length: '8', machine_id: '2',
+      text_length: '8', machine_id: '2',
       additional_text_conditions: JSON.stringify([{ length: '3', text: '832' }]),
       page: '1', page_size: '20',
     })
@@ -301,7 +291,6 @@ describe('历史组合查询参数', () => {
     await records.search()
     expect(Object.fromEntries(requests.at(-1)!.searchParams)).toEqual({
       ...createRecentDateRange(7),
-      text_match_mode: 'contains',
       text_length: '8',
       page: '1',
       page_size: '20',

@@ -20,6 +20,7 @@ from scripts.generate_ocr_history_data import (
 )
 from src.repo.cycle_record_repo import CycleRecordRepo
 from src.database import initialize_database_schema
+from src.service.cycle_record_service import CycleRecordService
 
 
 def test_fixed_records_keep_original_and_reviewed_texts(tmp_path: Path) -> None:
@@ -79,19 +80,19 @@ def test_manifest_lists_fixed_queries_and_page_slices(tmp_path: Path) -> None:
     query_cases = {case["name"]: case for case in manifest["query_cases"]}
 
     assert manifest["record_count"] == 410
-    assert query_cases["fixed_exact_8_3_long"]["expected_cycle_ids"] == [
+    assert query_cases["fixed_8_3_long"]["expected_cycle_ids"] == [
         "T07",
         "T06",
         "T01",
     ]
-    assert query_cases["fixed_exact_8_3_long_and_2"]["expected_cycle_ids"] == [
+    assert query_cases["fixed_8_3_long_and_2"]["expected_cycle_ids"] == [
         "T07",
         "T01",
     ]
     assert query_cases["fixed_contains_8_832_and_3_832"]["expected_cycle_ids"] == []
     assert query_cases["fixed_batch_20261017_and_3_832"]["expected_cycle_ids"] == ["T05"]
-    assert query_cases["page_exact_combination"]["expected_total"] == 45
-    assert len(query_cases["page_exact_combination"]["expected_pages"]) == 3
+    assert query_cases["page_combination"]["expected_total"] == 45
+    assert len(query_cases["page_combination"]["expected_pages"]) == 3
 
 
 def test_generate_fixture_writes_queryable_database(tmp_path: Path) -> None:
@@ -112,24 +113,15 @@ def test_generate_fixture_writes_queryable_database(tmp_path: Path) -> None:
         "text": "2926214C",
     }
 
-    # 固定记录的人工文字按类别参与跨月组合查询。
-    fixed = repository.get_record_page(
-        text_query="2926214C",
-        text_match_mode="exact",
-        text_length="8",
-        additional_text_conditions=[("3", "832"), ("long", "BATCH20261016")],
-    )
-    assert [record["cycle_id"] for record in fixed["records"]] == ["T07", "T06", "T01"]
-
-    page = repository.get_record_page(
-        text_query="6868214C",
-        text_match_mode="exact",
-        text_length="8",
-        additional_text_conditions=[("3", "731"), ("long", "BATCHPAGE20261016")],
-        limit=20,
-    )
-    assert page["total"] == 45
-    assert len(page["records"]) == 20
+    # 直接用生成清单中的条件查询，逐页核对记录顺序和总数。
+    manifest = json.loads(Path(result["manifest_path"]).read_text(encoding="utf-8"))
+    service = CycleRecordService(repository)
+    for case in manifest["query_cases"]:
+        expected_pages = case["expected_pages"] if "expected_pages" in case else [case["expected_cycle_ids"]]
+        for number, expected_ids in enumerate(expected_pages, start=1):
+            page = service.list_records(**case["conditions"], page=number, page_size=20)
+            assert [row["cycle_id"] for row in page["records"]] == expected_ids, case["name"]
+            assert page["total"] == case.get("expected_total", len(expected_ids)), case["name"]
 
     clean_history_fixture(output_root)
     assert not output_root.exists()
