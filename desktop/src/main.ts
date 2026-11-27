@@ -4,7 +4,6 @@ import ElementPlus from 'element-plus'
 import chineseLocale from 'element-plus/es/locale/lang/zh-cn'
 import 'element-plus/dist/index.css'
 import App from './App.vue'
-import RealtimeView from './views/RealtimeView.vue'
 import HistoryView from './views/HistoryView.vue'
 import AbnormalView from './views/AbnormalView.vue'
 import MachinesView from './views/MachinesView.vue'
@@ -17,15 +16,11 @@ const router = createRouter({
   history: createWebHashHistory(),
   routes: [
     { path: '/', redirect: '/overview' },
+    { path: '/realtime', redirect: '/overview' },
     {
       path: '/overview',
       component: () => import('./views/OverviewView.vue'),
       meta: { title: '数据总览', eyebrow: 'DETECTION OVERVIEW' },
-    },
-    {
-      path: '/realtime',
-      component: RealtimeView,
-      meta: { title: '实时监测', eyebrow: 'LIVE OPERATIONS' },
     },
     {
       path: '/history',

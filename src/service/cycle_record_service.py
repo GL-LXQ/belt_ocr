@@ -472,8 +472,9 @@ class CycleRecordService:
             datetime.combine(start, time.min).astimezone(timezone.utc),
         )
         instant = local_now.astimezone(timezone.utc)
+        today_start = datetime.combine(today, time.min).astimezone(timezone.utc).isoformat()
         machines = MachineRepo(self.cycle_record_repo.database_path).list_overview_machines()
-        rows, latest = self.cycle_record_repo.read_overview_records(
+        rows, latest, today_pending_review_count = self.cycle_record_repo.read_overview_records(
             [str(machine["machine_id"]) for machine in machines],
             datetime.combine(previous, time.min).astimezone(timezone.utc).isoformat(),
             (instant + tick).isoformat(),
@@ -481,6 +482,7 @@ class CycleRecordService:
             (instant - timedelta(minutes=10)).isoformat(),
             (instant - timedelta(hours=1)).isoformat(),
             hourly=period == "today",
+            today_start_time=today_start,
         )
 
         # 所有工位共享时间轴。已历经的空桶为零，尚未到达的本期桶为空。
@@ -544,6 +546,7 @@ class CycleRecordService:
             "current_buckets": current_buckets,
             "previous_buckets": previous_buckets,
             "current_index": current_index,
+            "today_pending_review_count": today_pending_review_count,
             "slots": slots,
             "line": line,
         }

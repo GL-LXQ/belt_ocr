@@ -27,11 +27,11 @@ def add_machine(service, name="一号机", enabled=True):
     return MachineRepo(service.cycle_record_repo.database_path).insert(name, "CAM" + name, "HZ" + name, enabled)
 
 
-def add_record(service, machine_id, cycle_id, local_time, hz=None):
+def add_record(service, machine_id, cycle_id, local_time, hz=None, *, needs_review=False, review_reason=None):
     repo = service.cycle_record_repo
     instant = datetime.fromisoformat(local_time).astimezone(timezone.utc).isoformat()
     record = CycleRecord(str(machine_id), cycle_id, instant, instant, ("1234567A", "02"), hz, (),
-                         repo.database_path.parent, False, None)
+                         repo.database_path.parent, needs_review, review_reason)
     path = repo.ensure_month_database(instant)
     with repo.open_month_database(path) as connection, connection:
         repo.insert_or_verify_record(connection, cycle_id, repo.serialize_record_values(record))
@@ -206,3 +206,47 @@ def test_overview_api_validates_period_and_preserves_month_version_check(service
     with sqlite3.connect(repo.month_directory / "2000-01.sqlite3") as connection:
         connection.execute("PRAGMA user_version = 2")
     assert client.get("/api/v1/overview").status_code == 409
+
+
+def test_overview_latest_record_includes_review_fields_and_today_pending_count(service):
+    import json
+
+    machine_a = add_machine(service, "一号机")
+    machine_b = add_machine(service, "二号机")
+    machine_c = add_machine(service, "三号机")
+
+    # 昨日待复核不计入今日待复核，今日待复核计入，已复核不计入。
+    add_record(service, machine_a, "yesterday-pending", "2026-04-01T23:50", needs_review=True, review_reason="缺少频率")
+    add_record(service, machine_a, "today-reviewed", "2026-04-02T09:00", hz=118.5, needs_review=True, review_reason="缺少 8位")
+    add_record(service, machine_b, "today-pending", "2026-04-02T10:00", hz=None, needs_review=True, review_reason="缺少频率")
+    add_record(service, machine_c, "today-cleared", "2026-04-02T11:00", hz=120.0, needs_review=False)
+
+    repo = service.cycle_record_repo
+    reviewed_payload = json.dumps([
+        {"category": "long", "text": "REVISED-MODEL"},
+        {"category": "8", "text": "8765432B"},
+        {"category": "3", "text": "321"},
+        {"category": "2", "text": "99"},
+    ], ensure_ascii=False)
+    assert repo.complete_review("today-reviewed", "2026-04-02T01:30:00+00:00", reviewed_payload, "[]")
+    assert repo.update_record("today-cleared", reviewed_lines="[]")
+
+    summary = service.get_overview_summary("week", datetime(2026, 4, 2, 12, 0))
+    assert summary["today_pending_review_count"] == 1
+
+    latest_a = summary["slots"][0]["latest_record"]
+    assert latest_a["reviewed_lines"] == ["REVISED-MODEL", "8765432B", "321", "99"]
+    assert latest_a["reviewed_items"][0] == {"category": "long", "text": "REVISED-MODEL"}
+    assert latest_a["needs_review"] is True
+    assert latest_a["reviewed_at"] == "2026-04-02T01:30:00+00:00"
+
+    latest_b = summary["slots"][1]["latest_record"]
+    assert latest_b["reviewed_lines"] is None
+    assert latest_b["reviewed_items"] is None
+    assert latest_b["needs_review"] is True
+    assert latest_b["reviewed_at"] is None
+
+    latest_c = summary["slots"][2]["latest_record"]
+    assert latest_c["reviewed_lines"] == []
+    assert latest_c["reviewed_items"] == []
+    assert latest_c["needs_review"] is False

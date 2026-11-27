@@ -5,7 +5,6 @@ import { nextTick } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import App from './App.vue'
-import RealtimeView from './views/RealtimeView.vue'
 import HistoryView from './views/HistoryView.vue'
 import AbnormalView from './views/AbnormalView.vue'
 import MachinesView from './views/MachinesView.vue'
@@ -49,11 +48,6 @@ const routes = [
     path: '/overview',
     component: OverviewView,
     meta: { title: '数据总览', eyebrow: 'DETECTION OVERVIEW' },
-  },
-  {
-    path: '/realtime',
-    component: RealtimeView,
-    meta: { title: '实时监测', eyebrow: 'LIVE OPERATIONS' },
   },
   {
     path: '/history',
@@ -104,7 +98,11 @@ let fetchMock: ReturnType<typeof vi.fn>
 async function mountApp(path = '/') {
   const router = createRouter({
     history: createMemoryHistory(),
-    routes: [{ path: '/', redirect: '/overview' }, ...routes],
+    routes: [
+      { path: '/', redirect: '/overview' },
+      { path: '/realtime', redirect: '/overview' },
+      ...routes,
+    ],
   })
   await router.push(path)
   await router.isReady()
@@ -219,7 +217,7 @@ afterEach(() => {
 })
 
 describe('共享页面标题和导航', () => {
-  it('公共内容区保留统一间距，浅色单顶栏固定 48px，实时页将剩余高度交给内部滚动', () => {
+  it('公共内容区保留统一间距，浅色单顶栏固定 48px，总览页占满下方视口', () => {
     const stylesheet = readFileSync(resolve(process.cwd(), 'src/style.css'), 'utf8')
     const appSource = readFileSync(resolve(process.cwd(), 'src/App.vue'), 'utf8')
     expect(stylesheet).toContain('padding: 18px 24px 24px')
@@ -228,7 +226,7 @@ describe('共享页面标题和导航', () => {
     expect(stylesheet).toContain('height: 48px')
     expect(stylesheet).toContain('.page-heading')
     expect(appSource).toContain('<ElMain id="main-content"')
-    expect(appSource).toContain('.realtime-workspace .main-content')
+    expect(appSource).toContain('.overview-workspace .main-content')
   })
 
   it.each(routes)('$path 只显示一个页面主标题，不渲染路由中的 eyebrow 文字', async (route) => {
@@ -243,7 +241,7 @@ describe('共享页面标题和导航', () => {
     const gpuMemory = wrapper.find('.gpu-memory-status')
     expect(gpuMemory.exists()).toBe(true)
     expect(wrapper.find('.disk-status').exists()).toBe(true)
-    if (route.path === '/realtime') {
+    if (route.path === '/overview') {
       expect(gpuMemory.text()).toContain('4.8 / 8 GB')
       expect(wrapper.find('.gpu-memory-demo').exists()).toBe(false)
       expect(
@@ -259,19 +257,28 @@ describe('共享页面标题和导航', () => {
     expect(wrapper.text()).not.toContain(route.meta.eyebrow)
   })
 
+  it('访问旧路径 /realtime 自动重定向到 /overview，导航共 6 项不含实时监测', async () => {
+    const { wrapper, router } = await mountApp('/realtime')
+    expect(router.currentRoute.value.path).toBe('/overview')
+    expect(wrapper.findComponent(OverviewView).exists()).toBe(true)
+    const navLabels = wrapper.findAll('.topbar-nav-btn').map((item) => item.text())
+    expect(navLabels).toHaveLength(6)
+    expect(navLabels).not.toContain('实时监测')
+  })
+
   it('GPU 和磁盘状态组件在页面切换时保持显示', async () => {
     const { wrapper, router } = await mountApp('/overview')
     expect(wrapper.find('.gpu-memory-status').exists()).toBe(true)
     expect(wrapper.find('.disk-status').exists()).toBe(true)
 
-    await router.push('/realtime')
+    await router.push('/history')
     await flushPromises()
     expect(wrapper.find('.gpu-memory-status').exists()).toBe(true)
     expect(wrapper.find('.disk-status').exists()).toBe(true)
     expect(wrapper.find('.monitoring-status').exists()).toBe(true)
     expect(wrapper.find('.connection-status').exists()).toBe(true)
 
-    await router.push('/history')
+    await router.push('/machines')
     await flushPromises()
     expect(wrapper.find('.gpu-memory-status').exists()).toBe(true)
     expect(wrapper.find('.disk-status').exists()).toBe(true)
@@ -341,7 +348,7 @@ describe('共享页面标题和导航', () => {
     expect(wrapper.findComponent(MachinesView).exists()).toBe(false)
     const source = readFileSync(resolve(process.cwd(), 'src/App.vue'), 'utf8')
     expect(source).toContain(
-      '<RouteViewport :route-key="route.path" :live="route.path === \'/realtime\'">',
+      '<RouteViewport :route-key="route.path" :live="route.path === \'/overview\'">',
     )
     expect(source).not.toContain('mode="out-in"')
     expect(source).not.toContain('.page-leave-active')
@@ -414,8 +421,8 @@ describe('共享页面标题和导航', () => {
 })
 
 describe('GPU 显存实时刷新', () => {
-  it('进入实时页后立即读取真实显存数据', async () => {
-    const { wrapper } = await mountApp('/realtime')
+  it('进入总览页后立即读取真实显存数据', async () => {
+    const { wrapper } = await mountApp('/overview')
     const gpuRequests = fetchMock.mock.calls.filter(([url]) =>
       String(url).endsWith('/system/gpu-memory'),
     )
@@ -428,7 +435,7 @@ describe('GPU 显存实时刷新', () => {
 
   it('每次请求完成后约一秒刷新下一次显存数据', async () => {
     vi.useFakeTimers()
-    const { wrapper } = await mountApp('/realtime')
+    const { wrapper } = await mountApp('/overview')
     expect(
       fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
     ).toHaveLength(1)
@@ -446,7 +453,7 @@ describe('GPU 显存实时刷新', () => {
 
   it('GPU 不可用或接口失败时清除显存数据且不影响监测状态', async () => {
     vi.useFakeTimers()
-    const { wrapper, router } = await mountApp('/realtime')
+    const { wrapper, router } = await mountApp('/overview')
     expect(wrapper.get('.gpu-memory-status').text()).toContain('4.8 / 8 GB')
 
     gpuMemoryFailure = true
@@ -460,14 +467,14 @@ describe('GPU 显存实时刷新', () => {
     gpuMemoryFailure = false
     gpuMemory = { available: false, used_gb: null, total_gb: null, peak_gb: null }
     await flushPromises()
-    await router.push('/realtime')
+    await router.push('/overview')
     await flushPromises()
     expect(wrapper.get('.gpu-memory-status .status-value').text()).toBe('--')
   })
 
   it('切换页面后继续轮询且不重复创建任务', async () => {
     vi.useFakeTimers()
-    const { wrapper, router } = await mountApp('/realtime')
+    const { wrapper, router } = await mountApp('/overview')
     const initialCount = fetchMock.mock.calls.filter(([url]) =>
       String(url).endsWith('/system/gpu-memory'),
     ).length
@@ -480,7 +487,7 @@ describe('GPU 显存实时刷新', () => {
     ).toHaveLength(initialCount + 2)
     expect(wrapper.find('.gpu-memory-status').exists()).toBe(true)
 
-    await router.push('/realtime')
+    await router.push('/overview')
     await flushPromises()
     expect(
       fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
@@ -489,7 +496,7 @@ describe('GPU 显存实时刷新', () => {
 
   it('连接断开时停止并清空，连接恢复后重新读取', async () => {
     vi.useFakeTimers()
-    const { wrapper } = await mountApp('/realtime')
+    const { wrapper } = await mountApp('/overview')
     connection.value = 'reconnecting'
     await nextTick()
     expect(wrapper.get('.gpu-memory-status .status-value').text()).toBe('--')
@@ -515,7 +522,7 @@ describe('GPU 显存实时刷新', () => {
       new Promise<Response>((resolve) => {
         resolveGpuRequest = resolve
       })
-    const { wrapper } = await mountApp('/realtime')
+    const { wrapper } = await mountApp('/overview')
     await flushPromises()
     expect(
       fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/system/gpu-memory')),
@@ -543,7 +550,7 @@ describe('GPU 显存实时刷新', () => {
   it('组件卸载时取消未完成请求并清理定时任务', async () => {
     vi.useFakeTimers()
     gpuMemoryRequestHandler = () => new Promise<Response>(() => {})
-    const { wrapper } = await mountApp('/realtime')
+    const { wrapper } = await mountApp('/overview')
     await flushPromises()
     expect(gpuMemoryRequestSignal?.aborted).toBe(false)
 
@@ -605,29 +612,29 @@ describe('共享外壳连接生命周期', () => {
     expect(connectRuntime).not.toHaveBeenCalled()
   })
 
-  it('实时页连接前后保留同一顶栏与公共内容容器', async () => {
+  it('总览页连接前后保留同一顶栏与公共内容容器', async () => {
     backendStatus = { phase: 'failed', message: '本地服务尚未启动', retryAllowed: true }
-    const { wrapper } = await mountApp('/realtime')
+    const { wrapper } = await mountApp('/overview')
     const topbar = wrapper.get('.app-topbar').element
     const content = wrapper.get('main.main-content').element
-    expect(wrapper.get('h1').text()).toBe('实时监测')
-    expect(wrapper.find('.realtime-workspace').exists()).toBe(false)
+    expect(wrapper.get('h1').text()).toBe('数据总览')
+    expect(wrapper.find('.overview-workspace').exists()).toBe(false)
 
-    // 连接成功开启实时全宽高度布局，保留单顶栏和公共内容容器。
+    // 连接成功开启总览全视口布局，保留单顶栏和公共内容容器。
     await wrapper.get('.startup-panel button').trigger('click')
     await flushPromises()
-    expect(wrapper.findComponent(RealtimeView).exists()).toBe(true)
-    expect(wrapper.find('.realtime-workspace').exists()).toBe(true)
+    expect(wrapper.findComponent(OverviewView).exists()).toBe(true)
+    expect(wrapper.find('.overview-workspace').exists()).toBe(true)
     expect(wrapper.get('.app-topbar').element).toBe(topbar)
     expect(wrapper.get('main.main-content').element).toBe(content)
-    expect(wrapper.get('h1').text()).toBe('实时监测')
+    expect(wrapper.get('h1').text()).toBe('数据总览')
 
     // 后端退出时恢复连接面板，顶栏和内容容器仍使用原有公共结构。
     publishBackendStatus({
       payload: { phase: 'failed', message: '后端已退出', retryAllowed: true },
     })
     await flushPromises()
-    expect(wrapper.find('.realtime-workspace').exists()).toBe(false)
+    expect(wrapper.find('.overview-workspace').exists()).toBe(false)
     expect(wrapper.get('.app-topbar').element).toBe(topbar)
     expect(wrapper.get('main.main-content').element).toBe(content)
     expect(wrapper.findAll('h1')).toHaveLength(1)
@@ -1088,4 +1095,125 @@ it('旧初始化尚未结束时允许重试，新连接不被旧错误覆盖', a
   expect(wrapper.find('.startup-panel').exists()).toBe(false)
   expect(wrapper.findComponent(MachinesView).exists()).toBe(true)
   expect(connectRuntime).toHaveBeenCalledTimes(1)
+})
+
+describe('全站顶栏启停监测与统一告警条', () => {
+  it('顶栏支持直接启动与二次确认停止监测，请求期间防重且不覆盖较新快照', async () => {
+    let finishStart!: (response: Response) => void
+    let finishStop!: (response: Response) => void
+    const defaultFetch = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation(async (input: string, options?: RequestInit) => {
+      const url = new URL(input, 'http://127.0.0.1:8765')
+      if (url.pathname === '/api/v1/monitoring/start') {
+        return new Promise<Response>((resolve) => {
+          finishStart = resolve
+        })
+      }
+      if (url.pathname === '/api/v1/monitoring/stop') {
+        return new Promise<Response>((resolve) => {
+          finishStop = resolve
+        })
+      }
+      return defaultFetch(input, options)
+    })
+
+    const { wrapper } = await mountApp('/machines')
+    const startBtn = () => wrapper.get('.monitoring-action-btn')
+    expect(startBtn().text()).toContain('启动监测')
+
+    // 连续点击只发一次启动请求，按钮切换为正在启动。
+    await startBtn().trigger('click')
+    await startBtn().trigger('click')
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/monitoring/start')),
+    ).toHaveLength(1)
+    expect(startBtn().text()).toContain('正在启动')
+    expect(startBtn().attributes('aria-busy')).toBe('true')
+
+    // SSE 推送更高序号快照后，旧接口响应不得倒退覆盖。
+    applySnapshot({ ...snapshot, sequence: 5, status: 'running', running: true })
+    await nextTick()
+    finishStart(
+      new Response(
+        JSON.stringify({
+          success: true,
+          data: { ...snapshot, sequence: 2, status: 'starting', running: true },
+          message: '',
+        }),
+      ),
+    )
+    await flushPromises()
+    expect(runtime.value?.sequence).toBe(5)
+    expect(startBtn().text()).toContain('停止监测')
+
+    // 点击停止先弹二次确认，点继续监测不发请求；确认后才提交停止。
+    await startBtn().trigger('click')
+    await nextTick()
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/monitoring/stop')),
+    ).toHaveLength(0)
+    const body = new DOMWrapper(document.body)
+    const cancelBtn = body
+      .findAll('.el-dialog button')
+      .find((button) => button.text() === '继续监测')!
+    await cancelBtn.trigger('click')
+    await flushPromises()
+    expect(document.querySelector('.el-dialog')).toBeNull()
+
+    await startBtn().trigger('click')
+    await nextTick()
+    const confirmBtn = body
+      .findAll('.el-dialog button')
+      .find((button) => button.text() === '停止监测')!
+    await confirmBtn.trigger('click')
+    await nextTick()
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/monitoring/stop')),
+    ).toHaveLength(1)
+    expect(startBtn().text()).toContain('正在停止')
+
+    finishStop(
+      new Response(
+        JSON.stringify({
+          success: true,
+          data: { ...snapshot, sequence: 6, status: 'stopped', running: false },
+          message: '',
+        }),
+      ),
+    )
+    await flushPromises()
+    expect(startBtn().text()).toContain('启动监测')
+  })
+
+  it('普通页与总览页统一展示 IO 断线、实时断连、监测故障与单机运行警告且不重复渲染', async () => {
+    snapshot = {
+      ...snapshot,
+      status: 'failed',
+      running: false,
+      io_status: 'disconnected',
+      failure: 'OCR 引擎异常',
+      failure_summary: 'OCR 识别超时',
+      machines: [createWarningMachine('1', '一号机', 1)],
+    }
+    const { wrapper, router } = await mountApp('/machines')
+    expect(wrapper.findAll('.system-alert-stack')).toHaveLength(1)
+    expect(wrapper.text()).toContain('IO 通信中断，正在重连')
+    expect(wrapper.text()).toContain('监测故障：OCR 识别超时')
+    expect(wrapper.text()).toContain('一号机：后台处理积压，本次启动未采集，请暂停换带')
+
+    // 切到总览页后只由总览暗棚顶部渲染一份告警（保障原生全屏与 warRoom 可见）。
+    connection.value = 'reconnecting'
+    await router.push('/overview')
+    await flushPromises()
+    expect(wrapper.findAll('.system-alert-stack')).toHaveLength(1)
+    expect(wrapper.get('.overview-stage .system-alert-stack').text()).toContain(
+      'IO 通信中断，正在重连',
+    )
+    expect(wrapper.get('.overview-stage .system-alert-stack').text()).toContain(
+      '实时连接中断，当前为最后一次同步状态',
+    )
+    expect(wrapper.get('.overview-stage .system-alert-stack').text()).toContain(
+      '一号机：后台处理积压，本次启动未采集，请暂停换带',
+    )
+  })
 })

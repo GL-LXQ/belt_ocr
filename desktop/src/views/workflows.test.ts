@@ -9,6 +9,7 @@ import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-uti
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import { configureApi } from '../lib/api'
 import { formatDate } from '../lib/format'
+import { overviewFixture } from '../testOverview'
 import {
   connection,
   runtime,
@@ -20,9 +21,7 @@ import HistoryView from './HistoryView.vue'
 import MachinesView from './MachinesView.vue'
 import ConfigurationView from './ConfigurationView.vue'
 import AbnormalView from './AbnormalView.vue'
-import RealtimeView from './RealtimeView.vue'
-import BeltViewportCanvas from '../components/BeltViewportCanvas.vue'
-import FrequencyInstrumentCanvas from '../components/FrequencyInstrumentCanvas.vue'
+import OverviewView from './OverviewView.vue'
 import DateRangeFilter from '../components/DateRangeFilter.vue'
 import RecordFilters from '../components/RecordFilters.vue'
 
@@ -1338,7 +1337,7 @@ async function mountMonitoringRouter(location: string) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
-      { path: '/', component: RealtimeView },
+      { path: '/', component: OverviewView },
       { path: '/abnormal', component: AbnormalView },
     ],
   })
@@ -1356,6 +1355,19 @@ async function mountMonitoringRouter(location: string) {
 describe('异常页面工作流', () => {
   beforeEach(() => {
     respond = (url) => {
+      if (url.pathname === '/api/v1/overview') {
+        const data = overviewFixture('today')
+        data.slots[0]!.machine_id = 1
+        data.slots[0]!.machine_name = '一号机'
+        data.slots[0]!.enabled = true
+        data.slots[1]!.machine_id = 2
+        data.slots[1]!.machine_name = '二号机'
+        data.slots[1]!.enabled = true
+        data.slots[2]!.machine_id = 3
+        data.slots[2]!.machine_name = '停用机器'
+        data.slots[2]!.enabled = false
+        return createResponse(data)
+      }
       if (url.pathname === '/api/v1/machines')
         return createResponse({
           machines: [machine, { ...machine, id: 2, machine_name: '二号机' }],
@@ -1400,7 +1412,7 @@ describe('异常页面工作流', () => {
     expect(listRequests()).toHaveLength(beforeLeave)
 
     // 从故障入口进入未缓存选项中的机器，只执行一次查询。
-    await wrapper.get('.fault-mask button').trigger('click')
+    await wrapper.get('[data-testid="machine-fault-link"]').trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.query.machine_id).toBe('2')
     expect(listRequests()).toHaveLength(beforeLeave + 1)
@@ -1432,7 +1444,7 @@ describe('异常页面工作流', () => {
     const beforeReturn = listRequests().length
     await router.push('/')
     await flushPromises()
-    await wrapper.get('.fault-mask button').trigger('click')
+    await wrapper.get('[data-testid="machine-fault-link"]').trigger('click')
     await flushPromises()
     expect(listRequests()).toHaveLength(beforeReturn + 1)
     expect(listRequests().at(-1)!.url.searchParams.get('machine_id')).toBe('2')
@@ -1824,562 +1836,3 @@ function createLayoutSnapshot(): Snapshot {
     ],
   }
 }
-
-describe('实时页面排版与刷新', () => {
-  it('相机明确连接失败时显示相机故障遮罩并沿用机器筛选', async () => {
-    const snapshot = createLayoutSnapshot()
-    snapshot.machines[0]!.camera_state = '连接中'
-    snapshot.machines[1]!.camera_state = '连接失败'
-    snapshot.machines[1]!.failure_reason = ''
-    runtime.value = snapshot
-    respond = (url) =>
-      url.pathname === '/api/v1/records'
-        ? createResponse({ records: [], page: 1, page_size: 18, total: 0, total_pages: 1 })
-        : createResponse({ recognition_count: 0, pending_review_count: 0 })
-    const router = createRouter({
-      history: createMemoryHistory(),
-      routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }],
-    })
-    await router.push('/')
-    const wrapper = mountPage(RealtimeView, router)
-    await flushPromises()
-
-    const cards = wrapper.findAll('.pod-shell')
-    expect(cards).toHaveLength(2)
-    expect(cards[0]!.find('.fault-mask').exists()).toBe(false)
-    expect(cards[1]!.attributes('data-state')).toBe('fault')
-    expect(cards[1]!.get('.fault-mask .fault-tag').text()).toBe('相机连接失败')
-    expect(wrapper.get('[data-testid="device-count"]').text()).toContain('2')
-    expect(wrapper.get('[data-testid="device-count"]').text()).toContain('0')
-    expect(wrapper.get('[data-testid="fault-count"]').text()).toContain('1')
-
-    await cards[1]!.get('.fault-mask button').trigger('click')
-    await flushPromises()
-    expect(router.currentRoute.value.path).toBe('/abnormal')
-    expect(router.currentRoute.value.query).toEqual({ machine_id: '2' })
-
-    // 新快照中的相机恢复连接后清除卡片故障提示。
-    runtime.value = {
-      ...snapshot,
-      machines: snapshot.machines.map((machine) => ({
-        ...machine,
-        camera_state: '相机已连接',
-        failure_reason: '',
-      })),
-    }
-    await nextTick()
-    expect(wrapper.find('.fault-mask').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="device-count"]').text()).toContain('启用 2 · 相机 2')
-    expect(wrapper.find('[data-testid="fault-count"]').exists()).toBe(false)
-  })
-
-  it.each([
-    ['连接中', 'starting'],
-    ['未检测', 'stopped'],
-    ['未连接', 'stopped'],
-    ['相机故障', 'running'],
-  ] as const)('相机状态为%s且无故障原因时不显示故障遮罩', async (cameraState, runtimeStatus) => {
-    const snapshot = createLayoutSnapshot()
-    runtime.value = {
-      ...snapshot,
-      status: runtimeStatus,
-      machines: snapshot.machines.map((machine) => ({
-        ...machine,
-        camera_state: cameraState,
-        failure_reason: '',
-      })),
-    }
-    respond = (url) =>
-      url.pathname === '/api/v1/records'
-        ? createResponse({ records: [], page: 1, page_size: 18, total: 0, total_pages: 1 })
-        : createResponse({ recognition_count: 0, pending_review_count: 0 })
-    const wrapper = mountPage(RealtimeView)
-    await flushPromises()
-
-    expect(wrapper.find('.fault-mask').exists()).toBe(false)
-  })
-
-  it('顶部紧凑控制条展示统计与启停，下方 3 列渲染左三右四 OCR 与 18 次频率走势', async () => {
-    const snapshot = createLayoutSnapshot()
-    snapshot.cycles[0]!.recognized_lines = [
-      'ABCDEFGHIJKLMNOPQRST',
-      '1234567A',
-      '1234568A',
-      '1234569A',
-      '1234570A',
-      '1234571A',
-      '123',
-      '45',
-    ]
-    snapshot.machines[1]!.failure_reason = '机器故障原始信息'
-    runtime.value = snapshot
-
-    const historyRecords: CycleRecord[] = [
-      {
-        cycle_id: 'first-cycle',
-        machine_id: '1',
-        machine_name: '一号机',
-        start_time: '2026-11-23T08:00:10.000Z',
-        finish_time: '2026-11-23T08:00:13.000Z',
-        final_frequency_hz: 52.5,
-        recognized_lines: snapshot.cycles[0]!.recognized_lines,
-        evidence_directory: '',
-        reviewed_lines: null,
-        needs_review: true,
-        review_reason: '频率缺失',
-        reviewed_at: null,
-      },
-      {
-        cycle_id: 'prev-cycle',
-        machine_id: '1',
-        machine_name: '一号机',
-        start_time: '2026-11-23T08:00:00.000Z',
-        finish_time: '2026-11-23T08:00:02.500Z',
-        final_frequency_hz: 51.8,
-        recognized_lines: ['PREV-LONG'],
-        evidence_directory: '',
-        reviewed_lines: null,
-        needs_review: false,
-        review_reason: '',
-        reviewed_at: null,
-      },
-    ]
-
-    respond = (url) => {
-      if (url.pathname === '/api/v1/records') {
-        const machineId = url.searchParams.get('machine_id')
-        return createResponse({
-          records: machineId === '1' ? historyRecords : [],
-          page: 1,
-          page_size: 18,
-          total: machineId === '1' ? historyRecords.length : 0,
-          total_pages: 1,
-        })
-      }
-      return createResponse({ recognition_count: 24, pending_review_count: 3 })
-    }
-
-    const router = createRouter({
-      history: createMemoryHistory(),
-      routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }],
-    })
-    await router.push('/realtime')
-    const wrapper = mountPage(RealtimeView, router)
-    await flushPromises()
-
-    // 顶部极简控制条展示统计摘要、待复核入口及刷新/停止/启动操作，不再占两张总览卡片高度。
-    expect(wrapper.find('.metrics-grid').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="today-count"]').text()).toContain('24')
-    expect(wrapper.get('[data-testid="pending-review-btn"]').text()).toContain('3')
-    expect(wrapper.get('[data-testid="device-count"]').text()).toContain('启用 2 · 相机 1')
-    expect(wrapper.get('[data-testid="fault-count"]').text()).toContain('1')
-    expect(wrapper.findAll('.toolbar-actions button').map((item) => item.text())).toEqual([
-      '刷新',
-      '停止监测',
-      '启动监测',
-    ])
-
-    // 3 台以内启用单排自适应铺满，停用机器不渲染且故障遮罩不泄露原始异常串。
-    expect(wrapper.get('.realtime-pod-grid').classes()).toContain('single-row')
-    const cards = wrapper.findAll('.pod-shell')
-    expect(cards).toHaveLength(2)
-    expect(wrapper.get('.machine-scroll').text()).not.toContain('停用机器')
-    expect(cards[1]!.get('.fault-mask').text()).not.toContain('机器故障原始信息')
-    expect(cards[1]!.get('.fault-mask button').text()).toContain('查看异常')
-
-    // 一号机左三右四槽位、+1 溢出弹窗、待复核跳转按钮。
-    const firstCard = cards[0]!
-    expect(firstCard.get('.ocr-plate').text()).toContain('ABCDEFGHIJKLMNOPQRST')
-    expect(firstCard.get('.ocr-plate').text()).toContain('123')
-    expect(firstCard.get('.ocr-plate').text()).toContain('45')
-    expect(firstCard.get('.ocr-plate').text()).toContain('1234567A')
-    expect(firstCard.get('.ocr-plate').text()).toContain('1234570A')
-    expect(firstCard.get('.overflow-badge').text()).toBe('+1')
-
-    await firstCard.get('.overflow-badge').trigger('click')
-    expect(firstCard.get('.serial-popover').text()).toContain('1234571A')
-
-    await firstCard.get('.review-chip').trigger('click')
-    await flushPromises()
-    expect(router.currentRoute.value.path).toBe('/history')
-
-    // 最近 18 条周期记录按从旧到新顺序传入频率主仪组件。
-    const recordRequests = requests.filter((request) => request.url.pathname === '/api/v1/records')
-    expect(recordRequests).toHaveLength(2)
-    expect(recordRequests[0]!.url.searchParams.get('page_size')).toBe('18')
-    const instrument = firstCard.findComponent(FrequencyInstrumentCanvas)
-    expect(instrument.props('points').map((point) => point.cycleId)).toEqual([
-      'prev-cycle',
-      'first-cycle',
-    ])
-    expect(firstCard.findComponent(BeltViewportCanvas).props('showText')).toBe(true)
-
-    // 系统故障交给共享提醒，实时页保留原有控制限制。
-    runtime.value = {
-      ...snapshot,
-      status: 'failed',
-      failure: 'OCR 整轮硬超时',
-      running: true,
-      machines: snapshot.machines.map((item) => ({
-        ...item,
-        camera_state: '相机已连接',
-        failure_reason: '',
-      })),
-    }
-    await nextTick()
-    expect(wrapper.find('.fault-mask').exists()).toBe(false)
-    expect(wrapper.text()).not.toContain('OCR 整轮硬超时')
-    expect(getButton(wrapper, '启动监测').attributes('disabled')).toBeDefined()
-  })
-
-  it('刷新并行读取快照与统计，迟到的旧快照不能覆盖 SSE 新状态', async () => {
-    runtime.value = createLayoutSnapshot()
-    const delayedState = createDeferredResponse()
-    let summaryCount = 0
-    respond = (url) => {
-      if (url.pathname === '/api/v1/state') return delayedState.promise
-      if (url.pathname === '/api/v1/records/summary')
-        return createResponse({ recognition_count: ++summaryCount, pending_review_count: 0 })
-      if (url.pathname === '/api/v1/records')
-        return createResponse({ records: [], page: 1, page_size: 18, total: 0, total_pages: 1 })
-      throw new Error(`未配置接口：${url.pathname}`)
-    }
-    const wrapper = mountPage(RealtimeView)
-    await flushPromises()
-    await getButton(wrapper, '刷新').trigger('click')
-    expect(getButton(wrapper, '刷新').attributes('disabled')).toBeDefined()
-    await flushPromises()
-    expect(summaryCount).toBe(2)
-    runtime.value = {
-      ...runtime.value,
-      sequence: 12,
-      machines: runtime.value.machines.map((item) => ({ ...item, machine_name: '实时新名称' })),
-    }
-    delayedState.resolve(createResponse({ ...createLayoutSnapshot(), sequence: 11 }))
-    await flushPromises()
-    expect(runtime.value.sequence).toBe(12)
-    expect(wrapper.get('.pod-shell .ph-name').text()).toBe('实时新名称')
-    expect(getButton(wrapper, '刷新').attributes('disabled')).toBeUndefined()
-  })
-
-  it('快照立即应用，统计仍在读取时禁用刷新，离页后不写入保留的旧结果', async () => {
-    runtime.value = createLayoutSnapshot()
-    const delayedState = createDeferredResponse()
-    const delayedSummary = createDeferredResponse()
-    let summaryCount = 0
-    respond = (url) => {
-      if (url.pathname === '/api/v1/state') return delayedState.promise
-      if (url.pathname === '/api/v1/records/summary') {
-        summaryCount++
-        return summaryCount === 1
-          ? createResponse({ recognition_count: 1, pending_review_count: 0 })
-          : delayedSummary.promise
-      }
-      if (url.pathname === '/api/v1/records')
-        return createResponse({ records: [], page: 1, page_size: 18, total: 0, total_pages: 1 })
-      throw new Error(`未配置接口：${url.pathname}`)
-    }
-    const showRealtime = ref(true)
-    const host = defineComponent({
-      components: { RealtimeView },
-      setup: () => ({ showRealtime }),
-      template: '<KeepAlive><RealtimeView v-if="showRealtime" /></KeepAlive>',
-    })
-    const wrapper = mountPage(host)
-    await flushPromises()
-    await getButton(wrapper, '刷新').trigger('click')
-
-    // 快照完成时立即更新机器，不等待较慢的统计接口。
-    delayedState.resolve(createResponse({ ...createLayoutSnapshot(), sequence: 11 }))
-    await flushPromises()
-    expect(runtime.value.sequence).toBe(11)
-    expect(getButton(wrapper, '刷新').attributes('disabled')).toBeDefined()
-
-    // 页面离开后，旧读取不能覆盖其他连接重建的低序号快照。
-    showRealtime.value = false
-    await nextTick()
-    runtime.value = { ...createLayoutSnapshot(), sequence: 1 }
-    delayedSummary.resolve(createResponse({ recognition_count: 999, pending_review_count: 999 }))
-    await flushPromises()
-    expect(runtime.value.sequence).toBe(1)
-  })
-
-  it('刷新途中断线再重连时丢弃旧服务返回的高序号快照', async () => {
-    runtime.value = createLayoutSnapshot()
-    const delayedState = createDeferredResponse()
-    respond = (url) => {
-      if (url.pathname === '/api/v1/state') return delayedState.promise
-      if (url.pathname === '/api/v1/records')
-        return createResponse({ records: [], page: 1, page_size: 18, total: 0, total_pages: 1 })
-      return createResponse({ recognition_count: 1, pending_review_count: 0 })
-    }
-    const wrapper = mountPage(RealtimeView)
-    await flushPromises()
-    await getButton(wrapper, '刷新').trigger('click')
-    connection.value = 'reconnecting'
-    connection.value = 'connected'
-    runtime.value = { ...createLayoutSnapshot(), sequence: 1 }
-    delayedState.resolve(createResponse({ ...createLayoutSnapshot(), sequence: 100 }))
-    await flushPromises()
-    expect(runtime.value.sequence).toBe(1)
-    expect(getButton(wrapper, '刷新').attributes('disabled')).toBeUndefined()
-  })
-
-  it('统计刷新失败时明确提示，不把旧数字当成本次成功读取', async () => {
-    runtime.value = createLayoutSnapshot()
-    let summaryCount = 0
-    respond = (url) => {
-      if (url.pathname === '/api/v1/state') return createResponse(createLayoutSnapshot())
-      if (url.pathname === '/api/v1/records')
-        return createResponse({ records: [], page: 1, page_size: 18, total: 0, total_pages: 1 })
-      if (url.pathname === '/api/v1/records/summary') {
-        summaryCount++
-        return summaryCount === 1
-          ? createResponse({ recognition_count: 24, pending_review_count: 3 })
-          : createFailure('今日统计读取失败', 503)
-      }
-      throw new Error(`未配置接口：${url.pathname}`)
-    }
-    const wrapper = mountPage(RealtimeView)
-    await flushPromises()
-    await getButton(wrapper, '刷新').trigger('click')
-    await flushPromises()
-    expect(wrapper.get('[role="alert"]').text()).toContain('今日统计读取失败')
-    expect(wrapper.get('[data-testid="today-count"]').text()).toContain('24')
-    expect(wrapper.get('[data-testid="pending-review-btn"]').text()).toContain('3')
-    expect(getButton(wrapper, '刷新').attributes('disabled')).toBeUndefined()
-  })
-
-  it('刷新失败保留当前展示并报告错误，断线时禁用刷新', async () => {
-    runtime.value = createLayoutSnapshot()
-    respond = (url) => {
-      if (url.pathname === '/api/v1/state') return createFailure('快照读取失败', 503)
-      if (url.pathname === '/api/v1/records')
-        return createResponse({ records: [], page: 1, page_size: 18, total: 0, total_pages: 1 })
-      return createResponse({ recognition_count: 1, pending_review_count: 0 })
-    }
-    const wrapper = mountPage(RealtimeView)
-    await flushPromises()
-    await getButton(wrapper, '刷新').trigger('click')
-    await flushPromises()
-    expect(wrapper.get('[role="alert"]').text()).toContain('快照读取失败')
-    expect(wrapper.get('.pod-shell .ph-name').text()).toBe('一号机')
-    connection.value = 'reconnecting'
-    await nextTick()
-    expect(getButton(wrapper, '刷新').attributes('disabled')).toBeDefined()
-  })
-
-  it('首台停用时只渲染启用机器卡片，保留原始机器和周期数据', async () => {
-    const snapshot = createLayoutSnapshot()
-    snapshot.machines[0]!.enabled = false
-    snapshot.cycles[1]!.state = 'COMMITTED'
-    runtime.value = snapshot
-    respond = (url) =>
-      url.pathname === '/api/v1/records'
-        ? createResponse({ records: [], page: 1, page_size: 18, total: 0, total_pages: 1 })
-        : createResponse({ recognition_count: 24, pending_review_count: 3 })
-    const wrapper = mountPage(RealtimeView)
-    await flushPromises()
-
-    expect(wrapper.findAll('.pod-shell')).toHaveLength(1)
-    expect(wrapper.get('.pod-shell .ph-name').text()).toBe('二号机')
-    expect(wrapper.get('.pod-shell .ocr-plate').text()).toContain('9876543B')
-    expect(runtime.value.machines).toHaveLength(3)
-    expect(runtime.value.cycles).toHaveLength(2)
-  })
-
-  it('全部停用时显示管理入口和零设备统计，今日统计仍使用接口原值', async () => {
-    const snapshot = createLayoutSnapshot()
-    runtime.value = {
-      ...snapshot,
-      machines: snapshot.machines.map((machine) => ({ ...machine, enabled: false })),
-    }
-    respond = (url) =>
-      url.pathname === '/api/v1/records'
-        ? createResponse({ records: [], page: 1, page_size: 18, total: 0, total_pages: 1 })
-        : createResponse({ recognition_count: 24, pending_review_count: 3 })
-    const wrapper = mountPage(RealtimeView)
-    await flushPromises()
-
-    // 全部停用的空态提供机器管理入口。
-    const machineList = wrapper.get('.machine-scroll')
-    expect(machineList.text()).toContain('暂无启用机器')
-    expect(machineList.text()).toContain('请到机器管理启用需要监测的机器。')
-    expect(machineList.text()).not.toContain('尚未配置机器')
-    expect(machineList.get('router-link-stub').attributes('to')).toBe('/machines')
-    expect(wrapper.find('.pod-shell').exists()).toBe(false)
-    expect(wrapper.find('.fault-mask').exists()).toBe(false)
-
-    // 设备统计归零，历史统计和原有监测操作保持可用。
-    expect(wrapper.get('[data-testid="device-count"]').text()).toContain('启用 0 · 相机 0')
-    expect(wrapper.find('[data-testid="fault-count"]').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="today-count"]').text()).toContain('24')
-    expect(wrapper.get('[data-testid="pending-review-btn"]').text()).toContain('3')
-    expect(wrapper.findAll('.toolbar-actions button')).toHaveLength(3)
-    expect(getButton(wrapper, '启动监测').attributes('disabled')).toBeUndefined()
-    expect(getButton(wrapper, '停止监测').attributes('disabled')).toBeDefined()
-  })
-
-  it('无机器时保留紧凑控制条并显示尚未配置空状态', async () => {
-    runtime.value = { ...createLayoutSnapshot(), machines: [], cycles: [] }
-    respond = () => createResponse({ recognition_count: 0, pending_review_count: 0 })
-    const wrapper = mountPage(RealtimeView)
-    await flushPromises()
-    expect(wrapper.find('.realtime-toolbar').exists()).toBe(true)
-    expect(wrapper.findAll('.toolbar-actions button')).toHaveLength(3)
-    expect(wrapper.get('.machine-scroll').text()).toContain('尚未配置机器')
-    expect(wrapper.get('.machine-scroll').text()).not.toContain('暂无启用机器')
-    expect(wrapper.get('.machine-scroll').find('router-link-stub').exists()).toBe(false)
-  })
-})
-
-describe('实时页面工作流', () => {
-  it('IO 确认断线时持续显示告警，恢复后显示正常状态', async () => {
-    // 使用没有活动周期的完整运行快照挂载监测页面。
-    runtime.value = {
-      status: 'running',
-      running: true,
-      io_status: 'connected',
-      failure: '',
-      failure_summary: '',
-      cleanup_failed: false,
-      started_at: null,
-      sequence: 1,
-      machines: [],
-      cycles: [],
-    }
-    respond = () => createResponse({ recognition_count: 0, pending_review_count: 0 })
-    const wrapper = mountPage(RealtimeView)
-    await flushPromises()
-    expect(wrapper.text()).toContain('IO 正常')
-    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
-
-    // 实时连接正常时，确认的 IO 断线仍显示独立提示。
-    runtime.value = { ...runtime.value, sequence: 2, io_status: 'disconnected' }
-    await nextTick()
-    expect(connection.value).toBe('connected')
-    expect(wrapper.get('[role="alert"]').text()).toContain('IO 通信中断，正在重连')
-    expect(wrapper.text()).not.toContain('IO 正常')
-
-    // 完整恢复快照清除当前告警并显示 IO 正常。
-    runtime.value = { ...runtime.value, sequence: 3, io_status: 'connected' }
-    await nextTick()
-    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
-    expect(wrapper.text()).toContain('IO 正常')
-  })
-
-  it('新周期不泄露旧结果，断线阻止控制并暂停皮带动画', async () => {
-    const snapshot: Snapshot = {
-      status: 'running',
-      running: true,
-      failure: '',
-      failure_summary: '',
-      cleanup_failed: false,
-      started_at: null,
-      sequence: 4,
-      machines: [
-        {
-          id: '1',
-          machine_name: '一号机',
-          camera_serial: 'CAM-1',
-          frequency_meter_serial: 'FREQ-1',
-          enabled: true,
-          camera_state: 'capturing',
-          camera_error: '',
-          failure_reason: '',
-          status: 'online',
-          warning: '',
-          warning_version: 0,
-          active_cycle_id: 'new-cycle',
-          waiting_cycle_reset: false,
-          inflight_count: 1,
-        },
-      ],
-      cycles: [
-        {
-          machine_id: '1',
-          cycle_id: 'old-cycle',
-          state: 'COMMITTED',
-          onsite_phase_closed: true,
-          stages: { image_capture: 'success' },
-          recognized_lines: ['OLD-RESULT'],
-          final_frequency_hz: 99,
-          start_time: null,
-          finish_time: null,
-          errors: [],
-        },
-        {
-          machine_id: '1',
-          cycle_id: 'new-cycle',
-          state: 'RUNNING',
-          onsite_phase_closed: false,
-          stages: { image_capture: 'running', frequency_collection: 'running' },
-          recognized_lines: [],
-          final_frequency_hz: null,
-          start_time: null,
-          finish_time: null,
-          errors: [],
-        },
-      ],
-    }
-    runtime.value = snapshot
-    respond = (url) => {
-      if (url.pathname === '/api/v1/records/summary')
-        return createResponse({ recognition_count: 24, pending_review_count: 3 })
-      if (url.pathname === '/api/v1/records')
-        return createResponse({ records: [], page: 1, page_size: 18, total: 0, total_pages: 1 })
-      throw new Error(`未配置接口：${url.pathname}`)
-    }
-    const wrapper = mountPage(RealtimeView)
-    await flushPromises()
-    expect(wrapper.text()).not.toContain('OLD-RESULT')
-    expect(wrapper.get('.ocr-plate').text()).toContain('采集中…')
-    const beltViewport = wrapper.findComponent(BeltViewportCanvas)
-    expect(beltViewport.props('moving')).toBe(true)
-    expect(beltViewport.props('showText')).toBe(false)
-
-    connection.value = 'reconnecting'
-    await nextTick()
-    expect(getButton(wrapper, '停止监测').attributes('disabled')).toBeDefined()
-    expect(wrapper.text()).toContain('当前为最后一次同步状态')
-    expect(beltViewport.props('moving')).toBe(false)
-  })
-
-  it('停止监测需要确认，并以服务端快照显示最终状态', async () => {
-    runtime.value = {
-      status: 'running',
-      running: true,
-      failure: '',
-      failure_summary: '',
-      cleanup_failed: false,
-      started_at: null,
-      sequence: 5,
-      machines: [],
-      cycles: [],
-    }
-    const stopResponse = createDeferredResponse()
-    respond = (url) => {
-      if (url.pathname === '/api/v1/records/summary')
-        return createResponse({ recognition_count: 0, pending_review_count: 0 })
-      if (url.pathname === '/api/v1/monitoring/stop') return stopResponse.promise
-      throw new Error(`未配置接口：${url.pathname}`)
-    }
-    const wrapper = mountPage(RealtimeView)
-    await flushPromises()
-    await getButton(wrapper, '停止监测').trigger('click')
-    expect(requests.some((request) => request.url.pathname.endsWith('/stop'))).toBe(false)
-    await getButton(wrapper, '继续监测').trigger('click')
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
-    await getButton(wrapper, '停止监测').trigger('click')
-    await wrapper.get('[role="dialog"] .el-button--danger').trigger('click')
-    expect(runtime.value.running).toBe(true)
-    expect(getButton(wrapper, '正在停止').attributes('disabled')).toBeDefined()
-    stopResponse.resolve(
-      createResponse({ ...runtime.value, status: 'stopped', running: false, sequence: 6 }),
-    )
-    await flushPromises()
-    expect(runtime.value.running).toBe(false)
-    expect(getButton(wrapper, '启动监测').attributes('disabled')).toBeUndefined()
-    expect(requests.filter((request) => request.url.pathname.endsWith('/stop'))).toHaveLength(1)
-  })
-})

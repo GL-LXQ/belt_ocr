@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import { TopRight, Loading, Link, RefreshRight } from '@element-plus/icons-vue'
+import { TopRight, Loading, Link, RefreshRight, VideoPlay, VideoPause } from '@element-plus/icons-vue'
 import { api, configureApi, errorText } from './lib/api'
 import {
   connectRuntime,
@@ -11,6 +11,8 @@ import {
   connection,
   runtime,
   applySnapshot,
+  monitoringRequestPending,
+  controlMonitoring,
 } from './composables/useRuntime'
 import type {
   BackendStatus,
@@ -22,17 +24,48 @@ import GpuMemoryStatus from './components/GpuMemoryStatus.vue'
 import DiskStatus from './components/DiskStatus.vue'
 import AbnormalNotifications from './components/AbnormalNotifications.vue'
 import RouteViewport from './components/RouteViewport.vue'
+import RuntimeAlertBanner from './components/RuntimeAlertBanner.vue'
 const route = useRoute()
 const router = useRouter()
 const tablePageLayout = computed(() => ['/history', '/abnormal', '/machines'].includes(route.path))
 const ready = ref(false)
-const realtimeLayout = computed(() => ready.value && route.path === '/realtime')
 const overviewLayout = computed(() => ready.value && route.path === '/overview')
 const cameraDebugLayout = computed(() => ready.value && route.path === '/camera-debug')
 const configurationLayout = computed(() => ready.value && route.path === '/configuration')
-const fullViewportLayout = computed(
-  () => realtimeLayout.value || overviewLayout.value || cameraDebugLayout.value,
+const fullViewportLayout = computed(() => overviewLayout.value || cameraDebugLayout.value)
+const stopDialog = ref(false)
+const monitoringAction = ref<'start' | 'stop' | null>(null)
+const monitoringTransition = computed(
+  () =>
+    monitoringRequestPending.value ||
+    runtime.value?.status === 'starting' ||
+    runtime.value?.status === 'stopping',
 )
+const startingMonitoring = computed(
+  () => monitoringAction.value === 'start' || runtime.value?.status === 'starting',
+)
+const stoppingMonitoring = computed(
+  () => monitoringAction.value === 'stop' || runtime.value?.status === 'stopping',
+)
+const showStopButton = computed(
+  () => (Boolean(runtime.value?.running) && !startingMonitoring.value) || stoppingMonitoring.value,
+)
+const monitoringControlDisabled = computed(
+  () =>
+    !ready.value ||
+    monitoringTransition.value ||
+    connection.value !== 'connected' ||
+    Boolean(runtime.value?.cleanup_failed),
+)
+async function requestMonitoring(action: 'start' | 'stop') {
+  if (monitoringControlDisabled.value) return
+  monitoringAction.value = action
+  try {
+    await controlMonitoring(action)
+  } finally {
+    monitoringAction.value = null
+  }
+}
 const gpuMemoryEnabled = computed(() => ready.value && connection.value === 'connected')
 const loading = ref(true)
 const startupError = ref('')
@@ -61,7 +94,6 @@ let diskStatusGeneration = 0
 let diskStatusRequestPending = false
 const navigation = [
   { path: '/overview', label: '数据总览' },
-  { path: '/realtime', label: '实时监测' },
   { path: '/history', label: '历史记录' },
   { path: '/abnormal', label: '异常事件' },
   { path: '/camera-debug', label: '调试相机' },
@@ -342,11 +374,38 @@ onBeforeUnmount(() => {
           :peak-gb="gpuMemory.peakGb"
         />
         <DiskStatus :status="diskStatus" />
-        <span class="monitoring-status" :class="`is-${monitoringState}`"
-          ><span class="status-dot" aria-hidden="true" />{{
-            monitoringLabels[runtime?.status ?? 'stopped']
-          }}</span
-        >
+        <span class="monitoring-control">
+          <span class="monitoring-status" :class="`is-${monitoringState}`"
+            ><span class="status-dot" aria-hidden="true" />{{
+              monitoringLabels[runtime?.status ?? 'stopped']
+            }}</span
+          >
+          <ElButton
+            v-if="ready && showStopButton"
+            size="small"
+            class="monitoring-action-btn"
+            :loading="stoppingMonitoring"
+            :aria-busy="stoppingMonitoring"
+            :disabled="monitoringControlDisabled"
+            @click="stopDialog = true"
+          >
+            <ElIcon :size="13"><VideoPause /></ElIcon
+            >{{ stoppingMonitoring ? '正在停止' : '停止监测' }}
+          </ElButton>
+          <ElButton
+            v-else-if="ready"
+            type="primary"
+            size="small"
+            class="monitoring-action-btn"
+            :loading="startingMonitoring"
+            :aria-busy="startingMonitoring"
+            :disabled="monitoringControlDisabled"
+            @click="requestMonitoring('start')"
+          >
+            <ElIcon :size="13"><VideoPlay /></ElIcon
+            >{{ startingMonitoring ? '正在启动' : '启动监测' }}
+          </ElButton>
+        </span>
         <AbnormalNotifications />
         <span class="connection-status" :class="`is-${connectionState}`"
           ><span class="status-dot" aria-hidden="true" />{{
@@ -359,9 +418,7 @@ onBeforeUnmount(() => {
     <ElContainer
       direction="vertical"
       class="workspace"
-
       :class="{
-        'realtime-workspace': realtimeLayout,
         'overview-workspace': overviewLayout,
         'camera-debug-workspace': cameraDebugLayout,
         'table-page-workspace': tablePageLayout,
@@ -374,12 +431,7 @@ onBeforeUnmount(() => {
           </div>
         </header>
         <h1 v-else-if="fullViewportLayout" class="sr-only">{{ route.meta.title }}</h1>
-        <ElAlert
-          v-if="runtime?.cleanup_failed"
-          type="error"
-          :closable="false"
-          title="资源释放失败，暂不可重新启动监测，请查看日志并完成资源清理。"
-        />
+        <RuntimeAlertBanner v-if="ready && !overviewLayout" />
         <section
           v-if="!ready"
           class="startup-panel panel"
@@ -421,13 +473,39 @@ onBeforeUnmount(() => {
           >
         </section>
         <RouterView v-else v-slot="{ Component }">
-          <RouteViewport :route-key="route.path" :live="route.path === '/realtime'">
+          <RouteViewport :route-key="route.path" :live="route.path === '/overview'">
             <!-- 切走时保留页面，调试页会在离开回调里关闭相机。 -->
             <KeepAlive><component :is="Component" /></KeepAlive>
           </RouteViewport>
         </RouterView>
       </ElMain>
     </ElContainer>
+    <ElDialog
+      append-to-body
+      destroy-on-close
+      align-center
+      :model-value="stopDialog"
+      title="停止现场监测？"
+      @update:model-value="stopDialog = $event"
+    >
+      <p class="dialog-description">
+        系统将先完成周期收尾并释放相机、频率仪与 IO 连接。请等待停止状态确认。
+      </p>
+      <div class="dialog-actions">
+        <ElButton @click="stopDialog = false">继续监测</ElButton>
+        <ElButton
+          type="danger"
+          @click="
+            () => {
+              stopDialog = false
+              void requestMonitoring('stop')
+            }
+          "
+        >
+          停止监测
+        </ElButton>
+      </div>
+    </ElDialog>
     <ElAlert
       v-if="backendStatus.phase === 'stopping'"
       class="shutdown-banner"
@@ -462,21 +540,6 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
 }
-/* 实时页占满顶栏下方全宽雾灰实验室视口。 */
-.realtime-workspace {
-  height: calc(100dvh - 48px);
-  min-height: 0;
-  background:
-    radial-gradient(ellipse 72% 40% at 50% 0%, rgb(45 92 175 / 7%), transparent 65%), #e2e8f1;
-}
-.realtime-workspace .main-content {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  padding: 12px 16px 14px;
-  overflow: hidden;
-  background: transparent;
-}
 /* 相机调试页占满顶栏下方全屏光学工作台视口。 */
 .camera-debug-workspace {
   height: calc(100dvh - 48px);
@@ -499,12 +562,10 @@ onBeforeUnmount(() => {
   flex-direction: column;
 }
 @media (max-width: 1050px) {
-  .realtime-workspace,
   .camera-debug-workspace {
     height: auto;
     min-height: calc(100dvh - 48px);
   }
-  .realtime-workspace .main-content,
   .camera-debug-workspace .main-content {
     overflow: visible;
   }

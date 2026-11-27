@@ -906,8 +906,9 @@ class CycleRecordRepo:
         hour_ago: str,
         *,
         hourly: bool,
-    ) -> tuple[list[sqlite3.Row], dict[str, dict]]:
-        """按本地时段汇总在册工位，并读取各机台最近一条已入库记录。
+        today_start_time: str | None = None,
+    ) -> tuple[list[sqlite3.Row], dict[str, dict], int]:
+        """按本地时段汇总在册工位，并读取各机台最近一条已入库记录与今日待复核数。
 
         Args:
             machine_ids: 当前三工位中的机台编号。
@@ -915,25 +916,29 @@ class CycleRecordRepo:
             previous_end: 上期同期排他上界。
             ten_minutes_ago, hour_ago: 两个滚动窗口的 UTC 起点。
             hourly: 按小时分桶，否则按自然日分桶。
+            today_start_time: 本地今日零点的 UTC ISO 字符串，用于统计今日待复核数。
 
         Returns:
-            分机分桶计数行、以机台编号为键的最新记录摘要。
+            分机分桶计数行、以机台编号为键的最新记录摘要、今日待复核总数。
         """
         buckets = []
         latest = {}
-        if not machine_ids:
-            return buckets, latest
+        today_pending_review_count = 0
+        today_month = get_local_finish_date(today_start_time).isoformat()[:7] if today_start_time else None
+        if not machine_ids and today_month is None:
+            return buckets, latest, today_pending_review_count
 
         first_month = get_local_finish_date(start_time).isoformat()[:7]
         bucket_format = "%Y-%m-%dT%H" if hourly else "%Y-%m-%d"
         placeholders = ", ".join("?" for _ in machine_ids)
         for month_path in self.list_month_databases(end_time=end_time):
-            in_window = month_path.stem >= first_month
+            in_window = bool(machine_ids) and month_path.stem >= first_month
             missing_ids = [machine_id for machine_id in machine_ids if machine_id not in latest]
-            if not in_window and not missing_ids:
+            need_today_pending = today_month is not None and month_path.stem == today_month
+            if not in_window and not missing_ids and not need_today_pending:
                 break
 
-            # 同一月的统计与末条记录共用一个 WAL 读快照。
+            # 同一月的统计、今日待复核数与末条记录共用一个 WAL 读快照。
             with self.open_month_database(month_path, read_only=True) as connection:
                 connection.row_factory = sqlite3.Row
                 connection.execute("BEGIN")
@@ -952,17 +957,46 @@ class CycleRecordRepo:
                     )
                     buckets.extend(rows)
 
+                if need_today_pending:
+                    count_row = connection.execute(
+                        "SELECT COUNT(*) FROM cycle_records "
+                        "WHERE needs_review = 1 AND reviewed_at IS NULL "
+                        "AND finish_time >= ? AND finish_time < ?",
+                        (today_start_time, end_time),
+                    ).fetchone()
+                    today_pending_review_count = int(count_row[0])
+
                 # 按机台时间索引取首行，较早月库只需查询仍缺记录的工位。
                 for machine_id in missing_ids:
                     row = connection.execute(
-                        "SELECT cycle_id, finish_time, final_frequency_hz, recognized_lines FROM cycle_records "
+                        "SELECT cycle_id, finish_time, final_frequency_hz, recognized_lines, "
+                        "reviewed_lines, needs_review, reviewed_at FROM cycle_records "
                         "WHERE machine_id = ? AND finish_time < ? ORDER BY finish_time DESC, cycle_id DESC LIMIT 1",
                         (machine_id, end_time),
                     ).fetchone()
                     if row:
-                        latest[machine_id] = {**row, "recognized_lines": json.loads(row["recognized_lines"])}
+                        reviewed_raw = row["reviewed_lines"]
+                        reviewed_items = None
+                        reviewed_lines = None
+                        if reviewed_raw is not None:
+                            parsed_reviewed = json.loads(reviewed_raw)
+                            if not parsed_reviewed or isinstance(parsed_reviewed[0], dict):
+                                reviewed_items = parsed_reviewed
+                                reviewed_lines = [item["text"] for item in parsed_reviewed]
+                            else:
+                                reviewed_lines = parsed_reviewed
+                        latest[machine_id] = {
+                            "cycle_id": row["cycle_id"],
+                            "finish_time": row["finish_time"],
+                            "final_frequency_hz": row["final_frequency_hz"],
+                            "recognized_lines": json.loads(row["recognized_lines"]),
+                            "reviewed_lines": reviewed_lines,
+                            "reviewed_items": reviewed_items,
+                            "needs_review": bool(row["needs_review"]),
+                            "reviewed_at": row["reviewed_at"],
+                        }
 
-        return buckets, latest
+        return buckets, latest, today_pending_review_count
 
     def count_daily_summary(
         self,

@@ -1,19 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
-import { defineComponent, nextTick, type Component } from 'vue'
+import { defineComponent, type Component } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { api, ApiError } from '../lib/api'
 import {
-  applySnapshot,
   connection,
   runtime,
   monitoringRequestPending,
   runtimeError,
 } from '../composables/useRuntime'
-import type { Configuration, Machine, Snapshot } from '../lib/types'
+import type { Configuration, Machine } from '../lib/types'
 import ConfigurationView from './ConfigurationView.vue'
 import MachinesView from './MachinesView.vue'
-import RealtimeView from './RealtimeView.vue'
 
 vi.mock('../lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../lib/api')>()),
@@ -116,55 +114,6 @@ function createDeferred<T>() {
   return { promise, resolve, reject }
 }
 
-/**
- * 创建含活动周期的运行快照。
- * Args:
- *   overrides: 本次覆盖的运行字段。
- * Returns:
- *   Snapshot // 包含一台机器及其活动周期的完整状态
- */
-function createSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
-  return {
-    status: 'running',
-    running: true,
-    failure: '',
-    failure_summary: '',
-    cleanup_failed: false,
-    started_at: null,
-    sequence: 1,
-    machines: [
-      {
-        ...machine,
-        id: '1',
-        camera_state: '相机已连接',
-        camera_error: '',
-        failure_reason: '',
-        status: 'online',
-        warning: '',
-        warning_version: 0,
-        active_cycle_id: 'cycle-1',
-        waiting_cycle_reset: false,
-        inflight_count: 1,
-      },
-    ],
-    cycles: [
-      {
-        machine_id: '1',
-        cycle_id: 'cycle-1',
-        state: 'RUNNING',
-        onsite_phase_closed: false,
-        stages: { cycle_start: 'success', image_capture: 'running' },
-        recognized_lines: ['FIRST'],
-        final_frequency_hz: 52.5,
-        start_time: null,
-        finish_time: null,
-        errors: [],
-      },
-    ],
-    ...overrides,
-  }
-}
-
 beforeEach(() => {
   runtime.value = null
   monitoringRequestPending.value = false
@@ -189,99 +138,6 @@ afterEach(() => {
 })
 
 describe('真实操作状态与轻量动效', () => {
-  it('启动立即发送且保持对应请求提示，较新的运行快照不被旧响应覆盖', async () => {
-    runtime.value = createSnapshot({ status: 'stopped', running: false })
-    const wrapper = mountPage(RealtimeView)
-    await flushPromises()
-    const start = createDeferred<Snapshot>()
-    vi.mocked(api).mockImplementationOnce(() => start.promise)
-
-    // 请求无需等待动效开始，重复操作不产生额外请求。
-    await getButton(wrapper, '启动监测').trigger('click')
-    expect(api).toHaveBeenLastCalledWith('/monitoring/start', { method: 'POST' })
-    expect(getButton(wrapper, '正在启动').attributes('aria-busy')).toBe('true')
-    expect(getButton(wrapper, '停止监测').attributes('aria-busy')).toBe('false')
-    await getButton(wrapper, '正在启动').trigger('click')
-    expect(vi.mocked(api).mock.calls.filter(([path]) => path === '/monitoring/start')).toHaveLength(
-      1,
-    )
-
-    // 请求未完成时即刻显示新快照中的数据，不把启动提示误换成停止。
-    applySnapshot(createSnapshot({ sequence: 3 }))
-    await nextTick()
-    expect(getButton(wrapper, '正在启动').exists()).toBe(true)
-    expect(getButton(wrapper, '停止监测').attributes('aria-busy')).toBe('false')
-    start.resolve(createSnapshot({ status: 'starting', running: false, sequence: 2 }))
-    await flushPromises()
-    expect(runtime.value?.sequence).toBe(3)
-    expect(getButton(wrapper, '启动监测').attributes('aria-busy')).toBe('false')
-    expect(getButton(wrapper, '停止监测').attributes('disabled')).toBeUndefined()
-  })
-
-  it('停止确认立即发请求，失败解除待处理提示且不伪造已停止状态', async () => {
-    runtime.value = createSnapshot()
-    const wrapper = mountPage(RealtimeView)
-    await flushPromises()
-    const stop = createDeferred<Snapshot>()
-    vi.mocked(api).mockImplementationOnce(() => stop.promise)
-    await getButton(wrapper, '停止监测').trigger('click')
-    await wrapper.get('[role="dialog"] .el-button--danger').trigger('click')
-    expect(api).toHaveBeenLastCalledWith('/monitoring/stop', { method: 'POST' })
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
-    expect(getButton(wrapper, '正在停止').attributes('aria-busy')).toBe('true')
-    stop.reject(new ApiError('停止请求失败', 503))
-    await flushPromises()
-    expect(wrapper.get('[role="alert"]').text()).toContain('停止请求失败')
-    expect(runtime.value?.running).toBe(true)
-    expect(getButton(wrapper, '停止监测').attributes('aria-busy')).toBe('false')
-  })
-
-  it('后端过渡状态按明确状态显示，故障、恢复与五段导光条节点立即更新', async () => {
-    runtime.value = createSnapshot({ status: 'stopping', running: false })
-    const wrapper = mountPage(RealtimeView)
-    await flushPromises()
-    expect(getButton(wrapper, '正在停止').attributes('aria-busy')).toBe('true')
-    expect(getButton(wrapper, '启动监测').attributes('aria-busy')).toBe('false')
-    expect(wrapper.findAll('.pipe-housing .pipe').map((pipe) => pipe.classes())).toEqual([
-      ['pipe', 'done'],
-      ['pipe', 'live'],
-      ['pipe', 'idle'],
-      ['pipe', 'idle'],
-      ['pipe', 'idle'],
-    ])
-
-    // 运行字段和告警直接跟随本次快照，视觉过渡不延后故障遮罩。
-    const failed = createSnapshot({ sequence: 2 })
-    failed.machines[0]!.failure_reason = '采集失败'
-    failed.cycles[0]!.stages = { cycle_start: 'success', image_capture: 'failed' }
-    runtime.value = failed
-    await nextTick()
-    expect(wrapper.get('.pod-shell').attributes('data-state')).toBe('fault')
-    expect(wrapper.get('.fault-mask .fault-tag').text()).toBe('设备故障')
-    expect(wrapper.findAll('.pipe-housing .pipe')[0]!.classes()).toContain('fault')
-
-    // 恢复后不残留故障遮罩，导光段与频率数据同步更新。
-    const recovered = createSnapshot({ sequence: 3 })
-    recovered.cycles[0]!.stages = {
-      cycle_start: 'success',
-      image_capture: 'success',
-      frequency_collection: 'running',
-      character_recognition: 'running',
-    }
-    recovered.cycles[0]!.final_frequency_hz = 61.25
-    runtime.value = recovered
-    await nextTick()
-    expect(wrapper.find('.fault-mask').exists()).toBe(false)
-    expect(wrapper.findAll('.pipe-housing .pipe').map((pipe) => pipe.classes())).toEqual([
-      ['pipe', 'done'],
-      ['pipe', 'done'],
-      ['pipe', 'live'],
-      ['pipe', 'live'],
-      ['pipe', 'idle'],
-    ])
-    expect(wrapper.get('.timer').attributes('title')).toContain('61.25')
-  })
-
   it('保存显示真实待处理状态，成功消息只在接口完成后出现', async () => {
     const wrapper = mountPage(ConfigurationView)
     await flushPromises()

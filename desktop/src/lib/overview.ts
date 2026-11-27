@@ -1,14 +1,24 @@
-import { animationState } from './runtimeView'
-import type { Snapshot } from './types'
+import { splitOcrSlots, type OcrSlotData } from './ocrSlots'
+import { animationState, getCurrentOrLatestCycle } from './runtimeView'
+import type { ReviewItem, RuntimeCycle, RuntimeMachine, Snapshot } from './types'
 
 export type OverviewPeriod = 'today' | 'week' | 'month'
 export type OverviewScope = number | null
-export type OverviewSlotState = 'running' | 'disconnected' | 'disabled' | 'unconfigured'
+export type OverviewSlotState = 'running' | 'fault' | 'disconnected' | 'disabled' | 'unconfigured'
 export type MachineStageKey =
-  'unconfigured' | 'disconnected' | 'standby' | 'idle' | 'scanning' | 'locked'
+  | 'unconfigured'
+  | 'disconnected'
+  | 'fault'
+  | 'standby'
+  | 'idle'
+  | 'scanning'
+  | 'locked'
+export type OverviewFrequencyStatus = 'measuring' | 'value' | 'missing' | 'empty'
+
 export const machineStageLabels: Record<MachineStageKey, string> = {
   unconfigured: '未配置',
   disconnected: '未连接',
+  fault: '故障',
   standby: '已停用',
   idle: '待机',
   scanning: '采图',
@@ -22,6 +32,10 @@ export interface OverviewRecord {
   finish_time: string
   final_frequency_hz: number | null
   recognized_lines: string[]
+  reviewed_lines?: string[] | null
+  reviewed_items?: ReviewItem[] | null
+  needs_review?: boolean
+  reviewed_at?: string | null
 }
 
 export interface OverviewCounts {
@@ -48,8 +62,16 @@ export interface OverviewSummary {
   previous_buckets: string[]
   current_index: number
   elapsed_days: number
+  today_pending_review_count?: number
   slots: OverviewSlot[]
   line: OverviewCounts
+}
+
+const EMPTY_SLOTS: OcrSlotData = {
+  longText: '',
+  code3: '',
+  code2: '',
+  serials: [],
 }
 
 // 三个物理工位共享舞台坐标和识别色，业务编号只来自后端映射。
@@ -72,13 +94,81 @@ export function allocateShares(counts: number[]): (number | null)[] {
   return tenths.map((value) => value / 10)
 }
 
-/** 用后端工位映射和现场活动周期驱动舞台。Args: 聚合结果、SSE 快照。Returns: 三个工位。 */
+// 从历史入库记录中提取生效文字，人工修订（含主动清空）优先于原始 OCR 文字。
+function slotsFromRecord(record: OverviewRecord | null): OcrSlotData {
+  if (!record) return { ...EMPTY_SLOTS, serials: [] }
+  if (record.reviewed_lines !== null && record.reviewed_lines !== undefined) {
+    return splitOcrSlots(record.reviewed_lines, record.reviewed_items)
+  }
+  return splitOcrSlots(record.recognized_lines)
+}
+
+function flattenSlotLines(slots: OcrSlotData): string[] {
+  const lines: string[] = []
+  if (slots.longText) lines.push(slots.longText)
+  if (slots.serials.length) lines.push(...slots.serials)
+  if (slots.code3) lines.push(slots.code3)
+  if (slots.code2) lines.push(slots.code2)
+  return lines
+}
+
+// 采图或识别进行中时，定位本机上一轮已完成的有效文字用于压暗保留。
+function resolvePreviousSlots(
+  snapshot: Snapshot | null,
+  machineId: string,
+  currentCycleId: string,
+  latest: OverviewRecord | null,
+): OcrSlotData {
+  const machineCycles =
+    snapshot?.cycles.filter(
+      (item) => item.machine_id === machineId && item.cycle_id !== currentCycleId,
+    ) ?? []
+  const previousCompleted = [...machineCycles]
+    .reverse()
+    .find(
+      (item) =>
+        item.state === 'COMMITTED' ||
+        (item.state !== 'FAILED' && item.stages?.character_recognition === 'success'),
+    )
+  if (previousCompleted) {
+    if (latest && latest.cycle_id === previousCompleted.cycle_id) {
+      return slotsFromRecord(latest)
+    }
+    return splitOcrSlots(previousCompleted.recognized_lines)
+  }
+  return slotsFromRecord(latest)
+}
+
+function hasMachineFault(machine: RuntimeMachine | undefined): boolean {
+  if (!machine) return false
+  return (
+    Boolean(machine.failure_reason) ||
+    machine.camera_state === '连接失败' ||
+    machine.status === 'fault'
+  )
+}
+
+function isFrequencyMissingInCycle(cycle: RuntimeCycle): boolean {
+  if (cycle.state === 'FAILED') return false
+  return (
+    cycle.stages?.frequency_collection === 'failed' ||
+    cycle.errors.includes('FREQUENCY_NO_VALID_MEASUREMENT') ||
+    cycle.state === 'SAVING_RESULT' ||
+    cycle.state === 'COMMITTED'
+  )
+}
+
+/** 用后端工位映射和现场活动周期驱动舞台与头顶实时识别展示。Args: 聚合结果、SSE 快照。Returns: 三个工位。 */
 export function buildOverviewSlots(summary: OverviewSummary | null, snapshot: Snapshot | null) {
   const shares = allocateShares(summary?.slots.map((slot) => slot.total) ?? [])
   return positions.map((position, index) => {
     const slot = summary?.slots[index]
     const machineId = slot?.machine_id ?? null
-    const machine = snapshot?.machines.find((item) => item.id === String(machineId))
+    const machineIdStr = machineId === null ? '' : String(machineId)
+    const machine = machineId === null
+      ? undefined
+      : snapshot?.machines.find((item) => item.id === machineIdStr)
+    const isFault = Boolean(slot?.enabled) && hasMachineFault(machine)
     const connected =
       machine?.status === 'online' &&
       machine.camera_state === '相机已连接' &&
@@ -88,11 +178,89 @@ export function buildOverviewSlots(summary: OverviewSummary | null, snapshot: Sn
         ? 'unconfigured'
         : !slot?.enabled
           ? 'disabled'
-          : connected
-            ? 'running'
-            : 'disconnected'
+          : isFault
+            ? 'fault'
+            : connected
+              ? 'running'
+              : 'disconnected'
+
+    const latest = slot?.latest_record ?? null
+    const cycle = machine && slot?.enabled ? getCurrentOrLatestCycle(snapshot, machine) : undefined
+    const matchedLatest = latest && cycle && latest.cycle_id === cycle.cycle_id ? latest : null
+
+    // 1. 解析头顶 4 类 OCR 文字与刷新态（与频率、入库严格解耦）。
+    const ocrRunning = Boolean(
+      cycle && cycle.state === 'RUNNING' && cycle.stages?.character_recognition !== 'success',
+    )
+    const ocrFinished = Boolean(
+      cycle && (cycle.state === 'COMMITTED' || cycle.stages?.character_recognition === 'success'),
+    )
+    const cycleFailed = Boolean(cycle && cycle.state === 'FAILED')
+
+    let ocrSlots: OcrSlotData
+    let ocrDimmed = false
+    let ocrFinalizedKey = ''
+    if (machineId === null) {
+      ocrSlots = { ...EMPTY_SLOTS, serials: [] }
+    } else if (matchedLatest) {
+      ocrSlots = slotsFromRecord(matchedLatest)
+      ocrFinalizedKey = matchedLatest.cycle_id
+    } else if (ocrFinished && cycle) {
+      ocrSlots = splitOcrSlots(cycle.recognized_lines)
+      ocrFinalizedKey = cycle.cycle_id
+    } else if (cycleFailed) {
+      ocrSlots = { ...EMPTY_SLOTS, serials: [] }
+    } else if (ocrRunning && cycle) {
+      ocrSlots = resolvePreviousSlots(snapshot, machineIdStr, cycle.cycle_id, latest)
+      ocrDimmed = true
+    } else {
+      ocrSlots = slotsFromRecord(latest)
+      ocrFinalizedKey = latest?.cycle_id ?? ''
+    }
+
+    // 2. 解析频率状态与读数（覆盖 CLOSE 后短尾窗，频率结算即刻出数）。
+    let frequencyStatus: OverviewFrequencyStatus = 'empty'
+    let frequencyHz: number | null = null
+    if (machineId !== null) {
+      if (matchedLatest) {
+        if (matchedLatest.final_frequency_hz !== null) {
+          frequencyStatus = 'value'
+          frequencyHz = matchedLatest.final_frequency_hz
+        } else {
+          frequencyStatus = 'missing'
+        }
+      } else if (cycle) {
+        if (cycle.state === 'RUNNING' && cycle.stages?.frequency_collection === 'running') {
+          frequencyStatus = 'measuring'
+        } else if (cycle.final_frequency_hz !== null) {
+          frequencyStatus = 'value'
+          frequencyHz = cycle.final_frequency_hz
+        } else if (isFrequencyMissingInCycle(cycle)) {
+          frequencyStatus = 'missing'
+        }
+      } else if (latest) {
+        if (latest.final_frequency_hz !== null) {
+          frequencyStatus = 'value'
+          frequencyHz = latest.final_frequency_hz
+        } else if (latest.needs_review && !latest.reviewed_at) {
+          frequencyStatus = 'missing'
+        }
+      }
+    }
+
+    // 3. 判定单机最新周期是否仍待人工复核。
+    const needsReview = Boolean(
+      machineId !== null &&
+        (matchedLatest
+          ? matchedLatest.needs_review && !matchedLatest.reviewed_at
+          : !cycle && latest
+            ? latest.needs_review && !latest.reviewed_at
+            : cycle && frequencyStatus === 'missing'),
+    )
+
     const motion = machine && slotState === 'running' ? animationState(snapshot, machine) : null
-    const scanning = !!(motion?.capturing || motion?.frequencyListening)
+    // 3D 滚带仅跟随未关闭的现场活动周期，避免现场已停机时后台尾窗继续驱动滚带。
+    const scanning = Boolean(motion?.capturing || motion?.frequencyListening)
     const stage: MachineStageKey =
       slotState === 'running'
         ? scanning
@@ -116,21 +284,24 @@ export function buildOverviewSlots(summary: OverviewSummary | null, snapshot: Sn
       stage,
       share: shares[index] ?? null,
       counts: slot,
-      latest: slot?.latest_record ?? null,
+      latest,
+      ocrSlots,
+      extraSerialCount: Math.max(0, ocrSlots.serials.length - 1),
+      ocrDimmed,
+      ocrFinalizedKey,
+      displayLines: flattenSlotLines(ocrSlots),
+      frequencyStatus,
+      frequencyHz,
+      needsReview,
+      failureReason: machine?.failure_reason ?? '',
     }
   })
 }
 
 export type OverviewSlotMachine = ReturnType<typeof buildOverviewSlots>[number]
-export const tourDurationMs = 6500
-
-/** 巡屏依次选中全线和已配置工位。 */
-export function nextTourSlot(slots: OverviewSlotMachine[], current: OverviewScope): OverviewScope {
-  const order = [null, ...slots.filter((slot) => slot.configured).map((slot) => slot.slotIndex)]
-  return order[(order.indexOf(current) + 1) % order.length]
-}
 export const slotStateLabels: Record<OverviewSlotState, string> = {
   running: '运行',
+  fault: '故障',
   disconnected: '未连接',
   disabled: '已停用',
   unconfigured: '未配置',
@@ -145,6 +316,15 @@ export function formatFrequency(value: number | null | undefined) {
   return value == null ? '—' : `${value} Hz`
 }
 
+export function formatSlotFrequency(
+  status: OverviewFrequencyStatus,
+  value: number | null | undefined,
+) {
+  if (status === 'measuring') return '测频中'
+  if (status === 'missing') return '缺频'
+  return formatFrequency(value)
+}
+
 export function formatBucket(key: string, period: OverviewPeriod) {
   if (period === 'today') return key.slice(11) + ':00'
   return period === 'week' ? key.slice(5).replace('-', '/') : Number(key.slice(8)) + '日'
@@ -157,6 +337,16 @@ export function formatOverviewDate(summary: OverviewSummary) {
   if (summary.period === 'today') return end.slice(0, 4) + '年' + monthDay(end)
   const endYear = end.slice(0, 4) !== start.slice(0, 4) ? end.slice(0, 4) + '年' : ''
   return `${start.slice(0, 4)}年${monthDay(start)} — ${endYear}${monthDay(end)}`
+}
+
+export const tourDurationMs = 6500
+
+/** 巡屏在全线和已配置工位之间轮转，无配置时按三个物理工位依次展示。 */
+export function nextTourSlot(slots: readonly OverviewSlotMachine[], current: OverviewScope): OverviewScope {
+  const configured = slots.filter((slot) => slot.configured).map((slot) => slot.slotIndex)
+  const order: OverviewScope[] = [null, ...(configured.length ? configured : slots.map((slot) => slot.slotIndex))]
+  const index = order.indexOf(current)
+  return order[(index + 1) % order.length]!
 }
 
 export interface ChartSeries {

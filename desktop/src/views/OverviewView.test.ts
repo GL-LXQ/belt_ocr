@@ -1,8 +1,9 @@
 import { defineComponent, h, KeepAlive, nextTick, ref } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import OverviewView from './OverviewView.vue'
-import { runtime } from '../composables/useRuntime'
+import { connection, runtime, runtimeError } from '../composables/useRuntime'
 import * as engine from '../lib/overviewTwinEngine'
 import type { OverviewPeriod, OverviewSummary } from '../lib/overview'
 import { overviewFixture, overviewSnapshot, runtimeCycle, runtimeMachine } from '../testOverview'
@@ -35,12 +36,16 @@ function stubEngine() {
 }
 
 beforeEach(() => {
+  connection.value = 'connected'
+  runtimeError.value = ''
   runtime.value = overviewSnapshot()
 })
 afterEach(() => {
   wrapper?.unmount()
   wrapper = undefined
   runtime.value = null
+  runtimeError.value = ''
+  connection.value = 'closed'
   vi.restoreAllMocks()
   vi.useRealTimers()
 })
@@ -311,5 +316,367 @@ describe('真实数据总览', () => {
     await wrapper.get('[data-control="tour"]').trigger('click')
     await vi.advanceTimersByTimeAsync(6500)
     expect(wrapper.get('.meta-pill').text()).toBe('甲线')
+  })
+
+  it('头顶吊牌紧凑 2 行展示 4 类 OCR 文字与刷新时序，支持压暗留旧字、即时出字、失败清空与人工改字同步', async () => {
+    stubEngine()
+    let data = overviewFixture('today')
+    data.slots[0]!.latest_record = {
+      machine_id: 5,
+      machine_name: '甲线',
+      cycle_id: 'c-prev',
+      finish_time: '2026-02-01T02:20:00+08:00',
+      final_frequency_hz: 118.4,
+      recognized_lines: ['OLD-LONG-MODEL', '1111111A', '1111112A', '1111113A', '321', '45'],
+      reviewed_lines: null,
+      reviewed_items: null,
+      needs_review: false,
+      reviewed_at: null,
+    }
+    data.slots[1]!.machine_id = null
+    data.slots[1]!.machine_name = null
+    data.slots[1]!.enabled = false
+    data.slots[1]!.latest_record = null
+    setupApi(() => data)
+
+    wrapper = mount(OverviewView)
+    await flushPromises()
+
+    // 1. 待机展示 4 类紧凑 2 行，多条 8 位带 +N，未配置工位不渲染文字区。
+    const badge1 = () => wrapper!.get('[data-badge-id="1"]')
+    expect(badge1().get('[data-ocr-slot="long"]').text()).toBe('OLD-LONG-MODEL')
+    expect(badge1().get('[data-ocr-slot="8"]').text()).toBe('1111111A')
+    expect(badge1().get('[data-ocr-slot="8-extra"]').text()).toBe('+2')
+    expect(badge1().get('[data-ocr-slot="3"]').text()).toBe('321')
+    expect(badge1().get('[data-ocr-slot="2"]').text()).toBe('45')
+    expect(wrapper.get('[data-badge-id="2"]').find('[data-testid="machine-ocr-lines"]').exists()).toBe(
+      false,
+    )
+
+    // 2. 新周期采图/OCR 进行中，压暗保留上一轮文字不闪白。
+    const runningCycle = {
+      ...runtimeCycle('c-live', 'RUNNING', '5'),
+      stages: {
+        cycle_start: 'success',
+        image_capture: 'running',
+        frequency_collection: 'running',
+        character_recognition: 'running',
+      },
+    }
+    runtime.value = overviewSnapshot([runningCycle], [runtimeMachine('5', { active_cycle_id: 'c-live' })])
+    await nextTick()
+    expect(badge1().get('[data-testid="machine-ocr-lines"]').classes()).toContain('is-dimmed')
+    expect(badge1().get('[data-ocr-slot="long"]').text()).toBe('OLD-LONG-MODEL')
+
+    // 3. OCR 完成瞬间立刻刷出新字并取消压暗，不等 CLOSE 与落库（仅 1 条 8 位不带 +N，缺 3 位显 —）。
+    runtime.value = overviewSnapshot(
+      [
+        {
+          ...runningCycle,
+          stages: {
+            ...runningCycle.stages,
+            image_capture: 'success',
+            character_recognition: 'success',
+          },
+          recognized_lines: ['NEW-BELT-MODEL', '2222222B', '88'],
+        },
+      ],
+      [runtimeMachine('5', { active_cycle_id: 'c-live' })],
+    )
+    await nextTick()
+    expect(badge1().get('[data-testid="machine-ocr-lines"]').classes()).not.toContain('is-dimmed')
+    expect(badge1().get('[data-ocr-slot="long"]').text()).toBe('NEW-BELT-MODEL')
+    expect(badge1().get('[data-ocr-slot="8"]').text()).toBe('2222222B')
+    expect(badge1().find('[data-ocr-slot="8-extra"]').exists()).toBe(false)
+    expect(badge1().get('[data-ocr-slot="3"]').text()).toBe('—')
+    expect(badge1().get('[data-ocr-slot="2"]').text()).toBe('88')
+
+    // 4. 本轮失败或 0 字结果时清空为 —，不残留旧文字。
+    runtime.value = overviewSnapshot(
+      [
+        {
+          ...runtimeCycle('c-empty-ocr', 'RUNNING', '5'),
+          stages: {
+            cycle_start: 'success',
+            image_capture: 'success',
+            character_recognition: 'success',
+            frequency_collection: 'running',
+          },
+          recognized_lines: [],
+        },
+      ],
+      [runtimeMachine('5', { active_cycle_id: 'c-empty-ocr' })],
+    )
+    await nextTick()
+    expect(badge1().get('[data-ocr-slot="long"]').text()).toBe('—')
+    expect(badge1().get('[data-ocr-slot="8"]').text()).toBe('—')
+
+    runtime.value = overviewSnapshot(
+      [
+        {
+          ...runtimeCycle('c-fail', 'FAILED', '5'),
+          stages: { cycle_start: 'success', image_capture: 'failed' },
+          recognized_lines: [],
+        },
+      ],
+      [runtimeMachine('5')],
+    )
+    await nextTick()
+    expect(badge1().get('[data-ocr-slot="long"]').text()).toBe('—')
+    expect(badge1().get('[data-ocr-slot="8"]').text()).toBe('—')
+    expect(badge1().get('[data-ocr-slot="3"]').text()).toBe('—')
+    expect(badge1().get('[data-ocr-slot="2"]').text()).toBe('—')
+
+    // 5. 落库且在历史页人工改字或主动清空后回到总览，同步显示修订后文字。
+    data = overviewFixture('today')
+    data.slots[0]!.latest_record = {
+      machine_id: 5,
+      machine_name: '甲线',
+      cycle_id: 'c-live',
+      finish_time: '2026-02-01T02:25:00+08:00',
+      final_frequency_hz: 121.6,
+      recognized_lines: ['RAW-TEXT'],
+      reviewed_lines: ['MANUAL-REVISED', '9999999Z', '777', '12'],
+      reviewed_items: [
+        { category: 'long', text: 'MANUAL-REVISED' },
+        { category: '8', text: '9999999Z' },
+        { category: '3', text: '777' },
+        { category: '2', text: '12' },
+      ],
+      needs_review: true,
+      reviewed_at: '2026-02-01T02:26:00+08:00',
+    }
+    runtime.value = overviewSnapshot(
+      [{ ...runtimeCycle('c-live', 'COMMITTED', '5'), recognized_lines: ['RAW-TEXT'] }],
+      [runtimeMachine('5')],
+    )
+    await flushPromises()
+    expect(badge1().get('[data-ocr-slot="long"]').text()).toBe('MANUAL-REVISED')
+    expect(badge1().get('[data-ocr-slot="8"]').text()).toBe('9999999Z')
+    expect(badge1().get('[data-ocr-slot="3"]').text()).toBe('777')
+    expect(badge1().get('[data-ocr-slot="2"]').text()).toBe('12')
+
+    // 人工主动清空文字时全部显示 —，不回退原始 OCR 字。
+    data = overviewFixture('today')
+    data.slots[0]!.latest_record = {
+      machine_id: 5,
+      machine_name: '甲线',
+      cycle_id: 'c-cleared',
+      finish_time: '2026-02-01T02:27:00+08:00',
+      final_frequency_hz: 121.6,
+      recognized_lines: ['RAW-LONG-TEXT', '1234567A'],
+      reviewed_lines: [],
+      reviewed_items: [],
+      needs_review: false,
+      reviewed_at: null,
+    }
+    runtime.value = overviewSnapshot(
+      [{ ...runtimeCycle('c-cleared', 'COMMITTED', '5'), recognized_lines: ['RAW-LONG-TEXT', '1234567A'] }],
+      [runtimeMachine('5')],
+    )
+    await flushPromises()
+    expect(badge1().get('[data-ocr-slot="long"]').text()).toBe('—')
+    expect(badge1().get('[data-ocr-slot="8"]').text()).toBe('—')
+  })
+
+  it('频率严格跟 frequency_collection 走：短尾窗保持测频中、结算即出数、缺频显缺频不漏英文、人工补录同步', async () => {
+    stubEngine()
+    let data = overviewFixture('today')
+    setupApi(() => data)
+    wrapper = mount(OverviewView)
+    await flushPromises()
+
+    const hzEl = () => wrapper!.get('[data-side-id="1"] .ms-hz-val')
+
+    // 1. 收到 CLOSE 进入短尾窗（onsite_phase_closed=true, active_cycle_id=null），frequency_collection 仍在运行。
+    runtime.value = overviewSnapshot(
+      [
+        {
+          ...runtimeCycle('c-tail', 'RUNNING', '5'),
+          onsite_phase_closed: true,
+          stages: {
+            cycle_start: 'success',
+            image_capture: 'success',
+            character_recognition: 'success',
+            frequency_collection: 'running',
+          },
+          final_frequency_hz: null,
+        },
+      ],
+      [runtimeMachine('5', { active_cycle_id: null })],
+    )
+    await nextTick()
+    expect(hzEl().text()).toBe('测频中')
+    expect(hzEl().attributes('data-freq-status')).toBe('measuring')
+
+    // 2. 频率结算拿到有效值（即使 OCR 仍在跑且未入库），立即更新真实 Hz。
+    runtime.value = overviewSnapshot(
+      [
+        {
+          ...runtimeCycle('c-tail', 'RUNNING', '5'),
+          onsite_phase_closed: true,
+          stages: {
+            cycle_start: 'success',
+            image_capture: 'success',
+            character_recognition: 'running',
+            frequency_collection: 'success',
+          },
+          final_frequency_hz: 138.6,
+        },
+      ],
+      [runtimeMachine('5', { active_cycle_id: null })],
+    )
+    await nextTick()
+    expect(hzEl().text()).toBe('138.6 Hz')
+    expect(hzEl().attributes('data-freq-status')).toBe('value')
+
+    // 3. 结算缺频时显示琥珀态「缺频」，页面任何位置都不暴露 FREQUENCY_NO_VALID_MEASUREMENT。
+    runtime.value = overviewSnapshot(
+      [
+        {
+          ...runtimeCycle('c-miss', 'COMMITTED', '5'),
+          stages: {
+            cycle_start: 'success',
+            image_capture: 'success',
+            character_recognition: 'success',
+            frequency_collection: 'failed',
+            evidence_storage: 'success',
+          },
+          final_frequency_hz: null,
+          errors: ['FREQUENCY_NO_VALID_MEASUREMENT'],
+        },
+      ],
+      [runtimeMachine('5')],
+    )
+    await flushPromises()
+    expect(hzEl().text()).toBe('缺频')
+    expect(hzEl().attributes('data-freq-status')).toBe('missing')
+    expect(wrapper.text()).not.toContain('FREQUENCY_NO_VALID_MEASUREMENT')
+
+    // 4. 历史页人工补录频率后，总览侧卡立即同步为补录后的频率。
+    data = overviewFixture('today')
+    data.slots[0]!.latest_record = {
+      machine_id: 5,
+      machine_name: '甲线',
+      cycle_id: 'c-miss',
+      finish_time: '2026-02-01T02:27:00+08:00',
+      final_frequency_hz: 141.2,
+      recognized_lines: ['1234567A', '02'],
+      reviewed_lines: null,
+      reviewed_items: null,
+      needs_review: true,
+      reviewed_at: '2026-02-01T02:28:00+08:00',
+    }
+    runtime.value = overviewSnapshot(
+      [
+        {
+          ...runtimeCycle('c-miss', 'COMMITTED', '5'),
+          final_frequency_hz: null,
+          errors: ['FREQUENCY_NO_VALID_MEASUREMENT'],
+        },
+        runtimeCycle('c-refresh', 'COMMITTED', '5'),
+      ],
+      [runtimeMachine('5')],
+    )
+    // 将活动/最新周期对齐 c-miss 验证同 cycle 人工补录覆盖旧快照 null。
+    runtime.value = overviewSnapshot(
+      [
+        {
+          ...runtimeCycle('c-miss', 'COMMITTED', '5'),
+          final_frequency_hz: null,
+          errors: ['FREQUENCY_NO_VALID_MEASUREMENT'],
+        },
+      ],
+      [runtimeMachine('5')],
+    )
+    await flushPromises()
+    expect(hzEl().text()).toBe('141.2 Hz')
+    expect(hzEl().attributes('data-freq-status')).toBe('value')
+  })
+
+  it('待复核入口、单机故障跳转（不触发聚焦）、单机待复核标、超 3 机提示与 warRoom 告警均正常', async () => {
+    stubEngine()
+    const data = overviewFixture('today')
+    data.today_pending_review_count = 4
+    data.slots[0]!.latest_record = {
+      machine_id: 5,
+      machine_name: '甲线',
+      cycle_id: 'c-rev',
+      finish_time: '2026-02-01T02:20:00+08:00',
+      final_frequency_hz: null,
+      recognized_lines: ['LONG-MODEL', '1234567A', '123', '45'],
+      reviewed_lines: null,
+      reviewed_items: null,
+      needs_review: true,
+      reviewed_at: null,
+    }
+    setupApi(() => data)
+
+    runtime.value = {
+      ...overviewSnapshot([], [
+        runtimeMachine('5', { warning: '频率仪已黑屏，请开启频率仪' }),
+        runtimeMachine('17', {
+          machine_name: '乙线',
+          camera_state: '连接失败',
+          failure_reason: '相机断线',
+          status: 'fault',
+        }),
+        runtimeMachine('31', { machine_name: '丙线', enabled: true }),
+        runtimeMachine('42', { machine_name: '丁线', enabled: true }),
+      ]),
+      io_status: 'disconnected',
+    }
+    connection.value = 'reconnecting'
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }],
+    })
+    await router.push('/overview')
+    await router.isReady()
+    wrapper = mount(OverviewView, { global: { plugins: [router] } })
+    await flushPromises()
+
+    // 1. 启用超过 3 台机时顶部给出轻提示。
+    expect(wrapper.get('.system-alert-stack').text()).toContain('总览仅展示前 3 台启用机台')
+    expect(wrapper.get('.system-alert-stack').text()).toContain('IO 通信中断，正在重连')
+    expect(wrapper.get('.system-alert-stack').text()).toContain('5：频率仪已黑屏，请开启频率仪')
+
+    // 2. 单机待复核标显示在吊牌，2 位码不附加争议标黄类名。
+    const badge1 = wrapper.get('[data-badge-id="1"]')
+    expect(badge1.get('[data-testid="machine-review-pill"]').text()).toBe('待复核')
+    expect(badge1.get('[data-ocr-slot="2"]').classes()).not.toContain('code-disputed')
+
+    // 3. 故障机台显示红色「故障」，点击「异常 →」跳转且不触发单机聚焦。
+    const badge2 = wrapper.get('[data-badge-id="2"]')
+    expect(badge2.attributes('data-slot-state')).toBe('fault')
+    expect(badge2.get('.m-stage-pill').text()).toBe('故障')
+    await badge2.get('[data-testid="machine-fault-link"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/abnormal')
+    expect(router.currentRoute.value.query).toEqual({ machine_id: '17' })
+    expect(wrapper.get('.meta-pill').text()).toBe('全产线')
+
+    // 4. 顶部今日待复核入口醒目可点，跳转历史待复核。
+    const reviewBtn = wrapper.get('[data-testid="overview-pending-review"]')
+    expect(reviewBtn.classes()).toContain('has-pending')
+    expect(reviewBtn.text()).toContain('4')
+    await reviewBtn.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/history')
+    expect(router.currentRoute.value.query).toEqual({ review_status: 'pending' })
+
+    // 5. warRoom 大屏全屏态仍浮现顶部告警，且大屏内无启停按钮。
+    await wrapper.get('[data-control="warroom"]').trigger('click')
+    await nextTick()
+    expect(wrapper.get('.overview-stage').classes()).toContain('is-war-room')
+    expect(wrapper.get('.overview-stage.is-war-room .system-alert-stack').text()).toContain(
+      'IO 通信中断，正在重连',
+    )
+    expect(wrapper.get('.overview-stage.is-war-room .system-alert-stack').text()).toContain(
+      '实时连接中断，当前为最后一次同步状态',
+    )
+    expect(wrapper.get('.overview-stage.is-war-room').text()).not.toContain('启动监测')
+    expect(wrapper.get('.overview-stage.is-war-room').text()).not.toContain('停止监测')
   })
 })

@@ -397,7 +397,18 @@ code,
   color: var(--el-text-color-secondary);
   font-variant-numeric: tabular-nums;
 }
-/* 监测与连接状态只保留圆点和文字。 */
+/* 监测与连接状态只保留圆点和文字，顶栏监测控制紧凑成组。 */
+.monitoring-control {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+.monitoring-action-btn {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 12px;
+}
 .monitoring-status,
 .connection-status {
   display: inline-flex;

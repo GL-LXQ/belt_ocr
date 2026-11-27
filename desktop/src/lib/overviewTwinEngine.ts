@@ -804,7 +804,8 @@ function createFrontOledPanel(machineCode: string) {
 
   function render(stage: MachineStageKey, hzVal: number | null) {
     const isUnconfigured = stage === 'unconfigured'
-    const isOfflineStage = isUnconfigured || stage === 'standby' || stage === 'disconnected'
+    const isOfflineStage =
+      isUnconfigured || stage === 'standby' || stage === 'disconnected' || stage === 'fault'
     const hzText = hzVal === null ? '—' : `${hzVal} Hz`
     const sig = `${machineCode}-${stage}-${hzText}`
     if (sig === lastSig) return
@@ -841,6 +842,9 @@ function createFrontOledPanel(machineCode: string) {
     if (isUnconfigured) {
       accentCol = '#66bfff'
       statusLabel = 'UNCONFIGURED'
+    } else if (stage === 'fault') {
+      accentCol = '#ff4d5e'
+      statusLabel = 'DEVICE · FAULT'
     } else if (stage === 'disconnected') {
       accentCol = '#f4a13c'
       statusLabel = 'CAM · OFFLINE'
@@ -857,11 +861,13 @@ function createFrontOledPanel(machineCode: string) {
     ctx.save()
     ctx.strokeStyle = isUnconfigured
       ? 'rgba(104, 198, 255, 0.44)'
-      : stage === 'disconnected'
-        ? 'rgba(244, 161, 60, 0.44)'
-        : stage === 'standby'
-          ? 'rgba(255, 94, 110, 0.44)'
-          : 'rgba(132, 206, 255, 0.22)'
+      : stage === 'fault'
+        ? 'rgba(255, 77, 94, 0.56)'
+        : stage === 'disconnected'
+          ? 'rgba(244, 161, 60, 0.44)'
+          : stage === 'standby'
+            ? 'rgba(255, 94, 110, 0.44)'
+            : 'rgba(132, 206, 255, 0.22)'
     ctx.lineWidth = 2
     if (isUnconfigured) ctx.setLineDash([8, 6])
     ctx.strokeRect(4, 4, width - 8, height - 8)
@@ -1967,7 +1973,7 @@ export function createOverviewTwinEngine(
     rightSlideGroup.add(largeHit)
 
     // 将末条入库喷码绘制到真实工位的皮带表面。
-    const beltPrint = createPrintedBeltCanvasTexture(cfg.latest?.recognized_lines ?? [])
+    const beltPrint = createPrintedBeltCanvasTexture(cfg.displayLines)
     const beltOuterMat = new THREE.MeshStandardMaterial({
       map: beltPrint.texture,
       roughness: 0.74,
@@ -2181,7 +2187,7 @@ export function createOverviewTwinEngine(
     redrawOcrHoloTexture(
       ocrHolo.canvas,
       ocrHolo.texture,
-      cfg.latest?.recognized_lines ?? [],
+      cfg.displayLines,
       cfg.scanning,
     )
     const ocrHoloMat = new THREE.MeshBasicMaterial({
@@ -2268,7 +2274,7 @@ export function createOverviewTwinEngine(
     root.add(rippleMesh)
 
     ringBelt.update(RIGHT_ROLLER_EXTENDED_X, 1)
-    freqDisplay.renderDigits(cfg.latest?.final_frequency_hz ?? null, 'idle', 0)
+    freqDisplay.renderDigits(cfg.frequencyHz, 'idle', 0)
 
     // 收集可切换为全息蓝图虚影态的实体网格，并为关键主体轮廓附加 CAD 工程线框。
     const skipGhostSet = new Set<THREE.Object3D>([
@@ -2762,14 +2768,17 @@ export function createOverviewTwinEngine(
       const isHov = hoveredSlot === rig.cfg.slotIndex
 
       if (rig.cfg.slotState !== 'running') {
-        // 非运行态：区分为「未配置空工位全息虚影」、「相机未连接静止态」与「已停用待机态」。
+        // 非运行态：区分为「未配置空工位」、「故障态」、「相机未连接静止态」与「已停用待机态」。
         const isUnconfigured = rig.cfg.slotState === 'unconfigured'
+        const isFault = rig.cfg.slotState === 'fault'
         const isDisconnected = rig.cfg.slotState === 'disconnected'
-        const inactiveStage = isUnconfigured
+        const inactiveStage: MachineStageKey = isUnconfigured
           ? 'unconfigured'
-          : isDisconnected
-            ? 'disconnected'
-            : 'standby'
+          : isFault
+            ? 'fault'
+            : isDisconnected
+              ? 'disconnected'
+              : 'standby'
         rig.stage = inactiveStage
         rig.extension += (1.0 - rig.extension) * Math.min(1, deltaSec * 6)
         rig.ringBelt.group.position.set(0, 0, 0)
@@ -2786,14 +2795,14 @@ export function createOverviewTwinEngine(
         rig.tensionGaugeBar.scale.x = gaugeLen
         rig.tensionGaugeBar.position.x = gaugeLeft + gaugeLen * 0.5
 
-        const mutedHex = isUnconfigured ? 0x52a8eb : 0x4e637d
+        const mutedHex = isUnconfigured ? 0x52a8eb : isFault ? 0x8f333e : 0x4e637d
         const holoPulse = 0.78 + 0.22 * Math.sin(elapsedSec * 1.7 + idx)
-        rig.frontOled.render(inactiveStage, rig.cfg.latest?.final_frequency_hz ?? null)
+        rig.frontOled.render(inactiveStage, rig.cfg.frequencyHz)
         rig.encoderGlowMat.color.setHex(mutedHex)
         rig.encoderGlowMat.opacity = isUnconfigured ? 0.24 * holoPulse : 0.16
         rig.tensionGaugeMat.color.setHex(mutedHex)
         rig.tensionGaugeMat.opacity = isUnconfigured ? 0.2 : 0.22
-        rig.limitLedMat.color.setHex(isUnconfigured ? 0x4b8ec4 : 0x4b5c73)
+        rig.limitLedMat.color.setHex(isUnconfigured ? 0x4b8ec4 : isFault ? 0xff4d5e : 0x4b5c73)
         rig.camSideLightMat.color.setHex(mutedHex)
         rig.camSideLightMat.opacity = isUnconfigured ? 0.22 : 0.18
         rig.colGuideMat.color.setHex(mutedHex)
@@ -2803,7 +2812,9 @@ export function createOverviewTwinEngine(
         rig.scanLineMat.opacity = 0
         rig.ocrHoloMat.opacity += (0 - rig.ocrHoloMat.opacity) * Math.min(1, deltaSec * 8)
         rig.ringLightMat.color.setHex(mutedHex)
-        rig.camLedMat.color.setHex(isUnconfigured ? 0x5ba8e6 : isDisconnected ? 0xe09634 : 0x5d718c)
+        rig.camLedMat.color.setHex(
+          isUnconfigured ? 0x5ba8e6 : isFault ? 0xff4d5e : isDisconnected ? 0xe09634 : 0x5d718c,
+        )
         rig.barLightDiffMat.color.setHex(isUnconfigured ? 0x3b6d9e : 0x52657c)
         rig.ledMat.color.setHex(mutedHex)
         rig.ledMat.emissive.setHex(isUnconfigured ? 0x2064a6 : 0x28364a)
@@ -2860,7 +2871,7 @@ export function createOverviewTwinEngine(
         redrawOcrHoloTexture(
           rig.ocrHolo.canvas,
           rig.ocrHolo.texture,
-          rig.cfg.latest?.recognized_lines ?? [],
+          rig.cfg.displayLines,
           isScanning,
         )
       }
@@ -2906,7 +2917,7 @@ export function createOverviewTwinEngine(
       const lockedHex = 0x54efbd
       const activeHex = rig.stage === 'locked' || rig.flash > 0.12 ? lockedHex : 0x5ec6f8
 
-      rig.frontOled.render(rig.stage, rig.cfg.latest?.final_frequency_hz ?? null)
+      rig.frontOled.render(rig.stage, rig.cfg.frequencyHz)
       rig.encoderGlowMat.color.setHex(activeHex)
       rig.encoderGlowMat.opacity =
         (isScanning ? 0.88 : rig.stage === 'locked' ? 0.82 : 0.34) + rig.flash * 0.18
@@ -2980,7 +2991,7 @@ export function createOverviewTwinEngine(
 
       rig.freqOp += (freqTargetOp - rig.freqOp) * Math.min(1, deltaSec * 8.5)
       rig.freqDisplay.renderDigits(
-        rig.cfg.latest?.final_frequency_hz ?? null,
+        rig.cfg.frequencyHz,
         rig.stage,
         rig.lockGleam,
       )
@@ -3182,13 +3193,11 @@ export function createOverviewTwinEngine(
           rig.flash = rig.lockGleam = rig.lockPop = rig.waveSurge = 0
           rig.rippleProg = rig.crownBurstProg = 1
         }
-        if (
-          previous.latest?.recognized_lines.join(' ') !== slot.latest?.recognized_lines.join(' ')
-        ) {
+        if (previous.displayLines.join(' ') !== slot.displayLines.join(' ')) {
           redrawBeltPrintTexture(
             rig.beltPrint.canvas,
             rig.beltPrint.texture,
-            slot.latest?.recognized_lines ?? [],
+            slot.displayLines,
           )
           rig.holoDirty = true
         }

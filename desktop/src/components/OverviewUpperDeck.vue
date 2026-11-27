@@ -807,6 +807,7 @@ onBeforeUnmount(() => cancelAnimationFrame(frame))
   box-shadow: 0 0 6px rgba(244, 161, 60, 0.72);
 }
 
+.m-bar-btn.is-fault .m-bar-dot,
 .m-bar-btn.is-standby .m-bar-dot {
   background: var(--ov-danger);
   box-shadow: 0 0 6px rgba(255, 77, 94, 0.76);

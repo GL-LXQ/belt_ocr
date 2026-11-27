@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   computed,
+  inject,
   onActivated,
   onBeforeUnmount,
   onDeactivated,
@@ -10,12 +11,14 @@ import {
   shallowRef,
   watch,
 } from 'vue'
+import { routerKey } from 'vue-router'
 import OverviewUpperDeck from '../components/OverviewUpperDeck.vue'
+import RuntimeAlertBanner from '../components/RuntimeAlertBanner.vue'
 import { runtime } from '../composables/useRuntime'
 import { api, errorText } from '../lib/api'
 import {
   buildOverviewSlots,
-  formatFrequency,
+  formatSlotFrequency,
   formatOverviewDate,
   quantityFormat,
   machineStageLabels,
@@ -32,6 +35,8 @@ import {
   type OverviewTwinEngine,
   type TwinFrameOverlay,
 } from '../lib/overviewTwinEngine'
+
+const router = inject(routerKey, null)
 
 const periodOptions: { value: OverviewPeriod; label: string }[] = [
   { value: 'today', label: '今日' },
@@ -68,6 +73,11 @@ const displayedSummary = computed(() =>
 const dateRangeLabel = computed(() =>
   displayedSummary.value ? formatOverviewDate(displayedSummary.value) : '',
 )
+const todayPendingReviewCount = computed(() => summary.value?.today_pending_review_count ?? 0)
+const overflowNotices = computed(() => {
+  const enabledCount = (runtime.value?.machines ?? []).filter((machine) => machine.enabled).length
+  return enabledCount > 3 ? ['总览仅展示前 3 台启用机台'] : []
+})
 
 const machineOverlayModels = computed(() =>
   machineSlots.value.map((slot) => {
@@ -83,6 +93,7 @@ const machineOverlayModels = computed(() =>
       code: slot.slotCode,
       isUnconfigured,
       isDisabled: state === 'disabled',
+      isFault: state === 'fault',
       isDisconnected: state === 'disconnected',
       isSelected,
       isDimmed: selectedSlot.value !== null && !isSelected,
@@ -91,7 +102,7 @@ const machineOverlayModels = computed(() =>
       stageClass: 'stage-' + stage,
       stageLabel: machineStageLabels[stage],
       periodLabel: isUnconfigured ? '空工位' : periodCardLabels[selectedPeriod.value],
-      liveHzText: formatFrequency(slot.latest?.final_frequency_hz),
+      liveHzText: formatSlotFrequency(slot.frequencyStatus, slot.frequencyHz),
       shareText: !count || slot.share === null ? '—' : slot.share.toFixed(1) + '%',
       barWidthPct: count ? (slot.share ?? 0) : 0,
       totalText: count ? quantityFormat.format(count.total) : '—',
@@ -104,6 +115,14 @@ const machineOverlayModels = computed(() =>
     }
   }),
 )
+
+function openReviewHistory() {
+  void router?.push({ path: '/history', query: { review_status: 'pending' } })
+}
+
+function openAbnormalForMachine(machineId: number) {
+  void router?.push({ path: '/abnormal', query: { machine_id: String(machineId) } })
+}
 
 let loadController: AbortController | null = null
 let queuedRefresh = false
@@ -152,14 +171,14 @@ const stageRootRef = ref<HTMLElement | null>(null)
 const webglContainerRef = ref<HTMLDivElement | null>(null)
 const tourBarRef = ref<HTMLDivElement | null>(null)
 
-const badgeElements = new Map<number, HTMLButtonElement>()
+const badgeElements = new Map<number, HTMLElement>()
 const progFillElements = new Map<number, HTMLSpanElement>()
 const sideCardElements = new Map<number, HTMLButtonElement>()
 const sidePinElements = new Map<number, HTMLSpanElement>()
 const sideCardMetrics = new Map<number, { pinX: number; height: number }>()
 
 function bindBadgeEl(machineId: number, el: unknown) {
-  if (el instanceof HTMLButtonElement) badgeElements.set(machineId, el)
+  if (el instanceof HTMLElement) badgeElements.set(machineId, el)
   else badgeElements.delete(machineId)
 }
 
@@ -183,18 +202,21 @@ function invalidateSideCardMetrics() {
 }
 
 // 触发机台吊牌斜角流光与右侧工位数据区分隔线脉冲。
-function triggerMachineLockVisuals(slotIndex: number) {
+function triggerBadgeGleam(slotIndex: number) {
   const badge = badgeElements.get(slotIndex)
+  if (!badge) return
+  badge.classList.remove('is-gleam')
+  void badge.offsetWidth
+  badge.classList.add('is-gleam')
+}
+
+function triggerMachineLockVisuals(slotIndex: number) {
+  triggerBadgeGleam(slotIndex)
   const card = sideCardElements.get(slotIndex)
-  for (const [element, name] of [
-    [badge, 'is-gleam'],
-    [card, 'pulse-commit'],
-  ] as const) {
-    if (!element) continue
-    element.classList.remove(name)
-    void element.offsetWidth
-    element.classList.add(name)
-  }
+  if (!card) return
+  card.classList.remove('pulse-commit')
+  void card.offsetWidth
+  card.classList.add('pulse-commit')
 }
 
 let twinEngine: OverviewTwinEngine | null = null
@@ -301,10 +323,23 @@ function machineConfiguration(snapshot: Snapshot | null) {
   )
 }
 
+const previousOcrKeys = new Map<number, string>()
 watch(
   machineSlots,
   (slots) => {
     twinEngine?.syncSlots(slots)
+    for (const slot of slots) {
+      const previousKey = previousOcrKeys.get(slot.slotIndex)
+      if (
+        previousKey !== undefined &&
+        slot.ocrFinalizedKey &&
+        slot.ocrFinalizedKey !== previousKey &&
+        !slot.ocrDimmed
+      ) {
+        triggerBadgeGleam(slot.slotIndex)
+      }
+      previousOcrKeys.set(slot.slotIndex, slot.ocrFinalizedKey)
+    }
   },
   { flush: 'sync' },
 )
@@ -540,12 +575,13 @@ onBeforeUnmount(() => {
       <span>正在加载 3D 空间数据总览…</span>
     </div>
 
-    <!-- 跟随 3 台 3D 机台相机正上方的状态吊牌与右上角宽矩阵数据区。 -->
+    <!-- 跟随 3 台 3D 机台相机正上方的状态吊牌（含紧凑 2 行 4 类 OCR 文字）与右上角宽矩阵数据区。 -->
     <div v-if="!webglUnavailable" class="world-badges">
       <template v-for="machine in machineOverlayModels" :key="machine.slotIndex">
-        <button
+        <div
           :ref="(el) => bindBadgeEl(machine.slotIndex, el)"
-          type="button"
+          role="button"
+          tabindex="0"
           class="m-badge"
           :class="[
             machine.stageClass,
@@ -553,12 +589,19 @@ onBeforeUnmount(() => {
               'is-selected': machine.isSelected,
               'is-dimmed': machine.isDimmed,
               'is-hovered': machine.isHovered,
+              'has-review': !machine.isFault && machine.needsReview,
             },
           ]"
           :style="{ '--slot-color': machine.color }"
           :data-badge-id="machine.slotIndex"
           :data-slot-state="machine.slotState"
           @click.stop="
+            handleScopeClick(selectedSlot === machine.slotIndex ? null : machine.slotIndex)
+          "
+          @keydown.enter.prevent="
+            handleScopeClick(selectedSlot === machine.slotIndex ? null : machine.slotIndex)
+          "
+          @keydown.space.prevent="
             handleScopeClick(selectedSlot === machine.slotIndex ? null : machine.slotIndex)
           "
           @pointerenter="handleHoverMachine(machine.slotIndex)"
@@ -573,9 +616,63 @@ onBeforeUnmount(() => {
               <span class="m-code">{{ machine.code }}</span>
               <span class="m-badge-name">{{ machine.name }}</span>
               <span class="m-stage-pill">{{ machine.stageLabel }}</span>
-              <span v-if="!machine.isUnconfigured" class="m-eq" aria-hidden="true"
+              <span
+                v-if="!machine.isFault && machine.needsReview"
+                class="m-review-pill"
+                data-testid="machine-review-pill"
+              >
+                待复核
+              </span>
+              <button
+                v-if="machine.isFault && machine.machineId !== null"
+                type="button"
+                class="m-fault-link"
+                data-testid="machine-fault-link"
+                @click.stop="openAbnormalForMachine(machine.machineId)"
+                @keydown.enter.stop
+                @keydown.space.stop
+              >
+                异常 →
+              </button>
+              <span v-else-if="!machine.isUnconfigured" class="m-eq" aria-hidden="true"
                 ><i /><i /><i
               /></span>
+            </span>
+            <span
+              v-if="!machine.isUnconfigured"
+              class="m-ocr-block"
+              :class="{ 'is-dimmed': machine.ocrDimmed }"
+              data-testid="machine-ocr-lines"
+            >
+              <span
+                class="m-ocr-long"
+                data-ocr-slot="long"
+                :title="machine.ocrSlots.longText || undefined"
+              >
+                {{ machine.ocrSlots.longText || '—' }}
+              </span>
+              <span class="m-ocr-sub">
+                <span class="m-ocr-serial-wrap">
+                  <span
+                    class="m-ocr-val"
+                    data-ocr-slot="8"
+                    :title="machine.ocrSlots.serials[0] || undefined"
+                  >
+                    {{ machine.ocrSlots.serials[0] || '—' }}
+                  </span>
+                  <span
+                    v-if="machine.extraSerialCount > 0"
+                    class="m-ocr-extra"
+                    data-ocr-slot="8-extra"
+                  >
+                    +{{ machine.extraSerialCount }}
+                  </span>
+                </span>
+                <span class="m-ocr-sep" aria-hidden="true">·</span>
+                <span class="m-ocr-val" data-ocr-slot="3">{{ machine.ocrSlots.code3 || '—' }}</span>
+                <span class="m-ocr-sep" aria-hidden="true">·</span>
+                <span class="m-ocr-val" data-ocr-slot="2">{{ machine.ocrSlots.code2 || '—' }}</span>
+              </span>
             </span>
             <span v-if="!machine.isUnconfigured" class="m-prog-track">
               <span :ref="(el) => bindProgFillEl(machine.slotIndex, el)" class="m-prog-fill" />
@@ -586,13 +683,14 @@ onBeforeUnmount(() => {
             <i class="m-stem-bead" />
             <i class="m-stem-anchor" />
           </span>
-        </button>
+        </div>
 
         <button
           :ref="(el) => bindSideCardEl(machine.slotIndex, el)"
           type="button"
           class="m-side-card"
           :class="{
+            'is-fault': machine.isFault,
             'is-disconnected': machine.isDisconnected,
             'is-standby': machine.isDisabled,
             'is-unconfigured': machine.isUnconfigured,
@@ -614,7 +712,13 @@ onBeforeUnmount(() => {
               <span class="ms-head-left">
                 <i class="ms-dot" aria-hidden="true" />
                 <span class="ms-period-txt">{{ machine.periodLabel }}</span>
-                <span class="ms-hz-val">{{ machine.liveHzText }}</span>
+                <span
+                  class="ms-hz-val"
+                  :class="`is-freq-${machine.frequencyStatus}`"
+                  :data-freq-status="machine.frequencyStatus"
+                >
+                  {{ machine.liveHzText }}
+                </span>
               </span>
               <span class="ms-head-right">
                 <span class="ms-bar-track">
@@ -652,28 +756,78 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="webglUnavailable" class="fallback-stations" aria-label="工位状态">
-      <button
+      <div
         v-for="machine in machineOverlayModels"
         :key="machine.slotIndex"
-        type="button"
+        role="button"
+        tabindex="0"
+        class="fallback-card"
         :data-fallback-slot="machine.slotIndex"
         :data-slot-state="machine.slotState"
         :aria-pressed="machine.isSelected"
         :style="{ '--slot-color': machine.color }"
         @click="handleScopeClick(machine.isSelected ? null : machine.slotIndex)"
+        @keydown.enter.prevent="handleScopeClick(machine.isSelected ? null : machine.slotIndex)"
+        @keydown.space.prevent="handleScopeClick(machine.isSelected ? null : machine.slotIndex)"
       >
-        <strong>{{ machine.scopeLabel }}</strong
-        ><span>{{ machine.stageLabel }}</span>
+        <div class="fallback-head">
+          <strong>{{ machine.scopeLabel }}</strong>
+          <span class="fallback-stage" :class="machine.stageClass">{{ machine.stageLabel }}</span>
+          <span v-if="!machine.isFault && machine.needsReview" class="m-review-pill">待复核</span>
+          <button
+            v-if="machine.isFault && machine.machineId !== null"
+            type="button"
+            class="m-fault-link"
+            data-testid="machine-fault-link"
+            @click.stop="openAbnormalForMachine(machine.machineId)"
+            @keydown.enter.stop
+            @keydown.space.stop
+          >
+            异常 →
+          </button>
+        </div>
         <span>{{ machine.totalText }} 条 · {{ machine.shareText }}</span>
-        <span>{{ machine.recentLabel }} {{ machine.recentText }} · {{ machine.liveHzText }}</span>
-        <small v-if="machine.latest?.recognized_lines.length">{{
-          machine.latest.recognized_lines.join(' · ')
-        }}</small>
-      </button>
+        <span>
+          {{ machine.recentLabel }} {{ machine.recentText }} ·
+          <span
+            class="ms-hz-val"
+            :class="`is-freq-${machine.frequencyStatus}`"
+            :data-freq-status="machine.frequencyStatus"
+          >
+            {{ machine.liveHzText }}
+          </span>
+        </span>
+        <div
+          v-if="!machine.isUnconfigured"
+          class="m-ocr-block fallback-ocr"
+          :class="{ 'is-dimmed': machine.ocrDimmed }"
+          data-testid="machine-ocr-lines"
+        >
+          <span class="m-ocr-long" data-ocr-slot="long">{{ machine.ocrSlots.longText || '—' }}</span>
+          <span class="m-ocr-sub">
+            <span class="m-ocr-serial-wrap">
+              <span class="m-ocr-val" data-ocr-slot="8">{{ machine.ocrSlots.serials[0] || '—' }}</span>
+              <span
+                v-if="machine.extraSerialCount > 0"
+                class="m-ocr-extra"
+                data-ocr-slot="8-extra"
+              >
+                +{{ machine.extraSerialCount }}
+              </span>
+            </span>
+            <span class="m-ocr-sep" aria-hidden="true">·</span>
+            <span class="m-ocr-val" data-ocr-slot="3">{{ machine.ocrSlots.code3 || '—' }}</span>
+            <span class="m-ocr-sep" aria-hidden="true">·</span>
+            <span class="m-ocr-val" data-ocr-slot="2">{{ machine.ocrSlots.code2 || '—' }}</span>
+          </span>
+        </div>
+      </div>
     </div>
 
-    <!-- 上半区：轻磨砂悬浮控制条 + 无边框三联精密光学数据总览屏。 -->
+    <!-- 上半区：全局告警条 + 轻磨砂悬浮控制条 + 无边框三联精密光学数据总览屏。 -->
     <section class="upper-deck-layer" aria-label="数据总览面板">
+      <RuntimeAlertBanner dark :extra-notices="overflowNotices" />
+
       <div class="control-row">
         <div class="glass-capsule top-left-hud">
           <button
@@ -692,6 +846,7 @@ onBeforeUnmount(() => {
             class="scope-btn"
             :class="{
               active: selectedSlot === machine.slotIndex,
+              'is-fault': machine.isFault,
               'is-disconnected': machine.isDisconnected,
               'is-standby': machine.isDisabled,
               'is-unconfigured': machine.isUnconfigured,
@@ -707,6 +862,18 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="glass-capsule top-right-hud">
+          <button
+            type="button"
+            class="review-hud-btn"
+            :class="{ 'has-pending': todayPendingReviewCount > 0 }"
+            data-testid="overview-pending-review"
+            @click="openReviewHistory"
+          >
+            <span>待复核</span>
+            <strong class="review-hud-count">{{ todayPendingReviewCount }}</strong>
+            <span v-if="todayPendingReviewCount > 0" aria-hidden="true">›</span>
+          </button>
+
           <div class="period-switch" role="tablist" aria-label="统计周期">
             <span
               class="period-thumb"
@@ -1007,9 +1174,52 @@ onBeforeUnmount(() => {
   box-shadow: 0 0 6px rgba(244, 161, 60, 0.72);
 }
 
+.scope-btn.is-fault .scope-dot,
 .scope-btn.is-standby .scope-dot {
   background: var(--ov-danger);
   box-shadow: 0 0 6px rgba(255, 77, 94, 0.72);
+}
+
+.review-hud-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: rgba(132, 204, 255, 0.06);
+  color: var(--ov-ink-3);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease;
+}
+
+.review-hud-btn:hover {
+  background: var(--ov-pill-hover);
+  color: var(--ov-ink-1);
+}
+
+.review-hud-btn.has-pending {
+  background: rgba(244, 161, 60, 0.18);
+  border-color: rgba(244, 161, 60, 0.56);
+  color: var(--ov-amber-ink);
+  font-weight: 650;
+}
+
+.review-hud-btn.has-pending:hover {
+  background: rgba(244, 161, 60, 0.28);
+  border-color: rgba(255, 196, 112, 0.78);
+}
+
+.review-hud-count {
+  font-family: var(--ov-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
 }
 
 .scope-btn.is-unconfigured {
@@ -1153,6 +1363,19 @@ onBeforeUnmount(() => {
 
 .m-badge.stage-disconnected .m-card {
   border-color: rgba(244, 161, 60, 0.44);
+}
+
+.m-badge.stage-fault {
+  --stem-col: rgba(255, 77, 94, 0.72);
+}
+
+.m-badge.stage-fault .m-card {
+  border-color: rgba(255, 77, 94, 0.62);
+  box-shadow: 0 10px 24px rgba(48, 8, 16, 0.54);
+}
+
+.m-badge.has-review .m-card {
+  border-color: rgba(244, 161, 60, 0.54);
 }
 
 .m-badge.stage-standby {
@@ -1314,6 +1537,7 @@ onBeforeUnmount(() => {
   box-shadow: 0 0 8px rgba(244, 161, 60, 0.8);
 }
 
+.m-badge.stage-fault .m-badge-led,
 .m-badge.stage-standby .m-badge-led {
   background: var(--ov-danger);
   box-shadow: 0 0 8px rgba(255, 77, 94, 0.82);
@@ -1397,11 +1621,122 @@ onBeforeUnmount(() => {
   font-weight: 700;
 }
 
+.m-badge.stage-fault .m-stage-pill,
 .m-badge.stage-standby .m-stage-pill {
   background: rgba(255, 77, 94, 0.2);
   border-color: rgba(255, 94, 110, 0.56);
   color: var(--ov-danger-ink);
   font-weight: 700;
+}
+
+.m-review-pill {
+  padding: 0.5px 5px;
+  border-radius: 4px;
+  background: rgba(244, 161, 60, 0.18);
+  border: 1px solid rgba(244, 161, 60, 0.54);
+  color: var(--ov-amber-ink);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 14px;
+  flex: none;
+}
+
+.m-fault-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.5px 6px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 94, 110, 0.62);
+  background: rgba(255, 77, 94, 0.22);
+  color: #ffc8ce;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 14px;
+  cursor: pointer;
+  flex: none;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.m-fault-link:hover {
+  background: rgba(255, 77, 94, 0.36);
+  border-color: rgba(255, 136, 148, 0.84);
+  color: #ffffff;
+}
+
+/* 头顶吊牌下半区紧凑 2 行 4 类 OCR 文字。 */
+.m-ocr-block {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(132, 206, 255, 0.16);
+  min-width: 196px;
+  max-width: 244px;
+  text-align: left;
+  font-family: var(--ov-font-mono);
+  font-variant-numeric: tabular-nums;
+  transition: opacity 180ms ease;
+}
+
+.m-ocr-block.is-dimmed {
+  opacity: 0.45;
+}
+
+.m-ocr-long {
+  display: block;
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 15px;
+  color: var(--ov-ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.m-ocr-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 15px;
+  color: var(--ov-ink-2);
+  min-width: 0;
+}
+
+.m-ocr-serial-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.m-ocr-val {
+  color: var(--ov-ink-2);
+}
+
+.m-ocr-extra {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 3.5px;
+  border-radius: 3px;
+  background: rgba(98, 198, 247, 0.2);
+  border: 1px solid rgba(114, 214, 255, 0.36);
+  color: var(--ov-cyan);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 13px;
+}
+
+.m-ocr-sep {
+  color: var(--ov-ink-4);
+  flex: none;
 }
 
 .m-badge.stage-scanning .m-stage-pill {
@@ -1644,6 +1979,11 @@ onBeforeUnmount(() => {
   --line-col: rgba(118, 142, 174, 0.34);
 }
 
+.m-side-card.is-fault {
+  --pin-col: rgba(255, 77, 94, 0.78);
+  --line-col: rgba(255, 94, 110, 0.44);
+}
+
 .m-side-card.is-standby {
   --pin-col: rgba(255, 94, 110, 0.62);
   --line-col: rgba(118, 142, 174, 0.32);
@@ -1756,13 +2096,25 @@ onBeforeUnmount(() => {
   font-weight: 700;
 }
 
+.m-side-card.is-fault .ms-dot,
 .m-side-card.is-standby .ms-dot {
   background: var(--ov-danger);
   box-shadow: 0 0 8px rgba(255, 77, 94, 0.78);
 }
 
+.m-side-card.is-fault .ms-hz-val,
 .m-side-card.is-standby .ms-hz-val {
   color: var(--ov-danger-ink);
+  font-weight: 700;
+}
+
+.ms-hz-val.is-freq-measuring {
+  color: var(--ov-cyan);
+  font-weight: 650;
+}
+
+.ms-hz-val.is-freq-missing {
+  color: var(--ov-amber-ink);
   font-weight: 700;
 }
 
@@ -2104,10 +2456,10 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 3%;
 }
-.fallback-stations button {
+.fallback-stations .fallback-card {
   display: grid;
   gap: 7px;
-  padding: 18px;
+  padding: 16px 18px;
   background: #111b2a;
   color: var(--ov-ink-2);
   border: 1px solid #314456;
@@ -2115,10 +2467,25 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   cursor: pointer;
 }
-.fallback-stations button[aria-pressed='true'] {
+.fallback-stations .fallback-card[aria-pressed='true'] {
   border-color: var(--slot-color);
 }
-.fallback-stations small {
-  overflow-wrap: anywhere;
+.fallback-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.fallback-stage {
+  font-size: 12px;
+  color: var(--ov-ink-3);
+}
+.fallback-stage.stage-fault {
+  color: var(--ov-danger-ink);
+  font-weight: 700;
+}
+.fallback-ocr {
+  max-width: 100%;
+  min-width: 0;
 }
 </style>

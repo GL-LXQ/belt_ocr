@@ -53,6 +53,10 @@ export function overviewFixture(period: OverviewPeriod = 'today', empty = false)
       finish_time: '2026-02-01T02:24:00+08:00',
       final_frequency_hz: 43.25,
       recognized_lines: ['1234567A', '24'],
+      reviewed_lines: null,
+      reviewed_items: null,
+      needs_review: false,
+      reviewed_at: null,
     }
   return {
     period,
@@ -61,6 +65,7 @@ export function overviewFixture(period: OverviewPeriod = 'today', empty = false)
     previous_buckets: previous,
     current_index: currentIndex,
     elapsed_days: weekly ? 7 : 1,
+    today_pending_review_count: 0,
     slots,
     line: { ...makeCounts(empty ? 0 : 12, empty ? 0 : 6), latest_record: slots[2].latest_record },
   }
