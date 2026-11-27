@@ -38,8 +38,8 @@
    - `capture_only` 共用正式 UVC 校验和设备故障处理，仅保留 `CLOSE` 到达时的表屏 ROI。`disabled` 跳过模板、频率设备、快照及频率进度。两档均跳过基准和短尾窗，沿用 `缺少频率` 复核规则。
 4. **证据保存与周期落库**：
    - 停拍、OCR 完成且频率收尾后，汇总复核原因并选择留存图片（`MachineRuntime.try_finalize_cycle_result`）。
-   - 先落盘皮带原图与表屏截图 `frequency/frequency.jpg`（`MachineRuntime.store_cycle_result`、`src/evidence_storage.py`）。
-   - 经写锁建/验当月库并幂等写入记录，由触发器同步 `cycle_text_index` 与 `cycle_text_fts`（`src/database.py:Database.write_cycle_record` -> `src/repo/cycle_record_repo.py:ensure_month_database` / `insert_or_verify_record`）。
+   - 先落盘皮带原图与表屏截图 `frequency/frequency.jpg`；皮带或表屏图片编码失败仅结束本轮，不中断其他机台（`MachineRuntime.store_cycle_result`、`src/evidence_storage.py`）。
+   - 经写锁建/验当月库并幂等写入记录，由触发器同步 `cycle_text_index` 与 `cycle_text_fts`；首次发布月库遇短暂 `PermissionError` 有限重试并允许空临时目录延后清理，月库版本冲突或写入/发布失败均回滚本轮新图、按机台和周期单次记异常后触发停机保护（`src/database.py:Database.write_cycle_record` -> `src/repo/cycle_record_repo.py:ensure_month_database` / `insert_or_verify_record`）。
 5. **历史检索、人工复核与事后编辑**：
    - 桌面端提交跨月筛选条件（文字、位数、追加条件、日期、机台、复核状态、「包含备用字」）（`desktop/src/views/HistoryView.vue`、`desktop/src/composables/useRecords.ts`、`desktop/src/components/RecordFilters.vue`）。
    - 接口层受理查询、复核和事后编辑（`src/api/cycle_record_routes.py`：`GET /api/v1/records`、`GET /records/{cycle_id}`、`POST /records/{cycle_id}/review`、`PUT /records/{cycle_id}`、`PUT /records/{cycle_id}/frequency`）。
