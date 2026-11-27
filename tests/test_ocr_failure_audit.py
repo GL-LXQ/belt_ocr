@@ -54,7 +54,9 @@ def ocr_environment(tmp_path, monkeypatch, idle_frequency_camera):
 
     # 相机和串口提供正常启动响应，保留真实监测与清理流程。
     camera_sdk = SimpleNamespace(
-        open_camera=Mock(side_effect=lambda *args, **kwargs: SimpleNamespace(closed=False, faulted=False)),
+        open_camera=Mock(side_effect=lambda *args, **kwargs: SimpleNamespace(
+            closed=False, faulted=False, prepare_capture_fps=Mock(return_value=100.0),
+        )),
         close=Mock(),
     )
     modbus = SimpleNamespace(

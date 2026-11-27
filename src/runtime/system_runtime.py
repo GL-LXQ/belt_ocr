@@ -231,7 +231,7 @@ class SystemRuntime:
             notify_ocr_result: 可选文字通知函数，接收机器编号、周期编号、正式识别文字。
             notify_camera_state: 可选相机状态通知函数，接收机器编号、状态和原因。
             notify_onsite_phase_closed: 可选进入现场关闭处理的通知函数，接收机器编号和周期编号。
-            notify_machine_warning: 可选机器积压提示，接收机器编号和说明。
+            notify_machine_warning: 可选机器运行告警，接收机器编号和说明。
             notify_cycle_finished: 可选周期结束通知，接收资源已释放的 Cycle 业务对象。
             notify_machine_status: 可选机器整体状态通知函数，接收机器编号和
                 online、offline 或 fault。
@@ -337,7 +337,7 @@ class SystemRuntime:
             notify_cycle_progress: 可选进度通知函数，接收机器编号、周期编号、处理阶段和阶段状态。
             notify_ocr_result: 可选文字通知函数，接收机器编号、周期编号、正式识别文字。
             notify_onsite_phase_closed: 可选进入现场关闭处理的通知函数，接收机器编号和周期编号。
-            notify_machine_warning: 可选机器积压提示，接收机器编号和说明。
+            notify_machine_warning: 可选机器运行告警，接收机器编号和说明。
             notify_cycle_finished: 可选周期结束通知，接收资源已释放的 Cycle 业务对象。
             notify_system_failure: 可选系统故障通知，在首次故障或资源清理错误更新后调用。
             notify_io_status: 可选 IO 通信状态通知，接收 connected 或 disconnected。
@@ -476,9 +476,10 @@ class SystemRuntime:
                 if notify_camera_state is not None:
                     notify_camera_state(machine_config.machine_id, "连接中", "")
 
-                # 按本机序列号和相机参数打开相机。
+                # 相机完成 ROI、曝光和频闪配置后，预检本机固定帧率。
+                sdk_camera = None
                 try:
-                    machine.camera.sdk_camera = self.camera_sdk.open_camera(
+                    sdk_camera = self.camera_sdk.open_camera(
                         machine_config.camera_serial,
                         pixel_format=machine_config.camera_pixel_format,
                         exposure_time_us=machine_config.camera_exposure_time_us,
@@ -489,8 +490,16 @@ class SystemRuntime:
                         strobe_enabled=machine_config.camera_strobe_enabled,
                         image_region=machine_config.camera_region,
                     )
+                    sdk_camera.prepare_capture_fps(machine_config.capture_fps)
                 # 记录单台相机设备连接失败。
                 except MvsError as error:
+                    # 帧率预检未通过时先释放刚打开的设备。
+                    if sdk_camera is not None:
+                        try:
+                            sdk_camera.close()
+                        except MvsError:
+                            logger.exception("帧率预检失败后关闭相机失败，相机序列号：%s", machine_config.camera_serial)
+
                     failure_reason = str(error)
                     logger.error(
                         "相机连接失败 machine_id=%s，相机序列号：%s，原因：%s",
@@ -519,16 +528,17 @@ class SystemRuntime:
                         notify_camera_state(machine_config.machine_id, "连接失败", str(error))
                     raise
 
-                # 记录本机相机连接成功。
+                # 仅将已通过预检的相机交给本机采集器。
+                machine.camera.sdk_camera = sdk_camera
                 logger.info(
                     "相机连接成功 machine_id=%s，相机序列号：%s",
                     machine_config.machine_id,
                     machine_config.camera_serial,
                 )
 
-                # 打开成功时通知界面相机已连接。
+                # 成功连接时清除上次失败原因。
                 if notify_camera_state is not None:
-                    notify_camera_state(machine_config.machine_id, "相机已连接", "IO、频率仪尚未接入")
+                    notify_camera_state(machine_config.machine_id, "相机已连接", "")
 
             # 所有相机连接失败时结束本次启动。
             if all(machine.camera.sdk_camera is None for machine in self.machines.values()):
@@ -736,21 +746,18 @@ class SystemRuntime:
             if states is None or len(states) < input_count:
                 self.io_candidate_states.clear()
                 self.io_candidate_since.clear()
+                if failure_started_monotonic is None:
+                    failure_started_monotonic = read_started_monotonic
+                    logger.debug("IO读取暂时失败，等待下一次有效状态")
+
+                # 未达到中断确认期限时继续按正常轮询间隔读取。
+                if not io_failure_reported and time.monotonic() - failure_started_monotonic < failure_confirm_seconds:
+                    await asyncio.sleep(self.config.modbus_poll_interval_ms / 1000)
+                    continue
+
+                # 首次确认中断或重连读取失败时先释放串口。
+                await self.modbus_client.disconnect()
                 if not io_failure_reported:
-                    current_monotonic = time.monotonic()
-                    if failure_started_monotonic is None:
-                        failure_started_monotonic = read_started_monotonic
-                        logger.debug("IO读取暂时失败，等待下一次有效状态")
-
-                    # 未达到中断确认期限时继续按正常轮询间隔读取。
-                    failure_elapsed_seconds = (
-                        current_monotonic - failure_started_monotonic
-                    )
-                    if failure_elapsed_seconds < failure_confirm_seconds:
-                        await asyncio.sleep(self.config.modbus_poll_interval_ms / 1000)
-                        continue
-
-                    # 连续失败达到确认期限时只报告一次通信中断。
                     logger.warning(
                         "IO通信中断，等待自动重连，未结束周期将中断，端口：%s",
                         self.config.modbus_serial_port,
@@ -782,7 +789,7 @@ class SystemRuntime:
                     self.io_interruption_tasks.add(interruption_task)
                     interruption_task.add_done_callback(self.io_interruption_tasks.discard)
 
-                # 确认中断后按重连间隔等待下一轮读取。
+                # 等待下一次重新打开串口。
                 await asyncio.sleep(self.config.modbus_reconnect_interval_ms / 1000)
                 continue
 

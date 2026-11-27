@@ -23,7 +23,7 @@ def test_frame_screening_defaults_match_confirmed_resource_limits():
     configuration.validate()
 
     assert configuration.frame_screening_worker_count == 1
-    assert configuration.frame_screening_queue_capacity == 512
+    assert configuration.frame_screening_queue_capacity == 1024
     assert configuration.frame_screening_memory_limit_mib == 4096
 
 
@@ -84,4 +84,4 @@ def test_frame_screening_limits_load_from_application_and_machine_sections(
     else:
         assert configuration.frame_screening_memory_limit_mib == 4096
         assert configuration.frame_screening_worker_count == 1
-        assert configuration.frame_screening_queue_capacity == 512
+        assert configuration.frame_screening_queue_capacity == 1024

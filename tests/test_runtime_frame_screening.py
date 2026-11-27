@@ -438,6 +438,7 @@ async def test_rejected_fixed_fps_allows_retry_with_same_snapshot_after_device_r
         machine = runtime.machines["1"]
         camera = machine.camera.sdk_camera
         prepare_capture_fps = camera.prepare_capture_fps
+        machine.notify_machine_warning = Mock()
 
         def reject_target_fps(target_fps):
             raise CameraParameterError("参数不可写", "设置固定帧率", "AcquisitionFrameRate", target_fps, 0x80000106)
@@ -453,6 +454,10 @@ async def test_rejected_fixed_fps_allows_retry_with_same_snapshot_after_device_r
             "0x80000106" in reason and "AcquisitionFrameRate" in reason
             for reason in failed_context.cycle.errors
         )
+        machine.notify_machine_warning.assert_called_once()
+        machine_id, warning = machine.notify_machine_warning.call_args.args
+        assert machine_id == "1"
+        assert "0x80000106" in warning and "AcquisitionFrameRate" in warning
         assert failed_context.cycle.cycle_id not in runtime.recognized_inputs
 
         # 设备恢复后只重试新的现场周期，数据库改动不替换当前快照。
@@ -465,6 +470,7 @@ async def test_rejected_fixed_fps_allows_retry_with_same_snapshot_after_device_r
         assert new_context.cycle.cycle_id != failed_context.cycle.cycle_id
         assert new_context.capture_task.capture_fps == 5
         assert failed_context.cycle.state == CycleState.FAILED
+        machine.notify_machine_warning.assert_called_once()
         assert runtime.failure is None
 
 
@@ -1084,6 +1090,15 @@ async def test_old_screening_failure_does_not_stop_next_cycle(tmp_path, monkeypa
             assert machine.active_cycle_id == new_context.cycle.cycle_id
             assert not machine.camera.sdk_camera.faulted
 
+            # 旧轮先正常停拍，随后完成的初筛失败仍按初筛归因。
+            assert old_context.cycle.capture_summary["stop_reason"] == "external_close"
+            await wait_until(lambda: old_context.failure_audit_task is None)
+            audit_page = runtime.database.abnormal_event_repo.get_event_page(cycle_id=old_context.cycle.cycle_id)
+            audit, = audit_page["events"]
+            assert audit["reason"] == "图片初筛失败"
+            assert audit["event_type"] == EventType.OCR_FAILED.value
+            assert "旧周期初筛失败" in audit["detail"]
+
             # 新轮独立采满目标帧，旧轮图片不进入新轮 OCR。
             await wait_until(
                 lambda: new_context.cycle.cycle_id in runtime.recognized_inputs
@@ -1418,3 +1433,17 @@ async def test_screening_failure_stops_only_its_cycle_without_deadlock(tmp_path,
         await wait_until(lambda: context.cycle.state == CycleState.FAILED)
         assert context.cycle.cycle_id not in runtime.recognized_inputs
         assert runtime.failure is None
+
+        # 保留失败事件身份和具体初筛错误，异常主因用于现场定位。
+        await wait_until(lambda: context.failure_audit_task is None)
+        audit_page = runtime.database.abnormal_event_repo.get_event_page(cycle_id=context.cycle.cycle_id)
+        audit, = audit_page["events"]
+        assert audit["reason"] == "图片初筛失败"
+        assert audit["event_type"] == EventType.OCR_FAILED.value
+        assert audit["event_id"]
+        expected_detail = {
+            "filter": "初筛测试异常",
+            "queue": "图片初筛交接队列已满",
+            "memory": "图片内存预算不足",
+        }
+        assert expected_detail[failure_kind] in audit["detail"]

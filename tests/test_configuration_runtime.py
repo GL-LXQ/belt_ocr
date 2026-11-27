@@ -107,7 +107,7 @@ def test_runtime_defaults_and_explicit_values(tmp_path: Path, use_explicit_value
         configuration.frame_screening_queue_capacity,
         configuration.modbus_baudrate,
     )
-    expected_values = (2048, 3000, 2, 256, 9600) if use_explicit_values else (4096, 5000, 8, 512, 115200)
+    expected_values = (2048, 3000, 2, 256, 9600) if use_explicit_values else (4096, 5000, 8, 1024, 115200)
     assert values == expected_values
 
     # 核对配置页保持现有回填范围。
@@ -654,7 +654,11 @@ def test_system_runtime_passes_modbus_and_camera_roi_parameters(tmp_path: Path, 
 
     class FakeCameraSdk:
         def open_camera(self, serial_number, **kwargs):
-            return SimpleNamespace(serial_number=serial_number, parameters=kwargs)
+            return SimpleNamespace(
+                serial_number=serial_number,
+                parameters=kwargs,
+                prepare_capture_fps=Mock(return_value=100.0),
+            )
 
     class FakeMachine:
         machine_config = SimpleNamespace(
@@ -669,6 +673,7 @@ def test_system_runtime_passes_modbus_and_camera_roi_parameters(tmp_path: Path, 
             camera_line_source=None,
             camera_strobe_enabled=None,
             camera_region=(0, 0, 1280, region_height),
+            capture_fps=100.0,
         )
         camera = SimpleNamespace(sdk_camera=None)
         frequency_adapter = SimpleNamespace(

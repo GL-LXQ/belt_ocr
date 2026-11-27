@@ -370,7 +370,7 @@ class AppConfig:
     max_inflight_cycles: int = 8  # 单机未完整回收周期容量
     event_queue_capacity: int = 128  # 单机事件队列容量
     frame_screening_worker_count: int = 1  # 单机图片初筛工作线程数
-    frame_screening_queue_capacity: int = 512  # 单机图片交接队列容量
+    frame_screening_queue_capacity: int = 1024  # 单机图片交接队列容量
     shutdown_timeout_ms: int = 30000  # 正常停止等待后台周期的总期限，毫秒
     log_level: str = "INFO"  # 正式运行日志级别
     mvs_dll_directory: Path | None = None  # SDK 动态库搜索目录

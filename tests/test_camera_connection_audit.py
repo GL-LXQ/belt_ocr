@@ -15,7 +15,7 @@ from src.api.abnormal_event_routes import create_abnormal_event_router
 from src.config_util import AppConfig
 from src.database import initialize_database_schema
 from src.enums import AbnormalHandlingStatus
-from src.exceptions import MachineServiceError, MvsError, OcrProcessError
+from src.exceptions import CameraParameterError, MachineServiceError, MvsError, OcrProcessError
 from src.modbus_client import ModbusClient
 from src.repo.machine_repo import MachineRepo
 from src.runtime import system_runtime as system_runtime_module
@@ -58,13 +58,29 @@ class FakeCameraSdk:
         self.failed_serials = set()
         self.opened_serials = []
         self.opened_parameters = {}
+        self.opened_cameras = {}
+        self.preflight_errors = {}
+        self.close_errors = {}
 
     def open_camera(self, serial_number, **kwargs):
         self.opened_serials.append(serial_number)
         self.opened_parameters[serial_number] = kwargs
         if serial_number in self.failed_serials:
             raise MvsError(f"未找到相机：{serial_number}")
-        return SimpleNamespace(closed=False, faulted=False)
+        camera = SimpleNamespace(
+            closed=False,
+            faulted=False,
+            prepare_capture_fps=Mock(side_effect=self.preflight_errors.get(serial_number, float)),
+        )
+
+        def close_camera():
+            camera.closed = True
+            if serial_number in self.close_errors:
+                raise self.close_errors[serial_number]
+
+        camera.close = Mock(side_effect=close_camera)
+        self.opened_cameras[serial_number] = camera
+        return camera
 
     def close(self):
         return None
@@ -338,6 +354,9 @@ async def test_three_machines_use_individual_fixed_frame_rates(camera_environmen
             machine_configuration = machine.machine_config
             assert machine_configuration.capture_fps == machine_number * 10
             assert machine.camera.qualified_frame_count == 32
+            sdk_camera = camera_sdk.opened_cameras[machine_configuration.camera_serial]
+            sdk_camera.prepare_capture_fps.assert_called_once_with(machine_number * 10)
+            assert machine.camera.sdk_camera is sdk_camera
 
         # 公共相机配置只输出一条，并保留实际生效的公共值。
         configuration_messages = [
@@ -430,13 +449,63 @@ async def test_camera_connections_save_one_pending_event_per_failed_machine(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_frame_rate_preflight_isolates_only_failed_camera(camera_environment, close_fails, caplog):
+    """启动读回超差时释放相机，沿用原有的单机故障和异常记录。"""
+    configuration, camera_sdk = camera_environment
+    preflight_error = CameraParameterError(
+        "读回值不一致，设备读回 99.9", "校验读回帧率", "AcquisitionFrameRate", 100.0,
+    )
+    camera_sdk.preflight_errors["CAM2"] = preflight_error
+    if close_fails:
+        camera_sdk.close_errors["CAM2"] = MvsError("测试相机关闭失败")
+    notify_camera_state = Mock()
+    notify_machine_status = Mock()
+    runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
+    try:
+        await runtime.start(notify_camera_state=notify_camera_state, notify_machine_status=notify_machine_status)
+        failed_machine = runtime.machines["2"]
+        await asyncio.gather(*tuple(failed_machine.background_audit_tasks))
+
+        assert runtime.accepting_signals and runtime.failure is None
+        assert failed_machine.camera.sdk_camera is None
+        assert runtime.machines["1"].camera.available and runtime.machines["3"].camera.available
+        rejected_camera = camera_sdk.opened_cameras["CAM2"]
+        rejected_camera.prepare_capture_fps.assert_called_once_with(100.0)
+        rejected_camera.close.assert_called_once_with()
+        assert rejected_camera.closed
+        notify_camera_state.assert_any_call("2", "连接失败", str(preflight_error))
+        notify_camera_state.assert_any_call("3", "相机已连接", "")
+        notify_machine_status.assert_any_call("2", "offline")
+        notify_machine_status.assert_any_call("3", "online")
+
+        event, = runtime.database.abnormal_event_repo.list_events()
+        assert event["machine_id"] == "2" and event["reason"] == "相机连接失败"
+        assert event["cycle_id"] is None
+        assert event["detail"] == f"机台号：2；相机序列号：CAM2；失败原因：{preflight_error}"
+        assert ("帧率预检失败后关闭相机失败，相机序列号：CAM2" in caplog.text) is close_fails
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reject_frame_rate", [False, True])
 async def test_all_camera_failures_only_save_system_startup_event(
-    camera_environment, caplog
+    camera_environment, caplog, reject_frame_rate,
 ):
     """验证所有相机失败时只保存系统级启动失败。"""
     caplog.set_level(logging.DEBUG)
     configuration, camera_sdk = camera_environment
-    camera_sdk.failed_serials = {f"CAM{number}" for number in range(1, 5)}
+    serials = [f"CAM{number}" for number in range(1, 5)]
+    if reject_frame_rate:
+        camera_sdk.preflight_errors = {
+            serial: CameraParameterError("超出允许范围 [1, 60]", "校验帧率", "AcquisitionFrameRate", 100.0)
+            for serial in serials
+        }
+        expected_errors = camera_sdk.preflight_errors
+    else:
+        camera_sdk.failed_serials = set(serials)
+        expected_errors = {serial: f"未找到相机：{serial}" for serial in serials}
     runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
 
     # 启动失败流程会完成异常保存并关闭运行数据库。
@@ -447,8 +516,12 @@ async def test_all_camera_failures_only_save_system_startup_event(
     events = runtime.database.abnormal_event_repo.list_events()
     assert len(events) == 1
     assert events[0]["reason"] == "所有启用机器的相机均连接失败"
-    for number in range(1, 5):
-        assert f"机台号：{number}；相机序列号：CAM{number}；失败原因：未找到相机：CAM{number}" in events[0]["detail"]
+    for number, serial in enumerate(serials, start=1):
+        assert f"机台号：{number}；相机序列号：{serial}；失败原因：{expected_errors[serial]}" in events[0]["detail"]
+    if reject_frame_rate:
+        for sdk_camera in camera_sdk.opened_cameras.values():
+            sdk_camera.close.assert_called_once_with()
+    assert not runtime.accepting_signals and runtime.modbus_client is None
     assert events[0]["machine_id"] == "" and events[0]["cycle_id"] is None
     assert runtime.database.anchor_connection is None
 
@@ -582,6 +655,7 @@ async def test_camera_history_and_state_survive_handling_snapshots_and_restart(
         runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
         await runtime.start(**host.create_runtime_callbacks(machines, cycles, runtime))
         assert machines["2"]["camera_state"] == "相机已连接"
+        assert machines["2"]["camera_error"] == ""
         assert runtime.machines["2"].camera.available
         assert service.get_event(event_id)["event"]["handling_status"] == "handled"
         assert service.list_events(page=1)["total"] == 2

@@ -112,7 +112,7 @@ class MachineRuntime:
             notify_camera_state: 可选相机状态通知函数，接收机器编号、状态和原因。
             notify_ocr_result: 可选文字通知函数，接收机器编号、周期编号、正式识别文字。
             notify_onsite_phase_closed: 可选进入现场关闭处理的通知函数，接收机器编号和周期编号。
-            notify_machine_warning: 可选机器积压提示，接收机器编号和说明。
+            notify_machine_warning: 可选机器运行告警，接收机器编号和说明。
             notify_cycle_finished: 可选周期结束通知，在资源释放后发送 Cycle 业务对象。
             notify_machine_status: 可选机器整体状态通知函数，接收机器编号和
                 online、offline 或 fault。
@@ -1309,6 +1309,10 @@ class MachineRuntime:
 
             # 保存相机返回的具体错误。
             cycle.errors.append(event.payload)
+
+            # 参数拒绝仍允许复位重试，通过运行告警提示本轮漏采。
+            if event.event_type == EventType.CAPTURE_SETTINGS_FAILED and self.notify_machine_warning is not None:
+                self.notify_machine_warning(cycle.machine_id, event.payload)
 
         # 拍摄参数设置失败时只结束本轮。
         if event.event_type == EventType.CAPTURE_SETTINGS_FAILED:
@@ -2563,12 +2567,15 @@ class MachineRuntime:
             await self.handle_cycle_failure(cycle, failure_reason)
             return
 
-        # OCR 已失败或超时时，按周期失败流程处理。
+        # 按本轮初筛首因或 OCR 状态记录异常主因。
         if cycle.ocr_state in {OCRState.FAILED, OCRState.TIMED_OUT}:
-            failure_reason = (
-                "OCR 识别超时" if cycle.ocr_state == OCRState.TIMED_OUT
-                else "OCR 识别执行失败"
-            )
+            screening = cycle_context.frame_screening
+            if cycle.ocr_state == OCRState.TIMED_OUT:
+                failure_reason = "OCR 识别超时"
+            elif screening is not None and screening.error is not None:
+                failure_reason = "图片初筛失败"
+            else:
+                failure_reason = "OCR 识别执行失败"
             await self.handle_cycle_failure(
                 cycle,
                 failure_reason,

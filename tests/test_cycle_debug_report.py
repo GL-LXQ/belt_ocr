@@ -513,6 +513,7 @@ async def test_cycle_debug_report_written_on_ocr_failure_and_write_error_never_b
     ocr_process.run_operation = fail_ocr
     recognizer.acquire_ocr_access = acquire_ocr_access
     recognizer.request_ocr = lambda *args, **kwargs: nullcontext()
+    recognizer.has_pending_operation = Mock(return_value=False)
 
     debug_directory = tmp_path / "debug_cycles"
     writer = CycleDebugReportWriter(debug_directory, max_cycles=5)
@@ -546,6 +547,14 @@ async def test_cycle_debug_report_written_on_ocr_failure_and_write_error_never_b
         report = json.loads((debug_directory / manifest[0]["folder"] / "report.json").read_text(encoding="utf-8"))
         assert report["status"] == "ocr_failed"
         assert "模型推理超时" in report["ocr_final"]["error"]
+
+        # 实际推理失败仍按 OCR 归因，保留原异常堆栈和报告。
+        await runtime.process_event(published_events[0])
+        await cycle_context.failure_audit_task
+        audit = runtime.database.save_abnormal_event.call_args
+        assert audit.args[0] == "OCR 识别执行失败"
+        assert audit.kwargs["event_type"] == EventType.OCR_FAILED
+        assert "模型推理超时" in audit.kwargs["traceback_text"]
     finally:
         worker.close()
         writer.close()

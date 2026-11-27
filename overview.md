@@ -24,8 +24,8 @@
 
 **核心流程与对应入口**：
 1. **周期启动与边拍边筛**：
-   - Modbus DI 去抖上升沿触发周期启动（`src/modbus_client.py` -> `src/runtime/machine_runtime.py:MachineRuntime.handle_machine_start`）。
-   - 相机按单机固定帧率与 ROI 取流，丢弃丢包/长度异常坏帧（`src/camera/hikrobot_sdk.py:prepare_capture_fps`、`src/camera/camera.py:CaptureTask.run_capture`）。
+   - Modbus DI 去抖上升沿触发 `MachineRuntime.handle_machine_start`。`SystemRuntime.listen_io` 统一处理 IO 中断确认与重连节奏。中断确认后释放串口，恢复首读重建基线。
+   - 海康相机按单机 ROI 和曝光完成连接后预检固定帧率，取流前每轮复核。运行中参数拒绝产生机台告警，复位后可重试。采集时丢弃丢包或长度异常帧（`src/camera/hikrobot_sdk.py:prepare_capture_fps`、`src/camera/camera.py:CaptureTask.run_capture`）。
    - 单机初筛线程实时做 Mono8 转换、无字/边缘初筛与锚点相位位移去重（`src/frame_screening.py:FrameScreeningWorker._screen_frame` -> `src/text_recognizer.py:TextRecognizer._filter_frame_for_ocr` -> `src/ocr_pipeline/image_filters.py` / `displacement_filter.py:CycleDisplacementFilter.evaluate_frame`）。
    - 凑满 `capture_qualified_frame_count`（默认 24）、达到 `capture_timeout_ms`（默认 5000 ms）或收到 `CLOSE` 时停拍。
 2. **两阶段 DET、判向、REC 与文字终选**：
@@ -89,6 +89,7 @@
   - 字段：`(cycle_id, text_category, text_value, text_source)`；`text_category` 取 `long | 8 | 3 | 2 | NULL`，`text_source` 取 `formal | backup`；由 `cycle_records` 触发器自动同步。
 - **关键配置默认值**（`config/config.yaml`）：
   - 采集与位移：`capture_qualified_frame_count: 24`、`capture_timeout_ms: 5000`、`camera_pixel_format: Mono8`、`camera_exposure_time_us: 80`、`camera_line_selector: Line1`、`camera_line_mode: null`、`min_shift_px: 100`、`min_response: 0.45`、默认条带 `[465, 580)`。
+  - 初筛资源：`frame_screening_queue_capacity: 1024` 帧/机，`frame_screening_memory_limit_mib: 4096` 供所有机台共用。
   - OCR 与频率：`worker_count: 3`、`image_batch_size: 8`、`recognition_batch_size: 1`、`final_text_min_confidence: 0.9`、`det_initial_group_min_width_px: 10`、`det_initial_group_min_height_px: 30`、`det_crop_margin_px: 40`、`start_ignore_ms: 0`、`close_tail_window_ms: 1200`。
 - **核心枚举**（`src/enums.py`）：
   - `CycleState`：`RUNNING | SAVING_RESULT | COMMITTED | FAILED`；`OCRState`：`WAITING | RUNNING | COMPLETED | FAILED | TIMED_OUT`；`FrequencyState`：`RUNNING | SUCCESS | FAILED | SKIPPED`。

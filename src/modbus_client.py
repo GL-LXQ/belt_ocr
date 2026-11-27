@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
+import sys
 
 from pymodbus.client import AsyncModbusSerialClient
-from pymodbus.exceptions import ModbusException
+from pymodbus.exceptions import ConnectionException, ModbusException
 
 
 logger = logging.getLogger(__name__)
@@ -65,8 +65,8 @@ class ModbusClient:
             返回示例：
                 AsyncModbusSerialClient  # 使用当前串口配置创建、尚未连接的客户端
         """
-        # 创建关闭请求重试的 Modbus 串口客户端。
-        return AsyncModbusSerialClient(
+        # 关闭请求重试和后台重连，连续无响应的断开时机由 IO 监听决定。
+        client = AsyncModbusSerialClient(
             port=self.serial_port,
             baudrate=self.baudrate,
             parity=self.parity,
@@ -74,7 +74,10 @@ class ModbusClient:
             bytesize=self.bytesize,
             timeout=self.timeout,
             retries=0,
+            reconnect_delay=0,
         )
+        client.set_max_no_responses(sys.maxsize)
+        return client
 
     async def connect(self) -> bool:
         """创建客户端并连接 Modbus 设备。
@@ -97,6 +100,7 @@ class ModbusClient:
 
         # 客户端未报告已连接时视为连接失败。
         if not self._connected:
+            await self.disconnect()
             logger.debug("Modbus串口连接失败，设备未报告已连接，端口：%s，设备地址：%s", self.serial_port, self.unit_id)
             return False
 
@@ -155,15 +159,14 @@ class ModbusClient:
             # 按请求数量返回输入状态列表。
             return list(result.bits[:count])
 
-        except OSError as error:
-            # 连接或读取时串口失效，复位状态并等待下一轮重连。
-            self._connected = False
-            logger.debug("IO串口通信失败，起始地址：%s，数量：%s，设备地址：%s，原因：%s", address, count, self.unit_id, error)
-            return None
-
-        except ModbusException as error:
-            # 连接或读取时发生 Modbus 协议异常，放弃本次结果。
-            logger.debug("IO协议响应异常，起始地址：%s，数量：%s，设备地址：%s，原因：%s", address, count, self.unit_id, error)
+        except (OSError, ModbusException) as error:
+            # 请求超时也属于 OSError；只在串口失效或底层已断开时立即释放。
+            connection_error = isinstance(error, ConnectionException) or (
+                isinstance(error, OSError) and not isinstance(error, TimeoutError)
+            )
+            if connection_error or (self._client is not None and not self._client.connected):
+                await self.disconnect()
+            logger.debug("IO读取失败，起始地址：%s，数量：%s，设备地址：%s，原因：%s", address, count, self.unit_id, error)
             return None
 
     async def _ensure_connected(self) -> bool:
@@ -177,15 +180,11 @@ class ModbusClient:
                 True  # 现有连接仍有效，或重新连接成功
                 False  # 重新连接失败
         """
-        # 现有客户端仍上报已连接时直接复用。
-        if self._client is not None and self._connected and self._client.connected:
-            return True
-
-        # 复位状态并关闭失效客户端。
-        self._connected = False
+        # 复用仍在线的客户端，关闭失效客户端后再连接。
         if self._client is not None:
-            with contextlib.suppress(Exception):
-                self._client.close()
+            if self._connected and self._client.connected:
+                return True
+            await self.disconnect()
 
         # 重新建立连接。
         return await self.connect()
