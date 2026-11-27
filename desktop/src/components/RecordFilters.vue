@@ -52,9 +52,7 @@ const statusSegments = [
 
 // 统计已启用或已添加的高级检索条件数量。
 const advancedActiveCount = computed(() => {
-  let count = 0
-  if (props.modelValue.text_length) count += 1
-  if (props.modelValue.include_backup_text) count += 1
+  let count = props.modelValue.include_backup_text ? 1 : 0
   count += props.modelValue.additional_text_conditions.length
   return count
 })
@@ -200,16 +198,40 @@ function getTextLengthLabel(length: AdditionalTextLength) {
         </ElFormItem>
 
         <ElFormItem class="history-search-item search-field">
-          <ElInput
-            :model-value="modelValue.text_query"
-            :class="{ 'search-input-invalid': isInvalidSearchText(modelValue.text_query) }"
-            :aria-invalid="isInvalidSearchText(modelValue.text_query)"
-            :prefix-icon="Search"
-            clearable
-            placeholder="搜索识别文字"
-            aria-label="搜索识别文字"
-            @update:model-value="emit('update:modelValue', { ...modelValue, text_query: $event })"
-          />
+          <div
+            class="history-search-composite"
+            :class="{
+              'length-active': Boolean(modelValue.text_length),
+              'search-input-invalid': isInvalidSearchText(modelValue.text_query),
+            }"
+          >
+            <ElSelect
+              class="history-search-length-select"
+              :model-value="modelValue.text_length || ALL_FILTER_OPTION"
+              aria-label="完整行位数"
+              @update:model-value="updateTextLength"
+            >
+              <ElOption :value="ALL_FILTER_OPTION" label="不限">
+                <span>不限位数</span>
+              </ElOption>
+              <ElOption
+                v-for="length in textLengthOptions"
+                :key="length.value"
+                :value="length.value"
+                :label="length.label"
+              />
+            </ElSelect>
+            <span class="history-search-divider" aria-hidden="true" />
+            <ElInput
+              :model-value="modelValue.text_query"
+              :aria-invalid="isInvalidSearchText(modelValue.text_query)"
+              :prefix-icon="Search"
+              clearable
+              placeholder="搜索识别文字"
+              aria-label="搜索识别文字"
+              @update:model-value="emit('update:modelValue', { ...modelValue, text_query: $event })"
+            />
+          </div>
         </ElFormItem>
       </div>
 
@@ -252,7 +274,7 @@ function getTextLengthLabel(length: AdditionalTextLength) {
       </div>
     </div>
 
-    <!-- 高级筛选可选择备用字、指定位数并追加其他类别的条件。 -->
+    <!-- 高级筛选可启用备用字检索并追加其他类别的文字条件。 -->
     <div
       v-show="advancedExpanded"
       id="history-advanced-filters"
@@ -266,42 +288,6 @@ function getTextLengthLabel(length: AdditionalTextLength) {
         >
           包含备用字
         </ElCheckbox>
-
-        <ElFormItem
-          class="mist-inline-item history-inline-item filter-length"
-          :class="{ 'filter-active': Boolean(modelValue.text_length) }"
-        >
-          <template #label>
-            <span class="filter-label">
-              <ElIcon aria-hidden="true">
-                <svg
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.8"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <path d="M3 5h10M8 5v14M5 19h6M15 10h6M18 10v9M16 19h4" />
-                </svg>
-              </ElIcon>
-              位数
-            </span>
-          </template>
-          <ElSelect
-            :model-value="modelValue.text_length || ALL_FILTER_OPTION"
-            aria-label="完整行位数"
-            @update:model-value="updateTextLength"
-          >
-            <ElOption :value="ALL_FILTER_OPTION" label="不限位数" />
-            <ElOption
-              v-for="length in textLengthOptions"
-              :key="length.value"
-              :value="length.value"
-              :label="length.label"
-            />
-          </ElSelect>
-        </ElFormItem>
 
         <div class="additional-text-conditions history-additional-inline">
           <div
@@ -364,12 +350,12 @@ function getTextLengthLabel(length: AdditionalTextLength) {
 </template>
 
 <style scoped>
-/* 历史记录页专属的文字搜索框与可展开高级筛选抽屉样式（通用栏体由 style.css 共享）。 */
+/* 历史记录页专属的复合文字搜索框与可展开高级筛选抽屉样式（通用栏体由 style.css 共享）。 */
 .history-search-item {
   margin-bottom: 0;
-  flex: 1 1 190px;
-  min-width: 170px;
-  max-width: 300px;
+  flex: 1 1 250px;
+  min-width: 230px;
+  max-width: 360px;
 }
 
 .history-search-item :deep(.el-form-item__content) {
@@ -377,25 +363,97 @@ function getTextLengthLabel(length: AdditionalTextLength) {
   min-width: 0;
 }
 
-.history-search-item :deep(.el-input) {
+.history-search-composite {
+  display: flex;
+  align-items: center;
   width: 100%;
-}
-
-.history-search-item :deep(.el-input__wrapper) {
   height: 32px;
-  min-height: 32px;
-  padding: 0 10px;
   border-radius: 7px;
   background: var(--mist-surface-subtle);
   border: 1px solid var(--mist-border-soft);
-  box-shadow: none;
+  overflow: hidden;
+  transition:
+    background-color var(--motion-state) ease,
+    border-color var(--motion-state) ease,
+    box-shadow var(--motion-state) ease;
 }
 
-.history-search-item :deep(.el-input__wrapper:hover),
-.history-search-item :deep(.el-input__wrapper.is-focus) {
+.history-search-composite:hover,
+.history-search-composite:focus-within {
   background: var(--mist-surface);
   border-color: var(--el-color-primary-light-5);
   box-shadow: 0 0 0 2px var(--el-color-primary-light-9);
+}
+
+.history-search-length-select {
+  width: 74px;
+  flex: none;
+}
+
+.history-search-length-select :deep(.el-select__wrapper) {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 6px 0 9px;
+  gap: 2px;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 12px;
+}
+
+.history-search-length-select :deep(.el-select__wrapper:hover),
+.history-search-length-select :deep(.el-select__wrapper.is-focused) {
+  background: transparent;
+  box-shadow: none;
+}
+
+.history-search-length-select :deep(.el-select__placeholder) {
+  color: var(--el-text-color-secondary);
+  font-weight: 500;
+}
+
+.history-search-composite.length-active .history-search-length-select :deep(.el-select__wrapper) {
+  background: var(--el-color-primary-light-9);
+}
+
+.history-search-composite.length-active
+  .history-search-length-select
+  :deep(.el-select__placeholder),
+.history-search-composite.length-active .history-search-length-select :deep(.el-select__caret) {
+  color: var(--el-color-primary);
+}
+
+.history-search-divider {
+  width: 1px;
+  height: 16px;
+  flex: none;
+  background: var(--mist-border);
+}
+
+.history-search-composite.length-active .history-search-divider {
+  height: 100%;
+  background: var(--el-color-primary-light-7);
+}
+
+.history-search-composite :deep(.el-input) {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.history-search-composite :deep(.el-input__wrapper) {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.history-search-composite :deep(.el-input__wrapper:hover),
+.history-search-composite :deep(.el-input__wrapper.is-focus) {
+  background: transparent;
+  box-shadow: none;
 }
 
 .advanced-filter-toggle {
@@ -470,14 +528,6 @@ function getTextLengthLabel(length: AdditionalTextLength) {
   gap: 8px 10px;
 }
 
-.history-filter-advanced .history-inline-item {
-  background: var(--mist-surface);
-}
-
-.history-filter-advanced .history-inline-item.filter-active {
-  background: var(--el-color-primary-light-9);
-}
-
 .history-additional-inline {
   margin-top: 0;
   flex: 1 1 auto;
@@ -500,7 +550,7 @@ function getTextLengthLabel(length: AdditionalTextLength) {
   min-height: 32px;
 }
 
-.history-search-item :deep(.search-input-invalid .el-input__wrapper),
+.history-search-composite.search-input-invalid,
 .history-additional-inline
   .additional-text-condition
   :deep(.search-input-invalid .el-input__wrapper) {

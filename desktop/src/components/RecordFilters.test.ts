@@ -24,8 +24,9 @@ describe('Element Plus 记录筛选', () => {
     const labels = wrapper
       .findAll('.filter-panel .el-form-item__label')
       .map((label) => label.text())
-    expect(labels).toEqual(['机器', '日期', '位数'])
+    expect(labels).toEqual(['机器', '日期'])
     expect(wrapper.find('.search-field .el-form-item__label').exists()).toBe(false)
+    expect(wrapper.find('.search-field [aria-label="完整行位数"]').exists()).toBe(true)
     expect(wrapper.get('input[aria-label="搜索识别文字"]').attributes('placeholder')).toBe(
       '搜索识别文字',
     )
@@ -47,7 +48,7 @@ describe('Element Plus 记录筛选', () => {
     const selects = wrapper.findAllComponents(ElSelect)
     expect(selects.map((select) => select.props('modelValue'))).toEqual(['__all__', '__all__'])
     expect(selects[0]!.get('.el-select__placeholder').text()).toBe('全部机器')
-    expect(selects[1]!.get('.el-select__placeholder').text()).toBe('不限位数')
+    expect(selects[1]!.get('.el-select__placeholder').text()).toBe('不限')
     expect(wrapper.emitted('search')).toBeUndefined()
   })
 
@@ -64,18 +65,27 @@ describe('Element Plus 记录筛选', () => {
     }
   })
 
-  it('默认收起高级筛选，点击展开并统计已生效的高级条件数量', async () => {
+  it('默认收起高级筛选，主搜索框位数独立高亮且不计入高级条件数量', async () => {
     const toggle = wrapper.get('.advanced-filter-toggle')
     const panel = wrapper.get('#history-advanced-filters').element as HTMLElement
     expect(toggle.attributes('aria-expanded')).toBe('false')
     expect(wrapper.find('.advanced-count-badge').exists()).toBe(false)
     expect(panel.style.display).toBe('none')
+    expect(wrapper.find('#history-advanced-filters [aria-label="完整行位数"]').exists()).toBe(false)
 
-    await toggle.trigger('click')
-    expect(toggle.attributes('aria-expanded')).toBe('true')
-    expect(panel.style.display).toBe('')
-    expect(wrapper.find('[aria-label="完整行位数"]').exists()).toBe(true)
+    // 仅选择主搜索框位数时，高亮搜索框前缀且不展开高级筛选抽屉。
+    await wrapper.setProps({
+      modelValue: {
+        ...emptyFilters(),
+        text_length: '8',
+      },
+    })
+    expect(wrapper.get('.history-search-composite').classes()).toContain('length-active')
+    expect(wrapper.find('.advanced-count-badge').exists()).toBe(false)
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    expect(panel.style.display).toBe('none')
 
+    // 启用备用字与追加条件后自动展开高级筛选，仅统计这两类高级条件。
     await wrapper.setProps({
       modelValue: {
         ...emptyFilters(),
@@ -84,7 +94,9 @@ describe('Element Plus 记录筛选', () => {
         additional_text_conditions: [{ length: '3', text: '731' }],
       },
     })
-    expect(wrapper.get('.advanced-count-badge').text()).toBe('3')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    expect(panel.style.display).toBe('')
+    expect(wrapper.get('.advanced-count-badge').text()).toBe('2')
   })
 
   it('选择和输入只更新草稿，提交才触发查询', async () => {
@@ -102,8 +114,7 @@ describe('Element Plus 记录筛选', () => {
     expect(wrapper.emitted('search')).toEqual([[]])
   })
 
-  it('选择完整行位数只更新草稿', async () => {
-    await wrapper.get('.advanced-filter-toggle').trigger('click')
+  it('在主搜索框中选择完整行位数只更新草稿', async () => {
     wrapper.findAllComponents(ElSelect)[1]!.vm.$emit('update:modelValue', 'long')
     await flushPromises()
     expect(wrapper.emitted('update:modelValue')!.at(-1)).toEqual([
