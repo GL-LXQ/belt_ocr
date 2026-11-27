@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch, watchPostEffect } from 'vue'
-import type { CameraRegion, CameraSize } from '../lib/cameraDebug'
+import { computed, ref, watch } from 'vue'
+import { Grid, VideoCamera, WarningFilled } from '@element-plus/icons-vue'
+import type { BurstState, CameraRegion, CameraSize } from '../lib/cameraDebug'
 
 const props = defineProps<{
   image: ImageBitmap | null
@@ -8,15 +9,26 @@ const props = defineProps<{
   roi: CameraRegion | null
   grid: boolean
   locked: boolean
+  fps: number | null
+  burst: BurstState | null
+  monitoring: boolean
 }>()
-const emit = defineEmits<{ select: [CameraRegion | null] }>()
+const emit = defineEmits<{
+  select: [CameraRegion | null]
+  'update:grid': [boolean]
+}>()
+
 const canvas = ref<HTMLCanvasElement>()
-const detail = ref<HTMLCanvasElement>()
 
 // 记住按下鼠标前的选框，拖动太小时可以还原。
 let drag: { start: CameraSize; original: CameraRegion | null; changed: boolean } | null = null
 
-// 把原图坐标换成百分比，让绿色选框跟着画布一起缩放。
+// 按实际帧宽高比维持取景框比例，缩放时紧贴画布四边。
+const frameStyle = computed(() => ({
+  '--cam-aspect': String(props.size[0] / Math.max(1, props.size[1])),
+}))
+
+// 把原图坐标换成百分比，让绿框与压暗遮罩跟着画布等比缩放。
 const regionStyle = computed(() => {
   if (!props.roi) return {}
   const [left, top, width, height] = props.roi
@@ -26,6 +38,22 @@ const regionStyle = computed(() => {
     width: `${(100 * width) / props.size[0]}%`,
     height: `${(100 * height) / props.size[1]}%`,
   }
+})
+
+const liveBadge = computed(() => {
+  if (props.burst?.active) {
+    return { tone: 'rec', label: `REC · ${props.burst.frame_count} / 600 张` }
+  }
+  if (props.image) {
+    return {
+      tone: 'live',
+      label: props.fps !== null ? `LIVE · ${props.fps.toFixed(1)} FPS` : 'LIVE',
+    }
+  }
+  if (props.monitoring) {
+    return { tone: 'warn', label: '监测占用中' }
+  }
+  return { tone: 'idle', label: '待机' }
 })
 
 // 更新主画布上显示的图片。
@@ -40,20 +68,6 @@ watch(
   },
   { flush: 'post' },
 )
-
-// 从原图截出选框里的细节。
-watchPostEffect(() => {
-  if (!props.image || !props.roi || !detail.value) return
-  const context = detail.value.getContext('2d')
-  if (!context) return
-
-  // 放大时保留像素边缘，方便看清表屏上的点阵。
-  context.imageSmoothingEnabled = false
-
-  // 把原图中的选区画满右侧或下方的特写画布。
-  const [left, top, width, height] = props.roi
-  context.drawImage(props.image, left, top, width, height, 0, 0, width, height)
-})
 
 /** 将鼠标在画布上的落点换算成原图中的像素坐标。 */
 function getPoint(event: PointerEvent): CameraSize {
@@ -125,117 +139,377 @@ function finishSelection(event: PointerEvent) {
 </script>
 
 <template>
-  <div class="camera-images">
-    <div class="camera-screen">
-      <canvas
-        ref="canvas"
-        aria-label="频率相机预览，拖动框选 ROI"
-        :width="size[0]"
-        :height="size[1]"
-        @pointerdown="startSelection"
-        @pointermove="updateSelection"
-        @pointerup="finishSelection"
-        @pointercancel="drag = null"
-        @lostpointercapture="drag = null"
-      />
-
-      <span v-if="!image" class="screen-empty">尚未开始预览</span>
-
-      <!-- 网格和绿框单独盖在画布上，保存的原图里没有这些标记。 -->
-      <div v-if="grid && image" class="reference-grid" aria-label="水平参考线"></div>
-      <div v-if="roi && image" class="region-box" :style="regionStyle"></div>
-      <span v-if="image" class="frame-label"
-        >{{ size.join('×') }} · {{ roi ? 'ROI 区域 [' + roi.join(', ') + ']' : '全幅' }}</span
-      >
-    </div>
-    <figure v-if="roi && image" class="roi-detail">
-      <figcaption>ROI 放大特写</figcaption>
-      <div class="detail-scroll">
-        <canvas
-          ref="detail"
-          :width="roi[2]"
-          :height="roi[3]"
-          :style="{ width: roi[2] * 3 + 'px' }"
-          aria-label="ROI 像素特写"
-        />
+  <section class="optical-viewport" aria-label="实时取景视口">
+    <header class="viewport-hud">
+      <div class="hud-left">
+        <span class="live-badge" :class="`tone-${liveBadge.tone}`">
+          <span class="live-dot" aria-hidden="true" />
+          <span class="tnum">{{ liveBadge.label }}</span>
+        </span>
       </div>
-    </figure>
-  </div>
+      <div class="hud-right">
+        <button
+          type="button"
+          class="hud-toggle"
+          :class="{ active: grid }"
+          :aria-pressed="grid"
+          @click="emit('update:grid', !grid)"
+        >
+          <ElIcon :size="14"><Grid /></ElIcon>
+          <span>水平参考线</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="optical-stage">
+      <div class="canvas-frame" :class="{ 'is-idle': !image }" :style="frameStyle">
+        <canvas
+          ref="canvas"
+          aria-label="频率相机预览，拖动框选 ROI"
+          :width="size[0]"
+          :height="size[1]"
+          @pointerdown="startSelection"
+          @pointermove="updateSelection"
+          @pointerup="finishSelection"
+          @pointercancel="drag = null"
+          @lostpointercapture="drag = null"
+        />
+
+        <!-- 网格和绿框只画在覆盖层，保存的原图里没有这些标记。 -->
+        <div v-if="grid && image" class="reference-grid" aria-label="水平参考线" />
+        <div v-if="roi && image" class="region-box" :style="regionStyle">
+          <span class="region-corner tl" aria-hidden="true" />
+          <span class="region-corner tr" aria-hidden="true" />
+          <span class="region-corner bl" aria-hidden="true" />
+          <span class="region-corner br" aria-hidden="true" />
+        </div>
+      </div>
+
+      <div v-if="!image" class="viewport-empty" :class="{ 'is-warning': monitoring }">
+        <span class="empty-icon-ring" aria-hidden="true">
+          <ElIcon :size="24">
+            <WarningFilled v-if="monitoring" />
+            <VideoCamera v-else />
+          </ElIcon>
+        </span>
+        <strong class="screen-empty">
+          {{ monitoring ? '监测运行中，请先停止监测' : '尚未开始预览' }}
+        </strong>
+      </div>
+    </div>
+
+    <footer v-if="image" class="viewport-footer">
+      <span class="frame-label tnum">
+        {{ size.join('×') }} · {{ roi ? 'ROI 区域 [' + roi.join(', ') + ']' : '全幅' }}
+      </span>
+    </footer>
+  </section>
 </template>
 
 <style scoped>
-.camera-images {
+.optical-viewport {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  border-radius: 12px;
+  border: 1px solid #263347;
+  background:
+    radial-gradient(ellipse 68% 55% at 50% 45%, rgb(41 72 118 / 16%), transparent 72%), #0b1018;
+  box-shadow:
+    0 10px 28px rgb(16 28 48 / 16%),
+    inset 0 1px 0 rgb(255 255 255 / 5%);
+  overflow: hidden;
+}
+
+.tnum {
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.viewport-hud {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 40px;
+  padding: 0 12px;
+  background: rgb(15 22 33 / 92%);
+  border-bottom: 1px solid rgb(255 255 255 / 7%);
+}
+
+.hud-left,
+.hud-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   min-width: 0;
 }
-.camera-screen {
+
+.live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid rgb(255 255 255 / 10%);
+  background: rgb(255 255 255 / 5%);
+  color: #9cb0c9;
+}
+
+.live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentcolor;
+}
+
+.live-badge.tone-live {
+  color: #5ee7b5;
+  background: rgb(41 130 102 / 18%);
+  border-color: rgb(94 231 181 / 28%);
+}
+
+.live-badge.tone-rec {
+  color: #ff8c89;
+  background: rgb(182 83 80 / 22%);
+  border-color: rgb(255 140 137 / 36%);
+}
+
+.live-badge.tone-rec .live-dot {
+  animation: rec-pulse 1.1s ease-in-out infinite;
+}
+
+.live-badge.tone-warn {
+  color: #f3c46b;
+  background: rgb(174 121 39 / 20%);
+  border-color: rgb(243 196 107 / 32%);
+}
+
+.hud-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid rgb(255 255 255 / 12%);
+  background: rgb(255 255 255 / 5%);
+  color: #b7c7dc;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.hud-toggle:hover {
+  background: rgb(255 255 255 / 10%);
+  border-color: rgb(255 255 255 / 22%);
+  color: #eef5ff;
+}
+
+.hud-toggle.active {
+  background: rgb(55 109 202 / 28%);
+  border-color: rgb(115 153 218 / 65%);
+  color: #dcebff;
+}
+
+.optical-stage {
+  container-type: size;
   position: relative;
-  background: #182431;
-  overflow: hidden;
-  border-radius: 7px;
-}
-.camera-screen canvas {
-  display: block;
-  width: 100%;
-  height: auto;
-  touch-action: none;
-  cursor: crosshair;
-}
-.screen-empty {
-  position: absolute;
-  inset: 0;
+  flex: 1;
+  min-height: 0;
   display: grid;
   place-items: center;
-  color: #d0dbe5;
+  padding: 14px;
+  overflow: hidden;
+  background-image: radial-gradient(rgb(148 176 214 / 8%) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+/* 利用容器尺寸单位等比贴合画布，4:3 与 16:9 都能完整铺满不溢出。 */
+.canvas-frame {
+  position: relative;
+  width: min(100cqw, calc(100cqh * var(--cam-aspect)));
+  height: min(100cqh, calc(100cqw / var(--cam-aspect)));
+  max-width: 100%;
+  max-height: 100%;
+  background: #0d131d;
+  border-radius: 6px;
+  overflow: hidden;
+  box-shadow:
+    0 0 0 1px rgb(255 255 255 / 10%),
+    0 12px 32px rgb(0 0 0 / 45%);
+}
+
+.canvas-frame.is-idle {
+  opacity: 0;
   pointer-events: none;
 }
 
-/* 让鼠标穿过这些标记，落在下面可以拖选的画布上。 */
+.canvas-frame canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  cursor: crosshair;
+}
+
+/* 让鼠标穿过辅助标记，落在下面可以拖选的画布上。 */
 .reference-grid,
-.region-box,
-.frame-label {
+.region-box {
   position: absolute;
   pointer-events: none;
 }
+
 .reference-grid {
   inset: 0;
   background: repeating-linear-gradient(
     to bottom,
     transparent 0 calc(12.5% - 1px),
-    #b3e7ffaa calc(12.5% - 1px) 12.5%
+    rgb(138 220 255 / 55%) calc(12.5% - 1px) 12.5%
   );
 }
+
 .region-box {
-  border: 2px solid #57efb5;
-  box-shadow: inset 0 0 0 1px #112d29;
+  border: 1.5px solid #57efb5;
+  box-shadow:
+    0 0 0 9999px rgb(5 10 18 / 48%),
+    inset 0 0 0 1px rgb(15 44 38 / 85%);
   box-sizing: border-box;
 }
-.frame-label {
-  bottom: 8px;
-  left: 8px;
-  background: #102335df;
-  color: white;
-  border-radius: 4px;
-  padding: 3px 7px;
-  font-variant-numeric: tabular-nums;
-}
-.roi-detail {
-  margin: 12px 0 0;
-}
-.roi-detail figcaption {
-  font-weight: 600;
-  margin-bottom: 5px;
-}
-.detail-scroll {
-  overflow: auto;
-  max-height: 230px;
-  background: #182431;
-  border-radius: 5px;
+
+.region-corner {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border-color: #7bf8c8;
+  border-style: solid;
+  border-width: 0;
 }
 
-/* 把特写里的每个像素放大成清楚的小方块。 */
-.detail-scroll canvas {
-  display: block;
-  max-width: none;
-  image-rendering: pixelated;
+.region-corner.tl {
+  top: -1px;
+  left: -1px;
+  border-top-width: 2.5px;
+  border-left-width: 2.5px;
+}
+
+.region-corner.tr {
+  top: -1px;
+  right: -1px;
+  border-top-width: 2.5px;
+  border-right-width: 2.5px;
+}
+
+.region-corner.bl {
+  bottom: -1px;
+  left: -1px;
+  border-bottom-width: 2.5px;
+  border-left-width: 2.5px;
+}
+
+.region-corner.br {
+  bottom: -1px;
+  right: -1px;
+  border-bottom-width: 2.5px;
+  border-right-width: 2.5px;
+}
+
+.viewport-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.empty-icon-ring {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 54px;
+  height: 54px;
+  border-radius: 14px;
+  border: 1px solid rgb(138 171 218 / 22%);
+  background: rgb(255 255 255 / 4%);
+  color: #88a4c9;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+}
+
+.viewport-empty.is-warning .empty-icon-ring {
+  border-color: rgb(243 196 107 / 32%);
+  background: rgb(174 121 39 / 14%);
+  color: #f3c46b;
+}
+
+.screen-empty {
+  font-size: 15px;
+  font-weight: 600;
+  color: #e4edf8;
+  letter-spacing: 0.01em;
+}
+
+.viewport-empty.is-warning .screen-empty {
+  color: #f7d594;
+}
+
+.viewport-footer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 4px 12px;
+  background: rgb(12 18 28 / 92%);
+  border-top: 1px solid rgb(255 255 255 / 7%);
+  font-size: 12px;
+}
+
+.frame-label {
+  color: #d6e4f5;
+  font-weight: 500;
+}
+
+@keyframes rec-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (max-width: 1050px) {
+  .optical-stage {
+    container-type: normal;
+    min-height: 340px;
+  }
+
+  .canvas-frame {
+    width: 100%;
+    height: auto;
+    aspect-ratio: var(--cam-aspect);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-badge.tone-rec .live-dot {
+    animation: none;
+  }
 }
 </style>

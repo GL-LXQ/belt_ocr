@@ -15,9 +15,7 @@ afterEach(() => wrapper.unmount())
 
 describe('Element Plus 记录筛选', () => {
   it('顶部展示快捷状态分段与核心筛选标签，搜索框使用自身的可访问名称', () => {
-    const statusLabels = wrapper
-      .findAll('.status-segment-btn')
-      .map((button) => button.text())
+    const statusLabels = wrapper.findAll('.status-segment-btn').map((button) => button.text())
     expect(statusLabels).toEqual(['全部', '待复核', '已复核', '正常'])
     expect(wrapper.get('.status-segment-btn.active').text()).toBe('全部')
 
@@ -65,15 +63,12 @@ describe('Element Plus 记录筛选', () => {
     }
   })
 
-  it('默认收起高级筛选，主搜索框位数独立高亮且不计入高级条件数量', async () => {
-    const toggle = wrapper.get('.advanced-filter-toggle')
-    const panel = wrapper.get('#history-advanced-filters').element as HTMLElement
-    expect(toggle.attributes('aria-expanded')).toBe('false')
-    expect(wrapper.find('.advanced-count-badge').exists()).toBe(false)
-    expect(panel.style.display).toBe('none')
-    expect(wrapper.find('#history-advanced-filters [aria-label="完整行位数"]').exists()).toBe(false)
+  it('主行直接展示追加入口与包含备用字开关，追加条件行按需自动显隐', async () => {
+    expect(wrapper.find('.add-text-condition-button').exists()).toBe(true)
+    expect(wrapper.find('.backup-text-toggle').text()).toBe('包含备用字')
+    expect(wrapper.find('.history-additional-bar').exists()).toBe(false)
 
-    // 仅选择主搜索框位数时，高亮搜索框前缀且不展开高级筛选抽屉。
+    // 仅选择主搜索框位数时，高亮搜索框前缀且不展开追加条件行。
     await wrapper.setProps({
       modelValue: {
         ...emptyFilters(),
@@ -81,11 +76,9 @@ describe('Element Plus 记录筛选', () => {
       },
     })
     expect(wrapper.get('.history-search-composite').classes()).toContain('length-active')
-    expect(wrapper.find('.advanced-count-badge').exists()).toBe(false)
-    expect(toggle.attributes('aria-expanded')).toBe('false')
-    expect(panel.style.display).toBe('none')
+    expect(wrapper.find('.history-additional-bar').exists()).toBe(false)
 
-    // 启用备用字与追加条件后自动展开高级筛选，仅统计这两类高级条件。
+    // 启用备用字与追加条件后高亮备用字开关，并自动显示追加条件行。
     await wrapper.setProps({
       modelValue: {
         ...emptyFilters(),
@@ -94,9 +87,8 @@ describe('Element Plus 记录筛选', () => {
         additional_text_conditions: [{ length: '3', text: '731' }],
       },
     })
-    expect(toggle.attributes('aria-expanded')).toBe('true')
-    expect(panel.style.display).toBe('')
-    expect(wrapper.get('.advanced-count-badge').text()).toBe('2')
+    expect(wrapper.get('.backup-text-toggle').classes()).toContain('active')
+    expect(wrapper.find('.history-additional-bar').exists()).toBe(true)
   })
 
   it('选择和输入只更新草稿，提交才触发查询', async () => {
@@ -125,7 +117,6 @@ describe('Element Plus 记录筛选', () => {
 
   it('按需添加和移除唯一的附加文字条件', async () => {
     const body = new DOMWrapper(document.body)
-    await wrapper.get('.advanced-filter-toggle').trigger('click')
     await wrapper.get('.add-text-condition-button').trigger('click')
     await flushPromises()
     await body
@@ -197,7 +188,7 @@ describe('Element Plus 记录筛选', () => {
       },
     })
     expect(wrapper.find('.add-text-condition-button').exists()).toBe(false)
-    expect(wrapper.find('.additional-text-hint').text()).toBe('已添加全部文字条件')
+    expect(wrapper.findAll('.additional-text-condition')).toHaveLength(4)
   })
 
   it('日期确认不触发查询，重置只发出一个重置事件', async () => {

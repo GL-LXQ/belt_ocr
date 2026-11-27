@@ -8,8 +8,22 @@ import {
   ref,
   shallowRef,
   watch,
+  watchPostEffect,
 } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
+import { ElMessage } from 'element-plus'
+import {
+  Camera,
+  Check,
+  CopyDocument,
+  DocumentChecked,
+  FolderOpened,
+  Minus,
+  Plus,
+  RefreshRight,
+  VideoPause,
+  VideoPlay,
+} from '@element-plus/icons-vue'
 import { runtime } from '../composables/useRuntime'
 import { api, errorText } from '../lib/api'
 import {
@@ -21,8 +35,12 @@ import {
   type CameraRegion,
   type CameraSize,
   type FrameState,
+  type SavedMachineExposure,
+  type SavedMachineRoi,
 } from '../lib/cameraDebug'
 import CameraPreviewCanvas from '../components/CameraPreviewCanvas.vue'
+
+type CopyTarget = 'binding' | 'exposure' | 'roi' | 'directory'
 
 // 记住当前标签和页面选中的相机设置。
 const tab = ref<'frequency' | 'belt'>('frequency')
@@ -31,8 +49,10 @@ const selected = ref('')
 const sizeIndex = ref(0)
 const exposure = ref(-6)
 
-// 保存已经确定的选框。
+// 保存已经确定的选框和特写缩放模式。
 const roi = ref<CameraRegion | null>(null)
+const roiZoomMode = ref<'fit' | '3x'>('fit')
+const roiDetailCanvas = ref<HTMLCanvasElement>()
 
 // 单独保留数字框里还没输完的文字。
 const regionDraft = ref<{ index: number; text: string } | null>(null)
@@ -53,9 +73,16 @@ const owner = ref('')
 const busy = ref(false)
 const loading = ref(false)
 
-// 保存页面要显示的操作结果。
+// 保存页面要显示的操作结果、复制状态与写入确认弹窗状态。
 const feedback = ref('')
 const error = ref('')
+const copiedKey = ref<CopyTarget | ''>('')
+const roiConfirmVisible = ref(false)
+const roiConfirmError = ref('')
+const savingRoi = ref(false)
+const exposureConfirmVisible = ref(false)
+const exposureConfirmError = ref('')
+const savingExposure = ref(false)
 const native = isTauri()
 
 // 监测占用相机或设备还没清理完时，禁止启动调试预览。
@@ -83,6 +110,41 @@ const mismatch = computed(
   () => catalog.value && size.value.join('×') !== catalog.value.configured_size.join('×'),
 )
 
+// 按 600 张上限计算连拍进度条百分比。
+const burstPercent = computed(() =>
+  burst.value ? Math.min(100, Math.round((burst.value.frame_count / 600) * 100)) : 0,
+)
+
+// 生成一键写入绑定机台 ROI 的按钮文字与不可用原因。
+const writeRoiLabel = computed(() =>
+  selectedDevice.value?.machine_name
+    ? `写入${selectedDevice.value.machine_name} ROI`
+    : '写入机台 ROI',
+)
+
+const writeRoiDisabledReason = computed(() => {
+  if (!selectedDevice.value?.machine_name) return '当前摄像头尚未绑定机台，请先在机器管理完成绑定'
+  if (!image.value) return '请先开始预览并框选 ROI'
+  if (!roi.value) return '请先在画面上框选 ROI，避免将全幅写入机台'
+  if (mismatch.value) return '当前分辨率与系统配置不一致，请切回系统配置分辨率后再写入'
+  if (locked.value) return '连拍或命令执行中，暂不可写入'
+  return ''
+})
+
+// 生成一键写入绑定机台曝光的按钮文字与不可用原因。
+const writeExposureLabel = computed(() =>
+  selectedDevice.value?.machine_name
+    ? `写入${selectedDevice.value.machine_name}曝光`
+    : '写入机台曝光',
+)
+
+const writeExposureDisabledReason = computed(() => {
+  if (!selectedDevice.value?.machine_name) return '当前摄像头尚未绑定机台，请先在机器管理完成绑定'
+  if (!image.value) return '请先开始预览确认画面亮度后再写入'
+  if (locked.value) return '连拍或命令执行中，暂不可写入'
+  return ''
+})
+
 const ownerStorageKey = 'beltvision.camera-debug.owner'
 let active = false
 
@@ -90,10 +152,36 @@ let active = false
 let catalogVersion = 0
 let controlsVersion = 0
 
-// 留好取图和查询进度的定时器，关预览时可以一并取消。
+// 留好取图、进度查询与复制状态定时器，关预览或卸载时一并取消。
 let timer: ReturnType<typeof setTimeout> | undefined
 let heartbeat: ReturnType<typeof setTimeout> | undefined
+let copiedTimer: ReturnType<typeof setTimeout> | undefined
 let controller: AbortController | undefined
+
+/** 为摄像头下拉选中态生成精简可读标签。 */
+function formatDeviceLabel(device: CameraCatalog['devices'][number]) {
+  return `${device.name} · ${device.machine_name ? '已绑定：' + device.machine_name : '未绑定'}`
+}
+
+/** 判断某档分辨率是否与系统配置一致。 */
+function isConfiguredSize(option: CameraSize) {
+  return Boolean(catalog.value && option.join('×') === catalog.value.configured_size.join('×'))
+}
+
+// 从原图截出选框里的像素细节并绘制到右侧特写画布。
+watchPostEffect(() => {
+  const surface = roiDetailCanvas.value
+  const currentImage = image.value
+  const currentRoi = roi.value
+  if (!currentImage || !currentRoi || !surface) return
+  const context = surface.getContext('2d')
+  if (!context) return
+
+  // 放大时保留像素边缘，方便看清表屏上的点阵数字。
+  context.imageSmoothingEnabled = false
+  const [left, top, width, height] = currentRoi
+  context.drawImage(currentImage, left, top, width, height, 0, 0, width, height)
+})
 
 /**
  * 刷新下拉框里的摄像头列表。
@@ -186,6 +274,12 @@ function closePreview(keepalive = false) {
   owner.value = ''
 
   // 把页面切回可以重新开始预览的状态。
+  roiConfirmVisible.value = false
+  roiConfirmError.value = ''
+  savingRoi.value = false
+  exposureConfirmVisible.value = false
+  exposureConfirmError.value = ''
+  savingExposure.value = false
   resetDisplay()
   busy.value = false
   controlsVersion++
@@ -210,12 +304,7 @@ function closePreview(keepalive = false) {
 async function pollFrame(key: string, signal: AbortSignal) {
   const revision = controlsVersion
   try {
-    // 把当前选框发给后台，后台用它来计算画面读数。
-    const frame = await fetchCameraFrame(
-      '/camera-debug/sessions/' + key + '/frame',
-      roi.value,
-      signal,
-    )
+    const frame = await fetchCameraFrame('/camera-debug/sessions/' + key + '/frame', signal)
 
     // 图片回来时页面已经切走，就释放这张图片。
     if (key !== owner.value || signal.aborted) {
@@ -381,7 +470,10 @@ async function runCommand(action: 'snapshot' | 'start' | 'stop' | 'exposure') {
       })
 
       // 只在发起截图的页面上显示保存路径。
-      if (owner.value === key) feedback.value = '已保存 ' + filename
+      if (owner.value === key) {
+        feedback.value = '已保存 ' + filename
+        ElMessage.success('已保存单张截图')
+      }
     } else if (action === 'exposure') {
       // 把输入框里的曝光值交给读图线程。
       await api(path + '/exposure', {
@@ -427,6 +519,16 @@ function editExposure(event: Event) {
   }
 }
 
+/** 点击步进按钮按单步增减曝光并立即应用。 */
+function stepExposure(delta: number) {
+  if (locked.value) return
+  const next = exposure.value + delta
+  if (next < -2147483648 || next > 2147483647) return
+  exposure.value = next
+  error.value = ''
+  if (owner.value) void runCommand('exposure')
+}
+
 /** 让数字框显示新选框的坐标。 */
 function selectRegion(region: CameraRegion | null) {
   roi.value = region
@@ -450,11 +552,111 @@ function commitRegion(index: number, event: Event) {
   input.value = String(coordinates.value[index])
 }
 
-/** 把页面显示的参数复制到剪贴板。 */
-async function copyValue(value: string) {
+/** 打开写入机台频率 ROI 的确认弹窗。 */
+function openWriteRoiDialog() {
+  if (writeRoiDisabledReason.value) return
+  roiConfirmError.value = ''
+  roiConfirmVisible.value = true
+}
+
+/**
+ * 确认将当前框选 ROI 写入已绑定机台的频率 ROI 配置。
+ *
+ * Args:
+ *   无。读取当前预览编号与选框坐标。
+ * Returns:
+ *   请求结束后返回；成功时保持预览不中断并更新本地已保存 ROI 显示。
+ */
+async function confirmWriteRoi() {
+  const key = owner.value
+  const region = roi.value
+  if (!key || !region || savingRoi.value || busy.value) return
+
+  savingRoi.value = true
+  busy.value = true
+  roiConfirmError.value = ''
+  error.value = ''
+  try {
+    const saved = await api<SavedMachineRoi>(`/camera-debug/sessions/${key}/machine-roi`, {
+      method: 'PUT',
+      body: JSON.stringify({ roi: region }),
+    })
+    if (owner.value !== key) return
+
+    // 同步更新本地设备列表缓存的已保存 ROI，下次确认弹窗直接展示最新原值。
+    if (selectedDevice.value) selectedDevice.value.frequency_roi = saved.roi
+    roiConfirmVisible.value = false
+    feedback.value = `已写入${saved.machine_name} ROI [${saved.roi.join(', ')}]`
+    ElMessage.success(`已将 ROI 写入${saved.machine_name}`)
+  } catch (reason) {
+    if (owner.value === key) roiConfirmError.value = errorText(reason)
+  } finally {
+    if (owner.value === key) {
+      savingRoi.value = false
+      busy.value = false
+    }
+  }
+}
+
+/** 打开写入机台频率手动曝光的确认弹窗。 */
+function openWriteExposureDialog() {
+  if (writeExposureDisabledReason.value) return
+  exposureConfirmError.value = ''
+  exposureConfirmVisible.value = true
+}
+
+/**
+ * 确认将当前曝光档位写入已绑定机台的频率手动曝光配置。
+ *
+ * Args:
+ *   无。读取当前预览编号与页面选定的整数曝光档位。
+ * Returns:
+ *   请求结束后返回；成功时保持预览不中断并更新本地已保存曝光显示。
+ */
+async function confirmWriteExposure() {
+  const key = owner.value
+  const targetExposure = exposure.value
+  if (!key || savingExposure.value || busy.value) return
+
+  savingExposure.value = true
+  busy.value = true
+  exposureConfirmError.value = ''
+  error.value = ''
+  try {
+    const saved = await api<SavedMachineExposure>(
+      `/camera-debug/sessions/${key}/machine-exposure`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ exposure: targetExposure }),
+      },
+    )
+    if (owner.value !== key) return
+
+    // 同步更新本地设备列表缓存的已保存曝光，下次确认弹窗直接展示最新原值。
+    if (selectedDevice.value) selectedDevice.value.frequency_exposure = saved.exposure
+    exposureConfirmVisible.value = false
+    feedback.value = `已写入${saved.machine_name}曝光 ${saved.exposure}`
+    ElMessage.success(`已将曝光写入${saved.machine_name}`)
+  } catch (reason) {
+    if (owner.value === key) exposureConfirmError.value = errorText(reason)
+  } finally {
+    if (owner.value === key) {
+      savingExposure.value = false
+      busy.value = false
+    }
+  }
+}
+
+/** 把页面显示的参数复制到剪贴板并给出轻提示。 */
+async function copyValue(value: string, target: CopyTarget, label: string) {
   try {
     await navigator.clipboard.writeText(value)
-    feedback.value = '已复制 ' + value
+    copiedKey.value = target
+    clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => {
+      if (copiedKey.value === target) copiedKey.value = ''
+    }, 1200)
+    ElMessage.success(`已复制${label}`)
   } catch (reason) {
     error.value = '复制失败：' + errorText(reason)
   }
@@ -513,8 +715,9 @@ onMounted(() => {
 onActivated(enterPage)
 onDeactivated(leavePage)
 
-// 页面彻底销毁时移除窗口监听。
+// 页面彻底销毁时移除窗口监听和定时器。
 onBeforeUnmount(() => {
+  clearTimeout(copiedTimer)
   leavePage()
   window.removeEventListener('pagehide', handlePageHide)
 })
@@ -522,321 +725,1263 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="camera-debug">
-    <div class="camera-tabs" role="tablist" aria-label="相机类别">
-      <button role="tab" :aria-selected="tab === 'frequency'" @click="tab = 'frequency'">
-        频率相机
-      </button>
-      <button role="tab" :aria-selected="tab === 'belt'" @click="tab = 'belt'">皮带相机</button>
-    </div>
-    <p v-if="tab === 'belt'" role="tabpanel" class="camera-card">皮带相机调试待接入</p>
-    <div v-else role="tabpanel">
-      <div class="camera-card device-bar">
-        <label
-          >摄像头<select v-model="selected" :disabled="locked" @change="changeCamera">
-            <option v-if="!catalog?.devices.length" value="">未发现摄像头</option>
-            <option
-              v-for="device in catalog?.devices"
-              :key="device.binding"
-              :value="device.binding"
+    <!-- 顶部单行光学工作台工具条：相机类别切换、设备选择与预览启停。 -->
+    <header class="debug-toolbar panel">
+      <div class="toolbar-left">
+        <div class="camera-segment" role="tablist" aria-label="相机类别">
+          <button
+            type="button"
+            role="tab"
+            class="segment-btn"
+            :class="{ active: tab === 'frequency' }"
+            :aria-selected="tab === 'frequency'"
+            @click="tab = 'frequency'"
+          >
+            频率相机
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="segment-btn"
+            :class="{ active: tab === 'belt' }"
+            :aria-selected="tab === 'belt'"
+            @click="tab = 'belt'"
+          >
+            皮带相机
+          </button>
+        </div>
+
+        <template v-if="tab === 'frequency'">
+          <span class="toolbar-divider" aria-hidden="true" />
+          <div class="device-select-group">
+            <ElSelect
+              v-model="selected"
+              class="camera-select"
+              popper-class="camera-device-popper"
+              size="small"
+              aria-label="摄像头"
+              placeholder="未发现摄像头"
+              no-data-text="未发现摄像头"
+              :disabled="locked"
+              @change="changeCamera"
             >
-              {{ device.name }}
-              {{ device.machine_name ? '[已绑定：' + device.machine_name + ']' : '[未绑定]' }} ·
-              {{ device.binding }}
-            </option>
-          </select></label
+              <ElOption
+                v-for="device in catalog?.devices ?? []"
+                :key="device.binding"
+                :value="device.binding"
+                :label="formatDeviceLabel(device)"
+              >
+                <div class="device-option">
+                  <div class="device-option-top">
+                    <span class="device-option-name">{{ device.name }}</span>
+                    <ElTag
+                      size="small"
+                      effect="plain"
+                      :type="device.machine_name ? 'primary' : 'info'"
+                    >
+                      {{ device.machine_name ? '已绑定：' + device.machine_name : '未绑定' }}
+                    </ElTag>
+                  </div>
+                  <code class="device-option-binding">{{ device.binding }}</code>
+                </div>
+              </ElOption>
+            </ElSelect>
+
+            <ElTooltip
+              v-if="selectedDevice"
+              :content="`固定绑定标识：${selected}`"
+              placement="bottom"
+            >
+              <ElButton
+                size="small"
+                :class="{ 'is-copied': copiedKey === 'binding' }"
+                @click="copyValue(selected, 'binding', '固定绑定标识')"
+              >
+                <ElIcon :size="14">
+                  <Check v-if="copiedKey === 'binding'" />
+                  <CopyDocument v-else />
+                </ElIcon>
+                <span>复制标识</span>
+              </ElButton>
+            </ElTooltip>
+
+            <ElButton
+              size="small"
+              :loading="loading"
+              :disabled="loading || locked"
+              @click="refreshDevices"
+            >
+              <ElIcon v-if="!loading" :size="14"><RefreshRight /></ElIcon>
+              <span>{{ loading ? '正在刷新' : '刷新设备' }}</span>
+            </ElButton>
+          </div>
+        </template>
+      </div>
+
+      <div v-if="tab === 'frequency'" class="toolbar-right">
+        <ElSelect
+          v-model="sizeIndex"
+          class="size-select"
+          popper-class="camera-size-popper"
+          size="small"
+          aria-label="分辨率"
+          :disabled="locked"
+          @change="changeCamera"
         >
-        <button :disabled="loading || locked" @click="refreshDevices">
-          {{ loading ? '正在刷新' : '刷新设备' }}
-        </button>
-        <label
-          >分辨率<select v-model="sizeIndex" :disabled="locked" @change="changeCamera">
-            <option v-for="(option, index) in cameraSizes" :key="index" :value="index">
-              {{ option.join('×') }}
-            </option>
-          </select></label
-        >
-        <button
+          <ElOption
+            v-for="(option, index) in cameraSizes"
+            :key="index"
+            :value="index"
+            :label="option.join('×')"
+          >
+            <div class="size-option">
+              <span class="tnum">{{ option.join('×') }}</span>
+              <span v-if="isConfiguredSize(option)" class="size-config-badge">系统配置</span>
+            </div>
+          </ElOption>
+        </ElSelect>
+
+        <ElButton
           v-if="!owner"
-          class="primary"
+          type="primary"
+          size="small"
           :disabled="monitoring || !selected || loading || locked"
           @click="openPreview"
         >
-          开始预览
-        </button>
-        <button v-else :disabled="busy" @click="closePreview()">关闭预览</button>
-        <div v-if="selectedDevice" class="binding-line">
-          <span>固定绑定标识</span><code>{{ selected }}</code>
-          <button @click="copyValue(selected)">复制标识</button>
-        </div>
+          <ElIcon :size="14"><VideoPlay /></ElIcon>
+          <span>开始预览</span>
+        </ElButton>
+        <ElButton v-else type="danger" plain size="small" :disabled="busy" @click="closePreview()">
+          <ElIcon :size="14"><VideoPause /></ElIcon>
+          <span>关闭预览</span>
+        </ElButton>
       </div>
-      <p v-if="monitoring" class="notice" role="status">监测运行中，请先停止监测</p>
-      <p v-if="error" class="error" role="alert">{{ error }}</p>
-      <div class="camera-workspace">
-        <div class="camera-card">
-          <div class="card-heading">
-            <h2>实时预览</h2>
-            <label><input v-model="grid" type="checkbox" /> 水平参考线</label>
-          </div>
-          <CameraPreviewCanvas
-            :image="image"
-            :size="size"
-            :roi="roi"
-            :grid="grid"
-            :locked="locked"
-            @select="selectRegion"
-          />
-        </div>
-        <aside class="camera-card camera-settings">
-          <h2>画面参数</h2>
-          <dl class="metrics">
-            <dt>实际分辨率</dt>
-            <dd>{{ metrics ? size.join('×') : '—' }}</dd>
-            <dt>实测帧率</dt>
-            <dd>{{ metrics ? metrics.fps.toFixed(1) + ' FPS' : '—' }}</dd>
-            <dt>清晰度参考</dt>
-            <dd>{{ metrics?.sharpness ?? '—' }}</dd>
-            <dt title="保存范围内 B、G、R 均 ≥ 245 的像素超过 1% 时提示">高光过曝</dt>
-            <dd>
-              {{
-                metrics
-                  ? metrics.highlight_count +
-                    ' 像素 · ' +
-                    (100 * metrics.highlight_ratio).toFixed(2) +
-                    '%'
-                  : '—'
-              }}
-            </dd>
-          </dl>
-          <p v-if="metrics?.overexposed" role="alert" class="notice">
-            高光过曝，请降低曝光并检查数字是否发白。
-          </p>
-          <p v-if="mismatch" class="notice">
-            当前{{ size.join('×') }} 与系统配置 {{ catalog?.configured_size.join('×') }} 不一致。
-          </p>
-          <label class="inline-field"
-            >手动曝光步进<input
-              type="number"
-              step="1"
-              :value="exposure"
-              :disabled="locked"
-              @change="editExposure"
-          /></label>
-          <div class="button-row">
-            <span>驱动回读 {{ metrics?.readback ?? '—' }}</span
-            ><button @click="copyValue(String(exposure))">复制曝光</button>
-          </div>
-          <p v-if="metrics?.exposure_warning" class="muted">{{ metrics.exposure_warning }}</p>
+    </header>
 
-          <!-- 正在编辑的数字框保留输入的文字，其他数字框显示已确定的选框。 -->
-          <h2>保存范围 · {{ roi ? 'ROI 区域' : '全幅' }}</h2>
-          <div class="roi-fields">
-            <label v-for="(field, index) in regionFields" :key="field"
-              >{{ field }}
+    <ElAlert
+      v-if="tab === 'frequency' && monitoring"
+      class="debug-alert"
+      type="warning"
+      show-icon
+      :closable="false"
+      title="监测运行中，请先停止监测"
+    />
+    <ElAlert
+      v-if="tab === 'frequency' && error"
+      class="debug-alert"
+      type="error"
+      show-icon
+      :title="error"
+      @close="error = ''"
+    />
+
+    <!-- 皮带相机占位页。 -->
+    <div v-if="tab === 'belt'" role="tabpanel" class="belt-placeholder panel">
+      <ElEmpty :image-size="64" description="皮带相机调试待接入" />
+    </div>
+
+    <!-- 频率相机双栏光学工作台：左侧全高取景窗 + 右侧参数与采图控制栏。 -->
+    <div v-else role="tabpanel" class="debug-workbench">
+      <CameraPreviewCanvas
+        :image="image"
+        :size="size"
+        :roi="roi"
+        :grid="grid"
+        :locked="locked"
+        :fps="metrics?.fps ?? null"
+        :burst="burst"
+        :monitoring="monitoring"
+        @select="selectRegion"
+        @update:grid="grid = $event"
+      />
+
+      <aside class="inspector-panel panel" aria-label="相机调试控制面板">
+        <div class="inspector-body">
+          <!-- 1. 画面遥测。 -->
+          <section class="inspector-section">
+            <div class="section-head">
+              <h2>画面遥测</h2>
+              <ElTag v-if="mismatch" size="small" type="warning" effect="light">分辨率不一致</ElTag>
+            </div>
+            <div class="telemetry-grid">
+              <div class="metric-tile" :class="{ 'is-warning': mismatch }">
+                <span class="metric-label">实际分辨率</span>
+                <strong class="metric-value tnum">{{ metrics ? size.join('×') : '—' }}</strong>
+              </div>
+              <div class="metric-tile">
+                <span class="metric-label">实测帧率</span>
+                <strong class="metric-value tnum">
+                  {{ metrics ? metrics.fps.toFixed(1) + ' FPS' : '—' }}
+                </strong>
+              </div>
+            </div>
+            <p v-if="mismatch" class="inline-notice is-warning">
+              当前 {{ size.join('×') }} 与系统配置 {{ catalog?.configured_size.join('×') }} 不一致。
+            </p>
+          </section>
+
+          <!-- 2. 手动曝光步进微调与写入机台。 -->
+          <section class="inspector-section">
+            <div class="section-head">
+              <h2>曝光控制</h2>
+              <div class="section-actions">
+                <button
+                  type="button"
+                  class="mini-action-btn"
+                  :class="{ 'is-copied': copiedKey === 'exposure' }"
+                  @click="copyValue(String(exposure), 'exposure', '曝光值')"
+                >
+                  <ElIcon :size="12">
+                    <Check v-if="copiedKey === 'exposure'" />
+                    <CopyDocument v-else />
+                  </ElIcon>
+                  <span>复制曝光</span>
+                </button>
+              </div>
+            </div>
+            <div class="exposure-stepper" :class="{ 'is-disabled': locked }">
+              <button
+                type="button"
+                class="stepper-btn"
+                aria-label="降低曝光"
+                :disabled="locked"
+                @click="stepExposure(-1)"
+              >
+                <ElIcon :size="14"><Minus /></ElIcon>
+              </button>
               <input
                 type="number"
                 step="1"
-                :aria-label="'ROI ' + field"
-                :disabled="!image || locked"
-                :value="regionDraft?.index === index ? regionDraft.text : coordinates[index]"
-                :min="index < 2 ? 0 : 1"
-                @input="regionDraft = { index, text: ($event.target as HTMLInputElement).value }"
-                @change="commitRegion(index, $event)"
-                @blur="commitRegion(index, $event)"
-                @keydown.enter.prevent="commitRegion(index, $event)"
+                class="exposure-input tnum"
+                aria-label="手动曝光步进"
+                :value="exposure"
+                :disabled="locked"
+                @change="editExposure"
               />
-            </label>
-          </div>
-          <div class="button-row">
-            <button :disabled="!image" @click="copyValue('[' + coordinates.join(', ') + ']')">
-              复制 ROI
-            </button>
-            <button :disabled="!roi || locked" @click="selectRegion(null)">清除 ROI</button>
-          </div>
-          <section class="save-panel">
-            <div class="button-row">
-              <h2>无损采图</h2>
-              <button :disabled="!image || busy" @click="runCommand('snapshot')">单张截图</button>
               <button
-                v-if="!burst?.active"
-                class="primary"
-                :disabled="!image || busy"
-                @click="runCommand('start')"
+                type="button"
+                class="stepper-btn"
+                aria-label="提高曝光"
+                :disabled="locked"
+                @click="stepExposure(1)"
               >
-                开始 20fps 连拍
+                <ElIcon :size="14"><Plus /></ElIcon>
               </button>
-              <button v-else :disabled="busy" @click="runCommand('stop')">停止连拍</button>
-              <span class="muted">最多 30 秒或 600 张</span>
             </div>
-            <p v-if="burst">
-              {{ burst.active ? '连拍中' : '连拍结束' }} · {{ burst.frame_count }} 张 ·
-              {{ burst.directory }}
+            <p v-if="metrics?.exposure_warning" class="inline-notice is-warning">
+              {{ metrics.exposure_warning }}
             </p>
-            <p v-if="burst?.error" role="alert" class="error">{{ burst.error }}</p>
-
-            <!-- 桌面程序可以打开样本目录，浏览器提供复制路径的按钮。 -->
-            <div v-if="catalog" class="button-row">
-              <span>保存目录</span><code>{{ catalog.directory }}</code>
-              <button v-if="native" @click="openDirectory">打开保存目录</button>
-              <button v-else @click="copyValue(catalog.directory)">复制保存目录</button>
-            </div>
-            <p v-if="feedback" role="status">{{ feedback }}</p>
+            <ElTooltip
+              :disabled="!writeExposureDisabledReason"
+              :content="writeExposureDisabledReason"
+              placement="top"
+            >
+              <div class="write-roi-wrap">
+                <ElButton
+                  type="primary"
+                  plain
+                  size="small"
+                  class="write-roi-btn"
+                  :disabled="Boolean(writeExposureDisabledReason)"
+                  @click="openWriteExposureDialog"
+                >
+                  <ElIcon :size="14"><DocumentChecked /></ElIcon>
+                  <span>{{ writeExposureLabel }}</span>
+                </ElButton>
+              </div>
+            </ElTooltip>
           </section>
-        </aside>
-      </div>
+
+          <!-- 3. ROI 选区坐标与内嵌像素放大特写。 -->
+          <section class="inspector-section">
+            <div class="section-head">
+              <h2>保存范围 · {{ roi ? 'ROI 区域' : '全幅' }}</h2>
+              <div class="section-actions">
+                <button
+                  type="button"
+                  class="mini-action-btn"
+                  :class="{ 'is-copied': copiedKey === 'roi' }"
+                  :disabled="!image"
+                  @click="copyValue('[' + coordinates.join(', ') + ']', 'roi', 'ROI 坐标')"
+                >
+                  <ElIcon :size="12">
+                    <Check v-if="copiedKey === 'roi'" />
+                    <CopyDocument v-else />
+                  </ElIcon>
+                  <span>复制 ROI</span>
+                </button>
+                <button
+                  type="button"
+                  class="mini-action-btn"
+                  :disabled="!roi || locked"
+                  @click="selectRegion(null)"
+                >
+                  <span>清除 ROI</span>
+                </button>
+              </div>
+            </div>
+
+            <figure v-if="roi && image" class="roi-detail">
+              <figcaption class="roi-detail-bar">
+                <span class="tnum">ROI 特写 · {{ roi[2] }}×{{ roi[3] }}px</span>
+                <div class="zoom-switch" role="group" aria-label="特写缩放方式">
+                  <button
+                    type="button"
+                    class="zoom-btn"
+                    :class="{ active: roiZoomMode === 'fit' }"
+                    @click="roiZoomMode = 'fit'"
+                  >
+                    适配
+                  </button>
+                  <button
+                    type="button"
+                    class="zoom-btn"
+                    :class="{ active: roiZoomMode === '3x' }"
+                    @click="roiZoomMode = '3x'"
+                  >
+                    3×
+                  </button>
+                </div>
+              </figcaption>
+              <div class="detail-scroll" :class="{ 'is-fit': roiZoomMode === 'fit' }">
+                <canvas
+                  ref="roiDetailCanvas"
+                  :width="roi[2]"
+                  :height="roi[3]"
+                  :style="roiZoomMode === '3x' ? { width: roi[2] * 3 + 'px' } : undefined"
+                  aria-label="ROI 像素特写"
+                />
+              </div>
+            </figure>
+
+            <!-- 正在编辑的数字框保留输入的文字，其他数字框显示已确定的选框。 -->
+            <div class="roi-fields">
+              <label v-for="(field, index) in regionFields" :key="field" class="coord-box">
+                <span class="coord-prefix">{{ field }}</span>
+                <input
+                  type="number"
+                  step="1"
+                  class="tnum"
+                  :aria-label="'ROI ' + field"
+                  :disabled="!image || locked"
+                  :value="regionDraft?.index === index ? regionDraft.text : coordinates[index]"
+                  :min="index < 2 ? 0 : 1"
+                  @input="regionDraft = { index, text: ($event.target as HTMLInputElement).value }"
+                  @change="commitRegion(index, $event)"
+                  @blur="commitRegion(index, $event)"
+                  @keydown.enter.prevent="commitRegion(index, $event)"
+                />
+              </label>
+            </div>
+
+            <ElTooltip
+              :disabled="!writeRoiDisabledReason"
+              :content="writeRoiDisabledReason"
+              placement="top"
+            >
+              <div class="write-roi-wrap">
+                <ElButton
+                  type="primary"
+                  plain
+                  size="small"
+                  class="write-roi-btn"
+                  :disabled="Boolean(writeRoiDisabledReason)"
+                  @click="openWriteRoiDialog"
+                >
+                  <ElIcon :size="14"><DocumentChecked /></ElIcon>
+                  <span>{{ writeRoiLabel }}</span>
+                </ElButton>
+              </div>
+            </ElTooltip>
+          </section>
+        </div>
+
+        <!-- 吸底无损采图操作区与样本目录入口。 -->
+        <footer class="inspector-footer">
+          <div class="section-head">
+            <h2>无损采图</h2>
+            <span class="footer-limit">最多 30 秒或 600 张</span>
+          </div>
+
+          <div class="capture-actions">
+            <ElButton :disabled="!image || busy" @click="runCommand('snapshot')">
+              <ElIcon :size="14"><Camera /></ElIcon>
+              <span>单张截图</span>
+            </ElButton>
+            <ElButton
+              v-if="!burst?.active"
+              type="primary"
+              :disabled="!image || busy"
+              @click="runCommand('start')"
+            >
+              <ElIcon :size="14"><VideoPlay /></ElIcon>
+              <span>开始 20fps 连拍</span>
+            </ElButton>
+            <ElButton v-else type="danger" :disabled="busy" @click="runCommand('stop')">
+              <ElIcon :size="14"><VideoPause /></ElIcon>
+              <span>停止连拍</span>
+            </ElButton>
+          </div>
+
+          <div v-if="burst" class="burst-card" :class="{ 'is-active': burst.active }">
+            <div class="burst-card-head">
+              <span class="burst-status tnum">
+                <span class="burst-dot" aria-hidden="true" />
+                {{ burst.active ? '连拍中' : '连拍结束' }} · {{ burst.frame_count }} 张
+              </span>
+              <span class="burst-ratio tnum">{{ burstPercent }}%</span>
+            </div>
+            <div class="burst-progress-track" aria-hidden="true">
+              <div class="burst-progress-fill" :style="{ width: burstPercent + '%' }" />
+            </div>
+            <code class="burst-dir" :title="burst.directory">{{ burst.directory }}</code>
+            <p v-if="burst.error" role="alert" class="burst-error">{{ burst.error }}</p>
+          </div>
+
+          <p v-if="feedback" role="status" class="feedback-pill" :title="feedback">
+            {{ feedback }}
+          </p>
+
+          <!-- 桌面程序直接打开样本目录，浏览器模式提供一键复制路径。 -->
+          <div v-if="catalog" class="directory-bar">
+            <ElIcon class="dir-icon" :size="14"><FolderOpened /></ElIcon>
+            <code class="dir-path" :title="catalog.directory">{{ catalog.directory }}</code>
+            <button v-if="native" type="button" class="mini-action-btn" @click="openDirectory">
+              打开保存目录
+            </button>
+            <button
+              v-else
+              type="button"
+              class="mini-action-btn"
+              :class="{ 'is-copied': copiedKey === 'directory' }"
+              @click="copyValue(catalog.directory, 'directory', '保存目录')"
+            >
+              复制保存目录
+            </button>
+          </div>
+        </footer>
+      </aside>
     </div>
+
+    <ElDialog
+      v-model="roiConfirmVisible"
+      class="roi-confirm-dialog"
+      title="确认写入机台频率 ROI"
+      width="420px"
+      append-to-body
+      align-center
+      :close-on-click-modal="!savingRoi"
+      :close-on-press-escape="!savingRoi"
+      :show-close="!savingRoi"
+    >
+      <div class="roi-confirm-body">
+        <dl class="roi-confirm-summary">
+          <dt>目标机台</dt>
+          <dd>{{ selectedDevice?.machine_name }}</dd>
+          <template v-if="selectedDevice?.frequency_roi">
+            <dt>原 ROI</dt>
+            <dd class="roi-confirm-old tnum">[{{ selectedDevice.frequency_roi.join(', ') }}]</dd>
+          </template>
+          <dt>新 ROI</dt>
+          <dd class="roi-confirm-new tnum">{{ roi ? '[' + roi.join(', ') + ']' : '—' }}</dd>
+        </dl>
+        <ElAlert
+          v-if="roiConfirmError"
+          type="error"
+          show-icon
+          :closable="false"
+          :title="roiConfirmError"
+        />
+      </div>
+      <template #footer>
+        <ElButton :disabled="savingRoi" @click="roiConfirmVisible = false">取消</ElButton>
+        <ElButton
+          type="primary"
+          :loading="savingRoi"
+          :disabled="savingRoi || !roi || !owner"
+          @click="confirmWriteRoi"
+        >
+          确认写入
+        </ElButton>
+      </template>
+    </ElDialog>
+
+    <ElDialog
+      v-model="exposureConfirmVisible"
+      class="roi-confirm-dialog exposure-confirm-dialog"
+      title="确认写入机台频率曝光"
+      width="420px"
+      append-to-body
+      align-center
+      :close-on-click-modal="!savingExposure"
+      :close-on-press-escape="!savingExposure"
+      :show-close="!savingExposure"
+    >
+      <div class="roi-confirm-body">
+        <dl class="roi-confirm-summary">
+          <dt>目标机台</dt>
+          <dd>{{ selectedDevice?.machine_name }}</dd>
+          <template v-if="selectedDevice?.frequency_exposure != null">
+            <dt>原曝光</dt>
+            <dd class="roi-confirm-old tnum">{{ selectedDevice.frequency_exposure }}</dd>
+          </template>
+          <dt>新曝光</dt>
+          <dd class="roi-confirm-new tnum">{{ exposure }}</dd>
+        </dl>
+        <ElAlert
+          v-if="metrics?.exposure_warning"
+          type="warning"
+          show-icon
+          :closable="false"
+          :title="`${metrics.exposure_warning} 若硬件不支持该档位，Windows 正式监测启动时可能会被拦截。`"
+        />
+        <ElAlert
+          v-if="exposureConfirmError"
+          type="error"
+          show-icon
+          :closable="false"
+          :title="exposureConfirmError"
+        />
+      </div>
+      <template #footer>
+        <ElButton :disabled="savingExposure" @click="exposureConfirmVisible = false">取消</ElButton>
+        <ElButton
+          type="primary"
+          :loading="savingExposure"
+          :disabled="savingExposure || !owner"
+          @click="confirmWriteExposure"
+        >
+          确认写入
+        </ElButton>
+      </template>
+    </ElDialog>
   </section>
 </template>
 
 <style scoped>
 .camera-debug {
-  color: #23364b;
-  font-size: 14px;
-}
-.camera-tabs,
-.button-row,
-.device-bar,
-.binding-line,
-.card-heading,
-.inline-field {
+  --el-component-size-small: 30px;
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: 10px;
-  flex-wrap: wrap;
+  flex: 1;
+  min-height: 0;
+  color: var(--el-text-color-primary);
 }
-.camera-tabs {
-  gap: 3px;
-  margin-bottom: 12px;
-}
-.camera-debug button,
-.camera-debug input,
-.camera-debug select {
-  font: inherit;
-}
-.camera-debug button,
-.camera-debug select,
-.camera-debug input[type='number'] {
-  min-height: 32px;
-  border: 1px solid #ccd7e2;
-  border-radius: 5px;
-  background: white;
-  color: inherit;
-  padding: 3px 9px;
-}
-.camera-debug button {
-  cursor: pointer;
-}
-.camera-debug button:hover:enabled {
-  border-color: #5585bd;
-}
-.camera-debug button:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-.camera-debug .primary,
-.camera-tabs [aria-selected='true'] {
-  background: #285d9b;
-  color: white;
-  border-color: #285d9b;
-}
-.camera-card {
-  background: white;
-  border: 1px solid #dbe3ec;
-  border-radius: 9px;
-  padding: 16px;
-  min-width: 0;
-}
-.camera-card h2 {
-  margin: 0;
-  font-size: 16px;
-}
-.device-bar label,
-.roi-fields label {
-  display: grid;
-  gap: 4px;
-}
-.device-bar {
-  align-items: end;
-}
-.device-bar label:first-child {
-  flex: 1 1 300px;
-  min-width: 0;
-}
-.device-bar select {
-  width: 100%;
-}
-.binding-line {
-  flex-basis: 100%;
-}
-.camera-debug code,
-.save-panel p {
-  overflow-wrap: anywhere;
-}
-.camera-workspace {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(280px, 0.47fr);
-  gap: 12px;
-  margin: 12px 0;
-  align-items: start;
-}
-.card-heading {
-  justify-content: space-between;
-  margin-bottom: 12px;
-}
-.camera-settings {
-  display: grid;
-  gap: 12px;
-}
-.metrics {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  margin: 0;
-  gap: 7px;
-}
-.metrics dd {
-  text-align: right;
-  margin: 0;
+
+.tnum {
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
   font-variant-numeric: tabular-nums;
 }
+
+/* 顶部单行控制条：对齐全站雾灰卡片与分段胶囊风格。 */
+.debug-toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-color: var(--mist-border);
+}
+
+.toolbar-left,
+.toolbar-right,
+.device-select-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.toolbar-left {
+  flex: 1 1 540px;
+}
+
+.device-select-group {
+  flex: 1 1 320px;
+}
+
+.toolbar-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--mist-border);
+  flex: none;
+}
+
+.camera-segment {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--mist-surface-muted);
+  border: 1px solid var(--mist-border-soft);
+  flex: none;
+}
+
+.segment-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 11px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--el-text-color-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    color 140ms ease,
+    background-color 140ms ease,
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.segment-btn:hover {
+  color: var(--el-text-color-primary);
+  background: rgb(255 255 255 / 60%);
+}
+
+.segment-btn.active {
+  color: var(--el-color-primary);
+  font-weight: 600;
+  background: var(--mist-surface);
+  border-color: var(--mist-border);
+  box-shadow: 0 1px 2px rgb(31 52 84 / 7%);
+}
+
+.camera-select {
+  flex: 1 1 240px;
+  min-width: 210px;
+  max-width: 380px;
+}
+
+.size-select {
+  width: 128px;
+  flex: none;
+}
+
+.debug-alert {
+  flex: none;
+  border-radius: 10px;
+}
+
+.belt-placeholder {
+  flex: 1;
+  min-height: 360px;
+  display: grid;
+  place-items: center;
+  border-color: var(--mist-border);
+}
+
+/* 左光学取景窗 + 右 356px 检测控制栏。 */
+.debug-workbench {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 356px;
+  gap: 12px;
+  align-items: stretch;
+}
+
+.inspector-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border-color: var(--mist-border);
+}
+
+.inspector-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  scrollbar-width: thin;
+  scrollbar-color: rgb(45 68 102 / 22%) transparent;
+}
+
+.inspector-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.inspector-section + .inspector-section {
+  padding-top: 14px;
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.section-head h2 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+.section-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* 画面遥测双列仪表格。 */
+.telemetry-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.metric-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--mist-surface-subtle);
+  border: 1px solid var(--mist-border-soft);
+  min-width: 0;
+}
+
+.metric-tile.is-warning {
+  background: var(--mist-amber-alert-bg);
+  border-color: var(--mist-amber-alert-border);
+}
+
+.metric-label {
+  font-size: 11.5px;
+  color: var(--el-text-color-secondary);
+}
+
+.metric-value {
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--el-text-color-primary);
+  line-height: 1.25;
+}
+
+.metric-tile.is-warning .metric-value {
+  color: var(--mist-amber-strong);
+}
+
+.inline-notice {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.inline-notice.is-warning {
+  background: var(--mist-amber-alert-bg);
+  border: 1px solid var(--mist-amber-alert-border);
+  color: var(--mist-amber-strong);
+}
+
+/* 曝光步进器。 */
+.exposure-stepper {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) 36px;
+  height: 34px;
+  border: 1px solid var(--mist-border);
+  border-radius: 8px;
+  background: var(--mist-surface);
+  overflow: hidden;
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.exposure-stepper:focus-within {
+  border-color: var(--el-color-primary);
+  box-shadow: 0 0 0 2px rgb(55 109 202 / 14%);
+}
+
+.exposure-stepper.is-disabled {
+  background: var(--el-fill-color-light);
+  opacity: 0.72;
+}
+
+.stepper-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: var(--mist-surface-subtle);
+  color: var(--el-text-color-regular);
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.stepper-btn:first-child {
+  border-right: 1px solid var(--mist-border-soft);
+}
+
+.stepper-btn:last-child {
+  border-left: 1px solid var(--mist-border-soft);
+}
+
+.stepper-btn:hover:not(:disabled) {
+  background: #eaf1fd;
+  color: var(--el-color-primary);
+}
+
+.stepper-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.exposure-input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  text-align: center;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+/* 隐藏曝光框默认原生上下微调箭头，由两侧大步进按钮承接。 */
+.exposure-input::-webkit-inner-spin-button,
+.exposure-input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+/* ROI 内嵌像素放大特写与 4 格坐标输入。 */
+.roi-detail {
+  margin: 0;
+  border-radius: 8px;
+  border: 1px solid #263347;
+  background: #0d131d;
+  overflow: hidden;
+}
+
+.roi-detail-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 28px;
+  padding: 0 9px;
+  background: rgb(18 26 39 / 95%);
+  border-bottom: 1px solid rgb(255 255 255 / 7%);
+  font-size: 11.5px;
+  color: #a4b7ce;
+}
+
+.zoom-switch {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 5px;
+  background: rgb(255 255 255 / 6%);
+}
+
+.zoom-btn {
+  height: 18px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #8fa4be;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.zoom-btn.active {
+  background: #376dca;
+  color: #fff;
+  font-weight: 600;
+}
+
+.detail-scroll {
+  height: 116px;
+  overflow: auto;
+  background: #0b1018;
+}
+
+.detail-scroll.is-fit {
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  padding: 6px;
+}
+
+/* 保留锐利像素边缘，适配模式下完整展示表屏数字，3× 模式可滚动查细节。 */
+.detail-scroll canvas {
+  display: block;
+  max-width: none;
+  image-rendering: pixelated;
+}
+
+.detail-scroll.is-fit canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
 .roi-fields {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 6px;
 }
-.roi-fields input {
+
+.coord-box {
+  display: flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 6px 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--mist-border);
+  background: var(--mist-surface);
+  gap: 4px;
+  min-width: 0;
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.coord-box:focus-within {
+  border-color: var(--el-color-primary);
+  box-shadow: 0 0 0 2px rgb(55 109 202 / 12%);
+}
+
+.coord-prefix {
+  flex: none;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--el-text-color-secondary);
+}
+
+.coord-box input {
   width: 100%;
   min-width: 0;
-  box-sizing: border-box;
+  border: 0;
+  outline: none;
+  background: transparent;
+  font-size: 12.5px;
+  color: var(--el-text-color-primary);
+  text-align: right;
 }
-.inline-field input {
-  width: 86px;
+
+.coord-box input:disabled {
+  color: var(--el-text-color-placeholder);
 }
-.save-panel {
-  border-top: 1px solid #dbe3ec;
-  padding-top: 12px;
-  display: grid;
-  gap: 10px;
-}
-.camera-settings p,
-.save-panel p {
+
+/* 窄坐标格隐藏原生微调箭头，避免 4 位像素值被遮挡，键盘上下键仍可微调。 */
+.coord-box input::-webkit-inner-spin-button,
+.coord-box input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
   margin: 0;
 }
-.muted {
-  color: #52677d;
+
+.write-roi-wrap {
+  width: 100%;
 }
-.notice,
-.error {
-  padding: 8px 10px;
-  border-radius: 4px;
-  background: #fff2d5;
-  color: #774500;
+
+.write-roi-btn {
+  width: 100%;
 }
-.error {
-  background: #fff0ef;
-  color: #a43127;
+
+.mini-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--mist-border);
+  background: var(--mist-surface);
+  color: var(--el-text-color-regular);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 140ms ease,
+    border-color 140ms ease,
+    background-color 140ms ease;
 }
-@media (max-width: 800px) {
-  .camera-workspace {
-    grid-template-columns: 1fr;
+
+.mini-action-btn:hover:not(:disabled) {
+  color: var(--el-color-primary);
+  border-color: var(--el-color-primary-light-5);
+  background: var(--el-color-primary-light-9);
+}
+
+.mini-action-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.is-copied,
+.mini-action-btn.is-copied {
+  color: var(--el-color-success) !important;
+  border-color: var(--el-color-success-light-5) !important;
+  background: var(--el-color-success-light-9) !important;
+}
+
+/* 底部吸底无损采图操作区。 */
+.inspector-footer {
+  flex: none;
+  padding: 12px 16px 14px;
+  border-top: 1px solid var(--mist-border-soft);
+  background: #f8fafd;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.footer-limit {
+  font-size: 11.5px;
+  color: var(--el-text-color-secondary);
+}
+
+.capture-actions {
+  display: grid;
+  grid-template-columns: 1fr 1.35fr;
+  gap: 8px;
+}
+
+.capture-actions :deep(.el-button) {
+  width: 100%;
+  height: 36px;
+}
+
+.burst-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--mist-surface);
+  border: 1px solid var(--mist-border-soft);
+}
+
+.burst-card.is-active {
+  border-color: var(--el-color-primary-light-5);
+  background: #f4f8ff;
+}
+
+.burst-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.burst-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+.burst-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--el-color-success);
+}
+
+.burst-card.is-active .burst-dot {
+  background: var(--el-color-danger);
+}
+
+.burst-ratio {
+  color: var(--el-text-color-secondary);
+}
+
+.burst-progress-track {
+  height: 4px;
+  border-radius: 999px;
+  background: #e4ebf5;
+  overflow: hidden;
+}
+
+.burst-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--el-color-success);
+  transition: width 160ms ease;
+}
+
+.burst-card.is-active .burst-progress-fill {
+  background: var(--el-color-primary);
+}
+
+.burst-dir {
+  font-size: 11.5px;
+  color: var(--el-text-color-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.burst-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--el-color-danger);
+  overflow-wrap: anywhere;
+}
+
+.feedback-pill {
+  margin: 0;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--el-color-success-light-9);
+  border: 1px solid var(--el-color-success-light-7);
+  color: var(--el-color-success-dark-2);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.directory-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding-top: 4px;
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+
+.dir-icon {
+  flex: none;
+  color: var(--el-text-color-secondary);
+}
+
+.dir-path {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--el-text-color-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 1050px) {
+  .debug-workbench {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto;
   }
+
+  .inspector-body {
+    overflow: visible;
+  }
+}
+</style>
+
+<style>
+/* Element Plus 下拉浮层挂载在 body 下，使用专属 popper-class 控制双行设备项样式。 */
+.camera-device-popper .el-select-dropdown__item {
+  height: auto;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  line-height: 1.35;
+}
+
+.camera-device-popper .device-option {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.camera-device-popper .device-option-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.camera-device-popper .device-option-name {
+  font-weight: 500;
+  color: var(--el-text-color-primary);
+}
+
+.camera-device-popper .device-option-binding {
+  font-size: 11.5px;
+  color: var(--el-text-color-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.camera-size-popper .size-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.camera-size-popper .size-config-badge {
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: 999px;
+  color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+}
+
+.roi-confirm-dialog .roi-confirm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.roi-confirm-dialog .roi-confirm-summary {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px 16px;
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--mist-surface-subtle);
+  border: 1px solid var(--mist-border-soft);
+  font-size: 13px;
+}
+
+.roi-confirm-dialog .roi-confirm-summary dt {
+  color: var(--el-text-color-secondary);
+}
+
+.roi-confirm-dialog .roi-confirm-summary dd {
+  margin: 0;
+  text-align: right;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+.roi-confirm-dialog .roi-confirm-summary .roi-confirm-old {
+  color: var(--el-text-color-secondary);
+  font-weight: 500;
+}
+
+.roi-confirm-dialog .roi-confirm-summary .roi-confirm-new {
+  color: var(--el-color-primary);
 }
 </style>

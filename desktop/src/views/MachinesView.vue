@@ -10,7 +10,7 @@ import {
   watch,
 } from 'vue'
 import type { DropdownInstance } from 'element-plus'
-import { Plus, EditPen, Delete, ArrowDown } from '@element-plus/icons-vue'
+import { ArrowDown, Camera, Cpu, DataLine, Delete, EditPen, Plus } from '@element-plus/icons-vue'
 import { api, ApiError, errorText } from '../lib/api'
 import type { Machine, MachineDefaults } from '../lib/types'
 import { formatDate } from '../lib/format'
@@ -555,7 +555,7 @@ onActivated(() => {
       :model-value="editor"
       :title="editingMachine ? `编辑 ${editingMachine.machine_name}` : '添加机器'"
       class="machine-editor-dialog"
-      width="560"
+      width="720"
       append-to-body
       destroy-on-close
       align-center
@@ -579,226 +579,281 @@ onActivated(() => {
         novalidate
         @submit.prevent="saveMachine"
       >
-        <ElFormItem
-          label="机器名称"
-          for="machine-machine_name"
-          required
-          :error="errorField === 'machine_name' ? formError : ''"
-        >
-          <ElInput
-            id="machine-machine_name"
-            v-model="draft.machine_name"
-            required
-            maxlength="200"
-            autocomplete="off"
-            aria-label="机器名称"
-            :aria-invalid="errorField === 'machine_name'"
-          />
-        </ElFormItem>
-        <ElFormItem
-          label="皮带相机序列号"
-          for="machine-camera_serial"
-          required
-          :error="errorField === 'camera_serial' ? formError : ''"
-        >
-          <ElInput
-            id="machine-camera_serial"
-            v-model="draft.camera_serial"
-            required
-            maxlength="200"
-            autocomplete="off"
-            aria-label="皮带相机序列号"
-            :aria-invalid="errorField === 'camera_serial'"
-          />
-        </ElFormItem>
-        <fieldset class="machine-region" aria-label="皮带相机 ROI">
-          <legend>皮带相机 ROI</legend>
-          <div class="machine-region-fields">
+        <!-- 编辑模式展示单行紧凑元信息，替代占高的三行描述表。 -->
+        <div v-if="editingMachine" class="machine-metadata">
+          <span class="meta-id-chip tnum">ID #{{ editingMachine.id }}</span>
+          <span class="meta-sep" aria-hidden="true">·</span>
+          <span class="tnum">创建 {{ formatMachineDate(editingMachine.created_at) }}</span>
+          <span class="meta-sep" aria-hidden="true">·</span>
+          <span class="tnum">更新 {{ formatMachineDate(editingMachine.updated_at) }}</span>
+        </div>
+
+        <!-- 1. 机台基础信息。 -->
+        <section class="editor-group">
+          <header class="editor-group-head">
+            <div class="editor-group-title">
+              <ElIcon class="editor-group-icon" :size="15"><Cpu /></ElIcon>
+              <h3>基础信息</h3>
+            </div>
+          </header>
+          <div class="editor-group-body editor-basic-grid">
             <ElFormItem
-              v-for="field in regionFields"
-              :key="field.key"
-              :label="field.label"
-              :for="`machine-${field.key}`"
+              label="机器名称"
+              for="machine-machine_name"
               required
-              :error="errorField === field.key ? formError : ''"
+              :error="errorField === 'machine_name' ? formError : ''"
             >
               <ElInput
-                :id="`machine-${field.key}`"
-                :model-value="String(draft[field.key] ?? '')"
-                type="number"
-                step="1"
-                :min="field.minimum"
+                id="machine-machine_name"
+                v-model="draft.machine_name"
                 required
-                :aria-label="field.label"
-                :aria-invalid="errorField === field.key"
-                @update:model-value="draft[field.key] = $event === '' ? null : Number($event)"
-              >
-                <template #suffix>px</template>
-              </ElInput>
+                maxlength="200"
+                autocomplete="off"
+                aria-label="机器名称"
+                :aria-invalid="errorField === 'machine_name'"
+              />
             </ElFormItem>
-          </div>
-        </fieldset>
-        <fieldset class="machine-region" aria-label="位移条带">
-          <legend>位移条带</legend>
-          <div class="machine-region-fields">
             <ElFormItem
-              v-for="field in motionFields"
-              :key="field.key"
-              :label="field.label"
-              :for="`machine-${field.key}`"
-              required
-              :error="errorField === field.key ? formError : ''"
+              label="备注"
+              for="machine-remark"
+              :error="errorField === 'remark' ? formError : ''"
             >
               <ElInput
-                :id="`machine-${field.key}`"
-                :model-value="String(draft[field.key] ?? '')"
-                type="number"
-                step="1"
-                required
-                :aria-label="field.label"
-                :aria-invalid="errorField === field.key"
-                @update:model-value="draft[field.key] = $event === '' ? null : Number($event)"
-              >
-                <template #suffix>px</template>
-              </ElInput>
+                id="machine-remark"
+                v-model="draft.remark"
+                type="textarea"
+                :rows="1"
+                maxlength="2000"
+                aria-label="备注"
+                :aria-invalid="errorField === 'remark'"
+              />
             </ElFormItem>
           </div>
-        </fieldset>
-        <ElFormItem
-          label="固定帧率"
-          for="machine-capture_fps"
-          required
-          :error="errorField === 'capture_fps' ? formError : ''"
-        >
-          <ElInput
-            id="machine-capture_fps"
-            :model-value="String(draft.capture_fps ?? '')"
-            type="number"
-            step="any"
-            required
-            aria-label="固定帧率"
-            :aria-invalid="errorField === 'capture_fps'"
-            @update:model-value="draft.capture_fps = $event === '' ? null : Number($event)"
-          >
-            <template #suffix>FPS</template>
-          </ElInput>
-        </ElFormItem>
-        <ElFormItem
-          label="频率相机"
-          for="machine-frequency_meter_serial"
-          required
-          :error="errorField === 'frequency_meter_serial' ? formError : ''"
-        >
-          <ElInput
-            id="machine-frequency_meter_serial"
-            v-model="draft.frequency_meter_serial"
-            placeholder="从调试相机复制固定绑定标识"
-            required
-            maxlength="200"
-            autocomplete="off"
-            aria-label="频率相机"
-            :aria-invalid="errorField === 'frequency_meter_serial'"
-          />
-        </ElFormItem>
-        <fieldset class="machine-region" aria-label="频率相机 ROI">
-          <legend>频率相机 ROI</legend>
-          <div class="machine-region-fields">
+        </section>
+
+        <!-- 2. 皮带相机：序列号、固定帧率、采集 ROI 与位移条带。 -->
+        <section class="editor-group">
+          <header class="editor-group-head">
+            <div class="editor-group-title">
+              <ElIcon class="editor-group-icon" :size="15"><Camera /></ElIcon>
+              <h3>皮带相机</h3>
+            </div>
+          </header>
+          <div class="editor-group-body">
+            <div class="editor-pair-row">
+              <ElFormItem
+                label="皮带相机序列号"
+                for="machine-camera_serial"
+                required
+                :error="errorField === 'camera_serial' ? formError : ''"
+              >
+                <ElInput
+                  id="machine-camera_serial"
+                  v-model="draft.camera_serial"
+                  class="tnum-input"
+                  required
+                  maxlength="200"
+                  autocomplete="off"
+                  aria-label="皮带相机序列号"
+                  :aria-invalid="errorField === 'camera_serial'"
+                />
+              </ElFormItem>
+              <ElFormItem
+                label="固定帧率"
+                for="machine-capture_fps"
+                required
+                :error="errorField === 'capture_fps' ? formError : ''"
+              >
+                <ElInput
+                  id="machine-capture_fps"
+                  class="tnum-input"
+                  :model-value="String(draft.capture_fps ?? '')"
+                  type="number"
+                  step="any"
+                  required
+                  aria-label="固定帧率"
+                  :aria-invalid="errorField === 'capture_fps'"
+                  @update:model-value="draft.capture_fps = $event === '' ? null : Number($event)"
+                >
+                  <template #suffix>FPS</template>
+                </ElInput>
+              </ElFormItem>
+            </div>
+
+            <fieldset class="machine-region" aria-label="皮带相机 ROI">
+              <legend>皮带相机 ROI</legend>
+              <div class="machine-region-fields is-quad">
+                <ElFormItem
+                  v-for="field in regionFields"
+                  :key="field.key"
+                  :label="field.label"
+                  :for="`machine-${field.key}`"
+                  required
+                  :error="errorField === field.key ? formError : ''"
+                >
+                  <ElInput
+                    :id="`machine-${field.key}`"
+                    class="tnum-input"
+                    :model-value="String(draft[field.key] ?? '')"
+                    type="number"
+                    step="1"
+                    :min="field.minimum"
+                    required
+                    :aria-label="field.label"
+                    :aria-invalid="errorField === field.key"
+                    @update:model-value="draft[field.key] = $event === '' ? null : Number($event)"
+                  >
+                    <template #suffix>px</template>
+                  </ElInput>
+                </ElFormItem>
+              </div>
+            </fieldset>
+
+            <fieldset class="machine-region" aria-label="位移条带">
+              <legend>位移条带</legend>
+              <div class="machine-region-fields is-pair">
+                <ElFormItem
+                  v-for="field in motionFields"
+                  :key="field.key"
+                  :label="field.label"
+                  :for="`machine-${field.key}`"
+                  required
+                  :error="errorField === field.key ? formError : ''"
+                >
+                  <ElInput
+                    :id="`machine-${field.key}`"
+                    class="tnum-input"
+                    :model-value="String(draft[field.key] ?? '')"
+                    type="number"
+                    step="1"
+                    required
+                    :aria-label="field.label"
+                    :aria-invalid="errorField === field.key"
+                    @update:model-value="draft[field.key] = $event === '' ? null : Number($event)"
+                  >
+                    <template #suffix>px</template>
+                  </ElInput>
+                </ElFormItem>
+              </div>
+            </fieldset>
+          </div>
+        </section>
+
+        <!-- 3. 频率相机：USB 固定绑定标识、表屏 ROI 与手动曝光。 -->
+        <section class="editor-group">
+          <header class="editor-group-head">
+            <div class="editor-group-title">
+              <ElIcon class="editor-group-icon" :size="15"><DataLine /></ElIcon>
+              <h3>频率相机</h3>
+            </div>
+          </header>
+          <div class="editor-group-body">
             <ElFormItem
-              v-for="field in frequencyRegionFields"
-              :key="field.key"
-              :label="field.label"
-              :for="`machine-${field.key}`"
+              label="频率相机"
+              for="machine-frequency_meter_serial"
               required
-              :error="errorField === field.key ? formError : ''"
+              :error="errorField === 'frequency_meter_serial' ? formError : ''"
             >
               <ElInput
-                :id="`machine-${field.key}`"
-                :model-value="String(draft[field.key] ?? '')"
-                type="number"
-                step="1"
-                :min="field.minimum"
-                :max="maximumFrequencyInteger"
+                id="machine-frequency_meter_serial"
+                v-model="draft.frequency_meter_serial"
+                class="tnum-input"
+                placeholder="从调试相机复制固定绑定标识"
                 required
-                :aria-label="`频率相机 ROI ${field.label}`"
-                :aria-invalid="errorField === field.key"
-                @update:model-value="draft[field.key] = $event === '' ? null : Number($event)"
-              >
-                <template #suffix>px</template>
-              </ElInput>
+                maxlength="200"
+                autocomplete="off"
+                aria-label="频率相机"
+                :aria-invalid="errorField === 'frequency_meter_serial'"
+              />
             </ElFormItem>
+
+            <fieldset class="machine-region" aria-label="频率相机 ROI">
+              <legend>频率相机 ROI</legend>
+              <div class="machine-region-fields is-quad">
+                <ElFormItem
+                  v-for="field in frequencyRegionFields"
+                  :key="field.key"
+                  :label="field.label"
+                  :for="`machine-${field.key}`"
+                  required
+                  :error="errorField === field.key ? formError : ''"
+                >
+                  <ElInput
+                    :id="`machine-${field.key}`"
+                    class="tnum-input"
+                    :model-value="String(draft[field.key] ?? '')"
+                    type="number"
+                    step="1"
+                    :min="field.minimum"
+                    :max="maximumFrequencyInteger"
+                    required
+                    :aria-label="`频率相机 ROI ${field.label}`"
+                    :aria-invalid="errorField === field.key"
+                    @update:model-value="draft[field.key] = $event === '' ? null : Number($event)"
+                  >
+                    <template #suffix>px</template>
+                  </ElInput>
+                </ElFormItem>
+              </div>
+            </fieldset>
+
+            <div class="editor-exposure-row">
+              <ElFormItem
+                label="频率手动曝光"
+                for="machine-frequency_exposure"
+                required
+                :error="errorField === 'frequency_exposure' ? formError : ''"
+              >
+                <ElInput
+                  id="machine-frequency_exposure"
+                  class="tnum-input"
+                  :model-value="String(draft.frequency_exposure ?? '')"
+                  type="number"
+                  step="1"
+                  :min="minimumExposure"
+                  :max="maximumFrequencyInteger"
+                  required
+                  aria-label="频率手动曝光"
+                  :aria-invalid="errorField === 'frequency_exposure'"
+                  @update:model-value="
+                    draft.frequency_exposure = $event === '' ? null : Number($event)
+                  "
+                />
+              </ElFormItem>
+            </div>
           </div>
-        </fieldset>
-        <ElFormItem
-          label="频率手动曝光"
-          for="machine-frequency_exposure"
-          required
-          :error="errorField === 'frequency_exposure' ? formError : ''"
-        >
-          <ElInput
-            id="machine-frequency_exposure"
-            :model-value="String(draft.frequency_exposure ?? '')"
-            type="number"
-            step="1"
-            :min="minimumExposure"
-            :max="maximumFrequencyInteger"
-            required
-            aria-label="频率手动曝光"
-            :aria-invalid="errorField === 'frequency_exposure'"
-            @update:model-value="draft.frequency_exposure = $event === '' ? null : Number($event)"
-          />
-        </ElFormItem>
-        <ElAlert v-if="defaultsError" type="error" :closable="false" :title="defaultsError" />
-        <ElButton v-if="defaultsError" :loading="defaultsLoading" @click="loadMachineDefaults">
-          重新读取默认配置
-        </ElButton>
-        <ElFormItem><ElCheckbox v-model="draft.enabled">启用此机器</ElCheckbox></ElFormItem>
-        <ElFormItem
-          label="备注"
-          for="machine-remark"
-          :error="errorField === 'remark' ? formError : ''"
-        >
-          <ElInput
-            id="machine-remark"
-            v-model="draft.remark"
-            type="textarea"
-            :rows="3"
-            maxlength="2000"
-            aria-label="备注"
-            :aria-invalid="errorField === 'remark'"
-          />
-        </ElFormItem>
-        <ElDescriptions
-          v-if="editingMachine"
-          :column="1"
-          border
-          size="small"
-          class="machine-metadata"
-        >
-          <ElDescriptionsItem label="机器 ID">{{ editingMachine.id }}</ElDescriptionsItem>
-          <ElDescriptionsItem label="创建时间">{{
-            formatMachineDate(editingMachine.created_at)
-          }}</ElDescriptionsItem>
-          <ElDescriptionsItem label="更新时间">{{
-            formatMachineDate(editingMachine.updated_at)
-          }}</ElDescriptionsItem>
-        </ElDescriptions>
+        </section>
+
+        <div v-if="defaultsError" class="defaults-error-bar">
+          <ElAlert type="error" :closable="false" :title="defaultsError" />
+          <ElButton size="small" :loading="defaultsLoading" @click="loadMachineDefaults">
+            重新读取默认配置
+          </ElButton>
+        </div>
+
         <ElAlert
           v-if="formError"
           id="machine-form-error"
           type="error"
+          show-icon
           :closable="false"
           :title="formError"
         />
-        <div class="dialog-actions">
-          <ElButton :disabled="saving" @click="editor = false">稍后继续</ElButton>
-          <ElButton
-            native-type="submit"
-            type="primary"
-            :loading="saving"
-            :aria-busy="saving"
-            :disabled="saving || locked || defaultsLoading"
-            >{{ saving ? '正在保存' : '保存机器' }}</ElButton
-          >
+
+        <!-- 吸底操作栏：左侧启用开关 + 右侧操作按钮，小屏滚动时始终常驻可见。 -->
+        <div class="machine-editor-footer">
+          <ElCheckbox v-model="draft.enabled" class="editor-enable-check">启用此机器</ElCheckbox>
+          <div class="dialog-actions">
+            <ElButton :disabled="saving" @click="editor = false">稍后继续</ElButton>
+            <ElButton
+              native-type="submit"
+              type="primary"
+              :loading="saving"
+              :aria-busy="saving"
+              :disabled="saving || locked || defaultsLoading"
+              >{{ saving ? '正在保存' : '保存机器' }}</ElButton
+            >
+          </div>
         </div>
       </ElForm>
     </ElDialog>
@@ -838,16 +893,251 @@ onActivated(() => {
   </div>
 </template>
 
-<style scoped>
-.machine-region {
-  margin: 0 0 18px;
-  padding: 14px;
-  border: 1px solid var(--el-border-color);
-  border-radius: 8px;
+<style>
+/* 机器新增/编辑弹窗挂在 body 下，统一采用雾灰分块卡片与 34px 紧凑控件。 */
+.machine-editor-dialog {
+  --el-component-size: 34px;
+  --el-dialog-padding-primary: 20px;
 }
-.machine-region-fields {
+
+.machine-editor-dialog .el-dialog__header {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+
+.machine-editor-dialog .el-dialog__title {
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--el-text-color-primary);
+}
+
+.machine-editor-dialog .el-dialog__body {
+  padding-top: 12px;
+}
+
+.machine-editor-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.machine-editor-form .tnum,
+.machine-editor-form .tnum-input .el-input__inner {
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.machine-editor-form .machine-metadata {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.machine-editor-form .meta-id-chip {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--mist-surface-muted);
+  border: 1px solid var(--mist-border-soft);
+  color: var(--el-text-color-regular);
+  font-weight: 600;
+}
+
+.machine-editor-form .meta-sep {
+  color: var(--el-text-color-placeholder);
+}
+
+.machine-editor-form .editor-group {
+  border-radius: 10px;
+  border: 1px solid var(--mist-border);
+  background: var(--mist-surface-subtle);
+  overflow: hidden;
+}
+
+.machine-editor-form .editor-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 14px;
+  background: linear-gradient(180deg, #fcfdff 0%, #f5f8fc 100%);
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+
+.machine-editor-form .editor-group-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.machine-editor-form .editor-group-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: #3d5678;
+  background: #eaf0fa;
+  border: 1px solid #d9e4f5;
+}
+
+.machine-editor-form .editor-group-title h3 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+.machine-editor-form .editor-enable-check {
+  height: 24px;
+  font-weight: 500;
+}
+
+.machine-editor-form .editor-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 14px 14px;
+}
+
+.machine-editor-form .editor-basic-grid {
   display: grid;
+  grid-template-columns: minmax(200px, 0.9fr) minmax(0, 1.3fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.machine-editor-form .editor-pair-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 172px;
+  gap: 12px;
+  align-items: start;
+}
+
+.machine-editor-form .editor-exposure-row {
+  max-width: 172px;
+}
+
+.machine-editor-form .el-form-item {
+  margin-bottom: 0;
+  min-width: 0;
+}
+
+.machine-editor-form .el-form-item__label {
+  margin-bottom: 5px;
+  height: auto;
+  line-height: 1.35;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--el-text-color-regular);
+}
+
+.machine-editor-form .el-form-item__error {
+  position: static;
+  padding-top: 4px;
+  line-height: 1.35;
+}
+
+.machine-editor-form .el-input__wrapper,
+.machine-editor-form .el-textarea__inner {
+  border-radius: 7px;
+  background: var(--mist-surface);
+  box-shadow: 0 0 0 1px var(--mist-border) inset;
+}
+
+.machine-editor-form .el-textarea__inner {
+  min-height: 34px !important;
+  padding: 6px 11px;
+  line-height: 1.5;
+}
+
+.machine-editor-form .el-input__suffix {
+  font-size: 12px;
+  color: var(--el-text-color-placeholder);
+}
+
+.machine-editor-form input[type='number']::-webkit-inner-spin-button,
+.machine-editor-form input[type='number']::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.machine-editor-form .machine-region {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.machine-editor-form .machine-region legend {
+  margin-bottom: 6px;
+  padding: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--el-text-color-regular);
+}
+
+.machine-editor-form .machine-region-fields {
+  display: grid;
+  gap: 10px;
+}
+
+.machine-editor-form .machine-region-fields.is-quad {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.machine-editor-form .machine-region-fields.is-pair {
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 14px;
+}
+
+.machine-editor-form .machine-region-fields .el-form-item__label {
+  font-size: 11.5px;
+  color: var(--el-text-color-secondary);
+  margin-bottom: 4px;
+}
+
+.machine-editor-form .defaults-error-bar {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.machine-editor-form .machine-editor-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+  padding: 12px 0 2px;
+  background: rgb(255 255 255 / 96%);
+  backdrop-filter: blur(8px);
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+
+.machine-editor-form .machine-editor-footer .dialog-actions {
+  margin-top: 0;
+}
+
+@media (max-width: 680px) {
+  .machine-editor-form .editor-basic-grid,
+  .machine-editor-form .editor-pair-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .machine-editor-form .editor-exposure-row {
+    max-width: none;
+  }
+
+  .machine-editor-form .machine-region-fields.is-quad {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 </style>

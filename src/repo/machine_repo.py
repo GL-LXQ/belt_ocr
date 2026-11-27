@@ -329,6 +329,81 @@ class MachineRepo:
             # 返回受影响行数。
             return cursor.rowcount
 
+    def update_frequency_roi_by_binding(
+        self,
+        binding: str,
+        region: tuple[int, int, int, int],
+    ) -> dict | None:
+        """按频率相机绑定标识仅更新目标机台的频率 ROI。
+
+        Args:
+            binding: 频率相机固定绑定标识。
+            region: 已校验的 (X, Y, 宽, 高) 像素区域。
+
+        Returns:
+            匹配并更新成功时返回 machine_id 与 machine_name；未绑定或已删除时返回 None。
+        """
+        # 同一事务内定位唯一未删除机台并仅更新频率 ROI 四列。
+        with closing(
+            sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+        ) as connection, connection:
+            configure_sqlite_connection(connection)
+            row = connection.execute(
+                "SELECT id, machine_name FROM machine WHERE frequency_meter_serial = ? AND is_deleted = 0",
+                (binding,),
+            ).fetchone()
+            if row is None:
+                return None
+
+            connection.execute(
+                "UPDATE machine "
+                "SET frequency_roi_x = ?, frequency_roi_y = ?, frequency_roi_width = ?, frequency_roi_height = ?, "
+                "updated_at = CURRENT_TIMESTAMP "
+                "WHERE id = ? AND is_deleted = 0",
+                (*region, row[0]),
+            )
+            return {
+                "machine_id": row[0],
+                "machine_name": row[1],
+            }
+
+    def update_frequency_exposure_by_binding(
+        self,
+        binding: str,
+        exposure: float,
+    ) -> dict | None:
+        """按频率相机绑定标识仅更新目标机台的频率手动曝光。
+
+        Args:
+            binding: 频率相机固定绑定标识。
+            exposure: 已校验的频率相机手动曝光档位。
+
+        Returns:
+            匹配并更新成功时返回 machine_id 与 machine_name；未绑定或已删除时返回 None。
+        """
+        # 同一事务内定位唯一未删除机台并仅更新频率手动曝光列。
+        with closing(
+            sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+        ) as connection, connection:
+            configure_sqlite_connection(connection)
+            row = connection.execute(
+                "SELECT id, machine_name FROM machine WHERE frequency_meter_serial = ? AND is_deleted = 0",
+                (binding,),
+            ).fetchone()
+            if row is None:
+                return None
+
+            connection.execute(
+                "UPDATE machine "
+                "SET frequency_exposure = ?, updated_at = CURRENT_TIMESTAMP "
+                "WHERE id = ? AND is_deleted = 0",
+                (exposure, row[0]),
+            )
+            return {
+                "machine_id": row[0],
+                "machine_name": row[1],
+            }
+
     def soft_delete(self, machine_id: int) -> int:
         """按编号标记删除机器并返回受影响行数。
 

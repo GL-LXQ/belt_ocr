@@ -8,10 +8,30 @@ export type CameraRegion = [number, number, number, number]
 
 /** 后台查到的相机和页面首次打开时使用的设置。 */
 export interface CameraCatalog {
-  devices: { binding: string; name: string; machine_name: string | null }[]
+  devices: {
+    binding: string
+    name: string
+    machine_name: string | null
+    frequency_roi?: CameraRegion | null
+    frequency_exposure?: number | null
+  }[]
   configured_size: CameraSize
   default_exposure: number
   directory: string
+}
+
+/** 一键写入机台频率 ROI 的后台返回结果。 */
+export interface SavedMachineRoi {
+  machine_id: number
+  machine_name: string
+  roi: CameraRegion
+}
+
+/** 一键写入机台频率手动曝光的后台返回结果。 */
+export interface SavedMachineExposure {
+  machine_id: number
+  machine_name: string
+  exposure: number
 }
 
 /** 一次连拍的保存进度。 */
@@ -27,10 +47,6 @@ export interface FrameState {
   width: number
   height: number
   fps: number
-  sharpness: number
-  highlight_count: number
-  highlight_ratio: number
-  overexposed: boolean
   exposure: number
   readback: number | null
   exposure_warning: string
@@ -72,24 +88,17 @@ export function clampRegion(region: CameraRegion, [width, height]: CameraSize): 
  *
  * Args:
  *   path: 当前预览的取图地址。
- *   roi: 计算清晰度和过曝的范围，null 表示整张图。
  *   signal: 页面离开时用来取消请求的信号。
  * Returns:
- *   image 是解码后的图片，state 是后台为这张图片计算的读数。
+ *   image 是解码后的图片，state 是后台为这张图片返回的读数。
  */
-export async function fetchCameraFrame(
-  path: string,
-  roi: CameraRegion | null,
-  signal: AbortSignal,
-) {
+export async function fetchCameraFrame(path: string, signal: AbortSignal) {
   // 从共用的请求设置中取出携带 Bearer token 的请求头。
   const { url, headers } = requestOptions(path)
 
-  // 把要统计的选框放在请求正文中。
   const response = await fetch(url, {
     method: 'POST',
-    headers: { ...headers, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ roi }),
+    headers,
     signal,
   })
 
@@ -99,7 +108,7 @@ export async function fetchCameraFrame(
     throw new ApiError(body.message || '无法读取相机画面。', response.status)
   }
 
-  // 从响应头读取画面尺寸、曝光和清晰度等读数。
+  // 从响应头读取画面尺寸、曝光和帧率等读数。
   const state: FrameState = JSON.parse(response.headers.get('X-Camera-State')!)
 
   // 把响应正文中的 JPEG 变成浏览器可以绘制的图片。

@@ -360,6 +360,63 @@ class MachineService:
             "machine_id": machine_id,
         }
 
+    def update_frequency_roi_by_binding(
+        self,
+        binding: str,
+        region: tuple[int, int, int, int],
+    ) -> dict:
+        """校验频率 ROI 并仅写入当前绑定机台。
+
+        Args:
+            binding: 频率相机固定绑定标识。
+            region: 页面框选的 (X, Y, 宽, 高) 像素区域。
+
+        Returns:
+            已更新的 machine_id、machine_name 与 roi 列表。
+        """
+        # 按系统配置的频率画面尺寸校验边界，避免越界或无效坐标入库。
+        camera_size, *_ = self.read_frequency_camera_defaults()
+        region_map = dict(zip(FREQUENCY_ROI_FIELDS, region))
+        try:
+            validate_frequency_region(region_map, camera_size, set(FREQUENCY_ROI_FIELDS))
+        except ConfigurationValidationError as error:
+            raise ValidationError(str(error), field=error.field) from error
+
+        updated = self.machine_repo.update_frequency_roi_by_binding(binding, region)
+        if updated is None:
+            raise NotFoundError("当前摄像头未绑定有效机台，请刷新设备列表。")
+        return {
+            **updated,
+            "roi": list(region),
+        }
+
+    def update_frequency_exposure_by_binding(
+        self,
+        binding: str,
+        exposure: float,
+    ) -> dict:
+        """校验频率手动曝光并仅写入当前绑定机台。
+
+        Args:
+            binding: 频率相机固定绑定标识。
+            exposure: 页面提交的整数曝光档位。
+
+        Returns:
+            已更新的 machine_id、machine_name 与 exposure。
+        """
+        try:
+            validated = validate_frequency_exposure(exposure)
+        except ConfigurationValidationError as error:
+            raise ValidationError(str(error), field=error.field) from error
+
+        updated = self.machine_repo.update_frequency_exposure_by_binding(binding, validated)
+        if updated is None:
+            raise NotFoundError("当前摄像头未绑定有效机台，请刷新设备列表。")
+        return {
+            **updated,
+            "exposure": int(validated),
+        }
+
     def prepare_camera_updates(
         self,
         machine_id: int,

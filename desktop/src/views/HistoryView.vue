@@ -34,10 +34,7 @@ import {
 } from '../lib/types'
 import { useRequest } from '../composables/useRequest'
 import { useRecords } from '../composables/useRecords'
-import {
-  resolveAdjustedPage,
-  usePagedTableRowHeight,
-} from '../composables/usePagedTableRowHeight'
+import { resolveAdjustedPage, usePagedTableRowHeight } from '../composables/usePagedTableRowHeight'
 import RecordFilters from '../components/RecordFilters.vue'
 import StatePanel from '../components/StatePanel.vue'
 import ResultsRegion from '../components/ResultsRegion.vue'
@@ -132,7 +129,8 @@ const retainedCount = computed(() => selectedEvidenceImageIds.value.length)
 // 最终频率有变化时，显示采集读数或原缺失标记。
 const originalFrequencyLabel = computed(() => {
   const original = record.value?.original_frequency_hz
-  if (pending.value || original === undefined || original === record.value?.final_frequency_hz) return ''
+  if (pending.value || original === undefined || original === record.value?.final_frequency_hz)
+    return ''
   return original === null ? '原缺失' : `原 ${formatFrequency(original)} Hz`
 })
 
@@ -151,7 +149,8 @@ const frequencyDraftChanged = computed(() => {
 })
 
 const editingOriginalFrequencyLabel = computed(() => {
-  if (!(pending.value || editingRecord.value) || !frequencyDraftChanged.value || !record.value) return ''
+  if (!(pending.value || editingRecord.value) || !frequencyDraftChanged.value || !record.value)
+    return ''
   const original = record.value.original_frequency_hz
   return original == null ? '原缺失' : `原 ${formatFrequency(original)} Hz`
 })
@@ -159,7 +158,9 @@ const editingOriginalFrequencyLabel = computed(() => {
 // 只有本次准备保存的人工非空读数需要校验范围，未改动的原读数不阻断单独改字。
 const needsFrequencyRange = computed(() => {
   const current = draft.value
-  return Boolean(current?.frequencyText && (pending.value || editingRecord.value) && current.frequencyEdited)
+  return Boolean(
+    current?.frequencyText && (pending.value || editingRecord.value) && current.frequencyEdited,
+  )
 })
 
 // 用输入原文检查位数，再按十进制比较已读取的边界。
@@ -493,7 +494,8 @@ function createReviewDraft(record: CycleRecord): ReviewDraft {
     frequencyEdited: false,
     textEdited: false,
   }
-  const activeItems = record.reviewed_lines !== null ? record.reviewed_items : record.recognized_items
+  const activeItems =
+    record.reviewed_lines !== null ? record.reviewed_items : record.recognized_items
   if (activeItems && activeItems.length > 0) {
     // 优先按已保存的类别精准回填，避免短文本串槽。
     for (const item of activeItems) {
@@ -737,7 +739,14 @@ async function requestRecordEditSave() {
 
 /** 在留空二次确认后执行事后修改提交。 */
 async function confirmRecordEditSave() {
-  if (!record.value || !draft.value || !editingRecord.value || saving.value || !editConfirmVisible.value) return
+  if (
+    !record.value ||
+    !draft.value ||
+    !editingRecord.value ||
+    saving.value ||
+    !editConfirmVisible.value
+  )
+    return
   editConfirmVisible.value = false
   await submitRecordEdit(editConfirmItems.value, editConfirmFrequencyText.value)
 }
@@ -1079,11 +1088,7 @@ async function copyOcrText() {
               </template>
             </ElTableColumn>
 
-            <ElTableColumn
-              label="OCR 结果摘要"
-              min-width="340"
-              class-name="history-record-summary"
-            >
+            <ElTableColumn label="OCR 结果摘要" min-width="340" class-name="history-record-summary">
               <template #default="{ row: item }">
                 <div
                   v-for="summary in [buildRecordSummary(item, textSearch)]"
@@ -1112,7 +1117,9 @@ async function copyOcrText() {
                       <HistorySearchText :segments="textSearch.splitText(summary.code2, '2')" />
                     </span>
                     <span v-if="summary.serials.length" class="ocr-chip-serial mono">
-                      <HistorySearchText :segments="textSearch.splitText(summary.displaySerial, '8')" />
+                      <HistorySearchText
+                        :segments="textSearch.splitText(summary.displaySerial, '8')"
+                      />
                       <small v-if="summary.serials.length > 1">×{{ summary.serials.length }}</small>
                     </span>
                     <span
@@ -1203,9 +1210,12 @@ async function copyOcrText() {
                 :empty="Boolean(data && !data.records.length)"
                 :title="stale ? '上次查询没有历史记录' : '当前条件下没有历史记录'"
                 :description="
-                  !loading && !error && !stale && !applied.include_backup_text &&
-                    (applied.text_query || applied.additional_text_conditions.length)
-                    ? '可在高级筛选中勾选「包含备用字」后重试。'
+                  !loading &&
+                  !error &&
+                  !stale &&
+                  !applied.include_backup_text &&
+                  (applied.text_query || applied.additional_text_conditions.length)
+                    ? '可勾选「包含备用字」后重试。'
                     : undefined
                 "
                 @retry="load()"
@@ -1220,8 +1230,9 @@ async function copyOcrText() {
           <template #footer>
             <div v-if="data" class="pagination" :aria-busy="loading">
               <span aria-live="polite"
-                >共 {{ data.total_capped ? `${data.total}+` : data.total }} 条 · 第 {{ data.page }} /
-                {{ Math.max(1, data.total_pages) }} 页<template v-if="data.total_capped"
+                >共 {{ data.total_capped ? `${data.total}+` : data.total }} 条 · 第
+                {{ data.page }} / {{ Math.max(1, data.total_pages) }} 页<template
+                  v-if="data.total_capped"
                   >（最多展示前 {{ data.total }} 条，请缩小筛选范围）</template
                 ></span
               >
@@ -1288,7 +1299,12 @@ async function copyOcrText() {
             :key="`${record.cycle_id}-${record.reviewed_at || 'pending'}-${record.evidence_cleanup_pending || false}-${record.evidence_cleanup_failed_count || 0}`"
             :cycle-id="record.cycle_id"
             :selectable="Boolean(pending) && !saving"
-            :shortcuts-active="!frequencyPreviewVisible && !frequencyFocused && !confirmVisible && !editConfirmVisible"
+            :shortcuts-active="
+              !frequencyPreviewVisible &&
+              !frequencyFocused &&
+              !confirmVisible &&
+              !editConfirmVisible
+            "
             v-model:selected-image-ids="selectedEvidenceImageIds"
             @status="updateEvidenceStatus"
             @frequency-image="updateFrequencyImage"
@@ -1460,11 +1476,20 @@ async function copyOcrText() {
               v-if="draft && (pending || editingRecord) && hasFrequencyFeedback"
               class="history-frequency-feedback"
             >
-              <span v-if="frequencyError" id="history-frequency-error" class="history-review-error" role="alert">
+              <span
+                v-if="frequencyError"
+                id="history-frequency-error"
+                class="history-review-error"
+                role="alert"
+              >
                 <ElIcon :size="13" aria-hidden="true"><WarningFilled /></ElIcon>
                 <span>{{ frequencyError }}</span>
               </span>
-              <span v-if="frequencyRange.loading.value" class="history-frequency-status" role="status">
+              <span
+                v-if="frequencyRange.loading.value"
+                class="history-frequency-status"
+                role="status"
+              >
                 <ElIcon class="is-loading" :size="12" aria-hidden="true"><Loading /></ElIcon>
                 <span>正在读取有效频率范围…</span>
               </span>
@@ -1473,7 +1498,13 @@ async function copyOcrText() {
                   <ElIcon :size="13" aria-hidden="true"><WarningFilled /></ElIcon>
                   <span>频率范围读取失败：{{ frequencyRange.error.value }}</span>
                 </span>
-                <ElButton text type="primary" size="small" class="history-frequency-retry-btn" @click="readFrequencyRange">
+                <ElButton
+                  text
+                  type="primary"
+                  size="small"
+                  class="history-frequency-retry-btn"
+                  @click="readFrequencyRange"
+                >
                   重新读取频率范围
                 </ElButton>
               </template>
@@ -1487,10 +1518,7 @@ async function copyOcrText() {
             :class="{ 'is-readonly': !pending }"
           >
             <span class="history-alert-badge" aria-hidden="true">!</span>
-            <p
-              class="history-detail-reason"
-              :title="`复核原因：${record.review_reason || '--'}`"
-            >
+            <p class="history-detail-reason" :title="`复核原因：${record.review_reason || '--'}`">
               <span>{{ record.review_reason || '--' }}</span>
             </p>
           </section>
@@ -1819,7 +1847,9 @@ async function copyOcrText() {
           <section
             v-else
             class="history-codes-section"
-            :class="detailReadonlyView.isReviewed ? 'history-final-result' : 'history-original-result'"
+            :class="
+              detailReadonlyView.isReviewed ? 'history-final-result' : 'history-original-result'
+            "
             :aria-label="detailReadonlyView.isReviewed ? '人工最终结果' : 'OCR 识别结果'"
           >
             <div v-if="detailReadonlyView.plainOnly" class="history-readonly-plain">
@@ -1903,10 +1933,7 @@ async function copyOcrText() {
               <div class="history-codes-right">
                 <div class="history-serial-layout">
                   <span class="history-slot-key mono">8位</span>
-                  <div
-                    v-if="detailReadonlyView.serials.length"
-                    class="history-read-serial-grid"
-                  >
+                  <div v-if="detailReadonlyView.serials.length" class="history-read-serial-grid">
                     <div
                       v-for="(entry, index) in detailReadonlyView.serials"
                       :key="index"
@@ -1935,7 +1962,10 @@ async function copyOcrText() {
               </div>
             </div>
 
-            <div v-if="record.reviewed_lines === null && record.backup_lines?.length" class="history-backup-lines">
+            <div
+              v-if="record.reviewed_lines === null && record.backup_lines?.length"
+              class="history-backup-lines"
+            >
               <span>备用检索文字</span>
               <span v-for="line in record.backup_lines" :key="line" class="mono">{{ line }}</span>
             </div>
@@ -1986,11 +2016,7 @@ async function copyOcrText() {
 
       <template #footer>
         <div class="dialog-actions history-detail-actions">
-          <ElButton
-            v-if="!editingRecord"
-            class="history-footer-close"
-            @click="selectedId = ''"
-          >
+          <ElButton v-if="!editingRecord" class="history-footer-close" @click="selectedId = ''">
             关闭
           </ElButton>
           <div v-if="record && pending && draft" class="history-review-actions">
@@ -2071,7 +2097,11 @@ async function copyOcrText() {
             class="history-retain-reminder"
             :class="{ 'is-empty': !retainedCount }"
           >
-            {{ retainedCount ? `留存 ${retainedCount} / ${evidenceCount ?? 0} 张` : '请至少保留 1 张图' }}
+            {{
+              retainedCount
+                ? `留存 ${retainedCount} / ${evidenceCount ?? 0} 张`
+                : '请至少保留 1 张图'
+            }}
           </span>
         </div>
       </template>
@@ -2111,7 +2141,9 @@ async function copyOcrText() {
       </div>
       <template #footer>
         <ElButton @click="editConfirmVisible = false">取消</ElButton>
-        <ElButton type="danger" :disabled="saving" @click="confirmRecordEditSave">确认保存</ElButton>
+        <ElButton type="danger" :disabled="saving" @click="confirmRecordEditSave"
+          >确认保存</ElButton
+        >
       </template>
     </ElDialog>
 
@@ -2146,10 +2178,7 @@ async function copyOcrText() {
           >
         </div>
       </div>
-      <div
-        class="review-confirm-frequency"
-        :class="{ 'is-empty': confirmFrequencyText === '' }"
-      >
+      <div class="review-confirm-frequency" :class="{ 'is-empty': confirmFrequencyText === '' }">
         <div class="review-confirm-frequency-row">
           <span class="review-confirm-frequency-label">本次最终频率</span>
           <strong class="review-confirm-frequency-value mono">
@@ -2161,7 +2190,10 @@ async function copyOcrText() {
           <span>确认后，此记录的最终频率将留空。</span>
         </p>
       </div>
-      <div v-if="confirmItems.length === 0" class="review-confirm-warning review-confirm-empty-text">
+      <div
+        v-if="confirmItems.length === 0"
+        class="review-confirm-warning review-confirm-empty-text"
+      >
         <ElIcon :size="18"><WarningFilled /></ElIcon>
         <span>全部文字为空，确认后将无法通过文字搜索此记录。</span>
       </div>

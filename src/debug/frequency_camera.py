@@ -23,8 +23,6 @@ BURST_FPS = 20
 BURST_SECONDS = 30
 BURST_LIMIT = 600
 LEASE_SECONDS = 12
-WHITE_CHANNEL_MIN = 245
-WHITE_RATIO_LIMIT = 0.01
 Region = tuple[int, int, int, int]  # 从原图左上角算起，依次为左、上、宽、高。
 
 
@@ -50,34 +48,6 @@ def crop_sample(frame: np.ndarray, roi: Region | None) -> np.ndarray:
 
     # 图片数组先按行取上下范围，再按列取左右范围。
     return frame[top:top + rows, left:left + columns]
-
-
-def measure_sample(image: np.ndarray) -> dict:
-    """给调试页算出过曝和清晰度参考值。
-
-    Args:
-        image: 要检查的图片，可以是全图，也可以是选区。
-
-    Returns:
-        接近白色的像素数、占比、是否需要提醒过曝，以及清晰度参考值。
-    """
-    # 找出蓝、绿、红三个分量都接近 255 的像素。
-    white = cv2.inRange(image, (WHITE_CHANNEL_MIN,) * 3, (255,) * 3)
-
-    # 算出这些像素占整张输入图片的比例。
-    count = cv2.countNonZero(white)
-    ratio = count / white.size
-
-    # 把图片换成灰度图，供下面比较边缘的明暗变化。
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-
-    # 返回页面要显示的统计值。
-    return {
-        "highlight_count": count,
-        "highlight_ratio": ratio,
-        "overexposed": ratio > WHITE_RATIO_LIMIT,
-        "sharpness": round(float(cv2.Laplacian(gray, cv2.CV_32F).var()), 2),  # 同一画面的边缘越鲜明，分数通常越高。
-    }
 
 
 def write_sample(path: Path, image: np.ndarray) -> None:
@@ -355,11 +325,11 @@ class DebugPreview:
             raise ConflictError(self.error or "调试预览已结束。")
         self.last_seen = time.monotonic()
 
-    def get_frame(self, roi: Region | None) -> tuple[bytes, dict]:
+    def get_frame(self) -> tuple[bytes, dict]:
         """给页面准备一张预览图。
 
         Args:
-            roi: 用来计算过曝和清晰度的选框，None 表示全图。
+            无。
 
         Returns:
             第一项是整张图的 JPEG 数据，第二项是这张图的读数和连拍进度。
@@ -383,9 +353,6 @@ class DebugPreview:
                 "exposure_warning": self.exposure_warning,
                 "burst": self.burst.get_status() if self.burst else None,
             }
-
-        # 只用选中的范围计算过曝和清晰度。
-        state.update(measure_sample(crop_sample(frame, roi)))
 
         # 把整张图转成预览用的 JPEG。
         success, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 88])

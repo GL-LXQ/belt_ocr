@@ -1,15 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import {
-  ArrowDown,
-  Calendar,
-  Close,
-  Cpu,
-  Filter,
-  Plus,
-  Refresh,
-  Search,
-} from '@element-plus/icons-vue'
+import { computed } from 'vue'
+import { Calendar, Close, Cpu, Plus, Refresh, Search } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import DateRangeFilter from './DateRangeFilter.vue'
 import {
@@ -49,22 +40,6 @@ const statusSegments = [
   { value: 'reviewed', label: '已复核', tone: 'reviewed' },
   { value: 'normal', label: '正常', tone: 'normal' },
 ] as const
-
-// 统计已启用或已添加的高级检索条件数量。
-const advancedActiveCount = computed(() => {
-  let count = props.modelValue.include_backup_text ? 1 : 0
-  count += props.modelValue.additional_text_conditions.length
-  return count
-})
-
-const advancedExpanded = ref(advancedActiveCount.value > 0)
-
-// 当外部注入高级条件时自动展开高级区，避免已生效条件被隐藏。
-watch(advancedActiveCount, (count, previous) => {
-  if (count > 0 && previous === 0) {
-    advancedExpanded.value = true
-  }
-})
 
 // 根据主筛选和已添加条件计算仍可追加的文字类别。
 const availableAdditionalLengths = computed(() =>
@@ -150,7 +125,7 @@ function getTextLengthLabel(length: AdditionalTextLength) {
         </button>
       </div>
 
-      <!-- 中部高频核心筛选：机器、日期范围与识别文字搜索。 -->
+      <!-- 中部核心筛选：机器、日期、识别文字搜索、右侧追加条件与备用字开关。 -->
       <div class="mist-core-filters history-core-filters">
         <ElFormItem
           class="mist-inline-item history-inline-item history-machine-filter"
@@ -233,28 +208,43 @@ function getTextLengthLabel(length: AdditionalTextLength) {
             />
           </div>
         </ElFormItem>
+
+        <ElDropdown
+          v-if="availableAdditionalLengths.length"
+          trigger="click"
+          @command="addAdditionalCondition"
+        >
+          <button type="button" class="add-text-condition-button">
+            <ElIcon :size="13" aria-hidden="true"><Plus /></ElIcon>
+            <span>追加条件</span>
+          </button>
+          <template #dropdown>
+            <ElDropdownMenu>
+              <ElDropdownItem
+                v-for="option in availableAdditionalLengths"
+                :key="option.value"
+                :command="option.value"
+              >
+                追加 {{ option.label }}文字
+              </ElDropdownItem>
+            </ElDropdownMenu>
+          </template>
+        </ElDropdown>
+
+        <label class="backup-text-toggle" :class="{ active: modelValue.include_backup_text }">
+          <ElCheckbox
+            :model-value="modelValue.include_backup_text"
+            @update:model-value="
+              emit('update:modelValue', { ...modelValue, include_backup_text: $event === true })
+            "
+          >
+            包含备用字
+          </ElCheckbox>
+        </label>
       </div>
 
-      <!-- 右侧高级筛选开关、重置与主查询按钮。 -->
+      <!-- 右侧重置与主查询按钮。 -->
       <div class="filter-actions mist-filter-actions history-filter-actions">
-        <button
-          type="button"
-          class="advanced-filter-toggle"
-          :class="{ expanded: advancedExpanded, active: advancedActiveCount > 0 }"
-          :aria-expanded="advancedExpanded"
-          aria-controls="history-advanced-filters"
-          @click="advancedExpanded = !advancedExpanded"
-        >
-          <ElIcon :size="14" aria-hidden="true"><Filter /></ElIcon>
-          <span>高级筛选</span>
-          <span v-if="advancedActiveCount > 0" class="advanced-count-badge">{{
-            advancedActiveCount
-          }}</span>
-          <ElIcon class="advanced-arrow" :class="{ open: advancedExpanded }" :size="12" aria-hidden="true">
-            <ArrowDown />
-          </ElIcon>
-        </button>
-
         <ElButton class="mist-reset-btn history-reset-btn" @click="emit('reset')">
           <ElIcon aria-hidden="true"><Refresh /></ElIcon>
           重置
@@ -274,74 +264,36 @@ function getTextLengthLabel(length: AdditionalTextLength) {
       </div>
     </div>
 
-    <!-- 高级筛选可启用备用字检索并追加其他类别的文字条件。 -->
+    <!-- 已添加附加文字条件时自动展开补充行，全部移除后自动收起。 -->
     <div
-      v-show="advancedExpanded"
-      id="history-advanced-filters"
-      class="history-filter-advanced"
-      aria-label="高级筛选条件"
+      v-if="modelValue.additional_text_conditions.length"
+      class="additional-text-conditions history-additional-bar"
+      aria-label="追加文字条件"
     >
-      <div class="history-advanced-controls">
-        <ElCheckbox
-          :model-value="modelValue.include_backup_text"
-          @update:model-value="emit('update:modelValue', { ...modelValue, include_backup_text: $event === true })"
+      <div
+        v-for="(condition, index) in modelValue.additional_text_conditions"
+        :key="condition.length"
+        class="additional-text-condition"
+      >
+        <span class="additional-text-condition-label"
+          >{{ getTextLengthLabel(condition.length) }}文字</span
         >
-          包含备用字
-        </ElCheckbox>
-
-        <div class="additional-text-conditions history-additional-inline">
-          <div
-            v-for="(condition, index) in modelValue.additional_text_conditions"
-            :key="condition.length"
-            class="additional-text-condition"
-          >
-            <span class="additional-text-condition-label"
-              >{{ getTextLengthLabel(condition.length) }}文字</span
-            >
-            <ElInput
-              :model-value="condition.text"
-              :class="{ 'search-input-invalid': isInvalidSearchText(condition.text) }"
-              :aria-invalid="isInvalidSearchText(condition.text)"
-              :aria-label="`${getTextLengthLabel(condition.length)}文字`"
-              :placeholder="`输入 ${getTextLengthLabel(condition.length)}文字`"
-              @update:model-value="updateAdditionalText(index, $event)"
-            />
-            <ElButton
-              text
-              class="remove-text-condition-button"
-              :aria-label="`移除 ${getTextLengthLabel(condition.length)}文字条件`"
-              @click="removeAdditionalCondition(index)"
-            >
-              <ElIcon aria-hidden="true"><Close /></ElIcon>
-            </ElButton>
-          </div>
-          <div class="additional-text-toolbar">
-            <ElDropdown
-              v-if="availableAdditionalLengths.length"
-              trigger="click"
-              @command="addAdditionalCondition"
-            >
-              <ElButton text type="primary" class="add-text-condition-button">
-                <ElIcon aria-hidden="true"><Plus /></ElIcon>
-                追加条件
-              </ElButton>
-              <template #dropdown>
-                <ElDropdownMenu>
-                  <ElDropdownItem
-                    v-for="option in availableAdditionalLengths"
-                    :key="option.value"
-                    :command="option.value"
-                  >
-                    追加 {{ option.label }}文字
-                  </ElDropdownItem>
-                </ElDropdownMenu>
-              </template>
-            </ElDropdown>
-            <div v-if="!availableAdditionalLengths.length" class="additional-text-hint">
-              已添加全部文字条件
-            </div>
-          </div>
-        </div>
+        <ElInput
+          :model-value="condition.text"
+          :class="{ 'search-input-invalid': isInvalidSearchText(condition.text) }"
+          :aria-invalid="isInvalidSearchText(condition.text)"
+          :aria-label="`${getTextLengthLabel(condition.length)}文字`"
+          :placeholder="`输入 ${getTextLengthLabel(condition.length)}文字`"
+          @update:model-value="updateAdditionalText(index, $event)"
+        />
+        <ElButton
+          text
+          class="remove-text-condition-button"
+          :aria-label="`移除 ${getTextLengthLabel(condition.length)}文字条件`"
+          @click="removeAdditionalCondition(index)"
+        >
+          <ElIcon aria-hidden="true"><Close /></ElIcon>
+        </ElButton>
       </div>
     </div>
 
@@ -350,12 +302,12 @@ function getTextLengthLabel(length: AdditionalTextLength) {
 </template>
 
 <style scoped>
-/* 历史记录页专属的复合文字搜索框与可展开高级筛选抽屉样式（通用栏体由 style.css 共享）。 */
+/* 历史记录页复合文字搜索框、右侧追加入口与按需展开的追加条件行。 */
 .history-search-item {
   margin-bottom: 0;
-  flex: 1 1 250px;
-  min-width: 230px;
-  max-width: 360px;
+  flex: 1 1 210px;
+  min-width: 190px;
+  max-width: 340px;
 }
 
 .history-search-item :deep(.el-form-item__content) {
@@ -456,89 +408,77 @@ function getTextLengthLabel(length: AdditionalTextLength) {
   box-shadow: none;
 }
 
-.advanced-filter-toggle {
+.add-text-condition-button {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
+  flex: none;
   height: 32px;
   padding: 0 10px;
   border-radius: 7px;
   border: 1px solid var(--mist-border-soft);
   background: var(--mist-surface-subtle);
-  color: var(--el-text-color-regular);
-  font-size: 12px;
+  color: var(--el-color-primary);
+  font-size: 12.5px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
   transition:
-    color var(--motion-state) ease,
     background-color var(--motion-state) ease,
     border-color var(--motion-state) ease;
 }
 
-.advanced-filter-toggle:hover,
-.advanced-filter-toggle.expanded {
-  color: var(--el-text-color-primary);
-  background: var(--mist-surface-muted);
-  border-color: var(--mist-border);
-}
-
-.advanced-filter-toggle.active {
-  color: var(--el-color-primary);
+.add-text-condition-button:hover {
   background: var(--el-color-primary-light-9);
   border-color: var(--el-color-primary-light-7);
 }
 
-.advanced-count-badge {
+.backup-text-toggle {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  min-width: 17px;
-  height: 17px;
-  padding: 0 4px;
-  border-radius: 999px;
-  background: var(--el-color-primary);
-  color: var(--el-color-white);
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 1;
-  font-variant-numeric: tabular-nums;
-}
-
-.advanced-arrow {
-  transition: transform var(--motion-state) ease;
-}
-
-.advanced-arrow.open {
-  transform: rotate(180deg);
-}
-
-/* 可展开的高级筛选抽屉区。 */
-.history-filter-advanced {
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--mist-surface-subtle);
+  flex: none;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 7px;
   border: 1px solid var(--mist-border-soft);
+  background: var(--mist-surface-subtle);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-state) ease,
+    border-color var(--motion-state) ease;
 }
 
-.history-advanced-controls {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 10px;
+.backup-text-toggle:hover {
+  border-color: var(--mist-border);
+  background: var(--mist-surface);
 }
 
-.history-additional-inline {
+.backup-text-toggle.active {
+  background: var(--el-color-primary-light-9);
+  border-color: var(--el-color-primary-light-7);
+}
+
+.backup-text-toggle :deep(.el-checkbox) {
+  height: 30px;
+}
+
+.backup-text-toggle :deep(.el-checkbox__label) {
+  font-size: 12.5px;
+  padding-left: 6px;
+}
+
+.history-additional-bar {
   margin-top: 0;
-  flex: 1 1 auto;
-  min-width: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--mist-border-soft);
 }
 
-.history-additional-inline .additional-text-condition {
+.history-additional-bar .additional-text-condition {
   width: min(240px, 100%);
 }
 
-.history-additional-inline .additional-text-condition :deep(.el-input__wrapper) {
+.history-additional-bar .additional-text-condition :deep(.el-input__wrapper) {
   height: 32px;
   min-height: 32px;
   background: var(--mist-surface);
@@ -546,14 +486,8 @@ function getTextLengthLabel(length: AdditionalTextLength) {
   border-radius: 7px;
 }
 
-.history-additional-inline .additional-text-toolbar {
-  min-height: 32px;
-}
-
 .history-search-composite.search-input-invalid,
-.history-additional-inline
-  .additional-text-condition
-  :deep(.search-input-invalid .el-input__wrapper) {
+.history-additional-bar .additional-text-condition :deep(.search-input-invalid .el-input__wrapper) {
   border-color: var(--el-color-danger);
   box-shadow: 0 0 0 2px var(--el-color-danger-light-8);
 }

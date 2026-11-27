@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, KeepAlive, nextTick, ref } from 'vue'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { ElMessage, ElOption, ElSelect } from 'element-plus'
 import CameraDebugView from './CameraDebugView.vue'
 import { runtime } from '../composables/useRuntime'
 import { configureApi } from '../lib/api'
 import type { FrameState } from '../lib/cameraDebug'
 import type { Snapshot } from '../lib/types'
+import { findSelect } from '../testControls'
 
 // 用测试命令代替桌面程序，测试中不会真的打开文件管理器。
 const native = vi.hoisted(() => ({ enabled: false, invoke: vi.fn() }))
@@ -14,8 +16,20 @@ vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => native.enabled, invoke: 
 // 准备一台已绑定机台的相机和一台未绑定的相机。
 const catalog = {
   devices: [
-    { name: 'LRCP 一', binding: 'usb:one', machine_name: '三号机' },
-    { name: 'LRCP 二', binding: 'usb:two', machine_name: null },
+    {
+      name: 'LRCP 一',
+      binding: 'usb:one',
+      machine_name: '三号机',
+      frequency_roi: [0, 0, 640, 480],
+      frequency_exposure: -6,
+    },
+    {
+      name: 'LRCP 二',
+      binding: 'usb:two',
+      machine_name: null,
+      frequency_roi: null,
+      frequency_exposure: null,
+    },
   ],
   configured_size: [640, 480],
   default_exposure: -6,
@@ -86,18 +100,14 @@ beforeEach(() => {
     () => ({ drawImage, clearRect }) as unknown as CanvasRenderingContext2D,
   )
 
-  // 准备一张会触发过曝提示的画面读数。
+  // 准备预览响应头携带的画面读数。
   state = {
     width: 640,
     height: 480,
     fps: 59.8,
-    sharpness: 123,
     readback: -6,
     exposure: -6,
     exposure_warning: '',
-    highlight_count: 7100,
-    highlight_ratio: 0.023,
-    overexposed: true,
     burst: null,
   }
 
@@ -130,6 +140,16 @@ beforeEach(() => {
       return respond(null)
     }
 
+    // 模拟一键写入已绑定机台的频率 ROI。
+    if (path.endsWith('/machine-roi')) {
+      return respond({ machine_id: 3, machine_name: '三号机', roi: body.roi })
+    }
+
+    // 模拟一键写入已绑定机台的频率手动曝光。
+    if (path.endsWith('/machine-exposure')) {
+      return respond({ machine_id: 3, machine_name: '三号机', exposure: body.exposure })
+    }
+
     // 模拟新开的预览返回实际画面尺寸。
     if (init.method === 'PUT') {
       state.width = body.size[0]
@@ -143,6 +163,7 @@ beforeEach(() => {
 
 afterEach(() => {
   // 在两个测试之间还原浏览器环境。
+  ElMessage.closeAll()
   wrapper?.unmount()
   vi.useRealTimers()
   vi.unstubAllGlobals()
@@ -155,13 +176,17 @@ describe('调试相机', () => {
   it('显示绑定机台、三档分辨率、配置提示和双标签占位', async () => {
     // 核对下拉列表给两台相机显示的绑定情况。
     await showPreview()
-    const [devices, sizes] = wrapper.findAll('select')
-    expect(devices.text()).toContain('[已绑定：三号机]')
-    expect(devices.text()).toContain('[未绑定]')
-    expect(devices.text()).toContain('usb:two')
+    const devices = findSelect(wrapper, 'select[aria-label="摄像头"]')
+    const sizes = findSelect(wrapper, 'select[aria-label="分辨率"]')
+    const deviceOptions = devices.findAllComponents(ElOption)
+    expect(deviceOptions.map((item) => item.props('label'))).toEqual([
+      'LRCP 一 · 已绑定：三号机',
+      'LRCP 二 · 未绑定',
+    ])
+    expect(deviceOptions.map((item) => item.props('value'))).toEqual(['usb:one', 'usb:two'])
 
     // 核对可选的三档分辨率。
-    expect(sizes.findAll('option').map((item) => item.text())).toEqual([
+    expect(sizes.findAllComponents(ElOption).map((item) => item.props('label'))).toEqual([
       '640×480',
       '1280×720',
       '1920×1080',
@@ -170,14 +195,16 @@ describe('调试相机', () => {
     // 换分辨率后应清除旧选框。
     await wrapper.get('[aria-label="ROI 宽"]').setValue('30')
     for (const index of [1, 2]) {
-      await sizes.setValue(String(index))
+      sizes.vm.$emit('update:modelValue', index)
+      sizes.vm.$emit('change', index)
       await flushPromises()
       expect(wrapper.text()).toContain('与系统配置 640×480 不一致')
       expect(wrapper.text()).toContain('保存范围 · 全幅')
     }
 
     // 检查复制的是当前选中那台相机的标识。
-    await devices.setValue('usb:two')
+    devices.vm.$emit('update:modelValue', 'usb:two')
+    devices.vm.$emit('change', 'usb:two')
     await flushPromises()
     await click('复制标识')
     expect(clipboard).toHaveBeenLastCalledWith('usb:two')
@@ -187,7 +214,7 @@ describe('调试相机', () => {
     // 切到皮带相机时，原来的取图请求应该结束。
     const signal = request.mock.calls.filter(([url]) => url.endsWith('/frame')).at(-1)![1].signal
     await click('皮带相机')
-    expect(wrapper.get('[role=tabpanel]').text()).toBe('皮带相机调试待接入')
+    expect(wrapper.get('[role=tabpanel]').text()).toContain('皮带相机调试待接入')
     expect(signal.aborted).toBe(true)
 
     // 回到频率相机后可以重新查找设备。
@@ -215,7 +242,14 @@ describe('调试相机', () => {
     await canvas.trigger('pointerup', { clientX: -200, clientY: -200 })
     expect(wrapper.get('.frame-label').text()).toContain('[0, 0, 200, 160]')
     expect(wrapper.get('[aria-label="ROI 宽"]').element).toHaveProperty('value', '200')
-    expect(wrapper.get('[aria-label="ROI 像素特写"]').attributes('width')).toBe('200')
+    const detailCanvas = wrapper.get('[aria-label="ROI 像素特写"]')
+    expect(detailCanvas.attributes('width')).toBe('200')
+    expect(wrapper.get('.detail-scroll').classes()).toContain('is-fit')
+
+    // 切到 3× 缩放时按三倍原图像素展开特写画布。
+    await click('3×')
+    expect(wrapper.get('.detail-scroll').classes()).not.toContain('is-fit')
+    expect(wrapper.get('[aria-label="ROI 像素特写"]').attributes('style')).toContain('600px')
 
     // 输入超出画面的坐标，核对复制出的选框仍在图内。
     await wrapper.get('[aria-label="ROI X"]').setValue('9999')
@@ -225,11 +259,9 @@ describe('调试相机', () => {
     expect(clipboard).toHaveBeenCalledWith('[639, 0, 1, 480]')
     expect(wrapper.get('.frame-label').text()).toContain('[639, 0, 1, 480]')
 
-    // 打开水平线后核对画面辅助提示。
-    await wrapper.get('input[type=checkbox]').setValue(true)
+    // 打开水平参考线后核对画面辅助提示与帧率。
+    await click('水平参考线')
     expect(wrapper.find('[aria-label="水平参考线"]').exists()).toBe(true)
-    expect(wrapper.text()).toContain('7100 像素 · 2.30%')
-    expect(wrapper.text()).toContain('高光过曝，请降低曝光')
     expect(wrapper.text()).toContain('59.8 FPS')
 
     // 核对截图请求只提交原图选框。
@@ -244,25 +276,31 @@ describe('调试相机', () => {
     expect(wrapper.text()).toContain('保存范围 · 全幅')
   })
 
-  it('应用手动曝光，连拍锁定参数，手停和后端自动停止均恢复控件', async () => {
+  it('应用手动曝光与步进微调，连拍锁定参数，手停和后端自动停止均恢复控件', async () => {
     native.enabled = true
     await showPreview()
-    await wrapper.get('.inline-field input').setValue('-8')
+    const exposureInput = wrapper.get('[aria-label="手动曝光步进"]')
+    await exposureInput.setValue('-8')
     await flushPromises()
+    await wrapper.get('[aria-label="降低曝光"]').trigger('click')
+    await flushPromises()
+    expect(exposureInput.element).toHaveProperty('value', '-9')
+    await wrapper.get('[aria-label="提高曝光"]').trigger('click')
+    await flushPromises()
+    expect(exposureInput.element).toHaveProperty('value', '-8')
     await click('复制曝光')
     expect(clipboard).toHaveBeenLastCalledWith('-8')
 
     // 连拍期间，设备和曝光控件都应暂时不可修改。
     await click('开始 20fps 连拍')
-    expect(
-      wrapper.findAll('select').every((item) => (item.element as HTMLSelectElement).disabled),
-    ).toBe(true)
-    expect(wrapper.get('.inline-field input').attributes('disabled')).toBeDefined()
+    expect(wrapper.findAllComponents(ElSelect).every((item) => item.props('disabled'))).toBe(true)
+    expect(exposureInput.attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[aria-label="降低曝光"]').attributes('disabled')).toBeDefined()
     expect(wrapper.text()).toContain('连拍中 · 2 张')
 
     // 手动停拍后下拉框应恢复可用。
     await click('停止连拍')
-    expect(wrapper.get('select').attributes('disabled')).toBeUndefined()
+    expect(wrapper.findAllComponents(ElSelect).every((item) => !item.props('disabled'))).toBe(true)
 
     // 模拟后台拍满 600 张后主动结束。
     await click('开始 20fps 连拍')
@@ -466,5 +504,140 @@ describe('调试相机', () => {
     await flushPromises()
     expect(bitmap.close).toHaveBeenCalled()
     expect(wrapper.find('canvas').exists()).toBe(false)
+  })
+
+  it('仅在已绑定机台、已框选 ROI 且分辨率一致时允许弹窗确认写入，写入后保持预览不断', async () => {
+    await showPreview()
+
+    // 尚未框选 ROI（全幅）时按钮必须禁用，防止把全图写进机台。
+    const writeButton = () => getButton('写入三号机 ROI')
+    expect(writeButton().attributes('disabled')).toBeDefined()
+
+    // 框选 ROI 后允许点击，并弹出确认弹窗核对原 ROI 与新 ROI。
+    await wrapper.get('[aria-label="ROI X"]').setValue('40')
+    await wrapper.get('[aria-label="ROI Y"]').setValue('30')
+    await wrapper.get('[aria-label="ROI 宽"]').setValue('220')
+    await wrapper.get('[aria-label="ROI 高"]').setValue('110')
+    expect(writeButton().attributes('disabled')).toBeUndefined()
+
+    await writeButton().trigger('click')
+    await nextTick()
+    const dialog = document.body.querySelector('.roi-confirm-dialog')!
+    expect(dialog.textContent).toContain('确认写入机台频率 ROI')
+    expect(dialog.textContent).toContain('三号机')
+    expect(dialog.textContent).toContain('[0, 0, 640, 480]')
+    expect(dialog.textContent).toContain('[40, 30, 220, 110]')
+
+    // 点取消不发送写入请求。
+    const cancelBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === '取消',
+    )!
+    cancelBtn.click()
+    await flushPromises()
+    expect(request.mock.calls.some(([url]) => url.endsWith('/machine-roi'))).toBe(false)
+
+    // 再次打开并确认写入，保持当前预览且更新原 ROI 显示。
+    await writeButton().trigger('click')
+    await nextTick()
+    const confirmBtn = Array.from(
+      document.body.querySelectorAll('.roi-confirm-dialog button'),
+    ).find((btn) => btn.textContent?.trim() === '确认写入') as HTMLButtonElement
+    confirmBtn.click()
+    await flushPromises()
+
+    const saveCall = request.mock.calls.find(([url]) => url.endsWith('/machine-roi'))!
+    expect(saveCall[1].method).toBe('PUT')
+    expect(JSON.parse(saveCall[1].body)).toEqual({ roi: [40, 30, 220, 110] })
+    expect(getButton('关闭预览').exists()).toBe(true)
+    expect(wrapper.text()).toContain('已写入三号机 ROI [40, 30, 220, 110]')
+
+    // 切到非系统配置分辨率或未绑定机台时按钮重新禁用。
+    const sizes = findSelect(wrapper, 'select[aria-label="分辨率"]')
+    sizes.vm.$emit('update:modelValue', 1)
+    sizes.vm.$emit('change', 1)
+    await flushPromises()
+    await wrapper.get('[aria-label="ROI 宽"]').setValue('200')
+    expect(writeButton().attributes('disabled')).toBeDefined()
+
+    sizes.vm.$emit('update:modelValue', 0)
+    sizes.vm.$emit('change', 0)
+    await flushPromises()
+    const devices = findSelect(wrapper, 'select[aria-label="摄像头"]')
+    devices.vm.$emit('update:modelValue', 'usb:two')
+    devices.vm.$emit('change', 'usb:two')
+    await flushPromises()
+    await wrapper.get('[aria-label="ROI 宽"]').setValue('200')
+    expect(getButton('写入机台 ROI').attributes('disabled')).toBeDefined()
+  })
+
+  it('写入机台 ROI 失败时保留弹窗并展示后台错误原因', async () => {
+    const normal = request.getMockImplementation()!
+    request.mockImplementation((url, options) =>
+      url.endsWith('/machine-roi')
+        ? Promise.resolve(
+            new Response(JSON.stringify({ success: false, message: '该机台已被删除。' }), {
+              status: 404,
+            }),
+          )
+        : normal(url, options),
+    )
+
+    await showPreview()
+    await wrapper.get('[aria-label="ROI 宽"]').setValue('200')
+    await getButton('写入三号机 ROI').trigger('click')
+    await nextTick()
+    const confirmBtn = Array.from(
+      document.body.querySelectorAll('.roi-confirm-dialog button'),
+    ).find((btn) => btn.textContent?.trim() === '确认写入') as HTMLButtonElement
+    confirmBtn.click()
+    await flushPromises()
+
+    const dialog = document.body.querySelector('.roi-confirm-dialog')!
+    expect(dialog.textContent).toContain('该机台已被删除。')
+  })
+
+  it('已绑定机台开启预览后支持弹窗确认写入曝光，驱动未确认时黄字提醒但仍可写入', async () => {
+    // 未开预览前隐藏常驻驱动回读文案且写入按钮禁用。
+    wrapper = mount(CameraDebugView)
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('驱动回读')
+    expect(getButton('写入三号机曝光').attributes('disabled')).toBeDefined()
+
+    // 打开预览并模拟驱动限幅提示，调整曝光后弹出确认窗。
+    state.exposure_warning = '驱动未确认手动曝光 -13，回读 -11，当前画面仍可预览。'
+    await click('开始预览')
+    await wrapper.get('[aria-label="手动曝光步进"]').setValue('-13')
+    await flushPromises()
+    expect(getButton('写入三号机曝光').attributes('disabled')).toBeUndefined()
+
+    await getButton('写入三号机曝光').trigger('click')
+    await nextTick()
+    const dialog = document.body.querySelector('.exposure-confirm-dialog')!
+    expect(dialog.textContent).toContain('确认写入机台频率曝光')
+    expect(dialog.textContent).toContain('三号机')
+    expect(dialog.textContent).toContain('-6')
+    expect(dialog.textContent).toContain('-13')
+    expect(dialog.textContent).toContain('回读 -11')
+    expect(dialog.textContent).toContain('启动时可能会被拦截')
+
+    // 确认写入后保持当前预览并更新反馈。
+    const confirmBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === '确认写入',
+    ) as HTMLButtonElement
+    confirmBtn.click()
+    await flushPromises()
+
+    const saveCall = request.mock.calls.find(([url]) => url.endsWith('/machine-exposure'))!
+    expect(saveCall[1].method).toBe('PUT')
+    expect(JSON.parse(saveCall[1].body)).toEqual({ exposure: -13 })
+    expect(getButton('关闭预览').exists()).toBe(true)
+    expect(wrapper.text()).toContain('已写入三号机曝光 -13')
+
+    // 切到未绑定摄像头时按钮禁用。
+    const devices = findSelect(wrapper, 'select[aria-label="摄像头"]')
+    devices.vm.$emit('update:modelValue', 'usb:two')
+    devices.vm.$emit('change', 'usb:two')
+    await flushPromises()
+    expect(getButton('写入机台曝光').attributes('disabled')).toBeDefined()
   })
 })

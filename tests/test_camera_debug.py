@@ -33,19 +33,11 @@ def make_screen(width=60, height=40):
     return image
 
 
-def test_region_bounds_and_highlight_measurement():
-    # 统计整张图上发白的像素。
+def test_region_bounds():
+    # 未指定选框时直接返回原图，越界选框应被拒绝。
     image = make_screen()
     assert debug.crop_sample(image, None) is image
-    full = debug.measure_sample(image)
-    assert full["highlight_count"] == 40
-    assert full["highlight_ratio"] == pytest.approx(40 / 2400)
-    assert full["overexposed"]
-
-    # 只看纯黄块时，过曝数和边缘清晰度都应为零。
-    yellow = debug.measure_sample(debug.crop_sample(image, (3, 2, 10, 10)))
-    assert yellow["highlight_count"] == 0 and not yellow["overexposed"]
-    assert full["sharpness"] > yellow["sharpness"] == 0
+    assert debug.crop_sample(image, (3, 2, 10, 10)).shape == (10, 10, 3)
 
     # 检查起点、宽高和右下角越界的几种错误选框。
     for region in [(-1, 0, 1, 1), (0, 0, 0, 1), (59, 0, 2, 1), (0, 39, 1, 2)]:
@@ -216,13 +208,13 @@ async def test_camera_api_preview_metrics_and_lossless_capture(camera_api):
     denied = await client.post(path + "/frame?token=" + "t" * 32, json={}, headers={"Authorization": ""})
     assert denied.status_code == 401
 
-    # 选中测试图里的白块，检查只有这块区域参与统计。
+    # 获取预览帧并检查响应头里的曝光与回读状态。
     roi = [10, 20, 8, 5]
-    response = await client.post(path + "/frame", json={"roi": roi})
+    response = await client.post(path + "/frame")
     state = json.loads(response.headers["X-Camera-State"])
     assert response.headers["content-type"] == "image/jpeg"
     assert "X-Camera-State" in response.headers["Access-Control-Expose-Headers"]
-    assert state["highlight_ratio"] == 1 and state["exposure"] == state["readback"] == -6
+    assert state["exposure"] == state["readback"] == -6
     assert cv2.imdecode(np.frombuffer(response.content, np.uint8), cv2.IMREAD_COLOR).shape == (480, 640, 3)
 
     # 对照原图逐个像素检查选区截图和全图截图。
@@ -530,3 +522,156 @@ async def test_disk_failure_keeps_completed_pngs_and_records_reason(camera_api, 
     parameters = json.loads((directory / "parameters.json").read_text())
     assert "磁盘已满" in parameters["error"]
     assert parameters["frame_count"] == len(list(directory.glob("*.png"))) == 1
+
+
+@pytest.mark.asyncio
+async def test_save_machine_roi_updates_only_bound_machine_and_keeps_preview_alive(camera_api):
+    """一键写入只改已绑定机台的频率 ROI，保留曝光与默认配置，且不中断当前预览。"""
+    client, path, host = camera_api.client, camera_api.path, camera_api.host
+
+    # 按当前测试配置尺寸准备模拟帧，避免依赖仓库 config.yaml 的具体分辨率。
+    before_machines = (await client.get("machines")).json()["data"]["machines"]
+    assert len(before_machines) == 1
+    before_exposure = before_machines[0]["frequency_exposure"]
+    before_config = (await client.get("configuration")).json()["data"]["settings"]
+    catalog = (await client.get("camera-debug/devices")).json()["data"]
+    configured_size = catalog["configured_size"]
+    assert catalog["devices"][0]["frequency_roi"] == [
+        before_machines[0]["frequency_roi_x"],
+        before_machines[0]["frequency_roi_y"],
+        before_machines[0]["frequency_roi_width"],
+        before_machines[0]["frequency_roi_height"],
+    ]
+    assert catalog["devices"][1]["frequency_roi"] is None
+
+    camera_api.source.frame = make_screen(*configured_size)
+    matching_settings = {**camera_api.settings, "size": configured_size}
+    assert (await client.put(path, json=matching_settings)).status_code == 200
+    response = await client.put(path + "/machine-roi", json={"roi": [40, 30, 220, 110]})
+    assert response.status_code == 200
+    assert response.json()["data"] == {
+        "machine_id": before_machines[0]["id"],
+        "machine_name": "一号机",
+        "roi": [40, 30, 220, 110],
+    }
+
+    # 预览仍保持打开，可继续正常取图。
+    assert host.camera_debug.preview is not None
+    assert camera_api.source.released == 0
+    assert (await client.post(path + "/frame", json={"roi": [40, 30, 220, 110]})).status_code == 200
+
+    # 核对机台仅更新了频率 ROI 四项，曝光和系统默认 ROI 保持原样。
+    after_machine = (await client.get("machines")).json()["data"]["machines"][0]
+    assert [
+        after_machine["frequency_roi_x"],
+        after_machine["frequency_roi_y"],
+        after_machine["frequency_roi_width"],
+        after_machine["frequency_roi_height"],
+    ] == [40, 30, 220, 110]
+    assert after_machine["frequency_exposure"] == before_exposure
+    after_config = (await client.get("configuration")).json()["data"]["settings"]
+    assert after_config["default_roi"] == before_config["default_roi"]
+
+    # 设备列表回读同步反映最新机台 ROI。
+    refreshed = (await client.get("camera-debug/devices")).json()["data"]
+    assert refreshed["devices"][0]["frequency_roi"] == [40, 30, 220, 110]
+
+
+@pytest.mark.asyncio
+async def test_save_machine_roi_rejects_unbound_mismatch_bounds_and_burst(camera_api):
+    """未绑定机台、分辨率不一致、越界/空 ROI 及连拍期间均应拒绝写入。"""
+    client, path = camera_api.client, camera_api.path
+    catalog = (await client.get("camera-debug/devices")).json()["data"]
+    configured_size = catalog["configured_size"]
+    other_size = [640, 480] if configured_size != [640, 480] else [1280, 720]
+
+    # 已绑定机台但预览分辨率与系统配置不一致时拒绝写入。
+    camera_api.source.frame = make_screen(*other_size)
+    assert (await client.put(path, json={**camera_api.settings, "size": other_size})).status_code == 200
+    mismatch = await client.put(path + "/machine-roi", json={"roi": [10, 10, 100, 80]})
+    assert mismatch.status_code == 400
+    assert "不一致" in mismatch.json()["message"]
+
+    # 切回系统配置分辨率后，拒绝空值和越界坐标。
+    camera_api.source.frame = make_screen(*configured_size)
+    matching_settings = {**camera_api.settings, "size": configured_size}
+    assert (await client.put(path, json=matching_settings)).status_code == 200
+    assert (await client.put(path + "/machine-roi", json={"roi": None})).status_code == 422
+    out_of_bounds = await client.put(
+        path + "/machine-roi",
+        json={"roi": [configured_size[0] - 20, 0, 100, 80]},
+    )
+    assert out_of_bounds.status_code == 400
+
+    # 连拍期间禁止修改机台配置。
+    assert (await client.post(path + "/burst", json={"roi": [10, 10, 100, 80]})).status_code == 200
+    during_burst = await client.put(path + "/machine-roi", json={"roi": [10, 10, 100, 80]})
+    assert during_burst.status_code == 409
+    assert "连拍期间" in during_burst.json()["message"]
+    await client.delete(path + "/burst")
+
+    # 切到未绑定摄像头时，写入返回 404 且不修改任何机台。
+    assert (await client.put(path, json={**matching_settings, "binding": "usb:two"})).status_code == 200
+    unbound = await client.put(path + "/machine-roi", json={"roi": [10, 10, 100, 80]})
+    assert unbound.status_code == 404
+    assert "未绑定" in unbound.json()["message"]
+
+
+@pytest.mark.asyncio
+async def test_save_machine_exposure_updates_only_bound_machine_and_keeps_preview_alive(camera_api):
+    """一键写入曝光只改已绑定机台的频率手动曝光，保留 ROI 与默认配置，且不中断预览。"""
+    client, path, host = camera_api.client, camera_api.path, camera_api.host
+
+    before_machine = (await client.get("machines")).json()["data"]["machines"][0]
+    before_roi = [
+        before_machine["frequency_roi_x"],
+        before_machine["frequency_roi_y"],
+        before_machine["frequency_roi_width"],
+        before_machine["frequency_roi_height"],
+    ]
+    before_config = (await client.get("configuration")).json()["data"]["settings"]
+    catalog = (await client.get("camera-debug/devices")).json()["data"]
+    assert catalog["devices"][0]["frequency_exposure"] == int(before_machine["frequency_exposure"])
+    assert catalog["devices"][1]["frequency_exposure"] is None
+
+    assert (await client.put(path, json=camera_api.settings)).status_code == 200
+    response = await client.put(path + "/machine-exposure", json={"exposure": -9})
+    assert response.status_code == 200
+    assert response.json()["data"] == {
+        "machine_id": before_machine["id"],
+        "machine_name": "一号机",
+        "exposure": -9,
+    }
+
+    # 预览仍保持打开，可继续正常取图。
+    assert host.camera_debug.preview is not None
+    assert camera_api.source.released == 0
+    assert (await client.post(path + "/frame")).status_code == 200
+
+    # 核对仅更新了 frequency_exposure，ROI 与系统默认曝光保持原样。
+    after_machine = (await client.get("machines")).json()["data"]["machines"][0]
+    assert after_machine["frequency_exposure"] == -9
+    assert [
+        after_machine["frequency_roi_x"],
+        after_machine["frequency_roi_y"],
+        after_machine["frequency_roi_width"],
+        after_machine["frequency_roi_height"],
+    ] == before_roi
+    after_config = (await client.get("configuration")).json()["data"]["settings"]
+    assert after_config["default_exposure"] == before_config["default_exposure"]
+
+    refreshed = (await client.get("camera-debug/devices")).json()["data"]
+    assert refreshed["devices"][0]["frequency_exposure"] == -9
+
+    # 拒绝小数曝光、连拍期间写入与未绑定摄像头写入。
+    assert (await client.put(path + "/machine-exposure", json={"exposure": -6.5})).status_code == 422
+    assert (await client.post(path + "/burst", json={})).status_code == 200
+    during_burst = await client.put(path + "/machine-exposure", json={"exposure": -8})
+    assert during_burst.status_code == 409
+    assert "连拍期间" in during_burst.json()["message"]
+    await client.delete(path + "/burst")
+
+    assert (await client.put(path, json={**camera_api.settings, "binding": "usb:two"})).status_code == 200
+    unbound = await client.put(path + "/machine-exposure", json={"exposure": -8})
+    assert unbound.status_code == 404
+    assert "未绑定" in unbound.json()["message"]

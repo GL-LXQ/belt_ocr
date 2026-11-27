@@ -985,20 +985,6 @@ code,
     flex-wrap: nowrap;
   }
 }
-.additional-text-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
-  min-height: 32px;
-}
-.add-text-condition-button {
-  padding: 2px 4px;
-}
-.additional-text-hint {
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-}
 .additional-text-conditions {
   display: flex;
   flex-wrap: wrap;

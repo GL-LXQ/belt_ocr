@@ -1,6 +1,7 @@
 """接收调试页查相机、看预览和保存图片的请求。"""
 
 import json
+import logging
 from typing import Annotated
 from uuid import UUID
 
@@ -16,6 +17,8 @@ from src.config_util import load_frequency_camera_defaults
 from src.debug.frequency_camera import DebugPreview
 from src.exceptions import ConflictError, ValidationError
 from src.result import Result
+
+logger = logging.getLogger(__name__)
 
 
 # 曝光框只接受相机接口能表示的 32 位有符号整数。
@@ -39,6 +42,12 @@ class SampleInput(BaseModel):
     """图片的选框，依次填写左、上、宽、高，留空表示整张图。"""
 
     roi: tuple[StrictInt, StrictInt, StrictInt, StrictInt] | None = None
+
+
+class MachineRoiInput(BaseModel):
+    """写入绑定机台的频率 ROI，依次为左、上、宽、高，必须显式提供。"""
+
+    roi: tuple[StrictInt, StrictInt, StrictInt, StrictInt]
 
 
 async def run_preview_command(request: Request, owner: UUID, operation, *arguments):
@@ -91,9 +100,9 @@ def create_camera_debug_router() -> APIRouter:
         state = request.app.state
         host = state.runtime_host
 
-        # 按相机固定标识查出对应的机台名。
+        # 按相机固定标识查出对应的机台名称与已保存频率 ROI。
         machines = state.machine_service.list_machines()["machines"]
-        bindings = {machine["frequency_meter_serial"]: machine["machine_name"] for machine in machines}
+        bindings = {machine["frequency_meter_serial"]: machine for machine in machines}
 
         # 读取调试页首次打开时要显示的默认值。
         size, _, exposure = load_frequency_camera_defaults(host.configuration_directory)
@@ -104,13 +113,28 @@ def create_camera_debug_router() -> APIRouter:
         except FrequencyCameraError as error:
             raise ValidationError(str(error)) from error
 
-        # 把每台相机和对应的机台名放在同一条结果里。
-        return make_response(Result.ok({
-            "devices": [{
+        # 把每台相机和对应的机台绑定信息放在同一条结果里。
+        catalog_devices = []
+        for device in devices:
+            machine = bindings.get(device.binding)
+            catalog_devices.append({
                 "binding": device.binding,
                 "name": device.name,
-                "machine_name": bindings.get(device.binding),
-            } for device in devices],
+                "machine_name": machine["machine_name"] if machine else None,
+                "frequency_roi": (
+                    [
+                        machine["frequency_roi_x"],
+                        machine["frequency_roi_y"],
+                        machine["frequency_roi_width"],
+                        machine["frequency_roi_height"],
+                    ]
+                    if machine
+                    else None
+                ),
+                "frequency_exposure": int(machine["frequency_exposure"]) if machine else None,
+            })
+        return make_response(Result.ok({
+            "devices": catalog_devices,
             "configured_size": size,
             "default_exposure": int(exposure),
             "directory": str(host.camera_debug.directory),
@@ -198,19 +222,18 @@ def create_camera_debug_router() -> APIRouter:
         response_class=Response,
         responses={200: {"content": {"image/jpeg": {}}}},
     )
-    def get_frame(request: Request, owner: UUID, body: SampleInput):
+    def get_frame(request: Request, owner: UUID):
         """把最新预览图发给页面。
 
         Args:
             request: 页面发来的请求。
             owner: 本次预览的编号。
-            body: 用来计算清晰度和过曝的选框。
 
         Returns:
             正文是整张图的 JPEG，X-Camera-State 响应头里是这张图的读数。
         """
         preview = request.app.state.runtime_host.camera_debug.get_preview(str(owner))
-        jpeg, state = preview.get_frame(body.roi)
+        jpeg, state = preview.get_frame()
 
         # 允许浏览器从响应头读取这张图的读数。
         return Response(jpeg, media_type="image/jpeg", headers={
@@ -272,5 +295,91 @@ def create_camera_debug_router() -> APIRouter:
             写完后的张数、目录和错误提示。还没有连拍时为 null。
         """
         return await run_preview_command(request, owner, DebugPreview.stop_burst)
+
+    @router.put("/sessions/{owner}/machine-roi", response_model=ApiResult[JsonValue])
+    async def save_machine_roi(request: Request, owner: UUID, body: MachineRoiInput):
+        """将当前调试预览画布上框选的 ROI 写入该摄像头已绑定的机台配置。
+
+        Args:
+            request: 页面发来的请求。
+            owner: 本次预览的编号。
+            body: 必须显式提供的频率 ROI 四元组。
+
+        Returns:
+            写入后的 machine_id、machine_name 与 roi，同时保持调试预览不中断。
+        """
+        state = request.app.state
+        host = state.runtime_host
+        async with host.command_lock:
+            if host.is_active or host.closing:
+                raise ConflictError("监测启动、运行或停止清理中，请等待完全停止后再修改配置。")
+
+            preview = host.camera_debug.get_preview(str(owner))
+
+            # 持 preview.lock 校验预览仍在运行（即本进程仍持有跨进程设备锁）再落库，避免中断画面。
+            def write_roi() -> dict:
+                with preview.lock:
+                    if preview.stopped.is_set() or preview.latest is None:
+                        raise ConflictError("调试预览已结束。")
+                    if preview.burst and preview.burst.worker.is_alive():
+                        raise ConflictError("连拍期间不能修改机台配置。")
+                    _, _, frame = preview.latest
+                    frame_size = (int(frame.shape[1]), int(frame.shape[0]))
+                    configured_size, *_ = state.machine_service.read_frequency_camera_defaults()
+                    if frame_size != configured_size:
+                        raise ValidationError(
+                            f"当前预览分辨率 {frame_size[0]}×{frame_size[1]} 与系统配置 "
+                            f"{configured_size[0]}×{configured_size[1]} 不一致，请切回系统配置分辨率后再写入。",
+                            field="roi",
+                        )
+                    preview.touch()
+                    return state.machine_service.update_frequency_roi_by_binding(preview.binding, body.roi)
+
+            saved = await run_blocking_operation(write_roi)
+            try:
+                await host.refresh_machines()
+            except Exception:
+                logger.exception("频率 ROI 已保存，但机器列表刷新失败")
+            return make_response(Result.ok(saved))
+
+    @router.put("/sessions/{owner}/machine-exposure", response_model=ApiResult[JsonValue])
+    async def save_machine_exposure(request: Request, owner: UUID, body: ExposureInput):
+        """将当前调试页选定的手动曝光写入该摄像头已绑定的机台配置。
+
+        Args:
+            request: 页面发来的请求。
+            owner: 本次预览的编号。
+            body: 目标整数曝光档位。
+
+        Returns:
+            写入后的 machine_id、machine_name 与 exposure，同时保持调试预览不中断。
+        """
+        state = request.app.state
+        host = state.runtime_host
+        async with host.command_lock:
+            if host.is_active or host.closing:
+                raise ConflictError("监测启动、运行或停止清理中，请等待完全停止后再修改配置。")
+
+            preview = host.camera_debug.get_preview(str(owner))
+
+            # 持 preview.lock 校验预览仍在运行（即本进程仍持有跨进程设备锁）再落库，避免中断画面。
+            def write_exposure() -> dict:
+                with preview.lock:
+                    if preview.stopped.is_set() or preview.latest is None:
+                        raise ConflictError("调试预览已结束。")
+                    if preview.burst and preview.burst.worker.is_alive():
+                        raise ConflictError("连拍期间不能修改机台配置。")
+                    preview.touch()
+                    return state.machine_service.update_frequency_exposure_by_binding(
+                        preview.binding,
+                        body.exposure,
+                    )
+
+            saved = await run_blocking_operation(write_exposure)
+            try:
+                await host.refresh_machines()
+            except Exception:
+                logger.exception("频率手动曝光已保存，但机器列表刷新失败")
+            return make_response(Result.ok(saved))
 
     return router

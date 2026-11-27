@@ -28,8 +28,11 @@ const tablePageLayout = computed(() => ['/history', '/abnormal', '/machines'].in
 const ready = ref(false)
 const realtimeLayout = computed(() => ready.value && route.path === '/realtime')
 const overviewLayout = computed(() => ready.value && route.path === '/overview')
+const cameraDebugLayout = computed(() => ready.value && route.path === '/camera-debug')
 const configurationLayout = computed(() => ready.value && route.path === '/configuration')
-const fullViewportLayout = computed(() => realtimeLayout.value || overviewLayout.value)
+const fullViewportLayout = computed(
+  () => realtimeLayout.value || overviewLayout.value || cameraDebugLayout.value,
+)
 const gpuMemoryEnabled = computed(() => ready.value && connection.value === 'connected')
 const loading = ref(true)
 const startupError = ref('')
@@ -360,6 +363,7 @@ onBeforeUnmount(() => {
       :class="{
         'realtime-workspace': realtimeLayout,
         'overview-workspace': overviewLayout,
+        'camera-debug-workspace': cameraDebugLayout,
         'table-page-workspace': tablePageLayout,
       }"
     >
@@ -473,12 +477,35 @@ onBeforeUnmount(() => {
   overflow: hidden;
   background: transparent;
 }
+/* 相机调试页占满顶栏下方全屏光学工作台视口。 */
+.camera-debug-workspace {
+  height: calc(100dvh - 48px);
+  min-height: 0;
+  background:
+    radial-gradient(ellipse 72% 40% at 50% 0%, rgb(45 92 175 / 7%), transparent 65%), #e2e8f1;
+}
+.camera-debug-workspace .main-content {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 12px 16px 14px;
+  overflow: hidden;
+  background: transparent;
+}
+.camera-debug-workspace :deep(.route-viewport) {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
 @media (max-width: 1050px) {
-  .realtime-workspace {
+  .realtime-workspace,
+  .camera-debug-workspace {
     height: auto;
     min-height: calc(100dvh - 48px);
   }
-  .realtime-workspace .main-content {
+  .realtime-workspace .main-content,
+  .camera-debug-workspace .main-content {
     overflow: visible;
   }
 }
