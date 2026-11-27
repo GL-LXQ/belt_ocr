@@ -34,14 +34,14 @@ fn request_shutdown(state: State<'_, DesktopState>) {
 }
 
 #[derive(Deserialize)]
-struct EvidenceDirectory {
+struct BackendDirectory {
     directory: PathBuf,
 }
 
 #[derive(Deserialize)]
-struct EvidenceResponse {
+struct DirectoryResponse {
     success: bool,
-    data: Option<EvidenceDirectory>,
+    data: Option<BackendDirectory>,
 }
 
 #[derive(Deserialize)]
@@ -56,10 +56,10 @@ struct DebugReportResponse {
     message: Option<String>,
 }
 
-/// 通过 Windows Shell 打开已核验的文件或目录。
+/// 请 Windows 打开指定的文件或目录。
 ///
 /// Args:
-///     path: 已核验且已规范化的绝对文件或目录路径。
+///     path: 已经检查过的完整路径。
 ///
 /// Returns:
 ///     Ok(())  // Windows Shell 已接收打开请求
@@ -75,8 +75,10 @@ fn open_windows_path(path: &std::path::Path) -> Result<(), String> {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    // 将目标路径转换为 Windows 使用的宽字符串。
+    // 把路径转成 Windows 接口要求的字符格式。
     let target_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+
+    // 填好要交给 Windows 的打开请求。
     let mut request = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
@@ -86,7 +88,7 @@ fn open_windows_path(path: &std::path::Path) -> Result<(), String> {
         ..Default::default()
     };
 
-    // 初始化当前工作线程的 COM 环境。
+    // 让当前线程可以调用 Windows 的文件打开服务。
     let initialization = unsafe {
         CoInitializeEx(
             std::ptr::null(),
@@ -99,8 +101,10 @@ fn open_windows_path(path: &std::path::Path) -> Result<(), String> {
         ));
     }
 
-    // 等待 Shell 接收打开请求，并保存系统错误。
+    // 把打开请求交给 Windows。
     let opened = unsafe { ShellExecuteExW(&mut request) };
+
+    // 失败时保留 Windows 报告的错误。
     let result = if opened == 0 {
         Err(format!(
             "无法打开文件或目录：{}",
@@ -110,7 +114,7 @@ fn open_windows_path(path: &std::path::Path) -> Result<(), String> {
         Ok(())
     };
 
-    // 释放当前工作线程的 COM 环境。
+    // 结束当前线程对这项 Windows 服务的使用。
     unsafe { CoUninitialize() };
     result
 }
@@ -139,11 +143,11 @@ mod evidence_directory_tests {
     }
 }
 
-/// 查询当前周期的证据目录并交给系统文件管理器打开。
+/// 打开选中周期的证据目录。
 ///
 /// Args:
 ///     cycle_id: 请求查看的周期编号。
-///     state: 保存鉴权后端连接的桌面状态。
+///     state: 保存本机后台连接信息的桌面对象。
 ///
 /// Returns:
 ///     Ok(())  // 目录打开请求已提交
@@ -153,65 +157,113 @@ async fn open_evidence_folder(
     cycle_id: String,
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
-    // 读取当前后端连接并检查周期编号。
+    // 取出正在使用的后台连接。
     let connection = state.supervisor.connection()?;
+
+    // 检查周期编号能否用作地址中的一段。
     if cycle_id.is_empty() || cycle_id.len() > 200 || cycle_id.contains(['/', '\\', '\0']) {
         return Err("周期编号无效。".into());
     }
+
+    // 拼出这个周期查询证据目录的地址。
+    let mut endpoint = reqwest::Url::parse(&format!("{}/records/", connection.base_url))
+        .map_err(|_| "本机接口地址无效。")?;
+    endpoint
+        .path_segments_mut()
+        .map_err(|_| "本机接口地址无效。")?
+        .pop_if_empty()
+        .push(&cycle_id)
+        .push("evidence-directory");
+    open_backend_directory(connection, endpoint, "证据目录", "请刷新记录并检查证据是否存在。").await
+}
+
+/// 用系统文件管理器打开相机样本目录。
+///
+/// Args:
+///     state: 当前桌面程序用来联系后台的信息。
+///
+/// Returns:
+///     系统接到打开请求时返回 Ok(())，失败时返回给页面的错误提示。
+#[tauri::command]
+async fn open_camera_debug_folder(state: State<'_, DesktopState>) -> Result<(), String> {
+    let connection = state.supervisor.connection()?;
+    let endpoint = reqwest::Url::parse(&format!("{}/camera-debug/directory", connection.base_url))
+        .map_err(|_| "本机接口地址无效。")?;
+    open_backend_directory(connection, endpoint, "相机样本目录", "").await
+}
+
+/// 打开本机后台指定的目录。
+///
+/// Args:
+///     connection: 查询后台要用的连接信息和访问令牌。
+///     endpoint: 后台提供目录地址的接口。
+///     label: 提示里显示的目录名称。
+///     failure_hint: 后台返回错误时附加的操作提示。
+///
+/// Returns:
+///     系统接到打开请求时返回 Ok(())，查询或打开失败时返回错误提示。
+async fn open_backend_directory(
+    connection: Connection,
+    endpoint: reqwest::Url,
+    label: &'static str,
+    failure_hint: &'static str,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        // 目录由鉴权后端按数据库记录解析，网页只能提交周期编号。
-        let mut endpoint = reqwest::Url::parse(&format!("{}/records/", connection.base_url))
-            .map_err(|_| "本机接口地址无效。")?;
-        endpoint
-            .path_segments_mut()
-            .map_err(|_| "本机接口地址无效。")?
-            .pop_if_empty()
-            .push(&cycle_id)
-            .push("evidence-directory");
-        // 通过无代理的鉴权请求读取证据目录。
+        // 准备一个直接连接本机后台的请求。
         let client = reqwest::blocking::Client::builder()
             .no_proxy()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .map_err(|error| error.to_string())?;
+
+        // 带上访问令牌，向后台查询目录位置。
         let response = client
             .get(endpoint)
             .bearer_auth(&connection.token)
             .send()
-            .map_err(|_| "无法读取证据目录，请确认后端仍在运行。")?;
+            .map_err(|_| format!("无法读取{label}，请确认后端仍在运行。"))?;
+
+        // 后台拒绝请求时，告诉页面是哪一个目录打不开。
         if !response.status().is_success() {
-            return Err(format!(
-                "证据目录不可用（HTTP {}）。请刷新记录并检查证据是否存在。",
-                response.status()
-            ));
+            let status = response.status();
+            return Err(format!("{label}不可用（HTTP {status}）。{failure_hint}"));
         }
-        // 检查返回的绝对目录存在，并解析为系统路径。
-        let response: EvidenceResponse = response.json().map_err(|_| "证据目录响应无效。")?;
+
+        // 从后台返回的 JSON 中取出目录路径。
+        let response: DirectoryResponse = response.json().map_err(|_| format!("{label}响应无效。"))?;
         let directory = response
             .data
             .filter(|_| response.success)
-            .ok_or("证据目录不可用。")?
+            .ok_or_else(|| format!("{label}不可用。"))?
             .directory;
-        if !directory.is_absolute() || !directory.is_dir() {
-            return Err("后端返回的证据目录不存在或不是绝对路径。".into());
-        }
-        let directory = dunce::canonicalize(directory).map_err(|_| "无法访问证据目录。")?;
 
-        // 通过 Windows Shell 打开核验后的目录。
+        // 确认这是一个确实存在的目录的完整路径。
+        if !directory.is_absolute() || !directory.is_dir() {
+            return Err(format!("后端返回的{label}不存在或不是绝对路径。"));
+        }
+
+        // 取得文件管理器要打开的实际路径。
+        let directory = dunce::canonicalize(directory).map_err(|_| format!("无法访问{label}。"))?;
+
+        // 在 Windows 上交给资源管理器打开。
         #[cfg(target_os = "windows")]
         return open_windows_path(&directory);
 
-        // 其他平台使用固定系统文件管理器。
+        // 在 macOS 或 Linux 上选择系统自带的打开命令。
         #[cfg(not(target_os = "windows"))]
         {
             #[cfg(target_os = "macos")]
             let mut opener = Command::new("/usr/bin/open");
             #[cfg(target_os = "linux")]
             let mut opener = Command::new("xdg-open");
+
+            // 把目录路径作为参数交给这条命令。
             let mut child = opener
                 .arg(directory)
                 .spawn()
                 .map_err(|error| format!("无法打开系统文件管理器：{error}"))?;
+
+            // 在后台等待命令结束，桌面窗口可以继续使用。
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
@@ -674,6 +726,7 @@ pub fn run() {
             retry_backend,
             request_shutdown,
             open_evidence_folder,
+            open_camera_debug_folder,
             open_abnormal_event_log,
             open_cycle_debug_report
         ])

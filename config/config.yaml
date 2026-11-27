@@ -66,11 +66,11 @@ frequency:
   maximum_frequency_hz: 10000    # 可接受的最高频率，单位 Hz；高于该值的读数不发送。
   start_ignore_ms: 0    # START 后跳过启动噪音的时长，单位毫秒。
   close_tail_window_ms: 1200    # CLOSE 后等待当前测量读数的最长时长，单位毫秒。
-  camera_width: 640
-  camera_height: 480
-  camera_fps: 10
-  default_roi: [0, 0, 640, 480]    # 新建机台的默认表屏 ROI，顺序为左、上、宽、高。
-  default_exposure: -6    # 新建机台的手动曝光步进值。
+  camera_width: 640    # 正式监测请求的画面宽度，单位是像素。
+  camera_height: 480    # 正式监测请求的画面高度，单位是像素。
+  camera_fps: 10    # 正式监测每秒取几张最新画面，相机仍按自己的帧率拍摄。
+  default_roi: [0, 0, 640, 480]    # 新机台默认截取的表屏范围，依次是左、上、宽、高，单位是像素。
+  default_exposure: -6    # 新机台默认使用的手动曝光档位。
 
 # 每台皮带机的周期和事件处理限制
 machine:

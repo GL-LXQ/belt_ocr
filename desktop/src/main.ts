@@ -8,8 +8,11 @@ import RealtimeView from './views/RealtimeView.vue'
 import HistoryView from './views/HistoryView.vue'
 import AbnormalView from './views/AbnormalView.vue'
 import MachinesView from './views/MachinesView.vue'
+import CameraDebugView from './views/CameraDebugView.vue'
 import ConfigurationView from './views/ConfigurationView.vue'
 import './style.css'
+
+// 顶部菜单切换地址时，在主窗口显示对应页面。
 const router = createRouter({
   history: createWebHashHistory(),
   routes: [
@@ -33,6 +36,11 @@ const router = createRouter({
       path: '/abnormal',
       component: AbnormalView,
       meta: { title: '异常事件', eyebrow: 'EVENT TRACEABILITY' },
+    },
+    {
+      path: '/camera-debug',
+      component: CameraDebugView,
+      meta: { title: '调试相机', eyebrow: 'CAMERA DEBUG' },
     },
     {
       path: '/machines',

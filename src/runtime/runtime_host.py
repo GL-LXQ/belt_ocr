@@ -14,6 +14,7 @@ from src.logging_config import summarize_log_reason
 from src.async_utils import run_blocking_operation
 from src.config_util import load_config
 from src.database import Database
+from src.debug.frequency_camera import FrequencyCameraDebug
 from src.exceptions import HardwareOwnershipError, OcrProcessError
 from src.runtime.hardware_lock import HardwareOwnershipLock
 from src.runtime.system_runtime import SystemRuntime
@@ -70,9 +71,13 @@ class RuntimeHost:
         Returns:
             None  # 监测尚未启动，未连接现场硬件
         """
-        # 保存配置读取和运行对象创建入口。
-        # 统一保存当前运行使用的配置目录，后续读取和传递都使用同一路径。
+        # 记住本次运行使用的配置目录。
         self.configuration_directory = configuration_directory.resolve()
+
+        # 为本次运行准备相机调试页的预览管理器。
+        self.camera_debug = FrequencyCameraDebug(self.configuration_directory)
+
+        # 记住启动正式监测时要使用的函数和显存监控器。
         self.machine_reader = machine_reader
         self.runtime_factory = runtime_factory
         self.configuration_loader = configuration_loader
@@ -317,19 +322,15 @@ class RuntimeHost:
         ) for row in rows]
 
     async def start(self) -> Result:
-        """在命令锁内启动监测，重复请求返回已有监测状态。
+        """开始正式监测。
 
         Args:
             无外部参数。
 
         Returns:
-            Result(
-                success=True,  # 已受理或已经启动
-                data={},  # 当前完整运行快照
-                message="",  # 说明
-            )
+            success 表示是否接受启动请求，data 是当前运行状态，message 是给页面的提示。
         """
-        # 在命令锁内检查是否允许启动。
+        # 等手头的设备操作结束后，再检查能否启动。
         async with self.command_lock:
             if self.closing or self.status == "stopping" or self.cleanup_failed:
                 return Result.error(
@@ -338,6 +339,10 @@ class RuntimeHost:
                 )
             if self.status in {"starting", "running"}:
                 return Result.ok(self.snapshot())
+
+            # 启动监测前，等调试页用完相机。
+            if self.camera_debug.preview is not None:
+                await run_blocking_operation(self.camera_debug.close_preview)
 
             # 设置启动状态，准备期间禁止修改机器和配置。
             self.status = "starting"
@@ -401,23 +406,23 @@ class RuntimeHost:
             return Result.ok(self.snapshot())
 
     async def run_mutation(self, operation: Callable[[], Result]) -> Result:
-        """串行执行机器或配置写入，并防止其他进程同时启动设备。
+        """在监测停止时保存机台或系统配置。
 
         Args:
-            operation: 已绑定参数的同步业务写入。
+            operation: 已经准备好数据的保存函数，直接调用即可写入。
 
         Returns:
-            Result(
-                success=True,  # 业务写入成功
-                data=None,  # 原业务结果数据
-                message="",  # 原业务提示
-            )
+            保存函数的结果。如果有监测占用设备，则返回失败原因。
         """
         async with self.command_lock:
             if self.is_active or self.closing:
                 return Result.error(
                     "监测启动、运行或停止清理中，请等待完全停止后再修改配置。",
                 )
+
+            # 保存机台或系统配置前，等本程序的调试预览关闭。
+            if self.camera_debug.preview is not None:
+                await run_blocking_operation(self.camera_debug.close_preview)
 
             # 请求断开也要等写入结束后才释放命令锁。
             result = await run_blocking_operation(self.perform_locked_mutation, operation)
@@ -978,17 +983,24 @@ class RuntimeHost:
                 )
 
     async def shutdown(self) -> None:
-        """停止监测并等待资源释放，然后结束全部 SSE 连接。
+        """在后台退出前结束相机操作和监测。
 
         Args:
             无外部参数。
 
         Returns:
-            None  # 正常清理完成后才允许服务进程退出
+            无返回值。监测收尾后会通知所有正在接收状态的页面。
         """
-        # 禁止新请求并停止监测。
+        # 通知本机后台即将退出。
         self.closing = True
         self.application_exit_requested.set()
+
+        # 等调试页完成正在进行的拍摄。
+        async with self.command_lock:
+            if self.camera_debug.preview is not None:
+                await run_blocking_operation(self.camera_debug.close_preview)
+
+        # 通知正式监测停止。
         await self.stop()
 
         # 等待后台清理完成，取消请求不提前结束等待。

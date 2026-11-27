@@ -199,9 +199,8 @@ async def test_missing_first_frame_releases_camera_and_reports_machine(adapter):
     assert adapter.capture_executor is None
 
 
-def test_open_uvc_camera_reports_placeholder(adapter, caplog):
-    """缺少真实取流时提示样机接入状态并直接阻断启动。"""
-    with pytest.raises(FrequencyCameraError, match="待样机到货后接入"):
+def test_open_uvc_camera_reports_missing_binding(adapter, monkeypatch):
+    """拔掉已绑定的相机后，启动错误中应能看到机台名和相机标识。"""
+    monkeypatch.setattr("src.camera.uvc.discover_uvc_devices", lambda: [])
+    with pytest.raises(FrequencyCameraError, match="测试机台.*usb-1.*设备未连接"):
         open_uvc_camera(adapter.machine, adapter.config)
-    assert adapter.machine.machine_name in caplog.text
-    assert "取流待样机到货后接入" in caplog.text

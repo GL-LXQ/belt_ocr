@@ -61,6 +61,7 @@ const navigation = [
   { path: '/realtime', label: '实时监测' },
   { path: '/history', label: '历史记录' },
   { path: '/abnormal', label: '异常事件' },
+  { path: '/camera-debug', label: '调试相机' },
   { path: '/machines', label: '机器管理' },
   { path: '/configuration', label: '系统配置' },
 ]
@@ -307,13 +308,13 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <ElContainer direction="vertical" class="app-shell">
-    <!-- 全站 48px 浅色单顶栏：左侧品牌与 6 页横向导航，右侧原样保留硬件与运行状态。 -->
     <header class="app-topbar">
       <div class="topbar-left">
         <RouterLink to="/" class="topbar-brand">
           <span class="topbar-brand-mark" aria-hidden="true"><span></span><span></span></span>
           <span class="topbar-brand-text">BELTVISION</span>
         </RouterLink>
+        <!-- 点击顶部菜单可以切换到调试相机等页面。 -->
         <nav class="topbar-nav" aria-label="主导航">
           <button
             v-for="item in navigation"
@@ -330,6 +331,7 @@ onBeforeUnmount(() => {
         </nav>
       </div>
 
+      <!-- 在顶栏右侧显示设备状态。 -->
       <div class="page-heading-status topbar-status">
         <GpuMemoryStatus
           :used-gb="gpuMemory.usedGb"
@@ -416,6 +418,7 @@ onBeforeUnmount(() => {
         </section>
         <RouterView v-else v-slot="{ Component }">
           <RouteViewport :route-key="route.path" :live="route.path === '/realtime'">
+            <!-- 切走时保留页面，调试页会在离开回调里关闭相机。 -->
             <KeepAlive><component :is="Component" /></KeepAlive>
           </RouteViewport>
         </RouterView>

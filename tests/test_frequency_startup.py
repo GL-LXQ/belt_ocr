@@ -110,15 +110,44 @@ async def test_stop_monitoring_releases_all_frequency_workers(startup_environmen
 
 
 @pytest.mark.asyncio
-async def test_default_camera_placeholder_blocks_monitoring(startup_environment, monkeypatch):
-    """模板齐全时，真实取流占位也会拦截监测启动。"""
+async def test_missing_bound_camera_blocks_monitoring(startup_environment, monkeypatch):
+    """即使识别模板齐全，找不到相机的机台也不能启动。"""
     runtime = startup_environment.runtime
     monkeypatch.setattr(runtime_module, "FrequencyAdapter", FrequencyAdapter)
 
-    with pytest.raises(FrequencyCameraError, match="机台1.*频率摄像头取流待样机到货后接入"):
+    monkeypatch.setattr("src.camera.uvc.discover_uvc_devices", lambda: [])
+    with pytest.raises(FrequencyCameraError, match="机台1.*usb-1.*设备未连接"):
         await runtime.start()
+
+    # 检查启动在连接其他设备前就停下了。
     startup_environment.capture_factory.assert_not_called()
     startup_environment.sdk_factory.assert_not_called()
     assert not runtime.accepting_signals
     assert runtime.shutdown_task.done()
+    assert all(machine.frequency_adapter.capture_executor is None for machine in runtime.machines.values())
+
+
+@pytest.mark.asyncio
+async def test_default_fixed_binding_releases_first_port_when_second_is_missing(startup_environment, monkeypatch):
+    """第二台相机缺席时，第一台已打开的相机也应关闭。"""
+    from src.camera import uvc
+
+    runtime = startup_environment.runtime
+    monkeypatch.setattr(runtime_module, "FrequencyAdapter", FrequencyAdapter)
+
+    # 只让系统查到第一台相机。
+    connected = uvc.UvcDevice("LRCP", "usb-1", 4, uvc.cv2.CAP_DSHOW)
+    monkeypatch.setattr(uvc, "discover_uvc_devices", lambda: [connected])
+    capture = SimpleNamespace(read=lambda: (True, make_image(0)), release=Mock())
+    factory = Mock(return_value=capture)
+    monkeypatch.setattr(uvc, "UvcCapture", factory)
+
+    # 启动失败的提示应点明缺少第二台相机。
+    with pytest.raises(FrequencyCameraError, match="机台2.*usb-2.*未连接"):
+        await runtime.start()
+
+    # 检查第一台相机只打开一次，也已正常关闭。
+    assert factory.call_args.args[0] is connected
+    factory.assert_called_once()
+    capture.release.assert_called_once()
     assert all(machine.frequency_adapter.capture_executor is None for machine in runtime.machines.values())

@@ -10,6 +10,10 @@ dependencies = [
     "pillow>=11,<13",
     "numpy>=1.26,<3",
     "opencv-contrib-python==4.10.0.84",
+    # 在 Windows 上读取摄像头的名称和系统编号。
+    "cv2-enumerate-cameras==1.4.0; sys_platform == 'win32'",
+    # 在 macOS 上查询摄像头的位置和支持的拍摄尺寸。
+    "pyobjc-framework-AVFoundation>=11,<14; sys_platform == 'darwin'",
     "paddlepaddle-gpu==3.3.0; sys_platform == 'win32'",
     "paddlepaddle==3.3.0; sys_platform == 'darwin'",
     "paddleocr>=3.7,<4",

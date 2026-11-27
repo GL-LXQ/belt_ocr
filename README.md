@@ -4,7 +4,7 @@
 
 BeltVision 是运行在工控机上的皮带文字识别与频率记录系统。
 
-现场每进行一轮皮带检测，系统自动拍摄皮带图片并识别文字。操作员可以按皮带文字跨月查到当时的检测时间、机台、频率和原图。Gates 508C 张力仪的 USB 摄像头取流和表屏识别暂留占位，待配 6 mm 镜头的摄像头到货后接入。发生执行故障时，系统记录故障原因。
+现场每进行一轮皮带检测，系统自动拍摄皮带图片并识别文字。操作员可以按皮带文字跨月查到当时的检测时间、机台、频率和原图。Gates 508C 张力仪通过 USB 摄像头采集表屏，数字识别待现场样本和模板就绪后接入。发生执行故障时，系统记录故障原因。
 
 一台工控机可以管理多台机器，每台机器各有海康相机序列号、Modbus DI 通道和频率摄像头标识。各台机器独立开始和结束，可以同时处理不同机器的采集、识别和保存。
 
@@ -24,8 +24,9 @@ npm.cmd --prefix desktop ci
 
 - 桌面程序会启动本机后端。开发版默认使用 [config/config.yaml](config/config.yaml)，安装版的应用配置目录需要已有 `config.yaml`。可通过环境变量 `BELTVISION_CONFIG_DIR` 指定含该文件的绝对目录。业务库和证据目录的相对路径以 YAML 所在目录为准，仓库配置分别为 `../database/beltvision.sqlite3` 和 `../evidence`。开发版日志在 `log/`，周期时序日志在 `runtime/cycle-timing.log`。
 - 现场先在 YAML 中核对海康 MVS SDK 路径、Modbus 串口和机器 ID 对应的 DI 通道，再在“机器管理”配置并启用机器，填写实际相机序列号、单机 ROI 和固定帧率。未配置 `modbus_baudrate` 时使用 `115200`，仍使用 `9600` 的 IO 模块需在 YAML 中明确填写。
-- 各机台的“频率相机”不可重复。频率相机画面默认配置为 640×480、10 FPS。可在机器管理的新增或编辑弹窗设置频率相机 ROI 和手动曝光，对应 API 字段为 `frequency_roi_x`、`frequency_roi_y`、`frequency_roi_width`、`frequency_roi_height` 和 `frequency_exposure`。新机台和旧库补列采用 YAML 中的 `frequency.default_roi` 和 `frequency.default_exposure`，默认 ROI 覆盖全幅。
-- `frequency.template_directory` 预留给张力仪实拍数字模板，每张只保留一个数字，按 `0.png` 至 `9.png` 命名，也支持 `.jpg`、`.jpeg`。目录相对路径以 YAML 所在目录为准，仓库配置为 `config/frequency_templates/`。监测启动会检查十个模板文件。模板齐全后，当前版本仍会在频率摄像头取流占位处拦截启动并提示等待硬件接入。在“系统配置 → 频率采集”可编辑有效频率范围、START 忽略时长、CLOSE 短尾窗、相机画面尺寸和帧率、默认 ROI 和曝光，以及数字模板目录。模板目录按填写的路径保存。
+- 在“调试相机 → 频率相机”刷新设备，复制固定绑定标识，再填入对应机台的“频率相机”。Windows 按物理 USB 端口绑定并核验 MJPG，macOS 按 AVFoundation 设备唯一 ID 绑定。macOS 由系统协商相机传输格式，驱动未开放曝光控制时页面会提示并继续出图。换口后请重新认机。正式取流默认以 640×480 采集，按 10 FPS 的软件节拍交付最新帧。可在机器管理的新增或编辑弹窗设置频率相机 ROI 和手动曝光，对应 API 字段为 `frequency_roi_x`、`frequency_roi_y`、`frequency_roi_width`、`frequency_roi_height` 和 `frequency_exposure`。新机台和旧库补列采用 YAML 中的 `frequency.default_roi` 和 `frequency.default_exposure`，默认 ROI 覆盖全幅。
+- 停止监测后可打开预览，按画面网格摆正表屏，框选或输入 ROI，参考清晰度、高光比例和曝光回读调整机位。调试和监测均核验首帧分辨率。Windows 驱动限幅或拒绝手动曝光时，预览继续显示画面、回读和提示，正式监测会拦截启动。单张截图和独立 20 FPS 连拍均按选区保存原始像素 PNG。清除 ROI 后保存全幅。样本位于配置目录的 `../camera_debug/frequency_samples/`。每次连拍单独建目录，最长 30 秒、最多 600 张，结束时写入 `parameters.json`。PNG 采用零压缩级别，1080p 全幅 600 张约占 3.5 GiB。离页、启动监测或保存机台与系统配置时，会自动停拍并释放相机。
+- `frequency.template_directory` 预留给张力仪实拍数字模板，每张只保留一个数字，按 `0.png` 至 `9.png` 命名，也支持 `.jpg`、`.jpeg`。目录相对路径以 YAML 所在目录为准，仓库配置为 `config/frequency_templates/`。监测启动会检查十个模板文件。模板齐全后逐台打开绑定的频率相机，设备缺失会拦截启动并释放已打开的相机。在“系统配置 → 频率采集”可编辑有效频率范围、START 忽略时长、CLOSE 短尾窗、相机画面尺寸和帧率、默认 ROI 和曝光，以及数字模板目录。模板目录按填写的路径保存。
 - 主库 `beltvision.sqlite3` 保存机台配置和异常事件。周期记录、文字索引和写入时的机台名称保存在主库同目录的 `cycles/YYYY-MM.sqlite3`。每月第一条记录自动建库，文件名和照片目录 `evidence/YYYY/MM/DD/<machine_id>/<cycle_id>/` 均按本地完成时间确定。
 - 升级前请先备份。若主库中含有旧版 `cycle_records` 或 `measurement_records` 表，启动时会提示重建新库。请在停机后将旧库及其旁文件完整备份并移开，再启动软件创建新库。访问文字索引版本不兼容的旧开发月库时，系统会指明月份并提示换用新库。旧记录保留在原文件中。现场配置里遗留的 `archive` 段会被忽略。
 - 在“异常事件”按机台、日期、处理状态或关键词筛选。首次或最近一次发生在所选日期内的记录都会显示，列表按最近发生时间倒序。可用周期号、相机或频率仪序列号、错误原文检索。详情显示现场参数和累计次数，关联日志会滚动到高亮的命中行。定位先按异常编号，再按完整周期号，同级匹配优先用详细日志。两个编号都未命中时，按最近发生时间前后 5 分钟定位。点击“一键复制排查信息”可将参数和日志一起转发给研发。桌面端的“打开相关日志”优先打开当日详细日志，详细日志缺失时打开摘要。

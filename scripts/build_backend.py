@@ -97,6 +97,11 @@ def build_backend() -> int:
         "--collect-submodules", "serial", "--exclude-module", "PySide6", "--exclude-module", "PyQt5",
         "--exclude-module", "PyQt6", "--exclude-module", "qfluentwidgets",
     ]
+
+    # Windows 安装包需要带上查询 USB 摄像头列表的库。
+    if sys.platform == "win32":
+        command.extend(["--collect-all", "cv2_enumerate_cameras"])
+
     if arguments.development_without_ocr:
         command.extend(["--exclude-module", "paddle", "--exclude-module", "paddleocr", "--exclude-module", "paddlex"])
     else:

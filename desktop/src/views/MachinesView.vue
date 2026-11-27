@@ -692,6 +692,7 @@ onActivated(() => {
           <ElInput
             id="machine-frequency_meter_serial"
             v-model="draft.frequency_meter_serial"
+            placeholder="从调试相机复制固定绑定标识"
             required
             maxlength="200"
             autocomplete="off"

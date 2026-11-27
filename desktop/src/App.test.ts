@@ -9,6 +9,7 @@ import RealtimeView from './views/RealtimeView.vue'
 import HistoryView from './views/HistoryView.vue'
 import AbnormalView from './views/AbnormalView.vue'
 import MachinesView from './views/MachinesView.vue'
+import CameraDebugView from './views/CameraDebugView.vue'
 import ConfigurationView from './views/ConfigurationView.vue'
 import OverviewView from './views/OverviewView.vue'
 import {
@@ -62,6 +63,11 @@ const routes = [
     path: '/abnormal',
     component: AbnormalView,
     meta: { title: '异常事件', eyebrow: 'EVENT TRACEABILITY' },
+  },
+  {
+    path: '/camera-debug',
+    component: CameraDebugView,
+    meta: { title: '调试相机', eyebrow: 'CAMERA DEBUG' },
   },
   {
     path: '/machines',
@@ -148,7 +154,7 @@ beforeEach(() => {
     throw new Error(`未配置原生命令：${command}`)
   })
 
-  // 为六个真实页面提供空列表，不访问硬件或业务数据。
+  // 给各页面的查询准备测试数据。
   fetchMock = vi.fn(async (input: string, options?: RequestInit) => {
     const url = new URL(input, 'http://127.0.0.1:8765')
     if (url.pathname === '/api/v1/system/gpu-memory') {
@@ -167,6 +173,12 @@ beforeEach(() => {
         page_size: Number(url.searchParams.get('page_size')),
         total: 0,
         total_pages: 1,
+      },
+      '/api/v1/camera-debug/devices': {
+        devices: [],
+        configured_size: [640, 480],
+        default_exposure: -6,
+        directory: '/samples',
       },
       '/api/v1/machines': { machines: [] },
       '/api/v1/abnormal-events/machines': { machine_ids: [] },

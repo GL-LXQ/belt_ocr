@@ -21,6 +21,9 @@ pytest-of-meiwe/
 # 现场证据图片
 /evidence/
 
+# 现场相机调试样本
+/camera_debug/
+
 # 本机封存的月份台账和证据图片
 /archive/
 

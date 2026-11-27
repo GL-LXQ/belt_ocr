@@ -38,6 +38,7 @@ from src.service.cycle_record_service import CycleRecordService
 from src.api.abnormal_event_routes import create_abnormal_event_router
 from src.api.machine_routes import create_machine_router
 from src.api.cycle_record_routes import create_cycle_record_router
+from src.api.camera_debug_routes import create_camera_debug_router
 from src.api.configuration_routes import create_configuration_router
 from src.api.evidence_routes import create_evidence_router
 from src.api.gpu_memory_routes import create_gpu_memory_router
@@ -382,7 +383,10 @@ def create_app(
         request.app.state.shutdown_requested.set()
         return make_response(Result.ok({"accepted": True}))
 
-    # 按业务领域登记普通 HTTP 接口。
+    # 让桌面调试页能从 /api/v1 访问相机接口。
+    application.include_router(create_camera_debug_router(), prefix="/api/v1")
+
+    # 注册机台、周期记录和异常事件接口。
     application.include_router(create_machine_router(), prefix="/api/v1")
     application.include_router(create_cycle_record_router(), prefix="/api/v1")
     application.include_router(create_abnormal_event_router(), prefix="/api/v1")

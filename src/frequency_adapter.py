@@ -5,10 +5,11 @@ import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Callable, NoReturn
+from typing import Callable
 import numpy as np
 
 from src.async_utils import run_in_thread_pool
+from src.camera.uvc import FrequencyCameraError, UvcCapture, open_bound_camera
 from src.config_util import AppConfig, MachineConfig
 from src.enums import EventType
 from src.frequency_vision import FrequencyFrameAnalysis, FrequencyVision
@@ -36,15 +37,28 @@ class FrequencyReading:
     image: np.ndarray | None = field(default=None, repr=False, compare=False)
 
 
-class FrequencyCameraError(RuntimeError):
-    """记录频率摄像头启动或取帧失败。"""
+def open_uvc_camera(machine: MachineConfig, config: AppConfig) -> UvcCapture:
+    """打开这台机器在正式监测时使用的频率相机。
 
+    Args:
+        machine: 机台资料，里面有相机的固定标识和曝光值。
+        config: 正式监测使用的画面宽高和每秒取图张数。
 
-def open_uvc_camera(machine: MachineConfig, config: AppConfig) -> NoReturn:
-    """记录取流占位状态并拦截监测启动。"""
-    message = "频率摄像头取流待样机到货后接入"
-    logger.warning("机台 %s（%s）%s", machine.machine_name, machine.machine_id, message)
-    raise FrequencyCameraError(message)
+    Returns:
+        调用 read() 可以取图，调用 release() 可以关闭相机。
+    """
+    # 使用与调试页相同的方式查找相机。
+    try:
+        return open_bound_camera(
+            machine.frequency_meter_serial,
+            config.camera_width,
+            config.camera_height,
+            int(machine.frequency_exposure),
+            config.camera_fps,
+        )
+    except (FrequencyCameraError, OSError) as error:
+        # 在启动错误中带上机台名和绑定标识。
+        raise FrequencyCameraError(f"机台 {machine.machine_name}（{machine.frequency_meter_serial}）：{error}") from error
 
 
 class FrequencyAdapter:
