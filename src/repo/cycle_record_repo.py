@@ -94,13 +94,23 @@ class CycleRecordRepo:
                 guard.execute("BEGIN IMMEDIATE")
                 if not month_path.is_file():
                     # 临时库完成建表并关闭 WAL 连接后，再发布到月份目录。
-                    with TemporaryDirectory(dir=self.month_directory) as staging:
+                    with TemporaryDirectory(dir=self.month_directory, ignore_cleanup_errors=True) as staging:
                         staged_path = Path(staging) / month_path.name
                         with closing(sqlite3.connect(staged_path)) as connection, connection:
                             connection.execute("PRAGMA journal_mode=WAL")
                             configure_sqlite_connection(connection)
                             self.initialize_schema(connection)
-                        staged_path.replace(month_path)
+
+                        # 发布时短暂占用可重试，其他文件错误直接上报。
+                        for retry_delay in (0.05, 0.05, None):
+                            try:
+                                staged_path.replace(month_path)
+                            except PermissionError:
+                                if retry_delay is None:
+                                    raise
+                                time.sleep(retry_delay)
+                            else:
+                                break
                     return month_path
 
         # 复用已有月库前检查版本，包括其他进程刚建好的月库。

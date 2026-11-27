@@ -1,11 +1,14 @@
 """验证月库边界、跨月历史查询和已移走照片的现场操作。"""
 
+import errno
+import os
 import shutil
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -243,6 +246,81 @@ def test_simultaneous_first_cycles_publish_one_complete_month(installation, monk
     assert not {"machine", "abnormal_events", "cycle_archive_state"} & read_table_names(month_path)
     with closing(sqlite3.connect(month_path)) as connection:
         assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+
+def test_first_cycle_retries_temporary_month_publish_lock(installation, monkeypatch):
+    database, _ = installation
+    repo = database.cycle_record_repo
+    replace_path = Path.replace
+    publish_attempts = []
+    sleep = Mock()
+
+    def replace_month(staged_path, month_path):
+        publish_attempts.append((staged_path, month_path))
+        assert not month_path.exists()
+        if len(publish_attempts) <= 2:
+            raise PermissionError("月库文件暂被占用")
+        return replace_path(staged_path, month_path)
+
+    monkeypatch.setattr(Path, "replace", replace_month)
+    monkeypatch.setattr(cycle_record_repo.time, "sleep", sleep)
+    record = write_cycle(database, "first", "2026-06-15T12:00:00+00:00")
+
+    assert len(publish_attempts) == 3 and len(set(publish_attempts)) == 1
+    assert [call.args[0] for call in sleep.call_args_list] == [0.05, 0.05]
+    assert repo.get_record(record.cycle_id)["cycle_id"] == record.cycle_id
+
+
+@pytest.mark.parametrize("error, attempt_count", [
+    (PermissionError("月库文件持续被占用"), 3),
+    (OSError(errno.ENOSPC, "磁盘空间不足"), 1),
+])
+def test_month_publish_reraises_after_bounded_retries(installation, monkeypatch, error, attempt_count):
+    database, _ = installation
+    repo = database.cycle_record_repo
+    replace_month = Mock(side_effect=error)
+    sleep = Mock()
+    monkeypatch.setattr(Path, "replace", replace_month)
+    monkeypatch.setattr(cycle_record_repo.time, "sleep", sleep)
+
+    with pytest.raises(type(error)) as raised:
+        repo.ensure_month_database("2026-06-15T12:00:00+00:00")
+
+    assert raised.value is error
+    assert replace_month.call_count == attempt_count
+    assert sleep.call_count == attempt_count - 1
+    assert list(repo.month_directory.iterdir()) == []
+
+
+def test_locked_staging_directory_does_not_block_first_record(installation, monkeypatch):
+    database, _ = installation
+    repo = database.cycle_record_repo
+    replace_path = Path.replace
+    locked_directories = []
+
+    def replace_month(staged_path, month_path):
+        published = replace_path(staged_path, month_path)
+        locked_directories.append(str(staged_path.parent))
+        return published
+
+    def deny_staging_cleanup(operation):
+        def remove(path, *args, **kwargs):
+            if path in locked_directories:
+                raise PermissionError("新月库已发布，临时目录仍被占用")
+            return operation(path, *args, **kwargs)
+
+        return remove
+
+    monkeypatch.setattr(Path, "replace", replace_month)
+    # 复现 Windows 同时拒绝 rmdir 和 unlink 的目录占用。
+    monkeypatch.setattr(os, "rmdir", deny_staging_cleanup(os.rmdir))
+    monkeypatch.setattr(os, "unlink", deny_staging_cleanup(os.unlink))
+    record = write_cycle(database, "first", "2026-06-15T12:00:00+00:00")
+
+    locked_directory, = map(Path, locked_directories)
+    assert locked_directory.is_dir() and list(locked_directory.iterdir()) == []
+    assert repo.list_month_databases() == [repo.month_directory / "2026-06.sqlite3"]
+    assert repo.get_record(record.cycle_id)["cycle_id"] == record.cycle_id
 
 
 def test_old_month_review_edit_and_missing_evidence(installation):

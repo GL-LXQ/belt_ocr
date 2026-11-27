@@ -37,6 +37,8 @@ from src.camera.hikrobot_sdk import CameraFrame
 from src.exceptions import (
     CommitIntegrityConflictError,
     EvidenceWriteError,
+    ImageEncodingError,
+    MonthSchemaError,
     MvsError,
     OCRProcessingError,
     OcrAbortedError,
@@ -2760,7 +2762,7 @@ class MachineRuntime:
                 evidence_frames,
                 frequency_image,
             )
-        except MvsError as error:
+        except (MvsError, ImageEncodingError) as error:
             # 保存证据图片编码错误。
             cycle.errors.append(str(error))
 
@@ -2802,7 +2804,7 @@ class MachineRuntime:
                 traceback_text=format_exception_traceback(error),
             )
             return
-        except (CommitIntegrityConflictError, sqlite3.Error) as error:
+        except (CommitIntegrityConflictError, MonthSchemaError, OSError, sqlite3.Error) as error:
             # 确定数据库保存失败的具体原因。
             failure_reason = (
                 "周期记录提交冲突"

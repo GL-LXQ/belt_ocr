@@ -1,21 +1,25 @@
 """验证新周期按现场开始日期保存证据目录，并将实际路径写入数据库。"""
 
 import asyncio
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import logging
+from pathlib import Path
 import time
 from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import numpy as np
 import pytest
 
 from src import evidence_storage
 from src.config_util import AppConfig, MachineConfig
 from src.database import Database, initialize_database_schema
-from src.enums import CycleState, FrequencyState, OCRState
-from src.exceptions import EvidenceWriteError
+from src.enums import CycleState, FrequencyState, OCRState, ProgressStage, ProgressStatus
+from src.exceptions import EvidenceWriteError, ImageEncodingError, MonthSchemaError
 from src.frequency_adapter import FrequencyAdapter
 from src.logging_config import RuntimeLogFormatter
 from src.models import Cycle, CycleFrame, FrequencyMeasurement, OCRResult
@@ -23,8 +27,10 @@ from src.repo import cycle_record_repo
 from src.repo.cycle_record_repo import CycleRecordRepo
 from src.runtime import machine_runtime as machine_runtime_module
 from src.runtime.machine_runtime import CycleContext, MachineRuntime
+from src.runtime.system_runtime import SystemRuntime
 from src.service.cycle_record_service import CycleRecordService
 from src.service.evidence_service import EvidenceService
+from test_ocr_failure_audit import ocr_environment
 
 
 @pytest.fixture
@@ -555,6 +561,100 @@ async def test_evidence_write_failure_does_not_log_success(
         record.levelno == logging.ERROR and "证据图片保存失败" in record.getMessage()
         for record in caplog.records
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure_stage", "error_type", "error_text"),
+    [
+        ("encoding", ImageEncodingError, "频率证据 JPEG 编码失败"),
+        ("publish", OSError, "月库发布失败"),
+        ("schema", MonthSchemaError, "结构已变更"),
+    ],
+)
+async def test_result_storage_failure_is_audited_once_by_cycle(
+    ocr_environment, onsite_clock, monkeypatch, failure_stage, error_type, error_text,
+):
+    """从实际保存入口验证证据回滚、进度和系统故障保护。"""
+    configuration, _, _ = ocr_environment
+    runtime = SystemRuntime(configuration, Mock())
+    notify_progress, notify_failure = Mock(), Mock()
+    onsite_clock.current = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    evidence_directory = configuration.evidence_directory / "2026/11/01/1/cycle-1"
+    evidence_directory.mkdir(parents=True)
+    existing_image = evidence_directory / "existing.jpg"
+    existing_image.write_bytes(b"existing")
+    month_path = runtime.database.cycle_record_repo.month_directory / "2026-11.sqlite3"
+
+    # 表屏编码、月库发布和版本校验各在真实故障位置触发。
+    if failure_stage == "encoding":
+        monkeypatch.setattr(evidence_storage.cv2, "imencode", Mock(return_value=(False, None)))
+    elif failure_stage == "publish":
+        publish_error = OSError(error_text)
+        replace_path = Path.replace
+
+        def fail_month_publish(staged_path, destination):
+            if destination == month_path:
+                assert (evidence_directory / evidence_storage.FREQUENCY_IMAGE_PATH).is_file()
+                raise publish_error
+            return replace_path(staged_path, destination)
+
+        monkeypatch.setattr(Path, "replace", fail_month_publish)
+    else:
+        month_path.parent.mkdir()
+        with closing(sqlite3.connect(month_path)) as connection, connection:
+            connection.execute("PRAGMA user_version = 2")
+
+    try:
+        await runtime.start(notify_cycle_progress=notify_progress, notify_system_failure=notify_failure)
+        machine = runtime.machines["1"]
+        monkeypatch.setattr(machine.camera, "encode_image", Mock(return_value=b"encoded-image"))
+        context = create_closed_cycle(machine, "cycle-1", "2026-10-31T14:59:58+00:00")
+        context.frequency_image = np.zeros((12, 20, 3), dtype=np.uint8)
+        await machine.try_finalize_cycle_result(context.cycle)
+        await asyncio.wait_for(context.result_storage_task, 5)
+        if context.failure_audit_task is not None:
+            await asyncio.wait_for(context.failure_audit_task, 5)
+
+        # 编码错误只结束本轮。入库错误保留首因并等待全线完成停机。
+        assert context.cycle.state is CycleState.FAILED
+        if failure_stage == "encoding":
+            assert runtime.failure is None and runtime.accepting_signals
+            notify_failure.assert_not_called()
+            next_context = create_closed_cycle(machine, "cycle-2", "2026-11-01T00:00:00+00:00")
+            await machine.try_finalize_cycle_result(next_context.cycle)
+            await asyncio.wait_for(next_context.result_storage_task, 5)
+            assert next_context.cycle.state is CycleState.COMMITTED
+        else:
+            assert isinstance(runtime.failure, error_type)
+            assert runtime.failure is machine.audited_system_error
+            assert error_text in str(runtime.failure)
+            assert runtime.shutdown_task is not None and not runtime.accepting_signals
+            await asyncio.wait_for(asyncio.shield(runtime.shutdown_task), 5)
+            notify_failure.assert_called_once()
+
+        # 现存证据保留，本轮新建图片和频率目录一并回滚。
+        assert list(evidence_directory.iterdir()) == [existing_image]
+        assert existing_image.read_bytes() == b"existing"
+        storage_progress = [
+            call.args[3]
+            for call in notify_progress.call_args_list
+            if call.args[:3] == ("1", "cycle-1", ProgressStage.EVIDENCE_STORAGE)
+        ]
+        assert storage_progress == [ProgressStatus.RUNNING, ProgressStatus.FAILED]
+
+        # 等待后台回调结束后读取主库，确认没有系统级或笼统的重复异常。
+        repository = runtime.database.abnormal_event_repo
+        event, = repository.list_events()
+        assert (event["machine_id"], event["cycle_id"]) == ("1", "cycle-1")
+        assert event["reason"] == ("证据图片编码失败" if failure_stage == "encoding" else "周期结果入库失败")
+        if failure_stage == "encoding":
+            assert error_text in event["detail"]
+        trace = repository.get_event(event["abnormal_event_id"])["traceback_text"]
+        assert "Traceback" in trace and error_type.__name__ in trace and error_text in trace
+        assert runtime.system_failure_audit_task is None
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio
