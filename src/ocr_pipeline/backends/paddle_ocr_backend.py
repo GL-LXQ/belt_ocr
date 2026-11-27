@@ -18,7 +18,7 @@ from src.debug.cycle_debug_collectors import (
 )
 from ..config import OCRConfig
 from ..group_orientation import determine_group_orientation
-from ..second_detection_box_merge import merge_second_detection_boxes
+from ..second_detection_box_merge import is_valid_detection_box, merge_second_detection_boxes
 from ..second_detection_image import prepare_second_detection_image
 from ..types import OCRLine, TextOrientationUnknownError
 
@@ -145,19 +145,24 @@ class PaddleOCRBackend:
         return data
 
     @staticmethod
-    def _ordered_polygon(polygon: Any) -> np.ndarray:
+    def _ordered_polygon(polygon: Any, *, skip_non_finite: bool = False) -> np.ndarray | None:
         """校验并转换四边形检测框。
 
         Args:
             polygon: PaddleOCR 返回的四边形顶点。
+            skip_non_finite: 二检是否跳过含非有限坐标的框。
 
         Returns:
-            np.ndarray  # 形状为 (4, 2) 的浮点坐标
+            形状为 (4, 2) 的浮点坐标，二检跳过非法坐标时返回 None。
         """
         array = np.asarray(polygon, dtype=np.float32)
-        if array.shape != (4, 2) or not np.isfinite(array).all():
+        if array.shape != (4, 2):
             raise RuntimeError("PaddleOCR 检测框格式错误")
-        return array
+        if np.isfinite(array).all():
+            return array
+        if skip_non_finite:
+            return None
+        raise RuntimeError("PaddleOCR 检测框格式错误")
 
     @staticmethod
     def _crop_polygon(image: np.ndarray, polygon: np.ndarray) -> np.ndarray | None:
@@ -239,7 +244,7 @@ class PaddleOCRBackend:
         detection_context: dict | None = None,
         timing: dict | None = None,
     ) -> list[list[np.ndarray]]:
-        """按现有补边和批大小检测图片，仅返回原始四边形。
+        """按现有补边和批大小检测图片，二检丢弃非有限坐标。
 
         Args:
             images: 已完成 ROI、过滤和增强的图片。
@@ -250,6 +255,8 @@ class PaddleOCRBackend:
         Returns:
             list[list[np.ndarray]]: 与输入图片一一对应的未排序四边形。
         """
+        pass_name = (detection_context or {}).get("pass_name", "first")
+
         # 在右侧和底部补齐本批图片，裁剪仍使用未补齐的原始增强图。
         target_height = max(image.shape[0] for image in images)
         target_width = max(image.shape[1] for image in images)
@@ -285,14 +292,15 @@ class PaddleOCRBackend:
                     f"输出 {len(detection_results)} 张"
                 )
 
-            # 校验模型返回的原始坐标，保留每张图片的全部检测框。
+            # 二检的非法坐标不交给合并和诊断回调。
             polygons_by_image = []
             for result in detection_results:
                 payload = self._payload_from_result(result)
-                polygons = [
-                    self._ordered_polygon(polygon)
-                    for polygon in payload.get("dt_polys", [])
-                ]
+                polygons = []
+                for polygon in payload.get("dt_polys", []):
+                    ordered_polygon = self._ordered_polygon(polygon, skip_non_finite=pass_name == "second")
+                    if ordered_polygon is not None:
+                        polygons.append(ordered_polygon)
                 polygons_by_image.append(polygons)
         except Exception as exception:
             if diagnostic_callback is not None:
@@ -307,7 +315,6 @@ class PaddleOCRBackend:
 
         # 记录模型调用耗时和第一次检测框解析完成的时刻。
         if timing is not None:
-            pass_name = (detection_context or {}).get("pass_name", "first")
             elapsed_field = f"{pass_name}_detection_elapsed_ms"
             timing[elapsed_field] = timing.get(elapsed_field, 0.0) + (
                 model_finished_at - started_at
@@ -583,15 +590,18 @@ class PaddleOCRBackend:
                     })
 
                 for box_index, polygon in enumerate(crop_polygons):
-                    # 在二检局部坐标中跳过无宽度的框。
+                    # 跳过非法坐标、重合顶点和无面积框，避免进入裁剪与诊断汇总。
+                    if not is_valid_detection_box(polygon):
+                        continue
                     left, top = map(float, polygon.min(axis=0))
                     right, bottom = map(float, polygon.max(axis=0))
                     width = right - left
-                    if width <= 0:
+                    height = bottom - top
+                    if width <= 0 or height <= 0:
                         continue
 
                     # 将超过高宽比门槛的框记为跳过。
-                    ratio = (bottom - top) / width
+                    ratio = height / width
                     if ratio > SECOND_DETECTION_MAX_HEIGHT_WIDTH_RATIO:
                         if skipped_boxes is not None:
                             skipped_boxes.append({

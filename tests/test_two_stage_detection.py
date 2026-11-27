@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 import pytest
 
+from src.debug.cycle_debug_collectors import build_worker_cycle_diagnostics
 from src.ocr_pipeline.backends.paddle_ocr_backend import PaddleOCRBackend
 from src.ocr_pipeline.config import OCRConfig
 from src.ocr_pipeline.second_detection_image import prepare_second_detection_image
@@ -241,6 +242,19 @@ def test_detection_failure_remains_model_failure(create_backend, failed_pass):
     )
 
 
+def test_first_pass_rejects_non_finite_coordinates(create_backend):
+    backend, detection, recognition, _ = create_backend()
+    polygons = create_direction_polygons()
+    polygons[0][0, 0] = np.nan
+    detection.predict.return_value = [{"dt_polys": polygons}]
+
+    with pytest.raises(RuntimeError, match="PaddleOCR 检测框格式错误"):
+        backend.predict_cycle([np.zeros((80, 600, 3), dtype=np.uint8)])
+
+    detection.predict.assert_called_once()
+    recognition.predict.assert_not_called()
+
+
 def test_cycle_direction_is_not_reused(create_backend):
     backend, detection, recognition, _ = create_backend()
     events = []
@@ -381,6 +395,47 @@ def test_second_pass_filters_by_local_axis_aligned_ratio_before_cropping(create_
     assert final["second_det_merged_box_count"] == 5
     assert final["skipped_boxes"] == [{"crop_index": 0, "polygon": tall.tolist(), "ratio": 1.55}]
     assert [box["line_index"] for box in final["final_boxes"]] == [0, 1, 2]
+
+
+@pytest.mark.parametrize("merge_enabled", [True, False])
+def test_second_pass_discards_degenerate_regions_before_cropping_and_diagnostics(
+    create_backend, monkeypatch, merge_enabled,
+):
+    backend, detection, recognition, _ = create_backend(second_det_box_merge={"enabled": merge_enabled})
+    valid = create_polygon(10, 30, 205, 235)
+    finite_polygons = [
+        valid,
+        create_polygon(32, 32, 205, 235),
+        create_polygon(34, 65, 300, 300),
+        create_polygon(68, 68, 215, 215),
+        create_polygon(70, 70, 215, 215),
+        np.array([[73, 209], [75, 211], [80, 216], [83, 219]], dtype=np.float32),
+        np.array([[89, 205], [112, 205], [112, 235], [112, 235]], dtype=np.float32),
+    ]
+    detection.predict.side_effect = [
+        [{"dt_polys": create_direction_polygons()}],
+        [{"dt_polys": [*finite_polygons, create_polygon(np.nan, 100), create_polygon(101, np.inf)]}],
+    ]
+    crop_polygon = Mock(wraps=backend._crop_polygon)
+    monkeypatch.setattr(backend, "_crop_polygon", crop_polygon)
+    image = np.zeros((80, 600, 3), dtype=np.uint8)
+    events = []
+
+    results = backend.predict_cycle([image], diagnostic_callback=events.append)
+
+    # 高宽比恰好为 1.5 的正常框仍进入裁剪和识别。
+    crop_polygon.assert_called_once()
+    np.testing.assert_array_equal(crop_polygon.call_args.args[1], valid)
+    assert len(recognition.predict.call_args.kwargs["input"]) == len(results[0]) == 1
+
+    # 诊断保留有限的原始框，汇总时只还原有效文字框。
+    merge = next(event for event in events if event["stage"] == "second_detection_box_merge")
+    assert len(merge["raw_polygons"]) == len(finite_polygons)
+    assert all(np.isfinite(polygon).all() for polygon in merge["raw_polygons"])
+    diagnostics = build_worker_cycle_diagnostics(["frame-1"], [(image, {})], events)
+    frame = diagnostics["per_frame_detection"]["frame-1"]
+    assert len(frame["second_boxes"]) == 1
+    assert frame["second_merge_sources"] == frame["second_skipped_boxes"] == []
 
 
 @pytest.mark.parametrize("merge_enabled", [True, False])

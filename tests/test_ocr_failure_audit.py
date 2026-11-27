@@ -3,6 +3,7 @@
 import asyncio
 import sqlite3
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -14,12 +15,14 @@ from src.api.abnormal_event_routes import create_abnormal_event_router
 from src.config_util import AppConfig
 from src.database import initialize_database_schema
 from src.enums import CycleState, OCRState
-from src.exceptions import OcrProcessError
+from src.exceptions import HardwareOwnershipError, OcrProcessError
 from src.models import Cycle
 from src.ocr_pipeline.ocr_worker_pool import OcrWorkerPool
 from src.repo.machine_repo import MachineRepo
+from src.result import Result
 from src.runtime import runtime_host as host_module
 from src.runtime import system_runtime as runtime_module
+from src.runtime.hardware_lock import HardwareOwnershipLock
 from src.runtime.machine_runtime import CycleContext
 from src.runtime.runtime_host import RuntimeHost
 from src.service.abnormal_event_service import AbnormalEventService
@@ -66,7 +69,6 @@ def ocr_environment(tmp_path, monkeypatch, idle_frequency_camera):
     monkeypatch.setattr(runtime_module, "TextRecognizer", create_recognizer)
     monkeypatch.setattr(runtime_module, "load_mvs_sdk", lambda *args: camera_sdk)
     monkeypatch.setattr(runtime_module, "ModbusClient", lambda **kwargs: modbus)
-    monkeypatch.setattr(host_module, "HardwareOwnershipLock", Mock)
     return configuration, camera_sdk, modbus
 
 
@@ -207,8 +209,99 @@ async def test_worker_fault_audit_failure_is_logged_without_retries(ocr_environm
     save_event.assert_called_once()
     assert "数据库不可写" in caplog.text
     assert runtime.failure is error
+    assert runtime.cleanup_diagnostics == ["数据库不可写"]
+    assert not runtime.cleanup_failed
     assert runtime.database.abnormal_event_repo.list_events() == []
     camera_sdk.close.assert_called_once()
+    runtime.hardware_lock.release.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_second_worker_failure_during_release_keeps_diagnostic_and_unlocks(ocr_environment, monkeypatch):
+    """两个 Worker 均已遇到故障，第二个识别任务在停机释放时才上报。"""
+    configuration, camera_sdk, _ = ocr_environment
+    ownership = HardwareOwnershipLock()
+    ownership.path = configuration.database_path.with_suffix(".hardware.lock")
+    runtime = runtime_module.SystemRuntime(configuration, ownership)
+    await runtime.start()
+
+    # 让第二个 Worker 先固定原始故障，延迟其识别任务返回。
+    first_worker, second_worker, _ = runtime.text_recognizer.workers
+    worker_failure_callback = second_worker.on_failure
+    queued_failures = []
+    monkeypatch.setattr(second_worker, "on_failure", queued_failures.append)
+    with second_worker.request("2", "cycle-late", 10):
+        second_worker._report_failure(OcrProcessError("第二个 Worker 推理失败"))
+
+    # 在关闭 OCR 时恢复迟到故障交付，沿用实际周期识别完成回调。
+    close_pool = runtime.text_recognizer.close_async
+    machine = runtime.machines["2"]
+    allow_late_result = asyncio.Event()
+
+    async def fail_late_recognition():
+        await allow_late_result.wait()
+        second_worker._raise_if_unavailable()
+
+    recognition = asyncio.create_task(fail_late_recognition())
+    recognition.add_done_callback(
+        lambda task: machine.handle_recognition_task_finished(task, "cycle-late")
+    )
+
+    async def close_after_late_failure():
+        assert runtime.releasing_resources
+        worker_failure_callback(queued_failures[0])
+        allow_late_result.set()
+        await asyncio.gather(recognition, return_exceptions=True)
+        runtime.handle_system_failure(first_worker.failure)
+        await close_pool()
+
+    monkeypatch.setattr(runtime.text_recognizer, "close_async", close_after_late_failure)
+    first_worker._report_failure(OcrProcessError("第一个 Worker 推理失败"))
+    await asyncio.wait_for(runtime.stop(), 5)
+
+    # 保留首因和附加诊断，设备锁可被另一实例重新获取。
+    assert runtime.failure is first_worker.failure
+    assert runtime.cleanup_diagnostics == [str(second_worker.failure)]
+    assert not runtime.cleanup_failed and ownership.file is None
+    assert [event["reason"] for event in runtime.database.abnormal_event_repo.list_events()] == [
+        str(first_worker.failure)
+    ]
+    camera_sdk.close.assert_called_once()
+    contender = HardwareOwnershipLock()
+    contender.path = ownership.path
+    with contender:
+        assert contender.file is not None
+
+
+@pytest.mark.asyncio
+async def test_drain_timeout_aborts_workers_before_resource_release(ocr_environment, monkeypatch):
+    """排空到期后先发出主动中止，再进入资源释放。"""
+    configuration, _, _ = ocr_environment
+    runtime = runtime_module.SystemRuntime(replace(configuration, shutdown_timeout_ms=1), Mock())
+    await runtime.start()
+
+    # 让排空一直等待到期限，记录中止信号发出时的释放状态。
+    drain_finished = asyncio.Event()
+    abort_phases = []
+    request_abort = runtime.text_recognizer.request_abort
+
+    async def wait_until_drain_timeout():
+        try:
+            await asyncio.Future()
+        finally:
+            drain_finished.set()
+
+    def record_abort():
+        abort_phases.append((drain_finished.is_set(), runtime.releasing_resources))
+        request_abort()
+
+    monkeypatch.setattr(runtime, "_drain_pending_work", wait_until_drain_timeout)
+    monkeypatch.setattr(runtime.text_recognizer, "request_abort", record_abort)
+    await asyncio.wait_for(runtime.stop(), 5)
+
+    assert abort_phases[0] == (True, False)
+    assert all(worker._abort.is_set() for worker in runtime.text_recognizer.workers)
+    assert runtime.failure is None and not runtime.cleanup_failed
 
 
 @pytest.mark.asyncio
@@ -229,16 +322,23 @@ async def test_unexpected_background_exit_still_stops_healthy_system(ocr_environ
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cleanup_failure", [False, True])
-async def test_host_keeps_failure_state_and_allows_restart_only_after_cleanup(ocr_environment, cleanup_failure):
+@pytest.mark.parametrize("cleanup_failure", [None, "ocr", "modbus", "database"])
+async def test_host_keeps_failure_state_and_allows_restart_only_after_cleanup(
+    ocr_environment, monkeypatch, cleanup_failure
+):
     """真实宿主线程完成故障停止，成功释放后允许人工再次启动。"""
-    configuration, camera_sdk, modbus = ocr_environment
+    configuration, _, modbus = ocr_environment
+    ownership = HardwareOwnershipLock()
+    ownership.path = configuration.database_path.with_suffix(".hardware.lock")
+    monkeypatch.setattr(host_module, "HardwareOwnershipLock", lambda: ownership)
     host = RuntimeHost(
         configuration.database_path.parent,
         lambda: {"machines": MachineRepo(configuration.database_path).list_all()},
         configuration_loader=lambda directory: configuration,
         gpu_memory_monitor=SimpleNamespace(start_sampling=Mock(), stop_sampling=Mock()),
     )
+    receive_failure = Mock(wraps=host.receive_system_failure)
+    monkeypatch.setattr(host, "receive_system_failure", receive_failure)
 
     # 等待后台运行线程完成启动，不触发真实采集。
     async def wait_for_running():
@@ -246,31 +346,60 @@ async def test_host_keeps_failure_state_and_allows_restart_only_after_cleanup(oc
             await asyncio.sleep(0.01)
         assert host.status == "running"
 
+    close_database = None
     try:
         assert (await host.start()).success
         await asyncio.wait_for(wait_for_running(), 5)
         runtime = host.runtime
         worker = runtime.text_recognizer.workers[0]
-        if cleanup_failure:
+        if cleanup_failure == "ocr":
             worker.cleanup_error = RuntimeError("模拟 OCR 资源回收失败")
+        elif cleanup_failure == "modbus":
+            modbus.disconnect.side_effect = RuntimeError("模拟串口关闭失败")
+        elif cleanup_failure == "database":
+            close_database = runtime.database.close
+            monkeypatch.setattr(
+                runtime.database, "close", Mock(side_effect=RuntimeError("模拟数据库关闭失败"))
+            )
 
         # Worker 故障触发后台停止，前端连接和历史异常版本继续保留。
         worker._report_failure(OcrProcessError("OCR 子进程异常退出，exitcode=1"))
         await asyncio.wait_for(asyncio.shield(host.task), 5)
+        cleanup_failed = cleanup_failure is not None
         assert host.status == "failed" and host.task is None
-        assert host.cleanup_failed is cleanup_failure
+        assert runtime.cleanup_failed is host.cleanup_failed is cleanup_failed
+        assert any(call.args[2] for call in receive_failure.call_args_list) is cleanup_failed
         assert host.snapshot()["abnormal_events_revision"] == 1
         assert not host.closing
 
-        # 资源清理失败禁止重启，成功则创建新的运行对象和 Worker 池。
+        # 清理结果决定设备锁、配置写入和重启权限。
+        contender = HardwareOwnershipLock()
+        contender.path = ownership.path
+        mutation = Mock(return_value=Result.ok())
+        assert (await host.run_mutation(mutation)).success is not cleanup_failed
+        if cleanup_failed:
+            assert host.retained_lock is ownership
+            with pytest.raises(HardwareOwnershipError):
+                contender.acquire()
+            mutation.assert_not_called()
+        else:
+            assert ownership.file is None
+            with contender:
+                mutation.assert_called_once()
+
         restarted = await host.start()
-        assert restarted.success is not cleanup_failure
-        if not cleanup_failure:
+        assert restarted.success is not cleanup_failed
+        if not cleanup_failed:
             await asyncio.wait_for(wait_for_running(), 5)
             assert host.runtime is not runtime
             assert host.failure == "" and host.abnormal_events_revision == 1
     finally:
         await host.stop()
+        if host.task is not None:
+            await asyncio.wait_for(asyncio.shield(host.task), 5)
+        if close_database is not None:
+            close_database()
+        ownership.release()
 
 
 @pytest.mark.asyncio

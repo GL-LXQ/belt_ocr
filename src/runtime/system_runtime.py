@@ -1225,19 +1225,23 @@ class SystemRuntime:
                 summarize_log_reason(audit_error),
             )
 
-    def handle_system_failure(self, error: Exception) -> None:
+    def handle_system_failure(self, error: Exception, *, cleanup_failure: bool = False) -> None:
         """登记系统首因和缺失的异常记录，关闭信号入口并安排资源释放。
 
         Args:
             error: 相机或后台任务抛出的异常。
+            cleanup_failure: 异常是否由资源回收步骤直接报告。
 
         Returns:
             返回示例：
                 None  # 首因和审计任务已登记，资源清理任务已安排
         """
-        # 忽略重复上报的原始故障，避免将其记为资源清理失败。
-        if error is self.failure:
+        # 首因重复上报时，仅在清理状态首次变化时继续通知。
+        if error is self.failure and (not cleanup_failure or self.cleanup_failed):
             return
+
+        if cleanup_failure:
+            self.cleanup_failed = True
 
         # 停止接收新的机器信号。
         self.accepting_signals = False
@@ -1279,12 +1283,8 @@ class SystemRuntime:
                 )
             else:
                 logger.error("系统发生故障，开始停止 error_type=%s，原因：%s", type(error).__name__, summarize_log_reason(error))
-        else:
+        elif error is not self.failure:
             self.cleanup_diagnostics.append(str(error))
-
-        # 资源释放期间的新异常保留清理失败状态。
-        if self.releasing_resources:
-            self.cleanup_failed = True
 
         # 通知界面当前系统故障。
         if self.notify_system_failure is not None:
@@ -1494,6 +1494,9 @@ class SystemRuntime:
                 logger.exception("退出周期失败")
             self.handle_system_failure(error)
 
+        # 排空结束后先中止 OCR，避免执行期限与停机期限同时触发。
+        self.text_recognizer.request_abort()
+
         # 停止接收事件并清除队列中的图片引用。
         self.releasing_resources = True
         for machine in self.machines.values():
@@ -1508,9 +1511,8 @@ class SystemRuntime:
             await self.text_recognizer.close_async()
         except Exception as error:
             logger.exception("OCR 资源回收失败")
-            self.cleanup_failed = True
             self.text_recognizer.detach_failed_operation(error)
-            self.handle_system_failure(error)
+            self.handle_system_failure(error, cleanup_failure=True)
 
         # 取消事件处理、频率读取和 IO 监听任务。
         for task in (*self.worker_tasks, *self.frequency_tasks):
@@ -1526,7 +1528,7 @@ class SystemRuntime:
                 await self.modbus_client.disconnect()
             except Exception as error:
                 logger.exception("关闭 Modbus 客户端失败")
-                self.handle_system_failure(error)
+                self.handle_system_failure(error, cleanup_failure=True)
 
         # 根据停止原因设置未完成周期的失败提示。
         if self.failure is not None:
@@ -1544,8 +1546,7 @@ class SystemRuntime:
         # 逐条登记机器资源释放过程中的异常。
         for result in release_results:
             if isinstance(result, Exception):
-                self.cleanup_failed = True
-                self.handle_system_failure(result)
+                self.handle_system_failure(result, cleanup_failure=True)
 
         # 关闭各台频率摄像头并回收采集线程。
         if self.config.frequency_mode != FrequencyMode.DISABLED:
@@ -1555,13 +1556,17 @@ class SystemRuntime:
             )
             for result in frequency_results:
                 if isinstance(result, Exception):
-                    self.cleanup_failed = True
-                    self.handle_system_failure(result)
+                    self.handle_system_failure(result, cleanup_failure=True)
 
         # 等待采集线程全部退出并关闭专用线程池。
         if self.capture_executor is not None:
-            await run_blocking_operation(self.capture_executor.shutdown, wait=True)
-            self.capture_executor = None
+            try:
+                await run_blocking_operation(self.capture_executor.shutdown, wait=True)
+            except Exception as error:
+                logger.exception("关闭采集线程池失败")
+                self.handle_system_failure(error, cleanup_failure=True)
+            else:
+                self.capture_executor = None
 
         # 关闭周期调试报告写入器，收尾异常不标记清理失败。
         if self.cycle_debug_writer is not None:
@@ -1601,8 +1606,7 @@ class SystemRuntime:
         except Exception as error:
             # 记录关闭相机驱动失败并登记故障。
             logger.exception("关闭相机驱动失败")
-            self.cleanup_failed = True
-            self.handle_system_failure(error)
+            self.handle_system_failure(error, cleanup_failure=True)
         finally:
             # 等待 SDK 关闭阶段的首次故障完成审计。
             if self.system_failure_audit_task is not None:
@@ -1614,7 +1618,7 @@ class SystemRuntime:
             except Exception as error:
                 # 记录关闭记录库失败并登记故障。
                 logger.exception("关闭本地记录库失败")
-                self.handle_system_failure(error)
+                self.handle_system_failure(error, cleanup_failure=True)
 
                 # 等待数据库关闭时首次出现的系统故障完成审计。
                 if self.system_failure_audit_task is not None:

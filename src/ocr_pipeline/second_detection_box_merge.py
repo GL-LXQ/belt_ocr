@@ -7,15 +7,49 @@ import numpy as np
 from .config import SecondDetectionBoxMergeConfig
 
 
-def calculate_reading_direction(polygon: np.ndarray) -> np.ndarray:
-    """选取近水平的两条对边，返回按边长加权的向右方向。"""
+def is_valid_detection_box(polygon: np.ndarray) -> bool:
+    """判断四边形是否坐标有限、无零长边且面积非零。
+
+    Args:
+        polygon: 第二次 DET 的四边形坐标。
+
+    Returns:
+        有效检测框返回 True。
+    """
+    # 跳过非法坐标和相邻顶点重合的框。
+    if not np.isfinite(polygon).all() or (polygon == np.roll(polygon, -1, axis=0)).all(axis=1).any():
+        return False
+
+    # 两条对角线的叉积等于两倍有向面积，可拦截斜向共线框。
+    points = polygon.astype(np.float64)
+    first_diagonal = points[2] - points[0]
+    second_diagonal = points[3] - points[1]
+    double_area = first_diagonal[0] * second_diagonal[1] - first_diagonal[1] * second_diagonal[0]
+    return bool(np.isfinite(double_area) and double_area != 0)
+
+
+def calculate_reading_direction(polygon: np.ndarray) -> np.ndarray | None:
+    """选取近水平的两条对边，计算按边长加权的向右方向。
+
+    Args:
+        polygon: 第二次 DET 的四边形坐标。
+
+    Returns:
+        阅读方向向量；退化框返回 None。
+    """
+    if not is_valid_detection_box(polygon):
+        return None
+
     # 将四条边统一指向右侧。
     points = polygon.astype(np.float64)
     edges = np.roll(points, -1, axis=0) - points
     edges[edges[:, 0] < 0] *= -1
 
-    # 比较两组对边与水平线的夹角。
-    horizontal_offsets = np.abs(edges[:, 1]) / np.linalg.norm(edges, axis=1)
+    # 比较两组对边与水平线的夹角，避免用不可归一化的边长做除法。
+    edge_lengths = np.linalg.norm(edges, axis=1)
+    if not np.isfinite(edge_lengths).all() or (edge_lengths <= 0).any():
+        return None
+    horizontal_offsets = np.abs(edges[:, 1]) / edge_lengths
     first_pair = horizontal_offsets[[0, 2]].mean()
     second_pair = horizontal_offsets[[1, 3]].mean()
     edge_indices = [0, 2] if first_pair <= second_pair else [1, 3]
@@ -38,8 +72,15 @@ def match_detection_fragments(
         匹配时返回按行排列的阅读方向和向下垂直方向；不匹配时返回 None。
     """
     # 按两框上下边长度合成统一阅读方向。
-    direction = calculate_reading_direction(first_polygon) + calculate_reading_direction(second_polygon)
-    direction /= np.linalg.norm(direction)
+    first_direction = calculate_reading_direction(first_polygon)
+    second_direction = calculate_reading_direction(second_polygon)
+    if first_direction is None or second_direction is None:
+        return None
+    direction = first_direction + second_direction
+    direction_length = np.linalg.norm(direction)
+    if not np.isfinite(direction_length) or direction_length <= 0:
+        return None
+    direction /= direction_length
     axes = np.array([direction, [-direction[1], direction[0]]])
 
     # 将两个框投影到同一坐标系。
@@ -47,6 +88,8 @@ def match_detection_fragments(
     lower_bounds = projected.min(axis=1)
     upper_bounds = projected.max(axis=1)
     sizes = upper_bounds - lower_bounds
+    if not np.isfinite(sizes).all() or (sizes <= 0).any():
+        return None
 
     # 用投影中心确定左右顺序。
     centers = (lower_bounds[:, 0] + upper_bounds[:, 0]) / 2

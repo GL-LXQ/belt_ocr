@@ -60,6 +60,38 @@ def test_narrow_single_character_does_not_turn_reading_axis(narrow_side, angle):
 
 
 @pytest.mark.parametrize(
+    "degenerate",
+    [
+        pytest.param(create_polygon(105, 120, 200, 200), id="zero-height"),
+        pytest.param(create_polygon(105, 105), id="zero-width"),
+        pytest.param([[105, 8], [110, 8], [120, 8], [125, 8]], id="horizontal-collinear"),
+        pytest.param([[104, 7], [112, 9], [120, 11], [128, 13]], id="tilted-collinear"),
+        pytest.param([[105, 0], [120, 0], [120, 20], [120, 20]], id="repeated-vertex"),
+        pytest.param([[105, 0], [120, 0], [np.nan, 20], [105, 20]], id="nan-coordinate"),
+        pytest.param([[105, 0], [120, 0], [np.inf, 20], [105, 20]], id="infinite-coordinate"),
+    ],
+)
+def test_degenerate_box_cannot_merge_with_a_valid_neighbor(degenerate):
+    polygons = [create_polygon(0, 100), np.asarray(degenerate, dtype=np.float32)]
+    sources = []
+    with np.errstate(divide="raise", invalid="raise"):
+        merged = merge_second_detection_boxes(polygons, SecondDetectionBoxMergeConfig(), sources)
+
+    assert sources == [[0], [1]]
+    assert all(actual is original for actual, original in zip(merged, polygons))
+
+
+def test_two_point_boxes_do_not_create_nonfinite_coordinates():
+    polygons = [create_polygon(0, 0, 0, 0), create_polygon(4, 4, 2, 2)]
+    sources = []
+    with np.errstate(divide="raise", invalid="raise"):
+        merged = merge_second_detection_boxes(polygons, SecondDetectionBoxMergeConfig(), sources)
+
+    assert sources == [[0], [1]]
+    np.testing.assert_array_equal(merged, polygons)
+
+
+@pytest.mark.parametrize(
     "right_left,right_top,expected_count",
     [(130, 0, 1), (130.01, 0, 2), (80, 0, 1), (79.99, 0, 2), (110, 11, 1), (110, 11.01, 2)],
 )

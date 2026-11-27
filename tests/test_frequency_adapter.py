@@ -5,7 +5,7 @@ import time
 from dataclasses import replace
 from threading import get_ident
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -183,6 +183,29 @@ async def test_camera_keeps_reading_while_idle_and_releases_on_disconnect(adapte
     event = adapter.publish_event.await_args.args[0]
     assert event.event_type == EventType.FREQUENCY_CAMERA_FAILED
     assert event.machine_id == adapter.machine.machine_id
+
+
+@pytest.mark.asyncio
+async def test_listener_release_failure_is_reported_again_on_shutdown(adapter):
+    """监听退出已回收线程时，正式停机仍取得摄像头释放错误。"""
+    release_error = OSError("释放频率相机失败")
+    capture = SimpleNamespace(
+        read=Mock(side_effect=[(True, make_image(17)), (False, None)]),
+        release=Mock(side_effect=release_error),
+    )
+    adapter.capture_factory = lambda machine, config: capture
+    adapter.read_failure_count = 1
+    await adapter.open(adapter.vision)
+
+    # 模拟断流关闭失败，然后由停机流程再次检查资源回收结果。
+    with pytest.raises(OSError) as listener_error:
+        await asyncio.wait_for(adapter.listen_measurements(), timeout=1)
+    assert adapter.capture_executor is None
+    with pytest.raises(OSError) as shutdown_error:
+        await adapter.close()
+
+    assert listener_error.value is shutdown_error.value is release_error
+    capture.release.assert_called_once()
 
 
 @pytest.mark.asyncio

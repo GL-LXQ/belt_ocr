@@ -90,6 +90,7 @@ class FrequencyAdapter:
         # 保存摄像头及最新画面状态。
         self.capture = None
         self.capture_executor: ThreadPoolExecutor | None = None
+        self._close_error: Exception | None = None
         self.vision: FrequencyVision | None = None
         self.latest_image: np.ndarray | None = None
         self.latest_analysis: FrequencyFrameAnalysis | None = None
@@ -175,6 +176,10 @@ class FrequencyAdapter:
 
     async def close(self) -> None:
         """在取帧线程内释放设备，然后回收线程。"""
+        # 启动或取帧流程关闭失败时，停机仍需收到同一清理异常。
+        if self._close_error is not None:
+            raise self._close_error
+
         # 相机未初始化或已经释放时直接返回。
         executor = self.capture_executor
         if executor is None:
@@ -183,15 +188,19 @@ class FrequencyAdapter:
 
         # 等待设备释放后关闭专用线程池。
         try:
-            if self.capture is not None:
-                await run_in_thread_pool(executor, self.capture.release)
-        finally:
-            executor.shutdown(wait=True)
-            self.capture_executor = None
-            self.capture = None
-            self.latest_image = None
-            self.latest_analysis = None
-            self.dark_since = None
+            try:
+                if self.capture is not None:
+                    await run_in_thread_pool(executor, self.capture.release)
+            finally:
+                executor.shutdown(wait=True)
+                self.capture_executor = None
+                self.capture = None
+                self.latest_image = None
+                self.latest_analysis = None
+                self.dark_since = None
+        except Exception as error:
+            self._close_error = error
+            raise
 
     async def listen_measurements(self) -> None:
         """持续取帧并发布测量事件，设备异常时只通知所属机台。"""
