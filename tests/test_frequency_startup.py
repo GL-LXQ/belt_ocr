@@ -1,6 +1,9 @@
 """验证实际监测入口加载模板、打开频率摄像头和回收资源。"""
 
 import asyncio
+import time
+from contextlib import suppress
+from dataclasses import replace
 from functools import partial
 from itertools import chain, repeat
 from threading import Event, Lock
@@ -11,13 +14,13 @@ import pytest
 
 from src.camera import uvc
 from src.database import initialize_database_schema
-from src.enums import CycleState, EventType, FrequencyMode, MachineOverallStatus
+from src.enums import CycleState, EventType, FrequencyMode, FrequencyState, MachineOverallStatus
 from src.frequency_adapter import FrequencyAdapter, FrequencyCameraError
 from src.models import RuntimeEvent
 from src.repo.machine_repo import MachineRepo
 from src.runtime import system_runtime as runtime_module
 from src.runtime.system_runtime import SystemRuntime
-from test_frequency_adapter import make_configuration, make_image
+from test_frequency_adapter import FrameVision, make_configuration, make_image
 from test_camera_connection_audit import FakeCameraSdk, FakeModbusClient, FakeOwnershipLock, FakeTextRecognizer
 
 
@@ -194,6 +197,60 @@ async def test_frequency_snapshot_is_sampled_only_for_mode_events(startup_enviro
         assert snapshot.call_count == len(sampled_events)
     finally:
         await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start_already_processed", [False, True])
+async def test_fifo_close_ignores_unowned_or_pending_baseline_wave(
+    startup_environment, monkeypatch, start_already_processed,
+):
+    """CLOSE 入队时尚无归属或仍未建立基准，不因队列之后的状态开尾窗。"""
+    runtime = startup_environment.runtime
+    if start_already_processed:
+        runtime.config = replace(runtime.config, start_ignore_ms=60000)
+    runtime.initialize_machines()
+    machine = runtime.machines["1"]
+    machine.initialized = True
+    machine.camera.sdk_camera = SimpleNamespace(closed=False, faulted=False, capture_lock=Lock())
+    capture_workflow = asyncio.create_task(asyncio.sleep(0))
+    monkeypatch.setattr(machine.camera, "start_capture", Mock(return_value=(None, capture_workflow)))
+    adapter = machine.frequency_adapter
+    adapter.online = True
+    adapter.vision = FrameVision()
+    close_image = make_image(255)
+    adapter.process_frame(close_image, time.monotonic())
+
+    # 用真实系统入口取快照并入队，在 CLOSE 处理前让 START 或基准事件改变频率状态。
+    worker = asyncio.create_task(machine.listen_events())
+    baseline_task = None
+    try:
+        await runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, "1"))
+        if start_already_processed:
+            await asyncio.wait_for(machine.queue.join(), 1)
+            cycle_id = machine.active_cycle_id
+            assert adapter.baseline_pending
+            baseline_task = machine.cycle_contexts[cycle_id].deadline_tasks[EventType.FREQUENCY_BASELINE]
+            await runtime.publish_event(RuntimeEvent(EventType.FREQUENCY_BASELINE, "1", cycle_id))
+        await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
+        adapter.process_frame(make_image(120), time.monotonic())
+        await asyncio.wait_for(machine.queue.join(), 1)
+
+        # 保留 CLOSE 快照，取消未到期的期初基准任务。
+        context, = machine.cycle_contexts.values()
+        assert machine.active_cycle_id is None
+        assert context.cycle.frequency_state is FrequencyState.FAILED
+        assert context.cycle.final_frequency is None
+        assert context.frequency_image is close_image
+        assert machine.frequency_tail_cycle_id is None
+        if baseline_task is not None:
+            assert baseline_task.cancelling()
+    finally:
+        worker.cancel()
+        try:
+            with suppress(asyncio.CancelledError):
+                await worker
+        finally:
+            await runtime.stop()
 
 
 @pytest.mark.asyncio

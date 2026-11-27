@@ -891,26 +891,34 @@ class MachineRuntime:
             self.freeze_frequency(cycle_context, interrupted=interrupted, snapshot=snapshot)
             return
 
-        # 使用信号到达时的表屏状态决定是否开启短尾窗。
-        measurement_pending = (
-            self.frequency_adapter.measurement_pending if snapshot is None else snapshot.measurement_pending
-        )
-        if cycle.frequency_state == FrequencyState.RUNNING and measurement_pending:
-            remaining_ms = self.config.close_tail_window_ms - (time.monotonic() - cycle.capture_stop_time) * 1000
-            self.frequency_tail_cycle_id = cycle.cycle_id
-
-            # CLOSE 排队超过尾窗时也先处理队列里按时到达的读数。
-            self.schedule_timeout(cycle, EventType.FREQUENCY_TAIL_TIMEOUT, max(0, remaining_ms))
+        if cycle.frequency_state != FrequencyState.RUNNING:
+            self.freeze_frequency(cycle_context, snapshot=snapshot)
             return
 
-        # 没抓到波浪也没收到过稳数时，用 CLOSE 画面尝试补一次读数。
-        if cycle.frequency_state == FrequencyState.RUNNING and not cycle.measurement_frequencies:
-            value_hz = self.frequency_adapter.detect_close_value(cycle.cycle_id, snapshot)
-            if value_hz is not None:
-                measurement = FrequencyMeasurement(cycle.cycle_id, cycle.frequency_meter_serial, value_hz)
-                cycle.measurement_frequencies.append(measurement)
-                frequency_image = self.frequency_adapter.latest_image if snapshot is None else snapshot.image
-                cycle_context.frequency_image = frequency_image
+        # 按 CLOSE 入队时的忽略状态结算，即使基准事件已在队列中处理。
+        snapshot = self.frequency_adapter.snapshot() if snapshot is None else snapshot
+        if snapshot.baseline_pending:
+            self.freeze_frequency(cycle_context, snapshot=snapshot, use_confirmed_reading=False)
+            return
+
+        # START 尚未处理时，CLOSE 快照可能仍属于上一轮。
+        if snapshot.cycle_id == cycle.cycle_id and not (snapshot.is_black or snapshot.waiting_for_old_wave):
+            # 没有稳数且未在测量时，先用 CLOSE 画面补一次读数。
+            if not snapshot.measurement_pending and not cycle.measurement_frequencies:
+                value_hz = self.frequency_adapter.detect_close_value(cycle.cycle_id, snapshot)
+                if value_hz is not None:
+                    measurement = FrequencyMeasurement(cycle.cycle_id, cycle.frequency_meter_serial, value_hz)
+                    cycle.measurement_frequencies.append(measurement)
+                    cycle_context.frequency_image = snapshot.image
+
+            # 正在测量或仍缺读数时，共用从停拍时刻起算的一次短尾窗。
+            if snapshot.measurement_pending or not cycle.measurement_frequencies:
+                self.frequency_tail_cycle_id = cycle.cycle_id
+                self.schedule_timeout(
+                    cycle, EventType.FREQUENCY_TAIL_TIMEOUT, self.config.close_tail_window_ms,
+                    start_time=cycle.capture_stop_time,
+                )
+                return
 
         self.freeze_frequency(cycle_context, snapshot=snapshot)
 
@@ -920,8 +928,19 @@ class MachineRuntime:
         *,
         interrupted: bool = False,
         snapshot: FrequencySnapshot | None = None,
+        use_confirmed_reading: bool = True,
     ) -> None:
-        """停止本轮认数，保留最后一条有效读数或缺频率快照。"""
+        """停止本轮认数，结算已确认频率或保留缺频率快照。
+
+        Args:
+            cycle_context: 本轮周期与资源。
+            interrupted: 周期是否因故障或停止而中断。
+            snapshot: 关闭或截断时的表屏快照。
+            use_confirmed_reading: 是否采纳最后一条已确认的读数。
+
+        Returns:
+            None，已更新本轮频率状态与证据截图。
+        """
         cycle = cycle_context.cycle
         if cycle.frequency_state == FrequencyState.SKIPPED:
             return
@@ -946,10 +965,11 @@ class MachineRuntime:
             return
 
         # 正常结算时采用最后一条有效读数及其确认帧。
-        if not interrupted and cycle.measurement_frequencies:
+        if not interrupted and use_confirmed_reading and cycle.measurement_frequencies:
             cycle.final_frequency = cycle.measurement_frequencies[-1]
             cycle.frequency_state = FrequencyState.SUCCESS
         else:
+            cycle.final_frequency = None
             cycle.frequency_state = FrequencyState.FAILED
             if not interrupted:
                 cycle.errors.append("FREQUENCY_NO_VALID_MEASUREMENT")
@@ -979,12 +999,22 @@ class MachineRuntime:
                 frequency_progress_status,
             )
 
-    async def finish_frequency_tail(self, snapshot: FrequencySnapshot | None = None) -> None:
-        """提前结束或超时结算上一轮频率短尾窗。"""
+    async def finish_frequency_tail(
+        self, snapshot: FrequencySnapshot | None = None, *, has_new_reading: bool = False,
+    ) -> None:
+        """以新稳数结束尾窗，或在超时与截断时按缺频率结算。
+
+        Args:
+            snapshot: 超时或截断事件入队时的表屏快照。
+            has_new_reading: 本次收尾是否由已登记的尾窗新稳数触发。
+
+        Returns:
+            None，已结束尾窗并检查周期汇合条件。
+        """
         if self.frequency_tail_cycle_id is None:
             return
         cycle_context = self.cycle_contexts[self.frequency_tail_cycle_id]
-        self.freeze_frequency(cycle_context, snapshot=snapshot)
+        self.freeze_frequency(cycle_context, snapshot=snapshot, use_confirmed_reading=has_new_reading)
         await self.try_finalize_cycle_result(cycle_context.cycle)
 
     async def process_event(self, event: RuntimeEvent) -> str | None:
@@ -2529,10 +2559,12 @@ class MachineRuntime:
             audit_task.add_done_callback(self.handle_background_audit_finished)
             return
 
-        # 超过尾窗截止时间的读数不归入已关闭周期。
+        # 尾窗按到达时间筛选已确认的读数。
         is_tail = self.frequency_tail_cycle_id == cycle.cycle_id
-        if is_tail and (event.received_monotonic - cycle.capture_stop_time) * 1000 > self.config.close_tail_window_ms:
-            return
+        if is_tail:
+            deadline = cycle.capture_stop_time + self.config.close_tail_window_ms / 1000
+            if event.received_monotonic > deadline:
+                return
 
         # 保存读数与该读数的确认帧。
         cycle.measurement_frequencies.append(measurement)
@@ -2540,7 +2572,7 @@ class MachineRuntime:
 
         # 短尾窗取得第一条新稳数时马上结算。
         if is_tail:
-            await self.finish_frequency_tail()
+            await self.finish_frequency_tail(has_new_reading=True)
 
     async def try_finalize_cycle_result(self, cycle: Cycle, event: RuntimeEvent | None = None) -> None:
         """检查本轮周期是否完成，条件满足后启动结果保存任务。
@@ -2865,13 +2897,16 @@ class MachineRuntime:
             cleanup_evidence_write(write_result)
             raise
 
-    def schedule_timeout(self, cycle: Cycle, event_type: EventType, timeout_ms: float) -> None:
+    def schedule_timeout(
+        self, cycle: Cycle, event_type: EventType, timeout_ms: float, *, start_time: float | None = None,
+    ) -> None:
         """为当前周期启动指定类型的超时任务。
 
         Args:
             cycle: 当前周期。
             event_type: 周期关闭或 OCR 超时事件类型。
             timeout_ms: 等待毫秒数。
+            start_time: 已知的计时起点，省略时从任务开始等待。
 
         Returns:
             返回示例：
@@ -2887,8 +2922,11 @@ class MachineRuntime:
                 返回示例：
                     None  # 超时事件已发送，或任务被提前取消
             """
-            # 等待配置的超时时间。
-            await asyncio.sleep(timeout_ms / 1000)
+            # 已到期也交回事件循环，让已入队的按时读数先处理。
+            remaining_seconds = timeout_ms / 1000
+            if start_time is not None:
+                remaining_seconds = max(0, start_time + remaining_seconds - time.monotonic())
+            await asyncio.sleep(remaining_seconds)
 
             # 发送带有原周期编号的超时事件。
             await self.publish_event(RuntimeEvent(event_type, cycle.machine_id, cycle.cycle_id))

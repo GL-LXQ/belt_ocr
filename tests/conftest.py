@@ -12,6 +12,7 @@ import pytest
 from src.camera import camera as camera_module
 from src.camera import hikrobot_sdk as sdk_module
 from src.camera.hikrobot_sdk import MvsCamera, MvsSdk, PIXEL_TYPE_MONO8
+from src.frequency_adapter import FrequencySnapshot
 from src.runtime import system_runtime as runtime_module
 
 
@@ -214,7 +215,7 @@ def idle_frequency_camera(monkeypatch):
         measurement_pending = False
 
         def __init__(self, machine, config, publish_event):
-            pass
+            self.active_cycle_id = None
 
         async def open(self, vision):
             pass
@@ -226,16 +227,19 @@ def idle_frequency_camera(monkeypatch):
             pass
 
         def snapshot(self):
-            return None
+            return FrequencySnapshot(
+                self.latest_image, None, self.is_black, self.measurement_pending, cycle_id=self.active_cycle_id
+            )
 
         def start_cycle(self, cycle_id, ignore_start, snapshot=None, *, discard_previous=False):
-            pass
+            self.active_cycle_id = cycle_id
 
         def capture_baseline(self, cycle_id, snapshot=None):
             pass
 
         def finish_cycle(self, cycle_id):
-            pass
+            if self.active_cycle_id == cycle_id:
+                self.active_cycle_id = None
 
         def detect_close_value(self, cycle_id, snapshot=None):
             return None

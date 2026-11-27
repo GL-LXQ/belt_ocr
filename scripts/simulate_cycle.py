@@ -23,7 +23,7 @@ from src.camera.hikrobot_sdk import (
 )
 from src.config_util import load_config
 from src.database import Database
-from src.frequency_adapter import FrequencyReading
+from src.frequency_adapter import FrequencyReading, FrequencySnapshot
 from src.enums import EventType, FrequencyMode, ProgressStage, ProgressStatus
 from src.runtime.machine_runtime import MachineRuntime
 from src.models import FrequencyMeasurement, RuntimeEvent
@@ -211,11 +211,23 @@ class InjectedFrequencySource:
     measurement_pending = False
     latest_image = None
 
+    def __init__(self) -> None:
+        self.active_cycle_id: str | None = None
+
+    def snapshot(self) -> FrequencySnapshot:
+        """标记当前读数所属周期，离线注入没有实拍表屏画面。"""
+        return FrequencySnapshot(
+            self.latest_image, None, self.is_black, self.measurement_pending, cycle_id=self.active_cycle_id
+        )
+
     def start_cycle(self, cycle_id: str, ignore_start: bool, snapshot=None, *, discard_previous: bool = False) -> None:
         """接受周期开始，等待脚本投递本轮读数。"""
+        self.active_cycle_id = cycle_id
 
     def finish_cycle(self, cycle_id: str) -> None:
         """接受周期结束。"""
+        if self.active_cycle_id == cycle_id:
+            self.active_cycle_id = None
 
     def detect_close_value(self, cycle_id: str, snapshot=None) -> None:
         """结束时没有可补读的表屏画面。"""

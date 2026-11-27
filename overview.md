@@ -34,7 +34,7 @@
    - 推理后端执行一检 DET、文字组投票判向（`group_orientation.py:determine_group_orientation`）、横向裁剪/180° 旋转/上下补 200 px 齐 32 倍（`second_detection_image.py`）、二检 DET、同行碎框合并（`second_detection_box_merge.py`）与高宽比过滤及 REC（`src/ocr_pipeline/ocr_engine.py:process_preprocessed_cycle` -> `src/ocr_pipeline/backends/paddle_ocr_backend.py:PaddleOCRBackend.predict_cycle`）。
    - 终选完成单行字符白名单清洗、单图横向重叠归列、全周期计票生成正式字与备用字，并判定 OCR 复核原因（`TextRecognizer.generate_final_text_and_images`）。
 3. **频率采集与结算**：
-   - `enabled` 为默认模式。启动校验 0～9 模板，周期内跟踪期初基准、测量波浪与连续一致读数，`CLOSE` 时按需进入短尾窗（默认最多 1200 ms），最终保留有效读数或收尾截图（`src/frequency_adapter.py`、`src/frequency_vision.py`、`MachineRuntime.begin_onsite_close` / `finish_frequency_tail`）。
+   - `enabled` 为默认模式。启动校验 0～9 模板，周期内跟踪期初基准、测量波浪与连续一致读数。正常 `CLOSE` 依据入队快照结算，正在测量或当场补读后仍无读数时可进入从停拍起算的短尾窗（默认最多 1200 ms）。尾窗超时或截断且无新稳数时转缺频率复核，保留收尾截图和历史测量明细（`src/frequency_adapter.py`、`src/frequency_vision.py`、`MachineRuntime.begin_onsite_close` / `finish_frequency_tail`）。
    - `capture_only` 共用正式 UVC 校验和设备故障处理，仅保留 `CLOSE` 到达时的表屏 ROI。`disabled` 跳过模板、频率设备、快照及频率进度。两档均跳过基准和短尾窗，沿用 `缺少频率` 复核规则。
 4. **证据保存与周期落库**：
    - 停拍、OCR 完成且频率收尾后，汇总复核原因并选择留存图片（`MachineRuntime.try_finalize_cycle_result`）。

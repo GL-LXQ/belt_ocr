@@ -45,7 +45,7 @@ def make_machine(tmp_path, *, machine_id="machine-1", **overrides):
 
     # 模拟系统路由给现场信号附加的实时表屏快照。
     async def publish_event(event):
-        if event.event_type == EventType.FREQUENCY_BASELINE:
+        if event.event_type in {EventType.FREQUENCY_BASELINE, EventType.FREQUENCY_TAIL_TIMEOUT}:
             event = replace(event, payload=adapter.snapshot())
         await posted_events.put(event)
 
@@ -104,13 +104,20 @@ async def get_record(machine, context):
 
 
 @pytest.mark.asyncio
-async def test_close_waits_for_stable_reading_with_ocr_already_complete(tmp_path):
+@pytest.mark.parametrize(
+    ("has_previous", "wave_after_close"),
+    [(True, False), (False, False), (False, True)],
+)
+async def test_close_waits_for_stable_reading_with_ocr_already_complete(tmp_path, has_previous, wave_after_close):
     """CLOSE 立刻停拍，途中 OCR 完成也要等确认帧，随后提前结算。"""
     machine, _ = make_machine(tmp_path)
     await send_images(machine, 100)
     await send_signal(machine, EventType.MACHINE_STARTED)
     cycle = machine.active_cycle
-    await send_images(machine, 255, 255, 120)
+    if has_previous:
+        await send_images(machine, 255, 255, 110, 110)
+    if not wave_after_close:
+        await send_images(machine, 255, 255, 120)
 
     # 准备好文字结果，验证频率尾窗仍阻止正式保存。
     context = complete_ocr(machine, cycle)
@@ -121,11 +128,19 @@ async def test_close_waits_for_stable_reading_with_ocr_already_complete(tmp_path
     assert context.result_storage_task is None
     assert machine.frequency_tail_cycle_id == cycle.cycle_id
 
+    # CLOSE 后才出现的波浪也在同一个短尾窗内等待稳数。
+    if wave_after_close:
+        timeout_task = context.deadline_tasks[EventType.FREQUENCY_TAIL_TIMEOUT]
+        await send_images(machine, 255, 255, 120)
+        assert context.deadline_tasks[EventType.FREQUENCY_TAIL_TIMEOUT] is timeout_task
+        assert context.result_storage_task is None
+
     # 下一帧确认数字，直接保存本轮及对应 JPEG。
     await send_images(machine, 120)
     record = await get_record(machine, context)
     assert cycle.frequency_state == FrequencyState.SUCCESS
     assert record.final_frequency_hz == 12
+    assert [reading["value_hz"] for reading in record.measurement_frequencies] == ([11, 12] if has_previous else [12])
     assert record.frequency_image_path == FREQUENCY_IMAGE_PATH
     saved_image = cv2.imread(str(record.evidence_directory / FREQUENCY_IMAGE_PATH))
     assert np.all(saved_image == 120)
@@ -133,10 +148,10 @@ async def test_close_waits_for_stable_reading_with_ocr_already_complete(tmp_path
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("trigger", ["new_start", "timeout", "stop", "io"])
+@pytest.mark.parametrize("trigger", ["new_start", "timeout", "stop", "io", "release"])
 @pytest.mark.parametrize("has_previous", [True, False])
-async def test_tail_cutoff_keeps_previous_confirmed_reading_or_requires_review(tmp_path, trigger, has_previous):
-    """超时、START、停机及 IO 中断截断尾窗，保留重拨前最后一条稳数。"""
+async def test_tail_cutoff_requires_review_and_preserves_reading_history(tmp_path, trigger, has_previous):
+    """尾窗截断后转人工复核，旧稳数只留在明细。"""
     machine, posted_events = make_machine(tmp_path, close_tail_window_ms=30 if trigger == "timeout" else 1200)
     await send_images(machine, 100)
     await send_signal(machine, EventType.MACHINE_STARTED)
@@ -148,24 +163,41 @@ async def test_tail_cutoff_keeps_previous_confirmed_reading_or_requires_review(t
     # 模拟重拨出数尚不稳定时关闭，再触发一种截断事件。
     context = complete_ocr(machine, cycle)
     await send_signal(machine, EventType.MACHINE_CLOSED)
-    if trigger == "timeout":
-        await machine.process_event(await asyncio.wait_for(posted_events.get(), timeout=1))
-    else:
-        event_type = {
-            "new_start": EventType.MACHINE_STARTED,
-            "stop": EventType.SHUTDOWN,
-            "io": EventType.IO_INTERRUPTED,
-        }[trigger]
-        await send_signal(machine, event_type)
+    assert machine.frequency_tail_cycle_id == cycle.cycle_id
+    await send_images(machine, 125)
 
-    # 核对回退读数、复核状态及证据时刻。
-    record = await get_record(machine, context)
+    # 保存截断信号到达时的截图。直接释放资源时使用当时最新画面。
+    if trigger == "release":
+        await machine.release_resources("测试结束")
+        machine.on_system_failure.assert_not_called()
+        record = machine.database.write_cycle_record.call_args.args[0]
+    else:
+        if trigger == "timeout":
+            cutoff = await asyncio.wait_for(posted_events.get(), timeout=1)
+            assert cutoff.event_type == EventType.FREQUENCY_TAIL_TIMEOUT
+        else:
+            cutoff = RuntimeEvent(
+                {
+                    "new_start": EventType.MACHINE_STARTED,
+                    "stop": EventType.SHUTDOWN,
+                    "io": EventType.IO_INTERRUPTED,
+                }[trigger],
+                cycle.machine_id,
+                payload=machine.frequency_adapter.snapshot(),
+            )
+        await send_images(machine, 126)
+        await machine.process_event(cutoff)
+        record = await get_record(machine, context)
+
     assert machine.frequency_tail_cycle_id is None
-    assert record.final_frequency_hz == (11 if has_previous else None)
-    assert record.needs_review is not has_previous
-    assert record.review_reason == (None if has_previous else "缺少频率")
+    assert cycle.frequency_state == FrequencyState.FAILED
+    assert cycle.final_frequency is None
+    assert "FREQUENCY_NO_VALID_MEASUREMENT" in cycle.errors
+    assert record.final_frequency_hz is None
+    assert [reading["value_hz"] for reading in record.measurement_frequencies] == ([11] if has_previous else [])
+    assert record.needs_review and record.review_reason == "缺少频率"
     image = cv2.imread(str(record.evidence_directory / FREQUENCY_IMAGE_PATH))
-    assert np.all(image == (110 if has_previous else 120))
+    assert np.all(image == 125)
     if trigger != "new_start":
         return
 
@@ -181,8 +213,8 @@ async def test_tail_cutoff_keeps_previous_confirmed_reading_or_requires_review(t
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("close_marker", "expected"), [(130, 13), (120, None), (254, None)])
 async def test_close_without_wave_only_accepts_value_different_from_timed_baseline(tmp_path, close_marker, expected):
-    """无波浪时只识别 CLOSE 当下的画面，并与忽略窗结束时的基准比较。"""
-    machine, posted_events = make_machine(tmp_path, start_ignore_ms=10)
+    """优先比较 CLOSE 当下的画面和期初基准，补读失败时等待新测量。"""
+    machine, posted_events = make_machine(tmp_path, start_ignore_ms=10, close_tail_window_ms=30)
     await send_images(machine, 100)
     await send_signal(machine, EventType.MACHINE_STARTED)
     cycle = machine.active_cycle
@@ -193,7 +225,7 @@ async def test_close_without_wave_only_accepts_value_different_from_timed_baseli
     await send_images(machine, 142)
     await machine.process_event(baseline)
 
-    # CLOSE 进入队列后出现的画面不可替换收尾快照。
+    # CLOSE 进入队列后的画面不能用于补读。
     context = complete_ocr(machine, cycle)
     await send_images(machine, close_marker)
     close_event = RuntimeEvent(
@@ -201,31 +233,108 @@ async def test_close_without_wave_only_accepts_value_different_from_timed_baseli
     )
     await send_images(machine, 155)
     await machine.process_event(close_event)
+    if expected is None:
+        assert machine.frequency_tail_cycle_id == cycle.cycle_id
+        await send_images(machine, 155, 155)
+        assert context.result_storage_task is None
+        cutoff = await asyncio.wait_for(posted_events.get(), timeout=1)
+        assert cutoff.event_type == EventType.FREQUENCY_TAIL_TIMEOUT
+        await machine.process_event(cutoff)
+
     record = await get_record(machine, context)
     assert record.final_frequency_hz == expected
     assert record.needs_review is (expected is None)
     assert machine.frequency_tail_cycle_id is None
     image = cv2.imread(str(record.evidence_directory / FREQUENCY_IMAGE_PATH))
-    assert np.all(image == close_marker)
+    assert np.all(image == (close_marker if expected is not None else 155))
 
 
 @pytest.mark.asyncio
-async def test_close_before_confirming_frame_uses_wave_state_at_signal_time(tmp_path):
-    """FIFO 积压时按 CLOSE 当时状态留尾窗，可消费随后的确认读数。"""
+async def test_close_during_start_ignore_state_skips_tail(tmp_path):
+    """即使稍后处理基准事件，也按 CLOSE 收到时的忽略状态结算。"""
+    machine, posted_events = make_machine(tmp_path, start_ignore_ms=10)
+    await send_images(machine, 100)
+    await send_signal(machine, EventType.MACHINE_STARTED)
+    cycle = machine.active_cycle
+    await send_images(machine, 255, 255)
+
+    # 基准任务已投递，表屏捕获 CLOSE 快照时机台尚未应用基准。
+    baseline = await asyncio.wait_for(posted_events.get(), timeout=1)
+    close_event = RuntimeEvent(
+        EventType.MACHINE_CLOSED, cycle.machine_id, payload=machine.frequency_adapter.snapshot()
+    )
+    await machine.process_event(baseline)
+    context = complete_ocr(machine, cycle)
+    await machine.process_event(close_event)
+
+    assert machine.frequency_tail_cycle_id is None
+    assert EventType.FREQUENCY_TAIL_TIMEOUT not in context.deadline_tasks
+    record = await get_record(machine, context)
+    assert record.final_frequency_hz is None and record.review_reason == "缺少频率"
+
+
+@pytest.mark.asyncio
+async def test_queued_close_without_current_cycle_snapshot_skips_tail(tmp_path):
+    """START 尚未处理时，随后收到的 CLOSE 无法取得本轮表屏状态。"""
+    machine, _ = make_machine(tmp_path)
+    await send_images(machine, 100)
+    machine_id = machine.machine_config.machine_id
+    start_event = RuntimeEvent(EventType.MACHINE_STARTED, machine_id, payload=machine.frequency_adapter.snapshot())
+    await send_images(machine, 130)
+    close_event = RuntimeEvent(EventType.MACHINE_CLOSED, machine_id, payload=machine.frequency_adapter.snapshot())
+
+    await machine.process_event(start_event)
+    context = complete_ocr(machine, machine.active_cycle)
+    await machine.process_event(close_event)
+    assert machine.frequency_tail_cycle_id is None
+    record = await get_record(machine, context)
+    assert record.final_frequency_hz is None and record.review_reason == "缺少频率"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra_waves", [(), (255,)])
+async def test_tail_accepts_reading_from_baseline_wave(tmp_path, extra_waves):
+    """期初波浪已进入正式测量，CLOSE 后按时确认稳数即可结算。"""
+    machine, _ = make_machine(tmp_path)
+    await send_images(machine, 255)
+    await send_signal(machine, EventType.MACHINE_STARTED)
+    cycle = machine.active_cycle
+    await send_images(machine, *extra_waves, 120)
+    context = complete_ocr(machine, cycle)
+    await send_signal(machine, EventType.MACHINE_CLOSED)
+    assert machine.frequency_tail_cycle_id == cycle.cycle_id
+    assert context.result_storage_task is None
+
+    await send_images(machine, 120)
+    assert machine.frequency_tail_cycle_id is None
+    record = await get_record(machine, context)
+    assert record.final_frequency_hz == 12
+    assert [reading["value_hz"] for reading in record.measurement_frequencies] == [12]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("measurement_pending", [True, False])
+async def test_close_before_confirming_frame_uses_wave_state_at_signal_time(tmp_path, measurement_pending):
+    """FIFO 积压时按 CLOSE 当时状态留尾窗，接收随后到达的正式稳数。"""
     machine, _ = make_machine(tmp_path)
     await send_images(machine, 100)
     await send_signal(machine, EventType.MACHINE_STARTED)
     cycle = machine.active_cycle
-    await send_images(machine, 255, 255, 120)
+    if measurement_pending:
+        await send_images(machine, 255, 255, 120)
 
     # 先收到 CLOSE，机器处理前采到了完整的稳数。
     close_event = RuntimeEvent(
         EventType.MACHINE_CLOSED, cycle.machine_id, payload=machine.frequency_adapter.snapshot()
     )
+    if not measurement_pending:
+        await send_images(machine, 255, 255, 120)
     reading = machine.frequency_adapter.process_frame(make_image(120), time.monotonic())
     context = complete_ocr(machine, cycle)
     await machine.process_event(close_event)
     assert cycle.frequency_state == FrequencyState.RUNNING
+    assert cycle.capture_stop_time == close_event.received_monotonic
+    machine.camera.inform_capture_workflow_stop.assert_awaited_once()
     await machine.process_event(reading)
     assert (await get_record(machine, context)).final_frequency_hz == 12
 
@@ -247,9 +356,13 @@ async def test_same_value_across_cycles_and_remeasurement_are_new_results(tmp_pa
 
         # 不开尾窗，使用本轮最后一条有效读数。
         context = complete_ocr(machine, cycle)
+        await send_images(machine, 160)
         await send_signal(machine, EventType.MACHINE_CLOSED)
+        assert machine.frequency_tail_cycle_id is None
         record = await get_record(machine, context)
         assert record.final_frequency_hz == (12.7 if cycle_number else 12)
+        image = cv2.imread(str(record.evidence_directory / FREQUENCY_IMAGE_PATH))
+        assert np.all(image == (127 if cycle_number else 120))
 
 
 @pytest.mark.asyncio
@@ -278,8 +391,13 @@ async def test_black_screen_rejects_start_and_recovers_after_reset(tmp_path):
     cycle = machine.active_cycle
     assert cycle is not None
     adapter.process_frame(make_image(0), time.monotonic() - adapter.black_screen_seconds)
+    close_event = RuntimeEvent(
+        EventType.MACHINE_CLOSED, cycle.machine_id, payload=adapter.snapshot()
+    )
+    await send_images(machine, 140)
     context = complete_ocr(machine, cycle)
-    await send_signal(machine, EventType.MACHINE_CLOSED)
+    await machine.process_event(close_event)
+    assert machine.frequency_tail_cycle_id is None
     record = await get_record(machine, context)
     assert record.needs_review and record.review_reason == "缺少频率"
     image = cv2.imread(str(record.evidence_directory / FREQUENCY_IMAGE_PATH))
@@ -362,17 +480,20 @@ async def test_camera_disconnect_faults_only_its_machine_and_aborts_its_cycle(tm
 @pytest.mark.parametrize(("close_marker", "expected"), [(120, None), (130, 13)])
 async def test_old_wave_sets_new_baseline_for_close_fallback(tmp_path, close_marker, expected):
     """截断尾窗后，旧波浪的稳数只用作新周期基准。"""
-    machine, _ = make_machine(tmp_path)
+    machine, posted_events = make_machine(tmp_path, close_tail_window_ms=30)
     await send_images(machine, 100)
     await send_signal(machine, EventType.MACHINE_STARTED)
     old_context = complete_ocr(machine, machine.active_cycle)
-    await send_images(machine, 255, 255)
     await send_signal(machine, EventType.MACHINE_CLOSED)
+    assert machine.frequency_tail_cycle_id == old_context.cycle.cycle_id
+    await send_images(machine, 255, 255)
 
-    # 新 START 发生在同一段旧波浪中。
+    # CLOSE 后才出现的旧波浪仍在显示，此时受理新 START。
     await send_signal(machine, EventType.MACHINE_STARTED)
     new_cycle = machine.active_cycle
-    assert (await get_record(machine, old_context)).needs_review
+    assert machine.frequency_adapter.waiting_for_old_wave
+    old_record = await get_record(machine, old_context)
+    assert old_record.final_frequency_hz is None and old_record.review_reason == "缺少频率"
     await send_images(machine, 255, 255, 120, 254, 120)
     assert machine.frequency_adapter.baseline_value is None
 
@@ -380,14 +501,47 @@ async def test_old_wave_sets_new_baseline_for_close_fallback(tmp_path, close_mar
     await send_images(machine, 120)
     assert new_cycle.measurement_frequencies == []
     assert machine.frequency_adapter.baseline_value == 12
+    assert not machine.frequency_adapter.waiting_for_old_wave
 
     # CLOSE 可以补记相对基准变化的读数。
     context = complete_ocr(machine, new_cycle)
     await send_images(machine, close_marker)
     await send_signal(machine, EventType.MACHINE_CLOSED)
+    if expected is None:
+        assert machine.frequency_tail_cycle_id == new_cycle.cycle_id
+        cutoff = await asyncio.wait_for(posted_events.get(), timeout=1)
+        assert cutoff.event_type == EventType.FREQUENCY_TAIL_TIMEOUT
+        await machine.process_event(cutoff)
     record = await get_record(machine, context)
     assert record.final_frequency_hz == expected
     assert record.needs_review is (expected is None)
+
+
+@pytest.mark.asyncio
+async def test_close_while_waiting_for_previous_wave_skips_tail(tmp_path):
+    """本轮 CLOSE 到达时仍在等上一轮波浪出稳数，不留尾窗。"""
+    machine, _ = make_machine(tmp_path)
+    await send_images(machine, 100)
+    await send_signal(machine, EventType.MACHINE_STARTED)
+    old_context = complete_ocr(machine, machine.active_cycle)
+    await send_images(machine, 255, 255)
+    await send_signal(machine, EventType.MACHINE_CLOSED)
+    await send_signal(machine, EventType.MACHINE_STARTED)
+    assert (await get_record(machine, old_context)).needs_review
+
+    # 等待处理 CLOSE 时，旧波浪的数字已经成为基准。
+    cycle = machine.active_cycle
+    context = complete_ocr(machine, cycle)
+    close_event = RuntimeEvent(
+        EventType.MACHINE_CLOSED, cycle.machine_id, payload=machine.frequency_adapter.snapshot()
+    )
+    await send_images(machine, 120, 120)
+    assert machine.frequency_adapter.baseline_value == 12
+    await machine.process_event(close_event)
+    assert machine.frequency_tail_cycle_id is None
+    assert EventType.FREQUENCY_TAIL_TIMEOUT not in context.deadline_tasks
+    record = await get_record(machine, context)
+    assert record.final_frequency_hz is None and record.review_reason == "缺少频率"
 
 
 @pytest.mark.asyncio
@@ -410,10 +564,10 @@ async def test_new_wave_after_old_wave_has_disappeared_can_be_measured(tmp_path)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("arrived_in_tail", [True, False])
-async def test_delayed_close_uses_measurement_event_timestamp(tmp_path, arrived_in_tail):
+@pytest.mark.parametrize(("read_delay", "expected"), [(0.8, 12), (1.0, 12), (1.3, None)])
+async def test_delayed_close_uses_measurement_event_timestamp(tmp_path, read_delay, expected):
     """机器队列较忙时，读数归属仍由实际到达时间决定。"""
-    machine, posted_events = make_machine(tmp_path)
+    machine, posted_events = make_machine(tmp_path, close_tail_window_ms=1000)
     await send_images(machine, 100)
     await send_signal(machine, EventType.MACHINE_STARTED)
     cycle = machine.active_cycle
@@ -424,26 +578,25 @@ async def test_delayed_close_uses_measurement_event_timestamp(tmp_path, arrived_
         EventType.MACHINE_CLOSED,
         cycle.machine_id,
         payload=machine.frequency_adapter.snapshot(),
-        received_monotonic=time.monotonic() - 2,
+        received_monotonic=int(time.monotonic()) - 2,
     )
     reading = machine.frequency_adapter.process_frame(make_image(120), time.monotonic())
-    read_delay = 0.8 if arrived_in_tail else 1.3
     reading = replace(reading, received_monotonic=close_event.received_monotonic + read_delay)
     context = complete_ocr(machine, cycle)
 
     # 队列内按截止时间取舍，只有按时的稳数可以落盘。
     await machine.process_event(close_event)
     await machine.process_event(reading)
-    if not arrived_in_tail:
+    if expected is None:
         await machine.process_event(await asyncio.wait_for(posted_events.get(), timeout=1))
     record = await get_record(machine, context)
-    assert record.final_frequency_hz == (12 if arrived_in_tail else None)
+    assert record.final_frequency_hz == expected
 
 
 @pytest.mark.asyncio
 async def test_close_without_baseline_requires_review_even_when_reading_is_valid(tmp_path):
     """期初画面无法认数时，单次 CLOSE 数字不能确认发生了新测量。"""
-    machine, _ = make_machine(tmp_path)
+    machine, posted_events = make_machine(tmp_path, close_tail_window_ms=30)
     await send_images(machine, 254)
     await send_signal(machine, EventType.MACHINE_STARTED)
 
@@ -452,11 +605,19 @@ async def test_close_without_baseline_requires_review_even_when_reading_is_valid
     await send_images(machine, 130)
     await send_signal(machine, EventType.MACHINE_CLOSED)
 
-    # 转人工复核，并保留合法数字所在的表屏快照。
+    # 尾窗未收到新测量，转人工复核并保留窗末快照。
+    assert machine.frequency_tail_cycle_id == context.cycle.cycle_id
+    await send_images(machine, 135, 135)
+    assert context.result_storage_task is None
+    cutoff = await asyncio.wait_for(posted_events.get(), timeout=1)
+    assert cutoff.event_type == EventType.FREQUENCY_TAIL_TIMEOUT
+    await machine.process_event(cutoff)
     record = await get_record(machine, context)
     assert record.final_frequency_hz is None
     assert record.review_reason == "缺少频率"
     assert record.frequency_image_path == FREQUENCY_IMAGE_PATH
+    image = cv2.imread(str(record.evidence_directory / FREQUENCY_IMAGE_PATH))
+    assert np.all(image == 135)
 
 
 @pytest.mark.asyncio

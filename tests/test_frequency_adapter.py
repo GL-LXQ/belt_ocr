@@ -97,14 +97,73 @@ def test_ignore_window_captures_the_scheduled_baseline(adapter):
     assert adapter.detect_close_value("cycle-1", baseline) is None
 
 
-def test_ignore_window_can_end_during_wave(adapter):
+@pytest.mark.parametrize("wave_frames", [0, 1, 2])
+def test_ignore_window_can_end_during_wave(adapter, wave_frames):
     """期初画面正在闪波浪时立即跟踪随后出现的稳数。"""
     adapter.start_cycle("cycle-1", True)
     adapter.process_frame(make_image(255), time.monotonic())
+    snapshot = adapter.snapshot()
+    assert snapshot.baseline_pending
+    assert not snapshot.measurement_pending
+
     adapter.capture_baseline("cycle-1")
     assert adapter.measurement_pending
+    for _ in range(wave_frames):
+        assert adapter.process_frame(make_image(255), time.monotonic()) is None
+
     assert adapter.process_frame(make_image(125), time.monotonic()) is None
-    assert adapter.process_frame(make_image(125), time.monotonic()).payload.measurement.value_hz == 12.5
+    event = adapter.process_frame(make_image(125), time.monotonic())
+    assert event.event_type == EventType.FREQUENCY_MEASURED
+    assert event.payload.measurement.value_hz == 12.5
+
+
+@pytest.mark.parametrize("ignore_start", [False, True])
+def test_finish_cycle_clears_baseline_state_from_idle_snapshot(adapter, ignore_start):
+    """周期结束后继续保留表屏画面，移除该周期的基准状态。"""
+    image = make_image(255 if ignore_start else 120)
+    adapter.process_frame(image, time.monotonic())
+    adapter.start_cycle("cycle-1", ignore_start, discard_previous=ignore_start)
+    active_snapshot = adapter.snapshot()
+    assert active_snapshot.baseline_pending is ignore_start
+    assert bool(active_snapshot.waiting_for_old_wave) is ignore_start
+    assert active_snapshot.baseline_value == (None if ignore_start else 12)
+
+    adapter.finish_cycle("cycle-1")
+
+    idle_snapshot = adapter.snapshot()
+    assert idle_snapshot.cycle_id is None
+    assert not idle_snapshot.baseline_pending
+    assert not idle_snapshot.waiting_for_old_wave
+    assert idle_snapshot.baseline_value is None
+    assert idle_snapshot.image is image
+
+
+def test_close_before_baseline_never_uses_a_later_value(adapter):
+    """CLOSE 排队期间获得的基准不能用于之前的画面。"""
+    adapter.start_cycle("cycle-1", True)
+    adapter.process_frame(make_image(110), time.monotonic())
+    close_snapshot = adapter.snapshot()
+    assert close_snapshot.baseline_pending
+    assert close_snapshot.baseline_value is None
+
+    adapter.process_frame(make_image(120), time.monotonic())
+    adapter.capture_baseline("cycle-1")
+
+    assert adapter.baseline_value == 12
+    assert adapter.detect_close_value("cycle-1", close_snapshot) is None
+
+
+def test_close_fallback_never_sends_wave_to_recognition(adapter):
+    """波浪可触发短尾窗，不能交给单帧补读。"""
+    adapter.process_frame(make_image(100), time.monotonic())
+    adapter.start_cycle("cycle-1", False)
+    adapter.process_frame(make_image(255), time.monotonic())
+    close_snapshot = adapter.snapshot()
+    adapter.vision.recognize = Mock(return_value=12)
+
+    assert close_snapshot.measurement_pending
+    assert adapter.detect_close_value("cycle-1", close_snapshot) is None
+    adapter.vision.recognize.assert_not_called()
 
 
 def test_waits_for_old_wave_baseline_after_ignore_window(adapter):
@@ -118,9 +177,14 @@ def test_waits_for_old_wave_baseline_after_ignore_window(adapter):
 
     # 忽略窗结束后用连续稳数建立基准。
     adapter.capture_baseline("cycle-2")
+    adapter.process_frame(make_image(110), time.monotonic())
+    close_snapshot = adapter.snapshot()
+    assert close_snapshot.waiting_for_old_wave
+    assert not close_snapshot.measurement_pending
     for marker in (120, 120):
         assert adapter.process_frame(make_image(marker), time.monotonic()) is None
     assert adapter.baseline_value == 12
+    assert adapter.detect_close_value("cycle-2", close_snapshot) is None
 
     # 下一段波浪正常产生本轮读数。
     for marker in (255, 255, 130):

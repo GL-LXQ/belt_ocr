@@ -27,6 +27,10 @@ class FrequencySnapshot:
     analysis: FrequencyFrameAnalysis | None = field(repr=False, compare=False)
     is_black: bool
     measurement_pending: bool
+    baseline_pending: bool = False
+    waiting_for_old_wave: bool = False
+    baseline_value: float | None = None
+    cycle_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -115,8 +119,12 @@ class FrequencyAdapter:
     @property
     def measurement_pending(self) -> bool:
         """判断是否拍到波浪，或正在等波浪后的连续稳数。"""
-        return not self.waiting_for_old_wave and not self.is_black and (
-            self.measuring or (self.latest_analysis is not None and self.latest_analysis.is_wave)
+        return (
+            self.active_cycle_id is not None
+            and not self.baseline_pending
+            and not self.waiting_for_old_wave
+            and not self.is_black
+            and (self.measuring or (self.latest_analysis is not None and self.latest_analysis.is_wave))
         )
 
     def snapshot(self) -> FrequencySnapshot:
@@ -126,10 +134,14 @@ class FrequencyAdapter:
             return FrequencySnapshot(image=image, analysis=None, is_black=False, measurement_pending=False)
 
         return FrequencySnapshot(
-            image,
-            self.latest_analysis if self.online else None,
-            self.is_black,
-            self.measurement_pending,
+            image=image,
+            analysis=self.latest_analysis if self.online else None,
+            is_black=self.is_black,
+            measurement_pending=self.measurement_pending,
+            baseline_pending=self.baseline_pending,
+            waiting_for_old_wave=self.waiting_for_old_wave,
+            baseline_value=self.baseline_value,
+            cycle_id=self.active_cycle_id,
         )
 
     async def open(self, vision: FrequencyVision | None) -> None:
@@ -290,26 +302,41 @@ class FrequencyAdapter:
         self.stable_frames = 0
 
     def finish_cycle(self, cycle_id: str) -> None:
-        """停止将画面读数归入指定周期。"""
+        """结束指定周期的认数并清空基准状态。"""
         if self.active_cycle_id == cycle_id:
             self.active_cycle_id = None
+            self.baseline_pending = False
+            self.waiting_for_old_wave = False
+            self.baseline_value = None
             self.reset_measurement()
 
     def detect_close_value(self, cycle_id: str, snapshot: FrequencySnapshot | None = None) -> float | None:
-        """在 CLOSE 画面中尝试捞取跟期初不同的合法数字。"""
-        if (
-            self.active_cycle_id != cycle_id
-            or self.baseline_value is None
-            or self.waiting_for_old_wave
-        ):
+        """在 CLOSE 画面中补读与信号到达时基准不同的数字。
+
+        Args:
+            cycle_id: 待结算的周期编号。
+            snapshot: CLOSE 到达时的表屏画面和周期状态，省略时取当前状态。
+
+        Returns:
+            通过补读条件的频率值，没有有效新读数时为空。
+        """
+        if self.active_cycle_id != cycle_id:
             return None
 
-        # 在信号到达时的画面上比较当前值和期初值。
+        # 补读使用同一时刻的周期状态、基准和非波浪画面。
         snapshot = self.snapshot() if snapshot is None else snapshot
-        if snapshot.analysis is None or snapshot.is_black:
+        if (
+            snapshot.cycle_id != cycle_id
+            or snapshot.baseline_pending
+            or snapshot.waiting_for_old_wave
+            or snapshot.is_black
+            or snapshot.baseline_value is None
+            or snapshot.analysis is None
+            or snapshot.analysis.is_wave
+        ):
             return None
         value_hz = self.vision.recognize(snapshot.analysis)
-        return value_hz if value_hz != self.baseline_value else None
+        return value_hz if value_hz != snapshot.baseline_value else None
 
     def process_frame(self, image: np.ndarray, captured_at: float) -> RuntimeEvent | None:
         """更新全屏状态，并在波浪结束后确认连续一致的读数。
