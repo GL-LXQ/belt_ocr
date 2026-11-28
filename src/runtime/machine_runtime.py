@@ -98,6 +98,7 @@ class MachineRuntime:
         frame_screening_worker: FrameScreeningWorker | None = None,
         is_system_stopping: Callable[[], bool] | None = None,
         cycle_debug_writer: CycleDebugReportWriter | None = None,
+        stop_all_starts: Callable[[], None] | None = None,
     ) -> None:
         """初始化单台机器运行时及其业务依赖。
 
@@ -122,6 +123,7 @@ class MachineRuntime:
             frame_screening_worker: 本机独立的后台初筛工作线程。
             is_system_stopping: 可选系统停止状态查询，用于取消未完成的周期耗时统计。
             cycle_debug_writer: 可选周期调试报告异步写入器。
+            stop_all_starts: 系统级存储故障时同步禁止各机开新周期，独立运行时只关闭本机。
 
         Returns:
             返回示例：
@@ -153,6 +155,7 @@ class MachineRuntime:
 
         # 保存系统故障回调和状态变化通知。
         self.on_system_failure = on_system_failure
+        self.stop_all_starts = stop_all_starts or self.stop_accepting_starts
         self.state_changed = state_changed
         self.is_system_stopping = is_system_stopping
 
@@ -420,6 +423,10 @@ class MachineRuntime:
 
         # 复位状态更新后检查上一周期是否已恢复启动条件。
         self.log_cycle_ready_duration()
+
+    def stop_accepting_starts(self) -> None:
+        """停止受理本机新周期，已入队的 CLOSE 继续处理。"""
+        self.accepting_starts = False
 
     def get_cycle_start_rejection_reason(self) -> str | None:
         """查询新周期的首个启动阻碍，不记录日志或修改状态。"""
@@ -2380,6 +2387,7 @@ class MachineRuntime:
                     cycle.machine_id,
                     cycle.cycle_id,
                 )
+                del first_frame, last_frame
 
             # 保留各图片处理阶段的数量和耗时。
             logger.debug(
@@ -2579,13 +2587,19 @@ class MachineRuntime:
                         raw_frames=frames,
                     )
 
-        # 清空原始 frames 引用。
+        # 交付事件前清空识别输入，避免等待期间继续持有淘汰原图。
         frames = ()
+        cycle_frames = ()
+        qualified_frames = None
 
         # 只有当前周期仍在运行时才发送 OCR 结果。
         if cycle.state == CycleState.RUNNING:
-            # 记录从受理START到本轮OCR结果返回的总耗时。
             if event_type == EventType.OCR_COMPLETED:
+                # 正常生产只留正式字证据；文字复核和调试报告仍需全套原图。
+                if screening is not None and debug_writer is None and result.review_reason is None:
+                    self.frame_screening_worker.retain_evidence_frames(screening, result.selected_frames)
+
+                # 记录从受理START到本轮OCR结果返回的总耗时。
                 start_to_ocr_result_ms = (
                     time.monotonic() - cycle.capture_start_time
                 ) * 1000
@@ -2885,7 +2899,8 @@ class MachineRuntime:
             await self.handle_cycle_failure(cycle, "证据图片编码失败", traceback_text=format_exception_traceback(error))
             return
         except EvidenceWriteError as error:
-            # 记录证据图片保存失败。
+            # 写盘最终失败时先禁止各机开新周期，再报告故障。
+            self.stop_all_starts()
             logger.error(
                 "证据图片保存失败 machine_id=%s cycle_id=%s，原因：%s",
                 cycle.machine_id,
@@ -2911,7 +2926,8 @@ class MachineRuntime:
             )
             return
         except (CommitIntegrityConflictError, MonthSchemaError, OSError, sqlite3.Error) as error:
-            # 确定数据库保存失败的具体原因。
+            # 写库最终失败时先禁止各机开新周期，再区分提交冲突和其他故障。
+            self.stop_all_starts()
             failure_reason = (
                 "周期记录提交冲突"
                 if isinstance(error, CommitIntegrityConflictError)

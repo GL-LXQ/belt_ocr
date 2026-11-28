@@ -198,6 +198,7 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path, 
                     {"text": "001", "bbox": [410, 40, 470, 75], "confidence": 0.98},
                     {"text": "12A", "bbox": [520, 40, 570, 75], "confidence": 0.96},
                     {"text": "14", "bbox": [600, 40, 640, 75], "confidence": 0.72},
+                    {"text": "1234567A", "bbox": [750, 40, 950, 75], "confidence": 0.98},
                 ],
             }],
         },
@@ -304,6 +305,8 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path, 
 
         # 执行正式 OCR 流水线并等待后台报告写入结束。
         await runtime.run_ocr_pipeline(cycle, raw_frames)
+        assert published_events[0].payload.review_reason is None
+        assert worker.memory_budget.used_bytes == sum(len(frame.image_bytes) for frame in raw_frames)
         _wait_for_reports(writer)
 
         # 验证正式周期产出未受影响。
@@ -470,6 +473,8 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path, 
         assert report["ocr_final"]["votes_by_category"][">8 位"][1]["winner"] is False
         assert report["ocr_final"]["votes_by_category"]["3 位"][0]["votes"] == 2
         assert report["ocr_final"]["votes_by_category"]["3 位"][0]["winner"] is True
+        worker.release_context(screening)
+        assert worker.memory_budget.used_bytes == 0
     finally:
         worker.close()
         writer.close()

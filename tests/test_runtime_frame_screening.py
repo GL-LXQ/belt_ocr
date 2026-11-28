@@ -1,11 +1,13 @@
 """使用真实运行时和受控线程验证采集与图片初筛并行。"""
 
 import asyncio
+import gc
 import json
 import logging
 import threading
 import time
 import sqlite3
+import weakref
 from dataclasses import FrozenInstanceError, replace
 from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
@@ -688,7 +690,6 @@ async def test_frequency_bypass_commits_only_after_close_and_keeps_selected_evid
                 recognized_lines=("1234567A",),
                 selected_frames=(cycle_frames[0],),
                 line_frame_ids=((cycle_frames[0].frame_id,),),
-                review_frames=tuple(cycle_frames),
             )
 
         monkeypatch.setattr(runtime.text_recognizer, "recognize_qualified_frames_async", recognize_one)
@@ -697,8 +698,9 @@ async def test_frequency_bypass_commits_only_after_close_and_keeps_selected_evid
         cycle = context.cycle
         await wait_until(lambda: cycle.ocr_state == OCRState.COMPLETED)
         assert cycle.capture_summary["stop_reason"] == "qualified_frame_count"
-        assert len(cycle.ocr_result.review_frames) >= 2
         selected_frame = cycle.ocr_result.selected_frames[0]
+        assert context.frame_screening.stats.raw_frame_count >= 2
+        assert runtime.frame_screening_memory_budget.used_bytes == len(selected_frame.camera_frame.image_bytes)
         assert EventType.FREQUENCY_BASELINE not in context.deadline_tasks
         adapter.snapshot.assert_not_called()
 
@@ -726,6 +728,8 @@ async def test_frequency_bypass_commits_only_after_close_and_keeps_selected_evid
         assert record["review_reason"] == "缺少频率"
         evidence_directory = Path(record["evidence_directory"])
         assert [path.stem for path in evidence_directory.glob("*.jpg")] == [selected_frame.frame_id]
+        await wait_until(lambda: cycle.cycle_id not in machine.cycle_contexts)
+        assert runtime.frame_screening_memory_budget.used_bytes == 0
 
         frequency_progress = [
             call.args[3] for call in machine.notify_cycle_progress.call_args_list
@@ -987,6 +991,96 @@ async def test_old_qualified_limit_cannot_stop_next_cycle(tmp_path, monkeypatch)
         finally:
             allow_old_screening.set()
             sdk_camera.allow_frame_return.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["close", "io_interrupted", "shutdown", "encode_failure"])
+async def test_shared_evidence_budget_through_cycle_end(tmp_path, monkeypatch, ending):
+    """两条正式字共用一张图，交付结果前即释放其余原图，正常和异常收尾均清零。"""
+    async with create_runtime(tmp_path, monkeypatch) as runtime:
+        machine = runtime.machines["1"]
+        budget = runtime.frame_screening_memory_budget
+        raw_refs = []
+        roi_refs = []
+        delivery_started = asyncio.Event()
+        allow_delivery = asyncio.Event()
+        publish_event = machine.publish_event
+
+        def screen_image(image, **options):
+            roi_refs.append(weakref.ref(image))
+            return SimpleNamespace(excluded=int(image[0, 0]) % 2 == 1)
+
+        async def recognize_shared(process, cycle_id, frames, qualified):
+            raw_refs.extend(weakref.ref(frame.camera_frame) for frame in frames)
+            evidence = qualified[1]
+            return OCRResult(("1234567A", "014"), (evidence,), ((evidence.frame_id,), (evidence.frame_id,)))
+
+        async def pause_delivery(event):
+            if event.event_type == EventType.OCR_COMPLETED:
+                delivery_started.set()
+                await allow_delivery.wait()
+            await publish_event(event)
+
+        def encode_image(frame, image_format):
+            assert budget.used_bytes == len(frame.image_bytes)
+            if ending == "encode_failure":
+                raise ValueError("模拟证据编码失败")
+            pixels = np.frombuffer(frame.image_bytes, np.uint8).reshape(frame.height, frame.width)
+            return cv2.imencode(f".{image_format}", pixels)[1].tobytes()
+
+        monkeypatch.setattr(text_recognizer_module, "analyze_no_text_frame", screen_image)
+        monkeypatch.setattr(runtime.text_recognizer, "recognize_qualified_frames_async", recognize_shared)
+        monkeypatch.setattr(machine, "publish_event", pause_delivery)
+        monkeypatch.setattr(machine.camera, "encode_image", encode_image)
+        cycle = (await start_cycle(runtime)).cycle
+        try:
+            # 结果仍在协程中等待交付，去掉模拟 SDK 专为测试保留的采集历史。
+            await asyncio.wait_for(delivery_started.wait(), 2)
+            machine.camera.sdk_camera.captured_frames.clear()
+            assert len(raw_refs) == len(roi_refs) == 8
+            assert [index for index, ref in enumerate(raw_refs) if ref() is not None] == [3]
+            assert all(ref() is None for ref in roi_refs)
+            evidence_bytes = len(raw_refs[3]().image_bytes)
+            assert budget.used_bytes == evidence_bytes
+
+            if ending == "shutdown":
+                # 停机取消尚在交付结果的 OCR 任务，此时预算已收缩。
+                runtime.application_exit_requested.set()
+                await asyncio.wait_for(runtime.stop(), 3)
+            else:
+                allow_delivery.set()
+                await wait_until(lambda: cycle.ocr_state == OCRState.COMPLETED)
+                assert budget.used_bytes == evidence_bytes
+                evidence_id = cycle.ocr_result.selected_frames[0].frame_id
+        finally:
+            allow_delivery.set()
+
+        if ending == "io_interrupted":
+            await runtime.publish_event(RuntimeEvent(EventType.IO_INTERRUPTED, "1", cycle.cycle_id))
+        elif ending in ("close", "encode_failure"):
+            measurement = FrequencyMeasurement(cycle.cycle_id, cycle.frequency_meter_serial, 47.25)
+            await runtime.publish_event(
+                RuntimeEvent(EventType.FREQUENCY_MEASURED, "1", cycle.cycle_id, FrequencyReading(measurement))
+            )
+            await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
+
+        await wait_until(lambda: cycle.cycle_id not in machine.cycle_contexts)
+        assert budget.used_bytes == 0
+        # 编码失败的异常栈可能形成可回收的循环引用。
+        gc.collect()
+        assert all(ref() is None for ref in raw_refs)
+        record = CycleRecordRepo(runtime.config.database_path).get_record(cycle.cycle_id)
+        if ending == "close":
+            assert cycle.state == CycleState.COMMITTED
+            assert not record["needs_review"]
+            assert json.loads(record["recognized_lines"]) == ["1234567A", "014"]
+            files = list(Path(record["evidence_directory"]).glob("*.jpg"))
+            assert [path.stem for path in files] == [evidence_id]
+            np.testing.assert_array_equal(cv2.imread(str(files[0]), cv2.IMREAD_GRAYSCALE), np.full((2, 320), 44))
+        else:
+            assert cycle.state == CycleState.FAILED
+            assert record is None
+        assert runtime.failure is None
 
 
 @pytest.mark.asyncio
@@ -1376,7 +1470,8 @@ async def test_capture_gap_review_and_evidence(tmp_path, monkeypatch, fps, valid
         context = await start_cycle(runtime)
         cycle = context.cycle
         await wait_until(lambda: cycle.ocr_state == OCRState.COMPLETED)
-        evidence_id = cycle.ocr_result.selected_frames[0].frame_id
+        evidence = cycle.ocr_result.selected_frames[0]
+        assert runtime.frame_screening_memory_budget.used_bytes == len(evidence.camera_frame.image_bytes)
 
         # 提供有效频率，使断帧成为唯一可能的复核原因。
         measurement = FrequencyMeasurement(cycle.cycle_id, cycle.frequency_meter_serial, 47.25)
@@ -1393,7 +1488,9 @@ async def test_capture_gap_review_and_evidence(tmp_path, monkeypatch, fps, valid
         assert record["review_reason"] == ("相机采集中途断帧" if needs_review else None)
         assert json.loads(record["recognized_lines"]) == ["1234567A"]
         assert record["final_frequency_hz"] == 47.25
-        assert [path.stem for path in Path(record["evidence_directory"]).glob("*.jpg")] == [evidence_id]
+        assert [path.stem for path in Path(record["evidence_directory"]).glob("*.jpg")] == [evidence.frame_id]
+        await wait_until(lambda: cycle.cycle_id not in machine.cycle_contexts)
+        assert runtime.frame_screening_memory_budget.used_bytes == 0
 
 
 @pytest.mark.asyncio
@@ -1685,6 +1782,54 @@ async def test_monitor_stop_during_first_read_discards_cancelled_tail_safely(
             for record in caplog.records
             if record.levelno >= logging.ERROR
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("review_reason", ["初筛无合格图片", "无法确定文字方向", "缺少 8位"])
+async def test_text_review_keeps_budget_until_full_evidence_saved(tmp_path, monkeypatch, review_reason):
+    """文字复核的全部采集原图在落盘期间仍占预算，周期回收后归零。"""
+    async with create_runtime(tmp_path, monkeypatch, frequency_mode=FrequencyMode.DISABLED) as runtime:
+        machine = runtime.machines["1"]
+        recognizer = runtime.text_recognizer
+        budget = runtime.frame_screening_memory_budget
+        if review_reason == "初筛无合格图片":
+            monkeypatch.setattr(
+                text_recognizer_module, "analyze_no_text_frame", lambda *args, **kwargs: SimpleNamespace(excluded=True)
+            )
+
+        # 模拟模型输出，沿用正式识别器的判向复核、文字终选和全套原图交接。
+        def infer(process, prepared_frames):
+            if review_reason == "无法确定文字方向":
+                return [{"blocks": [], "review_reason": review_reason} for _ in prepared_frames]
+            line = {"text": "BELT20260414A", "bbox": [10, 10, 80, 40], "confidence": 0.99}
+            return [{"blocks": [{"lines": [line]}]} for _ in prepared_frames]
+
+        async def recognize(process, cycle_id, frames, qualified):
+            return recognizer.recognize_qualified_frames(process, cycle_id, frames, qualified)
+
+        recognizer.final_text_min_confidence = 0.9
+        monkeypatch.setattr(recognizer, "recognize_prepared_images", infer)
+        monkeypatch.setattr(recognizer, "recognize_qualified_frames_async", recognize)
+        cycle = (await start_cycle(runtime)).cycle
+        await wait_until(lambda: cycle.ocr_state == OCRState.COMPLETED)
+        result = cycle.ocr_result
+        assert result.review_reason == review_reason
+        expected_bytes = sum(len(frame.image_bytes) for frame in machine.camera.sdk_camera.captured_frames[1])
+        assert budget.used_bytes == expected_bytes
+        evidence_ids = {frame.frame_id for frame in result.review_frames}
+        assert len(evidence_ids) == 8
+
+        def encode_image(frame, image_format):
+            assert budget.used_bytes == expected_bytes
+            return frame.image_bytes
+
+        monkeypatch.setattr(machine.camera, "encode_image", encode_image)
+        await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
+        await wait_until(lambda: cycle.cycle_id not in machine.cycle_contexts)
+        record = CycleRecordRepo(runtime.config.database_path).get_record(cycle.cycle_id)
+        assert record["needs_review"]
+        assert {path.stem for path in Path(record["evidence_directory"]).glob("*.jpg")} == evidence_ids
+        assert budget.used_bytes == 0
 
 
 @pytest.mark.asyncio

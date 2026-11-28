@@ -234,9 +234,19 @@ def save_evidence_image(image_data: bytes, image_path: Path) -> None:
             evidence_file.flush()
             os.fsync(evidence_file.fileno())
 
-        # 将完整写入的临时文件替换为正式证据图片。
-        os.replace(temporary_path, image_path)
+        # Windows 共享占用时短暂等待，复用已经刷盘的临时图片。
+        for retry_delay in (0.05, 0.05, None):
+            try:
+                os.replace(temporary_path, image_path)
+            except OSError as error:
+                if getattr(error, "winerror", None) != 32 or retry_delay is None:
+                    raise
+                time.sleep(retry_delay)
+            else:
+                break
     finally:
-        # 删除写入失败后可能留下的临时文件。
-        if temporary_path.exists():
-            temporary_path.unlink()
+        # 临时文件可能仍被占用，清理失败只记日志，保留写入首因。
+        try:
+            temporary_path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("证据临时文件清理失败，文件：%s", temporary_path)

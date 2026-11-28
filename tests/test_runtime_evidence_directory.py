@@ -1,6 +1,7 @@
 """验证新周期按现场开始日期保存证据目录，并将实际路径写入数据库。"""
 
 import asyncio
+import errno
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
@@ -18,7 +19,7 @@ import pytest
 from src import evidence_storage
 from src.config_util import AppConfig, MachineConfig
 from src.database import Database, initialize_database_schema
-from src.enums import CycleState, FrequencyState, OCRState, ProgressStage, ProgressStatus
+from src.enums import CycleState, EventType, FrequencyState, OCRState, ProgressStage, ProgressStatus
 from src.exceptions import EvidenceWriteError, ImageEncodingError, MonthSchemaError
 from src.frequency_adapter import FrequencyAdapter
 from src.logging_config import RuntimeLogFormatter
@@ -531,6 +532,7 @@ async def test_evidence_write_failure_does_not_log_success(
     assert "cycle-2" not in machine.cycle_contexts
     assert len(evidence_runtime.failures) == 1
     assert isinstance(evidence_runtime.failures[0], EvidenceWriteError)
+    assert not machine.accepting_starts
 
     # 失败统计保留实际写入数量，不出现成功保存或成功结束提示。
     formatter = RuntimeLogFormatter(detailed=True)
@@ -620,6 +622,7 @@ async def test_result_storage_failure_is_audited_once_by_cycle(
         assert context.cycle.state is CycleState.FAILED
         if failure_stage == "encoding":
             assert runtime.failure is None and runtime.accepting_signals
+            assert all(machine.accepting_starts for machine in runtime.machines.values())
             notify_failure.assert_not_called()
             next_context = create_closed_cycle(machine, "cycle-2", "2026-11-01T00:00:00+00:00")
             await machine.try_finalize_cycle_result(next_context.cycle)
@@ -653,6 +656,183 @@ async def test_result_storage_failure_is_audited_once_by_cycle(
         trace = repository.get_event(event["abnormal_event_id"])["traceback_text"]
         assert "Traceback" in trace and error_type.__name__ in trace and error_text in trace
         assert runtime.system_failure_audit_task is None
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audit_fails", [False, True])
+async def test_storage_failure_blocks_starts_before_audit(ocr_environment, monkeypatch, audit_fails):
+    """审计等待期间，两类 START 均被忽略，已有周期仍能 CLOSE 并提交。"""
+    configuration, _, _ = ocr_environment
+    runtime = SystemRuntime(configuration, Mock())
+    storage_error = sqlite3.OperationalError("周期写库失败")
+    audit_started, release_audit = Event(), Event()
+    queue_blocked, release_queue = asyncio.Event(), asyncio.Event()
+    write_record = runtime.database.write_cycle_record
+    save_event = runtime.database.save_abnormal_event
+
+    def write_cycle(record):
+        if record.cycle_id == "failed":
+            raise storage_error
+        write_record(record)
+
+    def write_audit(reason, **fields):
+        if fields.get("cycle_id") == "failed":
+            audit_started.set()
+            assert release_audit.wait(5)
+            if audit_fails:
+                raise sqlite3.OperationalError("异常记录写入失败")
+        return save_event(reason, **fields)
+
+    monkeypatch.setattr(runtime.database, "write_cycle_record", write_cycle)
+    monkeypatch.setattr(runtime.database, "save_abnormal_event", write_audit)
+    try:
+        await runtime.start()
+        first, second, third = (runtime.machines[str(number)] for number in (1, 2, 3))
+        first.camera.encode_image = third.camera.encode_image = Mock(return_value=b"image")
+        process_event = second.process_event
+
+        # 让二号机在前一个 CLOSE 处等待，使故障前到达的 START 留在 FIFO 内。
+        async def process_after_release(event):
+            if event.event_type == EventType.MACHINE_CLOSED:
+                queue_blocked.set()
+                await release_queue.wait()
+            return await process_event(event)
+
+        monkeypatch.setattr(second, "process_event", process_after_release)
+        await runtime.enqueue_machine_signal(EventType.MACHINE_CLOSED, "2")
+        await asyncio.wait_for(queue_blocked.wait(), 5)
+        await runtime.enqueue_machine_signal(EventType.MACHINE_STARTED, "2")
+
+        # 三号机已停拍并有识别结果，仍在等待现场 CLOSE。
+        start_time = "2026-11-28T01:00:00+00:00"
+        pending = create_closed_cycle(third, "pending", start_time)
+        third.active_cycle_id = pending.cycle.cycle_id
+        failed = create_closed_cycle(first, "failed", start_time)
+        await first.try_finalize_cycle_result(failed.cycle)
+        assert await asyncio.to_thread(audit_started.wait, 5)
+        audit_task = failed.failure_audit_task
+        assert runtime.failure is None and runtime.accepting_signals
+        assert all(not machine.accepting_starts for machine in runtime.machines.values())
+
+        # 同一队列接收故障后的 START，两次均不得开周期或登记漏采。
+        release_queue.set()
+        await asyncio.wait_for(runtime.handle_start("2"), 5)
+        assert not second.cycle_contexts and second.camera.current_capture is None
+        await asyncio.wait_for(runtime.send_signal(EventType.MACHINE_CLOSED, "3"), 5)
+        if pending.result_storage_task is not None:
+            await asyncio.wait_for(pending.result_storage_task, 5)
+        assert pending.cycle.state == CycleState.COMMITTED
+        assert runtime.database.cycle_record_repo.get_record("pending") is not None
+
+        # 审计成功或失败，两条路径都保留原始存储错误并完成停机。
+        release_audit.set()
+        await asyncio.wait_for(asyncio.gather(audit_task, return_exceptions=True), 5)
+        assert runtime.failure is storage_error
+        await asyncio.wait_for(asyncio.shield(runtime.shutdown_task), 5)
+        event, = runtime.database.abnormal_event_repo.list_events()
+        assert event["cycle_id"] == (None if audit_fails else "failed")
+        assert runtime.database.cycle_record_repo.get_record("failed") is None
+    finally:
+        release_queue.set()
+        release_audit.set()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("target_name", "failure", "attempt_count"), [
+    ("frame-2.jpg", "transient", 2),
+    ("frequency.jpg", "transient", 2),
+    ("frequency.jpg", "locked", 3),
+    ("frame-2.jpg", "disk_full", 1),
+    ("frame-2.jpg", "access_denied", 1),
+])
+async def test_evidence_publish_retries(ocr_environment, monkeypatch, caplog, target_name, failure, attempt_count):
+    """从临时文件发布验证短暂占用恢复、真实回滚和存储故障首因。"""
+    configuration, _, _ = ocr_environment
+    runtime = SystemRuntime(configuration, Mock())
+    replace_path, open_path, unlink_path = evidence_storage.os.replace, Path.open, Path.unlink
+    attempts, writes = [], []
+    sharing_error = PermissionError(errno.EACCES, "证据文件共享冲突")
+    sharing_error.winerror = 32
+    publish_error = {
+        "disk_full": OSError(errno.ENOSPC, "磁盘已满"),
+        "access_denied": PermissionError(errno.EACCES, "拒绝访问"),
+    }.get(failure, sharing_error)
+
+    def publish_image(source, target):
+        if target.name == target_name:
+            attempts.append(source)
+            if failure != "transient" or len(attempts) == 1:
+                raise publish_error
+        return replace_path(source, target)
+
+    def open_image(path, mode="r", *args, **kwargs):
+        if path.name == target_name + ".partial" and mode == "wb":
+            writes.append(path)
+        return open_path(path, mode, *args, **kwargs)
+
+    def unlink_image(path, *args, **kwargs):
+        if failure == "locked" and path.name == target_name + ".partial":
+            raise PermissionError("临时文件仍被占用")
+        return unlink_path(path, *args, **kwargs)
+
+    try:
+        await runtime.start()
+        machine = runtime.machines["1"]
+        machine.camera.encode_image = Mock(return_value=b"belt-image")
+        encode_screen = Mock(wraps=evidence_storage.cv2.imencode)
+        commit_record = Mock(wraps=runtime.database.write_cycle_record)
+        sleep = Mock()
+        monkeypatch.setattr(evidence_storage, "time", SimpleNamespace(perf_counter=time.perf_counter, sleep=sleep))
+        monkeypatch.setattr(evidence_storage.cv2, "imencode", encode_screen)
+        monkeypatch.setattr(evidence_storage.os, "replace", publish_image)
+        monkeypatch.setattr(Path, "open", open_image)
+        monkeypatch.setattr(Path, "unlink", unlink_image)
+        monkeypatch.setattr(runtime.database, "write_cycle_record", commit_record)
+        context = create_closed_cycle(machine, "cycle-1", "2026-11-28T01:00:00+00:00")
+        context.frequency_image = np.zeros((12, 20, 3), dtype=np.uint8)
+        await machine.try_finalize_cycle_result(context.cycle)
+        await asyncio.wait_for(context.result_storage_task, 5)
+
+        # 重试只改名；每张皮带图只编码一次，目标临时文件只写一次。
+        partial_path, = writes
+        assert attempts == [partial_path] * attempt_count
+        assert [call.args for call in sleep.call_args_list] == [(0.05,)] * (attempt_count - 1)
+        assert machine.camera.encode_image.call_count == 2
+        assert encode_screen.call_count == int(target_name == "frequency.jpg" or failure == "transient")
+        if failure == "transient":
+            commit_record.assert_called_once()
+            assert context.cycle.state == CycleState.COMMITTED
+            assert runtime.database.cycle_record_repo.get_record("cycle-1") is not None
+            assert partial_path.with_suffix("").is_file() and not partial_path.exists()
+            assert runtime.failure is None and runtime.accepting_signals
+            assert all(machine.accepting_starts for machine in runtime.machines.values())
+
+            # 同一轮监测里，另一台机器的结果也能正常写入同一个月库。
+            other_machine = runtime.machines["2"]
+            other_machine.camera.encode_image = Mock(return_value=b"other-belt")
+            next_context = create_closed_cycle(other_machine, "cycle-2", context.cycle.start_time)
+            await other_machine.try_finalize_cycle_result(next_context.cycle)
+            await asyncio.wait_for(next_context.result_storage_task, 5)
+            assert next_context.cycle.state == CycleState.COMMITTED
+            assert runtime.database.cycle_record_repo.get_record_page()["total"] == 2
+        else:
+            if context.failure_audit_task is not None:
+                await asyncio.wait_for(context.failure_audit_task, 5)
+            await asyncio.wait_for(asyncio.shield(runtime.shutdown_task), 5)
+            commit_record.assert_not_called()
+            assert context.cycle.state == CycleState.FAILED
+            assert isinstance(runtime.failure, EvidenceWriteError)
+            assert runtime.failure.__cause__ is publish_error
+            assert not runtime.accepting_signals
+            assert runtime.database.cycle_record_repo.get_record("cycle-1") is None
+            files = [path for path in configuration.evidence_directory.rglob("*") if path.is_file()]
+            assert files == ([partial_path] if failure == "locked" else [])
+            if failure == "locked":
+                assert "证据临时文件清理失败" in caplog.text
+                assert "临时文件仍被占用" in caplog.text
     finally:
         await runtime.stop()
 

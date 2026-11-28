@@ -414,6 +414,41 @@ async def test_camera_roi_counts_shared_pixels_once_and_reuses_budget(budget_mul
 
 
 @pytest.mark.asyncio
+async def test_evidence_budget_is_reusable_by_another_machine_before_close():
+    """不同大小的原图按实际字节计费，两台机先后回收时各自只归还自己的余额。"""
+    budget = FrameMemoryBudget(14)
+    first_worker = create_worker(lambda frame, index, stats: prepare_roi_frame(frame, stats), budget=budget)
+    second_worker = FrameScreeningWorker(first_worker.recognizer, "machine-2", 1, 16, budget)
+    try:
+        first_context = first_worker.begin_cycle(create_cycle(), None)
+        first_worker.submit_frame(first_context, create_frame(1), 1)
+        first_worker.submit_frame(first_context, replace(create_frame(2), width=3, image_bytes=bytes(6)), 2)
+        first_worker.submit_frame(first_context, create_frame(3), 3)
+        first_context.finish_capture()
+        first_frames, qualified, _ = await first_context.wait_finished()
+        evidence = first_frames[1]
+        del first_frames, qualified
+        assert budget.used_bytes == 14
+
+        first_worker.retain_evidence_frames(first_context, (evidence, evidence))
+        assert budget.used_bytes == 6
+        second_context = second_worker.begin_cycle(create_cycle(2), None)
+        second_worker.submit_frame(second_context, create_frame(1), 1)
+        second_worker.submit_frame(second_context, create_frame(2), 2)
+        second_context.finish_capture()
+        await second_context.wait_finished()
+        assert budget.used_bytes == 14
+
+        first_worker.release_context(first_context)
+        assert budget.used_bytes == 8
+        second_worker.release_context(second_context)
+        assert budget.used_bytes == 0
+    finally:
+        first_worker.close()
+        second_worker.close()
+
+
+@pytest.mark.asyncio
 async def test_filter_failure_is_wrapped_and_notifies_only_source_context():
     """初筛异常保留原始异常链，后续周期仍能正常完成。"""
     failures = []

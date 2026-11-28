@@ -454,6 +454,31 @@ class FrameScreeningWorker:
                 context.stats.no_text_elapsed_ms += stats.no_text_elapsed_ms
                 context.stats.edge_elapsed_ms += stats.edge_elapsed_ms
 
+    def retain_evidence_frames(
+        self, context: FrameScreeningContext, selected_frames: tuple[CycleFrame, ...]
+    ) -> None:
+        """OCR 完成后释放证据以外的原图和预算。
+
+        Args:
+            context: 已完成初筛的周期上下文。
+            selected_frames: 文字终选从本轮周期帧中选出的证据帧。
+
+        Returns:
+            None，剩余证据预算由周期回收时归还。
+        """
+        selected_ids = {id(frame) for frame in selected_frames}
+        with context._lock:
+            # 周期帧已引用证据原图，初筛原图表和 ROI 视图都可清空。
+            context._raw_frames.clear()
+            context._qualified_roi_frames.clear()
+            context._cycle_frames = {
+                index: frame for index, frame in context._cycle_frames.items() if id(frame) in selected_ids
+            }
+            retained_bytes = sum(len(frame.camera_frame.image_bytes) for frame in context._cycle_frames.values())
+            released_bytes = context._reserved_bytes - retained_bytes
+            context._reserved_bytes = retained_bytes
+            self.memory_budget.release(released_bytes)
+
     def release_context(self, context: FrameScreeningContext) -> None:
         """释放已结束周期的图片引用并归还全局内存预算。
 

@@ -122,7 +122,7 @@ async def test_cycle_timing_ignores_stop_before_cleanup_runs(
         capture_stopped.set()
         await allow_close_return.wait()
 
-    # 暂停系统清理任务，保留机器原有的受理状态。
+    # 暂停异步清理，单独观察停止请求和直接系统故障的同步行为。
     cleanup_system = capture_runtime._shutdown_system_and_release_resources
 
     async def wait_before_system_cleanup():
@@ -150,15 +150,16 @@ async def test_cycle_timing_ignores_stop_before_cleanup_runs(
             stop_task = asyncio.create_task(capture_runtime.stop())
             await asyncio.sleep(0)
 
-        # 清理尚未修改受理状态时，CLOSE 返回仍不记录正常耗时。
-        assert machine.accepting_starts
-        allow_close_return.set()
         try:
+            # 直接系统故障已同步禁用 START，普通停止仍在异步清理时关闭。
+            assert machine.accepting_starts == (stop_reason != "system_failure")
+            allow_close_return.set()
             await asyncio.wait_for(close_task, 1)
             assert not machine.camera.is_capturing
             assert machine.pending_cycle_timing is None
             assert "下一周期可启动" not in caplog.text
         finally:
+            allow_close_return.set()
             allow_system_cleanup.set()
             await capture_runtime.stop()
             if stop_task is not None:

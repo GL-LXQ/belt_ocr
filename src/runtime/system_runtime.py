@@ -297,6 +297,7 @@ class SystemRuntime:
                 notify_cycle_progress=notify_cycle_progress,
                 on_system_failure=self.handle_system_failure,
                 state_changed=self.state_changed,
+                stop_all_starts=self.stop_all_starts,
                 is_system_stopping=lambda: (
                     self.stop_requested.is_set()
                     or self.failure is not None
@@ -1252,6 +1253,11 @@ class SystemRuntime:
                 summarize_log_reason(audit_error),
             )
 
+    def stop_all_starts(self) -> None:
+        """同步禁止所有机台开新周期，现场 CLOSE 仍可入队。"""
+        for machine in self.machines.values():
+            machine.stop_accepting_starts()
+
     def handle_system_failure(self, error: Exception, *, cleanup_failure: bool = False) -> None:
         """登记系统首因和缺失的异常记录，关闭信号入口并安排资源释放。
 
@@ -1270,8 +1276,9 @@ class SystemRuntime:
         if cleanup_failure:
             self.cleanup_failed = True
 
-        # 停止接收新的机器信号。
+        # 关闭信号入口，并立即禁止已经排队的 START 开新周期。
         self.accepting_signals = False
+        self.stop_all_starts()
 
         # 保存首次故障，后续错误追加到资源清理记录。
         if self.failure is None:
@@ -1499,8 +1506,7 @@ class SystemRuntime:
         self.stopping = True
 
         # 停止受理每台机器尚未处理的启动事件。
-        for machine in self.machines.values():
-            machine.accepting_starts = False
+        self.stop_all_starts()
 
         # 立即通知尚未执行或正在进行的采集停止。
         for machine in self.machines.values():
