@@ -2,8 +2,10 @@ import asyncio
 import logging
 import sqlite3
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import replace
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -14,9 +16,10 @@ from fastapi import FastAPI
 from src.api.abnormal_event_routes import create_abnormal_event_router
 from src.config_util import AppConfig
 from src.database import initialize_database_schema
-from src.enums import AbnormalHandlingStatus
+from src.enums import AbnormalHandlingStatus, EventType
 from src.exceptions import CameraParameterError, MachineServiceError, MvsError, OcrProcessError
 from src.modbus_client import ModbusClient
+from src.models import RuntimeEvent
 from src.repo.machine_repo import MachineRepo
 from src.runtime import system_runtime as system_runtime_module
 from src.runtime import runtime_host as runtime_host_module
@@ -583,6 +586,80 @@ async def test_camera_audit_does_not_delay_start_and_finishes_before_close(
     finally:
         allow_save.set()
         await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_faulted_starts_merge_once_per_reset(camera_environment):
+    """从机器队列到异常页，一轮拒收只计一次，保留首次、最近时间和最近的 START 身份。"""
+    configuration, _ = camera_environment
+    runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
+    service = AbnormalEventService(runtime.database.abnormal_event_repo)
+    warning = Mock()
+    fault = "频率 USB 摄像头断线\n请检查 FREQ2"
+    try:
+        await runtime.start(notify_machine_warning=warning)
+        await runtime.send_signal(EventType.FREQUENCY_CAMERA_FAILED, "2", fault)
+        machine = runtime.machines["2"]
+
+        # IO 中断后的重复 START 仍在等待现场复位。
+        await runtime.send_signal(EventType.IO_INTERRUPTED, "2")
+        await runtime.handle_start("2")
+        assert machine.waiting_cycle_reset and not machine.background_audit_tasks
+        await runtime.send_signal(EventType.MACHINE_CLOSED, "2")
+
+        # 每轮只用第一个 START 建档，重复 START 不能替换事件编号或延后最近时间。
+        rejection_times = []
+        for round_number in range(1, 4):
+            start = RuntimeEvent(EventType.MACHINE_STARTED, "2", event_id=f"start-{round_number}")
+            before = time.time()
+            await runtime.publish_event(start)
+            await machine.queue.join()
+            rejection_times.append((before, time.time()))
+            assert machine.get_cycle_start_rejection_reason() == "machine_failure"
+            assert machine.waiting_cycle_reset and machine.pending_reset_cycle_id is None
+            await runtime.handle_start("2")
+            await runtime.send_signal(EventType.MACHINE_CLOSED, "2")
+            assert not machine.waiting_cycle_reset and machine.active_cycle is None
+        warning.assert_not_called()
+    finally:
+        await runtime.stop()
+
+    page = service.list_events(machine_id="2", handling_status=AbnormalHandlingStatus.PENDING, page=1)
+    assert page["total"] == 2
+    missed, original = page["events"]
+    assert original["reason"] == fault and original["event_type"] == EventType.FREQUENCY_CAMERA_FAILED.value
+    assert original["occurrence_count"] == 1
+    assert missed["reason"] == "机器处于故障状态，本次启动未采集"
+    assert missed["detail"] == "频率 USB 摄像头断线；请检查 FREQ2"
+    assert missed["cycle_id"] is None and missed["event_type"] == EventType.MACHINE_STARTED.value
+    assert missed["occurrence_count"] == 3 and missed["event_id"] == "start-3"
+    assert rejection_times[0][0] <= missed["create_time"] <= rejection_times[0][1]
+    last_time = datetime.fromisoformat(missed["last_occurred_time"]).timestamp()
+    assert rejection_times[-1][0] <= last_time <= rejection_times[-1][1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued_start", [False, True])
+async def test_fault_followed_by_stop_has_no_missed_start(camera_environment, monkeypatch, queued_start):
+    """故障后直接停机或停机排空时才处理 START，均只保留原始异常。"""
+    configuration, _ = camera_environment
+    runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
+    try:
+        await runtime.start()
+        await runtime.send_signal(EventType.FREQUENCY_CAMERA_FAILED, "2", "表屏断线")
+        if queued_start:
+            drain = runtime._drain_pending_work
+
+            async def drain_with_start():
+                assert not runtime.machines["2"].accepting_starts
+                await runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, "2"))
+                await drain()
+
+            monkeypatch.setattr(runtime, "_drain_pending_work", drain_with_start)
+    finally:
+        await runtime.stop()
+    original, = runtime.database.abnormal_event_repo.list_events()
+    assert original["reason"] == "表屏断线" and original["occurrence_count"] == 1
 
 
 @pytest.mark.asyncio

@@ -492,15 +492,40 @@ async def test_camera_disconnect_faults_only_its_machine_and_aborts_its_cycle(tm
         assert cycle.state == CycleState.FAILED
         assert cycle.frequency_state == FrequencyState.FAILED
 
-    # 故障机台继续拒收 START，只保留异常记录。
+    # 周期中途断线后，复位前的 START 仍属于原故障周期。
+    if phase == "active":
+        assert machine.waiting_cycle_reset and machine.pending_reset_cycle_id == cycle.cycle_id
+        await send_signal(machine, EventType.MACHINE_STARTED)
+        assert machine.pending_reset_cycle_id == cycle.cycle_id
+        assert not machine.background_audit_tasks
+        await send_signal(machine, EventType.MACHINE_CLOSED)
+
+    # 新一轮 START 单独登记漏采，同一轮重复 START 只记日志。
+    await send_signal(machine, EventType.MACHINE_STARTED)
     await send_signal(machine, EventType.MACHINE_STARTED)
     assert machine.active_cycle is None
     await machine.release_resources("测试结束")
     machine.database.write_cycle_record.assert_not_called()
-    machine.database.save_abnormal_event.assert_called_once()
+    reasons = [call.args[0] for call in machine.database.save_abnormal_event.call_args_list]
+    assert sorted(reasons) == sorted(["频率 USB 摄像头断线", "机器处于故障状态，本次启动未采集"])
     machine.notify_machine_warning.assert_not_called()
     await send_signal(neighbor, EventType.SHUTDOWN)
     await neighbor.release_resources("测试结束")
+
+
+@pytest.mark.asyncio
+async def test_faulted_start_audit_failure_reaches_system(tmp_path):
+    """故障拒收的写库任务由单机收尾，并按既有通道上报写入错误。"""
+    machine, _ = make_machine(tmp_path)
+    await machine.handle_machine_failure(None, "相机断线")
+    error = OSError("审计写入失败")
+    machine.database.save_abnormal_event.side_effect = error
+
+    await send_signal(machine, EventType.MACHINE_STARTED)
+    assert len(machine.background_audit_tasks) == 1
+    await machine.release_resources("测试结束")
+    assert not machine.background_audit_tasks
+    machine.on_system_failure.assert_called_once_with(error)
 
 
 @pytest.mark.asyncio

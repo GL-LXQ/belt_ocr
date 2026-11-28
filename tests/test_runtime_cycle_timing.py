@@ -684,6 +684,9 @@ async def test_abnormal_or_shutdown_cycle_does_not_log_ready_duration(
     # 分别执行机器故障、现场中断和监测资源释放。
     if stop_reason == "failure":
         await machine.handle_machine_failure(context.cycle, "测试相机故障")
+        assert machine.get_cycle_start_rejection_reason() == "active_cycle"
+        await machine.handle_machine_start()
+        assert not machine.background_audit_tasks
     elif stop_reason == "interrupted":
         await machine.end_onsite_phase(interrupted=True)
     else:

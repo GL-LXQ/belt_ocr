@@ -466,17 +466,8 @@ class MachineRuntime:
             )
             return False
 
-        # 机器已经发生故障时，忽略新的启动信号。
-        if rejection_reason == "machine_failure":
-            logger.warning(
-                "机器处于故障状态，已忽略启动 machine_id=%s，原因：%s",
-                self.machine_config.machine_id,
-                summarize_log_reason(self.machine_failure_reason),
-            )
-            return False
-
-        # 还在等待现场复位时，忽略新的启动信号。
-        if rejection_reason == "waiting_reset":
+        # 故障期间也以现场 CLOSE 分轮，复位前重复的 START 只记日志。
+        if self.waiting_cycle_reset:
             logger.warning(
                 "等待现场关闭复位，已忽略启动 machine_id=%s",
                 self.machine_config.machine_id,
@@ -485,6 +476,18 @@ class MachineRuntime:
 
         # 清除旧周期的复位编号，后续 CLOSE 按本轮状态处理。
         self.pending_reset_cycle_id = None
+
+        # 故障机台每轮只登记一次漏采，具体故障原因留在详情中。
+        if rejection_reason == "machine_failure":
+            self.waiting_cycle_reset = True
+            detail = summarize_log_reason(self.machine_failure_reason)
+            logger.warning(
+                "机器处于故障状态，已忽略启动 machine_id=%s，原因：%s",
+                self.machine_config.machine_id,
+                detail,
+            )
+            self.record_rejected_start("机器处于故障状态，本次启动未采集", event, detail=detail)
+            return False
 
         # 相机不可用或仍在采集时，不能开始新的周期。
         if rejection_reason in {"camera_unavailable", "camera_capturing"}:

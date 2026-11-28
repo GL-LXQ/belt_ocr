@@ -690,13 +690,15 @@ def merge_pending_event(connection: sqlite3.Connection, event_fields: dict) -> i
     if pending_row is None:
         return None
 
-    # 历史记录用首次发生时间比较，迟到的上报只累计次数。
+    # 历史记录缺少最近时间时，以原有首次发生时间为准。
     abnormal_event_id, last_occurrence_iso, create_time = pending_row
-    last_timestamp = datetime.fromisoformat(last_occurrence_iso).timestamp() if last_occurrence_iso else create_time
-    if event_fields["create_time"] < last_timestamp:
+    last_occurrence_iso = last_occurrence_iso or format_utc_time(create_time)
+    if event_fields["create_time"] < datetime.fromisoformat(last_occurrence_iso).timestamp():
+        # 较早的后台写入可能晚到，补全首次发生时间并保留最近一次的详情。
         connection.execute(
-            "UPDATE abnormal_events SET occurrence_count = occurrence_count + 1 WHERE abnormal_event_id = ?",
-            (abnormal_event_id,),
+            "UPDATE abnormal_events SET occurrence_count = occurrence_count + 1, create_time = MIN(create_time, ?), "
+            "last_occurred_time = ? WHERE abnormal_event_id = ?",
+            (event_fields["create_time"], last_occurrence_iso, abnormal_event_id),
         )
         return abnormal_event_id
 

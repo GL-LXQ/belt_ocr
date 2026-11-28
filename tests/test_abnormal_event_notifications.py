@@ -233,11 +233,14 @@ def test_concurrent_fault_merging(tmp_path):
             detail=f"第 {report_number} 次", event_id=f"start-{report_number}", occupied=report_number, capacity=50,
             frequency_value_hz=report_number / 2, frequency_meter_serial=f"FM-{report_number}",
         )
+    # 第二次故障先取得写锁，之后补写首次故障，再并发写入后续事件。
+    reported_event_ids = [report_queue_fault(1), report_queue_fault(0)]
     with ThreadPoolExecutor(max_workers=8) as workers:
-        reported_event_ids = list(workers.map(report_queue_fault, range(32)))
+        reported_event_ids.extend(workers.map(report_queue_fault, range(2, 32)))
     assert len(set(reported_event_ids)) == 1
     event_id = reported_event_ids[0]
     merged_event = repository.get_event(event_id)
+    assert merged_event["create_time"] == 100
     assert merged_event["occurrence_count"] == 32 and merged_event["detail"] == "第 31 次"
     assert datetime.fromisoformat(merged_event["last_occurred_time"]).timestamp() == 131
     assert (merged_event["occupied"], merged_event["capacity"], merged_event["frequency_value_hz"]) == (31, 50, 15.5)

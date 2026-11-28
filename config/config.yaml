@@ -65,7 +65,7 @@ frequency:
   # enabled：正式取流并识别频率，启动需有 0～9 模板。
   # capture_only：正式取流并保存 CLOSE 截图，跳过频率识别和模板检查。
   # disabled：监测不打开频率相机，无频率读数和表屏截图。
-  mode: enabled
+  mode: capture_only
   template_directory: frequency_templates    # 实拍数字模板目录；相对路径以 config.yaml 所在目录为基准。
   minimum_frequency_hz: 0.01    # 可接受的最低频率，单位 Hz；低于该值的读数不发送。
   maximum_frequency_hz: 10000    # 可接受的最高频率，单位 Hz；高于该值的读数不发送。
