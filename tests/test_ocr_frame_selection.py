@@ -1,4 +1,4 @@
-"""验证 OCR 按采集顺序保留前 24 张合格帧。"""
+"""验证 OCR 按采集顺序保留目标数的主力图。"""
 
 from types import SimpleNamespace
 
@@ -20,7 +20,7 @@ def test_select_first_qualified_frames_preserves_capture_order_and_pixels(
     # 保留真实图片转换和增强入口，让全部图片通过初筛。
     recognizer = text_recognizer_module.TextRecognizer.__new__(text_recognizer_module.TextRecognizer)
     recognizer.preprocessor = ImagePreprocessor(SimpleNamespace(enabled=False))
-    monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_: ((0.0, 0.0), 0.1))
+    monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_: ((110.0, 0.0), 0.95))
     passed = SimpleNamespace(excluded=False)
     monkeypatch.setattr(text_recognizer_module, "analyze_no_text_frame", lambda image, **options: passed)
     monkeypatch.setattr(text_recognizer_module, "analyze_edge_text", lambda image, **options: passed)
@@ -34,11 +34,11 @@ def test_select_first_qualified_frames_preserves_capture_order_and_pixels(
             device_timestamp=frame_index,
             host_timestamp=frame_index,
             received_monotonic=float(frame_index),
-            width=2,
+            width=320,
             height=2,
             pixel_type=PIXEL_TYPE_MONO8,
             lost_packet_count=0,
-            image_bytes=bytes([frame_index]) * 4,
+            image_bytes=bytes([frame_index]) * 640,
         )
         frames.append(recognizer.create_cycle_frame("cycle-1", "capture-1", "camera-1", camera_frame))
 

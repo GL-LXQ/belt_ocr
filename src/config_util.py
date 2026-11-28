@@ -352,8 +352,8 @@ class AppConfig:
     mvs_development_directory: Path  # MVS SDK 开发目录
     evidence_image_format: str = "jpg"  # 证据图片保存格式：jpg 或 bmp
     frame_screening_memory_limit_mib: int = 4096  # 全部机器图片初筛内存预算，单位 MiB
-    capture_qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT  # 停拍和 OCR 共用的目标合格帧数
-    capture_timeout_ms: int = 5000  # 等待合格帧的采集安全超时时间，毫秒
+    capture_qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT  # 主力图停拍目标与 OCR 输入上限
+    capture_timeout_ms: int = 5000  # 等待主力图满额的采集安全超时时间，毫秒
     camera_timeout_ms: int = 50  # 单次取帧超时，毫秒
     camera_pixel_format: str | None = None  # 公共相机像素格式
     camera_exposure_time_us: float | None = None  # 公共相机曝光时间，微秒
@@ -593,7 +593,7 @@ def read_configuration_settings(configuration_directory: Path) -> dict:
                 "shutdown_timeout_ms": 30000,  # 正常停止等待期限，毫秒
                 "mvs_development_directory": Path("D:/app/HIK/MVS/Development"),  # SDK 目录
                 "mvs_dll_directory": None,  # 使用默认动态库目录
-                "capture_qualified_frame_count": 24,  # 停拍和 OCR 共用的目标合格帧数
+                "capture_qualified_frame_count": 24,  # 主力图停拍目标与 OCR 输入上限
                 "capture_timeout_ms": 5000,  # 采集安全超时，毫秒
                 "camera_timeout_ms": 50,  # 取帧超时，毫秒
                 "camera_pixel_format": "Mono8",  # 相机像素格式
@@ -745,7 +745,7 @@ def load_config(configuration_directory: Path) -> AppConfig:
                 database_path=Path("runtime/measurements.sqlite3"),  # 业务库绝对路径
                 evidence_directory=Path("evidence"),  # 图片目录绝对路径
                 mvs_development_directory=Path("D:/app/HIK/MVS/Development"),  # SDK 路径
-                capture_qualified_frame_count=24,  # 停拍和 OCR 共用的目标合格帧数
+                capture_qualified_frame_count=24,  # 主力图停拍目标与 OCR 输入上限
                 capture_timeout_ms=5000,  # 采集安全超时，毫秒
                 camera_timeout_ms=50,  # 单次取帧超时
                 camera_pixel_format="Mono8",  # 相机像素格式

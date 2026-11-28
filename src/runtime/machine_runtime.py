@@ -673,7 +673,7 @@ class MachineRuntime:
                     capture_task.frame_processing_error = error
                     capture_task.stop_requested.set()
 
-            # 合格帧满额只通知所属采集，不停止频率接收。
+            # 主力图满额只通知所属采集，不停止频率接收。
             def stop_qualified_frame_capture() -> None:
                 capture_task = cycle_context.capture_task
                 if capture_task is not None and not capture_task.lock_released:
@@ -1333,7 +1333,7 @@ class MachineRuntime:
             stop_reason_labels = {
                 "capture_timeout": "采集超时",
                 "external_close": "现场关闭",
-                "qualified_frame_count": "已达合格帧数",
+                "qualified_frame_count": "已达主力图数",
                 "frame_processing_failed": "图片处理失败",
             }
             stop_reason = capture_stats.get("stop_reason")
@@ -2344,11 +2344,13 @@ class MachineRuntime:
             # 图片准备完成后输出保留数量、OCR 图片数量和处理耗时合计。
             processing_stats = getattr(qualified_frames, "stats", None) or FrameProcessingStats(len(cycle_frames))
             logger.info(
-                "图片处理完成，初筛保留：%s张，进入OCR：%s张，处理耗时合计：%.0fms "
+                "图片处理完成，初筛保留：%s张，进入OCR：%s张，处理耗时合计：%.0fms，主力图：%s张，备用图：%s张 "
                 "machine_id=%s cycle_id=%s",
-                processing_stats.edge_remaining_count,
+                processing_stats.displacement_remaining_count,
                 len(qualified_frames),
                 processing_stats.preparation_elapsed_ms,
+                processing_stats.primary_frame_count,
+                processing_stats.displacement_remaining_count - processing_stats.primary_frame_count,
                 cycle.machine_id,
                 cycle.cycle_id,
             )

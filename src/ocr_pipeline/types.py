@@ -36,6 +36,7 @@ class PreparedROIFrame:
     off_y: int
     output_scale_x: float
     output_scale_y: float
+    is_primary: bool = True
 
     @property
     def frame_id(self) -> str:

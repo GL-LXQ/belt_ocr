@@ -3759,15 +3759,19 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         });
 
         const limit = report.qualified_frame_limit;
-        const qualifiedCount = report.funnel?.qualified ?? qualified.length;
+        // 新报告按主力图统计停拍进度，旧报告沿用当时的合格帧口径。
+        const hasFrameRoles = report.frames.some(frame => frame.displacement?.is_primary != null);
+        const quotaFrames = hasFrameRoles ? report.frames.filter(frame => frame.displacement?.is_primary) : qualified;
+        const qualifiedCount = hasFrameRoles ? quotaFrames.length : (report.funnel?.qualified ?? qualified.length);
         const hasLimit = limit > 0;
         const full = hasLimit && qualifiedCount >= limit;
         const quota = hasLimit ? `${qualifiedCount} / ${limit}` : countText(qualifiedCount);
         const firstFrame = report.frames?.[0];
         const firstFrameDelay = timings.start_to_first_frame_ms
           ?? capture.start_to_first_frame_ms ?? firstFrame?.relative_ms;
-        const lastFrame = qualified[qualified.length - 1];
-        const lastTime = timings.start_to_last_qualified_frame_ms ?? lastFrame?.relative_ms;
+        const lastFrame = quotaFrames[Math.min(quotaFrames.length, limit || Infinity) - 1];
+        const lastTime = hasFrameRoles ? lastFrame?.relative_ms
+          : (timings.start_to_last_qualified_frame_ms ?? lastFrame?.relative_ms);
         const votes = orientation?.votes;
         const directionLabel = orientation?.direction != null
           ? `${orientation.direction}°`
@@ -3804,7 +3808,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
             note: `拍照 ${formatMs(timings.capture_ms)}（上限 ${formatMs(capture.capture_timeout_ms)}）`,
             key: 'capture-end',
           }),
-          createOverviewMetric('凑齐合格帧', frameTime(lastFrame, lastTime), {
+          createOverviewMetric(hasFrameRoles ? '主力图停拍进度' : '凑齐合格帧', frameTime(lastFrame, lastTime), {
             key: 'qualified-quota',
             warn: hasLimit && !full,
             note: qualifiedCount && !full ? `未凑齐 · 仅 ${quota} 张` : quota,
@@ -3927,7 +3931,11 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       function buildOverviewFunnel(report, ledger, qualified) {
         const funnel = report.funnel || {};
         const displacement = { keep_first: 0, keep_shifted: 0, keep_low_response: 0, keep_vertical_mismatch: 0 };
-        qualified.forEach((frame) => {
+        // 位移统计包含未送入 OCR 的候选，避免满额后掩盖起步抖动。
+        const candidates = qualified.concat(report.frames.filter(frame =>
+          frame.stage_outcome === 'truncated' && frame.displacement
+        ));
+        candidates.forEach((frame) => {
           const decision = frame.displacement?.decision;
           if (Object.hasOwn(displacement, decision)) displacement[decision] += 1;
         });
@@ -3938,12 +3946,12 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         health.append(`位移达标 ${displacement.keep_shifted} + 首帧基准 ${displacement.keep_first} + `);
         const fallbackText = document.createElement('span');
         fallbackText.textContent = `兜底（低响应 ${displacement.keep_low_response} + 纵移 ${displacement.keep_vertical_mismatch} = ${fallback}）`;
-        if (fallback >= 2 && fallback / qualified.length >= 1 / 3) fallbackText.classList.add('overview-warn');
+        if (fallback >= 2 && fallback / candidates.length >= 1 / 3) fallbackText.classList.add('overview-warn');
         health.append(fallbackText);
-        if (qualified.length > 0 && measured === qualified.length) {
-          health.append(` = ${qualified.length} 帧`);
+        if (candidates.length > 0 && measured === candidates.length) {
+          health.append(` = ${candidates.length} 帧`);
         } else {
-          health.append(` / 共 ${qualified.length} 合格帧`);
+          health.append(` / 共 ${candidates.length} 候选帧`);
         }
 
         const { section, card } = createOverviewSection('04', '筛图漏斗', {

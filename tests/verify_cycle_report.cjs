@@ -98,6 +98,18 @@ renderReport({
 
 const orientation = { direction: 0 };
 renderReport({
+  qualified_frame_limit: 2,
+  frames: [
+    { ...ocrFrame, displacement: { decision: 'keep_first', is_primary: true } },
+    { stage_outcome: 'truncated', displacement: { decision: 'keep_low_response', is_primary: false } },
+    { ...ocrFrame, displacement: { decision: 'keep_vertical_mismatch', is_primary: false } },
+  ],
+}, ({ find }) => {
+  assert.match(find('[data-metric="qualified-quota"]').textContent, /未凑齐 · 仅 1 \/ 2 张/);
+  assert.match(find('#overview-funnel .overview-health').textContent, /低响应 1 \+ 纵移 1 = 2.*= 3 帧/);
+});
+
+renderReport({
   frames: [{ ...ocrFrame, ocr: { lines: [], detection: {} } }],
   ocr_final: { ...failed, orientation },
 }, ({ find }) => {

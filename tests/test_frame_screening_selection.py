@@ -1,4 +1,4 @@
-"""验证逐帧初筛与前 24 张合格帧增强共用现有图片规则。"""
+"""验证逐帧初筛与整轮准备共用主备选帧和增强规则。"""
 
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
+from src.config_util import DisplacementFilterConfig
 from src.ocr_pipeline.image_preprocess import ImagePreprocessor
 import src.text_recognizer as text_recognizer_module
 
@@ -136,12 +137,12 @@ def test_incremental_screening_keeps_serial_selection_pixels_and_metadata(monkey
     recognizer = create_recognizer()
     camera_frames = tuple(create_camera_frame(number) for number in range(1, 91))
 
-    # 批量入口完成身份补充、初筛和前 24 张合格帧增强。
+    # 批量入口完成身份补充、初筛和主备选帧增强。
     serial_frames, serial_selection = recognizer.prepare_frames_for_ocr(
         "cycle-1", "capture-1", "camera-1", camera_frames
     )
 
-    # 按采集顺序逐帧初筛，再使用共用入口增强前 24 张合格帧。
+    # 按采集顺序逐帧初筛，再使用共用入口增强入选的 24 张候选图。
     recognizer.reset_displacement_filter("cycle-1", "camera-1")
     stats = text_recognizer_module.FrameProcessingStats(len(camera_frames))
     qualified_roi_frames = []
@@ -187,6 +188,39 @@ def test_select_and_enhance_frames_preserves_empty_selection_statistics():
     assert selection.stats is stats
     assert stats.raw_frame_count == 5
     assert stats.enhanced_count == 0
+
+
+@pytest.mark.parametrize(("count", "target", "expected"), [
+    (10, 4, [1, 4, 6, 8]),
+    (9, 6, [1, 3, 4, 6, 8, 9]),
+    (10, 6, [1, 4, 5, 6, 8, 9]),
+    (10, 7, [1, 2, 4, 6, 8, 9, 10]),
+    (10, 8, [1, 2, 4, 5, 6, 8, 9, 10]),
+    (10, 10, list(range(1, 11))),
+    (10, 24, list(range(1, 11))),
+])
+def test_mixed_candidates_select_and_mark_actual_frames(monkeypatch, count, target, expected):
+    """主力图优先，备用图均匀补位，提交和调试均跟随实际选中的采集序号。"""
+    primary = ((120.0, 0.0), 0.95)
+    low = ((0.0, 0.0), 0.1)
+    vertical = ((0.0, 4.0), 0.95)
+    measurements = iter([low, vertical, primary, low, primary, vertical, primary, primary, low])
+    monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_: next(measurements))
+    passed = SimpleNamespace(excluded=False, to_dict=lambda: {})
+    monkeypatch.setattr(text_recognizer_module, "analyze_no_text_frame", lambda image, **options: passed)
+    monkeypatch.setattr(text_recognizer_module, "analyze_edge_text", lambda image, **options: passed)
+
+    frames = tuple(create_camera_frame(index) for index in range(1, count + 1))
+    records = {}
+    originals, selection = create_recognizer().prepare_frames_for_ocr(
+        "cycle", "capture", "camera", frames, target,
+        displacement_config=DisplacementFilterConfig(min_shift_px=0.5), frame_debug_records=records,
+    )
+    assert list(selection) == [originals[index - 1] for index in expected]
+    assert selection.stats.displacement_remaining_count == count
+    assert selection.stats.primary_frame_count == 5
+    assert [i for i, row in records.items() if row["displacement"]["is_primary"]] == [1, 4, 6, 8, 9]
+    assert {i for i, row in records.items() if row["stage_outcome"] == "truncated"} == set(records) - set(expected)
 
 
 def test_prepare_frames_for_ocr_keeps_zero_frame_failure():

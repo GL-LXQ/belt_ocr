@@ -79,7 +79,7 @@ def test_processing_stats_count_each_stage_once(monkeypatch):
     assert recognizer.preprocessor.call_count == 3
 
 
-def test_only_first_24_qualified_frames_are_enhanced(monkeypatch):
+def test_only_selected_primary_and_backup_frames_are_enhanced(monkeypatch):
     no_text_result = NoTextFilterResult(False, 8, 8, [], (0, 0, 2, 2))
     edge_result = EdgeFilterResult(False, (0, 2), 2, 2, 0.03, 4, 2.0, 10, 20, 10, 40, 0, 0, [])
     recognizer = _create_recognizer(monkeypatch, no_text_result, edge_result)
@@ -88,7 +88,8 @@ def test_only_first_24_qualified_frames_are_enhanced(monkeypatch):
         tuple(_create_frame(index) for index in range(1, 31))
     )
 
-    expected_frame_ids = [f"capture-1-{frame_number}" for frame_number in range(1, 25)]
+    omitted = {4, 9, 14, 18, 23, 28}
+    expected_frame_ids = [f"capture-1-{number}" for number in range(1, 31) if number not in omitted]
     assert [frame.frame_id for frame in selection] == expected_frame_ids
     assert [frame.frame_id for frame in selection.prepared_frames] == expected_frame_ids
     assert selection.stats.edge_remaining_count == 30
@@ -237,7 +238,7 @@ def test_frame_screening_and_enhancement_do_not_emit_per_frame_debug_logs(monkey
     assert frame_debug_records[1]["stage_outcome"] == "passed_screening"
 
 
-def test_selection_uses_first_qualified_frames_and_keeps_pixels_and_evidence(monkeypatch):
+def test_backup_selection_keeps_pixels_and_evidence(monkeypatch):
     # 用不同像素值标记图片，相机帧号使用不连续编号。
     passed_filter = NoTextFilterResult(False, 2, 2, [], None)
     passed_edge = EdgeFilterResult(False, (0, 2), 2, 2, .03, 4, 2., 10, 20, 10, 40, 0, 0, [])
@@ -268,14 +269,15 @@ def test_selection_uses_first_qualified_frames_and_keeps_pixels_and_evidence(mon
         frame_debug_records=frame_debug_records,
     )
 
-    # 核对三十张合格图片中最先采集的二十四张。
-    expected_identifiers = list(range(2, 49, 2))
+    # 核对首张主力图和按采集顺序均匀补入的备用图。
+    omitted = {8, 18, 28, 36, 46, 56}
+    expected_identifiers = [index for index in range(2, 61, 2) if index not in omitted]
     assert enhanced_identifiers == expected_identifiers
     assert selection.stats.raw_frame_count == 60
     assert selection.stats.no_text_remaining_count == 30
     assert selection.stats.edge_remaining_count == 30
     assert selection.stats.enhanced_count == 24
-    assert frame_debug_records[50]["stage_outcome"] == "truncated"
+    assert {index for index, row in frame_debug_records.items() if row["stage_outcome"] == "truncated"} == omitted
 
     # 核对提交像素、身份和缩放元数据，返回完整类别的文字。
     def recognize_images(images):
@@ -301,9 +303,9 @@ def test_selection_uses_first_qualified_frames_and_keeps_pixels_and_evidence(mon
     worker = SimpleNamespace(recognize_prepared_images=recognize_images)
     result = recognizer.recognize_qualified_frames(worker, "cycle-1", tuple(frames), selection)
     assert result.review_reason is None
-    assert result.selected_frames == (frames[11],)
-    assert result.line_frame_ids == (("capture-1-120",),) * 4
-    assert result.selected_frames[0].camera_frame.image_bytes == bytes([12]) * 4
+    assert result.selected_frames == (frames[13],)
+    assert result.line_frame_ids == (("capture-1-140",),) * 4
+    assert result.selected_frames[0].camera_frame.image_bytes == bytes([14]) * 4
 
 
 def test_stage_timings_count_only_executed_operations(monkeypatch):

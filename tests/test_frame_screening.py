@@ -44,12 +44,14 @@ def create_frame(frame_number=1):
     )
 
 
-def prepare_roi_frame(frame, stats):
+def prepare_roi_frame(frame, stats, *, is_primary=True):
     """记录通过初筛的图片，ROI 直接引用相机像素。"""
     # 更新三个初筛阶段的完成数量和耗时。
     stats.roi_frame_count += 1
     stats.no_text_remaining_count += 1
     stats.edge_remaining_count += 1
+    stats.displacement_remaining_count += 1
+    stats.primary_frame_count += int(is_primary)
     stats.roi_elapsed_ms += 1.0
     stats.no_text_elapsed_ms += 2.0
     stats.edge_elapsed_ms += 3.0
@@ -57,6 +59,7 @@ def prepare_roi_frame(frame, stats):
     # 保留原始周期帧和共享像素的 ROI。
     return PreparedROIFrame(
         original_frame=frame,
+        is_primary=is_primary,
         roi_image=convert_mono8_frame_to_array(frame.camera_frame),
         roi_width=2,
         roi_height=2,
@@ -114,24 +117,25 @@ async def test_qualified_limit_counts_only_passed_frames_and_notifies_once(worke
 
 @pytest.mark.asyncio
 async def test_out_of_order_qualified_limit_keeps_earliest_capture_frames():
-    """后续图片先满额时，仍等待早期在途图片并按采集顺序保留前 24 张。"""
+    """后续主力图先满额时，等待早期在途图，准确截断备用图和超额主力图。"""
     first_started = threading.Event()
     allow_first = threading.Event()
     limit_reached = threading.Event()
 
-    def filter_frame(frame, frame_index, stats):
+    def filter_frame(frame, frame_index, stats, *, debug_record):
         if frame_index == 1:
             first_started.set()
             assert allow_first.wait(2)
-        return prepare_roi_frame(frame, stats)
+        debug_record["stage_outcome"] = "passed_screening"
+        return prepare_roi_frame(frame, stats, is_primary=frame_index not in (2, 7))
 
     worker = create_worker(filter_frame, workers=2, capacity=32)
-    context = worker.begin_cycle(create_cycle(), lambda error: None, limit_reached.set)
+    context = worker.begin_cycle(create_cycle(), lambda error: None, limit_reached.set, collect_debug=True)
     try:
-        # 挂起首张，允许另一线程完成其余二十四张。
+        # 挂起首张，允许另一线程完成二十四张主力图与两张备用图。
         worker.submit_frame(context, create_frame(1), 1)
         assert await asyncio.to_thread(first_started.wait, 1)
-        for frame_index in range(2, 26):
+        for frame_index in range(2, 28):
             worker.submit_frame(context, create_frame(frame_index), frame_index)
         context.finish_capture()
         assert await asyncio.to_thread(limit_reached.wait, 1)
@@ -143,9 +147,12 @@ async def test_out_of_order_qualified_limit_keeps_earliest_capture_frames():
         worker.recognizer.preprocessor = SimpleNamespace(
             process=lambda image: SimpleNamespace(image=image, scale_x=1.0, scale_y=1.0),
         )
-        selection = worker.recognizer.select_and_enhance_frames(qualified, stats)
-        assert [frame.camera_frame.frame_number for frame in selection] == list(range(1, 25))
-        assert len(qualified) == 25
+        records = context.get_debug_records()
+        selection = worker.recognizer.select_and_enhance_frames(qualified, stats, frame_debug_records=records)
+        assert [frame.camera_frame.frame_number for frame in selection] == [i for i in range(1, 27) if i not in (2, 7)]
+        assert {i for i, row in records.items() if row["stage_outcome"] == "truncated"} == {2, 7, 27}
+        assert len(qualified) == stats.displacement_remaining_count == 27
+        assert stats.primary_frame_count == 25
     finally:
         allow_first.set()
         await asyncio.to_thread(worker.close)

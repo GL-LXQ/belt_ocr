@@ -70,7 +70,7 @@ class FrameScreeningContext:
         self._loop = asyncio.get_running_loop()
         self.completion = self._loop.create_future()
 
-        # 固定本轮用于停拍的目标合格帧数、传感器行偏移和调试采集开关。
+        # 固定本轮用于停拍的目标主力图数、传感器行偏移和调试采集开关。
         self.qualified_frame_count = qualified_frame_count
         self.sensor_roi_y = sensor_roi_y
         self.collect_debug = collect_debug
@@ -219,8 +219,8 @@ class FrameScreeningWorker:
         Args:
             cycle: 本轮业务身份和相机信息。
             on_failure: 首次失败时停止所属采集的线程安全回调。
-            on_qualified_limit: 合格图片达到目标数量时停止所属采集的线程安全回调。
-            qualified_frame_count: 本轮目标合格帧数。
+            on_qualified_limit: 主力图达到目标数量时停止所属采集的线程安全回调。
+            qualified_frame_count: 本轮目标主力图数。
             sensor_roi_y: 本机采集 ROI 在传感器上的起始行。
             displacement_config: 本机本次监测的位移参数。
             collect_debug: 是否在初筛期间收集逐帧调试明细。
@@ -423,13 +423,15 @@ class FrameScreeningWorker:
                 if not context.cancelled and context.error is None:
                     if prepared_roi_frame is not None:
                         context._qualified_roi_frames[frame_index] = prepared_roi_frame
-                        if len(context._qualified_roi_frames) == context.qualified_frame_count:
-                            limit_callback = context._on_qualified_limit
+                        if prepared_roi_frame.is_primary:
+                            context.stats.primary_frame_count += 1
+                            if context.stats.primary_frame_count == context.qualified_frame_count:
+                                limit_callback = context._on_qualified_limit
                     context._cycle_frames[frame_index] = cycle_frame
                     if debug_record is not None:
                         context._frame_debug_records[frame_index] = debug_record
 
-            # 合格帧满额后只通知所属采集，继续完成已经交接的图片。
+            # 主力图满额后只通知所属采集，继续完成已经交接的图片。
             if limit_callback is not None:
                 limit_callback()
         except OcrAbortedError:

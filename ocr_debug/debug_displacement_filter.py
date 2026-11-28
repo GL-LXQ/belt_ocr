@@ -31,10 +31,10 @@ from src.ocr_pipeline.image_preprocess import prepare_roi
 DECISION_REASONS = {
     "discard_no_text": "疑似文字聚集数量不足",
     "discard_edge": "左右边缘存在疑似文字",
-    "keep_first": "首张合格帧入选，建立位移基准",
-    "keep_shifted": "相对基准位移达标，保留并更新基准",
-    "keep_low_response": "相位响应不足，按宽进保留并更新基准",
-    "keep_vertical_mismatch": "纵向偏移超限，按宽进保留并更新基准",
+    "keep_first": "首张主力图，建立位移基准",
+    "keep_shifted": "相对基准位移达标，作为主力图并更新基准",
+    "keep_low_response": "相位响应不足，作为备用图并更新基准",
+    "keep_vertical_mismatch": "纵向偏移超限，作为备用图并更新基准",
     "discard_insufficient_shift": "相对基准高度相似且位移不足",
 }
 IMAGE_SUFFIXES = {".bmp", ".jpg", ".jpeg", ".png", ".tif", ".tiff"}

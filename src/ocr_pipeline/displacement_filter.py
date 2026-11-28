@@ -38,11 +38,17 @@ class DisplacementFilterResult:
     baseline_after_frame_index: int | None
     motion_box: tuple[int, int, int, int]
 
+    @property
+    def is_primary(self) -> bool:
+        """首张基准图和横移达标图计入停拍名额。"""
+        return self.decision in (DECISION_KEEP_FIRST, DECISION_KEEP_SHIFTED)
+
     def to_dict(self) -> dict:
         """返回可序列化的单帧位移数据。"""
         return {
             "excluded": self.excluded,
             "decision": self.decision,
+            "is_primary": self.is_primary,
             "shift_x": self.shift_x,
             "shift_y": self.shift_y,
             "response": self.response,

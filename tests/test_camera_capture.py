@@ -865,7 +865,7 @@ def test_capture_preserves_read_and_frame_number_diagnostics(
         "stop_reason", "stop_reason_text", "expected_frame_count",
     ),
     [
-        (3000, None, "qualified_frame_count", "达到24张合格帧", 3),
+        (3000, None, "qualified_frame_count", "达到24张主力图", 3),
         (15, None, "capture_timeout", "采集超时", 2),
         (3000, 1, "external_close", "现场关闭", 1),
     ],

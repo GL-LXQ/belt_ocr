@@ -33,10 +33,10 @@ class CaptureTask:
     close_deadline: float = field(default=math.inf, init=False)  # 首次现场 CLOSE 入队时刻
     capture_finished: asyncio.Event = field(default_factory=asyncio.Event)  # 采集与停流结束通知
     lock_released: bool = False  # 所属采集锁是否已归还
-    capture_timeout_ms: int = 3000  # 等待合格帧的采集安全超时毫秒数
-    qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT  # 本轮目标合格帧数
-    qualified_frame_limit_reached: threading.Event = field(default_factory=threading.Event)  # 合格帧满额通知
-    qualified_limit_at: float = field(default=math.inf, init=False)  # 初筛合格帧达到目标的时刻
+    capture_timeout_ms: int = 3000  # 等待主力图满额的采集安全超时毫秒数
+    qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT  # 本轮目标主力图数
+    qualified_frame_limit_reached: threading.Event = field(default_factory=threading.Event)  # 主力图满额通知
+    qualified_limit_at: float = field(default=math.inf, init=False)  # 初筛主力图达到目标的时刻
     capture_fps: float | None = None  # 本轮固定帧率
     frame_loss_statistics: dict[str, int] = field(default_factory=dict, init=False)  # 本轮停流时的坏帧和跳号统计
 
@@ -62,7 +62,7 @@ class CaptureTask:
         self.stop_requested.set()
 
     def mark_qualified_limit(self) -> None:
-        """记录合格帧满额时刻，通知采集线程在本次读取完成后停拍。"""
+        """记录主力图满额时刻，通知采集线程在本次读取完成后停拍。"""
         self.qualified_limit_at = time.monotonic()
         self.qualified_frame_limit_reached.set()
 
@@ -99,7 +99,7 @@ class CaptureTask:
                         "cold_start_duration_ms": 0,  # 本轮冷启动窗口，关闭时为 0
                         "cold_start_interval_ms": 0,  # 本轮冷启动抽帧间隔，关闭时为 0
                         "capture_timeout_ms": 3000,  # 采集安全超时上限
-                        "qualified_frame_count": 24,  # 本轮目标合格帧数
+                        "qualified_frame_count": 24,  # 本轮目标主力图数
                         "stop_reason": "qualified_frame_count",  # 停止原因
                         "actual_frame_rate_fps": 0.0,  # 主机实际收到的有效帧平均 FPS
                         "target_capture_fps": 80.0,  # 本轮固定帧率目标
@@ -472,8 +472,8 @@ class Camera:
             publish_event: 整轮采集结果的事件发送入口。
             on_system_failure: 系统故障回调，把采集异常交给运行时处理。
             capture_executor: 本次监测共用的采集专用线程池。
-            capture_timeout_ms: 等待合格帧的采集安全超时毫秒数。
-            qualified_frame_count: 本轮停拍和 OCR 共用的目标合格帧数。
+            capture_timeout_ms: 等待主力图满额的采集安全超时毫秒数。
+            qualified_frame_count: 本轮停拍和 OCR 共用的目标主力图数。
 
         Returns:
             返回示例：
@@ -834,7 +834,7 @@ class Camera:
         # 将本轮原始停止原因转换为中文说明。
         stop_reason = result.statistics["stop_reason"]
         stop_reason_text = {
-            "qualified_frame_count": f"达到{capture_task.qualified_frame_count}张合格帧",
+            "qualified_frame_count": f"达到{capture_task.qualified_frame_count}张主力图",
             "capture_timeout": "采集超时",
             "external_close": "现场关闭",
             "frame_processing_failed": "图片处理失败",

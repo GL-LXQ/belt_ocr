@@ -58,7 +58,7 @@ class SimulatedStreamingCamera:
         self.capture_round = 0
         self.frame_sequence = 0
         self.captured_frames = {}
-        self.image_size = (2, 2)
+        self.image_size = (320, 2)
         self.stopped = threading.Event()
 
         # 配置单次取帧的受控等待。
@@ -179,8 +179,8 @@ async def create_runtime(
     recognizer.request_abort = Mock()
     recognizer.close_async = AsyncMock()
 
-    # 模拟低相位响应，保留通过前置初筛的各帧。
-    monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_: ((0.0, 0.0), 0.1))
+    # 模拟横移达标，让通过前置初筛的图片计入停拍名额。
+    monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_: ((110.0, 0.0), 0.95))
 
     # 受控筛选器保留每帧处理顺序，避免图片内容影响并发测试。
     monkeypatch.setattr(
@@ -344,7 +344,7 @@ async def test_configured_qualified_count_controls_capture_and_ocr(
         if parallel:
             assert context.capture_task.qualified_frame_limit_reached.is_set()
             assert summary["stop_reason"] == "qualified_frame_count"
-            assert f"停止原因：达到{qualified_frame_count}张合格帧" in caplog.text
+            assert f"停止原因：达到{qualified_frame_count}张主力图" in caplog.text
         assert runtime.failure is None
 
 
@@ -570,6 +570,47 @@ async def test_rejected_fixed_fps_allows_retry_with_same_snapshot_after_device_r
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("uncertain", [((0.0, 0.0), 0.1), ((0.0, 4.0), 0.95)])
+async def test_startup_backups_wait_for_later_primary_frames(tmp_path, monkeypatch, uncertain):
+    """起步积累超过 24 张备用图后继续拍，OCR 收到首张和随后跑稳的主力图。"""
+    async with create_runtime(tmp_path, monkeypatch, frame_count=None, worker_count=3) as runtime:
+        # 第一张建立基准，随后三十张模拟抖动，再恢复可靠横移。
+        measurements = iter([uncertain] * 30)
+        monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_: next(measurements, ((110.0, 0.0), 0.95)))
+
+        # 按送入模型的像素标记返回印字。起步时只有八位号，长码在跑稳后才出现。
+        sent_numbers = []
+        recognizer = runtime.machines["1"].text_recognizer
+        recognizer.final_text_min_confidence = 0.9
+
+        def read_images(images):
+            results = []
+            for _, _, _, _, pixels, _ in images:
+                number = pixels[0] - 40
+                sent_numbers.append(number)
+                text = "1234567A" if number < 32 else "2449787VEGAX6EPJ1152"
+                line = {"text": text, "confidence": 0.99, "bbox": [20, 0, 180, 2]}
+                results.append({"blocks": [{"lines": [line]}]})
+            return results
+
+        async def recognize_frames(process, cycle_id, cycle_frames, selection):
+            reader = SimpleNamespace(recognize_prepared_images=read_images)
+            return recognizer.recognize_qualified_frames(reader, cycle_id, cycle_frames, selection)
+
+        monkeypatch.setattr(recognizer, "recognize_qualified_frames_async", recognize_frames)
+        context = await start_cycle(runtime)
+        await wait_until(lambda: context.cycle.ocr_state == OCRState.COMPLETED)
+
+        stats = context.frame_screening.stats
+        assert stats.primary_frame_count >= 24
+        assert stats.displacement_remaining_count - stats.primary_frame_count == 30
+        assert context.cycle.capture_summary["stop_reason"] == "qualified_frame_count"
+        assert sent_numbers == [1, *range(32, 55)]
+        assert context.cycle.ocr_result.recognized_lines == ("2449787VEGAX6EPJ1152", "1234567A")
+        assert context.cycle.ocr_result.review_reason is None
+
+
+@pytest.mark.asyncio
 async def test_qualified_capture_counts_passed_frames_and_keeps_frequency_running(tmp_path, monkeypatch, caplog):
     """无字和边缘过滤均不占名额，满额停拍后仍继续接收本轮频率。"""
     caplog.set_level(logging.DEBUG, logger="src")
@@ -602,7 +643,7 @@ async def test_qualified_capture_counts_passed_frames_and_keeps_frequency_runnin
         assert context.cycle.capture_summary["stop_reason"] == "qualified_frame_count"
         assert context.capture_task.qualified_frame_limit_reached.is_set()
         assert not machine.camera.is_capturing
-        assert "停止原因：达到24张合格帧" in caplog.text
+        assert "停止原因：达到24张主力图" in caplog.text
 
         # 首末帧范围写入统计，采集结束后本轮频率仍然处于接收状态。
         summary = context.cycle.capture_summary

@@ -10,13 +10,13 @@
 
 **整体运行逻辑**：
 > 工控机同时管理多台皮带机，每机独立绑定海康工业相机、Modbus DI 启停通道和 Gates 508C 表屏 UVC 摄像头。
-> Modbus DI 去抖上升沿触发 `START` 后分配独立 `cycle_id`，并行执行“海康硬裁抓拍 → 冷启动节拍抽帧 → 实时初筛（无字/边缘/位移去重，满 24 帧、超 5 秒或 `CLOSE` 停拍）→ 图像增强与独立 OCR 进程池（两阶段 DET/判向/REC/归列投票）”和“频率表屏采集”。
+> Modbus DI 去抖上升沿触发 `START` 后分配独立 `cycle_id`，并行执行“海康硬裁抓拍 → 冷启动节拍抽帧 → 实时初筛（无字/边缘/位移去重，满 24 张主力图、超 5 秒或 `CLOSE` 停拍）→ 图像增强与独立 OCR 进程池（两阶段 DET/判向/REC/归列投票）”和“频率表屏采集”。
 > 单机运行时按入队序号判定启停先后，带周期号的 `CLOSE` 只对匹配周期停拍。海康以本轮 `CLOSE` 入队时刻为取帧截止，保留此前已发起读取的尾帧。现场结束且停拍、OCR、频率均收尾后，先落盘证据原图，再按本地完成月份写入 SQLite 分库并由触发器同步 FTS5 索引。采集中途断帧、OCR 需复核或缺少频率的周期标待复核。
 > 桌面端提供三工位 3D 总览、跨月历史检索（含备用字）与人工复核编辑、异常事件排查，以及频率/皮带双相机调试工作台。
 
 **核心流程与对应入口**：
 1. **周期启动与边拍边筛**：DI 上升沿触发 `src/runtime/machine_runtime.py:MachineRuntime.handle_machine_start`（IO 监听与重连在 `src/runtime/system_runtime.py:listen_io`）；海康相机连接预检与每轮复核帧率（`src/camera/hikrobot_sdk.py:prepare_capture_fps`、`src/camera/camera.py:CaptureTask.run_capture`），在 `START` 起算的冷启动窗内按单机节拍放行有效帧并连续编号交接初筛；单机初筛线程做 Mono8 转换、无字/边缘初筛与锚点相位位移去重（`src/frame_screening.py:FrameScreeningWorker._screen_frame` -> `src/text_recognizer.py:TextRecognizer._filter_frame_for_ocr` -> `src/ocr_pipeline/image_filters.py` / `displacement_filter.py:CycleDisplacementFilter.evaluate_frame`）。
-2. **两阶段 DET、判向、REC 与终选**：合格帧增强后送独立 OCR 子进程池（`MachineRuntime.run_ocr_pipeline` -> `src/ocr_pipeline/image_preprocess.py` / `ocr_worker_pool.py`）；后端执行一检 DET、文字组投票判向（`group_orientation.py`）、裁边摆正补边（`second_detection_image.py`）、二检 DET、同行碎框合并（`second_detection_box_merge.py`）与 REC（`ocr_engine.py` -> `backends/paddle_ocr_backend.py`）；`TextRecognizer.generate_final_text_and_images` 完成清洗、单图归列与全周期投票生成正式字、备用字与 OCR 复核原因。
+2. **两阶段 DET、判向、REC 与终选**：首张及横移达标帧作为主力图优先入选，低响应及纵移超限帧按剩余名额均匀补齐，按采集顺序增强后送独立 OCR 子进程池（`MachineRuntime.run_ocr_pipeline` -> `src/ocr_pipeline/image_preprocess.py` / `ocr_worker_pool.py`）；后端执行一检 DET、文字组投票判向（`group_orientation.py`）、裁边摆正补边（`second_detection_image.py`）、二检 DET、同行碎框合并（`second_detection_box_merge.py`）与 REC（`ocr_engine.py` -> `backends/paddle_ocr_backend.py`）；`TextRecognizer.generate_final_text_and_images` 完成清洗、单图归列与全周期投票生成正式字、备用字与 OCR 复核原因。
 3. **频率采集与结算**：`enabled` 模式校验 0～9 模板，跟踪期初基准、测量波浪与连续稳数；正常 `CLOSE` 依据入队快照结算，测量中或补读无新数时进入停拍起算短尾窗（默认 1200 ms），超时未稳转缺频率复核（`src/frequency_adapter.py`、`src/frequency_vision.py`、`MachineRuntime.begin_onsite_close` / `finish_frequency_tail`）。`capture_only` 仅取 `CLOSE` 表屏 ROI，`disabled` 跳过设备，两档均转缺频率复核。补读与收尾截图共用取帧单调时间，限于本轮 START 起采到的画面；在线停帧时截图留空并提示所属机台。
 4. **证据保存与周期落库**：`MachineRuntime.try_finalize_cycle_result` / `store_cycle_result` -> `src/evidence_storage.py` 先落盘皮带原图与 `frequency/frequency.jpg`，再经写锁建/验当月库并幂等落库（`src/database.py:write_cycle_record` -> `src/repo/cycle_record_repo.py:ensure_month_database` / `insert_or_verify_record`）；月库异常回滚本轮新图、记异常并停机保护。
 5. **历史检索、复核与事后编辑**：桌面端 `desktop/src/views/HistoryView.vue` + `composables/useRecords.ts` -> `src/api/cycle_record_routes.py`（`/records`、`/records/{cycle_id}`、`/review`、`/frequency`）-> `src/service/cycle_record_service.py`（搜索词标准化、`find_backup_matches`、修订校验与未选图清理）-> `src/repo/cycle_record_repo.py`（`get_record_page`、`_build_text_condition`）。

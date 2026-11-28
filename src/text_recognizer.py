@@ -84,6 +84,7 @@ class FrameProcessingStats:
     edge_elapsed_ms: float = 0.0
     enhancement_elapsed_ms: float = 0.0
     preparation_elapsed_ms: float = 0.0
+    primary_frame_count: int = 0
 
 
 class PreparedFrameSelection(tuple):
@@ -721,12 +722,15 @@ class TextRecognizer:
 
         # 统计通过全部初筛的图片数量并标记通过初筛。
         stats.displacement_remaining_count += 1
+        if displacement_result.is_primary:
+            stats.primary_frame_count += 1
         if debug_record is not None:
             debug_record["stage_outcome"] = "passed_screening"
 
         # 保存 ROI 图片、原始帧和坐标还原信息。
         return PreparedROIFrame(
             original_frame=frame,
+            is_primary=displacement_result.is_primary,
             roi_image=roi_image,
             roi_width=int(roi_image.shape[1]),
             roi_height=int(roi_image.shape[0]),
@@ -898,7 +902,7 @@ class TextRecognizer:
         *,
         frame_debug_records: dict[int, dict] | None = None,
     ) -> PreparedFrameSelection:
-        """按目标数量增强采集顺序最靠前的初筛合格帧。
+        """优先选主力图，用均匀抽取的备用图补足名额，再按采集顺序增强。
 
         Args:
             qualified_roi_frames: 原始采集序号和合格 ROI，按采集顺序排列。
@@ -909,13 +913,29 @@ class TextRecognizer:
         Returns:
             按原始顺序保存的选中原始帧、增强帧和本轮统计。
         """
-        # 按采集顺序和目标数量保留合格图片。
-        selected_roi_frames = qualified_roi_frames[:qualified_frame_count]
+        selected_roi_frames = qualified_roi_frames
+        if len(qualified_roi_frames) > qualified_frame_count:
+            # 主力图按采集顺序占用名额；备用图按自身采集顺序补位。
+            primary_indices = [index for index, frame in qualified_roi_frames if frame.is_primary]
+            selected_indices = set(primary_indices[:qualified_frame_count])
+            remaining = qualified_frame_count - len(selected_indices)
+            if remaining:
+                backup_indices = [index for index, frame in qualified_roi_frames if not frame.is_primary]
+                last = len(backup_indices) - 1
+                if remaining == 1:
+                    selected_indices.add(backup_indices[last // 2])
+                else:
+                    selected_indices.update(
+                        backup_indices[round(slot * last / (remaining - 1))] for slot in range(remaining)
+                    )
 
-        # 记录超限帧。其余合格帧要等 IPC 实际发送后才计入 OCR。
-        if frame_debug_records is not None:
-            for frame_index, _ in qualified_roi_frames[qualified_frame_count:]:
-                frame_debug_records[frame_index]["stage_outcome"] = "truncated"
+            # 恢复采集顺序，只给实际未入选的候选图标记截断。
+            selected_roi_frames = []
+            for frame_index, frame in qualified_roi_frames:
+                if frame_index in selected_indices:
+                    selected_roi_frames.append((frame_index, frame))
+                elif frame_debug_records is not None:
+                    frame_debug_records[frame_index]["stage_outcome"] = "truncated"
 
         # 只对选中的合格 ROI 执行图像增强。
         prepared_frames: list[PreparedOCRFrame] = []
