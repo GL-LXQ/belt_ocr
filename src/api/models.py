@@ -20,6 +20,18 @@ class ApiResult(BaseModel, Generic[ResponseData]):
     message: str = ""
 
 
+class RecordPageData(BaseModel):
+    """历史页在可读月份中的分页结果，以及本次未能读取的月份。"""
+
+    records: list[dict[str, JsonValue]]
+    page: int
+    page_size: int
+    total: int
+    total_capped: bool
+    total_pages: int
+    unavailable_months: list[str]
+
+
 class GpuMemoryStatus(BaseModel):
     """定义 GPU 显存查询接口的响应数据。"""
 

@@ -9,6 +9,14 @@ let records: ReturnType<typeof useRecords>
 let wrapper: VueWrapper
 const visible = ref(true)
 const requests: URL[] = []
+const emptyPage = {
+  records: [],
+  page: 1,
+  page_size: 20,
+  total: 0,
+  total_pages: 1,
+  unavailable_months: [],
+}
 
 beforeEach(async () => {
   // 记录实际 GET 参数并返回三页记录。
@@ -22,11 +30,10 @@ beforeEach(async () => {
       const data = url.pathname.endsWith('/machines')
         ? { machines: [] }
         : {
-            records: [],
+            ...emptyPage,
             page: Number(url.searchParams.get('page')),
             total: 60,
             total_pages: 3,
-            page_size: 20,
           }
       return new Response(JSON.stringify({ success: true, data }))
     }),
@@ -201,7 +208,7 @@ describe('历史组合查询参数', () => {
     expect(records.filterNotice.value).toBe('')
     expect(requests.at(-1)!.searchParams.get('text_query')).toBeNull()
     expect(requests.at(-1)!.searchParams.get('additional_text_conditions')).toBeNull()
-    records.data.value = { records: [], total: 0, total_pages: 1, page: 1, page_size: 20 }
+    records.data.value = { ...emptyPage }
     expect(records.canSearchAllDates.value).toBe(false)
 
     // 长文本类别可提交去掉空白后的短片段。
@@ -250,12 +257,12 @@ describe('历史组合查询参数', () => {
     records.filters.value.machine_id = '2'
     records.filters.value.additional_text_conditions = [{ length: '3', text: '' }]
     await records.search()
-    records.data.value = { records: [], total: 0, total_pages: 1, page: 1, page_size: 20 }
+    records.data.value = { ...emptyPage }
     expect(records.canSearchAllDates.value).toBe(false)
 
     records.filters.value.additional_text_conditions = [{ length: '3', text: '832' }]
     await records.search()
-    records.data.value = { records: [], total: 0, total_pages: 1, page: 1, page_size: 20 }
+    records.data.value = { ...emptyPage }
     expect(records.canSearchAllDates.value).toBe(true)
     records.filters.value.text_query = 'DRAFT'
     await records.searchAllDates()

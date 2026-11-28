@@ -1,24 +1,37 @@
 """管理周期结果表的字段转换、写入、历史查询和人工复核。"""
 
 import json
+import logging
 import os
 import re
 import sqlite3
 import time
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from src.exceptions import CommitIntegrityConflictError, MonthSchemaError
+from src.exceptions import CommitIntegrityConflictError, HistoryReadError, MonthSchemaError
 from src.repo.sqlite_config import (
     DATABASE_WRITE_LOCK,
     SQLITE_BUSY_TIMEOUT_SECONDS,
     configure_sqlite_connection,
     is_sqlite_busy_error,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def _note_month_failure(
+    month_path: Path, error: OSError | sqlite3.Error, unavailable_months: list[str],
+) -> None:
+    """记录单月读取故障，SQL 参数等程序错误直接上抛。"""
+    if isinstance(error, (sqlite3.InterfaceError, sqlite3.ProgrammingError, sqlite3.IntegrityError)):
+        raise error
+    unavailable_months.append(month_path.stem)
+    logger.warning("历史查询跳过月库 %s，原因：%s", month_path.name, error)
 
 
 def get_local_finish_date(finish_time: str) -> date:
@@ -223,20 +236,73 @@ class CycleRecordRepo:
             cycle_id: 采集、模拟或手工提供的周期编号。
 
         Returns:
-            所属月库路径，找不到周期时为空。
+            所属月库路径。完整查询无匹配时为空，未能查全时抛出 HistoryReadError。
         """
-        # 同一周期的详情、缩略图与复核共用上次查到的月库。
-        location = self._last_location
-        if location and location[0] == cycle_id and location[1].is_file():
-            return location[1]
+        with self._locate_record(cycle_id) as match:
+            return match[0] if match is not None else None
 
-        # 遍历已有月库，只缓存成功定位的编号。
-        for month_path in self.list_month_databases():
-            with self.open_month_database(month_path) as connection:
-                if connection.execute("SELECT 1 FROM cycle_records WHERE cycle_id = ?", (cycle_id,)).fetchone():
-                    self._last_location = (cycle_id, month_path)
-                    return month_path
-        return None
+    def _iter_record_months(self, cycle_id: str) -> Iterator[Path]:
+        """优先尝试缓存的月库，仅在未命中时枚举其余月份。"""
+        location = self._last_location
+        cached = location[1] if location and location[0] == cycle_id else None
+        if cached is not None and cached.is_file():
+            yield cached
+        else:
+            cached = None
+        yield from (path for path in self.list_month_databases() if path != cached)
+
+    @contextmanager
+    def _locate_record(
+        self,
+        cycle_id: str,
+        statement: str = "SELECT 1 FROM cycle_records WHERE cycle_id = ?",
+        *,
+        month_path: Path | None = None,
+        write_attempt: int | None = None,
+    ) -> Iterator[tuple[Path, sqlite3.Connection, sqlite3.Row] | None]:
+        """在同一连接定位并交付周期，只有单月读取失败时才继续查找。
+
+        Args:
+            cycle_id: 要精确匹配的周期编号。
+            statement: 主键或详情查询，均以周期编号为唯一参数。
+            month_path: 后台巡检指定的月库，其访问错误由巡检处理。
+            write_attempt: 写操作的尝试序号，首次定位遇忙时交还原有重试流程。
+
+        Returns:
+            提供命中的月库、连接和查询行，完整查询无匹配时提供空值。
+        """
+        unavailable_months = []
+        paths = [month_path] if month_path is not None else self._iter_record_months(cycle_id)
+        for path in paths:
+            with ExitStack() as resources:
+                try:
+                    connection = resources.enter_context(
+                        self.open_month_database(path, read_only=write_attempt is None)
+                    )
+                    connection.row_factory = sqlite3.Row
+                    row = connection.execute(statement, (cycle_id,)).fetchone()
+                except (OSError, sqlite3.Error) as error:
+                    if month_path is not None:
+                        raise
+                    if (
+                        write_attempt == 0
+                        and isinstance(error, sqlite3.OperationalError)
+                        and is_sqlite_busy_error(error)
+                    ):
+                        raise
+                    _note_month_failure(path, error, unavailable_months)
+                    continue
+
+                # 缓存只决定先读哪一个文件，实际读到记录后才交给调用方执行操作。
+                if row is not None:
+                    if month_path is None:
+                        self._last_location = (cycle_id, path)
+                    yield path, connection, row
+                    return
+
+        if unavailable_months:
+            raise HistoryReadError(sorted(unavailable_months, reverse=True))
+        yield None
 
     def resolve_machine_names(self, records: list[dict]) -> None:
         """用在册机台名称、采集快照或机台编号填充显示名称。"""
@@ -638,7 +704,7 @@ class CycleRecordRepo:
                     "reviewed_lines": None,  # 人工修改文字 JSON
                 }]
         """
-        return self.get_record_page(
+        page = self.get_record_page(
             review_status,
             machine_id,
             limit,
@@ -649,7 +715,11 @@ class CycleRecordRepo:
             text_length=text_length,
             additional_text_conditions=additional_text_conditions,
             include_backup_text=include_backup_text,
-        )["records"]
+        )
+        # 旧接口只返回记录数组，无法随部分结果披露漏查月份。
+        if page["unavailable_months"]:
+            raise HistoryReadError(page["unavailable_months"])
+        return page["records"]
 
     def get_record_page(
         self,
@@ -700,6 +770,7 @@ class CycleRecordRepo:
                     ],
                     "total": 1,  # 各月累计命中数，最多为 max_total_count
                     "total_capped": False,  # 命中记录是否达到上限
+                    "unavailable_months": [],  # 已尝试但未能读取的月份，按月倒序
                 }
         """
         # 为统计和当前页生成同一组筛选条件。
@@ -720,35 +791,36 @@ class CycleRecordRepo:
         remaining_offset = offset
         page_limit = max(0, min(limit, max_total_count - offset))
 
-        # 每个月的统计与明细共用读快照。
-        for month_path in self.list_month_databases(start_finish_time, end_finish_time):
-            with self.open_month_database(month_path) as connection, connection:
-                connection.row_factory = sqlite3.Row
-                connection.execute("BEGIN")
+        # 目录枚举错误上抛。每个月的统计与明细共用读快照。
+        month_paths = self.list_month_databases(start_finish_time, end_finish_time)
+        unavailable_months = []
+        for month_path in month_paths:
+            rows = []
+            try:
+                with self.open_month_database(month_path, read_only=True) as connection, connection:
+                    connection.row_factory = sqlite3.Row
+                    connection.execute("BEGIN")
+                    month_count = connection.execute(
+                        "SELECT COUNT(*) FROM (SELECT 1 FROM cycle_records AS record" + where_clause + " LIMIT ?)",
+                        (*parameters, max_total_count - total),
+                    ).fetchone()[0]
+                    if remaining_offset < month_count and len(records) < page_limit:
+                        rows = self._read_record_rows(
+                            connection, where_clause, parameters, page_limit - len(records), remaining_offset,
+                        )
+            except (OSError, sqlite3.Error) as error:
+                _note_month_failure(month_path, error, unavailable_months)
+                continue
 
-                # 只统计距总数上限尚缺的记录。
-                month_count = connection.execute(
-                    "SELECT COUNT(*) FROM (SELECT 1 FROM cycle_records AS record" + where_clause + " LIMIT ?)",
-                    (*parameters, max_total_count - total),
-                ).fetchone()[0]
-
-                # 跳过前面整月的记录，仅从当前页覆盖的月份读取明细。
-                if remaining_offset < month_count and len(records) < page_limit:
-                    remaining_limit = page_limit - len(records)
-                    rows = self._read_record_rows(
-                        connection,
-                        where_clause,
-                        parameters,
-                        remaining_limit,
-                        remaining_offset,
-                    )
-                    records.extend(rows)
-                remaining_offset = max(0, remaining_offset - month_count)
-
-            # 到达展示上限后结束统计。
+            # 明细也读成功后才累计本月结果，避免坏月占掉健康月的分页位置。
+            records.extend(rows)
+            remaining_offset = max(0, remaining_offset - month_count)
             total += month_count
             if total == max_total_count:
                 break
+
+        if unavailable_months and len(unavailable_months) == len(month_paths):
+            raise HistoryReadError(unavailable_months)
 
         # 整页结果共用一次机台名称查询。
         self.resolve_machine_names(records)
@@ -756,6 +828,7 @@ class CycleRecordRepo:
             "records": records,
             "total": total,
             "total_capped": total == max_total_count,
+            "unavailable_months": unavailable_months,
         }
 
     def _read_record_rows(
@@ -1126,27 +1199,37 @@ class CycleRecordRepo:
         """
         # 按机器索引跳到每台机的最新周期，保留最近月份的快照。
         machines = {}
-        for month_path in self.list_month_databases():
-            with self.open_month_database(month_path) as connection:
-                rows = connection.execute("""
-                    WITH RECURSIVE historical_machines(machine_id) AS (
-                        SELECT MIN(machine_id) FROM cycle_records
-                        UNION ALL SELECT (
-                            SELECT MIN(machine_id) FROM cycle_records WHERE machine_id > history.machine_id
+        month_paths = self.list_month_databases()
+        unavailable_months = []
+        for month_path in month_paths:
+            try:
+                with self.open_month_database(month_path, read_only=True) as connection:
+                    rows = connection.execute("""
+                        WITH RECURSIVE historical_machines(machine_id) AS (
+                            SELECT MIN(machine_id) FROM cycle_records
+                            UNION ALL SELECT (
+                                SELECT MIN(machine_id) FROM cycle_records WHERE machine_id > history.machine_id
+                            )
+                            FROM historical_machines AS history WHERE history.machine_id IS NOT NULL
                         )
-                        FROM historical_machines AS history WHERE history.machine_id IS NOT NULL
-                    )
-                    SELECT machine_id, (
-                        SELECT machine_name FROM cycle_records
-                        WHERE machine_id = history.machine_id AND machine_name IS NOT NULL AND machine_name <> ''
-                        ORDER BY finish_time DESC, cycle_id DESC LIMIT 1
-                    )
-                    FROM historical_machines AS history WHERE machine_id IS NOT NULL
-                """)
-                # 优先保留较新月份中登记过的名称。
-                for machine_id, machine_name in rows:
-                    if not machines.get(machine_id):
-                        machines[machine_id] = machine_name
+                        SELECT machine_id, (
+                            SELECT machine_name FROM cycle_records
+                            WHERE machine_id = history.machine_id AND machine_name IS NOT NULL AND machine_name <> ''
+                            ORDER BY finish_time DESC, cycle_id DESC LIMIT 1
+                        )
+                        FROM historical_machines AS history WHERE machine_id IS NOT NULL
+                    """).fetchall()
+            except (OSError, sqlite3.Error) as error:
+                _note_month_failure(month_path, error, unavailable_months)
+                continue
+
+            # 本月读完后才合并，优先保留较新月份中登记过的名称。
+            for machine_id, machine_name in rows:
+                if not machines.get(machine_id):
+                    machines[machine_id] = machine_name
+
+        if unavailable_months and len(unavailable_months) == len(month_paths):
+            raise HistoryReadError(unavailable_months)
 
         # 合并主库现名并按名称、编号稳定排序。
         options = [{
@@ -1182,33 +1265,18 @@ class CycleRecordRepo:
                 }
                 None  # 周期编号没有对应记录
         """
-        # 先按原始周期编号定位月库。
-        month_is_known = month_path is not None
-        if month_path is None:
-            month_path = self.find_record_month(cycle_id)
-        if month_path is None:
-            return None
-
-        # 读取该月的识别、频率与证据字段。
-        with self.open_month_database(month_path, read_only=month_is_known) as connection:
-            connection.row_factory = sqlite3.Row
-            row = connection.execute(
-                "SELECT record.cycle_id, record.machine_id, "
-                "record.machine_name, "
-                "record.start_time, record.finish_time, record.recognized_lines, record.backup_lines, "
-                "record.final_frequency_hz, record.original_frequency_hz, record.reviewed_frequency_hz, "
-                "record.frequency_reviewed, record.evidence_directory, record.frequency_image_path, "
-                "record.needs_review, record.review_reason, "
-                "record.reviewed_at, record.reviewed_lines, "
-                "record.retained_evidence_filenames, record.evidence_cleanup_pending, "
-                "record.evidence_cleanup_failed_count "
-                "FROM cycle_records AS record "
-                "WHERE record.cycle_id = ?",
-                (cycle_id,),
-            ).fetchone()
-        if row is None:
-            return None
-        record = dict(row)
+        # 直接按主键读取所需字段，详情及证据图均只打开一次命中的月库。
+        statement = (
+            "SELECT cycle_id, machine_id, machine_name, start_time, finish_time, recognized_lines, backup_lines, "
+            "final_frequency_hz, original_frequency_hz, reviewed_frequency_hz, frequency_reviewed, "
+            "evidence_directory, frequency_image_path, needs_review, review_reason, reviewed_at, reviewed_lines, "
+            "retained_evidence_filenames, evidence_cleanup_pending, evidence_cleanup_failed_count "
+            "FROM cycle_records WHERE cycle_id = ?"
+        )
+        with self._locate_record(cycle_id, statement, month_path=month_path) as match:
+            if match is None:
+                return None
+            record = dict(match[2])
         self.resolve_machine_names([record])
         return record
 
@@ -1361,11 +1429,11 @@ class CycleRecordRepo:
         """执行单条周期条件更新，遇到 SQLite 写锁竞争时重新连接并重试一次。"""
         for attempt_number in range(2):
             try:
-                # 定位该周期后，在所属月库执行条件更新。
-                record_month = month_path if month_path is not None else self.find_record_month(cycle_id)
-                if record_month is None:
-                    return False
-                with self.open_month_database(record_month) as connection:
+                # 在定位周期的同一连接内更新，写事务的异常由原有重试流程处理。
+                with self._locate_record(cycle_id, month_path=month_path, write_attempt=attempt_number) as match:
+                    if match is None:
+                        return False
+                    connection = match[1]
                     with connection:
                         connection.execute("BEGIN IMMEDIATE")
                         return connection.execute(statement, parameters).rowcount == 1

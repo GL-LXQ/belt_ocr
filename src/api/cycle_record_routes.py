@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Query, Request
 from pydantic import JsonValue
 
-from src.api.models import ApiResult, FrequencyInput, RecordEditInput, ReviewInput
+from src.api.models import ApiResult, FrequencyInput, RecordEditInput, RecordPageData, ReviewInput
 from src.api.responses import make_response
 from src.result import Result
 from src.service.cycle_record_service import OverviewPeriod
@@ -60,7 +60,7 @@ def create_cycle_record_router() -> APIRouter:
         summary = await asyncio.to_thread(request.app.state.cycle_record_service.get_overview_summary, period)
         return make_response(Result.ok(summary))
 
-    @router.get("/records", response_model=ApiResult[JsonValue], name="list_records")
+    @router.get("/records", response_model=ApiResult[RecordPageData], name="list_records")
     async def list_cycle_records(
         request: Request,
         review_status: Literal["normal", "pending", "reviewed"] | None = None,
@@ -90,7 +90,7 @@ def create_cycle_record_router() -> APIRouter:
             include_backup_text: 同时匹配有效的 OCR 备用文字。
 
         Returns:
-            分页记录及总数。若某个条件只能由备用文字满足，matched_backup_lines 列出匹配该条件的备用文字。
+            可读月份的分页记录、总数和未能查询的月份。仅靠备用字满足条件时，matched_backup_lines 列出命中的备用字。
         """
         # 在线程中查询记录。
         record_page = await asyncio.to_thread(

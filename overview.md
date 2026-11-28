@@ -58,5 +58,6 @@
 - **位移条带强校验与皮带单机参数原子写入**：横向位移过滤始终启用，强校验 `roi_height >= 32`、`roi_y <= motion_roi_top < motion_roi_bottom <= roi_y + roi_height`、`bottom - top >= 32`，严禁静默截断；调试页 ROI 与条带按硬件步进校验后同事务写机台，固定帧率须先通过当前硬件 ROI 读回校验，ROI 变更时同事务一并确认写入。
 - **备用字失效严格以 `reviewed_lines` 为准**：只改/补频率时不提交 `reviewed_items`（保持 `reviewed_lines = NULL`，备用字继续有效）；人工改字或清空（`'[]'`）均令旧备用字立即失效。
 - **历史查询统一包含匹配，禁恢复模糊/精确切换**：修改 `_build_text_condition` 须保留三条索引路径（`8/3/2` 输满走 `text_value = ?` 等值、≥3 字走 FTS5 `trigram` + `instr`、1～2 字走 `instr`）；勾选「包含备用字」仅正式字未满足项标 `备用字命中`。
+- **历史页的月库故障边界**：列表按可读月份分页，`unavailable_months` 只列出封顶前实际读取失败的月份，机台选项合并可读月库。目标月库全不可读或周期号未找到且有漏查月份时返回 HTTP 503 并指明月份。目录枚举失败和月库版本冲突始终上抛。
 - **数据库兼容与联动修改红线**：主库含旧周期表拒绝自动迁移；所有月库读写须经 `CycleRecordRepo.open_month_database` 验 `PRAGMA user_version == 3`（不兼容抛 `MonthSchemaError` / HTTP 409）；写库统一走 `DATABASE_WRITE_LOCK`。正式监测在连接设备前只检查已有当月库，快速完整性检查在写锁外执行，零行试写与回滚在写锁内完成。月库目录尚未创建时按空目录处理，枚举失败须上报。改 `cycle_records` 或筛选字段须同步核对 `CycleRecord`、序列化、幂等写入、FTS5 触发器、解码、路由及前端 `types.ts` / `useRecords.ts`。
 - **海康 MVS SDK 硬限制**：返回码必做 `& 0xFFFFFFFF`；设帧率前开启并确认 `AcquisitionFrameRateEnable`（读回容差 `0.01%`）；申请 16 缓存节点；取流中禁改 `AcquisitionFrameRate`；冷启动抽帧仅在正式采集有效帧后执行，调试预览与连拍按原速收帧；`nLostPacket > 0` 或 Mono8 长度异常帧须拷贝前丢弃并严格 `FreeImageBuffer`；`camera_line_mode: null` 依赖 `Line1` 已处 `Strobe` 模式；硬件 ROI 原速连拍遇坏帧、帧号跳变或写盘队列满立即中止，保留连续前段并写原因。

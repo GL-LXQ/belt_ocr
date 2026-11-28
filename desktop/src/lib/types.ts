@@ -113,6 +113,7 @@ export interface RecordPage {
   total: number
   total_capped?: boolean
   total_pages: number
+  unavailable_months: string[]
 }
 export interface RecordMachine {
   machine_id: string

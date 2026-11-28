@@ -229,6 +229,11 @@ const evidenceReady = computed(
 )
 
 const pageRecords = computed(() => data.value?.records ?? [])
+const unavailableMonths = computed(() =>
+  (data.value?.unavailable_months ?? [])
+    .map((month) => `${month.slice(0, 4)} 年 ${Number(month.slice(5))} 月`)
+    .join('、'),
+)
 const historyRowCount = computed(() => pageRecords.value.length)
 const pagedTableLayout = usePagedTableRowHeight(historyRowCount, revision, '.history-table', {
   pageSize: tablePageSize,
@@ -1022,6 +1027,14 @@ async function copyOcrText() {
         aria-label="历史记录"
         :aria-busy="loading"
       >
+        <ElAlert
+          v-if="unavailableMonths"
+          type="warning"
+          :closable="false"
+          show-icon
+          role="alert"
+          :title="`${unavailableMonths}未能查询。下表仅统计可读月份。`"
+        />
         <ResultsRegion
           :busy="loading && Boolean(data)"
           :blocked="Boolean(data) && (loading || stale)"
@@ -1208,7 +1221,13 @@ async function copyOcrText() {
                 :loading="loading && !data"
                 :error="data ? '' : error"
                 :empty="Boolean(data && !data.records.length)"
-                :title="stale ? '上次查询没有历史记录' : '当前条件下没有历史记录'"
+                :title="
+                  stale
+                    ? '上次查询没有历史记录'
+                    : unavailableMonths
+                      ? '可读月份中没有匹配的历史记录'
+                      : '当前条件下没有历史记录'
+                "
                 :description="
                   !loading &&
                   !error &&

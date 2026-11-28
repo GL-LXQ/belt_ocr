@@ -454,8 +454,8 @@ def test_cycle_record_writes_retry_once_on_sqlite_busy(
         updated = repo.update_evidence_cleanup_status("cycle-retry", False, 0)
 
     assert updated is True
-    # 完成复核前首次定位月库，后续操作复用已定位的周期。
-    assert connect_calls == (3 if method_name == "complete_review" else 2)
+    # 首次连接遇忙，重试时在同一连接完成定位与写入。
+    assert connect_calls == 2
 
 
 def test_records_api_exposes_total_capped_field(tmp_path: Path) -> None:

@@ -42,6 +42,7 @@ struct BackendDirectory {
 struct DirectoryResponse {
     success: bool,
     data: Option<BackendDirectory>,
+    message: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -241,6 +242,14 @@ async fn open_backend_directory(
         // 后台拒绝请求时，告诉页面是哪一个目录打不开。
         if !response.status().is_success() {
             let status = response.status();
+            // 历史查询未能定位周期时，保留后台给出的故障月份。
+            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                if let Ok(result) = response.json::<DirectoryResponse>() {
+                    if let Some(message) = result.message.filter(|message| !message.is_empty()) {
+                        return Err(message);
+                    }
+                }
+            }
             return Err(format!("{label}不可用（HTTP {status}）。{failure_hint}"));
         }
 

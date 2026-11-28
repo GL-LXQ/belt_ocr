@@ -61,7 +61,10 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
 export async function imageBlob(path: string, signal: AbortSignal): Promise<Blob> {
   const connection = requestOptions(path)
   const response = await fetch(connection.url, { headers: connection.headers, signal })
-  if (!response.ok) throw new ApiError(`图片读取失败（${response.status}）`, response.status)
+  if (!response.ok) {
+    const result: Envelope<null> | null = await response.json().catch(() => null)
+    throw new ApiError(result?.message || `图片读取失败（${response.status}）`, response.status)
+  }
   return response.blob()
 }
 /** 将非空筛选项编码到查询字符串。Args: 筛选字段。Returns: 以 ? 开头的查询字符串。 */

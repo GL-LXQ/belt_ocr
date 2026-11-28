@@ -103,6 +103,20 @@ describe('鉴权图片生命周期', () => {
     expect(wrapper.find('button').exists()).toBe(false)
   })
 
+  it('证据图定位失败时展示后台返回的故障月份', async () => {
+    const message = '历史查询不完整，未能读取的月份为 2026-10。'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(Response.json({ success: false, message }, { status: 503 })),
+    )
+    const wrapper = mount(AuthenticatedImage, {
+      props: { path: '/api/v1/records/a/images/b', alt: '周期证据' },
+    })
+    wrappers.push(wrapper)
+    await flushPromises()
+    expect(wrapper.get('[role="status"]').text()).toContain(message)
+  })
+
   it('网络完成仍保持占位，实际加载和解码成功后才淡入', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(new Blob(['image']))))
     const wrapper = mount(AuthenticatedImage, { props: { path: '/api/v1/image', alt: 'image' } })

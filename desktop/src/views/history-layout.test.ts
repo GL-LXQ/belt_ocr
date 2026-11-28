@@ -52,11 +52,18 @@ function success(data: unknown) {
 }
 /**
  * 创建历史分页响应。
- * Args: records: 当前页的周期记录。
+ * Args: records: 当前页的周期记录；unavailableMonths: 未能读取的月份。
  * Returns: Response // 每页 20 条的单页响应，total 为传入记录数量
  */
-function recordPage(records: CycleRecord[]) {
-  return success({ records, page: 1, page_size: 20, total: records.length, total_pages: 1 })
+function recordPage(records: CycleRecord[], unavailableMonths: string[] = []) {
+  return success({
+    records,
+    page: 1,
+    page_size: 20,
+    total: records.length,
+    total_pages: 1,
+    unavailable_months: unavailableMonths,
+  })
 }
 /**
  * 创建可手动完成的响应。
@@ -286,6 +293,46 @@ describe('历史页布局还原', () => {
     const paginationText = wrapper.get('.pagination').text()
     expect(paginationText).toContain('共 10000+ 条 · 第 1 / 500 页')
     expect(paginationText).toContain('最多展示前 10000 条，请缩小筛选范围')
+  })
+
+  it('部分月份未能读取时，列表和零命中空态都显示月份，完整查询后清除提示', async () => {
+    const defaultRespond = respond
+    respond = (url, options) => {
+      if (url.pathname !== '/api/v1/records') return defaultRespond(url, options)
+      const text = url.searchParams.get('text_query')
+      if (text === 'FOUND') return recordPage([record])
+      return recordPage(text ? [] : [record], ['2026-10', '2026-08'])
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+    const results = wrapper.get('section[aria-label="历史记录"]')
+    const message = '2026 年 10 月、2026 年 8 月未能查询'
+    expect(results.get('[role="alert"]').text()).toContain(message)
+    expect(results.find('[aria-label^="查看周期"]').exists()).toBe(true)
+
+    await submitTextQuery(wrapper, 'MISSING')
+    expect(results.get('[role="alert"]').text()).toContain(message)
+    expect(results.get('[data-state="empty"]').text()).toContain('可读月份中没有匹配的历史记录')
+    expect(results.get('.pagination').text()).toContain('共 0 条')
+
+    await submitTextQuery(wrapper, 'FOUND')
+    expect(results.text()).not.toContain('未能查询')
+    expect(results.find('[aria-label^="查看周期"]').exists()).toBe(true)
+  })
+
+  it('查询范围内月库全部不可读时，结果区显示故障月份及重试入口', async () => {
+    const defaultRespond = respond
+    const message = '历史查询不完整，未能读取的月份为 2026-10、2026-08。'
+    respond = (url, options) =>
+      url.pathname === '/api/v1/records'
+        ? Response.json({ success: false, message }, { status: 503 })
+        : defaultRespond(url, options)
+    const wrapper = mountPage()
+    await flushPromises()
+    const results = wrapper.get('section[aria-label="历史记录"]')
+    expect(results.get('[data-state="error"]').text()).toContain(message)
+    expect(results.get('[data-state="error"] button').text()).toBe('重新读取')
+    expect(results.find('[data-state="empty"]').exists()).toBe(false)
   })
 
   it('已复核摘要采用最终文字，保留空结果与缺失频率提示', async () => {

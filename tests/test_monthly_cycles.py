@@ -13,12 +13,13 @@ from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from scripts import backup_cycles, import_demo_data
 from src.api.app import create_app
 from src.config_util import AppConfig, read_configuration_settings
 from src.database import Database, initialize_database_schema
-from src.exceptions import MonthSchemaError
+from src.exceptions import HistoryReadError, MonthSchemaError
 from src.repo import cycle_record_repo
 from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo
 from src.repo.sqlite_config import DATABASE_WRITE_LOCK
@@ -45,6 +46,18 @@ def installation(tmp_path):
         database,
         config_dir,
     )
+
+
+@pytest.fixture
+def history_client(installation):
+    """通过正式接口读取隔离安装目录中的历史数据。"""
+    _, config_dir = installation
+    token = "m" * 32
+    with TestClient(
+        create_app(config_dir, token=token), base_url="http://127.0.0.1/api/v1/",
+        client=("127.0.0.1", 50001), headers={"Authorization": f"Bearer {token}"},
+    ) as client:
+        yield client
 
 
 def write_cycle(database, cycle_id, finish_time, *, pending=False, machine_id="1"):
@@ -254,7 +267,7 @@ def test_month_directory_errors_reach_all_callers(installation, tmp_path, monkey
         create_app(config_dir, token=token), raise_server_exceptions=False, base_url="http://127.0.0.1/api/v1/",
         client=("127.0.0.1", 50001), headers={"Authorization": f"Bearer {token}"},
     ) as client:
-        for path in ("records?text_query=BELT", "records/summary", "records/machines", "overview?period=today"):
+        for path in ("records?text_query=BELT", "records/summary", "records/machines", "records/unknown", "overview"):
             response = client.get(path)
             assert response.status_code == 500 and response.json()["success"] is False
 
@@ -275,7 +288,8 @@ def test_empty_installation_exposes_only_global_tables_and_empty_history(install
     service = CycleRecordService(database.cycle_record_repo)
     assert service.list_record_machines() == {"machines": []}
     assert service.list_records()["total"] == 0
-    assert service.list_records()["records"] == []
+    empty_page = service.list_records()
+    assert empty_page["records"] == empty_page["unavailable_months"] == []
     assert service.get_daily_summary(date.today()) == {"recognition_count": 0, "pending_review_count": 0}
     assert not database.cycle_record_repo.month_directory.exists()
 
@@ -373,12 +387,12 @@ def test_local_month_clipping_and_daily_summary(installation, monkeypatch, offse
         open_month.reset_mock()
         rows = service.list_records(start_date=start, end_date=end)["records"]
         assert [row["cycle_id"] for row in rows] == ["prior-year"]
-        open_month.assert_called_once_with(repo.month_directory / "2025-12.sqlite3")
+        open_month.assert_called_once_with(repo.month_directory / "2025-12.sqlite3", read_only=True)
 
     open_month.reset_mock()
     page = service.list_records(start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
     assert [record["cycle_id"] for record in page["records"]] == ["new-year"]
-    open_month.assert_called_once_with(repo.month_directory / "2026-01.sqlite3")
+    open_month.assert_called_once_with(repo.month_directory / "2026-01.sqlite3", read_only=True)
     open_month.reset_mock()
     assert service.get_daily_summary(midnight.date()) == {"recognition_count": 1, "pending_review_count": 1}
     open_month.assert_called_once_with(repo.month_directory / "2026-01.sqlite3", read_only=True)
@@ -520,7 +534,8 @@ def test_locked_staging_directory_does_not_block_first_record(installation, monk
     assert repo.get_record(record.cycle_id)["cycle_id"] == record.cycle_id
 
 
-def test_old_month_review_edit_and_missing_evidence(installation):
+@pytest.mark.parametrize("damaged_month", [False, True])
+def test_old_month_review_edit_and_missing_evidence(installation, damaged_month):
     database, config_dir = installation
     machine_id = str(database.machine_repo.insert("一号机", "CAM1", "METER1"))
     old = write_cycle(database, "session-1", "2025-04-18T12:00:00+00:00", pending=True, machine_id=machine_id)
@@ -532,6 +547,8 @@ def test_old_month_review_edit_and_missing_evidence(installation):
         connection.execute("UPDATE machine SET machine_name = '检测机' WHERE id = ?", (machine_id,))
     write_cycle(database, "newer", "2026-08-05T12:00:00+00:00", machine_id=machine_id)
     repo = database.cycle_record_repo
+    if damaged_month:
+        (repo.month_directory / "2026-02.sqlite3").write_bytes(b"damaged month")
     assert repo.get_record(old.cycle_id)["machine_name"] == "检测机"
     assert {row["machine_name"] for row in repo.get_record_page()["records"]} == {"检测机"}
     assert repo.list_record_machines() == [{"machine_id": machine_id, "machine_name": "检测机"}]
@@ -549,6 +566,16 @@ def test_old_month_review_edit_and_missing_evidence(installation):
         client=("127.0.0.1", 50001),
         headers={"Authorization": f"Bearer {token}"},
     ) as client:
+        with Image.new("RGB", (8, 8)) as image:
+            image.save(old.evidence_directory / "1.jpg")
+        evidence = client.get("records/session-1/evidence").json()["data"]
+        assert evidence["count"] == 2
+        retained = next(image for image in evidence["images"] if image["image_id"] == retained_id)
+        origin = "http://127.0.0.1"
+        assert client.get(origin + retained["url"]).content == (old.evidence_directory / "1.jpg").read_bytes()
+        assert client.get(origin + retained["thumbnail_url"]).headers["Content-Type"] == "image/jpeg"
+        assert client.get("records/session-1/evidence-directory").status_code == 200
+
         # 旧月复核和重试清理都只作用于该周期。
         assert client.post("records/session-1/review", json={"selected_image_ids": [retained_id]}).status_code == 200
         assert [file.name for file in old.evidence_directory.iterdir()] == ["1.jpg"]
@@ -580,6 +607,111 @@ def test_old_month_review_edit_and_missing_evidence(installation):
         assert blocked.status_code == 404
         assert "证据目录不存在" in blocked.json()["message"]
         assert repo.get_record(pending.cycle_id)["reviewed_at"] is None
+
+
+def test_partial_history_pages_and_filters(installation, history_client):
+    database, _ = installation
+    repo = database.cycle_record_repo
+    write_cycle(database, "recent", "2026-09-15T12:00:00+00:00", machine_id="2")
+    write_cycle(database, "earlier", "2026-06-15T12:00:00+00:00", machine_id="1")
+    months = ["2026-11", "2026-10", "2026-07"]
+    for month in months:
+        (repo.month_directory / f"{month}.sqlite3").write_bytes(b"damaged month")
+
+    # 无词分页和文字搜索均按健康月份计数，经过的坏月按时间倒序披露。
+    for filters in ({}, {"text_query": "BELT"}):
+        for page_number, expected_id in enumerate(("recent", "earlier"), start=1):
+            result = history_client.get("records", params={**filters, "page": page_number, "page_size": 1})
+            assert result.status_code == 200
+            page = result.json()["data"]
+            assert page["total"] == page["total_pages"] == 2 and not page["total_capped"]
+            assert [row["cycle_id"] for row in page["records"]] == [expected_id]
+            assert page["unavailable_months"] == months
+
+    empty = history_client.get("records", params={"text_query": "NOMATCH"}).json()["data"]
+    assert empty["records"] == [] and empty["total"] == 0 and empty["unavailable_months"] == months
+    clipped = history_client.get("records", params={"end_date": "2026-06-30"}).json()["data"]
+    assert clipped["total"] == 1 and clipped["unavailable_months"] == []
+    machines = history_client.get("records/machines").json()["data"]["machines"]
+    assert [row["machine_id"] for row in machines] == ["1", "2"]
+    missing = history_client.get("records/unknown")
+    assert missing.status_code == 503 and "、".join(months) in missing.json()["message"]
+    with pytest.raises(HistoryReadError, match="、".join(months)):
+        repo.list_records()
+
+    # 单坏月和多个全坏月都报错，封顶查询则只披露实际读过的月份。
+    for start, expected_months in (("2026-11-01", months[:1]), ("2026-10-01", months[:2])):
+        result = history_client.get("records", params={"start_date": start})
+        assert result.status_code == 503
+        assert result.json()["message"] == f"历史查询不完整，未能读取的月份为 {'、'.join(expected_months)}。"
+    capped = repo.get_record_page(max_total_count=1)
+    assert capped["total"] == 1 and capped["total_capped"] and capped["unavailable_months"] == months[:2]
+
+
+def test_month_detail_read_failure_keeps_page_offset(installation, monkeypatch, caplog):
+    database, _ = installation
+    repo = database.cycle_record_repo
+    for month, count in [(11, 1), (10, 2), (9, 2)]:
+        for number in range(count):
+            write_cycle(database, f"{month}-{number}", f"2026-{month:02}-15T12:00:00+00:00")
+    read_rows = repo._read_record_rows
+
+    def fail_october_rows(connection, *args):
+        path = Path(connection.execute("PRAGMA database_list").fetchone()[2])
+        if path.stem == "2026-10":
+            raise OSError("明细读取中断")
+        return read_rows(connection, *args)
+
+    monkeypatch.setattr(repo, "_read_record_rows", fail_october_rows)
+    page = repo.get_record_page(limit=1, offset=2)
+    assert page["total"] == 3 and page["unavailable_months"] == ["2026-10"]
+    assert [row["cycle_id"] for row in page["records"]] == ["9-0"]
+    assert "2026-10.sqlite3" in caplog.text and "明细读取中断" in caplog.text
+
+
+def test_incomplete_record_lookup_reaches_all_routes(installation, history_client):
+    database, _ = installation
+    repo = database.cycle_record_repo
+    write_cycle(database, "known", "2026-10-15T12:00:00+00:00")
+    assert history_client.get("records/known").status_code == 200
+    assert history_client.get("records/missing").status_code == 404
+    month_path = repo.find_record_month("known")
+    month_path.write_bytes(b"damaged after lookup")
+    (repo.month_directory / "2026-11.sqlite3").write_bytes(b"another damaged month")
+
+    # 缓存命中仍需实际读到行，找不到记录时所有单条操作都须报告未查全。
+    with pytest.raises(HistoryReadError, match="2026-11、2026-10"):
+        repo.find_record_month("known")
+    for method, path, body in (
+        ("GET", "records/known", None),
+        ("GET", "records/missing/evidence", None),
+        ("GET", "records/missing/images/image", None),
+        ("GET", "records/missing/images/image?thumbnail=true", None),
+        ("GET", "records/missing/evidence-directory", None),
+        ("POST", "records/missing/review", {"selected_image_ids": ["photo"]}),
+        ("PUT", "records/missing", {"reviewed_items": []}),
+        ("PUT", "records/missing/frequency", {"reviewed_frequency_hz": "124"}),
+        ("POST", "records/missing/review/cleanup", None),
+        ("GET", "records/machines", None),
+    ):
+        result = history_client.request(method, path, json=body)
+        assert result.status_code == 503, (path, result.text)
+        assert "历史查询不完整" in result.json()["message"] and "2026-11、2026-10" in result.json()["message"]
+
+
+def test_damaged_month_remains_fatal_for_statistics(installation):
+    database, _ = installation
+    machine_id = str(database.machine_repo.insert("一号机", "CAM1", "METER1"))
+    write_cycle(database, "earlier", "2026-09-15T12:00:00+00:00", machine_id=machine_id)
+    repo = database.cycle_record_repo
+    (repo.month_directory / "2026-10.sqlite3").write_bytes(b"damaged month")
+    service = CycleRecordService(repo)
+
+    assert service.list_records()["unavailable_months"] == ["2026-10"]
+    with pytest.raises(sqlite3.DatabaseError):
+        service.get_daily_summary(date(2026, 10, 15))
+    with pytest.raises(sqlite3.DatabaseError):
+        service.get_overview_summary("today", datetime(2026, 10, 15, 12))
 
 
 def test_backup_matches_share_cross_month_pagination_and_counts(installation):
@@ -621,6 +753,8 @@ def test_incompatible_month_is_rejected_before_query_or_write(installation):
         connection.execute("PRAGMA user_version = 2")
         connection.execute("CREATE TABLE cycle_records (cycle_id TEXT, recognized_lines TEXT)")
         connection.execute("INSERT INTO cycle_records VALUES ('old', '[\"HISTORY\"]')")
+    write_cycle(database, "earlier", "2026-09-15T12:00:00+00:00")
+    (repo.month_directory / "2026-11.sqlite3").write_bytes(b"damaged month")
     original_data = month_path.read_bytes()
     with pytest.raises(ValueError, match=r"2026-10.*请确认后使用新开发数据库"):
         repo.ensure_month_database("2026-10-15T12:00:00+00:00")
@@ -636,8 +770,10 @@ def test_incompatible_month_is_rejected_before_query_or_write(installation):
         headers={"Authorization": f"Bearer {token}"},
         client=("127.0.0.1", 50001),
     ) as client:
-        for path in ("records", "records/old", "records/machines"):
+        for path in ("records", "records/old", "records/earlier", "records/machines"):
             response = client.get(path)
             assert response.status_code == 409
             assert "2026-10" in response.json()["message"]
+        response = client.put("records/earlier/frequency", json={"reviewed_frequency_hz": "120"})
+        assert response.status_code == 409 and "2026-10" in response.json()["message"]
     assert month_path.read_bytes() == original_data

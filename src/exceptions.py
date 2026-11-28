@@ -121,6 +121,16 @@ class MonthSchemaError(AppError, ValueError):
     status_code = 409
 
 
+class HistoryReadError(AppError):
+    """月库读取失败，无法给出完整的历史查询结论。"""
+
+    status_code = 503
+
+    def __init__(self, months: list[str]) -> None:
+        """将未能读取的月份按查询顺序返回给页面。"""
+        super().__init__(f"历史查询不完整，未能读取的月份为 {'、'.join(months)}。")
+
+
 class ValidationError(AppError):
     """表示业务数据未通过校验。"""
 

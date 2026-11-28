@@ -318,6 +318,7 @@ class CycleRecordService:
                     "page_size": 20,  # 每页记录数
                     "total": 1,  # 筛选后的记录总数
                     "total_pages": 1,  # 筛选后的总页数
+                    "unavailable_months": [],  # 本次未能读取的月份，按月倒序
                 }
         """
         # 检查查询日期的先后顺序。
@@ -395,6 +396,7 @@ class CycleRecordService:
             "total": total,
             "total_capped": total_capped,
             "total_pages": total_pages,
+            "unavailable_months": record_page["unavailable_months"],
         }
 
     @staticmethod
