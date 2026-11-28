@@ -30,11 +30,13 @@ class CaptureTask:
     timeout_ms: int  # 单次取帧超时毫秒数
     capture_submitted_at: float | None = None  # 提交采集线程池的单调时间
     stop_requested: threading.Event = field(default_factory=threading.Event)  # 停止采集通知
+    close_deadline: float = field(default=math.inf, init=False)  # 首次现场 CLOSE 入队时刻
     capture_finished: asyncio.Event = field(default_factory=asyncio.Event)  # 采集与停流结束通知
     lock_released: bool = False  # 所属采集锁是否已归还
     capture_timeout_ms: int = 3000  # 等待合格帧的采集安全超时毫秒数
     qualified_frame_count: int = DEFAULT_QUALIFIED_FRAME_COUNT  # 本轮目标合格帧数
     qualified_frame_limit_reached: threading.Event = field(default_factory=threading.Event)  # 合格帧满额通知
+    qualified_limit_at: float = field(default=math.inf, init=False)  # 初筛合格帧达到目标的时刻
     capture_fps: float | None = None  # 本轮固定帧率
     frame_loss_statistics: dict[str, int] = field(default_factory=dict, init=False)  # 本轮停流时的坏帧和跳号统计
 
@@ -46,6 +48,23 @@ class CaptureTask:
     cold_start_interval_ms: int = DEFAULT_COLD_START_INTERVAL_MS
     collect_debug: bool = False
     _failed_result: CaptureResult | None = field(default=None, init=False, repr=False)
+
+    def stop_at_close(self, closed_at: float) -> None:
+        """固定本轮首次 CLOSE 截止时间，并通知采集线程停拍。
+
+        Args:
+            closed_at: 现场 CLOSE 入队时的单调时间。
+
+        Returns:
+            None，已通知本轮停止读取。
+        """
+        self.close_deadline = min(self.close_deadline, closed_at)
+        self.stop_requested.set()
+
+    def mark_qualified_limit(self) -> None:
+        """记录合格帧满额时刻，通知采集线程在本次读取完成后停拍。"""
+        self.qualified_limit_at = time.monotonic()
+        self.qualified_frame_limit_reached.set()
 
     def take_failed_result(self) -> CaptureResult | None:
         """取走停流后的故障采集快照，释放任务持有的原图引用。
@@ -98,6 +117,7 @@ class CaptureTask:
                         "empty_read_count": 0,  # 取帧返回 None 的次数
                         "max_read_frame_ms": None,  # 最长取帧调用毫秒数，无调用时为 None
                         "max_frame_interval_ms": None,  # 相邻有效帧最大返回间隔，不足两帧时为 None
+                        "max_capture_gap_ms": 0.0,  # 首个有效帧后，采集窗口内最长的连续无有效图像时间
                         "last_frame_returned_ms": None,  # START 到末帧返回的毫秒数，无帧时为 None
                         "first_frame_number": None,  # 首个可用 SDK 帧编号，无编号时为 None
                         "last_frame_number": None,  # 最后一个可用 SDK 帧编号，无编号时为 None
@@ -119,6 +139,8 @@ class CaptureTask:
         max_read_frame_ms = None
         max_frame_interval_ms = None
         last_frame_at = None
+        last_window_frame_at = None
+        max_capture_gap_ms = 0.0
 
         # 初始化 SDK 帧编号和疑似缺口统计。
         first_frame_number = None
@@ -206,6 +228,11 @@ class CaptureTask:
                     else max(max_read_frame_ms, read_frame_ms)
                 )
 
+                # CLOSE 前已发起的读取保留尾帧，之后发起的读取不交给初筛。
+                if read_started_at > self.close_deadline:
+                    stop_reason = "external_close"
+                    break
+
                 # 无帧时累计空返回次数。
                 if frame is None:
                     empty_read_count += 1
@@ -221,6 +248,11 @@ class CaptureTask:
                             else max(max_frame_interval_ms, interval_ms)
                         )
                     last_frame_at = read_finished_at
+
+                    # 断帧统计覆盖全部有效帧，晚于采集窗口返回的尾帧另按截止时间结算。
+                    if read_finished_at <= min(timeout_deadline, self.close_deadline, self.qualified_limit_at):
+                        last_window_frame_at = read_finished_at
+                        max_capture_gap_ms = max_frame_interval_ms or 0.0
 
                     # 记录可用 SDK 帧编号，跳过没有编号的测试帧。
                     frame_number = getattr(frame, "frame_number", None)
@@ -393,6 +425,11 @@ class CaptureTask:
             if last_frame_at is not None else None
         )
 
+        # 补上末帧之后仍应采图的时段，排除超时、满额或 CLOSE 后的等待读取时间。
+        if last_window_frame_at is not None:
+            window_end = min(read_loop_finished_at, timeout_deadline, self.close_deadline, self.qualified_limit_at)
+            max_capture_gap_ms = max(max_capture_gap_ms, (window_end - last_window_frame_at) * 1000)
+
         # 补齐取流诊断并返回本轮全部帧和统计。
         capture_statistics.update({
             "capture_thread_wait_ms": capture_thread_wait_ms,
@@ -404,6 +441,7 @@ class CaptureTask:
             "empty_read_count": empty_read_count,
             "max_read_frame_ms": max_read_frame_ms,
             "last_frame_returned_ms": last_frame_returned_ms,
+            "max_capture_gap_ms": max_capture_gap_ms,
             "first_frame_number": first_frame_number,
             "last_frame_number": last_frame_number,
             "nonincreasing_frame_number_count": nonincreasing_frame_number_count,
@@ -518,6 +556,7 @@ class Camera:
         cycle_id: str,
         capture_start_time: float,
         *,
+        closed_at: float | None = None,
         on_frame_received: Callable[[CameraFrame, int], None] | None = None,
         on_capture_finished: Callable[[], None] | None = None,
         capture_fps: float | None = None,
@@ -530,6 +569,7 @@ class Camera:
         Args:
             cycle_id: 周期编号。
             capture_start_time: START 事件记录的单调时间。
+            closed_at: 本轮排队期间已收到 CLOSE 时的采集截止时间。
             on_frame_received: 非阻塞交接已复制帧及本轮帧序号的回调。
             on_capture_finished: 停流且释放采集锁后执行的非阻塞完成回调。
             capture_fps: 本轮开始取流前设置的固定帧率。
@@ -569,6 +609,10 @@ class Camera:
                 cold_start_interval_ms=cold_start_interval_ms,
                 collect_debug=collect_debug,
             )
+
+            # START 排队期间现场已结束，沿用未开流的零帧交付流程。
+            if closed_at is not None:
+                capture_task.stop_at_close(closed_at)
 
         except Exception:
             # 启动失败时释放相机采集锁。
@@ -715,6 +759,7 @@ class Camera:
                         "accepted_capture_fps": None,
                         "resulting_frame_rate_fps": None,
                         "fps_prepare_ms": None,
+                        "max_capture_gap_ms": 0.0,
                         "stop_reason": "external_close",
                     },
                 )

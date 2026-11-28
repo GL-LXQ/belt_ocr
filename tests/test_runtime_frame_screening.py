@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 import pytest
 
+from src.camera import camera as camera_module
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
 from src.config_util import AppConfig
 from src.database import initialize_database_schema
@@ -1198,7 +1199,7 @@ async def test_close_stops_camera_before_screening_and_keeps_tail_frame(tmp_path
 
             # CLOSE 到达时放行正在读取的第二帧。
             await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
-            await wait_until(context.capture_task.stop_requested.is_set)
+            assert context.capture_task.stop_requested.is_set()
             camera.allow_frame_return.set()
             await asyncio.wait_for(machine.queue.join(), 1)
             assert camera.stopped.is_set()
@@ -1213,6 +1214,145 @@ async def test_close_stops_camera_before_screening_and_keeps_tail_frame(tmp_path
         # 已采集的两张图片全部按顺序进入 OCR。
         await wait_until(lambda: context.cycle.cycle_id in runtime.recognized_inputs)
         assert runtime.recognized_inputs[context.cycle.cycle_id] == (1001, 1002)
+
+
+@pytest.mark.asyncio
+async def test_queued_close_skips_expired_capture_and_allows_next_start(tmp_path, monkeypatch):
+    """在同一时钟刻度内按入队顺序区分已关闭的 START 和下一轮 START。"""
+    async with create_runtime(tmp_path, monkeypatch, frequency_mode=FrequencyMode.DISABLED) as runtime:
+        machine = runtime.machines["1"]
+        camera = machine.camera.sdk_camera
+        signal_time = time.monotonic()
+        monkeypatch.setattr(system_runtime_module, "time", SimpleNamespace(monotonic=lambda: signal_time))
+        handle_start = machine.handle_machine_start
+        started = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def pause_first_start(event):
+            await handle_start(event)
+            started.set()
+            await resume.wait()
+
+        monkeypatch.setattr(machine, "handle_machine_start", pause_first_start)
+        await runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, "1"))
+        await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            cycle = machine.active_cycle
+            task = machine.cycle_contexts[cycle.cycle_id].capture_task
+            await asyncio.wait_for(task.capture_finished.wait(), 1)
+            assert camera.capture_round == 0
+        finally:
+            resume.set()
+
+        await wait_until(lambda: cycle.cycle_id not in machine.cycle_contexts)
+        assert cycle.state == CycleState.FAILED
+        assert "本轮未采集到图像" in cycle.errors
+        assert cycle.cycle_id not in runtime.recognized_inputs
+
+        # 下一轮 START 晚于旧 CLOSE，初筛和 OCR 正常得到新图。
+        next_context = await start_cycle(runtime)
+        await asyncio.wait_for(next_context.capture_task.capture_finished.wait(), 1)
+        assert camera.capture_round == 1
+        await wait_until(lambda: next_context.cycle.cycle_id in runtime.recognized_inputs)
+        assert runtime.recognized_inputs[next_context.cycle.cycle_id]
+
+
+@pytest.mark.asyncio
+async def test_targeted_close_only_stops_its_active_cycle(tmp_path, monkeypatch):
+    """定向 CLOSE 即时停掉匹配的采集，重复投递也不会使排队或在拍的新周期失效。"""
+    async with create_runtime(tmp_path, monkeypatch, frequency_mode=FrequencyMode.DISABLED) as runtime:
+        machine = runtime.machines["1"]
+        camera = machine.camera.sdk_camera
+        camera.blocked_read_sequence = 1
+        first = await start_cycle(runtime)
+        await wait_until(camera.read_blocked.is_set)
+        close = RuntimeEvent(EventType.MACHINE_CLOSED, "1", first.cycle.cycle_id)
+        await runtime.publish_event(close)
+        assert first.capture_task.stop_requested.is_set()
+
+        # 旧轮仍在等待尾帧时排入新 START 和重复的旧 CLOSE。
+        await runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, "1"))
+        await runtime.publish_event(close)
+        first_read = camera.allow_frame_return
+        camera.allow_frame_return = threading.Event()
+        camera.read_blocked.clear()
+        first_read.set()
+        await asyncio.wait_for(machine.queue.join(), 1)
+        current = machine.cycle_contexts[machine.active_cycle_id]
+        assert current.cycle.cycle_id != first.cycle.cycle_id
+        assert not current.capture_task.stop_requested.is_set()
+
+        # 新轮采集中再收到旧 CLOSE，必须继续收图并交付 OCR。
+        await wait_until(camera.read_blocked.is_set)
+        await runtime.publish_event(close)
+        assert not current.capture_task.stop_requested.is_set()
+        camera.allow_frame_return.set()
+        await wait_until(lambda: current.cycle.cycle_id in runtime.recognized_inputs)
+        assert machine.active_cycle_id == current.cycle.cycle_id
+        assert runtime.recognized_inputs[current.cycle.cycle_id] == tuple(range(2001, 2009))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fps", "valid_ticks", "expected_gap_ms", "needs_review"),
+    [
+        (80, (1, 2), 1750, True),
+        (80, (1, 2, *range(10, 17)), 1000, True),
+        (8, tuple(range(1, 17)), 125, False),
+        (1, (8, 16), 1000, False),
+        (None, (1, 2, *range(10, 17)), 1000, True),
+    ],
+    ids=["stalled", "resumed", "under-target", "low-fps", "missing-fps"],
+)
+async def test_capture_gap_review_and_evidence(tmp_path, monkeypatch, fps, valid_ticks, expected_gap_ms, needs_review):
+    """按取帧时钟模拟断帧、恢复及低帧率，核对真实月库复核结果和选中证据。"""
+    async with create_runtime(
+        tmp_path, monkeypatch, frame_count=None, frame_interval_seconds=0,
+        machine_frame_rates={1: fps if fps is not None else 80}, capture_timeout_ms=2000,
+    ) as runtime:
+        machine = runtime.machines["1"]
+        if fps is None:
+            machine.machine_config = replace(machine.machine_config, capture_fps=None)
+        camera = machine.camera.sdk_camera
+        machine.camera.camera_timeout_ms = 125
+        machine.camera.encode_image = Mock(return_value=b"belt-evidence")
+        original_read = camera.read_frame
+        started_at = time.monotonic()
+        tick = 0
+        monkeypatch.setattr(camera_module, "time", SimpleNamespace(monotonic=lambda: started_at + tick / 8))
+
+        def read_frame(stop_requested, timeout_ms):
+            nonlocal tick
+            tick += 1
+            return original_read(stop_requested, timeout_ms) if tick in valid_ticks else None
+
+        async def recognize_one(process, cycle_id, frames, qualified):
+            return OCRResult(("1234567A",), (frames[0],), ((frames[0].frame_id,),))
+
+        monkeypatch.setattr(camera, "read_frame", read_frame)
+        monkeypatch.setattr(runtime.text_recognizer, "recognize_qualified_frames_async", recognize_one)
+        context = await start_cycle(runtime)
+        cycle = context.cycle
+        await wait_until(lambda: cycle.ocr_state == OCRState.COMPLETED)
+        evidence_id = cycle.ocr_result.selected_frames[0].frame_id
+
+        # 提供有效频率，使断帧成为唯一可能的复核原因。
+        measurement = FrequencyMeasurement(cycle.cycle_id, cycle.frequency_meter_serial, 47.25)
+        await runtime.publish_event(
+            RuntimeEvent(EventType.FREQUENCY_MEASURED, "1", cycle.cycle_id, FrequencyReading(measurement))
+        )
+        await machine.queue.join()
+        await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
+        await wait_until(lambda: cycle.state == CycleState.COMMITTED)
+
+        record = CycleRecordRepo(runtime.config.database_path).get_record(cycle.cycle_id)
+        assert cycle.capture_summary["max_capture_gap_ms"] == pytest.approx(expected_gap_ms)
+        assert bool(record["needs_review"]) == needs_review
+        assert record["review_reason"] == ("相机采集中途断帧" if needs_review else None)
+        assert json.loads(record["recognized_lines"]) == ["1234567A"]
+        assert record["final_frequency_hz"] == 47.25
+        assert [path.stem for path in Path(record["evidence_directory"]).glob("*.jpg")] == [evidence_id]
 
 
 @pytest.mark.asyncio

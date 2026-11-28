@@ -5,9 +5,10 @@ import logging
 import sqlite3
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
+from itertools import count
 from uuid import uuid4
 
 import numpy as np
@@ -162,6 +163,9 @@ class MachineRuntime:
         self.queue: asyncio.Queue[RuntimeEvent] = asyncio.Queue(
             config.event_queue_capacity
         )
+        self._signal_sequence = count(1)
+        self._last_close_sequence = 0
+        self._last_close_at: float | None = None
 
         # 登记唯一现场周期和所有未完整回收的后台周期。
         self.active_cycle_id: str | None = None
@@ -185,6 +189,32 @@ class MachineRuntime:
 
         # 保存独立后台异常审计任务。
         self.background_audit_tasks: set[asyncio.Task] = set()
+
+    def enqueue_event(self, event: RuntimeEvent) -> None:
+        """按本机顺序入队，CLOSE 成功入队后立即通知所属采集。
+
+        Args:
+            event: 已记录接收时间的业务事件。
+
+        Returns:
+            None。队列已满时由调用方处理 QueueFull。
+        """
+        if event.event_type in (EventType.MACHINE_STARTED, EventType.MACHINE_CLOSED):
+            event = replace(event, signal_sequence=next(self._signal_sequence))
+        self.queue.put_nowait(event)
+        if event.event_type != EventType.MACHINE_CLOSED:
+            return
+
+        # 无周期号的 CLOSE 同时截止此前排队的 START，定向 CLOSE 只影响匹配的现场周期。
+        if event.cycle_id is None:
+            self._last_close_sequence = event.signal_sequence
+            self._last_close_at = event.received_monotonic
+        elif event.cycle_id != self.active_cycle_id:
+            return
+
+        context = self.cycle_contexts.get(self.active_cycle_id)
+        if context is not None and context.capture_task is not None:
+            context.capture_task.stop_at_close(event.received_monotonic)
 
     @property
     def active_cycle(self) -> Cycle | None:
@@ -647,7 +677,7 @@ class MachineRuntime:
             def stop_qualified_frame_capture() -> None:
                 capture_task = cycle_context.capture_task
                 if capture_task is not None and not capture_task.lock_released:
-                    capture_task.qualified_frame_limit_reached.set()
+                    capture_task.mark_qualified_limit()
 
             # 为本轮建立独立初筛上下文和逐帧交接入口。
             screening = self.frame_screening_worker.begin_cycle(
@@ -675,6 +705,14 @@ class MachineRuntime:
             capture_arguments["capture_fps"] = self.machine_config.capture_fps
         if collect_debug:
             capture_arguments["collect_debug"] = True
+
+        # 即使启停时间相同，也只跳过排在无标签 CLOSE 之前的 START。
+        if (
+            event is not None
+            and event.signal_sequence is not None
+            and event.signal_sequence < self._last_close_sequence
+        ):
+            capture_arguments["closed_at"] = self._last_close_at
 
         # 启动失败时关闭本轮图片入口并取消尚未执行的初筛。
         cold_start_duration_ms = self.machine_config.cold_start_duration_ms
@@ -2696,6 +2734,14 @@ class MachineRuntime:
         review_reasons = []
         if ocr_result.review_reason is not None:
             review_reasons.append(ocr_result.review_reason)
+
+        # 采集中途或末尾持续缺帧时保留识别结果，低帧率机台按三个正常帧周期放宽门槛。
+        capture_fps = cycle.capture_summary.get("target_capture_fps")
+        max_gap_ms = cycle.capture_summary.get("max_capture_gap_ms", 0)
+        gap_limit_ms = 1000 if capture_fps is None else max(1000, 3000 / capture_fps)
+        if max_gap_ms >= gap_limit_ms:
+            review_reasons.append("相机采集中途断帧")
+
         if final_frequency is None:
             review_reasons.append("缺少频率")
         needs_review = bool(review_reasons)

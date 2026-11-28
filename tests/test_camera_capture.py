@@ -526,8 +526,60 @@ def test_cold_start_maintains_fixed_slots_and_resumes_at_window_end(capture_cloc
     assert result.statistics["cold_start_retained_frame_count"] == 5
     assert result.statistics["cold_start_duration_ms"] == 150
     assert result.statistics["cold_start_interval_ms"] == 30
+    assert result.statistics["max_capture_gap_ms"] == pytest.approx(12.5)
     assert result.statistics["frame_number_gap_count"] == 0
     assert result.statistics["actual_frame_rate_fps"] == pytest.approx(80)
+
+
+@pytest.mark.parametrize(("closed_at", "expected_numbers"), [(0.05, [1]), (0.12, [1, 2])])
+def test_close_cutoff_controls_handoff_and_frame_gap(capture_clock, closed_at, expected_numbers):
+    """CLOSE 通知与读取重叠时，以读帧起点判归属，断帧只算到首次截止。"""
+    camera = FakeSdkCamera()
+    camera.clock = capture_clock
+    task = CaptureTask(camera, 0, 50, capture_timeout_ms=3000)
+    handed_off = []
+    original_read = camera.read_frame
+
+    def record_frame(frame, frame_index):
+        handed_off.append(frame.frame_number)
+        if frame_index == 1:
+            capture_clock.advance(100)
+
+    def read_frame(stop_requested, timeout_ms):
+        if camera.read_call_count == 1:
+            # 第一帧在 10 ms 返回，第二次读取从 110 ms 开始，模拟延迟送达的截止时间。
+            task.stop_at_close(closed_at)
+            task.stop_at_close(0.2)
+            camera.frame_interval_ms = 1500
+        return original_read(stop_requested, timeout_ms)
+
+    camera.read_frame = read_frame
+    task.on_frame_received = record_frame
+    result = task.run_capture()
+    assert handed_off == expected_numbers
+    assert [frame.frame_number for frame in result.frames] == expected_numbers
+    assert result.statistics["max_capture_gap_ms"] == pytest.approx((closed_at - 0.01) * 1000)
+
+
+def test_qualified_tail_wait_does_not_extend_frame_gap(capture_clock):
+    """满额后在途尾帧仍可交付，等待读回不增加本轮断帧时长。"""
+    camera = FakeSdkCamera()
+    camera.clock = capture_clock
+    task = CaptureTask(camera, 0, 50, capture_timeout_ms=3000)
+    original_read = camera.read_frame
+
+    def read_frame(stop_requested, timeout_ms):
+        if camera.read_call_count == 1:
+            capture_clock.advance(20)
+            task.mark_qualified_limit()
+            capture_clock.advance(1200)
+        return original_read(stop_requested, timeout_ms)
+
+    camera.read_frame = read_frame
+    result = task.run_capture()
+    assert [frame.frame_number for frame in result.frames] == [1, 2]
+    assert result.statistics["stop_reason"] == "qualified_frame_count"
+    assert result.statistics["max_capture_gap_ms"] == pytest.approx(20)
 
 
 def test_cold_start_counts_frames_with_same_display_time_on_each_side_of_boundary(capture_clock):

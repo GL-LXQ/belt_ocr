@@ -113,12 +113,11 @@ def run_io_samples(tmp_path, monkeypatch):
             frequency_mode=FrequencyMode.DISABLED, modbus_poll_interval_ms=1, modbus_reconnect_interval_ms=2,
         ))
         initialize_database_schema(runtime.config.database_path)
-        runtime.machines = {
-            machine_id: SimpleNamespace(
-                camera=Mock(), apply_io_baseline=Mock(), queue=asyncio.Queue(), event_queue_failed=False,
+        for machine_id in channels:
+            queue = asyncio.Queue()
+            runtime.machines[machine_id] = SimpleNamespace(
+                apply_io_baseline=Mock(), queue=queue, enqueue_event=queue.put_nowait, event_queue_failed=False,
             )
-            for machine_id in channels
-        }
         runtime.accepting_signals = True
         elapsed_ms = 0
         clock = SimpleNamespace(

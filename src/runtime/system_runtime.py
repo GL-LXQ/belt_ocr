@@ -1167,7 +1167,7 @@ class SystemRuntime:
 
         # 立即追加到本机 FIFO 队列，不等待空位或业务执行。
         try:
-            machine.queue.put_nowait(event)
+            machine.enqueue_event(event)
         except asyncio.QueueFull:
             # 取消未入队事件的处理回执。
             if event.acknowledgement is not None:
