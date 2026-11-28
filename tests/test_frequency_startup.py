@@ -200,9 +200,10 @@ async def test_frequency_snapshot_is_sampled_only_for_mode_events(startup_enviro
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fresh_before_close", [False, True])
 @pytest.mark.parametrize("start_already_processed", [False, True])
 async def test_fifo_close_ignores_unowned_or_pending_baseline_wave(
-    startup_environment, monkeypatch, start_already_processed,
+    startup_environment, monkeypatch, start_already_processed, fresh_before_close,
 ):
     """CLOSE 入队时尚无归属或仍未建立基准，不因队列之后的状态开尾窗。"""
     runtime = startup_environment.runtime
@@ -231,6 +232,8 @@ async def test_fifo_close_ignores_unowned_or_pending_baseline_wave(
             assert adapter.baseline_pending
             baseline_task = machine.cycle_contexts[cycle_id].deadline_tasks[EventType.FREQUENCY_BASELINE]
             await runtime.publish_event(RuntimeEvent(EventType.FREQUENCY_BASELINE, "1", cycle_id))
+        if fresh_before_close:
+            adapter.process_frame(close_image, time.monotonic())
         await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
         adapter.process_frame(make_image(120), time.monotonic())
         await asyncio.wait_for(machine.queue.join(), 1)
@@ -240,7 +243,7 @@ async def test_fifo_close_ignores_unowned_or_pending_baseline_wave(
         assert machine.active_cycle_id is None
         assert context.cycle.frequency_state is FrequencyState.FAILED
         assert context.cycle.final_frequency is None
-        assert context.frequency_image is close_image
+        assert context.frequency_image is (close_image if fresh_before_close else None)
         assert machine.frequency_tail_cycle_id is None
         if baseline_task is not None:
             assert baseline_task.cancelling()

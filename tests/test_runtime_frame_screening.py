@@ -9,6 +9,7 @@ import sqlite3
 from dataclasses import FrozenInstanceError, replace
 from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
+from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -24,6 +25,7 @@ from src.enums import CycleState, EventType, FrequencyMode, FrequencyState, OCRS
 from src.evidence_storage import FREQUENCY_IMAGE_PATH
 from src.logging_config import RuntimeLogFormatter
 from tests.machine_fps_helpers import save_machine_fps
+from tests.test_frequency_adapter import FrameVision
 from src.frequency_adapter import FrequencyReading, FrequencySnapshot
 from src.models import FrequencyMeasurement, OCRResult, RuntimeEvent
 from src.ocr_pipeline.image_preprocess import ImagePreprocessor
@@ -632,12 +634,12 @@ async def test_frequency_bypass_commits_only_after_close_and_keeps_selected_evid
         machine = runtime.machines["1"]
         machine.notify_cycle_progress = Mock()
         machine.camera.encode_image = Mock(return_value=b"belt-evidence")
+        machine.notify_machine_warning = Mock()
         adapter = machine.frequency_adapter
         close_image = np.zeros((8, 10, 3), dtype=np.uint8)
         adapter.dark_since = time.monotonic() - 1
         # 模拟 CLOSE 排队时的黑屏与待确认标记，未识别模式仍直接结算。
-        snapshot = FrequencySnapshot(close_image, None, True, True)
-        monkeypatch.setattr(adapter, "snapshot", Mock(return_value=snapshot))
+        monkeypatch.setattr(adapter, "snapshot", Mock())
 
         async def recognize_one(process, cycle_id, cycle_frames, selected_frames):
             return OCRResult(
@@ -663,9 +665,12 @@ async def test_frequency_bypass_commits_only_after_close_and_keeps_selected_evid
         assert context.result_storage_task is None
         assert repository.get_record(cycle.cycle_id) is None
 
+        adapter.snapshot.return_value = FrequencySnapshot(close_image, None, True, True, captured_at=time.monotonic())
         await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
         # 入队后换图，验证落盘使用 CLOSE 到达时的快照。
-        adapter.snapshot.return_value = FrequencySnapshot(np.full_like(close_image, 255), None, False, False)
+        adapter.snapshot.return_value = FrequencySnapshot(
+            np.full_like(close_image, 255), None, False, False, captured_at=time.monotonic(),
+        )
         await asyncio.wait_for(machine.queue.join(), 1)
         assert EventType.FREQUENCY_TAIL_TIMEOUT not in context.deadline_tasks
         assert machine.frequency_tail_cycle_id is None
@@ -695,7 +700,77 @@ async def test_frequency_bypass_commits_only_after_close_and_keeps_selected_evid
             assert not image_path.parent.exists()
             assert frequency_progress == []
             adapter.snapshot.assert_not_called()
+        machine.notify_machine_warning.assert_not_called()
         assert runtime.failure is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frequency_mode", [FrequencyMode.CAPTURE_ONLY, FrequencyMode.ENABLED])
+async def test_stalled_frequency_camera_resumes_after_two_cycles(tmp_path, monkeypatch, frequency_mode, caplog):
+    """真实取帧线程停在 read 时仍能连续落库；重新取到图后自动恢复。"""
+    async with create_runtime(tmp_path, monkeypatch, qualified_frame_count=2, frequency_mode=frequency_mode) as runtime:
+        machine = runtime.machines["1"]
+        machine.config = replace(machine.config, close_tail_window_ms=40)
+        machine.notify_machine_warning = Mock()
+        adapter = machine.frequency_adapter
+        detect_value = Mock(wraps=adapter.detect_close_value)
+        monkeypatch.setattr(adapter, "detect_close_value", detect_value)
+        repository = CycleRecordRepo(runtime.config.database_path)
+        enabled = frequency_mode == FrequencyMode.ENABLED
+
+        # 首帧提供期初基准。队列为空时，设备读取阻塞，直到测试投递下一张图。
+        frames = Queue()
+        image = np.full((machine.config.camera_height, machine.config.camera_width, 3), 100, dtype=np.uint8)
+        frames.put((True, image))
+        device = SimpleNamespace(read=lambda: frames.get(timeout=5), release=Mock())
+        adapter.capture_factory = lambda *_: device
+        await adapter.open(FrameVision() if enabled else None)
+        listener = asyncio.create_task(adapter.listen_measurements())
+        try:
+            for marker in (120, None, None, 140):
+                machine.notify_machine_warning.reset_mock()
+                detect_value.reset_mock()
+                cycle = (await start_cycle(runtime)).cycle
+                if marker is not None:
+                    frames.put((True, np.full_like(image, marker)))
+                    await wait_until(lambda: adapter.snapshot().image[0, 0, 0] == marker)
+
+                # 等待皮带识别完毕，随后由真实 CLOSE、尾窗及证据写入流程结算。
+                await wait_until(lambda: cycle.ocr_state == OCRState.COMPLETED)
+                await runtime.publish_event(RuntimeEvent(EventType.MACHINE_CLOSED, "1"))
+                await wait_until(lambda: cycle.state == CycleState.COMMITTED)
+                record = repository.get_record(cycle.cycle_id)
+                assert json.loads(record["recognized_lines"]) == ["12345678"]
+                assert adapter.online and machine.machine_failure_reason is None and runtime.failure is None
+                path = Path(record["evidence_directory"]) / FREQUENCY_IMAGE_PATH
+                if marker is None:
+                    assert record["frequency_image_path"] is None and not path.exists()
+                    machine.notify_machine_warning.assert_called_once()
+                    machine_id, message = machine.notify_machine_warning.call_args.args
+                    assert machine_id == cycle.machine_id and "疑似停帧，本轮未取得表屏画面" in message
+                    assert any(
+                        row.levelno == logging.WARNING and message in row.message and cycle.cycle_id in row.message
+                        for row in caplog.records
+                    )
+                else:
+                    assert record["frequency_image_path"] == FREQUENCY_IMAGE_PATH
+                    assert np.all(cv2.imread(str(path)) == marker)
+                    machine.notify_machine_warning.assert_not_called()
+
+                if enabled and marker is not None:
+                    detect_value.assert_called_once()
+                    assert record["final_frequency_hz"] == marker / 10 and not record["needs_review"]
+                else:
+                    detect_value.assert_not_called()
+                    assert record["final_frequency_hz"] is None and record["needs_review"]
+                    assert record["review_reason"] == "缺少频率"
+
+                if marker == 120:
+                    frames.put((False, None))
+        finally:
+            listener.cancel()
+            frames.put((False, None))
+            await asyncio.gather(listener, return_exceptions=True)
 
 
 @pytest.mark.asyncio

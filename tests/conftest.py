@@ -211,24 +211,24 @@ def idle_frequency_camera(monkeypatch):
     """启动测试中模拟在线的频率相机，等待正常停止。"""
     class IdleFrequencyCamera:
         is_black = False
-        latest_image = None
+        online = False
         measurement_pending = False
 
         def __init__(self, machine, config, publish_event):
             self.active_cycle_id = None
 
         async def open(self, vision):
-            pass
+            self.online = True
 
         async def listen_measurements(self):
             await asyncio.Event().wait()
 
         async def close(self):
-            pass
+            self.online = False
 
         def snapshot(self):
             return FrequencySnapshot(
-                self.latest_image, None, self.is_black, self.measurement_pending, cycle_id=self.active_cycle_id
+                None, None, self.is_black, self.measurement_pending, cycle_id=self.active_cycle_id, captured_at=None,
             )
 
         def start_cycle(self, cycle_id, ignore_start, snapshot=None, *, discard_previous=False):
@@ -241,7 +241,7 @@ def idle_frequency_camera(monkeypatch):
             if self.active_cycle_id == cycle_id:
                 self.active_cycle_id = None
 
-        def detect_close_value(self, cycle_id, snapshot=None):
+        def detect_close_value(self, cycle_id, snapshot):
             return None
 
     # 替换实拍模板和频率相机，保留实际监测启动顺序。

@@ -929,7 +929,11 @@ class MachineRuntime:
         # START 尚未处理时，CLOSE 快照可能仍属于上一轮。
         if snapshot.cycle_id == cycle.cycle_id and not (snapshot.is_black or snapshot.waiting_for_old_wave):
             # 没有稳数且未在测量时，先用 CLOSE 画面补一次读数。
-            if not snapshot.measurement_pending and not cycle.measurement_frequencies:
+            if (
+                not snapshot.measurement_pending
+                and not cycle.measurement_frequencies
+                and snapshot.get_image_since(cycle.capture_start_time) is not None
+            ):
                 value_hz = self.frequency_adapter.detect_close_value(cycle.cycle_id, snapshot)
                 if value_hz is not None:
                     measurement = FrequencyMeasurement(cycle.cycle_id, cycle.frequency_meter_serial, value_hz)
@@ -998,8 +1002,14 @@ class MachineRuntime:
             cycle.frequency_state = FrequencyState.FAILED
             if not interrupted:
                 cycle.errors.append("FREQUENCY_NO_VALID_MEASUREMENT")
-                frequency_image = self.frequency_adapter.latest_image if snapshot is None else snapshot.image
-                cycle_context.frequency_image = frequency_image
+                if snapshot is None:
+                    snapshot = self.frequency_adapter.snapshot()
+                cycle_context.frequency_image = snapshot.get_image_since(cycle.capture_start_time)
+                if cycle_context.frequency_image is None and self.frequency_adapter.online:
+                    message = "频率摄像头疑似停帧，本轮未取得表屏画面，已按无表屏图处理"
+                    logger.warning("%s machine_id=%s cycle_id=%s", message, cycle.machine_id, cycle.cycle_id)
+                    if self.notify_machine_warning is not None:
+                        self.notify_machine_warning(cycle.machine_id, message)
 
         # 记录本轮缺少有效频率的复核提示。
         if not interrupted and cycle.frequency_state == FrequencyState.FAILED:

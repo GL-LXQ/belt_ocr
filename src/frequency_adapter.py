@@ -31,6 +31,13 @@ class FrequencySnapshot:
     waiting_for_old_wave: bool = False
     baseline_value: float | None = None
     cycle_id: str | None = None
+    captured_at: float | None = None
+
+    def get_image_since(self, start_time: float) -> np.ndarray | None:
+        """返回指定单调时刻起采集的画面。"""
+        if self.captured_at is None or self.captured_at < start_time:
+            return None
+        return self.image
 
 
 @dataclass(frozen=True)
@@ -97,6 +104,7 @@ class FrequencyAdapter:
         self._close_error: Exception | None = None
         self.vision: FrequencyVision | None = None
         self.latest_image: np.ndarray | None = None
+        self.latest_captured_at: float | None = None
         self.latest_analysis: FrequencyFrameAnalysis | None = None
         self.dark_since: float | None = None
         self.online = False
@@ -130,8 +138,11 @@ class FrequencyAdapter:
     def snapshot(self) -> FrequencySnapshot:
         """记录当前表屏状态，供队列稍后处理现场信号。"""
         image = self.latest_image if self.online else None
+        captured_at = self.latest_captured_at if self.online else None
         if self.vision is None:
-            return FrequencySnapshot(image=image, analysis=None, is_black=False, measurement_pending=False)
+            return FrequencySnapshot(
+                image=image, analysis=None, is_black=False, measurement_pending=False, captured_at=captured_at,
+            )
 
         return FrequencySnapshot(
             image=image,
@@ -142,6 +153,7 @@ class FrequencyAdapter:
             waiting_for_old_wave=self.waiting_for_old_wave,
             baseline_value=self.baseline_value,
             cycle_id=self.active_cycle_id,
+            captured_at=captured_at,
         )
 
     async def open(self, vision: FrequencyVision | None) -> None:
@@ -159,32 +171,35 @@ class FrequencyAdapter:
 
         # 首帧有效后再将设备标记为在线。
         try:
-            image = await run_in_thread_pool(self.capture_executor, self.open_and_read)
-            if image is None:
+            frame = await run_in_thread_pool(self.capture_executor, self.open_and_read)
+            if frame is None:
                 raise FrequencyCameraError("无法取得首帧")
-            self.inspect_frame(image, time.monotonic())
+            image, captured_at = frame
+            self.inspect_frame(image, captured_at)
             self.online = True
         except Exception as error:
             await self.close()
             message = f"机台 {self.machine.machine_name}（{self.machine.machine_id}）频率采集启动失败，请检查该机台 USB 摄像头"
             raise FrequencyCameraError(f"{message}（{self.machine.frequency_meter_serial}）：{error}") from error
 
-    def open_and_read(self) -> np.ndarray | None:
+    def open_and_read(self) -> tuple[np.ndarray, float] | None:
         """连接设备后读取首帧，保留设备引用供清理使用。"""
         self.capture = self.capture_factory(self.machine, self.config)
         return self.read_image()
 
-    def read_image(self) -> np.ndarray | None:
-        """读取并复制表屏 ROI 内的画面。"""
+    def read_image(self) -> tuple[np.ndarray, float] | None:
+        """返回表屏 ROI 副本和取帧线程收到画面时的单调时间。"""
         success, frame = self.capture.read()
         if not success or frame is None or frame.size == 0:
             return None
+        captured_at = time.monotonic()
 
         # 裁出本机表屏区域。
         region_x, region_y, region_width, region_height = self.machine.frequency_region
         if region_x + region_width > frame.shape[1] or region_y + region_height > frame.shape[0]:
             raise FrequencyCameraError("表屏 ROI 超出实际图像尺寸")
-        return frame[region_y:region_y + region_height, region_x:region_x + region_width].copy()
+        image = frame[region_y:region_y + region_height, region_x:region_x + region_width].copy()
+        return image, captured_at
 
     async def close(self) -> None:
         """在取帧线程内释放设备，然后回收线程。"""
@@ -208,6 +223,7 @@ class FrequencyAdapter:
                 self.capture_executor = None
                 self.capture = None
                 self.latest_image = None
+                self.latest_captured_at = None
                 self.latest_analysis = None
                 self.dark_since = None
         except Exception as error:
@@ -220,17 +236,18 @@ class FrequencyAdapter:
         while failures < self.read_failure_count:
             # 按相机帧率读最新帧，读取失败则在下一帧时重试。
             try:
-                image = await run_in_thread_pool(self.capture_executor, self.read_image)
+                frame = await run_in_thread_pool(self.capture_executor, self.read_image)
             except (FrequencyCameraError, OSError):
-                image = None
-            if image is None:
+                frame = None
+            if frame is None:
                 failures += 1
                 await asyncio.sleep(1 / self.config.camera_fps)
                 continue
 
             # 更新表屏状态，并把确认帧随读数交给本机事件队列。
             failures = 0
-            event = self.process_frame(image, time.monotonic())
+            image, captured_at = frame
+            event = self.process_frame(image, captured_at)
             if event is not None:
                 await self.publish_event(event)
 
@@ -244,6 +261,7 @@ class FrequencyAdapter:
     def inspect_frame(self, image: np.ndarray, captured_at: float) -> FrequencyFrameAnalysis | None:
         """保存最新截图，启用识别时分析画面并更新黑屏起点。"""
         self.latest_image = image
+        self.latest_captured_at = captured_at
         if self.vision is None:
             return None
 
@@ -310,12 +328,12 @@ class FrequencyAdapter:
             self.baseline_value = None
             self.reset_measurement()
 
-    def detect_close_value(self, cycle_id: str, snapshot: FrequencySnapshot | None = None) -> float | None:
+    def detect_close_value(self, cycle_id: str, snapshot: FrequencySnapshot) -> float | None:
         """在 CLOSE 画面中补读与信号到达时基准不同的数字。
 
         Args:
             cycle_id: 待结算的周期编号。
-            snapshot: CLOSE 到达时的表屏画面和周期状态，省略时取当前状态。
+            snapshot: 已由机台确认画面属于本轮的 CLOSE 快照。
 
         Returns:
             通过补读条件的频率值，没有有效新读数时为空。
@@ -324,7 +342,6 @@ class FrequencyAdapter:
             return None
 
         # 补读使用同一时刻的周期状态、基准和非波浪画面。
-        snapshot = self.snapshot() if snapshot is None else snapshot
         if (
             snapshot.cycle_id != cycle_id
             or snapshot.baseline_pending

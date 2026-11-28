@@ -93,7 +93,7 @@ def test_ignore_window_captures_the_scheduled_baseline(adapter):
     adapter.process_frame(make_image(130), time.monotonic())
     adapter.capture_baseline("cycle-1", baseline)
     assert adapter.baseline_value == 12
-    assert adapter.detect_close_value("cycle-1") == 13
+    assert adapter.detect_close_value("cycle-1", adapter.snapshot()) == 13
     assert adapter.detect_close_value("cycle-1", baseline) is None
 
 
@@ -136,6 +136,24 @@ def test_finish_cycle_clears_baseline_state_from_idle_snapshot(adapter, ignore_s
     assert not idle_snapshot.waiting_for_old_wave
     assert idle_snapshot.baseline_value is None
     assert idle_snapshot.image is image
+
+
+@pytest.mark.parametrize("capture_only", [False, True])
+def test_snapshot_preserves_capture_time_and_hides_offline_frame(adapter, capture_only):
+    """快照保留取帧时间，START 同刻的画面有效，离线后缓存不再可见。"""
+    if capture_only:
+        adapter.vision = None
+    image = make_image(120)
+    adapter.process_frame(image, 10.0)
+    snapshot = adapter.snapshot()
+    adapter.process_frame(make_image(130), 11.0)
+    assert snapshot.captured_at == 10.0
+    assert snapshot.get_image_since(10.0) is image
+    assert snapshot.get_image_since(10.001) is None
+
+    adapter.online = False
+    offline = adapter.snapshot()
+    assert offline.image is None and offline.captured_at is None
 
 
 def test_close_before_baseline_never_uses_a_later_value(adapter):
@@ -236,6 +254,7 @@ async def test_camera_keeps_reading_while_idle_and_releases_on_disconnect(adapte
     assert adapter.online
     assert adapter.latest_image.shape == (5, 6, 3)
     assert not np.shares_memory(adapter.latest_image, source_frame)
+    assert adapter.snapshot().captured_at is not None
 
     # 空闲也持续排空，失败后通知机台并释放设备。
     await asyncio.wait_for(adapter.listen_measurements(), timeout=1)
@@ -243,6 +262,7 @@ async def test_camera_keeps_reading_while_idle_and_releases_on_disconnect(adapte
     assert len({thread_id for _, thread_id in calls}) == 1
     assert calls[0][1] != get_ident()
     assert not adapter.online and adapter.capture_executor is None
+    assert adapter.latest_image is None and adapter.latest_captured_at is None
     adapter.publish_event.assert_awaited_once()
     event = adapter.publish_event.await_args.args[0]
     assert event.event_type == EventType.FREQUENCY_CAMERA_FAILED

@@ -211,6 +211,29 @@ async def test_tail_cutoff_requires_review_and_preserves_reading_history(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("online", [True, False])
+async def test_tail_release_filters_cached_image_and_warns_only_if_online(tmp_path, online):
+    """直接释放尾窗时，上一轮旧图与离线设备的缓存图均不能进入证据。"""
+    machine, _ = make_machine(tmp_path)
+    await send_images(machine, 100)
+    await send_signal(machine, EventType.MACHINE_STARTED)
+    cycle = machine.active_cycle
+    complete_ocr(machine, cycle)
+    await send_signal(machine, EventType.MACHINE_CLOSED)
+    assert machine.frequency_tail_cycle_id == cycle.cycle_id
+
+    # 在线设备只剩旧图；离线设备虽有本轮缓存，释放时也必须通过快照取图。
+    if not online:
+        await send_images(machine, 130)
+        machine.frequency_adapter.online = False
+    await machine.release_resources("测试结束")
+    record = machine.database.write_cycle_record.call_args.args[0]
+    assert record.frequency_image_path is None and record.review_reason == "缺少频率"
+    assert not (record.evidence_directory / FREQUENCY_IMAGE_PATH).exists()
+    assert machine.notify_machine_warning.call_count == int(online)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("close_marker", "expected"), [(130, 13), (120, None), (254, None)])
 async def test_close_without_wave_only_accepts_value_different_from_timed_baseline(tmp_path, close_marker, expected):
     """优先比较 CLOSE 当下的画面和期初基准，补读失败时等待新测量。"""
@@ -390,7 +413,8 @@ async def test_black_screen_rejects_start_and_recovers_after_reset(tmp_path):
     await send_signal(machine, EventType.MACHINE_STARTED)
     cycle = machine.active_cycle
     assert cycle is not None
-    adapter.process_frame(make_image(0), time.monotonic() - adapter.black_screen_seconds)
+    await send_images(machine, 0)
+    await asyncio.sleep(adapter.black_screen_seconds)
     close_event = RuntimeEvent(
         EventType.MACHINE_CLOSED, cycle.machine_id, payload=adapter.snapshot()
     )
@@ -402,6 +426,7 @@ async def test_black_screen_rejects_start_and_recovers_after_reset(tmp_path):
     assert record.needs_review and record.review_reason == "缺少频率"
     image = cv2.imread(str(record.evidence_directory / FREQUENCY_IMAGE_PATH))
     assert np.all(image == 0)
+    assert machine.notify_machine_warning.call_count == 2
 
 
 @pytest.mark.asyncio
@@ -428,6 +453,7 @@ async def test_frequency_bypass_interruption_cleans_up_without_recognition(tmp_p
     adapter.finish_cycle.assert_not_called()
     machine.database.write_cycle_record.assert_not_called()
     machine.on_system_failure.assert_not_called()
+    machine.notify_machine_warning.assert_not_called()
     if frequency_mode == FrequencyMode.DISABLED:
         assert cycle.frequency_state == FrequencyState.SKIPPED
         assert all(
@@ -472,6 +498,7 @@ async def test_camera_disconnect_faults_only_its_machine_and_aborts_its_cycle(tm
     await machine.release_resources("测试结束")
     machine.database.write_cycle_record.assert_not_called()
     machine.database.save_abnormal_event.assert_called_once()
+    machine.notify_machine_warning.assert_not_called()
     await send_signal(neighbor, EventType.SHUTDOWN)
     await neighbor.release_resources("测试结束")
 

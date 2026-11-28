@@ -209,7 +209,7 @@ class InjectedFrequencySource:
 
     is_black = False
     measurement_pending = False
-    latest_image = None
+    online = False
 
     def __init__(self) -> None:
         self.active_cycle_id: str | None = None
@@ -217,7 +217,7 @@ class InjectedFrequencySource:
     def snapshot(self) -> FrequencySnapshot:
         """标记当前读数所属周期，离线注入没有实拍表屏画面。"""
         return FrequencySnapshot(
-            self.latest_image, None, self.is_black, self.measurement_pending, cycle_id=self.active_cycle_id
+            None, None, self.is_black, self.measurement_pending, cycle_id=self.active_cycle_id, captured_at=None,
         )
 
     def start_cycle(self, cycle_id: str, ignore_start: bool, snapshot=None, *, discard_previous: bool = False) -> None:
@@ -229,7 +229,7 @@ class InjectedFrequencySource:
         if self.active_cycle_id == cycle_id:
             self.active_cycle_id = None
 
-    def detect_close_value(self, cycle_id: str, snapshot=None) -> None:
+    def detect_close_value(self, cycle_id: str, snapshot: FrequencySnapshot) -> None:
         """结束时没有可补读的表屏画面。"""
 
 
