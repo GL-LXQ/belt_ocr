@@ -1193,3 +1193,127 @@ describe('调试皮带相机', () => {
     expect(bitmap.close).toHaveBeenCalled()
   })
 })
+
+describe('取景区框选', () => {
+  function mockPreviewBounds() {
+    const canvas = wrapper.get<HTMLCanvasElement>('canvas')
+    const stage = wrapper.get<HTMLElement>('.optical-stage')
+    // 模拟缩小到 50% 且四周留白的 640×480 预览画布。
+    vi.spyOn(canvas.element, 'getBoundingClientRect').mockReturnValue({
+      left: 30,
+      top: 40,
+      width: 320,
+      height: 240,
+    } as DOMRect)
+    const capture = vi.fn()
+    stage.element.setPointerCapture = capture
+    return { canvas, stage, capture }
+  }
+
+  it.each(['频率相机', '皮带相机'])('%s 能从留白框选全幅且同侧收尾时保留旧选区', async (tab) => {
+    wrapper = mount(CameraDebugView)
+    await flushPromises()
+    const belt = tab === '皮带相机'
+    if (belt) await click(tab)
+    expect(wrapper.get('.optical-stage').classes()).not.toContain('is-selectable')
+    await click('开始预览')
+    const { canvas, stage, capture } = mockPreviewBounds()
+
+    if (!belt) {
+      // 原有直接从画布内开始的拖动仍通过冒泡处理。
+      await canvas.trigger('pointerdown', { button: 0, pointerId: 1, clientX: 50, clientY: 55 })
+      await canvas.trigger('pointerup', { pointerId: 1, clientX: 160, clientY: 110 })
+    }
+    const original = belt ? '[16, 12, 320, 96]' : '[40, 30, 220, 110]'
+    expect(wrapper.get('.frame-label').text()).toContain(original)
+    const bandStyle = belt ? wrapper.get('.motion-band').attributes('style') : undefined
+
+    const padding = { button: 0, pointerId: 2, clientX: 10, clientY: 15 }
+    // 始终在左侧留白划动时，原选区和条带都保留。
+    await stage.trigger('pointerdown', padding)
+    await stage.trigger('pointermove', { pointerId: 2, clientX: 12, clientY: 120 })
+    expect(wrapper.get('.frame-label').text()).toContain(original)
+    await stage.trigger('pointerup', { pointerId: 2, clientX: 12, clientY: 200 })
+    expect(wrapper.get('.frame-label').text()).toContain(original)
+    if (belt) expect(wrapper.get('.motion-band').attributes('style')).toBe(bandStyle)
+
+    // 中途入画后回到同侧留白松开时，恢复原选区和条带。
+    await stage.trigger('pointerdown', { ...padding, pointerId: 3 })
+    await stage.trigger('pointermove', { pointerId: 3, clientX: 110, clientY: 55 })
+    expect(wrapper.get('.frame-label').text()).toContain(
+      belt ? '[0, 0, 160, 32]' : '[0, 0, 160, 30]',
+    )
+    if (belt) expect(wrapper.get('.motion-band').attributes('style')).not.toBe(bandStyle)
+    await stage.trigger('pointerup', { pointerId: 3, clientX: 12, clientY: 200 })
+    expect(wrapper.get('.frame-label').text()).toContain(original)
+    if (belt) expect(wrapper.get('.motion-band').attributes('style')).toBe(bandStyle)
+
+    // 从左上留白横跨画面到右下留白，坐标按画布边缘裁住。
+    await stage.trigger('pointerdown', { ...padding, pointerId: 4 })
+    await stage.trigger('pointerup', { pointerId: 4, clientX: 375, clientY: 310 })
+    expect(wrapper.get('.frame-label').text()).toContain('[0, 0, 640, 480]')
+    expect(stage.classes()).toContain('is-selectable')
+    expect(capture).toHaveBeenCalledWith(2)
+    expect(capture).toHaveBeenCalledWith(4)
+  })
+
+  it('分别拖动上下条带边缘只改条带，取景区不会同时框选', async () => {
+    wrapper = mount(CameraDebugView)
+    await flushPromises()
+    await click('皮带相机')
+    await click('开始预览')
+    const { capture } = mockPreviewBounds()
+    const edgeDrags = [
+      { selector: '.motion-edge.is-top', startY: 50, endY: 45, value: '12', label: '位移条带上边' },
+      {
+        selector: '.motion-edge:not(.is-top)',
+        startY: 66,
+        endY: 83,
+        value: '86',
+        label: '位移条带下边',
+      },
+    ]
+    for (const [index, { selector, startY, endY, value, label }] of edgeDrags.entries()) {
+      const edge = wrapper.get<HTMLElement>(selector)
+      edge.element.setPointerCapture = vi.fn()
+      const pointerId = index + 1
+      await edge.trigger('pointerdown', { button: 0, pointerId, clientX: 70, clientY: startY })
+      // 水平、竖直都跨过 4 像素。事件若漏到取景区就会误画单独的 ROI。
+      await edge.trigger('pointermove', { pointerId, clientX: 165, clientY: endY })
+      await edge.trigger('pointerup', { pointerId, clientX: 165, clientY: endY })
+      expect(edge.element.setPointerCapture).toHaveBeenCalledWith(pointerId)
+      expect(wrapper.get(`input[aria-label="${label}"]`).element).toHaveProperty('value', value)
+      expect(wrapper.get('.frame-label').text()).toContain('[16, 12, 320, 96]')
+    }
+    expect(capture).not.toHaveBeenCalled()
+  })
+
+  it('皮带连拍与硬件 ROI 模式不启用取景区或条带拖动', async () => {
+    wrapper = mount(CameraDebugView)
+    await flushPromises()
+    await click('皮带相机')
+    await click('开始预览')
+    const { stage, capture } = mockPreviewBounds()
+    const start = { button: 0, pointerId: 1, clientX: 10, clientY: 15 }
+    const end = { pointerId: 1, clientX: 375, clientY: 310 }
+
+    await click('开始全幅连拍')
+    expect(stage.classes()).not.toContain('is-selectable')
+    expect(wrapper.find('.motion-edge.is-editable').exists()).toBe(false)
+    await stage.trigger('pointerdown', start)
+    await stage.trigger('pointerup', end)
+    expect(wrapper.get('.frame-label').text()).toContain('[16, 12, 320, 96]')
+    await click('停止连拍')
+    expect(stage.classes()).toContain('is-selectable')
+
+    await click('ROI 实测')
+    await vi.advanceTimersByTimeAsync(80)
+    expect(wrapper.get('.frame-label').text()).toBe('320×96 · 硬件 ROI')
+    expect(stage.classes()).not.toContain('is-selectable')
+    expect(wrapper.find('.motion-edge.is-editable').exists()).toBe(false)
+    await stage.trigger('pointerdown', start)
+    await stage.trigger('pointerup', end)
+    expect(wrapper.get('[aria-label="ROI 宽"]').element).toHaveProperty('value', '320')
+    expect(capture).not.toHaveBeenCalled()
+  })
+})

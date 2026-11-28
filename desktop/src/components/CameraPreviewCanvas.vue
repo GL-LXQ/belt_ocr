@@ -24,6 +24,9 @@ const emit = defineEmits<{
 }>()
 
 const canvas = ref<HTMLCanvasElement>()
+const selectable = computed(
+  () => !!props.image && !props.locked && !props.monitoring && !props.hardwareRoi,
+)
 
 // 记住按下鼠标前的选框，拖动太小时可以还原。
 let drag: {
@@ -92,7 +95,7 @@ watch(
   { flush: 'post' },
 )
 
-/** 将鼠标在画布上的落点换算成原图中的像素坐标。 */
+/** 以画布边界为基准，将舞台上的指针位置换算成原图像素。 */
 function getPoint(event: PointerEvent): CameraSize {
   const rect = canvas.value!.getBoundingClientRect()
 
@@ -117,12 +120,13 @@ function getPoint(event: PointerEvent): CameraSize {
 
 /** 从左键按下的位置开始画选框。 */
 function startSelection(event: PointerEvent) {
-  if (event.button !== 0 || props.locked || !props.image) return
+  if (event.button !== 0 || !selectable.value) return
   event.preventDefault()
   drag = { start: getPoint(event), original: props.roi, band: props.motionBand, changed: false }
 
-  // 鼠标移出画布后，画布仍能收到松开按键的通知。
-  canvas.value?.setPointerCapture?.(event.pointerId)
+  // 拖出舞台后仍用同一个指针完成框选。
+  const stage = event.currentTarget as HTMLElement
+  stage.setPointerCapture?.(event.pointerId)
 }
 
 /**
@@ -134,7 +138,7 @@ function startSelection(event: PointerEvent) {
  *   无返回值。通过 select 把选框传给页面的四个数字框。
  */
 function updateSelection(event: PointerEvent) {
-  if (!drag || props.locked) return
+  if (!drag || !selectable.value) return
 
   // 按原图像素量出从起点到当前位置的宽和高。
   const [startX, startY] = drag.start
@@ -162,7 +166,7 @@ function finishSelection(event: PointerEvent) {
 
 /** 捕获条带边缘的指针，移动时用原图行号更新对应边界。 */
 function startBandDrag(event: PointerEvent, edge: 0 | 1) {
-  if (event.button !== 0 || props.locked) return
+  if (event.button !== 0 || !selectable.value) return
   event.preventDefault()
   motionEdge = edge
   const handle = event.currentTarget as HTMLElement
@@ -170,7 +174,7 @@ function startBandDrag(event: PointerEvent, edge: 0 | 1) {
 }
 
 function updateBandDrag(event: PointerEvent) {
-  if (motionEdge !== null && !props.locked)
+  if (motionEdge !== null && selectable.value)
     emit('update:motion-edge', motionEdge, getPoint(event)[1])
 }
 
@@ -203,7 +207,15 @@ function finishBandDrag(event: PointerEvent) {
       </div>
     </header>
 
-    <div class="optical-stage">
+    <div
+      class="optical-stage"
+      :class="{ 'is-selectable': selectable }"
+      @pointerdown="startSelection"
+      @pointermove="updateSelection"
+      @pointerup="finishSelection"
+      @pointercancel="drag = null"
+      @lostpointercapture="drag = null"
+    >
       <div class="canvas-frame" :class="{ 'is-idle': !image }" :style="frameStyle">
         <canvas
           ref="canvas"
@@ -216,11 +228,6 @@ function finishBandDrag(event: PointerEvent) {
           "
           :width="size[0]"
           :height="size[1]"
-          @pointerdown="startSelection"
-          @pointermove="updateSelection"
-          @pointerup="finishSelection"
-          @pointercancel="drag = null"
-          @lostpointercapture="drag = null"
         />
 
         <!-- 网格和绿框只画在覆盖层，保存的原图里没有这些标记。 -->
@@ -236,12 +243,12 @@ function finishBandDrag(event: PointerEvent) {
             v-for="edge in [0, 1] as const"
             :key="edge"
             class="motion-edge"
-            :class="{ 'is-top': edge === 0, 'is-editable': !locked && !hardwareRoi }"
-            @pointerdown="startBandDrag($event, edge)"
-            @pointermove="updateBandDrag"
-            @pointerup="finishBandDrag"
-            @pointercancel="motionEdge = null"
-            @lostpointercapture="motionEdge = null"
+            :class="{ 'is-top': edge === 0, 'is-editable': selectable }"
+            @pointerdown.stop="startBandDrag($event, edge)"
+            @pointermove.stop="updateBandDrag"
+            @pointerup.stop="finishBandDrag"
+            @pointercancel.stop="motionEdge = null"
+            @lostpointercapture.stop="motionEdge = null"
           />
         </div>
       </div>
@@ -398,6 +405,11 @@ function finishBandDrag(event: PointerEvent) {
   background-size: 20px 20px;
 }
 
+.optical-stage.is-selectable {
+  cursor: crosshair;
+  touch-action: none;
+}
+
 /* 利用容器尺寸单位等比贴合画布，4:3 与 16:9 都能完整铺满不溢出。 */
 .canvas-frame {
   position: relative;
@@ -408,6 +420,7 @@ function finishBandDrag(event: PointerEvent) {
   background: #0d131d;
   border-radius: 6px;
   overflow: hidden;
+  touch-action: inherit;
   box-shadow:
     0 0 0 1px rgb(255 255 255 / 10%),
     0 12px 32px rgb(0 0 0 / 45%);
@@ -422,11 +435,9 @@ function finishBandDrag(event: PointerEvent) {
   display: block;
   width: 100%;
   height: 100%;
-  touch-action: none;
-  cursor: crosshair;
 }
 
-/* 让鼠标穿过辅助标记，落在下面可以拖选的画布上。 */
+/* 辅助标记不拦截舞台框选，只有可编辑的条带手柄接收指针。 */
 .reference-grid,
 .region-box,
 .motion-band {
