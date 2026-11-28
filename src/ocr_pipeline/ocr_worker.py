@@ -3,6 +3,7 @@
 import multiprocessing
 from multiprocessing.connection import wait
 import logging
+import os
 import sys
 import traceback
 
@@ -61,6 +62,9 @@ def run_ocr_worker(connection, config_path):
     request_id = None
     log_handler = None
     pipeline_logger = logging.getLogger("src.ocr_pipeline")
+    # 无控制台的 spawn 子进程也需要可写流，再导入推理库。
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
     sys.stdout = sys.stderr
     try:
         if not wait_for_parent_release(connection):

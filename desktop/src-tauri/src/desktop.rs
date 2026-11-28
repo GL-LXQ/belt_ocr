@@ -1,6 +1,6 @@
 use crate::backend::{resolve_development_python, Connection, LaunchConfig, Status, Supervisor};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -578,10 +578,45 @@ fn resolve_launch_paths(
     Ok((directory, log))
 }
 
+/// 生成安装版后端的可执行文件与工作目录，保留需要扩展前缀的长路径。
+fn resolve_installed_paths(resources: &Path) -> (PathBuf, PathBuf) {
+    let directory = resources.join("backend-runtime");
+    let executable = directory.join(format!("beltvision-backend{}", std::env::consts::EXE_SUFFIX));
+    (
+        dunce::simplified(&executable).to_path_buf(),
+        dunce::simplified(&directory).to_path_buf(),
+    )
+}
+
 #[cfg(test)]
 mod launch_path_tests {
-    use super::resolve_launch_paths;
+    use super::{resolve_installed_paths, resolve_launch_paths};
     use std::path::PathBuf;
+
+    #[test]
+    fn installed_paths_preserve_resource_location() {
+        let resources = std::env::temp_dir().join("BeltVision 安装目录");
+        let (executable, directory) = resolve_installed_paths(&resources);
+        assert_eq!(directory, resources.join("backend-runtime"));
+        assert_eq!(
+            executable,
+            directory.join(format!("beltvision-backend{}", std::env::consts::EXE_SUFFIX))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installed_paths_simplify_only_short_drive_paths() {
+        let resources = PathBuf::from(r"\\?\C:\BeltVision");
+        let (executable, directory) = resolve_installed_paths(&resources);
+        assert_eq!(directory, PathBuf::from(r"C:\BeltVision\backend-runtime"));
+        assert_eq!(executable, directory.join("beltvision-backend.exe"));
+
+        let long_resources = resources.join("a".repeat(150)).join("b".repeat(120));
+        let (executable, directory) = resolve_installed_paths(&long_resources);
+        assert_eq!(directory, long_resources.join("backend-runtime"));
+        assert_eq!(executable, directory.join("beltvision-backend.exe"));
+    }
 
     #[test]
     fn explicit_config_owns_backend_and_event_logs() {
@@ -652,14 +687,9 @@ fn resolve_launch(app: &tauri::AppHandle) -> Result<LaunchConfig, String> {
                 .path()
                 .app_config_dir()
                 .map_err(|error| error.to_string())?;
-            let runtime = resources.join("backend-runtime");
-            let binary = if cfg!(target_os = "windows") {
-                "beltvision-backend.exe"
-            } else {
-                "beltvision-backend"
-            };
+            let (executable, runtime) = resolve_installed_paths(&resources);
             (
-                runtime.join(binary),
+                executable,
                 None,
                 vec!["--desktop".into()],
                 runtime,

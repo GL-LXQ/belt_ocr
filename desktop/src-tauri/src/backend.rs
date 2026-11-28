@@ -250,8 +250,13 @@ impl Supervisor {
             .current_dir(&launch.working_directory);
         command
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stdout(Stdio::piped());
+        // Windows 安装版没有控制台，仍为子进程提供可写的错误输出句柄。
+        if cfg!(all(windows, not(debug_assertions))) {
+            command.stderr(Stdio::null());
+        } else {
+            command.stderr(Stdio::inherit());
+        }
         // 立即输出 Python 日志，并统一使用 UTF-8 编码。
         command
             .env("PYTHONUNBUFFERED", "1")
@@ -315,8 +320,11 @@ impl Supervisor {
         let output = child.stdout.take().unwrap();
         let (handshake_sender, handshake_receiver) = mpsc::channel();
         thread::spawn(move || {
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
-                if let Ok(handshake) = serde_json::from_str::<Handshake>(&line) {
+            for bytes in BufReader::new(output).split(b'\n').map_while(Result::ok) {
+                let Ok(line) = std::str::from_utf8(&bytes) else {
+                    continue;
+                };
+                if let Ok(handshake) = serde_json::from_str::<Handshake>(line) {
                     let _ = handshake_sender.send(handshake);
                 }
             }
@@ -354,6 +362,15 @@ impl Supervisor {
         let mut shutdown_sent = false;
         let mut startup_failed = !wrote_bootstrap;
         loop {
+            // 先接收退出请求，再按子进程的实际退出码判定结果。
+            if !stopping && stop_receiver.try_recv().is_ok() {
+                stopping = true;
+                self.publish(Status::create(
+                    "stopping",
+                    "正在等待采集、OCR、保存与审计完成；完成前窗口不会退出。",
+                    true,
+                ));
+            }
             // 确认子进程实际退出后才清除连接并允许重试。
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -379,18 +396,8 @@ impl Supervisor {
                 }
                 Ok(None) => {}
             }
-            // 接到桌面退出请求时切换为正在停止。
-            if stop_receiver.try_recv().is_ok() && !stopping {
-                stopping = true;
-                self.publish(Status::create(
-                    "stopping",
-                    "正在等待采集、OCR、保存与审计完成；完成前窗口不会退出。",
-                    true,
-                ));
-            }
-
             // 检查握手地址和 PID，再调用鉴权健康接口确认服务就绪。
-            if connection.is_none() && !startup_failed {
+            if !stopping && connection.is_none() {
                 if let Ok(handshake) = handshake_receiver.try_recv() {
                     match validate_handshake(&handshake, child.id()) {
                         Ok(base_url) => {
@@ -403,12 +410,14 @@ impl Supervisor {
                                 .bearer_auth(&candidate.token)
                                 .send()
                                 .is_ok_and(|response| response.status().is_success());
+                            // 健康请求阻塞期间也可能关窗，交给下一轮处理退出。
+                            if self.inner.lock().unwrap().exit_after_stop {
+                                continue;
+                            }
                             if ready {
                                 self.inner.lock().unwrap().connection = Some(candidate.clone());
                                 connection = Some(candidate);
-                                if !stopping {
-                                    self.publish(Status::create("ready", "本机后端已连接。", true));
-                                }
+                                self.publish(Status::create("ready", "本机后端已连接。", true));
                             } else {
                                 startup_failed = true;
                                 stopping = true;
@@ -608,9 +617,21 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[cfg(unix)]
+    fn resolve_test_python() -> (PathBuf, Option<PathBuf>) {
+        if cfg!(windows) {
+            let project = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap();
+            resolve_development_python(project).unwrap()
+        } else {
+            (PathBuf::from("/usr/bin/python3"), None)
+        }
+    }
+
     #[test]
-    fn waits_for_cleanup_and_actual_child_exit() {
+    fn drains_binary_logs_and_waits_for_clean_exit() {
         // 测试子进程只访问临时目录，不加载真实配置或硬件。
         let directory =
             std::env::temp_dir().join(format!("belt-supervisor-{}", rand::random::<u64>()));
@@ -637,17 +658,22 @@ class Handler(BaseHTTPRequestHandler):
         stop.set()
 server = HTTPServer(('127.0.0.1', 0), Handler)
 threading.Thread(target=server.serve_forever, daemon=True).start()
+# 模拟原生库在握手前后直接向管道写入 GBK 日志。
+os.write(1, b'\xd6\xd0\xce\xc4\n')
 print(json.dumps(dict(protocol=2, host='127.0.0.1', port=server.server_port, pid=os.getpid())), flush=True)
+sys.stdout.buffer.write((b'\xff' * 255 + b'\n') * 4096)
+sys.stdout.buffer.flush()
 stop.wait()
 time.sleep(0.8)
 Path('cleanup-completed').write_text('saved and audited')
 server.shutdown()
 "#).unwrap();
+        let (python, launcher) = resolve_test_python();
         let (exit_sender, exit_receiver) = mpsc::channel();
         let supervisor = Supervisor::create(
             Ok(LaunchConfig {
-                executable: PathBuf::from("/usr/bin/python3"),
-                virtual_environment_executable: None,
+                executable: python,
+                virtual_environment_executable: launcher,
                 arguments: vec![directory.join("child.py").to_string_lossy().into_owned()],
                 working_directory: directory.clone(),
                 config_directory: directory.clone(),
@@ -679,6 +705,87 @@ server.shutdown()
         );
         assert!(supervisor.connection().is_err());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn close_during_startup_waits_for_child_exit_code() {
+        let (python, launcher) = resolve_test_python();
+        for (phase, exit_code) in [
+            ("before_handshake", 0),
+            ("during_health", 0),
+            ("before_handshake", 2),
+        ] {
+            let directory =
+                std::env::temp_dir().join(format!("belt-early-exit-{}", rand::random::<u64>()));
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("config.yaml"), "{}").unwrap();
+            let script = r#"
+import json, os, socket, sys, time
+from pathlib import Path
+sys.stdin.buffer.readline()
+early = sys.argv[1] == 'before_handshake'
+if early:
+    sys.stdin.buffer.read()
+with socket.socket() as server:
+    server.bind(('127.0.0.1', 0))
+    server.listen()
+    server.settimeout(0.8 if early else 5)
+    print(json.dumps(dict(protocol=2, host='127.0.0.1', port=server.getsockname()[1], pid=os.getpid())), flush=True)
+    try:
+        conn, _ = server.accept()
+    except socket.timeout:
+        assert early
+    else:
+        with conn:
+            conn.recv(4096)
+            Path('health').touch()
+            deadline = time.monotonic() + 5
+            while not Path('release').exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            conn.sendall(b'HTTP/1.1 503 Stopping\r\nContent-Length: 0\r\n\r\n')
+sys.stdin.buffer.read()
+sys.exit(int(sys.argv[2]))
+"#;
+            let (exit_sender, exit_receiver) = mpsc::channel();
+            let supervisor = Supervisor::create(
+                Ok(LaunchConfig {
+                    executable: python.clone(),
+                    virtual_environment_executable: launcher.clone(),
+                    arguments: vec![
+                        "-c".into(), script.into(), phase.into(), exit_code.to_string(),
+                    ],
+                    working_directory: directory.clone(),
+                    config_directory: directory.clone(),
+                    log_directory: directory.clone(),
+                }),
+                Arc::new(|_| {}),
+                Arc::new(move || exit_sender.send(()).unwrap()),
+            );
+            supervisor.start().unwrap();
+            if phase == "during_health" {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !directory.join("health").exists() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert!(directory.join("health").exists());
+            }
+            supervisor.request_exit();
+            assert!(supervisor.start().is_err());
+            std::fs::write(directory.join("release"), "").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while supervisor.status().process_running && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if exit_code == 0 {
+                assert_eq!(supervisor.status().phase, "stopped");
+                exit_receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+            } else {
+                assert!(supervisor.status().retry_allowed);
+                assert!(exit_receiver.try_recv().is_err());
+            }
+            assert_eq!(directory.join("health").exists(), phase == "during_health");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
     }
 
     #[cfg(unix)]

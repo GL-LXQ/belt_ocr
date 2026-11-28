@@ -1,6 +1,12 @@
 """以单进程 Uvicorn 启动本机后端并完成桌面安全握手。"""
 
 import multiprocessing
+import os
+import sys
+
+# 无控制台时为第三方库提供错误流，原始 stdout 留给桌面握手。
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 # 在解析桌面参数和导入 API 前分流冻结子进程。
 if __name__ == "__main__":
@@ -10,11 +16,9 @@ import argparse
 import asyncio
 import json
 import logging
-import os
 from pathlib import Path
 import secrets
 import socket
-import sys
 import threading
 import time
 
@@ -98,7 +102,9 @@ async def serve_backend(options: dict, desktop: bool, output) -> int:
     # 创建应用并启动 HTTP 服务。
     try:
         application = create_app(configuration_directory, token)
-        server = DesktopServer(uvicorn.Config(application, access_log=False, log_config=None, workers=1))
+        server = DesktopServer(uvicorn.Config(
+            application, access_log=False, log_config=None, workers=1, timeout_graceful_shutdown=10,
+        ))
         server_task = asyncio.create_task(server.serve(sockets=[listener]))
 
         # 正式监听并完成 lifespan 初始化后才发送握手。

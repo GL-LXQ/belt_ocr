@@ -315,7 +315,8 @@ onMounted(async () => {
         initializationController = null
         initializing = false
         loading.value = false
-        disconnectRuntime()
+        disconnectRuntime({ clearSnapshot: true })
+        stopDialog.value = false
         stopDiskStatusPolling()
         ready.value = false
         startupError.value = event.payload.message
@@ -377,7 +378,7 @@ onBeforeUnmount(() => {
         <span class="monitoring-control">
           <span class="monitoring-status" :class="`is-${monitoringState}`"
             ><span class="status-dot" aria-hidden="true" />{{
-              monitoringLabels[runtime?.status ?? 'stopped']
+              runtime ? monitoringLabels[runtime.status] : '监测状态未知'
             }}</span
           >
           <ElButton

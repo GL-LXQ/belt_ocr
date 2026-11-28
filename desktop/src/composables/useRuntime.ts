@@ -9,6 +9,7 @@ export const lastUpdate = ref<Date | null>(null)
 export const monitoringRequestPending = ref(false)
 let streamController: AbortController | null = null
 let connectionGeneration = 0
+const streamSilenceMs = 45_000
 /**
  * 更新完整运行快照和接收时间。
  * Args:
@@ -38,9 +39,12 @@ export async function connectRuntime() {
   let retry = 0
   while (!signal.aborted && connectionGenerationAtStart === connectionGeneration) {
     connection.value = retry ? 'reconnecting' : 'connecting'
+    const attempt = new AbortController()
+    const stopAttempt = () => attempt.abort()
+    signal.addEventListener('abort', stopAttempt, { once: true })
     try {
       // 重连后先读取完整状态，允许新后端从头编号。
-      const snapshot = await api<Snapshot>('/state', { signal })
+      const snapshot = await api<Snapshot>('/state', { signal: attempt.signal })
       if (signal.aborted || connectionGenerationAtStart !== connectionGeneration) return
       applySnapshot(snapshot, true)
 
@@ -48,7 +52,7 @@ export async function connectRuntime() {
       const endpoint = requestOptions('/events')
       const response = await fetch(endpoint.url, {
         headers: { ...endpoint.headers, Accept: 'text/event-stream' },
-        signal,
+        signal: attempt.signal,
       })
       // 释放取消后才返回的响应，不再更新连接状态。
       if (signal.aborted || connectionGenerationAtStart !== connectionGeneration) {
@@ -72,46 +76,60 @@ export async function connectRuntime() {
       // 连续解码网络分片，保留分片之间未完成的字符和事件。
       const reader = response.body.getReader()
       const decoder = new TextDecoder()
+      // 收到任意非空分片即续期，静默超时只取消这次订阅。
+      const expire = () => attempt.abort(new Error('实时连接超时，正在重新同步。'))
+      let silenceTimer = setTimeout(expire, streamSilenceMs)
       try {
-        while (!signal.aborted) {
+        while (!attempt.signal.aborted) {
           const next = await reader.read()
-          if (next.done) break
+          if (next.done || attempt.signal.aborted) break
+          if (!next.value.byteLength) continue
+          clearTimeout(silenceTimer)
+          silenceTimer = setTimeout(expire, streamSilenceMs)
           parser.push(decoder.decode(next.value, { stream: true }))
         }
       } finally {
-        // 结束读取并释放流锁。
+        clearTimeout(silenceTimer)
         await reader.cancel().catch(() => {})
         reader.releaseLock()
       }
-      if (!signal.aborted) throw new Error('实时连接已断开，正在重新同步。')
+      if (signal.aborted) return
+      throw new Error('实时连接已断开，正在重新同步。')
     } catch (error) {
       if (signal.aborted || connectionGenerationAtStart !== connectionGeneration) return
-      runtimeError.value = errorText(error)
+      runtimeError.value = errorText(attempt.signal.aborted ? attempt.signal.reason : error)
       connection.value = 'reconnecting'
       retry++
-      // 逐步延长重连间隔，收到取消信号时立即结束等待。
-      await new Promise<void>((resolve) => {
-        const finish = () => {
-          clearTimeout(timer)
-          signal.removeEventListener('abort', finish)
-          resolve()
-        }
-        const timer = setTimeout(finish, Math.min(1000 * 2 ** Math.min(retry - 1, 4), 15000))
-        signal.addEventListener('abort', finish, { once: true })
-      })
+    } finally {
+      signal.removeEventListener('abort', stopAttempt)
     }
+    // 逐步延长重连间隔，收到取消信号时立即结束等待。
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', finish)
+        resolve()
+      }
+      const timer = setTimeout(finish, Math.min(1000 * 2 ** Math.min(retry - 1, 4), 15000))
+      signal.addEventListener('abort', finish, { once: true })
+    })
   }
 }
 /**
  * 中止当前实时连接与待重连任务。
- * Args: 无。
- * Returns: 无；connection 更新为 closed。
+ * Args: clearSnapshot 表示后端会话已结束，需要一并释放其显示状态。
+ * Returns: 无，connection 更新为 closed。
  */
-export function disconnectRuntime() {
+export function disconnectRuntime({ clearSnapshot = false } = {}) {
   connectionGeneration++
   streamController?.abort()
   streamController = null
   connection.value = 'closed'
+  if (clearSnapshot) {
+    runtime.value = null
+    lastUpdate.value = null
+    runtimeError.value = ''
+  }
 }
 /**
  * 请求启停监测并更新运行快照。

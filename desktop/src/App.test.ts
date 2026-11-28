@@ -17,6 +17,7 @@ import {
   connectRuntime,
   connection,
   disconnectRuntime,
+  lastUpdate,
   runtime,
   monitoringRequestPending,
   runtimeError,
@@ -670,6 +671,7 @@ describe('共享外壳连接生命周期', () => {
   it('后端退出后可按允许状态重启，并重新初始化实时连接', async () => {
     backendStatus = { phase: 'failed', message: '后端已退出', retryAllowed: true }
     const { wrapper } = await mountApp('/machines')
+    expect(wrapper.get('.monitoring-status').text()).toBe('监测状态未知')
     expect(wrapper.get('.startup-panel').text()).toContain('后端已退出')
     expect(wrapper.get('.startup-panel button').attributes('disabled')).toBeUndefined()
     expect(connectRuntime).not.toHaveBeenCalled()
@@ -681,6 +683,25 @@ describe('共享外壳连接生命周期', () => {
     expect(native.invoke).toHaveBeenCalledWith('get_backend_connection')
     expect(wrapper.findComponent(MachinesView).exists()).toBe(true)
     expect(connectRuntime).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['failed', 'stopped'] as const)('%s 结束会话并关闭停止确认弹窗', async (phase) => {
+    snapshot = { ...snapshot, status: 'running', running: true }
+    const { wrapper } = await mountApp('/machines')
+    await wrapper.get('.monitoring-action-btn').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('.el-dialog')).not.toBeNull()
+    expect(lastUpdate.value).toBeInstanceOf(Date)
+    runtimeError.value = '旧会话错误'
+
+    publishBackendStatus({ payload: { phase, message: '后端会话结束' } })
+    await flushPromises()
+    expect(runtime.value).toBeNull()
+    expect(lastUpdate.value).toBeNull()
+    expect(runtimeError.value).toBe('')
+    expect(document.querySelector('.el-dialog')).toBeNull()
+    expect(wrapper.get('.monitoring-status').text()).toBe('监测状态未知')
+    expect(wrapper.get('.monitoring-status').classes()).toContain('is-idle')
   })
 
   it('失败事件断开实时流，后端仍存活时禁止重试', async () => {

@@ -1068,3 +1068,5 @@ class RuntimeHost:
             while not queue.empty():
                 queue.get_nowait()
             queue.put_nowait(None)
+        # 结束标记已交给各响应，迟到的快照不再进入这些队列。
+        self.clients.clear()
