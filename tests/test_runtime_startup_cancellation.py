@@ -240,8 +240,8 @@ async def test_runtime_startup_stops_between_operations(tmp_path, monkeypatch, o
         initialize_machines = runtime.initialize_machines
         save_abnormal_event = runtime.database.save_abnormal_event
 
-        def initialize_database_observed():
-            initialize_database()
+        def initialize_database_observed(*, check_current_month):
+            initialize_database(check_current_month=check_current_month)
             observe("database")
 
         def initialize_machines_observed(**callbacks):

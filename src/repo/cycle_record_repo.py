@@ -1,6 +1,7 @@
 """管理周期结果表的字段转换、写入、历史查询和人工复核。"""
 
 import json
+import os
 import re
 import sqlite3
 import time
@@ -13,6 +14,7 @@ from tempfile import TemporaryDirectory
 
 from src.exceptions import CommitIntegrityConflictError, MonthSchemaError
 from src.repo.sqlite_config import (
+    DATABASE_WRITE_LOCK,
     SQLITE_BUSY_TIMEOUT_SECONDS,
     configure_sqlite_connection,
     is_sqlite_busy_error,
@@ -124,22 +126,66 @@ class CycleRecordRepo:
 
         Args:
             month_path: 本次查询或写入的月库路径。
-            read_only: 仅打开已有月库，禁止创建或写入。
+            read_only: 使用只读连接。两种模式都要求月库文件已存在。
 
         Returns:
             以指定访问模式打开的当前版本月库连接。
         """
-        if read_only:
-            target = month_path.resolve().as_uri() + "?mode=ro"
-            connection = sqlite3.connect(target, uri=True, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
-        else:
-            connection = sqlite3.connect(month_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
-        with closing(connection):
+        mode = "ro" if read_only else "rw"
+        target = month_path.resolve().as_uri() + f"?mode={mode}"
+        with closing(sqlite3.connect(target, uri=True, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             if version != cls.TEXT_INDEX_SCHEMA_VERSION:
                 raise MonthSchemaError(f"月库 {month_path.name} 结构已变更，请确认后使用新开发数据库。")
             configure_sqlite_connection(connection)
             yield connection
+
+    def check_month_database(self, local_day: date) -> None:
+        """在监测启动前检查已有月库的完整性和写入权限。
+
+        Args:
+            local_day: 现场当前的本地日期。
+
+        Returns:
+            月库尚未创建或已通过检查时正常返回。
+        """
+        month_path = self.month_directory / f"{local_day.isoformat()[:7]}.sqlite3"
+        try:
+            if month_path not in self.list_month_entries():
+                return
+
+            # 读完检查结果再取写锁，扫描期间允许其他连接完成人工复核。
+            with self.open_month_database(month_path) as connection:
+                results = connection.execute("PRAGMA quick_check(1)").fetchall()
+                if results != [("ok",)]:
+                    detail = "；".join(row[0] for row in results)
+                    raise RuntimeError(f"月库 {month_path.name} 完整性检查失败：{detail}")
+
+                # 零行更新能检出只读连接，释放写锁前显式结束试写事务。
+                with DATABASE_WRITE_LOCK:
+                    connection.execute("BEGIN IMMEDIATE")
+                    try:
+                        connection.execute("UPDATE cycle_records SET machine_name = machine_name WHERE 0")
+                    finally:
+                        connection.rollback()
+        except (OSError, sqlite3.Error) as error:
+            raise RuntimeError(f"月库 {month_path.name} 启动检查失败：{error}") from error
+
+    def list_month_entries(self) -> list[Path]:
+        """读取月库目录下的全部条目，保留目录访问错误。
+
+        Args:
+            无外部参数。
+
+        Returns:
+            目录条目的路径。目录尚未创建时返回空列表。
+        """
+        try:
+            entries = os.scandir(self.month_directory)
+        except FileNotFoundError:
+            return []
+        with entries:
+            return [Path(entry.path) for entry in entries]
 
     def list_month_databases(self, start_time: str | None = None, end_time: str | None = None) -> list[Path]:
         """按本地自然月倒序列出与查询时间相交的已有月库。
@@ -160,7 +206,9 @@ class CycleRecordRepo:
 
         # 只选取完整自然月文件，忽略 WAL 和临时文件。
         paths = []
-        for path in self.month_directory.glob("????-??.sqlite3"):
+        for path in self.list_month_entries():
+            if not path.match("????-??.sqlite3"):
+                continue
             month = path.stem
             if (first_month and month < first_month) or (last_month and month > last_month):
                 continue
@@ -1029,14 +1077,14 @@ class CycleRecordRepo:
         # 当天只可能落在一个月库中。
         local_day = get_local_finish_date(start_finish_time)
         month_path = self.month_directory / f"{local_day.isoformat()[:7]}.sqlite3"
-        if not month_path.is_file():
+        if month_path not in self.list_month_entries():
             return {
                 "recognition_count": 0,
                 "pending_review_count": 0,
             }
 
         # 同一查询返回当日全部记录和待复核记录数。
-        with self.open_month_database(month_path) as connection:
+        with self.open_month_database(month_path, read_only=True) as connection:
             row = connection.execute(
                 """
                 SELECT

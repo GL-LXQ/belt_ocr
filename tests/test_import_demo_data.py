@@ -211,7 +211,10 @@ def test_event_filters_context_and_batch_handling(isolated, demo):
         assert not data(client.get(base, params={"handling_status": "pending"}))["events"]
 
 
-@pytest.mark.parametrize("occupied", ["machine", "event", "evidence", "month"])
+@pytest.mark.parametrize("occupied", [
+    "machine", "event", "evidence", "2025-12.sqlite3", "2025-12.sqlite3-wal", "2025-12.sqlite3-shm",
+    "2025-12.sqlite3-journal",
+])
 def test_nonempty_targets_are_untouched(isolated, occupied):
     config = load_config(importer.select_configuration())
     main = config.database_path
@@ -226,7 +229,7 @@ def test_nonempty_targets_are_untouched(isolated, occupied):
     elif occupied == "evidence":
         protected = config.evidence_directory / "old.jpg"
     else:
-        protected = main.parent / "cycles" / "2025-12.sqlite3"
+        protected = main.parent / "cycles" / occupied
     if not protected.exists():
         protected.parent.mkdir(parents=True, exist_ok=True)
         protected.write_bytes(b"existing data")

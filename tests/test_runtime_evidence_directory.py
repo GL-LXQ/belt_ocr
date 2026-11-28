@@ -588,7 +588,7 @@ async def test_result_storage_failure_is_audited_once_by_cycle(
     existing_image.write_bytes(b"existing")
     month_path = runtime.database.cycle_record_repo.month_directory / "2026-11.sqlite3"
 
-    # 表屏编码、月库发布和版本校验各在真实故障位置触发。
+    # 表屏编码、月库发布各在真实故障位置触发。
     if failure_stage == "encoding":
         monkeypatch.setattr(evidence_storage.cv2, "imencode", Mock(return_value=(False, None)))
     elif failure_stage == "publish":
@@ -602,13 +602,16 @@ async def test_result_storage_failure_is_audited_once_by_cycle(
             return replace_path(staged_path, destination)
 
         monkeypatch.setattr(Path, "replace", fail_month_publish)
-    else:
-        month_path.parent.mkdir()
-        with closing(sqlite3.connect(month_path)) as connection, connection:
-            connection.execute("PRAGMA user_version = 2")
 
     try:
         await runtime.start(notify_cycle_progress=notify_progress, notify_system_failure=notify_failure)
+
+        # 启动预检通过后出现旧版月库，验证在途周期落库失败时的保护。
+        if failure_stage == "schema":
+            month_path.parent.mkdir()
+            with closing(sqlite3.connect(month_path)) as connection:
+                connection.execute("PRAGMA user_version = 2")
+
         machine = runtime.machines["1"]
         monkeypatch.setattr(machine.camera, "encode_image", Mock(return_value=b"encoded-image"))
         context = create_closed_cycle(machine, "cycle-1", "2026-10-31T14:59:58+00:00")

@@ -433,12 +433,12 @@ def test_cycle_record_writes_retry_once_on_sqlite_busy(
     real_connect = cycle_record_repo_module.sqlite3.connect
     connect_calls = 0
 
-    def connect_once_busy(database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS):
+    def connect_once_busy(database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS, **options):
         nonlocal connect_calls
         connect_calls += 1
         if connect_calls == 1:
             raise sqlite3.OperationalError("database is locked")
-        return real_connect(database_path, timeout=timeout)
+        return real_connect(database_path, timeout=timeout, **options)
 
     monkeypatch.setattr(cycle_record_repo_module.sqlite3, "connect", connect_once_busy)
     if method_name == "complete_review":

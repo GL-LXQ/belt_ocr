@@ -6,7 +6,7 @@ import shutil
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock
@@ -14,14 +14,19 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
+from scripts import backup_cycles, import_demo_data
 from src.api.app import create_app
 from src.config_util import AppConfig, read_configuration_settings
 from src.database import Database, initialize_database_schema
+from src.exceptions import MonthSchemaError
 from src.repo import cycle_record_repo
 from src.repo.cycle_record_repo import CycleRecord, CycleRecordRepo
+from src.repo.sqlite_config import DATABASE_WRITE_LOCK
+from src.runtime import system_runtime
 from src.service import cycle_record_service
 from src.service.cycle_record_service import CycleRecordService
 from src.service.evidence_service import EvidenceService
+from test_camera_connection_audit import FakeTextRecognizer
 
 
 @pytest.fixture
@@ -70,6 +75,197 @@ def read_table_names(database_path):
     """读取数据库中实际存在的表。"""
     with closing(sqlite3.connect(database_path)) as connection:
         return {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("fault", "error_type", "reason"), [
+    ("readonly", RuntimeError, "readonly"),
+    ("index", RuntimeError, "完整性检查失败"),
+    ("version", MonthSchemaError, "结构已变更"),
+])
+async def test_bad_current_month_blocks_monitoring(installation, monkeypatch, fault, error_type, reason):
+    database, config_dir = installation
+    finish_time = datetime.now().astimezone().isoformat()
+    write_cycle(database, "saved", finish_time)
+    month_path, = database.cycle_record_repo.list_month_databases()
+
+    if fault == "readonly":
+        # 用 SQLite 自身的只读模式复现写入被拒，兼容管理员运行测试的环境。
+        connect = sqlite3.connect
+
+        def readonly_month(target, **options):
+            if target == month_path.as_uri() + "?mode=rw":
+                target = month_path.as_uri() + "?mode=ro"
+            return connect(target, **options)
+
+        monkeypatch.setattr(sqlite3, "connect", readonly_month)
+    elif fault == "index":
+        # 损坏真实的完成时间索引页，保留版本号及周期表。
+        with closing(sqlite3.connect(month_path)) as connection:
+            page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+            page = connection.execute(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'idx_cycle_records_finish_cycle'"
+            ).fetchone()[0]
+        with month_path.open("r+b") as month_file:
+            month_file.seek((page - 1) * page_size)
+            month_file.write(b"\x00")
+    else:
+        with closing(sqlite3.connect(month_path)) as connection:
+            connection.execute("PRAGMA user_version = 2")
+
+    # 经正式启动入口检查，故障应发生在发布运行库和初始化机台之前。
+    monkeypatch.setattr(system_runtime, "TextRecognizer", FakeTextRecognizer)
+    hardware_lock = Mock()
+    runtime = system_runtime.SystemRuntime(database.config, hardware_lock, config_dir)
+    ready = Mock()
+    initialize_machines = Mock()
+    monkeypatch.setattr(runtime, "initialize_machines", initialize_machines)
+    with pytest.raises(error_type, match=rf"{month_path.stem}.*{reason}") as failure:
+        await runtime.start(notify_runtime_ready=ready)
+    if fault == "readonly":
+        assert failure.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_READONLY
+    ready.assert_not_called()
+    initialize_machines.assert_not_called()
+    assert not runtime.accepting_signals and not runtime.has_started
+    assert runtime.database.anchor_connection is None and runtime.database.lock_file is None
+    assert not runtime.database.lock_acquired
+    hardware_lock.release.assert_called_once()
+
+    # 离线初始化可以重新取得同一实例锁，也不会检查损坏的当月库。
+    try:
+        database.initialize()
+        assert database.lock_acquired
+    finally:
+        database.close()
+
+
+def test_month_probe_locks_only_the_write(installation, monkeypatch):
+    database, _ = installation
+    record = write_cycle(database, "kept", "2026-08-12T12:00:00+00:00", pending=True)
+    repo = database.cycle_record_repo
+    open_month = repo.open_month_database
+    original_row = repo.get_record(record.cycle_id)
+    statements = []
+
+    @contextmanager
+    def trace_month(month_path):
+        with open_month(month_path) as connection:
+            connection.set_trace_callback(lambda sql: statements.append((sql, DATABASE_WRITE_LOCK.locked())))
+            yield connection
+            assert not connection.in_transaction
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repo, "open_month_database", trace_month)
+        repo.check_month_database(date(2026, 8, 12))
+    # SQLite 可能为 FTS5 执行额外的内部读取，这些读取同样无需写锁。
+    assert ("PRAGMA quick_check(1)", False) in statements[:-3]
+    assert not any(locked for _, locked in statements[:-3])
+    assert statements[-3:] == [
+        ("BEGIN IMMEDIATE", True),
+        ("UPDATE cycle_records SET machine_name = machine_name WHERE 0", True),
+        ("ROLLBACK", True),
+    ]
+    assert repo.get_record(record.cycle_id) == original_row
+
+
+def test_precheck_does_not_recreate_removed_month(installation, monkeypatch):
+    database, _ = installation
+    repo = database.cycle_record_repo
+    month = repo.ensure_month_database("2026-09-12T12:00:00+00:00")
+    open_month = repo.open_month_database
+
+    def move_before_open(path):
+        path.rename(path.with_suffix(".moved"))
+        return open_month(path)
+
+    monkeypatch.setattr(repo, "open_month_database", move_before_open)
+    with pytest.raises(RuntimeError, match="2026-09.*启动检查失败"):
+        repo.check_month_database(date(2026, 9, 12))
+    assert not month.exists()
+
+
+@pytest.mark.parametrize("existing_directory", [False, True])
+def test_empty_months_allow_startup_queries_and_backup(installation, tmp_path, existing_directory):
+    database, _ = installation
+    repo = database.cycle_record_repo
+    if existing_directory:
+        repo.month_directory.mkdir()
+    database.config.evidence_directory.mkdir()
+    try:
+        database.initialize(check_current_month=True)
+        assert database.lock_acquired
+    finally:
+        database.close()
+    service = CycleRecordService(repo)
+    assert service.list_records()["total"] == 0
+    assert service.get_daily_summary(date.today()) == {"recognition_count": 0, "pending_review_count": 0}
+
+    backup = backup_cycles.create_backup(
+        database.config.database_path, database.config.evidence_directory, tmp_path / "backup",
+    )
+    assert backup_cycles.verify_backup(backup)["cycle_count"] == 0
+    assert repo.month_directory.exists() == existing_directory
+    assert not repo.list_month_entries()
+
+
+def test_startup_checks_only_the_current_month(installation):
+    database, _ = installation
+    repo = database.cycle_record_repo
+    repo.month_directory.mkdir()
+    old_month = repo.month_directory / "2000-01.sqlite3"
+    old_month.write_bytes(b"damaged history")
+
+    try:
+        database.initialize(check_current_month=True)
+        assert repo.list_month_databases() == [old_month]
+    finally:
+        database.close()
+
+
+@pytest.mark.parametrize("directory_error", [PermissionError, NotADirectoryError])
+def test_month_directory_errors_reach_all_callers(installation, tmp_path, monkeypatch, directory_error):
+    database, config_dir = installation
+    repo = database.cycle_record_repo
+    directory = repo.month_directory
+    if directory_error is PermissionError:
+        # 只禁止枚举，已知文件名仍然可读。
+        write_cycle(database, "exists", datetime.now().astimezone().isoformat())
+        scandir = os.scandir
+
+        def deny_month_listing(path):
+            if path == directory:
+                raise PermissionError(errno.EACCES, "月库目录无列出权限", str(directory))
+            return scandir(path)
+
+        monkeypatch.setattr(os, "scandir", deny_month_listing)
+    else:
+        directory.write_text("文件占用了目录路径", encoding="utf-8")
+        database.config.evidence_directory.mkdir()
+
+    with pytest.raises(directory_error):
+        repo.list_month_databases()
+    with pytest.raises(RuntimeError, match=date.today().isoformat()[:7]) as failure:
+        database.initialize(check_current_month=True)
+    assert isinstance(failure.value.__cause__, directory_error)
+
+    # 正式历史、统计与总览接口必须返回错误。
+    token = "m" * 32
+    with TestClient(
+        create_app(config_dir, token=token), raise_server_exceptions=False, base_url="http://127.0.0.1/api/v1/",
+        client=("127.0.0.1", 50001), headers={"Authorization": f"Bearer {token}"},
+    ) as client:
+        for path in ("records?text_query=BELT", "records/summary", "records/machines", "overview?period=today"):
+            response = client.get(path)
+            assert response.status_code == 500 and response.json()["success"] is False
+
+    # 备份失败时只允许保留暂存目录，演示导入在发布文件前终止。
+    destination = tmp_path / "backup"
+    with pytest.raises(directory_error):
+        backup_cycles.create_backup(database.config.database_path, database.config.evidence_directory, destination)
+    assert not destination.exists()
+    monkeypatch.setenv("BELTVISION_CONFIG_DIR", str(config_dir))
+    with pytest.raises(directory_error):
+        import_demo_data.import_demo()
 
 
 def test_empty_installation_exposes_only_global_tables_and_empty_history(installation):
@@ -171,30 +367,31 @@ def test_local_month_clipping_and_daily_summary(installation, monkeypatch, offse
 
     # 记录实际打开的文件，检查单月、单年和今日统计只访问命中的月库。
     service = CycleRecordService(repo)
-    connect = Mock(wraps=sqlite3.connect)
-    monkeypatch.setattr(sqlite3, "connect", connect)
+    open_month = Mock(wraps=repo.open_month_database)
+    monkeypatch.setattr(repo, "open_month_database", open_month)
     for start, end in [(date(2025, 12, 1), date(2025, 12, 31)), (None, date(2025, 12, 31))]:
-        connect.reset_mock()
+        open_month.reset_mock()
         rows = service.list_records(start_date=start, end_date=end)["records"]
         assert [row["cycle_id"] for row in rows] == ["prior-year"]
-        assert repo.month_directory / "2026-01.sqlite3" not in [call.args[0] for call in connect.call_args_list]
+        open_month.assert_called_once_with(repo.month_directory / "2025-12.sqlite3")
 
-    connect.reset_mock()
+    open_month.reset_mock()
     page = service.list_records(start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
     assert [record["cycle_id"] for record in page["records"]] == ["new-year"]
-    assert repo.month_directory / "2025-12.sqlite3" not in [call.args[0] for call in connect.call_args_list]
-    connect.reset_mock()
+    open_month.assert_called_once_with(repo.month_directory / "2026-01.sqlite3")
+    open_month.reset_mock()
     assert service.get_daily_summary(midnight.date()) == {"recognition_count": 1, "pending_review_count": 1}
-    assert [call.args[0] for call in connect.call_args_list] == [repo.month_directory / "2026-01.sqlite3"]
+    open_month.assert_called_once_with(repo.month_directory / "2026-01.sqlite3", read_only=True)
 
 
 def test_month_page_order_cap_and_short_circuit(installation, monkeypatch):
     database, _ = installation
+    repo = database.cycle_record_repo
     for cycle_id, month in [("old", 1), ("middle-a", 4), ("middle-b", 4), ("recent", 8)]:
         write_cycle(database, cycle_id, f"2025-{month:02}-15T12:00:00+00:00")
 
     # 四类文字组合跨月分页，同一时刻按周期编号倒序。
-    service = CycleRecordService(database.cycle_record_repo)
+    service = CycleRecordService(repo)
     filters = {
         "text_query": "BELT",
         "text_length": "long",
@@ -209,15 +406,15 @@ def test_month_page_order_cap_and_short_circuit(installation, monkeypatch):
     assert all(page["total"] == 4 and page["total_pages"] == 2 and not page["total_capped"] for page in pages)
 
     # 总数达到封顶就停止访问更老月库，并截断末页。
-    service = CycleRecordService(database.cycle_record_repo, max_total_count=3)
-    connect = Mock(wraps=sqlite3.connect)
-    monkeypatch.setattr(sqlite3, "connect", connect)
+    service = CycleRecordService(repo, max_total_count=3)
+    open_month = Mock(wraps=repo.open_month_database)
+    monkeypatch.setattr(repo, "open_month_database", open_month)
     second = service.list_records(page=2, page_size=2, **filters)
     assert second["total"] == 3 and second["total_capped"]
     assert [record["cycle_id"] for record in second["records"]] == ["middle-a"]
     assert service.list_records(page=3, page_size=2, **filters)["records"] == []
     january = database.cycle_record_repo.month_directory / "2025-01.sqlite3"
-    assert january not in [call.args[0] for call in connect.call_args_list]
+    assert january not in [call.args[0] for call in open_month.call_args_list]
 
 
 def test_simultaneous_first_cycles_publish_one_complete_month(installation, monkeypatch):

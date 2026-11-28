@@ -389,7 +389,7 @@ class SystemRuntime:
 
             # 初始化运行数据库和周期结果数据库。
             check_startup_stop()
-            self.database.initialize()
+            self.database.initialize(check_current_month=True)
 
             # 数据库初始化完成后再通知宿主发布运行对象。
             if notify_runtime_ready is not None:

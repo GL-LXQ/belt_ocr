@@ -53,8 +53,8 @@ class BlockingRuntime:
 class FakeDatabase:
     """模拟已完成初始化的数据库。"""
 
-    def initialize(self) -> None:
-        return None
+    def initialize(self, *, check_current_month: bool) -> None:
+        assert check_current_month
 
 
 class FakeRecognizer:

@@ -5,6 +5,7 @@ import os
 import sqlite3
 import time
 from contextlib import closing
+from datetime import date
 from pathlib import Path
 
 from src.enums import AbnormalHandlingStatus, EventType
@@ -121,11 +122,11 @@ class Database:
         self.anchor_connection = None
         self.lock_acquired = False
 
-    def initialize(self) -> None:
+    def initialize(self, *, check_current_month: bool = False) -> None:
         """初始化运行库、实例锁和最终结果库。
 
         Args:
-            无外部参数。
+            check_current_month: 正式监测启动时检查已有当月库。
 
         Returns:
             返回示例：
@@ -143,6 +144,9 @@ class Database:
                 default_frequency_region=self.config.default_roi,
                 default_frequency_exposure=self.config.default_exposure,
             )
+
+            if check_current_month:
+                self.cycle_record_repo.check_month_database(date.today())
         except Exception:
             # 初始化失败时释放连接和锁。
             self.close()

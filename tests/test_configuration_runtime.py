@@ -635,8 +635,8 @@ def test_system_runtime_passes_modbus_and_camera_roi_parameters(tmp_path: Path, 
         def __init__(self, config):
             return None
 
-        def initialize(self):
-            return None
+        def initialize(self, *, check_current_month):
+            assert check_current_month
 
     class FakeTextRecognizer:
         def __init__(self, configuration_directory):

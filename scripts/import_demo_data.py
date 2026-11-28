@@ -126,7 +126,8 @@ def import_demo(*, reset: bool = False, image_directory: Path | None = None,
         config = load_config(directory)
         main = config.database_path.resolve()
         evidence = config.evidence_directory.resolve()
-        months = CycleRecordRepo(main).month_directory
+        target_repository = CycleRecordRepo(main)
+        months = target_repository.month_directory
         isolated = "BELTVISION_CONFIG_DIR" in os.environ
         log_path = (directory if isolated else PROJECT_DIRECTORY) / "log"
         log = log_path.resolve()
@@ -143,7 +144,7 @@ def import_demo(*, reset: bool = False, image_directory: Path | None = None,
                                or log == (PROJECT_DIRECTORY / "log").resolve()):
             raise ValueError("隔离日志目录不是独立目录，不能重置。")
         month_files = [
-            path for path in months.glob("????-??.sqlite3*")
+            path for path in target_repository.list_month_entries()
             if re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])\.sqlite3(?:-wal|-shm|-journal)?", path.name)
         ]
         has_data = contains_business_data(main)
