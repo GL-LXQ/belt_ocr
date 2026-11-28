@@ -12,6 +12,8 @@ export interface MachineRegion {
 export interface MachineDefaults extends MachineRegion {
   motion_roi_top: number
   motion_roi_bottom: number
+  cold_start_duration_ms: number
+  cold_start_interval_ms: number
   frequency_roi_x: number
   frequency_roi_y: number
   frequency_roi_width: number

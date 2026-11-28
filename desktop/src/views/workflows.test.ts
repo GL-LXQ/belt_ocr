@@ -177,6 +177,8 @@ function createDeferredResponse() {
 
 const machine: Machine = {
   capture_fps: 10,
+  cold_start_duration_ms: 1500,
+  cold_start_interval_ms: 50,
   id: 1,
   machine_name: '一号机',
   camera_serial: 'CAM-1',
@@ -256,6 +258,8 @@ beforeEach(() => {
       if (url.pathname === '/api/v1/machines/defaults')
         return Promise.resolve(
           createResponse({
+            cold_start_duration_ms: 1500,
+            cold_start_interval_ms: 50,
             roi_x: 0,
             roi_y: 436,
             roi_width: 1280,
@@ -918,6 +922,8 @@ describe('机器页面工作流', () => {
     await getButton(wrapper, '编辑').trigger('click')
     await wrapper.get('#machine-machine_name').setValue('本地机台名')
     await wrapper.get('#machine-remark').setValue('保留本地备注')
+    await wrapper.get('#machine-cold_start_duration_ms').setValue('1200')
+    findSelect(wrapper, '[aria-label="冷启动抽帧间隔"]').vm.$emit('update:modelValue', 40)
     await wrapper.get('#machine-frequency_roi_width').setValue('355')
     await wrapper.get('#machine-frequency_exposure').setValue('-8')
 
@@ -928,6 +934,7 @@ describe('机器页面工作流', () => {
       ...savedMachine,
       machine_name: '服务器机台名',
       capture_fps: 12,
+      cold_start_interval_ms: 60,
       frequency_roi_width: 320,
       frequency_exposure: -9,
     }
@@ -939,6 +946,10 @@ describe('机器页面工作流', () => {
       '服务器机台名',
     )
     expect(wrapper.get<HTMLInputElement>('#machine-capture_fps').element.value).toBe('12')
+    expect(wrapper.get<HTMLInputElement>('#machine-cold_start_duration_ms').element.value).toBe(
+      '1200',
+    )
+    expect(findSelect(wrapper, '[aria-label="冷启动抽帧间隔"]').props('modelValue')).toBe(60)
     expect(wrapper.get<HTMLInputElement>('#machine-frequency_roi_width').element.value).toBe('320')
     expect(wrapper.get<HTMLInputElement>('#machine-frequency_exposure').element.value).toBe('-9')
     expect(wrapper.get<HTMLTextAreaElement>('#machine-remark').element.value).toBe('保留本地备注')
@@ -957,6 +968,8 @@ describe('机器页面工作流', () => {
     expect(savedMachine).toMatchObject({
       machine_name: '服务器机台名',
       capture_fps: 12,
+      cold_start_duration_ms: 1200,
+      cold_start_interval_ms: 60,
       frequency_roi_width: 320,
       frequency_exposure: -11,
       remark: '保留本地备注',
@@ -1232,6 +1245,8 @@ describe('机器页面工作流', () => {
       frequency_roi_height: 480,
       frequency_exposure: -6,
       capture_fps: 10,
+      cold_start_duration_ms: 1500,
+      cold_start_interval_ms: 50,
     })
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('机器已添加')

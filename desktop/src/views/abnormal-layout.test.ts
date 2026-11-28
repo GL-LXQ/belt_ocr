@@ -27,6 +27,8 @@ const requests: URL[] = []
 const writeText = vi.fn()
 const machine: Machine = {
   capture_fps: 10,
+  cold_start_duration_ms: 1500,
+  cold_start_interval_ms: 50,
   frequency_roi_x: 0,
   frequency_roi_y: 0,
   frequency_roi_width: 640,

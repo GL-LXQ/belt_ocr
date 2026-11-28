@@ -281,6 +281,9 @@ async def run_cycle_simulation(scenario: str, *, input_is_roi: bool = False) -> 
         if not machine_rows:
             raise ValueError("没有启用的机器，请先在机器管理页添加并启用机器。")
         machine_config = MachineService.build_machine_config(machine_rows[0], config)
+
+        # 文件顺序送图用于复现 OCR 与落盘，不参与正式监测的冷启动抽帧。
+        machine_config = replace(machine_config, cold_start_duration_ms=0)
         frames = load_camera_frames(
             image_directory,
             machine_config.camera_serial,

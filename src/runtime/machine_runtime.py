@@ -666,7 +666,7 @@ class MachineRuntime:
                 "on_capture_finished": screening.finish_capture,
             }
 
-        # 为采集任务传入本次监测的固定帧率。
+        # 为采集任务传入本次监测的单机拍摄参数。
         if self.machine_config.capture_fps is not None:
             capture_arguments["capture_fps"] = self.machine_config.capture_fps
 
@@ -676,6 +676,8 @@ class MachineRuntime:
                 self.camera.start_capture(
                     cycle.cycle_id,
                     cycle.capture_start_time,
+                    cold_start_duration_ms=self.machine_config.cold_start_duration_ms,
+                    cold_start_interval_ms=self.machine_config.cold_start_interval_ms,
                     **capture_arguments,
                 )
             )

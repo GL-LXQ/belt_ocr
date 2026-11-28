@@ -250,6 +250,8 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
                 "capture_duration_seconds": 1.25,
                 "stop_reason": "qualified_frame_count",
                 "actual_frame_rate_fps": 20.0,
+                "retained_frame_count": 6,
+                "cold_start_skipped_frame_count": 19,
                 "capture_timeout_ms": 5000,
                 "frame_number_gap_count": 1,
                 "possible_missing_frame_count": 2,
@@ -353,10 +355,12 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
             "entered_ocr": 2,
             "evidence": 2,
         }
-        # 验证固定帧率和实际接收帧率。
+        # 验证固定帧率、主机有效帧率及采集保留与跳过数量。
         assert report["capture"]["target_capture_fps"] == 30.0
         assert report["capture"]["accepted_capture_fps"] == 30.0
         assert report["capture"]["actual_frame_rate_fps"] == 20.0
+        assert report["capture"]["retained_frame_count"] == 6
+        assert report["capture"]["cold_start_skipped_frame_count"] == 19
         assert report["capture"]["frame_number_gap_count"] == 1
         assert report["capture"]["packet_loss_frame_count"] == 1
         assert report["capture"]["lost_packet_count"] == 13
@@ -766,6 +770,7 @@ def test_failure_without_available_images_keeps_capture_summary(tmp_path):
         report = json.loads(report_path.read_text(encoding="utf-8"))
         assert report["ocr_final"]["error"] == "初筛交接失败"
         assert report["capture"]["retained_frame_count"] == 1
+        assert report["capture"]["cold_start_skipped_frame_count"] == 0
         assert report["funnel"]["captured"] == 0 and report["frames"] == []
         html = (report_path.parent / "index.html").read_text(encoding="utf-8")
         assert "本轮无图可查，故障原因：${error}" in html

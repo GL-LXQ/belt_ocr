@@ -8,6 +8,8 @@ from pydantic import ValidationError as PydanticValidationError
 from src.capture_fps import validate_capture_fps
 from src.config_util import (
     AppConfig,
+    DEFAULT_COLD_START_DURATION_MS,
+    DEFAULT_COLD_START_INTERVAL_MS,
     FREQUENCY_ROI_FIELDS,
     MOTION_BAND_FIELDS,
     MachineConfig,
@@ -56,13 +58,13 @@ class MachineService:
         ).resolve()
 
     def get_machine_defaults(self) -> dict[str, int | float]:
-        """读取当前 YAML 中的新建机器相机设置。
+        """读取新建机器的采集默认值。
 
         Args:
             无外部参数。
 
         Returns:
-            皮带相机区域、位移条带、频率相机 ROI 和手动曝光的默认值。
+            皮带相机区域、位移条带、冷启动参数、频率相机 ROI 和手动曝光的默认值。
         """
         # 读取两台相机的新建默认值。
         camera_region = self.read_default_camera_region()
@@ -75,6 +77,8 @@ class MachineService:
             "roi_width": camera_region[2],
             "roi_height": camera_region[3],
             **dict(zip(MOTION_BAND_FIELDS, self.read_default_motion_band())),
+            "cold_start_duration_ms": DEFAULT_COLD_START_DURATION_MS,
+            "cold_start_interval_ms": DEFAULT_COLD_START_INTERVAL_MS,
             **dict(zip(FREQUENCY_ROI_FIELDS, frequency_region)),
             "frequency_exposure": frequency_exposure,
         }
@@ -183,6 +187,8 @@ class MachineService:
         roi_settings: dict | None = None,
         motion_settings: dict | None = None,
         capture_fps: float | None = None,
+        cold_start_duration_ms: int = DEFAULT_COLD_START_DURATION_MS,
+        cold_start_interval_ms: int = DEFAULT_COLD_START_INTERVAL_MS,
         frequency_settings: dict[str, int | float | None] | None = None,
     ) -> dict[str, int]:
         """新增机器并返回业务数据，重复字段或数据库故障抛出异常。
@@ -196,6 +202,8 @@ class MachineService:
             roi_settings: 完整区域；省略时读取当前 YAML 默认值。
             motion_settings: 提交的条带行号，缺省行号取自当前 YAML。
             capture_fps: 单机固定帧率；省略时保持未配置状态。
+            cold_start_duration_ms: 已校验的冷启动时间窗，毫秒。
+            cold_start_interval_ms: 已校验的冷启动抽帧间隔，毫秒。
             frequency_settings: 频率相机 ROI 和曝光的提交值；缺省字段使用当前默认值。
 
         Returns:
@@ -263,6 +271,8 @@ class MachineService:
             camera_region=camera_region,
             motion_band=motion_band,
             capture_fps=normalized_fps,
+            cold_start_duration_ms=cold_start_duration_ms,
+            cold_start_interval_ms=cold_start_interval_ms,
             frequency_region=frequency_region,
             frequency_exposure=frequency_exposure,
         )
@@ -284,6 +294,8 @@ class MachineService:
         roi_settings: dict | None = None,
         motion_settings: dict | None = None,
         capture_fps: float | None = None,
+        cold_start_duration_ms: int | None = None,
+        cold_start_interval_ms: int | None = None,
         frequency_settings: dict[str, int | float | None] | None = None,
     ) -> dict[str, int]:
         """修改机器并返回业务数据，重复字段或数据库故障抛出异常。
@@ -298,6 +310,8 @@ class MachineService:
             roi_settings: 完整区域；省略时保留该机器已有值。
             motion_settings: 本次提交的条带行号；省略时保留数据库中的条带。
             capture_fps: 单机固定帧率；省略时保留该机器已有值。
+            cold_start_duration_ms: 已校验的冷启动时间窗；未提交时保留原值。
+            cold_start_interval_ms: 已校验的冷启动抽帧间隔；未提交时保留原值。
             frequency_settings: 要更新的频率相机字段；未提交的字段保持原值。
 
         Returns:
@@ -349,6 +363,8 @@ class MachineService:
             camera_region=camera_region,
             motion_band=motion_band,
             capture_fps=normalized_fps,
+            cold_start_duration_ms=cold_start_duration_ms,
+            cold_start_interval_ms=cold_start_interval_ms,
             frequency_settings=frequency_updates,
         )
 
@@ -539,7 +555,7 @@ class MachineService:
             config: 本次监测或模拟使用的公共参数。
 
         Returns:
-            含本机 ROI、位移条带与固定帧率的快照。
+            含本机 ROI、位移条带、固定帧率与冷启动参数的快照。
         """
         # 在创建采集资源前检查本机条带，错误中保留机器身份。
         try:
@@ -569,6 +585,8 @@ class MachineService:
             camera_region=(machine["roi_x"], machine["roi_y"], machine["roi_width"], machine["roi_height"]),
             displacement_filter=displacement_filter,
             capture_fps=capture_fps,
+            cold_start_duration_ms=machine["cold_start_duration_ms"],
+            cold_start_interval_ms=machine["cold_start_interval_ms"],
             camera_pixel_format=config.camera_pixel_format,
             camera_exposure_time_us=config.camera_exposure_time_us,
             camera_gain=config.camera_gain,

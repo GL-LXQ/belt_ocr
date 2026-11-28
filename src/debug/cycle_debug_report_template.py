@@ -2654,8 +2654,13 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         }
 
         const capture = report.capture || {};
-        if (capture.retained_frame_count > (report.funnel?.captured || 0)) {
-          appendFactPair(container, '采集保留', `${capture.retained_frame_count} 帧（部分无图可查）`);
+        if (capture.retained_frame_count != null) {
+          const missingImages = capture.retained_frame_count > (report.funnel?.captured || 0);
+          const retainedText = `${capture.retained_frame_count} 帧${missingImages ? '（部分无图可查）' : ''}`;
+          appendFactPair(container, '采集保留', retainedText);
+        }
+        if (capture.cold_start_skipped_frame_count != null) {
+          appendFactPair(container, '冷启动跳过', `${capture.cold_start_skipped_frame_count} 帧`);
         }
         const configuredFps = capture.accepted_capture_fps ?? capture.target_capture_fps;
         const actualFps = capture.actual_frame_rate_fps;
@@ -2663,7 +2668,9 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           appendFactDivider(container);
           const group = document.createElement('span');
           group.className = 'fact-group';
-          group.title = '主机有效帧率 / 相机设定读回值';
+          const configuredLabel = capture.accepted_capture_fps == null ? '相机设定目标' : '相机设定读回值';
+          const configuredText = `${Number(configuredFps)} FPS${capture.accepted_capture_fps == null ? '（目标）' : ''}`;
+          group.title = configuredFps == null ? '主机有效帧率' : `主机有效帧率 / ${configuredLabel}`;
           const label = document.createElement('span');
           label.className = 'fact-k';
           label.textContent = '帧率';
@@ -2674,7 +2681,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
             actualSpan.textContent = Number(actualFps).toFixed(1);
             const targetSpan = document.createElement('span');
             targetSpan.className = 'fact-k mono';
-            targetSpan.textContent = `/ ${Number(configuredFps)} FPS`;
+            targetSpan.textContent = `/ ${configuredText}`;
             group.append(actualSpan, targetSpan);
           } else if (actualFps != null) {
             const actualSpan = document.createElement('span');
@@ -2684,7 +2691,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           } else {
             const targetSpan = document.createElement('span');
             targetSpan.className = 'fact-v mono';
-            targetSpan.textContent = `${Number(configuredFps)} FPS`;
+            targetSpan.textContent = configuredText;
             group.append(targetSpan);
           }
           container.append(group);

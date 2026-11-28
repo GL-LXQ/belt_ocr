@@ -549,6 +549,8 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(
                     "motion_roi_top": 100 * machine_number,
                     "motion_roi_bottom": 100 * machine_number + 40,
                     "capture_fps": 10.0,
+                    "cold_start_duration_ms": 1500 * machine_number,
+                    "cold_start_interval_ms": 30 * machine_number,
                     "frequency_roi_x": machine_number * 2,
                     "frequency_roi_y": 40,
                     "frequency_roi_width": 320,
@@ -594,6 +596,8 @@ def test_system_runtime_passes_camera_parameters_to_machine_setup(
         assert machine_config.displacement_filter.min_shift_px == 115
         assert machine_config.displacement_filter.min_response == 0.62
         assert machine_config.capture_fps == 10
+        assert machine_config.cold_start_duration_ms == 1500 * machine_number
+        assert machine_config.cold_start_interval_ms == 30 * machine_number
         assert machine_config.frequency_region == (machine_number * 2, 40, 320, 240)
         assert machine_config.frequency_exposure == -machine_number - 5
 

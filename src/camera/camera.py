@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from src.logging_config import format_exception_traceback, summarize_log_reason
 from src.async_utils import run_in_thread_pool
 from src.enums import EventType
-from src.config_util import DEFAULT_QUALIFIED_FRAME_COUNT
+from src.config_util import DEFAULT_COLD_START_INTERVAL_MS, DEFAULT_QUALIFIED_FRAME_COUNT
 from src.models import CaptureResult, RuntimeEvent, PublishEvent
 from src.camera.hikrobot_sdk import CameraFrame, MvsCamera
 from src.exceptions import CameraParameterError, MvsError, OCRProcessingError
@@ -42,6 +42,8 @@ class CaptureTask:
     on_frame_received: Callable[[CameraFrame, int], None] | None = None
     on_capture_finished: Callable[[], None] | None = None
     frame_processing_error: OCRProcessingError | None = None  # 本轮图片交接错误
+    cold_start_duration_ms: int = 0
+    cold_start_interval_ms: int = DEFAULT_COLD_START_INTERVAL_MS
 
     def run_capture(self) -> CaptureResult:
         """循环采集图片，停止相机后返回整轮图片和统计。
@@ -61,10 +63,11 @@ class CaptureTask:
                         "lost_packet_count": 0,  # 丢包帧报告的包数
                         "invalid_payload_frame_count": 0,  # 其中 Mono8 长度异常帧数
                         "retained_frame_count": 0,  # 保存帧数
+                        "cold_start_skipped_frame_count": 0,  # 冷启动跳过的有效帧数
                         "capture_timeout_ms": 3000,  # 采集安全超时上限
                         "qualified_frame_count": 24,  # 本轮目标合格帧数
                         "stop_reason": "qualified_frame_count",  # 停止原因
-                        "actual_frame_rate_fps": 0.0,  # 本轮实际接收并保留的平均 FPS
+                        "actual_frame_rate_fps": 0.0,  # 主机实际收到的有效帧平均 FPS
                         "target_capture_fps": 80.0,  # 本轮固定帧率目标
                         "accepted_capture_fps": 80.0,  # 相机读回的帧率，未设置时为 None
                         "resulting_frame_rate_fps": 80.0,  # 设备预计输出帧率，节点不可用时为 None
@@ -109,6 +112,12 @@ class CaptureTask:
         frame_number_gap_count = 0
         possible_missing_frame_count = 0
         nonincreasing_frame_number_count = 0
+
+        # 用整数纳秒判定毫秒窗和节拍边界，避免浮点误差漏放到点帧。
+        cold_start_duration_ns = self.cold_start_duration_ms * 1_000_000
+        cold_start_interval_ns = self.cold_start_interval_ms * 1_000_000
+        next_cold_start_slot_ns = None
+        cold_start_skipped_frame_count = 0
 
         # 记录本轮开始前的 SDK 累计帧数和异常图像次数。
         initial_frame_count = self.sdk_camera.received_frame_count
@@ -214,19 +223,32 @@ class CaptureTask:
                                 nonincreasing_frame_number_count += 1
                     previous_frame_number = frame_number
 
-                    # 保留停止信号或采集期限到达时返回的尾帧。
-                    frames.append(frame)
+                    # 窗内首帧立即放行，后续沿固定节拍推进，跨过的节拍不补放。
+                    retain_frame = True
+                    if cold_start_duration_ns:
+                        elapsed_ns = round((frame.received_monotonic - self.capture_start_time) * 1_000_000_000)
+                        if 0 <= elapsed_ns < cold_start_duration_ns:
+                            if next_cold_start_slot_ns is None:
+                                next_cold_start_slot_ns = elapsed_ns
+                            if elapsed_ns < next_cold_start_slot_ns:
+                                cold_start_skipped_frame_count += 1
+                                retain_frame = False
+                            else:
+                                elapsed_slots = (elapsed_ns - next_cold_start_slot_ns) // cold_start_interval_ns
+                                next_cold_start_slot_ns += (elapsed_slots + 1) * cold_start_interval_ns
 
-                    # 将已复制的有效帧和采集序号交给本轮图片处理。
-                    if self.on_frame_received is not None:
-                        try:
-                            self.on_frame_received(frame, len(frames))
-                        except OCRProcessingError as error:
-                            self.frame_processing_error = error
-                            stop_reason = "frame_processing_failed"
-                            break
+                    # 只交接放行帧，保留帧按连续序号送入初筛。
+                    if retain_frame:
+                        frames.append(frame)
+                        if self.on_frame_received is not None:
+                            try:
+                                self.on_frame_received(frame, len(frames))
+                            except OCRProcessingError as error:
+                                self.frame_processing_error = error
+                                stop_reason = "frame_processing_failed"
+                                break
 
-                # 收到现场关闭后保留尾帧并立即退出。
+                # 读帧后立即响应现场关闭，跳过的帧也走停止检查。
                 if self.stop_requested.is_set():
                     stop_reason = (
                         "frame_processing_failed"
@@ -287,13 +309,13 @@ class CaptureTask:
                     "possible_missing_frame_count": possible_missing_frame_count,
                 }
 
-        # 从 SDK 就绪到取帧结束计算实际拍照耗时和平均帧率。
+        # 按主机收到的全部有效帧计算平均帧率。
         capture_duration_seconds = (
             read_loop_finished_at - sdk_ready_at if sdk_ready_at is not None else 0.0
         )
         actual_frame_rate_fps = 0.0
         if capture_duration_seconds > 0:
-            actual_frame_rate_fps = len(frames) / capture_duration_seconds
+            actual_frame_rate_fps = (len(frames) + cold_start_skipped_frame_count) / capture_duration_seconds
 
         # 计算已完成的启动阶段耗时，未发生的阶段保留 None。
         sdk_prepare_ms = (
@@ -347,6 +369,7 @@ class CaptureTask:
                 "received_frame_count": received_frame_count,
                 **self.frame_loss_statistics,
                 "retained_frame_count": len(frames),
+                "cold_start_skipped_frame_count": cold_start_skipped_frame_count,
                 "capture_timeout_ms": self.capture_timeout_ms,
                 "qualified_frame_count": self.qualified_frame_count,
                 "stop_reason": stop_reason,
@@ -484,6 +507,8 @@ class Camera:
         on_frame_received: Callable[[CameraFrame, int], None] | None = None,
         on_capture_finished: Callable[[], None] | None = None,
         capture_fps: float | None = None,
+        cold_start_duration_ms: int = 0,
+        cold_start_interval_ms: int = DEFAULT_COLD_START_INTERVAL_MS,
     ) -> tuple[CaptureTask, asyncio.Task]:
         """启动本轮采集任务，采集结束后一次性发送结果。
 
@@ -493,6 +518,8 @@ class Camera:
             on_frame_received: 非阻塞交接已复制帧及本轮帧序号的回调。
             on_capture_finished: 停流且释放采集锁后执行的非阻塞完成回调。
             capture_fps: 本轮开始取流前设置的固定帧率。
+            cold_start_duration_ms: 从 START 起的软件抽帧窗口，0 表示关闭。
+            cold_start_interval_ms: 冷启动窗口内的放行间隔，单位毫秒。
 
         Returns:
             返回示例：
@@ -522,6 +549,8 @@ class Camera:
                 on_frame_received=on_frame_received,
                 on_capture_finished=on_capture_finished,
                 capture_fps=capture_fps,
+                cold_start_duration_ms=cold_start_duration_ms,
+                cold_start_interval_ms=cold_start_interval_ms,
             )
 
         except Exception:
@@ -658,6 +687,7 @@ class Camera:
                         "frame_number_gap_count": 0,
                         "possible_missing_frame_count": 0,
                         "retained_frame_count": 0,
+                        "cold_start_skipped_frame_count": 0,
                         "actual_frame_rate_fps": 0.0,
                         "target_capture_fps": capture_task.capture_fps,
                         "accepted_capture_fps": None,
@@ -744,11 +774,15 @@ class Camera:
         }.get(stop_reason, f"未知停止原因：{stop_reason}")
 
         # 用一条正式日志记录采集结果。
+        accepted_fps = result.statistics["accepted_capture_fps"]
         logger.info(
-            "相机采集完成，图片：%s张，耗时：%.0fms，帧率：%.1fFPS，停止原因：%s",
-            len(result.frames),
+            "相机采集完成，保留帧：%d张，冷启动跳过：%d张，耗时：%.0fms，"
+            "主机有效帧率：%.1fFPS，相机设定读回值：%s，停止原因：%s",
+            result.statistics["retained_frame_count"],
+            result.statistics["cold_start_skipped_frame_count"],
             result.statistics["capture_duration_seconds"] * 1000,
             result.statistics["actual_frame_rate_fps"],
+            "未读回" if accepted_fps is None else f"{accepted_fps:g}FPS",
             stop_reason_text,
             extra={"machine_id": self.machine_id, "cycle_id": cycle_id},
         )

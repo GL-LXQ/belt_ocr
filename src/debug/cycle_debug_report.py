@@ -439,6 +439,7 @@ def build_cycle_debug_report(
             "actual_frame_rate_fps": capture_summary.get("actual_frame_rate_fps"),
             "received_frame_count": capture_summary.get("received_frame_count"),
             "retained_frame_count": capture_summary.get("retained_frame_count", captured_count),
+            "cold_start_skipped_frame_count": int(capture_summary.get("cold_start_skipped_frame_count", 0)),
             "abnormal_image_count": int(capture_summary.get("abnormal_image_count", 0)),
             "packet_loss_frame_count": int(capture_summary.get("packet_loss_frame_count", 0)),
             "lost_packet_count": int(capture_summary.get("lost_packet_count", 0)),

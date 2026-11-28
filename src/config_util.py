@@ -10,6 +10,8 @@ from src.yaml_document import load_yaml_document
 
 
 DEFAULT_QUALIFIED_FRAME_COUNT = 24
+DEFAULT_COLD_START_DURATION_MS = 1500
+DEFAULT_COLD_START_INTERVAL_MS = 50
 DEFAULT_CAMERA_REGION = (0, 436, 1280, 192)
 MACHINE_ROI_FIELDS = ("roi_x", "roi_y", "roi_width", "roi_height")
 DEFAULT_MOTION_BAND = (465, 580)
@@ -337,6 +339,8 @@ class MachineConfig:
     frequency_region: tuple[int, int, int, int] = DEFAULT_FREQUENCY_REGION  # 本机的频率相机 ROI
     frequency_exposure: float = DEFAULT_FREQUENCY_EXPOSURE  # 本机的频率相机手动曝光
     displacement_filter: DisplacementFilterConfig = field(default_factory=DisplacementFilterConfig)  # 本机位移过滤快照
+    cold_start_duration_ms: int = 0  # 冷启动抽帧时间窗，0 表示关闭
+    cold_start_interval_ms: int = DEFAULT_COLD_START_INTERVAL_MS  # 冷启动抽帧间隔
 
 
 @dataclass(frozen=True)

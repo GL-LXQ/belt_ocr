@@ -5,7 +5,7 @@ from typing import Annotated, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, field_validator, model_validator
 
-
+from src.config_util import DEFAULT_COLD_START_DURATION_MS, DEFAULT_COLD_START_INTERVAL_MS
 from src.enums import AbnormalHandlingStatus
 
 
@@ -56,6 +56,8 @@ class MachineInput(BaseModel):
     motion_roi_top: int | None = Field(default=None, strict=True)
     motion_roi_bottom: int | None = Field(default=None, strict=True)
     capture_fps: float | None = Field(default=None, strict=True)
+    cold_start_duration_ms: int = Field(default=DEFAULT_COLD_START_DURATION_MS, strict=True, ge=0)
+    cold_start_interval_ms: int = Field(default=DEFAULT_COLD_START_INTERVAL_MS, strict=True, gt=0)
     frequency_roi_x: int | None = Field(default=None, strict=True)
     frequency_roi_y: int | None = Field(default=None, strict=True)
     frequency_roi_width: int | None = Field(default=None, strict=True)

@@ -4,6 +4,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { api, ApiError } from '../lib/api'
 import { runtime } from '../composables/useRuntime'
 import type { Machine, MachineDefaults, Snapshot } from '../lib/types'
+import { findSelect } from '../testControls'
 import MachinesView from './MachinesView.vue'
 
 vi.mock('../lib/api', async (importOriginal) => ({
@@ -18,6 +19,8 @@ const DialogHarness = defineComponent({
 const machines: Machine[] = [
   {
     capture_fps: 10,
+    cold_start_duration_ms: 1500,
+    cold_start_interval_ms: 50,
     id: 1,
     machine_name: '甲机',
     camera_serial: 'CAM1',
@@ -38,6 +41,8 @@ const machines: Machine[] = [
   },
   {
     capture_fps: 10,
+    cold_start_duration_ms: 1500,
+    cold_start_interval_ms: 50,
     id: 2,
     machine_name: '乙机',
     camera_serial: 'CAM2',
@@ -59,6 +64,8 @@ const machines: Machine[] = [
 ]
 let wrapper: VueWrapper | undefined
 const defaults: MachineDefaults = {
+  cold_start_duration_ms: 1500,
+  cold_start_interval_ms: 50,
   roi_x: 12,
   roi_y: 24,
   roi_width: 800,
@@ -132,8 +139,12 @@ describe('单机识别区域', () => {
   it('新建从接口填充两台相机的默认值并一次提交', async () => {
     await openPage()
     await clickButton('添加机器')
-    for (const [field, value] of Object.entries(defaults))
+    const { cold_start_interval_ms, ...numericDefaults } = defaults
+    for (const [field, value] of Object.entries(numericDefaults))
       expect(wrapper!.get<HTMLInputElement>(`#machine-${field}`).element.value).toBe(String(value))
+    expect(findSelect(wrapper!, '[aria-label="冷启动抽帧间隔"]').props('modelValue')).toBe(
+      cold_start_interval_ms,
+    )
     const labels = wrapper!
       .get('form')
       .findAll('.el-form-item__label')

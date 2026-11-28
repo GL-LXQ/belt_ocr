@@ -43,6 +43,11 @@ def save_machine_configuration(
     # 单独传递本次提交的位移条带行号。
     motion_settings = machine_input.model_dump(include=set(MOTION_BAND_FIELDS), exclude_unset=True)
 
+    # 仅传递已提交的冷启动字段，修改机台时保留省略的原值。
+    cold_start_settings = machine_input.model_dump(
+        include={"cold_start_duration_ms", "cold_start_interval_ms"}, exclude_unset=True,
+    )
+
     # 保留每个频率相机字段的提交状态。
     frequency_settings = {
         name: getattr(machine_input, name)
@@ -62,6 +67,7 @@ def save_machine_configuration(
             motion_settings=motion_settings,
             capture_fps=machine_input.capture_fps,
             frequency_settings=frequency_settings,
+            **cold_start_settings,
         )
     else:
         machine_data = machine_service.update_machine(
@@ -75,6 +81,7 @@ def save_machine_configuration(
             motion_settings=motion_settings,
             capture_fps=machine_input.capture_fps,
             frequency_settings=frequency_settings,
+            **cold_start_settings,
         )
 
     return Result.ok(machine_data)
@@ -99,7 +106,7 @@ def create_machine_router() -> APIRouter:
             request: 当前已认证请求。
 
         Returns:
-            当前 YAML 中的默认区域、位移条带和频率相机手动曝光。
+            默认区域、位移条带、冷启动参数和频率相机手动曝光。
         """
         defaults = await asyncio.to_thread(request.app.state.machine_service.get_machine_defaults)
         return make_response(Result.ok(defaults))

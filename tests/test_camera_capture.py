@@ -19,7 +19,7 @@ from src.exceptions import MvsError, OCRProcessingError
 
 
 class SimulatedClock:
-    """按整数毫秒推进相机使用的单调时间。"""
+    """按毫秒推进相机使用的单调时间。"""
 
     def __init__(self):
         self.elapsed_ms = 0
@@ -106,7 +106,8 @@ class FakeSdkCamera:
         if frame_number is None:
             return None
         self.received_frame_count += 1
-        return SimpleNamespace(frame_number=frame_number)
+        clock = self.clock if self.clock is not None else time
+        return SimpleNamespace(frame_number=frame_number, received_monotonic=clock.monotonic())
 
     def stop_grabbing(self):
         # 记录停止调用并推进清理时间。
@@ -338,7 +339,6 @@ def test_empty_mono8_payload_is_counted_and_freed_without_copy(simulated_frame_s
     copy_pixels.assert_not_called()
 
 
-
 def test_legacy_sdk_frame_layout_and_buffer_ownership(simulated_frame_source):
     """旧绑定只提供基础尺寸和长度字段，归还缓存后原始字节仍独立。"""
     source = simulated_frame_source
@@ -499,7 +499,140 @@ def test_capture_has_no_raw_frame_limit_and_timeout_starts_after_sdk_ready(captu
     assert statistics["actual_frame_rate_fps"] == pytest.approx(100)
     assert statistics["received_frame_count"] == 200
     assert statistics["retained_frame_count"] == 200
+    assert statistics["cold_start_skipped_frame_count"] == 0
     assert sdk_camera.stopped is True
+
+
+def test_cold_start_maintains_fixed_slots_and_resumes_at_window_end(capture_clock):
+    """80 FPS 配合 30ms 节拍不累计取整误差，窗尾帧立即恢复全量。"""
+    sdk_camera = FakeSdkCamera()
+    sdk_camera.clock = capture_clock
+    sdk_camera.frame_interval_ms = 12.5
+    handoff = Mock()
+    task = CaptureTask(
+        sdk_camera, 0, 100, capture_timeout_ms=200, on_frame_received=handoff,
+        cold_start_duration_ms=150, cold_start_interval_ms=30,
+    )
+
+    result = task.run_capture()
+
+    assert [frame.frame_number for frame in result.frames] == [1, 4, 6, 9, 11, 12, 13, 14, 15, 16]
+    assert [call.args for call in handoff.call_args_list] == list(zip(result.frames, range(1, 11)))
+    assert result.statistics["received_frame_count"] == 16
+    assert result.statistics["retained_frame_count"] == 10
+    assert result.statistics["cold_start_skipped_frame_count"] == 6
+    assert result.statistics["frame_number_gap_count"] == 0
+    assert result.statistics["actual_frame_rate_fps"] == pytest.approx(80)
+
+
+def test_cold_start_uses_receive_timestamp_and_start_event_window(capture_clock):
+    """SDK 准备耗时计入窗口，判断使用帧接收时间。"""
+    sdk_camera = FakeSdkCamera()
+    sdk_camera.clock = capture_clock
+    sdk_camera.startup_duration_ms = 20
+    read_frame = sdk_camera.read_frame
+
+    def finish_copy_after_receiving_frame(stop_requested, timeout_ms):
+        frame = read_frame(stop_requested, timeout_ms)
+        frame.received_monotonic -= 0.001
+        return frame
+
+    sdk_camera.read_frame = finish_copy_after_receiving_frame
+    task = CaptureTask(sdk_camera, 0, 100, capture_timeout_ms=40, cold_start_duration_ms=50)
+
+    result = task.run_capture()
+
+    assert [frame.frame_number for frame in result.frames] == [1, 4]
+    assert result.statistics["cold_start_skipped_frame_count"] == 2
+
+
+def test_cold_start_advances_past_missed_slots_after_empty_reads(capture_clock):
+    """空读跨过多拍时只放行当前有效帧，后续继续按固定节拍。"""
+    sdk_camera = FakeSdkCamera()
+    sdk_camera.clock = capture_clock
+    sdk_camera.frame_numbers = [1, *([None] * 8), *range(10, 17)]
+    task = CaptureTask(
+        sdk_camera, 0, 100, capture_timeout_ms=160, cold_start_duration_ms=200, cold_start_interval_ms=30,
+    )
+
+    result = task.run_capture()
+
+    assert [frame.frame_number for frame in result.frames] == [1, 10, 13, 16]
+    assert result.statistics["empty_read_count"] == 8
+    assert result.statistics["cold_start_skipped_frame_count"] == 4
+    assert result.statistics["stop_reason"] == "capture_timeout"
+
+
+def test_cold_start_keeps_every_frame_when_camera_is_slower(capture_clock):
+    """帧周期大于抽帧间隔时相机产出的每帧都能放行。"""
+    sdk_camera = FakeSdkCamera()
+    sdk_camera.clock = capture_clock
+    sdk_camera.frame_interval_ms = 100
+    task = CaptureTask(sdk_camera, 0, 100, capture_timeout_ms=500, cold_start_duration_ms=1500)
+
+    result = task.run_capture()
+
+    assert [frame.frame_number for frame in result.frames] == [1, 2, 3, 4, 5]
+    assert result.statistics["cold_start_skipped_frame_count"] == 0
+    assert result.statistics["actual_frame_rate_fps"] == pytest.approx(10)
+
+
+def test_cold_start_samples_only_valid_sdk_frames(simulated_frame_source):
+    """坏帧、丢包与空读不消耗节拍，帧率和跳号仍统计全部有效帧。"""
+    source = simulated_frame_source
+    source.frame_metadata = {1: {"nLostPacket": 3}, 5: {"nFrameLenEx": 3}}
+    source.return_codes.extend([source.errors.MV_OK, source.errors.MV_E_NODATA, source.errors.MV_E_ABNORMAL_IMAGE])
+    task = CaptureTask(
+        source.camera, camera_module.time.monotonic(), 100, capture_timeout_ms=69,
+        cold_start_duration_ms=1500, cold_start_interval_ms=30,
+    )
+
+    result = task.run_capture()
+    statistics = result.statistics
+
+    assert [frame.frame_number for frame in result.frames] == [4, 7]
+    assert statistics["received_frame_count"] == 5
+    assert statistics["abnormal_image_count"] == 3
+    assert statistics["packet_loss_frame_count"] == statistics["invalid_payload_frame_count"] == 1
+    assert statistics["cold_start_skipped_frame_count"] == 1
+    assert statistics["possible_missing_frame_count"] == 1
+    assert statistics["actual_frame_rate_fps"] == pytest.approx(3 / 0.07)
+
+
+@pytest.mark.parametrize("stop_reason,read_count", [
+    ("external_close", 1),
+    ("external_close", 2),
+    ("qualified_frame_count", 2),
+    ("capture_timeout", 2),
+])
+def test_cold_start_keeps_first_frame_and_checks_all_stop_signals(capture_clock, stop_reason, read_count):
+    """首帧到达即保留，跳过的后续帧也及时响应停拍。"""
+    sdk_camera = FakeSdkCamera()
+    sdk_camera.clock = capture_clock
+    task = CaptureTask(
+        sdk_camera, 0, 100, capture_timeout_ms=20 if stop_reason == "capture_timeout" else 1000,
+        cold_start_duration_ms=1500,
+    )
+    if stop_reason == "external_close":
+        sdk_camera.stop_after_read_count = read_count
+    if stop_reason == "qualified_frame_count":
+        read_frame = sdk_camera.read_frame
+
+        def signal_limit_after_read(stop_requested, timeout_ms):
+            frame = read_frame(stop_requested, timeout_ms)
+            if sdk_camera.read_call_count == read_count:
+                task.qualified_frame_limit_reached.set()
+            return frame
+
+        sdk_camera.read_frame = signal_limit_after_read
+
+    result = task.run_capture()
+
+    assert sdk_camera.stopped
+    assert sdk_camera.read_call_count == read_count
+    assert [frame.frame_number for frame in result.frames] == [1]
+    assert result.statistics["cold_start_skipped_frame_count"] == read_count - 1
+    assert result.statistics["stop_reason"] == stop_reason
 
 
 @pytest.mark.parametrize("frame_number", [1, None])
@@ -711,8 +844,8 @@ def test_capture_logs_real_results_and_chinese_stop_reason(
     ]
     expected_duration_ms = expected_frame_count * 10
     assert [record.getMessage() for record in completion_records] == [
-        f"相机采集完成，图片：{expected_frame_count}张，耗时：{expected_duration_ms}ms，"
-        f"帧率：100.0FPS，停止原因：{stop_reason_text}"
+        f"相机采集完成，保留帧：{expected_frame_count}张，冷启动跳过：0张，耗时：{expected_duration_ms}ms，"
+        f"主机有效帧率：100.0FPS，相机设定读回值：未读回，停止原因：{stop_reason_text}"
     ]
 
     # DEBUG 保留安排、准备和取帧检查，INFO 隐藏这三条日志。

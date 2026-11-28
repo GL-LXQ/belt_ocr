@@ -51,6 +51,8 @@ const settings: Configuration = {
 const machines: Machine[] = [
   {
     capture_fps: 10,
+    cold_start_duration_ms: 1500,
+    cold_start_interval_ms: 50,
     id: 1,
     machine_name: '一号机 · 连续生产线采集位置',
     camera_serial: 'CAM-1',
@@ -71,6 +73,8 @@ const machines: Machine[] = [
   },
   {
     capture_fps: 10,
+    cold_start_duration_ms: 1500,
+    cold_start_interval_ms: 50,
     id: 2,
     machine_name: '二号机',
     camera_serial: 'CAM-2',

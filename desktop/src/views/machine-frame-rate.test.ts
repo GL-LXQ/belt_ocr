@@ -1,9 +1,11 @@
 import { defineComponent, nextTick } from 'vue'
+import { ElOption } from 'element-plus'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { api, ApiError } from '../lib/api'
 import { runtime } from '../composables/useRuntime'
 import type { Machine, Snapshot } from '../lib/types'
+import { findSelect } from '../testControls'
 import MachinesView from './MachinesView.vue'
 
 vi.mock('../lib/api', async (importOriginal) => ({
@@ -21,6 +23,8 @@ const DialogHarness = defineComponent({
 })
 const machines: Machine[] = [1, 2].map((id) => ({
   capture_fps: id === 2 ? 20 : 5,
+  cold_start_duration_ms: 1500,
+  cold_start_interval_ms: id === 2 ? 75 : 50,
   id,
   machine_name: `${id}号机`,
   camera_serial: `CAM${id}`,
@@ -58,6 +62,8 @@ beforeEach(() => {
     if (path === '/machines') return { machines: structuredClone(machines) }
     if (path === '/machines/defaults')
       return {
+        cold_start_duration_ms: 1500,
+        cold_start_interval_ms: 50,
         roi_x: 0,
         roi_y: 436,
         roi_width: 1280,
@@ -167,6 +173,10 @@ describe('机器固定帧率', () => {
       .trigger('click')
     await flushPromises()
     expect(wrapper!.get<HTMLInputElement>('[aria-label="固定帧率"]').element.value).toBe('')
+    expect(wrapper!.get<HTMLInputElement>('#machine-cold_start_duration_ms').element.value).toBe(
+      '1500',
+    )
+    expect(findSelect(wrapper!, '[aria-label="冷启动抽帧间隔"]').props('modelValue')).toBe(50)
     await wrapper!.get('[aria-label="机器名称"]').setValue('新机器')
     await wrapper!.get('[aria-label="皮带相机序列号"]').setValue('NEWCAM')
     await wrapper!.get('[aria-label="频率相机"]').setValue('NEWFREQ')
@@ -176,7 +186,11 @@ describe('机器固定帧率', () => {
     const writes = vi.mocked(api).mock.calls.filter(([, options]) => options?.method)
     expect(writes).toHaveLength(1)
     expect(writes[0]![0]).toBe('/machines')
-    expect(JSON.parse(writes[0]![1]!.body as string).capture_fps).toBe(10)
+    expect(JSON.parse(writes[0]![1]!.body as string)).toMatchObject({
+      capture_fps: 10,
+      cold_start_duration_ms: 1500,
+      cold_start_interval_ms: 50,
+    })
   })
 
   it('关闭后保留所有草稿，切换机器保留各自的固定帧率', async () => {
@@ -237,5 +251,110 @@ describe('机器固定帧率', () => {
     expect(vi.mocked(api).mock.calls.some(([, options]) => options?.method)).toBe(false)
     expect(wrapper!.text()).toContain('固定帧率必须是大于零的有限数值')
     expect(document.activeElement).toBe(input.element)
+  })
+})
+
+describe('机器冷启动抽帧', () => {
+  it('只在皮带相机卡片的一行显示冷启动字段和六个档位', async () => {
+    await openPage()
+    await wrapper!.get('[aria-label="编辑 1号机"]').trigger('click')
+
+    expect(wrapper!.get('.machine-table').text()).not.toContain('冷启动')
+    const cameraCard = wrapper!
+      .findAll('.editor-group')
+      .find((group) => group.get('h3').text() === '皮带相机')!
+    const duration = cameraCard.get('#machine-cold_start_duration_ms')
+    const interval = cameraCard.get('#machine-cold_start_interval_ms')
+    const coldStartRow = cameraCard.get('.editor-pair-row.is-equal').element
+    expect(coldStartRow.contains(duration.element)).toBe(true)
+    expect(coldStartRow.contains(interval.element)).toBe(true)
+    expect(duration.attributes()).toMatchObject({ type: 'number', step: '1', min: '0' })
+    expect(duration.element.closest('.el-form-item')?.textContent).toContain('ms')
+    expect(
+      findSelect(wrapper!, '[aria-label="冷启动抽帧间隔"]')
+        .findAllComponents(ElOption)
+        .map((option) => [option.props('value'), option.props('label')]),
+    ).toEqual([
+      [30, '30 ms（约 33.3 FPS）'],
+      [40, '40 ms（约 25 FPS）'],
+      [50, '50 ms（约 20 FPS）'],
+      [80, '80 ms（约 12.5 FPS）'],
+      [100, '100 ms（约 10 FPS）'],
+      [150, '150 ms（约 6.7 FPS）'],
+    ])
+  })
+
+  it('提交关闭状态和所选档位，允许间隔短于相机帧周期', async () => {
+    await openPage()
+    await wrapper!.get('[aria-label="编辑 1号机"]').trigger('click')
+    await wrapper!.get('#machine-cold_start_duration_ms').setValue('0')
+    const select = findSelect(wrapper!, '[aria-label="冷启动抽帧间隔"]')
+    await select.get('.el-select__wrapper').trigger('click')
+    await select
+      .findAllComponents(ElOption)
+      .find((option) => option.props('value') === 30)!
+      .trigger('click')
+    await wrapper!.get('form').trigger('submit')
+    await flushPromises()
+
+    const save = vi.mocked(api).mock.calls.find(([, options]) => options?.method === 'PUT')!
+    expect(JSON.parse(save[1]!.body as string)).toMatchObject({
+      capture_fps: 5,
+      cold_start_duration_ms: 0,
+      cold_start_interval_ms: 30,
+    })
+  })
+
+  it.each([
+    [75, '75 ms（约 13.3 FPS）'],
+    [Number.MAX_SAFE_INTEGER + 1, '9007199254740992 ms（约 0.0 FPS）'],
+  ])('回显非预设间隔 %s，只改备注时省略原值', async (interval, label) => {
+    const readApi = vi.mocked(api).getMockImplementation()!
+    vi.mocked(api).mockImplementation((path, options) => {
+      if (path === '/machines')
+        return Promise.resolve({
+          machines: [{ ...machines[1], cold_start_interval_ms: interval }],
+        })
+      return readApi(path, options)
+    })
+    await openPage()
+    await wrapper!.get('[aria-label="编辑 2号机"]').trigger('click')
+    const select = findSelect(wrapper!, '[aria-label="冷启动抽帧间隔"]')
+    expect(select.get('.el-select__placeholder').text()).toBe(label)
+    expect(select.findAllComponents(ElOption)).toHaveLength(7)
+    await wrapper!.get('#machine-remark').setValue('更新备注')
+    await wrapper!.get('form').trigger('submit')
+    await flushPromises()
+
+    const save = vi.mocked(api).mock.calls.find(([, options]) => options?.method === 'PUT')!
+    const payload = JSON.parse(save[1]!.body as string)
+    expect(payload.remark).toBe('更新备注')
+    expect(payload).not.toHaveProperty('cold_start_duration_ms')
+    expect(payload).not.toHaveProperty('cold_start_interval_ms')
+  })
+
+  it.each(['', '-1', '1.5', '1e20'])('非法冷启动时间 %j 阻止保存并定位输入', async (value) => {
+    await openPage()
+    await wrapper!.get('[aria-label="编辑 1号机"]').trigger('click')
+    const duration = wrapper!.get('#machine-cold_start_duration_ms')
+    await duration.setValue(value)
+    await wrapper!.get('form').trigger('submit')
+
+    expect(vi.mocked(api).mock.calls.some(([, options]) => options?.method)).toBe(false)
+    expect(wrapper!.text()).toContain('冷启动时间必须是非负整数')
+    expect(document.activeElement).toBe(duration.element)
+  })
+
+  it.each([0, 1e20])('非法冷启动间隔 %j 在关闭冷启动时也定位下拉选择框', async (value) => {
+    await openPage()
+    await wrapper!.get('[aria-label="编辑 1号机"]').trigger('click')
+    await wrapper!.get('#machine-cold_start_duration_ms').setValue('0')
+    const select = findSelect(wrapper!, '[aria-label="冷启动抽帧间隔"]')
+    select.vm.$emit('update:modelValue', value)
+    await wrapper!.get('form').trigger('submit')
+
+    expect(vi.mocked(api).mock.calls.some(([, options]) => options?.method)).toBe(false)
+    expect(wrapper!.text()).toContain('冷启动抽帧间隔必须是正整数')
+    expect(document.activeElement).toBe(select.get('input').element)
   })
 })

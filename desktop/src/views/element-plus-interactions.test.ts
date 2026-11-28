@@ -15,6 +15,8 @@ vi.mock('../lib/api', async (importOriginal) => ({
 
 const machines: Machine[] = [1, 2].map((machineId) => ({
   capture_fps: 10,
+  cold_start_duration_ms: 1500,
+  cold_start_interval_ms: 50,
   id: machineId,
   machine_name: `${machineId} 号机器`,
   camera_serial: `CAM-${machineId}`,

@@ -6,7 +6,7 @@ import logging
 import threading
 import time
 import sqlite3
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -216,6 +216,7 @@ async def create_runtime(
                 f"CAM{machine_number}",
                 f"FREQ{machine_number}",
                 capture_fps=(machine_frame_rates or {}).get(machine_number, 100),
+                cold_start_duration_ms=0,
             )
     runtime.initialize_machines()
 
@@ -269,6 +270,7 @@ async def test_overlapping_cycles_use_each_machines_band(tmp_path, monkeypatch, 
             camera_region=(0, origin, 64, 96),
             motion_band=band,
             capture_fps=100,
+            cold_start_duration_ms=0,
         )
 
     # 记录共享识别器对每帧的实际计算结果。
@@ -420,6 +422,90 @@ async def test_database_fps_change_waits_for_next_monitoring_start(tmp_path, mon
     async with create_runtime(tmp_path, monkeypatch, machine_count=2) as restarted:
         assert restarted.machines["1"].machine_config.capture_fps == 8
         assert restarted.machines["2"].machine_config.capture_fps == 7
+
+
+@pytest.mark.asyncio
+async def test_cold_start_sampling_uses_each_machine_snapshot_and_contiguous_screening_indices(tmp_path, monkeypatch):
+    """两机按各自间隔抽帧并连续送筛，监测重启加载新设置。"""
+    database_path = tmp_path / "runtime.db"
+    initialize_database_schema(database_path)
+    repository = MachineRepo(database_path)
+    for machine_number, duration_ms, interval_ms in [(1, 50, 30), (2, 45, 15)]:
+        repository.insert(
+            f"机器{machine_number}",
+            f"CAM{machine_number}",
+            f"FREQ{machine_number}",
+            capture_fps=100,
+            cold_start_duration_ms=duration_ms,
+            cold_start_interval_ms=interval_ms,
+        )
+
+    # 记录真正进入初筛的采集序号及 SDK 帧号。
+    screened_frames = {"CAM1": [], "CAM2": []}
+
+    def record_screened_frame(frame, frame_index):
+        camera_frame = frame.camera_frame
+        screened_frames[camera_frame.camera_serial].append((frame_index, camera_frame.frame_number))
+
+    received_offsets_ms = (5, 15, 25, 35, 45, 50, 55)
+    async with create_runtime(
+        tmp_path,
+        monkeypatch,
+        frame_count=len(received_offsets_ms),
+        filter_operation=record_screened_frame,
+    ) as runtime:
+        # 控制 START 与帧的接收时刻，保持抽帧断言独立于线程调度速度。
+        start_received_at = time.monotonic() - 0.1
+        read_frame = SimulatedStreamingCamera.read_frame
+
+        def read_timed_frame(camera, stop_requested, timeout_ms):
+            frame = read_frame(camera, stop_requested, timeout_ms)
+            received_at = start_received_at + received_offsets_ms[camera.frame_sequence - 1] / 1000
+            return replace(frame, received_monotonic=received_at)
+
+        monkeypatch.setattr(SimulatedStreamingCamera, "read_frame", read_timed_frame)
+        first_camera = runtime.machines["1"].camera.sdk_camera
+        first_camera.blocked_read_sequence = 2
+
+        # 系统路由以入队时间覆盖事件自带的时间。
+        with monkeypatch.context() as clock_patch:
+            clock_patch.setattr(system_runtime_module, "time", SimpleNamespace(monotonic=lambda: start_received_at))
+            for machine_id in runtime.machines:
+                await runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, machine_id))
+        contexts = []
+        for machine in runtime.machines.values():
+            await asyncio.wait_for(machine.queue.join(), 1)
+            contexts.append(machine.cycle_contexts[machine.active_cycle_id])
+
+        # 第一台仍在取流时保存新配置，当前监测继续按原快照处理。
+        await wait_until(first_camera.read_blocked.is_set)
+        runtime.machine_service.update_machine(
+            1, "机器1", "CAM1", "FREQ1", cold_start_duration_ms=0, cold_start_interval_ms=60,
+        )
+        first_camera.allow_frame_return.set()
+        await wait_until(lambda: all(context.cycle.ocr_state == OCRState.COMPLETED for context in contexts))
+
+        expected_frames = {"CAM1": (1001, 1004, 1006, 1007), "CAM2": (1001, 1003, 1004, 1005, 1006, 1007)}
+        for context in contexts:
+            cycle = context.cycle
+            kept_frames = expected_frames[cycle.camera_serial]
+            assert screened_frames[cycle.camera_serial] == list(enumerate(kept_frames, start=1))
+            assert runtime.recognized_inputs[cycle.cycle_id] == kept_frames
+            summary = cycle.capture_summary
+            assert summary["received_frame_count"] == len(received_offsets_ms)
+            assert summary["retained_frame_count"] == len(kept_frames)
+            assert summary["cold_start_skipped_frame_count"] == len(received_offsets_ms) - len(kept_frames)
+            assert summary["actual_frame_rate_fps"] == pytest.approx(
+                len(received_offsets_ms) / summary["capture_duration_seconds"]
+            )
+            assert summary["frame_number_gap_count"] == 0
+        assert runtime.failure is None
+
+    async with create_runtime(tmp_path, monkeypatch) as restarted:
+        first_config = restarted.machines["1"].machine_config
+        second_config = restarted.machines["2"].machine_config
+        assert (first_config.cold_start_duration_ms, first_config.cold_start_interval_ms) == (0, 60)
+        assert (second_config.cold_start_duration_ms, second_config.cold_start_interval_ms) == (45, 15)
 
 
 @pytest.mark.asyncio
@@ -896,7 +982,7 @@ async def test_normal_cycle_logs_capture_processing_storage_and_release(
         # INFO 节点各出现一次，处理总耗时沿用实际统计口径。
         info_events = (
             "周期开始，完整周期ID：" + cycle.cycle_id,
-            "相机采集完成，图片：8张，耗时：",
+            "相机采集完成，保留帧：8张，冷启动跳过：0张，耗时：",
             "图片处理完成，初筛保留：8张，进入OCR：8张，"
             f"处理耗时合计：{statistics.preparation_elapsed_ms:.0f}ms",
             "OCR开始识别，图片：8张",

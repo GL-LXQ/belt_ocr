@@ -60,6 +60,7 @@ let newDefaultsLoaded = false
 const minimumExposure = -(2 ** 31)
 const maximumFrequencyInteger = 2 ** 31 - 1
 const minimumMotionHeight = 32
+const coldStartIntervals = [30, 40, 50, 80, 100, 150]
 const regionFields = [
   { key: 'roi_x', label: 'X', minimum: 0 },
   { key: 'roi_y', label: 'Y', minimum: 0 },
@@ -79,6 +80,8 @@ const motionFields = [
 const defaultFields = [
   ...regionFields.map(({ key }) => key),
   ...motionFields.map(({ key }) => key),
+  'cold_start_duration_ms',
+  'cold_start_interval_ms',
   ...frequencyRegionFields.map(({ key }) => key),
   'frequency_exposure',
 ] as const
@@ -100,6 +103,8 @@ function createMachineDraft(): MachineDraft {
     roi_height: null,
     motion_roi_top: null,
     motion_roi_bottom: null,
+    cold_start_duration_ms: null,
+    cold_start_interval_ms: null,
     frequency_roi_x: null,
     frequency_roi_y: null,
     frequency_roi_width: null,
@@ -117,6 +122,23 @@ const locked = computed(() => Boolean(runtime.value?.running))
 const editingMachine = computed(() =>
   data.value?.machines.find((machine) => machine.id === editingId.value),
 )
+
+// 保留已保存的非预设间隔，方便回显或改回本机原值。
+const coldStartIntervalOptions = computed(() => {
+  const savedInterval = editingMachine.value?.cold_start_interval_ms
+  const intervals =
+    savedInterval !== undefined && !coldStartIntervals.includes(savedInterval)
+      ? [...coldStartIntervals, savedInterval]
+      : coldStartIntervals
+  return intervals.map((interval) => {
+    const fps = 1000 / interval
+    return {
+      value: interval,
+      label: `${interval} ms（约 ${Number.isInteger(fps) ? fps : fps.toFixed(1)} FPS）`,
+    }
+  })
+})
+
 /**
  * 将机器记录的 UTC 时间转换为本地显示文字。
  * Args: value: 后端 UTC 时间或空值。
@@ -340,6 +362,35 @@ async function saveMachine() {
     return showFieldError('capture_fps', '固定帧率必须是大于零的有限数值。')
   }
 
+  // 只提交改动过的冷启动值，保留数据库中的原值及其精度。
+  const savedMachine = editingMachine.value
+  const coldStartDuration = currentDraft.cold_start_duration_ms
+  const coldStartInterval = currentDraft.cold_start_interval_ms
+  const submitColdStartDuration = coldStartDuration !== savedMachine?.cold_start_duration_ms
+  const submitColdStartInterval = coldStartInterval !== savedMachine?.cold_start_interval_ms
+  if (
+    submitColdStartDuration &&
+    (coldStartDuration === null ||
+      !Number.isSafeInteger(coldStartDuration) ||
+      coldStartDuration < 0)
+  ) {
+    return showFieldError(
+      'cold_start_duration_ms',
+      `冷启动时间必须是非负整数，最大 ${Number.MAX_SAFE_INTEGER}。`,
+    )
+  }
+  if (
+    submitColdStartInterval &&
+    (coldStartInterval === null ||
+      !Number.isSafeInteger(coldStartInterval) ||
+      coldStartInterval <= 0)
+  ) {
+    return showFieldError(
+      'cold_start_interval_ms',
+      `冷启动抽帧间隔必须是正整数，最大 ${Number.MAX_SAFE_INTEGER}。`,
+    )
+  }
+
   // 检查频率相机 ROI 的整数范围。
   for (const field of frequencyRegionFields) {
     const value = currentDraft[field.key]
@@ -377,7 +428,11 @@ async function saveMachine() {
     // 根据是否已有机器编号，提交新增或修改请求。
     await api(id === null ? '/machines' : `/machines/${id}`, {
       method: id === null ? 'POST' : 'PUT',
-      body: JSON.stringify(currentDraft),
+      body: JSON.stringify({
+        ...currentDraft,
+        cold_start_duration_ms: submitColdStartDuration ? coldStartDuration : undefined,
+        cold_start_interval_ms: submitColdStartInterval ? coldStartInterval : undefined,
+      }),
     })
     // 保存成功后删除旧草稿，新增表单恢复为空白。
     delete drafts[String(id ?? 'new')]
@@ -675,7 +730,7 @@ onActivated(() => {
           </div>
         </section>
 
-        <!-- 2. 皮带相机：序列号、固定帧率、采集 ROI 与位移条带。 -->
+        <!-- 2. 皮带相机：序列号、固定帧率、冷启动抽帧、采集 ROI 与位移条带。 -->
         <section class="editor-group">
           <header class="editor-group-head">
             <div class="editor-group-title">
@@ -721,6 +776,52 @@ onActivated(() => {
                 >
                   <template #suffix>FPS</template>
                 </ElInput>
+              </ElFormItem>
+            </div>
+
+            <div class="editor-pair-row is-equal">
+              <ElFormItem
+                label="冷启动时间"
+                for="machine-cold_start_duration_ms"
+                required
+                :error="errorField === 'cold_start_duration_ms' ? formError : ''"
+              >
+                <ElInput
+                  id="machine-cold_start_duration_ms"
+                  class="tnum-input"
+                  :model-value="String(draft.cold_start_duration_ms ?? '')"
+                  type="number"
+                  step="1"
+                  :min="0"
+                  required
+                  aria-label="冷启动时间"
+                  :aria-invalid="errorField === 'cold_start_duration_ms'"
+                  @update:model-value="
+                    draft.cold_start_duration_ms = $event === '' ? null : Number($event)
+                  "
+                >
+                  <template #suffix>ms</template>
+                </ElInput>
+              </ElFormItem>
+              <ElFormItem
+                label="冷启动抽帧间隔"
+                for="machine-cold_start_interval_ms"
+                required
+                :error="errorField === 'cold_start_interval_ms' ? formError : ''"
+              >
+                <ElSelect
+                  id="machine-cold_start_interval_ms"
+                  v-model="draft.cold_start_interval_ms"
+                  aria-label="冷启动抽帧间隔"
+                  :aria-invalid="errorField === 'cold_start_interval_ms'"
+                >
+                  <ElOption
+                    v-for="option in coldStartIntervalOptions"
+                    :key="option.value"
+                    :label="option.label"
+                    :value="option.value"
+                  />
+                </ElSelect>
               </ElFormItem>
             </div>
 
@@ -1059,6 +1160,10 @@ onActivated(() => {
   grid-template-columns: minmax(0, 1fr) 172px;
   gap: 12px;
   align-items: start;
+}
+
+.machine-editor-form .editor-pair-row:where(.is-equal) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .machine-editor-form .editor-exposure-row {

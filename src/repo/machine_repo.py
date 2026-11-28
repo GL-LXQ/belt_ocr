@@ -8,6 +8,8 @@ from pathlib import Path
 from src.capture_fps import validate_capture_fps
 from src.config_util import (
     DEFAULT_CAMERA_REGION,
+    DEFAULT_COLD_START_DURATION_MS,
+    DEFAULT_COLD_START_INTERVAL_MS,
     DEFAULT_FREQUENCY_EXPOSURE,
     DEFAULT_FREQUENCY_REGION,
     DEFAULT_MOTION_BAND,
@@ -26,6 +28,14 @@ MACHINE_CONFIGURATION_COLUMNS = {
     "roi_width": "INTEGER NOT NULL DEFAULT 1280 CHECK (roi_width > 0)",
     "roi_height": "INTEGER NOT NULL DEFAULT 192 CHECK (roi_height > 0)",
     "capture_fps": "REAL CHECK (capture_fps > 0)",
+    "cold_start_duration_ms": (
+        f"INTEGER NOT NULL DEFAULT {DEFAULT_COLD_START_DURATION_MS} "
+        "CHECK (typeof(cold_start_duration_ms) = 'integer' AND cold_start_duration_ms >= 0)"
+    ),
+    "cold_start_interval_ms": (
+        f"INTEGER NOT NULL DEFAULT {DEFAULT_COLD_START_INTERVAL_MS} "
+        "CHECK (typeof(cold_start_interval_ms) = 'integer' AND cold_start_interval_ms > 0)"
+    ),
 }
 
 
@@ -79,6 +89,8 @@ class MachineRepo:
         camera_region: tuple[int, int, int, int] = DEFAULT_CAMERA_REGION,
         motion_band: tuple[int, int] = DEFAULT_MOTION_BAND,
         capture_fps: float | None = None,
+        cold_start_duration_ms: int = DEFAULT_COLD_START_DURATION_MS,
+        cold_start_interval_ms: int = DEFAULT_COLD_START_INTERVAL_MS,
         frequency_region: tuple[int, int, int, int] = DEFAULT_FREQUENCY_REGION,
         frequency_exposure: float = DEFAULT_FREQUENCY_EXPOSURE,
     ) -> int:
@@ -93,6 +105,8 @@ class MachineRepo:
             camera_region: 已校验的本机 X、Y、宽、高。
             motion_band: 本机位移条带的传感器起始行和结束行。
             capture_fps: 已校验的固定帧率；省略时保存为空。
+            cold_start_duration_ms: 冷启动抽帧时间窗，毫秒。
+            cold_start_interval_ms: 冷启动抽帧间隔，毫秒。
             frequency_region: 已校验的频率相机 ROI。
             frequency_exposure: 已校验的频率相机手动曝光值。
 
@@ -109,8 +123,9 @@ class MachineRepo:
                 "INSERT INTO machine "
                 "(machine_name, camera_serial, frequency_meter_serial, enabled, remark, "
                 "roi_x, roi_y, roi_width, roi_height, motion_roi_top, motion_roi_bottom, capture_fps, "
+                "cold_start_duration_ms, cold_start_interval_ms, "
                 "frequency_roi_x, frequency_roi_y, frequency_roi_width, frequency_roi_height, frequency_exposure) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     machine_name,
                     camera_serial,
@@ -120,6 +135,8 @@ class MachineRepo:
                     *camera_region,
                     *motion_band,
                     capture_fps,
+                    cold_start_duration_ms,
+                    cold_start_interval_ms,
                     *frequency_region,
                     frequency_exposure,
                 ),
@@ -204,7 +221,7 @@ class MachineRepo:
             rows = connection.execute(
                 "SELECT id, machine_name, camera_serial, frequency_meter_serial, "
                 "enabled, created_at, updated_at, remark, roi_x, roi_y, roi_width, roi_height, capture_fps, "
-                "motion_roi_top, motion_roi_bottom, "
+                "motion_roi_top, motion_roi_bottom, cold_start_duration_ms, cold_start_interval_ms, "
                 "frequency_roi_x, frequency_roi_y, frequency_roi_width, frequency_roi_height, frequency_exposure "
                 "FROM machine "
                 "WHERE is_deleted = 0 ORDER BY id"
@@ -292,6 +309,8 @@ class MachineRepo:
         camera_region: tuple[int, int, int, int] | None = None,
         motion_band: tuple[int, int] | None = None,
         capture_fps: float | None = None,
+        cold_start_duration_ms: int | None = None,
+        cold_start_interval_ms: int | None = None,
         frequency_settings: dict[str, int | float] | None = None,
     ) -> int:
         """按编号更新机器信息并返回受影响行数。
@@ -306,6 +325,8 @@ class MachineRepo:
             camera_region: 本机区域；未提交时保留数据库中的区域。
             motion_band: 提交的本机位移条带。
             capture_fps: 单机固定帧率；未提交时保留该机器已有值。
+            cold_start_duration_ms: 冷启动时间窗；未提交时保留原值。
+            cold_start_interval_ms: 冷启动抽帧间隔；未提交时保留原值。
             frequency_settings: 提交且已校验的频率相机字段。
 
         Returns:
@@ -328,6 +349,14 @@ class MachineRepo:
         if capture_fps is not None:
             assignments += ", capture_fps = ?"
             values += (capture_fps,)
+
+        # 各冷启动字段按提交情况独立更新。
+        if cold_start_duration_ms is not None:
+            assignments += ", cold_start_duration_ms = ?"
+            values += (cold_start_duration_ms,)
+        if cold_start_interval_ms is not None:
+            assignments += ", cold_start_interval_ms = ?"
+            values += (cold_start_interval_ms,)
 
         # 只更新本次提交的频率相机字段。
         if frequency_settings:

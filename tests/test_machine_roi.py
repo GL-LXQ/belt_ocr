@@ -91,6 +91,9 @@ def test_migration_preserves_old_fields_schedules_indexes_and_is_idempotent(lega
         assert [row[:9] for row in rows] == original_rows
         assert [row[9:13] for row in rows] == [DEFAULT_CAMERA_REGION] * 3
         assert [row[13] for row in rows] == [20.0, None, None]
+        assert connection.execute(
+            "SELECT cold_start_duration_ms, cold_start_interval_ms FROM machine ORDER BY id"
+        ).fetchall() == [(1500, 50)] * 3
         assert connection.execute("SELECT * FROM machine_frame_rate_schedule").fetchall() == schedules
         for index in indexes:
             preserved_index = connection.execute(
@@ -352,7 +355,7 @@ def test_concurrent_initialization_adds_columns_once(legacy_database):
         for future in futures:
             future.result()
     with closing(sqlite3.connect(legacy_database)) as connection:
-        assert len(connection.execute("PRAGMA table_info(machine)").fetchall()) == 21
+        assert len(connection.execute("PRAGMA table_info(machine)").fetchall()) == 23
 
 
 def test_initialization_retries_wal_lock_with_a_new_connection(legacy_database, monkeypatch):
@@ -375,7 +378,7 @@ def test_initialization_retries_wal_lock_with_a_new_connection(legacy_database, 
     initialize_database_schema(legacy_database)
     assert len(connections) == 2
     with closing(original_connect(legacy_database)) as connection:
-        assert len(connection.execute("PRAGMA table_info(machine)").fetchall()) == 21
+        assert len(connection.execute("PRAGMA table_info(machine)").fetchall()) == 23
 
 
 def test_initialization_does_not_retry_non_lock_errors(legacy_database, monkeypatch):

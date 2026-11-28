@@ -30,6 +30,8 @@ const DialogHarness = defineComponent({
 const mountedPages: VueWrapper[] = []
 const machine: Machine = {
   capture_fps: 10,
+  cold_start_duration_ms: 1500,
+  cold_start_interval_ms: 50,
   frequency_roi_x: 0,
   frequency_roi_y: 0,
   frequency_roi_width: 640,
@@ -237,6 +239,8 @@ describe('保存后的读取生命周期', () => {
       if (options?.method === 'POST') return save.promise
       if (path === '/machines/defaults')
         return {
+          cold_start_duration_ms: 1500,
+          cold_start_interval_ms: 50,
           roi_x: 0,
           roi_y: 436,
           roi_width: 1280,
