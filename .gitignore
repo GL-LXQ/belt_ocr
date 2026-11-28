@@ -61,3 +61,6 @@ node_modules/
 
 # macOS Finder 目录缓存文件
 .DS_Store
+
+# 本地 Agent 规则文件
+/AGENTS.md
