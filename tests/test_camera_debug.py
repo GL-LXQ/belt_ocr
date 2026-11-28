@@ -277,6 +277,74 @@ async def test_camera_api_preview_metrics_and_lossless_capture(camera_api):
 
 
 @pytest.mark.asyncio
+async def test_preview_jpeg_with_equal_frame_timestamps(camera_api, monkeypatch):
+    api = camera_api
+    monkeypatch.setattr(debug, "time", SimpleNamespace(monotonic=lambda: 10.0, time_ns=time.time_ns))
+    assert (await api.client.put(api.path, json=api.settings)).is_success
+    preview = api.host.camera_debug.preview
+    async with asyncio.timeout(2):
+        while len(preview.frame_times) < 2:
+            await asyncio.sleep(0.01)
+    response = await api.client.post(api.path + "/frame")
+    assert response.is_success and response.headers["content-type"] == "image/jpeg"
+    assert json.loads(response.headers["X-Camera-State"])["fps"] == 0
+    assert cv2.imdecode(np.frombuffer(response.content, np.uint8), cv2.IMREAD_COLOR).shape == (1080, 1920, 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("applying_intermediate", [False, True])
+async def test_exposure_versions_gate_save_and_burst_after_aba(camera_api, monkeypatch, applying_intermediate):
+    api = camera_api
+    assert (await api.client.put(api.path, json=api.settings)).is_success
+    reading = threading.Event()
+    resume = threading.Event()
+    original_read = uvc.UvcCapture.read
+
+    def paused_read(capture):
+        if not applying_intermediate or capture.exposure == -9:
+            reading.set()
+            assert resume.wait(3)
+        return original_read(capture)
+
+    monkeypatch.setattr(uvc.UvcCapture, "read", paused_read)
+    set_exposure = Mock(wraps=uvc.UvcCapture.set_exposure)
+    monkeypatch.setattr(uvc.UvcCapture, "set_exposure", lambda capture, value: set_exposure(capture, value))
+    try:
+        if not applying_intermediate:
+            assert await asyncio.to_thread(reading.wait, 2)
+        for target, version in [(-9, 1), (-6, 2)]:
+            response = await api.client.put(api.path + "/exposure", json={"exposure": target})
+            assert response.json()["data"] == version
+            if applying_intermediate and version == 1:
+                assert await asyncio.to_thread(reading.wait, 2)
+            response = await api.client.put(api.path + "/machine-exposure", json={"exposure": target})
+            assert response.status_code == 409 and "回读" in response.json()["message"]
+            assert (await api.client.post(api.path + "/burst", json={})).status_code == 409
+        state = json.loads((await api.client.post(api.path + "/frame")).headers["X-Camera-State"])
+        assert (state["exposure"], state["exposure_version"], state["target_exposure_version"]) == (-6, 0, 2)
+    finally:
+        resume.set()
+    await wait_exposure_version(api, 2)
+    attempted = [call.args[1] for call in set_exposure.call_args_list]
+    assert attempted == ([-9, -6] if applying_intermediate else [-6])
+    for version, code in [(0, 409), (2, 200)]:
+        body = {"exposure": -6, "exposure_version": version}
+        response = await api.client.put(api.path + "/machine-exposure", json=body)
+        assert response.status_code == code
+    assert (await api.client.post(api.path + "/burst", json={})).is_success
+
+
+async def wait_exposure_version(api, version):
+    async with asyncio.timeout(2):
+        while True:
+            response = await api.client.post(api.path + "/frame")
+            state = json.loads(response.headers["X-Camera-State"])
+            if state["exposure_version"] == version:
+                return state
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
 async def test_debug_exposure_clamp_keeps_frames_on_adjustment_and_reopen(camera_api):
     client, path = camera_api.client, camera_api.path
     await client.put(path, json=camera_api.settings)
@@ -294,6 +362,8 @@ async def test_debug_exposure_clamp_keeps_frames_on_adjustment_and_reopen(camera
 
     # 检查页面能看到相机实际使用的 -11。
     assert state["readback"] == -11 and "-11" in state["exposure_warning"]
+    saved = await client.put(path + "/machine-exposure", json={"exposure": -14, "exposure_version": 1})
+    assert saved.json()["data"]["exposure"] == -14
     assert camera_api.source.opened == 1 and camera_api.source.released == 0
 
     # 用超出范围的曝光重新打开相机，仍应读得到图。
@@ -535,6 +605,39 @@ async def test_heartbeat_keeps_burst_running_without_preview_frames(camera_api, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_fails", [False, True])
+async def test_disconnected_burst_preserves_failure(camera_api, monkeypatch, caplog, metadata_fails):
+    api = camera_api
+    assert (await api.client.put(api.path, json=api.settings)).is_success
+    batch = (await api.client.post(api.path + "/burst", json={"roi": [0, 0, 16, 16]})).json()["data"]
+    directory = Path(batch["directory"])
+    async with asyncio.timeout(2):
+        while not list(directory.glob("*.png")):
+            await asyncio.sleep(0.01)
+    if metadata_fails:
+        replace = Path.replace
+
+        def reject_metadata(path, target):
+            if target == directory / "parameters.json":
+                raise OSError("模拟参数文件写盘失败")
+            return replace(path, target)
+
+        monkeypatch.setattr(Path, "replace", reject_metadata)
+    monkeypatch.setattr(uvc.UvcCapture, "read", lambda self: (False, None))
+    preview = api.host.camera_debug.preview
+    await asyncio.to_thread(preview.worker.join, 2)
+    assert not preview.worker.is_alive()
+    status = preview.burst.get_status()
+    assert not status["active"] and "摄像头已断开" in status["error"]
+    if metadata_fails:
+        assert "模拟参数文件写盘失败" in status["error"] and status["error"] in caplog.text
+    else:
+        parameters = json.loads((directory / "parameters.json").read_text())
+        assert parameters["error"] == status["error"]
+        assert parameters["frame_count"] == len(list(directory.glob("*.png"))) > 0
+
+
+@pytest.mark.asyncio
 async def test_disk_failure_keeps_completed_pngs_and_records_reason(camera_api, monkeypatch):
     """磁盘写满后仍应保留已经写好的图片。"""
     client, path = camera_api.client, camera_api.path
@@ -673,7 +776,10 @@ async def test_save_machine_exposure_updates_only_bound_machine_and_keeps_previe
     assert catalog["devices"][1]["frequency_exposure"] is None
 
     assert (await client.put(path, json=camera_api.settings)).status_code == 200
-    response = await client.put(path + "/machine-exposure", json={"exposure": -9})
+    assert (await client.put(path + "/machine-exposure", json={"exposure": -9})).status_code == 409
+    version = (await client.put(path + "/exposure", json={"exposure": -9})).json()["data"]
+    await wait_exposure_version(camera_api, version)
+    response = await client.put(path + "/machine-exposure", json={"exposure": -9, "exposure_version": version})
     assert response.status_code == 200
     assert response.json()["data"] == {
         "machine_id": before_machine["id"],
@@ -710,6 +816,6 @@ async def test_save_machine_exposure_updates_only_bound_machine_and_keeps_previe
     await client.delete(path + "/burst")
 
     assert (await client.put(path, json={**camera_api.settings, "binding": "usb:two"})).status_code == 200
-    unbound = await client.put(path + "/machine-exposure", json={"exposure": -8})
+    unbound = await client.put(path + "/machine-exposure", json={"exposure": camera_api.settings["exposure"]})
     assert unbound.status_code == 404
     assert "未绑定" in unbound.json()["message"]

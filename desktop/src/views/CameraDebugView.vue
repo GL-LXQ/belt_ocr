@@ -51,6 +51,8 @@ const catalog = ref<CameraCatalog>()
 const selected = ref('')
 const sizeIndex = ref(0)
 const exposure = ref(-6)
+const exposureDraft = ref<string | null>(null)
+const exposureVersion = ref<number | null>(0)
 
 // 保存已经确定的选框和特写缩放模式。
 const roi = ref<CameraRegion | null>(null)
@@ -147,9 +149,19 @@ const writeExposureLabel = computed(() =>
     : '写入机台曝光',
 )
 
+const exposureConfirmed = computed(
+  () =>
+    metrics.value !== null &&
+    metrics.value.exposure === exposure.value &&
+    metrics.value.exposure_version === exposureVersion.value &&
+    metrics.value.target_exposure_version === exposureVersion.value,
+)
+
 const writeExposureDisabledReason = computed(() => {
   if (!selectedDevice.value?.machine_name) return '当前摄像头尚未绑定机台，请先在机器管理完成绑定'
   if (!image.value) return '请先开始预览确认画面亮度后再写入'
+  if (exposureDraft.value !== null) return '请先提交正在编辑的曝光档位'
+  if (!exposureConfirmed.value) return '正在应用曝光，请等待回读更新'
   if (locked.value) return '连拍或命令执行中，暂不可写入'
   return ''
 })
@@ -278,6 +290,8 @@ function resetDisplay() {
 
   // 移除上一次预览留下的读数和选框。
   metrics.value = null
+  exposureDraft.value = null
+  exposureVersion.value = 0
   burst.value = null
   selectRegion(null)
 }
@@ -345,6 +359,18 @@ async function pollFrame(key: string, signal: AbortSignal) {
     // 显示与这张图同时返回的尺寸和读数。
     size.value = [frame.state.width, frame.state.height]
     metrics.value = frame.state
+    // 请求丢失时用后续请求取得的已应用版本重新同步，跳过在途旧帧和待应用的档位。
+    const applied = frame.state.exposure_version
+    if (
+      revision === controlsVersion &&
+      !busy.value &&
+      applied === frame.state.target_exposure_version &&
+      (exposureVersion.value === null || applied > exposureVersion.value)
+    ) {
+      exposure.value = frame.state.exposure
+      exposureVersion.value = applied
+      exposureConfirmVisible.value = false
+    }
 
     // 请求发出后若点过连拍按钮，保留按钮带回的较新进度。
     if (revision === controlsVersion) burst.value = frame.state.burst
@@ -498,10 +524,11 @@ async function runCommand(action: 'snapshot' | 'start' | 'stop' | 'exposure') {
       }
     } else if (action === 'exposure') {
       // 把输入框里的曝光值交给读图线程。
-      await api(path + '/exposure', {
+      const version = await api<number>(path + '/exposure', {
         method: 'PUT',
         body: JSON.stringify({ exposure: exposure.value }),
       })
+      if (owner.value === key) exposureVersion.value = version
     } else {
       // 开始连拍时带上选框，停止时只需要预览编号。
       const result = await api<BurstState>(
@@ -515,7 +542,10 @@ async function runCommand(action: 'snapshot' | 'start' | 'stop' | 'exposure') {
       if (owner.value === key) burst.value = result
     }
   } catch (reason) {
-    if (owner.value === key) error.value = errorText(reason)
+    if (owner.value === key) {
+      if (action === 'exposure') exposureVersion.value = null
+      error.value = errorText(reason)
+    }
   } finally {
     // 只为本次预览恢复按钮。
     if (owner.value === key) {
@@ -525,28 +555,17 @@ async function runCommand(action: 'snapshot' | 'start' | 'stop' | 'exposure') {
   }
 }
 
-/** 提交曝光输入框里的整数。 */
-function editExposure(event: Event) {
-  const input = event.target as HTMLInputElement
-  const value = input.valueAsNumber
-
-  // 相机接口只接受有符号 32 位整数。
-  if (Number.isInteger(value) && value >= -2147483648 && value <= 2147483647) {
-    exposure.value = value
-    if (owner.value) void runCommand('exposure')
-  } else {
-    // 输入无效时，把框内文字还原成上次的值。
-    input.value = String(exposure.value)
+/** 提交编辑中的档位。步进直接从草稿增减，一次交互只发送最终值。 */
+function commitExposure(delta = 0) {
+  if (locked.value || (delta === 0 && exposureDraft.value === null)) return
+  const draft = exposureDraft.value ?? String(exposure.value)
+  exposureDraft.value = null
+  const value = Number(draft)
+  if (!/^[+-]?\d+$/.test(draft) || value < -2147483648 || value > 2147483647) {
     error.value = '请输入有效的整数曝光步进。'
+    return
   }
-}
-
-/** 点击步进按钮按单步增减曝光并立即应用。 */
-function stepExposure(delta: number) {
-  if (locked.value) return
-  const next = exposure.value + delta
-  if (next < -2147483648 || next > 2147483647) return
-  exposure.value = next
+  exposure.value = Math.max(-2147483648, Math.min(2147483647, value + delta))
   error.value = ''
   if (owner.value) void runCommand('exposure')
 }
@@ -638,7 +657,7 @@ function openWriteExposureDialog() {
 async function confirmWriteExposure() {
   const key = owner.value
   const targetExposure = exposure.value
-  if (!key || savingExposure.value || busy.value) return
+  if (!key || writeExposureDisabledReason.value) return
 
   savingExposure.value = true
   busy.value = true
@@ -649,7 +668,7 @@ async function confirmWriteExposure() {
       `/camera-debug/sessions/${key}/machine-exposure`,
       {
         method: 'PUT',
-        body: JSON.stringify({ exposure: targetExposure }),
+        body: JSON.stringify({ exposure: targetExposure, exposure_version: exposureVersion.value }),
       },
     )
     if (owner.value !== key) return
@@ -1484,25 +1503,32 @@ onBeforeUnmount(() => {
                 class="stepper-btn"
                 aria-label="降低曝光"
                 :disabled="locked"
-                @click="stepExposure(-1)"
+                @pointerdown.prevent
+                @click="commitExposure(-1)"
               >
                 <ElIcon :size="14"><Minus /></ElIcon>
               </button>
               <input
-                type="number"
-                step="1"
+                type="text"
+                inputmode="numeric"
                 class="exposure-input tnum"
                 aria-label="手动曝光步进"
-                :value="exposure"
+                :value="exposureDraft ?? exposure"
                 :disabled="locked"
-                @change="editExposure"
+                @input="exposureDraft = ($event.target as HTMLInputElement).value"
+                @change="commitExposure()"
+                @blur="commitExposure()"
+                @keydown.enter.prevent="commitExposure()"
+                @keydown.up.prevent="commitExposure(1)"
+                @keydown.down.prevent="commitExposure(-1)"
               />
               <button
                 type="button"
                 class="stepper-btn"
                 aria-label="提高曝光"
                 :disabled="locked"
-                @click="stepExposure(1)"
+                @pointerdown.prevent
+                @click="commitExposure(1)"
               >
                 <ElIcon :size="14"><Plus /></ElIcon>
               </button>
@@ -1829,9 +1855,11 @@ onBeforeUnmount(() => {
           </template>
           <dt>新曝光</dt>
           <dd class="roi-confirm-new tnum">{{ exposure }}</dd>
+          <dt>驱动回读</dt>
+          <dd>{{ exposureConfirmed ? (metrics?.readback ?? '未读回') : '等待回读更新' }}</dd>
         </dl>
         <ElAlert
-          v-if="metrics?.exposure_warning"
+          v-if="exposureConfirmed && metrics?.exposure_warning"
           type="warning"
           show-icon
           :closable="false"
@@ -1850,7 +1878,7 @@ onBeforeUnmount(() => {
         <ElButton
           type="primary"
           :loading="savingExposure"
-          :disabled="savingExposure || !owner"
+          :disabled="Boolean(writeExposureDisabledReason)"
           @click="confirmWriteExposure"
         >
           确认写入
@@ -2164,13 +2192,6 @@ onBeforeUnmount(() => {
   font-size: 14px;
   font-weight: 600;
   color: var(--el-text-color-primary);
-}
-
-/* 隐藏曝光框默认原生上下微调箭头，由两侧大步进按钮承接。 */
-.exposure-input::-webkit-inner-spin-button,
-.exposure-input::-webkit-outer-spin-button {
-  -webkit-appearance: none;
-  margin: 0;
 }
 
 /* ROI 内嵌像素放大特写与 4 格坐标输入。 */

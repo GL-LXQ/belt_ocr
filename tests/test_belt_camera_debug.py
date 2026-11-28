@@ -3,6 +3,7 @@
 import asyncio
 import json
 from pathlib import Path
+from dataclasses import replace
 import threading
 import time
 from types import SimpleNamespace
@@ -237,7 +238,8 @@ async def test_belt_catalog_and_open_block_monitoring_before_sdk_initialize(debu
 async def test_belt_catalog_respects_file_lock_and_reuses_active_sdk(debug_api):
     api = debug_api
     with api.create_lock():
-        assert (await api.client.get(CATALOG_PATH)).status_code == 409
+        occupied = await api.client.get(CATALOG_PATH)
+        assert occupied.status_code == 409 and "其他监测实例" in occupied.json()["message"]
         assert (await api.client.put(api.session, json={"serial": "CAM1"})).status_code == 409
     assert api.source.events == []
 
@@ -446,6 +448,9 @@ async def test_switching_camera_kind_releases_old_preview_and_rejects_during_bur
     uvc_body = {"binding": "UVC1", "size": [640, 480], "exposure": -6}
     read_data(await api.client.put(uvc_session, json=uvc_body))
     read_data(await api.client.post(uvc_session + "/burst", json={}))
+    occupied = await api.client.get(CATALOG_PATH)
+    assert occupied.status_code == 409 and "频率相机调试预览" in occupied.json()["message"]
+    assert (await api.client.get(uvc_session + "/status")).json()["data"]["active"]
     assert (await api.client.put(api.session, json={"serial": "CAM1"})).status_code == 409
     assert api.source.events == ["open uvc"]
     read_data(await api.client.delete(uvc_session + "/burst"))
@@ -459,6 +464,46 @@ async def test_switching_camera_kind_releases_old_preview_and_rejects_during_bur
     assert api.source.events[-3:] == ["stop grab", "finalize", "open uvc"]
     read_data(await api.client.delete(api.session))
     assert (await api.client.get(uvc_session + "/status")).is_success
+
+
+@pytest.mark.asyncio
+async def test_catalog_joins_stopped_frequency_preview_before_enumerating(debug_api, monkeypatch):
+    api = debug_api
+    release = threading.Event()
+    closing = threading.Event()
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    ended = threading.Event()
+
+    def release_uvc():
+        assert release.wait(3)
+        api.source.events.append("released uvc")
+
+    def read_uvc():
+        return not ended.wait(0.005), frame
+
+    camera = SimpleNamespace(readback=-6, exposure_warning="", read=read_uvc, release=release_uvc)
+    monkeypatch.setattr(frequency_camera, "open_bound_camera", lambda *args, **kwargs: camera)
+    session = "/api/v1/camera-debug/sessions/" + str(uuid4())
+    read_data(await api.client.put(session, json={"binding": "UVC1", "size": [640, 480], "exposure": -6}))
+    preview = api.host.camera_debug.preview
+    close_preview = api.host.camera_debug.close_preview
+
+    def wait_release(*args):
+        closing.set()
+        return close_preview(*args)
+
+    monkeypatch.setattr(api.host.camera_debug, "close_preview", wait_release)
+    ended.set()
+    try:
+        await wait_until(preview.stopped.is_set)
+        catalog = asyncio.create_task(api.client.get(CATALOG_PATH))
+        await wait_until(closing.is_set)
+        assert not catalog.done() and api.source.events == []
+    finally:
+        release.set()
+    read_data(await catalog)
+    assert api.host.camera_debug.preview is None
+    assert api.source.events == ["released uvc", "initialize", "enumerate", "finalize"]
 
 
 @pytest.mark.asyncio
@@ -528,6 +573,179 @@ async def test_saving_only_belt_fps_preserves_preview_band_and_saved_geometry_wa
     read_data(await api.client.put(api.session + "/machine-roi", json=geometry))
     status = read_data(await api.client.get(api.session + "/status"))
     assert status["motion_band"] == list(TESTED_BAND) and status["saved_roi_warning"] == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_frames", [False, True], ids=["no-data", "bad-frames"])
+async def test_missing_valid_frames_end_preview_and_burst(debug_api, monkeypatch, bad_frames):
+    api = debug_api
+    monkeypatch.setattr(belt_camera, "MIN_FRAME_WAIT", 0.15)
+    read_data(await api.client.put(api.session, json={"serial": "CAM1"}))
+    burst = read_data(await api.client.post(api.session + "/burst", json={}))
+    directory = Path(burst["directory"])
+    await wait_until(lambda: bool(list(directory.glob("*.png"))))
+    camera = api.source.camera
+
+    def drop_frame(stopped, timeout_ms):
+        stopped.wait(0.005)
+        if bad_frames:
+            camera.abnormal_image_count += 1
+        return None
+
+    monkeypatch.setattr(camera, "read_frame", drop_frame)
+    await wait_until(lambda: not api.debug.preview.worker.is_alive())
+    parameters = json.loads((directory / "parameters.json").read_text())
+    assert "未输出有效帧" in parameters["error"]
+    assert parameters["frame_count"] > 0
+    for endpoint in ["/frame", "/snapshot"]:
+        response = await api.client.post(api.session + endpoint, json={})
+        assert response.status_code == 409 and "未输出有效帧" in response.json()["message"]
+    assert not list(api.debug.directory.glob("*.png"))
+    with api.create_lock():
+        assert api.source.events[-1] == "finalize"
+
+
+@pytest.mark.asyncio
+async def test_roi_restart_without_first_frame_restores_previous_stream(debug_api, monkeypatch):
+    api = debug_api
+    monkeypatch.setattr(belt_camera, "MIN_FRAME_WAIT", 0.12)
+    read_data(await api.client.put(api.session, json={"serial": "CAM1"}))
+    camera = api.source.camera
+    original_read = camera.read_frame
+
+    def read_full_frame(stopped, timeout_ms):
+        if camera.region[2:] == FULL_SIZE:
+            return original_read(stopped, timeout_ms)
+        stopped.wait(0.005)
+        return None
+
+    monkeypatch.setattr(camera, "read_frame", read_full_frame)
+    body = {"mode": "roi", "roi": TESTED_ROI, "motion_band": TESTED_BAND, "target_fps": 160}
+    response = await api.client.put(api.session + "/mode", json=body)
+    assert response.status_code == 409 and "首帧" in response.json()["message"]
+    frame = await api.client.post(api.session + "/frame")
+    assert frame.is_success and json.loads(frame.headers["X-Camera-State"])["mode"] == "full"
+    assert camera.region[2:] == FULL_SIZE and camera.grabbing
+
+
+@pytest.mark.asyncio
+async def test_optics_restart_without_first_frame_ends_preview(debug_api, monkeypatch):
+    api = debug_api
+    monkeypatch.setattr(belt_camera, "MIN_FRAME_WAIT", 0.12)
+    read_data(await api.client.put(api.session, json={"serial": "CAM1"}))
+    camera = api.source.camera
+    original_read = camera.read_frame
+
+    def read_until_restart(stopped, timeout_ms):
+        if camera.strobe:
+            return original_read(stopped, timeout_ms)
+        stopped.wait(0.005)
+        return None
+
+    monkeypatch.setattr(camera, "read_frame", read_until_restart)
+    response = await api.client.put(api.session + "/optics", json={"strobe_enabled": False, "gain_db": 4})
+    assert response.status_code == 409 and "首帧" in response.json()["message"]
+    await wait_until(lambda: not api.debug.preview.worker.is_alive())
+    assert camera.gain == 4 and (await api.client.get(api.session + "/status")).status_code == 409
+    with api.create_lock():
+        assert api.source.events[-1] == "finalize"
+
+
+@pytest.mark.parametrize(("exposure", "target", "resulting", "expected"), [
+    (80, 0.2, 10, 15), (80, 10, 0.2, 15), (4_000_000, None, None, 12),
+    (80, None, None, 3), (80, 0, float("nan"), 3),
+])
+def test_frame_wait_uses_slowest_valid_period(exposure, target, resulting, expected):
+    assert belt_camera.frame_wait_seconds(exposure, target, resulting) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting", ["fps", "optics", "unreadable_exposure"])
+async def test_slow_valid_frames_survive_restart_and_streaming(debug_api, monkeypatch, setting):
+    api = debug_api
+    origin = time.monotonic()
+    clock = SimpleNamespace(monotonic=lambda: (time.monotonic() - origin) * 25)
+    monkeypatch.setattr(belt_camera, "time", clock)
+    read_frame = FakeCamera.read_frame
+
+    def clocked_frame(camera, stopped, timeout_ms):
+        frame = read_frame(camera, stopped, timeout_ms)
+        if frame is not None:
+            return replace(frame, received_monotonic=clock.monotonic())
+        return None
+
+    monkeypatch.setattr(FakeCamera, "read_frame", clocked_frame)
+    read_data(await api.client.put(api.session, json={"serial": "CAM1"}))
+    camera = api.source.camera
+    original_read = camera.read_frame
+    start_grabbing = camera.start_grabbing
+    next_frame = 0
+
+    def slow_start():
+        nonlocal next_frame
+        start_grabbing()
+        next_frame = clock.monotonic() + 5
+
+    def slow_read(stopped, timeout_ms):
+        nonlocal next_frame
+        if clock.monotonic() < next_frame:
+            stopped.wait(0.002)
+            return None
+        frame = original_read(stopped, timeout_ms)
+        if frame is not None:
+            next_frame = clock.monotonic() + 5
+        return frame
+
+    monkeypatch.setattr(camera, "start_grabbing", slow_start)
+    monkeypatch.setattr(camera, "read_frame", slow_read)
+    if setting == "fps":
+        read_data(await api.client.put(api.session + "/fps", json={"target_fps": 0.2}))
+    else:
+        if setting == "unreadable_exposure":
+            read_parameter = camera.read_float_parameter
+
+            def unreadable_exposure(parameter):
+                if parameter == "ExposureTime":
+                    raise CameraParameterError("节点不可读", "读取参数", parameter, "当前值", 0x80000106)
+                return read_parameter(parameter)
+
+            monkeypatch.setattr(camera, "read_float_parameter", unreadable_exposure)
+        optics = {"exposure_us": 5_000_000, "strobe_enabled": False}
+        read_data(await api.client.put(api.session + "/optics", json=optics))
+    first = camera.frames
+    await wait_until(lambda: camera.frames > first)
+    assert (await api.client.get(api.session + "/status")).is_success
+
+
+@pytest.mark.asyncio
+async def test_sdk_enumeration_time_is_excluded_from_frame_timeout(debug_api, monkeypatch):
+    api = debug_api
+    elapsed = 0
+    monkeypatch.setattr(belt_camera, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + elapsed))
+    monkeypatch.setattr(belt_camera, "MIN_FRAME_WAIT", 0.2)
+    read_data(await api.client.put(api.session, json={"serial": "CAM1"}))
+    preview = api.debug.preview
+    enumerate_devices = preview.sdk.enumerate_devices
+    polled = threading.Event()
+
+    def long_enumeration():
+        nonlocal elapsed
+        elapsed += 20
+        return enumerate_devices()
+
+    def missing_frame(stopped, timeout_ms):
+        stopped.wait(0.005)
+        if elapsed:
+            polled.set()
+        return None
+
+    monkeypatch.setattr(preview.camera, "read_frame", missing_frame)
+    monkeypatch.setattr(preview.sdk, "enumerate_devices", long_enumeration)
+    read_data(await api.client.get(CATALOG_PATH))
+    await wait_until(polled.is_set)
+    assert (await api.client.get(api.session + "/status")).is_success
+    await wait_until(lambda: not preview.worker.is_alive())
+    assert "未输出有效帧" in preview.error
 
 
 @pytest.mark.asyncio

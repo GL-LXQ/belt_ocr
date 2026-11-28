@@ -48,6 +48,8 @@ export interface FrameState {
   height: number
   fps: number
   exposure: number
+  exposure_version: number
+  target_exposure_version: number
   readback: number | null
   exposure_warning: string
   burst: BurstState | null

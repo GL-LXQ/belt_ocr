@@ -136,6 +136,11 @@ def create_belt_camera_debug_router() -> APIRouter:
             # SDK 初始化和反初始化都必须避开正式监测的整个生命周期。
             if host.is_active or host.closing:
                 raise ConflictError("监测运行中，请先停止监测")
+            frequency_preview = host.camera_debug.preview
+            if frequency_preview is not None:
+                if not frequency_preview.stopped.is_set():
+                    raise ConflictError("频率相机调试预览正在占用设备，请先关闭后再刷新皮带相机列表。")
+                await run_blocking_operation(host.camera_debug.close_preview)
             devices = await run_belt_operation(host.belt_camera_debug.list_devices)
             machines = await run_blocking_operation(state.machine_service.list_machines)
             bindings = {machine["camera_serial"]: machine for machine in machines["machines"]}

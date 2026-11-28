@@ -31,6 +31,12 @@ class ExposureInput(BaseModel):
     exposure: Exposure
 
 
+class MachineExposureInput(ExposureInput):
+    """机台目标档位，以及页面确认时看到的回读版本。"""
+
+    exposure_version: Annotated[int, Field(strict=True, ge=0)] | None = None
+
+
 class PreviewInput(ExposureInput):
     """开始预览时选中的相机、分辨率和曝光。"""
 
@@ -260,7 +266,7 @@ def create_camera_debug_router() -> APIRouter:
             body: 要设置的整数曝光值。
 
         Returns:
-            表示已收到设置。驱动实际使用的曝光值会随预览图返回。
+            返回本次目标版本号。驱动回读与已应用的版本号随预览图返回。
         """
         return await run_preview_command(request, owner, DebugPreview.set_exposure, body.exposure)
 
@@ -352,7 +358,7 @@ def create_camera_debug_router() -> APIRouter:
             return make_response(Result.ok(saved))
 
     @router.put("/sessions/{owner}/machine-exposure", response_model=ApiResult[JsonValue])
-    async def save_machine_exposure(request: Request, owner: UUID, body: ExposureInput):
+    async def save_machine_exposure(request: Request, owner: UUID, body: MachineExposureInput):
         """将当前调试页选定的手动曝光写入该摄像头已绑定的机台配置。
 
         Args:
@@ -378,6 +384,12 @@ def create_camera_debug_router() -> APIRouter:
                         raise ConflictError("调试预览已结束。")
                     if preview.burst and preview.burst.worker.is_alive():
                         raise ConflictError("连拍期间不能修改机台配置。")
+                    if (
+                        preview.applied_version != preview.exposure_version
+                        or body.exposure != preview.applied_exposure
+                        or (body.exposure_version is not None and body.exposure_version != preview.applied_version)
+                    ):
+                        raise ConflictError("曝光设置尚未确认，请等待回读更新后再写入。")
                     preview.touch()
                     return state.machine_service.update_frequency_exposure_by_binding(
                         preview.binding,

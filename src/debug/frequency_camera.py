@@ -106,7 +106,15 @@ class SampleBurst:
 
         # 准备专门写 PNG 的线程。
         self.stop_event = threading.Event()
+        self.stop_reason = ""
         self.worker = threading.Thread(target=self.collect_samples, name="frequency-png")
+
+    def request_stop(self, reason: str = "") -> None:
+        """在预览锁内交付停拍原因，再唤醒写盘线程。"""
+        with self.preview.lock:
+            if not self.stop_event.is_set():
+                self.stop_reason = reason
+                self.stop_event.set()
 
     def collect_samples(self) -> None:
         """按每秒约 20 张的速度保存新画面。
@@ -157,6 +165,9 @@ class SampleBurst:
             logger.warning("%s", self.error)
         finally:
             # 整理这次连拍实际保存的张数和耗时。
+            with self.preview.lock:
+                self.stop_event.set()
+                self.error = " ".join(filter(None, (self.stop_reason, self.error)))
             self.elapsed = time.monotonic() - self.started
             parameters = {
                 **self.settings,
@@ -174,7 +185,7 @@ class SampleBurst:
                 # 写完才换成正式文件名 parameters.json。
                 pending.replace(metadata)
             except OSError as error:
-                self.error = f"无法保存连拍参数：{error}"
+                self.error = f"{self.error} 无法保存连拍参数：{error}".strip()
                 logger.error("%s", self.error)
 
     def get_status(self) -> dict:
@@ -219,6 +230,8 @@ class DebugPreview:
         # 分开记录页面想要的曝光和相机报告的曝光。
         self.exposure = exposure
         self.applied_exposure = exposure
+        self.exposure_version = 0
+        self.applied_version = 0
         self.readback = None
         self.exposure_warning = ""
 
@@ -266,14 +279,17 @@ class DebugPreview:
                             if time.monotonic() - self.last_seen > LEASE_SECONDS:
                                 break
                             target = self.exposure
+                            version = self.exposure_version
 
-                        # 把页面新选的曝光写入相机。
-                        if target != capture.exposure:
+                        # 打开相机已应用初始档位；新请求即使数值相同也须重新设置、回读。
+                        if version != self.applied_version:
                             capture.set_exposure(target)
 
                         # 从相机读下一张图。
                         success, frame = capture.read()
                         if not success:
+                            if self.stopped.is_set():
+                                break
                             raise FrequencyCameraError("摄像头已断开或取帧失败，请刷新设备。")
 
                         # 记下新图的编号和拍摄时间。
@@ -284,11 +300,14 @@ class DebugPreview:
 
                             # 记下读这张图时使用的曝光设置。
                             self.applied_exposure = target
+                            self.applied_version = version
                             self.readback = capture.readback
                             self.exposure_warning = capture.exposure_warning
 
                         # 通知等待首张图的页面可以继续了。
                         self.ready.set()
+                except Exception as error:
+                    self.error = str(error)
                 finally:
                     # 把当前预览标为已停止。
                     with self.lock:
@@ -297,7 +316,7 @@ class DebugPreview:
 
                     # 等连拍线程把最后的图片和参数写完。
                     if burst:
-                        burst.stop_event.set()
+                        burst.request_stop(self.error)
                         burst.worker.join()
 
                     # 归还这次预览打开的相机。
@@ -305,9 +324,11 @@ class DebugPreview:
                         capture.release()
         except Exception as error:
             # 记下页面可以显示的失败原因。
-            self.error = "监测运行中，请先停止监测" if isinstance(error, HardwareOwnershipError) else str(error)
-            logger.warning("频率调试预览结束：%s", self.error)
+            reason = "监测运行中，请先停止监测" if isinstance(error, HardwareOwnershipError) else str(error)
+            self.error = f"{self.error} {reason}".strip()
         finally:
+            if self.error:
+                logger.warning("频率调试预览结束：%s", self.error)
             # 打开失败也要唤醒正在等第一张图的页面。
             self.stopped.set()
             self.ready.set()
@@ -341,7 +362,8 @@ class DebugPreview:
 
             # 按最近几张图的拍摄间隔计算实际帧率。
             times = self.frame_times
-            fps = (len(times) - 1) / (times[-1] - times[0]) if len(times) > 1 else 0
+            elapsed = times[-1] - times[0] if len(times) > 1 else 0
+            fps = (len(times) - 1) / elapsed if elapsed > 0 else 0
 
             # 整理这张图要带给页面的读数。
             state = {
@@ -349,6 +371,8 @@ class DebugPreview:
                 "height": frame.shape[0],
                 "fps": round(fps, 1),
                 "exposure": self.applied_exposure,
+                "exposure_version": self.applied_version,
+                "target_exposure_version": self.exposure_version,
                 "readback": self.readback,
                 "exposure_warning": self.exposure_warning,
                 "burst": self.burst.get_status() if self.burst else None,
@@ -363,20 +387,22 @@ class DebugPreview:
             state,
         )
 
-    def set_exposure(self, target: int) -> None:
+    def set_exposure(self, target: int) -> int:
         """把新曝光留给相机线程在下一次读图前设置。
 
         Args:
             target: 页面输入的整数曝光值。
 
         Returns:
-            无返回值。连拍期间改曝光会报错。
+            本次目标版本号，随下一张应用成功或带驱动告警的预览图确认。
         """
         with self.lock:
             self.touch()
             if self.burst and self.burst.worker.is_alive():
                 raise ConflictError("请先停止连拍再调整曝光。")
             self.exposure = target
+            self.exposure_version += 1
+            return self.exposure_version
 
     def save_snapshot(self, roi: Region | None) -> str:
         """把当前画面保存为一张 PNG。
@@ -419,7 +445,7 @@ class DebugPreview:
                 raise ConflictError("连拍已经开始。")
 
             # 等相机线程处理完新的曝光值才能开拍。
-            if self.applied_exposure != self.exposure:
+            if self.applied_version != self.exposure_version:
                 raise ConflictError("正在应用曝光，请在回读更新后开始连拍。")
 
             # 按当前图片的实际尺寸检查选框。
@@ -459,7 +485,7 @@ class DebugPreview:
 
         # 在预览锁外等连拍线程写完手头的图片。
         if burst:
-            burst.stop_event.set()
+            burst.request_stop()
             burst.worker.join()
             return burst.get_status()
         return None

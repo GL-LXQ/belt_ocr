@@ -5,6 +5,7 @@ from concurrent.futures import Future
 from datetime import datetime
 from pathlib import Path
 import logging
+import math
 import threading
 import time
 
@@ -26,9 +27,18 @@ from src.runtime.hardware_lock import HardwareOwnershipLock
 
 
 logger = logging.getLogger(__name__)
-FIRST_FRAME_SECONDS = 3
+MIN_FRAME_WAIT = 3
 Region = tuple[int, int, int, int]
 MotionBand = tuple[int, int]
+
+
+def frame_wait_seconds(exposure_us: float, target_fps: float | None, resulting_fps: float | None) -> float:
+    """按当前曝光和较慢的有效帧率，给连续取流预留三个周期。"""
+    timeout = max(MIN_FRAME_WAIT, 3 * exposure_us / 1_000_000)
+    for rate in (target_fps, resulting_fps):
+        if rate is not None and math.isfinite(rate) and rate > 0:
+            timeout = max(timeout, 3 / rate)
+    return timeout
 
 
 class BeltPreview:
@@ -49,6 +59,7 @@ class BeltPreview:
         self.fps_range = None
         self.resulting_frame_rate = None
         self.optics = {}
+        self.exposure_us = 0.0
         self.optics_warnings = {}
         self.fps_warning = ""
         self.saved_roi_warning = ""
@@ -97,7 +108,9 @@ class BeltPreview:
             self.readback_fps, self.fps_range, self.resulting_frame_rate = self.configure_rate(None)
             self.optics = self.read_optics(warnings)
             self.optics_warnings = warnings
-            self.record_frame(self.start_stream(self.full_region))
+            timeout = frame_wait_seconds(self.exposure_us, self.target_fps, self.resulting_frame_rate)
+            self.record_frame(self.start_stream(self.full_region, timeout))
+            last_frame_at = self.latest.received_monotonic
             with self.lock:
                 self.last_seen = time.monotonic()
                 self.ready.set_result(self.status())
@@ -111,18 +124,29 @@ class BeltPreview:
                     command = self.commands.popleft() if self.commands else None
                 if command is not None:
                     operation, arguments, pending = command
+                    command_started = time.monotonic()
                     try:
                         pending.set_result(operation(*arguments))
                     except (MvsError, ValidationError, ConflictError) as error:
                         pending.set_exception(error)
-                        if self.camera.faulted or not self.camera.grabbing:
+                        if self.stopped.is_set() or self.camera.faulted or not self.camera.grabbing:
                             raise
                     except BaseException as error:
                         pending.set_exception(error)
                         raise
-                    continue
+                    # 命令占用 SDK 线程期间无法取帧；成功重开流则从新首帧起算。
+                    command_finished = time.monotonic()
+                    command_duration = command_finished - command_started
+                    last_frame_at = max(self.latest.received_monotonic, last_frame_at + command_duration)
+                    with self.lock:
+                        self.last_seen = time.monotonic()
 
-                self.record_frame(self.read_frame(self.output_region))
+                frame = self.read_frame(self.output_region)
+                if frame is not None:
+                    last_frame_at = frame.received_monotonic
+                elif not self.stopped.is_set() and time.monotonic() - last_frame_at >= self.frame_timeout:
+                    raise MvsError(f"相机连续 {self.frame_timeout:g} 秒未输出有效帧，调试预览已停止。")
+                self.record_frame(frame)
         except Exception as error:
             failure = error
             self.error = str(error)
@@ -158,15 +182,16 @@ class BeltPreview:
             raise MvsError("设备返回的图像与已确认的 Mono8 输出区域不一致。")
         return frame
 
-    def start_stream(self, region: Region) -> CameraFrame:
+    def start_stream(self, region: Region, timeout: float) -> CameraFrame:
         """启动连续取流，等到与本次设置匹配的首帧。"""
         self.camera.start_grabbing()
-        deadline = time.monotonic() + FIRST_FRAME_SECONDS
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and not self.stopped.is_set():
             frame = self.read_frame(region)
             if frame is not None:
+                self.frame_timeout = timeout
                 return frame
-        raise MvsError("相机未在 3 秒内输出首帧。")
+        raise MvsError(f"相机未在 {timeout:g} 秒内输出首帧。")
 
     def record_frame(self, frame: CameraFrame | None) -> None:
         counters = {
@@ -366,7 +391,7 @@ class BeltPreview:
             readback, fps_range, resulting = self.configure_rate(target_fps)
             warnings = self.optics_warnings.copy()
             optics = self.read_optics(warnings)
-            frame = self.start_stream(region)
+            frame = self.start_stream(region, frame_wait_seconds(self.exposure_us, target_fps, resulting))
         except MvsError as error:
             if not self.camera.faulted:
                 try:
@@ -414,7 +439,8 @@ class BeltPreview:
                 warning = f"原帧率设置未能重新确认：{error}"
 
         # 参数失败仍可取流。用新画面重置接收帧率，避免将停流时间计入实测。
-        frame = self.start_stream(self.output_region)
+        timeout = frame_wait_seconds(self.exposure_us, self.target_fps, resulting)
+        frame = self.start_stream(self.output_region, timeout)
         if warning:
             fps_range = self.read_rate_range(unrestricted=False)
         with self.lock:
@@ -467,6 +493,9 @@ class BeltPreview:
                 warnings[field] = f"{error}{suffix}"
             else:
                 warnings.pop(field, None)
+                # 可选的回读节点不可用时，按设备最后接受的曝光计算等待时间。
+                if field == "exposure_us":
+                    self.exposure_us = target
         return warnings, restart
 
     def read_optics(self, warnings: dict) -> dict:
@@ -487,6 +516,8 @@ class BeltPreview:
                 warnings[key] = str(error)
             else:
                 warnings.pop(key, None)
+                if field == "exposure_us":
+                    self.exposure_us = readings[field]["value"]
 
         return readings
 
@@ -522,9 +553,16 @@ class BeltPreview:
             readback, resulting = None, None
             fps_range = self.read_rate_range(self.target_fps is None, keep_previous=True)
         optics = self.read_optics(optics_warnings)
+        timeout = frame_wait_seconds(self.exposure_us, target_fps, resulting)
         if restart:
-            frame = self.start_stream(self.output_region)
+            try:
+                frame = self.start_stream(self.output_region, timeout)
+            except MvsError as error:
+                self.error = str(error)
+                self.stopped.set()
+                raise
         with self.lock:
+            self.frame_timeout = timeout
             self.optics = optics
             self.optics_warnings = optics_warnings
             self.readback_fps = readback

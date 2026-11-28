@@ -190,6 +190,8 @@ beforeEach(() => {
     fps: 59.8,
     readback: -6,
     exposure: -6,
+    exposure_version: 0,
+    target_exposure_version: 0,
     exposure_warning: '',
     burst: null,
   }
@@ -279,7 +281,8 @@ beforeEach(() => {
     // 模拟相机接受新曝光值。
     if (path.endsWith('/exposure')) {
       state.exposure = state.readback = body.exposure
-      return respond(null)
+      state.exposure_version = ++state.target_exposure_version
+      return respond(state.exposure_version)
     }
 
     // 模拟一键写入已绑定机台的频率 ROI。
@@ -506,6 +509,115 @@ describe('调试频率相机', () => {
     await width.trigger('input')
     await width.trigger('blur')
     expect(width.element.value).toBe('201')
+  })
+
+  it('曝光草稿跨帧保留，回车、失焦和步进点击只提交最终档位一次', async () => {
+    await showPreview()
+    const field = wrapper.get<HTMLInputElement>('[aria-label="手动曝光步进"]')
+    const requests = () =>
+      request.mock.calls
+        .filter(([url]) => url.endsWith('/exposure'))
+        .map(([, init]) => JSON.parse(init.body).exposure)
+    async function typeDraft(value: string) {
+      field.element.value = value
+      await field.trigger('input')
+      await vi.advanceTimersByTimeAsync(81)
+      expect(field.element.value).toBe(value)
+    }
+    for (const value of ['', '-', '-9']) await typeDraft(value)
+    expect(requests()).toEqual([])
+    await field.trigger('keydown.enter')
+    await field.trigger('change')
+    await field.trigger('blur')
+    await flushPromises()
+    expect(requests()).toEqual([-9])
+
+    for (const [label, expected] of [
+      ['提高曝光', -6],
+      ['降低曝光', -8],
+    ] as const) {
+      await typeDraft('-7')
+      const step = wrapper.get(`[aria-label="${label}"]`)
+      const down = new Event('pointerdown', { bubbles: true, cancelable: true })
+      step.element.dispatchEvent(down)
+      expect(down.defaultPrevented).toBe(true)
+      await step.trigger('click')
+      await field.trigger('blur')
+      await flushPromises()
+      expect(field.element.value).toBe(String(expected))
+    }
+    await typeDraft('2147483648')
+    await field.trigger('blur')
+    expect(field.element.value).toBe('-8')
+    expect(wrapper.text()).toContain('请输入有效的整数曝光步进')
+    await typeDraft('-')
+    await click('关闭预览')
+    expect(field.element.value).toBe('-8')
+    expect(requests()).toEqual([-9, -6, -8])
+  })
+
+  it('曝光回到原值也须等对应版本才能确认，弹窗等待期间拒绝提交', async () => {
+    await showPreview()
+    const normal = request.getMockImplementation()!
+    request.mockImplementation((url, options) =>
+      url.endsWith('/exposure')
+        ? Promise.resolve(respond(++state.target_exposure_version))
+        : normal(url, options),
+    )
+    const field = wrapper.get('[aria-label="手动曝光步进"]')
+    for (const value of ['-9', '-6']) {
+      await field.setValue(value)
+      await flushPromises()
+    }
+    await vi.advanceTimersByTimeAsync(81)
+    expect(getButton('写入三号机曝光').attributes('disabled')).toBeDefined()
+    state.exposure_version = 2
+    await vi.advanceTimersByTimeAsync(81)
+    await click('写入三号机曝光')
+    const dialog = document.body.querySelector('.exposure-confirm-dialog')!
+    const confirm = Array.from(dialog.querySelectorAll('button')).find((btn) =>
+      btn.textContent?.includes('确认写入'),
+    )!
+    state.target_exposure_version++
+    await vi.advanceTimersByTimeAsync(81)
+    expect(dialog.textContent).toContain('等待回读更新')
+    expect(confirm.disabled).toBe(true)
+    confirm.click()
+    expect(request.mock.calls.some(([url]) => url.endsWith('/machine-exposure'))).toBe(false)
+  })
+
+  it.each([false, true])('曝光响应丢失后从新帧恢复，后台已接受设置为 %s', async (accepted) => {
+    await showPreview()
+    const field = wrapper.get<HTMLInputElement>('[aria-label="手动曝光步进"]')
+    let releaseFrame!: (value: Response) => void
+    request.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseFrame = resolve
+        }),
+    )
+    await vi.advanceTimersByTimeAsync(81)
+    const oldFrame = new Response(new Blob(['jpeg']), {
+      headers: { 'X-Camera-State': getFrameHeader() },
+    })
+    request.mockRejectedValueOnce(new TypeError('连接中断'))
+    await field.setValue('-9')
+    await flushPromises()
+    releaseFrame(oldFrame)
+    await flushPromises()
+    expect(field.element.value).toBe('-9')
+    expect(getButton('写入三号机曝光').attributes('disabled')).toBeDefined()
+    if (accepted) {
+      state.target_exposure_version = 1
+      await vi.advanceTimersByTimeAsync(81)
+      expect(field.element.value).toBe('-9')
+      expect(getButton('写入三号机曝光').attributes('disabled')).toBeDefined()
+      state.exposure_version = 1
+      state.exposure = state.readback = -9
+    }
+    await vi.advanceTimersByTimeAsync(81)
+    expect(field.element.value).toBe(accepted ? '-9' : '-6')
+    expect(getButton('写入三号机曝光').attributes('disabled')).toBeUndefined()
   })
 
   it('忽略误点和任一边不足四个原图像素的拖动，保留原选区', async () => {
@@ -779,10 +891,13 @@ describe('调试频率相机', () => {
     expect(getButton('写入三号机曝光').attributes('disabled')).toBeDefined()
 
     // 打开预览并模拟驱动限幅提示，调整曝光后弹出确认窗。
-    state.exposure_warning = '驱动未确认手动曝光 -13，回读 -11，当前画面仍可预览。'
     await click('开始预览')
     await wrapper.get('[aria-label="手动曝光步进"]').setValue('-13')
     await flushPromises()
+    expect(getButton('写入三号机曝光').attributes('disabled')).toBeDefined()
+    state.readback = -11
+    state.exposure_warning = '驱动未确认手动曝光 -13，回读 -11，当前画面仍可预览。'
+    await vi.advanceTimersByTimeAsync(81)
     expect(getButton('写入三号机曝光').attributes('disabled')).toBeUndefined()
 
     await getButton('写入三号机曝光').trigger('click')
@@ -804,7 +919,7 @@ describe('调试频率相机', () => {
 
     const saveCall = request.mock.calls.find(([url]) => url.endsWith('/machine-exposure'))!
     expect(saveCall[1].method).toBe('PUT')
-    expect(JSON.parse(saveCall[1].body)).toEqual({ exposure: -13 })
+    expect(JSON.parse(saveCall[1].body)).toEqual({ exposure: -13, exposure_version: 1 })
     expect(getButton('关闭预览').exists()).toBe(true)
     expect(wrapper.text()).toContain('已写入三号机曝光 -13')
 
@@ -932,6 +1047,24 @@ describe('调试皮带相机', () => {
     await click('停止连拍')
     expect(beltRequests('/burst').at(-1)![1].method).toBe('DELETE')
     expect(getButton('ROI 实测').attributes('disabled')).toBeUndefined()
+  })
+
+  it('皮带预览断流后清除旧画面、关闭会话并禁用截图', async () => {
+    await showBeltPreview()
+    const normal = request.getMockImplementation()!
+    request.mockImplementation((url, options) =>
+      url.endsWith('/frame')
+        ? Promise.resolve(
+            new Response(JSON.stringify({ message: '相机连续 3 秒未输出有效帧' }), { status: 409 }),
+          )
+        : normal(url, options),
+    )
+    await vi.advanceTimersByTimeAsync(81)
+    await flushPromises()
+    expect(wrapper.text()).toContain('未输出有效帧')
+    expect(wrapper.get('.screen-empty').text()).toBe('尚未开始预览')
+    expect(getButton('单张截图').attributes('disabled')).toBeDefined()
+    expect(beltRequests('').some(([, init]) => init.method === 'DELETE')).toBe(true)
   })
 
   it('逐字输入数字时连续更新预览帧，回车或失焦只提交一次', async () => {
