@@ -780,7 +780,9 @@ async def test_invalid_io_read_restarts_start_and_close_debounce(capture_runtime
     runtime.accepting_signals = True
     runtime.notify_io_status = Mock()
     observed_at = 0.0
-    monkeypatch.setattr(system_runtime_module, "time", SimpleNamespace(monotonic=lambda: observed_at))
+    monkeypatch.setattr(system_runtime_module, "time", SimpleNamespace(
+        monotonic=lambda: observed_at, monotonic_ns=lambda: round(observed_at * 1_000_000_000),
+    ))
     samples = iter([
         (0.00, [False, True, False]),
         (0.01, [True, False, False]),
@@ -815,45 +817,64 @@ async def test_invalid_io_read_restarts_start_and_close_debounce(capture_runtime
 
 
 @pytest.mark.asyncio
-async def test_io_disconnect_summary(capture_runtime):
+@pytest.mark.parametrize("late_response", [False, True], ids=["still_offline", "late_recovery"])
+async def test_io_disconnect_summary(capture_runtime, monkeypatch, late_response):
     runtime = capture_runtime
     runtime.config = replace(
-        runtime.config,
-        io_machine_channels={"1": 0, "2": 1, "3": 2},
-        io_failure_confirm_ms=0,
-        modbus_reconnect_interval_ms=1,
+        runtime.config, io_machine_channels={"1": 0, "2": 1, "3": 2},
+        modbus_poll_interval_ms=1, modbus_reconnect_interval_ms=1,
     )
     runtime.accepting_signals = True
-    reads = 0
+    await runtime.handle_io_states([False, False, False])
 
     # START 先进入队列，断线时机器尚未生成周期号。
     for machine_id in ("1", "2"):
         await runtime.publish_event(RuntimeEvent(EventType.MACHINE_STARTED, machine_id))
 
-    async def read_inputs(**kwargs):
-        nonlocal reads
-        reads += 1
-        if reads > 1:
-            runtime.accepting_signals = False
-        return None
+    samples = iter(
+        [(500, None), (1030, [True, False, True]), (1180, [True, False, True])]
+        if late_response else [(1000, None)]
+    )
+    elapsed_ms = 0
+    origin_ns = time.monotonic_ns()
 
-    runtime.modbus_client = SimpleNamespace(read_discrete_inputs=read_inputs, disconnect=AsyncMock())
-    await asyncio.wait_for(runtime.listen_io(), 2)
-    assert runtime.io_status == "disconnected"
+    async def read_inputs(**kwargs):
+        nonlocal elapsed_ms
+        sample = next(samples, None)
+        if sample is None:
+            runtime.accepting_signals = False
+            return None
+        elapsed_ms, states = sample
+        return states
+
+    with monkeypatch.context() as io_patch:
+        io_patch.setattr(system_runtime_module, "time", SimpleNamespace(
+            monotonic_ns=lambda: origin_ns + elapsed_ms * 1_000_000, monotonic=time.monotonic, time=time.time,
+        ))
+        runtime.modbus_client = SimpleNamespace(read_discrete_inputs=read_inputs, disconnect=AsyncMock())
+        await asyncio.wait_for(runtime.listen_io(), 2)
+    assert runtime.io_status == ("connected" if late_response else "disconnected")
 
     # 各机处理排在中断前的 START，再通过回执报告实际中止的周期。
     finished = []
     for machine in runtime.machines.values():
         machine.notify_cycle_finished = finished.append
         runtime.worker_tasks.append(asyncio.create_task(machine.listen_events()))
-    await asyncio.wait_for(asyncio.gather(*runtime.io_interruption_tasks), 3)
+    await asyncio.wait_for(asyncio.gather(*runtime.io_audit_tasks), 3)
     await asyncio.wait_for(asyncio.gather(*(machine.queue.join() for machine in runtime.machines.values())), 3)
-    events = runtime.database.abnormal_event_repo.list_events()
-    assert len(events) == 1
-    assert events[0]["reason"] == "IO 通信中断" and not events[0]["machine_id"] and events[0]["cycle_id"] is None
+    repo = runtime.database.abnormal_event_repo
+    interruption, = repo.list_events(system_only=True)
+    assert interruption["reason"] == "IO 通信中断" and interruption["cycle_id"] is None
     states = {(cycle.machine_id, cycle.state) for cycle in finished}
     assert states == {("1", CycleState.FAILED), ("2", CycleState.FAILED)}
     for cycle in finished:
-        assert f"机台 {cycle.machine_id}，周期 {cycle.cycle_id}" in events[0]["detail"]
-        assert runtime.machines[cycle.machine_id].waiting_cycle_reset
-    assert "机台 3" not in events[0]["detail"]
+        assert f"机台 {cycle.machine_id}，周期 {cycle.cycle_id}" in interruption["detail"]
+    assert "机台 3" not in interruption["detail"]
+
+    # 跨线低电平只复位机台 2，机台 3 在失联前为低、恢复为高且未中止周期。
+    assert runtime.machines["1"].waiting_cycle_reset and runtime.machines["3"].waiting_cycle_reset
+    assert runtime.machines["2"].waiting_cycle_reset == (not late_response)
+    if late_response:
+        warning, = repo.list_events(machine_id="3")
+        assert warning["reason"] == "IO 恢复时机台已运行，可能漏采，请核对"
+    assert len(repo.list_events()) == (2 if late_response else 1)

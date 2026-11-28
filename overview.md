@@ -35,7 +35,7 @@
 
 - **数据路径**（相对 `config.yaml` 目录）：主库 `../database/beltvision.sqlite3`；月库 `../database/cycles/YYYY-MM.sqlite3`；证据图 `../evidence/YYYY/MM/DD/<machine_id>/<cycle_id>/`（表屏 `frequency/frequency.jpg`）；调试样本 `../camera_debug/belt_samples/` 与 `frequency_samples/`；日志优先 `BELTVISION_LOG_DIRECTORY`（默认 `log/`，时序日志 `runtime/cycle-timing.log`）。
 - **主库 `machine` 表**：`id`、`machine_name`、`camera_serial`、`frequency_meter_serial`、`enabled`（`0|1`）、`is_deleted`（`0|1`，未删除记录名称与两相机标识唯一）；单机参数 `roi_x/y/width/height`、`motion_roi_top/bottom`、`capture_fps`、`cold_start_duration_ms`（默认 1500，0 关闭）、`cold_start_interval_ms`（默认 50）、`frequency_roi_x/y/width/height`、`frequency_exposure`。
-- **主库 `abnormal_events` 表**：`abnormal_event_id`、`machine_id`、`cycle_id`、`event_type`、`reason`、`detail`、`handling_status`（`pending|handled`）、`occurrence_count`、`create_time`、`last_occurred_time`。单机故障拒收新一轮 START 时，按无周期待处理事件累计漏采次数，原始故障另行保留。
+- **主库 `abnormal_events` 表**：`abnormal_event_id`、`machine_id`、`cycle_id`、`event_type`、`reason`、`detail`、`handling_status`（`pending|handled`）、`occurrence_count`、`create_time`、`last_occurred_time`。每次 IO 中断独立记录实际中止的周期。机台在中断前确认为低、恢复后确认为高，且本次没有中止周期时，单独登记可能漏采。单机故障拒收新一轮 START 时仍按待处理事件累计次数。
 - **月库 `cycle_records` 表**（`CycleRecordRepo.TEXT_INDEX_SCHEMA_VERSION = 3`）：`cycle_id`（PK）、`machine_id`、`machine_name`、`start_time` / `finish_time`（UTC ISO）；`recognized_lines`、`backup_lines`（默认 `'[]'`）、`reviewed_lines`（`NULL` 未改 | `'[]'` 主动清空 | JSON 分类数组）；`final_frequency_hz`、`original_frequency_hz`、`reviewed_frequency_hz`（生成列）、`frequency_reviewed`（`0|1`）；`needs_review`（`0|1`）、`review_reason`、`reviewed_at`、`evidence_directory`、`frequency_image_path`、`retained_evidence_filenames`、`evidence_cleanup_pending`。
 - **月库索引 `cycle_text_index` + `cycle_text_fts`**（FTS5 `trigram` 外部内容表）：`(cycle_id, text_category, text_value, text_source)`，`text_category` 取 `long|8|3|2|NULL`，`text_source` 取 `formal|backup`，触发器自动同步。
 - **关键默认值**（`config/config.yaml`）：采集 `capture_qualified_frame_count: 24`、`capture_timeout_ms: 5000`、`Mono8`、曝光 `80 μs`、`Line1`、`camera_line_mode: null`、`min_shift_px: 100`、`min_response: 0.45`、条带 `[465, 580)`；初筛队列 `1024` 帧/机、全局内存 `4096 MiB`；OCR `worker_count: 3`、`image_batch_size: 8`、`recognition_batch_size: 1`、`final_text_min_confidence: 0.9`、`det_initial_group_min_width_px: 10`、`det_initial_group_min_height_px: 30`、`det_crop_margin_px: 40`；频率 `start_ignore_ms: 0`、`close_tail_window_ms: 1200`。
@@ -49,6 +49,7 @@
 
 ## 3. 决策与红线
 
+- **DI 中断确认从首次失败请求发起时计时**，失败后的首份成功也要检查期限。串口连续读成功满去抖时间才恢复连接，各通道独立确认恢复基线，稳定低电平才解除等待复位。
 - **单轮 OCR 5 秒 SLA 与初筛不可跳过**：严禁全量抓拍直通 OCR；RTX 5070 三机并发超时优先评估调大 `recognition_batch_size`（当前 `1`）。
 - **严禁省略第二次 DET**：即使判向 0° 也须裁左右多余背景（留 40 px）、180° 摆正、上下补 200 px 齐 32 倍高度再二检，防多行粘连与同行碎框。
 - **已放宽的 DET 阈值不可回缩**：保持 `det_initial_group_min_width_px = 10`（高 `30`）、`SECOND_DETECTION_MAX_HEIGHT_WIDTH_RATIO = 1.5`（防瘦窄 `11` 被跳过）、判向平票按组高差取最规整图，且排除无面积/非有限坐标框。

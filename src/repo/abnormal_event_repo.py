@@ -317,14 +317,18 @@ class AbnormalEventRepo:
             "traceback_text": traceback_text,
         }
 
+        # 每次 IO 中断和恢复期可能漏采都保留独立的现场记录。
+        merge_pending = cycle_id is None and event_type not in (
+            EventType.IO_INTERRUPTED, EventType.IO_BASELINE_RECEIVED,
+        )
         for attempt_number in range(2):
             try:
                 with closing(sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
                     configure_sqlite_connection(connection)
                     with connection:
-                        # 在同一写事务内累计无周期故障，避免并发重复建档。
+                        # 在同一写事务内累计可合并的无周期故障。
                         connection.execute("BEGIN IMMEDIATE")
-                        merged_event_id = merge_pending_event(connection, event_fields) if cycle_id is None else None
+                        merged_event_id = merge_pending_event(connection, event_fields) if merge_pending else None
                         abnormal_event_id = merged_event_id
                         if merged_event_id is None:
                             # 新故障和每条周期异常分别保留独立编号。

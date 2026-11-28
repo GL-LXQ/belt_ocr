@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
@@ -126,15 +126,17 @@ class SystemRuntime:
 
         # 初始化各 DI 通道的已确认状态和候选计时。
         self.io_previous_states: dict[int, bool] = {}
-        self.io_candidate_states: dict[int, bool] = {}
-        self.io_candidate_since: dict[int, float] = {}
+        self.io_candidates: dict[int, tuple[bool, int]] = {}
+
+        # 保存尚未重建基线的通道，以及中断前电平和本次机台回执。
+        self.io_recovery_channels: dict[int, tuple[bool | None, asyncio.Future[str | None]]] = {}
 
         # 保存当前 IO 状态及其通知入口。
         self.io_status: str | None = None
         self.notify_io_status: Callable[[str], None] | None = None
 
-        # 登记系统级 IO 中断异常的后台保存任务。
-        self.io_interruption_tasks: set[asyncio.Task[None]] = set()
+        # 登记 IO 中断和单机恢复异常的后台保存任务。
+        self.io_audit_tasks: set[asyncio.Task[None]] = set()
 
     def request_stop(self, application_exit: bool = False) -> None:
         """跨线程请求停止监测，初始化或应用退出时立即中止 OCR。
@@ -623,31 +625,7 @@ class SystemRuntime:
                 self.config.io_machine_channels[machine_id]
                 for machine_id in self.machines
             ) + 1
-            try:
-                initial_states = await self.modbus_client.read_discrete_inputs(
-                    address=self.config.modbus_input_address,
-                    count=input_count,
-                )
-            except Exception as error:
-                if self.failure is None and is_stop_requested():
-                    raise
-
-                # 记录底层读取异常。
-                logger.exception("启动时读取 IO/DI 状态失败")
-
-                # 已有系统故障时抛出原始异常。
-                if self.failure is not None:
-                    raise self.failure
-
-                # 向上层返回明确的启动失败原因。
-                raise RuntimeError("监测启动失败：无法读取 IO/DI 状态，请检查 Modbus 连接。") from error
-
-            # 收到停止请求或已安排资源清理时结束启动。
-            check_startup_stop()
-
-            # 未读到完整 DI 状态时拒绝本次启动。
-            if initial_states is None or len(initial_states) < input_count:
-                raise RuntimeError("监测启动失败：无法读取完整 IO/DI 状态，请检查 Modbus 连接。")
+            initial_states = await self.read_initial_inputs(input_count, check_startup_stop)
 
             # 将已初始化的机器设为等待现场复位。
             for machine in self.machines.values():
@@ -742,114 +720,152 @@ class SystemRuntime:
         """
         validate_io_configuration(self.config, set(self.machines))
 
-    async def listen_io(self) -> None:
-        """持续读取 DI 状态，连续失败达到确认期限后发送通信中断。
+    async def read_initial_inputs(self, input_count: int, check_startup_stop: Callable[[], None]) -> list[bool]:
+        """在启动期限内重试，直到读到覆盖所有启用通道的 DI。
 
         Args:
-            无外部参数。
+            input_count: 从起始地址连续读取的通道数。
+            check_startup_stop: 检查停止请求或已登记的系统首因。
 
         Returns:
-            返回示例：
-                None  # 停止流程开始后结束监听，串口由退出流程关闭
+            首份完整 DI，可直接建立启动基线。
+        """
+        check_startup_stop()
+        deadline_ns = time.monotonic_ns() + round(self.config.io_failure_confirm_ms * 1_000_000)
+        poll_seconds = self.config.modbus_poll_interval_ms / 1000
+        while True:
+            try:
+                states = await self.modbus_client.read_discrete_inputs(
+                    address=self.config.modbus_input_address, count=input_count,
+                )
+            except Exception as error:
+                # 保留底层堆栈，并优先交还启动期间已登记的首因。
+                if self.failure is None:
+                    check_startup_stop()
+                logger.exception("启动时读取 IO/DI 状态失败")
+                if self.failure is not None:
+                    raise self.failure
+                if isinstance(error, ConnectionError):
+                    raise RuntimeError("监测启动失败：无法读取 IO/DI 状态，请检查 Modbus 连接。") from error
+                raise
+
+            # 期限只限制发起重试，已发出的完整响应仍可建立基线。
+            check_startup_stop()
+            if states is not None and len(states) >= input_count:
+                return states
+            remaining_ns = deadline_ns - time.monotonic_ns()
+            if remaining_ns <= 0:
+                break
+
+            await asyncio.sleep(min(poll_seconds, remaining_ns / 1_000_000_000))
+            check_startup_stop()
+            if time.monotonic_ns() >= deadline_ns:
+                break
+
+        raise RuntimeError("监测启动失败：无法读取完整 IO/DI 状态，请检查 Modbus 连接。")
+
+    async def listen_io(self) -> None:
+        """轮询 DI，确认通信中断并等待串口和各通道分别稳定恢复。
+
+        Returns:
+            停止接收信号后退出，串口交给退出流程关闭。
         """
         if self.modbus_client is None:
             raise RuntimeError("Modbus RTU 客户端未初始化。")
+        input_count = max(self.config.io_machine_channels[machine_id] for machine_id in self.machines) + 1
+        confirm_ns = round(self.config.io_failure_confirm_ms * 1_000_000)
+        debounce_ns = round(self.config.di_debounce_ms * 1_000_000)
+        failure_started_ns = None
+        recovery_started_ns = None
 
-        # 根据启用机器的最大通道确定连续读取数量。
-        input_count = max(
-            self.config.io_machine_channels[machine_id] for machine_id in self.machines
-        ) + 1
-
-        # 保存连续读取失败的起始时间和中断通知状态。
-        failure_started_monotonic = None
-        failure_confirm_seconds = self.config.io_failure_confirm_ms / 1000
-        io_failure_reported = False
         while not self.stopping:
-            # 记录本轮 DI 读取的开始时间。
-            read_started_monotonic = time.monotonic()
-
-            # 读取全部启用机器覆盖范围内的 DI 状态。
+            read_started_ns = time.monotonic_ns()
             states = await self.modbus_client.read_discrete_inputs(
-                address=self.config.modbus_input_address,
-                count=input_count,
+                address=self.config.modbus_input_address, count=input_count,
             )
-
-            # 停止流程开始或信号入口关闭时结束监听。
             if self.stopping or not self.accepting_signals:
                 break
+            observed_ns = time.monotonic_ns()
 
-            # 未读到完整 DI 时，清掉未确认的候选，再处理通信失败计时。
-            if states is None or len(states) < input_count:
-                self.io_candidate_states.clear()
-                self.io_candidate_since.clear()
-                if failure_started_monotonic is None:
-                    failure_started_monotonic = read_started_monotonic
-                    logger.debug("IO读取暂时失败，等待下一次有效状态")
+            # 无响应与短响应都打断候选和恢复计时，保留最早失败请求的发起时间。
+            if states is not None and len(states) < input_count:
+                states = None
+            if states is None:
+                self.io_candidates.clear()
+                recovery_started_ns = None
+                if failure_started_ns is None:
+                    failure_started_ns = read_started_ns
 
-                # 未达到中断确认期限时继续按正常轮询间隔读取。
-                if not io_failure_reported and time.monotonic() - failure_started_monotonic < failure_confirm_seconds:
-                    await asyncio.sleep(self.config.modbus_poll_interval_ms / 1000)
-                    continue
-
-                # 首次确认中断或重连读取失败时先释放串口。
+            # 失败及其后首份成功都检查期限，已开始的一段连续成功允许跨线。
+            confirm_now = (
+                failure_started_ns is not None and recovery_started_ns is None
+                and self.io_status != "disconnected" and observed_ns - failure_started_ns >= confirm_ns
+            )
+            if states is None and (confirm_now or self.io_status == "disconnected"):
                 await self.modbus_client.disconnect()
-                if not io_failure_reported:
-                    logger.warning(
-                        "IO通信中断，等待自动重连，未结束周期将中断，端口：%s",
-                        self.config.modbus_serial_port,
-                        extra={"log_scope": "IO"},
-                    )
-                    io_failure_reported = True
+            if confirm_now:
+                await self.confirm_io_interruption()
 
-                    # 固定本次中断的确认时间。
-                    create_time = time.time()
-
-                    # 确认中断后通知当前 IO 正在重连。
-                    self.io_status = "disconnected"
-                    if self.notify_io_status is not None:
-                        self.notify_io_status(self.io_status)
-
-                    # 清空旧电平，恢复后用首份有效数据重新建立基线。
-                    self.io_previous_states.clear()
-
-                    # 各机按队列顺序确认实际中止的周期。
-                    cycle_id_futures = {}
-                    for machine_id in self.machines:
-                        cycle_id_future = asyncio.get_running_loop().create_future()
-                        cycle_id_futures[machine_id] = cycle_id_future
-                        event = RuntimeEvent(EventType.IO_INTERRUPTED, machine_id, acknowledgement=cycle_id_future)
-                        await self.publish_event(event)
-
-                    # 在后台汇总回执，IO 监听继续重连。
-                    interruption_task = asyncio.create_task(self.save_io_interruption(create_time, cycle_id_futures))
-                    self.io_interruption_tasks.add(interruption_task)
-                    interruption_task.add_done_callback(self.io_interruption_tasks.discard)
-
-                # 等待下一次重新打开串口。
-                await asyncio.sleep(self.config.modbus_reconnect_interval_ms / 1000)
+            if states is None:
+                interval_ms = (
+                    self.config.modbus_reconnect_interval_ms if self.io_status == "disconnected"
+                    else self.config.modbus_poll_interval_ms
+                )
+                await asyncio.sleep(interval_ms / 1000)
                 continue
 
-            # 收到完整 DI 数据后清除连续失败计时。
-            recovery_baseline = io_failure_reported
-            if failure_started_monotonic is not None:
-                logger.info(
-                    "IO通信已恢复，端口：%s",
-                    self.config.modbus_serial_port,
-                    extra={"log_scope": "IO"},
-                )
-            failure_started_monotonic = None
-            io_failure_reported = False
-
-            # 处理有效状态后按正常轮询间隔等待。
-            await self.handle_io_states(states, recovery_baseline=recovery_baseline)
-
-            # 恢复基线建立后通知 IO 已恢复连接。
-            if recovery_baseline:
-                self.io_status = "connected"
-                if self.notify_io_status is not None:
-                    self.notify_io_status(self.io_status)
+            # 每个通道独立处理本份有效电平，串口恢复不提前放行抖动通道。
+            await self.handle_io_states(states, observed_ns=observed_ns)
+            if failure_started_ns is not None:
+                if recovery_started_ns is None:
+                    recovery_started_ns = observed_ns
+                if observed_ns - recovery_started_ns >= debounce_ns:
+                    failure_started_ns = recovery_started_ns = None
+                    if self.io_status == "disconnected":
+                        self.io_status = "connected"
+                        if self.notify_io_status is not None:
+                            self.notify_io_status(self.io_status)
+                        logger.info("IO通信已恢复，端口：%s", self.config.modbus_serial_port, extra={"log_scope": "IO"})
 
             await asyncio.sleep(self.config.modbus_poll_interval_ms / 1000)
+
+    async def confirm_io_interruption(self) -> None:
+        """投递本次中断，保留各通道的恢复依据，并在后台汇总实际中止的周期。
+
+        Returns:
+            各机中断事件已入队，断线前确认电平和本次回执已保存。
+        """
+        create_time = time.time()
+        logger.warning("IO通信中断，等待稳定恢复，端口：%s", self.config.modbus_serial_port, extra={"log_scope": "IO"})
+        self.io_status = "disconnected"
+        if self.notify_io_status is not None:
+            self.notify_io_status(self.io_status)
+
+        # 先保留旧电平，并把中断排在每台机器的恢复基线之前。
+        cycle_receipts = {}
+        loop = asyncio.get_running_loop()
+        for machine_id in self.machines:
+            channel = self.config.io_machine_channels[machine_id]
+            receipt = loop.create_future()
+            self.io_recovery_channels[channel] = (self.io_previous_states.get(channel), receipt)
+            cycle_receipts[machine_id] = receipt
+            await self.publish_event(RuntimeEvent(EventType.IO_INTERRUPTED, machine_id, acknowledgement=receipt))
+        self.io_previous_states.clear()
+        self.io_candidates.clear()
+        self.schedule_io_audit(partial(self.save_io_interruption, create_time, cycle_receipts))
+
+    def schedule_io_audit(self, operation: Callable[[], Awaitable[None]]) -> None:
+        """通过后台任务保存 IO 异常，写库失败交给系统故障入口。
+
+        Args:
+            operation: 等待中止回执并写入异常的任务入口。
+
+        Returns:
+            已登记后台任务，关闭数据库前会等待任务结束。
+        """
+        task = asyncio.create_task(self.run_worker("IO 异常保存", operation, allow_completion=True))
+        self.io_audit_tasks.add(task)
+        task.add_done_callback(self.io_audit_tasks.discard)
 
     async def save_io_interruption(
         self,
@@ -868,126 +884,101 @@ class SystemRuntime:
         """
         # 收集实际进入中断处理的机台和周期。
         cycle_results = await asyncio.gather(*cycle_id_futures.values(), return_exceptions=True)
-        affected_cycle_labels = [
-            f"机台 {machine_id}，周期 {cycle_id}"
-            for machine_id, cycle_id in zip(cycle_id_futures, cycle_results)
-            if isinstance(cycle_id, str)
-        ]
-        detail = f"Modbus 串口：{self.config.modbus_serial_port}，正在重连"
-        detail += "；中止周期：" + ("；".join(affected_cycle_labels) if affected_cycle_labels else "无")
+        affected_cycle_labels = []
+        unconfirmed_machines = []
+        for machine_id, result in zip(cycle_id_futures, cycle_results):
+            if isinstance(result, BaseException):
+                unconfirmed_machines.append(machine_id)
+            elif result is not None:
+                affected_cycle_labels.append(f"机台 {machine_id}，周期 {result}")
 
-        # 将本次中断作为一条系统异常保存。
-        try:
+        detail = f"Modbus 串口：{self.config.modbus_serial_port}"
+        detail += "；已确认中止周期：" + ("；".join(affected_cycle_labels) if affected_cycle_labels else "无")
+        if unconfirmed_machines:
+            detail += "；中断回执未确认的机台：" + "、".join(unconfirmed_machines)
+
+        await run_blocking_operation(
+            self.database.save_abnormal_event, "IO 通信中断",
+            create_time=create_time, event_type=EventType.IO_INTERRUPTED, detail=detail,
+        )
+
+    async def save_recovery_warning(
+        self, baseline: RuntimeEvent, create_time: float, cycle_receipt: asyncio.Future[str | None],
+    ) -> None:
+        """确认本次中断未中止该机周期后，单独登记恢复时可能漏采的机台。
+
+        Args:
+            baseline: 断线前为低、恢复后稳定为高的单机基线事件。
+            create_time: 稳定高电平的确认时间，Unix 秒数。
+            cycle_receipt: 本次中断在该机 FIFO 中的实际处理回执。
+
+        Returns:
+            仅在回执确认该机没有中止周期时写入一条可能漏采异常。
+        """
+        # 取消或失败的回执无法证明本机没有中止周期。
+        cycle_id, = await asyncio.gather(cycle_receipt, return_exceptions=True)
+        if cycle_id is None:
             await run_blocking_operation(
-                self.database.save_abnormal_event,
-                "IO 通信中断",
-                create_time=create_time,
-                event_type=EventType.IO_INTERRUPTED,
-                detail=detail,
+                self.database.save_abnormal_event, "IO 恢复时机台已运行，可能漏采，请核对",
+                create_time=create_time, machine_id=baseline.machine_id,
+                event_type=baseline.event_type, event_id=baseline.event_id,
             )
-        except Exception as error:
-            # 将异常记录保存失败交给现有系统故障入口。
-            logger.exception("保存 IO 中断异常失败", extra={"log_scope": "IO"})
-            self.handle_system_failure(error)
 
     async def handle_io_states(
-        self,
-        states: list[bool],
-        *,
-        recovery_baseline: bool = False,
+        self, states: list[bool], *, observed_ns: int | None = None,
     ) -> None:
         """建立 DI 基线，并将稳定达到去抖期限的变化转为启停信号。
 
         Args:
-            states: 从 Modbus 起始地址返回的零基 DI 状态列表。
-            recovery_baseline: 是否将通信恢复后的首份状态按机器 FIFO 投递。
+            states: 覆盖所有启用通道的完整 DI。
+            observed_ns: 本份 DI 的单调时钟观察时刻，单位纳秒。
 
         Returns:
-            返回示例：
-                None  # 基线或候选已更新，确认后的变化已交给机器入口
+            已确认的现场变化已进入相应机台的 FIFO。
         """
-        # 获取本次读取所需的 DI 通道数量。
-        input_count = max(
-            self.config.io_machine_channels[machine_id] for machine_id in self.machines
-        ) + 1
-
-        # 状态数量不足时放弃整次读取结果。
-        if len(states) < input_count:
-            logger.debug(
-                "IO响应数量不足，已忽略本次读取，需要 %s 个，实际 %s 个",
-                input_count,
-                len(states),
-            )
-            return
-
-        # 恢复首读清除所有候选状态和计时。
-        if recovery_baseline:
-            self.io_candidate_states.clear()
-            self.io_candidate_since.clear()
-
-        # 固定本份有效 DI 的观察时间和去抖期限。
-        current_monotonic = time.monotonic()
-        debounce_seconds = self.config.di_debounce_ms / 1000
-
-        # 收集同一份 DI 中已稳定确认变化的机器信号。
+        if observed_ns is None:
+            observed_ns = time.monotonic_ns()
+        debounce_ns = round(self.config.di_debounce_ms * 1_000_000)
         changed_signals = []
         for machine_id, machine in self.machines.items():
             channel = self.config.io_machine_channels[machine_id]
             current_state = bool(states[channel])
             confirmed_state = self.io_previous_states.get(channel)
 
-            # 首次或恢复首读直接重建该通道的基线。
-            if confirmed_state is None or recovery_baseline:
+            # 启动基线即时生效，之后只有确认中断才会清除已知电平。
+            if confirmed_state is None and channel not in self.io_recovery_channels:
                 self.io_previous_states[channel] = current_state
-                self.io_candidate_states.pop(channel, None)
-                self.io_candidate_since.pop(channel, None)
-
-                # 恢复基线通过原机器 FIFO 投递。
-                if recovery_baseline:
-                    await self.publish_event(RuntimeEvent(
-                        EventType.IO_BASELINE_RECEIVED,
-                        machine_id,
-                        payload=current_state,
-                    ))
-                else:
-                    # 启动首读直接初始化机器复位标志。
-                    machine.apply_io_baseline(current_state)
-
-                # 记录需要现场操作的初始状态。
+                machine.apply_io_baseline(current_state)
                 if current_state:
-                    logger.info(
-                        "IO通信恢复，等待现场停止复位" if recovery_baseline else "等待现场停止复位",
-                        extra={"machine_id": machine_id},
-                    )
+                    logger.info("等待现场停止复位", extra={"machine_id": machine_id})
                 else:
-                    logger.debug(
-                        "IO通信恢复，通道%s，已关闭" if recovery_baseline else "IO初始状态正常，通道%s，已关闭",
-                        channel,
-                        extra={"machine_id": machine_id},
-                    )
+                    logger.debug("IO初始状态正常，通道%s，已关闭", channel, extra={"machine_id": machine_id})
                 continue
 
-            # 电平回到已确认状态时取消该通道的候选变化。
+            # 普通边沿和恢复基线使用同一套按通道去抖。
             if current_state == confirmed_state:
-                self.io_candidate_states.pop(channel, None)
-                self.io_candidate_since.pop(channel, None)
+                self.io_candidates.pop(channel, None)
+                continue
+            candidate = self.io_candidates.get(channel)
+            if candidate is None or candidate[0] != current_state:
+                self.io_candidates[channel] = (current_state, observed_ns)
+                continue
+            if observed_ns - candidate[1] < debounce_ns:
                 continue
 
-            # 首次发现新电平时建立候选并开始计时。
-            if self.io_candidate_states.get(channel) != current_state:
-                self.io_candidate_states[channel] = current_state
-                self.io_candidate_since[channel] = current_monotonic
-                continue
-
-            # 候选电平未达到稳定期限时继续等待有效读取。
-            candidate_since = self.io_candidate_since[channel]
-            if current_monotonic - candidate_since < debounce_seconds:
-                continue
-
-            # 确认稳定变化并清除该通道的候选计时。
             self.io_previous_states[channel] = current_state
-            self.io_candidate_states.pop(channel, None)
-            self.io_candidate_since.pop(channel, None)
+            del self.io_candidates[channel]
+            if confirmed_state is None:
+                previous_state, receipt = self.io_recovery_channels.pop(channel)
+                baseline = RuntimeEvent(EventType.IO_BASELINE_RECEIVED, machine_id, payload=current_state)
+                await self.publish_event(baseline)
+                if current_state:
+                    logger.info("IO通信恢复，等待现场停止复位", extra={"machine_id": machine_id})
+                    if previous_state is False:
+                        self.schedule_io_audit(partial(self.save_recovery_warning, baseline, time.time(), receipt))
+                else:
+                    logger.debug("IO通信恢复，通道%s，已关闭", channel, extra={"machine_id": machine_id})
+                continue
 
             # 记录确认后的 DI 变化及待投递信号。
             signal_name = "机器启动信号" if current_state else "机器关闭信号"
@@ -1356,7 +1347,7 @@ class SystemRuntime:
         Args:
             component: 任务名称及机器身份。
             run_worker: 持续运行的异步任务入口。
-            allow_completion: 是否允许任务在本机设备故障后自行结束。
+            allow_completion: 是否允许任务自行完成，例如单次审计或设备故障后结束监听。
 
         Returns:
             返回示例：
@@ -1616,8 +1607,9 @@ class SystemRuntime:
         await asyncio.gather(*self.worker_tasks, return_exceptions=True)
         self.worker_tasks.clear()
 
-        # 等待独立 IO 中断异常保存完成后再关闭数据库。
-        await asyncio.gather(*self.io_interruption_tasks)
+        # 等待 IO 中断及单机恢复异常保存完成后再关闭数据库。
+        await asyncio.gather(*self.io_audit_tasks)
+        self.io_recovery_channels.clear()
 
         # 等待 OCR 异常保存完成，避免提前关闭数据库。
         if self.ocr_failure_task is not None:

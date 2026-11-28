@@ -98,7 +98,7 @@ io:
   modbus_poll_interval_ms: 50     # 读取 DI 状态的间隔，单位毫秒；50 = 每隔约 50 毫秒轮询一次。
   di_debounce_ms: 150     # DI 状态变化需要持续稳定的时间，单位毫秒；用于过滤信号抖动。
   modbus_reconnect_interval_ms: 1000      # 确认 IO 通信中断后，再次尝试读取的等待间隔，单位毫秒。
-  io_failure_confirm_ms: 1000     # 连续读不到有效 DI 状态多久才判定 IO 中断，单位毫秒。
+  io_failure_confirm_ms: 1000     # IO 中断确认期限，也是启动首读的重试窗口，单位毫秒。
   io_machine_channels:      # 机器ID 与 DI通道的映射关系
     '1': 0
     '2': 1

@@ -79,7 +79,7 @@ class EventType(str, Enum):
     MACHINE_CLOSED = "MachineClosed"  # 机器正常关闭
     SHUTDOWN = "Shutdown"  # 应用退出
     IO_INTERRUPTED = "IOInterrupted"  # IO 读取中断
-    IO_BASELINE_RECEIVED = "IOBaselineReceived"  # IO 恢复后的首份电平
+    IO_BASELINE_RECEIVED = "IOBaselineReceived"  # IO 恢复后按通道确认的稳定基线
     CAPTURE_COMPLETED = "CaptureCompleted"  # 整轮采集结果
     CAPTURE_FAILED = "CaptureFailed"  # 相机采集设备故障
     CAPTURE_SETTINGS_FAILED = "CaptureSettingsFailed"  # 本轮拍摄参数被拒绝

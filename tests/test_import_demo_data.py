@@ -189,7 +189,7 @@ def test_event_filters_context_and_batch_handling(isolated, demo):
         events = data(client.get(base))["events"]
         assert len(events) == demo["events"] and {row["handling_status"] for row in events} == {"pending", "handled"}
         alarms = data(client.get(base, params={"system_only": True, "keyword": "Modbus"}))["events"]
-        assert len(alarms) == 1 and alarms[0]["occurrence_count"] == 3
+        assert len(alarms) == 3 and all(alarm["occurrence_count"] == 1 for alarm in alarms)
         assert {event["event_type"] for event in events if event["cycle_id"]} == {"CaptureFailed", "OCRTimeout"}
         for event in events:
             event_id = event["abnormal_event_id"]

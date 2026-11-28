@@ -308,8 +308,8 @@ async def test_slow_log_listener_does_not_block_di_event_loop(isolated_root_logg
             self.config = SimpleNamespace(io_machine_channels={"machine-1": 0}, di_debounce_ms=0)
             self.machines = {"machine-1": FakeMachine()}
             self.io_previous_states = {}
-            self.io_candidate_states = {}
-            self.io_candidate_since = {}
+            self.io_candidates = {}
+            self.io_recovery_channels = {}
             self.received_event_types = []
 
         async def enqueue_machine_signal(self, event_type, machine_id):

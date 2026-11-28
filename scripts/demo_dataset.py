@@ -259,7 +259,7 @@ def write_events(database: Database, now: datetime) -> tuple[int, dict[Path, lis
         now: 统一的 UTC 导入时刻。
 
     Returns:
-        合并后的异常数及各相对日志路径下的 UTF-8 日志行。
+        实际保存的异常数及各相对日志路径下的 UTF-8 日志行。
     """
     stations = database.machine_repo.list_overview_machines()
     capture_machine = str(stations[2]["machine_id"])
@@ -267,7 +267,7 @@ def write_events(database: Database, now: datetime) -> tuple[int, dict[Path, lis
     capture_time = now - timedelta(minutes=13)
     ocr_time = now - timedelta(minutes=7)
 
-    # 持续故障按同因合并。失败周期单独编号，仅写入异常和日志。
+    # 每次 IO 中断独立留档。失败周期单独编号，仅写入异常和日志。
     events = [
         (now - timedelta(days=3), ocr_machine, None, EventType.CAPTURE_FAILED,
          "海康相机连接中断", "连接已恢复", True),

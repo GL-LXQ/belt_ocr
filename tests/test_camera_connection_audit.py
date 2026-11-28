@@ -1006,3 +1006,162 @@ async def test_initial_io_logs_match_closed_or_waiting_for_reset_state(
                 assert record.levelno == logging.DEBUG
     finally:
         await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("responses", "starts", "waits", "ready"), [
+    ([(500, None), (900, [True]), (1200, [True, False, True, False])], [0, 550, 950], [50, 50], True),
+    ([(950, None)], [0], [50], False),
+    ([(980, [False])], [0], [20], False),
+    ([(949, None), (1100, [True])], [0, 999], [50], False),
+], ids=["late_complete_response", "retry_at_deadline", "short_remaining_window", "late_short_response"])
+async def test_initial_io_retries_only_inside_startup_window(
+    camera_environment, monkeypatch, responses, starts, waits, ready,
+):
+    """通过正式启动入口验证重试间隔、截止边界和完整基线。"""
+    configuration, _ = camera_environment
+    runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
+    monkeypatch.setattr(runtime, "listen_io", AsyncMock())
+    elapsed_ms = 0
+    read_times = []
+    wait_times = []
+    samples = iter(responses)
+
+    async def read_inputs(client, *, address, count):
+        nonlocal elapsed_ms
+        assert not runtime.has_started and not runtime.accepting_signals and not runtime.io_previous_states
+        assert count == 4
+        read_times.append(elapsed_ms)
+        elapsed_ms, states = next(samples)
+        return states
+
+    async def wait_interval(seconds):
+        nonlocal elapsed_ms
+        wait_ms = round(seconds * 1000)
+        wait_times.append(wait_ms)
+        elapsed_ms += wait_ms
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(FakeModbusClient, "read_discrete_inputs", read_inputs)
+    clock = SimpleNamespace(monotonic_ns=lambda: elapsed_ms * 1_000_000, monotonic=time.monotonic, time=time.time)
+    monkeypatch.setattr(system_runtime_module, "time", clock)
+    monkeypatch.setattr(system_runtime_module, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": wait_interval})))
+    status = Mock()
+    try:
+        if ready:
+            await runtime.start(notify_io_status=status)
+            assert runtime.has_started and runtime.accepting_signals
+            assert [machine.waiting_cycle_reset for machine in runtime.machines.values()] == [True, False, True, False]
+            status.assert_called_once_with("connected")
+        else:
+            with pytest.raises(RuntimeError, match="无法读取完整 IO/DI 状态"):
+                await runtime.start(notify_io_status=status)
+            assert runtime.stopping and not runtime.accepting_signals
+            status.assert_not_called()
+        assert read_times == starts and wait_times == waits
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_during", ["interval", "read"])
+async def test_stop_during_initial_io_retry_cleans_up_without_baseline(camera_environment, monkeypatch, cancel_during):
+    configuration, _ = camera_environment
+    runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
+    entered_read = asyncio.Event()
+    finish_read = asyncio.Event()
+    calls = 0
+
+    async def read_inputs(client, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            if cancel_during == "interval":
+                asyncio.get_running_loop().call_soon(runtime.request_stop)
+            return None
+        entered_read.set()
+        await finish_read.wait()
+        return [True] * kwargs["count"]
+
+    monkeypatch.setattr(FakeModbusClient, "read_discrete_inputs", read_inputs)
+    status = Mock()
+    startup = asyncio.create_task(runtime.start(notify_io_status=status))
+    try:
+        if cancel_during == "read":
+            await asyncio.wait_for(entered_read.wait(), 2)
+            runtime.request_stop()
+            finish_read.set()
+        await asyncio.wait_for(startup, 2)
+        assert calls == (1 if cancel_during == "interval" else 2)
+        assert runtime.shutdown_task.done() and not runtime.io_previous_states
+        assert not runtime.has_started and not runtime.accepting_signals and runtime.failure is None
+        assert runtime.database.anchor_connection is None and runtime.worker_tasks == []
+        status.assert_not_called()
+    finally:
+        finish_read.set()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fatal_error", [ValueError("响应解码失败"), PermissionError("权限不足")])
+async def test_initial_io_fatal_error_exits_on_that_read(camera_environment, monkeypatch, fatal_error):
+    configuration, _ = camera_environment
+    runtime = system_runtime_module.SystemRuntime(configuration, FakeOwnershipLock())
+    read = AsyncMock(side_effect=[None, fatal_error])
+    monkeypatch.setattr(FakeModbusClient, "read_discrete_inputs", read)
+    with pytest.raises(type(fatal_error)) as raised:
+        await runtime.start()
+    assert raised.value is fatal_error and runtime.failure is fatal_error
+    assert read.await_count == 2 and runtime.shutdown_task.done()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_type", [EventType.IO_INTERRUPTED, EventType.IO_BASELINE_RECEIVED])
+async def test_io_polling_continues_during_audit_and_stop_drains_it(camera_environment, monkeypatch, blocked_type):
+    """后台写库暂停时仍能轮询和确认恢复，停止监测会等待写库完成。"""
+    configuration, _ = camera_environment
+    runtime = system_runtime_module.SystemRuntime(replace(
+        configuration, io_failure_confirm_ms=5, di_debounce_ms=5,
+        modbus_poll_interval_ms=1, modbus_reconnect_interval_ms=1,
+    ), FakeOwnershipLock())
+    write_started = threading.Event()
+    finish_write = threading.Event()
+    polled_while_writing = asyncio.Event()
+    interrupted = False
+    save_event = runtime.database.save_abnormal_event
+
+    def delay_audit(reason, **fields):
+        if fields.get("event_type") == blocked_type:
+            write_started.set()
+            assert finish_write.wait(5)
+        return save_event(reason, **fields)
+
+    async def read_inputs(client, **kwargs):
+        nonlocal interrupted
+        if not runtime.has_started:
+            return [False] * 4
+        if not interrupted:
+            interrupted = True
+            await asyncio.sleep(0.015)
+            return None
+        if write_started.is_set() and runtime.io_status == "connected":
+            polled_while_writing.set()
+        return [True, False, False, False]
+
+    monkeypatch.setattr(FakeModbusClient, "read_discrete_inputs", read_inputs)
+    monkeypatch.setattr(runtime.database, "save_abnormal_event", delay_audit)
+    try:
+        await runtime.start()
+        await asyncio.wait_for(polled_while_writing.wait(), 2)
+        stop = asyncio.create_task(runtime.stop())
+        await asyncio.wait_for(asyncio.gather(*runtime.worker_tasks, return_exceptions=True), 2)
+        assert not stop.done() and runtime.database.anchor_connection is not None
+        finish_write.set()
+        await asyncio.wait_for(stop, 2)
+        assert runtime.database.anchor_connection is None
+        assert {row["event_type"] for row in runtime.database.abnormal_event_repo.list_events()} == {
+            EventType.IO_INTERRUPTED.value, EventType.IO_BASELINE_RECEIVED.value,
+        }
+    finally:
+        finish_write.set()
+        await runtime.stop()

@@ -372,7 +372,7 @@ class MachineRuntime:
             pending_event = None
 
     def apply_io_baseline(self, is_open: bool) -> None:
-        """根据首份有效 DI 状态更新本机复位标志。
+        """根据启动或通信恢复时确认的 DI 基线更新本机复位标志。
 
         Args:
             is_open: True 表示 OPEN 电平，False 表示 CLOSED 电平。
@@ -381,7 +381,7 @@ class MachineRuntime:
             返回示例：
                 None  # 复位标志已更新，没有触发启动或关闭事件
         """
-        # 按首份有效电平更新等待复位状态。
+        # 按基线电平更新等待复位状态。
         self.waiting_cycle_reset = is_open
 
         # 现场已关闭或没有活动周期时，清除等待复位的旧周期编号。

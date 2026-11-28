@@ -393,7 +393,7 @@ class AppConfig:
     modbus_poll_interval_ms: int = 50  # DI 轮询间隔
     di_debounce_ms: int = 150  # DI 新状态的稳定确认时间，毫秒
     modbus_reconnect_interval_ms: int = 1000  # 确认 IO 中断后的重连等待间隔
-    io_failure_confirm_ms: int = 1000  # 连续未读到有效 DI 的中断确认期限
+    io_failure_confirm_ms: int = 1000  # IO 中断确认期限，也是启动首读的重试窗口
     io_machine_channels: dict[str, int] = field(default_factory=dict)  # 机器编号到 DI 索引的映射
     displacement_filter: DisplacementFilterConfig = field(
         default_factory=DisplacementFilterConfig
