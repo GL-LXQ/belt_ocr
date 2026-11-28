@@ -16,6 +16,7 @@ from src.config_util import AppConfig
 from src.camera.hikrobot_sdk import CameraFrame, PIXEL_TYPE_MONO8
 from src.debug.cycle_debug_report import CycleDebugReportWriter
 from src.enums import CycleState, EventType
+from src.exceptions import MvsError
 from src.frequency_adapter import FrequencyReading
 from src.models import FrequencyMeasurement, RuntimeEvent
 from src.ocr_pipeline.image_preprocess import ImagePreprocessor
@@ -634,6 +635,111 @@ async def test_capture_sdk_errors(capture_runtime, running):
     assert saved["event_type"] == "CaptureFailed" and saved["event_id"] == event.event_id
     detail = capture_runtime.database.abnormal_event_repo.get_event(saved["abnormal_event_id"])
     assert detail["traceback_text"] == "SDK 调用堆栈"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_phase", ["settings", "first_read", "partial_read"])
+async def test_capture_sdk_failure_reports_partial_ledger(
+    capture_runtime, simulated_frame_source, monkeypatch, tmp_path, failure_phase,
+):
+    """SDK 故障保留错误事件、停拍账本和故障前实际放行的原图。"""
+    machine = capture_runtime.machines["1"]
+    source = simulated_frame_source
+    machine.camera.sdk_camera = source.camera
+    sdk_error_code = 0x80000004 if failure_phase == "settings" else 0x80000000
+    if failure_phase == "settings":
+        source.parameter_values["AcquisitionFrameRate"] = 80
+        source.handle.MV_CC_SetFloatValue.side_effect = lambda name, value: sdk_error_code
+    else:
+        source.default_return_code = sdk_error_code
+        if failure_phase == "partial_read":
+            source.return_codes.extend([source.errors.MV_OK, source.errors.MV_OK])
+
+    report_directory = tmp_path / "reports"
+    writer = CycleDebugReportWriter(report_directory)
+    machine.cycle_debug_writer = writer
+    monkeypatch.setattr(machine.text_recognizer, "get_debug_thresholds", lambda: {})
+    monkeypatch.setattr(
+        text_recognizer_module, "analyze_no_text_frame",
+        lambda image, **options: SimpleNamespace(excluded=True, to_dict=lambda: {"excluded": True}),
+    )
+
+    try:
+        start_event = RuntimeEvent(EventType.MACHINE_STARTED, "1", received_monotonic=time.monotonic() - 0.5)
+        await machine.handle_machine_start(start_event)
+        cycle = machine.active_cycle
+        context = machine.cycle_contexts[cycle.cycle_id]
+        await asyncio.wait_for(context.capture_workflow_task, 1)
+        event = machine.queue.get_nowait()
+        try:
+            await machine.process_event(event)
+        finally:
+            machine.discard_event_payload(event)
+            machine.queue.task_done()
+
+        expected_event = EventType.CAPTURE_SETTINGS_FAILED if failure_phase == "settings" else EventType.CAPTURE_FAILED
+        assert event.event_type == expected_event
+        assert f"0x{sdk_error_code:08X}" in event.payload
+        assert cycle.state == CycleState.FAILED
+        assert context.capture_task.take_failed_result() is None
+        writer._executor.submit(lambda: None).result(timeout=3)
+        report_path, = report_directory.glob("*/report.json")
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert report["status"] == "capture_failed"
+        assert report["capture_error"] == event.payload
+        assert report["stop_reason"] == (
+            "capture_settings_failed" if failure_phase == "settings" else "capture_failed"
+        )
+        assert report["timings"]["start_to_capture_end_ms"] > 0
+        expected_count = int(failure_phase == "partial_read")
+        assert report["capture"]["retained_frame_count"] == expected_count
+        assert report["capture"]["cold_start_retained_frame_count"] == expected_count
+        assert report["capture"]["cold_start_skipped_frame_count"] == expected_count
+        assert (report["timings"]["start_to_first_frame_ms"] is not None) == bool(expected_count)
+        assert [frame["frame_number"] for frame in report["frames"]] == ([1] if expected_count else [])
+        assert len(list((report_path.parent / "frames").glob("*.jpg"))) == expected_count
+    finally:
+        writer.close()
+
+
+@pytest.mark.asyncio
+async def test_rejected_capture_task_reports_accepted_start(capture_runtime, monkeypatch, tmp_path):
+    """START 受理后相机拒绝建立采集任务，保存零帧报告并继续抛出原始错误。"""
+    machine = capture_runtime.machines["1"]
+    start_capture = machine.camera.start_capture
+
+    def make_camera_unavailable(*args, **kwargs):
+        machine.camera.sdk_camera.faulted = True
+        return start_capture(*args, **kwargs)
+
+    monkeypatch.setattr(machine.camera, "start_capture", make_camera_unavailable)
+    monkeypatch.setattr(machine.text_recognizer, "get_debug_thresholds", lambda: {})
+    writer = CycleDebugReportWriter(tmp_path / "reports")
+    machine.cycle_debug_writer = writer
+
+    try:
+        with pytest.raises(MvsError, match="相机不可用") as error:
+            await machine.handle_machine_start()
+
+        cycle = machine.active_cycle
+        context = machine.cycle_contexts[cycle.cycle_id]
+        assert not context.capture_result_pending
+        assert context.capture_task is None
+        assert context.frame_screening.cancelled
+        assert not machine.camera.sdk_camera.capture_lock.locked()
+        machine.camera.sdk_camera.start_grabbing.assert_not_called()
+        writer._executor.submit(lambda: None).result(timeout=3)
+        report_path, = (tmp_path / "reports").glob("*/report.json")
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert report["status"] == report["stop_reason"] == "capture_failed"
+        assert report["capture_error"] == str(error.value)
+        assert report["capture"]["retained_frame_count"] == report["capture"]["cold_start_retained_frame_count"] == 0
+        assert report["capture"]["cold_start_duration_ms"] == machine.machine_config.cold_start_duration_ms
+        assert report["timings"]["capture_ms"] == 0
+        assert report["timings"]["start_to_first_frame_ms"] is None
+        assert report["frames"] == []
+    finally:
+        writer.close()
 
 
 @pytest.mark.asyncio

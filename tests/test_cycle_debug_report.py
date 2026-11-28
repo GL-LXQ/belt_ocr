@@ -173,7 +173,7 @@ def test_offline_report_distinguishes_failed_and_empty_ocr():
 
 
 @pytest.mark.asyncio
-async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
+async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path, monkeypatch):
     """验证开启调试报告后完整记录无字、边缘、位移、截断、OCR 明细和离线页面。"""
     # 准备包含全部淘汰与放行路径的 6 帧序列。
     recognizer = _create_recognizer()
@@ -228,6 +228,7 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
     debug_directory = tmp_path / "debug_cycles"
     writer = CycleDebugReportWriter(debug_directory, max_cycles=5)
     published_events = []
+    monkeypatch.setattr("src.debug.cycle_debug_report.monotonic", lambda: 105.0001)
     runtime, worker = _create_machine_runtime(
         tmp_path,
         recognizer,
@@ -252,7 +253,13 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
                 "actual_frame_rate_fps": 20.0,
                 "retained_frame_count": 6,
                 "cold_start_skipped_frame_count": 19,
+                "cold_start_retained_frame_count": 3,
+                "cold_start_duration_ms": 240,
+                "cold_start_interval_ms": 50,
                 "capture_timeout_ms": 5000,
+                "start_to_first_frame_ms": 80.0,
+                "read_loop_finished_ms": 1310.0,
+                "max_frame_interval_ms": 40.5,
                 "frame_number_gap_count": 1,
                 "possible_missing_frame_count": 2,
                 "abnormal_image_count": 2,
@@ -285,9 +292,11 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
             _create_text_roi("BELT20260414A", text_x=320),
             _create_text_roi("BELT20260414A", text_x=440),
         ]
+        # 窗口前后两张帧的展示时间相同，分期仍由采集提供的保留数决定。
+        capture_offsets = (0.08, 0.16, 0.23999, 0.24, 0.4, 0.48)
         raw_frames = tuple(
-            _to_camera_frame(image, frame_number=index * 10, received_monotonic=100.0 + index * 0.08)
-            for index, image in enumerate(raw_images, start=1)
+            _to_camera_frame(image, frame_number=index * 10, received_monotonic=100.0 + offset)
+            for index, (image, offset) in enumerate(zip(raw_images, capture_offsets), start=1)
         )
         for index, raw_frame in enumerate(raw_frames, start=1):
             worker.submit_frame(screening, raw_frame, index)
@@ -350,6 +359,7 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
             "passed_displacement": 3,
             "discarded_displacement": 1,
             "truncated": 1,
+            "qualified": 2,
             "passed_screening": 0,
             "unscreened": 0,
             "entered_ocr": 2,
@@ -361,11 +371,24 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
         assert report["capture"]["actual_frame_rate_fps"] == 20.0
         assert report["capture"]["retained_frame_count"] == 6
         assert report["capture"]["cold_start_skipped_frame_count"] == 19
+        assert report["capture"]["cold_start_retained_frame_count"] == 3
+        assert report["capture"]["cold_start_duration_ms"] == 240
+        assert report["capture"]["cold_start_interval_ms"] == 50
+        assert report["capture"]["max_frame_interval_ms"] == 40.5
         assert report["capture"]["frame_number_gap_count"] == 1
         assert report["capture"]["packet_loss_frame_count"] == 1
         assert report["capture"]["lost_packet_count"] == 13
         assert report["capture"]["invalid_payload_frame_count"] == 1
         assert report["capture"]["resulting_frame_rate_fps"] == 24.5
+
+        # 凑齐时间取末张有效合格帧，端到端耗时依据实际提交时钟。
+        assert report["frames"][2]["relative_ms"] == report["frames"][3]["relative_ms"] == 240.0
+        assert report["timings"]["start_to_first_frame_ms"] == 80.0
+        assert report["timings"]["start_to_first_qualified_frame_ms"] == 240.0
+        assert report["timings"]["start_to_last_qualified_frame_ms"] == 400.0
+        assert report["timings"]["start_to_capture_end_ms"] == 1310.0
+        assert report["timings"]["capture_ms"] == 1250.0
+        assert report["timings"]["total_elapsed_ms"] == pytest.approx(5000.1)
 
         # 验证相位位移阈值配置已写入报告。
         assert report["thresholds"]["min_shift_px"] == 100.0
@@ -453,12 +476,13 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_cycle_debug_report_written_when_all_frames_filtered(tmp_path):
+async def test_cycle_debug_report_written_when_all_frames_filtered(tmp_path, monkeypatch):
     """验证初筛后没有合格帧时仍完整落盘原始帧和淘汰明细。"""
     recognizer = _create_recognizer()
     debug_directory = tmp_path / "debug_cycles"
     writer = CycleDebugReportWriter(debug_directory, max_cycles=5)
     published_events = []
+    monkeypatch.setattr("src.debug.cycle_debug_report.monotonic", lambda: 50.625)
     runtime, worker = _create_machine_runtime(tmp_path, recognizer, writer, published_events)
 
     try:
@@ -494,6 +518,10 @@ async def test_cycle_debug_report_written_when_all_frames_filtered(tmp_path):
         assert report["funnel"]["captured"] == 2
         assert report["funnel"]["discarded_no_text"] == 2
         assert report["funnel"]["entered_ocr"] == 0
+        assert report["funnel"]["qualified"] == 0
+        assert report["timings"]["start_to_first_qualified_frame_ms"] is None
+        assert report["timings"]["start_to_last_qualified_frame_ms"] is None
+        assert report["timings"]["total_elapsed_ms"] == 625.0
         assert report["ocr_final"]["review_reason"] == "初筛无合格图片"
     finally:
         worker.close()
@@ -501,7 +529,7 @@ async def test_cycle_debug_report_written_when_all_frames_filtered(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_cycle_debug_report_written_on_ocr_failure_and_write_error_never_breaks_cycle(tmp_path):
+async def test_cycle_debug_report_written_on_ocr_failure_and_write_error_never_breaks_cycle(tmp_path, monkeypatch):
     """验证 OCR 失败会补写报告，且调试写盘异常不会影响正常周期提交。"""
     recognizer = _create_recognizer()
     ocr_process = Mock()
@@ -522,6 +550,7 @@ async def test_cycle_debug_report_written_on_ocr_failure_and_write_error_never_b
     debug_directory = tmp_path / "debug_cycles"
     writer = CycleDebugReportWriter(debug_directory, max_cycles=5)
     published_events = []
+    monkeypatch.setattr("src.debug.cycle_debug_report.monotonic", lambda: 61.25)
     runtime, worker = _create_machine_runtime(tmp_path, recognizer, writer, published_events)
 
     try:
@@ -551,6 +580,7 @@ async def test_cycle_debug_report_written_on_ocr_failure_and_write_error_never_b
         report = json.loads((debug_directory / manifest[0]["folder"] / "report.json").read_text(encoding="utf-8"))
         assert report["status"] == "ocr_failed"
         assert "模型推理超时" in report["ocr_final"]["error"]
+        assert report["timings"]["total_elapsed_ms"] == 1250.0
 
         # 实际推理失败仍按 OCR 归因，保留原异常堆栈和报告。
         await runtime.process_event(published_events[0])
@@ -773,7 +803,63 @@ def test_failure_without_available_images_keeps_capture_summary(tmp_path):
         assert report["capture"]["cold_start_skipped_frame_count"] == 0
         assert report["funnel"]["captured"] == 0 and report["frames"] == []
         html = (report_path.parent / "index.html").read_text(encoding="utf-8")
-        assert "本轮无图可查，故障原因：${error}" in html
+        assert 'id="frame-empty"' in html
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize("capture_start_time", [20.0, None])
+def test_report_uses_pending_qualified_frames_and_handles_missing_start(tmp_path, monkeypatch, capture_start_time):
+    """OCR 启动前的合格帧计入时间点，超限帧截断，无 START 时保留账目。"""
+    cycle = Cycle(
+        "partial-screening", "1", "CAM-DEBUG", "FREQ-1", "cap",
+        datetime.now(timezone.utc).isoformat(), capture_start_time,
+        capture_summary={
+            "retained_frame_count": 4,
+            "cold_start_skipped_frame_count": 0,
+            "cold_start_retained_frame_count": 0,
+            "cold_start_duration_ms": 0,
+            "cold_start_interval_ms": 0,
+        },
+    )
+    raw_frame = _create_blank_roi(width=32, height=32)
+    raw_frames = tuple(
+        _to_camera_frame(raw_frame, frame_number=index, received_monotonic=20.0 + index / 10)
+        for index in range(1, 5)
+    )
+    frame_debug_records = {
+        1: {"stage_outcome": "discard_no_text"},
+        2: {"stage_outcome": "passed_screening"},
+        3: {"stage_outcome": "passed_screening"},
+        4: {"stage_outcome": "truncated"},
+    }
+    monkeypatch.setattr("src.debug.cycle_debug_report.monotonic", lambda: 21.125)
+    writer = CycleDebugReportWriter(tmp_path)
+    try:
+        submit_machine_cycle_debug_report(
+            writer, cycle, MachineConfig("1", "一号机", "CAM-DEBUG", "FREQ-1"),
+            SimpleNamespace(capture_qualified_frame_count=3), _create_recognizer(),
+            (), frame_debug_records, ocr_error="OCR 启动失败", raw_frames=raw_frames,
+        )
+        _wait_for_reports(writer)
+
+        report_path, = tmp_path.glob("*/report.json")
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert report["qualified_frame_limit"] == 3
+        assert report["funnel"]["qualified"] == 2
+        assert report["funnel"]["passed_displacement"] == 3
+        assert report["funnel"]["entered_ocr"] == 0
+        assert report["capture"]["cold_start_duration_ms"] == report["capture"]["cold_start_interval_ms"] == 0
+        timings = report["timings"]
+        if capture_start_time is None:
+            assert timings["total_elapsed_ms"] is None
+            assert timings["start_to_first_qualified_frame_ms"] is None
+            assert timings["start_to_last_qualified_frame_ms"] is None
+            assert all(frame["relative_ms"] is None for frame in report["frames"])
+        else:
+            assert timings["total_elapsed_ms"] == 1125.0
+            assert timings["start_to_first_qualified_frame_ms"] == 200.0
+            assert timings["start_to_last_qualified_frame_ms"] == 300.0
     finally:
         writer.close()
 

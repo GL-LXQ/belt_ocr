@@ -94,6 +94,7 @@ def test_zero_first_boxes_preserve_full_image_fallback(create_backend):
     )
     plan = backend._plan_detection_crops([], 500)
     assert plan["full_image_fallback"]
+    assert plan["crop_groups"] == []
     assert plan["crops"] == [{
         "crop_x1": 0,
         "crop_x2": 500,

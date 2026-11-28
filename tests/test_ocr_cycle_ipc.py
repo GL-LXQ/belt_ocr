@@ -709,7 +709,7 @@ def test_diagnostics_capture_only_sent_frames(create_protocol_manager, monkeypat
 
 
 def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_connection):
-    """验证真实 Worker 在开启诊断时还原一检、聚组、判向、二检合并与跳过框坐标。"""
+    """验证真实 Worker 还原检测与分组坐标，区分合并组、扩边裁剪和整图兜底。"""
     configuration = OcrPipelineConfig(roi=ROIConfig(x=0, y=0, w=40, h=20))
     configuration.ocr.image_batch_size = 4
 
@@ -719,7 +719,7 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
 
         def process_preprocessed_cycle(self, images, *, diagnostic_callback=None):
             assert diagnostic_callback is not None
-            # 发送第一检原始框和裁剪计划（含有效组、滤除组和裁剪带）。
+            # 第一帧合并两个有效组，第二帧零框后使用整图兜底，第三帧没有阶段产物。
             diagnostic_callback({
                 "stage": "detection_pass",
                 "pass_name": "first",
@@ -727,8 +727,12 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
                 "elapsed_ms": 18.4,
                 "image_indices": [0, 1],
                 "polygons_by_image": [
-                    [[[4, 4], [20, 4], [20, 12], [4, 12]]],
-                    [[[6, 4], [14, 4], [14, 10], [6, 10]]],
+                    [
+                        [[4, 4], [20, 4], [20, 12], [4, 12]],
+                        [[22, 4], [28, 4], [28, 12], [22, 12]],
+                        [[30, 6], [36, 6], [36, 10], [30, 10]],
+                    ],
+                    [],
                 ],
             })
             diagnostic_callback({
@@ -743,6 +747,13 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
                             "y_max": 12.0,
                             "first_box_indices": [0],
                         },
+                        {
+                            "x_min": 22.0,
+                            "y_min": 4.0,
+                            "x_max": 28.0,
+                            "y_max": 12.0,
+                            "first_box_indices": [1],
+                        },
                     ],
                     "filtered_initial_groups": [
                         {
@@ -750,17 +761,29 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
                             "y_min": 6.0,
                             "x_max": 36.0,
                             "y_max": 10.0,
-                            "first_box_indices": [1],
+                            "first_box_indices": [2],
+                        },
+                    ],
+                    "crop_groups": [
+                        {
+                            "x_min": 4.0,
+                            "x_max": 28.0,
+                            "first_box_indices": [0, 1],
                         },
                     ],
                     "crops": [
                         {
                             "crop_index": 0,
                             "crop_x1": 2,
-                            "crop_x2": 24,
+                            "crop_x2": 32,
                         },
                     ],
                     "full_image_fallback": False,
+                    "parameters": {
+                        "det_initial_group_gap_px": 25,
+                        "det_crop_group_gap_px": 300,
+                        "det_crop_margin_px": 40,
+                    },
                 },
             })
             diagnostic_callback({
@@ -769,7 +792,8 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
                 "plan": {
                     "initial_groups": [],
                     "filtered_initial_groups": [],
-                    "crops": [],
+                    "crop_groups": [],
+                    "crops": [{"crop_x1": 0, "crop_x2": images[1][0].shape[1]}],
                     "full_image_fallback": True,
                 },
             })
@@ -857,6 +881,11 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
                 },
             })
             diagnostic_callback({
+                "stage": "detection_final",
+                "image_index": 1,
+                "summary": {"candidates": [], "skipped_boxes": []},
+            })
+            diagnostic_callback({
                 "stage": "cycle_timing",
                 "recognition_started": True,
                 "recognition_elapsed_ms": 31.2,
@@ -864,26 +893,37 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
             return [{"blocks": []} for _ in images]
 
     connection = create_worker_connection(configuration, DiagnosticEngine)
-    images = build_preprocessed_images(2)
-    connection.send(("recognize", 1, "cycle-diag-worker", 2, True))
+    images = build_preprocessed_images(3)
+    connection.send(("recognize", 1, "cycle-diag-worker", 3, True))
     for frame_id, width, height, channels, pixels, metadata in images:
         connection.send(("preprocessed", frame_id, width, height, channels, metadata))
         connection.send_bytes(pixels)
-    assert connection.recv() == ("received", 1, 2)
+    assert connection.recv() == ("received", 1, 3)
     assert connection.recv() == ("image", 1, "frame-0", {"blocks": []})
     assert connection.recv() == ("image", 1, "frame-1", {"blocks": []})
+    assert connection.recv() == ("image", 1, "frame-2", {"blocks": []})
 
     kind, request_id, payload = connection.recv()
     assert (kind, request_id) == ("diagnostics", 1)
-    assert connection.recv() == ("complete", 1, 2)
+    assert connection.recv() == ("complete", 1, 3)
 
     # 核对元数据 (scale=2, off_x=0/1, off_y=7, output_scale=(1.5, 2.0)) 还原后的坐标。
     frame0_det = payload["per_frame_detection"]["frame-0"]
-    assert frame0_det["first_polygons"] == [[[3, 18], [15, 18], [15, 26], [3, 26]]]
+    assert frame0_det["first_polygons"] == [
+        [[3, 18], [15, 18], [15, 26], [3, 26]],
+        [[16, 18], [21, 18], [21, 26], [16, 26]],
+        [[22, 20], [27, 20], [27, 24], [22, 24]],
+    ]
     assert frame0_det["initial_groups"] == [
         {
             "bbox": [3, 18, 15, 26],
             "width": 12,
+            "height": 8,
+            "box_count": 1,
+        },
+        {
+            "bbox": [16, 18, 21, 26],
+            "width": 5,
             "height": 8,
             "box_count": 1,
         },
@@ -899,10 +939,17 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
     assert frame0_det["crops"] == [
         {
             "x1": 2,
-            "x2": 18,
-            "width": 16,
+            "x2": 24,
+            "width": 22,
         },
     ]
+    assert frame0_det["crop_groups"] == [{"x1": 3, "x2": 21, "width": 18, "box_count": 2}]
+    assert frame0_det["group_parameters"] == {
+        "initial_group_gap_px": 25,
+        "crop_group_gap_px": 300,
+        "crop_margin_px": 40,
+    }
+    assert frame0_det["second_detection_completed"] is True
     assert frame0_det["second_boxes"] == [
         {
             "polygon": [[3, 18], [15, 18], [15, 26], [3, 26]],
@@ -918,7 +965,15 @@ def test_actual_worker_collects_and_restores_cycle_diagnostics(create_worker_con
             "ratio": 1.65,
         },
     ]
-    assert payload["per_frame_detection"]["frame-1"]["full_image_fallback"] is True
+    frame1_det = payload["per_frame_detection"]["frame-1"]
+    assert frame1_det["full_image_fallback"] is True
+    assert frame1_det["crop_groups"] == []
+    assert frame1_det["crops"] == [{"x1": 2, "x2": 32, "width": 30}]
+    assert frame1_det["second_detection_completed"] is True
+    assert frame1_det["second_boxes"] == []
+    frame2_det = payload["per_frame_detection"]["frame-2"]
+    assert "crop_groups" not in frame2_det
+    assert frame2_det["second_detection_completed"] is False
 
     # 核对判向摘要和阶段耗时。
     assert payload["orientation"]["direction"] == 0

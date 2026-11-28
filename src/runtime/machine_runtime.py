@@ -631,6 +631,7 @@ class MachineRuntime:
         # 登记相机采集流程，由采集器直接提交采集。
         cycle_context.capture_result_pending = True
         capture_arguments = {}
+        collect_debug = self.cycle_debug_writer is not None
         if self.frame_screening_worker is not None:
             # 初筛异常只停止所属采集，不修改相机硬件故障状态。
             def stop_failed_frame_processing(error: OCRProcessingError) -> None:
@@ -653,7 +654,7 @@ class MachineRuntime:
                 self.config.capture_qualified_frame_count,
                 sensor_roi_y=self.machine_config.camera_region[1],
                 displacement_config=self.machine_config.displacement_filter,
-                collect_debug=self.cycle_debug_writer is not None,
+                collect_debug=collect_debug,
             )
             cycle_context.frame_screening = screening
             screening.completion.add_done_callback(
@@ -669,23 +670,43 @@ class MachineRuntime:
         # 为采集任务传入本次监测的单机拍摄参数。
         if self.machine_config.capture_fps is not None:
             capture_arguments["capture_fps"] = self.machine_config.capture_fps
+        if collect_debug:
+            capture_arguments["collect_debug"] = True
 
         # 启动失败时关闭本轮图片入口并取消尚未执行的初筛。
+        cold_start_duration_ms = self.machine_config.cold_start_duration_ms
+        cold_start_interval_ms = self.machine_config.cold_start_interval_ms
         try:
             cycle_context.capture_task, cycle_context.capture_workflow_task = (
                 self.camera.start_capture(
                     cycle.cycle_id,
                     cycle.capture_start_time,
-                    cold_start_duration_ms=self.machine_config.cold_start_duration_ms,
-                    cold_start_interval_ms=self.machine_config.cold_start_interval_ms,
+                    cold_start_duration_ms=cold_start_duration_ms,
+                    cold_start_interval_ms=cold_start_interval_ms,
                     **capture_arguments,
                 )
             )
-        except Exception:
+        except Exception as error:
             if cycle_context.frame_screening is not None:
                 cycle_context.frame_screening.cancel()
                 cycle_context.frame_screening.finish_capture()
             cycle_context.capture_result_pending = False
+
+            # 相机在建立采集任务前拒绝启动时，本轮没有有效帧。
+            if collect_debug and isinstance(error, MvsError):
+                cycle.capture_summary = {
+                    "capture_duration_seconds": 0.0,
+                    "capture_timeout_ms": self.camera.capture_timeout_ms,
+                    "received_frame_count": 0,
+                    "retained_frame_count": 0,
+                    "cold_start_skipped_frame_count": 0,
+                    "cold_start_retained_frame_count": 0,
+                    "cold_start_duration_ms": cold_start_duration_ms,
+                    "cold_start_interval_ms": cold_start_interval_ms if cold_start_duration_ms else 0,
+                    "target_capture_fps": self.machine_config.capture_fps,
+                    "stop_reason": "capture_failed",
+                }
+                self._submit_cycle_debug_report(cycle, (), {}, capture_error=str(error))
             raise
         cycle_context.capture_workflow_task.add_done_callback(
             lambda task: self.handle_capture_workflow_finished(task, cycle.cycle_id)
@@ -1103,7 +1124,7 @@ class MachineRuntime:
         cycle = cycle_context.cycle
 
         if event.event_type in {EventType.CAPTURE_FAILED, EventType.CAPTURE_SETTINGS_FAILED}:
-            await self.handle_capture_failed(cycle, event)
+            await self.handle_capture_failed(cycle_context, event)
             return
 
         # 收到周期超时时，只处理尚未关闭的当前周期。
@@ -1315,16 +1336,20 @@ class MachineRuntime:
             )
         )
 
-    async def handle_capture_failed(self, cycle: Cycle, event: RuntimeEvent) -> None:
+    async def handle_capture_failed(self, cycle_context: CycleContext, event: RuntimeEvent) -> None:
         """处理本轮参数拒绝或相机采集故障。
 
         Args:
-            cycle: 事件所属的周期档案。
+            cycle_context: 事件所属周期的运行资源。
             event: 包含相机错误信息的业务事件。
 
         Returns:
             None，本轮失败已处理，设备故障已单独登记。
         """
+        cycle = cycle_context.cycle
+        capture_task = cycle_context.capture_task
+        failed_result = capture_task.take_failed_result() if capture_task is not None else None
+
         # 通知界面当前机器的相机故障。
         if event.event_type == EventType.CAPTURE_FAILED and self.notify_camera_state is not None:
             self.notify_camera_state(
@@ -1332,6 +1357,22 @@ class MachineRuntime:
             )
 
         if cycle.state == CycleState.RUNNING:
+            # 保存故障前的采集账本和已完成的初筛明细。
+            if failed_result is not None:
+                cycle.capture_summary = failed_result.statistics
+                cycle.capture_summary["stop_reason"] = (
+                    "capture_settings_failed" if event.event_type == EventType.CAPTURE_SETTINGS_FAILED
+                    else "capture_failed"
+                )
+                screening = cycle_context.frame_screening
+                self._submit_cycle_debug_report(
+                    cycle,
+                    (),
+                    screening.get_debug_records() if screening is not None else {},
+                    capture_error=event.payload,
+                    raw_frames=failed_result.frames,
+                )
+
             # 通知界面本轮图像采集失败。
             if self.notify_cycle_progress is not None:
                 self.notify_cycle_progress(
@@ -2121,6 +2162,7 @@ class MachineRuntime:
         ocr_result: object | None = None,
         ocr_elapsed_ms: float | None = None,
         ocr_error: str | None = None,
+        capture_error: str | None = None,
         prepared_frames: tuple | None = None,
         raw_frames: tuple[CameraFrame, ...] = (),
     ) -> None:
@@ -2138,6 +2180,7 @@ class MachineRuntime:
             ocr_result=ocr_result,
             ocr_elapsed_ms=ocr_elapsed_ms,
             ocr_error=ocr_error,
+            capture_error=capture_error,
             prepared_frames=prepared_frames,
             raw_frames=raw_frames,
         )

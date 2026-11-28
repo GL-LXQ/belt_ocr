@@ -52,6 +52,14 @@ def run_worker_with_test_backend(connection, config_path, *, behavior):
                     "polygons_by_image": [[[[220, 50], [340, 50], [340, 90], [220, 90]]]],
                 })
                 diagnostic_callback({
+                    "stage": "detection_crop_plan",
+                    "image_index": 0,
+                    "plan": {
+                        "crop_groups": [{"x_min": 220, "x_max": 340, "first_box_indices": [0]}],
+                        "crops": [{"crop_x1": 180, "crop_x2": 380}],
+                    },
+                })
+                diagnostic_callback({
                     "stage": "orientation",
                     "direction": 0,
                     "status": "reliable",
@@ -182,9 +190,10 @@ async def test_cycle_debug_uses_real_ocr_process_and_ipc(tmp_path, monkeypatch, 
             assert report["ocr_final"]["recognized_lines"] == ["1234567A"]
             assert report["ocr_final"]["orientation"]["direction"] == 0
             assert report["timings"]["ocr_stages"]["first_det_ms"] == 12.5
-            assert report_frame["ocr"]["detection"]["first_polygons"] == [
-                [[220, 50], [340, 50], [340, 90], [220, 90]],
-            ]
+            detection = report_frame["ocr"]["detection"]
+            assert detection["first_polygons"] == [[[220, 50], [340, 50], [340, 90], [220, 90]]]
+            assert detection["crop_groups"] == [{"x1": 220, "x2": 340, "width": 120, "box_count": 1}]
+            assert detection["crops"] == [{"x1": 180, "x2": 380, "width": 200}]
             assert report_frame["stage_outcome"] == "evidence"
     finally:
         try:

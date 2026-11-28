@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import threading
+from time import monotonic
 
 import cv2
 import numpy as np
@@ -99,7 +100,7 @@ def _build_manifest_entry(folder_name: str, report: dict) -> dict:
         "entered_ocr": int(funnel.get("entered_ocr", 0)),
         "evidence": int(funnel.get("evidence", 0)),
         "needs_review": bool(ocr_final.get("review_reason")),
-        "has_error": bool(ocr_final.get("error")),
+        "has_error": bool(report.get("capture_error") or ocr_final.get("error")),
     }
 
 
@@ -218,6 +219,8 @@ def build_cycle_debug_report(
     ocr_debug: dict | None = None,
     ocr_result: OCRResult | None = None,
     ocr_elapsed_ms: float | None = None,
+    total_elapsed_ms: float | None = None,
+    capture_error: str | None = None,
     ocr_error: str | None = None,
     enhanced_frame_ids: set[str] | None = None,
     machine_context: dict | None = None,
@@ -235,6 +238,8 @@ def build_cycle_debug_report(
         ocr_debug: OCR 终选阶段收集的逐帧识别行、检测、判向和投票明细，可选。
         ocr_result: 本轮 OCR 结果对象，失败时为 None。
         ocr_elapsed_ms: 本轮 OCR 推理耗时毫秒数，未执行时为 None。
+        total_elapsed_ms: 从 START 到提交报告的单调时钟耗时。
+        capture_error: 相机采集失败的原因。
         ocr_error: 本轮 OCR 或准备失败原因，正常时为 None。
         enhanced_frame_ids: 已生成增强调试图的帧编号集合，可选。
         machine_context: 本轮生效的相机 ROI、曝光和增益参数，可选。
@@ -291,10 +296,14 @@ def build_cycle_debug_report(
         }
 
     # 按采集顺序合并每帧的采集、初筛和 OCR 明细。
+    capture_start_time = getattr(cycle, "capture_start_time", None)
     frames_payload: list[dict] = []
     for frame_index, cycle_frame in enumerate(cycle_frames, start=1):
         source_record = frame_debug_records.get(frame_index) or {}
-        relative_ms = max(0.0, (cycle_frame.captured_monotonic - cycle.capture_start_time) * 1000)
+        relative_ms = (
+            round(max(0.0, (cycle_frame.captured_monotonic - capture_start_time) * 1000), 1)
+            if capture_start_time is not None else None
+        )
         stage_outcome = source_record.get("stage_outcome") or "unscreened"
         if cycle_frame.frame_id in sent_frame_ids:
             stage_outcome = "evidence" if cycle_frame.frame_id in selected_evidence_ids else "ocr"
@@ -323,7 +332,7 @@ def build_cycle_debug_report(
             "frame_id": cycle_frame.frame_id,
             "frame_number": getattr(camera_frame, "frame_number", None),
             "captured_at": cycle_frame.captured_at,
-            "relative_ms": round(relative_ms, 1),
+            "relative_ms": relative_ms,
             "lost_packet_count": getattr(camera_frame, "lost_packet_count", 0),
             "roi_size": source_record.get("roi_size") or [
                 getattr(camera_frame, "width", 0),
@@ -353,7 +362,10 @@ def build_cycle_debug_report(
     entered_ocr = sum(1 for item in frames_payload if item["stage_outcome"] in ("ocr", "evidence"))
     pending_ocr = sum(1 for item in frames_payload if item["stage_outcome"] == "passed_screening")
     unscreened_count = sum(1 for item in frames_payload if item["stage_outcome"] == "unscreened")
-    passed_displacement = truncated_count + entered_ocr + pending_ocr
+    qualified_frames = [
+        item for item in frames_payload if item["stage_outcome"] in ("passed_screening", "ocr", "evidence")
+    ]
+    passed_displacement = truncated_count + len(qualified_frames)
     evidence_count = sum(1 for item in frames_payload if item["stage_outcome"] == "evidence")
 
     # 整理采集摘要和各阶段耗时。
@@ -402,7 +414,9 @@ def build_cycle_debug_report(
         }
 
     # 根据执行结果确定本轮状态标识。
-    if ocr_error:
+    if capture_error:
+        status = "capture_failed"
+    elif ocr_error:
         status = "ocr_failed"
     elif not captured_count:
         status = "capture_failed"
@@ -422,9 +436,15 @@ def build_cycle_debug_report(
         "start_time": cycle.start_time,
         "local_time_text": local_time_text,
         "status": status,
+        "capture_error": capture_error,
         "stop_reason": capture_summary.get("stop_reason"),
         "qualified_frame_limit": qualified_frame_limit,
         "timings": {
+            "total_elapsed_ms": total_elapsed_ms,
+            "start_to_first_frame_ms": capture_summary.get("start_to_first_frame_ms"),
+            "start_to_first_qualified_frame_ms": qualified_frames[0]["relative_ms"] if qualified_frames else None,
+            "start_to_last_qualified_frame_ms": qualified_frames[-1]["relative_ms"] if qualified_frames else None,
+            "start_to_capture_end_ms": capture_summary.get("read_loop_finished_ms"),
             "capture_ms": capture_ms,
             "fps_prepare_ms": capture_summary.get("fps_prepare_ms"),
             "screening_ms": round(screening_ms, 1) if screening_ms is not None else None,
@@ -440,6 +460,9 @@ def build_cycle_debug_report(
             "received_frame_count": capture_summary.get("received_frame_count"),
             "retained_frame_count": capture_summary.get("retained_frame_count", captured_count),
             "cold_start_skipped_frame_count": int(capture_summary.get("cold_start_skipped_frame_count", 0)),
+            "cold_start_retained_frame_count": capture_summary.get("cold_start_retained_frame_count"),
+            "cold_start_duration_ms": capture_summary.get("cold_start_duration_ms"),
+            "cold_start_interval_ms": capture_summary.get("cold_start_interval_ms"),
             "abnormal_image_count": int(capture_summary.get("abnormal_image_count", 0)),
             "packet_loss_frame_count": int(capture_summary.get("packet_loss_frame_count", 0)),
             "lost_packet_count": int(capture_summary.get("lost_packet_count", 0)),
@@ -447,6 +470,7 @@ def build_cycle_debug_report(
             "capture_timeout_ms": capture_summary.get("capture_timeout_ms"),
             "frame_number_gap_count": int(capture_summary.get("frame_number_gap_count", 0)),
             "possible_missing_frame_count": int(capture_summary.get("possible_missing_frame_count", 0)),
+            "max_frame_interval_ms": capture_summary.get("max_frame_interval_ms"),
         },
         "hardware": dict(machine_context) if machine_context else None,
         "frequency": frequency_payload,
@@ -460,6 +484,7 @@ def build_cycle_debug_report(
             "passed_displacement": passed_displacement,
             "discarded_displacement": discarded_displacement,
             "truncated": truncated_count,
+            "qualified": len(qualified_frames),
             "passed_screening": pending_ocr,
             "unscreened": unscreened_count,
             "entered_ocr": entered_ocr,
@@ -483,6 +508,7 @@ def submit_machine_cycle_debug_report(
     ocr_debug: dict | None = None,
     ocr_result: OCRResult | None = None,
     ocr_elapsed_ms: float | None = None,
+    capture_error: str | None = None,
     ocr_error: str | None = None,
     prepared_frames: tuple | None = None,
     raw_frames: tuple[CameraFrame, ...] = (),
@@ -501,6 +527,7 @@ def submit_machine_cycle_debug_report(
         ocr_debug: OCR 终选阶段收集的调试明细，可选。
         ocr_result: 本轮 OCR 结果对象，失败时为 None。
         ocr_elapsed_ms: 本轮 OCR 推理耗时毫秒数，可选。
+        capture_error: 相机采集失败的原因，可选。
         ocr_error: 本轮 OCR 或准备失败原因，可选。
         prepared_frames: 进入 OCR 的增强帧元组，可选。
         raw_frames: 尚未生成周期帧时可用于恢复诊断的原始相机帧。
@@ -511,10 +538,14 @@ def submit_machine_cycle_debug_report(
     if debug_writer is None:
         return
     if (
-        not cycle_frames and not raw_frames and ocr_error is None
+        not cycle_frames and not raw_frames and capture_error is None and ocr_error is None
         and cycle.capture_summary.get("retained_frame_count") != 0
     ):
         return
+
+    # 在提交边界计时，采集与初筛的重叠时间只计一次。
+    capture_start_time = getattr(cycle, "capture_start_time", None)
+    total_elapsed_ms = (monotonic() - capture_start_time) * 1000 if capture_start_time is not None else None
 
     def build_report() -> tuple[dict, tuple[CycleFrame, ...], dict[int, np.ndarray] | None]:
         # 初筛未生成周期帧时，按采集顺序从原始帧恢复报告图片。
@@ -581,6 +612,8 @@ def submit_machine_cycle_debug_report(
             ocr_debug=ocr_debug,
             ocr_result=ocr_result,
             ocr_elapsed_ms=ocr_elapsed_ms,
+            total_elapsed_ms=total_elapsed_ms,
+            capture_error=capture_error,
             ocr_error=ocr_error,
             enhanced_frame_ids=enhanced_frame_ids,
             machine_context=machine_context,

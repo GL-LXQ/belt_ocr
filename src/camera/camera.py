@@ -44,6 +44,18 @@ class CaptureTask:
     frame_processing_error: OCRProcessingError | None = None  # 本轮图片交接错误
     cold_start_duration_ms: int = 0
     cold_start_interval_ms: int = DEFAULT_COLD_START_INTERVAL_MS
+    collect_debug: bool = False
+    _failed_result: CaptureResult | None = field(default=None, init=False, repr=False)
+
+    def take_failed_result(self) -> CaptureResult | None:
+        """取走停流后的故障采集快照，释放任务持有的原图引用。
+
+        Returns:
+            故障前的原图和采集统计，未保留故障快照时为 None。
+        """
+        result = self._failed_result
+        self._failed_result = None
+        return result
 
     def run_capture(self) -> CaptureResult:
         """循环采集图片，停止相机后返回整轮图片和统计。
@@ -64,6 +76,9 @@ class CaptureTask:
                         "invalid_payload_frame_count": 0,  # 其中 Mono8 长度异常帧数
                         "retained_frame_count": 0,  # 保存帧数
                         "cold_start_skipped_frame_count": 0,  # 冷启动跳过的有效帧数
+                        "cold_start_retained_frame_count": 0,  # 冷启动放行的有效帧数
+                        "cold_start_duration_ms": 0,  # 本轮冷启动窗口，关闭时为 0
+                        "cold_start_interval_ms": 0,  # 本轮冷启动抽帧间隔，关闭时为 0
                         "capture_timeout_ms": 3000,  # 采集安全超时上限
                         "qualified_frame_count": 24,  # 本轮目标合格帧数
                         "stop_reason": "qualified_frame_count",  # 停止原因
@@ -118,6 +133,7 @@ class CaptureTask:
         cold_start_interval_ns = self.cold_start_interval_ms * 1_000_000
         next_cold_start_slot_ns = None
         cold_start_skipped_frame_count = 0
+        cold_start_retained_frame_count = 0
 
         # 记录本轮开始前的 SDK 累计帧数和异常图像次数。
         initial_frame_count = self.sdk_camera.received_frame_count
@@ -236,6 +252,7 @@ class CaptureTask:
                             else:
                                 elapsed_slots = (elapsed_ns - next_cold_start_slot_ns) // cold_start_interval_ns
                                 next_cold_start_slot_ns += (elapsed_slots + 1) * cold_start_interval_ns
+                                cold_start_retained_frame_count += 1
 
                     # 只交接放行帧，保留帧按连续序号送入初筛。
                     if retain_frame:
@@ -294,6 +311,7 @@ class CaptureTask:
 
                 # 已分类停流错误保留采集首因，未知清理错误仍交给系统处理。
                 if capture_error is None or not isinstance(cleanup_error, MvsError):
+                    capture_error = cleanup_error
                     raise
             finally:
                 # 记录停止取流调用结束的时间。
@@ -309,13 +327,41 @@ class CaptureTask:
                     "possible_missing_frame_count": possible_missing_frame_count,
                 }
 
-        # 按主机收到的全部有效帧计算平均帧率。
-        capture_duration_seconds = (
-            read_loop_finished_at - sdk_ready_at if sdk_ready_at is not None else 0.0
-        )
-        actual_frame_rate_fps = 0.0
-        if capture_duration_seconds > 0:
-            actual_frame_rate_fps = (len(frames) + cold_start_skipped_frame_count) / capture_duration_seconds
+                # 正常采集和已开启调试的 SDK 故障使用同一套账本。
+                if capture_error is None or (self.collect_debug and isinstance(capture_error, MvsError)):
+                    capture_duration_seconds = (
+                        read_loop_finished_at - sdk_ready_at if sdk_ready_at is not None else 0.0
+                    )
+                    valid_frame_count = len(frames) + cold_start_skipped_frame_count
+                    actual_frame_rate_fps = (
+                        valid_frame_count / capture_duration_seconds if capture_duration_seconds > 0 else 0.0
+                    )
+                    start_to_first_frame_ms = (
+                        (first_frame_at - self.capture_start_time) * 1000 if first_frame_at is not None else None
+                    )
+                    capture_statistics = {
+                        "capture_duration_seconds": capture_duration_seconds,
+                        "received_frame_count": self.sdk_camera.received_frame_count - initial_frame_count,
+                        **self.frame_loss_statistics,
+                        "retained_frame_count": len(frames),
+                        "cold_start_skipped_frame_count": cold_start_skipped_frame_count,
+                        "cold_start_retained_frame_count": cold_start_retained_frame_count,
+                        "cold_start_duration_ms": self.cold_start_duration_ms,
+                        "cold_start_interval_ms": self.cold_start_interval_ms if cold_start_duration_ns else 0,
+                        "capture_timeout_ms": self.capture_timeout_ms,
+                        "qualified_frame_count": self.qualified_frame_count,
+                        "stop_reason": stop_reason,
+                        "actual_frame_rate_fps": actual_frame_rate_fps,
+                        "target_capture_fps": self.capture_fps,
+                        "accepted_capture_fps": accepted_capture_fps,
+                        "resulting_frame_rate_fps": resulting_frame_rate_fps,
+                        "fps_prepare_ms": fps_prepare_ms,
+                        "start_to_first_frame_ms": start_to_first_frame_ms,
+                        "read_loop_finished_ms": (read_loop_finished_at - self.capture_start_time) * 1000,
+                        "max_frame_interval_ms": max_frame_interval_ms,
+                    }
+                    if capture_error is not None:
+                        self._failed_result = CaptureResult(tuple(frames), capture_statistics)
 
         # 计算已完成的启动阶段耗时，未发生的阶段保留 None。
         sdk_prepare_ms = (
@@ -325,21 +371,12 @@ class CaptureTask:
             (first_frame_at - sdk_ready_at) * 1000
             if first_frame_at is not None else None
         )
-        start_to_first_frame_ms = (
-            (first_frame_at - self.capture_start_time) * 1000
-            if first_frame_at is not None else None
-        )
 
         # 统计提交到采集线程执行的排队时间。
         capture_thread_wait_ms = (
             (thread_started_at - self.capture_submitted_at) * 1000
             if self.capture_submitted_at is not None else 0.0
         )
-
-        # 计算取帧循环结束时间。
-        read_loop_finished_ms = (
-            read_loop_finished_at - self.capture_start_time
-        ) * 1000
 
         # 统计取帧循环超过安全超时和停止取流的耗时。
         capture_timeout_overrun_ms = (
@@ -356,45 +393,22 @@ class CaptureTask:
             if last_frame_at is not None else None
         )
 
-        # 统计 SDK 本轮接收的帧数。
-        received_frame_count = (
-            self.sdk_camera.received_frame_count - initial_frame_count
-        )
-
-        # 返回本轮全部帧和统计。
-        return CaptureResult(
-            frames=tuple(frames),
-            statistics={
-                "capture_duration_seconds": capture_duration_seconds,
-                "received_frame_count": received_frame_count,
-                **self.frame_loss_statistics,
-                "retained_frame_count": len(frames),
-                "cold_start_skipped_frame_count": cold_start_skipped_frame_count,
-                "capture_timeout_ms": self.capture_timeout_ms,
-                "qualified_frame_count": self.qualified_frame_count,
-                "stop_reason": stop_reason,
-                "actual_frame_rate_fps": actual_frame_rate_fps,
-                "target_capture_fps": self.capture_fps,
-                "accepted_capture_fps": accepted_capture_fps,
-                "resulting_frame_rate_fps": resulting_frame_rate_fps,
-                "capture_thread_wait_ms": capture_thread_wait_ms,
-                "sdk_prepare_ms": sdk_prepare_ms,
-                "fps_prepare_ms": fps_prepare_ms,
-                "first_frame_wait_ms": first_frame_wait_ms,
-                "start_to_first_frame_ms": start_to_first_frame_ms,
-                "read_loop_finished_ms": read_loop_finished_ms,
-                "capture_timeout_overrun_ms": capture_timeout_overrun_ms,
-                "stop_grabbing_ms": stop_grabbing_ms,
-                "read_call_count": read_call_count,
-                "empty_read_count": empty_read_count,
-                "max_read_frame_ms": max_read_frame_ms,
-                "max_frame_interval_ms": max_frame_interval_ms,
-                "last_frame_returned_ms": last_frame_returned_ms,
-                "first_frame_number": first_frame_number,
-                "last_frame_number": last_frame_number,
-                "nonincreasing_frame_number_count": nonincreasing_frame_number_count,
-            },
-        )
+        # 补齐取流诊断并返回本轮全部帧和统计。
+        capture_statistics.update({
+            "capture_thread_wait_ms": capture_thread_wait_ms,
+            "sdk_prepare_ms": sdk_prepare_ms,
+            "first_frame_wait_ms": first_frame_wait_ms,
+            "capture_timeout_overrun_ms": capture_timeout_overrun_ms,
+            "stop_grabbing_ms": stop_grabbing_ms,
+            "read_call_count": read_call_count,
+            "empty_read_count": empty_read_count,
+            "max_read_frame_ms": max_read_frame_ms,
+            "last_frame_returned_ms": last_frame_returned_ms,
+            "first_frame_number": first_frame_number,
+            "last_frame_number": last_frame_number,
+            "nonincreasing_frame_number_count": nonincreasing_frame_number_count,
+        })
+        return CaptureResult(frames=tuple(frames), statistics=capture_statistics)
 
 
 class Camera:
@@ -509,6 +523,7 @@ class Camera:
         capture_fps: float | None = None,
         cold_start_duration_ms: int = 0,
         cold_start_interval_ms: int = DEFAULT_COLD_START_INTERVAL_MS,
+        collect_debug: bool = False,
     ) -> tuple[CaptureTask, asyncio.Task]:
         """启动本轮采集任务，采集结束后一次性发送结果。
 
@@ -520,6 +535,7 @@ class Camera:
             capture_fps: 本轮开始取流前设置的固定帧率。
             cold_start_duration_ms: 从 START 起的软件抽帧窗口，0 表示关闭。
             cold_start_interval_ms: 冷启动窗口内的放行间隔，单位毫秒。
+            collect_debug: SDK 采集失败时是否保留本轮帧和统计供报告使用。
 
         Returns:
             返回示例：
@@ -551,6 +567,7 @@ class Camera:
                 capture_fps=capture_fps,
                 cold_start_duration_ms=cold_start_duration_ms,
                 cold_start_interval_ms=cold_start_interval_ms,
+                collect_debug=collect_debug,
             )
 
         except Exception:
@@ -688,6 +705,11 @@ class Camera:
                         "possible_missing_frame_count": 0,
                         "retained_frame_count": 0,
                         "cold_start_skipped_frame_count": 0,
+                        "cold_start_retained_frame_count": 0,
+                        "cold_start_duration_ms": capture_task.cold_start_duration_ms,
+                        "cold_start_interval_ms": (
+                            capture_task.cold_start_interval_ms if capture_task.cold_start_duration_ms else 0
+                        ),
                         "actual_frame_rate_fps": 0.0,
                         "target_capture_fps": capture_task.capture_fps,
                         "accepted_capture_fps": None,

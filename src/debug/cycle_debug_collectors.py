@@ -82,6 +82,7 @@ def build_worker_cycle_diagnostics(
             "filtered_initial_groups": [],
             "crops": [],
             "full_image_fallback": False,
+            "second_detection_completed": False,
             "second_boxes": [],
             "second_merge_sources": [],
             "second_skipped_boxes": [],
@@ -134,6 +135,19 @@ def build_worker_cycle_diagnostics(
                     _build_group_summary(group, metadata)
                     for group in plan.get("filtered_initial_groups", ())
                 ]
+
+                # 分别保留横向合并组与扩边后的实际裁剪区。
+                crop_groups = []
+                for group in plan.get("crop_groups", ()):
+                    left = _restore_point_to_roi(float(group["x_min"]), 0.0, metadata)[0]
+                    right = _restore_point_to_roi(float(group["x_max"]), 0.0, metadata)[0]
+                    crop_groups.append({
+                        "x1": left,
+                        "x2": right,
+                        "width": max(0, right - left),
+                        "box_count": len(group["first_box_indices"]),
+                    })
+                frame_record["crop_groups"] = crop_groups
                 crops = []
                 for crop in plan.get("crops", ()):
                     left = _restore_point_to_roi(float(crop["crop_x1"]), 0.0, metadata)[0]
@@ -145,6 +159,20 @@ def build_worker_cycle_diagnostics(
                     })
                 frame_record["crops"] = crops
                 frame_record["full_image_fallback"] = bool(plan.get("full_image_fallback", False))
+
+                # 透传一检聚组、合并和扩边门槛，供离线一检图例直接对照。
+                parameters = plan.get("parameters") or {}
+                group_parameters = {
+                    target: int(parameters[source])
+                    for source, target in (
+                        ("det_initial_group_gap_px", "initial_group_gap_px"),
+                        ("det_crop_group_gap_px", "crop_group_gap_px"),
+                        ("det_crop_margin_px", "crop_margin_px"),
+                    )
+                    if parameters.get(source) is not None
+                }
+                if group_parameters:
+                    frame_record["group_parameters"] = group_parameters
         elif stage == "orientation":
             orientation_event = event
         elif stage == "second_detection_box_merge":
@@ -170,6 +198,7 @@ def build_worker_cycle_diagnostics(
                 frame_id = cycle_frames[image_index]
                 metadata = metadatas[image_index]
                 frame_record = per_frame_detection[frame_id]
+                frame_record["second_detection_completed"] = True
                 frame_record["second_boxes"] = [
                     {
                         "polygon": _restore_polygon_to_roi(candidate["polygon"], metadata),

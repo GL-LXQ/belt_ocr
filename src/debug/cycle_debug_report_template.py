@@ -10,30 +10,30 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
   <style>
     :root {
       color-scheme: light;
-      --bg: #f2f5fa;
+      --bg: #f1f4f9;
       --surface: #ffffff;
       --surface-subtle: #f7f9fc;
-      --surface-muted: #eef3f9;
-      --border: #dbe3ee;
-      --border-soft: #e7edf5;
+      --surface-muted: #f2f5fa;
+      --border: #dce4ef;
+      --border-soft: #e9eef5;
       --border-strong: #c2cfe0;
-      --ink: #1e2a39;
-      --ink-regular: #415064;
-      --ink-muted: #617288;
-      --ink-faint: #8796ab;
+      --ink: #1a2433;
+      --ink-regular: #3e4e63;
+      --ink-muted: #64748b;
+      --ink-faint: #8c9bb0;
       --accent: #376dca;
       --accent-dark: #2556ae;
-      --accent-soft: #ebf1fb;
-      --accent-border: #c1d4f0;
-      --ok: #237a5e;
-      --ok-soft: #e9f4f0;
-      --ok-border: #badbd0;
-      --warn: #a76f1f;
-      --warn-soft: #faf3e6;
-      --warn-border: #e8d2ab;
-      --drop: #b54e4b;
-      --drop-soft: #faefee;
-      --drop-border: #ebcac9;
+      --accent-soft: #ebf2fc;
+      --accent-border: #bfd3f0;
+      --ok: #1f7a5c;
+      --ok-soft: #e8f5f0;
+      --ok-border: #b6dace;
+      --warn: #a46a18;
+      --warn-soft: #fbf4e6;
+      --warn-border: #e8d2a9;
+      --drop: #b84b48;
+      --drop-soft: #fbeeed;
+      --drop-border: #eccac8;
       --darkroom-shell: #101620;
       --darkroom-bar: #161f2d;
       --darkroom-footer: #0c1119;
@@ -46,7 +46,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       --mono: "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
       --sans: Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
       --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
-      --shadow-card: 0 2px 10px rgba(27, 42, 65, 0.045), 0 1px 2px rgba(27, 42, 65, 0.03);
+      --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.045), 0 4px 12px rgba(15, 23, 42, 0.025);
       --shadow-darkroom: 0 10px 28px rgba(13, 21, 34, 0.14), 0 2px 6px rgba(13, 21, 34, 0.08);
     }
 
@@ -333,7 +333,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
     .facts {
       display: flex;
       align-items: center;
-      gap: 7px;
+      gap: 10px;
       flex-wrap: nowrap;
       overflow-x: auto;
       scrollbar-width: none;
@@ -346,35 +346,23 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       display: none;
     }
 
-    .fact-divider {
-      width: 1px;
-      height: 12px;
-      background: var(--border);
-      flex: none;
-    }
-
     .fact-group {
       display: inline-flex;
-      align-items: center;
-      gap: 5px;
+      align-items: baseline;
+      gap: 4px;
       white-space: nowrap;
     }
 
     .fact-k {
-      color: var(--ink-faint);
-      font-size: 11.5px;
+      color: var(--ink-muted);
+      font-size: 12px;
+      font-weight: 500;
     }
 
     .fact-v {
-      color: var(--ink-regular);
+      color: var(--ink);
       font-size: 12px;
       font-weight: 600;
-    }
-
-    .fact-slash {
-      color: var(--border-strong);
-      font-size: 11px;
-      margin: 0 1px;
     }
 
     .fact-pill {
@@ -481,6 +469,13 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       grid-template-columns: 332px minmax(0, 1fr);
     }
 
+    .workspace.no-frames {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr);
+    }
+
+    .workspace.no-frames .rail { display: none; }
+
     .rail {
       min-height: 0;
       display: flex;
@@ -513,12 +508,12 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
 
     .rail-header {
       flex: none;
-      padding: 10px 12px 10px;
+      padding: 9px 11px 9px;
       background: var(--surface-subtle);
       border-bottom: 1px solid var(--border-soft);
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 7px;
     }
 
     .rail-title-row {
@@ -573,15 +568,15 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
     .filter-bar {
       display: flex;
       flex-wrap: wrap;
-      gap: 5px;
+      gap: 4px;
     }
 
     .filter-chip {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      height: 25px;
-      padding: 0 8px;
+      gap: 4px;
+      height: 24px;
+      padding: 0 7px;
       border: 1px solid var(--border);
       border-radius: 6px;
       background: var(--surface);
@@ -655,22 +650,22 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       flex: 1;
       min-height: 0;
       overflow-y: auto;
-      padding: 8px 8px 12px;
+      padding: 6px 7px 10px;
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 3px;
     }
 
     .frame-card {
       position: relative;
       width: 100%;
       border: 1px solid transparent;
-      border-radius: 8px;
+      border-radius: 7px;
       background: transparent;
-      padding: 7px 9px 7px 11px;
+      padding: 6px 8px 6px 10px;
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 9px;
       text-align: left;
       cursor: pointer;
       color: inherit;
@@ -1248,6 +1243,48 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       pointer-events: none;
     }
 
+    .svg-crop-group-bar {
+      fill: none;
+      stroke: #34d399;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      vector-effect: non-scaling-stroke;
+    }
+
+    .svg-gap-line {
+      fill: none;
+      stroke-width: 1.6;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      vector-effect: non-scaling-stroke;
+    }
+
+    .svg-gap-line.is-merged {
+      stroke: #34d399;
+    }
+
+    .svg-gap-line.is-split {
+      stroke: #f87171;
+      stroke-dasharray: 5 3;
+    }
+
+    .svg-gap-line.is-neutral {
+      stroke: #94a3b8;
+    }
+
+    .svg-gap-cap {
+      fill: none;
+      stroke-width: 1.6;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      vector-effect: non-scaling-stroke;
+    }
+
+    .svg-gap-cap.is-merged { stroke: #34d399; }
+    .svg-gap-cap.is-split { stroke: #f87171; }
+    .svg-gap-cap.is-neutral { stroke: #94a3b8; }
+
     .svg-det1-box {
       fill: rgba(56, 189, 248, 0.09);
       stroke: #38bdf8;
@@ -1400,6 +1437,37 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       background: rgba(56, 189, 248, 0.09);
     }
 
+    .legend-swatch.is-crop-group {
+      width: 12px;
+      height: 5px;
+      border-top: 2px solid #34d399;
+      border-left: 1.5px solid #34d399;
+      border-right: 1.5px solid #34d399;
+      border-radius: 1px 1px 0 0;
+    }
+
+    .legend-swatch.is-gap-merged {
+      width: 12px;
+      height: 0;
+      border-top: 2px solid #34d399;
+      border-radius: 0;
+    }
+
+    .legend-swatch.is-gap-split {
+      width: 12px;
+      height: 0;
+      border-top: 2px dashed #f87171;
+      border-radius: 0;
+    }
+
+    .legend-params {
+      margin-left: 6px;
+      padding-left: 10px;
+      border-left: 1px solid var(--darkroom-border);
+      color: var(--darkroom-muted);
+      font-size: 11px;
+    }
+
     .legend-swatch.is-det2-merged {
       border: 1.5px solid #a78bfa;
       background: rgba(167, 139, 250, 0.24);
@@ -1526,7 +1594,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       flex: none;
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 12px;
+      border-radius: 10px;
       overflow: hidden;
       box-shadow: var(--shadow-card);
     }
@@ -1609,10 +1677,10 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
 
     .kpi-cell {
       background: var(--surface);
-      padding: 10px 16px 11px;
+      padding: 9px 15px 10px;
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 3px;
       min-width: 0;
     }
 
@@ -1727,7 +1795,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
 
     /* 本帧 OCR 识别条。 */
     .ocr-strip {
-      padding: 10px 16px 12px;
+      padding: 9px 15px 11px;
       background: var(--surface-subtle);
       border-top: 1px solid var(--border-soft);
       display: flex;
@@ -1739,20 +1807,21 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 10px;
       flex-wrap: wrap;
     }
 
     .ocr-strip-left {
       display: inline-flex;
-      align-items: center;
-      gap: 8px;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 4px 10px;
     }
 
     .ocr-strip-title {
       font-size: 12px;
-      font-weight: 600;
-      color: var(--ink-regular);
+      font-weight: 700;
+      color: var(--ink);
     }
 
     .ocr-strip-summary {
@@ -1760,20 +1829,27 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       color: var(--ink-muted);
     }
 
+    .ocr-strip-summary strong {
+      font-family: var(--mono);
+      font-weight: 600;
+      color: var(--ink-regular);
+    }
+
     .ocr-line-list {
       display: flex;
       flex-wrap: wrap;
-      gap: 8px;
+      gap: 6px;
     }
 
     .ocr-item {
       position: relative;
       display: inline-flex;
       align-items: center;
-      gap: 7px;
-      padding: 4px 9px 4px 11px;
+      gap: 6px;
+      min-height: 28px;
+      padding: 3px 8px 3px 10px;
       border: 1px solid var(--border);
-      border-radius: 7px;
+      border-radius: 6px;
       background: var(--surface);
       font: inherit;
       font-size: 12px;
@@ -1874,13 +1950,14 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       display: flex;
       flex-direction: column;
       gap: 12px;
-      max-width: 1160px;
+      max-width: 1240px;
       width: 100%;
+      margin: 0 auto;
     }
 
     .banner {
       flex: none;
-      padding: 10px 14px;
+      padding: 9px 14px;
       border-radius: 10px;
       font-size: 12.5px;
       font-weight: 500;
@@ -1901,121 +1978,155 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       color: var(--drop);
     }
 
+    .final-meta-bar {
+      flex: none;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 18px;
+      padding: 10px 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      box-shadow: var(--shadow-card);
+    }
+
+    .final-meta-item {
+      display: inline-flex;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 4px 8px;
+      font-size: 12px;
+    }
+
+    .final-meta-item + .final-meta-item {
+      padding-left: 18px;
+      border-left: 1px solid var(--border-soft);
+    }
+
+    .final-meta-label {
+      font-weight: 500;
+      color: var(--ink-muted);
+    }
+
+    .final-meta-value {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .final-meta-value.is-ok { color: var(--ok); }
+    .final-meta-value.is-warn { color: var(--warn); }
+    .final-meta-value.is-drop { color: var(--drop); }
+    .final-meta-value.is-accent { color: var(--accent-dark); }
+
+    .final-meta-stage-label {
+      font-family: var(--sans);
+      font-weight: 500;
+      color: var(--ink-muted);
+    }
+
+    .final-meta-stage-sep {
+      color: var(--border-strong);
+      font-weight: 400;
+    }
+
+    .final-meta-sub {
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--surface-muted);
+    }
+
     .final-card {
       flex: none;
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 12px;
+      border-radius: 10px;
       overflow: hidden;
       box-shadow: var(--shadow-card);
     }
 
     .final-card-header {
-      padding: 11px 18px;
-      background: var(--surface-subtle);
+      padding: 10px 16px;
+      background: var(--surface);
       border-bottom: 1px solid var(--border-soft);
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 12px;
+      justify-content: flex-start;
+      flex-wrap: wrap;
+      gap: 6px 14px;
     }
 
     .final-card-title {
-      font-size: 12.5px;
-      font-weight: 600;
-      color: var(--ink);
-    }
-
-    .final-card-meta {
-      font-size: 11.5px;
-      color: var(--ink-faint);
-    }
-
-    .final-card-body {
-      padding: 16px 18px;
-    }
-
-    .final-result-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
-      gap: 12px;
-    }
-
-    .final-result-tile {
-      border: 1px solid var(--ok-border);
-      background: linear-gradient(180deg, #f6fbf9 0%, #ffffff 100%);
-      border-radius: 10px;
-      padding: 12px 14px;
-      display: flex;
-      flex-direction: column;
-      gap: 9px;
-    }
-
-    .result-tile-top {
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: 10px;
-    }
-
-    .result-text {
-      font-size: 16px;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 14px;
       font-weight: 700;
-      letter-spacing: 0.02em;
       color: var(--ink);
-      word-break: break-all;
+      letter-spacing: -0.01em;
     }
 
-    .result-conf {
-      font-family: var(--mono);
-      font-variant-numeric: tabular-nums;
-      font-size: 12px;
-      font-weight: 700;
-      color: var(--ok);
+    .final-card-title::before {
+      content: "";
+      width: 3px;
+      height: 13px;
+      border-radius: 2px;
+      background: var(--accent);
       flex: none;
     }
 
-    .result-conf-bar {
-      height: 3px;
-      border-radius: 999px;
-      background: rgba(35, 122, 94, 0.12);
-      overflow: hidden;
+    .final-card-meta {
+      padding-left: 14px;
+      border-left: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink-muted);
     }
 
-    .result-conf-fill {
-      height: 100%;
-      border-radius: 999px;
-      background: var(--ok);
-    }
-
-    .result-tile-foot {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      padding-top: 2px;
+    .final-card-body {
+      padding: 14px 16px;
     }
 
     .jump-pill {
       display: inline-flex;
       align-items: center;
       gap: 2px;
-      height: 22px;
-      padding: 0 7px;
+      height: 21px;
+      padding: 0 6px;
       border-radius: 5px;
       border: 1px solid var(--accent-border);
       background: var(--accent-soft);
       color: var(--accent-dark);
       font-family: var(--mono);
       font-variant-numeric: tabular-nums;
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 600;
       cursor: pointer;
-      transition: background-color 120ms var(--ease), border-color 120ms var(--ease);
+      transition: background-color 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease);
     }
 
     .jump-pill:hover {
       background: #dce8fa;
       border-color: var(--accent);
+    }
+
+    /* 密集表格与结果卡内的来源帧号默认克制灰白，悬停再亮蓝，避免抢夺胜出结果焦点。 */
+    .vote-table .jump-pill,
+    .overview-result-frames .jump-pill {
+      border-color: var(--border);
+      background: var(--surface-subtle);
+      color: var(--ink-regular);
+      font-weight: 500;
+    }
+
+    .vote-table .jump-pill:hover,
+    .overview-result-frames .jump-pill:hover {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent-dark);
     }
 
     .vote-table {
@@ -2026,16 +2137,17 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
 
     .vote-table th {
       text-align: left;
-      padding: 9px 16px;
+      padding: 8px 14px;
       border-bottom: 1px solid var(--border);
-      color: var(--ink-muted);
+      color: #4a5c73;
       font-weight: 600;
       font-size: 11.5px;
-      background: var(--surface-subtle);
+      background: #f4f7fb;
+      white-space: nowrap;
     }
 
     .vote-table td {
-      padding: 10px 16px;
+      padding: 7.5px 14px;
       border-bottom: 1px solid var(--border-soft);
       vertical-align: middle;
     }
@@ -2044,13 +2156,45 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       border-bottom: 0;
     }
 
-    .vote-table tbody tr.is-winner-row {
-      background: rgba(233, 244, 240, 0.45);
+    .vote-table tbody tr:hover td {
+      background: #f5f8fd;
     }
 
-    .vote-table tbody tr.is-muted-row {
+    .vote-table tbody tr.is-winner-row td {
+      background: rgba(232, 245, 240, 0.42);
+    }
+
+    .vote-table tbody tr.is-winner-row:hover td {
+      background: rgba(232, 245, 240, 0.68);
+    }
+
+    .vote-table tbody tr.is-muted-row td {
       color: var(--ink-muted);
       background: rgba(247, 249, 252, 0.55);
+    }
+
+    .vote-table.orient-table {
+      table-layout: fixed;
+    }
+
+    .vote-table.orient-table th:nth-child(1) { width: 12%; }
+    .vote-table.orient-table th:nth-child(2) { width: 10%; }
+    .vote-table.orient-table th:nth-child(3) { width: 24%; }
+    .vote-table.orient-table th:nth-child(4) { width: 12%; text-align: right; }
+    .vote-table.orient-table td:nth-child(4) { text-align: right; }
+    .vote-table.orient-table th:nth-child(5) { width: 42%; padding-left: 28px; }
+    .vote-table.orient-table td:nth-child(5) { padding-left: 28px; }
+
+    .vote-table.candidate-table th:nth-child(-n+4),
+    .vote-table.candidate-table td:nth-child(-n+4) {
+      width: 1%;
+      white-space: nowrap;
+    }
+
+    .vote-table.candidate-table th:nth-child(4),
+    .vote-table.candidate-table td:nth-child(4) {
+      text-align: right;
+      padding-right: 20px;
     }
 
     .vote-table tbody tr.orient-toggle-row td {
@@ -2062,7 +2206,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       width: 100%;
       border: 0;
       background: transparent;
-      padding: 7px 16px;
+      padding: 7px 14px;
       color: var(--ink-muted);
       font: inherit;
       font-size: 11.5px;
@@ -2099,13 +2243,13 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
     .cat-badge {
       display: inline-flex;
       align-items: center;
-      height: 21px;
+      height: 20px;
       padding: 0 7px;
       border-radius: 5px;
       background: var(--surface-muted);
       border: 1px solid var(--border);
       color: var(--ink-regular);
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 600;
       white-space: nowrap;
     }
@@ -2124,12 +2268,14 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
     .winner-pill {
       display: inline-flex;
       align-items: center;
+      flex: none;
       gap: 3px;
-      height: 19px;
+      height: 18px;
       padding: 0 6px;
       border-radius: 999px;
       background: var(--ok-soft);
       border: 1px solid var(--ok-border);
+      white-space: nowrap;
       color: var(--ok);
       font-size: 10.5px;
       font-weight: 600;
@@ -2139,16 +2285,16 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      min-width: 78px;
+      min-width: 82px;
     }
 
     .vote-bar-track {
       display: inline-flex;
       align-items: center;
-      width: 52px;
+      width: 54px;
       height: 5px;
       border-radius: 999px;
-      background: var(--surface-muted);
+      background: #e8eef6;
       overflow: hidden;
     }
 
@@ -2166,7 +2312,716 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
     .frame-links {
       display: inline-flex;
       flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    /* 周期总览：5 块紧凑分层卡片沿流水线自上而下排布。 */
+    .overview-panel {
+      overflow: auto;
+      padding: 14px 20px 28px;
+    }
+
+    .overview-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      width: 100%;
+      max-width: 1360px;
+      margin: 0 auto;
+    }
+
+    .overview-section-head {
+      display: flex;
+      align-items: center;
+      justify-content: flex-start;
+      flex-wrap: wrap;
+      gap: 6px 14px;
+      padding: 10px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border-soft);
+    }
+
+    .overview-section-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      margin: 0;
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+    }
+
+    .overview-section-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 20px;
+      padding: 0 6px;
+      border-radius: 5px;
+      background: var(--accent-soft);
+      border: 1px solid rgba(55, 109, 202, 0.2);
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--accent-dark);
+      letter-spacing: 0.02em;
+    }
+
+    .overview-section-meta {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px 10px;
+      padding-left: 14px;
+      border-left: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink-muted);
+    }
+
+    .overview-section-meta .fact-group + .fact-group::before {
+      content: "·";
+      color: var(--border-strong);
+      margin-right: 6px;
+    }
+
+    .overview-card {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      box-shadow: var(--shadow-card);
+    }
+
+    /* 01 区：本轮识别结果与频率独立卡片。 */
+    .overview-result-band {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 18px;
+      padding: 12px 16px;
+      background: linear-gradient(180deg, #fbfdff 0%, #ffffff 100%);
+    }
+
+    .overview-result-main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .overview-result-status {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+    }
+
+    .overview-reason {
+      font-size: 12.5px;
+      font-weight: 500;
+      overflow-wrap: anywhere;
+    }
+
+    .overview-reason.is-warn { color: var(--warn); }
+    .overview-reason.is-drop { color: var(--drop); }
+
+    .overview-results {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px 8px;
+      align-items: center;
+    }
+
+    .overview-results-empty {
+      color: var(--ink-faint);
+      font-size: 13px;
+    }
+
+    .overview-result-line {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 4px 8px 4px 11px;
+      border-radius: 6px;
+      border: 1px solid #d5e4dd;
+      background: var(--surface);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+      min-width: 0;
+      max-width: 100%;
+      overflow: hidden;
+    }
+
+    .overview-result-line::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      width: 3px;
+      background: var(--ok);
+    }
+
+    .overview-result-text {
+      font-size: 13.5px;
+      font-weight: 700;
+      letter-spacing: 0.015em;
+      color: var(--ink);
+      overflow-wrap: break-word;
+    }
+
+    .overview-result-frames {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .overview-freq-box {
+      flex: none;
+      min-width: 108px;
+      align-self: stretch;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      justify-content: center;
+      gap: 2px;
+      padding-left: 16px;
+      border-left: 1px solid var(--border-soft);
+      white-space: nowrap;
+    }
+
+    .overview-freq-val {
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--ink);
+      line-height: 1.2;
+      letter-spacing: -0.015em;
+    }
+
+    .overview-freq-val.is-empty {
+      color: var(--ink-faint);
+      font-weight: 500;
+    }
+
+    .overview-freq-unit {
+      font-family: var(--sans);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink-muted);
+    }
+
+    /* 02 区：4×2 统一字号指标网格（末项方向判定跨 2 列，两行竖线严格对齐）。 */
+    .overview-metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      background: var(--border-soft);
+      gap: 1px;
+    }
+
+    .overview-metric {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      justify-content: flex-start;
+      min-width: 0;
+      gap: 4px;
+      padding: 11px 16px;
+      background: var(--surface);
+    }
+
+    .overview-metric[data-metric="direction"] {
+      grid-column: span 2;
+    }
+
+    .overview-metric-label {
+      color: var(--ink-muted);
+      font-size: 12px;
+      font-weight: 600;
+      line-height: 1.3;
+    }
+
+    .overview-metric-value {
+      font-size: 21px;
+      font-weight: 700;
+      line-height: 1.22;
+      color: var(--ink);
+      letter-spacing: -0.02em;
+      overflow-wrap: break-word;
+    }
+
+    .overview-metric-unit {
+      font-family: var(--sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ink-muted);
+      margin-left: 2px;
+      letter-spacing: 0;
+    }
+
+    .overview-note {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px 6px;
+      color: var(--ink-muted);
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1.35;
+      margin-top: 1px;
+    }
+
+    .overview-warn {
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--warn-soft);
+      border: 1px solid var(--warn-border);
+      color: var(--warn);
+    }
+
+    .overview-metric-value.overview-warn {
+      display: inline-block;
+      padding: 0 7px;
+      margin: -1px 0 -1px -1px;
+      border-radius: 6px;
+    }
+
+    .overview-metric-value .overview-link {
+      padding: 2px 6px;
+      margin: -2px -6px;
+      color: var(--ink);
+    }
+
+    .overview-metric-value .overview-link::after {
+      content: "↗";
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-faint);
+      margin-left: 3px;
+      transition: color 120ms var(--ease);
+    }
+
+    .overview-metric-value .overview-link:hover::after {
+      color: var(--accent-dark);
+    }
+
+    .overview-table-wrap {
+      overflow-x: auto;
+    }
+
+    .overview-table {
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      color: var(--ink-regular);
+      font-size: 12.5px;
+    }
+
+    .overview-table th {
+      background: #f4f7fb;
+      color: #4a5c73;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      white-space: nowrap;
+    }
+
+    .overview-table td {
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--border-soft);
+      text-align: left;
+      vertical-align: middle;
+    }
+
+    .overview-table tbody tr:last-child td {
+      border-bottom: 0;
+    }
+
+    .overview-table tbody tr:hover td {
+      background: #f1f6fe;
+    }
+
+    .overview-table .is-muted {
+      color: var(--ink-faint);
+    }
+
+    .overview-ledger {
+      table-layout: fixed;
+    }
+
+    .overview-ledger th:nth-child(1) { width: 14%; }
+    .overview-ledger th:nth-child(2) { width: 26%; }
+    .overview-ledger th:nth-child(n+3) { width: 15%; }
+
+    .overview-ledger th:nth-child(n+3),
+    .overview-ledger td:nth-child(n+3) {
+      text-align: right;
+    }
+
+    .overview-ledger th,
+    .overview-ledger td {
+      padding: 7.5px 16px;
+    }
+
+    .overview-ledger tbody tr:first-child td:first-child {
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .overview-ledger .overview-link.is-count-pill {
+      margin-right: -8px;
+    }
+
+    .overview-ledger tfoot td {
+      border-top: 1px solid var(--border);
+      border-bottom: 0;
+      background: var(--surface-subtle);
+      color: var(--ink);
+      font-weight: 700;
+    }
+
+    .overview-table button {
+      max-width: 100%;
+    }
+
+    .overview-qualified {
+      min-width: 820px;
+      table-layout: fixed;
+    }
+
+    .overview-qualified td {
+      vertical-align: top;
+    }
+
+    .overview-qualified tbody tr:nth-child(even) td {
+      background: rgba(246, 248, 252, 0.6);
+    }
+
+    .overview-qualified tbody tr:hover td {
+      background: #eff5fe;
+    }
+
+    .overview-qualified th:nth-child(1) { width: 10%; }
+    .overview-qualified th:nth-child(2) { width: 12%; }
+    .overview-qualified th:nth-child(3) { width: 12%; }
+    .overview-qualified th:nth-child(4) { width: 25%; }
+    .overview-qualified th:nth-child(5) { width: 8%; }
+    .overview-qualified th:nth-child(6) { width: 33%; }
+
+    /* 表格与指标内的跳转按钮：默认使用正常深色字，悬停才浮现柔和蓝底。 */
+    .overview-link {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 3px 6px;
+      padding: 3px 6px;
+      margin: -3px -6px;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--ink);
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
+      transition: background-color 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease);
+    }
+
+    .overview-link:hover {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent-dark);
+    }
+
+    .overview-link:focus-visible {
+      outline-offset: 0;
+    }
+
+    .overview-link.overview-warn {
+      margin: 0;
+      padding: 2px 6px;
+      background: var(--warn-soft);
+      border-color: var(--warn-border);
+      color: var(--warn);
+    }
+
+    .overview-link.overview-warn:hover {
+      background: #f5e7cb;
+      border-color: #d9b574;
+      color: var(--warn);
+    }
+
+    /* 合格帧表格中的兜底位移改用左侧琥珀细标，保持与相邻行高一致。 */
+    .overview-qualified .overview-link.overview-warn {
+      padding: 2px 7px 2px 8px;
+      margin: -2px -7px -2px -8px;
+      border: 0;
+      border-left: 2.5px solid #d49533;
+      border-radius: 2px 6px 6px 2px;
+      background: rgba(251, 244, 230, 0.78);
+    }
+
+    .overview-qualified .overview-link.overview-warn:hover {
+      background: #f7ead1;
+    }
+
+    .overview-qualified .overview-link.overview-warn .overview-note {
+      color: var(--warn);
+      font-weight: 600;
+    }
+
+    .overview-link.is-count-pill {
+      margin: 0;
+      padding: 1px 8px;
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent-dark);
+      font-family: var(--mono);
+      font-weight: 600;
+    }
+
+    .overview-link.is-count-pill:hover {
+      background: #dce8fa;
+      border-color: var(--accent);
+    }
+
+    .overview-cell-stack {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 4px;
+    }
+
+    .overview-frame-cell {
+      display: inline-flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 2px;
+    }
+
+    .overview-frame-head {
+      display: inline-flex;
+      align-items: center;
       gap: 5px;
+    }
+
+    .overview-frame-num {
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .overview-link:hover .overview-frame-num {
+      color: var(--accent-dark);
+    }
+
+    .overview-phase-tag {
+      display: inline-flex;
+      align-items: center;
+      height: 16px;
+      padding: 0 5px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 600;
+      background: var(--surface-muted);
+      color: var(--ink-muted);
+    }
+
+    .overview-phase-tag.is-cold {
+      background: var(--accent-soft);
+      color: var(--accent-dark);
+    }
+
+    .overview-sub-btn {
+      margin: 0;
+      padding: 1px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      background: var(--surface-muted);
+      border-color: var(--border);
+      color: var(--ink-muted);
+    }
+
+    .overview-orient-winner {
+      color: var(--ok);
+      font-weight: 600;
+    }
+
+    .overview-rec-lines {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      max-width: 100%;
+    }
+
+    .overview-rec-hit,
+    .overview-rec-other {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 11.5px;
+      line-height: 1.4;
+      word-break: normal;
+      overflow-wrap: break-word;
+      max-width: 100%;
+    }
+
+    .overview-rec-hit {
+      background: var(--ok-soft);
+      border: 1px solid var(--ok-border);
+      color: var(--ok);
+      font-weight: 700;
+    }
+
+    .overview-rec-other {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border-soft);
+      color: var(--ink-faint);
+    }
+
+    .overview-rec-count {
+      margin-left: 4px;
+      font-size: 10.5px;
+      font-weight: 600;
+      opacity: 0.78;
+    }
+
+    /* 03 区：舒展等宽的水平漏斗步进条，区分主线保留与淘汰分流。 */
+    .overview-flow {
+      display: flex;
+      align-items: stretch;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 10px 16px;
+    }
+
+    .overview-flow-item {
+      flex: 1 1 104px;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      justify-content: center;
+      gap: 2px;
+      min-height: 50px;
+      padding: 7px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border-soft);
+      background: var(--surface-subtle);
+      color: var(--ink-regular);
+      white-space: nowrap;
+      margin: 0;
+      transition: background-color 120ms var(--ease), border-color 120ms var(--ease), box-shadow 120ms var(--ease);
+    }
+
+    .overview-flow .overview-link.overview-flow-item {
+      background: var(--surface);
+      border-color: var(--border);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+    }
+
+    .overview-flow-item.tone-drop {
+      background: #fdf8f8;
+      border-color: #efdad9;
+    }
+
+    .overview-flow-item.tone-ok {
+      background: #f7fcf9;
+      border-color: #c9e3d8;
+    }
+
+    .overview-flow-item.tone-accent {
+      background: #f7faff;
+      border-color: #cadcf5;
+    }
+
+    .overview-flow-item.tone-warn {
+      background: #fdfaf1;
+      border-color: var(--warn-border);
+    }
+
+    .overview-flow-item.is-zero {
+      opacity: 0.56;
+    }
+
+    .overview-flow .overview-link.overview-flow-item:hover {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent-dark);
+      box-shadow: 0 2px 5px rgba(55, 109, 202, 0.09);
+    }
+
+    .overview-flow-label {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--ink-muted);
+      line-height: 1.25;
+    }
+
+    .overview-flow .overview-link.overview-flow-item:hover .overview-flow-label {
+      color: var(--accent-dark);
+    }
+
+    .overview-flow-item strong {
+      font-family: var(--mono);
+      font-size: 17px;
+      font-weight: 700;
+      line-height: 1.2;
+      color: var(--ink);
+    }
+
+    .overview-flow-item.tone-drop strong { color: var(--drop); }
+    .overview-flow-item.tone-ok strong { color: var(--ok); }
+    .overview-flow-item.tone-accent strong { color: var(--accent-dark); }
+    .overview-flow-item.tone-warn strong { color: var(--warn); }
+
+    .overview-flow-arrow {
+      align-self: center;
+      color: #b7c4d6;
+      font-size: 11px;
+      user-select: none;
+    }
+
+    .overview-health {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink-muted);
+    }
+
+    .overview-hardware.banner {
+      padding: 9px 16px;
+    }
+
+    .frame-phase-divider {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 3px 4px;
+      color: var(--ink-muted);
+      font-size: 11px;
+    }
+
+    .frame-phase-divider::before, .frame-phase-divider::after {
+      content: "";
+      height: 1px;
+      background: var(--border);
+      flex: 1;
+    }
+
+    .card-time {
+      flex: none;
+      color: var(--ink-muted);
     }
 
     .empty-state {
@@ -2204,13 +3059,42 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
     }
 
     @media (max-width: 1080px) {
-      html, body { overflow: auto; height: auto; }
-      .shell { height: auto; min-height: 100dvh; }
-      .topbar { height: auto; min-height: 52px; padding: 8px 14px; flex-wrap: wrap; }
-      .facts { flex-wrap: wrap; overflow-x: visible; }
-      .workspace { grid-template-columns: 1fr; }
-      .rail { max-height: 360px; border-right: 0; border-bottom: 1px solid var(--border); }
+      .topbar {
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr) auto;
+        height: auto;
+        min-height: 52px;
+        gap: 4px 8px;
+        padding: 5px 12px;
+      }
+      .topbar-left { display: contents; }
+      .switcher { min-width: 0; }
+      .single-title { overflow: hidden; }
+      .single-title > span:first-child { overflow: hidden; text-overflow: ellipsis; }
+      .single-title-id { flex: none; }
+      .topbar-divider { display: none; }
+      .segmented { grid-column: 3; grid-row: 1; }
+      .facts { grid-column: 1 / -1; grid-row: 2; }
+      .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+      .rail { max-height: min(34dvh, 360px); border-right: 0; border-bottom: 1px solid var(--border); }
       .stage-body { padding: 12px; }
+      .overview-panel { padding: 12px; }
+      .overview-grid { gap: 12px; }
+      .overview-metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    @media (max-width: 760px) {
+      .topbar { grid-template-columns: auto minmax(0, 1fr); }
+      .segmented { grid-column: 1 / -1; grid-row: 3; justify-self: start; }
+      .overview-result-band { flex-direction: column; }
+      .overview-freq-box {
+        align-items: flex-start;
+        padding-left: 0;
+        padding-top: 8px;
+        border-left: 0;
+        border-top: 1px solid var(--border-soft);
+        width: 100%;
+      }
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -2265,18 +3149,30 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       </div>
 
       <div class="segmented" role="tablist" aria-label="视图切换">
-        <button id="tab-frame" class="seg-btn active" type="button" role="tab" aria-selected="true">
+        <button id="tab-overview" class="seg-btn active" type="button" role="tab" aria-selected="true"
+                aria-controls="overview-panel">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="2.2" y="2.2" width="4.8" height="4.8" rx="1.2" stroke="currentColor" stroke-width="1.4"/>
+            <rect x="9" y="2.2" width="4.8" height="4.8" rx="1.2" stroke="currentColor" stroke-width="1.4"/>
+            <rect x="2.2" y="9" width="4.8" height="4.8" rx="1.2" stroke="currentColor" stroke-width="1.4"/>
+            <rect x="9" y="9" width="4.8" height="4.8" rx="1.2" stroke="currentColor" stroke-width="1.4"/>
+          </svg>
+          <span>周期总览</span>
+        </button>
+        <button id="tab-frame" class="seg-btn" type="button" role="tab" aria-selected="false"
+                aria-controls="frame-panel">
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <rect x="2" y="3" width="12" height="10" rx="2" stroke="currentColor" stroke-width="1.4"/>
             <path d="M5 6.5H11M5 9.5H8.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
           </svg>
-          <span>逐帧检验</span>
+          <span>帧级排查</span>
         </button>
-        <button id="tab-ocr" class="seg-btn" type="button" role="tab" aria-selected="false">
+        <button id="tab-ocr" class="seg-btn" type="button" role="tab" aria-selected="false"
+                aria-controls="ocr-panel">
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path d="M3 4.5H13M3 8H13M3 11.5H9.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
           </svg>
-          <span>OCR终选</span>
+          <span>OCR 终选</span>
           <span id="ocr-review-dot" class="review-dot" hidden></span>
         </button>
       </div>
@@ -2291,6 +3187,8 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       </span>
       <div id="empty-state-text">暂无周期调试记录。请在系统配置中开启「周期调试报告」并运行周期后按 F5 刷新。</div>
     </div>
+
+    <main id="overview-panel" class="overview-panel stage-body" role="tabpanel" aria-labelledby="tab-overview" hidden></main>
 
     <main id="workspace" class="workspace" hidden>
       <aside class="rail" aria-label="逐帧列表">
@@ -2309,7 +3207,8 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       </aside>
 
       <section class="stage" aria-label="单帧检验台">
-        <div id="frame-panel" class="stage-body">
+        <div id="frame-panel" class="stage-body" role="tabpanel" aria-labelledby="tab-frame" hidden>
+          <div id="frame-empty" class="rail-empty" hidden>本轮未采集到有效图像</div>
           <div class="darkroom-card">
             <div class="darkroom-bar">
               <div class="darkroom-title-group">
@@ -2407,7 +3306,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           <div id="readout-card" class="readout-card"></div>
         </div>
 
-        <div id="ocr-panel" class="stage-body" hidden></div>
+        <div id="ocr-panel" class="stage-body" role="tabpanel" aria-labelledby="tab-ocr" hidden></div>
       </section>
     </main>
   </div>
@@ -2437,6 +3336,8 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         capture_timeout: '采集超时',
         external_close: '外部关闭',
         frame_processing_failed: '初筛异常停拍',
+        capture_failed: '采集失败',
+        capture_settings_failed: '采集设置失败',
       };
 
       const STOP_REASON_SHORT = {
@@ -2475,7 +3376,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         activeFilter: 'all',
         filteredFrames: [],
         selectedFrameIndex: null,
-        activeTab: 'frame',
+        activeTab: 'overview',
         imageSource: 'raw',
         activeLayer: 'screen',
         pinnedOcrIndex: null,
@@ -2531,6 +3432,14 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         return `${Math.round(ms)}ms`;
       }
 
+      function formatFrameTime(ms) {
+        return Number.isFinite(ms) ? `+${(ms / 1000).toFixed(2)}s` : '—';
+      }
+
+      function countText(count) {
+        return count == null ? '—' : String(count);
+      }
+
       function formatSignedPx(value) {
         if (value == null || !Number.isFinite(value)) return '—';
         return `${value >= 0 ? '+' : ''}${value.toFixed(1)} px`;
@@ -2560,6 +3469,8 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       function frameMatchesFilter(frame, filterKey) {
         switch (filterKey) {
           case 'all': return true;
+          case 'cold_start': return isColdFrame(frame);
+          case 'qualified': return ['passed_screening', 'ocr', 'evidence'].includes(frame.stage_outcome);
           case 'dropped_no_text': return frame.stage_outcome === 'discard_no_text';
           case 'dropped_edge': return frame.stage_outcome === 'discard_edge';
           case 'dropped_displacement': return frame.stage_outcome === 'discard_displacement';
@@ -2570,6 +3481,11 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           case 'evidence': return frame.stage_outcome === 'evidence';
           default: return true;
         }
+      }
+
+      function isColdFrame(frame) {
+        const coldCount = state.report.capture?.cold_start_retained_frame_count;
+        return coldCount != null && frame.frame_index <= coldCount;
       }
 
       function getOutcomeVisual(frame) {
@@ -2607,173 +3523,653 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         parent.append(key, val);
       }
 
-      function appendFactDivider(container) {
-        if (!container.childNodes.length) return;
-        const div = document.createElement('span');
-        div.className = 'fact-divider';
-        container.append(div);
+      function getCaptureLedger(report) {
+        const capture = report.capture || {};
+        const retained = capture.retained_frame_count ?? report.funnel?.captured ?? report.frames?.length ?? 0;
+        const skipped = capture.cold_start_skipped_frame_count ?? 0;
+        const coldRetained = capture.cold_start_retained_frame_count ?? (capture.cold_start_duration_ms === 0 ? 0 : null);
+        return {
+          retained,
+          skipped,
+          total: retained + skipped,
+          coldRetained,
+          coldTotal: coldRetained === null ? null : coldRetained + skipped,
+          fullSpeed: coldRetained === null ? null : retained - coldRetained,
+        };
+      }
+
+      function getReportStatus(report) {
+        const ocr = report.ocr_final || {};
+        if (report.capture_error || report.status === 'capture_failed') {
+          return { label: '采集失败', tone: 'is-drop', reason: report.capture_error || ocr.error };
+        }
+        if (ocr.error || report.status === 'ocr_failed') {
+          return { label: 'OCR 失败', tone: 'is-drop', reason: ocr.error };
+        }
+        if (ocr.review_reason || ocr.orientation_unknown || ['review', 'no_qualified'].includes(report.status)) {
+          return {
+            label: '待复核',
+            tone: 'is-warn',
+            reason: ocr.review_reason || (report.status === 'no_qualified' ? '初筛无合格图片' : ocr.orientation?.reason),
+          };
+        }
+        if (report.status === 'completed' || ocr.executed) return { label: '正常', tone: 'is-ok' };
+        return { label: '—', tone: 'is-neutral' };
+      }
+
+      function createFactPill(label, tone) {
+        const pill = document.createElement('span');
+        pill.className = `fact-pill ${tone}`;
+        pill.textContent = label;
+        return pill;
       }
 
       function updateHeaderFacts(report) {
         const container = el('cycle-facts');
         clearNode(container);
         el('topbar-divider').hidden = false;
+        const stopText = STOP_REASON_LABELS[report.stop_reason] || report.stop_reason || '—';
+        const stopTone = report.stop_reason === 'qualified_frame_count'
+          ? 'is-ok'
+          : report.stop_reason === 'capture_timeout' ? 'is-warn'
+            : report.stop_reason?.endsWith('_failed') ? 'is-drop' : 'is-neutral';
+        container.append(createFactPill(stopText, stopTone));
 
-        const stopText = STOP_REASON_LABELS[report.stop_reason] || report.stop_reason || '未知停拍';
-        const stopPill = document.createElement('span');
-        const stopTone = report.stop_reason === 'capture_timeout'
-          ? 'is-warn'
-          : report.stop_reason === 'frame_processing_failed'
-            ? 'is-drop'
-            : report.stop_reason === 'qualified_frame_count'
-              ? 'is-ok'
-              : 'is-neutral';
-        stopPill.className = `fact-pill ${stopTone}`;
-        stopPill.textContent = stopText;
-        container.append(stopPill);
+        const status = getReportStatus(report);
+        const statusPill = createFactPill(status.label, status.tone);
+        if (status.reason) statusPill.title = status.reason;
+        container.append(statusPill);
+      }
 
-        const timings = report.timings || {};
-        const timingEntries = [];
-        if (timings.capture_ms != null) timingEntries.push(['采', formatMs(timings.capture_ms)]);
-        if (timings.screening_ms != null) timingEntries.push(['筛', formatMs(timings.screening_ms)]);
-        if (timings.ocr_ms != null) timingEntries.push(['OCR', formatMs(timings.ocr_ms)]);
-        if (timingEntries.length) {
-          appendFactDivider(container);
-          const group = document.createElement('span');
-          group.className = 'fact-group';
-          timingEntries.forEach(([label, value], idx) => {
-            if (idx > 0) {
-              const slash = document.createElement('span');
-              slash.className = 'fact-slash';
-              slash.textContent = '/';
-              group.append(slash);
-            }
-            appendFactPair(group, label, value);
-          });
-          container.append(group);
+      function createOverviewSection(number, title, { id = '', metaNode = null } = {}) {
+        const card = document.createElement('section');
+        card.className = 'overview-card';
+        if (id) card.id = id;
+
+        const head = document.createElement('div');
+        head.className = 'overview-section-head';
+        const heading = document.createElement('h2');
+        heading.className = 'overview-section-title';
+        const numSpan = document.createElement('span');
+        numSpan.className = 'overview-section-num';
+        numSpan.textContent = number;
+        heading.append(numSpan, title);
+        head.append(heading);
+        if (metaNode) {
+          const metaWrap = document.createElement('div');
+          metaWrap.className = 'overview-section-meta tnum';
+          metaWrap.append(metaNode);
+          head.append(metaWrap);
+        }
+        card.append(head);
+        return { section: card, card };
+      }
+
+      function createOverviewMetric(label, value, { note = '', warn = false, key = '' } = {}) {
+        const metric = document.createElement('div');
+        metric.className = 'overview-metric';
+        if (key) metric.dataset.metric = key;
+        const caption = document.createElement('span');
+        caption.className = 'overview-metric-label';
+        caption.textContent = label;
+        const reading = document.createElement('strong');
+        reading.className = 'overview-metric-value mono';
+        reading.append(value);
+        metric.append(caption, reading);
+        if (warn) reading.classList.add('overview-warn');
+        if (note) {
+          const detail = document.createElement('span');
+          detail.className = 'overview-note tnum';
+          if (warn) detail.classList.add('overview-warn');
+          detail.append(note);
+          metric.append(detail);
+        }
+        return metric;
+      }
+
+      function createOverviewTable(labels, tableClass) {
+        const wrap = document.createElement('div');
+        wrap.className = 'overview-table-wrap';
+        const table = document.createElement('table');
+        table.className = `overview-table tnum ${tableClass}`;
+        const header = table.createTHead().insertRow();
+        labels.forEach((label) => {
+          const cell = document.createElement('th');
+          cell.scope = 'col';
+          cell.textContent = label;
+          header.append(cell);
+        });
+        const body = table.createTBody();
+        wrap.append(table);
+        return { wrap, body };
+      }
+
+      function createOverviewStageButton(filter, layer, ...content) {
+        const button = document.createElement('button');
+        button.className = 'overview-link';
+        button.type = 'button';
+        button.dataset.filter = filter;
+        button.append(...content);
+        button.addEventListener('click', () => {
+          state.activeLayer = layer;
+          setActiveTab('frame');
+          setFilter(filter, { first: true });
+        });
+        return button;
+      }
+
+      function buildOverviewResults(report) {
+        const ocr = report.ocr_final || {};
+        const frequency = report.frequency || {};
+        const status = getReportStatus(report);
+        const { section, card } = createOverviewSection('01', '本轮识别结果', { id: 'overview-results' });
+
+        const resultBand = document.createElement('div');
+        resultBand.className = 'overview-result-band';
+
+        const resultMain = document.createElement('div');
+        resultMain.className = 'overview-result-main';
+        // 正常状态顶栏已展示，卡片内仅在异常或需复核时突出原因提示。
+        if (status.tone === 'is-drop' || status.tone === 'is-warn' || status.reason) {
+          const statusRow = document.createElement('div');
+          statusRow.className = 'overview-result-status';
+          statusRow.append(createFactPill(status.label, status.tone));
+          if (status.reason) {
+            const reason = document.createElement('span');
+            reason.className = `overview-reason ${status.tone === 'is-drop' ? 'is-drop' : 'is-warn'}`;
+            reason.textContent = status.reason;
+            statusRow.append(reason);
+          }
+          resultMain.append(statusRow);
         }
 
+        const lines = document.createElement('div');
+        lines.className = 'overview-results';
+        (ocr.recognized_lines || []).forEach((text, index) => {
+          const line = document.createElement('div');
+          line.className = 'overview-result-line';
+          const textNode = document.createElement('span');
+          textNode.className = 'overview-result-text mono';
+          textNode.textContent = text;
+          const framesWrap = document.createElement('span');
+          framesWrap.className = 'overview-result-frames';
+          (ocr.line_frame_ids?.[index] || []).forEach((frameId) => framesWrap.append(createFrameJumpPill(frameId, 'rec')));
+          line.append(textNode);
+          if (framesWrap.childNodes.length) line.append(framesWrap);
+          lines.append(line);
+        });
+        if (!lines.childNodes.length) {
+          const empty = document.createElement('span');
+          empty.className = 'overview-results-empty';
+          empty.textContent = '—';
+          lines.append(empty);
+        }
+        resultMain.append(lines);
+
+        const freqBox = document.createElement('div');
+        freqBox.className = 'overview-freq-box';
+        const hzLabel = document.createElement('span');
+        hzLabel.className = 'overview-metric-label';
+        hzLabel.textContent = '频率';
+        const hzValue = document.createElement('strong');
+        hzValue.className = 'overview-freq-val mono';
+        if (Number.isFinite(frequency.latest_hz)) {
+          const hzUnit = document.createElement('span');
+          hzUnit.className = 'overview-freq-unit';
+          hzUnit.textContent = ' Hz';
+          hzValue.append(frequency.latest_hz.toFixed(2), hzUnit);
+        } else {
+          hzValue.classList.add('is-empty');
+          hzValue.textContent = '—';
+        }
+        freqBox.append(hzLabel, hzValue);
+        if (frequency.values_hz?.length > 1) freqBox.title = `本轮读数：${frequency.values_hz.join(' / ')} Hz`;
+
+        resultBand.append(resultMain, freqBox);
+        card.append(resultBand);
+        return section;
+      }
+
+      function buildOverviewRhythm(report, ledger, qualified) {
+        const ocr = report.ocr_final || {};
         const capture = report.capture || {};
-        if (capture.retained_frame_count != null) {
-          const missingImages = capture.retained_frame_count > (report.funnel?.captured || 0);
-          const retainedText = `${capture.retained_frame_count} 帧${missingImages ? '（部分无图可查）' : ''}`;
-          appendFactPair(container, '采集保留', retainedText);
-        }
-        if (capture.cold_start_skipped_frame_count != null) {
-          appendFactPair(container, '冷启动跳过', `${capture.cold_start_skipped_frame_count} 帧`);
-        }
-        const configuredFps = capture.accepted_capture_fps ?? capture.target_capture_fps;
-        const actualFps = capture.actual_frame_rate_fps;
-        if (configuredFps != null || actualFps != null) {
-          appendFactDivider(container);
-          const group = document.createElement('span');
-          group.className = 'fact-group';
-          const configuredLabel = capture.accepted_capture_fps == null ? '相机设定目标' : '相机设定读回值';
-          const configuredText = `${Number(configuredFps)} FPS${capture.accepted_capture_fps == null ? '（目标）' : ''}`;
-          group.title = configuredFps == null ? '主机有效帧率' : `主机有效帧率 / ${configuredLabel}`;
-          const label = document.createElement('span');
-          label.className = 'fact-k';
-          label.textContent = '帧率';
-          group.append(label);
-          if (actualFps != null && configuredFps != null) {
-            const actualSpan = document.createElement('span');
-            actualSpan.className = 'fact-v mono';
-            actualSpan.textContent = Number(actualFps).toFixed(1);
-            const targetSpan = document.createElement('span');
-            targetSpan.className = 'fact-k mono';
-            targetSpan.textContent = `/ ${configuredText}`;
-            group.append(actualSpan, targetSpan);
-          } else if (actualFps != null) {
-            const actualSpan = document.createElement('span');
-            actualSpan.className = 'fact-v mono';
-            actualSpan.textContent = `${Number(actualFps).toFixed(1)} FPS`;
-            group.append(actualSpan);
-          } else {
-            const targetSpan = document.createElement('span');
-            targetSpan.className = 'fact-v mono';
-            targetSpan.textContent = configuredText;
-            group.append(targetSpan);
-          }
-          container.append(group);
+        const timings = report.timings || {};
+        const orientation = ocr.orientation;
+
+        const steps = [
+          ['帧率设置', timings.fps_prepare_ms],
+          ['初筛', timings.screening_ms],
+          ['增强', timings.enhancement_ms],
+          ['OCR', timings.ocr_ms],
+        ].filter(([, duration]) => Number.isFinite(duration));
+        let stepMeta = null;
+        if (steps.length) {
+          stepMeta = document.createDocumentFragment();
+          steps.forEach(([label, duration]) => {
+            const group = document.createElement('span');
+            group.className = 'fact-group';
+            appendFactPair(group, label, formatMs(duration));
+            stepMeta.append(group);
+          });
         }
 
-        if (capture.resulting_frame_rate_fps != null) {
-          appendFactPair(container, '设备预计', `${Number(capture.resulting_frame_rate_fps).toFixed(2)} FPS`);
-        }
-        if (capture.abnormal_image_count > 0) {
-          const lossPill = document.createElement('span');
-          lossPill.className = 'fact-pill is-warn';
-          lossPill.textContent = `弃帧 ${capture.abnormal_image_count} · 丢包帧 ${capture.packet_loss_frame_count}`;
-          lossPill.title = `SDK 报告丢包 ${capture.lost_packet_count} 个，`
-            + `Mono8 长度异常 ${capture.invalid_payload_frame_count} 张`;
-          container.append(lossPill);
-        }
+        const { section, card } = createOverviewSection('02', '本轮节奏', {
+          id: 'overview-timing',
+          metaNode: stepMeta,
+        });
 
+        const limit = report.qualified_frame_limit;
+        const qualifiedCount = report.funnel?.qualified ?? qualified.length;
+        const hasLimit = limit > 0;
+        const full = hasLimit && qualifiedCount >= limit;
+        const quota = hasLimit ? `${qualifiedCount} / ${limit}` : countText(qualifiedCount);
+        const firstFrame = report.frames?.[0];
+        const firstFrameDelay = timings.start_to_first_frame_ms
+          ?? capture.start_to_first_frame_ms ?? firstFrame?.relative_ms;
+        const lastFrame = qualified[qualified.length - 1];
+        const lastTime = timings.start_to_last_qualified_frame_ms ?? lastFrame?.relative_ms;
+        const votes = orientation?.votes;
+        const directionLabel = orientation?.direction != null
+          ? `${orientation.direction}°`
+          : orientation || report.ocr_final?.orientation_unknown ? '未明' : '—';
+        const directionNote = document.createDocumentFragment();
+        if (votes) directionNote.append(`0° ${votes['0'] ?? 0} 票 · 180° ${votes['180'] ?? 0} 票 `);
+        const representativeId = orientation?.selected_frame_id
+          ?? state.framesByIndex.get(orientation?.selected_frame_index)?.frame_id;
+        if (representativeId) {
+          directionNote.append(createFrameJumpPill(representativeId, 'det1'));
+        }
+        const frameTime = (frame, duration) => {
+          const time = formatMs(duration);
+          return frame && duration != null ? createFrameJumpPill(frame.frame_id, 'screen', time) : time;
+        };
+
+        const capturedTotal = document.createDocumentFragment();
+        const frameUnit = document.createElement('span');
+        frameUnit.className = 'overview-metric-unit';
+        frameUnit.textContent = ' 帧';
+        capturedTotal.append(String(ledger.total), frameUnit);
+
+        const metricsGrid = document.createElement('div');
+        metricsGrid.className = 'overview-metrics-grid';
+        metricsGrid.append(
+          createOverviewMetric('整轮总耗时', formatMs(timings.total_elapsed_ms), {
+            warn: timings.total_elapsed_ms > 5000, key: 'total',
+          }),
+          createOverviewMetric('本轮共拍', capturedTotal, {
+            note: `跳过 ${ledger.skipped} + 保留 ${ledger.retained}`,
+            key: 'captured',
+          }),
+          createOverviewMetric('采集结束', formatMs(timings.start_to_capture_end_ms), {
+            note: `拍照 ${formatMs(timings.capture_ms)}（上限 ${formatMs(capture.capture_timeout_ms)}）`,
+            key: 'capture-end',
+          }),
+          createOverviewMetric('凑齐合格帧', frameTime(lastFrame, lastTime), {
+            key: 'qualified-quota',
+            warn: hasLimit && !full,
+            note: qualifiedCount && !full ? `未凑齐 · 仅 ${quota} 张` : quota,
+          }),
+          createOverviewMetric('拍到第 1 帧', frameTime(firstFrame, firstFrameDelay), { key: 'first-frame' }),
+          createOverviewMetric(
+            '首张合格帧',
+            frameTime(qualified[0], timings.start_to_first_qualified_frame_ms ?? qualified[0]?.relative_ms),
+            { key: 'first-qualified' }
+          ),
+          createOverviewMetric('方向判定', directionLabel, {
+            note: directionNote.childNodes.length ? directionNote : '', key: 'direction',
+          }),
+        );
+
+        card.append(metricsGrid);
+        return section;
+      }
+
+      function buildHardwareWarning(capture, totalFrames) {
+        const actual = capture.actual_frame_rate_fps;
+        const configured = capture.accepted_capture_fps ?? capture.target_capture_fps;
+        const details = [];
+        if (totalFrames > 0 && configured > 0 && Number.isFinite(actual) && actual < configured * 0.8) {
+          details.push(`帧率偏低 ${actual.toFixed(1)} / ${configured} FPS`);
+        }
+        if (capture.packet_loss_frame_count > 0 || capture.lost_packet_count > 0) {
+          details.push(`丢包 ${capture.packet_loss_frame_count ?? 0} 帧 / ${capture.lost_packet_count ?? 0} 包`);
+        }
+        if (capture.invalid_payload_frame_count > 0) {
+          details.push(`Mono8 坏帧 ${capture.invalid_payload_frame_count}`);
+        }
+        const otherBadFrames = (capture.abnormal_image_count ?? 0) - (capture.packet_loss_frame_count ?? 0)
+          - (capture.invalid_payload_frame_count ?? 0);
+        if (otherBadFrames > 0) details.push(`其他坏帧 ${otherBadFrames}`);
         if (capture.frame_number_gap_count > 0) {
-          const gapPill = document.createElement('span');
-          gapPill.className = 'fact-pill is-warn';
-          gapPill.textContent = `跳号 ${capture.frame_number_gap_count}(+${capture.possible_missing_frame_count})`;
-          gapPill.title = '相邻有效帧的编号缺口，可能包含已丢弃的异常帧';
-          container.append(gapPill);
+          details.push(`帧号跳变 ${capture.frame_number_gap_count} 次（可能缺 ${capture.possible_missing_frame_count ?? 0} 帧）`);
         }
+        if (configured > 0 && capture.max_frame_interval_ms > 3000 / configured) {
+          details.push(`最大帧间隔 ${capture.max_frame_interval_ms.toFixed(1)}ms`);
+        }
+        if (!details.length) return null;
+        const banner = document.createElement('div');
+        banner.className = 'overview-hardware banner is-warn tnum';
+        banner.textContent = details.join(' · ');
+        return banner;
+      }
 
-        const hardware = report.hardware || null;
-        if (hardware && (Array.isArray(hardware.camera_region) || hardware.camera_exposure_time_us != null)) {
-          appendFactDivider(container);
+      function formatColdFps(intervalMs) {
+        if (!(intervalMs > 0)) return '—';
+        const fps = 1000 / intervalMs;
+        return `保留约 ${Number.isInteger(fps) ? fps : fps.toFixed(1).replace(/\.0$/, '')} FPS`;
+      }
+
+      function buildColdOverview(report, ledger, coldFrames, qualified) {
+        const capture = report.capture || {};
+        const duration = capture.cold_start_duration_ms;
+        const interval = capture.cold_start_interval_ms;
+        const coldQualified = ledger.coldRetained == null ? null : qualified.filter(isColdFrame).length;
+        const configured = capture.accepted_capture_fps ?? capture.target_capture_fps;
+        const actual = capture.actual_frame_rate_fps;
+        const targetKind = capture.accepted_capture_fps == null ? '目标' : '设定';
+        const coldFpsText = duration > 0 ? formatColdFps(interval) : '—';
+        const fullFpsText = configured != null ? `${targetKind} ${configured} FPS` : '—';
+        const actualFpsText = Number.isFinite(actual) ? `实测 ${actual.toFixed(1)} FPS` : '—';
+        // 标题右侧紧跟冷启动时间参数与最大帧间隔，各阶段帧率直接写入下方账本行。
+        const specMeta = document.createDocumentFragment();
+        const configEntries = duration === 0
+          ? [['冷启动', '已关闭']]
+          : duration > 0
+            ? [['冷启动时间', `${duration}ms`], ['抽帧间隔', `${countText(interval)}ms`]]
+            : [['冷启动时间', '—']];
+        configEntries.push(
+          ['最大帧间隔', Number.isFinite(capture.max_frame_interval_ms) ? `${capture.max_frame_interval_ms.toFixed(1)}ms` : '—'],
+        );
+        configEntries.forEach(([label, value]) => {
           const group = document.createElement('span');
           group.className = 'fact-group';
-          let added = false;
-          if (Array.isArray(hardware.camera_region) && hardware.camera_region.length >= 4) {
-            const [rx, ry, rw, rh] = hardware.camera_region;
-            appendFactPair(group, 'ROI', `${rx},${ry}·${rw}×${rh}`);
-            added = true;
-          }
-          if (hardware.camera_exposure_time_us != null) {
-            if (added) {
-              const slash = document.createElement('span');
-              slash.className = 'fact-slash';
-              slash.textContent = '/';
-              group.append(slash);
+          appendFactPair(group, label, value);
+          specMeta.append(group);
+        });
+        const { section, card } = createOverviewSection('03', '冷启动抽帧', {
+          id: 'overview-cold-ledger',
+          metaNode: specMeta,
+        });
+
+        // 两行冷启动期 vs 全速期账本（含对应帧率）及合计行。
+        const { wrap, body } = createOverviewTable(['阶段', '帧率', '共拍', '跳过', '保留', '合格'], 'overview-ledger');
+        const coldKeep = coldFrames.length
+          ? createOverviewStageButton('cold_start', 'screen', String(ledger.coldRetained)) : countText(ledger.coldRetained);
+        if (coldKeep instanceof HTMLElement) {
+          coldKeep.classList.add('is-count-pill');
+          coldKeep.title = '跳转到帧级排查查看冷启动期保留帧';
+        }
+        [
+          ['冷启动期', coldFpsText, countText(ledger.coldTotal), countText(ledger.skipped), coldKeep, countText(coldQualified)],
+          ['全速期', fullFpsText, countText(ledger.fullSpeed), ledger.fullSpeed == null ? '—' : '0', countText(ledger.fullSpeed),
+            coldQualified == null ? '—' : String(qualified.length - coldQualified)],
+        ].forEach((values) => {
+          const row = body.insertRow();
+          values.forEach((value, idx) => {
+            const cell = row.insertCell();
+            if (idx >= 1 && !(value instanceof HTMLElement)) {
+              cell.className = `mono${value === '—' ? ' is-muted' : ''}`;
             }
-            const gain = hardware.camera_gain != null && Number(hardware.camera_gain) > 0
-              ? `·G${Number(hardware.camera_gain)}`
-              : '';
-            appendFactPair(group, '曝光', `${Number(hardware.camera_exposure_time_us)}μs${gain}`);
+            cell.append(value);
+          });
+        });
+        const footRow = body.parentElement.createTFoot().insertRow();
+        ['合计', actualFpsText, String(ledger.total), String(ledger.skipped), String(ledger.retained), String(qualified.length)]
+          .forEach((value, idx) => {
+            const cell = footRow.insertCell();
+            if (idx >= 1) cell.className = `mono${value === '—' ? ' is-muted' : ''}`;
+            cell.textContent = value;
+          });
+        card.append(wrap);
+        return section;
+      }
+
+      function buildOverviewFunnel(report, ledger, qualified) {
+        const funnel = report.funnel || {};
+        const displacement = { keep_first: 0, keep_shifted: 0, keep_low_response: 0, keep_vertical_mismatch: 0 };
+        qualified.forEach((frame) => {
+          const decision = frame.displacement?.decision;
+          if (Object.hasOwn(displacement, decision)) displacement[decision] += 1;
+        });
+        const fallback = displacement.keep_low_response + displacement.keep_vertical_mismatch;
+        const measured = displacement.keep_shifted + displacement.keep_first + fallback;
+        const health = document.createElement('span');
+        health.className = 'overview-health tnum';
+        health.append(`位移达标 ${displacement.keep_shifted} + 首帧基准 ${displacement.keep_first} + `);
+        const fallbackText = document.createElement('span');
+        fallbackText.textContent = `兜底（低响应 ${displacement.keep_low_response} + 纵移 ${displacement.keep_vertical_mismatch} = ${fallback}）`;
+        if (fallback >= 2 && fallback / qualified.length >= 1 / 3) fallbackText.classList.add('overview-warn');
+        health.append(fallbackText);
+        if (qualified.length > 0 && measured === qualified.length) {
+          health.append(` = ${qualified.length} 帧`);
+        } else {
+          health.append(` / 共 ${qualified.length} 合格帧`);
+        }
+
+        const { section, card } = createOverviewSection('04', '筛图漏斗', {
+          id: 'overview-funnel',
+          metaNode: health,
+        });
+        const flow = document.createElement('div');
+        flow.className = 'overview-flow tnum';
+        const stages = [
+          ['送筛保留', ledger.retained, 'all', 'screen', funnel.captured, ''],
+          ['无字淘汰', funnel.discarded_no_text, 'dropped_no_text', 'screen', funnel.discarded_no_text, 'tone-drop'],
+          ['边缘淘汰', funnel.discarded_edge, 'dropped_edge', 'screen', funnel.discarded_edge, 'tone-drop'],
+          ['位移淘汰', funnel.discarded_displacement, 'dropped_displacement', 'screen', funnel.discarded_displacement, 'tone-drop'],
+          ['超限截断', funnel.truncated, 'truncated', 'screen', funnel.truncated, 'tone-warn'],
+          ['未完成初筛', funnel.unscreened, 'unscreened', 'screen', funnel.unscreened, 'tone-warn'],
+          ['合格', funnel.qualified ?? qualified.length, 'qualified', 'screen', funnel.qualified ?? qualified.length, 'tone-ok'],
+          ['进 OCR', funnel.entered_ocr, 'ocr', 'det1', funnel.entered_ocr, 'tone-accent'],
+          ['最终证据', funnel.evidence, 'evidence', 'rec', funnel.evidence, 'tone-ok'],
+        ].filter(([label, count]) => !['超限截断', '未完成初筛'].includes(label) || count > 0);
+        stages.forEach(([label, count, filter, layer, linkCount, tone], index) => {
+          if (index) {
+            const arrow = document.createElement('span');
+            arrow.className = 'overview-flow-arrow';
+            arrow.setAttribute('aria-hidden', 'true');
+            arrow.textContent = '→';
+            flow.append(arrow);
           }
-          container.append(group);
-        }
+          const labelNode = document.createElement('span');
+          labelNode.className = 'overview-flow-label';
+          labelNode.textContent = label;
+          const number = document.createElement('strong');
+          number.textContent = countText(count);
+          const item = filter && linkCount > 0
+            ? createOverviewStageButton(filter, layer, labelNode, number)
+            : document.createElement('span');
+          item.classList.add('overview-flow-item');
+          if (tone && count > 0) item.classList.add(tone);
+          if (count === 0) item.classList.add('is-zero');
+          if (!item.childNodes.length) item.append(labelNode, number);
+          flow.append(item);
+        });
+        card.append(flow);
+        return section;
+      }
 
-        const thresholds = report.thresholds || {};
-        if (thresholds.motion_roi_top != null && thresholds.motion_roi_bottom != null) {
-          appendFactDivider(container);
-          const band = `[${thresholds.motion_roi_top}, ${thresholds.motion_roi_bottom})`;
-          appendFactPair(container, '位移条带（传感器行）', band);
+      function buildQualifiedOverview(report, qualified, ledger) {
+        const { section, card } = createOverviewSection('05', '合格帧全链路', {
+          id: 'overview-qualified-frames',
+          metaNode: qualified.length ? `${qualified.length} 帧` : null,
+        });
+        const { wrap, body } = createOverviewTable(
+          ['帧号 / 时间', '位移距离 (px)', '一检文字组', '第一次合并文字组', '方向判定', '最终结果映射'],
+          'overview-qualified'
+        );
+        const finalTexts = new Set(report.ocr_final?.recognized_lines || []);
+        if (!qualified.length) {
+          const cell = body.insertRow().insertCell();
+          cell.colSpan = 6;
+          cell.className = 'is-muted';
+          cell.textContent = '—';
         }
+        qualified.forEach((frame) => {
+          const row = body.insertRow();
+          row.dataset.frameIndex = frame.frame_index;
+          const jump = (layer, label) => createFrameJumpPill(frame.frame_id, layer, label);
 
-        const frequency = report.frequency || null;
-        if (frequency && frequency.latest_hz != null) {
-          appendFactDivider(container);
-          const group = document.createElement('span');
-          group.className = 'fact-group';
-          if (Array.isArray(frequency.values_hz) && frequency.values_hz.length > 1) {
-            group.title = `本轮读数：${frequency.values_hz.join(' / ')} Hz`;
+          // 1. 帧号、分期与相对时间。
+          const cold = ledger.coldRetained != null && isColdFrame(frame);
+          const phase = ledger.coldRetained == null ? '' : cold ? '冷启动' : '全速';
+          const frameBox = document.createElement('span');
+          frameBox.className = 'overview-frame-cell';
+          const frameHead = document.createElement('span');
+          frameHead.className = 'overview-frame-head';
+          const frameNum = document.createElement('span');
+          frameNum.className = 'overview-frame-num mono';
+          frameNum.textContent = `#${padFrame(frame.frame_index)}`;
+          frameHead.append(frameNum);
+          if (phase) {
+            const phaseTag = document.createElement('span');
+            phaseTag.className = `overview-phase-tag${cold ? ' is-cold' : ''}`;
+            phaseTag.textContent = phase;
+            frameHead.append(phaseTag);
           }
-          appendFactPair(group, '频率', `${Number(frequency.latest_hz).toFixed(1)}Hz`);
-          container.append(group);
-        }
+          const frameTime = document.createElement('span');
+          frameTime.className = 'overview-note mono';
+          frameTime.textContent = formatFrameTime(frame.relative_ms);
+          frameBox.append(frameHead, frameTime);
+          row.insertCell().append(jump('screen', frameBox));
 
-        const ocrFinal = report.ocr_final || {};
-        if (ocrFinal.error) {
-          const errPill = document.createElement('span');
-          errPill.className = 'fact-pill is-drop';
-          errPill.textContent = 'OCR失败';
-          container.append(errPill);
-        } else if (ocrFinal.review_reason) {
-          const revPill = document.createElement('span');
-          revPill.className = 'fact-pill is-warn';
-          revPill.textContent = '待复核';
-          container.append(revPill);
-        }
+          // 2. 位移与判定。
+          const disp = frame.displacement;
+          const shift = formatSignedPx(disp?.shift_x);
+          const label = disp ? DECISION_LABELS[disp.decision] : '';
+          const isFallback = ['keep_low_response', 'keep_vertical_mismatch'].includes(disp?.decision);
+          const shiftBox = document.createElement('span');
+          shiftBox.className = 'overview-frame-cell';
+          const shiftVal = document.createElement('span');
+          shiftVal.className = 'mono';
+          shiftVal.textContent = shift;
+          shiftBox.append(shiftVal);
+          if (label) {
+            const shiftSub = document.createElement('span');
+            shiftSub.className = 'overview-note';
+            shiftSub.textContent = label;
+            shiftBox.append(shiftSub);
+          }
+          const shiftLink = jump('screen', shiftBox);
+          if (isFallback) shiftLink.classList.add('overview-warn');
+          row.insertCell().append(shiftLink);
+
+          // 3. 一检文字组。
+          const det = frame.ocr?.detection;
+          const filtered = det?.filtered_initial_groups?.length || 0;
+          const groups = det?.initial_groups?.length;
+          const groupText = groups != null ? `${groups} 组${filtered ? ` · 尺寸滤除 ${filtered}` : ''}` : '—';
+          const groupLink = jump('det1', groupText);
+          if (groupText === '—') groupLink.classList.add('is-muted');
+          row.insertCell().append(groupLink);
+
+          // 4. 第一次合并文字组与二检框。
+          const mergeCell = row.insertCell();
+          const mergeStack = document.createElement('div');
+          mergeStack.className = 'overview-cell-stack';
+          const crops = det?.crop_groups;
+          let mergeText = '—';
+          if (det?.full_image_fallback) {
+            mergeText = '0 组 · 整图兜底';
+          } else if (Array.isArray(crops)) {
+            const ranges = crops.map((crop) => `${crop.x1}–${crop.x2} (${crop.width}px)`);
+            mergeText = [`${crops.length} 组`, ...ranges].join(' · ');
+          }
+          const mergeLink = jump('det1', mergeText);
+          if (mergeText === '—') mergeLink.classList.add('is-muted');
+          mergeStack.append(mergeLink);
+          if (hasDet2Layer(frame)) {
+            const secondBoxes = det.second_boxes || [];
+            const merged = secondBoxes.filter((box) => box.merged).length;
+            const secondText = `二检 ${secondBoxes.length} 框${merged ? ` · 合并 ${merged}` : ''}`;
+            const secondLink = jump('det2', secondText);
+            secondLink.classList.add('overview-sub-btn');
+            mergeStack.append(secondLink);
+          }
+          mergeCell.append(mergeStack);
+
+          // 5. 判向。
+          const orientation = frame.ocr?.orientation;
+          let orientationText = '—';
+          if (orientation?.direction != null) {
+            const role = orientation.is_selected ? '代表' : orientation.voted ? '投票' : '未入档';
+            orientationText = `${orientation.direction}° · ${role}`;
+          } else if (orientation) {
+            orientationText = '弃权';
+          }
+          const orientLink = jump('det1', orientationText);
+          if (orientation?.is_selected) orientLink.classList.add('overview-orient-winner');
+          else if (orientationText === '—' || orientationText === '弃权') orientLink.classList.add('is-muted');
+          row.insertCell().append(orientLink);
+
+          // 6. 最终结果映射（同帧重复词条按命中状态合并计数）。
+          const recCell = row.insertCell();
+          const recLines = document.createElement('span');
+          recLines.className = 'overview-rec-lines mono';
+          const recEntries = [];
+          const recIndexByKey = new Map();
+          const recordRecLine = (text, hit) => {
+            const key = `${hit ? 1 : 0}:${text}`;
+            const existing = recIndexByKey.get(key);
+            if (existing != null) {
+              recEntries[existing].count += 1;
+            } else {
+              recIndexByKey.set(key, recEntries.length);
+              recEntries.push({ text, hit, count: 1 });
+            }
+          };
+          const displayedHitTexts = new Set();
+          (frame.ocr?.lines || []).forEach((line) => {
+            const text = line.normalized_text || line.raw_text;
+            if (!text) return;
+            const hit = (line.status === 'evidence' || line.status === 'adopted') && finalTexts.has(text);
+            recordRecLine(text, hit);
+            if (hit) displayedHitTexts.add(text);
+          });
+          (frame.ocr?.evidence_texts || []).forEach((text) => {
+            if (!displayedHitTexts.has(text)) recordRecLine(text, true);
+          });
+          recEntries.forEach(({ text, hit, count }) => {
+            const line = document.createElement('span');
+            line.className = hit ? 'overview-rec-hit' : 'overview-rec-other';
+            line.textContent = text;
+            if (count > 1) {
+              const badge = document.createElement('span');
+              badge.className = 'overview-rec-count';
+              badge.textContent = `×${count}`;
+              line.append(badge);
+            }
+            recLines.append(line);
+          });
+          const recLink = jump('rec', recLines.childNodes.length ? recLines : '—');
+          if (!recLines.childNodes.length) recLink.classList.add('is-muted');
+          recCell.append(recLink);
+        });
+        card.append(wrap);
+        return section;
+      }
+
+      function renderCycleOverview(report) {
+        const panel = el('overview-panel');
+        clearNode(panel);
+        const frames = report.frames || [];
+        const ledger = getCaptureLedger(report);
+        const coldFrames = report.capture?.cold_start_duration_ms > 0 ? frames.filter(isColdFrame) : [];
+        const qualified = frames.filter((frame) => frameMatchesFilter(frame, 'qualified'));
+        const rows = document.createElement('div');
+        rows.className = 'overview-grid';
+        rows.append(
+          buildOverviewResults(report),
+          buildOverviewRhythm(report, ledger, qualified),
+        );
+        const hardware = buildHardwareWarning(report.capture || {}, ledger.total);
+        if (hardware) rows.append(hardware);
+        rows.append(
+          buildColdOverview(report, ledger, coldFrames, qualified),
+          buildOverviewFunnel(report, ledger, qualified),
+          buildQualifiedOverview(report, qualified, ledger),
+        );
+        panel.append(rows);
       }
 
       function renderFunnelBar(report) {
@@ -2813,6 +4209,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         const f = report.funnel || {};
         const total = f.captured || 0;
         const visibleCount = state.filteredFrames.length;
+        const coldCount = (report.frames || []).filter(isColdFrame).length;
         el('rail-count').textContent = state.activeFilter === 'all'
           ? `${total} 帧`
           : `${visibleCount} / ${total}`;
@@ -2820,12 +4217,15 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
 
         const chips = [
           { key: 'all', label: '全部', count: total, tone: '' },
+          { key: 'cold_start', label: '冷启动', count: coldCount, tone: 'tone-accent',
+            hideZero: !(report.capture?.cold_start_duration_ms > 0) },
           { key: 'dropped_no_text', label: '无字', count: f.discarded_no_text || 0, tone: 'tone-drop' },
           { key: 'dropped_edge', label: '边缘', count: f.discarded_edge || 0, tone: 'tone-drop' },
           { key: 'dropped_displacement', label: '位移', count: f.discarded_displacement || 0, tone: 'tone-drop' },
           { key: 'truncated', label: '超限', count: f.truncated || 0, tone: 'tone-warn', hideZero: true },
           { key: 'passed_screening', label: '已筛未送', count: f.passed_screening || 0, tone: 'tone-warn', hideZero: true },
           { key: 'unscreened', label: '未筛完', count: f.unscreened || 0, tone: 'tone-warn', hideZero: true },
+          { key: 'qualified', label: '合格', count: f.qualified ?? 0, tone: 'tone-ok' },
           { key: 'ocr', label: '进OCR', count: f.entered_ocr || 0, tone: 'tone-accent' },
           { key: 'evidence', label: '证据', count: f.evidence || 0, tone: 'tone-ok' },
         ];
@@ -2835,6 +4235,8 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           const btn = document.createElement('button');
           btn.type = 'button';
           btn.className = `filter-chip ${item.tone} ${state.activeFilter === item.key ? 'active' : ''}`.trim();
+          btn.dataset.filter = item.key;
+          btn.setAttribute('aria-pressed', String(state.activeFilter === item.key));
           btn.disabled = item.key !== 'all' && item.count === 0;
           const labelSpan = document.createElement('span');
           labelSpan.textContent = item.label;
@@ -2907,7 +4309,17 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           return;
         }
 
+        let sawColdFrame = false;
         state.filteredFrames.forEach((frame) => {
+          const cold = isColdFrame(frame);
+          if (sawColdFrame && !cold) {
+            const divider = document.createElement('div');
+            divider.className = 'frame-phase-divider';
+            divider.setAttribute('role', 'presentation');
+            divider.textContent = '全速期';
+            list.append(divider);
+          }
+          sawColdFrame = cold;
           const dropped = ['discard_no_text', 'discard_edge', 'discard_displacement'].includes(frame.stage_outcome);
           const visual = getOutcomeVisual(frame);
           const summary = getCardMetricSummary(frame);
@@ -2957,7 +4369,10 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           const metric = document.createElement('span');
           metric.className = `card-metric ${summary.cls}`;
           metric.textContent = summary.text;
-          sub.append(metric);
+          const time = document.createElement('span');
+          time.className = 'card-time mono';
+          time.textContent = formatFrameTime(frame.relative_ms);
+          sub.append(metric, time);
 
           info.append(top, sub);
           btn.append(thumbWrap, info);
@@ -2984,19 +4399,20 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       }
 
       function hasDet1Layer(frame) {
-        return Boolean(frame && frame.ocr && frame.ocr.detection);
+        const det = frame?.ocr?.detection;
+        if (!det) return false;
+        if (!state.report?.ocr_final?.error) return true;
+        return Boolean(det.crop_groups || det.full_image_fallback || det.first_polygons?.length
+          || det.initial_groups?.length || det.filtered_initial_groups?.length || det.crops?.length);
       }
 
       function hasDet2Layer(frame) {
-        const det = frame && frame.ocr && frame.ocr.detection;
+        const det = frame?.ocr?.detection;
         if (!det) return false;
-        const orientationUnknown = Boolean(state.report && state.report.ocr_final && state.report.ocr_final.orientation_unknown);
-        if (!orientationUnknown) return true;
-        return Boolean(
-          (det.second_boxes && det.second_boxes.length)
-          || (det.second_skipped_boxes && det.second_skipped_boxes.length)
-          || (det.second_merge_sources && det.second_merge_sources.length)
-        );
+        if (det.second_detection_completed || det.second_boxes?.length
+          || det.second_skipped_boxes?.length || det.second_merge_sources?.length) return true;
+        const ocr = state.report?.ocr_final;
+        return det.second_detection_completed == null && Array.isArray(det.second_boxes) && !ocr?.orientation_unknown && !ocr?.error;
       }
 
       function hasRecLayer(frame) {
@@ -3089,6 +4505,79 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         labelLayer.append(group);
       }
 
+      function estimateSvgLabelWidth(text, fontSize) {
+        let units = 0;
+        for (const ch of String(text)) {
+          units += ch.charCodeAt(0) > 127 ? 1.04 : 0.62;
+        }
+        return Math.max(36, Math.ceil(units * fontSize + 12));
+      }
+
+      function createSvgPillTag({ x, y, text, fontSize, pillHeight, stroke, fillText, title = '' }) {
+        const estWidth = estimateSvgLabelWidth(text, fontSize);
+        const tagGroup = createSvg('g', { 'pointer-events': title ? 'auto' : 'none' });
+        if (state.rotated) {
+          const cx = x + estWidth / 2;
+          const cy = y + pillHeight / 2;
+          tagGroup.setAttribute('transform', `rotate(180 ${cx} ${cy})`);
+        }
+        if (title) {
+          const titleNode = createSvg('title');
+          titleNode.textContent = title;
+          tagGroup.append(titleNode);
+        }
+        tagGroup.append(createSvg('rect', {
+          x,
+          y,
+          width: estWidth,
+          height: pillHeight,
+          rx: 3,
+          fill: 'rgba(12, 17, 26, 0.9)',
+          stroke,
+          'stroke-width': 1,
+          'vector-effect': 'non-scaling-stroke',
+        }));
+        const textNode = createSvg('text', {
+          x: x + estWidth / 2,
+          y: y + pillHeight * 0.72,
+          'text-anchor': 'middle',
+          fill: fillText,
+          'font-size': fontSize,
+          'font-family': 'JetBrains Mono, SFMono-Regular, Menlo, Consolas, Inter, sans-serif',
+          'font-weight': '600',
+        });
+        textNode.textContent = text;
+        tagGroup.append(textNode);
+        return { node: tagGroup, width: estWidth };
+      }
+
+      function collectInitialGroupGaps(det) {
+        const sortedGroups = (det?.initial_groups || [])
+          .filter((item) => Array.isArray(item.bbox) && item.bbox[2] > item.bbox[0] && item.bbox[3] > item.bbox[1])
+          .slice()
+          .sort((a, b) => a.bbox[0] - b.bbox[0]);
+        if (sortedGroups.length < 2) return [];
+        const cropGroups = det.full_image_fallback ? [] : (det.crop_groups || []);
+        const maxMergeGap = det.group_parameters?.crop_group_gap_px;
+        const gaps = [];
+        for (let i = 0; i < sortedGroups.length - 1; i += 1) {
+          const left = sortedGroups[i];
+          const right = sortedGroups[i + 1];
+          const x1 = left.bbox[2];
+          const x2 = right.bbox[0];
+          const gap = Math.round(x2 - x1);
+          if (gap <= 0) continue;
+          let merged = null;
+          if (cropGroups.length) {
+            merged = cropGroups.some((cg) => cg.x1 <= left.bbox[0] + 1 && cg.x2 >= right.bbox[2] - 1);
+          } else if (maxMergeGap != null) {
+            merged = gap <= maxMergeGap;
+          }
+          gaps.push({ x1, x2, gap, merged, left, right });
+        }
+        return gaps;
+      }
+
       function renderDet1Overlay(group, frame, width, height) {
         const det = frame.ocr && frame.ocr.detection;
         if (!det) return;
@@ -3133,9 +4622,12 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           }));
         });
 
-        // 绘制保留的有效文字组及其宽×高标注。
         const fontSize = Math.max(10, Math.round(height * 0.062));
-        const pillHeight = Math.round(fontSize * 1.48);
+        const pillHeight = Math.round(fontSize * 1.52);
+        const cropGroups = det.full_image_fallback ? [] : (det.crop_groups || []);
+        const topReserveY = cropGroups.length ? Math.max(22, pillHeight + 9) : 2;
+
+        // 绘制保留的初步文字组及其宽×高标注。
         (det.initial_groups || []).forEach((item, index) => {
           const [x1, y1, x2, y2] = item.bbox || [0, 0, 0, 0];
           if (x2 <= x1 || y2 <= y1) return;
@@ -3147,43 +4639,123 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
             class: 'svg-group-box',
           });
           const title = createSvg('title');
-          title.textContent = `有效文字组 #${index + 1}：${item.width}×${item.height}px（${item.box_count} 框）`;
+          title.textContent = `初步文字组 #${index + 1}：${item.width}×${item.height}px（${item.box_count} 框）`;
           rect.append(title);
           group.append(rect);
 
           const labelText = `${item.width}×${item.height}`;
-          const estWidth = Math.max(46, Math.round(labelText.length * fontSize * 0.6 + 10));
+          const estWidth = estimateSvgLabelWidth(labelText, fontSize);
           const pillX = Math.max(2, Math.min(width - estWidth - 2, x1));
           const aboveY = y1 - pillHeight - 3;
-          const pillY = aboveY >= 2 ? aboveY : Math.min(height - pillHeight - 2, y1 + 2);
-          const tagGroup = createSvg('g', { 'pointer-events': 'none' });
-          if (state.rotated) {
-            const cx = pillX + estWidth / 2;
-            const cy = pillY + pillHeight / 2;
-            tagGroup.setAttribute('transform', `rotate(180 ${cx} ${cy})`);
+          const belowY = y2 + 3;
+          let pillY = aboveY >= topReserveY ? aboveY : belowY;
+          if (pillY + pillHeight > height - 2) {
+            pillY = Math.max(topReserveY, Math.min(height - pillHeight - 2, y1 + 2));
           }
-          tagGroup.append(createSvg('rect', {
+          group.append(createSvgPillTag({
             x: pillX,
             y: pillY,
-            width: estWidth,
-            height: pillHeight,
-            rx: 3,
-            fill: 'rgba(12, 17, 26, 0.88)',
-            stroke: 'rgba(245, 158, 11, 0.72)',
-            'stroke-width': 1,
-            'vector-effect': 'non-scaling-stroke',
-          }));
-          const textNode = createSvg('text', {
-            x: pillX + 5,
-            y: pillY + pillHeight * 0.73,
-            fill: '#fde68a',
-            'font-size': fontSize,
-            'font-family': 'JetBrains Mono, SFMono-Regular, Menlo, Consolas, monospace',
-            'font-weight': '600',
+            text: labelText,
+            fontSize,
+            pillHeight,
+            stroke: 'rgba(245, 158, 11, 0.78)',
+            fillText: '#fde68a',
+          }).node);
+        });
+
+        // 在顶部边沿绘制第一次合并文字组范围标尺，避免覆盖皮带字符。
+        cropGroups.forEach((cg, index) => {
+          const cw = Math.max(0, cg.x2 - cg.x1);
+          if (cw <= 0) return;
+          const barY = 4;
+          const tick = 7;
+          const bracket = createSvg('path', {
+            d: `M ${cg.x1} ${barY + tick} V ${barY} H ${cg.x2} V ${barY + tick}`,
+            class: 'svg-crop-group-bar',
           });
-          textNode.textContent = labelText;
-          tagGroup.append(textNode);
-          group.append(tagGroup);
+          const title = createSvg('title');
+          title.textContent = `合并组 #${index + 1}：X ${cg.x1}–${cg.x2}（宽 ${cg.width}px，含 ${cg.box_count} 框）`;
+          bracket.append(title);
+          group.append(bracket);
+
+          const fullLabel = `合并组 #${index + 1} · ${cg.width}px`;
+          const compactLabel = `#${index + 1} · ${cg.width}px`;
+          const label = estimateSvgLabelWidth(fullLabel, fontSize) <= cw + 24 ? fullLabel : compactLabel;
+          const estWidth = estimateSvgLabelWidth(label, fontSize);
+          const pillX = Math.max(2, Math.min(width - estWidth - 2, Math.round((cg.x1 + cg.x2 - estWidth) / 2)));
+          group.append(createSvgPillTag({
+            x: pillX,
+            y: barY + 2,
+            text: label,
+            fontSize,
+            pillHeight,
+            stroke: 'rgba(52, 211, 153, 0.85)',
+            fillText: '#a7f3d0',
+            title: title.textContent,
+          }).node);
+        });
+
+        // 绘制相邻初步文字组之间的水平距离标尺与合并结论。
+        const maxMergeGap = det.group_parameters?.crop_group_gap_px;
+        collectInitialGroupGaps(det).forEach(({ x1, x2, gap, merged, left, right }) => {
+          const toneClass = merged === true ? 'is-merged' : merged === false ? 'is-split' : 'is-neutral';
+          const strokeColor = merged === true
+            ? 'rgba(52, 211, 153, 0.88)'
+            : merged === false ? 'rgba(248, 113, 113, 0.9)' : 'rgba(148, 163, 184, 0.82)';
+          const textColor = merged === true ? '#a7f3d0' : merged === false ? '#fecaca' : '#e2e8f0';
+          const midY = Math.max(
+            topReserveY + 8,
+            Math.min(height - pillHeight - 8, Math.round((left.bbox[1] + left.bbox[3] + right.bbox[1] + right.bbox[3]) / 4)),
+          );
+          const cap = 5;
+          const arrow = Math.min(5, Math.max(3, Math.floor(gap / 4)));
+          const gapGroup = createSvg('g', { class: `svg-gap-group ${toneClass}`, 'data-gap-px': String(gap) });
+          const limitNote = maxMergeGap != null
+            ? (merged === true ? ` ≤ 合并上限 ${maxMergeGap}px` : merged === false ? ` > 合并上限 ${maxMergeGap}px` : '')
+            : '';
+          const statusNote = merged === true ? ' · 已合并' : merged === false ? ' · 未合并' : '';
+          const tip = `组间距离 ${gap}px${limitNote}${statusNote}`;
+          const titleNode = createSvg('title');
+          titleNode.textContent = tip;
+          gapGroup.append(titleNode);
+
+          // 水平标尺主线与两端刻度、箭头。
+          gapGroup.append(createSvg('line', {
+            x1, y1: midY, x2, y2: midY, class: `svg-gap-line ${toneClass}`,
+          }));
+          gapGroup.append(createSvg('path', {
+            d: `M ${x1} ${midY - cap} V ${midY + cap} M ${x2} ${midY - cap} V ${midY + cap}`
+              + ` M ${x1 + arrow} ${midY - arrow + 1} L ${x1 + 1} ${midY} L ${x1 + arrow} ${midY + arrow - 1}`
+              + ` M ${x2 - arrow} ${midY - arrow + 1} L ${x2 - 1} ${midY} L ${x2 - arrow} ${midY + arrow - 1}`,
+            class: `svg-gap-cap ${toneClass}`,
+          }));
+
+          // 按空白宽度自适应标签文字和高度，不遮挡两侧字符。
+          const fullLabel = `${gap}px${statusNote}`;
+          const shortLabel = `${gap}px`;
+          const fullW = estimateSvgLabelWidth(fullLabel, fontSize);
+          const shortW = estimateSvgLabelWidth(shortLabel, fontSize);
+          const inlineFull = gap >= fullW + 14;
+          const inlineShort = !inlineFull && gap >= shortW + 12;
+          const label = inlineFull ? fullLabel : shortLabel;
+          const labelW = inlineFull ? fullW : shortW;
+          const pillX = Math.max(2, Math.min(width - labelW - 2, Math.round((x1 + x2 - labelW) / 2)));
+          let pillY = Math.round(midY - pillHeight / 2);
+          if (!inlineFull && !inlineShort) {
+            const above = midY - pillHeight - 6;
+            pillY = above >= topReserveY ? above : Math.min(height - pillHeight - 2, midY + 6);
+          }
+          gapGroup.append(createSvgPillTag({
+            x: pillX,
+            y: pillY,
+            text: label,
+            fontSize,
+            pillHeight,
+            stroke: strokeColor,
+            fillText: textColor,
+            title: tip,
+          }).node);
+          group.append(gapGroup);
         });
       }
 
@@ -3288,12 +4860,23 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           }
         } else if (effectiveLayer === 'det1' && det) {
           items.push({ swatch: 'is-det1', label: `一检框 (${(det.first_polygons || []).length})` });
-          items.push({ swatch: 'is-group', label: `有效组 (${(det.initial_groups || []).length})` });
+          items.push({ swatch: 'is-group', label: `初步组 (${(det.initial_groups || []).length})` });
           if ((det.filtered_initial_groups || []).length) {
             items.push({ swatch: 'is-group-filtered', label: `尺寸滤除 (${det.filtered_initial_groups.length})` });
           }
+          const cropGroups = det.full_image_fallback ? [] : (det.crop_groups || []);
+          if (cropGroups.length) {
+            items.push({ swatch: 'is-crop-group', label: `合并组 (${cropGroups.length})` });
+          }
           if ((det.crops || []).length) {
             items.push({ swatch: 'is-crop', label: `裁剪带 (${det.crops.length})` });
+          }
+          const gaps = collectInitialGroupGaps(det);
+          if (gaps.some((item) => item.merged === true)) {
+            items.push({ swatch: 'is-gap-merged', label: '已合并' });
+          }
+          if (gaps.some((item) => item.merged === false)) {
+            items.push({ swatch: 'is-gap-split', label: '未合并' });
           }
           if (det.full_image_fallback) {
             items.push({ swatch: 'is-group-filtered', label: '整图兜底' });
@@ -3336,6 +4919,20 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           span.append(swatch, text);
           container.append(span);
         });
+
+        if (effectiveLayer === 'det1' && det?.group_parameters) {
+          const p = det.group_parameters;
+          const parts = [];
+          if (p.initial_group_gap_px != null) parts.push(`组间距 ≤${p.initial_group_gap_px}px`);
+          if (p.crop_group_gap_px != null) parts.push(`合并 ≤${p.crop_group_gap_px}px`);
+          if (p.crop_margin_px != null) parts.push(`扩边 ${p.crop_margin_px}px`);
+          if (parts.length) {
+            const paramSpan = document.createElement('span');
+            paramSpan.className = 'legend-params mono';
+            paramSpan.textContent = parts.join(' · ');
+            container.append(paramSpan);
+          }
+        }
       }
 
       function createTraceStep(name, detail, tone) {
@@ -3709,40 +5306,53 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           const summary = document.createElement('span');
           summary.className = 'ocr-strip-summary tnum';
           const summaryParts = [];
+          const appendSummaryPart = (label, value = '', suffix = '') => {
+            if (summaryParts.length) summary.append(' · ');
+            summaryParts.push(true);
+            if (value !== '') {
+              summary.append(`${label} `);
+              const strong = document.createElement('strong');
+              strong.textContent = String(value);
+              summary.append(strong);
+              if (suffix) summary.append(suffix);
+            } else {
+              summary.append(label);
+            }
+          };
           if (det) {
             const firstCount = (det.first_polygons || []).length;
             const groupCount = (det.initial_groups || []).length;
             const secondCount = (det.second_boxes || []).length;
-            summaryParts.push(`一检 ${firstCount}`);
-            summaryParts.push(`${groupCount}组`);
-            if (det.full_image_fallback) summaryParts.push('整图兜底');
-            if (secondCount || (det.second_skipped_boxes || []).length) {
-              summaryParts.push(`二检 ${secondCount}`);
-            }
+            const filteredCount = (det.filtered_initial_groups || []).length;
+            const cropGroupCount = det.full_image_fallback ? 0 : det.crop_groups?.length;
+            appendSummaryPart('一检原始框', firstCount);
+            appendSummaryPart('初步文字组', groupCount, filteredCount ? `（尺寸滤除 ${filteredCount}）` : '');
+            appendSummaryPart('第一次合并文字组', countText(cropGroupCount));
+            if (det.full_image_fallback) appendSummaryPart('整图兜底');
+            appendSummaryPart('二检框', hasDet2Layer(frame) ? secondCount : '—');
             if ((det.second_skipped_boxes || []).length) {
-              summaryParts.push(`跳过 ${det.second_skipped_boxes.length}`);
+              appendSummaryPart('跳过', det.second_skipped_boxes.length);
             }
           }
           if (orient) {
             if (orient.voted && orient.direction != null) {
-              summaryParts.push(`判向 ${orient.direction}°${orient.is_selected ? '(代表)' : ''}`);
+              appendSummaryPart('判向', `${orient.direction}°`, orient.is_selected ? '(代表)' : '');
             } else if (orient.direction != null) {
-              summaryParts.push(`判向 ${orient.direction}°(未入档)`);
+              appendSummaryPart('判向', `${orient.direction}°`, '(未入档)');
             } else if (orient.reason) {
-              summaryParts.push(`判向弃权 · ${orient.reason}`);
+              appendSummaryPart(`判向弃权 · ${orient.reason}`);
             }
           }
           if (lines.length) {
-            summaryParts.push(`REC ${lines.length}`);
-            if (evidenceLines) summaryParts.push(`证据 ${evidenceLines}`);
-            if (adoptedLines) summaryParts.push(`采纳 ${adoptedLines}`);
-            if (filteredLines) summaryParts.push(`过滤 ${filteredLines}`);
+            appendSummaryPart('REC', lines.length);
+            if (evidenceLines) appendSummaryPart('证据', evidenceLines);
+            if (adoptedLines) appendSummaryPart('采纳', adoptedLines);
+            if (filteredLines) appendSummaryPart('过滤', filteredLines);
           } else if (hasMissingOcrResult(frame)) {
-            summaryParts.push('OCR失败，未取得结果');
+            appendSummaryPart('OCR失败，未取得结果');
           } else {
-            summaryParts.push('REC 无检出');
+            appendSummaryPart('REC 无检出');
           }
-          summary.textContent = summaryParts.join(' · ');
           left.append(title, summary);
           header.append(left);
           strip.append(header);
@@ -4045,26 +5655,23 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         syncOcrHighlight();
       }
 
-      function createFrameJumpPill(frameId, targetLayer = 'rec') {
+      function jumpToFrame(frame, layer) {
+        state.activeLayer = layer;
+        setActiveTab('frame');
+        selectFrame(frame.frame_index, { ensureVisible: true });
+      }
+
+      function createFrameJumpPill(frameId, targetLayer = 'rec', label = '') {
         const frame = state.framesById.get(frameId);
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'jump-pill';
-        btn.textContent = frame ? `#${padFrame(frame.frame_index)} ↗` : frameId;
+        btn.className = label ? 'overview-link' : 'jump-pill';
+        btn.dataset.layer = targetLayer;
+        btn.append(label || (frame ? `#${padFrame(frame.frame_index)} ↗` : frameId));
         if (frame) {
-          const layerHint = targetLayer === 'det1' ? '一检文字组' : '识别框';
+          const layerHint = { screen: '初筛', det1: '一检文字组', det2: '二检框', rec: '识别框' }[targetLayer];
           btn.title = `跳转到第 ${padFrame(frame.frame_index)} 帧并查看${layerHint}`;
-          btn.addEventListener('click', () => {
-            if (targetLayer === 'det1' && hasDet1Layer(frame)) {
-              state.activeLayer = 'det1';
-            } else if (targetLayer === 'det2' && hasDet2Layer(frame)) {
-              state.activeLayer = 'det2';
-            } else if (targetLayer === 'rec' && hasRecLayer(frame)) {
-              state.activeLayer = 'rec';
-            }
-            setActiveTab('frame');
-            selectFrame(frame.frame_index, { ensureVisible: true });
-          });
+          btn.addEventListener('click', () => jumpToFrame(frame, targetLayer));
         } else {
           btn.disabled = true;
         }
@@ -4097,7 +5704,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         card.append(header);
 
         const table = document.createElement('table');
-        table.className = 'vote-table';
+        table.className = 'vote-table orient-table';
         const thead = document.createElement('thead');
         const headRow = document.createElement('tr');
         ['帧', '组数', '组宽 (px)', '高差', '判定'].forEach((col) => {
@@ -4220,9 +5827,9 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         const panel = el('ocr-panel');
         clearNode(panel);
         const ocr = report.ocr_final || {};
-        const funnel = report.funnel || {};
         const timings = report.timings || {};
         const orientation = ocr.orientation || null;
+        const hasOrientTable = Boolean(orientation && Array.isArray(orientation.candidates) && orientation.candidates.length);
         el('ocr-review-dot').hidden = !ocr.review_reason && !ocr.error;
 
         const stack = document.createElement('div');
@@ -4240,180 +5847,116 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           stack.append(rev);
         }
 
-        // 顶部终选概要 KPI 卡。
-        const summaryCard = document.createElement('div');
-        summaryCard.className = 'readout-card';
-        const kpiGrid = document.createElement('div');
-        kpiGrid.className = 'kpi-grid';
-
-        const finalLines = ocr.recognized_lines || [];
+        // 顶部精简信息条：仅保留总览未展示的门槛与子阶段耗时拆解。
         const finalConfs = ocr.recognized_confidences || [];
-        const finalFrameIds = ocr.line_frame_ids || [];
         const validConfs = finalConfs.filter((v) => v != null && Number.isFinite(Number(v))).map(Number);
         const minWinnerConf = validConfs.length ? Math.min(...validConfs) : null;
-
-        const lineCountNode = document.createDocumentFragment();
-        const lineCountNum = document.createElement('span');
-        lineCountNum.className = 'mono';
-        lineCountNum.textContent = String(finalLines.length);
-        const lineCountUnit = document.createElement('span');
-        lineCountUnit.className = 'kpi-unit';
-        lineCountUnit.textContent = '行';
-        lineCountNode.append(lineCountNum, lineCountUnit);
-
-        let orientValue = ocr.executed ? (ocr.orientation_unknown ? '未明' : '已确认') : '未执行';
-        let orientLimit = '';
-        let orientSub = '';
-        let orientTone = !ocr.executed ? '' : (ocr.orientation_unknown ? 'is-warn' : 'is-ok');
-        let orientMono = false;
-        if (orientation) {
-          const votes = orientation.votes || {};
-          if (orientation.direction != null) {
-            orientValue = `${orientation.direction}°`;
-            orientTone = 'is-ok';
-            orientMono = true;
-            if (orientation.voting_group_count != null) {
-              orientLimit = `${orientation.voting_group_count}组档 · ${votes['0'] || 0}:${votes['180'] || 0}`;
-            }
-            if (orientation.selected_frame_index != null) {
-              orientSub = `代表 #${padFrame(orientation.selected_frame_index)}`;
-            }
-          } else {
-            orientValue = '未明';
-            orientTone = 'is-warn';
-            orientSub = orientation.reason || '';
-          }
-        } else if (ocr.executed && ocr.error && !ocr.orientation_unknown) {
-          orientValue = '未完成';
-          orientTone = '';
-        }
 
         const stageTimingParts = [];
         const stages = timings.ocr_stages || null;
         if (stages) {
-          if (stages.first_det_ms != null) stageTimingParts.push(`一检 ${formatMs(stages.first_det_ms)}`);
+          if (stages.first_det_ms != null) stageTimingParts.push(['一检', formatMs(stages.first_det_ms)]);
           if (stages.orientation_ms != null && stages.orientation_ms >= 1) {
-            stageTimingParts.push(`判向 ${formatMs(stages.orientation_ms)}`);
+            stageTimingParts.push(['判向', formatMs(stages.orientation_ms)]);
           }
-          if (stages.second_det_ms != null) stageTimingParts.push(`二检 ${formatMs(stages.second_det_ms)}`);
-          if (stages.rec_ms != null) stageTimingParts.push(`REC ${formatMs(stages.rec_ms)}`);
+          if (stages.second_det_ms != null) stageTimingParts.push(['二检', formatMs(stages.second_det_ms)]);
+          if (stages.rec_ms != null) stageTimingParts.push(['REC', formatMs(stages.rec_ms)]);
         }
 
-        kpiGrid.append(
-          createKpiCell({
-            label: '最终识别行数',
-            valueNode: lineCountNode,
-            limit: `进OCR ${funnel.entered_ocr || 0} · 证据 ${funnel.evidence || 0}`,
-            valueTone: finalLines.length ? 'is-ok' : (ocr.error ? 'is-drop' : 'is-warn'),
-            isMonoValue: false,
-          }),
-          createKpiCell({
-            label: '终选置信度门槛',
-            value: ocr.min_confidence != null ? `≥ ${Number(ocr.min_confidence).toFixed(3)}` : '—',
-            limit: minWinnerConf != null ? `最低 ${minWinnerConf.toFixed(3)}` : '',
-            valueTone: 'is-accent',
-          }),
-          createKpiCell({
-            label: '字符方向',
-            value: orientValue,
-            limit: orientLimit,
-            sub: orientSub,
-            valueTone: orientTone,
-            isMonoValue: orientMono,
-          }),
-          createKpiCell({
-            label: 'OCR 耗时',
-            value: formatMs(timings.ocr_ms),
-            limit: timings.enhancement_ms != null ? `增强 ${formatMs(timings.enhancement_ms)}` : '',
-            sub: stageTimingParts.join(' · '),
-          }),
-        );
-        summaryCard.append(kpiGrid);
-        stack.append(summaryCard);
+        const createMetaItem = (key, label, value, { tone = '', mono = true, sub = '' } = {}) => {
+          const item = document.createElement('div');
+          item.className = 'final-meta-item tnum';
+          item.dataset.ocrMeta = key;
+          const lbl = document.createElement('span');
+          lbl.className = 'final-meta-label';
+          lbl.textContent = label;
+          const val = document.createElement('span');
+          val.className = `final-meta-value${mono ? ' mono' : ''}${tone ? ` ${tone}` : ''}`;
+          val.append(value);
+          item.append(lbl, val);
+          if (sub) {
+            const subEl = document.createElement('span');
+            subEl.className = 'final-meta-sub mono';
+            subEl.textContent = sub;
+            item.append(subEl);
+          }
+          return item;
+        };
+
+        const metaBar = document.createElement('div');
+        metaBar.className = 'final-meta-bar';
+        metaBar.append(createMetaItem(
+          'confidence',
+          '终选置信度门槛',
+          ocr.min_confidence != null ? `≥ ${Number(ocr.min_confidence).toFixed(3)}` : '—',
+          { tone: 'is-accent', sub: minWinnerConf != null ? `胜出最低 ${minWinnerConf.toFixed(3)}` : '' },
+        ));
+        if (stageTimingParts.length) {
+          const stageFrag = document.createDocumentFragment();
+          stageTimingParts.forEach(([stageLabel, stageTime], index) => {
+            if (index > 0) {
+              const sep = document.createElement('span');
+              sep.className = 'final-meta-stage-sep';
+              sep.textContent = ' · ';
+              stageFrag.append(sep);
+            }
+            const nameSpan = document.createElement('span');
+            nameSpan.className = 'final-meta-stage-label';
+            nameSpan.textContent = `${stageLabel} `;
+            stageFrag.append(nameSpan, stageTime);
+          });
+          metaBar.append(createMetaItem('stages', '子阶段耗时', stageFrag));
+        }
+        if (!hasOrientTable) {
+          let orientValue = ocr.executed ? (ocr.orientation_unknown ? '未明' : '已确认') : '未执行';
+          let orientTone = !ocr.executed ? '' : (ocr.orientation_unknown ? 'is-warn' : 'is-ok');
+          let orientMono = false;
+          if (orientation) {
+            if (orientation.direction != null) {
+              orientValue = `${orientation.direction}°`;
+              orientTone = 'is-ok';
+              orientMono = true;
+            } else {
+              orientValue = '未明';
+              orientTone = 'is-warn';
+            }
+          } else if (ocr.executed && ocr.error && !ocr.orientation_unknown) {
+            orientValue = '未完成';
+            orientTone = '';
+          }
+          metaBar.append(createMetaItem('direction', '字符方向', orientValue, {
+            tone: orientTone,
+            mono: orientMono,
+            sub: orientation?.direction == null ? (orientation?.reason || '') : '',
+          }));
+        }
+        stack.append(metaBar);
 
         // 方向判定卡片。
-        if (orientation && Array.isArray(orientation.candidates) && orientation.candidates.length) {
+        if (hasOrientTable) {
           stack.append(buildOrientationCard(orientation));
         }
 
-        // 最终识别输出卡片。
-        const outputCard = document.createElement('div');
-        outputCard.className = 'final-card';
-        const outputHeader = document.createElement('div');
-        outputHeader.className = 'final-card-header';
-        const outputTitle = document.createElement('span');
-        outputTitle.className = 'final-card-title';
-        outputTitle.textContent = '最终识别输出';
-        outputHeader.append(outputTitle);
-        outputCard.append(outputHeader);
-
-        const outputBody = document.createElement('div');
-        outputBody.className = 'final-card-body';
-        if (!finalLines.length) {
-          const empty = document.createElement('div');
-          empty.style.color = 'var(--ink-muted)';
-          empty.textContent = ocr.error ? 'OCR失败' : (ocr.executed ? '未选出最终文字' : '未执行 OCR');
-          outputBody.append(empty);
-        } else {
-          const resultGrid = document.createElement('div');
-          resultGrid.className = 'final-result-grid';
-          finalLines.forEach((text, idx) => {
-            const tile = document.createElement('div');
-            tile.className = 'final-result-tile';
-
-            const top = document.createElement('div');
-            top.className = 'result-tile-top';
-            const txt = document.createElement('div');
-            txt.className = 'result-text mono';
-            txt.textContent = text;
-            const conf = document.createElement('span');
-            conf.className = 'result-conf';
-            const confNum = finalConfs[idx] != null ? Number(finalConfs[idx]) : null;
-            conf.textContent = confNum != null ? confNum.toFixed(3) : '—';
-            top.append(txt, conf);
-
-            const confBar = document.createElement('div');
-            confBar.className = 'result-conf-bar';
-            const confFill = document.createElement('div');
-            confFill.className = 'result-conf-fill';
-            confFill.style.width = `${clampPercent(confNum != null ? confNum : 0)}%`;
-            confBar.append(confFill);
-
-            const foot = document.createElement('div');
-            foot.className = 'result-tile-foot';
-            const links = document.createElement('span');
-            links.className = 'frame-links';
-            (finalFrameIds[idx] || []).forEach((fid) => links.append(createFrameJumpPill(fid, 'rec')));
-            foot.append(links);
-
-            tile.append(top, confBar, foot);
-            resultGrid.append(tile);
-          });
-          outputBody.append(resultGrid);
-        }
-        outputCard.append(outputBody);
-        stack.append(outputCard);
-
-        // 各类候选投票明细卡片。
+        // 各类候选投票明细卡片（最终胜出项已内置标注与来源帧跳转）。
         const votesByCategory = ocr.votes_by_category || {};
         const categories = ['>8 位', '8 位', '3 位', '2 位'];
         const totalCandidates = categories.reduce((sum, cat) => sum + (votesByCategory[cat] || []).length, 0);
-        if (totalCandidates > 0) {
-          const voteCard = document.createElement('div');
-          voteCard.className = 'final-card';
-          const voteHeader = document.createElement('div');
-          voteHeader.className = 'final-card-header';
-          const voteTitle = document.createElement('span');
-          voteTitle.className = 'final-card-title';
-          voteTitle.textContent = '各类候选投票明细';
-          const voteMeta = document.createElement('span');
-          voteMeta.className = 'final-card-meta tnum';
-          voteMeta.textContent = `共 ${totalCandidates} 项候选`;
-          voteHeader.append(voteTitle, voteMeta);
-          voteCard.append(voteHeader);
+        const voteCard = document.createElement('div');
+        voteCard.className = 'final-card';
+        const voteHeader = document.createElement('div');
+        voteHeader.className = 'final-card-header';
+        const voteTitle = document.createElement('span');
+        voteTitle.className = 'final-card-title';
+        voteTitle.textContent = '各类候选投票明细';
+        const voteMeta = document.createElement('span');
+        voteMeta.className = 'final-card-meta tnum';
+        voteMeta.textContent = `共 ${totalCandidates} 项候选`;
+        voteHeader.append(voteTitle, voteMeta);
+        voteCard.append(voteHeader);
 
+        if (totalCandidates > 0) {
           const table = document.createElement('table');
-          table.className = 'vote-table';
+          table.className = 'vote-table candidate-table';
           const thead = document.createElement('thead');
           const headRow = document.createElement('tr');
           ['类别', '候选文字', '票数', '最高置信度', '来源帧'].forEach((col) => {
@@ -4505,22 +6048,28 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           });
           table.append(tbody);
           voteCard.append(table);
-          stack.append(voteCard);
+        } else {
+          const emptyBody = document.createElement('div');
+          emptyBody.className = 'final-card-body';
+          emptyBody.style.color = 'var(--ink-muted)';
+          emptyBody.textContent = ocr.error ? 'OCR 失败，无候选结果' : (ocr.executed ? '未检出合格候选文字' : '未执行 OCR');
+          voteCard.append(emptyBody);
         }
+        stack.append(voteCard);
 
         panel.append(stack);
       }
 
       function setActiveTab(tab) {
         state.activeTab = tab;
-        const isFrame = tab === 'frame';
-        el('tab-frame').classList.toggle('active', isFrame);
-        el('tab-frame').setAttribute('aria-selected', String(isFrame));
-        el('tab-ocr').classList.toggle('active', !isFrame);
-        el('tab-ocr').setAttribute('aria-selected', String(!isFrame));
-        el('frame-panel').hidden = !isFrame;
-        el('ocr-panel').hidden = isFrame;
-        if (!isFrame) hideLoupe();
+        ['overview', 'frame', 'ocr'].forEach((name) => {
+          const selected = name === tab;
+          el(`tab-${name}`).classList.toggle('active', selected);
+          el(`tab-${name}`).setAttribute('aria-selected', String(selected));
+          el(`${name}-panel`).hidden = !selected || !state.report;
+        });
+        el('workspace').hidden = tab === 'overview' || !state.report;
+        if (tab !== 'frame') hideLoupe();
       }
 
       // 仅原地同步左侧列表选中态，避免重建列表 DOM 导致滚动条跳回顶部。
@@ -4563,7 +6112,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         }
       }
 
-      function setFilter(filterKey) {
+      function setFilter(filterKey, { first = false } = {}) {
         state.activeFilter = filterKey;
         state.filteredFrames = state.report.frames.filter((frame) => frameMatchesFilter(frame, filterKey));
         renderFilterBar(state.report);
@@ -4574,7 +6123,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
           return;
         }
         const stillExists = state.filteredFrames.some((f) => f.frame_index === state.selectedFrameIndex);
-        selectFrame(stillExists ? state.selectedFrameIndex : state.filteredFrames[0].frame_index);
+        selectFrame(stillExists && !first ? state.selectedFrameIndex : state.filteredFrames[0].frame_index);
       }
 
       function applyReport(report, assetPrefix) {
@@ -4583,11 +6132,13 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         state.activeFilter = 'all';
         state.framesByIndex = new Map();
         state.framesById = new Map();
-        const frames = report.frames || [];
+        const frames = report.frames ??= [];
         // 旧报告没有中间状态计数，仍按帧明细显示。
         const funnel = report.funnel ||= {};
+        funnel.captured ??= frames.length;
         funnel.passed_screening ??= frames.filter((frame) => frame.stage_outcome === 'passed_screening').length;
         funnel.unscreened ??= frames.filter((frame) => frame.stage_outcome === 'unscreened').length;
+        funnel.qualified ??= frames.filter((frame) => frameMatchesFilter(frame, 'qualified')).length;
         frames.forEach((frame) => {
           state.framesByIndex.set(frame.frame_index, frame);
           state.framesById.set(frame.frame_id, frame);
@@ -4595,7 +6146,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         state.filteredFrames = frames.slice();
 
         el('empty-state').hidden = true;
-        el('workspace').hidden = false;
+        el('overview-panel').scrollTop = 0;
 
         if (MODE === 'single') {
           const title = el('single-title');
@@ -4610,24 +6161,26 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         }
 
         updateHeaderFacts(report);
+        renderCycleOverview(report);
         renderFunnelBar(report);
         renderFilterBar(report);
         renderFrameList();
         el('frame-list').scrollTop = 0;
         renderOcrFinalPanel(report);
-        setActiveTab('frame');
+        setActiveTab('overview');
         updateOpticalToolStates();
+        const hasFrames = Boolean(state.filteredFrames.length);
+        el('workspace').classList.toggle('no-frames', !hasFrames);
+        const error = report.capture_error || report.ocr_final?.error;
+        el('frame-empty').textContent = error || '本轮未采集到有效图像';
+        el('frame-empty').hidden = hasFrames;
+        el('frame-panel').querySelector('.darkroom-card').hidden = !hasFrames;
+        el('readout-card').hidden = !hasFrames;
         if (state.filteredFrames.length) {
           selectFrame(state.filteredFrames[0].frame_index);
         } else {
           state.selectedFrameIndex = null;
           hideLoupe();
-          el('workspace').hidden = true;
-          const error = report.ocr_final?.error;
-          el('empty-state-text').textContent = error
-            ? `本轮无图可查，故障原因：${error}`
-            : '本轮未采集到有效图像，未进入初筛和 OCR。';
-          el('empty-state').hidden = false;
         }
       }
 
@@ -4653,7 +6206,9 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
         };
         script.onerror = () => {
           if (seq !== state.loadSequence) return;
+          state.report = null;
           el('workspace').hidden = true;
+          el('overview-panel').hidden = true;
           el('empty-state').hidden = false;
           el('empty-state-text').textContent = `无法读取周期数据：${entry.folder}/data.js`;
         };
@@ -4705,6 +6260,7 @@ CYCLE_DEBUG_HTML_TEMPLATE = r"""<!doctype html>
       }
 
       function bindEvents() {
+        el('tab-overview').addEventListener('click', () => setActiveTab('overview'));
         el('tab-frame').addEventListener('click', () => setActiveTab('frame'));
         el('tab-ocr').addEventListener('click', () => setActiveTab('ocr'));
         el('rail-reset').addEventListener('click', () => setFilter('all'));

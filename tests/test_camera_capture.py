@@ -500,6 +500,8 @@ def test_capture_has_no_raw_frame_limit_and_timeout_starts_after_sdk_ready(captu
     assert statistics["received_frame_count"] == 200
     assert statistics["retained_frame_count"] == 200
     assert statistics["cold_start_skipped_frame_count"] == 0
+    assert statistics["cold_start_retained_frame_count"] == 0
+    assert statistics["cold_start_duration_ms"] == statistics["cold_start_interval_ms"] == 0
     assert sdk_camera.stopped is True
 
 
@@ -521,8 +523,28 @@ def test_cold_start_maintains_fixed_slots_and_resumes_at_window_end(capture_cloc
     assert result.statistics["received_frame_count"] == 16
     assert result.statistics["retained_frame_count"] == 10
     assert result.statistics["cold_start_skipped_frame_count"] == 6
+    assert result.statistics["cold_start_retained_frame_count"] == 5
+    assert result.statistics["cold_start_duration_ms"] == 150
+    assert result.statistics["cold_start_interval_ms"] == 30
     assert result.statistics["frame_number_gap_count"] == 0
     assert result.statistics["actual_frame_rate_fps"] == pytest.approx(80)
+
+
+def test_cold_start_counts_frames_with_same_display_time_on_each_side_of_boundary(capture_clock):
+    """报告时间精度相同时，按采集纳秒边界区分窗内和窗外帧。"""
+    sdk_camera = FakeSdkCamera()
+    sdk_camera.clock = capture_clock
+    sdk_camera.frame_interval_ms = 0.01
+    sdk_camera.stop_after_read_count = 2
+    capture_clock.advance(149.98)
+    task = CaptureTask(sdk_camera, 0, 100, cold_start_duration_ms=150, cold_start_interval_ms=30)
+
+    result = task.run_capture()
+
+    assert [round(frame.received_monotonic * 1000, 1) for frame in result.frames] == [150.0, 150.0]
+    assert result.statistics["retained_frame_count"] == 2
+    assert result.statistics["cold_start_retained_frame_count"] == 1
+    assert result.statistics["cold_start_skipped_frame_count"] == 0
 
 
 def test_cold_start_uses_receive_timestamp_and_start_event_window(capture_clock):
@@ -574,6 +596,7 @@ def test_cold_start_keeps_every_frame_when_camera_is_slower(capture_clock):
 
     assert [frame.frame_number for frame in result.frames] == [1, 2, 3, 4, 5]
     assert result.statistics["cold_start_skipped_frame_count"] == 0
+    assert result.statistics["cold_start_retained_frame_count"] == result.statistics["retained_frame_count"] == 5
     assert result.statistics["actual_frame_rate_fps"] == pytest.approx(10)
 
 
@@ -595,6 +618,7 @@ def test_cold_start_samples_only_valid_sdk_frames(simulated_frame_source):
     assert statistics["abnormal_image_count"] == 3
     assert statistics["packet_loss_frame_count"] == statistics["invalid_payload_frame_count"] == 1
     assert statistics["cold_start_skipped_frame_count"] == 1
+    assert statistics["cold_start_retained_frame_count"] == statistics["retained_frame_count"] == 2
     assert statistics["possible_missing_frame_count"] == 1
     assert statistics["actual_frame_rate_fps"] == pytest.approx(3 / 0.07)
 
@@ -964,7 +988,9 @@ def test_capture_stop_before_submission_releases_lock_without_starting(camera_re
     camera = camera_resources.camera
 
     async def stop_capture():
-        capture_task, workflow = camera.start_capture("cycle", time.monotonic())
+        capture_task, workflow = camera.start_capture(
+            "cycle", time.monotonic(), cold_start_duration_ms=180, cold_start_interval_ms=35,
+        )
 
         # 在采集流程首次调度前停止或取消任务。
         if stop_mode == "close":
@@ -993,6 +1019,9 @@ def test_capture_stop_before_submission_releases_lock_without_starting(camera_re
         assert camera_resources.published_events[0].payload.frames == ()
         statistics = camera_resources.published_events[0].payload.statistics
         assert statistics["stop_reason"] == "external_close"
+        assert statistics["cold_start_retained_frame_count"] == statistics["cold_start_skipped_frame_count"] == 0
+        assert statistics["cold_start_duration_ms"] == 180
+        assert statistics["cold_start_interval_ms"] == 35
         assert statistics["abnormal_image_count"] == 0
     else:
         assert camera_resources.published_events == []

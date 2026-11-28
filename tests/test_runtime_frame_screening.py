@@ -486,6 +486,7 @@ async def test_cold_start_sampling_uses_each_machine_snapshot_and_contiguous_scr
         await wait_until(lambda: all(context.cycle.ocr_state == OCRState.COMPLETED for context in contexts))
 
         expected_frames = {"CAM1": (1001, 1004, 1006, 1007), "CAM2": (1001, 1003, 1004, 1005, 1006, 1007)}
+        expected_cold_start = {"CAM1": (50, 30, 2), "CAM2": (45, 15, 3)}
         for context in contexts:
             cycle = context.cycle
             kept_frames = expected_frames[cycle.camera_serial]
@@ -495,6 +496,11 @@ async def test_cold_start_sampling_uses_each_machine_snapshot_and_contiguous_scr
             assert summary["received_frame_count"] == len(received_offsets_ms)
             assert summary["retained_frame_count"] == len(kept_frames)
             assert summary["cold_start_skipped_frame_count"] == len(received_offsets_ms) - len(kept_frames)
+            assert (
+                summary["cold_start_duration_ms"],
+                summary["cold_start_interval_ms"],
+                summary["cold_start_retained_frame_count"],
+            ) == expected_cold_start[cycle.camera_serial]
             assert summary["actual_frame_rate_fps"] == pytest.approx(
                 len(received_offsets_ms) / summary["capture_duration_seconds"]
             )
