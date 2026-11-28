@@ -21,6 +21,7 @@ PIXEL_TYPE_MONO8 = 0x01080001
 CAPTURE_FPS_RELATIVE_TOLERANCE = 0.0001  # 帧率读回允许偏离目标值的比例
 IMAGE_BUFFER_NODE_COUNT = 16  # 每台相机向 SDK 申请的图像缓存节点数
 MVS_BINDING_RELATIVE_PATH = Path("Samples/Python/MvImport/MvCameraControl_class.py")
+MVS_MAC_FRAMEWORK_DIRECTORY = Path("/Library/Frameworks/MvCameraControl.framework")
 logger = logging.getLogger(__name__)
 
 # 将参数访问失败与设备、传输故障分开处理。
@@ -124,6 +125,7 @@ class MvsCamera:
     lost_packet_count: int = 0  # 丢包帧报告的累计包数
     invalid_payload_frame_count: int = 0  # 其中 Mono8 字节数与尺寸不符的张数
     resulting_frame_rate: float | None = None  # 设备报告的预计输出帧率
+    sensor_geometry: dict | None = None  # 全幅调试所用的节点范围
 
     def _read_integer_parameter(self, name: str):
         """读取整数节点的当前值、范围和步进。"""
@@ -192,6 +194,92 @@ class MvsCamera:
             height,
         )
 
+    def configure_sensor_region(self) -> dict:
+        """探测选区节点范围，再把输出恢复到传感器全幅。"""
+        self._set_integer_parameter("OffsetX", 0)
+        self._set_integer_parameter("OffsetY", 0)
+        width = self._read_integer_parameter("WidthMax").nCurValue
+        height = self._read_integer_parameter("HeightMax").nCurValue
+
+        # 全幅下 Offset 的最大值为零，先缩小尺寸再读取可用范围。
+        node_ranges = {}
+        for field, name in (("width", "Width"), ("height", "Height"), ("x", "OffsetX"), ("y", "OffsetY")):
+            parameter = self._read_integer_parameter(name)
+            node_ranges[field] = {"min": parameter.nMin, "max": parameter.nMax, "inc": max(1, parameter.nInc)}
+            if field in ("width", "height"):
+                self._set_integer_parameter(name, parameter.nMin)
+
+        self.configure_image_region((0, 0, width, height))
+        return {"width": width, "height": height, "nodes": node_ranges}
+
+    def read_float_parameter(self, name: str) -> dict:
+        """读取可编辑浮点节点的当前值、最小值和最大值。"""
+        parameter = self.binding.parameters.MVCC_FLOATVALUE()
+        return_code = self.handle.MV_CC_GetFloatValue(name, parameter)
+        self._check_optics_result(return_code, "读取参数", name, "当前值")
+        value, minimum, maximum = float(parameter.fCurValue), float(parameter.fMin), float(parameter.fMax)
+        if not all(map(math.isfinite, (value, minimum, maximum))) or minimum > maximum:
+            raise CameraParameterError("设备返回无效数值范围", "读取参数", name, "当前值")
+        return {"value": value, "min": minimum, "max": maximum}
+
+    def _check_optics_result(self, return_code: int, phase: str, name: str, value) -> None:
+        """区分节点拒绝和设备通信故障。"""
+        return_code &= 0xFFFFFFFF
+        if return_code == self.binding.errors.MV_OK:
+            return
+        if return_code not in OPTIONAL_NODE_ERROR_CODES:
+            self.faulted = True
+        raise CameraParameterError("相机未接受操作", phase, name, value, return_code)
+
+    def configure_manual_controls(self, exposure: bool, gain: bool) -> None:
+        """切换所选的曝光和增益节点到手动模式。"""
+        if exposure:
+            return_code = self.handle.MV_CC_SetEnumValueByString("ExposureMode", "Timed") & 0xFFFFFFFF
+            if return_code in OPTIONAL_NODE_ERROR_CODES:
+                logger.debug("相机 %s 无法切换 ExposureMode=Timed，错误码：0x%08X", self.serial, return_code)
+            else:
+                self._check_optics_result(return_code, "切换定时曝光", "ExposureMode", "Timed")
+            return_code = self.handle.MV_CC_SetEnumValueByString("ExposureAuto", "Off")
+            self._check_optics_result(return_code, "关闭自动曝光", "ExposureAuto", "Off")
+        if gain:
+            return_code = self.handle.MV_CC_SetEnumValueByString("GainAuto", "Off")
+            self._check_optics_result(return_code, "关闭自动增益", "GainAuto", "Off")
+
+    def set_manual_exposure(self, exposure_us: float, *, configure_mode: bool = True) -> None:
+        """设置曝光时间，按需关闭自动曝光。"""
+        if configure_mode:
+            self.configure_manual_controls(exposure=True, gain=False)
+        return_code = self.handle.MV_CC_SetFloatValue("ExposureTime", exposure_us)
+        self._check_optics_result(return_code, "设置曝光", "ExposureTime", exposure_us)
+
+    def set_manual_gain(self, gain_db: float, *, configure_mode: bool = True) -> None:
+        """设置增益，按需关闭自动增益。"""
+        if configure_mode:
+            self.configure_manual_controls(exposure=False, gain=True)
+        return_code = self.handle.MV_CC_SetFloatValue("Gain", gain_db)
+        self._check_optics_result(return_code, "设置增益", "Gain", gain_db)
+
+    def set_strobe_line(self, line_selector: str | None, line_mode: str | None, line_source: str | None) -> None:
+        """在频闪使能前配置输出线路。"""
+        for name, target in (("LineSelector", line_selector), ("LineMode", line_mode), ("LineSource", line_source)):
+            if target is not None:
+                return_code = self.handle.MV_CC_SetEnumValueByString(name, target)
+                self._check_optics_result(return_code, "设置频闪线路，请核对 LineSelector 和 LineMode", name, target)
+
+    def read_strobe(self) -> bool:
+        """读取当前输出线路的频闪开关。"""
+        enabled = ctypes.c_bool()
+        return_code = self.handle.MV_CC_GetBoolValue("StrobeEnable", enabled)
+        self._check_optics_result(return_code, "读取频闪，请核对 LineMode", "StrobeEnable", "当前值")
+        return enabled.value
+
+    def set_strobe(self, enabled: bool, *, verify: bool = True) -> None:
+        """设置当前输出线路的频闪开关，并按需确认读回。"""
+        return_code = self.handle.MV_CC_SetBoolValue("StrobeEnable", enabled)
+        self._check_optics_result(return_code, "设置频闪，请核对 LineMode", "StrobeEnable", enabled)
+        if verify and self.read_strobe() != enabled:
+            raise CameraParameterError("设备读回不一致", "校验频闪开关", "StrobeEnable", enabled)
+
     def configure_image_buffer(self) -> None:
         """在设备打开后、首次取流前申请 SDK 内部图像节点。
 
@@ -230,7 +318,7 @@ class MvsCamera:
         return_code: int,
         phase: str,
         parameter_name: str,
-        target_value: float | int | str,
+        target_value: float | int | str | None,
     ) -> None:
         """检查参数操作返回码，并标记设备故障。"""
         return_code &= 0xFFFFFFFF
@@ -242,24 +330,40 @@ class MvsCamera:
             self.faulted = True
         raise CameraParameterError("相机未接受操作", phase, parameter_name, target_value, return_code)
 
-    def _enable_frame_rate_control(self) -> None:
-        """读取帧率开关，在关闭时启用并确认读回。"""
+    def set_frame_rate_control(self, target: bool) -> None:
+        """切换设备帧率开关并确认读回。"""
         enable_name = "AcquisitionFrameRateEnable"
         enabled = ctypes.c_bool()
         return_code = self.handle.MV_CC_GetBoolValue(enable_name, enabled)
-        self._check_capture_parameter_result(return_code, "读取帧率开关", enable_name, True)
-        if enabled.value:
+        self._check_capture_parameter_result(return_code, "读取帧率开关", enable_name, target)
+        if enabled.value == target:
             return
 
-        # 打开帧率控制。
-        return_code = self.handle.MV_CC_SetBoolValue(enable_name, True)
-        self._check_capture_parameter_result(return_code, "开启帧率控制", enable_name, True)
+        # 写入设备帧率开关。
+        return_code = self.handle.MV_CC_SetBoolValue(enable_name, target)
+        phase = "开启帧率控制" if target else "关闭帧率控制"
+        self._check_capture_parameter_result(return_code, phase, enable_name, target)
 
         # 确认开关已经生效。
         return_code = self.handle.MV_CC_GetBoolValue(enable_name, enabled)
-        self._check_capture_parameter_result(return_code, "读回帧率开关", enable_name, True)
-        if not enabled.value:
-            raise CameraParameterError("设备读回关闭", "校验帧率开关", enable_name, True)
+        self._check_capture_parameter_result(return_code, "读回帧率开关", enable_name, target)
+        if enabled.value != target:
+            message = "设备读回关闭" if target else "设备读回开启"
+            raise CameraParameterError(message, "校验帧率开关", enable_name, target)
+
+    def read_resulting_frame_rate(self, target_fps: float | None) -> float | None:
+        """读取可选的设备预计输出帧率。"""
+        self.resulting_frame_rate = None
+        resulting = self.binding.parameters.MVCC_FLOATVALUE()
+        return_code = self.handle.MV_CC_GetFloatValue("ResultingFrameRate", resulting) & 0xFFFFFFFF
+        if return_code == self.binding.errors.MV_OK:
+            if math.isfinite(resulting.fCurValue) and resulting.fCurValue > 0:
+                self.resulting_frame_rate = float(resulting.fCurValue)
+        elif return_code in OPTIONAL_NODE_ERROR_CODES:
+            logger.debug("相机 %s 未取得 ResultingFrameRate，错误码：0x%08X", self.serial, return_code)
+        else:
+            self._check_capture_parameter_result(return_code, "读取设备预计帧率", "ResultingFrameRate", target_fps)
+        return self.resulting_frame_rate
 
     def prepare_capture_fps(self, target_fps: float) -> float:
         """在已启用的帧率节点上确认本轮设定，记录设备预计输出帧率。
@@ -271,7 +375,7 @@ class MvsCamera:
             相机接受的设定值，单位 FPS。
         """
         # 先确认设备处于帧率控制模式。
-        self._enable_frame_rate_control()
+        self.set_frame_rate_control(True)
 
         # 在当前曝光和区域下读取已启用节点的范围和设定值。
         parameter_name = "AcquisitionFrameRate"
@@ -308,17 +412,7 @@ class MvsCamera:
             )
 
         # 单独记录设备预计输出帧率，可选节点不可用时留空。
-        self.resulting_frame_rate = None
-        resulting = self.binding.parameters.MVCC_FLOATVALUE()
-        return_code = self.handle.MV_CC_GetFloatValue("ResultingFrameRate", resulting) & 0xFFFFFFFF
-        if return_code == self.binding.errors.MV_OK:
-            if math.isfinite(resulting.fCurValue) and resulting.fCurValue > 0:
-                self.resulting_frame_rate = float(resulting.fCurValue)
-        elif return_code in OPTIONAL_NODE_ERROR_CODES:
-            logger.debug("相机 %s 未取得 ResultingFrameRate，错误码：0x%08X", self.serial, return_code)
-        else:
-            # 读取诊断节点遇到设备或通信故障时保留机器保护。
-            self._check_capture_parameter_result(return_code, "读取设备预计帧率", "ResultingFrameRate", target_fps)
+        self.read_resulting_frame_rate(target_fps)
 
         # 将设定读回和设备预计帧率分别记入日志。
         resulting_text = "不可用" if self.resulting_frame_rate is None else f"{self.resulting_frame_rate:g} FPS"
@@ -438,16 +532,16 @@ class MvsCamera:
             height = int(getattr(information, "nExtendHeight", 0) or information.nHeight)
             pixel_type = int(information.enPixelType)
 
-            # 字节数或缓存地址无效时按故障处理。
-            if frame_length <= 0 or not frame_buffer.pBufAddr:
-                self.faulted = True
-                raise MvsError("SDK 返回空图像缓存")
-
             # 丢弃无法按初筛所需尺寸解码的 Mono8 数据。
-            if pixel_type == PIXEL_TYPE_MONO8 and frame_length != width * height:
+            if pixel_type == PIXEL_TYPE_MONO8 and (width <= 0 or height <= 0 or frame_length != width * height):
                 self.abnormal_image_count += 1
                 self.invalid_payload_frame_count += 1
                 return None
+
+            # 缓存地址无效时按设备故障处理。
+            if frame_length <= 0 or not frame_buffer.pBufAddr:
+                self.faulted = True
+                raise MvsError("SDK 返回空图像缓存")
 
             # 复制帧元数据，并通过 string_at 将图像复制为独立 bytes。
             frame = CameraFrame(
@@ -627,6 +721,7 @@ class MvsSdk:
         # 登记官方绑定、相机集合与关闭状态。
         self.binding = binding
         self.cameras: dict[str, MvsCamera] = {}
+        self.open_cleanup_errors: list[str] = []
         self.closed = False
 
         # 初始化相机驱动，失败时抛出异常。
@@ -648,7 +743,9 @@ class MvsSdk:
                         {
                             "index": 0,  # SDK 枚举下标
                             "serial": "CAM001",  # 相机序列号
+                            "model": "MV-CU013-A0UM",  # 相机型号
                             "transport_type": 1,  # SDK 传输类型
+                            "transport": "GigE",  # 页面显示的传输类型
                         },
                     ],
                 )
@@ -678,17 +775,21 @@ class MvsSdk:
                 ctypes.POINTER(parameters.MV_CC_DEVICE_INFO),
             ).contents
 
-            # 按传输类型取对应分支的序列号字段。
+            # 按传输类型读取设备身份。
             if information.nTLayerType == parameters.MV_GIGE_DEVICE:
-                serial_buffer = information.SpecialInfo.stGigEInfo.chSerialNumber
+                identity = information.SpecialInfo.stGigEInfo
+                transport = "GigE"
             else:
-                serial_buffer = information.SpecialInfo.stUsb3VInfo.chSerialNumber
+                identity = information.SpecialInfo.stUsb3VInfo
+                transport = "USB3"
 
             # 登记本台设备的可读身份。
             devices.append({
                 "index": device_index,
-                "serial": bytes(serial_buffer).split(b"\0", 1)[0].decode("utf-8"),
+                "serial": bytes(identity.chSerialNumber).split(b"\0", 1)[0].decode("utf-8"),
+                "model": bytes(identity.chModelName).split(b"\0", 1)[0].decode("utf-8", errors="replace"),
                 "transport_type": int(information.nTLayerType),
+                "transport": transport,
             })
 
         return (
@@ -707,7 +808,7 @@ class MvsSdk:
         line_source: str | None = None,
         strobe_enabled: bool | None = None,
         *,
-        image_region: tuple[int, int, int, int],
+        image_region: tuple[int, int, int, int] | None,
     ) -> MvsCamera:
         """按序列号打开相机，写入采集、图像和频闪参数。
 
@@ -720,7 +821,7 @@ class MvsSdk:
             line_mode: 可选线路模式名称。
             line_source: 可选线路信号源名称。
             strobe_enabled: 可选频闪输出使能值。
-            image_region: 必填的相机输出区域 x、y、宽、高。
+            image_region: 相机输出区域 x、y、宽、高。None 用于探测调试全幅。
 
         Returns:
             返回示例：
@@ -759,29 +860,21 @@ class MvsSdk:
                 ("TriggerMode", "Off"),
             ]
 
-            # 按配置补充像素格式与手动曝光、增益开关。
+            # 按配置补充必需的像素格式。
             if pixel_format is not None:
                 enum_parameters.append(("PixelFormat", pixel_format))
-            if exposure_time_us is not None:
-                enum_parameters.append(("ExposureMode", "Timed"))
-                enum_parameters.append(("ExposureAuto", "Off"))
-            if gain is not None:
-                enum_parameters.append(("GainAuto", "Off"))
 
             # 依次写入采集和图像枚举参数。
             for parameter_name, parameter_value in enum_parameters:
                 return_code = handle.MV_CC_SetEnumValueByString(parameter_name, parameter_value) & 0xFFFFFFFF
-                # 设备没有可写的曝光模式时，继续使用必需的手动曝光节点。
-                if parameter_name == "ExposureMode" and return_code in OPTIONAL_NODE_ERROR_CODES:
-                    logger.debug("相机 %s 无法切换 ExposureMode=Timed，错误码：0x%08X", serial, return_code)
-                    continue
-
                 # 必需设置失败时终止连接。
                 if return_code != self.binding.errors.MV_OK:
                     raise MvsError(
                         f"设置相机参数 {parameter_name} 失败，"
                         f"错误码：0x{return_code:08X}"
                     )
+
+            camera.configure_manual_controls(exposure=exposure_time_us is not None, gain=gain is not None)
 
             # 在首次采集前确认设备实际输出初筛支持的像素格式。
             pixel_format_value = self.binding.parameters.MVCC_ENUMVALUE()
@@ -792,45 +885,19 @@ class MvsSdk:
                 raise MvsError(f"图片初筛需要 Mono8，设备 PixelFormat 读回 0x{pixel_format_value.nCurValue:08X}")
 
             # 在取流前设置输出区域并核对设备读回值。
-            camera.configure_image_region(image_region)
+            if image_region is None:
+                camera.sensor_geometry = camera.configure_sensor_region()
+            else:
+                camera.configure_image_region(image_region)
 
-            # 写入已提供的手动曝光时间和增益。
-            float_parameters = [("ExposureTime", exposure_time_us), ("Gain", gain)]
-
-            for parameter_name, parameter_value in float_parameters:
-                if parameter_value is not None:
-                    return_code = handle.MV_CC_SetFloatValue(
-                        parameter_name, parameter_value
-                    ) & 0xFFFFFFFF
-                    if return_code != self.binding.errors.MV_OK:
-                        raise MvsError(
-                            f"设置相机参数 {parameter_name} 失败，"
-                            f"错误码：0x{return_code:08X}"
-                        )
-
-            # 先选择输出线路，再写入该线路的模式和信号源。
-            line_parameters = [
-                ("LineSelector", line_selector),
-                ("LineMode", line_mode),
-                ("LineSource", line_source),
-            ]
-            for parameter_name, parameter_value in line_parameters:
-                if parameter_value is not None:
-                    return_code = handle.MV_CC_SetEnumValueByString(
-                        parameter_name, parameter_value
-                    ) & 0xFFFFFFFF
-                    if return_code != self.binding.errors.MV_OK:
-                        raise MvsError(
-                            f"设置相机线路参数 {parameter_name}={parameter_value} 失败，"
-                            f"请核对 LineSelector（{line_selector}）和 LineMode，"
-                            f"错误码：0x{return_code:08X}"
-                        )
-
-            # 按配置写入频闪输出使能值。
+            # 正式连接保留曝光、增益和线路设置的严格失败行为。
+            if exposure_time_us is not None:
+                camera.set_manual_exposure(exposure_time_us, configure_mode=False)
+            if gain is not None:
+                camera.set_manual_gain(gain, configure_mode=False)
+            camera.set_strobe_line(line_selector, line_mode, line_source)
             if strobe_enabled is not None:
-                return_code = handle.MV_CC_SetBoolValue("StrobeEnable", strobe_enabled) & 0xFFFFFFFF
-                if return_code != self.binding.errors.MV_OK:
-                    raise MvsError(f"设置相机参数 StrobeEnable 失败，请核对所选线路和 LineMode，错误码：0x{return_code:08X}")
+                camera.set_strobe(strobe_enabled, verify=False)
 
             # 为 GigE 相机设置 SDK 推荐的网络包大小。
             if device["transport_type"] == self.binding.parameters.MV_GIGE_DEVICE:
@@ -853,7 +920,9 @@ class MvsSdk:
                     return_code = handle.MV_CC_DestroyHandle() & 0xFFFFFFFF
                     if return_code != self.binding.errors.MV_OK:
                         raise MvsError(f"销毁未打开的相机句柄失败，错误码：0x{return_code:08X}")
-            except Exception:
+            except Exception as cleanup_error:
+                if image_region is None:
+                    self.open_cleanup_errors.append(str(cleanup_error))
                 logger.exception("相机打开失败后的资源清理失败，相机序列号：%s", serial)
 
             # 保留最先发生的异常及其故障分类。
@@ -877,7 +946,7 @@ class MvsSdk:
         if self.closed:
             return
 
-        errors = []
+        errors = self.open_cleanup_errors.copy()
 
         # 逐台关闭相机。
         for camera in self.cameras.values():
@@ -903,16 +972,16 @@ _dll_directory_handles: dict[Path, object] = {}
 # 记录已经补充 PATH 的 DLL 目录。
 _dll_path_directories: set[Path] = set()
 
-# 保存本进程首次导入绑定时使用的开发目录和动态库目录。
+# 保存本进程首次加载的 Python 绑定目录或 macOS 框架路径。
 _binding_directories: tuple[Path, Path | None] | None = None
 
 
 def load_mvs_sdk(development_directory: Path, dll_directory: Path | None = None) -> MvsSdk:
-    """从本机 MVS 安装目录加载官方 Python 绑定并初始化 SDK。
+    """加载本机 MVS Python 绑定或 macOS 原生框架并初始化 SDK。
 
     Args:
         development_directory: MVS Development 目录。
-        dll_directory: 可选 DLL 目录，省略时查找 Windows 公共 MVS Runtime。
+        dll_directory: 可选动态库目录，省略时查找平台默认安装位置。
 
     Returns:
         返回示例：
@@ -931,18 +1000,31 @@ def load_mvs_sdk(development_directory: Path, dll_directory: Path | None = None)
         ))
         dll_directory = common_directory / "MVS" / "Runtime" / architecture
 
-    # 拒绝在同一进程中切换已开始导入的 SDK 目录。
-    requested_directories = (development_directory, dll_directory)
+    # macOS 安装包提供原生 Framework，未安装 Python 示例时直接使用该框架。
+    binding_path = development_directory / MVS_BINDING_RELATIVE_PATH
+    has_python_binding = binding_path.is_file()
+    mac_library = None
+    if sys.platform == "darwin" and not has_python_binding:
+        mac_library = (dll_directory or MVS_MAC_FRAMEWORK_DIRECTORY) / "MvCameraControl"
+
+    # 拒绝在同一进程中切换已加载的 SDK 路径。
+    requested_directories = (mac_library, None) if mac_library else (development_directory, dll_directory)
     if (
         _binding_directories is not None
         and requested_directories != _binding_directories
     ):
         raise MvsError("SDK 路径修改后请重启应用。")
 
+    if mac_library is not None:
+        from src.camera.mvs_macos import load_macos_binding
+
+        binding = load_macos_binding(mac_library)
+        _binding_directories = requested_directories
+        return MvsSdk(binding)
+
     # 将官方 Python 绑定目录加入模块搜索路径。
-    binding_path = development_directory / MVS_BINDING_RELATIVE_PATH
     import_directory = binding_path.parent
-    if not binding_path.is_file():
+    if not has_python_binding:
         raise MvsError(f"未找到官方 Python 绑定：{import_directory}")
     if str(import_directory) not in sys.path:
         sys.path.insert(0, str(import_directory))

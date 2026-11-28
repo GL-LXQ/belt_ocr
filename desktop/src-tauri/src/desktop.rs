@@ -177,17 +177,32 @@ async fn open_evidence_folder(
     open_backend_directory(connection, endpoint, "证据目录", "请刷新记录并检查证据是否存在。").await
 }
 
-/// 用系统文件管理器打开相机样本目录。
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum CameraDebugKind {
+    Frequency,
+    Belt,
+}
+
+/// 用系统文件管理器打开选中相机的样本目录。
 ///
 /// Args:
+///     camera: 当前相机标签，省略时打开频率相机目录。
 ///     state: 当前桌面程序用来联系后台的信息。
 ///
 /// Returns:
 ///     系统接到打开请求时返回 Ok(())，失败时返回给页面的错误提示。
 #[tauri::command]
-async fn open_camera_debug_folder(state: State<'_, DesktopState>) -> Result<(), String> {
+async fn open_camera_debug_folder(
+    camera: Option<CameraDebugKind>,
+    state: State<'_, DesktopState>,
+) -> Result<(), String> {
     let connection = state.supervisor.connection()?;
-    let endpoint = reqwest::Url::parse(&format!("{}/camera-debug/directory", connection.base_url))
+    let route = match camera {
+        Some(CameraDebugKind::Belt) => "camera-debug/belt/directory",
+        Some(CameraDebugKind::Frequency) | None => "camera-debug/directory",
+    };
+    let endpoint = reqwest::Url::parse(&format!("{}/{route}", connection.base_url))
         .map_err(|_| "本机接口地址无效。")?;
     open_backend_directory(connection, endpoint, "相机样本目录", "").await
 }

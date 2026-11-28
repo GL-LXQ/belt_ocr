@@ -325,6 +325,20 @@ def test_free_failure_on_discard_faults_camera_and_preserves_loss_warning(
     assert not camera.available
 
 
+def test_empty_mono8_payload_is_counted_and_freed_without_copy(simulated_frame_source, monkeypatch):
+    """空字节数的 Mono8 与坏长度帧同样先统计后归还。"""
+    source = simulated_frame_source
+    source.frame_metadata[1] = {"nFrameLenEx": 0, "nFrameLen": 0}
+    copy_pixels = Mock(wraps=ctypes.string_at)
+    monkeypatch.setattr(ctypes, "string_at", copy_pixels)
+
+    assert source.camera.read_frame(threading.Event(), 50) is None
+    assert source.camera.abnormal_image_count == source.camera.invalid_payload_frame_count == 1
+    source.handle.MV_CC_FreeImageBuffer.assert_called_once()
+    copy_pixels.assert_not_called()
+
+
+
 def test_legacy_sdk_frame_layout_and_buffer_ownership(simulated_frame_source):
     """旧绑定只提供基础尺寸和长度字段，归还缓存后原始字节仍独立。"""
     source = simulated_frame_source

@@ -486,6 +486,14 @@ class FrequencyCameraDebug:
             raise ConflictError("调试预览已结束。")
         return self.preview
 
+    def assert_switchable(self) -> None:
+        """连拍期间禁止打开其他设备或更换分辨率。"""
+        preview = self.preview
+        if preview:
+            with preview.lock:
+                if preview.burst and preview.burst.worker.is_alive():
+                    raise ConflictError("连拍期间不能切换摄像头或分辨率。")
+
     def open_preview(self, owner: str, binding: str, size: tuple[int, int], exposure: int) -> dict:
         """为页面打开指定的相机。
 
@@ -504,10 +512,7 @@ class FrequencyCameraDebug:
 
         # 连拍还在进行时拒绝切换设备。
         if self.preview:
-            burst = self.preview.burst
-            if burst and burst.worker.is_alive():
-                raise ConflictError("连拍期间不能切换摄像头或分辨率。")
-
+            self.assert_switchable()
             # 开新预览前先关掉旧相机。
             self.close_preview()
 

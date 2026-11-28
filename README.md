@@ -38,6 +38,24 @@ npm.cmd --prefix desktop ci
 - 正常停止监测时，系统在排空期限内等待在途周期收尾，随后中止剩余 OCR。停机期间到达的识别、落盘或审计异常仍可供排查。设备、OCR 进程和数据库回收成功后，可修改配置并重新开始监测。资源回收失败时继续保留设备锁。
 - 接手代码从 [桌面界面](desktop/src)、[本机 API](src/api) 和 [监测周期](src/runtime) 看起。[相机采集](src/camera) 负责硬件和取流，[文字处理](src/text_recognizer.py) 负责初筛、增强交接和终选，[OCR 流水线](src/ocr_pipeline) 负责两次 DET、判向和 REC。本机 API 的业务错误返回 `400`、`403`、`404` 或 `409`，请求模型校验失败和证据图无法识别返回 `422`。数据库故障返回 `500`，原始故障详情写入本机日志。
 
+## 皮带相机调试
+
+Windows 使用 MVS 的 `Development/Samples/Python/MvImport` 官方绑定。macOS 安装海康 MVS 4.7 后，后端可直接加载 `/Library/Frameworks/MvCameraControl.framework`，使用默认安装位置时保留 `camera.mvs_dll_directory: null`。安装或更改 SDK 后重启桌面端再刷新设备。
+
+1. 完全停止监测，进入「调试相机 → 皮带相机」，刷新海康 GigE / USB3 设备。可复制序列号到机器管理完成绑定，返回后刷新查看对应机台。
+2. 开启预览后，先在不限帧率的传感器全幅下用水平参考线和像素特写对焦。按设备步进框选皮带 ROI，并调整位移条带的绝对行号。ROI 与位移条带高度均须至少为 32 px。旧机台选区与当前硬件不兼容时，按页面提示重框再确认写入。
+3. 切到「ROI 实测」后使用相机硬件裁剪，核对设定帧率的读回、实测接收 FPS、设备预计输出帧率、丢包和坏帧，以及画面亮度。曝光、增益和频闪试调作用于当前预览，「恢复系统配置」重新应用正式光学参数。光学节点被拒绝时，可从黄条查看待排查的参数。向已绑定机台写入固定帧率时，若实测 ROI 有变，确认弹窗会将 ROI、位移条带和帧率一起提交。
+4. 截图和连拍保存相机交付的 Mono8 PNG，全幅模式存整张传感器图，ROI 实测模式存硬件裁剪图。连拍最长 5 秒、最多 600 张，可手动停止。全幅每秒最多抽取约 20 张，ROI 实测按相机实际收帧速度保存。遇到坏帧、帧号跳变或写盘队列满，ROI 连拍结束并保留此前的连续帧，终止原因记在 `parameters.json`。
+
+样本目录为配置目录的 `../camera_debug/belt_samples/`，每次连拍使用独立目录。桌面版可直接打开目录，浏览器版可复制路径。离页、切换相机标签、启动监测或保存普通机台和系统配置时，预览会释放设备。
+
+用连拍目录回放硬件 ROI 样本时，给离线脚本传 `--input-is-roi`，全幅样本省略此选项。位移回放使用单独的调试 YAML，将 `parameters.json` 中的 ROI 填入 `roi`，将绝对条带行号填入 `camera.displacement_filter.motion_roi_top` 和 `motion_roi_bottom`。
+
+```powershell
+uv run --locked python ocr_debug/debug_displacement_filter.py --input "样本目录" --config "回放配置.yaml" --input-is-roi
+uv run --locked python ocr_debug/debug_ocr_image.py --input "样本目录" --input-is-roi
+```
+
 ## 一键导入演示数据
 
 关闭 BeltVision，在仓库根目录执行 `uv run --locked python scripts/import_demo_data.py`。导入器复用项目的锁定依赖和随仓实拍 JPG，完成 `uv sync --locked` 后即可断网导入，无需相机、串口、GPU 或 OCR 模型。装好桌面开发依赖后，Windows 运行 `.\start-desktop.cmd`，macOS 运行 `./start-desktop.command`。三台启用机在离线时显示未连接，可点选 3D 工位、对照今日／本周／本月统计。在历史记录中搜索 `VEGA`，或勾选「包含备用字」搜索 `4299991E`，可查看仅补频率后仍保留备用字的样例。

@@ -9,8 +9,8 @@ from unittest.mock import Mock, call
 import pytest
 
 from src.camera import hikrobot_sdk as sdk_module
-from src.camera.hikrobot_sdk import IMAGE_BUFFER_NODE_COUNT
-from src.exceptions import MvsError
+from src.camera.hikrobot_sdk import IMAGE_BUFFER_NODE_COUNT, MvsSdk
+from src.exceptions import CameraParameterError, MvsError
 
 
 def test_image_nodes_requested_once_per_connection_before_grabbing(simulated_sdk):
@@ -72,6 +72,81 @@ def test_open_rejects_incompatible_device_pixel_format(simulated_sdk):
         sdk.open_camera("CAM001", image_region=(0, 0, 1280, 1024))
     handle.MV_CC_StartGrabbing.assert_not_called()
     handle.MV_CC_CloseDevice.assert_called_once()
+
+
+def test_full_debug_open_probes_offset_ranges_and_restores_sensor_size(simulated_sdk):
+    """全幅下偏移不可改，缩到最小区域探测后恢复全幅。"""
+    sdk, handle = simulated_sdk
+    read_node = handle.MV_CC_GetIntValueEx.side_effect
+
+    def read_sensor_node(name, parameter):
+        limits = {"WidthMax": 1280, "HeightMax": 1024}
+        if name in limits:
+            parameter.nCurValue = limits[name]
+            return 0
+        return read_node(name, parameter)
+
+    handle.MV_CC_GetIntValueEx.side_effect = read_sensor_node
+    camera = sdk.open_camera("CAM001", pixel_format="Mono8", image_region=None)
+
+    assert camera.sensor_geometry == {
+        "width": 1280, "height": 1024,
+        "nodes": {
+            "width": {"min": 32, "max": 1280, "inc": 4},
+            "height": {"min": 32, "max": 1024, "inc": 4},
+            "x": {"min": 0, "max": 1248, "inc": 4},
+            "y": {"min": 0, "max": 992, "inc": 4},
+        },
+    }
+    assert handle.image_parameters == {"Width": 1280, "Height": 1024, "OffsetX": 0, "OffsetY": 0}
+    handle.MV_CC_SetImageNodeNum.assert_called_once_with(16)
+    handle.MV_CC_StartGrabbing.assert_not_called()
+
+
+def test_enumeration_reads_model_and_serial_from_both_transport_types():
+    """读取 GigE 与 USB3 各自的设备描述结构。"""
+    class DeviceInfo(ctypes.Structure):
+        _fields_ = [("nTLayerType", ctypes.c_uint), ("SpecialInfo", ctypes.py_object)]
+
+    gige = SimpleNamespace(chModelName=b"MV-GIGE\0unused", chSerialNumber=b"G001\0unused")
+    usb = SimpleNamespace(chModelName=b"MV-USB3\0unused", chSerialNumber=b"U001\0unused")
+    devices = (DeviceInfo(1, SimpleNamespace(stGigEInfo=gige)), DeviceInfo(4, SimpleNamespace(stUsb3VInfo=usb)))
+
+    def enumerate_devices(mask, device_list):
+        assert mask == 5
+        device_list.nDeviceNum = len(devices)
+        device_list.pDeviceInfo = [ctypes.pointer(device) for device in devices]
+        return 0
+
+    camera_class = Mock()
+    camera_class.MV_CC_Initialize.return_value = 0
+    camera_class.MV_CC_Finalize.return_value = 0
+    camera_class.MV_CC_EnumDevices.side_effect = enumerate_devices
+    parameters = SimpleNamespace(
+        MV_CC_DEVICE_INFO_LIST=SimpleNamespace, MV_CC_DEVICE_INFO=DeviceInfo, MV_GIGE_DEVICE=1, MV_USB_DEVICE=4,
+    )
+    sdk = MvsSdk(SimpleNamespace(camera_class=camera_class, parameters=parameters, errors=SimpleNamespace(MV_OK=0)))
+    try:
+        _, information = sdk.enumerate_devices()
+        assert information == [
+            {"index": 0, "serial": "G001", "model": "MV-GIGE", "transport_type": 1, "transport": "GigE"},
+            {"index": 1, "serial": "U001", "model": "MV-USB3", "transport_type": 4, "transport": "USB3"},
+        ]
+    finally:
+        sdk.close()
+
+
+def test_strobe_parameter_denial_uses_unsigned_code_and_keeps_device_ready(simulated_sdk):
+    """把运行时节点拒绝与相机连线故障区分开。"""
+    sdk, handle = simulated_sdk
+    camera = sdk.open_camera("CAM001", image_region=(0, 0, 1280, 1024))
+    handle.MV_CC_SetBoolValue.return_value = ctypes.c_int32(0x80000106).value
+
+    with pytest.raises(CameraParameterError, match="StrobeEnable.*0x80000106") as denied:
+        camera.set_strobe(False)
+
+    assert denied.value.error_code == 0x80000106
+    assert not camera.faulted
 
 
 @pytest.mark.parametrize("mode_result", [0, 0x80000200, 0x80000301])
@@ -152,3 +227,29 @@ def test_loader_registers_dll_directories_only_on_windows(tmp_path, monkeypatch,
     else:
         platform_os.add_dll_directory.assert_not_called()
         assert "PATH" not in platform_os.environ
+
+
+@pytest.mark.parametrize("custom_framework", [False, True])
+def test_macos_loads_native_framework_when_python_binding_is_missing(tmp_path, monkeypatch, custom_framework):
+    """共享配置的 Windows 开发路径缺失时，macOS 选择本机 Framework。"""
+    from src.camera import mvs_macos
+
+    camera_class = Mock()
+    camera_class.MV_CC_Initialize.return_value = 0
+    camera_class.MV_CC_Finalize.return_value = 0
+    binding = SimpleNamespace(camera_class=camera_class, errors=SimpleNamespace(MV_OK=0))
+    load_native = Mock(return_value=binding)
+    framework_directory = tmp_path / "MvCameraControl.framework"
+    monkeypatch.setattr(mvs_macos, "load_macos_binding", load_native)
+    monkeypatch.setattr(sdk_module, "MVS_MAC_FRAMEWORK_DIRECTORY", framework_directory)
+    monkeypatch.setattr(sdk_module, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(sdk_module, "_binding_directories", None)
+
+    configured = tmp_path / "sdk" if custom_framework else None
+    sdk_module.load_mvs_sdk(tmp_path / "Windows-MVS" / "Development", configured).close()
+
+    load_native.assert_called_once_with((configured or framework_directory) / "MvCameraControl")
+    camera_class.MV_CC_Initialize.assert_called_once()
+    camera_class.MV_CC_Finalize.assert_called_once()
+    with pytest.raises(MvsError, match="重启应用"):
+        sdk_module.load_mvs_sdk(tmp_path / "Development", tmp_path / "other-sdk")

@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from src.api.app import handle_app_error
 from src.api.machine_routes import create_machine_router
 from src.database import initialize_database_schema
-from src.exceptions import AppError, MachineServiceError, ValidationError
+from src.exceptions import AppError, ConflictError, MachineServiceError, NotFoundError, ValidationError
 from src.repo.machine_repo import MachineRepo
 from src.runtime import runtime_host as host_module
 from src.runtime.runtime_host import RuntimeHost
@@ -240,3 +240,59 @@ def test_machine_api_omission_preserves_existing_fps(machine_api, machine_servic
         })
     assert updated.json()["success"]
     assert read_machine(machine_service, 1)["capture_fps"] == 12.5
+
+
+def test_belt_debug_writes_only_bound_capture_settings(machine_service):
+    original = machine_service.list_machines()
+    region = (16, 48, 640, 192)
+    band = (56, 120)
+    saved = machine_service.update_belt_capture_by_serial("CAM1", region, band, 160, replace_roi=True)
+    assert saved == {
+        "machine_id": 1,
+        "machine_name": "机器一",
+        "roi": list(region),
+        "motion_band": list(band),
+        "capture_fps": 160,
+    }
+    machines = machine_service.list_machines()["machines"]
+    assert machines[0] == (original["machines"][0] | {
+        "roi_x": 16,
+        "roi_y": 48,
+        "roi_width": 640,
+        "roi_height": 192,
+        "motion_roi_top": 56,
+        "motion_roi_bottom": 120,
+        "capture_fps": 160,
+        "updated_at": machines[0]["updated_at"],
+    })
+    assert machines[1] == original["machines"][1]
+
+    # 只写帧率时，“没有同步 ROI”也表示保留数据库中的位移条带。
+    saved = machine_service.update_belt_capture_by_serial("CAM1", region, (120, 160), 80, replace_roi=False)
+    assert saved["capture_fps"] == 80 and saved["motion_band"] == list(band)
+
+
+def test_belt_debug_rejects_invalid_or_unconfirmed_machine_updates(machine_service):
+    original = machine_service.list_machines()
+    region = (16, 48, 640, 192)
+    with pytest.raises(ValidationError, match="条带"):
+        machine_service.update_belt_capture_by_serial("CAM1", region, (56, 64), None, replace_roi=True)
+    with pytest.raises(ConflictError, match="请确认同步写入"):
+        machine_service.update_belt_capture_by_serial("CAM1", region, (56, 120), 160, replace_roi=False)
+    with pytest.raises(NotFoundError, match="未绑定"):
+        machine_service.update_belt_capture_by_serial("CAM3", region, (56, 120), 160, replace_roi=True)
+    assert machine_service.list_machines() == original
+
+
+def test_belt_debug_capture_settings_roll_back_together(machine_service):
+    original = machine_service.list_machines()
+    with sqlite3.connect(machine_service.machine_repo.database_path) as connection:
+        connection.execute(
+            "CREATE TRIGGER fail_belt_update AFTER UPDATE OF capture_fps ON machine "
+            "BEGIN SELECT RAISE(ABORT, 'capture write failed'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="capture write failed"):
+        machine_service.update_belt_capture_by_serial(
+            "CAM1", (16, 48, 640, 192), (56, 120), 160, replace_roi=True,
+        )
+    assert machine_service.list_machines() == original

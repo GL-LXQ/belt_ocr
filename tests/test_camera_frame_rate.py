@@ -79,6 +79,19 @@ def test_prepare_capture_fps_checks_device_bounds(capture_camera, target_fps):
     handle.MV_CC_StartGrabbing.assert_not_called()
 
 
+def test_release_frame_rate_limit_requires_disabled_readback(capture_camera):
+    """自由跑模式先写开关，再拒绝仍回读开启的设备。"""
+    camera, handle, _ = capture_camera
+    camera.prepare_capture_fps(80)
+    camera.set_frame_rate_control(False)
+    assert not handle.rate_enabled
+
+    handle.rate_enabled = True
+    handle.MV_CC_SetBoolValue.side_effect = None
+    with pytest.raises(CameraParameterError, match="设备读回开启"):
+        camera.set_frame_rate_control(False)
+
+
 @pytest.mark.parametrize(
     "error_code, camera_fault",
     [

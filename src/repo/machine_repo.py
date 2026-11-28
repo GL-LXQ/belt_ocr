@@ -13,10 +13,11 @@ from src.config_util import (
     DEFAULT_MOTION_BAND,
     FREQUENCY_MACHINE_FIELDS,
     FREQUENCY_ROI_FIELDS,
+    MACHINE_ROI_FIELDS,
     MIN_MOTION_HEIGHT,
     MOTION_BAND_FIELDS,
 )
-from src.repo.sqlite_config import SQLITE_BUSY_TIMEOUT_SECONDS, configure_sqlite_connection
+from src.repo.sqlite_config import DATABASE_WRITE_LOCK, SQLITE_BUSY_TIMEOUT_SECONDS, configure_sqlite_connection
 
 
 MACHINE_CONFIGURATION_COLUMNS = {
@@ -422,6 +423,69 @@ class MachineRepo:
                 "machine_id": row[0],
                 "machine_name": row[1],
             }
+
+    def update_belt_capture_by_serial(
+        self,
+        serial: str,
+        roi: tuple[int, int, int, int],
+        motion_band: tuple[int, int],
+        capture_fps: float | None,
+        *,
+        replace_roi: bool,
+    ) -> dict | None:
+        """按皮带相机序列号原子写入指定的采集设置。
+
+        Args:
+            serial: 绑定的皮带相机序列号。
+            roi: 已校验的 ROI；仅写帧率时须匹配现有 ROI。
+            motion_band: 已校验的绝对行号。
+            capture_fps: 要保存的帧率；None 时保留现值。
+            replace_roi: 是否同步写入 ROI 和位移条带。
+
+        Returns:
+            当前存储值；仅写帧率但 ROI 不符时返回原值，未绑定时返回 None。
+        """
+        geometry_fields = (*MACHINE_ROI_FIELDS, *MOTION_BAND_FIELDS)
+        fields = ", ".join(geometry_fields)
+        with DATABASE_WRITE_LOCK, closing(
+            sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS),
+        ) as connection, connection:
+            configure_sqlite_connection(connection)
+            connection.execute("BEGIN IMMEDIATE")
+
+            # 在同一写事务内核对帧率实测区域和当前绑定。
+            row = connection.execute(
+                f"SELECT id, machine_name, {fields}, capture_fps FROM machine "
+                "WHERE camera_serial = ? AND is_deleted = 0",
+                (serial,),
+            ).fetchone()
+            if row is None:
+                return None
+            machine_id, machine_name, x, y, width, height, top, bottom, saved_fps = row
+            saved_roi = (x, y, width, height)
+            saved_band = (top, bottom)
+
+            if replace_roi or saved_roi == roi:
+                updates = dict(zip(geometry_fields, (*roi, *motion_band))) if replace_roi else {}
+                if capture_fps is not None:
+                    updates["capture_fps"] = capture_fps
+                    saved_fps = capture_fps
+                assignments = ", ".join(f"{name} = ?" for name in updates)
+                connection.execute(
+                    f"UPDATE machine SET {assignments}, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (*updates.values(), machine_id),
+                )
+                if replace_roi:
+                    saved_roi, saved_band = roi, motion_band
+
+        return {
+            "machine_id": machine_id,
+            "machine_name": machine_name,
+            "roi": list(saved_roi),
+            "motion_band": list(saved_band),
+            "capture_fps": saved_fps,
+        }
+
 
     def soft_delete(self, machine_id: int) -> int:
         """按编号标记删除机器并返回受影响行数。

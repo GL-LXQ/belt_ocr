@@ -57,6 +57,7 @@
 **核心目录分工**：
 - `src/runtime/`：监测总控与多机周期状态机编排（`system_runtime.py`、`runtime_host.py`、`machine_runtime.py`、`hardware_lock.py`），不写视觉算法或 SQL。
 - `src/camera/`：海康 MVS SDK 封装（`hikrobot_sdk.py`）、抓拍任务控制（`camera.py`）与频率 UVC 摄像头绑定（`uvc.py`），只管设备取流与坏帧拦截。
+  - Windows 使用官方 Python 绑定。macOS 无该绑定时，`mvs_macos.py` 对接本机安装的 MVS 4.7 Framework，设备操作仍走同一相机封装。
 - `src/frame_screening.py`：单机固定初筛线程、有界队列与全局原图内存预算（`FrameMemoryBudget`）。
 - `src/text_recognizer.py`：串联单帧初筛、增强交接、OCR 进程池调用与全周期文字终选。
 - `src/ocr_pipeline/`：纯视觉初筛（`image_filters.py`）、相位位移去重（`displacement_filter.py`）、图像增强（`image_preprocess.py`）、判向与二检切图合并、多进程 PaddleOCR 后端（`backends/paddle_ocr_backend.py`、`ocr_engine.py`、`ocr_worker_pool.py`）。
@@ -64,9 +65,10 @@
 - `src/service/`：业务服务层与外部校验边界（机台、配置、历史记录、证据、异常事件、磁盘/GPU 状态）。
 - `src/repo/` + `src/database.py`：SQLite 主库/月库建表、索引触发器、查询与统一写锁 `DATABASE_WRITE_LOCK`。
 - `src/api/`：本机 FastAPI 路由（前缀 `/api/v1`）与全局异常映射：
-  - 路由分布：`machine_routes.py`、`configuration_routes.py`、`camera_debug_routes.py`、`cycle_record_routes.py`、`evidence_routes.py`、`abnormal_event_routes.py`、`disk_status_routes.py`、`gpu_memory_routes.py`。
+  - 路由分布：`machine_routes.py`、`configuration_routes.py`、`camera_debug_routes.py`、`belt_camera_debug_routes.py`、`cycle_record_routes.py`、`evidence_routes.py`、`abnormal_event_routes.py`、`disk_status_routes.py`、`gpu_memory_routes.py`。
   - 错误码约定：业务错误 `400/403/404/409`（含 `MonthSchemaError` 返回 `409`），模型校验/证据不可识别 `422`，DB 故障 `500`。
 - `src/debug/`：开启 `diagnostics.enabled` 时，在 OCR 结束处提交离线周期 HTML 报告。原图、增强图和页面齐备后发布 `report.json`，索引更新与滚动清理共用一次扫描。停止监测时仅等待在途写入。
+  - 调试工作台通过 `frequency_camera.py` 管理 UVC 预览，通过 `belt_camera.py` 管理海康全幅与硬件 ROI 预览。海康取流线程只交付原始帧，JPEG 随页面低频拉取编码，`belt_samples.py` 顺序写入无损 PNG 和连拍参数。
 - `desktop/src/`：Tauri 前端页面（`views/` 含数据总览（承载 3D 产线统计与实时监测展示）、历史记录、异常事件、调试相机、机器管理、系统配置）、状态管理（`composables/`）、公共组件（`components/`）与高亮/分槽工具（`lib/historySearch.ts`、`lib/overview.ts`、`lib/ocrSlots.ts`）。
 - `config/config.yaml`：系统全局配置及新建机台/离线调试默认值（正式运行单机 ROI、位移条带、固定帧率与频率相机参数均以主库 `machine` 表为准）。
 - `tests/`：后端 pytest 回归集（`testpaths = ["tests"]`）；其中 `tests/test_mvs_hardware_capture.py` 为独立真机测试，默认跳过、设 `BELT_OCR_MVS_TEST=1` 启用。
@@ -76,6 +78,7 @@
 - **数据路径约定**（相对 `config.yaml` 目录）：
   - 主库：`../database/beltvision.sqlite3`；月库：`../database/cycles/YYYY-MM.sqlite3`（按本地完成月份自动建库）。
   - 证据图：`../evidence/YYYY/MM/DD/<machine_id>/<cycle_id>/`（表屏截图存 `frequency/frequency.jpg`）。
+  - 调试样本：`../camera_debug/belt_samples/` 与 `../camera_debug/frequency_samples/`，每次连拍使用独立目录并保存 `parameters.json`。
   - 运行日志：桌面把日志目录通过 `BELTVISION_LOG_DIRECTORY` 传给后端，后端优先使用该路径。显式指定 `BELTVISION_CONFIG_DIR` 时，桌面和导入器均使用 `<配置目录>/log/`。普通开发版使用仓库 `log/`，安装版使用系统应用日志目录。开发版周期时序日志为 `runtime/cycle-timing.log`。
 - **主库 `machine` 表**：
   - 身份与状态：`id`、`machine_name`、`camera_serial`、`frequency_meter_serial`、`enabled`（`0停用 | 1启用`）、`is_deleted`（`0正常 | 1已删除`）；未删除记录上名称与两相机标识唯一。
@@ -113,10 +116,12 @@
   - 二检合并配对、裁剪和周期诊断汇总均排除无面积或坐标非有限的框。
 - **停机清理与设备锁**：
   - 排空结束后先中止 OCR，再进入资源释放。迟到的业务异常保留为首因或清理诊断。资源回收步骤报告失败时置 `cleanup_failed` 并保留设备锁。
+  - MVS 初始化和反初始化都是进程级操作。正式监测启动、运行、停止清理及清理失败期间禁止调试枚举和预览。两类预览共用宿主命令锁、跨进程设备锁和租约；活动皮带会话刷新设备时复用当前 SDK。
 - **坚持 2D 连通域初筛，严禁改用 1D 梯度投影**：
   - 工厂真皮带比 `clean/` 横纹少、字更亮，现有 2D 局部高斯背景差 + 连通域几何（`宽 ≤ 1.3 × 高`）抗斜向反光强；1D 列投影已在 `clean/` 实测证伪（误杀 29 帧）。
 - **位移条带单机强校验，严禁静默截断**：
   - 横向位移过滤始终启用；每台机须满足 `roi_height >= 32`、`roi_y <= motion_roi_top < motion_roi_bottom <= roi_y + roi_height` 且 `bottom - top >= 32`，越界直接报错定位。
+  - 皮带 ROI 和条带按相机步进与绝对行号校验后一起写机台。固定帧率须先通过当前硬件 ROI 的读回校验，ROI 有变化时须连同条带在同一事务确认写入。
 - **备用字失效严格以 `reviewed_lines` 为准**：
   - 只改/补频率时前端不提交 `reviewed_items`（`HistoryView.vue:completeReview` / `submitRecordEdit`），保持 `reviewed_lines = NULL`，旧 OCR 备用字继续有效。
   - 人工改字或主动清空（`'[]'`）均令旧备用字立即从检索与详情失效。
@@ -129,5 +134,6 @@
 - **海康 MVS SDK 硬限制**：
   - 返回码必须 `& 0xFFFFFFFF` 无符号屏蔽；设帧率前先开启并确认 `AcquisitionFrameRateEnable`，读回容差 `0.01%`；连接申请 16 缓存节点。
   - `nLostPacket > 0` 或 Mono8 长度异常帧须在像素复制前丢弃并严格 `FreeImageBuffer`；`camera_line_mode: null` 依赖相机 Line1 已处于 `Strobe` 模式。
+  - 硬件 ROI 连拍按原速将有效帧投入有界队列。发现坏帧、帧号跳变或写盘队列满即停止取样，保留连续前段并登记终止原因。
 - **开发沙箱环境红线**：
   - 无 `uv`/`node`/`npm` 环境仅用 `.venv/bin/python -m pytest` 回归后端，切勿在无法跑 Vitest / `vue-tsc` / Tauri 构建的环境中盲改大面积桌面端代码。

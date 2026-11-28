@@ -92,7 +92,7 @@ export function clampRegion(region: CameraRegion, [width, height]: CameraSize): 
  * Returns:
  *   image 是解码后的图片，state 是后台为这张图片返回的读数。
  */
-export async function fetchCameraFrame(path: string, signal: AbortSignal) {
+export async function fetchCameraFrame<State = FrameState>(path: string, signal: AbortSignal) {
   // 从共用的请求设置中取出携带 Bearer token 的请求头。
   const { url, headers } = requestOptions(path)
 
@@ -109,7 +109,7 @@ export async function fetchCameraFrame(path: string, signal: AbortSignal) {
   }
 
   // 从响应头读取画面尺寸、曝光和帧率等读数。
-  const state: FrameState = JSON.parse(response.headers.get('X-Camera-State')!)
+  const state: State = JSON.parse(response.headers.get('X-Camera-State')!)
 
   // 把响应正文中的 JPEG 变成浏览器可以绘制的图片。
   const image = await createImageBitmap(await response.blob())

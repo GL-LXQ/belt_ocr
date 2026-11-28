@@ -9,6 +9,7 @@ import cv2
 from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel, Field, JsonValue, StrictInt
 
+from src.api.belt_camera_debug_routes import create_belt_camera_debug_router
 from src.api.models import ApiResult
 from src.api.responses import make_response
 from src.async_utils import run_blocking_operation
@@ -85,6 +86,7 @@ def create_camera_debug_router() -> APIRouter:
         可挂到本机 API 上的这一组接口。
     """
     router = APIRouter(prefix="/camera-debug")
+    router.include_router(create_belt_camera_debug_router())
 
     @router.get("/devices", response_model=ApiResult[JsonValue])
     def list_devices(request: Request):
@@ -170,6 +172,14 @@ def create_camera_debug_router() -> APIRouter:
             # 监测占用设备或后台正在退出时拒绝打开预览。
             if host.is_active or host.closing:
                 raise ConflictError("监测运行中，请先停止监测")
+
+            # 直接切换设备前归还皮带相机及其进程级 SDK。
+            host.belt_camera_debug.assert_switchable()
+            if host.belt_camera_debug.preview is not None:
+                await run_blocking_operation(host.belt_camera_debug.close_preview)
+                host.belt_camera_debug.check_cleanup()
+                if host.closing:
+                    raise ConflictError("服务正在退出。")
 
             # 等读图线程拿到第一张图。
             result = await run_blocking_operation(

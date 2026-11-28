@@ -52,6 +52,9 @@ mod cycle_command_tests {
         // 使用页面实际发送的参数名逐个调用命令。
         for (command_name, argument_name, argument_value, expected_error) in [
             ("open_camera_debug_folder", "", "", "后端尚未就绪，请查看连接状态。"),
+            ("open_camera_debug_folder", "camera", "belt", "后端尚未就绪，请查看连接状态。"),
+            ("open_camera_debug_folder", "camera", "frequency", "后端尚未就绪，请查看连接状态。"),
+            ("open_camera_debug_folder", "camera", "../samples", "unknown variant"),
             ("open_evidence_folder", "cycleId", "retained-id", "后端尚未就绪，请查看连接状态。"),
             ("open_evidence_folder", "sessionId", "retained-id", "cycleId"),
             ("open_abnormal_event_log", "logDate", "2026-10-05", "隔离测试"),
@@ -71,7 +74,7 @@ mod cycle_command_tests {
 
             // 用错误消息判断命令是否收到了预期参数。
             let error = response.unwrap_err();
-            if argument_name == "sessionId" {
+            if argument_name == "sessionId" || argument_value == "../samples" {
                 assert!(error.as_str().unwrap().contains(expected_error));
             } else {
                 assert_eq!(error, serde_json::json!(expected_error));

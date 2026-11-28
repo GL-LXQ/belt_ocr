@@ -10,8 +10,8 @@ application:
 camera:
   mvs_development_directory: 
     D:\develop\other\MVS_Win_STD_5.1.1_261015\MVS\Development                             # Windows 海康 MVS SDK 的 Development 目录，保留供工控机使用。
-  # 此路径需含 Samples/Python/MvImport 官方绑定。Mac 上的单机 ROI 实测使用了单独的 C SDK 桥接。
-  mvs_dll_directory: null   # SDK 动态库的单独目录；null 表示按 SDK 默认位置查找。
+  # Windows 开发目录需含 Samples/Python/MvImport。macOS 无 Python 绑定时使用 MVS 4.7 的系统 Framework。
+  mvs_dll_directory: null   # 可选动态库目录，默认按平台安装位置查找。
   capture_qualified_frame_count: 24   # 累计到该数量的初筛合格帧后停拍，OCR 最多处理同样数量。
   capture_timeout_ms: 5000   # 等待合格帧的采集安全超时时间，单位毫秒
   camera_timeout_ms: 50    # 每次等待相机返回一帧的超时时间，单位毫秒

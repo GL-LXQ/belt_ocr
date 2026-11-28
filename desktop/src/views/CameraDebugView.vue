@@ -5,6 +5,7 @@ import {
   onBeforeUnmount,
   onDeactivated,
   onMounted,
+  reactive,
   ref,
   shallowRef,
   watch,
@@ -25,7 +26,9 @@ import {
   VideoPlay,
 } from '@element-plus/icons-vue'
 import { runtime } from '../composables/useRuntime'
+import { useBeltCameraDebug } from '../composables/useBeltCameraDebug'
 import { api, errorText } from '../lib/api'
+import { roiNodes, type CameraRange } from '../lib/beltCameraDebug'
 import {
   cameraSizes,
   clampRegion,
@@ -72,6 +75,7 @@ const owner = ref('')
 // 标记是否正在等待后台完成操作。
 const busy = ref(false)
 const loading = ref(false)
+const switchingTab = ref(false)
 
 // 保存页面要显示的操作结果、复制状态与写入确认弹窗状态。
 const feedback = ref('')
@@ -92,6 +96,11 @@ const monitoring = computed(
     (runtime.value.cleanup_failed ||
       ['starting', 'running', 'stopping'].includes(runtime.value.status)),
 )
+const belt = reactive(useBeltCameraDebug(monitoring))
+const beltOpticsFields = [
+  { key: 'exposure_us', label: '曝光', unit: 'μs' },
+  { key: 'gain_db', label: '增益', unit: 'dB' },
+] as const
 
 // 连拍或执行命令时，暂时锁住相机设置。
 const locked = computed(() => busy.value || !!burst.value?.active)
@@ -147,6 +156,9 @@ const writeExposureDisabledReason = computed(() => {
 
 const ownerStorageKey = 'beltvision.camera-debug.owner'
 let active = false
+let tabVersion = 0
+let tabRelease: Promise<unknown> | undefined
+let storedFrequencyRelease: Promise<void> | undefined
 
 // 分别给设备刷新和按钮操作计数，迟到的旧结果可以据此识别。
 let catalogVersion = 0
@@ -171,13 +183,13 @@ function isConfiguredSize(option: CameraSize) {
 // 从原图截出选框里的像素细节并绘制到右侧特写画布。
 watchPostEffect(() => {
   const surface = roiDetailCanvas.value
-  const currentImage = image.value
-  const currentRoi = roi.value
+  const currentImage = tab.value === 'belt' ? belt.image : image.value
+  const currentRoi = tab.value === 'belt' ? belt.detail : roi.value
   if (!currentImage || !currentRoi || !surface) return
   const context = surface.getContext('2d')
   if (!context) return
 
-  // 放大时保留像素边缘，方便看清表屏上的点阵数字。
+  // 放大时保留点阵数字和皮带印字的像素边缘。
   context.imageSmoothingEnabled = false
   const [left, top, width, height] = currentRoi
   context.drawImage(currentImage, left, top, width, height, 0, 0, width, height)
@@ -198,8 +210,7 @@ async function refreshDevices() {
   error.value = ''
   try {
     // 窗口刷新后，补发上一次预览的关闭请求。
-    const previous = sessionStorage.getItem(ownerStorageKey)
-    if (!owner.value && previous) await releaseSession(previous)
+    await releaseStoredFrequency()
 
     // 读取当前设备列表。
     const result = await api<CameraCatalog>('/camera-debug/devices')
@@ -241,6 +252,17 @@ async function releaseSession(key: string, keepalive = false) {
   // 离页时保留编号，窗口下次打开还能补发关闭请求。
   if (!keepalive && sessionStorage.getItem(ownerStorageKey) === key)
     sessionStorage.removeItem(ownerStorageKey)
+}
+
+/** 首次刷新和快速切换标签共用同一个旧会话关闭请求。 */
+function releaseStoredFrequency() {
+  const previous = sessionStorage.getItem(ownerStorageKey)
+  if (!storedFrequencyRelease && !owner.value && previous) {
+    storedFrequencyRelease = releaseSession(previous).finally(() => {
+      storedFrequencyRelease = undefined
+    })
+  }
+  return storedFrequencyRelease
 }
 
 /** 把页面恢复到还没打开预览的样子。 */
@@ -671,31 +693,88 @@ async function openDirectory() {
   }
 }
 
+function formatRange(range: CameraRange | null | undefined, unit: string) {
+  return range
+    ? `${Number(range.min.toFixed(3))}–${Number(range.max.toFixed(3))} ${unit}`
+    : '范围未读取'
+}
+
+function formatReading(value: number | null | undefined, unit = '') {
+  return value == null ? '—' : `${Number(value.toFixed(3))}${unit ? ' ' + unit : ''}`
+}
+
+function showTuple(value: readonly number[] | null | undefined) {
+  return value ? '[' + value.join(', ') + ']' : '未配置'
+}
+
+function copyBeltOptics() {
+  const optics = belt.preview!.optics
+  const lines = beltOpticsFields.map(({ key, label, unit }) =>
+    optics[key] ? `${label} ${optics[key].value} ${unit}` : `${label} 未读回`,
+  )
+  const strobe = optics.strobe_enabled
+  lines.push('频闪 ' + (strobe == null ? '未读回' : strobe ? '开' : '关'))
+  void belt.copyValue(lines.join('\n'), 'optics', '光学参数')
+}
+
+async function enterCurrentTab(version: number) {
+  // 快速来回点标签时也等上一个相机的关闭操作结束。
+  switchingTab.value = true
+  try {
+    await tabRelease
+    if (!active || version !== tabVersion) return
+    if (tab.value === 'belt') {
+      await releaseStoredFrequency()
+      if (active && version === tabVersion) belt.enter()
+    } else {
+      await belt.releaseStored()
+      if (active && version === tabVersion) void refreshDevices()
+    }
+  } catch (reason) {
+    if (version === tabVersion) {
+      if (tab.value === 'belt') belt.error = errorText(reason)
+      else error.value = errorText(reason)
+    }
+  } finally {
+    if (version === tabVersion) switchingTab.value = false
+  }
+}
+
 /** 第一次打开或从其他页面返回时刷新设备列表。 */
 function enterPage() {
   if (active) return
   active = true
-  if (tab.value === 'frequency') void refreshDevices()
+  void enterCurrentTab(++tabVersion)
 }
 
 /** 离开页面时关闭它占用的相机。 */
 function leavePage() {
   active = false
+  tabVersion++
   catalogVersion++
+  void belt.leave(true)
   void closePreview(true)
 }
 
 /** 窗口刷新或关闭时也发送关闭预览的请求。 */
 function handlePageHide() {
-  void closePreview(true)
+  leavePage()
 }
 
-// 切到皮带相机时，结束频率相机预览。
+function handlePageShow(event: PageTransitionEvent) {
+  if (event.persisted) enterPage()
+}
+
+// 切换相机类别前关闭原标签的预览和取图。
 watch(tab, (value) => {
+  const version = ++tabVersion
   if (value === 'belt') {
     catalogVersion++
-    void closePreview()
-  } else if (active) void refreshDevices()
+    loading.value = false
+  }
+  const closing = value === 'belt' ? closePreview() : belt.leave()
+  if (closing) tabRelease = Promise.all([tabRelease, closing]).then(() => undefined)
+  if (active) void enterCurrentTab(version)
 })
 
 // 正式监测开始占用相机时，让调试页停止取图。
@@ -709,6 +788,7 @@ watch(monitoring, (value) => {
 onMounted(() => {
   enterPage()
   window.addEventListener('pagehide', handlePageHide)
+  window.addEventListener('pageshow', handlePageShow)
 })
 
 // KeepAlive 会保留页面，切换导航时用这两个回调处理进出。
@@ -720,6 +800,7 @@ onBeforeUnmount(() => {
   clearTimeout(copiedTimer)
   leavePage()
   window.removeEventListener('pagehide', handlePageHide)
+  window.removeEventListener('pageshow', handlePageShow)
 })
 </script>
 
@@ -808,11 +889,71 @@ onBeforeUnmount(() => {
             <ElButton
               size="small"
               :loading="loading"
-              :disabled="loading || locked"
+              :disabled="switchingTab || loading || locked"
               @click="refreshDevices"
             >
               <ElIcon v-if="!loading" :size="14"><RefreshRight /></ElIcon>
               <span>{{ loading ? '正在刷新' : '刷新设备' }}</span>
+            </ElButton>
+          </div>
+        </template>
+        <template v-else>
+          <span class="toolbar-divider" aria-hidden="true" />
+          <div class="device-select-group">
+            <ElSelect
+              v-model="belt.selected"
+              class="camera-select"
+              popper-class="camera-device-popper"
+              size="small"
+              aria-label="皮带相机"
+              placeholder="未发现皮带相机"
+              no-data-text="未发现皮带相机"
+              :disabled="switchingTab || monitoring || belt.loading || belt.locked"
+              @change="belt.changeCamera"
+            >
+              <ElOption
+                v-for="device in belt.catalog?.devices ?? []"
+                :key="device.serial"
+                :value="device.serial"
+                :label="
+                  [device.model, device.transport, device.machine_name ?? '未绑定'].join(' · ')
+                "
+              >
+                <div class="device-option">
+                  <div class="device-option-top">
+                    <span class="device-option-name"
+                      >{{ device.model }} · {{ device.transport }}</span
+                    >
+                    <ElTag
+                      size="small"
+                      effect="plain"
+                      :type="device.machine_name ? 'primary' : 'info'"
+                    >
+                      {{ device.machine_name ? '已绑定：' + device.machine_name : '未绑定' }}
+                    </ElTag>
+                  </div>
+                  <code class="device-option-binding">{{ device.serial }}</code>
+                </div>
+              </ElOption>
+            </ElSelect>
+            <ElButton
+              size="small"
+              :disabled="monitoring || !belt.selected"
+              @click="belt.copyValue(belt.selected, 'serial', '序列号')"
+            >
+              <ElIcon :size="14"
+                ><Check v-if="belt.copied === 'serial'" /><CopyDocument v-else
+              /></ElIcon>
+              <span>复制序列号</span>
+            </ElButton>
+            <ElButton
+              size="small"
+              :loading="belt.loading"
+              :disabled="switchingTab || monitoring || belt.loading || belt.locked"
+              @click="enterCurrentTab(tabVersion)"
+            >
+              <ElIcon v-if="!belt.loading" :size="14"><RefreshRight /></ElIcon>
+              <span>{{ belt.loading ? '正在刷新' : '刷新设备' }}</span>
             </ElButton>
           </div>
         </template>
@@ -845,7 +986,7 @@ onBeforeUnmount(() => {
           v-if="!owner"
           type="primary"
           size="small"
-          :disabled="monitoring || !selected || loading || locked"
+          :disabled="switchingTab || monitoring || !selected || loading || locked"
           @click="openPreview"
         >
           <ElIcon :size="14"><VideoPlay /></ElIcon>
@@ -856,10 +997,53 @@ onBeforeUnmount(() => {
           <span>关闭预览</span>
         </ElButton>
       </div>
+      <div v-else class="toolbar-right">
+        <ElButtonGroup aria-label="皮带相机预览模式">
+          <ElButton
+            size="small"
+            :type="belt.fullMode ? 'primary' : 'default'"
+            :plain="belt.fullMode"
+            :aria-pressed="belt.fullMode"
+            :disabled="!belt.image || belt.locked || belt.fullMode"
+            @click="belt.switchMode('full')"
+            >全幅调区</ElButton
+          >
+          <ElButton
+            size="small"
+            :type="!belt.fullMode ? 'primary' : 'default'"
+            :plain="!belt.fullMode"
+            :aria-pressed="!belt.fullMode"
+            :disabled="!belt.image || belt.locked || !belt.fullMode || !belt.roi"
+            @click="belt.switchMode('roi')"
+            >ROI 实测</ElButton
+          >
+        </ElButtonGroup>
+        <ElButton
+          v-if="!belt.owner"
+          type="primary"
+          size="small"
+          :disabled="switchingTab || monitoring || !belt.selected || belt.loading || belt.locked"
+          @click="belt.openPreview"
+        >
+          <ElIcon :size="14"><VideoPlay /></ElIcon>
+          <span>开始预览</span>
+        </ElButton>
+        <ElButton
+          v-else
+          type="danger"
+          plain
+          size="small"
+          :disabled="belt.busy"
+          @click="belt.closePreview()"
+        >
+          <ElIcon :size="14"><VideoPause /></ElIcon>
+          <span>关闭预览</span>
+        </ElButton>
+      </div>
     </header>
 
     <ElAlert
-      v-if="tab === 'frequency' && monitoring"
+      v-if="monitoring"
       class="debug-alert"
       type="warning"
       show-icon
@@ -874,14 +1058,369 @@ onBeforeUnmount(() => {
       :title="error"
       @close="error = ''"
     />
+    <ElAlert
+      v-if="tab === 'belt' && belt.error"
+      class="debug-alert"
+      type="error"
+      show-icon
+      :title="belt.error"
+      @close="belt.error = ''"
+    />
+    <ElAlert
+      v-if="tab === 'belt' && belt.preview?.saved_roi_warning"
+      class="debug-alert"
+      type="warning"
+      show-icon
+      :closable="false"
+      :title="belt.preview.saved_roi_warning"
+    />
+    <ElAlert
+      v-if="tab === 'belt' && belt.preview?.warnings.length"
+      class="debug-alert"
+      type="warning"
+      show-icon
+      :closable="false"
+      title="相机参数需要检查"
+      :description="belt.preview.warnings.join('；')"
+    />
 
-    <!-- 皮带相机占位页。 -->
-    <div v-if="tab === 'belt'" role="tabpanel" class="belt-placeholder panel">
-      <ElEmpty :image-size="64" description="皮带相机调试待接入" />
+    <div v-if="tab === 'belt'" key="belt" role="tabpanel" class="debug-workbench">
+      <CameraPreviewCanvas
+        belt
+        :hardware-roi="!belt.fullMode"
+        :image="belt.image"
+        :size="belt.size"
+        :roi="belt.fullMode ? belt.roi : null"
+        :motion-band="belt.overlayBand"
+        :grid="belt.grid"
+        :locked="!belt.editable"
+        :fps="belt.metrics?.fps ?? null"
+        :burst="belt.burst"
+        :monitoring="monitoring"
+        @select="belt.selectRegion"
+        @update:motion-edge="belt.setBandEdge"
+        @update:grid="belt.grid = $event"
+      />
+      <aside class="inspector-panel panel" aria-label="皮带相机调试控制面板">
+        <div class="inspector-body">
+          <section class="inspector-section">
+            <div class="section-head"><h2>画面遥测</h2></div>
+            <div class="telemetry-grid">
+              <div class="metric-tile">
+                <span class="metric-label">实际分辨率</span>
+                <strong class="metric-value tnum">{{
+                  belt.image ? belt.size.join('×') : '—'
+                }}</strong>
+              </div>
+              <div class="metric-tile">
+                <span class="metric-label">实测接收帧率</span>
+                <strong class="metric-value tnum">{{
+                  formatReading(belt.metrics?.fps, 'FPS')
+                }}</strong>
+                <span class="metric-label"
+                  >设备 {{ formatReading(belt.metrics?.resulting_frame_rate, 'FPS') }}</span
+                >
+              </div>
+              <div class="metric-tile">
+                <span class="metric-label">丢包 / 坏帧</span>
+                <strong class="metric-value tnum">
+                  {{
+                    belt.metrics
+                      ? belt.metrics.lost_packet_count + ' / ' + belt.metrics.bad_frame_count
+                      : '—'
+                  }}
+                </strong>
+              </div>
+              <div class="metric-tile">
+                <span class="metric-label">平均亮度（0–255）</span>
+                <strong class="metric-value tnum">{{
+                  formatReading(belt.metrics?.mean_brightness)
+                }}</strong>
+              </div>
+            </div>
+          </section>
+
+          <section class="inspector-section">
+            <div class="section-head">
+              <h2>帧率控制</h2>
+              <button
+                v-if="belt.fullMode && belt.preview?.target_fps != null"
+                type="button"
+                class="mini-action-btn"
+                :disabled="belt.locked"
+                @click="belt.setFps(null)"
+              >
+                恢复不限帧率
+              </button>
+            </div>
+            <div class="belt-fields">
+              <label class="coord-box">
+                <span class="coord-prefix">{{ belt.fullMode ? '全幅目标' : '实测目标' }}</span>
+                <input
+                  type="number"
+                  step="any"
+                  class="tnum"
+                  :aria-label="belt.fullMode ? '全幅目标帧率' : 'ROI 实测帧率'"
+                  :value="belt.numericValue('fps', belt.preview?.target_fps)"
+                  :placeholder="belt.fullMode ? '不限帧率' : ''"
+                  :disabled="!belt.image || belt.locked"
+                  @input="belt.stageNumber('fps', $event)"
+                  @change="belt.editFps($event)"
+                  @blur="belt.editFps($event)"
+                  @keydown.enter.prevent="belt.editFps($event)"
+                />
+              </label>
+              <label v-if="belt.fullMode" class="coord-box">
+                <span class="coord-prefix">ROI 目标</span>
+                <input
+                  type="number"
+                  step="any"
+                  class="tnum"
+                  aria-label="ROI 目标帧率"
+                  :value="belt.numericValue('roi-fps', belt.preview ? belt.roiTarget : null)"
+                  :disabled="!belt.image || belt.locked"
+                  @input="belt.stageNumber('roi-fps', $event)"
+                  @change="belt.editFps($event, true)"
+                  @blur="belt.editFps($event, true)"
+                  @keydown.enter.prevent="belt.editFps($event, true)"
+                />
+              </label>
+            </div>
+            <p v-if="belt.preview" class="metric-label belt-reading">
+              允许 {{ formatRange(belt.preview.fps_range, 'FPS') }} · 回读
+              {{ formatReading(belt.preview.readback_fps, 'FPS') }}
+            </p>
+            <ElButton
+              class="write-roi-btn"
+              type="primary"
+              plain
+              size="small"
+              :disabled="!belt.canSaveFps"
+              @click="belt.openSave('fps')"
+            >
+              <ElIcon :size="14"><DocumentChecked /></ElIcon><span>写入固定帧率</span>
+            </ElButton>
+          </section>
+
+          <section class="inspector-section">
+            <div class="section-head">
+              <h2>临时光学试调</h2>
+              <button
+                type="button"
+                class="mini-action-btn"
+                :disabled="!belt.image || belt.locked"
+                @click="belt.setOptics({ restore: true })"
+              >
+                恢复系统配置
+              </button>
+            </div>
+            <div class="belt-fields">
+              <label v-for="field in beltOpticsFields" :key="field.key" class="coord-box">
+                <span class="coord-prefix">{{ field.label }} {{ field.unit }}</span>
+                <input
+                  type="number"
+                  step="any"
+                  class="tnum"
+                  :aria-label="field.label + ' ' + field.unit"
+                  :value="belt.numericValue(field.key, belt.preview?.optics[field.key]?.value)"
+                  :disabled="!belt.image || belt.locked"
+                  @input="belt.stageNumber(field.key, $event)"
+                  @change="belt.editOptics(field.key, $event)"
+                  @blur="belt.editOptics(field.key, $event)"
+                  @keydown.enter.prevent="belt.editOptics(field.key, $event)"
+                />
+              </label>
+            </div>
+            <div v-if="belt.preview" class="belt-fields">
+              <p
+                v-for="field in beltOpticsFields"
+                :key="field.key"
+                class="metric-label belt-reading"
+              >
+                {{ formatRange(belt.preview.optics[field.key], field.unit) }}
+              </p>
+            </div>
+            <div class="section-head">
+              <div class="section-actions">
+                <span class="metric-label">频闪</span>
+                <ElSwitch
+                  :model-value="belt.preview?.optics.strobe_enabled ?? false"
+                  aria-label="频闪"
+                  :disabled="!belt.image || belt.locked"
+                  @change="belt.setOptics({ strobe_enabled: Boolean($event) })"
+                />
+                <span v-if="belt.preview?.optics.strobe_enabled === null" class="metric-label"
+                  >未读回</span
+                >
+              </div>
+              <button
+                type="button"
+                class="mini-action-btn"
+                :disabled="!belt.preview"
+                @click="copyBeltOptics"
+              >
+                <ElIcon :size="12"
+                  ><Check v-if="belt.copied === 'optics'" /><CopyDocument v-else
+                /></ElIcon>
+                复制数值
+              </button>
+            </div>
+          </section>
+
+          <section class="inspector-section">
+            <div class="section-head">
+              <h2>皮带 ROI 与位移条带</h2>
+              <button
+                type="button"
+                class="mini-action-btn"
+                :disabled="!belt.editable || !belt.roi"
+                @click="belt.selectRegion(null)"
+              >
+                清除 ROI
+              </button>
+            </div>
+            <figure v-if="belt.detail && belt.image" class="roi-detail">
+              <figcaption class="roi-detail-bar">
+                <span class="tnum">ROI 特写 · {{ belt.detail[2] }}×{{ belt.detail[3] }}px</span>
+                <div class="zoom-switch" role="group" aria-label="特写缩放方式">
+                  <button
+                    type="button"
+                    class="zoom-btn"
+                    :class="{ active: roiZoomMode === 'fit' }"
+                    @click="roiZoomMode = 'fit'"
+                  >
+                    适配
+                  </button>
+                  <button
+                    type="button"
+                    class="zoom-btn"
+                    :class="{ active: roiZoomMode === '3x' }"
+                    @click="roiZoomMode = '3x'"
+                  >
+                    3×
+                  </button>
+                </div>
+              </figcaption>
+              <div class="detail-scroll" :class="{ 'is-fit': roiZoomMode === 'fit' }">
+                <canvas
+                  ref="roiDetailCanvas"
+                  :width="belt.detail[2]"
+                  :height="belt.detail[3]"
+                  :style="roiZoomMode === '3x' ? { width: belt.detail[2] * 3 + 'px' } : undefined"
+                  aria-label="ROI 像素特写"
+                />
+              </div>
+            </figure>
+            <div class="roi-fields">
+              <label v-for="(field, index) in roiNodes" :key="field" class="coord-box">
+                <span class="coord-prefix">{{ regionFields[index] }}</span>
+                <input
+                  type="number"
+                  class="tnum"
+                  :aria-label="'ROI ' + regionFields[index]"
+                  :step="belt.preview?.geometry.nodes[field].inc ?? 1"
+                  :min="belt.preview?.geometry.nodes[field].min"
+                  :value="belt.numericValue(field, belt.coordinates[index])"
+                  :disabled="!belt.editable"
+                  @input="belt.stageNumber(field, $event)"
+                  @change="belt.editRegion(index, $event)"
+                  @blur="belt.editRegion(index, $event)"
+                  @keydown.enter.prevent="belt.editRegion(index, $event)"
+                />
+              </label>
+            </div>
+            <div class="belt-fields">
+              <label v-for="edge in [0, 1] as const" :key="edge" class="coord-box">
+                <span class="coord-prefix">{{ edge === 0 ? '条带上边' : '条带下边' }}</span>
+                <input
+                  type="number"
+                  step="1"
+                  class="tnum"
+                  :aria-label="edge === 0 ? '位移条带上边' : '位移条带下边'"
+                  :value="belt.numericValue(`band-${edge}`, belt.band?.[edge])"
+                  :disabled="!belt.editable || !belt.band"
+                  @input="belt.stageNumber(`band-${edge}`, $event)"
+                  @change="belt.editBand(edge, $event)"
+                  @blur="belt.editBand(edge, $event)"
+                  @keydown.enter.prevent="belt.editBand(edge, $event)"
+                />
+              </label>
+            </div>
+            <ElButton
+              class="write-roi-btn"
+              type="primary"
+              plain
+              size="small"
+              :disabled="!belt.canSaveRegion"
+              @click="belt.openSave('roi')"
+            >
+              <ElIcon :size="14"><DocumentChecked /></ElIcon><span>写入 ROI 与位移条带</span>
+            </ElButton>
+          </section>
+        </div>
+
+        <footer class="inspector-footer">
+          <div class="section-head">
+            <h2>无损采图 · {{ belt.fullMode ? '全幅' : '硬件 ROI' }}</h2>
+            <span class="footer-limit">最多 5 秒或 600 张</span>
+          </div>
+          <div class="capture-actions">
+            <ElButton :disabled="!belt.image || belt.locked" @click="belt.snapshot">
+              <ElIcon :size="14"><Camera /></ElIcon><span>单张截图</span>
+            </ElButton>
+            <ElButton
+              v-if="!belt.burst?.active"
+              type="primary"
+              :disabled="!belt.image || belt.busy"
+              @click="belt.record(true)"
+            >
+              <ElIcon :size="14"><VideoPlay /></ElIcon>
+              <span>{{ belt.fullMode ? '开始全幅连拍' : '开始原速连拍' }}</span>
+            </ElButton>
+            <ElButton v-else type="danger" :disabled="belt.busy" @click="belt.record(false)">
+              <ElIcon :size="14"><VideoPause /></ElIcon><span>停止连拍</span>
+            </ElButton>
+          </div>
+          <div v-if="belt.burst" class="burst-card" :class="{ 'is-active': belt.burst.active }">
+            <div class="burst-card-head">
+              <span class="burst-status tnum">
+                <span class="burst-dot" aria-hidden="true" />
+                {{ belt.burst.active ? '连拍中' : '连拍结束' }} · {{ belt.burst.frame_count }} 张
+              </span>
+              <span class="burst-ratio tnum">{{ belt.burst.frame_count }} / 600</span>
+            </div>
+            <div class="burst-progress-track" aria-hidden="true">
+              <div
+                class="burst-progress-fill"
+                :style="{ width: (100 * belt.burst.frame_count) / 600 + '%' }"
+              />
+            </div>
+            <code class="burst-dir" :title="belt.burst.directory">{{ belt.burst.directory }}</code>
+            <p v-if="belt.burst.error" role="alert" class="burst-error">{{ belt.burst.error }}</p>
+          </div>
+          <p v-if="belt.feedback" role="status" class="feedback-pill" :title="belt.feedback">
+            {{ belt.feedback }}
+          </p>
+          <div class="directory-bar">
+            <ElIcon class="dir-icon" :size="14"><FolderOpened /></ElIcon>
+            <code class="dir-path" :title="belt.catalog?.directory">
+              {{ belt.catalog?.directory ?? 'camera_debug/belt_samples/' }}
+            </code>
+            <button
+              type="button"
+              class="mini-action-btn"
+              :class="{ 'is-copied': belt.copied === 'directory' }"
+              @click="belt.openDirectory(native)"
+            >
+              {{ native ? '打开保存目录' : '复制保存目录' }}
+            </button>
+          </div>
+        </footer>
+      </aside>
     </div>
 
     <!-- 频率相机双栏光学工作台：左侧全高取景窗 + 右侧参数与采图控制栏。 -->
-    <div v-else role="tabpanel" class="debug-workbench">
+    <div v-else key="frequency" role="tabpanel" class="debug-workbench">
       <CameraPreviewCanvas
         :image="image"
         :size="size"
@@ -1164,6 +1703,69 @@ onBeforeUnmount(() => {
     </div>
 
     <ElDialog
+      v-if="tab === 'belt'"
+      :model-value="belt.saveKind !== null"
+      :title="belt.saveKind === 'fps' ? '确认写入机台固定帧率' : '确认写入机台 ROI 与位移条带'"
+      width="min(520px, calc(100vw - 32px))"
+      append-to-body
+      class="roi-confirm-dialog belt-confirm-dialog"
+      :show-close="!belt.busy"
+      :close-on-click-modal="!belt.busy"
+      :close-on-press-escape="!belt.busy"
+      @update:model-value="!$event && !belt.busy && (belt.saveKind = null)"
+    >
+      <div class="roi-confirm-body">
+        <p>机台 {{ belt.device?.machine_name }}</p>
+        <dl class="roi-confirm-summary">
+          <template v-if="belt.saveKind === 'fps'">
+            <dt>原固定帧率</dt>
+            <dd class="roi-confirm-old tnum">
+              {{ formatReading(belt.device?.capture_fps, 'FPS') }}
+            </dd>
+            <dt>新固定帧率</dt>
+            <dd class="roi-confirm-new tnum">
+              {{ formatReading(belt.preview?.target_fps, 'FPS') }}
+            </dd>
+          </template>
+          <template v-if="belt.saveKind === 'roi' || belt.needsRoiSync">
+            <dt>原 ROI</dt>
+            <dd class="roi-confirm-old tnum">{{ showTuple(belt.device?.roi) }}</dd>
+            <dt>新 ROI</dt>
+            <dd class="roi-confirm-new tnum">{{ showTuple(belt.roi) }}</dd>
+            <dt>原位移条带</dt>
+            <dd class="roi-confirm-old tnum">{{ showTuple(belt.device?.motion_band) }}</dd>
+            <dt>新位移条带</dt>
+            <dd class="roi-confirm-new tnum">{{ showTuple(belt.band) }}</dd>
+          </template>
+        </dl>
+        <ElAlert
+          v-if="belt.saveKind === 'fps' && belt.needsRoiSync"
+          type="warning"
+          show-icon
+          :closable="false"
+          title="当前硬件 ROI 与机台配置不同，将同步写入 ROI 与位移条带。"
+        />
+        <ElAlert
+          v-if="belt.saveError"
+          type="error"
+          show-icon
+          :closable="false"
+          :title="belt.saveError"
+        />
+      </div>
+      <template #footer>
+        <ElButton :disabled="belt.busy" @click="belt.saveKind = null">取消</ElButton>
+        <ElButton
+          type="primary"
+          :loading="belt.busy"
+          :disabled="!belt.owner || belt.busy"
+          @click="belt.confirmSave"
+          >确认写入</ElButton
+        >
+      </template>
+    </ElDialog>
+
+    <ElDialog
       v-model="roiConfirmVisible"
       class="roi-confirm-dialog"
       title="确认写入机台频率 ROI"
@@ -1371,12 +1973,14 @@ onBeforeUnmount(() => {
   border-radius: 10px;
 }
 
-.belt-placeholder {
-  flex: 1;
-  min-height: 360px;
+.belt-fields {
   display: grid;
-  place-items: center;
-  border-color: var(--mist-border);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.belt-reading {
+  margin: 0;
 }
 
 /* 左光学取景窗 + 右 356px 检测控制栏。 */

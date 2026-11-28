@@ -418,6 +418,44 @@ class MachineService:
             "exposure": int(validated),
         }
 
+    def update_belt_capture_by_serial(
+        self,
+        serial: str,
+        roi: tuple[int, int, int, int],
+        motion_band: tuple[int, int],
+        capture_fps: float | None,
+        *,
+        replace_roi: bool,
+    ) -> dict:
+        """保存调试会话已按硬件校验的单机采集设置。
+
+        Args:
+            serial: 当前预览相机的序列号。
+            roi: 画布或硬件预览的有效 ROI。
+            motion_band: 位移条带的两个绝对行号。
+            capture_fps: 已由硬件确认的目标帧率，或 None。
+            replace_roi: 是否写入 ROI 和位移条带。
+
+        Returns:
+            当前机台绑定、ROI、条带和固定帧率。
+        """
+        try:
+            motion_band = validate_motion_band(*motion_band, roi[1], roi[3])
+        except ConfigurationValidationError as error:
+            raise ValidationError(str(error), field=error.field) from error
+        if capture_fps is not None:
+            capture_fps = self.prepare_capture_fps(capture_fps)
+
+        updated = self.machine_repo.update_belt_capture_by_serial(
+            serial, roi, motion_band, capture_fps, replace_roi=replace_roi,
+        )
+        if updated is None:
+            raise NotFoundError("当前皮带相机未绑定有效机台，请刷新设备列表。")
+        if tuple(updated["roi"]) != roi:
+            raise ConflictError("当前实测 ROI 与机台已存 ROI 不同，请确认同步写入 ROI 与位移条带。")
+        return updated
+
+
     def prepare_camera_updates(
         self,
         machine_id: int,

@@ -14,7 +14,7 @@ class CameraParameterError(MvsError):
         message: str,
         phase: str,
         parameter_name: str,
-        target_value: float | int | str,
+        target_value: float | int | str | None,
         error_code: int | None = None,
     ):
         """保存本次拍摄参数错误。

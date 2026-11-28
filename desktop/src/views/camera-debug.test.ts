@@ -5,6 +5,7 @@ import { ElMessage, ElOption, ElSelect } from 'element-plus'
 import CameraDebugView from './CameraDebugView.vue'
 import { runtime } from '../composables/useRuntime'
 import { configureApi } from '../lib/api'
+import type { BeltCameraCatalog, BeltCameraState } from '../lib/beltCameraDebug'
 import type { FrameState } from '../lib/cameraDebug'
 import type { Snapshot } from '../lib/types'
 import { findSelect } from '../testControls'
@@ -36,6 +37,8 @@ const catalog = {
   directory: '/samples/frequency_samples',
 }
 let state: FrameState
+let beltState: BeltCameraState
+let beltCatalog: BeltCameraCatalog
 let wrapper: VueWrapper
 let request: ReturnType<typeof vi.fn>
 let bitmap: { close: ReturnType<typeof vi.fn> }
@@ -44,15 +47,95 @@ let drawImage: ReturnType<typeof vi.fn>
 let clearRect: ReturnType<typeof vi.fn>
 
 /** 按后台的写法，把中文转成可以放进响应头的文字。 */
-function getFrameHeader() {
-  return JSON.stringify(state).replace(
+function getFrameHeader(value: FrameState | BeltCameraState = state) {
+  return JSON.stringify(value).replace(
     /[^\x00-\x7f]/g,
     (character) => '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0'),
   )
 }
 
+const beltPrefix = '/api/v1/camera-debug/belt'
+
 function respond(data: unknown) {
   return new Response(JSON.stringify({ success: true, data }))
+}
+
+function respondBelt(path: string, init: RequestInit, body: Record<string, unknown>) {
+  const session = path.slice(beltPrefix.length)
+  if (session === '/devices') return respond(beltCatalog)
+  if (session === '/directory') return respond({ directory: beltCatalog.directory })
+  if (session.endsWith('/frame'))
+    return new Response(new Blob(['jpeg']), {
+      headers: { 'X-Camera-State': getFrameHeader(beltState) },
+    })
+  if (session.endsWith('/status')) return respond(beltState)
+  if (session.endsWith('/mode')) {
+    if (body.mode === 'roi') {
+      const roi = body.roi as BeltCameraState['roi']
+      const target = Number(body.target_fps)
+      beltState = {
+        ...beltState,
+        mode: 'roi',
+        width: roi![2],
+        height: roi![3],
+        roi,
+        motion_band: body.motion_band as BeltCameraState['motion_band'],
+        target_fps: target,
+        roi_target_fps: target,
+        readback_fps: target,
+        fps_range: { min: 5, max: 210 },
+      }
+    } else
+      beltState = {
+        ...beltState,
+        mode: 'full',
+        width: 640,
+        height: 480,
+        target_fps: null,
+        readback_fps: null,
+        fps_range: { min: 5, max: 90 },
+      }
+    return respond(beltState)
+  }
+  if (session.endsWith('/fps')) {
+    beltState.target_fps = beltState.readback_fps = body.target_fps as number | null
+    return respond(beltState)
+  }
+  if (session.endsWith('/optics')) {
+    if (body.restore) {
+      beltState.optics.exposure_us!.value = 80
+      beltState.optics.gain_db!.value = 3
+      beltState.optics.strobe_enabled = true
+    } else {
+      if (body.exposure_us != null) beltState.optics.exposure_us!.value = Number(body.exposure_us)
+      if (body.gain_db != null) beltState.optics.gain_db!.value = Number(body.gain_db)
+      if (body.strobe_enabled != null)
+        beltState.optics.strobe_enabled = Boolean(body.strobe_enabled)
+    }
+    return respond(beltState)
+  }
+  if (session.endsWith('/snapshot')) return respond(beltCatalog.directory + '/image.png')
+  if (session.endsWith('/burst')) {
+    beltState.burst = {
+      active: init.method === 'POST',
+      frame_count: 2,
+      directory: beltCatalog.directory + '/batch',
+      error: '',
+    }
+    return respond(beltState.burst)
+  }
+  if (session.endsWith('/machine-roi') || session.endsWith('/machine-fps')) {
+    const device = beltCatalog.devices[0]
+    const saveRegion = session.endsWith('/machine-roi') || body.sync_roi
+    return respond({
+      machine_id: 3,
+      machine_name: device.machine_name,
+      roi: saveRegion ? body.roi : device.roi,
+      motion_band: saveRegion ? body.motion_band : device.motion_band,
+      capture_fps: session.endsWith('/machine-fps') ? beltState.target_fps : device.capture_fps,
+    })
+  }
+  return respond(init.method === 'PUT' ? beltState : null)
 }
 
 function getButton(text: string) {
@@ -110,11 +193,70 @@ beforeEach(() => {
     exposure_warning: '',
     burst: null,
   }
+  beltState = {
+    serial: 'MV-123',
+    mode: 'full',
+    width: 640,
+    height: 480,
+    roi: [16, 12, 320, 96],
+    motion_band: [20, 52],
+    geometry: {
+      width: 640,
+      height: 480,
+      nodes: {
+        x: { min: 0, max: 632, inc: 8 },
+        y: { min: 0, max: 476, inc: 4 },
+        width: { min: 16, max: 640, inc: 16 },
+        height: { min: 8, max: 480, inc: 8 },
+      },
+    },
+    target_fps: null,
+    roi_target_fps: 160,
+    readback_fps: null,
+    fps_range: { min: 5, max: 90 },
+    fps: 87.2,
+    resulting_frame_rate: 88.3,
+    lost_packet_count: 3,
+    bad_frame_count: 1,
+    mean_brightness: 126.4,
+    optics: {
+      exposure_us: { value: 80, min: 10, max: 4000 },
+      gain_db: { value: 3, min: 0, max: 12 },
+      strobe_enabled: true,
+    },
+    warnings: [],
+    saved_roi_warning: '',
+    burst: null,
+  }
+  beltCatalog = {
+    devices: [
+      {
+        serial: 'MV-123',
+        model: 'MV-CU013',
+        transport: 'USB3',
+        machine_name: '三号机',
+        roi: beltState.roi,
+        motion_band: beltState.motion_band,
+        capture_fps: 160,
+      },
+      {
+        serial: 'MV-456',
+        model: 'MV-CA013',
+        transport: 'GigE',
+        machine_name: null,
+        roi: null,
+        motion_band: null,
+        capture_fps: null,
+      },
+    ],
+    directory: '/samples/belt_samples',
+  }
 
   // 让页面平时使用的接口返回本次测试的数据。
   request = vi.fn(async (address: string, init: RequestInit) => {
     const path = new URL(address).pathname
     const body = init.body ? JSON.parse(String(init.body)) : {}
+    if (path.startsWith(beltPrefix + '/')) return respondBelt(path, init, body)
     if (path.endsWith('/devices')) return respond(catalog)
     if (path.endsWith('/status')) return respond(state.burst)
 
@@ -172,8 +314,8 @@ afterEach(() => {
   runtime.value = null
 })
 
-describe('调试相机', () => {
-  it('显示绑定机台、三档分辨率、配置提示和双标签占位', async () => {
+describe('调试频率相机', () => {
+  it('显示绑定机台、三档分辨率、配置提示和切换标签', async () => {
     // 核对下拉列表给两台相机显示的绑定情况。
     await showPreview()
     const devices = findSelect(wrapper, 'select[aria-label="摄像头"]')
@@ -214,14 +356,16 @@ describe('调试相机', () => {
     // 切到皮带相机时，原来的取图请求应该结束。
     const signal = request.mock.calls.filter(([url]) => url.endsWith('/frame')).at(-1)![1].signal
     await click('皮带相机')
-    expect(wrapper.get('[role=tabpanel]').text()).toContain('皮带相机调试待接入')
+    expect(wrapper.get('[role=tabpanel]').text()).toContain('尚未开始预览')
     expect(signal.aborted).toBe(true)
 
     // 回到频率相机后可以重新查找设备。
     await click('频率相机')
     expect(getButton('开始预览').exists()).toBe(true)
     await click('刷新设备')
-    expect(request.mock.calls.filter(([url]) => url.endsWith('/devices'))).toHaveLength(3)
+    expect(
+      request.mock.calls.filter(([url]) => url.endsWith('/camera-debug/devices')),
+    ).toHaveLength(3)
   })
 
   it('按实际像素反向拖选、实时微调和限幅，参考线与像素特写只在显示层', async () => {
@@ -478,6 +622,37 @@ describe('调试相机', () => {
     expect(sessionStorage.getItem('beltvision.camera-debug.owner')).toBeNull()
   })
 
+  it('刷新后马上切到皮带标签时等待同一个旧频率会话关闭请求', async () => {
+    const previous = crypto.randomUUID()
+    const key = 'beltvision.camera-debug.owner'
+    sessionStorage.setItem(key, previous)
+    const closingPath = '/api/v1/camera-debug/sessions/' + previous
+    const normal = request.getMockImplementation()!
+    let completeClose!: () => void
+    request.mockImplementation((url, options) =>
+      url.endsWith(closingPath) && options.method === 'DELETE'
+        ? new Promise<void>((resolve) => {
+            completeClose = resolve
+          }).then(() => normal(url, options))
+        : normal(url, options),
+    )
+
+    wrapper = mount(CameraDebugView)
+    await flushPromises()
+    expect(completeClose).toBeTypeOf('function')
+    await click('皮带相机')
+
+    expect(request.mock.calls.filter(([url]) => url.endsWith(closingPath))).toHaveLength(1)
+    expect(request.mock.calls.some(([url]) => url.endsWith(beltPrefix + '/devices'))).toBe(false)
+
+    completeClose()
+    await flushPromises()
+    expect(sessionStorage.getItem(key)).toBeNull()
+    expect(
+      request.mock.calls.filter(([url]) => url.endsWith(beltPrefix + '/devices')),
+    ).toHaveLength(1)
+  })
+
   it('延迟返回的首帧响应不会重新启动已离开的页面', async () => {
     // 暂时扣住第一张图的回复。
     let resolveFrame!: (response: Response) => void
@@ -503,7 +678,7 @@ describe('调试相机', () => {
     )
     await flushPromises()
     expect(bitmap.close).toHaveBeenCalled()
-    expect(wrapper.find('canvas').exists()).toBe(false)
+    expect(wrapper.get('.screen-empty').text()).toBe('尚未开始预览')
   })
 
   it('仅在已绑定机台、已框选 ROI 且分辨率一致时允许弹窗确认写入，写入后保持预览不断', async () => {
@@ -639,5 +814,382 @@ describe('调试相机', () => {
     devices.vm.$emit('change', 'usb:two')
     await flushPromises()
     expect(getButton('写入机台曝光').attributes('disabled')).toBeDefined()
+  })
+})
+
+describe('调试皮带相机', () => {
+  function beltRequests(endpoint: string) {
+    return request.mock.calls.filter(([url]) => url.includes(beltPrefix) && url.endsWith(endpoint))
+  }
+
+  async function showBeltPreview() {
+    wrapper = mount(CameraDebugView)
+    await flushPromises()
+    await click('皮带相机')
+    await click('开始预览')
+  }
+
+  async function confirmBeltWrite() {
+    const dialog = document.body.querySelector('.belt-confirm-dialog')!
+    const confirm = Array.from(dialog.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === '确认写入',
+    )!
+    confirm.click()
+    await flushPromises()
+  }
+
+  it('等待旧频率预览关闭，再发现并显示两种传输类型，同时提供复制和桌面目录入口', async () => {
+    native.enabled = true
+    await showPreview()
+    let completeClose!: () => void
+    const normal = request.getMockImplementation()!
+    request.mockImplementation((url, options) => {
+      if (url.includes('/camera-debug/sessions/') && options.method === 'DELETE')
+        return new Promise<void>((resolve) => {
+          completeClose = resolve
+        }).then(() => normal(url, options))
+      return normal(url, options)
+    })
+
+    await click('皮带相机')
+    expect(completeClose).toBeTypeOf('function')
+    expect(beltRequests('/devices')).toHaveLength(0)
+    completeClose()
+    await flushPromises()
+    const devices = findSelect(wrapper, 'select[aria-label="皮带相机"]')
+    expect(devices.findAllComponents(ElOption).map((item) => item.props('label'))).toEqual([
+      'MV-CU013 · USB3 · 三号机',
+      'MV-CA013 · GigE · 未绑定',
+    ])
+    await click('复制序列号')
+    expect(clipboard).toHaveBeenCalledWith('MV-123')
+    await click('打开保存目录')
+    expect(native.invoke).toHaveBeenCalledWith('open_camera_debug_folder', { camera: 'belt' })
+  })
+
+  it.each(['starting', 'running', 'stopping', 'failed'] as const)(
+    '监测 %s 占用时不枚举皮带相机，停止后才刷新',
+    async (status) => {
+      runtime.value = { status, cleanup_failed: status === 'failed' } as Snapshot
+      wrapper = mount(CameraDebugView)
+      await flushPromises()
+      await click('皮带相机')
+      expect(beltRequests('/devices')).toHaveLength(0)
+      expect(getButton('刷新设备').attributes('disabled')).toBeDefined()
+      expect(getButton('开始预览').attributes('disabled')).toBeDefined()
+      expect(wrapper.text()).toContain('监测运行中，请先停止监测')
+      runtime.value = { status: 'stopped', cleanup_failed: false } as Snapshot
+      await flushPromises()
+      expect(beltRequests('/devices')).toHaveLength(1)
+      expect(getButton('开始预览').attributes('disabled')).toBeUndefined()
+    },
+  )
+
+  it('全幅默认自由取流并回显区域，采图不传裁剪范围，连拍时锁定现场设置', async () => {
+    await showBeltPreview()
+    expect(
+      JSON.parse(
+        String(
+          request.mock.calls.find(
+            ([url, options]) => url.includes(beltPrefix + '/sessions/') && options.method === 'PUT',
+          )![1].body,
+        ),
+      ),
+    ).toEqual({ serial: 'MV-123' })
+    expect(wrapper.text()).toContain('640×480')
+    expect(wrapper.text()).toContain('87.2 FPS')
+    expect(wrapper.text()).toContain('设备 88.3 FPS')
+    expect(wrapper.text()).toContain('3 / 1')
+    expect(wrapper.text()).toContain('126.4')
+    expect(wrapper.text()).toContain('5–90 FPS')
+    expect((wrapper.get('[aria-label="全幅目标帧率"]').element as HTMLInputElement).value).toBe('')
+    expect((wrapper.get('[aria-label="ROI 目标帧率"]').element as HTMLInputElement).value).toBe(
+      '160',
+    )
+    expect(wrapper.get('.frame-label').text()).toContain('[16, 12, 320, 96]')
+    expect(wrapper.get('.motion-band').attributes('style')).toContain('width: 50%')
+    expect(getButton('写入固定帧率').attributes('disabled')).toBeDefined()
+
+    await wrapper.get('[aria-label="全幅目标帧率"]').setValue('40.5')
+    await flushPromises()
+    expect(wrapper.text()).toContain('回读 40.5 FPS')
+    await click('恢复不限帧率')
+    expect(JSON.parse(String(beltRequests('/fps').at(-1)![1].body))).toEqual({ target_fps: null })
+    await click('单张截图')
+    expect(beltRequests('/snapshot')[0][1].body).toBeUndefined()
+    await click('复制保存目录')
+    expect(clipboard).toHaveBeenCalledWith(beltCatalog.directory)
+
+    await click('开始全幅连拍')
+    expect(getButton('ROI 实测').attributes('disabled')).toBeDefined()
+    expect(getButton('刷新设备').attributes('disabled')).toBeDefined()
+    expect(getButton('写入 ROI 与位移条带').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[aria-label="曝光 μs"]').attributes('disabled')).toBeDefined()
+    expect(JSON.parse(String(beltRequests('/burst').at(-1)![1].body))).toEqual({
+      roi: [16, 12, 320, 96],
+      motion_band: [20, 52],
+    })
+    await click('停止连拍')
+    expect(beltRequests('/burst').at(-1)![1].method).toBe('DELETE')
+    expect(getButton('ROI 实测').attributes('disabled')).toBeUndefined()
+  })
+
+  it('逐字输入数字时连续更新预览帧，回车或失焦只提交一次', async () => {
+    await showBeltPreview()
+
+    async function typeNumber(label: string, ...drafts: string[]) {
+      const field = wrapper.get<HTMLInputElement>(`input[aria-label="${label}"]`)
+      for (const draft of drafts) {
+        field.element.value = draft
+        await field.trigger('input')
+        const frameCount = beltRequests('/frame').length
+        await vi.advanceTimersByTimeAsync(160)
+        expect(beltRequests('/frame')).toHaveLength(frameCount + 2)
+        expect(field.element.value).toBe(draft)
+      }
+      return field
+    }
+
+    const fps = await typeNumber('全幅目标帧率', '4', '40', '40.5')
+    expect(beltRequests('/fps')).toHaveLength(0)
+    await fps.trigger('change')
+    await fps.trigger('blur')
+    expect(beltRequests('/fps')).toHaveLength(1)
+    expect(JSON.parse(String(beltRequests('/fps')[0][1].body))).toEqual({ target_fps: 40.5 })
+    expect(wrapper.text()).toContain('回读 40.5 FPS')
+
+    const exposure = await typeNumber('曝光 μs', '', '9', '95.5')
+    expect(beltRequests('/optics')).toHaveLength(0)
+    await exposure.trigger('keydown', { key: 'Enter' })
+    await exposure.trigger('blur')
+    expect(beltRequests('/optics')).toHaveLength(1)
+    expect(JSON.parse(String(beltRequests('/optics')[0][1].body))).toEqual({ exposure_us: 95.5 })
+
+    const offset = await typeNumber('ROI X', '', '5', '51')
+    expect(wrapper.get('.frame-label').text()).toContain('[16, 12, 320, 96]')
+    await offset.trigger('change')
+    await offset.trigger('blur')
+    expect(offset.element.value).toBe('48')
+    expect(wrapper.get('.frame-label').text()).toContain('[48, 12, 320, 96]')
+
+    const band = await typeNumber('位移条带下边', '', '5', '58')
+    await band.trigger('blur')
+    expect(band.element.value).toBe('58')
+
+    const roiFps = await typeNumber('ROI 目标帧率', '', '1', '15', '155.25')
+    await roiFps.trigger('change')
+    expect(beltRequests('/fps')).toHaveLength(1)
+    await typeNumber('全幅目标帧率', '59')
+    await click('ROI 实测')
+    expect(JSON.parse(String(beltRequests('/mode')[0][1].body))).toEqual({
+      mode: 'roi',
+      roi: [48, 12, 320, 96],
+      motion_band: [20, 58],
+      target_fps: 155.25,
+    })
+    expect(wrapper.get<HTMLInputElement>('[aria-label="ROI 实测帧率"]').element.value).toBe(
+      '155.25',
+    )
+  })
+
+  it('选框对齐硬件步进、映射绝对条带，实测帧率确认后可同步写入新 ROI', async () => {
+    await showBeltPreview()
+    const canvas = wrapper.get('[aria-label="皮带相机预览，拖动框选 ROI"]')
+    vi.spyOn(canvas.element, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 640,
+      height: 480,
+    } as DOMRect)
+    await canvas.trigger('pointerdown', { button: 0, clientX: 19, clientY: 21 })
+    await canvas.trigger('pointerup', { clientX: 334, clientY: 81 })
+    expect(wrapper.get('.frame-label').text()).toContain('[16, 20, 320, 64]')
+    const bottomEdge = wrapper.get('.motion-edge:not(.is-top)')
+    await bottomEdge.trigger('pointerdown', { button: 0, clientY: 52 })
+    await bottomEdge.trigger('pointerup', { clientY: 80 })
+    await wrapper.get('[aria-label="位移条带上边"]').setValue('30')
+    expect((wrapper.get('[aria-label="位移条带下边"]').element as HTMLInputElement).value).toBe(
+      '80',
+    )
+    await wrapper.get('[aria-label="ROI 目标帧率"]').setValue('151.2')
+    await click('ROI 实测')
+    expect(JSON.parse(String(beltRequests('/mode')[0][1].body))).toEqual({
+      mode: 'roi',
+      roi: [16, 20, 320, 64],
+      motion_band: [30, 80],
+      target_fps: 151.2,
+    })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(wrapper.get('.frame-label').text()).toBe('320×64 · 硬件 ROI')
+    expect(wrapper.get('.motion-band').attributes('style')).toContain('top: 15.625%')
+    expect(wrapper.get('.motion-band').attributes('style')).toContain('width: 100%')
+    expect(wrapper.get('[aria-label="位移条带上边"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('回读 151.2 FPS')
+
+    await click('写入固定帧率')
+    const dialog = document.body.querySelector('.belt-confirm-dialog')!
+    expect(dialog.textContent).toContain('当前硬件 ROI 与机台配置不同')
+    expect(dialog.textContent).toContain('[16, 12, 320, 96]')
+    expect(dialog.textContent).toContain('[16, 20, 320, 64]')
+    expect(dialog.textContent).toContain('[30, 80]')
+    await confirmBeltWrite()
+    expect(JSON.parse(String(beltRequests('/machine-fps')[0][1].body))).toEqual({
+      roi: [16, 20, 320, 64],
+      motion_band: [30, 80],
+      sync_roi: true,
+    })
+    expect(wrapper.get('.frame-label').text()).toContain('硬件 ROI')
+    expect(beltRequests('/mode')).toHaveLength(1)
+
+    await click('全幅调区')
+    await vi.advanceTimersByTimeAsync(100)
+    expect(wrapper.get('.frame-label').text()).toContain('[16, 20, 320, 64]')
+    expect((wrapper.get('[aria-label="位移条带上边"]').element as HTMLInputElement).value).toBe(
+      '30',
+    )
+    expect((wrapper.get('[aria-label="全幅目标帧率"]').element as HTMLInputElement).value).toBe('')
+    expect(getButton('写入固定帧率').attributes('disabled')).toBeDefined()
+  })
+
+  it('拒绝未确认帧率写入，模式切换停流时的暂时错误不会关闭预览', async () => {
+    await showBeltPreview()
+    const normal = request.getMockImplementation()!
+    let finishMode!: () => void
+    let changing = false
+    request.mockImplementation((url, options) => {
+      if (url.includes(beltPrefix) && url.endsWith('/mode')) {
+        changing = true
+        return new Promise<void>((resolve) => {
+          finishMode = resolve
+        }).then(async () => {
+          changing = false
+          await normal(url, options)
+          beltState.readback_fps = 159.8
+          return respond(beltState)
+        })
+      }
+      if (changing && url.endsWith('/frame'))
+        return Promise.resolve(
+          new Response(JSON.stringify({ message: '等待相机首帧' }), { status: 409 }),
+        )
+      return normal(url, options)
+    })
+    await click('ROI 实测')
+    await vi.advanceTimersByTimeAsync(100)
+    expect(getButton('关闭预览').exists()).toBe(true)
+    finishMode()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(100)
+    expect(wrapper.get('.frame-label').text()).toContain('硬件 ROI')
+    expect(getButton('写入固定帧率').attributes('disabled')).toBeDefined()
+    expect(
+      request.mock.calls.filter(
+        ([url, options]) => url.includes(beltPrefix + '/sessions') && options.method === 'DELETE',
+      ),
+    ).toHaveLength(0)
+  })
+
+  it('切换帧率后读回回退失败，从下一张预览帧撤销写入资格并显示警告', async () => {
+    await showBeltPreview()
+    await click('ROI 实测')
+    await vi.advanceTimersByTimeAsync(80)
+    expect(wrapper.text()).toContain('回读 160 FPS')
+    expect(getButton('写入固定帧率').attributes('disabled')).toBeUndefined()
+
+    const normal = request.getMockImplementation()!
+    request.mockImplementation((url, options) => {
+      if (url.includes(beltPrefix) && url.endsWith('/fps')) {
+        beltState.readback_fps = null
+        beltState.fps_range = null
+        beltState.warnings = ['设备未确认原帧率，请重新设置。']
+        return Promise.resolve(
+          new Response(JSON.stringify({ message: '设置设备帧率失败' }), { status: 409 }),
+        )
+      }
+      return normal(url, options)
+    })
+    const input = wrapper.get<HTMLInputElement>('input[aria-label="ROI 实测帧率"]')
+    await input.setValue('175')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(80)
+
+    expect(wrapper.text()).toContain('设备未确认原帧率')
+    expect(wrapper.text()).toContain('回读 —')
+    expect(wrapper.text()).toContain('范围未读取')
+    expect(input.element.value).toBe('160')
+    expect(getButton('写入固定帧率').attributes('disabled')).toBeDefined()
+    expect(getButton('关闭预览').exists()).toBe(true)
+  })
+
+  it('旧 ROI 超出范围时只告警，重新框选后比较原值并合并写入', async () => {
+    beltCatalog.devices[0].roi = [600, 440, 320, 96]
+    beltCatalog.devices[0].motion_band = [441, 475]
+    beltState.roi = beltState.motion_band = null
+    beltState.saved_roi_warning = '已保存的皮带 ROI 或位移条带不可用，请重新框选'
+    beltState.warnings = ['Line1 设置失败。此项拒绝会阻止正式监测连接。']
+    await showBeltPreview()
+    expect(wrapper.get('.frame-label').text()).toBe('640×480 · 全幅')
+    expect(wrapper.text()).toContain('已保存的皮带 ROI 或位移条带不可用')
+    expect(wrapper.text()).toContain('此项拒绝会阻止正式监测连接')
+    expect(getButton('ROI 实测').attributes('disabled')).toBeDefined()
+    expect(beltRequests('/machine-roi')).toHaveLength(0)
+
+    await wrapper.get('[aria-label="ROI 高"]').setValue('17')
+    expect(wrapper.get('.frame-label').text()).toContain('[0, 0, 640, 32]')
+    await click('写入 ROI 与位移条带')
+    const dialog = document.body.querySelector('.belt-confirm-dialog')!
+    expect(dialog.textContent).toContain('[600, 440, 320, 96]')
+    expect(dialog.textContent).toContain('[441, 475]')
+    expect(dialog.textContent).toContain('[0, 0, 640, 32]')
+    await confirmBeltWrite()
+    expect(JSON.parse(String(beltRequests('/machine-roi')[0][1].body))).toEqual({
+      roi: [0, 0, 640, 32],
+      motion_band: [0, 32],
+    })
+    expect(wrapper.text()).not.toContain('已保存的皮带 ROI 或位移条带不可用')
+    expect(wrapper.text()).toContain('此项拒绝会阻止正式监测连接')
+  })
+
+  it('临时试调显示设备数值范围，恢复系统配置保持预览和选区', async () => {
+    await showBeltPreview()
+    expect(wrapper.text()).toContain('10–4000 μs')
+    expect(wrapper.text()).toContain('0–12 dB')
+    await wrapper.get('[aria-label="曝光 μs"]').setValue('120')
+    await flushPromises()
+    await wrapper.get('[aria-label="增益 dB"]').setValue('4.5')
+    await flushPromises()
+    await click('复制数值')
+    expect(clipboard).toHaveBeenCalledWith('曝光 120 μs\n增益 4.5 dB\n频闪 开')
+    await click('恢复系统配置')
+    expect(beltRequests('/optics').map(([, options]) => JSON.parse(String(options.body)))).toEqual([
+      { exposure_us: 120 },
+      { gain_db: 4.5 },
+      { restore: true },
+    ])
+    expect((wrapper.get('[aria-label="曝光 μs"]').element as HTMLInputElement).value).toBe('80')
+    expect(wrapper.get('.frame-label').text()).toContain('[16, 12, 320, 96]')
+  })
+
+  it('刷新页面补交皮带预览关闭，离开页面时带认证释放连拍会话', async () => {
+    const previous = crypto.randomUUID()
+    sessionStorage.setItem('beltvision.camera-debug.belt-owner', previous)
+    await showBeltPreview()
+    const [release, catalogRequest] = request.mock.calls
+    expect(release[0]).toContain(beltPrefix + '/sessions/' + previous)
+    expect(release[1].method).toBe('DELETE')
+    expect(catalogRequest[0]).toContain('/camera-debug/devices')
+    await click('开始全幅连拍')
+    window.dispatchEvent(new Event('pagehide'))
+    await nextTick()
+    const [url, options] = request.mock.calls.at(-1)!
+    expect(url).toContain(beltPrefix + '/sessions/')
+    expect(url).not.toContain(previous)
+    expect(options).toMatchObject({
+      method: 'DELETE',
+      keepalive: true,
+      headers: { Authorization: 'Bearer only-in-headers' },
+    })
+    expect(getButton('开始预览').exists()).toBe(true)
+    expect(bitmap.close).toHaveBeenCalled()
   })
 })

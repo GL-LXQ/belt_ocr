@@ -14,8 +14,9 @@ from src.logging_config import summarize_log_reason
 from src.async_utils import run_blocking_operation
 from src.config_util import load_config
 from src.database import Database
+from src.debug.belt_camera import BeltCameraDebug
 from src.debug.frequency_camera import FrequencyCameraDebug
-from src.exceptions import HardwareOwnershipError, OcrAbortedError, OcrProcessError
+from src.exceptions import ConflictError, HardwareOwnershipError, OcrAbortedError, OcrProcessError
 from src.runtime.hardware_lock import HardwareOwnershipLock
 from src.runtime.system_runtime import SystemRuntime
 from src.result import Result
@@ -56,6 +57,7 @@ class RuntimeHost:
         max_clients: int = 16,
         queue_capacity: int = 8,
         gpu_memory_monitor: GpuMemoryPeakMonitor | None = None,
+        belt_camera_debug: BeltCameraDebug | None = None,
     ) -> None:
         """保存启动依赖并建立命令锁和客户端容量限制。
 
@@ -67,6 +69,7 @@ class RuntimeHost:
             max_clients: 同时连接的 SSE 客户端上限。
             queue_capacity: 每个客户端最多等待发送的完整快照数。
             gpu_memory_monitor: 共享的 GPU 显存峰值监控对象。
+            belt_camera_debug: 可注入的皮带调试会话管理器。
 
         Returns:
             None  # 监测尚未启动，未连接现场硬件
@@ -76,6 +79,9 @@ class RuntimeHost:
 
         # 为本次运行准备相机调试页的预览管理器。
         self.camera_debug = FrequencyCameraDebug(self.configuration_directory)
+        self.belt_camera_debug = belt_camera_debug or BeltCameraDebug(
+            self.configuration_directory, configuration_loader=configuration_loader,
+        )
 
         # 记住启动正式监测时要使用的函数和显存监控器。
         self.machine_reader = machine_reader
@@ -321,6 +327,13 @@ class RuntimeHost:
             inflight_count=0,
         ) for row in rows]
 
+    async def close_camera_previews(self) -> None:
+        """在命令锁内结束活动预览，等连拍写完并释放设备。"""
+        if self.camera_debug.preview is not None:
+            await run_blocking_operation(self.camera_debug.close_preview)
+        if self.belt_camera_debug.preview is not None:
+            await run_blocking_operation(self.belt_camera_debug.close_preview)
+
     async def start(self) -> Result:
         """开始正式监测。
 
@@ -333,8 +346,12 @@ class RuntimeHost:
         # 等手头的设备操作结束后，再检查能否启动。
         async with self.command_lock:
             # 接管调试设备时可能收到应用退出请求，等待后再确认能否开始。
-            if not self.closing and not self.is_active and self.camera_debug.preview is not None:
-                await run_blocking_operation(self.camera_debug.close_preview)
+            if not self.closing and not self.is_active:
+                await self.close_camera_previews()
+                try:
+                    self.belt_camera_debug.check_cleanup()
+                except ConflictError as error:
+                    return Result.error(str(error), self.snapshot())
 
             if self.closing or self.status == "stopping" or self.cleanup_failed:
                 return Result.error(
@@ -421,8 +438,13 @@ class RuntimeHost:
                 )
 
             # 保存机台或系统配置前，等本程序的调试预览关闭。
-            if self.camera_debug.preview is not None:
-                await run_blocking_operation(self.camera_debug.close_preview)
+            await self.close_camera_previews()
+            try:
+                self.belt_camera_debug.check_cleanup()
+            except ConflictError as error:
+                return Result.error(str(error))
+            if self.closing:
+                return Result.error("服务正在退出，未保存配置。")
 
             # 请求断开也要等写入结束后才释放命令锁。
             result = await run_blocking_operation(self.perform_locked_mutation, operation)
@@ -1026,8 +1048,7 @@ class RuntimeHost:
 
         # 等调试页完成正在进行的拍摄。
         async with self.command_lock:
-            if self.camera_debug.preview is not None:
-                await run_blocking_operation(self.camera_debug.close_preview)
+            await self.close_camera_previews()
 
         # 通知正式监测停止。
         await self.stop()

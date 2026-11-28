@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { Grid, VideoCamera, WarningFilled } from '@element-plus/icons-vue'
+import type { MotionBand } from '../lib/beltCameraDebug'
 import type { BurstState, CameraRegion, CameraSize } from '../lib/cameraDebug'
 
 const props = defineProps<{
@@ -12,16 +13,26 @@ const props = defineProps<{
   fps: number | null
   burst: BurstState | null
   monitoring: boolean
+  belt?: boolean
+  hardwareRoi?: boolean
+  motionBand?: MotionBand | null
 }>()
 const emit = defineEmits<{
-  select: [CameraRegion | null]
+  select: [CameraRegion | null, (MotionBand | null)?]
+  'update:motion-edge': [0 | 1, number]
   'update:grid': [boolean]
 }>()
 
 const canvas = ref<HTMLCanvasElement>()
 
 // 记住按下鼠标前的选框，拖动太小时可以还原。
-let drag: { start: CameraSize; original: CameraRegion | null; changed: boolean } | null = null
+let drag: {
+  start: CameraSize
+  original: CameraRegion | null
+  band: MotionBand | null | undefined
+  changed: boolean
+} | null = null
+let motionEdge: 0 | 1 | null = null
 
 // 按实际帧宽高比维持取景框比例，缩放时紧贴画布四边。
 const frameStyle = computed(() => ({
@@ -37,6 +48,18 @@ const regionStyle = computed(() => {
     top: `${(100 * top) / props.size[1]}%`,
     width: `${(100 * width) / props.size[0]}%`,
     height: `${(100 * height) / props.size[1]}%`,
+  }
+})
+
+const bandStyle = computed(() => {
+  if (!props.motionBand) return {}
+  const [top, bottom] = props.motionBand
+  const [left, , width] = props.roi ?? [0, 0, props.size[0]]
+  return {
+    left: `${(100 * left) / props.size[0]}%`,
+    top: `${(100 * top) / props.size[1]}%`,
+    width: `${(100 * width) / props.size[0]}%`,
+    height: `${(100 * (bottom - top)) / props.size[1]}%`,
   }
 })
 
@@ -96,7 +119,7 @@ function getPoint(event: PointerEvent): CameraSize {
 function startSelection(event: PointerEvent) {
   if (event.button !== 0 || props.locked || !props.image) return
   event.preventDefault()
-  drag = { start: getPoint(event), original: props.roi, changed: false }
+  drag = { start: getPoint(event), original: props.roi, band: props.motionBand, changed: false }
 
   // 鼠标移出画布后，画布仍能收到松开按键的通知。
   canvas.value?.setPointerCapture?.(event.pointerId)
@@ -121,20 +144,39 @@ function updateSelection(event: PointerEvent) {
 
   // 任一边不足四个原图像素时保留原选框。
   if (width < 4 || height < 4) {
-    if (drag.changed) emit('select', drag.original)
+    if (drag.changed) emit('select', drag.original, drag.band)
     drag.changed = false
     return
   }
 
   // 用两点中较小的坐标作左上角，反向拖动也能画框。
   drag.changed = true
-  emit('select', [Math.min(startX, endX), Math.min(startY, endY), width, height])
+  emit('select', [Math.min(startX, endX), Math.min(startY, endY), width, height], drag.band)
 }
 
 /** 用松开鼠标时的位置定下选框。 */
 function finishSelection(event: PointerEvent) {
   updateSelection(event)
   drag = null
+}
+
+/** 捕获条带边缘的指针，移动时用原图行号更新对应边界。 */
+function startBandDrag(event: PointerEvent, edge: 0 | 1) {
+  if (event.button !== 0 || props.locked) return
+  event.preventDefault()
+  motionEdge = edge
+  const handle = event.currentTarget as HTMLElement
+  handle.setPointerCapture?.(event.pointerId)
+}
+
+function updateBandDrag(event: PointerEvent) {
+  if (motionEdge !== null && !props.locked)
+    emit('update:motion-edge', motionEdge, getPoint(event)[1])
+}
+
+function finishBandDrag(event: PointerEvent) {
+  updateBandDrag(event)
+  motionEdge = null
 }
 </script>
 
@@ -165,7 +207,13 @@ function finishSelection(event: PointerEvent) {
       <div class="canvas-frame" :class="{ 'is-idle': !image }" :style="frameStyle">
         <canvas
           ref="canvas"
-          aria-label="频率相机预览，拖动框选 ROI"
+          :aria-label="
+            belt
+              ? hardwareRoi
+                ? '皮带相机硬件 ROI 预览'
+                : '皮带相机预览，拖动框选 ROI'
+              : '频率相机预览，拖动框选 ROI'
+          "
           :width="size[0]"
           :height="size[1]"
           @pointerdown="startSelection"
@@ -182,6 +230,19 @@ function finishSelection(event: PointerEvent) {
           <span class="region-corner tr" aria-hidden="true" />
           <span class="region-corner bl" aria-hidden="true" />
           <span class="region-corner br" aria-hidden="true" />
+        </div>
+        <div v-if="motionBand && image" class="motion-band" :style="bandStyle" aria-hidden="true">
+          <span
+            v-for="edge in [0, 1] as const"
+            :key="edge"
+            class="motion-edge"
+            :class="{ 'is-top': edge === 0, 'is-editable': !locked && !hardwareRoi }"
+            @pointerdown="startBandDrag($event, edge)"
+            @pointermove="updateBandDrag"
+            @pointerup="finishBandDrag"
+            @pointercancel="motionEdge = null"
+            @lostpointercapture="motionEdge = null"
+          />
         </div>
       </div>
 
@@ -200,7 +261,8 @@ function finishSelection(event: PointerEvent) {
 
     <footer v-if="image" class="viewport-footer">
       <span class="frame-label tnum">
-        {{ size.join('×') }} · {{ roi ? 'ROI 区域 [' + roi.join(', ') + ']' : '全幅' }}
+        {{ size.join('×') }} ·
+        {{ roi ? 'ROI 区域 [' + roi.join(', ') + ']' : hardwareRoi ? '硬件 ROI' : '全幅' }}
       </span>
     </footer>
   </section>
@@ -366,9 +428,32 @@ function finishSelection(event: PointerEvent) {
 
 /* 让鼠标穿过辅助标记，落在下面可以拖选的画布上。 */
 .reference-grid,
-.region-box {
+.region-box,
+.motion-band {
   position: absolute;
   pointer-events: none;
+}
+
+.motion-band {
+  border-block: 1px solid #f9c467;
+  background: rgb(249 196 103 / 17%);
+  box-sizing: border-box;
+}
+
+.motion-edge {
+  position: absolute;
+  inset: auto 0 -5px;
+  height: 10px;
+}
+
+.motion-edge.is-top {
+  inset: -5px 0 auto;
+}
+
+.motion-edge.is-editable {
+  pointer-events: auto;
+  cursor: ns-resize;
+  touch-action: none;
 }
 
 .reference-grid {
