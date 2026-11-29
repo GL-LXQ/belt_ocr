@@ -1,5 +1,4 @@
 import * as THREE from 'three'
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { createWorkshopScene } from './workshop/workshopScene.js'
 import { tourDurationMs, type OverviewScope, type OverviewSlotMachine } from './overview'
 
@@ -13,9 +12,9 @@ const TOUR_DWELL_SECONDS = tourDurationMs / 1000
 
 // 三台工位特写略作角度和高度区分，避免巡屏时沿横轴机械平移。
 const FOCUS_SHOTS = [
-  { offsetX: -0.25, height: 3.02, distZ: 6.95, lookOffsetX: 0.08, driftDir: 1 },
-  { offsetX: 0.45, height: 3.22, distZ: 6.85, lookOffsetX: 0.14, driftDir: -1 },
-  { offsetX: 0.78, height: 2.98, distZ: 6.95, lookOffsetX: 0.16, driftDir: -1 },
+  { offsetX: -0.25, height: 3.16, distZ: 7.45, lookOffsetX: 0.08, driftDir: 1 },
+  { offsetX: 0.45, height: 3.36, distZ: 7.35, lookOffsetX: 0.14, driftDir: -1 },
+  { offsetX: 0.78, height: 3.12, distZ: 7.45, lookOffsetX: 0.16, driftDir: -1 },
 ] as const
 
 export interface StationAnchor {
@@ -32,7 +31,6 @@ export interface StationProjection {
 }
 export interface OverviewTwinCallbacks {
   onSelectMachine(slot: OverviewScope): void
-  onManualCamera(): void
   onFrameOverlay(anchors: StationProjection[]): void
   onPerformance(calls: number, fps: number): void
 }
@@ -75,18 +73,13 @@ export function createOverviewTwinEngine(
   container.appendChild(renderer.domElement)
   const workshop = createWorkshopScene(renderer, slots)
   const camera = new THREE.PerspectiveCamera(45, 1, 0.2, 130)
-  const controls = new OrbitControls(camera, renderer.domElement)
-  controls.enableDamping = true
-  controls.dampingFactor = 0.06
-  controls.maxPolarAngle = Math.PI * 0.49
-  controls.minDistance = 2.6
-  controls.maxDistance = 42
+  const lookTarget = new THREE.Vector3()
   let width = 1,
     height = 1
   let selected: OverviewScope = null
-  let preset: CameraPreset | 'focus' | 'manual' = 'overview'
+  let preset: CameraPreset | 'focus' = 'overview'
   let touring = false
-  let quality: RenderQuality = 'low'
+  let quality: RenderQuality = 'high'
   let limit: FrameLimit = 60
   let labels = true
   let paused = true
@@ -114,9 +107,9 @@ export function createOverviewTwinEngine(
     if (preset === 'focus' && selected !== null) {
       const zone = workshop.zones[selected - 1]
       const shot = FOCUS_SHOTS[selected - 1]
-      // 为顶部三卡预留画幅，特写仍能同时看见相机冠部与机座。
+      // 为顶部三卡与头顶身份牌预留画幅，特写仍能同时看见胶囊牌、相机冠部与机座。
       outPos.set(zone.x + shot.offsetX, shot.height, zone.z + shot.distZ)
-      outLook.set(zone.x + shot.lookOffsetX, 2.3, zone.z)
+      outLook.set(zone.x + shot.lookOffsetX, 2.55, zone.z)
       if (!touring) return
       const phase = (driftSeconds / TOUR_DWELL_SECONDS) * Math.PI
       const sweep = -Math.cos(phase)
@@ -136,11 +129,12 @@ export function createOverviewTwinEngine(
       outPos.set(2.3, 4.9, 0.6)
       outLook.set(-2.6, 2.8, -8.2)
     } else {
-      // 全景采用紧致微俯视视角（约 13° 俯角），按当前画幅宽高比精确推算距机台距离，三机饱满居中且完整展示后景货架层次。
+      // 全景采用紧致微俯视视角（约 13° 俯角），按当前画幅宽高比同步推算距机台距离与视线高度，三机饱满压底且完整展示后景货架层次。
       const aspect = Math.max(1.0, width / height)
       const pitch = 0.225
       const dist = 7.18 / (aspect * Math.tan(Math.PI / 8)) + 0.44
-      outLook.set(0.02, 2.62, 3.65)
+      const lookY = Math.max(2.6, 0.388 * dist - 1.06)
+      outLook.set(0.02, lookY, 3.65)
       outPos.set(
         outLook.x + 0.08,
         outLook.y + dist * Math.sin(pitch),
@@ -162,11 +156,11 @@ export function createOverviewTwinEngine(
   }
 
   function composeCamera(instant = false) {
-    if (preset === 'manual' || preset === 'agv') return
+    if (preset === 'agv') return
     shotTime = 0
     computeShotPose(destination, look, 0)
     start.copy(camera.position)
-    startLook.copy(controls.target)
+    startLook.copy(lookTarget)
     const lateralSpan = Math.abs(destination.x - start.x)
     flightDuration = touring ? TOUR_FLIGHT_SECONDS : MANUAL_FLIGHT_SECONDS
     flightArcZ = touring ? Math.min(2.1, lateralSpan * 0.3) : Math.min(0.75, lateralSpan * 0.12)
@@ -174,8 +168,9 @@ export function createOverviewTwinEngine(
     flight = instant ? 1 : 0
     if (instant) {
       camera.position.copy(destination)
-      controls.target.copy(look)
-      controls.update()
+      lookTarget.copy(look)
+      camera.lookAt(lookTarget)
+      camera.updateMatrixWorld()
     }
   }
 
@@ -253,8 +248,8 @@ export function createOverviewTwinEngine(
       look.set(pose.x, 1.05 + pose.forkY * 0.35, pose.z)
       const mix = 1 - Math.exp(-dt * 4.2)
       camera.position.lerp(destination, mix)
-      controls.target.lerp(look, mix)
-    } else if (preset !== 'manual') {
+      lookTarget.lerp(look, mix)
+    } else {
       if (touring) {
         shotTime += dt
         computeShotPose(destination, look, shotTime)
@@ -268,16 +263,17 @@ export function createOverviewTwinEngine(
             : 1 - (-2 * flight + 2) ** 3 / 2
           : 1 - (1 - flight) ** 3
         camera.position.lerpVectors(start, destination, mix)
-        controls.target.lerpVectors(startLook, look, mix)
+        lookTarget.lerpVectors(startLook, look, mix)
         const arc = Math.sin(Math.PI * mix)
         camera.position.z += flightArcZ * arc
         camera.position.y += flightArcY * arc
       } else if (touring) {
         camera.position.copy(destination)
-        controls.target.copy(look)
+        lookTarget.copy(look)
       }
     }
-    controls.update()
+    camera.lookAt(lookTarget)
+    camera.updateMatrixWorld()
     renderer.render(workshop.scene, camera)
     if (labels) {
       anchors.forEach((pair, i) => {
@@ -316,15 +312,8 @@ export function createOverviewTwinEngine(
     const target = hit ? Number(hit.object.userData.machineIndex) + 1 : null
     callbacks.onSelectMachine(target === selected ? null : target)
   }
-  function manualCamera() {
-    touring = false
-    preset = 'manual'
-    flight = 1
-    callbacks.onManualCamera()
-  }
   renderer.domElement.addEventListener('pointerdown', pointerDown)
   renderer.domElement.addEventListener('pointerup', pointerUp)
-  controls.addEventListener('start', manualCamera)
   resize()
 
   function pause() {
@@ -360,7 +349,7 @@ export function createOverviewTwinEngine(
         // 过场中途停巡时从当前位置柔和收尾至静态构图，避免切曲线引起跳帧。
         computeShotPose(destination, look, 0)
         start.copy(camera.position)
-        startLook.copy(controls.target)
+        startLook.copy(lookTarget)
         flight = 0
         flightDuration = MANUAL_FLIGHT_SECONDS
         flightArcZ = 0
@@ -374,7 +363,6 @@ export function createOverviewTwinEngine(
     setQuality(value) {
       if (value === quality) return
       quality = value
-      limit = quality === 'low' ? 60 : 0
       const shadow = workshop.sun.shadow
       shadow.map?.dispose()
       shadow.map = null
@@ -400,8 +388,6 @@ export function createOverviewTwinEngine(
       pause()
       renderer.domElement.removeEventListener('pointerdown', pointerDown)
       renderer.domElement.removeEventListener('pointerup', pointerUp)
-      controls.removeEventListener('start', manualCamera)
-      controls.dispose()
       workshop.dispose()
       renderer.dispose()
       renderer.domElement.remove()

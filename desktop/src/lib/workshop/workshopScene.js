@@ -18,7 +18,7 @@ export function createWorkshopScene(renderer, slots) {
   sun.castShadow = true
   Object.assign(sun.shadow.camera, { near: 4, far: 62, left: -13, right: 13, top: 11, bottom: -14 })
   sun.shadow.camera.updateProjectionMatrix()
-  sun.shadow.mapSize.set(1024, 1024)
+  sun.shadow.mapSize.set(2048, 2048)
   sun.shadow.bias = -0.00035
   sun.shadow.normalBias = 0.022
   const rim = new THREE.DirectionalLight('#e8f1fa', 0.6)

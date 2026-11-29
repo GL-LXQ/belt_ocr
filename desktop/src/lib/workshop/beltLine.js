@@ -6,7 +6,7 @@ import { createBeltMachine } from './beltMachine.js'
 
 export function createBeltMachineLine(THREE, backdrop, slots) {
   const mergeFn = BufferGeometryUtils.mergeGeometries
-  let capacity = 10
+  let capacity = 3
   const materials = createMachineMaterials()
   const machineScale = backdrop.machineScale
   const islandH = backdrop.islandHeight

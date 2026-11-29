@@ -41,11 +41,11 @@ const paused = ref(true),
 const showCharts = ref(true),
   showControls = ref(false),
   showLabels = ref(true)
-const quality = ref<RenderQuality>('low'),
+const quality = ref<RenderQuality>('high'),
   frameLimit = ref<FrameLimit>(60),
-  capacity = ref(10),
+  capacity = ref(3),
   agvPaused = ref(false)
-const camera = ref<CameraPreset | 'focus' | 'manual'>('overview')
+const camera = ref<CameraPreset | 'focus'>('overview')
 const cameraOptions: { key: CameraPreset; name: string }[] = [
   { key: 'overview', name: '全景' },
   { key: 'machines', name: '机台' },
@@ -95,6 +95,7 @@ function stage(slot: OverviewSlotMachine) {
 watch(
   slots,
   (value) => {
+    if (!touring.value && focus.value !== null && !value[focus.value - 1]?.configured) select(null)
     if (!paused.value) engine?.syncSlots(value)
   },
   { flush: 'sync' },
@@ -106,6 +107,7 @@ function select(index: OverviewScope) {
   engine?.setSelectedMachine(index)
 }
 function choose(index: OverviewScope) {
+  if (index !== null && !slots.value[index - 1]?.configured) return
   if (touring.value) {
     touring.value = false
     engine?.setTouring(false)
@@ -143,7 +145,6 @@ function setPreset(preset: CameraPreset) {
 }
 function setQuality(value: RenderQuality) {
   quality.value = value
-  frameLimit.value = value === 'low' ? 60 : 0
   engine?.setQuality(value)
 }
 watch(frameLimit, (value) => engine?.setFrameLimit(value))
@@ -203,10 +204,6 @@ function contextLost(event: Event) {
 onMounted(() => {
   engine = createOverviewTwinEngine(container.value!, slots.value, {
     onSelectMachine: choose,
-    onManualCamera() {
-      touring.value = false
-      camera.value = 'manual'
-    },
     onFrameOverlay(anchors) {
       const now = performance.now()
       anchors.forEach((pair, i) => labels.get(i + 1)?.project(pair, now))
@@ -274,6 +271,7 @@ onBeforeUnmount(() => {
         :slots="slots"
         :focus="focus"
         :paused="paused"
+        :war-room="warRoom"
         @select-machine="choose"
         @period="period = $event"
         @review="openHistory(null, true)"
@@ -399,11 +397,16 @@ onBeforeUnmount(() => {
   font-family: var(--el-font-family);
 }
 .overview-stage.is-war-room {
+  --cards-height: clamp(256px, 29vh, 380px);
   position: fixed;
   inset: 0;
   width: 100vw;
   height: 100dvh;
   z-index: 3000;
+}
+.overview-stage.is-war-room .upper-deck-layer {
+  max-width: none;
+  padding: clamp(10px, 1.4vh, 18px) clamp(16px, 1.8vw, 32px) 0;
 }
 .overview-stage.charts-hidden {
   --cards-height: 0px;

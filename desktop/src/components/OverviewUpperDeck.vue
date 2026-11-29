@@ -29,6 +29,7 @@ const props = defineProps<{
   slots: OverviewSlotMachine[]
   focus: OverviewScope
   paused: boolean
+  warRoom?: boolean
 }>()
 const emit = defineEmits<{
   selectMachine: [slot: OverviewScope]
@@ -124,12 +125,14 @@ function scheduleDraw() {
       labels.value,
       props.summary?.current_index ?? 0,
       trendHover,
+      Boolean(props.warRoom),
     )
     drawComparisonChart(
       compare.value!,
       comparison.value.series,
       comparison.value.labels,
       compareHover,
+      Boolean(props.warRoom),
     )
   })
 }
@@ -137,7 +140,14 @@ watch([() => props.summary?.current_buckets[0], () => props.period, () => props.
   trendHover.index = compareHover.index = null
 })
 watch(
-  [() => props.summary, comparison, trendHover, compareHover, () => props.paused],
+  [
+    () => props.summary,
+    comparison,
+    trendHover,
+    compareHover,
+    () => props.paused,
+    () => props.warRoom,
+  ],
   scheduleDraw,
   { flush: 'post' },
 )
@@ -153,7 +163,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="deck" class="overview-deck">
+  <div ref="deck" :class="['overview-deck', { 'is-war-room': warRoom }]">
     <article class="hud-card is-left">
       <header class="card-head">
         <h2>产能与机台分布</h2>
@@ -221,10 +231,14 @@ onBeforeUnmount(() => {
           :data-machine-bar="slot.slotIndex"
           :data-focus="slot.slotIndex"
           :data-slot-state="slot.slotState"
+          :disabled="!slot.configured"
           :aria-pressed="focus === slot.slotIndex"
           :style="{ '--series': slot.color }"
           :title="slot.name + ' · ' + slotStateLabels[slot.slotState]"
-          @click="emit('selectMachine', focus === slot.slotIndex ? null : slot.slotIndex)"
+          @click="
+            slot.configured &&
+            emit('selectMachine', focus === slot.slotIndex ? null : slot.slotIndex)
+          "
         >
           <span class="machine-name"><i class="state-dot" />{{ slot.name }}</span>
           <span class="bar-track"
@@ -344,7 +358,7 @@ onBeforeUnmount(() => {
 }
 .hud-card {
   min-width: 0;
-  height: clamp(204px, 23vh, 246px);
+  height: var(--cards-height, clamp(204px, 23vh, 246px));
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -527,9 +541,13 @@ onBeforeUnmount(() => {
   font-size: 11px;
   line-height: 1.2;
 }
-.machine-bars button:hover,
+.machine-bars button:not(:disabled):hover,
 .machine-bars button[aria-pressed='true'] {
   background: #ffffff26;
+}
+.machine-bars button:disabled {
+  cursor: default;
+  opacity: 0.72;
 }
 .machine-name {
   font-weight: 650;
@@ -641,29 +659,91 @@ onBeforeUnmount(() => {
   min-width: 0;
   flex: 1;
 }
+.overview-deck.is-war-room {
+  gap: clamp(12px, 1.25vw, 22px);
+}
+.overview-deck.is-war-room .hud-card {
+  height: var(--cards-height);
+  padding: clamp(14px, 1.5vh, 20px) clamp(14px, 1.3vw, 24px);
+  gap: 8px;
+  border-radius: 20px;
+}
+.overview-deck.is-war-room .card-head h2 {
+  font-size: clamp(15px, 1.15vw, 20px);
+}
+.overview-deck.is-war-room .card-head h2:before {
+  height: 16px;
+}
+.overview-deck.is-war-room .period-switch button {
+  padding: 3px 10px;
+  font-size: 12.5px;
+  line-height: 18px;
+}
+.overview-deck.is-war-room .scope-return {
+  font-size: 12px;
+}
+.overview-deck.is-war-room .output strong {
+  font-size: clamp(34px, 2.9vw, 54px);
+}
+.overview-deck.is-war-room .output small,
+.overview-deck.is-war-room .secondary small {
+  font-size: 12px;
+}
+.overview-deck.is-war-room .delta-pill {
+  font-size: 11.5px;
+  padding: 1px 6px;
+}
+.overview-deck.is-war-room .secondary strong {
+  font-size: clamp(19px, 1.45vw, 26px);
+}
+.overview-deck.is-war-room .distribution,
+.overview-deck.is-war-room .chart-foot,
+.overview-deck.is-war-room .chart-meta,
+.overview-deck.is-war-room .series-legend {
+  font-size: 12px;
+}
+.overview-deck.is-war-room .machine-bars {
+  gap: 3px;
+}
+.overview-deck.is-war-room .machine-bars button {
+  font-size: clamp(12.5px, 0.95vw, 15px);
+  padding: 4px 6px;
+  grid-template-columns: minmax(64px, 1fr) minmax(42px, 1.5fr) auto 54px;
+}
+.overview-deck.is-war-room .share {
+  font-size: 12px;
+}
+.overview-deck.is-war-room .share-track,
+.overview-deck.is-war-room .bar-track {
+  height: 6px;
+}
+.overview-deck.is-war-room .review-link {
+  font-size: 12px;
+  padding: 2px 9px;
+}
 @media (max-width: 1250px) {
-  .hud-card {
+  .overview-deck:not(.is-war-room) .hud-card {
     padding: 9px;
     height: 198px;
   }
-  .output {
+  .overview-deck:not(.is-war-room) .output {
     max-width: 112px;
   }
-  .card-head {
+  .overview-deck:not(.is-war-room) .card-head {
     gap: 4px;
   }
-  .scope-return {
+  .overview-deck:not(.is-war-room) .scope-return {
     flex-direction: column;
     gap: 0;
   }
-  .chart-meta {
+  .overview-deck:not(.is-war-room) .chart-meta {
     gap: 4px;
     font-size: 9px;
   }
-  .period-switch button {
+  .overview-deck:not(.is-war-room) .period-switch button {
     padding: 1px 4px;
   }
-  .series-legend {
+  .overview-deck:not(.is-war-room) .series-legend {
     gap: 4px;
   }
 }

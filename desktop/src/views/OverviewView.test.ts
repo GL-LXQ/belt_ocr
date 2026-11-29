@@ -132,17 +132,32 @@ describe('真实数据总览', () => {
     ])
   })
 
-  it('空库保持三个未配置工位，显示零节拍、空占比与清晰播报', async () => {
+  it('空库保持三个未配置工位，显示弱化头顶身份牌且不可点击聚焦', async () => {
+    const { create, handle } = stubEngine()
     setupApi((period) => overviewFixture(period, true))
     wrapper = mount(OverviewView)
     await flushPromises()
     expect(wrapper.findAll('[data-slot-state="unconfigured"][data-machine-bar]')).toHaveLength(3)
-    expect(wrapper.find('[data-frequency-id], [data-side-id]').exists()).toBe(false)
+    expect(wrapper.find('[data-frequency-id], [data-side-id], [data-holo-id]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-badge-id] .station-badge.is-unconfigured')).toHaveLength(3)
+    expect(wrapper.get('[data-badge-id="2"]').text()).toBe('02未配置')
+    expect(wrapper.get('[data-badge-id="2"] button').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-focus="2"]').attributes('disabled')).toBeDefined()
+    const point = { x: 240, y: 120, visible: true, scale: 1 }
+    create.mock.calls[0][2].onFrameOverlay(
+      Array(3).fill({ frequency: point, quantity: point, badge: point, holo: point }),
+    )
+    expect(wrapper.get('[data-badge-id="2"]').attributes('style')).toContain('visibility: visible')
     expect(wrapper.get('[data-metric="cycles"] .metric-value').text()).toBe('0')
     expect(wrapper.get('[data-metric="pace"]').text()).toContain('0/分')
     expect(wrapper.get('.record-ticker').text()).toContain('暂无入库记录')
     await wrapper.get('[data-focus="2"]').trigger('click')
-    expect(wrapper.get('.distribution').text()).toContain('占全线 —')
+    create.mock.calls[0][2].onSelectMachine(2)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '2' }))
+    await nextTick()
+    expect(wrapper.get('[data-focus="2"]').attributes('aria-pressed')).toBe('false')
+    expect(wrapper.find('.diagnostic').exists()).toBe(false)
+    expect(handle.setSelectedMachine).not.toHaveBeenCalled()
     expect(wrapper.text()).not.toContain('NaN')
   })
 
@@ -274,6 +289,7 @@ describe('真实数据总览', () => {
     expect(handle.setTouring).toHaveBeenLastCalledWith(true)
     await key('f')
     expect(wrapper.get('.overview-stage').classes()).toContain('is-war-room')
+    expect(wrapper.get('.overview-deck').classes()).toContain('is-war-room')
     create.mock.calls[0][2].onSelectMachine(2)
     await nextTick()
     expect(handle.setTouring).toHaveBeenLastCalledWith(false)
@@ -1001,19 +1017,26 @@ describe('真实数据总览', () => {
     }
   })
 
-  it('调整满箱阈值只通知场景，切换统计周期只刷新数据', async () => {
+  it('默认 HIGH、60 帧与满箱阈值 3；调整满箱阈值只通知场景，切换统计周期只刷新数据', async () => {
     const { handle } = stubEngine()
     const fetch = setupApi()
     wrapper = mount(OverviewView)
     await flushPromises()
+    expect(wrapper.get('[data-control="quality"]').text()).toBe('HIGH')
     await wrapper.get('[data-control="settings"]').trigger('click')
     const cap = wrapper.get('[aria-label="满箱阈值"]')
-    await cap.setValue('3')
+    expect((cap.element as HTMLSelectElement).value).toBe('3')
+    expect(
+      wrapper
+        .findAll('.settings button[aria-pressed="true"]')
+        .map((button) => button.text().trim()),
+    ).toContain('60')
+    await cap.setValue('10')
     expect(fetch).toHaveBeenCalledTimes(1)
     await wrapper.get('[data-period="week"]').trigger('click')
     await flushPromises()
     expect(fetch).toHaveBeenCalledTimes(2)
-    expect(vi.mocked(handle.setCapacity).mock.calls).toEqual([[3]])
+    expect(vi.mocked(handle.setCapacity).mock.calls).toEqual([[10]])
     expect(handle.showCommit).not.toHaveBeenCalled()
   })
 

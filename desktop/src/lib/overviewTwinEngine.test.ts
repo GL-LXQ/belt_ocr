@@ -181,7 +181,6 @@ it('在线入库抛带，双车认领满箱，缺箱期间只扫光；支持画�
   vi.stubGlobal('devicePixelRatio', 2)
   const handle = createOverviewTwinEngine(container, idle, {
     onSelectMachine: vi.fn(),
-    onManualCamera: vi.fn(),
     onFrameOverlay: overlay,
     onPerformance: performanceSample,
   })!
@@ -204,19 +203,23 @@ it('在线入库抛带，双车认领满箱，缺箱期间只扫光；支持画�
       (child) => child instanceof THREE.DirectionalLight && child.castShadow,
     ) as THREE.DirectionalLight
     expect(station.getObjectByName('黑晶屏')).toBeDefined()
-    expect(fillText.mock.calls.map(([value]) => value)).toContain('甲线')
-    expect(sun.shadow.mapSize.x).toBe(1024)
-    expect(pixelRatio).toHaveBeenLastCalledWith(1.25)
+    const drawnTexts = fillText.mock.calls.map(([value]) => value)
+    expect(drawnTexts).toContain('01')
+    expect(drawnTexts).toContain('REALBELT')
+    expect(drawnTexts).not.toContain('甲线')
+    expect(sun.shadow.mapSize.x).toBe(2048)
+    expect(pixelRatio).toHaveBeenLastCalledWith(2)
     const shadow = new THREE.WebGLRenderTarget(1, 1)
     sun.shadow.map = shadow
     const disposeMap = vi.spyOn(shadow, 'dispose')
-    handle.setQuality('high')
+    handle.setQuality('low')
     expect(disposeMap).toHaveBeenCalledTimes(1)
     expect(sun.shadow.map).toBeNull()
+    expect(sun.shadow.mapSize.x).toBe(1024)
+    expect(pixelRatio).toHaveBeenLastCalledWith(1.25)
+    handle.setQuality('high')
     expect(sun.shadow.mapSize.x).toBe(2048)
     expect(pixelRatio).toHaveBeenLastCalledWith(2)
-    handle.setQuality('low')
-    expect(sun.shadow.mapSize.x).toBe(1024)
     expect(overlay.mock.lastCall![0]).toHaveLength(3)
     step(200)
     expect(roller.rotation.z).toBe(0)
@@ -284,7 +287,7 @@ it('在线入库抛带，双车认领满箱，缺箱期间只扫光；支持画�
     fillText.mockClear()
     handle.setCapacity(5)
     step(24)
-    expect(fillText.mock.calls.map(([value]) => value)).toContain('● 待机')
+    expect(fillText.mock.calls.map(([value]) => value)).toContain('正常')
     expect(layers(bin()!)).toBe(0)
     handle.showCommit(1)
     step(12)
@@ -338,7 +341,6 @@ it('巡屏采用缓入缓出外弧转场与停留期连续滑移，三机构图�
   Object.defineProperty(container, 'clientHeight', { value: 1080 })
   const handle = createOverviewTwinEngine(container, slots, {
     onSelectMachine: vi.fn(),
-    onManualCamera: vi.fn(),
     onFrameOverlay: vi.fn(),
     onPerformance: vi.fn(),
   })!
@@ -347,6 +349,16 @@ it('巡屏采用缓入缓出外弧转场与停留期连续滑移，三机构图�
     time = performance.now()
     step(1)
     const camera = renderScene.mock.lastCall![1] as THREE.PerspectiveCamera
+    const canvas = container.firstElementChild as HTMLCanvasElement
+    const overviewPos = camera.position.clone()
+
+    // 禁用自由拖拽与滚轮缩放：拖动和滚轮不改变镜头位置。
+    canvas.dispatchEvent(new MouseEvent('pointerdown', { button: 0, clientX: 400, clientY: 300 }))
+    canvas.dispatchEvent(new MouseEvent('pointermove', { button: 0, clientX: 620, clientY: 180 }))
+    canvas.dispatchEvent(new MouseEvent('pointerup', { button: 0, clientX: 620, clientY: 180 }))
+    canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: -240 }))
+    step(5)
+    expect(camera.position.distanceTo(overviewPos)).toBeLessThan(1e-4)
 
     // 手动选 1/2/3 号机落定后，高度与构图略有差异而非机械平移。
     const heights: number[] = []

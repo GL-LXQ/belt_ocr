@@ -222,11 +222,12 @@ function project(pair: StationProjection, now: number) {
       rollingText.value = current.toFixed(rollState.decimals)
     }
   }
-  if (!frequency.value || !quantity.value || !props.labels) return
-  place(frequency.value, pair.frequency)
-  place(quantity.value, pair.quantity)
+  if (!props.labels) return
   if (badge.value && pair.badge) place(badge.value, pair.badge)
   if (holo.value && pair.holo) place(holo.value, pair.holo)
+  if (!frequency.value || !quantity.value) return
+  place(frequency.value, pair.frequency)
+  place(quantity.value, pair.quantity)
   if (!wave.value || !pair.frequency.visible || now - lastWave < 32) return
   lastWave = now
 
@@ -273,7 +274,12 @@ defineExpose({ project })
     :aria-pressed="selected"
     :style="{ '--station-color': slot.color }"
   >
-    <button v-if="fallback" class="fallback-title" @click="emit('select')">
+    <button
+      v-if="fallback"
+      class="fallback-title"
+      :disabled="!slot.configured"
+      @click="slot.configured && emit('select')"
+    >
       <b>{{ slot.slotCode }} · {{ slot.name }}</b
       ><span>{{ machineStageLabels[stage] }}</span>
     </button>
@@ -293,33 +299,35 @@ defineExpose({ project })
         <span data-ocr-slot="2">{{ slot.ocrSlots.code2 || '—' }}</span>
       </span>
     </div>
-    <template v-if="slot.configured && (labels || fallback)">
-      <div
-        v-if="!fallback"
-        ref="badge"
-        :class="['anchor', { 'is-dimmed': dimmed }]"
-        :data-badge-id="slot.slotIndex"
-      >
-        <div class="stack">
-          <button
-            class="station-badge"
-            :class="{
-              'is-selected': selected,
-              'is-live': live,
-              'is-scanning': slot.scanning,
-              'is-fault': slot.slotState === 'fault',
-              'is-review': slot.needsReview && slot.slotState !== 'fault',
-            }"
-            :aria-label="'聚焦' + slot.name"
-            @click="emit('select')"
-          >
-            <i class="badge-dot" />
-            <span class="badge-code">{{ slot.slotCode }}</span>
-            <span class="badge-name">{{ slot.name }}</span>
-          </button>
-          <i class="badge-stem" />
-        </div>
+    <div
+      v-if="!fallback && labels"
+      ref="badge"
+      :class="['anchor', { 'is-dimmed': dimmed }]"
+      :data-badge-id="slot.slotIndex"
+    >
+      <div class="stack">
+        <button
+          class="station-badge"
+          :class="{
+            'is-unconfigured': !slot.configured,
+            'is-selected': selected,
+            'is-live': live,
+            'is-scanning': slot.scanning,
+            'is-fault': slot.slotState === 'fault',
+            'is-review': slot.needsReview && slot.slotState !== 'fault',
+          }"
+          :disabled="!slot.configured"
+          :aria-label="slot.configured ? '聚焦' + slot.name : slot.slotCode + ' 未配置工位'"
+          @click="slot.configured && emit('select')"
+        >
+          <i class="badge-dot" />
+          <span class="badge-code">{{ slot.slotCode }}</span>
+          <span class="badge-name">{{ slot.configured ? slot.name : '未配置' }}</span>
+        </button>
+        <i class="badge-stem" :class="{ 'is-unconfigured': !slot.configured }" />
       </div>
+    </div>
+    <template v-if="slot.configured && (labels || fallback)">
       <div
         v-if="!fallback"
         ref="holo"
@@ -350,8 +358,10 @@ defineExpose({ project })
             }"
             :data-freq-status="slot.frequencyStatus"
           >
-            <strong>{{ displayedFrequency }}</strong
-            ><small v-if="slot.frequencyStatus === 'value'"> Hz</small>
+            <span class="freq-readout"
+              ><strong>{{ displayedFrequency }}</strong
+              ><small v-if="slot.frequencyStatus === 'value'"> Hz</small></span
+            >
             <svg v-if="!fallback" viewBox="0 0 136 16" aria-hidden="true">
               <defs>
                 <linearGradient
@@ -382,7 +392,15 @@ defineExpose({ project })
               />
             </svg>
           </div>
-          <i class="stem" :class="{ 'is-live': live, 'is-locked': locked }" />
+          <i
+            class="stem is-freq"
+            :class="{
+              'is-live': live,
+              'is-locked': locked,
+              'is-idle': idle || slot.frequencyStatus === 'empty',
+              'is-missing': slot.frequencyStatus === 'missing' && !idle,
+            }"
+          />
         </div>
       </div>
       <div
@@ -476,9 +494,37 @@ defineExpose({ project })
   font-variant-numeric: tabular-nums;
 }
 .frequency {
-  --wave-color: #028bc5;
-  --wave-peak: #27c8ff;
-  width: 136px;
+  --wave-color: #ea580c;
+  --wave-peak: #ff942e;
+  --bracket-color: rgba(234, 88, 12, 0.58);
+  color: #b84309;
+  text-shadow:
+    0 0 4px white,
+    0 0 10px white,
+    0 2px 10px #ffd5b0;
+  width: 148px;
+}
+.station-labels .freq-readout {
+  position: relative;
+  display: inline-block;
+  padding: 4px 11px 3px;
+}
+.station-labels .freq-readout::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(var(--bracket-color), var(--bracket-color)) top left / 8px 1.5px no-repeat,
+    linear-gradient(var(--bracket-color), var(--bracket-color)) top left / 1.5px 7px no-repeat,
+    linear-gradient(var(--bracket-color), var(--bracket-color)) top right / 8px 1.5px no-repeat,
+    linear-gradient(var(--bracket-color), var(--bracket-color)) top right / 1.5px 7px no-repeat,
+    linear-gradient(var(--bracket-color), var(--bracket-color)) bottom left / 8px 1.5px no-repeat,
+    linear-gradient(var(--bracket-color), var(--bracket-color)) bottom left / 1.5px 7px no-repeat,
+    linear-gradient(var(--bracket-color), var(--bracket-color)) bottom right / 8px 1.5px no-repeat,
+    linear-gradient(var(--bracket-color), var(--bracket-color)) bottom right / 1.5px 7px no-repeat;
+  filter: drop-shadow(0 0 2px rgba(255, 255, 255, 0.85));
+  transition: opacity 0.25s ease;
 }
 .frequency strong {
   display: inline-block;
@@ -491,18 +537,26 @@ defineExpose({ project })
 .frequency small {
   font-size: 13px;
   font-weight: 750;
-  color: #027eb5;
+  color: #ea580c;
 }
 .frequency.is-locked strong {
   animation: freq-lock-pop 0.68s cubic-bezier(0.22, 1, 0.36, 1);
 }
+.station-labels .frequency.is-locked .freq-readout::before {
+  --bracket-color: rgba(249, 115, 22, 0.94);
+  animation: freq-bracket-lock 0.68s cubic-bezier(0.22, 1, 0.36, 1);
+}
 .frequency[data-freq-status='measuring'] {
-  --wave-color: #0098d8;
-  --wave-peak: #5ae4ff;
+  --wave-color: #ea580c;
+  --wave-peak: #ffab40;
+  --bracket-color: rgba(249, 115, 22, 0.72);
 }
 .frequency[data-freq-status='measuring'] strong {
-  color: #0369a1;
+  color: #c2410c;
   animation: freq-measuring-breathe 1.5s ease-in-out infinite;
+}
+.station-labels .frequency[data-freq-status='measuring'] .freq-readout::before {
+  animation: freq-bracket-breathe 1.5s ease-in-out infinite;
 }
 .frequency svg {
   display: block;
@@ -520,19 +574,29 @@ defineExpose({ project })
   opacity: 0.42;
 }
 .frequency.is-locked svg {
-  filter: drop-shadow(0 0 5px #38d9ff99) drop-shadow(0 0 2px white);
+  filter: drop-shadow(0 0 5px #ff8a2a99) drop-shadow(0 0 2px white);
 }
 .frequency[data-freq-status='empty'],
 .frequency.is-idle,
 .frequency.is-idle small {
   --wave-color: #8494a0;
   --wave-peak: #97a6b2;
+  --bracket-color: rgba(120, 140, 158, 0.36);
   color: #687b8b;
+  text-shadow:
+    0 0 4px white,
+    0 0 10px white,
+    0 2px 10px #d4e4f2;
 }
 .frequency.is-missing:not(.is-idle) {
-  --wave-color: #b8741e;
-  --wave-peak: #f5b44c;
-  color: #946018;
+  --wave-color: #dc2626;
+  --wave-peak: #f87171;
+  --bracket-color: rgba(220, 38, 38, 0.64);
+  color: #b91c1c;
+  text-shadow:
+    0 0 4px white,
+    0 0 10px white,
+    0 2px 10px #fecaca;
 }
 .stem {
   height: 16px;
@@ -573,12 +637,28 @@ defineExpose({ project })
 .station-badge.is-fault {
   border-color: #ff565ba6;
 }
+.station-badge.is-unconfigured {
+  pointer-events: none;
+  cursor: default;
+  border: 1px dashed rgba(176, 198, 218, 0.54);
+  background: linear-gradient(155deg, rgba(22, 34, 48, 0.56), rgba(14, 24, 36, 0.48));
+  box-shadow:
+    0 4px 12px rgba(7, 18, 32, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  color: #c2d2e0;
+  font-weight: 550;
+}
 .badge-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
   background: #7c95aa;
   flex-shrink: 0;
+}
+.station-badge.is-unconfigured .badge-dot {
+  background: transparent;
+  border: 1.5px solid #8ea3b5;
+  box-sizing: border-box;
 }
 .station-badge.is-live .badge-dot {
   background: #42e8ff;
@@ -599,6 +679,10 @@ defineExpose({ project })
   font: 800 13.5px var(--ov-mono);
   color: #7ee8ff;
 }
+.station-badge.is-unconfigured .badge-code {
+  color: #9cb2c5;
+  font-weight: 700;
+}
 .badge-name {
   max-width: 136px;
   overflow: hidden;
@@ -608,6 +692,9 @@ defineExpose({ project })
   width: 1px;
   height: 12px;
   background: linear-gradient(#5cd8ff8c, transparent);
+}
+.badge-stem.is-unconfigured {
+  background: linear-gradient(rgba(148, 172, 194, 0.55), transparent);
 }
 .holo-anchor {
   opacity: 0;
@@ -712,29 +799,56 @@ defineExpose({ project })
   background: #189ace;
   box-shadow: 0 0 0 2px #68dbf849;
 }
+.stem.is-freq {
+  background: linear-gradient(#ea580cb5, #ff942e52);
+}
+.stem.is-freq:before {
+  border-color: #f97316;
+}
+.stem.is-freq:after {
+  background: #ea580c;
+  box-shadow: 0 0 0 2px #ff9a3c4d;
+}
+.stem.is-freq.is-idle {
+  background: linear-gradient(#8494a099, #97a6b244);
+}
+.stem.is-freq.is-idle:after {
+  background: #8494a0;
+  box-shadow: 0 0 0 2px #97a6b23d;
+}
+.stem.is-freq.is-missing {
+  background: linear-gradient(#dc2626b5, #f8717152);
+}
+.stem.is-freq.is-missing:before {
+  border-color: #ef4444;
+}
+.stem.is-freq.is-missing:after {
+  background: #dc2626;
+  box-shadow: 0 0 0 2px #f871714d;
+}
 .station-labels .stem.is-live:before {
   animation: stem-ping 2.4s cubic-bezier(0.18, 0.85, 0.32, 1) infinite;
 }
 .station-labels .stem.is-locked {
-  background: linear-gradient(#18c8ff, #5ae8ff99);
+  background: linear-gradient(#f97316, #ffab4099);
 }
 .station-labels .stem.is-locked:before {
-  border-color: #29d8ff;
+  border-color: #ff7a1a;
   animation: stem-lock-ping 0.68s cubic-bezier(0.16, 0.84, 0.3, 1);
 }
 @keyframes freq-lock-pop {
   0% {
     transform: scale(1);
-    color: #0077b6;
+    color: #c2410c;
     text-shadow:
-      0 0 14px #38d9ff,
+      0 0 14px #ff8c2e,
       0 0 5px white;
   }
   32% {
     transform: scale(1.075);
-    color: #0284c7;
+    color: #ea580c;
     text-shadow:
-      0 0 18px #38d9ff,
+      0 0 18px #ff8c2e,
       0 0 6px white;
   }
   100% {
@@ -747,13 +861,38 @@ defineExpose({ project })
     opacity: 0.72;
     text-shadow:
       0 0 4px white,
-      0 0 10px #8de6ff80;
+      0 0 10px #ffb86b88;
   }
   50% {
     opacity: 1;
     text-shadow:
       0 0 6px white,
-      0 0 14px #29cfffcc;
+      0 0 14px #ff8424cc;
+  }
+}
+@keyframes freq-bracket-lock {
+  0% {
+    transform: scale(1.06);
+    opacity: 0.95;
+  }
+  38% {
+    transform: scale(0.95);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 0.88;
+  }
+}
+@keyframes freq-bracket-breathe {
+  0%,
+  100% {
+    transform: scale(1.03);
+    opacity: 0.44;
+  }
+  50% {
+    transform: scale(0.97);
+    opacity: 0.9;
   }
 }
 @keyframes stem-ping {
@@ -917,6 +1056,9 @@ defineExpose({ project })
   border: 0;
   padding: 0;
   color: #18364d;
+}
+.fallback-title:disabled {
+  cursor: default;
 }
 .fallback-readout {
   background: #112234;

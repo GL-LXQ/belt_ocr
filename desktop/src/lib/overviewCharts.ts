@@ -23,6 +23,7 @@ function drawAxes(
   maximum: number,
   hover: ChartHover,
   current?: number,
+  large = false,
 ) {
   const { width, height } = canvas.getBoundingClientRect()
   if (width < 4 || height < 4) return null
@@ -34,13 +35,13 @@ function drawAxes(
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0)
   ctx.clearRect(0, 0, width, height)
   if (!labels.length) return null
-  const base = height - 19,
-    top = 11
+  const base = height - (large ? 22 : 19),
+    top = large ? 13 : 11
   const ceiling = Math.max(2, Math.ceil(maximum / 2) * 2)
   const step = (width - left - right) / labels.length
   const x = (index: number) => left + (index + 0.5) * step
   const y = (value: number) => base - (value / ceiling) * (base - top)
-  ctx.font = '10px ' + OVERVIEW_MONO_FONT
+  ctx.font = (large ? '12px ' : '10px ') + OVERVIEW_MONO_FONT
   ctx.fillStyle = '#d0e1ee'
   ctx.strokeStyle = 'rgba(211,233,248,.18)'
   ctx.lineWidth = 1
@@ -58,10 +59,11 @@ function drawAxes(
   ctx.textBaseline = 'bottom'
   const every = Math.max(
     1,
-    Math.ceil(labels.length / Math.max(2, Math.floor((width - left - right) / 45))),
+    Math.ceil(labels.length / Math.max(2, Math.floor((width - left - right) / (large ? 54 : 45)))),
   )
+  const minCurrentGap = large ? 40 : 34
   for (let i = 0; i < labels.length; i += every) {
-    if (current === undefined || Math.abs(x(i) - x(current)) >= 34)
+    if (current === undefined || Math.abs(x(i) - x(current)) >= minCurrentGap)
       ctx.fillText(labels[i], x(i), height - 1)
   }
   if (current !== undefined) {
@@ -87,6 +89,7 @@ export function drawTrendChart(
   labels: string[],
   current: number,
   hover: ChartHover,
+  large = false,
 ) {
   const plot = drawAxes(
     canvas,
@@ -94,6 +97,7 @@ export function drawTrendChart(
     Math.max(0, ...values.map((value) => value ?? 0)),
     hover,
     current,
+    large,
   )
   if (!plot) return
   const { ctx, x, y, base, step } = plot
@@ -119,12 +123,15 @@ export function drawComparisonChart(
   series: ChartSeries[],
   labels: string[],
   hover: ChartHover,
+  large = false,
 ) {
   const plot = drawAxes(
     canvas,
     labels,
     Math.max(0, ...series.flatMap((line) => line.values.map((value) => value ?? 0))),
     hover,
+    undefined,
+    large,
   )
   if (!plot) return
   const { ctx, x, y, base, step } = plot
@@ -134,7 +141,7 @@ export function drawComparisonChart(
     fill.addColorStop(1, line.color + '04')
     ctx.fillStyle = fill
     ctx.strokeStyle = line.color
-    ctx.lineWidth = 2
+    ctx.lineWidth = large ? 2.5 : 2
     ctx.setLineDash(line.dashed ? [5, 4] : [])
     let start = 0
     let lastY: number | null = null
@@ -164,7 +171,13 @@ export function drawComparisonChart(
     line.values.forEach((value, i) => {
       if (value === null) return
       ctx.beginPath()
-      ctx.arc(x(i), y(value), hover.index === i ? 3.6 : 1.7, 0, 2 * Math.PI)
+      ctx.arc(
+        x(i),
+        y(value),
+        hover.index === i ? (large ? 4.4 : 3.6) : large ? 2.2 : 1.7,
+        0,
+        2 * Math.PI,
+      )
       ctx.fill()
     })
   }
