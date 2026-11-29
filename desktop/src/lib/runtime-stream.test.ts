@@ -1,7 +1,13 @@
 import { flushPromises } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { configureApi } from './api'
-import { connectRuntime, connection, disconnectRuntime, runtime } from '../composables/useRuntime'
+import {
+  connectRuntime,
+  connection,
+  disconnectRuntime,
+  runtime,
+  snapshotSource,
+} from '../composables/useRuntime'
 import type { Snapshot } from './types'
 const makeSnapshot = (sequence: number): Snapshot => ({
   sequence,
@@ -63,6 +69,7 @@ describe('实时断线恢复', () => {
       expect(signals[0].aborted).toBe(false)
     }
     expect(runtime.value?.sequence).toBe(9)
+    expect(snapshotSource).toBe('subscription')
 
     // 没有新字节时按原退避间隔重连，新的后端快照可以从 1 开始。
     await vi.advanceTimersByTimeAsync(44_998)
@@ -81,6 +88,7 @@ describe('实时断线恢复', () => {
     ])
     expect(connection.value).toBe('connected')
     expect(runtime.value?.sequence).toBe(1)
+    expect(snapshotSource).toBe('baseline')
     expect(signals[1].aborted).toBe(false)
 
     disconnectRuntime()
@@ -90,6 +98,33 @@ describe('实时断线恢复', () => {
     await vi.advanceTimersByTimeAsync(90_000)
     expect(fetch).toHaveBeenCalledTimes(4)
     expect(connection.value).toBe('closed')
+  })
+
+  it('首页已应用基线时直接订阅，每次重连仍先读取 /state', async () => {
+    vi.useFakeTimers()
+    configureApi('', 'secret')
+    let streams = 0
+    const fetch = vi.fn(async (url: string, opts: RequestInit) => {
+      if (url.endsWith('/state')) return new Response(JSON.stringify(envelope(1)))
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            if (++streams === 1) controller.close()
+            else opts.signal!.addEventListener('abort', () => controller.close(), { once: true })
+          },
+        }),
+      )
+    })
+    vi.stubGlobal('fetch', fetch)
+    const running = connectRuntime({ baselineApplied: true })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      '/api/v1/events',
+      '/api/v1/state',
+      '/api/v1/events',
+    ])
+    disconnectRuntime()
+    await running
   })
 
   it('每次重连都先获取快照，并允许新进程序号从头开始', async () => {

@@ -3,9 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import OverviewView from './OverviewView.vue'
-import { connection, runtime, runtimeError } from '../composables/useRuntime'
+import { applySnapshot, connection, runtime, runtimeError } from '../composables/useRuntime'
 import * as engine from '../lib/overviewTwinEngine'
-import type { OverviewPeriod, OverviewSummary } from '../lib/overview'
+import { tourDurationMs, type OverviewPeriod, type OverviewSummary } from '../lib/overview'
 import { overviewFixture, overviewSnapshot, runtimeCycle, runtimeMachine } from '../testOverview'
 
 let wrapper: VueWrapper | undefined
@@ -23,9 +23,15 @@ function stubEngine() {
   const handle: engine.OverviewTwinEngine = {
     syncSlots: vi.fn(),
     showCommit: vi.fn(),
-    setTouring: vi.fn(),
-    setHoveredMachine: vi.fn(),
+    sweepOcr: vi.fn(),
+    setCapacity: vi.fn(),
+    setQuality: vi.fn(),
+    setFrameLimit: vi.fn(),
+    setCameraPreset: vi.fn(),
+    setAgvPaused: vi.fn(),
+    setLabels: vi.fn(),
     setSelectedMachine: vi.fn(),
+    setTouring: vi.fn(),
     pause: vi.fn(),
     resume: vi.fn(),
     resize: vi.fn(),
@@ -38,7 +44,7 @@ function stubEngine() {
 beforeEach(() => {
   connection.value = 'connected'
   runtimeError.value = ''
-  runtime.value = overviewSnapshot()
+  applySnapshot(overviewSnapshot(), true)
 })
 afterEach(() => {
   wrapper?.unmount()
@@ -56,25 +62,29 @@ describe('真实数据总览', () => {
     wrapper = mount(OverviewView)
     await flushPromises()
     const metric = (key: string) => wrapper!.get('[data-metric="' + key + '"] .metric-value').text()
-    expect([metric('dial'), metric('cycles'), metric('previous'), metric('recent')]).toEqual([
-      '12',
+    expect([metric('cycles'), metric('previous'), metric('recent'), metric('pace')]).toEqual([
       '12',
       '6',
       '12',
+      '1.2',
     ])
     expect(wrapper.get('.delta-pill').text()).toBe('较上期 +100.0%')
-    expect(wrapper.get('.is-center .panel-meta').text()).toContain('1.2/分')
+    expect(wrapper.get('.is-center .chart-meta').text()).toContain('02:00 · 12')
     expect(wrapper.get('.record-ticker').text()).toContain('43.25 Hz')
     expect(wrapper.get('.record-ticker').text()).toContain('丙线')
     expect(wrapper.get('[data-fallback-slot="3"]').text()).toContain('1234567A')
-    expect(wrapper.get('.is-right .panel-meta').text()).toContain('1/3')
+    expect(wrapper.get('.series-legend').text()).toContain('丙线')
     expect(wrapper.get('[data-machine-bar="2"]').attributes('data-slot-state')).toBe('disconnected')
     expect(wrapper.get('[data-machine-bar="3"]').attributes('data-slot-state')).toBe('disabled')
     expect(wrapper.get('[data-machine-bar="3"] .m-bar-count').text()).toBe('6 条')
-    expect(wrapper.text()).not.toMatch(/演示数据|合格率|不合格|64–70/)
+    expect(wrapper.text()).not.toMatch(/张力|良率|日计划|置信度|PASS|微偏|模拟测完|1,350|不合格/)
 
+    await wrapper.get('[data-machine-bar="3"]').trigger('click')
+    expect(wrapper.get('[data-frequency-id="3"] .frequency').text()).toBe('43.25 Hz')
+    expect(wrapper.get('.diagnostic .vitals span').text()).toBe('43.25 Hz')
     await wrapper.get('[data-machine-bar="1"]').trigger('click')
-    expect([metric('dial'), metric('cycles'), metric('previous')]).toEqual(['16.7%', '2', '0'])
+    expect(wrapper.get('.distribution').text()).toContain('占全线 16.7%')
+    expect([metric('cycles'), metric('previous')]).toEqual(['2', '0'])
     expect(wrapper.get('.delta-pill').text()).toBe('暂无环比')
     expect(wrapper.get('.series-legend').text()).toContain('完整上期')
     expect(wrapper.get('.record-ticker').text()).toContain('丙线')
@@ -122,16 +132,17 @@ describe('真实数据总览', () => {
     ])
   })
 
-  it('空库保持三个未配置工位，显示零节拍、空光环与清晰播报', async () => {
+  it('空库保持三个未配置工位，显示零节拍、空占比与清晰播报', async () => {
     setupApi((period) => overviewFixture(period, true))
     wrapper = mount(OverviewView)
     await flushPromises()
-    expect(wrapper.findAll('[data-slot-state="unconfigured"].scope-btn')).toHaveLength(3)
-    expect(wrapper.get('[data-metric="dial"]').text()).toBe('0')
-    expect(wrapper.get('.is-center .panel-meta').text()).toContain('0/分')
+    expect(wrapper.findAll('[data-slot-state="unconfigured"][data-machine-bar]')).toHaveLength(3)
+    expect(wrapper.find('[data-frequency-id], [data-side-id]').exists()).toBe(false)
+    expect(wrapper.get('[data-metric="cycles"] .metric-value').text()).toBe('0')
+    expect(wrapper.get('[data-metric="pace"]').text()).toContain('0/分')
     expect(wrapper.get('.record-ticker').text()).toContain('暂无入库记录')
     await wrapper.get('[data-focus="2"]').trigger('click')
-    expect(wrapper.get('[data-metric="dial"]').text()).toBe('—')
+    expect(wrapper.get('.distribution').text()).toContain('占全线 —')
     expect(wrapper.text()).not.toContain('NaN')
   })
 
@@ -158,21 +169,26 @@ describe('真实数据总览', () => {
     expect(signal?.aborted).toBe(true)
     finishWeek(response(overviewFixture('week')))
     await flushPromises()
-    expect(wrapper.get('.is-center .panel-title').text()).toBe('本月检测量趋势')
+    expect(wrapper.get('.is-center .chart-foot').text()).toContain('本月')
+    expect(wrapper.get('.is-center .panel-title').text()).toBe('分日检测趋势')
   })
 
   it('SSE 入库逐周期闪光且同一快照合并刷新，初始历史、重放和其他机台不触发', async () => {
-    const { handle, create } = stubEngine()
+    const { handle } = stubEngine()
     const old = runtimeCycle('historical', 'COMMITTED')
-    runtime.value = overviewSnapshot([old])
+    applySnapshot(overviewSnapshot([old]), false, 'sse')
     const fetch = setupApi()
     wrapper = mount(OverviewView)
     await flushPromises()
     expect(handle.showCommit).not.toHaveBeenCalled()
     const cycles = [old, runtimeCycle('active', 'RUNNING')]
-    runtime.value = overviewSnapshot(cycles, [runtimeMachine('5', { active_cycle_id: 'active' })])
+    applySnapshot(
+      overviewSnapshot(cycles, [runtimeMachine('5', { active_cycle_id: 'active' })]),
+      false,
+      'sse',
+    )
     await nextTick()
-    expect(wrapper.get('[data-badge-id="1"] .m-stage-pill').text()).toBe('采图')
+    expect(wrapper.get('[data-station="1"] .stage-label').text()).toBe('采图')
     expect(fetch).toHaveBeenCalledTimes(1)
     const batch = [
       old,
@@ -180,16 +196,13 @@ describe('真实数据总览', () => {
       runtimeCycle('next', 'COMMITTED'),
       runtimeCycle('other', 'COMMITTED', '99'),
     ]
-    runtime.value = overviewSnapshot(batch)
+    applySnapshot(overviewSnapshot(batch), false, 'sse')
     await flushPromises()
-    runtime.value = overviewSnapshot([...batch])
+    applySnapshot(overviewSnapshot([...batch]), false, 'sse')
     await flushPromises()
-    expect(handle.showCommit).toHaveBeenCalledTimes(2)
-    expect(handle.showCommit).toHaveBeenCalledWith(1)
+    expect(vi.mocked(handle.showCommit).mock.calls).toEqual([[1], [1]])
     expect(fetch).toHaveBeenCalledTimes(2)
-    create.mock.calls[0][2].onPhotonArrived()
-    await nextTick()
-    expect(wrapper.get('.overview-deck').classes()).toContain('pulse-commit')
+    expect(wrapper.get('[data-station="1"] .stage-label').text()).toBe('已入库')
     expect(wrapper.get('[data-metric="cycles"] .metric-value').text()).toBe('12')
   })
 
@@ -197,11 +210,15 @@ describe('真实数据总览', () => {
     const fetch = setupApi()
     wrapper = mount(OverviewView)
     await flushPromises()
-    runtime.value = overviewSnapshot([], [runtimeMachine('5', { status: 'offline' })])
+    applySnapshot(overviewSnapshot([], [runtimeMachine('5', { status: 'offline' })]), false, 'sse')
     await nextTick()
     expect(wrapper.get('[data-focus="1"]').attributes('data-slot-state')).toBe('disconnected')
     expect(fetch).toHaveBeenCalledTimes(1)
-    runtime.value = overviewSnapshot([], [runtimeMachine('5', { machine_name: '设备改名' })])
+    applySnapshot(
+      overviewSnapshot([], [runtimeMachine('5', { machine_name: '设备改名' })]),
+      false,
+      'sse',
+    )
     await flushPromises()
     expect(fetch).toHaveBeenCalledTimes(2)
   })
@@ -239,7 +256,7 @@ describe('真实数据总览', () => {
   })
 
   it('快捷键、巡屏、大屏和 3D 拾取仍可切换同一个聚焦范围', async () => {
-    const { create } = stubEngine()
+    const { create, handle } = stubEngine()
     setupApi()
     wrapper = mount(OverviewView)
     await flushPromises()
@@ -249,21 +266,23 @@ describe('真实数据总览', () => {
     }
     for (const index of [1, 2, 3]) {
       await key(String(index))
-      expect(wrapper.get('[data-focus="' + index + '"]').classes()).toContain('active')
+      expect(wrapper.get('[data-focus="' + index + '"]').attributes('aria-pressed')).toBe('true')
     }
     await key('0')
     await key(' ')
     expect(wrapper.get('[data-control="tour"]').attributes('aria-pressed')).toBe('true')
+    expect(handle.setTouring).toHaveBeenLastCalledWith(true)
     await key('f')
     expect(wrapper.get('.overview-stage').classes()).toContain('is-war-room')
     create.mock.calls[0][2].onSelectMachine(2)
     await nextTick()
-    expect(wrapper.get('.meta-pill').text()).toBe('乙线')
+    expect(handle.setTouring).toHaveBeenLastCalledWith(false)
+    expect(wrapper.get('.diagnostic h2').text()).toBe('乙线')
     await key('Escape')
     await key('Escape')
     expect(wrapper.get('[data-control="warroom"]').attributes('aria-pressed')).toBe('false')
-    await wrapper.get('[data-badge-id="3"]').trigger('click')
-    expect(wrapper.get('.meta-pill').text()).toBe('丙线')
+    await wrapper.get('[data-station="3"] .quantity').trigger('click')
+    expect(wrapper.get('.diagnostic h2').text()).toBe('丙线')
   })
 
   it('跨午夜校准重置今日时段，同时保留跨日的近一小时入库量', async () => {
@@ -287,7 +306,7 @@ describe('真实数据总览', () => {
     expect(wrapper.get('.hud-date').text()).toBe('2026年2月2日')
     expect(wrapper.get('[data-metric="cycles"] .metric-value').text()).toBe('0')
     expect(wrapper.get('[data-metric="recent"] .metric-value').text()).toBe('12')
-    expect(wrapper.get('.trend-chips').text()).toContain('00:00 · 0')
+    expect(wrapper.get('.is-center canvas').attributes('data-current-bucket')).toBe('00:00')
   })
 
   it('首次查询失败后由新提交恢复，工位映射就绪时仅触发一次完成效果', async () => {
@@ -297,8 +316,8 @@ describe('真实数据总览', () => {
     wrapper = mount(OverviewView)
     await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('连接中断')
-    expect(wrapper.find('[data-metric="cycles"]').exists()).toBe(false)
-    runtime.value = overviewSnapshot([runtimeCycle('recovered', 'COMMITTED')])
+    expect(wrapper.get('[data-metric="cycles"] .metric-value').text()).toBe('—')
+    applySnapshot(overviewSnapshot([runtimeCycle('recovered', 'COMMITTED')]), false, 'sse')
     await flushPromises()
     expect(fetch).toHaveBeenCalledTimes(2)
     expect(handle.showCommit).toHaveBeenCalledTimes(1)
@@ -311,14 +330,15 @@ describe('真实数据总览', () => {
     wrapper = mount(OverviewView)
     await flushPromises()
     await wrapper.get('[data-control="tour"]').trigger('click')
-    await vi.advanceTimersByTimeAsync(6500)
-    expect(wrapper.get('.meta-pill').text()).toBe('甲线')
+    expect(wrapper.get('.diagnostic h2').text()).toBe('甲线')
+    await vi.advanceTimersByTimeAsync(tourDurationMs)
+    expect(wrapper.get('.diagnostic h2').text()).toBe('乙线')
     await wrapper.get('[data-control="tour"]').trigger('click')
-    await vi.advanceTimersByTimeAsync(6500)
-    expect(wrapper.get('.meta-pill').text()).toBe('甲线')
+    await vi.advanceTimersByTimeAsync(tourDurationMs)
+    expect(wrapper.get('.diagnostic h2').text()).toBe('乙线')
   })
 
-  it('头顶吊牌紧凑 2 行展示 4 类 OCR 文字与刷新时序，支持压暗留旧字、即时出字、失败清空与人工改字同步', async () => {
+  it('底座黑晶屏分区展示 4 类 OCR 文字与刷新时序，支持压暗留旧字、即时出字、失败清空与人工改字同步', async () => {
     stubEngine()
     let data = overviewFixture('today')
     data.slots[0]!.latest_record = {
@@ -343,15 +363,15 @@ describe('真实数据总览', () => {
     await flushPromises()
 
     // 1. 待机展示 4 类紧凑 2 行，多条 8 位带 +N，未配置工位不渲染文字区。
-    const badge1 = () => wrapper!.get('[data-badge-id="1"]')
+    const badge1 = () => wrapper!.get('[data-station="1"]')
     expect(badge1().get('[data-ocr-slot="long"]').text()).toBe('OLD-LONG-MODEL')
     expect(badge1().get('[data-ocr-slot="8"]').text()).toBe('1111111A')
     expect(badge1().get('[data-ocr-slot="8-extra"]').text()).toBe('+2')
     expect(badge1().get('[data-ocr-slot="3"]').text()).toBe('321')
     expect(badge1().get('[data-ocr-slot="2"]').text()).toBe('45')
-    expect(wrapper.get('[data-badge-id="2"]').find('[data-testid="machine-ocr-lines"]').exists()).toBe(
-      false,
-    )
+    expect(
+      wrapper.get('[data-station="2"]').find('[data-testid="machine-ocr-lines"]').exists(),
+    ).toBe(false)
 
     // 2. 新周期采图/OCR 进行中，压暗保留上一轮文字不闪白。
     const runningCycle = {
@@ -363,25 +383,33 @@ describe('真实数据总览', () => {
         character_recognition: 'running',
       },
     }
-    runtime.value = overviewSnapshot([runningCycle], [runtimeMachine('5', { active_cycle_id: 'c-live' })])
+    applySnapshot(
+      overviewSnapshot([runningCycle], [runtimeMachine('5', { active_cycle_id: 'c-live' })]),
+      false,
+      'sse',
+    )
     await nextTick()
     expect(badge1().get('[data-testid="machine-ocr-lines"]').classes()).toContain('is-dimmed')
     expect(badge1().get('[data-ocr-slot="long"]').text()).toBe('OLD-LONG-MODEL')
 
     // 3. OCR 完成瞬间立刻刷出新字并取消压暗，不等 CLOSE 与落库（仅 1 条 8 位不带 +N，缺 3 位显 —）。
-    runtime.value = overviewSnapshot(
-      [
-        {
-          ...runningCycle,
-          stages: {
-            ...runningCycle.stages,
-            image_capture: 'success',
-            character_recognition: 'success',
+    applySnapshot(
+      overviewSnapshot(
+        [
+          {
+            ...runningCycle,
+            stages: {
+              ...runningCycle.stages,
+              image_capture: 'success',
+              character_recognition: 'success',
+            },
+            recognized_lines: ['NEW-BELT-MODEL', '2222222B', '88'],
           },
-          recognized_lines: ['NEW-BELT-MODEL', '2222222B', '88'],
-        },
-      ],
-      [runtimeMachine('5', { active_cycle_id: 'c-live' })],
+        ],
+        [runtimeMachine('5', { active_cycle_id: 'c-live' })],
+      ),
+      false,
+      'sse',
     )
     await nextTick()
     expect(badge1().get('[data-testid="machine-ocr-lines"]').classes()).not.toContain('is-dimmed')
@@ -392,34 +420,42 @@ describe('真实数据总览', () => {
     expect(badge1().get('[data-ocr-slot="2"]').text()).toBe('88')
 
     // 4. 本轮失败或 0 字结果时清空为 —，不残留旧文字。
-    runtime.value = overviewSnapshot(
-      [
-        {
-          ...runtimeCycle('c-empty-ocr', 'RUNNING', '5'),
-          stages: {
-            cycle_start: 'success',
-            image_capture: 'success',
-            character_recognition: 'success',
-            frequency_collection: 'running',
+    applySnapshot(
+      overviewSnapshot(
+        [
+          {
+            ...runtimeCycle('c-empty-ocr', 'RUNNING', '5'),
+            stages: {
+              cycle_start: 'success',
+              image_capture: 'success',
+              character_recognition: 'success',
+              frequency_collection: 'running',
+            },
+            recognized_lines: [],
           },
-          recognized_lines: [],
-        },
-      ],
-      [runtimeMachine('5', { active_cycle_id: 'c-empty-ocr' })],
+        ],
+        [runtimeMachine('5', { active_cycle_id: 'c-empty-ocr' })],
+      ),
+      false,
+      'sse',
     )
     await nextTick()
     expect(badge1().get('[data-ocr-slot="long"]').text()).toBe('—')
     expect(badge1().get('[data-ocr-slot="8"]').text()).toBe('—')
 
-    runtime.value = overviewSnapshot(
-      [
-        {
-          ...runtimeCycle('c-fail', 'FAILED', '5'),
-          stages: { cycle_start: 'success', image_capture: 'failed' },
-          recognized_lines: [],
-        },
-      ],
-      [runtimeMachine('5')],
+    applySnapshot(
+      overviewSnapshot(
+        [
+          {
+            ...runtimeCycle('c-fail', 'FAILED', '5'),
+            stages: { cycle_start: 'success', image_capture: 'failed' },
+            recognized_lines: [],
+          },
+        ],
+        [runtimeMachine('5')],
+      ),
+      false,
+      'sse',
     )
     await nextTick()
     expect(badge1().get('[data-ocr-slot="long"]').text()).toBe('—')
@@ -446,9 +482,13 @@ describe('真实数据总览', () => {
       needs_review: true,
       reviewed_at: '2026-02-01T02:26:00+08:00',
     }
-    runtime.value = overviewSnapshot(
-      [{ ...runtimeCycle('c-live', 'COMMITTED', '5'), recognized_lines: ['RAW-TEXT'] }],
-      [runtimeMachine('5')],
+    applySnapshot(
+      overviewSnapshot(
+        [{ ...runtimeCycle('c-live', 'COMMITTED', '5'), recognized_lines: ['RAW-TEXT'] }],
+        [runtimeMachine('5')],
+      ),
+      false,
+      'sse',
     )
     await flushPromises()
     expect(badge1().get('[data-ocr-slot="long"]').text()).toBe('MANUAL-REVISED')
@@ -470,9 +510,18 @@ describe('真实数据总览', () => {
       needs_review: false,
       reviewed_at: null,
     }
-    runtime.value = overviewSnapshot(
-      [{ ...runtimeCycle('c-cleared', 'COMMITTED', '5'), recognized_lines: ['RAW-LONG-TEXT', '1234567A'] }],
-      [runtimeMachine('5')],
+    applySnapshot(
+      overviewSnapshot(
+        [
+          {
+            ...runtimeCycle('c-cleared', 'COMMITTED', '5'),
+            recognized_lines: ['RAW-LONG-TEXT', '1234567A'],
+          },
+        ],
+        [runtimeMachine('5')],
+      ),
+      false,
+      'sse',
     )
     await flushPromises()
     expect(badge1().get('[data-ocr-slot="long"]').text()).toBe('—')
@@ -486,67 +535,79 @@ describe('真实数据总览', () => {
     wrapper = mount(OverviewView)
     await flushPromises()
 
-    const hzEl = () => wrapper!.get('[data-side-id="1"] .ms-hz-val')
+    const hzEl = () => wrapper!.get('[data-frequency-id="1"] .frequency')
 
     // 1. 收到 CLOSE 进入短尾窗（onsite_phase_closed=true, active_cycle_id=null），frequency_collection 仍在运行。
-    runtime.value = overviewSnapshot(
-      [
-        {
-          ...runtimeCycle('c-tail', 'RUNNING', '5'),
-          onsite_phase_closed: true,
-          stages: {
-            cycle_start: 'success',
-            image_capture: 'success',
-            character_recognition: 'success',
-            frequency_collection: 'running',
+    applySnapshot(
+      overviewSnapshot(
+        [
+          {
+            ...runtimeCycle('c-tail', 'RUNNING', '5'),
+            onsite_phase_closed: true,
+            stages: {
+              cycle_start: 'success',
+              image_capture: 'success',
+              character_recognition: 'success',
+              frequency_collection: 'running',
+            },
+            final_frequency_hz: null,
           },
-          final_frequency_hz: null,
-        },
-      ],
-      [runtimeMachine('5', { active_cycle_id: null })],
+        ],
+        [runtimeMachine('5', { active_cycle_id: null })],
+      ),
+      false,
+      'sse',
     )
     await nextTick()
     expect(hzEl().text()).toBe('测频中')
     expect(hzEl().attributes('data-freq-status')).toBe('measuring')
 
     // 2. 频率结算拿到有效值（即使 OCR 仍在跑且未入库），立即更新真实 Hz。
-    runtime.value = overviewSnapshot(
-      [
-        {
-          ...runtimeCycle('c-tail', 'RUNNING', '5'),
-          onsite_phase_closed: true,
-          stages: {
-            cycle_start: 'success',
-            image_capture: 'success',
-            character_recognition: 'running',
-            frequency_collection: 'success',
+    applySnapshot(
+      overviewSnapshot(
+        [
+          {
+            ...runtimeCycle('c-tail', 'RUNNING', '5'),
+            onsite_phase_closed: true,
+            stages: {
+              cycle_start: 'success',
+              image_capture: 'success',
+              character_recognition: 'running',
+              frequency_collection: 'success',
+            },
+            final_frequency_hz: 138.6,
           },
-          final_frequency_hz: 138.6,
-        },
-      ],
-      [runtimeMachine('5', { active_cycle_id: null })],
+        ],
+        [runtimeMachine('5', { active_cycle_id: null })],
+      ),
+      false,
+      'sse',
     )
     await nextTick()
     expect(hzEl().text()).toBe('138.6 Hz')
     expect(hzEl().attributes('data-freq-status')).toBe('value')
 
     // 3. 结算缺频时显示琥珀态「缺频」，页面任何位置都不暴露 FREQUENCY_NO_VALID_MEASUREMENT。
-    runtime.value = overviewSnapshot(
-      [
-        {
-          ...runtimeCycle('c-miss', 'COMMITTED', '5'),
-          stages: {
-            cycle_start: 'success',
-            image_capture: 'success',
-            character_recognition: 'success',
-            frequency_collection: 'failed',
-            evidence_storage: 'success',
+    applySnapshot(
+      overviewSnapshot(
+        [
+          {
+            ...runtimeCycle('c-miss', 'COMMITTED', '5'),
+            stages: {
+              cycle_start: 'success',
+              image_capture: 'success',
+              character_recognition: 'success',
+              frequency_collection: 'failed',
+              evidence_storage: 'success',
+            },
+            final_frequency_hz: null,
+            errors: ['FREQUENCY_NO_VALID_MEASUREMENT'],
           },
-          final_frequency_hz: null,
-          errors: ['FREQUENCY_NO_VALID_MEASUREMENT'],
-        },
-      ],
-      [runtimeMachine('5')],
+        ],
+        [runtimeMachine('5')],
+      ),
+      false,
+      'sse',
     )
     await flushPromises()
     expect(hzEl().text()).toBe('缺频')
@@ -567,27 +628,35 @@ describe('真实数据总览', () => {
       needs_review: true,
       reviewed_at: '2026-02-01T02:28:00+08:00',
     }
-    runtime.value = overviewSnapshot(
-      [
-        {
-          ...runtimeCycle('c-miss', 'COMMITTED', '5'),
-          final_frequency_hz: null,
-          errors: ['FREQUENCY_NO_VALID_MEASUREMENT'],
-        },
-        runtimeCycle('c-refresh', 'COMMITTED', '5'),
-      ],
-      [runtimeMachine('5')],
+    applySnapshot(
+      overviewSnapshot(
+        [
+          {
+            ...runtimeCycle('c-miss', 'COMMITTED', '5'),
+            final_frequency_hz: null,
+            errors: ['FREQUENCY_NO_VALID_MEASUREMENT'],
+          },
+          runtimeCycle('c-refresh', 'COMMITTED', '5'),
+        ],
+        [runtimeMachine('5')],
+      ),
+      false,
+      'sse',
     )
     // 将活动/最新周期对齐 c-miss 验证同 cycle 人工补录覆盖旧快照 null。
-    runtime.value = overviewSnapshot(
-      [
-        {
-          ...runtimeCycle('c-miss', 'COMMITTED', '5'),
-          final_frequency_hz: null,
-          errors: ['FREQUENCY_NO_VALID_MEASUREMENT'],
-        },
-      ],
-      [runtimeMachine('5')],
+    applySnapshot(
+      overviewSnapshot(
+        [
+          {
+            ...runtimeCycle('c-miss', 'COMMITTED', '5'),
+            final_frequency_hz: null,
+            errors: ['FREQUENCY_NO_VALID_MEASUREMENT'],
+          },
+        ],
+        [runtimeMachine('5')],
+      ),
+      false,
+      'sse',
     )
     await flushPromises()
     expect(hzEl().text()).toBe('141.2 Hz')
@@ -612,20 +681,27 @@ describe('真实数据总览', () => {
     }
     setupApi(() => data)
 
-    runtime.value = {
-      ...overviewSnapshot([], [
-        runtimeMachine('5', { warning: '频率仪已黑屏，请开启频率仪' }),
-        runtimeMachine('17', {
-          machine_name: '乙线',
-          camera_state: '连接失败',
-          failure_reason: '相机断线',
-          status: 'fault',
-        }),
-        runtimeMachine('31', { machine_name: '丙线', enabled: true }),
-        runtimeMachine('42', { machine_name: '丁线', enabled: true }),
-      ]),
-      io_status: 'disconnected',
-    }
+    applySnapshot(
+      {
+        ...overviewSnapshot(
+          [],
+          [
+            runtimeMachine('5', { warning: '频率仪已黑屏，请开启频率仪' }),
+            runtimeMachine('17', {
+              machine_name: '乙线',
+              camera_state: '连接失败',
+              failure_reason: '相机断线',
+              status: 'fault',
+            }),
+            runtimeMachine('31', { machine_name: '丙线', enabled: true }),
+            runtimeMachine('42', { machine_name: '丁线', enabled: true }),
+          ],
+        ),
+        io_status: 'disconnected',
+      },
+      false,
+      'sse',
+    )
     connection.value = 'reconnecting'
 
     const router = createRouter({
@@ -642,20 +718,20 @@ describe('真实数据总览', () => {
     expect(wrapper.get('.system-alert-stack').text()).toContain('IO 通信中断，正在重连')
     expect(wrapper.get('.system-alert-stack').text()).toContain('5：频率仪已黑屏，请开启频率仪')
 
-    // 2. 单机待复核标显示在吊牌，2 位码不附加争议标黄类名。
-    const badge1 = wrapper.get('[data-badge-id="1"]')
-    expect(badge1.get('[data-testid="machine-review-pill"]').text()).toBe('待复核')
+    // 2. 单机待复核入口显示在数量旁，2 位码不附加争议标黄类名。
+    const badge1 = wrapper.get('[data-station="1"]')
+    expect(badge1.get('[data-testid="machine-review-pill"]').text()).toContain('待复核')
     expect(badge1.get('[data-ocr-slot="2"]').classes()).not.toContain('code-disputed')
 
     // 3. 故障机台显示红色「故障」，点击「异常 →」跳转且不触发单机聚焦。
-    const badge2 = wrapper.get('[data-badge-id="2"]')
+    const badge2 = wrapper.get('[data-station="2"]')
     expect(badge2.attributes('data-slot-state')).toBe('fault')
-    expect(badge2.get('.m-stage-pill').text()).toBe('故障')
+    expect(badge2.get('.stage-label').text()).toBe('故障')
     await badge2.get('[data-testid="machine-fault-link"]').trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/abnormal')
     expect(router.currentRoute.value.query).toEqual({ machine_id: '17' })
-    expect(wrapper.get('.meta-pill').text()).toBe('全产线')
+    expect(wrapper.find('.diagnostic').exists()).toBe(false)
 
     // 4. 顶部今日待复核入口醒目可点，跳转历史待复核。
     const reviewBtn = wrapper.get('[data-testid="overview-pending-review"]')
@@ -682,28 +758,301 @@ describe('真实数据总览', () => {
 
   it('前 3 台含停用机台但总在册超过 3 台时仍给出超限提示，不超过 3 台时不显示', async () => {
     setupApi(() => overviewFixture('today', true))
-    runtime.value = overviewSnapshot(
-      [],
-      [
-        runtimeMachine('5', { machine_name: '甲线', enabled: false }),
-        runtimeMachine('17', { machine_name: '乙线', enabled: true }),
-        runtimeMachine('31', { machine_name: '丙线', enabled: true }),
-        runtimeMachine('42', { machine_name: '丁线', enabled: true }),
-      ],
+    applySnapshot(
+      overviewSnapshot(
+        [],
+        [
+          runtimeMachine('5', { machine_name: '甲线', enabled: false }),
+          runtimeMachine('17', { machine_name: '乙线', enabled: true }),
+          runtimeMachine('31', { machine_name: '丙线', enabled: true }),
+          runtimeMachine('42', { machine_name: '丁线', enabled: true }),
+        ],
+      ),
+      false,
+      'sse',
     )
     wrapper = mount(OverviewView)
     await flushPromises()
     expect(wrapper.get('.system-alert-stack').text()).toContain('总览仅展示并统计前 3 台在册机台')
 
-    runtime.value = overviewSnapshot(
-      [],
-      [
-        runtimeMachine('5', { machine_name: '甲线', enabled: false }),
-        runtimeMachine('17', { machine_name: '乙线', enabled: true }),
-        runtimeMachine('31', { machine_name: '丙线', enabled: true }),
-      ],
+    applySnapshot(
+      overviewSnapshot(
+        [],
+        [
+          runtimeMachine('5', { machine_name: '甲线', enabled: false }),
+          runtimeMachine('17', { machine_name: '乙线', enabled: true }),
+          runtimeMachine('31', { machine_name: '丙线', enabled: true }),
+        ],
+      ),
+      false,
+      'sse',
     )
     await nextTick()
     expect(wrapper.find('.system-alert-stack').exists()).toBe(false)
+  })
+  it('重连覆盖、重放与页面恢复只建基线，故障和离线后的在途入库仍能逐笔抛带', async () => {
+    const { handle } = stubEngine()
+    const fetch = setupApi()
+    wrapper = mount(OverviewView)
+    await flushPromises()
+    const offline = [runtimeMachine('5', { status: 'offline' })]
+    const duringDisconnect = runtimeCycle('offline-history', 'COMMITTED')
+    const live = runtimeCycle('finishing', 'COMMITTED')
+    const atSubscription = runtimeCycle('subscription-history', 'COMMITTED')
+    connection.value = 'reconnecting'
+    applySnapshot(overviewSnapshot([duringDisconnect], offline), true)
+    connection.value = 'connected'
+    await flushPromises()
+    applySnapshot(
+      overviewSnapshot([duringDisconnect, atSubscription], offline),
+      false,
+      'subscription',
+    )
+    await flushPromises()
+    applySnapshot(overviewSnapshot([duringDisconnect, atSubscription], offline), false, 'sse')
+    await flushPromises()
+    expect(handle.showCommit).not.toHaveBeenCalled()
+    expect(fetch).toHaveBeenCalledTimes(3)
+    applySnapshot(overviewSnapshot([duringDisconnect, live], offline), false, 'sse')
+    await flushPromises()
+    expect(wrapper!.get('[data-station="1"]').attributes('data-slot-state')).toBe('disconnected')
+    expect(handle.showCommit).toHaveBeenCalledWith(1)
+    const fault = [runtimeMachine('5', { status: 'fault', failure_reason: '相机断线' })]
+    const next = [duringDisconnect, atSubscription, live, runtimeCycle('after-fault', 'COMMITTED')]
+    applySnapshot(overviewSnapshot(next, fault), false, 'sse')
+    await flushPromises()
+    expect(wrapper!.get('[data-station="1"]').attributes('data-slot-state')).toBe('fault')
+    expect(handle.showCommit).toHaveBeenCalledTimes(2)
+    expect(fetch).toHaveBeenCalledTimes(5)
+
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    next.push(runtimeCycle('while-hidden', 'COMMITTED'))
+    applySnapshot(overviewSnapshot(next, fault), false, 'sse')
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    applySnapshot(overviewSnapshot([...next], fault), false, 'sse')
+    await flushPromises()
+    expect(handle.showCommit).toHaveBeenCalledTimes(2)
+    expect(fetch).toHaveBeenCalledTimes(6)
+    next.push(runtimeCycle('after-resume', 'COMMITTED'))
+    applySnapshot(overviewSnapshot(next, fault), false, 'sse')
+    applySnapshot(overviewSnapshot([...next], fault), false, 'sse')
+    await flushPromises()
+    expect(vi.mocked(handle.showCommit).mock.calls).toEqual([[1], [1], [1]])
+    expect(fetch).toHaveBeenCalledTimes(7)
+  })
+
+  it('首份统计返回时按工位映射播放在线入库，同批重放和其他机台不触发', async () => {
+    const { handle } = stubEngine()
+    let answer!: (result: Response) => void
+    const fetch = setupApi()
+    fetch.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve
+        }),
+    )
+    wrapper = mount(OverviewView)
+    const cycles = [
+      runtimeCycle('a', 'COMMITTED'),
+      runtimeCycle('b', 'COMMITTED', '17'),
+      runtimeCycle('other', 'COMMITTED', '99'),
+    ]
+    applySnapshot(overviewSnapshot(cycles), false, 'sse')
+    applySnapshot(overviewSnapshot([...cycles]), false, 'sse')
+    expect(handle.showCommit).not.toHaveBeenCalled()
+    const data = overviewFixture()
+    data.slots[0].latest_record = { ...data.slots[2].latest_record!, machine_id: 5, cycle_id: 'a' }
+    answer(response(data))
+    await flushPromises()
+    expect(vi.mocked(handle.showCommit).mock.calls).toEqual([[1], [2]])
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('诊断卡展开全部十条人工八位码，缓存冷启动取最新一笔，热缓存按本机时间取四笔', async () => {
+    const data = overviewFixture()
+    const serials = Array.from({ length: 10 }, (_, i) => 'A' + String(i).padStart(7, '0'))
+    const latest = (data.slots[0].latest_record = {
+      ...data.slots[2].latest_record!,
+      machine_id: 5,
+      machine_name: '甲线',
+      recognized_lines: ['ORIGINAL-MODEL'],
+      reviewed_lines: serials,
+      reviewed_items: serials.map((text) => ({ category: '8' as const, text })),
+      final_frequency_hz: null,
+      needs_review: true,
+      reviewed_at: null,
+    })
+    const fetch = setupApi(() => data)
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div/>' } }],
+    })
+    await router.push('/overview')
+    wrapper = mount(OverviewView, { global: { plugins: [router] } })
+    await flushPromises()
+    await wrapper.get('[data-machine-bar="1"]').trigger('click')
+    expect(wrapper.get('[data-station="1"] [data-ocr-slot="8-extra"]').text()).toBe('+9')
+    expect(wrapper.findAll('.diagnostic .serials span').map((line) => line.text())).toEqual(serials)
+    expect(wrapper.findAll('.diagnostic li').map((row) => row.attributes('title'))).toEqual([
+      latest.cycle_id,
+    ])
+    expect(wrapper.get('.diagnostic .record-ocr').text()).toBe(serials[0])
+    expect(wrapper.get('.diagnostic .review').text()).toContain('该轮待复核 · 缺频')
+    await wrapper.get('.diagnostic .review button').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query).toEqual({ machine_id: '5', review_status: 'pending' })
+    expect(fetch).toHaveBeenCalledTimes(1)
+
+    const old = [4, 1, 5, 2, 3].map((n) => ({
+      ...runtimeCycle('old-' + n, 'COMMITTED'),
+      finish_time: '2026-01-31T23:59:0' + n + '+08:00',
+      recognized_lines: n === 5 ? ['1234567A', 'RECENT-MODEL'] : n === 4 ? ['7654321B'] : [],
+    }))
+    applySnapshot(
+      overviewSnapshot([
+        ...old,
+        runtimeCycle('not-saved', 'RUNNING'),
+        runtimeCycle('other', 'COMMITTED', '17'),
+      ]),
+      true,
+    )
+    await flushPromises()
+    expect(wrapper.findAll('.diagnostic li').map((row) => row.attributes('title'))).toEqual([
+      'old-5',
+      'old-4',
+      'old-3',
+      'old-2',
+    ])
+    expect(wrapper.findAll('.diagnostic .record-ocr').map((row) => row.text())).toEqual([
+      'RECENT-MODEL',
+      '7654321B',
+      '—',
+      '—',
+    ])
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('新周期识别阶段失败立即清空旧字，成功时扫光一次，停用和断线保留频率且波纹静止', async () => {
+    const { handle, create } = stubEngine()
+    const data = overviewFixture()
+    data.slots[0].latest_record = {
+      ...data.slots[2].latest_record!,
+      machine_id: 5,
+      cycle_id: 'last',
+      recognized_lines: ['OLD-PRINT-CODE'],
+    }
+    setupApi(() => data)
+    wrapper = mount(OverviewView)
+    await flushPromises()
+    const capture = runtimeCycle('capture', 'RUNNING')
+    const active = runtimeMachine('5', { active_cycle_id: 'capture' })
+    const publish = (state: string) =>
+      applySnapshot(
+        overviewSnapshot(
+          [
+            {
+              ...capture,
+              stages: { character_recognition: state },
+              recognized_lines: ['NEW-PRINT-CODE'],
+            },
+          ],
+          [active],
+        ),
+        false,
+        'sse',
+      )
+    publish('running')
+    await nextTick()
+    const ocr = () => wrapper!.get('[data-station="1"] [data-ocr-slot="long"]')
+    expect(ocr().text()).toBe('OLD-PRINT-CODE')
+    publish('failed')
+    await nextTick()
+    expect(ocr().text()).toBe('—')
+    expect(
+      wrapper.get('[data-station="1"] [data-testid="machine-ocr-lines"]').classes(),
+    ).not.toContain('is-dimmed')
+    expect(handle.sweepOcr).not.toHaveBeenCalled()
+    publish('success')
+    publish('success')
+    await nextTick()
+    expect(ocr().text()).toBe('NEW-PRINT-CODE')
+    expect(handle.sweepOcr).toHaveBeenCalledTimes(1)
+    applySnapshot(
+      overviewSnapshot(
+        [{ ...capture, stages: { frequency_collection: 'running' } }],
+        [runtimeMachine('5', { status: 'offline', active_cycle_id: 'capture' })],
+      ),
+      false,
+      'sse',
+    )
+    await nextTick()
+    const point = { x: 200, y: 100, visible: true, scale: 1 }
+    create.mock.calls[0][2].onFrameOverlay(Array(3).fill({ frequency: point, quantity: point }))
+    for (const slot of [1, 3]) {
+      const label = wrapper.get('[data-frequency-id="' + slot + '"] .frequency')
+      expect(label.classes()).toContain('is-idle')
+      expect(label.text()).toBe('43.25 Hz')
+      expect(label.get('path').attributes('d')).toBe('M0 8 L136 8')
+    }
+  })
+
+  it('调整满箱阈值只通知场景，切换统计周期只刷新数据', async () => {
+    const { handle } = stubEngine()
+    const fetch = setupApi()
+    wrapper = mount(OverviewView)
+    await flushPromises()
+    await wrapper.get('[data-control="settings"]').trigger('click')
+    const cap = wrapper.get('[aria-label="满箱阈值"]')
+    await cap.setValue('3')
+    expect(fetch).toHaveBeenCalledTimes(1)
+    await wrapper.get('[data-period="week"]').trigger('click')
+    await flushPromises()
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(handle.setCapacity).mock.calls).toEqual([[3]])
+    expect(handle.showCommit).not.toHaveBeenCalled()
+  })
+
+  it('图表按需绘制单帧，隐藏取消待绘帧，恢复后重绘两块 Canvas', async () => {
+    stubEngine()
+    setupApi()
+    const frames = new Map<number, FrameRequestCallback>()
+    let id = 0
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
+      frames.set(++id, callback)
+      return id
+    })
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((key) => {
+      frames.delete(key)
+    })
+    vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      width: 360,
+      height: 130,
+    } as DOMRect)
+    const clear = vi.fn()
+    const context = new Proxy(
+      { clearRect: clear, createLinearGradient: () => ({ addColorStop: vi.fn() }) },
+      { get: (target, prop, receiver) => Reflect.get(target, prop, receiver) ?? vi.fn() },
+    )
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(
+      context as unknown as CanvasRenderingContext2D,
+    )
+    wrapper = mount(OverviewView)
+    await flushPromises()
+    expect(frames.size).toBe(1)
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await nextTick()
+    expect(frames.size).toBe(0)
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    const callbacks = [...frames.values()]
+    frames.clear()
+    callbacks.forEach((cb) => cb(performance.now()))
+    expect(clear).toHaveBeenCalledTimes(2)
+    expect(frames.size).toBe(0)
   })
 })

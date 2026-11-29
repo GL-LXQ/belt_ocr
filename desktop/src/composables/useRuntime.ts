@@ -3,6 +3,8 @@ import { api, errorText, requestOptions } from '../lib/api'
 import { createSseParser } from '../lib/sse'
 import type { Envelope, Snapshot } from '../lib/types'
 export const runtime = shallowRef<Snapshot | null>(null)
+type SnapshotSource = 'baseline' | 'subscription' | 'sse' | 'command'
+export let snapshotSource: SnapshotSource = 'baseline'
 export const connection = ref<'connecting' | 'connected' | 'reconnecting' | 'closed'>('closed')
 export const runtimeError = ref('')
 export const lastUpdate = ref<Date | null>(null)
@@ -14,23 +16,29 @@ const streamSilenceMs = 45_000
  * 更新完整运行快照和接收时间。
  * Args:
  *   snapshot: 后端返回的完整机器和周期快照。
- *   reset: 是否在重新连接时允许快照编号重置。
+ *   reset: 是否作为首次读取或重连基线并允许编号重置。
+ *   source: 区分在线推送和监测命令响应。
  * Returns:
  *   true // 当前快照已更新
  *   false // 当前快照编号倒退，已忽略
  */
-export function applySnapshot(snapshot: Snapshot, reset = false) {
+export function applySnapshot(
+  snapshot: Snapshot,
+  reset = false,
+  source: Exclude<SnapshotSource, 'baseline'> = 'command',
+) {
   const previous = runtime.value
   if (!reset && previous && snapshot.sequence < previous.sequence) return false
 
   // 更新当前完整快照和接收时间。
+  snapshotSource = reset ? 'baseline' : source
   runtime.value = snapshot
   lastUpdate.value = new Date()
 
   return true
 }
-/** 读取运行快照并持续接收 SSE 更新，断线后自动重连。Args: 无。Returns: 循环退出时完成。 */
-export async function connectRuntime() {
+/** 订阅运行状态。Args: baselineApplied 表示首页已读取并应用此次会话基线。Returns: 连接关闭时完成。 */
+export async function connectRuntime({ baselineApplied = false } = {}) {
   // 取消旧连接，并为本次连接创建独立编号和取消信号。
   disconnectRuntime()
   const connectionGenerationAtStart = ++connectionGeneration
@@ -44,9 +52,12 @@ export async function connectRuntime() {
     signal.addEventListener('abort', stopAttempt, { once: true })
     try {
       // 重连后先读取完整状态，允许新后端从头编号。
-      const snapshot = await api<Snapshot>('/state', { signal: attempt.signal })
-      if (signal.aborted || connectionGenerationAtStart !== connectionGeneration) return
-      applySnapshot(snapshot, true)
+      if (!baselineApplied) {
+        const snapshot = await api<Snapshot>('/state', { signal: attempt.signal })
+        if (signal.aborted || connectionGenerationAtStart !== connectionGeneration) return
+        applySnapshot(snapshot, true)
+      }
+      baselineApplied = false
 
       // 使用当前会话令牌订阅运行事件。
       const endpoint = requestOptions('/events')
@@ -64,14 +75,20 @@ export async function connectRuntime() {
       runtimeError.value = ''
       retry = 0
       // 只接受当前连接收到的成功快照事件。
+      // subscribe() 会先推送订阅时的整份快照。它可能已包含 /state 返回后的入库。
+      let firstSnapshot = true
       const parser = createSseParser((event) => {
         if (
           event.event !== 'snapshot' ||
           signal.aborted ||
           connectionGenerationAtStart !== connectionGeneration
-        ) return
+        )
+          return
         const envelope = JSON.parse(event.data) as Envelope<Snapshot>
-        if (envelope.success) applySnapshot(envelope.data)
+        if (envelope.success) {
+          applySnapshot(envelope.data, false, firstSnapshot ? 'subscription' : 'sse')
+          firstSnapshot = false
+        }
       })
       // 连续解码网络分片，保留分片之间未完成的字符和事件。
       const reader = response.body.getReader()

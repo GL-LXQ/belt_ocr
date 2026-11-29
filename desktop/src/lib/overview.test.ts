@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { allocateShares, buildComparison, buildOverviewSlots, formatOverviewDate } from './overview'
-import { drawComparisonChart, drawQuantityDial, hitChartBucket } from './overviewCharts'
+import { drawComparisonChart, drawTrendChart, hitChartBucket } from './overviewCharts'
 import { overviewFixture, overviewSnapshot, runtimeCycle, runtimeMachine } from '../testOverview'
 
 describe('三工位检测总览', () => {
@@ -50,14 +50,13 @@ describe('三工位检测总览', () => {
     expect(formatOverviewDate(summary)).toBe('2025年12月29日 — 2026年1月1日')
   })
 
-  it('光环精确闭合，同轴曲线保留虚线并跳过未来空桶', () => {
-    const arcs: { color: string; from: number; to: number }[] = []
+  it('柱图以渐变和圆角区分当前时段，同轴曲线保留虚线并跳过未来空桶', () => {
+    const addColorStop = vi.fn()
     const ctx = new Proxy(
       {
-        strokeStyle: '',
-        arc: vi.fn((_x: number, _y: number, _r: number, from: number, to: number) => {
-          arcs.push({ color: ctx.strokeStyle, from, to })
-        }),
+        roundRect: vi.fn(),
+        arc: vi.fn(),
+        createLinearGradient: () => ({ addColorStop }),
         setLineDash: vi.fn(),
         createRadialGradient: () => ({ addColorStop: vi.fn() }),
       },
@@ -73,12 +72,14 @@ describe('三工位检测总览', () => {
     } as unknown as HTMLCanvasElement
     const summary = overviewFixture()
     const slots = buildOverviewSlots(summary, null)
-    drawQuantityDial(canvas, slots, summary.line.total, null, 0)
-    const segments = arcs.filter((arc) => slots.some((slot) => slot.color === arc.color))
-    expect(segments.map((segment) => segment.color)).toEqual(slots.map((slot) => slot.color))
-    expect(segments[1].from).toBe(segments[0].to)
-    expect(segments[2].from).toBe(segments[1].to)
-    expect(segments[2].to - segments[0].from).toBe(2 * Math.PI)
+    drawTrendChart(canvas, [2, 0, 3, null], ['00', '01', '02', '03'], 2, {
+      index: null,
+      x: 0,
+      y: 0,
+    })
+    expect(ctx.roundRect).toHaveBeenCalledTimes(2)
+    expect(addColorStop).toHaveBeenCalledWith(0, '#adffff')
+    expect(addColorStop).toHaveBeenCalledWith(0, '#dbeeffdc')
     const { series, labels } = buildComparison(summary, slots, 1)
     ctx.arc.mockClear()
     drawComparisonChart(canvas, series, labels, { index: null, x: 0, y: 0 })

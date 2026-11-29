@@ -274,7 +274,7 @@ async function initializeConnection() {
     // 显示主页面并启动实时状态订阅。
     ready.value = true
     browserToken.value = ''
-    void connectRuntime()
+    void connectRuntime({ baselineApplied: true })
   } catch (error) {
     if (current === connectionGeneration) startupError.value = errorText(error)
   } finally {
@@ -520,11 +520,11 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-/* 数据总览页占满全站浅色顶栏下方整个暗棚 3D 视口。 */
+/* 数据总览页占满全站浅色顶栏下方阳光车间 3D 视口。 */
 .overview-workspace {
   height: calc(100dvh - 48px);
   min-height: 0;
-  background: #070b13;
+  background: #dce6f0;
 }
 .overview-workspace .main-content {
   position: relative;
