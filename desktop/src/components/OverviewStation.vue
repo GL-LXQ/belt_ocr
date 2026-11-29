@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   formatSlotFrequency,
   machineStageLabels,
@@ -10,6 +10,10 @@ import {
   type OverviewSlotMachine,
 } from '../lib/overview'
 import type { StationAnchor, StationProjection } from '../lib/overviewTwinEngine'
+
+const ROLL_DURATION_MS = 380
+const LOCK_PULSE_MS = 720
+
 const props = defineProps<{
   slot: OverviewSlotMachine
   stage: MachineStageKey
@@ -23,14 +27,23 @@ const props = defineProps<{
 const emit = defineEmits<{ select: []; abnormal: []; review: [] }>()
 const frequency = ref<HTMLElement>(),
   quantity = ref<HTMLElement>(),
-  wave = ref<SVGPathElement>()
+  wave = ref<SVGPathElement>(),
+  echoWave = ref<SVGPathElement>()
 const idle = computed(
   () => props.slot.slotState === 'disconnected' || props.slot.slotState === 'disabled',
 )
+const live = computed(() => props.slot.slotState === 'running')
 const frequencyText = computed(() =>
   props.slot.frequencyStatus === 'value'
     ? String(props.slot.frequencyHz)
     : formatSlotFrequency(props.slot.frequencyStatus, props.slot.frequencyHz),
+)
+const rollingText = ref<string | null>(null)
+const locked = ref(false)
+const displayedFrequency = computed(() =>
+  rollingText.value !== null && props.slot.frequencyStatus === 'value'
+    ? rollingText.value
+    : frequencyText.value,
 )
 const total = computed(() =>
   props.elapsed && props.slot.counts ? quantityFormat.format(props.slot.counts.total) : '—',
@@ -44,7 +57,110 @@ const recent = computed(() =>
       )
     : '—',
 )
+
+let hasProjected = false
 let lastWave = 0
+let currentAmp = 0
+let lastSettledHz: number | null =
+  props.slot.frequencyStatus === 'value' ? props.slot.frequencyHz : null
+let rollState: { from: number; to: number; decimals: number; start: number | null } | null = null
+let lockTimer: ReturnType<typeof setTimeout> | undefined
+let retriggerTimer: ReturnType<typeof setTimeout> | undefined
+
+function triggerLockPulse() {
+  clearTimeout(lockTimer)
+  clearTimeout(retriggerTimer)
+  const activate = () => {
+    locked.value = true
+    lockTimer = setTimeout(() => {
+      locked.value = false
+      lockTimer = undefined
+    }, LOCK_PULSE_MS)
+  }
+  if (locked.value) {
+    locked.value = false
+    retriggerTimer = setTimeout(() => {
+      retriggerTimer = undefined
+      activate()
+    }, 0)
+  } else {
+    activate()
+  }
+}
+
+// 仅在 3D 实时运行中对新结算频率做滚转与锁定脉冲，冷启动回填历史读数不误闪。
+watch(
+  () =>
+    [
+      props.slot.machineId,
+      props.slot.frequencyStatus,
+      props.slot.frequencyHz,
+      props.slot.latest?.cycle_id,
+    ] as const,
+  ([machineId, status, hz, cycleId], [prevMachineId, prevStatus, prevHz, prevCycleId]) => {
+    if (machineId !== prevMachineId) {
+      rollState = null
+      rollingText.value = null
+      locked.value = false
+      clearTimeout(lockTimer)
+      clearTimeout(retriggerTimer)
+      lastSettledHz = status === 'value' ? hz : null
+      return
+    }
+    if (status !== 'value' || hz == null) {
+      rollState = null
+      rollingText.value = null
+      locked.value = false
+      clearTimeout(lockTimer)
+      clearTimeout(retriggerTimer)
+      return
+    }
+    const previousNumeric = lastSettledHz
+    lastSettledHz = hz
+    if (prevStatus === 'empty') return
+
+    const isFreshReading =
+      prevStatus !== 'value' ||
+      hz !== prevHz ||
+      (cycleId != null && cycleId !== prevCycleId && live.value)
+    if (!isFreshReading || !hasProjected || props.fallback) return
+
+    const decimals = (String(hz).split('.')[1] ?? '').length
+    const from =
+      previousNumeric !== null && previousNumeric !== hz
+        ? previousNumeric
+        : prevStatus === 'measuring' && previousNumeric === null
+          ? Number((hz * 0.86).toFixed(decimals))
+          : null
+    if (from !== null) {
+      rollState = { from, to: hz, decimals, start: null }
+      rollingText.value = from.toFixed(decimals)
+    } else {
+      rollState = null
+      rollingText.value = null
+      triggerLockPulse()
+    }
+  },
+)
+
+onBeforeUnmount(() => {
+  clearTimeout(lockTimer)
+  clearTimeout(retriggerTimer)
+})
+
+function buildWave(phase: number, amplitude: number, cycles: number, jagged = false) {
+  if (amplitude < 0.05) return 'M0 8 L136 8'
+  let path = 'M0 8'
+  for (let i = 1; i <= 24; i++) {
+    const u = i / 24
+    const env = Math.sin(u * Math.PI) ** 2
+    const harmonic = jagged ? Math.sin(u * Math.PI * 13 + phase * 1.9) * 0.35 : 0
+    const y = 8 + (Math.sin(u * Math.PI * cycles - phase) + harmonic) * amplitude * env
+    path += ' L' + (136 * u).toFixed(1) + ' ' + y.toFixed(2)
+  }
+  return path
+}
+
 function place(el: HTMLElement, anchor: StationAnchor) {
   el.style.visibility = anchor.visible ? 'visible' : 'hidden'
   el.style.transform =
@@ -56,34 +172,58 @@ function place(el: HTMLElement, anchor: StationAnchor) {
     anchor.scale.toFixed(3) +
     ')'
 }
+
 function project(pair: StationProjection, now: number) {
+  hasProjected = true
+  if (rollState) {
+    if (rollState.start === null) rollState.start = now
+    const progress = Math.min(1, (now - rollState.start) / ROLL_DURATION_MS)
+    if (progress >= 1) {
+      rollState = null
+      rollingText.value = null
+      triggerLockPulse()
+    } else {
+      const eased = 1 - (1 - progress) ** 3
+      const current = rollState.from + (rollState.to - rollState.from) * eased
+      rollingText.value = current.toFixed(rollState.decimals)
+    }
+  }
   if (!frequency.value || !quantity.value || !props.labels) return
   place(frequency.value, pair.frequency)
   place(quantity.value, pair.quantity)
-  if (!wave.value || !pair.frequency.visible || now - lastWave < 60) return
+  if (!wave.value || !pair.frequency.visible || now - lastWave < 32) return
   lastWave = now
+
+  // 离线与停用保持平线静止，在线态按测频、扫描、待机与缺频分层呈现双轨声波。
   const status = props.slot.frequencyStatus
-  const amplitude =
-    props.slot.slotState !== 'running' || status === 'empty' || status === 'missing'
+  const targetAmp =
+    !live.value || status === 'empty'
       ? 0
-      : status === 'measuring'
-        ? 4
-        : props.slot.scanning
-          ? 6
-          : 1.3
-  let path = 'M0 8'
-  if (amplitude) {
-    for (let i = 1; i <= 24; i++) {
-      const u = i / 24
-      const y =
-        8 +
-        Math.sin(u * Math.PI * 5.2 - now * (status === 'measuring' ? 0.008 : 0.004)) *
-          amplitude *
-          Math.sin(u * Math.PI) ** 2
-      path += ' L' + (136 * u).toFixed(1) + ' ' + y.toFixed(2)
-    }
-  } else path += ' L136 8'
-  wave.value.setAttribute('d', path)
+      : status === 'missing'
+        ? 2.2
+        : status === 'measuring'
+          ? 5.4
+          : props.slot.scanning
+            ? 5.8
+            : 2.6 + (locked.value ? 2.2 : 0)
+  currentAmp += (targetAmp - currentAmp) * (targetAmp === 0 ? 0.32 : 0.22)
+  if (targetAmp === 0 && currentAmp < 0.08) currentAmp = 0
+
+  const speed =
+    status === 'measuring'
+      ? 0.0085
+      : props.slot.scanning
+        ? 0.0072
+        : status === 'missing'
+          ? 0.0065
+          : 0.0038
+  const phase = now * speed
+  const isMissing = status === 'missing'
+  wave.value.setAttribute('d', buildWave(phase, currentAmp, isMissing ? 7.6 : 5.2, isMissing))
+  echoWave.value?.setAttribute(
+    'd',
+    buildWave(phase - 1.25, currentAmp * 0.62, isMissing ? 6.2 : 4.2, false),
+  )
 }
 defineExpose({ project })
 </script>
@@ -126,16 +266,47 @@ defineExpose({ project })
         <div class="stack">
           <div
             class="frequency"
-            :class="{ 'is-idle': idle, 'is-missing': slot.frequencyStatus === 'missing' }"
+            :class="{
+              'is-idle': idle,
+              'is-live': live,
+              'is-locked': locked,
+              'is-missing': slot.frequencyStatus === 'missing',
+            }"
             :data-freq-status="slot.frequencyStatus"
           >
-            <strong>{{ frequencyText }}</strong
+            <strong>{{ displayedFrequency }}</strong
             ><small v-if="slot.frequencyStatus === 'value'"> Hz</small>
             <svg v-if="!fallback" viewBox="0 0 136 16" aria-hidden="true">
-              <path ref="wave" d="M0 8 L136 8" />
+              <defs>
+                <linearGradient
+                  :id="'wave-grad-' + slot.slotIndex"
+                  x1="0%"
+                  y1="0%"
+                  x2="100%"
+                  y2="0%"
+                >
+                  <stop offset="0%" stop-color="var(--wave-color)" stop-opacity="0.06" />
+                  <stop offset="22%" stop-color="var(--wave-color)" stop-opacity="0.72" />
+                  <stop offset="50%" stop-color="var(--wave-peak)" stop-opacity="1" />
+                  <stop offset="78%" stop-color="var(--wave-color)" stop-opacity="0.72" />
+                  <stop offset="100%" stop-color="var(--wave-color)" stop-opacity="0.06" />
+                </linearGradient>
+              </defs>
+              <path
+                ref="echoWave"
+                class="wave-echo"
+                d="M0 8 L136 8"
+                :stroke="'url(#wave-grad-' + slot.slotIndex + ')'"
+              />
+              <path
+                ref="wave"
+                class="wave-main"
+                d="M0 8 L136 8"
+                :stroke="'url(#wave-grad-' + slot.slotIndex + ')'"
+              />
             </svg>
           </div>
-          <i class="stem" />
+          <i class="stem" :class="{ 'is-live': live, 'is-locked': locked }" />
         </div>
       </div>
       <div
@@ -221,47 +392,72 @@ defineExpose({ project })
   font-variant-numeric: tabular-nums;
 }
 .frequency {
+  --wave-color: #028bc5;
+  --wave-peak: #27c8ff;
   width: 136px;
 }
 .frequency strong {
+  display: inline-block;
   font: 800 31px/1.05 var(--ov-mono);
   letter-spacing: -0.045em;
+  transition:
+    color 0.25s ease,
+    text-shadow 0.25s ease;
 }
 .frequency small {
   font-size: 13px;
   font-weight: 750;
   color: #027eb5;
 }
+.frequency.is-locked strong {
+  animation: freq-lock-pop 0.68s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.frequency[data-freq-status='measuring'] {
+  --wave-color: #0098d8;
+  --wave-peak: #5ae4ff;
+}
+.frequency[data-freq-status='measuring'] strong {
+  color: #0369a1;
+  animation: freq-measuring-breathe 1.5s ease-in-out infinite;
+}
 .frequency svg {
   display: block;
   width: 100%;
-  height: 14px;
+  height: 15px;
   filter: drop-shadow(0 0 3px white);
   fill: none;
-  stroke: #028bc5;
-  stroke-width: 1.8;
+  stroke-linecap: round;
+}
+.frequency .wave-main {
+  stroke-width: 1.9;
+}
+.frequency .wave-echo {
+  stroke-width: 1.25;
+  opacity: 0.42;
+}
+.frequency.is-locked svg {
+  filter: drop-shadow(0 0 5px #38d9ff99) drop-shadow(0 0 2px white);
 }
 .frequency[data-freq-status='empty'],
 .frequency.is-idle,
 .frequency.is-idle small {
+  --wave-color: #8494a0;
+  --wave-peak: #97a6b2;
   color: #687b8b;
 }
-.frequency.is-idle svg,
-.frequency[data-freq-status='empty'] svg {
-  stroke: #8494a0;
-}
 .frequency.is-missing:not(.is-idle) {
+  --wave-color: #b8741e;
+  --wave-peak: #f5b44c;
   color: #946018;
-}
-.frequency.is-missing svg {
-  stroke: #ab814b;
 }
 .stem {
   height: 22px;
   width: 1px;
   background: linear-gradient(#158fc2ad, #3dbaff50);
   position: relative;
+  transition: background 0.25s ease;
 }
+.stem:before,
 .stem:after {
   content: '';
   position: absolute;
@@ -270,8 +466,81 @@ defineExpose({ project })
   width: 5px;
   height: 5px;
   border-radius: 50%;
+}
+.stem:before {
+  border: 1.5px solid #22b8f0;
+  box-sizing: border-box;
+  opacity: 0;
+  pointer-events: none;
+}
+.stem:after {
   background: #189ace;
   box-shadow: 0 0 0 2px #68dbf849;
+}
+.station-labels .stem.is-live:before {
+  animation: stem-ping 2.4s cubic-bezier(0.18, 0.85, 0.32, 1) infinite;
+}
+.station-labels .stem.is-locked {
+  background: linear-gradient(#18c8ff, #5ae8ff99);
+}
+.station-labels .stem.is-locked:before {
+  border-color: #29d8ff;
+  animation: stem-lock-ping 0.68s cubic-bezier(0.16, 0.84, 0.3, 1);
+}
+@keyframes freq-lock-pop {
+  0% {
+    transform: scale(1);
+    color: #0077b6;
+    text-shadow:
+      0 0 14px #38d9ff,
+      0 0 5px white;
+  }
+  32% {
+    transform: scale(1.075);
+    color: #0284c7;
+    text-shadow:
+      0 0 18px #38d9ff,
+      0 0 6px white;
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+@keyframes freq-measuring-breathe {
+  0%,
+  100% {
+    opacity: 0.72;
+    text-shadow:
+      0 0 4px white,
+      0 0 10px #8de6ff80;
+  }
+  50% {
+    opacity: 1;
+    text-shadow:
+      0 0 6px white,
+      0 0 14px #29cfffcc;
+  }
+}
+@keyframes stem-ping {
+  0% {
+    transform: scale(1);
+    opacity: 0.72;
+  }
+  75%,
+  100% {
+    transform: scale(3.4);
+    opacity: 0;
+  }
+}
+@keyframes stem-lock-ping {
+  0% {
+    transform: scale(1);
+    opacity: 0.95;
+  }
+  100% {
+    transform: scale(4.4);
+    opacity: 0;
+  }
 }
 .amounts {
   position: relative;

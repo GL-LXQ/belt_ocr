@@ -1055,4 +1055,119 @@ describe('真实数据总览', () => {
     expect(clear).toHaveBeenCalledTimes(2)
     expect(frames.size).toBe(0)
   })
+
+  it('在线频率出数支持滚转锁定与双轨声波，同值复测触发锁定脉冲，离线保持静止', async () => {
+    const { create } = stubEngine()
+    const summary = overviewFixture('today')
+    summary.slots[0]!.latest_record = {
+      ...summary.slots[2]!.latest_record!,
+      machine_id: 5,
+      machine_name: '甲线',
+      final_frequency_hz: 43.25,
+    }
+    setupApi(() => summary)
+    let now = 1000
+    vi.spyOn(performance, 'now').mockImplementation(() => now)
+    wrapper = mount(OverviewView)
+    await flushPromises()
+
+    const point = { x: 200, y: 100, visible: true, scale: 1 }
+    const renderFrame = async (timestamp: number) => {
+      now = timestamp
+      create.mock.calls[0][2].onFrameOverlay(Array(3).fill({ frequency: point, quantity: point }))
+      await nextTick()
+    }
+
+    // 冷启动加载历史读数不误触发锁定闪烁；在线运行态双轨波形起振、锚点开启心跳。
+    await renderFrame(1100)
+    await renderFrame(1200)
+    const station1 = () => wrapper!.get('[data-frequency-id="1"]')
+    const freq1 = () => station1().get('.frequency')
+    expect(freq1().text()).toBe('43.25 Hz')
+    expect(freq1().classes()).not.toContain('is-locked')
+    expect(station1().get('.stem').classes()).toContain('is-live')
+    expect(freq1().get('.wave-main').attributes('d')).not.toBe('M0 8 L136 8')
+    expect(freq1().get('.wave-echo').attributes('d')).not.toBe('M0 8 L136 8')
+
+    // 离线工位保持双轨平线与静态锚点。
+    const station2 = wrapper.get('[data-frequency-id="2"]')
+    expect(station2.get('.stem').classes()).not.toContain('is-live')
+    expect(station2.get('.wave-main').attributes('d')).toBe('M0 8 L136 8')
+    expect(station2.get('.wave-echo').attributes('d')).toBe('M0 8 L136 8')
+
+    // 进入测频中并结算新频率 138.65 Hz：过程平滑滚转，结束锁定精确值并点亮脉冲。
+    const measuring = {
+      ...runtimeCycle('c-roll', 'RUNNING', '5'),
+      stages: {
+        cycle_start: 'success',
+        image_capture: 'success',
+        character_recognition: 'success',
+        frequency_collection: 'running',
+      },
+      final_frequency_hz: null,
+    }
+    applySnapshot(
+      overviewSnapshot([measuring], [runtimeMachine('5', { active_cycle_id: 'c-roll' })]),
+      false,
+      'sse',
+    )
+    await nextTick()
+    expect(freq1().text()).toBe('测频中')
+
+    applySnapshot(
+      overviewSnapshot(
+        [
+          {
+            ...measuring,
+            stages: { ...measuring.stages, frequency_collection: 'success' },
+            final_frequency_hz: 138.65,
+          },
+        ],
+        [runtimeMachine('5', { active_cycle_id: 'c-roll' })],
+      ),
+      false,
+      'sse',
+    )
+    await nextTick()
+    await renderFrame(1300)
+    await renderFrame(1460)
+    const midValue = Number(freq1().get('strong').text())
+    expect(midValue).toBeGreaterThan(43.25)
+    expect(midValue).toBeLessThan(138.65)
+    expect(freq1().get('strong').text()).toMatch(/^\d+\.\d{2}$/)
+
+    await renderFrame(1750)
+    expect(freq1().text()).toBe('138.65 Hz')
+    expect(freq1().classes()).toContain('is-locked')
+    expect(station1().get('.stem').classes()).toContain('is-locked')
+
+    // 新一轮测频再次结算同值 138.65 Hz：数字不抖动，直接触发锁定脉冲。
+    applySnapshot(
+      overviewSnapshot(
+        [{ ...measuring, cycle_id: 'c-same' }],
+        [runtimeMachine('5', { active_cycle_id: 'c-same' })],
+      ),
+      false,
+      'sse',
+    )
+    await nextTick()
+    applySnapshot(
+      overviewSnapshot(
+        [
+          {
+            ...measuring,
+            cycle_id: 'c-same',
+            stages: { ...measuring.stages, frequency_collection: 'success' },
+            final_frequency_hz: 138.65,
+          },
+        ],
+        [runtimeMachine('5', { active_cycle_id: 'c-same' })],
+      ),
+      false,
+      'sse',
+    )
+    await nextTick()
+    expect(freq1().text()).toBe('138.65 Hz')
+    expect(freq1().classes()).toContain('is-locked')
+  })
 })
