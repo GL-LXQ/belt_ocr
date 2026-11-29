@@ -644,8 +644,8 @@ export function createSunnyEpoxyFloorMaps(THREE, layout, anisotropy) {
     ctx.stroke()
   }
 
-  // 3. 后方仓储区底坪柔和微压深，与前方洁净智检区自然分层且保持明亮通透
-  ctx.fillStyle = 'rgba(54, 74, 98, 0.13)'
+  // 3. 后方仓储区底坪柔和压深冷灰，与前方智检区和 AGV 通道拉出清晰前中后层次
+  ctx.fillStyle = 'rgba(42, 62, 86, 0.24)'
   ctx.fillRect(toX(-17.8), toY(sec1EndZ - 0.4), scX(35.6), scY(rackFrontZ + 0.3 - (sec1EndZ - 0.4)))
 
   // 4. 4 条纵向过道：极克制浅调通道底色（去掉繁杂黄线与中心虚线）

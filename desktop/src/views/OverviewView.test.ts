@@ -990,7 +990,9 @@ describe('真实数据总览', () => {
     )
     await nextTick()
     const point = { x: 200, y: 100, visible: true, scale: 1 }
-    create.mock.calls[0][2].onFrameOverlay(Array(3).fill({ frequency: point, quantity: point }))
+    create.mock.calls[0][2].onFrameOverlay(
+      Array(3).fill({ frequency: point, quantity: point, badge: point, holo: point }),
+    )
     for (const slot of [1, 3]) {
       const label = wrapper.get('[data-frequency-id="' + slot + '"] .frequency')
       expect(label.classes()).toContain('is-idle')
@@ -1074,7 +1076,9 @@ describe('真实数据总览', () => {
     const point = { x: 200, y: 100, visible: true, scale: 1 }
     const renderFrame = async (timestamp: number) => {
       now = timestamp
-      create.mock.calls[0][2].onFrameOverlay(Array(3).fill({ frequency: point, quantity: point }))
+      create.mock.calls[0][2].onFrameOverlay(
+        Array(3).fill({ frequency: point, quantity: point, badge: point, holo: point }),
+      )
       await nextTick()
     }
 
@@ -1086,6 +1090,8 @@ describe('真实数据总览', () => {
     expect(freq1().text()).toBe('43.25 Hz')
     expect(freq1().classes()).not.toContain('is-locked')
     expect(station1().get('.stem').classes()).toContain('is-live')
+    expect(wrapper.get('[data-badge-id="1"]').text()).toContain('甲线')
+    expect(wrapper.get('[data-holo-id="1"]').classes()).not.toContain('is-active')
     expect(freq1().get('.wave-main').attributes('d')).not.toBe('M0 8 L136 8')
     expect(freq1().get('.wave-echo').attributes('d')).not.toBe('M0 8 L136 8')
 
@@ -1113,6 +1119,7 @@ describe('真实数据总览', () => {
     )
     await nextTick()
     expect(freq1().text()).toBe('测频中')
+    expect(wrapper.get('[data-holo-id="1"]').classes()).toContain('is-active')
 
     applySnapshot(
       overviewSnapshot(

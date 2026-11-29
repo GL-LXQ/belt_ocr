@@ -72,7 +72,7 @@ export function createFactoryBackdrop(THREE, options = {}) {
   // AGV 全程在中景主干道 (Z = -1.80) 与岛台后方 (Z = 0.25 ~ 1.90) 作业，100% 留在默认画幅内
   const machineXs = [-4.95, -0.15, 4.65]
   const machineZ = 4.5
-  const machineScale = 1.38
+  const machineScale = 1.46
   const islandHeight = 0.055
   const binOffsetX = 2.4
   const dropZoneZ = 2.75
@@ -575,12 +575,12 @@ export function createFactoryBackdrop(THREE, options = {}) {
   const rimBeamThick = 0.072
   const palletH = 0.135
 
-  // 85% 明亮蜂蜜暖黄 4 档色盘（恢复经典高质感瓦楞纸箱）
+  // 85% 柔雅浅牛皮纸色盘（保持清晰立体感，同时收低饱和度让视线集中在前景皮带机）
   const honeyPalette = [
-    new THREE.Color('#eab96f'),
-    new THREE.Color('#f3ca82'),
-    new THREE.Color('#e2a659'),
-    new THREE.Color('#f7d99c'),
+    new THREE.Color('#d8be98'),
+    new THREE.Color('#e1cba9'),
+    new THREE.Color('#ceaf84'),
+    new THREE.Color('#e7d5b8'),
   ]
 
   // 15% 奶油白品牌彩条箱 + 浅天蓝/暖杏色工业零件盒

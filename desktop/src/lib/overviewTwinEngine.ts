@@ -27,6 +27,8 @@ export interface StationAnchor {
 export interface StationProjection {
   frequency: StationAnchor
   quantity: StationAnchor
+  badge: StationAnchor
+  holo: StationAnchor
 }
 export interface OverviewTwinCallbacks {
   onSelectMachine(slot: OverviewScope): void
@@ -134,20 +136,28 @@ export function createOverviewTwinEngine(
       outPos.set(2.3, 4.9, 0.6)
       outLook.set(-2.6, 2.8, -8.2)
     } else {
-      outPos.set(0.18, 5.25, 14.55 + Math.max(0, (1.74 - width / height) * 4.6))
-      outLook.set(0, 2.98, 1.2)
+      // 全景采用紧致微俯视视角（约 13° 俯角），按当前画幅宽高比精确推算距机台距离，三机饱满居中且完整展示后景货架层次。
+      const aspect = Math.max(1.0, width / height)
+      const pitch = 0.225
+      const dist = 7.18 / (aspect * Math.tan(Math.PI / 8)) + 0.44
+      outLook.set(0.02, 2.62, 3.65)
+      outPos.set(
+        outLook.x + 0.08,
+        outLook.y + dist * Math.sin(pitch),
+        outLook.z + dist * Math.cos(pitch),
+      )
       if (!touring) return
       const phase = (driftSeconds / TOUR_DWELL_SECONDS) * Math.PI
       const sweep = -Math.cos(phase)
-      const yaw = sweep * 0.115
-      const zoomScale = 1 - sweep * 0.025
+      const yaw = sweep * 0.055
+      const zoomScale = 1.03 - sweep * 0.02
       const relX = (outPos.x - outLook.x) * zoomScale
       const relZ = (outPos.z - outLook.z) * zoomScale
       const cos = Math.cos(yaw)
       const sin = Math.sin(yaw)
       outPos.x = outLook.x + relX * cos + relZ * sin
       outPos.z = outLook.z - relX * sin + relZ * cos
-      outPos.y += Math.sin(phase) * 0.22
+      outPos.y += Math.sin(phase) * 0.18
     }
   }
 
@@ -184,17 +194,24 @@ export function createOverviewTwinEngine(
   }
 
   const anchors = workshop.zones.map((zone) => {
-    const position = (x: number, y: number) =>
+    const position = (x: number, y: number, z = 0.12) =>
       new THREE.Vector3(
         zone.x + x * workshop.scale,
         workshop.baseY + y * workshop.scale,
-        zone.z + 0.12 * workshop.scale,
+        zone.z + z * workshop.scale,
       )
-    return { frequency: position(-0.88, 1.26), quantity: position(0.94, 1.44) }
+    return {
+      frequency: position(-0.84, 1.28),
+      quantity: position(1.02, 1.48),
+      badge: position(0.16, 2.5, 0),
+      holo: position(0.06, 1.5, 0.24),
+    }
   })
   const projected = anchors.map(() => ({
     frequency: { x: 0, y: 0, scale: 1, visible: false },
     quantity: { x: 0, y: 0, scale: 1, visible: false },
+    badge: { x: 0, y: 0, scale: 1, visible: false },
+    holo: { x: 0, y: 0, scale: 1, visible: false },
   }))
   function project(point: THREE.Vector3, anchor: StationAnchor) {
     projectPoint.copy(point).project(camera)
@@ -266,6 +283,8 @@ export function createOverviewTwinEngine(
       anchors.forEach((pair, i) => {
         project(pair.frequency, projected[i].frequency)
         project(pair.quantity, projected[i].quantity)
+        project(pair.badge, projected[i].badge)
+        project(pair.holo, projected[i].holo)
       })
       callbacks.onFrameOverlay(projected)
     }

@@ -14,12 +14,13 @@ export function createMachineMaterials() {
   const cameraPlateTex = createCameraPlateTexture()
 
   return {
+    // 机身主壳采用深石墨钛蓝灰金属清漆，与浅色阳光厂房和拉丝亮银滚筒拉开主角反差。
     ceramicWhiteMat: new THREE.MeshPhysicalMaterial({
-      color: 0xf9fcff,
-      roughness: 0.16,
-      metalness: 0.05,
-      clearcoat: 0.92,
-      clearcoatRoughness: 0.08,
+      color: 0x2d435d,
+      roughness: 0.24,
+      metalness: 0.44,
+      clearcoat: 0.82,
+      clearcoatRoughness: 0.11,
     }),
     brushedAlumMat: new THREE.MeshStandardMaterial({
       color: 0xe2ecf7,
@@ -60,9 +61,9 @@ export function createMachineMaterials() {
       metalness: 0.14,
     }),
     darkAnodizedMat: new THREE.MeshStandardMaterial({
-      color: 0x3b4e64,
-      roughness: 0.28,
-      metalness: 0.52,
+      color: 0x192433,
+      roughness: 0.3,
+      metalness: 0.56,
     }),
     chromeSteelMat: new THREE.MeshStandardMaterial({
       color: 0xedf3fb,

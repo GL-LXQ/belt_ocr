@@ -21,13 +21,13 @@ export function createBeltMachineLine(THREE, backdrop, slots) {
   const islandCenterX = 0.0
   const islandCenterZ = 4.38
 
-  // 深冷太空灰蓝哑光悬浮智检岛台（强烈托出 3 台珍珠白皮带机，彻底消除白叠白粘连）
+  // 冷银灰哑光悬浮智检展台（稳托深石墨钛蓝灰主角机台，上下明暗反差干脆利落）
   const islandTopGeo = createBeveledBox(islandW, islandH, islandD, 0.24, 0.014)
   const islandTopMat = new THREE.MeshPhysicalMaterial({
-    color: '#25364a',
-    roughness: 0.42,
-    metalness: 0.26,
-    clearcoat: 0.3,
+    color: '#8fa4b8',
+    roughness: 0.38,
+    metalness: 0.32,
+    clearcoat: 0.26,
     clearcoatRoughness: 0.24,
     envMapIntensity: 0.72,
   })
@@ -37,12 +37,12 @@ export function createBeltMachineLine(THREE, backdrop, slots) {
   islandTopMesh.receiveShadow = true
   group.add(islandTopMesh)
 
-  // 岛台顶面极细冷银色金属内嵌饰条，增强旗舰级精密工业质感
+  // 岛台顶面极细亮冷银色金属内嵌饰条，增强旗舰级精密工业质感
   const islandRimGeo = createBeveledBox(islandW - 0.16, 0.008, islandD - 0.16, 0.2, 0.003)
   const islandRimMat = new THREE.MeshStandardMaterial({
-    color: '#5a7390',
-    roughness: 0.34,
-    metalness: 0.62,
+    color: '#c8d7e6',
+    roughness: 0.3,
+    metalness: 0.64,
   })
   const islandRimMesh = new THREE.Mesh(islandRimGeo, islandRimMat)
   islandRimMesh.position.set(islandCenterX, islandH + 0.014, islandCenterZ)
@@ -313,14 +313,64 @@ export function createBeltMachineLine(THREE, backdrop, slots) {
     return binRoot
   }
 
-  const machineShadowGeo = new THREE.PlaneGeometry(4.1, 1.68)
+  const machineShadowGeo = new THREE.PlaneGeometry(4.32, 1.76)
   machineShadowGeo.rotateX(-Math.PI / 2)
+
+  // 工位岛台平贴式深色定位衬垫与极细状态框线（零厚重感，从脚下托出三台主角领地）。
+  const bayPadGeo = new THREE.PlaneGeometry(4.14, 1.56)
+  bayPadGeo.rotateX(-Math.PI / 2)
+  const bayPadMat = new THREE.MeshStandardMaterial({
+    color: '#31465c',
+    roughness: 0.48,
+    metalness: 0.28,
+  })
+  const bayHalfW = 2.09
+  const bayHalfD = 0.8
+  const bayFrameGeo = new THREE.BufferGeometry()
+  bayFrameGeo.setAttribute(
+    'position',
+    new THREE.Float32BufferAttribute(
+      [
+        -bayHalfW,
+        0,
+        -bayHalfD,
+        bayHalfW,
+        0,
+        -bayHalfD,
+        bayHalfW,
+        0,
+        bayHalfD,
+        -bayHalfW,
+        0,
+        bayHalfD,
+      ],
+      3,
+    ),
+  )
+  const bayFrameMats = []
 
   const stations = []
   const hits = []
   for (let i = 0; i < backdrop.machineZones.length; i++) {
     const mz = backdrop.machineZones[i]
     const dz = backdrop.dropZones[i]
+
+    const bayCenterX = mz.x + 0.11 * machineScale
+    const bayPad = new THREE.Mesh(bayPadGeo, bayPadMat)
+    bayPad.position.set(bayCenterX, islandH + 0.017, mz.z)
+    bayPad.receiveShadow = true
+    group.add(bayPad)
+
+    const bayFrameMat = new THREE.LineBasicMaterial({
+      color: '#42e4ff',
+      transparent: true,
+      opacity: 0.52,
+      depthWrite: false,
+    })
+    const bayFrame = new THREE.LineLoop(bayFrameGeo, bayFrameMat)
+    bayFrame.position.set(bayCenterX, islandH + 0.02, mz.z)
+    group.add(bayFrame)
+    bayFrameMats.push(bayFrameMat)
 
     const machine = createBeltMachine(materials, slots[i])
     machine.group.scale.setScalar(machineScale)
@@ -330,10 +380,10 @@ export function createBeltMachineLine(THREE, backdrop, slots) {
 
     // 不可见紧凑点击碰撞盒（覆盖整机与底座贯穿黑晶屏，确保点击任意机台 100% 精准唤出诊断卡）
     const hitBox = new THREE.Mesh(
-      new THREE.BoxGeometry(3.86, 3.3, 1.65),
+      new THREE.BoxGeometry(4.1, 3.5, 1.75),
       new THREE.MeshBasicMaterial({ visible: false }),
     )
-    hitBox.position.set(mz.x + 0.15, islandH + 1.65, mz.z)
+    hitBox.position.set(mz.x + 0.16, islandH + 1.75, mz.z)
     hitBox.userData.machineIndex = i
     group.add(hitBox)
     hits.push(hitBox)
@@ -384,9 +434,17 @@ export function createBeltMachineLine(THREE, backdrop, slots) {
         placeEmptyBin(st)
       }
       st.machine.sync(st.slot, stageOf(st), st.selected)
-      islandFrontSegMats[index].color.set(
-        st.slot.slotState === 'fault' ? '#ff353d' : st.slot.configured ? '#42e4ff' : '#647b8c',
-      )
+      const accentColor =
+        st.slot.slotState === 'fault'
+          ? '#ff353d'
+          : st.slot.needsReview && st.slot.configured
+            ? '#ffb84d'
+            : st.slot.configured
+              ? '#42e4ff'
+              : '#647b8c'
+      islandFrontSegMats[index].color.set(accentColor)
+      bayFrameMats[index].color.set(accentColor)
+      bayFrameMats[index].opacity = st.slot.configured ? 0.56 : 0.22
     }
   }
 

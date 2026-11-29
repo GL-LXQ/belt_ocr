@@ -128,6 +128,21 @@ export function createBeltMachine(shared, slot) {
     outerLip.position.z = halfDepth + 0.0155
     group.add(outerLip)
 
+    // 滚筒外缘深钛灰倒角环与极细阳极蓝精密环，保持轻盈轮廓同时提升机械层次。
+    const darkBevelRing = new THREE.Mesh(
+      new THREE.TorusGeometry(radius * 0.905, Math.max(0.0045, radius * 0.015), 10, 48),
+      darkAnodizedMat,
+    )
+    darkBevelRing.position.z = halfDepth + 0.014
+    group.add(darkBevelRing)
+
+    const precisionAccentRing = new THREE.Mesh(
+      new THREE.TorusGeometry(radius * 0.845, Math.max(0.0028, radius * 0.0085), 8, 48),
+      lensAccentMat,
+    )
+    precisionAccentRing.position.z = halfDepth + 0.0135
+    group.add(precisionAccentRing)
+
     const faceGeo = new THREE.CircleGeometry(radius * 0.96, 48)
     const faceMat = isDrive ? driveRollerFaceMat : drivenRollerFaceMat
     const frontFace = new THREE.Mesh(faceGeo, faceMat)
@@ -218,11 +233,29 @@ export function createBeltMachine(shared, slot) {
   topDeck.receiveShadow = true
   group.add(topDeck)
 
-  // 两侧悬浮冰川青光缝（正面光缝下移至贯穿黑晶屏底缘作为呼吸灯丝）
+  // 两侧悬浮冰川青光缝、散热刻槽与四角微定位销，零厚重感提升精密细节。
   for (const sx of [-1.255, 1.475]) {
     const seamSide = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.015, 0.78), ledMat)
     seamSide.position.set(sx, 0.224, 0)
     group.add(seamSide)
+
+    const sideSign = sx < 0 ? -1 : 1
+    for (const ventOffset of [-0.14, -0.05, 0.04, 0.13]) {
+      const ventSlot = new THREE.Mesh(new THREE.BoxGeometry(0.014, 0.014, 0.058), darkAnodizedMat)
+      ventSlot.position.set(sx + sideSign * 0.022, 0.34, ventOffset)
+      group.add(ventSlot)
+    }
+  }
+  const deckPinGeo = new THREE.CylinderGeometry(0.016, 0.016, 0.014, 14)
+  for (const [px, pz] of [
+    [-1.16, -0.34],
+    [1.38, -0.34],
+    [-1.16, 0.34],
+    [1.38, 0.34],
+  ]) {
+    const pin = new THREE.Mesh(deckPinGeo, chromeSteelMat)
+    pin.position.set(px, 0.474, pz)
+    group.add(pin)
   }
 
   // 微仰 12° 贯穿式黑晶仪表条（纵向借入深色底盘，高度拉至 ~0.42m 实景，直面主视角零畸变）
@@ -626,6 +659,52 @@ export function createBeltMachine(shared, slot) {
   glassHood.renderOrder = 2
   group.add(glassHood)
 
+  // 透明弧面罩前后边缘的极细冰川青折射勾边，保持通透感同时在亮厂房里勾出清晰拱线。
+  const archCurve = new THREE.CurvePath()
+  archCurve.add(
+    new THREE.LineCurve3(new THREE.Vector3(-hw, 0, 0), new THREE.Vector3(-hw, hh - r, 0)),
+  )
+  archCurve.add(
+    new THREE.QuadraticBezierCurve3(
+      new THREE.Vector3(-hw, hh - r, 0),
+      new THREE.Vector3(-hw, hh, 0),
+      new THREE.Vector3(-hw + r, hh, 0),
+    ),
+  )
+  archCurve.add(
+    new THREE.LineCurve3(new THREE.Vector3(-hw + r, hh, 0), new THREE.Vector3(hw - r, hh, 0)),
+  )
+  archCurve.add(
+    new THREE.QuadraticBezierCurve3(
+      new THREE.Vector3(hw - r, hh, 0),
+      new THREE.Vector3(hw, hh, 0),
+      new THREE.Vector3(hw, hh - r, 0),
+    ),
+  )
+  archCurve.add(new THREE.LineCurve3(new THREE.Vector3(hw, hh - r, 0), new THREE.Vector3(hw, 0, 0)))
+  const archPoints = archCurve.getPoints(36)
+  const rimCoords = []
+  for (const rz of [-0.262, 0.262]) {
+    for (let i = 0; i < archPoints.length - 1; i++) {
+      const a = archPoints[i]
+      const b = archPoints[i + 1]
+      rimCoords.push(a.x, a.y, rz, b.x, b.y, rz)
+    }
+  }
+  const hoodRimGeo = new THREE.BufferGeometry()
+  hoodRimGeo.setAttribute('position', new THREE.Float32BufferAttribute(rimCoords, 3))
+  const hoodRimMat = new THREE.LineBasicMaterial({
+    color: 0x52d6ff,
+    transparent: true,
+    opacity: 0.46,
+    depthWrite: false,
+  })
+  const hoodRim = new THREE.LineSegments(hoodRimGeo, hoodRimMat)
+  hoodRim.name = '透明罩光边'
+  hoodRim.position.set(CAMERA_COLUMN_X, 1.38, 0.01)
+  hoodRim.renderOrder = 3
+  group.add(hoodRim)
+
   // 罩体顶部极细拉丝银压条 + 冰川青微光高光丝，精致且克制
   const hoodTopTrim = new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.012, 0.022), chromeSteelMat)
   hoodTopTrim.position.set(CAMERA_COLUMN_X, 1.724, 0.255)
@@ -635,7 +714,7 @@ export function createBeltMachine(shared, slot) {
   hoodGlowHairline.position.set(CAMERA_COLUMN_X, 1.724, 0.268)
   group.add(hoodGlowHairline)
 
-  // 未来洁净感点缀 2：视觉相机正下方的冰川青 OCR 柔和扫描光幕 + 带面激光细线
+  // 未来洁净感点缀 2：视觉相机正下方的冰川青 OCR 柔和扫描光幕、带面激光细线与短促冷白频闪
   const scanFanGeo = new THREE.CylinderGeometry(0.045, 0.26, 0.48, 4, 1, true)
   scanFanGeo.rotateY(Math.PI / 4)
   const scanFanMat = new THREE.MeshBasicMaterial({
@@ -665,6 +744,24 @@ export function createBeltMachine(shared, slot) {
   scanLine.position.set(CAMERA_COLUMN_X, 1.385, 0)
   scanLine.renderOrder = 3
   group.add(scanLine)
+
+  const strobeFlashMat = new THREE.MeshBasicMaterial({
+    color: 0xdff8ff,
+    transparent: true,
+    opacity: 0.0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  })
+  const strobeFlash = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.44, BELT_WIDTH + 0.04),
+    strobeFlashMat,
+  )
+  strobeFlash.name = '频闪光斑'
+  strobeFlash.rotation.x = -Math.PI / 2
+  strobeFlash.position.set(CAMERA_COLUMN_X, 1.388, 0)
+  strobeFlash.visible = false
+  strobeFlash.renderOrder = 3
+  group.add(strobeFlash)
 
   // 同步滑台、皮带曲面与机座上的张紧指示。
   let configured
@@ -708,7 +805,17 @@ export function createBeltMachine(shared, slot) {
       }
     }
 
-    if (!running) return
+    if (!running) {
+      strobeFlash.visible = false
+      strobeFlashMat.opacity = 0
+      return
+    }
+
+    // 呼应海康 Line1 频闪：扫描周期内给出短促干净的冷白补光微闪。
+    const strobePhase = (scanClock * 0.36) % 1
+    const strobePower = strobePhase < 0.16 ? Math.sin((strobePhase / 0.16) * Math.PI) : 0
+    strobeFlashMat.opacity = strobePower * 0.34
+    strobeFlash.visible = strobePower > 0.01
 
     scanLine.position.x = CAMERA_COLUMN_X + Math.sin(scanClock * 0.85) * 0.14
     colPulseBead.position.y = 0.72 + ((scanClock * 0.22) % 1) * 1.32
@@ -737,6 +844,7 @@ export function createBeltMachine(shared, slot) {
     colPulseBead,
     scanFan,
     scanLine,
+    strobeFlash,
     frontPlate,
     screenSweep,
   ])
@@ -753,6 +861,7 @@ export function createBeltMachine(shared, slot) {
     ringLightMat,
     barLightDiffMat,
     crownCoreMat,
+    strobeFlashMat,
   ])
   const lamps = new Map()
   group.traverse((part) => {
@@ -766,14 +875,15 @@ export function createBeltMachine(shared, slot) {
       for (const [mesh, litMaterial] of lamps) {
         mesh.material = configured ? litMaterial : darkAnodizedMat
       }
-      scanFan.visible = scanLine.visible = colPulseBead.visible = configured
+      scanFan.visible = scanLine.visible = colPulseBead.visible = hoodRim.visible = configured
       frontPlate.material.emissiveIntensity = configured ? 0.94 : 0.12
       screenSweep.visible = false
       screenSweepT = 1
       if (!configured) {
         extension = 0
         applyTension(extension)
-        scanFanMat.opacity = scanLineMat.opacity = 0
+        scanFanMat.opacity = scanLineMat.opacity = strobeFlashMat.opacity = 0
+        strobeFlash.visible = false
       }
     }
     const lines = configured ? slot.displayLines : undefined

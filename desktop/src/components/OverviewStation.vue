@@ -13,6 +13,7 @@ import type { StationAnchor, StationProjection } from '../lib/overviewTwinEngine
 
 const ROLL_DURATION_MS = 380
 const LOCK_PULSE_MS = 720
+const HOLO_HOLD_MS = 2200
 
 const props = defineProps<{
   slot: OverviewSlotMachine
@@ -27,12 +28,24 @@ const props = defineProps<{
 const emit = defineEmits<{ select: []; abnormal: []; review: [] }>()
 const frequency = ref<HTMLElement>(),
   quantity = ref<HTMLElement>(),
+  badge = ref<HTMLElement>(),
+  holo = ref<HTMLElement>(),
   wave = ref<SVGPathElement>(),
   echoWave = ref<SVGPathElement>()
 const idle = computed(
   () => props.slot.slotState === 'disconnected' || props.slot.slotState === 'disabled',
 )
 const live = computed(() => props.slot.slotState === 'running')
+const holoBurst = ref(false)
+const holoPrimary = computed(
+  () => props.slot.ocrSlots.longText || props.slot.ocrSlots.serials[0] || '',
+)
+const holoSecondary = computed(() =>
+  props.slot.ocrSlots.longText ? props.slot.ocrSlots.serials[0] || '' : '',
+)
+const holoVisible = computed(
+  () => props.slot.configured && (props.slot.scanning || (holoBurst.value && !!holoPrimary.value)),
+)
 const frequencyText = computed(() =>
   props.slot.frequencyStatus === 'value'
     ? String(props.slot.frequencyHz)
@@ -57,6 +70,9 @@ const recent = computed(() =>
       )
     : '—',
 )
+const sharePercent = computed(() =>
+  props.slot.share == null ? 0 : Math.min(100, Math.max(0, props.slot.share)),
+)
 
 let hasProjected = false
 let lastWave = 0
@@ -66,6 +82,23 @@ let lastSettledHz: number | null =
 let rollState: { from: number; to: number; decimals: number; start: number | null } | null = null
 let lockTimer: ReturnType<typeof setTimeout> | undefined
 let retriggerTimer: ReturnType<typeof setTimeout> | undefined
+let holoTimer: ReturnType<typeof setTimeout> | undefined
+
+watch(
+  () => [props.slot.machineId, props.slot.ocrFinalizedKey] as const,
+  ([machineId, key], [prevMachineId, prevKey]) => {
+    clearTimeout(holoTimer)
+    if (machineId !== prevMachineId || !key || key === prevKey || !hasProjected || props.fallback) {
+      holoBurst.value = false
+      return
+    }
+    holoBurst.value = true
+    holoTimer = setTimeout(() => {
+      holoBurst.value = false
+      holoTimer = undefined
+    }, HOLO_HOLD_MS)
+  },
+)
 
 function triggerLockPulse() {
   clearTimeout(lockTimer)
@@ -146,6 +179,7 @@ watch(
 onBeforeUnmount(() => {
   clearTimeout(lockTimer)
   clearTimeout(retriggerTimer)
+  clearTimeout(holoTimer)
 })
 
 function buildWave(phase: number, amplitude: number, cycles: number, jagged = false) {
@@ -191,6 +225,8 @@ function project(pair: StationProjection, now: number) {
   if (!frequency.value || !quantity.value || !props.labels) return
   place(frequency.value, pair.frequency)
   place(quantity.value, pair.quantity)
+  if (badge.value && pair.badge) place(badge.value, pair.badge)
+  if (holo.value && pair.holo) place(holo.value, pair.holo)
   if (!wave.value || !pair.frequency.visible || now - lastWave < 32) return
   lastWave = now
 
@@ -259,6 +295,46 @@ defineExpose({ project })
     </div>
     <template v-if="slot.configured && (labels || fallback)">
       <div
+        v-if="!fallback"
+        ref="badge"
+        :class="['anchor', { 'is-dimmed': dimmed }]"
+        :data-badge-id="slot.slotIndex"
+      >
+        <div class="stack">
+          <button
+            class="station-badge"
+            :class="{
+              'is-selected': selected,
+              'is-live': live,
+              'is-scanning': slot.scanning,
+              'is-fault': slot.slotState === 'fault',
+              'is-review': slot.needsReview && slot.slotState !== 'fault',
+            }"
+            :aria-label="'聚焦' + slot.name"
+            @click="emit('select')"
+          >
+            <i class="badge-dot" />
+            <span class="badge-code">{{ slot.slotCode }}</span>
+            <span class="badge-name">{{ slot.name }}</span>
+          </button>
+          <i class="badge-stem" />
+        </div>
+      </div>
+      <div
+        v-if="!fallback"
+        ref="holo"
+        :class="['anchor', 'holo-anchor', { 'is-dimmed': dimmed, 'is-active': holoVisible }]"
+        :data-holo-id="slot.slotIndex"
+      >
+        <div class="stack">
+          <div class="holo-plate">
+            <span v-if="holoPrimary" class="holo-code">{{ holoPrimary }}</span>
+            <span v-else class="holo-scanning">OCR 扫读中</span>
+            <small v-if="holoSecondary">{{ holoSecondary }}</small>
+          </div>
+        </div>
+      </div>
+      <div
         ref="frequency"
         :class="['anchor', { 'is-dimmed': dimmed }]"
         :data-frequency-id="slot.slotIndex"
@@ -321,13 +397,21 @@ defineExpose({ project })
               :aria-label="'查看' + slot.name + '诊断'"
               @click="emit('select')"
             >
-              <span
-                ><small>{{ periodLabels[period] }}检测</small><strong>{{ total }}</strong></span
-              >
-              <span
-                ><small>{{ period === 'today' ? '近1小时' : '日均检测' }}</small
-                ><strong>{{ recent }}</strong></span
-              >
+              <div class="quantity-metrics">
+                <span
+                  ><small>{{ periodLabels[period] }}检测</small><strong>{{ total }}</strong></span
+                >
+                <span
+                  ><small>{{ period === 'today' ? '近1小时' : '日均检测' }}</small
+                  ><strong>{{ recent }}</strong></span
+                >
+              </div>
+              <div v-if="!fallback" class="quantity-share" aria-hidden="true">
+                <span class="share-track"
+                  ><i class="share-fill" :style="{ width: sharePercent + '%' }"
+                /></span>
+                <em>{{ slot.share == null ? '—' : Math.round(sharePercent) + '%' }}</em>
+              </div>
             </button>
             <button
               v-if="slot.slotState === 'fault'"
@@ -451,11 +535,162 @@ defineExpose({ project })
   color: #946018;
 }
 .stem {
-  height: 22px;
+  height: 16px;
   width: 1px;
   background: linear-gradient(#158fc2ad, #3dbaff50);
   position: relative;
   transition: background 0.25s ease;
+}
+.station-badge {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid #60dcff73;
+  background: linear-gradient(155deg, rgba(12, 26, 44, 0.82), rgba(7, 18, 32, 0.74));
+  box-shadow:
+    0 6px 18px #07142640,
+    inset 0 1px 0 #ffffff29;
+  color: #f0f8ff;
+  font: 650 13px/1.25 var(--el-font-family);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color 0.2s ease,
+    box-shadow 0.2s ease;
+}
+.station-badge.is-selected {
+  border-color: #66e4ff;
+  box-shadow:
+    0 0 0 1px #66e4ff66,
+    0 8px 20px #07223d52;
+}
+.station-badge.is-review {
+  border-color: #ffb84d94;
+}
+.station-badge.is-fault {
+  border-color: #ff565ba6;
+}
+.badge-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #7c95aa;
+  flex-shrink: 0;
+}
+.station-badge.is-live .badge-dot {
+  background: #42e8ff;
+  box-shadow: 0 0 8px #42e8ff;
+}
+.station-badge.is-scanning .badge-dot {
+  animation: badge-dot-pulse 1.1s ease-in-out infinite;
+}
+.station-badge.is-review .badge-dot {
+  background: #ffb84d;
+  box-shadow: 0 0 8px #ffb84d;
+}
+.station-badge.is-fault .badge-dot {
+  background: #ff5257;
+  box-shadow: 0 0 8px #ff5257;
+}
+.badge-code {
+  font: 800 13.5px var(--ov-mono);
+  color: #7ee8ff;
+}
+.badge-name {
+  max-width: 136px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.badge-stem {
+  width: 1px;
+  height: 12px;
+  background: linear-gradient(#5cd8ff8c, transparent);
+}
+.holo-anchor {
+  opacity: 0;
+  transition: opacity 0.36s ease;
+}
+.holo-anchor.is-active {
+  opacity: 1;
+}
+.holo-anchor.is-dimmed.is-active {
+  opacity: 0.38;
+}
+.holo-plate {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 3px 7px;
+  background:
+    repeating-linear-gradient(
+      0deg,
+      rgba(90, 224, 255, 0.06) 0px,
+      rgba(90, 224, 255, 0.06) 1px,
+      transparent 1px,
+      transparent 4px
+    ),
+    linear-gradient(180deg, rgba(10, 34, 58, 0.28), rgba(6, 24, 44, 0.18));
+  border-radius: 4px;
+  transform: perspective(420px) rotateX(8deg);
+  white-space: nowrap;
+}
+.holo-plate:before,
+.holo-plate:after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  border-top: 1.5px solid #5ce4ffbf;
+  border-bottom: 1.5px solid #5ce4ffbf;
+}
+.holo-plate:before {
+  left: 0;
+  border-left: 1.5px solid #5ce4ffbf;
+}
+.holo-plate:after {
+  right: 0;
+  border-right: 1.5px solid #5ce4ffbf;
+}
+.holo-code {
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font: 750 10px/1.2 var(--ov-mono);
+  color: #f0fcff;
+  letter-spacing: 0.01em;
+  text-shadow:
+    0 0 6px #18c8ff,
+    0 1px 3px #071f36cc;
+}
+.holo-scanning {
+  font: 700 10px/1.2 var(--el-font-family);
+  color: #d9f8ff;
+  letter-spacing: 0.06em;
+  text-shadow:
+    0 0 6px #24d2ff,
+    0 1px 3px #071f36bb;
+}
+.holo-plate small {
+  font: 700 10px/1.15 var(--ov-mono);
+  color: #8eeeff;
+  text-shadow: 0 1px 2px #071f36cc;
+}
+@keyframes badge-dot-pulse {
+  0%,
+  100% {
+    opacity: 0.65;
+    transform: scale(0.9);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.22);
+  }
 }
 .stem:before,
 .stem:after {
@@ -547,29 +782,91 @@ defineExpose({ project })
 }
 .quantity {
   display: flex;
-  align-items: center;
-  gap: 11px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
   border: 0;
   background: transparent;
   cursor: pointer;
   pointer-events: auto;
   padding: 3px;
 }
-.quantity span + span {
-  padding-left: 11px;
+.quantity-metrics {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.station-labels .quantity {
+  position: relative;
+  padding: 6px 12px 6px 14px;
+  border-radius: 10px;
+  border: 1px solid #5cd8ff5c;
+  background: linear-gradient(155deg, rgba(11, 24, 40, 0.7), rgba(7, 17, 30, 0.6));
+  box-shadow:
+    0 6px 18px rgba(7, 19, 34, 0.28),
+    inset 0 1px 0 #ffffff24;
+  color: #f4fbff;
+  text-shadow: 0 1px 4px rgba(5, 16, 30, 0.55);
+  overflow: hidden;
+}
+.station-labels .quantity:before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--station-color);
+  box-shadow: 0 0 8px var(--station-color);
+}
+.quantity-metrics span + span {
+  padding-left: 12px;
   border-left: 1px solid #2e74995c;
   color: #007eb5;
+}
+.station-labels .quantity-metrics span + span {
+  border-left-color: #7ee8ff3d;
+  color: #66e6ff;
 }
 .quantity strong,
 .quantity small {
   display: block;
 }
 .quantity small {
-  font: 700 10px var(--el-font-family);
+  font: 700 10.5px var(--el-font-family);
   color: #2c4e72;
 }
+.station-labels .quantity small {
+  color: #a8cde6;
+}
 .quantity strong {
-  font: 800 25px/1.1 var(--ov-mono);
+  font: 800 28px/1.05 var(--ov-mono);
+}
+.quantity-share {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.share-track {
+  flex: 1;
+  height: 3.5px;
+  border-radius: 999px;
+  background: rgba(148, 196, 232, 0.22);
+  overflow: hidden;
+}
+.share-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--station-color), #a6f2ff);
+  box-shadow: 0 0 6px var(--station-color);
+  transition: width 0.5s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.quantity-share em {
+  font: 700 10px/1 var(--ov-mono);
+  font-style: normal;
+  color: #b7d8ee;
 }
 .action {
   pointer-events: auto;
@@ -583,7 +880,7 @@ defineExpose({ project })
 .station-labels .action {
   position: absolute;
   left: 50%;
-  bottom: calc(100% + 3px);
+  bottom: calc(100% + 5px);
   transform: translateX(-50%);
 }
 .fault {
