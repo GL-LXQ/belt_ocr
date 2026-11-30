@@ -8,11 +8,11 @@ export interface ChartHover {
   x: number
   y: number
 }
-const left = 32,
+const minLeft = 32,
   right = 10
 
 /** 将两张 Canvas 上的指针坐标换算成相同的相对时段。 */
-export function hitChartBucket(x: number, width: number, count: number) {
+export function hitChartBucket(x: number, width: number, count: number, left = minLeft) {
   if (!count || x < left || x >= width - right) return null
   return Math.floor(((x - left) * count) / (width - left - right))
 }
@@ -38,10 +38,12 @@ function drawAxes(
   const base = height - (large ? 22 : 19),
     top = large ? 13 : 11
   const ceiling = Math.max(2, Math.ceil(maximum / 2) * 2)
+  ctx.font = (large ? '12px ' : '10px ') + OVERVIEW_MONO_FONT
+  const left = Math.max(minLeft, Math.ceil(ctx.measureText(String(ceiling)).width) + 8)
+  if (width <= left + right) return null
   const step = (width - left - right) / labels.length
   const x = (index: number) => left + (index + 0.5) * step
   const y = (value: number) => base - (value / ceiling) * (base - top)
-  ctx.font = (large ? '12px ' : '10px ') + OVERVIEW_MONO_FONT
   ctx.fillStyle = '#d0e1ee'
   ctx.strokeStyle = 'rgba(211,233,248,.18)'
   ctx.lineWidth = 1
@@ -79,7 +81,7 @@ function drawAxes(
     ctx.stroke()
   }
   ctx.setLineDash([])
-  return { ctx, x, y, base, step }
+  return { ctx, x, y, base, step, left }
 }
 
 /** 绘制已发生时段的检测量，当前桶使用冰川青渐变，未来桶留空。 */
@@ -115,6 +117,7 @@ export function drawTrendChart(
     ctx.roundRect(x(i) - width / 2, top, width, base - top, [radius, radius, 0, 0])
     ctx.fill()
   }
+  return plot.left
 }
 
 /** 同轴绘制多机或两期平滑面积线，每段填充在首末实测桶处闭合。 */
@@ -181,4 +184,5 @@ export function drawComparisonChart(
       ctx.fill()
     })
   }
+  return plot.left
 }

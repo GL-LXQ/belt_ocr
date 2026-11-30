@@ -2,6 +2,7 @@ import { defineComponent, h, KeepAlive, nextTick, ref } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { ElDialog } from 'element-plus'
 import OverviewView from './OverviewView.vue'
 import { applySnapshot, connection, runtime, runtimeError } from '../composables/useRuntime'
 import * as engine from '../lib/overviewTwinEngine'
@@ -130,6 +131,53 @@ describe('真实数据总览', () => {
       '—',
       '4 条',
     ])
+  })
+
+  it.each([
+    { large: false, lineCount: 12000, charWidth: 6 },
+    { large: true, lineCount: 1200, charWidth: 7.2 },
+  ])('两图按各自刻度宽度绘制和拾取首桶 %j', async ({ large, lineCount, charWidth }) => {
+    const data = overviewFixture()
+    data.line.current_counts[0] = lineCount
+    data.slots.forEach((slot) => {
+      slot.current_counts[0] = lineCount / 3
+    })
+    setupApi(() => data)
+    const fillText = vi.fn()
+    const context = new Proxy(
+      {
+        font: '',
+        fillText,
+        measureText(label: string) {
+          return { width: label.length * (this.font.startsWith('12px') ? 7.2 : 6) }
+        },
+        createLinearGradient: () => ({ addColorStop: vi.fn() }),
+      },
+      { get: (target, prop, receiver) => Reflect.get(target, prop, receiver) ?? vi.fn() },
+    )
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(
+      context as unknown as CanvasRenderingContext2D,
+    )
+    vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      width: 342,
+      height: 150,
+      left: 0,
+      top: 0,
+    } as DOMRect)
+    wrapper = mount(OverviewView)
+    await flushPromises()
+    if (large) await wrapper.get('[data-control="warroom"]').trigger('click')
+    const left = Math.ceil(String(lineCount).length * charWidth) + 8
+    await vi.waitFor(() => {
+      expect(fillText).toHaveBeenCalledWith(String(lineCount), left - 6, expect.any(Number))
+    })
+    const charts = wrapper.findAll('.chart-well canvas')
+    await charts[0].trigger('pointermove', { clientX: left - 1, clientY: 10 })
+    expect(wrapper.find('.is-center .chart-tip').exists()).toBe(false)
+    await charts[1].trigger('pointermove', { clientX: left - 1, clientY: 10 })
+    expect(wrapper.get('.is-right .tt-row').text()).toContain(String(lineCount / 3))
+    await charts[0].trigger('pointermove', { clientX: left, clientY: 10 })
+    expect(wrapper.get('.is-center .tt-row').text()).toContain(String(lineCount))
   })
 
   it('空库保持三个未配置工位，显示弱化头顶身份牌且不可点击聚焦', async () => {
@@ -301,6 +349,57 @@ describe('真实数据总览', () => {
     expect(wrapper.get('.diagnostic h2').text()).toBe('丙线')
   })
 
+  it('停止确认框独占快捷键，控制面板的表单仅放行 Esc', async () => {
+    stubEngine()
+    setupApi()
+    const dialogOpen = ref(false)
+    wrapper = mount(
+      defineComponent({
+        setup: () => () => [
+          h(OverviewView),
+          h(ElDialog, {
+            title: '停止现场监测？',
+            appendToBody: true,
+            modelValue: dialogOpen.value,
+            'onUpdate:modelValue': (open: boolean) => {
+              dialogOpen.value = open
+            },
+          }),
+        ],
+      }),
+      { attachTo: document.body },
+    )
+    await flushPromises()
+    const settings = wrapper.get('[data-control="settings"]')
+    await settings.trigger('click')
+    dialogOpen.value = true
+    await flushPromises()
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]')!
+    // jsdom 无布局，用非空矩形模拟真实的可见弹窗。
+    const rectangles = vi
+      .spyOn(dialog, 'getClientRects')
+      .mockReturnValue([{}] as unknown as DOMRectList)
+    for (const key of [' ', 'f', '2', '0', 'Escape']) {
+      dialog.dispatchEvent(new KeyboardEvent('keydown', { key, code: key, bubbles: true }))
+    }
+    await flushPromises()
+    expect(wrapper.find('.diagnostic').exists()).toBe(false)
+    expect(wrapper.get('[data-control="tour"]').attributes('aria-pressed')).toBe('false')
+    expect(wrapper.get('[data-control="warroom"]').attributes('aria-pressed')).toBe('false')
+    expect(settings.attributes('aria-expanded')).toBe('true')
+
+    dialogOpen.value = false
+    rectangles.mockReturnValue([] as unknown as DOMRectList)
+    await flushPromises()
+    for (const control of ['input', 'select']) {
+      await wrapper.get('.settings ' + control).trigger('keydown', { key: '2' })
+      expect(wrapper.find('.diagnostic').exists()).toBe(false)
+      await wrapper.get('.settings ' + control).trigger('keydown', { key: 'Escape' })
+      expect(settings.attributes('aria-expanded')).toBe('false')
+      await settings.trigger('click')
+    }
+  })
+
   it('跨午夜校准重置今日时段，同时保留跨日的近一小时入库量', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
     let data = overviewFixture()
@@ -327,16 +426,50 @@ describe('真实数据总览', () => {
 
   it('首次查询失败后由新提交恢复，工位映射就绪时仅触发一次完成效果', async () => {
     const { handle } = stubEngine()
+    const machines = [
+      runtimeMachine('17', { failure_reason: '相机故障' }),
+      runtimeMachine('100'),
+      runtimeMachine('5', { active_cycle_id: 'active' }),
+      runtimeMachine('2', { enabled: false }),
+    ]
+    const active = {
+      ...runtimeCycle('active', 'RUNNING'),
+      stages: { image_capture: 'running', character_recognition: 'success' },
+      final_frequency_hz: 123.45,
+      recognized_lines: ['1234567A'],
+    }
+    applySnapshot(overviewSnapshot([active], machines), true)
     const fetch = setupApi()
     fetch.mockRejectedValueOnce(new Error('连接中断'))
     wrapper = mount(OverviewView)
     await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('连接中断')
     expect(wrapper.get('[data-metric="cycles"] .metric-value').text()).toBe('—')
-    applySnapshot(overviewSnapshot([runtimeCycle('recovered', 'COMMITTED')]), false, 'sse')
+    expect(wrapper.findAll('[data-machine-bar] .machine-name').map((el) => el.text())).toEqual([
+      '2',
+      '5',
+      '17',
+    ])
+    expect(wrapper.get('[data-station="1"]').attributes('data-slot-state')).toBe('disabled')
+    expect(wrapper.find('[data-station="3"] [data-testid="machine-fault-link"]').exists()).toBe(
+      true,
+    )
+    expect(wrapper.get('[data-frequency-id="2"] .frequency').text()).toBe('123.45 Hz')
+    expect(wrapper.get('[data-station="2"] [data-ocr-slot="8"]').text()).toBe('1234567A')
+    expect(vi.mocked(handle.syncSlots).mock.lastCall?.[0][1].scanning).toBe(true)
+    await wrapper.get('[data-focus="2"]').trigger('click')
+    expect(wrapper.get('.diagnostic .stats').text()).toContain('—')
+    expect(wrapper.get('[data-side-id="2"] .share-fill').attributes('style')).toContain('width: 0%')
+    applySnapshot(
+      overviewSnapshot([active, runtimeCycle('recovered', 'COMMITTED')], machines),
+      false,
+      'sse',
+    )
     await flushPromises()
     expect(fetch).toHaveBeenCalledTimes(2)
     expect(handle.showCommit).toHaveBeenCalledTimes(1)
+    expect(handle.showCommit).toHaveBeenCalledWith(1)
+    expect(wrapper.get('[data-machine-bar="1"] .machine-name').text()).toBe('甲线')
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
 
@@ -1040,6 +1173,136 @@ describe('真实数据总览', () => {
     expect(handle.showCommit).not.toHaveBeenCalled()
   })
 
+  it('手动重建失败后保持静态，成功时恢复当前设置与镜头', async () => {
+    const { handle, create } = stubEngine()
+    setupApi()
+    wrapper = mount(OverviewView)
+    await flushPromises()
+    await wrapper.get('[data-control="settings"]').trigger('click')
+    await wrapper.get('[data-control="quality"]').trigger('click')
+    const buttons = wrapper.findAll('.settings fieldset button')
+    await buttons.find((button) => button.text() === '30')!.trigger('click')
+    await buttons.find((button) => button.text() === 'AGV 跟随')!.trigger('click')
+    await wrapper.get('.settings select').setValue('10')
+    const inputs = wrapper.findAll('.settings input')
+    await inputs[0].setValue(false)
+    await inputs[1].setValue(true)
+    await wrapper.get('.webgl-container').trigger('webglcontextlost')
+    expect(handle.dispose).toHaveBeenCalledTimes(1)
+    expect(wrapper.findAll('[data-fallback-slot]')).toHaveLength(3)
+    const retry = () =>
+      wrapper!.findAll('.settings button').find((button) => button.text() === '重新加载 3D 视图')!
+    create.mockReturnValueOnce(null)
+    await retry().trigger('click')
+    await flushPromises()
+    expect(create).toHaveBeenCalledTimes(2)
+    expect(wrapper.findAll('[data-fallback-slot]')).toHaveLength(3)
+
+    vi.clearAllMocks()
+    await retry().trigger('click')
+    expect(wrapper.find('[data-fallback-slot]').exists()).toBe(false)
+    expect(handle.setQuality).toHaveBeenCalledWith('low')
+    expect(handle.setFrameLimit).toHaveBeenCalledWith(30)
+    expect(handle.setCapacity).toHaveBeenCalledWith(10)
+    expect(handle.setLabels).toHaveBeenCalledWith(false)
+    expect(handle.setAgvPaused).toHaveBeenCalledWith(true)
+    expect(handle.setCameraPreset).toHaveBeenCalledWith('agv')
+    expect(handle.resume).toHaveBeenCalledTimes(1)
+
+    await wrapper.get('.webgl-container').trigger('webglcontextlost')
+    await wrapper.get('[data-control="tour"]').trigger('click')
+    await retry().trigger('click')
+    expect(handle.setTouring).toHaveBeenLastCalledWith(true)
+    expect(handle.setSelectedMachine).toHaveBeenLastCalledWith(1)
+    expect(handle.setCameraPreset).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['降级', '隐藏标注'])('%s时中止滚转并显示真实频率', async (mode) => {
+    const { create } = stubEngine()
+    setupApi()
+    wrapper = mount(OverviewView)
+    await flushPromises()
+    const point = { x: 100, y: 100, visible: false, scale: 1 }
+    const overlay = create.mock.calls[0][2].onFrameOverlay
+    overlay(Array(3).fill({ frequency: point, quantity: point, badge: point, holo: point }))
+    const machine = runtimeMachine('5', { active_cycle_id: 'reading' })
+    const cycle = runtimeCycle('reading', 'RUNNING')
+    const updateFrequency = (hz: number | null) =>
+      applySnapshot(
+        overviewSnapshot(
+          [
+            {
+              ...cycle,
+              final_frequency_hz: hz,
+              stages: { frequency_collection: hz === null ? 'running' : 'success' },
+            },
+          ],
+          [machine],
+        ),
+        false,
+        'sse',
+      )
+    updateFrequency(null)
+    await nextTick()
+    updateFrequency(100)
+    await nextTick()
+    const reading = () => wrapper!.get('[data-frequency-id="1"] .frequency strong').text()
+    expect(reading()).toBe('86')
+
+    if (mode === '降级') {
+      await wrapper.get('.webgl-container').trigger('webglcontextlost')
+      expect(
+        wrapper.get('[data-fallback-slot="1"] [data-frequency-id="1"]').attributes('style') ?? '',
+      ).not.toContain('hidden')
+    } else {
+      await wrapper.get('[data-control="settings"]').trigger('click')
+      await wrapper.get('.settings input').setValue(false)
+      updateFrequency(102)
+      await nextTick()
+      await wrapper.get('.settings input').setValue(true)
+    }
+    expect(reading()).toBe(mode === '降级' ? '100' : '102')
+  })
+
+  it('切期待读与读取失败时产量及占比同步清空，重试成功后恢复', async () => {
+    stubEngine()
+    const fetch = setupApi()
+    wrapper = mount(OverviewView)
+    await flushPromises()
+    const side = () => wrapper!.get('[data-side-id="1"]')
+    expect(side().get('.quantity-share em').text()).toBe('17%')
+    let fail!: (reason: Error) => void
+    fetch.mockReturnValueOnce(
+      new Promise<Response>((_, reject) => {
+        fail = reject
+      }),
+    )
+    await wrapper.get('[data-period="week"]').trigger('click')
+    const assertEmpty = () => {
+      expect(side().get('.quantity-metrics strong').text()).toBe('—')
+      expect(side().get('.quantity-share em').text()).toBe('—')
+      expect(side().get('.share-fill').attributes('style')).toContain('width: 0%')
+    }
+    assertEmpty()
+    fail(new Error('统计读取失败'))
+    await flushPromises()
+    assertEmpty()
+    await wrapper.get('.load-error button').trigger('click')
+    await flushPromises()
+    expect(side().get('.quantity-metrics strong').text()).toBe('2')
+    expect(side().get('.quantity-share em').text()).toBe('17%')
+
+    // 同期刷新失败保留正式机台映射，统计不可用时不把旧数当成本次查询结果。
+    fetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ success: false, message: '统计月不可读' }), { status: 500 }),
+    )
+    applySnapshot(overviewSnapshot(), true)
+    await flushPromises()
+    expect(wrapper.get('.load-error').text()).toContain('统计月不可读')
+    expect(wrapper.get('[data-machine-bar="2"] .machine-name').text()).toBe('乙线')
+    assertEmpty()
+  })
+
   it('图表按需绘制单帧，隐藏取消待绘帧，恢复后重绘两块 Canvas', async () => {
     stubEngine()
     setupApi()
@@ -1058,7 +1321,11 @@ describe('真实数据总览', () => {
     } as DOMRect)
     const clear = vi.fn()
     const context = new Proxy(
-      { clearRect: clear, createLinearGradient: () => ({ addColorStop: vi.fn() }) },
+      {
+        clearRect: clear,
+        measureText: () => ({ width: 8 }),
+        createLinearGradient: () => ({ addColorStop: vi.fn() }),
+      },
       { get: (target, prop, receiver) => Reflect.get(target, prop, receiver) ?? vi.fn() },
     )
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(

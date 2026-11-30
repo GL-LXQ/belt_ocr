@@ -50,12 +50,43 @@ describe('三工位检测总览', () => {
     expect(formatOverviewDate(summary)).toBe('2025年12月29日 — 2026年1月1日')
   })
 
+  it.each([
+    { needs_review: false, reviewed_at: null, expected: 'empty' },
+    { needs_review: true, reviewed_at: '2026-02-01T10:00:00Z', expected: 'empty' },
+    { needs_review: true, reviewed_at: null, expected: 'missing' },
+  ])(
+    '频率留空按同一复核状态展示，热缓存与冷启动一致 %j',
+    ({ needs_review, reviewed_at, expected }) => {
+      const summary = overviewFixture()
+      summary.slots[0].latest_record = {
+        ...summary.slots[2].latest_record!,
+        machine_id: 5,
+        final_frequency_hz: null,
+        needs_review,
+        reviewed_at,
+      }
+      const machine = runtimeMachine('5', { status: 'offline' })
+      for (const cycles of [
+        [],
+        [{ ...runtimeCycle('latest', 'COMMITTED'), final_frequency_hz: 45 }],
+      ]) {
+        const slot = buildOverviewSlots(summary, overviewSnapshot(cycles, [machine]))[0]
+        expect(slot).toMatchObject({
+          frequencyStatus: expected,
+          frequencyHz: null,
+          needsReview: expected === 'missing',
+        })
+      }
+    },
+  )
+
   it('柱图以渐变和圆角区分当前时段，同轴曲线保留虚线并跳过未来空桶', () => {
     const addColorStop = vi.fn()
     const ctx = new Proxy(
       {
         roundRect: vi.fn(),
         arc: vi.fn(),
+        measureText: (label: string) => ({ width: label.length * 7 }),
         createLinearGradient: () => ({ addColorStop }),
         setLineDash: vi.fn(),
         createRadialGradient: () => ({ addColorStop: vi.fn() }),

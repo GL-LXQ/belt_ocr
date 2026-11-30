@@ -23,6 +23,16 @@ from src.repo.sqlite_config import (
 
 logger = logging.getLogger(__name__)
 
+# 只读连接也可能因 WAL 恢复、共享内存权限或文件锁而失败。
+MONTH_READ_ERRORS = {
+    sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_IOERR,
+    sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_PERM,
+}
+WAL_READ_ERRORS = {
+    sqlite3.SQLITE_READONLY_CANTLOCK, sqlite3.SQLITE_READONLY_CANTINIT, sqlite3.SQLITE_READONLY_RECOVERY,
+    sqlite3.SQLITE_READONLY_DIRECTORY, sqlite3.SQLITE_READONLY_ROLLBACK,
+}
+
 
 def _note_month_failure(
     month_path: Path, error: OSError | sqlite3.Error, unavailable_months: list[str],
@@ -1053,79 +1063,97 @@ class CycleRecordRepo:
             分机分桶计数行、以机台编号为键的最新记录摘要、今日待复核总数。
         """
         buckets = []
-        latest = {}
+        latest_rows = {}
         today_pending_review_count = 0
         today_month = get_local_finish_date(today_start_time).isoformat()[:7] if today_start_time else None
         if not machine_ids and today_month is None:
-            return buckets, latest, today_pending_review_count
+            return buckets, {}, today_pending_review_count
 
         first_month = get_local_finish_date(start_time).isoformat()[:7]
         bucket_format = "%Y-%m-%dT%H" if hourly else "%Y-%m-%d"
         placeholders = ", ".join("?" for _ in machine_ids)
         for month_path in self.list_month_databases(end_time=end_time):
             in_window = bool(machine_ids) and month_path.stem >= first_month
-            missing_ids = [machine_id for machine_id in machine_ids if machine_id not in latest]
+            missing_ids = [machine_id for machine_id in machine_ids if machine_id not in latest_rows]
             need_today_pending = today_month is not None and month_path.stem == today_month
             if not in_window and not missing_ids and not need_today_pending:
                 break
 
             # 同一月的统计、今日待复核数与末条记录共用一个 WAL 读快照。
-            with self.open_month_database(month_path, read_only=True) as connection:
-                connection.row_factory = sqlite3.Row
-                connection.execute("BEGIN")
-                if in_window:
-                    # 只用整秒转本地桶，避免 SQLite 将末尾微秒舍入到下一时段。
-                    rows = connection.execute(
-                        f"""
-                        SELECT machine_id, strftime(?, substr(finish_time, 1, 19), 'localtime') AS bucket,
-                               COUNT(*) AS quantity, SUM(finish_time < ?) AS previous_total,
-                               SUM(finish_time >= ?) AS recent_ten, SUM(finish_time >= ?) AS recent_hour
-                        FROM cycle_records
-                        WHERE machine_id IN ({placeholders}) AND finish_time >= ? AND finish_time < ?
-                        GROUP BY machine_id, bucket
-                        """,
-                        (bucket_format, previous_end, ten_minutes_ago, hour_ago, *machine_ids, start_time, end_time),
-                    )
-                    buckets.extend(rows)
+            try:
+                with self.open_month_database(month_path, read_only=True) as connection:
+                    connection.row_factory = sqlite3.Row
+                    connection.execute("BEGIN")
+                    if in_window:
+                        # 只用整秒转本地桶，避免 SQLite 将末尾微秒舍入到下一时段。
+                        rows = connection.execute(
+                            f"""
+                            SELECT machine_id, strftime(?, substr(finish_time, 1, 19), 'localtime') AS bucket,
+                                   COUNT(*) AS quantity, SUM(finish_time < ?) AS previous_total,
+                                   SUM(finish_time >= ?) AS recent_ten, SUM(finish_time >= ?) AS recent_hour
+                            FROM cycle_records
+                            WHERE machine_id IN ({placeholders}) AND finish_time >= ? AND finish_time < ?
+                            GROUP BY machine_id, bucket
+                            """,
+                            (bucket_format, previous_end, ten_minutes_ago, hour_ago,
+                             *machine_ids, start_time, end_time),
+                        )
+                        buckets.extend(rows)
 
-                if need_today_pending:
-                    count_row = connection.execute(
-                        "SELECT COUNT(*) FROM cycle_records "
-                        "WHERE needs_review = 1 AND reviewed_at IS NULL "
-                        "AND finish_time >= ? AND finish_time < ?",
-                        (today_start_time, end_time),
-                    ).fetchone()
-                    today_pending_review_count = int(count_row[0])
+                    if need_today_pending:
+                        count_row = connection.execute(
+                            "SELECT COUNT(*) FROM cycle_records "
+                            "WHERE needs_review = 1 AND reviewed_at IS NULL "
+                            "AND finish_time >= ? AND finish_time < ?",
+                            (today_start_time, end_time),
+                        ).fetchone()
+                        today_pending_review_count = int(count_row[0])
 
-                # 按机台时间索引取首行，较早月库只需查询仍缺记录的工位。
-                for machine_id in missing_ids:
-                    row = connection.execute(
-                        "SELECT cycle_id, finish_time, final_frequency_hz, recognized_lines, "
-                        "reviewed_lines, needs_review, reviewed_at FROM cycle_records "
-                        "WHERE machine_id = ? AND finish_time < ? ORDER BY finish_time DESC, cycle_id DESC LIMIT 1",
-                        (machine_id, end_time),
-                    ).fetchone()
-                    if row:
-                        reviewed_raw = row["reviewed_lines"]
-                        reviewed_items = None
-                        reviewed_lines = None
-                        if reviewed_raw is not None:
-                            parsed_reviewed = json.loads(reviewed_raw)
-                            if not parsed_reviewed or isinstance(parsed_reviewed[0], dict):
-                                reviewed_items = parsed_reviewed
-                                reviewed_lines = [item["text"] for item in parsed_reviewed]
-                            else:
-                                reviewed_lines = parsed_reviewed
-                        latest[machine_id] = {
-                            "cycle_id": row["cycle_id"],
-                            "finish_time": row["finish_time"],
-                            "final_frequency_hz": row["final_frequency_hz"],
-                            "recognized_lines": json.loads(row["recognized_lines"]),
-                            "reviewed_lines": reviewed_lines,
-                            "reviewed_items": reviewed_items,
-                            "needs_review": bool(row["needs_review"]),
-                            "reviewed_at": row["reviewed_at"],
-                        }
+                    # 按机台时间索引取首行，较早月库只需查询仍缺记录的工位。
+                    for machine_id in missing_ids:
+                        row = connection.execute(
+                            "SELECT cycle_id, finish_time, final_frequency_hz, recognized_lines, "
+                            "reviewed_lines, needs_review, reviewed_at FROM cycle_records "
+                            "WHERE machine_id = ? AND finish_time < ? "
+                            "ORDER BY finish_time DESC, cycle_id DESC LIMIT 1",
+                            (machine_id, end_time),
+                        ).fetchone()
+                        if row:
+                            latest_rows[machine_id] = row
+            except (OSError, sqlite3.DatabaseError) as error:
+                if in_window or need_today_pending:
+                    raise
+                if isinstance(error, sqlite3.DatabaseError):
+                    # 扩展码低八位是主错误码。SQL 语法、约束等错误仍交给调用方。
+                    code = getattr(error, "sqlite_errorcode", 0)
+                    if (code & 0xFF) not in MONTH_READ_ERRORS and code not in WAL_READ_ERRORS:
+                        raise
+                logger.warning("总览回查在月库 %s 中止，原因：%s", month_path.name, error)
+                break
+
+        # 跳过不可读月库会把更早记录误当成最新，仅解码此前已经查实的记录。
+        latest = {}
+        for machine_id, row in latest_rows.items():
+            reviewed_raw = row["reviewed_lines"]
+            reviewed_items = None
+            reviewed_lines = None
+            if reviewed_raw is not None:
+                parsed_reviewed = json.loads(reviewed_raw)
+                if not parsed_reviewed or isinstance(parsed_reviewed[0], dict):
+                    reviewed_items = parsed_reviewed
+                    reviewed_lines = [item["text"] for item in parsed_reviewed]
+                else:
+                    reviewed_lines = parsed_reviewed
+            latest[machine_id] = {
+                "cycle_id": row["cycle_id"],
+                "finish_time": row["finish_time"],
+                "final_frequency_hz": row["final_frequency_hz"],
+                "recognized_lines": json.loads(row["recognized_lines"]),
+                "reviewed_lines": reviewed_lines,
+                "reviewed_items": reviewed_items,
+                "needs_review": bool(row["needs_review"]),
+                "reviewed_at": row["reviewed_at"],
+            }
 
         return buckets, latest, today_pending_review_count
 

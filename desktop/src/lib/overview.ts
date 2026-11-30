@@ -162,13 +162,20 @@ function isFrequencyMissingInCycle(cycle: RuntimeCycle): boolean {
 /** 用后端工位映射和现场活动周期驱动舞台与底座实时识别展示。Args: 聚合结果、SSE 快照。Returns: 三个工位。 */
 export function buildOverviewSlots(summary: OverviewSummary | null, snapshot: Snapshot | null) {
   const shares = allocateShares(summary?.slots.map((slot) => slot.total) ?? [])
+  // 首份统计到达前，按主库的数字编号顺序展示快照中的在册机台，含停用机。
+  const roster =
+    !summary && snapshot
+      ? [...snapshot.machines].sort((left, right) => Number(left.id) - Number(right.id)).slice(0, 3)
+      : []
   return slotColors.map((color, index) => {
     const slot = summary?.slots[index]
-    const machineId = slot?.machine_id ?? null
+    const provisional = roster[index]
+    const machineId = slot?.machine_id ?? (provisional ? Number(provisional.id) : null)
     const machineIdStr = machineId === null ? '' : String(machineId)
-    const machine =
-      machineId === null ? undefined : snapshot?.machines.find((item) => item.id === machineIdStr)
-    const isFault = Boolean(slot?.enabled) && hasMachineFault(machine)
+    const machine = provisional ?? snapshot?.machines.find((item) => item.id === machineIdStr)
+    const enabled = slot?.enabled ?? provisional?.enabled ?? false
+    const machineName = slot?.machine_name ?? provisional?.machine_name
+    const isFault = enabled && hasMachineFault(machine)
     const connected =
       machine?.status === 'online' &&
       machine.camera_state === '相机已连接' &&
@@ -176,7 +183,7 @@ export function buildOverviewSlots(summary: OverviewSummary | null, snapshot: Sn
     const slotState: OverviewSlotState =
       machineId === null
         ? 'unconfigured'
-        : !slot?.enabled
+        : !enabled
           ? 'disabled'
           : isFault
             ? 'fault'
@@ -185,7 +192,7 @@ export function buildOverviewSlots(summary: OverviewSummary | null, snapshot: Sn
               : 'disconnected'
 
     const latest = slot?.latest_record ?? null
-    const cycle = machine && slot?.enabled ? getCurrentOrLatestCycle(snapshot, machine) : undefined
+    const cycle = machine && enabled ? getCurrentOrLatestCycle(snapshot, machine) : undefined
     const matchedLatest = latest && cycle && latest.cycle_id === cycle.cycle_id ? latest : null
 
     // 1. 解析底座 4 类 OCR 文字与刷新态（与频率、入库严格解耦）。
@@ -223,14 +230,11 @@ export function buildOverviewSlots(summary: OverviewSummary | null, snapshot: Sn
     let frequencyStatus: OverviewFrequencyStatus = 'empty'
     let frequencyHz: number | null = null
     if (machineId !== null) {
-      if (matchedLatest) {
-        if (matchedLatest.final_frequency_hz !== null) {
-          frequencyStatus = 'value'
-          frequencyHz = matchedLatest.final_frequency_hz
-        } else {
-          frequencyStatus = 'missing'
-        }
-      } else if (cycle && (slotState !== 'disconnected' || cycle.state === 'COMMITTED')) {
+      if (
+        !matchedLatest &&
+        cycle &&
+        (slotState !== 'disconnected' || cycle.state === 'COMMITTED')
+      ) {
         if (cycle.state === 'RUNNING' && cycle.stages?.frequency_collection === 'running') {
           frequencyStatus = 'measuring'
         } else if (cycle.final_frequency_hz !== null) {
@@ -277,8 +281,8 @@ export function buildOverviewSlots(summary: OverviewSummary | null, snapshot: Sn
       slotIndex: index + 1,
       machineId,
       slotState,
-      name: machineId === null ? '未配置工位' : slot!.machine_name?.trim() || `${index + 1}号机`,
-      enabled: slot?.enabled ?? false,
+      name: machineId === null ? '未配置工位' : machineName?.trim() || `${index + 1}号机`,
+      enabled,
       configured: machineId !== null,
       extended: !!motion?.extended,
       scanning,

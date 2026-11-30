@@ -72,9 +72,7 @@ const recent = computed(() =>
       )
     : '—',
 )
-const sharePercent = computed(() =>
-  props.slot.share == null ? 0 : Math.min(100, Math.max(0, props.slot.share)),
-)
+const sharePercent = computed(() => props.elapsed === null ? null : props.slot.share)
 
 let hasProjected = false
 let lastWave = 0
@@ -182,9 +180,10 @@ watch(
       props.slot.frequencyStatus,
       props.slot.frequencyHz,
       props.slot.latest?.cycle_id,
+      props.labels && !props.fallback,
     ] as const,
-  ([machineId, status, hz, cycleId], [prevMachineId, prevStatus, prevHz, prevCycleId]) => {
-    if (machineId !== prevMachineId) {
+  ([machineId, status, hz, cycleId, projecting], [prevMachineId, prevStatus, prevHz, prevCycleId]) => {
+    if (machineId !== prevMachineId || !projecting) {
       rollState = null
       rollingText.value = null
       locked.value = false
@@ -209,7 +208,7 @@ watch(
       prevStatus !== 'value' ||
       hz !== prevHz ||
       (cycleId != null && cycleId !== prevCycleId && live.value)
-    if (!isFreshReading || !hasProjected || props.fallback) return
+    if (!isFreshReading || !hasProjected) return
 
     const decimals = (String(hz).split('.')[1] ?? '').length
     const from =
@@ -334,6 +333,7 @@ defineExpose({ project })
 
 <template>
   <div
+    :key="fallback ? 'static' : 'projected'"
     :class="fallback ? 'fallback-card' : 'station-labels'"
     :data-fallback-slot="fallback ? slot.slotIndex : undefined"
     :data-station="slot.slotIndex"
@@ -497,9 +497,9 @@ defineExpose({ project })
               </div>
               <div v-if="!fallback" class="quantity-share" aria-hidden="true">
                 <span class="share-track"
-                  ><i class="share-fill" :style="{ width: sharePercent + '%' }"
+                  ><i class="share-fill" :style="{ width: (sharePercent ?? 0) + '%' }"
                 /></span>
-                <em>{{ slot.share == null ? '—' : Math.round(sharePercent) + '%' }}</em>
+                <em>{{ sharePercent == null ? '—' : Math.round(sharePercent) + '%' }}</em>
               </div>
             </button>
             <button

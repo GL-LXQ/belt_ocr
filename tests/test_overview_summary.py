@@ -188,6 +188,68 @@ def test_summary_reads_committed_snapshot_during_production_write(service):
             assert counts["latest_record"]["final_frequency_hz"] == 42.5
 
 
+def test_latest_lookup_stops_at_damaged_month(service, caplog):
+    recent = add_machine(service, "甲")
+    older = add_machine(service, "乙")
+    add_record(service, recent, "current", "2026-04-15T09:00", needs_review=True)
+    add_record(service, older, "too-old", "2026-01-02T09:00")
+    (service.cycle_record_repo.month_directory / "2026-02.sqlite3").write_bytes(b"damaged month")
+
+    now = datetime(2026, 4, 15, 12)
+    summary = service.get_overview_summary("today", now)
+    assert summary["line"]["total"] == summary["today_pending_review_count"] == 1
+    assert summary["slots"][0]["latest_record"]["cycle_id"] == "current"
+    assert summary["slots"][1]["latest_record"] is None
+    assert "2026-02.sqlite3" in caplog.text
+
+    # 同一坏库一旦参与上期统计，必须终止请求。
+    with pytest.raises(sqlite3.DatabaseError):
+        service.get_overview_summary("month", datetime(2026, 3, 15))
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [OSError("disk I/O"), sqlite3.SQLITE_IOERR_READ, sqlite3.SQLITE_BUSY,
+     sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_READONLY_CANTLOCK],
+)
+def test_latest_lookup_reports_external_read_failure(service, monkeypatch, caplog, failure):
+    machine_id = add_machine(service)
+    add_record(service, machine_id, "unreadable", "2026-01-02T09:00")
+    if isinstance(failure, int):
+        error = sqlite3.OperationalError("read failed")
+        error.sqlite_errorcode = failure
+    else:
+        error = failure
+
+    def fail_read(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(service.cycle_record_repo, "open_month_database", fail_read)
+    summary = service.get_overview_summary("today", datetime(2026, 4, 15))
+    assert summary["slots"][0]["latest_record"] is None
+    assert "2026-01.sqlite3" in caplog.text
+
+
+def test_latest_lookup_propagates_sql_errors(service):
+    machine_id = add_machine(service)
+    add_record(service, machine_id, "old", "2026-01-02T09:00")
+    repo = service.cycle_record_repo
+    with repo.open_month_database(repo.month_directory / "2026-01.sqlite3") as connection:
+        connection.execute("ALTER TABLE cycle_records RENAME COLUMN recognized_lines TO other_lines")
+
+    with pytest.raises(sqlite3.OperationalError, match="no such column") as failure:
+        service.get_overview_summary("today", datetime(2026, 4, 15))
+    assert failure.value.sqlite_errorcode == sqlite3.SQLITE_ERROR
+
+
+def test_broken_today_pending_month_without_registered_machines(service):
+    repo = service.cycle_record_repo
+    repo.month_directory.mkdir()
+    (repo.month_directory / "2026-04.sqlite3").write_bytes(b"damaged month")
+    with pytest.raises(sqlite3.DatabaseError):
+        service.get_overview_summary("today", datetime(2026, 4, 15))
+
+
 def test_overview_api_validates_period_and_preserves_month_version_check(service, tmp_path):
     token = "c" * 32
     app = create_app(tmp_path, token=token)
@@ -229,6 +291,7 @@ def test_overview_latest_record_includes_review_fields_and_today_pending_count(s
         {"category": "2", "text": "99"},
     ], ensure_ascii=False)
     assert repo.complete_review("today-reviewed", "2026-04-02T01:30:00+00:00", reviewed_payload, "[]")
+    service.update_frequency("today-cleared", "")
     assert repo.update_record("today-cleared", reviewed_lines="[]")
 
     summary = service.get_overview_summary("week", datetime(2026, 4, 2, 12, 0))
@@ -250,3 +313,5 @@ def test_overview_latest_record_includes_review_fields_and_today_pending_count(s
     assert latest_c["reviewed_lines"] == []
     assert latest_c["reviewed_items"] == []
     assert latest_c["needs_review"] is False
+    assert latest_c["reviewed_at"] is None
+    assert latest_c["final_frequency_hz"] is None

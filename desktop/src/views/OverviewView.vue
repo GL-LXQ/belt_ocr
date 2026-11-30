@@ -82,7 +82,9 @@ const { summary, slots, error, refresh } = useOverviewFeed(period, paused, {
     engine?.sweepOcr(index)
   },
 })
-const current = computed(() => (summary.value?.period === period.value ? summary.value : null))
+const current = computed(() =>
+  !error.value && summary.value?.period === period.value ? summary.value : null,
+)
 const selected = computed(() => (focus.value == null ? null : slots.value[focus.value - 1]))
 const notices = computed(() =>
   (runtime.value?.machines.length ?? 0) > 3 ? ['总览仅展示并统计前 3 台在册机台'] : [],
@@ -167,9 +169,33 @@ function fullscreenChanged() {
   engine?.resize()
 }
 function keydown(event: KeyboardEvent) {
-  if (paused.value || event.altKey || event.ctrlKey || event.metaKey || event.repeat) return
+  if (
+    paused.value ||
+    event.defaultPrevented ||
+    event.altKey ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.repeat
+  )
+    return
+  // Element Plus 的关闭弹窗仍可能留在 DOM 中，只隔离当前显示的模态层。
+  const modals = document.querySelectorAll<HTMLElement>('[aria-modal="true"]')
+  if (
+    document.querySelector('dialog:modal') ||
+    Array.from(modals).some((modal) => modal.getClientRects().length > 0)
+  )
+    return
   const target = event.target as HTMLElement | null
-  if (target?.closest?.('input, textarea, select, [contenteditable=true]')) return
+  if (target?.closest?.('input, textarea, select, [contenteditable=true]')) {
+    if (event.key !== 'Escape' || !showControls.value || !target.closest('.settings')) return
+    // 原生下拉列表展开时，第一次 Esc 留给浏览器收起选项。
+    if (
+      target instanceof HTMLSelectElement &&
+      globalThis.CSS?.supports('selector(select:open)') &&
+      target.matches(':open')
+    )
+      return
+  }
   if (event.key === 'Escape') {
     if (showControls.value) showControls.value = false
     else if (focus.value !== null || touring.value) choose(null)
@@ -201,7 +227,9 @@ function contextLost(event: Event) {
   engine = null
   fallback.value = true
 }
-onMounted(() => {
+function mountEngine() {
+  if (engine) return
+  const restoring = fallback.value
   engine = createOverviewTwinEngine(container.value!, slots.value, {
     onSelectMachine: choose,
     onFrameOverlay(anchors) {
@@ -214,6 +242,21 @@ onMounted(() => {
     },
   })
   fallback.value = !engine
+  if (!engine || !restoring) return
+
+  // 新场景使用当前页面设置，巡屏与单机聚焦沿用降级期间的选择。
+  engine.setQuality(quality.value)
+  engine.setFrameLimit(frameLimit.value)
+  engine.setCapacity(capacity.value)
+  engine.setAgvPaused(agvPaused.value)
+  engine.setLabels(showLabels.value)
+  engine.setTouring(touring.value)
+  engine.setSelectedMachine(focus.value)
+  if (camera.value !== 'focus') engine.setCameraPreset(camera.value)
+  if (!paused.value) engine.resume()
+}
+onMounted(() => {
+  mountEngine()
   container.value!.addEventListener('webglcontextlost', contextLost, true)
   observer = new ResizeObserver(() => {
     if (!paused.value) engine?.resize()
@@ -317,6 +360,7 @@ onBeforeUnmount(() => {
         <header>
           <b>3D 控制</b><button aria-label="关闭控制" @click="showControls = false">×</button>
         </header>
+        <button v-if="fallback" @click="mountEngine">重新加载 3D 视图</button>
         <fieldset :disabled="fallback">
           <legend>相机视角</legend>
           <button

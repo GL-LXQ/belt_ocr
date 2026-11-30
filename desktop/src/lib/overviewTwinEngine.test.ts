@@ -139,7 +139,7 @@ it('未配置工位保留机身材质，单独熄灯并停带，重新配置后�
     expect(slide.position.x).toBeGreaterThan(parkedX)
 
     fillText.mockClear()
-    const empty = buildOverviewSlots(null, snapshot)[0]
+    const empty = buildOverviewSlots(overviewFixture('today', true), snapshot)[0]
     workshop.line.syncSlots([empty, ...active.slice(1)])
     workshop.update(0.05)
     for (const [mesh, original] of originals) {

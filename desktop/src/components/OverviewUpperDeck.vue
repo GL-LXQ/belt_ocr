@@ -74,10 +74,12 @@ const deck = ref<HTMLElement>(),
   compare = ref<HTMLCanvasElement>()
 const trendHover = reactive<ChartHover>({ index: null, x: 0, y: 0 })
 const compareHover = reactive<ChartHover>({ index: null, x: 0, y: 0 })
-function hover(event: PointerEvent, target: ChartHover, length: number) {
+let trendLeft: number | undefined
+let compareLeft: number | undefined
+function hover(event: PointerEvent, target: ChartHover, length: number, left?: number) {
   const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
   const x = event.clientX - rect.left
-  target.index = hitChartBucket(x, rect.width, length)
+  target.index = hitChartBucket(x, rect.width, length, left)
   target.x = Math.max(0, Math.min(rect.width - 152, x + 12))
   target.y = Math.max(1, Math.min(rect.height - 70, event.clientY - rect.top))
 }
@@ -119,7 +121,7 @@ function scheduleDraw() {
   cancelAnimationFrame(frame)
   if (props.paused || document.hidden || !trend.value || !compare.value) return
   frame = requestAnimationFrame(() => {
-    drawTrendChart(
+    trendLeft = drawTrendChart(
       trend.value!,
       counts.value?.current_counts ?? [],
       labels.value,
@@ -127,7 +129,7 @@ function scheduleDraw() {
       trendHover,
       Boolean(props.warRoom),
     )
-    drawComparisonChart(
+    compareLeft = drawComparisonChart(
       compare.value!,
       comparison.value.series,
       comparison.value.labels,
@@ -272,7 +274,7 @@ onBeforeUnmount(() => {
           ref="trend"
           :data-current-bucket="summary ? labels[summary.current_index] : undefined"
           aria-label="检测量趋势图"
-          @pointermove="hover($event, trendHover, labels.length)"
+          @pointermove="hover($event, trendHover, labels.length, trendLeft)"
           @pointerleave="trendHover.index = null"
         />
         <div
@@ -307,7 +309,7 @@ onBeforeUnmount(() => {
         <canvas
           ref="compare"
           aria-label="检测量对比图"
-          @pointermove="hover($event, compareHover, comparison.labels.length)"
+          @pointermove="hover($event, compareHover, comparison.labels.length, compareLeft)"
           @pointerleave="compareHover.index = null"
         />
         <div
