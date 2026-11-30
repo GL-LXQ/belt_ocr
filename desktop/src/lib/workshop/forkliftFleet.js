@@ -546,7 +546,8 @@ export function createForkliftController(THREE, backdrop, { isBinFull, takeBin, 
     m.frontWheelR.rotation.x += (linearVel * dt * dir) / 0.135
     m.rearWheel.rotation.x += (linearVel * dt * dir) / 0.155
 
-    agv.steerAngle += (targetSteer - agv.steerAngle) * Math.min(1, dt * 10)
+    const nextSteer = agv.steerAngle + (targetSteer - agv.steerAngle) * Math.min(1, dt * 10)
+    agv.steerAngle = Math.abs(targetSteer - nextSteer) < 0.001 ? targetSteer : nextSteer
     m.rearSteerPivot.rotation.y = agv.steerAngle
 
     if (agv.ledMode === 'cruise') {
@@ -568,6 +569,12 @@ export function createForkliftController(THREE, backdrop, { isBinFull, takeBin, 
   }
 
   function stepAgvStateMachine(agv, dt) {
+    const prevX = agv.x
+    const prevZ = agv.z
+    const prevYaw = agv.yaw
+    const prevForkY = agv.forkY
+    const prevCarried = agv.carriedBin
+    const prevSteer = agv.steerAngle
     let linearVel = 0
     let targetSteer = 0
     let isReverse = false
@@ -855,10 +862,19 @@ export function createForkliftController(THREE, backdrop, { isBinFull, takeBin, 
     }
 
     updateAgvWheelsAndVisuals(agv, dt, linearVel, targetSteer, isReverse)
+    return (
+      agv.x !== prevX ||
+      agv.z !== prevZ ||
+      agv.yaw !== prevYaw ||
+      agv.forkY !== prevForkY ||
+      agv.carriedBin !== prevCarried ||
+      agv.steerAngle !== prevSteer
+    )
   }
 
   // 后台静默释放已上架满箱，保持 24 小时永动空位充裕
   function updateStoredRackBins(dt) {
+    let shadowDirty = false
     for (let i = storedRackBins.length - 1; i >= 0; i--) {
       const item = storedRackBins[i]
       if (item.timer > 0) {
@@ -871,6 +887,7 @@ export function createForkliftController(THREE, backdrop, { isBinFull, takeBin, 
       )
       if (agvNear) continue
 
+      shadowDirty = true
       item.fade += dt / 0.65
       const ease = 1 - Math.min(1, item.fade)
       item.binGroup.scale.setScalar(Math.max(0.01, ease))
@@ -880,16 +897,19 @@ export function createForkliftController(THREE, backdrop, { isBinFull, takeBin, 
         storedRackBins.splice(i, 1)
       }
     }
+    return shadowDirty
   }
 
   function update(delta) {
-    if (paused) return
+    if (paused) return false
     const dt = Math.min(delta, 0.05)
     elapsedTime += dt
+    let shadowDirty = false
     for (let i = 0; i < agvs.length; i++) {
-      stepAgvStateMachine(agvs[i], dt)
+      if (stepAgvStateMachine(agvs[i], dt)) shadowDirty = true
     }
-    updateStoredRackBins(dt)
+    if (updateStoredRackBins(dt)) shadowDirty = true
+    return shadowDirty
   }
 
   function setPaused(flag) {

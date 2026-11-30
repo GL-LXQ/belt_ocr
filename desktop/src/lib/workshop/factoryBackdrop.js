@@ -1141,6 +1141,7 @@ export function createFactoryBackdrop(THREE, options = {}) {
   const ledGeo = new THREE.SphereGeometry(0.042, 10, 10)
   const ledMat = new THREE.MeshBasicMaterial({ color: '#ffffff' })
   const ledMesh = new THREE.InstancedMesh(ledGeo, ledMat, ledItems.length)
+  ledMesh.name = '环境指示灯'
   const mintBright = new THREE.Color('#38f2b8')
   const mintDim = new THREE.Color('#198268')
   const amberBright = new THREE.Color('#ffd154')
@@ -1164,6 +1165,8 @@ export function createFactoryBackdrop(THREE, options = {}) {
   // 9. 对外标准接口与二期叉车无缝联动方法
   // -----------------------------------------------------------------------
   let elapsedTime = 0
+  let ledUploadAccumulator = 0
+  const LED_UPLOAD_INTERVAL_SECONDS = 0.05
 
   // 8.5 M1 / M2 / M3 上料位到达反馈光环（托盘放稳时柔和脉冲闪烁）
   const dropPulses = dropZones.map((dz) => {
@@ -1252,17 +1255,22 @@ export function createFactoryBackdrop(THREE, options = {}) {
     }
     updateFanMatrices()
 
-    for (let i = 0; i < ledItems.length; i++) {
-      const lp = ledItems[i]
-      const pulse = 0.5 + 0.5 * Math.sin(elapsedTime * 2.0 + lp.phase)
-      if (lp.kind === 'amber') {
-        tmpLedCol.copy(amberDim).lerp(amberBright, 0.25 + pulse * 0.75)
-      } else {
-        tmpLedCol.copy(mintDim).lerp(mintBright, 0.25 + pulse * 0.75)
+    // 低频呼吸指示灯按 20Hz 节流上传实例颜色，肉眼观感不变并减少每帧 GPU 缓冲上传。
+    ledUploadAccumulator += dt
+    if (ledUploadAccumulator >= LED_UPLOAD_INTERVAL_SECONDS) {
+      ledUploadAccumulator %= LED_UPLOAD_INTERVAL_SECONDS
+      for (let i = 0; i < ledItems.length; i++) {
+        const lp = ledItems[i]
+        const pulse = 0.5 + 0.5 * Math.sin(elapsedTime * 2.0 + lp.phase)
+        if (lp.kind === 'amber') {
+          tmpLedCol.copy(amberDim).lerp(amberBright, 0.25 + pulse * 0.75)
+        } else {
+          tmpLedCol.copy(mintDim).lerp(mintBright, 0.25 + pulse * 0.75)
+        }
+        ledMesh.setColorAt(i, tmpLedCol)
       }
-      ledMesh.setColorAt(i, tmpLedCol)
+      if (ledMesh.instanceColor) ledMesh.instanceColor.needsUpdate = true
     }
-    if (ledMesh.instanceColor) ledMesh.instanceColor.needsUpdate = true
 
     for (let i = 0; i < dropPulses.length; i++) {
       const p = dropPulses[i]

@@ -1245,4 +1245,51 @@ describe('真实数据总览', () => {
     expect(side1().find('.count-delta').exists()).toBe(false)
     expect(side1().get('.quantity').classes()).not.toContain('is-bumped')
   })
+
+  it('悬浮标签使用整像素居中定位且无缩放，静止时跳过重复 DOM 写入和平线 SVG 改写', async () => {
+    const { create } = stubEngine()
+    setupApi()
+    applySnapshot(overviewSnapshot([], [runtimeMachine('5', { status: 'offline' })]), true)
+    wrapper = mount(OverviewView)
+    await flushPromises()
+
+    const badgeEl = wrapper.get('[data-badge-id="1"]').element as HTMLElement
+    const badgeStack = badgeEl.firstElementChild as HTMLElement
+    Object.defineProperty(badgeStack, 'offsetWidth', { value: 127, configurable: true })
+
+    const nowSpy = vi.spyOn(performance, 'now').mockReturnValue(1000)
+    const point = { x: 240.6, y: 320.4, scale: 1.14, visible: true }
+    const emitOverlay = (anchor = point) =>
+      create.mock.calls[0][2].onFrameOverlay(
+        Array(3).fill({ frequency: anchor, quantity: anchor, badge: anchor, holo: anchor }),
+      )
+
+    emitOverlay()
+    await nextTick()
+
+    // 奇数宽度（127px）按整像素居中（round(240.6) - floor(127/2) = 178px），不使用 scale 拉伸。
+    expect(badgeEl.style.left).toBe('178px')
+    expect(badgeEl.style.top).toBe('320px')
+    expect(badgeEl.style.transform).toBe('')
+
+    const wavePath = wrapper.get('[data-station="1"] .wave-main').element as SVGPathElement
+    const leftSet = vi.spyOn(badgeEl.style, 'left', 'set')
+    const topSet = vi.spyOn(badgeEl.style, 'top', 'set')
+    const setAttr = vi.spyOn(wavePath, 'setAttribute')
+
+    // 同一锚点连续推送多帧（含跨过 32ms 节流间隔）：不重复写 left/top 和平线 SVG d。
+    nowSpy.mockReturnValue(1060)
+    emitOverlay()
+    nowSpy.mockReturnValue(1120)
+    emitOverlay()
+    expect(leftSet).not.toHaveBeenCalled()
+    expect(topSet).not.toHaveBeenCalled()
+    expect(setAttr).not.toHaveBeenCalled()
+
+    // 坐标变动时立刻写回新整像素坐标。
+    nowSpy.mockReturnValue(1180)
+    emitOverlay({ x: 268.2, y: 311.8, scale: 1.04, visible: true })
+    expect(leftSet).toHaveBeenCalledWith('205px')
+    expect(topSet).toHaveBeenCalledWith('312px')
+  })
 })

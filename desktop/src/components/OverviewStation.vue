@@ -79,6 +79,8 @@ const sharePercent = computed(() =>
 let hasProjected = false
 let lastWave = 0
 let currentAmp = 0
+let waveFlat = true
+const placedCache = new WeakMap<HTMLElement, { visible: boolean; left: number; top: number }>()
 let lastSettledHz: number | null =
   props.slot.frequencyStatus === 'value' ? props.slot.frequencyHz : null
 let rollState: { from: number; to: number; decimals: number; start: number | null } | null = null
@@ -248,16 +250,25 @@ function buildWave(phase: number, amplitude: number, cycles: number, jagged = fa
   return path
 }
 
+// 以 1:1 整像素 left/top 定位，避开 will-change + scale 拉伸与奇数宽 -50% 半像素导致的字体发虚。
 function place(el: HTMLElement, anchor: StationAnchor) {
-  el.style.visibility = anchor.visible ? 'visible' : 'hidden'
-  el.style.transform =
-    'translate3d(' +
-    anchor.x.toFixed(1) +
-    'px,' +
-    anchor.y.toFixed(1) +
-    'px,0) scale(' +
-    anchor.scale.toFixed(3) +
-    ')'
+  const stackWidth = (el.firstElementChild as HTMLElement | null)?.offsetWidth ?? 0
+  const left = Math.round(anchor.x) - Math.floor(stackWidth / 2)
+  const top = Math.round(anchor.y)
+  const previous = placedCache.get(el)
+  if (previous && previous.visible === anchor.visible && previous.left === left && previous.top === top) {
+    return
+  }
+  if (!previous || previous.visible !== anchor.visible) {
+    el.style.visibility = anchor.visible ? 'visible' : 'hidden'
+  }
+  if (!previous || previous.left !== left) {
+    el.style.left = left + 'px'
+  }
+  if (!previous || previous.top !== top) {
+    el.style.top = top + 'px'
+  }
+  placedCache.set(el, { visible: anchor.visible, left, top })
 }
 
 function project(pair: StationProjection, now: number) {
@@ -296,8 +307,11 @@ function project(pair: StationProjection, now: number) {
           : props.slot.scanning
             ? 5.8
             : 2.6 + (locked.value ? 2.2 : 0)
+  const wasFlat = waveFlat && currentAmp === 0
   currentAmp += (targetAmp - currentAmp) * (targetAmp === 0 ? 0.32 : 0.22)
   if (targetAmp === 0 && currentAmp < 0.08) currentAmp = 0
+  if (currentAmp === 0 && wasFlat) return
+  waveFlat = currentAmp === 0
 
   const speed =
     status === 'measuring'
@@ -522,8 +536,6 @@ defineExpose({ project })
   width: 0;
   height: 0;
   visibility: hidden;
-  transform-origin: 0 0;
-  will-change: transform;
   transition: opacity 0.32s ease;
   z-index: 2;
 }
@@ -534,7 +546,7 @@ defineExpose({ project })
   position: absolute;
   bottom: 0;
   left: 0;
-  transform: translateX(-50%);
+  width: max-content;
   display: flex;
   align-items: center;
   flex-direction: column;
@@ -675,7 +687,7 @@ defineExpose({ project })
     0 6px 18px #07142640,
     inset 0 1px 0 #ffffff29;
   color: #f0f8ff;
-  font: 650 13px/1.25 var(--el-font-family);
+  font: 600 13px/1.25 var(--el-font-family);
   white-space: nowrap;
   cursor: pointer;
   transition:
@@ -733,7 +745,7 @@ defineExpose({ project })
   box-shadow: 0 0 8px #ff5257;
 }
 .badge-code {
-  font: 800 13.5px var(--ov-mono);
+  font: 700 14px var(--ov-mono);
   color: #7ee8ff;
 }
 .station-badge.is-unconfigured .badge-code {

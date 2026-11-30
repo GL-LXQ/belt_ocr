@@ -47,15 +47,15 @@ export function createBeveledBox(width, height, depth, radius = 0.036, bevel = 0
   return geo
 }
 
-// 绘制带面上的橡胶纹理和喷码。
-export function createBeltTexture() {
+// 绘制带面上的橡胶纹理和喷码，使用 2 的幂 2048×256 画布与最大各向异性过滤减少斜视角发糊。
+export function createBeltTexture(maxAnisotropy = 8) {
   const canvas = document.createElement('canvas')
-  canvas.width = 1024
-  canvas.height = 192
+  canvas.width = 2048
+  canvas.height = 256
   const texture = new THREE.CanvasTexture(canvas)
   texture.wrapS = THREE.RepeatWrapping
   texture.wrapT = THREE.ClampToEdgeWrapping
-  texture.anisotropy = 4
+  texture.anisotropy = Math.min(16, Math.max(1, maxAnisotropy))
   texture.colorSpace = THREE.SRGBColorSpace
   const ctx = canvas.getContext('2d')
   function draw(lines) {
@@ -64,16 +64,16 @@ export function createBeltTexture() {
 
     ctx.fillStyle = '#171d27'
     ctx.fillRect(0, 0, width, height)
-    for (let posY = 0; posY < height; posY += 5) {
-      ctx.fillStyle = posY % 10 === 0 ? 'rgba(255,255,255,0.048)' : 'rgba(0,0,0,0.30)'
-      ctx.fillRect(0, posY, width, 2)
+    for (let posY = 0; posY < height; posY += 6) {
+      ctx.fillStyle = posY % 12 === 0 ? 'rgba(255,255,255,0.048)' : 'rgba(0,0,0,0.30)'
+      ctx.fillRect(0, posY, width, 3)
     }
 
-    for (let grainIdx = 0; grainIdx < 640; grainIdx++) {
-      const gx = (grainIdx * 197 + 31) % width
-      const gy = (grainIdx * 89 + 17) % height
+    for (let grainIdx = 0; grainIdx < 960; grainIdx++) {
+      const gx = (grainIdx * 397 + 61) % width
+      const gy = (grainIdx * 119 + 23) % height
       ctx.fillStyle = grainIdx % 2 === 0 ? 'rgba(255,255,255,0.035)' : 'rgba(0,0,0,0.22)'
-      ctx.fillRect(gx, gy, 2, 1.5)
+      ctx.fillRect(gx, gy, 3, 2)
     }
 
     const edgeGrad = ctx.createLinearGradient(0, 0, 0, height)
@@ -85,24 +85,24 @@ export function createBeltTexture() {
     ctx.fillStyle = edgeGrad
     ctx.fillRect(0, 0, width, height)
 
-    ctx.fillStyle = 'rgba(182, 214, 248, 0.18)'
-    ctx.fillRect(0, 12, width, 2)
-    ctx.fillRect(0, height - 14, width, 2)
+    ctx.fillStyle = 'rgba(182, 214, 248, 0.22)'
+    ctx.fillRect(0, 16, width, 3)
+    ctx.fillRect(0, height - 19, width, 3)
 
     // 已配置机台保留喷码区定位线，空工位只画橡胶底纹。
     if (lines) {
       ctx.textBaseline = 'middle'
       ctx.textAlign = 'left'
-      for (const baseX of [48, 560]) {
-        ctx.fillStyle = 'rgba(244, 250, 255, 0.9)'
-        ctx.font = `700 32px ${MONO_FONT}`
-        ctx.fillText(lines.slice(0, 4).join('  '), baseX, height * 0.37, 440)
-        ctx.fillStyle = 'rgba(218, 232, 248, 0.80)'
-        ctx.font = `600 27px ${MONO_FONT}`
-        ctx.fillText(lines.slice(4).join('  '), baseX, height * 0.67, 440)
+      for (const baseX of [96, 1120]) {
+        ctx.fillStyle = 'rgba(248, 252, 255, 0.96)'
+        ctx.font = `700 46px ${MONO_FONT}`
+        ctx.fillText(lines.slice(0, 4).join('  '), baseX, height * 0.36, 880)
+        ctx.fillStyle = 'rgba(226, 240, 255, 0.88)'
+        ctx.font = `600 38px ${MONO_FONT}`
+        ctx.fillText(lines.slice(4).join('  '), baseX, height * 0.68, 880)
 
-        ctx.fillStyle = 'rgba(130, 206, 255, 0.34)'
-        ctx.fillRect(baseX - 18, height * 0.28, 4, height * 0.44)
+        ctx.fillStyle = 'rgba(130, 206, 255, 0.42)'
+        ctx.fillRect(baseX - 32, height * 0.26, 6, height * 0.48)
       }
     }
     texture.needsUpdate = true

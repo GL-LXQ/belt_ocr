@@ -58,8 +58,9 @@ export function createWorkshopScene(renderer, slots) {
     baseY: backdrop.islandHeight + 0.012,
     update(dt) {
       backdrop.update(dt)
-      line.update(dt)
-      fleet.update(dt)
+      const lineDirty = line.update(dt)
+      const fleetDirty = fleet.update(dt)
+      return lineDirty || fleetDirty || line.consumeShadowDirty()
     },
     dispose() {
       for (const resource of resources) resource.dispose()

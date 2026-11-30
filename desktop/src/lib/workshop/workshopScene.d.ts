@@ -22,6 +22,6 @@ export function createWorkshopScene(
     setPaused(paused: boolean): void
     getPrimaryPose(): { x: number; z: number; yaw: number; forkY: number }
   }
-  update(delta: number): void
+  update(delta: number): boolean
   dispose(): void
 }

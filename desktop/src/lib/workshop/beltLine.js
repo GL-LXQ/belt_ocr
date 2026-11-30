@@ -7,6 +7,7 @@ import { createBeltMachine } from './beltMachine.js'
 export function createBeltMachineLine(THREE, backdrop, slots, maxAnisotropy = 8) {
   const mergeFn = BufferGeometryUtils.mergeGeometries
   let capacity = 3
+  let shadowDirty = true
   const materials = createMachineMaterials()
   const machineScale = backdrop.machineScale
   const islandH = backdrop.islandHeight
@@ -419,6 +420,7 @@ export function createBeltMachineLine(THREE, backdrop, slots, maxAnisotropy = 8)
     st.binGroup.position.set(st.dz.x, 0, st.dz.z)
     st.binGroup.visible = st.slot.configured
     group.add(st.binGroup)
+    shadowDirty = true
   }
 
   function stageOf(st) {
@@ -433,7 +435,7 @@ export function createBeltMachineLine(THREE, backdrop, slots, maxAnisotropy = 8)
         st.locked = 0
         placeEmptyBin(st)
       }
-      st.machine.sync(st.slot, stageOf(st), st.selected)
+      if (st.machine.sync(st.slot, stageOf(st), st.selected)) shadowDirty = true
       const accentColor =
         st.slot.slotState === 'fault'
           ? '#ff353d'
@@ -466,15 +468,19 @@ export function createBeltMachineLine(THREE, backdrop, slots, maxAnisotropy = 8)
     belt.castShadow = true
     group.add(belt)
     st.flights.push({ belt, elapsed: 0, height: 1.18 + (st.flights.length % 3) * 0.14 })
+    shadowDirty = true
   }
 
   function update(dt) {
+    let dirty = shadowDirty
+    shadowDirty = false
     for (const [index, st] of stations.entries()) {
-      st.machine.update(dt, st.slot.extended, st.slot.scanning)
+      if (st.machine.update(dt, st.slot.extended, st.slot.scanning)) dirty = true
       if (st.locked > 0) {
         st.locked = Math.max(0, st.locked - dt)
         if (!st.locked) st.machine.sync(st.slot, stageOf(st), st.selected)
       }
+      if (st.flights.length > 0) dirty = true
       for (let i = st.flights.length - 1; i >= 0; i--) {
         const flight = st.flights[i]
         flight.elapsed += dt
@@ -499,6 +505,7 @@ export function createBeltMachineLine(THREE, backdrop, slots, maxAnisotropy = 8)
         backdrop.triggerDropPulse(index)
       }
     }
+    return dirty
   }
 
   function isBinFull(index) {
@@ -514,6 +521,7 @@ export function createBeltMachineLine(THREE, backdrop, slots, maxAnisotropy = 8)
     bin.removeFromParent()
     bin.position.set(0, 0, 0)
     st.binGroup = null
+    shadowDirty = true
     return bin
   }
 
@@ -529,6 +537,12 @@ export function createBeltMachineLine(THREE, backdrop, slots, maxAnisotropy = 8)
     })
   }
 
+  function consumeShadowDirty() {
+    const dirty = shadowDirty
+    shadowDirty = false
+    return dirty
+  }
+
   return {
     group,
     hits,
@@ -536,6 +550,7 @@ export function createBeltMachineLine(THREE, backdrop, slots, maxAnisotropy = 8)
     setCapacity,
     showCommit,
     update,
+    consumeShadowDirty,
     isBinFull,
     takeBin,
     refillBin,

@@ -8,19 +8,31 @@ import { overviewFixture, overviewSnapshot, runtimeCycle, runtimeMachine } from 
 // 保留真实场景、材质、纹理和机械几何，仅替换 jsdom 缺少的 GPU 后端。
 const pixelRatio = vi.hoisted(() => vi.fn())
 const renderScene = vi.hoisted(() => vi.fn<(scene: THREE.Scene, camera: THREE.Camera) => void>())
+const shadowTracker = vi.hoisted(() => ({
+  autoUpdate: true as boolean | undefined,
+  passes: 0,
+}))
 vi.mock('three', async (importOriginal) => {
   const three = await importOriginal<typeof THREE>()
   return {
     ...three,
     WebGLRenderer: class {
       domElement = document.createElement('canvas')
-      shadowMap = {}
+      shadowMap: { enabled?: boolean; type?: number; autoUpdate?: boolean; needsUpdate?: boolean } =
+        {}
       setPixelRatio = pixelRatio
       capabilities = { getMaxAnisotropy: () => 8 }
       info = { render: { calls: 80 } }
       setSize() {}
       dispose() {}
-      render = renderScene
+      render = (scene: THREE.Scene, camera: THREE.Camera) => {
+        shadowTracker.autoUpdate = this.shadowMap.autoUpdate
+        if (this.shadowMap.enabled && (this.shadowMap.autoUpdate !== false || this.shadowMap.needsUpdate)) {
+          shadowTracker.passes++
+          this.shadowMap.needsUpdate = false
+        }
+        renderScene(scene, camera)
+      }
     },
     PMREMGenerator: class {
       compileEquirectangularShader() {}
@@ -36,6 +48,8 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   renderScene.mockClear()
+  shadowTracker.autoUpdate = true
+  shadowTracker.passes = 0
 })
 
 function mockCanvas() {
@@ -102,6 +116,20 @@ it('未配置工位保留机身材质，单独熄灯并停带，重新配置后�
     const parkedX = slide.position.x
     const screenTint = screen.material.color.getHex()
     expect(screen.material.toneMapped).toBe(false)
+    const screenMap = screen.material.map!
+    expect(screenMap.generateMipmaps).toBe(false)
+    expect(
+      (screenMap.mipmaps as HTMLCanvasElement[]).map((canvas) => [canvas.width, canvas.height]),
+    ).toEqual([
+      [2048, 256],
+      [1024, 128],
+      [512, 64],
+      [256, 32],
+    ])
+    expect(screenMap.anisotropy).toBe(8)
+    expect((belt.material.map!.image as HTMLCanvasElement).width).toBe(2048)
+    expect((belt.material.map!.image as HTMLCanvasElement).height).toBe(256)
+    expect(belt.material.map!.anisotropy).toBe(8)
     workshop.update(0.05)
     const rotation = roller.rotation.z
     const texture = belt.material.map!
@@ -124,7 +152,7 @@ it('未配置工位保留机身材质，单独熄灯并停带，重新配置后�
     expect(lit.emissiveIntensity).toBeGreaterThan(1)
     expect(effects.every((part) => !part.visible)).toBe(true)
     expect(screen.material.color.getHex()).toBeLessThan(screenTint)
-    expect(fillText.mock.calls.map(([value]) => value)).toEqual(['01', '未配置'])
+    expect([...new Set(fillText.mock.calls.map(([value]) => value))]).toEqual(['01', '未配置'])
     expect(texture.version).toBeGreaterThan(version)
     expect(texture.offset.x).toBe(offset)
     expect(roller.rotation.z).toBe(rotation)
@@ -393,6 +421,91 @@ it('巡屏采用缓入缓出外弧转场与停留期连续滑移，三机构图�
     handle.setTouring(false)
     step(10)
     expect(camera.position.distanceTo(driftedPos)).toBeLessThan(1e-4)
+  } finally {
+    handle.dispose()
+  }
+})
+
+it('静止帧复用阴影贴图、隐藏零透明扫光网格，并按 20Hz 节流上传指示灯实例色', () => {
+  vi.stubGlobal('WebGLRenderingContext', class {})
+  mockCanvas()
+  let nextFrame: FrameRequestCallback | null = null
+  let time = performance.now()
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    nextFrame = callback
+    return 1
+  })
+  vi.stubGlobal('cancelAnimationFrame', () => {
+    nextFrame = null
+  })
+  const stepMs = (frames: number, intervalMs: number) => {
+    for (let frame = 0; frame < frames; frame++) {
+      time += intervalMs
+      nextFrame!(time)
+    }
+  }
+  const summary = overviewFixture()
+  const idle = buildOverviewSlots(summary, overviewSnapshot())
+  const container = document.createElement('div')
+  Object.defineProperty(container, 'clientWidth', { value: 1920 })
+  Object.defineProperty(container, 'clientHeight', { value: 1080 })
+  const handle = createOverviewTwinEngine(container, idle, {
+    onSelectMachine: vi.fn(),
+    onFrameOverlay: vi.fn(),
+    onPerformance: vi.fn(),
+  })!
+  try {
+    handle.resume()
+    time = performance.now()
+    stepMs(1, 16.7)
+    const scene = renderScene.mock.calls[0][0]
+    const station = scene.getObjectByName('工位 01')!
+    const scanFan = station.getObjectByName('扫描光幕')!
+    const scanLine = station.getObjectByName('带面激光线')!
+    const ledMesh = scene.getObjectByName('环境指示灯') as THREE.InstancedMesh
+
+    // 首帧关闭自动阴影更新并完成初次阴影渲染，后续静止待机帧不再重绘阴影。
+    expect(shadowTracker.autoUpdate).toBe(false)
+    const settledPasses = shadowTracker.passes
+    expect(settledPasses).toBe(1)
+
+    const ledVersionBefore = ledMesh.instanceColor!.version
+    stepMs(6, 16.7) // 约 100ms（6 帧）：静止帧零阴影重绘，20Hz 指示灯最多上传 2 次
+    expect(shadowTracker.passes).toBe(settledPasses)
+    const ledUploads = ledMesh.instanceColor!.version - ledVersionBefore
+    expect(ledUploads).toBeGreaterThanOrEqual(1)
+    expect(ledUploads).toBeLessThanOrEqual(2)
+
+    // 待机扫光淡出归零后自动隐藏，整个静止期间始终保持 0 次额外阴影重绘。
+    stepMs(15, 50)
+    expect(scanFan.visible).toBe(false)
+    expect(scanLine.visible).toBe(false)
+    expect(shadowTracker.passes).toBe(settledPasses)
+
+    // 开启采图后立即恢复扫光可见性，滑台伸出期间触发阴影重绘，到位后停止重绘。
+    const cycle = runtimeCycle('scan-opt', 'RUNNING')
+    const machine = runtimeMachine('5', { active_cycle_id: 'scan-opt' })
+    handle.syncSlots(buildOverviewSlots(summary, overviewSnapshot([cycle], [machine])))
+    stepMs(2, 50)
+    expect(scanFan.visible).toBe(true)
+    expect(scanLine.visible).toBe(true)
+    expect(shadowTracker.passes).toBeGreaterThan(settledPasses)
+
+    // 滑台完全伸出并稳定后，即使皮带滚转也不再重复渲染阴影贴图。
+    stepMs(40, 50)
+    const extendedPasses = shadowTracker.passes
+    stepMs(10, 50)
+    expect(shadowTracker.passes).toBe(extendedPasses)
+
+    // 抛带入库期间立即触发阴影更新，全部落箱稳定后恢复静止复用。
+    handle.setAgvPaused(true)
+    handle.showCommit(1)
+    stepMs(2, 50)
+    expect(shadowTracker.passes).toBeGreaterThan(extendedPasses)
+    stepMs(15, 50)
+    const afterLandingPasses = shadowTracker.passes
+    stepMs(5, 50)
+    expect(shadowTracker.passes).toBe(afterLandingPasses)
   } finally {
     handle.dispose()
   }

@@ -67,6 +67,9 @@ export function createOverviewTwinEngine(
   }
   renderer.shadowMap.enabled = true
   renderer.shadowMap.type = THREE.PCFShadowMap
+  // 静止帧复用已有阴影贴图，仅在滑台伸缩、抛带、AGV 移动或画质切换时重绘阴影 Pass。
+  renderer.shadowMap.autoUpdate = false
+  renderer.shadowMap.needsUpdate = true
   renderer.toneMapping = THREE.ACESFilmicToneMapping
   renderer.toneMappingExposure = 1.13
   renderer.outputColorSpace = THREE.SRGBColorSpace
@@ -235,7 +238,7 @@ export function createOverviewTwinEngine(
       : now
     const dt = Math.min(0.065, Math.max(0, (now - previousFrame) / 1000))
     previousFrame = now
-    workshop.update(dt)
+    if (workshop.update(dt)) renderer.shadowMap.needsUpdate = true
     if (preset === 'agv') {
       const pose = workshop.fleet.getPrimaryPose()
       const sin = Math.sin(pose.yaw),

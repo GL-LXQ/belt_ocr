@@ -458,7 +458,7 @@ export function createBeltMachine(shared, slot, maxAnisotropy = 8) {
   rightSlideGroup.add(largeRoller)
 
   // 喷码随环形皮带移动。
-  const beltPrint = createBeltTexture()
+  const beltPrint = createBeltTexture(maxAnisotropy)
   const beltTexture = beltPrint.texture
   const beltOuterMat = new THREE.MeshStandardMaterial({
     map: beltTexture,
@@ -774,18 +774,26 @@ export function createBeltMachine(shared, slot, maxAnisotropy = 8) {
   }
   applyTension(extension)
   function update(deltaSeconds, extended, running) {
-    if (!configured) return
+    if (!configured) return false
+    let shadowDirty = false
     const target = extended ? 1 : 0
     if (extension !== target) {
       const next = target + (extension - target) * Math.exp(-7 * deltaSeconds)
       extension = Math.abs(next - target) < 0.0001 ? target : next
       applyTension(extension)
+      shadowDirty = true
     }
     scanClock += deltaSeconds * 3.4
     const scanAlpha = running ? 0.14 + 0.07 * Math.sin(scanClock) : 0.0
-    scanFanMat.opacity += (scanAlpha - scanFanMat.opacity) * Math.min(1, deltaSeconds * 9)
-    scanLineMat.opacity +=
-      ((running ? 0.86 : 0.0) - scanLineMat.opacity) * Math.min(1, deltaSeconds * 9)
+    const fadeStep = Math.min(1, deltaSeconds * 9)
+    scanFanMat.opacity += (scanAlpha - scanFanMat.opacity) * fadeStep
+    scanLineMat.opacity += ((running ? 0.86 : 0.0) - scanLineMat.opacity) * fadeStep
+
+    // 透明度归零后关闭扫光网格绘制，避免待机态产生不可见的透明片元过绘。
+    if (!running && scanFanMat.opacity < 0.005) scanFanMat.opacity = 0
+    if (!running && scanLineMat.opacity < 0.005) scanLineMat.opacity = 0
+    scanFan.visible = scanFanMat.opacity > 0
+    scanLine.visible = scanLineMat.opacity > 0
 
     // 底座黑晶屏 OCR 刷新扫光刃动画
     if (screenSweepT < 1.0) {
@@ -803,7 +811,7 @@ export function createBeltMachine(shared, slot, maxAnisotropy = 8) {
     if (!running) {
       strobeFlash.visible = false
       strobeFlashMat.opacity = 0
-      return
+      return shadowDirty
     }
 
     // 呼应海康 Line1 频闪：扫描周期内给出短促干净的冷白补光微闪。
@@ -819,6 +827,7 @@ export function createBeltMachine(shared, slot, maxAnisotropy = 8) {
     smallRoller.rotation.z -= travel / SMALL_ROLLER_RADIUS
     largeRoller.rotation.z -= travel / LARGE_ROLLER_RADIUS
     beltTexture.offset.x = (beltTexture.offset.x - travel / BELT_REPEAT_WORLD_LEN) % 1
+    return shadowDirty
   }
 
   // 机台内部滚筒与滑台按材质合批（零画质损失，单机滚筒与滑台 Draw Call 减半）
@@ -865,6 +874,7 @@ export function createBeltMachine(shared, slot, maxAnisotropy = 8) {
 
   let printKey
   function sync(slot, stage, selected) {
+    let shadowDirty = false
     if (configured !== slot.configured) {
       configured = slot.configured
       for (const [mesh, litMaterial] of lamps) {
@@ -875,6 +885,7 @@ export function createBeltMachine(shared, slot, maxAnisotropy = 8) {
       screenSweep.visible = false
       screenSweepT = 1
       if (!configured) {
+        if (extension !== 0) shadowDirty = true
         extension = 0
         applyTension(extension)
         scanFanMat.opacity = scanLineMat.opacity = strobeFlashMat.opacity = 0
@@ -888,6 +899,7 @@ export function createBeltMachine(shared, slot, maxAnisotropy = 8) {
       printKey = key
     }
     frontDisplay.draw(slot, stage, selected)
+    return shadowDirty
   }
   group.name = '工位 ' + slot.slotCode
   rightSlideGroup.name = '张紧滑台'
