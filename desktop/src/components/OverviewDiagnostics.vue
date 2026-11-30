@@ -111,17 +111,20 @@ const statistics = computed(() => [
   z-index: 6;
   bottom: 16px;
   left: clamp(10px, 1.4vw, 22px);
-  width: min(312px, 37vw);
+  width: min(296px, 34vw);
   max-height: calc(100% - var(--cards-height, 235px) - 38px);
   overflow: auto;
   padding: 14px 16px;
-  border: 1px solid #ffffffdc;
+  border: 1px solid rgba(255, 255, 255, 0.24);
   border-radius: 16px;
-  background: linear-gradient(155deg, #fcfefff0, #eaf4fdeb);
-  color: #183853;
+  background: linear-gradient(158deg, rgba(14, 24, 38, 0.84), rgba(9, 17, 29, 0.78));
+  color: #edf6ff;
   backdrop-filter: blur(18px);
-  box-shadow: 0 15px 38px #14386230;
+  box-shadow:
+    0 16px 38px rgba(6, 14, 26, 0.42),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 header,
 footer,
@@ -139,33 +142,54 @@ h3,
 dt,
 .stats small {
   font-size: 10px;
-  color: #527088;
+  color: #93b0c9;
   font-weight: 700;
 }
 h2 {
   font-size: 17px;
   margin: 2px 0;
+  color: #f6fbff;
   overflow-wrap: anywhere;
 }
 .diagnostic button {
-  border: 1px solid #bcd4e1;
-  background: #f3faff;
-  color: #225a77;
+  border: 1px solid rgba(126, 220, 255, 0.32);
+  background: rgba(24, 48, 72, 0.56);
+  color: #e4f6ff;
   border-radius: 7px;
-  padding: 4px 8px;
+  padding: 4px 9px;
   font: inherit;
   cursor: pointer;
+  transition:
+    background 0.18s ease,
+    border-color 0.18s ease;
+}
+.diagnostic button:hover {
+  background: rgba(34, 72, 106, 0.72);
+  border-color: rgba(126, 220, 255, 0.56);
 }
 header button {
   border: 0;
   font-size: 19px;
   background: none;
+  color: #9ab5cc;
+  padding: 2px 6px;
+}
+header button:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
 }
 .vitals {
-  background: #deedf4;
-  border-radius: 7px;
-  padding: 5px 8px;
+  background: rgba(255, 255, 255, 0.065);
+  border: 1px solid rgba(164, 214, 244, 0.14);
+  border-radius: 8px;
+  padding: 6px 9px;
   margin: 7px 0;
+}
+.vitals strong {
+  color: #7ee8ff;
+}
+.vitals span {
+  color: #ffb067;
 }
 .vitals span,
 dd,
@@ -181,6 +205,7 @@ li b {
 }
 .stats b {
   font: 750 14px var(--ov-mono);
+  color: #f6fbff;
 }
 h3 {
   margin: 9px 0 4px;
@@ -190,12 +215,14 @@ dl {
   display: grid;
   grid-template-columns: 53px 1fr;
   gap: 4px;
-  background: #e2edf4;
-  padding: 7px;
-  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(164, 214, 244, 0.12);
+  padding: 7px 8px;
+  border-radius: 8px;
 }
 dd {
   margin: 0;
+  color: #eef7ff;
   overflow-wrap: anywhere;
 }
 .serials {
@@ -204,7 +231,7 @@ dd {
   gap: 3px 9px;
 }
 .dimmed {
-  opacity: 0.48;
+  opacity: 0.5;
 }
 ul,
 p {
@@ -213,28 +240,37 @@ p {
 }
 li {
   font-size: 11px;
-  line-height: 1.65;
+  line-height: 1.7;
   white-space: nowrap;
-  border-bottom: 1px solid #d3e0e9;
+  border-bottom: 1px solid rgba(176, 206, 232, 0.14);
+}
+li time {
+  color: #93b0c9;
+}
+li b {
+  color: #8eeeff;
 }
 .record-ocr {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  color: #e4f1fc;
 }
 footer {
   margin-top: 10px;
   justify-content: flex-start;
 }
-.fault,
 .review {
-  color: #8f420e;
-}
-.fault {
-  color: #ac3535;
+  color: #ffd07a;
 }
 .review button {
   font-size: 11px;
+  border-color: rgba(255, 208, 122, 0.44);
+  background: rgba(128, 86, 20, 0.38);
+  color: #ffe2a8;
+}
+.fault {
+  color: #ff8e92;
 }
 </style>

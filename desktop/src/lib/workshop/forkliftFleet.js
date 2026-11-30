@@ -193,10 +193,10 @@ export function createForkliftController(THREE, backdrop, { isBinFull, takeBin, 
 
   const config = {
     count: 2,
-    cruiseSpeed: 1.95,
-    approachSpeed: 0.68,
-    turnSpeed: 1.5,
-    liftSpeed: 0.98,
+    cruiseSpeed: 3.9,
+    approachSpeed: 1.36,
+    turnSpeed: 3.0,
+    liftSpeed: 1.96,
     safeCarryHeight: 0.15,
     pickInsertDist: 1.64,
     dropOffsetZ: 0.85,
@@ -502,7 +502,7 @@ export function createForkliftController(THREE, backdrop, { isBinFull, takeBin, 
 
     // 满载上架切暖琥珀流光，空车取箱用冰川青流光
     nr.mat.color.set(agv.carriedBin ? '#ffad33' : '#38e0ff')
-    nr.tex.offset.x = (nr.tex.offset.x - dt * 1.45) % 1
+    nr.tex.offset.x = (nr.tex.offset.x - dt * 2.4) % 1
 
     if (!showRibbon) return
     const startS = Math.min(agv.path.totalLength, agv.pathS + 0.55)
@@ -586,7 +586,7 @@ export function createForkliftController(THREE, backdrop, { isBinFull, takeBin, 
       case 'IN_PLACE_TURN': {
         const diff = normalizeAngle(agv.targetYaw - agv.yaw)
         const absDiff = Math.abs(diff)
-        const omega = Math.min(config.turnSpeed, Math.max(0.32, absDiff * 2.6))
+        const omega = Math.min(config.turnSpeed, Math.max(0.64, absDiff * 5.2))
         const step = Math.min(absDiff, omega * dt)
         agv.yaw = normalizeAngle(agv.yaw + Math.sign(diff) * step)
         targetSteer = Math.sign(diff) * 0.72
@@ -609,10 +609,10 @@ export function createForkliftController(THREE, backdrop, { isBinFull, takeBin, 
 
         const curveCap =
           Math.abs(curSample.curvature) > 0.12 ? config.cruiseSpeed * 0.72 : config.cruiseSpeed
-        const decel = 1.35
-        const accel = 1.45
+        const decel = 4.4
+        const accel = 4.8
         const brakeSpeed = Math.sqrt(Math.max(0, 2 * decel * remaining))
-        const desiredSpeed = Math.min(curveCap, Math.max(0.18, brakeSpeed))
+        const desiredSpeed = Math.min(curveCap, Math.max(0.32, brakeSpeed))
 
         if (agv.speed < desiredSpeed) {
           agv.speed = Math.min(desiredSpeed, agv.speed + accel * dt)
@@ -648,7 +648,7 @@ export function createForkliftController(THREE, backdrop, { isBinFull, takeBin, 
         const remaining = Math.max(0, lm.dist - lm.traveled)
         const progress = lm.dist > 1e-4 ? lm.traveled / lm.dist : 1
         const ramp = Math.sin(Math.min(1, Math.max(0.06, progress)) * Math.PI)
-        const v = Math.max(0.16, config.approachSpeed * (0.35 + 0.65 * ramp))
+        const v = Math.max(0.32, config.approachSpeed * (0.35 + 0.65 * ramp))
         const step = Math.min(remaining, v * dt)
         lm.traveled += step
         const t = lm.dist > 1e-4 ? lm.traveled / lm.dist : 1

@@ -73,7 +73,7 @@ it('未配置工位保留机身材质，单独熄灯并停带，重新配置后�
     const neighbor = workshop.scene.getObjectByName('工位 03')!
     const screen = station.getObjectByName('黑晶屏') as THREE.Mesh<
       THREE.PlaneGeometry,
-      THREE.MeshPhysicalMaterial
+      THREE.MeshBasicMaterial
     >
     const belt = station.getObjectByName('BeltSurface') as THREE.Mesh<
       THREE.BufferGeometry,
@@ -93,13 +93,15 @@ it('未配置工位保留机身材质，单独熄灯并停带，重新配置后�
       (mesh) =>
         !effects.includes(mesh) &&
         mesh.name !== '屏幕扫光' &&
+        mesh.name !== '黑晶屏' &&
         (mesh.material instanceof THREE.MeshBasicMaterial || mesh.material.emissiveIntensity > 1),
     )
     const seam = lamps.find((mesh) => mesh.material instanceof THREE.MeshStandardMaterial)!
     const lit = seam.material as THREE.MeshStandardMaterial
     const peer = neighbor.getObjectByProperty('material', lit) as typeof seam
     const parkedX = slide.position.x
-    const screenLight = screen.material.emissiveIntensity
+    const screenTint = screen.material.color.getHex()
+    expect(screen.material.toneMapped).toBe(false)
     workshop.update(0.05)
     const rotation = roller.rotation.z
     const texture = belt.material.map!
@@ -121,7 +123,7 @@ it('未配置工位保留机身材质，单独熄灯并停带，重新配置后�
     expect(peer.material).toBe(lit)
     expect(lit.emissiveIntensity).toBeGreaterThan(1)
     expect(effects.every((part) => !part.visible)).toBe(true)
-    expect(screen.material.emissiveIntensity).toBeLessThan(screenLight)
+    expect(screen.material.color.getHex()).toBeLessThan(screenTint)
     expect(fillText.mock.calls.map(([value]) => value)).toEqual(['01', '未配置'])
     expect(texture.version).toBeGreaterThan(version)
     expect(texture.offset.x).toBe(offset)
@@ -132,7 +134,7 @@ it('未配置工位保留机身材质，单独熄灯并停带，重新配置后�
     workshop.line.syncSlots(active)
     for (const [mesh, original] of originals) expect(mesh.material).toBe(original)
     expect(effects.every((part) => part.visible)).toBe(true)
-    expect(screen.material.emissiveIntensity).toBe(screenLight)
+    expect(screen.material.color.getHex()).toBe(screenTint)
     expect(fillText.mock.calls.map(([value]) => value)).toContain('BELT123456')
     workshop.update(0.05)
     expect(roller.rotation.z).toBeLessThan(rotation)

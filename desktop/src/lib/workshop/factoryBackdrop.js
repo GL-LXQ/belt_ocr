@@ -188,9 +188,9 @@ export function createFactoryBackdrop(THREE, options = {}) {
   const floorMat = new THREE.MeshStandardMaterial({
     map: floorMaps.map,
     roughnessMap: floorMaps.roughnessMap,
-    roughness: 0.5,
-    metalness: 0.08,
-    envMapIntensity: 0.88,
+    roughness: 0.88,
+    metalness: 0.0,
+    envMapIntensity: 0.3,
   })
   const floorMesh = new THREE.Mesh(floorGeo, floorMat)
   floorMesh.position.set(
@@ -291,7 +291,7 @@ export function createFactoryBackdrop(THREE, options = {}) {
   const COL_PILASTER = '#dbe2ea' // 洁净浅银灰贴墙立柱
   const COL_CLEAN_WHITE = '#f5f8fc' // 纯净白窗框与齐平天窗镶边
   const COL_CONDUIT = '#c6d0db' // 轻盈浅灰墙面管线
-  const COL_RACK_SLATE = '#6c7e92' // 货架中冷灰底板、挂片与侧斜撑
+  const COL_RACK_SLATE = '#8b9cad' // 货架顺色浅冷灰底板、挂片与侧斜撑
   const COL_TRIM_SILVER = '#dce4ed' // 墙裙极简银灰收口压条（去亮黄腰线）
   const COL_GUARD_SLATE = '#4a5c70' // 哑光深冷灰金属防撞柱/护脚主体
   const COL_GUARD_RING = '#8598ad' // 冷银灰金属反光环与顶帽
@@ -575,21 +575,21 @@ export function createFactoryBackdrop(THREE, options = {}) {
   const rimBeamThick = 0.072
   const palletH = 0.135
 
-  // 85% 柔雅浅牛皮纸色盘（保持清晰立体感，同时收低饱和度让视线集中在前景皮带机）
+  // 85% 柔雅浅牛皮纸色盘（低饱和柔和过渡，保持清晰立体感同时不与前景皮带机抢戏）
   const honeyPalette = [
-    new THREE.Color('#d8be98'),
-    new THREE.Color('#e1cba9'),
-    new THREE.Color('#ceaf84'),
-    new THREE.Color('#e7d5b8'),
+    new THREE.Color('#ceb592'),
+    new THREE.Color('#d6c1a2'),
+    new THREE.Color('#c5a881'),
+    new THREE.Color('#dccab0'),
   ]
 
-  // 15% 奶油白品牌彩条箱 + 浅天蓝/暖杏色工业零件盒
+  // 15% 柔和浅灰蓝 / 米灰工业零件箱（去除纯白亮斑，退居后景层次）
   const brandedPalette = [
-    new THREE.Color('#f8fbff'),
-    new THREE.Color('#f8fbff'),
-    new THREE.Color('#f8fbff'),
-    new THREE.Color('#cfeaff'),
-    new THREE.Color('#ffe4c4'),
+    new THREE.Color('#cfd8e2'),
+    new THREE.Color('#d6dce3'),
+    new THREE.Color('#d9d4ca'),
+    new THREE.Color('#c2d3e2'),
+    new THREE.Color('#dfd3c3'),
   ]
 
   const dummy = new THREE.Object3D()
@@ -960,30 +960,30 @@ export function createFactoryBackdrop(THREE, options = {}) {
   })
   addInstanced(aoGeo, aoMat, aoDecalMatrices)
 
-  // 珍珠浅白静电喷涂钢架主体 (#e8eef5，恢复经典明亮洁净质感；永久关闭货架投射阴影)
+  // 建筑冷浅灰静电喷涂钢架主体 (#bcc7d3，退居背景不抢前景皮带机风头；永久关闭货架投射阴影)
   const whiteRackGeo = mergeParts(THREE, mergeFn, whiteRackParts)
   const whiteRackMat = new THREE.MeshStandardMaterial({
-    color: '#e8eef5',
+    color: '#bcc7d3',
     metalness: 0.18,
-    roughness: 0.48,
-    envMapIntensity: 0.7,
+    roughness: 0.54,
+    envMapIntensity: 0.42,
   })
   const whiteRackMesh = new THREE.Mesh(whiteRackGeo, whiteRackMat)
   whiteRackMesh.castShadow = false
   whiteRackMesh.receiveShadow = true
   group.add(whiteRackMesh)
 
-  // 凹陷 3cm 的压型平顶封板 (#dce5f0)
+  // 凹陷 3cm 的压型平顶封板 (#b6c3d0)
   const deckMaps = createCleanFlatDeckMaps(THREE, anisotropy)
   const deckGeo = new THREE.BoxGeometry(rackDepth - rimBeamThick * 1.8, 0.036, bayLength - 0.05)
   const deckMat = new THREE.MeshStandardMaterial({
-    color: '#dce5f0',
+    color: '#b6c3d0',
     map: deckMaps.map,
     bumpMap: deckMaps.bumpMap,
     bumpScale: 0.016,
     metalness: 0.18,
-    roughness: 0.48,
-    envMapIntensity: 0.66,
+    roughness: 0.54,
+    envMapIntensity: 0.42,
   })
   const roofDeckMesh = addInstanced(deckGeo, deckMat, roofDeckMatrices, null, {
     cast: false,
@@ -1053,12 +1053,12 @@ export function createFactoryBackdrop(THREE, options = {}) {
   )
 
   // -----------------------------------------------------------------------
-  // 7. 分色极细淡轮廓线系统（默认 0.22，冷钢蓝货架 + 暖焦糖棕纸箱，立体锐利）
+  // 7. 分色极细淡轮廓线系统（货架收轻至 0.13 降网格噪点，纸箱保持 0.22 立体锐利）
   // -----------------------------------------------------------------------
   const rackOutlineMat = new THREE.LineBasicMaterial({
     color: '#385a7c',
     transparent: true,
-    opacity: 0.22,
+    opacity: 0.13,
     depthWrite: false,
   })
   const cartonOutlineMat = new THREE.LineBasicMaterial({

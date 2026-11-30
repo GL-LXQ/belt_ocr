@@ -4,7 +4,7 @@ import { createBeveledBox } from './beltGeometry.js'
 import { createMachineMaterials } from './machineMaterials.js'
 import { createBeltMachine } from './beltMachine.js'
 
-export function createBeltMachineLine(THREE, backdrop, slots) {
+export function createBeltMachineLine(THREE, backdrop, slots, maxAnisotropy = 8) {
   const mergeFn = BufferGeometryUtils.mergeGeometries
   let capacity = 3
   const materials = createMachineMaterials()
@@ -372,7 +372,7 @@ export function createBeltMachineLine(THREE, backdrop, slots) {
     group.add(bayFrame)
     bayFrameMats.push(bayFrameMat)
 
-    const machine = createBeltMachine(materials, slots[i])
+    const machine = createBeltMachine(materials, slots[i], maxAnisotropy)
     machine.group.scale.setScalar(machineScale)
     machine.group.position.set(mz.x, islandH + 0.012, mz.z)
     machine.group.userData.machineIndex = i

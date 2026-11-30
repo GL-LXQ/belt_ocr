@@ -14,6 +14,7 @@ import type { StationAnchor, StationProjection } from '../lib/overviewTwinEngine
 const ROLL_DURATION_MS = 380
 const LOCK_PULSE_MS = 720
 const HOLO_HOLD_MS = 2200
+const COUNT_BUMP_MS = 900
 
 const props = defineProps<{
   slot: OverviewSlotMachine
@@ -53,6 +54,7 @@ const frequencyText = computed(() =>
 )
 const rollingText = ref<string | null>(null)
 const locked = ref(false)
+const countBump = ref<number | null>(null)
 const displayedFrequency = computed(() =>
   rollingText.value !== null && props.slot.frequencyStatus === 'value'
     ? rollingText.value
@@ -83,6 +85,55 @@ let rollState: { from: number; to: number; decimals: number; start: number | nul
 let lockTimer: ReturnType<typeof setTimeout> | undefined
 let retriggerTimer: ReturnType<typeof setTimeout> | undefined
 let holoTimer: ReturnType<typeof setTimeout> | undefined
+let bumpTimer: ReturnType<typeof setTimeout> | undefined
+let bumpRetriggerTimer: ReturnType<typeof setTimeout> | undefined
+
+// 仅在同周期、同机台的真实检测计数递增时触发轻盈 +1 闭环高亮，切周期与首屏加载不误闪。
+watch(
+  () =>
+    [
+      props.slot.machineId,
+      props.period,
+      props.elapsed !== null ? (props.slot.counts?.total ?? null) : null,
+    ] as const,
+  ([machineId, period, total], [prevMachineId, prevPeriod, prevTotal]) => {
+    if (
+      machineId !== prevMachineId ||
+      period !== prevPeriod ||
+      prevTotal === null ||
+      total === null ||
+      total <= prevTotal ||
+      !hasProjected ||
+      props.fallback
+    ) {
+      if (machineId !== prevMachineId || period !== prevPeriod) {
+        clearTimeout(bumpTimer)
+        clearTimeout(bumpRetriggerTimer)
+        countBump.value = null
+      }
+      return
+    }
+    const delta = total - prevTotal
+    clearTimeout(bumpTimer)
+    clearTimeout(bumpRetriggerTimer)
+    const activate = () => {
+      countBump.value = delta
+      bumpTimer = setTimeout(() => {
+        countBump.value = null
+        bumpTimer = undefined
+      }, COUNT_BUMP_MS)
+    }
+    if (countBump.value !== null) {
+      countBump.value = null
+      bumpRetriggerTimer = setTimeout(() => {
+        bumpRetriggerTimer = undefined
+        activate()
+      }, 0)
+    } else {
+      activate()
+    }
+  },
+)
 
 watch(
   () => [props.slot.machineId, props.slot.ocrFinalizedKey] as const,
@@ -180,6 +231,8 @@ onBeforeUnmount(() => {
   clearTimeout(lockTimer)
   clearTimeout(retriggerTimer)
   clearTimeout(holoTimer)
+  clearTimeout(bumpTimer)
+  clearTimeout(bumpRetriggerTimer)
 })
 
 function buildWave(phase: number, amplitude: number, cycles: number, jagged = false) {
@@ -410,8 +463,12 @@ defineExpose({ project })
       >
         <div class="stack">
           <div class="amounts">
+            <span v-if="countBump !== null && !fallback" class="count-delta" aria-hidden="true"
+              >+{{ countBump }}</span
+            >
             <button
               class="quantity"
+              :class="{ 'is-bumped': countBump !== null }"
               :aria-label="'查看' + slot.name + '诊断'"
               @click="emit('select')"
             >
@@ -711,19 +768,21 @@ defineExpose({ project })
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 1px;
-  padding: 3px 7px;
+  gap: 2px;
+  padding: 4px 9px;
   background:
     repeating-linear-gradient(
       0deg,
-      rgba(90, 224, 255, 0.06) 0px,
-      rgba(90, 224, 255, 0.06) 1px,
+      rgba(90, 224, 255, 0.07) 0px,
+      rgba(90, 224, 255, 0.07) 1px,
       transparent 1px,
       transparent 4px
     ),
-    linear-gradient(180deg, rgba(10, 34, 58, 0.28), rgba(6, 24, 44, 0.18));
-  border-radius: 4px;
-  transform: perspective(420px) rotateX(8deg);
+    linear-gradient(180deg, rgba(10, 24, 42, 0.76), rgba(6, 18, 34, 0.68));
+  border-radius: 5px;
+  box-shadow: 0 6px 16px rgba(6, 18, 34, 0.32);
+  backdrop-filter: blur(8px);
+  transform: perspective(420px) rotateX(6deg);
   white-space: nowrap;
 }
 .holo-plate:before,
@@ -733,40 +792,40 @@ defineExpose({ project })
   top: 0;
   bottom: 0;
   width: 6px;
-  border-top: 1.5px solid #5ce4ffbf;
-  border-bottom: 1.5px solid #5ce4ffbf;
+  border-top: 1.5px solid #66e6ffdb;
+  border-bottom: 1.5px solid #66e6ffdb;
 }
 .holo-plate:before {
   left: 0;
-  border-left: 1.5px solid #5ce4ffbf;
+  border-left: 1.5px solid #66e6ffdb;
 }
 .holo-plate:after {
   right: 0;
-  border-right: 1.5px solid #5ce4ffbf;
+  border-right: 1.5px solid #66e6ffdb;
 }
 .holo-code {
-  max-width: 112px;
+  max-width: 132px;
   overflow: hidden;
   text-overflow: ellipsis;
-  font: 750 10px/1.2 var(--ov-mono);
-  color: #f0fcff;
-  letter-spacing: 0.01em;
+  font: 750 11px/1.2 var(--ov-mono);
+  color: #f4fdff;
+  letter-spacing: 0.015em;
   text-shadow:
-    0 0 6px #18c8ff,
-    0 1px 3px #071f36cc;
+    0 0 6px rgba(24, 200, 255, 0.72),
+    0 1px 3px rgba(7, 24, 42, 0.85);
 }
 .holo-scanning {
-  font: 700 10px/1.2 var(--el-font-family);
-  color: #d9f8ff;
+  font: 700 11px/1.2 var(--el-font-family);
+  color: #dff9ff;
   letter-spacing: 0.06em;
   text-shadow:
-    0 0 6px #24d2ff,
-    0 1px 3px #071f36bb;
+    0 0 6px rgba(36, 210, 255, 0.72),
+    0 1px 3px rgba(7, 24, 42, 0.82);
 }
 .holo-plate small {
   font: 700 10px/1.15 var(--ov-mono);
-  color: #8eeeff;
-  text-shadow: 0 1px 2px #071f36cc;
+  color: #92efff;
+  text-shadow: 0 1px 2px rgba(7, 24, 42, 0.85);
 }
 @keyframes badge-dot-pulse {
   0%,
@@ -918,6 +977,56 @@ defineExpose({ project })
 }
 .amounts {
   position: relative;
+}
+.count-delta {
+  position: absolute;
+  top: -14px;
+  left: 20px;
+  pointer-events: none;
+  font: 800 13px/1 var(--ov-mono);
+  color: #7df2ff;
+  text-shadow:
+    0 0 8px rgba(46, 214, 255, 0.9),
+    0 1px 3px rgba(6, 18, 34, 0.85);
+  animation: count-delta-rise 0.88s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.station-labels .quantity.is-bumped {
+  border-color: #7cecff;
+  box-shadow:
+    0 0 0 1px rgba(114, 232, 255, 0.45),
+    0 0 18px rgba(56, 214, 255, 0.36),
+    inset 0 1px 0 #ffffff38;
+}
+.station-labels .quantity.is-bumped .quantity-metrics span:first-child strong {
+  animation: quantity-bump-pop 0.64s cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes count-delta-rise {
+  0% {
+    opacity: 0;
+    transform: translateY(6px) scale(0.9);
+  }
+  20% {
+    opacity: 1;
+    transform: translateY(0) scale(1.04);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-14px) scale(1);
+  }
+}
+@keyframes quantity-bump-pop {
+  0% {
+    transform: scale(1);
+    color: #9ff5ff;
+  }
+  35% {
+    transform: scale(1.1);
+    color: #ffffff;
+    text-shadow: 0 0 12px rgba(72, 224, 255, 0.92);
+  }
+  100% {
+    transform: scale(1);
+  }
 }
 .quantity {
   display: flex;

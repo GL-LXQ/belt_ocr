@@ -10,11 +10,11 @@ const MANUAL_FLIGHT_SECONDS = 0.6
 const TOUR_FLIGHT_SECONDS = 1.7
 const TOUR_DWELL_SECONDS = tourDurationMs / 1000
 
-// 三台工位特写略作角度和高度区分，避免巡屏时沿横轴机械平移。
+// 三台工位特写略作角度和高度区分，同时将机台落在画幅偏右黄金位，把左下角干净留给单机诊断卡。
 const FOCUS_SHOTS = [
-  { offsetX: -0.25, height: 3.16, distZ: 7.45, lookOffsetX: 0.08, driftDir: 1 },
-  { offsetX: 0.45, height: 3.36, distZ: 7.35, lookOffsetX: 0.14, driftDir: -1 },
-  { offsetX: 0.78, height: 3.12, distZ: 7.45, lookOffsetX: 0.16, driftDir: -1 },
+  { offsetX: -1.12, height: 3.16, distZ: 7.55, lookOffsetX: -1.0, driftDir: 1 },
+  { offsetX: -0.56, height: 3.34, distZ: 7.45, lookOffsetX: -0.96, driftDir: -1 },
+  { offsetX: -0.32, height: 3.12, distZ: 7.55, lookOffsetX: -0.94, driftDir: -1 },
 ] as const
 
 export interface StationAnchor {
@@ -199,7 +199,7 @@ export function createOverviewTwinEngine(
       frequency: position(-0.84, 1.28),
       quantity: position(1.02, 1.48),
       badge: position(0.16, 2.5, 0),
-      holo: position(0.06, 1.5, 0.24),
+      holo: position(-0.04, 1.66, 0.22),
     }
   })
   const projected = anchors.map(() => ({

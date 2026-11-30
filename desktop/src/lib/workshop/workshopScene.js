@@ -21,17 +21,18 @@ export function createWorkshopScene(renderer, slots) {
   sun.shadow.mapSize.set(2048, 2048)
   sun.shadow.bias = -0.00035
   sun.shadow.normalBias = 0.022
-  const rim = new THREE.DirectionalLight('#e8f1fa', 0.6)
-  rim.position.set(-6, 11, -32)
+  const rim = new THREE.DirectionalLight('#e8f1fa', 0.5)
+  rim.position.set(0, 18, -28)
   scene.add(sun, sun.target, rim)
 
+  const maxAnisotropy = renderer.capabilities.getMaxAnisotropy()
   const backdrop = createFactoryBackdrop(THREE, {
     scene,
-    maxAnisotropy: renderer.capabilities.getMaxAnisotropy(),
+    maxAnisotropy,
   })
   backdrop.setWallColor('#cdd7e2')
   backdrop.disableRackShadows()
-  const line = createBeltMachineLine(THREE, backdrop, slots)
+  const line = createBeltMachineLine(THREE, backdrop, slots, maxAnisotropy)
   const fleet = createForkliftController(THREE, backdrop, line)
   scene.add(backdrop.group, line.group, fleet.group)
 

@@ -263,35 +263,32 @@ export function createDoorAndSignAtlas(THREE, anisotropy) {
   ctx.fillStyle = '#617488'
   ctx.fillRect(0, 496, 512, 16)
 
-  // ---- 右半区 (512..1024)：2 列 × 4 行 深岩灰底 + 纯白字 R-01 ~ R-08 端头标牌（呼应深灰蓝岛台与烟熏顶卡） ----
+  // ---- 右半区 (512..1024)：2 列 × 4 行 柔和中冷灰底 R-01 ~ R-08 建筑端头牌（退回环境标识层级，不与前景机台名牌争艳） ----
   const cellW = 256
   const cellH = 128
   for (let i = 0; i < 8; i++) {
     const cx = 512 + (i % 2) * cellW
     const cy = Math.floor(i / 2) * cellH
 
-    ctx.fillStyle = '#dde5ee'
+    ctx.fillStyle = '#bcc7d3'
     ctx.fillRect(cx, cy, cellW, cellH)
 
-    ctx.fillStyle = '#253547'
+    ctx.fillStyle = '#5c7084'
     fillRoundRect(cx + 8, cy + 8, cellW - 16, cellH - 16, 16)
 
-    ctx.strokeStyle = 'rgba(226, 238, 250, 0.34)'
-    ctx.lineWidth = 2.5
+    ctx.strokeStyle = 'rgba(224, 236, 248, 0.28)'
+    ctx.lineWidth = 2
     strokeRoundRect(cx + 12, cy + 12, cellW - 24, cellH - 24, 13)
 
-    ctx.fillStyle = '#56ccf2'
-    fillRoundRect(cx + 24, cy + 26, 8, cellH - 52, 4)
-
-    ctx.fillStyle = '#f8fbff'
-    ctx.font = '700 46px ' + OVERVIEW_SANS_FONT
+    ctx.fillStyle = '#e5eef6'
+    ctx.font = '700 44px ' + OVERVIEW_SANS_FONT
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
-    ctx.fillText(`R-0${i + 1}`, cx + cellW * 0.56, cy + cellH * 0.44)
+    ctx.fillText(`R-0${i + 1}`, cx + cellW * 0.5, cy + cellH * 0.43)
 
-    ctx.fillStyle = 'rgba(206, 224, 242, 0.78)'
-    ctx.font = '600 16px ' + OVERVIEW_SANS_FONT
-    ctx.fillText(`AISLE 0${Math.floor(i / 2) + 1}`, cx + cellW * 0.56, cy + cellH * 0.78)
+    ctx.fillStyle = 'rgba(212, 226, 240, 0.72)'
+    ctx.font = '600 15px ' + OVERVIEW_SANS_FONT
+    ctx.fillText(`AISLE 0${Math.floor(i / 2) + 1}`, cx + cellW * 0.5, cy + cellH * 0.78)
   }
 
   const tex = new THREE.CanvasTexture(canvas)
@@ -494,44 +491,44 @@ export function createBrandedCartonAtlas(THREE, anisotropy) {
   ctx.fillStyle = '#ffffff'
   ctx.fillRect(0, 0, w, h)
 
-  // 左半侧面：天蓝 + 珊瑚橘活力条纹与圆角徽标
-  ctx.fillStyle = '#3da5f5'
+  // 左半侧面：低饱和钢蓝 + 陶土灰工业条纹与柔和徽标（避免高饱和色块在货架里跳脱）
+  ctx.fillStyle = '#6f92b3'
   ctx.fillRect(0, 356, 512, 46)
-  ctx.fillStyle = '#ff6b4a'
+  ctx.fillStyle = '#be8d74'
   ctx.fillRect(0, 408, 512, 16)
 
-  ctx.fillStyle = '#2ec492'
+  ctx.fillStyle = '#6da190'
   ctx.beginPath()
   ctx.roundRect(44, 56, 54, 54, 14)
   ctx.fill()
-  ctx.fillStyle = '#ffffff'
+  ctx.fillStyle = '#f2f6fa'
   ctx.beginPath()
   ctx.arc(71, 83, 14, 0, Math.PI * 2)
   ctx.fill()
 
-  ctx.fillStyle = '#3b6ea5'
+  ctx.fillStyle = '#537396'
   ctx.beginPath()
   ctx.roundRect(114, 62, 136, 16, 6)
   ctx.fill()
-  ctx.fillStyle = '#9bb2c9'
+  ctx.fillStyle = '#9db1c4'
   ctx.beginPath()
   ctx.roundRect(114, 88, 96, 10, 5)
   ctx.fill()
 
-  ctx.fillStyle = '#f2f7fc'
+  ctx.fillStyle = '#e9eff5'
   ctx.beginPath()
   ctx.roundRect(334, 54, 136, 86, 10)
   ctx.fill()
-  ctx.strokeStyle = 'rgba(61, 165, 245, 0.35)'
+  ctx.strokeStyle = 'rgba(98, 128, 158, 0.3)'
   ctx.lineWidth = 2
   ctx.stroke()
 
-  ctx.fillStyle = '#ff6b4a'
+  ctx.fillStyle = '#be8d74'
   ctx.beginPath()
   ctx.roundRect(348, 66, 48, 12, 4)
   ctx.fill()
 
-  ctx.fillStyle = '#334e68'
+  ctx.fillStyle = '#486077'
   let bx = 348
   for (let i = 0; i < 20; i++) {
     const bw = i % 3 === 0 ? 3.6 : 2.0
@@ -543,13 +540,13 @@ export function createBrandedCartonAtlas(THREE, anisotropy) {
   ctx.lineWidth = 8
   ctx.strokeRect(4, 4, 504, 504)
 
-  // 右半顶面：天蓝胶带 + 珊瑚橘角标
-  ctx.fillStyle = 'rgba(61, 165, 245, 0.24)'
+  // 右半顶面：柔和灰蓝胶带 + 陶土角标
+  ctx.fillStyle = 'rgba(108, 146, 182, 0.22)'
   ctx.fillRect(512, 224, 512, 64)
-  ctx.fillStyle = 'rgba(61, 165, 245, 0.55)'
+  ctx.fillStyle = 'rgba(108, 146, 182, 0.44)'
   ctx.fillRect(512, 253, 512, 6)
 
-  ctx.fillStyle = '#ff6b4a'
+  ctx.fillStyle = '#be8d74'
   ctx.beginPath()
   ctx.roundRect(552, 46, 88, 22, 7)
   ctx.fill()
@@ -614,17 +611,17 @@ export function createSunnyEpoxyFloorMaps(THREE, layout, anisotropy) {
   const scX = (w, s = size) => (w / spanX) * s
   const scY = (d, s = size) => (d / spanZ) * s
 
-  // 1. 清爽冷灰蓝哑光环氧底色 (#93a3b3)
+  // 1. 清爽冷灰蓝哑光环氧底色 (#93a3b3) 与均匀哑光粗糙度
   ctx.fillStyle = '#93a3b3'
   ctx.fillRect(0, 0, size, size)
 
-  rctx.fillStyle = '#b8b8b8'
+  rctx.fillStyle = '#ebebeb'
   rctx.fillRect(0, 0, roughSize, roughSize)
 
-  // 柔和的天窗中心明亮过渡
+  // 极柔和的天窗中心明暗过渡（保持左右均匀冷灰，不制造中心亮斑）
   const glow = ctx.createRadialGradient(toX(0), toY(-8), 120, toX(0), toY(-10), size * 0.58)
-  glow.addColorStop(0, 'rgba(242, 250, 255, 0.14)')
-  glow.addColorStop(1, 'rgba(54, 78, 106, 0.10)')
+  glow.addColorStop(0, 'rgba(242, 250, 255, 0.05)')
+  glow.addColorStop(1, 'rgba(54, 78, 106, 0.08)')
   ctx.fillStyle = glow
   ctx.fillRect(0, 0, size, size)
 
@@ -659,7 +656,7 @@ export function createSunnyEpoxyFloorMaps(THREE, layout, anisotropy) {
       scY(aisle.zStart - aisle.zEnd),
     )
 
-    rctx.fillStyle = '#9c9c9c'
+    rctx.fillStyle = '#e0e0e0'
     rctx.fillRect(
       toX(aisle.x - laneW * 0.42, roughSize),
       toY(aisle.zEnd, roughSize),
@@ -671,9 +668,9 @@ export function createSunnyEpoxyFloorMaps(THREE, layout, anisotropy) {
   // 5. 中景 AGV 横向物流走廊：整洁单一柔和通道面 + 极细浅银灰边界丝（去掉黄色粗线与大箭头）
   const mainHalf = 1.68
   ctx.setLineDash([])
-  ctx.fillStyle = 'rgba(226, 240, 252, 0.13)'
+  ctx.fillStyle = 'rgba(226, 240, 252, 0.11)'
   ctx.fillRect(toX(-16.8), toY(mainCorridorZ - mainHalf), scX(33.6), scY(mainHalf * 2))
-  rctx.fillStyle = '#9e9e9e'
+  rctx.fillStyle = '#e0e0e0'
   rctx.fillRect(
     toX(-16.8, roughSize),
     toY(mainCorridorZ - mainHalf, roughSize),

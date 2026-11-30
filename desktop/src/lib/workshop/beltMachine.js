@@ -68,7 +68,7 @@ function batchStaticMeshesByMaterial(container, excludeSet, mergeFn) {
   for (const m of toRemove) container.remove(m)
   for (const g of uniqueOldGeos) g.dispose()
 }
-export function createBeltMachine(shared, slot) {
+export function createBeltMachine(shared, slot, maxAnisotropy = 8) {
   const group = new THREE.Group()
   group.name = 'BeltInspectionMachine'
 
@@ -290,18 +290,13 @@ export function createBeltMachine(shared, slot) {
   seamFront.position.set(0.11, 0.126, 0.468)
   group.add(seamFront)
 
-  const frontDisplay = createMachineDisplay()
+  const frontDisplay = createMachineDisplay(maxAnisotropy)
+  // 纯自发光黑晶屏关闭光照漫反射与 ACES 曝光压缩，避免阳光过曝把小字抗锯齿边缘撑糊。
   const frontPlate = new THREE.Mesh(
     new THREE.PlaneGeometry(2.52, 0.268),
-    new THREE.MeshPhysicalMaterial({
+    new THREE.MeshBasicMaterial({
       map: frontDisplay.texture,
-      emissiveMap: frontDisplay.texture,
-      emissive: new THREE.Color(0xffffff),
-      roughness: 0.22,
-      metalness: 0.04,
-      clearcoat: 0.28,
-      clearcoatRoughness: 0.16,
-      envMapIntensity: 0.18,
+      toneMapped: false,
     }),
   )
   frontPlate.position.set(
@@ -876,7 +871,7 @@ export function createBeltMachine(shared, slot) {
         mesh.material = configured ? litMaterial : darkAnodizedMat
       }
       scanFan.visible = scanLine.visible = colPulseBead.visible = hoodRim.visible = configured
-      frontPlate.material.emissiveIntensity = configured ? 0.94 : 0.12
+      frontPlate.material.color.setHex(configured ? 0xffffff : 0x7a8a9c)
       screenSweep.visible = false
       screenSweepT = 1
       if (!configured) {

@@ -502,13 +502,15 @@ onBeforeUnmount(() => {
   background: #69e5b0;
 }
 .settings {
-  width: 255px;
-  border: 1px solid white;
-  border-radius: 13px;
-  background: #f1f7fcea;
-  color: #193b55;
+  width: 262px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 14px;
+  background: linear-gradient(158deg, rgba(14, 24, 38, 0.88), rgba(9, 17, 29, 0.82));
+  color: #edf6ff;
   padding: 12px 14px;
-  box-shadow: 0 10px 28px #24385139;
+  box-shadow:
+    0 14px 34px rgba(6, 14, 26, 0.42),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
   backdrop-filter: blur(16px);
   font-size: 12px;
 }
@@ -518,6 +520,7 @@ onBeforeUnmount(() => {
 }
 .settings header {
   margin-bottom: 8px;
+  color: #f6fbff;
 }
 .settings fieldset {
   border: 0;
@@ -526,37 +529,51 @@ onBeforeUnmount(() => {
 }
 .settings legend {
   font-size: 11px;
-  color: #537086;
+  color: #93b0c9;
   padding: 0;
-  margin: 0 0 3px;
+  margin: 0 0 4px;
 }
 .settings button,
 .settings select {
-  border: 1px solid #bdcfdd;
-  background: #f7fbff;
-  color: #244a63;
+  border: 1px solid rgba(176, 212, 240, 0.24);
+  background: rgba(255, 255, 255, 0.07);
+  color: #e2f1fc;
   border-radius: 6px;
   font: inherit;
-  padding: 3px 7px;
-  margin-right: 3px;
+  padding: 3px 8px;
+  margin-right: 4px;
   cursor: pointer;
 }
+.settings select option {
+  background: #101c2c;
+  color: #edf6ff;
+}
 .settings [aria-pressed='true'] {
-  background: #d4eff8;
-  border-color: #77bace;
+  background: rgba(20, 134, 175, 0.56);
+  border-color: #66dcff;
+  color: #ffffff;
 }
 .settings header button {
   border: 0;
   background: none;
+  color: #9ab5cc;
+  margin-right: 0;
+}
+.settings header button:hover {
+  color: #ffffff;
 }
 .setting-row {
   margin: 8px 0;
+  color: #dbeaf7;
+}
+.setting-row input[type='checkbox'] {
+  accent-color: #38c4f4;
 }
 .settings output {
   display: block;
-  border-top: 1px solid #c9d9e3;
+  border-top: 1px solid rgba(176, 206, 232, 0.16);
   padding-top: 6px;
-  color: #42677e;
+  color: #8eb4d0;
   font: 650 11px var(--ov-mono);
 }
 .diagnostic-fade-enter-active {

@@ -1200,4 +1200,49 @@ describe('真实数据总览', () => {
     expect(freq1().text()).toBe('138.65 Hz')
     expect(freq1().classes()).toContain('is-locked')
   })
+
+  it('右侧产量卡仅在同周期真实递增时触发 +1 高亮，冷启动与切换周期不误闪', async () => {
+    const { create } = stubEngine()
+    let todayTotal = 12
+    setupApi((period) => {
+      const fixture = overviewFixture(period)
+      if (period === 'today') {
+        fixture.slots[0]!.total = todayTotal
+        fixture.line.total = todayTotal + 6
+      } else {
+        fixture.slots[0]!.total = 96
+        fixture.line.total = 120
+      }
+      return fixture
+    })
+    wrapper = mount(OverviewView)
+    await flushPromises()
+
+    const point = { x: 240, y: 320, scale: 1, visible: true }
+    create.mock.calls[0][2].onFrameOverlay(
+      Array(3).fill({ frequency: point, quantity: point, badge: point, holo: point }),
+    )
+    await nextTick()
+
+    const side1 = () => wrapper!.get('[data-side-id="1"]')
+    expect(side1().find('.count-delta').exists()).toBe(false)
+    expect(side1().get('.quantity').classes()).not.toContain('is-bumped')
+
+    // 真实入库后同周期计数递增 +1：出现 +1 飘字并点亮产量卡。
+    todayTotal = 13
+    applySnapshot(
+      overviewSnapshot([runtimeCycle('c-bump', 'COMMITTED', '5')], [runtimeMachine('5')]),
+      false,
+      'sse',
+    )
+    await flushPromises()
+    expect(side1().get('.count-delta').text()).toBe('+1')
+    expect(side1().get('.quantity').classes()).toContain('is-bumped')
+
+    // 切换到「本周」后总量虽从 13 变 96，但跨周期不误触发 +N 飘字。
+    await wrapper.get('[data-period="week"]').trigger('click')
+    await flushPromises()
+    expect(side1().find('.count-delta').exists()).toBe(false)
+    expect(side1().get('.quantity').classes()).not.toContain('is-bumped')
+  })
 })
