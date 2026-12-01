@@ -22,6 +22,7 @@ npm.cmd --prefix desktop ci
 .\start-desktop.cmd
 ```
 
+- 新机首次安装、依赖更新、以及用脚本一键拉起/停止开发版，见 [开发环境搭建与一键启动](docs/dev-environment-setup.md)。其中 `scripts/check_dev_env.ps1` 做只读自检（工具链版本、磁盘、端口、依赖导入），`scripts/dev_desktop.ps1 -Action start|status|stop` 负责后台启动并自动验收。自动化环境不要直接跑 `start-desktop.cmd`，它失败时会 `pause` 卡住终端。
 - 桌面程序会启动本机后端。开发版默认使用 [config/config.yaml](config/config.yaml)，安装版的应用配置目录需要已有 `config.yaml`。可通过环境变量 `BELTVISION_CONFIG_DIR` 指定含该文件的绝对目录。业务库和证据目录的相对路径以 YAML 所在目录为准，仓库配置分别为 `../database/beltvision.sqlite3` 和 `../evidence`。显式设置 `BELTVISION_CONFIG_DIR` 时，桌面与后端共用该目录下的 `log/`。普通开发版使用仓库 `log/`，安装版使用系统应用日志目录。独立启动后端时，可用 `BELTVISION_LOG_DIRECTORY` 优先指定日志目录。周期时序日志在 `runtime/cycle-timing.log`。
 - 桌面收到运行快照前，以及本机后端退出或故障后，顶栏显示“监测状态未知”。实时连接连续 45 秒未收到数据时，桌面会自动重连并读取完整状态。关闭窗口会等待现场设备释放和在途周期保存，随后 HTTP 服务最多等待 10 秒让剩余请求结束。
 - 现场先在 YAML 中核对海康 MVS SDK 路径、Modbus 串口和机器 ID 对应的 DI 通道，再在“机器管理”配置并启用机器，填写实际相机序列号、单机 ROI 和固定帧率。未配置 `modbus_baudrate` 时使用 `115200`，仍使用 `9600` 的 IO 模块需在 YAML 中明确填写。
