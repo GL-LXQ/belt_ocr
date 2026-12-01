@@ -333,12 +333,14 @@ async def test_cycle_debug_report_captures_all_stages_and_ocr_details(tmp_path, 
         data_js = _parse_js_assignment(cycle_folder / "data.js", "__CYCLE_DEBUG_DATA__")
         assert data_js == report
 
-        # 验证 6 张原始 ROI 图均已保存并可正常解码。
-        for index in range(1, 7):
-            image_path = cycle_folder / "frames" / f"{index:03d}.jpg"
-            assert image_path.is_file()
-            decoded = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
-            assert decoded is not None and decoded.shape == (192, 1280)
+        # 按报告中的路径打开 BMP，核对相机 Mono8 像素。
+        for index, (frame, raw_image) in enumerate(zip(report["frames"], raw_images, strict=True), start=1):
+            assert frame["image_path"] == f"frames/{index:03d}.bmp"
+            image_path = cycle_folder / frame["image_path"]
+            with image_path.open("rb") as image_file:
+                assert image_file.read(2) == b"BM"
+            decoded = cv2.imread(str(image_path), cv2.IMREAD_UNCHANGED)
+            np.testing.assert_array_equal(decoded, raw_image, strict=True)
 
         # 验证仅进入 OCR 的第 3、5 帧落盘增强图，其余帧不额外写盘。
         for index in (3, 5):

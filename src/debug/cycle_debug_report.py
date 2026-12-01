@@ -338,7 +338,7 @@ def build_cycle_debug_report(
                 getattr(camera_frame, "width", 0),
                 getattr(camera_frame, "height", 0),
             ],
-            "image_path": f"frames/{frame_index:03d}.jpg",
+            "image_path": f"frames/{frame_index:03d}.bmp",
             "enhanced_image_path": f"frames_enhanced/{frame_index:03d}.jpg" if has_enhanced else None,
             "stage_outcome": stage_outcome,
             "no_text": source_record.get("no_text"),
@@ -822,19 +822,19 @@ class CycleDebugReportWriter:
         frames_directory = cycle_directory / "frames"
         frames_directory.mkdir()
 
-        # 将本轮全部原始 ROI 帧编码为轻量 JPG 写入子目录。
-        encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), DEBUG_JPEG_QUALITY]
+        # 从相机 Mono8 像素直接生成无损 BMP。
         for frame_index, camera_frame in frame_entries:
             image_array = convert_mono8_frame_to_array(camera_frame)
-            encoded_ok, encoded_bytes = cv2.imencode(".jpg", image_array, encode_params)
+            encoded_ok, encoded_bytes = cv2.imencode(".bmp", image_array)
             if not encoded_ok:
                 raise ValueError(f"调试图片编码失败 frame_index={frame_index}")
-            (frames_directory / f"{frame_index:03d}.jpg").write_bytes(encoded_bytes.tobytes())
+            (frames_directory / f"{frame_index:03d}.bmp").write_bytes(encoded_bytes)
 
         # 将进入 OCR 的增强图写入独立目录，供单帧切换对比。
         if enhanced_entries:
             enhanced_directory = cycle_directory / "frames_enhanced"
             enhanced_directory.mkdir(parents=True, exist_ok=True)
+            encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), DEBUG_JPEG_QUALITY]
             for frame_index, enhanced_image in enhanced_entries:
                 image_to_encode = (
                     cv2.cvtColor(enhanced_image, cv2.COLOR_BGRA2BGR)

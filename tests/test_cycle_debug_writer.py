@@ -37,7 +37,7 @@ def test_writer_publishes_after_all_artifacts_with_one_scan_and_serialization(tm
 
     def check_publication(path, content):
         if path.name == "report.json":
-            assert (path.parent / "frames/001.jpg").is_file()
+            assert (path.parent / "frames/001.bmp").is_file()
             assert (path.parent / "frames_enhanced/001.jpg").is_file()
             assert read_script_payload(path.parent / "data.js") == report
             assert (path.parent / "index.html").is_file()

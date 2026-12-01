@@ -698,7 +698,7 @@ async def test_capture_sdk_failure_reports_partial_ledger(
         assert report["capture"]["cold_start_skipped_frame_count"] == expected_count
         assert (report["timings"]["start_to_first_frame_ms"] is not None) == bool(expected_count)
         assert [frame["frame_number"] for frame in report["frames"]] == ([1] if expected_count else [])
-        assert len(list((report_path.parent / "frames").glob("*.jpg"))) == expected_count
+        assert len(list((report_path.parent / "frames").glob("*.bmp"))) == expected_count
     finally:
         writer.close()
 
